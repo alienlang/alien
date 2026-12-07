@@ -2507,9 +2507,13 @@ function xaBeA64EmitFusedCmpSelect(m, ins0, airFn, ctx, st) {
   return xaBeA64EmitSelectCsel(dg, effCc, kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1);
 }
 
-/** Match 64-bit `l.shr` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`. */
+/** Match 64-bit `l.shr`/`l.sar` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`. */
 function xaBeA64MatchUbfx(ins0, ins1, useCntM, locMap, vmap, fr) {
-  if ((!(al_equal(al_str(xaAirInstOp(ins0)), "l.shr") && al_equal(al_str(xaAirInstOp(ins1)), "l.and")))) {
+  if ((!(al_truthy((() => {
+      const o0 = al_str(xaAirInstOp(ins0));
+      return (al_equal(o0, "l.shr") || al_equal(o0, "l.sar"));
+    })()) &&
+    al_equal(al_str(xaAirInstOp(ins1)), "l.and")))) {
     return null;
   } else {
     const d0s = xaAirInstDsts(ins0);
@@ -3002,7 +3006,10 @@ function xaBeA64LowerBlkInstsFuse(insts, i, n, bstart, airFn, ctx, st, ins, op0,
           const st1 = xaBeA64LowerInstOp(ins, ipos, airFn, ctx, st, op0, c0);
           return xaBeA64LowerBlkInstsOp(insts, al_wrap((i + 1n)), n, bstart, airFn, ctx, st1, ins1, op1, c01);
         }
-      } else if (((c20 === 115n) && (c21 === 97n) && al_equal(op0, "l.shr") && al_equal(op1, "l.and"))) {
+      } else if (((c20 === 115n) &&
+        (c21 === 97n) &&
+        (al_equal(op0, "l.shr") || al_equal(op0, "l.sar")) &&
+        al_equal(op1, "l.and"))) {
         const ubM = xaBeA64MatchUbfx(ins, ins1, useCntM, locMap, vmap, fr);
         if ((!(ubM === null))) {
           return xaBeA64LowerBlkInsts(insts, al_wrap((i + 2n)), n, bstart, airFn, ctx, xaBeA64EmitFusedUbfx(ubM, ctx, st));

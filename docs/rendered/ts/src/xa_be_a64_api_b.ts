@@ -3484,6 +3484,13 @@ function xaBeA64PostPeepLoop(xs: unknown, lblM: unknown, linM: unknown, callUseM
       const k = nth(2n, ins);
       const br = head(r1);
       return xaBeA64PostPeepLoop(tail(tail(r1)), lblM, linM, callUseM, singleRetP, cons(br, cons([sym("subs-i"), r, r, k], acc)));
+    } else if (((al_eq(op, sym("add-i")) || al_eq(op, sym("neg-r")) || al_eq(op, sym("mvn-r"))) &&
+      pairp(r1) &&
+      al_eq(head(head(r1)), sym("csel")) &&
+      (!(xaBeA64PeepFoldCselOp(ins, head(r1)) === null)) &&
+      (al_equal(nth(1n, head(r1)), nth(1n, ins)) ||
+        al_truthy(xaBeA64PpDeadAfterP(nth(1n, ins), tail(r1), lblM, linM, callUseM, singleRetP, 12n))))) {
+      return xaBeA64PostPeepLoop(tail(r1), lblM, linM, callUseM, singleRetP, cons(xaBeA64PeepFoldCselOp(ins, head(r1)), acc));
     } else {
       return xaBeA64PostPeepLoop(r1, lblM, linM, callUseM, singleRetP, cons(ins, acc));
     }
@@ -3898,11 +3905,18 @@ function xaBeA64CompactStripLoop(xs: unknown, proSeen: unknown, acc: unknown): u
   }
 }
 
-/** Compact empty 16-byte frames in spill-free GC-free `no-tc` + `noguard` leaves down to bare `stp/mov x29,sp ... ldp/ret`. */
+/**
+ * Compact empty 16-byte frames in spill-free GC-free `no-tc` + `noguard` leaves: elide the entire `x29`/`x30`
+ * frame for pure zero-call leaves, or strip the empty 16B slot down to bare `stp/mov x29,sp ... ldp/ret`.
+ */
 // local
-function xaBeA64CompactRawFrame(ir: unknown, noTcP: unknown, noguardP: unknown, hasFp: unknown, ipraLblM: unknown): unknown {
-  if ((al_truthy(noTcP) &&
+function xaBeA64CompactRawFrame(ir: unknown, noTcP: unknown, noguardP: unknown, countedP: unknown, hasFp: unknown, ipraLblM: unknown): unknown {
+  const ir0 = xaBeA64ElidePureLeafFrame(ir, noTcP, noguardP, countedP, hasFp);
+  if ((!(al_eq(ir0, ir)))) {
+    return ir0;
+  } else if ((al_truthy(noTcP) &&
     al_truthy(noguardP) &&
+    (!al_truthy(countedP)) &&
     (!al_truthy(hasFp)) &&
     al_truthy(xaBeA64CompactScan(ir, ipraLblM, 0n)))) {
     return xaBeA64CompactStripLoop(ir, null, null);
@@ -4150,7 +4164,7 @@ function xaBeA64CompileAirFnSvIpra(airLFn0: unknown, fnLblMap: unknown, dataMap:
     const newCmod = tail(swRes);
     const nGcSlots = xaBeA64FrNTot(fr);
     const totBytes = xaBeA64FrTotBelow(fr);
-    const irList = xaBeA64CompactRawFrame(irPp, noTcP, noguardP, hasFp, ipraLblM);
+    const irList = xaBeA64CompactRawFrame(irPp, noTcP, noguardP, xaBeA64FrCountedP(fr), hasFp, ipraLblM);
     const minGuard = (al_truthy(xaBeA64FrFramelessP(fr)) ? 0n : al_wrap((totBytes + 16n)));
     const chk = (
       al_truthy(checkP)
