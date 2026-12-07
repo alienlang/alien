@@ -70,31 +70,71 @@
   (def- to-y-fast ((a f64) (b f64) (h f64) (ah f64) (x f64)) -> f64
     (cond ((f64= x a) -1.0) ((f64= x b) 1.0) (t (f64/ (f64- x ah) h))))
 
-  ;; Fast local finiteness scan over an f64-vec without cross-module calls.
+  ;; Fast local finiteness scan over an f64-vec with counted-loop BCE.
   (def- vec-finite? ((v f64-vec) (i i64) (n i64)) -> bool
-    (or (fx= i n) (and (fin-m (f64-vec-ref v i)) (vec-finite? v (fx+ i 1) n))))
+    (or (fx>= i n) (and (fin-m (f64-vec-ref v i)) (vec-finite? v (fx+ i 1) n))))
+
+  ;; Fast finiteness test: finite SIMD sum certifies all lanes without a scalar loop.
+  (def- lanes-finite? ((v f64-vec) (n i64)) -> bool
+    (if (fx<= n 8) (vec-finite? v 0 n) (or (fin-m (f64-vec-sum v)) (vec-finite? v 0 n))))
 
   ;; Checks the finite, nonempty series invariant and its storage bounds.
   (def cheb-valid-p ((f ChebFun)) -> bool
     (let* ((c (chebfun-coeffs f)) (n (len c)))
       (and (cheb-interval-valid-p (chebfun-a f) (chebfun-b f))
-        (fx> n 0) (fx<= n 65537) (vec-finite? c 0 n))))
+        (fx> n 0) (fx<= n 65537) (lanes-finite? c n))))
 
   ;; Constructs a bounded Chebyshev series, rejecting non-finite coefficients and bad intervals.
   (def cheb-new ((c f64-vec) (a f64) (b f64)) -> (res/Result ChebFun str)
     (let ((f (make-chebfun c a b)))
       (if (cheb-valid-p f) (res/Ok f) (res/Err "cheb: invalid series or interval"))))
 
-  ;; Unboxed Clenshaw recurrence with hoisted x2=2*x and constant/linear terms finished at k=0.
-  (def- clenshaw ((c f64-vec) (x f64) (x2 f64) (k i64) (p f64) (q f64)) -> f64
-    (if (fx= k 0) (f64+ (f64-vec-ref c 0) (f64- (f64* x p) q))
-      (clenshaw c x x2 (fx- k 1) (f64+ (f64-vec-ref c k) (f64- (f64* x2 p) q)) p)))
+  ;; Unboxed 2x-unrolled ascending Clenshaw recurrence over reversed coefficients with counted-loop BCE.
+  (def- clenshaw-rev ((cr f64-vec) (i i64) (end i64) (n1 i64) (x f64) (x2 f64) (p f64) (q f64)) -> f64
+    (if (fx>= i end)
+      (if (fx< i n1)
+        (let ((p1 (f64+ (f64-vec-ref cr i) (f64- (f64* x2 p) q))))
+          (f64+ (f64-vec-ref cr n1) (f64- (f64* x p1) p)))
+        (f64+ (f64-vec-ref cr n1) (f64- (f64* x p) q)))
+      (let* ((q1 (f64+ (f64-vec-ref cr i) (f64- (f64* x2 p) q)))
+             (p1 (f64+ (f64-vec-ref cr (fx+ i 1)) (f64- (f64* x2 q1) p))))
+        (clenshaw-rev cr (fx+ i 2) end n1 x x2 p1 q1))))
+
+  ;; Simultaneous 2-point 2x-unrolled ascending Clenshaw recurrence over reversed coefficients (6 GPRs + 8 XMMs).
+  (def- clenshaw2-rev ((cr f64-vec) (out !f64-vec) (idx i64) (i i64) (end i64) (n1 i64)
+                       (xa f64) (xb f64) (x2a f64) (x2b f64) (pa f64) (qa f64) (pb f64) (qb f64)) -> !f64-vec
+    (if (fx>= i end)
+      (let ((c0 (f64-vec-ref cr n1)))
+        (if (fx< i n1)
+          (let* ((c1 (f64-vec-ref cr i))
+                 (pa1 (f64+ c1 (f64- (f64* x2a pa) qa)))
+                 (pb1 (f64+ c1 (f64- (f64* x2b pb) qb)))
+                 ((o1 !f64-vec) (f64-vec-set out idx (f64+ c0 (f64- (f64* xa pa1) pa)))))
+            (f64-vec-set o1 (fx+ idx 1) (f64+ c0 (f64- (f64* xb pb1) pb))))
+          (let (((o1 !f64-vec) (f64-vec-set out idx (f64+ c0 (f64- (f64* xa pa) qa)))))
+            (f64-vec-set o1 (fx+ idx 1) (f64+ c0 (f64- (f64* xb pb) qb))))))
+      (let* ((c1 (f64-vec-ref cr i))
+             (c2 (f64-vec-ref cr (fx+ i 1)))
+             (qa1 (f64+ c1 (f64- (f64* x2a pa) qa)))
+             (qb1 (f64+ c1 (f64- (f64* x2b pb) qb)))
+             (pa1 (f64+ c2 (f64- (f64* x2a qa1) pa)))
+             (pb1 (f64+ c2 (f64- (f64* x2b qb1) pb))))
+        (clenshaw2-rev cr out idx (fx+ i 2) end n1 xa xb x2a x2b pa1 qa1 pb1 qb1))))
+
+  ;; Reverses c[0..n1] into out[0..n1] with counted-loop BCE so ascending Clenshaw runs bounds-check free.
+  (def- rev-coeffs ((c f64-vec) (out !f64-vec) (i i64) (n1 i64)) -> f64-vec
+    (if (fx> i n1) out (rev-coeffs c (f64-vec-set out i (f64-vec-ref c (fx- n1 i))) (fx+ i 1) n1)))
+
+  ;; Unboxed ascending-index Clenshaw recurrence avoiding reversal for single-point evaluation.
+  (def- clenshaw ((c f64-vec) (x f64) (x2 f64) (j i64) (n1 i64) (p f64) (q f64)) -> f64
+    (if (fx>= j n1) (f64+ (f64-vec-ref c 0) (f64- (f64* x p) q))
+      (clenshaw c x x2 (fx+ j 1) n1 (f64+ (f64-vec-ref c (fx- n1 j)) (f64- (f64* x2 p) q)) p)))
 
   ;; Evaluates a validated series at one physical coordinate using hoisted interval parameters.
   (def- eval-at-fast ((c f64-vec) (n1 i64) (a f64) (b f64) (h f64) (ah f64) (x f64)) -> f64
     (if (fx= n1 0) (f64-vec-ref c 0)
       (let ((y (to-y-fast a b h ah x)))
-        (clenshaw c y (f64+ y y) n1 0.0 0.0))))
+        (clenshaw c y (f64+ y y) 0 n1 0.0 0.0))))
 
   ;; Evaluates via Clenshaw, including extrapolation when the answer is finite.
   (def cheb-eval ((f ChebFun) (x f64)) -> (res/Result f64 str)
@@ -103,23 +143,41 @@
              (y (eval-at-fast c (fx- (len c) 1) a b h (f64+ a h) x)))
         (if (fin-m y) (res/Ok y) (res/Err "cheb: evaluation overflow")))))
 
-  ;; Fills an affine-owned output with hoisted interval parameters (zero repeated half-width calls).
+  ;; Fills an affine-owned output two coordinates at a time using reversed coefficients for parallel pipelined Clenshaw.
+  (def- eval-many-rev ((cr f64-vec) (x f64-vec) (out !f64-vec) (i i64) (nx i64) (n1 i64)
+                       (a f64) (b f64) (h f64) (ah f64)) -> f64-vec
+    (let ((end (fxand n1 -2)))
+      (cond
+        ((fx<= (fx+ i 2) nx)
+         (let* ((ya (to-y-fast a b h ah (f64-vec-ref x i)))
+                (yb (to-y-fast a b h ah (f64-vec-ref x (fx+ i 1))))
+                ((o1 !f64-vec) (clenshaw2-rev cr out i 0 end n1 ya yb (f64+ ya ya) (f64+ yb yb) 0.0 0.0 0.0 0.0)))
+           (eval-many-rev cr x o1 (fx+ i 2) nx n1 a b h ah)))
+        ((fx< i nx)
+         (let ((ya (to-y-fast a b h ah (f64-vec-ref x i))))
+           (f64-vec-set out i (clenshaw-rev cr 0 end n1 ya (f64+ ya ya) 0.0 0.0))))
+        (t out))))
+
+  ;; Fills an affine-owned output for constant or small-batch vector evaluations.
   (def- eval-many ((c f64-vec) (x f64-vec) (out !f64-vec) (i i64) (nx i64) (n1 i64)
                    (a f64) (b f64) (h f64) (ah f64)) -> f64-vec
-    (if (fx= i nx) out
+    (if (fx>= i nx) out
       (eval-many c x (f64-vec-set out i (eval-at-fast c n1 a b h ah (f64-vec-ref x i))) (fx+ i 1) nx n1 a b h ah)))
 
   ;; Vector evaluation avoids repeated validation and returns no partial answers on overflow.
   (def cheb-eval-vec ((f ChebFun) (x f64-vec)) -> (res/Result f64-vec str)
     (let ((nx (len x)))
-      (if (not (and (cheb-valid-p f) (vec-finite? x 0 nx))) (res/Err "cheb: invalid evaluation input")
+      (if (not (and (cheb-valid-p f) (lanes-finite? x nx))) (res/Err "cheb: invalid evaluation input")
         (let* ((c (chebfun-coeffs f)) (a (chebfun-a f)) (b (chebfun-b f)) (h (half-width-raw a b))
-               (out (eval-many c x (f64-vec-make nx 0.0) 0 nx (fx- (len c) 1) a b h (f64+ a h))))
-          (if (vec-finite? out 0 nx) (res/Ok out) (res/Err "cheb: evaluation overflow"))))))
+               (ah (f64+ a h)) (n1 (fx- (len c) 1))
+               (out (if (and (fx>= nx 4) (fx>= n1 4))
+                      (eval-many-rev (rev-coeffs c (f64-vec-make (fx+ n1 1) 0.0) 0 n1) x (f64-vec-make nx 0.0) 0 nx n1 a b h ah)
+                      (eval-many c x (f64-vec-make nx 0.0) 0 nx n1 a b h ah))))
+          (if (lanes-finite? out nx) (res/Ok out) (res/Err "cheb: evaluation overflow"))))))
 
   ;; Packs the even extension for DCT-I; inverse packing halves interior coefficients.
   (def- even-pack ((v f64-vec) (buf !f64-vec) (n i64) (i i64) (s f64) (inverse bool)) -> f64-vec
-    (if (fx> i n) buf
+    (if (fx>= i (fx+ n 1)) buf
       (let* ((end (or (fx= i 0) (fx= i n)))
              (y (f64/ (f64-vec-ref v i) s))
              (x (if (and inverse (not end)) (f64* 0.5 y) y))
@@ -129,13 +187,13 @@
 
   ;; Reads real Fourier bins with the DCT-I endpoint convention restored.
   (def- dct-out ((re f64-vec) (out !f64-vec) (n i64) (i i64) (nf f64) (s f64)) -> f64-vec
-    (if (fx> i n) out
+    (if (fx>= i (fx+ n 1)) out
       (let ((w (if (or (fx= i 0) (fx= i n)) 0.5 1.0)))
         (dct-out re (f64-vec-set out i (f64* (f64/ (f64* w (f64-vec-ref re i)) nf) s)) n (fx+ i 1) nf s))))
 
   ;; Maximum absolute entry, used for relative error tests and transform prescaling.
   (def- max-abs ((v f64-vec) (i i64) (n i64) (m f64)) -> f64
-    (if (fx= i n) m (max-abs v (fx+ i 1) n (fmax-m m (fabs-m (f64-vec-ref v i))))))
+    (if (fx>= i n) m (max-abs v (fx+ i 1) n (fmax-m m (fabs-m (f64-vec-ref v i))))))
 
   ;; The real FFT of an even extension computes DCT-I in O(N log N).
   (def- dct ((v f64-vec) (s f64)) -> (res/Result f64-vec str)
@@ -149,27 +207,36 @@
   (def cheb-from-values ((v f64-vec) (a f64) (b f64) (limits ChebLimits)) -> (res/Result ChebFun str)
     (let ((nv (len v)))
       (if (not (and (cheb-limits-valid-p limits) (cheb-interval-valid-p a b) (fx> nv 0)
-                 (fx<= (fx- nv 1) (degree-budget limits)) (vec-finite? v 0 nv)))
+                 (fx<= (fx- nv 1) (degree-budget limits)) (lanes-finite? v nv)))
         (res/Err "cheb: invalid or oversized Lobatto samples")
         (let ((s (max-abs v 0 nv 0.0)))
           (match (dct v (if (f64= s 0.0) 1.0 s))
             ((res/Err msg) (res/Err msg))
             ((res/Ok c) (cheb-new c a b)))))))
 
-  ;; Uses reflection to give symmetric Lobatto pairs exactly opposite binary64 values.
-  (def- lobatto ((i i64) (n i64) (nf f64)) -> f64
-    (let ((j (fx- n i)))
-      (cond ((fx= i j) 0.0)
-        ((fx< i j) (mp/cos (f64* 3.141592653589793 (f64/ (f64 i) nf))))
-        (t (f64- 0.0 (mp/cos (f64* 3.141592653589793 (f64/ (f64 j) nf))))))))
-
-  ;; Doubled grids reuse old even-index samples and check every newly sampled value.
+  ;; Doubled grids fill symmetric Lobatto pairs (i, n-i) together, skipping trig on reused even samples.
   (def- sample ((f (fn (f64) f64)) (a f64) (b f64) (h f64) (ah f64) (n i64) (nf f64)
                 (prev f64-vec) (has-prev bool) (out !f64-vec) (i i64)) -> (? f64-vec)
-    (if (fx> i n) out
-      (let ((y (if (and has-prev (fx= (fxand i 1) 0)) (f64-vec-ref prev (fxshr i 1))
-                 (f (to-x-fast a b h ah (lobatto i n nf))))))
-        (if (fin-m y) (sample f a b h ah n nf prev has-prev (f64-vec-set out i y) (fx+ i 1)) nil))))
+    (let ((j (fx- n i)))
+      (if (fx> i j)
+        out
+        (let* ((re-i (and has-prev (fx= (fxand i 1) 0)))
+               (re-j (and has-prev (fx= (fxand j 1) 0)))
+               (ci
+                 (cond
+                   ((and re-i (or (fx= i j) re-j)) 0.0)
+                   ((fx= i j) 0.0)
+                   ((fx= i 0) 1.0)
+                   (t (mp/cos (f64* 3.141592653589793 (f64/ (f64 i) nf))))))
+               (yi (if re-i (f64-vec-ref prev (fxshr i 1)) (f (to-x-fast a b h ah ci)))))
+          (if (not (fin-m yi)) nil
+            (let (((o1 !f64-vec) (f64-vec-set out i yi)))
+              (if (fx= i j)
+                (sample f a b h ah n nf prev has-prev o1 (fx+ i 1))
+                (let ((yj (if re-j (f64-vec-ref prev (fxshr j 1)) (f (to-x-fast a b h ah (f64- 0.0 ci))))))
+                  (if (fin-m yj)
+                    (sample f a b h ah n nf prev has-prev (f64-vec-set o1 j yj) (fx+ i 1))
+                    nil)))))))))
 
   ;; Finds the last significant coefficient, dividing rather than underflowing the cutoff.
   (def- chop ((c f64-vec) (n i64) (s f64) (tol f64)) -> i64
@@ -178,20 +245,20 @@
   ;; Independent probes catch common grid aliasing, including unresolved oscillations with tiny coefficients.
   (def- probe ((f (fn (f64) f64)) (a f64) (b f64) (h f64) (ah f64) (c f64-vec) (n i64)
                (s f64) (tol f64) (i i64)) -> sym
-    (if (fx= i 7) 'ok
+    (if (fx>= i 7) 'ok
       (let* ((u (f64* 0.6180339887498949 (f64 i)))
              (y (f64- (f64* 2.0 (f64- u (f64 (f64->int u)))) 1.0))
              (x (to-x-fast a b h ah y))
              (actual (f x))
              (yx (to-y-fast a b h ah x))
-             (expected (clenshaw c yx (f64+ yx yx) n 0.0 0.0)))
+             (expected (clenshaw c yx (f64+ yx yx) 0 n 0.0 0.0)))
         (cond ((not (fin-m actual)) 'nonfinite)
           ((not (fle-m (f64/ (fabs-m (f64- actual expected)) s) tol)) 'unresolved)
           (t (probe f a b h ah c n s tol (fx+ i 1)))))))
 
   ;; Copy prefix [0..n) of an f64-vec into a fresh buffer.
   (def- copy-prefix ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
-    (if (fx= i n) dst (copy-prefix src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+    (if (fx>= i n) dst (copy-prefix src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
 
   ;; One adaptive step, requiring both a quiet tail and independent probe agreement.
   (def- adaptive ((f (fn (f64) f64)) (a f64) (b f64) (h f64) (ah f64) (tol f64)
@@ -274,7 +341,7 @@
 
   ;; Adds scaled coefficients, treating absent degrees as exact zeros.
   (def- combine ((p f64-vec) (q f64-vec) (s f64) (out !f64-vec) (i i64) (n i64) (np i64) (nq i64)) -> f64-vec
-    (if (fx= i n) out
+    (if (fx>= i n) out
       (let ((a (if (fx< i np) (f64-vec-ref p i) 0.0)) (b (if (fx< i nq) (f64-vec-ref q i) 0.0)))
         (combine p q s (f64-vec-set out i (f64+ a (f64* s b))) (fx+ i 1) n np nq))))
 
@@ -344,4 +411,4 @@
 
   ;; Divides explicitly rather than forming a potentially overflowing reciprocal.
   (def- normalize ((c f64-vec) (out !f64-vec) (s f64) (i i64) (n i64)) -> f64-vec
-    (if (fx= i n) out (normalize c (f64-vec-set out i (f64/ (f64-vec-ref c i) s)) s (fx+ i 1) n))))
+    (if (fx>= i n) out (normalize c (f64-vec-set out i (f64/ (f64-vec-ref c i) s)) s (fx+ i 1) n))))

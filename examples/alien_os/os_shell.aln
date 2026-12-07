@@ -271,7 +271,7 @@
         ((and (equal cmd "ls") (fx= na 0))
          (let ((fs (get-or st "fs" (map))))
            (vec st (if (fx= (map-len fs) 0) "RAMFS (/): (empty)"
-                     (cat "RAMFS (/):\n  " (string-join (s/sort-strings (map-keys fs)) "\n  "))))))
+                     (cat "RAMFS (/):\n  " (string-join (map-keys fs) "\n  "))))))
         ((and (equal cmd "uam-demo") (fx= na 0)) (run-uam-demo st))
         ((and (equal cmd "apps") (fx= na 0)) (vec st (apps-text)))
         ((and (equal cmd "run") (fx>= na 1)) (os-run-app st (car args) (cdr args)))

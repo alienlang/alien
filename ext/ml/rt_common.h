@@ -1176,12 +1176,22 @@ static inline bool rt_parse_dtype(const char *s, RtDtype *out) {
     return false;
 }
 
+/* Forward declaration (defined in rt_nccl_p2p.h): bounded drain of active per-PG NCCL comm streams. */
+static bool rt_dist_sync_comm_streams(RtState *st, bool abort_on_timeout, bool only_waited,
+                                      char *errcode, char *errbuf, size_t errsz);
+
 /* A failed synchronization may leave queued writes or a faulted CUDA context.
  * Do not let a later RPC continue using those allocations. */
 static inline CUresult rt_cuda_sync(RtState *st) {
     /* Synchronizing a capturing stream is illegal and would invalidate the capture: report
      * it as a recoverable error (the failing RPC aborts the capture) instead of poisoning. */
     if (st->cu.is_capturing) return CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+    /* Only drain per-PG NCCL comm streams that st->cu.stream actually depends on (via
+     * DIST_COMM_WAIT or sync-op ordering). Unrelated tensor downloads/ops skip this
+     * completely so they never block on or abort healthy in-flight collectives. */
+    if (!rt_dist_sync_comm_streams(st, true, true, NULL, NULL, 0)) {
+        return (CUresult)999; /* CUDA_ERROR_UNKNOWN */
+    }
     CUresult r = st->cu.cuStreamSynchronize(st->cu.stream);
     if (r == CUDA_SUCCESS) {
         st->cuda_syncs++;
