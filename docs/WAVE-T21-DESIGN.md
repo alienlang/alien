@@ -1,6 +1,6 @@
 # Wave-T21 Design: Zero-Cost Nominal Newtypes, Read-Only Borrows in `par-let`, Linear Length Arithmetic, and Closed-World `dyn` Verification
 
-Status: **APPROVED (v6)** : unanimously approved across three independent design reviewers; ready for Wave-T21 Phase 2 implementation. Nothing in this document is implemented yet.
+Status: **APPROVED (v6, In Implementation)** : unanimously approved across three independent design reviewers. Pillar B (read-only `&T`/`!T` borrows inside pure `par-let` plus idiomatic 9-language `alien-render` borrow views) and Pillar D (closed-world `(dyn Trait)` and inline/`let`/`lambda` refinements in `alien-verify` and `alien-lean`) have landed on `main`; Pillars A and C remain in progress.
 v2 resolved every Round-1 finding of the three reviewers (labelled `N-*`, `S-*` and `O-*`), v3 every Round-2 finding
 (`N2-*`, `S2-*`, `O2-*`), v4 every Round-3 finding (`S3-*`), v5 every Round-4 finding (`S4-*`) and v6 every Round-5
 finding (`S5-*`); v4 to v6 touch Pillar C, XIF and the build gates only, leaving Pillars A, B and D as approved in v3. Section 16 maps each finding ID to the section that settles it.
