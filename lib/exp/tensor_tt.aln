@@ -66,20 +66,26 @@
     (if (fx>= i rows) out
       (pack-u src (l/copy-f64-into src (fx* i stride) out (fx* i k) 0 k) (fx+ i 1) rows stride k)))
 
+  ;; Scales one row of vt (width lanes) by singular value sv into out[off..off+width) without integer division.
+  (def- scale-vt-row ((vt f64-vec) (sv f64) (off i64) (j i64) (width i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j width) out
+      (let ((idx (fx+ off j)))
+        (scale-vt-row vt sv off (fx+ j 1) width (f64-vec-set out idx (f64* (f64-vec-ref vt idx) sv))))))
+
   ;; Packs retained right singular vectors with their singular values absorbed into them.
-  (def- pack-svt ((vt f64-vec) (s f64-vec) (out !f64-vec) (i i64) (n i64) (width i64)) -> f64-vec
-    (if (fx>= i n) out
-      (pack-svt vt s (put out i (f64* (at vt i) (at s (fx/ i width)))) (fx+ i 1) n width)))
+  (def- pack-svt ((vt f64-vec) (s f64-vec) (out !f64-vec) (r i64) (k i64) (width i64)) -> f64-vec
+    (if (fx>= r k) out
+      (pack-svt vt s (scale-vt-row vt (f64-vec-ref s r) (fx* r width) 0 width out) (fx+ r 1) k width)))
 
   ;; Splits an unfolding with the smallest positive rank satisfying the local SVD tail budget.
   (def- split ((a l/Matrix) (delta f64) (lim c/TensorLimits)) -> (r/Result (pair l/Matrix l/Matrix) str)
-    (m/let-result (r/Ok r/Err) ((sv (c/tensor-thin-svd a lim)))
-      (let* ((rows (l/matrix-rows a)) (cols (l/matrix-cols a)) (s (d/svdresult-s sv)) (peak (at s 0))
+    (m/let-result (r/Ok r/Err) ((sv (c/tensor-fast-svd a lim)))
+      (let* ((rows (l/matrix-rows a)) (cols (l/matrix-cols a)) (s (c/tensorsvd-s sv)) (peak (f64-vec-ref s 0))
              (k (if (f64= peak 0.0) 1 (keep-rank s (fx- (len s) 1) 0.0 peak (f64/ delta peak))))
-             (u (d/svdresult-u sv)) (vt (d/svdresult-vt sv))
+             (u (c/tensorsvd-u sv)) (vt (c/tensorsvd-vt sv))
              (ud (if (fx= k (len s)) (l/matrix-data u)
                    (pack-u (l/matrix-data u) (f64-vec-make (fx* rows k) 0.0) 0 rows (len s) k)))
-             (vd (pack-svt (l/matrix-data vt) s (f64-vec-make (fx* k cols) 0.0) 0 (fx* k cols) cols)))
+             (vd (pack-svt (l/matrix-data vt) s (f64-vec-make (fx* k cols) 0.0) 0 k cols)))
         (m/let-result (r/Ok r/Err) ((next (l/mat-new k cols vd)))
           (r/Ok (cons (l/make-matrix rows k ud) next))))))
 
