@@ -655,6 +655,23 @@ Save as `snapshot.aln` to see an in-process read at a previous commit. This exam
 # ("light" "dark")
 ```
 
+## Wave 7 Production Batteries: Compression, Bounded Caching & GCRA Rate Limiting
+
+Wave 7 adds three strictly opt-in production batteries (see [the Wave 7 design](ALIEN-WEB-WAVE7-DESIGN.md)):
+
+- **BREACH-safe compression & conditional HTTP (`web.http_cond`, `web.compress_core`, `web.conditional`, `web.compress`, `web.compress_static`, `web.compress_req`):**
+  - Shared RFC 9110 `Accept-Encoding` negotiation, canonical `Vary` merging, strict entity-tag parsing (`if-list-parse`), and `cond-eval` / `cond-write-plan`.
+  - Dynamic response compression (`mw-compress`) applies only to affirmatively audited routes (`CompressPublic` or `CompressExplicitOptInNoSecrets`) above a non-overridable BREACH floor (rejecting authenticated/cookie/secret headers, `no-transform`, and the seven wire CSRF markers). Never stack `mw-compress` with `mw-conditional` or legacy `mw-gzip`.
+  - Bounded request decoding (`mw-decompress-req` / `req-decode-body`) caps compressed bytes, decoded bytes, expansion ratio, empty dynamic blocks, and single-member/single-frame structure.
+- **Bounded S3-FIFO/TTL cache & HTTP response caching (`web.cache_core`, `web.cache_http`, `web.cache`):**
+  - Fixed-K two-actor slot-gate shell (`cache-start`, `cache-get!`, `cache-put!`, `cache-del!`, `cache-purge!`, `cache-stop`) with zero per-call actor spawns or monitors, dual-half slot liveness probes on bind and recycle, hard shard mailbox bounds (`K + persist-window + 64`), and fail-closed `/proc/self/environ` limit checks.
+  - `web.cache_http` provides validated `Cache-Control` construction (`cache-control-build`), `response-cache-validate` (checking `max-value-bytes`, per-principal `authz` + `realm`, and explicit `HEAD` route overlap), length-framed HTTP keys, binary `AWC1` envelopes, and zero-`!dyn` middleware macros (`mw-response-cache`, `cache-with-response-cache`).
+  - `CacheShared` refuses credentials, TLS peer certificates, `Set-Cookie`, secret markers, CSP nonces, `private`, `no-store`, `no-cache`, `max-age=0`, and pre-encoded responses; `CachePerPrincipal` runs `authz` before lookup and never persists entries; `HEAD` hits a `GET` entry only when `head-equivalent-to-get = t` and never populates the cache.
+  - Durable persistence (`mvc.cache_repo`) reclaims expired rows on disk during warm-start (in bounded solo batches while streaming 3-row pages directly into shards); for long-running persistent caches, operators should use `cache-purge!` and bounded key spaces (for example avoiding unbounded raw query strings on shared persistent routes).
+- **Exact-integer GCRA rate limiting (`web.ratelimit_core`, `web.ratelimit`):**
+  - Per-policy isolated tables with idle-only eviction, keyed overflow buckets, HMAC-SHA256 56-bit sharding, and a single joint stage plan (`rl-stages-plan`) enforcing disjoint network and principal policies.
+  - Default middleware order (outermost first): `mw-security-headers -> [mw-ratelimit-network] -> mw-jwt-auth -> mw-ratelimit-principal -> mw-decompress-req -> mw-compress -> mw-response-cache -> handler`.
+
 ## Full-Stack Demo
 
 [`examples/web/alienweb_fullstack.aln`](../examples/web/alienweb_fullstack.aln) serves a whole app from one native binary: SSR with `SafeHtml` and `SafeHtmlBuilder` over MVCC state, a JSON REST API at `/api/items`, `ALNR` v1 binary RPC at `/rpc`, an RFC 6455 WebSocket at `/ws`, and live SSE at `/events`.

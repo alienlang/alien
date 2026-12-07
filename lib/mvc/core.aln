@@ -20,7 +20,7 @@
     routedoc-format routedoc-helper-name
     ApiFieldMeta make-apifieldmeta apifieldmeta-name apifieldmeta-ty apifieldmeta-pk apifieldmeta-expose
     apifieldmeta-permit-create apifieldmeta-permit-update apifieldmeta-required
-    RepoErr RepoErrNotFound RepoErrConflict RepoErrValidation RepoErrFenced RepoErrTimeout RepoErrDecode
+    RepoErr RepoErrNotFound RepoErrConflict RepoErrPrecondFailed RepoErrValidation RepoErrFenced RepoErrTimeout RepoErrDecode
     RepoErrInternal repo-err-msg)
 
   (import result :as res)
@@ -215,6 +215,7 @@
   (data RepoErr
     (RepoErrNotFound (msg str))
     (RepoErrConflict (msg str))
+    (RepoErrPrecondFailed (msg str))
     (RepoErrValidation (msg str))
     (RepoErrFenced (msg str))
     (RepoErrTimeout (msg str))
@@ -226,6 +227,7 @@
     (match e
       ((RepoErrNotFound m) (cat "not-found: " m))
       ((RepoErrConflict m) (cat "conflict: " m))
+      ((RepoErrPrecondFailed m) (cat "precond-failed: " m))
       ((RepoErrValidation m) (cat "validation: " m))
       ((RepoErrFenced m) (cat "fenced: " m))
       ((RepoErrTimeout m) (cat "timeout: " m))

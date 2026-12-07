@@ -17,7 +17,13 @@
     flush-group-seqs group-seq-cur
     unindexed-table-p stage-unindexed-auto-puts
     job-lease-error job-deadline-ms job-backoff-ms move-job-to-dlq find-actionable-job claim-next-loop check-job-fence del-rows-loop
-    find-col-idx-pub find-idx-for-col-pub find-ord-fk-idx-pub txn-alloc-seq-pub blob-gen-current-pub
+    find-col-idx-pub find-idx-for-col-pub find-ord-fk-idx-pub txn-alloc-seq-pub txn-seq-floor-pub stage-pinned-put blob-gen-current-pub
+    check-one-precond-pub stage-put-row-pub stage-fast-put-pub
+    resolve-uniques-pub snap-verify-fk-index-pub snap-check-session-auth-pub
+    txn-insert-job-pub txn-bump-stream-watermark-pub txn-revoke-sid-pub txn-bump-user-epoch-pub
+    txn-set-user-role-pub txn-prune-revoked-sids-pub txn-finish-job-pub txn-job-renew-lease-pub
+    txn-job-fail-or-retry-pub txn-cron-tick-pub txn-next-blob-gen-pub txn-publish-blob-pub
+    dec-opt-pub dec-list-pub dec-groups-pub dec-map-pub collect-pks-pub
     pack-groups-pub! unpack-groups-pub
     pack-rows-chunks pack-groups-chunks
     dec-packed-opt-pub dec-packed-list-pub dec-packed-groups-pub dec-packed-map-pub
@@ -396,25 +402,27 @@
   ;; Returns (Ok (vec next-tx next-seq allocated-pks-in-order)) or (Err DbErr) if any row violates arity/pk/float rules.
   (def- unindexed-puts-loop ((tid i64) (ncols i64) (batch (list dbt/DbRow)) (cur-seq i64)
                              (rows (map i64 dbt/DbRow)) (pk-ord bt/OrdTree)
-                             (ops (list st/TxnOp)) (pks-rev (list i64)))
-      -> (res/Result (tuple (map i64 dbt/DbRow) bt/OrdTree (list st/TxnOp) i64 (list i64)) dbt/DbErr)
-    (if (null batch)
-      (res/Ok (vec rows pk-ord ops cur-seq (reverse pks-rev)))
-      (let* ((pk (fx+ cur-seq 1))
-             (row0 (car batch))
-             (vs0 (dbt/dbrow-vals row0)))
-        (cond
-          ((not (fx= (len vs0) ncols))
-           (res/Err (dbt/DbErrConstraint (cat "row arity mismatch: expected " (str ncols) " got " (str (len vs0))))))
-          ((not (row-vals-finite-p vs0 0 ncols))
-           (res/Err (dbt/DbErrConstraint "non-finite float rejected on row write")))
-          ((has rows pk)
-           (res/Err (dbt/DbErrConflict (cat "auto-pk collision: row already exists pk=" (str pk)))))
-          (t
-           (let ((r1 (stamp-row-pk row0 pk)))
-             (unindexed-puts-loop tid ncols (cdr batch) pk
-               (put rows pk r1) (bt/ord-insert pk-ord (dbt/DbInt pk) pk)
-               (cons (st/TxnPut tid pk r1) ops) (cons pk pks-rev))))))))
+                             (ops (list st/TxnOp)) (pks-rev (list i64))) -> (res/Result (tuple (map i64 dbt/DbRow) bt/OrdTree (list st/TxnOp) i64 (list i64)) dbt/DbErr)
+    (cond
+      ((null batch) (res/Ok (vec rows pk-ord ops cur-seq (reverse pks-rev))))
+      ((fx>= cur-seq (dbt/DB-I61-MAX))
+       (res/Err (dbt/DbErrRange (cat "sequence exhausted for table-id=" (str tid)))))
+      (t
+       (let* ((pk (fx+ cur-seq 1))
+              (row0 (car batch))
+              (vs0 (dbt/dbrow-vals row0)))
+         (cond
+           ((not (fx= (len vs0) ncols))
+            (res/Err (dbt/DbErrConstraint (cat "row arity mismatch: expected " (str ncols) " got " (str (len vs0))))))
+           ((not (row-vals-finite-p vs0 0 ncols))
+            (res/Err (dbt/DbErrConstraint "non-finite float rejected on row write")))
+           ((has rows pk)
+            (res/Err (dbt/DbErrConflict (cat "auto-pk collision: row already exists pk=" (str pk)))))
+           (t
+            (let ((r1 (stamp-row-pk row0 pk)))
+              (unindexed-puts-loop tid ncols (cdr batch) pk
+                (put rows pk r1) (bt/ord-insert pk-ord (dbt/DbInt pk) pk)
+                (cons (st/TxnPut tid pk r1) ops) (cons pk pks-rev)))))))))
 
   ;; Commit a homogeneous run of auto-PK inserts into unindexed table tid on tx in ONE TableData/DbSnap update.
   (def stage-unindexed-auto-puts ((tx st/DbTxn) (tid i64) (cur-seq i64) (batch (list dbt/DbRow)))
@@ -550,15 +558,54 @@
   (def find-ord-fk-idx-pub ((idxs (list dbt/IndexDef)) (fk-col str)) -> (? str)
     (find-ord-fk-idx idxs fk-col))
 
-  ;; Increment and persist monotonic sequence counter for seq-id in table seq-tid.
+  ;; Increment and persist monotonic sequence counter for seq-id in table seq-tid, failing closed at DB-I61-MAX.
   (def txn-alloc-seq-pub ((tx st/DbTxn) (seq-tid i64) (seq-id i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
-    (let* ((cur (match (st/db-snap-get (st/dbtxn-staging-snap tx) seq-tid seq-id)
+    (let ((cur (match (st/db-snap-get (st/dbtxn-staging-snap tx) seq-tid seq-id)
+                 ((res/Ok r) (val-i64 (at (dbt/dbrow-vals r) 1)))
+                 ((res/Err _) 0))))
+      (if (fx>= cur (dbt/DB-I61-MAX))
+        (res/Err (dbt/DbErrRange (cat "sequence exhausted for seq-id=" (str seq-id))))
+        (let* ((nxt (fx+ cur 1))
+               (row (dbt/make-dbrow seq-id (vec (dbt/DbInt seq-id) (dbt/DbInt nxt)))))
+          (res/result-map (st/db-txn-put tx seq-tid row)
+            (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 nxt)))))))
+
+  ;; Raise sequence counter for tid in seq-tid to max(cur, floor); fails closed with DbErrRange at DB-I61-MAX.
+  (def txn-seq-floor-pub ((tx st/DbTxn) (seq-tid i64) (tid i64) (floor i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let* ((cur (match (st/db-snap-get (st/dbtxn-staging-snap tx) seq-tid tid)
                   ((res/Ok r) (val-i64 (at (dbt/dbrow-vals r) 1)))
                   ((res/Err _) 0)))
-           (nxt (fx+ cur 1))
-           (row (dbt/make-dbrow seq-id (vec (dbt/DbInt seq-id) (dbt/DbInt nxt)))))
-      (res/result-map (st/db-txn-put tx seq-tid row)
-        (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 nxt)))))
+           (res-v (if (fx> floor cur) floor cur)))
+      (cond
+        ((fx>= res-v (dbt/DB-I61-MAX))
+         (res/Err (dbt/DbErrRange (cat "sequence exhausted for table-id=" (str tid)))))
+        ((fx> floor cur)
+         (let ((row (dbt/make-dbrow tid (vec (dbt/DbInt tid) (dbt/DbInt floor)))))
+           (res/result-map (st/db-txn-put tx seq-tid row)
+             (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 floor)))))
+        (t (res/Ok (cons tx cur))))))
+
+  ;; Stage one pinned OpPutRow: compute monotonic row-ver = stored + 1 (or 1 if absent), check uniques, and put.
+  (def stage-pinned-put ((tx st/DbTxn) (tid i64) (row0 dbt/DbRow) (vidx i64) (us (list (pair i64 str))))
+      -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let* ((snap (st/dbtxn-staging-snap tx))
+           (pk (dbt/dbrow-pk row0))
+           (cur-ver (match (st/db-snap-get snap tid pk)
+                      ((res/Err _) 0)
+                      ((res/Ok old)
+                       (let ((ovs (dbt/dbrow-vals old)))
+                         (if (and (fx>= vidx 0) (fx< vidx (len ovs))) (val-i64 (at ovs vidx)) 0))))))
+      (if (fx>= cur-ver (dbt/DB-I61-MAX))
+        (res/Err (dbt/DbErrRange (cat "row-ver exhausted on pk=" (str pk))))
+        (let* ((nver (fx+ cur-ver 1))
+               (vs0 (dbt/dbrow-vals row0))
+               (r1 (if (and (fx>= vidx 0) (fx< vidx (len vs0)))
+                     (dbt/make-dbrow pk (put vs0 vidx (dbt/DbInt nver)))
+                     row0)))
+          (res/result-and-then (check-uniques-staged snap tid pk (dbt/dbrow-vals r1) us)
+            (lambda ((_ bool)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+              (res/result-map (st/db-txn-put tx tid r1)
+                (lambda ((tx1 st/DbTxn)) -> (pair st/DbTxn i64) (cons tx1 nver)))))))))
 
   ;; Read current blob generation counter for tenant row pk in table tid (0 when absent).
   (def blob-gen-current-pub ((tx st/DbTxn) (tid i64) (pk i64)) -> (res/Result i64 dbt/DbErr)
@@ -806,4 +853,352 @@
       -> (res/Result (map i64 a) core/RepoErr) !e
     (match r ((res/Err e) (res/Err e)) ((res/Ok cs) (dec-map-chunks-loop cs dec (map)))))
 
-)
+  ;; ---------------------------------------------------------------------------
+  ;; Pure Transaction, Metadata & Decode Helpers (Moved Out of mvc.model)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Resolve unique-column specs to (col-idx . index-name) pairs, failing closed if column or index is missing.
+  (def resolve-uniques-pub ((cols (list dbt/ColDef)) (idxs (list dbt/IndexDef)) (ucols (list str))
+                            (acc (list (pair i64 str)))) -> (res/Result (list (pair i64 str)) core/RepoErr)
+    (if (null ucols)
+      (res/Ok (reverse acc))
+      (let* ((cn (car ucols)) (ci (find-col-idx cols cn 0)) (ix (find-idx-for-col-pub idxs cn)))
+        (cond
+          ((fx< ci 0) (res/Err (core/RepoErrValidation (cat "unique column not in schema: " cn))))
+          ((null ix) (res/Err (core/RepoErrValidation (cat "unique column missing index: " cn))))
+          (t (resolve-uniques-pub cols idxs (cdr ucols) (cons (cons ci ix) acc)))))))
+
+  ;; Verify that child-tid exists in snap and carries an ordered index on fk-col.
+  (def snap-verify-fk-index-pub ((snap st/DbSnap) (child-tid i64) (fk-col str)) -> (res/Result str core/RepoErr)
+    (match (st/db-table-by-id snap child-tid)
+      ((res/Err _) (res/Err (core/RepoErrNotFound (cat "child table missing: " (str child-tid)))))
+      ((res/Ok td)
+       (let ((ix (find-ord-fk-idx (dbt/tableschema-indexes (st/tabledata-schema td)) fk-col)))
+         (if (null ix)
+           (res/Err (core/RepoErrValidation (cat "missing ordered FK index on table " (str child-tid) " col " fk-col)))
+           (res/Ok ix))))))
+
+  ;; Validate session auth against snap: rejects non-positive clock, revoked SID, and stale user epoch.
+  (def snap-check-session-auth-pub ((snap st/DbSnap) (rev-tid i64) (ep-tid i64)
+                                    (uid i64) (cookie-ep i64) (sid str) (now-unix i64))
+      -> (res/Result (tuple i64 i64 str) core/RepoErr)
+    (if (fx<= now-unix 0)
+      (res/Err (core/RepoErrValidation "invalid now-unix"))
+      (let ((rev (if (fx= (st/db-snap-count snap rev-tid) 0)
+                   nil
+                   (st/db-index-eq snap rev-tid "_mvc_revoked_sids_sid" (dbt/DbText sid)))))
+        (cond
+          ((not (null rev))
+           (let ((abs-exp (val-i64 (at (dbt/dbrow-vals (car rev)) 2))))
+             (if (and (fx> abs-exp 0) (fx>= now-unix abs-exp))
+               (res/Err (core/RepoErrConflict "session revoked and expired"))
+               (res/Err (core/RepoErrConflict "session revoked")))))
+          ((fx<= uid 0) (res/Err (core/RepoErrValidation "invalid uid")))
+          (t
+           (match (st/db-snap-get snap ep-tid uid)
+             ((res/Err _) (res/Err (core/RepoErrNotFound "user epoch not found")))
+             ((res/Ok row)
+              (let* ((vs (dbt/dbrow-vals row))
+                     (ep (if (fx>= (len vs) 3) (val-i64 (at vs 1)) -1))
+                     (role (if (fx>= (len vs) 3) (val-str (at vs 2)) "")))
+                (if (fx= ep cookie-ep)
+                  (res/Ok (vec uid ep role))
+                  (res/Err (core/RepoErrConflict "session epoch mismatch")))))))))))
+
+  ;; Stage one pending job row inside tx, clamping stale run-at timestamps to now-ms.
+  (def txn-insert-job-pub ((tx st/DbTxn) (seq-tid i64) (jobs-tid i64) (q str) (nm str) (pl str)
+                           (idem str) (ma i64) (rat0 i64) (now-ms i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let ((rat (if (and (fx>= now-ms 0) (fx< rat0 now-ms)) now-ms rat0)))
+      (cond
+        ((fx= (len q) 0) (res/Err (dbt/DbErrConstraint "job queue must be non-empty")))
+        ((fx>= (bytes-find-byte q 0 124) 0) (res/Err (dbt/DbErrConstraint "job queue must not contain '|'")))
+        ((fx= (len nm) 0) (res/Err (dbt/DbErrConstraint "job name must be non-empty")))
+        ((fx> (len pl) 65536) (res/Err (dbt/DbErrConstraint "job payload exceeds 65536 bytes")))
+        ((fx< ma 1) (res/Err (dbt/DbErrConstraint "job max-attempts must be >= 1")))
+        ((and (fx> (len idem) 0)
+              (not (null (st/db-index-eq (st/dbtxn-staging-snap tx) jobs-tid "_mvc_jobs_idem" (dbt/DbText idem)))))
+         (res/Err (dbt/DbErrConflict (cat "duplicate job idempotency-key: " idem))))
+        (t
+         (res/result-and-then (txn-alloc-seq-pub tx seq-tid jobs-tid)
+           (lambda ((pr (pair st/DbTxn i64))) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+             (let* ((jid (cdr pr))
+                    (row (dbt/make-dbrow jid
+                           (vec (dbt/DbInt jid) (dbt/DbText q) (dbt/DbText nm) (dbt/DbText pl)
+                                (dbt/DbText idem) (dbt/DbInt 0) (dbt/DbInt ma) (dbt/DbInt 0)
+                                (dbt/DbInt rat) (dbt/DbInt 0) (dbt/DbText "pending") (dbt/DbText "")
+                                (dbt/DbText (job-q-key q rat)) (dbt/DbText "")))))
+               (res/result-map (st/db-txn-put (car pr) jobs-tid row)
+                 (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 jid))))))))))
+
+  ;; Bump stream watermark for channel ch in wm-tid, returning (next-tx . new-seq).
+  (def txn-bump-stream-watermark-pub ((tx st/DbTxn) (seq-tid i64) (wm-tid i64) (ch str))
+      -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let ((hits (st/db-index-eq (st/dbtxn-staging-snap tx) wm-tid "_mvc_stream_watermarks_ch" (dbt/DbText ch))))
+      (if (null hits)
+        (res/result-and-then (txn-alloc-seq-pub tx seq-tid wm-tid)
+          (lambda ((pr (pair st/DbTxn i64))) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+            (res/result-map (st/db-txn-put (car pr) wm-tid
+              (dbt/make-dbrow (cdr pr) (vec (dbt/DbInt (cdr pr)) (dbt/DbText ch) (dbt/DbInt 1))))
+              (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 1)))))
+        (let* ((old (car hits)) (pk (dbt/dbrow-pk old)) (ns (fx+ (val-i64 (at (dbt/dbrow-vals old) 2)) 1)))
+          (res/result-map (st/db-txn-put tx wm-tid
+            (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText ch) (dbt/DbInt ns))))
+            (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 ns)))))))
+
+  ;; Upsert revoked session id sid with monotonic max expiry abs-exp in rev-tid.
+  (def txn-revoke-sid-pub ((tx st/DbTxn) (seq-tid i64) (rev-tid i64) (sid str) (abs-exp i64))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (let ((hits (st/db-index-eq (st/dbtxn-staging-snap tx) rev-tid "_mvc_revoked_sids_sid" (dbt/DbText sid))))
+      (if (null hits)
+        (res/result-and-then (txn-alloc-seq-pub tx seq-tid rev-tid)
+          (lambda ((pr (pair st/DbTxn i64))) -> (res/Result st/DbTxn dbt/DbErr)
+            (st/db-txn-put (car pr) rev-tid
+              (dbt/make-dbrow (cdr pr) (vec (dbt/DbInt (cdr pr)) (dbt/DbText sid) (dbt/DbInt abs-exp))))))
+        (let* ((old (car hits)) (pk (dbt/dbrow-pk old)) (oexp (val-i64 (at (dbt/dbrow-vals old) 2)))
+               (nexp (if (fx> abs-exp oexp) abs-exp oexp)))
+          (st/db-txn-put tx rev-tid (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText sid) (dbt/DbInt nexp))))))))
+
+  ;; Increment user epoch for uid in ep-tid while preserving existing role if role is empty.
+  (def txn-bump-user-epoch-pub ((tx st/DbTxn) (ep-tid i64) (uid i64) (role str))
+      -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let* ((old (st/db-snap-get (st/dbtxn-staging-snap tx) ep-tid uid))
+           (nep (match old ((res/Err _) 1) ((res/Ok r) (fx+ (val-i64 (at (dbt/dbrow-vals r) 1)) 1))))
+           (nr (match old ((res/Err _) role) ((res/Ok r) (if (fx> (len role) 0) role (val-str (at (dbt/dbrow-vals r) 2)))))))
+      (res/result-map (st/db-txn-put tx ep-tid (dbt/make-dbrow uid (vec (dbt/DbInt uid) (dbt/DbInt nep) (dbt/DbText nr))))
+        (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 nep)))))
+
+  ;; Set role for uid in ep-tid without altering its epoch (initializing to 1 when absent).
+  (def txn-set-user-role-pub ((tx st/DbTxn) (ep-tid i64) (uid i64) (role str))
+      -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let* ((old (st/db-snap-get (st/dbtxn-staging-snap tx) ep-tid uid))
+           (ep (match old ((res/Err _) 1) ((res/Ok r) (val-i64 (at (dbt/dbrow-vals r) 1))))))
+      (res/result-map (st/db-txn-put tx ep-tid (dbt/make-dbrow uid (vec (dbt/DbInt uid) (dbt/DbInt ep) (dbt/DbText role))))
+        (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 ep)))))
+
+  ;; Delete up to lim (clamped 1..500) expired revoked-SID rows with abs-exp < now-unix.
+  (def txn-prune-revoked-sids-pub ((tx st/DbTxn) (rev-tid i64) (now-unix i64) (lim i64))
+      -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let* ((cap (cond ((fx< lim 1) 1) ((fx> lim 500) 500) (t lim)))
+           (hi (if (fx> now-unix (dbt/DB-I61-MIN)) (fx- now-unix 1) (dbt/DB-I61-MIN)))
+           (rows (st/db-index-range (st/dbtxn-staging-snap tx) rev-tid "_mvc_revoked_sids_exp"
+                   (dbt/DbInt (dbt/DB-I61-MIN)) (dbt/DbInt hi) cap)))
+      (del-rows-loop tx rev-tid rows 0)))
+
+  ;; Apply a fenced job retry or DLQ move, returning (next-tx . dlq-delta).
+  (def txn-finish-job-pub ((tx st/DbTxn) (jobs-tid i64) (dlq-tid i64) (jid i64) (epoch i64)
+                           (msg str) (now i64) (next-run (? i64))) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (match (check-job-fence tx jobs-tid jid epoch now)
+      ((res/Err e) (res/Err e))
+      ((res/Ok row)
+       (let ((vs (dbt/dbrow-vals row)))
+         (cond
+           ((or (null next-run) (fx>= (val-i64 (at vs 5)) (val-i64 (at vs 6))))
+            (res/result-map (move-job-to-dlq tx jobs-tid dlq-tid row now msg)
+              (lambda ((tx1 st/DbTxn)) -> (pair st/DbTxn i64) (cons tx1 1))))
+           ((or (fx< next-run now) (fx< next-run 0)) (res/Err (dbt/DbErrConstraint "retry time precedes writer clock")))
+           (t
+            (let* ((q (val-str (at vs 1)))
+                   (out (put (put (put (put (put (put vs 8 (dbt/DbInt next-run)) 9 (dbt/DbInt 0))
+                                    10 (dbt/DbText "pending")) 11 (dbt/DbText msg))
+                             12 (dbt/DbText (job-q-key q next-run))) 13 (dbt/DbText ""))))
+              (res/result-map (st/db-txn-put tx jobs-tid (dbt/make-dbrow jid out))
+                (lambda ((tx1 st/DbTxn)) -> (pair st/DbTxn i64) (cons tx1 0))))))))))
+
+  ;; Renew a running job's lease deadline under fence check.
+  (def txn-job-renew-lease-pub ((tx st/DbTxn) (jobs-tid i64) (jid i64) (eep i64) (lease-ms i64)
+                                (now-ms i64) (max-lease-ms i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (let ((bad (job-lease-error now-ms lease-ms max-lease-ms)))
+      (if (not (null bad))
+        (res/Err (dbt/DbErrConstraint bad))
+        (res/result-and-then (check-job-fence tx jobs-tid jid eep now-ms)
+          (lambda ((row dbt/DbRow)) -> (res/Result st/DbTxn dbt/DbErr)
+            (let* ((vs (dbt/dbrow-vals row)) (q (val-str (at vs 1))) (until (fx+ now-ms lease-ms))
+                   (vs1 (put (put vs 9 (dbt/DbInt until)) 13 (dbt/DbText (job-q-key q until)))))
+              (st/db-txn-put tx jobs-tid (dbt/make-dbrow jid vs1))))))))
+
+  ;; Fail a running job with exponential backoff retry or move to DLQ at max-attempts, returning (tx . dlq-delta).
+  (def txn-job-fail-or-retry-pub ((tx st/DbTxn) (jobs-tid i64) (dlq-tid i64) (jid i64) (eep i64)
+                                  (emsg str) (base-ms i64) (now-ms i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (res/result-and-then (check-job-fence tx jobs-tid jid eep now-ms)
+      (lambda ((row dbt/DbRow)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+        (let* ((vs (dbt/dbrow-vals row)) (att (val-i64 (at vs 5))) (ma (val-i64 (at vs 6))))
+          (if (fx>= att ma)
+            (res/result-map (move-job-to-dlq tx jobs-tid dlq-tid row now-ms emsg)
+              (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 1)))
+            (let* ((q (val-str (at vs 1))) (nrun (job-deadline-ms now-ms (job-backoff-ms base-ms att)))
+                   (vs1 (put (put (put (put (put (put vs 8 (dbt/DbInt nrun)) 9 (dbt/DbInt 0))
+                                    10 (dbt/DbText "pending")) 11 (dbt/DbText emsg))
+                             12 (dbt/DbText (job-q-key q nrun))) 13 (dbt/DbText ""))))
+              (res/result-map (st/db-txn-put tx jobs-tid (dbt/make-dbrow jid vs1))
+                (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 0)))))))))
+
+  ;; Record cron tick fire-unix atomically and enqueue its job if not already fired; returns (tx . opt-jid).
+  (def txn-cron-tick-pub ((tx st/DbTxn) (seq-tid i64) (cron-tid i64) (jobs-tid i64) (sname str) (fire-unix i64)
+                          (q str) (nm str) (pl str) (idem str) (ma i64) (rat0 i64) (now-ms i64))
+      -> (res/Result (pair st/DbTxn (? i64)) dbt/DbErr)
+    (let ((hits (st/db-index-eq (st/dbtxn-staging-snap tx) cron-tid "_mvc_cron_state_name" (dbt/DbText sname))))
+      (if (and (not (null hits)) (fx>= (val-i64 (at (dbt/dbrow-vals (car hits)) 1)) fire-unix))
+        (res/Ok (cons tx nil))
+        (let ((put-r (if (null hits)
+                       (res/result-and-then (txn-alloc-seq-pub tx seq-tid cron-tid)
+                         (lambda ((pr (pair st/DbTxn i64))) -> (res/Result st/DbTxn dbt/DbErr)
+                           (st/db-txn-put (car pr) cron-tid
+                             (dbt/make-dbrow (cdr pr) (vec (dbt/DbText sname) (dbt/DbInt fire-unix))))))
+                       (st/db-txn-put tx cron-tid
+                         (dbt/make-dbrow (dbt/dbrow-pk (car hits)) (vec (dbt/DbText sname) (dbt/DbInt fire-unix)))))))
+          (res/result-and-then put-r
+            (lambda ((t2 st/DbTxn)) -> (res/Result (pair st/DbTxn (? i64)) dbt/DbErr)
+              (res/result-map (txn-insert-job-pub t2 seq-tid jobs-tid q nm pl idem ma rat0 now-ms)
+                (lambda ((pr (pair st/DbTxn i64))) -> (pair st/DbTxn (? i64)) (cons (car pr) (cdr pr))))))))))
+
+  ;; Increment negative-pk blob generation counter for tenant in blob-tid.
+  (def txn-next-blob-gen-pub ((tx st/DbTxn) (blob-tid i64) (tenant i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (if (fx<= tenant 0) (res/Err (dbt/DbErrConstraint "invalid blob tenant"))
+      (let ((pk (fx- 0 tenant)))
+        (match (blob-gen-current-pub tx blob-tid pk)
+          ((res/Err e) (res/Err e))
+          ((res/Ok cur)
+           (if (or (fx< cur 0) (fx>= cur (dbt/DB-I61-MAX))) (res/Err (dbt/DbErrRange "blob generation exhausted"))
+             (let* ((n (fx+ cur 1)) (row (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt n)
+                       (dbt/DbText "") (dbt/DbText "") (dbt/DbText "")))))
+               (res/result-map (st/db-txn-put tx blob-tid row)
+                 (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 n))))))))))
+
+  ;; Publish a unique physical blob path in blob-tid with allocated pk.
+  (def txn-publish-blob-pub ((tx st/DbTxn) (seq-tid i64) (blob-tid i64) (path str) (tenant i64)
+                             (filename str) (mime str)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (let ((key (dbt/DbText path)))
+      (if (or (fx<= tenant 0) (equal path "")
+              (not (null (st/db-index-eq (st/dbtxn-staging-snap tx) blob-tid "_mvc_blobs_path" key))))
+        (res/Err (dbt/DbErrConflict "invalid or already published blob"))
+        (match (txn-alloc-seq-pub tx seq-tid blob-tid)
+          ((res/Err e) (res/Err e))
+          ((res/Ok step)
+           (let* ((pk (cdr step)) (row (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt tenant) key
+                                  (dbt/DbText filename) (dbt/DbText mime)))))
+             (if (fx<= pk 0) (res/Err (dbt/DbErrRange "blob reference sequence exhausted"))
+               (res/result-map (st/db-txn-put (car step) blob-tid row)
+                 (lambda ((t2 st/DbTxn)) -> (pair st/DbTxn i64) (cons t2 pk))))))))))
+
+  ;; Decode optional DbRow result with dec, failing with RepoErrNotFound when absent.
+  (def (dec-opt-pub a !e) ((r (res/Result (? dbt/DbRow) core/RepoErr)) (dec (fn (dbt/DbRow) (res/Result a str) !e)) (name str))
+      -> (res/Result a core/RepoErr) !e
+    (res/result-and-then r (lambda ((opt (? dbt/DbRow))) -> (res/Result a core/RepoErr)
+                             (if (null opt) (res/Err (core/RepoErrNotFound (cat name " not found")))
+                               (match (funcall dec opt) ((res/Ok v) (res/Ok v)) ((res/Err m) (res/Err (core/RepoErrDecode m))))))))
+
+  ;; Decode a list of DbRows in order using dec.
+  (def- (dec-rows-loop-pub a !e) ((rows (list dbt/DbRow)) (dec (fn (dbt/DbRow) (res/Result a str) !e)) (acc (list a)))
+      -> (res/Result (list a) core/RepoErr) !e
+    (if (null rows) (res/Ok (reverse acc))
+      (match (funcall dec (car rows))
+        ((res/Err m) (res/Err (core/RepoErrDecode m)))
+        ((res/Ok v) (dec-rows-loop-pub (cdr rows) dec (cons v acc))))))
+
+  ;; Decode a DbRow list result using dec.
+  (def (dec-list-pub a !e) ((r (res/Result (list dbt/DbRow) core/RepoErr)) (dec (fn (dbt/DbRow) (res/Result a str) !e)))
+      -> (res/Result (list a) core/RepoErr) !e
+    (res/result-and-then r (lambda ((rows (list dbt/DbRow))) -> (res/Result (list a) core/RepoErr) (dec-rows-loop-pub rows dec nil))))
+
+  ;; Decode grouped DbRow map gm over keys ks using dec.
+  (def (dec-groups-pub a !e) ((ks (list i64)) (gm (map i64 (list dbt/DbRow))) (dec (fn (dbt/DbRow) (res/Result a str) !e))
+                              (acc (map i64 (list a)))) -> (res/Result (map i64 (list a)) core/RepoErr) !e
+    (if (null ks) (res/Ok acc)
+      (res/result-and-then (dec-rows-loop-pub (get-or gm (car ks) nil) dec nil)
+        (lambda ((vs (list a))) -> (res/Result (map i64 (list a)) core/RepoErr)
+          (dec-groups-pub (cdr ks) gm dec (put acc (car ks) vs))))))
+
+  ;; Decode a list of DbRows into a pk-keyed map using dec.
+  (def- (dec-map-loop-pub a !e) ((rows (list dbt/DbRow)) (dec (fn (dbt/DbRow) (res/Result a str) !e)) (acc (map i64 a)))
+      -> (res/Result (map i64 a) core/RepoErr) !e
+    (if (null rows) (res/Ok acc)
+      (let ((r (car rows)))
+        (match (funcall dec r)
+          ((res/Err m) (res/Err (core/RepoErrDecode m)))
+          ((res/Ok v) (dec-map-loop-pub (cdr rows) dec (put acc (dbt/dbrow-pk r) v)))))))
+
+  ;; Decode a DbRow list result into a pk-keyed map using dec.
+  (def (dec-map-pub a !e) ((r (res/Result (list dbt/DbRow) core/RepoErr)) (dec (fn (dbt/DbRow) (res/Result a str) !e)))
+      -> (res/Result (map i64 a) core/RepoErr) !e
+    (res/result-and-then r (lambda ((rows (list dbt/DbRow))) -> (res/Result (map i64 a) core/RepoErr) (dec-map-loop-pub rows dec (map)))))
+
+  ;; Collect distinct keys using an affine !map fallback when input is not strictly ascending.
+  (def- (collect-pks-loop-pub a !e) ((xs (list a)) (f (fn (a) i64 !e)) (seen (!map i64 bool)) (acc (list i64))) -> (list i64) !e
+    (if (null xs) (reverse acc)
+      (let ((k (funcall f (car xs))))
+        (if (has seen k) (collect-pks-loop-pub (cdr xs) f seen acc)
+          (collect-pks-loop-pub (cdr xs) f (put seen k t) (cons k acc))))))
+
+  ;; Zero-map fast path for strictly ascending PK lists.
+  (def- (collect-pks-asc-pub a !e) ((xs (list a)) (f (fn (a) i64 !e)) (prev i64) (acc (list i64))) -> (? (list i64)) !e
+    (if (null xs) (reverse acc)
+      (let ((k (funcall f (car xs))))
+        (if (fx> k prev) (collect-pks-asc-pub (cdr xs) f k (cons k acc)) nil))))
+
+  ;; Collect distinct integer keys from xs in order.
+  (def (collect-pks-pub a !e) ((xs (list a)) (f (fn (a) i64 !e))) -> (list i64) !e
+    (if (null xs) nil
+      (let* ((k0 (funcall f (car xs)))
+             (fast (collect-pks-asc-pub (cdr xs) f k0 (list k0))))
+        (if (not (null fast)) fast (collect-pks-loop-pub xs f (map) nil)))))
+
+  ;; Check one row precondition on tx; returns DbErrPrecondFailed when pin-mode is t.
+  (def check-one-precond-pub ((tx st/DbTxn) (tid i64) (pk i64) (ever i64) (ocol i64)
+                              (oval dbt/DbVal) (vidx i64) (pin-mode bool)) -> (res/Result bool dbt/DbErr)
+    (let ((got (st/db-snap-get (st/dbtxn-staging-snap tx) tid pk)))
+      (if (fx= ever 0)
+        (match got
+          ((res/Ok _) (res/Err (if pin-mode (dbt/DbErrPrecondFailed (cat "pin failed: row exists pk=" (str pk)))
+                                 (dbt/DbErrConflict (cat "row already exists pk=" (str pk))))))
+          ((res/Err _) (res/Ok t)))
+        (match got
+          ((res/Err _) (res/Err (if pin-mode (dbt/DbErrPrecondFailed (cat "pin failed: row absent pk=" (str pk)))
+                                  (dbt/DbErrNotFound (cat "row not found pk=" (str pk))))))
+          ((res/Ok row)
+           (let* ((vs (dbt/dbrow-vals row))
+                  (vok (or (fx< ever 0) (and (fx>= vidx 0) (fx< vidx (len vs)) (fx= (val-i64 (at vs vidx)) ever))))
+                  (ook (or (fx< ocol 0) (and (fx< ocol (len vs)) (dbt/dbval-eq (at vs ocol) oval)))))
+             (cond
+               ((not vok) (res/Err (if pin-mode (dbt/DbErrPrecondFailed (cat "pin failed: stale row-ver pk=" (str pk)))
+                                     (dbt/DbErrConflict (cat "stale row-ver on pk=" (str pk))))))
+               ((not ook) (res/Err (if pin-mode (dbt/DbErrPrecondFailed (cat "pin failed: column mismatch pk=" (str pk)))
+                                     (dbt/DbErrConflict (cat "ownership precondition failed on pk=" (str pk))))))
+               (t (res/Ok t)))))))))
+
+  ;; Stage one OpPutRow with optional sequence allocation, collision check, and unique checks.
+  (def stage-put-row-pub ((tx st/DbTxn) (seq-tid i64) (tid i64) (row0 dbt/DbRow) (alloc-seq i64)
+                          (us (list (pair i64 str))) (ids (list i64)))
+      -> (res/Result (pair st/DbTxn (list i64)) dbt/DbErr)
+    (let ((prep (if (fx> alloc-seq 0)
+                  (res/result-and-then (txn-alloc-seq-pub tx seq-tid alloc-seq)
+                    (lambda ((pr (pair st/DbTxn i64))) -> (res/Result (tuple st/DbTxn dbt/DbRow (list i64)) dbt/DbErr)
+                      (let ((tx1 (car pr)) (pk (cdr pr)))
+                        (match (st/db-txn-get tx1 tid pk)
+                          ((res/Ok _) (res/Err (dbt/DbErrConflict (cat "auto-pk collision: row already exists pk=" (str pk)))))
+                          ((res/Err _) (res/Ok (vec tx1 (stamp-row-pk row0 pk) (cons pk ids))))))))
+                  (res/Ok (vec tx row0 ids)))))
+      (res/result-and-then prep
+        (lambda ((tup (tuple st/DbTxn dbt/DbRow (list i64)))) -> (res/Result (pair st/DbTxn (list i64)) dbt/DbErr)
+          (let ((tx1 (vec-ref tup 0)) (r1 (vec-ref tup 1)) (ids1 (vec-ref tup 2)))
+            (res/result-and-then (check-uniques-staged (st/dbtxn-staging-snap tx1) tid (dbt/dbrow-pk r1) (dbt/dbrow-vals r1) us)
+              (lambda ((_ bool)) -> (res/Result (pair st/DbTxn (list i64)) dbt/DbErr)
+                (res/result-map (st/db-txn-put tx1 tid r1)
+                  (lambda ((tx2 st/DbTxn)) -> (pair st/DbTxn (list i64)) (cons tx2 ids1))))))))))
+
+  ;; Fast-path staging for a single auto-PK OpPutRow inside group commit, failing closed at DB-I61-MAX.
+  (def stage-fast-put-pub ((tx st/DbTxn) (seq-tid i64) (seqs (map i64 i64)) (tid i64)
+                           (row0 dbt/DbRow) (sid i64) (us (list (pair i64 str))))
+      -> (res/Result (tuple st/DbTxn (map i64 i64) i64) dbt/DbErr)
+    (let ((cur (group-seq-cur tx seq-tid seqs sid)))
+      (if (fx>= cur (dbt/DB-I61-MAX))
+        (res/Err (dbt/DbErrRange (cat "sequence exhausted for seq-id=" (str sid))))
+        (let* ((pk (fx+ cur 1)) (snap (st/dbtxn-staging-snap tx)))
+          (match (st/db-snap-get snap tid pk)
+            ((res/Ok _) (res/Err (dbt/DbErrConflict (cat "auto-pk collision: row already exists pk=" (str pk)))))
+            ((res/Err _)
+             (let ((r1 (stamp-row-pk row0 pk)))
+               (res/result-and-then (check-uniques-staged snap tid pk (dbt/dbrow-vals r1) us)
+                 (lambda ((_ bool)) -> (res/Result (tuple st/DbTxn (map i64 i64) i64) dbt/DbErr)
+                   (res/result-map (st/db-txn-put tx tid r1)
+                     (lambda ((tx1 st/DbTxn)) -> (tuple st/DbTxn (map i64 i64) i64)
+                       (vec tx1 (put seqs sid pk) pk)))))))))))))

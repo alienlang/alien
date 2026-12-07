@@ -27,6 +27,7 @@
   (def render-repo-err ((ctx mvc/MvcCtx) (e core/RepoErr)) -> mvc/MvcResp
     (let ((status (match e
                     ((core/RepoErrNotFound _) 404) ((core/RepoErrConflict _) 409)
+                    ((core/RepoErrPrecondFailed _) 412)
                     ((core/RepoErrValidation _) 422) ((core/RepoErrFenced _) 503)
                     ((core/RepoErrTimeout _) 503) (_ 500))))
       (render-status status (wt/http-status-reason status))))
