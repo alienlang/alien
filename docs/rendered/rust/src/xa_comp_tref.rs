@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 156 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -267,6 +267,18 @@ pub fn xa_tref_hdr_types(xs: Val, acc: Val) -> Val {
         xa_tref_hdr_types(tail(xs), acc)
     } else {
         xa_tref_hdr_types(tail(xs), cons(head(xs), acc))
+    }
+}
+
+/// Effect parameters `("!e" ...)` of a trait header read from the form alone (declaration-only: Pass A validates
+/// them with `xa-tref-hdr-eps`), so a unit's interface instantiates them without the trait record.
+pub fn xa_tref_hdr_evars(xs: Val, acc: Val) -> Val {
+    if pairp(xs).is_none() {
+        reverse(acc)
+    } else if al_truthy(&(xa_tref_evar_name(head(xs)))) {
+        xa_tref_hdr_evars(tail(xs), cons(string_downcase(head(xs).to_string()), acc))
+    } else {
+        xa_tref_hdr_evars(tail(xs), acc)
     }
 }
 
@@ -630,6 +642,27 @@ pub fn xa_tref_sigma_recs(recs: Val, sigma: Val, acc: Val) -> Val {
             xa_tref_put_nth(r4, 7, xa_tref_subst(nth(7, r), sigma), None)
         };
         xa_tref_sigma_recs(tail(recs), sigma, cons(r7, acc))
+    }
+}
+
+/// A `def` tail `(params [-> R] [clause] body ...)` instantiated at `sigma` as `xa-tref-sigma-recs` instantiates a
+/// method record: parameter and result types substituted, the clause in normal form (a pure one dropped, as a `def`
+/// may not spell `!pure`) and the body kept as written. A nil `sigma` keeps the tail unchanged.
+pub fn xa_tref_sig_tail(tl: Val, sigma: Val) -> Val {
+    if (sigma.is_none() || pairp(tl).is_none()) {
+        tl
+    } else {
+        let sig = xa_split_defun_sig(tail(tl));
+        let set_2 = (if al_truthy(&(nth(2, sig))) { xa_tref_norm(nth(3, sig), sigma) } else { None });
+        let rest = (if set_2.is_none() { nth(4, sig) } else { cons(xa_tref_render(set_2), nth(4, sig)) });
+        cons(
+            xa_tref_subst(head(tl), sigma),
+            if al_truthy(&(head(sig))) {
+                cons(sym("->"), cons(xa_tref_subst(nth(1, sig), sigma), rest))
+            } else {
+                rest
+            }
+        )
     }
 }
 
