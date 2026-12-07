@@ -416,3 +416,238 @@
       (values (if (null cfgs) masks (xav-amir-arg-masks-fix cfgs masks (fx+ 2 (fx* 16 nf))))
               (if (null edges) mvmap (xav-amir-mv-min-fix edges mvmap (fx+ 2 (fx* 3 nf))))
               icache))))
+
+;;; ---- Section 9c (AArch64): closure-environment summary (x9 live on entry, W7-4) ----
+;;; Computed once per AArch64 dump before any function is verified (xav-a64-verify-form-rt): a function that may read
+;;; the x9 it was entered with (a closure body taking its captured values from the closure in x9, or one forwarding x9
+;;; to such a body) is marked in the function-entry set, and xav-a64-sink-err / xav-a64-verify-fn then require a
+;;; guarded closure in x9 at every transfer into it and give its entry x9 the guarded-closure mark.
+
+;; True when transfer target `lbl` is a function of the dump that reads x9 on entry: fn-entries holds the key
+;; newline + `lbl` (xav-a64-env-fix; no function label starts with a newline, and a stray key could only add checks).
+(def- xav-a64-env-fn-p (lbl (env xai-str-set)) -> bool
+  (and (stringp lbl) (has env (cat "\n" lbl))))
+
+;; True when `ins` may read GPR x9: as a value operand (xav-a64-gpr-val-read-mask), a memory base or index register, or
+;; by a direct transfer to a function of `env` that reads x9 on entry.
+(def- xav-a64-x9-read-p ((ins list) (env xai-str-set)) -> bool
+  (let ((op (car ins)))
+    (or (not (fx= (fxand (xav-a64-gpr-val-read-mask ins) 512) 0))
+        (case op
+          ((ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldr-d ldr-s ldr-q
+            ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldur-d ldur-s ldur-q
+            ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
+            str-x str-w str-h str-b str-d str-s str-q stur-x stur-w stur-h stur-b stur-d stur-s stur-q
+            stlr-x stlr-w stlr-h stlr-b)
+           (equal (nth 2 ins) 9))
+          ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
+            str-rx str-rw str-rh str-rb str-rd str-rs str-rq)
+           (or (equal (nth 2 ins) 9) (equal (nth 3 ins) 9)))
+          ((stp-pre stp-off stp-d-off stp-q-off ldp-post ldp-off ldp-d-off ldp-q-off stlxr-x stlxr-w stlxr-h stlxr-b
+            casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
+            ldsetal-x ldsetal-w ldclral-x ldclral-w)
+           (equal (nth 3 ins) 9))
+          ((b bl) (xav-a64-env-fn-p (nth 1 ins) env))
+          ((bcond cbz cbnz) (xav-a64-env-fn-p (nth 2 ins) env))
+          ((tbz tbnz) (xav-a64-env-fn-p (nth 3 ins) env))
+          (else nil)))))
+
+;; Frame slot (x29-relative byte offset, at least -4096) a store `ins` spills x9 into (`stur-x 9 29 off`, or x9 in an
+;; `stp-off` pair through x29), else -1000000: a spill the same block restores untouched (xav-a64-x9-restored-p) only
+;; saves x9 around a call (the compiler's slow-path allocation spills) and reads no environment.
+(def- xav-a64-x9-spill-slot ((ins list)) -> i64
+  (let ((op (car ins)))
+    (cond
+      ((and (or (eq op 'stur-x) (eq op 'str-x)) (equal (nth 1 ins) 9) (equal (nth 2 ins) 29) (fixnump (nth 3 ins)))
+       (nth 3 ins))
+      ((and (eq op 'stp-off) (equal (nth 3 ins) 29) (fixnump (nth 4 ins)) (not (equal (nth 1 ins) (nth 2 ins))))
+       (cond ((equal (nth 1 ins) 9) (fx* 8 (nth 4 ins))) ((equal (nth 2 ins) 9) (fx+ (fx* 8 (nth 4 ins)) 8)) (t -1000000)))
+      (t -1000000))))
+
+;; Frame byte range `(lo . hi)` accessed through x29 by a 64-bit or pair load/store `ins` (`nil` for any other op):
+;; used by xav-a64-x9-restore-idx to verify that nothing between an x9 save and its reload aliases or reads `slot`.
+(def- xav-a64-x29-slot-range ((ins list))
+  (let ((op (car ins)))
+    (cond
+      ((and (or (eq op 'ldur-x) (eq op 'ldr-x) (eq op 'ldur-d) (eq op 'ldr-d)
+                (eq op 'stur-x) (eq op 'str-x) (eq op 'stur-d) (eq op 'str-d))
+            (equal (nth 2 ins) 29) (fixnump (nth 3 ins)))
+       (cons (nth 3 ins) (fx+ (nth 3 ins) 8)))
+      ((and (or (eq op 'ldp-off) (eq op 'ldp-d-off) (eq op 'stp-off) (eq op 'stp-d-off))
+            (equal (nth 3 ins) 29) (fixnump (nth 4 ins)))
+       (let ((lo (fx* 8 (nth 4 ins)))) (cons lo (fx+ lo 16))))
+      (t nil))))
+
+;; True when `ins` is any AArch64 memory load or store instruction (other than the safe x29 64-bit/pair forms checked
+;; separately): rejecting all other memory ops inside an x9 save/reload window blocks partial-width loads/stores and
+;; pre-aliased-base reads of `slot`.
+(def- xav-a64-any-mem-p ((ins list)) -> bool
+  (case (car ins)
+    ((ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldr-d ldr-s ldr-q
+      ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldur-d ldur-s ldur-q
+      ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
+      ldp-post ldp-off ldp-d-off ldp-q-off
+      str-x str-w str-h str-b str-d str-s str-q
+      stur-x stur-w stur-h stur-b stur-d stur-s stur-q
+      str-rx str-rw str-rh str-rb str-rd str-rs str-rq
+      stp-pre stp-off stp-d-off stp-q-off
+      ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
+      stlr-x stlr-w stlr-h stlr-b stlxr-x stlxr-w stlxr-h stlxr-b
+      casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b
+      ldsetal-x ldsetal-w ldclral-x ldclral-w)
+     t)
+    (else nil)))
+
+;; Instruction index in `imap[i..e)` of the matching reload of x9 from frame slot `slot` (x29-relative), or -1 when
+;; not cleanly restored: rejects any overlapping x29 load/store, any other memory op (blocking partial-width and
+;; aliased-x29 accesses to `slot`), any x9 read, any x29 write/alias, rt_tail_guard, or control-flow op in between.
+(def- xav-a64-x9-restore-idx ((imap vec) (i i64) (e i64) (slot i64) (env xai-str-set)) -> i64
+  (if (fx>= i e)
+    -1
+    (let* ((ins (at imap i))
+           (op (car ins))
+           (rng (xav-a64-x29-slot-range ins))
+           (lo (if (pairp rng) (car rng) -1000000))
+           (hi (if (pairp rng) (cdr rng) -1000000)))
+      (cond
+        ((and (or (eq op 'ldur-x) (eq op 'ldr-x)) (equal (nth 1 ins) 9) (fx= lo slot)) i)
+        ((and (eq op 'ldp-off) (equal (nth 1 ins) 9) (not (equal (nth 2 ins) 9)) (fx= lo slot)) i)
+        ((and (eq op 'ldp-off) (equal (nth 2 ins) 9) (not (equal (nth 1 ins) 9)) (fx= (fx+ lo 8) slot)) i)
+        ((and (pairp rng) (fx< lo (fx+ slot 8)) (fx> hi slot)) -1)
+        ((and (not (pairp rng)) (xav-a64-any-mem-p ins)) -1)
+        ((and (not (pairp rng)) (not (fx= (fxand (xav-a64-gpr-val-read-mask ins) (xav-bit 29)) 0))) -1)
+        ((xav-a64-x9-read-p ins env) -1)
+        ((and (eq op 'adr-lbl) (equal (nth 1 ins) 10)) -1)
+        ((and (or (eq op 'b) (eq op 'bl)) (equal (nth 1 ins) "rt_tail_guard")) -1)
+        ((not (fx= (fxand (xav-a64-gpr-write-mask ins) (xav-bit 29)) 0)) -1)
+        ((or (eq op 'lbl) (eq op 'b) (eq op 'br) (eq op 'ret)
+             (eq op 'bcond) (eq op 'cbz) (eq op 'cbnz) (eq op 'tbz) (eq op 'tbnz)) -1)
+        (t (xav-a64-x9-restore-idx imap (fx+ i 1) e slot env))))))
+
+;; x9 effect of the instructions `imap[i..e)` of a block: 1 when one may read the x9 the block was entered with
+;; (xav-a64-x9-read-p, or a rt_tail_guard transfer while x10 holds a same-block `adr-lbl` of an x9 reader, `x10e`),
+;; 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block is treated
+;; as a pass-through (jumping past the matching reload so any subsequent read of x9 is still detected).
+(def- xav-a64-x9-blk-eff ((imap vec) (i i64) (e i64) (env xai-str-set) (x10e bool)) -> i64
+  (if (fx>= i e)
+    0
+    (let* ((ins (at imap i))
+           (op (car ins))
+           (wm (xav-a64-gpr-write-mask ins))
+           (sl (xav-a64-x9-spill-slot ins))
+           (ri (if (fx>= sl -4096) (xav-a64-x9-restore-idx imap (fx+ i 1) e sl env) -1)))
+      (cond
+        ((fx>= ri 0) (xav-a64-x9-blk-eff imap (fx+ ri 1) e env x10e))
+        ((or (xav-a64-x9-read-p ins env)
+             (and x10e (or (eq op 'b) (eq op 'bl)) (equal (nth 1 ins) "rt_tail_guard")))
+         1)
+        ((not (fx= (fxand wm 512) 0)) 2)
+        (t (xav-a64-x9-blk-eff imap (fx+ i 1) e env
+             (cond
+               ((and (eq op 'adr-lbl) (equal (nth 1 ins) 10)) (xav-a64-env-fn-p (nth 2 ins) env))
+               ((not (fx= (fxand wm 1024) 0)) nil)
+               (t x10e))))))))
+
+;; CFG successors of block `b` (of `nb`, `bmap` holding `(s . e)` ranges) for the x9 liveness pre-pass: its local branch
+;; targets and fallthrough, the jump-table arms `jt` after a `br` (a `br` outside a verified dispatch leaves the
+;; function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
+(def- xav-a64-x9-succs ((imap vec) (bmap vec) (b i64) (nb i64) (l2b xai-str-int-map) (addr list) (jt list)) -> list
+  (let* ((ins (at imap (fx- (cdr (at bmap b)) 1)))
+         (op (car ins))
+         (tl (case op ((b) (nth 1 ins)) ((bcond cbz cbnz) (nth 2 ins)) ((tbz tbnz) (nth 3 ins)) (else nil)))
+         (tb (if (and (not (null tl)) (has l2b (xav-lbl-key tl))) (list (get l2b (xav-lbl-key tl))) nil))
+         (fall (if (fx< (fx+ b 1) nb) (list (fx+ b 1)) nil)))
+    (append addr
+      (case op
+        (b tb)
+        ((bcond cbz cbnz tbz tbnz) (append tb fall))
+        (br jt)
+        ((ret brk) nil)
+        (else fall)))))
+
+;; Blocks of the jump-table arm labels of the function's table metadata `jtbls` (`(xjtbl_* lbl ...)` lists).
+(def- xav-a64-jt-blks (jtbls (l2b xai-str-int-map) (acc list)) -> list
+  (if (not (pairp jtbls))
+    acc
+    (xav-a64-jt-blks (cdr jtbls) l2b
+      (if (pairp (car jtbls))
+        (xav-list-fold (lambda ((a list) l) -> list (if (has l2b (xav-lbl-key l)) (cons (get l2b (xav-lbl-key l)) a) a))
+          acc (cdr (car jtbls)))
+        acc))))
+
+;; Blocks of the local labels that `adr-lbl` / `adr-lbl-add` in `imap[i..n)` take the address of.
+(def- xav-a64-addr-blks ((imap vec) (i i64) (n i64) (l2b xai-str-int-map) (acc list)) -> list
+  (if (fx>= i n)
+    acc
+    (let ((ins (at imap i)))
+      (xav-a64-addr-blks imap (fx+ i 1) n l2b
+        (if (and (or (eq (car ins) 'adr-lbl) (eq (car ins) 'adr-lbl-add)) (has l2b (xav-lbl-key (nth 2 ins))))
+          (cons (get l2b (xav-lbl-key (nth 2 ins))) acc)
+          acc)))))
+
+;; One backward pass of the x9 liveness of a function: the blocks from `b` down to 0 joining `live` (a set), returning
+;; `(values live changed)`.
+(def- xav-a64-x9-pass ((cfg list) (b i64) (env xai-str-set) (live xai-int-set) (changed bool)) -> (values xai-int-set bool)
+  (if (fx< b 0)
+    (values live changed)
+    (let* ((imap (nth 0 cfg)) (bmap (nth 1 cfg)) (nb (nth 2 cfg)) (l2b (nth 3 cfg)) (addr (nth 4 cfg)) (jt (nth 5 cfg))
+           (eff (if (has live b) 3 (xav-a64-x9-blk-eff imap (car (at bmap b)) (cdr (at bmap b)) env nil)))
+           (on (or (fx= eff 1)
+                   (and (fx= eff 0)
+                        (xav-list-fold (lambda ((acc bool) (sb i64)) -> bool (or acc (has live sb))) nil
+                          (xav-a64-x9-succs imap bmap b nb l2b addr jt))))))
+      (if (and (not (fx= eff 3)) on)
+        (xav-a64-x9-pass cfg (fx- b 1) env (put live b t) t)
+        (xav-a64-x9-pass cfg (fx- b 1) env live changed)))))
+
+;; True when the function of `cfg` (xav-a64-x9-cfg) may read the x9 it was entered with on some path (backward passes
+;; until no block changes; a pass budget `k` that runs out answers t, fail closed).
+(def- xav-a64-x9-live-in-p ((cfg list) (env xai-str-set) (live xai-int-set) (k i64)) -> bool
+  (bind (nlive ch) (xav-a64-x9-pass cfg (fx- (nth 2 cfg) 1) env live nil)
+    (cond
+      ((has nlive 0) t)
+      ((not ch) nil)
+      ((fx> k 0) (xav-a64-x9-live-in-p cfg env nlive (fx- k 1)))
+      (t t))))
+
+;; Liveness CFG `(imap bmap nb l2b addr jt)` of the function entry `fe`, or nil when it is malformed or fails the
+;; operand pre-check (xav-a64-verify-fn rejects it then).
+(def- xav-a64-x9-cfg (fe) -> list
+  (if (not (and (pairp fe) (fx>= (xav-list-len fe) 5) (stringp (nth 0 fe)) (pairp (nth 4 fe))))
+    nil
+    (let* ((insts (nth 4 fe))
+           (imap (apply vec insts))
+           (n (vec-len imap)))
+      (if (not (equal (xav-a64-precheck-loop imap 0 n nil (nth 0 fe)) ""))
+        nil
+        (let* ((ix (xav-a64-index-loop insts 0 0 0 nil nil (map) (map)))
+               (bmap (apply vec (nth 0 ix)))
+               (l2b (nth 1 ix)))
+          (list imap bmap (vec-len bmap) l2b (xav-a64-addr-blks imap 0 n l2b nil)
+                (xav-a64-jt-blks (if (fx>= (xav-list-len fe) 6) (nth 5 fe) nil) l2b nil)))))))
+
+;; One round of the inter-procedural x9 summary: mark in `env` (xav-a64-env-fn-p) every function of `cfgs` (`(name . cfg)` pairs)
+;; that reads x9 on entry, transfers to such a function included; `(values env changed)`.
+(def- xav-a64-env-round ((cfgs list) (env xai-str-set) (changed bool)) -> (values xai-str-set bool)
+  (if (null cfgs)
+    (values env changed)
+    (let* ((nm (car (car cfgs)))
+           (cfg (cdr (car cfgs))))
+      (if (or (null cfg) (xav-a64-env-fn-p nm env) (not (xav-a64-x9-live-in-p cfg env (map) (fx+ (nth 2 cfg) 2))))
+        (xav-a64-env-round (cdr cfgs) env changed)
+        (xav-a64-env-round (cdr cfgs) (put env (cat "\n" nm) t) t)))))
+
+;; Function entries `entries` of dump functions `fents` marked (xav-a64-env-fn-p) for each function that reads x9 (its closure
+;; environment) on entry, a least fixed point over direct and tail transfers bounded by `k` rounds. A function that
+;; loads through or computes from its entry x9 is found in the first round; a summary that has not converged can only
+;; miss functions that merely forward x9 to a reader, whose own forwarding transfer then fails xav-a64-sink-err, so it
+;; never accepts more.
+(def- xav-a64-env-fix (fents (entries xai-str-set) (k i64)) -> xai-str-set
+  (xav-a64-env-fix-loop (xav-list-fold (lambda ((acc list) fe) -> list (cons (cons (car fe) (xav-a64-x9-cfg fe)) acc)) nil
+                          (if (pairp fents) fents nil))
+    entries k))
+
+;; Iterate xav-a64-env-round from `env` until no function changes or `k` rounds ran.
+(def- xav-a64-env-fix-loop ((cfgs list) (env xai-str-set) (k i64)) -> xai-str-set
+  (bind (env2 ch) (xav-a64-env-round cfgs env nil)
+    (if (and ch (fx> k 0)) (xav-a64-env-fix-loop cfgs env2 (fx- k 1)) env2)))

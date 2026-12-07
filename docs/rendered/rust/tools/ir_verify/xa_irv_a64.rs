@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 140 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 147 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -1136,7 +1136,7 @@ fn xav_a64_gpr_val_read_mask(ins: Vec<Val>) -> i64 {
     }
 }
 
-/// Construct a 29-slot AArch64 abstract state vector:
+/// Construct a 30-slot AArch64 abstract state vector:
 ///   0:sp-off 1:framed 2:fp-saved 3:fp-off 4:cs-dirty (bits 0..6 x19..x25, 7..14 d8..d15)
 ///   5:cs-saves (keys 19..25 GPR, 108..115 d8..d15) 6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
 ///   13:consts 14:tc-ptrs 15:stk-ptrs 16:unk-m 17:ctop-m 18:ccand-m 19:crec-m
@@ -1147,9 +1147,11 @@ fn xav_a64_gpr_val_read_mask(ins: Vec<Val>) -> i64 {
 ///   26:hstk (own installed catch handlers: nil never installed, (h (blk sp fp) ...) innermost first, or unk)
 ///   27:ftop-m (GPRs holding the current catch top, loaded from [x28 + 208] since the last catch-top store or call)
 ///   28:fsa-m (FP/SIMD registers v0..v31 holding bits derived from a static label address)
+///   29:fuel-m (sandbox fuel copies, xav-a64-step-fuel: bits 0..29 x0..x29 equal [x28 + 328], bits 30..59 x0..x29
+///      hold it minus a positive immediate)
 ///   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop)
 // local
-fn xav_a64_mk_st(sp_off: i64, framed: Val, fp_saved: Val, fp_off: i64, cs_dirty: i64, cs_saves: XaiIntIntMap, ubnds: XaiIntIntMap, um: i64, hp_pre: XaiIntIntMap, hp_cand: i64, hp_rem: i64, clo_m: i64, clofn_m: i64, consts: XaiIntIntMap, tc_ptrs: XaiIntIntMap, stk_ptrs: XaiIntIntMap, unk_m: i64, ctop_m: i64, ccand_m: i64, crec_m: i64, flags: i64, x9_save_sp: i64, elig_m: i64, eslots: XaiIntIntMap, tcf: XaiIntIntMap, sa_m: i64, hstk: Val, ftop_m: i64, fsa_m: i64) -> Vec<Val> {
+fn xav_a64_mk_st(sp_off: i64, framed: Val, fp_saved: Val, fp_off: i64, cs_dirty: i64, cs_saves: XaiIntIntMap, ubnds: XaiIntIntMap, um: i64, hp_pre: XaiIntIntMap, hp_cand: i64, hp_rem: i64, clo_m: i64, clofn_m: i64, consts: XaiIntIntMap, tc_ptrs: XaiIntIntMap, stk_ptrs: XaiIntIntMap, unk_m: i64, ctop_m: i64, ccand_m: i64, crec_m: i64, flags: i64, x9_save_sp: i64, elig_m: i64, eslots: XaiIntIntMap, tcf: XaiIntIntMap, sa_m: i64, hstk: Val, ftop_m: i64, fsa_m: i64, fuel_m: i64) -> Vec<Val> {
     vec![
         sp_off,
         framed,
@@ -1179,7 +1181,8 @@ fn xav_a64_mk_st(sp_off: i64, framed: Val, fp_saved: Val, fp_off: i64, cs_dirty:
         sa_m,
         hstk,
         ftop_m,
-        fsa_m
+        fsa_m,
+        fuel_m
     ]
 }
 
@@ -1187,7 +1190,7 @@ fn xav_a64_mk_st(sp_off: i64, framed: Val, fp_saved: Val, fp_off: i64, cs_dirty:
 /// parameter registers x0..x7 closure-eligible).
 // local
 fn xav_a64_entry_st() -> Vec<Val> {
-    xav_a64_mk_st(0, None, None, 0, 0, HashMap::new(), HashMap::new(), 0, HashMap::new(), 0, 0, 0, 0, HashMap::new(), map_put(HashMap::new(), 28, 0), HashMap::new(), 0, 0, 0, 0, 0, 0, 255, HashMap::new(), HashMap::new(), 0, None, 0, 0)
+    xav_a64_mk_st(0, None, None, 0, 0, HashMap::new(), HashMap::new(), 0, HashMap::new(), 0, 0, 0, 0, HashMap::new(), map_put(HashMap::new(), 28, 0), HashMap::new(), 0, 0, 0, 0, 0, 0, 255, HashMap::new(), HashMap::new(), 0, None, 0, 0, 0)
 }
 
 /// True when catch-handler stack `h` may hold a record this function installed (or is unknown), so the frame must not
@@ -1334,14 +1337,18 @@ fn xav_a64_st_eq_p(a: Vec<Val>, b: Vec<Val>) -> bool {
                                                                             if (al_at(a, 26) == al_at(b, 26)) {
                                                                                 if (al_at(a, 27) == al_at(b, 27)) {
                                                                                     if (al_at(a, 28) == al_at(b, 28)) {
-                                                                                        if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 23), al_at(b, 23)))) {
-                                                                                            if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 24), al_at(b, 24)))) {
-                                                                                                if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 5), al_at(b, 5)))) {
-                                                                                                    if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 6), al_at(b, 6)))) {
-                                                                                                        if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 8), al_at(b, 8)))) {
-                                                                                                            if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 13), al_at(b, 13)))) {
-                                                                                                                if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 14), al_at(b, 14)))) {
-                                                                                                                    xav_a64_imap_eq_p(al_at(a, 15), al_at(b, 15))
+                                                                                        if (al_at(a, 29) == al_at(b, 29)) {
+                                                                                            if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 23), al_at(b, 23)))) {
+                                                                                                if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 24), al_at(b, 24)))) {
+                                                                                                    if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 5), al_at(b, 5)))) {
+                                                                                                        if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 6), al_at(b, 6)))) {
+                                                                                                            if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 8), al_at(b, 8)))) {
+                                                                                                                if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 13), al_at(b, 13)))) {
+                                                                                                                    if al_truthy(&(xav_a64_imap_eq_p(al_at(a, 14), al_at(b, 14)))) {
+                                                                                                                        xav_a64_imap_eq_p(al_at(a, 15), al_at(b, 15))
+                                                                                                                    } else {
+                                                                                                                        None
+                                                                                                                    }
                                                                                                                 } else {
                                                                                                                     None
                                                                                                                 }
@@ -1557,7 +1564,7 @@ fn xav_a64_st_merge(a: Vec<Val>, b: Vec<Val>, fn_name: String, blk: i64) -> (boo
             }
         };
         let (nelig, neslots, ntcf) = xav_a64_elig_merge(a, b);
-        (true, xav_a64_mk_st(al_at(a, 0), al_at(a, 1), al_at(a, 2), al_at(a, 3), (al_at(a, 4) | al_at(b, 4)), cs_saves, nu, num, hp_pre, (al_at(a, 9) & al_at(b, 9)), hp_rem, (al_at(a, 11) & al_at(b, 11)), (al_at(a, 12) & al_at(b, 12)), consts, ntc, nstk, unk3, (al_at(a, 17) & al_at(b, 17)), (al_at(a, 18) & al_at(b, 18)), ncrec, nflags, nx9s, nelig, neslots, ntcf, (al_at(a, 25) | al_at(b, 25)), xav_a64_hstk_merge(al_at(a, 26), al_at(b, 26)), (al_at(a, 27) & al_at(b, 27)), (al_at(a, 28) | al_at(b, 28))), "")
+        (true, xav_a64_mk_st(al_at(a, 0), al_at(a, 1), al_at(a, 2), al_at(a, 3), (al_at(a, 4) | al_at(b, 4)), cs_saves, nu, num, hp_pre, (al_at(a, 9) & al_at(b, 9)), hp_rem, (al_at(a, 11) & al_at(b, 11)), (al_at(a, 12) & al_at(b, 12)), consts, ntc, nstk, unk3, (al_at(a, 17) & al_at(b, 17)), (al_at(a, 18) & al_at(b, 18)), ncrec, nflags, nx9s, nelig, neslots, ntcf, (al_at(a, 25) | al_at(b, 25)), xav_a64_hstk_merge(al_at(a, 26), al_at(b, 26)), (al_at(a, 27) & al_at(b, 27)), (al_at(a, 28) | al_at(b, 28)), (al_at(a, 29) & al_at(b, 29))), "")
     }
 }
 
@@ -1881,6 +1888,164 @@ fn xav_a64_crec_install_src_p(rt: i64, st: Vec<Val>) -> bool {
     )
 }
 
+/// True when `[base + disp]` is the thread-context word at byte offset `off` in state `st` (through x28 or an exact
+/// `tc-ptrs` copy of it).
+// local
+fn xav_a64_tc_off_p(st: Vec<Val>, base: Val, disp: Val, off: i64) -> bool {
+    if al_truthy(&(fixnump(base))) {
+        if al_truthy(&(fixnump(disp))) {
+            (
+                ((base == 28) && (disp == off)) ||
+                ((al_at(st, 14)).contains_key(base) && (al_wrap(((al_at(st, 14)).get(base) + disp)) == off))
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when TC store `ins` at offset `elo` may write the sandbox fuel word: only a whole `str-x` / `stur-x` of a GPR
+/// holding the current fuel minus a positive immediate (fuel-m bits 30..59), the compiler's fuel tick, so guest code
+/// can never reset or raise its own budget (W6-A R3).
+// local
+fn xav_a64_fuel_store_ok_p(ins: Vec<Val>, st: Vec<Val>, elo: i64) -> bool {
+    let rt = nth(1, ins);
+    if (al_eq(head(ins), sym("str-x")) || al_eq(head(ins), sym("stur-x"))) {
+        if (elo == 328) {
+            if al_truthy(&(fixnump(rt))) {
+                ((rt < 30) && (!(((al_at(st, 29) >> 30) & xav_bit(rt)) == 0)))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when local label `lbl` of `imap` starts a block whose first instruction calls or branches to
+/// rt_sandbox_fuel_err (a cold fuel-exhaustion stub).
+// local
+fn xav_a64_fuel_stub_p(imap: Vec<Val>, lbl: Val, i: i64, n: i64) -> bool {
+    if (i >= n) {
+        None
+    } else if al_truthy(&({
+        let ins = al_at(imap, i);
+        (al_eq(head(ins), sym("lbl")) && (xav_lbl_key(nth(1, ins)) == xav_lbl_key(lbl)))
+    })) {
+        let j = xav_a64_skip_lbl_idx(imap, al_wrap((i + 1)), n);
+        if (j < n) {
+            {
+                let nx = al_at(imap, j);
+                (
+                    (al_eq(head(nx), sym("bl")) || al_eq(head(nx), sym("b"))) &&
+                    (nth(1, nx) == "rt_sandbox_fuel_err")
+                )
+            }
+        } else {
+            None
+        }
+    } else {
+        xav_a64_fuel_stub_p(imap, lbl, al_wrap((i + 1)), n)
+    }
+}
+
+/// First index at or after `i` (below `n`) of `imap` that is no `lbl` pseudo-instruction.
+// local
+fn xav_a64_skip_lbl_idx(imap: Vec<Val>, i: i64, n: i64) -> i64 {
+    if ((i < n) && al_eq(head(al_at(imap, i)), sym("lbl"))) {
+        xav_a64_skip_lbl_idx(imap, al_wrap((i + 1)), n)
+    } else {
+        i
+    }
+}
+
+/// Fuel tick shape check of instruction `i` of block `[s, ..)` in state `st` (before it): "" unless it stores to the
+/// fuel word [x28 + 328] without the instruction before it being the `subs-i` that produced the stored register (its
+/// flags reach the check) and the one after it `b.lt` to rt_sandbox_fuel_err or a cold stub calling it, the compiler
+/// fuel tick; without that trap a guest could keep storing smaller budgets past zero until the signed fuel wraps.
+// local
+fn xav_a64_fuel_tick_err(imap: Vec<Val>, s: i64, i: i64, st: Vec<Val>, fn_name: String) -> String {
+    let ins = al_at(imap, i);
+    if (!((al_eq(head(ins), sym("str-x")) || al_eq(head(ins), sym("stur-x"))) &&
+        al_truthy(&(xav_a64_tc_off_p(st, nth(2, ins), nth(3, ins), 328))))) {
+        ""
+    } else {
+        let n = imap.len();
+        let rt = nth(1, ins);
+        let pv = (if (i > s) { al_at(imap, al_wrap((i - 1))) } else { vec![sym("none")] });
+        let nx = (if (al_wrap((i + 1)) < n) { al_at(imap, al_wrap((i + 1))) } else { vec![sym("none")] });
+        let tgt = (if al_eq(head(nx), sym("bcond")) { nth(2, nx) } else { None });
+        if (!(al_eq(head(pv), sym("subs-i")) && (nth(1, pv) == rt))) {
+            concat(fn_name, "@", i.to_string(), ": sandbox fuel [x28 + 328] store not directly after the subs-i of its fuel tick")
+        } else if (!(al_eq(head(nx), sym("bcond")) &&
+            ((nth(1, nx) == "lt") || (nth(1, nx) == "l")) &&
+            ((tgt == "rt_sandbox_fuel_err") || al_truthy(&(xav_a64_fuel_stub_p(imap, tgt, 0, n)))))) {
+            concat(fn_name, "@", i.to_string(), ": sandbox fuel [x28 + 328] store not directly followed by the b.lt", " rt_sandbox_fuel_err trap of its fuel tick")
+        } else {
+            ""
+        }
+    }
+}
+
+/// Sandbox fuel copies (slot 29) after `ins` from state `st` (`wmask` its GPR write mask): bits 0..29 mark x0..x29
+/// equal to the current fuel [x28 + 328] (a qword load of it, or a copy), bits 30..59 mark them holding it minus a
+/// positive immediate (one flag-setting `subs-i` of a current-fuel copy, the compiler tick, or a copy); the fuel store
+/// leaves its source the only copy equal to the new fuel, and a call (whose callee ticks the fuel) or any other write
+/// drops the marks.
+// local
+fn xav_a64_step_fuel(ins: Vec<Val>, st: Vec<Val>, wmask: i64) -> i64 {
+    let op = head(ins);
+    let fm = al_at(st, 29);
+    let keep = ((wmask ^ -1) & 1073741823);
+    let f0 = ((fm & keep) | al_wrap((((fm >> 30) & keep) << 30)));
+    let __xar_case_k = op;
+    if __xar_case_k == sym("bl") || __xar_case_k == sym("blr") {
+        0
+    } else if __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldur-x") {
+        let rd = nth(1, ins);
+        if (al_truthy(&(fixnump(rd))) &&
+            (rd < 30) &&
+            al_truthy(&(xav_a64_tc_off_p(st, nth(2, ins), nth(3, ins), 328)))) {
+            (f0 | xav_bit(rd))
+        } else {
+            f0
+        }
+    } else if __xar_case_k == sym("subs-i") {
+        let rd = nth(1, ins);
+        let rn = nth(2, ins);
+        let k = nth(3, ins);
+        if ((rd < 30) && (rn < 30) && al_truthy(&(fixnump(k))) && (k >= 1) && (!((fm & xav_bit(rn)) == 0))) {
+            (f0 | al_wrap((xav_bit(rd) << 30)))
+        } else {
+            f0
+        }
+    } else if __xar_case_k == sym("mov-rr") {
+        let rd = nth(1, ins);
+        let rn = nth(2, ins);
+        if ((rd < 30) && (rn < 30)) {
+            (f0 | ((if ((fm & xav_bit(rn)) == 0) { 0 } else { xav_bit(rd) }) | (if (((fm >> 30) & xav_bit(rn)) == 0) { 0 } else { al_wrap((xav_bit(rd) << 30)) })))
+        } else {
+            f0
+        }
+    } else if __xar_case_k == sym("str-x") || __xar_case_k == sym("stur-x") {
+        let rt = nth(1, ins);
+        if (al_truthy(&(fixnump(rt))) &&
+            (rt < 30) &&
+            al_truthy(&(xav_a64_tc_off_p(st, nth(2, ins), nth(3, ins), 328)))) {
+            xav_bit(rt)
+        } else {
+            f0
+        }
+    } else {
+        f0
+    }
+}
+
 /// Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, or `unk-m`
 /// for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, and pointer escape.
 // local
@@ -1942,6 +2107,8 @@ fn xav_a64_check_store(ins: Vec<Val>, st: Vec<Val>, strict_p: bool, fn_name: Str
                 let ehi = al_wrap((boff + hi));
                 if (!(al_truthy(&(xav_a64_tc_store_span_ok_p(elo, ehi, strict_p))))) {
                     concat(fn_name, "@", idx.to_string(), ": forbidden write to private TC slot [x28 + ", elo.to_string(), "]")
+                } else if ((elo < 336) && (ehi > 328) && (!(al_truthy(&(xav_a64_fuel_store_ok_p(ins, st, elo)))))) {
+                    concat(fn_name, "@", idx.to_string(), ": sandbox fuel [x28 + 328] written with a value that is not the current", " fuel minus a positive immediate")
                 } else if ((elo < 8736) &&
                     (ehi > 8704) &&
                     (!(al_truthy(&(xav_a64_crec_store_ok_p(ins, al_wrap((elo - 8704)), st)))))) {
@@ -2868,6 +3035,14 @@ fn xav_a64_fn_entry_mark() -> i64 {
     -1152921504606846973
 }
 
+/// Marker value in `consts` of a register holding the address of a verified function entry that reads x9 as its
+/// closure environment (xav-a64-env-fn-p): a legal rt_alloc_clo code pointer, and a rt_tail_guard target only
+/// while x9 is a guarded closure.
+// local
+fn xav_a64_env_entry_mark() -> i64 {
+    -1152921504606846972
+}
+
 /// Marker value in `consts` of a register holding the address of a closure dispatcher of kind `k` (xav-a64-clo-disp-kind)
 /// from `adr-lbl`: a legal rt_tail_guard target only when xav-a64-clo-disp-ok-p holds, never closure code.
 // local
@@ -2890,6 +3065,8 @@ fn xav_a64_code_addr_mark(lbl: Val, fn_entries: XaiStrSet, strict_p: bool) -> i6
         0
     } else if (xav_a64_clo_disp_kind(lbl) > 0) {
         xav_a64_disp_mark(xav_a64_clo_disp_kind(lbl))
+    } else if al_truthy(&(xav_a64_env_fn_p(lbl, fn_entries))) {
+        xav_a64_env_entry_mark()
     } else {
         xav_a64_fn_entry_mark()
     }
@@ -3400,10 +3577,12 @@ fn xav_a64_clo_disp_ok_p(k: i64, st: Vec<Val>) -> bool {
 /// (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
 /// rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry.
 // local
-fn xav_a64_sink_err(tgt: Val, st: Vec<Val>, fn_name: String, idx: i64) -> String {
+fn xav_a64_sink_err(tgt: Val, st: Vec<Val>, fn_entries: XaiStrSet, fn_name: String, idx: i64) -> String {
     let consts = al_at(st, 13);
     if (!stringp(tgt)) {
         ""
+    } else if (al_truthy(&(xav_a64_env_fn_p(tgt, fn_entries))) && ((al_at(st, 11) & xav_bit(9)) == 0)) {
+        concat(fn_name, "@", idx.to_string(), ": function ", tgt, " reads x9 as its closure environment but is entered with an x9 that is not a guarded closure")
     } else if (xav_a64_clo_disp_kind(tgt) > 0) {
         if al_truthy(&(xav_a64_clo_disp_ok_p(xav_a64_clo_disp_kind(tgt), st))) {
             ""
@@ -3411,7 +3590,8 @@ fn xav_a64_sink_err(tgt: Val, st: Vec<Val>, fn_name: String, idx: i64) -> String
             concat(fn_name, "@", idx.to_string(), ": closure dispatcher ", tgt, " called with an unverified closure value in ", (if (xav_a64_clo_disp_kind(tgt) == 1) { "x0" } else { "argv[0]" }))
         }
     } else if (tgt == "rt_alloc_clo") {
-        if (consts.contains_key(0) && (consts.get(0) == xav_a64_fn_entry_mark())) {
+        if (consts.contains_key(0) &&
+            ((consts.get(0) == xav_a64_fn_entry_mark()) || (consts.get(0) == xav_a64_env_entry_mark()))) {
             ""
         } else {
             concat(fn_name, "@", idx.to_string(), ": rt_alloc_clo code pointer x0 is not a verified function entry")
@@ -3420,6 +3600,7 @@ fn xav_a64_sink_err(tgt: Val, st: Vec<Val>, fn_name: String, idx: i64) -> String
         let m10 = al_map_get_or(consts, 10, 0);
         if (((!((al_at(st, 12) & xav_bit(10)) == 0)) && (!((al_at(st, 11) & xav_bit(9)) == 0))) ||
             (m10 == xav_a64_fn_entry_mark()) ||
+            ((m10 == xav_a64_env_entry_mark()) && (!((al_at(st, 11) & xav_bit(9)) == 0))) ||
             ((m10 == xav_a64_disp_mark(1)) && al_truthy(&(xav_a64_clo_disp_ok_p(1, st)))) ||
             ((m10 == xav_a64_disp_mark(2)) && al_truthy(&(xav_a64_clo_disp_ok_p(2, st))))) {
             ""
@@ -3438,7 +3619,7 @@ fn xav_a64_check_inst_policy(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet,
     if al_eq(op, sym("bl")) {
         let pe = xav_a64_target_policy_err(nth(1, ins), fn_entries, strict_p, fn_name, idx);
         if (pe == "") {
-            xav_a64_sink_err(nth(1, ins), st, fn_name, idx)
+            xav_a64_sink_err(nth(1, ins), st, fn_entries, fn_name, idx)
         } else {
             pe
         }
@@ -3591,7 +3772,7 @@ fn xav_a64_step_inst(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_l
                 let (clo_m, clofn_m, nelig) = xav_a64_step_clo(ins, st, wmask, nconsts);
                 let (neslots, ntcf) = xav_a64_step_words(ins, st, nsp);
                 let (f2, nx9s) = xav_a64_step_x9_save(ins, st, wmask, nsp, f1);
-                (true, xav_a64_mk_st(nsp, nfr, nfps, nfpo, ndirty, nsaves, nub, num, nhp_pre, hp_cand, nhp_rem, clo_m, clofn_m, nconsts, ntc, nstk, nunk, nctop, nccand, ncrec, f2, nx9s, nelig, neslots, ntcf, xav_a64_step_sa(ins, st, wmask), al_at(st, 26), xav_a64_step_ftop(ins, st, wmask), xav_a64_step_fsa(ins, st)), "")
+                (true, xav_a64_mk_st(nsp, nfr, nfps, nfpo, ndirty, nsaves, nub, num, nhp_pre, hp_cand, nhp_rem, clo_m, clofn_m, nconsts, ntc, nstk, nunk, nctop, nccand, ncrec, f2, nx9s, nelig, neslots, ntcf, xav_a64_step_sa(ins, st, wmask), al_at(st, 26), xav_a64_step_ftop(ins, st, wmask), xav_a64_step_fsa(ins, st), xav_a64_step_fuel(ins, st, wmask)), "")
             }
         }
     }
@@ -3650,7 +3831,7 @@ fn xav_a64_precheck_loop(imap: Vec<Val>, i: i64, n: i64, prev_trap_bl: bool, fn_
     }
 }
 
-/// Clone an AArch64 29-slot abstract state vector for an edge refinement.
+/// Clone an AArch64 30-slot abstract state vector for an edge refinement.
 // local
 fn xav_a64_st_clone(st: Vec<Val>) -> Vec<Val> {
     vec![
@@ -3682,7 +3863,8 @@ fn xav_a64_st_clone(st: Vec<Val>) -> Vec<Val> {
         al_at(st, 25),
         al_at(st, 26),
         al_at(st, 27),
-        al_at(st, 28)
+        al_at(st, 28),
+        al_at(st, 29)
     ]
 }
 
@@ -4028,7 +4210,7 @@ fn xav_a64_unwind_edges(st: Vec<Val>, h: Val, fn_name: String, idx: i64) -> (boo
                         al_at(st, 23)
                     } else {
                         xav_a64_del_below_loop(map_keys(al_at(st, 23)), al_at(st, 23), hsp)
-                    }, al_at(st, 24), (al_at(st, 25) & 66584576), cons(sym("h"), tail(tail(h))), 0, (al_at(st, 28) & 65280))
+                    }, al_at(st, 24), (al_at(st, 25) & 66584576), cons(sym("h"), tail(tail(h))), 0, (al_at(st, 28) & 65280), 0)
                 )
             ], "")
         }
@@ -4141,8 +4323,8 @@ fn xav_a64_step_blk_body(imap: Vec<Val>, s: i64, i: i64, lim: i64, st: Vec<Val>,
         let next_brk = ((al_wrap((i + 1)) < imap.len()) && (al_at(imap, al_wrap((i + 1))) == vec![sym("brk"), 0]));
         let k = xav_a64_catch_enter_k(imap, s, lim, i);
         let (ok, nst, err) = xav_a64_step_inst(ins, st, fn_entries, local_lbls, strict_p, fn_name, i, next_brk, (k >= 0));
-        if (!al_truthy(&(ok))) {
-            (None, st, err, acc, None)
+        if ((!al_truthy(&(ok))) || (!(xav_a64_fuel_tick_err(imap, s, i, st, fn_name) == ""))) {
+            (None, st, (if (!al_truthy(&(ok))) { err } else { xav_a64_fuel_tick_err(imap, s, i, st, fn_name) }), acc, None)
         } else {
             let (okc, nst2, errc, edges) = xav_a64_catch_step(ins, st, nst, imap, s, k, i, l2b, fn_name);
             let acc1 = (if edges.is_none() { acc } else { append(edges, acc) });
@@ -4182,7 +4364,7 @@ fn xav_a64_step_term(imap: Vec<Val>, b: i64, nb: i64, s: i64, e: i64, st: Vec<Va
             (None, None, concat(fn_name, "@", i0.to_string(), ": branch to undefined local label: ", tgt.to_string()))
         } else {
             let pe = xav_a64_target_policy_err(tgt, fn_entries, strict_p, fn_name, i0);
-            let se = xav_a64_sink_err(tgt, st, fn_name, i0);
+            let se = xav_a64_sink_err(tgt, st, fn_entries, fn_name, i0);
             if (!(pe == "")) {
                 (None, None, pe)
             } else if (!(se == "")) {
@@ -4211,7 +4393,7 @@ fn xav_a64_step_term(imap: Vec<Val>, b: i64, nb: i64, s: i64, e: i64, st: Vec<Va
                 (None, None, concat(fn_name, "@", i0.to_string(), ": conditional branch to undefined local label: ", tgt.to_string()))
             } else {
                 let pe = xav_a64_target_policy_err(tgt, fn_entries, strict_p, fn_name, i0);
-                let se = xav_a64_sink_err(tgt, st_t, fn_name, i0);
+                let se = xav_a64_sink_err(tgt, st_t, fn_entries, fn_name, i0);
                 if (!(pe == "")) {
                     (None, None, pe)
                 } else if (!(se == "")) {
@@ -4438,7 +4620,11 @@ pub fn xav_a64_verify_fn(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool) 
                     let llbls = nth(2, ix);
                     let nb = bmap.len();
                     let jtbl_m = xav_a64_build_jtbl_map(jtbls, HashMap::new());
-                    let in_map = map_put(HashMap::new(), 0, xav_a64_entry_st());
+                    let in_map = map_put(HashMap::new(), 0, if al_truthy(&(xav_a64_env_fn_p(fn_name, fn_entries))) {
+                        xav_a64_st_set_bit(xav_a64_entry_st(), 11, xav_bit(9))
+                    } else {
+                        xav_a64_entry_st()
+                    });
                     let (ok, msg) = xav_a64_wl_loop(vec![0], in_map, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, 0, al_wrap((256 + al_wrap((nb * 32)))));
                     (ok, msg, n)
                 }
@@ -4501,7 +4687,7 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
                 if (!dup.is_none()) {
                     (None, concat("[", mode, " A64-MIR] ", dup), al_wrap((nf_h + nf_l)), 0, 0)
                 } else {
-                    let entries = xav_a64_collect_entries(mir_fns, HashMap::new());
+                    let entries = xav_a64_env_fix(mir_fns, xav_a64_collect_entries(mir_fns, HashMap::new()), 64);
                     let (ok_m, msg_m, mf, mi) = xav_a64_verify_fns_loop(mir_fns, entries, strict_p, 0, 0);
                     if (!al_truthy(&(ok_m))) {
                         (None, concat("[", mode, " A64-MIR] ", msg_m), al_wrap((nf_h + nf_l)), mf, mi)

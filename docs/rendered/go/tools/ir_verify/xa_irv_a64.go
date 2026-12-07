@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 147 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1097,7 +1097,7 @@ func xavA64GprValReadMask(ins []any) int64 {
 	}
 }
 
-// Construct a 29-slot AArch64 abstract state vector:
+// Construct a 30-slot AArch64 abstract state vector:
 //   0:sp-off 1:framed 2:fp-saved 3:fp-off 4:cs-dirty (bits 0..6 x19..x25, 7..14 d8..d15)
 //   5:cs-saves (keys 19..25 GPR, 108..115 d8..d15) 6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
 //   13:consts 14:tc-ptrs 15:stk-ptrs 16:unk-m 17:ctop-m 18:ccand-m 19:crec-m
@@ -1108,9 +1108,11 @@ func xavA64GprValReadMask(ins []any) int64 {
 //   26:hstk (own installed catch handlers: nil never installed, (h (blk sp fp) ...) innermost first, or unk)
 //   27:ftop-m (GPRs holding the current catch top, loaded from [x28 + 208] since the last catch-top store or call)
 //   28:fsa-m (FP/SIMD registers v0..v31 holding bits derived from a static label address)
+//   29:fuel-m (sandbox fuel copies, xav-a64-step-fuel: bits 0..29 x0..x29 equal [x28 + 328], bits 30..59 x0..x29
+//      hold it minus a positive immediate)
 //   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop)
 // local
-func xavA64MkSt(spOff int64, framed any, fpSaved any, fpOff int64, csDirty int64, csSaves XaiIntIntMap, ubnds XaiIntIntMap, um int64, hpPre XaiIntIntMap, hpCand int64, hpRem int64, cloM int64, clofnM int64, consts XaiIntIntMap, tcPtrs XaiIntIntMap, stkPtrs XaiIntIntMap, unkM int64, ctopM int64, ccandM int64, crecM int64, flags int64, x9SaveSp int64, eligM int64, eslots XaiIntIntMap, tcf XaiIntIntMap, saM int64, hstk any, ftopM int64, fsaM int64) []any {
+func xavA64MkSt(spOff int64, framed any, fpSaved any, fpOff int64, csDirty int64, csSaves XaiIntIntMap, ubnds XaiIntIntMap, um int64, hpPre XaiIntIntMap, hpCand int64, hpRem int64, cloM int64, clofnM int64, consts XaiIntIntMap, tcPtrs XaiIntIntMap, stkPtrs XaiIntIntMap, unkM int64, ctopM int64, ccandM int64, crecM int64, flags int64, x9SaveSp int64, eligM int64, eslots XaiIntIntMap, tcf XaiIntIntMap, saM int64, hstk any, ftopM int64, fsaM int64, fuelM int64) []any {
 	return []any{
 		spOff,
 		framed,
@@ -1141,6 +1143,7 @@ func xavA64MkSt(spOff int64, framed any, fpSaved any, fpOff int64, csDirty int64
 		hstk,
 		ftopM,
 		fsaM,
+		fuelM,
 	}
 }
 
@@ -1176,6 +1179,7 @@ func xavA64EntrySt() []any {
 		map[any]any{},
 		0,
 		nil,
+		0,
 		0,
 		0,
 	)
@@ -1331,6 +1335,7 @@ func xavA64StEqP(a []any, b []any) bool {
 		alEqual(alAt(a, 26), alAt(b, 26)) &&
 		(alAt(a, 27) == alAt(b, 27)) &&
 		(alAt(a, 28) == alAt(b, 28)) &&
+		(alAt(a, 29) == alAt(b, 29)) &&
 		alTruthy(xavA64ImapEqP(alAt(a, 23), alAt(b, 23))) &&
 		alTruthy(xavA64ImapEqP(alAt(a, 24), alAt(b, 24))) &&
 		alTruthy(xavA64ImapEqP(alAt(a, 5), alAt(b, 5))) &&
@@ -1490,6 +1495,7 @@ func xavA64StMerge(a []any, b []any, fnName string, blk int64) (bool, []any, str
 			xavA64HstkMerge(alAt(a, 26), alAt(b, 26)),
 			(alAt(a, 27) & alAt(b, 27)),
 			(alAt(a, 28) | alAt(b, 28)),
+			(alAt(a, 29) & alAt(b, 29)),
 		), ""
 	}
 }
@@ -1760,6 +1766,144 @@ func xavA64CrecInstallSrcP(rt int64, st []any) bool {
 			(alHas(alAt(st, 14), rt) && (alGet(alAt(st, 14), rt) == 8704))))
 }
 
+// True when `[base + disp]` is the thread-context word at byte offset `off` in state `st` (through x28 or an exact
+// `tc-ptrs` copy of it).
+// local
+func xavA64TcOffP(st []any, base any, disp any, off int64) bool {
+	return (alTruthy(fixnump(base)) &&
+		alTruthy(fixnump(disp)) &&
+		(((base == 28) && (disp == off)) ||
+			(alHas(alAt(st, 14), base) && (alWrap((alGet(alAt(st, 14), base) + disp)) == off))))
+}
+
+// True when TC store `ins` at offset `elo` may write the sandbox fuel word: only a whole `str-x` / `stur-x` of a GPR
+// holding the current fuel minus a positive immediate (fuel-m bits 30..59), the compiler's fuel tick, so guest code
+// can never reset or raise its own budget (W6-A R3).
+// local
+func xavA64FuelStoreOkP(ins []any, st []any, elo int64) bool {
+	rt := nth(1, ins)
+	return ((alEq(alHead(ins), alSym("str-x")) || alEq(alHead(ins), alSym("stur-x"))) &&
+		(elo == 328) &&
+		alTruthy(fixnump(rt)) &&
+		(rt < 30) &&
+		(!((alShr(alAt(st, 29), 30) & xavBit(rt)) == 0)))
+}
+
+// True when local label `lbl` of `imap` starts a block whose first instruction calls or branches to
+// rt_sandbox_fuel_err (a cold fuel-exhaustion stub).
+// local
+func xavA64FuelStubP(imap []any, lbl any, i int64, n int64) bool {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		ins := alAt(imap, i)
+		return (alEq(alHead(ins), alSym("lbl")) && alEqual(xavLblKey(nth(1, ins)), xavLblKey(lbl)))
+	}()) {
+		j := xavA64SkipLblIdx(imap, alWrap((i + 1)), n)
+		return ((j < n) &&
+			alTruthy(func() any {
+				nx := alAt(imap, j)
+				return ((alEq(alHead(nx), alSym("bl")) || alEq(alHead(nx), alSym("b"))) &&
+					alEqual(nth(1, nx), "rt_sandbox_fuel_err"))
+			}()))
+	} else {
+		return xavA64FuelStubP(imap, lbl, alWrap((i + 1)), n)
+	}
+}
+
+// First index at or after `i` (below `n`) of `imap` that is no `lbl` pseudo-instruction.
+// local
+func xavA64SkipLblIdx(imap []any, i int64, n int64) int64 {
+	if ((i < n) && alEq(alHead(alAt(imap, i)), alSym("lbl"))) {
+		return xavA64SkipLblIdx(imap, alWrap((i + 1)), n)
+	} else {
+		return i
+	}
+}
+
+// Fuel tick shape check of instruction `i` of block `[s, ..)` in state `st` (before it): "" unless it stores to the
+// fuel word [x28 + 328] without the instruction before it being the `subs-i` that produced the stored register (its
+// flags reach the check) and the one after it `b.lt` to rt_sandbox_fuel_err or a cold stub calling it, the compiler
+// fuel tick; without that trap a guest could keep storing smaller budgets past zero until the signed fuel wraps.
+// local
+func xavA64FuelTickErr(imap []any, s int64, i int64, st []any, fnName string) string {
+	ins := alAt(imap, i)
+	if (!((alEq(alHead(ins), alSym("str-x")) || alEq(alHead(ins), alSym("stur-x"))) &&
+		alTruthy(xavA64TcOffP(st, nth(2, ins), nth(3, ins), 328)))) {
+		return ""
+	} else {
+		n := alLen(imap)
+		rt := nth(1, ins)
+		pv := func() any { if (i > s) { return alAt(imap, alWrap((i - 1))) }; return []any{alSym("none")} }()
+		nx := func() any { if (alWrap((i + 1)) < n) { return alAt(imap, alWrap((i + 1))) }; return []any{alSym("none")} }()
+		tgt := func() any { if alEq(alHead(nx), alSym("bcond")) { return nth(2, nx) }; return nil }()
+		if (!(alEq(alHead(pv), alSym("subs-i")) && alEqual(nth(1, pv), rt))) {
+			return alCat(fnName, "@", alStr(i), ": sandbox fuel [x28 + 328] store not directly after the subs-i of its fuel tick")
+		} else if (!(alEq(alHead(nx), alSym("bcond")) &&
+			(alEqual(nth(1, nx), "lt") || alEqual(nth(1, nx), "l")) &&
+			(alEqual(tgt, "rt_sandbox_fuel_err") || alTruthy(xavA64FuelStubP(imap, tgt, 0, n))))) {
+			return alCat(fnName, "@", alStr(i), ": sandbox fuel [x28 + 328] store not directly followed by the b.lt", " rt_sandbox_fuel_err trap of its fuel tick")
+		} else {
+			return ""
+		}
+	}
+}
+
+// Sandbox fuel copies (slot 29) after `ins` from state `st` (`wmask` its GPR write mask): bits 0..29 mark x0..x29
+// equal to the current fuel [x28 + 328] (a qword load of it, or a copy), bits 30..59 mark them holding it minus a
+// positive immediate (one flag-setting `subs-i` of a current-fuel copy, the compiler tick, or a copy); the fuel store
+// leaves its source the only copy equal to the new fuel, and a call (whose callee ticks the fuel) or any other write
+// drops the marks.
+// local
+func xavA64StepFuel(ins []any, st []any, wmask int64) int64 {
+	op := alHead(ins)
+	fm := alAt(st, 29)
+	keep := ((wmask ^ -1) & 1073741823)
+	f0 := ((fm & keep) | alWrap(alShl((alShr(fm, 30) & keep), 30)))
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("bl"), alSym("blr"):
+		return 0
+	case alSym("ldr-x"), alSym("ldur-x"):
+		rd := nth(1, ins)
+		if (alTruthy(fixnump(rd)) &&
+			(rd < 30) &&
+			alTruthy(xavA64TcOffP(st, nth(2, ins), nth(3, ins), 328))) {
+			return (f0 | xavBit(rd))
+		} else {
+			return f0
+		}
+	case alSym("subs-i"):
+		rd := nth(1, ins)
+		rn := nth(2, ins)
+		k := nth(3, ins)
+		if ((rd < 30) && (rn < 30) && alTruthy(fixnump(k)) && (k >= 1) && (!((fm & xavBit(rn)) == 0))) {
+			return (f0 | alWrap(alShl(xavBit(rd), 30)))
+		} else {
+			return f0
+		}
+	case alSym("mov-rr"):
+		rd := nth(1, ins)
+		rn := nth(2, ins)
+		if ((rd < 30) && (rn < 30)) {
+			return (f0 | (func() any { if ((fm & xavBit(rn)) == 0) { return 0 }; return xavBit(rd) }() | func() any { if ((alShr(fm, 30) & xavBit(rn)) == 0) { return 0 }; return alWrap(alShl(xavBit(rd), 30)) }()))
+		} else {
+			return f0
+		}
+	case alSym("str-x"), alSym("stur-x"):
+		rt := nth(1, ins)
+		if (alTruthy(fixnump(rt)) &&
+			(rt < 30) &&
+			alTruthy(xavA64TcOffP(st, nth(2, ins), nth(3, ins), 328))) {
+			return xavBit(rt)
+		} else {
+			return f0
+		}
+	default:
+		return f0
+	}
+}
+
 // Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, or `unk-m`
 // for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, and pointer escape.
 // local
@@ -1821,6 +1965,8 @@ func xavA64CheckStore(ins []any, st []any, strictP bool, fnName string, idx int6
 				ehi := alWrap((boff + hi))
 				if (!(alTruthy(xavA64TcStoreSpanOkP(elo, ehi, strictP)))) {
 					return alCat(fnName, "@", alStr(idx), ": forbidden write to private TC slot [x28 + ", alStr(elo), "]")
+				} else if ((elo < 336) && (ehi > 328) && (!(alTruthy(xavA64FuelStoreOkP(ins, st, elo))))) {
+					return alCat(fnName, "@", alStr(idx), ": sandbox fuel [x28 + 328] written with a value that is not the current", " fuel minus a positive immediate")
 				} else if ((elo < 8736) &&
 					(ehi > 8704) &&
 					(!(alTruthy(xavA64CrecStoreOkP(ins, alWrap((elo - 8704)), st))))) {
@@ -2752,6 +2898,14 @@ func xavA64FnEntryMark() int64 {
 	return -1152921504606846973
 }
 
+// Marker value in `consts` of a register holding the address of a verified function entry that reads x9 as its
+// closure environment (xav-a64-env-fn-p): a legal rt_alloc_clo code pointer, and a rt_tail_guard target only
+// while x9 is a guarded closure.
+// local
+func xavA64EnvEntryMark() int64 {
+	return -1152921504606846972
+}
+
 // Marker value in `consts` of a register holding the address of a closure dispatcher of kind `k` (xav-a64-clo-disp-kind)
 // from `adr-lbl`: a legal rt_tail_guard target only when xav-a64-clo-disp-ok-p holds, never closure code.
 // local
@@ -2774,6 +2928,8 @@ func xavA64CodeAddrMark(lbl any, fnEntries XaiStrSet, strictP bool) int64 {
 		return 0
 	} else if (xavA64CloDispKind(lbl) > 0) {
 		return xavA64DispMark(xavA64CloDispKind(lbl))
+	} else if alTruthy(xavA64EnvFnP(lbl, fnEntries)) {
+		return xavA64EnvEntryMark()
 	} else {
 		return xavA64FnEntryMark()
 	}
@@ -3312,10 +3468,12 @@ func xavA64CloDispOkP(k int64, st []any) bool {
 // (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
 // rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry.
 // local
-func xavA64SinkErr(tgt any, st []any, fnName string, idx int64) string {
+func xavA64SinkErr(tgt any, st []any, fnEntries XaiStrSet, fnName string, idx int64) string {
 	consts := alAt(st, 13)
 	if (!stringp(tgt)) {
 		return ""
+	} else if (alTruthy(xavA64EnvFnP(tgt, fnEntries)) && ((alAt(st, 11) & xavBit(9)) == 0)) {
+		return alCat(fnName, "@", alStr(idx), ": function ", tgt, " reads x9 as its closure environment but is entered with an x9 that is not a guarded closure")
 	} else if (xavA64CloDispKind(tgt) > 0) {
 		if alTruthy(xavA64CloDispOkP(xavA64CloDispKind(tgt), st)) {
 			return ""
@@ -3323,7 +3481,8 @@ func xavA64SinkErr(tgt any, st []any, fnName string, idx int64) string {
 			return alCat(fnName, "@", alStr(idx), ": closure dispatcher ", tgt, " called with an unverified closure value in ", func() any { if (xavA64CloDispKind(tgt) == 1) { return "x0" }; return "argv[0]" }())
 		}
 	} else if alEqual(tgt, "rt_alloc_clo") {
-		if (alHas(consts, 0) && (alGet(consts, 0) == xavA64FnEntryMark())) {
+		if (alHas(consts, 0) &&
+			((alGet(consts, 0) == xavA64FnEntryMark()) || (alGet(consts, 0) == xavA64EnvEntryMark()))) {
 			return ""
 		} else {
 			return alCat(fnName, "@", alStr(idx), ": rt_alloc_clo code pointer x0 is not a verified function entry")
@@ -3332,6 +3491,7 @@ func xavA64SinkErr(tgt any, st []any, fnName string, idx int64) string {
 		m10 := alMapGetOr(consts, 10, 0)
 		if (((!((alAt(st, 12) & xavBit(10)) == 0)) && (!((alAt(st, 11) & xavBit(9)) == 0))) ||
 			(m10 == xavA64FnEntryMark()) ||
+			((m10 == xavA64EnvEntryMark()) && (!((alAt(st, 11) & xavBit(9)) == 0))) ||
 			((m10 == xavA64DispMark(1)) && alTruthy(xavA64CloDispOkP(1, st))) ||
 			((m10 == xavA64DispMark(2)) && alTruthy(xavA64CloDispOkP(2, st)))) {
 			return ""
@@ -3350,7 +3510,7 @@ func xavA64CheckInstPolicy(ins []any, st []any, fnEntries XaiStrSet, localLbls X
 	if alEq(op, alSym("bl")) {
 		pe := xavA64TargetPolicyErr(nth(1, ins), fnEntries, strictP, fnName, idx)
 		if alEqual(pe, "") {
-			return xavA64SinkErr(nth(1, ins), st, fnName, idx)
+			return xavA64SinkErr(nth(1, ins), st, fnEntries, fnName, idx)
 		} else {
 			return pe
 		}
@@ -3532,6 +3692,7 @@ func xavA64StepInst(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSe
 					alAt(st, 26),
 					xavA64StepFtop(ins, st, wmask),
 					xavA64StepFsa(ins, st),
+					xavA64StepFuel(ins, st, wmask),
 				), ""
 			}
 		}
@@ -3593,7 +3754,7 @@ func xavA64PrecheckLoop(imap []any, i int64, n int64, prevTrapBl bool, fnName st
 	}
 }
 
-// Clone an AArch64 29-slot abstract state vector for an edge refinement.
+// Clone an AArch64 30-slot abstract state vector for an edge refinement.
 // local
 func xavA64StClone(st []any) []any {
 	return []any{
@@ -3626,6 +3787,7 @@ func xavA64StClone(st []any) []any {
 		alAt(st, 26),
 		alAt(st, 27),
 		alAt(st, 28),
+		alAt(st, 29),
 	}
 }
 
@@ -3996,6 +4158,7 @@ func xavA64UnwindEdges(st []any, h any, fnName string, idx int64) (bool, []any, 
 					alCons(alSym("h"), alTail(alTail(h))),
 					0,
 					(alAt(st, 28) & 65280),
+					0,
 				)),
 			}, ""
 		}
@@ -4096,8 +4259,8 @@ func xavA64StepBlkBody(imap []any, s int64, i int64, lim int64, st []any, fnEntr
 			alEqual(alAt(imap, alWrap((i + 1))), []any{alSym("brk"), 0}))
 		k := xavA64CatchEnterK(imap, s, lim, i)
 		ok, nst, err := xavA64StepInst(ins, st, fnEntries, localLbls, strictP, fnName, i, nextBrk, (k >= 0))
-		if (!alTruthy(ok)) {
-			return nil, st, err, acc, nil
+		if ((!alTruthy(ok)) || (!(alEqual(xavA64FuelTickErr(imap, s, i, st, fnName), "")))) {
+			return nil, st, func() any { if (!alTruthy(ok)) { return err }; return xavA64FuelTickErr(imap, s, i, st, fnName) }(), acc, nil
 		} else {
 			okc, nst2, errc, edges := xavA64CatchStep(ins, st, nst, imap, s, k, i, l2b, fnName)
 			acc1 := func() any { if (edges == nil) { return acc }; return append(edges, acc) }()
@@ -4150,7 +4313,7 @@ func xavA64StepTerm(imap []any, b int64, nb int64, s int64, e int64, st []any, l
 			return nil, nil, alCat(fnName, "@", alStr(i0), ": branch to undefined local label: ", alStr(tgt))
 		} else {
 			pe := xavA64TargetPolicyErr(tgt, fnEntries, strictP, fnName, i0)
-			se := xavA64SinkErr(tgt, st, fnName, i0)
+			se := xavA64SinkErr(tgt, st, fnEntries, fnName, i0)
 			if (!(alEqual(pe, ""))) {
 				return nil, nil, pe
 			} else if (!(alEqual(se, ""))) {
@@ -4179,7 +4342,7 @@ func xavA64StepTerm(imap []any, b int64, nb int64, s int64, e int64, st []any, l
 				return nil, nil, alCat(fnName, "@", alStr(i0), ": conditional branch to undefined local label: ", alStr(tgt))
 			} else {
 				pe := xavA64TargetPolicyErr(tgt, fnEntries, strictP, fnName, i0)
-				se := xavA64SinkErr(tgt, stT, fnName, i0)
+				se := xavA64SinkErr(tgt, stT, fnEntries, fnName, i0)
 				if (!(alEqual(pe, ""))) {
 					return nil, nil, pe
 				} else if (!(alEqual(se, ""))) {
@@ -4449,7 +4612,7 @@ func xavA64VerifyFn(fent []any, fnEntries XaiStrSet, strictP bool) (bool, string
 					llbls := nth(2, ix)
 					nb := alLen(bmap)
 					jtblM := xavA64BuildJtblMap(jtbls, map[any]any{})
-					inMap := alPut(map[any]any{}, 0, xavA64EntrySt())
+					inMap := alPut(map[any]any{}, 0, func() any { if alTruthy(xavA64EnvFnP(fnName, fnEntries)) { return xavA64StSetBit(xavA64EntrySt(), 11, xavBit(9)) }; return xavA64EntrySt() }())
 					ok, msg := xavA64WlLoop(
 	[]any{0},
 	inMap,
@@ -4517,7 +4680,7 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 				if (!(dup == nil)) {
 					return nil, alCat("[", mode, " A64-MIR] ", dup), alWrap((nfH + nfL)), 0, 0
 				} else {
-					entries := xavA64CollectEntries(mirFns, map[any]any{})
+					entries := xavA64EnvFix(mirFns, xavA64CollectEntries(mirFns, map[any]any{}), 64)
 					okM, msgM, mf, mi := xavA64VerifyFnsLoop(mirFns, entries, strictP, 0, 0)
 					if (!alTruthy(okM)) {
 						return nil, alCat("[", mode, " A64-MIR] ", msgM), alWrap((nfH + nfL)), mf, mi

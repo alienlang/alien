@@ -1,5 +1,6 @@
-// [Alien pure view (rust) | 31 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 47 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
+fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -714,5 +715,406 @@ pub fn xav_amir_compute_interproc(fents: Vec<Val>) -> (XaiStrIntMap, XaiStrIntMa
     } else {
         xav_amir_mv_min_fix(edges, mvmap, al_wrap((2 + al_wrap((3 * nf)))))
     }, icache)
+}
+
+/// True when transfer target `lbl` is a function of the dump that reads x9 on entry: fn-entries holds the key
+/// newline + `lbl` (xav-a64-env-fix; no function label starts with a newline, and a stray key could only add checks).
+// local
+fn xav_a64_env_fn_p(lbl: Val, env: XaiStrSet) -> bool {
+    (stringp(lbl) && env.contains_key(concat("\n", lbl)))
+}
+
+/// True when `ins` may read GPR x9: as a value operand (xav-a64-gpr-val-read-mask), a memory base or index register, or
+/// by a direct transfer to a function of `env` that reads x9 on entry.
+// local
+fn xav_a64_x9_read_p(ins: Vec<Val>, env: XaiStrSet) -> bool {
+    let op = head(ins);
+    if (!((xav_a64_gpr_val_read_mask(ins) & 512) == 0)) {
+        true
+    } else {
+        {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("ldar-x") || __xar_case_k == sym("ldar-w") || __xar_case_k == sym("ldar-h") || __xar_case_k == sym("ldar-b") || __xar_case_k == sym("ldaxr-x") || __xar_case_k == sym("ldaxr-w") || __xar_case_k == sym("ldaxr-h") || __xar_case_k == sym("ldaxr-b") || __xar_case_k == sym("str-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("str-d") || __xar_case_k == sym("str-s") || __xar_case_k == sym("str-q") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("stur-q") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") {
+                (nth(2, ins) == 9)
+            } else if __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") {
+                ((nth(2, ins) == 9) || (nth(3, ins) == 9))
+            } else if __xar_case_k == sym("stp-pre") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-d-off") || __xar_case_k == sym("stp-q-off") || __xar_case_k == sym("ldp-post") || __xar_case_k == sym("ldp-off") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("ldp-q-off") || __xar_case_k == sym("stlxr-x") || __xar_case_k == sym("stlxr-w") || __xar_case_k == sym("stlxr-h") || __xar_case_k == sym("stlxr-b") || __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") || __xar_case_k == sym("ldaddal-x") || __xar_case_k == sym("ldaddal-w") || __xar_case_k == sym("ldaddal-h") || __xar_case_k == sym("ldaddal-b") || __xar_case_k == sym("swpal-x") || __xar_case_k == sym("swpal-w") || __xar_case_k == sym("swpal-h") || __xar_case_k == sym("swpal-b") || __xar_case_k == sym("ldsetal-x") || __xar_case_k == sym("ldsetal-w") || __xar_case_k == sym("ldclral-x") || __xar_case_k == sym("ldclral-w") {
+                (nth(3, ins) == 9)
+            } else if __xar_case_k == sym("b") || __xar_case_k == sym("bl") {
+                xav_a64_env_fn_p(nth(1, ins), env)
+            } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") {
+                xav_a64_env_fn_p(nth(2, ins), env)
+            } else if __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") {
+                xav_a64_env_fn_p(nth(3, ins), env)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Frame slot (x29-relative byte offset, at least -4096) a store `ins` spills x9 into (`stur-x 9 29 off`, or x9 in an
+/// `stp-off` pair through x29), else -1000000: a spill the same block restores untouched (xav-a64-x9-restored-p) only
+/// saves x9 around a call (the compiler's slow-path allocation spills) and reads no environment.
+// local
+fn xav_a64_x9_spill_slot(ins: Vec<Val>) -> i64 {
+    let op = head(ins);
+    if ((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
+        (nth(1, ins) == 9) &&
+        (nth(2, ins) == 29) &&
+        al_truthy(&(fixnump(nth(3, ins))))) {
+        nth(3, ins)
+    } else if (al_eq(op, sym("stp-off")) &&
+        (nth(3, ins) == 29) &&
+        al_truthy(&(fixnump(nth(4, ins)))) &&
+        (!(nth(1, ins) == nth(2, ins)))) {
+        if (nth(1, ins) == 9) {
+            al_wrap((8 * nth(4, ins)))
+        } else if (nth(2, ins) == 9) {
+            al_wrap((al_wrap((8 * nth(4, ins))) + 8))
+        } else {
+            -1000000
+        }
+    } else {
+        -1000000
+    }
+}
+
+/// Frame byte range `(lo . hi)` accessed through x29 by a 64-bit or pair load/store `ins` (`nil` for any other op):
+/// used by xav-a64-x9-restore-idx to verify that nothing between an x9 save and its reload aliases or reads `slot`.
+// local
+fn xav_a64_x29_slot_range(ins: Vec<Val>) -> Val {
+    let op = head(ins);
+    if ((al_eq(op, sym("ldur-x")) ||
+            al_eq(op, sym("ldr-x")) ||
+            al_eq(op, sym("ldur-d")) ||
+            al_eq(op, sym("ldr-d")) ||
+            al_eq(op, sym("stur-x")) ||
+            al_eq(op, sym("str-x")) ||
+            al_eq(op, sym("stur-d")) ||
+            al_eq(op, sym("str-d"))) &&
+        (nth(2, ins) == 29) &&
+        al_truthy(&(fixnump(nth(3, ins))))) {
+        cons(nth(3, ins), al_wrap((nth(3, ins) + 8)))
+    } else if ((al_eq(op, sym("ldp-off")) ||
+            al_eq(op, sym("ldp-d-off")) ||
+            al_eq(op, sym("stp-off")) ||
+            al_eq(op, sym("stp-d-off"))) &&
+        (nth(3, ins) == 29) &&
+        al_truthy(&(fixnump(nth(4, ins))))) {
+        let lo = al_wrap((8 * nth(4, ins)));
+        cons(lo, al_wrap((lo + 16)))
+    } else {
+        None
+    }
+}
+
+/// True when `ins` is any AArch64 memory load or store instruction (other than the safe x29 64-bit/pair forms checked
+/// separately): rejecting all other memory ops inside an x9 save/reload window blocks partial-width loads/stores and
+/// pre-aliased-base reads of `slot`.
+// local
+fn xav_a64_any_mem_p(ins: Vec<Val>) -> bool {
+    let __xar_case_k = head(ins);
+    if __xar_case_k == sym("ldr-x") || __xar_case_k == sym("ldr-w") || __xar_case_k == sym("ldrsw-x") || __xar_case_k == sym("ldr-h") || __xar_case_k == sym("ldrsh-x") || __xar_case_k == sym("ldr-b") || __xar_case_k == sym("ldrsb-x") || __xar_case_k == sym("ldr-d") || __xar_case_k == sym("ldr-s") || __xar_case_k == sym("ldr-q") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("ldur-w") || __xar_case_k == sym("ldursw-x") || __xar_case_k == sym("ldur-h") || __xar_case_k == sym("ldursh-x") || __xar_case_k == sym("ldur-b") || __xar_case_k == sym("ldursb-x") || __xar_case_k == sym("ldur-d") || __xar_case_k == sym("ldur-s") || __xar_case_k == sym("ldur-q") || __xar_case_k == sym("ldr-rx") || __xar_case_k == sym("ldr-rw") || __xar_case_k == sym("ldrsw-rx") || __xar_case_k == sym("ldr-rh") || __xar_case_k == sym("ldrsh-rx") || __xar_case_k == sym("ldr-rb") || __xar_case_k == sym("ldrsb-rx") || __xar_case_k == sym("ldr-rd") || __xar_case_k == sym("ldr-rs") || __xar_case_k == sym("ldr-rq") || __xar_case_k == sym("ldp-post") || __xar_case_k == sym("ldp-off") || __xar_case_k == sym("ldp-d-off") || __xar_case_k == sym("ldp-q-off") || __xar_case_k == sym("str-x") || __xar_case_k == sym("str-w") || __xar_case_k == sym("str-h") || __xar_case_k == sym("str-b") || __xar_case_k == sym("str-d") || __xar_case_k == sym("str-s") || __xar_case_k == sym("str-q") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("stur-w") || __xar_case_k == sym("stur-h") || __xar_case_k == sym("stur-b") || __xar_case_k == sym("stur-d") || __xar_case_k == sym("stur-s") || __xar_case_k == sym("stur-q") || __xar_case_k == sym("str-rx") || __xar_case_k == sym("str-rw") || __xar_case_k == sym("str-rh") || __xar_case_k == sym("str-rb") || __xar_case_k == sym("str-rd") || __xar_case_k == sym("str-rs") || __xar_case_k == sym("str-rq") || __xar_case_k == sym("stp-pre") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("stp-d-off") || __xar_case_k == sym("stp-q-off") || __xar_case_k == sym("ldar-x") || __xar_case_k == sym("ldar-w") || __xar_case_k == sym("ldar-h") || __xar_case_k == sym("ldar-b") || __xar_case_k == sym("ldaxr-x") || __xar_case_k == sym("ldaxr-w") || __xar_case_k == sym("ldaxr-h") || __xar_case_k == sym("ldaxr-b") || __xar_case_k == sym("stlr-x") || __xar_case_k == sym("stlr-w") || __xar_case_k == sym("stlr-h") || __xar_case_k == sym("stlr-b") || __xar_case_k == sym("stlxr-x") || __xar_case_k == sym("stlxr-w") || __xar_case_k == sym("stlxr-h") || __xar_case_k == sym("stlxr-b") || __xar_case_k == sym("casal-x") || __xar_case_k == sym("casal-w") || __xar_case_k == sym("casal-h") || __xar_case_k == sym("casal-b") || __xar_case_k == sym("ldaddal-x") || __xar_case_k == sym("ldaddal-w") || __xar_case_k == sym("ldaddal-h") || __xar_case_k == sym("ldaddal-b") || __xar_case_k == sym("swpal-x") || __xar_case_k == sym("swpal-w") || __xar_case_k == sym("swpal-h") || __xar_case_k == sym("swpal-b") || __xar_case_k == sym("ldsetal-x") || __xar_case_k == sym("ldsetal-w") || __xar_case_k == sym("ldclral-x") || __xar_case_k == sym("ldclral-w") {
+        true
+    } else {
+        None
+    }
+}
+
+/// Instruction index in `imap[i..e)` of the matching reload of x9 from frame slot `slot` (x29-relative), or -1 when
+/// not cleanly restored: rejects any overlapping x29 load/store, any other memory op (blocking partial-width and
+/// aliased-x29 accesses to `slot`), any x9 read, any x29 write/alias, rt_tail_guard, or control-flow op in between.
+// local
+fn xav_a64_x9_restore_idx(imap: Vec<Val>, i: i64, e: i64, slot: i64, env: XaiStrSet) -> i64 {
+    if (i >= e) {
+        -1
+    } else {
+        let ins = al_at(imap, i);
+        let op = head(ins);
+        let rng = xav_a64_x29_slot_range(ins);
+        let lo = (if pairp(rng) { head(rng) } else { -1000000 });
+        let hi = (if pairp(rng) { tail(rng) } else { -1000000 });
+        if ((al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldr-x"))) && (nth(1, ins) == 9) && (lo == slot)) {
+            i
+        } else if (al_eq(op, sym("ldp-off")) && (nth(1, ins) == 9) && (!(nth(2, ins) == 9)) && (lo == slot)) {
+            i
+        } else if (al_eq(op, sym("ldp-off")) &&
+            (nth(2, ins) == 9) &&
+            (!(nth(1, ins) == 9)) &&
+            (al_wrap((lo + 8)) == slot)) {
+            i
+        } else if (pairp(rng) && (lo < al_wrap((slot + 8))) && (hi > slot)) {
+            -1
+        } else if ((!pairp(rng)) && al_truthy(&(xav_a64_any_mem_p(ins)))) {
+            -1
+        } else if ((!pairp(rng)) && (!((xav_a64_gpr_val_read_mask(ins) & xav_bit(29)) == 0))) {
+            -1
+        } else if al_truthy(&(xav_a64_x9_read_p(ins, env))) {
+            -1
+        } else if (al_eq(op, sym("adr-lbl")) && (nth(1, ins) == 10)) {
+            -1
+        } else if ((al_eq(op, sym("b")) || al_eq(op, sym("bl"))) && (nth(1, ins) == "rt_tail_guard")) {
+            -1
+        } else if (!((xav_a64_gpr_write_mask(ins) & xav_bit(29)) == 0)) {
+            -1
+        } else if (al_eq(op, sym("lbl")) ||
+            al_eq(op, sym("b")) ||
+            al_eq(op, sym("br")) ||
+            al_eq(op, sym("ret")) ||
+            al_eq(op, sym("bcond")) ||
+            al_eq(op, sym("cbz")) ||
+            al_eq(op, sym("cbnz")) ||
+            al_eq(op, sym("tbz")) ||
+            al_eq(op, sym("tbnz"))) {
+            -1
+        } else {
+            xav_a64_x9_restore_idx(imap, al_wrap((i + 1)), e, slot, env)
+        }
+    }
+}
+
+/// x9 effect of the instructions `imap[i..e)` of a block: 1 when one may read the x9 the block was entered with
+/// (xav-a64-x9-read-p, or a rt_tail_guard transfer while x10 holds a same-block `adr-lbl` of an x9 reader, `x10e`),
+/// 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block is treated
+/// as a pass-through (jumping past the matching reload so any subsequent read of x9 is still detected).
+// local
+fn xav_a64_x9_blk_eff(imap: Vec<Val>, i: i64, e: i64, env: XaiStrSet, x10e: bool) -> i64 {
+    if (i >= e) {
+        0
+    } else {
+        let ins = al_at(imap, i);
+        let op = head(ins);
+        let wm = xav_a64_gpr_write_mask(ins);
+        let sl = xav_a64_x9_spill_slot(ins);
+        let ri = (if (sl >= -4096) { xav_a64_x9_restore_idx(imap, al_wrap((i + 1)), e, sl, env) } else { -1 });
+        if (ri >= 0) {
+            xav_a64_x9_blk_eff(imap, al_wrap((ri + 1)), e, env, x10e)
+        } else if (al_truthy(&(xav_a64_x9_read_p(ins, env))) ||
+            (al_truthy(&(x10e)) &&
+                (al_eq(op, sym("b")) || al_eq(op, sym("bl"))) &&
+                (nth(1, ins) == "rt_tail_guard"))) {
+            1
+        } else if (!((wm & 512) == 0)) {
+            2
+        } else {
+            xav_a64_x9_blk_eff(imap, al_wrap((i + 1)), e, env, (if (al_eq(op, sym("adr-lbl")) && (nth(1, ins) == 10)) { xav_a64_env_fn_p(nth(2, ins), env) } else { (if (!((wm & 1024) == 0)) { None } else { x10e }) }))
+        }
+    }
+}
+
+/// CFG successors of block `b` (of `nb`, `bmap` holding `(s . e)` ranges) for the x9 liveness pre-pass: its local branch
+/// targets and fallthrough, the jump-table arms `jt` after a `br` (a `br` outside a verified dispatch leaves the
+/// function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
+// local
+fn xav_a64_x9_succs(imap: Vec<Val>, bmap: Vec<Val>, b: i64, nb: i64, l2b: XaiStrIntMap, addr: Vec<Val>, jt: Vec<Val>) -> Vec<Val> {
+    let ins = al_at(imap, al_wrap((tail(al_at(bmap, b)) - 1)));
+    let op = head(ins);
+    let tl = {
+        let __xar_case_k = op;
+        if __xar_case_k == sym("b") {
+            nth(1, ins)
+        } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") {
+            nth(2, ins)
+        } else if __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") {
+            nth(3, ins)
+        } else {
+            None
+        }
+    };
+    let tb = if ((!tl.is_none()) && l2b.contains_key(xav_lbl_key(tl))) {
+        vec![l2b.get(xav_lbl_key(tl))]
+    } else {
+        None
+    };
+    let fall = (if (al_wrap((b + 1)) < nb) { vec![al_wrap((b + 1))] } else { None });
+    append(
+        addr,
+        {
+            let __xar_case_k = op;
+            if __xar_case_k == sym("b") {
+                tb
+            } else if __xar_case_k == sym("bcond") || __xar_case_k == sym("cbz") || __xar_case_k == sym("cbnz") || __xar_case_k == sym("tbz") || __xar_case_k == sym("tbnz") {
+                append(tb, fall)
+            } else if __xar_case_k == sym("br") {
+                jt
+            } else if __xar_case_k == sym("ret") || __xar_case_k == sym("brk") {
+                None
+            } else {
+                fall
+            }
+        }
+    )
+}
+
+/// Blocks of the jump-table arm labels of the function's table metadata `jtbls` (`(xjtbl_* lbl ...)` lists).
+// local
+fn xav_a64_jt_blks(jtbls: Val, l2b: XaiStrIntMap, acc: Vec<Val>) -> Vec<Val> {
+    if (!pairp(jtbls)) {
+        acc
+    } else {
+        xav_a64_jt_blks(tail(jtbls), l2b, if pairp(head(jtbls)) {
+            xav_list_fold(
+                (|a: Vec<Val>, l| -> Vec<Val> {
+                    if l2b.contains_key(xav_lbl_key(l)) {
+                        cons(l2b.get(xav_lbl_key(l)), a)
+                    } else {
+                        a
+                    }
+                }),
+                acc,
+                tail(head(jtbls))
+            )
+        } else {
+            acc
+        })
+    }
+}
+
+/// Blocks of the local labels that `adr-lbl` / `adr-lbl-add` in `imap[i..n)` take the address of.
+// local
+fn xav_a64_addr_blks(imap: Vec<Val>, i: i64, n: i64, l2b: XaiStrIntMap, acc: Vec<Val>) -> Vec<Val> {
+    if (i >= n) {
+        acc
+    } else {
+        let ins = al_at(imap, i);
+        xav_a64_addr_blks(imap, al_wrap((i + 1)), n, l2b, if ((al_eq(head(ins), sym("adr-lbl")) || al_eq(head(ins), sym("adr-lbl-add"))) &&
+                l2b.contains_key(xav_lbl_key(nth(2, ins)))) {
+            cons(l2b.get(xav_lbl_key(nth(2, ins))), acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// One backward pass of the x9 liveness of a function: the blocks from `b` down to 0 joining `live` (a set), returning
+/// `(values live changed)`.
+// local
+fn xav_a64_x9_pass(cfg: Vec<Val>, b: i64, env: XaiStrSet, live: XaiIntSet, changed: bool) -> (XaiIntSet, bool) {
+    if (b < 0) {
+        (live, changed)
+    } else {
+        let imap = nth(0, cfg);
+        let bmap = nth(1, cfg);
+        let nb = nth(2, cfg);
+        let l2b = nth(3, cfg);
+        let addr = nth(4, cfg);
+        let jt = nth(5, cfg);
+        let eff = if live.contains_key(b) {
+            3
+        } else {
+            xav_a64_x9_blk_eff(imap, head(al_at(bmap, b)), tail(al_at(bmap, b)), env, None)
+        };
+        let on = if (eff == 1) {
+            true
+        } else {
+            if (eff == 0) {
+                xav_list_fold(
+                    (|acc: bool, sb: i64| -> bool {
+                        (if al_truthy(&(acc)) { acc } else { live.contains_key(sb) })
+                    }),
+                    None,
+                    xav_a64_x9_succs(imap, bmap, b, nb, l2b, addr, jt)
+                )
+            } else {
+                None
+            }
+        };
+        if ((!(eff == 3)) && al_truthy(&(on))) {
+            xav_a64_x9_pass(cfg, al_wrap((b - 1)), env, map_put(live, b, true), true)
+        } else {
+            xav_a64_x9_pass(cfg, al_wrap((b - 1)), env, live, changed)
+        }
+    }
+}
+
+/// True when the function of `cfg` (xav-a64-x9-cfg) may read the x9 it was entered with on some path (backward passes
+/// until no block changes; a pass budget `k` that runs out answers t, fail closed).
+// local
+fn xav_a64_x9_live_in_p(cfg: Vec<Val>, env: XaiStrSet, live: XaiIntSet, k: i64) -> bool {
+    let (nlive, ch) = xav_a64_x9_pass(cfg, al_wrap((nth(2, cfg) - 1)), env, live, None);
+    if nlive.contains_key(0) {
+        true
+    } else if (!al_truthy(&(ch))) {
+        None
+    } else if (k > 0) {
+        xav_a64_x9_live_in_p(cfg, env, nlive, al_wrap((k - 1)))
+    } else {
+        true
+    }
+}
+
+/// Liveness CFG `(imap bmap nb l2b addr jt)` of the function entry `fe`, or nil when it is malformed or fails the
+/// operand pre-check (xav-a64-verify-fn rejects it then).
+// local
+fn xav_a64_x9_cfg(fe: Val) -> Vec<Val> {
+    if (!(pairp(fe) && (xav_list_len(fe) >= 5) && stringp(nth(0, fe)) && pairp(nth(4, fe)))) {
+        None
+    } else {
+        let insts = nth(4, fe);
+        let imap = apply(vec, insts);
+        let n = imap.len();
+        if (!(xav_a64_precheck_loop(imap, 0, n, None, nth(0, fe)) == "")) {
+            None
+        } else {
+            let ix = xav_a64_index_loop(insts, 0, 0, 0, None, None, HashMap::new(), HashMap::new());
+            let bmap = apply(vec, nth(0, ix));
+            let l2b = nth(1, ix);
+            vec![
+                imap,
+                bmap,
+                bmap.len(),
+                l2b,
+                xav_a64_addr_blks(imap, 0, n, l2b, None),
+                xav_a64_jt_blks((if (xav_list_len(fe) >= 6) { nth(5, fe) } else { None }), l2b, None)
+            ]
+        }
+    }
+}
+
+/// One round of the inter-procedural x9 summary: mark in `env` (xav-a64-env-fn-p) every function of `cfgs` (`(name . cfg)` pairs)
+/// that reads x9 on entry, transfers to such a function included; `(values env changed)`.
+// local
+fn xav_a64_env_round(cfgs: Vec<Val>, env: XaiStrSet, changed: bool) -> (XaiStrSet, bool) {
+    if cfgs.is_none() {
+        (env, changed)
+    } else {
+        let nm = head(head(cfgs));
+        let cfg = tail(head(cfgs));
+        if (cfg.is_none() ||
+            al_truthy(&(xav_a64_env_fn_p(nm, env))) ||
+            (!(al_truthy(&(xav_a64_x9_live_in_p(cfg, env, HashMap::new(), al_wrap((nth(2, cfg) + 2)))))))) {
+            xav_a64_env_round(tail(cfgs), env, changed)
+        } else {
+            xav_a64_env_round(tail(cfgs), map_put(env, concat("\n", nm), true), true)
+        }
+    }
+}
+
+/// Function entries `entries` of dump functions `fents` marked (xav-a64-env-fn-p) for each function that reads x9 (its closure
+/// environment) on entry, a least fixed point over direct and tail transfers bounded by `k` rounds. A function that
+/// loads through or computes from its entry x9 is found in the first round; a summary that has not converged can only
+/// miss functions that merely forward x9 to a reader, whose own forwarding transfer then fails xav-a64-sink-err, so it
+/// never accepts more.
+// local
+fn xav_a64_env_fix(fents: Val, entries: XaiStrSet, k: i64) -> XaiStrSet {
+    xav_a64_env_fix_loop(xav_list_fold(
+        (|acc: Vec<Val>, fe| -> Vec<Val> {
+            cons(cons(head(fe), xav_a64_x9_cfg(fe)), acc)
+        }),
+        None,
+        (if pairp(fents) { fents } else { None })
+    ), entries, k)
+}
+
+/// Iterate xav-a64-env-round from `env` until no function changes or `k` rounds ran.
+// local
+fn xav_a64_env_fix_loop(cfgs: Vec<Val>, env: XaiStrSet, k: i64) -> XaiStrSet {
+    let (env2, ch) = xav_a64_env_round(cfgs, env, None);
+    if (al_truthy(&(ch)) && (k > 0)) {
+        xav_a64_env_fix_loop(cfgs, env2, al_wrap((k - 1)))
+    } else {
+        env2
+    }
 }
 

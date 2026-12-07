@@ -571,8 +571,11 @@
 ;;  13: cd            (packed call-clobber word, kept out of fp-map so P3's empty-fpm fast paths survive user calls:
 ;;                     bits 0..15 the call-clobbered dead GPR mask, bits 16..19 the multi-value publication word
 ;;                     `count | 8*bad`, bit 20 the sticky 'clob-spill marker; xav-amir-clob-dead-step)
+;;  14..16: cfa, cfb, cfm (closure CFI provenance and sandbox fuel facts, Section 9d in xa_irv_mir_policy.aln): built
+;;                     fail-closed here (every GPR forged and static-derived, no guard, code-word, entry or fuel proof,
+;;                     every frame and TC word forged) and set exactly by xav-amir-st-cfi after each instruction.
 (def xav-amir-mk-st ((rsp i64) (nslots i64) (flags i64) (amask i64) (r12b i64) (vk i64) (rslots xai-rslots-map) soffs (aux i64) (nfx i64) (fpm xai-fp-map) (ubnds xai-int-int-map) (um i64) (cd i64)) -> xai-amir-st
-  (vec rsp nslots flags amask r12b vk rslots soffs aux nfx fpm ubnds um cd))
+  (vec rsp nslots flags amask r12b vk rslots soffs aux nfx fpm ubnds um cd 4294967295 0 'all))
 
 ;; Call-clobbered dead GPR mask (bits 0..15) of a packed state slot-13 word (xav-amir-mk-st).
 (defmacro xav-cd-dead (cd) `(fxand ,cd 65535))
@@ -595,8 +598,10 @@
       (xav-cd-pack (fxor (xav-cd-dead a) (xav-cd-dead b)) mv (fxor a b)))))
 
 ;; Construct the initial AIR MIR abstract state at function entry: `rsp=0`, `r12` marked alloc-pointer, `rsp`/`rbp`/`r12`/`r13` raw (`2`) and all other GPRs tagged (`1`), and empty raw/saved/fp/ubnd state.
+;; CFI (Section 9d): the parameters are unforged values, rax and r11 (scratch, no parameter) forged, and r10 a guarded
+;; closure (every verified transfer into a function that reads r10 passes one, xav-amir-cfi-env-err).
 (def xav-amir-entry-st () -> xai-amir-st
-  (xav-amir-mk-st 0 0 0 4096 0 1515543125 0 nil 0 0 (map) (map) 0 0))
+  (xav-amir-st-cfi (xav-amir-mk-st 0 0 0 4096 0 1515543125 0 nil 0 0 (map) (map) 0 0) 2049 1024 nil))
 
 ;; Test whether register `r` is marked as holding a loaded heap-object header word in packed provenance mask `aux`.
 (def xav-amir-hdr-has-p ((aux i64) (r i64)) -> bool
@@ -1005,10 +1010,13 @@
             (fx= (at a 3) (at b 3))
             (fx= (at a 4) (at b 4))))))
 
-;; Check structural equality of two 13-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
+;; Check structural equality of two 17-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
 (def xav-amir-st-eq-p ((s1 xai-amir-st) (s2 xai-amir-st)) -> bool
   (or (eq s1 s2)
       (and (fx= (at s1 0) (at s2 0))
+           (fx= (at s1 14) (at s2 14))
+           (fx= (at s1 15) (at s2 15))
+           (xav-cfm-eq-p (at s1 16) (at s2 16))
            (fx= (at s1 1) (at s2 1))
            (fx= (at s1 2) (at s2 2))
            (fx= (at s1 3) (at s2 3))
@@ -1068,11 +1076,14 @@
               (mfpm (xav-fpm-merge fpm1 fpm2))
               (mcd (xav-cd-join (at old 13) (at new 13))))
          (bind (mub mum) (xav-ubnd-merge (at old 11) (at old 12) (at new 11) (at new 12))
-           (if (and (fx= mns ns1) (fx= mfl fl1) (fx= mam (at old 3)) (fx= mb1 (at old 4))
-                    (fx= mvk (at old 5)) (fx= maux (at old 8)) (fx= mnfx (at old 9))
-                    (fx= mum (at old 12)) (fx= mcd (at old 13)) (eq mrs (at old 6)) (eq mfpm fpm1) (eq mub (at old 11)))
-             (values t old)
-             (values t (xav-amir-mk-st rsp1 mns mfl mam mb1 mvk mrs (at old 7) maux mnfx mfpm mub mum mcd)))))))))
+           (bind (mca mcb mcm) (xav-amir-cfi-join old new)
+             (if (and (fx= mns ns1) (fx= mfl fl1) (fx= mam (at old 3)) (fx= mb1 (at old 4))
+                      (fx= mvk (at old 5)) (fx= maux (at old 8)) (fx= mnfx (at old 9))
+                      (fx= mum (at old 12)) (fx= mcd (at old 13)) (eq mrs (at old 6)) (eq mfpm fpm1) (eq mub (at old 11))
+                      (fx= mca (at old 14)) (fx= mcb (at old 15)) (eq mcm (at old 16)))
+               (values t old)
+               (values t (xav-amir-st-cfi (xav-amir-mk-st rsp1 mns mfl mam mb1 mvk mrs (at old 7) maux mnfx mfpm mub mum mcd)
+                           mca mcb mcm))))))))))
 
 ;; Running-count AIR frames (xa-be-x64-gcd, flag bit 1024): mark the slots of rbp-offset range [lo, hi) below the
 ;; active GC window (slots start at -16) and no deeper than -408 as 'uninit, freshly reserved or left unscanned across
@@ -1474,7 +1485,9 @@
 
 ;; True when unprivileged MIR store `ins` (through a 'tcb base, or directly with `gs:` op 71/150) may write the
 ;; thread-context bytes `[off, off+w)`: mv-count and mv-marker gs:[216..232) (a write there forgets the multi-value
-;; proofs, xav-amir-step-inst), mv-roots gs:[232..264), the sandbox fuel gs:[328], extra-args gs:[512..8704),
+;; proofs, xav-amir-step-inst), mv-roots gs:[232..264), the sandbox fuel gs:[328] only as the direct qword `mov` the
+;; fuel tick makes (whose value xav-amir-cfi-sink-err requires to be the current fuel minus a positive immediate, so
+;; guest code can never reset or raise its budget), extra-args gs:[512..8704),
 ;; extra-argc gs:[200] only as an immediate qword count in 0..1024 (every collection scans gs:[512 .. 512 + 8*count) as
 ;; roots, so a larger count would make it scan the catch records, the arena stack and memory past the TC block), and,
 ;; as the direct qword stores of exactly r12 / r13 that `call.ext` makes, the FFI heap pointer and limit gs:[70016] /
@@ -1487,7 +1500,7 @@
          (end (fx+ off w))
          (imm (cond ((fx= op 150) (nth 2 ins)) ((fx= op 142) (nth 3 ins)) (t nil))))
     (or (and (fx>= off 216) (fx<= end 264))
-        (and (fx>= off 328) (fx<= end 336))
+        (and (fx= op 71) (fx= off 328))
         (and (fx>= off 512) (fx<= end 8704))
         (and (fx= off 200) (fx= w 8) (numberp imm) (>= imm 0) (<= imm 1024))
         (and (fx= op 71) (fx= off 70016) (equal (nth 2 ins) 12))
@@ -1788,8 +1801,8 @@
 
 ;; True when GPR `r` of state `st` may be handed to a catch handler as a catch-return value: no frame or TC provenance,
 ;; no local code label or exact label address (fpm keys 36, 37: the handler receives it in an unmarked rax, see
-;; xav-amir-handler-st), no call-clobbered dead value (fpm key 57) and a value the handler may root (tagged or any),
-;; never a raw or uninitialized word.
+;; xav-amir-handler-st), no call-clobbered dead value (state slot 13) and a value the handler may root (tagged or any),
+;; never a raw or uninitialized word (a forged word stays forged in the handler, xav-amir-handler-dlv-cfi).
 (def xav-amir-deliver-ok-p ((st xai-amir-st) (r i64)) -> bool
   (let ((fpm (at st 10))
         (k (xav-vk-get (at st 5) r)))
@@ -2071,7 +2084,7 @@
 ;; Exact-label-address escape check: "", or why `ins` copies an exact label address (fpm key 37) where the verifier
 ;; would lose its mark although it tracks the destination: an XMM register, a frame slot (push, or a store whose base
 ;; is rbp, rsp or a frame copy, `be` non-nil) or a thread-context word (a direct `gs:` store, or a store through a TC
-;; pointer, `tcbp` non-nil: the fuel and multi-value words take any value and reload unmarked from the code-free
+;; pointer, `tcbp` non-nil: the multi-value words take any value and reload unmarked from the code-free
 ;; allowlist), from which a reload or round trip could take arithmetic unmarked (MED-1: `entry + offset`), or a global
 ;; (mov-ripr, whose only target, a profiling counter, mov-rrip reloads raw and unmarked). A store to other memory is
 ;; allowed (a closure's code pointer) and reloads untracked, like every word read through an untracked pointer
@@ -2109,10 +2122,14 @@
          (f3 (cond ((pairp rest) (put f2 35 rest)) ((has f2 35) (del f2 35)) (t f2)))
          (scd (at s 13))
          (hcd (xav-cd-pack (fxor 326 (fxand (xav-cd-dead scd) (fxand (fxxor 3585 65535) 65535))) 0 scd)))
-    (xav-amir-mk-st rsp-h (at s 1)
-      (xav-flag-set (xav-flag-set (xav-flag-clr (at s 2) 14848) 16384) 448)
-      4096 0 (xav-vk-set (xav-vk-clobber-mask-loop (at s 5) 53198 0) 0 1)
-      (at s 6) (at s 7) (xav-amir-pack-aux 0 0 0) (fxand (at s 9) 4096) f3 (map) 0 hcd)))
+    ;; CFI: rax is an unforged value delivered by another function (xav-amir-handler-dlv-cfi marks a delivery from
+    ;; this one); no guard, code-word, entry or fuel proof survives the unwind, and the frame words keep their marks.
+    (xav-amir-st-cfi
+      (xav-amir-mk-st rsp-h (at s 1)
+        (xav-flag-set (xav-flag-set (xav-flag-clr (at s 2) 14848) 16384) 448)
+        4096 0 (xav-vk-set (xav-vk-clobber-mask-loop (at s 5) 53198 0) 0 1)
+        (at s 6) (at s 7) (xav-amir-pack-aux 0 0 0) (fxand (at s 9) 4096) f3 (map) 0 hcd)
+      4294901758 0 (at s 16))))
 
 ;; Catch edge of throw point `ins` at index `idx`, stepped from `st` to `nst`: when this function's catch stack (fpm key
 ;; 35, xav-amir-cstack-step) is non-empty, every call (a callee may execute h.catch-ret) and every call, jump or
@@ -2139,8 +2156,11 @@
                  (s (cond
                       (tail-p nst)
                       ((or trap (fx= op 9) (fx= op 59))
-                       (xav-amir-mk-st (at nst 0) (at nst 1) (at nst 2) (at nst 3) (at nst 4) (at nst 5) (at nst 6)
-                         (at nst 7) (at nst 8) (at nst 9) (xav-fpm-call-clobber fpm-st 4039 0) (at nst 11) (at nst 12) (at nst 13)))
+                       (xav-amir-st-cfi-of
+                         (xav-amir-mk-st (at nst 0) (at nst 1) (at nst 2) (at nst 3) (at nst 4) (at nst 5) (at nst 6)
+                           (at nst 7) (at nst 8) (at nst 9) (xav-fpm-call-clobber fpm-st 4039 0) (at nst 11) (at nst 12)
+                           (at nst 13))
+                         nst))
                       (t nil)))
                  (top (car cs))
                  (s-ns (if (null s) 0 (at s 1)))
@@ -2154,8 +2174,27 @@
               ((and (xav-flag-pm s-fl 1) (xav-flag-pm s-fl 2) (fx> s-nhi 0) (fx> (cdr top) (fx* -8 (fx+ s-nhi 2))))
                (values nil edges (cat fn-name "@" (str idx) ": unwind to saved rsp=" (str (cdr top))
                                       " above active GC root slots (nhi=" (str s-nhi) ")")))
-              (t (values t (cons (cons (get l2b (xav-lbl-key (car top))) (xav-amir-handler-st s (cdr top) (cdr cs))) edges)
+              (t (values t (cons (cons (get l2b (xav-lbl-key (car top)))
+                                       (xav-amir-handler-dlv-cfi (xav-amir-handler-st s (cdr top) (cdr cs))
+                                         (if tail-p nst st) tail-p (and (not tail-p) (equal tgt "rt_unwind_return"))))
+                                 edges)
                          "")))))))))
+
+;; Handler entry state `hst` (xav-amir-handler-st) for a delivery from throw state `s` of this function (the state
+;; before the transfer: a `call rt_unwind_return` step already clobbers rdi's marks): rax takes the F/S marks of the
+;; delivered rdi (an rt_unwind_return transfer `uw-p`, or the inline catch-ret tail `tail-p`, which
+;; also delivers rdx, rcx and r8 with their own marks), so a forged word never comes back as a clean value.
+(def xav-amir-handler-dlv-cfi ((hst xai-amir-st) (s xai-amir-st) (tail-p bool) (uw-p bool)) -> xai-amir-st
+  (if (not (or tail-p uw-p))
+    hst
+    (let* ((as (at s 14))
+           (a1 (xav-cfa-put (at hst 14) 0 (xav-cfi-has-p as 0 7) (xav-cfi-has-p as 16 7) nil))
+           (a2 (if tail-p
+                 (xav-cfa-put (xav-cfa-put (xav-cfa-put a1 2 (xav-cfi-has-p as 0 2) (xav-cfi-has-p as 16 2) nil)
+                                1 (xav-cfi-has-p as 0 1) (xav-cfi-has-p as 16 1) nil)
+                   8 (xav-cfi-has-p as 0 8) (xav-cfi-has-p as 16 8) nil)
+                 a1)))
+      (xav-amir-st-cfi hst a2 (at hst 15) (at hst 16)))))
 
 ;; GC-root check of a store of `w` bytes into the thread context at offset `off` (direct gs: or through the exact TC
 ;; base) by `ins` in value-kind state `vk`: every collection scans mv-roots gs:[232..264) and extra-args

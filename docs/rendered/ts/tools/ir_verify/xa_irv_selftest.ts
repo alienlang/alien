@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 55 fns, 0 structs | 21 effectful]
+// [Alien pure view (ts) | 57 fns, 0 structs | 21 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -123,7 +123,7 @@ function xavAirMirPosGroup01(): readonly unknown[] {
     xavAmirPos("air-mir-pos-r48-setcc-movzx-tc", "xfn_r48_pos_setcc_movzx_tc", 0n, true, [0n, "xfn_r48_pos_setcc_movzx_tc"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [20n, 7n], [70n, 2n, 0n], [10n, 7n, 0n], [140n, "e", 2n], [141n, 2n], [3n, 5n, -16n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-r48-setcc-movzx-rbp", "xfn_r48_pos_setcc_movzx_rbp", 0n, true, [0n, "xfn_r48_pos_setcc_movzx_rbp"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [20n, 7n], [1n, 2n, 5n], [10n, 7n, 0n], [140n, "e", 2n], [141n, 2n], [3n, 5n, -16n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-r48-bsf-cmove", "xfn_r48_pos_bsf_cmove", 0n, true, [0n, "xfn_r48_pos_bsf_cmove"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [20n, 7n], [70n, 2n, 0n], [163n, 1n, 1n], [4n, 11n, 64n], [78n, 2n, 1n], [76n, "e", 2n, 11n], [3n, 5n, -16n, 2n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirPos("air-mir-pos-r48-sandbox-fuel", "xfn_r48_pos_sandbox_fuel", 0n, true, [0n, "xfn_r48_pos_sandbox_fuel"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 11n, 328n], [12n, 11n, 1n], [71n, 328n, 11n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r48-sandbox-fuel", "xfn_r48_pos_sandbox_fuel", 0n, true, [0n, "xfn_r48_pos_sandbox_fuel"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [70n, 11n, 328n], [12n, 11n, 1n], [71n, 328n, 11n], [5n, "l", "rt_sandbox_fuel_err"], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-r48-ffi-hp-hl", "xfn_r48_pos_ffi_hp_hl", 0n, true, [0n, "xfn_r48_pos_ffi_hp_hl"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [71n, 70016n, 12n], [71n, 70024n, 13n], [1n, 4n, 5n], [19n, 5n], [21n])
   ];
 }
@@ -669,12 +669,145 @@ function xavAirMirPosGroup03(): readonly unknown[] {
   ];
 }
 
+/** Positive group 04 (W7-4): the compiler sandbox fuel ticks and the closure call shapes the x86-64 closure CFI admits. */
+// local
+function xavAirMirPosGroup04(): readonly unknown[] {
+  return [
+    xavAmirPos("air-mir-pos-w7-fuel-entry-tick", "xfn_w7p_1", 0n, true, [0n, "xfn_w7p_1"], [70n, 11n, 328n], [12n, 11n, 1n], [71n, 328n, 11n], [5n, "l", "rt_sandbox_fuel_err"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-w7-fuel-loop-tick", "xfn_w7p_2", 0n, true, [0n, "xfn_w7p_2"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 1n, 0n], [0n, ".Lw7l"], [70n, 11n, 328n], [12n, 11n, 1n], [71n, 328n, 11n], [5n, "l", ".Lsbf_w7"], [11n, 1n, 8n], [10n, 1n, 80n], [5n, "l", ".Lw7l"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, ".Lsbf_w7"], [9n, "rt_sandbox_fuel_err"], [75n]),
+    xavAmirPos("air-mir-pos-w7-fuel-copy-tick", "xfn_w7p_3", 0n, true, [0n, "xfn_w7p_3"], [70n, 1n, 328n], [1n, 2n, 1n], [12n, 2n, 3n], [71n, 328n, 2n], [5n, "l", "rt_sandbox_fuel_err"], [21n]),
+    xavAmirPos("air-mir-pos-w7-closure-tail-call", "xfn_w7p_4", 1n, true, [0n, "xfn_w7p_4"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [20n, 7n], [14n, 11n, 7n, -4n], [13n, 11n, 7n], [5n, "ne", 2399n], [2n, 11n, 7n, 12n], [10n, 11n, 1n], [5n, "ne", 2399n], [1n, 10n, 7n], [1n, 7n, 6n], [1n, 4n, 5n], [19n, 5n], [2n, 11n, 10n, 4n], [60n, 11n], [0n, 2399n], [3n, 5n, -16n, 6n], [4n, 6n, 1n], [14n, 2n, 5n, -16n], [163n, 11n, 11n], [71n, 224n, 11n], [9n, "rt_call_clo"], [142n, 5n, -16n, 7n], [70n, 9n, 224n], [22n, 9n, 4n], [5n, "ne", 2400n], [14n, 9n, 5n, 16n], [71n, 224n, 9n], [0n, 2400n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-w7-slot-guard-call", "xfn_w7p_5", 1n, true, [0n, "xfn_w7p_5"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [3n, 5n, -16n, 7n], [2n, 11n, 5n, -16n], [31n, 11n, 7n], [10n, 11n, 4n], [5n, "ne", ".Lw7x"], [2n, 11n, 5n, -16n], [2n, 11n, 11n, 12n], [10n, 11n, 1n], [5n, "ne", ".Lw7x"], [2n, 10n, 5n, -16n], [2n, 11n, 10n, 4n], [59n, 11n], [0n, ".Lw7x"], [142n, 5n, -16n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-w7-copy-before-guard", "xfn_w7p_6", 0n, true, [0n, "xfn_w7p_6"], [1n, 1n, 7n], [14n, 11n, 7n, -4n], [13n, 11n, 7n], [5n, "ne", ".Lw7x"], [1n, 10n, 1n], [2n, 11n, 10n, 4n], [60n, 11n], [0n, ".Lw7x"], [21n]),
+    xavAmirPos("air-mir-pos-w7-static-closure-call", "xfn_w7p_7", 0n, true, [0n, "xfn_w7p_7"], [15n, 7n, "xclo_w7p_7"], [11n, 7n, 4n], [14n, 11n, 7n, -4n], [13n, 11n, 7n], [5n, "ne", ".Lw7x"], [1n, 10n, 7n], [2n, 11n, 10n, 4n], [60n, 11n], [0n, ".Lw7x"], [21n]),
+    xavAmirPos("air-mir-pos-w7-dead-const-fastpath", "xfn_w7p_8", 0n, true, [0n, "xfn_w7p_8"], [4n, 0n, 40n], [14n, 11n, 0n, -4n], [13n, 11n, 7n], [5n, "ne", ".Lw7x"], [4n, 10n, 40n], [2n, 11n, 10n, 4n], [60n, 11n], [0n, ".Lw7x"], [21n]),
+    xavAmirPos("air-mir-pos-w7-tailguard-closure", "xfn_w7p_9", 0n, true, [0n, "xfn_w7p_9"], [14n, 11n, 7n, -4n], [13n, 11n, 7n], [5n, "ne", ".Lw7x"], [1n, 10n, 7n], [2n, 11n, 10n, 4n], [4n, 0n, 1n], [7n, "rt_tail_guard"], [0n, ".Lw7x"], [21n]),
+    xavAmirPos("air-mir-pos-w7-tailguard-entry", "xfn_w7p_10", 0n, true, [0n, "xfn_w7p_10"], [15n, 11n, "xfn_w7p_10"], [4n, 0n, 1n], [7n, "rt_tail_guard"]),
+    xavAmirPos("air-mir-pos-w7-callclo-param", "xfn_w7p_11", 0n, true, [0n, "xfn_w7p_11"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [12n, 4n, 8n], [4n, 6n, 0n], [4n, 2n, 0n], [9n, "rt_call_clo"], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-w7-funcall-param", "xfn_w7p_12", 1n, true, [0n, "xfn_w7p_12"], [18n, 5n], [1n, 5n, 4n], [20n, 1n], [12n, 4n, 8n], [3n, 5n, -16n, 7n], [4n, 7n, 1n], [14n, 6n, 5n, -16n], [9n, "rt_b_funcall"], [142n, 5n, -16n, 7n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    cons(
+      "air-mir-pos-w7-env-self-tail",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_lam_w7p13",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_lam_w7p13"],
+              [2n, 7n, 10n, 36n],
+              [10n, 7n, 7n],
+              [5n, "e", ".Lw7q"],
+              [2n, 7n, 7n, 15n],
+              [7n, "xfn_lam_w7p13"],
+              [0n, ".Lw7q"],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-pos-w7-env-direct-guarded",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_w7p_14",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w7p_14"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw7x"],
+              [1n, 10n, 7n],
+              [7n, "xfn_lam_w7p14"],
+              [0n, ".Lw7x"],
+              [21n]
+            ]
+          ],
+          ["xfn_lam_w7p14", 0n, 80n, true, [[0n, "xfn_lam_w7p14"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-pos-w7-unwind-call-clean",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_w7p_15",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w7p_15"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [70n, 1n, 208n],
+              [10n, 1n, 0n],
+              [5n, "e", 9n],
+              [14n, 2n, 1n, 32n],
+              [70n, 0n, 0n],
+              [11n, 0n, 63392n],
+              [22n, 2n, 0n],
+              [5n, "ae", "rt_err_catch_depth"],
+              [7n, 11n],
+              [0n, 9n],
+              [70n, 2n, 0n],
+              [11n, 2n, 8704n],
+              [0n, 11n],
+              [3n, 2n, 0n, 1n],
+              [3n, 2n, 8n, 5n],
+              [3n, 2n, 16n, 4n],
+              [15n, 0n, 12n],
+              [3n, 2n, 24n, 0n],
+              [71n, 208n, 2n],
+              [1n, 7n, 6n],
+              [9n, "rt_unwind_return"],
+              [0n, 12n],
+              [14n, 11n, 0n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw7h"],
+              [4n, 1n, 0n],
+              [4n, 2n, 0n],
+              [4n, 9n, 0n],
+              [1n, 10n, 0n],
+              [2n, 11n, 0n, 4n],
+              [59n, 11n],
+              [0n, ".Lw7h"],
+              [9n, "rt_type_err"]
+            ]
+          ]
+        ]
+      ]
+    )
+  ];
+}
+
 /**
  * Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
  * --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
  */
 export function xavAirMirPositiveTests(): unknown {
-  return xavAmirCatSegs([xavAirMirPosGroup01(), xavAirMirPosGroup02(), xavAirMirPosGroup03()], null);
+  return xavAmirCatSegs(
+    [xavAirMirPosGroup01(), xavAirMirPosGroup02(), xavAirMirPosGroup03(), xavAirMirPosGroup04()],
+    null
+  );
 }
 
 /** Verify every positive MIR fixture, failing on the first false rejection. */
@@ -2428,7 +2561,7 @@ function xavAirNegExpectedGroup05(): XaiStrPairList {
     ),
     cons(
       "air-mir-neg-r30-h4-jtbl-callr-clobber",
-      "xfn_r30_507@8: R3 violation: indirect tail jmp-r with rsp=-16"
+      "xfn_r30_507@9: R3 violation: indirect tail jmp-r with rsp=-16"
     ),
     cons(
       "air-mir-neg-r30-h4-jtbl-disp32",
@@ -2528,7 +2661,7 @@ function xavAirNegExpectedGroup05(): XaiStrPairList {
     ),
     cons(
       "air-mir-neg-r31-m1-entry-join-add",
-      "xfn_r31_532@12: forbidden indirect call-r to local code label"
+      "xfn_r31_532@12: unverified call-r target r11: not the code word of a tag-4-guarded closure"
     ),
     cons(
       "air-mir-neg-r31-m1-static-wrong-tag",
@@ -3177,6 +3310,189 @@ function xavAirNegExpectedGroup06(): XaiStrPairList {
 }
 
 /**
+ * Expected rejection reasons of the W7-4 negative groups 40..42 (closure CFI, sandbox fuel integrity and closure
+ * environments).
+ */
+// local
+function xavAirNegExpectedGroup07(): XaiStrPairList {
+  return [
+    cons("air-mir-neg-w7-jmpr-const", "xfn_w7c_1@2: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-callr-const", "xfn_w7c_2@5: unverified call-r target r11"),
+    cons(
+      "air-mir-neg-w7-callclo-const",
+      "xfn_w7c_3@8: closure dispatcher rt_call_clo called with a forged closure value in rdi"
+    ),
+    cons(
+      "air-mir-neg-w7-tail-callclo-const",
+      "xfn_w7c_4@4: closure dispatcher rt_call_clo called with a forged closure value in rdi"
+    ),
+    cons("air-mir-neg-w7-tailguard-const", "xfn_w7c_5@2: unverified rt_tail_guard target r11"),
+    cons(
+      "air-mir-neg-w7-allocclo-const",
+      "xfn_w7c_6@9: rt_alloc_clo code pointer rdi is not the address of a user function entry"
+    ),
+    cons("air-mir-neg-w7-entry-heap-launder", "xfn_w7c_7@5: unverified jmp-r target r11"),
+    cons(
+      "air-mir-neg-w7-funcall-argv0-alu",
+      "xfn_w7c_8@9: closure dispatcher rt_b_funcall called with a forged closure in argv[0]"
+    ),
+    cons("air-mir-neg-w7-inline-fake-closure", "xfn_w7c_9@10: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-param-offset-closure", "xfn_w7c_10@7: unverified jmp-r target r11"),
+    cons(
+      "air-mir-neg-w7-env-not-guarded",
+      "xfn_w7c_11@6: jmp-r through r11 with a closure environment r10 that is not a guarded closure"
+    ),
+    cons("air-mir-neg-w7-arity-word-target", "xfn_w7c_12@6: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-guard-then-clobber", "xfn_w7c_13@7: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-codeword-across-call", "xfn_w7c_14@10: unverified call-r target r11"),
+    cons("air-mir-neg-w7-tag4-const-guard", "xfn_w7c_15@7: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-static-bytes-closure", "xfn_w7c_16@9: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-static-closure-offset", "xfn_w7c_17@9: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-frame-slot-launder", "xfn_w7c_18@15: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-push-pop-launder", "xfn_w7c_19@9: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-tc-word-launder", "xfn_w7c_20@9: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-xmm-launder", "xfn_w7c_21@9: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-cmov-forged", "xfn_w7c_22@9: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-merge-forged", "xfn_w7c_23@10: unverified jmp-r target r11"),
+    cons("air-mir-neg-w7-slot-guard-then-store", "xfn_w7c_24@14: unverified call-r target r11"),
+    cons("air-mir-neg-w7-slot-guard-forged", "xfn_w7c_25@13: unverified call-r target r11"),
+    cons(
+      "air-mir-neg-w7-apply-argv0-alu",
+      "xfn_w7c_26@9: closure dispatcher rt_b_apply called with a forged closure in argv[0]"
+    ),
+    cons("air-mir-neg-w7-callr-funcall-label", "xfn_w7c_27@5: unverified call-r target r11"),
+    cons("air-mir-neg-w7-tailguard-apply-label", "xfn_w7c_28@3: unverified rt_tail_guard target r11"),
+    cons(
+      "air-mir-neg-w7-tailguard-env-forged",
+      "xfn_w7c_29@7: rt_tail_guard through r11 with a closure environment r10 that is not a guarded closure"
+    ),
+    cons("air-mir-neg-w7-callr-tc-word", "xfn_w7c_30@5: unverified call-r target r11"),
+    cons("air-mir-neg-w7-abs-const-load", "xfn_w7c_47@8: unverified jmp-r target r11"),
+    cons(
+      "air-mir-neg-w7-xatry-forged-thunk",
+      "xfn_w7c_48@6: runtime routine rt_b_xa_try called with a forged closure value in rdi"
+    ),
+    cons(
+      "air-mir-neg-w7-mapfold-forged-fn",
+      "xfn_w7c_49@8: runtime routine rt_b_map_fold called with a forged closure value in rdi"
+    ),
+    cons(
+      "air-mir-neg-w7-pfold-forged-combine",
+      "xfn_w7c_50@8: runtime routine rt_b_pfold called with a forged closure value in rsi"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-imm-reset",
+      "xfn_w7c_31@1: forbidden direct gs: write to private thread-context slot gs:[328]"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-const-reset",
+      "xfn_w7c_32@2: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-tcb-store",
+      "xfn_w7c_33@3: forbidden write to private thread-context slot gs:[328] through gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-tcb-xadd",
+      "xfn_w7c_34@3: forbidden write to private thread-context slot gs:[328] through gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-tcb-xchg",
+      "xfn_w7c_35@3: forbidden write to private thread-context slot gs:[328] through gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-tcb-byte",
+      "xfn_w7c_36@3: forbidden write to private thread-context slot gs:[335] through gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-tcb-imm",
+      "xfn_w7c_37@2: forbidden write to private thread-context slot gs:[328] through gs:[0]"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-increment",
+      "xfn_w7c_38@3: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-noop-store",
+      "xfn_w7c_39@2: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-stale-across-call",
+      "xfn_w7c_40@8: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-two-copies",
+      "xfn_w7c_41@7: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-sub-zero",
+      "xfn_w7c_42@3: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-sub-negative",
+      "xfn_w7c_43@3: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-sub-reg",
+      "xfn_w7c_44@4: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-merge-forged",
+      "xfn_w7c_45@7: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-lea-dec",
+      "xfn_w7c_46@3: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-fd-loop-wrap",
+      "xfn_w7c_55@6: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-double-sub",
+      "xfn_w7c_56@4: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-store-no-trap",
+      "xfn_w7c_57@3: sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-trap-flags-clobbered",
+      "xfn_w7c_58@3: sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-trap-bogus-label",
+      "xfn_w7c_59@3: sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-sub-not-adjacent",
+      "xfn_w7c_60@4: sandbox fuel gs:[328] store not directly after the subtraction of its fuel tick"
+    ),
+    cons(
+      "air-mir-neg-w7-fuel-trap-not-jl",
+      "xfn_w7c_61@3: sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick"
+    ),
+    cons(
+      "air-mir-neg-w7-env-direct-tail",
+      "xfn_w7c_51@2: function xfn_lam_w7c51 reads r10 as its closure environment but is entered with an r10 that is not a guarded closure"
+    ),
+    cons(
+      "air-mir-neg-w7-env-direct-call",
+      "xfn_w7c_52@5: function xfn_lam_w7c52 reads r10 as its closure environment but is entered with an r10 that is not a guarded closure"
+    ),
+    cons(
+      "air-mir-neg-w7-env-tailguard-entry",
+      "xfn_w7c_53@4: function xfn_lam_w7c53 reads r10 as its closure environment but is entered with an r10 that is not a guarded closure"
+    ),
+    cons(
+      "air-mir-neg-w7-env-callr-entry",
+      "xfn_w7c_54@6: function xfn_lam_w7c54 reads r10 as its closure environment but is entered with an r10 that is not a guarded closure"
+    ),
+    cons("air-mir-neg-w7-unwind-call-forged", "xfn_w7c_62@34: unverified call-r target r11")
+  ];
+}
+
+/**
  * Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
  * case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
  */
@@ -3188,7 +3504,8 @@ export function xavAirNegExpected(): XaiStrPairList {
       xavAirNegExpectedGroup03(),
       xavAirNegExpectedGroup04(),
       xavAirNegExpectedGroup05(),
-      xavAirNegExpectedGroup06()
+      xavAirNegExpectedGroup06(),
+      xavAirNegExpectedGroup07()
     ],
     null
   );
