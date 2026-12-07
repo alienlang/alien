@@ -1210,37 +1210,52 @@ func xaAirRtW1sRtGcRunPathBForm(acrPoolP any) any {
 // local
 func xaAirRtW1sAcrGrowYoung() any {
 	return []any{
-		alSym("if"),
+		alSym("let"),
 		[]any{
-			alSym("and"),
-			[]any{alSym("=="), alSym("alt_s"), 0},
-			[]any{alSym("u>="), alSym("nsz"), 16384},
 			[]any{
-				alSym("or"),
-				[]any{alSym("u>="), alSym("used_n"), []any{alSym("shr"), alSym("nsz"), 1}},
+				alSym("large"),
+				alSym("i64"),
 				[]any{
-					alSym("and"),
-					[]any{alSym("u>="), alSym("maj_req"), []any{alSym("shr"), alSym("nsz"), 1}},
-					[]any{alSym("u<="), alSym("maj_req"), 131072},
+					alSym("if"),
+					[]any{
+						alSym("and"),
+						[]any{alSym("u>="), alSym("maj_req"), []any{alSym("shr"), alSym("nsz"), 1}},
+						[]any{alSym("u<="), alSym("maj_req"), 131072},
+					},
+					1,
+					0,
 				},
 			},
 		},
 		[]any{
-			alSym("let"),
+			alSym("if"),
 			[]any{
+				alSym("and"),
+				[]any{alSym("=="), alSym("alt_s"), 0},
+				[]any{alSym("u>="), alSym("nsz"), 16384},
 				[]any{
-					alSym("next"),
-					alSym("i64"),
-					[]any{alSym("call"), "rt_acr_nursery_grow", alSym("ns"), alSym("nsz")},
+					alSym("or"),
+					[]any{alSym("u>="), alSym("used_n"), []any{alSym("shr"), alSym("nsz"), 1}},
+					[]any{alSym("!="), alSym("large"), 0},
 				},
 			},
 			[]any{
-				alSym("if"),
-				[]any{alSym("!="), alSym("next"), 0},
+				alSym("let"),
 				[]any{
-					alSym("progn"),
-					[]any{alSym("set!"), alSym("ns"), alSym("next")},
-					[]any{alSym("set!"), alSym("ne"), []any{alSym("tc-load"), alSym("nursery-end")}},
+					[]any{
+						alSym("next"),
+						alSym("i64"),
+						[]any{alSym("call"), "rt_acr_nursery_grow", alSym("ns"), alSym("nsz"), alSym("large")},
+					},
+				},
+				[]any{
+					alSym("if"),
+					[]any{alSym("!="), alSym("next"), 0},
+					[]any{
+						alSym("progn"),
+						[]any{alSym("set!"), alSym("ns"), alSym("next")},
+						[]any{alSym("set!"), alSym("ne"), []any{alSym("tc-load"), alSym("nursery-end")}},
+					},
 				},
 			},
 		},

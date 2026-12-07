@@ -1,0 +1,93 @@
+;;; Bound the resident cost of concurrent small-object churn and check roots across recv parks.
+
+;; Abort the test at the first failed phase or memory check.
+(def- require ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "t_w14a_rss_scale: " msg))))
+
+;; Read an exact rollup rather than relying on the kernel's batched per-thread RSS counters.
+(def- resident-kib () -> i64 (!fs !fs-ro)
+  (let ((fd (fd-open "/proc/self/smaps_rollup" 0 0)))
+    (require (fx>= fd 0) "open smaps_rollup")
+    (let* ((s (fd-pread fd 4096 0))
+           (_close (require (fx= (fd-close fd) 0) "close smaps_rollup"))
+           (p (string-find s "\nRss:" 0)))
+      (require (fx>= p 0) "missing Rss")
+      (let ((end (string-find s " kB" p)))
+        (require (fx> end (fx+ p 5)) "missing Rss units")
+        (int (sub s (fx+ p 5) end))))))
+
+;; Create a small payload outside the measured actor population.
+(def- payload ((s str) (size i64)) -> str
+  (if (fx>= (len s) size) s (payload (cat s s) size)))
+
+;; Force each result to be read without keeping previous allocation batches live.
+(def- churn ((s str) (n i64) (sum i64)) -> i64
+  (if (fx= n 0) sum
+    (let ((v (cat s (str n))))
+      (churn s (fx- n 1) (fx+ sum (byte v 0))))))
+
+;; Use an untimed park first, then a timed one. Keep a nursery root live across both phases.
+(def- holder ((parent (pid i64)) (seed str) (id i64)) -> bool !actors
+  (let ((root (cat seed (str id))))
+    (send parent id)
+    (require (eq (recv) 'allocate) "allocate phase")
+    (send parent (fx+ id (churn root 1024 0)))
+    (let ((young (cat root ":parked")))
+      ;; Actually expire the timer before the next untimed park. The suffix must survive both parks.
+      (recv-match ((:after 1) nil))
+      (require (eq (recv) 'check) "check phase")
+      (require (equal young (cat seed (str id) ":parked")) "wrong parked root")
+      (send parent id)))
+  t)
+
+;; Keep the population attached and addressable through both waves.
+(def- start ((parent (pid i64)) (seed str) (n i64) (ps (list (pid sym)))) -> (list (pid sym)) !actors
+  (if (fx= n 0) ps (start parent seed (fx- n 1) (cons (spawn holder (list parent seed n)) ps))))
+
+;; Dispatch to the full population before collecting replies.
+(def- release ((ps (list (pid sym))) (phase sym)) -> bool !actors
+  (if (null ps) t (progn (send (car ps) phase) (release (cdr ps) phase))))
+
+;; Fail closed on a missing reply or a crashed holder, even at one worker.
+(def- collect ((left i64) (sum i64)) -> i64 !actors
+  (if (fx= left 0) sum
+    (recv-match
+      (v :when (fixnump v) (collect (fx- left 1) (fx+ sum v)))
+      ((:after 20000) (error "reply timeout")))))
+
+;; Exercise transient requests that move from old to young space as the nursery grows.
+(def- large-holder ((parent (pid i64))) -> bool !actors
+  (let ((s (payload "A" 65536)))
+    (require (fx= (churn s 256 0) (fx* 256 65)) "large allocation checksum")
+    (send parent (len s)))
+  t)
+
+;; Keep the large-allocation sanity check outside the small-object population's RSS measurement.
+(def- large-allocation-check () -> i64 !actors
+  (spawn large-holder (list (self)))
+  (collect 1 0))
+
+;; Check resident growth while the heaps are still live and then verify their parked roots.
+(def xa-cli-main () -> i64 (!actors !io !fs !fs-ro)
+  (let* ((args (cli-args))
+         (mode (if (pairp args) (car args) ""))
+         (sparse (equal mode "sparse"))
+         (n (if sparse 8 96))
+         (sum (fx/ (fx* n (fx+ n 1)) 2))
+         (ps (start (self) (payload "A" 1024) n nil)))
+    (require (fx= (collect n 0) sum) "ready checksum")
+    (let ((before (resident-kib)))
+      (release ps 'allocate)
+      (require (fx= (collect n 0) (fx+ sum (fx* n (fx* 1024 65)))) "allocation checksum")
+      (let ((growth (fx- (resident-kib) before)))
+        (print (cat "resident growth KiB=" (str growth)))
+        (cond
+          ((equal mode "wide") (require (fx>= growth 16384) "explicit 256 KiB nursery did not grow"))
+          (sparse (require (fx>= growth 1280) "automatic nursery did not grow for a small population"))
+          ((equal mode "odd") (require (fx< growth 10000) "non-power-of-two nursery grew too far"))
+          (t (require (fx< growth 16384) "small allocations retained too much resident memory")))))
+    (release ps 'check)
+    (require (fx= (collect n 0) sum) "parked root checksum"))
+  (require (fx= (large-allocation-check) 65536) "large allocation reply")
+  (print "PASS t_w14a_rss_scale")
+  0)

@@ -177,18 +177,28 @@
         (if (f64< x 0.0) (r/Err "econ IV: covariance has a negative diagonal")
           (diag-se v k (fx+ i 1) (put se i (f64sqrt x)))))))
 
-  ;; Use observation-level influence directions for the sandwich and the chi-square reference for J.
-  (def- (report a) ((s IVDesign) (fit IVFit) (kappa f64) (w (? m/Matrix)) (mode sym)
-                    (clusters i64-vec) (lim a)) -> (r/Result EconIV str)
-    (let* ((beta (ivfit-beta fit)) (k (len beta)) (jdf (fx- (m/matrix-rows (ivdesign-dx s)) k))
-           (b (ivfit-basis fit)))
+  ;; The covariance of a fit's influence directions at its structural residuals err.
+  (def- (fit-cov a) ((fit IVFit) (err (pair f64-vec bool)) (mode sym) (clusters i64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let ((k (len (ivfit-beta fit))))
+      (c/econ-covariance-map (ivfit-basis fit) (car err) (ivfit-map fit) k (fx- (len (car err)) k) mode 0 clusters
+                             (i64-vec-make 0 0) lim)))
+
+  ;; report from the fit's structural residuals err and the covariance cov of its influence directions.
+  (def- (report-with a) ((s IVDesign) (fit IVFit) (kappa f64) (w (? m/Matrix)) (err (pair f64-vec bool))
+                         (cov (r/Result f64-vec str))) -> (r/Result EconIV str)
+    (let* ((beta (ivfit-beta fit)) (k (len beta)) (jdf (fx- (m/matrix-rows (ivdesign-dx s)) k)))
       (mac/let-result (r/Ok r/Err)
-        ((err (residual s beta lim))
-         (v (c/econ-covariance-map b (car err) (ivfit-map fit) k (fx- (len (car err)) k) mode 0 clusters (i64-vec-make 0 0) lim))
+        ((v cov)
          (se (diag-se v k 0 (f64-vec-make k 0.0)))
          (j (overid s (car err) (cdr err) w jdf)))
         (let ((p (match j ((r/Some stat) (r/Some (dist/chi2-tail stat (f64 jdf)))) ((r/None) (r/None)))))
           (r/Ok (make-econiv beta v se (car err) (ivdesign-f s) kappa j jdf p))))))
+
+  ;; Use observation-level influence directions for the sandwich and the chi-square reference for J.
+  (def- (report a) ((s IVDesign) (fit IVFit) (kappa f64) (w (? m/Matrix)) (mode sym)
+                    (clusters i64-vec) (lim a)) -> (r/Result EconIV str)
+    (mac/let-result (r/Ok r/Err) ((err (residual s (ivfit-beta fit) lim)))
+      (report-with s fit kappa w err (fit-cov fit err mode clusters lim))))
 
   ;; Assemble [y, X_endog] in row-major order before partialling out included controls.
   (def- endog-loop ((s IVDesign) (i i64) (j i64) (cols i64) (out !f64-vec)) -> f64-vec
@@ -275,12 +285,18 @@
         (and (f64> (f64-vec-ref l (fx* j (fx+ k 1))) floor)
              (moments-resolved? l k (fx+ j 1) floor))))
 
-  ;; Reject numerical zero covariance rather than interpreting noise as precision weights.
-  (def- (moment-factor a) ((s IVDesign) (err (pair f64-vec bool)) (lim a)) -> (r/Result m/Matrix str)
+  ;; The heteroskedastic meat of the instrument basis at the structural residuals err (the GMM moment covariance).
+  (def- (moment-meat a) ((s IVDesign) (err (pair f64-vec bool)) (lim a)) -> (r/Result f64-vec str)
+    (let ((qc (ivdesign-qc s)) (empty (i64-vec-make 0 0)))
+      (c/econ-covariance-cols qc (car err) (len qc) (len (ivdesign-y s)) 'hc0 0 empty empty lim)))
+
+  ;; Reject numerical zero covariance rather than interpreting noise as precision weights; meat is moment-meat at
+  ;; err, read only when err is not degenerate.
+  (def- moment-factor ((s IVDesign) (err (pair f64-vec bool)) (meat (r/Result f64-vec str))) -> (r/Result m/Matrix str)
     (if (cdr err) (r/Err "econ IV: singular GMM moment covariance")
-      (let* ((qc (ivdesign-qc s)) (l (len qc)) (n (len (ivdesign-y s))) (empty (i64-vec-make 0 0))
+      (let* ((l (len (ivdesign-qc s))) (n (len (ivdesign-y s)))
              (floor (f64/ (f64* 1.0e-13 (norm2 (ivdesign-y s))) (f64sqrt (f64 n)))))
-        (mac/let-result (r/Ok r/Err) ((s0 (c/econ-covariance-cols qc (car err) l n 'hc0 0 empty empty lim)))
+        (mac/let-result (r/Ok r/Err) ((s0 meat))
           (match (d/chol (m/make-matrix l l s0))
             ((r/Err _) (r/Err "econ IV: singular GMM moment covariance"))
             ((r/Ok ch)
@@ -292,16 +308,23 @@
   (def- (gmm a) ((s IVDesign) (fit IVFit) (mode sym) (ids i64-vec) (lim a)) -> (r/Result EconIV str)
     (let* ((l (len (ivdesign-qc s))) (k (m/matrix-cols (ivdesign-x s))))
       (if (fx= l k) (report s fit 1.0 nil mode ids lim)
+        (mac/let-result (r/Ok r/Err) ((err (residual s (ivfit-beta fit) lim)))
+          (gmm-second s fit mode ids lim err (if (cdr err) (r/Err "") (moment-meat s err lim)))))))
+
+  ;; The second (whitened) GMM step of an overidentified design from the initial fit's residuals err and their
+  ;; moment meat.
+  (def- (gmm-second a) ((s IVDesign) (fit IVFit) (mode sym) (ids i64-vec) (lim a) (err (pair f64-vec bool))
+                        (meat (r/Result f64-vec str))) -> (r/Result EconIV str)
+    (let ((l (len (ivdesign-qc s))) (k (m/matrix-cols (ivdesign-x s))))
         (mac/let-result (r/Ok r/Err)
-          ((err (residual s (ivfit-beta fit) lim))
-           (chol (moment-factor s err lim))
+          ((chol (moment-factor s err meat))
            (w (d/mat-inv chol))
            (wt (m/mat-transpose w))
            (dx (m/mat-mul w (ivdesign-dx s)))
            (dy (m/mat-vec-mul w (ivdesign-dy s)))
            (f (e/econ-qr (m/matrix-data dx) l k lim))
            (second (fit-q f dy (ivdesign-qc s) wt)))
-          (report s second 1.0 w mode ids lim)))))
+          (report s second 1.0 w mode ids lim))))
 
   ;; Check identification, widths, common controls and covariance choices before building Q.
   (def- (prepare-checked a) ((x f64-vec) (y f64-vec) (z f64-vec) (k int) (l int) (p int) (mode sym)
@@ -345,12 +368,55 @@
                           (clusters i64-vec) (lim a)) -> (r/Result EconIV str)
     (iv x y z k l p mode clusters 'gmm 0.0 lim))
 
-  ;; Share the instrument factor and the initial fit when both estimates are needed.
+  ;; True when every column has n lanes.
+  (def- cols-len? ((x (vec f64-vec)) (n i64) (j i64)) -> bool
+    (or (fx= j (len x)) (and (fx= (len (at x j)) n) (cols-len? x n (fx+ j 1)))))
+
+  ;; sum_s |M[s, j]| sqrt(V[s, s]); NaN when a meat diagonal is outside the safe range (the sandwich bound of the
+  ;; covariance map).
+  (def- bound-col ((v f64-vec) (mm f64-vec) (p i64) (k i64) (j i64) (s i64) (acc f64)) -> f64
+    (if (fx= s p) acc
+      (let* ((d (f64-vec-ref v (fx+ (fx* s p) s))) (m (f64-vec-ref mm (fx+ (fx* s k) j)))
+             (am (let ((x (f64* m 1.0)) (y (f64- 0.0 m))) (if (f64> x y) x y))))
+        (if (and (f64> d 1.4996968138956309e-241) (f64< d 6.668014432879854e+240))
+          (bound-col v mm p k j (fx+ s 1) (f64+ acc (f64* am (f64sqrt d))))
+          (f64/ 0.0 0.0)))))
+
+  ;; The covariance map's acceptance test of the sandwich vc = M^T V M: positive finite diagonals within 64 times
+  ;; the squared bound.
+  (def- sandwich-ok? ((v f64-vec) (mm f64-vec) (vc f64-vec) (p i64) (k i64) (j i64)) -> bool
+    (or (fx= j k)
+        (let ((d (f64-vec-ref vc (fx+ (fx* j k) j))) (a (bound-col v mm p k j 0 0.0)))
+          (and (f64> d 0.0) (f64= (f64- d d) 0.0) (let ((lim (f64* 64.0 d)) (a2 (f64* a a))) (or (f64< a2 lim) (f64= a2 lim)))
+               (sandwich-ok? v mm vc p k (fx+ j 1))))))
+
+  ;; fit-cov in mode hc0 from meat, the moment meat of the same basis at the same residuals (which is the meat
+  ;; the covariance map forms first): its checked sandwich where the map would accept it, else the map itself.
+  (def- (hc0-cov a) ((s IVDesign) (fit IVFit) (err (pair f64-vec bool)) (meat (r/Result f64-vec str)) (clusters i64-vec)
+                     (lim a)) -> (r/Result f64-vec str)
+    (let* ((b (ivfit-basis fit)) (mm (ivfit-map fit)) (k (len (ivfit-beta fit))) (p (len b)))
+      (match meat
+        ((r/Ok v)
+         (if (and (eq b (ivdesign-qc s)) (fx> p 0) (fx> k 0) (fx<= p 4096) (fx<= k 4096) (fx= (len mm) (fx* p k))
+                  (cols-len? b (len (car err)) 0) (m/f64-vec-all-finite-p mm))
+           (let ((vc (c/econ-sandwich v p mm k)))
+             (if (and (fx= (len vc) (fx* k k)) (m/f64-vec-all-finite-p vc) (sandwich-ok? v mm vc p k 0)) (r/Ok vc)
+               (fit-cov fit err 'hc0 clusters lim)))
+           (fit-cov fit err 'hc0 clusters lim)))
+        ((r/Err _) (fit-cov fit err 'hc0 clusters lim)))))
+
+  ;; Share the instrument factor, the initial fit and its residuals when both estimates are needed; with hc0
+  ;; standard errors the 2SLS sandwich and the GMM moment covariance also share one meat.
   (def (econ-iv-2sls-gmm a) ((x f64-vec) (y f64-vec) (z f64-vec) (k int) (l int) (p int) (mode sym)
                                (clusters i64-vec) (lim a)) -> (r/Result (pair EconIV EconIV) str)
     (mac/let-result (r/Ok r/Err)
       ((s (prepare-checked x y z k l p mode clusters lim))
        (fit (initial-fit s lim))
-       (first (report s fit 1.0 nil mode clusters lim))
-       (second (gmm s fit mode clusters lim)))
-      (r/Ok (cons first second)))))
+       (err (residual s (ivfit-beta fit) lim)))
+      (let* ((over (fx> (len (ivdesign-qc s)) (m/matrix-cols (ivdesign-x s))))
+             (meat (if (or (eq mode 'hc0) (and over (not (cdr err)))) (moment-meat s err lim) (r/Err "")))
+             (cov (if (eq mode 'hc0) (hc0-cov s fit err meat clusters lim) (fit-cov fit err mode clusters lim))))
+        (mac/let-result (r/Ok r/Err)
+          ((first (report-with s fit 1.0 nil err cov))
+           (second (if over (gmm-second s fit mode clusters lim err meat) (r/Ok first))))
+          (r/Ok (cons first second)))))))
