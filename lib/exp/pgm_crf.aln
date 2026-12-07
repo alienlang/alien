@@ -73,11 +73,13 @@
     (if (fx= i n) acc
       (dot x w (fx+ i 1) (fx+ j 1) n (f64+ acc (f64* (f64-vec-ref x i) (f64-vec-ref w j))))))
 
-  ;; Forms node scores with k feature-weight rows, each of width d.
-  (def- unary ((x f64-vec) (w f64-vec) (k i64) (d i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i n) out
-      (let* ((start (fx* d (fx/ i k))) (w0 (fx* d (fxmod i k))) (v (dot x w start w0 (fx+ start d) 0.0)))
-        (unary x w k d (fx+ i 1) n (f64-vec-set out i v)))))
+  ;; Forms node scores with k feature-weight rows of width d without per-cell division/modulo.
+  (def- unary ((x f64-vec) (w f64-vec) (k i64) (d i64) (t0 i64) (j i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((fx= j k) (unary x w k d (fx+ t0 1) 0 i n out))
+      (t (let* ((start (fx* t0 d)) (v (dot x w start (fx* j d) (fx+ start d) 0.0)))
+           (unary x w k d t0 (fx+ j 1) (fx+ i 1) n (f64-vec-set out i v))))))
 
   ;; Extracts the stationary transition matrix from the packed parameter vector.
   (def- tail-copy ((x f64-vec) (off i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
@@ -99,39 +101,45 @@
       (let ((v (f64+ (f64-vec-ref out q) (f64* scale (f64-vec-ref x (fx+ off j))))))
         (feature-grad x off (fx+ q 1) (fx+ j 1) d scale (f64-vec-set out q v)))))
 
-  ;; Accumulates expected minus observed node feature counts.
-  (def- node-grad ((x f64-vec) (y i64-vec) (g f64-vec) (k i64) (d i64) (i i64) (end i64)
+  ;; Accumulates expected minus observed node feature counts without per-cell division/modulo.
+  (def- node-grad ((x f64-vec) (y i64-vec) (g f64-vec) (k i64) (d i64) (row i64) (j i64) (i i64) (end i64)
                    (out !f64-vec)) -> !f64-vec
-    (if (fx= i end) out
-      (let* ((row (fx/ i k)) (j (fxmod i k)) (s (i64-vec-ref y row)))
-        (if (fixnump s)
-          (let ((v (f64- (f64-vec-ref g i) (if (fx= s j) 1.0 0.0))))
-            (node-grad x y g k d (fx+ i 1) end (feature-grad x (fx* row d) (fx* j d) 0 d v out))) out))))
+    (cond
+      ((fx= i end) out)
+      ((fx= j k) (node-grad x y g k d (fx+ row 1) 0 i end out))
+      (t (let ((s (i64-vec-ref y row)))
+           (if (fixnump s)
+             (let ((v (f64- (f64-vec-ref g i) (if (fx= s j) 1.0 0.0))))
+               (node-grad x y g k d row (fx+ j 1) (fx+ i 1) end (feature-grad x (fx* row d) (fx* j d) 0 d v out)))
+             out)))))
 
-  ;; Accumulates expected minus observed pair feature counts.
-  (def- edge-grad ((y i64-vec) (e f64-vec) (k i64) (kk i64) (off i64) (i i64) (end i64)
+  ;; Accumulates expected minus observed pair feature counts without per-cell division/modulo.
+  (def- edge-grad ((y i64-vec) (e f64-vec) (k i64) (kk i64) (off i64) (row i64) (j i64) (i i64) (end i64)
                    (out !f64-vec)) -> !f64-vec
-    (if (fx= i end) out
-      (let* ((row (fx/ i kk)) (j (fxmod i kk)) (s (i64-vec-ref y row)) (t0 (i64-vec-ref y (fx+ row 1))))
-        (if (and (fixnump s) (fixnump t0))
-          (let* ((gold (fx+ (fx* s k) t0)) (q (fx+ off j))
-                 (v (f64+ (f64-vec-ref out q) (f64- (f64-vec-ref e i) (if (fx= j gold) 1.0 0.0)))))
-            (edge-grad y e k kk off (fx+ i 1) end (f64-vec-set out q v))) out))))
+    (cond
+      ((fx= i end) out)
+      ((fx= j kk) (edge-grad y e k kk off (fx+ row 1) 0 i end out))
+      (t (let ((s (i64-vec-ref y row)) (t0 (i64-vec-ref y (fx+ row 1))))
+           (if (and (fixnump s) (fixnump t0))
+             (let* ((gold (fx+ (fx* s k) t0)) (q (fx+ off j))
+                    (v (f64+ (f64-vec-ref out q) (f64- (f64-vec-ref e i) (if (fx= j gold) 1.0 0.0)))))
+               (edge-grad y e k kk off row (fx+ j 1) (fx+ i 1) end (f64-vec-set out q v)))
+             out)))))
 
   ;; Evaluates all independent examples, adding exact expectation gradients and compensated losses.
   (def- (evaluate a) ((xs (list Example)) (w f64-vec) (a0 f64-vec) (k i64) (d i64) (l a)
                      (acc f64) (err f64) (out !f64-vec)) -> (r/Result PgmCrfLoss str)
     (if (null xs) (r/Ok (make-PgmCrfLoss acc out))
       (let* ((ex (car xs)) (x (example-features ex)) (y (example-labels ex)) (nt (i64-vec-len y))
-             (n (fx* nt k)) (u (unary x w k d 0 n (f64-vec-make n 0.0))))
+             (n (fx* nt k)) (u (unary x w k d 0 0 0 n (f64-vec-make n 0.0))))
         (match (pgm-crf-marginals k u a0 l)
           ((r/Err why) (r/Err why))
           ((r/Ok q)
            (let* ((loss (f64- (pgmcrfmarginals-log-z q) (path-score y u a0 k 0 nt 0 0.0)))
                   (v (f64- loss err)) (next (f64+ acc v)) (e (pgmcrfmarginals-edges q)))
              (evaluate (cdr xs) w a0 k d l next (f64- (f64- next acc) v)
-               (edge-grad y e k (fx* k k) (fx* k d) 0 (f64-vec-len e)
-                 (node-grad x y (pgmcrfmarginals-nodes q) k d 0 n out)))))))))
+               (edge-grad y e k (fx* k k) (fx* k d) 0 0 0 (f64-vec-len e)
+                 (node-grad x y (pgmcrfmarginals-nodes q) k d 0 0 0 n out)))))))))
 
   ;; Initializes L2 loss and gradient in the optimizer's parameter order.
   (def- (objective a) ((xs (list Example)) (w f64-vec) (k i64) (d i64) (lambda0 f64) (l a))

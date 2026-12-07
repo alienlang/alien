@@ -49,9 +49,22 @@
         (if full (chol cov d 0 0 0 0 0.0 n (f64-vec-make n 0.0)) (diag cov 0 n (f64-vec-make n 0.0))))
       (f64-vec-make 0 0.0)))
 
-  ;; Whitened coordinates are accumulated with forward substitution, not a matrix inverse.
-  (def- logpdf ((mu f64-vec) (l f64-vec) (x f64-vec) (mo i64) (lo i64) (xo i64) (d i64)
-                 (full bool) (i i64) (j i64) (sum f64) (acc f64) (whitened !f64-vec)) -> f64
+  ;; Precomputes per-state Gaussian normalizing constant -0.5*d*log(2*pi) - sum_i log(L_k[i,i]) once.
+  (def- state-log-norm ((root &f64-vec) (lo i64) (d i64) (full bool) (i i64) (acc f64)) -> f64
+    (if (fx= i d) acc
+      (let ((q (fx+ lo (if full (fx* i (fx+ d 1)) i))))
+        (state-log-norm root lo d full (fx+ i 1) (f64- acc (m/log (f64-vec-ref root q)))))))
+
+  ;; Fills all k state normalizing constants once before scoring T*k frames.
+  (def- precompute-norms ((root &f64-vec) (k i64) (d i64) (full bool) (s i64) (base f64) (out !f64-vec)) -> f64-vec
+    (if (fx= s k) out
+      (let* ((stride (if full (fx* d d) d))
+             (c (state-log-norm root (fx* s stride) d full 0 base)))
+        (precompute-norms root k d full (fx+ s 1) base (f64-vec-set out s c)))))
+
+  ;; Whitened coordinates are accumulated with forward substitution, reusing a single scratch row.
+  (def- logpdf ((mu &f64-vec) (l &f64-vec) (x &f64-vec) (mo i64) (lo i64) (xo i64) (d i64)
+                (full bool) (i i64) (j i64) (sum f64) (acc f64) (whitened !f64-vec)) -> f64
     (if (fx= i d) acc
       (let ((row (fx+ lo (if full (fx* i d) i))))
         (if (and full (fx< j i))
@@ -60,19 +73,29 @@
           (let* ((delta (f64- (f64-vec-ref x (fx+ xo i)) (f64-vec-ref mu (fx+ mo i))))
                  (sd (f64-vec-ref l (fx+ row (if full i 0))))
                  (z (f64/ (f64- delta sum) sd))
-                 (next (f64- (f64- acc (m/log sd)) (f64* (f64* 0.5 z) z))))
+                 (next (f64- acc (f64* (f64* 0.5 z) z))))
             (if (not (lim/real? next)) (f64/ -1.0 0.0)
               (logpdf mu l x mo lo xo d full (fx+ i 1) 0 0.0 next
                 (if full (f64-vec-set whitened i z) whitened))))))))
 
-  ;; Emits time-major log-densities using per-state factorizations.
-  (def- density ((mu f64-vec) (l f64-vec) (x f64-vec) (k i64) (d i64) (full bool)
-                  (i i64) (end i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i end) out
-      (let* ((mo (fx* d (fxmod i k))) (xo (fx* d (fx/ i k)))
-             (v (logpdf mu l x mo (if full (fx* mo d) mo) xo d full 0 0 0.0
-                  (f64* -0.9189385332046727 (f64 d)) (f64-vec-make (if full d 0) 0.0))))
-        (density mu l x k d full (fx+ i 1) end (f64-vec-set out i v)))))
+  ;; Evaluates diagonal Gaussian log-density without scratch allocations or per-frame logs.
+  (def- logpdf-diag ((mu &f64-vec) (l &f64-vec) (x &f64-vec) (mo i64) (xo i64) (d i64) (i i64) (acc f64)) -> f64
+    (if (fx= i d) acc
+      (let* ((z (f64/ (f64- (f64-vec-ref x (fx+ xo i)) (f64-vec-ref mu (fx+ mo i))) (f64-vec-ref l (fx+ mo i))))
+             (next (f64- acc (f64* (f64* 0.5 z) z))))
+        (if (not (lim/real? next)) (f64/ -1.0 0.0)
+          (logpdf-diag mu l x mo xo d (fx+ i 1) next)))))
+
+  ;; Emits time-major log-densities using precomputed state constants without per-frame division.
+  (def- density ((mu &f64-vec) (l &f64-vec) (x &f64-vec) (norms &f64-vec) (k i64) (d i64) (full bool)
+                 (t0 i64) (s i64) (i i64) (end i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i end) out)
+      ((fx= s k) (density mu l x norms k d full (fx+ t0 1) 0 i end out))
+      (t (let* ((mo (fx* s d)) (xo (fx* t0 d)) (c0 (f64-vec-ref norms s))
+                (v (if full (logpdf mu l x mo (fx* mo d) xo d t 0 0 0.0 c0 (f64-vec-make d 0.0))
+                     (logpdf-diag mu l x mo xo d 0 c0))))
+           (density mu l x norms k d full t0 (fx+ s 1) (fx+ i 1) end (f64-vec-set out i v))))))
 
   ;; Rejects a zero or negative whitening pivot before any triangular division.
   (def- positive-root? ((root f64-vec) (d i64) (full bool) (block i64) (i i64) (n i64)) -> bool
@@ -90,7 +113,9 @@
                   (lim/reals? x) (lim/reals? mu) (lim/reals? root)
                   (positive-root? root d full 0 0 (f64-vec-len root))))
       (r/Err "pgm: malformed Gaussian lattice or limits")
-      (let* ((end (fx* k (fx/ (f64-vec-len x) d))) (v (density mu root x k d full 0 end (f64-vec-make end 0.0))))
+      (let* ((end (fx* k (fx/ (f64-vec-len x) d)))
+             (norms (precompute-norms root k d full 0 (f64* -0.9189385332046727 (f64 d)) (f64-vec-make k 0.0)))
+             (v (density mu root x norms k d full 0 0 0 end (f64-vec-make end 0.0))))
         (if (lim/scores? v) (r/Ok v) (r/Err "pgm: Gaussian log density exceeds numeric domain")))))
 
   ;; Clamps individual spectral values, including numerical negative zero eigenvalues.
