@@ -27,7 +27,7 @@
   (export ml-upload-tensor! ml-to-host-list! ml-run! ml-run-fused! ml-grad-scaler-adamw-step!
           ml-run-with-cpu-fusion! cpu-fused-line cpu-fused-verbs-enabled
           RtPlan rtplan-p rtplan-plan-id rtplan-n-inputs
-          ml-plan-compile! ml-plan-run! ml-plan-free! cuda-hstu-fwd-decompose
+          ml-plan-compile! ml-plan-compile-fused! ml-plan-run! ml-plan-free! cuda-hstu-fwd-decompose
           ml-upload-via! ml-to-host-list-via! ml-run-cpu-via!
           ml-plan-compile-cpu-via! ml-plan-run-via! ml-plan-free-via!)
 
@@ -627,7 +627,7 @@
                          (not (erl/memo-has-p st src))))))
            ;; cuda_fuse_lower: identity folds, fused elementwise groups, collapsed/zero-copy view chains.
            (fz-on (and (erl/lowerstate-is-cuda st) (not (null (erl/lowerstate-fz st)))))
-           (fz-fold (if fz-on (fz/fz-alias-fold tn) nil))
+           (fz-fold (if fz-on (fz/fz-alias-fold tn (erl/lowerstate-memo st)) nil))
            (fz-plan (if (and fz-on (null fz-fold)) (fz/fz-plan-group tn (erl/lowerstate-fz st) (erl/lowerstate-memo st)) nil))
            (fz-res (if (null fz-plan) nil (cuda-lower-fused! sess fz-plan st)))
            ;; A skipped fused group keeps its synced kernel cache (with the failure recorded) for op-by-op lowering.
@@ -1027,8 +1027,15 @@
           (seed-plan-inputs (cdr ins) (fx+ idx 1) (erl/memo-bind memo is-cuda (ten/tensor-id x) (cat "p:" (str idx))) is-cuda)))))
 
   ;; Compiles a Tensor DAG once via daemon PLAN_CREATE for repeated zero-overhead PLAN_RUN execution.
+  ;; On --backend cuda, cuda_fuse_lower elementwise fusion is on unless ALIEN_ML_FUSE=0 is set (as in ml-run!).
   (def ml-plan-compile! ((sess rt/RtSession) (inputs (list ten/Tensor))
                          (outputs (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
+    (ml-plan-compile-fused! sess inputs outputs 'env))
+
+  ;; ml-plan-compile! with an explicit CUDA fusion mode: t, nil (op-by-op, the unfused A/B baseline) or 'env.
+  ;; Fused groups stop at op-topk (TOPK_F32 reads one materialized score buffer) and every other native verb.
+  (def ml-plan-compile-fused! ((sess rt/RtSession) (inputs (list ten/Tensor))
+                               (outputs (list ten/Tensor)) (fuse any)) -> (pair sym any) (!io !fs !net !try)
     (if (not (equal (rt/rtsession-backend sess) "cuda"))
       (ml-plan-compile-cpu-via! (daemon-owner sess) inputs outputs nil
                                 (lambda ((tn ten/Tensor)) -> (pair sym any)
@@ -1043,7 +1050,9 @@
           (let* ((has-cublas (rt/rt-session-has-cublas sess))
                  (has-cublas-gemm-ex (rt/rt-session-has-cublas-gemm-ex sess))
                  (cuda-arch (rt/rt-session-arch sess))
-                 (st0 (erl/make-lowerstate nil 0 (cdr sm) nil t has-cublas has-cublas-gemm-ex cuda-arch (map) (map) nil nil nil))
+                 (fuse-p (if (eq fuse 'env) (fz/fz-env-flag-on-p (fz/fz-env-read) "ALIEN_ML_FUSE") (not (null fuse))))
+                 (fz-ctx (if fuse-p (fz/fz-use-counts outputs) nil))
+                 (st0 (erl/make-lowerstate nil 0 (cdr sm) nil t has-cublas has-cublas-gemm-ex cuda-arch (map) (map) nil fz-ctx nil))
                  (rl (lower-tensor-list! sess outputs st0 nil)))
             (if (eq (car rl) 'err)
               (let ((_fr (free-handles-loop! sess (erl/lowerstate-temp-hs (cdr (cdr rl))))))

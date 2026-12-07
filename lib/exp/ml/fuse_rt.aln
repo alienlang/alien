@@ -21,6 +21,7 @@
   (import exp.ml.gpu_ir :as ir)
   (import exp.ml.cuda_ops :as cops)
   (import exp.ml.cuda_fuse_recsys :as cr)
+  (import exp.ml.cuda_fuse_bwd :as cfb)
   (import exp.ml.fuse_rt_util)
   (import exp.ml.fuse_rt_preload)
   (import exp.ml.fuse_rt_wire)
@@ -164,14 +165,14 @@
                              "__cpu:native" t)))
               (make-compiledgraph (car prog) sk nil)))))))
 
-  ;; Keeps daemon-native CUDA operations out of the generic PTX preloader.
+  ;; Keeps daemon-native CUDA operations (RecSys verbs, GEMM_EPI, TOPK_F32) out of the generic PTX preloader.
   (def- cuda-preload-steps ((steps (list fu/FusedStep)) (acc (list fu/FusedStep))) -> (list fu/FusedStep)
     (if (null steps)
       (reverse acc)
       (let* ((step (car steps))
              (op (if (eq (fu/fusedstep-kind step) 'rt-op) (gr/mlnode-op (fu/fusedstep-rt-node step)) 'none)))
         (cuda-preload-steps (cdr steps)
-                            (if (or (cr/cuda-recsys-wire-op-p op) (eq op 'cuda-gemm-epi))
+                            (if (or (cr/cuda-recsys-wire-op-p op) (eq op 'cuda-gemm-epi) (cfb/topk-op-p op))
                               acc (cons step acc))))))
 
   ;; Synthesizes, verifies, and preloads kernels for CUDA and CPU graphs outside the native subset.
@@ -477,7 +478,7 @@
                  (exec-kernel-args-loop (cdr descs) st1 (cons (cat pfx ref) toks-acc))))))
           ((eq tag 'mut-alloc)
            (let* ((oidx (car (cdr d)))
-                  (fill-line (car (cdr (cdr d))))
+                  (fill-line (cfb/kernel-out-alloc-line (execstate-is-cuda st) (car (cdr (cdr d)))))
                   (pfx (car (cdr (cdr (cdr d)))))
                   (em (emit-op st fill-line))
                   (out-ref (car em))
@@ -1459,6 +1460,21 @@
          (lower-rt-op-node nd node-map st)))))
   ;; CR1-W3 end
 
+  ;; Lowers topk-values / topk-indices (CPU and CUDA) into one ALLOC i64 + TOPK_F32 pair memoized in kcache under
+  ;; the score ref and k, so the sibling output binds to the same registers without a second selection.
+  (def- lower-topk-step ((nd gr/MlNode) (node-map any) (st ExecState)) -> (pair sym any)
+    (rt-op-lower nd node-map st
+      (t (let* ((k (if (pairp attrs) (car attrs) -1)) (d (cfb/topk-dims (gr/mlnode-dtype (car ins)) (gr/mlnode-shape (car ins)) k)))
+           (if (eq (car d) 'err)
+             (cons 'err (cons (cdr d) st))
+             (let* ((key (cfb/topk-memo-key (car in-refs) k)) (hit (map-get-or (execstate-kcache st) key nil))
+                    (e1 (if (pairp hit) nil (emit-op st (cat "ALLOC i64 " (str (fx* (cadr d) k))))))
+                    (e2 (if (pairp hit) nil (emit-op (cdr e1) (cat "TOPK_F32 " (car in-refs) " " (str (cadr d)) " "
+                                                                   (str (cddr d)) " " (str k) " " (car e1)))))
+                    (vi (if (pairp hit) hit (cons (car e2) (car e1))))
+                    (st2 (if (pairp hit) st (execstate-with (cdr e2) (kcache (put (execstate-kcache (cdr e2)) key vi))))))
+               (cons 'ok (cons (if (eq op 'topk-values) (car vi) (cdr vi)) st2))))))))
+
   ;; Lowers all steps of a FusedPlan into ExecState.
   (def- lower-steps-loop! ((sess rt/RtSession)
                            (steps (list fu/FusedStep))
@@ -1478,11 +1494,12 @@
                r
                (lower-steps-loop! sess (cdr steps) step-kids node-map (cdr r)))))
           ((eq kind 'rt-op)
-           (let ((r (if (execstate-is-cuda st)
-                      (lower-rt-op-node-cuda! sess (fu/fusedstep-rt-node step) node-map st)
-                      ;; CR1-W3 begin
-                      (lower-cpu-rt-op-step (fu/fusedstep-rt-node step) step-kids node-map st))))
-                      ;; CR1-W3 end
+           (let ((r (cond
+                      ((cfb/topk-op-p (gr/mlnode-op (fu/fusedstep-rt-node step)))
+                       (lower-topk-step (fu/fusedstep-rt-node step) node-map st))
+                      ((execstate-is-cuda st)
+                       (lower-rt-op-node-cuda! sess (fu/fusedstep-rt-node step) node-map st))
+                      (t (lower-cpu-rt-op-step (fu/fusedstep-rt-node step) step-kids node-map st)))))
              (if (eq (car r) 'err)
                r
                (lower-steps-loop! sess (cdr steps) step-kids node-map (cdr r)))))
@@ -1564,7 +1581,8 @@
   (def- prebind-plan-inputs ((in-nodes (list gr/MlNode)) (tbes any) (st ExecState)) -> ExecState
     (prebind-plan-inputs-loop in-nodes tbes (if (null tbes) nil (tbe-weights-positions tbes nil)) st))
 
-  ;; Emits FILL ops for uniform/scalar const nodes inside a daemon plan (zero persistent handles).
+  ;; Emits FILL ops for uniform/scalar const nodes inside a daemon plan (zero persistent handles; small CUDA
+  ;; consts are uploaded instead).
   ;; When allow-upload-p is true, uploads non-uniform const tensors once and records handles in temp-hs.
   ;; A const whose classification throws ends the scan as (err msg . st), keeping earlier uploads.
   (def- prebind-plan-consts! ((sess rt/RtSession)
@@ -1579,7 +1597,9 @@
              (r (xa-try (lambda () (plan-const-fill-line ct)))))
         (cond
           ((not (eq (at r 0) 'ok)) (cons 'err (cons (caught-msg (at r 1)) st)))
-          ((eq (car (at r 1)) 'ok)
+          ;; CR8: a small uniform CUDA const is uploaded once, so no FILL node replays with every PLAN_RUN.
+          ((and (eq (car (at r 1)) 'ok)
+                (not (and allow-upload-p (execstate-is-cuda st) (fx> (ten/tensor-numel ct) 0) (fx<= (ten/tensor-numel ct) 4096))))
            (let* ((em (emit-op st (cdr (at r 1))))
                   (st1 (bind-node (cdr em) nidx (car em))))
              (prebind-plan-consts! sess (cdr const-nodes) allow-upload-p st1)))

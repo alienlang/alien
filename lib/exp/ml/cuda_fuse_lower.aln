@@ -287,17 +287,19 @@
   ;; Constants: fill nodes seen through view chains
   ;; ---------------------------------------------------------------------------
 
-  ;; Returns (list dtype value) if tn is a lazy fill (possibly behind views), else nil.
-  (def- const-of ((tn ten/Tensor)) -> any
+  ;; Returns (list dtype value) if tn is a lazy fill (possibly behind views), else nil. Any step already bound
+  ;; in memo (e.g. an ml-plan-compile! placeholder "p:N") is a runtime value and is never treated as constant.
+  (def- const-of ((tn ten/Tensor) (memo any)) -> any
     (let ((op (node-op tn)))
       (cond
+        ((has memo (ten/tensor-id tn)) nil)
         ((uploaded-leaf-p tn) nil)
         ((not (lazy-op-p tn))
          (if (and (not (null op)) (view-op-p op) (fx= (length (node-inputs tn)) 1))
-           (const-of (car (node-inputs tn)))
+           (const-of (car (node-inputs tn)) memo)
            nil))
         ((eq op 'fill) (list (ten/tensor-dtype tn) (car (node-attrs tn))))
-        ((and (view-op-p op) (fx= (length (node-inputs tn)) 1)) (const-of (car (node-inputs tn))))
+        ((and (view-op-p op) (fx= (length (node-inputs tn)) 1)) (const-of (car (node-inputs tn)) memo))
         (t nil))))
 
   ;; Returns t iff constant c numerically equals fv (float fills) or iv (integer fills), e.g. 0 or 1.
@@ -328,7 +330,7 @@
 
   ;; Returns x when tn is an identity add/sub/mul/div of x with a constant fill (0 or 1), else nil. Exact except
   ;; that x + (+0.0) keeps a -0.0 input as -0.0 and the folded ops do not canonicalize NaN payloads.
-  (def fz-alias-fold ((tn ten/Tensor)) -> (? ten/Tensor)
+  (def fz-alias-fold ((tn ten/Tensor) (memo any)) -> (? ten/Tensor)
     (let ((op (node-op tn)))
       (if (not (and (lazy-op-p tn) (fold-dt-p (ten/tensor-dtype tn))
                     (or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div))))
@@ -336,8 +338,8 @@
         (let* ((ins (node-inputs tn))
                (a (car ins))
                (b (car (cdr ins)))
-               (ca (const-of a))
-               (cb (const-of b))
+               (ca (const-of a memo))
+               (cb (const-of b memo))
                (same-a (same-meta-p a tn))
                (same-b (same-meta-p b tn)))
           (cond
@@ -419,7 +421,7 @@
   (def fz-view-plan ((tn ten/Tensor) (memo any)) -> any
     (let ((op (node-op tn)))
       (if (or (null op) (not (view-op-p op)) (not (fx= (length (node-inputs tn)) 1))
-              (uploaded-leaf-p tn) (not (null (const-of tn))))
+              (uploaded-leaf-p tn) (not (null (const-of tn memo))))
         nil
         (let ((d (resolve-view tn memo)))
           (cond
@@ -586,13 +588,14 @@
       ((equal (car (car xs)) key) (car (cdr (car xs))))
       (t (assoc-pos (cdr xs) key))))
 
-  ;; Returns (fill-tensor . (dtype value)) when tn is a lazy fill (possibly behind views), else nil.
-  (def- const-node-of ((tn ten/Tensor)) -> any
+  ;; Returns (fill-tensor . (dtype value)) when tn is a lazy fill (possibly behind views), else nil; stops at
+  ;; any step bound in memo (plan-input placeholders are runtime values, never baked as kernel literals).
+  (def- const-node-of ((tn ten/Tensor) (memo any)) -> any
     (let ((op (node-op tn)))
       (cond
-        ((or (null op) (uploaded-leaf-p tn)) nil)
+        ((or (null op) (has memo (ten/tensor-id tn)) (uploaded-leaf-p tn)) nil)
         ((and (eq op 'fill) (lazy-op-p tn)) (cons tn (list (ten/tensor-dtype tn) (car (node-attrs tn)))))
-        ((and (view-op-p op) (fx= (length (node-inputs tn)) 1)) (const-node-of (car (node-inputs tn))))
+        ((and (view-op-p op) (fx= (length (node-inputs tn)) 1)) (const-node-of (car (node-inputs tn)) memo))
         (t nil))))
 
   ;; Adds a leaf descriptor under key (deduplicated), returning (index . acc).
@@ -614,7 +617,7 @@
     (let ((xid (ten/tensor-id x)))
       (if (has mpos xid)
         (cons (cons 'm (get mpos xid)) acc)
-        (let ((cn (if (has memo xid) nil (const-node-of x))))
+        (let ((cn (const-node-of x memo)))
           (if (and (not (null cn)) (const-dt-ok-p (car (cdr cn))))
             (let* ((key (ten/tensor-id (car cn)))
                    (ki (assoc-pos (fzacc-consts acc) key)))
