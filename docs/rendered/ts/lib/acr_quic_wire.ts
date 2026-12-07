@@ -496,9 +496,8 @@ export namespace acr_quic_wire {
   export function SnNode<F>(l: SentTree<F>, p: QSent<F>, r: SentTree<F>, h: bigint, n: bigint, tmax: bigint): SentTree<F> { return { tag: "SnNode", l, p, r, h, n, tmax }; }
 
   /**
-   * One stream: chunked send queue (head chunk, read position in it, forward and reversed tail chunk lists,
-   * unsent byte total), send offset/FIN/peer limit/reset, and receive reassembly, readable queue (reversed),
-   * final size, highest offset, advertised limit, bytes read and reset code.
+   * One stream: chunked send queue (head chunk and read position, forward and reversed tail chunks, unsent bytes), send
+   * offset/FIN/limit/reset, and receive reassembly, ready queue (reversed), final size, high offset, limit, read, reset.
    */
   export interface QStream {
     readonly id: bigint;
@@ -1520,36 +1519,37 @@ export namespace acr_quic_wire {
   }
 
   /**
-   * Tree without the packets numbered in [lo, hi]; every packet of st is numbered in (bl, bh), so a subtree
-   * whose bounds lie inside the range is dropped whole. O(log n) node rebuilds per range, independent of the
-   * number of packets removed, and st itself (eq) when nothing in range is in flight.
+   * Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the
+   * range drops whole, so a range costs O(log n) rebuilds however many packets it removes (st itself when none).
    */
   // local
-  function snCut<F>(st: SentTree<F>, lo: bigint, hi: bigint, bl: bigint, bh: bigint): SentTree<F> {
+  function snCut<F>(st: SentTree<F>, lo: bigint, hi: bigint, a: bigint, b: bigint): SentTree<F> {
     const __xar_m = st;
     if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "SnNode")) {
       const l = __xar_m.l;
       const q = __xar_m.p;
       const r = __xar_m.r;
       const k = qsentPn(q);
-      if (((al_wrap((bl + 1n)) >= lo) && (al_wrap((bh - 1n)) <= hi))) {
+      const lb = ((k > a) ? al_wrap((k - 1n)) : k);
+      const rb = ((k < b) ? al_wrap((k + 1n)) : k);
+      if (((a >= lo) && (b <= hi))) {
         return SnTip();
       } else if ((k < lo)) {
-        const r2 = snCut(r, lo, hi, k, bh);
+        const r2 = snCut(r, lo, hi, rb, b);
         if (al_eq(r2, r)) {
           return st;
         } else {
           return snJoin3(l, q, r2);
         }
       } else if ((k > hi)) {
-        const l2 = snCut(l, lo, hi, bl, k);
+        const l2 = snCut(l, lo, hi, a, lb);
         if (al_eq(l2, l)) {
           return st;
         } else {
           return snJoin3(l2, q, r);
         }
       } else {
-        return snJoin2(snCut(l, lo, hi, bl, k), snCut(r, lo, hi, k, bh));
+        return snJoin2(snCut(l, lo, hi, a, lb), snCut(r, lo, hi, rb, b));
       }
     }
     return st;
