@@ -13,13 +13,15 @@
 ;;;   head word  -2^60 + d + k * 2^48 + base * 2^52 (always negative, so never a heap loc): d holds encoded bytes 0..5,
 ;;;              k (1..10) is the entry count and base the first data slot; data word j (1..k-1) at slot base + j - 1
 ;;;              holds bytes 6 + 7 (j - 1) .. 12 + 7 (j - 1), zero padded, in [0, 2^56).
+;;; inl-encode-batch encodes a whole fresh batch into one string (7 bytes per entry, no per-row string) for the load
+;;; fast path of db.pager_schema; inl-batch-head / inl-batch-data return the same head and data words as above.
 ;;; Decoding re-checks everything: every value parses inside the bytes, the entry count is the minimal one for the
 ;;; parsed length and every padding byte is zero, so a torn or foreign word is a decode failure, never a wrong row.
 
 (module db.pager_inline
   (export
     inl-encode inl-count inl-head inl-data inl-head-count inl-head-base inl-head-ok-p inl-decode inl-decode-bytes
-    inl-push-head inl-push-word inl-word-ok-p INL-MAX inl-encode-typed)
+    inl-push-head inl-push-word inl-word-ok-p INL-MAX inl-encode-typed inl-encode-batch inl-batch-head inl-batch-data)
 
   (import db.types :as dbt)
 
@@ -113,6 +115,114 @@
                   ((dbt/DbText _) (if (fx= tc 3) 1 -1))
                   ((dbt/DbBytes _) (if (fx= tc 5) 1 -1)))))
         (if (fx< c 0) -1 (bitmap-typed vs types (fx+ i 1) n (fxor acc (fxshl c (fx* i 2))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1b. Batch encoding (the fresh-load fast path of db.pager_schema)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when r is a finite f64 (NaN and both infinities compare false), without materializing r - r.
+  (defmacro finite-p (r)
+    `(and (or (f64> ,r -1.7976931348623157e308) (f64= ,r -1.7976931348623157e308))
+          (or (f64< ,r 1.7976931348623157e308) (f64= ,r 1.7976931348623157e308))))
+
+  ;; The LEB128 groups of v >= 0 (continuation bit 7) packed little-endian from bit sh of acc; the byte count of the
+  ;; whole packed varint is (sh / 8) + 1 at the end, so push-packed can store it with a few wide appends.
+  (def- pack-uv ((v i64) (acc i64) (sh i64) (sb !strbuf)) -> !strbuf
+    (if (fx< v 128)
+      (push-packed sb (fxor acc (fxshl v sh)) (fx+ (fxshr sh 3) 1))
+      (pack-uv (fxshr v 7) (fxor acc (fxshl (fxor (fxand v 127) 128) sh)) (fx+ sh 8) sb)))
+
+  ;; Append the low nb (1..7) bytes of w, little-endian, with at most three wide appends.
+  (def- push-packed ((sb !strbuf) (w i64) (nb i64)) -> !strbuf
+    (cond
+      ((fx= nb 1) (strbuf-push-byte! sb w))
+      ((fx= nb 2) (strbuf-push-u16! sb w))
+      ((fx= nb 3) (strbuf-push-byte! (strbuf-push-u16! sb (fxand w 65535)) (fxshr w 16)))
+      ((fx= nb 4) (strbuf-push-u32! sb w))
+      ((fx= nb 7) (strbuf-push-u56! sb w))
+      (t (push-le (strbuf-push-u32! sb (fxand w 4294967295)) (fxshr w 32) (fx- nb 4)))))
+
+  ;; push-iv through one packed word: magnitudes below 2^48 (at most 7 bytes) take wide appends, larger ones push-iv.
+  (def- push-iv-fast ((sb !strbuf) (x i64)) -> !strbuf
+    (let* ((neg (fx< x 0))
+           (v (if neg (fx- -1 x) x))
+           (b0 (fxor (if neg 1 0) (fxshl (fxand v 63) 1))))
+      (cond
+        ((fx< v 64) (strbuf-push-byte! sb b0))
+        ((fx< v 281474976710656) (pack-uv (fxshr v 6) (fxor b0 128) 8 sb))
+        (t (push-iv sb x)))))
+
+  ;; End a failed batch row that started at byte o of sb: zero bytes up to a row length of 1 modulo 7, which no
+  ;; encoded row has (each takes 7 k bytes), so the batch reads as failed.
+  (def- fail-row ((sb !strbuf) (o i64) (zs str)) -> !strbuf
+    (let ((x (fxmod (fx- 8 (fxmod (fx- (strbuf-len sb) o) 7)) 7)))
+      (if (fx> x 0) (strbuf-push-slice! sb zs 0 x) sb)))
+
+  ;; Append the present non-bool values of vs[i..n) of the batch row that started at byte o of sb, checking each value
+  ;; against its column type code and accumulating the bitmap bm (bitmap-typed's codes); after the last value pad the
+  ;; row to 7 k - 1 bytes for its k entries (counting the nb bitmap bytes) and append the bitmap bytes and k. A value
+  ;; of the wrong type or a row over INL-MAX instead ends the row with fail-row.
+  (def- enc-row ((sb !strbuf) (vs (vec dbt/DbVal)) (types i64) (i i64) (n i64) (bm i64) (nb i64) (o i64) (zs str))
+      -> !strbuf
+    (if (fx>= i n)
+      (let* ((l (fx+ (fx- (strbuf-len sb) o) nb))
+             (k (inl-count l))
+             (pad (fx- (fx- (fx* 7 k) 1) l)))
+        (if (fx> l (INL-MAX))
+          (fail-row sb o zs)
+          (strbuf-push-byte! (push-le (if (fx> pad 0) (strbuf-push-slice! sb zs 0 pad) sb) bm nb) k)))
+      (let ((tc (col-type types i)) (sh (fx* i 2)) (j (fx+ i 1)))
+        (match (at vs i)
+          (dbt/DbNull (enc-row sb vs types j n bm nb o zs))
+          ((dbt/DbBool b)
+           (if (fx= tc 4) (enc-row sb vs types j n (fxor bm (fxshl (if b 3 2) sh)) nb o zs) (fail-row sb o zs)))
+          ((dbt/DbInt x) (if (fx= tc 1) (enc-row (push-iv-fast sb x) vs types j n (fxor bm (fxshl 1 sh)) nb o zs) (fail-row sb o zs)))
+          ((dbt/DbReal x)
+           (if (and (fx= tc 2) (finite-p x))
+             (let ((h2 (half-int x)))
+               (if (fx= h2 (HM60))
+                 (enc-row (strbuf-push-f64! sb x) vs types j n (fxor bm (fxshl 1 sh)) nb o zs)
+                 (enc-row (push-iv-fast sb h2) vs types j n (fxor bm (fxshl 2 sh)) nb o zs)))
+             (fail-row sb o zs)))
+          ((dbt/DbText x)
+           (if (fx= tc 3) (enc-row (strbuf-push-str! (push-uv sb (len x)) x) vs types j n (fxor bm (fxshl 1 sh)) nb o zs)
+             (fail-row sb o zs)))
+          ((dbt/DbBytes x)
+           (if (fx= tc 5) (enc-row (strbuf-push-str! (push-uv sb (len x)) x) vs types j n (fxor bm (fxshl 1 sh)) nb o zs)
+             (fail-row sb o zs)))))))
+
+  ;; Append the batch rows rows[i..n) to sb (enc-row each), stopping at the first row that fails.
+  (def- batch-enc ((sb !strbuf) (rows (vec dbt/DbRow)) (types i64) (nb i64) (zs str) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((vs (dbt/dbrow-vals (at rows i)))
+             (o (strbuf-len sb))
+             ((s1 !strbuf) (enc-row sb vs types 0 (len vs) 0 nb o zs)))
+        (if (fx= (fxmod (fx- (strbuf-len s1) o) 7) 0) (batch-enc s1 rows types nb zs (fx+ i 1) n) s1))))
+
+  ;; The inline encodings of rows as one byte string with no per-row string (the fresh-load path of db.pager_schema),
+  ;; in one pass per value: row by row the encoded values (inl-encode-typed's bytes after its bitmap), zero padding, the
+  ;; nb bitmap bytes and the entry count k, 7 k bytes in all, so the string length is 7 times the total entry count and
+  ;; a reader walks the rows from the end (inl-batch-head, inl-batch-data reassemble inl-encode-typed's byte order). A
+  ;; length that is not a multiple of 7 (fail-row) means a value does not fit its column type or a row exceeds INL-MAX.
+  (def inl-encode-batch ((rows (vec dbt/DbRow)) (types i64) (ncols i64)) -> str
+    (let ((n (len rows)))
+      (strbuf-to-str (batch-enc (strbuf-new (fx+ (fx* n 16) 64)) rows types (fxshr (fx+ ncols 3) 2) (bytes-u64 0) 0 n))))
+
+  ;; Head word of the batch row whose 7 k bytes start at byte o of bs (k entries, data words from slot base, nb bitmap
+  ;; bytes stored just before the last byte): the bitmap, then the first 6 - nb value bytes.
+  (def inl-batch-head ((bs str) (o i64) (k i64) (base i64) (nb i64)) -> i64
+    (let* ((e (fx+ o (fx* 7 k)))
+           (bm (le-at bs (fx- (fx- e 1) nb) nb 0))
+           (lo (fx+ (bytes-u32-at bs o) (fxshl (bytes-u16-at bs (fx+ o 4)) 32)))
+           (vb (fx- 6 nb))
+           (d (fxor bm (fxshl (fxand lo (fx- (fxshl 1 (fx* 8 vb)) 1)) (fx* 8 nb)))))
+      (fx+ (HM60) (fx+ d (fx+ (fxshl k 48) (fxshl base 52))))))
+
+  ;; Data word j (1 .. k-1) of the batch row starting at byte o of bs with nb bitmap bytes: inl-encode-typed's bytes
+  ;; 7 j - 1 .. 7 j + 5, stored nb bytes earlier.
+  (def inl-batch-data ((bs str) (o i64) (j i64) (nb i64)) -> i64
+    (bytes-u56-at bs (fx- (fx+ o (fx* 7 j)) (fx+ 1 nb))))
 
   ;; Entries an encoding of ln bytes takes: the head (6 bytes) plus 7 bytes per data word.
   (def inl-count ((ln i64)) -> i64
