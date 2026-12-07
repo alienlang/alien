@@ -1,5 +1,13 @@
 ;;; Native safetensors reader and PyTorch ranker to Serving v2.5 bundle importer.
 ;;; A checkpoint is data only: no pickle, Python, or executable checkpoint metadata.
+;;;
+;;; In-process serving: start a shared-ring RtSession (enable ALIEN_ML_PLAN_CGRAPH=1
+;;; for CUDA), then use serve-gpu-session, serve-gpu-load-checkpoint!, serve-gpu-bulk-open!,
+;;; and serve-gpu-warm-bulk!. Serialize calls on that session and thread the returned
+;;; GpuEngine. Close the engine, the bulk buffer and the model before stopping the daemon.
+;;; The FP32 manifest provides version, config and arch/model_type. Jagged HSTU expects
+;;; the serving layout (projection matrices [in, out]); DLRM, MLP and ESR Linear matrices
+;;; use [out, in]. See tests/ml/m13_cr8_serving_qps_test.aln for complete examples.
 
 (module exp.ml.pt_import
   (import exp.sjson :as json)
@@ -9,9 +17,16 @@
   (import exp.ml.num :as num)
   (import exp.ml.recsys_serve :as rs)
   (import exp.ml.serve_quant :as sq)
+  (import exp.ml.serve_gpu :as sg)
+  (import exp.ml.runtime :as rt)
+  (import exp.ml.runtime_bulk :as bulk)
+  (import result :as r)
   (export PtTensor pttensor-dtype pttensor-shape pttensor-data
           PtCheckpoint ptcheckpoint-tensors ptcheckpoint-metadata ptcheckpoint-bytes
-          parse-safetensors read-checkpoint! read-json! import-bundle! import-bundle-checked! tensor-floats)
+          parse-safetensors read-checkpoint! read-json! import-bundle! import-bundle-checked! tensor-floats
+          read-serving-checkpoint! serve-gpu-load-checkpoint! serve-gpu-session
+          ServeBulk serve-gpu-bulk-open! serve-gpu-bulk-close! serve-gpu-warm-bulk!
+          serve-gpu-predict-batch! serve-gpu-microbatch-step!)
 
   ;; Keeps tensor payloads as offset views into the original file snapshot.
   (struct PtTensor (dtype str) (shape (list i64)) (data slice))
@@ -571,6 +586,141 @@
                (checked (if (eq (car typed) 'err) typed (rs/validate-model-raw-shapes arch (cdr typed) shapes))))
           (if (eq (car checked) 'err) checked (cons 'ok (cons cfg (cdr typed))))))))
 
+  ;; Builds the serving loader's shape/byte maps without rounding or widening FP32 weights.
+  (def- serving-f32 ((ks (list str)) (ts (map str PtTensor)) (names (map str any))
+                     (shapes (map str (list i64))) (raws (map str str))) -> (pair sym any)
+    (if (null ks) (cons 'ok (cons shapes raws))
+      (let* ((src (car ks)) (w (get ts src)) (k (map-get-or names src src)))
+        (cond
+          ((or (not (stringp k)) (has shapes k)) (err (cat "serving checkpoint: invalid or duplicate name for " src)))
+          ((not (equal (pttensor-dtype w) "F32")) (err (cat "serving checkpoint: expected F32 tensor " src)))
+          (t (serving-f32 (cdr ks) ts names (put shapes k (pttensor-shape w))
+                          (put raws k (slice-to-string (pttensor-data w)))))))))
+
+  ;; Reads a canonical FP32 SafeTensors export and its JSON model manifest. The manifest carries
+  ;; version, config, and arch/model_type. Optional tensor_map maps state_dict names to canonical
+  ;; serving names without changing layout. Optional weights_sha256 checks the snapshot's integrity.
+  (def read-serving-checkpoint! ((weights str) (manifest str)) -> (pair sym any) (!fs-ro !try)
+    (let* ((m (read-json! manifest))
+           (src (if (eq (car m) 'err) m (read-bounded! weights 4294967296))))
+      (cond
+        ((eq (car src) 'err) src)
+        ((not (mapp (cdr m))) (err "serving checkpoint: expected a JSON manifest object"))
+        ((has (cdr m) "weights_shards") (err "serving checkpoint: expected a single SafeTensors export"))
+        (t (let* ((digest (sx/bytes-to-hex (sha256 (cdr src))))
+                  (ck (if (equal digest (map-get-or (cdr m) "weights_sha256" digest))
+                        (parse-safetensors (cdr src)) (err "serving checkpoint: SHA-256 mismatch"))))
+             (if (eq (car ck) 'err) ck
+               (let* ((ts (ptcheckpoint-tensors (cdr ck))) (ks (map-keys ts))
+                      (names (map-get-or (cdr m) "tensor_map" (map)))
+                      (finite (cond ((not (and (mapp names) (mapping-keys-p (map-keys names) ts)))
+                                     (err "serving checkpoint: tensor_map must name existing tensors"))
+                                    (t (let ((bad (non-f32-key ks ts))) (if (null bad) (finite-sources ks ts)
+                                                                          (err (cat "serving checkpoint: expected F32 tensor " bad)))))))
+                      (raw (if (eq (car finite) 'err) finite (serving-f32 ks ts names (map) (map)))))
+                 (if (eq (car raw) 'err) raw
+                   (cons 'ok (cons (json/encode (put (put (cdr m) "format" "alien-infer-v1") "weights_sha256" digest))
+                                   (cdr raw)))))))))))
+
+  ;; One-call load into a serving engine's model table. Nothing is uploaded until the container,
+  ;; dtype and architecture shapes have all been checked; no intermediate bundle is written.
+  (def serve-gpu-load-checkpoint! ((s sg/SgSess) (weights str) (manifest str) (bs (list i64)) (ipb i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let ((ck (read-serving-checkpoint! weights manifest)))
+      (if (eq (car ck) 'err) ck
+        (let* ((manifest (car (cdr ck))) (raw (cdr (cdr ck))))
+          (sg/serve-gpu-load-raw! s manifest (car raw) (cdr raw) bs ipb)))))
+
+  ;; Adapt a caller-owned shared runtime ring without respawning the daemon or opening another socket.
+  (def serve-gpu-session ((sess rt/RtSession)) -> sg/SgSess
+    (sg/serve-gpu-borrow-shm (rt/rtsession-backend sess) (rt/rtsession-dir sess)
+                          (rt/rtsession-shm-handle sess) (rt/rtsession-shm-cap sess)))
+
+  ;; Describe the dense/CSR or token-CSR/offset pair with the exact plan dtypes and lengths; dense-only
+  ;; rankers pass an empty second input, which their 1-input plans omit.
+  (def- serving-inputs ((a str) (b str) (dt str)) -> (list bulk/BulkTensor)
+    (cons (bulk/make-bulktensor dt (fx/ (len a) (if (equal dt "f32") 4 8)) a)
+          (if (fx= (len b) 0) nil (list (bulk/make-bulktensor "i64" (fx/ (len b) 8) b)))))
+
+  ;; Read only candidate logits from a jagged output; views never outlive this call.
+  (def- arena-rows ((v bulk/ArenaView) (rows (list i64)) (acc (list f64))) -> (list f64) !fs-ro
+    (if (null rows) (reverse acc)
+      (arena-rows v (cdr rows) (cons (f32-vec-ref (bulk/arena-read-f32-vec v (fx* 4 (car rows)) 1) 0) acc))))
+
+  ;; Materialize a contiguous prefix once, excluding bucket padding from the reply.
+  (def- arena-prefix ((v f32-vec) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc (arena-prefix v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+
+  ;; Download directly into the reusable mapping, then convert only the response's live rows.
+  (def- serving-readback ((sess rt/RtSession) (dl bulk/DlBuf) (h i64) (n i64) (rows (list i64)))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (match (bulk/rt-download-multi-into! sess dl (list h))
+      ((r/Err e) (err e))
+      ((r/Ok vs)
+       (let ((v (car vs)))
+         (cond ((not (equal (bulk/arenaview-dtype v) "f32")) (err "serving: expected f32 logits"))
+               ((not (null rows)) (cons 'ok (arena-rows v rows nil)))
+               ((fx= n 0) (cons 'ok nil))
+               (t (cons 'ok (arena-prefix (bulk/arena-read-f32-vec v 0 n) (fx- n 1) nil))))))))
+
+  ;; Owns the session-scoped download mapping independently of the graph execution state.
+  (struct ServeBulk (session rt/RtSession) (download bulk/DlBuf))
+
+  ;; Allocate one download mapping sized for the largest output bucket.
+  (def serve-gpu-bulk-open! ((sess rt/RtSession) (m sg/GpuModel)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((b (car (reverse (sg/gpumodel-buckets m)))) (s (sg/gpumodel-seq-len m)) (nt (sg/gpumodel-n-tasks m))
+           (cap (fx+ 48 (fx* 4 (fx* b (if (fx> s nt) s nt))))))
+      (match (bulk/rt-dl-buf-alloc sess cap)
+        ((r/Err e) (err e))
+        ((r/Ok dl) (cons 'ok (make-servebulk sess dl))))))
+
+  ;; Unmap readback and close its fd before stopping the runtime.
+  (def serve-gpu-bulk-close! ((io ServeBulk)) -> bool (!fs !fs-ro)
+    (match (bulk/rt-dl-buf-free (servebulk-download io)) ((r/Err _) nil) ((r/Ok _) t)))
+
+  ;; Refuse to use a buffer from another daemon, even when numerical tensor handles coincide.
+  (def- same-runtime? ((io ServeBulk) (eng sg/GpuEngine)) -> bool
+    (equal (rt/rtsession-dir (servebulk-session io)) (sg/sgsess-dir (sg/gpuengine-sess eng))))
+
+  ;; Convert the runtime's bulk write result to the executor's error convention.
+  (def- overwrite! ((io ServeBulk) (hs (list i64)) (a str) (b str) (dt str)) -> (pair sym any) (!io !fs !net !try)
+    (match (bulk/rt-upload-multi-into (servebulk-session io) hs (serving-inputs a b dt))
+      ((r/Err e) (err e)) ((r/Ok _) (cons 'ok t))))
+
+  ;; Bind the session in a typed argument at the call site, not in a first-class result.
+  (defmacro writer (io)
+    `(lambda ((hs (list i64)) (a str) (b str) (dt str)) -> (pair sym any)
+       (overwrite! ,io hs a b dt)))
+
+  ;; Bind the reusable readback mapping only for the duration of the executor call.
+  (defmacro reader (io)
+    `(lambda ((h i64) (n i64) (rows (list i64))) -> (pair sym any)
+       (serving-readback (servebulk-session ,io) (servebulk-download ,io) h n rows)))
+
+  ;; Reserve input slots and capture/replay every bucket before entering the request loop.
+  (def serve-gpu-warm-bulk! ((io ServeBulk) (eng sg/GpuEngine)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (if (not (same-runtime? io eng)) (err "bulk serving requires the model's runtime session")
+      (sg/serve-gpu-warm-resident! eng
+        (lambda ((a str) (b str) (dt str)) -> (pair sym any)
+          (match (bulk/rt-upload-multi-bytes (servebulk-session io) (serving-inputs a b dt))
+            ((r/Err e) (err e)) ((r/Ok hs) (cons 'ok hs))))
+        (writer io) (reader io))))
+
+  ;; Predict with the bulk writer and pinned reader as fallbacks for large updates and outputs; no result
+  ;; borrows the download mapping. A (lost . (msg . eng')) result hands back the engine to continue with.
+  (def serve-gpu-predict-batch! ((io ServeBulk) (eng sg/GpuEngine) (requests (list any)))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (if (same-runtime? io eng) (sg/serve-gpu-predict-resident! eng requests (writer io) (reader io))
+      (err "bulk serving requires the model's runtime session")))
+
+  ;; Dispatch one FIFO prefix through the same policy and output splitter as ordinary serving.
+  (def serve-gpu-microbatch-step! ((io ServeBulk) (eng sg/GpuEngine) (queue (list (pair i64 any)))
+                                   (max-batch-size i64) (max-wait-us i64) (now-us i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (if (same-runtime? io eng)
+      (sg/serve-gpu-microbatch-resident-step! eng queue max-batch-size max-wait-us now-us (writer io) (reader io))
+      (err "bulk serving requires the model's runtime session")))
+
   ;; Tests the IEEE exponent directly, without decoding or allocating a float per weight.
   (def- finite-words-p ((data slice) (lo i64) (end i64) (step i64) (mask i64)) -> bool
     (or (fx>= lo end)
@@ -578,15 +728,25 @@
           (and (not (fx= (fxand bits mask) mask))
                (finite-words-p data (fx+ lo step) end step mask)))))
 
-  ;; Rejects NaN and Inf in every source, including fragments and cross factors, before staging.
+  ;; First tensor key whose dtype is not F32 (nil when every serving tensor is F32).
+  (def- non-f32-key ((ks (list str)) (ts (map str PtTensor))) -> (? str)
+    (cond ((null ks) nil)
+          ((equal (pttensor-dtype (get ts (car ks))) "F32") (non-f32-key (cdr ks) ts))
+          (t (car ks))))
+
+  ;; Rejects NaN and Inf in every source, including fragments and cross factors, before staging. Only
+  ;; F32 / F16 / BF16 tensors carry IEEE values; integer and byte tensors (U8, I32, I64) are skipped, never
+  ;; scanned as floats (a 1-byte dtype has no exponent word to test).
   (def- finite-sources ((ks (list str)) (ts (map str PtTensor))) -> (pair sym any)
     (if (null ks) (cons 'ok nil)
       (let* ((key (car ks)) (tensor (get ts key)) (dtype (pttensor-dtype tensor))
              (step (width dtype)) (data (pttensor-data tensor))
              (mask (if (equal dtype "F16") 31744 32640)))
-        (if (finite-words-p data (fx- step 2) (slice-len data) step mask)
-          (finite-sources (cdr ks) ts)
-          (err (cat "non-finite model weight: " key))))))
+        (cond
+          ((or (fx< step 2) (not (or (equal dtype "F32") (equal dtype "F16") (equal dtype "BF16"))))
+           (finite-sources (cdr ks) ts))
+          ((finite-words-p data (fx- step 2) (slice-len data) step mask) (finite-sources (cdr ks) ts))
+          (t (err (cat "non-finite model weight: " key)))))))
 
   ;; Widens 16-bit floats exactly, preserving their IEEE representation through the F32 codec.
   (def- widen-loop ((tensor PtTensor) (i i64) (n i64) (buf !strbuf)) -> str

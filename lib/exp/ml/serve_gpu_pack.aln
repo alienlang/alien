@@ -1,0 +1,321 @@
+;;; lib/exp/ml/serve_gpu_pack.aln -- Pure fixed-shape request packing for exp.ml.serve_gpu: zero-padded dense
+;;; rows, the fused i64 CSR tensor, jagged HSTU token/sequence tensors and the MLB1 in-place update frame.
+;;;
+;;; Internal helper sub-module of exp.ml.serve_gpu (import exp.ml.serve_gpu for the public API).
+;;; 100% pure (--caps none): every function only builds byte strings from validated requests.
+
+(module exp.ml.serve_gpu_pack
+  (import exp.ml.recsys_serve :as rs)
+  (export sb-zeros sb-repeat-str wire-source parsed-source items-nnz source-items source-nnz
+          pack-dense srcs-items pack-csr srcs-nnz pack-hstu hstu-last-rows mlb1-frame mlb1-into-frame run-frame)
+
+  ;; Appends n zero bytes from a shared zero block (slices, never per-byte pushes).
+  (def sb-zeros ((sb !strbuf) (zeros str) (n i64)) -> !strbuf
+    (if (fx<= n 0)
+      sb
+      (let* ((k (if (fx> n (len zeros)) (len zeros) n))
+             ((s1 !strbuf) (strbuf-push-slice! sb zeros 0 k)))
+        (sb-zeros s1 zeros (fx- n k)))))
+
+  ;; Appends the 8-byte little-endian value v n times.
+  (def- sb-repeat-u64 ((sb !strbuf) (v i64) (n i64)) -> !strbuf
+    (sb-repeat-str sb (bytes-u64 v) n))
+
+  ;; Appends chunk n times.
+  (def sb-repeat-str ((sb !strbuf) (chunk str) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (let (((s1 !strbuf) (strbuf-push-str! sb chunk))) (sb-repeat-str s1 chunk (fx- n 1)))))
+
+  ;; Appends an i64 id list as little-endian u64 words.
+  (def- sb-push-ids ((sb !strbuf) (ids (list i64))) -> !strbuf
+    (if (null ids) sb (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 (car ids))))) (sb-push-ids s1 (cdr ids)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Request packing: fixed-shape dense rows and the fused CSR tensor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packing source of a validated application/x-alien-recsys body: #('w raw b feature-pos nnz).
+  ;; feature-pos holds the byte offset of each table's CSR offsets block (copied verbatim later).
+  (def wire-source ((raw str) (nd i64) (nt i64)) -> (vec any)
+    (let* ((b (bytes-u32-at raw 8))
+           (pos0 (fx+ 20 (fx* (fx* b nd) 4)))
+           (fp (wire-fpos raw b 0 nt pos0 nil)))
+      (vec 'w raw b (apply vec (car fp)) (cdr fp))))
+
+  ;; Collects (positions . total-nnz) of every table block of a validated wire body.
+  (def- wire-fpos ((raw str) (b i64) (t-idx i64) (nt i64) (pos i64) (acc (list i64))) -> (pair (list i64) i64)
+    (if (fx>= t-idx nt)
+      (cons (reverse acc) (wire-nnz raw b acc 0))
+      (let ((nnz (bytes-i64-at raw (fx+ pos (fx* b 8)))))
+        (wire-fpos raw b (fx+ t-idx 1) nt (fx+ (fx+ pos (fx* (fx+ b 1) 8)) (fx* nnz 8)) (cons pos acc)))))
+
+  ;; Sums the final CSR offset (bag total) of every table block position in ps.
+  (def- wire-nnz ((raw str) (b i64) (ps (list i64)) (acc i64)) -> i64
+    (if (null ps) acc (wire-nnz raw b (cdr ps) (fx+ acc (bytes-i64-at raw (fx+ (car ps) (fx* b 8)))))))
+
+  ;; Packing source of a parsed PredictRequest: #('p items b sparse-vecs nnz) (sparse bags as vectors).
+  (def parsed-source ((req rs/PredictRequest)) -> (vec any)
+    (let ((items (rs/predictrequest-items req)))
+      (vec 'p items (len items) (apply vec (item-sparse-vecs items)) (items-nnz items 0))))
+
+  ;; Each item's sparse bag list as a vector.
+  (def- item-sparse-vecs ((items (list rs/PredictItem))) -> (list any)
+    (if (null items) nil (cons (apply vec (rs/predictitem-sparse (car items))) (item-sparse-vecs (cdr items)))))
+
+  ;; Total ids over every bag of items.
+  (def items-nnz ((items (list rs/PredictItem)) (acc i64)) -> i64
+    (if (null items) acc (items-nnz (cdr items) (bags-nnz (rs/predictitem-sparse (car items)) acc))))
+
+  ;; Adds bag lengths onto acc.
+  (def- bags-nnz ((bags (list (list i64))) (acc i64)) -> i64
+    (if (null bags) acc (bags-nnz (cdr bags) (fx+ acc (len (car bags))))))
+
+  ;; Item count of a packing source.
+  (def source-items ((src (vec any))) -> i64
+    (at src 2))
+
+  ;; Id count of a packing source.
+  (def source-nnz ((src (vec any))) -> i64
+    (at src 4))
+
+  ;; Ids that table t contributes from src.
+  (def- src-table-nnz ((src (vec any)) (t-idx i64)) -> i64
+    (if (eq (at src 0) 'w)
+      (bytes-i64-at (at src 1) (fx+ (at (at src 3) t-idx) (fx* (at src 2) 8)))
+      (sv-table-nnz (at src 3) t-idx 0 (at src 2) 0)))
+
+  ;; Sums bag t lengths over items [i, n) of a parsed source.
+  (def- sv-table-nnz ((sv (vec any)) (t-idx i64) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (sv-table-nnz sv t-idx (fx+ i 1) n (fx+ acc (len (at (at sv i) t-idx))))))
+
+  ;; Dense f32 bytes [bucket, nd]: wire blocks are copied verbatim, parsed rows rounded to binary32, the tail
+  ;; rows zero-filled from the shared zero block.
+  (def pack-dense ((srcs (list (vec any))) (nd i64) (bucket i64) (zeros str)) -> str
+    (let* (((s0 !strbuf) (strbuf-new (fx* (fx* bucket nd) 4)))
+           ((s1 !strbuf) (sb-dense-srcs s0 srcs nd))
+           (used (fx* (srcs-items srcs 0) nd)))
+      (strbuf-to-str (sb-zeros s1 zeros (fx* (fx- (fx* bucket nd) used) 4)))))
+
+  ;; Total items of srcs.
+  (def srcs-items ((srcs (list (vec any))) (acc i64)) -> i64
+    (if (null srcs) acc (srcs-items (cdr srcs) (fx+ acc (at (car srcs) 2)))))
+
+  ;; Appends every source's dense rows.
+  (def- sb-dense-srcs ((sb !strbuf) (srcs (list (vec any))) (nd i64)) -> !strbuf
+    (if (null srcs)
+      sb
+      (let ((src (car srcs)))
+        (if (eq (at src 0) 'w)
+          (let (((s1 !strbuf) (strbuf-push-slice! sb (at src 1) 20 (fx+ 20 (fx* (fx* (at src 2) nd) 4)))))
+            (sb-dense-srcs s1 (cdr srcs) nd))
+          (let (((s1 !strbuf) (sb-dense-items sb (at src 1))))
+            (sb-dense-srcs s1 (cdr srcs) nd))))))
+
+  ;; Appends parsed items' dense rows rounded to binary32 straight into the batch buffer (no per-item string).
+  (def- sb-dense-items ((sb !strbuf) (items (list rs/PredictItem))) -> !strbuf
+    (if (null items)
+      sb
+      (let (((s1 !strbuf) (sb-push-f32s sb (rs/predictitem-dense (car items)))))
+        (sb-dense-items s1 (cdr items)))))
+
+  ;; Appends validated (finite, in-range) features with the native round-to-nearest-even binary32 store.
+  (def- sb-push-f32s ((sb !strbuf) (xs (list f64))) -> !strbuf
+    (if (null xs) sb (let (((s1 !strbuf) (strbuf-push-f32! sb (car xs)))) (sb-push-f32s s1 (cdr xs)))))
+
+  ;; Fused CSR i64 tensor [nt * bucket + 1 + cap]: table-major bag offsets shifted by nt * bucket + 1 (so they
+  ;; index the id region of the same tensor; padded rows repeat the table's running offset as empty bags),
+  ;; then the ids table-major in request order, zero-filled up to cap. Pass it as both TBE indices and offsets.
+  (def pack-csr ((srcs (list (vec any))) (nt i64) (bucket i64) (cap i64) (zeros str)) -> str
+    (let* ((base (fx+ (fx* nt bucket) 1))
+           (b (srcs-items srcs 0))
+           (nnz (srcs-nnz srcs 0))
+           ((s0 !strbuf) (strbuf-new (fx* (fx+ base cap) 8)))
+           ((s1 !strbuf) (strbuf-push-str! s0 (bytes-u64 base)))
+           ((s2 !strbuf) (sb-offs-tables s1 srcs 0 nt (fx- bucket b) base))
+           ((s3 !strbuf) (sb-ids-tables s2 srcs 0 nt)))
+      (strbuf-to-str (sb-zeros s3 zeros (fx* (fx- cap nnz) 8)))))
+
+  ;; Total ids of srcs.
+  (def srcs-nnz ((srcs (list (vec any))) (acc i64)) -> i64
+    (if (null srcs) acc (srcs-nnz (cdr srcs) (fx+ acc (at (car srcs) 4)))))
+
+  ;; Appends table-major offsets for tables [t, nt) carrying the running absolute offset cur.
+  (def- sb-offs-tables ((sb !strbuf) (srcs (list (vec any))) (t-idx i64) (nt i64) (pad i64) (cur i64)) -> !strbuf
+    (if (fx>= t-idx nt)
+      sb
+      (let* (((s1 !strbuf) (sb-offs-srcs sb srcs t-idx cur))
+             (cur2 (fx+ cur (tbl-nnz srcs t-idx 0)))
+             ((s2 !strbuf) (sb-repeat-u64 s1 cur2 pad)))
+        (sb-offs-tables s2 srcs (fx+ t-idx 1) nt pad cur2))))
+
+  ;; Ids of table t over every source.
+  (def- tbl-nnz ((srcs (list (vec any))) (t-idx i64) (acc i64)) -> i64
+    (if (null srcs) acc (tbl-nnz (cdr srcs) t-idx (fx+ acc (src-table-nnz (car srcs) t-idx)))))
+
+  ;; Appends table t offsets of every source starting from the running absolute offset cur.
+  (def- sb-offs-srcs ((sb !strbuf) (srcs (list (vec any))) (t-idx i64) (cur i64)) -> !strbuf
+    (if (null srcs)
+      sb
+      (let* ((src (car srcs))
+             ((s1 !strbuf) (if (eq (at src 0) 'w)
+                             (sb-wire-offs sb (at src 1) (at (at src 3) t-idx) 1 (at src 2) cur)
+                             (sb-item-offs sb (at src 3) t-idx 0 (at src 2) cur))))
+        (sb-offs-srcs s1 (cdr srcs) t-idx (fx+ cur (src-table-nnz src t-idx))))))
+
+  ;; Appends cur + offs[i] for wire offsets i in [i, b] at byte position opos.
+  (def- sb-wire-offs ((sb !strbuf) (raw str) (opos i64) (i i64) (b i64) (cur i64)) -> !strbuf
+    (if (fx> i b)
+      sb
+      (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 (fx+ cur (bytes-i64-at raw (fx+ opos (fx* i 8))))))))
+        (sb-wire-offs s1 raw opos (fx+ i 1) b cur))))
+
+  ;; Appends running offsets of bag t for parsed items [i, n).
+  (def- sb-item-offs ((sb !strbuf) (sv (vec any)) (t-idx i64) (i i64) (n i64) (cur i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let* ((nxt (fx+ cur (len (at (at sv i) t-idx))))
+             ((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 nxt))))
+        (sb-item-offs s1 sv t-idx (fx+ i 1) n nxt))))
+
+  ;; Appends the ids of tables [t, nt) in source order (wire value blocks copied verbatim).
+  (def- sb-ids-tables ((sb !strbuf) (srcs (list (vec any))) (t-idx i64) (nt i64)) -> !strbuf
+    (if (fx>= t-idx nt)
+      sb
+      (let (((s1 !strbuf) (sb-ids-srcs sb srcs t-idx)))
+        (sb-ids-tables s1 srcs (fx+ t-idx 1) nt))))
+
+  ;; Appends table t ids of every source.
+  (def- sb-ids-srcs ((sb !strbuf) (srcs (list (vec any))) (t-idx i64)) -> !strbuf
+    (if (null srcs)
+      sb
+      (let ((src (car srcs)))
+        (if (eq (at src 0) 'w)
+          (let* ((raw (at src 1))
+                 (b (at src 2))
+                 (opos (at (at src 3) t-idx))
+                 (vpos (fx+ opos (fx* (fx+ b 1) 8)))
+                 (nnz (bytes-i64-at raw (fx+ opos (fx* b 8))))
+                 ((s1 !strbuf) (strbuf-push-slice! sb raw vpos (fx+ vpos (fx* nnz 8)))))
+            (sb-ids-srcs s1 (cdr srcs) t-idx))
+          (let (((s1 !strbuf) (sb-item-ids sb (at src 3) t-idx 0 (at src 2))))
+            (sb-ids-srcs s1 (cdr srcs) t-idx))))))
+
+  ;; Appends bag t ids of parsed items [i, n).
+  (def- sb-item-ids ((sb !strbuf) (sv (vec any)) (t-idx i64) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let (((s1 !strbuf) (sb-push-ids sb (at (at sv i) t-idx))))
+        (sb-item-ids s1 sv t-idx (fx+ i 1) n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Jagged HSTU packing (history ++ candidate per sequence)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Token count of an HSTU item (history plus its candidate token).
+  (def- hstu-item-len ((it rs/PredictItem)) -> i64
+    (let ((sp (rs/predictitem-sparse it)))
+      (fx+ (len (car sp)) (len (car (cdr sp))))))
+
+  ;; Packs items into the two fixed-shape HSTU inputs for a bucket of B sequences of at most s tokens:
+  ;; (token-csr . seq-offsets). token-csr = [Lc + 1 offsets shifted by Lc + 1 | Lc ids] with Lc = B * s (one id
+  ;; per real token, empty bags for padding tokens); seq-offsets [2B + 1] = the real sequences, then trailing
+  ;; padding sequences of at most s tokens covering [L, Lc), then empty sequences.
+  (def pack-hstu ((items (list rs/PredictItem)) (bucket i64) (s i64) (zeros str)) -> (pair str str)
+    (let* ((lc (fx* bucket s))
+           (base (fx+ lc 1))
+           (l (hstu-total items 0))
+           ((t0 !strbuf) (strbuf-new (fx* (fx+ base lc) 8)))
+           ((t1 !strbuf) (sb-arange-u64 t0 base (fx+ base l)))
+           ((t2 !strbuf) (sb-repeat-u64 t1 (fx+ base l) (fx- lc l)))
+           ((t3 !strbuf) (sb-hstu-ids t2 items))
+           ((t4 !strbuf) (sb-zeros t3 zeros (fx* (fx- lc l) 8)))
+           ((q0 !strbuf) (strbuf-new (fx* (fx+ (fx* 2 bucket) 1) 8)))
+           ((q1 !strbuf) (strbuf-push-str! q0 (bytes-u64 0)))
+           ((q2 !strbuf) (sb-seq-offs q1 items 0))
+           ((q3 !strbuf) (sb-tail-seqs q2 l lc s))
+           (used (fx+ (fx+ 1 (len items)) (fx/ (fx+ (fx- lc l) (fx- s 1)) s)))
+           ((q4 !strbuf) (sb-repeat-u64 q3 lc (fx- (fx+ (fx* 2 bucket) 1) used))))
+      (cons (strbuf-to-str t4) (strbuf-to-str q4))))
+
+  ;; Total tokens of items.
+  (def- hstu-total ((items (list rs/PredictItem)) (acc i64)) -> i64
+    (if (null items) acc (hstu-total (cdr items) (fx+ acc (hstu-item-len (car items))))))
+
+  ;; Appends u64 values lo, lo + 1, ..., hi (inclusive).
+  (def- sb-arange-u64 ((sb !strbuf) (lo i64) (hi i64)) -> !strbuf
+    (if (fx> lo hi) sb (let (((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 lo)))) (sb-arange-u64 s1 (fx+ lo 1) hi))))
+
+  ;; Appends every item's history ids then its candidate id.
+  (def- sb-hstu-ids ((sb !strbuf) (items (list rs/PredictItem))) -> !strbuf
+    (if (null items)
+      sb
+      (let* ((sp (rs/predictitem-sparse (car items)))
+             ((s1 !strbuf) (sb-push-ids sb (car sp)))
+             ((s2 !strbuf) (sb-push-ids s1 (car (cdr sp)))))
+        (sb-hstu-ids s2 (cdr items)))))
+
+  ;; Appends cumulative real sequence ends.
+  (def- sb-seq-offs ((sb !strbuf) (items (list rs/PredictItem)) (cur i64)) -> !strbuf
+    (if (null items)
+      sb
+      (let* ((nxt (fx+ cur (hstu-item-len (car items))))
+             ((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 nxt))))
+        (sb-seq-offs s1 (cdr items) nxt))))
+
+  ;; Appends padding sequence ends from pos to lc in steps of at most s (ceil((lc - pos) / s) entries).
+  (def- sb-tail-seqs ((sb !strbuf) (pos i64) (lc i64) (s i64)) -> !strbuf
+    (if (fx>= pos lc)
+      sb
+      (let* ((nxt (if (fx> (fx+ pos s) lc) lc (fx+ pos s)))
+             ((s1 !strbuf) (strbuf-push-str! sb (bytes-u64 nxt))))
+        (sb-tail-seqs s1 nxt lc s))))
+
+  ;; Row index of the last token (the candidate) of every real sequence, in order.
+  (def hstu-last-rows ((items (list rs/PredictItem))) -> (list i64)
+    (hstu-last-loop items 0 nil))
+
+  ;; Tail loop of hstu-last-rows.
+  (def- hstu-last-loop ((items (list rs/PredictItem)) (cur i64) (acc (list i64))) -> (list i64)
+    (if (null items)
+      (reverse acc)
+      (let ((nxt (fx+ cur (hstu-item-len (car items)))))
+        (hstu-last-loop (cdr items) nxt (cons (fx- nxt 1) acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; SHM binary in-place update frame (daemon frame kind 0x03, see ext/ml/rt_shm.h)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Byte width of an MLB1 dtype code used by serving inputs (0 = f32, 4 = i64).
+  (def- code-width ((code i64)) -> i64
+    (if (fx= code 4) 8 4))
+
+  ;; Descriptors and 8-byte-aligned payload pieces of an update, in input order.
+  (def- frame-parts ((hs (list i64)) (codes (list i64)) (raws (list str)) (end i64) (desc (list str))
+                     (data (list str))) -> (pair i64 (pair (list str) (list str)))
+    (if (null raws) (cons end (cons (reverse desc) (reverse data)))
+      (let* ((off (fxand (fx+ end 7) -8)) (raw (car raws)) (n (len raw))
+             (d (cat (bytes-u32 (car codes)) (bytes-u32 0) (bytes-u64 (fx/ n (code-width (car codes))))
+                     (bytes-u32 off) (bytes-u32 n) (bytes-u64 (car hs))))
+             (pad (if (fx= off end) data (cons (sub (bytes-u64 0) 0 (fx- off end)) data))))
+        (frame-parts (cdr hs) (cdr codes) (cdr raws) (fx+ off n) (cons d desc) (cons raw pad)))))
+
+  ;; Pieces of an in-place MLB1 update frame (header first) and the frame's byte size.
+  (def- frame-pieces ((hs (list i64)) (codes (list i64)) (raws (list str))) -> (pair i64 (list str))
+    (let* ((n (len raws)) (p (frame-parts hs codes raws (fx+ 8 (fx* 32 n)) nil nil)))
+      (cons (car p) (cons (cat "MLB1" (bytes-u32 n)) (append (car (cdr p)) (cdr (cdr p)))))))
+
+  ;; MLB1 frame overwriting target handles hs with raws (MLB1 dtype codes 0 = f32, 4 = i64).
+  (def mlb1-frame ((hs (list i64)) (codes (list i64)) (raws (list str))) -> str
+    (bytes-concat (cdr (frame-pieces hs codes raws))))
+
+  ;; One ring request that applies the same update and then runs line (a V1 request, or "" for none):
+  ;; a 12-byte header [3 flags 0 0 | u32 frame-len | u32 0], the MLB1 frame, then line. Flag 1 asks the
+  ;; daemon to append the chained run's first output tensor to its reply line.
+  (def mlb1-into-frame ((hs (list i64)) (codes (list i64)) (raws (list str)) (line str) (flags i64)) -> str
+    (let ((p (frame-pieces hs codes raws)))
+      (bytes-concat (cons (cat (bytes-byte 3) (bytes-byte flags) (bytes-byte 0) (bytes-byte 0) (bytes-u32 (car p)) (bytes-u32 0))
+                          (append (cdr p) (list line))))))
+
+  ;; A ring request that only runs line (no update), with the same flags and reply as mlb1-into-frame.
+  (def run-frame ((line str) (flags i64)) -> str
+    (cat (bytes-byte 3) (bytes-byte flags) (bytes-byte 0) (bytes-byte 0) (bytes-u32 0) (bytes-u32 0) line))
+)

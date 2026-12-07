@@ -79,7 +79,7 @@
           tbepackedbatch-split-lengths tbepackedbatch-dense-bytes tbepackedbatch-idx-bytes
           tbepackedbatch-idx-count tbepackedbatch-off-bytes tbepackedbatch-off-count
           pack-tbe-request-batch pack-f32-vec-bytes pack-f64-list-f32-bytes pack-i64-list-bytes unpack-f32-prefix
-          split-predict-outputs
+          split-predict-outputs serving-prefix
           telemetry-init telemetry-record-batch telemetry-record-429
           telemetry-record-error telemetry-record-reload-ok telemetry-record-reload-fail
           telemetry-percentiles telemetry-avg-batch-size telemetry-qps
@@ -143,7 +143,7 @@
         (if (not (null unk))
           (cons 'err (cat "predict item contains unknown field: '" unk "'"))
           (let ((dv (map-get-or obj "dense" nil))
-                (sv (map-get-or obj "sparse" nil)))
+                (sv (map-get-or obj "sparse" (if (fx= num-sparse 0) (vec) nil))))
             (cond
               ((not (vecp dv))
                (cons 'err "predict item missing 'dense' JSON array"))
@@ -178,7 +178,7 @@
   (def parse-predict-request-opts ((json-str str) (num-dense i64) (num-sparse i64)
                                    (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
     (cond
-      ((or (fx<= num-dense 0) (fx<= num-sparse 0) (fx<= max-items 0))
+      ((or (fx<= num-dense 0) (fx< num-sparse 0) (fx<= max-items 0))
        (cons 'err "invalid server feature or batch configuration"))
       ((and (not (null table-sizes)) (not (valid-table-sizes-loop table-sizes num-sparse)))
        (cons 'err "invalid server table-sizes configuration"))
@@ -295,7 +295,7 @@
     (let* ((items (predictrequest-items req))
            (n (len items)))
       (cond
-        ((or (fx<= num-dense 0) (fx<= num-sparse 0) (fx<= max-items 0))
+        ((or (fx<= num-dense 0) (fx< num-sparse 0) (fx<= max-items 0))
          (cons 'err "invalid server feature or batch configuration"))
         ((and (not (null table-sizes)) (not (valid-table-sizes-loop table-sizes num-sparse)))
          (cons 'err "invalid server table-sizes configuration"))
@@ -820,7 +820,7 @@
                               (max-items i64) (table-sizes (? (list i64)))) -> (pair sym any)
     (let ((total-len (len raw)))
       (cond
-        ((or (fx<= num-dense 0) (fx<= num-sparse 0) (fx<= max-items 0))
+        ((or (fx<= num-dense 0) (fx< num-sparse 0) (fx<= max-items 0))
          (cons 'err "binary predict: invalid server feature or batch configuration"))
         ((fx< total-len 20)
          (cons 'err "binary predict: payload shorter than 20-byte header"))
@@ -1346,6 +1346,15 @@
              (r6 (if (eq (car r5) 'err) r5
                    (check-linear-shape shapes (cat "hstu." (str l) ".out") d hd nil (cdr r5)))))
         (if (eq (car r6) 'err) r6 (check-hstu-layers shapes cfg (fx+ l 1) (cdr r6))))))
+
+  ;; Select the longest FIFO prefix that fits both row and sparse-ID budgets. Entries carry
+  ;; (items . nnz), and the result is (requests-to-dispatch . saturated), with zero on an oversized head.
+  (def serving-prefix ((counts (list (pair i64 i64))) (items i64) (ids i64) (n i64)) -> (pair i64 bool)
+    (cond
+      ((fx= items 0) (cons n t))
+      ((null counts) (cons n nil))
+      ((or (fx<= (car (car counts)) 0) (fx> (car (car counts)) items) (fx> (cdr (car counts)) ids)) (cons n t))
+      (t (serving-prefix (cdr counts) (fx- items (car (car counts))) (fx- ids (cdr (car counts))) (fx+ n 1)))))
 
   ;; Validates all tensor shapes of any served model type without unpacking floats, returning (ok . dense-ks).
   (def validate-model-raw-shapes ((model-type sym) (cfg any) (shapes (map str (list i64)))) -> (pair sym any)

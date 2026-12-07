@@ -3258,6 +3258,9 @@ static void handle_plan_run(RtState *st, int fd, uint64_t req_id, char **toks, i
         launched = true;
         if (st->cu.cuGraphLaunch(pl->cg_exec, st->cu.stream) != CUDA_SUCCESS) goto cg_replay_fail;
         if (!rt_plan_cg_copy_outputs(st, pl, out_hs)) { strcpy(errcode, "ERR_CUDA"); goto cg_replay_fail; }
+        /* An SHM serving frame that reads this run's output back inline gets its D2H queued here, so the
+         * replay's one join covers it (rt_bulk_shm_append_output then only copies host memory). */
+        if (pl->cg_n_out >= 1) rt_bulk_prefetch_output(st, rt_plan_cg_out_src(pl, 0), pl->cg_out_nbytes[0], out_hs[0]);
         if (rt_cuda_sync(st) != CUDA_SUCCESS) { strcpy(errcode, "ERR_CUDA"); goto cg_replay_fail; }
         if (nd) {
             for (int j = 0; j < pl->cg_n_out; ++j) {

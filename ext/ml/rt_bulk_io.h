@@ -1139,6 +1139,106 @@ static void rt_bulk_upload(RtState *st, int fd, uint64_t id, char **toks, int nt
     }
 }
 
+/* SHM binary frame 0x03 (see rt_shm.h): an in-place MLB1 update that sits in the shared request buffer,
+ * so the client needs no septet encoding, file or extra syscall. Like the ring lane, only the descriptor
+ * table is snapshotted and validated; payload bytes are copied straight to the targets (a racing peer can
+ * change only its own payload). Writes "OK h1 .. hn\n" or "ERR 0 0 <code> <msg>\n"; *ok reports success. */
+static uint32_t rt_bulk_shm_into(RtState *st, const uint8_t *frame, size_t size, uint8_t *resp, uint32_t cap,
+                                 bool *ok) {
+    *ok = false;
+    rt_bulk_stage_abort(st);
+    const char *err = NULL;
+    RtBulkBatch b = {.size = size};
+    if (st->is_inproc || st->is_metal) err = "ERR_UNSUPPORTED bulk RPC requires a CPU or CUDA daemon";
+    else if (st->cu.is_capturing) err = "ERR_CAPTURE bulk I/O is not allowed during CUDA Graph capture";
+    else if (st->poisoned) err = "ERR_SESSION_POISONED session is poisoned";
+    else if (size < 8u || size > RT_BULK_INLINE) err = "ERR_INVALID_ARG binary bulk frame size";
+    if (!err) {
+        uint8_t head[RT_BULK_TABLE];
+        memcpy(head, frame, 8u);
+        uint32_t count = rt_device_le32(head + 4);
+        size_t nhead = count <= RT_BULK_COUNT ? 8u + count * RT_BULK_DESC : 8u;
+        if (nhead <= size && count <= RT_BULK_COUNT) memcpy(head + 8u, frame + 8u, nhead - 8u);
+        err = rt_bulk_parse(st, head, size, true, &b);
+    }
+    if (!err) {
+        rt_bulk_invalidate(st, &b);
+        err = rt_bulk_copy(st, &b, (uint8_t *)(uintptr_t)frame, true, false, true);
+    }
+    char out[RT_BULK_COUNT * 21u + 128u];
+    size_t len;
+    if (err) {
+        const char *sp = strchr(err, ' ');
+        int n = sp ? snprintf(out, sizeof(out), "ERR 0 0 %.*s %s\n", (int)(sp - err), err, sp + 1)
+                   : snprintf(out, sizeof(out), "ERR 0 0 ERR_INTERNAL invalid bulk error\n");
+        len = n < 0 ? 0u : (size_t)n < sizeof(out) ? (size_t)n : sizeof(out) - 1u;
+    } else {
+        memcpy(out, "OK", 2u);
+        len = 2u;
+        for (size_t i = 0; i < b.count; ++i) {
+            out[len++] = ' ';
+            len += rt_fmt_u64(out + len, b.entries[i].handle);
+        }
+        out[len++] = '\n';
+        *ok = true;
+    }
+    if (len > cap) len = cap;
+    memcpy(resp, out, len);
+    return (uint32_t)len;
+}
+
+/* Output prefetch for frame 0x03 with RT_SHM_BULK_INTO_READ: armed only while the RPC daemon's SHM loop
+ * serves such a frame (never by the multi-session FFI library). A CUDA Graph replay then queues the D2H of
+ * its first output into pinned staging before its own join; ready records the handle and byte count. */
+static struct { bool armed; uint64_t h; size_t bytes; } rt_bulk_prefetch;
+
+/* Arm or disarm the prefetch and forget any earlier one. */
+static void rt_bulk_prefetch_arm(bool on) {
+    rt_bulk_prefetch.armed = on;
+    rt_bulk_prefetch.h = 0;
+    rt_bulk_prefetch.bytes = 0;
+}
+
+/* Queue the D2H of a replay output on the current stream (the caller joins it). Best effort: when staging is
+ * unavailable or the enqueue fails nothing is recorded and the append path downloads the tensor itself. */
+static void rt_bulk_prefetch_output(RtState *st, CUdeviceptr src, size_t nbytes, uint64_t h) {
+    if (!rt_bulk_prefetch.armed || !st->is_cuda || !src || nbytes == 0 || nbytes > RT_BULK_DL_INLINE || !st->cu.stream) return;
+    rt_bulk_prefetch.armed = false;
+    uint8_t *pin = rt_bulk_pin(st, nbytes, false);
+    if (pin && st->cu.cuMemcpyDtoHAsync_v2(pin, src, nbytes, st->cu.stream) == CUDA_SUCCESS) {
+        rt_bulk_prefetch.h = h;
+        rt_bulk_prefetch.bytes = nbytes;
+    }
+}
+
+/* Frame 0x03 with RT_SHM_BULK_INTO_READ: after the chained request replied "OK <id> <handle> ..." on one
+ * line, append the raw bytes of that first output tensor (at most RT_BULK_DL_INLINE) to the same reply,
+ * so a serving run needs no separate download round trip. The DMA lands in pinned staging when available.
+ * On any failure the reply is left as the plain line and the client downloads the handle itself. */
+static uint32_t rt_bulk_shm_append_output(RtState *st, uint8_t *resp, uint32_t n, uint32_t cap) {
+    if (n < 6u || memcmp(resp, "OK ", 3) != 0 || resp[n - 1u] != '\n' || st->poisoned || st->cu.is_capturing) return n;
+    uint32_t i = 3u;
+    while (i < n && resp[i] >= '0' && resp[i] <= '9') ++i;
+    if (i == 3u || i >= n || resp[i] != ' ') return n;
+    uint64_t h = 0;
+    uint32_t d = ++i;
+    while (i < n && resp[i] >= '0' && resp[i] <= '9' && h <= (UINT64_MAX - 9u) / 10u) h = h * 10u + (uint64_t)(resp[i++] - '0');
+    if (i == d || (resp[i] != ' ' && resp[i] != '\n')) return n;
+    RtSlot *s = rt_lookup_handle(st, h);
+    if (!s || s->nbytes > RT_BULK_DL_INLINE || s->nbytes > (size_t)cap - n) return n;
+    if (rt_bulk_prefetch.bytes && rt_bulk_prefetch.h == h && rt_bulk_prefetch.bytes == s->nbytes && rt_bulk_stage.ptr) {
+        memcpy(resp + n, rt_bulk_stage.ptr, s->nbytes); /* joined by the replay that queued it */
+        return n + (uint32_t)s->nbytes;
+    }
+    RtBulkBatch b = {.count = 1u, .size = s->nbytes};
+    b.entries[0] = (RtBulkEntry){.slot = s, .handle = h, .numel = s->numel, .off = 0u, .bytes = s->nbytes, .dt = s->dtype};
+    uint8_t *pin = rt_bulk_pin(st, s->nbytes ? s->nbytes : 1u, false);
+    uint8_t *buf = pin ? pin : rt_bulk_text_buf;
+    if (s->nbytes && rt_bulk_copy(st, &b, buf, false, pin != NULL, false)) return n;
+    if (s->nbytes) memcpy(resp + n, buf, s->nbytes);
+    return n + (uint32_t)s->nbytes;
+}
+
 /* Assemble the reply descriptor table from live slots before staging any output bytes. */
 static const char *rt_bulk_describe(RtState *st, char **toks, int ntoks, RtBulkBatch *b) {
     if (ntoks <= 0 || (unsigned)ntoks > RT_BULK_COUNT) return "ERR_PARSE invalid bulk handle count";
