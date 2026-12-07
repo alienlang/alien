@@ -374,7 +374,7 @@
          (trec (xa-trmp-trec tlow ctx)))
     (cond
       ((null trec) ctx)
-      ((xa-trmp-mp-trec-p trec) (xa-trxu-seed-pp tlow (nth 2 r) ctx))
+      ((xa-trmp-mp-trec-p trec) (xa-trxu-seed-pp tlow r ctx))
       (t (xa-trxu-seed-p1 tlow (nth 3 r) (nth 4 r) ctx)))))
 
 ;; Wave-T11 path: registers `p:<trait>|<ctor>` exactly as `xa-tr-lower-pimpl` would for a local impl.
@@ -398,22 +398,58 @@
     ((and (pairp xs) (symbolp (car xs)) (not (null (car xs)))) (xa-trxu-sym-list-p (cdr xs)))
     (t nil)))
 
-;; Wave-T15 path: gives the seeded `pp:` record whose patterns mangle to `comp` its component (making it
-;; instantiable), re-registering it through `xa-trmp-reg-pimpl` so a single-parameter trait gets its `p:` twin. A
-;; trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
-;; transport is left unused there; for a sibling trait a transport without its impl record is malformed.
-(def xa-trxu-seed-pp (tlow comp ctx)
-  (let* ((old (xa-avl-get (cat "pp:" tlow) ctx))
+;; Wave-T15 path: the seeded `pp:` record whose patterns mangle to the transport's component gets that component
+;; (making it instantiable) and is re-registered through `xa-trmp-reg-pimpl`, so a single-parameter trait gets its `p:`
+;; twin. A trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
+;; transport is left unused there. For a sibling trait, a pure impl its unit published as the 5-slot Wave-T11 record
+;; seeds its record from the transport (`xa-trxu-seed-pp-old`); a transport without any impl record is malformed.
+(def xa-trxu-seed-pp (tlow r ctx)
+  (let* ((comp (nth 2 r))
+         (old (xa-avl-get (cat "pp:" tlow) ctx))
          (sp (xa-trxu-split-pp (if (null old) nil (cdr old)) comp nil nil))
-         (ifm (xa-avl-get " ?ifm" ctx)))
+         (ifm (xa-avl-get " ?ifm" ctx))
+         (ms (if (null ifm) nil (cdr ifm))))
     (cond
-      ((and (null (car sp)) (null (xa-trxu-find-trait-meta tlow (if (null ifm) nil (cdr ifm))))) ctx)
+      ((and (null (car sp)) (null (xa-trxu-find-trait-meta tlow ms))) ctx)
+      ((and (null (car sp)) (xa-trxu-find-old-pimpl tlow (xa-tr-bimpl-chead (car (nth 3 r))) ms))
+       (xa-trxu-seed-pp-old tlow r ctx))
       ((null (car sp))
        (error (cat "Impl error: parameterized impl record of trait " (cat tlow " has no matching impl record"))))
       (t
        (let ((rec (car sp)))
          (xa-trmp-reg-pimpl (list tlow tlow (nth 0 rec) (nth 5 rec) (nth 2 rec) (nth 1 rec) (nth 3 rec) comp)
            (xa-avl-put (cat "pp:" tlow) (cdr sp) ctx)))))))
+
+;; The 5-slot Wave-T11 `__xa_impl_meta` record a sibling published for a parameterized impl of `tlow` at the
+;; constructor `chead`, among interface metas, or nil.
+(def xa-trxu-find-old-pimpl (tlow chead ifm)
+  (cond
+    ((or (null chead) (null (pairp ifm))) nil)
+    ((and (equal (xa-trxu-head (car ifm)) "__xa_impl_meta") (equal (xa-list-len (car ifm)) 5)
+       (equal (nth 1 (car ifm)) tlow) (equal (nth 2 (car ifm)) chead))
+     (car ifm))
+    (t (xa-trxu-find-old-pimpl tlow chead (cdr ifm)))))
+
+;; Seeds the `pp:` record of a sibling's pure parameterized impl of a Wave-T15 trait, which its unit, not seeing the
+;; trait, published as the effect-free 5-slot Wave-T11 record that `xa-tr-seed-impl` skips (`xa-trmp-seed-note-old`
+;; covers the concrete case): the transport's one target `(C v ...)`, whose arguments must be exactly its impl
+;; variables, becomes the `(k c v ...)` pattern a local impl yields, instantiable at the transport's component and
+;; joined to the overlap check. No `pe:` record is written, so `xa-tref-inst-effs` reads every instance as pure.
+(def xa-trxu-seed-pp-old (tlow r ctx)
+  (let* ((targets (nth 3 r))
+         (ty (car targets))
+         (ivars (nth 4 r))
+         (vs (if (pairp ty) (xa-tr-lows (cdr ty) nil) nil))
+         (pats (list (cons 'k (cons (xa-tr-bimpl-chead ty) vs))))
+         (tydisp (xa-tr-ty-show ty)))
+    (if (or (pairp (cdr targets)) (null vs) (null (xa-trxu-sym-list-p (cdr ty)))
+          (null (equal (xa-list-len vs) (xa-list-len ivars)))
+          (null (xa-trmp-all-in-p (xa-trxu-ivar-names ivars nil) vs))
+          (null (equal (xa-trmp-patterns-comp pats nil) (nth 2 r))))
+      (error (cat "Impl error: malformed parameterized impl record of trait " tlow))
+      (let ((_ov (xa-trmp-chk-overlap pats tydisp tlow (xa-trmp-ip-of tlow ctx))))
+        (xa-trmp-reg-pimpl (list tlow tlow pats targets tydisp ivars nil (nth 2 r))
+          (xa-trmp-note-ip tlow pats tydisp ctx))))))
 
 ;; Splits a `pp:` list into `(matching-seeded-record . others)`.
 (def xa-trxu-split-pp (recs comp hit acc)
