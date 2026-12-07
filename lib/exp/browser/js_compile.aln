@@ -405,6 +405,11 @@
             (patch-ins st7 j-end 2 (cstate-n-ins st7)))
           (patch-ins st4 j-pc 2 (cstate-n-ins st4))))))
 
+  ;; True when identifier is a reserved JS keyword/host root that cannot be bound as a JBC variable.
+  (def- reserved-var? ((nm str)) -> bool
+    (or (equal nm "if") (equal nm "else") (equal nm "while") (equal nm "let") (equal nm "var")
+        (equal nm "document") (equal nm "return") (equal nm "throw") (equal nm "new") (equal nm "this")))
+
   ;; Compile one JS statement (`let`/`var`, assignment, `while`, `if`, or `document.getElementById(...).textContent =`).
   (def- comp-stmt ((st CState) (depth i64)) -> CState
     (if (or (not (cstate-ok st)) (fx> depth 64))
@@ -414,14 +419,17 @@
           ((tok-sym? tk ";") (adv st))
           ((or (tok-id? tk "let") (tok-id? tk "var"))
            (let* ((st1 (adv st))
-                  (ntk (cur-tok st1)))
-             (if (not (fx= (jtok-kind ntk) (TK-ID)))
+                  (ntk (cur-tok st1))
+                  (vname (jtok-s ntk)))
+             ;; Bail to js_vm on reserved names; nested-block declarations compile with UNDEF-SENTINEL tracking.
+             (if (or (not (fx= (jtok-kind ntk) (TK-ID)))
+                     (reserved-var? vname))
                (fail-c st1)
                ;; Opus R3 FIX: evaluate RHS into a fresh temp register first so `let x = ... x ...` never aliases x!
                (let* ((st-eq (expect-sym (adv st1) "="))
                       (tp (alloc-tmp st-eq))
                       (st2 (comp-add (car tp) (cdr tp) (fx+ depth 1)))
-                      (vp (alloc-var st2 (jtok-s ntk)))
+                      (vp (alloc-var st2 vname))
                       (st3 (emit4 (car vp) (OP-MOV) (cdr vp) (cdr tp) 0))
                       (ntk3 (cur-tok st3))
                       (end? (or (tok-sym? ntk3 ";") (tok-sym? ntk3 "}") (fx= (jtok-kind ntk3) (TK-EOF)))))
@@ -539,20 +547,38 @@
            (fx= (i64-vec-ref (jbcprog-code p) (fxshl (fx- n 1) 2)) (OP-HALT))
            (verify-ins-loop (jbcprog-code p) 0 n nr (len (jbcprog-strs p))))))
 
+  ;; Out-of-range sentinel for unassigned register slots (strictly outside `safe-int?` bounds `[-2^52+1, 2^52-1]`).
+  (def- UNDEF-SENTINEL () -> i64 -4503599627370497)
+
   ;; Check safe JS integer bounds `[-2^52 + 1, 2^52 - 1]` so integer register arithmetic is exact IEEE-754 f64.
   (def- safe-int? ((v i64)) -> bool
     (and (fx>= v -4503599627370495) (fx<= v 4503599627370495)))
 
-  ;; Sync register slots back to `JsRealm.vars` using explicit verified `var-regs` indices (Neon H1 fix!).
+  ;; Evaluate JBC integer comparison opcode (`OP-LT`..`OP-NE`) on two defined integer operands.
+  (def- eval-cmp-op ((op i64) (va i64) (vb i64)) -> i64
+    (let ((ok (cond
+                ((fx= op (OP-LT)) (fx< va vb))
+                ((fx= op (OP-LE)) (fx<= va vb))
+                ((fx= op (OP-GT)) (fx> va vb))
+                ((fx= op (OP-GE)) (fx>= va vb))
+                ((fx= op (OP-EQ)) (fx= va vb))
+                (t (not (fx= va vb))))))
+      (if ok 1 0)))
+
+  ;; Sync defined register slots back to `JsRealm.vars`, skipping unassigned nested-branch slots (sentinel).
   (def- writeback-vars ((vnames (vec str)) (vregs i64-vec) (regs i64-vec) (i i64) (n i64)
                         (vm (map str js/JsVal))) -> (map str js/JsVal)
     (if (fx>= i n)
       vm
-      (writeback-vars vnames vregs regs (fx+ i 1) n
-        (put vm (at vnames i) (js/JNum (f64 (i64-vec-ref regs (i64-vec-ref vregs i))))))))
+      (let ((v (i64-vec-ref regs (i64-vec-ref vregs i))))
+        (writeback-vars vnames vregs regs (fx+ i 1) n
+          (if (fx= v (UNDEF-SENTINEL))
+            vm
+            (put vm (at vnames i) (js/JNum (f64 v))))))))
 
   ;; Allocation-free fuel-metered register VM loop over affine `!i64-vec` register file!
-  ;; Returns `(res/Ok realm)` on clean HALT, `(res/Err "BAIL")` on safe-int overflow, or `(res/Err "ERR_...")` on limit/DOM error.
+  ;; Returns `(res/Ok realm)` on clean HALT, `(res/Err "BAIL")` on safe-int overflow or unassigned-slot read,
+  ;; or `(res/Err "ERR_...")` on limit/DOM error.
   (def- exec-jbc-loop! ((code i64-vec) (strs (vec str)) (vnames (vec str)) (vregs i64-vec) (regs !i64-vec)
                         (pc i64) (fuel i64) (fuel-start i64)
                         (dom (map str js/JsDomNode)) (muts i64) (max-muts i64)
@@ -566,79 +592,92 @@
              (b (i64-vec-ref code (fx+ o 3))))
         (cond
           ((fx= op (OP-JGE-I))
-           (if (fx>= (i64-vec-ref regs d) a)
-             (exec-jbc-loop! code strs vnames vregs regs b (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm)
-             (exec-jbc-loop! code strs vnames vregs regs (fx+ pc 1) (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm)))
+           (let ((vd (i64-vec-ref regs d)))
+             (cond
+               ((fx= vd (UNDEF-SENTINEL)) (res/Err "BAIL"))
+               ((fx>= vd a)
+                (exec-jbc-loop! code strs vnames vregs regs b (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm))
+               (t
+                (exec-jbc-loop! code strs vnames vregs regs (fx+ pc 1) (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm)))))
           ((fx= op (OP-ADD))
-           (let ((v (fx+ (i64-vec-ref regs a) (i64-vec-ref regs b))))
-             (if (not (safe-int? v))
+           (let ((va (i64-vec-ref regs a)) (vb (i64-vec-ref regs b)))
+             (if (or (fx= va (UNDEF-SENTINEL)) (fx= vb (UNDEF-SENTINEL)))
                (res/Err "BAIL")
-               (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d v) (fx+ pc 1) (fx- fuel 1) fuel-start
-                 dom muts max-muts heap max-heap realm))))
+               (let ((v (fx+ va vb)))
+                 (if (not (safe-int? v))
+                   (res/Err "BAIL")
+                   (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d v) (fx+ pc 1) (fx- fuel 1) fuel-start
+                     dom muts max-muts heap max-heap realm))))))
           ((fx= op (OP-ADDI))
-           (let ((v (fx+ (i64-vec-ref regs a) b)))
-             (if (not (safe-int? v))
+           (let ((va (i64-vec-ref regs a)))
+             (if (fx= va (UNDEF-SENTINEL))
                (res/Err "BAIL")
-               (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d v) (fx+ pc 1) (fx- fuel 1) fuel-start
-                 dom muts max-muts heap max-heap realm))))
+               (let ((v (fx+ va b)))
+                 (if (not (safe-int? v))
+                   (res/Err "BAIL")
+                   (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d v) (fx+ pc 1) (fx- fuel 1) fuel-start
+                     dom muts max-muts heap max-heap realm))))))
           ((fx= op (OP-JMP))
            (exec-jbc-loop! code strs vnames vregs regs a (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm))
           ((fx= op (OP-LOADI))
            (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d a) (fx+ pc 1) (fx- fuel 1) fuel-start
              dom muts max-muts heap max-heap realm))
           ((fx= op (OP-MOV))
-           (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d (i64-vec-ref regs a)) (fx+ pc 1) (fx- fuel 1) fuel-start
-             dom muts max-muts heap max-heap realm))
-          ((fx= op (OP-SUB))
-           (let ((v (fx- (i64-vec-ref regs a) (i64-vec-ref regs b))))
-             (if (not (safe-int? v))
+           (let ((va (i64-vec-ref regs a)))
+             (if (fx= va (UNDEF-SENTINEL))
                (res/Err "BAIL")
-               (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d v) (fx+ pc 1) (fx- fuel 1) fuel-start
+               (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d va) (fx+ pc 1) (fx- fuel 1) fuel-start
                  dom muts max-muts heap max-heap realm))))
+          ((fx= op (OP-SUB))
+           (let ((va (i64-vec-ref regs a)) (vb (i64-vec-ref regs b)))
+             (if (or (fx= va (UNDEF-SENTINEL)) (fx= vb (UNDEF-SENTINEL)))
+               (res/Err "BAIL")
+               (let ((v (fx- va vb)))
+                 (if (not (safe-int? v))
+                   (res/Err "BAIL")
+                   (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d v) (fx+ pc 1) (fx- fuel 1) fuel-start
+                     dom muts max-muts heap max-heap realm))))))
           ((fx= op (OP-MUL))
            (let ((va (i64-vec-ref regs a)) (vb (i64-vec-ref regs b)))
              (if (or (fx> va 67108863) (fx< va -67108863) (fx> vb 67108863) (fx< vb -67108863))
                (res/Err "BAIL")
                (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d (fx* va vb)) (fx+ pc 1) (fx- fuel 1) fuel-start
                  dom muts max-muts heap max-heap realm))))
-          ((fx= op (OP-LT))
-           (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d (if (fx< (i64-vec-ref regs a) (i64-vec-ref regs b)) 1 0))
-             (fx+ pc 1) (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm))
-          ((fx= op (OP-LE))
-           (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d (if (fx<= (i64-vec-ref regs a) (i64-vec-ref regs b)) 1 0))
-             (fx+ pc 1) (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm))
-          ((fx= op (OP-GT))
-           (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d (if (fx> (i64-vec-ref regs a) (i64-vec-ref regs b)) 1 0))
-             (fx+ pc 1) (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm))
-          ((fx= op (OP-GE))
-           (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d (if (fx>= (i64-vec-ref regs a) (i64-vec-ref regs b)) 1 0))
-             (fx+ pc 1) (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm))
-          ((fx= op (OP-EQ))
-           (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d (if (fx= (i64-vec-ref regs a) (i64-vec-ref regs b)) 1 0))
-             (fx+ pc 1) (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm))
-          ((fx= op (OP-NE))
-           (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d (if (not (fx= (i64-vec-ref regs a) (i64-vec-ref regs b))) 1 0))
-             (fx+ pc 1) (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm))
+          ((and (fx>= op (OP-LT)) (fx<= op (OP-NE)))
+           (let ((va (i64-vec-ref regs a)) (vb (i64-vec-ref regs b)))
+             (if (or (fx= va (UNDEF-SENTINEL)) (fx= vb (UNDEF-SENTINEL)))
+               (res/Err "BAIL")
+               (exec-jbc-loop! code strs vnames vregs (i64-vec-set regs d (eval-cmp-op op va vb))
+                 (fx+ pc 1) (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm))))
           ((fx= op (OP-JFALSE))
-           (let ((nxt (if (fx= (i64-vec-ref regs d) 0) a (fx+ pc 1))))
-             (exec-jbc-loop! code strs vnames vregs regs nxt (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm)))
+           (let ((vd (i64-vec-ref regs d)))
+             (if (fx= vd (UNDEF-SENTINEL))
+               (res/Err "BAIL")
+               (let ((nxt (if (fx= vd 0) a (fx+ pc 1))))
+                 (exec-jbc-loop! code strs vnames vregs regs nxt (fx- fuel 1) fuel-start dom muts max-muts heap max-heap realm)))))
           ((or (fx= op (OP-DOM-PREFIX-INT)) (fx= op (OP-DOM-STR)) (fx= op (OP-DOM-INT)))
-           (let* ((id (at strs d))
-                  (nv (cond
-                        ((fx= op (OP-DOM-PREFIX-INT)) (cat (at strs a) (str (i64-vec-ref regs b))))
-                        ((fx= op (OP-DOM-STR)) (at strs a))
-                        (t (str (i64-vec-ref regs a)))))
-                  (nh (fx+ heap (len nv))))
-             (cond
-               ((not (has dom id)) (res/Err (cat "TypeError: cannot set textContent on null element #" id)))
-               ((fx>= muts max-muts) (res/Err "ERR_LIMIT: JS DOM mutation limit exceeded"))
-               ((fx> nh max-heap) (res/Err "ERR_VM_HEAP: JS heap limit exceeded"))
-               (t
-                (let* ((nd (get dom id))
-                       (nd1 (js/make-jsdomnode (js/jsdomnode-id nd) (js/jsdomnode-tag nd) nv
-                              (js/jsdomnode-attrs nd) (js/jsdomnode-children nd))))
-                  (exec-jbc-loop! code strs vnames vregs regs (fx+ pc 1) (fx- fuel 1) fuel-start
-                    (put dom id nd1) (fx+ muts 1) max-muts nh max-heap realm))))))
+           (let ((rv (cond
+                       ((fx= op (OP-DOM-PREFIX-INT)) (i64-vec-ref regs b))
+                       ((fx= op (OP-DOM-INT)) (i64-vec-ref regs a))
+                       (t 0))))
+             (if (and (not (fx= op (OP-DOM-STR))) (fx= rv (UNDEF-SENTINEL)))
+               (res/Err "BAIL")
+               (let* ((id (at strs d))
+                      (nv (cond
+                            ((fx= op (OP-DOM-PREFIX-INT)) (cat (at strs a) (str rv)))
+                            ((fx= op (OP-DOM-STR)) (at strs a))
+                            (t (str rv))))
+                      (nh (fx+ heap (len nv))))
+                 (cond
+                   ((not (has dom id)) (res/Err (cat "TypeError: cannot set textContent on null element #" id)))
+                   ((fx>= muts max-muts) (res/Err "ERR_LIMIT: JS DOM mutation limit exceeded"))
+                   ((fx> nh max-heap) (res/Err "ERR_VM_HEAP: JS heap limit exceeded"))
+                   (t
+                    (let* ((nd (get dom id))
+                           (nd1 (js/make-jsdomnode (js/jsdomnode-id nd) (js/jsdomnode-tag nd) nv
+                                  (js/jsdomnode-attrs nd) (js/jsdomnode-children nd))))
+                      (exec-jbc-loop! code strs vnames vregs regs (fx+ pc 1) (fx- fuel 1) fuel-start
+                        (put dom id nd1) (fx+ muts 1) max-muts nh max-heap realm))))))))
           ((fx= op (OP-HALT))
            (let ((used (fx- fuel-start fuel))
                  (vm1 (writeback-vars vnames vregs regs 0 (len vnames) (js/jsrealm-vars realm))))
@@ -652,7 +691,7 @@
            (rem-fuel (fx- (lim/browserlimits-max-vm-fuel l) (js/jsrealm-fuel-used realm))))
       (if (not (js-verify-jbc prog))
         (res/Err "ERR_VM_VERIFY: invalid JBC program")
-        (let (((regs !i64-vec) (i64-vec-make (if (fx> (jbcprog-n-regs prog) 0) (jbcprog-n-regs prog) 1) 0)))
+        (let (((regs !i64-vec) (i64-vec-make (if (fx> (jbcprog-n-regs prog) 0) (jbcprog-n-regs prog) 1) (UNDEF-SENTINEL))))
           (exec-jbc-loop! (jbcprog-code prog) (jbcprog-strs prog) (jbcprog-var-names prog)
             (jbcprog-var-regs prog) regs 0 rem-fuel rem-fuel (js/jsrealm-dom realm) (js/jsrealm-dom-mutations realm)
             (lim/browserlimits-max-dom-mutations l) (js/jsrealm-heap-bytes realm)
