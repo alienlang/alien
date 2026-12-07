@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 200 fns, 16 structs | 65 effectful]
+// [Alien pure view (rust) | 205 fns, 16 structs | 69 effectful]
 // effects: spawn=6
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2246,9 +2246,7 @@ pub mod acr_quic {
         }
     }
 
-    /// Test hook: an established connection with application keys whose application space has packets 0,
-    /// step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
-    /// the payload of one packet at time now, then runs ptos PTO expiries.
+    /// Test hook: feed an ACK into an established connection with n/step packets in flight, then run PTOs.
     pub fn quic_debug_acks(cfg: QuicConfig, n: i64, step: i64, fs: Vec<QFrame>, now: i64, ptos: i64) -> Vec<i64> {
         let k = quic_derive_keys(sha256("acr_quic debug acks"));
         let c0 = install_keys(qconn_with_state(debug_conn(None, "", 0, cfg, sha256("acr_quic debug")), 1), 2, k, k);
@@ -2287,8 +2285,7 @@ pub mod acr_quic {
         }
     }
 
-    /// Test hook: run 1-RTT migration datagrams against an established connection seeded with seed
-    /// (peer 10.0.0.1:4433, cwnd=60000, srtt=20ms) and return (ip port cwnd srtt challenge probe-len).
+    /// Test hook: run 1-RTT migration on a seeded path; return (ip port cwnd srtt challenge probe-len).
     pub fn quic_debug_mig(cfg: QuicConfig, seed: String, ds: Vec<(String, (String, i64))>) -> Vec<String> {
         let k = quic_derive_keys(sha256("acr_quic debug mig"));
         let cc0 = qcong_with_srtt(qcong_with_cwnd(qcc::cubic_new_cong(), 60000), 20000000);
@@ -2369,8 +2366,7 @@ pub mod acr_quic {
         }
     }
 
-    /// Fill room bytes with STREAM frames round-robin across streams, honouring stream and connection
-    /// credit; flow-blocked streams leave the queue until a MAX_DATA or MAX_STREAM_DATA arrives.
+    /// Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
     // local
     fn fill_streams(c: QConn, room: i64, acc: Vec<QFrame>, tries: i64) -> (QConn, Vec<QFrame>) {
         let q = qconn_sendq(c);
@@ -3136,19 +3132,28 @@ pub mod acr_quic {
         sym("closed")
     }
 
-    /// After any event: close handling, endpoint CID sync, transmission, call servicing, then wait.
+    /// Advance transmission and timers before handling a message already dequeued by the send batcher.
     // local
     // !caps: (!io !actors)
-    fn conn_step(c: QConn) -> Symbol {
+    fn conn_step_next(c: QConn, next: Option<QMsg>) -> Symbol {
         let now = sys_time_ns();
         let c1 = sync_ep_cids(check_close(c, now));
         let c2 = announce(flush(c1, now));
         let c3 = service(c2, now);
         if ((qconn_state(c3) >= 2) && (qconn_linger(c3) > 0) && (now >= qconn_linger(c3))) {
             conn_exit(c3)
-        } else {
+        } else if next.is_none() {
             conn_loop(c3)
+        } else {
+            conn_on_msg(c3, next)
         }
+    }
+
+    /// Run the normal connection progress step when no message has yet been dequeued.
+    // local
+    // !caps: (!io !actors)
+    fn conn_step(c: QConn) -> Symbol {
+        conn_step_next(c, None)
     }
 
     /// Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok).
@@ -3190,47 +3195,105 @@ pub mod acr_quic {
         }
     }
 
-    /// Open a bidi stream (unless app-goaway is set), buffer data, and optionally park a QRRpc waiter.
+    /// Queue an RPC's final write and park its reader, or report that the stream cannot send.
     // local
     // !caps: (!io !actors)
-    fn handle_open_rpc(c: QConn, reply: Pid<QReply>, tag: i64, data: String, tmo: i64) -> Symbol {
-        if (qconn_app_goaway(c) >= 0) {
-            send(reply, acr_quic::QReply::QRRpc(tag, -1, "", None, None));
-            conn_loop(c)
+    fn queue_rpc(c: QConn, reply: Pid<QReply>, tag: i64, sid: i64, data: String, tmo: i64) -> QConn {
+        let r = (if (sid < 0) { cons(c, None) } else { api_send(c, sid, data, true) });
+        let c1 = head(r);
+        if al_truthy(&(tail(r))) {
+            qconn_with_reads(
+                c1,
+                append(qconn_reads(c1), vec![make_qpend(reply, tag, sid, deadline_after(sys_time_ns(), tmo), true)])
+            )
         } else {
-            let ro = api_open(c, true);
-            if (tail(ro) < 0) {
-                send(reply, acr_quic::QReply::QRRpc(tag, -1, "", None, None));
-                conn_loop(head(ro))
-            } else {
-                let rs = api_send(head(ro), tail(ro), data, true);
-                if (!al_truthy(&(tail(rs)))) {
-                    send(reply, acr_quic::QReply::QRRpc(tag, -1, "", None, None));
-                    conn_loop(head(rs))
-                } else {
-                    conn_step(qconn_with_reads(
-                        head(rs),
-                        append(
-                            qconn_reads(head(rs)),
-                            vec![make_qpend(reply, tag, tail(ro), deadline_after(sys_time_ns(), tmo), true)]
-                        )
-                    ))
+            send(reply, acr_quic::QReply::QRRpc(tag, sid, "", None, None));
+            c1
+        }
+    }
+
+    /// Finish the burst immediately after a larger direct command rather than accumulating large copies.
+    // local
+    fn send_burst_left(data: String, left: i64) -> i64 {
+        if (data.len() > 3600) {
+            0
+        } else {
+            al_wrap((left - 1))
+        }
+    }
+
+    /// Gather at most 16 slab-sized writes without waiting. Process received datagrams before servicing
+    /// readers, so DATA already dequeued can satisfy a read whose deadline fell during the burst.
+    // local
+    // !caps: (!io !actors)
+    fn conn_send_burst(c: QConn, left: i64) -> Symbol {
+        if (left <= 0) {
+            conn_step(c)
+        } else {
+            let __xar_msg = recv_timeout(0); // recv-match
+            match __xar_msg {
+                None => {
+                    conn_step(c)
+                }
+                Some(__xar_m) => {
+                    if matches!(__xar_m, acr_quic::QMsg::QSendAsync(..)) {
+                        let sid = __xar_m.sid;
+                        let data = __xar_m.data;
+                        let fin = __xar_m.fin;
+                        conn_send_burst(head(api_send(c, sid, data, fin)), send_burst_left(data, left))
+                    } else if matches!(__xar_m, acr_quic::QMsg::QSendPart(..)) {
+                        let sid = __xar_m.sid;
+                        let data = __xar_m.data;
+                        conn_send_burst(head(api_send(c, sid, data, None)), send_burst_left(data, left))
+                    } else if matches!(__xar_m, acr_quic::QMsg::QOpenSendRecv(..)) {
+                        let reply = __xar_m.reply;
+                        let tag = __xar_m.tag;
+                        let data = __xar_m.data;
+                        let tmo = __xar_m.tmo;
+                        conn_send_burst(open_rpc(c, reply, tag, data, tmo), send_burst_left(data, left))
+                    } else if matches!(__xar_m, acr_quic::QMsg::QSendRecv(..)) {
+                        let reply = __xar_m.reply;
+                        let tag = __xar_m.tag;
+                        let sid = __xar_m.sid;
+                        let data = __xar_m.data;
+                        let tmo = __xar_m.tmo;
+                        conn_send_burst(queue_rpc(c, reply, tag, sid, data, tmo), send_burst_left(data, left))
+                    } else if matches!(__xar_m, acr_quic::QMsg::QDgram(..)) {
+                        let d = __xar_m.data;
+                        let ip = __xar_m.ip;
+                        let port = __xar_m.port;
+                        conn_step(drain_dgrams(on_dgram(c, d, ip, port, sys_time_ns()), 0))
+                    } else if matches!(__xar_m, acr_quic::QMsg::QDgrams(..)) {
+                        let ds = __xar_m.items;
+                        conn_step(drain_dgrams(on_dgrams(c, ds, sys_time_ns()), 0))
+                    } else if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
+                        conn_step(c)
+                    } else {
+                        let next = __xar_m;
+                        conn_step_next(c, next)
+                    }
                 }
             }
         }
     }
 
-    /// Connection actor event loop (tail-recursive recv-match); now only sizes the wait, and every arm
-    /// reads the clock again after waking so receive times, RTT samples and call deadlines stay live.
+    /// Allocate a new bidirectional stream for a multiplexed RPC unless GOAWAY has frozen opens.
+    // local
+    // !caps: (!io !actors)
+    fn open_rpc(c: QConn, reply: Pid<QReply>, tag: i64, data: String, tmo: i64) -> QConn {
+        let r = (if (qconn_app_goaway(c) >= 0) { cons(c, -1) } else { api_open(c, true) });
+        queue_rpc(head(r), reply, tag, tail(r), data, tmo)
+    }
+
+    /// Wait for the first message or timer before starting another connection turn.
     // local
     // !caps: (!io !actors)
     fn conn_loop(c: QConn) -> Symbol {
-        let now = sys_time_ns();
         let dl = next_deadline(c);
         let ms = if (dl < 0) {
             60000
         } else {
-            imax(0, imin(60000, al_wrap(al_div(al_wrap((al_wrap((dl - now)) + 999999)), 1000000))))
+            imax(0, imin(60000, al_wrap(al_div(al_wrap((al_wrap((dl - sys_time_ns())) + 999999)), 1000000))))
         };
         let __xar_msg = recv_timeout(ms); // recv-match
         match __xar_msg {
@@ -3238,168 +3301,168 @@ pub mod acr_quic {
                 conn_step(on_timer(c, sys_time_ns()))
             }
             Some(__xar_m) => {
-                match __xar_m {
-                    acr_quic::QMsg::QDgram(d, ip, port) => {
-                        conn_step(drain_dgrams(on_dgram(c, d, ip, port, sys_time_ns()), 0))
-                    }
-                    acr_quic::QMsg::QDgrams(ds) => {
-                        conn_step(drain_dgrams(on_dgrams(c, ds, sys_time_ns()), 0))
-                    }
-                    acr_quic::QMsg::QOpen(reply, tag, bidi) => {
-                        let r = api_open(c, bidi);
-                        send(reply, acr_quic::QReply::QRInt(tag, tail(r)));
-                        conn_loop(head(r))
-                    }
-                    acr_quic::QMsg::QSend(reply, tag, sid, data, fin) => {
-                        let r = api_send(c, sid, data, fin);
-                        send(reply, acr_quic::QReply::QRBool(tag, tail(r)));
-                        conn_step(head(r))
-                    }
-                    acr_quic::QMsg::QSendAsync(sid, data, fin) => {
-                        conn_step(head(api_send(c, sid, data, fin)))
-                    }
-                    acr_quic::QMsg::QSendPart(sid, data) => {
-                        conn_loop(head(api_send(c, sid, data, None)))
-                    }
-                    acr_quic::QMsg::QOpenSend(reply, tag, bidi, data, fin) => {
-                        let ro = api_open(c, bidi);
-                        if (tail(ro) < 0) {
-                            send(reply, acr_quic::QReply::QRInt(tag, -1));
-                            conn_loop(head(ro))
-                        } else {
-                            let rs = api_send(head(ro), tail(ro), data, fin);
-                            send(reply, acr_quic::QReply::QRInt(tag, (if al_truthy(&(tail(rs))) { tail(ro) } else { -1 })));
-                            conn_step(head(rs))
-                        }
-                    }
-                    acr_quic::QMsg::QOpenBuf(reply, tag, data) => {
-                        if (qconn_app_goaway(c) >= 0) {
-                            send(reply, acr_quic::QReply::QRInt(tag, -1));
-                            conn_loop(c)
-                        } else {
-                            let ro = api_open(c, true);
-                            if (tail(ro) < 0) {
-                                send(reply, acr_quic::QReply::QRInt(tag, -1));
-                                conn_loop(head(ro))
-                            } else {
-                                let rs = api_send(head(ro), tail(ro), data, None);
-                                send(reply, acr_quic::QReply::QRInt(tag, (if al_truthy(&(tail(rs))) { tail(ro) } else { -1 })));
-                                conn_loop(head(rs))
-                            }
-                        }
-                    }
-                    acr_quic::QMsg::QSendRecv(reply, tag, sid, data, tmo) => {
-                        let rs = api_send(c, sid, data, true);
-                        if (!al_truthy(&(tail(rs)))) {
-                            send(reply, acr_quic::QReply::QRRpc(tag, sid, "", None, None));
-                            conn_loop(head(rs))
-                        } else {
-                            conn_step(qconn_with_reads(
-                                head(rs),
-                                append(
-                                    qconn_reads(head(rs)),
-                                    vec![make_qpend(reply, tag, sid, deadline_after(sys_time_ns(), tmo), true)]
-                                )
-                            ))
-                        }
-                    }
-                    acr_quic::QMsg::QOpenSendRecv(reply, tag, data, tmo) => {
-                        handle_open_rpc(c, reply, tag, data, tmo)
-                    }
-                    acr_quic::QMsg::QSetGoaway(reply, tag, id) => {
-                        send(reply, acr_quic::QReply::QRBool(tag, true));
-                        conn_loop(qconn_with_app_goaway(c, id))
-                    }
-                    acr_quic::QMsg::QRecv(reply, tag, sid, tmo) => {
-                        handle_recv(c, reply, tag, sid, tmo)
-                    }
-                    acr_quic::QMsg::QReset(reply, tag, sid, code) => {
-                        let ok = (
-                            (qconn_state(c) == 1) &&
-                            (
-                                qconn_streams(c).contains_key(sid) &&
-                                (!(al_truthy(&(uni_sid(sid))) && (!(al_truthy(&(local_sid(c, sid)))))))
-                            )
-                        );
-                        send(reply, acr_quic::QReply::QRBool(tag, ok));
-                        conn_step((if al_truthy(&(ok)) { reset_local(c, sid, code) } else { c }))
-                    }
-                    acr_quic::QMsg::QAcceptStream(reply, tag, tmo) => {
-                        let ns = qconn_new_streams(c);
-                        if (!ns.is_none()) {
-                            send(reply, acr_quic::QReply::QRInt(tag, head(ns)));
-                            conn_loop(qconn_with_new_streams(c, tail(ns)))
-                        } else {
-                            conn_step(qconn_with_accepts(
-                                c,
-                                append(qconn_accepts(c), vec![make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), tmo), None)])
-                            ))
-                        }
-                    }
-                    acr_quic::QMsg::QAcceptStreamData(reply, tag, tmo) => {
-                        let ns = qconn_new_streams(c);
-                        if (!ns.is_none()) {
-                            let c1 = deliver_accept(qconn_with_new_streams(c, tail(ns)), make_qpend(reply, tag, -1, 0, true), head(ns));
-                            if qspace_pending(qconn_sp2(c1)).is_none() {
-                                conn_loop(c1)
-                            } else {
-                                conn_step(c1)
-                            }
-                        } else {
-                            conn_loop(qconn_with_accepts(
-                                c,
-                                append(qconn_accepts(c), vec![make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), tmo), true)])
-                            ))
-                        }
-                    }
-                    acr_quic::QMsg::QWaitReady(reply, tag, tmo) => {
-                        conn_step(qconn_with_readys(
-                            c,
-                            append(qconn_readys(c), vec![make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), tmo), None)])
-                        ))
-                    }
-                    acr_quic::QMsg::QClose(reply, tag, code, reason) => {
-                        if ((qconn_state(c) >= 2) || (!qconn_close_req(c).is_none())) {
-                            send(reply, acr_quic::QReply::QRBool(tag, true));
-                            conn_step(c)
-                        } else {
-                            conn_step(qconn_with_close_reason(
-                                qconn_with_close_code(
-                                    qconn_with_close_req(c, make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), 2000), None)),
-                                    code
-                                ),
-                                reason
-                            ))
-                        }
-                    }
-                    acr_quic::QMsg::QMigrate(reply, tag) => {
-                        let r = api_migrate(c);
-                        send(reply, acr_quic::QReply::QRBool(tag, tail(r)));
-                        conn_step(head(r))
-                    }
-                    acr_quic::QMsg::QKeyUpdate(reply, tag) => {
-                        let r = api_key_update(c);
-                        send(reply, acr_quic::QReply::QRBool(tag, tail(r)));
-                        conn_step(head(r))
-                    }
-                    acr_quic::QMsg::QKuInfo(reply, tag) => {
-                        let ku = qconn_ku(c);
-                        send(reply, acr_quic::QReply::QRPair(tag, qtx::qkeyup_tx_phase(ku), qtx::qkeyup_updates(ku)));
-                        conn_loop(c)
-                    }
-                    acr_quic::QMsg::QGsoInfo(reply, tag) => {
-                        let g = qconn_gso(c);
-                        send(reply, acr_quic::QReply::QRPair(tag, qtx::qgso_bursts(g), qtx::qgso_pkts(g)));
-                        conn_loop(c)
-                    }
-                    acr_quic::QMsg::QInfo(reply, tag) => {
-                        send(reply, acr_quic::QReply::QRInfo(tag, stats_of(c)));
-                        conn_loop(c)
-                    }
-                    _ => {
-                        conn_loop(c)
+                if (is_pair(__xar_m) && (head(__xar_m) == sym("down")) && (is_pair(tail(__xar_m)) && (is_pair(tail(tail(__xar_m))) && tail(tail(tail(__xar_m))).is_none()))) {
+                    conn_loop(c)
+                } else {
+                    let msg = __xar_m;
+                    conn_on_msg(c, msg)
+                }
+            }
+        }
+    }
+
+    /// Dispatch one connection command or network datagram, preserving the per-stream send order.
+    // local
+    // !caps: (!io !actors)
+    fn conn_on_msg(c: QConn, msg: QMsg) -> Symbol {
+        match msg {
+            acr_quic::QMsg::QDgram(d, ip, port) => {
+                conn_step(drain_dgrams(on_dgram(c, d, ip, port, sys_time_ns()), 0))
+            }
+            acr_quic::QMsg::QDgrams(ds) => {
+                conn_step(drain_dgrams(on_dgrams(c, ds, sys_time_ns()), 0))
+            }
+            acr_quic::QMsg::QOpen(reply, tag, bidi) => {
+                let r = api_open(c, bidi);
+                send(reply, acr_quic::QReply::QRInt(tag, tail(r)));
+                conn_loop(head(r))
+            }
+            acr_quic::QMsg::QSend(reply, tag, sid, data, fin) => {
+                let r = api_send(c, sid, data, fin);
+                send(reply, acr_quic::QReply::QRBool(tag, tail(r)));
+                conn_step(head(r))
+            }
+            acr_quic::QMsg::QSendAsync(sid, data, fin) => {
+                conn_send_burst(head(api_send(c, sid, data, fin)), send_burst_left(data, 16))
+            }
+            acr_quic::QMsg::QSendPart(sid, data) => {
+                conn_loop(head(api_send(c, sid, data, None)))
+            }
+            acr_quic::QMsg::QOpenSend(reply, tag, bidi, data, fin) => {
+                let ro = api_open(c, bidi);
+                if (tail(ro) < 0) {
+                    send(reply, acr_quic::QReply::QRInt(tag, -1));
+                    conn_loop(head(ro))
+                } else {
+                    let rs = api_send(head(ro), tail(ro), data, fin);
+                    send(reply, acr_quic::QReply::QRInt(tag, (if al_truthy(&(tail(rs))) { tail(ro) } else { -1 })));
+                    conn_step(head(rs))
+                }
+            }
+            acr_quic::QMsg::QOpenBuf(reply, tag, data) => {
+                if (qconn_app_goaway(c) >= 0) {
+                    send(reply, acr_quic::QReply::QRInt(tag, -1));
+                    conn_loop(c)
+                } else {
+                    let ro = api_open(c, true);
+                    if (tail(ro) < 0) {
+                        send(reply, acr_quic::QReply::QRInt(tag, -1));
+                        conn_loop(head(ro))
+                    } else {
+                        let rs = api_send(head(ro), tail(ro), data, None);
+                        send(reply, acr_quic::QReply::QRInt(tag, (if al_truthy(&(tail(rs))) { tail(ro) } else { -1 })));
+                        conn_loop(head(rs))
                     }
                 }
+            }
+            acr_quic::QMsg::QSendRecv(reply, tag, sid, data, tmo) => {
+                conn_send_burst(queue_rpc(c, reply, tag, sid, data, tmo), send_burst_left(data, 16))
+            }
+            acr_quic::QMsg::QOpenSendRecv(reply, tag, data, tmo) => {
+                conn_send_burst(open_rpc(c, reply, tag, data, tmo), send_burst_left(data, 16))
+            }
+            acr_quic::QMsg::QSetGoaway(reply, tag, id) => {
+                send(reply, acr_quic::QReply::QRBool(tag, true));
+                conn_loop(qconn_with_app_goaway(c, id))
+            }
+            acr_quic::QMsg::QRecv(reply, tag, sid, tmo) => {
+                handle_recv(c, reply, tag, sid, tmo)
+            }
+            acr_quic::QMsg::QReset(reply, tag, sid, code) => {
+                let ok = (
+                    (qconn_state(c) == 1) &&
+                    (
+                        qconn_streams(c).contains_key(sid) &&
+                        (!(al_truthy(&(uni_sid(sid))) && (!(al_truthy(&(local_sid(c, sid)))))))
+                    )
+                );
+                send(reply, acr_quic::QReply::QRBool(tag, ok));
+                conn_step((if al_truthy(&(ok)) { reset_local(c, sid, code) } else { c }))
+            }
+            acr_quic::QMsg::QAcceptStream(reply, tag, tmo) => {
+                let ns = qconn_new_streams(c);
+                if (!ns.is_none()) {
+                    send(reply, acr_quic::QReply::QRInt(tag, head(ns)));
+                    conn_loop(qconn_with_new_streams(c, tail(ns)))
+                } else {
+                    conn_step(qconn_with_accepts(
+                        c,
+                        append(qconn_accepts(c), vec![make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), tmo), None)])
+                    ))
+                }
+            }
+            acr_quic::QMsg::QAcceptStreamData(reply, tag, tmo) => {
+                let ns = qconn_new_streams(c);
+                if (!ns.is_none()) {
+                    let c1 = deliver_accept(qconn_with_new_streams(c, tail(ns)), make_qpend(reply, tag, -1, 0, true), head(ns));
+                    if qspace_pending(qconn_sp2(c1)).is_none() {
+                        conn_loop(c1)
+                    } else {
+                        conn_step(c1)
+                    }
+                } else {
+                    conn_loop(qconn_with_accepts(
+                        c,
+                        append(qconn_accepts(c), vec![make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), tmo), true)])
+                    ))
+                }
+            }
+            acr_quic::QMsg::QWaitReady(reply, tag, tmo) => {
+                conn_step(qconn_with_readys(
+                    c,
+                    append(qconn_readys(c), vec![make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), tmo), None)])
+                ))
+            }
+            acr_quic::QMsg::QClose(reply, tag, code, reason) => {
+                if ((qconn_state(c) >= 2) || (!qconn_close_req(c).is_none())) {
+                    send(reply, acr_quic::QReply::QRBool(tag, true));
+                    conn_step(c)
+                } else {
+                    conn_step(qconn_with_close_reason(
+                        qconn_with_close_code(
+                            qconn_with_close_req(c, make_qpend(reply, tag, -1, deadline_after(sys_time_ns(), 2000), None)),
+                            code
+                        ),
+                        reason
+                    ))
+                }
+            }
+            acr_quic::QMsg::QMigrate(reply, tag) => {
+                let r = api_migrate(c);
+                send(reply, acr_quic::QReply::QRBool(tag, tail(r)));
+                conn_step(head(r))
+            }
+            acr_quic::QMsg::QKeyUpdate(reply, tag) => {
+                let r = api_key_update(c);
+                send(reply, acr_quic::QReply::QRBool(tag, tail(r)));
+                conn_step(head(r))
+            }
+            acr_quic::QMsg::QKuInfo(reply, tag) => {
+                let ku = qconn_ku(c);
+                send(reply, acr_quic::QReply::QRPair(tag, qtx::qkeyup_tx_phase(ku), qtx::qkeyup_updates(ku)));
+                conn_loop(c)
+            }
+            acr_quic::QMsg::QGsoInfo(reply, tag) => {
+                let g = qconn_gso(c);
+                send(reply, acr_quic::QReply::QRPair(tag, qtx::qgso_bursts(g), qtx::qgso_pkts(g)));
+                conn_loop(c)
+            }
+            acr_quic::QMsg::QInfo(reply, tag) => {
+                send(reply, acr_quic::QReply::QRInfo(tag, stats_of(c)));
+                conn_loop(c)
+            }
+            _ => {
+                conn_loop(c)
             }
         }
     }
