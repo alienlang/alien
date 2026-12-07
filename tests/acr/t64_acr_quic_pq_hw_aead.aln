@@ -797,9 +797,10 @@
                   (q/quic-close c 0 "done")
                   ok)))))))))
 
-;; OpenSSL s_client -quic with -ciphersuites suite and -groups groups against scfg (pref srv-pref); true when the
-;; key-updated echo came back and OpenSSL reports the suite and the peer signature type sigt (the group is enforced
-;; by -groups and, for the hybrid, by a pq-only listener).
+;; OpenSSL s_client -quic with -ciphersuites suite, -groups groups and -sigalgs sigt against scfg (pref srv-pref);
+;; true when the key-updated echo came back and OpenSSL reports the suite and the peer signature type sigt (the group
+;; is enforced by -groups and, for the hybrid, by a pq-only listener). -sigalgs is explicit because a system crypto
+;; policy (for example the CentOS / RHEL DEFAULT policy) may drop ML-DSA from OpenSSL's default signature_algorithms.
 (def- ossl-pq-case ((scfg q/QuicConfig) (srv-pref i64) (suite str) (groups str) (sigt str) (msg str)) -> bool
   (!io !actors !fs-ro !exec)
   (let ((l (q/quic-listen-cipher "127.0.0.1" 0 scfg srv-pref)))
@@ -807,7 +808,7 @@
       (let* ((port (q/quic-listener-port l))
              (_srv (spawn (lambda () (serve-ossl-ku l)) nil))
              (cmd (cat "(printf '" msg "'; sleep 1.5) | timeout 8 openssl s_client -quic -alpn h3 -ciphersuites " suite
-                       " -groups " groups " -connect 127.0.0.1:" (str port) " -ign_eof 2>&1"))
+                       " -groups " groups " -sigalgs " sigt " -connect 127.0.0.1:" (str port) " -ign_eof 2>&1"))
              (res (sys-exec (list "/bin/sh" "-c" cmd) ""))
              (out (car (cdr res)))
              (ok (and (fx>= (string-find out (cat "PRE-KU:KU1-OK:" msg) 0) 0)
