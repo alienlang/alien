@@ -1992,7 +1992,10 @@ pub fn xa_air_opt_selftest() -> Val {
             xa_air_opt_licm_selftest(),
             append(
                 xa_air_opt_kb_selftest(),
-                append(xa_air_opt_loop_selftest(), append(xa_air_opt_lv_selftest(), xa_air_sroa_selftest()))
+                append(
+                    xa_air_opt_loop_selftest(),
+                    append(xa_air_opt_lv_selftest(), append(xa_air_sroa_selftest(), xa_air_ipa_selftest()))
+                )
             )
         )
     );

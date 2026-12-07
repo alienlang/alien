@@ -1461,6 +1461,7 @@ def xrt_compiler_modules():
         "src/xa_air_opt.aln",
         "src/xa_air_opt_airh.aln",
         "src/xa_air_opt_sroa.aln",
+        "src/xa_air_opt_ipa.aln",
         "src/xa_air_opt_airl_a.aln",
         "src/xa_air_opt_licm.aln",
         "src/xa_air_opt_loop.aln",
@@ -2492,6 +2493,7 @@ def xrt_fmt_check_test_files():
         "tests/exp_prox_opt_test.aln",
         "tests/exp_prox_opt_edge_test.aln",
         "tests/compiler/p10_phi_clo_sroa_test.aln",
+        "tests/compiler/p11_ipa_ret_sroa_test.aln",
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/multi_target/p10_mt_apple_android_ml_test.aln",
         "tests/tooling_harness_check.aln",
@@ -2932,6 +2934,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             need_cd,
             "p10pcs",
             xrt_aln_script(repo, "tests/compiler/p10_phi_clo_sroa_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p11-ipa-ret-sroa", "", [
+            repo,
+            need_cd,
+            "p11ipa",
+            xrt_aln_script(repo, "tests/compiler/p11_ipa_ret_sroa_test.aln", None),
             env_s
         ])
     ]
