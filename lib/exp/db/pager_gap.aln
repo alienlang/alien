@@ -1,0 +1,222 @@
+;;; lib/exp/db/pager_gap.aln -- in-page entry layout of exp.db.pager: shifts, re-lays and the frame-local leaf gap
+;;;
+;;; An APG1 page keeps its n sorted (key, value) entries in slots [start, start + n) of its 252, so an insert or delete
+;;; shifts the shorter side. A leaf frame in the buffer pool may additionally carry a gap: header word w5 (the leftmost
+;;; child of an internal page, unused by leaves on disk) holds a + g * 2^16, meaning logical entries [0, a) sit in slots
+;;; [start, start + a) and entries [a, n) in slots [start + a + g, start + n + g). With slack on the left, in the gap
+;;; and on the right, a single-row insert moves the entries between its position and the nearest of three free runs
+;;; instead of two; an insert at either end or next to the gap (a cluster of nearby keys) moves nothing, and a leaf
+;;; with fewer than GAPMIN free slots keeps the plain layout. The gap never leaves the frame: exp.db.pager closes it
+;;; (gap-close) before any page image is written or logged, before a delete, scan, batch, update batch, split or
+;;; sibling shift touches the leaf, and before a layered reader is handed the frame (pager-resident), so every on-disk
+;;; and WAL page image and every other reader sees the plain contiguous APG1 layout. Only the single-put path (lookup,
+;;; overwrite, insert) and pager-get read a gapped leaf.
+
+(module exp.db.pager_gap
+  (export set-count move-block move-up entry-insert entry-remove page-move page-center gap-close gap-insert)
+
+  ;; Read state word i (a borrow of the affine state).
+  (defmacro rd (st i) `(i64-vec-ref ,st ,i))
+
+  ;; Store word v at state index i (an in-place update of the affine state).
+  (defmacro wr (st i v) `(i64-vec-set ,st ,i ,v))
+
+  ;; Word offset of a named APG1 page header field inside a 512-word page (the pager's px subset used here).
+  (defmacro px (name)
+    (let ((e (assoc name '((magic 0) (n 3) (free 4) (left 5)))))
+      (if (null e) (error (cat "px: unknown page field " (str name))) (car (cdr e)))))
+
+  ;; First slot of the page at b.
+  (defmacro pstart (st b) `(fxand (fxshr (rd ,st (fx+ ,b (px free))) 32) 65535))
+
+  ;; Entries per page: (4096 - 64) / 16.
+  (defmacro MAXE () 252)
+
+  ;; Cost standing for an insert option that is not available.
+  (defmacro NOWAY () 1000000)
+
+  ;; Fewest free slots a leaf needs to open a gap: a fuller leaf (the ~93% steady state of random loads, whose few free
+  ;; slots a gap would use up within a handful of inserts) keeps the plain shorter-side layout of entry-insert.
+  (defmacro GAPMIN () 32)
+
+  ;; Store a page's key count n and first slot start: w4 = free-start (first byte past the entries) + free-end * 2^16
+  ;; + start * 2^32.
+  (def set-count ((st !i64-vec) (b i64) (n i64) (start i64)) -> !i64-vec
+    (wr (wr st (fx+ b (px n)) n) (fx+ b (px free))
+        (fx+ (fx+ (fx+ 64 (fx* (fx+ start n) 16)) (fx* 4096 65536)) (fx* start 4294967296))))
+
+  ;; Move nw words from src to dst (any overlap): ascending when dst <= src (a forward memmove), else descending, so
+  ;; no word is overwritten before it is read. Plain counted loops, which -O2 turns into unrolled leaf loops.
+  (def move-block ((st !i64-vec) (dst i64) (src i64) (nw i64)) -> !i64-vec
+    (if (fx> dst src) (down-loop st (fx+ dst (fx- nw 1)) (fx+ src (fx- nw 1)) 0 nw) (up-loop st dst src 0 nw)))
+
+  ;; Ascending copy of words k .. nw-1 from src.. to dst.. (exact when dst <= src or the ranges are disjoint).
+  (def move-up ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec
+    (up-loop st dst src k nw))
+
+  ;; The move-up loop (module-private, so its self tail calls skip the exported entry checks).
+  (def- up-loop ((st !i64-vec) (dst i64) (src i64) (k i64) (nw i64)) -> !i64-vec
+    (if (fx>= k nw) st (up-loop (wr st (fx+ dst k) (rd st (fx+ src k))) dst src (fx+ k 1) nw)))
+
+  ;; Descending copy of words dtop - j <- stop - j for j in [j, nw) (exact when the destination lies above the source).
+  (def- down-loop ((st !i64-vec) (dtop i64) (stop i64) (j i64) (nw i64)) -> !i64-vec
+    (if (fx>= j nw) st (down-loop (wr st (fx- dtop j) (rd st (fx- stop j))) dtop stop (fx+ j 1) nw)))
+
+  ;; Insert (key, v) at entry pos of the page at b (which has room), moving the shorter side; when that side has no
+  ;; free slot the page is re-centered around the new entry (30% fewer word moves on random loads than shifting the
+  ;; longer side).
+  (def entry-insert ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
+    (let* ((n0 (rd st (fx+ b (px n))))
+           (start0 (pstart st b)) (half (fx< pos (fxshr n0 1)))
+           (packed (if half (fx= start0 0) (fx>= (fx+ start0 n0) (MAXE))))
+           (relay (and packed (fx< n0 (fx- (MAXE) 1)))))
+      (if relay (entry-relay st b pos key v) (entry-insert-at st b pos key v))))
+
+  ;; Re-center the n entries of the page at b around a new entry pos holding (key, v) in one pass: the part that moves
+  ;; away from the other goes first, so each entry moves once (instead of a re-center and then a shift).
+  (def- entry-relay ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
+    (let* ((n (rd st (fx+ b (px n))))
+           (s0 (pstart st b)) (ns (fxshr (fx- (MAXE) (fx+ n 1)) 1)) (e0 (fx+ b (fx+ 8 (fx* s0 2))))
+           (e1 (fx+ b (fx+ 8 (fx* ns 2)))) (lw (fx* pos 2)) (rw (fx* (fx- n pos) 2))
+           ((s1 !i64-vec) (if (fx> ns s0)
+                            (move-block (move-block st (fx+ e1 (fx+ lw 2)) (fx+ e0 lw) rw) e1 e0 lw)
+                            (move-block (move-block st e1 e0 lw) (fx+ e1 (fx+ lw 2)) (fx+ e0 lw) rw)))
+           (e (fx+ e1 lw)))
+      (set-count (wr (wr s1 e key) (fx+ e 1) v) b (fx+ n 1) ns)))
+
+  ;; Shift one side of the page at b (which has room) to open entry pos and store (key, v) there.
+  (def- entry-insert-at ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
+    (let* ((n (rd st (fx+ b (px n))))
+           (start (pstart st b)) (eb (fx+ b (fx+ 8 (fx* start 2))))
+           (down (and (fx> start 0) (or (fx< pos (fxshr n 1)) (fx>= (fx+ start n) (MAXE))))))
+      (if down
+        (let* (((s1 !i64-vec) (move-block st (fx- eb 2) eb (fx* pos 2)))
+               (e (fx+ eb (fx* (fx- pos 1) 2))))
+          (set-count (wr (wr s1 e key) (fx+ e 1) v) b (fx+ n 1) (fx- start 1)))
+        (let* ((e (fx+ eb (fx* pos 2)))
+               ((s1 !i64-vec) (move-block st (fx+ e 2) e (fx* (fx- n pos) 2))))
+          (set-count (wr (wr s1 e key) (fx+ e 1) v) b (fx+ n 1) start)))))
+
+  ;; Remove entry pos of the page at b, closing the gap from the shorter side.
+  (def entry-remove ((st !i64-vec) (b i64) (pos i64)) -> !i64-vec
+    (let* ((n (rd st (fx+ b (px n))))
+           (start (pstart st b))
+           (eb (fx+ b (fx+ 8 (fx* start 2)))))
+      (if (fx< pos (fxshr n 1))
+        (set-count (move-block st (fx+ eb 2) eb (fx* pos 2)) b (fx- n 1) (fx+ start 1))
+        (let ((e (fx+ eb (fx* pos 2))))
+          (set-count (move-block st e (fx+ e 2) (fx* (fx- n (fx+ pos 1)) 2)) b (fx- n 1) start)))))
+
+  ;; Re-lay the page at b with its n entries starting at slot ns (0 <= ns <= 252 - n).
+  (def page-move ((st !i64-vec) (b i64) (ns i64)) -> !i64-vec
+    (let ((n (rd st (fx+ b (px n)))) (start (pstart st b)))
+      (if (fx= ns start)
+        st
+        (set-count (move-block st (fx+ b (fx+ 8 (fx* ns 2))) (fx+ b (fx+ 8 (fx* start 2))) (fx* n 2)) b n ns))))
+
+  ;; Re-lay the page at b with its n entries centered (start = (252 - n) / 2), so both sides have room to grow.
+  (def page-center ((st !i64-vec) (b i64)) -> !i64-vec
+    (let ((ns (fxshr (fx- (MAXE) (rd st (fx+ b (px n)))) 1)))
+      (page-move st b ns)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Frame-local leaf gap
+  ;; ---------------------------------------------------------------------------
+
+  ;; Remove the gap of the page at b (a no-op for a page without one and for internal pages, whose w5 is a child id):
+  ;; the shorter run moves across the gap, leaving the plain contiguous layout; a bare insert cursor is just cleared.
+  (def gap-close ((st !i64-vec) (b i64)) -> !i64-vec
+    (let ((gw (rd st (fx+ b (px left)))))
+      (cond
+        ((or (fx= gw 0) (not (fx= (fxshr (rd st b) 32) 2))) st)
+        ((fx< gw 65536) (wr st (fx+ b (px left)) 0))
+        (t
+        (let* ((a (fxand gw 65535))
+               (g (fxshr gw 16)) (n (rd st (fx+ b (px n)))) (s (pstart st b)) (eb (fx+ b (fx+ 8 (fx* s 2))))
+               ((s1 !i64-vec) (wr st (fx+ b (px left)) 0)))
+          (if (fx<= a (fx- n a))
+            (set-count (move-block s1 (fx+ eb (fx* g 2)) eb (fx* a 2)) b n (fx+ s g))
+            (move-block s1 (fx+ eb (fx* a 2)) (fx+ eb (fx* (fx+ a g) 2)) (fx* (fx- n a) 2))))))))
+
+  ;; Store (key, v) at word e of the page at b, now holding n entries from slot start with gap a, g (g 0: none).
+  (def- gap-store ((st !i64-vec) (b i64) (e i64) (key i64) (v i64) (n i64) (start i64) (a i64) (g i64)) -> !i64-vec
+    (wr (set-count (wr (wr st e key) (fx+ e 1) v) b n start) (fx+ b (px left)) (if (fx> g 0) (fx+ a (fx* g 65536)) 0)))
+
+  ;; Insert (key, v) at logical entry pos of the leaf at b (which has room), moving the entries between pos and the
+  ;; cheapest free run: the left end (pos inside the left run), the right end (pos inside the right run) or the gap.
+  ;; When even that would move more than 3/8 of the page (a quarter without a gap), gap-relay re-lays the page first.
+  ;; A leaf without a gap takes entry-insert and records an insert cursor (w5 = next position + 1 < 2^16, so g = 0);
+  ;; only a second insert next to the cursor (a cluster, in either direction) in a leaf with GAPMIN free slots goes
+  ;; through the gap logic, so scattered inserts keep the plain layout.
+  (def gap-insert ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
+    (let ((gw (rd st (fx+ b (px left)))))
+      (cond
+        ((fx>= gw 65536) (gap-put st b pos key v t))
+        ((and (or (fx= gw (fx+ pos 1)) (fx= gw (fx+ pos 2))) (fx>= (fx- (MAXE) (rd st (fx+ b (px n)))) (GAPMIN)))
+         (gap-put st b pos key v t))
+        (t (wr (entry-insert st b pos key v) (fx+ b (px left)) (fx+ pos 2))))))
+
+  ;; gap-insert; relay nil (right after a re-lay) never re-lays again, so the insert always terminates.
+  (def- gap-put ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64) (relay bool)) -> !i64-vec
+    (let* ((gw (rd st (fx+ b (px left))))
+           (a (fxand gw 65535))
+           (g (fxshr gw 16))
+           (n (rd st (fx+ b (px n))))
+           (s (pstart st b))
+           (right (fx- (fx- (MAXE) s) (fx+ n g)))
+           (cl (if (and (fx> s 0) (or (fx= g 0) (fx<= pos a))) pos (NOWAY)))
+           (cr (if (and (fx> right 0) (or (fx= g 0) (fx>= pos a))) (fx- n pos) (NOWAY)))
+           (cg (cond ((fx= g 0) (NOWAY)) ((fx<= pos a) (fx- a pos)) (t (fx- pos a))))
+           (best
+             (cond
+               ((fx< cl cr) (if (fx< cl cg) cl cg))
+               ((fx< cr cg) cr)
+               (t cg)))
+           (lim (if (fx> g 0) (fxshr (fx* n 3) 3) (fxshr n 2))))
+      (cond
+        ((and relay (or (fx>= best (NOWAY)) (fx> best lim))) (gap-relay st b pos key v))
+        ((fx>= best (NOWAY)) (entry-insert (gap-close st b) b pos key v))
+        ((fx= best cg) (gap-into st b pos key v n s a g))
+        ((fx= best cl) (gap-left st b pos key v n s a g))
+        (t (gap-right st b pos key v n s a g)))))
+
+  ;; Insert through the gap: entries [pos, a) move one slot right (pos <= a) or entries [a, pos) one slot left.
+  (def- gap-into ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64) (n i64) (s i64) (a i64) (g i64)) -> !i64-vec
+    (let ((eb (fx+ b (fx+ 8 (fx* s 2)))))
+      (if (fx<= pos a)
+        (let ((e (fx+ eb (fx* pos 2))))
+          (gap-store (move-block st (fx+ e 2) e (fx* (fx- a pos) 2)) b e key v (fx+ n 1) s (fx+ a 1) (fx- g 1)))
+        (let ((src (fx+ eb (fx* (fx+ a g) 2))))
+          (gap-store (move-block st (fx- src 2) src (fx* (fx- pos a) 2)) b (fx+ eb (fx* (fx+ pos (fx- g 1)) 2)) key v
+                     (fx+ n 1) s a (fx- g 1))))))
+
+  ;; Insert by moving entries [0, pos) (all in the left run) one slot left into the free start.
+  (def- gap-left ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64) (n i64) (s i64) (a i64) (g i64)) -> !i64-vec
+    (let ((eb (fx+ b (fx+ 8 (fx* s 2)))))
+      (gap-store (move-block st (fx- eb 2) eb (fx* pos 2)) b (fx+ eb (fx* (fx- pos 1) 2)) key v (fx+ n 1) (fx- s 1)
+                 (fx+ a 1) g)))
+
+  ;; Insert by moving entries [pos, n) (all in the right run) one slot right into the free end.
+  (def- gap-right ((st !i64-vec) (b i64) (pos i64) (key i64) (v i64) (n i64) (s i64) (a i64) (g i64)) -> !i64-vec
+    (let ((e (fx+ b (fx+ 8 (fx* (fx+ s (if (fx> g 0) (fx+ pos g) pos)) 2)))))
+      (gap-store (move-block st (fx+ e 2) e (fx* (fx- n pos) 2)) b e key v (fx+ n 1) s a g)))
+
+  ;; Re-lay the leaf at b (gap closed first) for an insert at pos, then insert: an append (pos n) gets all free slots
+  ;; on the right, a prepend (pos 0) all on the left, any other position a quarter on each end and half in a gap at pos
+  ;; (a cursor: the next inserts of a cluster land in it). With fewer than GAPMIN free slots this is entry-insert.
+  (def- gap-relay ((st0 !i64-vec) (b i64) (pos i64) (key i64) (v i64)) -> !i64-vec
+    (let* (((st !i64-vec) (gap-close st0 b))
+           (n (rd st (fx+ b (px n)))) (s (pstart st b)) (free (fx- (MAXE) n))
+           (l (cond ((fx= pos n) 0) ((fx= pos 0) free) (t (fxshr free 2))))
+           (g (if (or (fx= pos n) (fx= pos 0)) 0 (fxshr free 1))) (m pos)
+           (e0 (fx+ b (fx+ 8 (fx* s 2)))) (e1 (fx+ b (fx+ 8 (fx* l 2))))
+           (rd0 (fx+ e1 (fx* (fx+ m g) 2))) (rs0 (fx+ e0 (fx* m 2))) (rw (fx* (fx- n m) 2)))
+      (cond
+        ((fx< free (GAPMIN)) (entry-insert st b pos key v))
+        ((fx>= l s)
+         (gap-put (gap-mark (move-block (move-block st rd0 rs0 rw) e1 e0 (fx* m 2)) b n l m g) b pos key v nil))
+        (t (gap-put (gap-mark (move-block (move-block st e1 e0 (fx* m 2)) rd0 rs0 rw) b n l m g) b pos key v nil)))))
+
+  ;; Record n entries from slot start with gap a, g (g 0: none) in the header of the page at b.
+  (def- gap-mark ((st !i64-vec) (b i64) (n i64) (start i64) (a i64) (g i64)) -> !i64-vec
+    (wr (set-count st b n start) (fx+ b (px left)) (if (fx> g 0) (fx+ a (fx* g 65536)) 0))))
