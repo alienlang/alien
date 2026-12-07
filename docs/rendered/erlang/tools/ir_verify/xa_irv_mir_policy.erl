@@ -1310,6 +1310,7 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
         end;
         115 -> case ((Nm =:= "rt_b_sys_argv") orelse
             (Nm =:= "rt_b_sys_time_ns") orelse
+            (Nm =:= "rt_b_sys_wall_seconds") orelse
             (Nm =:= "rt_b_sys_getcwd") orelse
             (Nm =:= "rt_b_self")) of
             true -> 0;
@@ -1686,7 +1687,8 @@ xav_amir_rt_arity_acr(Nm) ->
                             (Nm =:= "rt_acr_poll") orelse
                             (Nm =:= "rt_acr_recv") orelse
                             (Nm =:= "rt_acr_self") orelse
-                            (Nm =:= "rt_acr_sys_time_ns")) of
+                            (Nm =:= "rt_acr_sys_time_ns") orelse
+                            (Nm =:= "rt_acr_sys_wall_seconds")) of
                             true -> 0;
                             false -> case ((Nm =:= "rt_acr_demonitor") orelse
                                 (Nm =:= "rt_acr_force") orelse

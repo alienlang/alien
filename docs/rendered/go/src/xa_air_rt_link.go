@@ -563,6 +563,7 @@ func xaAirRtBcloTable() any {
 			[]any{"sys_rename", 2},
 			[]any{"sys_unlink", 1},
 			[]any{"sys_time_ns", 0},
+			[]any{"sys_wall_seconds", 0},
 			[]any{"sys_readdir", 1},
 			[]any{"sys_exec", 2},
 			[]any{"proc_spawn", 1},

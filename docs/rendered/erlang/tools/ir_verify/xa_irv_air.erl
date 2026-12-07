@@ -2005,6 +2005,7 @@ xav_air_builtin_clo_names() ->
         "sys-stat",
         "sys-time-ns",
         "sys-unlink",
+        "sys-wall-seconds",
         "u8-vec-copy-str",
         "u8-vec-find",
         "u8-vec-from-list",

@@ -1170,6 +1170,7 @@ func xarCppPreludeRuntime(used map[any]any) string {
 		"al_print_err"("inline AlVal al_print_err(const AlVal&) { return nullptr; }\n"),
 		"al_sys_exec"("inline std::vector<AlVal> al_sys_exec(const AlVal&, const std::string&) { return {}; }\n"),
 		"al_sys_time_ns"("inline int64_t al_sys_time_ns() { return 0; }\n"),
+		"al_sys_wall_seconds"("inline int64_t al_sys_wall_seconds() { return 0; }\n"),
 		"al_sys_stat"("inline AlVal al_sys_stat(const std::string&) { return nullptr; }\n"),
 		"al_sys_argv"("inline std::vector<std::string> al_sys_argv() { return {}; }\n"),
 		"al_sys_env"("inline AlVal al_sys_env(const std::string&) { return nullptr; }\n"),

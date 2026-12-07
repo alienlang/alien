@@ -3382,6 +3382,94 @@ xa_acr_rt_sched_vdso_clock() ->
                 ['if', ['==', [sar, [shl, now, 3], 3], now], [ret, ['fix-word', [shl, now, 3]]]],
                 [ret, ['call-rt', "rt_u64_to_val", now]]
             ]
+        ],
+        [
+            routine,
+            "rt_acr_wall_sec",
+            nil,
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    apple,
+                    [
+                        'let',
+                        [[ts_i, i64, ['ptr->i64', [alloca, 16]]]],
+                        [store, i64, ['i64->ptr', ts_i], 0, 0],
+                        [store, i64, ['i64->ptr', ts_i], 8, 0],
+                        ['if', ['<', [sys, clock_gettime, 0, ts_i], 0], [ret, -1]],
+                        [ret, [load, i64, ['i64->ptr', ts_i], 0]]
+                    ]
+                ],
+                [
+                    android,
+                    [
+                        'let',
+                        [[ts_i, i64, ['ptr->i64', [alloca, 16]]]],
+                        [store, i64, ['i64->ptr', ts_i], 0, 0],
+                        [store, i64, ['i64->ptr', ts_i], 8, 0],
+                        ['if', ['<', [sys, clock_gettime, 0, ts_i], 0], [ret, -1]],
+                        [ret, [load, i64, ['i64->ptr', ts_i], 0]]
+                    ]
+                ],
+                [
+                    portable,
+                    [
+                        'let',
+                        [
+                            [fn, i64, ['load-acq', i64, ['i64->ptr', ['sym-addr', "acr_vdso_clock_fn"]], 0]],
+                            [ts_i, i64, ['ptr->i64', [alloca, 16]]]
+                        ],
+                        [store, i64, ['i64->ptr', ts_i], 0, 0],
+                        [store, i64, ['i64->ptr', ts_i], 8, 0],
+                        [
+                            'if',
+                            ['!=', fn, 0],
+                            [
+                                'let',
+                                [
+                                    [
+                                        rc,
+                                        i64,
+                                        [
+                                            'val->i64',
+                                            [
+                                                'call-clo',
+                                                ['i64->val', ['or', ['sym-addr', "acr_vdso_clock_clo"], 4]],
+                                                ['i64->val', 0],
+                                                ['i64->val', ts_i]
+                                            ]
+                                        ]
+                                    ]
+                                ],
+                                ['if', ['==', ['and', rc, 4294967295], 0], [ret, [load, i64, ['i64->ptr', ts_i], 0]]]
+                            ]
+                        ],
+                        ['if', ['<', [sys, clock_gettime, 0, ts_i], 0], [ret, -1]],
+                        [ret, [load, i64, ['i64->ptr', ts_i], 0]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_sys_wall_seconds",
+            nil,
+            '->',
+            [val],
+            ['call-void', "rt_w1s_chk_cap", 1],
+            [
+                'let',
+                [[sec, i64, [call, "rt_acr_wall_sec"]]],
+                [
+                    'if',
+                    ['and', ['>=', sec, 0], ['==', [sar, [shl, sec, 3], 3], sec]],
+                    [ret, ['fix-word', [shl, sec, 3]]]
+                ],
+                [ret, ['fix-word', -8]]
+            ]
         ]
     ].
 

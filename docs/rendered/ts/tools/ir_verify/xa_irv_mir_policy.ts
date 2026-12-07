@@ -1595,6 +1595,7 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
     {
       if ((al_equal(nm, "rt_b_sys_argv") ||
         al_equal(nm, "rt_b_sys_time_ns") ||
+        al_equal(nm, "rt_b_sys_wall_seconds") ||
         al_equal(nm, "rt_b_sys_getcwd") ||
         al_equal(nm, "rt_b_self"))) {
         return 0n;
@@ -2019,7 +2020,8 @@ function xavAmirRtArityAcr(nm: string): bigint {
     al_equal(nm, "rt_acr_poll") ||
     al_equal(nm, "rt_acr_recv") ||
     al_equal(nm, "rt_acr_self") ||
-    al_equal(nm, "rt_acr_sys_time_ns"))) {
+    al_equal(nm, "rt_acr_sys_time_ns") ||
+    al_equal(nm, "rt_acr_sys_wall_seconds"))) {
     return 0n;
   } else if ((al_equal(nm, "rt_acr_demonitor") ||
     al_equal(nm, "rt_acr_force") ||

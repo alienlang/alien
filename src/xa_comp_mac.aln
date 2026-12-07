@@ -936,6 +936,8 @@
     ((equal name "sys-unlink") (list 1 "rt_b_sys_unlink" "rt_clo_sys_unlink"))
     ((equal name "sys-time-ns")
      (list 0 "rt_b_sys_time_ns" "rt_clo_sys_time_ns"))
+    ((equal name "sys-wall-seconds")
+     (list 0 "rt_b_sys_wall_seconds" "rt_clo_sys_wall_seconds"))
     ((equal name "sys-readdir")
      (list 1 "rt_b_sys_readdir" "rt_clo_sys_readdir"))
     ((equal name "sys-exec") (list 2 "rt_b_sys_exec" "rt_clo_sys_exec"))
@@ -2379,7 +2381,7 @@
 (def xa-typ-builtin-ret-fix (hname argc)
   (cond
     ((equal argc 0)
-     (if (equal hname "ffi-null-ptr") 1 0))
+     (if (or (equal hname "ffi-null-ptr") (equal hname "sys-wall-seconds")) 1 0))
     ((equal argc 1)
      (if (xa-str-in hname "fx-" "string-length" "char-code" "length" "vec-len" "len"
            "map-len" "pvec-len" "slice-len" "f64-vec-len" "i64-vec-len" "f32-vec-len"

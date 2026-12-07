@@ -6051,6 +6051,8 @@ func xaAcrRtExpectedSigsW9b() any {
 		[]any{"rt_acr_vdso_init", nil, nil},
 		[]any{"rt_acr_now_ns", nil, []any{"i64"}},
 		[]any{"rt_acr_sys_time_ns", nil, []any{"val"}},
+		[]any{"rt_acr_wall_sec", nil, []any{"i64"}},
+		[]any{"rt_acr_sys_wall_seconds", nil, []any{"val"}},
 	}
 }
 

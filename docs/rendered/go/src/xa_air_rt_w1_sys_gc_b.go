@@ -9258,6 +9258,49 @@ func xaAirRtW1sGcArenaRoutinesBPart16() any {
 				},
 			},
 		},
+		[]any{
+			alSym("routine"),
+			"rt_b_sys_wall_seconds",
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("call-void"), "rt_w1s_chk_cap", 1},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("ts"), alSym("ptr"), []any{alSym("alloca"), 16}}},
+				[]any{alSym("store"), alSym("i64"), alSym("ts"), 0, 0},
+				[]any{alSym("store"), alSym("i64"), alSym("ts"), 8, 0},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("rc"),
+							alSym("i64"),
+							[]any{alSym("sys"), alSym("clock_gettime"), 0, []any{alSym("ptr->i64"), alSym("ts")}},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{alSym("<"), alSym("rc"), 0},
+						[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+					},
+					[]any{
+						alSym("let"),
+						[]any{[]any{alSym("sec"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ts"), 0}}},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym(">="), alSym("sec"), 0},
+								[]any{alSym("=="), []any{alSym("sar"), []any{alSym("shl"), alSym("sec"), 3}, 3}, alSym("sec")},
+							},
+							[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("sec"), 3}}},
+						},
+						[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+					},
+				},
+			},
+		},
 	}
 }
 

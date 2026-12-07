@@ -1778,7 +1778,7 @@ func tlsRespKeepAliveP(m hc.Httpclientresp, restBuf string, method string) bool 
 
 // Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
 // local
-// !caps: !fs-ro
+// !caps: !io
 func freshTicketOrEmpty(ticket string) string {
 	if (alLen(ticket) <= 36) {
 		return ""
@@ -1811,7 +1811,7 @@ func mergeSymMap(dst map[AlSym]string, src map[AlSym]string, ks []AlSym) map[AlS
 
 // Merge caller TLS options with optional validated PSK ticket and ALPN override.
 // local
-// !caps: !fs-ro
+// !caps: !io
 func buildTlsOpts(base map[AlSym]string, override *map[AlSym]string, ticket string, alpn string) map[AlSym]string {
 	m0 := func() any { if (override == nil) { return base }; return mergeSymMap(base, override, mapKeys(override)) }()
 	m1 := func() any { if (alLen(alpn) > 0) { return alPut(m0, alSym("alpn"), alpn) }; return m0 }()

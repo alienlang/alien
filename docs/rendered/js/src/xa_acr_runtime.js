@@ -4361,7 +4361,9 @@ function xaAcrRtExpectedSigsW9b() {
     ["rt_acr_vdso_lookup", ["i64", "i64"], ["i64"]],
     ["rt_acr_vdso_init", null, null],
     ["rt_acr_now_ns", null, ["i64"]],
-    ["rt_acr_sys_time_ns", null, ["val"]]
+    ["rt_acr_sys_time_ns", null, ["val"]],
+    ["rt_acr_wall_sec", null, ["i64"]],
+    ["rt_acr_sys_wall_seconds", null, ["val"]]
   ];
 }
 

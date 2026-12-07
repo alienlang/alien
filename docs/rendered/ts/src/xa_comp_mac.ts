@@ -1562,6 +1562,8 @@ export function xaBuiltinInfoSy(name: unknown): unknown {
     return [1n, "rt_b_sys_unlink", "rt_clo_sys_unlink"];
   } else if (al_equal(name, "sys-time-ns")) {
     return [0n, "rt_b_sys_time_ns", "rt_clo_sys_time_ns"];
+  } else if (al_equal(name, "sys-wall-seconds")) {
+    return [0n, "rt_b_sys_wall_seconds", "rt_clo_sys_wall_seconds"];
   } else if (al_equal(name, "sys-readdir")) {
     return [1n, "rt_b_sys_readdir", "rt_clo_sys_readdir"];
   } else if (al_equal(name, "sys-exec")) {
@@ -3811,7 +3813,7 @@ export function xaTypStructAllI64P(st: unknown, mod: unknown): unknown {
 /** Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity. */
 export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
   if (al_equal(argc, 0n)) {
-    if (al_equal(hname, "ffi-null-ptr")) {
+    if ((al_equal(hname, "ffi-null-ptr") || al_equal(hname, "sys-wall-seconds"))) {
       return 1n;
     } else {
       return 0n;

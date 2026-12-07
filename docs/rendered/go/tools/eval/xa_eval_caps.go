@@ -748,6 +748,7 @@ func xaeBiCapName(nm string) any {
 		alEqual(nm, "cli-args") ||
 		alEqual(nm, "sys-argv") ||
 		alEqual(nm, "sys-time-ns") ||
+		alEqual(nm, "sys-wall-seconds") ||
 		alEqual(nm, "write-stdout")) {
 		return "io"
 	} else if (alEqual(nm, "read-file") ||

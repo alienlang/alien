@@ -326,7 +326,7 @@
   (cond
     ((fx< (len nm) 4) nil)
     ((or (equal nm "print") (equal nm "print-err") (equal nm "read-line") (equal nm "cli-args") (equal nm "sys-argv")
-         (equal nm "sys-time-ns") (equal nm "write-stdout"))
+         (equal nm "sys-time-ns") (equal nm "sys-wall-seconds") (equal nm "write-stdout"))
      "io")
     ((or (equal nm "read-file") (equal nm "mmap-file") (equal nm "sys-stat") (equal nm "sys-readdir")
          (equal nm "sys-lstat") (equal nm "sys-readlink") (equal nm "sys-getcwd") (equal nm "sys-random-bytes"))

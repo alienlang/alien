@@ -1444,6 +1444,7 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 	case 115:
 		if (alEqual(nm, "rt_b_sys_argv") ||
 			alEqual(nm, "rt_b_sys_time_ns") ||
+			alEqual(nm, "rt_b_sys_wall_seconds") ||
 			alEqual(nm, "rt_b_sys_getcwd") ||
 			alEqual(nm, "rt_b_self")) {
 			return 0
@@ -1822,7 +1823,8 @@ func xavAmirRtArityAcr(nm string) int64 {
 		alEqual(nm, "rt_acr_poll") ||
 		alEqual(nm, "rt_acr_recv") ||
 		alEqual(nm, "rt_acr_self") ||
-		alEqual(nm, "rt_acr_sys_time_ns")) {
+		alEqual(nm, "rt_acr_sys_time_ns") ||
+		alEqual(nm, "rt_acr_sys_wall_seconds")) {
 		return 0
 	} else if (alEqual(nm, "rt_acr_demonitor") ||
 		alEqual(nm, "rt_acr_force") ||

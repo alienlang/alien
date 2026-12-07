@@ -1685,6 +1685,8 @@ func xaBuiltinInfoSy(name any) any {
 		return []any{1, "rt_b_sys_unlink", "rt_clo_sys_unlink"}
 	} else if alEqual(name, "sys-time-ns") {
 		return []any{0, "rt_b_sys_time_ns", "rt_clo_sys_time_ns"}
+	} else if alEqual(name, "sys-wall-seconds") {
+		return []any{0, "rt_b_sys_wall_seconds", "rt_clo_sys_wall_seconds"}
 	} else if alEqual(name, "sys-readdir") {
 		return []any{1, "rt_b_sys_readdir", "rt_clo_sys_readdir"}
 	} else if alEqual(name, "sys-exec") {
@@ -4072,7 +4074,7 @@ func xaTypStructAllI64P(st any, mod any) any {
 // Builtin gradual-type return table partition for tagged-fixnum (`1`) returning primitives by arity.
 func xaTypBuiltinRetFix(hname any, argc any) any {
 	if alEqual(argc, 0) {
-		if alEqual(hname, "ffi-null-ptr") {
+		if (alEqual(hname, "ffi-null-ptr") || alEqual(hname, "sys-wall-seconds")) {
 			return 1
 		} else {
 			return 0

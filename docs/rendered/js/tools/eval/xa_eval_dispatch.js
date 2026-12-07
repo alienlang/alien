@@ -1208,6 +1208,10 @@ function xaeDispatchBuiltinGo(bname, argVals, genv) {
     {
       return [xaeBSysTimeNs(argVals, genv), genv];
     }
+    case sym("sys-wall-seconds"):
+    {
+      return [xaeBSysWallSeconds(argVals, genv), genv];
+    }
     case sym("xa-jit-call"):
     {
       return [xaeBXaJitCall(argVals, genv), genv];
@@ -1490,6 +1494,7 @@ function xaeMakeEnvEx(isChild) {
     sym("sys-rename"),
     sym("sys-unlink"),
     sym("sys-time-ns"),
+    sym("sys-wall-seconds"),
     sym("sys-readdir"),
     sym("sys-exec"),
     sym("proc-spawn"),
@@ -1738,6 +1743,7 @@ function xaeMakePureEnv() {
     sym("sys-rename"),
     sym("sys-unlink"),
     sym("sys-time-ns"),
+    sym("sys-wall-seconds"),
     sym("sys-readdir"),
     sym("sys-exec"),
     sym("proc-spawn"),

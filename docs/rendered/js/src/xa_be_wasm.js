@@ -857,6 +857,33 @@ function xaBeWasmRtOverrideRoutines() {
     ],
     [
       sym("routine"),
+      "rt_b_sys_wall_seconds",
+      null,
+      sym("->"),
+      [sym("val")],
+      [sym("call-void"), "rt_w1s_chk_cap", 1n],
+      [
+        sym("let"),
+        [[sym("ns"), sym("i64"), [sym("call"), "rt_wasm_clock_ns", 0n]]],
+        [sym("if"), [sym("<"), sym("ns"), 0n], [sym("ret"), [sym("fix-word"), -8n]]],
+        [
+          sym("let"),
+          [[sym("sec"), sym("i64"), [sym("sdiv"), sym("ns"), 1000000000n]]],
+          [
+            sym("if"),
+            [
+              sym("and"),
+              [sym(">="), sym("sec"), 0n],
+              [sym("=="), [sym("sar"), [sym("shl"), sym("sec"), 3n], 3n], sym("sec")]
+            ],
+            [sym("ret"), [sym("fix-word"), [sym("shl"), sym("sec"), 3n]]]
+          ],
+          [sym("ret"), [sym("fix-word"), -8n]]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_print_backtrace",
       null,
       sym("->"),

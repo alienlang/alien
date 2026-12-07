@@ -1660,6 +1660,7 @@
 (xae-def-b-cap xae-b-sys-rename "sys-rename" !fs sys-rename str str)
 (xae-def-b-cap xae-b-sys-unlink "sys-unlink" !fs sys-unlink str)
 (xae-def-b-cap xae-b-sys-time-ns "sys-time-ns" !io sys-time-ns)
+(xae-def-b-cap xae-b-sys-wall-seconds "sys-wall-seconds" !io sys-wall-seconds)
 (xae-def-b-cap xae-b-sys-readdir "sys-readdir" !fs-ro sys-readdir str)
 
 ;; Builtin handler for sys-exec delegating stdin and argv validation to the host runtime so every error message

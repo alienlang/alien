@@ -2480,11 +2480,12 @@ pub fn xat_run_phase5(cfg: Val, td: Val) -> Val {
     )
 }
 
-/// Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-exec`, `bytes-u32/u64-at`).
+/// Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-wall-seconds`, `sys-exec`, `bytes-u32/u64-at`).
 // !caps: (!io !fs !exec)
 pub fn xat_verify_os_builtins(td: Val) -> Val {
     let av = sys_argv();
     let t1 = sys_time_ns();
+    let w1 = sys_wall_seconds();
     let sub = xat_path_join(td, "os_sub");
     let f1 = xat_path_join(sub, "f1.txt");
     let f2 = xat_path_join(sub, "f2.txt");
@@ -2517,6 +2518,7 @@ pub fn xat_verify_os_builtins(td: Val) -> Val {
                 "Phase6 sys-unlink post-stat failed"
             } else {
                 let t2 = sys_time_ns();
+                let w2 = sys_wall_seconds();
                 let ex_ok = sys_exec(vec!["cat"], "pipe-ok-42");
                 let ex_fl = sys_exec(vec!["false"], "");
                 let raw = bytes_concat(vec![bytes_u32(305419896), bytes_u64(1147797409030816545), bytes_u64(18446744073709551615i128)]);
@@ -2525,6 +2527,8 @@ pub fn xat_verify_os_builtins(td: Val) -> Val {
                 let u64b = bytes_u64_at(raw, 12);
                 if (!(numberp(t1) && (t1 > 0) && (t2 >= t1))) {
                     "Phase6 sys-time-ns non-monotonic"
+                } else if (!(numberp(w1) && (w1 > 1700000000) && (w2 >= w1) && ((w2 - w1) <= 60))) {
+                    "Phase6 sys-wall-seconds invalid"
                 } else if (!((head(ex_ok) == 0) && (head(tail(ex_ok)) == "pipe-ok-42") && (nth(2, ex_ok) == ""))) {
                     "Phase6 sys-exec cat mismatch"
                 } else if (!(head(ex_fl) == 1)) {
@@ -2867,7 +2871,7 @@ pub fn xat_verify_cli_bin(cli_bin: Val, comp: Val, td: Val) -> Val {
         let src = xat_put_file(
             td,
             "cli_demo.aln",
-            "(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n"
+            concat("(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n", "(def wall-clo () -> i64 (!io !dyn) (let* ((f sys-wall-seconds) (w (funcall f))) (if (fx> w 1700000000) 1 0)))\n")
         );
         let (ok1, out1, err1) = xat_exec_check(
     vec![cli_bin, "--native-compiler", comp, "--file", src, "--run", "sq-sum", "--args", "(100 0)"],
@@ -2877,7 +2881,16 @@ pub fn xat_verify_cli_bin(cli_bin: Val, comp: Val, td: Val) -> Val {
         if (ok1.is_none() || (!(xat_last_nonempty_line(out1) == "338350"))) {
             (concat("Phase6 cli ELF mismatch: ", out1), "cli:FAIL")
         } else {
-            (None, "cli:PASS")
+            let (ok2, out2, err2) = xat_exec_check(
+    vec![cli_bin, "--native-compiler", comp, "--file", src, "--run", "wall-clo"],
+    "",
+    "Phase6 cli wall-clo ELF"
+);
+            if (ok2.is_none() || (!(xat_last_nonempty_line(out2) == "1"))) {
+                (concat("Phase6 cli wall-clo mismatch: ", out2), "cli:FAIL")
+            } else {
+                (None, "cli:PASS")
+            }
         }
     }
 }
