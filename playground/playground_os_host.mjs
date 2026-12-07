@@ -1,6 +1,6 @@
 // examples/alienpic/playground/web/playground_os_host.mjs
 // Browser Kernel Broker & Multi-Domain Host for AlienOS x AlienPic Playground.
-// Drives the live stateful AlienOS Wasm microkernel (lib/exp/os_service.aln + lib/exp/os_ref*.aln)
+// Drives the live stateful AlienOS Wasm microkernel (lib/os_service.aln + lib/os_ref*.aln)
 // strictly through the normative Section 10.2 ABI: os_k_boot / os_k_exec / os_k_read.
 
 const TE = new TextEncoder();

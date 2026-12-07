@@ -1,5 +1,5 @@
 ;;; backend.aln -- Live-Editable AlienWeb + AlienDB Configuration & Custom Routes
-;;; Runs inside alienpic_backend.wasm (real exp.web.router + exp.web.html + exp.db.store + exp.db.wal).
+;;; Runs inside alienpic_backend.wasm (real web.router + web.html + db.store + db.wal).
 ;;; Edit any (config ...), (def ...), (route ...), or (html-route ...) and press Ctrl/Cmd+Enter!
 
 ;; 1. Live AlienWeb + AlienDB behavior settings (take effect immediately on next request)
@@ -17,7 +17,7 @@
 (def avg-likes (total count)
   (if (> count 0) (/ total count) 0))
 
-;; 3. Custom AlienWeb JSON route (compiled into real exp.web.router radix trie)
+;; 3. Custom AlienWeb JSON route (compiled into real web.router radix trie)
 (route "GET" "/api/stats"
   (let* ((n (db-count "posts"))
          (likes (db-total-likes)))
@@ -31,7 +31,7 @@
       "europa_posts" (db-world-count "Europa")
       "titan_posts" (db-world-count "Titan"))))
 
-;; 4. Parameterized custom route using exp.web.router :world capture
+;; 4. Parameterized custom route using web.router :world capture
 (route "GET" "/api/worlds/:world"
   (let ((w (param "world")))
     (json-obj
@@ -39,7 +39,7 @@
       "posts" (db-world-count w)
       "db_tx" (db-tx))))
 
-;; 5. Custom XSS-safe SafeHtml SSR route (rendered by exp.web.html)
+;; 5. Custom XSS-safe SafeHtml SSR route (rendered by web.html)
 (html-route "/hello/:name"
   (h-el "article"
     (h-el "h1" (cat "Welcome, " (param "name") "!"))

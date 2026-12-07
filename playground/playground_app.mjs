@@ -142,7 +142,7 @@ function makeSafeBoundary(world, caption, photoBytes) {
   return `----AlienPic_${Date.now()}_${Math.random().toString(36).slice(2)}`;
 }
 
-/** Construct exact binary RFC 7578 multipart/form-data bytes for exp.web.upload/multipart-parse. */
+/** Construct exact binary RFC 7578 multipart/form-data bytes for web.upload/multipart-parse. */
 export function buildMultipartBody({ world, caption, photoBytes = null }) {
   const boundary = makeSafeBoundary(world, caption, photoBytes);
   const te = new TextEncoder();
@@ -409,7 +409,7 @@ export function createLiveAlienPicHost({
       row.append(genBtn, submitBtn);
       const msg = mkEl(doc, "div", "ap-up-msg", engine.isFramedReadOnly?.()
         ? "Framed read-only preview: uploads and local files are disabled."
-        : "Uses real exp.web.upload RFC 7578 multipart parser in Wasm.");
+        : "Uses real web.upload RFC 7578 multipart parser in Wasm.");
       root.append(preview, worldLbl, capLbl, fileLbl, row, msg);
 
       uploadComposerApi = {
@@ -983,7 +983,7 @@ export async function bootPlayground() {
   async function refreshSsr(pid = lastSsrPostId) {
     lastSsrPostId = pid;
     const r = await engine.request({ method: "GET", path: `/p/${pid}` });
-    ssrMeta.textContent = `GET /p/${pid} -> HTTP ${r.status} (${r.ms.toFixed(1)} ms) via exp.web.html SafeHtml`;
+    ssrMeta.textContent = `GET /p/${pid} -> HTTP ${r.status} (${r.ms.toFixed(1)} ms) via web.html SafeHtml`;
     ssrRaw.textContent = r.body;
     ssrFrame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><title>AlienWeb SafeHtml SSR</title></head><body>${r.body}</body></html>`;
   }
@@ -1100,7 +1100,7 @@ export async function bootPlayground() {
         }
         await applyUiSource(source);
       } else if (tab === "backend") {
-        setStatus("busy", "Validating backend.aln via exp.web.router...");
+        setStatus("busy", "Validating backend.aln via web.router...");
         if (!framed) {
           const w = osHost.vfsWrite("workbench", "/apps/alienpic/backend.aln", source);
           if (!w.ok) {
