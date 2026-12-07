@@ -52,7 +52,7 @@
   ;; One compaction pass at distance d = 2^b over slots j..n: slot j takes slot j + d when that candidate moves,
   ;; and is cleared when its own candidate moved out; slot j + d is read before it is written.
   (def- compact-pass ((w !i64-vec) (j i64) (n i64) (d i64) (vb i64) (b i64)) -> !i64-vec
-    (if (fx= j n)
+    (if (fx>= j n)
       w
       (let* ((own (i64-vec-ref w j))
              (src (if (fx< (fx+ j d) n) (i64-vec-ref w (fx+ j d)) 0))
@@ -62,7 +62,7 @@
 
   ;; Run the compaction passes for shift bits b..bits-1 over the n packed candidates.
   (def- compact ((w !i64-vec) (n i64) (vb i64) (b i64) (bits i64)) -> !i64-vec
-    (if (fx= b bits)
+    (if (fx>= b bits)
       w
       (compact (compact-pass w 0 n (fxshl 1 b) vb b) n vb (fx+ b 1) bits)))
 
@@ -70,7 +70,7 @@
   ;; accepted count. With p >= 9/16, Hoeffding bounds exhaustion by exp(-2*(576-256)^2/1024) = exp(-200) per
   ;; polynomial, or at most 15*exp(-200) for ExpandS.
   (def- small-pack ((w !i64-vec) (buf str) (eta i64) (i i64) (cursor i64)) -> !i64-vec
-    (if (fx= i 1024)
+    (if (fx>= i 1024)
       (put w 1024 cursor)
       (let* ((x (fxand 15 (fxshr (byte buf (fxshr i 1)) (fxshl (fxand i 1) 2))))
              (limit (if (fx= eta 2) 15 9))
@@ -81,7 +81,7 @@
 
   ;; Copy the 256 compacted coefficients eta - r into v at o.
   (def- small-emit ((v !i64-vec) (o i64) (w i64-vec) (eta i64) (k i64)) -> !i64-vec
-    (if (fx= k 256)
+    (if (fx>= k 256)
       v
       (small-emit (put v (fx+ o k) (fx- eta (fxand 15 (i64-vec-ref w k)))) o w eta (fx+ k 1))))
 
@@ -120,19 +120,19 @@
         (expand-s (small-x4 v r eta nonce 0 (if (fx< (fx- count nonce) 4) (fx- count nonce) 4))
                   seed eta (fx+ nonce 4) count))))
 
-  ;; Pack the 512 SampleInBall candidates (value 8 bits) in FIPS order: a candidate j is accepted when j <= cursor
-  ;; while the ball is not full; slot 512 keeps 256 minus the final cursor (0 on success).
+  ;; Pack the 512 SampleInBall candidates (value 8 bits, indexed 0..511) in FIPS order: a candidate j is accepted when
+  ;; j <= cursor while the ball is not full; slot 512 keeps 256 minus the final cursor (0 on success).
   (def- ball-pack ((w !i64-vec) (buf str) (first i64) (i i64) (cursor i64)) -> !i64-vec
-    (if (fx= i 520)
+    (if (fx>= i 512)
       (put w 512 (fx- 256 cursor))
-      (let* ((j (byte buf i))
+      (let* ((j (byte buf (fx+ i 8)))
              (take (fxand (n/sign-mask (fx- j (fx+ cursor 1))) (n/sign-mask (fx- cursor 256))))
-             (e (fxor (fxor j (fxshl (fxand take 1) 8)) (fxshl (fx- (fx- i 8) (fx- cursor first)) 9))))
-        (ball-pack (put w (fx- i 8) e) buf first (fx+ i 1) (fx- cursor take)))))
+             (e (fxor (fxor j (fxshl (fxand take 1) 8)) (fxshl (fx- i (fx- cursor first)) 9))))
+        (ball-pack (put w i e) buf first (fx+ i 1) (fx- cursor take)))))
 
   ;; Move every earlier ball entry sitting at position j (oblivious over the public prefix m < k) to position i.
   (def- ball-move ((pos !i64-vec) (m i64) (k i64) (j i64) (i i64)) -> !i64-vec
-    (if (fx= m k)
+    (if (fx>= m k)
       pos
       (let ((p (i64-vec-ref pos m)))
         (ball-move (put pos m (n/select-mask (n/eq-mask p j) i p)) (fx+ m 1) k j i))))
@@ -140,7 +140,7 @@
   ;; Replay the tau Fisher-Yates steps on entry positions: step k swaps public slot first + k with the secret
   ;; compacted choice j_k, so an earlier entry at j_k moves to first + k and entry k lands at j_k.
   (def- ball-steps ((pos !i64-vec) (w i64-vec) (first i64) (tau i64) (k i64)) -> !i64-vec
-    (if (fx= k tau)
+    (if (fx>= k tau)
       pos
       (let* ((j (fxand 255 (i64-vec-ref w k)))
              ((pos !i64-vec) (ball-move pos 0 k j (fx+ first k))))
@@ -148,14 +148,14 @@
 
   ;; Sum over the tau entries of the sign of the entry at slot s (positions are distinct); sign k is bit k of buf.
   (def- ball-at ((pos i64-vec) (buf str) (s i64) (m i64) (tau i64) (acc i64)) -> i64
-    (if (fx= m tau)
+    (if (fx>= m tau)
       acc
       (let ((sgn (fx- 1 (fxshl (fxand 1 (fxshr (byte buf (fxshr m 3)) (fxand m 7))) 1))))
         (ball-at pos buf s (fx+ m 1) tau (fx+ acc (fxand (n/eq-mask (i64-vec-ref pos m) s) sgn))))))
 
   ;; Materialize the ball coefficients 0..255 from the entry positions, touching every entry for every slot.
   (def- ball-emit ((v !i64-vec) (pos i64-vec) (buf str) (tau i64) (s i64)) -> !i64-vec
-    (if (fx= s 256)
+    (if (fx>= s 256)
       v
       (ball-emit (put v s (ball-at pos buf s 0 tau 0)) pos buf tau (fx+ s 1))))
 
@@ -163,7 +163,7 @@
   ;; with slot 256 = 256 minus the final cursor.
   (def- ball-ct ((buf str) (tau i64)) -> i64-vec
     (let* ((first (fx- 256 tau))
-           ((w !i64-vec) (compact (ball-pack (i64-vec-make 513 0) buf first 8 first) 512 8 0 9))
+           ((w !i64-vec) (compact (ball-pack (i64-vec-make 513 0) buf first 0 first) 512 8 0 9))
            (status (i64-vec-ref w 512))
            (pos (ball-steps (i64-vec-make tau 0) w first tau 0))
            ((v !i64-vec) (ball-emit (i64-vec-make 257 0) pos buf tau 0)))
@@ -365,14 +365,14 @@
 
   ;; Extract high or low parts of a canonical vector using public parameters (allocation-free decompose-ct).
   (def- parts ((v !i64-vec) (s i64-vec) (i i64) (end i64) (g i64) (high bool)) -> !i64-vec
-    (if (fx= i end)
+    (if (fx>= i end)
       v
       (bind ((hi i64) (lo i64)) (n/decompose-ct (i64-vec-ref s i) g)
         (parts (put v i (if high hi lo)) s (fx+ i 1) end g high))))
 
   ;; Compute each hint bit without revealing its position before acceptance.
   (def- hints ((v !i64-vec) (r i64-vec) (ct0 i64-vec) (i i64) (end i64) (g i64)) -> !i64-vec
-    (if (fx= i end)
+    (if (fx>= i end)
       v
       (let* ((x (i64-vec-ref ct0 i))
              (y (n/freeze (fx+ (i64-vec-ref r i) x)))
