@@ -141,8 +141,6 @@ function xaAcrRtDataConfigIr(acc) {
     quadData(0n),
     label("acr_tcp_cur"),
     quadData(0n),
-    label("acr_tcp_end"),
-    quadData(0n),
     label("acr_tcp_batches"),
     quadData(0n),
     label("acr_tc_cache"),
@@ -576,7 +574,6 @@ function xaAcrRtDataLabels() {
     "acr_tcp_lock",
     "acr_tcp_free",
     "acr_tcp_cur",
-    "acr_tcp_end",
     "acr_tcp_batches",
     "acr_tc_attached",
     "acr_tc_cache",
@@ -895,7 +892,7 @@ function xaAcrRtNurseryRoutines() {
     [
       sym("routine"),
       "rt_acr_nursery_grow",
-      [[sym("ns"), sym("i64")], [sym("size"), sym("i64")]],
+      [[sym("ns"), sym("i64")], [sym("size"), sym("i64")], [sym("large"), sym("i64")]],
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
@@ -904,9 +901,14 @@ function xaAcrRtNurseryRoutines() {
         [
           [sym("tc"), sym("i64"), [sym("tc-load"), sym("base")]],
           [
-            sym("cap"),
+            sym("policy"),
             sym("i64"),
             [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_nursery_max"]], 0n]
+          ],
+          [
+            sym("cap"),
+            sym("i64"),
+            [sym("if"), [sym("<"), sym("policy"), 0n], [sym("-"), 0n, sym("policy")], sym("policy")]
           ],
           [
             sym("base_size"),
@@ -931,6 +933,40 @@ function xaAcrRtNurseryRoutines() {
         [
           sym("let*"),
           [
+            [
+              sym("target"),
+              sym("i64"),
+              [
+                sym("if"),
+                [sym("u<"), [sym("shl"), sym("size"), 1n], sym("cap")],
+                [sym("shl"), sym("size"), 1n],
+                sym("cap")
+              ]
+            ],
+            [
+              sym("next"),
+              sym("i64"),
+              [
+                sym("if"),
+                [
+                  sym("and"),
+                  [sym("<"), sym("policy"), 0n],
+                  [sym("u>"), sym("target"), 65536n],
+                  [sym("=="), sym("large"), 0n],
+                  [
+                    sym("u>"),
+                    [
+                      sym("*"),
+                      [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_live_actors"]], 0n],
+                      sym("target")
+                    ],
+                    4194304n
+                  ]
+                ],
+                65536n,
+                sym("target")
+              ]
+            ],
             [sym("act"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("tc")], 122888n]],
             [
               sym("stk"),
@@ -943,7 +979,11 @@ function xaAcrRtNurseryRoutines() {
               ]
             ]
           ],
-          [sym("if"), [sym("=="), sym("stk"), 0n], [sym("ret"), 0n]],
+          [
+            sym("if"),
+            [sym("or"), [sym("=="), sym("stk"), 0n], [sym("u>="), sym("size"), sym("next")]],
+            [sym("ret"), 0n]
+          ],
           [
             sym("let*"),
             [
@@ -954,16 +994,6 @@ function xaAcrRtNurseryRoutines() {
                   sym("+"),
                   [sym("+"), sym("stk"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("act")], 48n]],
                   3456n
-                ]
-              ],
-              [
-                sym("next"),
-                sym("i64"),
-                [
-                  sym("if"),
-                  [sym("u<"), [sym("shl"), sym("size"), 1n], sym("cap")],
-                  [sym("shl"), sym("size"), 1n],
-                  sym("cap")
                 ]
               ],
               [sym("mem"), sym("i64"), [sym("sys"), sym("mmap"), 0n, sym("next"), 3n, 34n, -1n, 0n]]
@@ -4591,6 +4621,7 @@ function xaAcrRtForms() {
 // local
 function xaAcrRtExpectedSigsW9b() {
   return [
+    ["rt_acr_tc_bump", ["i64"], ["i64"]],
     ["rt_acr_tc_get_ex", null, ["i64", "i64"]],
     ["rt_acr_tc_alloc_ex", null, ["i64", "i64"]],
     ["rt_acr_cap_pgz", null, ["i64"]],
@@ -4613,7 +4644,7 @@ function xaAcrRtExpectedSigsW9b() {
     ["rt_acr_old_pool_trim_idle", ["i64", "i64", "i64", "i64"], null],
     ["rt_acr_old_pool_drain", null, null],
     ["rt_acr_gc_run", null, null],
-    ["rt_acr_nursery_grow", ["i64", "i64"], ["i64"]],
+    ["rt_acr_nursery_grow", ["i64", "i64", "i64"], ["i64"]],
     ["rt_acr_nursery_unspill", ["i64", "i64"], null],
     ["rt_acr_auxv_ehdr", null, ["i64"]],
     ["rt_acr_vdso_cstr_eq", ["i64", "i64"], ["i64"]],
