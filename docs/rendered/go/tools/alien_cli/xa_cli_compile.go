@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 138 fns, 0 structs | 61 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 62 effectful]
 // effects: sys-exec=14
 package alien
 
@@ -1741,7 +1741,9 @@ func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) i
 					},
 				)
 				emitOk := func() any {
-					if alTruthy(alGet(opts, "json")) {
+					if alTruthy(alGet(opts, "check-only")) {
+						return nil
+					} else if alTruthy(alGet(opts, "json")) {
 						return (!alTruthy(willRun))
 					} else if (alTruthy(alGet(opts, "acr")) && (destination == nil)) {
 						return nil
@@ -1802,11 +1804,39 @@ func xacDoCompileWith(opts XacOpts, compiler string, selfDir string, t0 int64) i
 					} else {
 						_ = nil
 					}
-					return rc
+					if ((rc == 0) && alTruthy(alGet(opts, "check-only"))) {
+						return xacEmitCheckOk(opts, t0)
+					} else {
+						return rc
+					}
 				}
 			}(),
 		)
 	}
+}
+
+// Report a successful --check-only compile (every front-end and back-end check passed; no artifact kept).
+// local
+// !caps: !io
+func xacEmitCheckOk(opts XacOpts, t0 int64) int64 {
+	src := alOr(
+		alGet(opts, "orig-file"),
+		func() any {
+			return alOr(
+				alGet(opts, "file"),
+				func() any {
+					return alOr(alGet(opts, "manifest"), func() any { return "" })
+				},
+			)
+		},
+	)
+	ms := xacFormatMs((sysTimeNs() - t0))
+	if alTruthy(alGet(opts, "json")) {
+		print(alCat("{\"ok\":true,\"stage\":\"check\",\"file\":", xacJsonStr(src), ",\"ms\":", ms, "}"))
+	} else {
+		print(alCat("Checked ", src, " (no errors, no artifact) in ", ms, " ms"))
+	}
+	return 0
 }
 
 // Remove the temporary optimized source file and temp directory produced by alien-opt.
