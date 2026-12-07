@@ -154,6 +154,7 @@ static size_t value_len(const uint8_t *buf) {
 /* Keep keys portable and make LF-delimited listings unambiguous. */
 static int valid_key(const char *key, size_t klen) {
     if (!key || klen == 0 || klen > ALIENFS_KEY_MAX) return 0;
+    if ((klen == 1 || (klen == 2 && key[1] == '.')) && key[0] == '.') return 0;
     for (size_t i = 0; i < klen; ++i) {
         unsigned char ch = (unsigned char)key[i];
         if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
@@ -164,9 +165,12 @@ static int valid_key(const char *key, size_t klen) {
 
 static int valid_record(const uint8_t *buf, uint32_t sector) {
     size_t klen = buf[REC_KLEN], vlen = value_len(buf);
+    /* Bound both on-disk lengths before deriving a sector pointer or subtraction. */
+    if (klen > ALIENFS_KEY_MAX || vlen > ALIENFS_VALUE_MAX ||
+        klen > CRC_OFF - REC_DATA || vlen > CRC_OFF - REC_DATA - klen) return 0;
     size_t used = REC_DATA + klen + vlen;
     return same_bytes(buf, record_magic, sizeof(record_magic)) && read32(buf + REC_SEQ) == sector - SUPER_SECTOR &&
-           valid_key((const char *)buf + REC_DATA, klen) && vlen <= ALIENFS_VALUE_MAX &&
+           valid_key((const char *)buf + REC_DATA, klen) &&
            (buf[REC_OP] == REC_PUT || (buf[REC_OP] == REC_DEL && vlen == 0)) &&
            zero_bytes(buf + used, CRC_OFF - used);
 }
@@ -283,8 +287,12 @@ static int format_blank(void) {
 
 static int append(struct entry *e, uint8_t op, const char *key, size_t klen,
                   const char *value, size_t vlen) {
+    /* replay_volume initializes next_sector to LOG_START for FS_BLANK and to tail for FS_READY. */
     if (next_sector == LOG_END) return -ENOSPC;
-    if (state == FS_BLANK && format_blank()) return -EIO;
+    if (next_sector < LOG_START || next_sector > LOG_END) return -EIO;
+    if (state == FS_BLANK) {
+        if (next_sector != LOG_START || format_blank()) return -EIO;
+    }
 
     uint8_t buf[SECTOR_SIZE] = {0};
     copy_bytes(buf, record_magic, sizeof(record_magic));

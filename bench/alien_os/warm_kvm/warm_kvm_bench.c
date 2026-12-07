@@ -224,6 +224,7 @@ static void sha256_hex(const uint8_t d[32], char hex[65]) {
 }
 
 #include "kvm_boot_elf.h"
+#include "kvm_boot_policy.h"
 
 /* ---- Read-only disk snapshot for post-round disk integrity verification ---- */
 typedef struct {
@@ -305,6 +306,7 @@ typedef struct {
     uint8_t rx_buf[128];
     size_t rx_head, rx_tail;
     BenchStage stage;
+    int packed_tx; /* Negotiated via PVH ALIENOS_KVM_BENCH_CMDLINE, matching kvm_boot. */
     int with_witness;
     int check_mem;
     int stop_at_ready;
@@ -331,10 +333,11 @@ static void com1_queue_rx(Com1 *u, const char *s, size_t n) {
     memcpy(u->rx_buf, s, n);
 }
 
-static void com1_init_stage(Com1 *u, BenchStage start_stage, int with_witness, int check_mem) {
+static void com1_init_stage(Com1 *u, BenchStage start_stage, int with_witness, int check_mem, int packed_tx) {
     memset(u, 0, sizeof *u);
     u->lcr = 0x03u;
     u->stage = start_stage;
+    u->packed_tx = packed_tx;
     u->with_witness = with_witness;
     u->check_mem = check_mem;
     if (start_stage == ST_PS) {
@@ -423,7 +426,7 @@ static int com1_handle_io(Com1 *u, uint16_t port, uint8_t dir, uint8_t size, uin
 
     if (dir == KVM_EXIT_IO_OUT) {
         u->idle_lsr_polls = 0u;
-        if (reg == 0u && !dlab && (size == 1u || size == 2u || size == 4u)) {
+        if (reg == 0u && !dlab && (size == 1u || (u->packed_tx && (size == 2u || size == 4u)))) {
             size_t n = (size_t)count * size;
             for (size_t i = 0; i < n; ++i) {
                 int r = com1_tx_byte(u, data[i]);
@@ -495,12 +498,16 @@ static int com1_checkpoint_boundary_test(void) {
     Com1 u;
     const size_t end = k_stages[ST_BANNER].len - 1u;
     uint8_t tail[] = {(uint8_t)k_stages[ST_BANNER].reply[end], (uint8_t)'x'};
-    com1_init_stage(&u, ST_BANNER, 0, 0);
+    com1_init_stage(&u, ST_BANNER, 0, 0, 1);
     u.stop_at_ready = 1;
     u.cap_len = end;
     if (com1_handle_io(&u, COM1_BASE, KVM_EXIT_IO_OUT, 1u, 1u, tail) != 2) return 1;
     u.cap_len = end;
-    return com1_handle_io(&u, COM1_BASE, KVM_EXIT_IO_OUT, 2u, 1u, tail) == -1 ? 0 : 1;
+    if (com1_handle_io(&u, COM1_BASE, KVM_EXIT_IO_OUT, 2u, 1u, tail) != -1) return 1;
+    /* Without negotiated packed_tx, 2- and 4-byte THR writes must be rejected by policy. */
+    if (boot_io_allowed(COM1_BASE, KVM_EXIT_IO_OUT, 2u, 1u, 0, 0) ||
+        boot_io_allowed(COM1_BASE, KVM_EXIT_IO_OUT, 4u, 1u, 0, 0)) return 1;
+    return 0;
 }
 #endif
 
@@ -512,6 +519,7 @@ typedef struct {
     int disk_fd;
     int disk_readonly_verified;
     int pv_cpuid_masked;
+    int packed_tx_negotiated;
     uint8_t *ram;
     struct kvm_run *run;
     size_t vcpu_mmap_size;
@@ -538,14 +546,16 @@ typedef struct {
     WarmCpu cpu;
     VirtioBlk vblk;
     uint8_t lcr, ier, fcr, mcr, scr, dll, dlm;
+    int packed_tx;
     uint8_t *clean_ram;
+    size_t clean_bytes;
     uint8_t clean_sha256[32];
     uint8_t clean_vcpu_sha256[32];
 } VmSnapshot;
 
 /* Rearm the host transcript without resetting any replayed guest UART registers. */
 static void com1_resume_stage(Com1 *u, const VmSnapshot *s, BenchStage stage, int check_mem) {
-    com1_init_stage(u, stage, 1, check_mem);
+    com1_init_stage(u, stage, 1, check_mem, s->packed_tx);
     u->lcr = s->lcr; u->ier = s->ier; u->fcr = s->fcr;
     u->mcr = s->mcr; u->scr = s->scr; u->dll = s->dll; u->dlm = s->dlm;
 }
@@ -583,6 +593,8 @@ static uint64_t pvh_write_start_info_vm(KvmVm *vm) {
     si.cmdline_paddr = PVH_CMDLINE_ADDR;
     memcpy(vm->ram + PVH_INFO_ADDR, &si, sizeof si);
     memcpy(vm->ram + PVH_CMDLINE_ADDR, ALIENOS_KVM_BENCH_CMDLINE, sizeof ALIENOS_KVM_BENCH_CMDLINE);
+    vm->packed_tx_negotiated = 1;
+    vm->com1.packed_tx = 1;
     vm_mark_host_dirty(vm, PVH_INFO_ADDR, PVH_LOW_END - PVH_INFO_ADDR);
     return PVH_INFO_ADDR;
 }
@@ -681,8 +693,20 @@ static void vm_destroy(KvmVm *vm) {
 static int vm_create(KvmVm *vm, const ElfImage *elf, const char *disk_path, int slot_mode) {
     memset(vm, 0, sizeof *vm);
     vm->kvm_fd = vm->vm_fd = vm->vcpu_fd = vm->disk_fd = -1;
+    if (slot_mode == 2 && (elf->rw_segments != 1u || !boot_hybrid_span_valid(elf->rw_start, elf->rw_end))) {
+        fprintf(stderr, "warm_kvm_bench: hybrid slot requires one interior page-aligned writable PT_LOAD\n");
+        return 1;
+    }
     vm->kvm_fd = open("/dev/kvm", O_RDWR | O_CLOEXEC);
-    if (vm->kvm_fd < 0) return (errno == ENOENT || errno == ENODEV || errno == EACCES || errno == EPERM) ? EXIT_NO_KVM : 1;
+    if (vm->kvm_fd < 0) {
+        int err = errno;
+        if (err == ENOENT || err == ENODEV || err == EACCES || err == EPERM) {
+            fprintf(stderr, "[SKIP] warm_kvm_bench: /dev/kvm unavailable: %s\n", strerror(err));
+            return EXIT_NO_KVM;
+        }
+        fprintf(stderr, "warm_kvm_bench: open /dev/kvm: %s\n", strerror(err));
+        return 1;
+    }
     if (ioctl(vm->kvm_fd, KVM_GET_API_VERSION, 0) != KVM_API_VERSION ||
         ioctl(vm->kvm_fd, KVM_CHECK_EXTENSION, KVM_CAP_IMMEDIATE_EXIT) <= 0) { vm_destroy(vm); return 1; }
     vm->vm_fd = ioctl(vm->kvm_fd, KVM_CREATE_VM, 0);
@@ -697,8 +721,7 @@ static int vm_create(KvmVm *vm, const ElfImage *elf, const char *disk_path, int 
 
     vm->rw_start = elf->rw_start;
     vm->rw_end = elf->rw_end;
-    if (slot_mode == 2 && elf->rw_segments == 1u &&
-        vm->rw_start > 0u && vm->rw_end > vm->rw_start && vm->rw_end < GUEST_RAM_SIZE) {
+    if (slot_mode == 2) {
         struct kvm_userspace_memory_region r0 = {
             .slot = 0u, .flags = 0u,
             .guest_phys_addr = vm->rw_start, .memory_size = vm->rw_end - vm->rw_start,
@@ -746,7 +769,7 @@ static int vm_create(KvmVm *vm, const ElfImage *elf, const char *disk_path, int 
     vm->vcpu_fd = ioctl(vm->vm_fd, KVM_CREATE_VCPU, 0);
     if (vm->vcpu_fd < 0) { vm_destroy(vm); return 1; }
     int msz = ioctl(vm->kvm_fd, KVM_GET_VCPU_MMAP_SIZE, 0);
-    if (msz <= 0) { vm_destroy(vm); return 1; }
+    if (msz < (int)sizeof(struct kvm_run)) { vm_destroy(vm); return 1; }
     vm->vcpu_mmap_size = (size_t)msz;
     vm->run = (struct kvm_run *)mmap(NULL, vm->vcpu_mmap_size, PROT_READ | PROT_WRITE, MAP_SHARED,
                                      vm->vcpu_fd, 0);
@@ -818,6 +841,7 @@ static int snapshot_capture(KvmVm *vm, const WarmMsrs *plan, int allow_tsc_direc
     s->vblk = vm->vblk;
     s->lcr = vm->com1.lcr; s->ier = vm->com1.ier; s->fcr = vm->com1.fcr;
     s->mcr = vm->com1.mcr; s->scr = vm->com1.scr; s->dll = vm->com1.dll; s->dlm = vm->com1.dlm;
+    s->packed_tx = vm->com1.packed_tx;
 
     s->clean_ram = (uint8_t *)mmap(NULL, (size_t)GUEST_RAM_SIZE, PROT_READ | PROT_WRITE,
                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -841,6 +865,7 @@ static int snapshot_capture(KvmVm *vm, const WarmMsrs *plan, int allow_tsc_direc
         }
     }
     memset(vm->host_dirty, 0, sizeof vm->host_dirty);
+    s->clean_bytes = (size_t)GUEST_RAM_SIZE;
     return 0;
 }
 
@@ -853,6 +878,7 @@ static int snapshot_restore_vcpu(KvmVm *vm, const VmSnapshot *s) {
     vm->vblk = s->vblk;
     vm->com1.lcr = s->lcr; vm->com1.ier = s->ier; vm->com1.fcr = s->fcr;
     vm->com1.mcr = s->mcr; vm->com1.scr = s->scr; vm->com1.dll = s->dll; vm->com1.dlm = s->dlm;
+    vm->com1.packed_tx = s->packed_tx;
     vm->com1.idle_lsr_polls = 0u;
     return 0;
 }
@@ -880,21 +906,32 @@ static uint32_t restore_bitmap_range(KvmVm *vm, const uint8_t *clean, uint64_t b
 }
 
 static int snapshot_restore_dirty(KvmVm *vm, const VmSnapshot *s, uint32_t *out_dirty_pages) {
+    if (!boot_snapshot_ram_valid(vm->ram, s->clean_ram, s->clean_bytes) || !warm_cpu_valid(&s->cpu) ||
+        !vm->dirty_log_enabled || (vm->hybrid_slots && !boot_hybrid_span_valid(vm->rw_start, vm->rw_end))) {
+        fprintf(stderr, "warm_kvm_bench: invalid dirty checkpoint\n");
+        return -1;
+    }
     if (vm_drain_pending_io(vm) != 0) return -1;
     uint32_t n_dirty = 0u;
     if (vm->hybrid_slots) {
-        size_t rw_len = (size_t)(vm->rw_end - vm->rw_start);
-        memcpy(vm->ram + vm->rw_start, s->clean_ram + vm->rw_start, rw_len);
-        n_dirty += (uint32_t)(rw_len / (size_t)GUEST_PAGE_SIZE);
+        size_t low_pages = (size_t)(vm->rw_start / GUEST_PAGE_SIZE);
+        size_t high_base = (size_t)(vm->rw_end / GUEST_PAGE_SIZE);
+        size_t high_pages = (size_t)GUEST_NUM_PAGES - high_base;
         uint64_t b1[DIRTY_BITMAP_WORDS] = {0}, b2[DIRTY_BITMAP_WORDS] = {0};
         struct kvm_dirty_log d1 = {.slot = 1u, .dirty_bitmap = b1};
         struct kvm_dirty_log d2 = {.slot = 2u, .dirty_bitmap = b2};
         if (ioctl(vm->vm_fd, KVM_GET_DIRTY_LOG, &d1) != 0 ||
             ioctl(vm->vm_fd, KVM_GET_DIRTY_LOG, &d2) != 0) return -1;
-        n_dirty += restore_bitmap_range(vm, s->clean_ram, 0u, b1,
-                                        (size_t)(vm->rw_start / GUEST_PAGE_SIZE));
-        n_dirty += restore_bitmap_range(vm, s->clean_ram, vm->rw_end, b2,
-                                        (size_t)((GUEST_RAM_SIZE - vm->rw_end) / GUEST_PAGE_SIZE));
+        if (!boot_dirty_bitmap_valid(0u, low_pages, b1, DIRTY_BITMAP_WORDS) ||
+            !boot_dirty_bitmap_valid(high_base, high_pages, b2, DIRTY_BITMAP_WORDS)) {
+            fprintf(stderr, "warm_kvm_bench: invalid dirty bitmap\n");
+            return -1;
+        }
+        size_t rw_len = (size_t)(vm->rw_end - vm->rw_start);
+        memcpy(vm->ram + vm->rw_start, s->clean_ram + vm->rw_start, rw_len);
+        n_dirty = (uint32_t)(rw_len / (size_t)GUEST_PAGE_SIZE);
+        n_dirty += restore_bitmap_range(vm, s->clean_ram, 0u, b1, low_pages);
+        n_dirty += restore_bitmap_range(vm, s->clean_ram, vm->rw_end, b2, high_pages);
         n_dirty += restore_bitmap_range(vm, s->clean_ram, 0u, vm->host_dirty, GUEST_NUM_PAGES);
         memset(vm->host_dirty, 0, sizeof vm->host_dirty);
     } else {
@@ -912,10 +949,11 @@ static int snapshot_restore_dirty(KvmVm *vm, const VmSnapshot *s, uint32_t *out_
 }
 
 static int snapshot_restore_full_memset(KvmVm *vm, const ElfImage *elf, const VmSnapshot *s) {
-    if (vm_drain_pending_io(vm) != 0) return -1;
+    if (!boot_snapshot_ram_valid(vm->ram, s->clean_ram, s->clean_bytes) || !warm_cpu_valid(&s->cpu) ||
+        vm_drain_pending_io(vm) != 0) return -1;
     memset(vm->ram, 0, (size_t)GUEST_RAM_SIZE);
     elf64_image_copy_to_ram(elf, vm->ram);
-    (void)pvh_write_start_info_vm(vm);
+    if (!pvh_write_start_info_vm(vm)) return -1;
     return snapshot_restore_vcpu(vm, s);
 }
 
@@ -930,17 +968,19 @@ static int vm_run_until(KvmVm *vm, int stop_before_banner) {
 
         switch (vm->run->exit_reason) {
         case KVM_EXIT_IO: {
-            uint64_t off = vm->run->io.data_offset;
-            uint64_t bytes = (uint64_t)vm->run->io.count * vm->run->io.size;
-            if ((vm->run->io.size != 1u && vm->run->io.size != 2u && vm->run->io.size != 4u) ||
-                off > vm->vcpu_mmap_size || bytes > vm->vcpu_mmap_size - off) return -1;
-            uint8_t *data = (uint8_t *)vm->run + off;
             uint16_t port = vm->run->io.port;
-            if (port == ACPI_PORT && vm->run->io.direction == KVM_EXIT_IO_OUT &&
-                vm->run->io.size == 2u && vm->run->io.count >= 1u && vblk_rd16(data) == ACPI_SHUTDOWN_VAL) {
-                return vm->com1.stage == ST_HALT ? 0 : -1;
+            if (!boot_io_allowed(port, vm->run->io.direction, vm->run->io.size, vm->run->io.count,
+                                 vm->com1.packed_tx, vm->com1.lcr & 0x80u) ||
+                !boot_io_payload_valid(vm->run, vm->vcpu_mmap_size)) {
+                fprintf(stderr, "warm_kvm_bench: unmodeled port I/O or invalid payload at %#x\n", (unsigned)port);
+                return -1;
             }
-            if (port >= COM1_BASE && port <= COM1_END) {
+            uint8_t *data = (uint8_t *)vm->run + vm->run->io.data_offset;
+            if (port == ACPI_PORT) {
+                if (vblk_rd16(data) == ACPI_SHUTDOWN_VAL && vm->com1.stage == ST_HALT) return 0;
+                fprintf(stderr, "warm_kvm_bench: invalid ACPI shutdown or premature halt\n");
+                return -1;
+            } else {
                 int r = com1_handle_io(&vm->com1, port, vm->run->io.direction,
                                        vm->run->io.size, vm->run->io.count, data);
                 if (r < 0) return -1;
@@ -950,8 +990,6 @@ static int vm_run_until(KvmVm *vm, int stop_before_banner) {
                     (vm->vblk.status & VBLK_STATUS_LIVE) == VBLK_STATUS_LIVE) {
                     return 0;
                 }
-            } else if (vm->run->io.direction == KVM_EXIT_IO_IN) {
-                memset(data, 0xff, (size_t)vm->run->io.count * (size_t)vm->run->io.size);
             }
             break;
         }
@@ -959,7 +997,8 @@ static int vm_run_until(KvmVm *vm, int stop_before_banner) {
             ++vm->com1.mmio_exits;
             uint64_t addr = vm->run->mmio.phys_addr;
             uint32_t len = vm->run->mmio.len;
-            if (len == 0u || len > 8u || addr < VBLK_MMIO_BASE || addr >= VBLK_MMIO_BASE + VBLK_MMIO_SIZE ||
+            if (vm->run->mmio.is_write > 1u || len == 0u || len > 8u || addr < VBLK_MMIO_BASE ||
+                addr >= VBLK_MMIO_BASE + VBLK_MMIO_SIZE ||
                 len > VBLK_MMIO_BASE + VBLK_MMIO_SIZE - addr) return -1;
             if (vblk_window_access(&vm->vblk, addr - VBLK_MMIO_BASE, vm->run->mmio.is_write,
                                    vm->run->mmio.data, len) != 0) return -1;
@@ -1225,6 +1264,27 @@ static void write_arm_json(FILE *f, const char *name, const char *scope, const B
     fprintf(f, "]\n    }%s\n", comma ? "," : "");
 }
 
+/* CPU_SET may only receive canonical non-negative decimal indices representable in cpu_set_t. */
+static const char *parse_cpu(const char *p, int *cpu) {
+    unsigned value = 0u;
+    if (*p < '0' || *p > '9') return NULL;
+    if (*p == '0' && p[1] >= '0' && p[1] <= '9') return NULL;
+    do {
+        unsigned digit = (unsigned)(*p++ - '0');
+        if (value > ((unsigned)CPU_SETSIZE - 1u - digit) / 10u) return NULL;
+        value = value * 10u + digit;
+    } while (*p >= '0' && *p <= '9');
+    *cpu = (int)value;
+    return p;
+}
+
+static int parse_cpu_pair(const char *p, int *a, int *b) {
+    const char *sep = parse_cpu(p, a);
+    if (!sep || *sep != ',') return 0;
+    const char *end = parse_cpu(sep + 1, b);
+    return end && *end == '\0' && *a != *b;
+}
+
 static int pin_cpus(int cpu_a, int cpu_b, int out_cpus[2], int *fallback) {
     cpu_set_t cur;
     CPU_ZERO(&cur);
@@ -1311,38 +1371,51 @@ static int finish_report(FILE *f, const char *tmp, const char *path,
     return -1;
 }
 
+static void warm_usage(const char *prog) {
+    fprintf(stderr, "usage: %s --kernel ELF --disk FILE --baseline PROBE --json OUT [--cpus A,B]\n", prog);
+}
+
 int main(int argc, char **argv) {
 #ifdef ALIENOS_TEST_WARM_FAULTS
     if (argc == 2 && strcmp(argv[1], "--test-com1-checkpoint") == 0)
         return com1_checkpoint_boundary_test();
 #endif
     const char *kernel_path = NULL, *disk_path = NULL, *baseline_path = NULL, *json_path = NULL;
-    int cpu_a = 32, cpu_b = 33;
+    int cpu_a = 32, cpu_b = 33, cpus_seen = 0;
     for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "--kernel") == 0 && i + 1 < argc) kernel_path = argv[++i];
-        else if (strcmp(argv[i], "--disk") == 0 && i + 1 < argc) disk_path = argv[++i];
-        else if (strcmp(argv[i], "--baseline") == 0 && i + 1 < argc) baseline_path = argv[++i];
-        else if (strcmp(argv[i], "--json") == 0 && i + 1 < argc) json_path = argv[++i];
-        else if (strcmp(argv[i], "--cpus") == 0 && i + 1 < argc) {
-            if (sscanf(argv[++i], "%d,%d", &cpu_a, &cpu_b) != 2) return 2;
-        } else {
-            fprintf(stderr, "usage: %s --kernel ELF --disk FILE --baseline PROBE --json OUT [--cpus A,B]\n", argv[0]);
+        const char *arg = argv[i];
+        if (i + 1 >= argc || !boot_path_arg_valid(argv[i + 1])) {
+            warm_usage(argv[0]);
+            return 2;
+        }
+        const char *value = argv[++i];
+        if (strcmp(arg, "--kernel") == 0 && !kernel_path) kernel_path = value;
+        else if (strcmp(arg, "--disk") == 0 && !disk_path) disk_path = value;
+        else if (strcmp(arg, "--baseline") == 0 && !baseline_path) baseline_path = value;
+        else if (strcmp(arg, "--json") == 0 && !json_path) json_path = value;
+        else if (strcmp(arg, "--cpus") == 0 && !cpus_seen && parse_cpu_pair(value, &cpu_a, &cpu_b))
+            cpus_seen = 1;
+        else {
+            warm_usage(argv[0]);
             return 2;
         }
     }
-    if (!kernel_path || !disk_path || !baseline_path || !json_path) return 2;
+    if (!kernel_path || !disk_path || !baseline_path || !json_path) {
+        warm_usage(argv[0]);
+        return 2;
+    }
     if (report_aliases_input(json_path, disk_path) || report_aliases_input(json_path, kernel_path) ||
         report_aliases_input(json_path, baseline_path)) {
         fprintf(stderr, "warm_kvm_bench: report path aliases a benchmark input\n");
         return 1;
     }
 
-    ElfImage elf;
+    ElfImage elf = {0};
     if (elf64_load_image(kernel_path, GUEST_RAM_SIZE, &elf) != 0) {
         fprintf(stderr, "warm_kvm_bench: failed to load ELF '%s'\n", kernel_path);
         return 1;
     }
-    if (elf.rw_segments != 1u || elf.rw_start <= WARM_GUEST_LOW_GPA || elf.rw_end > WARM_GUEST_HIGH_GPA) {
+    if (elf.rw_segments != 1u || !boot_hybrid_span_valid(elf.rw_start, elf.rw_end)) {
         fprintf(stderr, "warm_kvm_bench: hybrid reset requires one interior writable PT_LOAD\n");
         elf64_image_destroy(&elf);
         return 1;
@@ -1393,7 +1466,7 @@ int main(int argc, char **argv) {
         if (crc != 0) { free(dc.bytes); elf64_image_destroy(&elf); return crc; }
         pv_cpuid_masked_all &= vm.pv_cpuid_masked;
         disk_ro_all &= vm.disk_readonly_verified;
-        com1_init_stage(&vm.com1, ST_BANNER, 0, 0);
+        com1_init_stage(&vm.com1, ST_BANNER, 0, 0, vm.packed_tx_negotiated);
         if (vm_run_until(&vm, 0) != 0) { vm_destroy(&vm); free(dc.bytes); elf64_image_destroy(&elf); return 1; }
         if (r >= BENCH_WARMUP) {
             cold_ban.samples[r - BENCH_WARMUP] = vm.com1.t_banner - t0;
@@ -1406,7 +1479,9 @@ int main(int argc, char **argv) {
     {
         KvmVm vm;
         VmSnapshot snap;
-        if (vm_create(&vm, &elf, disk_path, 0) != 0 || snapshot_capture(&vm, &msr_plan, !fallback, &snap) != 0) return 1;
+        int crc = vm_create(&vm, &elf, disk_path, 0);
+        if (crc != 0) return crc;
+        if (snapshot_capture(&vm, &msr_plan, !fallback, &snap) != 0) return 1;
         full_ban.ok = full_ps.ok = 1;
         for (size_t r = 0; r < BENCH_WARMUP + BENCH_RUNS; ++r) {
             uint64_t t0 = monotonic_ns();
@@ -1428,7 +1503,9 @@ int main(int argc, char **argv) {
     {
         KvmVm vm;
         VmSnapshot snap;
-        if (vm_create(&vm, &elf, disk_path, 2) != 0 || snapshot_capture(&vm, &msr_plan, !fallback, &snap) != 0) return 1;
+        int crc = vm_create(&vm, &elf, disk_path, 2);
+        if (crc != 0) return crc;
+        if (snapshot_capture(&vm, &msr_plan, !fallback, &snap) != 0) return 1;
         pv_cpuid_masked_all &= vm.pv_cpuid_masked;
         disk_ro_all &= vm.disk_readonly_verified;
         sha256_hex(snap.clean_sha256, sha_pvh_hex);
@@ -1460,10 +1537,11 @@ int main(int argc, char **argv) {
     {
         KvmVm vm;
         VmSnapshot snap;
-        if (vm_create(&vm, &elf, disk_path, 2) != 0) return 1;
+        int crc = vm_create(&vm, &elf, disk_path, 2);
+        if (crc != 0) return crc;
         pv_cpuid_masked_all &= vm.pv_cpuid_masked;
         disk_ro_all &= vm.disk_readonly_verified;
-        com1_init_stage(&vm.com1, ST_BANNER, 0, 0);
+        com1_init_stage(&vm.com1, ST_BANNER, 0, 0, vm.packed_tx_negotiated);
         if (vm_run_until(&vm, 1) != 0 || snapshot_capture(&vm, &msr_plan, !fallback, &snap) != 0) return 1;
         sha256_hex(snap.clean_sha256, sha_pre_hex);
         sha256_hex(snap.clean_vcpu_sha256, vcpu_pre_hex);
@@ -1501,10 +1579,11 @@ int main(int argc, char **argv) {
     {
         KvmVm vm;
         VmSnapshot snap;
-        if (vm_create(&vm, &elf, disk_path, 2) != 0) return 1;
+        int crc = vm_create(&vm, &elf, disk_path, 2);
+        if (crc != 0) return crc;
         pv_cpuid_masked_all &= vm.pv_cpuid_masked;
         disk_ro_all &= vm.disk_readonly_verified;
-        com1_init_stage(&vm.com1, ST_BANNER, 0, 0);
+        com1_init_stage(&vm.com1, ST_BANNER, 0, 0, vm.packed_tx_negotiated);
         vm.com1.stop_at_ready = 1;
         if (vm_run_until(&vm, 0) != 0 || snapshot_capture(&vm, &msr_plan, !fallback, &snap) != 0) return 1;
         sha256_hex(snap.clean_sha256, sha_rdy_hex);

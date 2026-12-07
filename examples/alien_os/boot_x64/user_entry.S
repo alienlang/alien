@@ -55,6 +55,13 @@ os_syscall_entry:
     push %rdx
     push %rbx
     push %rax
+    /* FMASK clears AC/DF before SWAPGS; enforce it again on the trusted stack.
+     * Inspect CR4 only after saving all user registers, including RAX. */
+    mov %cr4, %rax
+    bt $21, %rax
+    jnc 1f
+    clac
+1:  cld
     mov %rsp, %rdi
     call os_user_syscall
     test %eax, %eax
