@@ -2253,22 +2253,21 @@ pub fn xa_compile_xao_a64_core_fmt(forms0: Val, objid: Val, extalist: Val, force
     let top_fn = xa_air_pick_top_fn_pfx(xa_cmod_xcmfuns(mod1ty), fn_lbl_map_ext, concat("xa_top_", objid), 0);
     let lr = xa_air_l_lower_mod_cmod_opts(mod1ty, top_fn, vec![concat("xao_", objid), true, ext_sigs]);
     let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
-    let hfuncs0 = xa_air_mod_funcs(hmod);
     let mod_data = xa_air_mod_data(hmod);
     let fn_lbl_map_loc = xa_air_build_fn_lbl_map(mod1ty, top_fn);
     let fn_lbl_map0 = xa_xao_a64_overlay_map(map_keys(fn_lbl_map_loc), fn_lbl_map_loc, fn_lbl_map_ext);
-    let fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(hfuncs0, fn_lbl_map0, objid, 0);
+    let data_map = xa_be_a64_build_data_map_loop(mod_data, HashMap::new());
+    let lmod = xa_air_opt_compile_hmod(None, hmod);
+    let lfuncs = xa_air_mod_funcs(lmod);
+    let fn_lbl_map = xa_air_reg_lifted_lams_pfx_loop(lfuncs, fn_lbl_map0, objid, 0);
     let lam_dacc = xa_air_emit_lam_clos_loop(
-        hfuncs0,
+        lfuncs,
         fn_lbl_map,
         top_fn,
         xa_cmod_xcmfuns(mod1ty),
         xa_cmod_xcmdata(mod1ty)
     );
     let cmod0b = xa_be_a64_cmod_set_data(mod1ty, lam_dacc);
-    let data_map = xa_be_a64_build_data_map_loop(mod_data, HashMap::new());
-    let lmod = xa_air_opt_compile_hmod(None, hmod);
-    let lfuncs = xa_air_mod_funcs(lmod);
     let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
     let u_res = xa_be_a64_compile_mod_loop_opts(head(f_sp), fn_lbl_map, data_map, cmod0b, None, None, None);
     let u_pl = (if al_truthy(&(xa_air_err_p(u_res))) { panic!("{}", tail(u_res)) } else { tail(u_res) });

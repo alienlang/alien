@@ -294,15 +294,14 @@ xa_compile_xao_air_x64_core_fmt(Forms0, Objid, Extalist, Forcehooks, Ifitems, Xa
         true -> error(al_cdr(Lr));
         false -> al_cdr(Lr)
     end,
-    Hfuncs0 = xa_air_mod_funcs(Hmod),
     ModData = xa_air_mod_data(Hmod),
     FnLblMapLoc = xa_air_build_fn_lbl_map(Mod1ty, TopFn),
     FnLblMap0 = xa_xao_a64_overlay_map(maps:keys(FnLblMapLoc), FnLblMapLoc, FnLblMapExt),
-    FnLblMap = xa_air_reg_lifted_lams_pfx_loop(Hfuncs0, FnLblMap0, Objid, 0),
-    Cmod0b = xa_air_emit_lam_clos(Hfuncs0, FnLblMap, TopFn, Mod1ty),
     DataMap = xa_air_build_data_map_loop(ModData, #{}),
     Lmod = xa_air_opt_compile_hmod(nil, Hmod),
     Lfuncs = xa_air_mod_funcs(Lmod),
+    FnLblMap = xa_air_reg_lifted_lams_pfx_loop(Lfuncs, FnLblMap0, Objid, 0),
+    Cmod0b = xa_air_emit_lam_clos(Lfuncs, FnLblMap, TopFn, Mod1ty),
     FSp = xa_air_split_top_fn(Lfuncs, TopFn, xa_cmod_xcmfuns(Cmod0b), nil, nil),
     URes = xa_air_xao_x64_compile_par(al_car(FSp), ModData, FnLblMap, DataMap, Cmod0b),
     UPl = case al_truthy(xa_air_err_p(URes)) of

@@ -1746,21 +1746,24 @@ def xa_acr_fr_seq(cmod0, top_fn, fn_lbl_map0, par_p, preempt_p, jit_msg):
                 (
                     lambda hmod:
                         (
-                            lambda hfuncs0:
+                            lambda mod_data:
                                 (
-                                    lambda mod_data:
+                                    lambda data_map:
                                         (
-                                            lambda fn_lbl_map:
+                                            lambda lmod:
                                                 (
-                                                    lambda cmod0b:
+                                                    lambda lfuncs:
                                                         (
-                                                            lambda data_map:
-                                                                (lambda lmod: [fn_lbl_map, cmod0b, data_map, lmod])(xa_air_opt_compile_hmod(None, hmod))
-                                                        )(xa_air_build_data_map_loop(mod_data, {}))
-                                                )(xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0))
-                                        )(xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0))
-                                )(xa_air_mod_data(hmod))
-                        )(xa_air_mod_funcs(hmod))
+                                                            lambda fn_lbl_map:
+                                                                (
+                                                                    lambda cmod0b:
+                                                                        [fn_lbl_map, cmod0b, data_map, lmod]
+                                                                )(xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0))
+                                                        )(xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0))
+                                                )(xa_air_mod_funcs(lmod))
+                                        )(xa_air_opt_compile_hmod(None, hmod))
+                                )(xa_air_build_data_map_loop(mod_data, {}))
+                        )(xa_air_mod_data(hmod))
                 )((raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr)))
         )(xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None]))
     )

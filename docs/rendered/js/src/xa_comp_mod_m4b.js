@@ -2582,12 +2582,12 @@ function xaAirM4bStage1UserMtOpts(forms, capsStr, shk, pure, o2, mtOpts, preempt
       : (() => {
         const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
         const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-        const hfuncs0 = xaAirModFuncs(hmod);
         const modData = xaAirModData(hmod);
-        const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
-        const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
         const dataMap = xaAirBuildDataMapLoop(modData, new Map());
         const lmod = xaAirOptCompileHmod(null, hmod);
+        const lfuncs = xaAirModFuncs(lmod);
+        const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
+        const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0);
         return [fnLblMap, cmod0b, dataMap, lmod];
       })()
   );
@@ -3851,8 +3851,6 @@ function xaAirM4bFinishHmod(cmod0, topFn, prof, inlineP, noInl, hmod) {
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const hfuncs0 = xaAirModFuncs(hmod);
   const modData = xaAirModData(hmod);
-  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
-  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const hfuncs1 = (
     al_truthy(inlineP)
@@ -3865,13 +3863,16 @@ function xaAirM4bFinishHmod(cmod0, topFn, prof, inlineP, noInl, hmod) {
       : hmod
   );
   const lmod0 = xaAirOptCompileHmodOpts(null, hmod1, (al_truthy(inlineP) ? inlineP : noInl));
+  const lfuncs0 = xaAirModFuncs(lmod0);
+  const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(lfuncs0, fnLblMap, topFn, cmod0);
   const lmod = (
     (prof === null)
       ? lmod0
       : xaAirMkMod(
         xaAirModName(lmod0),
         xaAirModData(lmod0),
-        xaAirAttachProfFidsLoop(xaAirModFuncs(lmod0), xaCmodXcmfuns(cmod0b), topFn, null),
+        xaAirAttachProfFidsLoop(lfuncs0, xaCmodXcmfuns(cmod0b), topFn, null),
         xaAirModAttrs(lmod0)
       )
   );

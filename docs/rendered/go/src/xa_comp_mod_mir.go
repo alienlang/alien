@@ -1318,7 +1318,7 @@ func xaAirSplitTopFn(funcs any, topFn any, funs any, nonAcc any, topAcc any) any
 		return alCons(reverse(nonAcc), reverse(topAcc))
 	} else {
 		afn := alHead(funcs)
-		if alTruthy(xaAirTopFnP(xaAirFnName(afn), topFn, funs)) {
+		if (alTruthy(xaAirTopFnP(xaAirFnName(afn), topFn, funs)) || alEqual(xaAirFnBtOwner(afn), topFn)) {
 			return xaAirSplitTopFn(alTail(funcs), topFn, funs, nonAcc, alCons(afn, topAcc))
 		} else {
 			return xaAirSplitTopFn(alTail(funcs), topFn, funs, alCons(afn, nonAcc), topAcc)
