@@ -49,13 +49,13 @@ Arms not listed in a workload table are not implemented; `n/a` in the before/aft
 
 All **155 samples across 31 implemented cells** matched their expected checksums, with **zero failures or skips**. Each QUIC sample includes six separately checksum-verified subtests. All five resumption samples in each of the three native-client arms reported 256 resumed connections, checksum 32896, and cipher 4865.
 
-Five rounds on Linux 6.16.1 x86-64, AMD EPYC Genoa (166 logical CPUs), with Go 1.27.3, Node.js 24.19.0, and Erlang/OTP 26. The four server CPUs and eight load-generator CPUs occupied disjoint physical cores, with one logical CPU per core. The one-minute load average before launching the suite was 13.09. Alien used the default epoll backend; the [`io_uring` bakeoff](../../../docs/ACR.md#linux-completion-io-bakeoff-w4) is a separate measurement.
+Five rounds on Linux 6.16.1 x86-64, AMD EPYC Genoa (166 logical CPUs), with Go 1.27.3, Node.js 24.19.0, and Erlang/OTP 26. The four server CPUs and eight load-generator CPUs occupied disjoint physical cores, with one logical CPU per core. The one-minute load average at launch was 15.23, and whole-host CPU utilization averaged 8.5% during the run. Alien used the default epoll backend; the [`io_uring` bakeoff](../../../docs/ACR.md#linux-completion-io-bakeoff-w4) is a separate measurement.
 
-- **HTTPS:** Alien measured **235,152.49 req/s** on keep-alive (+7.11%) and **3,756.73 req/s** on fresh handshakes (+47.50%). The new resumption workload measured **5,025.64 req/s** for Alien, **4,396.74** for Go, and **1,111.34** for Node.js.
-- **gRPC:** Alien measured **136,462.53 calls/s** over TLS (+12.49%) and **143,213.70 calls/s** over h2c (+2.76%). TLS p99 was **731.19 µs** for Alien vs **2,105.90 µs** for Go. Alien's peak server RSS changed **+45.50%** on TLS and **+56.73%** on h2c.
-- **Raft:** Alien reached **94,171.29 commits/s** vs Go's **73,465.94** and Erlang's **63,369.90**. These are in-process commit rates, not disk or distributed-network measurements.
-- **Actor scale:** Alien used **0.78**, **0.75**, and **0.66 KiB/actor** in peak memory at 100k, 250k, and 500k. The table separates spawn-to-ready and release-to-sum medians.
-- **HTTP/3:** In the Alien-only showcase, GET throughput was **24,686.71 req/s** (+96.54%) and 8 KiB echo throughput was **6,700.86 req/s** (+101.34%). The SentTree construction/ACK timings measure a separate microbenchmark.
+- **HTTPS:** Alien measured **240,470.71 req/s** on keep-alive (+2.26%, 1.48x Go) with peak server RSS of **14,628 KiB** (-41.71%), below Go's **15,924 KiB**. Fresh handshakes measured **3,741.52 req/s** (-0.40%). Resumption measured **5,353.94 req/s** for Alien (+6.53%), **4,293.03** for Go, and **1,056.03** for Node.js.
+- **gRPC:** Alien measured **138,348.28 calls/s** over TLS (+1.38%) and **162,741.44 calls/s** over h2c (+13.64%). TLS p99 was **737.11 µs** for Alien vs **2,244.21 µs** for Go. Alien's peak server RSS changed **-21.39%** on TLS and **-12.58%** on h2c.
+- **Raft:** Alien reached **95,010.15 commits/s** vs Go's **81,217.00** and Erlang's **69,605.12**. These are in-process commit rates, not disk or distributed-network measurements.
+- **Actor scale:** Alien used **0.83**, **0.73**, and **0.65 KiB/actor** in peak memory at 100k, 250k, and 500k (4.35x less than Go at 500k). The table separates spawn-to-ready and release-to-sum medians.
+- **QUIC:** SentTree construction plus ACK of the oldest half took **50.54%-76.23%** less time at all four depths (2.0x-4.2x faster). In the Alien-only HTTP/3 showcase, GET throughput was **13,153.26 req/s** and 8 KiB echo throughput was **5,133.91 req/s**. HTTP/3 loopback throughput is sensitive to host conditions: a control run of the previous revision's toolchain (`c0dde2213`) on the same host immediately before this scorecard measured **12,581.06** GETs/s and **4,002.07** echoes/s, so the HTTP/3 change below reflects the measurement window rather than a code regression.
 
 In every sample, the `https` and `https-fresh` probes and the first `grpc-tls` connection recorded ChaCha20-Poly1305 (`4867`) for Alien and Go and AES-256-GCM (`4866`) for Node.js. These are stack defaults, not cipher-matched measurements. The common Alien client offers `X25519MLKEM768` and `X25519` key shares for those workloads. The benchmark does not record the negotiated key-exchange group or isolate the cost of hybrid key exchange or any one crypto optimization.
 
@@ -64,89 +64,91 @@ In every sample, the `https` and `https-fresh` probes and the first `grpc-tls` c
 
 | Workload | Language | req/s | p50 (µs) | p99 (µs) | Server CPU ms (µs/req) | Server VmHWM (KiB) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| `https` | Alien | 235,152.49 | 249.81 | 443.75 | 398.38 (12.45) | 25,096 |
-| `https` | Go | 163,910.40 | 285.96 | 1,571.73 | 588.55 (18.39) | 16,096 |
-| `https` | Node.js | 30,667.41 | 1,915.81 | 3,261.67 | 1,043.62 (32.61) | 97,728 |
-| `https-fresh` | Alien | 3,756.73 | 1,016.64 | 1,399.52 | 130.16 (508.42) | 10,056 |
-| `https-fresh` | Go | 3,124.19 | 1,149.57 | 1,884.89 | 129.81 (507.05) | 14,812 |
-| `https-fresh` | Node.js | 1,321.79 | 2,932.91 | 3,939.24 | 214.18 (836.63) | 74,344 |
-| `https-psk` | Alien | 5,025.64 | 762.96 | 1,127.73 | 82.82 (323.51) | 11,824 |
-| `https-psk` | Go | 4,396.74 | 815.01 | 1,788.05 | 91.02 (355.54) | 15,268 |
-| `https-psk` | Node.js | 1,111.34 | 3,360.56 | 5,181.33 | 187.89 (733.93) | 74,136 |
-| `grpc-tls` | Alien | 136,462.53 | 438.73 | 731.19 | 165.68 (25.89) | 13,724 |
-| `grpc-tls` | Go | 66,943.68 | 844.02 | 2,105.90 | 331.92 (51.86) | 15,888 |
-| `grpc-tls` | Node.js | 26,482.26 | 2,006.16 | 5,349.91 | 318.90 (49.83) | 119,712 |
-| `grpc-h2c` | Alien | 143,213.70 | 390.38 | 608.68 | 148.53 (23.21) | 10,112 |
-| `grpc-h2c` | Go | 66,833.79 | 875.21 | 2,053.37 | 332.33 (51.93) | 15,092 |
-| `grpc-h2c` | Node.js | 30,974.93 | 1,884.81 | 4,542.20 | 287.55 (44.93) | 115,964 |
+| `https` | Alien | 240,470.71 | 248.31 | 409.32 | 384.91 (12.03) | 14,628 |
+| `https` | Go | 162,103.43 | 284.68 | 1,648.91 | 594.47 (18.58) | 15,924 |
+| `https` | Node.js | 30,492.72 | 1,892.08 | 3,270.09 | 1,052.16 (32.88) | 96,648 |
+| `https-fresh` | Alien | 3,741.52 | 1,032.02 | 1,341.77 | 129.31 (505.13) | 9,748 |
+| `https-fresh` | Go | 3,073.59 | 1,223.93 | 1,897.92 | 130.80 (510.92) | 14,848 |
+| `https-fresh` | Node.js | 1,308.11 | 2,950.73 | 4,312.89 | 215.88 (843.29) | 74,084 |
+| `https-psk` | Alien | 5,353.94 | 664.86 | 1,095.21 | 83.03 (324.32) | 11,600 |
+| `https-psk` | Go | 4,293.03 | 807.54 | 1,863.21 | 91.84 (358.74) | 14,884 |
+| `https-psk` | Node.js | 1,056.03 | 3,510.00 | 5,901.64 | 187.25 (731.43) | 74,332 |
+| `grpc-tls` | Alien | 138,348.28 | 426.31 | 737.11 | 160.91 (25.14) | 10,788 |
+| `grpc-tls` | Go | 68,121.83 | 801.85 | 2,244.21 | 318.99 (49.84) | 15,788 |
+| `grpc-tls` | Node.js | 25,598.69 | 2,065.22 | 5,608.77 | 332.61 (51.97) | 118,100 |
+| `grpc-h2c` | Alien | 162,741.44 | 370.06 | 660.31 | 138.06 (21.57) | 8,840 |
+| `grpc-h2c` | Go | 66,871.98 | 846.69 | 2,309.69 | 321.84 (50.29) | 15,144 |
+| `grpc-h2c` | Node.js | 31,236.36 | 1,876.28 | 4,644.91 | 288.98 (45.15) | 116,052 |
 
 | Raft | commits/s | Commit wall (ms) | Election (ms) | CPU ms (µs/commit) | VmHWM (KiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Alien | 94,171.29 | 10.87 | 155.12 | 21.19 (20.69) | 3,744 |
-| Go | 73,465.94 | 13.94 | 154.61 | 20.92 (20.43) | 14,352 |
-| Erlang | 63,369.90 | 16.16 | 164.86 | 30.35 (29.64) | 63,808 |
+| Alien | 95,010.15 | 10.78 | 154.63 | 20.85 (20.36) | 3,144 |
+| Go | 81,217.00 | 12.61 | 154.25 | 17.62 (17.21) | 14,052 |
+| Erlang | 69,605.12 | 14.71 | 164.53 | 28.33 (27.66) | 63,136 |
 
 | Live actors | Language | Spawn to ready (ms) | Release to sum (ms) | CPU (ms) | VmHWM (KiB) | KiB/actor |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
-| 100,000 | Alien | 113.48 | 46.38 | 509.56 | 77,700 | 0.78 |
-| 100,000 | Go | 159.58 | 48.37 | 572.08 | 291,008 | 2.91 |
-| 100,000 | Erlang | 308.51 | 221.15 | 1,348.06 | 357,416 | 3.57 |
-| 100,000 | Node.js | 182.03 | 47.80 | 555.74 | 223,356 | 2.23 |
-| 250,000 | Alien | 214.50 | 118.45 | 1,159.10 | 187,248 | 0.75 |
-| 250,000 | Go | 389.65 | 119.85 | 1,391.94 | 716,280 | 2.87 |
-| 250,000 | Erlang | 800.93 | 543.01 | 3,403.48 | 787,516 | 3.15 |
-| 250,000 | Node.js | 399.80 | 68.99 | 1,114.93 | 442,552 | 1.77 |
-| 500,000 | Alien | 404.12 | 222.30 | 2,142.27 | 330,780 | 0.66 |
-| 500,000 | Go | 787.42 | 237.03 | 2,805.89 | 1,424,848 | 2.85 |
-| 500,000 | Erlang | 1,654.53 | 1,049.05 | 6,768.03 | 1,483,032 | 2.97 |
-| 500,000 | Node.js | 847.76 | 121.72 | 2,654.01 | 693,092 | 1.39 |
+| 100,000 | Alien | 106.79 | 50.77 | 510.87 | 82,944 | 0.83 |
+| 100,000 | Go | 159.03 | 47.80 | 558.75 | 290,884 | 2.91 |
+| 100,000 | Erlang | 312.58 | 214.33 | 1,335.50 | 356,012 | 3.56 |
+| 100,000 | Node.js | 177.90 | 39.23 | 542.41 | 223,068 | 2.23 |
+| 250,000 | Alien | 204.99 | 114.62 | 1,084.36 | 182,064 | 0.73 |
+| 250,000 | Go | 380.64 | 120.10 | 1,401.62 | 715,336 | 2.86 |
+| 250,000 | Erlang | 788.80 | 528.43 | 3,324.83 | 788,892 | 3.16 |
+| 250,000 | Node.js | 387.11 | 68.33 | 1,102.45 | 442,656 | 1.77 |
+| 500,000 | Alien | 379.90 | 219.78 | 2,127.86 | 327,032 | 0.65 |
+| 500,000 | Go | 795.74 | 237.74 | 2,807.75 | 1,422,104 | 2.84 |
+| 500,000 | Erlang | 1,632.30 | 1,032.69 | 6,711.11 | 1,480,948 | 2.96 |
+| 500,000 | Node.js | 846.23 | 125.11 | 2,611.98 | 694,528 | 1.39 |
 
 | HTTP/3 (Alien only) | req/s | p50 (µs) | p99 (µs) |
 | --- | ---: | ---: | ---: |
-| GET | 24,686.71 | 157.70 | 256.25 |
-| 8 KiB echo | 6,700.86 | 566.36 | 984.90 |
+| GET | 13,153.26 | 296.90 | 484.99 |
+| 8 KiB echo | 5,133.91 | 755.43 | 1,446.70 |
 
-HTTP/3 rates use the median `elapsed_ns` for each workload. SentTree subtest medians are below.
+HTTP/3 rates use the median `elapsed_ns` for each workload. SentTree subtest medians are in the comparison below.
 
 </details>
 
 ### Before and after: Alien medians
 
-The [previous scorecard](https://github.com/yariv/alien/blob/b222af399/bench/acr/proto_bench/results.json) used base revision `d8a53c549`. The current scorecard uses `f0d7e4954`. Both ran on the same host with the same CPU pinning, worker counts, and baseline tool versions. The differences do not isolate the effect of any individual change. Percent changes use unrounded measurements; `https-psk` has no published baseline.
+The [previous scorecard](https://github.com/yariv/alien/blob/c0dde2213/bench/acr/proto_bench/results.json) used base revision `f0d7e4954`. The current scorecard uses `21cbfab35`. Both ran on the same host with the same CPU pinning, worker counts, and baseline tool versions. The differences do not isolate the effect of any individual change. Percent changes use unrounded measurements.
 
 <details>
 <summary>Comparison with the previous scorecard</summary>
 
-| Metric | Before (`d8a53c549`) | Current (`f0d7e4954`) | Change |
+| Metric | Before (`f0d7e4954`) | Current (`21cbfab35`) | Change |
 | --- | ---: | ---: | ---: |
-| `https` req/s | 219,547.48 | 235,152.49 | +7.11% |
-| `https` p99 (µs) | 465.89 | 443.75 | -4.75% |
-| `https` server VmHWM (KiB) | 20,960 | 25,096 | +19.73% |
-| `https-fresh` req/s | 2,546.88 | 3,756.73 | +47.50% |
-| `https-fresh` p99 (µs) | 1,875.82 | 1,399.52 | -25.39% |
-| `https-fresh` server VmHWM (KiB) | 12,160 | 10,056 | -17.30% |
-| `https-psk` req/s | n/a | 5,025.64 | n/a |
-| `grpc-tls` req/s | 121,305.57 | 136,462.53 | +12.49% |
-| `grpc-tls` p99 (µs) | 763.05 | 731.19 | -4.18% |
-| `grpc-tls` server VmHWM (KiB) | 9,432 | 13,724 | +45.50% |
-| `grpc-h2c` req/s | 139,365.95 | 143,213.70 | +2.76% |
-| `grpc-h2c` p99 (µs) | 630.20 | 608.68 | -3.42% |
-| `grpc-h2c` server VmHWM (KiB) | 6,452 | 10,112 | +56.73% |
-| `raft` commits/s | 85,031.03 | 94,171.29 | +10.75% |
-| `scale-100k` spawn to ready (ms) | 109.84 | 113.48 | +3.32% |
-| `scale-100k` release to sum (ms) | 48.45 | 46.38 | -4.27% |
-| `scale-100k` peak KiB/actor | 0.83 | 0.78 | -6.83% |
-| `scale-250k` spawn to ready (ms) | 215.99 | 214.50 | -0.69% |
-| `scale-250k` release to sum (ms) | 115.42 | 118.45 | +2.63% |
-| `scale-250k` peak KiB/actor | 0.78 | 0.75 | -3.90% |
-| `scale-500k` spawn to ready (ms) | 407.34 | 404.12 | -0.79% |
-| `scale-500k` release to sum (ms) | 230.67 | 222.30 | -3.63% |
-| `scale-500k` peak KiB/actor | 0.71 | 0.66 | -6.83% |
-| HTTP/3 GET req/s | 12,560.84 | 24,686.71 | +96.54% |
-| HTTP/3 8 KiB echo req/s | 3,328.13 | 6,700.86 | +101.34% |
-| SentTree construction + ACK depth 128 (ms) | 0.31 | 0.32 | +3.26% |
-| SentTree construction + ACK depth 512 (ms) | 0.69 | 0.84 | +22.70% |
-| SentTree construction + ACK depth 2,048 (ms) | 2.30 | 2.86 | +24.58% |
-| SentTree construction + ACK depth 8,192 (ms) | 12.92 | 14.43 | +11.71% |
+| `https` req/s | 235,152.49 | 240,470.71 | +2.26% |
+| `https` p99 (µs) | 443.75 | 409.32 | -7.76% |
+| `https` server VmHWM (KiB) | 25,096 | 14,628 | -41.71% |
+| `https-fresh` req/s | 3,756.73 | 3,741.52 | -0.40% |
+| `https-fresh` p99 (µs) | 1,399.52 | 1,341.77 | -4.13% |
+| `https-fresh` server VmHWM (KiB) | 10,056 | 9,748 | -3.06% |
+| `https-psk` req/s | 5,025.64 | 5,353.94 | +6.53% |
+| `https-psk` p99 (µs) | 1,127.73 | 1,095.21 | -2.88% |
+| `https-psk` server VmHWM (KiB) | 11,824 | 11,600 | -1.89% |
+| `grpc-tls` req/s | 136,462.53 | 138,348.28 | +1.38% |
+| `grpc-tls` p99 (µs) | 731.19 | 737.11 | +0.81% |
+| `grpc-tls` server VmHWM (KiB) | 13,724 | 10,788 | -21.39% |
+| `grpc-h2c` req/s | 143,213.70 | 162,741.44 | +13.64% |
+| `grpc-h2c` p99 (µs) | 608.68 | 660.31 | +8.48% |
+| `grpc-h2c` server VmHWM (KiB) | 10,112 | 8,840 | -12.58% |
+| `raft` commits/s | 94,171.29 | 95,010.15 | +0.89% |
+| `scale-100k` spawn to ready (ms) | 113.48 | 106.79 | -5.89% |
+| `scale-100k` release to sum (ms) | 46.38 | 50.77 | +9.46% |
+| `scale-100k` peak KiB/actor | 0.78 | 0.83 | +6.75% |
+| `scale-250k` spawn to ready (ms) | 214.50 | 204.99 | -4.43% |
+| `scale-250k` release to sum (ms) | 118.45 | 114.62 | -3.24% |
+| `scale-250k` peak KiB/actor | 0.75 | 0.73 | -2.77% |
+| `scale-500k` spawn to ready (ms) | 404.12 | 379.90 | -5.99% |
+| `scale-500k` release to sum (ms) | 222.30 | 219.78 | -1.13% |
+| `scale-500k` peak KiB/actor | 0.66 | 0.65 | -1.13% |
+| HTTP/3 GET req/s | 24,686.71 | 13,153.26 | -46.72% |
+| HTTP/3 8 KiB echo req/s | 6,700.86 | 5,133.91 | -23.38% |
+| SentTree construction + ACK depth 128 (ms) | 0.32 | 0.12 | -63.02% |
+| SentTree construction + ACK depth 512 (ms) | 0.84 | 0.20 | -76.23% |
+| SentTree construction + ACK depth 2,048 (ms) | 2.86 | 0.99 | -65.56% |
+| SentTree construction + ACK depth 8,192 (ms) | 14.43 | 7.14 | -50.54% |
 
 </details>
