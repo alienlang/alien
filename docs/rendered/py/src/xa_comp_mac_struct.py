@@ -520,6 +520,8 @@ def xa_ret_pred_head_p(p0):
     return xa_ret_pred_head_ctx_p(p0, None)
 
 # Splits a return refinement `(T (pred result ...))` under optional local `tpset` while leaving generic return types intact.
+# A quoted datum is a singleton type, never a predicate: split, `(Port 'foo)` dropped `Port`'s refinement for an
+# always-true `'foo`, and `(i64 'foo)` compiled while every `lambda` return of that shape was rejected.
 def xa_split_ret_refinement_tp(rawret, stbl, isstypes, tpset):
     if (pairp(rawret) and
         al_truthy(xa_proper_list_p(rawret)) and
@@ -529,7 +531,7 @@ def xa_split_ret_refinement_tp(rawret, stbl, isstypes, tpset):
         p0 = nth(1, rawret)
         res_is_tp = (al_bool((not (tpset is None))) and al_bool((not (xa_sb_has_p("result", tpset) is None))))
         ment_res = (xa_ret_mentions_result_p(p0) if (res_is_tp is None) else None)
-        if (pairp(p0) is None):
+        if ((pairp(p0) is None) or al_truthy(xa_sym_type_quote_p(p0))):
             return cons(rawret, None)
         elif symbolp(t0):
             ts = string_downcase(str(t0))
@@ -1255,7 +1257,9 @@ def xa_mac_ret_needs_p(hasret, rawret):
     else:
         return None
 
-# Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped.
+# Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped. A `defun` /
+# `defun-local` carrying refinement syntax (`xa-ref-needs-p`) needs it too: the pass runs `xa-ref-desugar`, and a
+# module a user-macro expansion had already flattened into `defun`s skipped it, so every inline spec failed.
 def xa_mac_top_needs_p(forms):
     if (forms is None):
         return None

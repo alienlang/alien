@@ -2964,7 +2964,8 @@ function xaeModEnvWithTpset(env, tpset) {
     al_at(env, 8n),
     al_at(env, 9n),
     al_at(env, 10n),
-    tpset
+    tpset,
+    al_vec_get_or(env, 12n, new Map())
   ];
 }
 
@@ -2987,10 +2988,10 @@ function xaeModRwType(texpr, tpset, env) {
   } else if (al_truthy(xaeT18bDynFormP(texpr))) {
     return xaeT18bModRwDynType(texpr, tpset, env);
   } else if (al_truthy(xaeT15RecordFormP(texpr))) {
-    return xaeT15ModRwRecord(texpr, tpset, env);
+    return xaeT15ModRwRecord(texpr, tpset, env, new Map());
   } else if ((al_truthy(xaeT12RefineShapeP(texpr)) &&
     al_truthy(xaeT12ModRefineBaseP(head(texpr), tpset, env)))) {
-    return cons(xaeModRwType(head(texpr), tpset, env), tail(texpr));
+    return xaeT12ModRwRtype(texpr, tpset, env, new Map());
   } else if ((pairp(texpr) && (xaeProperListLenLoop(texpr, 0n) >= 0n))) {
     const hd = head(texpr);
     const args = tail(texpr);
@@ -3116,13 +3117,23 @@ function xaeModAddSymsLex(xs, lex) {
 
 /**
  * Rewrites the optional type annotation on a let/let* binding LHS without renaming the bound variable; a malformed typed
- * binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it.
+ * binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it. The
+ * binder's own name is in scope for its spec, as in its check (`xae-eval-let-bnds-d`): left out, `(let (((lim (i64 p
+ * (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`. Mirrors the compiler's `xa-mod-rw-bnd-pair`.
  */
 function xaeModRwBndPair(b, lex, env) {
   if (pairp(b)) {
     const lhs = head(b);
     if ((pairp(lhs) && pairp(tail(lhs)))) {
-      return cons(head(lhs), cons(xaeModRwType(head(tail(lhs)), xaeModEnvTpset(env), env), tail(tail(lhs))));
+      const slex = (
+        (symbolp(head(lhs)) && (!(head(lhs) === null)))
+          ? mapPut(lex, stringDowncase(al_str(head(lhs))), true)
+          : lex
+      );
+      return cons(
+        head(lhs),
+        cons(xaeModRwTypeLex(head(tail(lhs)), xaeModEnvTpset(env), env, slex), tail(tail(lhs)))
+      );
     } else {
       return lhs;
     }
@@ -3241,7 +3252,7 @@ function xaeModRwParamsLoop(ps, lex, env, acc) {
  */
 function xaeModRwParamSpec(p, lex, env) {
   if ((pairp(p) && pairp(tail(p)))) {
-    const nt = xaeModRwType(head(tail(p)), xaeModEnvTpset(env), env);
+    const nt = xaeModRwTypeLex(head(tail(p)), xaeModEnvTpset(env), env, lex);
     const tl = tail(tail(p));
     if (pairp(tl)) {
       return cons(head(p), cons(nt, cons(xaeModRwExpr(head(tl), lex, env), tail(tl))));

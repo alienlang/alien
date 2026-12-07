@@ -2435,7 +2435,7 @@ def xa_jit_aln_prep_fast(uforms, embed, pm):
         forms = (xa_nvl_forms(uforms) if (not al_equal((flags & 1), 0)) else uforms)
         hasmod = al_bool((not al_equal((flags & 2), 0)))
         modded = (xa_expand_modules(forms) if al_truthy(hasmod) else forms)
-        expanded0 = (xa_expand_macros(modded) if al_truthy(hasmod) else (xa_expand_macros_body(modded, 0) if (not al_equal((flags & 4), 0)) else (xa_expand_macros_body(modded, 0) if al_truthy(xa_tr_needs_p(modded)) else modded)))
+        expanded0 = (xa_expand_macros(modded) if al_truthy(hasmod) else (xa_expand_macros_body(modded, 0) if (not al_equal((flags & 4), 0)) else (xa_expand_macros_body(modded, 0) if al_truthy(xa_tr_needs_p(modded)) else (xa_expand_macros_body(modded, 0) if al_truthy(xa_ref_needs_p(modded)) else modded))))
         expanded = xa_mod_localize_gen_privs(expanded0, pm)
         return cons(expanded, [uforms, expanded, pm])
 

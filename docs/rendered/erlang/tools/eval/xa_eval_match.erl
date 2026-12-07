@@ -2842,7 +2842,7 @@ xae_eval_program(Forms0, Genv) ->
     Smap1 = xae_t15_prescan_assocs(Expanded, xae_prescan_type_decls_loop(Expanded, xae_genv_structs(Genv))),
     _Smv = xae_smv_program(Expanded, Smap1),
     _Tchk = xae_validate_top_types(Expanded, Smap1),
-    _T12 = xae_t12_static_program(Expanded, Smap1),
+    _T12 = xae_t12_static_program(Expanded, Smap1, Privmap),
     ExpandedT15 = xae_t15_static_and_rewrite(Expanded, Smap1),
     Smap1d = xae_xat_prescan_defs(ExpandedT15, Smap1),
     G1 = xae_genv_with_structs(Genv, Smap1d),

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 247 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 253 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1532,6 +1532,7 @@ func xaTrLowerMethod(d any, trec any, tlow any, tdisp any, tycomp any, tydisp an
 	_res := func() any { if alTruthy(xaTrParamsBindResultP(ips)) { return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, " may not name a parameter result (result names the return value in contracts)"))))))) }() }; return true }()
 	tvs := xaTrHpsNames(hps, nil)
 	_p := xaTrChkParams(ips, nth(2, mrec), tp, tysym, mdisp, tdisp, tydisp, 0, ctx, tvs)
+	_cc := xaTrChkCtrCapture(xaNthSafe(6, mrec), nth(2, mrec), ips, mdisp, tdisp, tydisp, xaTrRefTn(ctx))
 	want := xaTrSubstTp(nth(3, mrec), tp, tysym)
 	_rt := func() any { if alEqual(xaTrTyKey(xaTrExpTy(rawret, tvs, ctx)), xaTrTyKey(want)) { return true }; return func() any { panic(alCat("Impl error: method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" for ", alCat(tydisp, alCat(" must return ", xaTrTyShow(want))))))))) }() }()
 	_ef := func() any {
@@ -1574,6 +1575,91 @@ func xaTrRevOnto(acc any, tail any) any {
 		return tail
 	} else {
 		return xaTrRevOnto(alTail(acc), alCons(alHead(acc), tail))
+	}
+}
+
+// Rejects an impl method parameter named like a function the trait's carried `requires` / `ensures` clauses call, or
+// like any other free name they read. The clauses run inside the impl method, where that parameter shadows the name: a
+// trait method refined with `Even`, or written `(requires (even-p y))` or `(requires (funcall even-p y))`, reached an
+// impl parameter `even-p` instead, waiving the contract or trapping "Not callable" on valid data. A trait parameter's
+// name is exempt, since the carried clause rebinds it to the impl argument in its slot (`xa-tr-ctr-binds`). `tn` holds
+// the unit's ADT variants (`xa-tr-ref-tn`), so a nullary variant `F1` in a carried `match` arm is a constructor, not a
+// pattern variable that hid the arm's `(F1)` call from the check.
+func xaTrChkCtrCapture(cs any, tps any, ips any, mdisp any, tdisp any, tydisp any, tn any) any {
+	tset := xaTrPnameSet(tps, nil)
+	iset := xaRefFvAddNames(ips, nil)
+	hit := xaTrCtrCaptureHit(cs, tset, iset, nil, tn)
+	vhit := func() any { if (hit == nil) { return xaTrCtrCaptureHit(cs, tset, iset, true, tn) }; return nil }()
+	if ((hit == nil) && (vhit == nil)) {
+		return true
+	} else {
+		panic(alCat("Impl error: a contract of method ", alCat(mdisp, alCat(" of trait ", alCat(tdisp, alCat(" carried onto its impl for ", alCat(tydisp, alCat(func() any { if (hit == nil) { return " references " }; return " calls " }(), alCat(func() any { if (hit == nil) { return vhit }; return hit }(), ", which an impl parameter of the same name shadows there; rename that parameter")))))))))
+	}
+}
+
+// Lowercase names of a trait method's parsed `(name . type)` parameters as a lookup set.
+func xaTrPnameSet(tps any, acc any) any {
+	if (pairp(tps) == nil) {
+		return acc
+	} else {
+		return xaTrPnameSet(alTail(tps), xaAvlPut(alHead(alHead(tps)), true, acc))
+	}
+}
+
+// First function name a `requires` / `ensures` clause of `cs` calls (or, with `refs`, first free name it calls or reads)
+// that an impl parameter of `iset` binds and no trait parameter of `tset` does, or nil.
+func xaTrCtrCaptureHit(cs any, tset any, iset any, refs any, tn any) any {
+	if (pairp(cs) == nil) {
+		return nil
+	} else if (pairp(alHead(cs)) &&
+		symbolp(alHead(alHead(cs))) &&
+		alTruthy(xaStrIn(stringDowncase(alStr(alHead(alHead(cs)))), "requires", "ensures"))) {
+		hit := xaTrCapturePreds(alTail(alHead(cs)), tset, iset, refs, tn)
+		if (hit == nil) {
+			return xaTrCtrCaptureHit(alTail(cs), tset, iset, refs, tn)
+		} else {
+			return hit
+		}
+	} else {
+		return xaTrCtrCaptureHit(alTail(cs), tset, iset, refs, tn)
+	}
+}
+
+// `xa-tr-ctr-capture-hit` over the predicates of one clause, each read for its free call heads (`xa-ref-hy-heads`) or,
+// with `refs`, for every free name, a function passed by value included (`xa-ref-free-refs`).
+func xaTrCapturePreds(ps any, tset any, iset any, refs any, tn any) any {
+	if (pairp(ps) == nil) {
+		return nil
+	} else {
+		ns := func() any { if alTruthy(refs) { return xaRefFreeRefs(alHead(ps), tn) }; return xaRefHyHeads(alHead(ps), tn) }()
+		hit := xaTrCaptureKey(xaAvlKeysStk([]any{ns}, nil), tset, iset)
+		if (hit == nil) {
+			return xaTrCapturePreds(alTail(ps), tset, iset, refs, tn)
+		} else {
+			return hit
+		}
+	}
+}
+
+// The unit's ADT variant names under `__data_var:`, the key the refinement scans read (`xa-ref-collect-vars`), as Pass
+// A records them under `" ?rtn"`, or nil.
+func xaTrRefTn(ctx any) any {
+	h := xaAvlGet(" ?rtn", ctx)
+	if (h == nil) {
+		return nil
+	} else {
+		return alTail(h)
+	}
+}
+
+// First key of `ks` that `iset` binds and `tset` does not, or nil.
+func xaTrCaptureKey(ks any, tset any, iset any) any {
+	if (ks == nil) {
+		return nil
+	} else if ((!(xaSbHasP(alHead(ks), iset) == nil)) && (xaSbHasP(alHead(ks), tset) == nil)) {
+		return alHead(ks)
+	} else {
+		return xaTrCaptureKey(alTail(ks), tset, iset)
 	}
 }
 
@@ -2533,10 +2619,12 @@ func xaTrChkSupers(notes any, ctx any) any {
 	}
 }
 
-// Pass A entry point: `(forms . ctx)` with traits validated, impls lowered and declarations removed.
+// Pass A entry point: `(forms . ctx)` with traits validated, impls lowered and declarations removed. The unit's ADT
+// variants ride in the context for the carried-contract capture check (`xa-tr-ref-tn`).
 func xaTrPassA(forms any, seedctx any) any {
 	_rsv := xaTrChkReserved(forms)
-	ctx0 := xaTrAliasEnv(forms, seedctx)
+	ctx00 := xaTrAliasEnv(forms, seedctx)
+	ctx0 := xaAvlPut(" ?rtn", xaRefCollectVars(forms, nil), ctx00)
 	r := xaTrdynPassA(
 		forms,
 		xaTrLowerLoop(forms, xaTrCollectTraits(forms, xaTrCollectTypes(forms, ctx0)), nil),

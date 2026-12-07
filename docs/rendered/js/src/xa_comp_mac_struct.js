@@ -660,7 +660,11 @@ function xaRetPredHeadP(p0) {
   return xaRetPredHeadCtxP(p0, null);
 }
 
-/** Splits a return refinement `(T (pred result ...))` under optional local `tpset` while leaving generic return types intact. */
+/**
+ * Splits a return refinement `(T (pred result ...))` under optional local `tpset` while leaving generic return types intact.
+ * A quoted datum is a singleton type, never a predicate: split, `(Port 'foo)` dropped `Port`'s refinement for an
+ * always-true `'foo`, and `(i64 'foo)` compiled while every `lambda` return of that shape was rejected.
+ */
 function xaSplitRetRefinementTp(rawret, stbl, isstypes, tpset) {
   if ((pairp(rawret) &&
     al_truthy(xaProperListP(rawret)) &&
@@ -670,7 +674,7 @@ function xaSplitRetRefinementTp(rawret, stbl, isstypes, tpset) {
     const p0 = nth(1n, rawret);
     const resIsTp = (al_bool((!(tpset === null))) && al_bool((!(xaSbHasP("result", tpset) === null))));
     const mentRes = ((resIsTp === null) ? xaRetMentionsResultP(p0) : null);
-    if ((pairp(p0) === null)) {
+    if (((pairp(p0) === null) || al_truthy(xaSymTypeQuoteP(p0)))) {
       return cons(rawret, null);
     } else if (symbolp(t0)) {
       const ts = stringDowncase(al_str(t0));
@@ -1512,7 +1516,11 @@ function xaMacRetNeedsP(hasret, rawret) {
   }
 }
 
-/** Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped. */
+/**
+ * Whole-program fast path deciding whether the struct/data/match/sugar expansion pass can be skipped. A `defun` /
+ * `defun-local` carrying refinement syntax (`xa-ref-needs-p`) needs it too: the pass runs `xa-ref-desugar`, and a
+ * module a user-macro expansion had already flattened into `defun`s skipped it, so every inline spec failed.
+ */
 function xaMacTopNeedsP(forms) {
   if ((forms === null)) {
     return null;

@@ -1,0 +1,317 @@
+;;; Incremental Bowyer-Watson cavities with exact predicates and an ideal exterior vertex.
+(module exp.hull3d_tet
+  (import result :as r)
+  (import exp.hull3d_pred :as p)
+  (import exp.hull3d_quickhull :as h)
+  (export Delaunay3 delaunay3-points delaunay3-tets delaunay3-neighbors hull3d-delaunay hull3d-verify-delaunay
+          Location3 location3-tet location3-weights hull3d-locate hull3d-interpolate)
+
+  ;; Positive tetrahedron rows and reciprocal neighbor rows, indexed by opposite corner.
+  (struct Delaunay3 (points f64-vec) (tets i32-vec) (neighbors i32-vec))
+  ;; A verified containing cell with four rounded barycentric weights in corner order.
+  (struct Location3 (tet int) (weights f64-vec))
+  ;; During construction the only ideal (infinite) vertex is -1, always in the last lane.
+  (struct Tet (a i64) (b i64) (c i64) (d i64))
+  ;; An ordered face is outward on its owning tetrahedron, including on exterior cells.
+  (struct Side (a i64) (b i64) (c i64))
+  ;; One or two packed face lanes with a shared unordered face key.
+  (struct Twins (first i64) (second i64))
+
+  ;; Accept only a fixnum in the checked index domain.
+  (def- vid? ((i int) (n i64)) -> bool (and (fixnump i) (fx>= i 0) (fx< i n)))
+
+  ;; Unwrap exact signs only after the public predicates have checked their arguments.
+  (def- unwrap ((s (r/Result int str))) -> i64
+    (match s ((r/Ok n) (if (fixnump n) (fx+ n 0) 0)) ((r/Err _) 0)))
+
+  ;; Four exact outward-wound faces of a positive tet (or an exterior cell).
+  (def- side ((s Tet) (i i64)) -> Side
+    (let ((a (tet-a s)) (b (tet-b s)) (c (tet-c s)) (d (tet-d s)))
+      (cond ((fx= i 0) (make-side b c d)) ((fx= i 1) (make-side a d c))
+            ((fx= i 2) (make-side a b d)) (t (make-side a c b)))))
+
+  ;; Minimum and maximum are used to sort three site identifiers without allocations.
+  (def- min-id ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; The ideal vertex sorts below every finite site.
+  (def- max-id ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Encode three 19-bit fields. The ideal id uses the otherwise unreachable largest tuple prefix.
+  (def- side-key ((s Side)) -> i64
+    (let* ((a (side-a s)) (b (side-b s)) (c (side-c s)) (lo (min-id a (min-id b c)))
+           (hi (max-id a (max-id b c))) (mid (fx- (fx+ (fx+ a b) c) (fx+ lo hi))))
+      (fx+ (fx+ (fxshl lo 38) (fxshl mid 19)) hi)))
+
+  ;; Cancel a pair shared by two removed cells, leaving only the cavity boundary.
+  (def- toggle ((rim (map i64 Side)) (s Side)) -> (map i64 Side)
+    (let ((k (side-key s))) (if (has rim k) (del rim k) (put rim k s))))
+
+  ;; The ideal sphere of an exterior cell is an outward halfspace, with a disk on its plane.
+  (def- conflicts? ((p0 f64-vec) (s Tet) (q i64)) -> bool
+    (let ((a (tet-a s)) (b (tet-b s)) (c (tet-c s)) (d (tet-d s)))
+      (if (fx>= d 0) (fx> (unwrap (p/sphere-at p0 a b c d q t)) 0)
+        (let ((t0 (unwrap (p/orient-at p0 a b c q))))
+          (or (fx> t0 0) (and (fx= t0 0) (fx> (unwrap (p/circle-at p0 a b c q)) 0)))))))
+
+  ;; Discover the global conflict cavity without a finite supertetrahedron.
+  (def- cut ((p0 f64-vec) (q i64) (ts (list Tet)) (keep (list Tet)) (rim (map i64 Side)) (nk i64))
+      -> (values (list Tet) (map i64 Side) i64)
+    (if (null ts) (values keep rim nk)
+      (let ((s (car ts)))
+        (if (conflicts? p0 s q)
+          (cut p0 q (cdr ts) keep (toggle (toggle (toggle (toggle rim (side s 0)) (side s 1)) (side s 2)) (side s 3)) nk)
+          (cut p0 q (cdr ts) (cons s keep) rim (fx+ nk 1))))))
+
+  ;; Join q to an outward cavity face. An even permutation places infinity last.
+  (def- join ((p0 f64-vec) (s Side) (q i64)) -> (? Tet)
+    (let ((a (side-a s)) (b (side-b s)) (c (side-c s)))
+      (cond ((fx< a 0) (make-tet c q b -1)) ((fx< b 0) (make-tet q c a -1))
+            ((fx< c 0) (make-tet q a b -1))
+            ((fx> (unwrap (p/orient-at p0 a c b q)) 0) (make-tet a c b q)) (t nil))))
+
+  ;; Reconnect the cavity star, refusing any nonpositive finite simplex.
+  (def- star ((p0 f64-vec) (q i64) (keys (list i64)) (rim (map i64 Side)) (keep (list Tet))) -> (? (list Tet))
+    (if (null keys) keep
+      (let ((s (join p0 (get rim (car keys)) q)))
+        (if (null s) nil (star p0 q (cdr keys) rim (cons s keep))))))
+
+  ;; Encode the original bits as an exact 24-byte key, canonicalizing both signed zeros.
+  (def- key-lane ((s strbuf) (v f64)) -> strbuf
+    (strbuf-push-f64! s (if (f64= v 0.0) 0.0 v)))
+
+  ;; The key is byte-exact and independent of decimal serialization.
+  (def- site-key ((p0 f64-vec) (i i64)) -> str
+    (let ((j (fx* i 3)))
+      (strbuf-to-str (key-lane (key-lane (key-lane (strbuf-new 24) (f64-vec-ref p0 j))
+                                         (f64-vec-ref p0 (fx+ j 1))) (f64-vec-ref p0 (fx+ j 2))))))
+
+  ;; Deduplicate all finite sites, assigning the original first occurrence to each coordinate.
+  (def- unique-sites ((p0 f64-vec) (i i64) (n i64) (seen (map str bool)) (ids !i32-vec) (m i64))
+      -> (values i32-vec i64)
+    (if (fx= i n) (values (shuffle ids (fx- m 1) 73244475) m)
+      (let ((k (site-key p0 i)))
+        (if (has seen k) (unique-sites p0 (fx+ i 1) n seen ids m)
+          (unique-sites p0 (fx+ i 1) n (put seen k t) (i32-vec-set ids m i) (fx+ m 1))))))
+
+  ;; Deterministic Fisher-Yates order, using the same priorities for symbolic ties regardless of order.
+  (def- shuffle ((ids !i32-vec) (i i64) (state i64)) -> i32-vec
+    (if (fx<= i 0) ids
+      (let* ((s (fxand (fx+ (fx* 1664525 state) 1013904223) 4294967295)) (j (fxmod s (fx+ i 1)))
+             (a (i32-vec-ref ids i)) (b (i32-vec-ref ids j)))
+        (shuffle (i32-vec-set (i32-vec-set ids i b) j a) (fx- i 1) s))))
+
+  ;; The initial four ghost cells make all subsequent insertions use the same cavity operation.
+  (def- initial ((s Tet)) -> (list Tet)
+    (let ((a (tet-a s)) (b (tet-b s)) (c (tet-c s)) (d (tet-d s)))
+      (list s (make-tet b c d -1) (make-tet a d c -1) (make-tet a b d -1) (make-tet a c b -1))))
+
+  ;; An explicit worst-case predicate budget bounds work on adversarial clouds.
+  (def- insert-all ((p0 f64-vec) (ids i32-vec) (i i64) (n i64) (s Tet) (ts (list Tet)) (nt i64) (cap i64) (work i64))
+      -> (r/Result (list Tet) str)
+    (if (fx= i n) (r/Ok ts)
+      (let ((q (i32-vec-ref ids i)))
+        (cond ((or (fx= q (tet-a s)) (fx= q (tet-b s)) (fx= q (tet-c s)) (fx= q (tet-d s)))
+               (insert-all p0 ids (fx+ i 1) n s ts nt cap work))
+              ((fx< work nt) (r/Err "hull3d: cavity work limit"))
+              (t (bind (keep rim nk) (cut p0 q ts nil (map) 0)
+                   (let ((total (fx+ nk (len rim))))
+                     (cond ((fx= (len rim) 0) (r/Err "hull3d: empty cavity"))
+                           ((fx> total cap) (r/Err "hull3d: tetrahedron limit"))
+                           (t (let ((new (star p0 q (map-keys rim) rim keep)))
+                                (if (null new) (r/Err "hull3d: nonpositive cavity cone")
+                                  (insert-all p0 ids (fx+ i 1) n s new total cap (fx- work nt)))))))))))))
+
+  ;; Discard exterior cells and count the finite ones before packing.
+  (def- finite-tets ((ts (list Tet)) (out (list Tet)) (n i64)) -> (values (list Tet) i64)
+    (cond ((null ts) (values out n)) ((fx< (tet-d (car ts)) 0) (finite-tets (cdr ts) out n))
+          (t (finite-tets (cdr ts) (cons (car ts) out) (fx+ n 1)))))
+
+  ;; Pack exactly four cells lanes for each retained positive tet.
+  (def- pack ((ts (list Tet)) (i i64) (out !i32-vec)) -> i32-vec
+    (if (null ts) out
+      (let ((a (car ts)))
+        (pack (cdr ts) (fx+ i 4)
+          (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set out i (tet-a a)) (fx+ i 1) (tet-b a))
+            (fx+ i 2) (tet-c a)) (fx+ i 3) (tet-d a))))))
+
+  ;; Read a cell whose lanes have been individually checked or written locally.
+  (def- read-tet ((v i32-vec) (i i64)) -> Tet
+    (make-tet (i32-vec-ref v i) (i32-vec-ref v (fx+ i 1)) (i32-vec-ref v (fx+ i 2)) (i32-vec-ref v (fx+ i 3))))
+
+  ;; Index faces, rejecting a third incident tetrahedron before emitting adjacency.
+  (def- index-faces ((v i32-vec) (i i64) (es (map i64 Twins))) -> (? (map i64 Twins))
+    (if (fx= i (len v)) es
+      (let* ((k (side-key (side (read-tet v (fxand i -4)) (fxand i 3)))) (a (get-or es k nil)))
+        (cond ((null a) (index-faces v (fx+ i 1) (put es k (make-twins i -1))))
+              ((fx>= (twins-second a) 0) nil)
+              (t (index-faces v (fx+ i 1) (put es k (make-twins (twins-first a) i))))))))
+
+  ;; Pack the other tetrahedron into each opposite-corner lane.
+  (def- pack-twins ((keys (list i64)) (es (map i64 Twins)) (out !i32-vec)) -> i32-vec
+    (if (null keys) out
+      (let* ((e (get es (car keys))) (a (twins-first e)) (b (twins-second e)))
+        (if (fx< b 0) (pack-twins (cdr keys) es out)
+          (pack-twins (cdr keys) es (i32-vec-set (i32-vec-set out a (fxshr b 2)) b (fxshr a 2)))))))
+
+  ;; Materialize finite cells and reciprocal twins only after all cell counts are known.
+  (def- finish ((pts f64-vec) (ts (list Tet)) (cap i64) (work i64)) -> (r/Result Delaunay3 str)
+    (bind (fs n) (finite-tets ts nil 0)
+      (if (or (fx= n 0) (fx> n cap) (fx> (fx* 4 n) work)) (r/Err "hull3d: finite cell limit")
+        (let* ((v (pack fs 0 (i32-vec-make (fx* 4 n) 0))) (es (index-faces v 0 (map))))
+          (if (null es) (r/Err "hull3d: nonmanifold cavity output")
+            (r/Ok (make-delaunay3 pts v (pack-twins (map-keys es) es (i32-vec-make (len v) -1)))))))))
+
+  ;; Exact incremental Delaunay tetrahedralization with deterministic insertion and lift SoS.
+  (def (hull3d-delaunay a) ((pts f64-vec) (l a)) -> (r/Result Delaunay3 str)
+    (match (h/hull3d-seed pts l)
+      ((r/Err e) (r/Err e))
+      ((r/Ok ids) (let* ((n (fx/ (len pts) 3)) (cap (h/cell-limit l)) (budget (h/work-limit l)) (s (read-tet ids 0)))
+        (if (or (fx< cap 5) (fx> (fx* n 4) budget)) (r/Err "hull3d: mesh allocation limit")
+          (bind (unique nu) (unique-sites pts 0 n (map) (i32-vec-make n 0) 0)
+            (match (insert-all pts unique 0 nu s (initial s) 5 cap (fx- budget (fx* n 4)))
+              ((r/Err e) (r/Err e)) ((r/Ok ts) (finish pts ts cap budget)))))))))
+
+  ;; Validate container shapes first. Query paths validate only checked cells as they are read.
+  (def- (shape? a b) ((m a) (l b)) -> bool
+    (and (delaunay3-p m) (vecp m) (fx= (len m) 4) (equal (at m 0) '__struct_exp.hull3d_tet/delaunay3)
+         (f64-vecp (at m 1)) (i32-vecp (at m 2)) (i32-vecp (at m 3))
+         (let ((p0 (len (at m 1))) (t0 (len (at m 2))))
+           (and (fx>= p0 12) (fx= (fxmod p0 3) 0) (fx<= p0 (fx* 3 (h/point-limit l))) (fx<= p0 (h/work-limit l))
+                (fx>= t0 4) (fx= (fxand t0 3) 0) (fx<= t0 (fx* 4 (h/cell-limit l))) (fx<= t0 (h/work-limit l))
+                (fx= t0 (len (at m 3)))))))
+
+  ;; Recover the typed cell buffers only after their raw shapes have been checked.
+  (def- (as-mesh a) ((x a)) -> Delaunay3 (let ((v (if (eq 0 1) 0 x))) v))
+
+  ;; Reject every invalid integer lane before constructing a local cell record.
+  (def- cell-ok? ((v i32-vec) (i i64) (n i64)) -> bool
+    (and (vid? (i32-vec-ref v i) n) (vid? (i32-vec-ref v (fx+ i 1)) n)
+         (vid? (i32-vec-ref v (fx+ i 2)) n) (vid? (i32-vec-ref v (fx+ i 3)) n)))
+
+  ;; Check all site indices before constructing an auxiliary face map.
+  (def- indices? ((v i32-vec) (i i64) (n i64)) -> bool
+    (or (fx= i (len v)) (and (cell-ok? v i n) (indices? v (fx+ i 4) n))))
+
+  ;; Exact raw in-sphere test for every site, without using the tie-breaking construction rule.
+  (def- empty? ((p0 f64-vec) (s Tet) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (fx<= (unwrap (p/sphere-at p0 (tet-a s) (tet-b s) (tet-c s) (tet-d s) i nil)) 0)
+                       (empty? p0 s (fx+ i 1) n))))
+
+  ;; Check a boundary face is a supporting triangle of the full set.
+  (def- supporting? ((p0 f64-vec) (s Side) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (fx<= (unwrap (p/orient-at p0 (side-a s) (side-b s) (side-c s) i)) 0)
+                       (supporting? p0 s (fx+ i 1) n))))
+
+  ;; Confirm reversed winding across each paired face, and check all boundary planes.
+  (def- glue? ((p0 f64-vec) (v i32-vec) (a0 i32-vec) (es (map i64 Twins)) (i i64) (n i64)) -> bool
+    (if (fx= i (len v)) t
+      (let* ((s (side (read-tet v (fxand i -4)) (fxand i 3))) (e (get es (side-key s)))
+             (j (if (fx= i (twins-first e)) (twins-second e) (twins-first e))) (given (i32-vec-ref a0 i)))
+        (and (fixnump given)
+             (if (fx< j 0) (and (fx= given -1) (supporting? p0 s 0 n))
+               (and (fx= given (fxshr j 2)) (not (fx= (fxshr j 2) (fxshr i 2)))
+                    (opposite? s (side (read-tet v (fxand j -4)) (fxand j 3)))))
+             (glue? p0 v a0 es (fx+ i 1) n)))))
+
+  ;; Equal triples, oppositely wound up to cyclic rotation.
+  (def- opposite? ((s Side) (t0 Side)) -> bool
+    (let ((a (side-a s)) (b (side-b s)) (x (side-a t0)) (y (side-b t0)) (z (side-c t0)))
+      (cond ((fx= a x) (fx= b z)) ((fx= a y) (fx= b x)) (t (fx= b y)))))
+
+  ;; Check every signed six-volume and circumsphere while summing exact scaled volumes.
+  (def- verify-cells ((p0 f64-vec) (g (vec int)) (v i32-vec) (i i64) (n i64) (six int)) -> (r/Result int str)
+    (if (fx= i (len v)) (r/Ok six)
+      (let ((s (read-tet v i)))
+        (match (p/exact-det-at g (tet-a s) (tet-b s) (tet-c s) (tet-d s))
+          ((r/Err err) (r/Err err))
+          ((r/Ok a) (if (and (> a 0) (empty? p0 s 0 n))
+                      (verify-cells p0 g v (fx+ i 4) n (+ six a)) (r/Ok -1)))))))
+
+  ;; Compare integers in identical units, not two potentially underflowed binary64 volumes.
+  (def- (verify-volume a) ((p0 f64-vec) (v i32-vec) (n i64) (l a)) -> (r/Result bool str)
+    (match (p/grid-exponent p0)
+      ((r/Err e) (r/Err e))
+      ((r/Ok exp) (match (p/grid-integers p0 exp)
+        ((r/Err e) (r/Err e))
+        ((r/Ok g) (match (verify-cells p0 g v 0 n 0)
+          ((r/Err e) (r/Err e))
+          ((r/Ok s) (if (<= s 0) (r/Ok nil)
+            (match (h/hull3d-convex-hull p0 l)
+              ((r/Err e) (r/Err e))
+              ((r/Ok ch) (match (h/hull-six-volume ch l exp) ((r/Err e) (r/Err e)) ((r/Ok hv) (r/Ok (= s hv))))))))))))))
+
+  ;; Independent certificates for orientation, neighbors, supporting boundary, empty spheres and exact volume.
+  (def (hull3d-verify-delaunay a b) ((m a) (l b)) -> (r/Result bool str)
+    (if (not (and (shape? m l) (h/cloud-valid? (delaunay3-points (as-mesh m)) l))) (r/Err "hull3d: invalid tetrahedral mesh")
+      (let* ((p0 (delaunay3-points (as-mesh m))) (v (delaunay3-tets (as-mesh m))) (a0 (delaunay3-neighbors (as-mesh m))) (n (fx/ (len p0) 3)))
+        (cond ((fx> (fx* n (fx+ (len v) (fxshr (len v) 2))) (h/work-limit l)) (r/Err "hull3d: verification work limit"))
+              ((not (indices? v 0 n)) (r/Err "hull3d: invalid tetrahedron index"))
+              (t (let ((es (index-faces v 0 (map))))
+                   (if (and (not (null es)) (glue? p0 v a0 es 0 n)) (verify-volume p0 v n l) (r/Ok nil))))))))
+
+  ;; Return the first violated exact face at a query, or -1 when all faces contain it.
+  (def- exit-face ((p0 f64-vec) (s Tet) (q f64-vec) (i i64)) -> (r/Result int str)
+    (if (fx= i 4) (r/Ok -1)
+      (let ((a (side s i)))
+        (match (p/orient-query-at p0 (side-a a) (side-b a) (side-c a) q)
+          ((r/Err e) (r/Err e)) ((r/Ok z) (if (> z 0) (r/Ok i) (exit-face p0 s q (fx+ i 1))))))))
+
+  ;; Check a traversed cell's data before any arithmetic on the packed integer lanes.
+  (def- query-cell ((p0 f64-vec) (v i32-vec) (q f64-vec) (i i64)) -> (r/Result int str)
+    (let ((j (fxshl i 2)))
+      (if (not (cell-ok? v j (fx/ (len p0) 3))) (r/Err "hull3d: invalid query cell")
+        (let ((s (read-tet v j)))
+          (if (fx<= (unwrap (p/orient-at p0 (tet-a s) (tet-b s) (tet-c s) (tet-d s))) 0) (r/Err "hull3d: invalid query orientation")
+            (exit-face p0 s q 0))))))
+
+  ;; Linear fallback makes the walk total even if a direction cycles or a boundary is reached.
+  (def- scan ((p0 f64-vec) (v i32-vec) (q f64-vec) (i i64) (n i64)) -> (r/Result int str)
+    (if (fx= i n) (r/Err "hull3d: point outside mesh")
+      (match (query-cell p0 v q i)
+        ((r/Err e) (r/Err e)) ((r/Ok f) (if (= f -1) (r/Ok i) (scan p0 v q (fx+ i 1) n))))))
+
+  ;; A step cap and immediate backtrack check bound malformed cycles without per-query scratch.
+  (def- walk ((p0 f64-vec) (v i32-vec) (adj i32-vec) (q f64-vec) (i i64) (prior i64) (n i64) (fuel i64)) -> (r/Result int str)
+    (if (fx= fuel 0)
+      (scan p0 v q 0 n)
+      (match (query-cell p0 v q i)
+        ((r/Err e) (r/Err e))
+        ((r/Ok f)
+          (cond
+            ((= f -1) (r/Ok i))
+            ((and (fixnump f) (fx>= f 0) (fx< f 4))
+             (let ((j (i32-vec-ref adj (fx+ (fxshl i 2) f))))
+               (cond ((not (fixnump j)) (r/Err "hull3d: non-fixnum neighbor"))
+                     ((or (fx= j prior) (fx= j i) (fx= j -1)) (scan p0 v q 0 n))
+                     ((vid? j n) (walk p0 v adj q j i n (fx- fuel 1)))
+                     (t (r/Err "hull3d: invalid neighbor")))))
+            (t (r/Err "hull3d: invalid opposite face")))))))
+
+  ;; Start from a checked index, including for wide public integer inputs.
+  (def- (find-cell a b) ((m a) (q f64-vec) (start int) (l b)) -> (r/Result int str)
+    (if (not (shape? m l)) (r/Err "hull3d: invalid mesh layout")
+      (let* ((v (delaunay3-tets (as-mesh m))) (n (fxshr (len v) 2)))
+        (if (and (fixnump start) (vid? start n))
+          (walk (delaunay3-points (as-mesh m)) v (delaunay3-neighbors (as-mesh m)) q start -2 n (min-id n 128)) (r/Err "hull3d: invalid start cell")))))
+
+  ;; Build exact barycentric ratios only after the exact walk confirms containment.
+  (def (hull3d-locate a b c) ((m a) (query b) (start int) (l c)) -> (r/Result Location3 str)
+    (match (p/point3-coordinates query)
+      ((r/Err e) (r/Err e))
+      ((r/Ok q) (match (find-cell m q start l)
+        ((r/Err e) (r/Err e))
+        ((r/Ok i) (if (fixnump i)
+          (let ((s (read-tet (delaunay3-tets (as-mesh m)) (fxshl i 2))))
+            (match (p/barycentric-at (delaunay3-points (as-mesh m)) (tet-a s) (tet-b s) (tet-c s) (tet-d s) q)
+              ((r/Err e) (r/Err e)) ((r/Ok w) (r/Ok (make-location3 i w)))))
+          (r/Err "hull3d: invalid location")))))))
+
+  ;; Evaluate the selected cell's affine interpolant with exact ratios before rounding once.
+  (def (hull3d-interpolate a b c) ((m a) (query b) (values0 f64-vec) (start int) (l c)) -> (r/Result f64 str)
+    (match (p/point3-coordinates query)
+      ((r/Err e) (r/Err e))
+      ((r/Ok q) (match (find-cell m q start l)
+        ((r/Err e) (r/Err e))
+        ((r/Ok i) (if (and (fixnump i) (fx= (len values0) (fx/ (len (delaunay3-points (as-mesh m))) 3)))
+          (let ((s (read-tet (delaunay3-tets (as-mesh m)) (fxshl i 2))))
+            (p/interpolate-at (delaunay3-points (as-mesh m)) (tet-a s) (tet-b s) (tet-c s) (tet-d s) q values0))
+          (r/Err "hull3d: invalid interpolation field"))))))))

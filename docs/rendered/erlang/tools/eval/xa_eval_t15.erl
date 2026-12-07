@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 230 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xae_t15_kw_sym_p/1, xae_t15_record_head_p/1, xae_t15_record_form_p/1, xae_t15_assoc_form_p/1, xae_t15_chk_no_lead_space/1, xae_t15_chk_decl_type_name/2, xae_t15_impl_par_form_p/1, xae_t15_parse_where_tail/3, xae_t15_merge_unary_wcons/3, xae_t15_parse_record/1, xae_t15_validate_record/7, xae_t15_record_type_expr_p/3, xae_t15_alias_refs_record/4, xae_t15_expand_record_in/6, xae_t15_norm_record/3, xae_t15_rec_ok_p/3, xae_t15_rec_refine_preds/4, xae_t15_mod_add_trait_assocs/2, xae_t15_mod_rw_record/3, xae_t15_mod_rw_assoc_decl/4, xae_t15_mod_rw_assoc_bind/2, xae_t15_mod_rw_where_list/3, xae_t15_mp_trait_p/1, xae_t15_trec_tps/1, xae_t15_trec_assocs/1, xae_t15_trait_needs_mp_p/1, xae_t15_impl_needs_mp_p/2, xae_t15_prescan_assocs/2, xae_t15_lookup_assoc/2, xae_t15_assoc_proj_valid_p/5, xae_t15_assoc_proj_shape_p/4, xae_t15_eval_trait/2, xae_t15_tuple_key/1, xae_t15_eval_impl/2, xae_t15_disp_mp/7, xae_t15_validate_where_cons/4, xae_t15_chk_def_hdr_and_body/9, xae_t15_static_and_rewrite/2, xae_t15_ty_norm_str/1, xae_t15_infer_arg_tys/4, xae_t15_eval_assoc_proj/3, xae_t15_all_tps_bound_p/2]).
+-export([xae_t15_kw_sym_p/1, xae_t15_record_head_p/1, xae_t15_record_form_p/1, xae_t15_assoc_form_p/1, xae_t15_chk_no_lead_space/1, xae_t15_chk_decl_type_name/2, xae_t15_impl_par_form_p/1, xae_t15_parse_where_tail/3, xae_t15_merge_unary_wcons/3, xae_t15_parse_record/1, xae_t15_validate_record/7, xae_t15_record_type_expr_p/3, xae_t15_alias_refs_record/4, xae_t15_expand_record_in/6, xae_t15_norm_record/3, xae_t15_rec_ok_p/3, xae_t15_rec_refine_preds/4, xae_t15_mod_add_trait_assocs/2, xae_t15_mod_rw_record/4, xae_t15_mod_rw_assoc_decl/4, xae_t15_mod_rw_assoc_bind/2, xae_t15_mod_rw_where_list/3, xae_t15_mp_trait_p/1, xae_t15_trec_tps/1, xae_t15_trec_assocs/1, xae_t15_trait_needs_mp_p/1, xae_t15_impl_needs_mp_p/2, xae_t15_prescan_assocs/2, xae_t15_lookup_assoc/2, xae_t15_assoc_proj_valid_p/5, xae_t15_assoc_proj_shape_p/4, xae_t15_eval_trait/2, xae_t15_tuple_key/1, xae_t15_eval_impl/2, xae_t15_disp_mp/7, xae_t15_validate_where_cons/4, xae_t15_chk_def_hdr_and_body/9, xae_t15_static_and_rewrite/2, xae_t15_ty_norm_str/1, xae_t15_infer_arg_tys/4, xae_t15_eval_assoc_proj/3, xae_t15_all_tps_bound_p/2]).
 
 %% True when `s` is a keyword symbol name (`:foo`, length >= 2).
 % -spec xae_t15_kw_sym_p(string()) -> boolean().
@@ -780,13 +780,14 @@ xae_t15_mod_add_assocs_loop(Items, Ar, Typmap) ->
             end
     end.
 
-%% Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening.
-xae_t15_mod_rw_record(Texpr, Tpset, Env) ->
-    al_cons(al_car(Texpr), xae_t15_mod_rw_rec_args(al_cdr(Texpr), Tpset, Env, nil)).
+%% Rewrites field types inside `(record ...)` / `(!record ...)` during module flattening, each through
+%% `xae-mod-rw-type-lex` under the lexical scope `lex` the record's own check sees (a parameter `lim` stays the local).
+xae_t15_mod_rw_record(Texpr, Tpset, Env, Lex) ->
+    al_cons(al_car(Texpr), xae_t15_mod_rw_rec_args(al_cdr(Texpr), Tpset, Env, Lex, nil)).
 
 %% Rewrites each record field entry while leaving keyword names, `:opt`, `&open`, and row variables unqualified.
 % local
-xae_t15_mod_rw_rec_args(Args, Tpset, Env, Acc) ->
+xae_t15_mod_rw_rec_args(Args, Tpset, Env, Lex, Acc) ->
     case (not (is_list(Args) andalso Args =/= [])) of
         true -> lists:reverse(Acc);
         false ->
@@ -799,7 +800,8 @@ xae_t15_mod_rw_rec_args(Args, Tpset, Env, Acc) ->
                             al_cdr(Args),
                             Tpset,
                             Env,
-                            al_cons([al_car(A), xae_mod_rw_type(al_car(al_cdr(A)), Tpset, Env)], Acc)
+                            Lex,
+                            al_cons([al_car(A), xae_mod_rw_type_lex(al_car(al_cdr(A)), Tpset, Env, Lex)], Acc)
                         );
                         false -> case ((N =:= 3) andalso
                             is_atom(al_car(al_cdr(A))) andalso
@@ -808,12 +810,13 @@ xae_t15_mod_rw_rec_args(Args, Tpset, Env, Acc) ->
                                 al_cdr(Args),
                                 Tpset,
                                 Env,
-                                al_cons([al_car(A), al_car(al_cdr(A)), xae_mod_rw_type(al_nth(2, A), Tpset, Env)], Acc)
+                                Lex,
+                                al_cons([al_car(A), al_car(al_cdr(A)), xae_mod_rw_type_lex(al_nth(2, A), Tpset, Env, Lex)], Acc)
                             );
-                            false -> xae_t15_mod_rw_rec_args(al_cdr(Args), Tpset, Env, al_cons(A, Acc))
+                            false -> xae_t15_mod_rw_rec_args(al_cdr(Args), Tpset, Env, Lex, al_cons(A, Acc))
                         end
                     end;
-                false -> xae_t15_mod_rw_rec_args(al_cdr(Args), Tpset, Env, al_cons(A, Acc))
+                false -> xae_t15_mod_rw_rec_args(al_cdr(Args), Tpset, Env, Lex, al_cons(A, Acc))
             end
     end.
 

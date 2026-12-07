@@ -2881,7 +2881,7 @@ func xaeEvalProgram(forms0 any, genv any) (any, any) {
 	smap1 := xaeT15PrescanAssocs(expanded, xaePrescanTypeDeclsLoop(expanded, xaeGenvStructs(genv)))
 	_smv := xaeSmvProgram(expanded, smap1)
 	_tchk := xaeValidateTopTypes(expanded, smap1)
-	_t12 := xaeT12StaticProgram(expanded, smap1)
+	_t12 := xaeT12StaticProgram(expanded, smap1, privmap)
 	expandedT15 := xaeT15StaticAndRewrite(expanded, smap1)
 	smap1d := xaeXatPrescanDefs(expandedT15, smap1)
 	g1 := xaeGenvWithStructs(genv, smap1d)

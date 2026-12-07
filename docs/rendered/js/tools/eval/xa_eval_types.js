@@ -804,8 +804,12 @@ function xaeExpandType(texpr, smap, tpset, submap, visiting) {
   return et;
 }
 
-/** Validates a surface type expression, expands all type aliases, and re-validates the expanded target type with `allow-val`. */
+/**
+ * Validates a surface type expression, expands all type aliases, and re-validates the expanded target type with `allow-val`.
+ * The written annotation alone is also checked for a refinement binder naming a type parameter (`xae-t12-chk-binder-tp-own`).
+ */
 function xaeValidateAndExpandTypeOpts(texpr, smap, tpset, effset, allowVal) {
+  xaeT12ChkBinderTpOwn(texpr, smap, tpset);
   xaeValidateTypeExpr(texpr, smap, tpset, effset, null, allowVal);
   const et = xaeExpandType(texpr, smap, tpset, new Map(), new Map());
   xaeValidateTypeExpr(et, smap, tpset, effset, null, allowVal);
@@ -1464,18 +1468,23 @@ function xaeOrTypeExprP(p0, smap, tpset) {
 
 /**
  * Separates a declared return type from an optional refinement predicate attached to a -> annotation: a Wave-T12
- * refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape.
+ * refinement (an alias such as `Port` or an inline `(i64 r (>= r 0))`) first, then the pre-T12 `(T pred)` shape,
+ * whose refined alias base contributes its own predicates too.
  */
 function xaeSplitRetRefinement(rawret, smap, tpset) {
   const t12 = xaeT12RetRefine(rawret, smap, tpset);
   if ((t12 === null)) {
-    return xaeSplitRetRefinementTp(rawret, smap, tpset);
+    return xaeT12RetAlias2(xaeSplitRetRefinementTp(rawret, smap, tpset), smap, tpset);
   } else {
     return t12;
   }
 }
 
-/** Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations. */
+/**
+ * Separates a declared return type from an optional refinement predicate (T pred) attached to -> annotations. A quoted
+ * datum is a singleton type, never a predicate, as the compiler's `xa-split-ret-refinement-tp` reads it, and neither is
+ * an element type reaching a refinement spec (`xae-t12-ctr-spec-p`), even one reading `result`.
+ */
 function xaeSplitRetRefinementTp(rawret, smap, tpset) {
   if ((pairp(rawret) && (xaeProperListLenLoop(rawret, 0n) === 2n))) {
     const t0 = head(rawret);
@@ -1512,7 +1521,7 @@ function xaeSplitRetRefinementTp(rawret, smap, tpset) {
       (!al_truthy(t0NonAtomic)) &&
       al_eq(p0, sym("result")))) {
       return cons(t0, p0);
-    } else if ((!pairp(p0))) {
+    } else if (((!pairp(p0)) || al_truthy(xaeT12QuoteTypeP(p0)))) {
       return cons(rawret, null);
     } else if ((symbolp(t0) && (!(t0 === null)))) {
       const ts = stringDowncase(al_str(t0));
@@ -1531,8 +1540,9 @@ function xaeSplitRetRefinementTp(rawret, smap, tpset) {
         al_equal(ts, "!map") ||
         al_equal(ts, "pair") ||
         al_equal(ts, "future"))) {
-        if ((al_truthy(hasRes) ||
-          (al_truthy(xaeRetPredHeadP(p0)) && (!(al_truthy(xaeOrTypeExprP(p0, smap, tpset))))))) {
+        if (((al_truthy(hasRes) ||
+            (al_truthy(xaeRetPredHeadP(p0)) && (!(al_truthy(xaeOrTypeExprP(p0, smap, tpset)))))) &&
+          (!(al_truthy(xaeT12CtrSpecP(rawret, smap, tpset)))))) {
           return cons(t0, p0);
         } else {
           return cons(rawret, null);
@@ -2952,9 +2962,10 @@ function xaeChkReservedName(nm) {
 
 /**
  * Defines typed struct-field accessor (S-f) and functional updater (S-with-f) closures in global scope;
- * `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `nv` parameter.
+ * `fupds` carries each field's declared refinement invariants, rewritten onto the updater's `__xa_snv` parameter, and
+ * `tsc` is the generic struct's type scope those invariants are checked under (`xae-t12-tscope`).
  */
-function xaeDefstructFieldsLoop(nstr, fields, idx, genv, pts, cpts, rawi64, fupds) {
+function xaeDefstructFieldsLoop(nstr, fields, idx, genv, pts, cpts, rawi64, fupds, tsc) {
   if ((fields === null)) {
     return genv;
   } else {
@@ -2983,9 +2994,9 @@ function xaeDefstructFieldsLoop(nstr, fields, idx, genv, pts, cpts, rawi64, fupd
     const g2 = xaeEnvDefineGlobal(
       updsym,
       xaeMakeCloT(
-        [sym("v"), sym("nv")],
-        [[sym("__xae_b_vec-set"), sym("v"), idx, sym("nv")]],
-        null,
+        [sym("__xa_sv"), sym("__xa_snv")],
+        [[sym("__xae_b_vec-set"), sym("__xa_sv"), idx, sym("__xa_snv")]],
+        tsc,
         g1,
         al_str(updsym),
         (pairp(fupds) ? head(fupds) : null),
@@ -2996,7 +3007,7 @@ function xaeDefstructFieldsLoop(nstr, fields, idx, genv, pts, cpts, rawi64, fupd
       ),
       g1
     );
-    return xaeDefstructFieldsLoop(nstr, tail(fields), al_wrap((idx + 1n)), g2, tail(pts), tail(cpts), rawi64, (pairp(fupds) ? tail(fupds) : null));
+    return xaeDefstructFieldsLoop(nstr, tail(fields), al_wrap((idx + 1n)), g2, tail(pts), tail(cpts), rawi64, (pairp(fupds) ? tail(fupds) : null), tsc);
   }
 }
 
@@ -3093,7 +3104,7 @@ function xaeEvalDefstruct(args, genv) {
           ? xaeMakeCloT(
             fields,
             [cons(sym("__xae_b_vec"), cons([sym("quote"), tag], fields))],
-            null,
+            xaeT12Tscope(tpset),
             g1,
             al_str(mksym),
             freqs,
@@ -3127,7 +3138,7 @@ function xaeEvalDefstruct(args, genv) {
       ),
       g2
     );
-    const g4 = xaeDefstructFieldsLoop(nstr, fields, 1n, g3, pts, cpts, rawi64, fupds);
+    const g4 = xaeDefstructFieldsLoop(nstr, fields, 1n, g3, pts, cpts, rawi64, fupds, xaeT12Tscope(tpset));
     return [sname, g4];
   }
 }
@@ -3365,8 +3376,11 @@ function xaeDataValidateLoop(tstr, variants, k, smap, seen, acc, tpset) {
   }
 }
 
-/** Registers each validated ADT variant tag and defines its constructor, variant predicate, and field accessors. */
-function xaeDataCommitLoop(vspecs, baseTag, k, genv, aritiesRev, tpt) {
+/**
+ * Registers each validated ADT variant tag and defines its constructor, variant predicate, and field accessors; `tsc`
+ * is the generic ADT's type scope its constructors check field invariants under (`xae-t12-tscope`).
+ */
+function xaeDataCommitLoop(vspecs, baseTag, k, genv, aritiesRev, tpt, tsc) {
   if ((vspecs === null)) {
     return [reverse(aritiesRev), genv];
   } else {
@@ -3388,7 +3402,7 @@ function xaeDataCommitLoop(vspecs, baseTag, k, genv, aritiesRev, tpt) {
     const ctorBody = ((nf === 0n) ? [vtag] : cons(sym("__xae_b_vec"), cons(vtag, fields)));
     const g2 = xaeEnvDefineGlobal(
       vsym,
-      xaeMakeCloT(fields, [ctorBody], null, g1, vlow, al_at(spec, 3n), null, null, xaeOptPts(fpts), null),
+      xaeMakeCloT(fields, [ctorBody], tsc, g1, vlow, al_at(spec, 3n), null, null, xaeOptPts(fpts), null),
       g1
     );
     const g3 = xaeEnvDefineGlobal(
@@ -3413,7 +3427,7 @@ function xaeDataCommitLoop(vspecs, baseTag, k, genv, aritiesRev, tpt) {
       g2
     );
     const g4 = xaeDataFieldsLoop(vlow, fields, 1n, nf, vtag, g3, fpts, tpt);
-    return xaeDataCommitLoop(tail(vspecs), baseTag, al_wrap((k + 1n)), g4, cons(nf, aritiesRev), tpt);
+    return xaeDataCommitLoop(tail(vspecs), baseTag, al_wrap((k + 1n)), g4, cons(nf, aritiesRev), tpt, tsc);
   }
 }
 
@@ -3460,7 +3474,7 @@ function xaeEvalData(args, genv) {
             )
         )
       );
-      const [arities, g2] = xaeDataCommitLoop(vspecs, baseTag, 0n, g1, null, xaeStructPt(tlow));
+      const [arities, g2] = xaeDataCommitLoop(vspecs, baseTag, 0n, g1, null, xaeStructPt(tlow), xaeT12Tscope(xaeTparamSet(al_at(hinfo, 2n), new Map())));
       const nv = xaeProperListLenLoop(arities, 0n);
       const g3 = (
         (nv === 0n)

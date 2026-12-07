@@ -95,11 +95,20 @@ export function xaeTestT11Fix(): unknown {
                                   "Contract violation (requires) in sc: (> y 0)",
                                   xaeMakeEnvCt()
                                 ))
-                                  ? xaeAssertRun(
-                                    "t11-fix-impl-ret-refinement",
-                                    "(trait (Sc a) (sc ((x a)) -> i64))\n       (impl (Sc i64) (def sc ((x i64)) -> (i64 (>= result 0)) 7))\n       (sc 1)",
-                                    7n,
-                                    xaeMakeEnvCt()
+                                  ? (
+                                    al_truthy(xaeAssertRun(
+                                      "t11-fix-impl-ret-refinement",
+                                      "(trait (Sc a) (sc ((x a)) -> (i64 (>= result 0))))\n       (impl (Sc i64) (def sc ((x i64)) -> (i64 (>= result 0)) 7))\n       (sc 1)",
+                                      7n,
+                                      xaeMakeEnvCt()
+                                    ))
+                                      ? xaeAssertErrMsg(
+                                        "t11-fix-impl-ret-refinement-sig",
+                                        "(trait (Sc a) (sc ((x a)) -> i64))\n       (impl (Sc i64) (def sc ((x i64)) -> (i64 (>= result 0)) 7))\n       (sc 1)",
+                                        "Impl error: method sc of trait sc for i64 must return i64",
+                                        xaeMakeEnvCt()
+                                      )
+                                      : null
                                   )
                                   : null
                               )

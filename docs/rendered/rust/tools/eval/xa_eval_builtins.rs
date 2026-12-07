@@ -2593,7 +2593,8 @@ pub fn xae_mod_env_with_tpset(env: Vec<Val>, tpset: XaeStrSet) -> Vec<Val> {
         al_at(env, 8),
         al_at(env, 9),
         al_at(env, 10),
-        tpset
+        tpset,
+        al_vec_get_or(env, 12, HashMap::new())
     ]
 }
 
@@ -2614,10 +2615,10 @@ pub fn xae_mod_rw_type(texpr: Val, tpset: Val, env: Val) -> Val {
     } else if al_truthy(&(xae_t18b_dyn_form_p(texpr))) {
         xae_t18b_mod_rw_dyn_type(texpr, tpset, env)
     } else if al_truthy(&(xae_t15_record_form_p(texpr))) {
-        xae_t15_mod_rw_record(texpr, tpset, env)
+        xae_t15_mod_rw_record(texpr, tpset, env, HashMap::new())
     } else if (al_truthy(&(xae_t12_refine_shape_p(texpr))) &&
         al_truthy(&(xae_t12_mod_refine_base_p(head(texpr), tpset, env)))) {
-        cons(xae_mod_rw_type(head(texpr), tpset, env), tail(texpr))
+        xae_t12_mod_rw_rtype(texpr, tpset, env, HashMap::new())
     } else if (pairp(texpr) && (xae_proper_list_len_loop(texpr, 0) >= 0)) {
         let hd = head(texpr);
         let args = tail(texpr);
@@ -2740,14 +2741,21 @@ pub fn xae_mod_add_syms_lex(xs: Vec<Val>, lex: XaeStrSet) -> XaeStrSet {
 }
 
 /// Rewrites the optional type annotation on a let/let* binding LHS without renaming the bound variable; a malformed typed
-/// binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it.
+/// binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it. The
+/// binder's own name is in scope for its spec, as in its check (`xae-eval-let-bnds-d`): left out, `(let (((lim (i64 p
+/// (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`. Mirrors the compiler's `xa-mod-rw-bnd-pair`.
 pub fn xae_mod_rw_bnd_pair(b: Val, lex: Val, env: Val) -> Val {
     if pairp(b) {
         let lhs = head(b);
         if (pairp(lhs) && pairp(tail(lhs))) {
+            let slex = if (symbolp(head(lhs)) && (!head(lhs).is_none())) {
+                map_put(lex, string_downcase(head(lhs).to_string()), true)
+            } else {
+                lex
+            };
             cons(
                 head(lhs),
-                cons(xae_mod_rw_type(head(tail(lhs)), xae_mod_env_tpset(env), env), tail(tail(lhs)))
+                cons(xae_mod_rw_type_lex(head(tail(lhs)), xae_mod_env_tpset(env), env, slex), tail(tail(lhs)))
             )
         } else {
             lhs
@@ -2871,7 +2879,7 @@ pub fn xae_mod_rw_params_loop(ps: Val, lex: Val, env: Val, acc: Val) -> Val {
 /// `(x . T)`, extra elements, a dotted tail), like the compiler's xa-mod-rw-param-spec, so validation still rejects it.
 pub fn xae_mod_rw_param_spec(p: Val, lex: Val, env: Val) -> Val {
     if (pairp(p) && pairp(tail(p))) {
-        let nt = xae_mod_rw_type(head(tail(p)), xae_mod_env_tpset(env), env);
+        let nt = xae_mod_rw_type_lex(head(tail(p)), xae_mod_env_tpset(env), env, lex);
         let tl = tail(tail(p));
         if pairp(tl) {
             cons(head(p), cons(nt, cons(xae_mod_rw_expr(head(tl), lex, env), tail(tl))))
