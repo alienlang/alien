@@ -195,12 +195,13 @@
 
   ;; Batched io_uring pread of all projected columns for one row group in ONE single syscall!
   (def- read-rg-bufs-io ((rh i64) (fd i64) (lens (list i64)) (offs (list i64))) -> (res/Result (vec u8-vec) s/DwErr) (!fs-ro !try)
-    (if (null lens) (res/Ok (vec))
-      (if (fx> rh 0)
-        (match (res/from-try (xa-try (lambda () -> (vec u8-vec) (uring-ring-pread-u8 rh fd (apply vec lens) (apply vec offs)))))
-          ((res/Ok bufs) (res/Ok bufs))
-          ((res/Err msg) (res/Err (s/DwErrIo (cat "io_uring parquet pread failed: " msg)))))
-        (pread-seq-lp fd lens offs nil))))
+    (cond
+      ((null lens) (res/Ok (vec)))
+      ((fx> rh 0)
+       (match (res/from-try (xa-try (lambda () -> (vec u8-vec) (uring-ring-pread-u8 rh fd (apply vec lens) (apply vec offs)))))
+         ((res/Ok bufs) (res/Ok bufs))
+         ((res/Err msg) (res/Err (s/DwErrIo (cat "io_uring parquet pread failed: " msg))))))
+      (t (pread-seq-lp fd lens offs nil))))
 
   (def- pread-seq-lp ((fd i64) (lens (list i64)) (offs (list i64)) (acc (list u8-vec))) -> (res/Result (vec u8-vec) s/DwErr) (!fs-ro !try)
     (if (null lens) (res/Ok (apply vec (reverse acc)))
@@ -285,7 +286,8 @@
         (let ((mnc (pq/stats-null-count ch)))
           (and (not (null mnc)) (fixnump mnc) (fx= (fx+ mnc 0) 0)))))
 
-  ;; Check whether INT64 chunk's footer min/max are proven 61-bit fixnums (safe for bulk bytes-to-i64-vec!).
+  ;; Cheap footer pre-filter for the INT64 fast path: footer min/max must be 61-bit fixnums. A footer can lie,
+  ;; so the bulk-loaded lanes are re-verified by i64-lanes-fixnum-p before the chunk is accepted.
   (def- chunk-i64-fixnum-safe-p ((ch pqm/Chunk)) -> bool
     (match (pq/stats-min ch)
       ((pq/Int lo)
@@ -293,6 +295,14 @@
          ((pq/Int hi) (and (fixnump lo) (fixnump hi)))
          (_ nil)))
       (_ nil)))
+
+  ;; True iff every lane of v[i..n) is a 61-bit fixnum; a raw 64-bit lane outside the DW domain sends the chunk to
+  ;; the general decoder, which reports DwErrOverflow instead of handing a non-fixnum to the executors.
+  (def- i64-lanes-fixnum-p ((v i64-vec) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fixnump (i64-vec-ref v i)) (i64-lanes-fixnum-p v (fx+ i 1) n))
+      (t nil)))
 
   ;; Direct single-memcpy Parquet column chunk -> DwColChunk (returns nil to fall back to general pq/decode-chunk).
   (def- try-fast-decode-col-chunk ((ty s/DwType) (raw-s str) (ch pqm/Chunk) (sh-ch pqm/Chunk)
@@ -317,7 +327,9 @@
                       (off (if is-one (pqp/page-val-start (car ps)) 0)))
                  (cond
                    ((fx= pty 1) (c/ChunkI32 (bytes-to-i32-vec buf off rows) nil))
-                   ((fx= pty 2) (c/ChunkI64 (bytes-to-i64-vec buf off rows) nil))
+                   ((fx= pty 2)
+                    (let ((iv (bytes-to-i64-vec buf off rows)))
+                      (if (i64-lanes-fixnum-p iv 0 rows) (c/ChunkI64 iv nil) nil)))
                    (t (c/ChunkF64 (bytes-to-f64-vec buf off rows) nil)))))))))))
 
   ;; Decode ONE (rg, col-idx) slice directly into a DwColChunk (fast bulk memcpy path with full spec fallback!).
@@ -338,6 +350,9 @@
               ((res/Err msg) (res/Err (s/DwErrCorrupt (cat "parquet decode-chunk failed: " msg))))
               ((res/Ok pr) (cpq/dw-parquet-col-slice->chunk ty (car pr) 0 rows))))))))
 
+  ;; Zero-length placeholder for a projected-away column inside the decode workers (cheap to copy across pmap heaps);
+  ;; the fused paths read only predicate, group and aggregate columns, and fill-stripe-placeholders widens it for
+  ;; tables handed to the generic executor or to dw-parquet-scan-file-uring callers.
   (def- dummy-empty-col ((ty s/DwType)) -> c/DwColChunk
     (match ty
       (s/DwI32 (c/ChunkI32 (i32-vec-make 0 0) nil))
@@ -349,6 +364,65 @@
       (s/DwStrView (c/ChunkStrView (i64-vec-make 1 0) "" (i64-vec-make 0 0) nil))
       (s/DwBytes (c/ChunkBytes (i64-vec-make 1 0) "" nil))
       (_ (c/ChunkI64 (i64-vec-make 0 0) nil))))
+
+  ;; All-NULL placeholder with `rows` lanes for a projected-away column. The generic executor may materialize whole
+  ;; rows (for example the non-fast aggregate fallback), so every lane must exist even though the plan never reads it.
+  (def- null-filled-col ((ty s/DwType) (rows i64)) -> c/DwColChunk
+    (let ((bm (i64-vec-make (fx/ (fx+ rows 55) 56) 0)))
+      (match ty
+        (s/DwI32 (c/ChunkI32 (i32-vec-make rows 0) bm))
+        (s/DwDate32 (c/ChunkI32 (i32-vec-make rows 0) bm))
+        (s/DwF64 (c/ChunkF64 (f64-vec-make rows 0.0) bm))
+        (s/DwF32 (c/ChunkF32 (f32-vec-make rows 0.0) bm))
+        (s/DwBool (c/ChunkBool (u8-vec-make rows 0) bm))
+        (s/DwStrDict (c/ChunkStrDict (i32-vec-make rows 0) (pvec-push (pvec-empty) "") bm))
+        (s/DwStrView (c/ChunkStrView (i64-vec-make (fx+ rows 1) 0) "" (i64-vec-make rows 0) bm))
+        (s/DwBytes (c/ChunkBytes (i64-vec-make (fx+ rows 1) 0) "" bm))
+        (_ (c/ChunkI64 (i64-vec-make rows 0) bm)))))
+
+  ;; Chunk layout of a placeholder for ty: immutable all-NULL placeholders of one layout and row count are shared
+  ;; across every unread column and row group of a table.
+  (def- placeholder-kind ((ty s/DwType)) -> str
+    (match ty
+      (s/DwI32 "i32")
+      (s/DwDate32 "i32")
+      (s/DwF64 "f64")
+      (s/DwF32 "f32")
+      (s/DwBool "bool")
+      (s/DwStrDict "dict")
+      (s/DwStrView "view")
+      (s/DwBytes "bytes")
+      (_ "i64")))
+
+  ;; Column chunks of one decoded chunk with every unread column (pos-map < 0) swapped for a shared all-NULL
+  ;; placeholder; returns the columns and the updated (layout:rows) placeholder cache.
+  (def- fill-chunk-cols ((sc s/DwSchema) (pos-map i64-vec) (cols (pvec c/DwColChunk)) (rows i64) (ci i64) (nc i64)
+                         (cache (map str c/DwColChunk)) (acc (pvec c/DwColChunk)))
+      -> (pair (pvec c/DwColChunk) (map str c/DwColChunk))
+    (cond
+      ((fx>= ci nc) (cons acc cache))
+      ((fx>= (i64-vec-ref pos-map ci) 0)
+       (fill-chunk-cols sc pos-map cols rows (fx+ ci 1) nc cache (pvec-push acc (pvec-ref cols ci))))
+      (t
+       (let* ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) ci)))
+              (k (cat (placeholder-kind ty) ":" (str rows)))
+              (hit (get cache k))
+              (ph (if (null hit) (null-filled-col ty rows) hit)))
+         (fill-chunk-cols sc pos-map cols rows (fx+ ci 1) nc (put cache k ph) (pvec-push acc ph))))))
+
+  ;; Widens the zero-length placeholders of decoded stripes (one chunk each) into shared full-length all-NULL
+  ;; chunks after the decode workers return, so pmap never copies them and whole-row materialization stays in bounds.
+  (def- fill-stripe-placeholders ((sc s/DwSchema) (pos-map i64-vec) (sts (pvec c/DwStripe)) (i i64) (n i64)
+                                  (cache (map str c/DwColChunk)) (acc (pvec c/DwStripe))) -> (pvec c/DwStripe)
+    (if (fx>= i n)
+      acc
+      (let* ((st (pvec-ref sts i))
+             (rows (c/dwstripe-rows st))
+             (ch (pvec-ref (c/dwstripe-chunks st) 0))
+             (pr (fill-chunk-cols sc pos-map (c/dwchunk-cols ch) rows 0 (s/dw-schema-col-count sc) cache (pvec-empty)))
+             (st2 (c/make-dwstripe rows (pvec-push (pvec-empty) (c/make-dwchunk rows (car pr)))
+                                   (c/dwstripe-zones st) (c/dwstripe-blooms st) (c/dwstripe-dict-modes st))))
+        (fill-stripe-placeholders sc pos-map sts (fx+ i 1) n (cdr pr) (pvec-push acc st2)))))
 
   (def- decode-task-range ((sc s/DwSchema) (pf pq/File) (rgs (pvec i64)) (cols (pvec i64)) (n-cols i64)
                            (bufs (vec u8-vec)) (tab f64-vec) (lo i64) (hi i64)
@@ -603,7 +677,9 @@
         (let* ((wres (if (fx<= w 1)
                        (list (decode-wktask-to-tbl sc tab cv pos-map (car tasks)))
                        (pmap (lambda ((wt WkTask)) (decode-wktask-to-tbl sc tab cv pos-map wt)) tasks))))
-          (fold-tbl-stripes wres (pvec-empty))))))
+          (match (fold-tbl-stripes wres (pvec-empty))
+            ((res/Err e) (res/Err e))
+            ((res/Ok sts) (res/Ok (fill-stripe-placeholders sc pos-map sts 0 (pvec-len sts) (map) (pvec-empty)))))))))
 
   (def- append-st-pvec ((dst (pvec c/DwStripe)) (src (pvec c/DwStripe)) (i i64) (n i64)) -> (pvec c/DwStripe)
     (if (fx>= i n) dst (append-st-pvec (pvec-push dst (pvec-ref src i)) src (fx+ i 1) n)))

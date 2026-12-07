@@ -88,6 +88,30 @@
   (let ((r (alien env nil (list "--caps" "none" "--strict-types" opt "--file" (cat "tests/mvc/" name) "--run" "main"))))
     (report (cat name " " opt) (success-42 r) r failed)))
 
+;; Run a native suite with explicit flags, for suites whose imports rule out --caps none or --strict-types.
+(def- run-suite-flags ((env runner) (name str) (label str) (flags (list str)) (failed i64)) -> i64 (!io !exec)
+  (let ((r (alien env nil (append flags (list "--file" (cat "tests/mvc/" name) "--run" "main")))))
+    (report (cat name " " label) (success-42 r) r failed)))
+
+;; Build a native suite for aarch64-linux -O2 and run it under qemu-aarch64 ([SKIP], and not counted, without qemu).
+(def- run-suite-a64 ((env runner) (dir str) (qemu (? str)) (name str) (failed i64)) -> i64 (!io !exec)
+  (if (null qemu)
+    (progn (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found")) failed)
+    (let* ((bin (sh/path-join dir (cat name ".a64")))
+           (built (alien env nil (list "-O2" "--target" "aarch64-linux" "--file" (cat "tests/mvc/" name) "--bin" bin)))
+           (r (if (fx= (at built 0) 0) (timed env nil (list qemu bin "--call" "main")) built)))
+      (report (cat name " aarch64 -O2 (qemu-aarch64)") (success-42 r) r failed))))
+
+;; Run the R63 privacy, warehouse-projection and AI-prompt regressions in every optimization and GC64K mode.
+(def- run-privacy-r63 ((env runner) (dir str) (qemu (? str)) (failed i64)) -> i64 (!io !exec)
+  (let ((name "privacy_r63_regress_test.aln"))
+    (->> failed
+      (run-suite-flags env name "-O2" (list "-O2"))
+      (run-suite-flags env name "-O1" (list "-O1"))
+      (run-suite-flags env name "-O2 GC64K" (list "-O2" "--gc-size" "65536"))
+      (run-suite-flags env name "-O1 GC64K" (list "-O1" "--gc-size" "65536"))
+      (run-suite-a64 env dir qemu name))))
+
 ;; Run one live ACR suite sequentially. Disk fullstack fixtures get a private root through ALIEN_MVC_TEST_DIR.
 (def- run-acr ((env runner) (dir str) (name str) (opt str) (failed i64)) -> i64 (!io !fs !exec !try)
   (let* ((root (sh/path-join dir (cat "acr-" opt "-" name))) (made (sys-mkdir root))
@@ -222,8 +246,10 @@
              (r (run-suite env "mvc_w6_mail_pure_test.aln" "-O2" q))
              (s (run-suite env "mvc_w6_mail_pure_test.aln" "-O1" r))
              (u (run-acr env dir "mvc_w6_storage_mail_acr_test" "-O2" s))
-             (failed (run-cli env u))
-             (total (fx+ 29 (fx+ (len neg) (len wasm)))))
+             (qemu (sh/find-qemu-aarch64))
+             (v (run-privacy-r63 env dir qemu u))
+             (failed (run-cli env v))
+             (total (fx+ (fx+ 33 (if (null qemu) 0 1)) (fx+ (len neg) (len wasm)))))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
         (if (fx= failed 0) 0 1)))))
 

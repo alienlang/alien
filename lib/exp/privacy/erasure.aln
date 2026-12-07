@@ -103,16 +103,23 @@
   (def- encode-targets-json ((ts (list CleanupTarget))) -> str
     (targets->json-loop ts t "["))
 
-  ;; Decode vector of {"t":tid,"k":pk} JSON objects into CleanupTarget list.
+  ;; Exact fixnum stored under key k of a decoded target object, or nil when absent or not an integer: two distinct
+  ;; fallbacks expose a missing key, and fixnump rejects floats (json/get-int passes in-range floats through).
+  (def- (target-fixnum-field v) ((el v) (k str)) -> (? i64)
+    (let ((a (json/get-int el k 0)) (b (json/get-int el k 1)))
+      (if (and (fixnump a) (fixnump b) (fx= a b)) a nil)))
+
+  ;; Decode vector of {"t":tid,"k":pk} JSON objects into CleanupTarget list. Every fixnum round-trips (AlienDB row
+  ;; PKs may be negative), so a persisted target is never silently dropped from the sink cleanup worklist.
   (def- (decode-targets-loop v) ((xs (vec v)) (i i64) (n i64) (acc (list CleanupTarget)))
       -> (list CleanupTarget)
     (if (fx>= i n)
       (reverse acc)
       (let ((el (at xs i)))
         (if (mapp el)
-          (let ((tv (json/get-int el "t" -1))
-                (kv (json/get-int el "k" -1)))
-            (if (and (fx>= tv 0) (fx>= kv 0))
+          (let ((tv (target-fixnum-field el "t"))
+                (kv (target-fixnum-field el "k")))
+            (if (and (not (null tv)) (not (null kv)))
               (decode-targets-loop xs (fx+ i 1) n (cons (make-cleanuptarget tv kv) acc))
               (decode-targets-loop xs (fx+ i 1) n acc)))
           (decode-targets-loop xs (fx+ i 1) n acc)))))
@@ -226,32 +233,37 @@
   (def- rev-prepend-rows ((xs (list dbt/DbRow)) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
     (if (null xs) acc (rev-prepend-rows (cdr xs) (cons (car xs) acc))))
 
-  ;; Paginate db-pk-range across an entire table (page size 4096, O(N) rev-accumulate, zero 10k cutoff).
+  ;; Lowest AlienDB row key: row PKs span the whole 61-bit fixnum domain (they are not principal IDs, so they may be
+  ;; negative or exceed 2^52 - 1).
+  (def- PK-SCAN-MIN () -> i64 (fx- -1152921504606846975 1))
+  ;; Highest AlienDB row key (2^60 - 1).
+  (def- PK-SCAN-MAX () -> i64 1152921504606846975)
+
+  ;; Paginate db-pk-range across an entire table: every 61-bit row key, page size 4096, O(N) rev-accumulate.
   (def- scan-table-all-paged ((snap st/DbSnap) (tid i64) (lo-pk i64) (rev-acc (list dbt/DbRow)))
       -> (list dbt/DbRow)
-    (if (fx> lo-pk (pol/PRIVACY-MAX-ID))
-      (reverse rev-acc)
-      (let ((page (st/db-pk-range snap tid lo-pk (pol/PRIVACY-MAX-ID) 4096)))
-        (if (null page)
-          (reverse rev-acc)
-          (let* ((acc1 (rev-prepend-rows page rev-acc))
-                 (mx (page-max-pk page lo-pk)))
-            (if (fx< (len page) 4096)
-              (reverse acc1)
-              (scan-table-all-paged snap tid (fx+ mx 1) acc1)))))))
+    (let ((page (st/db-pk-range snap tid lo-pk (PK-SCAN-MAX) 4096)))
+      (if (null page)
+        (reverse rev-acc)
+        (let* ((acc1 (rev-prepend-rows page rev-acc))
+               (mx (page-max-pk page lo-pk)))
+          (if (or (fx< (len page) 4096) (fx>= mx (PK-SCAN-MAX)))
+            (reverse acc1)
+            (scan-table-all-paged snap tid (fx+ mx 1) acc1))))))
 
-  ;; Exported O(N) paginated full-table scan (eliminates fixed row cutoffs in app erasure collectors).
+  ;; Exported O(N) paginated full-table scan over every row key (no fixed row or key-range cutoff), so app erasure
+  ;; collectors see rows with negative or large PKs too.
   (def privacy-scan-table-all ((snap st/DbSnap) (tid i64)) -> (list dbt/DbRow)
     (match (st/db-table-by-id snap tid)
       ((res/Err _) nil)
-      ((res/Ok _) (scan-table-all-paged snap tid 0 nil))))
+      ((res/Ok _) (scan-table-all-paged snap tid (PK-SCAN-MIN) nil))))
 
   ;; Load all un-drained CleanupIntents (pass sink-bit = 0 for all pending, or SINK-SYNC/DW/ML).
   (def privacy-load-pending-intents ((snap st/DbSnap) (sink-bit i64)) -> (list CleanupIntent)
     (match (st/db-table-by-id snap (PRIVACY-JOURNAL-TABLE-ID))
       ((res/Err _) nil)
       ((res/Ok _)
-       (let ((rows (scan-table-all-paged snap (PRIVACY-JOURNAL-TABLE-ID) 0 nil)))
+       (let ((rows (scan-table-all-paged snap (PRIVACY-JOURNAL-TABLE-ID) (PK-SCAN-MIN) nil)))
          (filter-pending-loop rows sink-bit nil)))))
 
   ;; True iff ANY un-drained intent requires sink-bit (used for `dw-drain-pending` live fence).
@@ -329,7 +341,7 @@
                 (prev-ep (privacy-erasure-epoch snap subject-id))
                 (ep (fx+ prev-ep 1))
                 (erow (dbt/make-dbrow subject-id (vec (dbt/DbInt subject-id) (dbt/DbInt ep))))
-                (jrows (scan-table-all-paged snap (PRIVACY-JOURNAL-TABLE-ID) 0 nil))
+                (jrows (scan-table-all-paged snap (PRIVACY-JOURNAL-TABLE-ID) (PK-SCAN-MIN) nil))
                 (iid (next-intent-id-loop jrows 0))
                 (intent (make-cleanupintent iid subject-id "erasure" ep 0 targets required-sinks 0)))
            (match (st/db-txn-put tx (PRIVACY-ERASED-TABLE-ID) erow)
@@ -377,7 +389,7 @@
          (res/Err (dbt/DbErrConstraint "privacy-consent-revoke: required-sinks must be in 0..7")))
         (t
          (let* ((snap (st/dbtxn-staging-snap tx))
-                (jrows (scan-table-all-paged snap (PRIVACY-JOURNAL-TABLE-ID) 0 nil))
+                (jrows (scan-table-all-paged snap (PRIVACY-JOURNAL-TABLE-ID) (PK-SCAN-MIN) nil))
                 (iid (next-intent-id-loop jrows 0))
                 (intent (make-cleanupintent iid subject-id "consent_revoke"
                                             consent-epoch revoked-purpose-bit
