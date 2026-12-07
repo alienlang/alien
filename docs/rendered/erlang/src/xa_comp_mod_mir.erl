@@ -373,14 +373,16 @@ xa_air_par_compile_fns(Funcs, ModData, FnLblMap, DataMap, Cmod, FastRaP, Sst0) -
         false -> xa_air_compile_fns_loop(Funcs, FnLblMap, DataMap, Cmod, FastRaP, Sst0)
     end.
 
-%% Compile one native runtime routine on the live path, retaining any module data it emits.
+%% Compile one native runtime routine on the live path, keeping the module data it emits. It compiles against an empty
+%% data list, then stacks its items on `mod`'s, so FP pool reuse stays routine-local and matches its runtime template.
 xa_air_par_rt_compile_one(Form, TargetS, Sigs, FnLblMap, DataMap, Mod, Target) ->
     Afn = xa_air_rt_lower_routine_sigs(Form, TargetS, Sigs),
+    OldData = xa_cmod_xcmdata(Mod),
     Res = xa_be_x64_compile_fn_with_tgt(
         Afn,
         FnLblMap,
         DataMap,
-        Mod,
+        xa_cmod_upd(Mod, ':data', nil),
         nil,
         (not al_null(xa_cmod_sandbox_p(Mod))),
         Target
@@ -389,7 +391,8 @@ xa_air_par_rt_compile_one(Form, TargetS, Sigs, FnLblMap, DataMap, Mod, Target) -
         true -> error(al_cdr(Res));
         false ->
             Payload = al_cdr(Res),
-            NewMod = al_nth(1, Payload),
+            FnMod = al_nth(1, Payload),
+            NewMod = xa_cmod_upd(FnMod, ':data', xa_append_fast(xa_cmod_xcmdata(FnMod), OldData)),
             Ir = al_car(Payload),
             Opt = case al_truthy(xa_cmod_sandbox_p(NewMod)) of
                 true -> xa_peephole_for_mod(Ir, NewMod);
