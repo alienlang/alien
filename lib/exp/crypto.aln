@@ -1212,7 +1212,7 @@
   ;; Derive a 32-byte X25519 public key from a 32-byte private scalar using base point u = 9 (flat-limb CT comb).
   (def x25519-base ((scalar str)) -> (res/Result str str)
     (if (not (fx= (len scalar) 32))
-      (res/Err "crypto: x25519 requires 32-byte scalar and peer")
+      (res/Err "crypto: x25519 scalar must be 32 bytes")
       (let ((out (x25519-base-raw scalar)))
         (if (ct-eq out (zero-bytes 32))
           (res/Err "crypto: low-order point")
