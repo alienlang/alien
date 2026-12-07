@@ -299187,14 +299187,18 @@ zF A8 ^0FIA1F !zF0 VhUilrGAINI7YgUjFA @1F FFz2JN4+Bg0xFBPAQAAAItICIdMAAAAAAgUjFA
           (xa-cmod-xcmquos cmodp) (xa-cmod-xcmdata cmodp) t))
       (xa-air-compile-fns-loop funcs fn-lbl-map data-map cmod fast-ra-p sst0))))
 
-;; Compile one native runtime routine on the live path, retaining any module data it emits.
+;; Compile one native runtime routine on the live path, keeping the module data it emits. It compiles against an empty
+;; data list, then stacks its items on `mod`'s, so FP pool reuse stays routine-local and matches its runtime template.
 (def xa-air-par-rt-compile-one (form target-s sigs fn-lbl-map data-map mod target)
   (let* ((afn (xa-air-rt-lower-routine-sigs form target-s sigs))
-         (res (xa-be-x64-compile-fn-with-tgt afn fn-lbl-map data-map mod nil (not (null (xa-cmod-sandbox-p mod))) target)))
+         (old-data (xa-cmod-xcmdata mod))
+         (res (xa-be-x64-compile-fn-with-tgt afn fn-lbl-map data-map (xa-cmod-upd mod :data nil) nil
+                (not (null (xa-cmod-sandbox-p mod))) target)))
     (if (xa-air-err-p res)
       (error (cdr res))
       (let* ((payload (cdr res))
-             (new-mod (nth 1 payload))
+             (fn-mod (nth 1 payload))
+             (new-mod (xa-cmod-upd fn-mod :data (xa-append-fast (xa-cmod-xcmdata fn-mod) old-data)))
              (ir (car payload))
              (opt (if (xa-cmod-sandbox-p new-mod) (xa-peephole-for-mod ir new-mod) (xa-peephole-o2 ir))))
         (list opt (xa-par-reset-code new-mod) afn)))))
