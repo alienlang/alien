@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 107 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 141 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1235,25 +1235,156 @@ def xa_air_opt_lv_slp_unwritten_p(es, pos: int, c: int):
     else:
         return xa_air_opt_lv_slp_unwritten_p(tail(es), pos, c)
 
-# Alias and coverage screen of the load leaves `ls`: every index must be one a hoisted bounds check proves (`chk`
-# holds the checked index keys), a load from the stored vector `dterm` must use its root `droot` at a byte position
-# aligned with the stores (c0 modulo 8) that no earlier trace store wrote; other vectors are collected (deduplicated)
-# for the dispatch's pointer inequality tests. Returns (positions . src-operands) or nil.
-def xa_air_opt_lv_slp_alias(ls, es, dterm, droot, c0: int, chk, poss, srcs):
+# Same-vector screen of load leaf `x` against the lane group `gr` (#(g lanes dterm droot trees es c0 early)) whose
+# vector it reads, every vector load running before every vector store: the load must use the group's root at a byte
+# position aligned with its stores (c0 modulo 8) and, in a two-latch trace ('u), read an element no earlier store of
+# the group wrote; in a single-latch trace ('s, `u` iterations per vector step, one store) the element the store of
+# iteration t writes is read by iteration t + k only for k outside 1..u-1, and for k = 0 the load comes first.
+def xa_air_opt_lv_ms_same_p(x, gr, mode, u: int):
+    e = head(gr[5])
+    dc = al_wrap((gr[6] - nth(3, x)))
+    k = al_wrap((dc // 8))
+    return (
+        (
+            (
+                xa_air_opt_lv_slp_unwritten_p(gr[5], nth(6, x), nth(3, x))
+                if al_eq(mode, sym("u"))
+                else al_bool((not (((k >= 1) and (k < u)) or (al_num_eq(k, 0) and (nth(6, x) > nth(0, e))))))
+            )
+            if al_num_eq((dc & 7), 0)
+            else None
+        )
+        if al_equal(nth(2, x), gr[3])
+        else None
+    )
+
+# Vector pair list `ps` with the unordered pair (a . b) added unless present.
+def xa_air_opt_lv_pair_plus_(a, b, ps):
+    if (al_truthy(xa_air_opt_lv_mem_op_p(cons(a, b), ps)) or
+        al_truthy(xa_air_opt_lv_mem_op_p(cons(b, a), ps))):
+        return ps
+    else:
+        return cons(cons(a, b), ps)
+
+# Load leaf `x` against the lane groups `gs`: a group whose vector it reads must pass xa-air-opt-lv-ms-same-p, every
+# other group's vector is paired with the load's vector for a dispatch inequality test. Returns the pairs or 'no.
+def xa_air_opt_lv_ms_x(x, gs, mode, u: int, ps):
+    if (gs is None):
+        return ps
+    elif al_equal(nth(1, x), head(gs)[2]):
+        if al_truthy(xa_air_opt_lv_ms_same_p(x, head(gs), mode, u)):
+            return xa_air_opt_lv_ms_x(x, tail(gs), mode, u, ps)
+        else:
+            return sym("no")
+    else:
+        return xa_air_opt_lv_ms_x(x, tail(gs), mode, u, xa_air_opt_lv_pair_plus_([sym("var"), nth(1, head(gs)[2])], [sym("var"), nth(1, nth(1, x))], ps))
+
+# Alias and coverage screen of the load leaves `ls` against the lane groups `gs` (xa-air-opt-lv-ms-x): in a two-latch
+# trace every load index must be one a hoisted bounds check proves (`chk` holds the checked index keys), in a
+# single-latch one every load must advance 8 bytes per iteration (IV raw step `c`). Returns (positions . pairs) or nil.
+def xa_air_opt_lv_ms_alias(ls, gs, mode, cx, c: int, u: int, chk, poss, ps):
     if (ls is None):
-        return cons(poss, srcs)
+        return cons(poss, ps)
     else:
         x = head(ls)
-        same = al_equal(nth(1, x), dterm)
-        op = [sym("var"), nth(1, nth(1, x))]
-        if ((not (str(nth(7, x)) in chk)) or
-            (al_truthy(same) and
-                (not (al_equal(nth(2, x), droot) and
-                    al_num_eq((al_wrap((nth(3, x) - c0)) & 7), 0) and
-                    al_truthy(xa_air_opt_lv_slp_unwritten_p(es, nth(6, x), nth(3, x))))))):
+        ok = (
+            al_bool((str(nth(7, x)) in chk))
+            if al_eq(mode, sym("u"))
+            else al_equal(xa_air_opt_lv_dv(nth(2, x), cx, c, 0), 8)
+        )
+        p2 = (xa_air_opt_lv_ms_x(x, gs, mode, u, ps) if al_truthy(ok) else sym("no"))
+        if al_eq(p2, sym("no")):
             return None
         else:
-            return xa_air_opt_lv_slp_alias(tail(ls), es, dterm, droot, c0, chk, map_put(poss, nth(6, x), True), (srcs if (al_truthy(same) or al_truthy(xa_air_opt_lv_mem_op_p(op, srcs))) else cons(op, srcs)))
+            return xa_air_opt_lv_ms_alias(tail(ls), gs, mode, cx, c, u, chk, map_put(poss, nth(6, x), True), p2)
+
+# Inequality pairs `ps` extended with every pair of lane-group vectors (`rest` the groups after the first of `gs`):
+# 'no when two groups store the same vector, which a dispatch could not order.
+def xa_air_opt_lv_ms_gpairs(gs, rest, ps):
+    if (gs is None):
+        return ps
+    elif (rest is None):
+        return xa_air_opt_lv_ms_gpairs(tail(gs), (tail(tail(gs)) if pairp(tail(gs)) else None), ps)
+    elif al_equal(head(gs)[2], head(rest)[2]):
+        return sym("no")
+    else:
+        return xa_air_opt_lv_ms_gpairs(gs, tail(rest), xa_air_opt_lv_pair_plus_([sym("var"), nth(1, head(gs)[2])], [sym("var"), nth(1, head(rest)[2])], ps))
+
+# Value trees of every lane group of `gs`, appended in group order.
+def xa_air_opt_lv_ms_trees(gs, acc):
+    if (gs is None):
+        return acc
+    else:
+        return xa_air_opt_lv_ms_trees(tail(gs), append(acc, head(gs)[4]))
+
+# True when a load leaf of `ls` reads vector `dterm`.
+def xa_air_opt_lv_ms_ld_p(ls, dterm):
+    if (ls is None):
+        return None
+    elif al_equal(nth(1, head(ls)), dterm):
+        return True
+    else:
+        return xa_air_opt_lv_ms_ld_p(tail(ls), dterm)
+
+# Lane groups `gs` with field 7 set: true when a single-latch group's vector no later group's value trees load, so its
+# stores may follow its own values at once (other vectors are proven distinct); two-latch groups store last.
+def xa_air_opt_lv_ms_early(gs, mode, acc):
+    if (gs is None):
+        return reverse(acc)
+    else:
+        gr = head(gs)
+        ok = (
+            al_eq(mode, sym("s")) and
+            al_bool((not al_truthy(xa_air_opt_lv_ms_ld_p(head(xa_air_opt_lv_vt_leaves(xa_air_opt_lv_ms_trees(tail(gs), None), None, None)), gr[2]))))
+        )
+        return xa_air_opt_lv_ms_early(tail(gs), mode, cons([gr[0], gr[1], gr[2], gr[3], gr[4], gr[5], gr[6], ok], acc))
+
+# Invariant first operands (deduplicated) of the `v.add`/`v.mul` nodes of the value trees in worklist `wl`: the body
+# may commute such a node so its hoisted broadcast is the second operand once the dispatch proves the scalar no NaN
+# (with at most one NaN operand, IEEE-754 `+` and `*` give the same bits in either order).
+def xa_air_opt_lv_nn_scan(wl, acc):
+    if (wl is None):
+        return acc
+    elif (head(wl) is None):
+        return xa_air_opt_lv_nn_scan(tail(wl), acc)
+    elif al_eq(head(head(wl)), sym("o")):
+        x = head(wl)
+        a = nth(2, x)
+        hit = (
+            (al_equal(nth(1, x), "v.add") or al_equal(nth(1, x), "v.mul")) and
+            (al_eq(head(a), sym("i")) and al_bool((not al_truthy(xa_air_opt_lv_mem_op_p(nth(1, a), acc)))))
+        )
+        return xa_air_opt_lv_nn_scan(cons(nth(2, x), cons(nth(3, x), tail(wl))), (cons(nth(1, a), acc) if al_truthy(hit) else acc))
+    elif al_eq(head(head(wl)), sym("u")):
+        return xa_air_opt_lv_nn_scan(cons(nth(2, head(wl)), tail(wl)), acc)
+    else:
+        return xa_air_opt_lv_nn_scan(tail(wl), acc)
+
+# Plan #(ety u groups pairs invs mode nn) of the lane groups `gs` (nil on failure) whose load leaves pass the alias
+# and coverage screen (xa-air-opt-lv-ms-alias, `lds` the trace loads) and whose vectors are pairwise distinct: `pairs`
+# are the vector pairs the dispatch proves unequal, `invs` the invariant leaves it broadcasts and `nn` the `f64`
+# scalars a commuted add or mul needs proven NaN-free (xa-air-opt-lv-nn-scan).
+def xa_air_opt_lv_ms_plan(gs, ety, u: int, mode, cx, c: int, chk, lds):
+    ts = (None if (gs is None) else xa_air_opt_lv_ms_trees(gs, None))
+    lv = (None if (gs is None) else xa_air_opt_lv_vt_leaves(ts, None, None))
+    gp = (sym("no") if (gs is None) else xa_air_opt_lv_ms_gpairs(gs, tail(gs), None))
+    al = (
+        None
+        if al_eq(gp, sym("no"))
+        else xa_air_opt_lv_ms_alias(head(lv), gs, mode, cx, c, u, chk, {}, gp)
+    )
+    if ((al is None) or (not al_num_eq(al_len(head(al)), al_len(lds)))):
+        return None
+    else:
+        return [
+            ety,
+            u,
+            xa_air_opt_lv_ms_early(gs, mode, None),
+            tail(al),
+            tail(lv),
+            mode,
+            (xa_air_opt_lv_nn_scan(ts, None) if al_equal(ety, "f64") else None)
+        ]
 
 # Map of the resolved index operands (as strings) of the bounds checks among `chks`.
 def xa_air_opt_lv_slp_chk(chks, pb, m):
@@ -1282,39 +1413,63 @@ def xa_air_opt_lv_mem_op_p(a, xs):
     else:
         return xa_air_opt_lv_mem_op_p(a, tail(xs))
 
-# SLP plan #(ety g lanes dterm droot srcs invs 'u) of a trace with walk state `ws`: its stores form one lane group of
-# g = 2..16 (even) 8-byte lanes (xa-air-opt-lv-slp-lanes) whose value trees are isomorphic with loads advancing by
-# lane, every trace load is such a leaf, every store and load index is a hoisted bounds-check index (so the dispatch
-# proved it overflow-free) and the alias screen passes; `srcs` are the other loaded vectors and `invs` the invariant
-# leaves to broadcast. Else nil.
+# Store entries `es` (in trace order) partitioned by element type, vector, root, scale and displacement into lane-group
+# candidates, in first-seen order (`keys` reversed), entries in trace order.
+def xa_air_opt_lv_slp_part(es, keys, m):
+    if (es is None):
+        return xa_air_opt_lv_slp_part_out(keys, m, None)
+    else:
+        e = head(es)
+        k = str([nth(2, e), nth(3, e), nth(4, e), nth(6, e), nth(7, e)])
+        return xa_air_opt_lv_slp_part(tail(es), (keys if (k in m) else cons(k, keys)), map_put(m, k, cons(e, m.get(k))))
+
+# Partitions of `m` for the reversed key list `rk`, returned in first-seen order with entries in trace order.
+def xa_air_opt_lv_slp_part_out(rk, m, acc):
+    if (rk is None):
+        return acc
+    else:
+        return xa_air_opt_lv_slp_part_out(tail(rk), m, cons(reverse(m.get(head(rk))), acc))
+
+# Lane groups #(g lanes dterm droot trees es c0 early) of the store partitions `ps` of a two-latch trace: each is
+# g = 2..16 (even) 8-byte lanes of element type `ety` (xa-air-opt-lv-slp-lanes) whose value trees are isomorphic with
+# loads advancing by lane. Returns the groups in order or nil.
+def xa_air_opt_lv_slp_gbuild(ps, cx, ety, lds, acc):
+    if (ps is None):
+        return reverse(acc)
+    else:
+        es = head(ps)
+        g = xa_list_len(es)
+        first = xa_air_opt_lv_slp_min(tail(es), head(es))
+        lanes = (
+            xa_air_opt_lv_slp_lanes(es, first, nth(5, first), g, {})
+            if ((g >= 2) and (g <= 16) and al_num_eq((g & 1), 0) and al_equal(nth(2, first), ety))
+            else None
+        )
+        t0 = (None if (lanes is None) else xa_air_opt_lv_vt(nth(8, lanes.get(0)), cx, ety, lds, 0))
+        ts = (None if (t0 is None) else xa_air_opt_lv_slp_trees(lanes, 1, g, cx, ety, lds, t0, [t0]))
+        if (ts is None):
+            return None
+        else:
+            return xa_air_opt_lv_slp_gbuild(tail(ps), cx, ety, lds, cons([g, lanes, nth(3, first), nth(4, first), ts, es, nth(5, first), None], acc))
+
+# SLP plan (xa-air-opt-lv-ms-plan) of a two-latch trace with walk state `ws`: its stores form one to four lane groups
+# over distinct vectors (one group per stored vector) of one element type, every store and load index is a hoisted
+# bounds-check index (so the dispatch proved it overflow-free) and every trace load is a leaf of a value tree. Else nil.
 def xa_air_opt_lv_slp_plan(ws, cx):
     es = xa_air_opt_lv_slp_ents(reverse(ws[4]), cx, None)
-    g = xa_list_len(es)
-    first = (xa_air_opt_lv_slp_min(tail(es), head(es)) if pairp(es) else None)
     chk = xa_air_opt_lv_slp_chk(ws[5], ws[1], {})
-    lanes = (
-        xa_air_opt_lv_slp_lanes(es, first, nth(5, first), g, {})
-        if (pairp(es) and
-            (g >= 2) and
-            (g <= 16) and
-            al_num_eq((g & 1), 0) and
-            al_truthy(xa_air_opt_lv_slp_st_chk_p(es, chk)))
+    ety = (nth(2, head(es)) if pairp(es) else "")
+    ps = (
+        xa_air_opt_lv_slp_part(es, None, {})
+        if (pairp(es) and al_truthy(xa_air_opt_lv_slp_st_chk_p(es, chk)))
         else None
     )
-    ety = ("" if (first is None) else nth(2, first))
-    lds = ws[3]
-    t0 = (None if (lanes is None) else xa_air_opt_lv_vt(nth(8, lanes.get(0)), cx, ety, lds, 0))
-    ts = (None if (t0 is None) else xa_air_opt_lv_slp_trees(lanes, 1, g, cx, ety, lds, t0, [t0]))
-    lv = (None if (ts is None) else xa_air_opt_lv_vt_leaves(ts, None, None))
-    al = (
-        None
-        if (ts is None)
-        else xa_air_opt_lv_slp_alias(head(lv), es, nth(3, first), nth(4, first), nth(5, first), chk, {}, None)
+    gs = (
+        xa_air_opt_lv_slp_gbuild(ps, cx, ety, ws[3], None)
+        if (pairp(ps) and (xa_list_len(ps) <= 4))
+        else None
     )
-    if ((al is None) or (not al_num_eq(al_len(head(al)), al_len(lds)))):
-        return None
-    else:
-        return [ety, g, lanes, nth(3, first), nth(4, first), tail(al), tail(lv), sym("u")]
+    return xa_air_opt_lv_ms_plan(gs, ety, 0, sym("u"), cx, 0, chk, ws[3])
 
 # Byte offset `idx * sc + off` of renamed element index `idx` (`sc` 1 or 8): returns (opnd . ms).
 def xa_air_opt_lv_sv_boff(idx, sc: int, off: int, env, pb, ms, fx):
@@ -1362,7 +1517,8 @@ def xa_air_opt_lv_sv(a, cx, env, bm, lds, vty, ms, d: int):
             return cons(head(e), [tail(e)[0], tail(e)[1], map_put(tail(e)[2], nth(1, r), head(e))])
 
 # Unary- and binary-op case of xa-air-opt-lv-sv (operand order kept, so NaN payload selection matches the scalar
-# op). An invariant first operand of a binary op is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
+# op). A commutable op whose first operand has a hoisted broadcast (xa-air-opt-lv-sv-comm-p) takes it as its second
+# operand; any other invariant first operand of a binary op is re-broadcast in the body (xa-air-opt-lv-sv-rebc).
 def xa_air_opt_lv_sv_op(r, cx, env, bm, lds, vty, ms, d: int):
     ins = xa_air_opt_loop_def(nth(1, r), cx[1])
     args = (None if (ins is None) else xa_air_inst_args(ins))
@@ -1376,17 +1532,18 @@ def xa_air_opt_lv_sv_op(r, cx, env, bm, lds, vty, ms, d: int):
         al_bool((not (vop is None))) and
         al_bool(al_num_eq(xa_list_len(args), (1 if al_truthy(un) else 2)))
     )
-    rb = (
-        xa_air_opt_lv_sv_rebc(nth(0, args), cx, env, bm, vty, ms)
-        if (al_truthy(ok) and (not al_truthy(un)))
+    cm = (
+        (xa_air_opt_lv_sv_comm_p(nth(0, args), vop, cx, bm, vty) if (not al_truthy(un)) else None)
+        if al_truthy(ok)
         else None
     )
-    x = (None if (not al_truthy(ok)) else (rb if (not (rb is None)) else xa_air_opt_lv_sv(nth(0, args), cx, env, bm, lds, vty, ms, al_wrap((d + 1)))))
-    y = (
-        x
-        if ((x is None) or al_truthy(un))
-        else xa_air_opt_lv_sv(nth(1, args), cx, env, bm, lds, vty, tail(x), al_wrap((d + 1)))
+    rb = (
+        xa_air_opt_lv_sv_rebc(nth(0, args), cx, env, bm, vty, ms)
+        if (al_truthy(ok) and (not al_truthy(un)) and (not al_truthy(cm)))
+        else None
     )
+    x = (None if (not al_truthy(ok)) else (xa_air_opt_lv_sv(nth(1, args), cx, env, bm, lds, vty, ms, al_wrap((d + 1))) if al_truthy(cm) else (rb if (not (rb is None)) else xa_air_opt_lv_sv(nth(0, args), cx, env, bm, lds, vty, ms, al_wrap((d + 1))))))
+    y = (x if ((x is None) or al_truthy(un)) else (xa_air_opt_lv_sv(nth(0, args), cx, env, bm, lds, vty, tail(x), al_wrap((d + 1))) if al_truthy(cm) else xa_air_opt_lv_sv(nth(1, args), cx, env, bm, lds, vty, tail(x), al_wrap((d + 1)))))
     if (y is None):
         return None
     else:
@@ -1398,6 +1555,28 @@ def xa_air_opt_lv_sv_op(r, cx, env, bm, lds, vty, ms, d: int):
             ([head(x)] if al_truthy(un) else [head(x), head(y)]),
             cx[1]
         )
+
+# True when the body may compute `a vop b` as `b vop a` with the hoisted broadcast of the invariant `a` (in `bm`, whose
+# "cm" mark enables commuting) as the second operand: wrapping `i64` add and bitwise ops always commute, `f64` add and
+# mul once the dispatch proved `a` no NaN (its "nn:" mark), since they then give the same bits in either order.
+def xa_air_opt_lv_sv_comm_p(a, vop, cx, bm, vty):
+    key = str(xa_air_opt_lv_u_res(a, cx[3], 0))
+    return (
+        (
+            (
+                ((al_equal(vop, "v.add") or al_equal(vop, "v.mul")) and al_bool((("nn:" + key) in bm)))
+                if al_equal(nth(1, vty), "f64")
+                else (
+                    al_equal(vop, "v.add") or
+                    (al_equal(vop, "v.and") or (al_equal(vop, "v.or") or al_equal(vop, "v.xor")))
+                )
+            )
+            if (key in bm)
+            else None
+        )
+        if ("cm" in bm)
+        else None
+    )
 
 # In-body `v.broadcast` of an invariant first operand `a` that is a header parameter or an outside value: the backend's
 # two-address float ops refuse a destination tied to the second operand (it would swap the NaN payload order), and a
@@ -1462,39 +1641,41 @@ def xa_air_opt_lv_put_ds(ds, m):
     else:
         return xa_air_opt_lv_put_ds(tail(ds), map_put(m, nth(0, head(ds)), True))
 
-# SLP dispatch extras after the hoisted checks: `stored != src` raw-bit tests for every other loaded vector and one
-# `v.broadcast` per invariant leaf (into the map `bm`, keyed by operand). Returns (list conds ms bm) or nil.
-def xa_air_opt_lv_slp_pre(srcs, invs, dop, cx, vty, ms, conds, bm):
+# SLP dispatch extras after the hoisted checks: a raw-bit inequality test for every vector pair of `pairs` (each stored
+# vector against every other stored or loaded vector), one `v.broadcast` per invariant leaf of `invs` (into the map
+# `bm`, keyed by operand, its name marked "bc:"), and an ordered self-comparison per scalar of `nn` proving it no NaN
+# (marked "nn:" in `bm`, so the body may commute its `f64` add and mul). Returns (list conds ms bm) or nil.
+def xa_air_opt_lv_slp_pre(pairs, invs, nn, cx, vty, ms, conds, bm):
     fx = cx[1]
-    if pairp(srcs):
-        rs = xa_air_opt_lv_ev(head(srcs), cx, None, ms, None, 0)
-        rd = (
-            None
-            if ((rs is None) or al_truthy(nth(3, rs)))
-            else xa_air_opt_lv_ev(dop, cx, None, nth(1, rs), None, 0)
-        )
-        sb = (
+    if pairp(pairs):
+        rd = xa_air_opt_lv_ev(head(head(pairs)), cx, None, ms, None, 0)
+        rs = (
             None
             if ((rd is None) or al_truthy(nth(3, rd)))
-            else xa_air_opt_loop_emit(nth(1, rd), "lv_sb", "i64", "l.val.bits", [nth(0, rs)], fx)
+            else xa_air_opt_lv_ev(tail(head(pairs)), cx, None, nth(1, rd), None, 0)
         )
         db = (
             None
-            if (sb is None)
-            else xa_air_opt_loop_emit(tail(sb), "lv_db", "i64", "l.val.bits", [nth(0, rd)], fx)
+            if ((rs is None) or al_truthy(nth(3, rs)))
+            else xa_air_opt_loop_emit(nth(1, rs), "lv_db", "i64", "l.val.bits", [nth(0, rd)], fx)
+        )
+        sb = (
+            None
+            if (db is None)
+            else xa_air_opt_loop_emit(tail(db), "lv_sb", "i64", "l.val.bits", [nth(0, rs)], fx)
         )
         ne = (
             None
-            if (db is None)
-            else xa_air_opt_loop_emit(tail(db), "lv_dj", "b1", "l.ne", [head(db), head(sb)], fx)
+            if (sb is None)
+            else xa_air_opt_loop_emit(tail(sb), "lv_dj", "b1", "l.ne", [head(db), head(sb)], fx)
         )
         if (ne is None):
             return None
         else:
-            return xa_air_opt_lv_slp_pre(tail(srcs), invs, dop, cx, vty, tail(ne), cons(head(ne), conds), bm)
+            return xa_air_opt_lv_slp_pre(tail(pairs), invs, nn, cx, vty, tail(ne), cons(head(ne), conds), bm)
     elif pairp(invs):
         if (str(head(invs)) in bm):
-            return xa_air_opt_lv_slp_pre(None, tail(invs), dop, cx, vty, ms, conds, bm)
+            return xa_air_opt_lv_slp_pre(None, tail(invs), nn, cx, vty, ms, conds, bm)
         else:
             ri = xa_air_opt_lv_ev(head(invs), cx, None, ms, None, 0)
             vb = (
@@ -1512,22 +1693,58 @@ def xa_air_opt_lv_slp_pre(srcs, invs, dop, cx, vty, ms, conds, bm):
             if (vb is None):
                 return None
             else:
-                return xa_air_opt_lv_slp_pre(None, tail(invs), dop, cx, vty, tail(vb), conds, map_put(bm, str(head(invs)), head(vb)))
+                return xa_air_opt_lv_slp_pre(None, tail(invs), nn, cx, vty, tail(vb), conds, map_put(map_put(bm, str(head(invs)), head(vb)), ("bc:" + nth(1, head(vb))), True))
+    elif pairp(nn):
+        key = str(head(nn))
+        ri = (xa_air_opt_lv_ev(head(nn), cx, None, ms, None, 0) if (key in bm) else None)
+        ce = (
+            None
+            if ((ri is None) or al_truthy(nth(3, ri)))
+            else xa_air_opt_loop_emit(
+                nth(1, ri),
+                "lv_nn",
+                "b1",
+                "l.fcmp",
+                [[sym("imm-sym"), "oeq"], nth(0, ri), nth(0, ri)],
+                fx
+            )
+        )
+        if (ce is None):
+            return xa_air_opt_lv_slp_pre(None, None, tail(nn), cx, vty, ms, conds, bm)
+        else:
+            return xa_air_opt_lv_slp_pre(None, None, tail(nn), cx, vty, tail(ce), cons(head(ce), conds), map_put(bm, ("nn:" + key), True))
     else:
         return [conds, ms, bm]
 
-# Sub-group vector values (k from 0, two 8-byte lanes each) of the plan's lanes, then their `v.store`s: returns ms or nil.
+# Sub-group vector values (sub-group index k from 0, two 8-byte lanes each) of every lane group of the plan with more
+# than 2k lanes, the memo map fresh per index and shared by its groups (an SSA name always stands for the same two-lane
+# vector: its own lane and the lane after it), then the stores no early group made. Returns ms or nil.
 def xa_air_opt_lv_slp_groups(plan, k: int, cx, env, bm, lds, vty, ms, acc):
-    fx = cx[1]
-    if (al_wrap((k * 2)) < plan[1]):
-        e = plan[2].get(al_wrap((k * 2)))
-        v = xa_air_opt_lv_sv(nth(8, e), cx, env, bm, lds, vty, [ms[0], ms[1], {}], 0)
+    r = xa_air_opt_lv_slp_gk(plan[2], k, cx, env, bm, lds, vty, [ms[0], ms[1], {}], acc, None)
+    if (r is None):
+        return None
+    elif al_truthy(nth(2, r)):
+        return xa_air_opt_lv_slp_groups(plan, al_wrap((k + 1)), cx, env, bm, lds, vty, nth(0, r), nth(1, r))
+    else:
+        return xa_air_opt_lv_slp_stores(reverse(nth(1, r)), cx, env, vty, nth(0, r))
+
+# Sub-group k of each lane group of `gs`: its vector value (xa-air-opt-lv-sv), stored at once for an early group
+# (xa-air-opt-lv-ms-early) or queued in `acc` for the final stores. Returns (list ms acc any), `any` true when some
+# group has sub-group k, or nil.
+def xa_air_opt_lv_slp_gk(gs, k: int, cx, env, bm, lds, vty, ms, acc, any):
+    if (gs is None):
+        return [ms, acc, any]
+    elif (al_wrap((k * 2)) >= head(gs)[0]):
+        return xa_air_opt_lv_slp_gk(tail(gs), k, cx, env, bm, lds, vty, ms, acc, any)
+    else:
+        e = head(gs)[1].get(al_wrap((k * 2)))
+        v = xa_air_opt_lv_sv(nth(8, e), cx, env, bm, lds, vty, ms, 0)
         if (v is None):
             return None
+        elif al_truthy(head(gs)[7]):
+            return xa_air_opt_lv_slp_gk(tail(gs), k, cx, env, bm, lds, vty, xa_air_opt_lv_slp_stores([cons(e, head(v))], cx, env, vty, tail(v)), acc, True)
         else:
-            return xa_air_opt_lv_slp_groups(plan, al_wrap((k + 1)), cx, env, bm, lds, vty, tail(v), cons(cons(e, head(v)), acc))
-    else:
-        return xa_air_opt_lv_slp_stores(reverse(acc), cx, env, vty, ms)
+            return xa_air_opt_lv_slp_gk(tail(gs), k, cx, env, bm, lds, vty, tail(v), cons(cons(e, head(v)), acc), True)
 
 # Emits the `v.store` of each (store-entry . vector) pair at its first lane's byte offset: returns ms.
 def xa_air_opt_lv_slp_stores(evs, cx, env, vty, ms):
@@ -1625,7 +1842,7 @@ def xa_air_opt_lv_u_body(vb_nm, vh, wc, plan, cx, bm, iv):
         if (plan is None)
         else xa_air_opt_lv_slp_groups(plan, 0, cx, wc[0], bm, wc[3], [sym("vec"), plan[0], 2], [xa_air_opt_lv_slp_keep(reverse(wc[2]), {}, None), wc[6], {}], None)
     )
-    sv = (al_bool((not (ms is None))) and al_eq(plan[7], sym("s")))
+    sv = (al_bool((not (ms is None))) and al_eq(plan[5], sym("s")))
     in_ = (xa_air_opt_lv_step_iv(nth(4, vh), iv, plan[1], ms, fx) if al_truthy(sv) else None)
     ms2 = (tail(in_) if al_truthy(sv) else ms)
     args = (xa_air_opt_lv_set_nth(nth(2, vh), iv[0], head(in_), 0, None) if al_truthy(sv) else wc[9])
@@ -1725,10 +1942,12 @@ def xa_air_opt_lv_u_env_plus_(ks, m, env):
         return xa_air_opt_lv_u_env_plus_(tail(ks), m, map_put(env, head(ks), m.get(head(ks))))
 
 # Builds and assembles a trace or SLP rewrite: dispatch stages D1 (trip and limit) and D2 (writability probes,
-# bounds checks hoisted over IV bits [X0, XL + span], SLP disjointness and broadcasts), the vector header
-# `X <= XL` and the SLP or trace body. A D2 that hoists a writability probe is an `lv-wdisp` dispatch of an `lv-wfh`
-# vector header, so ACR revocation sends it to the checked loop. Returns (new-fn . vhdr-name) or nil.
-def xa_air_opt_lv_u_build(fn, fx, lp, iv, dk, cx, plan, wa):
+# bounds checks hoisted over IV bits [X0, XL + span], SLP disjointness, NaN tests and broadcasts), the vector header
+# `X <= XL` and the SLP or trace body. `cm` lets the body commute add/mul over hoisted broadcasts; such a body, and any
+# body of several lane groups, must fit the register budget (xa-air-opt-lv-press-ok-p). A D2 that hoists a
+# writability probe is an `lv-wdisp` dispatch of an `lv-wfh` vector header, so ACR revocation sends it to the
+# checked loop. Returns (new-fn . vhdr-name) or nil.
+def xa_air_opt_lv_u_build(fn, fx, lp, iv, dk, cx, plan, wa, cm):
     d1 = xa_air_opt_lv_u_d1(iv, dk, cx, fx, (3 if (plan is None) else 2))
     ms1 = (None if (d1 is None) else nth(3, d1))
     xs = (None if (d1 is None) else (cons(nth(1, d1), [None, ms1[1], ms1[2]]) if al_num_eq(iv[13], 0) else xa_air_opt_loop_emit(
@@ -1741,7 +1960,7 @@ def xa_air_opt_lv_u_build(fn, fx, lp, iv, dk, cx, plan, wa):
     )))
     hb = (None if (xs is None) else xa_air_opt_lv_u_hoist(wa[5], cx, nth(0, d1), head(xs), tail(xs)))
     vty = (None if (plan is None) else [sym("vec"), plan[0], 2])
-    sp = (None if (hb is None) else ([head(hb), tail(hb), {}] if (plan is None) else xa_air_opt_lv_slp_pre(plan[5], plan[6], [sym("var"), nth(1, plan[3])], cx, vty, tail(hb), head(hb), {})))
+    sp = (None if (hb is None) else ([head(hb), tail(hb), {}] if (plan is None) else xa_air_opt_lv_slp_pre(plan[3], plan[4], (plan[6] if al_truthy(cm) else None), cx, vty, tail(hb), head(hb), (map_put({}, "cm", True) if al_truthy(cm) else {}))))
     if (sp is None):
         return None
     else:
@@ -1767,7 +1986,14 @@ def xa_air_opt_lv_u_build(fn, fx, lp, iv, dk, cx, plan, wa):
         )
         env0 = xa_air_opt_lv_u_env_plus_(map_keys(nth(0, rsel)), nth(0, rsel), xa_air_opt_loop_am_from(hps, nth(2, vh), {}))
         wc = xa_air_opt_lv_u_run(lp, iv, fx, env0, nth(5, vh))
-        vb = (None if (wc is None) else xa_air_opt_lv_u_body(vb_nm, vh, wc, plan, cx, nth(2, sp), iv))
+        vb0 = (None if (wc is None) else xa_air_opt_lv_u_body(vb_nm, vh, wc, plan, cx, nth(2, sp), iv))
+        vb = (
+            vb0
+            if ((vb0 is None) or
+                (plan is None) or
+                al_truthy(xa_air_opt_lv_press_ok_p(vb0, vh, nth(2, sp), fx, cm, pairp(tail(plan[2])))))
+            else None
+        )
         if (vb is None):
             return None
         else:
@@ -1814,6 +2040,174 @@ def xa_air_opt_lv_u_has_w_p(chks):
         return True
     else:
         return xa_air_opt_lv_u_has_w_p(tail(chks))
+
+# SLP rewrite of `plan`: with commuted hoisted broadcasts (xa-air-opt-lv-sv-comm-p) first, then, when that body would
+# exceed the register budget, with in-body re-broadcasts. Returns (new-fn . vhdr-name) or nil.
+def xa_air_opt_lv_u_slp(fn, fx, lp, iv, dk, cx, plan, wa):
+    r = xa_air_opt_lv_u_build(fn, fx, lp, iv, dk, cx, plan, wa, True)
+    if (r is None):
+        return xa_air_opt_lv_u_build(fn, fx, lp, iv, dk, cx, plan, wa, None)
+    else:
+        return r
+
+# True when the vector body `vb` under the vector header `vh` fits the register budget (xa-air-opt-lv-press): once
+# `strict` (commuted broadcasts) or `multi` (several lane groups), at most 14 XMM values (x86-64 allocates 15), and
+# with several lane groups at most 11 GPR values (all x86-64 allocates: a spilled vector base would force
+# memory-staged vector accesses).
+def xa_air_opt_lv_press_ok_p(vb, vh, bm, fx, strict, multi):
+    p = xa_air_opt_lv_press(vb, vh, bm, fx)
+    return (
+        (al_bool((not (al_truthy(strict) or al_truthy(multi)))) or al_bool((head(p) <= 14))) and
+        (al_bool((not al_truthy(multi))) or al_bool((tail(p) <= 11)))
+    )
+
+# Peak register demand (xmm . gpr) of the vector body `vb` under the vector header `vh`, after the repeated pure
+# computations the cleanup's GVN merges (xa-air-opt-lv-press-gvn, the header's included): every value the body reads
+# but does not define (hoisted broadcasts, vector bases, header parameters, invariants) counts once as live around the
+# whole loop, plus the most body values live at once (backward scan from the latch jump, dead values dropped), plus
+# one GPR for the header's limit; vector and `f64` values count as XMM and every other value as GPR.
+def xa_air_opt_lv_press(vb, vh, bm, fx):
+    hi = xa_air_blk_insts(nth(0, vh))
+    hg = xa_air_opt_lv_press_gvn(hi, 0, al_len(hi), {}, {}, None)
+    bi = xa_air_blk_insts(vb)
+    g = xa_air_opt_lv_press_gvn(bi, 0, al_len(bi), nth(1, hg), nth(2, hg), None)
+    insts = xa_air_list_to_vec(reverse(nth(0, g)))
+    n = al_len(insts)
+    bt = xa_air_opt_lv_press_defs(insts, 0, n, {})
+    pt = xa_air_opt_lv_press_ds(xa_air_blk_params(nth(0, vh)), {})
+    ta = xa_air_term_args(xa_air_blk_term(vb))
+    ja = (
+        xa_air_opt_subst_ops(nth(2, head(ta)), nth(1, g), None)
+        if al_truthy(xa_air_opt_loop_ref_p(head(ta)))
+        else None
+    )
+    s0 = xa_air_opt_lv_press_use(ja, bt, pt, bm, fx, [{}, {}, {}, {}, 0, 0])
+    s = xa_air_opt_lv_press_scan(insts, n, bt, pt, bm, fx, s0)
+    return cons(al_wrap((s[4] + al_len(s[2]))), al_wrap((al_wrap((s[5] + al_len(s[3]))) + 1)))
+
+# Instructions of insts[i..n) (renamed through `cn`) without the repeats of a pure single-result computation (same
+# opcode, operands and attributes as an earlier one in `seen`), whose uses go to the first: returns
+# (list reversed-insts cn seen).
+def xa_air_opt_lv_press_gvn(insts, i: int, n: int, cn, seen, acc):
+    if (i >= n):
+        return [acc, cn, seen]
+    else:
+        si = xa_air_opt_subst_inst(al_vec_ref(insts, i), cn)
+        ds = xa_air_inst_dsts(si)
+        op = xa_air_opt_licm_opstr(xa_air_inst_op(si))
+        key = (
+            str([op, xa_air_inst_args(si), xa_air_inst_attrs(si)])
+            if (pairp(ds) and (tail(ds) is None) and al_eq(xa_air_opt_licm_op_class(op), sym("pure")))
+            else None
+        )
+        old = (None if (key is None) else seen.get(key))
+        if (not (old is None)):
+            return xa_air_opt_lv_press_gvn(insts, al_wrap((i + 1)), n, map_put(cn, nth(0, head(ds)), old), seen, acc)
+        elif (key is None):
+            return xa_air_opt_lv_press_gvn(insts, al_wrap((i + 1)), n, cn, seen, cons(si, acc))
+        else:
+            return xa_air_opt_lv_press_gvn(insts, al_wrap((i + 1)), n, cn, map_put(seen, key, [sym("var"), nth(0, head(ds))]), cons(si, acc))
+
+# Backward pressure scan over insts[0..i) from state #(lx lg ox og px pg), skipping instructions whose results are all
+# dead: at each kept instruction its destinations are live together with every body value live after it (the peaks
+# px / pg take the counts), then they die above their definition and its operands become live.
+def xa_air_opt_lv_press_scan(insts, i: int, bt, pt, bm, fx, s):
+    if (i <= 0):
+        return s
+    else:
+        ins = al_vec_ref(insts, al_wrap((i - 1)))
+        ds = xa_air_opt_lv_press_dnames(xa_air_inst_dsts(ins), None)
+        if (pairp(ds) and (not al_truthy(xa_air_opt_lv_press_live_p(ds, s)))):
+            return xa_air_opt_lv_press_scan(insts, al_wrap((i - 1)), bt, pt, bm, fx, s)
+        else:
+            s1 = xa_air_opt_lv_press_use(ds, bt, pt, bm, fx, s)
+            nx = al_len(s1[0])
+            ng = al_len(s1[1])
+            s2 = xa_air_opt_lv_press_kill(ds, [s1[0], s1[1], s1[2], s1[3], (nx if (nx > s1[4]) else s1[4]), (ng if (ng > s1[5]) else s1[5])])
+            return xa_air_opt_lv_press_scan(insts, al_wrap((i - 1)), bt, pt, bm, fx, xa_air_opt_lv_press_use(xa_air_inst_args(ins), bt, pt, bm, fx, s2))
+
+# True when a destination operand of `ds` is live in the body sets of scan state `s`.
+def xa_air_opt_lv_press_live_p(ds, s):
+    if (ds is None):
+        return None
+    elif ((nth(1, head(ds)) in s[0]) or (nth(1, head(ds)) in s[1])):
+        return True
+    else:
+        return xa_air_opt_lv_press_live_p(tail(ds), s)
+
+# Scan state `s` after the operands `as` are read: body values (typed in `bt`) join the live sets lx (XMM) / lg
+# (GPR), values from outside the body the whole-loop sets ox / og (classes from xa-air-opt-lv-press-of).
+def xa_air_opt_lv_press_use(as_, bt, pt, bm, fx, s):
+    if (as_ is None):
+        return s
+    elif (not al_truthy(xa_air_opt_licm_var_p(head(as_)))):
+        return xa_air_opt_lv_press_use(tail(as_), bt, pt, bm, fx, s)
+    else:
+        nm = nth(1, head(as_))
+        c = xa_air_opt_lv_press_of(nm, bt, pt, bm, fx)
+        j = ((0 if (nm in bt) else 2) if al_eq(c, sym("x")) else (1 if (nm in bt) else 3))
+        return xa_air_opt_lv_press_use(tail(as_), bt, pt, bm, fx, xa_air_opt_lv_ps_set(s, j, map_put(al_vec_ref(s, j), nm, True)))
+
+# Scan state `s` with the destination operands `ds` removed from the live body sets.
+def xa_air_opt_lv_press_kill(ds, s):
+    if (ds is None):
+        return s
+    else:
+        nm = nth(1, head(ds))
+        return xa_air_opt_lv_press_kill(tail(ds), [
+            (map_del(s[0], nm) if (nm in s[0]) else s[0]),
+            (map_del(s[1], nm) if (nm in s[1]) else s[1]),
+            s[2],
+            s[3],
+            s[4],
+            s[5]
+        ])
+
+# Pressure scan state `s` with field j (0..5) replaced by `v`.
+def xa_air_opt_lv_ps_set(s, j: int, v):
+    return [
+        (v if al_num_eq(j, 0) else s[0]),
+        (v if al_num_eq(j, 1) else s[1]),
+        (v if al_num_eq(j, 2) else s[2]),
+        (v if al_num_eq(j, 3) else s[3]),
+        (v if al_num_eq(j, 4) else s[4]),
+        (v if al_num_eq(j, 5) else s[5])
+    ]
+
+# Operands `(var name)` of the destination list `ds`.
+def xa_air_opt_lv_press_dnames(ds, acc):
+    if (ds is None):
+        return reverse(acc)
+    else:
+        return xa_air_opt_lv_press_dnames(tail(ds), cons([sym("var"), nth(0, head(ds))], acc))
+
+# Type map (name -> type) of the destinations of insts[i..n), added to `m`.
+def xa_air_opt_lv_press_defs(insts, i: int, n: int, m):
+    if (i >= n):
+        return m
+    else:
+        return xa_air_opt_lv_press_defs(insts, al_wrap((i + 1)), n, xa_air_opt_lv_press_ds(xa_air_inst_dsts(al_vec_ref(insts, i)), m))
+
+# Type map `m` extended with the (name type ...) entries of a destination or parameter list.
+def xa_air_opt_lv_press_ds(ds, m):
+    if (ds is None):
+        return m
+    else:
+        return xa_air_opt_lv_press_ds(tail(ds), map_put(m, nth(0, head(ds)), nth(1, head(ds))))
+
+# Register class ('x XMM or 'g GPR) of a value the vector body reads: its body type (`bt`), else its
+# vector-header parameter type (`pt`), a hoisted broadcast (marked "bc:" in `bm`), else its function-wide type.
+def xa_air_opt_lv_press_of(nm, bt, pt, bm, fx):
+    return xa_air_opt_lv_press_cls((bt.get(nm) if (nm in bt) else (pt.get(nm) if (nm in pt) else ([sym("vec")] if (("bc:" + nm) in bm) else xa_air_opt_licm_type_of(nm, fx[2])))))
+
+# Register class of a value type: 'x for vector and floating-point types, else 'g (`b1` results live in GPRs too).
+def xa_air_opt_lv_press_cls(ty):
+    if pairp(ty):
+        return sym("x")
+    elif (al_equal(ty, "f64") or al_equal(ty, "f32")):
+        return sym("x")
+    else:
+        return sym("g")
 
 # Per-iteration change of byte-position root `r` (a canonical form) when the IV's raw bits advance by `c`: c for those
 # bits (or an untagged IV itself), 0 for IV-free roots, sums and differences of changes, a change of 8k through an
@@ -1877,47 +2271,36 @@ def xa_air_opt_lv_dv2(r, cx, c: int, d: int):
     else:
         return None
 
-# True when every load leaf of `ls` advances 8 bytes per iteration and, when it reads the stored vector `dterm`
-# (whose store entry is `e`), shares its root with no conflict inside a `u`-iteration group: the element the store
-# of iteration t writes is read by iteration t + k only for k outside 1..u-1, and in the same iteration (k = 0) the load
-# comes first. Other vectors are collected into `srcs`. Returns (positions . srcs) or nil.
-def xa_air_opt_lv_s_alias(ls, e, cx, c: int, u: int, poss, srcs):
-    if (ls is None):
-        return cons(poss, srcs)
+# One-lane groups #(u lanes dterm droot trees es c0 early) of the single-latch store entries `es`: each stores element
+# type `ety` at a root advancing 8 bytes per iteration (IV raw step `c`) and has a value tree. Returns them or nil.
+def xa_air_opt_lv_s_gbuild(es, cx, c: int, u: int, ety, lds, acc):
+    if (es is None):
+        return reverse(acc)
     else:
-        x = head(ls)
-        same = al_equal(nth(1, x), nth(3, e))
-        dc = al_wrap((nth(5, e) - nth(3, x)))
-        k = al_wrap((dc // 8))
-        op = [sym("var"), nth(1, nth(1, x))]
-        if ((not al_equal(xa_air_opt_lv_dv(nth(2, x), cx, c, 0), 8)) or
-            (al_truthy(same) and
-                ((not al_equal(nth(2, x), nth(4, e))) or
-                    (not al_num_eq((dc & 7), 0)) or
-                    ((k >= 1) and (k < u)) or
-                    (al_num_eq(k, 0) and (nth(6, x) > nth(0, e)))))):
+        e = head(es)
+        t0 = (
+            xa_air_opt_lv_vt(nth(8, e), cx, ety, lds, 0)
+            if (al_equal(nth(2, e), ety) and al_equal(xa_air_opt_lv_dv(nth(4, e), cx, c, 0), 8))
+            else None
+        )
+        if (t0 is None):
             return None
         else:
-            return xa_air_opt_lv_s_alias(tail(ls), e, cx, c, u, map_put(poss, nth(6, x), True), (srcs if (al_truthy(same) or al_truthy(xa_air_opt_lv_mem_op_p(op, srcs))) else cons(op, srcs)))
+            return xa_air_opt_lv_s_gbuild(tail(es), cx, c, u, ety, lds, cons([u, map_put({}, 0, e), nth(3, e), nth(4, e), [t0], [e], nth(5, e), None], acc))
 
-# SLP plan #(ety u lanes dterm droot srcs invs 's) of a single-latch trace whose lanes are `u` consecutive iterations
-# (IV raw step `c`): its one store is a raw 8-byte lane over an invariant vector advancing 8 bytes per iteration, its
-# value tree's loads advance likewise (xa-air-opt-lv-s-alias), and every trace load is such a leaf. Else nil.
+# SLP plan (xa-air-opt-lv-ms-plan) of a single-latch trace whose lanes are `u` consecutive iterations (IV raw step
+# `c`): its one to four stores are raw 8-byte lanes of one element type over distinct invariant vectors, each a
+# one-lane group advancing 8 bytes per iteration whose value tree's loads advance likewise, and every trace load is a
+# leaf of such a tree. Else nil.
 def xa_air_opt_lv_s_plan(ws, cx, c: int, u: int):
     es = xa_air_opt_lv_slp_ents(reverse(ws[4]), cx, None)
-    e = (head(es) if (pairp(es) and (tail(es) is None)) else None)
-    lds = ws[3]
-    t0 = (
-        xa_air_opt_lv_vt(nth(8, e), cx, nth(2, e), lds, 0)
-        if ((not (e is None)) and al_equal(xa_air_opt_lv_dv(nth(4, e), cx, c, 0), 8))
+    ety = (nth(2, head(es)) if pairp(es) else "")
+    gs = (
+        xa_air_opt_lv_s_gbuild(es, cx, c, u, ety, ws[3], None)
+        if (pairp(es) and (xa_list_len(es) <= 4))
         else None
     )
-    lv = (None if (t0 is None) else xa_air_opt_lv_vt_leaves([t0], None, None))
-    al = (None if (t0 is None) else xa_air_opt_lv_s_alias(head(lv), e, cx, c, u, {}, None))
-    if ((al is None) or (not al_num_eq(al_len(head(al)), al_len(lds)))):
-        return None
-    else:
-        return [nth(2, e), u, map_put({}, 0, e), nth(3, e), nth(4, e), tail(al), tail(lv), sym("s")]
+    return xa_air_opt_lv_ms_plan(gs, ety, u, sym("s"), cx, c, {}, ws[3])
 
 # Attempts the iteration-lane SLP rewrite of a canonical single-latch loop (`lp`, `iv`) the other families miss
 # (offset indices, deeper `+ - * /` and `f64` sqrt trees, in-place maps): two iterations per 128-bit vector iteration
@@ -1958,7 +2341,7 @@ def xa_air_opt_lv_s_try(fn, fx, lp, iv):
         if (plan is None):
             return None
         else:
-            return xa_air_opt_lv_u_build(fn, fx, lp2, iv2, dk, cx, plan, wa)
+            return xa_air_opt_lv_u_slp(fn, fx, lp2, iv2, dk, cx, plan, wa)
 
 # True when a header parameter other than the IV (index `pidx`) is a loop-carried `f64` (not in `hinv`): such a trace
 # is bound by its floating-point accumulator chains, which removing checks does not shorten, so trace mode would
@@ -1974,7 +2357,9 @@ def xa_air_opt_lv_u_facc_p(hps, hinv, pidx: int, k: int):
         return xa_air_opt_lv_u_facc_p(tail(hps), hinv, pidx, al_wrap((k + 1)))
 
 # Attempts the hot-path trace / SLP rewrite of the two-latch loop headed by `h` (skipped under preemptive ACR, whose
-# header polls are GC safepoints): returns (new-fn . vhdr-name), 'entry when the header first needs a preheader, or nil.
+# header polls are GC safepoints): an SLP plan first, then (unless a single-group plan failed, as before) the scalar
+# trace when a check is left to remove and no `f64` accumulator binds the loop. Returns (new-fn . vhdr-name), 'entry
+# when the header first needs a preheader, or nil.
 def xa_air_opt_lv_u_try(fn, fx, h: int):
     g = (
         None
@@ -1999,10 +2384,15 @@ def xa_air_opt_lv_u_try(fn, fx, h: int):
             if al_num_eq(al_len(hinv), al_wrap((xa_list_len(hps) - 1)))
             else None
         )
-        if ((plan is None) and ((wa[5] is None) or al_truthy(xa_air_opt_lv_u_facc_p(hps, hinv, iv[0], 0)))):
+        r = (None if (plan is None) else xa_air_opt_lv_u_slp(fn, fx, lp, iv, dk, cx, plan, wa))
+        if (not (r is None)):
+            return r
+        elif ((not (plan is None)) and (tail(plan[2]) is None)):
+            return None
+        elif ((wa[5] is None) or al_truthy(xa_air_opt_lv_u_facc_p(hps, hinv, iv[0], 0))):
             return None
         else:
-            return xa_air_opt_lv_u_build(fn, fx, lp, iv, dk, cx, plan, wa)
+            return xa_air_opt_lv_u_build(fn, fx, lp, iv, dk, cx, None, wa, None)
 
 # Family-4 fixtures with raw `ptr` bases: a single-latch copy and a two-latch (2x main arm) copy with bounds checks
 # on both lane indices. Neither may become SLP code (the dispatch cannot untag or probe a raw pointer).
@@ -2026,6 +2416,57 @@ def xa_air_opt_lv_st_warm(name, rev, math):
 # Remainder arm and exits of xa-air-opt-lv-st-warm (one checked lane per trip through the original loop).
 def xa_air_opt_lv_st_wrem():
     return ("    (block rem ()\n" + "      (= (rc b1) (l.lt i n))\n" + "      (br rc r1 done))\n" + "    (block r1 ()\n" + "      (= (rl i64) (l.load (type i64) s (i 3)))\n" + "      (= (rk b1) (l.ult i rl))\n" + "      (br rk r2 oob))\n" + "    (block r2 ()\n" + "      (= (y f64) (l.loadx (type f64) s i (i 8) (i 11)))\n" + "      (= (rd i64) (l.load (type i64) dv (i 3)))\n" + "      (= (rk2 b1) (l.ult i rd))\n" + "      (br rk2 r3 oob))\n" + "    (block r3 ()\n" + "      (l.storex (type f64) dv i (i 8) (i 11) y)\n" + "      (= (i3 i64) (l.add i (i 1)))\n" + "      (jump (hdr i3 dv)))\n" + "    (block oob () (attrs cold)\n" + "      (trap (sym bounds)))\n" + "    (block done ()\n" + "      (ret dv)))\n")
+
+# Single-latch fixture `name` over the `f64-vec` parameters a, b, c and count n: x = a[i], y = c[i], p = x * y, then
+# the instruction text `tail` (stores and their values) before the IV step.
+def xa_air_opt_lv_st_ms_fn(name, tail_2):
+    return ("  (func " + name + " ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (c val ((kind f64-vec))) (n i64)) -> (val)\n" + "    (attrs (effects read write trap div noreturn) loop-opt)\n" + "    (block entry ((a val ((kind f64-vec))) (b val ((kind f64-vec))) (c val ((kind f64-vec))) (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (cc b1) (l.lt i n))\n" + "      (br cc body done))\n" + "    (block body ()\n" + "      (= (x f64) (l.loadx (type f64) a i (i 8) (i 11)))\n" + "      (= (y f64) (l.loadx (type f64) c i (i 8) (i 11)))\n" + "      (= (p f64) (l.fmul x y))\n" + tail_2 + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret a)))\n")
+
+# Single-latch fixture `name` computing d[i] = k OP (s[i + 1] - s[i]) over element type `ety` (`f64` or `i64`), `op`
+# the scalar add/mul opcode: its invariant first operand k is a commuted hoisted broadcast in the SLP body.
+def xa_air_opt_lv_st_bc_fn(name, ety, op):
+    return ("  (func " + name + " ((d val ((kind " + ety + "-vec))) (s val ((kind " + ety + "-vec))) (k " + ety + ") (n i64)) -> (val)\n" + "    (attrs (effects read write trap div noreturn) loop-opt)\n" + "    (block entry ((d val ((kind " + ety + "-vec))) (s val ((kind " + ety + "-vec))) (k " + ety + ") (n i64))\n" + "      (jump (hdr (i 0))))\n" + "    (block hdr ((i i64)) (attrs loop-header)\n" + "      (= (cc b1) (l.lt i n))\n" + "      (br cc body done))\n" + "    (block body ()\n" + "      (= (x0 " + ety + ") (l.loadx (type " + ety + ") s i (i 8) (i 11)))\n" + "      (= (x1 " + ety + ") (l.loadx (type " + ety + ") s i (i 8) (i 19)))\n" + "      (= (df " + ety + ") (" + ("l.fsub" if al_equal(ety, "f64") else "l.sub") + " x1 x0))\n" + "      (= (r " + ety + ") (" + op + " k df))\n" + "      (l.storex (type " + ety + ") d i (i 8) (i 11) r)\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump (hdr i2)))\n" + "    (block done ()\n" + "      (ret d)))\n")
+
+# Two-latch fixture `lv_mw2`: a 2x main arm probing the unique vectors dv and ev, bounds-checking both lanes of s, dv
+# and ev, and storing dv[i + l] = s[i + l], ev[i + l] = s[i + l]^2 (two lane groups) before a one-lane remainder arm.
+def xa_air_opt_lv_st_mw2():
+    return ("  (func lv_mw2 ((d val ((kind f64-vec))) (e val ((kind f64-vec))) (s val ((kind f64-vec))) (n i64)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div noreturn) loop-opt)\n" + "    (block entry ((d val ((kind f64-vec))) (e val ((kind f64-vec))) (s val ((kind f64-vec))) (n i64))\n" + "      (jump (hdr (i 0) d e)))\n" + "    (block hdr ((i i64) (dv val ((kind f64-vec))) (ev val ((kind f64-vec)))) (attrs loop-header)\n" + "      (= (i2 i64) (l.add i (i 2)))\n      (= (c b1) (l.le i2 n))\n      (br c mw rem))\n" + "    (block mw ()\n      (= (db i64) (l.val.bits dv))\n      (= (dp i64) (l.sub db (i 5)))\n" + "      (= (w i64) (call.rt (sym rt_w1d_vec_writable) dp))\n      (= (wc b1) (l.ne w (i 0)))\n      (br wc mx oob))\n" + "    (block mx ()\n      (= (eb i64) (l.val.bits ev))\n      (= (ep i64) (l.sub eb (i 5)))\n" + "      (= (w2 i64) (call.rt (sym rt_w1d_vec_writable) ep))\n      (= (wc2 b1) (l.ne w2 (i 0)))\n      (br wc2 mb oob))\n" + "    (block mb ()\n      (= (sl i64) (l.load (type i64) s (i 3)))\n      (= (dl i64) (l.load (type i64) dv (i 3)))\n" + "      (= (el i64) (l.load (type i64) ev (i 3)))\n      (= (i1 i64) (l.add i (i 1)))\n" + "      (= (k0 b1) (l.ult i sl))\n      (br k0 m1 oob))\n" + "    (block m1 () (= (k1 b1) (l.ult i1 sl)) (br k1 m2 oob))\n    (block m2 () (= (k2 b1) (l.ult i dl)) (br k2 m3 oob))\n" + "    (block m3 () (= (k3 b1) (l.ult i1 dl)) (br k3 m4 oob))\n    (block m4 () (= (k4 b1) (l.ult i el)) (br k4 m5 oob))\n" + "    (block m5 () (= (k5 b1) (l.ult i1 el)) (br k5 m6 oob))\n" + "    (block m6 ()\n      (= (x0 f64) (l.loadx (type f64) s i (i 8) (i 11)))\n" + "      (= (x1 f64) (l.loadx (type f64) s i1 (i 8) (i 11)))\n      (= (y0 f64) (l.fmul x0 x0))\n" + "      (= (y1 f64) (l.fmul x1 x1))\n      (l.storex (type f64) dv i (i 8) (i 11) x0)\n" + "      (l.storex (type f64) dv i1 (i 8) (i 11) x1)\n      (l.storex (type f64) ev i (i 8) (i 11) y0)\n" + "      (l.storex (type f64) ev i1 (i 8) (i 11) y1)\n      (jump (hdr i2 dv ev)))\n" + "    (block rem ()\n      (= (rc b1) (l.lt i n))\n      (br rc r1 done))\n" + "    (block r1 ()\n      (= (rl i64) (l.load (type i64) s (i 3)))\n      (= (rk b1) (l.ult i rl))\n      (br rk r2 oob))\n" + "    (block r2 ()\n      (= (y f64) (l.loadx (type f64) s i (i 8) (i 11)))\n      (= (rd i64) (l.load (type i64) dv (i 3)))\n" + "      (= (rk2 b1) (l.ult i rd))\n      (br rk2 r3 oob))\n" + "    (block r3 ()\n      (l.storex (type f64) dv i (i 8) (i 11) y)\n      (= (i3 i64) (l.add i (i 1)))\n" + "      (jump (hdr i3 dv ev)))\n" + "    (block oob () (attrs cold)\n      (trap (sym bounds)))\n" + "    (block done ()\n      (ret dv)))\n")
+
+# Multi-store and broadcast fixtures: `lv_ms2` stores a[i] = a[i] * c[i] and b[i] = a[i] + c[i] (two lane groups),
+# `lv_msraw` reads a[i] back after storing it and `lv_mssame` stores vector a at two roots (both stay scalar), and
+# `lv_bcf` / `lv_bci` scale or shift by an `f64` / `i64` invariant first operand.
+def xa_air_opt_lv_st_ms_src():
+    return (xa_air_opt_lv_st_ms_fn("lv_ms2", ("      (l.storex (type f64) a i (i 8) (i 11) p)\n      (= (q f64) (l.fadd x y))\n" + "      (l.storex (type f64) b i (i 8) (i 11) q)\n")) + xa_air_opt_lv_st_ms_fn("lv_msraw", ("      (l.storex (type f64) a i (i 8) (i 11) p)\n      (= (z f64) (l.loadx (type f64) a i (i 8) (i 11)))\n" + "      (= (q f64) (l.fadd z y))\n      (l.storex (type f64) b i (i 8) (i 11) q)\n")) + xa_air_opt_lv_st_ms_fn("lv_mssame", ("      (l.storex (type f64) a i (i 8) (i 11) p)\n      (= (q f64) (l.fadd x y))\n" + "      (= (j i64) (l.add i n))\n      (l.storex (type f64) a j (i 8) (i 11) q)\n")) + xa_air_opt_lv_st_bc_fn("lv_bcf", "f64", "l.fmul") + xa_air_opt_lv_st_bc_fn("lv_bci", "i64", "l.add") + xa_air_opt_lv_st_mw2())
+
+# Over the instructions of blocks bs[b..nb) from instruction i: with `bc` nil the map (in `acc`) of the `v.broadcast`
+# destinations, else the count (in `acc`) of `v.add` and `v.mul` instructions whose second operand is in the map `bc`.
+def xa_air_opt_lv_st_bc_scan(bs, b: int, nb: int, i: int, bc, acc):
+    if (b >= nb):
+        return acc
+    elif (i >= al_len(xa_air_blk_insts(al_vec_ref(bs, b)))):
+        return xa_air_opt_lv_st_bc_scan(bs, al_wrap((b + 1)), nb, 0, bc, acc)
+    else:
+        ins = al_vec_ref(xa_air_blk_insts(al_vec_ref(bs, b)), i)
+        op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
+        as_ = xa_air_inst_args(ins)
+        a1 = (nth(1, as_) if al_num_eq(xa_list_len(as_), 2) else None)
+        return xa_air_opt_lv_st_bc_scan(bs, b, nb, al_wrap((i + 1)), bc, ((
+            map_put(acc, nth(0, head(xa_air_inst_dsts(ins))), True)
+            if al_equal(op, "v.broadcast")
+            else acc
+        ) if (bc is None) else (al_wrap((acc + 1)) if ((al_equal(op, "v.add") or al_equal(op, "v.mul")) and
+            al_truthy(xa_air_opt_licm_var_p(a1)) and
+            (nth(1, a1) in bc)) else acc)))
+
+# Number of `v.add`/`v.mul` instructions of function `fname` in module `m` whose second operand is a `v.broadcast`
+# result (a commuted invariant first operand), or -1 when the function is missing.
+def xa_air_opt_lv_st_comm_n(m, fname):
+    fn = xa_air_opt_licm_st_find_fn(m, fname)
+    bs = (None if (fn is None) else xa_air_fn_blocks(fn))
+    if (fn is None):
+        return -1
+    else:
+        return xa_air_opt_lv_st_bc_scan(bs, 0, al_len(bs), 0, xa_air_opt_lv_st_bc_scan(bs, 0, al_len(bs), 0, None, {}), 0)
 
 # Fixture `fname` of module `m` after ACR revocation (xa-air-opt-loop-unforce-fn), as a one-function module, or nil.
 def xa_air_opt_lv_st_unforced(m, fname):
@@ -2052,10 +2493,12 @@ def xa_air_opt_lv_st_unforce_ok(m, fname):
 
 # Family-4 self-test (part of `xa-air-opt-selftest`): raw-pointer loops are never SLP-vectorized and stay
 # verifiable, a probed two-latch copy becomes SLP code and a reversed one a scalar trace, both behind an `lv-wdisp`
-# dispatch of an `lv-wfh` header that ACR revocation removes, and a sqrt(x) / x two-latch map becomes one `v.sqrt`
-# and one `v.div`; then the window self-test (xa-air-opt-bw-selftest). Returns nil or the failing check names.
+# dispatch of an `lv-wfh` header that ACR revocation removes, a sqrt(x) / x two-latch map becomes one `v.sqrt` and
+# one `v.div`, two-store loops become two lane groups unless a load reads a stored element back or one vector is
+# stored at two roots, invariant first operands of add/mul are commuted onto hoisted broadcasts (an `f64` one after a
+# NaN test); then the window self-test (xa-air-opt-bw-selftest). Returns nil or the failing check names.
 def xa_air_opt_lv_selftest():
-    src = ("(air-module lv_st (attrs privileged)\n" + xa_air_opt_lv_st_ptr_src() + xa_air_opt_lv_st_warm("lv_wcp2", None, None) + xa_air_opt_lv_st_wrem() + xa_air_opt_lv_st_warm("lv_wrev2", True, None) + xa_air_opt_lv_st_wrem() + xa_air_opt_lv_st_warm("lv_wdiv2", None, True) + xa_air_opt_lv_st_wrem() + ")\n")
+    src = ("(air-module lv_st (attrs privileged)\n" + xa_air_opt_lv_st_ptr_src() + xa_air_opt_lv_st_warm("lv_wcp2", None, None) + xa_air_opt_lv_st_wrem() + xa_air_opt_lv_st_warm("lv_wrev2", True, None) + xa_air_opt_lv_st_wrem() + xa_air_opt_lv_st_warm("lv_wdiv2", None, True) + xa_air_opt_lv_st_wrem() + xa_air_opt_lv_st_ms_src() + ")\n")
     pr = xa_air_parse_str(src)
     if al_truthy(xa_air_err_p(pr)):
         return [("lv-parse: " + str(tail(pr)))]
@@ -2115,7 +2558,44 @@ def xa_air_opt_lv_selftest():
                     ),
                     "lv-wdiv2-slp"
                 ),
-                xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(m, "lv_wdiv2"), "lv-wdiv2-unforce")
+                xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(m, "lv_wdiv2"), "lv-wdiv2-unforce"),
+                xa_air_opt_licm_st_check(
+                    al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lv_ms2", "v.store"), 2)),
+                    "lv-ms2-slp"
+                ),
+                xa_air_opt_licm_st_check(
+                    al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lv_msraw", "v.store"), 0)),
+                    "lv-msraw-scalar"
+                ),
+                xa_air_opt_licm_st_check(
+                    al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lv_mssame", "v.store"), 0)),
+                    "lv-mssame-scalar"
+                ),
+                xa_air_opt_licm_st_check(
+                    (
+                        al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lv_bcf", "l.fcmp"), 1)) and
+                        al_bool(al_num_eq(xa_air_opt_lv_st_comm_n(m, "lv_bcf"), 1))
+                    ),
+                    "lv-bcf-commute"
+                ),
+                xa_air_opt_licm_st_check(
+                    (
+                        al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lv_bci", "l.fcmp"), 0)) and
+                        al_bool(al_num_eq(xa_air_opt_lv_st_comm_n(m, "lv_bci"), 1))
+                    ),
+                    "lv-bci-commute"
+                ),
+                xa_air_opt_licm_st_check(
+                    (
+                        al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lv_mw2", "v.store"), 2)) and
+                        (
+                            al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lv_mw2", sym("lv-wdisp")), 1)) and
+                            al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lv_mw2", sym("lv-wfh")), 1))
+                        )
+                    ),
+                    "lv-mw2-slp"
+                ),
+                xa_air_opt_licm_st_check(xa_air_opt_lv_st_unforce_ok(m, "lv_mw2"), "lv-mw2-unforce")
             ],
             xa_air_opt_bw_selftest()
         )
