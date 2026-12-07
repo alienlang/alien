@@ -269,7 +269,7 @@ Measured on `4x NVIDIA A100-SXM4-40GB` over PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs
 
 In addition to the core language, concurrency, and CPU ML charts above, `update-bench-docs.aln` renders four linear-scale stack charts directly from checked-in benchmark JSONs:
 
-- **Alien-ML on NVIDIA A100-80GB** ([raw JSON](../bench/ml/results_a100_infer.json), [ML Guide](ML-GUIDE.md#phase-2-nvidia-a100-gpu-stack-372-0-spill-ptx-kernels)):
+- **Alien-ML on NVIDIA A100-80GB** ([raw JSON](../bench/ml/results_a100_infer.json), [ML Guide](ML-GUIDE.md#phase-2-nvidia-a100-gpu-stack-445-0-spill-ptx-kernels)):
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-a100-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-a100-1-light.svg"><img src="assets/bench/ml-a100-1-light.svg" alt="Alien-ML vs PyTorch A100-80GB: Decode B=1 (ms/tok)" width="390"></picture>
