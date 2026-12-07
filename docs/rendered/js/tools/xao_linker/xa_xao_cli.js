@@ -1377,7 +1377,7 @@ function xalStA64Xao6AndParse() {
       return ("a64 XAO7 decode failed: " + e2);
     } else if (((xalReadU32At(enc, 4n) & 16n) === 0n)) {
       return "a64 XAO7 flags bit 4 (16) not set";
-    } else if ((!((al_len(o2) === 25n) && al_truthy(al_at(o2, 22n))))) {
+    } else if ((!((al_len(o2) === 27n) && al_truthy(al_at(o2, 22n))))) {
       return "a64 XAO7 decode did not set slot 22 = t";
     } else {
       const ser = xalSerializeXao1(o2);
@@ -2157,9 +2157,9 @@ function xalStBtblAndXao7() {
                 return ("btbl XAO7 decode failed: " + (al_truthy(edx1) ? edx1 : eda1));
               } else if (((!(al_truthy(stringEqAt(ex1, 0n, "XAO7")))) || (!(al_truthy(stringEqAt(ea1, 0n, "XAO7")))))) {
                 return "XAO7 magic missing from encoded object";
-              } else if (((!(al_len(dx1) === 25n)) || (!(al_at(dx1, 24n) === 12n)) || (al_len(al_at(dx1, 23n)) === 0n))) {
+              } else if (((!(al_len(dx1) === 27n)) || (!(al_at(dx1, 24n) === 12n)) || (al_len(al_at(dx1, 23n)) === 0n))) {
                 return "x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch";
-              } else if (((!(al_len(da1) === 25n)) || (!(al_at(da1, 24n) === 12n)) || (al_len(al_at(da1, 23n)) === 0n))) {
+              } else if (((!(al_len(da1) === 27n)) || (!(al_at(da1, 24n) === 12n)) || (al_len(al_at(da1, 23n)) === 0n))) {
                 return "a64 XAO7 BTBL/USER_TEXT_END decode mismatch";
               } else {
                 const sx1 = xalSerializeXao1(dx1);
@@ -2837,7 +2837,10 @@ function xalRunSelfTestAll(comp) {
             })()
             : print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR + aarch64-linux)")
         );
-        const r16err = al_or(xalStR16XaoChecks(c, qemu), () => xalStXifT14CrossUnit(c, qemu));
+        const r16err = al_or(
+          xalStR16XaoChecks(c, qemu),
+          () => al_or(xalStXifT14CrossUnit(c, qemu), () => xalStT18cXif(c))
+        );
         if (al_truthy(r16err)) {
           return r16err;
         } else if (al_equal(qemu, "")) {

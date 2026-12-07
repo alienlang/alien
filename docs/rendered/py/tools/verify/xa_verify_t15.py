@@ -891,6 +891,10 @@ def xan_t15_rw_scoped(e, wenv, want):
         sr = xan_t15_rw_expr(head(tail(e)), wenv, None)
         if (al_at(sr, 0) is None):
             return sr
+        elif (al_eq(head(e), sym("match")) and
+            stringp(al_at(sr, 2)) and
+            al_truthy(xan_t18a_t15_arms_p(tail(tail(e))))):
+            return xan_t18a_t15_match(e, sr, wenv, want)
         elif al_truthy(xan_t15_reck_p(al_at(sr, 2))):
             return xan_t15_bad("Unmodelled record operation: record value as a match or case scrutinee")
         else:

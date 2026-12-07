@@ -910,8 +910,20 @@ pub fn xae_validate_match_types(cls: Val, isrecv: Val, smap: Val, tpset: Val, ef
                 symbolp(head(rem)) &&
                 (string_downcase(head(rem).to_string()) == ":when") &&
                 pairp(tail(rem))) {
+                xae_t18_walk_pat_dflts(
+                    pat,
+                    (|e| {
+                        xae_validate_expr_types(e, smap, tpset, effset)
+                    })
+                );
                 xae_validate_exprs_types(tail(rem), smap, tpset, effset);
             } else {
+                xae_t18_walk_pat_dflts(
+                    pat,
+                    (|e| {
+                        xae_validate_expr_types(e, smap, tpset, effset)
+                    })
+                );
                 xae_validate_exprs_types(rem, smap, tpset, effset);
             }
         } else {
@@ -1007,6 +1019,10 @@ pub fn xae_validate_expr_types(expr: Val, smap: Val, tpset: Val, effset: Val) ->
                 }
             } else if (hn == "recv-match") {
                 xae_validate_match_types(args, true, smap, tpset, effset)
+            } else if ((hn == "if-some") || (hn == "when-some")) {
+                xae_t18_validate_some_types(hn, args, smap, tpset, effset)
+            } else if ((hn == "if-match") || (hn == "when-match")) {
+                xae_t18_validate_ifmatch_types(hn, args, smap, tpset, effset)
             } else if ((hn == "def") ||
                 (hn == "def-") ||
                 (hn == "defun") ||
@@ -3170,7 +3186,7 @@ pub fn xae_data_precheck_loop(tstr: String, variants: Val, k: i64) -> bool {
             xae_raise(concat("Data error: invalid variant spec in ", tstr))
         } else {
             let vlow = string_downcase((if symbolp(v) { v } else { head(v) }).to_string());
-            if ((vlow == "nil") || (vlow == "t") || (vlow == "_")) {
+            if ((vlow == "nil") || (vlow == "t") || (vlow == "_") || (vlow == "record") || (vlow == ":")) {
                 xae_raise(concat("Data error: reserved variant name ", vlow))
             } else {
                 xae_validate_fields((if pairp(v) { tail(v) } else { None }), "Data error", concat(tstr, "/", vlow), HashMap::new());
@@ -3233,7 +3249,7 @@ pub fn xae_data_commit_loop(vspecs: Val, base_tag: Val, k: Val, genv: Val, ariti
         let _rp = xae_chk_reserved_name(vpredsym);
         let g1 = xae_genv_with_structs(
             genv,
-            map_put(xae_genv_structs(genv), string_to_symbol(concat("__dvar:", vlow)), cons(vtag, nf))
+            map_put(map_put(xae_genv_structs(genv), string_to_symbol(concat("__dvar:", vlow)), cons(vtag, nf)), string_to_symbol(concat("__dvar_dt:", vlow)), head(tpt))
         );
         let ctor_body = (if (nf == 0) { vec![vtag] } else { cons(sym("__xae_b_vec"), cons(vtag, fields)) });
         let g2 = xae_env_define_global(

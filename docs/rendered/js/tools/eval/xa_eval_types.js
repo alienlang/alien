@@ -970,8 +970,20 @@ function xaeValidateMatchTypes(cls, isrecv, smap, tpset, effset) {
         symbolp(head(rem)) &&
         al_equal(stringDowncase(al_str(head(rem))), ":when") &&
         pairp(tail(rem)))) {
+        xaeT18WalkPatDflts(
+          pat,
+          ((e) => {
+            return xaeValidateExprTypes(e, smap, tpset, effset);
+          })
+        );
         xaeValidateExprsTypes(tail(rem), smap, tpset, effset);
       } else {
+        xaeT18WalkPatDflts(
+          pat,
+          ((e) => {
+            return xaeValidateExprTypes(e, smap, tpset, effset);
+          })
+        );
         xaeValidateExprsTypes(rem, smap, tpset, effset);
       }
     } else {
@@ -1067,6 +1079,10 @@ function xaeValidateExprTypes(expr, smap, tpset, effset) {
         }
       } else if (al_equal(hn, "recv-match")) {
         return xaeValidateMatchTypes(args, true, smap, tpset, effset);
+      } else if ((al_equal(hn, "if-some") || al_equal(hn, "when-some"))) {
+        return xaeT18ValidateSomeTypes(hn, args, smap, tpset, effset);
+      } else if ((al_equal(hn, "if-match") || al_equal(hn, "when-match"))) {
+        return xaeT18ValidateIfmatchTypes(hn, args, smap, tpset, effset);
       } else if ((al_equal(hn, "def") ||
         al_equal(hn, "def-") ||
         al_equal(hn, "defun") ||
@@ -3289,7 +3305,11 @@ function xaeDataPrecheckLoop(tstr, variants, k) {
       return xaeRaise(("Data error: invalid variant spec in " + tstr));
     } else {
       const vlow = stringDowncase(al_str((symbolp(v) ? v : head(v))));
-      if ((al_equal(vlow, "nil") || al_equal(vlow, "t") || al_equal(vlow, "_"))) {
+      if ((al_equal(vlow, "nil") ||
+        al_equal(vlow, "t") ||
+        al_equal(vlow, "_") ||
+        al_equal(vlow, "record") ||
+        al_equal(vlow, ":"))) {
         return xaeRaise(("Data error: reserved variant name " + vlow));
       } else {
         xaeValidateFields((pairp(v) ? tail(v) : null), "Data error", (tstr + "/" + vlow), new Map());
@@ -3347,7 +3367,7 @@ function xaeDataCommitLoop(vspecs, baseTag, k, genv, aritiesRev, tpt) {
     const _rp = xaeChkReservedName(vpredsym);
     const g1 = xaeGenvWithStructs(
       genv,
-      mapPut(xaeGenvStructs(genv), stringToSymbol(("__dvar:" + vlow)), cons(vtag, nf))
+      mapPut(mapPut(xaeGenvStructs(genv), stringToSymbol(("__dvar:" + vlow)), cons(vtag, nf)), stringToSymbol(("__dvar_dt:" + vlow)), head(tpt))
     );
     const ctorBody = ((nf === 0n) ? [vtag] : cons(sym("__xae_b_vec"), cons(vtag, fields)));
     const g2 = xaeEnvDefineGlobal(

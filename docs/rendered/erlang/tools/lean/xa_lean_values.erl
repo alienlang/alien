@@ -124,88 +124,91 @@ xal_aval_or_conds(Alts, Sv, Vmap, Smap, Acc) ->
 
 %% Compiles an Alien `match` pattern into Lean `Option Bool` predicates over the scrutinee (`none` means opaque/unmodelled).
 xal_aval_pat_conds(Pat, Sv, Vmap, Smap, Acc) ->
-    case (Pat =:= nil orelse Pat =:= []) of
-        true -> al_cons(("(some (decide (" ++ Sv ++ " = AVal.nil)))"), Acc);
-        false -> case (Pat =:= true) of
-            true -> al_cons(("(some (decide (" ++ Sv ++ " = aTrue)))"), Acc);
-            false -> case (is_number(Pat) orelse is_list(Pat)) of
-                true -> al_cons(("(some (decide (" ++ Sv ++ " = " ++ xal_emit_datum(Pat) ++ ")))"), Acc);
-                false -> case (is_tuple(Pat) andalso element(1, Pat) =:= al_vec) of
-                    true -> al_cons(("(aPatEq " ++ Sv ++ " " ++ xal_emit_datum(Pat) ++ ")"), Acc);
-                    false -> case is_atom(Pat) of
-                        true -> case (Pat =:= '_') of
-                            true -> Acc;
-                            false -> case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
-                                maps:is_key(Pat, Vmap) andalso
-                                al_null(al_at(maps:get(Pat, Vmap, nil), 2))) of
-                                true -> Vi = maps:get(Pat, Vmap, nil),
-                                Tag = xal_data_tag(al_at(Vi, 0), al_at(Vi, 1)),
-                                C0 = ("(some (aTruth (aVecP " ++ Sv ++ ")))"),
-                                C1 = ("(some (decide (aVecLen " ++ Sv ++ " = AVal.int 1)))"),
-                                C2 = ("(aPatDataTag " ++ Sv ++ " " ++ xal_lean_str(Tag) ++ ")"),
-                                [C2 | [C1 | al_cons(C0, Acc)]];
-                                false -> Acc
-                            end
-                        end;
-                        false -> case ((is_list(Pat) andalso Pat =/= []) andalso
-                            al_truthy(xal_proper_list_p(Pat)) andalso
-                            is_atom(al_car(Pat))) of
-                            true -> Hd = al_car(Pat),
-                            Args = al_cdr(Pat),
-                            case ((Hd =:= quote) andalso (xal_proper_list_len(Args) =:= 1)) of
-                                true -> al_cons(("(aPatEq " ++ Sv ++ " " ++ xal_emit_datum(al_car(Args)) ++ ")"), Acc);
-                                false -> case (Hd =:= '__xa_vec_lit') of
-                                    true -> al_cons(("(aPatEq " ++ Sv ++ " " ++ xal_emit_datum(Pat) ++ ")"), Acc);
-                                    false -> case (Hd =:= 'or') of
-                                        true -> case (Args =:= nil orelse Args =:= []) of
-                                            true -> al_cons("(some false)", Acc);
-                                            false ->
-                                                Aconds = xal_aval_or_conds(Args, Sv, Vmap, Smap, nil),
-                                                al_cons(xal_fold_left("aPatOr", al_cdr(Aconds), al_car(Aconds)), Acc)
-                                        end;
-                                        false -> case (Hd =:= list) of
-                                            true -> xal_aval_pat_conds(xal_desugar_list_pat(Args), Sv, Vmap, Smap, Acc);
-                                            false -> case ((Hd =:= cons) andalso (xal_proper_list_len(Args) =:= 2)) of
-                                                true -> _Th1 = Acc,
-                                                _Th2 = al_cons(("(some (aTruth (aPairp " ++ Sv ++ ")))"), _Th1),
-                                                _Th3 = xal_aval_pat_conds(al_nth(0, Args), ("(aCar " ++ Sv ++ ")"), Vmap, Smap, _Th2),
-                                                xal_aval_pat_conds(al_nth(1, Args), ("(aCdr " ++ Sv ++ ")"), Vmap, Smap, _Th3);
-                                                false -> case (Hd =:= vec) of
-                                                    true -> K = xal_proper_list_len(Args),
-                                                    Acc1 = [("(some (decide (aVecLen " ++ Sv ++ " = AVal.int " ++ al_str(K) ++ ")))") | al_cons(("(some (aTruth (aVecP " ++ Sv ++ ")))"), Acc)],
-                                                    xal_aval_pat_vec_conds(Args, Sv, 0, Vmap, Smap, Acc1);
-                                                    false -> case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso maps:is_key(Hd, Vmap)) of
-                                                        true -> Vi_1 = maps:get(Hd, Vmap, nil),
-                                                        K_1 = xal_proper_list_len(al_at(Vi_1, 2)),
-                                                        case (not (xal_proper_list_len(Args) =:= K_1)) of
-                                                            true -> al_cons("(some false)", Acc);
-                                                            false ->
-                                                                Tag_1 = xal_data_tag(al_at(Vi_1, 0), al_at(Vi_1, 1)),
-                                                                C0_1 = ("(some (aTruth (aVecP " ++ Sv ++ ")))"),
-                                                                C1_1 = ("(some (decide (aVecLen " ++ Sv ++ " = AVal.int " ++ al_str(al_wrap((K_1 + 1))) ++ ")))"),
-                                                                C2_1 = ("(aPatDataTag " ++ Sv ++ " " ++ xal_lean_str(Tag_1) ++ ")"),
-                                                                xal_aval_pat_vec_conds(Args, Sv, 1, Vmap, Smap, [C2_1 | [C1_1 | al_cons(C0_1, Acc)]])
-                                                        end;
-                                                        false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Hd, Smap)) of
-                                                            true -> Sr = maps:get(Hd, Smap, nil),
-                                                            K_2 = xal_proper_list_len(al_at(Sr, 1)),
-                                                            case (not (xal_proper_list_len(Args) =:= K_2)) of
+    case al_truthy(xal_t18a_pat_p(Pat)) of
+        true -> xal_t18a_pat_conds(Pat, Sv, Vmap, Smap, Acc);
+        false -> case (Pat =:= nil orelse Pat =:= []) of
+            true -> al_cons(("(some (decide (" ++ Sv ++ " = AVal.nil)))"), Acc);
+            false -> case (Pat =:= true) of
+                true -> al_cons(("(some (decide (" ++ Sv ++ " = aTrue)))"), Acc);
+                false -> case (is_number(Pat) orelse is_list(Pat)) of
+                    true -> al_cons(("(some (decide (" ++ Sv ++ " = " ++ xal_emit_datum(Pat) ++ ")))"), Acc);
+                    false -> case (is_tuple(Pat) andalso element(1, Pat) =:= al_vec) of
+                        true -> al_cons(("(aPatEq " ++ Sv ++ " " ++ xal_emit_datum(Pat) ++ ")"), Acc);
+                        false -> case is_atom(Pat) of
+                            true -> case (Pat =:= '_') of
+                                true -> Acc;
+                                false -> case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
+                                    maps:is_key(Pat, Vmap) andalso
+                                    al_null(al_at(maps:get(Pat, Vmap, nil), 2))) of
+                                    true -> Vi = maps:get(Pat, Vmap, nil),
+                                    Tag = xal_data_tag(al_at(Vi, 0), al_at(Vi, 1)),
+                                    C0 = ("(some (aTruth (aVecP " ++ Sv ++ ")))"),
+                                    C1 = ("(some (decide (aVecLen " ++ Sv ++ " = AVal.int 1)))"),
+                                    C2 = ("(aPatDataTag " ++ Sv ++ " " ++ xal_lean_str(Tag) ++ ")"),
+                                    [C2 | [C1 | al_cons(C0, Acc)]];
+                                    false -> Acc
+                                end
+                            end;
+                            false -> case ((is_list(Pat) andalso Pat =/= []) andalso
+                                al_truthy(xal_proper_list_p(Pat)) andalso
+                                is_atom(al_car(Pat))) of
+                                true -> Hd = al_car(Pat),
+                                Args = al_cdr(Pat),
+                                case ((Hd =:= quote) andalso (xal_proper_list_len(Args) =:= 1)) of
+                                    true -> al_cons(("(aPatEq " ++ Sv ++ " " ++ xal_emit_datum(al_car(Args)) ++ ")"), Acc);
+                                    false -> case (Hd =:= '__xa_vec_lit') of
+                                        true -> al_cons(("(aPatEq " ++ Sv ++ " " ++ xal_emit_datum(Pat) ++ ")"), Acc);
+                                        false -> case (Hd =:= 'or') of
+                                            true -> case (Args =:= nil orelse Args =:= []) of
+                                                true -> al_cons("(some false)", Acc);
+                                                false ->
+                                                    Aconds = xal_aval_or_conds(Args, Sv, Vmap, Smap, nil),
+                                                    al_cons(xal_fold_left("aPatOr", al_cdr(Aconds), al_car(Aconds)), Acc)
+                                            end;
+                                            false -> case (Hd =:= list) of
+                                                true -> xal_aval_pat_conds(xal_desugar_list_pat(Args), Sv, Vmap, Smap, Acc);
+                                                false -> case ((Hd =:= cons) andalso (xal_proper_list_len(Args) =:= 2)) of
+                                                    true -> _Th1 = Acc,
+                                                    _Th2 = al_cons(("(some (aTruth (aPairp " ++ Sv ++ ")))"), _Th1),
+                                                    _Th3 = xal_aval_pat_conds(al_nth(0, Args), ("(aCar " ++ Sv ++ ")"), Vmap, Smap, _Th2),
+                                                    xal_aval_pat_conds(al_nth(1, Args), ("(aCdr " ++ Sv ++ ")"), Vmap, Smap, _Th3);
+                                                    false -> case (Hd =:= vec) of
+                                                        true -> K = xal_proper_list_len(Args),
+                                                        Acc1 = [("(some (decide (aVecLen " ++ Sv ++ " = AVal.int " ++ al_str(K) ++ ")))") | al_cons(("(some (aTruth (aVecP " ++ Sv ++ ")))"), Acc)],
+                                                        xal_aval_pat_vec_conds(Args, Sv, 0, Vmap, Smap, Acc1);
+                                                        false -> case ((not (Vmap =:= nil orelse Vmap =:= [])) andalso maps:is_key(Hd, Vmap)) of
+                                                            true -> Vi_1 = maps:get(Hd, Vmap, nil),
+                                                            K_1 = xal_proper_list_len(al_at(Vi_1, 2)),
+                                                            case (not (xal_proper_list_len(Args) =:= K_1)) of
                                                                 true -> al_cons("(some false)", Acc);
                                                                 false ->
-                                                                    Gpred = xal_struct_guard_pred(Hd, Sr),
-                                                                    C0_2 = ("(some (" ++ Gpred ++ " " ++ Sv ++ "))"),
-                                                                    xal_aval_pat_vec_conds(Args, Sv, 1, Vmap, Smap, al_cons(C0_2, Acc))
+                                                                    Tag_1 = xal_data_tag(al_at(Vi_1, 0), al_at(Vi_1, 1)),
+                                                                    C0_1 = ("(some (aTruth (aVecP " ++ Sv ++ ")))"),
+                                                                    C1_1 = ("(some (decide (aVecLen " ++ Sv ++ " = AVal.int " ++ al_str(al_wrap((K_1 + 1))) ++ ")))"),
+                                                                    C2_1 = ("(aPatDataTag " ++ Sv ++ " " ++ xal_lean_str(Tag_1) ++ ")"),
+                                                                    xal_aval_pat_vec_conds(Args, Sv, 1, Vmap, Smap, [C2_1 | [C1_1 | al_cons(C0_1, Acc)]])
                                                             end;
-                                                            false -> al_cons("(some false)", Acc)
+                                                            false -> case ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Hd, Smap)) of
+                                                                true -> Sr = maps:get(Hd, Smap, nil),
+                                                                K_2 = xal_proper_list_len(al_at(Sr, 1)),
+                                                                case (not (xal_proper_list_len(Args) =:= K_2)) of
+                                                                    true -> al_cons("(some false)", Acc);
+                                                                    false ->
+                                                                        Gpred = xal_struct_guard_pred(Hd, Sr),
+                                                                        C0_2 = ("(some (" ++ Gpred ++ " " ++ Sv ++ "))"),
+                                                                        xal_aval_pat_vec_conds(Args, Sv, 1, Vmap, Smap, al_cons(C0_2, Acc))
+                                                                end;
+                                                                false -> al_cons("(some false)", Acc)
+                                                            end
                                                         end
                                                     end
                                                 end
                                             end
                                         end
                                     end
-                                end
-                            end;
-                            false -> al_cons("(some false)", Acc)
+                                end;
+                                false -> al_cons("(some false)", Acc)
+                            end
                         end
                     end
                 end
@@ -232,43 +235,46 @@ xal_aval_pat_vec_binds(Pats, Sv, Idx, Vmap, Smap, Bnds, Bvs) ->
 %% Extracts Lean `(var . scrutinee-projection)` bindings introduced by a `match` pattern (an `else` left after
 %% `xal-mnorm-pat` binds like any variable).
 xal_aval_pat_binds(Pat, Sv, Vmap, Smap, Bnds, Bvs) ->
-    case ((Pat =:= nil orelse Pat =:= []) orelse
-        (Pat =:= true) orelse
-        is_number(Pat) orelse
-        is_list(Pat)) of
-        true -> al_cons(Bnds, Bvs);
-        false -> case is_atom(Pat) of
-            true -> case ((Pat =:= '_') orelse
-                ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
-                    maps:is_key(Pat, Vmap) andalso
-                    al_null(al_at(maps:get(Pat, Vmap, nil), 2)))) of
-                true -> al_cons(Bnds, Bvs);
-                false -> [al_cons(al_cons(xal_lean_var(Pat), Sv), Bnds) | al_cons(Pat, Bvs)]
-            end;
-            false -> case ((is_list(Pat) andalso Pat =/= []) andalso
-                al_truthy(xal_proper_list_p(Pat)) andalso
-                is_atom(al_car(Pat))) of
-                true -> Hd = al_car(Pat),
-                Args = al_cdr(Pat),
-                case (Hd =:= quote) of
+    case al_truthy(xal_t18a_pat_p(Pat)) of
+        true -> xal_t18a_pat_binds(Pat, Sv, Vmap, Smap, Bnds, Bvs);
+        false -> case ((Pat =:= nil orelse Pat =:= []) orelse
+            (Pat =:= true) orelse
+            is_number(Pat) orelse
+            is_list(Pat)) of
+            true -> al_cons(Bnds, Bvs);
+            false -> case is_atom(Pat) of
+                true -> case ((Pat =:= '_') orelse
+                    ((not (Vmap =:= nil orelse Vmap =:= [])) andalso
+                        maps:is_key(Pat, Vmap) andalso
+                        al_null(al_at(maps:get(Pat, Vmap, nil), 2)))) of
                     true -> al_cons(Bnds, Bvs);
-                    false -> case (Hd =:= list) of
-                        true -> xal_aval_pat_binds(xal_desugar_list_pat(Args), Sv, Vmap, Smap, Bnds, Bvs);
-                        false -> case ((Hd =:= cons) andalso (xal_proper_list_len(Args) =:= 2)) of
-                            true -> R1 = xal_aval_pat_binds(al_nth(0, Args), ("(aCar " ++ Sv ++ ")"), Vmap, Smap, Bnds, Bvs),
-                            xal_aval_pat_binds(al_nth(1, Args), ("(aCdr " ++ Sv ++ ")"), Vmap, Smap, al_car(R1), al_cdr(R1));
-                            false -> case (Hd =:= vec) of
-                                true -> xal_aval_pat_vec_binds(Args, Sv, 0, Vmap, Smap, Bnds, Bvs);
-                                false -> case (((not (Vmap =:= nil orelse Vmap =:= [])) andalso maps:is_key(Hd, Vmap)) orelse
-                                    ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Hd, Smap))) of
-                                    true -> xal_aval_pat_vec_binds(Args, Sv, 1, Vmap, Smap, Bnds, Bvs);
-                                    false -> al_cons(Bnds, Bvs)
+                    false -> [al_cons(al_cons(xal_lean_var(Pat), Sv), Bnds) | al_cons(Pat, Bvs)]
+                end;
+                false -> case ((is_list(Pat) andalso Pat =/= []) andalso
+                    al_truthy(xal_proper_list_p(Pat)) andalso
+                    is_atom(al_car(Pat))) of
+                    true -> Hd = al_car(Pat),
+                    Args = al_cdr(Pat),
+                    case (Hd =:= quote) of
+                        true -> al_cons(Bnds, Bvs);
+                        false -> case (Hd =:= list) of
+                            true -> xal_aval_pat_binds(xal_desugar_list_pat(Args), Sv, Vmap, Smap, Bnds, Bvs);
+                            false -> case ((Hd =:= cons) andalso (xal_proper_list_len(Args) =:= 2)) of
+                                true -> R1 = xal_aval_pat_binds(al_nth(0, Args), ("(aCar " ++ Sv ++ ")"), Vmap, Smap, Bnds, Bvs),
+                                xal_aval_pat_binds(al_nth(1, Args), ("(aCdr " ++ Sv ++ ")"), Vmap, Smap, al_car(R1), al_cdr(R1));
+                                false -> case (Hd =:= vec) of
+                                    true -> xal_aval_pat_vec_binds(Args, Sv, 0, Vmap, Smap, Bnds, Bvs);
+                                    false -> case (((not (Vmap =:= nil orelse Vmap =:= [])) andalso maps:is_key(Hd, Vmap)) orelse
+                                        ((not (Smap =:= nil orelse Smap =:= [])) andalso maps:is_key(Hd, Smap))) of
+                                        true -> xal_aval_pat_vec_binds(Args, Sv, 1, Vmap, Smap, Bnds, Bvs);
+                                        false -> al_cons(Bnds, Bvs)
+                                    end
                                 end
                             end
                         end
-                    end
-                end;
-                false -> al_cons(Bnds, Bvs)
+                    end;
+                    false -> al_cons(Bnds, Bvs)
+                end
             end
         end
     end.
@@ -537,8 +543,9 @@ xal_emit_match_clauses(Clauses, Nf, IntVars, Tenv, Bvars, IsAdt) ->
             Sr = xal_split_match_clause(Cl),
             case al_null(al_at(Sr, 0)) of
                 true -> xal_emit_match_clauses(al_cdr(Clauses), Nf, IntVars, Tenv, Bvars, IsAdt);
-                false ->
-                    Pat = al_at(Sr, 1),
+                false -> case al_truthy(xal_t18a_clause_p(Sr)) of
+                    true -> xal_t18a_emit_clause(Sr, al_cdr(Clauses), Nf, IntVars, Tenv, Bvars, IsAdt);
+                    false -> Pat = al_at(Sr, 1),
                     Hasg = al_at(Sr, 2),
                     Guard = al_at(Sr, 3),
                     Body0 = al_at(Sr, 4),
@@ -621,6 +628,7 @@ end ++ ")");
                                     end
                             end
                     end
+                end
             end
     end.
 

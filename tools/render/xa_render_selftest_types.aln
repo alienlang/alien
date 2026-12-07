@@ -1833,7 +1833,7 @@
         "singleton symbol literal types, (f64-vec N) length variables and refinement types render on py/js/ts/rust/go/erlang/c++20/compact: six views run=8494|1|1, go build+vet with N erased and T kept, compact round-trips"
         (cat (at r1 1) (xar-st-m-flags ("go" ok-go) ("go-txt" go-txt) ("cmp" cmp-ok)))))))
 
-;; Dispatch one numbered self-test case (1..51) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Dispatch one numbered self-test case (1..52) in an isolated temp directory for `--st-case` worker subprocesses.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
     (1 (xar-st-synthetic td))
@@ -1887,6 +1887,7 @@
     (49 (xar-st-t12-sym-vecn-refine td))
     (50 (xar-st-swift td))
     (51 (xar-st-kotlin td))
+    (52 (xar-st-t18 td))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -1984,15 +1985,17 @@
         1)
       (let* ((_pf (xar-preflight-td td))
              (t0 (sys-time-ns))
+             (t18c-ok (xar-st-t18c-borrows))
              (argv0 (car (sys-argv)))
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: float-literals (15) and new multi-tool suites first, then node+py tests, then instant tests
-             (order (list 15 46 49 45 41 40 42 43 44 38 39 37 35 36 48 47 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11 50 51))
+             (order (list 52 15 46 49 45 41 40 42 43 44 38 39 37 35 36 48 47 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11 50 51))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip) (xar-st-collect 1 51 td rmap t 0)
-              (let ((ms (xar-format-ms (- (sys-time-ns) t0))))
+            (bind (all-ok0 nskip) (xar-st-collect 1 52 td rmap t 0)
+              (let ((ms (xar-format-ms (- (sys-time-ns) t0)))
+                    (all-ok (and all-ok0 t18c-ok)))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")
                             "; SKIP=" (str nskip) " optional-tool checks skipped (not counted as PASS)"))
                 (xar-rm-temp-dir td)

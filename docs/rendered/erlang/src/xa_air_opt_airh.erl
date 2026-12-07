@@ -2668,7 +2668,7 @@ xa_air_opt_h_cfold_insts(Insts, I, N, CvalM, Cb1M, Acc, Chg) ->
                                 al_wrap((I + 1)),
                                 N,
                                 CvalM,
-                                al_put(Cb1M, D0, true),
+                                al_put(Cb1M, D0, '$alien:sym:true'),
                                 al_cons(Ni_1, Acc),
                                 true
                             );
@@ -2685,8 +2685,8 @@ xa_air_opt_h_cfold_insts(Insts, I, N, CvalM, Cb1M, Acc, Chg) ->
                                             N,
                                             CvalM,
                                             al_put(Cb1M, D0, case al_truthy(Truth) of
-                                                true -> true;
-                                                false -> false
+                                                true -> '$alien:sym:true';
+                                                false -> '$alien:sym:false'
                                             end),
                                             al_cons(Nins, Acc),
                                             true
@@ -2711,8 +2711,8 @@ xa_air_opt_h_cfold_insts(Insts, I, N, CvalM, Cb1M, Acc, Chg) ->
                                                 N,
                                                 CvalM,
                                                 al_put(Cb1M, D0, case al_truthy(Truth_1) of
-                                                    true -> true;
-                                                    false -> false
+                                                    true -> '$alien:sym:true';
+                                                    false -> '$alien:sym:false'
                                                 end),
                                                 al_cons(Nins_1, Acc),
                                                 true
@@ -2759,8 +2759,8 @@ xa_air_opt_h_cfold_insts(Insts, I, N, CvalM, Cb1M, Acc, Chg) ->
                                                                             N,
                                                                             CvalM,
                                                                             al_put(Cb1M, D0, case al_truthy(Truth_2) of
-                                                                                true -> true;
-                                                                                false -> false
+                                                                                true -> '$alien:sym:true';
+                                                                                false -> '$alien:sym:false'
                                                                             end),
                                                                             al_cons(Nins_3, Acc),
                                                                             true
@@ -2797,7 +2797,7 @@ xa_air_opt_cfold_term(Term, Cb1M) ->
                     case (Cv =:= nil orelse Cv =:= []) of
                         true -> Term;
                         false ->
-                            Tgt = case (Cv =:= true) of
+                            Tgt = case (Cv =:= '$alien:sym:true') of
                                 true -> al_nth(1, Args);
                                 false -> al_nth(2, Args)
                             end,

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 153 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1105,7 +1105,9 @@ pub fn xa_mod_rw_type(texpr: Val, tpset: Val, env: Val) -> Val {
 /// Explicit-stack pattern rewriter qualifying struct/ADT heads and nullary variants while collecting bound
 /// pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
 pub fn xa_mod_pat_eval(pat: Val, headp: Val, env: Val, pvars: Val, kstk: Val) -> Val {
-    if (pat.is_none() || al_eq(pat, true) || numberp(pat) || stringp(pat)) {
+    if (headp.is_none() && pairp(pat) && al_truthy(&(xa_mpat_rich_p(pat)))) {
+        xa_mod_pat_rich(pat, env, pvars, kstk)
+    } else if (pat.is_none() || al_eq(pat, true) || numberp(pat) || stringp(pat)) {
         xa_mod_pat_cont(pat, pvars, env, kstk)
     } else if symbolp(pat) {
         let sn = string_downcase(pat.to_string());
@@ -1144,6 +1146,105 @@ pub fn xa_mod_pat_eval(pat: Val, headp: Val, env: Val, pvars: Val, kstk: Val) ->
                 xa_mod_pat_list(tail(pat), env, pvars, cons(vec![0, vec![nhd]], kstk))
             }
         }
+    }
+}
+
+/// Rewrites a pattern holding record or type patterns: plain sub-patterns through `xa-mod-pat-eval`, types qualified
+/// as types, defaults as expressions in the enclosing scope `pvars`; keys stay literal and puns bind their key name.
+pub fn xa_mod_pat_rich(pat: Val, env: Val, pvars: Val, kstk: Val) -> Val {
+    let r = xa_mod_pat_rich_slots(xa_mpat_pslots_full(pat), env, pvars, pvars, None);
+    xa_mod_pat_cont(xa_mpat_pfill_full(pat, head(r)), tail(r), env, kstk)
+}
+
+/// Rewrites the full slots of a rich pattern; returns `(values . pvars)`.
+pub fn xa_mod_pat_rich_slots(slots: Val, env: Val, lex: Val, pvars: Val, acc: Val) -> Val {
+    if slots.is_none() {
+        cons(reverse(acc), pvars)
+    } else {
+        let s = head(slots);
+        let k = head(s);
+        let v = nth(1, s);
+        if (k == "P") {
+            let r = xa_mod_pat_eval(v, None, env, pvars, None);
+            xa_mod_pat_rich_slots(tail(slots), env, lex, tail(r), cons(head(r), acc))
+        } else if (k == "B") {
+            xa_mod_pat_rich_slots(tail(slots), env, lex, xa_avl_put(string_downcase(v.to_string()), true, pvars), cons(v, acc))
+        } else if (k == "T") {
+            xa_mod_pat_rich_slots(tail(slots), env, lex, pvars, cons(xa_mod_rw_type(v, xa_nth_safe(11, env), env), acc))
+        } else {
+            xa_mod_pat_rich_slots(tail(slots), env, lex, pvars, cons(xa_mod_rw_expr(v, lex, env), acc))
+        }
+    }
+}
+
+/// Module rewrite of `if-some` / `when-some` / `if-match` / `when-match` with their scoping: each binding-list
+/// initializer sees the earlier binders, the then-branch (body) sees every binder, the else-branch none.
+pub fn xa_mod_rw_bform(hd: Val, hn: Val, args: Val, lex: Val, env: Val) -> Val {
+    if al_truthy(&(xa_str_in(hn, "if-match", "when-match"))) {
+        if (pairp(args) && pairp(tail(args))) {
+            let pr = xa_mod_pat_eval(head(args), None, env, lex, None);
+            let ne = xa_mod_rw_expr(nth(1, args), lex, env);
+            let nthen = xa_mod_rw_exprs((if (hn == "if-match") { xa_list_head_n(tail(tail(args)), 1) } else { tail(tail(args)) }), tail(pr), env);
+            let nelse = (if (hn == "if-match") { xa_mod_rw_exprs(xa_list_tail_safe(args, 3), lex, env) } else { None });
+            cons(hd, cons(head(pr), cons(ne, xa_append_fast(nthen, nelse))))
+        } else {
+            cons(hd, args)
+        }
+    } else if pairp(args) {
+        let sr = xa_mod_rw_some_spec(head(args), lex, env);
+        let nthen = xa_mod_rw_exprs((if (hn == "if-some") { xa_list_head_n(tail(args), 1) } else { tail(args) }), tail(sr), env);
+        let nelse = (if (hn == "if-some") { xa_mod_rw_exprs(xa_list_tail_safe(args, 2), lex, env) } else { None });
+        cons(hd, cons(head(sr), xa_append_fast(nthen, nelse)))
+    } else {
+        cons(hd, args)
+    }
+}
+
+/// First `n` elements of a list.
+pub fn xa_list_head_n(xs: Val, n: Val) -> Val {
+    xa_list_head_n_acc(xs, n, None)
+}
+
+/// Worker of `xa-list-head-n`.
+pub fn xa_list_head_n_acc(xs: Val, n: Val, acc: Val) -> Val {
+    if ((n <= 0) || pairp(xs).is_none()) {
+        reverse(acc)
+    } else {
+        xa_list_head_n_acc(tail(xs), (n - 1), cons(head(xs), acc))
+    }
+}
+
+/// Rewrites an `if-some` binding spec (single pair or binding list); returns `(spec . lex-with-binders)`.
+pub fn xa_mod_rw_some_spec(spec: Val, lex: Val, env: Val) -> Val {
+    if (pairp(spec) && symbolp(head(spec)) && (!head(spec).is_none())) {
+        cons(
+            cons(head(spec), xa_mod_rw_exprs(tail(spec), lex, env)),
+            xa_avl_put(string_downcase(head(spec).to_string()), true, lex)
+        )
+    } else {
+        xa_mod_rw_some_ents(spec, lex, env, None)
+    }
+}
+
+/// Rewrites binding-list entries `(x e)` / `((x T) e)` in order, each initializer under the earlier binders.
+pub fn xa_mod_rw_some_ents(bs: Val, lex: Val, env: Val, acc: Val) -> Val {
+    if pairp(bs).is_none() {
+        cons(reverse(acc), lex)
+    } else {
+        let b = head(bs);
+        let lhs = (if pairp(b) { head(b) } else { None });
+        let x = (if pairp(lhs) { head(lhs) } else { lhs });
+        let nlhs = if (pairp(lhs) && pairp(tail(lhs))) {
+            vec![head(lhs), xa_mod_rw_type(nth(1, lhs), xa_nth_safe(11, env), env)]
+        } else {
+            lhs
+        };
+        let nb = (if pairp(b) { cons(nlhs, xa_mod_rw_exprs(tail(b), lex, env)) } else { b });
+        xa_mod_rw_some_ents(tail(bs), if (symbolp(x) && (!x.is_none())) {
+            xa_avl_put(string_downcase(x.to_string()), true, lex)
+        } else {
+            lex
+        }, env, cons(nb, acc))
     }
 }
 
@@ -2719,7 +2820,9 @@ pub fn xa_mod_rw_expr_eval(expr: Val, lex: Val, env: Val, kstk: Val) -> Val {
             xa_mod_rw_expr_list(expr, lex, env, kstk)
         } else {
             let hn = string_downcase(hd.to_string());
-            if ((hn == "quote") || (hn == "__xa_vec_lit")) {
+            if al_truthy(&(xa_str_in(hn, "if-some", "when-some", "if-match", "when-match"))) {
+                xa_mod_rw_expr_cont(xa_mod_rw_bform(hd, hn, args, lex, env), lex, env, kstk)
+            } else if ((hn == "quote") || (hn == "__xa_vec_lit")) {
                 xa_mod_rw_expr_cont(if ((hn == "quote") &&
                         (!(nth(7, env)).is_none()) &&
                         pairp(args) &&

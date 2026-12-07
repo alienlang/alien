@@ -2658,7 +2658,7 @@ xa_acr_rt_sched_actor_start() ->
                                                 ]
                                             ]
                                         ],
-                                        ['set!', v0, ['if', ['==', w0, 6], [true], ['i64->val', w0]]]
+                                        ['set!', v0, ['if', ['==', w0, 6], ['$alien:sym:true'], ['i64->val', w0]]]
                                     ],
                                     [
                                         'if',
@@ -2685,7 +2685,7 @@ xa_acr_rt_sched_actor_start() ->
                                                         ]
                                                     ]
                                                 ],
-                                                ['set!', v1, ['if', ['==', w1, 6], [true], ['i64->val', w1]]]
+                                                ['set!', v1, ['if', ['==', w1, 6], ['$alien:sym:true'], ['i64->val', w1]]]
                                             ],
                                             [
                                                 'let',

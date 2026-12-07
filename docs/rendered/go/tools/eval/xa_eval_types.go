@@ -1107,8 +1107,20 @@ func xaeValidateMatchTypes(cls any, isrecv any, smap any, tpset any, effset any)
 				symbolp(alHead(rem)) &&
 				alEqual(stringDowncase(alStr(alHead(rem))), ":when") &&
 				pairp(alTail(rem))) {
+				xaeT18WalkPatDflts(
+					pat,
+					func(e any) any {
+						return xaeValidateExprTypes(e, smap, tpset, effset)
+					},
+				)
 				xaeValidateExprsTypes(alTail(rem), smap, tpset, effset)
 			} else {
+				xaeT18WalkPatDflts(
+					pat,
+					func(e any) any {
+						return xaeValidateExprTypes(e, smap, tpset, effset)
+					},
+				)
 				xaeValidateExprsTypes(rem, smap, tpset, effset)
 			}
 		} else {
@@ -1204,6 +1216,10 @@ func xaeValidateExprTypes(expr any, smap any, tpset any, effset any) any {
 				}
 			} else if alEqual(hn, "recv-match") {
 				return xaeValidateMatchTypes(args, true, smap, tpset, effset)
+			} else if (alEqual(hn, "if-some") || alEqual(hn, "when-some")) {
+				return xaeT18ValidateSomeTypes(hn, args, smap, tpset, effset)
+			} else if (alEqual(hn, "if-match") || alEqual(hn, "when-match")) {
+				return xaeT18ValidateIfmatchTypes(hn, args, smap, tpset, effset)
 			} else if (alEqual(hn, "def") ||
 				alEqual(hn, "def-") ||
 				alEqual(hn, "defun") ||
@@ -3397,7 +3413,11 @@ func xaeDataPrecheckLoop(tstr string, variants any, k int64) bool {
 			return xaeRaise(alCat("Data error: invalid variant spec in ", tstr))
 		} else {
 			vlow := stringDowncase(alStr(func() any { if symbolp(v) { return v }; return alHead(v) }()))
-			if (alEqual(vlow, "nil") || alEqual(vlow, "t") || alEqual(vlow, "_")) {
+			if (alEqual(vlow, "nil") ||
+				alEqual(vlow, "t") ||
+				alEqual(vlow, "_") ||
+				alEqual(vlow, "record") ||
+				alEqual(vlow, ":")) {
 				return xaeRaise(alCat("Data error: reserved variant name ", vlow))
 			} else {
 				xaeValidateFields(
@@ -3470,7 +3490,7 @@ func xaeDataCommitLoop(vspecs any, baseTag any, k any, genv any, aritiesRev any,
 		_rp := xaeChkReservedName(vpredsym)
 		g1 := xaeGenvWithStructs(
 			genv,
-			alPut(xaeGenvStructs(genv), alSym(alCat("__dvar:", vlow)), alCons(vtag, nf)),
+			alPut(alPut(xaeGenvStructs(genv), alSym(alCat("__dvar:", vlow)), alCons(vtag, nf)), alSym(alCat("__dvar_dt:", vlow)), alHead(tpt)),
 		)
 		ctorBody := func() any { if (nf == 0) { return []any{vtag} }; return alCons(alSym("__xae_b_vec"), alCons(vtag, fields)) }()
 		g2 := xaeEnvDefineGlobal(

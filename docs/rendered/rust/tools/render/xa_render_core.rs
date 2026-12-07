@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 6 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 6 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2555,8 +2555,33 @@ pub fn xar_fix_pascal_collisions(stbl: Val) -> Val {
 pub fn xar_strip_bang(s: Val) -> Val {
     if ((s.len() > 1) && (al_at(s, 0) == 33)) {
         (true, (&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if al_truthy(&(xar_t18c_bor_head_p(s))) {
+        (None, (&s[1..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
     } else {
         (None, s)
     }
+}
+
+/// True for an exact Wave-T18 borrow head name (`&vec`, `&strbuf` ...), never a prefix (`&rest` is not a borrow).
+pub fn xar_t18c_bor_head_p(s: Val) -> bool {
+    (
+        stringp(s) &&
+        (
+            (s == "&vec") ||
+            (
+                (s == "&map") ||
+                (
+                    (s == "&record") ||
+                    (
+                        (s == "&strbuf") ||
+                        (
+                            (s == "&i64-vec") ||
+                            ((s == "&f64-vec") || ((s == "&f32-vec") || ((s == "&i32-vec") || (s == "&u8-vec"))))
+                        )
+                    )
+                )
+            )
+        )
+    )
 }
 

@@ -1,0 +1,216 @@
+;;; Gaussian automatic differentiation variational inference with pathwise gradients.
+(module exp.bayes_advi
+  (import exp.bayes_core :as b)
+  (import exp.ml.math_pure :as m)
+  (import exp.prop :as rng)
+  (import result :as r)
+  (export AdviOptions AdviFit bayes-advi-options bayes-advi-meanfield bayes-advi-fullrank)
+
+  ;; Narrows an erased reader value only after validating its representation.
+  (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+  ;; Stores the Monte Carlo count per update and the optimizer's scale parameters.
+  (struct AdviOptions (steps int) (samples int) (rate f64) (initial-scale f64) (optimizer sym))
+  ;; Returns mean, per-coordinate stddev, row-major covariance (empty for mean field), and ELBO history.
+  (type AdviFit (tuple f64-vec f64-vec f64-vec f64-vec))
+  ;; Holds model-independent layout and optimizer settings for a single fit.
+  (struct Layout (n i64) (count i64) (full bool) (rate f64) (adam bool))
+  ;; Holds the optimizer parameter vector and running first/second moments.
+  (struct State (x f64-vec) (m1 f64-vec) (m2 f64-vec) (bias1 f64) (bias2 f64))
+  ;; Streams random words across optimization steps, independently of the objective.
+  (struct Estimate (grad f64-vec) (elbo f64) (seed rng/PropRng))
+
+  ;; Enforces meaningful learning rates, log-scale bounds and supported optimizers.
+  (def- fields? ((steps int) (samples int) (rate f64) (scale f64) (method sym)) -> bool
+    (and (b/in-range? steps 1 33554432) (b/in-range? samples 1 33554432)
+         (b/positive? rate) (b/le? rate 1.0) (b/ge? scale 9.357622968840175e-14)
+         (b/le? scale 10686474581524.463) (or (eq method 'adam) (eq method 'rmsprop))))
+
+  ;; Configures Adam or RMSProp and validates the requested Monte Carlo batch size.
+  (def bayes-advi-options ((steps int) (samples int) (rate f64) (scale f64) (method sym)) -> (r/Result AdviOptions str)
+    (if (fields? steps samples rate scale method) (r/Ok (make-AdviOptions steps samples rate scale method))
+      (r/Err "advi: invalid optimizer options")))
+
+  ;; Checks exact raw lane tags, then applies the same checks as the constructor.
+  (def- (options? a) ((raw a)) -> bool
+    (and (advioptions-p raw)
+         (let (((v (vec a)) (narrow raw)))
+           (and (b/in-range? (at v 1) 1 33554432) (b/in-range? (at v 2) 1 33554432)
+                (f64p (at v 3)) (f64p (at v 4)) (symbolp (at v 5))
+                (let (((o AdviOptions) (narrow raw)))
+                  (fields? (advioptions-steps o) (advioptions-samples o) (advioptions-rate o)
+                           (advioptions-initial-scale o) (advioptions-optimizer o)))))))
+
+  ;; Addresses a packed lower-triangular row after the contiguous mean coordinates.
+  (def- row-base ((l Layout) (i i64)) -> i64
+    (fx+ (layout-n l) (if (layout-full l) (fx/ (fx* i (fx+ i 1)) 2) i)))
+
+  ;; Identifies the log parameter of a positive Cholesky diagonal.
+  (def- diagonal ((l Layout) (i i64)) -> i64
+    (fx+ (row-base l i) (if (layout-full l) i 0)))
+
+  ;; Bounds packed parameters, covariance, history and Monte Carlo work together.
+  (def- layout-fits? ((n i64) (count i64) (steps i64) (samples i64) (full bool) (l b/BayesLimits)) -> bool
+    (let* ((cap (b/cell-cap l)) (work (b/work-cap l)) (sq (if full (fx* n n) 0)))
+      (and (fx> n 0) (fx<= count cap) (fx<= sq cap) (fx<= steps cap)
+           (b/fits? (fx* count 4) samples work)
+           (b/fits? (fx* (fx* count 4) samples) steps work)
+           (b/fits? sq n (fx- work (fx* (fx* (fx* count 4) samples) steps))))))
+
+  ;; Initializes mean and log-diagonal, leaving off-diagonal entries at exactly zero.
+  (def- start! ((mu f64-vec) (log-scale f64) (l Layout) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (layout-n l)) out
+      (let (((v !f64-vec) (f64-vec-set out i (f64-vec-ref mu i))))
+        (start! mu log-scale l (fx+ i 1) (f64-vec-set v (diagonal l i) log-scale)))))
+
+  ;; Decodes all positive scales once per optimizer step, not once per random sample.
+  (def- scales! ((x f64-vec) (l Layout) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (layout-n l)) out
+      (scales! x l (fx+ i 1) (f64-vec-set out i (m/exp (f64-vec-ref x (diagonal l i)))))))
+
+  ;; Draws standard-normal noise in deterministic coordinate order.
+  (def- noise! ((s rng/PropRng) (i i64) (n i64) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
+    (if (fx= i n) (cons out s)
+      (noise! (rng/rng-next (rng/rng-next s)) (fx+ i 1) n (f64-vec-set out i (b/normal s)))))
+
+  ;; Computes the strictly lower part of one Cholesky row times the noise.
+  (def- lower-dot ((x f64-vec) (eps f64-vec) (base i64) (j i64) (i i64) (acc f64)) -> f64
+    (if (fx= j i) acc
+      (lower-dot x eps base (fx+ j 1) i
+        (f64+ acc (f64* (f64-vec-ref x (fx+ base j)) (f64-vec-ref eps j))))))
+
+  ;; Reparameterizes a draw as mu plus or minus L*epsilon for antithetic batches.
+  (def- reparam! ((x f64-vec) (sd f64-vec) (eps f64-vec) (l Layout) (i i64) (sign f64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (layout-n l)) out
+      (let* ((z (f64* (f64-vec-ref sd i) (f64-vec-ref eps i)))
+             (v (if (layout-full l) (lower-dot x eps (row-base l i) 0 i z) z)))
+        (reparam! x sd eps l (fx+ i 1) sign
+          (f64-vec-set out i (f64+ (f64-vec-ref x i) (f64* sign v)))))))
+
+  ;; Accumulates off-diagonal derivatives g_i*epsilon_j in one packed row.
+  (def- lower-grad! ((eps f64-vec) (scale f64) (base i64) (j i64) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= j i) out
+      (let ((k (fx+ base j)))
+        (lower-grad! eps scale base (fx+ j 1) i
+          (f64-vec-set out k (f64+ (f64-vec-ref out k) (f64* scale (f64-vec-ref eps j))))))))
+
+  ;; Applies chain rule to mean, free lower lanes, and exponentiated diagonal parameters.
+  (def- gradient! ((g f64-vec) (sd f64-vec) (eps f64-vec) (l Layout) (i i64) (sign f64)
+                    (weight f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (layout-n l)) out
+      (let* ((a (f64* weight (f64-vec-ref g i))) (z (f64* sign a)) (d (diagonal l i))
+             (v (f64* (f64* z (f64-vec-ref eps i)) (f64-vec-ref sd i)))
+             ((o1 !f64-vec) (f64-vec-set out i (f64+ (f64-vec-ref out i) a)))
+             ((o2 !f64-vec) (f64-vec-set o1 d (f64+ (f64-vec-ref o1 d) v))))
+        (gradient! g sd eps l (fx+ i 1) sign weight
+          (if (layout-full l) (lower-grad! eps z (row-base l i) 0 i o2) o2)))))
+
+  ;; Adds exact Gaussian entropy and its unit log-diagonal derivative.
+  (def- entropy! ((x f64-vec) (l Layout) (i i64) (elbo f64) (g !f64-vec) (s rng/PropRng)) -> Estimate
+    (if (fx= i (layout-n l)) (make-Estimate g elbo s)
+      (let ((j (diagonal l i)))
+        (entropy! x l (fx+ i 1) (f64+ elbo (f64-vec-ref x j))
+          (f64-vec-set g j (f64+ (f64-vec-ref g j) 1.0)) s))))
+
+  ;; Evaluates a draw and immediately fails on a malformed gradient or nonfinite log density.
+  (def- estimate! ((target b/GaussianTarget) (l Layout) (x f64-vec) (sd f64-vec) (s rng/PropRng)
+                    (eps f64-vec) (i i64) (end i64) (weight f64) (elbo f64) (out !f64-vec)) -> (r/Result Estimate str)
+    (if (fx= i end)
+      (let ((z (entropy! x l 0 (f64+ elbo (f64* 1.4189385332046727 (f64 (layout-n l)))) out s)))
+        (if (and (b/finite? (estimate-elbo z)) (b/finite-vector? (estimate-grad z))) (r/Ok z)
+          (r/Err "advi: nonfinite ELBO or pathwise gradient")))
+      (let* ((n (layout-n l)) (pos (fx= (fxmod i 2) 0)) (sign (if pos 1.0 -1.0))
+             (noise (if pos (noise! s 0 n (f64-vec-make n 0.0)) (cons eps s)))
+             (z (reparam! x sd (car noise) l 0 sign (f64-vec-make n 0.0))))
+        (if (not (b/finite-vector? z)) (r/Err "advi: nonfinite reparameterized draw")
+          (let ((y (funcall target z)))
+            (if (not (and (b/finite? (car y)) (fx= (len (cdr y)) n) (b/finite-vector? (cdr y))))
+              (r/Err "advi: nonfinite target or invalid gradient")
+              (estimate! target l x sd (cdr noise) (car noise) (fx+ i 1) end weight (f64+ elbo (f64* weight (car y)))
+                (gradient! (cdr y) sd (car noise) l 0 sign weight out))))))))
+
+  ;; Advances one step of Adam (bias corrected) or uncentered RMSProp, rejecting overflows.
+  (def- update! ((l Layout) (st State) (g f64-vec) (c1 f64) (c2 f64) (i i64) (row i64)
+                  (x !f64-vec) (m1 !f64-vec) (m2 !f64-vec)) -> (r/Result State str)
+    (if (fx= i (layout-count l)) (r/Ok (make-State x m1 m2 c1 c2))
+      (let* ((a (f64-vec-ref g i)) (adam (layout-adam l))
+             (u (if adam (f64+ (f64* 0.9 (f64-vec-ref (state-m1 st) i)) (f64* 0.1 a)) a))
+             (beta (if adam 0.999 0.9))
+             (v (f64+ (f64* beta (f64-vec-ref (state-m2 st) i)) (f64* (f64* (f64- 1.0 beta) a) a)))
+             (h (if adam (f64/ u (f64- 1.0 c1)) u)) (z (if adam (f64/ v (f64- 1.0 c2)) v))
+             (y (f64+ (f64-vec-ref (state-x st) i) (f64* (layout-rate l) (f64/ h (f64+ (f64sqrt z) 1e-8)))))
+             (diag (and (fx< row (layout-n l)) (fx= i (diagonal l row)))))
+        (if (not (and (b/finite? u) (b/finite? z) (b/finite? y))) (r/Err "advi: optimizer arithmetic overflow")
+          (update! l st g c1 c2 (fx+ i 1) (if diag (fx+ row 1) row)
+            (f64-vec-set x i (if diag (b/clamp y -30.0 30.0) y))
+            (f64-vec-set m1 i u) (f64-vec-set m2 i v))))))
+
+  ;; Reads a Cholesky cell on or below the diagonal using its decoded scale.
+  (def- chol ((x f64-vec) (sd f64-vec) (l Layout) (i i64) (j i64)) -> f64
+    (if (fx= i j) (f64-vec-ref sd i) (f64-vec-ref x (fx+ (row-base l i) j))))
+
+  ;; Contracts one covariance entry over the common nonzero Cholesky columns.
+  (def- cov-dot ((x f64-vec) (sd f64-vec) (l Layout) (i i64) (j i64) (k i64) (end i64) (a f64)) -> f64
+    (if (fx= k end) a
+      (cov-dot x sd l i j (fx+ k 1) end (f64+ a (f64* (chol x sd l i k) (chol x sd l j k))))))
+
+  ;; Finishes the full covariance, reporting overflow instead of returning nonfinite moments.
+  (def- covariance! ((x f64-vec) (sd f64-vec) (l Layout) (i i64) (end i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i end) (r/Ok out)
+      (let* ((n (layout-n l)) (a (fx/ i n)) (z (fxmod i n))
+             (c (cov-dot x sd l a z 0 (fx+ 1 (if (fx< a z) a z)) 0.0)))
+        (if (not (b/finite? c)) (r/Err "advi: nonfinite covariance")
+          (covariance! x sd l (fx+ i 1) end (f64-vec-set out i c))))))
+
+  ;; Reads means or covariance-derived marginal deviations out of the fitted buffers.
+  (def- moments! ((x f64-vec) (cov f64-vec) (n i64) (i i64) (deviation bool) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (moments! x cov n (fx+ i 1) deviation
+        (f64-vec-set out i (if deviation (f64sqrt (f64-vec-ref cov (fx* i (fx+ n 1)))) (f64-vec-ref x i))))))
+
+  ;; Materializes reported moments from the final optimized Gaussian parameters.
+  (def- finish ((l Layout) (x f64-vec) (history f64-vec)) -> (r/Result AdviFit str)
+    (let* ((n (layout-n l)) (mu (moments! x x n 0 nil (f64-vec-make n 0.0))) (sd (scales! x l 0 (f64-vec-make n 0.0))))
+      (if (layout-full l)
+        (let ((size (fx* n n)))
+          (match (covariance! x sd l 0 size (f64-vec-make size 0.0))
+            ((r/Err msg) (r/Err msg))
+            ((r/Ok cov)
+             (let (((out AdviFit) (vec mu (moments! x cov n 0 t (f64-vec-make n 0.0)) cov history))) (r/Ok out)))))
+        (let (((out AdviFit) (vec mu sd (f64-vec-make 0 0.0) history))) (r/Ok out)))))
+
+  ;; Alternates unbiased stochastic gradients with optimizer updates; tracks the pre-update ELBO.
+  (def- optimize! ((target b/GaussianTarget) (l Layout) (st State) (s rng/PropRng) (i i64) (steps i64)
+                    (samples i64) (history !f64-vec)) -> (r/Result AdviFit str)
+    (if (fx= i steps) (finish l (state-x st) history)
+      (let* ((n (layout-n l)) (p (layout-count l)) (x (state-x st)) (sd (scales! x l 0 (f64-vec-make n 0.0))))
+        (match (estimate! target l x sd s sd 0 samples (f64/ 1.0 (f64 samples)) 0.0 (f64-vec-make p 0.0))
+          ((r/Err msg) (r/Err msg))
+          ((r/Ok est)
+           (match (update! l st (estimate-grad est) (f64* 0.9 (state-bias1 st)) (f64* 0.999 (state-bias2 st)) 0 0
+                    (f64-vec-make p 0.0) (f64-vec-make p 0.0) (f64-vec-make p 0.0))
+             ((r/Err msg) (r/Err msg))
+             ((r/Ok next) (optimize! target l next (estimate-seed est) (fx+ i 1) steps samples
+                            (f64-vec-set history i (estimate-elbo est))))))))))
+
+  ;; Completes all shape, work and input checks before creating parameter or optimizer buffers.
+  (def- (fit a c) ((target b/GaussianTarget) (mu f64-vec) (opts a) (seed int) (limits c) (full bool)) -> (r/Result AdviFit str)
+    (if (not (and (fixnump seed) (options? opts) (b/limits? limits))) (r/Err "advi: invalid options, limits or seed")
+      (let* (((o AdviOptions) (narrow opts)) (n (len mu)) (steps (b/as-fix (advioptions-steps o)))
+             (samples (b/as-fix (advioptions-samples o)))
+             (p (fx+ n (if full (fx/ (fx* n (fx+ n 1)) 2) n))))
+        (if (not (and (layout-fits? n p steps samples full (narrow limits)) (b/finite-vector? mu)))
+          (r/Err "advi: nonfinite mean or dimension/work exceeds limit")
+          (let* ((l (make-Layout n p full (advioptions-rate o) (eq (advioptions-optimizer o) 'adam)))
+                 (x (start! mu (m/log (advioptions-initial-scale o)) l 0 (f64-vec-make p 0.0)))
+                 (zero (f64-vec-make p 0.0)))
+            (optimize! target l (make-State x zero zero 1.0 1.0) (rng/rng-from-seed (b/as-fix seed)) 0 steps samples
+              (f64-vec-make steps 0.0)))))))
+
+  ;; Fits independent Gaussian marginals; supplies their variances through the returned stddevs.
+  (def (bayes-advi-meanfield a c) ((target b/GaussianTarget) (mu f64-vec) (opts a) (seed int) (limits c)) -> (r/Result AdviFit str)
+    (fit target mu opts seed limits nil))
+
+  ;; Fits a full Gaussian, using the exact Cholesky entropy and pathwise log-density derivative.
+  (def (bayes-advi-fullrank a c) ((target b/GaussianTarget) (mu f64-vec) (opts a) (seed int) (limits c)) -> (r/Result AdviFit str)
+    (fit target mu opts seed limits t)))

@@ -1101,7 +1101,7 @@ xa_air_opt_gvn_insts(Insts, I, N, Av, Cold, Subst, Tests, Acc, Chg, Hi, Valtbl) 
                             true -> al_car(Ie);
                             false -> nil
                         end,
-                        Truth = (Known =:= true),
+                        Truth = (Known =:= '$alien:sym:true'),
                         Prefix = case al_truthy(Chg) of
                             true -> Acc;
                             false -> xa_air_opt_gvn_prefix(Insts, 0, I, nil)
@@ -1181,9 +1181,9 @@ xa_air_opt_gvn_in_edge(State, Bname) ->
         false ->
             Key = al_nth(0, Br),
             Truth = case (Bname =:= al_nth(1, Br)) of
-                true -> true;
+                true -> '$alien:sym:true';
                 false -> case (Bname =:= al_nth(2, Br)) of
-                    true -> false;
+                    true -> '$alien:sym:false';
                     false -> nil
                 end
             end,
@@ -1208,9 +1208,9 @@ xa_air_opt_gvn_in_edge(State, Bname) ->
                                     al_car(Origin),
                                     al_nth(1, Origin),
                                     al_nth(2, Origin),
-                                    case (Truth =:= true) of
-                                        true -> false;
-                                        false -> true
+                                    case (Truth =:= '$alien:sym:true') of
+                                        true -> '$alien:sym:false';
+                                        false -> '$alien:sym:true'
                                     end
                                 ]
                             )
@@ -1310,9 +1310,9 @@ xa_air_opt_gvn_term(Term, Av, Tests) ->
             end,
             A = al_nth(1, Args),
             B = al_nth(2, Args),
-            case ((Truth =:= true) orelse (A =:= B)) of
+            case ((Truth =:= '$alien:sym:true') orelse (A =:= B)) of
                 true -> xa_air_mk_term("jump", [A], xa_air_term_src(Term), xa_air_term_attrs(Term));
-                false -> case (Truth =:= false) of
+                false -> case (Truth =:= '$alien:sym:false') of
                     true -> xa_air_mk_term("jump", [B], xa_air_term_src(Term), xa_air_term_attrs(Term));
                     false -> Term
                 end
@@ -2143,9 +2143,9 @@ xa_air_opt_jt_key_truth(St, Bname, Key) ->
             true -> nil;
             false -> case (al_nth(0, Br) =:= Key) of
                 true -> case (Bname =:= al_nth(1, Br)) of
-                    true -> true;
+                    true -> '$alien:sym:true';
                     false -> case (Bname =:= al_nth(2, Br)) of
-                        true -> false;
+                        true -> '$alien:sym:false';
                         false -> nil
                     end
                 end;
@@ -2153,9 +2153,9 @@ xa_air_opt_jt_key_truth(St, Bname, Key) ->
                 case ((not (Nk =:= nil orelse Nk =:= [])) andalso (al_nth(0, Br) =:= Nk)) of
                     true ->
                         case (Bname =:= al_nth(1, Br)) of
-                            true -> false;
+                            true -> '$alien:sym:false';
                             false -> case (Bname =:= al_nth(2, Br)) of
-                                true -> true;
+                                true -> '$alien:sym:true';
                                 false -> nil
                             end
                         end;
@@ -2228,9 +2228,9 @@ xa_air_opt_jt_eval_insts(Insts, I, N, Sig, Kap, St, Bname, Hi, Valtbl, Cst) ->
                     true -> [al_cons(D0, Info) | al_cons(al_cons(al_car(Hit), Info), Kap)];
                     false -> case (not (Info =:= nil orelse Info =:= [])) of
                         true -> al_cons(al_cons(D0, Info), Kap);
-                        false -> case (Tr =:= true) of
+                        false -> case (Tr =:= '$alien:sym:true') of
                             true -> al_cons(al_cons(D0, xa_air_opt_jt_b1(true)), Kap);
-                            false -> case (Tr =:= false) of
+                            false -> case (Tr =:= '$alien:sym:false') of
                                 true -> al_cons(al_cons(D0, xa_air_opt_jt_b1(nil)), Kap);
                                 false -> Kap
                             end
@@ -2255,15 +2255,15 @@ xa_air_opt_jt_cond_truth(C, Sig, Kap, Tests, St, Bname, Cst) ->
     end,
     Inf = xa_air_opt_jt_info(Cop, true, Kap, Cst),
     case ((is_list(Inf) andalso Inf =/= []) andalso (al_car(Inf) =:= b) andalso (al_cdr(Inf) == 0)) of
-        true -> false;
+        true -> '$alien:sym:false';
         false -> case ((is_list(Inf) andalso Inf =/= []) andalso (al_car(Inf) =:= b) andalso (al_cdr(Inf) == 1)) of
-            true -> true;
+            true -> '$alien:sym:true';
             false -> case (not (xa_air_v_op_tag(Cop) =:= var)) of
                 true -> nil;
                 false -> Tk = maps:get(xa_air_v_op_arg1(Cop), Tests, nil),
                 case is_list(Tk) of
                     true -> xa_air_opt_jt_key_truth(St, Bname, Tk);
-                    false -> case ((Tk =:= true) orelse (Tk =:= false)) of
+                    false -> case ((Tk =:= '$alien:sym:true') orelse (Tk =:= '$alien:sym:false')) of
                         true -> Tk;
                         false -> nil
                     end
@@ -2327,9 +2327,9 @@ xa_air_opt_jt_decide_edge(P, Pref, Cand, Blk, St, Tests, Cst, Hi, Valtbl) ->
             Truth = xa_air_opt_jt_cond_truth(al_nth(1, Cand), al_car(Ev), al_cdr(Ev), Tests, St, Bname, Cst),
             Tref = al_nth(2, Cand),
             Fref = al_nth(3, Cand),
-            case (Truth =:= true) of
+            case (Truth =:= '$alien:sym:true') of
                 true -> [P, al_car(Cand), Tref, xa_air_v_op_arg1(Fref), Sig0];
-                false -> case (Truth =:= false) of
+                false -> case (Truth =:= '$alien:sym:false') of
                     true -> [P, al_car(Cand), Fref, xa_air_v_op_arg1(Tref), Sig0];
                     false -> nil
                 end
@@ -5464,8 +5464,8 @@ xa_air_opt_l_kgf_cond(Cname, Valtbl, Blocks) ->
                     case (not al_truthy(Contra)) of
                         true -> nil;
                         false -> case al_truthy(IsEq) of
-                            true -> false;
-                            false -> true
+                            true -> '$alien:sym:false';
+                            false -> '$alien:sym:true'
                         end
                     end
             end

@@ -1936,7 +1936,9 @@ xal_build_obj_full(ObjId, InitSym, IsRt, TextB, TextDefs, TextRel32, GdataB, Gda
                 true -> "";
                 false -> xal_pack_btbl_loop(Btbl, Cmap, Clen, nil)
             end,
-            UserTextEnd
+            UserTextEnd,
+            "",
+            ""
         ])]
     ).
 
@@ -2061,7 +2063,19 @@ end)))),
         true -> 4294967295;
         false -> Ute
     end,
-    bytes_concat(["XAO7" | al_cons(bytes_u32(Flags), xal_rev_append(xal_u32_lens_rev(Secs, nil), al_cons(bytes_u32(UteU32), Secs)))]).
+    Be = xal_t18c_obj_bexp(Obj),
+    Bc = xal_t18c_obj_bchk(Obj),
+    Is8 = ((al_len(Be) > 0) orelse (al_len(Bc) > 0)),
+    Secs8 = case al_truthy(Is8) of
+        true -> xal_rev_append(lists:reverse(Secs), [Be, Bc]);
+        false -> Secs
+    end,
+    bytes_concat(
+        [case al_truthy(Is8) of
+            true -> "XAO8";
+            false -> "XAO7"
+        end | al_cons(bytes_u32(Flags), xal_rev_append(xal_u32_lens_rev(Secs8, nil), al_cons(bytes_u32(UteU32), Secs8)))]
+    ).
 
 %% Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data.
 % -spec xal_btbl_field_end(string(), integer(), integer(), integer(), integer()) -> integer().
@@ -2195,22 +2209,42 @@ xal_xao7_slices(Raw, Pv, I, End, Tail) ->
             )
     end.
 
-%% Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject.
+%% Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
+%% XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
+%% 26); an `XAO7` object decodes with both empty.
 % -spec xal_decode_xao2(string()) -> any().
 xal_decode_xao2(Raw) ->
     N = al_len(Raw),
-    case ((N < 92) orelse (not al_truthy(string_eq_at(Raw, 0, "XAO7")))) of
+    Is8 = xal_t18c_xao8_p(Raw),
+    Hdr = case al_truthy(Is8) of
+        true -> 100;
+        false -> 92
+    end,
+    Last = case al_truthy(Is8) of
+        true -> 22;
+        false -> 20
+    end,
+    case ((N < Hdr) orelse (not (al_truthy(Is8) orelse al_truthy(string_eq_at(Raw, 0, "XAO7"))))) of
         true -> error("Invalid XAO7 magic or truncated header");
         false ->
             Flags = bytes_u32_at(Raw, 4),
             IsA64 = (not ((Flags band 16) =:= 0)),
-            Pv = xal_xao7_bounds(Raw, xal_xao7_sec_names(), 8, 92, nil),
+            Pv = xal_xao7_bounds(
+                Raw,
+                case al_truthy(Is8) of
+                    true -> xal_t18c_xao8_sec_names();
+                    false -> xal_xao7_sec_names()
+                end,
+                8,
+                Hdr,
+                nil
+            ),
             LId = al_wrap((al_at(Pv, 1) - al_at(Pv, 0))),
             LTb = al_wrap((al_at(Pv, 3) - al_at(Pv, 2))),
             LCb = al_wrap((al_at(Pv, 6) - al_at(Pv, 5))),
             LTr = al_wrap((al_at(Pv, 11) - al_at(Pv, 10))),
             LCr = al_wrap((al_at(Pv, 12) - al_at(Pv, 11))),
-            UteRaw = bytes_u32_at(Raw, 88),
+            UteRaw = bytes_u32_at(Raw, al_wrap((Hdr - 4))),
             Ute = case (UteRaw =:= 4294967295) of
                 true -> nil;
                 false -> UteRaw
@@ -2223,7 +2257,7 @@ xal_decode_xao2(Raw) ->
                         true -> error("Malformed XAO7 AArch64 .text length (not a multiple of 4)");
                         false -> case ((not ((LTr band 7) =:= 0)) orelse (not ((LCr band 7) =:= 0))) of
                             true -> error("Malformed XAO7 relocation table length");
-                            false -> case (not (al_at(Pv, 20) =:= N)) of
+                            false -> case (not (al_at(Pv, Last) =:= N)) of
                                 true -> error("Corrupted XAO7 payload length mismatch");
                                 false -> case ((not (Ute =:= nil orelse Ute =:= [])) andalso
                                     ((Ute < 0) orelse (Ute > LTb) orelse (al_truthy(IsA64) andalso (not ((Ute band 3) =:= 0))))) of
@@ -2232,7 +2266,9 @@ xal_decode_xao2(Raw) ->
                                         true -> error("Malformed XAO7 cchk section");
                                         false -> case (not al_truthy(xal_validate_btbl_bin(Raw, al_at(Pv, 19), al_at(Pv, 20), LCb))) of
                                             true -> error("Malformed XAO7 btbl section");
-                                            false -> {values, al_apply(vec, [xal_slice_opt(Raw, al_at(Pv, 0), al_at(Pv, 1)) | [case ((Flags band 2) =:= 0) of
+                                            false -> case (al_truthy(Is8) andalso (not al_truthy(xal_t18c_bor_secs_ok(Raw, Pv)))) of
+                                                true -> error("Malformed XAO8 borrow-mask section");
+                                                false -> {values, al_apply(vec, [xal_slice_opt(Raw, al_at(Pv, 0), al_at(Pv, 1)) | [case ((Flags band 2) =:= 0) of
     true -> nil;
     false -> xal_slice_opt(Raw, al_at(Pv, 1), al_at(Pv, 2))
 end | al_cons((not ((Flags band 1) =:= 0)), xal_xao7_slices(
@@ -2245,9 +2281,18 @@ end | al_cons((not ((Flags band 1) =:= 0)), xal_xao7_slices(
         (not ((Flags band 8) =:= 0)),
         IsA64,
         xal_slice_opt(Raw, al_at(Pv, 19), al_at(Pv, 20)),
-        Ute
+        Ute,
+        case al_truthy(Is8) of
+            true -> xal_slice_opt(Raw, al_at(Pv, 20), al_at(Pv, 21));
+            false -> ""
+        end,
+        case al_truthy(Is8) of
+            true -> xal_slice_opt(Raw, al_at(Pv, 21), al_at(Pv, 22));
+            false -> ""
+        end
     ]
 ))]]), nil}
+                                            end
                                         end
                                     end
                                 end
@@ -2551,7 +2596,21 @@ xal_serialize_xao1(Obj) ->
         false -> al_cons(("USER_TEXT_END " ++ al_str(Ute) ++ "\n"), A14b)
     end,
     A14u = xal_ser_uniq_lines_loop("UNIQ_EXPORT", Ue, 0, al_len(Ue), A14t),
-    A14c = xal_ser_uniq_lines_loop("UNIQ_CHECKED", Uc, 0, al_len(Uc), A14u),
+    A14c0 = xal_ser_uniq_lines_loop("UNIQ_CHECKED", Uc, 0, al_len(Uc), A14u),
+    A14bx = xal_ser_uniq_lines_loop(
+        "UNIQ_BORROW",
+        xal_t18c_obj_bexp(Obj),
+        0,
+        al_len(xal_t18c_obj_bexp(Obj)),
+        A14c0
+    ),
+    A14c = xal_ser_uniq_lines_loop(
+        "UNIQ_BORROW_CHECKED",
+        xal_t18c_obj_bchk(Obj),
+        0,
+        al_len(xal_t18c_obj_bchk(Obj)),
+        A14bx
+    ),
     A14ce = xal_ser_uniq_lines_loop("CAP_EXPORT", Ce, 0, al_len(Ce), A14c),
     A14cc = xal_ser_uniq_lines_loop("CAP_CHECKED", Cc, 0, al_len(Cc), A14ce),
     A14ee = case al_truthy(Ee) of
@@ -2956,7 +3015,7 @@ xal_xao1_finish(St, SawEnd) ->
                                                         Ute
                                                     ),
                                                     Obj1 = al_put(al_put(al_put(al_put(al_put(al_put(Obj0, 16, xal_pack_u64_map(al_at(St, 17))), 17, xal_pack_u64_map(al_at(St, 18))), 18, xal_pack_u64_map(al_at(St, 19))), 19, xal_pack_u64_map(al_at(St, 20))), 20, al_at(St, 21)), 21, al_at(St, 22)),
-                                                    {values, Obj1, nil}
+                                                    {values, al_put(al_put(Obj1, 25, xal_pack_u64_map(al_at(St, 30))), 26, xal_pack_u64_map(al_at(St, 31))), nil}
                                                 end
                                             end
                                         end
@@ -3158,50 +3217,56 @@ end, Done, Err};
                                                                 true -> xal_xao1_mask_line(Text, R0, L1, Lineno, St, 17, Tag, true, nil);
                                                                 false -> case (Tag =:= "UNIQ_CHECKED") of
                                                                     true -> xal_xao1_mask_line(Text, R0, L1, Lineno, St, 18, Tag, nil, nil);
-                                                                    false -> case (Tag =:= "CAP_EXPORT") of
-                                                                        true -> xal_xao1_mask_line(Text, R0, L1, Lineno, St, 19, Tag, true, nil);
-                                                                        false -> case (Tag =:= "CAP_CHECKED") of
-                                                                            true -> xal_xao1_mask_line(Text, R0, L1, Lineno, St, 20, Tag, nil, true);
-                                                                            false -> case (Tag =:= "EFF_ESCAPE") of
-                                                                                true -> xal_xao1_flag_line(Text, R0, L1, Lineno, St, 21, Tag);
-                                                                                false -> case (Tag =:= "PURE_IND_CALL") of
-                                                                                    true -> xal_xao1_flag_line(Text, R0, L1, Lineno, St, 22, Tag);
-                                                                                    false -> case (Tag =:= "END") of
-                                                                                        true -> {values, St, true, nil};
-                                                                                        false -> case (Tag =:= "XAO1") of
-                                                                                            true -> case (not al_null(al_at(St, 0))) of
-                                                                                                true -> xal_xao1_bad(Lineno, "Duplicate XAO1 directive");
-                                                                                                false -> case (R0 >= L1) of
-                                                                                                    true -> xal_xao1_bad(Lineno, "XAO1 missing obj_id");
-                                                                                                    false -> {values, al_put(St, 0, al_sub(Text, R0, L1)), nil, nil}
-                                                                                                end
-                                                                                            end;
-                                                                                            false -> case (Tag =:= "INIT") of
-                                                                                                true -> V_1 = case (R0 >= L1) of
-                                                                                                    true -> "";
-                                                                                                    false -> al_sub(Text, R0, L1)
-                                                                                                end,
-                                                                                                {values, al_put(St, 1, case ((V_1 =:= "") orelse (V_1 =:= "NONE")) of
+                                                                    false -> case (Tag =:= "UNIQ_BORROW") of
+                                                                        true -> xal_xao1_mask_line(Text, R0, L1, Lineno, St, 30, Tag, true, nil);
+                                                                        false -> case (Tag =:= "UNIQ_BORROW_CHECKED") of
+                                                                            true -> xal_xao1_mask_line(Text, R0, L1, Lineno, St, 31, Tag, nil, nil);
+                                                                            false -> case (Tag =:= "CAP_EXPORT") of
+                                                                                true -> xal_xao1_mask_line(Text, R0, L1, Lineno, St, 19, Tag, true, nil);
+                                                                                false -> case (Tag =:= "CAP_CHECKED") of
+                                                                                    true -> xal_xao1_mask_line(Text, R0, L1, Lineno, St, 20, Tag, nil, true);
+                                                                                    false -> case (Tag =:= "EFF_ESCAPE") of
+                                                                                        true -> xal_xao1_flag_line(Text, R0, L1, Lineno, St, 21, Tag);
+                                                                                        false -> case (Tag =:= "PURE_IND_CALL") of
+                                                                                            true -> xal_xao1_flag_line(Text, R0, L1, Lineno, St, 22, Tag);
+                                                                                            false -> case (Tag =:= "END") of
+                                                                                                true -> {values, St, true, nil};
+                                                                                                false -> case (Tag =:= "XAO1") of
+                                                                                                    true -> case (not al_null(al_at(St, 0))) of
+                                                                                                        true -> xal_xao1_bad(Lineno, "Duplicate XAO1 directive");
+                                                                                                        false -> case (R0 >= L1) of
+                                                                                                            true -> xal_xao1_bad(Lineno, "XAO1 missing obj_id");
+                                                                                                            false -> {values, al_put(St, 0, al_sub(Text, R0, L1)), nil, nil}
+                                                                                                        end
+                                                                                                    end;
+                                                                                                    false -> case (Tag =:= "INIT") of
+                                                                                                        true -> V_1 = case (R0 >= L1) of
+                                                                                                            true -> "";
+                                                                                                            false -> al_sub(Text, R0, L1)
+                                                                                                        end,
+                                                                                                        {values, al_put(St, 1, case ((V_1 =:= "") orelse (V_1 =:= "NONE")) of
     true -> nil;
     false -> V_1
 end), nil, nil};
-                                                                                                false -> case (Tag =:= "TEXT_LEN") of
-                                                                                                    true -> xal_xao1_len_line(Text, R0, L1, Lineno, St, 2, Tag);
-                                                                                                    false -> case (Tag =:= "TEXT_HEX") of
-                                                                                                        true -> xal_xao1_hex_line(Text, R0, L1, Lineno, St, 3, Tag);
-                                                                                                        false -> case (Tag =:= "GDATA_LEN") of
-                                                                                                            true -> xal_xao1_len_line(Text, R0, L1, Lineno, St, 6, Tag);
-                                                                                                            false -> case (Tag =:= "GDATA_HEX") of
-                                                                                                                true -> xal_xao1_hex_line(Text, R0, L1, Lineno, St, 7, Tag);
-                                                                                                                false -> case (Tag =:= "MDATA_LEN") of
-                                                                                                                    true -> xal_xao1_len_line(Text, R0, L1, Lineno, St, 9, Tag);
-                                                                                                                    false -> case (Tag =:= "MDATA_HEX") of
-                                                                                                                        true -> xal_xao1_hex_line(Text, R0, L1, Lineno, St, 10, Tag);
-                                                                                                                        false -> case (Tag =:= "CDATA_LEN") of
-                                                                                                                            true -> xal_xao1_len_line(Text, R0, L1, Lineno, St, 12, Tag);
-                                                                                                                            false -> case (Tag =:= "CDATA_HEX") of
-                                                                                                                                true -> xal_xao1_hex_line(Text, R0, L1, Lineno, St, 13, Tag);
-                                                                                                                                false -> xal_xao1_bad(Lineno, ("unknown XAO1 directive " ++ Tag))
+                                                                                                        false -> case (Tag =:= "TEXT_LEN") of
+                                                                                                            true -> xal_xao1_len_line(Text, R0, L1, Lineno, St, 2, Tag);
+                                                                                                            false -> case (Tag =:= "TEXT_HEX") of
+                                                                                                                true -> xal_xao1_hex_line(Text, R0, L1, Lineno, St, 3, Tag);
+                                                                                                                false -> case (Tag =:= "GDATA_LEN") of
+                                                                                                                    true -> xal_xao1_len_line(Text, R0, L1, Lineno, St, 6, Tag);
+                                                                                                                    false -> case (Tag =:= "GDATA_HEX") of
+                                                                                                                        true -> xal_xao1_hex_line(Text, R0, L1, Lineno, St, 7, Tag);
+                                                                                                                        false -> case (Tag =:= "MDATA_LEN") of
+                                                                                                                            true -> xal_xao1_len_line(Text, R0, L1, Lineno, St, 9, Tag);
+                                                                                                                            false -> case (Tag =:= "MDATA_HEX") of
+                                                                                                                                true -> xal_xao1_hex_line(Text, R0, L1, Lineno, St, 10, Tag);
+                                                                                                                                false -> case (Tag =:= "CDATA_LEN") of
+                                                                                                                                    true -> xal_xao1_len_line(Text, R0, L1, Lineno, St, 12, Tag);
+                                                                                                                                    false -> case (Tag =:= "CDATA_HEX") of
+                                                                                                                                        true -> xal_xao1_hex_line(Text, R0, L1, Lineno, St, 13, Tag);
+                                                                                                                                        false -> xal_xao1_bad(Lineno, ("unknown XAO1 directive " ++ Tag))
+                                                                                                                                    end
+                                                                                                                                end
                                                                                                                             end
                                                                                                                         end
                                                                                                                     end
@@ -3305,7 +3370,9 @@ xal_parse_xao1(Text) ->
                 nil,
                 nil,
                 nil,
-                nil
+                nil,
+                #{},
+                #{}
             ])
         ),
         al_vec([Obj, Err])

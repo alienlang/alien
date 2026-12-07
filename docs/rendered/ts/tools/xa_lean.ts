@@ -103,9 +103,13 @@ export function xalRunSelfTestIn(opts: ReadonlyMap<string, unknown>, tmpDir: str
   const allOk = (
     al_truthy(xalStPreludeOpaque())
       ? (
-        ((leanBin === null) || (njobs <= 1n))
-          ? xalRunSelfTestSerial(leanBin, tmpDir)
-          : xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads)
+        al_truthy(xalStT18cLeanErasure())
+          ? (
+            ((leanBin === null) || (njobs <= 1n))
+              ? xalRunSelfTestSerial(leanBin, tmpDir)
+              : xalRunSelfTestParallel(leanBin, tmpDir, njobs, threads)
+          )
+          : null
       )
       : null
   );
@@ -308,7 +312,7 @@ export function xalRunExtractFile(opts: ReadonlyMap<string, unknown>): bigint {
       const modName = al_map_get_or(opts, "module", "AlienExtracted");
       const outPath = al_map_get_or(opts, "out", null);
       const wantStats = al_map_get_or(opts, "stats", null);
-      const [ok, res, dcnt, lcnt] = xalTranslateProgramRoots(tail(pres), modName, null, roots);
+      const [ok, res, dcnt, lcnt] = xalTranslateProgramRoots(xalT18cLeanEraseForms(tail(pres), null), modName, null, roots);
       if ((ok === null)) {
         return xalErr(res);
       } else {

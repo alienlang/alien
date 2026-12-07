@@ -326,10 +326,19 @@ export function xafDiscDelPatVars(patNd: unknown, rmap: unknown): unknown {
     return xafDiscDelPatVars(xafItemNode(al_at(patNd, 2n)), xafDiscDelPatVarsItems(al_at(patNd, 1n), rmap));
   } else if (al_eq(k, sym("list"))) {
     const items = al_at(patNd, 1n);
-    if (((items === null) || al_equal(xafSymLow(xafItemNode(head(items))), "quote"))) {
+    if ((items === null)) {
       return rmap;
     } else {
-      return xafDiscDelPatVarsItems(tail(items), rmap);
+      const hn = xafSymLow(xafItemNode(head(items)));
+      if (al_equal(hn, "quote")) {
+        return rmap;
+      } else if ((al_equal(hn, ":") && pairp(tail(items)))) {
+        return xafDiscDelPatVars(xafItemNode(head(tail(items))), rmap);
+      } else if (al_equal(hn, "record")) {
+        return xafT18DelRecPatVars(tail(items), rmap);
+      } else {
+        return xafDiscDelPatVarsItems(tail(items), rmap);
+      }
     }
   } else {
     return rmap;
@@ -401,13 +410,13 @@ export function xafDiscAlphaMatchCls(cls: unknown, rmap: unknown, usedOrig: unkn
     const cnd = xafItemNode(head(cls));
     if ((al_eq(al_at(cnd, 0n), sym("list")) && pairp(al_at(cnd, 1n)) && pairp(tail(al_at(cnd, 1n))))) {
       const pat = xafItemNode(head(al_at(cnd, 1n)));
-      const pat2 = xafDiscStripSpans(pat);
       const rmap2 = xafDiscDelPatVars(pat, rmap);
       const rest = tail(al_at(cnd, 1n));
+      const [pat2, u0, gc0] = xafT18DiscAlphaPat(pat, rmap, usedOrig, gcnt);
       if ((al_equal(xafSymLow(xafItemNode(head(rest))), ":when") &&
         pairp(tail(rest)) &&
         pairp(tail(tail(rest))))) {
-        const [g2, u1, gc1] = xafDiscAlphaNode(xafItemNode(head(tail(rest))), rmap2, usedOrig, gcnt);
+        const [g2, u1, gc1] = xafDiscAlphaNode(xafItemNode(head(tail(rest))), rmap2, u0, gc0);
         const [bd2, u2, gc2] = xafDiscAlphaItems(tail(tail(rest)), rmap2, u1, gc1, null);
         const nc = xafMkListNode(
           cons(xafMkItem(null, pat2, ""), cons(xafMkSymItem(":when"), cons(xafMkItem(null, g2, ""), bd2))),
@@ -415,7 +424,7 @@ export function xafDiscAlphaMatchCls(cls: unknown, rmap: unknown, usedOrig: unkn
         );
         return xafDiscAlphaMatchCls(tail(cls), rmap, u2, gc2, cons(xafMkItem(null, nc, ""), acc));
       } else {
-        const [bd2, u1, gc1] = xafDiscAlphaItems(rest, rmap2, usedOrig, gcnt, null);
+        const [bd2, u1, gc1] = xafDiscAlphaItems(rest, rmap2, u0, gc0, null);
         const nc = xafMkListNode(cons(xafMkItem(null, pat2, ""), bd2), null);
         return xafDiscAlphaMatchCls(tail(cls), rmap, u1, gc1, cons(xafMkItem(null, nc, ""), acc));
       }
@@ -507,6 +516,11 @@ export function xafDiscAlphaNode(nd: unknown, rmap: unknown, usedOrig: unknown, 
       } else if (al_equal(hn, "recv-match")) {
         const [c2, u1, g1] = xafDiscAlphaMatchCls(tail(items), rmap, usedOrig, gcnt, null);
         return [xafMkListNode(cons(xafMkItem(null, xafDiscStripSpans(xafItemNode(head(items))), ""), c2), null), u1, g1];
+      } else if ((al_equal(hn, "if-some") ||
+        al_equal(hn, "when-some") ||
+        al_equal(hn, "if-match") ||
+        al_equal(hn, "when-match"))) {
+        return xafT18DiscAlphaForm(hn, items, rmap, usedOrig, gcnt);
       } else {
         const [xs2, u1, g1] = xafDiscAlphaItems(items, rmap, usedOrig, gcnt, null);
         return [xafMkListNode(xs2, null), u1, g1];
@@ -591,6 +605,7 @@ export function xafDiscPushMatchCls(rcls: unknown, bound: unknown, fctx: unknown
       const patNd = xafItemNode(head(al_at(cnd, 1n)));
       const b1 = xafBindPatSpecials(patNd, bound);
       const b2 = xafBindPatVars(patNd, b1);
+      const dflts = reverse(xafT18PatDfltItems(patNd, null));
       const rest = tail(al_at(cnd, 1n));
       if ((al_equal(xafSymLow(xafItemNode(head(rest))), ":when") &&
         pairp(tail(rest)) &&
@@ -598,9 +613,10 @@ export function xafDiscPushMatchCls(rcls: unknown, bound: unknown, fctx: unknown
         const __th_1 = stk;
         const __th_2 = xafDiscPushItems(tail(tail(rest)), b2, fctx, __th_1);
         const __th_3 = cons([sym("enter"), xafItemNode(head(tail(rest))), b2, fctx], __th_2);
-        return xafDiscPushMatchCls(tail(rcls), bound, fctx, __th_3);
+        const __th_4 = xafDiscPushItems(dflts, bound, fctx, __th_3);
+        return xafDiscPushMatchCls(tail(rcls), bound, fctx, __th_4);
       } else {
-        return xafDiscPushMatchCls(tail(rcls), bound, fctx, xafDiscPushItems(rest, b2, fctx, stk));
+        return xafDiscPushMatchCls(tail(rcls), bound, fctx, xafDiscPushItems(dflts, bound, fctx, xafDiscPushItems(rest, b2, fctx, stk)));
       }
     } else {
       return xafDiscPushMatchCls(tail(rcls), bound, fctx, stk);
@@ -809,10 +825,13 @@ export function xafDiscWalkLoop(stk: unknown, fileIdx: unknown, fnHasCmts: unkno
             })() : ((al_equal(hn, "match") && (xafListLen(items) >= 2n)) ? (() => {
               const s1 = xafDiscPushMatchCls(reverse(tail(tail(items))), bound, fctx, rem1);
               return cons([sym("enter"), xafItemNode(head(tail(items))), bound, fctx], s1);
-            })() : (al_equal(hn, "recv-match") ? xafDiscPushMatchCls(reverse(tail(items)), bound, fctx, rem1) : (al_equal(hn, "cond") ? xafDiscPushCondCls(reverse(tail(items)), bound, fctx, rem1) : ((al_equal(hn, "->>") && pairp(tail(items))) ? (() => {
+            })() : (al_equal(hn, "recv-match") ? xafDiscPushMatchCls(reverse(tail(items)), bound, fctx, rem1) : ((al_equal(hn, "if-some") ||
+              al_equal(hn, "when-some") ||
+              al_equal(hn, "if-match") ||
+              al_equal(hn, "when-match")) ? xafT18DiscPushForm(hn, items, bound, fctx, rem1) : (al_equal(hn, "cond") ? xafDiscPushCondCls(reverse(tail(items)), bound, fctx, rem1) : ((al_equal(hn, "->>") && pairp(tail(items))) ? (() => {
               const s1 = xafDiscPushThreadSteps(reverse(tail(tail(items))), bound, fctx, rem1);
               return cons([sym("enter"), xafItemNode(head(tail(items))), bound, fctx], s1);
-            })() : xafDiscPushItems(((hn === null) ? items : tail(items)), bound, fctx, rem1)))))))));
+            })() : xafDiscPushItems(((hn === null) ? items : tail(items)), bound, fctx, rem1))))))))));
             return xafDiscWalkLoop(stk2, fileIdx, fnHasCmts, fileHasInt, inId, sites2, outMap);
           }
         }
@@ -1844,13 +1863,19 @@ export function xafDiscExtractMatchCls(tcls: unknown, ncls: unknown, gsMap: unkn
       (!(xafListLen(al_at(tc, 1n)) === xafListLen(al_at(nc, 1n)))))) {
       return [null, null];
     } else {
+      const tpat = xafItemNode(head(al_at(tc, 1n)));
       const npat = xafItemNode(head(al_at(nc, 1n)));
       const b2 = xafBindPatVars(npat, curB);
-      const [ok1, hm1] = xafDiscExtractItems(tail(al_at(tc, 1n)), tail(al_at(nc, 1n)), gsMap, b2, hmap);
-      if ((ok1 === null)) {
+      const [ok0, hm0] = xafT18DiscExtractPat(tpat, npat, gsMap, curB, hmap);
+      if ((ok0 === null)) {
         return [null, null];
       } else {
-        return xafDiscExtractMatchCls(tail(tcls), tail(ncls), gsMap, curB, hm1);
+        const [ok1, hm1] = xafDiscExtractItems(tail(al_at(tc, 1n)), tail(al_at(nc, 1n)), gsMap, b2, hm0);
+        if ((ok1 === null)) {
+          return [null, null];
+        } else {
+          return xafDiscExtractMatchCls(tail(tcls), tail(ncls), gsMap, curB, hm1);
+        }
       }
     }
   }
@@ -1915,6 +1940,11 @@ export function xafDiscExtractHoles(tnd: unknown, nd: unknown, gsMap: unknown, c
         } else {
           return xafDiscExtractMatchCls(tail(tail(tits)), tail(tail(nits)), gsMap, curB, hm1);
         }
+      } else if ((al_equal(thn, "if-some") ||
+        al_equal(thn, "when-some") ||
+        al_equal(thn, "if-match") ||
+        al_equal(thn, "when-match"))) {
+        return xafT18DiscExtractForm(thn, tits, nits, gsMap, curB, hmap);
       } else {
         return xafDiscExtractItems(tits, nits, gsMap, curB, hmap);
       }

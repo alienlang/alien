@@ -2017,6 +2017,7 @@ func xalCheckPureRegularCall(hd any, expr any, bnd any, rem any, ctx any, allowe
 	} else if (alTruthy(xalPureSpecialP(hd)) ||
 		alTruthy(xalPureBuiltinP(hd)) ||
 		alTruthy(xalT18ContractHeadP(hd)) ||
+		alTruthy(xalT18aExprHeadP(hd)) ||
 		((!(allowed == nil)) && alHas(allowed, hd))) {
 		if alTruthy(xalProperListP(alTail(expr))) {
 			return xalCheckExprPureLoop(

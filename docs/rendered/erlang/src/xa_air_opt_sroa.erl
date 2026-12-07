@@ -788,8 +788,8 @@ xa_air_sroa_fold_cmp(Op, Args, Ci) ->
             case (R =:= none) of
                 true -> nil;
                 false -> case al_truthy(R) of
-                    true -> true;
-                    false -> false
+                    true -> '$alien:sym:true';
+                    false -> '$alien:sym:false'
                 end
             end
     end.
@@ -802,35 +802,35 @@ xa_air_sroa_fold_vcmp(Op, Args, Cv) ->
         true -> nil;
         false -> case (Op =:= "h.eq") of
             true -> case ((al_car(A) =:= al_car(B)) andalso (al_cdr(A) =:= al_cdr(B))) of
-                true -> true;
-                false -> false
+                true -> '$alien:sym:true';
+                false -> '$alien:sym:false'
             end;
             false -> case (not ((al_car(A) =:= i) andalso (al_car(B) =:= i))) of
                 true -> nil;
                 false -> case (Op =:= "h.fx.eq") of
                     true -> case (al_cdr(A) =:= al_cdr(B)) of
-                        true -> true;
-                        false -> false
+                        true -> '$alien:sym:true';
+                        false -> '$alien:sym:false'
                     end;
                     false -> case (Op =:= "h.fx.lt") of
                         true -> case (al_cdr(A) < al_cdr(B)) of
-                            true -> true;
-                            false -> false
+                            true -> '$alien:sym:true';
+                            false -> '$alien:sym:false'
                         end;
                         false -> case (Op =:= "h.fx.le") of
                             true -> case (al_cdr(A) =< al_cdr(B)) of
-                                true -> true;
-                                false -> false
+                                true -> '$alien:sym:true';
+                                false -> '$alien:sym:false'
                             end;
                             false -> case (Op =:= "h.fx.gt") of
                                 true -> case (al_cdr(A) > al_cdr(B)) of
-                                    true -> true;
-                                    false -> false
+                                    true -> '$alien:sym:true';
+                                    false -> '$alien:sym:false'
                                 end;
                                 false -> case (Op =:= "h.fx.ge") of
                                     true -> case (al_cdr(A) >= al_cdr(B)) of
-                                        true -> true;
-                                        false -> false
+                                        true -> '$alien:sym:true';
+                                        false -> '$alien:sym:false'
                                     end;
                                     false -> nil
                                 end
@@ -965,13 +965,13 @@ xa_air_sroa_const_inst(Ins, Ctx, Good, Cs) ->
                                     Ci,
                                     Cv,
                                     al_put(Cb, D0, case (K_1 =:= yes) of
-                                        true -> true;
-                                        false -> false
+                                        true -> '$alien:sym:true';
+                                        false -> '$alien:sym:false'
                                     end)
                                 ]
                         end;
                         false -> case ((not (R0 =:= nil orelse R0 =:= [])) andalso (Op =:= "h.null?")) of
-                            true -> [Ci, Cv, al_put(Cb, D0, false)];
+                            true -> [Ci, Cv, al_put(Cb, D0, '$alien:sym:false')];
                             false -> case ((not (R0 =:= nil orelse R0 =:= [])) andalso (Op =:= "h.vec.len")) of
                                 true -> N = xa_air_sroa_vec_len(R0),
                                 case (N =:= nil orelse N =:= []) of

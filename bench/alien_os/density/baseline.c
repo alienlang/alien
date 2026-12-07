@@ -166,7 +166,10 @@ static void cleanup(void) {
     for (unsigned i = 0; i < N; ++i)
         if (children[i] > 0) (void)kill(children[i], SIGKILL);
     for (unsigned i = 0; i < N; ++i)
-        if (children[i] > 0) (void)wait_child(children[i], NULL);
+        if (children[i] > 0) {
+            (void)wait_child(children[i], NULL);
+            children[i] = 0;
+        }
 }
 
 static void reap(unsigned id, bool killed) {
@@ -237,8 +240,10 @@ static struct footprint footprint(pid_t pid) {
             rss = strcmp(unit, "kB") == 0;
         if (pss && rss) break;
     }
+    if (ferror(fp)) fail("read smaps_rollup failed");
     syscheck(fclose(fp) == 0, path);
-    if (!pss || !rss) fail("missing exact Rss/Pss in smaps_rollup");
+    if (!pss || !rss || !result.pss || result.pss > result.rss)
+        fail("invalid or missing Rss/Pss in smaps_rollup");
     return result;
 }
 
@@ -331,7 +336,9 @@ static int spawn_worker(unsigned id, unsigned generation) {
         if (fds[i] < DENSITY_WORKER_FD)
             check(posix_spawn_file_actions_addclose(&actions, fds[i]), "spawn close socket");
     check(posix_spawn_file_actions_addclosefrom_np(&actions, DENSITY_WORKER_FD + 1), "spawn closefrom");
-    check(posix_spawn(&children[id], worker_path, &actions, NULL, argv, environ), "posix_spawn");
+    pid_t pid = 0;
+    check(posix_spawn(&pid, worker_path, &actions, NULL, argv, environ), "posix_spawn");
+    children[id] = pid;
     check(posix_spawn_file_actions_destroy(&actions), "spawn actions destroy");
     close(fds[1]);
     bound_socket(fds[0]);

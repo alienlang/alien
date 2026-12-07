@@ -444,7 +444,7 @@
         (equal doc-rel "AGENTS.md")
         (s/starts-with doc-rel "docs/")))
 
-  ;; Accumulates [STALE-PATH] diagnostics for pre-migration CLI paths on one Markdown line.
+  ;; Accumulates [STALE-PATH] diagnostics for pre-migration CLI and renamed-subsystem paths on one Markdown line.
   (def- sdh-check-stale-paths ((doc-rel str) (ln i64) (line str) (errs-rev (list str))) -> (list str)
     (if (sdh-agents-migration-row-p doc-rel line)
       errs-rev
@@ -457,11 +457,20 @@
                    e1))
              (e3 (if (fx>= (string-find line "src_rendered/" 0) 0)
                    (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path 'src_rendered/'") e2)
-                   e2)))
-        (if (and (not (s/starts-with doc-rel "bench/"))
-                 (sdh-has-bare-verify-acr-loop line 0))
-          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path 'verify/acr/' (missing 'bench/' prefix)") e3)
-          e3))))
+                   e2))
+             (e4 (if (and (not (s/starts-with doc-rel "bench/"))
+                          (sdh-has-bare-verify-acr-loop line 0))
+                   (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-migration path 'verify/acr/' (missing 'bench/' prefix)") e3)
+                   e3))
+             (e5 (if (fx>= (string-find line "lib/exp/mobile/" 0) 0)
+                   (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'lib/exp/mobile/' (use 'lib/exp/touch/')") e4)
+                   e4))
+             (e6 (if (fx>= (string-find line "bench/mobile/" 0) 0)
+                   (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'bench/mobile/' (use 'bench/touch/')") e5)
+                   e5)))
+        (if (fx>= (string-find line "tests/mobile/" 0) 0)
+          (cons (cat "[STALE-PATH] " doc-rel ":" (str ln) ": pre-rename path 'tests/mobile/' (use 'tests/touch/')") e6)
+          e6))))
 
   ;; Runs prose em-dash, OSS IP, and pre-migration path guards over one Markdown file's lines.
   (def- sdh-check-md-lines-loop ((doc-rel str) (lines (list str)) (ln i64) fence-state

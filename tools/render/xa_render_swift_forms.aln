@@ -1272,6 +1272,6 @@
                       (env0 (xar-sw-env-seed-top-defs forms (xar-sw-env-empty stbl) stbl))
                       (banner (xar-sw-render-banner stats))
                       (body (xar-sw-render-top-loop forms stbl annotate env0 docs "t:" 0 nil 0 nil))
-                      (out (xar-go-fix-utf8 (cat banner body))))
+                      (out (xar-go-fix-utf8 (cat banner (xar-t18-swift-prelude body) body))))
                  (vec out (at stats 0) (at stats 1) (at stats 2) (xar-count-lines out)))))))
     (values (at r 0) (at r 1) (at r 2) (at r 3) (at r 4))))

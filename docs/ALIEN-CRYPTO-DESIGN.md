@@ -155,7 +155,9 @@ All files in `bench/verify/crypto/` are checked by `./bench/verify/run_verify.al
 - Signed radix-`2^21` fixed-limb arithmetic (13 limbs for 256-bit scalars, 25 limbs covering `0..2^512 - 1` for SHA-512 / `r + k*a`, worst-case intermediate `< 2^46` well inside 61-bit signed fixnums `[-2^60, 2^60)`), zero BigInt, zero `mod`, zero secret branches.
 - Wire into **BOTH** `lib/exp/crypto.aln` (landed in M3) AND `lib/acr_tls.aln` / `lib/acr_tls_crypto.aln` (`ed-sign-core`, `ed-hash-to-scalar` in M4) so TLS/QUIC handshakes also have zero BigInt/decimal-string secret ops.
 
-#### 2. Constant-Time Fixed-Limb ECDSA P-256 (`lib/exp/crypto_p256.aln`, M4 post-HW-AEAD)
+#### 2. Constant-Time Fixed-Limb ECDSA P-256 (`lib/exp/crypto_p256.aln`, landed in Wave 7)
+
+Landed design: 5x52-bit Montgomery limbs (`R = 2^260`) passed as unboxed `(values ...)` and multiplied through an unrolled radix-2^26 product, a precomputed 16 x 8 odd-multiple comb for `[k]G` and `[d]G` (masked full-table scans, exception-free mixed additions inside the four accumulators, complete projective addition only for the final combination), and constant-time safegcd (Bernstein-Yang) inversions mod `p` and `n` instead of Fermat. The original plan follows.
 - **Field Arithmetic mod `p_256`**: 5×52-bit Montgomery (`p_256 = -1 mod 2^64`, `mu = 1`, using `fxmulhi`) OR 9×29-bit Solinas (never mix 5×52 limbs with 32-bit-aligned Solinas).
 - **Scalar Arithmetic mod `n_256`**: Separate CT fixed-limb 5×52-bit Montgomery (or Barrett) multiplier mod `n_256` for `k^(n-2) mod n`, `k^(-1) * (z + r * d) mod n`, and branch-free `p256-scalar-ok` (`1 <= k < n`).
 - **Point Multiplication & Affine Conversion**: Complete prime-order Renes-Costello-Batina addition formulas (branch-free for all inputs including identity and doubling), masked fixed-window comb for `[k]G` and `[d]G`, and Fermat inversion `z^(p-2) mod p`.

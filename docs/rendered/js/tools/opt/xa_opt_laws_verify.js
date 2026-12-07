@@ -2535,6 +2535,10 @@ function xaoPatWalk(pat, expTy, expAl, isTop, scrutK, ctors, aliases, acc) {
     const args = tail(pat);
     if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
       return acc;
+    } else if (al_equal(hn, ":")) {
+      return xaoT18PatWalkTy(args, ctors, aliases, acc);
+    } else if (al_equal(hn, "record")) {
+      return xaoT18PatWalkRec(args, ctors, aliases, acc);
     } else if (al_equal(hn, "or")) {
       return xaoPatWalkOr(args, expTy, expAl, isTop, scrutK, ctors, aliases, acc);
     } else if (al_equal(hn, "cons")) {
@@ -2628,7 +2632,8 @@ function xaoTaintPushMatchClauses(clauses, scrut, scrutK, recv, shadow, iv0, tct
       const [pat, hasG, guard, body, _wkw] = xaoSplitMatchClause(cl);
       const civ = xaoMatchClauseIv(pat, scrut, scrutK, shadow, iv0, tctx);
       const civ1 = (al_truthy(hasG) ? xaoIntvarsDelMutSyms(xaoCollectSetqVars(guard, null), civ) : civ);
-      const s1 = xaoTaintPushList(body, civ1, stk);
+      const s0 = xaoT18TaintPushPatDflts(pat, iv0, stk);
+      const s1 = xaoTaintPushList(body, civ1, s0);
       const s2 = (al_truthy(hasG) ? cons(cons(guard, civ), s1) : s1);
       return xaoTaintPushMatchClauses(tail(clauses), scrut, scrutK, recv, shadow, iv0, tctx, s2);
     }
@@ -2681,6 +2686,10 @@ function xaoExprHasKindCtxLoop(stk, shadow, tctx, numOnly) {
         return xaoExprHasKindCtxLoop(cons(cons(scrut, iv), s1), shadow, tctx, numOnly);
       } else if ((al_eq(hd, sym("recv-match")) && (xaoProperListLen(e) >= 1n))) {
         return xaoExprHasKindCtxLoop(xaoTaintPushMatchClauses(tail(e), null, sym("num"), true, shadow, iv, tctx, rem), shadow, tctx, numOnly);
+      } else if ((al_eq(hd, sym("if-some")) || al_eq(hd, sym("when-some")))) {
+        return xaoExprHasKindCtxLoop(xaoT18TaintPushSome(e, shadow, iv, tctx, rem), shadow, tctx, numOnly);
+      } else if ((al_eq(hd, sym("if-match")) || al_eq(hd, sym("when-match")))) {
+        return xaoExprHasKindCtxLoop(xaoT18TaintPushIfmatch(e, shadow, iv, tctx, rem), shadow, tctx, numOnly);
       } else if (((al_eq(hd, sym("let")) || al_eq(hd, sym("par-let"))) &&
         (xaoProperListLen(e) >= 3n) &&
         al_truthy(xaoProperListP(head(tail(e)))) &&
@@ -3083,6 +3092,20 @@ function xaoExprMayBeNonIntLoopCtx(stk, tctx) {
         const scrutK = xaoScrutineePvarKindCtx(scrut, xaoExprMayBeNonIntCtxP(scrut, sh, iv, tctx), sh, iv, tctx);
         const iv0 = xaoIntvarsDelMutSyms(xaoCollectSetqVars(scrut, null), iv);
         const r = xaoPushNiMatch(tail(args), scrut, sh, iv0, scrutK, tctx, rem);
+        if (al_truthy(head(r))) {
+          return xaoExprMayBeNonIntLoopCtx(tail(r), tctx);
+        } else {
+          return true;
+        }
+      } else if ((al_eq(hd, sym("if-some")) || al_eq(hd, sym("when-some")))) {
+        const r = xaoT18NiPushSome(e, sh, iv, tctx, rem);
+        if (al_truthy(head(r))) {
+          return xaoExprMayBeNonIntLoopCtx(tail(r), tctx);
+        } else {
+          return true;
+        }
+      } else if ((al_eq(hd, sym("if-match")) || al_eq(hd, sym("when-match")))) {
+        const r = xaoT18NiPushIfmatch(e, sh, iv, tctx, rem);
         if (al_truthy(head(r))) {
           return xaoExprMayBeNonIntLoopCtx(tail(r), tctx);
         } else {
@@ -3779,7 +3802,14 @@ function xaoVstepMatch(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow,
           return null;
         }
       } else if ((!(al_equal(head(c1), head(c2))))) {
-        return null;
+        return (
+          al_equal(tail(c1), tail(c2))
+            ? (() => {
+              const iv0 = (al_truthy(isM) ? xaoIntvarsDelMutSyms(xaoCollectSetqVars(s1, null), intVars) : intVars);
+              return xaoT18VstepPat(head(c1), head(c2), ruleName, dir, lawMap, impureFns, shadow, iv0, tctx);
+            })()
+            : null
+        );
       } else {
         const pvars = xaoCollectMatchPatVars(head(c1), null);
         const csh = xaoShadowAddSyms(pvars, shadow);
@@ -3888,6 +3918,10 @@ function xaoVerifyOneStepCtxEff(from, to_2, ruleName, dir, lawMap, impureFns, sh
       (xaoProperListLen(from) >= (al_eq(hd, sym("match")) ? 2n : 1n)) &&
       al_truthy(xaoListLenEq(from, xaoProperListLen(to_2))))) {
       return xaoVstepMatch(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx);
+    } else if ((al_eq(hd, sym("if-some")) || al_eq(hd, sym("when-some")))) {
+      return xaoT18VstepSome(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx);
+    } else if ((al_eq(hd, sym("if-match")) || al_eq(hd, sym("when-match")))) {
+      return xaoT18VstepIfmatch(hd, from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx);
     } else if ((al_eq(hd, sym("cond")) && al_truthy(xaoListLenEq(from, xaoProperListLen(to_2))))) {
       return xaoVstepCond(from, to_2, ruleName, dir, lawMap, impureFns, shadow, intVars, tctx);
     } else if (al_eq(hd, sym("while"))) {

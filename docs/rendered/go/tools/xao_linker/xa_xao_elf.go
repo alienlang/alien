@@ -443,11 +443,20 @@ func xalFlushModRefs(mst []any) XalStrset {
 // Record a parsed defun signature either at file scope or inside the active (module ...) accumulator.
 func xalRecFormDef(kind int64, name string, pc int64, umask int64, cmask int64, mst []any, defuns XalIntmap, ldefuns XalIntmap, topOrd []XalStrintpair) (any, any, any, any) {
 	curMod := alAt(mst, 0)
-	mst0 := alPut(alPut(alPut(mst, 7, 0), 8, 0), 10, 0)
+	bmask := alAt(mst, 14)
+	mst0 := alPut(alPut(alPut(alPut(mst, 7, 0), 8, 0), 10, 0), 14, 0)
 	if (alLen(curMod) == 0) {
-		return xalRecDefun([]any{kind, name, pc}, umask, cmask, defuns, ldefuns, topOrd, mst0)
+		return xalRecDefun(
+			[]any{kind, name, pc},
+			umask,
+			cmask,
+			defuns,
+			ldefuns,
+			topOrd,
+			func() any { if (kind == 1) { return alPut(mst0, 15, xalPutNonzeroMask(alAt(mst0, 15), name, bmask)) }; return mst0 }(),
+		)
 	} else {
-		nm2 := alPut(alPut(mst0, 2, alCons([]any{kind, name, pc, umask, cmask}, alAt(mst0, 2))), 3, alPut(alAt(mst0, 3), name, true))
+		nm2 := alPut(alPut(mst0, 2, alCons([]any{kind, name, pc, umask, cmask, bmask}, alAt(mst0, 2))), 3, alPut(alAt(mst0, 3), name, true))
 		return defuns, ldefuns, topOrd, nm2
 	}
 }
@@ -481,10 +490,13 @@ func xalFinishScanDecls(u2 XalIntmap, c2 XalIntmap, mst []any) string {
 	drev1 := func() any { if (ukeys == nil) { return alAt(mst, 6) }; return xalPushMaskDeclsLoop("!u:", xalSortStrList(ukeys), u2, alAt(mst, 6)) }()
 	ckeys := mapKeys(c2)
 	drev2 := func() any { if (ckeys == nil) { return drev1 }; return xalPushMaskDeclsLoop("!c:", xalSortStrList(ckeys), c2, drev1) }()
-	if (drev2 == nil) {
+	b2 := alAt(mst, 15)
+	bkeys := mapKeys(b2)
+	drev3 := func() any { if (bkeys == nil) { return drev2 }; return xalPushMaskDeclsLoop("!b:", xalSortStrList(bkeys), b2, drev2) }()
+	if (drev3 == nil) {
 		return ""
 	} else {
-		return xalHash16(bytesConcat(reverse(drev2)))
+		return xalHash16(bytesConcat(reverse(drev3)))
 	}
 }
 
@@ -862,8 +874,9 @@ func xalScanClose(s string, i int64, n int64, depth int64, hst int64, hkind int6
 	alAt(mst, 11),
 )
 		tr2 := xalFlushModRefs(mst)
-		nmst := alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(mst, 0, ""), 1, map[any]any{}), 2, nil), 7, 0), 8, 0), 9, u2), 10, 0), 11, c2), 12, tr2), 13, map[any]any{})
-		return xalScanLoop(s, alWrap((i + 1)), n, 0, nil, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+		__th_1 := xalT18cModBor(curMod, alAt(mst, 1), alAt(mst, 2), alAt(mst, 15))
+		__th_2 := alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(alPut(mst, 0, ""), 1, map[any]any{}), 2, nil), 7, 0), 8, 0), 9, u2), 10, 0), 11, c2), 12, tr2), 13, map[any]any{}), 15, __th_1)
+		return xalScanLoop(s, alWrap((i + 1)), n, 0, nil, 0, 0, "", 0, d2, ld2, to2, refs, __th_2)
 	} else if ((depth == alWrap((bdepth + 2))) && (hst == 16)) {
 		return xalScanLoop(
 			s,
@@ -1242,7 +1255,7 @@ func xalScanAtomHead(s string, e int64, n int64, depth int64, hst int64, hkind i
 				ldefuns,
 				topOrd,
 				nrefs,
-				alPut(alPut(alPut(mstTr, 7, 0), 8, 0), 10, 0),
+				alPut(alPut(alPut(alPut(mstTr, 7, 0), 8, 0), 10, 0), 14, 0),
 			)
 		}
 	} else if (hst == 3) {
@@ -1308,7 +1321,22 @@ func xalScanAtomHead(s string, e int64, n int64, depth int64, hst int64, hkind i
 					return mstTr
 				}
 			}()
-			return xalScanLoop(s, e, n, depth, nil, 4, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, nmst)
+			return xalScanLoop(
+				s,
+				e,
+				n,
+				depth,
+				nil,
+				4,
+				hkind,
+				hname,
+				pc,
+				defuns,
+				ldefuns,
+				topOrd,
+				nrefs,
+				alPut(nmst, 14, xalT18cScanBorBit(mstTr, alWrap((depth - bdepth)), pc, isSym, tok)),
+			)
 		}
 	} else if (hst == 5) {
 		if (alTruthy(isSym) && (!(alEqual(tok, "nil"))) && (!(alEqual(tok, "t")))) {
@@ -1435,9 +1463,23 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 	alAt(mst, 9),
 	alAt(mst, 11),
 )
-			dh16 := xalFinishScanDecls(u2, c2, mst)
+			mstb := alPut(mst, 15, xalT18cModBor(curMod, alAt(mst, 1), alAt(mst, 2), alAt(mst, 15)))
+			dh16 := xalFinishScanDecls(u2, c2, mstb)
 			tr2 := xalFlushModRefs(mst)
-			return []any{d2, ld2, reverse(to2), refs, alAt(mst, 4), alAt(mst, 5), alAt(mst, 3), dh16, u2, c2, tr2}
+			return []any{
+				d2,
+				ld2,
+				reverse(to2),
+				refs,
+				alAt(mst, 4),
+				alAt(mst, 5),
+				alAt(mst, 3),
+				dh16,
+				u2,
+				c2,
+				tr2,
+				alAt(mstb, 15),
+			}
 		} else {
 			u2 := alAt(mst, 9)
 			c2 := alAt(mst, 11)
@@ -1454,6 +1496,7 @@ func xalScanLoop(s string, i int64, n int64, depth int64, tq bool, hst int64, hk
 				u2,
 				c2,
 				alAt(mst, 12),
+				alAt(mst, 15),
 			}
 		}
 	} else {
@@ -1608,6 +1651,8 @@ func xalScanSigs(src string) []any {
 			map[any]any{},
 			map[any]any{},
 			map[any]any{},
+			0,
+			map[any]any{},
 		},
 	)
 }
@@ -1699,11 +1744,12 @@ func xalPackImportsLoop(keys XalStrlist, selfMods XalStrset, acc XalStrlist) str
 	}
 }
 
-// Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
+// Compact cached signature summary vec (12 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs, bor-bin):
 // 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+// 11:bor-bin (Wave-T18 exported `&` borrow masks)
 // Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 func xalSigScannerVer() string {
-	return "xsg8-scan-v7"
+	return "xsg8-scan-v8"
 }
 
 // Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
@@ -1711,7 +1757,7 @@ func xalSigEntryHash(srcHash16 string) string {
 	return xalHash16Multi([]any{xalSigScannerVer(), srcHash16})
 }
 
-// Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector.
+// Scan a source file inside a temporary arena and pack its 12-slot XSG8 cached signature summary vector.
 func xalScanSummary(src string, sz any, mt any, hash16 string) []any {
 	// with-arena
 	sig := xalScanSigs(src)
@@ -1731,7 +1777,20 @@ func xalScanSummary(src string, sz any, mt any, hash16 string) []any {
 	cbin := xalPackExtCandsLoop(refKeys, defuns, ldefuns, modRaw, alAt(sig, 10), nil)
 	pbin := xalPackPrunedRefsLoop(refKeys, defuns, ldefuns, modRaw, alAt(sig, 10), nil)
 	ibin := xalPackImportsLoop(xalSortStrList(mapKeys(imports)), selfMods, nil)
-	return []any{sz, mt, xalSigEntryHash(hash16), hasStd, tbin, cbin, ibin, dbin, ubin, cbinCaps, pbin}
+	return []any{
+		sz,
+		mt,
+		xalSigEntryHash(hash16),
+		hasStd,
+		tbin,
+		cbin,
+		ibin,
+		dbin,
+		ubin,
+		cbinCaps,
+		pbin,
+		xalPackU64Map(alAt(sig, 11)),
+	}
 }
 
 // Binary Sig Cache (_sigs_v8.bin, magic "XSG8": zero-decode-loop O(1) entry slicing!)
@@ -1753,6 +1812,7 @@ func xalEncSigEntries(keys XalStrlist, cmap XalVecmap, acc XalStrlist) string {
 		ubin := alAt(ent, 8)
 		cpbin := alAt(ent, 9)
 		pbin := alAt(ent, 10)
+		bbin := xalT18cSumBor(ent)
 		a1 := alCons(p, alCons(bytesU32(alLen(p)), acc))
 		__th_1 := alCons(bytesU32(hstd), alCons(h16, alCons(bytesU64(mt), alCons(bytesU64(sz), a1))))
 		__th_2 := alCons(bytesU32(alLen(tbin)), __th_1)
@@ -1769,7 +1829,9 @@ func xalEncSigEntries(keys XalStrlist, cmap XalVecmap, acc XalStrlist) string {
 		__th_13 := alCons(cpbin, __th_12)
 		__th_14 := alCons(bytesU32(alLen(pbin)), __th_13)
 		__th_15 := alCons(pbin, __th_14)
-		return xalEncSigEntries(alTail(keys), cmap, __th_15)
+		__th_16 := alCons(bytesU32(alLen(bbin)), __th_15)
+		__th_17 := alCons(bbin, __th_16)
+		return xalEncSigEntries(alTail(keys), cmap, __th_17)
 	}
 }
 
@@ -1826,12 +1888,16 @@ func xalDecSigEntries(buf string, pos int64, n int64, rem int64, cmap XalUniqvec
 		p0 := alWrap((cp1 + 4))
 		pbin := xalReadSliceAt(buf, p0, pl, "XSG8 pruned-refs")
 		p2 := alWrap((p0 + pl))
+		bl := xalReadU32At(buf, p2)
+		b0 := alWrap((p2 + 4))
+		bbin := xalReadSliceAt(buf, b0, bl, "XSG8 borrows")
+		b1 := alWrap((b0 + bl))
 		return xalDecSigEntries(
 			buf,
-			p2,
+			b1,
 			n,
 			alWrap((rem - 1)),
-			alPut(cmap, p, []any{sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin, pbin}),
+			alPut(cmap, p, []any{sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin, pbin, bbin}),
 		)
 	}
 }
@@ -1851,7 +1917,16 @@ func xalLoadSigCache(key string, cachePath string) XalVecmap {
 		if ((cnt < 0) || (cnt > 1000000)) {
 			panic("Invalid XSG8 sig cache entry count")
 		} else {
-			return xalDecSigEntries(buf, 8, alLen(buf), cnt, map[any]any{})
+			r := xaTry(
+				func() any {
+					return xalDecSigEntries(buf, 8, alLen(buf), cnt, map[any]any{})
+				},
+			)
+			if alEq(alAt(r, 0), alSym("ok")) {
+				return alAt(r, 1)
+			} else {
+				return map[any]any{}
+			}
 		}
 	}
 }
@@ -1869,7 +1944,23 @@ func xalFmtExternItems(xs []XalStranypair, acc XalStrlist) XalStrlist {
 			if pairp(v) {
 				ar := alHead(v)
 				rest := alTail(v)
-				if pairp(rest) {
+				if (pairp(rest) && pairp(alTail(rest))) {
+					return bytesConcat(
+						[]any{
+							"(",
+							nm,
+							" ",
+							alStr(ar),
+							" ",
+							alStr(alHead(rest)),
+							" ",
+							alStr(alHead(alTail(rest))),
+							" . ",
+							alStr(alTail(alTail(rest))),
+							")",
+						},
+					)
+				} else if pairp(rest) {
 					return bytesConcat([]any{"(", nm, " ", alStr(ar), " ", alStr(alHead(rest)), " . ", alStr(alTail(rest)), ")"})
 				} else {
 					return bytesConcat([]any{"(", nm, " ", alStr(ar), " . ", alStr(rest), ")"})
@@ -4688,7 +4779,12 @@ func xalLinkXaoObjectsWithThreshStaged(objs XalVeclist, outElf string, bssSize i
 					alOr(
 						xalCheckDupSyms(iobjs),
 						func() any {
-							return alOr(xalVerifyUniqLinks(iobjs), func() any { return xalVerifyCapLinks(iobjs) })
+							return alOr(
+								xalVerifyUniqLinks(iobjs),
+								func() any {
+									return alOr(xalVerifyBorrowLinks(iobjs), func() any { return xalVerifyCapLinks(iobjs) })
+								},
+							)
 						},
 					),
 				),

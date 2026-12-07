@@ -789,8 +789,11 @@
                           (equal (string-downcase (str (car (car cl)))) ":after"))))
        (if (not (xao-code-spine-ok-p cl))
          (cons nil cl)
-         (xao-improper-push-clauses (cdr cls) kind
-           (xao-improper-push (if after-p cl (cdr cl)) 0 stk)))))))
+         (let ((s0 (if (or (eq kind 'match) (and (eq kind 'recv-match) (not after-p)))
+                     (xao-t18-improper-push-pat (car cl) stk)
+                     stk)))
+           (xao-improper-push-clauses (cdr cls) kind
+             (xao-improper-push (if after-p cl (cdr cl)) 0 s0))))))))
 
 ;; Check one quasiquote template node at depth d >= 1: dotted data is fine, (unquote x) at depth 1 is code again.
 (def xao-improper-qq (x (d i64) rest (macros any))
@@ -838,6 +841,11 @@
                       (car x)
                       stk1)))
              (if (car pc) (xao-improper-loop (cdr pc) macros) (cdr pc)))))
+        ((or (eq (car x) 'if-match) (eq (car x) 'when-match))
+         (if (not (xao-code-spine-ok-p x))
+           x
+           (let ((s1 (if (pairp (cdr x)) (xao-t18-improper-push-pat (cadr x) (xao-improper-push (cddr x) 0 rest)) rest)))
+             (xao-improper-loop s1 macros))))
         ((and (symbolp (car x)) (xao-reader-macro-p (car x) macros))
          (if (xao-code-spine-ok-p x) (xao-improper-loop rest macros) x))
         (t (xao-improper-walk x rest x macros))))))
@@ -876,7 +884,9 @@
 ;; valid step, only `nil` is refused separately).
 (def xao-thread-bad-head-p ((hn str)) -> bool
   (or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "if") (equal hn "cond")
-      (equal hn "case") (equal hn "match") (equal hn "recv-match") (equal hn "let")
+      (equal hn "case") (equal hn "match") (equal hn "recv-match")
+      (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match")
+      (equal hn "let")
       (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
       (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
@@ -986,16 +996,19 @@
     nil
     (let ((cl (car cls)))
       (if (and (pairp cl) (xao-proper-list-p cl) (pairp (cdr cl)))
-        (let ((rest (cdr cl)))
-          (if (and (symbolp (car rest)) (equal (string-downcase (str (car rest))) ":when")
-                   (pairp (cdr rest)) (pairp (cddr rest)))
-            (let ((err (xao-check-thread-expr (cadr rest) macros)))
-              (if (null err)
-                (let ((err2 (xao-check-thread-list (cddr rest) macros)))
-                  (if (null err2) (xao-check-thread-match (cdr cls) macros) err2))
-                err))
-            (let ((err (xao-check-thread-list rest macros)))
-              (if (null err) (xao-check-thread-match (cdr cls) macros) err))))
+        (let ((de (xao-t18-check-thread-pat (car cl) macros)))
+          (if (not (null de))
+            de
+            (let ((rest (cdr cl)))
+              (if (and (symbolp (car rest)) (equal (string-downcase (str (car rest))) ":when")
+                       (pairp (cdr rest)) (pairp (cddr rest)))
+                (let ((err (xao-check-thread-expr (cadr rest) macros)))
+                  (if (null err)
+                    (let ((err2 (xao-check-thread-list (cddr rest) macros)))
+                      (if (null err2) (xao-check-thread-match (cdr cls) macros) err2))
+                    err))
+                (let ((err (xao-check-thread-list rest macros)))
+                  (if (null err) (xao-check-thread-match (cdr cls) macros) err))))))
         (xao-check-thread-match (cdr cls) macros)))))
 
 ;; Validate ->> steps across recv-match timeout expressions, :when guards, and branch bodies.
@@ -1068,6 +1081,10 @@
                  (if (null err) (xao-check-thread-match (cdr args) macros) err)))
               ((equal hn "recv-match")
                (xao-check-thread-recv args macros))
+              ((or (equal hn "if-some") (equal hn "when-some"))
+               (xao-t18-check-thread-some args macros))
+              ((or (equal hn "if-match") (equal hn "when-match"))
+               (xao-t18-check-thread-ifmatch args macros))
               (t (xao-check-thread-list args macros))))))))))
 
 ;; Validate ->> steps inside inline parameter refinement predicates.
@@ -1159,7 +1176,9 @@
          (n (len hn)))
     (or (equal hn "nil") (equal hn "t") (equal hn "quote") (equal hn "quasiquote")
         (equal hn "unquote") (equal hn "unquote-splicing") (equal hn "if") (equal hn "cond")
-        (equal hn "case") (equal hn "match") (equal hn "recv-match") (equal hn "let")
+        (equal hn "case") (equal hn "match") (equal hn "recv-match")
+        (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match")
+        (equal hn "let")
         (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
         (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
         (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")

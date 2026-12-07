@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 76 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -972,18 +972,31 @@ fn xao_t15_let_binders(bs: Val, shadow: Val) -> Val {
     }
 }
 
-/// Every symbol of a `match` pattern, entered as `'type`: it shadows a builtin of that name but is never trusted as
-/// a bound, already-evaluated variable (a pattern also holds constructor names and literals).
+/// Every symbol bound by a `match` pattern (including record puns and default binders), entered as `'type`:
+/// it shadows a builtin of that name without trusting it as a value.
 // local
 fn xao_t15_pat_syms(p: Val, shadow: Val) -> Val {
-    if (pairp(p) && al_eq(head(p), sym("quote"))) {
+    xao_t15_add_type_syms(xao_collect_match_pat_vars(p, None), shadow)
+}
+
+/// Marks a list of bound symbols as `'type` in `shadow` for the literal-get pass.
+// local
+fn xao_t15_add_type_syms(vs: Val, shadow: Val) -> Val {
+    if vs.is_none() {
         shadow
-    } else if pairp(p) {
-        xao_t15_pat_syms(tail(p), xao_t15_pat_syms(head(p), shadow))
-    } else if (al_truthy(&(xao_non_nil_sym_p(p))) && (!(al_eq(p, true)))) {
-        map_put(shadow, p, sym("type"))
     } else {
+        xao_t15_add_type_syms(tail(vs), map_put(shadow, head(vs), sym("type")))
+    }
+}
+
+/// Marks bound pattern symbols across all clauses of a `match` as `'type` in `shadow`.
+// local
+fn xao_t15_cls_pat_syms(cls: Val, shadow: Val) -> Val {
+    if (!pairp(cls)) {
         shadow
+    } else {
+        let cl = head(cls);
+        xao_t15_cls_pat_syms(tail(cls), (if pairp(cl) { xao_t15_pat_syms(head(cl), shadow) } else { shadow }))
     }
 }
 
@@ -997,7 +1010,7 @@ pub fn xao_t15_binder_names(e: Val) -> Val {
     } else if al_truthy(&(member(head(e), vec![sym("lambda"), sym("bind"), sym("mv-let")]))) {
         xao_t15_param_names(head(tail(e)), None)
     } else if al_eq(head(e), sym("match")) {
-        map_keys(xao_t15_pat_syms(tail(tail(e)), HashMap::new()))
+        map_keys(xao_t15_cls_pat_syms(tail(tail(e)), HashMap::new()))
     } else {
         None
     }
@@ -1179,7 +1192,7 @@ pub fn xao_t15_form_shadow(e: Val, shadow: Val) -> Val {
             shadow
         }
     } else if al_eq(head(e), sym("match")) {
-        xao_t15_pat_syms(tail(tail(e)), shadow)
+        xao_t15_cls_pat_syms(tail(tail(e)), shadow)
     } else {
         shadow
     }
@@ -1201,7 +1214,11 @@ pub fn xao_t15_lg_opaque_head_p(h: Val) -> bool {
                 sym("import"),
                 sym("defvar"),
                 sym("defmacro"),
-                sym("recv-match")
+                sym("recv-match"),
+                sym("if-some"),
+                sym("when-some"),
+                sym("if-match"),
+                sym("when-match")
             ]
         )).is_none())
     )

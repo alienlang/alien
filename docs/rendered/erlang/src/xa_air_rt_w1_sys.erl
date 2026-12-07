@@ -1298,7 +1298,7 @@ xa_air_rt_w1s_proc_routines_part_03() ->
                                     [store, i64, sp, 16, -1],
                                     ['call-void', "rt_w1s_proc_unlock"],
                                     ['if', ['>=', old_fd, 0], ['sys-void', close, old_fd]],
-                                    [ret, [true]]
+                                    [ret, ['$alien:sym:true']]
                                 ]
                             ]
                         ],
@@ -1336,7 +1336,7 @@ xa_air_rt_w1s_proc_routines_part_03() ->
                                     ],
                                     ['sys-void', close, dupfd],
                                     ['if', ['<', rc, 0], [progn, ['call-void', "rt_w1s_io_err"], [ret, [nil]]]],
-                                    [ret, [true]]
+                                    [ret, ['$alien:sym:true']]
                                 ]
                             ]
                         ]

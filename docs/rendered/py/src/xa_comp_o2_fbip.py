@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 98 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 106 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -10,6 +10,10 @@ def al_truthy(x): return x is not None and x is not False  # only nil is false (
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -1357,24 +1361,166 @@ def xa_o2_mlin_safe_read_push(hn, args, active, shad, funs, canread, rem):
         else:
             return None
 
-# Recognizes pass-through (`0`) or in-place updatable (`1`: `map-put`/`put`) self-TCO arguments for HAMT map FBIP.
-def xa_o2_mlin_self_arg_k(ak, active, shad, funs):
-    if al_truthy(xa_o2_is_var_p(ak, active)):
-        return cons(0, None)
-    elif ((pairp(ak) is None) or (symbolp(head(ak)) is None)):
-        return None
+# Explicit-stack walk of a self-call argument of an `-O2` linear candidate `active` over `(expr . shad)` items:
+# accepts the parameter itself, an update chain on it (`mode` `'m`: `put`/`map-put` target slot 0; `'r`: the `cons`
+# tail) and joins of those (`if`, catch-all `cond`/`case`, `let`/`let*`, `progn`, diverging arms). Returns
+# `(kind . checks)`, kind 1 when some arm updates and 0 when every arm passes the parameter through, `checks` every
+# other subexpression (tests, keys, values, binder right-hand sides, diverging arms) the caller's linearity scan
+# proves never mentions `active`; nil when the argument has any other shape.
+def xa_o2_join_arg_walk(stk, mode, active, funs, upd, checks):
+    if (stk is None):
+        return cons((1 if al_truthy(upd) else 0), checks)
     else:
-        op = str(head(ak))
-        args = tail(ak)
-        if ((not (xa_sb_has_p(op, shad) is None)) or (not (xa_sb_get(op, funs) is None))):
+        e = head(head(stk))
+        sh = tail(head(stk))
+        if symbolp(e):
+            if al_truthy(xa_o2_is_var_p(e, active)):
+                return xa_o2_join_arg_walk(tail(stk), mode, active, funs, upd, checks)
+            else:
+                return None
+        elif (not (pairp(e) and symbolp(head(e)) and (not (head(e) is None)) and al_truthy(xa_proper_list_p(e)))):
             return None
-        elif (not al_equal(xa_list_len(args), 3)):
-            return None
-        elif ((al_equal(op, "map-put") or al_equal(op, "put")) and
-            al_truthy(xa_o2_is_var_p(head(args), active))):
-            return cons(1, [nth(1, args), nth(2, args)])
+        else:
+            r = xa_o2_join_form_step(str(head(e)), tail(e), sh, mode, active, funs)
+            if (r is None):
+                return None
+            else:
+                return xa_o2_join_arg_walk(xa_append_fast(head(r), tail(stk)), mode, active, funs, (upd if al_truthy(upd) else nth(1, r)), xa_append_fast(nth(2, r), checks))
+
+# One xa-o2-join-arg-walk step for the form `(hn . args)`: `(arms upd-p checks)`, or nil for a shape it rejects (a
+# two-armed `if` or a `cond`/`case` without a catch-all falls through to nil, which is no linear value). `funs` is the
+# module function table, or `'none` when unknown, in which case a shadowable `error` never counts as diverging.
+def xa_o2_join_form_step(hn, args, sh, mode, active, funs):
+    argc = xa_list_len(args)
+    if al_equal(hn, "if"):
+        if al_equal(argc, 3):
+            return [[cons(nth(1, args), sh), cons(nth(2, args), sh)], None, [head(args)]]
         else:
             return None
+    elif al_equal(hn, "progn"):
+        if (argc > 0):
+            return [[cons(xa_o2_join_last(args), sh)], None, xa_o2_join_butlast(args, None)]
+        else:
+            return None
+    elif al_equal(hn, "cond"):
+        return xa_o2_join_cond(args, sh, funs, None, None)
+    elif al_equal(hn, "case"):
+        if (argc > 1):
+            return xa_o2_join_case(tail(args), sh, None, [head(args)])
+        else:
+            return None
+    elif (al_equal(hn, "let") or al_equal(hn, "let*")):
+        return xa_o2_join_let(args, sh, active)
+    elif (al_equal(hn, "return-val") or al_equal(hn, "__xa_b_error")):
+        return [None, None, args]
+    elif (al_truthy(xa_sb_has_p(hn, sh)) or
+        al_eq(funs, sym("none")) or
+        (not (xa_sb_get(hn, funs) is None))):
+        if (al_eq(mode, sym("r")) and
+            al_equal(hn, "cons") and
+            al_equal(argc, 2) and
+            (xa_sb_has_p(hn, sh) is None)):
+            return [[cons(nth(1, args), sh)], True, [head(args)]]
+        else:
+            return None
+    elif (al_equal(hn, "error") or al_equal(hn, "__xa_contract_fail")):
+        return [None, None, args]
+    elif (al_eq(mode, sym("m")) and
+        al_equal(argc, 3) and
+        (al_equal(hn, "put") or al_equal(hn, "map-put"))):
+        return [[cons(head(args), sh)], True, tail(args)]
+    elif (al_eq(mode, sym("r")) and al_equal(argc, 2) and al_equal(hn, "cons")):
+        return [[cons(nth(1, args), sh)], True, [head(args)]]
+    else:
+        return None
+
+# `cond` step: every clause needs a body and the last test must be a catch-all, else nil. Returns the last body forms
+# as arms and the tests plus the other body forms as checks.
+def xa_o2_join_cond(cls, sh, funs, arms, checks):
+    if (not (pairp(cls) and
+        pairp(head(cls)) and
+        al_truthy(xa_proper_list_p(head(cls))) and
+        pairp(tail(head(cls))))):
+        return None
+    elif pairp(tail(cls)):
+        return xa_o2_join_cond(tail(cls), sh, funs, cons(cons(xa_o2_join_last(tail(head(cls))), sh), arms), cons(head(head(cls)), xa_o2_join_butlast(tail(head(cls)), checks)))
+    elif al_truthy(xa_typ_cond_catch_all_p(head(head(cls)), sh, (None if al_eq(funs, sym("none")) else funs))):
+        return [
+            cons(cons(xa_o2_join_last(tail(head(cls))), sh), arms),
+            None,
+            xa_o2_join_butlast(tail(head(cls)), checks)
+        ]
+    else:
+        return None
+
+# `case` step: every clause needs a body and the last head must be a `t`/`else` default, else nil. Clause keys are
+# data, so only the key expression (already in `checks`) and the non-final body forms are checks.
+def xa_o2_join_case(cls, sh, arms, checks):
+    if (not (pairp(cls) and
+        pairp(head(cls)) and
+        al_truthy(xa_proper_list_p(head(cls))) and
+        pairp(tail(head(cls))))):
+        return None
+    elif pairp(tail(cls)):
+        return xa_o2_join_case(tail(cls), sh, cons(cons(xa_o2_join_last(tail(head(cls))), sh), arms), xa_o2_join_butlast(tail(head(cls)), checks))
+    elif al_truthy(xa_case_is_def_head_p(head(head(cls)))):
+        return [
+            cons(cons(xa_o2_join_last(tail(head(cls))), sh), arms),
+            None,
+            xa_o2_join_butlast(tail(head(cls)), checks)
+        ]
+    else:
+        return None
+
+# `let`/`let*` step: the body's last form is the arm (its binders shadow operator names), the right-hand sides and
+# the other body forms are checks; nil for a malformed binding or one that rebinds `active`.
+def xa_o2_join_let(args, sh, active):
+    if (pairp(args) and
+        pairp(tail(args)) and
+        al_truthy(xa_proper_list_p(head(args))) and
+        al_truthy(xa_o2_join_bnds_ok_p(head(args), active))):
+        nsh = xa_sym_set_add_list(xa_o2_let_bnd_names(head(args), None), sh)
+        return [
+            [cons(xa_o2_join_last(tail(args)), nsh)],
+            None,
+            xa_o2_collect_rhss(head(args), xa_o2_join_butlast(tail(args), None))
+        ]
+    else:
+        return None
+
+# True when every binding of a walked `let` is `(name rhs)` with a symbol name other than `active`.
+def xa_o2_join_bnds_ok_p(bnds, active):
+    if (bnds is None):
+        return True
+    elif (pairp(head(bnds)) and
+        symbolp(head(head(bnds))) and
+        (not (head(head(bnds)) is None)) and
+        pairp(tail(head(bnds))) and
+        (tail(tail(head(bnds))) is None) and
+        (not al_truthy(xa_o2_is_var_p(head(head(bnds)), active)))):
+        return xa_o2_join_bnds_ok_p(tail(bnds), active)
+    else:
+        return None
+
+# Last element of a non-empty proper list.
+def xa_o2_join_last(xs):
+    if pairp(tail(xs)):
+        return xa_o2_join_last(tail(xs))
+    else:
+        return head(xs)
+
+# Every element but the last of a non-empty proper list, prepended in reverse onto `acc`.
+def xa_o2_join_butlast(xs, acc):
+    if pairp(tail(xs)):
+        return xa_o2_join_butlast(tail(xs), cons(head(xs), acc))
+    else:
+        return acc
+
+# Recognizes a pass-through (`0`) or in-place updating (`1`: a `map-put`/`put` chain) self-TCO argument for HAMT map
+# FBIP, also through joins (xa-o2-join-arg-walk): `(kind . checks)`, `checks` being the expressions that may not
+# mention the map, or nil.
+def xa_o2_mlin_self_arg_k(ak, active, shad, funs):
+    return xa_o2_join_arg_walk([cons(ak, shad)], sym("m"), active, funs, None, None)
 
 # Explicit-stack FBIP HAMT map linearity checker proving a map parameter never aliases and has an in-place
 # `map-put` self-TCO.
@@ -1520,7 +1666,7 @@ def xa_o2_mlin_loop(stk, fname, arity, k, funs, has_reuse):
                                 kind = head(akres)
                                 nreuse = (True if al_equal(kind, 1) else has_reuse)
                                 s1 = xa_o2_mlin_push_other_args(args, 0, k, active, shad, rem)
-                                s2 = (s1 if al_equal(kind, 0) else xa_o2_mlin_push_nontail(tail(akres), active, shad, None, s1))
+                                s2 = xa_o2_mlin_push_nontail(tail(akres), active, shad, None, s1)
                                 return xa_o2_mlin_loop(s2, fname, arity, k, funs, nreuse)
                     else:
                         return xa_o2_mlin_loop(xa_o2_mlin_push_nontail(args, active, shad, canread, rem), fname, arity, k, funs, has_reuse)
@@ -1783,26 +1929,6 @@ def xa_o2_rlin_letstar_step(bnds, lbody, tail_2, active, shad, rem):
             nshad = xa_avl_put(v0, True, shad)
             return xa_o2_rlin_letstar_step(tail(bnds), lbody, tail_2, nact, nshad, cons([nth(1, b0), None, active, shad], rem))
 
-# Recognizes `(cons elem active)` accumulator extension in a self-TCO call.
-def xa_o2_rlin_cons_of_p(expr, active, shad):
-    return (
-        (
-            (
-                (
-                    (xa_o2_is_var_p(nth(2, expr), active) if al_equal(xa_list_len(tail(expr)), 2) else None)
-                    if (xa_sb_has_p("cons", shad) is None)
-                    else None
-                )
-                if al_equal(str(head(expr)), "cons")
-                else None
-            )
-            if symbolp(head(expr))
-            else None
-        )
-        if pairp(expr)
-        else None
-    )
-
 # Recognizes `(reverse active)` in tail position for in-place destructive list reversal.
 def xa_o2_rlin_rev_of_p(expr, active, shad):
     return (
@@ -1991,21 +2117,11 @@ def xa_o2_rlin_loop(stk, fname, arity, k, has_rev):
                     if ((tail_2 is None) or (not al_equal(xa_list_len(args), arity))):
                         return None
                     else:
-                        ak = nth(k, args)
-                        others = xa_o2_rlin_other_args(args, 0, k, None)
-                        if al_truthy(xa_o2_is_var_p(ak, active)):
-                            if al_truthy(xa_exprs_use_var_p(others, active)):
-                                return None
-                            else:
-                                return xa_o2_rlin_loop(xa_o2_rlin_push_nontail(others, active, shad, rem), fname, arity, k, has_rev)
-                        elif al_truthy(xa_o2_rlin_cons_of_p(ak, active, shad)):
-                            e = nth(1, ak)
-                            if (al_truthy(xa_exprs_use_var_p([e], active)) or al_truthy(xa_exprs_use_var_p(others, active))):
-                                return None
-                            else:
-                                return xa_o2_rlin_loop(xa_o2_rlin_push_nontail(cons(e, others), active, shad, rem), fname, arity, k, has_rev)
-                        else:
+                        chk = xa_o2_rlin_self_checks(nth(k, args), xa_o2_rlin_other_args(args, 0, k, None), active, shad)
+                        if al_eq(chk, sym("bad")):
                             return None
+                        else:
+                            return xa_o2_rlin_loop(xa_o2_rlin_push_nontail(chk, active, shad, rem), fname, arity, k, has_rev)
                 else:
                     return xa_o2_rlin_loop(xa_o2_rlin_push_nontail(args, active, shad, rem), fname, arity, k, has_rev)
 
@@ -2110,9 +2226,23 @@ def xa_o2_rlin_scan_letstar(bnds, shad, lshad, stk):
             vn = str(xa_mac_bnd_var(b))
             return xa_o2_rlin_scan_letstar(tail(bnds), xa_avl_put(vn, True, shad), xa_avl_put(vn, True, lshad), s1)
 
-# Tests whether a self-call passes accumulator `pn` directly or via `(cons _ pn)`.
+# Tests whether a self-call passes accumulator `pn` directly, via `(cons _ pn)` or through a join of those
+# (xa-o2-join-arg-walk).
 def xa_o2_rlin_self_pass_p(arg, pn, shad):
-    return al_or(xa_o2_is_var_p(arg, pn), lambda: xa_o2_rlin_cons_of_p(arg, pn, shad))
+    return al_bool((not (xa_o2_join_arg_walk([cons(arg, shad)], sym("r"), pn, sym("none"), None, None) is None)))
+
+# Expressions of an `rlin` self-call that may not mention the accumulator `active` (the other arguments and the
+# accumulator argument's join checks), or `'bad` when the accumulator argument has another shape or one mentions it.
+def xa_o2_rlin_self_checks(ak, others, active, shad):
+    jr = xa_o2_join_arg_walk([cons(ak, shad)], sym("r"), active, sym("none"), None, None)
+    if (jr is None):
+        return sym("bad")
+    else:
+        chk = xa_append_fast(tail(jr), others)
+        if al_truthy(xa_exprs_use_var_p(chk, active)):
+            return sym("bad")
+        else:
+            return chk
 
 # Intersects self-call arguments against `rlin` flags, accepting fresh spines or unshadowed `pn`/`(cons _
 # pn)` pass-through.

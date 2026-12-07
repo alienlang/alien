@@ -29,6 +29,7 @@
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
@@ -330,9 +331,11 @@ static void load_aos(AosImage *img, const char *elf, const char *offsets) {
     Elf64_Ehdr eh;
     Elf64_Phdr ph;
     if (pread(fd, &eh, sizeof eh, 0) != (ssize_t)sizeof eh || memcmp(eh.e_ident, ELFMAG, SELFMAG) ||
-        eh.e_machine != EM_X86_64 || eh.e_phoff != sizeof eh ||
+        eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_machine != EM_X86_64 || eh.e_phnum == 0 ||
+        eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phoff != sizeof eh ||
         pread(fd, &ph, sizeof ph, (off_t)eh.e_phoff) != (ssize_t)sizeof ph || ph.p_type != PT_LOAD ||
-        ph.p_offset != 0 || ph.p_filesz > (uint64_t)st.st_size || ph.p_filesz > G_AOSB - G_AOS) {
+        ph.p_offset != 0 || ph.p_filesz == 0 || ph.p_filesz > (uint64_t)st.st_size ||
+        ph.p_filesz > G_AOSB - G_AOS) {
         fprintf(stderr, "kvm_os_bench: bad Alien-S image %s\n", elf);
         exit(1);
     }
@@ -367,10 +370,36 @@ typedef struct {
     int kvm, vm, vcpu;
     uint8_t *mem;
     struct kvm_run *run;
+    size_t run_size;
     uint64_t tsc_khz;
 } Guest;
 
 static const char *kvm_skip_reason;
+
+static void guest_close(Guest *g) {
+    if (g->run && g->run != MAP_FAILED) munmap(g->run, g->run_size);
+    if (g->vcpu >= 0) close(g->vcpu);
+    if (g->vm >= 0) close(g->vm);
+    if (g->mem && g->mem != MAP_FAILED) munmap(g->mem, G_MEM_SIZE);
+    if (g->kvm >= 0) close(g->kvm);
+    g->kvm = g->vm = g->vcpu = -1;
+    g->mem = NULL;
+    g->run = NULL;
+    g->run_size = 0;
+}
+
+static struct kvm_cpuid2 *get_supported_cpuid(int kvm_fd) {
+    for (uint32_t n = 128; n <= 4096; n *= 2) {
+        struct kvm_cpuid2 *cpuid = calloc(1, sizeof *cpuid + n * sizeof(struct kvm_cpuid_entry2));
+        if (!cpuid) die("calloc");
+        cpuid->nent = n;
+        if (ioctl(kvm_fd, KVM_GET_SUPPORTED_CPUID, cpuid) == 0) return cpuid;
+        if (errno != E2BIG) die("KVM_GET_SUPPORTED_CPUID");
+        free(cpuid);
+    }
+    fprintf(stderr, "kvm_os_bench: KVM_GET_SUPPORTED_CPUID exceeds 4096 entries\n");
+    exit(1);
+}
 
 static void guest_tables(uint8_t *m) {
     uint64_t *pml4 = (uint64_t *)(m + G_PML4), *pdpt = (uint64_t *)(m + G_PDPT), *pd = (uint64_t *)(m + G_PD);
@@ -437,19 +466,32 @@ static int set_msr(Guest *g, uint32_t idx, uint64_t val) {
 
 static int guest_open(Guest *g) {
     memset(g, 0, sizeof *g);
+    g->kvm = g->vm = g->vcpu = -1;
     if (KVM_SANITIZED) return kvm_skip_reason = "sanitizer build (Ring-0 code cannot call the sanitizer runtime)", -1;
     if (((uintptr_t)kvm_kstart) < G_IMG_LO || ((uintptr_t)kvm_kstart) >= G_IMG_HI)
         return kvm_skip_reason = "executable not linked -no-pie at 0x400000", -1;
     g->kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
     if (g->kvm < 0) return kvm_skip_reason = "/dev/kvm not available", -1;
-    if (ioctl(g->kvm, KVM_GET_API_VERSION, 0) != 12) return kvm_skip_reason = "KVM API version != 12", -1;
+    if (ioctl(g->kvm, KVM_GET_API_VERSION, 0) != 12) {
+        kvm_skip_reason = "KVM API version != 12";
+        guest_close(g);
+        return -1;
+    }
     g->vm = ioctl(g->kvm, KVM_CREATE_VM, 0);
-    if (g->vm < 0) return kvm_skip_reason = "KVM_CREATE_VM failed", -1;
+    if (g->vm < 0) {
+        kvm_skip_reason = "KVM_CREATE_VM failed";
+        guest_close(g);
+        return -1;
+    }
     g->mem = mmap(NULL, G_MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
     if (g->mem == MAP_FAILED) die("mmap guest memory");
     struct kvm_userspace_memory_region region = {0, 0, 0, G_MEM_SIZE, (uint64_t)(uintptr_t)g->mem};
     if (ioctl(g->vm, KVM_SET_USER_MEMORY_REGION, &region)) die("KVM_SET_USER_MEMORY_REGION");
-    if (guest_image(g->mem)) return kvm_skip_reason = "executable segments outside the guest image window", -1;
+    if (guest_image(g->mem)) {
+        kvm_skip_reason = "executable segments outside the guest image window";
+        guest_close(g);
+        return -1;
+    }
     size_t ulen = (size_t)(__stop_guest_user - __start_guest_user);
     memcpy(g->mem + G_USER, __start_guest_user, ulen);
     memcpy(g->mem + G_AOS, aos.bytes, aos.size);
@@ -458,14 +500,12 @@ static int guest_open(Guest *g) {
     g->vcpu = ioctl(g->vm, KVM_CREATE_VCPU, 0);
     if (g->vcpu < 0) die("KVM_CREATE_VCPU");
     int msz = ioctl(g->kvm, KVM_GET_VCPU_MMAP_SIZE, 0);
-    if (msz <= 0) die("KVM_GET_VCPU_MMAP_SIZE");
-    g->run = mmap(NULL, (size_t)msz, PROT_READ | PROT_WRITE, MAP_SHARED, g->vcpu, 0);
+    if (msz <= 0 || (size_t)msz < sizeof(*g->run)) die("KVM_GET_VCPU_MMAP_SIZE");
+    g->run_size = (size_t)msz;
+    g->run = mmap(NULL, g->run_size, PROT_READ | PROT_WRITE, MAP_SHARED, g->vcpu, 0);
     if (g->run == MAP_FAILED) die("mmap kvm_run");
-    struct kvm_cpuid2 *cpuid = calloc(1, sizeof *cpuid + 256 * sizeof(struct kvm_cpuid_entry2));
-    if (!cpuid) die("calloc");
-    cpuid->nent = 256;
-    if (ioctl(g->kvm, KVM_GET_SUPPORTED_CPUID, cpuid) || ioctl(g->vcpu, KVM_SET_CPUID2, cpuid))
-        die("KVM CPUID");
+    struct kvm_cpuid2 *cpuid = get_supported_cpuid(g->kvm);
+    if (ioctl(g->vcpu, KVM_SET_CPUID2, cpuid)) die("KVM_SET_CPUID2");
     uint64_t xcr0 = 3; /* x87 | SSE, plus every XSAVE state the host CPU offers (the compiler may emit AVX) */
     for (uint32_t i = 0; i < cpuid->nent; ++i)
         if (cpuid->entries[i].function == 0xd && cpuid->entries[i].index == 0)
@@ -617,6 +657,13 @@ static uint64_t fuzz_arm(int arm, int64_t steps) {
     return fold_state(h, host_state);
 }
 
+static pid_t wait_child(pid_t pid, int *status) {
+    pid_t got;
+    do got = waitpid(pid, status, 0);
+    while (got < 0 && errno == EINTR);
+    return got;
+}
+
 /* Direct-call trap probe in a child: Alien-S traps exit(99) via rt_prim_oob, C traps raise SIGILL. */
 static int direct_probe(int arm, int kind, int probe) {
     fflush(stdout);
@@ -630,7 +677,7 @@ static int direct_probe(int arm, int kind, int probe) {
         _exit(0);
     }
     int status;
-    if (waitpid(pid, &status, 0) != pid) die("waitpid");
+    if (wait_child(pid, &status) != pid) die("waitpid");
     if (WIFEXITED(status) && WEXITSTATUS(status) == 99) return XK_ALIEN_TRAP;
     if (WIFSIGNALED(status) && WTERMSIG(status) == SIGILL) return XK_UD;
     return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? XK_OK : XK_OTHER;
@@ -669,6 +716,7 @@ static const int linux_syscalls[L_COUNT] = {1, 1, 1, 2, 4, 4, 2, 1, 1};
 static void xfer(int fd, char *buf, long sz, int wr) {
     for (long done = 0; done < sz;) {
         long r = sc3(wr ? SYS_write : SYS_read, fd, (long)(buf + done), sz - done);
+        if (r == -EINTR) continue;
         if (r <= 0) abort();
         done += r;
     }
@@ -678,15 +726,21 @@ static uint64_t pingpong(int64_t n, long sz) {
     int a[2], b[2];
     if (pipe2(a, O_CLOEXEC) || pipe2(b, O_CLOEXEC)) die("pipe2");
     char buf[64] = {1};
+    pid_t parent = getpid();
+    fflush(stdout);
     pid_t pid = fork();
     if (pid < 0) die("fork");
     if (pid == 0) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != parent) _exit(1);
+        close(a[1]), close(b[0]);
         for (int64_t i = 0; i < n; ++i) {
             xfer(a[0], buf, sz, 0);
             xfer(b[1], buf, sz, 1);
         }
+        close(a[0]), close(b[1]);
         _exit(0);
     }
+    close(a[0]), close(b[1]);
     uint64_t sum = 0;
     for (int64_t i = 0; i < n; ++i) {
         buf[0] = (char)i;
@@ -694,9 +748,9 @@ static uint64_t pingpong(int64_t n, long sz) {
         xfer(b[0], buf, sz, 0);
         sum += (uint8_t)buf[0];
     }
+    close(a[1]), close(b[0]);
     int status;
-    if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) abort();
-    close(a[0]), close(a[1]), close(b[0]), close(b[1]);
+    if (wait_child(pid, &status) != pid || !WIFEXITED(status) || WEXITSTATUS(status)) abort();
     return sum;
 }
 
@@ -719,7 +773,8 @@ static uint64_t linux_body(int which, int64_t n) {
         if (fd < 0) die("eventfd");
         uint64_t one = 1, v = 0;
         for (int64_t i = 0; i < n; ++i) {
-            if (sc3(SYS_write, fd, (long)&one, 8) != 8 || sc3(SYS_read, fd, (long)&v, 8) != 8) abort();
+            xfer(fd, (char *)&one, 8, 1);
+            xfer(fd, (char *)&v, 8, 0);
             sum += v;
         }
         close(fd);
@@ -731,7 +786,8 @@ static uint64_t linux_body(int which, int64_t n) {
         for (int64_t i = 0; i < n; ++i) {
             long p = sc6(SYS_mmap, 0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
             if (p < 0 && p > -4096) abort();
-            sum += (uint64_t)sc3(SYS_munmap, p, 4096, 0) + 1;
+            if (sc3(SYS_munmap, p, 4096, 0) != 0) abort();
+            sum += 1;
         }
         return sum;
     case L_FCNTL:
@@ -864,7 +920,7 @@ int main(int argc, char **argv) {
     /* Alien's x86-64 runtime convention reserves GS for thread state; give direct calls a scratch block. */
     static _Alignas(64) unsigned char gs_area[512];
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, gs_area)) die("arch_prctl");
-    Guest g;
+    Guest g = {-1, -1, -1, NULL, NULL, 0, 0};
     int kvm_ok = !no_kvm && guest_open(&g) == 0;
     if (no_kvm) kvm_skip_reason = "--no-kvm";
     uint64_t khz = kvm_ok && g.tsc_khz ? g.tsc_khz : calibrate_tsc_khz();
@@ -911,5 +967,8 @@ int main(int argc, char **argv) {
                  linux_run(l, ln));
         }
     }
+    if (kvm_ok) guest_close(&g);
+    munmap(aos.bytes, aos.size);
+    if (aosb.bytes) munmap(aosb.bytes, aosb.size);
     return 0;
 }

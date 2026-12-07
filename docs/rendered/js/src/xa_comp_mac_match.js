@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 160 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2412,10 +2412,24 @@ function xaMacSubstSymCont(val, target, rep, kstk) {
 }
 
 /**
- * Main `match` macro expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
+ * Main `match` macro expander: typed matches and arms with record or type patterns go to `xa-mpat-expand-match`;
+ * every other match expands exactly as before through `xa-mac-expand-match-base`.
+ */
+function xaMacExpandMatch(scrut, clauses, stbl, gid) {
+  const scls = xaMacSplitAllClauses(clauses, null);
+  const kind = xaMpatMatchKind(scls, stbl);
+  if ((kind === null)) {
+    return xaMacExpandMatchBase(scrut, xaMpatDesynClauses(clauses, null), stbl, gid);
+  } else {
+    return xaMpatExpandMatch(scrut, scls, stbl, gid, kind);
+  }
+}
+
+/**
+ * Untyped `match` expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
  * or `if` chain.
  */
-function xaMacExpandMatch(scrut, clauses, stbl0, gid0) {
+function xaMacExpandMatchBase(scrut, clauses, stbl0, gid0) {
   const scls0 = xaMacSplitAllClauses(clauses, null);
   const adt = xaMacAdtDetect(clauses, stbl0);
   const allowAdt = ((!(adt === null)) ? true : xaMacHasAnyAdtP(clauses, stbl0));
@@ -2523,6 +2537,7 @@ function xaMacRwBndTypeIn(b, stbl) {
           })()
       );
       const _chk = xaNormTypeValIn(rawt, stbl, null, fntp, true);
+      const _bchk = xaBorChkNotHere(rawt);
       const utyp = (al_truthy(xaTypeIsUniqueP(rawt)) ? xaTypeUniqueBase(rawt) : null);
       return cons(utyp, rawt);
     }
@@ -3268,7 +3283,11 @@ function xaMacThreadBadHeadP(hn) {
     "quasiquote",
     "unquote",
     "unquote-splicing",
-    "defmacro"
+    "defmacro",
+    "if-some",
+    "when-some",
+    "if-match",
+    "when-match"
   );
 }
 

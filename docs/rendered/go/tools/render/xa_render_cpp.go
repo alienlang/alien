@@ -2399,7 +2399,9 @@ func xarCppRenderCond(expr any, env any, stbl any) any {
 	local := (!(alGet(xarEnvRmap(env), hn) == nil))
 	args := func() any { if pairp(expr) { return alTail(expr) }; return nil }()
 	n := xarProperListLen(args)
-	if (expr == nil) {
+	if alTruthy(xarT18PredicateP(expr)) {
+		return xarT18Expr(expr, env, stbl, "cpp")
+	} else if (expr == nil) {
 		return "false"
 	} else if ((!alTruthy(local)) && alEqual(hn, "not") && (n == 1)) {
 		return alCat("(!", xarCppWrapRecv(xarCppRenderCond(alHead(args), env, stbl)), ")")
@@ -3934,7 +3936,9 @@ func xarCppRenderBuiltinExpr(expr any, env any, stbl any) any {
 
 // Render any Alien expression in value position to a C++20 expression string.
 func xarCppRenderExpr(expr any, env any, stbl any) any {
-	if (expr == nil) {
+	if alTruthy(xarT18MarkerP(expr)) {
+		return xarT18Expr(expr, env, stbl, "cpp")
+	} else if (expr == nil) {
 		return "nullptr"
 	} else if (alEq(expr, true) && (alGet(xarEnvRmap(env), "t") == nil)) {
 		return "true"

@@ -395,6 +395,9 @@ func xaMacRwEval(expr any, kstk any, stbl any, gid any) any {
 				return xaMacRwEval(alHead(args), alCons([]any{5, hd, alTail(args)}, kstk), stbl, gid)
 			} else if alEqual(hn, "match") {
 				return xaMacRwEval(alHead(args), alCons([]any{6, alTail(args)}, kstk), stbl, gid)
+			} else if alTruthy(xaStrIn(hn, "if-some", "when-some", "if-match", "when-match")) {
+				bf := xaMpatBindingForm(hn, args, gid)
+				return xaMacRwEval(alHead(bf), kstk, stbl, alTail(bf))
 			} else if alEqual(hn, "recv-match") {
 				parsed := xaMacParseRecvRaw(args, nil, nil, nil)
 				return xaMacRwClauses(xaMacRecvToClauses(parsed), alCons([]any{9}, kstk), stbl, gid)
@@ -1303,6 +1306,8 @@ func xaRestListTypeP(rawt any) any {
 func xaChkRestType(rawt any) any {
 	if alTruthy(xaTypeIsUniqueP(rawt)) {
 		panic("Type error: &rest parameter cannot be unique")
+	} else if alTruthy(xaBorTypeP(rawt)) {
+		panic(xaBorPosMsg())
 	} else if alTruthy(xaRestListTypeP(rawt)) {
 		return true
 	} else {
@@ -1625,6 +1630,7 @@ func xaChkShapeLamBindParams(ps any) any {
 			if alTruthy(xaTypeIsUniqueP(nth(1, p))) {
 				panic("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
 			} else {
+				_b := xaBorChkLambdaParam(nth(1, p))
 				return xaChkShapeLamBindParams(alTail(ps))
 			}
 		} else {
@@ -3215,6 +3221,7 @@ func xaPureIdChkLoop(ps any) any {
 			if alTruthy(xaTypeIsUniqueP(nth(1, p))) {
 				panic("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
 			} else {
+				_b := xaBorChkLambdaParam(nth(1, p))
 				return xaPureIdChkLoop(alTail(ps))
 			}
 		} else {
@@ -3238,6 +3245,9 @@ func xaChkBinderUniqLoop(ps any) any {
 		pairp(alTail(alHead(ps))) &&
 		alTruthy(xaTypeIsUniqueP(nth(1, alHead(ps))))) {
 		panic("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)")
+	} else if (pairp(alHead(ps)) && pairp(alTail(alHead(ps)))) {
+		_b := xaBorChkLambdaParam(nth(1, alHead(ps)))
+		return xaChkBinderUniqLoop(alTail(ps))
 	} else {
 		return xaChkBinderUniqLoop(alTail(ps))
 	}
@@ -3264,6 +3274,8 @@ func xaChkLamHdrTypes(lh any) any {
 	_nv := xaChkBinderNotValuesLoop(ps)
 	if (alTruthy(nth(2, lh)) && alTruthy(xaLamRetHasUniqP(nth(3, lh)))) {
 		panic("Type error: uniqueness annotation ! is not supported in lambda/bind")
+	} else if alTruthy(nth(2, lh)) {
+		return xaBorChkNotHere(nth(3, lh))
 	} else {
 		return true
 	}

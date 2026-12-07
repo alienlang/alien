@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 64 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 65 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -177,7 +179,7 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
         ub = ["uv", (gid + 1)]
         fexp = ["fn", [ua], ub]
         cexp = ["g", ctor, [ua]]
-        dyn1 = cons(head(dyn), (gid + 2))
+        dyn1 = xa_gtyp_ho_het_chk(hn, nth(1, arg_vals), state, cons(head(dyn), (gid + 2)))
         dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, [fexp, cexp], state, dyn1)
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, [fexp, cexp], state, dyn2)
         dyn3 = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, [fexp, cexp], env, state, dyn2)
@@ -195,7 +197,7 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
         uret = ["uv", (gid + 3)]
         fexp = ["fn", [ua], ub]
         cexp = ["fn", [uacc, ub], uret]
-        dyn0 = cons(head(dyn), (gid + 4))
+        dyn0 = xa_gtyp_ho_het_chk(hn, nth(3, arg_vals), state, cons(head(dyn), (gid + 4)))
         txs = xa_gtyp_vn_unindex(xa_gtyp_deref(nth(3, arg_vals), head(dyn0)))
         dyn1 = (xa_gtyp_chk_arg_pairs(hn, ["i64"], [ua], state, dyn0) if (al_equal(txs, "i64-vec") or al_equal(txs, "i32-vec") or al_equal(txs, "u8-vec")) else (xa_gtyp_chk_arg_pairs(hn, ["f64"], [ua], state, dyn0) if (al_equal(txs, "f64-vec") or al_equal(txs, "f32-vec")) else (cons(xa_gtyp_absorb_unk_deep(ua, head(dyn0)), tail(dyn0)) if ((txs is None) or (pairp(txs) and al_equal(head(txs), "uv"))) else dyn0)))
         xexp = (["g", "vec", [ua]] if (al_equal(txs, "vec") or
@@ -267,6 +269,15 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
                     return cons(["u", tinit, tret], dyn4)
     else:
         return None
+
+# Refuses an element-less heterogeneous collection `tc` owing an effect obligation (slot 3) as the collection of a
+# higher-order builtin, whose callback would receive its elements as `any` (`xa-gtyp-vecref-neg-chk`); returns `dyn`.
+def xa_gtyp_ho_het_chk(hn, tc, state, dyn):
+    d = xa_gtyp_deref(tc, head(dyn))
+    if (pairp(d) and al_equal(head(d), "h") and (xa_gtyp_het_elems(d) is None)):
+        return tail(xa_gtyp_vecref_neg_chk(hn, d, None, state, cons(None, dyn)))
+    else:
+        return dyn
 
 # Evaluates a call site in the generic typechecker and forwards its result to the same charged continuation.
 def xa_gtyp_apply_call(hn, args_orig, arg_vals, env, kstk, state, dyn):
@@ -1585,9 +1596,10 @@ def xa_gtyp_eval_discard_args(args, env, kstk, state, dyn):
         )
 
 # `(accessor type)` spec of an ADT `match` field-read marker `(__xa_uniq nil (vec-ref v i) nil (quote spec))`
-# emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form.
+# emitted by `xa-mac-adt-fld-proj`, or nil for any other `__xa_uniq` form (Wave-T18 `__xa_` specs included).
 def xa_gtyp_mfld_spec(args):
     if (pairp(args) and
+        (xa_mty_marker_spec(args) is None) and
         (head(args) is None) and
         pairp(tail(args)) and
         pairp(tail(tail(args))) and
@@ -1635,7 +1647,9 @@ def xa_gtyp_eval_mfld(rhs, spec, env, kstk, state, dyn):
 # Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),
 # preserving parameter static types across contract snapshot wrappers.
 def xa_gtyp_eval_uniq(args, env, kstk, state, dyn):
-    if al_truthy(xa_gtyp_mfld_spec(args)):
+    if al_truthy(xa_mty_marker_spec(args)):
+        return xa_mty_eval(xa_mty_marker_spec(args), args, env, kstk, state, dyn)
+    elif al_truthy(xa_gtyp_mfld_spec(args)):
         return xa_gtyp_eval_mfld(nth(1, args), xa_gtyp_mfld_spec(args), env, kstk, state, dyn)
     elif (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):
         return xa_gtyp_eval(nth(1, nth(2, args)), env, kstk, state, dyn)

@@ -4707,11 +4707,11 @@ xa_air_opt_l_dp_eval_srng_cmp(Op, A, B, Srng) ->
                 true -> case ((not (Ahi =:= nil orelse Ahi =:= [])) andalso
                     (not (Blo =:= nil orelse Blo =:= [])) andalso
                     (Ahi < Blo)) of
-                    true -> true;
+                    true -> '$alien:sym:true';
                     false -> case ((not (Alo =:= nil orelse Alo =:= [])) andalso
                         (not (Bhi =:= nil orelse Bhi =:= [])) andalso
                         (Alo >= Bhi)) of
-                        true -> false;
+                        true -> '$alien:sym:false';
                         false -> nil
                     end
                 end;
@@ -4719,11 +4719,11 @@ xa_air_opt_l_dp_eval_srng_cmp(Op, A, B, Srng) ->
                     true -> case ((not (Ahi =:= nil orelse Ahi =:= [])) andalso
                         (not (Blo =:= nil orelse Blo =:= [])) andalso
                         (Ahi =< Blo)) of
-                        true -> true;
+                        true -> '$alien:sym:true';
                         false -> case ((not (Alo =:= nil orelse Alo =:= [])) andalso
                             (not (Bhi =:= nil orelse Bhi =:= [])) andalso
                             (Alo > Bhi)) of
-                            true -> false;
+                            true -> '$alien:sym:false';
                             false -> nil
                         end
                     end;
@@ -4731,11 +4731,11 @@ xa_air_opt_l_dp_eval_srng_cmp(Op, A, B, Srng) ->
                         true -> case ((not (Alo =:= nil orelse Alo =:= [])) andalso
                             (not (Bhi =:= nil orelse Bhi =:= [])) andalso
                             (Alo > Bhi)) of
-                            true -> true;
+                            true -> '$alien:sym:true';
                             false -> case ((not (Ahi =:= nil orelse Ahi =:= [])) andalso
                                 (not (Blo =:= nil orelse Blo =:= [])) andalso
                                 (Ahi =< Blo)) of
-                                true -> false;
+                                true -> '$alien:sym:false';
                                 false -> nil
                             end
                         end;
@@ -4743,11 +4743,11 @@ xa_air_opt_l_dp_eval_srng_cmp(Op, A, B, Srng) ->
                             true -> case ((not (Alo =:= nil orelse Alo =:= [])) andalso
                                 (not (Bhi =:= nil orelse Bhi =:= [])) andalso
                                 (Alo >= Bhi)) of
-                                true -> true;
+                                true -> '$alien:sym:true';
                                 false -> case ((not (Ahi =:= nil orelse Ahi =:= [])) andalso
                                     (not (Blo =:= nil orelse Blo =:= [])) andalso
                                     (Ahi < Blo)) of
-                                    true -> false;
+                                    true -> '$alien:sym:false';
                                     false -> nil
                                 end
                             end;
@@ -4761,8 +4761,8 @@ xa_air_opt_l_dp_eval_srng_cmp(Op, A, B, Srng) ->
                                     (Blo == Bhi) andalso
                                     (Alo == Blo)) of
                                     true -> case al_truthy(Eqp) of
-                                        true -> true;
-                                        false -> false
+                                        true -> '$alien:sym:true';
+                                        false -> '$alien:sym:false'
                                     end;
                                     false -> case (((not (Ahi =:= nil orelse Ahi =:= [])) andalso
                                             (not (Blo =:= nil orelse Blo =:= [])) andalso
@@ -4771,8 +4771,8 @@ xa_air_opt_l_dp_eval_srng_cmp(Op, A, B, Srng) ->
                                             (not (Alo =:= nil orelse Alo =:= [])) andalso
                                             (Bhi < Alo))) of
                                         true -> case al_truthy(Eqp) of
-                                            true -> false;
-                                            false -> true
+                                            true -> '$alien:sym:false';
+                                            false -> '$alien:sym:true'
                                         end;
                                         false -> nil
                                     end
@@ -5293,7 +5293,7 @@ xa_air_opt_l_dp_insts(Insts, I, N, St, Gsubst, Valtbl, NoTcP, Acc, Chg) ->
                                     al_truthy(xa_air_opt_l_dp_i64_op_p(al_car(Args), Valtbl)) andalso
                                     al_truthy(xa_air_opt_l_dp_i64_op_p(al_nth(1, Args), Valtbl)) andalso
                                     (not al_null(xa_air_opt_l_dp_eval_srng_cmp(Op, al_car(Args), al_nth(1, Args), Srng)))) of
-                                    true -> Truth_1 = (xa_air_opt_l_dp_eval_srng_cmp(Op, al_car(Args), al_nth(1, Args), Srng) =:= true),
+                                    true -> Truth_1 = (xa_air_opt_l_dp_eval_srng_cmp(Op, al_car(Args), al_nth(1, Args), Srng) =:= '$alien:sym:true'),
                                     Nins_1 = xa_air_opt_l_b1_fold_inst(Dsts, xa_air_inst_src(Ins), Attrs, Truth_1),
                                     xa_air_opt_l_dp_insts(
                                         Insts,

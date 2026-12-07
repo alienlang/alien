@@ -1922,7 +1922,11 @@ xa_air_rt_w1n_big_part_9() ->
             '->',
             [val],
             [attrs, noguard],
-            ['let', [[c, i64, [call, "rt_cmp", a, b]]], [ret, ['if', ['==', c, -1], [true], [nil]]]]
+            [
+                'let',
+                [[c, i64, [call, "rt_cmp", a, b]]],
+                [ret, ['if', ['==', c, -1], ['$alien:sym:true'], [nil]]]
+            ]
         ],
         [
             routine,
@@ -1934,7 +1938,11 @@ xa_air_rt_w1n_big_part_9() ->
             [
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                ['if', ['==', ['and', ['or', wa, wb], 7], 0], [ret, ['if', ['<', wa, wb], [true], [nil]]]],
+                [
+                    'if',
+                    ['==', ['and', ['or', wa, wb], 7], 0],
+                    [ret, ['if', ['<', wa, wb], ['$alien:sym:true'], [nil]]]
+                ],
                 [tailcall, "rt_w1n_lt_slow", a, b]
             ]
         ],
@@ -1945,7 +1953,7 @@ xa_air_rt_w1n_big_part_9() ->
             '->',
             [val],
             [attrs, noguard],
-            ['let', [[c, i64, [call, "rt_cmp", a, b]]], [ret, ['if', ['==', c, 1], [true], [nil]]]]
+            ['let', [[c, i64, [call, "rt_cmp", a, b]]], [ret, ['if', ['==', c, 1], ['$alien:sym:true'], [nil]]]]
         ],
         [
             routine,
@@ -1957,7 +1965,11 @@ xa_air_rt_w1n_big_part_9() ->
             [
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                ['if', ['==', ['and', ['or', wa, wb], 7], 0], [ret, ['if', ['>', wa, wb], [true], [nil]]]],
+                [
+                    'if',
+                    ['==', ['and', ['or', wa, wb], 7], 0],
+                    [ret, ['if', ['>', wa, wb], ['$alien:sym:true'], [nil]]]
+                ],
                 [tailcall, "rt_w1n_gt_slow", a, b]
             ]
         ],
@@ -1971,7 +1983,7 @@ xa_air_rt_w1n_big_part_9() ->
             [
                 'let',
                 [[c, i64, [call, "rt_cmp_i", a, b]]],
-                [ret, ['if', ['or', ['==', c, -1], ['==', c, 0]], [true], [nil]]]
+                [ret, ['if', ['or', ['==', c, -1], ['==', c, 0]], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -1984,7 +1996,11 @@ xa_air_rt_w1n_big_part_9() ->
             [
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                ['if', ['==', ['and', ['or', wa, wb], 7], 0], [ret, ['if', ['<=', wa, wb], [true], [nil]]]],
+                [
+                    'if',
+                    ['==', ['and', ['or', wa, wb], 7], 0],
+                    [ret, ['if', ['<=', wa, wb], ['$alien:sym:true'], [nil]]]
+                ],
                 [tailcall, "rt_w1n_le_slow", a, b]
             ]
         ],
@@ -1998,7 +2014,7 @@ xa_air_rt_w1n_big_part_9() ->
             [
                 'let',
                 [[c, i64, [call, "rt_cmp_i", a, b]]],
-                [ret, ['if', ['or', ['==', c, 1], ['==', c, 0]], [true], [nil]]]
+                [ret, ['if', ['or', ['==', c, 1], ['==', c, 0]], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -2011,7 +2027,11 @@ xa_air_rt_w1n_big_part_9() ->
             [
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                ['if', ['==', ['and', ['or', wa, wb], 7], 0], [ret, ['if', ['>=', wa, wb], [true], [nil]]]],
+                [
+                    'if',
+                    ['==', ['and', ['or', wa, wb], 7], 0],
+                    [ret, ['if', ['>=', wa, wb], ['$alien:sym:true'], [nil]]]
+                ],
                 [tailcall, "rt_w1n_ge_slow", a, b]
             ]
         ],
@@ -2022,7 +2042,7 @@ xa_air_rt_w1n_big_part_9() ->
             '->',
             [val],
             [attrs, noguard],
-            ['let', [[c, i64, [call, "rt_cmp", a, b]]], [ret, ['if', ['==', c, 0], [true], [nil]]]]
+            ['let', [[c, i64, [call, "rt_cmp", a, b]]], [ret, ['if', ['==', c, 0], ['$alien:sym:true'], [nil]]]]
         ],
         [
             routine,
@@ -2034,7 +2054,11 @@ xa_air_rt_w1n_big_part_9() ->
             [
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
-                ['if', ['==', ['and', ['or', wa, wb], 7], 0], [ret, ['if', ['==', wa, wb], [true], [nil]]]],
+                [
+                    'if',
+                    ['==', ['and', ['or', wa, wb], 7], 0],
+                    [ret, ['if', ['==', wa, wb], ['$alien:sym:true'], [nil]]]
+                ],
                 [tailcall, "rt_w1n_num_eq_slow", a, b]
             ]
         ],
@@ -2152,7 +2176,7 @@ xa_air_rt_w1n_big_part_10() ->
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
                 ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_w1n_fmt_bad"]],
-                [ret, ['if', ['<', wa, wb], [true], [nil]]]
+                [ret, ['if', ['<', wa, wb], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -2166,7 +2190,7 @@ xa_air_rt_w1n_big_part_10() ->
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
                 ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_w1n_fmt_bad"]],
-                [ret, ['if', ['>', wa, wb], [true], [nil]]]
+                [ret, ['if', ['>', wa, wb], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -2180,7 +2204,7 @@ xa_air_rt_w1n_big_part_10() ->
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
                 ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_w1n_fmt_bad"]],
-                [ret, ['if', ['<=', wa, wb], [true], [nil]]]
+                [ret, ['if', ['<=', wa, wb], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -2194,7 +2218,7 @@ xa_air_rt_w1n_big_part_10() ->
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
                 ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_w1n_fmt_bad"]],
-                [ret, ['if', ['>=', wa, wb], [true], [nil]]]
+                [ret, ['if', ['>=', wa, wb], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -2208,7 +2232,7 @@ xa_air_rt_w1n_big_part_10() ->
                 'let',
                 [[wa, i64, ['val->i64', a]], [wb, i64, ['val->i64', b]]],
                 ['if', ['!=', ['and', ['or', wa, wb], 7], 0], [tailcall, "rt_w1n_fmt_bad"]],
-                [ret, ['if', ['==', wa, wb], [true], [nil]]]
+                [ret, ['if', ['==', wa, wb], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [

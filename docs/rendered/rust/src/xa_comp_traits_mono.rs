@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 217 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 225 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1504,6 +1504,125 @@ pub fn xa_tr_rw_bind(hd: Val, args: Val, e: Val, env: Val, tps: Val, ctx: Val, s
 /// Rewrites `__xa_uniq`, instantiating its quoted type annotation inside a specialization or normalizing any
 /// associated-type projection it carries, and failing closed if an unresolved projection remains.
 pub fn xa_tr_rw_uniq(hd: Val, args: Val, env: Val, tps: Val, ctx: Val, st: Val) -> Val {
+    if al_truthy(&(xa_mty_marker_spec(args))) {
+        xa_tr_rw_mty_marker(hd, args, env, tps, ctx, st)
+    } else {
+        xa_tr_rw_uniq_ann(hd, args, env, tps, ctx, st)
+    }
+}
+
+/// Rewrites a Wave-T18 pattern marker: the quoted spec gets the specialization's substitution (types inside type
+/// patterns), the wrapped code is rewritten, and the local inferencer learns the binder's type from the spec.
+pub fn xa_tr_rw_mty_marker(hd: Val, args: Val, env: Val, tps: Val, ctx: Val, st: Val) -> Val {
+    let spec = xa_mty_marker_spec(args);
+    let sub = xa_tr_sub_of(tps);
+    let nspec = (if al_truthy(&(sub)) { xa_trat_subst_sub(spec, sub) } else { spec });
+    let r = xa_tr_rw_expr(nth(1, args), env, xa_trmp_want_clear(tps), ctx, st);
+    vec![
+        vec![hd, None, nth(0, r), None, vec![sym("quote"), nspec]],
+        xa_tr_mty_ty(nspec, nth(1, r), env),
+        nth(2, r)
+    ]
+}
+
+/// Raw type the local inferencer gives a marker: a type pattern's type (the wrapped type for `any`), the
+/// non-`nil` part for `__xa_nn`, a single static descriptor's type for `__xa_msrc`, else the wrapped type.
+pub fn xa_tr_mty_ty(spec: Val, ity: Val, env: Val) -> Val {
+    let hd = head(spec).to_string();
+    if (hd == "__xa_mty") {
+        xa_tr_mty_clip(spec, ity)
+    } else if (hd == "__xa_nn") {
+        if (xa_mpat_hn(ity) == "?") {
+            nth(1, ity)
+        } else {
+            ity
+        }
+    } else if (hd == "__xa_msrc") {
+        if (pairp(tail(spec)) && tail(tail(spec)).is_none()) {
+            xa_tr_sdx_ty(nth(1, spec), env)
+        } else {
+            None
+        }
+    } else if (hd == "__xa_many") {
+        None
+    } else {
+        ity
+    }
+}
+
+/// Raw type of a static descriptor (a variable, a type-pattern marker or a record field marker), else nil: the
+/// marker path down to the root variable is collected, then applied innermost first.
+pub fn xa_tr_sdx_ty(sdx: Val, env: Val) -> Val {
+    xa_tr_sdx_path(sdx, None, env)
+}
+
+/// Collects the marker path of a descriptor (innermost step first) and types its root.
+pub fn xa_tr_sdx_path(sdx: Val, ops: Val, env: Val) -> Val {
+    let spec = if (pairp(sdx) && (head(sdx) == sym("__xa_uniq"))) {
+        xa_mty_marker_spec(tail(sdx))
+    } else {
+        None
+    };
+    if (symbolp(sdx) && (!sdx.is_none())) {
+        xa_tr_sdx_apply(ops, xa_tr_env_ty(sdx.to_string(), env))
+    } else if spec.is_none() {
+        None
+    } else if (head(spec).to_string() == "__xa_mty") {
+        xa_tr_sdx_path(nth(2, sdx), cons(spec, ops), env)
+    } else if (head(spec).to_string() == "__xa_mfld") {
+        xa_tr_sdx_path(nth(1, spec), cons(spec, ops), env)
+    } else {
+        None
+    }
+}
+
+/// Applies collected descriptor steps to a root type.
+pub fn xa_tr_sdx_apply(ops: Val, ty: Val) -> Val {
+    if ops.is_none() {
+        ty
+    } else if (head(head(ops)).to_string() == "__xa_mty") {
+        xa_tr_sdx_apply(tail(ops), xa_tr_mty_clip(head(ops), ty))
+    } else {
+        xa_tr_sdx_apply(tail(ops), xa_tr_field_ty(ty, (nth(2, head(ops))).to_string(), (nth(3, head(ops))).to_string()))
+    }
+}
+
+/// Raw type of a type-pattern marker over a value of raw type `ity`: the pattern's type, or for `any` (a binder arm)
+/// `ity` without its `?` once an earlier unguarded arm matched `nil`.
+pub fn xa_tr_mty_clip(spec: Val, ity: Val) -> Val {
+    if (symbolp(nth(1, spec)) && (string_downcase((nth(1, spec)).to_string()) == "any")).is_none() {
+        nth(1, spec)
+    } else if ((xa_mpat_hn(ity) == "?") && al_truthy(&(xa_mpat_member_equal_p(vec!["nil"], nth(2, spec))))) {
+        nth(1, ity)
+    } else {
+        ity
+    }
+}
+
+/// Raw type of field `k` (mode "req" / "opt" / "dflt") of a raw record or map type, else nil.
+pub fn xa_tr_field_ty(ty: Val, k: Val, mode: Val) -> Val {
+    if al_truthy(&(xa_rec_type_p(ty))) {
+        let f = assoc(k, xa_rec_p_fields(xa_rec_parse(ty)));
+        if f.is_none() {
+            None
+        } else if ((mode == "opt") && (nth(1, f)).is_none()) {
+            vec![sym("?"), nth(2, f)]
+        } else {
+            nth(2, f)
+        }
+    } else if ((xa_mpat_hn(ty) == "map") && (xa_list_len(ty) == 3)) {
+        if (mode == "opt") {
+            vec![sym("?"), nth(2, ty)]
+        } else {
+            nth(2, ty)
+        }
+    } else {
+        None
+    }
+}
+
+/// Rewrites `__xa_uniq` with a quoted type annotation (see `xa-tr-rw-uniq`).
+pub fn xa_tr_rw_uniq_ann(hd: Val, args: Val, env: Val, tps: Val, ctx: Val, st: Val) -> Val {
     let q0 = xa_nth_safe(2, args);
     let qq = (pairp(q0) && (symbolp(head(q0)) && ((head(q0).to_string() == "quote") && pairp(tail(q0)))));
     let sub = xa_tr_sub_of(tps);
@@ -3473,7 +3592,7 @@ pub fn xa_fe_scan_expr(stk: Val, flags: Val) -> Val {
                                 if al_truthy(&(xa_str_has_upper_p(raw, 1, n))) {
                                     xa_fe_scan_expr(rem, xa_fe_scan_form(hd, string_downcase(raw), args, None, None, flags))
                                 } else {
-                                    xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), flags)
+                                    xa_fe_scan_expr(xa_chk_push_proper_list(args, rem), xa_fe_flag_set(flags, 4, xa_mpat_bform_name_p(raw)))
                                 }
                             }
                             _ => {
@@ -3798,7 +3917,7 @@ pub fn xa_fe_scan_loop(stk: Val, flags: Val) -> Val {
                     let raw = hd.to_string();
                     let n = raw.len();
                     if ((n > 0) && (!(al_at(raw, 0) == 95)) && (xa_str_has_upper_p(raw, 0, n)).is_none()) {
-                        xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), flags)
+                        xa_fe_scan_loop(xa_chk_push_proper_exprs(args, None, rem), xa_fe_flag_set(flags, 4, xa_mpat_bform_name_p(raw)))
                     } else {
                         xa_fe_scan_form(hd, string_downcase(raw), args, istop, rem, flags)
                     }

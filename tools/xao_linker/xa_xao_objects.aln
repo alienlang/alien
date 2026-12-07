@@ -972,7 +972,7 @@
 ;;; ============================================================================
 ;;; 4. XaoObject Packed Binary Representation + XAO1 & XAO2 (v7) Codecs
 ;;; ============================================================================
-;;; XaoObject vector layout (22 slots):
+;;; XaoObject vector layout (27 slots):
 ;;;  0: obj-id          (string)
 ;;;  1: init-sym        (nil or string)
 ;;;  2: is-runtime      (t or nil)
@@ -998,6 +998,9 @@
 ;;; 19: cchk-bin        (packed CAP_CHECKED map: [u32 slen, name, u64 cmask]*)
 ;;; 20: eff-escape      (t or nil: EFF_ESCAPE 1)
 ;;; 21: pure-ind-call   (t or nil: PURE_IND_CALL 1)
+;;; 22: is-a64, 23: btbl-bin, 24: user-text-end
+;;; 25: bexp-bin        (Wave-T18 packed UNIQ_BORROW map: [u32 slen, name, u64 bmask]*; XAO8 only)
+;;; 26: bchk-bin        (Wave-T18 packed UNIQ_BORROW_CHECKED map; XAO8 only)
 
 ;; Detect whether obj-id uses the per-unit local symbol prefix ('o..._') separating private symbols from globals.
 (def xal-obj-has-local-pfx ((obj-id str)) -> bool
@@ -1314,7 +1317,9 @@
         nil
         (if is-a64 t nil)
         (if (null btbl) "" (xal-pack-btbl-loop btbl cmap clen nil))
-        user-text-end))))
+        user-text-end
+        ""
+        ""))))
 
 ;; Assemble a 25-slot packed XaoObject vector with no BTBL or user-text-end metadata.
 (def xal-build-obj-arch ((obj-id str) init-sym (is-rt bool) (text-b str) (text-defs (list xal-StrIntPair)) (text-rel32 (list xal-IntStrPair)) (gdata-b str) (gdata-defs (list xal-StrIntPair)) (mdata-b str) (mdata-defs (list xal-StrIntPair)) (cdata-b str) (cdata-defs (list xal-StrIntPair)) (cdata-rel64 (list xal-IntStrPair)) (exports xal-VecList) (is-a64 bool)) -> vec
@@ -1349,11 +1354,16 @@
          ;; Sections in xal-xao7-sec-names order: obj_id, init_sym, slots 3..19, then btbl (slot 23).
          (secs (cons (at obj 0) (cons (or init-sym "") (xal-vec-slots obj 3 20 (list (xal-obj-btbl obj))))))
          (ute (if (fx> (len obj) 24) (at obj 24) nil))
-         (ute-u32 (if (null ute) 4294967295 ute)))
+         (ute-u32 (if (null ute) 4294967295 ute))
+         (be (xal-t18c-obj-bexp obj))
+         (bc (xal-t18c-obj-bchk obj))
+         ;; Wave-T18: `XAO8` only when a borrow-mask section is non-empty, so borrow-free units stay byte-identical XAO7.
+         (is8 (or (fx> (len be) 0) (fx> (len bc) 0)))
+         (secs8 (if is8 (xal-rev-append (reverse secs) (list be bc)) secs)))
     (bytes-concat
-      (cons "XAO7"
+      (cons (if is8 "XAO8" "XAO7")
         (cons (bytes-u32 flags)
-          (xal-rev-append (xal-u32-lens-rev secs nil) (cons (bytes-u32 ute-u32) secs)))))))
+          (xal-rev-append (xal-u32-lens-rev secs8 nil) (cons (bytes-u32 ute-u32) secs8)))))))
 
 ;; Return the next packed BTBL field offset, or -1 for truncated or out-of-bounds data.
 (def xal-btbl-field-end ((bin str) (pos i64) (n i64) (clen i64) (need i64)) -> i64
@@ -1431,21 +1441,26 @@
     (xal-xao7-slices raw pv i (fx- end 1)
       (cons (xal-slice-opt raw (at pv (fx- end 1)) (at pv end)) tail))))
 
-;; Validate XAO7 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 25-slot XaoObject.
+;; Validate XAO7 / XAO8 magic, section lengths, user_text_end, and alignment, and slice a cached binary into a 27-slot
+;; XaoObject. An `XAO8` object (Wave-T18) carries two more sections, the borrow masks `bexp` / `bchk` (slots 25 and
+;; 26); an `XAO7` object decodes with both empty.
 (def xal-decode-xao2 ((raw str))
-  (let ((n (len raw)))
-    (if (or (fx< n 92) (not (string-eq-at raw 0 "XAO7")))
+  (let* ((n (len raw))
+         (is8 (xal-t18c-xao8-p raw))
+         (hdr (if is8 100 92))
+         (last (if is8 22 20)))
+    (if (or (fx< n hdr) (not (or is8 (string-eq-at raw 0 "XAO7"))))
       (error "Invalid XAO7 magic or truncated header")
-      ;; All fixed-offset reads below fit in the checked 92-byte header.
+      ;; All fixed-offset reads below fit in the checked 92-byte (XAO8: 100-byte) header.
       (let* ((flags (bytes-u32-at raw 4))
              (is-a64 (not (fx= (fxand flags 16) 0)))
-             (pv (xal-xao7-bounds raw (xal-xao7-sec-names) 8 92 nil))
+             (pv (xal-xao7-bounds raw (if is8 (xal-t18c-xao8-sec-names) (xal-xao7-sec-names)) 8 hdr nil))
              (l-id (fx- (at pv 1) (at pv 0)))
              (l-tb (fx- (at pv 3) (at pv 2)))
              (l-cb (fx- (at pv 6) (at pv 5)))
              (l-tr (fx- (at pv 11) (at pv 10)))
              (l-cr (fx- (at pv 12) (at pv 11)))
-             (ute-raw (bytes-u32-at raw 88))
+             (ute-raw (bytes-u32-at raw (fx- hdr 4)))
              (ute (if (fx= ute-raw 4294967295) nil ute-raw)))
         (cond
           ((not (fx= (fxand flags -32) 0))
@@ -1456,7 +1471,7 @@
            (error "Malformed XAO7 AArch64 .text length (not a multiple of 4)"))
           ((or (not (fx= (fxand l-tr 7) 0)) (not (fx= (fxand l-cr 7) 0)))
            (error "Malformed XAO7 relocation table length"))
-          ((not (fx= (at pv 20) n)) (error "Corrupted XAO7 payload length mismatch"))
+          ((not (fx= (at pv last) n)) (error "Corrupted XAO7 payload length mismatch"))
           ((and (not (null ute))
                 (or (fx< ute 0) (fx> ute l-tb) (and is-a64 (not (fx= (fxand ute 3) 0)))))
            (error "Malformed XAO7 user_text_end"))
@@ -1464,6 +1479,8 @@
            (error "Malformed XAO7 cchk section"))
           ((not (xal-validate-btbl-bin raw (at pv 19) (at pv 20) l-cb))
            (error "Malformed XAO7 btbl section"))
+          ((and is8 (not (xal-t18c-bor-secs-ok raw pv)))
+           (error "Malformed XAO8 borrow-mask section"))
           (t
            ;; Slots: 0 obj_id, 1 init_sym, 2 is-rt, 3..19 sections text..cchk, 20 eff-escape, 21 pure-ind-call,
            ;; 22 is-a64, 23 btbl, 24 user_text_end.
@@ -1477,7 +1494,9 @@
                              (not (fx= (fxand flags 8) 0))
                              is-a64
                              (xal-slice-opt raw (at pv 19) (at pv 20))
-                             ute))))))
+                             ute
+                             (if is8 (xal-slice-opt raw (at pv 20) (at pv 21)) "")
+                             (if is8 (xal-slice-opt raw (at pv 21) (at pv 22)) "")))))))
              nil)))))))
 
 ;; Decode an XAO7 binary payload, converting decoder errors into `(values nil err)` instead of raising.
@@ -1683,7 +1702,9 @@
          (a14b (xal-ser-btbl-loop bt 0 (len bt) a14))
          (a14t (if (null ute) a14b (cons (cat "USER_TEXT_END " (str ute) "\n") a14b)))
          (a14u (xal-ser-uniq-lines-loop "UNIQ_EXPORT" ue 0 (len ue) a14t))
-         (a14c (xal-ser-uniq-lines-loop "UNIQ_CHECKED" uc 0 (len uc) a14u))
+         (a14c0 (xal-ser-uniq-lines-loop "UNIQ_CHECKED" uc 0 (len uc) a14u))
+         (a14bx (xal-ser-uniq-lines-loop "UNIQ_BORROW" (xal-t18c-obj-bexp obj) 0 (len (xal-t18c-obj-bexp obj)) a14c0))
+         (a14c (xal-ser-uniq-lines-loop "UNIQ_BORROW_CHECKED" (xal-t18c-obj-bchk obj) 0 (len (xal-t18c-obj-bchk obj)) a14bx))
          (a14ce (xal-ser-uniq-lines-loop "CAP_EXPORT" ce 0 (len ce) a14c))
          (a14cc (xal-ser-uniq-lines-loop "CAP_CHECKED" cc 0 (len cc) a14ce))
          (a14ee (if ee (cons "EFF_ESCAPE 1\n" a14cc) a14cc)))
@@ -1925,7 +1946,7 @@
                                    19 (xal-pack-u64-map (at st 20)))
                               20 (at st 21))
                          21 (at st 22))))
-         (values obj1 nil))))))
+         (values (put (put obj1 25 (xal-pack-u64-map (at st 30))) 26 (xal-pack-u64-map (at st 31))) nil))))))
 
 ;; Check that a parsed XAO1 *_LEN value succeeded and lies within [0, 256 MiB].
 (def xal-xao1-sec-len-ok ((v i64) (ok bool)) -> bool
@@ -2052,6 +2073,8 @@
                    (xal-xao1-bad lineno "bad USER_TEXT_END")))))))
         ((equal tag "UNIQ_EXPORT") (xal-xao1-mask-line text r0 l1 lineno st 17 tag t nil))
         ((equal tag "UNIQ_CHECKED") (xal-xao1-mask-line text r0 l1 lineno st 18 tag nil nil))
+        ((equal tag "UNIQ_BORROW") (xal-xao1-mask-line text r0 l1 lineno st 30 tag t nil))
+        ((equal tag "UNIQ_BORROW_CHECKED") (xal-xao1-mask-line text r0 l1 lineno st 31 tag nil nil))
         ((equal tag "CAP_EXPORT") (xal-xao1-mask-line text r0 l1 lineno st 19 tag t nil))
         ((equal tag "CAP_CHECKED") (xal-xao1-mask-line text r0 l1 lineno st 20 tag nil t))
         ((equal tag "EFF_ESCAPE") (xal-xao1-flag-line text r0 l1 lineno st 21 tag))
@@ -2099,6 +2122,6 @@
              (bind (obj err)
                  (xal-parse-xao1-loop
                    text 0 (len text) 1
-                   (vec nil nil -1 "" nil nil -1 "" nil -1 "" nil -1 "" nil nil nil (map) (map) (map) (map) nil nil nil nil nil nil nil nil nil))
+                   (vec nil nil -1 "" nil nil -1 "" nil -1 "" nil -1 "" nil nil nil (map) (map) (map) (map) nil nil nil nil nil nil nil nil nil (map) (map)))
                (vec obj err)))))
     (values (at r 0) (at r 1))))

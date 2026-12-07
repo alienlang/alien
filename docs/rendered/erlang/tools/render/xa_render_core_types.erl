@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 213 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 222 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xar_num_type_uses/1, xar_np_expr/4, xar_np_def/4, xar_t11_num_pass/2, xar_num_impls_last/2, xar_t11_prepare/2, xar_t11_stbl/3, xar_t11_fresh/2, xar_t11_int_name/2, xar_t11_num_name/1, xar_t11_num_prelude/2, xar_t11_erl_num_helpers/1, xar_def_sig_parts/1, xar_bang_sym_p/1, xar_bang_sym_name/1, xar_cap_type_arg_p/1, xar_evset_eff_arg_p/3, xar_builtin_type_ctor_p/1, xar_eff_type_arg_p/3, xar_strip_eff_args_loop/4, xar_any_eff_shaped_arg_p/1, xar_strip_eff_type_args/4, xar_vec_len_lit/1, xar_vec_tail_len/1, xar_prim_vec_len/1, xar_prim_vec_head_p/1, xar_len_cmt/1, xar_prim_vec_elem/2, xar_go_prim_vec_elem/1, xar_cpp_prim_vec_elem/1, xar_erl_prim_vec_elem/1, xar_disambig_tparams/3, xar_known_prim_type_p/1, xar_all_tparams_has_p/2, xar_resolve_type_tparams/3, xar_has_zero_type_in_ctx_p/3, xar_is_type_expr_list_ctx_p/4, xar_is_type_expr_ctx_p/4, xar_is_type_expr_in_p/3, xar_is_type_expr_p/2, xar_split_typed_param/1, xar_split_typed_item/1, xar_split_let_lhs/1, xar_paren_close_idx/4, xar_paren_wrapped_p/1, xar_flatten_or_args_loop/2, xar_flatten_or_args/1, xar_ty_nil_member_p/1, xar_or_split_nil_loop/3, xar_ty_opt_p/1, xar_canon_or_nil_ty/1, xar_type_alias_target/3, xar_expand_ty_alias/4, xar_dedup_strs_loop/3, xar_dedup_strs/1, xar_strip_blk_cmts/1, xar_strip_blk_cmts_list/2, xar_render_type_list_in/6, xar_render_type_list/5, xar_ts_fn_args_loop/3, xar_render_type_in/5, xar_render_type/4, xar_tparam_strs_to_set/2, xar_ext_type_app_p/2, xar_any_eff_arg_for_evset_p/2, xar_struct_fields_ctx/4, xar_struct_fields_with/3, xar_struct_fields/2, xar_field_names_loop/2, xar_field_tys_loop/3, xar_split_contracts_loop/4, xar_cap_name_valid_p/1, xar_cap_sym_valid_p/1, xar_cap_sym_valid_ev_p/2, xar_cap_list_valid_p/1, xar_cap_list_valid_ev_p/2, xar_cap_spec_valid_p/1, xar_cap_spec_valid_ev_p/2, xar_eff_sym_valid_p/1, xar_eff_spec_valid_p/1, xar_cap_spec_pure_p/1, xar_split_defun_cap_ev/2, xar_split_defun_cap/1, xar_fmt_cap_spec_list/2, xar_fmt_cap_spec/1, xar_split_ret_refinement_tp/4, xar_split_ret_refinement_ctx/3, xar_split_ret_refinement/2, xar_split_defun_body/1, xar_split_defun_parts_ev/2, xar_split_defun_parts_ex/1, xar_split_defun_parts/1, xar_push_list_rev/2, xar_is_io_builtin_p/1, xar_prescan_expr_loop/6, xar_data_fields_have_name_p/3, xar_data_variants_have_field_p/3, xar_data_pick_dtag_loop/3, xar_data_pick_dtag/1, xar_data_self_flags/3, xar_scan_decl_cases/1, xar_doc_strip_semi/3, xar_doc_strip_cr/3, xar_doc_divider_loop/4, xar_doc_add_comment_line/4, xar_doc_blank_loop/3, xar_doc_blank_line_p/1, xar_doc_trim_head/1, xar_doc_finalize/1, xar_doc_put/3, xar_doc_skip_ws/5, xar_scan_docblocks_loop/11, xar_scan_docblocks/1, xar_pascal_base_for/2, xar_add_tparams_map/2, xar_mod_add_struct_def_names/3, xar_mod_add_data_var_defs/2, xar_mod_add_variant_field_defs/3, xar_prescan_mod_exps/3, xar_mod_put_def/3, xar_data_var_raws/2, xar_prescan_data_variants/5, xar_impl_rec_form/1, xar_impl_rec_mod/1, xar_impl_rec_al/1, xar_impl_rec_uq/1, xar_impl_rec_env/2, xar_ctx_extract_pfx_loop/5, xar_ctx_aliases/1, xar_ctx_unqual/1, xar_resolve_trait_key_raw/5, xar_resolve_trait_key_env/3, xar_resolve_trait_key_ctx/3, xar_method_trait_in/3, xar_prescan_trait_methods/5, xar_prescan_trait/4, xar_put_exp_list/2, xar_prescan_expand_trait_exps_loop/4, xar_prescan_expand_trait_exps/2, xar_prescan_impl_names/3, xar_prescan_impl_ctx/4, xar_trait_form_of/2, xar_trait_impl_recs/2, xar_trait_impls/2, xar_impl_is_last_rec_p/3, xar_impl_is_last_in_mod_p/4, xar_trait_has_impl_in_mod_p/2, xar_method_trait/2, xar_trait_owns_method_p/3, xar_trait_pascal_in/5, xar_trait_pascal/3, xar_prescan_type_hdrs_loop/4, xar_mod_ctx_empty/1, xar_mod_ctx_add_only/3, xar_mod_ctx_add_all_mod/3, xar_mod_ctx_add_only_keys/3, xar_mod_ctx_apply_import/3, xar_prescan_type_fields_loop/4, xar_prescan_param_preds/2, xar_prescan_top_loop_mod/13, xar_prescan_varfns_loop/3, xar_lambda_rest_k/1, xar_prescan_lamvars_put/3, xar_prescan_lamvars_binds/2, xar_prescan_lamvars_params/2, xar_prescan_lamvars_push/2, xar_prescan_lamvars_loop/2, xar_lamvar_call_k/2, xar_sized_vec_push/3, xar_sized_vec_child_tpset/2, xar_sized_vec_form_p/3, xar_prescan_sized_vec_loop/2, xar_prescan_top_loop/11, xar_prescan_with_cases/2, xar_prescan/1, xar_format_effects/1, xar_render_py_tvar_names/2, xar_render_banner/2]).
+-export([xar_num_type_uses/1, xar_np_expr/4, xar_np_def/4, xar_t11_num_pass/2, xar_num_impls_last/2, xar_t11_prepare/2, xar_t11_stbl/3, xar_t11_fresh/2, xar_t11_int_name/2, xar_t11_num_name/1, xar_t11_num_prelude/2, xar_t11_erl_num_helpers/1, xar_def_sig_parts/1, xar_bang_sym_p/1, xar_bang_sym_name/1, xar_cap_type_arg_p/1, xar_evset_eff_arg_p/3, xar_builtin_type_ctor_p/1, xar_eff_type_arg_p/3, xar_strip_eff_args_loop/4, xar_any_eff_shaped_arg_p/1, xar_strip_eff_type_args/4, xar_vec_len_lit/1, xar_vec_tail_len/1, xar_prim_vec_len/1, xar_prim_vec_head_p/1, xar_len_cmt/1, xar_prim_vec_elem/2, xar_go_prim_vec_elem/1, xar_cpp_prim_vec_elem/1, xar_erl_prim_vec_elem/1, xar_disambig_tparams/3, xar_known_prim_type_p/1, xar_all_tparams_has_p/2, xar_resolve_type_tparams/3, xar_has_zero_type_in_ctx_p/3, xar_is_type_expr_list_ctx_p/4, xar_is_type_expr_ctx_p/4, xar_is_type_expr_in_p/3, xar_is_type_expr_p/2, xar_split_typed_param/1, xar_split_typed_item/1, xar_split_let_lhs/1, xar_paren_close_idx/4, xar_paren_wrapped_p/1, xar_flatten_or_args_loop/2, xar_flatten_or_args/1, xar_ty_nil_member_p/1, xar_or_split_nil_loop/3, xar_ty_opt_p/1, xar_canon_or_nil_ty/1, xar_type_alias_target/3, xar_expand_ty_alias/4, xar_dedup_strs_loop/3, xar_dedup_strs/1, xar_strip_blk_cmts/1, xar_strip_blk_cmts_list/2, xar_render_type_list_in/6, xar_render_type_list/5, xar_ts_fn_args_loop/3, xar_render_type_in/5, xar_render_type/4, xar_tparam_strs_to_set/2, xar_ext_type_app_p/2, xar_any_eff_arg_for_evset_p/2, xar_struct_fields_ctx/4, xar_struct_fields_with/3, xar_struct_fields/2, xar_field_names_loop/2, xar_field_tys_loop/3, xar_split_contracts_loop/4, xar_cap_name_valid_p/1, xar_cap_sym_valid_p/1, xar_cap_sym_valid_ev_p/2, xar_cap_list_valid_p/1, xar_cap_list_valid_ev_p/2, xar_cap_spec_valid_p/1, xar_cap_spec_valid_ev_p/2, xar_eff_sym_valid_p/1, xar_eff_spec_valid_p/1, xar_cap_spec_pure_p/1, xar_split_defun_cap_ev/2, xar_split_defun_cap/1, xar_fmt_cap_spec_list/2, xar_fmt_cap_spec/1, xar_split_ret_refinement_tp/4, xar_split_ret_refinement_ctx/3, xar_split_ret_refinement/2, xar_split_defun_body/1, xar_split_defun_parts_ev/2, xar_split_defun_parts_ex/1, xar_split_defun_parts/1, xar_push_list_rev/2, xar_is_io_builtin_p/1, xar_prescan_expr_loop/6, xar_data_fields_have_name_p/3, xar_data_variants_have_field_p/3, xar_data_pick_dtag_loop/3, xar_data_pick_dtag/1, xar_data_self_flags/3, xar_scan_decl_cases/1, xar_doc_strip_semi/3, xar_doc_strip_cr/3, xar_doc_divider_loop/4, xar_doc_add_comment_line/4, xar_doc_blank_loop/3, xar_doc_blank_line_p/1, xar_doc_trim_head/1, xar_doc_finalize/1, xar_doc_put/3, xar_doc_skip_ws/5, xar_scan_docblocks_loop/11, xar_scan_docblocks/1, xar_pascal_base_for/2, xar_add_tparams_map/2, xar_mod_add_struct_def_names/3, xar_mod_add_data_var_defs/2, xar_mod_add_variant_field_defs/3, xar_prescan_mod_exps/3, xar_mod_put_def/3, xar_data_var_raws/2, xar_prescan_data_variants/5, xar_impl_rec_form/1, xar_impl_rec_mod/1, xar_impl_rec_al/1, xar_impl_rec_uq/1, xar_impl_rec_env/2, xar_ctx_extract_pfx_loop/5, xar_ctx_aliases/1, xar_ctx_unqual/1, xar_resolve_trait_key_raw/5, xar_resolve_trait_key_env/3, xar_resolve_trait_key_ctx/3, xar_method_trait_in/3, xar_prescan_trait_methods/5, xar_prescan_trait/4, xar_put_exp_list/2, xar_prescan_expand_trait_exps_loop/4, xar_prescan_expand_trait_exps/2, xar_prescan_impl_names/3, xar_prescan_impl_ctx/4, xar_trait_form_of/2, xar_trait_impl_recs/2, xar_trait_impls/2, xar_impl_is_last_rec_p/3, xar_impl_is_last_in_mod_p/4, xar_trait_has_impl_in_mod_p/2, xar_method_trait/2, xar_trait_owns_method_p/3, xar_trait_pascal_in/5, xar_trait_pascal/3, xar_prescan_type_hdrs_loop/4, xar_mod_ctx_empty/1, xar_mod_ctx_add_only/3, xar_mod_ctx_add_all_mod/3, xar_mod_ctx_add_only_keys/3, xar_mod_ctx_apply_import/3, xar_prescan_type_fields_loop/4, xar_prescan_param_preds/2, xar_prescan_top_loop_mod/13, xar_prescan_varfns_loop/3, xar_lambda_rest_k/1, xar_prescan_lamvars_put/3, xar_prescan_lamvars_binds/2, xar_prescan_lamvars_params/2, xar_prescan_lamvars_push/2, xar_prescan_lamvars_loop/2, xar_lamvar_call_k/2, xar_sized_vec_push/3, xar_sized_vec_child_tpset/2, xar_sized_vec_form_p/3, xar_prescan_sized_vec_loop/2, xar_prescan_top_loop/11, xar_prescan_with_cases/2, xar_prescan/1, xar_format_effects/1, xar_render_py_tvar_names/2, xar_render_banner/2, xar_t18c_bor_head_p/1, xar_t18c_erase_type/1, xar_t18c_rev_tail/2, xar_t18c_erase_params/2, xar_t18c_erase_form/1, xar_t18c_erase_forms/2, xar_t18c_st_src/1, xar_st_t18c_borrows/0, xar_t18c_st_langs/5]).
 
 %% Walk every form for an `int`, `num` or `number` symbol outside call-head and quoted positions,
 %% returning `(values uses-int uses-num)` straight from the AST (comments and strings never count).
@@ -4842,6 +4842,149 @@ end ++ "from typing import Protocol\n");
         false -> ""
     end,
     (Head ++ EffLine ++ IntLine ++ PyDc ++ PyGen ++ PyAnn ++ PyLit ++ PyTr).
+
+%% True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+% -spec xar_t18c_bor_head_p(any()) -> boolean().
+xar_t18c_bor_head_p(S) ->
+    (is_list(S) andalso
+        ((S =:= "&vec") orelse
+            (S =:= "&map") orelse
+            (S =:= "&record") orelse
+            (S =:= "&strbuf") orelse
+            (S =:= "&i64-vec") orelse
+            (S =:= "&f64-vec") orelse
+            (S =:= "&f32-vec") orelse
+            (S =:= "&i32-vec") orelse
+            (S =:= "&u8-vec"))).
+
+%% The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+xar_t18c_erase_type(Ty) ->
+    case (is_atom(Ty) andalso
+        (not (Ty =:= nil orelse Ty =:= [])) andalso
+        al_truthy(xar_t18c_bor_head_p(string:lowercase(al_str(Ty))))) of
+        true -> al_sym(al_sub(al_str(Ty), 1, al_len(al_str(Ty))));
+        false -> case ((is_list(Ty) andalso Ty =/= []) andalso
+            is_atom(al_car(Ty)) andalso
+            (not al_null(al_car(Ty))) andalso
+            al_truthy(xar_t18c_bor_head_p(string:lowercase(al_str(al_car(Ty)))))) of
+            true -> al_cons(al_sym(al_sub(al_str(al_car(Ty)), 1, al_len(al_str(al_car(Ty))))), al_cdr(Ty));
+            false -> Ty
+        end
+    end.
+
+%% Reverses `acc` in front of an (improper) tail.
+xar_t18c_rev_tail(Acc, Tail) ->
+    case (Acc =:= nil orelse Acc =:= []) of
+        true -> Tail;
+        false -> xar_t18c_rev_tail(al_cdr(Acc), al_cons(al_car(Acc), Tail))
+    end.
+
+%% A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+xar_t18c_erase_params(Ps, Acc) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> xar_t18c_rev_tail(Acc, Ps);
+        false ->
+            P = al_car(Ps),
+            xar_t18c_erase_params(
+                al_cdr(Ps),
+                al_cons(case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
+                    true -> [al_car(P) | al_cons(xar_t18c_erase_type(al_car(al_cdr(P))), al_cdr(al_cdr(P)))];
+                    false -> P
+                end, Acc)
+            )
+    end.
+
+%% One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies).
+xar_t18c_erase_form(F) ->
+    case (not ((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        (not al_null(al_car(F))) andalso
+        al_pairp(al_cdr(F)))) of
+        true -> F;
+        false ->
+            H = string:lowercase(al_str(al_car(F))),
+            case (((H =:= "def") orelse (H =:= "def-") orelse (H =:= "defun") orelse (H =:= "defun-local")) andalso
+                al_pairp(al_cdr(al_cdr(F)))) of
+                true -> [al_car(F) | [al_car(al_cdr(F)) | al_cons(xar_t18c_erase_params(al_car(al_cdr(al_cdr(F))), nil), al_cdr(al_cdr(al_cdr(F))))]];
+                false -> case (H =:= "module") of
+                    true -> [al_car(F) | al_cons(al_car(al_cdr(F)), xar_t18c_erase_forms(al_cdr(al_cdr(F)), nil))];
+                    false -> F
+                end
+            end
+    end.
+
+%% Every top-level form with borrow parameter types erased.
+xar_t18c_erase_forms(Forms, Acc) ->
+    case (not (is_list(Forms) andalso Forms =/= [])) of
+        true -> xar_t18c_rev_tail(Acc, Forms);
+        false -> xar_t18c_erase_forms(al_cdr(Forms), al_cons(xar_t18c_erase_form(al_car(Forms)), Acc))
+    end.
+
+%% Self-test source with `&` borrow parameters (`bor` t) or the same program with plain base types (`bor` nil).
+% -spec xar_t18c_st_src(boolean()) -> string().
+xar_t18c_st_src(Bor) ->
+    ("(def rd ((v " ++ case al_truthy(Bor) of
+    true -> "(&vec i64)";
+    false -> "(vec i64)"
+end ++ ") (s " ++ case al_truthy(Bor) of
+    true -> "&strbuf";
+    false -> "strbuf"
+end ++ ") (m " ++ case al_truthy(Bor) of
+    true -> "(&map str i64)";
+    false -> "(map str i64)"
+end ++ ") (p " ++ case al_truthy(Bor) of
+    true -> "&i64-vec";
+    false -> "i64-vec"
+end ++ ")) -> i64\n" ++ "  (+ (len v) (map-get-or m \"k\" 0)))\n").
+
+%% Wave-T18 render check: in all nine target views a program with `&` borrow parameters renders byte-identically to
+%% its base-type twin, and the compact view keeps the `&` spellings verbatim.
+% !caps: (!io !try)
+% -spec xar_st_t18c_borrows() -> boolean().
+xar_st_t18c_borrows() ->
+    Sb = xar_t18c_st_src(true),
+    Sp = xar_t18c_st_src(nil),
+    Fb = xar_t18c_erase_forms(al_cdr(xar_parse_lisp(Sb)), nil),
+    Fp = al_cdr(xar_parse_lisp(Sp)),
+    Bad = xar_t18c_st_langs(["py", "js", "ts", "rust", "go", "erl", "cpp", "swift", "kotlin"], Sb, Fb, Sp, Fp),
+    Cpt = begin
+        {values, Out, _D, _S, _E, _L} = xar_render_compact_src(Sb, al_cdr(xar_parse_lisp(Sb)), #{}),
+        Out
+    end,
+    Ok = ((Bad =:= nil orelse Bad =:= []) andalso
+        (string_find(Cpt, "&vec", 0) >= 0) andalso
+        (string_find(Cpt, "&strbuf", 0) >= 0)),
+    xar_st_report(
+        "t18c-borrow-erasure (9 views + compact)",
+        Ok,
+        case al_truthy(Bad) of
+            true -> ("view differs from its base-type twin: " ++ Bad);
+            false -> case (not al_truthy(Ok)) of
+                true -> "compact view dropped the & spelling";
+                false -> ""
+            end
+        end
+    ).
+
+%% First target in `langs` whose rendering of the erased borrow program differs from the base-type twin, else nil.
+% !caps: (!try)
+xar_t18c_st_langs(Langs, Sb, Fb, Sp, Fp) ->
+    case (Langs =:= nil orelse Langs =:= []) of
+        true -> nil;
+        false ->
+            Ob = begin
+                {values, Out, _D, _S, _E, _L} = xar_render_program_src(Sb, Fb, al_car(Langs), nil),
+                Out
+            end,
+            Op = begin
+                {values, Out_1, _D_1, _S_1, _E_1, _L_1} = xar_render_program_src(Sp, Fp, al_car(Langs), nil),
+                Out_1
+            end,
+            case (Ob =:= Op) of
+                true -> xar_t18c_st_langs(al_cdr(Langs), Sb, Fb, Sp, Fp);
+                false -> al_car(Langs)
+            end
+    end.
 
 %% Alien semantics helpers
 

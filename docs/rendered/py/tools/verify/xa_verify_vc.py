@@ -3048,6 +3048,8 @@ def xan_vc_find_bound_ctor(sv, st):
 def xan_pat_wild_like_p(pat, vmap):
     if (al_eq(pat, sym("_")) or al_eq(pat, sym("else")) or al_eq(pat, True)):
         return True
+    elif al_eq(pat, sym("__xt18a_end")):
+        return None
     elif (symbolp(pat) and (not (pat is None))):
         return al_bool((not ((pat in vmap) and (al_at(vmap.get(pat), 2) is None))))
     elif (pairp(pat) and al_eq(head(pat), sym("or"))):
@@ -3070,7 +3072,9 @@ def xan_pats_any_wild_like_p(ps, vmap):
 def xan_vc_match_pat(pat, sv, sk0, env, st, genv, from_or, is_top, trust_inv):
     u = xan_utd_p(sk0)
     sk = xan_strip_utd(sk0)
-    if (al_truthy(u) and
+    if al_truthy(xan_t18a_pat_p(pat)):
+        return xan_t18a_vc_match_pat(pat, sv, sk0, env, st, genv, trust_inv)
+    elif (al_truthy(u) and
         al_truthy(is_top) and
         pairp(sk) and
         (al_eq(head(sk), sym("data")) or al_eq(head(sk), sym("struct"))) and
@@ -3664,13 +3668,7 @@ def xan_vc_eval_match_clauses_loop(cls, sv, sk, env, sts, cov_adts, genv, exp_k,
                         (
                             lambda f_sts:
                                 xan_let_ok(
-                                    (gr(
-                                        (
-                                            xan_vc_eval_guard_ests(guard, m_ests, genv, None, None)
-                                            if al_truthy(hasg)
-                                            else cons(True, cons(m_ests, None))
-                                        )
-                                    ))(),
+                                    (gr(xan_t18a_guard_ests(hasg, guard, m_ests, env, genv)))(),
                                     (
                                         lambda run_ests:
                                             (

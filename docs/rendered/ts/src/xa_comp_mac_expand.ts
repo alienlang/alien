@@ -322,6 +322,9 @@ export function xaMacRwEval(expr: unknown, kstk: unknown, stbl: unknown, gid: un
         return xaMacRwEval(head(args), cons([5n, hd, tail(args)], kstk), stbl, gid);
       } else if (al_equal(hn, "match")) {
         return xaMacRwEval(head(args), cons([6n, tail(args)], kstk), stbl, gid);
+      } else if (al_truthy(xaStrIn(hn, "if-some", "when-some", "if-match", "when-match"))) {
+        const bf = xaMpatBindingForm(hn, args, gid);
+        return xaMacRwEval(head(bf), kstk, stbl, tail(bf));
       } else if (al_equal(hn, "recv-match")) {
         const parsed = xaMacParseRecvRaw(args, null, null, null);
         return xaMacRwClauses(xaMacRecvToClauses(parsed), cons([9n], kstk), stbl, gid);
@@ -1197,6 +1200,8 @@ export function xaRestListTypeP(rawt: unknown): unknown {
 export function xaChkRestType(rawt: unknown): unknown {
   if (al_truthy(xaTypeIsUniqueP(rawt))) {
     throw new Error("Type error: &rest parameter cannot be unique");
+  } else if (al_truthy(xaBorTypeP(rawt))) {
+    throw new Error(xaBorPosMsg());
   } else if (al_truthy(xaRestListTypeP(rawt))) {
     return true;
   } else {
@@ -1514,6 +1519,7 @@ export function xaChkShapeLamBindParams(ps: unknown): unknown {
       if (al_truthy(xaTypeIsUniqueP(nth(1n, p)))) {
         throw new Error("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)");
       } else {
+        const _b = xaBorChkLambdaParam(nth(1n, p));
         return xaChkShapeLamBindParams(tail(ps));
       }
     } else {
@@ -3117,6 +3123,7 @@ export function xaPureIdChkLoop(ps: unknown): unknown {
       if (al_truthy(xaTypeIsUniqueP(nth(1n, p)))) {
         throw new Error("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)");
       } else {
+        const _b = xaBorChkLambdaParam(nth(1n, p));
         return xaPureIdChkLoop(tail(ps));
       }
     } else {
@@ -3140,6 +3147,9 @@ export function xaChkBinderUniqLoop(ps: unknown): unknown {
     return true;
   } else if ((pairp(head(ps)) && pairp(tail(head(ps))) && al_truthy(xaTypeIsUniqueP(nth(1n, head(ps)))))) {
     throw new Error("Type error: uniqueness annotation ! is not supported in lambda/bind (unique typed parameters are not supported)");
+  } else if ((pairp(head(ps)) && pairp(tail(head(ps))))) {
+    const _b = xaBorChkLambdaParam(nth(1n, head(ps)));
+    return xaChkBinderUniqLoop(tail(ps));
   } else {
     return xaChkBinderUniqLoop(tail(ps));
   }
@@ -3170,6 +3180,8 @@ export function xaChkLamHdrTypes(lh: unknown): unknown {
   const _nv = xaChkBinderNotValuesLoop(ps);
   if ((al_truthy(nth(2n, lh)) && al_truthy(xaLamRetHasUniqP(nth(3n, lh))))) {
     throw new Error("Type error: uniqueness annotation ! is not supported in lambda/bind");
+  } else if (al_truthy(nth(2n, lh))) {
+    return xaBorChkNotHere(nth(3n, lh));
   } else {
     return true;
   }

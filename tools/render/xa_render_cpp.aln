@@ -1305,6 +1305,7 @@
          (args (if (pairp expr) (cdr expr) nil))
          (n (xar-proper-list-len args)))
     (cond
+      ((xar-t18-predicate-p expr) (xar-t18-expr expr env stbl "cpp"))
       ((null expr) "false")
       ((and (not local) (equal hn "not") (fx= n 1))
        (cat "(!" (xar-cpp-wrap-recv (xar-cpp-render-cond (car args) env stbl)) ")"))
@@ -2255,6 +2256,7 @@
 ;; Render any Alien expression in value position to a C++20 expression string.
 (def xar-cpp-render-expr (expr env stbl)
   (cond
+    ((xar-t18-marker-p expr) (xar-t18-expr expr env stbl "cpp"))
     ((null expr) "nullptr")
     ((and (eq expr t) (null (get (xar-env-rmap env) "t"))) "true")
     ((numberp expr) (xar-cpp-int-lit expr))

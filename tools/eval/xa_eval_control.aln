@@ -834,6 +834,10 @@
               nil)))
          ((eq hd 'or)
           (xae-match-or-pats pargs val lenv genv))
+         ((xae-t18-rec-pat-p pat)
+          (xae-t18-match-record pat val lenv genv))
+         ((xae-t18-ty-pat-p pat)
+          (xae-t18-match-type pat val lenv genv))
          (t (xae-match-constructor hd pargs val lenv genv)))))))
 
 ;; Checks a sequence of sub-patterns for duplicate bound variable names.
@@ -876,6 +880,8 @@
          ((or (eq hd 'quote) (eq hd '__xa_vec_lit))
           (if (xae-proper-list-p pargs) seen (xae-raise "match: invalid pattern list")))
          ((eq hd 'or) (xae-pat-check-dups-or pargs genv seen seen))
+         ((xae-t18-rec-pat-p pat) (xae-t18-pat-dups-rec pat genv seen))
+         ((xae-t18-ty-pat-p pat) (xae-pat-check-dups (car (xae-t18-parse-ty-pat pat)) genv seen))
          (t (xae-pat-check-dups-list pargs genv seen)))))))
 
 ;; Collects the variables one or-pattern alternative binds (a nested or-pattern contributes its first
@@ -890,6 +896,8 @@
          (if (not (null st)) acc (put acc pat t)))))
     ((or (not (pairp pat)) (not (symbolp (car pat)))) acc)
     ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) acc)
+    ((xae-t18-rec-pat-p pat) (xae-t18-pat-or-vars-rec pat genv acc))
+    ((xae-t18-ty-pat-p pat) (if (pairp (cdr pat)) (xae-pat-or-vars (cadr pat) genv acc) acc))
     ((eq (car pat) 'or)
      (if (pairp (cdr pat)) (xae-pat-or-vars (cadr pat) genv acc) acc))
     (t (xae-pat-or-vars-list (cdr pat) genv acc))))
@@ -922,6 +930,8 @@
   (cond
     ((or (not (pairp pat)) (not (symbolp (car pat)))) t)
     ((or (eq (car pat) 'quote) (eq (car pat) '__xa_vec_lit)) t)
+    ((xae-t18-ty-pat-p pat) (if (pairp (cdr pat)) (xae-pat-check-ors (cadr pat) genv) t))
+    ((xae-t18-rec-pat-p pat) (xae-pat-check-ors-list (cdr (xae-t18-rec-extract-items (cdr pat) nil nil)) genv))
     (t
      (progn
        (if (eq (car pat) 'or)
@@ -955,20 +965,21 @@
           (t (vec pat t (cadr crest) (cddr crest))))
         (vec pat nil t crest)))))
 
-;; Validates all match arms up front for syntax, duplicate binders, and unreachable arms after ADT wildcards.
-(def xae-validate-match-clauses (cls genv is-adt)
+;; Validates all match arms up front for syntax, duplicate binders, T18 patterns, and unreachable arms after ADT wildcards.
+(def xae-validate-match-clauses (cls genv is-adt tpset)
   (cond
     ((null cls) t)
     ((not (pairp cls)) (xae-raise "Malformed match clauses"))
     (t
      (let* ((sc (xae-split-match-clause (car cls)))
             (pat (at sc 0))
-            (npat (xae-norm-top-pat pat is-adt)))
+            (npat (xae-norm-top-pat pat (eq is-adt t))))
        (xae-pat-check-dups npat genv (map))
        (xae-pat-check-ors npat genv)
-       (if (and is-adt (not (at sc 1)) (eq npat '_) (pairp (cdr cls)))
+       (xae-t18-validate-pat-rt npat (xae-genv-structs genv) tpset nil)
+       (if (and (eq is-adt t) (not (at sc 1)) (eq npat '_) (pairp (cdr cls)))
          (xae-raise "Match error: unreachable arm after wildcard")
-         (xae-validate-match-clauses (cdr cls) genv is-adt))))))
+         (xae-validate-match-clauses (cdr cls) genv is-adt tpset))))))
 
 ;; Evaluates match arms in order with explicit unboxed depth `d`, preserving tail-call optimization for arm bodies.
 (def xae-eval-match-clauses-d (scrut cls lenv genv is-adt (d i64)) (!io !fs !net !exec !actors !jit !try)
@@ -981,20 +992,21 @@
             (hasg (at sc 1))
             (guard (at sc 2))
             (body (at sc 3))
-            (res (xae-match-pat (xae-norm-top-pat pat is-adt) scrut lenv genv)))
+            (res (xae-match-pat (xae-norm-top-pat pat (eq is-adt t)) scrut lenv genv)))
        (cond
          ((null res)
           (xae-eval-match-clauses-d scrut (cdr cls) lenv genv is-adt d))
          (t
-          (let ((mg (if (and (fx= (xae-genv-hot-redef genv) 0) (xae-lenv-has-hot-bi-p (cdr res) lenv))
-                      (put genv 16 1)
-                      genv)))
-            (if (not hasg)
-              (if (null body) (values nil mg) (xae-eval-seq-d body (cdr res) mg d))
-              (bind (gv ng) (xae-eval-nt-d guard (cdr res) mg d)
-                (if gv
-                  (if (null body) (values nil ng) (xae-eval-seq-d body (cdr res) ng d))
-                  (xae-eval-match-clauses-d scrut (cdr cls) lenv ng is-adt d)))))))))))
+          (bind (alenv ng0) (xae-t18-finish-arm-d (cdr res) lenv genv d)
+            (let ((mg (if (and (fx= (xae-genv-hot-redef ng0) 0) (xae-lenv-has-hot-bi-p alenv lenv))
+                        (put ng0 16 1)
+                        ng0)))
+              (if (not hasg)
+                (if (null body) (values nil mg) (xae-eval-seq-d body alenv mg d))
+                (bind (gv ng) (xae-eval-nt-d guard alenv mg d)
+                  (if gv
+                    (if (null body) (values nil ng) (xae-eval-seq-d body alenv ng d))
+                    (xae-eval-match-clauses-d scrut (cdr cls) lenv ng is-adt d))))))))))))
 
 ;; Recognizes built-in Alien type names and reserved keywords that cannot be used as generic type parameters.
 (def xae-known-type-sym-p (sym)

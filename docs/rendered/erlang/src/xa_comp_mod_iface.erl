@@ -1716,47 +1716,51 @@ xa_xif_record_xu(Name, Pu, Mod) ->
 %% Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
 %% A Wave-T9B length-indexed vector (`(f64-vec 16)` .. `(u8-vec 16)`, and their `!`-unique spellings) counts:
 %% its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
-%% `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head.
+%% `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head. A Wave-T18 `&` borrow type counts
+%% too, so an importer learns the borrow slot from the raw signature.
 xa_xif_raw_has_param_p(Stk, Stypes) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> nil;
         false ->
             X = al_car(Stk),
             Rem = al_cdr(Stk),
-            case ((is_list(X) andalso X =/= []) andalso is_atom(al_car(X)) andalso al_pairp(al_cdr(X))) of
-                true -> Hs = string:lowercase(al_str(al_car(X))),
-                case ((Hs =:= "vec") orelse
-                    (Hs =:= "!vec") orelse
-                    (Hs =:= "list") orelse
-                    (Hs =:= "pvec") orelse
-                    (Hs =:= "map") orelse
-                    (Hs =:= "!map") orelse
-                    (Hs =:= "pair") orelse
-                    (Hs =:= "slice") orelse
-                    (Hs =:= "fn") orelse
-                    (Hs =:= "?") orelse
-                    (Hs =:= "tuple") orelse
-                    (Hs =:= "future") orelse
-                    (Hs =:= "values")) of
-                    true -> true;
-                    false -> case al_truthy(xa_xif_lenvec_head_p(Hs)) of
+            case al_truthy(xa_bor_type_p(X)) of
+                true -> true;
+                false -> case ((is_list(X) andalso X =/= []) andalso is_atom(al_car(X)) andalso al_pairp(al_cdr(X))) of
+                    true -> Hs = string:lowercase(al_str(al_car(X))),
+                    case ((Hs =:= "vec") orelse
+                        (Hs =:= "!vec") orelse
+                        (Hs =:= "list") orelse
+                        (Hs =:= "pvec") orelse
+                        (Hs =:= "map") orelse
+                        (Hs =:= "!map") orelse
+                        (Hs =:= "pair") orelse
+                        (Hs =:= "slice") orelse
+                        (Hs =:= "fn") orelse
+                        (Hs =:= "?") orelse
+                        (Hs =:= "tuple") orelse
+                        (Hs =:= "future") orelse
+                        (Hs =:= "values")) of
                         true -> true;
-                        false -> case (Hs =:= "struct") of
-                            true -> xa_xif_raw_has_param_p(Rem, Stypes);
-                            false -> Tm = case (Stypes =:= nil orelse Stypes =:= []) of
-                                true -> nil;
-                                false -> xa_sb_get_val((" ?typmeta:" ++ Hs), Stypes)
-                            end,
-                            case ((not (Tm =:= nil orelse Tm =:= [])) andalso (al_nth(0, Tm) > 0)) of
-                                true -> true;
-                                false -> xa_xif_raw_has_param_p(xa_rev_prepend(al_cdr(X), Rem), Stypes)
+                        false -> case al_truthy(xa_xif_lenvec_head_p(Hs)) of
+                            true -> true;
+                            false -> case (Hs =:= "struct") of
+                                true -> xa_xif_raw_has_param_p(Rem, Stypes);
+                                false -> Tm = case (Stypes =:= nil orelse Stypes =:= []) of
+                                    true -> nil;
+                                    false -> xa_sb_get_val((" ?typmeta:" ++ Hs), Stypes)
+                                end,
+                                case ((not (Tm =:= nil orelse Tm =:= [])) andalso (al_nth(0, Tm) > 0)) of
+                                    true -> true;
+                                    false -> xa_xif_raw_has_param_p(xa_rev_prepend(al_cdr(X), Rem), Stypes)
+                                end
                             end
                         end
+                    end;
+                    false -> case (is_list(X) andalso X =/= []) of
+                        true -> xa_xif_raw_has_param_p([al_car(X) | al_cons(al_cdr(X), Rem)], Stypes);
+                        false -> xa_xif_raw_has_param_p(Rem, Stypes)
                     end
-                end;
-                false -> case (is_list(X) andalso X =/= []) of
-                    true -> xa_xif_raw_has_param_p([al_car(X) | al_cons(al_cdr(X), Rem)], Stypes);
-                    false -> xa_xif_raw_has_param_p(Rem, Stypes)
                 end
             end
     end.
@@ -1868,7 +1872,8 @@ xa_xif_apply_sig_if(Name, Stub0, Ifm, Mod) ->
         false -> xa_str_list_to_avl(Fneff, nil)
     end,
     Rawparams = al_nth(2, Stub),
-    Pu = xa_parse_param_uniques(Rawparams, nil, nil),
+    Pu0 = xa_parse_param_uniques(Rawparams, nil, nil),
+    Pu = al_cons(xa_bor_cap60(al_car(Pu0), 0, nil), al_cdr(Pu0)),
     Params = xa_xif_sanitize_params(Rawparams, Stypes, Fntpset, Name, nil),
     Pr = xa_parse_typed_params_tp(Params, Stypes, Fntpset, nil, nil, nil, nil, nil),
     Sig = xa_split_defun_sig(al_cdr(al_cdr(al_cdr(Stub)))),
@@ -1939,10 +1944,14 @@ xa_xif_apply_sig_if(Name, Stub0, Ifm, Mod) ->
                     end
             end
     end,
-    Mod1 = xa_xif_record_xu(
+    Mod1 = xa_bor_record_xb(
         Name,
         al_car(Pu),
-        xa_scan_record_fnmeta(Sname, al_cons(al_cdr(Pu), al_car(Pu)), Runiq, nil, Mod)
+        xa_xif_record_xu(
+            Name,
+            al_car(Pu),
+            xa_scan_record_fnmeta(Sname, al_cons(al_cdr(Pu), al_car(Pu)), Runiq, nil, Mod)
+        )
     ),
     Mod2 = xa_xif_put_extft(Name, al_nth(1, Pr), Rtype, al_nth(2, Pr), Mod1),
     Mod3 = case (Sname =:= Name) of
