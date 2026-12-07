@@ -1096,22 +1096,22 @@
                             (crypto-wl-f64 crypto "sha3_256_16k" "alien")
                             (crypto-wl-f64 crypto "sha3_256_16k" "openssl")
                             (crypto-wl-f64 crypto "sha3_256_16k" "go"))))
-           (pqc-sub (cat "ops/s" mdot-sep "Higher is better" mdot-sep "Pinned 1-core Genoa" mdot-sep "New & hardening"))
-           (cls-sub (cat "MB/s" mdot-sep "Higher is better" mdot-sep "16" (u-ndash) "64 KiB" mdot-sep "New & hardening"))
+           (pqc-sub (cat "ML-KEM-768 & ML-DSA-65" mdot-sep "Higher is better"))
+           (cls-sub (cat "Hashes & AEAD" mdot-sep "Higher is better"))
            (pqc-badge (build-crypto-pqc-badge pqc-rows mdot-sep))
            (cls-badge (build-crypto-classical-badge crypto mdot-sep)))
       (append
-        (resp-custom-pair bench-dir "crypto-1" "Post-Quantum Crypto: ML-KEM-768 & ML-DSA-65"
+        (resp-custom-pair bench-dir "crypto-1" "Post-Quantum Crypto (ops/s)"
           "Pinned 1-core Genoa ops/s comparing Alien -O2 against OpenSSL and Go on ML-KEM-768 and ML-DSA-65 verify."
           (lambda (acc)
-            (let* ((hstep (emit-crypto-header "Post-Quantum Crypto: ML-KEM-768 & ML-DSA-65" pqc-sub acc))
+            (let* ((hstep (emit-crypto-header "Post-Quantum Crypto (ops/s)" pqc-sub acc))
                    (lstep (emit-crypto-legend (car hstep) ossl-lbl go-lbl (cdr hstep)))
                    (rstep (emit-crypto-rows pqc-rows (car lstep) (crypto-rows-vmax pqc-rows nil) fmt-crypto-ops (cdr lstep))))
               (bresp/resp-emit-badge pqc-badge (car rstep) (cdr rstep)))))
-        (resp-custom-pair bench-dir "crypto-2" "Classical Hashes & AEAD Throughput"
+        (resp-custom-pair bench-dir "crypto-2" "Classical Crypto (MB/s)"
           "Pinned 1-core Genoa MB/s comparing Alien -O2 against OpenSSL and Go on AES-128-GCM, SHA-256, ChaCha20-Poly1305, and SHA3-256."
           (lambda (acc)
-            (let* ((hstep (emit-crypto-header "Classical Hashes & AEAD Throughput" cls-sub acc))
+            (let* ((hstep (emit-crypto-header "Classical Crypto (MB/s)" cls-sub acc))
                    (lstep (emit-crypto-legend (car hstep) ossl-lbl go-lbl (cdr hstep)))
                    (rstep (emit-crypto-rows cls-rows (car lstep) (crypto-rows-vmax cls-rows nil) fmt-crypto-mbs (cdr lstep))))
               (bresp/resp-emit-badge cls-badge (car rstep) (cdr rstep))))))))
