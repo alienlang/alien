@@ -916,8 +916,10 @@
   ;; values indistinguishable from rounding become zero (a genuine 1e-14 relative variance survives in small models).
   (def- residue-tol ((n i64) (p i64)) -> f64 (f64* 4.0e-16 (f64 (fx+ (fx+ n p) 2))))
 
-  ;; True when |x| is within the residue tolerance of its rounding envelope.
-  (def- residue? ((x f64) (env f64) (tol f64)) -> bool (not (f64> (d/ctrl-abs x) (f64* tol env))))
+  ;; True when |x| is within the residue tolerance of its rounding envelope; a NaN or infinite value or envelope is
+  ;; never residue, so an overflowed bound cannot settle a coordinate.
+  (def- residue? ((x f64) (env f64) (tol f64)) -> bool
+    (and (d/ctrl-finite? x) (d/ctrl-finite? env) (not (f64> (d/ctrl-abs x) (f64* tol env)))))
 
   ;; True when every entry of row i is residue of its envelope, as an exactly zero variance forces (Cauchy-Schwarz).
   (def- row-residue? ((v f64-vec) (env f64-vec) (tol f64) (n i64) (i i64) (j i64)) -> bool
@@ -1022,7 +1024,8 @@
                       (t (f64* (f64/ e (f64sqrt dj)) (f64sqrt di))))))
         (weighted-row env n i (fx+ j 1) (f64+ acc x)))))
 
-  ;; True when a noise shadow entry still holds noisy-channel variance: above residue of its envelope, or unknown.
+  ;; True when a noise shadow entry still holds noise variance (a noisy channel or Q): above residue of its envelope,
+  ;; or unknown.
   (def- shadow-held? ((x f64) (env f64) (tol f64)) -> bool
     (not (and (d/ctrl-finite? x) (d/ctrl-finite? env) (not (f64> x (f64* tol env))))))
 
@@ -1033,16 +1036,17 @@
              (z (or (not (f64= (f64-vec-ref q k) 0.0)) (shadow-held? (f64-vec-ref sh k) (f64-vec-ref se k) tol))))
         (shadow-lanes q sh se tol n (u8-vec-set out i (if z 1 0)) (fx+ i 1)))))
 
-  ;; Diffuse-path prediction: pred-cov-exact's decision, also keeping coordinates whose shadow holds variance from a
-  ;; noisy channel; the majorant moves by F M F' plus the step's rounding and the shadow by F N F'.
+  ;; Diffuse-path prediction: pred-cov-exact's decision, also keeping coordinates whose shadow holds noise variance;
+  ;; the majorant moves by F M F' plus the step's rounding and the shadow by F N F' + Q, since process noise is noise
+  ;; variance too (C - N moves by the same congruence, so 0 <= N <= C holds by induction).
   (def- predict-tracked ((m SsmData) (f f64-vec) (cf f64-vec) (mf f64-vec) (nf f64-vec) (n i64)) -> Tracked
     (if (fx= (f64-vec-len mf) 0) (vec (predict-cov m f cf n) mf nf)
       (let* ((nn (fx* n n)) (q (at m 4)) (tol (residue-tol n (at m 1))) (af (magnitudes f (f64-vec-make nn 0.0) 0))
-             (v (pred-cov f cf q n))
-             (env (f64-vec-add (sandwich af (magnitudes cf (f64-vec-make nn 0.0) 0) n n) (magnitudes q (f64-vec-make nn 0.0) 0)))
+             (aq (magnitudes q (f64-vec-make nn 0.0) 0)) (v (pred-cov f cf q n))
+             (env (f64-vec-add (sandwich af (magnitudes cf (f64-vec-make nn 0.0) 0) n n) aq))
              (mp (f64-vec-add (d/mat-symmetrize (sandwich f mf n n) n) (gershgorin env n (f64-vec-make nn 0.0) 0)))
-             (sh (d/mat-symmetrize (sandwich f nf n n) n))
-             (keep (shadow-lanes q sh (sandwich af (magnitudes nf (f64-vec-make nn 0.0) 0) n n) tol n (u8-vec-make n 0) 0)))
+             (sh (pred-cov f nf q n))
+             (keep (shadow-lanes q sh (f64-vec-add (sandwich af (magnitudes nf (f64-vec-make nn 0.0) 0) n n) aq) tol n (u8-vec-make n 0) 0)))
         (if (d/ctrl-vec-finite? env)
           (let ((flags (residue-rows v env v env keep tol n (u8-vec-make n 0) 0)))
             (vec (zero-rows v flags n (f64-vec-make nn 0.0) 0 nn) (zero-rows mp flags n (f64-vec-make nn 0.0) 0 nn)
@@ -1105,8 +1109,8 @@
            (scalar-cov c gain col s diffuse bound rows z (f64-vec-set (f64-vec-set out k v) kt v) i (fx+ j 1))))))
 
   ;; Joint coordinates a noiseless scalar update keeps: channels with positive noise; coordinates whose majorant is
-  ;; unknown (overflowed); coordinates with a held noise shadow (variance from a noisy channel, which no observation
-  ;; determines); and coordinates the update did not cancel to 1e-10 of its own operands (the diffuse rank tolerance),
+  ;; unknown (overflowed); coordinates with a held noise shadow (variance a noisy channel or Q contributed and the
+  ;; update kept); and coordinates the update did not cancel to 1e-10 of its own operands (the diffuse rank tolerance),
   ;; where a large majorant only reflects an ill-conditioned gain, not an exact zero.
   (def- kept-lanes ((m SsmData) (v f64-vec) (ae f64-vec) (mj f64-vec) (sh f64-vec) (se f64-vec) (tol f64) (rows i64) (out !u8-vec)
                     (i i64)) -> u8-vec
@@ -1127,8 +1131,8 @@
   (def- majorant-tol () -> f64 4.440892098500626e-16)
 
   ;; Scalar update of the joint finite covariance. The rounding majorant (semidefinite bound on the accumulated error,
-  ;; empty for models without a noiseless channel) and the noise shadow (the part due to noisy channels) move by the
-  ;; same congruence E X E', E = I - K e_z', the majorant also gaining the step's Gershgorin rounding. A noiseless
+  ;; empty for models without a noiseless channel) and the noise shadow (the part due to noisy channels and Q) move by
+  ;; the same congruence E X E', E = I - K e_z', the majorant also gaining the step's Gershgorin rounding. A noiseless
   ;; update settles a coordinate to an exact zero row and column when its variance is within tol of the majorant,
   ;; which carries rounding inherited from earlier frames, every row entry is within the Loewner bound, and the
   ;; coordinate is not kept (kept-lanes). A nonfinite envelope poisons the covariance so the caller reports overflow.
