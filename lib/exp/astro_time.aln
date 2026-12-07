@@ -28,6 +28,98 @@
   ;; Builds a small packed output without a list conversion.
   (defmacro fp2 (a b) `(f64-vec-set (f64-vec-set (f64-vec-make 2 0.0) 0 ,a) 1 ,b))
 
+  ;; Packs the published coefficients into an immutable little-endian binary64 table.
+  (defmacro pack (&rest xs)
+    (let ((loop (lambda (self ys acc)
+                  (if (null ys) (bytes-concat (reverse acc))
+                    (self self (cdr ys) (cons (bytes-u64 (f64->bits (car ys))) acc))))))
+      (loop loop xs nil)))
+
+  ;; Trig fast path shared by the astronomy modules (each keeps this private copy, since none exports helpers): the
+  ;; exp.ml.math_pure constants, as quadrant weights (sine at bytes o and o + 8, cosine at o + 16 and o + 24, for
+  ;; o = 16 (k mod 4)), the sine and cosine kernel coefficients, then the Cody-Waite reduction constants after 2/pi
+  ;; (a literal in trig-reduce-at). Trailing pad words only make a distinct literal (see with-sincos2).
+  (defmacro trig-tab (&rest pad)
+    `(pack 1.0 0.0 0.0 1.0 -1.0 0.0 0.0 -1.0 1.0 0.0 0.008333333333333331 -0.00019841269841265063
+           2.755731921933705e-06 -2.505210623165715e-08 1.6058531486513813e-10 -7.586688955864934e-13
+           -0.16666666666666666 1.0 0.5 0.041666666666666664 -0.0013888888888887398 2.4801587298764788e-05
+           -2.7557317271175225e-07 2.087614613858505e-09 -1.1382622252384216e-11 6755399441055744.0
+           1.5707963267341256 6.077100506506192e-11 1.0e-7 1099511627776.0 5.551115123125783e-17 ,@pad))
+
+  ;; Kernel constant i of a trig-tab literal bound once to tab; a constant offset loads without a bounds check.
+  (defmacro trig-c (tab i) `(bytes-f64-at ,tab ,(fx+ 80 (fx* 8 i))))
+
+  ;; math_pure's sin(r + dr) kernel for |r| <= pi/4: the same operations, Estrin order and roundings (products by a
+  ;; kernel constant are written constant first, which is exact for these finite operands and saves register copies).
+  (defmacro sin-kern (tab r dr)
+    `(let* ((z# (f64* ,r ,r)) (v# (f64* (f64* ,r ,r) ,r)) (z2# (f64* z# z#))
+            (p# (f64+ (f64+ (trig-c ,tab 0) (f64* (trig-c ,tab 1) z#))
+                      (f64* (f64+ (f64+ (trig-c ,tab 2) (f64* (trig-c ,tab 3) z#))
+                                  (f64* (f64+ (trig-c ,tab 4) (f64* (trig-c ,tab 5) z#)) z2#))
+                            z2#))))
+       (f64+ ,r (f64+ (f64* (trig-c ,tab 6) v#)
+                      (f64+ (f64* (f64* v# z#) p#)
+                            (f64* ,dr (f64- (trig-c ,tab 7) (f64* (trig-c ,tab 8) (f64* ,r ,r)))))))))
+
+  ;; math_pure's cos(r + dr) kernel for |r| <= pi/4, including its exact 1 - r^2/2 split.
+  (defmacro cos-kern (tab r dr)
+    `(let* ((z# (f64* ,r ,r)) (z2# (f64* z# z#))
+            (q# (f64+ (f64+ (trig-c ,tab 9) (f64* (trig-c ,tab 10) z#))
+                      (f64* (f64+ (f64+ (trig-c ,tab 11) (f64* (trig-c ,tab 12) z#))
+                                  (f64* (f64+ (trig-c ,tab 13) (f64* (trig-c ,tab 14) z#)) z2#))
+                            z2#)))
+            (w# (f64- (trig-c ,tab 7) (f64* (trig-c ,tab 8) z#))))
+       (f64+ w# (f64+ (f64- (f64- (trig-c ,tab 7) w#) (f64* (trig-c ,tab 8) z#)) (f64- (f64* q# z2#) (f64* ,r ,dr))))))
+
+  ;; math_pure's 2-part Cody-Waite reduction of the variable x by pi/2. When math_pure itself takes this path (its own
+  ;; tests, 2^-54 <= x^2 < 2^40 in binary64, which is |x| < 2^20 and not tiny, with a reduced argument that is not tiny;
+  ;; below pi/4 the reduction has k = 0 and reproduces math_pure's direct kernels), binds y + dr and o = 16 (k mod 4)
+  ;; for fast; any other x evaluates slow. x meets only literals and f64 arithmetic, never a table load, so a def-
+  ;; parameter passed as x keeps the unboxed f64 calling convention.
+  (defmacro trig-reduce-at (tab x y dr o fast slow)
+    `(let* ((ks# (f64+ (f64* 0.6366197723675814 ,x) (trig-c ,tab 15))) (kd# (f64- ks# (trig-c ,tab 15)))
+            (p# (f64* (trig-c ,tab 16) kd#)) (t0# (f64- ,x p#)) (w# (f64* (trig-c ,tab 17) kd#)) (y# (f64- t0# w#))
+            (tt# (f64* (trig-c ,tab 18) kd#)) (z# (f64* ,x ,x)))
+       (if (and (f64< z# (trig-c ,tab 19)) (not (f64< z# (trig-c ,tab 20)))
+                (f64> (f64* (f64- y# tt#) (f64+ tt# y#)) 0.0))
+         (let ((,y y#) (,dr (f64- (f64- t0# y#) w#)) (,o (fxshl (fxand (f64->int kd#) 3) 4))) ,fast)
+         ,slow)))
+
+  ;; trig-reduce-at for any expression x, evaluated once. A variable is used in place: rebinding a def- parameter
+  ;; would take it out of the unboxed f64 calling convention and box it at every call.
+  (defmacro trig-reduce (tab x y dr o fast slow)
+    (if (symbolp x) `(trig-reduce-at ,tab ,x ,y ,dr ,o ,fast ,slow)
+      `(let ((x# ,x)) (trig-reduce-at ,tab x# ,y ,dr ,o ,fast ,slow))))
+
+  ;; Quadrant-weighted kernel sum at weight offset o, exactly as math_pure combines its two kernels.
+  (defmacro trig-w (tab sk ck o)
+    `(f64+ (f64* ,sk (bytes-f64-at ,tab ,o)) (f64* ,ck (bytes-f64-at ,tab (fx+ ,o 8)))))
+
+  ;; Binds s and c to exactly m/sin and m/cos of x with one shared reduction and kernel pair, then evaluates body;
+  ;; an x outside math_pure's reduction path evaluates slow, which must reach the library itself.
+  (defmacro with-sincos (x s c body slow)
+    `(let ((tab# (trig-tab)))
+       (trig-reduce tab# ,x y# dr# o#
+         (let* ((sk# (sin-kern tab# y# dr#)) (ck# (cos-kern tab# y# dr#))
+                (,s (trig-w tab# sk# ck# o#)) (,c (trig-w tab# sk# ck# (fx+ o# 16))))
+           ,body)
+         ,slow)))
+
+  ;; Two independent with-sincos evaluations with interleaved kernels for instruction-level parallelism; body runs
+  ;; only when both arguments take the fused path, slow otherwise. The second argument reads a distinct padded copy of
+  ;; the constants, so each kernel reloads its own instead of one shared set staying live (and spilling) across both.
+  (defmacro with-sincos2 (x1 x2 s1 c1 s2 c2 body slow)
+    `(let ((tab# (trig-tab)) (tab2# (trig-tab 0.0)))
+       (trig-reduce tab# ,x1 y1# dr1# o1#
+         (trig-reduce tab2# ,x2 y2# dr2# o2#
+           (let* ((sk1# (sin-kern tab# y1# dr1#)) (sk2# (sin-kern tab2# y2# dr2#))
+                  (ck1# (cos-kern tab# y1# dr1#)) (ck2# (cos-kern tab2# y2# dr2#))
+                  (,s1 (trig-w tab# sk1# ck1# o1#)) (,s2 (trig-w tab2# sk2# ck2# o2#))
+                  (,c1 (trig-w tab# sk1# ck1# (fx+ o1# 16))) (,c2 (trig-w tab2# sk2# ck2# (fx+ o2# 16))))
+             ,body)
+           ,slow)
+         ,slow)))
+
   ;; Checks the raw layout before using either accessor, then enforces two-sum normalization.
   (def (astro-jd-valid? a) ((raw a)) -> bool
     (and (astrojd-p raw)
@@ -238,34 +330,12 @@
           (f64/ (horner cy 0.00001882 -0.00009344 1.39667721 4612.15739966 0.014506) 1296000.0)))))
       (r/Err "astro: invalid UT1 or TT")))
 
-  ;; Packs the published coefficients into an immutable little-endian binary64 table.
-  (defmacro pack (&rest xs)
-    (let ((loop (lambda (self ys acc)
-                  (if (null ys) (bytes-concat (reverse acc))
-                    (self self (cdr ys) (cons (bytes-u64 (f64->bits (car ys))) acc))))))
-      (loop loop xs nil)))
-
   ;; Converts arcseconds to radians without wrapping a signed correction.
   (defmacro as-rad (x) `(f64* 4.84813681109536e-6 ,x))
 
   ;; Reduces the linear fundamental arguments before forming their harmonics.
   (def- delaunay ((u f64) (base f64) (rate f64)) -> f64
     (let ((turns (f64/ (f64+ base (f64* rate u)) 1296000.0))) (wrap-turn turns)))
-
-  ;; The table is traversed smallest terms first; the two accumulators share one phase evaluation.
-  (def- nut-sum ((tab str) (i i64) (u f64) (l f64) (lp f64) (f f64) (d f64) (om f64)
-                (p f64) (e f64)) -> f64-vec
-    (if (fx< i 0)
-      (fp2 (as-rad (f64+ (f64* p 1.0e-7) -0.000135)) (as-rad (f64+ (f64* e 1.0e-7) 0.000388)))
-      (let* ((a (f64+ (f64+ (f64+ (f64+ (f64* (bytes-f64-at tab i) l)
-                        (f64* (bytes-f64-at tab (fx+ i 8)) lp)) (f64* (bytes-f64-at tab (fx+ i 16)) f))
-                        (f64* (bytes-f64-at tab (fx+ i 24)) d)) (f64* (bytes-f64-at tab (fx+ i 32)) om)))
-             (s (m/sin a)) (c (m/cos a))
-             (dp (f64+ (f64* (f64+ (bytes-f64-at tab (fx+ i 40)) (f64* u (bytes-f64-at tab (fx+ i 48)))) s)
-                       (f64* (bytes-f64-at tab (fx+ i 56)) c)))
-             (de (f64+ (f64* (f64+ (bytes-f64-at tab (fx+ i 64)) (f64* u (bytes-f64-at tab (fx+ i 72)))) c)
-                       (f64* (bytes-f64-at tab (fx+ i 80)) s))))
-        (nut-sum tab (fx- i 88) u l lp f d om (f64+ p dp) (f64+ e de)))))
 
   ;; IAU 2000B luni-solar table from ERFA nut00b; see ASTRO-NOTICES.md.
   (defmacro nut-table ()
@@ -348,9 +418,52 @@
       -1.0 0.0 0.0 0.0 2.0 1405.0 0.0 4.0 -610.0 0.0 2.0
       1.0 1.0 2.0 -2.0 2.0 1290.0 0.0 0.0 -556.0 0.0 0.0))
 
+  ;; Phase of the nutation row at byte offset i, summed in the published multiplier order.
+  (defmacro nut-arg (tab i l lp f d om)
+    `(f64+ (f64+ (f64+ (f64+ (f64* (bytes-f64-at ,tab ,i) ,l) (f64* (bytes-f64-at ,tab (fx+ ,i 8)) ,lp))
+                       (f64* (bytes-f64-at ,tab (fx+ ,i 16)) ,f))
+                 (f64* (bytes-f64-at ,tab (fx+ ,i 24)) ,d))
+           (f64* (bytes-f64-at ,tab (fx+ ,i 32)) ,om)))
+
+  ;; Longitude term of the row at byte offset i.
+  (defmacro nut-dp (tab i u s c)
+    `(f64+ (f64* (f64+ (bytes-f64-at ,tab (fx+ ,i 40)) (f64* (bytes-f64-at ,tab (fx+ ,i 48)) ,u)) ,s)
+           (f64* (bytes-f64-at ,tab (fx+ ,i 56)) ,c)))
+
+  ;; Obliquity term of the row at byte offset i.
+  (defmacro nut-de (tab i u s c)
+    `(f64+ (f64* (f64+ (bytes-f64-at ,tab (fx+ ,i 64)) (f64* (bytes-f64-at ,tab (fx+ ,i 72)) ,u)) ,c)
+           (f64* (bytes-f64-at ,tab (fx+ ,i 80)) ,s)))
+
+  ;; Library-trig step for a row outside the fused fast path, then back to the main loop.
+  (def- nut-slow ((r i64) (u f64) (l f64) (lp f64) (f f64) (d f64) (om f64) (p f64) (e f64) (a f64)) -> f64-vec
+    (let* ((tab (nut-table)) (i (fx* 88 r)) (s (m/sin a)) (c (m/cos a)))
+      (nut-sum (fx- r 1) u l lp f d om (f64+ p (nut-dp tab i u s c)) (f64+ e (nut-de tab i u s c)))))
+
+  ;; One row through the fused path (or nut-slow), then back to the paired loop.
+  (def- nut-one ((r i64) (u f64) (l f64) (lp f64) (f f64) (d f64) (om f64) (p f64) (e f64)) -> f64-vec
+    (let* ((tab (nut-table)) (i (fx* 88 r)) (a (nut-arg tab i l lp f d om)))
+      (with-sincos a s c
+        (nut-sum (fx- r 1) u l lp f d om (f64+ p (nut-dp tab i u s c)) (f64+ e (nut-de tab i u s c)))
+        (nut-slow r u l lp f d om p e a))))
+
+  ;; Sums the 77 rows smallest terms first (row 76 down to 0), two rows per step so their independent phase
+  ;; evaluations overlap; the accumulation order is unchanged.
+  (def- nut-sum ((r i64) (u f64) (l f64) (lp f64) (f f64) (d f64) (om f64) (p f64) (e f64)) -> f64-vec
+    (cond
+      ((fx< r 0) (fp2 (as-rad (f64+ (f64* p 1.0e-7) -0.000135)) (as-rad (f64+ (f64* e 1.0e-7) 0.000388))))
+      ((fx= r 0) (nut-one r u l lp f d om p e))
+      (t
+       (let* ((tab (nut-table)) (i (fx* 88 r)) (j (fx- i 88))
+              (a (nut-arg tab i l lp f d om)) (b (nut-arg tab j l lp f d om)))
+         (with-sincos2 a b s c sb cb
+           (let ((p1 (f64+ p (nut-dp tab i u s c))) (e1 (f64+ e (nut-de tab i u s c))))
+             (nut-sum (fx- r 2) u l lp f d om (f64+ p1 (nut-dp tab j u sb cb)) (f64+ e1 (nut-de tab j u sb cb))))
+           (nut-one r u l lp f d om p e))))))
+
   ;; Evaluates all 77 terms of the IAU 2000B short model and its fixed planetary offsets.
   (def- nutation ((u f64)) -> f64-vec
-    (nut-sum (nut-table) 6688 u
+    (nut-sum 76 u
       (delaunay u 485868.249036 1717915923.2178) (delaunay u 1287104.79305 129596581.0481)
       (delaunay u 335779.526232 1739527262.8478) (delaunay u 1072260.70369 1602961601.2090)
       (delaunay u 450160.398036 -6962890.5431) 0.0 0.0))
@@ -419,23 +532,37 @@
   (defmacro fa (u c &rest cs)
     `(wrap-turn (f64/ (horner ,u ,c ,@cs) 1296000.0)))
 
-  ;; Sums the complementary terms of the equation of the equinoxes, in arcseconds.
-  (def- eq-sum ((tab str) (i i64) (l f64) (lp f64) (f f64) (d f64)
-               (om f64) (ve f64) (ea f64) (pa f64) (acc f64)) -> f64
+  ;; Phase of the complementary-term row at byte offset i, summed in the published multiplier order.
+  (defmacro eq-arg (tab i l lp f d om ve ea pa)
+    `(f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64+ (f64* (bytes-f64-at ,tab ,i) ,l)
+                                               (f64* (bytes-f64-at ,tab (fx+ ,i 8)) ,lp))
+                                         (f64* (bytes-f64-at ,tab (fx+ ,i 16)) ,f))
+                                   (f64* (bytes-f64-at ,tab (fx+ ,i 24)) ,d))
+                             (f64* (bytes-f64-at ,tab (fx+ ,i 32)) ,om))
+                       (f64* (bytes-f64-at ,tab (fx+ ,i 40)) ,ve))
+                 (f64* (bytes-f64-at ,tab (fx+ ,i 48)) ,ea))
+           (f64* (bytes-f64-at ,tab (fx+ ,i 56)) ,pa)))
+
+  ;; Complementary term of the row at byte offset i from the sine and cosine of its phase.
+  (defmacro eq-term (tab i s c)
+    `(f64+ (f64* (bytes-f64-at ,tab (fx+ ,i 64)) ,s) (f64* (bytes-f64-at ,tab (fx+ ,i 72)) ,c)))
+
+  ;; Library-trig step for a complementary-term row outside the fused path, then back to eq-sum.
+  (def- eq-slow ((i i64) (l f64) (lp f64) (f f64) (d f64) (om f64) (ve f64) (ea f64) (pa f64) (acc f64) (b f64)) -> f64
+    (eq-sum (fx- i 80) l lp f d om ve ea pa (f64+ acc (eq-term (eq-table) i (m/sin b) (m/cos b)))))
+
+  ;; Sums the complementary terms of the equation of the equinoxes, in arcseconds, smallest first.
+  (def- eq-sum ((i i64) (l f64) (lp f64) (f f64) (d f64) (om f64) (ve f64) (ea f64) (pa f64) (acc f64)) -> f64
     (if (fx< i 0) acc
-      (let* ((a (f64+ (f64+ (f64+ (f64+ (f64* (bytes-f64-at tab i) l)
-                   (f64* (bytes-f64-at tab (fx+ i 8)) lp)) (f64* (bytes-f64-at tab (fx+ i 16)) f))
-                   (f64* (bytes-f64-at tab (fx+ i 24)) d)) (f64* (bytes-f64-at tab (fx+ i 32)) om)))
-             (b (f64+ (f64+ (f64+ a (f64* (bytes-f64-at tab (fx+ i 40)) ve))
-                         (f64* (bytes-f64-at tab (fx+ i 48)) ea)) (f64* (bytes-f64-at tab (fx+ i 56)) pa)))
-             (s (f64+ (f64* (bytes-f64-at tab (fx+ i 64)) (m/sin b))
-                  (f64* (bytes-f64-at tab (fx+ i 72)) (m/cos b)))))
-        (eq-sum tab (fx- i 80) l lp f d om ve ea pa (f64+ acc s)))))
+      (let* ((tab (eq-table)) (b (eq-arg tab i l lp f d om ve ea pa)))
+        (with-sincos b s c
+          (eq-sum (fx- i 80) l lp f d om ve ea pa (f64+ acc (eq-term tab i s c)))
+          (eq-slow i l lp f d om ve ea pa acc b)))))
 
   ;; Includes the sole order-one term in the IAU 2000 complementary series.
   (def- eect ((u f64)) -> f64
     (let ((om (fa u -0.00005939 0.0077022 7.4722 -6962890.5431 450160.398036)))
-      (as-rad (f64+ (eq-sum (eq-table) 2560
+      (as-rad (f64+ (eq-sum 2560
         (fa u -0.00024470 0.051635 31.8792 1717915923.2178 485868.249036)
         (fa u -0.00001149 0.000136 -0.5532 129596581.0481 1287104.793048)
         (fa u 0.00000417 -0.001037 -12.7512 1739527262.8478 335779.526232)
@@ -460,24 +587,27 @@
   (defmacro row (buf i x y z)
     `(f64-vec-set (f64-vec-set (f64-vec-set ,buf ,i ,x) ,(fx+ i 1) ,y) ,(fx+ i 2) ,z))
 
-  ;; Left-multiplies the final x rotation and writes the resulting SO(3) matrix in row-major order.
-  (def- finish-rotation ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64)
-                          (g f64) (h f64) (i f64) (eps f64)) -> f64-vec
-    (let* ((q (m/cos eps)) (s (m/sin eps))
-           (v (row (f64-vec-make 9 0.0) 0 a b c))
-           (v (row v 3 (f64- (f64* q d) (f64* s g)) (f64- (f64* q e) (f64* s h)) (f64- (f64* q f) (f64* s i)))))
-      (row v 6 (f64+ (f64* s d) (f64* q g)) (f64+ (f64* s e) (f64* q h)) (f64+ (f64* s f) (f64* q i)))))
+  ;; Writes the SO(3) matrix R1(-eps) R3(-psi) R1(phi) R3(gamma) in row-major order from the sines and cosines of the
+  ;; four Fukushima-Williams angles.
+  (def- fw-matrix ((sg f64) (cg f64) (sp f64) (cp f64) (ss f64) (cs f64) (s f64) (q f64)) -> f64-vec
+    (let* ((k (f64* cp sg)) (l (f64* cp cg)) (d (f64- (f64* ss cg) (f64* cs k))) (e (f64+ (f64* ss sg) (f64* cs l)))
+           (f (f64* cs sp)) (g (f64* sp sg)) (h (f64* -1.0 (f64* sp cg)))
+           (v (row (f64-vec-make 9 0.0) 0 (f64+ (f64* cs cg) (f64* ss k)) (f64- (f64* cs sg) (f64* ss l))
+                   (f64* -1.0 (f64* ss sp))))
+           (v (row v 3 (f64- (f64* q d) (f64* s g)) (f64- (f64* q e) (f64* s h)) (f64- (f64* q f) (f64* s cp)))))
+      (row v 6 (f64+ (f64* s d) (f64* q g)) (f64+ (f64* s e) (f64* q h)) (f64+ (f64* s f) (f64* q cp)))))
 
-  ;; Fukushima-Williams angles implement R1(-eps) R3(-psi) R1(phi) R3(gamma).
+  ;; Fukushima-Williams angles implement R1(-eps) R3(-psi) R1(phi) R3(gamma); the four sine/cosine pairs share two
+  ;; fused evaluations, and any angle outside the fused path takes the library values.
   (def- rotation ((u f64) (dp f64) (de f64)) -> f64-vec
-    (let* ((ga (as-rad (horner u 0.0000000260 -0.000002788 -0.00031238 0.4932044 10.556378 -0.052928)))
-           (ph (as-rad (horner u -0.0000000176 -0.000000440 0.00053289 0.0511268 -46.811016 84381.412819)))
-           (ps (f64+ dp (as-rad (horner u -0.0000000148 -0.000026452 -0.00018522 1.5584175 5038.481484 -0.041775))))
-           (cg (m/cos ga)) (sg (m/sin ga)) (cp (m/cos ph)) (sp (m/sin ph))
-           (cs (m/cos ps)) (ss (m/sin ps)) (k (f64* cp sg)) (l (f64* cp cg)))
-      (finish-rotation (f64+ (f64* cs cg) (f64* ss k)) (f64- (f64* cs sg) (f64* ss l)) (f64* -1.0 (f64* ss sp))
-        (f64- (f64* ss cg) (f64* cs k)) (f64+ (f64* ss sg) (f64* cs l)) (f64* cs sp)
-        (f64* sp sg) (f64* -1.0 (f64* sp cg)) cp (f64+ (obliquity u) de))))
+    (let ((ga (as-rad (horner u 0.0000000260 -0.000002788 -0.00031238 0.4932044 10.556378 -0.052928)))
+          (ph (as-rad (horner u -0.0000000176 -0.000000440 0.00053289 0.0511268 -46.811016 84381.412819)))
+          (ps (f64+ dp (as-rad (horner u -0.0000000148 -0.000026452 -0.00018522 1.5584175 5038.481484 -0.041775))))
+          (eps (f64+ (obliquity u) de)))
+      (with-sincos2 ga ph sg cg sp cp
+        (with-sincos2 ps eps ss cs s q (fw-matrix sg cg sp cp ss cs s q)
+          (fw-matrix sg cg sp cp (m/sin ps) (m/cos ps) (m/sin eps) (m/cos eps)))
+        (fw-matrix (m/sin ga) (m/cos ga) (m/sin ph) (m/cos ph) (m/sin ps) (m/cos ps) (m/sin eps) (m/cos eps)))))
 
   ;; ICRS/GCRS to the mean equator and equinox of date (IAU 2006 bias and precession).
   (def (astro-precession a) ((tt a)) -> (r/Result f64-vec str)

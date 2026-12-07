@@ -37,11 +37,17 @@
   (defmacro within (x a b)
     `(let ((v# ,x)) (and (or (f64> v# ,a) (f64= v# ,a)) (or (f64< v# ,b) (f64= v# ,b)))))
 
+  ;; Longitude bounds: conventional signed and unsigned longitudes, up to one revolution either way.
+  (defmacro longitude-in? (x) `(within ,x -6.283185307179586 6.283185307179586))
+
+  ;; Latitude bounds; the endpoints are valid physical poles, not numerical singularities.
+  (defmacro latitude-in? (x) `(within ,x -1.5707963267948966 1.5707963267948966))
+
   ;; Supports conventional signed and unsigned longitudes, up to one revolution either way.
-  (def- longitude? ((x f64)) -> bool (within x -6.283185307179586 6.283185307179586))
+  (def- longitude? ((x f64)) -> bool (longitude-in? x))
 
   ;; The endpoints are valid physical poles, not numerical singularities.
-  (def- latitude? ((x f64)) -> bool (within x -1.5707963267948966 1.5707963267948966))
+  (def- latitude? ((x f64)) -> bool (latitude-in? x))
 
   ;; An exact pole has no transverse component even though cos(binary64 pi/2) is nonzero.
   (def- lat-cos ((x f64)) -> f64
@@ -56,18 +62,128 @@
   ;; Squares a single evaluation and allows unboxed arithmetic in hot coordinate paths.
   (defmacro sq (x) `(let ((v# ,x)) (f64* v# v#)))
 
+  ;; Packs the published coefficients into an immutable little-endian binary64 table.
+  (defmacro pack (&rest xs)
+    (let ((loop (lambda (self ys acc)
+                  (if (null ys) (bytes-concat (reverse acc))
+                    (self self (cdr ys) (cons (bytes-u64 (f64->bits (car ys))) acc))))))
+      (loop loop xs nil)))
+
+  ;; Trig fast path shared by the astronomy modules (each keeps this private copy, since none exports helpers): the
+  ;; exp.ml.math_pure constants, as quadrant weights (sine at bytes o and o + 8, cosine at o + 16 and o + 24, for
+  ;; o = 16 (k mod 4)), the sine and cosine kernel coefficients, then the Cody-Waite reduction constants after 2/pi
+  ;; (a literal in trig-reduce-at). Trailing pad words only make a distinct literal (see with-sincos2).
+  (defmacro trig-tab (&rest pad)
+    `(pack 1.0 0.0 0.0 1.0 -1.0 0.0 0.0 -1.0 1.0 0.0 0.008333333333333331 -0.00019841269841265063
+           2.755731921933705e-06 -2.505210623165715e-08 1.6058531486513813e-10 -7.586688955864934e-13
+           -0.16666666666666666 1.0 0.5 0.041666666666666664 -0.0013888888888887398 2.4801587298764788e-05
+           -2.7557317271175225e-07 2.087614613858505e-09 -1.1382622252384216e-11 6755399441055744.0
+           1.5707963267341256 6.077100506506192e-11 1.0e-7 1099511627776.0 5.551115123125783e-17 ,@pad))
+
+  ;; Kernel constant i of a trig-tab literal bound once to tab; a constant offset loads without a bounds check.
+  (defmacro trig-c (tab i) `(bytes-f64-at ,tab ,(fx+ 80 (fx* 8 i))))
+
+  ;; math_pure's sin(r + dr) kernel for |r| <= pi/4: the same operations, Estrin order and roundings (products by a
+  ;; kernel constant are written constant first, which is exact for these finite operands and saves register copies).
+  (defmacro sin-kern (tab r dr)
+    `(let* ((z# (f64* ,r ,r)) (v# (f64* (f64* ,r ,r) ,r)) (z2# (f64* z# z#))
+            (p# (f64+ (f64+ (trig-c ,tab 0) (f64* (trig-c ,tab 1) z#))
+                      (f64* (f64+ (f64+ (trig-c ,tab 2) (f64* (trig-c ,tab 3) z#))
+                                  (f64* (f64+ (trig-c ,tab 4) (f64* (trig-c ,tab 5) z#)) z2#))
+                            z2#))))
+       (f64+ ,r (f64+ (f64* (trig-c ,tab 6) v#)
+                      (f64+ (f64* (f64* v# z#) p#)
+                            (f64* ,dr (f64- (trig-c ,tab 7) (f64* (trig-c ,tab 8) (f64* ,r ,r)))))))))
+
+  ;; math_pure's cos(r + dr) kernel for |r| <= pi/4, including its exact 1 - r^2/2 split.
+  (defmacro cos-kern (tab r dr)
+    `(let* ((z# (f64* ,r ,r)) (z2# (f64* z# z#))
+            (q# (f64+ (f64+ (trig-c ,tab 9) (f64* (trig-c ,tab 10) z#))
+                      (f64* (f64+ (f64+ (trig-c ,tab 11) (f64* (trig-c ,tab 12) z#))
+                                  (f64* (f64+ (trig-c ,tab 13) (f64* (trig-c ,tab 14) z#)) z2#))
+                            z2#)))
+            (w# (f64- (trig-c ,tab 7) (f64* (trig-c ,tab 8) z#))))
+       (f64+ w# (f64+ (f64- (f64- (trig-c ,tab 7) w#) (f64* (trig-c ,tab 8) z#)) (f64- (f64* q# z2#) (f64* ,r ,dr))))))
+
+  ;; math_pure's 2-part Cody-Waite reduction of the variable x by pi/2. When math_pure itself takes this path (its own
+  ;; tests, 2^-54 <= x^2 < 2^40 in binary64, which is |x| < 2^20 and not tiny, with a reduced argument that is not tiny;
+  ;; below pi/4 the reduction has k = 0 and reproduces math_pure's direct kernels), binds y + dr and o = 16 (k mod 4)
+  ;; for fast; any other x evaluates slow. x meets only literals and f64 arithmetic, never a table load, so a def-
+  ;; parameter passed as x keeps the unboxed f64 calling convention.
+  (defmacro trig-reduce-at (tab x y dr o fast slow)
+    `(let* ((ks# (f64+ (f64* 0.6366197723675814 ,x) (trig-c ,tab 15))) (kd# (f64- ks# (trig-c ,tab 15)))
+            (p# (f64* (trig-c ,tab 16) kd#)) (t0# (f64- ,x p#)) (w# (f64* (trig-c ,tab 17) kd#)) (y# (f64- t0# w#))
+            (tt# (f64* (trig-c ,tab 18) kd#)) (z# (f64* ,x ,x)))
+       (if (and (f64< z# (trig-c ,tab 19)) (not (f64< z# (trig-c ,tab 20)))
+                (f64> (f64* (f64- y# tt#) (f64+ tt# y#)) 0.0))
+         (let ((,y y#) (,dr (f64- (f64- t0# y#) w#)) (,o (fxshl (fxand (f64->int kd#) 3) 4))) ,fast)
+         ,slow)))
+
+  ;; trig-reduce-at for any expression x, evaluated once. A variable is used in place: rebinding a def- parameter
+  ;; would take it out of the unboxed f64 calling convention and box it at every call.
+  (defmacro trig-reduce (tab x y dr o fast slow)
+    (if (symbolp x) `(trig-reduce-at ,tab ,x ,y ,dr ,o ,fast ,slow)
+      `(let ((x# ,x)) (trig-reduce-at ,tab x# ,y ,dr ,o ,fast ,slow))))
+
+  ;; Quadrant-weighted kernel sum at weight offset o, exactly as math_pure combines its two kernels.
+  (defmacro trig-w (tab sk ck o)
+    `(f64+ (f64* ,sk (bytes-f64-at ,tab ,o)) (f64* ,ck (bytes-f64-at ,tab (fx+ ,o 8)))))
+
+  ;; Binds s and c to exactly m/sin and m/cos of x with one shared reduction and kernel pair, then evaluates body;
+  ;; an x outside math_pure's reduction path evaluates slow, which must reach the library itself.
+  (defmacro with-sincos (x s c body slow)
+    `(let ((tab# (trig-tab)))
+       (trig-reduce tab# ,x y# dr# o#
+         (let* ((sk# (sin-kern tab# y# dr#)) (ck# (cos-kern tab# y# dr#))
+                (,s (trig-w tab# sk# ck# o#)) (,c (trig-w tab# sk# ck# (fx+ o# 16))))
+           ,body)
+         ,slow)))
+
+  ;; Two independent with-sincos evaluations with interleaved kernels for instruction-level parallelism; body runs
+  ;; only when both arguments take the fused path, slow otherwise. The second argument reads a distinct padded copy of
+  ;; the constants, so each kernel reloads its own instead of one shared set staying live (and spilling) across both.
+  (defmacro with-sincos2 (x1 x2 s1 c1 s2 c2 body slow)
+    `(let ((tab# (trig-tab)) (tab2# (trig-tab 0.0)))
+       (trig-reduce tab# ,x1 y1# dr1# o1#
+         (trig-reduce tab2# ,x2 y2# dr2# o2#
+           (let* ((sk1# (sin-kern tab# y1# dr1#)) (sk2# (sin-kern tab2# y2# dr2#))
+                  (ck1# (cos-kern tab# y1# dr1#)) (ck2# (cos-kern tab2# y2# dr2#))
+                  (,s1 (trig-w tab# sk1# ck1# o1#)) (,s2 (trig-w tab2# sk2# ck2# o2#))
+                  (,c1 (trig-w tab# sk1# ck1# (fx+ o1# 16))) (,c2 (trig-w tab2# sk2# ck2# (fx+ o2# 16))))
+             ,body)
+           ,slow)
+         ,slow)))
+
+  ;; atan polynomial and reduction kernels instantiated from the exp.geo_ellipsoid templates, so the arithmetic is
+  ;; the library's bit for bit while the four-quadrant kernel below stays a call inside this module.
+  (defmacro atan-poly-m (x) `(g/geo-atan-poly-m ,x))
+  ;; atan of a nonnegative argument through the inlined polynomial template.
+  (defmacro atan-pos-m (x) `(g/geo-atan-pos-m ,x atan-poly-m))
+
+  ;; Four-quadrant arctangent, identical to g/geo-atan2 (C99 zeros, infinities and NaN).
+  (def- atan2-k ((y f64) (x f64)) -> f64 (g/geo-atan2-m y x atan-pos-m))
+
   ;; Canonicalizes atan2 output to [0, 2*pi), including zero and rounding at the seam.
   (def- positive-angle ((x f64)) -> f64
     (let ((y (if (f64< x 0.0) (f64+ x 6.283185307179586) (f64+ x 0.0))))
       (if (f64< y 6.283185307179586) y 0.0)))
 
-  ;; Gives longitude zero only when there is no measurable transverse direction.
-  (def- bearing ((x f64) (y f64)) -> f64
-    (if (and (f64= x 0.0) (f64= y 0.0)) 0.0 (positive-angle (g/geo-atan2 y x))))
+  ;; Gives longitude zero only when there is no measurable transverse direction; atan names the four-quadrant kernel
+  ;; (the atan2-k call, or the inline g/geo-atan2-m template in the batch loop).
+  (defmacro bearing-m (x y atan)
+    `(let ((x# ,x) (y# ,y)) (if (and (f64= x# 0.0) (f64= y# 0.0)) 0.0 (positive-angle (,atan y# x#)))))
 
   ;; atan2 keeps angular precision at both poles, unlike asin of a rounded z coordinate.
-  (def- elevation ((x f64) (y f64) (z f64)) -> f64
-    (f64+ 0.0 (g/geo-atan2 z (f64sqrt (f64+ (sq x) (sq y))))))
+  (defmacro elevation-m (x y z atan) `(f64+ 0.0 (,atan ,z (f64sqrt (f64+ (sq ,x) (sq ,y))))))
+
+  ;; The four-quadrant kernel expanded in place, for the batch loop.
+  (defmacro atan2-m (y x) `(g/geo-atan2-m ,y ,x atan-pos-m))
+
+  ;; Gives longitude zero only when there is no measurable transverse direction.
+  (def- bearing ((x f64) (y f64)) -> f64 (bearing-m x y atan2-k))
+
+  ;; atan2 keeps angular precision at both poles, unlike asin of a rounded z coordinate.
+  (def- elevation ((x f64) (y f64) (z f64)) -> f64 (elevation-m x y z atan2-k))
 
   ;; Converts a nonzero Cartesian direction into its canonical spherical representation.
   (def- spherical ((x f64) (y f64) (z f64)) -> f64-vec
@@ -77,11 +193,25 @@
   (defmacro with-dir (lon lat x y z body)
     `(let* ((c# (lat-cos ,lat)) (,x (f64* c# (m/cos ,lon))) (,y (f64* c# (m/sin ,lon))) (,z (m/sin ,lat))) ,body))
 
-  ;; Rotates about the common equinox using the supplied obliquity or its negative.
+  ;; Applies the lat-cos pole rule to an already evaluated m/cos of the latitude.
+  (defmacro pole-cos (lat c)
+    `(if (or (f64= ,lat 1.5707963267948966) (f64= ,lat -1.5707963267948966)) 0.0 (f64+ 0.0 ,c)))
+
+  ;; Rotates a unit direction about the x axis by the angle with cosine c and sine s, then converts it.
+  (def- rotate-x ((x f64) (y f64) (z f64) (c f64) (s f64)) -> f64-vec
+    (spherical x (f64+ (f64* c y) (f64* s z)) (f64- (f64* c z) (f64* s y))))
+
+  ;; Library-trig form of ecliptic-rotate for angles outside the fused path.
+  (def- ecliptic-rotate-lib ((lon f64) (lat f64) (eps f64)) -> f64-vec
+    (with-dir lon lat x y z (rotate-x x y z (m/cos eps) (m/sin eps))))
+
+  ;; Rotates about the common equinox using the supplied obliquity or its negative; the three angles share fused
+  ;; sine/cosine evaluations.
   (def- ecliptic-rotate ((lon f64) (lat f64) (eps f64)) -> f64-vec
-    (with-dir lon lat x y z
-      (let ((c (m/cos eps)) (s (m/sin eps)))
-        (spherical x (f64+ (f64* c y) (f64* s z)) (f64- (f64* c z) (f64* s y))))))
+    (with-sincos2 lon lat sl cl sb cb
+      (with-sincos eps s c (let ((k (pole-cos lat cb))) (rotate-x (f64* k cl) (f64* k sl) sb c s))
+        (ecliptic-rotate-lib lon lat eps))
+      (ecliptic-rotate-lib lon lat eps)))
 
   ;; Equatorial to ecliptic, with both frames referred to the same equinox.
   (def astro-eq-to-ecl ((ra f64) (dec f64) (eps f64)) -> (r/Result f64-vec str)
@@ -184,7 +314,7 @@
   ;; Great-circle separation using atan2(|a cross b|, a dot b), including near-coincident directions.
   (def astro-separation ((a f64) (b f64) (c f64) (d f64)) -> (r/Result f64 str)
     (if (and (longitude? a) (latitude? b) (longitude? c) (latitude? d))
-      (with-tangent a b c d e n p (r/Ok (g/geo-atan2 (f64sqrt (f64+ (sq e) (sq n))) p)))
+      (with-tangent a b c d e n p (r/Ok (atan2-k (f64sqrt (f64+ (sq e) (sq n))) p)))
       (r/Err "astro: invalid spherical directions")))
 
   ;; Position angle east of north, undefined at the reference pole or a coincident/antipodal target.
@@ -229,18 +359,26 @@
   (def- atmosphere ((p f64) (temp f64)) -> f64
     (f64* (f64/ p 1010.0) (f64/ 283.0 (f64+ temp 273.0))))
 
-  ;; Saemundsson geometric-altitude correction (or Bennett for apparent altitude) at reference conditions.
+  ;; Saemundsson geometric-altitude correction (or Bennett for apparent altitude) at reference conditions; the cotangent
+  ;; shares one fused sine/cosine evaluation.
   (def- bend ((alt f64) (a f64) (b f64) (k f64)) -> f64
     (let* ((d (f64* alt 57.29577951308232))
            (z (f64* 0.017453292519943295 (f64+ d (f64/ a (f64+ d b))))))
-      (f64* k (f64/ (m/cos z) (m/sin z)))))
+      (with-sincos z s c (f64* k (f64/ c s)) (f64* k (f64/ (m/cos z) (m/sin z))))))
 
-  ;; Subtracts the model's tiny zenith offset and tapers refraction linearly below -1 degree to zero at -3.
-  (def- refraction ((alt f64) (scale f64) (a f64) (b f64) (k f64)) -> f64
+  ;; Tapers refraction linearly below -1 degree to zero at -3, relative to the precomputed zenith offset zen.
+  (def- refraction-k ((alt f64) (scale f64) (a f64) (b f64) (k f64) (zen f64)) -> f64
     (if (or (f64= scale 0.0) (not (f64> alt -0.05235987755982989)) (f64= alt 1.5707963267948966)) 0.0
       (let* ((h (if (f64< alt -0.017453292519943295) -0.017453292519943295 alt))
              (weight (if (f64= h alt) 1.0 (f64/ (f64+ alt 0.05235987755982989) 0.03490658503988659))))
-        (f64* (f64* scale weight) (f64- (bend h a b k) (bend 1.5707963267948966 a b k))))))
+        (f64* (f64* scale weight) (f64- (bend h a b k) zen)))))
+
+  ;; Subtracts the model's tiny zenith offset and tapers refraction linearly below -1 degree to zero at -3.
+  (def- refraction ((alt f64) (scale f64) (a f64) (b f64) (k f64)) -> f64
+    (refraction-k alt scale a b k (bend 1.5707963267948966 a b k)))
+
+  ;; Saemundsson zenith offset, shared by every altitude of a batch.
+  (def- saemundsson-zenith () -> f64 (bend 1.5707963267948966 10.3 5.11 0.000296705972839036))
 
   ;; Forward Saemundsson model, relative to the unrefracted altitude.
   (def- refracted ((alt f64) (scale f64)) -> f64
@@ -274,9 +412,10 @@
       (r/Ok (f64- alt (refraction alt (atmosphere p temp) 7.31 4.4 0.0002908882086657216)))
       (r/Err "astro: invalid apparent altitude or atmosphere")))
 
-  ;; Rejects invalid lanes across the whole input before allocating any output lanes.
+  ;; Rejects invalid lanes across the whole input before allocating any output lanes, with the bounds expanded in
+  ;; place so the pass makes no call per lane.
   (def- directions? ((v f64-vec) (i i64) (end i64)) -> bool
-    (or (fx= i end) (and (longitude? (f64-vec-ref v i)) (latitude? (f64-vec-ref v (fx+ i 1)))
+    (or (fx= i end) (and (longitude-in? (f64-vec-ref v i)) (latitude-in? (f64-vec-ref v (fx+ i 1)))
                         (directions? v (fx+ i 2) end))))
 
   ;; Checks allocation policy and packed layout before the content validation pass.
@@ -285,30 +424,86 @@
          (let* (((lim AstroLimits) (narrow raw)) (max-lanes (astrolimits-max-lanes lim)) (n (len v)))
            (and (fixnump max-lanes) (fx<= n max-lanes) (fx<= n 33554432) (fx= (fxand n 1) 0) (directions? v 0 n)))))
 
-  ;; Writes one result pair directly into the affine output buffer.
-  (def- hor-write ((buf !f64-vec) (i i64) (x f64) (y f64) (z f64) (sl f64) (cl f64)
-                   (sp f64) (cp f64) (scale f64)) -> !f64-vec
-    (let* ((mer (f64+ (f64* cl x) (f64* sl y))) (e (f64- (f64* cl y) (f64* sl x)))
-           (n (f64- (f64* cp z) (f64* sp mer))) (u (f64+ (f64* cp mer) (f64* sp z))))
-      (f64-vec-set (f64-vec-set buf i (bearing n e)) (fx+ i 1) (refracted (elevation n e u) scale))))
+  ;; Rotates the unit ICRS direction (x, y, z) by pn (the identity when pn is empty) and binds its local north n,
+  ;; east e and up u components for the site constants, then evaluates body.
+  (defmacro star-neu (pn sl cl sp cp x y z n e u body)
+    `(let* ((identity# (fx= (len ,pn) 0))
+            (xx# (if identity# ,x (dot ,x ,y ,z (f64-vec-ref ,pn 0) (f64-vec-ref ,pn 1) (f64-vec-ref ,pn 2))))
+            (yy# (if identity# ,y (dot ,x ,y ,z (f64-vec-ref ,pn 3) (f64-vec-ref ,pn 4) (f64-vec-ref ,pn 5))))
+            (zz# (if identity# ,z (dot ,x ,y ,z (f64-vec-ref ,pn 6) (f64-vec-ref ,pn 7) (f64-vec-ref ,pn 8))))
+            (mer# (f64+ (f64* ,cl xx#) (f64* ,sl yy#))) (,e (f64- (f64* ,cl yy#) (f64* ,sl xx#)))
+            (,n (f64- (f64* ,cp zz#) (f64* ,sp mer#))) (,u (f64+ (f64* ,cp mer#) (f64* ,sp zz#))))
+       ,body))
 
-  ;; Runs a fixed-frame batch, sharing the precession/nutation and site constants across all rows.
+  ;; The Saemundsson bend argument (radians) of an altitude clamped at -1 degree, exactly as refraction-k forms it.
+  (defmacro bend-arg (alt)
+    `(let* ((alt# ,alt) (d# (f64* (if (f64< alt# -0.017453292519943295) -0.017453292519943295 alt#) 57.29577951308232)))
+       (f64* 0.017453292519943295 (f64+ d# (f64/ 10.3 (f64+ d# 5.11))))))
+
+  ;; Refracted altitude from alt and the sine s and cosine c of its bend argument, exactly as refraction-k.
+  (defmacro refracted-m (alt scale zen s c)
+    `(let ((alt# ,alt))
+       (f64+ alt#
+             (if (or (f64= ,scale 0.0) (not (f64> alt# -0.05235987755982989)) (f64= alt# 1.5707963267948966)) 0.0
+               (let* ((h# (if (f64< alt# -0.017453292519943295) -0.017453292519943295 alt#))
+                      (weight# (if (f64= h# alt#) 1.0 (f64/ (f64+ alt# 0.05235987755982989) 0.03490658503988659))))
+                 (f64* (f64* ,scale weight#) (f64- (f64* 0.000296705972839036 (f64/ ,c ,s)) ,zen)))))))
+
+  ;; Library-trig step for a star whose angles are outside the fused path, then back to batch-fill.
+  (def- batch-slow ((v f64-vec) (out !f64-vec) (i i64) (n i64) (pn f64-vec)
+                    (sl f64) (cl f64) (sp f64) (cp f64) (scale f64) (zen f64)) -> f64-vec
+    (with-dir (f64-vec-ref v i) (f64-vec-ref v (fx+ i 1)) x y z
+      (star-neu pn sl cl sp cp x y z no ea up
+        (let* ((alt (elevation-m no ea up atan2-k))
+               ((next !f64-vec) (f64-vec-set (f64-vec-set out i (bearing-m no ea atan2-k)) (fx+ i 1)
+                                  (f64+ alt (refraction-k alt scale 10.3 5.11 0.000296705972839036 zen)))))
+          (batch-fill v next (fx+ i 2) n pn sl cl sp cp scale zen)))))
+
+  ;; One star through the fused path (or batch-slow), then back to batch-fill.
+  (def- batch-one ((v f64-vec) (out !f64-vec) (i i64) (n i64) (pn f64-vec)
+                   (sl f64) (cl f64) (sp f64) (cp f64) (scale f64) (zen f64)) -> f64-vec
+    (with-sincos2 (f64-vec-ref v i) (f64-vec-ref v (fx+ i 1)) sa ca sd cd
+      (let* ((k (pole-cos (f64-vec-ref v (fx+ i 1)) cd)) (x (f64* k ca)) (y (f64* k sa)))
+        (star-neu pn sl cl sp cp x y sd no ea up
+          (let ((alt (elevation-m no ea up atan2-m)) (az (bearing-m no ea atan2-m)))
+            (with-sincos (bend-arg alt) s c
+              (batch-fill v (f64-vec-set (f64-vec-set out i az) (fx+ i 1) (refracted-m alt scale zen s c))
+                (fx+ i 2) n pn sl cl sp cp scale zen)
+              (batch-slow v out i n pn sl cl sp cp scale zen)))))
+      (batch-slow v out i n pn sl cl sp cp scale zen)))
+
+  ;; Runs a fixed-frame batch, sharing the precession/nutation and site constants across all rows. Two stars go per
+  ;; step with each stage of both adjacent, so their long latency chains overlap; any star outside the fused trig
+  ;; path falls back to batch-one.
   (def- batch-fill ((v f64-vec) (out !f64-vec) (i i64) (n i64) (pn f64-vec)
-                    (sl f64) (cl f64) (sp f64) (cp f64) (scale f64)) -> f64-vec
-    (if (fx= i n) out
-      (with-dir (f64-vec-ref v i) (f64-vec-ref v (fx+ i 1)) x y z
-        (let* ((identity (fx= (len pn) 0))
-               (xx (if identity x (dot x y z (f64-vec-ref pn 0) (f64-vec-ref pn 1) (f64-vec-ref pn 2))))
-               (yy (if identity y (dot x y z (f64-vec-ref pn 3) (f64-vec-ref pn 4) (f64-vec-ref pn 5))))
-               (zz (if identity z (dot x y z (f64-vec-ref pn 6) (f64-vec-ref pn 7) (f64-vec-ref pn 8))))
-               ((next !f64-vec) (hor-write out i xx yy zz sl cl sp cp scale)))
-          (batch-fill v next (fx+ i 2) n pn sl cl sp cp scale)))))
+                    (sl f64) (cl f64) (sp f64) (cp f64) (scale f64) (zen f64)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((fx= (fx+ i 2) n) (batch-one v out i n pn sl cl sp cp scale zen))
+      (t
+       (let ((d1 (f64-vec-ref v (fx+ i 1))) (d2 (f64-vec-ref v (fx+ i 3))))
+         (with-sincos2 (f64-vec-ref v i) d1 sa1 ca1 sd1 cd1
+           (with-sincos2 (f64-vec-ref v (fx+ i 2)) d2 sa2 ca2 sd2 cd2
+             (let* ((k1 (pole-cos d1 cd1)) (k2 (pole-cos d2 cd2)))
+               (star-neu pn sl cl sp cp (f64* k1 ca1) (f64* k1 sa1) sd1 n1 e1 u1
+                 (star-neu pn sl cl sp cp (f64* k2 ca2) (f64* k2 sa2) sd2 n2 e2 u2
+                   (let* ((alt1 (elevation-m n1 e1 u1 atan2-m)) (alt2 (elevation-m n2 e2 u2 atan2-m))
+                          (az1 (bearing-m n1 e1 atan2-m)) (az2 (bearing-m n2 e2 atan2-m)))
+                     (with-sincos2 (bend-arg alt1) (bend-arg alt2) s1 c1 s2 c2
+                       (let* (((o1 !f64-vec) (f64-vec-set (f64-vec-set out i az1) (fx+ i 1)
+                                               (refracted-m alt1 scale zen s1 c1)))
+                              ((o2 !f64-vec) (f64-vec-set (f64-vec-set o1 (fx+ i 2) az2) (fx+ i 3)
+                                               (refracted-m alt2 scale zen s2 c2))))
+                         (batch-fill v o2 (fx+ i 4) n pn sl cl sp cp scale zen))
+                       (batch-one v out i n pn sl cl sp cp scale zen))))))
+             (batch-one v out i n pn sl cl sp cp scale zen))
+           (batch-one v out i n pn sl cl sp cp scale zen))))))
 
   ;; Transforms packed [RA Dec ...] into packed [azimuth altitude ...] without per-row output allocations.
   (def (astro-batch-eq-to-horiz a) ((v f64-vec) (lat f64) (lst f64) (limits a)) -> (r/Result f64-vec str)
     (if (and (latitude? lat) (longitude? lst) (batch? v limits))
       (let ((n (len v))) (r/Ok (batch-fill v (f64-vec-make n 0.0) 0 n (f64-vec-make 0 0.0)
-                                  (m/sin lst) (m/cos lst) (m/sin lat) (lat-cos lat) 0.0)))
+                                  (m/sin lst) (m/cos lst) (m/sin lat) (lat-cos lat) 0.0 0.0)))
       (r/Err "astro: invalid or oversized coordinate batch")))
 
   ;; Applies IAU bias, precession, nutation, local apparent sidereal rotation and refraction to packed ICRS rows.
@@ -322,4 +517,4 @@
           ((r/Err why) (r/Err why))
           ((r/Ok pn) (let ((n (len v)) (lst (f64+ gast lon)))
             (r/Ok (batch-fill v (f64-vec-make n 0.0) 0 n pn (m/sin lst) (m/cos lst)
-                      (m/sin lat) (lat-cos lat) (atmosphere p temp)))))))))))
+                      (m/sin lat) (lat-cos lat) (atmosphere p temp) (saemundsson-zenith)))))))))))
