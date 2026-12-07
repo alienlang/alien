@@ -388,6 +388,12 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
     }
     rt_dist_graph_release(st, slot);
     rt_dist_graph_clear_pending();
+    /* CR9-W1: a capture cannot load a module. When the CAST kernels are off or missing, preload the half
+     * module of the legacy CAST fallback now (non-fatal: a later load inside the capture fails closed). */
+    if (!rt_cuda_cast_enabled() || !rt_cuda_cast_ensure(st)) {
+        char hec[64] = {0}, heb[160] = {0};
+        (void)rt_cuda_ensure_half_mod(st, hec, heb, sizeof(heb));
+    }
     CUresult r = st->cu.cuStreamBeginCapture_v2(st->cu.stream, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
     if (r != CUDA_SUCCESS) {
         if (pg_id >= 0) rt_dist_graph_note_begin_fail(pg_id);
