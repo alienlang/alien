@@ -35,7 +35,7 @@
       "bench/tomo_radon/run.aln" "bench/struct_frame/alien_arm.aln" "bench/struct_frame/run.aln"
       "bench/sat/run.aln" "bench/sat/sat_alien.aln" "bench/sat/dlx_alien.aln" "bench/sat/maxsat_alien.aln"
       "bench/specfn/alien_arm.aln" "bench/specfn/run.aln" "bench/seis_ray/alien_arm.aln"
-      "bench/seis_ray/run.aln"
+      "bench/seis_ray/run.aln" "bench/sonar_ray/alien_arm.aln" "bench/sonar_ray/run.aln"
       "bench/quad_nd/alien_arm.aln" "bench/quad_nd/run.aln" "bench/pcloud/alien_arm.aln"
       "bench/pcloud/run.aln"
       "bench/robo/alien_arm.aln" "bench/robo/run.aln"
@@ -169,7 +169,7 @@
       "tests/struct_frame_test.aln" "tests/struct_frame_edge_test.aln"
       "tests/tomo_radon_edge_test.aln" "tests/tomo_radon_review_test.aln"
       "tests/specfn_test.aln" "tests/specfn_edge_test.aln" "tests/seis_ray_test.aln"
-      "tests/seis_ray_edge_test.aln"
+      "tests/seis_ray_edge_test.aln" "tests/sonar_ray_test.aln" "tests/sonar_ray_edge_test.aln"
       "tests/pcloud_icp_test.aln" "tests/pcloud_icp_edge_test.aln"
       "tests/pcloud_scaling_test.aln"
       "tests/pgm_hmm_crf_test.aln" "tests/pgm_hmm_crf_edge_test.aln"
@@ -492,6 +492,7 @@
       (pkg-job "lib-hull3d-test" (list "hull3d"))
       (pkg-job "lib-poly2d-test" (list "poly2d"))
       (pkg-job "lib-struct-frame-seis-ray-test" (list "struct_frame" "seis_ray"))
+      (pkg-job "lib-sonar-ray-test" (list "sonar_ray"))
       (pkg-job "lib-pcloud-test" (list "pcloud"))
       (pkg-job "lib-orbital-test" (list "orbital"))
       (pkg-job "lib-pgm-test" (list "pgm"))
