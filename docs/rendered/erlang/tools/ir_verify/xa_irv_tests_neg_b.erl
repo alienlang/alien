@@ -1112,7 +1112,7 @@ xav_air_neg_group_22() ->
             [0, 9],
             [70, 2, 0],
             [11, 2, 8704],
-            [15, 0, "xfn_other"],
+            [15, 0, "xfn:other"],
             [3, 2, 24, 0],
             [71, 208, 2],
             [1, 4, 5],
@@ -10648,6 +10648,7 @@ xav_air_negative_tests() ->
             xav_air_neg_group_44(),
             xav_air_neg_group_45(),
             xav_air_neg_group_46(),
+            xav_air_neg_group_47(),
             xav_air_negative_tests_r67_tc216()
         ],
         nil

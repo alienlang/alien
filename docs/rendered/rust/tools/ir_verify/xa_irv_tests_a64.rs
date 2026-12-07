@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 46 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 47 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1477,9 +1477,9 @@ fn xav_a64_neg_b4_cases_b() -> Vec<Val> {
                 vec![sym("lbl"), "xfn_b4n36"],
                 vec![sym("stp-pre"), 29, 30, 31, -2],
                 vec![sym("mov-rr"), 29, 31],
-                vec![sym("b"), "xfn_other"]
+                vec![sym("b"), "xfn:other"]
             ]),
-            "tail branch to xfn_other with unbalanced x29/x30 frame still active"
+            "tail branch to xfn:other with unbalanced x29/x30 frame still active"
         ],
         vec![
             "a64-neg-b4-nested-frame",
@@ -2437,8 +2437,8 @@ fn xav_a64_neg_w6_a6_cases() -> Vec<Val> {
         vec![
             "a64-neg-w6-a6-tail-dirty",
             None,
-            xav_a64_dump("xfn_w6c16", vec![vec![sym("lbl"), "xfn_w6c16"], vec![sym("fmov-dd"), 8, 0], vec![sym("b"), "xfn_other"]]),
-            "tail branch to xfn_other with unrestored callee-saved register(s) mask=128"
+            xav_a64_dump("xfn_w6c16", vec![vec![sym("lbl"), "xfn_w6c16"], vec![sym("fmov-dd"), 8, 0], vec![sym("b"), "xfn:other"]]),
+            "tail branch to xfn:other with unrestored callee-saved register(s) mask=128"
         ],
         vec![
             "a64-neg-w6-a6-cond-tail-dirty",
@@ -2446,11 +2446,11 @@ fn xav_a64_neg_w6_a6_cases() -> Vec<Val> {
             xav_a64_dump("xfn_w6c17", vec![
                 vec![sym("lbl"), "xfn_w6c17"],
                 vec![sym("fsqrt-d"), 14, 0],
-                vec![sym("cbz"), 0, "xfn_other"],
+                vec![sym("cbz"), 0, "xfn:other"],
                 vec![sym("fmov-dd"), 14, 0],
                 vec![sym("ret")]
             ]),
-            "conditional tail branch to xfn_other with unrestored callee-saved register(s) mask=8192"
+            "conditional tail branch to xfn:other with unrestored callee-saved register(s) mask=8192"
         ]
     ]
 }
@@ -2806,8 +2806,8 @@ fn xav_a64_neg_w6_catch_cases() -> Vec<Val> {
         vec![
             "a64-neg-w6-tail-record-installed",
             None,
-            xav_a64_w6_install_then("xfn_w6e10", vec![vec![sym("mov-rr"), 31, 29], vec![sym("ldp-post"), 29, 30, 31, 2], vec![sym("b"), "xfn_other"]]),
-            "tail branch to xfn_other with own catch record still installed"
+            xav_a64_w6_install_then("xfn_w6e10", vec![vec![sym("mov-rr"), 31, 29], vec![sym("ldp-post"), 29, 30, 31, 2], vec![sym("b"), "xfn:other"]]),
+            "tail branch to xfn:other with own catch record still installed"
         ],
         vec![
             "a64-neg-w6-unwind-tail-record-installed",
@@ -5154,6 +5154,405 @@ fn xav_a64_neg_w87_cases() -> Vec<Val> {
                 vec![sym("ret")]
             ]),
             "xfn_w87a12: static closure record xclo:w87ext of a function this dump does not define"
+        ],
+        vec![
+            "a64-neg-r85-ext-xfn-colon-reader",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn:r85g1",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn:r85g1"],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("b"), "xfn:r85e1"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("xfn:r85e1")
+                ]
+            ],
+            "xfn:r85e1: externally callable entry reads x9 as its closure environment on entry; another unit can enter it without a verified environment"
+        ],
+        vec![
+            "a64-neg-r85-ext-objpfx-reader",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "o5a1_xfn_r85g2",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "o5a1_xfn_r85g2"],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("b"), "o5a1_xfn_r85e2"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("o5a1_xfn_r85e2")
+                ]
+            ],
+            "o5a1_xfn_r85e2: externally callable entry reads x9 as its closure environment on entry; another unit can enter it without a verified environment"
+        ],
+        vec![
+            "a64-neg-r85-ext-alien-reader",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_r85g3",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_r85g3"],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("b"), "alien_r85e3"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("alien_r85e3")
+                ]
+            ],
+            "forbidden AArch64 MIR function label outside the user code namespaces: alien_r85e3"
+        ],
+        vec![
+            "a64-neg-r85-cross-unit-xfn-colon-tier-b",
+            true,
+            xav_a64_dump("xfn_r85a4", vec![vec![sym("lbl"), "xfn_r85a4"], vec![sym("adr-lbl"), 0, "xfn:r85ext"], vec![sym("ret")]]),
+            "xfn_r85a4@1: forbidden cross-unit code address under --strict-unpriv: xfn:r85ext"
+        ]
+    ]
+}
+
+/// Negative R85b fixtures (HIGH-1, MED-1, LOW-1): caller-side cross-unit non-exported targets (`b`/`adr-lbl`/
+/// `rt_tail_guard`), AArch64 function-label namespace checks, non-canonical `<pfx>xclo_lam_*` unit-private records,
+/// and `adr-ldr-x` namespace-aware rejections.
+// local
+fn xav_a64_neg_r85b_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-r85b-b-plain-evil",
+            None,
+            xav_a64_dump("xfn_r85b1", vec![vec![sym("lbl"), "xfn_r85b1"], vec![sym("movz"), 9, 42, 0], vec![sym("b"), "evil"]]),
+            "xfn_r85b1@2: forbidden cross-unit call/jump to non-exported label: evil"
+        ],
+        vec![
+            "a64-neg-r85b-b-pfxlam",
+            None,
+            xav_a64_dump("xfn_r85b2", vec![vec![sym("lbl"), "xfn_r85b2"], vec![sym("movz"), 9, 42, 0], vec![sym("b"), "o5a1_xfn_lam_0"]]),
+            "xfn_r85b2@2: forbidden cross-unit call/jump to non-exported label: o5a1_xfn_lam_0"
+        ],
+        vec![
+            "a64-neg-r85b-b-bare-xfn",
+            None,
+            xav_a64_dump("xfn_r85b3", vec![vec![sym("lbl"), "xfn_r85b3"], vec![sym("movz"), 9, 42, 0], vec![sym("b"), "xfn_evil"]]),
+            "xfn_r85b3@2: forbidden cross-unit call/jump to non-exported label: xfn_evil"
+        ],
+        vec![
+            "a64-neg-r85b-b-deadlam",
+            None,
+            xav_a64_dump("xfn_r85b4", vec![vec![sym("lbl"), "xfn_r85b4"], vec![sym("movz"), 9, 42, 0], vec![sym("b"), "xfn_lam_78"]]),
+            "xfn_r85b4@2: forbidden cross-unit call/jump to non-exported label: xfn_lam_78"
+        ],
+        vec![
+            "a64-neg-r85b-tg-plain-evil",
+            None,
+            xav_a64_dump("xfn_r85b5", vec![
+                vec![sym("lbl"), "xfn_r85b5"],
+                vec![sym("adr-lbl"), 10, "evil"],
+                vec![sym("movz"), 9, 42, 0],
+                vec![sym("b"), "rt_tail_guard"]
+            ]),
+            "xfn_r85b5@3: rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        vec![
+            "a64-neg-r85b-adr-pfxlam",
+            None,
+            xav_a64_dump("xfn_r85b6", vec![
+                vec![sym("lbl"), "xfn_r85b6"],
+                vec![sym("adr-lbl"), 10, "o5a1_xfn_lam_0"],
+                vec![sym("movz"), 9, 42, 0],
+                vec![sym("b"), "rt_tail_guard"]
+            ]),
+            "xfn_r85b6@1: forbidden cross-unit adr-lbl of non-exported code label: o5a1_xfn_lam_0"
+        ],
+        vec![
+            "a64-neg-r85b-fn-lbl-plain",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "ground",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "ground"],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("b"), "evil"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("evil")
+                ]
+            ],
+            "forbidden AArch64 MIR function label outside the user code namespaces: ground"
+        ],
+        vec![
+            "a64-neg-r85b-fn-lbl-dash",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "o-5_xfn:g",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "o-5_xfn:g"],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("b"), "o-5_xfn:evil"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("o-5_xfn:evil")
+                ]
+            ],
+            "forbidden AArch64 MIR function label outside the user code namespaces: o-5_xfn:g"
+        ],
+        vec![
+            "a64-neg-r85b-ext-pfx-colon-reader",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "o5a1_xfn:r85g3",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "o5a1_xfn:r85g3"],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("b"), "o5a1_xfn:r85e3"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("o5a1_xfn:r85e3")
+                ]
+            ],
+            "o5a1_xfn:r85e3: externally callable entry reads x9 as its closure environment on entry; another unit can enter it without a verified environment"
+        ],
+        vec![
+            "a64-neg-r85b-sclo-pfxlam-noncanon",
+            None,
+            xav_a64_dump("xfn_r85b10", vec![
+                vec![sym("lbl"), "xfn_r85b10"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("adr-lbl-add"), 0, "o5a1_xclo_lam_foo", 4],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("ldur-x"), 16, 0, 4],
+                vec![sym("blr"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "xfn_r85b10: static closure record o5a1_xclo_lam_foo of a function this dump does not define"
+        ],
+        vec![
+            "a64-neg-r85b-adr-ldr-xfn-colon",
+            None,
+            xav_a64_dump("xfn_r85b11", vec![vec![sym("lbl"), "xfn_r85b11"], vec![sym("adr-ldr-x"), 0, "xfn:foo"], vec![sym("ret")]]),
+            "xfn_r85b11@1: forbidden adr-ldr-x of code or jump-table label: xfn:foo"
+        ],
+        vec![
+            "a64-neg-r85b-adr-ldr-pfx-xfn",
+            None,
+            xav_a64_dump("xfn_r85b12", vec![vec![sym("lbl"), "xfn_r85b12"], vec![sym("adr-ldr-x"), 0, "o5a1_xfn_foo"], vec![sym("ret")]]),
+            "xfn_r85b12@1: forbidden adr-ldr-x of code or jump-table label: o5a1_xfn_foo"
+        ],
+        vec![
+            "a64-neg-r85b-adr-ldr-pfx-jtbl",
+            None,
+            xav_a64_dump("xfn_r85b13", vec![vec![sym("lbl"), "xfn_r85b13"], vec![sym("adr-ldr-x"), 0, "o5a1_xjtbl_3"], vec![sym("ret")]]),
+            "xfn_r85b13@1: forbidden adr-ldr-x of code or jump-table label: o5a1_xjtbl_3"
+        ],
+        vec![
+            "a64-neg-r85b-adr-ldr-alien",
+            None,
+            xav_a64_dump("xfn_r85b14", vec![vec![sym("lbl"), "xfn_r85b14"], vec![sym("adr-ldr-x"), 0, "alien_foo"], vec![sym("ret")]]),
+            "xfn_r85b14@1: forbidden adr-ldr-x of code or jump-table label: alien_foo"
+        ],
+        vec![
+            "a64-neg-r85c-xaotop-reader",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_r85c1",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_r85c1"],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("b"), "xfn_xa_top_o9c3_"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("xfn_xa_top_o9c3_")
+                ]
+            ],
+            "xfn_xa_top_o9c3_: root entrypoint reads x9 as its closure environment on entry, but no verified caller in this dump passes it one"
+        ],
+        vec![
+            "a64-neg-r85c-mid-xfn-colon-lbl",
+            None,
+            xav_a64_dump("xfn:r85cg", vec![
+                vec![sym("lbl"), "xfn:r85cg"],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("lbl"), "xfn:mid"],
+                vec![sym("ldur-x"), 0, 9, 36],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "xfn:r85cg@5: forbidden AArch64 label definition outside local code namespaces: xfn:mid"
+        ],
+        vec![
+            "a64-neg-r85d-wp-top-reader",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_r85d1",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_r85d1"],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("b"), "xfn_r85d1e"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    xav_a64_w87_reader("xfn_r85d1e")
+                ]
+            ],
+            "xfn_r85d1e: top-level function reads x9 as its closure environment on entry; the host enters it through its static closure record"
+        ],
+        vec![
+            "a64-neg-r85d-wp-top-fwd",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_r85d2",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_r85d2"],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("b"), "xfn_r85d2e"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_r85d2e",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_r85d2e"], vec![sym("b"), "xfn_lam_85d2"]]
+                    ],
+                    xav_a64_w87_reader("xfn_lam_85d2")
+                ]
+            ],
+            "xfn_r85d2e: top-level function reads x9 as its closure environment on entry; the host enters it through its static closure record"
         ]
     ]
 }
@@ -5241,6 +5640,19 @@ fn xav_a64_w87_pos_cases() -> Vec<Val> {
                 vec![sym("lbl"), "xfn_w87ap4"],
                 vec![sym("adr-lbl-add"), 0, "xclo:w87ext", 4],
                 vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-r85-sclo-xclo-colon-call",
+            true,
+            xav_a64_w87_call("xfn:r85ap5", vec![vec![sym("adr-lbl-add"), 0, "xclo:r85h5", 4]], vec![
+                vec![
+                    "xfn:r85h5",
+                    0,
+                    32,
+                    true,
+                    vec![vec![sym("lbl"), "xfn:r85h5"], vec![sym("movz"), 0, 7, 0], vec![sym("ret")]]
+                ]
             ])
         ]
     ]
@@ -5629,7 +6041,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                                 xav_a64_neg_w7_fuel_cases(),
                                                                 append(
                                                                     xav_a64_neg_w7_env_cases(),
-                                                                    append(xav_a64_neg_w8_cases(), append(xav_a64_neg_w8r2_cases(), xav_a64_neg_w87_cases()))
+                                                                    append(
+                                                                        xav_a64_neg_w8_cases(),
+                                                                        append(xav_a64_neg_w8r2_cases(), append(xav_a64_neg_w87_cases(), xav_a64_neg_r85b_cases()))
+                                                                    )
                                                                 )
                                                             )
                                                         )

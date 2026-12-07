@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 25 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 26 fns, 0 structs | 0 effectful]
 
 /// Helper for AIR negative MIR cases carrying explicit 6th-element jump-table target metadata.
 // macro
@@ -7240,6 +7240,251 @@ fn xav_air_neg_group_46() -> Vec<Val> {
                     ],
                     vec!["xfn_lam_8712", 0, 80, true, vec![vec![0, "xfn_lam_8712"], vec![7, "xfn_lam_8713"]]],
                     vec!["xfn_lam_8713", 0, 80, true, vec![vec![0, "xfn_lam_8713"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
+        )
+    ]
+}
+
+/// Negative MIR tests 986..997 (R85 / R85b / R85c / R85d): cross-unit exported entries (`xfn:*`), XAO top-level entries
+/// (`xfn_xa_top_*`), and bare whole-program top-level functions (`xfn_*` outside `xfn_lam_*`) may never read r10 on
+/// entry even when grounded locally; mid-function `xfn_*`/`xfn:*` label definitions are forbidden; Tier A `lea-rip`
+/// refuses undefined non-exported code labels; and every `<pfx>xclo_lam_*` static closure record is unit-private.
+// local
+fn xav_air_neg_group_47() -> Vec<Val> {
+    vec![
+        cons(
+            "air-mir-neg-r85-ext-xfn-colon-reader",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn:r85g1",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn:r85g1"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lr85x"],
+                            vec![1, 10, 7],
+                            vec![7, "xfn:r85e1"],
+                            vec![0, ".Lr85x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn:r85e1", 0, 80, true, vec![vec![0, "xfn:r85e1"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-r85-ext-xfn-colon-fwd",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn:r85g2",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn:r85g2"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lr85x"],
+                            vec![1, 10, 7],
+                            vec![7, "xfn:r85e2"],
+                            vec![0, ".Lr85x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn:r85e2", 0, 80, true, vec![vec![0, "xfn:r85e2"], vec![7, "xfn_lam_8502"]]],
+                    vec!["xfn_lam_8502", 0, 80, true, vec![vec![0, "xfn_lam_8502"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r85b-lrip-bare-xfn",
+            "xfn_r85b1",
+            0,
+            true,
+            vec![0, "xfn_r85b1"],
+            vec![4, 10, 42],
+            vec![15, 11, "xfn_evil"],
+            vec![60, 11]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r85b-lrip-lam",
+            "xfn_r85b2",
+            0,
+            true,
+            vec![0, "xfn_r85b2"],
+            vec![4, 10, 42],
+            vec![15, 11, "xfn_lam_77"],
+            vec![60, 11]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r85b-lrip-pfxlam",
+            "xfn_r85b3",
+            0,
+            true,
+            vec![0, "xfn_r85b3"],
+            vec![4, 10, 42],
+            vec![15, 11, "o5a1_xfn_lam_77"],
+            vec![60, 11]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r85b-lrip-dash-pfx",
+            "xfn_r85b4",
+            0,
+            true,
+            vec![0, "xfn_r85b4"],
+            vec![4, 10, 42],
+            vec![15, 11, "o-5_xfn:evil"],
+            vec![60, 11]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r85b-sclo-pfxlam-noncanon",
+            "xfn_r85b5",
+            0,
+            true,
+            vec![0, "xfn_r85b5"],
+            vec![15, 0, "o5a1_xclo_lam_foo"],
+            vec![11, 0, 4],
+            vec![21]
+        ),
+        cons(
+            "air-mir-neg-r85c-mid-xfn-colon-lbl",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn:r85cg",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn:r85cg"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lr85x"],
+                            vec![1, 10, 7],
+                            vec![0, "xfn:mid"],
+                            vec![2, 0, 10, 36],
+                            vec![0, ".Lr85x"],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-r85c-mid-xfn-pfx-lbl",
+            "xfn_r85c2",
+            0,
+            true,
+            vec![0, "xfn_r85c2"],
+            vec![0, "o5a1_xfn_mid"],
+            vec![21]
+        ),
+        cons(
+            "air-mir-neg-r85c-xaotop-reader",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_r85c3",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_r85c3"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lr85x"],
+                            vec![1, 10, 7],
+                            vec![7, "xfn_xa_top_o9c3_"],
+                            vec![0, ".Lr85x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_xa_top_o9c3_",
+                        0,
+                        80,
+                        true,
+                        vec![vec![0, "xfn_xa_top_o9c3_"], vec![2, 0, 10, 36], vec![21]]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-r85d-wp-top-reader",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_r85d1",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_r85d1"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lr85x"],
+                            vec![1, 10, 7],
+                            vec![7, "xfn_r85d1e"],
+                            vec![0, ".Lr85x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn_r85d1e", 0, 80, true, vec![vec![0, "xfn_r85d1e"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-r85d-wp-top-fwd",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_r85d2",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_r85d2"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lr85x"],
+                            vec![1, 10, 7],
+                            vec![7, "xfn_r85d2e"],
+                            vec![0, ".Lr85x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn_r85d2e", 0, 80, true, vec![vec![0, "xfn_r85d2e"], vec![7, "xfn_lam_85d2"]]],
+                    vec!["xfn_lam_85d2", 0, 80, true, vec![vec![0, "xfn_lam_85d2"], vec![2, 0, 10, 36], vec![21]]]
                 ]
             ]
         )

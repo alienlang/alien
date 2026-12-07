@@ -132,9 +132,24 @@ xav_a64_mem_scale(Op) ->
 xav_a64_chk_inst_g1(Ins, FnName, Idx, Op) ->
     N = xav_list_len(Ins),
     case Op of
-        lbl -> case ((N =:= 2) andalso (not al_null(xav_i1(Ins)))) of
-            true -> "";
-            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid lbl")
+        lbl -> L = xav_i1(Ins),
+        case (not ((N =:= 2) andalso (not (L =:= nil orelse L =:= [])))) of
+            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid lbl");
+            false -> case al_truthy(fixnump(L)) of
+                true -> "";
+                false -> case (not is_list(L)) of
+                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid lbl");
+                    false -> case ((L =:= FnName) andalso ((Idx =:= 0) orelse (Idx =:= 1))) of
+                        true -> "";
+                        false -> case (al_truthy(xav_a64_local_lbl_p(L)) andalso
+                            (not al_truthy(xav_amir_rt_reserved_lbl_p(L))) andalso
+                            (not al_truthy(xav_str_contains_p(L, "#")))) of
+                            true -> "";
+                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden AArch64 label definition outside local code namespaces: " ++ L)
+                        end
+                    end
+                end
+            end
         end;
         AlCase_1 when AlCase_1 =:= movz; AlCase_1 =:= movk; AlCase_1 =:= movn -> case ((N =:= 4) andalso
             al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
@@ -631,7 +646,8 @@ xav_a64_trap_lbl_p(Lbl) ->
         false -> nil
     end.
 
-%% Check call/tail-branch target `tgt` against Tier A and Tier B (`--strict-unpriv`) runtime/module policies.
+%% Check call/tail-branch target `tgt` against Tier A (defined function entries, callable `rt_*`, or externally
+%% callable entries xav-env-ext-call-p) and Tier B (`--strict-unpriv`) runtime/module policies.
 % -spec xav_a64_target_policy_err(any(), xai_str_set(), boolean(), string(), integer()) -> string().
 xav_a64_target_policy_err(Tgt, FnEntries, StrictP, FnName, Idx) ->
     case (not is_list(Tgt)) of
@@ -646,16 +662,22 @@ xav_a64_target_policy_err(Tgt, FnEntries, StrictP, FnName, Idx) ->
                         false -> ""
                     end
                 end;
-                false -> case (al_truthy(StrictP) andalso (not maps:is_key(Tgt, FnEntries))) of
-                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden cross-unit call/jump under --strict-unpriv: " ++ Tgt);
-                    false -> ""
+                false -> case maps:is_key(Tgt, FnEntries) of
+                    true -> "";
+                    false -> case al_truthy(StrictP) of
+                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden cross-unit call/jump under --strict-unpriv: " ++ Tgt);
+                        false -> case (not al_truthy(xav_env_ext_call_p(Tgt))) of
+                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden cross-unit call/jump to non-exported label: " ++ Tgt);
+                            false -> ""
+                        end
+                    end
                 end
             end
         end
     end.
 
-%% Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier B `--strict-unpriv` closure and cross-unit policies, and
-%% (both tiers) reject runtime data or internal labels other than static closures and user-callable routines (the
+%% Check `adr-lbl` / `adr-lbl-add` target `lbl` against Tier A/B closure and cross-unit policies, and (both tiers)
+%% reject runtime data, trampoline, or internal labels other than static closures and user-callable routines (the
 %% address of a runtime cell such as `rt_sa_main_tc` would hand MIR an untracked thread-context alias).
 % local
 % -spec xav_a64_adr_policy_err(any(), xai_str_set(), xai_str_set(), boolean(), string(), integer()) -> string().
@@ -670,19 +692,26 @@ xav_a64_adr_policy_err(Lbl, FnEntries, LocalLbls, StrictP, FnName, Idx) ->
                 true -> "";
                 false -> (FnName ++ "@" ++ al_str(Idx) ++ ": adr-lbl references undefined local label: " ++ Lbl)
             end;
-            false -> case (al_truthy(xav_str_starts_with_p(Lbl, "rt_")) andalso
-                (not al_truthy(xav_str_starts_with_p(Lbl, "rt_clo_"))) andalso
-                (not al_truthy(xav_str_starts_with_p(Lbl, "rt_acr_clo_"))) andalso
-                (not al_truthy(xav_amir_rt_callable_p(Lbl)))) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden adr-lbl of runtime data or internal label: " ++ Lbl);
-                false -> case (al_truthy(StrictP) andalso (not al_truthy(xav_amir_clo_strict_unpriv_p(Lbl)))) of
-                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: " ++ Lbl);
-                    false -> case (al_truthy(StrictP) andalso
-                        (al_truthy(xav_str_starts_with_p(Lbl, "xfn_")) orelse
-                            al_truthy(xav_str_starts_with_p(Lbl, "std_xfn:"))) andalso
-                        (not maps:is_key(Lbl, FnEntries))) of
-                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden cross-unit code address under --strict-unpriv: " ++ Lbl);
-                        false -> ""
+            false -> case (al_truthy(xav_amir_rt_reserved_lbl_p(Lbl)) orelse al_truthy(xav_amir_rt_tramp_code_lbl_p(Lbl))) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden adr-lbl of runtime or trampoline label: " ++ Lbl);
+                false -> case (al_truthy(xav_str_starts_with_p(Lbl, "rt_")) andalso
+                    (not al_truthy(xav_str_starts_with_p(Lbl, "rt_clo_"))) andalso
+                    (not al_truthy(xav_str_starts_with_p(Lbl, "rt_acr_clo_"))) andalso
+                    (not al_truthy(xav_amir_rt_callable_p(Lbl)))) of
+                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden adr-lbl of runtime data or internal label: " ++ Lbl);
+                    false -> case (al_truthy(StrictP) andalso (not al_truthy(xav_amir_clo_strict_unpriv_p(Lbl)))) of
+                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: " ++ Lbl);
+                        false -> case ((al_truthy(xav_amir_user_ns_p(Lbl, "xfn_")) orelse al_truthy(xav_amir_user_ns_p(Lbl, "xfn:"))) andalso
+                            (not maps:is_key(Lbl, FnEntries))) of
+                            true -> case al_truthy(StrictP) of
+                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden cross-unit code address under --strict-unpriv: " ++ Lbl);
+                                false -> case (not al_truthy(xav_env_ext_call_p(Lbl))) of
+                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden cross-unit adr-lbl of non-exported code label: " ++ Lbl);
+                                    false -> ""
+                                end
+                            end;
+                            false -> ""
+                        end
                     end
                 end
             end
@@ -699,12 +728,14 @@ xav_a64_adr_ldr_policy_err(Lbl, FnEntries, FnName, Idx) ->
         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden adr-ldr-x of local code label: " ++ al_str(Lbl));
         false -> case (al_truthy(xav_a64_local_lbl_p(Lbl)) orelse
             maps:is_key(Lbl, FnEntries) orelse
-            al_truthy(xav_str_starts_with_p(Lbl, "xfn_")) orelse
-            al_truthy(xav_str_starts_with_p(Lbl, "std_xfn:")) orelse
-            al_truthy(xav_str_starts_with_p(Lbl, "xjtbl_"))) of
+            al_truthy(xav_amir_user_ns_p(Lbl, "xfn_")) orelse
+            al_truthy(xav_amir_user_ns_p(Lbl, "xfn:")) orelse
+            al_truthy(xav_amir_user_ns_p(Lbl, "xjtbl_")) orelse
+            al_truthy(xav_amir_rt_tramp_code_lbl_p(Lbl))) of
             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden adr-ldr-x of code or jump-table label: " ++ Lbl);
-            false -> case (al_truthy(xav_str_starts_with_p(Lbl, "rt_")) andalso
-                (not al_truthy(xav_str_starts_with_p(Lbl, "rt_val_")))) of
+            false -> case (al_truthy(xav_amir_rt_reserved_lbl_p(Lbl)) orelse
+                (al_truthy(xav_str_starts_with_p(Lbl, "rt_")) andalso
+                    (not al_truthy(xav_str_starts_with_p(Lbl, "rt_val_"))))) of
                 true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden adr-ldr-x of runtime cell: " ++ Lbl);
                 false -> ""
             end
@@ -2893,8 +2924,8 @@ xav_a64_step_hp_pre(Ins, HpPre, Consts, Wmask) ->
             end
     end.
 
-%% True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*`), whose tagged address `+ 4` is
-%% a real closure value.
+%% True when `lbl` names a static closure object (`rt_clo_*`, `rt_acr_clo_*`, `xclo_*` / `xclo:*` bare or behind an
+%% object prefix, xav-sclo-lbl-p), whose tagged address `+ 4` is a real closure value.
 % local
 % -spec xav_a64_clo_lbl_p(any()) -> boolean().
 xav_a64_clo_lbl_p(Lbl) ->
@@ -2906,7 +2937,7 @@ xav_a64_clo_lbl_p(Lbl) ->
                     case xav_str_starts_with_p(Lbl, "rt_acr_clo_") of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            xav_str_starts_with_p(Lbl, "xclo_")
+                            xav_sclo_lbl_p(Lbl)
                     end
             end;
         false -> nil
@@ -4863,19 +4894,22 @@ xav_a64_collect_entries(Fents, M) ->
             end
     end.
 
-%% Check for duplicate function entry labels in an AArch64 MIR dump.
+%% Check for malformed, forbidden-namespace (xav-a64-fn-lbl-ok-p), or duplicate function entry labels in an AArch64 MIR dump.
 % local
-% -spec xav_a64_dup_entry_err(any(), xai_str_set()) -> string() | nil.
-xav_a64_dup_entry_err(Fents, Seen) ->
+% -spec xav_a64_dup_entry_err(any(), xai_str_set(), boolean()) -> string() | nil.
+xav_a64_dup_entry_err(Fents, Seen, SModeP) ->
     case (not (is_list(Fents) andalso Fents =/= [])) of
         true -> nil;
         false ->
             Fe = al_car(Fents),
             case (not ((is_list(Fe) andalso Fe =/= []) andalso is_list(al_car(Fe)))) of
                 true -> "malformed AArch64 MIR function entry";
-                false -> case maps:is_key(al_car(Fe), Seen) of
-                    true -> ("duplicate AArch64 MIR function label: " ++ al_car(Fe));
-                    false -> xav_a64_dup_entry_err(al_cdr(Fents), al_put(Seen, al_car(Fe), true))
+                false -> case (not al_truthy(xav_a64_fn_lbl_ok_p(al_car(Fe), SModeP))) of
+                    true -> ("forbidden AArch64 MIR function label outside the user code namespaces: " ++ al_car(Fe));
+                    false -> case maps:is_key(al_car(Fe), Seen) of
+                        true -> ("duplicate AArch64 MIR function label: " ++ al_car(Fe));
+                        false -> xav_a64_dup_entry_err(al_cdr(Fents), al_put(Seen, al_car(Fe), true), SModeP)
+                    end
                 end
             end
     end.
@@ -4996,7 +5030,15 @@ xav_a64_verify_fns_loop(Fents, FnEntries, StrictP, Roots, Cfgm, Nf, Ni) ->
                 false -> case ((al_len(Roots) > 0) andalso is_list(al_map_get_or(Roots, al_nth(0, al_car(Fents)), nil))) of
                     true -> {values, nil, (al_nth(0, al_car(Fents)) ++ maps:get(al_nth(0, al_car(Fents)), Roots, nil)), Nf, Ni};
                     false -> case ((al_len(Roots) > 0) andalso maps:is_key(al_nth(0, al_car(Fents)), Roots)) of
-                        true -> {values, nil, (al_nth(0, al_car(Fents)) ++ ": root entrypoint reads x9 as its closure environment on entry, but no" ++ " verified caller in this dump passes it one (no function that does not read x9 itself reaches it" ++ " through direct transfers or entry addresses)"), Nf, Ni};
+                        true -> Fn = al_nth(0, al_car(Fents)),
+                        Rv = maps:get(Fn, Roots, nil),
+                        {values, nil, case al_truthy(xav_env_ext_entry_p(Fn)) of
+    true -> (Fn ++ ": externally callable entry reads x9 as its closure environment on entry;" ++ " another unit can enter it without a verified environment");
+    false -> case (Rv =:= 'wp-top') of
+        true -> (Fn ++ ": top-level function reads x9 as its closure environment on entry;" ++ " the host enters it through its static closure record");
+        false -> (Fn ++ ": root entrypoint reads x9 as its closure environment on entry, but no" ++ " verified caller in this dump passes it one (no function that does not read x9 itself reaches it" ++ " through direct transfers or entry addresses)")
+    end
+end, Nf, Ni};
                         false -> xav_a64_verify_fns_loop(
                             al_cdr(Fents),
                             FnEntries,
@@ -5043,7 +5085,11 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                             true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] malformed mir-fns list"), al_wrap((NfH + NfL)), 0, 0};
                             false -> case (MirFns =:= nil orelse MirFns =:= []) of
                                 true -> {values, true, "OK", al_wrap((NfH + NfL)), 0, 0};
-                                false -> Dup = xav_a64_dup_entry_err(MirFns, #{}),
+                                false -> Dup = xav_a64_dup_entry_err(
+                                    MirFns,
+                                    #{},
+                                    case al_truthy(StrictP) of true -> (Mode =:= "a64-alien-s"); false -> nil end
+                                ),
                                 case (not (Dup =:= nil orelse Dup =:= [])) of
                                     true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ Dup), al_wrap((NfH + NfL)), 0, 0};
                                     false ->
