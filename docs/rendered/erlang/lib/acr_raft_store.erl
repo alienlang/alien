@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 70 fns, 6 structs | 17 effectful]
-% effects: spawn=1
+% [Alien pure view (erlang) | 74 fns, 6 structs | 21 effectful]
+% effects: spawn=3
 -module(acr_raft_store).
 -export([voters_init/1, voters_has/2, voters_add/2, voters_rem/2, parse_node_id/1, raft_store_node_dir/2, raft_store_recover_dir/2, raft_store_actor_start/1]).
 
@@ -1417,12 +1417,123 @@ end}),
         stopped
     end.
 
+%% Forward msg to the dedicated storage worker actor for nid, spawning it lazily on first use.
+% local
+% !caps: (!fs !actors !try)
+% -spec dispatch_to_node(string(), #{integer() => pid()}, integer(), raftstoremsg()) -> #{integer() => pid()}.
+dispatch_to_node(DataDir, Workers, Nid, Msg) ->
+    case maps:is_key(Nid, Workers) of
+        true ->
+            (maps:get(Nid, Workers, nil) ! Msg),
+            Workers;
+        false ->
+            W = spawn(fun() -> store_actor_loop(DataDir, make_storehandles(#{}, #{})) end),
+            (W ! Msg),
+            al_put(Workers, Nid, W)
+    end.
+
+%% Monitor and send StoreShutdown to every worker in keys in parallel, returning the set of monitored PIDs.
+% local
+% !caps: !actors
+% -spec send_shutdown_all(#{integer() => pid()}, list(integer()), #{pid() => boolean()}) -> #{pid() => boolean()}.
+send_shutdown_all(Workers, Keys, Pend) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Pend;
+        false ->
+            W = maps:get(al_car(Keys), Workers, nil),
+            erlang:monitor(process, W),
+            (W ! {storeshutdown, self()}),
+            send_shutdown_all(Workers, al_cdr(Keys), al_put(Pend, W, true))
+    end.
+
+%% Wait until every monitored worker in pend exits (so every WAL fd is closed) and verify all total
+%% workers reported StoreAck ok before exiting. Each worker sends StoreAck before returning so FIFO
+%% per-sender ordering guarantees StoreAck arrives before its 3-tuple (list 'down p reason) notice.
+% local
+% !caps: !actors
+% -spec await_shutdown_all(#{pid() => boolean()}, integer(), integer(), boolean()) -> boolean().
+await_shutdown_all(Pend, Total, Acks, Ok) ->
+    case (al_len(Pend) =:= 0) of
+        true -> case al_truthy(Ok) of true -> (Acks =:= Total); false -> nil end;
+        false ->
+            receive
+                {storeack, B, _} -> await_shutdown_all(
+                    Pend,
+                    Total,
+                    al_wrap((Acks + 1)),
+                    case al_truthy(Ok) of true -> B; false -> nil end
+                );
+                [down, P, _] ->
+                    case maps:is_key(P, Pend) of
+                        true -> await_shutdown_all(maps:remove(P, Pend), Total, Acks, Ok);
+                        false -> error(invalid_message)
+                    end
+            after 5000 ->
+                nil
+            end
+    end.
+
+%% Dispatcher actor routing each replica's disk operations to its own per-node storage worker so
+%% independent replicas execute WAL/meta/snapshot fsyncs concurrently without cross-node serialization.
+% local
+% !caps: (!fs !actors !try)
+% -spec store_dispatch_loop(string(), #{integer() => pid()}) -> atom().
+store_dispatch_loop(DataDir, Workers) ->
+    receive
+        {storeinitnode, Nid, Dflt, ReplyTo} -> store_dispatch_loop(
+            DataDir,
+            dispatch_to_node(DataDir, Workers, Nid, {storeinitnode, Nid, Dflt, ReplyTo})
+        );
+        {storesavemeta, Nid_1, Term, Vf, Voters, BaseVoters, ReplyTo_1} -> store_dispatch_loop(
+            DataDir,
+            dispatch_to_node(
+                DataDir,
+                Workers,
+                Nid_1,
+                {storesavemeta, Nid_1, Term, Vf, Voters, BaseVoters, ReplyTo_1}
+            )
+        );
+        {storeappend, Nid_2, Entries, ReplyTo_2} -> store_dispatch_loop(
+            DataDir,
+            dispatch_to_node(DataDir, Workers, Nid_2, {storeappend, Nid_2, Entries, ReplyTo_2})
+        );
+        {storetruncate, Nid_3, KeepIdx, ReplyTo_3} -> store_dispatch_loop(
+            DataDir,
+            dispatch_to_node(DataDir, Workers, Nid_3, {storetruncate, Nid_3, KeepIdx, ReplyTo_3})
+        );
+        {storesavesnap, Nid_4, Term_1, Vf_1, Voters_1, Sidx, Sterm, Svoters, Skv, Rem, ReplyTo_4} -> store_dispatch_loop(
+            DataDir,
+            dispatch_to_node(
+                DataDir,
+                Workers,
+                Nid_4,
+                {storesavesnap, Nid_4, Term_1, Vf_1, Voters_1, Sidx, Sterm, Svoters, Skv, Rem, ReplyTo_4}
+            )
+        );
+        {storeclosenode, Nid_5, ReplyTo_5} -> case maps:is_key(Nid_5, Workers) of
+            true ->
+                (maps:get(Nid_5, Workers, nil) ! {storeclosenode, Nid_5, ReplyTo_5}),
+                store_dispatch_loop(DataDir, Workers);
+            false ->
+                (ReplyTo_5 ! {storeack, true, ""}),
+                store_dispatch_loop(DataDir, Workers)
+        end;
+        {storeshutdown, ReplyTo_6} -> spawn(fun() -> al_apply(fun() -> Pend = send_shutdown_all(Workers, maps:keys(Workers), #{}),
+    Ok = await_shutdown_all(Pend, al_len(Pend), 0, true),
+    (ReplyTo_6 ! {storeack, Ok, case al_truthy(Ok) of
+    true -> "";
+    false -> "store worker shutdown failed"
+end}),
+    stopped end, nil) end),
+        stopped
+    end.
+
 %% Spawn the per-cluster durable storage actor rooted at data-dir.
 % !caps: (!fs !actors !try)
 % -spec raft_store_actor_start(string()) -> pid().
 raft_store_actor_start(DataDir) ->
     ensure_dir(DataDir),
-    spawn(fun() -> store_actor_loop(DataDir, make_storehandles(#{}, #{})) end).
+    spawn(fun() -> store_dispatch_loop(DataDir, #{}) end).
 
 %% Alien semantics helpers
 
@@ -1485,6 +1596,8 @@ al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_sym(S) when is_list(S) -> list_to_atom(S);
 al_sym(A) when is_atom(A) -> A.
+
+al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
 
 al_try(Thunk) ->
     try {al_vec, [ok, Thunk()]}

@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 70 fns, 6 structs | 17 effectful]
-// effects: spawn=1
+// [Alien pure view (ts) | 74 fns, 6 structs | 21 effectful]
+// effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1419,11 +1419,145 @@ export namespace acr_raft_store {
     return null;
   }
 
+  /** Forward msg to the dedicated storage worker actor for nid, spawning it lazily on first use. */
+  // local
+  /** @caps (!fs !actors !try) */
+  function dispatchToNode(dataDir: string, workers: ReadonlyMap<bigint, Pid<RaftStoreMsg>>, nid: bigint, msg: RaftStoreMsg): ReadonlyMap<bigint, Pid<RaftStoreMsg>> {
+    if (workers.has(nid)) {
+      send((workers.get(nid) ?? null), msg);
+      return workers;
+    } else {
+      const w = spawn(storeActorLoop, [dataDir, makeStorehandles(new Map(), new Map())]);
+      send(w, msg);
+      return mapPut(workers, nid, w);
+    }
+  }
+
+  /** Monitor and send StoreShutdown to every worker in keys in parallel, returning the set of monitored PIDs. */
+  // local
+  /** @caps !actors */
+  function sendShutdownAll(workers: ReadonlyMap<bigint, Pid<RaftStoreMsg>>, keys: readonly bigint[], pend: ReadonlyMap<Pid<RaftStoreMsg>, boolean>): ReadonlyMap<Pid<RaftStoreMsg>, boolean> {
+    if ((keys === null)) {
+      return pend;
+    } else {
+      const w = (workers.get(head(keys)) ?? null);
+      monitor(w);
+      send(w, StoreShutdown(self()));
+      return sendShutdownAll(workers, tail(keys), mapPut(pend, w, true));
+    }
+  }
+
+  /**
+   * Wait until every monitored worker in pend exits (so every WAL fd is closed) and verify all total
+   * workers reported StoreAck ok before exiting. Each worker sends StoreAck before returning so FIFO
+   * per-sender ordering guarantees StoreAck arrives before its 3-tuple (list 'down p reason) notice.
+   */
+  // local
+  /** @caps !actors */
+  function awaitShutdownAll(pend: ReadonlyMap<Pid<RaftStoreMsg>, boolean>, total: bigint, acks: bigint, ok: boolean): boolean {
+    if ((al_len(pend) === 0n)) {
+      return (al_truthy(ok) ? al_bool((acks === total)) : null);
+    } else {
+      const __xar_msg = recvTimeout(5000n); // recv-match
+      if (__xar_msg === null) {
+        return null;
+      } else {
+        const __xar_m = __xar_msg[1];
+        if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "StoreAck")) {
+          const b = __xar_m.ok;
+          return awaitShutdownAll(pend, total, al_wrap((acks + 1n)), (al_truthy(ok) ? b : null));
+        }
+        if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+          const p = head(tail(__xar_m));
+          if (pend.has(p)) {
+            return awaitShutdownAll(mapDel(pend, p), total, acks, ok);
+          }
+        }
+        return null;
+      }
+    }
+  }
+
+  /**
+   * Dispatcher actor routing each replica's disk operations to its own per-node storage worker so
+   * independent replicas execute WAL/meta/snapshot fsyncs concurrently without cross-node serialization.
+   */
+  // local
+  /** @caps (!fs !actors !try) */
+  function storeDispatchLoop(dataDir: string, workers: ReadonlyMap<bigint, Pid<RaftStoreMsg>>): string {
+    const __xar_msg = recv(); // recv-match
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "StoreInitNode")) {
+      const nid = __xar_msg.nodeId;
+      const dflt = __xar_msg.defaultVoters;
+      const replyTo = __xar_msg.replyTo;
+      return storeDispatchLoop(dataDir, dispatchToNode(dataDir, workers, nid, StoreInitNode(nid, dflt, replyTo)));
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "StoreSaveMeta")) {
+      const nid = __xar_msg.nodeId;
+      const term = __xar_msg.term;
+      const vf = __xar_msg.votedFor;
+      const voters = __xar_msg.voters;
+      const baseVoters = __xar_msg.baseVoters;
+      const replyTo = __xar_msg.replyTo;
+      return storeDispatchLoop(dataDir, dispatchToNode(dataDir, workers, nid, StoreSaveMeta(nid, term, vf, voters, baseVoters, replyTo)));
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "StoreAppend")) {
+      const nid = __xar_msg.nodeId;
+      const entries = __xar_msg.entries;
+      const replyTo = __xar_msg.replyTo;
+      return storeDispatchLoop(dataDir, dispatchToNode(dataDir, workers, nid, StoreAppend(nid, entries, replyTo)));
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "StoreTruncate")) {
+      const nid = __xar_msg.nodeId;
+      const keepIdx = __xar_msg.keepIndex;
+      const replyTo = __xar_msg.replyTo;
+      return storeDispatchLoop(dataDir, dispatchToNode(dataDir, workers, nid, StoreTruncate(nid, keepIdx, replyTo)));
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "StoreSaveSnap")) {
+      const nid = __xar_msg.nodeId;
+      const term = __xar_msg.term;
+      const vf = __xar_msg.votedFor;
+      const voters = __xar_msg.voters;
+      const sidx = __xar_msg.snapIndex;
+      const sterm = __xar_msg.snapTerm;
+      const svoters = __xar_msg.snapVoters;
+      const skv = __xar_msg.snapKv;
+      const rem = __xar_msg.remEntries;
+      const replyTo = __xar_msg.replyTo;
+      return storeDispatchLoop(dataDir, dispatchToNode(dataDir, workers, nid, StoreSaveSnap(nid, term, vf, voters, sidx, sterm, svoters, skv, rem, replyTo)));
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "StoreCloseNode")) {
+      const nid = __xar_msg.nodeId;
+      const replyTo = __xar_msg.replyTo;
+      if (workers.has(nid)) {
+        send((workers.get(nid) ?? null), StoreCloseNode(nid, replyTo));
+        return storeDispatchLoop(dataDir, workers);
+      } else {
+        send(replyTo, StoreAck(true, ""));
+        return storeDispatchLoop(dataDir, workers);
+      }
+    }
+    if ((__xar_msg !== null && typeof __xar_msg === "object" && __xar_msg.tag === "StoreShutdown")) {
+      const replyTo = __xar_msg.replyTo;
+      spawn(
+        (() => {
+          const pend = sendShutdownAll(workers, mapKeys(workers), new Map());
+          const ok = awaitShutdownAll(pend, al_len(pend), 0n, true);
+          send(replyTo, StoreAck(ok, (al_truthy(ok) ? "" : "store worker shutdown failed")));
+          return sym("stopped");
+        }),
+        null
+      );
+      return sym("stopped");
+    }
+    return null;
+  }
+
   /** Spawn the per-cluster durable storage actor rooted at data-dir. */
   /** @caps (!fs !actors !try) */
   export function raftStoreActorStart(dataDir: string): Pid<RaftStoreMsg> {
     ensureDir(dataDir);
-    return spawn(storeActorLoop, [dataDir, makeStorehandles(new Map(), new Map())]);
+    return spawn(storeDispatchLoop, [dataDir, new Map()]);
   }
 
 }
