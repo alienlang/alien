@@ -1368,7 +1368,7 @@ pub mod acr_quic {
                 if acked.is_none() {
                     c
                 } else {
-                    let af = qtx::ack_fold(sent, qconn_cc(c), acked, now);
+                    let af = qtx::ack_fold(sent, qconn_cc(c), acked, rs, now);
                     let lp = sn_get(sent, largest);
                     let cc1 = if lp.is_none() {
                         tail(af)
@@ -1571,7 +1571,7 @@ pub mod acr_quic {
                 (al_truthy(&(uni_sid(sid))) && (!(al_truthy(&(local_sid(c, sid))))))) {
                 c
             } else {
-                maybe_gc(queue_frame(put_stream(c, qstream_with_tx_pos(qstream_with_tx_buf(qstream_with_tx_reset(st, true), ""), 0)), 2, acr_quic::QFrame::FResetStream(sid, code, qstream_tx_off(st))), sid)
+                maybe_gc(queue_frame(put_stream(c, qtx::stream_reset_tx(st)), 2, acr_quic::QFrame::FResetStream(sid, code, qstream_tx_off(st))), sid)
             }
         }
     }
@@ -1590,7 +1590,7 @@ pub mod acr_quic {
             } else {
                 queue_frame(put_stream(c, qstream_with_rx_reset(st, -2)), 2, acr_quic::QFrame::FStopSending(sid, code))
             };
-            if (al_truthy(&(qstream_tx_fin_sent(st))) && (qstream_tx_pos(st) >= qstream_tx_buf(st).len())) {
+            if al_truthy(&(stream_tx_done(st))) {
                 c1
             } else {
                 reset_local(c1, sid, code)
@@ -2221,7 +2221,7 @@ pub mod acr_quic {
         let c0 = put_stream(qconn_with_state(debug_conn(true, "", 0, cfg, sha256("acr_quic debug")), 1), if al_truthy(&(sent)) {
             qstream_with_tx_fin_sent(qstream_with_tx_off(st, 3), true)
         } else {
-            qstream_with_tx_buf(st, "GET")
+            qtx::stream_append_tx(st, "GET", true)
         });
         let c1 = if al_truthy(&(abort)) {
             abort_stream(stream_rx(stream_rx(abort_stream(c0, 0, 268), 0, 0, "ab", None), 0, 10, "xy", None), 0, 268)
