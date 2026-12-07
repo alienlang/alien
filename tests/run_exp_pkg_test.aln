@@ -343,7 +343,8 @@
 ;;;         (tests/exp_html5_r72_regress_test.aln: Noah's Ark attribute bomb under a time bound, column group whitespace,
 ;;;         CDATA U+0000, frameset-ok after head, template-contents forms, and the round-74 checks against same-size twins:
 ;;;         Noah's Ark hash collisions and long single attributes, a failed view allocation, CDATA and column-group loops
-;;;         after an error, NUL runs without new strings, linear NUL-heavy text runs; all modes and AArch64), and the
+;;;         after an error, NUL runs without new strings, linear NUL-heavy text runs; the round-76 checks: linear
+;;;         DOCTYPE identifier NUL repair and no column-group scan after an error; all modes and AArch64), and the
 ;;;         bench/html5 C baseline under ASan/LSan/UBSan ([SKIP] when no compiler links a sanitizer build).
 
 ;;;   jsonschema exp.jsonschema (Draft 2020-12 / Draft-07 validator), exp.jsonpatch (RFC 6901 / 6902 / 7396) and
@@ -2728,13 +2729,15 @@
         (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp_tensor_decomp edge GC64K" "main" marker limits))
       (progn (print "[FAIL] exp_tensor_decomp edge build") (cons (car tally) (fx+ (cdr tally) 1))))))
 
-;; Checks strict module builds, catalog metadata, recovery parity and allocation-bounded malformed inputs.
+;; Checks strict module builds, catalog metadata, recovery parity, the round-76 scale and work-limit regressions and
+;; allocation-bounded malformed inputs.
 (def- run-tensor-decomp ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-catalog-count repo-dir)
     (run-pdf-compiles repo-dir alien tmp-dir (list "tensor_core" "tensor_tucker" "tensor_tt"))
     (transcript-parity repo-dir alien tmp-dir "exp_tensor_decomp" "tests/exp_tensor_decomp_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_tensor_decomp_scale" "tests/exp_tensor_decomp_scale_test.aln")
+    (transcript-parity repo-dir alien tmp-dir "exp_tensor_decomp_r76" "tests/exp_tensor_decomp_r76_test.aln")
     (tensor-edge-bounds repo-dir alien tmp-dir)))
 
 ;; Runs the allocation oracle on AArch64 using a fresh process and the same budget as native.
@@ -4416,7 +4419,7 @@
       (run-modes repo-dir alien "exp_html5_regress adversarial-review findings H1-H4 M1-M4 --strict-types --caps try"
         "tests/exp_html5_regress_test.aln" (list "--strict-types" "--caps" "try") "REGRESS_OK H1-H4 M1-M4 ALL_TESTS_PASSED" (all-modes))
       (run-caps-a64 repo-dir alien tmp-dir "exp_html5_regress" "tests/exp_html5_regress_test.aln" "try")
-      (run-modes repo-dir alien "exp_html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms, R74 digest and post-error stops --strict-types --caps io,try"
+      (run-modes repo-dir alien "exp_html5_r72_regress Noah's Ark, column group, CDATA NUL, frameset-ok, template forms, R74 digest, post-error stops and R76 DOCTYPE scans --strict-types --caps io,try"
         "tests/exp_html5_r72_regress_test.aln" (list "--strict-types" "--caps" "io,try") "REGRESS_R72_OK ALL_TESTS_PASSED" (all-modes))
       (run-caps-a64 repo-dir alien tmp-dir "exp_html5_r72_regress" "tests/exp_html5_r72_regress_test.aln" "io,try")
       (run-html5-fuzz60k repo-dir alien 'o2)
