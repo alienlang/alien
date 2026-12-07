@@ -7,14 +7,15 @@
 ;;; order with equal keys kept in batch order (so the last put of a repeated key still wins). The CRC32C page seal and
 ;;; validation, layout checks, meta page codec, positional read / write helpers and recovery scans after it are the
 ;;; pure (or fd-only) parts of db.pager, moved here unchanged to keep pager.aln under its file cap, as are the
-;;; sealed frame image builder, the directory fsync, write-buffer sizing and the recovery scan for buffered puts.
+;;; sealed frame image builder, the directory fsync, write-buffer sizing and the recovery scan for buffered puts, and
+;;; the open parameters a layered module needs to reopen a database (state-dir, open-params).
 
 (module db.pager_wb
   (export
-    pager-batch-order fixp layout-word layout-ok-p page-crc page-seal page-valid-p words-fix-p meta-page meta-seq
+    pager-batch-order batch-order-sa fixp layout-word layout-ok-p page-crc page-seal page-valid-p words-fix-p meta-page meta-seq
     meta-fields-ok-p zero-p unformatted-p scan-chunk scan-pages chain-rows pread-or-nil ring-pwrite ordered-frames pwrite-pages
-    ensure-dir bulk-levels bulk-min run-end run-asc-p strict-asc-p batch-check bulk-check page-rec-p rec-row-delta
-    rec-min-words stage-size stage-scan dir-store dir-fsync page-image bulk-fill-int)
+    ensure-dir bulk-levels run-end run-asc-p strict-asc-p batch-check bulk-check page-rec-p rec-row-delta
+    rec-min-words stage-size stage-scan dir-store dir-fsync page-image meta-rec-ok-p state-dir open-params)
 
   ;; Smallest key of keys[i..n) (lo so far).
   (def- key-min ((keys i64-vec) (i i64) (n i64) (lo i64)) -> i64
@@ -74,6 +75,10 @@
   ;; more than about 2^59 / n), and the caller then applies the batch in index order instead (same result).
   (def pager-batch-order ((keys i64-vec)) -> i64-vec
     (if (asc-p keys 1 (i64-vec-len keys)) (iota (i64-vec-make (i64-vec-len keys) 0) 0 (i64-vec-len keys)) (radix-order keys)))
+
+  ;; pager-batch-order of keys already known to strictly ascend when sa is 1 (the identity, without rescanning them).
+  (def batch-order-sa ((keys i64-vec) (sa i64)) -> i64-vec
+    (if (fx= sa 1) (iota (i64-vec-make (i64-vec-len keys) 0) 0 (i64-vec-len keys)) (pager-batch-order keys)))
 
   ;; True when keys[i-1] <= keys[i] for every i in [i, n) (already in stable order).
   (def- asc-p ((keys i64-vec) (i i64) (n i64)) -> bool
@@ -188,6 +193,12 @@
       (and (fixp lsn) (>= lsn 0) (>= root 2) (<= root 1099511627776) (> np root) (<= np 1099511627777) (>= ht 1)
            (<= ht 31) (fixp rows) (>= rows 0))))
 
+  ;; True when a meta WAL record at byte o of p holds a root and page count inside the page-id range (the count past
+  ;; the root) and a height in 1..31, compared generically so BigInt words are rejected.
+  (def meta-rec-ok-p ((p str) (o i64)) -> bool
+    (let ((root (bytes-i64-at p (fx+ o 24))) (np (bytes-i64-at p (fx+ o 32))) (ht (bytes-i64-at p (fx+ o 40))))
+      (and (>= root 2) (<= root 1099511627776) (> np root) (<= np 1099511627777) (>= ht 1) (<= ht 31))))
+
   ;; True when the bytes of s in [i, n) are all zero (n - i a multiple of 4), read as u32 words (always fixnums, so a
   ;; flipped high bit can never surface as a BigInt).
   (def zero-p ((s str) (i i64) (n i64)) -> bool
@@ -293,13 +304,6 @@
     (let ((up (fx/ (fx+ m (fx- per 1)) per)))
       (if (fx= up 1) (reverse (cons 1 acc)) (bulk-levels up (fx+ (BULKE) 1) (cons up acc)))))
 
-  ;; Smallest key under node k of level lvl (level 0 is the entries themselves): node k of level l covers items
-  ;; [k * lv[l-1] / lv[l], (k+1) * lv[l-1] / lv[l]) of level l - 1, so its minimum is that of its first item.
-  (def bulk-min ((keys i64-vec) (lv i64-vec) (lvl i64) (k i64)) -> i64
-    (if (fx= lvl 0)
-      (i64-vec-ref keys k)
-      (bulk-min keys lv (fx- lvl 1) (fx/ (fx* k (i64-vec-ref lv (fx- lvl 1))) (i64-vec-ref lv lvl)))))
-
   ;; End of the run of sorted batch entries from i (below the limit index lim) whose keys stay below hi.
   (def run-end ((keys i64-vec) (ord i64-vec) (i i64) (lim i64) (hi i64)) -> i64
     (if (or (fx>= i lim) (fx>= (i64-vec-ref keys (i64-vec-ref ord i)) hi)) i (run-end keys ord (fx+ i 1) lim hi)))
@@ -316,7 +320,7 @@
   (def batch-check ((keys i64-vec) (vals i64-vec) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) 0)
-      ((and (fixp (i64-vec-ref keys i)) (fixp (i64-vec-ref vals i))) (batch-check keys vals (fx+ i 1) n))
+      ((and (fixnump (i64-vec-ref keys i)) (fixnump (i64-vec-ref vals i))) (batch-check keys vals (fx+ i 1) n))
       (t 4)))
 
   ;; First pager-bulk-load rejection code for entries i.. (prev is the previous key): 4 (PG-BULK-RANGE) for a
@@ -438,6 +442,21 @@
     (let ((nw (fx/ (fx+ (i64-vec-ref st 31) 6) 7)))
       (dir-fsync-loop st 0 nw nil)))
 
+  ;; The directory a db.pager state was opened in (header word 31 holds its length, words 320.. its 7-byte chunks),
+  ;; for layered modules that reopen the database (db.pager_vacuum). A borrow of the state.
+  (def state-dir ((st &i64-vec)) -> str
+    (let ((n (i64-vec-ref st 31)))
+      (sub (bytes-concat (dir-chunks st 0 (fx/ (fx+ n 6) 7) nil)) 0 n)))
+
+  ;; The 7-byte directory chunks of words 320 + w .. 320 + nw - 1, in order.
+  (def- dir-chunks ((st &i64-vec) (w i64) (nw i64) (acc (list str))) -> (list str)
+    (if (fx>= w nw) (reverse acc) (dir-chunks st (fx+ w 1) nw (cons (sub (bytes-u64 (i64-vec-ref st (fx+ 320 w))) 0 7) acc))))
+
+  ;; The pool frames, sync flag and write-buffer entries a db.pager state was opened with (header words 1, 12 and
+  ;; 315), so a layered module can reopen it alike. A borrow of the state.
+  (def open-params ((st &i64-vec)) -> i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 (i64-vec-ref st 1)) 1 (i64-vec-ref st 12)) 2 (i64-vec-ref st 315)))
+
   ;; ---------------------------------------------------------------------------
   ;; Sealed page images of db.pager frames
   ;; ---------------------------------------------------------------------------
@@ -477,18 +496,4 @@
            ((t2 !i64-vec) (tmp-zero t1 8 (if (fx< lo 16) lo 16)))
            ((t3 !i64-vec) (tmp-zero t2 (if (fx< (fxand lo -16) 16) 16 (fxand lo -16)) lo))
            ((t4 !i64-vec) (tmp-zero t3 hi (fxand (fx+ hi 15) -16))))
-      (page-seal (bytes-from-tvec t4 0 512))))
-
-  ;; Store separators for children [i, hi) of bulk level clvl (pids cbase + i, keyed by their minimum keys) as entry
-  ;; words of an db.pager state from word e (pager-bulk-load's internal pages).
-  (def bulk-fill-int ((st !i64-vec) (e i64) (keys i64-vec) (lv i64-vec) (clvl i64) (cbase i64) (i i64) (hi i64))
-      -> !i64-vec
-    (fill-int-loop st e keys lv clvl cbase i hi))
-
-  ;; The bulk-fill-int loop (module-private, so its self tail calls skip the exported entry checks).
-  (def- fill-int-loop ((st !i64-vec) (e i64) (keys i64-vec) (lv i64-vec) (clvl i64) (cbase i64) (i i64) (hi i64))
-      -> !i64-vec
-    (if (fx>= i hi)
-      st
-      (let ((k (bulk-min keys lv clvl i)))
-        (fill-int-loop (i64-vec-set (i64-vec-set st e k) (fx+ e 1) (fx+ cbase i)) (fx+ e 2) keys lv clvl cbase (fx+ i 1) hi)))))
+      (page-seal (bytes-from-tvec t4 0 512)))))
