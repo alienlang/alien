@@ -2322,6 +2322,8 @@ def xrt_tool_shard_files(repo_root):
 # local
 def xrt_fmt_check_bench_files():
     return [
+        "bench/mplan/alien_arm.aln",
+        "bench/mplan/run.aln",
         "bench/poly2d/alien_arm.aln",
         "bench/poly2d/run.aln",
         "bench/gopt/alien_arm.aln",
@@ -2519,6 +2521,8 @@ def xrt_fmt_check_bench_files():
 # local
 def xrt_fmt_check_test_files():
     return [
+        "tests/exp_mplan_ompl_test.aln",
+        "tests/exp_mplan_ompl_edge_test.aln",
         "tests/exp_poly2d_bool_test.aln",
         "tests/exp_poly2d_bool_edge_test.aln",
         "tests/exp_poly2d_offset_regress_test.aln",
@@ -3105,6 +3109,7 @@ def xrt_wave1_exp_jobs_a(repo, env_s, wd):
 # local
 def xrt_wave1_exp_jobs_b(repo, env_s, wd):
     return [
+        xrt_cmd_job("exp-mplan-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["mplan"]), env_s, wd, None),
         xrt_cmd_job("exp-manifold-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["manifold"]), env_s, wd, None),
         xrt_cmd_job("exp-bvp-colloc-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["bvp_colloc"]), env_s, wd, None),
         xrt_cmd_job("exp-specfn-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["specfn"]), env_s, wd, None),
