@@ -771,8 +771,11 @@
                (s2 (sincosdx lat2c)) (n2 (norm2 (f64* (f64-vec-ref s2 0) (f64-vec-ref g 2)) (f64-vec-ref s2 1)))
                (sbet2a (f64-vec-ref n2 0)) (cbet2a (f64-vec-ref n2 1))
                (cbet2b (if (f64> cbet2a 1.4916681462400413e-154) cbet2a 1.4916681462400413e-154))
-               (sbet2 (if (and (f64< cbet1 (f64- 0.0 sbet1)) (f64= cbet2b cbet1)) (copysign sbet1 sbet2a) sbet2a))
-               (cbet2 (if (and (not (f64< cbet1 (f64- 0.0 sbet1))) (f64= (absf sbet2) (f64- 0.0 sbet1))) cbet1 cbet2b))
+               ;; Roundoff can order |bet2| an ulp above |bet1|; Lambda12 and the Newton bracket need
+               ;; |bet2| <= |bet1|, so a tie or inversion in the sensitive measure forces exact symmetry.
+               (sym (if (f64< cbet1 (f64- 0.0 sbet1)) (not (f64> cbet2b cbet1)) (not (f64< (absf sbet2a) (f64- 0.0 sbet1)))))
+               (sbet2 (if sym (copysign sbet1 sbet2a) sbet2a))
+               (cbet2 (if sym cbet1 cbet2b))
                (ep2 (f64-vec-ref g 4))
                (dn1 (f64sqrt (f64+ 1.0 (f64* ep2 (f64* sbet1 sbet1)))))
                (dn2 (f64sqrt (f64+ 1.0 (f64* ep2 (f64* sbet2 sbet2)))))
