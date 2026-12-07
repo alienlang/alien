@@ -2,7 +2,9 @@
 ;;; Run: build/alien -O2 --strict-types --lib-dir lib --file bench/db/bench_10m_pager.aln --run main --args '(10000000)'
 ;;; Entry points (each takes the row count): main (heap.dat layout, 16 MiB bounded pool, covering index on ts; pairs
 ;;; with RocksDB), mmap (inline table, pschema-open-inline: every row lives in the primary B+Tree leaves, pager.db and
-;;; heap.dat mapped read-only, covering index on ts; pairs with LMDB), heapmmap (the heap.dat layout mapped: the Wave
+;;; heap.dat mapped read-only, covering index on ts, every row WAL-logged; pairs with LMDB), mmapnowal (the mmap arm
+;;; loaded in no-WAL bulk mode, pschema-nowal: no WAL record, durable at the fdatasync checkpoint that switches the mode
+;;; off, timed as ckpt; the apples-to-apples arm for LMDB's no-WAL ingest), heapmmap (the heap.dat layout mapped: the Wave
 ;;; 11-2 mmap arm), inline (inline table in the bounded pool) and plain (heap layout, pool, standard loc-checked index:
 ;;; the pre-covering baseline).
 ;;; Pairs with bench/db/bench_10m_oss.cpp (RocksDB / LMDB, same rows, keys, probes and checksums); every checksum is
@@ -10,7 +12,7 @@
 ;;; Rows (pk, ts i64 = pk / 4, cat str "c" + 3 digits, score f64, flag bool) with a disk-backed secondary index on
 ;;; ts. Phases, every one checksummed:
 ;;;   load    n rows in batches of 10,000 (pschema-put-batch: one heap write, two pager batches), a commit each
-;;;   ckpt    one checkpoint after the load (reported separately)
+;;;   ckpt    one checkpoint after the load (reported separately; load+ckpt is printed too)
 ;;;   get     1,000,000 random pk lookups, each row read from the heap and decoded (sum of ts)
 ;;;   idxeq   100,000 random ts equality lookups through the index (4 rows each; sum of pks)
 ;;;   idxrng  10,000 ts ranges of 25 values (100 rows each; sum of pks)
@@ -38,9 +40,18 @@
   (dbt/make-dbrow pk (vec (dbt/DbInt (fx/ pk 4)) (dbt/DbText (cat "c" (pad3 (fxmod (fx* pk 7919) 1000))))
                           (dbt/DbReal (f64* 0.5 (f64 (fxmod pk 1000)))) (dbt/DbBool (fx= (fxmod pk 3) 0)))))
 
-;; Rows b .. b+m-1 consed onto acc, highest first.
-(def- batch-rows ((b i64) (i i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
-  (if (fx< i 0) acc (batch-rows b (fx- i 1) (cons (mk-row (fx+ b i)) acc))))
+;; The 1,000 cat strings "c000" .. "c999" (built once, like the C++ baseline's stack snprintf buffer).
+(def- cat-strs ((v (!vec str)) (i i64)) -> (vec str)
+  (if (fx>= i 1000) v (cat-strs (put v i (cat "c" (pad3 i))) (fx+ i 1))))
+
+;; mk-row with the cat string taken from cats.
+(def- mk-row-c ((pk i64) (cats (vec str))) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt (fx/ pk 4)) (dbt/DbText (at cats (fxmod (fx* pk 7919) 1000)))
+                          (dbt/DbReal (f64* 0.5 (f64 (fxmod pk 1000)))) (dbt/DbBool (fx= (fxmod pk 3) 0)))))
+
+;; Rows b + i .. b + m - 1 stored at out[i..) (the same rows as mk-row).
+(def- batch-rows ((b i64) (i i64) (m i64) (cats (vec str)) (out (!vec dbt/DbRow))) -> (vec dbt/DbRow)
+  (if (fx>= i m) out (batch-rows b (fx+ i 1) m cats (put out i (mk-row-c (fx+ b i) cats)))))
 
 ;; The i-th pseudo-random probe in 0..n-1 (two 32-bit LCG rounds with xorshift mixing, as bench_10m_oss.cpp).
 (def- probe ((i i64) (n i64)) -> i64
@@ -57,13 +68,13 @@
 ;; Operations per second of cnt operations in ns nanoseconds.
 (def- ops ((cnt i64) (ns i64)) -> i64 (if (fx<= ns 0) 0 (fx/ (fx* cnt 1000000) (fx/ (fx+ ns 999) 1000))))
 
-;; Load rows b.. n-1 in batches of 10,000, committing each batch.
-(def- load ((st !i64-vec) (b i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+;; Load rows b.. n-1 in batches of 10,000, committing each.
+(def- load ((st !i64-vec) (b i64) (n i64) (cats (vec str))) -> !i64-vec (!fs !fs-ro !try)
   (if (or (fx>= b n) (not (fx= (i64-vec-ref st (ps/pschema-ix-err)) 0)))
     st
     (let* ((m (if (fx< (fx- n b) 10000) (fx- n b) 10000))
-           ((s1 !i64-vec) (ps/pschema-commit (ps/pschema-put-batch st (apply vec (batch-rows b (fx- m 1) nil))))))
-      (load s1 (fx+ b m) n))))
+           ((s1 !i64-vec) (ps/pschema-commit (ps/pschema-put-batch st (batch-rows b 0 m cats (vec-make m (mk-row-c 0 cats)))))))
+      (load s1 (fx+ b m) n cats))))
 
 ;; Point lookups i.. cnt-1, decoding every row and summing its ts into acc (stored in the count register at the end;
 ;; a missing or undecodable row adds -1000000000).
@@ -187,7 +198,7 @@
 ;; inline table in the pool, 4 the heap layout mapped.
 (def- open-table ((dir str) (mode i64)) -> !i64-vec (!fs !fs-ro !try)
   (cond
-    ((fx= mode 1) (ps/pschema-open-inline dir (cols) (pool-frames) 0 t))
+    ((or (fx= mode 1) (fx= mode 5)) (ps/pschema-open-inline dir (cols) (pool-frames) 0 t))
     ((fx= mode 3) (ps/pschema-open-inline dir (cols) (pool-frames) 0 nil))
     ((fx= mode 4) (ps/pschema-open-mmap dir (cols) (pool-frames) 0))
     (t (ps/pschema-open dir (cols) (pool-frames) 0))))
@@ -212,12 +223,13 @@
          (dir0 (scratch-dir))
          (dir (if (fx= (len dir0) 0) (error "mktemp -d failed") (cat dir0 "/t")))
          (nts (fx/ (fx+ n 3) 4))
-         ((s0 !i64-vec) (make-index (open-table dir mode) mode))
+         ((s0i !i64-vec) (make-index (open-table dir mode) mode))
+         ((s0 !i64-vec) (if (fx= mode 5) (ps/pschema-nowal s0i 1) s0i))
          (t0 (sys-time-ns))
-         ((s1 !i64-vec) (load s0 0 n))
+         ((s1 !i64-vec) (load s0 0 n (cat-strs (vec-make 1000 "") 0)))
          (t1 (sys-time-ns))
          (_l (line "load" (fx- t1 t0) n (i64-vec-ref s1 (ps/pschema-ix-err))))
-         ((s2 !i64-vec) (ps/pschema-checkpoint s1))
+         ((s2 !i64-vec) (if (fx= mode 5) (ps/pschema-nowal s1 0) (ps/pschema-checkpoint s1)))
          (t2 (sys-time-ns))
          (_c (line "ckpt" (fx- t2 t1) 1 (i64-vec-ref s2 (pg/pager-ix-npages))))
          ((s3 !i64-vec) (gets s2 0 1000000 n 0))
@@ -250,11 +262,12 @@
          (_rm (sys-exec (list "rm" "-rf" "--" dir0) ""))
          (tag (cond ((fx= mode 0) "heap rows, pool, covering index") ((fx= mode 1) "inline rows, mmap, covering index")
                     ((fx= mode 2) "heap rows, pool, standard index") ((fx= mode 3) "inline rows, pool, covering index")
+                    ((fx= mode 5) "inline rows, mmap, covering index, NO-WAL bulk load + fdatasync checkpoint")
                     (t "heap rows, mmap pager.db + heap.dat, covering index"))))
     (progn
       (print (cat "  reopen=" (fmt-ms (fx- t8 t7)) " ms (1,000 rows re-checked, mismatches=" (str bad) ")"))
       (print (cat "AlienDB pager_schema " (str n) " rows (-O2, " (str (fx/ (fx* (pool-frames) 4) 1024)) " MiB pool, " tag
-                  ") | load=" (fmt-ms (fx- t1 t0)) " ms | ckpt=" (fmt-ms (fx- t2 t1)) " ms | get1M=" (fmt-ms (fx- t3 t2))
+                  ") | load=" (fmt-ms (fx- t1 t0)) " ms | ckpt=" (fmt-ms (fx- t2 t1)) " ms | load+ckpt=" (fmt-ms (fx- t2 t0)) " ms | get1M=" (fmt-ms (fx- t3 t2))
                   " ms | idxeq100k=" (fmt-ms (fx- t4 t3)) " ms | idxrng10kx25=" (fmt-ms (fx- t5 t4)) " ms | scan10kx100="
                   (fmt-ms (fx- t6 t5)) " ms | pages=" (str pages) " (" (str (fx/ (fx* pages 4) 1024)) " MiB) | VmHWM="
                   (str (fx/ hwm 1024)) " MiB | err=" (str err)))
@@ -275,6 +288,12 @@
 ;; Inline table, 16 MiB bounded pool, covering index on ts.
 (def inline ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (run-bench n0 3))
+
+;; Inline table mapped like mmap, loaded in no-WAL bulk mode (pschema-nowal: no WAL record is written; the load becomes
+;; durable at the checkpoint that switches the mode off, timed as ckpt), covering index on ts. The apples-to-apples arm
+;; for LMDB 0.9.33's no-WAL mmap ingest; mmap is the durable WAL-logged arm.
+(def mmapnowal ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (run-bench n0 5))
 
 ;; Heap layout (Wave 11-2 mmap), pager.db and heap.dat mapped, covering index on ts.
 (def heapmmap ((n0 i64)) -> i64 (!io !fs !fs-ro !exec !try)
