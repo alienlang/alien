@@ -4,6 +4,7 @@
 (module exp.stoch
   (import result :as r)
   (import exp.ml.math_pure :as m)
+  (import exp.stats_num :as num)
   (import exp.stoch_sde :as sde)
   (import exp.stoch_ssa :as ssa)
   (export StochLimits stoch-limits stoch-default-limits stoch-limits-valid?
@@ -68,6 +69,140 @@
 
   ;; NaN-safe IEEE-754 >= comparison for f64 values.
   (def- f64ge? ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+
+  ;; exp(x) - 1 without cancellation near 0 (Kahan's rounded-exponential correction); -1 below e^-37, +inf on overflow.
+  (def- expm1 ((x f64)) -> f64
+    (let ((u (m/exp x)))
+      (cond
+        ((f64= u 1.0) x)
+        ((not (f64= (f64- u u) 0.0)) u)
+        ((f64= (f64- u 1.0) -1.0) -1.0)
+        (t (f64* (f64- u 1.0) (f64/ x (m/log u)))))))
+
+  ;; floor(log2 |v|) for a finite nonzero v, subnormals included; 0 for zero and non-finite v.
+  (def- ilog2 ((v f64)) -> i64
+    (let ((a (sde/stoch-abs v)))
+      (cond
+        ((f64= a 0.0) 0)
+        ((f64< a 2.2250738585072014e-308) (fx- (num/pow2-exp (f64* a 1.8446744073709552e+19)) 64))
+        (t (num/pow2-exp a)))))
+
+  ;; Exact split v = m 2^e with |m| in [1, 2) (zero and non-finite v keep e = 0): the extended-range unit of the
+  ;; closed-form moments, whose split products never over- or underflow before the final rounding.
+  (def- xs ((v f64)) -> (pair f64 i64)
+    (let ((k (ilog2 v))) (cons (num/scale2 v (fx- 0 k)) k)))
+
+  ;; Exact multiple a 2^k of a split.
+  (def- xscale ((a (pair f64 i64)) (k i64)) -> (pair f64 i64) (cons (car a) (fx+ (cdr a) k)))
+
+  ;; Renormalized product of two splits (one rounding).
+  (def- xm ((a (pair f64 i64)) (b (pair f64 i64))) -> (pair f64 i64)
+    (xscale (xs (f64* (car a) (car b))) (fx+ (cdr a) (cdr b))))
+
+  ;; Renormalized quotient of two splits (one rounding; b nonzero).
+  (def- xq ((a (pair f64 i64)) (b (pair f64 i64))) -> (pair f64 i64)
+    (xscale (xs (f64/ (car a) (car b))) (fx- (cdr a) (cdr b))))
+
+  ;; Renormalized sum of two nonnegative splits, aligned on the larger exponent (one rounding).
+  (def- xplus ((a (pair f64 i64)) (b (pair f64 i64))) -> (pair f64 i64)
+    (cond
+      ((f64= (car b) 0.0) a)
+      ((f64= (car a) 0.0) b)
+      ((fx< (cdr a) (cdr b)) (xplus b a))
+      (t (xscale (xs (f64+ (car a) (num/scale2 (car b) (fx- (cdr b) (cdr a))))) (cdr a)))))
+
+  ;; Nearest f64 of a split: exact in the normal range, +-inf above it, a subnormal or zero below it.
+  (def- xv ((a (pair f64 i64))) -> f64 (num/scale2 (car a) (cdr a)))
+
+  ;; e^(a + lo) as a split for a low word |lo| < 1e-9: a = k ln2 + r with |r| <= ln2/2 (two-part ln2, k ln2hi
+  ;; exact) and lo joins r before the one exp, so no exponent over- or underflows; |a| is clamped at 4000, past
+  ;; every representable moment, and NaN stays NaN.
+  (def- xexp-lo ((a f64) (lo f64)) -> (pair f64 i64)
+    (if (not (f64= a a)) (cons a 0)
+      (let* ((c (num/min-f 4000.0 (num/max-f -4000.0 a)))
+             (k (f64->int (f64+ (f64* c 1.4426950408889634) (if (f64< c 0.0) -0.5 0.5))))
+             (fk (f64 k)))
+        (xscale (xs (m/exp (f64+ (f64- (f64- c (f64* fk 0.6931471803691238)) (f64* fk 1.9082149292705877e-10)) lo)))
+          k))))
+
+  ;; e^a as a split (xexp-lo with no low word).
+  (def- xexp ((a f64)) -> (pair f64 i64) (xexp-lo a 0.0))
+
+  ;; x * exp(a) that survives an over- or underflowing exp(a) whenever the product is representable: the plain
+  ;; product while exp(a) is finite and normal, else the exact power-of-two reduction of xexp.
+  (def- mul-exp ((x f64) (a f64)) -> f64
+    (let ((e (m/exp a)))
+      (cond
+        ((f64= x 0.0) x)
+        ((and (sde/stoch-finite? e) (f64> e 2.2250738585072014e-308)) (f64* x e))
+        (t (xv (xm (xs x) (xexp a)))))))
+
+  ;; Dekker high half (27 significant bits) of a mantissa below 8; the low half a - hi is exact.
+  (def- dk-hi ((a f64)) -> f64 (let ((c (f64* a 134217729.0))) (f64- c (f64- c a))))
+
+  ;; Exact rounding error a b - p of p = fl(a b) for mantissas below 8 (Dekker's two-product, no FMA needed).
+  (def- prod-err ((a f64) (b f64) (p f64)) -> f64
+    (let* ((ah (dk-hi a)) (al (f64- a ah)) (bh (dk-hi b)) (bl (f64- b bh)))
+      (f64+ (f64+ (f64+ (f64- (f64* ah bh) p) (f64* ah bl)) (f64* al bh)) (f64* al bl))))
+
+  ;; Low word err 2^k of a product whose high word hi is finite and normal, else 0.
+  (def- lo-word ((hi f64) (err f64) (k i64)) -> f64
+    (if (and (sde/stoch-finite? hi) (not (f64< (sde/stoch-abs hi) 2.2250738585072014e-308))) (num/scale2 err k) 0.0))
+
+  ;; a b as (hi . lo): hi = fl(a b) and lo its exact rounding error. Exponents of moments use the low word, since a
+  ;; rounded exponent alone costs |a b| ulps of e^(a b) (1e-13 at a b = 700).
+  (def- dd-prod ((a f64) (b f64)) -> (pair f64 f64)
+    (let* ((xa (xs a)) (xb (xs b)) (p (f64* (car xa) (car xb))) (k (fx+ (cdr xa) (cdr xb))) (hi (num/scale2 p k)))
+      (cons hi (lo-word hi (prod-err (car xa) (car xb) p) k))))
+
+  ;; a a b as (hi . lo) on [1, 2) mantissas: hi the twice-rounded product (the value of the split product), lo the
+  ;; rest to about 2^-104.
+  (def- dd-sq-prod ((a f64) (b f64)) -> (pair f64 f64)
+    (let* ((xa (xs a)) (xb (xs b)) (ma (car xa)) (mb (car xb)) (p1 (f64* ma ma)) (p2 (f64* p1 mb))
+           (k (fx+ (fx* 2 (cdr xa)) (cdr xb))) (hi (num/scale2 p2 k)))
+      (cons hi (lo-word hi (f64+ (prod-err p1 mb p2) (f64* (prod-err ma ma p1) mb)) k))))
+
+  ;; Rounding error of the f64 sum s = a + b (Knuth's two-sum), 0 when s is not finite.
+  (def- sum-err ((a f64) (b f64) (s f64)) -> f64
+    (if (sde/stoch-finite? s)
+      (let ((bb (f64- s a))) (f64+ (f64- a (f64- s bb)) (f64- b bb)))
+      0.0))
+
+  ;; 1 + lo, the first-order factor e^lo of an exponent's low word; 1 once |lo| >= 0.5, where the high word alone
+  ;; puts the moment past the representable range, so a large low word cannot flip the sign of a zero.
+  (def- lo-gain ((lo f64)) -> f64 (if (f64< (sde/stoch-abs lo) 0.5) (f64+ 1.0 lo) 1.0))
+
+  ;; 2 mu T + sigma^2 T as (hi . lo), formed as T (2 mu + sigma^2) on power-of-two splits with exact products and
+  ;; sums, so neither the cancellation of large 2 mu T and sigma^2 T nor their overflow loses it; hi saturates at
+  ;; +-8192 (beyond every representable GBM variance) once |2 mu T + sigma^2 T| > 4000.
+  (def- gbm-exponent ((mu f64) (sigma f64) (t-end f64)) -> (pair f64 f64)
+    (let* ((xu (xs mu)) (xg (xs sigma)) (mg (car xg)) (q1 (f64* mg mg)) (eu (fx+ (cdr xu) 1)) (eg (fx* 2 (cdr xg)))
+           (c (if (fx> eu eg) eu eg)) (u0 (num/scale2 (car xu) (fx- eu c))) (q (num/scale2 q1 (fx- eg c)))
+           (u (f64+ u0 q)) (w (f64+ (sum-err u0 q u) (num/scale2 (prod-err mg mg q1) (fx- eg c))))
+           (d1 (f64+ u w)) (xd (xs d1)) (xt (xs t-end)) (mt (car xt)) (g1 (f64* mt (car xd)))
+           (g2 (f64+ (prod-err mt (car xd) g1) (f64* mt (num/scale2 (sum-err u w d1) (fx- 0 (cdr xd))))))
+           (k (fx+ c (fx+ (cdr xt) (cdr xd)))) (h (f64+ g1 g2)))
+      (cond
+        ((f64= h 0.0) (cons 0.0 0.0))
+        ((fx> k 11) (cons (if (f64< h 0.0) -8192.0 8192.0) 0.0))
+        (t (cons (num/scale2 h k) (num/scale2 (sum-err g1 g2 h) k))))))
+
+  ;; (1 - e^-z) / z, exactly 1 below z = 1e-17 where the series correction is under half an ulp.
+  (def- decay-ratio ((z f64)) -> f64 (if (f64< z 1e-17) 1.0 (f64/ (f64- 0.0 (expm1 (f64- 0.0 z))) z)))
+
+  ;; (1 - e^-z) / rate for z = rate * dur >= 0 as a split, continuous as rate -> 0: exactly dur once z < 1e-17
+  ;; (zero at dur = 0, an underflowed or subnormal z included), dur (1 - e^-z) / z up to z = 1, then (1 - e^-z) / rate.
+  (def- decay-gain ((z f64) (dur f64) (rate (pair f64 i64))) -> (pair f64 i64)
+    (if (f64> z 1.0) (xq (xs (f64- 0.0 (expm1 (f64- 0.0 z)))) rate) (xm (xs dur) (xs (decay-ratio z)))))
+
+  ;; 1 - e^-z for z = rate * dur >= 0 as a split that stays exact when z itself underflows: rate dur (1 - e^-z) / z
+  ;; up to z = 1, then -expm1(-z).
+  (def- decay-frac ((z f64) (dur f64) (rate (pair f64 i64))) -> (pair f64 i64)
+    (if (f64> z 1.0) (xs (f64- 0.0 (expm1 (f64- 0.0 z)))) (xm (xm rate (xs dur)) (xs (decay-ratio z)))))
+
+  ;; (1 - e^(-k dur)) / k for k, dur >= 0 as a split: 0 at dur = 0 and dur itself once k dur < 1e-17, so neither an
+  ;; underflowing k dur nor a subnormal (1 - e^(-k dur)) / k flushes a moment.
+  (def- expm1-ratio ((k f64) (dur f64)) -> (pair f64 i64) (decay-gain (f64* k dur) dur (xs k)))
 
   ;; Constructs a validated StochLimits policy through the unified API.
   (def stoch-limits ((max-lanes int) (max-dim int) (max-paths int) (max-steps int)
@@ -467,62 +602,94 @@
   ;; Exact Closed-Form Analytical Moments & Strong-Convergence Diagnostics
   ;; ---------------------------------------------------------------------------
 
-  ;; Exact closed-form (mean . variance) of 1D GBM X_T at time T >= 0.
+  ;; Exact closed-form (mean . variance) of 1D GBM X_T at time T >= 0. The variance x0^2 e^(2 mu T) (e^s - 1),
+  ;; s = sigma^2 T, is a split product: s itself below 1e-17 (underflow included), expm1(s) up to s = 700, then
+  ;; x0^2 e^(2 mu T + s) with the exponent summed exactly (1 - e^-s rounds to 1 there), so no representable moment
+  ;; is lost to an over- or underflowing intermediate or to the cancellation of 2 mu T against s.
   (def stoch-gbm-moments ((x0 f64) (mu f64) (sigma f64) (t-end f64)) -> (r/Result (pair f64 f64) str)
-    (if (not (and (sde/stoch-finite? x0) (sde/stoch-finite? mu) (sde/stoch-finite? sigma) (f64ge? sigma 0.0)
-                  (sde/stoch-finite? t-end) (f64ge? t-end 0.0)))
-      (r/Err "stoch: invalid GBM moment parameters")
-      (let* ((em (m/exp (f64* mu t-end)))
-             (mean (f64* x0 em))
-             (var (f64* (f64* mean mean) (f64- (m/exp (f64* (f64* sigma sigma) t-end)) 1.0))))
-        (if (and (sde/stoch-finite? mean) (sde/stoch-finite? var))
-          (r/Ok (cons mean var))
-          (r/Err "stoch: GBM moment overflow")))))
+    (cond
+      ((not (and (sde/stoch-finite? x0) (sde/stoch-finite? mu) (sde/stoch-finite? sigma) (f64ge? sigma 0.0)
+                 (sde/stoch-finite? t-end) (f64ge? t-end 0.0)))
+       (r/Err "stoch: invalid GBM moment parameters"))
+      ((or (f64= t-end 0.0) (f64= x0 0.0)) (r/Ok (cons x0 0.0)))
+      (t
+       (let* ((ad (dd-prod mu t-end)) (a (car ad)) (a2 (f64* 2.0 a)) (al2 (f64* 2.0 (cdr ad)))
+              (mean (f64* (mul-exp x0 a) (lo-gain (cdr ad)))) (x2 (xm (xs x0) (xs x0)))
+              (s2t (xm (xm (xs sigma) (xs sigma)) (xs t-end))) (sd (dd-sq-prod sigma t-end)) (s (car sd))
+              (var (xv (cond
+                         ((f64< s 1e-17) (xm (xm x2 (xexp a2)) (xm s2t (xs (lo-gain al2)))))
+                         ((f64< s 700.0)
+                          (let ((em (expm1 s)))
+                            (xm (xm x2 (xexp a2))
+                              (xm (xs em) (xs (lo-gain (f64+ al2 (f64* (cdr sd) (f64+ 1.0 (f64/ 1.0 em))))))))))
+                         (t (let* ((ee (gbm-exponent mu sigma t-end)) (x (xs x0)) (m (car x)) (p (f64* m m)))
+                              (xm (xscale (xs p) (fx* 2 (cdr x)))
+                                (xexp-lo (car ee) (f64+ (cdr ee) (f64/ (prod-err m m p) p))))))))))
+         (if (and (sde/stoch-finite? mean) (sde/stoch-finite? var))
+           (r/Ok (cons mean var))
+           (r/Err "stoch: GBM moment overflow"))))))
 
-  ;; Exact closed-form (mean . variance) of 1D Ornstein-Uhlenbeck X_T at time T >= 0.
+  ;; Mean x0 e^-z + c (1 - e^-z) of a mean-reverting process with z = rate * dur, in this convex form (each term
+  ;; scaled exactly, 1 - e^-z as a split) so neither x0 - c overflows nor c + (x0 - c) e^-z cancels when e^-z ~ 1.
+  (def- revert-mean ((x0 f64) (c f64) (zd (pair f64 f64)) (dur f64) (rate (pair f64 i64))) -> f64
+    (let ((z (car zd)))
+      (f64+ (f64* (mul-exp x0 (f64- 0.0 z)) (lo-gain (f64- 0.0 (cdr zd)))) (xv (xm (xs c) (decay-frac z dur rate))))))
+
+  ;; x0 e^-z as a split for z = hi + lo.
+  (def- x-decay ((x0 f64) (zd (pair f64 f64))) -> (pair f64 i64)
+    (xm (xm (xs x0) (xexp (f64- 0.0 (car zd)))) (xs (lo-gain (f64- 0.0 (cdr zd))))))
+
+  ;; Exact closed-form (mean . variance) of 1D Ornstein-Uhlenbeck X_T at time T >= 0, continuous as theta -> 0: the
+  ;; variance sigma^2 (1 - e^(-2 theta T)) / (2 theta) is a split product (no sigma^2, 2 theta or theta T overflow).
   (def stoch-ou-moments ((x0 f64) (theta f64) (mu f64) (sigma f64) (t-end f64)) -> (r/Result (pair f64 f64) str)
-    (if (not (and (sde/stoch-finite? x0) (sde/stoch-finite? theta) (f64ge? theta 0.0) (sde/stoch-finite? mu)
-                  (sde/stoch-finite? sigma) (f64ge? sigma 0.0) (sde/stoch-finite? t-end) (f64ge? t-end 0.0)))
-      (r/Err "stoch: invalid OU moment parameters")
-      (let* ((s2 (f64* sigma sigma))
-             (mean (if (f64= theta 0.0) x0 (f64+ mu (f64* (f64- x0 mu) (m/exp (f64- 0.0 (f64* theta t-end)))))))
-             (var (if (f64= theta 0.0) (f64* s2 t-end)
-                    (f64* (f64/ s2 (f64* 2.0 theta)) (f64- 1.0 (m/exp (f64- 0.0 (f64* (f64* 2.0 theta) t-end))))))))
-        (if (and (sde/stoch-finite? mean) (sde/stoch-finite? var))
-          (r/Ok (cons mean var))
-          (r/Err "stoch: OU moment overflow")))))
+    (cond
+      ((not (and (sde/stoch-finite? x0) (sde/stoch-finite? theta) (f64ge? theta 0.0) (sde/stoch-finite? mu)
+                 (sde/stoch-finite? sigma) (f64ge? sigma 0.0) (sde/stoch-finite? t-end) (f64ge? t-end 0.0)))
+       (r/Err "stoch: invalid OU moment parameters"))
+      ((f64= t-end 0.0) (r/Ok (cons x0 0.0)))
+      (t
+       (let* ((zd (dd-prod theta t-end)) (z (car zd)) (th (xs theta))
+              (mean (if (f64= theta 0.0) x0 (revert-mean x0 mu zd t-end th)))
+              (var (xv (xm (xm (xs sigma) (xs sigma)) (decay-gain (f64* 2.0 z) t-end (xscale th 1))))))
+         (if (and (sde/stoch-finite? mean) (sde/stoch-finite? var))
+           (r/Ok (cons mean var))
+           (r/Err "stoch: OU moment overflow"))))))
 
-  ;; Exact closed-form (mean . variance) of 1D Cox-Ingersoll-Ross X_T at time T >= 0.
+  ;; Exact closed-form (mean . variance) of 1D Cox-Ingersoll-Ross X_T at time T >= 0, continuous as kappa -> 0: with
+  ;; e = e^(-kappa T) and g = (1 - e) / kappa the variance sigma^2 g (x0 e + theta (1 - e) / 2) is a split product.
   (def stoch-cir-moments ((x0 f64) (kappa f64) (theta f64) (sigma f64) (t-end f64)) -> (r/Result (pair f64 f64) str)
-    (if (not (and (sde/stoch-finite? x0) (f64ge? x0 0.0) (sde/stoch-finite? kappa) (f64> kappa 0.0)
-                  (sde/stoch-finite? theta) (f64ge? theta 0.0) (sde/stoch-finite? sigma) (f64ge? sigma 0.0)
-                  (sde/stoch-finite? t-end) (f64ge? t-end 0.0)))
-      (r/Err "stoch: invalid CIR moment parameters")
-      (let* ((ek (m/exp (f64- 0.0 (f64* kappa t-end))))
-             (e2k (f64* ek ek))
-             (om (f64- 1.0 ek))
-             (s2 (f64* sigma sigma))
-             (mean (f64+ theta (f64* (f64- x0 theta) ek)))
-             (var (f64+ (f64* (f64* x0 (f64/ s2 kappa)) (f64- ek e2k))
-                        (f64* (f64* theta (f64/ s2 (f64* 2.0 kappa))) (f64* om om)))))
-        (if (and (sde/stoch-finite? mean) (sde/stoch-finite? var))
-          (r/Ok (cons mean var))
-          (r/Err "stoch: CIR moment overflow")))))
+    (cond
+      ((not (and (sde/stoch-finite? x0) (f64ge? x0 0.0) (sde/stoch-finite? kappa) (f64> kappa 0.0)
+                 (sde/stoch-finite? theta) (f64ge? theta 0.0) (sde/stoch-finite? sigma) (f64ge? sigma 0.0)
+                 (sde/stoch-finite? t-end) (f64ge? t-end 0.0)))
+       (r/Err "stoch: invalid CIR moment parameters"))
+      ((f64= t-end 0.0) (r/Ok (cons x0 0.0)))
+      (t
+       (let* ((zd (dd-prod kappa t-end)) (z (car zd)) (k (xs kappa))
+              (mean (revert-mean x0 theta zd t-end k))
+              (h (xplus (x-decay x0 zd) (xm (xscale (xs theta) -1) (decay-frac z t-end k))))
+              (var (xv (xm (xm (xm (xs sigma) (xs sigma)) (expm1-ratio kappa t-end)) h))))
+         (if (and (sde/stoch-finite? mean) (sde/stoch-finite? var))
+           (r/Ok (cons mean var))
+           (r/Err "stoch: CIR moment overflow"))))))
 
-  ;; Exact transient (mean . variance) of the Birth-Death CME at time T >= 0 (converging to Poisson k1/k2).
+  ;; Exact transient (mean . variance) of the Birth-Death CME at time T >= 0 (Poisson k1/k2 limit, k1 T as k2 -> 0):
+  ;; x0 e^(-k2 T) + k1 g and x0 e^(-k2 T) (1 - e^(-k2 T)) + k1 g, g = (1 - e^(-k2 T)) / k2, as split sums.
   (def stoch-birth-death-moments ((x0 int) (k1 f64) (k2 f64) (t-end f64)) -> (r/Result (pair f64 f64) str)
-    (if (not (and (fixnump x0) (fx>= x0 0) (sde/stoch-finite? k1) (f64ge? k1 0.0)
-                  (sde/stoch-finite? k2) (f64> k2 0.0) (sde/stoch-finite? t-end) (f64ge? t-end 0.0)))
-      (r/Err "stoch: invalid birth-death moment parameters")
-      (let* ((fx0 (f64 (sde/stoch-narrow x0)))
-             (e (m/exp (f64- 0.0 (f64* k2 t-end))))
-             (om (f64- 1.0 e))
-             (lam (f64/ k1 k2))
-             (mean (f64+ (f64* fx0 e) (f64* lam om)))
-             (var (f64+ (f64* (f64* fx0 e) om) (f64* lam om))))
-        (if (and (sde/stoch-finite? mean) (sde/stoch-finite? var))
-          (r/Ok (cons mean var))
-          (r/Err "stoch: birth-death moment overflow")))))
+    (cond
+      ((not (and (fixnump x0) (fx>= x0 0) (sde/stoch-finite? k1) (f64ge? k1 0.0)
+                 (sde/stoch-finite? k2) (f64> k2 0.0) (sde/stoch-finite? t-end) (f64ge? t-end 0.0)))
+       (r/Err "stoch: invalid birth-death moment parameters"))
+      ((f64= t-end 0.0) (r/Ok (cons (f64 (sde/stoch-narrow x0)) 0.0)))
+      (t
+       (let* ((zd (dd-prod k2 t-end)) (z (car zd))
+              (xe (x-decay (f64 (sde/stoch-narrow x0)) zd))
+              (born (xm (xs k1) (expm1-ratio k2 t-end)))
+              (mean (xv (xplus xe born)))
+              (var (xv (xplus (xm xe (decay-frac z t-end (xs k2))) born))))
+         (if (and (sde/stoch-finite? mean) (sde/stoch-finite? var))
+           (r/Ok (cons mean var))
+           (r/Err "stoch: birth-death moment overflow"))))))
 
   ;; Generates coupled fine increments (length 2*m), coarse increments (length m), and total W_T.
   (def- coupled-dw-loop ((k i64) (m-coarse i64) (sdt f64) (rng StochRng)
