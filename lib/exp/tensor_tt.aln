@@ -1,5 +1,7 @@
 ;;; Tensor trains with (left bond, physical index, right bond) row-major cores.
-;;; Algebra contracts bond spaces only; tt-to-dense is the explicit expansion.
+;;; Algebra contracts bond spaces only; tt-to-dense is the explicit expansion. Evaluation, expansion, dot, norm and
+;;; rounding first rebalance the bonds with exact power-of-two diagonal gauges, so the result does not depend on how
+;;; the scale is spread over the cores (a train gauged as 1e-200 and 1e200 behaves like one gauged as 1 and 1).
 (module exp.tensor_tt
   (export TT tt-shape tt-ranks tt-cores tt-new tt-decompose tt-round
           tt-eval tt-to-dense tt-dot tt-norm tt-add tt-scale)
@@ -53,6 +55,104 @@
       (if (or (fx< count 0) (fx> count (fx/ (narrow (c/tensorlimits-work lim)) (l/matrix-cols a))))
         (r/Err "tt: contraction limit exceeded")
         (l/mat-mul a b))))
+
+  ;; Peak magnitude of every (left index, right slice) pair of a core (a, w, b), visiting lanes in storage order.
+  (def- pair-peaks ((d f64-vec) (out !f64-vec) (i i64) (base i64) (j i64) (k i64) (w i64) (b i64)) -> f64-vec
+    (cond
+      ((fx>= i (len d)) out)
+      ((fx>= k b) (if (fx>= (fx+ j 1) w) (pair-peaks d out i (fx+ base b) 0 0 w b) (pair-peaks d out i base (fx+ j 1) 0 w b)))
+      (t (let ((v (l/f64-abs (at d i))) (o (fx+ base k)))
+           (pair-peaks d (if (f64> v (at out o)) (put out o v) out) (fx+ i 1) base j (fx+ k 1) w b)))))
+
+  ;; Largest binary exponent of right slice k once the pending row exponents f apply; -1000000 for an all-zero slice.
+  ;; Rows without a pending exponent share one plain maximum, so the common case costs one exponent per slice.
+  (def- slice-max ((m f64-vec) (f i64-vec) (a i64) (k i64) (b i64) (plain f64) (best i64)) -> i64
+    (if (fx>= a (len f))
+      (if (f64> plain 0.0) (let ((e (c/tensor-expo2 plain))) (if (fx> e best) e best)) best)
+      (let ((v (at m (fx+ (fx* a b) k))) (fa (at f a)))
+        (cond
+          ((not (f64> v 0.0)) (slice-max m f (fx+ a 1) k b plain best))
+          ((fx= fa 0) (slice-max m f (fx+ a 1) k b (if (f64> v plain) v plain) best))
+          (t (let ((e (fx+ (c/tensor-expo2 v) fa))) (slice-max m f (fx+ a 1) k b plain (if (fx> e best) e best))))))))
+
+  ;; Peak magnitude of every right slice of a core, visiting lanes in storage order (the right index is fastest).
+  (def- slice-peaks ((d f64-vec) (out !f64-vec) (i i64) (k i64) (b i64)) -> f64-vec
+    (cond
+      ((fx>= i (len d)) out)
+      ((fx>= k b) (slice-peaks d out i 0 b))
+      (t (let ((v (l/f64-abs (at d i)))) (slice-peaks d (if (f64> v (at out k)) (put out k v) out) (fx+ i 1) (fx+ k 1) b)))))
+
+  ;; Shifts of the right slices of a core without pending row exponents: none for a zero slice or a peak within
+  ;; [2^-16, 2^16), else the shift that moves the peak into [1, 2).
+  (def- plain-shifts ((p f64-vec) (g !i64-vec) (k i64)) -> i64-vec
+    (if (fx>= k (len p)) g
+      (let ((v (at p k)))
+        (plain-shifts p (if (or (f64= v 0.0) (and (not (f64< v 1.52587890625e-05)) (f64< v 65536.0))) g (put g k (fx- 0 (c/tensor-expo2 v))))
+          (fx+ k 1)))))
+
+  ;; Leaves a right slice whose effective peak exponent lies in [-16, 16) alone and shifts any other one into [1, 2).
+  ;; The narrow band bounds how far slice scales can compound along a train (d * (32 + log2 r) bits), so the running
+  ;; products below stay far inside the floating-point range.
+  (def- slice-shifts ((m f64-vec) (f i64-vec) (g !i64-vec) (k i64) (b i64)) -> i64-vec
+    (if (fx>= k b) g
+      (let ((e (slice-max m f 0 k b 0.0 -1000000)))
+        (slice-shifts m f (put g k (if (or (fx= e -1000000) (and (fx>= e -16) (fx< e 16))) 0 (fx- 0 e))) (fx+ k 1) b))))
+
+  ;; Applies each lane's row and slice exponents as one exact shift, visiting lanes in storage order.
+  (def- shift-core ((d f64-vec) (f i64-vec) (g i64-vec) (out !f64-vec) (i i64) (a i64) (j i64) (k i64) (w i64) (b i64))
+    -> f64-vec
+    (cond
+      ((fx>= i (len d)) out)
+      ((fx>= k b) (if (fx>= (fx+ j 1) w) (shift-core d f g out i (fx+ a 1) 0 0 w b) (shift-core d f g out i a (fx+ j 1) 0 w b)))
+      (t (shift-core d f g (put out i (c/tensor-shift (at d i) (fx+ (at f a) (at g k)))) (fx+ i 1) a j (fx+ k 1) w b))))
+
+  ;; True when every exponent is zero.
+  (def- zero-expos? ((e i64-vec) (i i64)) -> bool
+    (or (fx>= i (len e)) (and (fx= (at e i) 0) (zero-expos? e (fx+ i 1)))))
+
+  ;; Negates exponents: what a core's right slice gave up, the matching row of its right neighbour takes back.
+  (def- negated ((g i64-vec) (out !i64-vec) (i i64)) -> i64-vec
+    (if (fx>= i (len g)) out (negated g (put out i (fx- 0 (at g i))) (fx+ i 1))))
+
+  ;; Balances one core under the pending row exponents f, returning it with the row exponents of its right neighbour.
+  (def- balance-core ((d f64-vec) (f i64-vec) (w i64) (b i64)) -> (pair f64-vec i64-vec)
+    (let* ((plain? (zero-expos? f 0))
+           (g (if plain? (plain-shifts (slice-peaks d (f64-vec-make b 0.0) 0 0 b) (i64-vec-make b 0) 0)
+                (slice-shifts (pair-peaks d (f64-vec-make (fx* (len f) b) 0.0) 0 0 0 0 w b) f (i64-vec-make b 0) 0 b))))
+      (if (and plain? (zero-expos? g 0)) (cons d g)
+        (cons (shift-core d f g (f64-vec-make (len d) 0.0) 0 0 0 0 w b) (negated g (i64-vec-make b 0) 0)))))
+
+  ;; Rebalances the bonds left to right with exact power-of-two diagonal gauges, so every right slice of every core
+  ;; has its peak within 2^-16..2^16 (each slice on its own, never one scale for a whole core); returns the cores and e
+  ;; with train = 2^e * balanced train. A train already within that range is returned unchanged with e = 0.
+  (def- balance-cores ((sh i64-vec) (rs i64-vec) (cs (vec f64-vec)) (i i64) (f i64-vec) (acc (list f64-vec)))
+    -> (pair (vec f64-vec) i64)
+    (if (fx>= i (len sh)) (cons (apply vec (reverse acc)) (at f 0))
+      (let ((p (balance-core (at cs i) f (at sh i) (at rs (fx+ i 1)))))
+        (balance-cores sh rs cs (fx+ i 1) (cdr p) (cons (car p) acc)))))
+
+  ;; Balances a validated train, keeping its shape and ranks.
+  (def- balanced ((x TT)) -> (pair TT i64)
+    (let ((p (balance-cores (tt-shape x) (tt-ranks x) (tt-cores x) 0 (i64-vec-make 1 0) nil)))
+      (cons (make-tt (tt-shape x) (tt-ranks x) (car p)) (cdr p))))
+
+  ;; Moves an intermediate whose peak left 2^-300..2^300 into [1, 2), returning it with the exponent taken out.
+  (def- renorm ((v f64-vec)) -> (pair f64-vec i64)
+    (let ((p (l/vec-max-abs v 0 (len v) 0.0)))
+      (if (c/tensor-pow2-safe? p) (cons v 0)
+        (let ((k (c/tensor-expo2 p))) (cons (c/tensor-scale-pow2 v (fx- 0 k)) k)))))
+
+  ;; Lifts a dot environment so its peak lies in [2^300, 2^301), returning it with the exponent taken out. It pairs the
+  ;; bond scales of two balanced trains, so its entries may span 2^1200; a high peak keeps the smallest of them normal
+  ;; while the next two products stay below 2^950. An exact power-of-two shift, so in-range results are unchanged.
+  (def- lift ((v f64-vec)) -> (pair f64-vec i64)
+    (let ((p (l/vec-max-abs v 0 (len v) 0.0)))
+      (if (not (f64> p 0.0)) (cons v 0)
+        (let ((k (fx- (c/tensor-expo2 p) 300))) (if (fx= k 0) (cons v 0) (cons (c/tensor-scale-pow2 v (fx- 0 k)) k))))))
+
+  ;; Restores a scalar from balanced units, failing only when the true value overflows.
+  (def- restore ((v f64) (e i64) (what str)) -> (r/Result f64 str)
+    (let ((y (c/tensor-shift v e))) (if (l/f64-finite-p y) (r/Ok y) (r/Err what))))
 
   ;; Accumulates a tail norm relative to the largest singular value to avoid squaring a poor scale.
   (def- keep-rank ((s f64-vec) (i i64) (used f64) (peak f64) (tol f64)) -> i64
@@ -131,59 +231,106 @@
       (let ((k (at ix i)))
         (and (fixnump k) (fx>= k 0) (fx< k (at sh i)) (coordinate? ix sh (fx+ i 1))))))
 
-  ;; Contracts one slice per mode from left to right to evaluate an individual entry.
-  (def- eval-loop ((x TT) (ix i64-vec) (i i64) (a l/Matrix) (lim c/TensorLimits)) -> (r/Result f64 str)
-    (if (fx>= i (len ix)) (r/Ok (at (l/matrix-data a) 0))
-      (let* ((rs (tt-ranks x)) (b (at rs (fx+ i 1))) (p (at rs i))
-             (data (select-slice (at (tt-cores x) i) (f64-vec-make (fx* p b) 0.0) 0 p (at ix i)
-                     (at (tt-shape x) i) b)))
-        (m/let-result (r/Ok r/Err) ((next (gemm a (l/make-matrix p b data) lim)))
-          (eval-loop x ix (fx+ i 1) next lim)))))
+  ;; Selects every core's physical slice for one coordinate, as the cores of a train with unit physical dimensions.
+  (def- pick-slices ((x TT) (ix i64-vec) (i i64) (acc (list f64-vec))) -> (vec f64-vec)
+    (if (fx>= i (len ix)) (apply vec (reverse acc))
+      (let* ((rs (tt-ranks x)) (p (at rs i)) (b (at rs (fx+ i 1))))
+        (pick-slices x ix (fx+ i 1)
+          (cons (select-slice (at (tt-cores x) i) (f64-vec-make (fx* p b) 0.0) 0 p (at ix i) (at (tt-shape x) i) b) acc)))))
 
-  ;; Evaluates a single entry in compressed space, independent of the dense volume.
+  ;; Contracts the balanced slices from left to right, renormalizing the running row whenever it leaves the safe range.
+  (def- eval-loop ((rs i64-vec) (cs (vec f64-vec)) (i i64) (a l/Matrix) (e i64) (lim c/TensorLimits)) -> (r/Result f64 str)
+    (if (fx>= i (len cs)) (restore (at (l/matrix-data a) 0) e "tt: entry overflow")
+      (let ((p (at rs i)) (b (at rs (fx+ i 1))))
+        (m/let-result (r/Ok r/Err) ((next (gemm a (l/make-matrix p b (at cs i)) lim)))
+          (let ((q (renorm (l/matrix-data next))))
+            (eval-loop rs cs (fx+ i 1) (l/make-matrix 1 b (car q)) (fx+ e (cdr q)) lim))))))
+
+  ;; Evaluates a single entry in compressed space, independent of the dense volume; only the selected slices are
+  ;; balanced, so the cost stays O(d*r^2) and the core scales may differ by any power of two.
   (def tt-eval ((x TT) (ix i64-vec) (lim c/TensorLimits)) -> (r/Result f64 str)
     (m/let-result (r/Ok r/Err) ((_ (checked x lim)))
-      (let ((sh (tt-shape x)))
+      (let ((sh (tt-shape x)) (rs (tt-ranks x)))
         (if (not (and (fx= (len sh) (len ix)) (coordinate? ix sh 0))) (r/Err "tt: invalid coordinates")
-          (eval-loop x ix 0 (l/make-matrix 1 1 (f64-vec-make 1 1.0)) lim)))))
+          (let ((p (balance-cores (i64-vec-make (len sh) 1) rs (pick-slices x ix 0 nil) 0 (i64-vec-make 1 0) nil)))
+            (eval-loop rs (car p) 0 (l/make-matrix 1 1 (f64-vec-make 1 1.0)) (cdr p) lim))))))
 
-  ;; Contracts complete prefix panels in place of recomputing each dense entry separately.
-  (def- dense-loop ((x TT) (i i64) (prefix i64) (data f64-vec) (lim c/TensorLimits)) -> (r/Result c/Tensor str)
+  ;; True when some lane is nonzero and outside [2^-300, 2^300): only then can a row need renormalizing.
+  (def- unsafe-lane? ((d f64-vec) (i i64)) -> bool
+    (and (fx< i (len d))
+      (let* ((x (at d i)) (a (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (or (and (f64> a 0.0) (or (f64< a 4.909093465297727e-91) (not (f64< a 2.037035976334486e+90))))
+          (unsafe-lane? d (fx+ i 1))))))
+
+  ;; Exponent of each row of b lanes whose peak left 2^-300..2^300, or 0 for a row within that range or all zero.
+  (def- row-shifts ((d f64-vec) (out !i64-vec) (r i64) (b i64)) -> i64-vec
+    (if (fx>= r (len out)) out
+      (let* ((o (fx* r b)) (p (l/vec-max-abs d o (fx+ o b) 0.0)))
+        (row-shifts d (if (c/tensor-pow2-safe? p) out (put out r (c/tensor-expo2 p))) (fx+ r 1) b))))
+
+  ;; Divides every lane by 2^k of its row.
+  (def- apply-rows ((d f64-vec) (ks i64-vec) (out !f64-vec) (i i64) (b i64)) -> f64-vec
+    (if (fx>= i (len d)) out (apply-rows d ks (put out i (c/tensor-shift (at d i) (fx- 0 (at ks (fx/ i b))))) (fx+ i 1) b)))
+
+  ;; Exponents of the w rows each prefix row expands into, plus their own shifts ks (ex empty means all zero).
+  (def- row-expos ((ex i64-vec) (ks i64-vec) (out !i64-vec) (i i64) (w i64)) -> i64-vec
+    (if (fx>= i (len out)) out
+      (row-expos ex ks (put out i (fx+ (at ks i) (if (fx= (len ex) 0) 0 (at ex (fx/ i w))))) (fx+ i 1) w)))
+
+  ;; Restores the dense lanes with the train exponent e and each lane's own row exponent.
+  (def- dense-restore ((d f64-vec) (ex i64-vec) (e i64) (out !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i (len d)) out
+      (dense-restore d ex e (put out i (c/tensor-shift (at d i) (if (fx= (len ex) 0) e (fx+ e (at ex i))))) (fx+ i 1))))
+
+  ;; Contracts complete prefix panels in place of recomputing each dense entry separately. Rows never mix, so each row
+  ;; keeps its own binary exponent (ex, empty while all are zero) and is renormalized alone when it leaves the range.
+  (def- dense-loop ((x TT) (i i64) (prefix i64) (data f64-vec) (ex i64-vec) (e i64) (lim c/TensorLimits))
+    -> (r/Result c/Tensor str)
     (let ((sh (tt-shape x)))
-      (if (fx>= i (len sh)) (c/tensor-new sh data lim)
-        (let* ((rs (tt-ranks x)) (p (at rs i)) (w (at sh i)) (b (at rs (fx+ i 1))))
+      (if (fx>= i (len sh))
+        (let ((out (if (fx= (len ex) 0) (c/tensor-scale-pow2 data e) (dense-restore data ex e (f64-vec-make (len data) 0.0) 0))))
+          (if (l/f64-vec-all-finite-p out) (c/tensor-new sh out lim) (r/Err "tt: dense expansion overflow")))
+        (let* ((rs (tt-ranks x)) (p (at rs i)) (w (at sh i)) (b (at rs (fx+ i 1))) (rows (fx* prefix w)))
           (m/let-result (r/Ok r/Err) ((a (gemm (l/make-matrix prefix p data)
                                           (l/make-matrix p (fx* w b) (at (tt-cores x) i)) lim)))
-            (dense-loop x (fx+ i 1) (fx* prefix w) (l/matrix-data a) lim))))))
+            (if (and (fx= (len ex) 0) (not (unsafe-lane? (l/matrix-data a) 0))) (dense-loop x (fx+ i 1) rows (l/matrix-data a) ex e lim)
+              (let ((ks (row-shifts (l/matrix-data a) (i64-vec-make rows 0) 0 b)))
+                (dense-loop x (fx+ i 1) rows (apply-rows (l/matrix-data a) ks (f64-vec-make (fx* rows b) 0.0) 0 b)
+                  (row-expos ex ks (i64-vec-make rows 0) 0 w) e lim))))))))
 
   ;; Materializes an explicit dense tensor, rejecting an oversized expansion before contraction.
   (def tt-to-dense ((x TT) (lim c/TensorLimits)) -> (r/Result c/Tensor str)
     (m/let-result (r/Ok r/Err) ((_ (checked x lim)) (n (c/tensor-size (tt-shape x) lim)))
       (if (fx> n (cap lim)) (r/Err "tt: dense expansion exceeds matrix cap")
-        (dense-loop x 1 (at (tt-shape x) 0) (at (tt-cores x) 0) lim))))
+        (let ((bx (balanced x)))
+          (dense-loop (car bx) 1 (at (tt-shape x) 0) (at (tt-cores (car bx)) 0) (i64-vec-make 0 0) (cdr bx) lim)))))
 
-  ;; Advances the two-train environment via two GEMMs, requiring O(n*r^3) arithmetic per mode.
-  (def- dot-loop ((x TT) (y TT) (i i64) (env l/Matrix) (lim c/TensorLimits)) -> (r/Result f64 str)
+  ;; Advances the two-train environment via two GEMMs, requiring O(n*r^3) arithmetic per mode; the environment is
+  ;; lifted after every mode, its exponent accumulating in e.
+  (def- dot-loop ((x TT) (y TT) (i i64) (env l/Matrix) (e i64) (lim c/TensorLimits)) -> (r/Result f64 str)
     (let ((sh (tt-shape x)))
-      (if (fx>= i (len sh)) (r/Ok (at (l/matrix-data env) 0))
+      (if (fx>= i (len sh)) (restore (at (l/matrix-data env) 0) e "tt: dot overflow")
         (let* ((n (at sh i)) (a (l/matrix-rows env)) (b (l/matrix-cols env))
                (ar (at (tt-ranks x) (fx+ i 1))) (br (at (tt-ranks y) (fx+ i 1)))
                (xa (l/make-matrix (fx* a n) ar (at (tt-cores x) i)))
                (yb (l/make-matrix b (fx* n br) (at (tt-cores y) i))))
           (m/let-result (r/Ok r/Err) ((b1 (gemm env yb lim)) (ax (l/mat-transpose xa))
                                      (next (gemm ax (l/make-matrix (fx* a n) br (l/matrix-data b1)) lim)))
-            (dot-loop x y (fx+ i 1) next lim))))))
+            (let ((q (lift (l/matrix-data next))))
+              (dot-loop x y (fx+ i 1) (l/make-matrix ar br (car q)) (fx+ e (cdr q)) lim)))))))
 
   ;; Tests shape equality in packed form without materializing an index list.
   (def- same-shape? ((a i64-vec) (b i64-vec) (i i64)) -> bool
     (and (fx= (len a) (len b))
       (or (fx>= i (len a)) (and (equal (at a i) (at b i)) (same-shape? a b (fx+ i 1))))))
 
-  ;; Computes a compressed Frobenius inner product between trains with independent bond ranks.
+  ;; Computes a compressed Frobenius inner product between trains with independent bond ranks; both trains are
+  ;; balanced first, so a small first core and a large last one (as after tt-scale) cannot underflow the environment.
   (def tt-dot ((x TT) (y TT) (lim c/TensorLimits)) -> (r/Result f64 str)
     (m/let-result (r/Ok r/Err) ((_ (checked x lim)) (_ (checked y lim)))
       (if (not (same-shape? (tt-shape x) (tt-shape y) 0)) (r/Err "tt: dot shape mismatch")
-        (dot-loop x y 0 (l/make-matrix 1 1 (f64-vec-make 1 1.0)) lim))))
+        (let ((bx (balanced x)) (by (balanced y)))
+          (dot-loop (car bx) (car by) 0 (l/make-matrix 1 1 (f64-vec-make 1 1.0)) (fx+ (cdr bx) (cdr by)) lim)))))
 
   ;; Combines interior ranks while keeping both endpoint ranks equal to one.
   (def- sum-ranks ((a i64-vec) (b i64-vec) (out !i64-vec) (i i64)) -> i64-vec
@@ -236,25 +383,38 @@
                (if (budget sh rs 0 (cap lim)) (add-loop x y rs 0 nil lim)
                  (r/Err "tt: addition exceeds compressed storage limit"))))))))
 
-  ;; Scales just the leading core, retaining the compressed shape and bond ranks.
+  ;; True when scaling the leading core a into b kept it finite and lost no digits: b's peak is a normal number or
+  ;; no smaller than a's (an all-zero core always qualifies).
+  (def- lead-ok? ((a f64-vec) (b f64-vec)) -> bool
+    (let ((pa (l/vec-max-abs a 0 (len a) 0.0)) (pb (l/vec-max-abs b 0 (len b) 0.0)))
+      (and (l/f64-vec-all-finite-p b) (or (not (f64< pb 2.2250738585072014e-308)) (not (f64< pb pa))))))
+
+  ;; Scales just the leading core, retaining the compressed shape and bond ranks. When that core alone cannot hold the
+  ;; factor, the train is balanced and the factor's binary exponent spread over all cores instead.
   (def tt-scale ((x TT) (alpha f64) (lim c/TensorLimits)) -> (r/Result TT str)
     (if (not (l/f64-finite-p alpha)) (r/Err "tt: non-finite scale")
       (m/let-result (r/Ok r/Err) ((_ (checked x lim)))
-        (let ((cs (tt-cores x)))
-          (tt-new (tt-shape x) (tt-ranks x) (put cs 0 (f64-vec-scale (at cs 0) alpha)) lim)))))
+        (let* ((cs (tt-cores x)) (lead (f64-vec-scale (at cs 0) alpha)))
+          (if (or (f64= alpha 0.0) (lead-ok? (at cs 0) lead)) (tt-new (tt-shape x) (tt-ranks x) (put cs 0 lead) lim)
+            (let* ((k (c/tensor-expo2 alpha)) (bx (balanced x)) (bs (tt-cores (car bx)))
+                   (y (make-tt (tt-shape x) (tt-ranks x) (put bs 0 (f64-vec-scale (at bs 0) (c/tensor-shift alpha (fx- 0 k)))))))
+              (m/let-result (r/Ok r/Err) ((z (spread y (fx+ k (cdr bx)) 0 nil)))
+                (tt-new (tt-shape z) (tt-ranks z) (tt-cores z) lim))))))))
 
-  ;; Orthogonalizes current core rows via Householder QR on its transpose, transferring R left.
-  (def- right-loop ((x TT) (i i64) (lim c/TensorLimits)) -> (r/Result TT str)
-    (if (fx<= i 0) (r/Ok x)
+  ;; Orthogonalizes current core rows via Householder QR on its transpose, transferring R left. R is renormalized
+  ;; whenever it leaves the safe range and its exponent accumulates in e, so a suffix of any scale fits.
+  (def- right-loop ((x TT) (i i64) (e i64) (lim c/TensorLimits)) -> (r/Result (pair TT i64) str)
+    (if (fx<= i 0) (r/Ok (cons x e))
       (let* ((sh (tt-shape x)) (rs (tt-ranks x)) (cs (tt-cores x)) (j (fx- i 1))
              (a (at rs i)) (b (at rs (fx+ i 1))) (w (at sh i)) (p (fx* (at sh j) (at rs j))))
         (m/let-result (r/Ok r/Err) ((tr (l/mat-transpose (l/make-matrix a (fx* w b) (at cs i))))
                                    (qr (c/tensor-thin-qr tr lim))
                                    (qt (l/mat-transpose (d/qrfactor-q qr)))
-                                   (rt (l/mat-transpose (d/qrfactor-r qr)))
-                                   (prev (gemm (l/make-matrix p a (at cs j)) rt lim)))
-          (right-loop (make-tt sh (put rs i (l/matrix-rows qt))
-                        (put (put cs i (l/matrix-data qt)) j (l/matrix-data prev))) j lim)))))
+                                   (rt (l/mat-transpose (d/qrfactor-r qr))))
+          (let ((q (renorm (l/matrix-data rt))))
+            (m/let-result (r/Ok r/Err) ((prev (gemm (l/make-matrix p a (at cs j)) (l/make-matrix a (l/matrix-cols rt) (car q)) lim)))
+              (right-loop (make-tt sh (put rs i (l/matrix-rows qt))
+                            (put (put cs i (l/matrix-data qt)) j (l/matrix-data prev))) j (fx+ e (cdr q)) lim)))))))
 
   ;; Reads the norm of a right-canonical train from only its first core.
   (def- canonical-norm ((x TT)) -> (r/Result f64 str)
@@ -262,8 +422,36 @@
 
   ;; Computes a scale-safe norm without subtracting large, cancelling Gram terms.
   (def tt-norm ((x TT) (lim c/TensorLimits)) -> (r/Result f64 str)
-    (m/let-result (r/Ok r/Err) ((_ (checked x lim)) (q (right-loop x (fx- (len (tt-shape x)) 1) lim)))
-      (canonical-norm q)))
+    (m/let-result (r/Ok r/Err) ((_ (checked x lim)))
+      (let ((bx (balanced x)))
+        (m/let-result (r/Ok r/Err) ((q (right-loop (car bx) (fx- (len (tt-shape x)) 1) (cdr bx) lim))
+                                   (v (canonical-norm (car q))))
+          (restore v (cdr q) "tt: norm overflow")))))
+
+  ;; True when every core is finite.
+  (def- cores-finite? ((cs (vec f64-vec)) (i i64)) -> bool
+    (or (fx>= i (len cs)) (and (l/f64-vec-all-finite-p (at cs i)) (cores-finite? cs (fx+ i 1)))))
+
+  ;; Multiplies a train by 2^e spread evenly over its cores (the remainder on the last), failing only when a core
+  ;; overflows, so a train whose dense entries are not representable can still be returned.
+  (def- spread ((x TT) (e i64) (i i64) (acc (list f64-vec))) -> (r/Result TT str)
+    (let* ((cs (tt-cores x)) (d (len cs)))
+      (if (fx>= i d)
+        (let ((out (apply vec (reverse acc))))
+          (if (cores-finite? out 0) (r/Ok (make-tt (tt-shape x) (tt-ranks x) out))
+            (r/Err "tt: train exceeds the floating-point range")))
+        (let ((part (if (fx= i (fx- d 1)) (fx- e (fx* (fx/ e d) (fx- d 1))) (fx/ e d))))
+          (spread x e (fx+ i 1) (cons (c/tensor-scale-pow2 (at cs i) part) acc))))))
+
+  ;; Returns a rounded train to its true scale: in the last core (where rounding leaves the norm) when it stays well
+  ;; inside the normal range, else spread over every core.
+  (def- unscale ((x TT) (e i64)) -> (r/Result TT str)
+    (if (fx= e 0) (r/Ok x)
+      (let* ((cs (tt-cores x)) (d (len cs)) (last (at cs (fx- d 1)))
+             (k (fx+ e (c/tensor-expo2 (l/vec-max-abs last 0 (len last) 0.0)))))
+        (if (and (fx>= k -1022) (fx<= k 1023))
+          (r/Ok (make-tt (tt-shape x) (tt-ranks x) (put cs (fx- d 1) (c/tensor-scale-pow2 last e))))
+          (spread x e 0 nil)))))
 
   ;; Truncates each left unfolding and absorbs the remainder into the following core.
   (def- left-loop ((x TT) (i i64) (delta f64) (lim c/TensorLimits)) -> (r/Result TT str)
@@ -275,11 +463,14 @@
             (left-loop (make-tt sh (put rs j (l/matrix-cols (car parts)))
                          (put (put cs i (l/matrix-data (car parts))) j (l/matrix-data next))) j delta lim))))))
 
-  ;; Rounds in compressed space using right-to-left Householder QR and left-to-right local SVDs.
+  ;; Rounds in compressed space using right-to-left Householder QR and left-to-right local SVDs, in balanced units
+  ;; (the relative tolerance does not depend on scale), then restores the scale.
   (def tt-round ((x TT) (eps f64) (lim c/TensorLimits)) -> (r/Result TT str)
     (if (not (positive-eps? eps)) (r/Err "tt: invalid rounding tolerance")
       (m/let-result (r/Ok r/Err) ((_ (checked x lim)))
         (let ((cuts (fx- (len (tt-shape x)) 1)))
           (if (fx= cuts 0) (r/Ok x)
-            (m/let-result (r/Ok r/Err) ((q (right-loop x cuts lim)) (norm (canonical-norm q)))
-              (left-loop q 0 (local-budget norm eps cuts) lim))))))))
+            (let ((bx (balanced x)))
+              (m/let-result (r/Ok r/Err) ((q (right-loop (car bx) cuts (cdr bx) lim)) (norm (canonical-norm (car q)))
+                                         (y (left-loop (car q) 0 (local-budget norm eps cuts) lim)))
+                (unscale y (cdr q))))))))))
