@@ -171,47 +171,50 @@
 
   ;; Positive infinity.
   (def- inf () -> f64 (f64/ 1.0 0.0))
-
-  ;; Sets lanes [o, o+6) of r to an empty box (+inf mins, -inf maxes), so any finite box grows it exactly.
-  (def- reset-box ((r !f64-vec) (o i64)) -> !f64-vec
-    (let ((hi (inf)) (lo (f64- 0.0 (inf))))
-      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set r
-        o hi) (fx+ o 1) hi) (fx+ o 2) hi) (fx+ o 3) lo) (fx+ o 4) lo) (fx+ o 5) lo)))
-
   ;; Grows the box at lanes [o, o+6) of the unique buffer symbol r by the box min (x0, y0, z0) max (x1, y1, z1)
-  ;; with conditional stores and yields the buffer; a macro so the hot loops make no calls and box no floats (all
-  ;; arguments must be symbols or cheap pure expressions).
-  (defmacro grow-box (r o x0 y0 z0 x1 y1 z1)
-    `(let* (((r1# !f64-vec) (if (f64< ,x0 (f64-vec-ref ,r ,o)) (f64-vec-set ,r ,o ,x0) ,r))
-            ((r2# !f64-vec) (if (f64< ,y0 (f64-vec-ref r1# (fx+ ,o 1))) (f64-vec-set r1# (fx+ ,o 1) ,y0) r1#))
-            ((r3# !f64-vec) (if (f64< ,z0 (f64-vec-ref r2# (fx+ ,o 2))) (f64-vec-set r2# (fx+ ,o 2) ,z0) r2#))
-            ((r4# !f64-vec) (if (f64> ,x1 (f64-vec-ref r3# (fx+ ,o 3))) (f64-vec-set r3# (fx+ ,o 3) ,x1) r3#))
-            ((r5# !f64-vec) (if (f64> ,y1 (f64-vec-ref r4# (fx+ ,o 4))) (f64-vec-set r4# (fx+ ,o 4) ,y1) r4#)))
-       (if (f64> ,z1 (f64-vec-ref r5# (fx+ ,o 5))) (f64-vec-set r5# (fx+ ,o 5) ,z1) r5#)))
+  ;; and yields the buffer. Each lane takes (if (f64< x old) x old) (or f64> for maxima), the value the
+  ;; conditional store leaves, as one branchless min/max select; a macro so the hot loops make no calls and box no
+  ;; floats (all arguments must be symbols or cheap pure expressions).
+  (defmacro grow-lane (r o x op)
+    `(let ((m# (f64-vec-ref ,r ,o))) (f64-vec-set ,r ,o (if (,op ,x m#) ,x m#))))
 
-  ;; Accumulates the node box (scratch lanes 0..5) and centroid box (6..11) over records [i, e).
-  (def- node-box-loop ((r !f64-vec) (i i64) (e i64) (sc i64)) -> !f64-vec
-    (if (fx>= i e) r
+  ;; See grow-lane.
+  (defmacro grow-box (r o x0 y0 z0 x1 y1 z1)
+    `(let* (((r1# !f64-vec) (grow-lane ,r ,o ,x0 f64<))
+            ((r2# !f64-vec) (grow-lane r1# (fx+ ,o 1) ,y0 f64<))
+            ((r3# !f64-vec) (grow-lane r2# (fx+ ,o 2) ,z0 f64<))
+            ((r4# !f64-vec) (grow-lane r3# (fx+ ,o 3) ,x1 f64>))
+            ((r5# !f64-vec) (grow-lane r4# (fx+ ,o 4) ,y1 f64>)))
+       (grow-lane r5# (fx+ ,o 5) ,z1 f64>)))
+
+  ;; Accumulates the node box and the centroid box over records [i, e) in loop registers (the same ordered
+  ;; comparisons grow-box makes, starting from the empty box) and stores them in scratch lanes 0..5 and 6..11.
+  (def- node-box-loop ((r !f64-vec) (i i64) (e i64) (sc i64) (ax f64) (ay f64) (az f64) (bx f64) (by f64) (bz f64)
+                       (cax f64) (cay f64) (caz f64) (cbx f64) (cby f64) (cbz f64)) -> !f64-vec
+    (if (fx>= i e)
+      (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set r
+          sc ax) (fx+ sc 1) ay) (fx+ sc 2) az) (fx+ sc 3) bx) (fx+ sc 4) by) (fx+ sc 5) bz)
+          (fx+ sc 6) cax) (fx+ sc 7) cay) (fx+ sc 8) caz) (fx+ sc 9) cbx) (fx+ sc 10) cby) (fx+ sc 11) cbz)
       (let* ((o (fx* i 10))
              (cx (f64-vec-ref r o)) (cy (f64-vec-ref r (fx+ o 1))) (cz (f64-vec-ref r (fx+ o 2)))
              (x0 (f64-vec-ref r (fx+ o 3))) (y0 (f64-vec-ref r (fx+ o 4))) (z0 (f64-vec-ref r (fx+ o 5)))
-             (x1 (f64-vec-ref r (fx+ o 6))) (y1 (f64-vec-ref r (fx+ o 7))) (z1 (f64-vec-ref r (fx+ o 8)))
-             (sc6 (fx+ sc 6))
-             ((r1 !f64-vec) (grow-box r sc x0 y0 z0 x1 y1 z1))
-             ((r2 !f64-vec) (grow-box r1 sc6 cx cy cz cx cy cz)))
-        (node-box-loop r2 (fx+ i 1) e sc))))
+             (x1 (f64-vec-ref r (fx+ o 6))) (y1 (f64-vec-ref r (fx+ o 7))) (z1 (f64-vec-ref r (fx+ o 8))))
+        (node-box-loop r (fx+ i 1) e sc
+          (if (f64< x0 ax) x0 ax) (if (f64< y0 ay) y0 ay) (if (f64< z0 az) z0 az)
+          (if (f64> x1 bx) x1 bx) (if (f64> y1 by) y1 by) (if (f64> z1 bz) z1 bz)
+          (if (f64< cx cax) cx cax) (if (f64< cy cay) cy cay) (if (f64< cz caz) cz caz)
+          (if (f64> cx cbx) cx cbx) (if (f64> cy cby) cy cby) (if (f64> cz cbz) cz cbz)))))
 
   ;; Bin index of centroid coordinate c for an axis with minimum lo and scale k (count of bins nb <= 32): floor of
-  ;; (c - lo) * k by a 5-step binary search on exact integer thresholds (no float-to-int conversion, which would box
-  ;; its operand), clamped to [0, nb) so NaN or huge values never raise.
+  ;; (c - lo) * k, clamped to [0, nb) so NaN or huge values never raise. Only x in [0, 32) is truncated (an inline
+  ;; cvttsd2si whose fixnum result needs no slow path), which is exactly floor there; NaN and x >= 32 take nb - 1
+  ;; and x < 0 takes 0, as the exact-threshold search this replaces did, with no data-dependent branch per step.
   (defmacro bin-of (c lo k nb)
-    `(let* ((x# (f64* (f64- ,c ,lo) ,k))
-            (b4# (if (f64< x# 16.0) 0 16))
-            (b3# (if (f64< x# (f64 (fx+ b4# 8))) b4# (fx+ b4# 8)))
-            (b2# (if (f64< x# (f64 (fx+ b3# 4))) b3# (fx+ b3# 4)))
-            (b1# (if (f64< x# (f64 (fx+ b2# 2))) b2# (fx+ b2# 2)))
-            (b0# (if (f64< x# (f64 (fx+ b1# 1))) b1# (fx+ b1# 1))))
-       (cond ((f64< x# 0.0) 0) ((fx>= b0# ,nb) (fx- ,nb 1)) (t b0#))))
+    `(let ((x# (f64* (f64- ,c ,lo) ,k)))
+       (cond ((f64< x# 0.0) 0)
+             ((f64< x# 32.0) (let ((b# (f64->int x#))) (if (fixnump b#) (if (fx>= b# ,nb) (fx- ,nb 1) b#) 0)))
+             (t (fx- ,nb 1)))))
 
   ;; Adds the record box (x0..z1) to the bin at lane o of buffer symbol r, (re)initializing the bin when its stamp
   ;; differs from stamp; yields the buffer.
@@ -225,21 +228,27 @@
          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set ,r
            o# ,stamp) (fx+ o# 1) 1.0) (fx+ o# 2) ,x0) (fx+ o# 3) ,y0) (fx+ o# 4) ,z0) (fx+ o# 5) ,x1) (fx+ o# 6) ,y1) (fx+ o# 7) ,z1))))
 
-  ;; Bins records [i, e) on every axis with a positive centroid extent (scale lanes sc+24..26, minimum lanes
-  ;; sc+6..8; a zero scale skips the axis).
-  (def- bin-loop ((r !f64-vec) (i i64) (e i64) (b0 i64) (sc i64) (nb i64) (stamp f64)) -> !f64-vec
+  ;; Bins records [i, e) on every axis with a positive bin scale (kx, ky, kz; centroid minima lx, ly, lz, all held
+  ;; in registers; a zero scale skips the axis).
+  (def- bin-records ((r !f64-vec) (i i64) (e i64) (b0 i64) (nb i64) (stamp f64)
+                     (lx f64) (ly f64) (lz f64) (kx f64) (ky f64) (kz f64)) -> !f64-vec
     (if (fx>= i e) r
       (let* ((o (fx* i 10))
              (x0 (f64-vec-ref r (fx+ o 3))) (y0 (f64-vec-ref r (fx+ o 4))) (z0 (f64-vec-ref r (fx+ o 5)))
              (x1 (f64-vec-ref r (fx+ o 6))) (y1 (f64-vec-ref r (fx+ o 7))) (z1 (f64-vec-ref r (fx+ o 8)))
-             (kx (f64-vec-ref r (fx+ sc 24))) (ky (f64-vec-ref r (fx+ sc 25))) (kz (f64-vec-ref r (fx+ sc 26)))
              (cx (f64-vec-ref r o)) (cy (f64-vec-ref r (fx+ o 1))) (cz (f64-vec-ref r (fx+ o 2)))
-             (lx (f64-vec-ref r (fx+ sc 6))) (ly (f64-vec-ref r (fx+ sc 7))) (lz (f64-vec-ref r (fx+ sc 8)))
              (bx (bin-of cx lx kx nb)) (by (bin-of cy ly ky nb)) (bz (bin-of cz lz kz nb))
              ((r1 !f64-vec) (if (f64> kx 0.0) (bin-add r (fx+ b0 (fx* bx 8)) stamp x0 y0 z0 x1 y1 z1) r))
              ((r2 !f64-vec) (if (f64> ky 0.0) (bin-add r1 (fx+ b0 (fx+ 256 (fx* by 8))) stamp x0 y0 z0 x1 y1 z1) r1))
              ((r3 !f64-vec) (if (f64> kz 0.0) (bin-add r2 (fx+ b0 (fx+ 512 (fx* bz 8))) stamp x0 y0 z0 x1 y1 z1) r2)))
-        (bin-loop r3 (fx+ i 1) e b0 sc nb stamp))))
+        (bin-records r3 (fx+ i 1) e b0 nb stamp lx ly lz kx ky kz))))
+
+  ;; Bins records [s, e) on every axis with a positive centroid extent (scale lanes sc+24..26, minimum lanes
+  ;; sc+6..8; a zero scale skips the axis).
+  (def- bin-loop ((r !f64-vec) (s i64) (e i64) (b0 i64) (sc i64) (nb i64) (stamp f64)) -> !f64-vec
+    (let ((lx (f64-vec-ref r (fx+ sc 6))) (ly (f64-vec-ref r (fx+ sc 7))) (lz (f64-vec-ref r (fx+ sc 8)))
+          (kx (f64-vec-ref r (fx+ sc 24))) (ky (f64-vec-ref r (fx+ sc 25))) (kz (f64-vec-ref r (fx+ sc 26))))
+      (bin-records r s e b0 nb stamp lx ly lz kx ky kz)))
 
   ;; Surface area of the box at lanes [o, o+6) of vector symbol v with every extent multiplied by the power of two
   ;; k (0 for an empty or inverted box); a macro so reading a unique buffer is a borrow (o and k must be cheap pure
@@ -268,50 +277,67 @@
             ((not (and (f64> m 0.0) (mc/f64-finite? m))) 1.0)
             (t (f64/ 1.0 (pow2-floor m 1.0))))))
 
-  ;; Left sweep over bins [i, nb - 1) of axis base ab: accumulates the union box (scratch 12..17) and count,
-  ;; storing the prefix area and count of split i + 1 in scratch lanes 32 + i and 64 + i.
-  (def- sweep-left ((r !f64-vec) (ab i64) (i i64) (nb i64) (sc i64) (stamp f64) (cnt f64)) -> !f64-vec
-    (if (fx>= i (fx- nb 1)) r
-      (let* ((o (fx+ ab (fx* i 8)))
-             (live (f64= (f64-vec-ref r o) stamp))
-             (c2 (if live (f64+ cnt (f64-vec-ref r (fx+ o 1))) cnt))
-             (x0 (f64-vec-ref r (fx+ o 2))) (y0 (f64-vec-ref r (fx+ o 3))) (z0 (f64-vec-ref r (fx+ o 4)))
-             (x1 (f64-vec-ref r (fx+ o 5))) (y1 (f64-vec-ref r (fx+ o 6))) (z1 (f64-vec-ref r (fx+ o 7)))
-             (ob (fx+ sc 12))
-             ((r1 !f64-vec) (if live (grow-box r ob x0 y0 z0 x1 y1 z1) r))
-             (area (box-area-m r1 ob (f64-vec-ref r1 (fx+ sc 99)))))
-        (sweep-left (f64-vec-set (f64-vec-set r1 (fx+ sc (fx+ 32 i)) area) (fx+ sc (fx+ 64 i)) c2) ab (fx+ i 1) nb sc stamp c2))))
+  ;; box-area-m of the box (x0, y0, z0)-(x1, y1, z1) held in registers, extents scaled by k (same expression).
+  (defmacro area6 (x0 y0 z0 x1 y1 z1 k)
+    `(let* ((k# ,k) (dx# (f64* (f64- ,x1 ,x0) k#)) (dy# (f64* (f64- ,y1 ,y0) k#)) (dz# (f64* (f64- ,z1 ,z0) k#)))
+       (if (or (f64< dx# 0.0) (f64< dy# 0.0) (f64< dz# 0.0)) 0.0
+         (f64* 2.0 (f64+ (f64+ (f64* dx# dy#) (f64* dy# dz#)) (f64* dz# dx#))))))
 
-  ;; Right sweep over bins i down to 1 of axis a: accumulates the right union box (scratch 18..23) and count and
-  ;; records the cheapest split (scratch 27 axis, 28 bin, 29 cost) when it beats the current best; the SAH costs
-  ;; and the reciprocal node area come from scratch lanes 96..98 and the area extent scale from lane 99.
-  (def- sweep-right ((r !f64-vec) (a i64) (ab i64) (i i64) (sc i64) (stamp f64) (cnt f64)) -> !f64-vec
+  ;; Left sweep over bins [i, nb - 1) of axis base ab: accumulates the union box (in registers, from the empty box)
+  ;; and count, storing the prefix area (extents scaled by ks) and count of split i + 1 in scratch lanes 32 + i
+  ;; and 64 + i.
+  (def- sweep-left ((r !f64-vec) (ab i64) (i i64) (nb i64) (sc i64) (stamp f64) (cnt f64) (ks f64)
+                    (ux f64) (uy f64) (uz f64) (vx f64) (vy f64) (vz f64)) -> !f64-vec
+    (if (fx>= i (fx- nb 1)) r
+      (let ((o (fx+ ab (fx* i 8))))
+        (if (f64= (f64-vec-ref r o) stamp)
+          (let* ((c2 (f64+ cnt (f64-vec-ref r (fx+ o 1))))
+                 (x0 (f64-vec-ref r (fx+ o 2))) (y0 (f64-vec-ref r (fx+ o 3))) (z0 (f64-vec-ref r (fx+ o 4)))
+                 (x1 (f64-vec-ref r (fx+ o 5))) (y1 (f64-vec-ref r (fx+ o 6))) (z1 (f64-vec-ref r (fx+ o 7)))
+                 (nux (if (f64< x0 ux) x0 ux)) (nuy (if (f64< y0 uy) y0 uy)) (nuz (if (f64< z0 uz) z0 uz))
+                 (nvx (if (f64> x1 vx) x1 vx)) (nvy (if (f64> y1 vy) y1 vy)) (nvz (if (f64> z1 vz) z1 vz)))
+            (sweep-left (f64-vec-set (f64-vec-set r (fx+ sc (fx+ 32 i)) (area6 nux nuy nuz nvx nvy nvz ks))
+                                     (fx+ sc (fx+ 64 i)) c2)
+                        ab (fx+ i 1) nb sc stamp c2 ks nux nuy nuz nvx nvy nvz))
+          (sweep-left (f64-vec-set (f64-vec-set r (fx+ sc (fx+ 32 i)) (area6 ux uy uz vx vy vz ks)) (fx+ sc (fx+ 64 i)) cnt)
+                      ab (fx+ i 1) nb sc stamp cnt ks ux uy uz vx vy vz)))))
+
+  ;; Records split i of axis a in scratch 27..29 when its SAH cost (right union box in registers, extents scaled by
+  ;; ks; costs and the reciprocal node area from lanes 96..98) beats the current best, then continues sweep-right.
+  (defmacro sweep-right-step (r a ab i sc stamp c2 ks ux uy uz vx vy vz)
+    `(let* ((lcnt# (f64-vec-ref ,r (fx+ ,sc (fx+ 64 (fx- ,i 1)))))
+            (cost# (f64+ (f64-vec-ref ,r (fx+ ,sc 96))
+                         (f64* (f64* (f64-vec-ref ,r (fx+ ,sc 97)) (f64-vec-ref ,r (fx+ ,sc 98)))
+                               (f64+ (f64* (f64-vec-ref ,r (fx+ ,sc (fx+ 32 (fx- ,i 1)))) lcnt#)
+                                     (f64* (area6 ,ux ,uy ,uz ,vx ,vy ,vz ,ks) ,c2))))))
+       (if (and (f64> lcnt# 0.0) (f64> ,c2 0.0) (f64< cost# (f64-vec-ref ,r (fx+ ,sc 29))))
+         (sweep-right (f64-vec-set (f64-vec-set (f64-vec-set ,r (fx+ ,sc 27) (f64 ,a)) (fx+ ,sc 28) (f64 ,i)) (fx+ ,sc 29) cost#)
+                      ,a ,ab (fx- ,i 1) ,sc ,stamp ,c2 ,ks ,ux ,uy ,uz ,vx ,vy ,vz)
+         (sweep-right ,r ,a ,ab (fx- ,i 1) ,sc ,stamp ,c2 ,ks ,ux ,uy ,uz ,vx ,vy ,vz))))
+
+  ;; Right sweep over bins i down to 1 of axis a: accumulates the right union box (in registers, from the empty
+  ;; box) and count and records the cheapest split (scratch 27 axis, 28 bin, 29 cost) when it beats the current best.
+  (def- sweep-right ((r !f64-vec) (a i64) (ab i64) (i i64) (sc i64) (stamp f64) (cnt f64) (ks f64)
+                     (ux f64) (uy f64) (uz f64) (vx f64) (vy f64) (vz f64)) -> !f64-vec
     (if (fx< i 1) r
-      (let* ((o (fx+ ab (fx* i 8)))
-             (live (f64= (f64-vec-ref r o) stamp))
-             (c2 (if live (f64+ cnt (f64-vec-ref r (fx+ o 1))) cnt))
-             (x0 (f64-vec-ref r (fx+ o 2))) (y0 (f64-vec-ref r (fx+ o 3))) (z0 (f64-vec-ref r (fx+ o 4)))
-             (x1 (f64-vec-ref r (fx+ o 5))) (y1 (f64-vec-ref r (fx+ o 6))) (z1 (f64-vec-ref r (fx+ o 7)))
-             (ob (fx+ sc 18))
-             ((r1 !f64-vec) (if live (grow-box r ob x0 y0 z0 x1 y1 z1) r))
-             (lcnt (f64-vec-ref r1 (fx+ sc (fx+ 64 (fx- i 1)))))
-             (cost (f64+ (f64-vec-ref r1 (fx+ sc 96))
-                         (f64* (f64* (f64-vec-ref r1 (fx+ sc 97)) (f64-vec-ref r1 (fx+ sc 98)))
-                               (f64+ (f64* (f64-vec-ref r1 (fx+ sc (fx+ 32 (fx- i 1)))) lcnt)
-                                     (f64* (box-area-m r1 ob (f64-vec-ref r1 (fx+ sc 99))) c2))))))
-        (if (and (f64> lcnt 0.0) (f64> c2 0.0) (f64< cost (f64-vec-ref r1 (fx+ sc 29))))
-          (sweep-right (f64-vec-set (f64-vec-set (f64-vec-set r1 (fx+ sc 27) (f64 a)) (fx+ sc 28) (f64 i)) (fx+ sc 29) cost)
-                       a ab (fx- i 1) sc stamp c2)
-          (sweep-right r1 a ab (fx- i 1) sc stamp c2)))))
+      (let ((o (fx+ ab (fx* i 8))))
+        (if (f64= (f64-vec-ref r o) stamp)
+          (let* ((c2 (f64+ cnt (f64-vec-ref r (fx+ o 1))))
+                 (x0 (f64-vec-ref r (fx+ o 2))) (y0 (f64-vec-ref r (fx+ o 3))) (z0 (f64-vec-ref r (fx+ o 4)))
+                 (x1 (f64-vec-ref r (fx+ o 5))) (y1 (f64-vec-ref r (fx+ o 6))) (z1 (f64-vec-ref r (fx+ o 7)))
+                 (nux (if (f64< x0 ux) x0 ux)) (nuy (if (f64< y0 uy) y0 uy)) (nuz (if (f64< z0 uz) z0 uz))
+                 (nvx (if (f64> x1 vx) x1 vx)) (nvy (if (f64> y1 vy) y1 vy)) (nvz (if (f64> z1 vz) z1 vz)))
+            (sweep-right-step r a ab i sc stamp c2 ks nux nuy nuz nvx nvy nvz))
+          (sweep-right-step r a ab i sc stamp cnt ks ux uy uz vx vy vz)))))
 
   ;; Runs both sweeps for every binned axis from a and leaves the best split in scratch 27..29 (axis -1 if none).
   (def- sweep-axes ((r !f64-vec) (a i64) (b0 i64) (sc i64) (nb i64) (stamp f64)) -> !f64-vec
     (cond
       ((fx> a 2) r)
       ((not (f64> (f64-vec-ref r (fx+ sc (fx+ 24 a))) 0.0)) (sweep-axes r (fx+ a 1) b0 sc nb stamp))
-      (t (let* ((ab (fx+ b0 (fx* a 256)))
-                ((r1 !f64-vec) (sweep-left (reset-box r (fx+ sc 12)) ab 0 nb sc stamp 0.0))
-                ((r2 !f64-vec) (sweep-right (reset-box r1 (fx+ sc 18)) a ab (fx- nb 1) sc stamp 0.0)))
+      (t (let* ((ab (fx+ b0 (fx* a 256))) (ks (f64-vec-ref r (fx+ sc 99))) (hi (inf)) (lo (f64- 0.0 (inf)))
+                ((r1 !f64-vec) (sweep-left r ab 0 nb sc stamp 0.0 ks hi hi hi lo lo lo))
+                ((r2 !f64-vec) (sweep-right r1 a ab (fx- nb 1) sc stamp 0.0 ks hi hi hi lo lo lo)))
            (sweep-axes r2 (fx+ a 1) b0 sc nb stamp)))))
 
   ;; Swaps the 10-lane records at lane offsets oi and oj of buffer symbol r (unrolled, yields the buffer).
@@ -339,16 +365,15 @@
                               (f64-vec-set (f64-vec-set r9# (fx+ ,oi 9) y#) (fx+ ,oj 9) x#))))
        r10#))
 
-  ;; In-place partition of records [i, j] by bin index on axis a below split; returns with the first right-side
-  ;; record index in scratch lane 30.
-  (def- partition ((r !f64-vec) (i i64) (j i64) (a i64) (split i64) (nb i64) (sc i64)) -> !f64-vec
+  ;; In-place partition of records [i, j] by bin index on axis a (centroid minimum lo, bin scale k, held in
+  ;; registers) below split; returns with the first right-side record index in scratch lane 30.
+  (def- partition ((r !f64-vec) (i i64) (j i64) (a i64) (split i64) (nb i64) (sc i64) (lo f64) (k f64)) -> !f64-vec
     (if (fx> i j) (f64-vec-set r (fx+ sc 30) (f64 i))
-      (let* ((c (f64-vec-ref r (fx+ (fx* i 10) a))) (lo (f64-vec-ref r (fx+ sc (fx+ 6 a)))) (k (f64-vec-ref r (fx+ sc (fx+ 24 a))))
-             (bi (bin-of c lo k nb)))
+      (let ((bi (bin-of (f64-vec-ref r (fx+ (fx* i 10) a)) lo k nb)))
         (if (fx< bi split)
-          (partition r (fx+ i 1) j a split nb sc)
+          (partition r (fx+ i 1) j a split nb sc lo k)
           (let ((oi (fx* i 10)) (oj (fx* j 10)))
-            (partition (swap10 r oi oj) i (fx- j 1) a split nb sc))))))
+            (partition (swap10 r oi oj) i (fx- j 1) a split nb sc lo k))))))
 
   ;; Rescales the SAH areas of a node whose unscaled box area left (1e-200, 1e200): stores the area-scale factor of
   ;; the node box (scratch 0..5) in lane 99 and the reciprocal scaled area in lane 98 (cold path).
@@ -439,7 +464,8 @@
                 (f64-vec-set (f64-vec-set r3 (fx+ sc 30) (f64 median)) (fx+ sc 27) (f64 wide))))
              ((and (not (f64< best leaf-cost)) small) (f64-vec-set r3 (fx+ sc 30) (f64 s)))
              (t
-              (let* (((r4 !f64-vec) (partition r3 s (fx- e 1) axis split nb sc))
+              (let* ((plo (f64-vec-ref r3 (fx+ sc (fx+ 6 axis)))) (pk (f64-vec-ref r3 (fx+ sc (fx+ 24 axis))))
+                     ((r4 !f64-vec) (partition r3 s (fx- e 1) axis split nb sc plo pk))
                      (mid (f64->int (f64-vec-ref r4 (fx+ sc 30)))))
                 (if (or (fx<= mid s) (fx>= mid e)) (f64-vec-set r4 (fx+ sc 30) (f64 median)) r4)))))))))
 
@@ -450,7 +476,8 @@
       (let* ((o (fx* (fx- wsp 1) 4))
              (node (i64-vec-ref ws o)) (s (i64-vec-ref ws (fx+ o 1))) (e (i64-vec-ref ws (fx+ o 2))) (d (i64-vec-ref ws (fx+ o 3)))
              (sc (sc0 nt))
-             ((r1 !f64-vec) (node-box-loop (reset-box (reset-box r sc) (fx+ sc 6)) s e sc))
+             (hi (inf)) (lo (f64- 0.0 (inf)))
+             ((r1 !f64-vec) (node-box-loop r s e sc hi hi hi lo lo lo hi hi hi lo lo lo))
              ((nb1 !f64-vec) (write-node-box nb node (f64-vec-ref r1 sc) (f64-vec-ref r1 (fx+ sc 1)) (f64-vec-ref r1 (fx+ sc 2))
                                              (f64-vec-ref r1 (fx+ sc 3)) (f64-vec-ref r1 (fx+ sc 4)) (f64-vec-ref r1 (fx+ sc 5))))
              ((r2 !f64-vec) (choose-split r1 s e d nt (f64 (fx+ node 1)) cfg))
