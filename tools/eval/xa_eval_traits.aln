@@ -414,7 +414,8 @@
 
 ;; Parses one `(m ((x a) ...) -> T [!eff] [contracts ...])` trait method signature into
 ;; #(name params ret eff self-idx arity contracts), rejecting duplicates, names another trait already owns, and
-;; signatures with no dispatchable parameter.
+;; signatures with no dispatchable parameter. Refined parameters and returns are kept at their base types with their
+;; predicates moved into the contracts every impl inherits (`xae-t12-trait-sig`).
 (def xae-parse-trait-method (msig (tname str) (tp str) seen smap)
   (let ((n (xae-proper-list-len-loop msig 0)))
     (if (or (not (pairp msig)) (not (symbolp (car msig))) (null (car msig)))
@@ -457,7 +458,8 @@
              (if (fx< self 0)
                (xae-raise (cat "Trait error: method " mlow " of trait " tname
                                " must take a parameter of type " tp))
-               (vec mlow params ret eff self (xae-proper-list-len-loop params 0) ctrs)))))))))
+               (let ((ds (xae-t12-trait-sig params ret ctrs smap tpset)))
+                 (vec mlow (at ds 0) (at ds 1) eff self (xae-proper-list-len-loop params 0) (at ds 2)))))))))))
 
 ;; Splits the leading `(requires e)` / `(ensures e)` / `(decreases e ...)` clauses off a default method's body.
 (def xae-trait-split-ctrs (xs acc)
@@ -997,12 +999,13 @@
     (xae-type-unstruct-list (cdr xs) (cons (xae-type-unstruct (car xs)) acc))
     (xae-rev-onto acc xs)))
 
-;; Alias-expanded, struct-unwrapped form of one side of an impl signature check, the type the compiler's
-;; xa-tr-exp-ty gives it, with record fields in canonical key order (records are field-order insensitive). A
-;; malformed annotation comes back unexpanded (the expander leaves it to validation). The variables of `tpset` (a
-;; parameterized impl's own) shadow aliases of the same name, as in the compiler.
+;; Alias-expanded, struct-unwrapped and refinement-stripped form of one side of an impl signature check, the type the
+;; compiler's xa-tr-exp-ty gives it after desugaring refinements into contracts, with record fields in canonical key
+;; order (records are field-order insensitive). A malformed annotation comes back unexpanded (the expander leaves it
+;; to validation). The variables of `tpset` (a parameterized impl's own) shadow aliases of the same name, as in the
+;; compiler.
 (def xae-impl-sig-type (texpr smap tpset)
-  (xae-t15-canon-ty (xae-type-unstruct (xae-expand-type texpr smap tpset (map) (map)))))
+  (xae-t15-canon-ty (xae-t12-unrefine (xae-type-unstruct (xae-expand-type texpr smap tpset (map) (map))) smap)))
 
 ;; Rejects an impl parameter or return type that is not the trait signature type with the type parameter bound
 ;; to the impl's concrete type. Both sides are compared as the compiler's xa-tr-ty-key compares them, by the
@@ -1089,6 +1092,60 @@
      (xae-trait-ctr-preds (cdr cs) kind binds (xae-rev-append (xae-trait-wrap-preds (cdr (car cs)) binds nil) acc)))
     (t (xae-trait-ctr-preds (cdr cs) kind binds acc))))
 
+;; Rejects an impl whose return does not carry exactly the signature predicate of the trait method's return, as the
+;; compiler's signature check does: a plain two-element `-> (T pred)` predicate is part of a method signature, never
+;; carried onto an impl, so an impl declared `-> T` was accepted with the trait's predicate silently dropped, and an impl
+;; declared `-> (i64 (> result 0))` against a trait's `-> i64` or `-> Even` was accepted though every compiled build
+;; refuses it. A refinement (`-> Even`, `-> (i64 r (> r 0))`) is an `ensures`, never part of the signature. The trait's
+;; return is read in the trait's own type scope, where its parameter `a` never names a refined alias `A`.
+(def xae-impl-chk-ret-pred (rawret tret (mlow str) (tname str) (ty str) (tp str) tysym smap btp)
+  (if (equal (xae-t12-sig-pred rawret smap btp) (xae-t12-sig-pred tret smap (put btp tp t)))
+    t
+    (xae-raise (cat "Impl error: method " mlow " of trait " tname " for " ty " must return "
+                    (xae-format-sexp (xae-subst-tparam tret tp tysym)) ", got " (xae-format-sexp rawret)))))
+
+;; The predicate a `->` return keeps in a method signature: that of the plain two-element Wave-T11 `(T pred)` shape,
+;; nil for a refinement the compiler carries as an `ensures` instead (`xae-t12-trait-ret`) and for any other return.
+(def xae-t12-sig-pred (rawret smap tpset)
+  (if (null (xae-t12-trait-ret rawret smap tpset))
+    (cdr (xae-split-ret-refinement-tp rawret smap tpset))
+    nil))
+
+;; Rejects an impl method parameter named like a function the trait's carried `requires` / `ensures` clauses call, or
+;; like any other free name they read, with the compiler's diagnostic (`xa-tr-chk-ctr-capture`): the clauses run inside
+;; the impl, where that parameter shadows the name, so a trait method refined with `Even` (or written `(requires (even-p
+;; y))` or `(requires (funcall even-p y))`) reached an impl parameter `even-p` instead. A trait parameter's name is
+;; exempt: the carried clause rebinds it to the impl argument in its slot.
+(def xae-trait-chk-ctr-capture (cs tps ips (mlow str) (tname str) (ty str) smap)
+  (let* ((tset (xae-t12-fv-add-names tps (map)))
+         (iset (xae-t12-fv-add-names ips (map)))
+         (hit (xae-trait-capture-hit cs tset iset smap nil))
+         (vhit (if (null hit) (xae-trait-capture-hit cs tset iset smap t) nil)))
+    (if (and (null hit) (null vhit))
+      t
+      (xae-raise (cat "Impl error: a contract of method " mlow " of trait " tname " carried onto its impl for " ty
+                      (if (null hit) " references " " calls ") (if (null hit) vhit hit)
+                      ", which an impl parameter of the same name shadows there; rename that parameter")))))
+
+;; First function name a `requires` / `ensures` clause of `cs` calls (or, with `refs`, first free name it calls or reads)
+;; that `iset` binds and `tset` does not, or nil.
+(def xae-trait-capture-hit (cs tset iset smap (refs bool))
+  (cond
+    ((not (pairp cs)) nil)
+    ((and (pairp (car cs)) (symbolp (car (car cs))) (not (null (car (car cs))))
+          (let ((h (string-downcase (str (car (car cs)))))) (or (equal h "requires") (equal h "ensures"))))
+     (let* ((ns (if refs (xae-t12-free-refs (cdr (car cs)) smap (map)) (xae-t12-hy-heads (cdr (car cs)) smap (map))))
+            (hit (xae-trait-capture-key (map-keys ns) tset iset)))
+       (if (null hit) (xae-trait-capture-hit (cdr cs) tset iset smap refs) hit)))
+    (t (xae-trait-capture-hit (cdr cs) tset iset smap refs))))
+
+;; First key of `ks` that `iset` binds and `tset` does not, or nil.
+(def xae-trait-capture-key (ks tset iset)
+  (cond
+    ((not (pairp ks)) nil)
+    ((and (has iset (car ks)) (not (has tset (car ks)))) (car ks))
+    (t (xae-trait-capture-key (cdr ks) tset iset))))
+
 ;; Builds the closure of one `(def m ((x T) ...) -> R body ...)` impl clause after checking it against the trait
 ;; signature, giving it the same runtime parameter and return guards an ordinary typed def gets. `btp` is the type
 ;; scope of a parameterized impl's type parameters (and a default body's trait parameter). Its declared effects must
@@ -1131,6 +1188,7 @@
                   (body (at cinfo 3))
                   (binds (xae-trait-ctr-binds (at rec 1) params nil))
                   (tctrs (if (fx>= (len rec) 7) (at rec 6) nil))
+                  (_cc (xae-trait-chk-ctr-capture tctrs (at rec 1) params mlow tname ty smap))
                   (treqs (xae-trait-ctr-preds tctrs "requires" binds nil))
                   (tens (xae-trait-ctr-preds tctrs "ensures" binds nil))
                   (_ar (xae-impl-chk-arity params rec mlow tname ty))
@@ -1138,6 +1196,7 @@
                   (_rt (xae-impl-chk-type ret (car (xae-split-ret-refinement (at rec 2) smap btp))
                          (cat "method " mlow) "must return"
                          tname ty tp tysym smap t btp))
+                  (_r2 (xae-impl-chk-ret-pred rawret (at rec 2) mlow tname ty tp tysym smap btp))
                   (_ec (if (xae-eff-same-p (xae-defun-cap-spec (cddr after)) (at rec 3))
                          t
                          (xae-raise (cat "Impl error: method " mlow " of trait " tname " for " ty

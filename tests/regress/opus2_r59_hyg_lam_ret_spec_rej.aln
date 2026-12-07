@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R59 (Neon R58 HIGH-1): a lambda's inline RETURN spec `-> (LenFn len pred)` runs `pred` under
+;; `(let ((len __xa_lrr)) ...)`, the return value, so the nested `NonEmptyStr` guard called the returned function
+;; instead of `len` and accepted "" in every build. The capture is a compile-time error.
+(type LenFn (fn (str) i64))
+(type NonEmptyStr (str s (> (len s) 0)))
+(def main () -> i64
+  (funcall
+    (funcall
+      (lambda ()
+        -> (LenFn len
+             (progn
+               (funcall (lambda ((s NonEmptyStr)) -> i64 7) "")
+               t))
+        (lambda ((s str)) -> i64 1)))
+    "abc"))
