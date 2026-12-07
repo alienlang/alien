@@ -2635,6 +2635,8 @@ fn xrt_tool_shard_files(repo_root: Val) -> Val {
 // local
 fn xrt_fmt_check_bench_files() -> Val {
     vec![
+        "bench/sharm_optics/alien_arm.aln",
+        "bench/sharm_optics/run.aln",
         "bench/mplan/alien_arm.aln",
         "bench/mplan/run.aln",
         "bench/poly2d/alien_arm.aln",
@@ -2837,6 +2839,8 @@ fn xrt_fmt_check_bench_files() -> Val {
 // local
 fn xrt_fmt_check_test_files() -> Val {
     vec![
+        "tests/exp_sharm_optics_test.aln",
+        "tests/exp_sharm_optics_edge_test.aln",
         "tests/exp_mplan_ompl_test.aln",
         "tests/exp_mplan_ompl_edge_test.aln",
         "tests/exp_poly2d_bool_test.aln",
@@ -3439,6 +3443,7 @@ fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
 // local
 fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
+        xrt_cmd_job("exp-sharm-optics-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["sharm_optics"]), env_s, wd, None),
         xrt_cmd_job("exp-mplan-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["mplan"]), env_s, wd, None),
         xrt_cmd_job("exp-manifold-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["manifold"]), env_s, wd, None),
         xrt_cmd_job("exp-bvp-colloc-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["bvp_colloc"]), env_s, wd, None),
