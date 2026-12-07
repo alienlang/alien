@@ -1505,7 +1505,7 @@ function acr_http_pool__tlsRespKeepAliveP(m, restBuf, method) {
 
 /** Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "". */
 // local
-/** @param {string} ticket @caps !fs-ro @returns {string} */
+/** @param {string} ticket @caps !io @returns {string} */
 function acr_http_pool__freshTicketOrEmpty(ticket) {
   if ((al_len(ticket) <= 36n)) {
     return "";
@@ -1540,7 +1540,7 @@ function acr_http_pool__mergeSymMap(dst, src, ks) {
 
 /** Merge caller TLS options with optional validated PSK ticket and ALPN override. */
 // local
-/** @param {ReadonlyMap<string, string>} base @param {(ReadonlyMap<string, string> | null)} override @param {string} ticket @param {string} alpn @caps !fs-ro @returns {ReadonlyMap<string, string>} */
+/** @param {ReadonlyMap<string, string>} base @param {(ReadonlyMap<string, string> | null)} override @param {string} ticket @param {string} alpn @caps !io @returns {ReadonlyMap<string, string>} */
 function acr_http_pool__buildTlsOpts(base, override, ticket, alpn) {
   const m0 = ((override === null) ? base : acr_http_pool__mergeSymMap(base, override, mapKeys(override)));
   const m1 = ((al_len(alpn) > 0n) ? mapPut(m0, sym("alpn"), alpn) : m0);

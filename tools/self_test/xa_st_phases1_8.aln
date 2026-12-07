@@ -1670,10 +1670,11 @@
 ;;; Section 9: Phase 6 -- Pass-6 Zero-Python Toolchain Integration
 ;;; ============================================================================
 
-;; Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-exec`, `bytes-u32/u64-at`).
+;; Verify Pass-6 OS and binary builtins (`sys-argv`, `sys-mkdir/stat/readdir/rename/unlink`, `sys-time-ns`, `sys-wall-seconds`, `sys-exec`, `bytes-u32/u64-at`).
 (def xat-verify-os-builtins (td) (!io !fs !exec)
   (let* ((av (sys-argv))
          (t1 (sys-time-ns))
+         (w1 (sys-wall-seconds))
          (sub (xat-path-join td "os_sub"))
          (f1 (xat-path-join sub "f1.txt"))
          (f2 (xat-path-join sub "f2.txt")))
@@ -1702,6 +1703,7 @@
                   "Phase6 sys-unlink post-stat failed")
                  (t
                   (let* ((t2 (sys-time-ns))
+                         (w2 (sys-wall-seconds))
                          (ex-ok (sys-exec (list "cat") "pipe-ok-42"))
                          (ex-fl (sys-exec (list "false") ""))
                          (raw (bytes-concat
@@ -1714,6 +1716,8 @@
                     (cond
                       ((not (and (numberp t1) (> t1 0) (>= t2 t1)))
                        "Phase6 sys-time-ns non-monotonic")
+                      ((not (and (numberp w1) (> w1 1700000000) (>= w2 w1) (<= (- w2 w1) 60)))
+                       "Phase6 sys-wall-seconds invalid")
                       ((not (and (fx= (car ex-ok) 0) (equal (cadr ex-ok) "pipe-ok-42") (equal (nth 2 ex-ok) "")))
                        "Phase6 sys-exec cat mismatch")
                       ((not (fx= (car ex-fl) 1))
@@ -1905,13 +1909,20 @@
 (def xat-verify-cli-bin (cli-bin comp td) (!io !fs !exec)
   (if (or (equal cli-bin "") (null (xat-stat-exists cli-bin)))
     (progn (xat-skip "alien" "Phase 6 alien CLI ELF run" td) (values nil "cli:skip"))
-    (let ((src (xat-put-file td "cli_demo.aln" "(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n")))
+    (let ((src (xat-put-file td "cli_demo.aln"
+                 (cat "(defun sq-sum (n acc) (if (<= n 0) acc (sq-sum (- n 1) (+ acc (* n n)))))\n"
+                      "(def wall-clo () -> i64 (!io !dyn) (let* ((f sys-wall-seconds) (w (funcall f))) (if (fx> w 1700000000) 1 0)))\n"))))
       (bind (ok1 out1 err1)
         (xat-exec-check (list cli-bin "--native-compiler" comp "--file" src "--run" "sq-sum" "--args" "(100 0)")
                         "" "Phase6 cli ELF")
         (if (or (null ok1) (not (equal (xat-last-nonempty-line out1) "338350")))
           (values (cat "Phase6 cli ELF mismatch: " out1) "cli:FAIL")
-          (values nil "cli:PASS"))))))
+          (bind (ok2 out2 err2)
+            (xat-exec-check (list cli-bin "--native-compiler" comp "--file" src "--run" "wall-clo")
+                            "" "Phase6 cli wall-clo ELF")
+            (if (or (null ok2) (not (equal (xat-last-nonempty-line out2) "1")))
+              (values (cat "Phase6 cli wall-clo mismatch: " out2) "cli:FAIL")
+              (values nil "cli:PASS"))))))))
 
 ;; Phase 6: verify Pass-6 OS/binary builtins, `alien-eval`, `alien-link` (+ cross-module), and `alien` CLI integration.
 (def xat-run-phase6 (cfg td) (!io !fs !exec)

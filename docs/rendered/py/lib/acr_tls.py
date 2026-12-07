@@ -2024,7 +2024,7 @@ def acr_tls__tls_server_kex(kx: tuple[int, str], priv: str, kem_rnd: str) -> tup
 
 # Validate and select a PSK identity from ClientHello; nil for full handshake, (cons idx ticket) on match, idx<0 on bad binder.
 # local
-# !caps: !fs-ro
+# !caps: !io
 def acr_tls__tls_server_try_psk(cfg: AcrTls__TLSServerCfg, hrr_pfx: str, ch: str, cipher: int, alpn: str) -> P:
     tkey = acr_tls__tlsservercfg_ticket_key(cfg)
     if al_equal(tkey, ""):

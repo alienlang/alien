@@ -2079,7 +2079,9 @@
     (list "rt_acr_vdso_lookup" (list "i64" "i64") (list "i64"))
     (list "rt_acr_vdso_init" nil nil)
     (list "rt_acr_now_ns" nil (list "i64"))
-    (list "rt_acr_sys_time_ns" nil (list "val"))))
+    (list "rt_acr_sys_time_ns" nil (list "val"))
+    (list "rt_acr_wall_sec" nil (list "i64"))
+    (list "rt_acr_sys_wall_seconds" nil (list "val"))))
 
 ;; Return signature allowlist entries for the zero-GC stack-detached wake restore and its ALIEN_ACR_WAKE_STATS counters.
 (def- xa-acr-rt-expected-sigs-wake ()

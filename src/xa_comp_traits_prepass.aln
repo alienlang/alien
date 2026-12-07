@@ -1461,7 +1461,7 @@
            (t nil)))
         (115
          (cond
-           ((or (equal nm "sys-argv") (equal nm "sys-time-ns")) "io")
+           ((or (equal nm "sys-argv") (equal nm "sys-time-ns") (equal nm "sys-wall-seconds")) "io")
            ;; Any fd: an inherited host fd (3+) is file access on top of `io`; a call on a literal stdio fd needs only
            ;; `io` (`xa-op-call-required-cap`).
            ((equal nm "sys-fd-read-bytes") "io+fs-ro")

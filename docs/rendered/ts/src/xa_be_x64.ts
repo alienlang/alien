@@ -1088,6 +1088,7 @@ export function xaBeX64RtFixedArityBHi(rtName: unknown, c5: unknown): unknown {
         return 4n;
       } else if ((al_equal(rtName, "rt_b_sys_argv") ||
         al_equal(rtName, "rt_b_sys_time_ns") ||
+        al_equal(rtName, "rt_b_sys_wall_seconds") ||
         al_equal(rtName, "rt_b_sys_getcwd") ||
         al_equal(rtName, "rt_b_self"))) {
         return 0n;

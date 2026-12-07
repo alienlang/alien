@@ -478,6 +478,7 @@ function xaAirRtBcloTable() {
     ["sys_rename", 2n],
     ["sys_unlink", 1n],
     ["sys_time_ns", 0n],
+    ["sys_wall_seconds", 0n],
     ["sys_readdir", 1n],
     ["sys_exec", 2n],
     ["proc_spawn", 1n],

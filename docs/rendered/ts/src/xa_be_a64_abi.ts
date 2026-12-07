@@ -885,7 +885,9 @@ function xaBeA64RtFixedArity1G2(rtName: unknown): unknown {
     }
     case 21n:
     {
-      if ((al_equal(rtName, "rt_b_number_to_string") ||
+      if (al_equal(rtName, "rt_b_sys_wall_seconds")) {
+        return 0n;
+      } else if ((al_equal(rtName, "rt_b_number_to_string") ||
         al_equal(rtName, "rt_b_string_to_number") ||
         al_equal(rtName, "rt_b_string_to_symbol") ||
         al_equal(rtName, "rt_b_symbol_to_string") ||

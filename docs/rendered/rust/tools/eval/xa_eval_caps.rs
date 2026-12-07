@@ -529,6 +529,7 @@ pub fn xae_bi_cap_name(nm: String) -> Val {
         (nm == "cli-args") ||
         (nm == "sys-argv") ||
         (nm == "sys-time-ns") ||
+        (nm == "sys-wall-seconds") ||
         (nm == "write-stdout")) {
         "io"
     } else if ((nm == "read-file") ||

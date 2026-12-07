@@ -1074,6 +1074,37 @@ func xaBeWasmRtOverrideRoutines() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_b_sys_wall_seconds",
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("call-void"), "rt_w1s_chk_cap", 1},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("ns"), alSym("i64"), []any{alSym("call"), "rt_wasm_clock_ns", 0}}},
+				[]any{
+					alSym("if"),
+					[]any{alSym("<"), alSym("ns"), 0},
+					[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+				},
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("sec"), alSym("i64"), []any{alSym("sdiv"), alSym("ns"), 1000000000}}},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("and"),
+							[]any{alSym(">="), alSym("sec"), 0},
+							[]any{alSym("=="), []any{alSym("sar"), []any{alSym("shl"), alSym("sec"), 3}, 3}, alSym("sec")},
+						},
+						[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("sec"), 3}}},
+					},
+					[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_print_backtrace",
 			nil,
 			alSym("->"),

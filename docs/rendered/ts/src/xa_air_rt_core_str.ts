@@ -4178,6 +4178,38 @@ function xaAirRtCoreVecIoPart4(): unknown {
     ],
     [
       sym("routine"),
+      "rt_b_sys_wall_seconds",
+      null,
+      sym("->"),
+      [sym("val")],
+      [
+        sym("let"),
+        [[sym("ts"), sym("ptr"), [sym("alloca"), 16n]]],
+        [sym("store"), sym("i64"), sym("ts"), 0n, 0n],
+        [sym("store"), sym("i64"), sym("ts"), 8n, 0n],
+        [
+          sym("let"),
+          [[sym("rc"), sym("i64"), [sym("sys"), sym("clock_gettime"), 0n, [sym("ptr->i64"), sym("ts")]]]],
+          [sym("if"), [sym("<"), sym("rc"), 0n], [sym("ret"), [sym("fix-word"), -8n]]],
+          [
+            sym("let"),
+            [[sym("sec"), sym("i64"), [sym("load"), sym("i64"), sym("ts"), 0n]]],
+            [
+              sym("if"),
+              [
+                sym("and"),
+                [sym(">="), sym("sec"), 0n],
+                [sym("=="), [sym("sar"), [sym("shl"), sym("sec"), 3n], 3n], sym("sec")]
+              ],
+              [sym("ret"), [sym("fix-word"), [sym("shl"), sym("sec"), 3n]]]
+            ],
+            [sym("ret"), [sym("fix-word"), -8n]]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
       "rt_prof_write_u64",
       [[sym("fd"), sym("i64")], [sym("v"), sym("i64")]],
       sym("->"),

@@ -786,6 +786,8 @@ func xaeDispatchBuiltinGo(bname any, argVals any, genv any) any {
 		return alValues(xaeBSysArgv(argVals, genv), genv)
 	case alSym("sys-time-ns"):
 		return alValues(xaeBSysTimeNs(argVals, genv), genv)
+	case alSym("sys-wall-seconds"):
+		return alValues(xaeBSysWallSeconds(argVals, genv), genv)
 	case alSym("xa-jit-call"):
 		return alValues(xaeBXaJitCall(argVals, genv), genv)
 	case alSym("pmap"):
@@ -967,6 +969,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("sys-rename"),
 			alSym("sys-unlink"),
 			alSym("sys-time-ns"),
+			alSym("sys-wall-seconds"),
 			alSym("sys-readdir"),
 			alSym("sys-exec"),
 			alSym("proc-spawn"),
@@ -1216,6 +1219,7 @@ func xaeMakePureEnv() []any {
 			alSym("sys-rename"),
 			alSym("sys-unlink"),
 			alSym("sys-time-ns"),
+			alSym("sys-wall-seconds"),
 			alSym("sys-readdir"),
 			alSym("sys-exec"),
 			alSym("proc-spawn"),

@@ -229,7 +229,7 @@
         "al_bytes_write_file" "al_bytes_read_file"
         "al_try" "al_parse_lisp" "al_try_parse_lisp"
         "al_read_file" "al_write_file" "al_write_stdout" "al_write_stderr" "al_print_err"
-        "al_sys_exec" "al_sys_time_ns" "al_sys_stat" "al_sys_argv" "al_sys_env"
+        "al_sys_exec" "al_sys_time_ns" "al_sys_wall_seconds" "al_sys_stat" "al_sys_argv" "al_sys_env"
         "al_sys_mkdir" "al_sys_unlink" "al_sys_rmdir" "al_sys_exit" "al_sys_getpid" "al_sys_sleep_ms"
         "al_self" "al_make_pid" "al_spawn" "al_send" "al_monitor"
         "al_node_listen" "al_node_connect" "al_node_send"
@@ -2104,6 +2104,7 @@
     ("al_print_err" 1 "print-err")
     ("al_sys_exec" 2 "sys-exec")
     ("al_sys_time_ns" 0 "sys-time-ns")
+    ("al_sys_wall_seconds" 0 "sys-wall-seconds")
     ("al_sys_stat" 1 "sys-stat")
     ("al_sys_argv" 0 "sys-argv")
     ("al_sys_env" 1 "sys-env")

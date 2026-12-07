@@ -1937,6 +1937,7 @@ function xavRtXmmPreserveSet() {
     "rt_b_sys_readlink",
     "rt_b_sys_getcwd",
     "rt_b_sys_time_ns",
+    "rt_b_sys_wall_seconds",
     "rt_b_sys_unlink",
     "rt_b_self",
     "rt_b_send",

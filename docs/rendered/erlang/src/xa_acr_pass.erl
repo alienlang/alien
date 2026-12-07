@@ -462,7 +462,10 @@ xa_acr_p_rewrite_actor_rt(Nm) ->
                                                                                                                                                                                             true -> "rt_acr_io_shm_ring_call";
                                                                                                                                                                                             false -> case (Nm =:= "rt_b_sys_time_ns") of
                                                                                                                                                                                                 true -> "rt_acr_sys_time_ns";
-                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                false -> case (Nm =:= "rt_b_sys_wall_seconds") of
+                                                                                                                                                                                                    true -> "rt_acr_sys_wall_seconds";
+                                                                                                                                                                                                    false -> nil
+                                                                                                                                                                                                end
                                                                                                                                                                                             end
                                                                                                                                                                                         end
                                                                                                                                                                                     end

@@ -486,6 +486,7 @@ def xae_bi_cap_name(nm: str):
         al_equal(nm, "cli-args") or
         al_equal(nm, "sys-argv") or
         al_equal(nm, "sys-time-ns") or
+        al_equal(nm, "sys-wall-seconds") or
         al_equal(nm, "write-stdout")):
         return "io"
     elif (al_equal(nm, "read-file") or

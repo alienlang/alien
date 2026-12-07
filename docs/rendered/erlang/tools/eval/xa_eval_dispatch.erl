@@ -351,6 +351,7 @@ xae_dispatch_builtin_go(Bname, ArgVals, Genv) ->
         self -> {values, xae_b_self(ArgVals, Genv), Genv};
         'sys-argv' -> {values, xae_b_sys_argv(ArgVals, Genv), Genv};
         'sys-time-ns' -> {values, xae_b_sys_time_ns(ArgVals, Genv), Genv};
+        'sys-wall-seconds' -> {values, xae_b_sys_wall_seconds(ArgVals, Genv), Genv};
         'xa-jit-call' -> {values, xae_b_xa_jit_call(ArgVals, Genv), Genv};
         pmap -> xae_b_pmap(ArgVals, Genv);
         'xa-try' -> {values, V, Ng} = xae_b_xa_try(ArgVals, Genv),
@@ -520,6 +521,7 @@ xae_make_env_ex(IsChild) ->
             'sys-rename',
             'sys-unlink',
             'sys-time-ns',
+            'sys-wall-seconds',
             'sys-readdir',
             'sys-exec',
             'proc-spawn',
@@ -768,6 +770,7 @@ xae_make_pure_env() ->
             'sys-rename',
             'sys-unlink',
             'sys-time-ns',
+            'sys-wall-seconds',
             'sys-readdir',
             'sys-exec',
             'proc-spawn',

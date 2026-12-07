@@ -2177,7 +2177,7 @@ pub fn xa_op_required_cap(hname0: Val) -> Val {
                 }
             }
             115 => {
-                if ((nm == "sys-argv") || (nm == "sys-time-ns")) {
+                if ((nm == "sys-argv") || (nm == "sys-time-ns") || (nm == "sys-wall-seconds")) {
                     "io"
                 } else if (nm == "sys-fd-read-bytes") {
                     "io+fs-ro"

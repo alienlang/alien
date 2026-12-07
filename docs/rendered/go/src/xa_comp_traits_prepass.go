@@ -2384,7 +2384,7 @@ func xaOpRequiredCap(hname0 any) any {
 				return nil
 			}
 		case 115:
-			if (alEqual(nm, "sys-argv") || alEqual(nm, "sys-time-ns")) {
+			if (alEqual(nm, "sys-argv") || alEqual(nm, "sys-time-ns") || alEqual(nm, "sys-wall-seconds")) {
 				return "io"
 			} else if alEqual(nm, "sys-fd-read-bytes") {
 				return "io+fs-ro"

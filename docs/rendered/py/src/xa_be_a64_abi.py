@@ -753,7 +753,9 @@ def xa_be_a64_rt_fixed_arity_1_g2(rt_name):
         else:
             return -1
     elif al_equal(__xar_case_k, 21):
-        if (al_equal(rt_name, "rt_b_number_to_string") or
+        if al_equal(rt_name, "rt_b_sys_wall_seconds"):
+            return 0
+        elif (al_equal(rt_name, "rt_b_number_to_string") or
             al_equal(rt_name, "rt_b_string_to_number") or
             al_equal(rt_name, "rt_b_string_to_symbol") or
             al_equal(rt_name, "rt_b_symbol_to_string") or

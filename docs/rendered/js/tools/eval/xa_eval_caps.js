@@ -622,6 +622,7 @@ function xaeBiCapName(nm) {
     al_equal(nm, "cli-args") ||
     al_equal(nm, "sys-argv") ||
     al_equal(nm, "sys-time-ns") ||
+    al_equal(nm, "sys-wall-seconds") ||
     al_equal(nm, "write-stdout"))) {
     return "io";
   } else if ((al_equal(nm, "read-file") ||

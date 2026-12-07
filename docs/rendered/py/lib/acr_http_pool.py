@@ -1330,7 +1330,7 @@ def acr_http_pool__tls_resp_keep_alive_p(m: hc.Httpclientresp, rest_buf: str, me
 
 # Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
 # local
-# !caps: !fs-ro
+# !caps: !io
 def acr_http_pool__fresh_ticket_or_empty(ticket: str) -> str:
     if (al_len(ticket) <= 36):
         return ""
@@ -1359,7 +1359,7 @@ def acr_http_pool__merge_sym_map(dst: dict[str, str], src: dict[str, str], ks: l
 
 # Merge caller TLS options with optional validated PSK ticket and ALPN override.
 # local
-# !caps: !fs-ro
+# !caps: !io
 def acr_http_pool__build_tls_opts(base: dict[str, str], override: dict[str, str] | None, ticket: str, alpn: str) -> dict[str, str]:
     m0 = (
         base

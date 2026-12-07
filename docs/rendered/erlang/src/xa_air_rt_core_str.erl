@@ -2600,6 +2600,34 @@ xa_air_rt_core_vec_io_part_4() ->
         ],
         [
             routine,
+            "rt_b_sys_wall_seconds",
+            nil,
+            '->',
+            [val],
+            [
+                'let',
+                [[ts, ptr, [alloca, 16]]],
+                [store, i64, ts, 0, 0],
+                [store, i64, ts, 8, 0],
+                [
+                    'let',
+                    [[rc, i64, [sys, clock_gettime, 0, ['ptr->i64', ts]]]],
+                    ['if', ['<', rc, 0], [ret, ['fix-word', -8]]],
+                    [
+                        'let',
+                        [[sec, i64, [load, i64, ts, 0]]],
+                        [
+                            'if',
+                            ['and', ['>=', sec, 0], ['==', [sar, [shl, sec, 3], 3], sec]],
+                            [ret, ['fix-word', [shl, sec, 3]]]
+                        ],
+                        [ret, ['fix-word', -8]]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
             "rt_prof_write_u64",
             [[fd, i64], [v, i64]],
             '->',

@@ -930,6 +930,7 @@ xan_impure_op_p(Sym) ->
                 (S =:= "sys-rename") orelse
                 (S =:= "sys-unlink") orelse
                 (S =:= "sys-time-ns") orelse
+                (S =:= "sys-wall-seconds") orelse
                 (S =:= "sys-readdir") orelse
                 (S =:= "sys-exec") orelse
                 (S =:= "proc-spawn") orelse

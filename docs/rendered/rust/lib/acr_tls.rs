@@ -2338,7 +2338,7 @@ pub mod acr_tls {
 
     /// Validate and select a PSK identity from ClientHello; nil for full handshake, (cons idx ticket) on match, idx<0 on bad binder.
     // local
-    // !caps: !fs-ro
+    // !caps: !io
     fn tls_server_try_psk(cfg: TLSServerCfg, hrr_pfx: String, ch: String, cipher: i64, alpn: String) -> P {
         let result = {
             let tkey = tlsservercfg_ticket_key(cfg);
