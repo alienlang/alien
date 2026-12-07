@@ -386,6 +386,12 @@ def xa_acr_p_rewrite_actor_rt(nm):
         return "rt_acr_io_append_file"
     elif al_equal(nm, "rt_b_bytes_write_file"):
         return "rt_acr_io_bytes_write_file"
+    elif al_equal(nm, "rt_b_fd_flock"):
+        return "rt_acr_io_fd_flock"
+    elif al_equal(nm, "rt_b_fd_fdatasync"):
+        return "rt_acr_io_fd_fdatasync"
+    elif al_equal(nm, "rt_b_fd_fsync_dir"):
+        return "rt_acr_io_fd_fsync_dir"
     elif al_equal(nm, "rt_b_sys_stat"):
         return "rt_acr_io_sys_stat"
     elif al_equal(nm, "rt_b_sys_mkdir"):
@@ -498,6 +504,21 @@ def xa_acr_p_rewrite_actor_clo(nm):
         al_equal(s, "rt_b_bytes_write_file") or
         al_equal(s, "rt_clo_bytes_write_file")):
         return "__acr_b_bytes_write_file"
+    elif (al_equal(s, "fd-flock") or
+        al_equal(s, "fd_flock") or
+        al_equal(s, "rt_b_fd_flock") or
+        al_equal(s, "rt_clo_fd_flock")):
+        return "__acr_b_fd_flock"
+    elif (al_equal(s, "fd-fdatasync") or
+        al_equal(s, "fd_fdatasync") or
+        al_equal(s, "rt_b_fd_fdatasync") or
+        al_equal(s, "rt_clo_fd_fdatasync")):
+        return "__acr_b_fd_fdatasync"
+    elif (al_equal(s, "fd-fsync-dir") or
+        al_equal(s, "fd_fsync_dir") or
+        al_equal(s, "rt_b_fd_fsync_dir") or
+        al_equal(s, "rt_clo_fd_fsync_dir")):
+        return "__acr_b_fd_fsync_dir"
     elif (al_equal(s, "sys-stat") or
         al_equal(s, "sys_stat") or
         al_equal(s, "rt_b_sys_stat") or

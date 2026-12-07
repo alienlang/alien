@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 102 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -607,139 +607,11 @@ function xavAmirRtCoreAllowP(lbl) {
   }
 }
 
-/**
- * Public ACR runtime entrypoints emitted by `src/xa_acr_pass.aln` for `--acr` user MIR: the exact audited
- * node/recv/tcp names (excluding the internal raw-pointer TCP, node frame, mailbox, scheduler, slab, uring,
- * reactor, ctx, tc and desc helpers such as rt_acr_tcp_read_core or rt_acr_recv_mbox_impl).
- */
+/** Only names in the public ACR arity table are callable. Family prefixes are dispatch keys, not grants. */
 // local
 /** @param {string} lbl @returns {boolean} */
 function xavAmirRtAcrAllowP(lbl) {
-  if ((al_len(lbl) < 10n)) {
-    return null;
-  } else {
-    switch (al_at(lbl, 7n)) {
-      case 100n:
-      {
-        return al_equal(lbl, "rt_acr_demonitor");
-      }
-      case 101n:
-      {
-        return (al_equal(lbl, "rt_acr_exit_signal") || al_equal(lbl, "rt_acr_epoll_wait_fd"));
-      }
-      case 102n:
-      {
-        return (al_equal(lbl, "rt_acr_future") || al_equal(lbl, "rt_acr_force"));
-      }
-      case 105n:
-      {
-        return stringEqAt(lbl, 0n, "rt_acr_io_");
-      }
-      case 108n:
-      {
-        return al_equal(lbl, "rt_acr_link");
-      }
-      case 109n:
-      {
-        return (al_equal(lbl, "rt_acr_monitor") || al_equal(lbl, "rt_acr_monotonic_ns"));
-      }
-      case 110n:
-      {
-        return (al_equal(lbl, "rt_acr_node_connect") || al_equal(lbl, "rt_acr_node_listen"));
-      }
-      case 112n:
-      {
-        return (
-          al_equal(lbl, "rt_acr_poll") ||
-          (
-            al_equal(lbl, "rt_acr_pid_alive") ||
-            (
-              al_equal(lbl, "rt_acr_pmap") ||
-              (
-                al_equal(lbl, "rt_acr_pmap_vec") ||
-                (al_equal(lbl, "rt_acr_pfold") || al_equal(lbl, "rt_acr_par_run"))
-              )
-            )
-          )
-        );
-      }
-      case 114n:
-      {
-        return (
-          al_equal(lbl, "rt_acr_recv") ||
-          (
-            al_equal(lbl, "rt_acr_recv_timeout") ||
-            (
-              al_equal(lbl, "rt_acr_recv_mbox_raw") ||
-              (al_equal(lbl, "rt_acr_recv_f64_vec") || al_equal(lbl, "rt_acr_recv_i64_vec"))
-            )
-          )
-        );
-      }
-      case 115n:
-      {
-        return (
-          al_equal(lbl, "rt_acr_spawn") ||
-          (
-            al_equal(lbl, "rt_acr_send") ||
-            (al_equal(lbl, "rt_acr_send_move") || al_equal(lbl, "rt_acr_self"))
-          )
-        );
-      }
-      case 116n:
-      {
-        return (al_equal(lbl, "rt_acr_trap_exit") ? true : xavAmirRtAcrTcpAllowP(lbl));
-      }
-      case 117n:
-      {
-        return al_or(
-          stringEqAt(lbl, 0n, "rt_acr_udp_"),
-          () => al_or(stringEqAt(lbl, 0n, "rt_acr_unix_"), () => al_equal(lbl, "rt_acr_unlink"))
-        );
-      }
-      default:
-      {
-        return null;
-      }
-    }
-  }
-}
-
-/** Exact public ACR TCP entrypoints (IPv4 and IPv6) emitted by `src/xa_acr_pass.aln`. */
-// local
-/** @param {string} lbl @returns {boolean} */
-function xavAmirRtAcrTcpAllowP(lbl) {
-  return (
-    al_equal(lbl, "rt_acr_tcp_accept") ||
-    (
-      al_equal(lbl, "rt_acr_tcp_close") ||
-      (
-        al_equal(lbl, "rt_acr_tcp_connect") ||
-        (
-          al_equal(lbl, "rt_acr_tcp_listen") ||
-          (
-            al_equal(lbl, "rt_acr_tcp_listen_reuseport") ||
-            (
-              al_equal(lbl, "rt_acr_tcp_owner_cas") ||
-              (
-                al_equal(lbl, "rt_acr_tcp_read") ||
-                (
-                  al_equal(lbl, "rt_acr_tcp_sendfile") ||
-                  (
-                    al_equal(lbl, "rt_acr_tcp_write") ||
-                    (
-                      al_equal(lbl, "rt_acr_tcp6_connect") ||
-                      (al_equal(lbl, "rt_acr_tcp6_listen") || al_equal(lbl, "rt_acr_tcp6_listen_reuseport"))
-                    )
-                  )
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+  return al_bool((xavAmirRtArityAcr(lbl) >= 0n));
 }
 
 /**
@@ -2091,7 +1963,10 @@ function xavAmirRtArityFfi(nm) {
   }
 }
 
-/** Exact SysV GPR arity (`0..5`, or `-1` if unknown) for Tier A `rt_acr_*` helpers. */
+/**
+ * Public ACR entrypoints emitted by the ACR pass and their exact SysV GPR arities (`0..6`).
+ * Return -1 for everything else, including raw reactor, dirty worker, and UDP buffer helpers.
+ */
 // local
 /** @param {string} nm @returns {bigint} */
 function xavAmirRtArityAcr(nm) {
@@ -2109,13 +1984,16 @@ function xavAmirRtArityAcr(nm) {
       al_equal(nm, "rt_acr_io_sys_readdir") ||
       al_equal(nm, "rt_acr_io_sys_readlink") ||
       al_equal(nm, "rt_acr_io_sys_stat") ||
-      al_equal(nm, "rt_acr_io_sys_unlink"))) {
+      al_equal(nm, "rt_acr_io_sys_unlink") ||
+      al_equal(nm, "rt_acr_io_fd_fdatasync") ||
+      al_equal(nm, "rt_acr_io_fd_fsync_dir"))) {
       return 1n;
     } else if ((al_equal(nm, "rt_acr_io_append_file") ||
       al_equal(nm, "rt_acr_io_proc_write") ||
       al_equal(nm, "rt_acr_io_sys_exec") ||
       al_equal(nm, "rt_acr_io_sys_rename") ||
-      al_equal(nm, "rt_acr_io_write_file"))) {
+      al_equal(nm, "rt_acr_io_write_file") ||
+      al_equal(nm, "rt_acr_io_fd_flock"))) {
       return 2n;
     } else if ((al_equal(nm, "rt_acr_io_bytes_write_file") || al_equal(nm, "rt_acr_io_shm_ring_call"))) {
       return 3n;
@@ -2149,7 +2027,7 @@ function xavAmirRtArityAcr(nm) {
       return 2n;
     } else if ((al_equal(nm, "rt_acr_udp_recv_from") || al_equal(nm, "rt_acr_udp_recv_gro"))) {
       return 3n;
-    } else if ((al_equal(nm, "rt_acr_udp_recv_batch") || al_equal(nm, "rt_acr_udp_gro_split"))) {
+    } else if (al_equal(nm, "rt_acr_udp_recv_batch")) {
       return 4n;
     } else if ((al_equal(nm, "rt_acr_udp_send_batch") || al_equal(nm, "rt_acr_udp_send_to"))) {
       return 5n;
@@ -2172,11 +2050,15 @@ function xavAmirRtArityAcr(nm) {
     } else {
       return -1n;
     }
-  } else if ((al_equal(nm, "rt_acr_poll") || al_equal(nm, "rt_acr_recv") || al_equal(nm, "rt_acr_self"))) {
+  } else if ((al_equal(nm, "rt_acr_poll") ||
+    al_equal(nm, "rt_acr_recv") ||
+    al_equal(nm, "rt_acr_self") ||
+    al_equal(nm, "rt_acr_sys_time_ns"))) {
     return 0n;
   } else if ((al_equal(nm, "rt_acr_demonitor") ||
     al_equal(nm, "rt_acr_force") ||
     al_equal(nm, "rt_acr_future") ||
+    al_equal(nm, "rt_acr_recv_deadline") ||
     al_equal(nm, "rt_acr_link") ||
     al_equal(nm, "rt_acr_monitor") ||
     al_equal(nm, "rt_acr_monotonic_ns") ||
@@ -2197,7 +2079,7 @@ function xavAmirRtArityAcr(nm) {
     al_equal(nm, "rt_acr_send_move") ||
     al_equal(nm, "rt_acr_spawn"))) {
     return 2n;
-  } else if ((al_equal(nm, "rt_acr_epoll_wait_fd") || al_equal(nm, "rt_acr_node_connect"))) {
+  } else if (al_equal(nm, "rt_acr_node_connect")) {
     return 3n;
   } else if (al_equal(nm, "rt_acr_pfold")) {
     return 4n;

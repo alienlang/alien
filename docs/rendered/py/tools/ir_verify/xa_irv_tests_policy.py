@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 27 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 33 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -44,6 +44,83 @@ def xav_pol_jtbl_dump(fname: str, ngc: int, insts: list[Any], jtbls: list[Any]) 
 # local
 def xav_pol_dump(fname: str, ngc: int, insts: list[Any]) -> list[Any]:
     return [sym("xa-air-mir-dump"), "v1pol", None, None, [[fname, ngc, 80, True, insts]]]
+
+# Pin representative public ACR labels and their argument counts for both MIR backends.
+# local
+def xav_pol_acr_public() -> list[tuple[str, int]]:
+    return [
+        cons("rt_acr_io_fd_flock", 2),
+        cons("rt_acr_io_fd_fdatasync", 1),
+        cons("rt_acr_io_fd_fsync_dir", 1),
+        cons("rt_acr_udp_send_gso", 6),
+        cons("rt_acr_udp_recv_gro", 3),
+        cons("rt_acr_unix_read_line", 1),
+        cons("rt_acr_recv_deadline", 1),
+        cons("rt_acr_sys_time_ns", 0)
+    ]
+
+# Cover the former wildcard families as well as other internal ACR namespaces.
+# local
+def xav_pol_acr_internal() -> list[str]:
+    return [
+        "rt_acr_udp_cqe",
+        "rt_acr_udp_ring_dispose",
+        "rt_acr_udp_reclaim",
+        "rt_acr_udp_gro_split",
+        "rt_acr_io_fake",
+        "rt_acr_unix_fake",
+        "rt_acr_zc_cqe",
+        "rt_acr_upb_recycle_locked",
+        "rt_acr_dio_flock_wait",
+        "rt_acr_epoll_wait_fd"
+    ]
+
+# Initialize the fixture's declared argument registers. The direct table assertion below pins arity.
+# local
+def xav_pol_acr_args(regs: list[int], n: int, acc: list[Any]) -> list[Any]:
+    if al_num_eq(n, 0):
+        return reverse(acc)
+    else:
+        return xav_pol_acr_args(tail(regs), al_wrap((n - 1)), cons([4, head(regs), 0], acc))
+
+# Build a framed x86-64 call fixture after a call that clobbers the argument registers.
+# local
+def xav_pol_acr_call(tgt: str, arity: int) -> list[Any]:
+    return xav_pol_dump("xfn_acr_policy", 0, append(
+        [[0, "xfn_acr_policy"], [18, 5], [1, 5, 4], [20, 0], [9, "rt_acr_self"]],
+        append(xav_pol_acr_args([7, 6, 2, 1, 8, 9], arity, None), [[9, tgt], [1, 4, 5], [19, 5], [21]])
+    ))
+
+# Check public call admission and assert the arity table separately.
+# local
+def xav_pol_acr_pos(specs: list[tuple[str, int]], acc: list[Any]) -> list[Any]:
+    if (specs is None):
+        return acc
+    else:
+        spec = head(specs)
+        tgt = head(spec)
+        arity = tail(spec)
+        if (not al_num_eq(xav_amir_rt_arity_acr(tgt), arity)):
+            raise RuntimeError(("wrong public ACR arity: " + tgt))
+        else:
+            return xav_pol_acr_pos(tail(specs), cons([("acr-public-" + tgt), None, xav_pol_acr_call(tgt, arity)], acc))
+
+# Reject every internal callee at the target policy, not due to malformed instructions.
+# local
+def xav_pol_acr_neg(targets: list[str], acc: list[Any]) -> list[Any]:
+    if (targets is None):
+        return acc
+    else:
+        tgt = head(targets)
+        return xav_pol_acr_neg(tail(targets), cons(
+            [
+                ("acr-internal-" + tgt),
+                None,
+                xav_pol_acr_call(tgt, 6),
+                ("non-user-callable runtime routine: " + tgt)
+            ],
+            acc
+        ))
 
 # Positive Phase V1 policy fixtures: every case MUST pass Tier A (and those marked strict MUST pass Tier B too).
 # local
@@ -2773,11 +2850,11 @@ def xav_pol_neg_arity_cases() -> list[Any]:
 # the 160-seed adversarial fuzzer).
 def xav_run_v1_policy_tests(rt_a: list[Any]):
     rt_b = xav_make_rt_tables_opts(True)
-    poss = append(
+    poss = xav_pol_acr_pos(xav_pol_acr_public(), append(
         xav_pol_pos_cases(),
         append(xav_pol_pos_v2_cases(), append(xav_pol_pos_v3_cases(), xav_pol_pos_arity_cases()))
-    )
-    negs = append(
+    ))
+    negs = xav_pol_acr_neg(xav_pol_acr_internal(), append(
         xav_pol_neg_jtbl_cases(),
         append(
             xav_pol_neg_call_cases(),
@@ -2786,7 +2863,7 @@ def xav_run_v1_policy_tests(rt_a: list[Any]):
                 append(xav_pol_neg_v2_policy_cases(), append(xav_pol_neg_v3_cases(), xav_pol_neg_arity_cases()))
             )
         )
-    )
+    ))
     oku, erru = xav_run_rslots_ubnd_unit_tests(rt_a)
     if (oku is None):
         return (None, 0, 0, erru)

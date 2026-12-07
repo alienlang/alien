@@ -23,6 +23,28 @@
 (def- xav-a64-jtbl-dump ((fname str) (insts list) (jtbls list)) -> list
   (list 'xa-air-a64-mir-dump "a64-test" nil nil (list (list fname 0 32 t insts jtbls))))
 
+;; Drive the shared ACR policy through the AArch64 verifier's direct call path.
+(def- xav-a64-acr-call ((tgt str)) -> list
+  (xav-a64-dump "xfn_a64_acr_policy"
+    (append '((lbl "xfn_a64_acr_policy") (stp-pre 29 30 31 -2) (mov-rr 29 31))
+      (cons (list 'bl tgt) '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret))))))
+
+;; Check AArch64 label admission only. The shared policy test asserts the arity table separately.
+(def- xav-a64-acr-pos ((specs (list (pair str i64))) (acc list)) -> list
+  (if (null specs)
+    acc
+    (let ((tgt (car (car specs))))
+      (xav-a64-acr-pos (cdr specs) (cons (list (cat "a64-acr-public-" tgt) nil (xav-a64-acr-call tgt)) acc)))))
+
+;; Check that AArch64 cannot call the same internal labels rejected on x86-64.
+(def- xav-a64-acr-neg ((targets (list str)) (acc list)) -> list
+  (if (null targets)
+    acc
+    (let ((tgt (car targets)))
+      (xav-a64-acr-neg (cdr targets)
+        (cons (list (cat "a64-acr-internal-" tgt) nil (xav-a64-acr-call tgt)
+                (cat "non-user-callable runtime routine: " tgt)) acc)))))
+
 ;; Positive AArch64 MIR fixtures `(name strict-also-p dump)`.
 (def- xav-a64-pos-cases () -> list
   (list
@@ -1784,7 +1806,7 @@
 ;; Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 (def xav-run-a64-selftest ((comp str) (td str) (rt-a list) verbose) -> vec (!fs !exec !try)
   (let ((rt-b (xav-make-rt-tables-opts t))
-        (negs (append (xav-a64-neg-priv-cases)
+        (negs (xav-a64-acr-neg (xav-pol-acr-internal) (append (xav-a64-neg-priv-cases)
                 (append (xav-a64-neg-frame-cases)
                   (append (xav-a64-neg-policy-cases)
                     (append (xav-a64-neg-hardening-cases)
@@ -1797,9 +1819,10 @@
                                   (append (xav-a64-neg-w6-b-cases)
                                     (append (xav-a64-neg-w6-catch-cases)
                                       (append (xav-a64-neg-w6-review-cases)
-                                        (append (xav-a64-neg-vec-cases) (append (xav-a64-neg-w7-fuel-cases) (xav-a64-neg-w7-env-cases)))))))))))))))))
-        (poss (append (xav-a64-pos-cases)
-                (append (xav-a64-b4-pos-cases) (append (xav-a64-w6-pos-cases) (xav-a64-w7-fuel-pos-cases))))))
+                                        (append (xav-a64-neg-vec-cases) (append (xav-a64-neg-w7-fuel-cases) (xav-a64-neg-w7-env-cases))))))))))))))))))
+        (poss (xav-a64-acr-pos (xav-pol-acr-public)
+                (append (xav-a64-pos-cases)
+                  (append (xav-a64-b4-pos-cases) (append (xav-a64-w6-pos-cases) (xav-a64-w7-fuel-pos-cases)))))))
     (bind (okp np errp) (xav-a64-run-pos-loop poss rt-a rt-b 0)
       (if (null okp)
         (vec nil 0 np nil errp)

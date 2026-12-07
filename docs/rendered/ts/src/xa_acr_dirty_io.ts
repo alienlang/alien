@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 27 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -32,7 +32,7 @@ function xaAcrDioConcat(groups: unknown): unknown {
   return reverse(xaAcrDioConcatRev(groups, null));
 }
 
-/** Emit forward normalized x86-64 .data IR for dirty I/O pool state and 8 FS closures. */
+/** Emit forward normalized .data IR for dirty I/O pool state and first-class builtin closures. */
 export function xaAcrDioDataIr(): unknown {
   return reverse(
     (() => {
@@ -52,6 +52,18 @@ export function xaAcrDioDataIr(): unknown {
         label("acr_dio_q_tail"),
         quadData(0n),
         label("acr_dio_q_futex"),
+        quadData(0n),
+        label("acr_dio_d_head"),
+        quadData(0n),
+        label("acr_dio_d_tail"),
+        quadData(0n),
+        label("acr_dio_d_backoff_head"),
+        quadData(0n),
+        label("acr_dio_d_backoff_tail"),
+        quadData(0n),
+        label("acr_dio_deferred"),
+        quadData(0n),
+        label("acr_dio_retry_owner"),
         quadData(0n),
         label("acr_dio_base"),
         quadData(0n),
@@ -173,7 +185,10 @@ export function xaAcrDioDataIr(): unknown {
       const __th_17 = xaRtDataBclo("rt_acr_clo_io_sys_readlink", "rt_acr_io_sys_readlink", 1n, __th_16);
       const __th_18 = xaRtDataBclo("rt_acr_clo_io_sys_getcwd", "rt_acr_io_sys_getcwd", 0n, __th_17);
       const __th_19 = xaRtDataBclo("rt_acr_clo_io_sys_readdir", "rt_acr_io_sys_readdir", 1n, __th_18);
-      return xaRtDataBclo("rt_acr_clo_io_shm_ring_call", "rt_acr_io_shm_ring_call", 3n, __th_19);
+      const __th_20 = xaRtDataBclo("rt_acr_clo_io_shm_ring_call", "rt_acr_io_shm_ring_call", 3n, __th_19);
+      const __th_21 = xaRtDataBclo("rt_acr_clo_io_fd_flock", "rt_acr_io_fd_flock", 2n, __th_20);
+      const __th_22 = xaRtDataBclo("rt_acr_clo_io_fd_fdatasync", "rt_acr_io_fd_fdatasync", 1n, __th_21);
+      return xaRtDataBclo("rt_acr_clo_io_fd_fsync_dir", "rt_acr_io_fd_fsync_dir", 1n, __th_22);
     })()
   );
 }
@@ -188,6 +203,12 @@ export function xaAcrDioDataLabels(): unknown {
     "acr_dio_q_head",
     "acr_dio_q_tail",
     "acr_dio_q_futex",
+    "acr_dio_d_head",
+    "acr_dio_d_tail",
+    "acr_dio_d_backoff_head",
+    "acr_dio_d_backoff_tail",
+    "acr_dio_deferred",
+    "acr_dio_retry_owner",
     "acr_dio_base",
     "acr_dio_queued",
     "acr_dio_running",
@@ -225,7 +246,10 @@ export function xaAcrDioDataLabels(): unknown {
     "rt_acr_clo_io_sys_readlink",
     "rt_acr_clo_io_sys_getcwd",
     "rt_acr_clo_io_sys_readdir",
-    "rt_acr_clo_io_shm_ring_call"
+    "rt_acr_clo_io_shm_ring_call",
+    "rt_acr_clo_io_fd_flock",
+    "rt_acr_clo_io_fd_fdatasync",
+    "rt_acr_clo_io_fd_fsync_dir"
   ];
 }
 
@@ -250,7 +274,10 @@ export function xaAcrDioRelocTargets(): unknown {
     "rt_acr_io_sys_readlink",
     "rt_acr_io_sys_getcwd",
     "rt_acr_io_sys_readdir",
-    "rt_acr_io_shm_ring_call"
+    "rt_acr_io_shm_ring_call",
+    "rt_acr_io_fd_flock",
+    "rt_acr_io_fd_fdatasync",
+    "rt_acr_io_fd_fsync_dir"
   ];
 }
 
@@ -2089,34 +2116,225 @@ function xaAcrDioAbiShm(): unknown {
   ];
 }
 
-/** Collect actor-side wrappers in their original declaration order. */
+/** Emit the fd job submission helper and actor-side fast paths. */
+// local
+function xaAcrDioAbiFd(): unknown {
+  return [
+    [
+      sym("routine"),
+      "rt_acr_dio_fd_job",
+      [
+        [sym("act"), sym("i64")],
+        [sym("op"), sym("i64")],
+        [sym("arg0"), sym("i64")],
+        [sym("arg1"), sym("i64")]
+      ],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("let"),
+        [[sym("job"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 128n]]]],
+        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 16n, sym("op")],
+        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 24n, sym("arg0")],
+        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 32n, sym("arg1")],
+        [
+          sym("if"),
+          [sym("=="), sym("op"), 23n],
+          [
+            sym("progn"),
+            [
+              sym("if"),
+              [sym("!="), [sym("call"), "rt_acr_dio_flock_identity", sym("job"), sym("arg0"), 1n], 0n],
+              [sym("ret"), [sym("fix-word"), [sym("shl"), -9n, 3n]]]
+            ],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 104n, 0n]
+          ],
+          [
+            sym("progn"),
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 40n, 0n],
+            [sym("store"), sym("i64"), [sym("i64->ptr"), sym("job")], 48n, 0n]
+          ]
+        ],
+        [sym("call-void"), "rt_acr_dio_submit_and_wait", sym("act"), sym("job")],
+        [
+          sym("if"),
+          [
+            sym("and"),
+            [sym("=="), sym("op"), 23n],
+            [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("act")], 192n], 2n]
+          ],
+          [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_killed"]]
+        ],
+        [
+          sym("ret"),
+          [sym("fix-word"), [sym("shl"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("job")], 56n], 3n]]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_io_fd_flock",
+      [[sym("fd_v"), sym("val")], [sym("op_v"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("let"),
+        [
+          [
+            sym("act"),
+            sym("i64"),
+            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122888n]], 0n]
+          ],
+          [sym("opw"), sym("i64"), [sym("val->i64"), sym("op_v")]]
+        ],
+        [
+          sym("if"),
+          [
+            sym("or"),
+            [sym("=="), sym("act"), 0n],
+            [sym("and"), [sym("!="), sym("opw"), 8n], [sym("!="), sym("opw"), 16n]]
+          ],
+          [sym("tailcall"), "rt_b_fd_flock", sym("fd_v"), sym("op_v")]
+        ],
+        [
+          sym("let*"),
+          [
+            [sym("nb"), sym("i64"), [sym("or"), sym("opw"), 32n]],
+            [
+              sym("probe"),
+              sym("val"),
+              [sym("call"), "rt_b_fd_flock", sym("fd_v"), [sym("fix-word"), sym("nb")]]
+            ]
+          ],
+          [
+            sym("if"),
+            [sym("!="), [sym("val->i64"), sym("probe")], [sym("shl"), -11n, 3n]],
+            [sym("ret"), sym("probe")]
+          ],
+          [
+            sym("tailcall"),
+            "rt_acr_dio_fd_job",
+            sym("act"),
+            23n,
+            [sym("sar"), [sym("val->i64"), sym("fd_v")], 3n],
+            [sym("sar"), sym("nb"), 3n]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_io_fd_fdatasync",
+      [[sym("fd_v"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("impl"),
+        [sym("apple"), [sym("tailcall"), "rt_b_fd_fdatasync", sym("fd_v")]],
+        [
+          sym("portable"),
+          [
+            sym("let"),
+            [
+              [
+                sym("act"),
+                sym("i64"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122888n]], 0n]
+              ]
+            ],
+            [sym("if"), [sym("=="), sym("act"), 0n], [sym("tailcall"), "rt_b_fd_fdatasync", sym("fd_v")]],
+            [sym("call-void"), "rt_w1s_chk_cap", 4n],
+            [
+              sym("if"),
+              [sym("!="), [sym("and"), [sym("val->i64"), sym("fd_v")], 7n], 0n],
+              [sym("progn"), [sym("call-void"), "rt_err_not_num"], [sym("ret"), [null]]]
+            ],
+            [
+              sym("let"),
+              [[sym("fd"), sym("i64"), [sym("sar"), [sym("val->i64"), sym("fd_v")], 3n]]],
+              [
+                sym("if"),
+                [sym("u>"), sym("fd"), 2147483647n],
+                [sym("ret"), [sym("fix-word"), [sym("shl"), -9n, 3n]]]
+              ],
+              [sym("tailcall"), "rt_acr_dio_fd_job", sym("act"), 24n, sym("fd"), 0n]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_io_fd_fsync_dir",
+      [[sym("path"), sym("val")]],
+      sym("->"),
+      [sym("val")],
+      [
+        sym("impl"),
+        [sym("apple"), [sym("tailcall"), "rt_b_fd_fsync_dir", sym("path")]],
+        [
+          sym("portable"),
+          [
+            sym("let"),
+            [
+              [
+                sym("act"),
+                sym("i64"),
+                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("+"), [sym("tc-load"), sym("base")], 122888n]], 0n]
+              ]
+            ],
+            [sym("if"), [sym("=="), sym("act"), 0n], [sym("tailcall"), "rt_b_fd_fsync_dir", sym("path")]],
+            [sym("call-void"), "rt_w1s_chk_cap", 4n],
+            [sym("call-void"), "rt_w1s_str_check_no_nul", sym("path")],
+            [
+              sym("let*"),
+              [
+                [sym("obj"), sym("i64"), [sym("-"), [sym("val->i64"), sym("path")], 2n]],
+                [sym("scratch"), sym("i64"), [sym("ptr->i64"), [sym("alloca"), 4096n]]]
+              ],
+              [
+                sym("let-mv"),
+                [[sym("buf"), sym("i64")], [sym("cap"), sym("i64")]],
+                [
+                  sym("call"),
+                  "rt_acr_dio_detach_cstr",
+                  [sym("+"), sym("obj"), 16n],
+                  [sym("load"), sym("i64"), [sym("i64->ptr"), sym("obj")], 8n],
+                  sym("scratch")
+                ],
+                [sym("if"), [sym("=="), sym("buf"), 0n], [sym("ret"), [sym("fix-word"), [sym("shl"), -12n, 3n]]]],
+                [
+                  sym("let"),
+                  [[sym("res"), sym("val"), [sym("call"), "rt_acr_dio_fd_job", sym("act"), 25n, sym("buf"), 0n]]],
+                  [sym("call-void"), "rt_acr_dio_free_buf", sym("buf"), sym("cap")],
+                  [sym("ret"), sym("res")]
+                ]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
+/** Collect actor-side wrappers in declaration order for both runtime manifests. */
 // local
 function xaAcrDioAbiRoutines(): unknown {
-  return xaAppendFast(
+  return xaAcrDioConcat([
     xaAcrDioAbiRead(),
-    xaAppendFast(
-      xaAcrDioAbiWrite(),
-      xaAppendFast(
-        xaAcrDioAbiBytesWrite(),
-        xaAppendFast(
-          xaAcrDioAbiMetadata(),
-          xaAppendFast(
-            xaAcrDioAbiPaths(),
-            xaAppendFast(
-              xaAcrDioAbiDirectory(),
-              xaAppendFast(
-                xaAcrDioAbiReadLine(),
-                xaAppendFast(
-                  xaAcrDioAbiExec(),
-                  xaAppendFast(xaAcrDioAbiProcInput(), xaAppendFast(xaAcrDioAbiProcOutput(), xaAcrDioAbiShm()))
-                )
-              )
-            )
-          )
-        )
-      )
-    )
-  );
+    xaAcrDioAbiWrite(),
+    xaAcrDioAbiBytesWrite(),
+    xaAcrDioAbiMetadata(),
+    xaAcrDioAbiPaths(),
+    xaAcrDioAbiDirectory(),
+    xaAcrDioAbiReadLine(),
+    xaAcrDioAbiExec(),
+    xaAcrDioAbiProcInput(),
+    xaAcrDioAbiProcOutput(),
+    xaAcrDioAbiShm(),
+    xaAcrDioAbiFd()
+  ]);
 }
 
 /** Return the complete list of trusted Alien-S v2 forms for the ACR dirty I/O module. */
@@ -2160,18 +2378,28 @@ export function xaAcrDioExpectedSigs(): unknown {
     ["rt_acr_dio_exec_proc_read_line", ["i64"], null],
     ["rt_acr_dio_exec_proc_wait", ["i64"], null],
     ["rt_acr_dio_exec_write_slow", ["i64"], null],
+    ["rt_acr_dio_flock_identity", ["i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_dio_flock_wait", ["i64", "i64", "i64"], ["i64"]],
+    ["rt_acr_dio_sync_dir", ["i64"], ["i64"]],
+    ["rt_acr_dio_exec_fd", ["i64", "i64", "i64", "i64"], null],
     ["rt_acr_dio_exec_job", ["i64"], null],
     ["rt_acr_dio_op_is_fast", ["i64"], ["i64"]],
     ["rt_acr_dio_spawn_worker", ["i64", "i64"], ["i64"]],
     ["rt_acr_dio_maybe_grow", null, null],
+    ["rt_acr_dio_blocked_maybe_grow", null, null],
     ["rt_acr_dio_fast_maybe_grow", null, null],
     ["rt_acr_dio_job_blocking", ["i64"], ["i64"]],
     ["rt_acr_dio_cancel_job", ["i64"], null],
-    ["rt_acr_dio_worker_loop", ["i64"], null],
+    ["rt_acr_dio_append_locked", ["i64", "i64", "i64"], null],
+    ["rt_acr_dio_unlink_locked", ["i64", "i64", "i64", "i64"], null],
+    ["rt_acr_dio_retry_head_locked", null, ["i64", "i64", "i64"]],
+    ["rt_acr_dio_defer_flock", ["i64"], ["i64"]],
+    ["rt_acr_dio_worker_loop", ["i64", "i64"], null],
     ["rt_acr_dio_worker_entry", ["i64"], null],
     ["rt_acr_dio_fast_worker_entry", ["i64"], null],
     ["rt_acr_dio_ensure", null, null],
     ["rt_acr_dio_fast_ensure", null, null],
+    ["rt_acr_dio_enqueue", ["i64", "i64"], null],
     ["rt_acr_dio_submit_and_wait", ["i64", "i64"], null],
     ["rt_acr_epoll_wait_fd", ["i64", "i64", "i64"], ["i64"]],
     ["rt_acr_io_read_file", ["val"], ["val"]],
@@ -2194,7 +2422,11 @@ export function xaAcrDioExpectedSigs(): unknown {
     ["rt_acr_io_proc_write", ["val", "val"], ["val"]],
     ["rt_acr_io_proc_read_line", ["val"], ["val"]],
     ["rt_acr_io_proc_wait", ["val"], ["val"]],
-    ["rt_acr_io_shm_ring_call", ["val", "val", "val"], ["val"]]
+    ["rt_acr_io_shm_ring_call", ["val", "val", "val"], ["val"]],
+    ["rt_acr_dio_fd_job", ["i64", "i64", "i64", "i64"], ["val"]],
+    ["rt_acr_io_fd_flock", ["val", "val"], ["val"]],
+    ["rt_acr_io_fd_fdatasync", ["val"], ["val"]],
+    ["rt_acr_io_fd_fsync_dir", ["val"], ["val"]]
   ];
 }
 
@@ -2231,10 +2463,21 @@ export function xaAcrDioBcloFnLbls(fnLblMap: unknown): unknown {
   );
   const __th_18 = xaSbPut("__acr_b_sys_getcwd", ["rt_acr_io_sys_getcwd", "rt_acr_clo_io_sys_getcwd", 0n], __th_17);
   const __th_19 = xaSbPut("__acr_b_sys_readdir", ["rt_acr_io_sys_readdir", "rt_acr_clo_io_sys_readdir", 1n], __th_18);
-  return xaSbPut(
+  const __th_20 = xaSbPut(
     "__acr_b_shm_ring_call",
     ["rt_acr_io_shm_ring_call", "rt_acr_clo_io_shm_ring_call", 3n],
     __th_19
+  );
+  const __th_21 = xaSbPut("__acr_b_fd_flock", ["rt_acr_io_fd_flock", "rt_acr_clo_io_fd_flock", 2n], __th_20);
+  const __th_22 = xaSbPut(
+    "__acr_b_fd_fdatasync",
+    ["rt_acr_io_fd_fdatasync", "rt_acr_clo_io_fd_fdatasync", 1n],
+    __th_21
+  );
+  return xaSbPut(
+    "__acr_b_fd_fsync_dir",
+    ["rt_acr_io_fd_fsync_dir", "rt_acr_clo_io_fd_fsync_dir", 1n],
+    __th_22
   );
 }
 

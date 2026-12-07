@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 26 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 27 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_acr_dio_data_ir/0, xa_acr_dio_data_labels/0, xa_acr_dio_reloc_targets/0, xa_acr_dio_asm_ir/0, xa_acr_dio_asm_roots/0, xa_acr_dio_forms/0, xa_acr_dio_expected_sigs/0, xa_acr_dio_bclo_fn_lbls/1, xa_acr_dio_combined_manifest/0, xa_acr_selftest_dirty_io/0]).
 
@@ -23,7 +23,7 @@ xa_acr_dio_concat_rev(Groups, Acc) ->
 xa_acr_dio_concat(Groups) ->
     lists:reverse(xa_acr_dio_concat_rev(Groups, nil)).
 
-%% Emit forward normalized x86-64 .data IR for dirty I/O pool state and 8 FS closures.
+%% Emit forward normalized .data IR for dirty I/O pool state and first-class builtin closures.
 xa_acr_dio_data_ir() ->
     lists:reverse(begin
     _Th1 = xa_asm(
@@ -42,6 +42,18 @@ xa_acr_dio_data_ir() ->
         label("acr_dio_q_tail"),
         quad_data(0),
         label("acr_dio_q_futex"),
+        quad_data(0),
+        label("acr_dio_d_head"),
+        quad_data(0),
+        label("acr_dio_d_tail"),
+        quad_data(0),
+        label("acr_dio_d_backoff_head"),
+        quad_data(0),
+        label("acr_dio_d_backoff_tail"),
+        quad_data(0),
+        label("acr_dio_deferred"),
+        quad_data(0),
+        label("acr_dio_retry_owner"),
         quad_data(0),
         label("acr_dio_base"),
         quad_data(0),
@@ -163,7 +175,10 @@ xa_acr_dio_data_ir() ->
     _Th17 = xa_rt_data_bclo("rt_acr_clo_io_sys_readlink", "rt_acr_io_sys_readlink", 1, _Th16),
     _Th18 = xa_rt_data_bclo("rt_acr_clo_io_sys_getcwd", "rt_acr_io_sys_getcwd", 0, _Th17),
     _Th19 = xa_rt_data_bclo("rt_acr_clo_io_sys_readdir", "rt_acr_io_sys_readdir", 1, _Th18),
-    xa_rt_data_bclo("rt_acr_clo_io_shm_ring_call", "rt_acr_io_shm_ring_call", 3, _Th19)
+    _Th20 = xa_rt_data_bclo("rt_acr_clo_io_shm_ring_call", "rt_acr_io_shm_ring_call", 3, _Th19),
+    _Th21 = xa_rt_data_bclo("rt_acr_clo_io_fd_flock", "rt_acr_io_fd_flock", 2, _Th20),
+    _Th22 = xa_rt_data_bclo("rt_acr_clo_io_fd_fdatasync", "rt_acr_io_fd_fdatasync", 1, _Th21),
+    xa_rt_data_bclo("rt_acr_clo_io_fd_fsync_dir", "rt_acr_io_fd_fsync_dir", 1, _Th22)
 end).
 
 %% Return the exact list of static .data labels defined by xa-acr-dio-data-ir.
@@ -176,6 +191,12 @@ xa_acr_dio_data_labels() ->
         "acr_dio_q_head",
         "acr_dio_q_tail",
         "acr_dio_q_futex",
+        "acr_dio_d_head",
+        "acr_dio_d_tail",
+        "acr_dio_d_backoff_head",
+        "acr_dio_d_backoff_tail",
+        "acr_dio_deferred",
+        "acr_dio_retry_owner",
         "acr_dio_base",
         "acr_dio_queued",
         "acr_dio_running",
@@ -213,7 +234,10 @@ xa_acr_dio_data_labels() ->
         "rt_acr_clo_io_sys_readlink",
         "rt_acr_clo_io_sys_getcwd",
         "rt_acr_clo_io_sys_readdir",
-        "rt_acr_clo_io_shm_ring_call"
+        "rt_acr_clo_io_shm_ring_call",
+        "rt_acr_clo_io_fd_flock",
+        "rt_acr_clo_io_fd_fdatasync",
+        "rt_acr_clo_io_fd_fsync_dir"
     ].
 
 %% Return the exact quad-label relocation targets referenced by xa-acr-dio-data-ir.
@@ -237,7 +261,10 @@ xa_acr_dio_reloc_targets() ->
         "rt_acr_io_sys_readlink",
         "rt_acr_io_sys_getcwd",
         "rt_acr_io_sys_readdir",
-        "rt_acr_io_shm_ring_call"
+        "rt_acr_io_shm_ring_call",
+        "rt_acr_io_fd_flock",
+        "rt_acr_io_fd_fdatasync",
+        "rt_acr_io_fd_fsync_dir"
     ].
 
 %% Emit forward normalized x86-64 ASM IR for raw Linux epoll and eventfd2 syscalls.
@@ -1653,36 +1680,158 @@ xa_acr_dio_abi_shm() ->
         ]
     ].
 
-%% Collect actor-side wrappers in their original declaration order.
+%% Emit the fd job submission helper and actor-side fast paths.
+% local
+xa_acr_dio_abi_fd() ->
+    [
+        [
+            routine,
+            "rt_acr_dio_fd_job",
+            [[act, i64], [op, i64], [arg0, i64], [arg1, i64]],
+            '->',
+            [val],
+            [
+                'let',
+                [[job, i64, ['ptr->i64', [alloca, 128]]]],
+                [store, i64, ['i64->ptr', job], 16, op],
+                [store, i64, ['i64->ptr', job], 24, arg0],
+                [store, i64, ['i64->ptr', job], 32, arg1],
+                [
+                    'if',
+                    ['==', op, 23],
+                    [
+                        progn,
+                        [
+                            'if',
+                            ['!=', [call, "rt_acr_dio_flock_identity", job, arg0, 1], 0],
+                            [ret, ['fix-word', [shl, -9, 3]]]
+                        ],
+                        [store, i64, ['i64->ptr', job], 104, 0]
+                    ],
+                    [progn, [store, i64, ['i64->ptr', job], 40, 0], [store, i64, ['i64->ptr', job], 48, 0]]
+                ],
+                ['call-void', "rt_acr_dio_submit_and_wait", act, job],
+                [
+                    'if',
+                    ['and', ['==', op, 23], ['==', ['load-acq', i64, ['i64->ptr', act], 192], 2]],
+                    ['call-void', "rt_fatal_str", [data, "acr_d_msg_killed"]]
+                ],
+                [ret, ['fix-word', [shl, [load, i64, ['i64->ptr', job], 56], 3]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_io_fd_flock",
+            [[fd_v, val], [op_v, val]],
+            '->',
+            [val],
+            [
+                'let',
+                [
+                    [act, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122888]], 0]],
+                    [opw, i64, ['val->i64', op_v]]
+                ],
+                [
+                    'if',
+                    ['or', ['==', act, 0], ['and', ['!=', opw, 8], ['!=', opw, 16]]],
+                    [tailcall, "rt_b_fd_flock", fd_v, op_v]
+                ],
+                [
+                    'let*',
+                    [[nb, i64, ['or', opw, 32]], [probe, val, [call, "rt_b_fd_flock", fd_v, ['fix-word', nb]]]],
+                    ['if', ['!=', ['val->i64', probe], [shl, -11, 3]], [ret, probe]],
+                    [tailcall, "rt_acr_dio_fd_job", act, 23, [sar, ['val->i64', fd_v], 3], [sar, nb, 3]]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_io_fd_fdatasync",
+            [[fd_v, val]],
+            '->',
+            [val],
+            [
+                impl,
+                [apple, [tailcall, "rt_b_fd_fdatasync", fd_v]],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[act, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122888]], 0]]],
+                        ['if', ['==', act, 0], [tailcall, "rt_b_fd_fdatasync", fd_v]],
+                        ['call-void', "rt_w1s_chk_cap", 4],
+                        [
+                            'if',
+                            ['!=', ['and', ['val->i64', fd_v], 7], 0],
+                            [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
+                        ],
+                        [
+                            'let',
+                            [[fd, i64, [sar, ['val->i64', fd_v], 3]]],
+                            ['if', ['u>', fd, 2147483647], [ret, ['fix-word', [shl, -9, 3]]]],
+                            [tailcall, "rt_acr_dio_fd_job", act, 24, fd, 0]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            routine,
+            "rt_acr_io_fd_fsync_dir",
+            [[path, val]],
+            '->',
+            [val],
+            [
+                impl,
+                [apple, [tailcall, "rt_b_fd_fsync_dir", path]],
+                [
+                    portable,
+                    [
+                        'let',
+                        [[act, i64, [load, i64, ['i64->ptr', ['+', ['tc-load', base], 122888]], 0]]],
+                        ['if', ['==', act, 0], [tailcall, "rt_b_fd_fsync_dir", path]],
+                        ['call-void', "rt_w1s_chk_cap", 4],
+                        ['call-void', "rt_w1s_str_check_no_nul", path],
+                        [
+                            'let*',
+                            [[obj, i64, ['-', ['val->i64', path], 2]], [scratch, i64, ['ptr->i64', [alloca, 4096]]]],
+                            [
+                                'let-mv',
+                                [[buf, i64], [cap, i64]],
+                                [call, "rt_acr_dio_detach_cstr", ['+', obj, 16], [load, i64, ['i64->ptr', obj], 8], scratch],
+                                ['if', ['==', buf, 0], [ret, ['fix-word', [shl, -12, 3]]]],
+                                [
+                                    'let',
+                                    [[res, val, [call, "rt_acr_dio_fd_job", act, 25, buf, 0]]],
+                                    ['call-void', "rt_acr_dio_free_buf", buf, cap],
+                                    [ret, res]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ].
+
+%% Collect actor-side wrappers in declaration order for both runtime manifests.
 % local
 xa_acr_dio_abi_routines() ->
-    xa_append_fast(
-        xa_acr_dio_abi_read(),
-        xa_append_fast(
+    xa_acr_dio_concat(
+        [
+            xa_acr_dio_abi_read(),
             xa_acr_dio_abi_write(),
-            xa_append_fast(
-                xa_acr_dio_abi_bytes_write(),
-                xa_append_fast(
-                    xa_acr_dio_abi_metadata(),
-                    xa_append_fast(
-                        xa_acr_dio_abi_paths(),
-                        xa_append_fast(
-                            xa_acr_dio_abi_directory(),
-                            xa_append_fast(
-                                xa_acr_dio_abi_read_line(),
-                                xa_append_fast(
-                                    xa_acr_dio_abi_exec(),
-                                    xa_append_fast(
-                                        xa_acr_dio_abi_proc_input(),
-                                        xa_append_fast(xa_acr_dio_abi_proc_output(), xa_acr_dio_abi_shm())
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
+            xa_acr_dio_abi_bytes_write(),
+            xa_acr_dio_abi_metadata(),
+            xa_acr_dio_abi_paths(),
+            xa_acr_dio_abi_directory(),
+            xa_acr_dio_abi_read_line(),
+            xa_acr_dio_abi_exec(),
+            xa_acr_dio_abi_proc_input(),
+            xa_acr_dio_abi_proc_output(),
+            xa_acr_dio_abi_shm(),
+            xa_acr_dio_abi_fd()
+        ]
     ).
 
 %% Return the complete list of trusted Alien-S v2 forms for the ACR dirty I/O module.
@@ -1725,18 +1874,28 @@ xa_acr_dio_expected_sigs() ->
         ["rt_acr_dio_exec_proc_read_line", ["i64"], nil],
         ["rt_acr_dio_exec_proc_wait", ["i64"], nil],
         ["rt_acr_dio_exec_write_slow", ["i64"], nil],
+        ["rt_acr_dio_flock_identity", ["i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_dio_flock_wait", ["i64", "i64", "i64"], ["i64"]],
+        ["rt_acr_dio_sync_dir", ["i64"], ["i64"]],
+        ["rt_acr_dio_exec_fd", ["i64", "i64", "i64", "i64"], nil],
         ["rt_acr_dio_exec_job", ["i64"], nil],
         ["rt_acr_dio_op_is_fast", ["i64"], ["i64"]],
         ["rt_acr_dio_spawn_worker", ["i64", "i64"], ["i64"]],
         ["rt_acr_dio_maybe_grow", nil, nil],
+        ["rt_acr_dio_blocked_maybe_grow", nil, nil],
         ["rt_acr_dio_fast_maybe_grow", nil, nil],
         ["rt_acr_dio_job_blocking", ["i64"], ["i64"]],
         ["rt_acr_dio_cancel_job", ["i64"], nil],
-        ["rt_acr_dio_worker_loop", ["i64"], nil],
+        ["rt_acr_dio_append_locked", ["i64", "i64", "i64"], nil],
+        ["rt_acr_dio_unlink_locked", ["i64", "i64", "i64", "i64"], nil],
+        ["rt_acr_dio_retry_head_locked", nil, ["i64", "i64", "i64"]],
+        ["rt_acr_dio_defer_flock", ["i64"], ["i64"]],
+        ["rt_acr_dio_worker_loop", ["i64", "i64"], nil],
         ["rt_acr_dio_worker_entry", ["i64"], nil],
         ["rt_acr_dio_fast_worker_entry", ["i64"], nil],
         ["rt_acr_dio_ensure", nil, nil],
         ["rt_acr_dio_fast_ensure", nil, nil],
+        ["rt_acr_dio_enqueue", ["i64", "i64"], nil],
         ["rt_acr_dio_submit_and_wait", ["i64", "i64"], nil],
         ["rt_acr_epoll_wait_fd", ["i64", "i64", "i64"], ["i64"]],
         ["rt_acr_io_read_file", ["val"], ["val"]],
@@ -1759,7 +1918,11 @@ xa_acr_dio_expected_sigs() ->
         ["rt_acr_io_proc_write", ["val", "val"], ["val"]],
         ["rt_acr_io_proc_read_line", ["val"], ["val"]],
         ["rt_acr_io_proc_wait", ["val"], ["val"]],
-        ["rt_acr_io_shm_ring_call", ["val", "val", "val"], ["val"]]
+        ["rt_acr_io_shm_ring_call", ["val", "val", "val"], ["val"]],
+        ["rt_acr_dio_fd_job", ["i64", "i64", "i64", "i64"], ["val"]],
+        ["rt_acr_io_fd_flock", ["val", "val"], ["val"]],
+        ["rt_acr_io_fd_fdatasync", ["val"], ["val"]],
+        ["rt_acr_io_fd_fsync_dir", ["val"], ["val"]]
     ].
 
 %% Extend fn-lbl-map with first-class ACR dirty I/O builtin closure mappings.
@@ -1795,10 +1958,21 @@ xa_acr_dio_bclo_fn_lbls(FnLblMap) ->
     ),
     _Th18 = xa_sb_put("__acr_b_sys_getcwd", ["rt_acr_io_sys_getcwd", "rt_acr_clo_io_sys_getcwd", 0], _Th17),
     _Th19 = xa_sb_put("__acr_b_sys_readdir", ["rt_acr_io_sys_readdir", "rt_acr_clo_io_sys_readdir", 1], _Th18),
-    xa_sb_put(
+    _Th20 = xa_sb_put(
         "__acr_b_shm_ring_call",
         ["rt_acr_io_shm_ring_call", "rt_acr_clo_io_shm_ring_call", 3],
         _Th19
+    ),
+    _Th21 = xa_sb_put("__acr_b_fd_flock", ["rt_acr_io_fd_flock", "rt_acr_clo_io_fd_flock", 2], _Th20),
+    _Th22 = xa_sb_put(
+        "__acr_b_fd_fdatasync",
+        ["rt_acr_io_fd_fdatasync", "rt_acr_clo_io_fd_fdatasync", 1],
+        _Th21
+    ),
+    xa_sb_put(
+        "__acr_b_fd_fsync_dir",
+        ["rt_acr_io_fd_fsync_dir", "rt_acr_clo_io_fd_fsync_dir", 1],
+        _Th22
     ).
 
 %% Construct the combined ACR runtime + dirty I/O manifest for compilation & verification.

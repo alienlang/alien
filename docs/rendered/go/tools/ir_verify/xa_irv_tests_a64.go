@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 36 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 39 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -119,6 +119,59 @@ func xavA64JtblDump(fname string, insts []any, jtbls []any) []any {
 		nil,
 		nil,
 		[]any{[]any{fname, 0, 32, true, insts, jtbls}},
+	}
+}
+
+// Drive the shared ACR policy through the AArch64 verifier's direct call path.
+// local
+func xavA64AcrCall(tgt string) []any {
+	return xavA64Dump(
+		"xfn_a64_acr_policy",
+		append(
+			[]any{
+				[]any{alSym("lbl"), "xfn_a64_acr_policy"},
+				[]any{alSym("stp-pre"), 29, 30, 31, -2},
+				[]any{alSym("mov-rr"), 29, 31},
+			},
+			alCons([]any{alSym("bl"), tgt}, []any{
+				[]any{alSym("mov-rr"), 31, 29},
+				[]any{alSym("ldp-post"), 29, 30, 31, 2},
+				[]any{alSym("ret")},
+			}),
+		),
+	)
+}
+
+// Check AArch64 label admission only. The shared policy test asserts the arity table separately.
+// local
+func xavA64AcrPos(specs []struct{ Head string; Tail int64 }, acc []any) []any {
+	if (specs == nil) {
+		return acc
+	} else {
+		tgt := alHead(alHead(specs))
+		return xavA64AcrPos(
+			alTail(specs),
+			alCons([]any{alCat("a64-acr-public-", tgt), nil, xavA64AcrCall(tgt)}, acc),
+		)
+	}
+}
+
+// Check that AArch64 cannot call the same internal labels rejected on x86-64.
+// local
+func xavA64AcrNeg(targets []string, acc []any) []any {
+	if (targets == nil) {
+		return acc
+	} else {
+		tgt := alHead(targets)
+		return xavA64AcrNeg(
+			alTail(targets),
+			alCons([]any{
+				alCat("a64-acr-internal-", tgt),
+				nil,
+				xavA64AcrCall(tgt),
+				alCat("non-user-callable runtime routine: ", tgt),
+			}, acc),
+		)
 	}
 }
 
@@ -5793,33 +5846,36 @@ func xavA64RunCtSimdLoop(cases []any, rtA []any, cnt int64) (bool, int64, *strin
 // !caps: (!fs !exec !try)
 func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 	rtB := xavMakeRtTablesOpts(true)
-	negs := append(
-		xavA64NegPrivCases(),
+	negs := xavA64AcrNeg(
+		xavPolAcrInternal(),
 		append(
-			xavA64NegFrameCases(),
+			xavA64NegPrivCases(),
 			append(
-				xavA64NegPolicyCases(),
+				xavA64NegFrameCases(),
 				append(
-					xavA64NegHardeningCases(),
+					xavA64NegPolicyCases(),
 					append(
-						xavA64NegRound2Cases(),
+						xavA64NegHardeningCases(),
 						append(
-							xavA64NegB4CasesA(),
+							xavA64NegRound2Cases(),
 							append(
-								xavA64NegB4CasesB(),
+								xavA64NegB4CasesA(),
 								append(
-									xavA64NegW6A7CasesA(),
+									xavA64NegB4CasesB(),
 									append(
-										xavA64NegW6A7CasesB(),
+										xavA64NegW6A7CasesA(),
 										append(
-											xavA64NegW6A6Cases(),
+											xavA64NegW6A7CasesB(),
 											append(
-												xavA64NegW6BCases(),
+												xavA64NegW6A6Cases(),
 												append(
-													xavA64NegW6CatchCases(),
+													xavA64NegW6BCases(),
 													append(
-														xavA64NegW6ReviewCases(),
-														append(xavA64NegVecCases(), append(xavA64NegW7FuelCases(), xavA64NegW7EnvCases())),
+														xavA64NegW6CatchCases(),
+														append(
+															xavA64NegW6ReviewCases(),
+															append(xavA64NegVecCases(), append(xavA64NegW7FuelCases(), xavA64NegW7EnvCases())),
+														),
 													),
 												),
 											),
@@ -5833,9 +5889,12 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 			),
 		),
 	)
-	poss := append(
-		xavA64PosCases(),
-		append(xavA64B4PosCases(), append(xavA64W6PosCases(), xavA64W7FuelPosCases())),
+	poss := xavA64AcrPos(
+		xavPolAcrPublic(),
+		append(
+			xavA64PosCases(),
+			append(xavA64B4PosCases(), append(xavA64W6PosCases(), xavA64W7FuelPosCases())),
+		),
 	)
 	okp, np, errp := xavA64RunPosLoop(poss, rtA, rtB, 0)
 	if (okp == nil) {
