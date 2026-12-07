@@ -1769,6 +1769,10 @@ static bool rt_wpack_build_bf16(RtState *st, const float *src, uint8_t *dst, int
             acc1[r] = (first || !m1) ? _mm512_setzero_ps() : _mm512_maskz_loadu_ps(m1, c + r * ldc + 16); \
         }                                                                                      \
         for (int64_t kk = 0; kk < kp2; ++kk) {                                                 \
+            if (kk + 4 < kp2) {                                                               \
+                _mm_prefetch((const char *)((uintptr_t)w + ((uint64_t)(kk + 4) * 128u)), _MM_HINT_T0); \
+                _mm_prefetch((const char *)((uintptr_t)w + ((uint64_t)(kk + 4) * 128u + 64u)), _MM_HINT_T0); \
+            }                                                                                  \
             __m512bh w0 = (__m512bh)_mm512_loadu_si512((const void *)(w + kk * 64));           \
             __m512bh w1 = (__m512bh)_mm512_loadu_si512((const void *)(w + kk * 64 + 32));      \
             _Pragma("GCC unroll 16") for (int r = 0; r < MR; ++r) {                            \
@@ -1893,7 +1897,16 @@ static bool rt_wp_bf16_gemm_epi(RtState *st, const float *a, const uint8_t *wp, 
     size_t abytes = (size_t)m * (size_t)kp * 4u;
     uint16_t *abf = (uint16_t *)rt_wp_scratch(abytes);
     if (!abf) return false;
-    RtWpbGemm g = { a, abf, (const uint16_t *)(const void *)wp, c, m, n, k, kp, m <= 12 ? kp : 1024,
+    /* Adaptive KC: keep A data (M * KC * 2 bytes per element, so M * KC * 2 bytes)
+     * under 256 KB (quarter of 1 MB L2) for L2 panel reuse across row strips. */
+    int64_t bf_kc = kp;
+    if (m > 12) {
+        bf_kc = 262144 / (m * 2);  /* 256 KB / (M * 2 bytes/element) */
+        bf_kc = (bf_kc / 64) * 64;
+        if (bf_kc < 128) bf_kc = 128;
+        if (bf_kc > kp) bf_kc = kp;
+    }
+    RtWpbGemm g = { a, abf, (const uint16_t *)(const void *)wp, c, m, n, k, kp, bf_kc,
                     epi, epi_ctx, 0, 0 };
     rt_pool_init(&st->pool);
     int nt = st->pool.nthreads > 1 ? st->pool.nthreads : 1;
