@@ -118,13 +118,11 @@
                   (m/cos (f64* 6.283185307179586 (bits-unif-m (sm-mix60-m h2 l2)))))))
         (fill-noise! (f64-vec-set ws (fx+ eps-off i) z) eps-off (fx+ i 1) n h2 l2))))
 
-  ;; Advances SplitMix64 state (h, l) by exactly 2n words without allocating a PropRng.
+  ;; Advances SplitMix64 state (h, l) by steps words (0 <= steps <= 2^26, so no product leaves the fixnum range) as
+  ;; one exact 64-bit add of steps * gamma, without allocating a PropRng.
   (def- advance-rng ((h i64) (l i64) (steps i64)) -> (values i64 i64)
-    (if (fx<= steps 0) (values h l)
-      (let* ((lo1 (fx+ l 2135587861))
-             (h1 (fxand (fx+ (fx+ h 2654435769) (fxshr lo1 32)) 4294967295))
-             (l1 (fxand lo1 4294967295)))
-        (advance-rng h1 l1 (fx- steps 1)))))
+    (let ((lo (fx+ l (fx* steps 2135587861))))
+      (values (fxand (fx+ (fx+ h (fx* steps 2654435769)) (fxshr lo 32)) 4294967295) (fxand lo 4294967295))))
 
   ;; Computes the strictly lower part of one Cholesky row times the noise stored in ws.
   (def- lower-dot ((ws &f64-vec) (base i64) (eps-off i64) (j i64) (i i64) (acc f64)) -> f64
@@ -141,6 +139,42 @@
              (q (f64+ (f64-vec-ref ws i) (f64* sign v))))
         (reparam! ws sd-off eps-off full (fx+ i 1) n (fx+ rbase (if full (fx+ i 1) 1)) sign
           (f64+ zchk (f64- q q)) (f64-vec-set out i q)))))
+
+  ;; Computes every full-rank reparameterization row vc[i] = sd_i eps_i + sum_{j<i} L_ij eps_j, summed in lane order,
+  ;; in one flat pass over the packed rows (no per-row loop entry); rbase is row i's first packed lane. The antithetic
+  ;; negative sample reuses these rows, since its parameters, scales and noise are unchanged.
+  (def- chol-rows! ((ws &f64-vec) (sd-off i64) (eps-off i64) (i i64) (j i64) (n i64) (rbase i64) (acc f64)
+                    (vc !f64-vec)) -> !f64-vec
+    (if (fx< j i)
+      (chol-rows! ws sd-off eps-off i (fx+ j 1) n rbase
+        (f64+ acc (f64* (f64-vec-ref ws (fx+ rbase j)) (f64-vec-ref ws (fx+ eps-off j)))) vc)
+      (let* (((v1 !f64-vec) (f64-vec-set vc i acc)) (i1 (fx+ i 1)))
+        (if (fx>= i1 n) v1
+          (chol-rows! ws sd-off eps-off i1 0 n (fx+ rbase i1)
+            (f64* (f64-vec-ref ws (fx+ sd-off i1)) (f64-vec-ref ws (fx+ eps-off i1))) v1)))))
+
+  ;; Forms a draw mu + sign * vc into fresh vector out for target, checking finiteness in the same pass.
+  (def- reparam-rows! ((ws &f64-vec) (vc &f64-vec) (sign f64) (i i64) (n i64) (zchk f64) (out !f64-vec))
+    -> (values f64-vec f64)
+    (if (fx>= i n) (values out zchk)
+      (let ((q (f64+ (f64-vec-ref ws i) (f64* sign (f64-vec-ref vc i)))))
+        (reparam-rows! ws vc sign (fx+ i 1) n (f64+ zchk (f64- q q)) (f64-vec-set out i q)))))
+
+  ;; Full-rank chain rule in one flat pass: at each row start the mean lane gains weight * g_i and the log-diagonal
+  ;; lane gains (z eps_i) sd_i, then each strictly lower lane gains z eps_j; every lane gets one addition per sample.
+  (def- grad-rows! ((ws !f64-vec) (g f64-vec) (sd-off i64) (eps-off i64) (g-off i64) (i i64) (j i64) (n i64)
+                    (gb i64) (z f64) (sign f64) (weight f64)) -> !f64-vec
+    (cond
+      ((fx< j i)
+       (let ((k (fx+ gb j)))
+         (grad-rows! (f64-vec-set ws k (f64+ (f64-vec-ref ws k) (f64* z (f64-vec-ref ws (fx+ eps-off j)))))
+           g sd-off eps-off g-off i (fx+ j 1) n gb z sign weight)))
+      ((fx>= (fx+ i 1) n) ws)
+      (t (let* ((i1 (fx+ i 1)) (gb1 (fx+ gb i1)) (a (f64* weight (f64-vec-ref g i1))) (z1 (f64* sign a))
+                (d (fx+ gb1 i1)) (v (f64* (f64* z1 (f64-vec-ref ws (fx+ eps-off i1))) (f64-vec-ref ws (fx+ sd-off i1))))
+                (gi (fx+ g-off i1))
+                ((w1 !f64-vec) (f64-vec-set ws gi (f64+ (f64-vec-ref ws gi) a))))
+           (grad-rows! (f64-vec-set w1 d (f64+ (f64-vec-ref w1 d) v)) g sd-off eps-off g-off i1 0 n gb1 z1 sign weight)))))
 
   ;; Accumulates off-diagonal derivatives g_i * eps_j in one packed row inside ws[g-off..].
   (def- lower-grad! ((ws !f64-vec) (eps-off i64) (scale f64) (gbase i64) (j i64) (i i64)) -> !f64-vec
@@ -246,7 +280,7 @@
         (let (((out AdviFit) (vec mu sd (f64-vec-make 0 0.0) hist))) (r/Ok out)))))
 
   ;; Single tail-recursive optimizer and antithetic Monte Carlo loop operating in place on ws (zero per-step allocs).
-  (def- optimize-loop! ((target b/GaussianTarget) (l Layout) (ws !f64-vec) (rh i64) (rl i64)
+  (def- optimize-loop! ((target b/GaussianTarget) (l Layout) (ws !f64-vec) (vc !f64-vec) (rh i64) (rl i64)
                         (step i64) (steps i64) (sample i64) (samples i64) (weight f64)
                         (elbo f64) (b1 f64) (b2 f64)) -> (r/Result AdviFit str)
     (cond
@@ -270,20 +304,27 @@
                  (if (fx>= nxt steps) (finish l ws3 steps)
                    (let* (((ws4 !f64-vec) (scales-ws! ws3 (layout-full l) 0 n n (layout-sd-off l)))
                           ((ws5 !f64-vec) (zero-slice! ws4 g-off (fx+ g-off p))))
-                     (optimize-loop! target l ws5 rh rl nxt steps 0 samples weight 0.0 c1 c2)))))))))
+                     (optimize-loop! target l ws5 vc rh rl nxt steps 0 samples weight 0.0 c1 c2)))))))))
       (t (let* ((n (layout-n l)) (pos (fx= (fxand sample 1) 0)) (sign (if pos 1.0 -1.0))
-                (eps-off (layout-eps-off l))
-                ((ws1 !f64-vec) (if pos (fill-noise! ws eps-off 0 n rh rl) ws)))
+                (eps-off (layout-eps-off l)) (sd-off (layout-sd-off l)) (full (layout-full l))
+                ((ws1 !f64-vec) (if pos (fill-noise! ws eps-off 0 n rh rl) ws))
+                ((vc1 !f64-vec) (if (and pos full)
+                                  (chol-rows! ws1 sd-off eps-off 0 0 n n
+                                    (f64* (f64-vec-ref ws1 sd-off) (f64-vec-ref ws1 eps-off)) vc)
+                                  vc)))
            (bind ((rh2 i64) (rl2 i64)) (if pos (advance-rng rh rl (fxshl n 1)) (values rh rl))
              (bind ((z f64-vec) (zchk f64))
-               (reparam! ws1 (layout-sd-off l) eps-off (layout-full l) 0 n n sign 0.0 (f64-vec-make n 0.0))
+               (if full (reparam-rows! ws1 vc1 sign 0 n 0.0 (f64-vec-make n 0.0))
+                 (reparam! ws1 sd-off eps-off nil 0 n n sign 0.0 (f64-vec-make n 0.0)))
                (if (not (f64= zchk 0.0)) (r/Err "advi: nonfinite reparameterized draw")
                  (let* ((y (funcall target z)) (lp (car y)) (g (cdr y)))
                    (if (not (and (fin? lp) (fx= (len g) n) (fin-vec? g 0 n)))
                      (r/Err "advi: nonfinite target or invalid gradient")
-                     (let (((ws2 !f64-vec) (gradient! ws1 g (layout-sd-off l) eps-off (layout-g-off l)
-                                             (layout-full l) 0 n n sign weight)))
-                       (optimize-loop! target l ws2 rh2 rl2 step steps (fx+ sample 1) samples weight
+                     (let (((ws2 !f64-vec) (if full
+                                             (grad-rows! ws1 g sd-off eps-off (layout-g-off l) -1 0 n
+                                               (fx+ (layout-g-off l) n) 0.0 sign weight)
+                                             (gradient! ws1 g sd-off eps-off (layout-g-off l) nil 0 n n sign weight))))
+                       (optimize-loop! target l ws2 vc1 rh2 rl2 step steps (fx+ sample 1) samples weight
                          (f64+ elbo (f64* weight lp)) b1 b2)))))))))))
 
   ;; Completes all shape, work and input checks before creating the single flat optimizer workspace.
@@ -302,7 +343,7 @@
                  (s0 (rng/rng-from-seed (b/as-fix seed)))
                  ((ws0 !f64-vec) (start! mu (m/log (advioptions-initial-scale o)) l 0 n (f64-vec-make tot 0.0)))
                  ((ws1 !f64-vec) (scales-ws! ws0 full 0 n n sd-off)))
-            (optimize-loop! target l ws1 (rng/proprng-hi s0) (rng/proprng-lo s0)
+            (optimize-loop! target l ws1 (f64-vec-make (if full n 0) 0.0) (rng/proprng-hi s0) (rng/proprng-lo s0)
               0 steps 0 samples (f64/ 1.0 (f64 samples)) 0.0 1.0 1.0))))))
 
   ;; Fits independent Gaussian marginals; supplies their variances through the returned stddevs.
