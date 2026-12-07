@@ -4,9 +4,11 @@
 ;;;      deletes, delete+reinsert across DwStrDict + i64 + f64 cols), cross-shard PK ownership rejection,
 ;;;      stale/duplicate per-shard LSN rejection, compaction parity, and exact GROUP BY/SUM/COUNT/MIN/MAX
 ;;;      parity vs full multi-shard snapshot union rebuild.
-;;;   2. db.backup_enc: multi-chunk ADBE v1 round-trip parity (empty, 1 chunk, 5 chunks, boundary sizes),
-;;;      live DbSnap + WAL tail export/restore with hash & ordered secondary-index parity, wrong master key,
-;;;      header/ciphertext/tag bit-flips, chunk swap/duplicate/truncation/trailing-garbage, and anti-rollback.
+;;;   2. db.backup_enc: multi-chunk ADBE v1 round-trip parity (empty, 1 chunk, 5 chunks, boundary sizes)
+;;;      for both suite 1 (ChaCha20-Poly1305) and suite 2 (RFC 8452 AES-256-GCM-SIV), live DbSnap + WAL
+;;;      tail export/restore with hash & ordered secondary-index parity, wrong master key, header/ct/tag
+;;;      bit-flips, chunk swap/duplicate/truncation/trailing-garbage, anti-rollback, GCM-SIV identical-
+;;;      header nonce-misuse resistance, and hostile csize=1 ptlen=ccnt=2^57 fixnum-wrap fail-closed guard.
 
 (import result :as r)
 (import db.types :as dt)
@@ -361,6 +363,146 @@
          (check (r/ok-p (benc/backup-enc-open blob key 10)) "exact min-expected-gen 10 must succeed")
          (check (r/ok-p (benc/backup-enc-open blob key 0)) "min-expected-gen 0 must succeed"))))
 
+;; Verify suite 2 (AES-256-GCM-SIV) seal + open round-trip at explicit chunk-size and expected chunk-count.
+(def- check-siv-roundtrip ((payload str) (key str) (salt str) (gen i64) (blsn i64)
+                           (csize i64) (exp-chunks i64) (label str)) -> bool
+  (let* ((blob (str-ok (benc/backup-enc-seal-siv-opts payload key salt gen blsn csize)))
+         (hdr (str-ok (benc/backup-enc-parse-header blob)))
+         (opened (str-ok (benc/backup-enc-open blob key gen))))
+    (and (check (fx= (benc/backupheader-cipher-suite hdr) (benc/BACKUP-CIPHER-AES256-GCM-SIV))
+                (cat label ": cipher-suite == 2"))
+         (check (fx= (benc/backupheader-chunk-count hdr) exp-chunks) (cat label ": chunk-count"))
+         (check (fx= (benc/backupheader-plaintext-len hdr) (len payload)) (cat label ": plaintext-len"))
+         (check (equal (at opened 0) payload) (cat label ": payload parity"))
+         (check (fx= (at opened 1) gen) (cat label ": generation parity"))
+         (check (fx= (at opened 2) blsn) (cat label ": base-lsn parity")))))
+
+;; Test suite 2 (AES-256-GCM-SIV) multi-chunk round-trips and identical-(key, salt, gen, base-lsn, length)
+;; nonce-misuse resistance (two different plaintexts produce completely different ciphertexts/tags without XOR leak).
+(def- test-backup-siv-roundtrips-and-misuse () -> bool
+  (let* ((key "0123456789abcdef0123456789abcdef")
+         (same-salt "siv-reused-salt!")
+         (pt-a (make-repeat-bytes 128 65))
+         (pt-b (make-repeat-bytes 128 66))
+         (blob-a (str-ok (benc/backup-enc-seal-siv-opts pt-a key same-salt 7 999 64)))
+         (blob-b (str-ok (benc/backup-enc-seal-siv-opts pt-b key same-salt 7 999 64)))
+         (open-a (str-ok (benc/backup-enc-open blob-a key 7)))
+         (open-b (str-ok (benc/backup-enc-open blob-b key 7)))
+         (blob-def (str-ok (benc/backup-enc-seal-siv pt-a key "siv-default-slt!" 1 50)))
+         (open-def (str-ok (benc/backup-enc-open blob-def key 1)))
+         (zero-key (make-repeat-bytes 32 0))
+         (zero-salt (make-repeat-bytes 16 0)))
+    (and (check-siv-roundtrip "" key "siv-rt-salt-0001" 1 0 256 1 "siv empty payload")
+         (check-siv-roundtrip (make-pattern-bytes 255) key "siv-rt-salt-0002" 2 10 256 1 "siv chunk-size - 1")
+         (check-siv-roundtrip (make-pattern-bytes 256) key "siv-rt-salt-0003" 3 20 256 1 "siv exact chunk-size")
+         (check-siv-roundtrip (make-pattern-bytes 257) key "siv-rt-salt-0004" 4 30 256 2 "siv chunk-size + 1")
+         (check-siv-roundtrip (make-pattern-bytes 1200) key "siv-rt-salt-0005" 5 40 256 5 "siv 5 chunks")
+         (check (equal (at open-def 0) pt-a) "siv default 64 KiB round-trip")
+         ;; Identical (key, salt, gen, base-lsn, chunk-size, plaintext-len): headers are identical.
+         (check (equal (sub blob-a 0 64) (sub blob-b 0 64))
+                "siv misuse test: headers must be identical")
+         ;; Chunk 0 & chunk 1 ciphertexts must NOT XOR to 0x03 (65 ^ 66), proving no keystream reuse leakage.
+         (check (not (xor-const-loop blob-a blob-b 64 128 3))
+                "siv misuse resistance: chunk 0 ciphertext must not XOR to 0x03")
+         (check (not (equal (sub blob-a 128 144) (sub blob-b 128 144)))
+                "siv misuse resistance: chunk 0 tags must differ")
+         (check (not (xor-const-loop blob-a blob-b 144 208 3))
+                "siv misuse resistance: chunk 1 ciphertext must not XOR to 0x03")
+         (check (not (equal (sub blob-a 208 224) (sub blob-b 208 224)))
+                "siv misuse resistance: chunk 1 tags must differ")
+         (check (equal (at open-a 0) pt-a) "siv misuse test: open blob-a parity")
+         (check (equal (at open-b 0) pt-b) "siv misuse test: open blob-b parity")
+         ;; Invalid suite IDs and degenerate all-zero key/salt fail closed.
+         (check (r/err-p (benc/backup-enc-seal-suite-opts pt-a key same-salt 1 0 256 0))
+                "suite 0 must be rejected on seal")
+         (check (r/err-p (benc/backup-enc-seal-suite-opts pt-a key same-salt 1 0 256 3))
+                "suite 3 must be rejected on seal")
+         (check (r/err-p (benc/backup-enc-seal-siv pt-a zero-key same-salt 1 0))
+                "all-zero master-key must be rejected on seal-siv")
+         (check (r/err-p (benc/backup-enc-seal-siv pt-a key zero-salt 1 0))
+                "all-zero salt must be rejected on seal-siv"))))
+
+;; Test suite 2 (AES-256-GCM-SIV) tamper, bit-flip, chunk-swap, duplication, truncation, and cross-suite downgrade.
+(def- test-backup-siv-security-and-tamper () -> bool
+  (let* ((key "0123456789abcdef0123456789abcdef")
+         (bad-key (flip-bit-at key 0))
+         (salt "salt-w14-gcmsiv!")
+         (csize 128)
+         (pt (make-pattern-bytes 640))
+         (blob (str-ok (benc/backup-enc-seal-siv-opts pt key salt 10 4242 csize)))
+         (hdr (sub blob 0 64))
+         (c0 (sub blob 64 208))
+         (c1 (sub blob 208 352))
+         (c2 (sub blob 352 496))
+         (c3 (sub blob 496 640))
+         (c4 (sub blob 640 784))
+         (swapped (bytes-concat (list hdr c1 c0 c2 c3 c4)))
+         (duped (bytes-concat (list hdr c0 c0 c2 c3 c4)))
+         (trunc-chunk (sub blob 0 640))
+         (trunc-byte (sub blob 0 (fx- (len blob) 1)))
+         (trailing (cat blob "X"))
+         (forged-hdr (bytes-concat (list (sub hdr 0 44) (bytes-u64 4) (bytes-u64 512) (sub hdr 60 64))))
+         (forged-trunc (bytes-concat (list forged-hdr c0 c1 c2 c3)))
+         ;; Rewrite header suite from 2 to 1 (cross-suite downgrade attempt).
+         (downgrade-hdr (bytes-concat (list (sub hdr 0 6) (bytes-byte 1) (bytes-byte 0) (sub hdr 8 64))))
+         (downgrade-blob (cat downgrade-hdr (sub blob 64 (len blob)))))
+    (and (check (r/err-p (benc/backup-enc-open blob bad-key 0)) "siv wrong master key must fail")
+         (check (r/err-p (benc/backup-enc-open (flip-bit-at blob 0) key 0)) "siv magic bit-flip must fail")
+         (check (r/err-p (benc/backup-enc-open (flip-bit-at blob 6) key 0)) "siv suite bit-flip must fail")
+         (check (r/err-p (benc/backup-enc-open (flip-bit-at blob 8) key 0)) "siv generation bit-flip must fail")
+         (check (r/err-p (benc/backup-enc-open (flip-bit-at blob 24) key 0)) "siv salt bit-flip must fail")
+         (check (r/err-p (benc/backup-enc-open (flip-bit-at blob 70) key 0)) "siv chunk 0 ct bit-flip must fail")
+         (check (r/err-p (benc/backup-enc-open (flip-bit-at blob 200) key 0)) "siv chunk 0 tag bit-flip must fail")
+         (check (r/err-p (benc/backup-enc-open (flip-bit-at blob 400) key 0)) "siv chunk 2 ct bit-flip must fail")
+         (check (r/err-p (benc/backup-enc-open (flip-bit-at blob 780) key 0)) "siv final tag bit-flip must fail")
+         (check (r/err-p (benc/backup-enc-open swapped key 0)) "siv swapped chunks must fail")
+         (check (r/err-p (benc/backup-enc-open duped key 0)) "siv duplicated chunk must fail")
+         (check (r/err-p (benc/backup-enc-open trunc-chunk key 0)) "siv dropped final chunk must fail")
+         (check (r/err-p (benc/backup-enc-open trunc-byte key 0)) "siv truncated tag byte must fail")
+         (check (r/err-p (benc/backup-enc-open trailing key 0)) "siv trailing garbage bytes must fail")
+         (check (r/err-p (benc/backup-enc-open forged-trunc key 0)) "siv forged-header truncation must fail")
+         (check (r/err-p (benc/backup-enc-open downgrade-blob key 0)) "siv->chacha downgrade must fail")
+         (check (r/err-p (benc/backup-enc-open blob key 11)) "siv anti-rollback gen 10 < min 11 must fail")
+         (check (r/ok-p (benc/backup-enc-open blob key 10)) "siv exact min-expected-gen 10 must succeed"))))
+
+;; Build a raw 64-byte ADBE v1 header with arbitrary suite, csize, ccnt, and ptlen for hostile-input tests.
+(def- make-raw-adbe-header ((suite i64) (csize i64) (ccnt i64) (ptlen i64)) -> str
+  (bytes-concat
+    (list "ADBE"
+          (bytes-byte 1) (bytes-byte 0)
+          (bytes-byte (fxand suite 255)) (bytes-byte (fxand (fxshr suite 8) 255))
+          (bytes-u64 1)
+          (bytes-u64 0)
+          "hostile-salt-001"
+          (bytes-u32 csize)
+          (bytes-u64 ccnt)
+          (bytes-u64 ptlen)
+          (bytes-u32 0))))
+
+;; Regression: hostile header with csize=1, ptlen=ccnt=2^57 must fail closed cleanly (Err) without fixnum wrap,
+;; and unsupported cipher suite IDs (0, 3) must be rejected on parse and open.
+(def- test-backup-hostile-header-fixnum-guard () -> bool
+  (let* ((key "0123456789abcdef0123456789abcdef")
+         (big (fxshl 1 57))
+         (dummy-tag (make-repeat-bytes 16 1))
+         (hostile-s1 (cat (make-raw-adbe-header 1 1 big big) dummy-tag))
+         (hostile-s2 (cat (make-raw-adbe-header 2 1 big big) dummy-tag))
+         (bad-suite-0 (cat (make-raw-adbe-header 0 256 1 0) dummy-tag))
+         (bad-suite-3 (cat (make-raw-adbe-header 3 256 1 0) dummy-tag))
+         (parsed-s1 (str-ok (benc/backup-enc-parse-header hostile-s1)))
+         (parsed-s2 (str-ok (benc/backup-enc-parse-header hostile-s2))))
+    (and (check (fx= (benc/backupheader-chunk-count parsed-s1) big) "hostile s1 header parsed ccnt == 2^57")
+         (check (fx= (benc/backupheader-plaintext-len parsed-s1) big) "hostile s1 header parsed ptlen == 2^57")
+         (check (fx= (benc/backupheader-chunk-count parsed-s2) big) "hostile s2 header parsed ccnt == 2^57")
+         (check (r/err-p (benc/backup-enc-open hostile-s1 key 0))
+                "hostile suite 1 csize=1 ptlen=ccnt=2^57 must fail closed without fixnum wrap")
+         (check (r/err-p (benc/backup-enc-open hostile-s2 key 0))
+                "hostile suite 2 csize=1 ptlen=ccnt=2^57 must fail closed without fixnum wrap")
+         (check (r/err-p (benc/backup-enc-parse-header bad-suite-0)) "suite 0 must fail parse")
+         (check (r/err-p (benc/backup-enc-open bad-suite-0 key 0)) "suite 0 must fail open")
+         (check (r/err-p (benc/backup-enc-parse-header bad-suite-3)) "suite 3 must fail parse")
+         (check (r/err-p (benc/backup-enc-open bad-suite-3 key 0)) "suite 3 must fail open"))))
+
 ;; Build an indexed table schema with both a hash secondary index (region) and an ordered index (score).
 (def- indexed-schema () -> dt/TableSchema
   (dt/make-tableschema 1 "accounts" 1 "id"
@@ -402,13 +544,17 @@
          (ref-snap (wal/walrecovery-snap (db-ok (wal/wal-replay base 1 wal-tail))))
          (key "abcdef0123456789abcdef0123456789")
          (salt "snap-salt-00001!")
-         ;; Export with small chunk-size (256 B) to exercise multi-chunk snap+WAL restore.
+         ;; Export with small chunk-size (256 B) to exercise multi-chunk snap+WAL restore (suite 1 & suite 2).
          (blob (str-ok (benc/backup-enc-snap-export-opts base wal-tail key salt 42 256)))
+         (blob-siv (str-ok (benc/backup-enc-snap-export-siv-opts base wal-tail key salt 42 256)))
          ;; Pure restore returns base snap + exact WAL tail bytes.
          (pure-t (str-ok (benc/backup-enc-snap-restore blob key 42)))
+         (pure-siv (str-ok (benc/backup-enc-snap-restore blob-siv key 42)))
          ;; Full restore replays WAL tail onto restored snap with secondary-index parity.
          (restored-t (str-ok (benc/backup-enc-snap-restore-with-wal blob key 42 1 wal-replay-adapter)))
+         (restored-siv (str-ok (benc/backup-enc-snap-restore-with-wal blob-siv key 42 1 wal-replay-adapter)))
          (got-snap (at restored-t 0))
+         (got-siv-snap (at restored-siv 0))
          ;; Verify hash secondary index lookup ("us-east") and ordered range scan ([200, 600]).
          (got-hash (st/db-index-eq got-snap 1 "idx_region" (dt/DbText "us-east")))
          (ref-hash (st/db-index-eq ref-snap 1 "idx_region" (dt/DbText "us-east")))
@@ -417,7 +563,12 @@
          (ref-rng (st/db-index-range ref-snap 1 "idx_score"
                                      (dt/DbInt 200) (dt/DbInt 600) -1)))
     (and (check (equal (at pure-t 1) wal-tail) "pure restore preserves exact WAL tail bytes")
+         (check (equal (at pure-siv 1) wal-tail) "siv pure restore preserves exact WAL tail bytes")
          (check (fx= (st/db-snap-count (at pure-t 0) 1) 4) "pure restore recovers 4 base rows")
+         (check (fx= (st/db-snap-count got-siv-snap 1) (st/db-snap-count ref-snap 1))
+                "siv restored row count parity")
+         (check (equal (db-ok (st/db-snap-get got-siv-snap 1 5)) (acct-row 5 "us-east" 300))
+                "siv WAL insert row 5")
          (check (fx= (at restored-t 1) 42) "restored generation == 42")
          (check (fx= (st/db-snap-count got-snap 1) (st/db-snap-count ref-snap 1)) "restored row count parity")
          (check (fx= (st/dbsnap-lsn got-snap) (st/dbsnap-lsn ref-snap)) "restored LSN parity")
@@ -456,7 +607,10 @@
         (_4 (test-backup-chunk-roundtrips))
         (_5 (test-backup-hkdf-binding-and-zero-reject))
         (_6 (test-backup-security-and-tamper))
-        (_7 (test-backup-snap-and-wal-restore))
+        (_7 (test-backup-siv-roundtrips-and-misuse))
+        (_8 (test-backup-siv-security-and-tamper))
+        (_9 (test-backup-hostile-header-fixnum-guard))
+        (_10 (test-backup-snap-and-wal-restore))
         (tp (bench-backup-throughput)))
     (print (cat "PASS w14_dist_htap_backup_enc_test (" tp ")\n"))
     0))
