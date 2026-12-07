@@ -577,7 +577,7 @@
           ((or (equal nm "rt_b_bytes_byte") (equal nm "rt_b_bytes_u32") (equal nm "rt_b_bytes_u64")
                (equal nm "rt_b_bytes_concat") (equal nm "rt_b_bits_to_f64")
                (equal nm "rt_b_bytes_ascii_upcase") (equal nm "rt_b_bytes_ascii_downcase")
-               (equal nm "rt_b_bytes_keccak_f1600")) 1)
+               (equal nm "rt_b_bytes_keccak_f1600") (equal nm "rt_b_bytes_sha512") (equal nm "rt_b_bytes_sha384")) 1)
           ((or (equal nm "rt_b_bytes_u32_at") (equal nm "rt_b_bytes_u64_at") (equal nm "rt_b_bytes_i64_at")
                (equal nm "rt_b_bytes_u16_at") (equal nm "rt_b_bytes_u56_at") (equal nm "rt_b_bytes_u16be_at")
                (equal nm "rt_b_bytes_u32be_at") (equal nm "rt_b_bytes_f64_at") (equal nm "rt_b_bytes_f32_at")

@@ -963,7 +963,9 @@ xct_rt_kind(Name) ->
                             true -> "vntt";
                             false -> case ((Name =:= "rt_b_bytes_keccak_f1600") orelse
                                 (Name =:= "rt_b_bytes_keccak_absorb") orelse
-                                (Name =:= "rt_b_bytes_keccak_sponge")) of
+                                (Name =:= "rt_b_bytes_keccak_sponge") orelse
+                                (Name =:= "rt_b_bytes_sha512") orelse
+                                (Name =:= "rt_b_bytes_sha384")) of
                                 true -> "keccak";
                                 false -> case (Name =:= "rt_b_strbuf_new") of
                                     true -> "sbnew";
@@ -1151,13 +1153,16 @@ xct_rt_ntt(C, Name, Args, Site, Where) ->
         false -> {values, xct_rg_put(C3, Site, nil, S, Fx, "i64vec"), xct_ptr_av(Site, "i64vec")}
     end.
 
-%% CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
-%% rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
-%% permutation reads every message byte, so the message content taint joins into the content of the fresh result.
+%% CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`) and the SHA-2 builtins
+%% (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
+%% (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
+%% independent control flow, so the message content taint joins into the content of the fresh result.
 % -spec xct_rt_keccak(xai_cfg_map(), string(), list(), string(), string()) -> any().
 xct_rt_keccak(C, Name, Args, Site, Where) ->
     A0 = xct_arg(Args, 0),
-    Na = case (Name =:= "rt_b_bytes_keccak_f1600") of
+    Na = case ((Name =:= "rt_b_bytes_keccak_f1600") orelse
+        (Name =:= "rt_b_bytes_sha512") orelse
+        (Name =:= "rt_b_bytes_sha384")) of
         true -> 1;
         false -> case (Name =:= "rt_b_bytes_keccak_absorb") of
             true -> 3;
