@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 890" width="600" height="890" role="img" aria-label="AlienDB Wave 11 Architecture">
+<title>AlienDB Wave 11 Architecture</title>
+<rect x="0.5" y="0.5" width="599" height="889" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+<text x="20" y="36" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#1f2328">AlienDB Wave 11 Architecture</text>
+<text x="20" y="58" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#57606a">47 modules · 36,801 LOC · 47/47 --strict-types -O2 · AlienQL only</text>
+<line x1="20" y1="72" x2="580" y2="72" stroke="#eaeef2" stroke-width="1"/>
+<rect x="20" y="86" width="560" height="130" rx="9" fill="#f0fdfa" stroke="#14b8a6" stroke-width="1.6"/>
+<rect x="32" y="98" width="84" height="22" rx="5" fill="#ccfbf1"/>
+<text x="74" y="113" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" text-anchor="middle" fill="#0f766e">LAYER 1</text>
+<text x="126" y="115" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">Pure AlienQL Core (--caps none)</text>
+<text x="32" y="142" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">DbSnap MVCC · aql joins, windows, aggregates · cidx</text>
+<text x="32" y="160" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Cahill SSI · HNSW / BM25 / JSONB · SQL rendered for export only</text>
+<rect x="32.0" y="174" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#14b8a6" stroke-width="0.9"/>
+<text x="118.0" y="189" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">aql_opt: cost</text>
+<rect x="214.0" y="174" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#14b8a6" stroke-width="0.9"/>
+<text x="300.0" y="189" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">branch: O(1) CoW</text>
+<rect x="396.0" y="174" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#14b8a6" stroke-width="0.9"/>
+<text x="482.0" y="189" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">sql_render</text>
+<line x1="44" y1="218" x2="44" y2="236" stroke="#14b8a6" stroke-width="2"/>
+<polygon points="44,240 39,231 49,231" fill="#14b8a6"/>
+<text x="58" y="233" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606a">Typed plans and snapshots flow down to storage</text>
+<rect x="20" y="246" width="560" height="130" rx="9" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.6"/>
+<rect x="32" y="258" width="84" height="22" rx="5" fill="#dbeafe"/>
+<text x="74" y="273" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" text-anchor="middle" fill="#1d4ed8">LAYER 2</text>
+<text x="126" y="275" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">Storage Tiers &amp; Durability</text>
+<text x="32" y="302" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">4 KiB APG1 pager in a 16 MiB CLOCK pool · Tier 2.5 ACOL</text>
+<text x="32" y="320" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">3-tier WalWriter: Unbuffered · Buffered 32 KiB · Always</text>
+<rect x="32.0" y="334" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#3b82f6" stroke-width="0.9"/>
+<text x="118.0" y="349" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">pager_schema</text>
+<rect x="214.0" y="334" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#3b82f6" stroke-width="0.9"/>
+<text x="300.0" y="349" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">pager_mmap</text>
+<rect x="396.0" y="334" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#3b82f6" stroke-width="0.9"/>
+<text x="482.0" y="349" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">WalWriter</text>
+<line x1="44" y1="378" x2="44" y2="396" stroke="#3b82f6" stroke-width="2"/>
+<polygon points="44,400 39,391 49,391" fill="#3b82f6"/>
+<text x="58" y="393" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606a">One durable owner per shard serves the network</text>
+<rect x="20" y="406" width="560" height="130" rx="9" fill="#f5f3ff" stroke="#8b5cf6" stroke-width="1.6"/>
+<rect x="32" y="418" width="84" height="22" rx="5" fill="#ede9fe"/>
+<text x="74" y="433" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" text-anchor="middle" fill="#6d28d9">LAYER 3</text>
+<text x="126" y="435" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">Network &amp; Distribution (--acr)</text>
+<text x="32" y="462" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">ALNR v1 TCP: OP_PIPELINE · mTLS (TLS 1.3 + PSK)</text>
+<text x="32" y="480" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Multi-process shards: 2PC · quorum log shipping · Raft</text>
+<rect x="32.0" y="494" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#8b5cf6" stroke-width="0.9"/>
+<text x="118.0" y="509" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">acr_alnr_srv</text>
+<rect x="214.0" y="494" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#8b5cf6" stroke-width="0.9"/>
+<text x="300.0" y="509" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">acr_dist_alnr</text>
+<rect x="396.0" y="494" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#8b5cf6" stroke-width="0.9"/>
+<text x="482.0" y="509" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">acr_aql_stream</text>
+<line x1="44" y1="538" x2="44" y2="556" stroke="#8b5cf6" stroke-width="2"/>
+<polygon points="44,560 39,551 49,551" fill="#8b5cf6"/>
+<text x="58" y="553" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606a">The same pure core embeds without a server</text>
+<rect x="20" y="566" width="560" height="130" rx="9" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.6"/>
+<rect x="32" y="578" width="84" height="22" rx="5" fill="#fef3c7"/>
+<text x="74" y="593" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" text-anchor="middle" fill="#b45309">LAYER 4</text>
+<text x="126" y="595" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">Embedded &amp; Mobile</text>
+<text x="32" y="622" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">wasm32 embed_wasm (zero JS glue) · --lib C-ABI objects</text>
+<text x="32" y="640" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">iOS · macOS · Android · Linux x86-64 / AArch64</text>
+<rect x="32.0" y="654" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#f59e0b" stroke-width="0.9"/>
+<text x="118.0" y="669" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">embed_wasm</text>
+<rect x="214.0" y="654" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#f59e0b" stroke-width="0.9"/>
+<text x="300.0" y="669" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">embed_c</text>
+<rect x="396.0" y="654" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#f59e0b" stroke-width="0.9"/>
+<text x="482.0" y="669" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">embed_reactive</text>
+<line x1="44" y1="698" x2="44" y2="716" stroke="#f59e0b" stroke-width="2"/>
+<polygon points="44,720 39,711 49,711" fill="#f59e0b"/>
+<text x="58" y="713" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#57606a">Every layer is checked by proofs and chaos</text>
+<rect x="20" y="726" width="560" height="130" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.6"/>
+<rect x="32" y="738" width="84" height="22" rx="5" fill="#dcfce7"/>
+<text x="74" y="753" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11.5" font-weight="700" text-anchor="middle" fill="#15803d">LAYER 5</text>
+<text x="126" y="755" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">Formal Verification &amp; Chaos</text>
+<text x="32" y="782" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">222 public proofs: 212 sealed Lean 4.36.0 + 10 --verify</text>
+<text x="32" y="800" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">0 sorry · 2,000/2,000 Cycle 7 trials incl. 6-process TCP</text>
+<rect x="32.0" y="814" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#22c55e" stroke-width="0.9"/>
+<text x="118.0" y="829" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">AlienDbSafety</text>
+<rect x="214.0" y="814" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#22c55e" stroke-width="0.9"/>
+<text x="300.0" y="829" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">--verify</text>
+<rect x="396.0" y="814" width="172.0" height="22" rx="5" fill="#ffffff" stroke="#22c55e" stroke-width="0.9"/>
+<text x="482.0" y="829" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" text-anchor="middle" fill="#1f2328">Cycle 7 swarm</text>
+<text x="20" y="876" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e7781">Sources: lib/exp/db/*.aln, bench/verify/db/AlienDbSafety.lean</text>
+</svg>

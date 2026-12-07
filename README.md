@@ -193,17 +193,18 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Database (AlienDB)
 
-**AlienDB (`lib/exp/db/`, 40 modules)** scales from a zero-runtime embedded library (`214 KiB` arm64 `.o` or `230 KB` gzip `wasm32`) to HA Raft multi-shard clusters.
+**AlienDB (`lib/exp/db/`, 47 modules)** scales from a zero-runtime embedded library (`214 KiB` arm64 `.o` or `230 KB` gzip `wasm32`) to multi-process `ALNR` TCP clusters with 2PC, quorum replication and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
-- **Wins 10/12 head-to-head workloads across 7 databases & mobile hardware** ([full benchmarks](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):
-  - **OLTP & columnar:** Beats LMDB (8.3x) and SQLite3 (12.9x) on 500k PKs; 1M-row columnar agg in **1.03 ms** (7.7x DuckDB, 31.1x SQLite3); sweeps RocksDB, LMDB, and SQLite3 4/4 on 1M-row 16 MiB-pool OLTP.
-  - **Vector, full-text & JSONB:** Beats C++ `hnswlib` on uniform/clustered HNSW (1.2x-1.4x QPS), SQLite FTS5 on BM25 (**12.9x-55.0x**, up to 312k QPS), and SQLite 3.54.1 on JSONB path equality (2.22x).
-  - **RPC, Wasm & mobile:** `ALNR` v1 RPC beats PostgreSQL 17.2 on 8/8 SQL & 6/8 PL/pgSQL TPCB configs; `wasm32` AQL beats `sql.js` **80.7x** on 50k PKs; runs natively on Apple M4 Pro (13.2x SQLite3) and Android 15.
-- **Machine-checked safety & crash resilience:** **182 public proofs** (10 extracted + 172 sealed in [`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean), zero `sorry`) covering MVCC/SI, WAL, 2PC, Cahill SSI, PITR, and online shard splits.
-  - Backed by 1,600/1,600 AQL property/chaos tests, 4,700+ fuzz seeds, 100 `ChaosDisk` crash seeds, live 3-process `SIGKILL` Raft failover, and Jepsen split/2PC chaos.
-- **Distributed AlienQL & HTAP:** Range-partitioned ACR shards (`acr_dist_aql`) with pushdown, global vector/BM25 top-k, cross-shard Cahill SSI, online split/merge, PITR hot backup, Tier 2.5 mmap spill, and Zero-ETL AlienDW HTAP (72x-83x).
-- **Engine & scale:** Hash/sort-merge joins, composite B+Tree indexes, windows, materialized views, 1M-vector SQ8/filtered HNSW, 10M-row disk pager tables, 5-target `--lib` cross-compilation, and all 40 modules under `--strict-types -O2`.
+- **Wave 11 head-to-head wins** ([full benchmarks](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):
+  - **RPC:** `ALNR` v1 beats PostgreSQL 17.2 in **8/8** TPCB configs against both 1-RTT PL/pgSQL and 6-RTT SQL (`14,323` vs `8,992` / `8,358` TPS at 16 clients with `fsync`), with `OP_PIPELINE` batching and mTLS.
+  - **Storage:** 10M rows in a 16 MiB pool sweep RocksDB 9.7.3 **5/5**; the 1M pager sweeps RocksDB, LMDB and SQLite3 **4/4**; opt-in `pager_mmap` beats LMDB 0.9.33 on **4/5** at 1M and **3/5** at 10M.
+  - **Edge & streams:** `wasm32` AQL wins every like-for-like row against `sql.js` on Node 24 and Bun (**80.6x** on 50k PKs); live push streams deliver in `348 µs` vs `531 µs` for PostgreSQL 17.2 `LISTEN/NOTIFY` + re-query.
+  - **Earlier waves:** 1M-row columnar agg in **1.03 ms** (7.7x DuckDB), HNSW 1.2x-1.4x C++ `hnswlib`, BM25 **12.9x-55.0x** SQLite FTS5, JSONB path index 2.22x SQLite 3.54.1, native on Apple M4 Pro and Android 15.
+- **Machine-checked safety & crash resilience:** **222 public proofs** (10 extracted + 212 sealed in [`AlienDbSafety.lean`](bench/verify/db/AlienDbSafety.lean), zero `sorry`) covering MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, pipelined group commit, distributed quorum, optimizer plans and branch merges.
+  - Backed by the 2,000/2,000 Cycle 7 chaos swarm (including a live 6-process TCP cluster), 1,600/1,600 Cycle 6 AQL trials, 4,700+ fuzz seeds, 100 `ChaosDisk` crash seeds, and live `kill -9` Raft, 2PC and Jepsen tests.
+- **Distributed AlienQL & streams:** Multi-process `acr_dist_alnr` shards (up to `208,119` ops/s on 8 nodes), in-process `acr_dist_aql` with pushdown and cross-shard Cahill SSI, `acr_aql_stream` push subscriptions, PITR, Tier 2.5 spill, and Zero-ETL AlienDW HTAP.
+- **Engine & scale:** Cost-based `aql_opt` optimizer (515.6x over a bad join order), `7.36 ns` copy-on-write `branch` forks with time travel and 3-way merge, hash/sort-merge joins, composite indexes, 1M-vector SQ8, 5-target `--lib`, and all 47 modules under `--strict-types -O2`.
 
 **Start here:** **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md)**
 
@@ -256,7 +257,7 @@ SELECT SUM(balance) FROM account WHERE balance >= $1;
 </p>
 
 - **Wins 10/12 workloads** against SQLite3, LMDB, RocksDB, Valkey, DuckDB, `hnswlib`, FTS5, PostgreSQL 17.2, and `sql.js` (verified checksums; [full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)).
-- **Two honest losses in the 12-row suite:** SQLite3's path-specific expression index leads JSONB `@>` (`7.57` vs `25.29 ms`), and LMDB's full-file `646 MiB` mmap leads 10M-row load/gets/scans vs AlienDB's fixed 16 MiB buffer pool.
+- **Two honest losses in the 12-row suite:** SQLite3's path-specific expression index leads JSONB `@>` (`7.57` vs `25.29 ms`), and LMDB's whole-file mmap leads the 10M-row load (`2,642` vs `5,756 ms`) against AlienDB's fixed 16 MiB pool.
 
 <details>
 <summary>Full 12-workload AlienQL vs open-source engines table</summary>
@@ -266,17 +267,17 @@ SELECT SUM(balance) FROM account WHERE balance >= $1;
 | W1: 500k PK lookups | **17.48 ms** | 225.45 ms | 145.14 ms | 300.74 ms | LevelDB 258.52, Valkey 283.45 ms |
 | W2: 50k secondary lookups | **5.55 ms** | 43.18 ms | 31.86 ms | 70.88 ms | LevelDB 55.59 ms |
 | W3: 1M-row filtered aggregation | **1.03 ms** | 32.07 ms | 5.53 ms | 54.78 ms | DuckDB 7.96 ms |
-| Pager 1M rows / 16 MiB: 1M gets | **411.9 ms** | 1,513.4 ms | 807.3 ms | 3,018.2 ms | -- |
-| Pager 1M: 200k random updates | **118.5 ms** | 1,073.2 ms | 589.5 ms | 176.5 ms | -- |
-| Pager 10M rows / 16 MiB: load | 6,220 ms | -- | **2,657 ms** (`646 MiB` mmap) | 10,738 ms | -- |
+| Pager 1M rows / 16 MiB: 1M gets | **439.4 ms** | 1,509.2 ms | 699.2 ms | 3,345.4 ms | -- |
+| Pager 1M: 200k random updates | **133.9 ms** | 1,074.6 ms | 557.0 ms | 174.4 ms | -- |
+| Pager 10M rows / 16 MiB: load | 5,756 ms | -- | **2,642 ms** (whole-file mmap) | 10,213 ms | -- |
 | HNSW 10k x 128-d top-10 | **23,528 QPS** | -- | -- | -- | `hnswlib` 16,866 QPS |
 | BM25 1-term top-10 (20k docs) | **312,379 QPS** | 5,682 QPS (FTS5) | -- | -- | -- |
 | JSONB GIN `@>` (1,000 q) | 25.29 ms | **7.57 ms** (expr idx) / 4,105 ms | -- | -- | -- |
 | JSONB path-expression equality (10k docs) | **317 ns** | 705 ns (3.54.1) | -- | -- | -- |
-| `ALNR` RPC TPCB, 16 clients, `fdatasync` | **12,995 TPS** | -- | -- | -- | PostgreSQL 17.2: 9,040 (PL/pgSQL) / 8,702 (SQL) |
-| `wasm32` 50k PK lookups (Node 24) | **5.88 ms** | -- | -- | -- | `sql.js`: 473.95 ms |
+| `ALNR` RPC TPCB, 16 clients, `fdatasync` | **14,323 TPS** | -- | -- | -- | PostgreSQL 17.2: 8,992 (PL/pgSQL) / 8,358 (SQL) |
+| `wasm32` 50k PK lookups (Node 24) | **6.37 ms** | -- | -- | -- | `sql.js`: 513.62 ms |
 
-*AlienQL wins 10/12 rows (identical datasets, 3- or 5-run medians); PostgreSQL 17.2 PL/pgSQL also leads `ALNR` at 8 clients, `sql.js` builds a mutable 10k-row table faster, and LevelDB's buffered WAL commit leads AlienDB's (see the User Guide).*
+*AlienQL wins 10/12 rows (identical datasets, 3- or 5-run medians). Other honest gaps: a single-row 1M pager load trails RocksDB (`839.3` vs `810.2 ms`), LevelDB's `SIGKILL`-safe WAL commit leads (`2.580` vs `3.712 ms`), and one-call-per-row `wasm32` inserts trail `sql.js` (see the User Guide).*
 
 </details>
 
