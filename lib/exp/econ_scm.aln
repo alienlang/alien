@@ -82,32 +82,45 @@
              (next (and (f64= wi 0.0) (f64< d0 low))))
         (certificate g w lam (fx+ i 1) (if next i enter) (if next d0 low) (if (f64> v err) v err)))))
 
-  ;; Test the full-simplex optimum, or add the donor of most negative reduced gradient.
-  (def- improve ((x m/Matrix) (xt m/Matrix) (y f64-vec) (w f64-vec) (active (list i64)) (tol f64)
-                 (i i64) (steps i64)) -> (r/Result EconSynthetic str)
+  ;; Dot products of every row with v, as exp.linalg_core/mat-vec-mul forms them (one SIMD dot per row).
+  (def- row-dots ((rows (vec f64-vec)) (v f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i (len rows)) out (row-dots rows v (fx+ i 1) (f64-vec-set out i (f64-vec-dot (at rows i) v)))))
+
+  ;; exp.linalg_core/mat-vec-mul of a validated nonempty matrix given as its rows (split once per fit rather than per
+  ;; product): the same dots, the same vector and overflow checks and errors.
+  (def- rows-mul ((rows (vec f64-vec)) (v f64-vec)) -> (r/Result f64-vec str)
+    (if (not (m/f64-vec-all-finite-p v)) (r/Err "linalg: vector contains non-finite values")
+      (let ((out (row-dots rows v 0 (f64-vec-make (len rows) 0.0))))
+        (if (m/f64-vec-all-finite-p out) (r/Ok out) (r/Err "linalg: overflow in mat-vec-mul")))))
+
+  ;; Test the full-simplex optimum, or add the donor of most negative reduced gradient. xr and xtr hold the rows of
+  ;; the normalized design and of its transpose.
+  (def- improve ((x m/Matrix) (xr (vec f64-vec)) (xtr (vec f64-vec)) (y f64-vec) (w f64-vec) (active (list i64))
+                 (tol f64) (i i64) (steps i64)) -> (r/Result EconSynthetic str)
     (mac/let-result (r/Ok r/Err)
-      ((pred (m/mat-vec-mul x w)))
+      ((pred (rows-mul xr w)))
       (let* ((u (f64-vec-axpy -1.0 y pred)) (rss (f64-vec-dot u u)))
-        (mac/let-result (r/Ok r/Err) ((g (m/mat-vec-mul xt u)))
+        (mac/let-result (r/Ok r/Err) ((g (rows-mul xtr u)))
           (let* ((j (largest w 1 0)) (lam (f64-vec-ref g j))
                  (cert (certificate g w lam 0 -1 0.0 (m/f64-abs (f64- 1.0 (f64-vec-sum w))))))
             (cond
               ((not (m/f64-finite-p rss)) (r/Err "econ SCM: nonfinite residual norm"))
               ((not (f64> (cdr cert) tol)) (r/Ok (make-econsynthetic w rss (cdr cert) i)))
               ((fx< (car cert) 0) (r/Err "econ SCM: no entering donor within tolerance"))
-              (t (active-loop x xt y w (cons (car cert) (omit active (car cert))) tol i steps))))))))
+              (t (active-loop x xr xtr y w (cons (car cert) (omit active (car cert))) tol i steps))))))))
 
   ;; Alternate face minimizations and feasible boundary moves under a deterministic step limit.
-  (def- active-loop ((x m/Matrix) (xt m/Matrix) (y f64-vec) (w f64-vec) (active (list i64)) (tol f64)
-                     (i i64) (steps i64)) -> (r/Result EconSynthetic str)
+  (def- active-loop ((x m/Matrix) (xr (vec f64-vec)) (xtr (vec f64-vec)) (y f64-vec) (w f64-vec) (active (list i64))
+                     (tol f64) (i i64) (steps i64)) -> (r/Result EconSynthetic str)
     (if (fx= i steps) (r/Err "econ SCM: active set did not converge")
       (mac/let-result (r/Ok r/Err) ((v (face-solve x y active)))
         (let* ((hit (boundary w v 0 -1 1.0)) (drop (car hit)))
-          (if (fx< drop 0) (improve x xt y v active tol (fx+ i 1) steps)
-            (active-loop x xt y (segment w v (cdr hit) drop 0 (f64-vec-make (len w) 0.0))
+          (if (fx< drop 0) (improve x xr xtr y v active tol (fx+ i 1) steps)
+            (active-loop x xr xtr y (segment w v (cdr hit) drop 0 (f64-vec-make (len w) 0.0))
               (omit active drop) tol (fx+ i 1) steps))))))
 
-  ;; Normalize before solving so the donor weights and KKT tolerance are independent of input units.
+  ;; Normalize before solving so the donor weights and KKT tolerance are independent of input units. The transpose
+  ;; validates the normalized design (finite, within limits), so its rows and the transpose's serve every product.
   (def- normalized-fit ((x f64-vec) (y f64-vec) (k i64) (tol f64) (steps i64)) -> (r/Result EconSynthetic str)
     (let* ((n (len y)) (xp (m/vec-max-abs x 0 (len x) 0.0)) (yp (m/vec-max-abs y 0 n 0.0))
            (s (m/pow2-unit-factors (if (f64> xp yp) xp yp)))
@@ -115,7 +128,7 @@
            (b (m/scale-f64-vec-2step y (at s 0) (at s 1))))
       (mac/let-result (r/Ok r/Err)
         ((xt (m/mat-transpose a))
-         (f (active-loop a xt b (put (f64-vec-make k 0.0) 0 1.0) (list 0) tol 0 steps)))
+         (f (active-loop a (m/mat-to-rows a) (m/mat-to-rows xt) b (put (f64-vec-make k 0.0) 0 1.0) (list 0) tol 0 steps)))
         (let* ((half (m/scale-f64-2step (econsynthetic-rss f) (at s 2) (at s 3)))
                (rss (m/scale-f64-2step half (at s 2) (at s 3))))
           (if (m/f64-finite-p rss)
