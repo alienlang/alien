@@ -130,45 +130,50 @@
 
   ;; Scale sigma by m^2 and sqrt(det) by m. The rationalized branch divides out m analytically.
   ;; Keeping sqrt(det) at this intermediate scale preserves it when both det/m^4 and 1/m^2 underflow.
-  (def- vay-gamma-scaled ((x f64) (y f64) (z f64) (a f64) (b f64) (c f64)) -> f64
+  ;; (px py pz) is the half kick without its v cross B term (vay-field): the same dot with tau, no cancellation.
+  (def- vay-gamma-scaled ((x f64) (y f64) (z f64) (px f64) (py f64) (pz f64) (a f64) (b f64) (c f64)) -> f64
     (let* ((um (max-abs3 x y z)) (tm (max-abs3 a b c)) (m (if (f64> um tm) um tm))
            (u (f64/ x m)) (v (f64/ y m)) (w (f64/ z m)) (inv (f64/ 1.0 m))
            (aa (f64/ a m)) (bb (f64/ b m)) (cc (f64/ c m)) (b2 (dot aa bb cc aa bb cc))
            (sigma (f64* 0.5 (f64- (f64+ (f64* inv inv) (dot u v w u v w)) b2)))
-           (d (hypot2 (f64sqrt b2) (dot x y z aa bb cc))) (root (hypot2 sigma (f64/ d m))))
+           (d (hypot2 (f64sqrt b2) (dot px py pz aa bb cc))) (root (hypot2 sigma (f64/ d m))))
       (if (f64< sigma 0.0) (f64/ d (f64sqrt (f64- root sigma)))
         (f64* m (f64sqrt (f64+ root sigma))))))
 
   ;; Use the ordinary quadratic away from quartic overflow; both branches solve the same positive root.
-  (def- vay-gamma ((x f64) (y f64) (z f64) (a f64) (b f64) (c f64)) -> f64
+  (def- vay-gamma ((x f64) (y f64) (z f64) (px f64) (py f64) (pz f64) (a f64) (b f64) (c f64)) -> f64
     (let ((u2 (dot x y z x y z)) (b2 (dot a b c a b c)))
       (if (and (f64< u2 1.0e140) (f64< b2 1.0e140))
         (let* ((sigma (f64* 0.5 (f64- (f64+ 1.0 u2) b2)))
-               (d (dot x y z a b c)) (det (f64+ b2 (f64* d d)))
+               (d (dot px py pz a b c)) (det (f64+ b2 (f64* d d)))
                (root (f64sqrt (f64+ (f64* sigma sigma) det))))
           (f64sqrt (if (f64< sigma 0.0) (f64/ det (f64- root sigma)) (f64+ root sigma))))
-        (let ((g (vay-gamma-scaled x y z a b c))) (if (fin g) g (f64/ 0.0 0.0))))))
+        (let ((g (vay-gamma-scaled x y z px py pz a b c))) (if (fin g) g (f64/ 0.0 0.0))))))
 
   ;; Evaluate the inverse rotation with tau/gamma scaled before constructing its squared denominator.
-  (def- vay-rotate-scaled ((x f64) (y f64) (z f64) (a f64) (b f64) (c f64)) -> (values f64 f64 f64)
+  (def- vay-rotate-scaled ((x f64) (y f64) (z f64) (px f64) (py f64) (pz f64) (a f64) (b f64) (c f64))
+    -> (values f64 f64 f64)
     (let* ((m (max-abs3 a b c)) (inv (f64/ 1.0 m)) (u (f64/ a m)) (v (f64/ b m)) (w (f64/ c m))
-           (d (dot x y z u v w)) (s (f64/ 1.0 (f64+ (f64* inv inv) (dot u v w u v w)))))
+           (d (dot px py pz u v w)) (s (f64/ 1.0 (f64+ (f64* inv inv) (dot u v w u v w)))))
       (values (f64* s (f64+ (f64* inv (f64+ (f64* x inv) (cross y z v w))) (f64* u d)))
         (f64* s (f64+ (f64* inv (f64+ (f64* y inv) (cross z x w u))) (f64* v d)))
         (f64* s (f64+ (f64* inv (f64+ (f64* z inv) (cross x y u v))) (f64* w d))))))
 
   ;; Invert I - cross(_, tau/gamma) after solving the scalar quadratic.
-  (def- vay-rotate ((x f64) (y f64) (z f64) (bx f64) (by f64) (bz f64)) -> (values f64 f64 f64)
-    (let* ((g (vay-gamma x y z bx by bz)) (a (f64/ bx g)) (b (f64/ by g)) (c (f64/ bz g))
+  ;; Both projections onto tau use (px py pz): dotting x y z cancels its huge v cross B kick at strong fields.
+  (def- vay-rotate ((x f64) (y f64) (z f64) (px f64) (py f64) (pz f64) (bx f64) (by f64) (bz f64))
+    -> (values f64 f64 f64)
+    (let* ((g (vay-gamma x y z px py pz bx by bz)) (a (f64/ bx g)) (b (f64/ by g)) (c (f64/ bz g))
            (t2 (dot a b c a b c)))
       (if (f64< t2 1.0e100)
-        (let ((d (dot x y z a b c)) (s (f64/ 1.0 (f64+ 1.0 t2))))
+        (let ((d (dot px py pz a b c)) (s (f64/ 1.0 (f64+ 1.0 t2))))
           (values (f64* s (f64+ (f64+ x (cross y z b c)) (f64* a d)))
             (f64* s (f64+ (f64+ y (cross z x c a)) (f64* b d)))
             (f64* s (f64+ (f64+ z (cross x y a b)) (f64* c d)))))
-        (vay-rotate-scaled x y z a b c))))
+        (vay-rotate-scaled x y z px py pz a b c))))
 
   ;; Vay's centered laboratory-frame velocity average preserves force-free crossed-field drift.
+  ;; (v cross B).B = 0, so u'.tau equals (u + h E/c).tau; that unkicked vector feeds the projections.
   (def- vay-field ((x f64) (y f64) (z f64) (e f64-vec) (h f64) (light f64)) -> (values f64 f64 f64)
     (let* ((bx (lane e 3)) (by (lane e 4)) (bz (lane e 5))
            (ex (f64/ (lane e 0) light)) (ey (f64/ (lane e 1) light)) (ez (f64/ (lane e 2) light)))
@@ -179,8 +184,9 @@
                (k (f64* 0.5 h)) (a (f64* k bx)) (b (f64* k by)) (c (f64* k bz)))
           (cond ((and (f64= ex (f64- 0.0 ax)) (f64= ey (f64- 0.0 ay)) (f64= ez (f64- 0.0 az))) (values x y z))
             ((and (f64= ex 0.0) (f64= ey 0.0) (f64= ez 0.0)) (rotate x y z (f64/ a g) (f64/ b g) (f64/ c g)))
-            (t (vay-rotate (f64+ x (f64* k (f64+ ex (f64+ ex ax))))
-                 (f64+ y (f64* k (f64+ ey (f64+ ey ay)))) (f64+ z (f64* k (f64+ ez (f64+ ez az)))) a b c)))))))
+            (t (let ((px (f64+ x (f64* k (f64+ ex ex)))) (py (f64+ y (f64* k (f64+ ey ey))))
+                     (pz (f64+ z (f64* k (f64+ ez ez)))))
+                 (vay-rotate (f64+ px (f64* k ax)) (f64+ py (f64* k ay)) (f64+ pz (f64* k az)) px py pz a b c))))))))
 
   ;; Skip all force arithmetic for a neutral particle or zero timestep, including E/c and v cross B.
   (def- vay ((x f64) (y f64) (z f64) (e f64-vec) (h f64) (light f64)) -> (values f64 f64 f64)
