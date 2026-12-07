@@ -1244,9 +1244,9 @@ function acr_h2_conn__removePid(xs, p, acc) {
 }
 
 /**
- * A worker finished stream sid cleanly (its response is already queued on the writer): release the
- * handler slot and pool the worker, or stop it past the pool bound, when the stream was reset, or when
- * the job carried a large body (reuse nil).
+ * A worker finished stream sid cleanly (response queueing follows on the writer): release the handler
+ * bit (bit 1 remains held until writer completion) and pool the worker, or stop it past the pool bound,
+ * when the stream was reset, or when the job carried a large body (reuse nil).
  */
 /** @param {AcrH2Conn__H2SrvState} ss @param {bigint} sid @param {Pid<AcrH2Conn__H2WorkerMsg>} w @param {boolean} reuse @caps !actors @returns {AcrH2Conn__H2SrvState} */
 function acr_h2_conn__srvWorkerDone(ss, sid, w, reuse) {

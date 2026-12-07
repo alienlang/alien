@@ -724,9 +724,9 @@
       ((equal (car xs) p) (remove-pid (cdr xs) p acc))
       (t (remove-pid (cdr xs) p (cons (car xs) acc)))))
 
-  ;; A worker finished stream sid cleanly (its response is already queued on the writer): release the
-  ;; handler slot and pool the worker, or stop it past the pool bound, when the stream was reset, or when
-  ;; the job carried a large body (reuse nil).
+  ;; A worker finished stream sid cleanly (response queueing follows on the writer): release the handler
+  ;; bit (bit 1 remains held until writer completion) and pool the worker, or stop it past the pool bound,
+  ;; when the stream was reset, or when the job carried a large body (reuse nil).
   (def srv-worker-done ((ss H2SrvState) (sid i64) (w (pid H2WorkerMsg)) (reuse bool)) -> H2SrvState !actors
     (let* ((workers (h2srvstate-workers ss))
            (st (get-or workers w 0)))
