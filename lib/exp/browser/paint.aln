@@ -16,7 +16,8 @@
           glyph-cache-new glyph-cache-lookup glyph-cache-insert
           TileGrid make-tilegrid tilegrid-p tilegrid-nx tilegrid-ny tilegrid-buckets
           compositor-build-tile-grid compositor-paint-dirty-tiles-indexed!
-          build-display-list build-display-list-with-bitmaps compositor-validate-display-list compositor-hit-test
+          build-display-list build-display-list-with-bitmaps build-display-list-visible
+          compositor-validate-display-list compositor-hit-test
           compositor-register-bitmap compositor-tile-hashes compositor-count-dirty-tiles
           compositor-paint-into-buf! compositor-paint-into-buf-ref! compositor-paint-into-buf-atlas! compositor-paint-overlay-buf!
           compositor-paint-rgba compositor-paint-rgba-with-bitmaps
@@ -175,7 +176,7 @@
            (bc (ast/computedstyle-border-rgba st))
            (bw (ast/computedstyle-border-w-q4 st))
            (rad (ast/computedstyle-radius-q4 st))
-           (clip? (not (= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
+           (clip? (or (fx= k (ast/NK-SCROLL)) (not (= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))))
            (a1
              (cond
                ((= (fxand bg 255) 0) acc)
@@ -211,6 +212,91 @@
   ;; Build a flat DisplayCmd list emitting DDrawBitmap for every NK-IMG/NK-SVG node present in owned-bm.
   (def build-display-list-with-bitmaps ((root lay/LayoutBox) (owned-bm (map i64 bool))) -> (list DisplayCmd)
     (reverse (emit-box-cmds root owned-bm nil)))
+
+  ;; Compute exact vertical ink bounds `(cons min-y max-y)` of a LayoutBox subtree including stroke overhang,
+  ;; wrapped text lines, AND all unclipped descendants (stops at overflow-clipped / NK-SCROLL containers!).
+  (def- box-own-ink-y ((bx lay/LayoutBox)) -> (pair i64 i64)
+    (let* ((r (lay/layoutbox-rect bx))
+           (st (lay/layoutbox-style bx))
+           (bw (ast/computedstyle-border-w-q4 st))
+           (y0 (q4c (fx- (lay/rectq4-y r) bw)))
+           (y1-box (q4-end (lay/rectq4-y r) (fx+ (lay/rectq4-h r) bw)))
+           (lines (lay/layoutbox-lines bx)))
+      (if (null lines)
+        (cons y0 y1-box)
+        (let* ((fs (if (fx> (ast/computedstyle-font-size-q4 st) 0) (ast/computedstyle-font-size-q4 st) 256))
+               (lh (fx+ fs (fx/ fs 3)))
+               (y1-txt (q4-end (lay/rectq4-y r) (fx+ (ast/computedstyle-pad-t-q4 st) (fx+ fs (fx* (len lines) lh))))))
+          (cons y0 (if (fx> y1-txt y1-box) y1-txt y1-box))))))
+
+  (def- subtree-ink-y ((bx lay/LayoutBox)) -> (pair i64 i64)
+    (let* ((own (box-own-ink-y bx))
+           (st (lay/layoutbox-style bx))
+           (k (lay/layoutbox-kind bx))
+           (clip? (or (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))))
+      (if clip?
+        own
+        (children-ink-y (lay/layoutbox-children bx) (car own) (cdr own)))))
+
+  (def- children-ink-y ((cs (list lay/LayoutBox)) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (null cs)
+      (cons lo hi)
+      (let* ((ci (subtree-ink-y (car cs)))
+             (lo1 (if (fx< (car ci) lo) (car ci) lo))
+             (hi1 (if (fx> (cdr ci) hi) (cdr ci) hi)))
+        (children-ink-y (cdr cs) lo1 hi1))))
+
+  ;; Emit one box + its visible children recursively (100% pixel & hit-test identical to emit-box-cmds inside [vy0, vy1)).
+  (def- emit-box-cmds-visible ((bx lay/LayoutBox) (owned-bm (map i64 bool))
+                               (vy0 i64) (vy1 i64) (acc (list DisplayCmd))) -> (list DisplayCmd)
+    (let* ((rect (lay/layoutbox-rect bx))
+           (st (lay/layoutbox-style bx))
+           (k (lay/layoutbox-kind bx))
+           (nid (lay/layoutbox-node-id bx))
+           (bg (ast/computedstyle-bg-rgba st))
+           (fg (ast/computedstyle-fg-rgba st))
+           (bc (ast/computedstyle-border-rgba st))
+           (bw (ast/computedstyle-border-w-q4 st))
+           (rad (ast/computedstyle-radius-q4 st))
+           (clip? (or (fx= k (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))))
+           (a1 (cond ((fx= (fxand bg 255) 0) acc)
+                     ((fx> rad 0) (cons (DFillRoundedRect rect rad bg) acc))
+                     (t (cons (DFillRect rect bg) acc))))
+           (a1b (if (and (or (fx= k (ast/NK-IMG)) (fx= k (ast/NK-SVG))) (has owned-bm nid))
+                  (cons (DDrawBitmap rect nid) a1) a1))
+           (a2 (if (and (fx> bw 0) (fx> (fxand bc 255) 0)) (cons (DStrokeRect rect bw bc) a1b) a1b))
+           (a3 (if clip? (cons (DPushClip rect) a2) a2))
+           (fs (if (fx> (ast/computedstyle-font-size-q4 st) 0) (ast/computedstyle-font-size-q4 st) 256))
+           (lh (fx+ fs (fx/ fs 3)))
+           (tx (fx+ (lay/rectq4-x rect) (ast/computedstyle-pad-l-q4 st)))
+           (ty (fx+ (fx+ (lay/rectq4-y rect) (ast/computedstyle-pad-t-q4 st)) fs))
+           (a4 (emit-text-lines (lay/layoutbox-lines bx) tx ty lh fs fg a3))
+           (a5 (cond
+                 ((and (ast/node-kind-is-interactive? k)
+                       (not (fx= (lay/layoutbox-action-id bx) (ast/SENTINEL-ACTION-NONE))))
+                  (cons (DHitRegion rect nid (HIT-ACTION) (lay/layoutbox-action-id bx)) a4))
+                 ((and (fx= k (ast/NK-LINK)) (fx> (len (lay/layoutbox-link-url bx)) 0))
+                  (cons (DHitRegion rect nid (HIT-LINK) nid) a4))
+                 (t a4)))
+           (a6 (emit-children-visible (lay/layoutbox-children bx) owned-bm vy0 vy1 a5)))
+      (if clip? (cons (DPopClip) a6) a6)))
+
+  ;; Emit children skipping subtrees ONLY when their exact unclipped ink bounds `[ink-y0, ink-y1)` miss `[vy0, vy1)`.
+  (def- emit-children-visible ((cs (list lay/LayoutBox)) (owned-bm (map i64 bool))
+                               (vy0 i64) (vy1 i64) (acc (list DisplayCmd))) -> (list DisplayCmd)
+    (if (null cs)
+      acc
+      (let* ((cb (car cs))
+             (ink (subtree-ink-y cb))
+             (offscreen (or (fx>= (car ink) vy1) (fx<= (cdr ink) vy0))))
+        (emit-children-visible (cdr cs) owned-bm vy0 vy1
+          (if offscreen acc (emit-box-cmds-visible cb owned-bm vy0 vy1 acc))))))
+
+  ;; Viewport-culled DisplayList builder: sound against unclipped overflowing text & descendants!
+  (def build-display-list-visible ((root lay/LayoutBox) (owned-bm (map i64 bool)) (vp lay/RectQ4)) -> (list DisplayCmd)
+    (let ((vy0 (lay/rectq4-y vp))
+          (vy1 (q4-end (lay/rectq4-y vp) (lay/rectq4-h vp))))
+      (reverse (emit-box-cmds-visible root owned-bm vy0 vy1 nil))))
 
   ;; Validate submitted DisplayList inside compositor: unpoppable root viewport clip via verify_sec/sec-clip-depth-step,
   ;; balanced PushClip/PopClip, owned bitmap check, max_display_cmds cap, and clipped HitIndex construction.
