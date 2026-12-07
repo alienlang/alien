@@ -1,0 +1,268 @@
+;;; tests/browser/test_browser_regress.aln -- Regression guards for AlienBrowser V2 cascade, compositor, session, JS
+;;; number and decode-budget bugs: CSS selector lists with nested commas, quoted `;`/`}` in declarations, lexicographic
+;;; specificity, a linear cascade, O(visible rows) rounded rects, link-click history, NaN/Infinity/huge JS numbers,
+;;; `finally` after a throwing `catch`, and the max_image_bytes / max_font_bytes input caps.
+;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin /tmp/treg && /tmp/treg --call main
+
+(import result :as res)
+(import exp.raster :as r)
+(import exp.browser.limits :as lim)
+(import exp.browser.sec_validate :as sv)
+(import exp.browser.aml_ast :as ast)
+(import exp.browser.layout :as lay)
+(import exp.browser.paint :as pt)
+(import exp.browser.session :as sess)
+(import exp.browser.css_parse :as css)
+(import exp.browser.js_vm :as js)
+(import exp.browser.legacy_html :as lh)
+(import exp.browser.decode :as dec)
+
+;; Counts a passing check, or prints the case name and poisons the count.
+(def check ((ok bool) (name str) (passed i64)) -> i64 !io
+  (if ok
+    (+ passed 1)
+    (progn
+      (print (cat "[FAIL] " name "\n"))
+      -1000000)))
+
+;; Repeats s k times.
+(def rep-str ((s str) (k i64) (sb !strbuf)) -> str
+  (if (<= k 0) (strbuf-to-str sb) (rep-str s (- k 1) (strbuf-push-str! sb s))))
+
+;; fg colour of the last element style the legacy engine resolves for html (0 when parsing or lowering fails).
+(def last-fg ((html str)) -> i64
+  (let ((lims (lim/browser-default-limits)))
+    (match (lh/legacy-parse-html html lims)
+      ((res/Err _) 0)
+      ((res/Ok ld)
+       (match (lh/legacy-lower-to-aml-doc ld 1280 nil lims)
+         ((res/Err _) 0)
+         ((res/Ok doc)
+          (let ((sts (ast/amldoc-styles doc)))
+            (if (< (len sts) 2) 0 (ast/computedstyle-fg-rgba (at sts (- (len sts) 1)))))))))))
+
+;; HTML page with the given stylesheet and body.
+(def page ((css-src str) (body str)) -> str
+  (cat "<html><head><style>" css-src "</style></head><body>" body "</body></html>"))
+
+;; Red as packed RGBA.
+(def red () -> i64 4278190335)
+
+;; Green as packed RGBA.
+(def green () -> i64 8388863)
+
+;; Group 1: CSS Syntax 3 component values and Selectors 4 cascade.
+(def test-css ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         ;; `:is(h1, h2)` used to be split at its inner comma into two uncompilable selectors.
+         (p (check (= (last-fg (page ":is(h1, h2) { color: #ff0000; }" "<h1>x</h1>")) (red))
+                   "css-is-selector-list-not-split" p0))
+         (p (check (= (last-fg (page ":where(p, h1):not(.a, .b) { color: #ff0000; }" "<h1>x</h1>")) (red))
+                   "css-where-not-selector-lists" p))
+         (p (check (= (last-fg (page "h1[title=\"a,b\"] { color: #ff0000; }" "<h1 title=\"a,b\">x</h1>")) (red))
+                   "css-attr-value-comma-not-split" p))
+         ;; A quoted `}` used to close the ruleset early and swallow the next rule.
+         (p (check (= (last-fg (page "p::after { content: \"}\"; } h1 { color: #ff0000; }" "<h1>x</h1>")) (red))
+                   "css-quoted-brace-stays-in-block" p))
+         ;; `/*` inside a string is text, not a comment opener.
+         (p (check (= (last-fg (page "p::after { content: \"/*\"; } h1 { color: #ff0000; }" "<h1>x</h1>")) (red))
+                   "css-quoted-comment-opener-is-text" p))
+         ;; A `;` inside url(...) or a string must not split the declaration (the URL was dropped from mediation).
+         (sh (css/css-parse-stylesheet
+               "h1 { background: url(data:image/png;base64,AAAA); color: green; } p { background: url(\"https://t.example/a;b.png\"); }"
+               1280 nil lims))
+         (p (check (match sh
+                     ((res/Err _) nil)
+                     ((res/Ok s)
+                      (let ((us (css/csssheet-urls-found s)))
+                        (and (= (len us) 2) (equal (car us) "data:image/png;base64,AAAA")
+                             (equal (car (cdr us)) "https://t.example/a;b.png")))))
+                   "css-semicolon-inside-url-kept" p))
+         (p (check (= (last-fg (page "h1 { background: url(data:image/png;base64,AAAA); color: green; }" "<h1>x</h1>")) (green))
+                   "css-decl-after-data-url-applies" p))
+         ;; A quote inside an unquoted url(...) is part of that (bad-url) token, not a string opener: it must neither
+         ;; swallow the next declaration nor hide the next URL from mediation.
+         (p (check (= (last-fg (page "h1 { background: url(x\"y); color: green; }" "<h1>x</h1>")) (green))
+                   "css-quote-in-unquoted-url-no-swallow" p))
+         (p (check (match (css/css-parse-stylesheet "p { background: url(x\"), url(https://t.example/b.png); }" 1280 nil lims)
+                     ((res/Err _) nil)
+                     ((res/Ok s) (let ((us (css/csssheet-urls-found s)))
+                                   (and (= (len us) 2) (not (null (member "https://t.example/b.png" us))) (not (null (member "x\"" us)))))))
+                   "css-quote-in-unquoted-url-keeps-next-url" p))
+         ;; Specificity is lexicographic: (0, 101, 1) must lose to (1, 0, 0).
+         (many (cat "p" (rep-str ".a" 101 (strbuf-new 256))))
+         (p (check (< (css/css-specificity-of many) (css/css-specificity-of "#x"))
+                   "css-specificity-classes-never-outrank-id" p))
+         (p (check (= (last-fg (page (cat "#x { color: green; } " many " { color: #ff0000; }") "<p id=\"x\" class=\"a\">x</p>"))
+                      (green))
+                   "css-cascade-id-beats-101-classes" p))
+         (p (check (< (css/css-specificity-of "h1") (css/css-specificity-of ".a"))
+                   "css-specificity-tag-below-class" p))
+         ;; Cascade is linear in matched rules and declarations: 2,048 universal 5-declaration rules over 128 elements
+         ;; took about 30 s with insertion-sorted rules and appended declarations (about 0.2 s now).
+         (big-css (rep-str "*{color:#ff0000;margin:1px;padding:2px;width:3px;height:4px}" 2048 (strbuf-new 131072)))
+         (t0 (sys-time-ns))
+         (fg (last-fg (page big-css (rep-str "<b>x</b>" 128 (strbuf-new 1024)))))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         (p (check (and (= fg (red)) (< ms 8000)) (cat "css-cascade-linear-2048-rules (" (str ms) " ms)") p)))
+    p))
+
+;; Paints one frame of cmds into a w x h canvas.
+(def paint ((cmds (list pt/DisplayCmd)) (w i64) (h i64)) -> (res/Result r/Canvas str)
+  (pt/compositor-paint-rgba (pt/make-validatedframe "tab-0" 1 1 (lay/make-rectq4 0 0 (* w 16) (* h 16)) cmds nil)
+                            w h 0 nil (lim/browser-default-limits)))
+
+;; Byte k of canvas pixel (x, y).
+(def px ((cv r/Canvas) (x i64) (y i64) (k i64)) -> i64
+  (at (r/canvas-pixels cv) (+ (* (+ (* y (r/canvas-width cv)) x) 4) k)))
+
+;; Group 2: compositor rounded rects cost O(visible rows), whatever the submitted geometry.
+(def test-paint ((p0 i64)) -> i64 !io
+  (let* ((q4max 536870911)
+         (huge (pt/DFillRoundedRect (lay/make-rectq4 0 0 q4max q4max) q4max (red)))
+         (cmds (rep-cmd huge 1024 nil))
+         (t0 (sys-time-ns))
+         (rr (paint cmds 32 32))
+         (ms (/ (- (sys-time-ns) t0) 1000000))
+         ;; Each envelope-sized command used to walk all 16.7M rows of its corner arcs (about 2 s apiece in V2 and 50 ms
+         ;; with V3's per-row skip: minutes per frame either way).
+         (p (check (and (match rr ((res/Ok _) t) ((res/Err _) nil)) (< ms 5000))
+                   (cat "paint-rrect-envelope-radius-visible-rows (" (str ms) " ms)") p0))
+         ;; Geometry outside the Q4 envelope (a tab can submit any i64) is clamped instead of looping or wrapping.
+         (wild (pt/DFillRoundedRect (lay/make-rectq4 -1152921504606846976 -1152921504606846976 1152921504606846975
+                                                     1152921504606846975)
+                                    1152921504606846975 (red)))
+         (t1 (sys-time-ns))
+         (rw (paint (list wild) 32 32))
+         (ms1 (/ (- (sys-time-ns) t1) 1000000))
+         (p (check (and (match rw ((res/Ok _) t) ((res/Err _) nil)) (< ms1 2000))
+                   (cat "paint-rrect-out-of-envelope-clamped (" (str ms1) " ms)") p))
+         ;; Shape is unchanged: a 64x64 px rect with a 16 px radius leaves its corner pixel empty and fills its centre
+         ;; and its edge midpoints, here partly offscreen above the viewport.
+         (rs (paint (list (pt/DFillRoundedRect (lay/make-rectq4 0 -160 1024 1024) 256 (red))) 64 64))
+         (p (check (match rs
+                     ((res/Err _) nil)
+                     ((res/Ok cv) (and (= (px cv 0 53 3) 0) (= (px cv 63 53 3) 0) (= (px cv 32 30 3) 255)
+                                       (= (px cv 0 30 3) 255) (= (px cv 32 0 3) 255) (= (px cv 32 53 3) 255)
+                                       (= (px cv 3 3 3) 255) (= (px cv 1 53 3) 0) (= (px cv 0 0 3) 0)
+                                       (= (px cv 32 30 0) 255) (= (px cv 32 30 1) 0))))
+                   "paint-rrect-shape-preserved" p)))
+    p))
+
+;; k copies of c.
+(def rep-cmd ((c pt/DisplayCmd) (k i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
+  (if (<= k 0) acc (rep-cmd c (- k 1) (cons c acc))))
+
+;; First HIT-LINK entry of hs, or nil.
+(def first-link ((hs (list pt/HitEntry))) -> (? pt/HitEntry)
+  (cond
+    ((null hs) nil)
+    ((= (pt/hitentry-kind (car hs)) (pt/HIT-LINK)) (car hs))
+    (t (first-link (cdr hs)))))
+
+;; Group 3: a clicked link is a fresh navigation, so Back returns to the page it was clicked on.
+(def test-session ((p0 i64)) -> i64 !io
+  (let* ((apol (sv/audit-default-policy))
+         (doc-a "(aml 1 (head (title \"A\") (caps none)) (view (page (h1 \"A\") (link :to \"https://app.example/b\" \"Go to B\"))))")
+         (doc-b "(aml 1 (head (title \"B\") (caps none)) (view (page (h1 \"B\"))))")
+         (s0 (sess/session-new 640 400 236000767 apol)))
+    (match (sess/session-load-aml s0 "https://app.example/a" doc-a)
+      ((res/Err e) (check nil (cat "session-load-a: " e) p0))
+      ((res/Ok sa)
+       (let* ((fr (sess/browsersession-frame sa))
+              (hit (if (null fr) nil (first-link (pt/validatedframe-hits fr)))))
+         (if (null hit)
+           (check nil "session-link-hit-region" p0)
+           (let* ((rc (pt/hitentry-rect hit))
+                  (cx (/ (+ (lay/rectq4-x rc) (/ (lay/rectq4-w rc) 2)) 16))
+                  (cy (/ (+ (lay/rectq4-y rc) (/ (lay/rectq4-h rc) 2)) 16)))
+             (match (sess/session-click sa cx cy)
+               ((res/Err e) (check nil (cat "session-click: " e) p0))
+               ((res/Ok sc)
+                (let ((p (check (equal (sess/browsersession-last-nav-url sc) "https://app.example/b")
+                                "session-click-sets-nav-target" p0)))
+                  (match (sess/session-load-aml sc (sess/browsersession-last-nav-url sc) doc-b)
+                    ((res/Err e) (check nil (cat "session-load-b: " e) p))
+                    ((res/Ok sb)
+                     (let* ((p (check (equal (sess/browsersession-hist-back sb) (list "https://app.example/a"))
+                                      "session-link-load-pushes-history" p))
+                            (bp (sess/session-go-back sb))
+                            (p (check (equal (cdr bp) "https://app.example/a") "session-back-after-link" p)))
+                       ;; Back then reload keeps Forward (the M6 replay rule still holds).
+                       (match (sess/session-load-aml (car bp) (cdr bp) doc-a)
+                         ((res/Err e) (check nil (cat "session-reload-a: " e) p))
+                         ((res/Ok s3)
+                          (check (equal (sess/browsersession-hist-fwd s3) (list "https://app.example/b"))
+                                 "session-back-replay-keeps-forward" p))))))))))))))))
+
+;; Result text of running src in a fresh realm ("ERR ..." on a Result error).
+(def js-run ((src str)) -> str
+  (match (js/js-exec-source src (js/js-realm-new (map)) (lim/browser-default-limits))
+    ((res/Err e) (cat "ERR " e))
+    ((res/Ok pr) (js/js-val-to-str (car pr)))))
+
+;; Group 4: JS numbers follow Number::toString and never crash the VM with f64->int on NaN, Infinity or huge values.
+(def test-js ((p0 i64)) -> i64 !io
+  (let* ((big (cat "1" (rep-str "0" 320 (strbuf-new 400))))
+         (p (check (equal (js-run "100000000000000000000;") "100000000000000000000") "js-1e20-decimal" p0))
+         (p (check (equal (js-run "\"n=\" + 99999999999 * 99999999999;") "n=9.9999999998e+21") "js-concat-1e22" p))
+         (p (check (equal (js-run (cat big ";")) "Infinity") "js-overflow-literal-infinity" p))
+         (p (check (equal (js-run (cat big " - " big ";")) "NaN") "js-inf-minus-inf-nan" p))
+         (p (check (equal (js-run (cat "let a = [1, 2, 3]; a[" big " - " big "];")) "undefined") "js-nan-index" p))
+         (p (check (equal (js-run "let a = [1, 2, 3]; a[1.5];") "undefined") "js-fractional-index" p))
+         (p (check (equal (js-run "let a = [1, 2, 3]; a[2];") "3") "js-integer-index" p))
+         (p (check (equal (js-run (cat "7 % " big ";")) "7") "js-rem-infinite-divisor" p))
+         (p (check (equal (js-run (cat "(" big " - " big ") % 3;")) "NaN") "js-rem-nan-dividend" p))
+         (p (check (equal (js-run "(0 - 7) % 3;") "-1") "js-rem-dividend-sign" p))
+         (p (check (equal (js-run "7 % (0 - 3);") "1") "js-rem-negative-divisor" p))
+         (p (check (equal (js-run "5.5 % 2;") "1.5") "js-rem-fraction" p))
+         (p (check (equal (js-run "0.1 + 0.2;") "0.30000000000000004") "js-shortest-roundtrip" p))
+         (p (check (equal (js-run "1 / 1000000000;") "1e-9") "js-small-exponent" p))
+         (p (check (equal (js-run "console.log(100000000000000000000 * 100000000000000000000); 1;") "1") "js-log-1e40" p))
+         ;; `finally` runs when `catch` throws (it used to be skipped), and its own throw wins.
+         (p (check (equal (js-run (cat "let x = 0; try { try { throw \"a\"; } catch (e) { throw \"b\"; } finally { x = 7; } } "
+                                       "catch (f) { x = x + 1; } x;"))
+                          "8")
+                   "js-finally-after-catch-throw" p))
+         (p (check (equal (js-run (cat "let x = 0; try { try { throw \"a\"; } catch (e) { throw \"b\"; } finally { throw \"c\"; } } "
+                                       "catch (f) { x = f; } x;"))
+                          "c")
+                   "js-finally-throw-overrides-catch-throw" p)))
+    p))
+
+;; s doubled until it holds at least n bytes, cut to n.
+(def blob ((s str) (n i64)) -> str
+  (if (>= (len s) n) (sub s 0 n) (blob (cat s s) n)))
+
+;; True when r is an Err whose message starts with prefix.
+(def err-with? ((r (res/Result any str)) (prefix str)) -> bool
+  (match r
+    ((res/Err e) (and (>= (len e) (len prefix)) (equal (sub e 0 (len prefix)) prefix)))
+    ((res/Ok _) nil)))
+
+;; Group 5: decode enforces max_image_bytes (8 MiB) and max_font_bytes (4 MiB); both fell back to the 16 MiB
+;; max_response_bytes and handed 9 MB images and 5 MB fonts to the codecs.
+(def test-decode ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (png-magic (cat (bytes-byte 137) "PNG" (bytes-byte 13) (bytes-byte 10) (bytes-byte 26) (bytes-byte 10)))
+         (img (cat png-magic (blob "xxxx" 9000000)))
+         (p (check (err-with? (dec/decode-image-bytes img 1 "tab-0" 1 0 lims) "ERR_LIMIT: image payload exceeds max_image_bytes")
+                   "decode-image-max-image-bytes" p0))
+         (font (blob "xxxx" 5000000))
+         (p (check (err-with? (dec/decode-font-bytes font lims) "ERR_LIMIT: font payload exceeds max_font_bytes")
+                   "decode-font-max-font-bytes" p))
+         ;; Small payloads still reach their codecs (here a truncated PNG fails in the decoder, not on a limit).
+         (p (check (err-with? (dec/decode-image-bytes (cat png-magic "abc") 2 "tab-0" 1 0 lims) "ERR_DECODE_PNG")
+                   "decode-image-small-reaches-codec" p)))
+    p))
+
+;; main.
+(def main () -> i64 !io
+  (let* ((p1 (test-css 0))
+         (p2 (test-paint p1))
+         (p3 (test-session p2))
+         (p4 (test-js p3))
+         (p5 (test-decode p4)))
+    (if (< p5 0)
+      (error "FAIL: test_browser_regress failed")
+      (progn (print (cat "[PASS] test_browser_regress: " (str p5) "/" (str p5) " regression checks PASSED\n")) 0))))
