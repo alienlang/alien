@@ -4010,11 +4010,26 @@ fn xa_acr_upb_op_routines() -> Val {
             sym("->"),
             vec![sym("i64")],
             vec![sym("attrs"), sym("noguard")],
+            vec![sym("tailcall"), "rt_acr_upb_begin_mode", sym("fd"), 1]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_upb_begin_mode",
+            vec![vec![sym("fd"), sym("i64")], vec![sym("persist"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
             vec![sym("if"), vec![sym("u>="), sym("fd"), 65536], vec![sym("ret"), 0]],
             vec![sym("call-void"), "rt_acr_reactor_ensure"],
             vec![
                 sym("let"),
-                vec![vec![sym("sb"), sym("i64"), vec![sym("call"), "rt_acr_reactor_lock_route", sym("fd"), 1]]],
+                vec![
+                    vec![
+                        sym("sb"),
+                        sym("i64"),
+                        vec![sym("call"), "rt_acr_reactor_lock_route", sym("fd"), sym("persist")]
+                    ]
+                ],
                 vec![
                     sym("if"),
                     vec![sym("=="), vec![sym("call"), "rt_acr_uring_local_p", sym("sb")], 0],
@@ -4032,6 +4047,22 @@ fn xa_acr_upb_op_routines() -> Val {
                 vec![
                     sym("let"),
                     vec![vec![sym("r"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("sb")], 48]]],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym("!="), sym("r"), 0],
+                            vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 216], 0],
+                            vec![sym("=="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 232], 0],
+                            vec![sym(">="), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 160], 0],
+                            vec![
+                                sym("!="),
+                                vec![sym("and"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("r")], 240], 8192],
+                                0
+                            ]
+                        ],
+                        vec![sym("call"), "rt_acr_uring_enable_locked", sym("r")]
+                    ],
                     vec![
                         sym("if"),
                         vec![
@@ -6230,7 +6261,7 @@ fn xa_acr_upb_send_routines() -> Val {
                                     vec![sym("=="), sym("lk"), 0],
                                     vec![
                                         sym("let"),
-                                        vec![vec![sym("b"), sym("i64"), vec![sym("call"), "rt_acr_upb_begin", sym("fd")]]],
+                                        vec![vec![sym("b"), sym("i64"), vec![sym("call"), "rt_acr_upb_begin_mode", sym("fd"), 2]]],
                                         vec![
                                             sym("if"),
                                             vec![sym("=="), vec![sym("and"), sym("b"), 1], 0],
@@ -6544,7 +6575,7 @@ fn xa_acr_upb_send_routines() -> Val {
                 ],
                 vec![
                     sym("let"),
-                    vec![vec![sym("sbl"), sym("i64"), vec![sym("call"), "rt_acr_upb_begin", sym("fd")]]],
+                    vec![vec![sym("sbl"), sym("i64"), vec![sym("call"), "rt_acr_upb_begin_mode", sym("fd"), 2]]],
                     vec![
                         sym("if"),
                         vec![sym("=="), vec![sym("and"), sym("sbl"), 1], 0],
@@ -7133,7 +7164,7 @@ fn xa_acr_upb_zc_write_routines() -> Val {
                                 ],
                                 vec![
                                     sym("let"),
-                                    vec![vec![sym("sb"), sym("i64"), vec![sym("call"), "rt_acr_upb_begin", sym("fd")]]],
+                                    vec![vec![sym("sb"), sym("i64"), vec![sym("call"), "rt_acr_upb_begin_mode", sym("fd"), 2]]],
                                     vec![
                                         sym("if"),
                                         vec![sym("!="), sym("sb"), 0],
@@ -8449,6 +8480,7 @@ pub fn xa_acr_upb_expected_sigs() -> Val {
         vec!["rt_acr_upb_retire_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_upb_test_stat", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_upb_begin", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_upb_begin_mode", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_upb_park", vec!["i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_upb_abort_park", vec!["i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_upb_token_locked", vec!["i64", "i64", "i64"], vec!["i64"]],
