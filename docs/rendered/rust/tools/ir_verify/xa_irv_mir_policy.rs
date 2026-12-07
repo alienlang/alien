@@ -1694,6 +1694,8 @@ fn xav_amir_rt_arity_b_hi(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_u8_vec_len") ||
                 (nm == "rt_b_u8_vec_sum")) {
                 1
+            } else if ((nm == "rt_b_u8_vec_adc_rows") || (nm == "rt_b_u8_vec_hamming_rows")) {
+                6
             } else {
                 -1
             }
@@ -1751,7 +1753,7 @@ fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
             98 => {
                 if (nm == "rt_ffi_box_f64") {
                     0
-                } else if (nm == "rt_ffi_bool_to_val") {
+                } else if ((nm == "rt_ffi_bool_to_val") || (nm == "rt_ffi_bmi2_probe")) {
                     1
                 } else {
                     -1
@@ -1782,6 +1784,13 @@ fn xav_amir_rt_arity_ffi(nm: String) -> i64 {
             105 => {
                 if (nm == "rt_ffi_i64_to_val") {
                     1
+                } else {
+                    -1
+                }
+            }
+            108 => {
+                if ((nm == "rt_ffi_leb128_dec_bmi2") || (nm == "rt_ffi_leb128_enc_bmi2")) {
+                    5
                 } else {
                     -1
                 }
@@ -2091,7 +2100,13 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_val_to_i64") ||
         (tgt == "rt_val_to_raw_i64") ||
         (tgt == "rt_neg") ||
-        (tgt == "rt_fbip_reverse")) {
+        (tgt == "rt_fbip_reverse") ||
+        (tgt == "rt_sb_longjmp") ||
+        (tgt == "rt_aead_hw_probe") ||
+        (tgt == "rt_aead_aes128_ecb_hw") ||
+        (tgt == "rt_aead_aes128_gcm_hw") ||
+        (tgt == "rt_aead_aes256_gcm_hw") ||
+        (tgt == "rt_aead_chacha20_avx2")) {
         1
     } else if ((tgt == "rt_add2") ||
         (tgt == "rt_add2_fold") ||
@@ -2107,11 +2122,19 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_str_append2") ||
         (tgt == "rt_rem_slot") ||
         (tgt == "rt_f64_both") ||
-        (tgt == "rt_arena_unwind_to_depth")) {
+        (tgt == "rt_arena_unwind_to_depth") ||
+        (tgt == "rt_cstr_to_num") ||
+        (tgt == "rt_vref_f64s") ||
+        (tgt == "rt_vref_i64s") ||
+        (tgt == "rt_fbip_f64_beam_pop")) {
         2
-    } else if ((tgt == "rt_slice_chk") || (tgt == "rt_str_range_to_str") || (tgt == "rt_str_range_to_sym")) {
+    } else if ((tgt == "rt_slice_chk") ||
+        (tgt == "rt_str_range_to_str") ||
+        (tgt == "rt_str_range_to_sym") ||
+        (tgt == "rt_crc32c_hw") ||
+        (tgt == "rt_sha256_blocks_shani")) {
         3
-    } else if ((tgt == "rt_map_get_str_range") || (tgt == "rt_str_range_eq")) {
+    } else if ((tgt == "rt_map_get_str_range") || (tgt == "rt_str_range_eq") || (tgt == "rt_clone_thread")) {
         4
     } else {
         6

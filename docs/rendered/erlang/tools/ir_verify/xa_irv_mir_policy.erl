@@ -1455,7 +1455,10 @@ xav_amir_rt_arity_b_hi(Nm, C5) ->
                                     (Nm =:= "rt_b_u8_vec_len") orelse
                                     (Nm =:= "rt_b_u8_vec_sum")) of
                                     true -> 1;
-                                    false -> -1
+                                    false -> case ((Nm =:= "rt_b_u8_vec_adc_rows") orelse (Nm =:= "rt_b_u8_vec_hamming_rows")) of
+                                        true -> 6;
+                                        false -> -1
+                                    end
                                 end
                             end
                         end
@@ -1505,7 +1508,7 @@ xav_amir_rt_arity_ffi(Nm) ->
                 end;
                 98 -> case (Nm =:= "rt_ffi_box_f64") of
                     true -> 0;
-                    false -> case (Nm =:= "rt_ffi_bool_to_val") of
+                    false -> case ((Nm =:= "rt_ffi_bool_to_val") orelse (Nm =:= "rt_ffi_bmi2_probe")) of
                         true -> 1;
                         false -> -1
                     end
@@ -1531,6 +1534,10 @@ xav_amir_rt_arity_ffi(Nm) ->
                 end;
                 105 -> case (Nm =:= "rt_ffi_i64_to_val") of
                     true -> 1;
+                    false -> -1
+                end;
+                108 -> case ((Nm =:= "rt_ffi_leb128_dec_bmi2") orelse (Nm =:= "rt_ffi_leb128_enc_bmi2")) of
+                    true -> 5;
                     false -> -1
                 end;
                 109 -> case ((Nm =:= "rt_ffi_memcpy") orelse (Nm =:= "rt_ffi_memset")) of
@@ -1839,7 +1846,13 @@ xav_amir_rt_arity(Tgt) ->
                                 (Tgt =:= "rt_val_to_i64") orelse
                                 (Tgt =:= "rt_val_to_raw_i64") orelse
                                 (Tgt =:= "rt_neg") orelse
-                                (Tgt =:= "rt_fbip_reverse")) of
+                                (Tgt =:= "rt_fbip_reverse") orelse
+                                (Tgt =:= "rt_sb_longjmp") orelse
+                                (Tgt =:= "rt_aead_hw_probe") orelse
+                                (Tgt =:= "rt_aead_aes128_ecb_hw") orelse
+                                (Tgt =:= "rt_aead_aes128_gcm_hw") orelse
+                                (Tgt =:= "rt_aead_aes256_gcm_hw") orelse
+                                (Tgt =:= "rt_aead_chacha20_avx2")) of
                                 true -> 1;
                                 false -> case ((Tgt =:= "rt_add2") orelse
                                     (Tgt =:= "rt_add2_fold") orelse
@@ -1855,13 +1868,21 @@ xav_amir_rt_arity(Tgt) ->
                                     (Tgt =:= "rt_str_append2") orelse
                                     (Tgt =:= "rt_rem_slot") orelse
                                     (Tgt =:= "rt_f64_both") orelse
-                                    (Tgt =:= "rt_arena_unwind_to_depth")) of
+                                    (Tgt =:= "rt_arena_unwind_to_depth") orelse
+                                    (Tgt =:= "rt_cstr_to_num") orelse
+                                    (Tgt =:= "rt_vref_f64s") orelse
+                                    (Tgt =:= "rt_vref_i64s") orelse
+                                    (Tgt =:= "rt_fbip_f64_beam_pop")) of
                                     true -> 2;
                                     false -> case ((Tgt =:= "rt_slice_chk") orelse
                                         (Tgt =:= "rt_str_range_to_str") orelse
-                                        (Tgt =:= "rt_str_range_to_sym")) of
+                                        (Tgt =:= "rt_str_range_to_sym") orelse
+                                        (Tgt =:= "rt_crc32c_hw") orelse
+                                        (Tgt =:= "rt_sha256_blocks_shani")) of
                                         true -> 3;
-                                        false -> case ((Tgt =:= "rt_map_get_str_range") orelse (Tgt =:= "rt_str_range_eq")) of
+                                        false -> case ((Tgt =:= "rt_map_get_str_range") orelse
+                                            (Tgt =:= "rt_str_range_eq") orelse
+                                            (Tgt =:= "rt_clone_thread")) of
                                             true -> 4;
                                             false -> 6
                                         end

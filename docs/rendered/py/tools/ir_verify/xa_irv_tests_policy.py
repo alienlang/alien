@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 25 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 27 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2594,16 +2594,194 @@ def xav_pol_fuzz_loop(i: int, s: int, rt_a: list[Any], rt_b: list[Any]) -> tuple
                 else:
                     return xav_pol_fuzz_loop(al_wrap((i + 1)), s1, rt_a, rt_b)
 
+# Positive regressions for exact arity-1 runtime routines previously over-checked (f64_to_bits, bits_to_f64,
+# sys_random_bytes).
+# local
+def xav_pol_pos_arity_cases() -> list[Any]:
+    return [
+        [
+            "arity-pos-f64-to-bits-1",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_artp1",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_artp1"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [9, "xfn_artp1h"],
+                        [4, 7, 7],
+                        [9, "rt_b_f64_to_bits"],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_artp1h", 0, 80, True, [[0, "xfn_artp1h"], [70, 6, 0], [4, 0, 7], [21]]]
+            ])
+        ],
+        [
+            "arity-pos-bits-to-f64-1",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_artp2",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_artp2"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [9, "xfn_artp2h"],
+                        [4, 7, 7],
+                        [9, "rt_b_bits_to_f64"],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_artp2h", 0, 80, True, [[0, "xfn_artp2h"], [70, 6, 0], [70, 8, 0], [4, 0, 7], [21]]]
+            ])
+        ],
+        [
+            "arity-pos-sys-random-bytes-1",
+            None,
+            xav_pol_fns_dump([
+                [
+                    "xfn_artp3",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_artp3"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [9, "xfn_artp3h"],
+                        [4, 7, 7],
+                        [9, "rt_b_sys_random_bytes"],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_artp3h", 0, 80, True, [[0, "xfn_artp3h"], [70, 1, 0], [4, 0, 7], [21]]]
+            ])
+        ]
+    ]
+
+# Negative regressions for multi-arg runtime routines previously under-checked at arity 2 by broad prefix wildcards.
+# local
+def xav_pol_neg_arity_cases() -> list[Any]:
+    return [
+        [
+            "arity-neg-strbuf-push-slice-arg4-frame",
+            True,
+            xav_pol_dump("xfn_artn1", 0, [
+                [0, "xfn_artn1"],
+                [18, 5],
+                [1, 5, 4],
+                [20, 0],
+                [14, 1, 5, -16],
+                [4, 7, 7],
+                [4, 6, 7],
+                [4, 2, 7],
+                [9, "rt_b_strbuf_push_slice"],
+                [1, 4, 5],
+                [19, 5],
+                [21]
+            ]),
+            "frame pointer passed in rcx to rt_b_strbuf_push_slice"
+        ],
+        [
+            "arity-neg-f64-vec-dot-sel-arg3-dead",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_artn2",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_artn2"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [9, "xfn_artn2h"],
+                        [4, 7, 7],
+                        [4, 6, 7],
+                        [9, "rt_b_f64_vec_dot_sel"],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_artn2h", 0, 80, True, [[0, "xfn_artn2h"], [70, 2, 0], [4, 0, 7], [21]]]
+            ]),
+            "call-clobbered register passed in rdx to rt_b_f64_vec_dot_sel"
+        ],
+        [
+            "arity-neg-i64-vec-hash-sum-arg4-dead",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_artn3",
+                    0,
+                    80,
+                    True,
+                    [
+                        [0, "xfn_artn3"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 0],
+                        [4, 7, 7],
+                        [9, "xfn_artn3h"],
+                        [4, 7, 7],
+                        [4, 6, 7],
+                        [4, 2, 7],
+                        [9, "rt_b_i64_vec_hash_sum"],
+                        [4, 0, 7],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                ["xfn_artn3h", 0, 80, True, [[0, "xfn_artn3h"], [70, 1, 0], [4, 0, 7], [21]]]
+            ]),
+            "call-clobbered register passed in rcx to rt_b_i64_vec_hash_sum"
+        ]
+    ]
+
 # Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 # the 160-seed adversarial fuzzer).
 def xav_run_v1_policy_tests(rt_a: list[Any]):
     rt_b = xav_make_rt_tables_opts(True)
-    poss = append(xav_pol_pos_cases(), append(xav_pol_pos_v2_cases(), xav_pol_pos_v3_cases()))
+    poss = append(
+        xav_pol_pos_cases(),
+        append(xav_pol_pos_v2_cases(), append(xav_pol_pos_v3_cases(), xav_pol_pos_arity_cases()))
+    )
     negs = append(
         xav_pol_neg_jtbl_cases(),
         append(
             xav_pol_neg_call_cases(),
-            append(xav_pol_neg_v2_jtbl_cases(), append(xav_pol_neg_v2_policy_cases(), xav_pol_neg_v3_cases()))
+            append(
+                xav_pol_neg_v2_jtbl_cases(),
+                append(xav_pol_neg_v2_policy_cases(), append(xav_pol_neg_v3_cases(), xav_pol_neg_arity_cases()))
+            )
         )
     )
     oku, erru = xav_run_rslots_ubnd_unit_tests(rt_a)

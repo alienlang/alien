@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 25 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 27 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2905,16 +2905,226 @@ fn xav_pol_fuzz_loop(i: i64, s: i64, rt_a: Vec<Val>, rt_b: Vec<Val>) -> (bool, i
     }
 }
 
+/// Positive regressions for exact arity-1 runtime routines previously over-checked (f64_to_bits, bits_to_f64,
+/// sys_random_bytes).
+// local
+fn xav_pol_pos_arity_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "arity-pos-f64-to-bits-1",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_artp1",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_artp1"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_artp1h"],
+                        vec![4, 7, 7],
+                        vec![9, "rt_b_f64_to_bits"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_artp1h",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_artp1h"], vec![70, 6, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ])
+        ],
+        vec![
+            "arity-pos-bits-to-f64-1",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_artp2",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_artp2"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_artp2h"],
+                        vec![4, 7, 7],
+                        vec![9, "rt_b_bits_to_f64"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_artp2h",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_artp2h"], vec![70, 6, 0], vec![70, 8, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ])
+        ],
+        vec![
+            "arity-pos-sys-random-bytes-1",
+            None,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_artp3",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_artp3"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_artp3h"],
+                        vec![4, 7, 7],
+                        vec![9, "rt_b_sys_random_bytes"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_artp3h",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_artp3h"], vec![70, 1, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ])
+        ]
+    ]
+}
+
+/// Negative regressions for multi-arg runtime routines previously under-checked at arity 2 by broad prefix wildcards.
+// local
+fn xav_pol_neg_arity_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "arity-neg-strbuf-push-slice-arg4-frame",
+            true,
+            xav_pol_dump("xfn_artn1", 0, vec![
+                vec![0, "xfn_artn1"],
+                vec![18, 5],
+                vec![1, 5, 4],
+                vec![20, 0],
+                vec![14, 1, 5, -16],
+                vec![4, 7, 7],
+                vec![4, 6, 7],
+                vec![4, 2, 7],
+                vec![9, "rt_b_strbuf_push_slice"],
+                vec![1, 4, 5],
+                vec![19, 5],
+                vec![21]
+            ]),
+            "frame pointer passed in rcx to rt_b_strbuf_push_slice"
+        ],
+        vec![
+            "arity-neg-f64-vec-dot-sel-arg3-dead",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_artn2",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_artn2"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_artn2h"],
+                        vec![4, 7, 7],
+                        vec![4, 6, 7],
+                        vec![9, "rt_b_f64_vec_dot_sel"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_artn2h",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_artn2h"], vec![70, 2, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "call-clobbered register passed in rdx to rt_b_f64_vec_dot_sel"
+        ],
+        vec![
+            "arity-neg-i64-vec-hash-sum-arg4-dead",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_artn3",
+                    0,
+                    80,
+                    true,
+                    vec![
+                        vec![0, "xfn_artn3"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 0],
+                        vec![4, 7, 7],
+                        vec![9, "xfn_artn3h"],
+                        vec![4, 7, 7],
+                        vec![4, 6, 7],
+                        vec![4, 2, 7],
+                        vec![9, "rt_b_i64_vec_hash_sum"],
+                        vec![4, 0, 7],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_artn3h",
+                    0,
+                    80,
+                    true,
+                    vec![vec![0, "xfn_artn3h"], vec![70, 1, 0], vec![4, 0, 7], vec![21]]
+                ]
+            ]),
+            "call-clobbered register passed in rcx to rt_b_i64_vec_hash_sum"
+        ]
+    ]
+}
+
 /// Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 /// the 160-seed adversarial fuzzer).
 pub fn xav_run_v1_policy_tests(rt_a: Vec<Val>) -> Val {
     let rt_b = xav_make_rt_tables_opts(true);
-    let poss = append(xav_pol_pos_cases(), append(xav_pol_pos_v2_cases(), xav_pol_pos_v3_cases()));
+    let poss = append(
+        xav_pol_pos_cases(),
+        append(xav_pol_pos_v2_cases(), append(xav_pol_pos_v3_cases(), xav_pol_pos_arity_cases()))
+    );
     let negs = append(
         xav_pol_neg_jtbl_cases(),
         append(
             xav_pol_neg_call_cases(),
-            append(xav_pol_neg_v2_jtbl_cases(), append(xav_pol_neg_v2_policy_cases(), xav_pol_neg_v3_cases()))
+            append(
+                xav_pol_neg_v2_jtbl_cases(),
+                append(xav_pol_neg_v2_policy_cases(), append(xav_pol_neg_v3_cases(), xav_pol_neg_arity_cases()))
+            )
         )
     );
     let (oku, erru) = xav_run_rslots_ubnd_unit_tests(rt_a);

@@ -1464,6 +1464,8 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_u8_vec_len") or
             al_equal(nm, "rt_b_u8_vec_sum")):
             return 1
+        elif (al_equal(nm, "rt_b_u8_vec_adc_rows") or al_equal(nm, "rt_b_u8_vec_hamming_rows")):
+            return 6
         else:
             return -1
     elif al_equal(__xar_case_k, 118):
@@ -1508,7 +1510,7 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
         elif al_equal(__xar_case_k, 98):
             if al_equal(nm, "rt_ffi_box_f64"):
                 return 0
-            elif al_equal(nm, "rt_ffi_bool_to_val"):
+            elif (al_equal(nm, "rt_ffi_bool_to_val") or al_equal(nm, "rt_ffi_bmi2_probe")):
                 return 1
             else:
                 return -1
@@ -1533,6 +1535,11 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
         elif al_equal(__xar_case_k, 105):
             if al_equal(nm, "rt_ffi_i64_to_val"):
                 return 1
+            else:
+                return -1
+        elif al_equal(__xar_case_k, 108):
+            if (al_equal(nm, "rt_ffi_leb128_dec_bmi2") or al_equal(nm, "rt_ffi_leb128_enc_bmi2")):
+                return 5
             else:
                 return -1
         elif al_equal(__xar_case_k, 109):
@@ -1806,7 +1813,13 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_val_to_i64") or
         al_equal(tgt, "rt_val_to_raw_i64") or
         al_equal(tgt, "rt_neg") or
-        al_equal(tgt, "rt_fbip_reverse")):
+        al_equal(tgt, "rt_fbip_reverse") or
+        al_equal(tgt, "rt_sb_longjmp") or
+        al_equal(tgt, "rt_aead_hw_probe") or
+        al_equal(tgt, "rt_aead_aes128_ecb_hw") or
+        al_equal(tgt, "rt_aead_aes128_gcm_hw") or
+        al_equal(tgt, "rt_aead_aes256_gcm_hw") or
+        al_equal(tgt, "rt_aead_chacha20_avx2")):
         return 1
     elif (al_equal(tgt, "rt_add2") or
         al_equal(tgt, "rt_add2_fold") or
@@ -1822,13 +1835,21 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_str_append2") or
         al_equal(tgt, "rt_rem_slot") or
         al_equal(tgt, "rt_f64_both") or
-        al_equal(tgt, "rt_arena_unwind_to_depth")):
+        al_equal(tgt, "rt_arena_unwind_to_depth") or
+        al_equal(tgt, "rt_cstr_to_num") or
+        al_equal(tgt, "rt_vref_f64s") or
+        al_equal(tgt, "rt_vref_i64s") or
+        al_equal(tgt, "rt_fbip_f64_beam_pop")):
         return 2
     elif (al_equal(tgt, "rt_slice_chk") or
         al_equal(tgt, "rt_str_range_to_str") or
-        al_equal(tgt, "rt_str_range_to_sym")):
+        al_equal(tgt, "rt_str_range_to_sym") or
+        al_equal(tgt, "rt_crc32c_hw") or
+        al_equal(tgt, "rt_sha256_blocks_shani")):
         return 3
-    elif (al_equal(tgt, "rt_map_get_str_range") or al_equal(tgt, "rt_str_range_eq")):
+    elif (al_equal(tgt, "rt_map_get_str_range") or
+        al_equal(tgt, "rt_str_range_eq") or
+        al_equal(tgt, "rt_clone_thread")):
         return 4
     else:
         return 6
