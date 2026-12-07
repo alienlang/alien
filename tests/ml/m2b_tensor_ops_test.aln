@@ -444,7 +444,7 @@
     (print "  [PASS] shape.aln --verify-native")
     (assert-eq (cat "shape.aln direct extraction: " (at direct 2)) 0 (at direct 0))
     (assert-true "direct extraction includes unpruned view definitions"
-                 (strx/contains lean-src "def exp_ml_shape_shape_slice "))
+                 (strx/contains lean-src "def ml_shape_shape_slice "))
     (if lean
       (let* ((r-kernel (sh/exec-cmd (list lean "--stdin" "-j1" "-DwarningAsError=true") lean-src))
              (r-lean (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--verify" "--file" path) "")))
