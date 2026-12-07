@@ -67,6 +67,8 @@
         (pure-job root "html_perf_test" "42")
         (pure-job root "static_bundle_range_test" "0")
         (pure-job root "fuzz_w7_hostile_test" "1500")
+        (pure-job root "w7_cache_ratelimit_pure_test" "0")
+        (aln-job-opt root "w7_cache_ratelimit_pure_test" "-O1" (list "--caps" "none") "main" "0" nil 120)
         ;; The Autobahn suite throws on failure and returns a growing case count.
         (pure-job root "fuzz_ws_autobahn_test" ""))))
 
@@ -81,6 +83,8 @@
         (acr-job root "acr_web_test" "main" "42")
         (acr-job root "w7_compress_acr_test" "main" "PASS w7_compress_acr_test")
         (aln-job-opt root "w7_compress_acr_test" "-O1" (list "--acr") "main" "PASS w7_compress_acr_test" nil 120)
+        (acr-job root "w7_cache_ratelimit_acr_test" "main" "0")
+        (aln-job-opt root "w7_cache_ratelimit_acr_test" "-O1" (list "--acr") "main" "0" nil 120)
         (acr-job root "ws_devhost_test" "main" "0")
         (aln-job root "webhook_acr_test" (list "--acr") "main" "PASS webhook_acr_test"
           (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) 120)
