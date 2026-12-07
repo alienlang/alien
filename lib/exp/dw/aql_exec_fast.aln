@@ -30,8 +30,10 @@
     dw-fast-direct1-cs-slice
     dw-fast-direct-stripes-cs
     dw-fast-f64-range-m1m-slice
+    dw-fast-col-nonnull-p
     D2Q1Plan D2Q1Acc
     dw-fast-plan-d2-q1
+    dw-fast-d2-q1-read-cols
     dw-fast-d2-q1-slice
     dw-fast-d2-q1-merge
     dw-fast-d2-q1-finalize)
@@ -89,7 +91,7 @@
                 (mx1 (if (or (fx= seen 0) (fx> v mx)) v mx)))
            (scan-seg-bounds chs ci nc scol (fx+ i 1) nr col mn1 mx1 (fx+ seen 1)))))
       ((fx>= ci nc)
-       (if (or (fx= seen 0) (fx> (fx- mx mn) 4095)) nil (cons mn (fx+ (fx- mx mn) 1))))
+       (if (or (fx= seen 0) (not (c/dw-zone-span-below-p mn mx 4096))) nil (cons mn (fx+ (fx- mx mn) 1))))
       (t (let* ((ch (pvec-ref chs ci)))
            (scan-seg-bounds chs (fx+ ci 1) nc scol 0 (c/dwchunk-rows ch) (pvec-ref (c/dwchunk-cols ch) scol) mn mx seen)))))
 
@@ -444,6 +446,29 @@
           (let ((gid (pvec-len gdict)))
             (remap-dict-lp ld (fx+ i 1) n (map-put gmap st gid) (pvec-push gdict st) (i32-vec-set rm i gid)))))))
 
+  ;; Copy v[i..n) into the larger zeroed dst.
+  (def- copy-i64-slots ((v i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (copy-i64-slots v (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref v i)))))
+
+  ;; Copy v[i..n) into the larger zeroed dst.
+  (def- copy-f64-slots ((v f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n) dst (copy-f64-slots v (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref v i)))))
+
+  ;; Slot count after growing n slots to hold need: max(need, 2n).
+  (def- grown-slots ((n i64) (need i64)) -> i64
+    (if (fx> need (fx* 2 n)) need (fx* 2 n)))
+
+  ;; Counter slots v grown (copied) to hold need global dictionary ids: the dictionary DirectArray starts at `cap`
+  ;; slots, and a column with more distinct strings (high-cardinality or hostile Parquet data) must never index past it.
+  (def- fit-i64-slots ((v !i64-vec) (need i64)) -> !i64-vec
+    (let ((n (i64-vec-len v)))
+      (if (fx<= need n) v (copy-i64-slots v 0 n (i64-vec-make (grown-slots n need) 0)))))
+
+  ;; Sum slots v grown (copied) like fit-i64-slots; a zero-length vector (COUNT(*)-only results) stays empty.
+  (def- fit-f64-slots ((v !f64-vec) (need i64)) -> !f64-vec
+    (let ((n (f64-vec-len v)))
+      (if (or (fx= n 0) (fx<= need n)) v (copy-f64-slots v 0 n (f64-vec-make (grown-slots n need) 0.0)))))
+
   ;; Tight unboxed dict-code direct-array chunk update (0 hashing, 0 string alloc!).
   (def- dict-grp-sel-lp ((codes i32-vec) (rm i32-vec) (vals f64-vec) (idx i32-vec) (i i64) (n i64)
                          (cnts !i64-vec) (sums !f64-vec)
@@ -503,20 +528,22 @@
            (let* ((same (and (not (null prev-d)) (eq ld prev-d)))
                   (r3 (if same (vec prev-rm gmap gdict)
                         (remap-dict-lp ld 0 (pvec-len ld) gmap gdict (i32-vec-make (pvec-len ld) 0))))
-                  (rm (vec-ref r3 0)) (gm1 (vec-ref r3 1)) (gd1 (vec-ref r3 2)))
+                  (rm (vec-ref r3 0)) (gm1 (vec-ref r3 1)) (gd1 (vec-ref r3 2))
+                  ((c1 !i64-vec) (fit-i64-slots cnts (pvec-len gd1)))
+                  ((s1 !f64-vec) (fit-f64-slots sums (pvec-len gd1))))
              (if (fx< acol 0)
                (if (null sel)
-                 (dict-cnt-all-lp codes rm 0 (c/dwchunk-rows ch) cnts sums items lo hi gcol acol gm1 gd1 ld rm)
-                 (dict-cnt-sel-lp codes rm (c/dwselvec-idx sel) 0 (c/dwselvec-len sel) cnts sums items lo hi gcol acol gm1 gd1 ld rm))
+                 (dict-cnt-all-lp codes rm 0 (c/dwchunk-rows ch) c1 s1 items lo hi gcol acol gm1 gd1 ld rm)
+                 (dict-cnt-sel-lp codes rm (c/dwselvec-idx sel) 0 (c/dwselvec-len sel) c1 s1 items lo hi gcol acol gm1 gd1 ld rm))
                (match (pvec-ref cols acol)
                  ((c/ChunkF64 vals _)
                   (if (null sel)
-                    (dict-grp-all-lp codes rm vals 0 (c/dwchunk-rows ch) cnts sums items lo hi gcol acol gm1 gd1 ld rm)
-                    (dict-grp-sel-lp codes rm vals (c/dwselvec-idx sel) 0 (c/dwselvec-len sel) cnts sums items lo hi gcol acol gm1 gd1 ld rm)))
-                 (_ (dict-grp-slice-lp items (fx+ lo 1) hi gcol acol gm1 gd1 ld rm cnts sums))))))
+                    (dict-grp-all-lp codes rm vals 0 (c/dwchunk-rows ch) c1 s1 items lo hi gcol acol gm1 gd1 ld rm)
+                    (dict-grp-sel-lp codes rm vals (c/dwselvec-idx sel) 0 (c/dwselvec-len sel) c1 s1 items lo hi gcol acol gm1 gd1 ld rm)))
+                 (_ (dict-grp-slice-lp items (fx+ lo 1) hi gcol acol gm1 gd1 ld rm c1 s1))))))
           (_ (dict-grp-slice-lp items (fx+ lo 1) hi gcol acol gmap gdict prev-d prev-rm cnts sums))))))
 
-  ;; Execute fast ChunkStrDict (COUNT(*), SUM(f64)) DirectArray over slice items[lo..hi) (cap <= 4096)!
+  ;; Execute fast ChunkStrDict (COUNT(*), SUM(f64)) DirectArray over slice items[lo..hi): cap initial slots, grown on demand.
   (def dw-fast-dict-grp-slice ((items (pvec (pair c/DwChunk (? c/DwSelVec)))) (lo i64) (hi i64)
                                (gcol i64) (acol i64) (cap i64)) -> DictGrpResult
     (dict-grp-slice-lp items lo hi gcol acol (make-map) (pvec-empty) nil (i32-vec-make 0 0)
@@ -548,9 +575,16 @@
       (let ((s0 (car rs)))
         (merge-one-dict-res s0 0 (pvec-len (dictgrpresult-dict s0)) gmap gdict cnts sums (cdr rs)))))
 
+  ;; Slots for merging worker results rs: at least cap, and at least the summed worker dictionary sizes (an upper
+  ;; bound on the distinct keys of the merge).
+  (def- merge-slots ((rs (list DictGrpResult)) (acc i64)) -> i64
+    (if (null rs) acc (merge-slots (cdr rs) (fx+ acc (pvec-len (dictgrpresult-dict (car rs)))))))
+
+  ;; Merge worker DictGrpResults into one; the merged DirectArray holds every distinct key of every worker.
   (def dw-fast-dict-grp-merge ((rs (list DictGrpResult)) (cap i64)) -> DictGrpResult
     (if (null (cdr rs)) (car rs)
-      (merge-dict-list-lp rs (make-map) (pvec-empty) (i64-vec-make cap 0) (f64-vec-make cap 0.0))))
+      (let* ((tot (merge-slots rs 0)) (n (if (fx> tot cap) tot cap)))
+        (merge-dict-list-lp rs (make-map) (pvec-empty) (i64-vec-make n 0) (f64-vec-make n 0.0)))))
 
   (def- dict-fin-lp ((gd (pvec str)) (cnts i64-vec) (sums f64-vec) (i i64) (n i64)
                      (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
@@ -909,17 +943,18 @@
                       (same-g (and (not id-p) (not (null prev-gd)) (eq gd prev-gd)))
                       (r3 (if same-g (vec prev-rm gm0 gdict)
                             (remap-dict-lp gd 0 (pvec-len gd) gm0 gdict (i32-vec-make (pvec-len gd) 0))))
-                      (rm (vec-ref r3 0)) (gm1 (vec-ref r3 1)) (gd1 (vec-ref r3 2)))
+                      (rm (vec-ref r3 0)) (gm1 (vec-ref r3 1)) (gd1 (vec-ref r3 2))
+                      ((c1 !i64-vec) (fit-i64-slots cnts (pvec-len gd1))))
                  (if (or (null fpr) (null spred))
                    (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap nil gm1 gd1 gd rm prev-fd prev-lut
-                                     (dict-rm-all-cnt-row gcodes rm 0 nr cnts))
+                                     (dict-rm-all-cnt-row gcodes rm 0 nr c1))
                    (match (pvec-ref cols fcol)
                      ((c/ChunkStrDict fcodes fd _)
                       (let* ((same-f (and (not (null prev-fd)) (eq fd prev-fd)))
                              (lut (if same-f prev-lut (build-dict-pred-lut fd fpr (u8-vec-make (pvec-len fd) 0) 0 (pvec-len fd)))))
                         (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap nil gm1 gd1 gd rm fd lut
-                                          (dict-rm-like-cnt-row gcodes rm fcodes lut 0 nr cnts))))
-                     (_ (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap nil gm1 gd1 gd rm prev-fd prev-lut cnts))))))))
+                                          (dict-rm-like-cnt-row gcodes rm fcodes lut 0 nr c1))))
+                     (_ (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap nil gm1 gd1 gd rm prev-fd prev-lut c1))))))))
           (_ (dict-like-grp-lp work (fx+ lo 1) hi gcol fcol fpr cap id-p gmap gdict prev-gd prev-rm prev-fd prev-lut cnts))))))
 
   ;; Zero-SelVec + Identity-Dict fast COUNT(*) GROUP BY over ChunkStrDict (handles both unfiltered & LIKE/Prefix/Eq!).
@@ -1202,13 +1237,28 @@
              (if (and (not (null dp2)) (not (null tx2))) (vec (car dp2) (cdr dp2) tx2) nil)))))
       (_ nil)))
 
+  ;; True iff no chunk in chs[i..n) has a NULL row in column ci (validity bitmaps, not zone-map metadata).
+  (def- chunks-nonnull-p ((chs (pvec c/DwChunk)) (ci i64) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((ch (pvec-ref chs i))) (c/dw-valid-all-set-p (c/dw-col-valid (pvec-ref (c/dwchunk-cols ch) ci)) (c/dwchunk-rows ch)))
+       (chunks-nonnull-p chs ci (fx+ i 1) n))
+      (t nil)))
+
+  ;; True iff column ci is NULL-free in stripes [si..ns): zone maps say so AND the chunks' validity bitmaps agree, so a
+  ;; zone map that contradicts the data (a lying Parquet footer) cannot send NULL lanes into the non-NULL kernels.
   (def- col-nonnull-all-st ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64)) -> bool
     (if (fx>= si ns) t
-      (let ((zm (pvec-ref (c/dwstripe-zones (pvec-ref sts si)) ci)))
-        (if (match zm ((c/IntZone _ _ _ nl _) (fx= nl 0)) ((c/FltZone _ _ _ nl _ _) (fx= nl 0))
-                      ((c/StrZone _ _ _ _ _ _ nl _) (fx= nl 0)))
+      (let* ((st (pvec-ref sts si)) (zm (pvec-ref (c/dwstripe-zones st) ci)) (chs (c/dwstripe-chunks st)))
+        (if (and (match zm ((c/IntZone _ _ _ nl _) (fx= nl 0)) ((c/FltZone _ _ _ nl _ _) (fx= nl 0))
+                        ((c/StrZone _ _ _ _ _ _ nl _) (fx= nl 0)))
+                 (chunks-nonnull-p chs ci 0 (pvec-len chs)))
           (col-nonnull-all-st sts ci (fx+ si 1) ns)
           nil))))
+
+  ;; Shared NULL-freedom check (zone maps and validity bitmaps) for the vec and par executors' non-NULL fast paths.
+  (def dw-fast-col-nonnull-p ((sts (pvec c/DwStripe)) (ci i64) (si i64) (ns i64)) -> bool
+    (col-nonnull-all-st sts ci si ns))
 
   (def- col-is-int-nn ((tbl c/DwTable) (ci i64)) -> bool
     (let ((sc (c/dwtable-schema tbl)))
@@ -1296,6 +1346,13 @@
                                      (av/dwgrpplan-dom0 gpl) (av/dwgrpplan-dom1 gpl)
                                      (av/dwgrpplan-gty0 gpl) (av/dwgrpplan-gty1 gpl)
                                      fcol f-i32 flo fhi (if (fx< cq 0) ce cq) q-int q-i32 ce cd ct ks)))))))))))
+
+  ;; Columns a D2Q1Plan reads without consulting validity bitmaps: group keys, optional range filter, quantity and the
+  ;; three price columns. A caller that built the plan from untrusted zone maps re-checks these after decoding.
+  (def dw-fast-d2-q1-read-cols ((pl D2Q1Plan)) -> (list i64)
+    (let ((tail (list (d2q1plan-c-qty pl) (d2q1plan-c-ep pl) (d2q1plan-c-disc pl) (d2q1plan-c-tax pl))))
+      (cons (d2q1plan-g0 pl)
+            (cons (d2q1plan-g1 pl) (if (fx< (d2q1plan-fcol pl) 0) tail (cons (d2q1plan-fcol pl) tail))))))
 
   ;; Register-resident 1-pass fused row loop for TPC-H Q1 (i32 qty + i32 filter, 0 stack spill!).
   (def- d2q1-row-q1-filt ((ctx D2Q1Ctx) (g0d i32-vec) (g1d i32-vec) (fd i32-vec) (fhi i64) (sp1 i64)
