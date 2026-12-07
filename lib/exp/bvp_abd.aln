@@ -68,17 +68,15 @@
   (def bvp-f64-ge? ((a f64) (b f64)) -> bool
     (or (f64> a b) (f64= a b)))
 
-  ;; Private unboxed finiteness test for hot loops.
-  (def- finite-f64? ((x f64)) -> bool
-    (f64= (f64- x x) 0.0))
+  ;; Private unboxed finiteness test for hot loops, expanded inline (x - x is exactly 0.0 only for finite x).
+  (defmacro finite-f64? (x) `(let ((ba-x# ,x)) (f64= (f64- ba-x# ba-x#) 0.0)))
 
-  ;; Private unboxed absolute value for hot loops.
-  (def- abs-f64 ((x f64)) -> f64
-    (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Private unboxed magnitude for hot loops, expanded inline as max(x, -x), which compiles to a branchless maxsd
+  ;; instead of a sign branch that mispredicts on mixed-sign data (-0.0 maps to +0.0: callers compare or add it).
+  (defmacro abs-f64 (x) `(let* ((ba-a# ,x) (ba-n# (f64- 0.0 ba-a#))) (if (f64> ba-a# ba-n#) ba-a# ba-n#)))
 
-  ;; Private unboxed <= comparison for hot loops.
-  (def- le-f64? ((a f64) (b f64)) -> bool
-    (or (f64< a b) (f64= a b)))
+  ;; Private unboxed <= comparison for hot loops, expanded inline (false if either operand is NaN).
+  (defmacro le-f64? (a b) `(let ((ba-l# ,a) (ba-r# ,b)) (or (f64< ba-l# ba-r#) (f64= ba-l# ba-r#))))
 
   ;; Scans packed f64 lanes [i, n) for any NaN or infinity.
   (def- vec-finite-loop ((v f64-vec) (i i64) (n i64)) -> bool
@@ -222,21 +220,21 @@
   (def- slice-max-abs ((v f64-vec) (i i64) (end i64) (acc f64)) -> f64
     (if (fx>= i end) acc
       (let* ((x (f64-vec-ref v i))
-             (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+             (ax (abs-f64 x)))
         (slice-max-abs v (fx+ i 1) end (if (f64> ax acc) ax acc)))))
 
   ;; Computes max(|(dr * v[si]) * d-col[ci]|) over [si..send-1] combined with acc.
   (def- slice-equil-max ((v f64-vec) (si i64) (send i64) (dr f64) (d-col f64-vec) (ci i64) (acc f64)) -> f64
     (if (fx>= si send) acc
       (let* ((x (f64* (f64* dr (f64-vec-ref v si)) (f64-vec-ref d-col ci)))
-             (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+             (ax (abs-f64 x)))
         (slice-equil-max v (fx+ si 1) send dr d-col (fx+ ci 1) (if (f64> ax acc) ax acc)))))
 
   ;; Updates column maxima cmax[ci..] with |dr * src[si..send-1]| in place.
   (def- accum-col-max ((src f64-vec) (si i64) (send i64) (dr f64) (cmax !f64-vec) (ci i64)) -> !f64-vec
     (if (fx>= si send) cmax
       (let* ((v (f64* dr (f64-vec-ref src si)))
-             (av (if (f64< v 0.0) (f64- 0.0 v) v))
+             (av (abs-f64 v))
              (cur (f64-vec-ref cmax ci)))
         (accum-col-max src (fx+ si 1) send dr (if (f64> av cur) (f64-vec-set cmax ci av) cmax) (fx+ ci 1)))))
 
@@ -569,6 +567,15 @@
             (elim-col-rows (axpy-row-seg (f64-vec-set p ij mult) (fx+ ij 1) oc-next oc-end mult)
               (fx+ oj cp) end-oj oc-next oc-end c cp piv))))))
 
+  ;; Returns the partial-pivot row of a column scan over rows [r, end-r) whose entries sit at off, off+stride, ...:
+  ;; the first row of largest magnitude that beats best-v, else best-r. Borrows p, so callers keep updating it.
+  (def- piv-scan ((p &f64-vec) (off i64) (stride i64) (r i64) (end-r i64) (best-r i64) (best-v f64)) -> i64
+    (if (fx>= r end-r) best-r
+      (let* ((x (f64-vec-ref p off)) (v (abs-f64 x)))
+        (if (f64> v best-v)
+          (piv-scan p (fx+ off stride) stride (fx+ r 1) end-r r v)
+          (piv-scan p (fx+ off stride) stride (fx+ r 1) end-r best-r best-v)))))
+
   ;; Writes equilibrated final interval block [A_{M-1} | B_{M-1} | C_{M-1}] into rows nk..sf-1 of fin.
   (def- build-final-bottom ((a f64-vec) (b f64-vec) (c f64-vec) (d-row f64-vec) (d-col f64-vec) (fin !f64-vec)
                             (blk i64) (r i64) (m i64) (nk i64) (n i64) (k i64) (sf i64)) -> !f64-vec
@@ -617,19 +624,6 @@
       (r/Ok (make-abdfactor m n k u l fin piv d-row d-col))
       (r/Err "bvp_abd: nonfinite factorization")))
 
-  ;; Scans rows [r, sf) of affine fin to select the partial pivot row for column c.
-  (def- factor-square-piv ((fin !f64-vec) (rs !f64-vec) (piv !i64-vec) (piv-off i64)
-                           (c i64) (r i64) (sf i64) (best-r i64) (best-v f64)
-                           (m i64) (n i64) (k i64) (u f64-vec) (l f64-vec)
-                           (d-row f64-vec) (d-col f64-vec)) -> (r/Result AbdFactor str)
-    (if (fx>= r sf)
-      (factor-square-apply fin rs piv piv-off c best-r sf m n k u l d-row d-col)
-      (let* ((x (f64-vec-ref fin (fx+ (fx* r sf) c)))
-             (v (if (f64< x 0.0) (f64- 0.0 x) x)))
-        (if (f64> v best-v)
-          (factor-square-piv fin rs piv piv-off c (fx+ r 1) sf r v m n k u l d-row d-col)
-          (factor-square-piv fin rs piv piv-off c (fx+ r 1) sf best-r best-v m n k u l d-row d-col)))))
-
   ;; Applies pivot pr to column c of the final square sf x sf matrix and advances to column c+1.
   (def- factor-square-apply ((fin !f64-vec) (rs !f64-vec) (piv !i64-vec) (piv-off i64)
                              (c i64) (pr i64) (sf i64)
@@ -655,7 +649,8 @@
                        (d-row f64-vec) (d-col f64-vec)) -> (r/Result AbdFactor str)
     (if (fx>= c sf)
       (finish-abd-factor m n k u l fin piv d-row d-col)
-      (factor-square-piv fin rs piv piv-off c c sf c -1.0 m n k u l d-row d-col)))
+      (let ((pr (piv-scan fin (fx+ (fx* c sf) c) sf c sf c -1.0)))
+        (factor-square-apply fin rs piv piv-off c pr sf m n k u l d-row d-col))))
 
   ;; Saves bottom nk multiplier rows (rows n..rp-1) for cols 0..n-1 into stride-1 l before shifting.
   (def- save-l-bottom ((ctx AbdCtx) (u !f64-vec) (rs !f64-vec) (l !f64-vec) (piv !i64-vec)
@@ -698,19 +693,6 @@
                ((rs2 !f64-vec) (load-block-rscales r-norm rs1 next-blk nk n)))
           (elim-panel-cols ctx u2 rs2 l piv next-blk 0)))))
 
-  ;; Scans rows [r, rp) of active u_buf window to find the partial pivot row for column col.
-  (def- elim-panel-piv ((ctx AbdCtx) (u !f64-vec) (rs !f64-vec) (l !f64-vec) (piv !i64-vec)
-                        (blk i64) (base-row i64) (col i64) (r i64) (best-r i64) (best-v f64))
-      -> (r/Result AbdFactor str)
-    (let ((rp (at ctx 10)) (cp (at ctx 11)))
-      (if (fx>= r rp)
-        (elim-panel-apply ctx u rs l piv blk base-row col best-r)
-        (let* ((x (f64-vec-ref u (fx+ (fx* (fx+ base-row r) cp) col)))
-               (v (if (f64< x 0.0) (f64- 0.0 x) x)))
-          (if (f64> v best-v)
-            (elim-panel-piv ctx u rs l piv blk base-row col (fx+ r 1) r v)
-            (elim-panel-piv ctx u rs l piv blk base-row col (fx+ r 1) best-r best-v))))))
-
   ;; Applies pivot pr to column col of interval blk directly in place inside u_buf.
   (def- elim-panel-apply ((ctx AbdCtx) (u !f64-vec) (rs !f64-vec) (l !f64-vec) (piv !i64-vec)
                           (blk i64) (base-row i64) (col i64) (pr i64)) -> (r/Result AbdFactor str)
@@ -718,7 +700,7 @@
            (oc (fx* (fx+ base-row col) cp))
            (opr (fx* (fx+ base-row pr) cp))
            (pval (f64-vec-ref u (fx+ opr col)))
-           (pmag (if (f64< pval 0.0) (f64- 0.0 pval) pval))
+           (pmag (abs-f64 pval))
            (scale (f64-vec-ref rs pr)))
       (if (or (not (finite-f64? pval)) (f64= pmag 0.0) (le-f64? pmag (f64* 1.0e-14 scale)))
         (r/Err "bvp_abd: singular Jacobian")
@@ -737,7 +719,9 @@
     (let ((n (at ctx 7)))
       (if (fx>= col n)
         (save-l-bottom ctx u rs l piv blk 0 0)
-        (elim-panel-piv ctx u rs l piv blk (fx* blk n) col col col -1.0))))
+        (let* ((base-row (fx* blk n)) (cp (at ctx 11))
+               (pr (piv-scan u (fx+ (fx* (fx+ base-row col) cp) col) cp col (at ctx 10) col -1.0)))
+          (elim-panel-apply ctx u rs l piv blk base-row col pr)))))
 
   ;; Computes and validates all ABD factor buffer extents against max-lanes before allocation.
   (def- check-abd-extents ((m i64) (n i64) (k i64) (cap i64)) -> (r/Result (vec i64) str)
@@ -1153,18 +1137,6 @@
              (rmax (slice-equil-max mat off (fx+ off dim) dr d-col 0 0.0)))
         (dense-equil-fill mat d-row d-col m1 (f64-vec-set rs r rmax) (fx+ r 1) dim))))
 
-  ;; Scans rows [r, dim) of affine dense mat to find the partial pivot row for column c.
-  (def- dense-lu-piv ((mat !f64-vec) (rs !f64-vec) (piv !i64-vec)
-                      (c i64) (r i64) (dim i64) (best-r i64) (best-v f64))
-      -> (r/Result (pair f64-vec i64-vec) str)
-    (if (fx>= r dim)
-      (dense-lu-apply mat rs piv c best-r dim)
-      (let* ((x (f64-vec-ref mat (fx+ (fx* r dim) c)))
-             (v (if (f64< x 0.0) (f64- 0.0 x) x)))
-        (if (f64> v best-v)
-          (dense-lu-piv mat rs piv c (fx+ r 1) dim r v)
-          (dense-lu-piv mat rs piv c (fx+ r 1) dim best-r best-v)))))
-
   ;; Applies pivot pr to column c of affine dense mat and advances to column c+1.
   (def- dense-lu-apply ((mat !f64-vec) (rs !f64-vec) (piv !i64-vec) (c i64) (pr i64) (dim i64))
       -> (r/Result (pair f64-vec i64-vec) str)
@@ -1191,7 +1163,8 @@
       -> (r/Result (pair f64-vec i64-vec) str)
     (if (fx>= c dim)
       (finish-dense-lu mat piv)
-      (dense-lu-piv mat rs piv c c dim c -1.0)))
+      (let ((pr (piv-scan mat (fx+ (fx* c dim) c) dim c dim c -1.0)))
+        (dense-lu-apply mat rs piv c pr dim))))
 
   ;; Computes exact power-of-two row scales for mat * Dc, rejecting zero rows.
   (def- dense-drow-col ((mat f64-vec) (d-col f64-vec) (dr !f64-vec) (r i64) (dim i64)) -> (r/Result f64-vec str)

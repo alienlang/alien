@@ -76,6 +76,10 @@
   ;; Type-refining cast invoked strictly after dynamic runtime representation checks.
   (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
+  ;; Identity on f64 that hands an integrand's boxed return to the caller as a raw value, so the finiteness checks
+  ;; and weighted sums applied to it do not re-box every intermediate result.
+  (def- rawf ((x f64)) -> f64 x)
+
   ;; Unboxes an already fixnump-verified exact integer to i64.
   (def- to-fx ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
 
@@ -216,16 +220,16 @@
            (fl (f64* (f64* 50.0 (eps-f64)) resabs)))
       (if (and (f64> resabs (f64/ (uflow-f64) (f64* 50.0 (eps-f64)))) (f64> fl e1)) fl e1)))
 
-  ;; Weighted symmetric deviation w * (|f1 - mean| + |f2 - mean|).
-  (def- dev2 ((w f64) (f1 f64) (f2 f64) (mean f64)) -> f64
-    (f64* w (f64+ (ab (f64- f1 mean)) (ab (f64- f2 mean)))))
+  ;; Weighted symmetric deviation w * (|f1 - mean| + |f2 - mean|), expanded inline in the panel sums (arguments
+  ;; are literals or variables).
+  (defmacro dev2 (w f1 f2 mean) `(f64* ,w (f64+ (ab (f64- ,f1 ,mean)) (ab (f64- ,f2 ,mean)))))
 
   ;; Single unboxed 15-point Gauss-Kronrod (G7-K15) panel returning (val err resabs resasc finite-ok).
   (def quad-gk15-raw ((f QuadFn) (a f64) (b f64)) -> (values f64 f64 f64 f64 bool)
     (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b)))
            (h (f64- (f64* 0.5 b) (f64* 0.5 a)))
            (dh (ab h))
-           (fc (f c))
+           (fc (rawf (f c)))
            (u0 (f64* h 0.991455371120812639206854697526329))
            (u1 (f64* h 0.949107912342758524526189684047851))
            (u2 (f64* h 0.864864423359769072789712788640926))
@@ -233,13 +237,13 @@
            (u4 (f64* h 0.586087235467691130294144845693013))
            (u5 (f64* h 0.405845151377397166906606412076961))
            (u6 (f64* h 0.207784955007898467600689403773245))
-           (a0 (f (f64- c u0))) (b0 (f (f64+ c u0)))
-           (a1 (f (f64- c u1))) (b1 (f (f64+ c u1)))
-           (a2 (f (f64- c u2))) (b2 (f (f64+ c u2)))
-           (a3 (f (f64- c u3))) (b3 (f (f64+ c u3)))
-           (a4 (f (f64- c u4))) (b4 (f (f64+ c u4)))
-           (a5 (f (f64- c u5))) (b5 (f (f64+ c u5)))
-           (a6 (f (f64- c u6))) (b6 (f (f64+ c u6)))
+           (a0 (rawf (f (f64- c u0)))) (b0 (rawf (f (f64+ c u0))))
+           (a1 (rawf (f (f64- c u1)))) (b1 (rawf (f (f64+ c u1))))
+           (a2 (rawf (f (f64- c u2)))) (b2 (rawf (f (f64+ c u2))))
+           (a3 (rawf (f (f64- c u3)))) (b3 (rawf (f (f64+ c u3))))
+           (a4 (rawf (f (f64- c u4)))) (b4 (rawf (f (f64+ c u4))))
+           (a5 (rawf (f (f64- c u5)))) (b5 (rawf (f (f64+ c u5))))
+           (a6 (rawf (f (f64- c u6)))) (b6 (rawf (f (f64+ c u6))))
            (ok (and (fin fc) (fin a0) (fin b0) (fin a1) (fin b1) (fin a2) (fin b2)
                     (fin a3) (fin b3) (fin a4) (fin b4) (fin a5) (fin b5) (fin a6) (fin b6))))
       (if (not ok)
@@ -285,17 +289,17 @@
 
   ;; Single unboxed 21-point Gauss-Kronrod (G10-K21) panel, exact through degree 31.
   (def quad-gk21-raw ((f QuadFn) (a f64) (b f64)) -> (values f64 f64 f64 f64 bool)
-    (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b))) (h (f64- (f64* 0.5 b) (f64* 0.5 a))) (dh (ab h)) (fc (f c))
+    (let* ((c (f64+ (f64* 0.5 a) (f64* 0.5 b))) (h (f64- (f64* 0.5 b) (f64* 0.5 a))) (dh (ab h)) (fc (rawf (f c)))
            (u0 (f64* h 0.995657163025808080735527280689003)) (u1 (f64* h 0.973906528517171720077964012084452))
            (u2 (f64* h 0.930157491355708226001207180059508)) (u3 (f64* h 0.865063366688984510732096688423493))
            (u4 (f64* h 0.780817726586416897063717578345042)) (u5 (f64* h 0.679409568299024406234327365114874))
            (u6 (f64* h 0.562757134668604683339000099272694)) (u7 (f64* h 0.433395394129247190799265943165784))
            (u8 (f64* h 0.294392862701460198131126603103866)) (u9 (f64* h 0.148874338981631210884826001129720))
-           (a0 (f (f64- c u0))) (b0 (f (f64+ c u0))) (a1 (f (f64- c u1))) (b1 (f (f64+ c u1)))
-           (a2 (f (f64- c u2))) (b2 (f (f64+ c u2))) (a3 (f (f64- c u3))) (b3 (f (f64+ c u3)))
-           (a4 (f (f64- c u4))) (b4 (f (f64+ c u4))) (a5 (f (f64- c u5))) (b5 (f (f64+ c u5)))
-           (a6 (f (f64- c u6))) (b6 (f (f64+ c u6))) (a7 (f (f64- c u7))) (b7 (f (f64+ c u7)))
-           (a8 (f (f64- c u8))) (b8 (f (f64+ c u8))) (a9 (f (f64- c u9))) (b9 (f (f64+ c u9)))
+           (a0 (rawf (f (f64- c u0)))) (b0 (rawf (f (f64+ c u0)))) (a1 (rawf (f (f64- c u1)))) (b1 (rawf (f (f64+ c u1))))
+           (a2 (rawf (f (f64- c u2)))) (b2 (rawf (f (f64+ c u2)))) (a3 (rawf (f (f64- c u3)))) (b3 (rawf (f (f64+ c u3))))
+           (a4 (rawf (f (f64- c u4)))) (b4 (rawf (f (f64+ c u4)))) (a5 (rawf (f (f64- c u5)))) (b5 (rawf (f (f64+ c u5))))
+           (a6 (rawf (f (f64- c u6)))) (b6 (rawf (f (f64+ c u6)))) (a7 (rawf (f (f64- c u7)))) (b7 (rawf (f (f64+ c u7))))
+           (a8 (rawf (f (f64- c u8)))) (b8 (rawf (f (f64+ c u8)))) (a9 (rawf (f (f64- c u9)))) (b9 (rawf (f (f64+ c u9))))
            (ok (and (fin fc) (fin a0) (fin b0) (fin a1) (fin b1) (fin a2) (fin b2) (fin a3) (fin b3)
                     (fin a4) (fin b4) (fin a5) (fin b5) (fin a6) (fin b6) (fin a7) (fin b7)
                     (fin a8) (fin b8) (fin a9) (fin b9))))
@@ -985,7 +989,7 @@
       (let ((u (f64/ (f64- 1.0 t0) t0)))
         (if (not (fin u))
           (f64/ 0.0 0.0)
-          (let ((fp (f u)) (fm (f (f64- 0.0 u))))
+          (let ((fp (rawf (f u))) (fm (rawf (f (f64- 0.0 u)))))
             (if (and (fin fp) (fin fm))
               (inv-t2-scale (f64+ fp fm) t0)
               (f64/ 0.0 0.0)))))))
