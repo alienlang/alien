@@ -274,9 +274,59 @@
                   (result/err-p (f/prox-fista-lasso big zero 1 1 1e-200 1e-12 20 l)))))
     (make-audit ok (cat "H2 nonrepresentable scales rejected=" (str ok) " ") nil)))
 
+;; Exact IEEE lane equality over [i, n), including the sign of zero.
+(def- same-lanes ((a f64-vec) (b f64-vec) (i i64) (n i64)) -> bool
+  (or (fx>= i n) (and (equal (f64->bits (at a i)) (f64->bits (at b i))) (same-lanes a b (fx+ i 1) n))))
+
+;; Every lane from i on is +0.0.
+(def- zero-tail ((a f64-vec) (i i64)) -> bool
+  (or (fx>= i (len a)) (and (equal (f64->bits (at a i)) 0) (zero-tail a (fx+ i 1)))))
+
+;; C1 reproducer: a zero distance takes the peak's sign, so with a -0.0 peak the +0.0 lane's distance is -0.0.
+;; The radix path (4096+ lanes) must order it with the other zeros, giving exactly the heapsort path's result.
+(def- review-signed-zero ((l p/ProxLimits)) -> Audit
+  (let* ((nz (f64* -1.0 0.0))
+         (big (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4096 -2.0) 0 0.0) 1 nz) 2 -0.1) 3 -0.5))
+         (small (f64-vec-from-list (list 0.0 nz -0.1 -0.5))))
+    (match (p/proj-simplex big 1.0 l)
+      ((result/Err e) (make-audit nil (cat "C1 signed-zero simplex rejected: " e " ") nil))
+      ((result/Ok x)
+       (match (p/proj-simplex small 1.0 l)
+         ((result/Err e) (make-audit nil (cat "C1 four-lane simplex rejected: " e " ") nil))
+         ((result/Ok y)
+          (let ((ok (and (same-lanes x y 0 4) (zero-tail x 4))))
+            (make-audit ok (cat "C1 signed-zero radix=heap " (str ok) " ") (list (lanes x))))))))))
+
+;; Deterministic lanes with many ties and zeros for the sort cap guard.
+(def- cap-data ((i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out (cap-data (fx+ i 1) n (f64-vec-set out i (f64/ (f64 (fx- (fxmod (fx* i 7919) 61) 30)) 8.0)))))
+
+;; H2 cap guard: a lane cap below the radix workspace (2 n + 12288) selects the heapsort, and both sorts must
+;; give the same simplex and l1-ball projections bit for bit.
+(def- review-sort-cap ((l p/ProxLimits)) -> Audit
+  (let ((x (cap-data 0 4096 (f64-vec-make 4096 0.0))))
+    (match (p/prox-limits 8192 20000)
+      ((result/Err e) (make-audit nil (cat "H2 limits rejected: " e " ") nil))
+      ((result/Ok tight)
+       (match (p/proj-simplex x 7.0 l)
+         ((result/Err e) (make-audit nil (cat "H2 simplex rejected: " e " ") nil))
+         ((result/Ok a)
+          (match (p/proj-simplex x 7.0 tight)
+            ((result/Err e) (make-audit nil (cat "H2 capped simplex rejected: " e " ") nil))
+            ((result/Ok b)
+             (match (p/proj-l1-ball x 7.0 l)
+               ((result/Err e) (make-audit nil (cat "H2 l1 ball rejected: " e " ") nil))
+               ((result/Ok c)
+                (match (p/proj-l1-ball x 7.0 tight)
+                  ((result/Err e) (make-audit nil (cat "H2 capped l1 ball rejected: " e " ") nil))
+                  ((result/Ok d)
+                   (let ((ok (and (same-lanes a b 0 4096) (same-lanes c d 0 4096))))
+                     (make-audit ok (cat "H2 sort cap guard " (str ok) " ") (list (lanes a) (lanes c))))))))))))))))
+
 ;; Include the original review reproducers in the architecture parity transcript.
 (def- review-report ((l p/ProxLimits)) -> Audit
-  (join (join (review-mass l 5000 nil -0.7) (join (review-mass l 5000 t -0.3) (review-mass l 262144 t 0.01)))
+  (join (join (join (review-mass l 5000 nil -0.7) (join (review-mass l 5000 t -0.3) (review-mass l 262144 t 0.01)))
+              (join (review-signed-zero l) (review-sort-cap l)))
         (join (review-scale l 1e-170 1e-170 "H2 uniform")
               (join (review-scale l 1e-100 1e-230 "H2 mixed") (review-unrepresentable l)))))
 
