@@ -1,0 +1,652 @@
+;;; Exact nonzero-winding overlay on homogeneous integer points. No snapped intersections.
+(module exp.poly2d_bool
+  (import result :as r)
+  (import exp.rational :as q)
+  (export Point Ring Polygon Poly2dLimits poly2d-limits poly2d-default-limits poly2d-budget?
+          poly2d-point poly2d-point? poly2d-xy poly2d-from-f64 poly2d-valid?
+          poly2d-union poly2d-intersection poly2d-difference poly2d-xor poly2d-simplify
+          poly2d-location poly2d-location-batch poly2d-winding poly2d-signed-area poly2d-area poly2d-centroid poly2d-perimeter
+          poly2d-perimeter-terms poly2d-trapezoids)
+
+  ;; A point [X,Y,W] represents (X/W,Y/W), with W > 0 and primitive integer lanes.
+  (type Point (vec int))
+  (type Ring (vec Point))
+  (type Polygon (vec Ring))
+
+  ;; Input vertex count, intermediate/output point count and work budget, respectively.
+  (struct Poly2dLimits (vertices int) (pieces int) (work int))
+
+  ;; Check a runtime allocation budget before it is narrowed or multiplied.
+  (def- (bound? a) ((x a)) -> bool
+    (and (fixnump x) (let ((i (fx+ x 0))) (and (fx>= i 1) (fx<= i 33554432)))))
+
+  ;; Allocate a checked policy; wide scalars are rejected rather than coerced.
+  (def poly2d-limits ((vertices int) (pieces int) (work int)) -> (r/Result Poly2dLimits str)
+    (if (and (bound? vertices) (bound? pieces) (bound? work))
+      (r/Ok (make-poly2dlimits vertices pieces work))
+      (r/Err "poly2d: invalid limits")))
+
+  ;; Moderate input and output bounds, with a separate overlay work ceiling.
+  (def poly2d-default-limits () -> Poly2dLimits (make-poly2dlimits 8192 262144 33554432))
+
+  ;; Inspect the ordinary tagged-vector representation without invoking generated readers.
+  (def- (limits? a) ((l a)) -> bool
+    (and (vecp l) (fx= (len l) 4) (eq (at l 0) '__struct_exp.poly2d_bool/poly2dlimits)
+         (bound? (at l 1)) (bound? (at l 2)) (bound? (at l 3))))
+
+  ;; The raw lane is only read after validating all three budgets.
+  (def- (limit a) ((l a) (i i64)) -> i64
+    (if (vecp l) (let ((v (at l i))) (if (fixnump v) (fx+ v 0) 0)) 0))
+
+  ;; Recheck a policy and requested upper bounds before allocating derived geometry.
+  (def (poly2d-budget? a) ((l a) (vertices int) (pieces int) (work int)) -> bool
+    (and (limits? l) (fixnump vertices) (fixnump pieces) (fixnump work)
+         (>= vertices 0) (>= pieces 0) (>= work 0)
+         (<= vertices (limit l 1)) (<= pieces (limit l 2)) (<= work (limit l 3))))
+
+  ;; Build an exact power of two without narrowing the product to a fixnum.
+  (def- power2 ((n i64)) -> int
+    (if (fx< n 60) (fxshl 1 n)
+      (let* ((h (power2 (fxshr n 1))) (s (* h h))) (if (fx= (fxand n 1) 0) s (* 2 s)))))
+
+  ;; Refuse pathological integer lanes before gcd or arithmetic on untrusted input.
+  (def- (lane? a) ((x a)) -> bool
+    (or (fixnump x) (and (integerp x) (let ((b (power2 8192))) (and (< x b) (> x (- 0 b)))))))
+
+  ;; Deep validation of the untagged point representation, including forged reader data.
+  (def (poly2d-point? a) ((p a)) -> bool
+    (and (vecp p) (fx= (len p) 3)
+         (let ((x (at p 0)) (y (at p 1)) (w (at p 2)))
+           (and (lane? x) (lane? y) (lane? w) (integerp w) (> w 0)
+                (integerp x) (integerp y) (= (q/igcd (q/igcd x y) w) 1)))))
+
+  ;; Normalize so that equal rational points have identical keys in the boundary graph.
+  (def- point ((x int) (y int) (w int)) -> Point
+    (let* ((g (q/igcd (q/igcd x y) w)) (d (if (< w 0) (- 0 g) g)))
+      (if (= d 1) (vec x y w) (vec (/ x d) (/ y d) (/ w d)))))
+
+  ;; Give known-positive rational denominators to the canonical fraction kernel.
+  (def- frac ((n int) (d int)) -> q/Rat
+    (match (q/rat-make n d) ((r/Ok v) v) ((r/Err _) (q/rat-zero))))
+
+  ;; Combine two canonical fractions in one homogeneous coordinate triple.
+  (def- from-rats ((x q/Rat) (y q/Rat)) -> Point
+    (let* ((w (q/ilcm (q/rat-den x) (q/rat-den y))))
+      (vec (* (q/rat-num x) (/ w (q/rat-den x))) (* (q/rat-num y) (/ w (q/rat-den y))) w)))
+
+  ;; Lift the original IEEE-754 bits exactly; nonfinite input yields Err.
+  (def poly2d-point ((x f64) (y f64)) -> (r/Result Point str)
+    (match (q/rat-from-f64 x)
+      ((r/Err _) (r/Err "poly2d: nonfinite point"))
+      ((r/Ok a) (match (q/rat-from-f64 y)
+        ((r/Err _) (r/Err "poly2d: nonfinite point"))
+        ((r/Ok b) (r/Ok (from-rats a b)))))))
+
+  ;; Narrow only after all three point lanes have been validated.
+  (def- (as-point a) ((p a)) -> Point (let ((v (if (eq 0 1) 0 p))) v))
+
+  ;; Round each exact coordinate once. Conversion overflow is not a valid point result.
+  (def (poly2d-xy a) ((p a)) -> (r/Result f64-vec str)
+    (if (not (poly2d-point? p)) (r/Err "poly2d: invalid point")
+      (let* ((v (as-point p)) (w (at v 2)))
+        (match (q/rat-to-f64 (frac (at v 0) w))
+          ((r/Err e) (r/Err e))
+          ((r/Ok x) (match (q/rat-to-f64 (frac (at v 1) w))
+            ((r/Err e) (r/Err e)) ((r/Ok y) (r/Ok (f64-vec-from-list (list x y))))))))))
+
+  ;; Exact sign of one integer without dependence on fixnum width.
+  (def- sign ((x int)) -> i64 (cond ((< x 0) -1) ((> x 0) 1) (t 0)))
+
+  ;; Compare a Cartesian lane without division or rounding.
+  (def- lane-cmp ((a Point) (b Point) (k i64)) -> i64
+    (let ((u (at a 2)) (v (at b 2)) (x (at a k)) (y (at b k)))
+      (if (= u v) (sign (- x y)) (sign (- (* x v) (* y u))))))
+
+  ;; Order by x and then y, including fractional intersections.
+  (def- point-cmp ((a Point) (b Point)) -> i64
+    (let ((s (lane-cmp a b 0))) (if (fx= s 0) (lane-cmp a b 1) s)))
+
+  ;; Compare a point to a directed line (homogeneous cross product of its endpoints).
+  (def- side ((l Point) (p Point)) -> i64
+    (sign (+ (+ (* (at l 0) (at p 0)) (* (at l 1) (at p 1))) (* (at l 2) (at p 2)))))
+
+  ;; A homogeneous cross product works for point-to-line and line-to-point conversion.
+  (def- cross3 ((a Point) (b Point)) -> Point
+    (vec (- (* (at a 1) (at b 2)) (* (at a 2) (at b 1)))
+         (- (* (at a 2) (at b 0)) (* (at a 0) (at b 2)))
+         (- (* (at a 0) (at b 1)) (* (at a 1) (at b 0)))))
+
+  ;; Allow zero algebraic area for self-crossings, but reject entirely collinear rings.
+  (def- has-turn? ((v Ring) (line Point) (i i64)) -> bool
+    (and (fx< i (len v)) (or (not (fx= 0 (side line (at v i)))) (has-turn? v line (fx+ i 1)))))
+
+  ;; Repeated vertices are harmless; find a ray with nonzero length for the collinearity test.
+  (def- ring-turn? ((v Ring) (a Point) (i i64)) -> bool
+    (and (fx< i (len v))
+         (let ((b (at v i)))
+           (if (equal a b) (ring-turn? v a (fx+ i 1)) (has-turn? v (cross3 a b) (fx+ i 1))))))
+
+  ;; Check lanes before doing any exact arithmetic on a reader-supplied ring.
+  (def- (ring-points? a) ((v (vec a)) (i i64)) -> bool
+    (or (fx= i (len v)) (and (poly2d-point? (at v i)) (ring-points? v (fx+ i 1)))))
+
+  ;; Narrow the elements only after their full shape has been checked.
+  (def- (as-ring a) ((v a)) -> Ring (let ((x (if (eq 0 1) 0 v))) x))
+
+  ;; Treat the length sum as a single budget across all components and holes.
+  (def- (count-points a) ((v (vec a)) (i i64) (left i64) (n i64)) -> i64
+    (if (fx= i (len v)) n
+      (let ((ring (at v i)))
+        (if (not (vecp ring)) -1
+          (let ((k (len ring)))
+            (if (or (fx< k 3) (fx> k left) (not (ring-points? ring 0))
+                    (not (ring-turn? (as-ring ring) (at (as-ring ring) 0) 1))) -1
+              (count-points v (fx+ i 1) (fx- left k) (fx+ n k))))))))
+
+  ;; Check polygon shape, lane precision, ring degeneracy and the shared input budget.
+  (def (poly2d-valid? a b) ((v a) (l b)) -> bool
+    (and (limits? l) (vecp v) (fx<= (len v) (limit l 1))
+         (fx>= (count-points v 0 (limit l 1) 0) 0)))
+
+  ;; Narrow a fully checked polygon for hot loops, without an element guard on each edge.
+  (def- (as-polygon a) ((v a)) -> Polygon (let ((x (if (eq 0 1) 0 v))) x))
+
+  ;; Fill a single uniquely owned output vector, independent of the native argument count.
+  (def- (fill-vec a) ((xs (list a)) (v (!vec a)) (i i64)) -> (vec a)
+    (if (null xs) v (fill-vec (cdr xs) (put v i (car xs)) (fx+ i 1))))
+
+  ;; The callers count and bound elements before collecting them.
+  (def- (to-vec a) ((xs (list a)) (zero a)) -> (vec a)
+    (fill-vec xs (vec-make (len xs) zero) 0))
+
+  ;; Reject packed rings with partial coordinate pairs before allocating exact vertices.
+  (def- (packed-count? a) ((rs (vec a)) (i i64) (left i64)) -> bool
+    (or (fx= i (len rs))
+        (let ((v (at rs i)))
+          (and (f64-vecp v)
+               (let* ((n (len v)) (k (fxshr n 1)))
+                 (and (fx>= k 3) (fx<= k left) (fx= (fxand n 1) 0)
+                      (packed-count? rs (fx+ i 1) (fx- left k))))))))
+
+  ;; Convert packed ring coordinates using exact dyadic lifting.
+  (def- lift-ring ((v f64-vec) (i i64) (out (list Point))) -> (r/Result Ring str)
+    (if (fx< i 0)
+      (let ((ring (to-vec out (vec 0 0 1))))
+        (if (ring-turn? ring (at ring 0) 1) (r/Ok ring) (r/Err "poly2d: collinear ring")))
+      (match (poly2d-point (f64-vec-ref v i) (f64-vec-ref v (fx+ i 1)))
+        ((r/Err e) (r/Err e))
+        ((r/Ok p) (lift-ring v (fx- i 2) (cons p out))))))
+
+  ;; Convert a preflighted ring vector in input order.
+  (def- lift-rings ((v (vec f64-vec)) (i i64) (out (list Ring))) -> (r/Result Polygon str)
+    (if (fx< i 0) (r/Ok (to-vec out (vec)))
+      (let ((ring (at v i)))
+        (match (lift-ring ring (fx- (len ring) 2) nil)
+          ((r/Err e) (r/Err e)) ((r/Ok p) (lift-rings v (fx- i 1) (cons p out)))))))
+
+  ;; Narrow packed rings only after checking every element with f64-vecp.
+  (def- (as-packed a) ((v a)) -> (vec f64-vec) (let ((x (if (eq 0 1) 0 v))) x))
+
+  ;; Construct a polygon from a vector of packed binary64 rings, without changing winding.
+  (def (poly2d-from-f64 a b) ((rings a) (l b)) -> (r/Result Polygon str)
+    (if (and (limits? l) (vecp rings) (fx<= (len rings) (limit l 1)) (packed-count? rings 0 (limit l 1)))
+      (lift-rings (as-packed rings) (fx- (len (as-packed rings)) 1) nil)
+      (r/Err "poly2d: invalid or oversized input rings")))
+
+  ;; Stable merge is independent of the map seed and preserves exact ties.
+  (def- (merge-lists a) ((xs (list a)) (ys (list a)) (le (fn (a a) bool)) (out (list a))) -> (list a)
+    (cond ((null xs) (append (reverse out) ys)) ((null ys) (append (reverse out) xs))
+          ((le (car xs) (car ys)) (merge-lists (cdr xs) ys le (cons (car xs) out)))
+          (t (merge-lists xs (cdr ys) le (cons (car ys) out)))))
+
+  ;; Sort a bounded prefix and return the rest without indexing a linked list.
+  (def- (sort-prefix a) ((xs (list a)) (n i64) (le (fn (a a) bool))) -> (values (list a) (list a))
+    (cond ((fx= n 0) (values nil xs)) ((fx= n 1) (values (list (car xs)) (cdr xs)))
+          (t (let ((h (fxshr n 1)))
+               (bind (u rest) (sort-prefix xs h le)
+                 (bind (v tail) (sort-prefix rest (fx- n h) le)
+                   (values (merge-lists u v le nil) tail)))))))
+
+  ;; Sort exact event keys once per sweep, then use stable traversal orders.
+  (def- (sort-list a) ((xs (list a)) (le (fn (a a) bool))) -> (list a)
+    (bind (sorted _) (sort-prefix xs (len xs) le) sorted))
+
+  ;; Source segments are stored lexicographically, with a separate original direction.
+  (struct Edge (lo Point) (hi Point) (line Point) (dir i64) (operand i64))
+
+  ;; Build the original directed boundary, ignoring repeated consecutive points.
+  (def- ring-edges ((ring Ring) (i i64) (prev Point) (which i64) (out (list Edge))) -> (list Edge)
+    (if (fx= i (len ring)) out
+      (let* ((p (at ring i)) (o (point-cmp prev p)))
+        (ring-edges ring (fx+ i 1) p which
+          (cond ((fx< o 0) (cons (make-edge prev p (cross3 prev p) 1 which) out))
+                ((fx> o 0) (cons (make-edge p prev (cross3 p prev) -1 which) out)) (t out))))))
+
+  ;; Flatten the rings but retain operand identity for the two winding counters.
+  (def- edges ((poly Polygon) (i i64) (which i64) (out (list Edge))) -> (list Edge)
+    (if (fx= i (len poly)) out
+      (let ((v (at poly i))) (edges poly (fx+ i 1) which (ring-edges v 0 (at v -1) which out)))))
+
+  ;; Closed segment extent when the caller has already checked collinearity.
+  (def- between? ((p Point) (a Point) (b Point)) -> bool
+    (and (fx>= (point-cmp p a) 0) (fx<= (point-cmp p b) 0)))
+
+  ;; Accumulate signed winding and explicit incidence. Most edges miss the query's row.
+  (def- locate ((es (list Edge)) (p Point) (w i64) (hit bool)) -> (pair i64 bool)
+    (if (null es) (cons w hit)
+      (let* ((e (car es)) (a (edge-lo e)) (b (edge-hi e)) (y0 (lane-cmp a p 1)) (y1 (lane-cmp b p 1)))
+        (cond ((or (and (fx< y0 0) (fx< y1 0)) (and (fx> y0 0) (fx> y1 0))) (locate (cdr es) p w hit))
+              ((fx< (lane-cmp b p 0) 0) (locate (cdr es) p w hit))
+              (t (let* ((s (side (edge-line e) p))
+                        (d (cond ((and (fx<= y0 0) (fx> y1 0) (fx> s 0)) (edge-dir e))
+                                 ((and (fx<= y1 0) (fx> y0 0) (fx< s 0)) (fx- 0 (edge-dir e))) (t 0))))
+                   (locate (cdr es) p (fx+ w d) (or hit (and (fx= s 0) (between? p a b))))))))))
+
+  ;; Return (winding . touches-source-edge); use location on regularized output for set boundaries.
+  (def (poly2d-winding a b c) ((poly a) (p b) (l c)) -> (r/Result (pair int bool) str)
+    (if (and (poly2d-point? p) (poly2d-valid? poly l))
+      (let ((z (locate (edges (as-polygon poly) 0 0 nil) (as-point p) 0 nil))) (r/Ok (cons (car z) (cdr z))))
+      (r/Err "poly2d: invalid location query")))
+
+  ;; Distinguish edge/vertex hits from both interiors and exteriors.
+  (def (poly2d-location a b c) ((poly a) (p b) (l c)) -> (r/Result sym str)
+    (match (poly2d-winding poly p l)
+      ((r/Err e) (r/Err e))
+      ((r/Ok z) (r/Ok (cond ((cdr z) 'boundary) ((= (car z) 0) 'outside) (t 'inside))))))
+
+  ;; Classify one query against precomputed directed edges.
+  (def- location ((es (list Edge)) (p Point)) -> sym
+    (let ((z (locate es p 0 nil)))
+      (cond ((cdr z) 'boundary) ((fx= (car z) 0) 'outside) (t 'inside))))
+
+  ;; Narrow the already checked point batch before entering the intersection loop.
+  (def- (as-points a) ((p a)) -> (vec Point) (let ((v (if (eq 0 1) 0 p))) v))
+
+  ;; Materialize locations using one shared edge list and one unique output vector.
+  (def- locations ((es (list Edge)) (ps (vec Point)) (i i64) (out (!vec sym))) -> (vec sym)
+    (if (fx= i (len ps)) out
+      (locations es ps (fx+ i 1) (put out i (location es (at ps i))))))
+
+  ;; Batched point location checks the geometry and query sizes before allocating the result.
+  (def (poly2d-location-batch a p l) ((poly a) (queries p) (limits l)) -> (r/Result (vec sym) str)
+    (if (and (poly2d-valid? poly limits) (vecp queries) (poly2d-budget? limits 0 (len queries) (len queries))
+             (ring-points? queries 0))
+      (let* ((v (as-polygon poly)) (n (count-points v 0 (limit limits 1) 0)) (ps (as-points queries)))
+        (if (poly2d-budget? limits n (len ps) (* n (len ps)))
+          (r/Ok (locations (edges v 0 0 nil) ps 0 (vec-make (len ps) 'outside)))
+          (r/Err "poly2d: location budget exceeded")))
+      (r/Err "poly2d: invalid location batch")))
+
+  ;; One active interval together with all of its known split points.
+  (struct Cut (edge Edge) (points (list Point)))
+
+  ;; Insert the other segment's endpoints when they lie on this collinear interval.
+  (def- collinear-cuts ((e Edge) (f Edge) (ps (list Point))) -> (list Point)
+    (let* ((a (edge-lo f)) (b (edge-hi f)) (lo (edge-lo e)) (hi (edge-hi e))
+           (xs (if (and (fx< (point-cmp lo a) 0) (fx< (point-cmp a hi) 0)) (cons a ps) ps)))
+      (if (and (fx< (point-cmp lo b) 0) (fx< (point-cmp b hi) 0)) (cons b xs) xs)))
+
+  ;; Intersection of two lines with nonzero determinant, kept as a canonical rational.
+  (def- meet ((a Point) (b Point)) -> Point
+    (let ((v (cross3 a b))) (point (at v 0) (at v 1) (at v 2))))
+
+  ;; Compare signs without multiplying approximate determinants.
+  (def- straddles? ((a i64) (b i64)) -> bool (fx<= (fx* a b) 0))
+
+  ;; An endpoint touch cuts only the segment containing that point in its relative interior.
+  (def- add-interior ((p Point) (e Edge) (v (list Point))) -> (list Point)
+    (if (or (equal p (edge-lo e)) (equal p (edge-hi e))) v (cons p v)))
+
+  ;; Exact narrow phase, including overlapping segments in either direction.
+  (def- split-pair ((e Edge) (f Edge) (xs (list Point)) (ys (list Point))) -> (pair (list Point) (list Point))
+    (let* ((a (side (edge-line e) (edge-lo f))) (b (side (edge-line e) (edge-hi f))))
+      (cond ((and (fx= a 0) (fx= b 0)) (cons (collinear-cuts e f xs) (collinear-cuts f e ys)))
+            ((not (straddles? a b)) (cons xs ys))
+            (t (let ((c (side (edge-line f) (edge-lo e))) (d (side (edge-line f) (edge-hi e))))
+                 (if (not (straddles? c d)) (cons xs ys)
+                   (let ((p (cond ((fx= a 0) (edge-lo f)) ((fx= b 0) (edge-hi f))
+                                  ((fx= c 0) (edge-lo e)) ((fx= d 0) (edge-hi e))
+                                  (t (meet (edge-line e) (edge-line f))))))
+                     (cons (add-interior p e xs) (add-interior p f ys)))))))))
+
+  ;; Prefix sharing tells how many split slots a single pair used (at most two per edge).
+  (def- added ((xs (list Point)) (prior (list Point))) -> i64
+    (cond ((eq xs prior) 0) ((eq (cdr xs) prior) 1) (t 2)))
+
+  ;; Advance the x-interval sweep, retiring closed intervals only after their last possible touch.
+  (def- sweep-active ((e Edge) (xs (list Point)) (active (list Cut)) (live (list Cut)) (done (list Cut)) (left i64))
+      -> (values (list Cut) (list Cut) i64)
+    (cond ((fx< left 0) (values nil nil -1))
+          ((null active) (values (cons (make-cut e xs) live) done left))
+          (t (let* ((a (car active)) (f (cut-edge a)))
+               (if (fx< (lane-cmp (edge-hi f) (edge-lo e) 0) 0)
+                 (sweep-active e xs (cdr active) live (cons a done) left)
+                 (let* ((ps (cut-points a)) (s (split-pair e f xs ps))
+                        (k (fx- left (fx+ (added (car s) xs) (added (cdr s) ps)))))
+                   (sweep-active e (car s) (cdr active) (cons (make-cut f (cdr s)) live) done k)))))))
+
+  ;; Enumerate only pairs whose closed x intervals overlap. Dense fronts can be quadratic.
+  (def- sweep ((es (list Edge)) (live (list Cut)) (done (list Cut)) (left i64)) -> (r/Result (list Cut) str)
+    (cond ((fx< left 0) (r/Err "poly2d: split event budget exceeded"))
+          ((null es) (r/Ok (append live done)))
+          (t (let ((e (car es)))
+               (bind (next finished k) (sweep-active e (list (edge-lo e) (edge-hi e)) live nil done left)
+                 (sweep (cdr es) next finished k))))))
+
+  ;; Cut fragments are undirected until the adjacent winding states have been evaluated.
+  (type Piece (pair Point Point))
+
+  ;; Emit a sorted edge's subsegments exactly once per split location.
+  (def- split-edge ((ps (list Point)) (prev Point) (out (list Piece)) (left i64)) -> (pair i64 (list Piece))
+    (cond ((null ps) (cons left out))
+          ((equal prev (car ps)) (split-edge (cdr ps) prev out left))
+          ((fx<= left 0) (cons -1 nil))
+          (t (split-edge (cdr ps) (car ps) (cons (cons prev (car ps)) out) (fx- left 1)))))
+
+  ;; Bound fragments as they are generated, not after building an oversized workspace.
+  (def- pieces ((cuts (list Cut)) (out (list Piece)) (left i64)) -> (pair i64 (list Piece))
+    (if (or (null cuts) (fx< left 0)) (cons left out)
+      (let* ((ps (sort-list (cut-points (car cuts)) (lambda ((a Point) (b Point)) -> bool (fx<= (point-cmp a b) 0))))
+             (next (split-edge (cdr ps) (car ps) out left)))
+        (pieces (cdr cuts) (cdr next) (car next)))))
+
+  ;; Total order on fragments, used to group positive-length collinear overlaps.
+  (def- piece-le ((a Piece) (b Piece)) -> bool
+    (let ((s (point-cmp (car a) (car b))))
+      (or (fx< s 0) (and (fx= s 0) (fx<= (point-cmp (cdr a) (cdr b)) 0)))))
+
+  ;; Midpoint evaluated without numerical epsilon or intermediate rounding.
+  (def- midpoint ((a Point) (b Point)) -> Point
+    (let ((u (at a 2)) (v (at b 2)))
+      (point (+ (* (at a 0) v) (* (at b 0) u)) (+ (* (at a 1) v) (* (at b 1) u)) (* 2 (* u v)))))
+
+  ;; Winding below a query and the jump across its open interval, for both operands.
+  (struct Winds (a i64) (b i64) (da i64) (db i64))
+
+  ;; Accumulate a below-side crossing or a coincident open-interval winding jump.
+  (def- add-wind ((w Winds) (op i64) (s i64) (d i64)) -> Winds
+    (cond ((fx< s 0) w)
+          ((fx= op 0) (if (fx= s 0) (winds-with-da w (fx+ (winds-da w) d)) (winds-with-a w (fx+ (winds-a w) d))))
+          ((fx= s 0) (winds-with-db w (fx+ (winds-db w) d)))
+          (t (winds-with-b w (fx+ (winds-b w) d)))))
+
+  ;; Crossings are half-open in the sweep coordinate. For vertical fragments rotate axes to (y,-x).
+  (def- classify ((es (list Edge)) (p Point) (axis i64) (w Winds)) -> Winds
+    (if (null es) w
+      (let* ((e (car es)) (lo (lane-cmp (edge-lo e) p axis)) (hi (lane-cmp (edge-hi e) p axis))
+             (d (cond ((and (fx<= lo 0) (fx> hi 0)) 1) ((and (fx<= hi 0) (fx> lo 0)) -1) (t 0))))
+        (classify (cdr es) p axis
+          (if (fx= d 0) w (add-wind w (edge-operand e) (fx* d (side (edge-line e) p)) (fx* d (edge-dir e))))))))
+
+  ;; Nonzero winding fills each operand; the operation is applied to face membership.
+  (def- filled? ((op sym) (a i64) (b i64)) -> bool
+    (let ((x (not (fx= a 0))) (y (not (fx= b 0))))
+      (case op ((union) (or x y)) ((intersection) (and x y)) ((difference) (and x (not y))) (else (not (eq x y))))))
+
+  ;; Keep only true boundary transitions, oriented with filled space on the left.
+  (def- boundary ((op sym) (ps (list Piece)) (es (list Edge)) (out (list Piece))) -> (list Piece)
+    (if (null ps) (reverse out)
+      (let* ((p (car ps)) (a (car p)) (b (cdr p)) (tail (cdr ps)))
+        (if (and (not (null tail)) (equal p (car tail))) (boundary op tail es out)
+          (let* ((axis (if (fx= (lane-cmp a b 0) 0) 1 0))
+                 (w (classify es (midpoint a b) axis (make-winds 0 0 0 0)))
+                 (rgt (filled? op (winds-a w) (winds-b w)))
+                 (lft (filled? op (fx+ (winds-a w) (winds-da w)) (fx+ (winds-b w) (winds-db w)))))
+            (boundary op tail es (cond ((eq lft rgt) out) (lft (cons p out)) (t (cons (cons b a) out)))))))))
+
+  ;; Form an integer direction vector. Its positive scale is irrelevant to angles.
+  (def- direction ((a Point) (b Point)) -> (pair int int)
+    (let ((u (at a 2)) (v (at b 2)))
+      (cons (- (* (at b 0) u) (* (at a 0) v)) (- (* (at b 1) u) (* (at a 1) v)))))
+
+  ;; Resolve the branch cut in clockwise coordinates without atan2 or a tolerance.
+  (def- upper? ((p (pair int int))) -> bool
+    (or (> (cdr p) 0) (and (= (cdr p) 0) (>= (car p) 0))))
+
+  ;; Exact clockwise angle ordering from the positive first axis.
+  (def- angle< ((a (pair int int)) (b (pair int int))) -> bool
+    (let ((x (upper? a)) (y (upper? b)))
+      (if (eq x y) (> (* (car a) (cdr b)) (* (car b) (cdr a))) x)))
+
+  ;; Represent a direction in axes (back, right-of-back) with equal scaling.
+  (def- relative ((back (pair int int)) (ray (pair int int))) -> (pair int int)
+    (let ((x (car back)) (y (cdr back)) (u (car ray)) (v (cdr ray)))
+      (cons (+ (* x u) (* y v)) (- (* y u) (* x v)))))
+
+  ;; Each incoming edge follows the outgoing edge immediately clockwise of its reverse.
+  (def- successor ((es (list Point)) (p Point) (back (pair int int)) (best Point) (key (pair int int))) -> Point
+    (if (null es) best
+      (let* ((b (car es)) (k (relative back (direction p b))))
+        (if (angle< k key) (successor (cdr es) p back b k) (successor (cdr es) p back best key)))))
+
+  ;; Index outgoing edges by canonical exact endpoint, never by rounded coordinates.
+  (def- adjacency ((es (list Piece)) (m (map Point (list Point)))) -> (map Point (list Point))
+    (if (null es) m
+      (let* ((e (car es)) (a (car e)))
+        (adjacency (cdr es) (put m a (cons (cdr e) (get-or m a nil)))))))
+
+  ;; Keep closure and used-edge evidence together so each atom is linked at most once.
+  (type Used (map Piece bool))
+  (type Graph (map Point (list Point)))
+
+  ;; Trace a filled-left cycle by exact angular adjacency. A premature repeat is an error.
+  (def- trace ((g Graph) (used Used) (start Piece) (e Piece) (out (list Point))) -> (pair Used (list Point))
+    (if (has used e) (cons used (if (equal e start) (reverse out) nil))
+      (let* ((v (cdr e)) (xs (get-or g v nil)))
+        (if (null xs) (cons used nil)
+          (let* ((back (direction v (car e))) (p (car xs)) (q (successor (cdr xs) v back p (relative back (direction v p)))))
+            (trace g (put used e t) start (cons v q) (cons (car e) out)))))))
+
+  ;; Rotate to a genuine corner, so linear collinear pruning can safely span the old seam.
+  (def- corner ((xs (list Point)) (prev Point) (first Point) (prefix (list Point))) -> (list Point)
+    (if (null xs) nil
+      (let* ((p (car xs)) (tail (cdr xs)) (next (if (null tail) first (car tail))))
+        (if (fx= (side (cross3 prev p) next) 0) (corner tail p first (cons p prefix))
+          (append xs (reverse prefix))))))
+
+  ;; Remove the middle vertex of each collinear run, including the closing edge.
+  (def- compress ((xs (list Point)) (st (list Point))) -> (list Point)
+    (if (null xs) st
+      (let ((p (car xs)))
+        (if (and (not (null st)) (not (null (cdr st))) (fx= (side (cross3 (car (cdr st)) (car st)) p) 0))
+          (compress xs (cdr st)) (compress (cdr xs) (cons p st))))))
+
+  ;; Find the lexicographically first surviving vertex for deterministic ring starts.
+  (def- rotate-min ((xs (list Point)) (pre (list Point)) (best (list Point)) (saved (list Point))) -> (list Point)
+    (cond
+      ((null xs) (append best (reverse saved)))
+      ((fx< (point-cmp (car xs) (car best)) 0)
+       (rotate-min (cdr xs) (cons (car xs) pre) xs pre))
+      (t (rotate-min (cdr xs) (cons (car xs) pre) best saved))))
+
+  ;; Remove straight vertices without perturbing any retained point or the orientation.
+  (def- clean-ring ((xs (list Point))) -> (list Point)
+    (let* ((last (car (reverse xs))) (ys (corner xs last (car xs) nil)))
+      (if (null ys) nil
+        (let ((st (reverse (cdr (compress (append ys (list (car ys))) nil)))))
+          (rotate-min st nil st nil)))))
+
+  ;; Validate derived point precision before a result is exposed to another operation.
+  (def- output-points? ((xs (list Point))) -> bool
+    (or (null xs) (let ((p (car xs)))
+      (and (lane? (at p 0)) (lane? (at p 1)) (lane? (at p 2)) (output-points? (cdr xs))))))
+
+  ;; Convert each closed walk to a collinear-minimal ring.
+  (def- rings ((es (list Piece)) (g Graph) (used Used) (out (list Ring))) -> (r/Result Polygon str)
+    (if (null es) (r/Ok (to-vec (reverse out) (vec)))
+      (let ((e (car es)))
+        (if (has used e) (rings (cdr es) g used out)
+          (let* ((tr (trace g used e e nil)) (xs (cdr tr)) (ps (if (null xs) nil (clean-ring xs))))
+            (if (or (fx< (len ps) 3) (not (output-points? ps))) (r/Err "poly2d: inconsistent or oversized boundary")
+              (rings (cdr es) g (car tr) (cons (to-vec ps (car ps)) out))))))))
+
+  ;; Charge a quadratic comparison bound before the interval sweep, and again for face queries.
+  (def- (overlay a b c) ((a a) (b b) (l c) (op sym)) -> (r/Result Polygon str)
+    (if (not (and (poly2d-valid? a l) (poly2d-valid? b l))) (r/Err "poly2d: invalid polygon or limits")
+      (let* ((av (as-polygon a)) (bv (as-polygon b))
+             (n (count-points av 0 (limit l 1) 0)) (m (count-points bv 0 (limit l 1) 0)) (size (fx+ n m))
+             (pair-work (fxshr (fx* size size) 1)))
+        (if (not (poly2d-budget? l size size pair-work)) (r/Err "poly2d: overlay budget exceeded")
+          (let* ((es (edges av 0 0 (edges bv 0 1 nil)))
+                 (sorted (sort-list es (lambda ((x Edge) (y Edge)) -> bool (fx<= (point-cmp (edge-lo x) (edge-lo y)) 0))))
+                 (max-pieces (limit l 2)) (available (fx- (limit l 3) pair-work))
+                 (affordable (if (fx= size 0) max-pieces (fx/ available size)))
+                 (cap (if (fx< affordable max-pieces) affordable max-pieces)))
+            (match (sweep sorted nil nil (fx- cap (len es)))
+              ((r/Err e) (r/Err e))
+              ((r/Ok cut) (let ((ps (pieces cut nil cap)))
+                (if (fx< (car ps) 0) (r/Err "poly2d: overlay budget exceeded")
+                  (let ((bs (boundary op (sort-list (cdr ps) piece-le) es nil)))
+                    (rings bs (adjacency bs (map)) (map) nil)))))))))))
+
+  ;; Regularized set union: measure-zero components do not survive.
+  (def (poly2d-union a b c) ((a a) (b b) (l c)) -> (r/Result Polygon str) (overlay a b l 'union))
+
+  ;; Regularized set intersection, including exact collinear edge coincidences.
+  (def (poly2d-intersection a b c) ((a a) (b b) (l c)) -> (r/Result Polygon str) (overlay a b l 'intersection))
+
+  ;; Remove the interior of the second operand and regularize the result.
+  (def (poly2d-difference a b c) ((a a) (b b) (l c)) -> (r/Result Polygon str) (overlay a b l 'difference))
+
+  ;; Keep exactly one filled operand per face.
+  (def (poly2d-xor a b c) ((a a) (b b) (l c)) -> (r/Result Polygon str) (overlay a b l 'xor))
+
+  ;; Normalize a winding path set, removing overlaps, retraced edges and straight vertices.
+  (def (poly2d-simplify a b) ((p a) (l b)) -> (r/Result Polygon str) (overlay p (vec) l 'union))
+
+  ;; Exact signed twice-area contribution of one directed edge.
+  (def- area-term ((e Edge)) -> q/Rat
+    (frac (* (edge-dir e) (at (edge-line e) 2)) (* (at (edge-lo e) 2) (at (edge-hi e) 2))))
+
+  ;; Bound rational accumulator size on long sums of unrelated denominators.
+  (def- accum? ((a q/Rat)) -> bool
+    (let ((n (q/rat-num a)) (d (q/rat-den a)))
+      (or (and (fixnump n) (fixnump d)) (let ((b (power2 65536))) (and (< (q/iabs-int n) b) (< d b))))))
+
+  ;; Sum with exact cancellation, rejecting only if the precision budget is exceeded.
+  (def- area-sum ((es (list Edge)) (a q/Rat)) -> (r/Result q/Rat str)
+    (cond ((not (accum? a)) (r/Err "poly2d: moment precision budget exceeded"))
+          ((null es) (r/Ok (q/rat-mul a (frac 1 2))))
+          (t (area-sum (cdr es) (q/rat-add a (area-term (car es)))))))
+
+  ;; Shoelace integral: overlaps and self crossings count with signed winding multiplicity.
+  (def (poly2d-signed-area a b) ((p a) (l b)) -> (r/Result q/Rat str)
+    (if (poly2d-valid? p l) (area-sum (edges (as-polygon p) 0 0 nil) (q/rat-zero))
+      (r/Err "poly2d: invalid polygon")))
+
+  ;; Exact area of the filled set, regardless of input winding sign or overlap multiplicity.
+  (def (poly2d-area a b) ((p a) (l b)) -> (r/Result q/Rat str)
+    (match (poly2d-simplify p l)
+      ((r/Ok v) (area-sum (edges v 0 0 nil) (q/rat-zero))) ((r/Err e) (r/Err e))))
+
+  ;; Add the endpoint coordinates of a segment before multiplying by its area term.
+  (def- coordinate-sum ((a Point) (b Point) (i i64)) -> q/Rat
+    (let ((u (at a 2)) (v (at b 2))) (frac (+ (* (at a i) v) (* (at b i) u)) (* u v))))
+
+  ;; Integrate the exact first moments, returning a rational centroid, not an average of vertices.
+  (def- moments ((es (list Edge)) (s q/Rat) (x q/Rat) (y q/Rat)) -> (r/Result Point str)
+    (cond ((not (and (accum? s) (accum? x) (accum? y))) (r/Err "poly2d: moment precision budget exceeded"))
+          ((null es)
+           (let ((n (* 3 (q/rat-num s))) (d (q/rat-den s)))
+             (if (= n 0) (r/Err "poly2d: empty centroid")
+               (let ((p (from-rats (frac (* d (q/rat-num x)) (* n (q/rat-den x)))
+                                   (frac (* d (q/rat-num y)) (* n (q/rat-den y))))))
+                 (if (poly2d-point? p) (r/Ok p) (r/Err "poly2d: centroid precision budget exceeded"))))))
+          (t (let* ((e (car es)) (a (edge-lo e)) (b (edge-hi e)) (w (area-term e)))
+               (moments (cdr es) (q/rat-add s w) (q/rat-add x (q/rat-mul w (coordinate-sum a b 0)))
+                 (q/rat-add y (q/rat-mul w (coordinate-sum a b 1))))))))
+
+  ;; Empty or precision-exhausted centroids fail closed.
+  (def (poly2d-centroid a b) ((p a) (l b)) -> (r/Result Point str)
+    (match (poly2d-simplify p l)
+      ((r/Ok v) (moments (edges v 0 0 nil) (q/rat-zero) (q/rat-zero) (q/rat-zero))) ((r/Err e) (r/Err e))))
+
+  ;; Lengths can be irrational: round the exact displacement, not the endpoints.
+  (def- segment-length ((e Edge)) -> (r/Result f64 str)
+    (let* ((v (direction (edge-lo e) (edge-hi e))) (w (* (at (edge-lo e) 2) (at (edge-hi e) 2))))
+      (match (q/rat-to-f64 (frac (q/iabs-int (car v)) w))
+        ((r/Err e0) (r/Err e0))
+        ((r/Ok x) (match (q/rat-to-f64 (frac (q/iabs-int (cdr v)) w))
+          ((r/Err e0) (r/Err e0))
+          ((r/Ok y) (let* ((hi (if (f64> x y) x y)) (lo (if (f64> x y) y x))
+                           (r0 (if (f64= hi 0.0) 0.0 (f64/ lo hi))))
+                      (r/Ok (f64* hi (f64sqrt (f64+ 1.0 (f64* r0 r0))))))))))))
+
+  ;; Compensated summation avoids losing the contributions of many short boundary edges.
+  (def- lengths ((es (list Edge)) (s f64) (c f64)) -> (r/Result f64 str)
+    (cond ((not (f64= (f64- s s) 0.0)) (r/Err "poly2d: perimeter overflow"))
+          ((null es) (r/Ok s))
+          (t (match (segment-length (car es))
+               ((r/Err e) (r/Err e))
+               ((r/Ok v) (let* ((y (f64- v c)) (z (f64+ s y)))
+                           (lengths (cdr es) z (f64- (f64- z s) y))))))))
+
+  ;; Length of the regularized boundary, including holes, rounded to binary64.
+  (def (poly2d-perimeter a b) ((p a) (l b)) -> (r/Result f64 str)
+    (match (poly2d-simplify p l) ((r/Ok v) (lengths (edges v 0 0 nil) 0.0 0.0)) ((r/Err e) (r/Err e))))
+
+  ;; One squared edge length in the exact radical sum, no binary64 conversion involved.
+  (def- squared-length ((e Edge)) -> q/Rat
+    (let* ((a (edge-lo e)) (b (edge-hi e)) (d (direction a b)) (w (* (at a 2) (at b 2))))
+      (frac (+ (* (car d) (car d)) (* (cdr d) (cdr d))) (* w w))))
+
+  ;; Return the terms of the exact (generally irrational) perimeter as square roots of rationals.
+  (def- radicals ((es (list Edge)) (out (list q/Rat))) -> (vec q/Rat)
+    (if (null es) (to-vec (reverse out) (q/rat-zero))
+      (radicals (cdr es) (cons (squared-length (car es)) out))))
+
+  ;; The exact perimeter is the sum of the positive square roots of these squared lengths.
+  (def (poly2d-perimeter-terms a l) ((p a) (limits l)) -> (r/Result (vec q/Rat) str)
+    (match (poly2d-simplify p limits)
+      ((r/Ok v) (r/Ok (radicals (edges v 0 0 nil) nil))) ((r/Err e) (r/Err e))))
+
+  ;; Place a point on a nonvertical edge at the specified x coordinate.
+  (def- at-x ((e Edge) (p Point)) -> Point
+    (let* ((k (edge-line e)) (x (at p 0)) (w (at p 2)) (b (at k 1)))
+      (point (* x b) (- 0 (+ (* (at k 0) x) (* (at k 2) w))) (* w b))))
+
+  ;; Crossings of one open slab never tie after the boundary has been normalized.
+  (type Hit (pair Point Edge))
+
+  ;; Ignore vertical edges and use the exact midpoint x of the open slab.
+  (def- hits ((es (list Edge)) (mid Point) (out (list Hit))) -> (list Hit)
+    (if (null es) out
+      (let ((e (car es)))
+        (hits (cdr es) mid
+          (if (and (fx< (lane-cmp (edge-lo e) mid 0) 0) (fx> (lane-cmp (edge-hi e) mid 0) 0))
+            (cons (cons (at-x e mid) e) out) out)))))
+
+  ;; A slab can contain several disjoint strips. Consecutive pairs bound exactly the filled ones.
+  (def- slab ((hs (list Hit)) (lo Point) (hi Point) (out (list Ring)) (left i64)) -> (pair i64 (list Ring))
+    (cond ((null hs) (cons left out))
+          ((or (null (cdr hs)) (fx< left 4)) (cons -1 nil))
+          (t (let* ((a (cdr (car hs))) (b (cdr (car (cdr hs))))
+                    (cell (list (at-x a lo) (at-x a hi) (at-x b hi) (at-x b lo))))
+               (if (not (output-points? cell)) (cons -1 nil)
+                 (slab (cdr (cdr hs)) lo hi (cons (to-vec cell (car cell)) out) (fx- left 4)))))))
+
+  ;; Between consecutive distinct vertex abscissae no normalized edges cross.
+  (def- slabs ((xs (list Point)) (prev Point) (es (list Edge)) (out (list Ring)) (left i64)) -> (r/Result (vec Ring) str)
+    (cond ((fx< left 0) (r/Err "poly2d: slab budget exceeded"))
+          ((null xs) (r/Ok (to-vec (reverse out) (vec))))
+          (t (let ((p (car xs)))
+               (if (fx= (lane-cmp prev p 0) 0) (slabs (cdr xs) prev es out left)
+                 (let* ((z (sort-list (hits es (midpoint prev p) nil)
+                             (lambda ((a Hit) (b Hit)) -> bool (fx<= (lane-cmp (car a) (car b) 1) 0))))
+                        (next (slab z prev p out left)))
+                   (slabs (cdr xs) p es (cdr next) (car next))))))))
+
+  ;; Both endpoints matter: a local x maximum need not start any edge.
+  (def- slab-events ((es (list Edge)) (out (list Point))) -> (list Point)
+    (if (null es) out (let ((e (car es))) (slab-events (cdr es) (cons (edge-lo e) (cons (edge-hi e) out))))))
+
+  ;; Exact monotone decomposition, allowing a repeated corner at the pointed end of a cell.
+  (def (poly2d-trapezoids a b) ((p a) (l b)) -> (r/Result (vec Ring) str)
+    (match (poly2d-simplify p l)
+      ((r/Err e) (r/Err e))
+      ((r/Ok v) (let* ((es (edges v 0 0 nil)) (n (len es)))
+        (cond ((fx= n 0) (r/Ok (vec)))
+              ((not (poly2d-budget? l 0 n (* n n))) (r/Err "poly2d: slab budget exceeded"))
+              (t (let ((xs (sort-list (slab-events es nil)
+                             (lambda ((a Point) (b Point)) -> bool (fx<= (lane-cmp a b 0) 0)))))
+                   (slabs (cdr xs) (car xs) es nil (limit l 2))))))))))
