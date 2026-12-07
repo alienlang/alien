@@ -28,16 +28,16 @@
             (if (!= token (+ got 1)) (return -1))))
         (return token)))
 
-    ;; Reuses slot 0, accumulating one authorization per mint/check/revoke cycle.
+    ;; Count down one completed authorization per cycle, avoiding a separate hot-loop bound.
     (def l0_cap ((caps (slice u8 mut)) (objs (slice u8)) (n i64)) -> i64
-      (let ((sum i64 0))
-        (while (< sum n)
+      (if (<= n 0) (return 0))
+      (let ((remaining i64 n))
+        (while (!= remaining 0)
           (if (!= (call-leaf cap_mint caps objs 4294967296 39) 0) (return -1))
-          (let ((allowed i64 (call-leaf cap_check caps objs 0 3)))
-            (if (!= allowed 1) (return -1))
-            (if (!= (call-leaf cap_revoke_slot caps 0) 0) (return -1))
-            (set! sum (+ sum allowed))))
-        (return sum)))
+          (if (!= (call-leaf cap_check caps objs 0 3) 1) (return -1))
+          (if (!= (call-leaf cap_revoke_slot caps 0) 0) (return -1))
+          (set! remaining (- remaining 1)))
+        (return (- n remaining))))
 
     ;; Recycles frame 1 and uses the returned frame ID for both free and checksum.
     (def l0_frame ((bm (slice u8 mut)) (n i64)) -> i64
