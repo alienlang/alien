@@ -2824,6 +2824,7 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
       xrtAlnScript(repo, "tests/compiler/p13_simd_lane_emul_test.aln", null),
       envS
     ]),
+    xrtMkJob(sym("temp-cmd"), "x64-sib-vec", "", [repo, needCd, "x64sibvec", xrtAlnScript(repo, "tests/compiler/x64_sib_vec_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "mt6-licm-remat", "", [repo, needCd, "mt6lr", xrtAlnScript(repo, "tests/compiler/mt6_licm_remat_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "p8-struct-inline", "", [repo, needCd, "p8si", xrtAlnScript(repo, "tests/compiler/p8_struct_inline_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "p9-sroa-inline", "", [repo, needCd, "p9si", xrtAlnScript(repo, "tests/compiler/p9_sroa_inline_test.aln", null), envS]),

@@ -677,6 +677,7 @@ export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
       case 187n:
       case 196n:
       case 197n:
+      case 210n:
       case 120n:
       {
         return (al_equal(nth(2n, ins), 5n) || al_equal(nth(3n, ins), 5n));
@@ -686,6 +687,7 @@ export function xaBeX64InsRbpBelowP(ins: unknown, limit: unknown): unknown {
       case 45n:
       case 188n:
       case 190n:
+      case 211n:
       {
         return (al_equal(nth(1n, ins), 5n) || al_equal(nth(2n, ins), 5n));
       }
@@ -874,6 +876,22 @@ export function xaBeX64RcsCheck(xs: unknown, csOffM: unknown, hasCall: unknown):
           return xaBeX64RcsCheck(tail(xs), csOffM, hasCall);
         }
       }
+      case 210n:
+      {
+        if (((nth(2n, ins) === 5n) || (nth(3n, ins) === 5n))) {
+          return cons(null, null);
+        } else {
+          return xaBeX64RcsCheck(tail(xs), csOffM, hasCall);
+        }
+      }
+      case 211n:
+      {
+        if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
+          return cons(null, null);
+        } else {
+          return xaBeX64RcsCheck(tail(xs), csOffM, hasCall);
+        }
+      }
       default:
       {
         return xaBeX64RcsCheck(tail(xs), csOffM, hasCall);
@@ -1028,6 +1046,8 @@ export function xaBeX64RcsDefMask(ins: unknown, lblToBid: unknown): unknown {
     case 206n:
     case 208n:
     case 209n:
+    case 210n:
+    case 211n:
     {
       return 0n;
     }
@@ -1535,6 +1555,30 @@ export function xaBeX64RcsSubstIns(ins: unknown, remapM: unknown): unknown {
         xaBeX64RcsR(nth(3n, ins), remapM),
         nth(4n, ins),
         nth(5n, ins)
+      ];
+    }
+    case 210n:
+    {
+      return [
+        op,
+        nth(1n, ins),
+        xaBeX64RcsR(nth(2n, ins), remapM),
+        xaBeX64RcsR(nth(3n, ins), remapM),
+        nth(4n, ins),
+        nth(5n, ins),
+        nth(6n, ins)
+      ];
+    }
+    case 211n:
+    {
+      return [
+        op,
+        xaBeX64RcsR(nth(1n, ins), remapM),
+        xaBeX64RcsR(nth(2n, ins), remapM),
+        nth(3n, ins),
+        nth(4n, ins),
+        nth(5n, ins),
+        nth(6n, ins)
       ];
     }
     case 96n:
@@ -6000,6 +6044,7 @@ export function xaBeX64XsFrameWrite(ins: unknown): unknown {
     case 45n:
     case 188n:
     case 190n:
+    case 211n:
     {
       if (((nth(1n, ins) === 5n) || (nth(2n, ins) === 5n))) {
         return sym("all");

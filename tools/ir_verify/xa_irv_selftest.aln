@@ -277,7 +277,7 @@
       (list 0 "xfn_r28_pos_1") (list 18 5) (list 1 5 4) (list 20 0) (list 1 4 5) (list 19 5)
       (list 15 11 "xfn_r28_pos_1") (list 4 0 8) (list 7 "rt_tail_guard"))))
 
-;; Positive MIR fixtures 03, entries 32-50 of xav-air-mir-positive-tests, in original suite order.
+;; Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order.
 (def- xav-air-mir-pos-group-03 () -> list
   (list
     ;; a handler that overwrites r11 before storing it
@@ -376,6 +376,12 @@
     (xav-amir-pos "air-mir-pos-t18f1-sse-sib" "xfn_t18f1_pos_1" 0 t
       (list 0 "xfn_t18f1_pos_1") (list 196 0 7 6 11 0) (list 196 15 12 13 0 3) (list 197 8 13 12 -8 2)
       (list 197 9 7 1 0 1) (list 1 0 7) (list 21))
+    ;; SIB vector moves 210 / 211 of every kind (movupd, movdqu, vmovupd, vmovdqu) with r12 / r13 bases and indexes,
+    ;; xmm8..15 and scales 1 / 8 pass every MIR pass on a raw buffer (negatives 1021..1026)
+    (xav-amir-pos "air-mir-pos-sibvec" "xfn_sibvec_pos_1" 0 t
+      (list 0 "xfn_sibvec_pos_1") (list 210 0 7 6 0 0 0) (list 210 15 12 13 8 3 1) (list 210 8 13 12 -129 0 2)
+      (list 210 9 7 1 4096 3 3) (list 211 7 6 15 0 0 0) (list 211 7 6 8 127 3 1) (list 211 6 7 0 -128 0 2)
+      (list 211 6 7 9 128 3 3) (list 1 0 7) (list 21))
     ;; S2 MMIO hardware I/O fences (op 186: 0=lfence, 1=sfence, 2=mfence) pass MIR shape/bounds/dataflow
     (xav-amir-pos "air-mir-pos-s2-io-fence-op186" "xfn_s2_pos_1" 0 t
       (list 0 "xfn_s2_pos_1") (list 1 0 7) (list 186 0) (list 186 1) (list 186 2) (list 21))
@@ -1567,7 +1573,7 @@
     (cons "air-mir-neg-r16-strbuf-writable-raw-root" "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-r16-in-nursery-raw-root" "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons")
     (cons "air-mir-neg-r16-ror64-count-64" "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183")
-    (cons "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676@2: MIR opcode out of range 0..209: 182")
+    (cons "air-mir-neg-r16-win64-probe-op182" "xfn_r16r_676@2: MIR opcode out of range 0..211: 182")
     (cons "air-mir-neg-w10-nhr-unsaved-r12" "xfn_w10_677@5: unauthorized write to nursery pointer r12")
     (cons "air-mir-neg-w10-nhr-wrong-slot" "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function")
     (cons "air-mir-neg-w10-nhr-dirty-r12-ret" "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg")
@@ -2024,6 +2030,24 @@
     (cons "air-mir-neg-r86-setcc-zero-other-reg" "xfn_r86n6@12: R1 violation: raw/uninit value live in GC-root slot")
     (cons "air-mir-neg-r86-setcc-zero-no-movzx" "xfn_r86n7@11: R1 violation: raw/uninit value live in GC-root slot")))
 
+;; Expected rejection reasons of negative group 50 (the SIB vector moves 210 / 211).
+(def- xav-air-neg-expected-group-17 () -> xai-str-pair-list
+  (list
+    (cons "air-mir-neg-sibvec-rsp-index" "xfn_sibvec_1021@2: forbidden rsp (reg 4) as SIB index in op 210")
+    (cons "air-mir-neg-sibvec-st-rsp-index" "xfn_sibvec_1022@2: forbidden rsp (reg 4) as SIB index in op 211")
+    (cons "air-mir-neg-sibvec-kind" "xfn_sibvec_1023@2: invalid SIB vector move operand in op 210")
+    (cons "air-mir-neg-sibvec-scale" "xfn_sibvec_1024@2: invalid SIB vector move operand in op 211")
+    (cons "air-mir-neg-sibvec-arity" "xfn_sibvec_1025@2: invalid SIB vector move operand in op 210")
+    (cons "air-mir-neg-sibvec-float-kind" "xfn_sibvec_1026@2: invalid SIB vector move operand in op 211")
+    (cons "air-mir-neg-sibvec-handler-xmm"
+      "xfn_sibvec_1027@25: frame, thread-context or code-label word escapes into an XMM register")
+    (cons "air-mir-neg-sibvec-frame-xmm"
+      "xfn_sibvec_1028@25: frame, thread-context or code-label word escapes into an XMM register")
+    (cons "air-mir-neg-sibvec-jtbl-xmm" "xfn_sibvec_1029@6: unscaled SIB load from a jump table")
+    (cons "air-mir-neg-sibvec-frame-base-store" "xfn_sibvec_1030@6: forbidden SIB store via rcx")
+    (cons "air-mir-neg-sibvec-frame-index-store" "xfn_sibvec_1031@6: forbidden SIB store with frame-derived index")
+    (cons "air-mir-neg-sibvec-tc-store" "xfn_sibvec_1032@6: forbidden SIB store into the thread context")))
+
 ;; Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 ;; case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 (def xav-air-neg-expected () -> xai-str-pair-list
@@ -2033,7 +2057,7 @@
       (xav-air-neg-expected-group-07) (xav-air-neg-expected-group-08) (xav-air-neg-expected-group-09)
       (xav-air-neg-expected-group-10) (xav-air-neg-expected-group-11) (xav-air-neg-expected-group-12)
       (xav-air-neg-expected-group-13) (xav-air-neg-expected-group-14) (xav-air-neg-expected-group-15)
-      (xav-air-neg-expected-group-16)) nil))
+      (xav-air-neg-expected-group-16) (xav-air-neg-expected-group-17)) nil))
 
 ;; Look up the value paired with string key K in a (str . str) alist, or nil.
 (def xav-alist-str-get ((xs xai-str-pair-list) (k str))
@@ -2193,7 +2217,7 @@
 ;; Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
 ;; defined twice under one name silently runs only its later definition, which this count (and the expected-reason
 ;; check of xav-st-suite-integrity-err) turns into a self-test failure.
-(def- xav-air-mir-pos-count () -> i64 121)
+(def- xav-air-mir-pos-count () -> i64 122)
 
 ;; First string of `xs` already in `seen` (a repeated fixture name), or nil.
 (def- xav-st-first-dup ((xs list) (seen xai-str-set)) -> (? str)

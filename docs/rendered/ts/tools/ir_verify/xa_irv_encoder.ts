@@ -398,6 +398,7 @@ export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly u
   const ti = [0n, 1n, 5n, 12n, 13n, 15n];
   const ds = [0n, 1n, -1n, 127n, -128n, 128n, -129n, 65536n, -65536n];
   const ids = [0n, -128n, 127n, 128n, -129n, 70000n];
+  const vds = [0n, 8n, 127n, 128n, -128n, -129n, 4096n];
   const __th_1 = a0;
   const __th_2 = xavGenCross(140n, [ccs, regs16], __th_1);
   const __th_3 = xavGenCross(141n, [regs16], __th_2);
@@ -419,8 +420,24 @@ export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly u
   const __th_19 = xavGenCross(120n, [dst, [0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], ids], __th_18);
   const __th_20 = xavGenCross(196n, [[0n, 7n, 8n, 15n], [0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], ids, [0n, 1n, 2n, 3n]], __th_19);
   const __th_21 = xavGenCross(197n, [[0n, 7n, 8n, 15n], [0n, 4n, 5n, 12n, 13n], [1n, 5n, 12n, 15n], ids, [0n, 1n, 2n, 3n]], __th_20);
-  const __th_22 = xavGenSseMem(151n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_21);
-  const __th_23 = xavGenRrOps([
+  const __th_22 = xavGenCross(210n, [
+    [0n, 7n, 8n, 15n],
+    [0n, 4n, 5n, 8n, 12n, 13n],
+    [0n, 1n, 5n, 8n, 12n, 13n],
+    vds,
+    [0n, 3n],
+    [0n, 1n, 2n, 3n]
+  ], __th_21);
+  const __th_23 = xavGenCross(211n, [
+    [0n, 4n, 5n, 8n, 12n, 13n],
+    [0n, 1n, 5n, 8n, 12n, 13n],
+    [0n, 7n, 8n, 15n],
+    vds,
+    [0n, 3n],
+    [0n, 1n, 2n, 3n]
+  ], __th_22);
+  const __th_24 = xavGenSseMem(151n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_23);
+  const __th_25 = xavGenRrOps([
     152n,
     153n,
     154n,
@@ -447,20 +464,20 @@ export function xavGenR5Ops(ccs: XaiStrList, a0: readonly unknown[]): readonly u
     206n,
     208n,
     209n
-  ], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_22);
-  const __th_24 = xavGenCross(155n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 14n, 27n, 177n, 255n]], __th_23);
-  const __th_25 = xavGenCross(157n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 4n, 8n, 12n, 16n, 255n]], __th_24);
-  const __th_26 = xavGenCross(161n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_25);
-  const __th_27 = xavGenCross(162n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_26);
-  const __th_28 = xavGenCross(163n, [regs16, regs16], __th_27);
-  const __th_29 = xavGenRrOps([164n, 165n, 166n, 167n, 168n, 169n, 170n, 173n], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_28);
-  const __th_30 = xavGenSseMem(171n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_29);
-  const __th_31 = xavGenCross(172n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_30);
-  const __th_32 = xavGenCross(174n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_31);
-  const __th_33 = xavGenCross(175n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_32);
-  const __th_34 = xavGenCross(176n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_33);
-  const __th_35 = xavGenCross(177n, [regs16], __th_34);
-  return xavGenCross(178n, [regs16], __th_35);
+  ], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_24);
+  const __th_26 = xavGenCross(155n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 14n, 27n, 177n, 255n]], __th_25);
+  const __th_27 = xavGenCross(157n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 4n, 8n, 12n, 16n, 255n]], __th_26);
+  const __th_28 = xavGenCross(161n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_27);
+  const __th_29 = xavGenCross(162n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_28);
+  const __th_30 = xavGenCross(163n, [regs16, regs16], __th_29);
+  const __th_31 = xavGenRrOps([164n, 165n, 166n, 167n, 168n, 169n, 170n, 173n], [cons(0n, 1n), cons(0n, 7n), cons(7n, 8n), cons(8n, 12n), cons(12n, 15n), cons(15n, 0n)], __th_30);
+  const __th_32 = xavGenSseMem(171n, [0n, 7n, 8n, 12n, 15n], [0n, 4n, 5n, 12n, 13n], [0n, 16n, -16n, 256n], __th_31);
+  const __th_33 = xavGenCross(172n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_32);
+  const __th_34 = xavGenCross(174n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_33);
+  const __th_35 = xavGenCross(175n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_34);
+  const __th_36 = xavGenCross(176n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_35);
+  const __th_37 = xavGenCross(177n, [regs16], __th_36);
+  return xavGenCross(178n, [regs16], __th_37);
 }
 
 /**

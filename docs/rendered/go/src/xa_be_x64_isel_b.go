@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 107 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 106 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1007,7 +1007,8 @@ func xaBeX64VecInfo(vty any) any {
 	}
 }
 
-// Lower 128-bit (or sub-128-bit 4B/8B) vector memory loads into an XMM register or SIMD spill slot.
+// Lower 128-bit (or sub-128-bit 4B/8B) vector memory loads into an XMM register or SIMD spill slot (a folded
+// displacement, xa-be-x64-vsib-fold-fn, rides on the final load).
 func xaBeX64EmitVLoad(d0Xloc any, d0Ty any, rem any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	vi := xaBeX64VecInfo(d0Ty)
 	tb := nth(3, vi)
@@ -1016,6 +1017,7 @@ func xaBeX64EmitVLoad(d0Xloc any, d0Ty any, rem any, locMap any, vmap any, fr an
 	areg := xaBeX64PickGprTemp(nil)
 	tmp0 := xaBeX64FrTmp0(fr)
 	tmp1 := xaBeX64FrTmp1(fr)
+	d := xaBeX64VExtDisp(alTail(alTail(rem)))
 	s0 := func() any { if (dx < 0) { return xaBeX64Emit([]any{98, 5, tmp0, tx}, st) }; return st }()
 	s1 := func() any {
 		__th_1 := s0
@@ -1024,11 +1026,11 @@ func xaBeX64EmitVLoad(d0Xloc any, d0Ty any, rem any, locMap any, vmap any, fr an
 		__th_4 := xaBeX64Emit(
 			func() any {
 				if (tb <= 4) {
-					return []any{114, tx, areg, 0}
+					return []any{114, tx, areg, d}
 				} else if (tb <= 8) {
-					return []any{95, tx, areg, 0}
+					return []any{95, tx, areg, d}
 				} else {
-					return []any{97, tx, areg, 0}
+					return []any{97, tx, areg, d}
 				}
 			}(),
 			__th_3,
@@ -1043,7 +1045,7 @@ func xaBeX64EmitVLoad(d0Xloc any, d0Ty any, rem any, locMap any, vmap any, fr an
 	}
 }
 
-// Lower 128-bit (or sub-128-bit 4B/8B) vector memory stores from an XMM operand.
+// Lower 128-bit (or sub-128-bit 4B/8B) vector memory stores from an XMM operand (with any folded displacement).
 func xaBeX64EmitVStore(vty any, rem any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	vi := xaBeX64VecInfo(vty)
 	tb := nth(3, vi)
@@ -1051,6 +1053,7 @@ func xaBeX64EmitVStore(vty any, rem any, locMap any, vmap any, fr any, dataMap a
 	areg := xaBeX64PickGprTemp(nil)
 	tmp0 := xaBeX64FrTmp0(fr)
 	tmp1 := xaBeX64FrTmp1(fr)
+	d := xaBeX64VExtDisp(alTail(alTail(alTail(rem))))
 	__th_1 := st
 	__th_2 := xaBeX64Emit([]any{98, 5, tmp0, tx}, __th_1)
 	__th_3 := xaBeX64Emit([]any{3, 5, tmp1, areg}, __th_2)
@@ -1059,11 +1062,11 @@ func xaBeX64EmitVStore(vty any, rem any, locMap any, vmap any, fr any, dataMap a
 	__th_6 := xaBeX64Emit(
 		func() any {
 			if (tb <= 4) {
-				return []any{115, areg, 0, tx}
+				return []any{115, areg, d, tx}
 			} else if (tb <= 8) {
-				return []any{96, areg, 0, tx}
+				return []any{96, areg, d, tx}
 			} else {
-				return []any{98, areg, 0, tx}
+				return []any{98, areg, d, tx}
 			}
 		}(),
 		__th_5,
@@ -2334,25 +2337,6 @@ func xaBeX64VBytes(vty any) any {
 	}
 }
 
-// Resolve a register-resident SIMD address `base + off` (base in a GPR) to `(list base-reg disp st)`: an i32
-// immediate offset folds into the displacement, a GPR offset is summed into scratch r11 with one lea. Returns nil
-// when the base or offset is not register-resident, leaving the memory-staged lowering to handle it.
-func xaBeX64VAddr(opBase any, opOff any, locMap any, vmap any, fr any, st any) any {
-	bg := xaBeX64SelOpGpr(opBase, locMap, vmap, fr)
-	if (bg < 0) {
-		return nil
-	} else if (alEq(xaAirVOpTag(opOff), alSym("imm-i")) && alTruthy(xaBeX64I32Fits(xaAirVOpArg1(opOff)))) {
-		return []any{bg, xaAirVOpArg1(opOff), st}
-	} else {
-		og := xaBeX64SelOpGpr(opOff, locMap, vmap, fr)
-		if ((og < 0) || (og == 4)) {
-			return nil
-		} else {
-			return []any{11, 0, xaBeX64Emit([]any{148, 11, bg, og, 0, 0}, st)}
-		}
-	}
-}
-
 // Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
 // for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
 func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
@@ -2601,11 +2585,11 @@ func xaBeX64EmitVFast(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, loc
 				return nil
 			}
 		}()
-		ad := func() any { if ((opc == nil) || (dx < 0)) { return nil }; return xaBeX64VAddr(nth(0, rem), nth(1, rem), locMap, vmap, fr, st) }()
-		if (ad == nil) {
+		if ((opc == nil) || (dx < 0)) {
 			return nil
 		} else {
-			return xaBeX64Emit([]any{opc, dx, nth(0, ad), nth(1, ad)}, nth(2, ad))
+			ad := xaBeX64VMemAddr(nth(0, rem), nth(1, rem), alTail(alTail(rem)), locMap, vmap, fr, st)
+			return xaBeX64VMemEmit(ad, opc, dx, xaBeX64VKind(tb, fl), nil)
 		}
 	} else if alEqual(opstr, "v.store") {
 		vty := func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return xaAirVOpType(nth(2, rem), valtbl) }()
@@ -2630,11 +2614,11 @@ func xaBeX64EmitVFast(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, loc
 				return nil
 			}
 		}()
-		ad := func() any { if ((opc == nil) || (sx < 0)) { return nil }; return xaBeX64VAddr(nth(0, rem), nth(1, rem), locMap, vmap, fr, st) }()
-		if (ad == nil) {
+		if ((opc == nil) || (sx < 0)) {
 			return nil
 		} else {
-			return xaBeX64Emit([]any{opc, nth(0, ad), nth(1, ad), sx}, nth(2, ad))
+			ad := xaBeX64VMemAddr(nth(0, rem), nth(1, rem), alTail(alTail(alTail(rem))), locMap, vmap, fr, st)
+			return xaBeX64VMemEmit(ad, opc, sx, xaBeX64VKind(tb, fl), true)
 		}
 	} else if (alEqual(opstr, "v.add") ||
 		alEqual(opstr, "v.sub") ||

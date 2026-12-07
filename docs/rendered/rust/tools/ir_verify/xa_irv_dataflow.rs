@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 91 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 92 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -910,8 +910,11 @@ pub fn xav_inst_rw_masks(ins: Val) -> Val {
         81 | 95 | 97 | 106 | 111 | 114 | 121 | 126 | 127 | 134 => {
             (xav_bitm(xav_i2(ins)), 0, 0, xav_bitm(xav_i1(ins)))
         }
-        196 | 197 => {
+        196 | 197 | 210 => {
             ((xav_bitm(xav_i2(ins)) | xav_bitm(xav_i3(ins))), 0, 0, xav_bitm(xav_i1(ins)))
+        }
+        211 => {
+            ((xav_bitm(xav_i1(ins)) | xav_bitm(xav_i2(ins))), 0, xav_bitm(xav_i3(ins)), 0)
         }
         180 => {
             (0, 0, 0, xav_bitm(xav_i1(ins)))
@@ -1136,6 +1139,16 @@ pub fn xav_hi_set(flags: Val, h: Val) -> Val {
     ((flags & 65535) | al_wrap((h << 16)))
 }
 
+/// Access width of a SIB vector move (210 / 211): 32 bytes for the ymm kinds 2 / 3, else 16.
+pub fn xav_vsib_width(ins: Vec<Val>) -> i64 {
+    let k = nth(6, ins);
+    if (al_truthy(&(fixnump(k))) && (k >= 2)) {
+        32
+    } else {
+        16
+    }
+}
+
 /// Classify memory access via [base+disp] or SIB, returning (values mkind base disp width):
 ///   mkind: 0=none, 1=int-load, 2=flt-load, 3=int-store8 (mov-mr), 4=partial/atomic-store,
 ///          5=flt/simd-store, 6=sib-load, 7=sib-store
@@ -1238,6 +1251,9 @@ pub fn xav_mem_access_info(ins: Val) -> Val {
         197 => {
             (6, xav_i2(ins), 0, 4)
         }
+        210 => {
+            (6, xav_i2(ins), 0, xav_vsib_width(ins))
+        }
         120 => {
             (6, xav_i2(ins), 0, 4)
         }
@@ -1255,6 +1271,9 @@ pub fn xav_mem_access_info(ins: Val) -> Val {
         }
         190 => {
             (7, xav_i1(ins), 0, 8)
+        }
+        211 => {
+            (7, xav_i1(ins), 0, xav_vsib_width(ins))
         }
         _ => {
             (0, 0, 0, 0)
@@ -1829,7 +1848,7 @@ pub fn xav_gpr_write_superset(ins: Vec<Val>) -> i64 {
         19 => {
             (xav_bitm(xav_i1(ins)) | 16)
         }
-        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 46 | 47 | 48 | 49 | 50 | 51 | 191 | 60 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 186 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 => {
+        0 | 3 | 5 | 6 | 7 | 8 | 10 | 13 | 17 | 21 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 46 | 47 | 48 | 49 | 50 | 51 | 191 | 60 | 71 | 75 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 136 | 142 | 144 | 150 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 186 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 => {
             0
         }
         _ => {

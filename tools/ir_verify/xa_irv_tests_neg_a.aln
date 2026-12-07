@@ -2547,3 +2547,56 @@
       (list 18 5) (list 1 5 4) (list 20 2) (list 18 3) (list 20 7) (list 12 4 64)
       (list 10 7 7) (list 140 "e" 6) (list 5 "e" 9) (list 3 5 -24 6) (list 9 "rt_b_cons")
       (list 0 9) (list 2 3 5 -16) (list 1 4 5) (list 19 5) (list 21))))
+
+;; Group 50 of fault-injected MIR negative tests: the SIB vector moves 210 (load) / 211 (store) keep the shape, index,
+;; scale and kind rules of the scalar SIB forms, never move a frame, thread-context, code-label or jump-table word into
+;; an XMM register, and never store through a frame or thread-context base or index.
+(def- xav-air-neg-group-50 () -> list
+  (list
+    ;; 1021..1026. an rsp index (load and store), a kind outside 0..3, a scale log2 outside 0..3, a missing operand and
+    ;;      a fractional kind
+    (xav-amir-neg "air-mir-neg-sibvec-rsp-index" "xfn_sibvec_1021" 0 t
+      (list 0 "xfn_sibvec_1021") (list 1 0 7) (list 210 0 7 4 0 0 0) (list 21))
+    (xav-amir-neg "air-mir-neg-sibvec-st-rsp-index" "xfn_sibvec_1022" 0 t
+      (list 0 "xfn_sibvec_1022") (list 1 0 7) (list 211 7 4 0 0 0 1) (list 21))
+    (xav-amir-neg "air-mir-neg-sibvec-kind" "xfn_sibvec_1023" 0 t
+      (list 0 "xfn_sibvec_1023") (list 1 0 7) (list 210 0 7 6 0 0 4) (list 21))
+    (xav-amir-neg "air-mir-neg-sibvec-scale" "xfn_sibvec_1024" 0 t
+      (list 0 "xfn_sibvec_1024") (list 1 0 7) (list 211 7 6 0 0 4 0) (list 21))
+    (xav-amir-neg "air-mir-neg-sibvec-arity" "xfn_sibvec_1025" 0 t
+      (list 0 "xfn_sibvec_1025") (list 1 0 7) (list 210 0 7 6 0 0) (list 21))
+    (xav-amir-neg "air-mir-neg-sibvec-float-kind" "xfn_sibvec_1026" 0 t
+      (list 0 "xfn_sibvec_1026") (list 1 0 7) (list 211 7 6 0 0 0 1.5) (list 21))
+    ;; 1027..1029. a vector SIB load (210) never moves a handler code address, a saved rbp read through the thread
+    ;;      context's catch frame, or a jump-table word into an XMM register (negatives 695..697 with op 210)
+    (xav-amir-neg "air-mir-neg-sibvec-handler-xmm" "xfn_sibvec_1027" 0 t
+      (list 0 "xfn_sibvec_1027") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
+      (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11)
+      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12)
+      (list 3 2 24 0) (list 71 208 2) (list 70 1 208) (list 4 6 0) (list 210 15 1 6 24 0 0) (list 80 11 15)
+      (list 4 2 7) (list 4 1 7) (list 1 0 5) (list 59 11) (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 1 4 5)
+      (list 19 5) (list 21) (list 0 12) (list 4 6 7) (list 3 0 8 6) (list 9 "rt_type_err"))
+    (xav-amir-neg "air-mir-neg-sibvec-frame-xmm" "xfn_sibvec_1028" 0 t
+      (list 0 "xfn_sibvec_1028") (list 18 5) (list 1 5 4) (list 20 0) (list 70 1 208) (list 10 1 0) (list 5 "e" 9)
+      (list 14 2 1 32) (list 70 0 0) (list 11 0 63392) (list 22 2 0) (list 5 "ae" "rt_err_catch_depth") (list 7 11)
+      (list 0 9) (list 70 2 0) (list 11 2 8704) (list 0 11) (list 3 2 0 1) (list 3 2 8 5) (list 3 2 16 4) (list 15 0 12)
+      (list 3 2 24 0) (list 71 208 2) (list 70 1 208) (list 4 6 0) (list 210 15 1 6 8 0 1) (list 80 10 15)
+      (list 3 10 8 6) (list 70 11 208) (list 2 11 11 0) (list 71 208 11) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)
+      (list 0 12) (list 9 "rt_type_err"))
+    (xav-amir-neg-jtbl "air-mir-neg-sibvec-jtbl-xmm" "xfn_sibvec_1029" 0 t
+      '(("xjtbl_1029" "xjta_1029"))
+      (list 0 "xfn_sibvec_1029") (list 18 5) (list 1 5 4) (list 20 0) (list 4 1 0) (list 15 10 "xjtbl_1029")
+      (list 210 0 10 1 0 0 0) (list 80 11 0) (list 4 10 7) (list 1 0 5) (list 59 11) (list 4 1 0) (list 10 1 1)
+      (list 5 "ae" "rt_type_err") (list 15 10 "xjtbl_1029") (list 44 11 10 1) (list 60 11) (list 0 "xjta_1029")
+      (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))
+    ;; 1030..1032. a vector SIB store (211) never writes through a frame-derived base or index or into the thread
+    ;;      context (negatives 227, 228 and 311 with op 211)
+    (xav-amir-neg "air-mir-neg-sibvec-frame-base-store" "xfn_sibvec_1030" 0 t
+      (list 0 "xfn_sibvec_1030") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 56)
+      (list 1 1 5) (list 211 1 2 7 0 0 0) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-sibvec-frame-index-store" "xfn_sibvec_1031" 0 t
+      (list 0 "xfn_sibvec_1031") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 56)
+      (list 1 2 5) (list 211 1 2 7 16 0 1) (list 1 4 5) (list 19 5) (list 21))
+    (xav-amir-neg "air-mir-neg-sibvec-tc-store" "xfn_sibvec_1032" 0 t
+      (list 0 "xfn_sibvec_1032") (list 18 5) (list 1 5 4) (list 20 0)
+      (list 70 2 0) (list 4 1 0) (list 211 2 1 7 0 3 3) (list 1 4 5) (list 19 5) (list 21))))

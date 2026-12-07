@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 242 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 245 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -159,8 +159,8 @@ def xa_inst_size(ins, pos):
         return al_wrap((2 + xa_idx_disp_tail_len(nth(1, ins), xa_idx_disp(ins))))
     elif al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 44) or al_equal(__xar_case_k, 187):
         return al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
-    elif al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197):
-        return al_wrap((xa_xidx_rex_len(ins) + al_wrap((3 + xa_idx_disp_tail_len(nth(2, ins), nth(4, ins))))))
+    elif al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 211):
+        return xa_xidx_size(ins)
     elif al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47):
         return 8
     elif al_equal(__xar_case_k, 48):
@@ -853,9 +853,11 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
     elif al_equal(__xar_case_k, 188):
         return xa_enc_idxop_disp_raw(1, 137, nth(3, ins), nth(1, ins), nth(2, ins), 0, xa_idx_disp(ins), acc)
     elif al_equal(__xar_case_k, 196):
-        return xa_enc_pfx_xidx_raw(242, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+        return xa_enc_pfx_xidx_raw(242, 16, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
     elif al_equal(__xar_case_k, 197):
-        return xa_enc_pfx_xidx_raw(243, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+        return xa_enc_pfx_xidx_raw(243, 16, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
+    elif al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 211):
+        return xa_enc_vsib_raw(ins, acc)
     elif al_equal(__xar_case_k, 189):
         return xa_enc_tzcnt_raw(nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 191):
@@ -1506,33 +1508,82 @@ def xa_enc_idxop_disp_raw(w, opc, r, base, idx, sc, disp, acc):
             d32 = xa_chk_i32(disp, "idxop-disp32")
             return cons(xa_pk_u32(d32), cons(xa_pk4(rex, opc, xa_modrm(2, rl, 4), sib), acc))
 
-# Byte count (0 or 1) of the optional REX prefix of a scalar SSE SIB load (196/197): present only when the XMM
-# register, the index or the base is an extended register (REX.R / REX.X / REX.B).
-def xa_xidx_rex_len(ins):
-    if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8) or (nth(3, ins) >= 8)):
-        return 1
-    else:
-        return 0
+# Exact byte length of an XMM SIB memory op, the movsd / movss loads (196 / 197) and the vector moves (210 load, 211
+# store): `pfx [REX] 0F opc` (REX only for an extended XMM, base or index register) or, for kinds 2 / 3 of 210 / 211,
+# a 3-byte VEX + opc, then ModR/M, SIB and disp0/8/32.
+def xa_xidx_size(ins):
+    return al_wrap(((
+        4
+        if (((head(ins) >= 210) and (nth(6, ins) >= 2)) or
+            (nth(1, ins) >= 8) or
+            (nth(2, ins) >= 8) or
+            (nth(3, ins) >= 8))
+        else 3
+    ) + xa_idx_disp_tail_len((nth(1, ins) if al_num_eq(head(ins), 211) else nth(2, ins)), nth(4, ins))))
 
-# Encode a scalar SSE SIB load `pfx [REX] 0F 10 /r` (movsd F2 / movss F3) of xmm from [base + idx*2^sc + disp]:
-# rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an rsp index is rejected and r12 is a legal index.
-def xa_enc_pfx_xidx_raw(pfx, xmm, base, idx, sc, disp, acc):
+# Encode an XMM SIB memory op `pfx [REX] 0F opc2 /r` of xmm and [base + idx*2^sc + disp] (movsd / movss loads 196 /
+# 197, the movupd / movdqu kinds of 210 / 211): rbp/r13 bases keep a disp8 0, rsp/r12 bases need no extra SIB, an
+# rsp index is rejected and r12 is a legal index.
+def xa_enc_pfx_xidx_raw(pfx, opc2, xmm, base, idx, sc, disp, acc):
     x = xa_chk_reg16(xmm, "pfx-xidx")
     b = xa_chk_reg16(base, "pfx-xidx")
-    i = xa_chk_reg16(idx, "pfx-xidx")
-    _i = (raise_err("x86-64 SIB index cannot be rsp (reg 4)") if al_num_eq(i, 4) else i)
-    _sc = (sc if ((sc >= 0) and (sc <= 3)) else raise_err(("Invalid SIB scale log2: " + str(sc))))
+    i = xa_chk_sib_idx(idx, sc)
     rex = xa_rex(0, xa_reg_hi(x), xa_reg_hi(i), xa_reg_hi(b))
-    rl = xa_reg_lo(x)
-    bl = xa_reg_lo(b)
-    sib = al_wrap((al_wrap((al_wrap((_sc * 64)) + al_wrap((xa_reg_lo(i) * 8)))) + bl))
-    a1 = (cons(xa_pk3(pfx, 15, 16), acc) if al_num_eq(rex, 64) else cons(xa_pk4(pfx, rex, 15, 16), acc))
-    if (al_num_eq(disp, 0) and (not al_num_eq(bl, 5))):
-        return cons(xa_pk2(xa_modrm(0, rl, 4), sib), a1)
-    elif al_truthy(xa_i8_fits(disp)):
-        return cons(xa_pk3(xa_modrm(1, rl, 4), sib, disp), a1)
+    return xa_enc_sib_tail_raw(xa_reg_lo(x), b, i, sc, disp, (
+        cons(xa_pk3(pfx, 15, opc2), acc)
+        if al_num_eq(rex, 64)
+        else cons(xa_pk4(pfx, rex, 15, opc2), acc)
+    ))
+
+# Validate a SIB index register (reg 4 is the no-index encoding, so rsp is never an index) and scale log2 0..3.
+def xa_chk_sib_idx(idx, sc):
+    i = xa_chk_reg16(idx, "sib-index")
+    if al_num_eq(i, 4):
+        raise RuntimeError("x86-64 SIB index cannot be rsp (reg 4)")
+    elif ((sc >= 0) and (sc <= 3)):
+        return i
     else:
-        return cons(xa_pk_u32(xa_chk_i32(disp, "xidx-disp32")), cons(xa_pk2(xa_modrm(2, rl, 4), sib), a1))
+        raise RuntimeError(("Invalid SIB scale log2: " + str(sc)))
+
+# Emit the ModR/M (rm = 100) + SIB + disp0/8/32 tail of [base + idx*2^sc + disp] with `rl` in ModR/M.reg; an
+# rbp/r13 base has no disp0 form, so it keeps a disp8 of 0.
+def xa_enc_sib_tail_raw(rl, b, i, sc, disp, acc):
+    bl = xa_reg_lo(b)
+    sib = al_wrap((al_wrap((al_wrap((sc * 64)) + al_wrap((xa_reg_lo(i) * 8)))) + xa_reg_lo(b)))
+    if (al_num_eq(disp, 0) and (not al_num_eq(bl, 5))):
+        return cons(xa_pk2(xa_modrm(0, rl, 4), sib), acc)
+    elif al_truthy(xa_i8_fits(disp)):
+        return cons(xa_pk3(xa_modrm(1, rl, 4), sib, disp), acc)
+    else:
+        return cons(xa_pk_u32(xa_chk_i32(disp, "sib-disp32")), cons(xa_pk2(xa_modrm(2, rl, 4), sib), acc))
+
+# Encode a SIB vector move, load `(210 x base idx disp sc kind)` or store `(211 base idx x disp sc kind)`: kind 0
+# movupd (66 0F 10/11), 1 movdqu (F3 0F 6F/7F), 2 vmovupd ymm and 3 vmovdqu ymm (3-byte VEX.256 66/F3 0F carrying
+# ~R, ~X and ~B; vvvv unused).
+def xa_enc_vsib_raw(ins, acc):
+    st_p = al_bool(al_num_eq(head(ins), 211))
+    x = (nth(3, ins) if al_truthy(st_p) else nth(1, ins))
+    b = (nth(1, ins) if al_truthy(st_p) else nth(2, ins))
+    i = (nth(2, ins) if al_truthy(st_p) else nth(3, ins))
+    k = nth(6, ins)
+    opc = ((17 if al_truthy(st_p) else 16) if al_num_eq((k & 1), 0) else (127 if al_truthy(st_p) else 111))
+    if (not ((k >= 0) and (k <= 3))):
+        raise RuntimeError(("Invalid SIB vector move kind (0..3): " + str(k)))
+    elif (k < 2):
+        return xa_enc_pfx_xidx_raw((102 if al_num_eq(k, 0) else 243), opc, x, b, i, nth(5, ins), nth(4, ins), acc)
+    else:
+        xc = xa_chk_reg16(x, "vsib")
+        bc = xa_chk_reg16(b, "vsib")
+        ic = xa_chk_sib_idx(i, nth(5, ins))
+        return xa_enc_sib_tail_raw(xa_reg_lo(xc), bc, ic, nth(5, ins), nth(4, ins), cons(
+            xa_pk4(
+                196,
+                (xa_vex_b1(xa_reg_hi(xc), xa_reg_hi(bc), 1) ^ al_wrap((xa_reg_hi(ic) << 6))),
+                xa_vex_b2_pp(0, 0, 1, al_wrap((k - 1))),
+                opc
+            ),
+            acc
+        ))
 
 # Encode byte conditional set (0x0F 0x90+cc r8), inserting REX=0x40 for spl/bpl/sil/dil and 0x41 for r8b..r15b.
 def xa_enc_setcc_raw(cc, dst, acc):

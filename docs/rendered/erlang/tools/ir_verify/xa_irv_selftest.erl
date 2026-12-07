@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 85 fns, 0 structs | 23 effectful]
+% [Alien pure view (erlang) | 86 fns, 0 structs | 23 effectful]
 % effects: spawn=1
 -module(alien_mod).
 -export([xav_air_trailing_form_case/0, xav_air_mir_positive_tests/0, xav_run_air_pos_rt_loop/4, xav_air_neg_expected/0, xav_alist_str_get/2, xav_air_neg_judge/3, xav_run_air_neg_rt_loop/5, xav_air_extra_neg_results/1, xav_run_air_extra_negs/4, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_mulfx_path/0, xav_air_wordfx_path/0, xav_air_tri_path/0, xav_air_bits_path/0, xav_air_cr_loop_path/0, xav_air_arena_hnd_path/0, xav_air_tcclo_path/0, xav_air_slowfx_path/0, xav_air_c64_path/0, xav_air_hof_path/0, xav_air_jtcopy_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/4, xav_collect_air_reg/6, xav_collect_air_reg_2mode/6, xav_air_reg3_tags/0, xav_collect_air_regs/5, xav_collect_air_regs_loop/6, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_sh_pro2/0, xav_sh_unit_cases/0, xav_sh_dump/2, xav_sh_unit_err/3, xav_run_sh_units_rt_loop/6, xav_run_self_test/4]).
@@ -595,7 +595,7 @@ xav_air_mir_pos_group_02() ->
         )
     ].
 
-%% Positive MIR fixtures 03, entries 32-50 of xav-air-mir-positive-tests, in original suite order.
+%% Positive MIR fixtures 03, entries 32-51 of xav-air-mir-positive-tests, in original suite order.
 % local
 % -spec xav_air_mir_pos_group_03() -> list().
 xav_air_mir_pos_group_03() ->
@@ -792,6 +792,13 @@ xav_air_mir_pos_group_03() ->
             0,
             true,
             [[0, "xfn_t18f1_pos_1"], [196, 0, 7, 6, 11, 0], [196, 15, 12, 13, 0, 3], [197, 8, 13, 12, -8, 2], [197, 9, 7, 1, 0, 1], [1, 0, 7], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-sibvec",
+            "xfn_sibvec_pos_1",
+            0,
+            true,
+            [[0, "xfn_sibvec_pos_1"], [210, 0, 7, 6, 0, 0, 0], [210, 15, 12, 13, 8, 3, 1], [210, 8, 13, 12, -129, 0, 2], [210, 9, 7, 1, 4096, 3, 3], [211, 7, 6, 15, 0, 0, 0], [211, 7, 6, 8, 127, 3, 1], [211, 6, 7, 0, -128, 0, 2], [211, 6, 7, 9, 128, 3, 3], [1, 0, 7], [21]]
         ),
         xav_amir_pos(
             "air-mir-pos-s2-io-fence-op186",
@@ -2517,7 +2524,7 @@ xav_air_neg_expected_group_06() ->
         al_cons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..209: 182"),
+        al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..211: 182"),
         al_cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         al_cons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
         al_cons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -2937,6 +2944,25 @@ xav_air_neg_expected_group_16() ->
         al_cons("air-mir-neg-r86-setcc-zero-no-movzx", "xfn_r86n7@11: R1 violation: raw/uninit value live in GC-root slot")
     ].
 
+%% Expected rejection reasons of negative group 50 (the SIB vector moves 210 / 211).
+% local
+% -spec xav_air_neg_expected_group_17() -> xai_str_pair_list().
+xav_air_neg_expected_group_17() ->
+    [
+        al_cons("air-mir-neg-sibvec-rsp-index", "xfn_sibvec_1021@2: forbidden rsp (reg 4) as SIB index in op 210"),
+        al_cons("air-mir-neg-sibvec-st-rsp-index", "xfn_sibvec_1022@2: forbidden rsp (reg 4) as SIB index in op 211"),
+        al_cons("air-mir-neg-sibvec-kind", "xfn_sibvec_1023@2: invalid SIB vector move operand in op 210"),
+        al_cons("air-mir-neg-sibvec-scale", "xfn_sibvec_1024@2: invalid SIB vector move operand in op 211"),
+        al_cons("air-mir-neg-sibvec-arity", "xfn_sibvec_1025@2: invalid SIB vector move operand in op 210"),
+        al_cons("air-mir-neg-sibvec-float-kind", "xfn_sibvec_1026@2: invalid SIB vector move operand in op 211"),
+        al_cons("air-mir-neg-sibvec-handler-xmm", "xfn_sibvec_1027@25: frame, thread-context or code-label word escapes into an XMM register"),
+        al_cons("air-mir-neg-sibvec-frame-xmm", "xfn_sibvec_1028@25: frame, thread-context or code-label word escapes into an XMM register"),
+        al_cons("air-mir-neg-sibvec-jtbl-xmm", "xfn_sibvec_1029@6: unscaled SIB load from a jump table"),
+        al_cons("air-mir-neg-sibvec-frame-base-store", "xfn_sibvec_1030@6: forbidden SIB store via rcx"),
+        al_cons("air-mir-neg-sibvec-frame-index-store", "xfn_sibvec_1031@6: forbidden SIB store with frame-derived index"),
+        al_cons("air-mir-neg-sibvec-tc-store", "xfn_sibvec_1032@6: forbidden SIB store into the thread context")
+    ].
+
 %% Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 %% case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 % -spec xav_air_neg_expected() -> xai_str_pair_list().
@@ -2958,7 +2984,8 @@ xav_air_neg_expected() ->
             xav_air_neg_expected_group_13(),
             xav_air_neg_expected_group_14(),
             xav_air_neg_expected_group_15(),
-            xav_air_neg_expected_group_16()
+            xav_air_neg_expected_group_16(),
+            xav_air_neg_expected_group_17()
         ],
         nil
     ).
@@ -3192,7 +3219,7 @@ xav_st_shape_errors(RtTbls) ->
 % local
 % -spec xav_air_mir_pos_count() -> integer().
 xav_air_mir_pos_count() ->
-    121.
+    122.
 
 %% First string of `xs` already in `seen` (a repeated fixture name), or nil.
 % local

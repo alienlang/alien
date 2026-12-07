@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 82 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 94 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2120,6 +2120,107 @@ pub fn xa_be_x64_emit_v_sqrt_mem(d0_xloc: Val, src_op: Val, loc_map: Val, vmap: 
     }
 }
 
+/// Address `base + off + disp` of a register-resident v.load / v.store (`ext`: nil or the `((imm-i disp))` tail
+/// xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)`: an immediate offset folds into disp (idx -1, a
+/// base+disp access), a GPR offset is the SIB index (an rsp index trades places with the base), and one spilled base
+/// or offset loads into scratch r11 first. nil when neither form applies (the memory-staged lowering takes over).
+pub fn xa_be_x64_v_mem_addr(op_base: Val, op_off: Val, ext: Val, loc_map: Val, vmap: Val, fr: Val, st: Val) -> Val {
+    let d0 = xa_be_x64_v_ext_disp(ext);
+    let b_var = al_eq(xa_air_v_op_tag(op_base), sym("var"));
+    let bg = xa_be_x64_sel_op_gpr(op_base, loc_map, vmap, fr);
+    let og = xa_be_x64_sel_op_gpr(op_off, loc_map, vmap, fr);
+    let oimm = if al_eq(xa_air_v_op_tag(op_off), sym("imm-i")) {
+        (d0 + xa_air_v_op_arg1(op_off))
+    } else {
+        None
+    };
+    if (!oimm.is_none()) {
+        if (!al_truthy(&(xa_be_x64_i32_fits(oimm)))) {
+            None
+        } else if (bg >= 0) {
+            vec![bg, -1, oimm, 0, st]
+        } else if al_truthy(&(b_var)) {
+            vec![11, -1, oimm, 0, xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, None, st)]
+        } else {
+            None
+        }
+    } else if (!(al_eq(xa_air_v_op_tag(op_off), sym("var")) && al_truthy(&(xa_be_x64_i32_fits(d0))))) {
+        None
+    } else if ((bg >= 0) && (og >= 0)) {
+        if (!(og == 4)) {
+            vec![bg, og, d0, 0, st]
+        } else if (!(bg == 4)) {
+            vec![og, bg, d0, 0, st]
+        } else {
+            None
+        }
+    } else if ((og >= 0) && al_truthy(&(b_var))) {
+        let st1 = xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, None, st);
+        if (og == 4) {
+            vec![og, 11, d0, 0, st1]
+        } else {
+            vec![11, og, d0, 0, st1]
+        }
+    } else if (bg >= 0) {
+        vec![bg, 11, d0, 0, xa_be_x64_load_op_gpr(op_off, 11, loc_map, vmap, fr, None, None, st)]
+    } else {
+        None
+    }
+}
+
+/// SIB vector move kind (xa-enc-vsib-raw) of a `tb`-byte vector with float lanes `fl`: 0 movupd, 1 movdqu, 2 vmovupd,
+/// 3 vmovdqu.
+pub fn xa_be_x64_v_kind(tb: Val, fl: Val) -> Val {
+    al_wrap(((if (tb == 32) { 2 } else { 0 }) + (if al_truthy(&(fl)) { 0 } else { 1 })))
+}
+
+/// Displacement of a folded vector address tail (nil or `((imm-i disp))`, see xa-be-x64-vsib-fold-fn), else 0.
+pub fn xa_be_x64_v_ext_disp(ext: Val) -> Val {
+    if pairp(ext) {
+        xa_air_v_op_arg1(head(ext))
+    } else {
+        0
+    }
+}
+
+/// Emit a vector move of XMM/YMM register `x` for address `ad` (xa-be-x64-v-mem-addr): the base+disp opcode `opc`, or
+/// the SIB form of kind `k` (210 load, or 211 store when `st-p`; xa-enc-vsib-raw). nil when there is no address.
+pub fn xa_be_x64_v_mem_emit(ad: Val, opc: Val, x: Val, k: Val, st_p: Val) -> Val {
+    if ad.is_none() {
+        None
+    } else if (nth(1, ad) < 0) {
+        xa_be_x64_emit(
+            if al_truthy(&(st_p)) {
+                vec![opc, nth(0, ad), nth(2, ad), x]
+            } else {
+                vec![opc, x, nth(0, ad), nth(2, ad)]
+            },
+            nth(4, ad)
+        )
+    } else if al_truthy(&(st_p)) {
+        xa_be_x64_emit(vec![211, nth(0, ad), nth(1, ad), x, nth(2, ad), nth(3, ad), k], nth(4, ad))
+    } else {
+        xa_be_x64_emit(vec![210, x, nth(0, ad), nth(1, ad), nth(2, ad), nth(3, ad), k], nth(4, ad))
+    }
+}
+
+/// Resolve a register-resident SIMD address (xa-be-x64-v-mem-addr) to `(list base-reg disp st)` for an op with only a
+/// base+disp memory form (the widening loads): a SIB address is first summed into scratch r11 with one lea.
+pub fn xa_be_x64_v_addr(op_base: Val, op_off: Val, ext: Val, loc_map: Val, vmap: Val, fr: Val, st: Val) -> Val {
+    let ad = xa_be_x64_v_mem_addr(op_base, op_off, ext, loc_map, vmap, fr, st);
+    if ad.is_none() {
+        None
+    } else if (nth(1, ad) < 0) {
+        vec![nth(0, ad), nth(2, ad), nth(4, ad)]
+    } else {
+        vec![
+            11,
+            0,
+            xa_be_x64_emit(vec![148, 11, nth(0, ad), nth(1, ad), nth(3, ad), nth(2, ad)], nth(4, ad))
+        ]
+    }
+}
+
 /// Baseline SSE2 4-wide `i32` multiply (pmuludq + pshufd + punpckldq, zero SSE4.1): dx = ax * bx (mod 2^32).
 /// Uses `dx` as the second working register when `dx` aliases neither input, so only `xmm15` (free scratch) is needed.
 pub fn xa_be_x64_v_fast_i32_mul(dx: Val, ax: Val, bx: Val, fr: Val, st: Val) -> Val {
@@ -2300,5 +2401,171 @@ pub fn xa_be_x64_simd_flt_lane_binop(opc: Val, ety: Val, d_a: Val, d_b: Val, tx:
     let __th_3 = xa_be_x64_emit(vec![(if al_truthy(&(f32_p)) { 114 } else { 95 }), t2, 5, d_b], __th_2);
     let __th_4 = xa_be_x64_emit(vec![opc, tx, t2], __th_3);
     xa_be_x64_emit(vec![(if al_truthy(&(f32_p)) { 115 } else { 96 }), 5, d_a, tx], __th_4)
+}
+
+/// Fold every `o = l.add x (i c)` (either operand order) or `o = l.sub x (i c)`, with o and x i64, into the v.load /
+/// v.store ops that take o as their byte offset when those are all of o's uses and sit in o's block: each then reads
+/// `[base + x + c]` (operands `base x (i c)`, a store's value before the tail; xa-be-x64-v-mem-addr) and o's add is
+/// gone. x is a raw word, never a GC root, and its live range only grows over o's, which disappears, so register
+/// pressure never rises. Runs right before MIR construction; the rebuilt value table keeps later def positions exact.
+pub fn xa_be_x64_vsib_fold_fn(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    let nb = xa_air_v_nblks(blocks);
+    let nbs = if (nb == 0) {
+        None
+    } else {
+        xa_be_x64_vsf_blks(blocks, 0, nb, xa_air_fn_valtbl(fn_), xa_be_x64_count_fn_uses(blocks, nb, None, 0), None, None)
+    };
+    if nbs.is_none() {
+        fn_
+    } else {
+        xa_air_opt_rebuild_fn_bi(fn_, nbs, xa_air_fn_blkidx(fn_))
+    }
+}
+
+/// Blocks `blocks[b..)` with their vector addresses folded onto `acc`; nil when no block changed.
+pub fn xa_be_x64_vsf_blks(blocks: Val, b: Val, nb: Val, valtbl: Val, ucm: Val, acc: Val, chg: Val) -> Val {
+    if (b >= nb) {
+        if al_truthy(&(chg)) {
+            xa_air_list_to_vec(reverse(acc))
+        } else {
+            None
+        }
+    } else {
+        let blk = xa_air_v_blk_at(blocks, b);
+        let insts = xa_air_blk_insts(blk);
+        let n = xa_air_v_ninsts(insts);
+        let fm = xa_be_x64_vsf_pick(insts, 0, n, valtbl, ucm, HashMap::new(), HashMap::new());
+        let ni = if (fm.len() == 0) {
+            None
+        } else {
+            xa_air_list_to_vec(xa_be_x64_vsf_insts(insts, 0, n, fm, None))
+        };
+        xa_be_x64_vsf_blks(blocks, al_wrap((b + 1)), nb, valtbl, ucm, cons(
+            if ni.is_none() {
+                blk
+            } else {
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    ni,
+                    xa_air_blk_term(blk),
+                    xa_air_blk_attrs(blk)
+                )
+            },
+            acc
+        ), (if al_truthy(&(chg)) { chg } else { (!ni.is_none()) }))
+    }
+}
+
+/// Fold candidate of `ins` as `(o x . c)`: `o = l.add x (i c)` (either order) or `o = l.sub x (i c)` (c negated)
+/// with o and x i64 and c within i32; nil for anything else.
+pub fn xa_be_x64_vsf_cand(ins: Val, valtbl: Val) -> Val {
+    let op = xa_air_inst_op(ins).to_string();
+    let dsts = xa_air_inst_dsts(ins);
+    let a = xa_air_inst_args(ins);
+    if (!(((op == "l.add") || (op == "l.sub")) &&
+        pairp(dsts) &&
+        tail(dsts).is_none() &&
+        (xa_air_v_dst_type(head(dsts)).to_string() == "i64") &&
+        pairp(a) &&
+        pairp(tail(a)) &&
+        tail(tail(a)).is_none())) {
+        None
+    } else {
+        let swap = ((op == "l.add") && al_eq(xa_air_v_op_tag(head(a)), sym("imm-i")));
+        let xo = (if al_truthy(&(swap)) { nth(1, a) } else { head(a) });
+        let co = (if al_truthy(&(swap)) { head(a) } else { nth(1, a) });
+        let c = (if al_eq(xa_air_v_op_tag(co), sym("imm-i")) { xa_air_v_op_arg1(co) } else { None });
+        let d = (if (!numberp(c)) { None } else { (if (op == "l.sub") { (0 - c) } else { c }) });
+        if ((!d.is_none()) &&
+            al_eq(xa_air_v_op_tag(xo), sym("var")) &&
+            al_truthy(&(xa_be_x64_i32_fits(d))) &&
+            ((xa_air_v_val_type(xa_air_v_op_arg1(xo), valtbl)).to_string() == "i64")) {
+            cons(xa_air_v_dst_name(head(dsts)), cons(xa_air_v_op_arg1(xo), d))
+        } else {
+            None
+        }
+    }
+}
+
+/// The offset variable of a v.load `((type T)) base off` or v.store `((type T)) base off val` with no folded
+/// displacement yet, or nil.
+pub fn xa_be_x64_vsf_off_var(ins: Val) -> Val {
+    let op = xa_air_inst_op(ins).to_string();
+    let a = xa_air_inst_args(ins);
+    let rem = (if (pairp(a) && al_eq(xa_air_v_op_tag(head(a)), sym("imm-type"))) { tail(a) } else { a });
+    let k = (if (op == "v.load") { 2 } else { (if (op == "v.store") { 3 } else { 0 }) });
+    if ((k > 0) && (xa_list_len(rem) == k) && al_eq(xa_air_v_op_tag(nth(1, rem)), sym("var"))) {
+        xa_air_v_op_arg1(nth(1, rem))
+    } else {
+        None
+    }
+}
+
+/// Scan insts[i..n) collecting fold candidates `cm` (o -> (x . c)) and their vector-offset use counts `km`, then keep
+/// the candidates (map o -> (x . c)) whose every use (function-wide count `ucm`) is such an offset in this block.
+pub fn xa_be_x64_vsf_pick(insts: Val, i: Val, n: Val, valtbl: Val, ucm: Val, cm: Val, km: Val) -> Val {
+    if (i >= n) {
+        xa_be_x64_vsf_keep(map_keys(cm), cm, km, ucm, HashMap::new())
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let cd = xa_be_x64_vsf_cand(ins, valtbl);
+        let ov = xa_be_x64_vsf_off_var(ins);
+        xa_be_x64_vsf_pick(insts, al_wrap((i + 1)), n, valtbl, ucm, (if cd.is_none() { cm } else { map_put(cm, head(cd), tail(cd)) }), if ((!ov.is_none()) && cm.contains_key(ov)) {
+            map_put(km, ov, al_wrap((1 + (if km.contains_key(ov) { km.get(ov) } else { 0 }))))
+        } else {
+            km
+        })
+    }
+}
+
+/// The candidates of `ks` whose vector-offset use count in `km` equals their whole use count in `ucm`.
+pub fn xa_be_x64_vsf_keep(ks: Val, cm: Val, km: Val, ucm: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else if (km.contains_key(head(ks)) && (km.get(head(ks)) == xa_be_x64_use_cnt(ucm, head(ks)))) {
+        xa_be_x64_vsf_keep(tail(ks), cm, km, ucm, map_put(acc, head(ks), cm.get(head(ks))))
+    } else {
+        xa_be_x64_vsf_keep(tail(ks), cm, km, ucm, acc)
+    }
+}
+
+/// insts[i..n) as a list with the folded offsets `fm` applied: their defs dropped, each vector use rewritten to
+/// `base x ... (i c)`.
+pub fn xa_be_x64_vsf_insts(insts: Val, i: Val, n: Val, fm: Val, acc: Val) -> Val {
+    if (i >= n) {
+        reverse(acc)
+    } else {
+        let ins = xa_air_v_inst_at(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        let ov = xa_be_x64_vsf_off_var(ins);
+        if (pairp(ds) && tail(ds).is_none() && fm.contains_key(xa_air_v_dst_name(head(ds)))) {
+            xa_be_x64_vsf_insts(insts, al_wrap((i + 1)), n, fm, acc)
+        } else if ((!ov.is_none()) && fm.contains_key(ov)) {
+            let xc = fm.get(ov);
+            let a = xa_air_inst_args(ins);
+            let ty_p = al_eq(xa_air_v_op_tag(head(a)), sym("imm-type"));
+            let rem = (if al_truthy(&(ty_p)) { tail(a) } else { a });
+            let nrem = cons(
+                head(rem),
+                cons(vec![sym("var"), head(xc)], append(tail(tail(rem)), vec![vec![sym("imm-i"), tail(xc)]]))
+            );
+            xa_be_x64_vsf_insts(insts, al_wrap((i + 1)), n, fm, cons(
+                xa_air_mk_inst(
+                    ds,
+                    xa_air_inst_op(ins),
+                    (if al_truthy(&(ty_p)) { cons(head(a), nrem) } else { nrem }),
+                    xa_air_inst_facts(ins),
+                    xa_air_inst_src(ins),
+                    xa_air_inst_attrs(ins)
+                ),
+                acc
+            ))
+        } else {
+            xa_be_x64_vsf_insts(insts, al_wrap((i + 1)), n, fm, cons(ins, acc))
+        }
+    }
 }
 

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 107 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 106 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_emit_scrub_list/3, xa_be_x64_find_scrub_locs/2, xa_be_x64_move_stage_to_dsts/7, xa_be_x64_emit_arena_exit/9, xa_be_x64_emit_catch_enter/4, xa_be_x64_emit_clz_clean/7, xa_be_x64_load_op_xmm_typed/8, xa_be_x64_emit_xmm_binop_ex/12, xa_be_x64_emit_fcmp_flags/7, xa_be_x64_emit_fcmp/8, xa_be_x64_emit_cpuid_bit/8, xa_be_x64_emit_cpu_has/4, xa_be_x64_emit_tc_load/8, xa_be_x64_emit_tc_store_direct/7, xa_be_x64_emit_tc_store/6, xa_be_x64_sub64_mask/1, xa_be_x64_emit_sub64_atomic/9, xa_be_x64_vec_info/1, xa_be_x64_emit_v_load/8, xa_be_x64_emit_v_store/7, xa_be_x64_const_bcast_rep64/2, xa_be_x64_emit_v_broadcast/8, xa_be_x64_simd_lane_step/9, xa_be_x64_simd_lane_loop/11, xa_be_x64_emit_v_lane_op/11, xa_be_x64_emit_v_binop/9, xa_be_x64_op_xmm_reg/4, xa_be_x64_emit_soft_fma_ex/12, xa_be_x64_emit_soft_fma/11, xa_be_x64_neg_xmm_sign/4, xa_be_x64_emit_hw_fma_ex/12, xa_be_x64_emit_hw_fma/11, xa_be_x64_emit_hw_fma_core_ex/12, xa_be_x64_emit_hw_fma_core/11, xa_be_x64_emit_v_fma/8, xa_be_x64_pack_movemask_loop/6, xa_be_x64_emit_v_movemask/8, xa_be_x64_simd_red_float_step/6, xa_be_x64_simd_red_float_loop/9, xa_be_x64_simd_red_int_loop/8, xa_be_x64_emit_v_reduce/8, xa_be_x64_cmp_op_p/1, xa_be_x64_cmp_op_cc/1, xa_be_x64_sel_op_gpr/4, xa_be_x64_sel_arm_ok_p/4, xa_be_x64_const_flags_safe_p/1, xa_be_x64_emit_sel_load_gpr/5, xa_be_x64_emit_sel_cmov/7, xa_be_x64_emit_sel_branch/9, xa_be_x64_emit_select/9, xa_be_x64_emit_memcpy_imm_qwords/3, xa_be_x64_emit_memcpy_imm_bytes/3, xa_be_x64_emit_memcpy_imm/3, xa_be_x64_v_op_xid/4, xa_be_x64_v_bytes/1, xa_be_x64_v_addr/6, xa_be_x64_v_binop_opc/3, xa_be_x64_v_fast_binop/9, xa_be_x64_v_float_p/1, xa_be_x64_v_fast_fma/7, xa_be_x64_v_fast_broadcast/7, xa_be_x64_emit_v_fast/9, xa_be_x64_v_fast_extract/9, xa_be_x64_v_wide_inst_p/4, xa_be_x64_emit_v_extract_mem/10, xa_be_x64_emit_v_widen_mem/8, xa_be_x64_emit_v_widen_lanes/7, xa_be_x64_wide_ty_p/1, xa_be_x64_wide_ops_p/2, xa_be_x64_wide_params_p/1, xa_be_x64_wide_tys_p/1, xa_be_x64_wide_dsts_p/1, xa_be_x64_call_op_p/1, xa_be_x64_wide_abi_site/1, xa_be_x64_wide_abi_blks/4, xa_be_x64_wide_abi_insts/4, xa_be_x64_cas64_p/1, xa_be_x64_emit_cas64_core/10, xa_be_x64_lower_inst/5, xa_be_x64_lower_inst_op/8, xa_be_x64_sys_num/1, xa_be_x64_emit_fma/10, xa_be_x64_emit_fmsub/10, xa_be_x64_lower_inst_op_lr/19, xa_be_x64_lower_inst_op_lb/19, xa_be_x64_lower_inst_op_lc/19, xa_be_x64_lower_inst_op_lf/19, xa_be_x64_lower_inst_op_lm/19, xa_be_x64_lower_inst_op_lx/19, xa_be_x64_lower_inst_op_lz/19, xa_be_x64_lower_inst_op_lu/19, xa_be_x64_lower_inst_op_lp/19, xa_be_x64_lower_inst_op_ln/19, xa_be_x64_lower_inst_op_lt/19, xa_be_x64_lower_inst_op_ls/19, xa_be_x64_lower_inst_op_la/19, xa_be_x64_lower_inst_op_ll/19, xa_be_x64_lower_inst_op_v/19, xa_be_x64_lower_inst_op_h/19, xa_be_x64_lower_call_op/11]).
+-export([xa_be_x64_emit_scrub_list/3, xa_be_x64_find_scrub_locs/2, xa_be_x64_move_stage_to_dsts/7, xa_be_x64_emit_arena_exit/9, xa_be_x64_emit_catch_enter/4, xa_be_x64_emit_clz_clean/7, xa_be_x64_load_op_xmm_typed/8, xa_be_x64_emit_xmm_binop_ex/12, xa_be_x64_emit_fcmp_flags/7, xa_be_x64_emit_fcmp/8, xa_be_x64_emit_cpuid_bit/8, xa_be_x64_emit_cpu_has/4, xa_be_x64_emit_tc_load/8, xa_be_x64_emit_tc_store_direct/7, xa_be_x64_emit_tc_store/6, xa_be_x64_sub64_mask/1, xa_be_x64_emit_sub64_atomic/9, xa_be_x64_vec_info/1, xa_be_x64_emit_v_load/8, xa_be_x64_emit_v_store/7, xa_be_x64_const_bcast_rep64/2, xa_be_x64_emit_v_broadcast/8, xa_be_x64_simd_lane_step/9, xa_be_x64_simd_lane_loop/11, xa_be_x64_emit_v_lane_op/11, xa_be_x64_emit_v_binop/9, xa_be_x64_op_xmm_reg/4, xa_be_x64_emit_soft_fma_ex/12, xa_be_x64_emit_soft_fma/11, xa_be_x64_neg_xmm_sign/4, xa_be_x64_emit_hw_fma_ex/12, xa_be_x64_emit_hw_fma/11, xa_be_x64_emit_hw_fma_core_ex/12, xa_be_x64_emit_hw_fma_core/11, xa_be_x64_emit_v_fma/8, xa_be_x64_pack_movemask_loop/6, xa_be_x64_emit_v_movemask/8, xa_be_x64_simd_red_float_step/6, xa_be_x64_simd_red_float_loop/9, xa_be_x64_simd_red_int_loop/8, xa_be_x64_emit_v_reduce/8, xa_be_x64_cmp_op_p/1, xa_be_x64_cmp_op_cc/1, xa_be_x64_sel_op_gpr/4, xa_be_x64_sel_arm_ok_p/4, xa_be_x64_const_flags_safe_p/1, xa_be_x64_emit_sel_load_gpr/5, xa_be_x64_emit_sel_cmov/7, xa_be_x64_emit_sel_branch/9, xa_be_x64_emit_select/9, xa_be_x64_emit_memcpy_imm_qwords/3, xa_be_x64_emit_memcpy_imm_bytes/3, xa_be_x64_emit_memcpy_imm/3, xa_be_x64_v_op_xid/4, xa_be_x64_v_bytes/1, xa_be_x64_v_binop_opc/3, xa_be_x64_v_fast_binop/9, xa_be_x64_v_float_p/1, xa_be_x64_v_fast_fma/7, xa_be_x64_v_fast_broadcast/7, xa_be_x64_emit_v_fast/9, xa_be_x64_v_fast_extract/9, xa_be_x64_v_wide_inst_p/4, xa_be_x64_emit_v_extract_mem/10, xa_be_x64_emit_v_widen_mem/8, xa_be_x64_emit_v_widen_lanes/7, xa_be_x64_wide_ty_p/1, xa_be_x64_wide_ops_p/2, xa_be_x64_wide_params_p/1, xa_be_x64_wide_tys_p/1, xa_be_x64_wide_dsts_p/1, xa_be_x64_call_op_p/1, xa_be_x64_wide_abi_site/1, xa_be_x64_wide_abi_blks/4, xa_be_x64_wide_abi_insts/4, xa_be_x64_cas64_p/1, xa_be_x64_emit_cas64_core/10, xa_be_x64_lower_inst/5, xa_be_x64_lower_inst_op/8, xa_be_x64_sys_num/1, xa_be_x64_emit_fma/10, xa_be_x64_emit_fmsub/10, xa_be_x64_lower_inst_op_lr/19, xa_be_x64_lower_inst_op_lb/19, xa_be_x64_lower_inst_op_lc/19, xa_be_x64_lower_inst_op_lf/19, xa_be_x64_lower_inst_op_lm/19, xa_be_x64_lower_inst_op_lx/19, xa_be_x64_lower_inst_op_lz/19, xa_be_x64_lower_inst_op_lu/19, xa_be_x64_lower_inst_op_lp/19, xa_be_x64_lower_inst_op_ln/19, xa_be_x64_lower_inst_op_lt/19, xa_be_x64_lower_inst_op_ls/19, xa_be_x64_lower_inst_op_la/19, xa_be_x64_lower_inst_op_ll/19, xa_be_x64_lower_inst_op_v/19, xa_be_x64_lower_inst_op_h/19, xa_be_x64_lower_call_op/11]).
 
 %% Write tagged nil into RA-scheduled dead GC slots before arena exit so stale arena pointers are not evacuated.
 xa_be_x64_emit_scrub_list(Locs, Fr, St) ->
@@ -1079,7 +1079,8 @@ xa_be_x64_vec_info(Vty) ->
         false -> ["f64", 2, 8, 16]
     end.
 
-%% Lower 128-bit (or sub-128-bit 4B/8B) vector memory loads into an XMM register or SIMD spill slot.
+%% Lower 128-bit (or sub-128-bit 4B/8B) vector memory loads into an XMM register or SIMD spill slot (a folded
+%% displacement, xa-be-x64-vsib-fold-fn, rides on the final load).
 xa_be_x64_emit_v_load(D0Xloc, D0Ty, Rem, LocMap, Vmap, Fr, DataMap, St) ->
     Vi = xa_be_x64_vec_info(D0Ty),
     Tb = al_nth(3, Vi),
@@ -1091,6 +1092,7 @@ xa_be_x64_emit_v_load(D0Xloc, D0Ty, Rem, LocMap, Vmap, Fr, DataMap, St) ->
     Areg = xa_be_x64_pick_gpr_temp(nil),
     Tmp0 = xa_be_x64_fr_tmp0(Fr),
     Tmp1 = xa_be_x64_fr_tmp1(Fr),
+    D = xa_be_x64_v_ext_disp(al_cdr(al_cdr(Rem))),
     S0 = case (Dx < 0) of
         true -> xa_be_x64_emit([98, 5, Tmp0, Tx], St);
         false -> St
@@ -1101,10 +1103,10 @@ xa_be_x64_emit_v_load(D0Xloc, D0Ty, Rem, LocMap, Vmap, Fr, DataMap, St) ->
         _Th3 = xa_be_x64_emit_addr_add(Areg, al_nth(0, Rem), al_nth(1, Rem), LocMap, Vmap, Fr, DataMap, _Th2),
         _Th4 = xa_be_x64_emit(
             case (Tb =< 4) of
-                true -> [114, Tx, Areg, 0];
+                true -> [114, Tx, Areg, D];
                 false -> case (Tb =< 8) of
-                    true -> [95, Tx, Areg, 0];
-                    false -> [97, Tx, Areg, 0]
+                    true -> [95, Tx, Areg, D];
+                    false -> [97, Tx, Areg, D]
                 end
             end,
             _Th3
@@ -1117,7 +1119,7 @@ xa_be_x64_emit_v_load(D0Xloc, D0Ty, Rem, LocMap, Vmap, Fr, DataMap, St) ->
         false -> S1
     end.
 
-%% Lower 128-bit (or sub-128-bit 4B/8B) vector memory stores from an XMM operand.
+%% Lower 128-bit (or sub-128-bit 4B/8B) vector memory stores from an XMM operand (with any folded displacement).
 xa_be_x64_emit_v_store(Vty, Rem, LocMap, Vmap, Fr, DataMap, St) ->
     Vi = xa_be_x64_vec_info(Vty),
     Tb = al_nth(3, Vi),
@@ -1125,6 +1127,7 @@ xa_be_x64_emit_v_store(Vty, Rem, LocMap, Vmap, Fr, DataMap, St) ->
     Areg = xa_be_x64_pick_gpr_temp(nil),
     Tmp0 = xa_be_x64_fr_tmp0(Fr),
     Tmp1 = xa_be_x64_fr_tmp1(Fr),
+    D = xa_be_x64_v_ext_disp(al_cdr(al_cdr(al_cdr(Rem)))),
     _Th1 = St,
     _Th2 = xa_be_x64_emit([98, 5, Tmp0, Tx], _Th1),
     _Th3 = xa_be_x64_emit([3, 5, Tmp1, Areg], _Th2),
@@ -1132,10 +1135,10 @@ xa_be_x64_emit_v_store(Vty, Rem, LocMap, Vmap, Fr, DataMap, St) ->
     _Th5 = xa_be_x64_load_op_xmm(al_nth(2, Rem), Tx, LocMap, Vmap, Fr, DataMap, _Th4),
     _Th6 = xa_be_x64_emit(
         case (Tb =< 4) of
-            true -> [115, Areg, 0, Tx];
+            true -> [115, Areg, D, Tx];
             false -> case (Tb =< 8) of
-                true -> [96, Areg, 0, Tx];
-                false -> [98, Areg, 0, Tx]
+                true -> [96, Areg, D, Tx];
+                false -> [98, Areg, D, Tx]
             end
         end,
         _Th5
@@ -2508,24 +2511,6 @@ xa_be_x64_v_bytes(Vty) ->
         false -> 0
     end.
 
-%% Resolve a register-resident SIMD address `base + off` (base in a GPR) to `(list base-reg disp st)`: an i32
-%% immediate offset folds into the displacement, a GPR offset is summed into scratch r11 with one lea. Returns nil
-%% when the base or offset is not register-resident, leaving the memory-staged lowering to handle it.
-xa_be_x64_v_addr(OpBase, OpOff, LocMap, Vmap, Fr, St) ->
-    Bg = xa_be_x64_sel_op_gpr(OpBase, LocMap, Vmap, Fr),
-    case (Bg < 0) of
-        true -> nil;
-        false -> case ((xa_air_v_op_tag(OpOff) =:= 'imm-i') andalso
-            al_truthy(xa_be_x64_i32_fits(xa_air_v_op_arg1(OpOff)))) of
-            true -> [Bg, xa_air_v_op_arg1(OpOff), St];
-            false -> Og = xa_be_x64_sel_op_gpr(OpOff, LocMap, Vmap, Fr),
-            case ((Og < 0) orelse (Og =:= 4)) of
-                true -> nil;
-                false -> [11, 0, xa_be_x64_emit([148, 11, Bg, Og, 0, 0], St)]
-            end
-        end
-    end.
-
 %% Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
 %% for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
 xa_be_x64_v_binop_opc(Opstr, Ety, Tb) ->
@@ -2797,13 +2782,11 @@ xa_be_x64_emit_v_fast(Opstr, Args, D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, St) -
                 false -> nil
             end
         end,
-        Ad = case ((Opc =:= nil orelse Opc =:= []) orelse (Dx < 0)) of
+        case ((Opc =:= nil orelse Opc =:= []) orelse (Dx < 0)) of
             true -> nil;
-            false -> xa_be_x64_v_addr(al_nth(0, Rem), al_nth(1, Rem), LocMap, Vmap, Fr, St)
-        end,
-        case (Ad =:= nil orelse Ad =:= []) of
-            true -> nil;
-            false -> xa_be_x64_emit([Opc, Dx, al_nth(0, Ad), al_nth(1, Ad)], al_nth(2, Ad))
+            false ->
+                Ad = xa_be_x64_v_mem_addr(al_nth(0, Rem), al_nth(1, Rem), al_cdr(al_cdr(Rem)), LocMap, Vmap, Fr, St),
+                xa_be_x64_v_mem_emit(Ad, Opc, Dx, xa_be_x64_v_kind(Tb, Fl), nil)
         end;
         false -> case (Opstr =:= "v.store") of
             true -> Vty = case al_truthy(HasTy) of
@@ -2827,13 +2810,19 @@ xa_be_x64_emit_v_fast(Opstr, Args, D0Xloc, D0Ty, Valtbl, LocMap, Vmap, Fr, St) -
                     false -> nil
                 end
             end,
-            Ad_1 = case ((Opc_1 =:= nil orelse Opc_1 =:= []) orelse (Sx < 0)) of
+            case ((Opc_1 =:= nil orelse Opc_1 =:= []) orelse (Sx < 0)) of
                 true -> nil;
-                false -> xa_be_x64_v_addr(al_nth(0, Rem), al_nth(1, Rem), LocMap, Vmap, Fr, St)
-            end,
-            case (Ad_1 =:= nil orelse Ad_1 =:= []) of
-                true -> nil;
-                false -> xa_be_x64_emit([Opc_1, al_nth(0, Ad_1), al_nth(1, Ad_1), Sx], al_nth(2, Ad_1))
+                false ->
+                    Ad_1 = xa_be_x64_v_mem_addr(
+                        al_nth(0, Rem),
+                        al_nth(1, Rem),
+                        al_cdr(al_cdr(al_cdr(Rem))),
+                        LocMap,
+                        Vmap,
+                        Fr,
+                        St
+                    ),
+                    xa_be_x64_v_mem_emit(Ad_1, Opc_1, Sx, xa_be_x64_v_kind(Tb_1, Fl_1), true)
             end;
             false -> case ((Opstr =:= "v.add") orelse
                 (Opstr =:= "v.sub") orelse

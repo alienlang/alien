@@ -400,6 +400,7 @@ func xrtFmtCheckTestFilesA() []any {
 		"tests/compiler/p13_slp_divsqrt_test.aln",
 		"tests/compiler/r16_f64vec_raw_entries_airl_test.aln",
 		"tests/compiler/p13_simd_lane_emul_test.aln",
+		"tests/compiler/x64_sib_vec_test.aln",
 		[]any{"p12-typefacts", "tests/compiler/p12_typefacts_debug_compat_test.aln", "run", nil},
 		[]any{"p12-scalar-fp-los", "tests/compiler/p12_scalar_fp_los_test.aln", "run", nil},
 		[]any{

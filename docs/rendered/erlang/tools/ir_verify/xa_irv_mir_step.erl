@@ -213,7 +213,7 @@ xav_amir_step_fpm_fast(Ins, PrevIns, Rsp, Framed, Fpm, L2b, Rmask, Wmask, CodeLb
             end
     end.
 
-%% True when a register of an SSE SIB load (196 / 197; base `b`, index `i`) carries a frame, thread-context or local
+%% True when a register of an XMM SIB load (196 / 197 / 210; base `b`, index `i`) carries a frame, thread-context or local
 %% code label mark: the load, at an offset no pass can bound, could move a protected word into an XMM register, which
 %% no mark follows (op 95's XMM escape checks, for an unknown offset).
 % -spec xav_amir_xidx_taint_p(xai_fp_map(), integer(), boolean(), integer(), integer()) -> boolean().
@@ -354,7 +354,7 @@ xav_amir_step_inst(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
                                     (al_truthy(xav_amir_llbl_reg_p(Fpm, Base)) orelse
                                         al_truthy(xav_tc_handler_load_p(xav_fpm_tc_prov(Fpm, Base), Disp, Width)))) of
                                     true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": local code label escapes into an XMM register")};
-                                    false -> case (((Op =:= 196) orelse (Op =:= 197)) andalso
+                                    false -> case (((Op =:= 196) orelse (Op =:= 197) orelse (Op =:= 210)) andalso
                                         al_truthy(xav_amir_xidx_taint_p(Fpm, Rsp, Framed, xav_i2(Ins), xav_i3(Ins)))) of
                                         true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": frame, thread-context or code-label word escapes into an XMM register")};
                                         false -> case (al_truthy(IsSibWr) andalso (not (Be =:= nil orelse Be =:= []))) of
@@ -3206,7 +3206,7 @@ xav_amir_pre_step_err(Ins, Op, St, Imap, Lrip, JspanMap, RtTbls, FnName, Idx, Cf
                 end;
             false -> ""
         end;
-        false -> case (((Op =:= 187) orelse (Op =:= 196) orelse (Op =:= 197)) andalso
+        false -> case (((Op =:= 187) orelse (Op =:= 196) orelse (Op =:= 197) orelse (Op =:= 210)) andalso
             (not (Lrip =:= nil orelse Lrip =:= [])) andalso
             (al_truthy(xav_amir_jtbl_lrip_p(Lrip, xav_i2(Ins))) orelse
                 al_truthy(xav_amir_jtbl_lrip_p(Lrip, xav_i3(Ins))))) of
@@ -4344,7 +4344,7 @@ xav_amir_verify_fns_loop(Fents, FnEntries, RtTbls, CodeLbls, Nf, Ni) ->
 
 %% Analysis 0 (shape) fused with the label pre-passes in ONE traversal of the instruction stream `insts` of function
 %% `fname` (each pass over the parsed dump is memory-bound, so one walk replaces four): every IR instruction must be a
-%% proper list headed by a fixnum opcode in 0..209, checked before any later pass reads an operand, so a malformed dump
+%% proper list headed by a fixnum opcode in 0..211, checked before any later pass reads an operand, so a malformed dump
 %% (empty instruction, non-numeric or BigInt opcode, vector, dotted stream) is rejected with a diagnostic instead of
 %% crashing. Each label `(0 lbl)` joins the dump's code labels `code-lbls`, the label owners `owners` (a string or
 %% numeric label some function already defines, in its stream or as a metadata jump table, is `dup-err`, the first
@@ -4365,8 +4365,8 @@ xav_amir_pre_insts(Insts, Idx, Fname, CodeLbls, Owners, DupErr, Ll) ->
             case (not ((Alen > 0) andalso
                 is_number(al_car(Ins)) andalso
                 (al_car(Ins) >= 0) andalso
-                (al_car(Ins) =< 209))) of
-                true -> {values, (Fname ++ "@" ++ al_str(Idx) ++ ": malformed IR instruction (expected a proper list headed by an opcode 0..209): " ++ al_str(Ins)), CodeLbls, Owners, DupErr, Ll};
+                (al_car(Ins) =< 211))) of
+                true -> {values, (Fname ++ "@" ++ al_str(Idx) ++ ": malformed IR instruction (expected a proper list headed by an opcode 0..211): " ++ al_str(Ins)), CodeLbls, Owners, DupErr, Ll};
                 false -> case ((not (al_car(Ins) =:= 0)) orelse (Alen < 2)) of
                     true -> xav_amir_pre_insts(al_cdr(Insts), al_wrap((Idx + 1)), Fname, CodeLbls, Owners, DupErr, Ll);
                     false -> L = xav_i1(Ins),

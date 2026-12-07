@@ -3125,6 +3125,18 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "x64-sib-vec",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "x64sibvec",
+                xrt_aln_script(Repo, "tests/compiler/x64_sib_vec_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "mt6-licm-remat",
             "",
             al_vec([
