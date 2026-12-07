@@ -164,9 +164,11 @@
           (r/Ok t)
           (r/Err (cat "x509: " role " ExtendedKeyUsage does not permit " req-eku))))))
 
-  ;; Check validity timestamp window [notBefore, notAfter] inclusive.
+  ;; Check validity timestamp window [notBefore, notAfter] inclusive; negative timestamps (clock failure) fail closed.
   (def- check-validity ((cert xext/X509Cert) (now-unix i64) (role str)) -> (r/Result bool str)
     (cond
+      ((fx< now-unix 0)
+       (r/Err "x509: negative verification timestamp (clock failure)"))
       ((fx< now-unix (xext/x509cert-not-before-unix cert))
        (r/Err (cat "x509: " role " certificate is not yet valid")))
       ((fx> now-unix (xext/x509cert-not-after-unix cert))

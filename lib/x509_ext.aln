@@ -909,7 +909,8 @@
     (let ((n (len s)))
       (if (and (fx> n 1) (fx= (byte s (fx- n 1)) 46)) (sub s 0 (fx- n 1)) s)))
 
-  ;; Match one RFC 6125 DNS pattern (exact or left-most single-label wildcard) against a hostname.
+  ;; Match one RFC 6125 DNS pattern (exact or left-most single-label wildcard) against a hostname,
+  ;; rejecting IPv4/IPv6 address literals in either pattern or host.
   (def x509-match-hostname ((pattern str) (host str)) -> bool
     (if (or (fx= (len pattern) 0) (fx= (len host) 0)
             (fx> (len pattern) 253) (fx> (len host) 253)
@@ -920,6 +921,8 @@
              (pn (len p)) (hn (len h)))
         (cond
           ((or (fx= pn 0) (fx= hn 0)) nil)
+          ((match (x509-parse-ip-bytes h) ((r/Ok _) t) ((r/Err _) nil)) nil)
+          ((match (x509-parse-ip-bytes p) ((r/Ok _) t) ((r/Err _) nil)) nil)
           ((fx= (count-valid-labels h 0 hn 0 0 nil) 0) nil)
           ((string-eq-at p 0 "*.")
            (let* ((rest (sub p 2 pn))
