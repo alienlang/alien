@@ -521,12 +521,12 @@ xa_gtyp_eval_bi_poly_map(Hn, Argc, ArgsOrig, ArgVals, State, Dyn) ->
         false -> case ((Hn =:= "map-put") andalso (Argc =:= 3)) of
             true -> Tm = xa_gtyp_deref(al_nth(0, ArgVals), al_car(Dyn)),
             case ((Tm =:= nil orelse Tm =:= []) orelse (Tm =:= "map")) of
-                true -> al_cons("map", Dyn);
+                true -> xa_gtyp_upd_keep_neg(Hn, al_cdr(ArgVals), al_cons("map", Dyn), State);
                 false -> case ((is_list(Tm) andalso Tm =/= []) andalso
                     (al_car(Tm) =:= "m") andalso
                     (al_nth(1, Tm) =:= "map") andalso
                     (xa_list_len(al_nth(2, Tm)) =:= 2)) of
-                    true -> xa_gtyp_put_inferred_map(al_nth(2, Tm), al_nth(1, ArgVals), al_nth(2, ArgVals), Dyn);
+                    true -> xa_gtyp_put_inferred_map_chk(Hn, al_nth(2, Tm), al_nth(1, ArgVals), al_nth(2, ArgVals), State, Dyn);
                     false -> Gid_1 = al_cdr(Dyn),
                     Uk = ["uv", Gid_1],
                     Uv = ["uv", (Gid_1 + 1)],
@@ -619,46 +619,40 @@ xa_gtyp_eval_bi_poly_map(Hn, Argc, ArgsOrig, ArgVals, State, Dyn) ->
                             false -> case ((Hn =:= "map-merge") andalso (Argc =:= 2)) of
                                 true -> T0 = xa_gtyp_deref(al_nth(0, ArgVals), al_car(Dyn)),
                                 T1 = xa_gtyp_deref(al_nth(1, ArgVals), al_car(Dyn)),
-                                case ((T0 =:= nil orelse T0 =:= []) orelse
-                                    (T0 =:= "__err__") orelse
-                                    (T0 =:= "map") orelse
-                                    (T1 =:= nil orelse T1 =:= []) orelse
-                                    (T1 =:= "__err__") orelse
-                                    (T1 =:= "map")) of
-                                    true -> Gid_6 = al_cdr(Dyn),
-                                    M0 = ["g", "map", [["uv", Gid_6], ["uv", (Gid_6 + 1)]]],
-                                    M1 = ["g", "map", [["uv", (Gid_6 + 2)], ["uv", (Gid_6 + 3)]]],
-                                    _Th1_1 = al_cons(al_car(Dyn), (Gid_6 + 4)),
-                                    _Th2_1 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, [M0, M1], State, _Th1_1),
-                                    al_cons("map", _Th2_1);
-                                    false -> case ((is_list(T0) andalso T0 =/= []) andalso
-                                        (al_car(T0) =:= "m") andalso
-                                        (al_nth(1, T0) =:= "map") andalso
-                                        (is_list(T1) andalso T1 =/= []) andalso
-                                        (al_car(T1) =:= "m") andalso
-                                        (al_nth(1, T1) =:= "map")) of
-                                        true -> A0 = al_nth(2, T0),
-                                        A1 = al_nth(2, T1),
-                                        Jk = xa_gtyp_join2_strict(al_nth(0, A0), al_nth(0, A1), Dyn, true),
-                                        Nk = case al_null(al_car(Jk)) of
-                                            true -> "__het__";
-                                            false -> al_car(Jk)
-                                        end,
-                                        Dyn1_6 = al_cdr(Jk),
-                                        Jv = xa_gtyp_join2_strict(al_nth(1, A0), al_nth(1, A1), Dyn1_6, true),
-                                        Nv = case al_null(al_car(Jv)) of
-                                            true -> "__het__";
-                                            false -> al_car(Jv)
-                                        end,
-                                        Dyn2_3 = al_cdr(Jv),
-                                        al_cons(xa_gtyp_resolve_eval(["m", "map", [Nk, Nv]], al_car(Dyn2_3), nil), Dyn2_3);
-                                        false -> Gid_7 = al_cdr(Dyn),
-                                        Uk_5 = ["uv", Gid_7],
-                                        Uv_5 = ["uv", (Gid_7 + 1)],
-                                        Mexp_5 = ["g", "map", [Uk_5, Uv_5]],
-                                        Dyn1_7 = al_cons(al_car(Dyn), (Gid_7 + 2)),
-                                        Dyn2_4 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, [Mexp_5, Mexp_5], State, Dyn1_7),
-                                        al_cons(xa_gtyp_resolve_eval(Mexp_5, al_car(Dyn2_4), nil), Dyn2_4)
+                                case ((T0 =:= "__err__") orelse (T1 =:= "__err__")) of
+                                    true -> al_cons("__err__", Dyn);
+                                    false -> case ((T0 =:= nil orelse T0 =:= []) orelse
+                                        (T0 =:= "map") orelse
+                                        (T1 =:= nil orelse T1 =:= []) orelse
+                                        (T1 =:= "map")) of
+                                        true -> Gid_6 = al_cdr(Dyn),
+                                        M0 = ["g", "map", [["uv", Gid_6], ["uv", (Gid_6 + 1)]]],
+                                        M1 = ["g", "map", [["uv", (Gid_6 + 2)], ["uv", (Gid_6 + 3)]]],
+                                        xa_gtyp_upd_keep_neg(
+                                            Hn,
+                                            [T0, T1],
+                                            begin
+                                                _Th1_1 = al_cons(al_car(Dyn), (Gid_6 + 4)),
+                                                _Th2_1 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, [M0, M1], State, _Th1_1),
+                                                al_cons("map", _Th2_1)
+                                            end,
+                                            State
+                                        );
+                                        false -> case ((is_list(T0) andalso T0 =/= []) andalso
+                                            (al_car(T0) =:= "m") andalso
+                                            (al_nth(1, T0) =:= "map") andalso
+                                            (is_list(T1) andalso T1 =/= []) andalso
+                                            (al_car(T1) =:= "m") andalso
+                                            (al_nth(1, T1) =:= "map")) of
+                                            true -> xa_gtyp_merge_inferred_maps(Hn, al_nth(2, T0), al_nth(2, T1), State, Dyn);
+                                            false -> Gid_7 = al_cdr(Dyn),
+                                            Uk_5 = ["uv", Gid_7],
+                                            Uv_5 = ["uv", (Gid_7 + 1)],
+                                            Mexp_5 = ["g", "map", [Uk_5, Uv_5]],
+                                            Dyn1_6 = al_cons(al_car(Dyn), (Gid_7 + 2)),
+                                            Dyn2_3 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, [Mexp_5, Mexp_5], State, Dyn1_6),
+                                            al_cons(xa_gtyp_resolve_eval(Mexp_5, al_car(Dyn2_3), nil), Dyn2_3)
+                                        end
                                     end
                                 end;
                                 false -> case ((Hn =:= "map-from-pairs") andalso (Argc =:= 1)) of
@@ -669,20 +663,20 @@ xa_gtyp_eval_bi_poly_map(Hn, Argc, ArgsOrig, ArgVals, State, Dyn) ->
                                         ((is_list(T0_1) andalso T0_1 =/= []) andalso
                                             (al_car(T0_1) =:= "h") andalso
                                             (al_nth(1, T0_1) =:= "list"))) of
-                                        true -> al_cons("map", Dyn);
+                                        true -> xa_gtyp_upd_keep_neg(Hn, ArgVals, al_cons("map", Dyn), State);
                                         false ->
                                             Gid_8 = al_cdr(Dyn),
                                             Uk_6 = ["uv", Gid_8],
                                             Uv_6 = ["uv", (Gid_8 + 1)],
                                             Pexp = ["g", "list", [["g", "pair", [Uk_6, Uv_6]]]],
-                                            Dyn1_8 = al_cons(al_car(Dyn), (Gid_8 + 2)),
-                                            Dyn2_5 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, [Pexp], State, Dyn1_8),
-                                            Rk_1 = xa_gtyp_resolve_eval(Uk_6, al_car(Dyn2_5), nil),
-                                            Rv = xa_gtyp_resolve_eval(Uv_6, al_car(Dyn2_5), nil),
+                                            Dyn1_7 = al_cons(al_car(Dyn), (Gid_8 + 2)),
+                                            Dyn2_4 = xa_gtyp_chk_arg_pairs(Hn, ArgVals, [Pexp], State, Dyn1_7),
+                                            Rk_1 = xa_gtyp_resolve_eval(Uk_6, al_car(Dyn2_4), nil),
+                                            Rv = xa_gtyp_resolve_eval(Uv_6, al_car(Dyn2_4), nil),
                                             case (al_null(xa_gtyp_own_uv_or_nil(Rk_1, Gid_8)) orelse
                                                 al_null(xa_gtyp_own_uv_or_nil(Rv, (Gid_8 + 1)))) of
-                                                true -> al_cons("map", Dyn2_5);
-                                                false -> al_cons(["g", "map", [Rk_1, Rv]], Dyn2_5)
+                                                true -> xa_gtyp_upd_keep_neg(Hn, ArgVals, al_cons("map", Dyn2_4), State);
+                                                false -> al_cons(["g", "map", [Rk_1, Rv]], Dyn2_4)
                                             end
                                     end;
                                     false -> nil

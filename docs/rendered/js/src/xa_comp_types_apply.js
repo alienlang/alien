@@ -1014,7 +1014,7 @@ function xaGtypApplyCallVal(hn, args_orig, arg_vals0, env, state, dyn) {
         head(dyn)
       ))) {
         const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
-        return xaGtrecOp(hn, args_orig, arg_vals, state, dyn);
+        return xaGtypRecUpdKeepNeg(hn, arg_vals, xaGtrecOp(hn, args_orig, arg_vals, state, dyn), state);
       } else if ((al_truthy(xaGtypStdPolyP(hn)) &&
         ((al_vec_ref(state, 13n) === null) || (xaSbGetVal((" ?user_std:" + hn), st0) === null)) &&
         al_truthy(xaGtypRawsigUntypedP(ghit)))) {
@@ -1364,7 +1364,12 @@ function xaGtypApcvBi(hn, args_orig, arg_vals, env, state, dyn, argc) {
       state,
       dyn
     );
-    return xaGtypEvalVecset(hn_2, args_orig, arg_vals, state, dyn);
+    return xaGtypUpdKeepNeg(
+      hn_2,
+      tail(arg_vals),
+      xaGtypEvalVecset(hn_2, args_orig, arg_vals, state, dyn),
+      state
+    );
   } else if ((al_equal(hn_2, "vec-make") && al_equal(argc, 2n))) {
     const _sl = xaGtypChkStrictLamArgs(args_orig, null, state, dyn);
     return xaGtypEvalVecMake(args_orig, arg_vals, state, dyn);
@@ -1541,6 +1546,8 @@ function xaGtypApcvBiSlow(hn, args_orig, arg_vals, env, state, dyn, argc) {
       } else if (al_truthy(xaStrIn(hn, "<", "<=", ">", ">=", "="))) {
         const dyn2 = xaGtypChkNumOps(hn, arg_vals, state, dyn1);
         return cons("bool", dyn2);
+      } else if (al_truthy(xaStrIn(hn, "assoc", "member"))) {
+        return xaGtypUpdKeepNeg(hn, arg_vals, cons(xaGtypNormBase(xaTypBuiltinRet(hn, argc)), dyn1), state);
       } else {
         return cons(xaGtypNormBase(xaTypBuiltinRet(hn, argc)), dyn1);
       }

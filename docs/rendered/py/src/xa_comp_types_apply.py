@@ -924,7 +924,7 @@ def xa_gtyp_apply_call_val(hn, args_orig, arg_vals0, env, state, dyn):
                 head(dyn)
             )):
                 _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
-                return xa_gtrec_op(hn, args_orig, arg_vals, state, dyn)
+                return xa_gtyp_rec_upd_keep_neg(hn, arg_vals, xa_gtrec_op(hn, args_orig, arg_vals, state, dyn), state)
             elif (al_truthy(xa_gtyp_std_poly_p(hn)) and
                 ((state[13] is None) or (xa_sb_get_val((" ?user_std:" + hn), st0) is None)) and
                 al_truthy(xa_gtyp_rawsig_untyped_p(ghit))):
@@ -1245,7 +1245,12 @@ def xa_gtyp_apcv_bi(hn, args_orig, arg_vals, env, state, dyn, argc):
             state,
             dyn
         )
-        return xa_gtyp_eval_vecset(hn_2, args_orig, arg_vals, state, dyn)
+        return xa_gtyp_upd_keep_neg(
+            hn_2,
+            tail(arg_vals),
+            xa_gtyp_eval_vecset(hn_2, args_orig, arg_vals, state, dyn),
+            state
+        )
     elif (al_equal(hn_2, "vec-make") and al_equal(argc, 2)):
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, None, state, dyn)
         return xa_gtyp_eval_vec_make(args_orig, arg_vals, state, dyn)
@@ -1379,6 +1384,13 @@ def xa_gtyp_apcv_bi_slow(hn, args_orig, arg_vals, env, state, dyn, argc):
             elif al_truthy(xa_str_in(hn, "<", "<=", ">", ">=", "=")):
                 dyn2 = xa_gtyp_chk_num_ops(hn, arg_vals, state, dyn1)
                 return cons("bool", dyn2)
+            elif al_truthy(xa_str_in(hn, "assoc", "member")):
+                return xa_gtyp_upd_keep_neg(
+                    hn,
+                    arg_vals,
+                    cons(xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc)), dyn1),
+                    state
+                )
             else:
                 return cons(xa_gtyp_norm_base(xa_typ_builtin_ret(hn, argc)), dyn1)
 

@@ -541,12 +541,12 @@ function xaGtypEvalBiPolyMap(hn: unknown, argc: unknown, args_orig: unknown, arg
   } else if ((al_equal(hn, "map-put") && al_equal(argc, 3n))) {
     const tm = xaGtypDeref(nth(0n, arg_vals), head(dyn));
     if (((tm === null) || al_equal(tm, "map"))) {
-      return cons("map", dyn);
+      return xaGtypUpdKeepNeg(hn, tail(arg_vals), cons("map", dyn), state);
     } else if ((pairp(tm) &&
       al_equal(head(tm), "m") &&
       al_equal(nth(1n, tm), "map") &&
       al_equal(xaListLen(nth(2n, tm)), 2n))) {
-      return xaGtypPutInferredMap(nth(2n, tm), nth(1n, arg_vals), nth(2n, arg_vals), dyn);
+      return xaGtypPutInferredMapChk(hn, nth(2n, tm), nth(1n, arg_vals), nth(2n, arg_vals), state, dyn);
     } else {
       const gid = tail(dyn);
       const uk = ["uv", gid];
@@ -629,33 +629,29 @@ function xaGtypEvalBiPolyMap(hn: unknown, argc: unknown, args_orig: unknown, arg
   } else if ((al_equal(hn, "map-merge") && al_equal(argc, 2n))) {
     const t0 = xaGtypDeref(nth(0n, arg_vals), head(dyn));
     const t1 = xaGtypDeref(nth(1n, arg_vals), head(dyn));
-    if (((t0 === null) ||
-      al_equal(t0, "__err__") ||
-      al_equal(t0, "map") ||
-      (t1 === null) ||
-      al_equal(t1, "__err__") ||
-      al_equal(t1, "map"))) {
+    if ((al_equal(t0, "__err__") || al_equal(t1, "__err__"))) {
+      return cons("__err__", dyn);
+    } else if (((t0 === null) || al_equal(t0, "map") || (t1 === null) || al_equal(t1, "map"))) {
       const gid = tail(dyn);
       const m0 = ["g", "map", [["uv", gid], ["uv", (gid + 1n)]]];
       const m1 = ["g", "map", [["uv", (gid + 2n)], ["uv", (gid + 3n)]]];
-      const __th_1 = cons(head(dyn), (gid + 4n));
-      const __th_2 = xaGtypChkArgPairs(hn, arg_vals, [m0, m1], state, __th_1);
-      return cons("map", __th_2);
+      return xaGtypUpdKeepNeg(
+        hn,
+        [t0, t1],
+        (() => {
+          const __th_1 = cons(head(dyn), (gid + 4n));
+          const __th_2 = xaGtypChkArgPairs(hn, arg_vals, [m0, m1], state, __th_1);
+          return cons("map", __th_2);
+        })(),
+        state
+      );
     } else if ((pairp(t0) &&
       al_equal(head(t0), "m") &&
       al_equal(nth(1n, t0), "map") &&
       pairp(t1) &&
       al_equal(head(t1), "m") &&
       al_equal(nth(1n, t1), "map"))) {
-      const a0 = nth(2n, t0);
-      const a1 = nth(2n, t1);
-      const jk = xaGtypJoin2Strict(nth(0n, a0), nth(0n, a1), dyn, true);
-      const nk = ((head(jk) === null) ? "__het__" : head(jk));
-      const dyn1 = tail(jk);
-      const jv = xaGtypJoin2Strict(nth(1n, a0), nth(1n, a1), dyn1, true);
-      const nv = ((head(jv) === null) ? "__het__" : head(jv));
-      const dyn2 = tail(jv);
-      return cons(xaGtypResolveEval(["m", "map", [nk, nv]], head(dyn2), null), dyn2);
+      return xaGtypMergeInferredMaps(hn, nth(2n, t0), nth(2n, t1), state, dyn);
     } else {
       const gid = tail(dyn);
       const uk = ["uv", gid];
@@ -671,7 +667,7 @@ function xaGtypEvalBiPolyMap(hn: unknown, argc: unknown, args_orig: unknown, arg
       al_equal(t0, "__err__") ||
       al_equal(t0, "list") ||
       (pairp(t0) && al_equal(head(t0), "h") && al_equal(nth(1n, t0), "list")))) {
-      return cons("map", dyn);
+      return xaGtypUpdKeepNeg(hn, arg_vals, cons("map", dyn), state);
     } else {
       const gid = tail(dyn);
       const uk = ["uv", gid];
@@ -682,7 +678,7 @@ function xaGtypEvalBiPolyMap(hn: unknown, argc: unknown, args_orig: unknown, arg
       const rk = xaGtypResolveEval(uk, head(dyn2), null);
       const rv = xaGtypResolveEval(uv, head(dyn2), null);
       if (((xaGtypOwnUvOrNil(rk, gid) === null) || (xaGtypOwnUvOrNil(rv, (gid + 1n)) === null))) {
-        return cons("map", dyn2);
+        return xaGtypUpdKeepNeg(hn, arg_vals, cons("map", dyn2), state);
       } else {
         return cons(["g", "map", [rk, rv]], dyn2);
       }

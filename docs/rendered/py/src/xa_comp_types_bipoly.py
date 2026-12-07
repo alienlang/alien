@@ -480,12 +480,12 @@ def xa_gtyp_eval_bi_poly_map(hn, argc, args_orig, arg_vals, state, dyn):
     elif (al_equal(hn, "map-put") and al_equal(argc, 3)):
         tm = xa_gtyp_deref(nth(0, arg_vals), head(dyn))
         if ((tm is None) or al_equal(tm, "map")):
-            return cons("map", dyn)
+            return xa_gtyp_upd_keep_neg(hn, tail(arg_vals), cons("map", dyn), state)
         elif (pairp(tm) and
             al_equal(head(tm), "m") and
             al_equal(nth(1, tm), "map") and
             al_equal(xa_list_len(nth(2, tm)), 2)):
-            return xa_gtyp_put_inferred_map(nth(2, tm), nth(1, arg_vals), nth(2, arg_vals), dyn)
+            return xa_gtyp_put_inferred_map_chk(hn, nth(2, tm), nth(1, arg_vals), nth(2, arg_vals), state, dyn)
         else:
             gid = tail(dyn)
             uk = ["uv", gid]
@@ -563,33 +563,31 @@ def xa_gtyp_eval_bi_poly_map(hn, argc, args_orig, arg_vals, state, dyn):
     elif (al_equal(hn, "map-merge") and al_equal(argc, 2)):
         t0 = xa_gtyp_deref(nth(0, arg_vals), head(dyn))
         t1 = xa_gtyp_deref(nth(1, arg_vals), head(dyn))
-        if ((t0 is None) or
-            al_equal(t0, "__err__") or
-            al_equal(t0, "map") or
-            (t1 is None) or
-            al_equal(t1, "__err__") or
-            al_equal(t1, "map")):
+        if (al_equal(t0, "__err__") or al_equal(t1, "__err__")):
+            return cons("__err__", dyn)
+        elif ((t0 is None) or al_equal(t0, "map") or (t1 is None) or al_equal(t1, "map")):
             gid = tail(dyn)
             m0 = ["g", "map", [["uv", gid], ["uv", (gid + 1)]]]
             m1 = ["g", "map", [["uv", (gid + 2)], ["uv", (gid + 3)]]]
-            __th_1 = cons(head(dyn), (gid + 4))
-            __th_2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, [m0, m1], state, __th_1)
-            return cons("map", __th_2)
+            return xa_gtyp_upd_keep_neg(
+                hn,
+                [t0, t1],
+                (
+                    lambda __th_1:
+                        (
+                            lambda __th_2:
+                                cons("map", __th_2)
+                        )(xa_gtyp_chk_arg_pairs(hn, arg_vals, [m0, m1], state, __th_1))
+                )(cons(head(dyn), (gid + 4))),
+                state
+            )
         elif (pairp(t0) and
             al_equal(head(t0), "m") and
             al_equal(nth(1, t0), "map") and
             pairp(t1) and
             al_equal(head(t1), "m") and
             al_equal(nth(1, t1), "map")):
-            a0 = nth(2, t0)
-            a1 = nth(2, t1)
-            jk = xa_gtyp_join2_strict(nth(0, a0), nth(0, a1), dyn, True)
-            nk = ("__het__" if (head(jk) is None) else head(jk))
-            dyn1 = tail(jk)
-            jv = xa_gtyp_join2_strict(nth(1, a0), nth(1, a1), dyn1, True)
-            nv = ("__het__" if (head(jv) is None) else head(jv))
-            dyn2 = tail(jv)
-            return cons(xa_gtyp_resolve_eval(["m", "map", [nk, nv]], head(dyn2), None), dyn2)
+            return xa_gtyp_merge_inferred_maps(hn, nth(2, t0), nth(2, t1), state, dyn)
         else:
             gid = tail(dyn)
             uk = ["uv", gid]
@@ -604,7 +602,7 @@ def xa_gtyp_eval_bi_poly_map(hn, argc, args_orig, arg_vals, state, dyn):
             al_equal(t0, "__err__") or
             al_equal(t0, "list") or
             (pairp(t0) and al_equal(head(t0), "h") and al_equal(nth(1, t0), "list"))):
-            return cons("map", dyn)
+            return xa_gtyp_upd_keep_neg(hn, arg_vals, cons("map", dyn), state)
         else:
             gid = tail(dyn)
             uk = ["uv", gid]
@@ -615,7 +613,7 @@ def xa_gtyp_eval_bi_poly_map(hn, argc, args_orig, arg_vals, state, dyn):
             rk = xa_gtyp_resolve_eval(uk, head(dyn2), None)
             rv = xa_gtyp_resolve_eval(uv, head(dyn2), None)
             if ((xa_gtyp_own_uv_or_nil(rk, gid) is None) or (xa_gtyp_own_uv_or_nil(rv, (gid + 1)) is None)):
-                return cons("map", dyn2)
+                return xa_gtyp_upd_keep_neg(hn, arg_vals, cons("map", dyn2), state)
             else:
                 return cons(["g", "map", [rk, rv]], dyn2)
     else:

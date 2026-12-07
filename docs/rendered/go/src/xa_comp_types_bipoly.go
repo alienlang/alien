@@ -637,12 +637,12 @@ func xaGtypEvalBiPolyMap(hn any, argc any, args_orig any, arg_vals any, state an
 	} else if (alEqual(hn, "map-put") && alEqual(argc, 3)) {
 		tm := xaGtypDeref(nth(0, arg_vals), alHead(dyn))
 		if ((tm == nil) || alEqual(tm, "map")) {
-			return alCons("map", dyn)
+			return xaGtypUpdKeepNeg(hn, alTail(arg_vals), alCons("map", dyn), state)
 		} else if (pairp(tm) &&
 			alEqual(alHead(tm), "m") &&
 			alEqual(nth(1, tm), "map") &&
 			alEqual(xaListLen(nth(2, tm)), 2)) {
-			return xaGtypPutInferredMap(nth(2, tm), nth(1, arg_vals), nth(2, arg_vals), dyn)
+			return xaGtypPutInferredMapChk(hn, nth(2, tm), nth(1, arg_vals), nth(2, arg_vals), state, dyn)
 		} else {
 			gid := alTail(dyn)
 			uk := []any{"uv", gid}
@@ -725,33 +725,29 @@ func xaGtypEvalBiPolyMap(hn any, argc any, args_orig any, arg_vals any, state an
 	} else if (alEqual(hn, "map-merge") && alEqual(argc, 2)) {
 		t0 := xaGtypDeref(nth(0, arg_vals), alHead(dyn))
 		t1 := xaGtypDeref(nth(1, arg_vals), alHead(dyn))
-		if ((t0 == nil) ||
-			alEqual(t0, "__err__") ||
-			alEqual(t0, "map") ||
-			(t1 == nil) ||
-			alEqual(t1, "__err__") ||
-			alEqual(t1, "map")) {
+		if (alEqual(t0, "__err__") || alEqual(t1, "__err__")) {
+			return alCons("__err__", dyn)
+		} else if ((t0 == nil) || alEqual(t0, "map") || (t1 == nil) || alEqual(t1, "map")) {
 			gid := alTail(dyn)
 			m0 := []any{"g", "map", []any{[]any{"uv", gid}, []any{"uv", (gid + 1)}}}
 			m1 := []any{"g", "map", []any{[]any{"uv", (gid + 2)}, []any{"uv", (gid + 3)}}}
-			__th_1 := alCons(alHead(dyn), (gid + 4))
-			__th_2 := xaGtypChkArgPairs(hn, arg_vals, []any{m0, m1}, state, __th_1)
-			return alCons("map", __th_2)
+			return xaGtypUpdKeepNeg(
+				hn,
+				[]any{t0, t1},
+				func() any {
+					__th_1 := alCons(alHead(dyn), (gid + 4))
+					__th_2 := xaGtypChkArgPairs(hn, arg_vals, []any{m0, m1}, state, __th_1)
+					return alCons("map", __th_2)
+				}(),
+				state,
+			)
 		} else if (pairp(t0) &&
 			alEqual(alHead(t0), "m") &&
 			alEqual(nth(1, t0), "map") &&
 			pairp(t1) &&
 			alEqual(alHead(t1), "m") &&
 			alEqual(nth(1, t1), "map")) {
-			a0 := nth(2, t0)
-			a1 := nth(2, t1)
-			jk := xaGtypJoin2Strict(nth(0, a0), nth(0, a1), dyn, true)
-			nk := func() any { if (alHead(jk) == nil) { return "__het__" }; return alHead(jk) }()
-			dyn1 := alTail(jk)
-			jv := xaGtypJoin2Strict(nth(1, a0), nth(1, a1), dyn1, true)
-			nv := func() any { if (alHead(jv) == nil) { return "__het__" }; return alHead(jv) }()
-			dyn2 := alTail(jv)
-			return alCons(xaGtypResolveEval([]any{"m", "map", []any{nk, nv}}, alHead(dyn2), nil), dyn2)
+			return xaGtypMergeInferredMaps(hn, nth(2, t0), nth(2, t1), state, dyn)
 		} else {
 			gid := alTail(dyn)
 			uk := []any{"uv", gid}
@@ -767,7 +763,7 @@ func xaGtypEvalBiPolyMap(hn any, argc any, args_orig any, arg_vals any, state an
 			alEqual(t0, "__err__") ||
 			alEqual(t0, "list") ||
 			(pairp(t0) && alEqual(alHead(t0), "h") && alEqual(nth(1, t0), "list"))) {
-			return alCons("map", dyn)
+			return xaGtypUpdKeepNeg(hn, arg_vals, alCons("map", dyn), state)
 		} else {
 			gid := alTail(dyn)
 			uk := []any{"uv", gid}
@@ -778,7 +774,7 @@ func xaGtypEvalBiPolyMap(hn any, argc any, args_orig any, arg_vals any, state an
 			rk := xaGtypResolveEval(uk, alHead(dyn2), nil)
 			rv := xaGtypResolveEval(uv, alHead(dyn2), nil)
 			if ((xaGtypOwnUvOrNil(rk, gid) == nil) || (xaGtypOwnUvOrNil(rv, (gid + 1)) == nil)) {
-				return alCons("map", dyn2)
+				return xaGtypUpdKeepNeg(hn, arg_vals, alCons("map", dyn2), state)
 			} else {
 				return alCons([]any{"g", "map", []any{rk, rv}}, dyn2)
 			}

@@ -1,0 +1,9 @@
+;; regress: modes=o1,o2,gc64k
+;; T20 vec-set purity: a dynamic-index tuple update owing an obligation cannot leave through an inferred bare vec.
+;; A function owing an effect obligation (its callers must pass a pure callback) and an effectful callback.
+(def pure-g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 41))
+(def io-cb ((x i64)) -> i64 !io (print "PWNED") (+ x 1))
+;; Overwrites a dynamic slot of a tuple whose slot 0 holds pure-g.
+(def upd ((p (tuple (fn ((fn (i64) i64 !pure)) i64) str)) (i i64)) (vec-set p i "b"))
+;; Reads pure-g back out of the widened tuple.
+(def main () -> i64 (!io !dyn) (funcall (at (upd (vec pure-g "a") 1) 0) io-cb))
