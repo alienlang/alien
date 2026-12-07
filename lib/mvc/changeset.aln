@@ -231,12 +231,36 @@
   (def (cs-errors->json a) ((cs (core/Changeset a))) -> str
     (errors-json (core/changeset-errors cs)))
 
+  ;; Normalize a field name for secret matching (ASCII lowercase, mapping '-' to '_').
+  (def- norm-secret-key ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (c (cond
+                  ((and (fx>= b 65) (fx<= b 90)) (fx+ b 32))
+                  ((fx= b 45) 95)
+                  (t b))))
+        (norm-secret-key s (fx+ i 1) n (strbuf-push-byte! sb c)))))
+
+  ;; True iff field matches any secret name after case and hyphen/underscore normalization.
+  (def- secret-field-p ((field str) (secrets (list str))) -> bool
+    (let ((fk (norm-secret-key field 0 (len field) (strbuf-new (len field)))))
+      (secret-field-loop fk secrets)))
+
+  ;; Scan secret-names comparing normalized keys.
+  (def- secret-field-loop ((fk str) (secrets (list str))) -> bool
+    (cond
+      ((null secrets) nil)
+      ((let ((s (car secrets)))
+         (equal fk (norm-secret-key s 0 (len s) (strbuf-new (len s))))) t)
+      (t (secret-field-loop fk (cdr secrets)))))
+
   ;; Replace both names and messages for secret fields; custom messages may contain the rejected value.
   (def- redact-errors ((es (list core/FieldErr)) (secrets (list str)) (acc (list core/FieldErr))) -> (list core/FieldErr)
     (if (null es) (reverse acc)
       (let ((e (car es)))
         (redact-errors (cdr es) secrets
-          (cons (if (member-str-p (core/fielderr-field e) secrets)
+          (cons (if (secret-field-p (core/fielderr-field e) secrets)
                   (core/make-fielderr "_redacted" "invalid" "is invalid") e) acc)))))
 
   ;; Render validation failures without revealing secret field names or their rejected values.
