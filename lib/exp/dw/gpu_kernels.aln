@@ -28,6 +28,7 @@
     dw-gpu-win-tile-prefix-f64-kernel
     dw-gpu-dict-filter-hist-kernel
     dw-gpu-mlp-fwd-bwd-f32-kernel
+    dw-gpu-plan-route
     dw-gpu-emit-ptx)
 
   (import result :as res)
@@ -36,6 +37,7 @@
   (import exp.ml.gpu_verify :as gv)
   (import exp.ml.ptx_emit :as ptx)
   (import exp.dw.schema :as s)
+  (import exp.dw.plan :as p)
 
   ;; Default 1D CUDA thread-block width (256 threads = 8 warps per CTA).
   (def DW-GPU-BLOCK-SIZE () -> i64 256)
@@ -549,7 +551,8 @@
                  (set! w (shr w (cast i64 1)))
                  (set! rho (+ rho (cast i64 1))))
                (let ((slot i64 (+ (* reg (cast i64 32)) rho)))
-                 (if (= (at out_hist slot) 0)
+                 ;; Pure atomic check-before-increment avoids mixed atomic/non-atomic GPU data races!
+                 (if (= (atomic-add out_hist slot 0) 0)
                    (atomic-add out_hist slot 1))))
              (set! i (+ i stride)))))))
 
@@ -715,4 +718,24 @@
            (atomic-add out_grad (cast i64 18) gb2) (atomic-add out_grad (cast i64 19) gb3)
            (atomic-add out_grad (cast i64 20) gv0) (atomic-add out_grad (cast i64 21) gv1)
            (atomic-add out_grad (cast i64 22) gv2) (atomic-add out_grad (cast i64 23) gv3)
-           (atomic-add out_grad (cast i64 24) gbo) (atomic-add out_grad (cast i64 25) ls))))))
+           (atomic-add out_grad (cast i64 24) gbo) (atomic-add out_grad (cast i64 25) ls)))))
+
+  ;; Pure (--caps none) GPU AlienQL DwPlan route classifier (safe under --acr as well as stock CUDA!).
+  (def dw-gpu-plan-route ((pl p/DwPlan)) -> str
+    (match pl
+      ((p/PlanHashAgg (p/PlanScan _ _ pp) gcs aggs)
+       (cond
+         ((and (fx= (pvec-len gcs) 0) (fx= (pvec-len aggs) 1)
+               (match (p/dwaggspec-op (pvec-ref aggs 0)) (p/AggCountDistinct t) (_ nil)))
+          "gpu_hll")
+         ((and (fx= (pvec-len gcs) 0) (fx= (pvec-len aggs) 1) (not (null pp))
+               (match (p/dwaggspec-op (pvec-ref aggs 0)) (p/AggSum t) (_ nil)))
+          "gpu_q6")
+         ((and (fx= (pvec-len gcs) 2) (fx>= (pvec-len aggs) 2)) "gpu_q1")
+         ((fx= (pvec-len gcs) 1) "gpu_grp")
+         (t "cpu_fallback")))
+      ((p/PlanHashAgg (p/PlanHashJoin p/JoinInner _ _ _ _ nil _) _ _) "gpu_join")
+      ((p/PlanTopN _ _ _ _) "gpu_topn")
+      ((p/PlanWindow _ _) "gpu_win")
+      ((p/PlanSort (p/PlanHashAgg _ gcs _) _) (if (fx= (pvec-len gcs) 2) "gpu_q1" "gpu_grp"))
+      (_ "cpu_fallback"))))
