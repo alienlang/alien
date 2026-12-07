@@ -20688,6 +20688,8 @@ static int rt_q3_moe_router_gemv_bf16(RtState *st, char **a, char *errcode, char
     return rt_q3_launch(st, RT_Q3_FN_ROUTER_GEMV, (unsigned)ue, (unsigned)ut, 64u, params, errcode, errbuf, errsz);
 }
 
+#include "q3_bf16_dispatch.h"
+
 /* Returns 1 handled OK, -1 handled error, 0 not a Q3_ verb. */
 static int rt_cuda_qwen3_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                       char *payload, size_t psz, char *errcode, char *errbuf, size_t errsz) {
@@ -20705,6 +20707,8 @@ static int rt_cuda_qwen3_try_dispatch(RtState *st, const char *verb, char **toks
         {"Q3_LOAD_MOE_LAYER_W4", 9},
         {"Q3_MOE_ROUTER_GEMV_BF16", 6},
         {"Q3_MOE_WIDE", 1},
+        {"Q3_MOE_BF16_GATE_UP_SILU", 9},
+        {"Q3_MOE_BF16_DOWN_ACC", 10},
     };
     int vi = -1;
     for (int i = 0; i < (int)(sizeof(verbs) / sizeof(verbs[0])); ++i) {
@@ -20727,7 +20731,8 @@ static int rt_cuda_qwen3_try_dispatch(RtState *st, const char *verb, char **toks
         case 0:
             return rt_q3_ensure_module(st, errcode, errbuf, errsz) &&
                    rt_l3_ensure_module(st, errcode, errbuf, errsz) &&
-                   rt_w4t_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
+                   rt_w4t_ensure_module(st, errcode, errbuf, errsz) &&
+                   rt_q3_bf16_ensure_module(st, errcode, errbuf, errsz) ? 1 : -1;
         case 1: return rt_q3_qknorm_rope_kv_bf16(st, a, errcode, errbuf, errsz);
         case 2: return rt_q3_qknorm_qkv_bf16(st, a, errcode, errbuf, errsz);
         case 3: return rt_q3_moe_route_topk(st, a, errcode, errbuf, errsz);
@@ -20736,6 +20741,8 @@ static int rt_cuda_qwen3_try_dispatch(RtState *st, const char *verb, char **toks
         case 6: return rt_q3_moe_w4_down_acc(st, a, errcode, errbuf, errsz);
         case 7: return rt_q3_load_moe_layer_w4(st, a, ntoks - 3, errcode, errbuf, errsz);
         case 8: return rt_q3_moe_router_gemv_bf16(st, a, errcode, errbuf, errsz);
+        case 10: return rt_q3_moe_bf16_gate_up_silu(st, a, errcode, errbuf, errsz);
+        case 11: return rt_q3_moe_bf16_down_acc(st, a, errcode, errbuf, errsz);
         default:
             if (strcmp(a[0], "off") == 0) {
                 st->cu.q3_wide_mode = 2;
