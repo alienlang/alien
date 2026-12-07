@@ -223,10 +223,10 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Database (AlienDB)
 
-**AlienDB (`lib/exp/db/`, 62 modules)** scales from a zero-runtime embedded library (**115.4 KiB** gzip lite `wasm32` with zero JS glue, or a **198.8 KiB** gzip arm64 lite C-ABI object) to multi-process `ALNR` TCP clusters with 2PC, quorum replication and HA Raft.
+**AlienDB (`lib/exp/db/`, 67 modules)** scales from a zero-runtime embedded library (**115.4 KiB** gzip lite `wasm32` with zero JS glue, or a **198.8 KiB** gzip arm64 lite C-ABI object) to multi-process `ALNR` TCP clusters with 2PC, quorum replication and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
-- **Pay for what you use:** a **25-module** core / lite profile (enforced by an import-graph gate with 0 disallowed imports) plus **37** opt-in extensions such as `ai_memory`, `dw_live_bridge`, `jsonb_gin`, `aql_multi` and `acr_alnr_client`; all **62** modules build under `--strict-types -O2`.
+- **Pay for what you use:** a **25-module** core / lite profile (enforced by an import-graph gate with 0 disallowed imports) plus **42** opt-in extensions such as `ai_memory`, `dw_live_bridge`, `jsonb_gin`, `aql_multi`, `acr_alnr_client` and the Wave 13 distributed AQL pushdown `acr_dist_aql_alnr`; every module builds under `--strict-types -O2`.
   - Lite builds shrink gzip footprint: `embed_lite_wasm` (**115.4 KiB** gzip) is **38.2%** smaller than the full `embed_wasm`, and the `aql` core ELF is **47.6%** smaller than `aql_multi`.
 - **Head-to-head speed & throughput** ([full benchmarks](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):
   - **Embedded lookups & scans:** **17.48 ms** for 500k PK lookups (**8.3x** faster than LMDB, **12.9x** SQLite3, **17.2x** RocksDB), **5.55 ms** for 50k secondary lookups (**5.7x** LMDB), and **1.03 ms** for 1M-row columnar agg (**7.7x** DuckDB, **31.1x** SQLite3).

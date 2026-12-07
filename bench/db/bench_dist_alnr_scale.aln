@@ -5,11 +5,12 @@
 ;;; configuration) it measures point PUT/GET throughput, cross-shard 2PC transfer throughput and scatter-gather
 ;;; RRF hybrid search throughput from 16 concurrent client actors (8 for search), reporting the median of 5 runs.
 ;;; Every run is verified: point values, exact SUM/COUNT checksums, zero in-doubt intents, conserved balances and
-;;; hybrid results identical to the single-node oracle. Results go to bench/db/results_dist_alnr_w11.json (with the
-;;; W11-4 medians kept as the baseline of every row). The "mtls" mode benchmarks the opt-in keep-alive mTLS ALNR
-;;; client pool (exp.db.acr_alnr_client) against one-shot exp.db.acr_mtls handshakes and plaintext TCP on a separate
-;;; server process (1, 4 and 8 clients, fdatasync and async tiers, median of 3 verified trials) and writes
-;;; bench/db/results_mtls_pool_w12.json. Arguments: dist | mtls | all (default all).
+;;; hybrid results identical to the single-node oracle. Results go to the "wave_13_3" section of
+;;; bench/db/results_dist_alnr_w11.json (earlier sections are kept; W11-4 and W12-3 medians are every row's
+;;; baselines). The "mtls" mode benchmarks the opt-in keep-alive mTLS ALNR client pool (exp.db.acr_alnr_client)
+;;; against one-shot exp.db.acr_mtls handshakes and plaintext TCP on a separate server process (1, 4 and 8 clients,
+;;; fdatasync and async tiers, median of 3 verified trials) and writes bench/db/results_mtls_pool_w12.json.
+;;; Arguments: dist | mtls | all (default all) | quick <mode nodes rf>... (probe a few configurations, no file).
 (import result :as res)
 (import acr_net :as net)
 (import acr_tls :as tls)
@@ -261,22 +262,36 @@
        111 (list 887922 153995 22749) 121 (list 1294128 196852 34711) 141 (list 1827120 265145 43847) 181 (list 2081193 360987 34780)
        23 (list 34590 5647 32751)))
 
-;; JSON object for one workload measurement with its W11-4 baseline median and speedup.
-(def- jmeas ((name str) (m Meas) (base i64)) -> str
+;; W12-3 medians by 100 mode + 10 nodes + rf: (point 2PC hybrid) in tenths of ops/s (the W13-3 baseline).
+(def- w12-table () -> (map i64 (list i64))
+  (map 11 (list 231937 130484 22916) 21 (list 289203 81688 38948) 41 (list 254759 58155 43328) 81 (list 256618 40534 34210)
+       111 (list 743401 402611 22673) 121 (list 1095679 313295 37267) 141 (list 1422336 326819 39142) 181 (list 1644754 547907 35719)
+       23 (list 98766 34318 32196)))
+
+;; W12-3 median of workload kind for a configuration (0 when none).
+(def- w12 ((mode i64) (n i64) (rf i64) (kind i64)) -> i64
+  (let ((row (get-or (w12-table) (fx+ (fx* 100 mode) (fx+ (fx* 10 n) rf)) nil))) (if (null row) 0 (nth kind row))))
+
+;; JSON object for one workload measurement with its W11-4 and W12-3 baseline medians and speedups.
+(def- jmeas ((name str) (m Meas) (base i64) (b12 i64)) -> str
   (cat "\"" name "\": {\"median_ops_per_s\": " (fmt1 (median (meas-rates m))) ", \"runs_ops_per_s\": " (jarr (meas-rates m))
     ", \"w11_baseline_median_ops_per_s\": " (fmt1 base) ", \"speedup_vs_w11\": " (fmt2 (median (meas-rates m)) base)
+    ", \"w12_baseline_median_ops_per_s\": " (fmt1 b12) ", \"speedup_vs_w12\": " (fmt2 (median (meas-rates m)) b12)
     ", \"unsuccessful_ops\": " (str (meas-bad m)) ", \"checksum_verified\": " (if (meas-ok m) "true" "false") "}"))
 
 ;; Ratio a / b with two decimals ("0" when b is 0).
 (def- fmt2 ((a i64) (b i64)) -> str
   (if (fx<= b 0) "0" (let ((x (fx/ (fx* a 100) b))) (cat (str (fx/ x 100)) "." (if (fx< (fxmod x 100) 10) "0" "") (str (fxmod x 100))))))
 
+;; JSON object of workload kind of a row.
+(def- jkind ((r Row) (name str) (m Meas) (kind i64)) -> str
+  (jmeas name m (w11 (row-mode r) (row-nodes r) (row-rf r) kind) (w12 (row-mode r) (row-nodes r) (row-rf r) kind)))
+
 ;; JSON object for one configuration.
 (def- jrow ((r Row)) -> str
-  (cat "    {\"durability\": \"" (mode-name (row-mode r)) "\", \"shard_nodes\": " (str (row-nodes r)) ", \"replicas_per_shard\": " (str (row-rf r))
-    ", \"processes\": " (str (fx* (row-nodes r) (row-rf r))) ", " (jmeas "point_put_get" (row-point r) (w11 (row-mode r) (row-nodes r) (row-rf r) 0))
-    ", " (jmeas "cross_shard_2pc_transfer" (row-txn r) (w11 (row-mode r) (row-nodes r) (row-rf r) 1))
-    ", " (jmeas "scatter_gather_hybrid_search" (row-search r) (w11 (row-mode r) (row-nodes r) (row-rf r) 2))
+  (cat "      {\"durability\": \"" (mode-name (row-mode r)) "\", \"shard_nodes\": " (str (row-nodes r)) ", \"replicas_per_shard\": " (str (row-rf r))
+    ", \"processes\": " (str (fx* (row-nodes r) (row-rf r))) ", " (jkind r "point_put_get" (row-point r) 0)
+    ", " (jkind r "cross_shard_2pc_transfer" (row-txn r) 1) ", " (jkind r "scatter_gather_hybrid_search" (row-search r) 2)
     ", \"two_pc_committed_wal_txns\": " (str (row-txns r)) ", \"two_pc_wal_commit_groups\": " (str (row-groups r))
     ", \"final_kv_sum\": " (str (row-sum r)) ", \"final_kv_count\": " (str (row-count r)) "}"))
 
@@ -284,18 +299,33 @@
 (def- jrows ((rs (list Row)) (acc str)) -> str
   (if (null rs) acc (jrows (cdr rs) (if (equal acc "") (jrow (car rs)) (cat acc ",\n" (jrow (car rs)))))))
 
-;; Full results document.
-(def- json ((rs (list Row)) (cpus str)) -> str
-  (cat "{\n  \"track\": \"W12-3\",\n  \"benchmark\": \"Distributed ALNR v1 loopback-TCP cluster scaling (independent shard processes)\",\n"
-    "  \"method\": \"median of " (str (RUNS)) " runs; " (str (CLIENTS)) " point clients x " (str (POPS)) " ops (50% PUT, 50% GET), "
+;; The "wave_13_3" results section (the earlier W12-3 document around it is preserved by merge-json).
+(def- json ((rs (list Row)) (cpus str)) -> str !fs-ro
+  (cat "{\n    \"track\": \"W13-3\",\n"
+    "    \"method\": \"median of " (str (RUNS)) " runs; " (str (CLIENTS)) " point clients x " (str (POPS)) " ops (50% PUT, 50% GET), "
     (str (CLIENTS)) " transfer clients x " (str (TXNS)) " 2PC transfers over " (str (ACCTS)) " accounts (committed per second), "
     (str (SCLIENTS)) " search clients x " (str (QUERIES)) " RRF hybrid top-10 queries over " (str (DOCS))
     " documents; every run verified (exact SUM/COUNT, zero in-doubt intents, hybrid == single-node oracle)\",\n"
-    "  \"changes_vs_w11\": \"pipelined shard-side WAL group commit (one WAL append per group, fdatasync on a syncer actor, replies only "
-    "after the covering fdatasync, reads served from the last durable snapshot), last-agent 2PC (durable secondary PREPARE then one "
-    "COMMIT_LA that certifies, applies and records the decision at the primary participant) with commutative delta writes (no read "
-    "round), pipelined secondary COMMIT, fused hybrid vector + BM25-statistics round\",\n"
-    "  \"host_cpus\": " cpus ",\n  \"results\": [\n" (jrows rs "") "\n  ]\n}\n"))
+    "    \"changes_vs_w12\": \"zero-wait async fast path (buffered tier, primary without followers: each batch is planned and committed "
+    "directly as one in-memory execution and one buffered WAL append and answered at once, no gather, no virtual replanning, no "
+    "commit window); fdatasync tier keeps the coalesced group commit with fdatasync before every acknowledgement; client sessions "
+    "skip the liveness probe syscall on a connection that answered within the last 2 ms; membership table, SNAP_CHUNK rejoin and AQL "
+    "pushdown opcodes added (not on the measured paths)\",\n"
+    "    \"host_cpus\": " cpus ",\n    \"host_load_avg_1m_at_end\": " (load1) ",\n    \"results\": [\n" (jrows rs "") "\n    ]\n  }"))
+
+;; Position of the last '}' of s at or before i (-1 when none).
+(def- last-brace ((s str) (i i64)) -> i64 (cond ((fx< i 0) -1) ((fx= (byte s i) 125) i) (t (last-brace s (fx- i 1)))))
+
+;; Old results document with section stored under "wave_13_3" (replacing an earlier wave_13_3 section, keeping every
+;; other section byte for byte); a missing or unparsable old document yields a document holding only the section.
+(def- merge-json ((old str) (section str)) -> str
+  (let* ((i (string-find old ",\n  \"wave_13_3\": " 0)) (j (if (fx>= i 0) i (last-brace old (fx- (len old) 1)))))
+    (if (fx< j 1) (cat "{\n  \"wave_13_3\": " section "\n}\n")
+      (cat (rtrim (sub old 0 j)) ",\n  \"wave_13_3\": " section "\n}\n"))))
+
+;; s without trailing ASCII whitespace.
+(def- rtrim ((s str)) -> str
+  (if (and (fx> (len s) 0) (let ((b (byte s (fx- (len s) 1)))) (or (fx= b 10) (fx= b 13) (fx= b 32) (fx= b 9)))) (rtrim (sub s 0 (fx- (len s) 1))) s))
 
 ;; One printed table line.
 (def- trow ((r Row)) -> str
@@ -332,7 +362,8 @@
         (match r
           ((res/Err e) (error e))
           ((res/Ok rows)
-           (let* ((_w (write-file "bench/db/results_dist_alnr_w11.json" (json rows (sub cpus 0 (fx- (len cpus) 1)))))
+           (let* ((old (if (null (sys-lstat "bench/db/results_dist_alnr_w11.json")) "" (read-file "bench/db/results_dist_alnr_w11.json")))
+                  (_w (write-file "bench/db/results_dist_alnr_w11.json" (merge-json old (json rows (sub cpus 0 (fx- (len cpus) 1))))))
                   (_p (print "== distributed ALNR scaling (median of 5 runs) ==")) (_t (table rows))
                   (clean (and (fx= left 0) (null (sys-lstat base)))))
              (if (and clean (all-ok rows)) (let ((_ (print "[PASS] bench_dist_alnr_scale: all runs verified, results written"))) 0)
@@ -559,6 +590,17 @@
          (hist (history-count ep)) (rc (proc-wait (ep-handle ep))))
     (if (fx= rc 0) (cons (append (car f) (car a)) hist) (error "mTLS bench server exited uncleanly"))))
 
+;; Quick probe of the listed (mode nodes rf) configurations without touching the results file; prints each row.
+(def- run-quick ((cs (list (tuple i64 i64 i64)))) -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "dalnr-quick.XXXXXXXX") "")) ((out str) (at mk 1)) (base (sub out 0 (fx- (len out) 1)))
+         (r (res/from-try (xa-try (lambda () -> (list Row) (configs (sys-readlink "/proc/self/exe") base cs nil)))))
+         (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) "")))) (_n (nap 200)) (_rm (sys-exec (list "rm" "-rf" "--" base) "")))
+    (match r ((res/Err e) (error e)) ((res/Ok rows) (if (all-ok rows) 0 1)))))
+
+;; (mode nodes rf) triples parsed from consecutive decimal arguments.
+(def- triples ((xs (list str)) (acc (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+  (if (fx< (len xs) 3) (reverse acc) (triples (cdr (cdr (cdr xs))) (cons (vec (int (car xs)) (int (nth 1 xs)) (int (nth 2 xs))) acc))))
+
 ;; Benchmark selection: dist | mtls | all (default all).
 (def- run-bench ((what str)) -> i64 (!fs !fs-ro !io !actors !try !exec)
   (cond ((equal what "dist") (run-dist)) ((equal what "mtls") (run-mtls))
@@ -569,5 +611,10 @@
   (let ((args (cli-args)))
     (cond ((da/dist-alnr-child-p args) (dn/dan-node-main (cdr args)))
           ((and (not (null args)) (equal (car args) "--mtls-srv")) (mtls-server (nth 1 args)))
+          ((and (not (null args)) (equal (car args) "quick")) (run-quick (triples (cdr args) nil)))
           (t (run-bench (if (null args) "all" (car args)))))))
 
+
+;; One-minute host load average when the results were written (the benchmark host is shared).
+(def- load1 () -> str !fs-ro
+  (let* ((s (read-file "/proc/loadavg")) (i (string-find s " " 0))) (if (fx< i 0) "0" (sub s 0 i))))

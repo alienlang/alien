@@ -14,11 +14,11 @@
 - **Distributed backend workloads** (shared-nothing ACR green-actor shards, bounded CDC streams, 3-process loopback TCP Raft with Tier 2 `fdatasync` WAL, and LWW CRDT merges).
 - **Unified AlienGraph entity-link workloads** (typed Objects, time-ordered Edges, `O(1)` counts, bidirectional inverses, 2-hop traversals, and a built-in 2-tier ACR Leader/Follower read-through cache).
 - **Native typed network clients** (`exp.db.acr_alnr_srv`: the binary `ALNR` v1 TCP RPC server, one `DiskDb` owner actor with WAL group commit, `OP_PIPELINE` batching, plus an `alnr-srv-dispatch` adapter for `acr_mtls` TLS listeners).
-- **Multi-process distributed clusters and live streams** (`exp.db.acr_dist_alnr` + `exp.db.acr_dist_alnr_node`: independent shard processes over loopback TCP with 2PC, quorum log shipping and online split / merge; `exp.db.acr_aql_stream`: binary push subscriptions for row, `COUNT` and `SUM` deltas).
+- **Multi-process distributed clusters and live streams** (`exp.db.acr_dist_alnr` + `exp.db.acr_dist_alnr_node`: independent shard processes over loopback TCP with 2PC, quorum log shipping and online split / merge, rolling `ADD_REPLICA` / `REMOVE_REPLICA` membership with snapshot-stream rejoin; `exp.db.acr_dist_aql_alnr`: opt-in distributed AQL scan, `GROUP BY`, top-k and RRF pushdown over plaintext TCP or keep-alive mTLS; `exp.db.acr_aql_stream`: binary push subscriptions for row, `COUNT` and `SUM` deltas).
 - **Planning and versioning** (`exp.db.aql_opt`: a pure cost-based AQL optimizer; `exp.db.branch`: O(1) copy-on-write database branches with time travel, diff and 3-way merge).
 - **Browser, edge and mobile embedding** (`exp.db.embed_wasm`: a pure `--caps none` `wasm32` / ARM64 AQL library with `DbSnap`, B+Tree, `ColSegment`, HNSW, BM25 and reactive views).
 - **SQL rendering for external databases and exports** (`exp.db.sql_render` emits parameterized PostgreSQL / SQLite DDL and queries from AlienDB schemas and AQL plans; it never executes SQL).
-- **Pay for what you use (Wave 12)**: a 25-module core / lite profile that never imports the 37 opt-in extensions (enforced by `tests/db/w12_lite_import_gate_test.aln`), so an app that only needs tables, indexes and a WAL ships none of the vector, FTS, JSONB GIN, graph, agent-memory or cluster code ([section 2](#pay-for-what-you-use-core-vs-opt-in-modules)).
+- **Pay for what you use (Wave 12)**: a 25-module core / lite profile that never imports the 42 opt-in extensions (enforced by `tests/db/w12_lite_import_gate_test.aln`), so an app that only needs tables, indexes and a WAL ships none of the vector, FTS, JSONB GIN, graph, agent-memory or cluster code ([section 2](#pay-for-what-you-use-core-vs-opt-in-modules)).
 
 AlienDB executes **AlienQL (AQL)** only: the native typed path (`deftable` / `defquery-*` / `deftxn`, `exp.db.store`, the composable `exp.db.aql` engine with `exp.db.cidx` composite indexes, the distributed `exp.db.acr_dist_aql` cluster, the `ALNR` v1 RPC server, and the pager, `pager_schema`, vector, FTS, JSONB and graph APIs).
 
@@ -108,24 +108,27 @@ build/alien -O2 --strict-types --lib-dir lib --file tests/db/w12_pager_inline_te
 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w12_dist_rejoin_mtls_test.aln --run main
 build/alien --strict-types -O2 --lib-dir lib --file tests/db/w12_aimem_htap_test.aln --run main
 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w12_chaos_c8_test.aln --run main
+
+# 13. Wave 13-3: distributed AQL pushdown over TCP and mTLS shards, rolling membership with snapshot-stream rejoin
+build/alien --acr --strict-types -O2 --lib-dir lib --file tests/db/w13_dist_aql_membership_test.aln --run main
 ```
 
 ---
 
 ## 2. Module Map
 
-All AlienDB library code lives under `lib/exp/db/` as **62 opt-in modules (41,114 LOC; the largest file, `wal.aln`, has `1,994` LOC against the 2,000 LOC cap)**, split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+All AlienDB library code lives under `lib/exp/db/` as **67 opt-in modules (43,494 LOC; the largest file, `wal.aln`, has `1,994` LOC against the 2,000 LOC cap)**, split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
-All 62 build under `--strict-types -O2` (**62/62 PASS**). Wave 11 added `pager_mmap`, `aql_opt`, `branch`, `acr_dist_alnr_node`, `acr_dist_alnr` and `acr_aql_stream`. Wave 12 added `wal_fast`, `jsonb_gin`, `aql_multi`, `pitr_multi`, `graph_sql`, `pager_gap`, `pager_inline`, `pager_schema_jsonb`, `acr_alnr_client`, `ai_memory`, `dw_live_bridge`, `embed_lite_wasm`, `embed_lite_c`, `embed_wasm_accounts` and `embed_wasm_host_rows`, mostly by moving optional code out of the core modules. The C-ABI / wasm `--lib` modules (`embed_c`, `embed_reactive`, `embed_wasm`) build as stock `--strict-types -O2 --lib` objects and as `--acr -O2 --lib` objects (the CLI refuses `--acr` together with `--strict-types` for ACR objects):
+All 62 Wave 12 modules build under `--strict-types -O2` (**62/62 PASS**), and the three Wave 13 modules build under `--acr --strict-types -O2`. Wave 11 added `pager_mmap`, `aql_opt`, `branch`, `acr_dist_alnr_node`, `acr_dist_alnr` and `acr_aql_stream`. Wave 12 added `wal_fast`, `jsonb_gin`, `aql_multi`, `pitr_multi`, `graph_sql`, `pager_gap`, `pager_inline`, `pager_schema_jsonb`, `acr_alnr_client`, `ai_memory`, `dw_live_bridge`, `embed_lite_wasm`, `embed_lite_c`, `embed_wasm_accounts` and `embed_wasm_host_rows`, mostly by moving optional code out of the core modules. Wave 13 added `acr_dist_alnr_side` (the shard search sidecars, moved out of `acr_dist_alnr_node`), `acr_dist_aql_push` and `acr_dist_aql_alnr`. The C-ABI / wasm `--lib` modules (`embed_c`, `embed_reactive`, `embed_wasm`) build as stock `--strict-types -O2 --lib` objects and as `--acr -O2 --lib` objects (the CLI refuses `--acr` together with `--strict-types` for ACR objects):
 
 ### Pay-For-What-You-Use Core vs Opt-In Modules
 
-Wave 12 splits the 62 modules into two profiles. Nothing outside the core is linked unless your program imports it.
+Wave 12 splits the modules (67 since Wave 13) into two profiles. Nothing outside the core is linked unless your program imports it.
 
 | Profile | Modules | Use it for |
 |---|---|---|
-| **Core / lite** (25 modules, 16,480 LOC) | `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`, `wal`, `wal_fast`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`, `embed_c`, `embed_reactive`, `embed_wasm_accounts`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv` | Typed tables, MVCC, SI and SSI, composite indexes, AQL with the cost-based optimizer, WALs, the larger-than-RAM pager, PITR, lite embedding and the `ALNR` v1 server |
-| **Opt-in** (37 modules, 24,634 LOC) | `aql_multi`, `branch`, `chaos_disk`, `sql_render`, `graph`, `graph_sql`, `vector`, `vector_quant`, `vector_1m`, `vector_1m_io`, `fts`, `fts_codec`, `jsonb`, `jsonb_gin`, `ai_memory`, `pitr_multi`, `pager_schema_jsonb`, `tier25`, `tier25_auto`, `dw_bridge`, `dw_live_bridge`, `embed_wasm`, `embed_wasm_host_rows`, and the 14 ACR modules (`acr_shard`, `acr_raft_tcp`, `acr_2pc`, `acr_raft_2pc`, `acr_elastic`, `acr_cdc_durable`, `acr_mtls`, `acr_dist_aql`, `acr_dist_alnr_node`, `acr_dist_alnr`, `acr_alnr_client`, `acr_aql_stream`, `graph_acr`, `vector_acr`) | Multimodal search, JSONB, graph, branching, SQL export, agent memory, HTAP, Tier 2.5, full-featured Wasm and clusters |
+| **Core / lite** (25 modules, 16,694 LOC) | `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`, `wal`, `wal_fast`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`, `embed_c`, `embed_reactive`, `embed_wasm_accounts`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv` | Typed tables, MVCC, SI and SSI, composite indexes, AQL with the cost-based optimizer, WALs, the larger-than-RAM pager, PITR, lite embedding and the `ALNR` v1 server |
+| **Opt-in** (42 modules, 26,800 LOC) | `aql_multi`, `dw_htap_delta`, `embed_wasm_wal`, `branch`, `chaos_disk`, `sql_render`, `graph`, `graph_sql`, `vector`, `vector_quant`, `vector_1m`, `vector_1m_io`, `fts`, `fts_codec`, `jsonb`, `jsonb_gin`, `ai_memory`, `pitr_multi`, `pager_schema_jsonb`, `tier25`, `tier25_auto`, `dw_bridge`, `dw_live_bridge`, `embed_wasm`, `embed_wasm_host_rows`, and the 17 ACR modules (`acr_shard`, `acr_raft_tcp`, `acr_2pc`, `acr_raft_2pc`, `acr_elastic`, `acr_cdc_durable`, `acr_mtls`, `acr_dist_aql`, `acr_dist_alnr_node`, `acr_dist_alnr_side`, `acr_dist_alnr`, `acr_dist_aql_push`, `acr_dist_aql_alnr`, `acr_alnr_client`, `acr_aql_stream`, `graph_acr`, `vector_acr`) | Multimodal search, JSONB, graph, branching, SQL export, agent memory, HTAP, Tier 2.5, full-featured Wasm and clusters |
 
 - **Gate**: `tests/db/w12_lite_import_gate_test.aln` parses every `(import ...)` in `lib/exp/db/`, computes each core module's transitive closure and fails if it reaches anything except `result`, `std/*`, `math`, other core modules, or `acr_net` (allowed for `acr_alnr_srv` only). It currently reports **25/25** core modules with 0 disallowed imports and builds and runs both lite profiles (Node.js, Bun and a C11 harness, each reported as `[SKIP]` when absent). Lean section 33 models the allowlist closure.
 - **Measured savings** (`gzip -9 -n`, [`results_lite_sizes_w12.json`](../bench/db/results_lite_sizes_w12.json), regenerated by `bench/db/bench_lite_sizes_w12.aln`):
@@ -196,9 +199,15 @@ Wave 12 splits the 62 modules into two profiles. Nothing outside the core is lin
   - Native typed binary `ALNR` v1 RPC server: persistent loopback TCP sessions, 13-byte `ALDB` frame header with a 1 MiB body cap, and an `alnr-srv-dispatch` adapter for `acr_mtls` TLS listeners.
   - One `DiskDb` owner actor drains its mailbox into WAL group commits (`fdatasync` per group, or OS append before ack plus periodic `fdatasync` in async mode) across 12 opcodes (`PING`, `GET`, `PUT`, `DEL`, `RANGE`, AQL `SUM >=`, `TRANSFER`, `BATCH`, `CHECKPOINT`, sync mode, `STATS`, and the Wave 11 `PIPELINE`).
 - **`lib/exp/db/acr_dist_alnr_node.aln`** (`!actors !io !fs !fs-ro !try`)
-  - One durable `ALNR` v1 shard node process: a contiguous route-key interval in one `DiskDb` (KV rows, 2PC intents, documents, commit records, ownership), quorum log shipping to followers (`REPL`), and node-side HNSW / BM25 scoring.
+  - One durable `ALNR` v1 shard node process: a contiguous route-key interval in one `DiskDb` (KV rows, 2PC intents, documents, commit records, ownership, membership), quorum log shipping to followers (`REPL`), online `ADD_REPLICA` / `REMOVE_REPLICA`, CRC-checked `SNAP_CHUNK` rejoin, the zero-wait async fast path, and node-side search and AQL pushdown.
 - **`lib/exp/db/acr_dist_alnr.aln`** (`!actors !io !exec !try`)
-  - Multi-process cluster coordinator: launches, kills (`dist-alnr-kill9`), restarts and promotes shard processes; range or hash routing from `HEALTH` replies; 2PC transfers with `dist-alnr-recover`; scatter-gather vector, BM25 and RRF hybrid search; online `dist-alnr-split` / `dist-alnr-merge`.
+  - Multi-process cluster coordinator: launches, kills (`dist-alnr-kill9`), restarts and promotes shard processes; range or hash routing from `HEALTH` replies; 2PC transfers with `dist-alnr-recover`; scatter-gather vector, BM25 and RRF hybrid search; online `dist-alnr-split` / `dist-alnr-merge`; rolling `dist-alnr-add-replica` / `dist-alnr-remove-replica` membership.
+- **`lib/exp/db/acr_dist_alnr_side.aln`** (`Pure`)
+  - Shard search sidecars shared by every node and the coordinator's oracle: BM25 postings, the L2 HNSW index and the deterministic `(value, pk)` top-k order.
+- **`lib/exp/db/acr_dist_aql_push.aln`** (`Pure`)
+  - Shard-side AQL pushdown: value and `AqlPred` wire codecs and the `SCAN_FILTER` / `AGG` / `TOPK` evaluators over a node's owned KV rows, with mergeable `DaqPart` partials.
+- **`lib/exp/db/acr_dist_aql_alnr.aln`** (`!actors !io !fs-ro !try`; the mTLS helpers add `!fs !exec`)
+  - Opt-in coordinator for distributed AQL scan, aggregate, top-k and RRF over live shard processes (plaintext TCP or keep-alive mTLS), single-node oracles, and the shard-side mTLS front end (`dist-aql-node-main`).
 - **`lib/exp/db/acr_aql_stream.aln`** (`!actors !io !fs !fs-ro !try`)
   - Live binary push subscriptions over `ALNR` v1 (`SUBSCRIBE` 12, `UNSUBSCRIBE` 13, `PUSH` 14) for row, `COUNT` and `SUM` deltas, pushed after the synchronous WAL write of one owner.
 - **`lib/exp/db/pager_schema.aln`** (`!fs !fs-ro !try`)
@@ -587,6 +596,13 @@ Every shard replica is an independent OS process (the same binary started with `
 - **Keep-alive mTLS pool (`exp.db.acr_alnr_client`)**: `alnr-pool-open` with `alnr-pool-mtls-cfg` opens one TLS 1.3 session per slot (pinned Ed25519 server key, PSK proof once per connection) and reuses it for `alnr-pool-call` and `alnr-pool-pipeline`; `alnr-mtls-srv-start` is the matching keep-alive adapter for `acr_alnr_srv`. A request that provably did not execute reconnects automatically; an uncertain one is reported, never blindly retried. The test runs 20 keep-alive mTLS connect / `PING` / close cycles with no descriptor growth.
 - Verified by `tests/db/w12_dist_rejoin_mtls_test.aln` (double failover with rejoin `rf 3 -> 2 -> 3 -> 2`, online reaper under live 2PC, group-commit crash recovery, bad keys, reconnect after restart), Lean section 31 and the 400 live-cluster trials of the Cycle 8 swarm; benchmarked in [section 11](#w12-3-distributed-alnr-group-commit--keep-alive-mtls-pool).
 
+### Async Fast Path, Rolling Membership & Snapshot-Stream Rejoin (`acr_dist_alnr*`, Wave 13)
+- **Zero-wait async fast path**: on the buffered (`async`) tier a primary without followers no longer routes writes through the group-commit gather. Each batch is planned against the committed snapshot, committed directly (one in-memory execution and one buffered WAL append, no virtual replanning, no commit window) and answered at once. The `fsync` tier keeps the coalesced group commit with `fdatasync` before every acknowledgement. Client sessions also skip the per-call liveness probe on a connection that answered within the last 2 ms.
+- **Durable membership (table 6)**: one row holds the group's epoch, replica count and replica ports. `OP_ADD_REPLICA` (62) and `OP_REMOVE_REPLICA` (63) carry the expected epoch, the target port and the resulting member set. Each change is an ordinary replicated write: it bumps the epoch, commits with a strict majority of the group and changes the quorum base for the writes that follow, so writers keep running. A stale epoch is fenced with status `3`, a repeat of an applied change answers `0` without a new epoch, and the primary attaches (or streams snapshots to) member ports only.
+- **Coordinator**: `da/dist-alnr-remove-replica` drops a failed or decommissioned replica (killing it when still alive). `da/dist-alnr-add-replica` spawns a fresh follower with its own empty directory and adds its port. `da/dist-alnr-members` reports the epoch, replica count, member ports and the snapshot chunks a replica installed.
+- **Snapshot-stream rejoin (`OP_SNAP_CHUNK`, 64)**: a follower whose gap exceeds the 4,096-entry replication log pins the primary's snapshot (`REJOIN` phase 0) and pulls tables 1, 2, 3, 4 and 6 in cursor-paginated chunks of at most 64 KiB of entries (a single larger row travels alone), each carrying a CRC32C that the follower checks before installing (a mismatch refetches the same cursor up to 3 times). Installs are idempotent, the replica stays at seq 0 until the final ownership row lands (so a half-installed replica never wins promotion), and the primary then replays the WAL tail and attaches it as a quorum member.
+- Verified by `tests/db/w13_dist_aql_membership_test.aln`: `rf = 3` under live writers, `kill -9` of a follower, `REMOVE_REPLICA`, a fresh 4th replica, `ADD_REPLICA`, snapshot-stream rejoin past the WAL retention window (4 chunks, largest `65,504 B`), `kill -9` of the leader, promotion within the new membership, 100% of the acknowledged writes durable with an exact `SUM` / `COUNT` (zero duplicates), plus stale-epoch fencing and idempotent repeats.
+
 ### Live Reactive Push Streams (`exp.db.acr_aql_stream`, Wave 11)
 
 `acr_aql_stream` is a loopback-only `ALNR` v1 extension server with a single synchronous WAL owner (`stream-start` / `stream-stop`):
@@ -623,6 +639,17 @@ AlienDB executes AlienQL only. Queries are typed Alien values (`aq/AqlPred`, `aq
   - `da/dist-aql-ssi-commit` certifies the footprint with Cahill rules (write-write first committer wins, a transaction with both rw edges aborts, and so does one that would complete a committed pivot) and installs all shard batches atomically with respect to new snapshots. READ COMMITTED operations never contact the certifier.
 - **Elastic topology**: `da/dist-aql-split` / `da/dist-aql-merge` move rows, vectors and documents between shard actors and advance the routing epoch (transactions spanning an epoch change abort); `da/dist-aql-rebalance` samples `da/dist-aql-loads` and applies the pure `da/dist-aql-plan-rebalance` policy.
 - Verified by `tests/db/acr_dist_aql_w10_test.aln` (`--acr`).
+
+### Distributed AQL over Live `ALNR` Shards (`exp.db.acr_dist_aql_alnr`, Wave 13)
+
+This opt-in module runs typed AQL over the KV table `(id, val, ver)` of a live multi-process `exp.db.acr_dist_alnr` cluster. No core or lite module imports it. Shards evaluate the shard-side pushdown (`exp.db.acr_dist_aql_push`), and every result equals the single-node reference `daq/dist-aql-oracle-*` over the union of the shards' rows.
+- **Sessions**: `daq/dist-aql-open` takes `daq/dist-aql-endpoints` of a cluster and spawns one shard client actor per replica. Each actor owns one keep-alive connection: plaintext TCP, or keep-alive mTLS when given a `DaqTls`. Every round writes its requests to all primaries in parallel; a round refused while a shard migrates (`7`), is no longer primary (`8`) or is unreachable is retried on a refreshed `HEALTH` view.
+- **`daq/dist-aql-scan`**: `SELECT * WHERE id BETWEEN lo AND hi AND pred ORDER BY id LIMIT n` through `SCAN_FILTER` (65). Each shard returns at most `n` rows in cursor pages of up to 4,096 rows, and the coordinator merges them in pk order.
+- **`daq/dist-aql-agg`**: `COUNT(*)`, `COUNT`, `SUM`, `MIN`, `MAX` and `AVG`, optionally `GROUP BY floor(col / width)`, through `AGG` (66). Shards return mergeable per-group partials, never raw rows, and the output rows match `aq/aql-agg-group` / `aq/aql-agg`.
+- **`daq/dist-aql-topk`**: `ORDER BY keys, id LIMIT k` through `TOPK` (67). Shards keep a bounded top k and the coordinator runs a k-way merge, exactly the global sort plus `LIMIT k`.
+- **`daq/dist-aql-rrf`**: several rankings pushed to every shard in one round, merged globally per ranking and fused by Reciprocal Rank Fusion (`1 / (k + rank)`, ties by pk).
+- **mTLS**: `daq/dist-aql-tls-new` creates a self-signed Ed25519 identity and a client PSK. `daq/dist-aql-tls-write` stores them as `<cluster base>/mtls.cfg` (mode `0600`) before `da/dist-alnr-launch`. Children routed to `daq/dist-aql-node-main` then also serve a keep-alive mTLS front end: TLS 1.3, a pinned key and the `exp.db.acr_alnr_client` PSK proof, relaying frames to the node over loopback. Its port is the 4th `READY` field (`da/danproc-tport`).
+- Verified by `tests/db/w13_dist_aql_membership_test.aln`: exact parity for 9 query shapes over 4 live shards through plaintext TCP and through mTLS (20,000 rows, two cursor pages per shard), a wrong PSK rejected, and no descriptor growth in the client or the shard across 10 mTLS session cycles. Benchmarked in [section 11](#w13-3-async-fast-path--distributed-aql-pushdown).
 
 ### Cost-Based Optimizer (`exp.db.aql_opt`, Wave 11)
 - **Statistics**: `ao/aql-analyze` gathers the row count and, per column, distinct non-null values, nulls, extrema and at most sixteen equi-depth buckets. `ao/aql-opt-catalog` binds statistics to one exact immutable `DbSnap`, so indexes and estimates cannot drift; `ao/aql-opt-add-composite` builds a composite index from the catalog's own rows.
@@ -1286,7 +1313,46 @@ Pipelined (8 clients x 16 transfers per exchange): keep-alive mTLS **15,534.3** 
 
 </details>
 
-Honest gaps: `async` point throughput is `0.77x-0.84x` of Wave 11 (the group-commit pipeline favors durable writes), between `392` and `576` of the `1,280` multi-shard transfers per run do not commit, hybrid search still peaks at 4 shards, and the `async` mTLS trials are noisy (8 clients: `12,629` to `59,862 TPS`).
+Honest gaps: `async` point throughput is `0.77x-0.84x` of Wave 11 (the group-commit pipeline favors durable writes; the W13-3 async fast path lifts it 1.21x-1.23x, see [W13-3](#w13-3-async-fast-path--distributed-aql-pushdown)), between `392` and `576` of the `1,280` multi-shard transfers per run do not commit, hybrid search still peaks at 4 shards, and the `async` mTLS trials are noisy (8 clients: `12,629` to `59,862 TPS`).
+
+### W13-3 Async Fast Path & Distributed AQL Pushdown
+
+**`bench/db/bench_dist_alnr_scale.aln` (the `wave_13_3` section of [`results_dist_alnr_w11.json`](../bench/db/results_dist_alnr_w11.json), same workload and verification as W11-4, W12-3 and W11-4 medians as baselines) and `bench/db/bench_dist_aql_w13.aln` ([`results_dist_aql_w13.json`](../bench/db/results_dist_aql_w13.json)).** The shared 192-CPU host had a one-minute load average of about 53 at the end of both runs.
+
+- **`async` point operations, 1.21x-1.23x over Wave 12:** **203,684** ops/s on 8x1 (W12 `164,475`, W11 `208,119`), **173,379** on 4x1, **135,604** on 2x1 and **90,860** on 1x1, back to `0.94x-1.04x` of Wave 11.
+- **`fsync` kept or improved:** point **34,574** ops/s on 1x1 (**1.49x** over W12) and **25,891-33,494** on 2 to 8 nodes; 2PC **15,423** committed/s on 1x1 (**1.18x**), **9,199** / **7,157** / **4,260** on 2x1 / 4x1 / 8x1. The 2x3 quorum cluster measured `9,467` point ops/s and `3,109` 2PC/s (`0.95x` / `0.90x` of its W12 run).
+- **Distributed AQL (40,000 rows, 4 concurrent query sessions, median of 3; every query result equal to the single-node reference):** on 8 shards the selective filtered scan runs **683.1 q/s** (**10.7x** one shard), `GROUP BY floor(val / 1000)` partials **361.1 q/s** (**10.2x**), `ORDER BY val DESC LIMIT 10` **782.7 q/s** (**14.0x**) and RRF over two pushed-down rankings **464.6 q/s** (**15.2x**). Through keep-alive mTLS on 4 shards they reach `299.1 / 187.3 / 412.7 / 168.7 q/s`, `0.74x-0.95x` of plaintext TCP.
+
+<details>
+<summary>Full W13-3 tables</summary>
+
+**Distributed `ALNR` (median of 5; speedup vs W12-3, then vs W11-4):**
+
+| Shards x replicas (mode) | Point ops/s | 2PC committed/s | Hybrid queries/s |
+|---|---:|---:|---:|
+| 1x1 (`fsync`) | **34,574.2** (1.49x, 6.13x) | **15,423.2** (1.18x, 11.74x) | 2,377.1 (1.03x, 1.26x) |
+| 2x1 (`fsync`) | 33,493.8 (1.15x, 3.93x) | 9,198.7 (1.12x, 6.87x) | 4,136.6 (1.06x, 1.22x) |
+| 4x1 (`fsync`) | 29,861.0 (1.17x, 2.57x) | 7,157.2 (1.23x, 4.89x) | **5,082.4** (1.17x, 1.25x) |
+| 8x1 (`fsync`) | 25,890.9 (1.00x, 1.81x) | 4,260.1 (1.05x, 2.55x) | 3,664.1 (1.07x, 1.03x) |
+| 1x1 (`async`) | 90,859.6 (1.22x, 1.02x) | 40,000.2 (0.99x, 2.59x) | 2,330.6 (1.02x, 1.02x) |
+| 2x1 (`async`) | 135,603.2 (1.23x, 1.04x) | 37,607.2 (1.20x, 1.91x) | 3,948.1 (1.05x, 1.13x) |
+| 4x1 (`async`) | 173,379.0 (1.21x, 0.94x) | 46,250.1 (1.41x, 1.74x) | 4,281.1 (1.09x, 0.97x) |
+| 8x1 (`async`) | **203,684.2** (1.23x, 0.97x) | **60,474.4** (1.10x, 1.67x) | 3,618.7 (1.01x, 1.04x) |
+| 2x3 quorum (`fsync`, 6 processes) | 9,467.0 (0.95x, 2.73x) | 3,109.0 (0.90x, 5.50x) | 4,061.0 (1.26x, 1.23x) |
+
+**Distributed AQL (queries/s, median of 3; speedup vs one shard; p50 / p99 latency in ms over every query for 1 and 8 shards, all in the JSON):**
+
+| Shards (transport) | Filtered scan | `GROUP BY` partials | Top-10 | RRF (2 rankings) |
+|---|---:|---:|---:|---:|
+| 1 (`tcp`) | 63.7 (60.4 / 89.1) | 35.5 (111.3 / 125.3) | 56.0 (79.5 / 116.0) | 30.6 (132.2 / 179.6) |
+| 2 (`tcp`) | 116.7, 1.83x | 98.4, 2.77x | 131.1, 2.34x | 90.5, 2.95x |
+| 4 (`tcp`) | 363.9, 5.71x | 207.2, 5.83x | 561.1, 10.01x | 178.4, 5.83x |
+| 4 (keep-alive mTLS) | 299.1, 4.69x | 187.3, 5.27x | 412.7, 7.36x | 168.7, 5.51x |
+| 8 (`tcp`) | **683.1**, 10.72x (5.5 / 10.8) | **361.1**, 10.17x (9.7 / 14.8) | **782.7**, 13.97x (4.6 / 8.5) | **464.6**, 15.18x (8.5 / 14.8) |
+
+</details>
+
+Honest gaps: the `async` 8x1 point median is `203,684` ops/s, short of the `215,000` goal and `0.97x` of the Wave 11 run, on a shared host whose load average varied between about 50 and 300 during this wave. The 2x3 quorum row is within run-to-run noise of W12. The distributed AQL speedups above 1x per added shard come from each shard scanning a smaller table and from 4 concurrent sessions overlapping on more processes; all shards share one host, and every query fans out to every primary.
 
 ### W11-5 Optimizer, Branching & Live Streams
 

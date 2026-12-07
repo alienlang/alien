@@ -1,0 +1,290 @@
+;;; bench/db/bench_dist_aql_w13.aln -- Distributed AlienQL over live ALNR shard processes (1, 2, 4 and 8 shards).
+;;; Run with:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file bench/db/bench_dist_aql_w13.aln --run main
+;;; For every shard count it loads the same rows (id, val, ver) into independent shard processes over loopback TCP
+;;; and measures four pushed-down AQL workloads from concurrent client sessions (each with its own shard client
+;;; actors and keep-alive connections): a selective filtered scan merged in pk order, GROUP BY floor(val / 1000)
+;;; with COUNT / SUM / MIN / MAX partials, ORDER BY val DESC LIMIT 10 with a k-way merge, and RRF over two pushed-down
+;;; rankings. It reports the median throughput of 3 runs, per-query latency (p50 / p99 over every query of every
+;;; run) and the speedup over one shard; every single query result is compared with the single-node reference
+;;; (exact parity) and its checksum is recorded. A 4-shard keep-alive mTLS row measures the same workloads through
+;;; the opt-in mTLS front end. Results go to bench/db/results_dist_aql_w13.json. Argument: quick (1 run, no file).
+(import result :as res)
+(import acr_net :as net)
+(import exp.db.types :as dbt)
+(import exp.db.aql :as aq)
+(import exp.db.acr_dist_alnr :as da)
+(import exp.db.acr_dist_aql_alnr :as daq)
+
+;; Rows loaded per configuration.
+(def- NROW () -> i64 40000)
+
+;; Concurrent query clients.
+(def- CLIENTS () -> i64 4)
+
+;; Queries per client per run.
+(def- QUERIES () -> i64 12)
+
+;; Largest key bound.
+(def- KMAX () -> i64 1048575)
+
+;; Unwrap a launch result.
+(def- (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Sleep without consuming queued reports.
+(def- nap ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+;; Key of row i (spread evenly over [0, 2^20)).
+(def- rkey ((i i64)) -> i64 (fx+ 3 (fx* i 26)))
+
+;; Value of row i in [-5000, 5006].
+(def- rval ((i i64)) -> i64 (fx- (fxmod (fx* i 7919) 10007) 5000))
+
+;; Loader reports.
+(data LMsg (LDone (n i64)) (LFail (why str)))
+
+;; Put rows i, i + step, ... below n.
+(def- load-loop ((s da/DanSess) (i i64) (step i64) (n i64) (ok i64)) -> i64 (!io !actors)
+  (if (fx>= i n) (let ((_ (da/dist-alnr-close s))) ok)
+    (let ((p (da/dist-alnr-put s (rkey i) (rval i)))) (load-loop (car p) (fx+ i step) step n (if (fx= (cdr p) 0) (fx+ ok 1) ok)))))
+
+;; Load every row with 8 parallel loader sessions; returns the acknowledged count.
+(def- load-all ((seeds (list i64))) -> i64 (!io !actors !try)
+  (let ((_ (spawn-loaders seeds 0 8))) (join-loaders 8 0)))
+
+;; Spawn loaders j..7.
+(def- spawn-loaders ((seeds (list i64)) (j i64) (n i64)) -> bool (!io !actors !try)
+  (if (fx= j n) t
+    (let ((_ (spawn (lambda ((sd (list i64)) (k i64) (par (pid LMsg))) -> i64
+                      (match (res/from-try (xa-try (lambda () -> i64 (load-loop (da/dist-alnr-session sd nil (fx+ 2000 k)) k 8 (NROW) 0))))
+                        ((res/Ok c) (let ((_ (send par (LDone c)))) 0))
+                        ((res/Err e) (let ((_ (send par (LFail e)))) 1))))
+               (list seeds j (self)))))
+      (spawn-loaders seeds (fx+ j 1) n))))
+
+;; Sum n loader reports.
+(def- join-loaders ((n i64) (acc i64)) -> i64 !actors
+  (if (fx= n 0) acc (recv-match ((LDone c) (join-loaders (fx- n 1) (fx+ acc c))) ((LFail e) (error e)) ((:after 300000) (error "load timed out")))))
+
+;; Reference rows (id, val, ver = 1) in key order.
+(def- ref-rows ((i i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (fx< i 0) acc (ref-rows (fx- i 1) (cons (vec (dbt/DbInt (rkey i)) (dbt/DbInt (rval i)) (dbt/DbInt 1)) acc))))
+
+;; Selective scan predicate (about 1% of the rows).
+(def- scan-pred () -> aq/AqlPred (aq/AqlOr (aq/AqlLt 1 (dbt/DbInt -4950)) (aq/AqlGt 1 (dbt/DbInt 4956))))
+
+;; RRF rankings: val descending and (val ascending).
+(def- ranks () -> (list (list (pair i64 bool))) (list (list (cons 1 t)) (list (cons 1 nil))))
+
+;; A query answer reduced to comparable values: rows or (pk . score) hits.
+(data Ans (ARows (rows (list (vec dbt/DbVal)))) (AHits (hits (list (pair i64 f64)))) (ANone))
+
+;; Run workload kind (0 scan, 1 group-by aggregate, 2 top-k, 3 RRF) once on a session.
+(def- query ((s daq/DaqSess) (kind i64)) -> (pair daq/DaqSess Ans) (!actors !try)
+  (cond
+    ((fx= kind 0) (let ((r (daq/dist-aql-scan s 0 (KMAX) (scan-pred) -1))) (cons (car r) (if (null (cdr r)) (ANone) (ARows (cdr r))))))
+    ((fx= kind 1) (let ((r (daq/dist-aql-agg s 0 (KMAX) 1 1 1000 (aq/AqlTrue)))) (cons (car r) (if (null (cdr r)) (ANone) (ARows (cdr r))))))
+    ((fx= kind 2) (let ((r (daq/dist-aql-topk s 0 (KMAX) (list (cons 1 t)) 10 (aq/AqlTrue)))) (cons (car r) (if (null (cdr r)) (ANone) (ARows (cdr r))))))
+    (t (let ((r (daq/dist-aql-rrf s 0 (KMAX) (ranks) 20 (aq/AqlTrue) 10 60.0))) (cons (car r) (if (null (cdr r)) (ANone) (AHits (cdr r))))))))
+
+;; Single-node reference answer of workload kind.
+(def- oracle ((rows (list (vec dbt/DbVal))) (kind i64)) -> Ans
+  (cond
+    ((fx= kind 0) (ARows (daq/dist-aql-oracle-scan rows 0 (KMAX) (scan-pred) -1)))
+    ((fx= kind 1) (let ((x (daq/dist-aql-oracle-agg rows 0 (KMAX) 1 1 1000 (aq/AqlTrue)))) (if (null x) (ANone) (ARows x))))
+    ((fx= kind 2) (ARows (daq/dist-aql-oracle-topk rows 0 (KMAX) (list (cons 1 t)) 10 (aq/AqlTrue))))
+    (t (AHits (daq/dist-aql-oracle-rrf rows 0 (KMAX) (ranks) 20 (aq/AqlTrue) 10 60.0)))))
+
+;; Integer checksum of an answer: sum over rows of (position + 1) x (sum of integer columns), or over hits of
+;; (position + 1) x pk.
+(def- checksum ((a Ans)) -> i64
+  (match a ((ARows rs) (rows-sum rs 1 0)) ((AHits hs) (hits-sum hs 1 0)) ((ANone) -1)))
+
+;; Row checksum fold.
+(def- rows-sum ((rs (list (vec dbt/DbVal))) (i i64) (acc i64)) -> i64
+  (if (null rs) acc (rows-sum (cdr rs) (fx+ i 1) (fx+ acc (fx* i (ints (car rs) 0 0))))))
+
+;; Sum of the integer columns of a row from j.
+(def- ints ((r (vec dbt/DbVal)) (j i64) (acc i64)) -> i64
+  (if (fx>= j (len r)) acc (ints r (fx+ j 1) (fx+ acc (match (at r j) ((dbt/DbInt n) n) (_ 0))))))
+
+;; Hit checksum fold.
+(def- hits-sum ((hs (list (pair i64 f64))) (i i64) (acc i64)) -> i64
+  (if (null hs) acc (hits-sum (cdr hs) (fx+ i 1) (fx+ acc (fx* i (car (car hs)))))))
+
+;; Client protocol: ready, go, report (good, bad, latencies ns).
+(data QMsg (QReady (who (pid QMsg))) (QGo) (QDone (good i64) (bad i64) (lat (list i64))) (QFail (why str)))
+
+;; Run QUERIES queries of kind, comparing each answer with want; returns (good, bad, latencies).
+(def- qloop ((s daq/DaqSess) (kind i64) (want Ans) (j i64) (good i64) (bad i64) (lat (list i64))) -> (tuple i64 i64 (list i64) daq/DaqSess) (!actors !io !try)
+  (if (fx= j (QUERIES)) (vec good bad lat s)
+    (let* ((t0 (net/acr-monotonic-ns)) (r (query s kind)) (dt (fx- (net/acr-monotonic-ns) t0)) (ok (equal (cdr r) want)))
+      (qloop (car r) kind want (fx+ j 1) (if ok (fx+ good 1) good) (if ok bad (fx+ bad 1)) (cons dt lat)))))
+
+;; Query client actor: open its session (one shard client actor and connection per replica), report ready, run.
+(def- qclient ((eps (list daq/DaqEp)) (tls (? daq/DaqTls)) (kind i64) (want Ans) (par (pid QMsg))) -> i64 (!actors !io !try !fs-ro)
+  (let* ((s (daq/dist-aql-open eps tls)) (_r (send par (QReady (self)))) (_g (recv-match ((QGo) t) ((:after 120000) nil)))
+         (r (res/from-try (xa-try (lambda () -> (tuple i64 i64 (list i64) daq/DaqSess) (qloop s kind want 0 0 0 nil))))))
+    (match r
+      ((res/Ok v) (let* ((_c (daq/dist-aql-close (at v 3))) (_ (send par (QDone (at v 0) (at v 1) (at v 2))))) 0))
+      ((res/Err e) (let* ((_c (daq/dist-aql-close s)) (_ (send par (QFail e)))) 1)))))
+
+;; Spawn clients i..CLIENTS-1.
+(def- spawn-q ((eps (list daq/DaqEp)) (tls (? daq/DaqTls)) (kind i64) (want Ans) (i i64)) -> bool (!actors !io !try !fs-ro)
+  (if (fx= i (CLIENTS)) t
+    (let ((_ (spawn (lambda ((e (list daq/DaqEp)) (tl (? daq/DaqTls)) (k i64) (w Ans) (p (pid QMsg))) -> i64 (qclient e tl k w p))
+               (list eps tls kind want (self)))))
+      (spawn-q eps tls kind want (fx+ i 1)))))
+
+;; Collect n ready clients.
+(def- qreadies ((n i64) (acc (list (pid QMsg)))) -> (list (pid QMsg)) !actors
+  (if (fx= n 0) acc (recv-match ((QReady w) (qreadies (fx- n 1) (cons w acc))) ((QFail e) (error e)) ((:after 120000) (error "client start timed out")))))
+
+;; Start every client.
+(def- start-all ((ps (list (pid QMsg)))) -> bool !actors (if (null ps) t (let ((_ (send (car ps) (QGo)))) (start-all (cdr ps)))))
+
+;; Sum n reports into (good, bad, latencies).
+(def- qdones ((n i64) (good i64) (bad i64) (lat (list i64))) -> (tuple i64 i64 (list i64)) !actors
+  (if (fx= n 0) (vec good bad lat)
+    (recv-match ((QDone g b l) (qdones (fx- n 1) (fx+ good g) (fx+ bad b) (append l lat))) ((QFail e) (error (cat "client failed: " e)))
+                ((:after 600000) (error "query run timed out")))))
+
+;; One measured run: (elapsed ns, good, bad, latencies).
+(def- run-once ((eps (list daq/DaqEp)) (tls (? daq/DaqTls)) (kind i64) (want Ans)) -> (tuple i64 i64 i64 (list i64)) (!actors !io !try !fs-ro)
+  (let* ((_s (spawn-q eps tls kind want 0)) (ps (qreadies (CLIENTS) nil)) (t0 (net/acr-monotonic-ns)) (_g (start-all ps)) (d (qdones (CLIENTS) 0 0 nil)))
+    (vec (fx- (net/acr-monotonic-ns) t0) (at d 0) (at d 1) (at d 2))))
+
+;; One workload measurement: per-run QPS (tenths), latencies, mismatches and the reference checksum.
+(struct WMeas (rates (list i64)) (lat (list i64)) (bad i64) (check i64))
+
+;; Measure workload kind over runs.
+(def- measure ((eps (list daq/DaqEp)) (tls (? daq/DaqTls)) (kind i64) (want Ans) (runs i64) (m WMeas)) -> WMeas (!actors !io !try !fs-ro)
+  (if (fx= runs 0) m
+    (let ((r (run-once eps tls kind want)))
+      (measure eps tls kind want (fx- runs 1)
+        (make-wmeas (append (wmeas-rates m) (list (rate10 (fx+ (at r 1) (at r 2)) (at r 0)))) (append (at r 3) (wmeas-lat m)) (fx+ (wmeas-bad m) (at r 2)) (wmeas-check m))))))
+
+;; Queries per second times 10.
+(def- rate10 ((n i64) (ns i64)) -> i64 (if (fx<= ns 0) 0 (fx/ (fx* n 10000000000) ns)))
+
+;; One configuration's results.
+(struct Cfg (shards i64) (tls bool) (ws (list WMeas)))
+
+;; Measure all four workloads.
+(def- workloads ((eps (list daq/DaqEp)) (tls (? daq/DaqTls)) (rows (list (vec dbt/DbVal))) (runs i64) (k i64) (acc (list WMeas))) -> (list WMeas) (!actors !io !try !fs-ro)
+  (if (fx= k 4) (reverse acc)
+    (let ((want (oracle rows k)))
+      (workloads eps tls rows runs (fx+ k 1) (cons (measure eps tls k want runs (make-wmeas nil nil 0 (checksum want))) acc)))))
+
+;; Launch n shards (with the mTLS front end), load, measure plaintext (and mTLS when asked), shut down.
+(def- config ((exe str) (base str) (n i64) (with-tls bool) (rows (list (vec dbt/DbVal))) (runs i64)) -> (list Cfg) (!io !fs !fs-ro !actors !try !exec)
+  (let* ((dir (cat base "/n" (str n))) (tls (daq/dist-aql-tls-new)) (_t (daq/dist-aql-tls-write dir tls))
+         (cl (must (da/dist-alnr-launch exe dir n 0 1 1 nil (KMAX)))) (eps (daq/dist-aql-endpoints cl))
+         (ld (load-all (da/dancluster-seeds cl))) (_l (if (fx= ld (NROW)) t (error "load incomplete")))
+         (plain (make-cfg n nil (workloads eps nil rows runs 0 nil)))
+         (sec (if with-tls (list (make-cfg n t (workloads eps tls rows runs 0 nil))) nil))
+         (down (da/dist-alnr-shutdown cl)))
+    (if (fx= down n) (cons plain sec) (error "unclean shutdown"))))
+
+;; Insert x into ascending xs.
+(def- ins ((x i64) (xs (list i64))) -> (list i64) (cond ((null xs) (list x)) ((fx<= x (car xs)) (cons x xs)) (t (cons (car xs) (ins x (cdr xs))))))
+
+;; Ascending sort.
+(def- isort ((xs (list i64)) (acc (list i64))) -> (list i64) (if (null xs) acc (isort (cdr xs) (ins (car xs) acc))))
+
+;; Percentile q (0..100) of xs.
+(def- pct ((xs (list i64)) (q i64)) -> i64
+  (let ((s (isort xs nil))) (if (null s) 0 (nth (let ((i (fx/ (fx* q (len s)) 100))) (if (fx>= i (len s)) (fx- (len s) 1) i)) s))))
+
+;; Format tenths as "x.y".
+(def- fmt1 ((x i64)) -> str (cat (str (fx/ x 10)) "." (str (fxmod x 10))))
+
+;; Ratio a / b with two decimals.
+(def- fmt2 ((a i64) (b i64)) -> str
+  (if (fx<= b 0) "0" (let ((x (fx/ (fx* a 100) b))) (cat (str (fx/ x 100)) "." (if (fx< (fxmod x 100) 10) "0" "") (str (fxmod x 100))))))
+
+;; JSON array of tenths.
+(def- jarr ((xs (list i64)) (acc str)) -> str
+  (if (null xs) (cat "[" acc "]") (jarr (cdr xs) (if (equal acc "") (fmt1 (car xs)) (cat acc ", " (fmt1 (car xs)))))))
+
+;; Workload names.
+(def- wname ((k i64)) -> str (nth k (list "filtered_scan" "group_by_sum_count_min_max" "topk_order_by_limit_10" "rrf_2_rankings")))
+
+;; JSON object of one workload with its speedup over the 1-shard median.
+(def- jw ((k i64) (m WMeas) (base i64)) -> str
+  (let ((med (pct (wmeas-rates m) 50)))
+    (cat "\"" (wname k) "\": {\"median_qps\": " (fmt1 med) ", \"runs_qps\": " (jarr (wmeas-rates m) "") ", \"p50_latency_us\": "
+      (str (fx/ (pct (wmeas-lat m) 50) 1000)) ", \"p99_latency_us\": " (str (fx/ (pct (wmeas-lat m) 99) 1000))
+      ", \"speedup_vs_1_shard\": " (fmt2 med base) ", \"parity_mismatches\": " (str (wmeas-bad m)) ", \"parity_verified\": "
+      (if (fx= (wmeas-bad m) 0) "true" "false") ", \"reference_checksum\": " (str (wmeas-check m)) "}")))
+
+;; Median QPS of workload k of the 1-shard plaintext configuration.
+(def- base-rate ((cs (list Cfg)) (k i64)) -> i64
+  (cond ((null cs) 0) ((and (fx= (cfg-shards (car cs)) 1) (not (cfg-tls (car cs)))) (pct (wmeas-rates (nth k (cfg-ws (car cs)))) 50)) (t (base-rate (cdr cs) k))))
+
+;; JSON workloads of a configuration.
+(def- jws ((ws (list WMeas)) (cs (list Cfg)) (k i64) (acc str)) -> str
+  (if (null ws) acc (jws (cdr ws) cs (fx+ k 1) (cat acc (if (equal acc "") "" ", ") (jw k (car ws) (base-rate cs k))))))
+
+;; JSON rows.
+(def- jrows ((xs (list Cfg)) (cs (list Cfg)) (acc str)) -> str
+  (if (null xs) acc
+    (let ((c (car xs)))
+      (jrows (cdr xs) cs
+        (cat acc (if (equal acc "") "" ",\n") "    {\"shards\": " (str (cfg-shards c)) ", \"transport\": \"" (if (cfg-tls c) "keepalive_mtls" "tcp")
+          "\", \"rows\": " (str (NROW)) ", " (jws (cfg-ws c) cs 0 "") "}")))))
+
+;; Results document.
+(def- json ((cs (list Cfg)) (cpus str)) -> str !fs-ro
+  (cat "{\n  \"track\": \"W13-3\",\n  \"benchmark\": \"Multi-shard distributed AlienQL over live ALNR TCP shard processes (exp.db.acr_dist_aql_alnr)\",\n"
+    "  \"method\": \"" (str (NROW)) " KV rows (id, val, ver) range-partitioned over N independent shard processes; " (str (CLIENTS))
+    " concurrent query sessions x " (str (QUERIES)) " queries per run, median of 3 runs; latency percentiles over every query; "
+    "filtered_scan = val < -4950 OR val > 4956 over all rows merged in pk order; group_by = floor(val / 1000) COUNT/SUM/MIN/MAX "
+    "partials; topk = ORDER BY val DESC LIMIT 10 with a k-way merge; rrf = 2 pushed-down rankings (depth 20) fused 1 / (60 + rank) "
+    "top 10; every query result compared with the single-node reference (exact parity)\",\n"
+    "  \"host_cpus\": " cpus ",\n  \"host_load_avg_1m_at_end\": " (load1) ",\n  \"results\": [\n" (jrows cs cs "") "\n  ]\n}\n"))
+
+;; Printed line of a configuration.
+(def- line ((c Cfg)) -> str
+  (cat (str (cfg-shards c)) " shard(s) " (if (cfg-tls c) "mtls" "tcp ") "  scan=" (fmt1 (pct (wmeas-rates (nth 0 (cfg-ws c))) 50))
+    "  group_by=" (fmt1 (pct (wmeas-rates (nth 1 (cfg-ws c))) 50)) "  topk=" (fmt1 (pct (wmeas-rates (nth 2 (cfg-ws c))) 50))
+    "  rrf=" (fmt1 (pct (wmeas-rates (nth 3 (cfg-ws c))) 50)) " q/s  parity=" (if (all-good (cfg-ws c)) "yes" "NO")))
+
+;; True when no workload had a mismatch.
+(def- all-good ((ws (list WMeas))) -> bool (or (null ws) (and (fx= (wmeas-bad (car ws)) 0) (all-good (cdr ws)))))
+
+;; Run shard counts in order, printing each configuration.
+(def- configs ((exe str) (base str) (ns (list i64)) (rows (list (vec dbt/DbVal))) (runs i64) (acc (list Cfg))) -> (list Cfg) (!io !fs !fs-ro !actors !try !exec)
+  (if (null ns) acc
+    (let* ((cs (config exe base (car ns) (fx= (car ns) 4) rows runs)) (_ (print-all cs)))
+      (configs exe base (cdr ns) rows runs (append acc cs)))))
+
+;; Print configuration lines.
+(def- print-all ((cs (list Cfg))) -> bool !io (if (null cs) t (let ((_ (print (line (car cs))))) (print-all (cdr cs)))))
+
+;; True when every configuration kept parity.
+(def- parity-ok ((cs (list Cfg))) -> bool (or (null cs) (and (all-good (cfg-ws (car cs))) (parity-ok (cdr cs)))))
+
+;; Own a scratch root, run, write results (unless quick), and always remove processes and directories.
+(def- run-bench ((quick bool)) -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "daql-w13-bench.XXXXXXXX") "")) ((out str) (at mk 1)) (base (sub out 0 (fx- (len out) 1)))
+         (rows (ref-rows (fx- (NROW) 1) nil))
+         (r (res/from-try (xa-try (lambda () -> (list Cfg) (configs (sys-readlink "/proc/self/exe") base (list 1 2 4 8) rows (if quick 1 3) nil)))))
+         (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) "")))) (_n (nap 200))
+         (left (da/dist-alnr-lingering base)) (_rm (sys-exec (list "rm" "-rf" "--" base) "")) (np (sys-exec (list "nproc") "")) ((cpus str) (at np 1)))
+    (match r
+      ((res/Err e) (error e))
+      ((res/Ok cs)
+       (let* ((_w (if quick t (write-file "bench/db/results_dist_aql_w13.json" (json cs (sub cpus 0 (fx- (len cpus) 1))))))
+              (ok (and (fx= left 0) (null (sys-lstat base)) (parity-ok cs))))
+         (if ok (let ((_ (print "[PASS] bench_dist_aql_w13: every query matched the single-node reference"))) 0) (error "parity or cleanup failed")))))))
+
+;; Shard node children (with the opt-in mTLS front end) and the benchmark share one binary.
+(def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let ((args (cli-args)))
+    (cond ((da/dist-alnr-child-p args) (daq/dist-aql-node-main (cdr args)))
+          (t (run-bench (and (not (null args)) (equal (car args) "quick")))))))
+
+;; One-minute host load average when the results were written (the benchmark host is shared).
+(def- load1 () -> str !fs-ro
+  (let* ((s (read-file "/proc/loadavg")) (i (string-find s " " 0))) (if (fx< i 0) "0" (sub s 0 i))))
