@@ -19,7 +19,7 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 
 import * as acr_tls from "./acr_tls";
 
-import * as cs from "./exp/crypto_secret";
+import * as cs from "./crypto_secret";
 
 export namespace acr_tls_vault {
   // export: acr-tls-ticket-vault-new, acr-tls-ticket-vault-from, acr-tls-server-cfg-vault, acr-tls-ticket-vault-take, acr-tls-ticket-vault-opts, acr-tls-scrub-ticket!, acr-tls-ephemeral-vault-new, acr-tls-connect-vault, acr-tls-secrets-vault, acr-tls-scrub-conn!

@@ -27,9 +27,9 @@ pub mod acr_tls {
 
     use acr_tls_crypto::*;
 
-    use exp::crypto_field25519::*;
+    use crypto_field25519::*;
 
-    use exp::crypto_scalar25519::*;
+    use crypto_scalar25519::*;
 
     use acr_tls_asn1::*;
 
@@ -510,7 +510,7 @@ pub mod acr_tls {
     /// Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
     /// (pub given), which saves one of the two secret scalar multiplications per signature. Both use the flat-limb
     /// masked radix-16 comb, so no table read depends on a key bit; S = r + k*a mod L uses the
-    /// constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
+    /// constant-time fixed-limb crypto_scalar25519 arithmetic (no BigInt, no secret branches).
     // local
     fn ed_sign_core(seed: String, pub_: Option<String>, msg: String) -> String {
         let expanded = ed_expand_secret(seed);

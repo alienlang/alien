@@ -6019,24 +6019,24 @@ def xav_a64_run_real_dumps(comp: str, td: str, rt_a: list[Any], rt_b: list[Any],
     if (not (al_truthy(xav_file_exists_p(hp_path)) and
         al_truthy(xav_file_exists_p(os_path)) and
         al_truthy(xav_file_exists_p(s_path)) and
-        al_truthy(xav_file_exists_p("lib/exp/json_scan.aln")) and
-        al_truthy(xav_file_exists_p("lib/exp/json.aln")) and
-        al_truthy(xav_file_exists_p("lib/exp/str.aln")) and
-        al_truthy(xav_file_exists_p("lib/exp/os_sys.aln")) and
-        al_truthy(xav_file_exists_p("lib/exp/os_vfs.aln")))):
+        al_truthy(xav_file_exists_p("lib/json_scan.aln")) and
+        al_truthy(xav_file_exists_p("lib/json.aln")) and
+        al_truthy(xav_file_exists_p("lib/str.aln")) and
+        al_truthy(xav_file_exists_p("lib/os_sys.aln")) and
+        al_truthy(xav_file_exists_p("lib/os_vfs.aln")))):
         return (None, 0, 0, None, "missing real AArch64 self-test source file")
     else:
         os_src = bytes_concat(
             [
-                read_file("lib/exp/json_scan.aln"),
+                read_file("lib/json_scan.aln"),
                 "\n",
-                read_file("lib/exp/json.aln"),
+                read_file("lib/json.aln"),
                 "\n",
-                read_file("lib/exp/str.aln"),
+                read_file("lib/str.aln"),
                 "\n",
-                read_file("lib/exp/os_sys.aln"),
+                read_file("lib/os_sys.aln"),
                 "\n",
-                read_file("lib/exp/os_vfs.aln"),
+                read_file("lib/os_vfs.aln"),
                 "\n",
                 read_file(os_path)
             ]

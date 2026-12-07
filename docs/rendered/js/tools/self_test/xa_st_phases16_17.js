@@ -1147,7 +1147,7 @@ function xatCheckP16a(cliBin, comp, td) {
 }
 
 /**
- * Return the Phase 17A macro fixture: a module macro builds, from quoted lists (the exp.flac_frame shape), a loop over
+ * Return the Phase 17A macro fixture: a module macro builds, from quoted lists (the flac_frame shape), a loop over
  * the module's hand-written `-> !i64-vec` helper; resolved at its expansion site, the helper updates in place.
  */
 function xatP16aMacSrc() {

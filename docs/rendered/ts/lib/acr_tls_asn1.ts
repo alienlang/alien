@@ -66,7 +66,7 @@ import * as acr_tls_crypto from "./acr_tls_crypto";
 
 import * as r from "./result";
 
-import * as pqc from "./exp/x509_pqc";
+import * as pqc from "./x509_pqc";
 
 export namespace acr_tls_asn1 {
   // export: hostname-ip-literal, x509-endpoint-match, x509-hostname-match, pem-parse-certs, pem-load-system-ca, pem-parse-ec-key, x509-self-check, x509publickey, make-x509publickey, x509publickey-kind, x509publickey-key, x509publickey-exponent, x509certificate, x509certificate-tbs, x509certificate-sig-alg, x509certificate-signature, x509certificate-common-name, x509certificate-san-dns-names, x509certificate-san-ip-names, x509certificate-san-present, x509certificate-public-key, tls-extract-cert-ed25519-pub, x509-cert-pubkey, decimal-at, x509-now-seconds, x509-time-valid, x509pathres, make-x509pathres, x509pathres-ok, x509pathres-budget, x509-max-sig-checks, x509-issuer-eligible, x509-eku-permits, x509-without, x509-leaf-usage-ok, x509-parse-list, x509-parse-roots, x509-load-ca-argument, tls-extract-leaf-cert, tls-extract-cert-chain, x509extensions
@@ -777,7 +777,7 @@ export namespace acr_tls_asn1 {
   }
 
   /**
-   * Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by exp.x509_pqc) to (cons 'mldsaNN seed);
+   * Decode an ML-DSA PKCS #8 key (seed, expandedKey or both, checked by x509_pqc) to (cons 'mldsaNN seed);
    * nil for an expanded-only key, since TLS signing needs the 32-byte seed.
    */
   // local

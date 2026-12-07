@@ -574,7 +574,7 @@ def xan_builtin_type_name_p(s):
 
 # Builtin type names a DECLARATION may not take. The Wave-T11 numeric names `num` and `number` are not
 # among them: an explicit user `(struct Num ...)`, `(data Num ...)`, `(type Num i64)` or `(trait (Num a) ...)`
-# shadows the builtin cleanly, exactly as the compiler, `alien-eval` and `lib/exp/semver.aln` expect. Type
+# shadows the builtin cleanly, exactly as the compiler, `alien-eval` and `lib/semver.aln` expect. Type
 # PARAMETER positions keep using `xan-builtin-type-name-p` and so keep rejecting both names outright.
 def xan_decl_reserved_type_name_p(s) -> bool:
     return (

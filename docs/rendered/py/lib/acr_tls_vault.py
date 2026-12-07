@@ -16,7 +16,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 
 import acr_tls
 
-import exp.crypto_secret as cs
+import crypto_secret as cs
 
 # export: acr-tls-ticket-vault-new, acr-tls-ticket-vault-from, acr-tls-server-cfg-vault, acr-tls-ticket-vault-take, acr-tls-ticket-vault-opts, acr-tls-scrub-ticket!, acr-tls-ephemeral-vault-new, acr-tls-connect-vault, acr-tls-secrets-vault, acr-tls-scrub-conn!
 

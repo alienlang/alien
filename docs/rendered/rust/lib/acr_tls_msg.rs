@@ -29,7 +29,7 @@ pub mod acr_tls_msg {
 
     use result as res;
 
-    use exp::crypto_mlkem as kem;
+    use crypto_mlkem as kem;
 
     /// Format a decimal length or HTTP status on the wire.
     pub fn number_to_string(n: i64) -> String {

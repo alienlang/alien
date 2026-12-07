@@ -54,7 +54,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // import result as r
 
-// import exp.crypto_mldsa as mldsa
+// import crypto_mldsa as mldsa
 
 /** AEAD inputs inside the RFC 8446 / SP 800-38D limits for a record key: 12-byte nonce, plaintext under 2^32-2 blocks. */
 // local

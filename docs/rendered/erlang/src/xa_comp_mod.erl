@@ -1430,7 +1430,7 @@ xa_export_uniq_p(Nm, Utbl) ->
     end.
 
 %% Drop imported-module functions (qualified `mod/name`) that take unique parameters: they are library kit
-%% internals (for example `exp.crypto_mlkem_ntt/ntt-at`) that other modules call, never host entry points, so the
+%% internals (for example `crypto_mlkem_ntt/ntt-at`) that other modules call, never host entry points, so the
 %% host-resolvable export table leaves them out instead of rejecting the whole program.
 xa_host_export_filter(Names, Utbl, Acc) ->
     case (Names =:= nil orelse Names =:= []) of
