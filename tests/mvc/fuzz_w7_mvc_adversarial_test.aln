@@ -18,6 +18,10 @@
 ;;;      :secret zero-leak across JSON/TS/Alien/extra-schemas & cs-errors->json-redacted case/punctuation
 ;;;      variants (Bug 7a), ApiServeDevLoopback bypass attempts & blank ApiServePublic (Bug 7b), 1,000 seeded
 ;;;      fuzz vectors, and malformed/nested macro ASTs fed to alien-mvc gen openapi.
+;;;   5. Wave 7.5 storage-download-range! & HEAD adversarial fuzzing (mvc.storage_core, mvc.storage):
+;;;      200+ seeded storage-range-clamp / storage-range-spec-cap / cap<=0 direct probes, live LocalFsStore
+;;;      & MemoryStore hostile Range/If-Range fuzzing, bounded pread cap enforcement, HEAD zero-read on large
+;;;      blob, and path traversal & cross-tenant rejection.
 ;;; Run with:
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/mvc/fuzz_w7_mvc_adversarial_test.aln --run main
 ;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/mvc/fuzz_w7_mvc_adversarial_test.aln --run main
@@ -55,6 +59,8 @@
 (import mvc.ratelimit :as mrl)
 (import mvc.cache_repo :as cr)
 (import mvc.openapi :as api)
+(import mvc.storage_core :as sc)
+(import mvc.storage :as storage)
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Models, Routes, PRNG & Shared Helpers
@@ -783,13 +789,203 @@
 (def- run-section-4 () -> i64 (!io !fs !fs-ro !exec !try)
   (test-cli-malformed-ast (test-openapi-secrets-and-serve 0)))
 
-;; Run all 4 Wave 7 AlienMVC adversarial fuzzing & chaos batteries and print exact check count.
+;; ---------------------------------------------------------------------------
+;; 5. Wave 7.5 Storage Byte-Range, If-Range & HEAD Adversarial Fuzzing
+;; ---------------------------------------------------------------------------
+
+;; Build a deterministic synthetic GIF payload of exact length n (>= 16).
+(def- w75-gif-blob ((n i64)) -> str
+  (cat "GIF89a" (cb/repeat-byte 65 (fx- n 12)) "TAIL99"))
+
+;; Build a multipart upload WebReq containing data under field "file".
+(def- w75-upload-req ((data str)) -> wt/WebReq
+  (let* ((b "w75fuzzboundary")
+         (body (cat "--" b "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"blob.gif\"\r\n"
+                    "Content-Type: image/gif\r\n\r\n" data "\r\n--" b "--\r\n")))
+    (wt/make-webreq (wt/ProtoH1) "POST" "/upload" "" "127.0.0.1"
+      (list (cons "content-type" (cat "multipart/form-data; boundary=" b))) #() (wt/ReqBytes body) "" "" 0 "")))
+
+;; Build a synthetic download WebReq with method m and header pairs hs.
+(def- w75-dl-req ((m str) (hs (list (pair str str)))) -> wt/WebReq
+  (wt/make-webreq (wt/ProtoH1) m "/download" "" "127.0.0.1" hs #() (wt/ReqEmpty) "" "" 0 ""))
+
+;; Extract first response header value case-insensitively, or "".
+(def- w75-resp-hdr ((r wt/WebResp) (k str)) -> str
+  (let ((vs (hc/header-values (wt/webresp-headers r) k))) (if (null vs) "" (car vs))))
+
+;; Fuzz storage-range-clamp and storage-range-spec-cap over n seeded tuples plus cap<=0 edge cases.
+(def- fuzz-storage-clamp-loop ((i i64) (n i64) (x i64) (cnt i64)) -> i64
+  (if (fx>= i n)
+    cnt
+    (let* ((x1 (rng-next x))
+           (total (fx+ 1 (rng-pick x1 100000)))
+           (st (rng-pick (rng-next x1) total))
+           (en (fx+ st (rng-pick (rng-next (rng-next x1)) (fx- total st))))
+           (cap (cond ((fx= (fxmod i 7) 0) 0)
+                      ((fx= (fxmod i 7) 1) (fx- 0 (fx+ 1 (rng-pick x1 1000))))
+                      (t (fx+ 1 (rng-pick (rng-next x1) 4096)))))
+           (e1 (sc/storage-range-clamp st en cap))
+           (c-ok (if (fx<= cap 0)
+                   (and (fx< e1 st) (null (sc/storage-range-spec-cap (hc/RangeFromTo st en) cap))
+                        (null (sc/storage-range-spec-cap (hc/RangeFrom st) cap))
+                        (null (sc/storage-range-spec-cap (hc/RangeSuffix 10) cap)))
+                   (and (fx<= st e1) (fx<= e1 en) (fx< e1 total)
+                        (fx> (fx+ (fx- e1 st) 1) 0) (fx<= (fx+ (fx- e1 st) 1) cap)
+                        (match (sc/storage-range-spec-cap (hc/RangeFromTo st en) cap)
+                          ((hc/RangeFromTo a b) (and (fx= a st) (fx= b e1)))
+                          (_ nil))))))
+      (fuzz-storage-clamp-loop (fx+ i 1) n x1 (acc-chk cnt "w75-storage-clamp-fuzz" c-ok)))))
+
+;; Verify pure storage_core range clamping, plan rules, and object-key traversal rejection.
+(def- test-w75-storage-pure ((cnt i64)) -> i64
+  (let* ((tag "\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"")
+         (sha64 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+         (gen16 "0000000000000001")
+         (c1 (acc-chk cnt "w75-storage-plan: duplicate Range lines -> PlanFull"
+               (match (sc/storage-download-plan
+                        (w75-dl-req "GET" (list (cons "Range" "bytes=0-1") (cons "range" "bytes=2-3"))) tag)
+                 ((sc/PlanFull) t) (_ nil))))
+         (c2 (acc-chk c1 "w75-storage-plan: weak/mismatched/repeated If-Range -> PlanFull"
+               (and (match (sc/storage-download-plan
+                             (w75-dl-req "GET" (list (cons "range" "bytes=0-1") (cons "if-range" (cat "W/" tag)))) tag)
+                      ((sc/PlanFull) t) (_ nil))
+                    (match (sc/storage-download-plan
+                             (w75-dl-req "GET" (list (cons "range" "bytes=0-1") (cons "if-range" "\"deadbeef\""))) tag)
+                      ((sc/PlanFull) t) (_ nil))
+                    (match (sc/storage-download-plan
+                             (w75-dl-req "GET" (list (cons "range" "bytes=0-1") (cons "if-range" tag) (cons "if-range" tag))) tag)
+                      ((sc/PlanFull) t) (_ nil)))))
+         (c3 (acc-chk c2 "w75-storage-key: traversal, uppercase, short hash/gen all rejected"
+               (and (res/err-p (sc/storage-object-key "../etc" sha64 gen16))
+                    (res/err-p (sc/storage-object-key "t-1/../../x" sha64 gen16))
+                    (res/err-p (sc/storage-object-key "" sha64 gen16))
+                    (res/err-p (sc/storage-object-key "T-1" sha64 gen16))
+                    (res/err-p (sc/storage-object-key "t-1" "short" gen16))
+                    (res/err-p (sc/storage-object-key "t-1" sha64 "short"))
+                    (res/err-p (sc/storage-object-key "t-1" sha64 "../0000000000001"))))))
+    (fuzz-storage-clamp-loop 0 220 75123456789 c3)))
+
+;; Run n hostile Range/If-Range requests against backend b (with expected cap) and assert response invariants.
+(def- fuzz-download-backend-loop ((repo mdl/MvcRepo) (b storage/StorageBackend) (tenant i64)
+                                  (key sc/ObjectKey) (data str) (cap i64) (i i64) (n i64) (x i64) (cnt i64))
+    -> i64 (!io !fs !fs-ro !try !actors)
+  (if (fx>= i n)
+    cnt
+    (let* ((x1 (rng-next x))
+           (tot (len data))
+           (etag (sc/storage-blob-etag key))
+           (rh-pool (vec "bytes=0-0" "bytes=0-63" "bytes=0-999999" "bytes=100-5000" "bytes=-16" "bytes=-999999"
+                         "bytes=-0" "bytes=999999-" "bytes=5-4" "bytes=0-1, 2-3" "ByTeS=10-25" "BYTES=0-127"
+                         "bytes=9223372036854775807-" "bytes=-9223372036854775807" "bytes=0--1" "bytes=abc"
+                         "items=0-5" "" (cat "bytes=0-5" (bytes-byte 0))))
+           (rh (at rh-pool (rng-pick x1 (len rh-pool))))
+           (mode (fxmod i 6))
+           (hs (cond ((fx= mode 0) (list (cons "range" rh)))
+                     ((fx= mode 1) (list (cons "range" rh) (cons "if-range" etag)))
+                     ((fx= mode 2) (list (cons "range" rh) (cons "if-range" (cat "W/" etag))))
+                     ((fx= mode 3) (list (cons "range" rh) (cons "if-range" "\"mismatch\"")))
+                     ((fx= mode 4) (list (cons "range" rh) (cons "range" "bytes=0-1")))
+                     (t (list (cons "range" rh) (cons "if-range" "Wed, 21 Oct 2015 07:28:00 GMT")))))
+           (r (storage/storage-download-range! repo b tenant key (w75-dl-req "GET" hs)))
+           (ok (match r
+                 ((res/Err e) (and (fx> tot cap) (fx= (sc/storageerr-status e) 500)))
+                 ((res/Ok resp)
+                  (let ((st (wt/webresp-status resp))
+                        (body (match (wt/webresp-body resp) ((wt/RespBytes s) s) (_ ""))))
+                    (cond
+                      ((fx= st 200)
+                       (and (equal body data) (equal (w75-resp-hdr resp "accept-ranges") "bytes")
+                            (equal (w75-resp-hdr resp "etag") etag)
+                            (equal (w75-resp-hdr resp "x-content-type-options") "nosniff")))
+                      ((fx= st 206)
+                       (let ((cr (hc/content-range-parse (w75-resp-hdr resp "content-range"))))
+                         (and (not (null cr)) (fx= (at cr 2) tot)
+                              (fx<= (len body) cap)
+                              (fx= (len body) (fx+ (fx- (at cr 1) (at cr 0)) 1))
+                              (equal body (sub data (at cr 0) (fx+ (at cr 1) 1)))
+                              (equal (w75-resp-hdr resp "accept-ranges") "bytes")
+                              (equal (w75-resp-hdr resp "etag") etag)
+                              (or (fx= mode 0) (fx= mode 1)))))
+                      ((fx= st 416)
+                       (and (equal body "")
+                            (equal (w75-resp-hdr resp "content-range") (cat "bytes */" (str tot)))
+                            (or (fx= mode 0) (fx= mode 1))))
+                      (t nil)))))))
+      (fuzz-download-backend-loop repo b tenant key data cap (fx+ i 1) n x1
+        (acc-chk cnt "w75-storage-dl-fuzz" ok)))))
+
+;; Exercise live LocalFsStore (large blob + small-cap pread + HEAD zero-read) and MemoryStore range/HEAD fuzzing.
+(def- test-w75-storage-live ((cnt i64)) -> i64 (!io !fs !fs-ro !try !actors !exec)
+  (let* ((dir (mk-scratch "w75_stor"))
+         (blobs (cat dir "/blobs"))
+         (_mk (sys-mkdir blobs))
+         (_ch (sys-exec (list "chmod" "700" dir blobs) ""))
+         (repo (open-repo (cat dir "/db") (mig/DurableTier2Sync) t nil nil))
+         (big-n 65536)
+         (big-data (w75-gif-blob big-n))
+         (pol (sc/make-storageuploadpolicy 131072 (list "image/gif") nil))
+         (fs-up (match (storage/storage-local-init blobs 131072) ((res/Ok b) b) ((res/Err e) (error (sc/storageerr-message e)))))
+         (fs-key (match (storage/storage-upload-webreq! repo fs-up 1 pol (w75-upload-req big-data) "file")
+                   ((res/Ok sb) (storage/storedblob-key sb)) ((res/Err e) (error (sc/storageerr-message e)))))
+         ;; Reopen a small-cap LocalFsStore (cap=128 < big-n=65536) on the same root to prove bounded pread & HEAD zero-read!
+         (fs-cap (match (storage/storage-local-init blobs 128) ((res/Ok b) b) ((res/Err e) (error (sc/storageerr-message e)))))
+         (mem-b (storage/storage-memory-init 131072))
+         (mem-cap (match (storage/storage-with-range-cap mem-b 128) ((res/Ok b) b) ((res/Err e) (error (sc/storageerr-message e)))))
+         (mem-data (w75-gif-blob 4096))
+         (mem-key (match (storage/storage-upload-webreq! repo mem-b 1 pol (w75-upload-req mem-data) "file")
+                    ((res/Ok sb) (storage/storedblob-key sb)) ((res/Err e) (error (sc/storageerr-message e)))))
+         ;; Verify suffix tail parity (bytes=-200 under cap=128 returns the true last 128 bytes on both LocalFs and Memory).
+         (suf-fs (storage/storage-download-range! repo fs-cap 1 fs-key (w75-dl-req "GET" (list (cons "range" "bytes=-200")))))
+         (suf-mem (storage/storage-download-range! repo mem-cap 1 mem-key (w75-dl-req "GET" (list (cons "range" "bytes=-200")))))
+         (head-big (storage/storage-download-range! repo fs-cap 1 fs-key (w75-dl-req "HEAD" nil)))
+         (xten-fs (storage/storage-download-range! repo fs-up 2 fs-key (w75-dl-req "GET" (list (cons "range" "bytes=0-15")))))
+         (xten-mem (storage/storage-download-range! repo mem-b 2 mem-key (w75-dl-req "GET" (list (cons "range" "bytes=0-15")))))
+         (bad-meth (storage/storage-download-range! repo fs-up 1 fs-key (w75-dl-req "POST" nil)))
+         (c1 (acc-chk cnt "w75-storage: HEAD zero-read succeeds on 64 KiB file even with 128 B read cap"
+               (match head-big
+                 ((res/Ok r) (and (fx= (wt/webresp-status r) 200) (fx= (wt/resp-head-len (wt/webresp-body r)) big-n)
+                                  (equal (w75-resp-hdr r "accept-ranges") "bytes")))
+                 ((res/Err _) nil))))
+         (c2 (acc-chk c1 "w75-storage: cross-tenant LocalFs & Memory range denied 404"
+               (and (match xten-fs ((res/Err e) (fx= (sc/storageerr-status e) 404)) (_ nil))
+                    (match xten-mem ((res/Err e) (fx= (sc/storageerr-status e) 404)) (_ nil)))))
+         (c3 (acc-chk c2 "w75-storage: POST to storage-download-range! rejected 405"
+               (match bad-meth ((res/Err e) (fx= (sc/storageerr-status e) 405)) (_ nil))))
+         (c3b (acc-chk c3 "w75-storage: capped suffix range returns true RFC 9110 tail on LocalFs & Memory"
+                (and (match suf-fs
+                       ((res/Ok r) (and (fx= (wt/webresp-status r) 206)
+                                        (equal (w75-resp-hdr r "content-range")
+                                          (cat "bytes " (str (fx- big-n 128)) "-" (str (fx- big-n 1)) "/" (str big-n)))
+                                        (match (wt/webresp-body r) ((wt/RespBytes s) (equal s (sub big-data (fx- big-n 128) big-n))) (_ nil))))
+                       (_ nil))
+                     (match suf-mem
+                       ((res/Ok r) (and (fx= (wt/webresp-status r) 206)
+                                        (equal (w75-resp-hdr r "content-range") "bytes 3968-4095/4096")
+                                        (match (wt/webresp-body r) ((wt/RespBytes s) (equal s (sub mem-data 3968 4096))) (_ nil))))
+                       (_ nil)))))
+         (c4 (fuzz-download-backend-loop repo fs-cap 1 fs-key big-data 128 0 60 7555111 c3b))
+         (c5 (fuzz-download-backend-loop repo fs-up 1 fs-key big-data 131072 0 60 7555222 c4))
+         (c6 (fuzz-download-backend-loop repo mem-b 1 mem-key mem-data 131072 0 60 7555333 c5))
+         (c7 (fuzz-download-backend-loop repo mem-cap 1 mem-key mem-data 128 0 60 7555444 c6))
+         (_s1 (storage/storage-stop fs-cap))
+         (_s2 (storage/storage-stop fs-up))
+         (_s3 (storage/storage-stop mem-b))
+         (_sr (mdl/mvc-repo-stop repo))
+         (_rm (cleanup-scratch dir)))
+    c7))
+
+;; Run Section 5: Wave 7.5 storage-download-range! & HEAD adversarial fuzzing.
+(def- run-section-5 () -> i64 (!io !fs !fs-ro !try !actors !exec)
+  (test-w75-storage-live (test-w75-storage-pure 0)))
+
+;; Run all 5 Wave 7 + Wave 7.5 AlienMVC adversarial fuzzing & chaos batteries and print exact check count.
 (def main () -> i64 (!io !actors !fs !fs-ro !exec !try)
   (let* ((c1 (run-section-1))
          (c2 (run-section-2))
          (c3 (test-cache-repo-chaos 0))
          (c4 (run-section-4))
-         (total (fx+ (fx+ c1 c2) (fx+ c3 c4))))
+         (c5 (run-section-5))
+         (total (fx+ (fx+ (fx+ c1 c2) (fx+ c3 c4)) c5)))
     (print (cat "PASS fuzz_w7_mvc_adversarial_test: " (str total) " checks (s1=" (str c1)
-                " s2=" (str c2) " s3=" (str c3) " s4=" (str c4) ")"))
+                " s2=" (str c2) " s3=" (str c3) " s4=" (str c4) " s5=" (str c5) ")"))
     42))
