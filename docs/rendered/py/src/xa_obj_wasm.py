@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 146 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 2 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -292,6 +292,18 @@ def xa_obj_wasm_memory_grow(acc):
 # Emit a 0xFC-prefixed opcode (saturating truncation and bulk memory) with sub-opcode `sub`.
 def xa_obj_wasm_fc(sub, acc):
     return xa_obj_wasm_uleb(sub, cons(252, acc))
+
+# Emit a 0xFD-prefixed SIMD128 opcode with sub-opcode `sub` (ULEB-encoded, so sub-opcodes >= 128 take two bytes).
+def xa_obj_wasm_simd(sub, acc):
+    return xa_obj_wasm_uleb(sub, cons(253, acc))
+
+# Emit a SIMD128 lane instruction (`extract_lane` / `replace_lane`) with its one-byte lane index.
+def xa_obj_wasm_simd_lane(sub, lane, acc):
+    return cons((lane & 255), xa_obj_wasm_simd(sub, acc))
+
+# Emit `v128.const` (or `i8x16.shuffle` when sub is 13) followed by the 16 raw immediate bytes of list bs.
+def xa_obj_wasm_simd_bytes(sub, bs, acc):
+    return xa_obj_wasm_bs(bs, xa_obj_wasm_simd(sub, acc))
 
 # Emit `memory.copy 0 0`.
 def xa_obj_wasm_memory_copy(acc):
@@ -619,7 +631,25 @@ def xa_obj_wasm_pp_copy_lebs(xs, k, acc):
         r = xa_obj_wasm_pp_copy_leb(xs, acc)
         return xa_obj_wasm_pp_copy_lebs(head(r), al_wrap((k - 1)), tail(r))
 
-# Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (v128 load/store) instruction.
+# Copy the immediates after the sub-opcode of a 0xFD SIMD128 instruction: a memarg (2 LEBs) for the loads and
+# stores 0..11 and 92..93, a memarg plus a lane byte for the lane loads/stores 84..91, 16 raw bytes for `v128.const`
+# (12) and `i8x16.shuffle` (13), a lane byte for `extract_lane`/`replace_lane` (21..34), and none for the rest.
+def xa_obj_wasm_pp_copy_simd(sub, xs, acc):
+    if ((sub <= 11) or al_num_eq(sub, 92) or al_num_eq(sub, 93)):
+        return xa_obj_wasm_pp_copy_lebs(xs, 2, acc)
+    elif (al_num_eq(sub, 12) or al_num_eq(sub, 13)):
+        return xa_obj_wasm_pp_copy_n(xs, 16, acc)
+    elif ((sub >= 21) and (sub <= 34)):
+        return xa_obj_wasm_pp_copy_n(xs, 1, acc)
+    elif ((sub >= 84) and (sub <= 91)):
+        r = xa_obj_wasm_pp_copy_lebs(xs, 2, acc)
+        return xa_obj_wasm_pp_copy_n(head(r), 1, tail(r))
+    elif (sub <= 255):
+        return cons(xs, acc)
+    else:
+        raise RuntimeError(("xa-obj-wasm: undecodable SIMD128 opcode " + str(sub)))
+
+# Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (SIMD128) instruction.
 def xa_obj_wasm_pp_copy_prefixed(op, xs, acc):
     sv = xa_obj_wasm_pp_uleb(xs, 0, 1)
     sub = head(sv)
@@ -635,8 +665,8 @@ def xa_obj_wasm_pp_copy_prefixed(op, xs, acc):
         return xa_obj_wasm_pp_copy_n(head(r), 2, tail(r))
     elif (al_num_eq(op, 252) and al_num_eq(sub, 11)):
         return xa_obj_wasm_pp_copy_n(head(r), 1, tail(r))
-    elif (al_num_eq(op, 253) and (sub <= 11)):
-        return xa_obj_wasm_pp_copy_lebs(head(r), 2, tail(r))
+    elif al_num_eq(op, 253):
+        return xa_obj_wasm_pp_copy_simd(sub, head(r), tail(r))
     else:
         raise RuntimeError(("xa-obj-wasm: undecodable prefixed opcode " + str(op) + " " + str(sub)))
 
@@ -1317,6 +1347,31 @@ def xa_obj_wasm_pp_selftest():
             [32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26]
         ],
         [
+            "simd-const",
+            xa_obj_wasm_pp_run([253, 12, 33, 0, 32, 0, 34, 1, 33, 1, 32, 1, 33, 2, 32, 2, 34, 3, 26], None),
+            [253, 12, 33, 0, 32, 0, 34, 1, 33, 1, 32, 1, 33, 2, 32, 2, 34, 3, 26]
+        ],
+        [
+            "simd-lane",
+            xa_obj_wasm_pp_run([32, 0, 253, 27, 32, 33, 1, 32, 1, 26], None),
+            [32, 0, 253, 27, 32, 26]
+        ],
+        [
+            "simd-wide-sub",
+            xa_obj_wasm_pp_run([32, 0, 32, 1, 253, 174, 1, 33, 2, 32, 2, 26], None),
+            [32, 0, 32, 1, 253, 174, 1, 26]
+        ],
+        [
+            "simd-memarg",
+            xa_obj_wasm_pp_run([32, 0, 253, 0, 4, 33, 33, 1, 32, 1, 26], None),
+            [32, 0, 253, 0, 4, 33, 26]
+        ],
+        [
+            "simd-load-lane",
+            xa_obj_wasm_pp_run([32, 0, 32, 1, 253, 84, 0, 0, 32, 33, 2, 32, 2, 26], None),
+            [32, 0, 32, 1, 253, 84, 0, 0, 32, 26]
+        ],
+        [
             "shake-ref-func",
             nth(
                 2,
@@ -1367,7 +1422,7 @@ def xa_obj_wasm_pp_copy_selftest():
 def xa_obj_wasm_pp_selftest_cli():
     bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest())
     if (bad is None):
-        print("[PASS] wasm body post-pass self-test (29 cases)")
+        print("[PASS] wasm body post-pass self-test (34 cases)")
         return 0
     else:
         raise RuntimeError(("wasm body post-pass self-test failed: " + format_sexp(bad)))

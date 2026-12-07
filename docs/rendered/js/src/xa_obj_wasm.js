@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 146 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 150 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -367,6 +367,21 @@ function xaObjWasmMemoryGrow(acc) {
 /** Emit a 0xFC-prefixed opcode (saturating truncation and bulk memory) with sub-opcode `sub`. */
 function xaObjWasmFc(sub, acc) {
   return xaObjWasmUleb(sub, cons(252n, acc));
+}
+
+/** Emit a 0xFD-prefixed SIMD128 opcode with sub-opcode `sub` (ULEB-encoded, so sub-opcodes >= 128 take two bytes). */
+function xaObjWasmSimd(sub, acc) {
+  return xaObjWasmUleb(sub, cons(253n, acc));
+}
+
+/** Emit a SIMD128 lane instruction (`extract_lane` / `replace_lane`) with its one-byte lane index. */
+function xaObjWasmSimdLane(sub, lane, acc) {
+  return cons((lane & 255n), xaObjWasmSimd(sub, acc));
+}
+
+/** Emit `v128.const` (or `i8x16.shuffle` when sub is 13) followed by the 16 raw immediate bytes of list bs. */
+function xaObjWasmSimdBytes(sub, bs, acc) {
+  return xaObjWasmBs(bs, xaObjWasmSimd(sub, acc));
 }
 
 /** Emit `memory.copy 0 0`. */
@@ -750,7 +765,29 @@ function xaObjWasmPpCopyLebs(xs, k, acc) {
   }
 }
 
-/** Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (v128 load/store) instruction. */
+/**
+ * Copy the immediates after the sub-opcode of a 0xFD SIMD128 instruction: a memarg (2 LEBs) for the loads and
+ * stores 0..11 and 92..93, a memarg plus a lane byte for the lane loads/stores 84..91, 16 raw bytes for `v128.const`
+ * (12) and `i8x16.shuffle` (13), a lane byte for `extract_lane`/`replace_lane` (21..34), and none for the rest.
+ */
+function xaObjWasmPpCopySimd(sub, xs, acc) {
+  if (((sub <= 11n) || (sub === 92n) || (sub === 93n))) {
+    return xaObjWasmPpCopyLebs(xs, 2n, acc);
+  } else if (((sub === 12n) || (sub === 13n))) {
+    return xaObjWasmPpCopyN(xs, 16n, acc);
+  } else if (((sub >= 21n) && (sub <= 34n))) {
+    return xaObjWasmPpCopyN(xs, 1n, acc);
+  } else if (((sub >= 84n) && (sub <= 91n))) {
+    const r = xaObjWasmPpCopyLebs(xs, 2n, acc);
+    return xaObjWasmPpCopyN(head(r), 1n, tail(r));
+  } else if ((sub <= 255n)) {
+    return cons(xs, acc);
+  } else {
+    throw new Error(("xa-obj-wasm: undecodable SIMD128 opcode " + al_str(sub)));
+  }
+}
+
+/** Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (SIMD128) instruction. */
 function xaObjWasmPpCopyPrefixed(op, xs, acc) {
   const sv = xaObjWasmPpUleb(xs, 0n, 1n);
   const sub = head(sv);
@@ -766,8 +803,8 @@ function xaObjWasmPpCopyPrefixed(op, xs, acc) {
     return xaObjWasmPpCopyN(head(r), 2n, tail(r));
   } else if (((op === 252n) && (sub === 11n))) {
     return xaObjWasmPpCopyN(head(r), 1n, tail(r));
-  } else if (((op === 253n) && (sub <= 11n))) {
-    return xaObjWasmPpCopyLebs(head(r), 2n, tail(r));
+  } else if ((op === 253n)) {
+    return xaObjWasmPpCopySimd(sub, head(r), tail(r));
   } else {
     throw new Error(("xa-obj-wasm: undecodable prefixed opcode " + al_str(op) + " " + al_str(sub)));
   }
@@ -1581,6 +1618,31 @@ function xaObjWasmPpSelftest() {
       [32n, 0n, 33n, 1n, 66n, 5n, 34n, 2n, 32n, 1n, 124n, 26n]
     ],
     [
+      "simd-const",
+      xaObjWasmPpRun([253n, 12n, 33n, 0n, 32n, 0n, 34n, 1n, 33n, 1n, 32n, 1n, 33n, 2n, 32n, 2n, 34n, 3n, 26n], null),
+      [253n, 12n, 33n, 0n, 32n, 0n, 34n, 1n, 33n, 1n, 32n, 1n, 33n, 2n, 32n, 2n, 34n, 3n, 26n]
+    ],
+    [
+      "simd-lane",
+      xaObjWasmPpRun([32n, 0n, 253n, 27n, 32n, 33n, 1n, 32n, 1n, 26n], null),
+      [32n, 0n, 253n, 27n, 32n, 26n]
+    ],
+    [
+      "simd-wide-sub",
+      xaObjWasmPpRun([32n, 0n, 32n, 1n, 253n, 174n, 1n, 33n, 2n, 32n, 2n, 26n], null),
+      [32n, 0n, 32n, 1n, 253n, 174n, 1n, 26n]
+    ],
+    [
+      "simd-memarg",
+      xaObjWasmPpRun([32n, 0n, 253n, 0n, 4n, 33n, 33n, 1n, 32n, 1n, 26n], null),
+      [32n, 0n, 253n, 0n, 4n, 33n, 26n]
+    ],
+    [
+      "simd-load-lane",
+      xaObjWasmPpRun([32n, 0n, 32n, 1n, 253n, 84n, 0n, 0n, 32n, 33n, 2n, 32n, 2n, 26n], null),
+      [32n, 0n, 32n, 1n, 253n, 84n, 0n, 0n, 32n, 26n]
+    ],
+    [
       "shake-ref-func",
       nth(
         2n,
@@ -1638,7 +1700,7 @@ function xaObjWasmPpCopySelftest() {
 function xaObjWasmPpSelftestCli() {
   const bad = xaAppendFast(xaObjWasmPpSelftest(), xaObjWasmPpCopySelftest());
   if ((bad === null)) {
-    print("[PASS] wasm body post-pass self-test (29 cases)");
+    print("[PASS] wasm body post-pass self-test (34 cases)");
     return 0n;
   } else {
     throw new Error(("wasm body post-pass self-test failed: " + formatSexp(bad)));

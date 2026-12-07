@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 183 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 206 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2484,20 +2484,33 @@ def xa_be_wasm_lower_inst(ins, bi, ii, fx, mc, acc):
             )(xa_be_wasm_across(bi, ii, fx))
         ),
         "h.arena.exit"(xa_be_wasm_emit_arena_exit(ins, bi, ii, fx, mc, acc)),
+        ("v.add"("v.sub", "v.mul", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xa_be_wasm_emit_vbin(ins, op, fx, mc, acc)),
+        "v.fma"(xa_be_wasm_emit_vfma(ins, fx, mc, acc)),
+        "v.broadcast"(xa_be_wasm_emit_vbcast(ins, fx, mc, acc)),
+        "v.extract"(xa_be_wasm_emit_vextract(ins, fx, mc, acc)),
+        "v.movemask"(xa_be_wasm_emit_vmovemask(ins, fx, mc, acc)),
+        "v.widen"(xa_be_wasm_emit_vwiden(ins, fx, mc, acc)),
+        "v.reduce"(xa_be_wasm_emit_vreduce(ins, fx, mc, acc)),
         "v.load"(
             (
-                lambda r:
-                    cons(xa_be_wasm_set(d0, 123, fx, xa_be_wasm_load_ty("vec", head(r))), tail(r))
-            )(xa_be_wasm_addr(nth(1, args), nth(2, args), 16, fx, mc, acc))
+                lambda _vi:
+                    (
+                        lambda r:
+                            cons(xa_be_wasm_set(d0, 123, fx, xa_be_wasm_load_ty("vec", head(r))), tail(r))
+                    )(xa_be_wasm_addr(nth(1, args), nth(2, args), 16, fx, mc, acc))
+            )(xa_be_wasm_vinfo(xa_air_v_dst_type(head(dsts))))
         ),
         "v.store"(
             (
-                lambda r0:
+                lambda _vi:
                     (
-                        lambda r1:
-                            cons(xa_be_wasm_store_ty("vec", head(r1)), tail(r1))
-                    )(xa_be_wasm_op(nth(3, args), 123, None, fx, tail(r0), head(r0)))
-            )(xa_be_wasm_addr(nth(1, args), nth(2, args), 16, fx, mc, acc))
+                        lambda r0:
+                            (
+                                lambda r1:
+                                    cons(xa_be_wasm_store_ty("vec", head(r1)), tail(r1))
+                            )(xa_be_wasm_op(nth(3, args), 123, None, fx, tail(r0), head(r0)))
+                    )(xa_be_wasm_addr(nth(1, args), nth(2, args), 16, fx, mc, acc))
+            )(xa_be_wasm_vinfo(xa_be_wasm_vop_ty(nth(3, args), fx)))
         ),
         else_(raise_err(("unsupported on wasm32: AIR-L op " + op)))
     )
@@ -3054,44 +3067,62 @@ def xa_be_wasm_switch_arms(scrut, valp, arms, dflt, bi, d, fx, mc, acc):
 # Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 def xa_be_wasm_op_supported_p(op):
     return (
-        al_equal(op, "h.const") or
-        (
-            al_equal(op, "h.refine") or
-            (
-                al_equal(op, "h.clo.new") or
-                (
-                    al_equal(op, "h.arena.enter") or
-                    (
-                        al_equal(op, "h.arena.exit") or
-                        (
-                            al_equal(op, "h.mv.call") or
-                            (
-                                al_equal(op, "call") or
-                                (
-                                    al_equal(op, "call.u") or
-                                    (
-                                        al_equal(op, "call.rt") or
-                                        (
-                                            al_equal(op, "call.clo") or
-                                            (
-                                                al_equal(op, "call.ext") or
-                                                (
-                                                    al_equal(op, "call.ext.raw") or
-                                                    (
-                                                        al_equal(op, "v.load") or
-                                                        (
-                                                            al_equal(op, "v.store") or
-                                                            (
-                                                                al_equal(op, "v.zeroupper") or
-                                                                (
-                                                                    al_bool((al_len(op) >= 2)) and
-                                                                    (
-                                                                        al_equal(al_sub(op, 0, 2), "l.") and
+        True
+        if al_equal(op, "h.const")
+        else (
+            True
+            if al_equal(op, "h.refine")
+            else (
+                True
+                if al_equal(op, "h.clo.new")
+                else (
+                    True
+                    if al_equal(op, "h.arena.enter")
+                    else (
+                        True
+                        if al_equal(op, "h.arena.exit")
+                        else (
+                            True
+                            if al_equal(op, "h.mv.call")
+                            else (
+                                True
+                                if al_equal(op, "call")
+                                else (
+                                    True
+                                    if al_equal(op, "call.u")
+                                    else (
+                                        True
+                                        if al_equal(op, "call.rt")
+                                        else (
+                                            True
+                                            if al_equal(op, "call.clo")
+                                            else (
+                                                True
+                                                if al_equal(op, "call.ext")
+                                                else (
+                                                    True
+                                                    if al_equal(op, "call.ext.raw")
+                                                    else (
+                                                        True
+                                                        if al_equal(op, "v.load")
+                                                        else (
+                                                            True
+                                                            if al_equal(op, "v.store")
+                                                            else (
+                                                                True
+                                                                if al_equal(op, "v.zeroupper")
+                                                                else al_or(
+                                                                    xa_be_wasm_simd_op_p(op),
+                                                                    lambda: (
+                                                                        al_bool((al_len(op) >= 2)) and
                                                                         (
-                                                                            al_bool((not (xa_air_op_info(op) is None))) and
+                                                                            al_equal(al_sub(op, 0, 2), "l.") and
                                                                             (
-                                                                                al_bool((not al_equal(op, "l.alloca.dyn"))) and
-                                                                                (al_bool((not al_equal(op, "l.load.vol"))) and al_bool((not al_equal(op, "l.store.vol"))))
+                                                                                al_bool((not (xa_air_op_info(op) is None))) and
+                                                                                (
+                                                                                    al_bool((not al_equal(op, "l.alloca.dyn"))) and
+                                                                                    (al_bool((not al_equal(op, "l.load.vol"))) and al_bool((not al_equal(op, "l.store.vol"))))
+                                                                                )
                                                                             )
                                                                         )
                                                                     )
@@ -3149,7 +3180,7 @@ def xa_be_wasm_unsup_insts(insts, i, n, mc):
         ins = xa_air_v_inst_at(insts, i)
         op = str(xa_air_inst_op(ins))
         args = xa_air_inst_args(ins)
-        m = (("AIR-L op " + op) if (not al_truthy(xa_be_wasm_op_supported_p(op))) else ("native hardware I/O fence" if (al_equal(op, "l.fence") and al_truthy(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins)))) else (("native-only call.ext.raw " + str(xa_air_v_op_arg1(head(args)))) if al_equal(op, "call.ext.raw") else ((
+        m = (("AIR-L op " + op) if (not al_truthy(xa_be_wasm_op_supported_p(op))) else ((op + " of a vector that is not 128 bits wide") if ((al_equal(op, "v.load") or al_equal(op, "v.store")) and al_truthy(xa_be_wasm_v_wide_p(args))) else ("native hardware I/O fence" if (al_equal(op, "l.fence") and al_truthy(xa_air_v_io_fence_ord(args, xa_air_inst_attrs(ins)))) else (("native-only call.ext.raw " + str(xa_air_v_op_arg1(head(args)))) if al_equal(op, "call.ext.raw") else ((
             lambda s:
                 (
                     lambda imp:
@@ -3176,7 +3207,7 @@ def xa_be_wasm_unsup_insts(insts, i, n, mc):
             ("closure of " + xa_air_v_callee_name(args))
             if (xa_be_a64_clo_lbl(xa_air_v_callee_name(args), mc.get("flm-any")) is None)
             else None
-        ) if (al_equal(op, "h.clo.new") and (tail(args) is None)) else None)))))))
+        ) if (al_equal(op, "h.clo.new") and (tail(args) is None)) else None))))))))
         if (not (m is None)):
             return m
         else:
@@ -3703,4 +3734,429 @@ def xa_be_wasm_compile_fns(fns, dm, flm, rt_p, mc, acc):
     else:
         r = xa_be_wasm_compile_fn(head(fns), dm, flm, rt_p, mc)
         return xa_be_wasm_compile_fns(tail(fns), dm, flm, rt_p, tail(r), cons(head(r), acc))
+
+# (ety lanes lane-bytes bytes) of a 16-byte AIR vector type, failing closed on any other type or width: wasm32
+# SIMD128 has only 128-bit vectors (256-bit AIR vectors are x86-64 AVX only).
+def xa_be_wasm_vinfo(vty):
+    if (pairp(vty) and al_eq(head(vty), sym("vec")) and al_num_eq(nth(3, xa_be_a64_vec_info(vty)), 16)):
+        return xa_be_a64_vec_info(vty)
+    else:
+        raise RuntimeError(("unsupported on wasm32: " + (format_sexp(vty) + " is not a 128-bit vector type")))
+
+# Declared AIR type of operand op (a vector variable's (vec T N) type).
+def xa_be_wasm_vop_ty(op, fx):
+    return xa_air_v_op_type(op, fx.get("valtbl"))
+
+# Whether a lane element type is f32 or f64.
+def xa_be_wasm_vfl_p(ety):
+    return (al_equal(ety, "f32") or al_equal(ety, "f64"))
+
+# SIMD128 sub-opcode of a lane-wise binary AIR op on element type ety, or nil where the op needs an expansion
+# (float and i64 min/max, i8 multiply). Integer compares and min/max are signed.
+def xa_be_wasm_vbin_code(op, ety):
+    k = (0 if al_equal(ety, "i8") else (1 if al_equal(ety, "i16") else (2 if al_equal(ety, "i32") else (3 if al_equal(ety, "i64") else (4 if al_equal(ety, "f32") else 5)))))
+    return xa_be_wasm_str_case(
+        op,
+        "v.add"(nth(k, [110, 142, 174, 206, 228, 240])),
+        "v.sub"(nth(k, [113, 145, 177, 209, 229, 241])),
+        "v.mul"(nth(k, [None, 149, 181, 213, 230, 242])),
+        "v.cmpeq"(nth(k, [35, 45, 55, 214, 65, 71])),
+        "v.cmpgt"(nth(k, [39, 49, 59, 217, 68, 74])),
+        "v.min"(nth(k, [118, 150, 182, None, None, None])),
+        "v.max"(nth(k, [120, 152, 184, None, None, None])),
+        "v.and"(78),
+        "v.or"(80),
+        "v.xor"(81),
+        else_(None)
+    )
+
+# Push vector operands x then y and apply SIMD128 sub-opcode code. Returns (acc . mc).
+def xa_be_wasm_vpush2(x, y, code, fx, mc, acc):
+    r0 = xa_be_wasm_op(x, 123, None, fx, mc, acc)
+    r1 = xa_be_wasm_op(y, 123, None, fx, tail(r0), head(r0))
+    return cons(xa_obj_wasm_simd(code, head(r1)), tail(r1))
+
+# pmin/pmax sub-opcode for f32/f64 lanes, applied to (b, a): pmin(b, a) = (a < b) ? a : b and pmax(b, a) =
+# (a > b) ? a : b, exactly AIR float v.min/v.max (b on NaN or equal lanes, like minps/maxps with a as destination).
+def xa_be_wasm_vfmm_code(min_p, ety):
+    if al_equal(ety, "f32"):
+        if al_truthy(min_p):
+            return 234
+        else:
+            return 235
+    elif al_truthy(min_p):
+        return 246
+    else:
+        return 247
+
+# i64x2 signed min/max: v128.bitselect(a, b, i64x2.gt_s(b, a)) for min, bitselect(a, b, gt_s(a, b)) for max.
+def xa_be_wasm_emit_v_i64mm(min_p, a, b, fx, mc, acc):
+    r0 = xa_be_wasm_op(a, 123, None, fx, mc, acc)
+    r1 = xa_be_wasm_op(b, 123, None, fx, tail(r0), head(r0))
+    r2 = (
+        xa_be_wasm_vpush2(b, a, 217, fx, tail(r1), head(r1))
+        if al_truthy(min_p)
+        else xa_be_wasm_vpush2(a, b, 217, fx, tail(r1), head(r1))
+    )
+    return cons(xa_obj_wasm_simd(82, head(r2)), tail(r2))
+
+# i8x16 wrapping multiply: the even (low) bytes of the i16x8.extmul_low/high_i8x16_s products, by one shuffle.
+def xa_be_wasm_emit_v_i8mul(a, b, fx, mc, acc):
+    r0 = xa_be_wasm_vpush2(a, b, 156, fx, mc, acc)
+    r1 = xa_be_wasm_vpush2(a, b, 157, fx, tail(r0), head(r0))
+    return cons(
+        xa_obj_wasm_simd_bytes(13, [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30], head(r1)),
+        tail(r1)
+    )
+
+# Lower a lane-wise binary v.* op (add sub mul min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+# the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
+def xa_be_wasm_emit_vbin(ins, op, fx, mc, acc):
+    args = xa_air_inst_args(ins)
+    a = nth(0, args)
+    b = nth(1, args)
+    d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)))
+    ety = nth(0, xa_be_wasm_vinfo(xa_be_wasm_vop_ty(a, fx)))
+    code = xa_be_wasm_vbin_code(op, ety)
+    mm = (al_equal(op, "v.min") or al_equal(op, "v.max"))
+    r = (xa_be_wasm_vpush2(a, b, code, fx, mc, acc) if (not (code is None)) else (xa_be_wasm_vpush2(b, a, xa_be_wasm_vfmm_code(al_equal(op, "v.min"), ety), fx, mc, acc) if (al_truthy(mm) and al_truthy(xa_be_wasm_vfl_p(ety))) else (xa_be_wasm_emit_v_i64mm(al_equal(op, "v.min"), a, b, fx, mc, acc) if (al_truthy(mm) and al_equal(ety, "i64")) else (xa_be_wasm_emit_v_i8mul(a, b, fx, mc, acc) if (al_equal(op, "v.mul") and al_equal(ety, "i8")) else raise_err(("unsupported on wasm32: " + (op + (" on " + ety))))))))
+    return cons(xa_be_wasm_set(d0, 123, fx, head(r)), tail(r))
+
+# Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc).
+def xa_be_wasm_vlane_f64(op, ety, k, fx, mc, acc):
+    r = xa_be_wasm_op(op, 123, None, fx, mc, acc)
+    return cons(
+        (
+            cons(187, xa_obj_wasm_simd_lane(31, k, head(r)))
+            if al_equal(ety, "f32")
+            else xa_obj_wasm_simd_lane(33, k, head(r))
+        ),
+        tail(r)
+    )
+
+# Push lane k of integer vector op as an i64, sign-extended from the lane width. Returns (acc . mc).
+def xa_be_wasm_vlane_i64(op, ety, k, fx, mc, acc):
+    r = xa_be_wasm_op(op, 123, None, fx, mc, acc)
+    return cons(
+        xa_be_wasm_str_case(
+            ety,
+            "i8"(cons(172, xa_obj_wasm_simd_lane(21, k, head(r)))),
+            "i16"(cons(172, xa_obj_wasm_simd_lane(24, k, head(r)))),
+            "i32"(cons(172, xa_obj_wasm_simd_lane(27, k, head(r)))),
+            else_(xa_obj_wasm_simd_lane(29, k, head(r)))
+        ),
+        tail(r)
+    )
+
+# Rebuild the float v.fma result on the stack lane by lane: replace_lane k with rt_wasm_fma(a[k], b[k], c[k])
+# (always fused like l.fma; f32 lanes through the exact f64 product and one final rounding).
+def xa_be_wasm_vfma_lanes(args, ety, k, n, fx, mc, acc):
+    if (k >= n):
+        return cons(acc, mc)
+    else:
+        f32p = al_equal(ety, "f32")
+        ra = xa_be_wasm_vlane_f64(nth(0, args), ety, k, fx, mc, acc)
+        rb = xa_be_wasm_vlane_f64(nth(1, args), ety, k, fx, tail(ra), head(ra))
+        rc = xa_be_wasm_vlane_f64(nth(2, args), ety, k, fx, tail(rb), head(rb))
+        a1 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_wasm_fma", tail(rc))), head(rc))
+        a2 = xa_obj_wasm_simd_lane(
+            (32 if al_truthy(f32p) else 34),
+            k,
+            (cons(182, a1) if al_truthy(f32p) else a1)
+        )
+        return xa_be_wasm_vfma_lanes(args, ety, al_wrap((k + 1)), n, fx, tail(rc), a2)
+
+# Lower v.fma a b c (a*b + c): integer lanes as a wrapping multiply then add, float lanes fused per lane.
+def xa_be_wasm_emit_vfma(ins, fx, mc, acc):
+    args = xa_air_inst_args(ins)
+    d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)))
+    vi = xa_be_wasm_vinfo(xa_be_wasm_vop_ty(nth(0, args), fx))
+    ety = nth(0, vi)
+    r = (
+        (
+            lambda r0:
+                xa_be_wasm_vfma_lanes(args, ety, 0, nth(1, vi), fx, tail(r0), head(r0))
+        )(xa_be_wasm_op(nth(0, args), 123, None, fx, mc, acc))
+        if al_truthy(xa_be_wasm_vfl_p(ety))
+        else (
+            lambda r0:
+                (
+                    lambda r1:
+                        cons(xa_obj_wasm_simd(xa_be_wasm_vbin_code("v.add", ety), head(r1)), tail(r1))
+                )(xa_be_wasm_op(nth(2, args), 123, None, fx, tail(r0), head(r0)))
+        )((
+                xa_be_wasm_emit_v_i8mul(nth(0, args), nth(1, args), fx, mc, acc)
+                if al_equal(ety, "i8")
+                else xa_be_wasm_vpush2(nth(0, args), nth(1, args), xa_be_wasm_vbin_code("v.mul", ety), fx, mc, acc)
+            ))
+    )
+    return cons(xa_be_wasm_set(d0, 123, fx, head(r)), tail(r))
+
+# Prepend n lanes of the eb-byte little-endian two's-complement image of integer v (v128.const immediate bytes).
+def xa_be_wasm_vconst_rep(v, eb, n, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_be_wasm_vconst_rep(v, eb, al_wrap((n - 1)), xa_obj_wasm_le(v, eb, acc))
+
+# Lower v.broadcast: an integer immediate on integer lanes becomes v128.const (the low lane bits of the value), any
+# other source a splat (i64 sources wrapped to i32 for i8/i16/i32 lanes, which keeps the low lane bits exactly).
+def xa_be_wasm_emit_vbcast(ins, fx, mc, acc):
+    args = xa_air_inst_args(ins)
+    has_ty = al_eq(xa_air_v_op_tag(head(args)), sym("imm-type"))
+    src = (nth(1, args) if al_truthy(has_ty) else head(args))
+    d = head(xa_air_inst_dsts(ins))
+    vi = xa_be_wasm_vinfo((xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else xa_air_v_dst_type(d)))
+    ety = nth(0, vi)
+    fl = xa_be_wasm_vfl_p(ety)
+    r = (
+        cons(
+            xa_be_wasm_vconst_rep(xa_air_v_op_arg1(src), nth(2, vi), nth(1, vi), xa_obj_wasm_simd(12, acc)),
+            mc
+        )
+        if (al_eq(xa_air_v_op_tag(src), sym("imm-i")) and (not al_truthy(fl)))
+        else (
+            lambda r0:
+                (
+                    lambda a0:
+                        cons(
+                            xa_obj_wasm_simd(
+                                xa_be_wasm_str_case(ety, "i8"(15), "i16"(16), "i32"(17), "i64"(18), "f32"(19), else_(20)),
+                                a0
+                            ),
+                            tail(r0)
+                        )
+                )((head(r0) if (al_truthy(fl) or al_equal(ety, "i64")) else cons(167, head(r0))))
+        )(xa_be_wasm_op(src, (124 if al_equal(ety, "f64") else (125 if al_equal(ety, "f32") else 126)), None, fx, mc, acc))
+    )
+    return cons(xa_be_wasm_set(xa_air_v_dst_name(d), 123, fx, head(r)), tail(r))
+
+# Lower v.extract of scalar lane k: integer lanes sign-extended into the i64 local (the canonical narrow form, as
+# AArch64 SMOV), float lanes into their f32/f64 local. Vector-part extraction needs a 256-bit source and fails closed.
+def xa_be_wasm_emit_vextract(ins, fx, mc, acc):
+    args = xa_air_inst_args(ins)
+    rem = (tail(args) if al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) else args)
+    src = nth(0, rem)
+    k = xa_air_v_op_arg1(nth(1, rem))
+    d = head(xa_air_inst_dsts(ins))
+    vi = xa_be_wasm_vinfo(xa_be_wasm_vop_ty(src, fx))
+    ety = nth(0, vi)
+    chk = (
+        raise_err(("unsupported on wasm32: v.extract lane " + format_sexp(nth(1, rem))))
+        if (pairp(xa_air_v_dst_type(d)) or (not numberp(k)) or (k < 0) or (k >= nth(1, vi)))
+        else True
+    )
+    r = (
+        xa_be_wasm_op(src, 123, None, fx, mc, acc)
+        if al_truthy(xa_be_wasm_vfl_p(ety))
+        else xa_be_wasm_vlane_i64(src, ety, k, fx, mc, acc)
+    )
+    pr = (cons(125, xa_obj_wasm_simd_lane(31, k, head(r))) if al_equal(ety, "f32") else (cons(124, xa_obj_wasm_simd_lane(33, k, head(r))) if al_equal(ety, "f64") else cons(126, head(r))))
+    return cons(xa_be_wasm_set(xa_air_v_dst_name(d), head(pr), fx, tail(pr)), tail(r))
+
+# Lower v.movemask: the lane sign bits in lane order (bit i from lane i, like pmovmskb / movmskps) through
+# i8x16/i16x8/i32x4/i64x2.bitmask, zero-extended to the i64 destination.
+def xa_be_wasm_emit_vmovemask(ins, fx, mc, acc):
+    args = xa_air_inst_args(ins)
+    src = (nth(1, args) if al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")) else head(args))
+    ety = nth(0, xa_be_wasm_vinfo(xa_be_wasm_vop_ty(src, fx)))
+    code = (100 if al_equal(ety, "i8") else (132 if al_equal(ety, "i16") else (164 if (al_equal(ety, "i32") or al_equal(ety, "f32")) else 196)))
+    r = xa_be_wasm_op(src, 123, None, fx, mc, acc)
+    return cons(
+        xa_be_wasm_set(xa_air_v_dst_name(head(xa_air_inst_dsts(ins))), 126, fx, cons(173, xa_obj_wasm_simd(code, head(r)))),
+        tail(r)
+    )
+
+# Lower v.widen of the low lanes to double width (the verified forms): i64x2.extend_low_i32x4_s for i32 -> i64 and
+# f64x2.promote_low_f32x4 for f32 -> f64.
+def xa_be_wasm_emit_vwiden(ins, fx, mc, acc):
+    args = xa_air_inst_args(ins)
+    has_ty = al_eq(xa_air_v_op_tag(head(args)), sym("imm-type"))
+    src = (nth(1, args) if al_truthy(has_ty) else head(args))
+    d = head(xa_air_inst_dsts(ins))
+    dety = nth(
+        0,
+        xa_be_wasm_vinfo((xa_air_v_op_arg1(head(args)) if al_truthy(has_ty) else xa_air_v_dst_type(d)))
+    )
+    sety = nth(0, xa_be_wasm_vinfo(xa_be_wasm_vop_ty(src, fx)))
+    code = (199 if (al_equal(dety, "i64") and al_equal(sety, "i32")) else (95 if (al_equal(dety, "f64") and al_equal(sety, "f32")) else raise_err(("unsupported on wasm32: v.widen " + (sety + (" -> " + dety))))))
+    r = xa_be_wasm_op(src, 123, None, fx, mc, acc)
+    return cons(xa_be_wasm_set(xa_air_v_dst_name(d), 123, fx, xa_obj_wasm_simd(code, head(r))), tail(r))
+
+# Fold integer lanes k..n-1 of src into the i64 accumulator local tb with reduction rop (min/max select the lane
+# on lane < acc / lane > acc, as the AArch64 csel fold).
+def xa_be_wasm_vred_i(rop, src, ety, k, n, fx, mc, acc):
+    if (k >= n):
+        return cons(acc, mc)
+    else:
+        tb = fx.get("tb")
+        tc = fx.get("tc")
+        r = xa_be_wasm_vlane_i64(src, ety, k, fx, mc, acc)
+        a1 = (
+            xa_be_wasm_asm(
+                head(r),
+                lset(tc),
+                lget(tc),
+                lget(tb),
+                lget(tc),
+                lget(tb),
+                op((83 if al_equal(rop, "min") else 85)),
+                select(),
+                lset(tb)
+            )
+            if (al_equal(rop, "min") or al_equal(rop, "max"))
+            else xa_be_wasm_asm(
+                head(r),
+                lget(tb),
+                op(
+                    xa_be_wasm_str_case(
+                        rop,
+                        "mul"(126),
+                        "and"(131),
+                        "or"(132),
+                        "xor"(133),
+                        "add"(124),
+                        else_(raise_err(("unsupported on wasm32: v.reduce " + rop)))
+                    )
+                ),
+                lset(tb)
+            )
+        )
+        return xa_be_wasm_vred_i(rop, src, ety, al_wrap((k + 1)), n, fx, tail(r), a1)
+
+# Fold float lanes k..n-1 of src into the f64 accumulator local tf: add/mul in lane order, min/max keeping a NaN
+# accumulator, else taking a NaN lane, else the ordered min/max (the AArch64 kit's fold, bit for bit).
+def xa_be_wasm_vred_f(rop, src, ety, k, n, fx, mc, acc):
+    if (k >= n):
+        return cons(acc, mc)
+    else:
+        tf = fx.get("tf")
+        tf2 = fx.get("tf2")
+        r = xa_be_wasm_vlane_f64(src, ety, k, fx, mc, acc)
+        a1 = (
+            xa_be_wasm_asm(
+                head(r),
+                lset(tf2),
+                lget(tf),
+                lget(tf2),
+                lget(tf),
+                lget(tf),
+                op(98),
+                lget(tf),
+                lget(tf2),
+                op((101 if al_equal(rop, "min") else 102)),
+                op(114),
+                select(),
+                lset(tf)
+            )
+            if (al_equal(rop, "min") or al_equal(rop, "max"))
+            else xa_be_wasm_asm(
+                head(r),
+                lset(tf2),
+                lget(tf),
+                lget(tf2),
+                op(
+                    xa_be_wasm_str_case(
+                        rop,
+                        "mul"(162),
+                        "add"(160),
+                        else_(raise_err(("unsupported on wasm32: v.reduce " + rop)))
+                    )
+                ),
+                lset(tf)
+            )
+        )
+        return xa_be_wasm_vred_f(rop, src, ety, al_wrap((k + 1)), n, fx, tail(r), a1)
+
+# Lower v.reduce (add mul and or xor min max, default add) of all lanes in lane order: integer lanes in i64 then
+# wrapped to the lane width, float lanes in f64 with one final rounding for f32.
+def xa_be_wasm_emit_vreduce(ins, fx, mc, acc):
+    args = xa_air_inst_args(ins)
+    has_rop = al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym"))
+    rop = (string_downcase(str(xa_air_v_op_arg1(head(args)))) if al_truthy(has_rop) else "add")
+    rem = (tail(args) if al_truthy(has_rop) else args)
+    src = (nth(1, rem) if al_eq(xa_air_v_op_tag(head(rem)), sym("imm-type")) else head(rem))
+    vi = xa_be_wasm_vinfo(xa_be_wasm_vop_ty(src, fx))
+    ety = nth(0, vi)
+    d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)))
+    if al_truthy(xa_be_wasm_vfl_p(ety)):
+        tf = fx.get("tf")
+        r0 = xa_be_wasm_vlane_f64(src, ety, 0, fx, mc, acc)
+        r1 = xa_be_wasm_vred_f(rop, src, ety, 1, nth(1, vi), fx, tail(r0), xa_obj_wasm_local_set(tf, head(r0)))
+        a2 = xa_obj_wasm_local_get(tf, head(r1))
+        return cons(
+            (
+                xa_be_wasm_set(d0, 125, fx, cons(182, a2))
+                if al_equal(ety, "f32")
+                else xa_be_wasm_set(d0, 124, fx, a2)
+            ),
+            tail(r1)
+        )
+    else:
+        tb = fx.get("tb")
+        r0 = xa_be_wasm_vlane_i64(src, ety, 0, fx, mc, acc)
+        r1 = xa_be_wasm_vred_i(rop, src, ety, 1, nth(1, vi), fx, tail(r0), xa_obj_wasm_local_set(tb, head(r0)))
+        return cons(
+            xa_be_wasm_set(d0, 126, fx, xa_be_wasm_wrap(ety, xa_obj_wasm_local_get(tb, head(r1)))),
+            tail(r1)
+        )
+
+# SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
+def xa_be_wasm_simd_op_p(op):
+    return (
+        al_equal(op, "v.add") or
+        (
+            al_equal(op, "v.sub") or
+            (
+                al_equal(op, "v.mul") or
+                (
+                    al_equal(op, "v.min") or
+                    (
+                        al_equal(op, "v.max") or
+                        (
+                            al_equal(op, "v.and") or
+                            (
+                                al_equal(op, "v.or") or
+                                (
+                                    al_equal(op, "v.xor") or
+                                    (
+                                        al_equal(op, "v.cmpeq") or
+                                        (
+                                            al_equal(op, "v.cmpgt") or
+                                            (
+                                                al_equal(op, "v.fma") or
+                                                (
+                                                    al_equal(op, "v.broadcast") or
+                                                    (
+                                                        al_equal(op, "v.extract") or
+                                                        (al_equal(op, "v.movemask") or (al_equal(op, "v.widen") or al_equal(op, "v.reduce")))
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Whether a v.load / v.store names a vector type (its leading imm-type) other than 16 bytes, which SIMD128 cannot
+# access in one v128 load or store.
+def xa_be_wasm_v_wide_p(args):
+    return (
+        (
+            (
+                lambda ty:
+                    al_bool((not (pairp(ty) and al_eq(head(ty), sym("vec")) and al_num_eq(nth(3, xa_be_a64_vec_info(ty)), 16))))
+            )(xa_air_v_op_arg1(head(args)))
+            if al_eq(xa_air_v_op_tag(head(args)), sym("imm-type"))
+            else None
+        )
+        if pairp(args)
+        else None
+    )
 

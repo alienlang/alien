@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 146 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 150 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_obj_wasm_i32/0, xa_obj_wasm_i64/0, xa_obj_wasm_f32/0, xa_obj_wasm_f64/0, xa_obj_wasm_bt_void/0, xa_obj_wasm_b/2, xa_obj_wasm_bs/2, xa_obj_wasm_uleb/2, xa_obj_wasm_uleb_loop/2, xa_obj_wasm_sleb/2, xa_obj_wasm_norm_i64/1, xa_obj_wasm_norm_i32/1, xa_obj_wasm_le/3, xa_obj_wasm_name/2, xa_obj_wasm_str_bytes/4, xa_obj_wasm_fwd/2, xa_obj_wasm_len/1, xa_obj_wasm_len_loop/2, xa_obj_wasm_rev/1, xa_obj_wasm_op/2, xa_obj_wasm_op_u/3, xa_obj_wasm_op_uu/4, xa_obj_wasm_i32_const/2, xa_obj_wasm_i64_const/2, xa_obj_wasm_f64_const_bits/2, xa_obj_wasm_f32_const_bits/2, xa_obj_wasm_local_get/2, xa_obj_wasm_local_set/2, xa_obj_wasm_local_tee/2, xa_obj_wasm_global_get/2, xa_obj_wasm_global_set/2, xa_obj_wasm_call/2, xa_obj_wasm_return_call/2, xa_obj_wasm_call_indirect/2, xa_obj_wasm_return_call_indirect/2, xa_obj_wasm_br/2, xa_obj_wasm_br_if/2, xa_obj_wasm_br_table/3, xa_obj_wasm_br_table_loop/2, xa_obj_wasm_block/2, xa_obj_wasm_loop/2, xa_obj_wasm_if/2, xa_obj_wasm_else/1, xa_obj_wasm_end/1, xa_obj_wasm_return/1, xa_obj_wasm_unreachable/1, xa_obj_wasm_drop/1, xa_obj_wasm_select/1, xa_obj_wasm_mem/4, xa_obj_wasm_memory_size/1, xa_obj_wasm_memory_grow/1, xa_obj_wasm_fc/2, xa_obj_wasm_memory_copy/1, xa_obj_wasm_memory_fill/1, xa_obj_wasm_try/2, xa_obj_wasm_catch/2, xa_obj_wasm_catch_all/1, xa_obj_wasm_throw/2, xa_obj_wasm_rethrow/2, xa_obj_wasm_spec_get/2, xa_obj_wasm_valtypes/2, xa_obj_wasm_enc_types/2, xa_obj_wasm_enc_imports/2, xa_obj_wasm_enc_funcsec/2, xa_obj_wasm_limits/3, xa_obj_wasm_enc_globals/2, xa_obj_wasm_check_exports/2, xa_obj_wasm_enc_exports/2, xa_obj_wasm_idx_vec/2, xa_obj_wasm_idx_loop/2, xa_obj_wasm_enc_elems/2, xa_obj_wasm_enc_datas/2, xa_obj_wasm_local_runs/4, xa_obj_wasm_enc_local_runs/2, xa_obj_wasm_enc_body/2, xa_obj_wasm_enc_code/2, xa_obj_wasm_enc_fnames/3, xa_obj_wasm_named_count/2, xa_obj_wasm_section/4, xa_obj_wasm_emit/1, xa_obj_wasm_enc_customs/2, xa_obj_wasm_enc_tags/2, xa_obj_wasm_pp_shape/1, xa_obj_wasm_pp_uleb/3, xa_obj_wasm_pp_copy_leb/2, xa_obj_wasm_pp_copy_n/3, xa_obj_wasm_pp_copy_lebs/3, xa_obj_wasm_pp_copy_prefixed/3, xa_obj_wasm_pp_copy_imm/3, xa_obj_wasm_pp_inc/2, xa_obj_wasm_pp_scan/5, xa_obj_wasm_pp_copy_barrier_p/1, xa_obj_wasm_pp_copy_dst/1, xa_obj_wasm_pp_copies/7, xa_obj_wasm_pp_flush/2, xa_obj_wasm_pp_lop/3, xa_obj_wasm_pp_lbl/3, xa_obj_wasm_pp_brt/5, xa_obj_wasm_pp_inv_cmp/1, xa_obj_wasm_pp_inv_cmp_lo/1, xa_obj_wasm_pp_inv_cmp_hi/1, xa_obj_wasm_pp_swap_binop/1, xa_obj_wasm_pp_aliased_srcs/3, xa_obj_wasm_pp_simple_push/3, xa_obj_wasm_pp_match_spg/3, xa_obj_wasm_pp_rw/8, xa_obj_wasm_pp_rw_get/9, xa_obj_wasm_pp_rw_op/7, xa_obj_wasm_pp_noreturn_p/1, xa_obj_wasm_pp_body/5, xa_obj_wasm_pp_body_rw/5, xa_obj_wasm_pp_lcount/2, xa_obj_wasm_pp_lents/4, xa_obj_wasm_pp_bytype/2, xa_obj_wasm_pp_split/3, xa_obj_wasm_pp_lassign/4, xa_obj_wasm_pp_relocal/3, xa_obj_wasm_pp_fix/4, xa_obj_wasm_pp_revcat/2, xa_obj_wasm_pp_callmap/3, xa_obj_wasm_pp_reach/3, xa_obj_wasm_pp_imp_map/3, xa_obj_wasm_pp_renum/5, xa_obj_wasm_pp_keep/5, xa_obj_wasm_pp_add_calls/2, xa_obj_wasm_pp_call_counts/4, xa_obj_wasm_pp_hot_ents/5, xa_obj_wasm_pp_hot_renum/3, xa_obj_wasm_pp_hot_keep/3, xa_obj_wasm_pp_hot_lt/2, xa_obj_wasm_pp_hot_merge/3, xa_obj_wasm_pp_hot_runs/2, xa_obj_wasm_pp_hot_pass/2, xa_obj_wasm_pp_hot_fold/1, xa_obj_wasm_pp_sort_hot/1, xa_obj_wasm_pp_shake/3, xa_obj_wasm_pp_run/2, xa_obj_wasm_pp_rec/1, xa_obj_wasm_pp_check/2, xa_obj_wasm_pp_selftest/0, xa_obj_wasm_pp_copy_test/1, xa_obj_wasm_pp_copy_selftest/0, xa_obj_wasm_pp_selftest_cli/0, xa_obj_wasm_selftest_spec/0, xa_obj_wasm_selftest_bytes/0, xa_obj_wasm_selftest_cli/0]).
+-export([xa_obj_wasm_i32/0, xa_obj_wasm_i64/0, xa_obj_wasm_f32/0, xa_obj_wasm_f64/0, xa_obj_wasm_bt_void/0, xa_obj_wasm_b/2, xa_obj_wasm_bs/2, xa_obj_wasm_uleb/2, xa_obj_wasm_uleb_loop/2, xa_obj_wasm_sleb/2, xa_obj_wasm_norm_i64/1, xa_obj_wasm_norm_i32/1, xa_obj_wasm_le/3, xa_obj_wasm_name/2, xa_obj_wasm_str_bytes/4, xa_obj_wasm_fwd/2, xa_obj_wasm_len/1, xa_obj_wasm_len_loop/2, xa_obj_wasm_rev/1, xa_obj_wasm_op/2, xa_obj_wasm_op_u/3, xa_obj_wasm_op_uu/4, xa_obj_wasm_i32_const/2, xa_obj_wasm_i64_const/2, xa_obj_wasm_f64_const_bits/2, xa_obj_wasm_f32_const_bits/2, xa_obj_wasm_local_get/2, xa_obj_wasm_local_set/2, xa_obj_wasm_local_tee/2, xa_obj_wasm_global_get/2, xa_obj_wasm_global_set/2, xa_obj_wasm_call/2, xa_obj_wasm_return_call/2, xa_obj_wasm_call_indirect/2, xa_obj_wasm_return_call_indirect/2, xa_obj_wasm_br/2, xa_obj_wasm_br_if/2, xa_obj_wasm_br_table/3, xa_obj_wasm_br_table_loop/2, xa_obj_wasm_block/2, xa_obj_wasm_loop/2, xa_obj_wasm_if/2, xa_obj_wasm_else/1, xa_obj_wasm_end/1, xa_obj_wasm_return/1, xa_obj_wasm_unreachable/1, xa_obj_wasm_drop/1, xa_obj_wasm_select/1, xa_obj_wasm_mem/4, xa_obj_wasm_memory_size/1, xa_obj_wasm_memory_grow/1, xa_obj_wasm_fc/2, xa_obj_wasm_simd/2, xa_obj_wasm_simd_lane/3, xa_obj_wasm_simd_bytes/3, xa_obj_wasm_memory_copy/1, xa_obj_wasm_memory_fill/1, xa_obj_wasm_try/2, xa_obj_wasm_catch/2, xa_obj_wasm_catch_all/1, xa_obj_wasm_throw/2, xa_obj_wasm_rethrow/2, xa_obj_wasm_spec_get/2, xa_obj_wasm_valtypes/2, xa_obj_wasm_enc_types/2, xa_obj_wasm_enc_imports/2, xa_obj_wasm_enc_funcsec/2, xa_obj_wasm_limits/3, xa_obj_wasm_enc_globals/2, xa_obj_wasm_check_exports/2, xa_obj_wasm_enc_exports/2, xa_obj_wasm_idx_vec/2, xa_obj_wasm_idx_loop/2, xa_obj_wasm_enc_elems/2, xa_obj_wasm_enc_datas/2, xa_obj_wasm_local_runs/4, xa_obj_wasm_enc_local_runs/2, xa_obj_wasm_enc_body/2, xa_obj_wasm_enc_code/2, xa_obj_wasm_enc_fnames/3, xa_obj_wasm_named_count/2, xa_obj_wasm_section/4, xa_obj_wasm_emit/1, xa_obj_wasm_enc_customs/2, xa_obj_wasm_enc_tags/2, xa_obj_wasm_pp_shape/1, xa_obj_wasm_pp_uleb/3, xa_obj_wasm_pp_copy_leb/2, xa_obj_wasm_pp_copy_n/3, xa_obj_wasm_pp_copy_lebs/3, xa_obj_wasm_pp_copy_simd/3, xa_obj_wasm_pp_copy_prefixed/3, xa_obj_wasm_pp_copy_imm/3, xa_obj_wasm_pp_inc/2, xa_obj_wasm_pp_scan/5, xa_obj_wasm_pp_copy_barrier_p/1, xa_obj_wasm_pp_copy_dst/1, xa_obj_wasm_pp_copies/7, xa_obj_wasm_pp_flush/2, xa_obj_wasm_pp_lop/3, xa_obj_wasm_pp_lbl/3, xa_obj_wasm_pp_brt/5, xa_obj_wasm_pp_inv_cmp/1, xa_obj_wasm_pp_inv_cmp_lo/1, xa_obj_wasm_pp_inv_cmp_hi/1, xa_obj_wasm_pp_swap_binop/1, xa_obj_wasm_pp_aliased_srcs/3, xa_obj_wasm_pp_simple_push/3, xa_obj_wasm_pp_match_spg/3, xa_obj_wasm_pp_rw/8, xa_obj_wasm_pp_rw_get/9, xa_obj_wasm_pp_rw_op/7, xa_obj_wasm_pp_noreturn_p/1, xa_obj_wasm_pp_body/5, xa_obj_wasm_pp_body_rw/5, xa_obj_wasm_pp_lcount/2, xa_obj_wasm_pp_lents/4, xa_obj_wasm_pp_bytype/2, xa_obj_wasm_pp_split/3, xa_obj_wasm_pp_lassign/4, xa_obj_wasm_pp_relocal/3, xa_obj_wasm_pp_fix/4, xa_obj_wasm_pp_revcat/2, xa_obj_wasm_pp_callmap/3, xa_obj_wasm_pp_reach/3, xa_obj_wasm_pp_imp_map/3, xa_obj_wasm_pp_renum/5, xa_obj_wasm_pp_keep/5, xa_obj_wasm_pp_add_calls/2, xa_obj_wasm_pp_call_counts/4, xa_obj_wasm_pp_hot_ents/5, xa_obj_wasm_pp_hot_renum/3, xa_obj_wasm_pp_hot_keep/3, xa_obj_wasm_pp_hot_lt/2, xa_obj_wasm_pp_hot_merge/3, xa_obj_wasm_pp_hot_runs/2, xa_obj_wasm_pp_hot_pass/2, xa_obj_wasm_pp_hot_fold/1, xa_obj_wasm_pp_sort_hot/1, xa_obj_wasm_pp_shake/3, xa_obj_wasm_pp_run/2, xa_obj_wasm_pp_rec/1, xa_obj_wasm_pp_check/2, xa_obj_wasm_pp_selftest/0, xa_obj_wasm_pp_copy_test/1, xa_obj_wasm_pp_copy_selftest/0, xa_obj_wasm_pp_selftest_cli/0, xa_obj_wasm_selftest_spec/0, xa_obj_wasm_selftest_bytes/0, xa_obj_wasm_selftest_cli/0]).
 
 %% Valtype byte for i32 values.
 xa_obj_wasm_i32() ->
@@ -254,6 +254,18 @@ xa_obj_wasm_memory_grow(Acc) ->
 %% Emit a 0xFC-prefixed opcode (saturating truncation and bulk memory) with sub-opcode `sub`.
 xa_obj_wasm_fc(Sub, Acc) ->
     xa_obj_wasm_uleb(Sub, al_cons(252, Acc)).
+
+%% Emit a 0xFD-prefixed SIMD128 opcode with sub-opcode `sub` (ULEB-encoded, so sub-opcodes >= 128 take two bytes).
+xa_obj_wasm_simd(Sub, Acc) ->
+    xa_obj_wasm_uleb(Sub, al_cons(253, Acc)).
+
+%% Emit a SIMD128 lane instruction (`extract_lane` / `replace_lane`) with its one-byte lane index.
+xa_obj_wasm_simd_lane(Sub, Lane, Acc) ->
+    al_cons((Lane band 255), xa_obj_wasm_simd(Sub, Acc)).
+
+%% Emit `v128.const` (or `i8x16.shuffle` when sub is 13) followed by the 16 raw immediate bytes of list bs.
+xa_obj_wasm_simd_bytes(Sub, Bs, Acc) ->
+    xa_obj_wasm_bs(Bs, xa_obj_wasm_simd(Sub, Acc)).
 
 %% Emit `memory.copy 0 0`.
 xa_obj_wasm_memory_copy(Acc) ->
@@ -734,7 +746,29 @@ xa_obj_wasm_pp_copy_lebs(Xs, K, Acc) ->
             xa_obj_wasm_pp_copy_lebs(al_car(R), al_wrap((K - 1)), al_cdr(R))
     end.
 
-%% Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (v128 load/store) instruction.
+%% Copy the immediates after the sub-opcode of a 0xFD SIMD128 instruction: a memarg (2 LEBs) for the loads and
+%% stores 0..11 and 92..93, a memarg plus a lane byte for the lane loads/stores 84..91, 16 raw bytes for `v128.const`
+%% (12) and `i8x16.shuffle` (13), a lane byte for `extract_lane`/`replace_lane` (21..34), and none for the rest.
+xa_obj_wasm_pp_copy_simd(Sub, Xs, Acc) ->
+    case ((Sub =< 11) orelse (Sub =:= 92) orelse (Sub =:= 93)) of
+        true -> xa_obj_wasm_pp_copy_lebs(Xs, 2, Acc);
+        false -> case ((Sub =:= 12) orelse (Sub =:= 13)) of
+            true -> xa_obj_wasm_pp_copy_n(Xs, 16, Acc);
+            false -> case ((Sub >= 21) andalso (Sub =< 34)) of
+                true -> xa_obj_wasm_pp_copy_n(Xs, 1, Acc);
+                false -> case ((Sub >= 84) andalso (Sub =< 91)) of
+                    true -> R = xa_obj_wasm_pp_copy_lebs(Xs, 2, Acc),
+                    xa_obj_wasm_pp_copy_n(al_car(R), 1, al_cdr(R));
+                    false -> case (Sub =< 255) of
+                        true -> al_cons(Xs, Acc);
+                        false -> error(("xa-obj-wasm: undecodable SIMD128 opcode " ++ al_str(Sub)))
+                    end
+                end
+            end
+        end
+    end.
+
+%% Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (SIMD128) instruction.
 xa_obj_wasm_pp_copy_prefixed(Op, Xs, Acc) ->
     Sv = xa_obj_wasm_pp_uleb(Xs, 0, 1),
     Sub = al_car(Sv),
@@ -750,8 +784,8 @@ xa_obj_wasm_pp_copy_prefixed(Op, Xs, Acc) ->
                     true -> xa_obj_wasm_pp_copy_n(al_car(R), 2, al_cdr(R));
                     false -> case ((Op =:= 252) andalso (Sub =:= 11)) of
                         true -> xa_obj_wasm_pp_copy_n(al_car(R), 1, al_cdr(R));
-                        false -> case ((Op =:= 253) andalso (Sub =< 11)) of
-                            true -> xa_obj_wasm_pp_copy_lebs(al_car(R), 2, al_cdr(R));
+                        false -> case (Op =:= 253) of
+                            true -> xa_obj_wasm_pp_copy_simd(Sub, al_car(R), al_cdr(R));
                             false -> error(("xa-obj-wasm: undecodable prefixed opcode " ++ al_str(Op) ++ " " ++ al_str(Sub)))
                         end
                     end
@@ -1722,6 +1756,31 @@ xa_obj_wasm_pp_selftest() ->
                 [32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26]
             ],
             [
+                "simd-const",
+                xa_obj_wasm_pp_run([253, 12, 33, 0, 32, 0, 34, 1, 33, 1, 32, 1, 33, 2, 32, 2, 34, 3, 26], nil),
+                [253, 12, 33, 0, 32, 0, 34, 1, 33, 1, 32, 1, 33, 2, 32, 2, 34, 3, 26]
+            ],
+            [
+                "simd-lane",
+                xa_obj_wasm_pp_run([32, 0, 253, 27, 32, 33, 1, 32, 1, 26], nil),
+                [32, 0, 253, 27, 32, 26]
+            ],
+            [
+                "simd-wide-sub",
+                xa_obj_wasm_pp_run([32, 0, 32, 1, 253, 174, 1, 33, 2, 32, 2, 26], nil),
+                [32, 0, 32, 1, 253, 174, 1, 26]
+            ],
+            [
+                "simd-memarg",
+                xa_obj_wasm_pp_run([32, 0, 253, 0, 4, 33, 33, 1, 32, 1, 26], nil),
+                [32, 0, 253, 0, 4, 33, 26]
+            ],
+            [
+                "simd-load-lane",
+                xa_obj_wasm_pp_run([32, 0, 32, 1, 253, 84, 0, 0, 32, 33, 2, 32, 2, 26], nil),
+                [32, 0, 32, 1, 253, 84, 0, 0, 32, 26]
+            ],
+            [
                 "shake-ref-func",
                 al_nth(2, al_car(al_car(xa_obj_wasm_pp_shake(
                     [xa_obj_wasm_pp_rec([210, 3, 26]), xa_obj_wasm_pp_rec([16, 1]), xa_obj_wasm_pp_rec([16, 0])],
@@ -1779,7 +1838,7 @@ xa_obj_wasm_pp_selftest_cli() ->
     Bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest()),
     case (Bad =:= nil orelse Bad =:= []) of
         true ->
-            print("[PASS] wasm body post-pass self-test (29 cases)"),
+            print("[PASS] wasm body post-pass self-test (34 cases)"),
             0;
         false -> error(("wasm body post-pass self-test failed: " ++ format_sexp(Bad)))
     end.

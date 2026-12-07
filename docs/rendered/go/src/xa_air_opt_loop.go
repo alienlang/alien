@@ -4516,8 +4516,8 @@ func xaAirOptLoopPhase(kind any, fn any, done any, cnt int64, left int64) any {
 	}
 }
 
-// Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped on targets without 128-bit SIMD such as
-// wasm32, marked `no-loop-vec`), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
+// Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped for functions marked `no-loop-vec`; every
+// target, wasm32 SIMD128 included, lowers the vector ops), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
 // serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count).
 func xaAirOptLoopPhases(fn any) any {
 	f0 := xaAirOptLoopPropFacts(fn)
@@ -4742,7 +4742,7 @@ func xaAirOptLoopStV2Src() any {
 // Parses the fixtures, runs the loop pass and verifies both modules: returns (m0 m verify-in verify-out), or the
 // parse error message.
 func xaAirOptLoopStMod() any {
-	src := alCat("(air-module loop_st (attrs privileged)\n", alCat(xaAirOptLoopStBceSrc(), alCat(xaAirOptLoopStSrSrc(), alCat(xaAirOptLoopStV2Src(), alCat(xaAirOptLoopStWfSrc(), alCat(xaAirOptLvStSrc(), ")\n"))))))
+	src := alCat("(air-module loop_st (attrs privileged)\n", alCat(xaAirOptLoopStBceSrc(), alCat(xaAirOptLoopStSrSrc(), alCat(xaAirOptLoopStV2Src(), alCat(xaAirOptLoopStWfSrc(), ")\n")))))
 	pr := xaAirParseStr(src)
 	if alTruthy(xaAirErrP(pr)) {
 		return alTail(pr)
@@ -4884,7 +4884,6 @@ func xaAirOptLoopSelftest() any {
 					"loop-acr-nomap",
 				),
 				xaAirOptLoopStWfChecks(m),
-				xaAirOptLvStChecks(m),
 			},
 			nil,
 		)

@@ -356,6 +356,12 @@ Run `make test-mt` for the opt-in smoke checks: the swarm selftest, the seeded m
 
 [`tests/multi_target/mobile_ml_sampler_regress_test.aln`](../tests/multi_target/mobile_ml_sampler_regress_test.aln) links the sampler's `--lib` object into a C harness: `ml_sample_argmax` must return the true argmax at any temperature (logits are compared unscaled, so `1/temp` can neither overflow nor underflow them into ties), skip NaN logits and return -1 when all of them are NaN, and the exported `mobile_ml_run_parity()` must pass on every call and from any thread. Only the standalone `main()` calls `alien_lib_shutdown()`, once at exit, because a shut down library cannot be initialized again. When a compiler links `-fsanitize=address,undefined` (`$ALIEN_CLANG_BIN`, then `clang`, then `cc`) it runs again under ASan, UBSan and LSan.
 
+### WebAssembly SIMD128 Auto-Vectorization
+
+`-O2` auto-vectorizes on both wasm32 targets exactly as on x86-64 and AArch64: every AIR `v.*` op lowers to WebAssembly SIMD128 (`v128`, the `0xFD` opcode prefix), so the vectorized loops run unchanged on any engine with SIMD128 (Node/V8, Bun/JavaScriptCore, browsers). Results are bit-identical to `-O1` and to the native targets, including NaN payloads and signed zeros (float `v.min` / `v.max` use `pmin` / `pmax` with swapped operands, never the NaN-propagating `min` / `max`; see [AIR: Backend Kits](AIR.md#11-backend-kits)).
+
+- [`tests/compiler/p11_autovec_v4_wasm_simd_test.aln`](../tests/compiler/p11_autovec_v4_wasm_simd_test.aln) checks `-O1 == -O2` on `wasm32-wasi` and `wasm32-unknown-unknown` under Node and Bun (each reported as `[SKIP]` when absent), decodes the emitted code section to confirm the SIMD128 opcodes, runs an all-op SIMD128 fixture lane by lane, and prints `-O1` vs `-O2` wall times on x86-64, AArch64 (`qemu-aarch64`) and Node.
+
 ### Direct Native ARM64 AOT Mobile & `wasm32-web` Interactive Demos
 
 - **Direct Native ARM64 AOT Mobile Mach-O / ELF64**: [`lib/exp/touch/aot_arm64.aln`](../lib/exp/touch/aot_arm64.aln) and the runnable driver [`examples/touch/emit_arm64.aln`](../examples/touch/emit_arm64.aln) emit standalone AArch64 Mach-O (iOS/macOS) and ELF64 (Android) relocatable objects directly from AlienTouch apps without going through a C compiler.

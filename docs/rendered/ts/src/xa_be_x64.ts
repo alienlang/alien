@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 161 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2895,15 +2895,6 @@ export function xaBeX64Emit(ins: unknown, st: unknown): unknown {
   return cons(cons(ins, head(st)), tail(st));
 }
 
-/** Prepend `ins` onto the hot code accumulator only when `p` holds (an optional step of an `->>` emission chain). */
-export function xaBeX64EmitIf(p: unknown, ins: unknown, st: unknown): unknown {
-  if (al_truthy(p)) {
-    return xaBeX64Emit(ins, st);
-  } else {
-    return st;
-  }
-}
-
 /** Prepend one x86-64 IR instruction onto the out-of-line cold code accumulator. */
 export function xaBeX64EmitCold(ins: unknown, st: unknown): unknown {
   return [nth(0n, st), cons(ins, nth(1n, st)), nth(2n, st)];
@@ -3009,8 +3000,8 @@ export function xaBeX64StoreGpr(xloc: unknown, reg: unknown, st: unknown): unkno
 }
 
 /**
- * Load a resolved operand into an XMM register, preserving full 128-bit lanes via tmp3
- * when the function uses SIMD (since movsd only copies the low 64 bits).
+ * Load a resolved operand into an XMM register, copying all 128 bits with a register `movdqa` when the function
+ * uses SIMD (movsd only copies the low 64 bits; a stack round trip would sit on every loop-carried vector).
  */
 export function xaBeX64LoadXmm(xloc: unknown, xreg: unknown, fr: unknown, st: unknown): unknown {
   const tag = head(xloc);
@@ -3019,10 +3010,7 @@ export function xaBeX64LoadXmm(xloc: unknown, xreg: unknown, fr: unknown, st: un
     if ((val === xreg)) {
       return st;
     } else if (al_truthy(xaBeX64FrHasSimd(fr))) {
-      const tmp3 = xaBeX64FrTmp3(fr);
-      const __th_1 = st;
-      const __th_2 = xaBeX64Emit([98n, 5n, tmp3, val], __th_1);
-      return xaBeX64Emit([97n, xreg, 5n, tmp3], __th_2);
+      return xaBeX64Emit([152n, xreg, val], st);
     } else {
       return xaBeX64Emit([94n, xreg, val], st);
     }

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 206 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2530,14 +2530,23 @@ function xaBeWasmLowerInst(ins, bi, ii, fx, mc, acc) {
       })()
     ),
     "h.arena.exit"(xaBeWasmEmitArenaExit(ins, bi, ii, fx, mc, acc)),
+    ("v.add"("v.sub", "v.mul", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xaBeWasmEmitVbin(ins, op, fx, mc, acc)),
+    "v.fma"(xaBeWasmEmitVfma(ins, fx, mc, acc)),
+    "v.broadcast"(xaBeWasmEmitVbcast(ins, fx, mc, acc)),
+    "v.extract"(xaBeWasmEmitVextract(ins, fx, mc, acc)),
+    "v.movemask"(xaBeWasmEmitVmovemask(ins, fx, mc, acc)),
+    "v.widen"(xaBeWasmEmitVwiden(ins, fx, mc, acc)),
+    "v.reduce"(xaBeWasmEmitVreduce(ins, fx, mc, acc)),
     "v.load"(
       (() => {
+        const _vi = xaBeWasmVinfo(xaAirVDstType(head(dsts)));
         const r = xaBeWasmAddr(nth(1n, args), nth(2n, args), 16n, fx, mc, acc);
         return cons(xaBeWasmSet(d0, 123n, fx, xaBeWasmLoadTy("vec", head(r))), tail(r));
       })()
     ),
     "v.store"(
       (() => {
+        const _vi = xaBeWasmVinfo(xaBeWasmVopTy(nth(3n, args), fx));
         const r0 = xaBeWasmAddr(nth(1n, args), nth(2n, args), 16n, fx, mc, acc);
         const r1 = xaBeWasmOp(nth(3n, args), 123n, null, fx, tail(r0), head(r0));
         return cons(xaBeWasmStoreTy("vec", head(r1)), tail(r1));
@@ -3136,62 +3145,80 @@ function xaBeWasmSwitchArms(scrut, valp, arms, dflt, bi, d, fx, mc, acc) {
 /** Ops the lowering dispatcher implements (used by the fail-closed pre-scan). */
 function xaBeWasmOpSupportedP(op) {
   return (
-    al_equal(op, "h.const") ||
-    (
-      al_equal(op, "h.refine") ||
-      (
-        al_equal(op, "h.clo.new") ||
-        (
-          al_equal(op, "h.arena.enter") ||
-          (
-            al_equal(op, "h.arena.exit") ||
-            (
-              al_equal(op, "h.mv.call") ||
-              (
-                al_equal(op, "call") ||
-                (
-                  al_equal(op, "call.u") ||
-                  (
-                    al_equal(op, "call.rt") ||
-                    (
-                      al_equal(op, "call.clo") ||
-                      (
-                        al_equal(op, "call.ext") ||
-                        (
-                          al_equal(op, "call.ext.raw") ||
-                          (
-                            al_equal(op, "v.load") ||
-                            (
-                              al_equal(op, "v.store") ||
-                              (
-                                al_equal(op, "v.zeroupper") ||
-                                (
-                                  al_bool((al_len(op) >= 2n)) &&
-                                  (
-                                    al_equal(al_sub(op, 0n, 2n), "l.") &&
-                                    (
-                                      al_bool((!(xaAirOpInfo(op) === null))) &&
-                                      (
-                                        al_bool((!(al_equal(op, "l.alloca.dyn")))) &&
-                                        (al_bool((!(al_equal(op, "l.load.vol")))) && al_bool((!(al_equal(op, "l.store.vol")))))
+    al_equal(op, "h.const")
+      ? true
+      : (
+        al_equal(op, "h.refine")
+          ? true
+          : (
+            al_equal(op, "h.clo.new")
+              ? true
+              : (
+                al_equal(op, "h.arena.enter")
+                  ? true
+                  : (
+                    al_equal(op, "h.arena.exit")
+                      ? true
+                      : (
+                        al_equal(op, "h.mv.call")
+                          ? true
+                          : (
+                            al_equal(op, "call")
+                              ? true
+                              : (
+                                al_equal(op, "call.u")
+                                  ? true
+                                  : (
+                                    al_equal(op, "call.rt")
+                                      ? true
+                                      : (
+                                        al_equal(op, "call.clo")
+                                          ? true
+                                          : (
+                                            al_equal(op, "call.ext")
+                                              ? true
+                                              : (
+                                                al_equal(op, "call.ext.raw")
+                                                  ? true
+                                                  : (
+                                                    al_equal(op, "v.load")
+                                                      ? true
+                                                      : (
+                                                        al_equal(op, "v.store")
+                                                          ? true
+                                                          : (
+                                                            al_equal(op, "v.zeroupper")
+                                                              ? true
+                                                              : al_or(
+                                                                xaBeWasmSimdOpP(op),
+                                                                () => (
+                                                                  al_bool((al_len(op) >= 2n)) &&
+                                                                  (
+                                                                    al_equal(al_sub(op, 0n, 2n), "l.") &&
+                                                                    (
+                                                                      al_bool((!(xaAirOpInfo(op) === null))) &&
+                                                                      (
+                                                                        al_bool((!(al_equal(op, "l.alloca.dyn")))) &&
+                                                                        (al_bool((!(al_equal(op, "l.load.vol")))) && al_bool((!(al_equal(op, "l.store.vol")))))
+                                                                      )
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
+                                                          )
+                                                      )
+                                                  )
+                                              )
+                                          )
                                       )
-                                    )
                                   )
-                                )
                               )
-                            )
                           )
-                        )
                       )
-                    )
                   )
-                )
               )
-            )
           )
-        )
       )
-    )
   );
 }
 
@@ -3239,7 +3266,7 @@ function xaBeWasmUnsupInsts(insts, i, n, mc) {
     const ins = xaAirVInstAt(insts, i);
     const op = al_str(xaAirInstOp(ins));
     const args = xaAirInstArgs(ins);
-    const m = ((!al_truthy(xaBeWasmOpSupportedP(op))) ? ("AIR-L op " + op) : ((al_equal(op, "l.fence") && al_truthy(xaAirVIoFenceOrd(args, xaAirInstAttrs(ins)))) ? "native hardware I/O fence" : (al_equal(op, "call.ext.raw") ? ("native-only call.ext.raw " + al_str(xaAirVOpArg1(head(args)))) : (al_equal(op, "call.ext") ? (() => {
+    const m = ((!al_truthy(xaBeWasmOpSupportedP(op))) ? ("AIR-L op " + op) : (((al_equal(op, "v.load") || al_equal(op, "v.store")) && al_truthy(xaBeWasmVWideP(args))) ? (op + " of a vector that is not 128 bits wide") : ((al_equal(op, "l.fence") && al_truthy(xaAirVIoFenceOrd(args, xaAirInstAttrs(ins)))) ? "native hardware I/O fence" : (al_equal(op, "call.ext.raw") ? ("native-only call.ext.raw " + al_str(xaAirVOpArg1(head(args)))) : (al_equal(op, "call.ext") ? (() => {
       const s = al_str(xaAirVOpArg1(head(args)));
       const imp = ((mc.get("imports") ?? null).get(s) ?? null);
       if (((imp === null) ||
@@ -3267,7 +3294,7 @@ function xaBeWasmUnsupInsts(insts, i, n, mc) {
       (xaBeA64CloLbl(xaAirVCalleeName(args), (mc.get("flm-any") ?? null)) === null)
         ? ("closure of " + xaAirVCalleeName(args))
         : null
-    ) : null)))))));
+    ) : null))))))));
     if ((!(m === null))) {
       return m;
     } else {
@@ -3865,5 +3892,474 @@ function xaBeWasmCompileFns(fns, dm, flm, rtP, mc, acc) {
     const r = xaBeWasmCompileFn(head(fns), dm, flm, rtP, mc);
     return xaBeWasmCompileFns(tail(fns), dm, flm, rtP, tail(r), cons(head(r), acc));
   }
+}
+
+/**
+ * (ety lanes lane-bytes bytes) of a 16-byte AIR vector type, failing closed on any other type or width: wasm32
+ * SIMD128 has only 128-bit vectors (256-bit AIR vectors are x86-64 AVX only).
+ */
+function xaBeWasmVinfo(vty) {
+  if ((pairp(vty) && al_eq(head(vty), sym("vec")) && (nth(3n, xaBeA64VecInfo(vty)) === 16n))) {
+    return xaBeA64VecInfo(vty);
+  } else {
+    throw new Error(("unsupported on wasm32: " + (formatSexp(vty) + " is not a 128-bit vector type")));
+  }
+}
+
+/** Declared AIR type of operand op (a vector variable's (vec T N) type). */
+function xaBeWasmVopTy(op, fx) {
+  return xaAirVOpType(op, (fx.get("valtbl") ?? null));
+}
+
+/** Whether a lane element type is f32 or f64. */
+function xaBeWasmVflP(ety) {
+  return (al_equal(ety, "f32") || al_equal(ety, "f64"));
+}
+
+/**
+ * SIMD128 sub-opcode of a lane-wise binary AIR op on element type ety, or nil where the op needs an expansion
+ * (float and i64 min/max, i8 multiply). Integer compares and min/max are signed.
+ */
+function xaBeWasmVbinCode(op, ety) {
+  const k = (al_equal(ety, "i8") ? 0n : (al_equal(ety, "i16") ? 1n : (al_equal(ety, "i32") ? 2n : (al_equal(ety, "i64") ? 3n : (al_equal(ety, "f32") ? 4n : 5n)))));
+  return xaBeWasmStrCase(
+    op,
+    "v.add"(nth(k, [110n, 142n, 174n, 206n, 228n, 240n])),
+    "v.sub"(nth(k, [113n, 145n, 177n, 209n, 229n, 241n])),
+    "v.mul"(nth(k, [null, 149n, 181n, 213n, 230n, 242n])),
+    "v.cmpeq"(nth(k, [35n, 45n, 55n, 214n, 65n, 71n])),
+    "v.cmpgt"(nth(k, [39n, 49n, 59n, 217n, 68n, 74n])),
+    "v.min"(nth(k, [118n, 150n, 182n, null, null, null])),
+    "v.max"(nth(k, [120n, 152n, 184n, null, null, null])),
+    "v.and"(78n),
+    "v.or"(80n),
+    "v.xor"(81n),
+    else_(null)
+  );
+}
+
+/** Push vector operands x then y and apply SIMD128 sub-opcode code. Returns (acc . mc). */
+function xaBeWasmVpush2(x, y, code, fx, mc, acc) {
+  const r0 = xaBeWasmOp(x, 123n, null, fx, mc, acc);
+  const r1 = xaBeWasmOp(y, 123n, null, fx, tail(r0), head(r0));
+  return cons(xaObjWasmSimd(code, head(r1)), tail(r1));
+}
+
+/**
+ * pmin/pmax sub-opcode for f32/f64 lanes, applied to (b, a): pmin(b, a) = (a < b) ? a : b and pmax(b, a) =
+ * (a > b) ? a : b, exactly AIR float v.min/v.max (b on NaN or equal lanes, like minps/maxps with a as destination).
+ */
+function xaBeWasmVfmmCode(minP, ety) {
+  if (al_equal(ety, "f32")) {
+    if (al_truthy(minP)) {
+      return 234n;
+    } else {
+      return 235n;
+    }
+  } else if (al_truthy(minP)) {
+    return 246n;
+  } else {
+    return 247n;
+  }
+}
+
+/** i64x2 signed min/max: v128.bitselect(a, b, i64x2.gt_s(b, a)) for min, bitselect(a, b, gt_s(a, b)) for max. */
+function xaBeWasmEmitVI64mm(minP, a, b, fx, mc, acc) {
+  const r0 = xaBeWasmOp(a, 123n, null, fx, mc, acc);
+  const r1 = xaBeWasmOp(b, 123n, null, fx, tail(r0), head(r0));
+  const r2 = (
+    al_truthy(minP)
+      ? xaBeWasmVpush2(b, a, 217n, fx, tail(r1), head(r1))
+      : xaBeWasmVpush2(a, b, 217n, fx, tail(r1), head(r1))
+  );
+  return cons(xaObjWasmSimd(82n, head(r2)), tail(r2));
+}
+
+/** i8x16 wrapping multiply: the even (low) bytes of the i16x8.extmul_low/high_i8x16_s products, by one shuffle. */
+function xaBeWasmEmitVI8mul(a, b, fx, mc, acc) {
+  const r0 = xaBeWasmVpush2(a, b, 156n, fx, mc, acc);
+  const r1 = xaBeWasmVpush2(a, b, 157n, fx, tail(r0), head(r0));
+  return cons(
+    xaObjWasmSimdBytes(
+      13n,
+      [0n, 2n, 4n, 6n, 8n, 10n, 12n, 14n, 16n, 18n, 20n, 22n, 24n, 26n, 28n, 30n],
+      head(r1)
+    ),
+    tail(r1)
+  );
+}
+
+/**
+ * Lower a lane-wise binary v.* op (add sub mul min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+ * the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
+ */
+function xaBeWasmEmitVbin(ins, op, fx, mc, acc) {
+  const args = xaAirInstArgs(ins);
+  const a = nth(0n, args);
+  const b = nth(1n, args);
+  const d0 = xaAirVDstName(head(xaAirInstDsts(ins)));
+  const ety = nth(0n, xaBeWasmVinfo(xaBeWasmVopTy(a, fx)));
+  const code = xaBeWasmVbinCode(op, ety);
+  const mm = (al_equal(op, "v.min") || al_equal(op, "v.max"));
+  const r = ((!(code === null)) ? xaBeWasmVpush2(a, b, code, fx, mc, acc) : ((al_truthy(mm) && al_truthy(xaBeWasmVflP(ety))) ? xaBeWasmVpush2(b, a, xaBeWasmVfmmCode(al_equal(op, "v.min"), ety), fx, mc, acc) : ((al_truthy(mm) && al_equal(ety, "i64")) ? xaBeWasmEmitVI64mm(al_equal(op, "v.min"), a, b, fx, mc, acc) : ((al_equal(op, "v.mul") && al_equal(ety, "i8")) ? xaBeWasmEmitVI8mul(a, b, fx, mc, acc) : (() => { throw new Error(("unsupported on wasm32: " + (op + (" on " + ety)))); })()))));
+  return cons(xaBeWasmSet(d0, 123n, fx, head(r)), tail(r));
+}
+
+/** Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc). */
+function xaBeWasmVlaneF64(op, ety, k, fx, mc, acc) {
+  const r = xaBeWasmOp(op, 123n, null, fx, mc, acc);
+  return cons(
+    (
+      al_equal(ety, "f32")
+        ? cons(187n, xaObjWasmSimdLane(31n, k, head(r)))
+        : xaObjWasmSimdLane(33n, k, head(r))
+    ),
+    tail(r)
+  );
+}
+
+/** Push lane k of integer vector op as an i64, sign-extended from the lane width. Returns (acc . mc). */
+function xaBeWasmVlaneI64(op, ety, k, fx, mc, acc) {
+  const r = xaBeWasmOp(op, 123n, null, fx, mc, acc);
+  return cons(
+    xaBeWasmStrCase(
+      ety,
+      "i8"(cons(172n, xaObjWasmSimdLane(21n, k, head(r)))),
+      "i16"(cons(172n, xaObjWasmSimdLane(24n, k, head(r)))),
+      "i32"(cons(172n, xaObjWasmSimdLane(27n, k, head(r)))),
+      else_(xaObjWasmSimdLane(29n, k, head(r)))
+    ),
+    tail(r)
+  );
+}
+
+/**
+ * Rebuild the float v.fma result on the stack lane by lane: replace_lane k with rt_wasm_fma(a[k], b[k], c[k])
+ * (always fused like l.fma; f32 lanes through the exact f64 product and one final rounding).
+ */
+function xaBeWasmVfmaLanes(args, ety, k, n, fx, mc, acc) {
+  if ((k >= n)) {
+    return cons(acc, mc);
+  } else {
+    const f32p = al_equal(ety, "f32");
+    const ra = xaBeWasmVlaneF64(nth(0n, args), ety, k, fx, mc, acc);
+    const rb = xaBeWasmVlaneF64(nth(1n, args), ety, k, fx, tail(ra), head(ra));
+    const rc = xaBeWasmVlaneF64(nth(2n, args), ety, k, fx, tail(rb), head(rb));
+    const a1 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_wasm_fma", tail(rc))), head(rc));
+    const a2 = xaObjWasmSimdLane((al_truthy(f32p) ? 32n : 34n), k, (al_truthy(f32p) ? cons(182n, a1) : a1));
+    return xaBeWasmVfmaLanes(args, ety, al_wrap((k + 1n)), n, fx, tail(rc), a2);
+  }
+}
+
+/** Lower v.fma a b c (a*b + c): integer lanes as a wrapping multiply then add, float lanes fused per lane. */
+function xaBeWasmEmitVfma(ins, fx, mc, acc) {
+  const args = xaAirInstArgs(ins);
+  const d0 = xaAirVDstName(head(xaAirInstDsts(ins)));
+  const vi = xaBeWasmVinfo(xaBeWasmVopTy(nth(0n, args), fx));
+  const ety = nth(0n, vi);
+  const r = (
+    al_truthy(xaBeWasmVflP(ety))
+      ? (() => {
+        const r0 = xaBeWasmOp(nth(0n, args), 123n, null, fx, mc, acc);
+        return xaBeWasmVfmaLanes(args, ety, 0n, nth(1n, vi), fx, tail(r0), head(r0));
+      })()
+      : (() => {
+        const r0 = (
+          al_equal(ety, "i8")
+            ? xaBeWasmEmitVI8mul(nth(0n, args), nth(1n, args), fx, mc, acc)
+            : xaBeWasmVpush2(nth(0n, args), nth(1n, args), xaBeWasmVbinCode("v.mul", ety), fx, mc, acc)
+        );
+        const r1 = xaBeWasmOp(nth(2n, args), 123n, null, fx, tail(r0), head(r0));
+        return cons(xaObjWasmSimd(xaBeWasmVbinCode("v.add", ety), head(r1)), tail(r1));
+      })()
+  );
+  return cons(xaBeWasmSet(d0, 123n, fx, head(r)), tail(r));
+}
+
+/** Prepend n lanes of the eb-byte little-endian two's-complement image of integer v (v128.const immediate bytes). */
+function xaBeWasmVconstRep(v, eb, n, acc) {
+  if ((n <= 0n)) {
+    return acc;
+  } else {
+    return xaBeWasmVconstRep(v, eb, al_wrap((n - 1n)), xaObjWasmLe(v, eb, acc));
+  }
+}
+
+/**
+ * Lower v.broadcast: an integer immediate on integer lanes becomes v128.const (the low lane bits of the value), any
+ * other source a splat (i64 sources wrapped to i32 for i8/i16/i32 lanes, which keeps the low lane bits exactly).
+ */
+function xaBeWasmEmitVbcast(ins, fx, mc, acc) {
+  const args = xaAirInstArgs(ins);
+  const hasTy = al_eq(xaAirVOpTag(head(args)), sym("imm-type"));
+  const src = (al_truthy(hasTy) ? nth(1n, args) : head(args));
+  const d = head(xaAirInstDsts(ins));
+  const vi = xaBeWasmVinfo((al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : xaAirVDstType(d)));
+  const ety = nth(0n, vi);
+  const fl = xaBeWasmVflP(ety);
+  const r = (
+    (al_eq(xaAirVOpTag(src), sym("imm-i")) && (!al_truthy(fl)))
+      ? cons(xaBeWasmVconstRep(xaAirVOpArg1(src), nth(2n, vi), nth(1n, vi), xaObjWasmSimd(12n, acc)), mc)
+      : (() => {
+        const r0 = xaBeWasmOp(src, (al_equal(ety, "f64") ? 124n : (al_equal(ety, "f32") ? 125n : 126n)), null, fx, mc, acc);
+        const a0 = ((al_truthy(fl) || al_equal(ety, "i64")) ? head(r0) : cons(167n, head(r0)));
+        return cons(
+          xaObjWasmSimd(
+            xaBeWasmStrCase(ety, "i8"(15n), "i16"(16n), "i32"(17n), "i64"(18n), "f32"(19n), else_(20n)),
+            a0
+          ),
+          tail(r0)
+        );
+      })()
+  );
+  return cons(xaBeWasmSet(xaAirVDstName(d), 123n, fx, head(r)), tail(r));
+}
+
+/**
+ * Lower v.extract of scalar lane k: integer lanes sign-extended into the i64 local (the canonical narrow form, as
+ * AArch64 SMOV), float lanes into their f32/f64 local. Vector-part extraction needs a 256-bit source and fails closed.
+ */
+function xaBeWasmEmitVextract(ins, fx, mc, acc) {
+  const args = xaAirInstArgs(ins);
+  const rem = (al_eq(xaAirVOpTag(head(args)), sym("imm-type")) ? tail(args) : args);
+  const src = nth(0n, rem);
+  const k = xaAirVOpArg1(nth(1n, rem));
+  const d = head(xaAirInstDsts(ins));
+  const vi = xaBeWasmVinfo(xaBeWasmVopTy(src, fx));
+  const ety = nth(0n, vi);
+  const chk = (
+    (pairp(xaAirVDstType(d)) || (!numberp(k)) || (k < 0n) || (k >= nth(1n, vi)))
+      ? (() => { throw new Error(("unsupported on wasm32: v.extract lane " + formatSexp(nth(1n, rem)))); })()
+      : true
+  );
+  const r = (
+    al_truthy(xaBeWasmVflP(ety))
+      ? xaBeWasmOp(src, 123n, null, fx, mc, acc)
+      : xaBeWasmVlaneI64(src, ety, k, fx, mc, acc)
+  );
+  const pr = (al_equal(ety, "f32") ? cons(125n, xaObjWasmSimdLane(31n, k, head(r))) : (al_equal(ety, "f64") ? cons(124n, xaObjWasmSimdLane(33n, k, head(r))) : cons(126n, head(r))));
+  return cons(xaBeWasmSet(xaAirVDstName(d), head(pr), fx, tail(pr)), tail(r));
+}
+
+/**
+ * Lower v.movemask: the lane sign bits in lane order (bit i from lane i, like pmovmskb / movmskps) through
+ * i8x16/i16x8/i32x4/i64x2.bitmask, zero-extended to the i64 destination.
+ */
+function xaBeWasmEmitVmovemask(ins, fx, mc, acc) {
+  const args = xaAirInstArgs(ins);
+  const src = (al_eq(xaAirVOpTag(head(args)), sym("imm-type")) ? nth(1n, args) : head(args));
+  const ety = nth(0n, xaBeWasmVinfo(xaBeWasmVopTy(src, fx)));
+  const code = (al_equal(ety, "i8") ? 100n : (al_equal(ety, "i16") ? 132n : ((al_equal(ety, "i32") || al_equal(ety, "f32")) ? 164n : 196n)));
+  const r = xaBeWasmOp(src, 123n, null, fx, mc, acc);
+  return cons(
+    xaBeWasmSet(xaAirVDstName(head(xaAirInstDsts(ins))), 126n, fx, cons(173n, xaObjWasmSimd(code, head(r)))),
+    tail(r)
+  );
+}
+
+/**
+ * Lower v.widen of the low lanes to double width (the verified forms): i64x2.extend_low_i32x4_s for i32 -> i64 and
+ * f64x2.promote_low_f32x4 for f32 -> f64.
+ */
+function xaBeWasmEmitVwiden(ins, fx, mc, acc) {
+  const args = xaAirInstArgs(ins);
+  const hasTy = al_eq(xaAirVOpTag(head(args)), sym("imm-type"));
+  const src = (al_truthy(hasTy) ? nth(1n, args) : head(args));
+  const d = head(xaAirInstDsts(ins));
+  const dety = nth(0n, xaBeWasmVinfo((al_truthy(hasTy) ? xaAirVOpArg1(head(args)) : xaAirVDstType(d))));
+  const sety = nth(0n, xaBeWasmVinfo(xaBeWasmVopTy(src, fx)));
+  const code = ((al_equal(dety, "i64") && al_equal(sety, "i32")) ? 199n : ((al_equal(dety, "f64") && al_equal(sety, "f32")) ? 95n : (() => { throw new Error(("unsupported on wasm32: v.widen " + (sety + (" -> " + dety)))); })()));
+  const r = xaBeWasmOp(src, 123n, null, fx, mc, acc);
+  return cons(xaBeWasmSet(xaAirVDstName(d), 123n, fx, xaObjWasmSimd(code, head(r))), tail(r));
+}
+
+/**
+ * Fold integer lanes k..n-1 of src into the i64 accumulator local tb with reduction rop (min/max select the lane
+ * on lane < acc / lane > acc, as the AArch64 csel fold).
+ */
+function xaBeWasmVredI(rop, src, ety, k, n, fx, mc, acc) {
+  if ((k >= n)) {
+    return cons(acc, mc);
+  } else {
+    const tb = (fx.get("tb") ?? null);
+    const tc = (fx.get("tc") ?? null);
+    const r = xaBeWasmVlaneI64(src, ety, k, fx, mc, acc);
+    const a1 = (
+      (al_equal(rop, "min") || al_equal(rop, "max"))
+        ? xaBeWasmAsm(
+          head(r),
+          lset(tc),
+          lget(tc),
+          lget(tb),
+          lget(tc),
+          lget(tb),
+          op((al_equal(rop, "min") ? 83n : 85n)),
+          select(),
+          lset(tb)
+        )
+        : xaBeWasmAsm(
+          head(r),
+          lget(tb),
+          op(
+            xaBeWasmStrCase(
+              rop,
+              "mul"(126n),
+              "and"(131n),
+              "or"(132n),
+              "xor"(133n),
+              "add"(124n),
+              else_((() => { throw new Error(("unsupported on wasm32: v.reduce " + rop)); })())
+            )
+          ),
+          lset(tb)
+        )
+    );
+    return xaBeWasmVredI(rop, src, ety, al_wrap((k + 1n)), n, fx, tail(r), a1);
+  }
+}
+
+/**
+ * Fold float lanes k..n-1 of src into the f64 accumulator local tf: add/mul in lane order, min/max keeping a NaN
+ * accumulator, else taking a NaN lane, else the ordered min/max (the AArch64 kit's fold, bit for bit).
+ */
+function xaBeWasmVredF(rop, src, ety, k, n, fx, mc, acc) {
+  if ((k >= n)) {
+    return cons(acc, mc);
+  } else {
+    const tf = (fx.get("tf") ?? null);
+    const tf2 = (fx.get("tf2") ?? null);
+    const r = xaBeWasmVlaneF64(src, ety, k, fx, mc, acc);
+    const a1 = (
+      (al_equal(rop, "min") || al_equal(rop, "max"))
+        ? xaBeWasmAsm(
+          head(r),
+          lset(tf2),
+          lget(tf),
+          lget(tf2),
+          lget(tf),
+          lget(tf),
+          op(98n),
+          lget(tf),
+          lget(tf2),
+          op((al_equal(rop, "min") ? 101n : 102n)),
+          op(114n),
+          select(),
+          lset(tf)
+        )
+        : xaBeWasmAsm(
+          head(r),
+          lset(tf2),
+          lget(tf),
+          lget(tf2),
+          op(
+            xaBeWasmStrCase(
+              rop,
+              "mul"(162n),
+              "add"(160n),
+              else_((() => { throw new Error(("unsupported on wasm32: v.reduce " + rop)); })())
+            )
+          ),
+          lset(tf)
+        )
+    );
+    return xaBeWasmVredF(rop, src, ety, al_wrap((k + 1n)), n, fx, tail(r), a1);
+  }
+}
+
+/**
+ * Lower v.reduce (add mul and or xor min max, default add) of all lanes in lane order: integer lanes in i64 then
+ * wrapped to the lane width, float lanes in f64 with one final rounding for f32.
+ */
+function xaBeWasmEmitVreduce(ins, fx, mc, acc) {
+  const args = xaAirInstArgs(ins);
+  const hasRop = al_eq(xaAirVOpTag(head(args)), sym("imm-sym"));
+  const rop = (al_truthy(hasRop) ? stringDowncase(al_str(xaAirVOpArg1(head(args)))) : "add");
+  const rem = (al_truthy(hasRop) ? tail(args) : args);
+  const src = (al_eq(xaAirVOpTag(head(rem)), sym("imm-type")) ? nth(1n, rem) : head(rem));
+  const vi = xaBeWasmVinfo(xaBeWasmVopTy(src, fx));
+  const ety = nth(0n, vi);
+  const d0 = xaAirVDstName(head(xaAirInstDsts(ins)));
+  if (al_truthy(xaBeWasmVflP(ety))) {
+    const tf = (fx.get("tf") ?? null);
+    const r0 = xaBeWasmVlaneF64(src, ety, 0n, fx, mc, acc);
+    const r1 = xaBeWasmVredF(rop, src, ety, 1n, nth(1n, vi), fx, tail(r0), xaObjWasmLocalSet(tf, head(r0)));
+    const a2 = xaObjWasmLocalGet(tf, head(r1));
+    return cons(
+      (
+        al_equal(ety, "f32")
+          ? xaBeWasmSet(d0, 125n, fx, cons(182n, a2))
+          : xaBeWasmSet(d0, 124n, fx, a2)
+      ),
+      tail(r1)
+    );
+  } else {
+    const tb = (fx.get("tb") ?? null);
+    const r0 = xaBeWasmVlaneI64(src, ety, 0n, fx, mc, acc);
+    const r1 = xaBeWasmVredI(rop, src, ety, 1n, nth(1n, vi), fx, tail(r0), xaObjWasmLocalSet(tb, head(r0)));
+    return cons(xaBeWasmSet(d0, 126n, fx, xaBeWasmWrap(ety, xaObjWasmLocalGet(tb, head(r1)))), tail(r1));
+  }
+}
+
+/** SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan). */
+function xaBeWasmSimdOpP(op) {
+  return (
+    al_equal(op, "v.add") ||
+    (
+      al_equal(op, "v.sub") ||
+      (
+        al_equal(op, "v.mul") ||
+        (
+          al_equal(op, "v.min") ||
+          (
+            al_equal(op, "v.max") ||
+            (
+              al_equal(op, "v.and") ||
+              (
+                al_equal(op, "v.or") ||
+                (
+                  al_equal(op, "v.xor") ||
+                  (
+                    al_equal(op, "v.cmpeq") ||
+                    (
+                      al_equal(op, "v.cmpgt") ||
+                      (
+                        al_equal(op, "v.fma") ||
+                        (
+                          al_equal(op, "v.broadcast") ||
+                          (
+                            al_equal(op, "v.extract") ||
+                            (al_equal(op, "v.movemask") || (al_equal(op, "v.widen") || al_equal(op, "v.reduce")))
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Whether a v.load / v.store names a vector type (its leading imm-type) other than 16 bytes, which SIMD128 cannot
+ * access in one v128 load or store.
+ */
+function xaBeWasmVWideP(args) {
+  return (
+    pairp(args)
+      ? (
+        al_eq(xaAirVOpTag(head(args)), sym("imm-type"))
+          ? (() => {
+            const ty = xaAirVOpArg1(head(args));
+            return al_bool((!(pairp(ty) && al_eq(head(ty), sym("vec")) && (nth(3n, xaBeA64VecInfo(ty)) === 16n))));
+          })()
+          : null
+      )
+      : null
+  );
 }
 

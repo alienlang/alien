@@ -5242,16 +5242,14 @@ func xaAirLScanCmod(cmod0 any, topFn any, extSigs any) any {
 	}
 }
 
-// Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set
-// (`'no-vec` on wasm32, `'acr-preempt` under preemptive ACR, else `t`), and lowering turns it into function attributes.
+// Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
+// else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 func xaAirLLoopOptApply(sd any, cmod any) any {
 	if (!alTruthy(xaCmodO2P(cmod))) {
 		return sd
 	} else {
 		tag := func() any {
-			if alTruthy(xaTgtWasmP(xaCmodTargetDesc(cmod))) {
-				return alSym("no-vec")
-			} else if alTruthy(xaCmodAcrPreemptP(cmod)) {
+			if alTruthy(xaCmodAcrPreemptP(cmod)) {
 				return alSym("acr-preempt")
 			} else {
 				return true
