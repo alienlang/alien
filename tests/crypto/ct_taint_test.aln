@@ -512,7 +512,7 @@
 ;; generation, decompose-ct high/low extraction, oblivious ExpandS compaction and SampleInBall position replay.
 (def- cov-dsa-probe () -> str
   (cat "  (def- probe-vec ((v !i64-vec) (s str) (i i64) (n i64) (b i64)) -> !i64-vec\n"
-       "    (if (fx= i n) v (probe-vec (put v i (fx- (fxand (byte s (fxand i 31)) 127) b)) s (fx+ i 1) n b)))\n"
+       "    (if (fx>= i n) v (probe-vec (put v i (fx- (fxand (byte s (fxand i 31)) 127) b)) s (fx+ i 1) n b)))\n"
        "  (def dsa-reject-probe ((s str)) -> i64\n"
        "    (n/reject-mask (probe-vec (i64-vec-make 1280 0) s 0 1280 64) (probe-vec (i64-vec-make 1536 0) s 0 1536 64)\n"
        "                   (probe-vec (i64-vec-make 1536 0) s 0 1536 64) (probe-vec (i64-vec-make 1536 0) s 0 1536 0)\n"
