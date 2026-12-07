@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1610,106 +1610,332 @@ func xavAmirNhrLocalLbls(insts []any, m XaiStrSet) XaiStrSet {
 	}
 }
 
-// True when `insts` contains a prologue `(20 imm)` carrying a valid `0x5A5A5A__` no-heap-regs header tag.
+// Explicit audited allow-list of strictly non-returning pure hardware/bounds fatal traps: every routine in this list
+// tailcalls `rt_fatal_str` (`src/xa_air_rt_core.aln` / `src/xa_air_rt_w2_sb_iso.aln`), which unconditionally calls
+// `exit_group(1)` (uncatchable) when `tc.sandbox == 0` and `act_catch == 0` (guaranteed in closed-world `--strict-unpriv`
+// no-TC dumps where `xav-amir-dump-no-tc-p` holds) and never resumes any caller on Tier-A unwinds either. Compact
+// unframed `push r12/r13` callers are gated strictly to closed-world no-TC dumps (`closed-fatal-ok`).
+func xavAmirIpraNoreturnP(tgt string) bool {
+	return (alEqual(tgt, "rt_prim_oob") ||
+		alEqual(tgt, "rt_prim_oob_val") ||
+		alEqual(tgt, "rt_div_zero") ||
+		alEqual(tgt, "rt_gc_oom") ||
+		alEqual(tgt, "rt_fatal") ||
+		alEqual(tgt, "rt_fatal_str") ||
+		alEqual(tgt, "rt_err_pair") ||
+		alEqual(tgt, "rt_err_pair_val") ||
+		alEqual(tgt, "rt_err_not_num") ||
+		alEqual(tgt, "rt_err_not_num_val") ||
+		alEqual(tgt, "rt_err_not_str") ||
+		alEqual(tgt, "rt_err_not_str_val") ||
+		alEqual(tgt, "rt_err_not_vec") ||
+		alEqual(tgt, "rt_err_arity") ||
+		alEqual(tgt, "rt_err_notfn") ||
+		alEqual(tgt, "rt_err_type") ||
+		alEqual(tgt, "rt_err_type_val") ||
+		alEqual(tgt, "rt_err_i64raw_ovf") ||
+		alEqual(tgt, "rt_err_not_map") ||
+		alEqual(tgt, "rt_err_not_slice") ||
+		alEqual(tgt, "rt_err_i32_rng") ||
+		alEqual(tgt, "rt_err_u8_rng") ||
+		alEqual(tgt, "rt_err_depth"))
+}
+
+// Explicit audited allow-list of strictly non-returning `rt_fatal_str`-backed traps (which always call
+// `rt_restore_heap_regs` before any unwind or exit; excludes `rt_unwind_return`, `rt_b_error*`, `rt_sb_do_longjmp`,
+// `rt_sb_unwind*`, `rt_err_user`, and returning helpers like `rt_err_i64_msg`).
+func xavAmirNhrFatalTrapP(tgt string) bool {
+	return (alTruthy(xavAmirIpraNoreturnP(tgt)) ||
+		alEqual(tgt, "rt_sb_stack_err") ||
+		alEqual(tgt, "rt_sandbox_fuel_err") ||
+		alEqual(tgt, "rt_sandbox_stack_err") ||
+		alEqual(tgt, "rt_sandbox_mem_err") ||
+		alEqual(tgt, "rt_sb_cap_err") ||
+		alEqual(tgt, "rt_err_str_big") ||
+		alEqual(tgt, "rt_err_str_big_val") ||
+		alEqual(tgt, "rt_err_i64_val") ||
+		alEqual(tgt, "rt_err_expects") ||
+		alEqual(tgt, "rt_err_arity_clo") ||
+		alEqual(tgt, "rt_err_len_type") ||
+		alEqual(tgt, "rt_err_vsz") ||
+		alEqual(tgt, "rt_err_not_f64") ||
+		alEqual(tgt, "rt_err_not_i64v") ||
+		alEqual(tgt, "rt_err_not_f64v") ||
+		alEqual(tgt, "rt_err_not_f32v") ||
+		alEqual(tgt, "rt_err_not_i32v") ||
+		alEqual(tgt, "rt_err_not_u8v") ||
+		alEqual(tgt, "rt_err_f32add_len") ||
+		alEqual(tgt, "rt_err_i32add_len") ||
+		alEqual(tgt, "rt_err_nul") ||
+		alEqual(tgt, "rt_err_io") ||
+		alEqual(tgt, "rt_err_f64_int") ||
+		alEqual(tgt, "rt_err_arena_depth") ||
+		alEqual(tgt, "rt_err_catch_depth") ||
+		alEqual(tgt, "rt_bad_ret") ||
+		alEqual(tgt, "rt_type_err") ||
+		alEqual(tgt, "rt_fx_ovf") ||
+		alEqual(tgt, "rt_oob_err") ||
+		alEqual(tgt, "rt_cap_err") ||
+		alEqual(tgt, "rt_contract_err") ||
+		alEqual(tgt, "rt_io_err") ||
+		alEqual(tgt, "rt_oom") ||
+		alEqual(tgt, "rt_bytes_notstr"))
+}
+
+// True when every target label string in `tgts` is a defined local label in `l2b`.
 // local
-func xavAmirNhrHasHdrP(insts []any) bool {
-	if (insts == nil) {
-		return nil
-	} else if (pairp(alHead(insts)) &&
-		(alHead(alHead(insts)) == 20) &&
-		numberp(nth(1, alHead(insts))) &&
-		(xavAmirNhrHdrMeta(nth(1, alHead(insts))) > 0)) {
+func xavAmirJtblTgtsLocalP(tgts any, l2b any) bool {
+	if (tgts == nil) {
 		return true
+	} else if ((!pairp(tgts)) || (!stringp(alHead(tgts))) || (!(alHas(l2b, xavLblKey(alHead(tgts)))))) {
+		return nil
 	} else {
-		return xavAmirNhrHasHdrP(alTail(insts))
+		return xavAmirJtblTgtsLocalP(alTail(tgts), l2b)
 	}
 }
 
-// Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility;
-// returns `t` (no user-call deps), a list of callee user-function labels, or `nil` if disqualified.
+// True when jump-table `tlbl` (in this unit's `xjtbl_` namespace) appears in function metadata `jtbls` and every
+// target label in that table is a local label in `l2b`.
+func xavAmirJtblMetaLocalP(jtbls any, tlbl any, l2b any) bool {
+	if ((!stringp(tlbl)) || (!(alTruthy(stringEqAt(tlbl, 0, "xjtbl_")))) || (!pairp(jtbls))) {
+		return nil
+	} else if (pairp(alHead(jtbls)) && alEqual(alHead(alHead(jtbls)), tlbl)) {
+		return (pairp(alTail(alHead(jtbls))) && alTruthy(xavAmirJtblTgtsLocalP(alTail(alHead(jtbls)), l2b)))
+	} else {
+		return xavAmirJtblMetaLocalP(alTail(jtbls), tlbl, l2b)
+	}
+}
+
+// Skip leading `(0 lbl)` label directives and decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue
+// position `push rbp; mov rbp, rsp; push-i imm` (never mid-stream). Back-edges to leading entry labels with a live
+// frame are rejected by `xav-amir-st-merge` and `xav-amir-step-push-pop`. Returns `0` when absent or non-canonical.
 // local
-func xavAmirNhrScanInsts(insts []any, l2b XaiStrSet, strictNoalloc XaiStrSet, hasHdr bool, hasJtbl bool, deps any) any {
+func xavAmirNhrProHdr(insts []any) int64 {
+	if (!pairp(insts)) {
+		return 0
+	} else if (pairp(alHead(insts)) && (alHead(alHead(insts)) == 0)) {
+		return xavAmirNhrProHdr(alTail(insts))
+	} else if (pairp(alTail(insts)) && pairp(alTail(alTail(insts)))) {
+		i0 := alHead(insts)
+		i1 := alHead(alTail(insts))
+		i2 := alHead(alTail(alTail(insts)))
+		if (pairp(i0) &&
+			(alHead(i0) == 18) &&
+			pairp(alTail(i0)) &&
+			alEqual(nth(1, i0), 5) &&
+			pairp(i1) &&
+			(alHead(i1) == 1) &&
+			pairp(alTail(i1)) &&
+			pairp(alTail(alTail(i1))) &&
+			alEqual(nth(1, i1), 5) &&
+			alEqual(nth(2, i1), 4) &&
+			pairp(i2) &&
+			(alHead(i2) == 20) &&
+			pairp(alTail(i2)) &&
+			numberp(nth(1, i2))) {
+			return xavAmirNhrHdrMeta(nth(1, i2))
+		} else {
+			return 0
+		}
+	} else {
+		return 0
+	}
+}
+
+// Scan unframed `insts` for ordered compact `push -> pop` pairs of `r12`/`r13` (rejecting any function containing
+// `push rbp`). Exact path-sensitive save-before-read/write and restore-before-exit enforcement runs unconditionally
+// in `xav-amir-verify-fn` (`xav-amir-step-regs` / `soffs` / `xav-amir-st-merge`).
+// local
+func xavAmirNhrCompactMask(insts []any, p12 int64, p13 int64) int64 {
+	if (!pairp(insts)) {
+		return (func() any { if (p12 == 3) { return 4096 }; return 0 }() | func() any { if (p13 == 3) { return 8192 }; return 0 }())
+	} else {
+		ins := alHead(insts)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return -1 }()
+		a1 := func() any { if (pairp(ins) && pairp(alTail(ins))) { return nth(1, ins) }; return nil }()
+		if ((op == 18) && alEqual(a1, 5)) {
+			return 0
+		} else {
+			return xavAmirNhrCompactMask(
+				alTail(insts),
+				func() any {
+					if ((op == 18) && alEqual(a1, 12)) {
+						return (p12 | 1)
+					} else if ((op == 19) && alEqual(a1, 12) && (!((p12 & 1) == 0))) {
+						return (p12 | 2)
+					} else {
+						return p12
+					}
+				}(),
+				func() any {
+					if ((op == 18) && alEqual(a1, 13)) {
+						return (p13 | 1)
+					} else if ((op == 19) && alEqual(a1, 13) && (!((p13 & 1) == 0))) {
+						return (p13 | 2)
+					} else {
+						return p13
+					}
+				}(),
+			)
+		}
+	}
+}
+
+// Determine which heap registers (`r12`=4096, `r13`=8192) a function is eligible to borrow for `mir-nhr`:
+// canonical prologue `0x5A5A5A__` header bits `q12`/`q13`, or ordered unframed compact `push`/`pop` pairs.
+// local
+func xavAmirNhrAllowedMask(insts []any) int64 {
+	hm := xavAmirNhrProHdr(insts)
+	if (hm > 0) {
+		return (func() any { if ((alShr(hm, 4) & 15) == 0) { return 0 }; return 4096 }() | func() any { if ((hm & 15) == 0) { return 0 }; return 8192 }())
+	} else {
+		return xavAmirNhrCompactMask(insts, 0, 0)
+	}
+}
+
+// Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility; returns
+// `(values deps trap-kind)` where `deps` is `t` (no user-call deps), a callee-label list, or `nil` if disqualified,
+// and `trap-kind` is `0` (trap-free), `1` (pure IPRA-noreturn fatal traps only), or `2` (framed-NHR fatal traps).
+// Rejects out-of-range/reserved opcodes, syscall/`rep`/indirect-call/FSGSBASE ops, cross-block `op 60` jump tables
+// (`icache` `imap` uses 0-based `insts` indexing and `xav-amir-jtbl-find-mov` aborts on `op 9` or any dst write),
+// and `tk=2` header-dependent traps in functions lacking a canonical framed `0x5A5A5A__` header (`has-framed-hdr`).
+// local
+func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b XaiStrSet, strictNoalloc XaiStrSet, allowR1213 int64, hasFramedHdr bool, jtbls any, deps any, tk int64) any {
 	if ((deps == nil) || (insts == nil)) {
-		return deps
+		return alValues(deps, tk)
+	} else if (!pairp(alHead(insts))) {
+		return alValues(nil, 0)
 	} else {
 		ins := alHead(insts)
 		op := alHead(ins)
-		rmask, wmask, _, _ := xavAmirRwMasks(ins)
-		d1 := func() any {
-			if ((op == 53) || (op == 59)) {
-				return nil
-			} else if ((op == 60) && (!alTruthy(hasJtbl))) {
-				return nil
-			} else if ((op == 20) && numberp(nth(1, ins)) && (nth(1, ins) > 0) && (nth(1, ins) < 65536)) {
-				return nil
-			} else if ((!alTruthy(hasHdr)) && (!(((rmask | wmask) & 12288) == 0))) {
-				return nil
-			} else if (((op == 71) || (op == 150)) &&
-				numberp(nth(1, ins)) &&
-				((nth(1, ins) == 208) || (nth(1, ins) == 70016) || (nth(1, ins) == 70024))) {
-				return nil
-			} else if ((op == 9) || (op == 7) || (op == 8) || (op == 5) || (op == 6)) {
-				tgt := func() any { if ((op == 5) || (op == 6)) { return nth(2, ins) }; return nth(1, ins) }()
-				if ((!(op == 9)) && alHas(l2b, xavLblKey(tgt))) {
-					return deps
-				} else if (stringp(tgt) && alTruthy(xavTrapLabelP(tgt))) {
-					return deps
-				} else if (!stringp(tgt)) {
-					return nil
-				} else if ((alLen(tgt) >= 3) && alTruthy(stringEqAt(tgt, 0, "rt_"))) {
-					if alTruthy(xavAmirRtNhrSafeP(tgt, strictNoalloc)) {
-						return deps
-					} else {
-						return nil
-					}
-				} else {
-					return alCons(tgt, func() any { if alEq(deps, true) { return nil }; return deps }())
-				}
+		nextBs := func() any {
+			if (numberp(op) &&
+				((op == 0) || (op == 5) || (op == 6) || (op == 7) || (op == 8) || (op == 21) || (op == 60))) {
+				return alWrap((idx + 1))
 			} else {
-				return deps
+				return blkStart
 			}
 		}()
-		return xavAmirNhrScanInsts(alTail(insts), l2b, strictNoalloc, hasHdr, hasJtbl, d1)
+		if ((!numberp(op)) ||
+			(op < 0) ||
+			(op > 207) ||
+			(op == 146) ||
+			(op == 147) ||
+			(op == 149) ||
+			(op == 182)) {
+			return alValues(nil, 0)
+		} else {
+			rmask, wmask, _, _ := xavAmirRwMasks(ins)
+			d1, tk1 := func() any {
+	if ((op == 53) || (op == 54) || (op == 55) || (op == 59) || (op == 177) || (op == 178)) {
+		return alValues(nil, 0)
+	} else if (op == 60) {
+		tlbl := func() any { if (pairp(jtbls) && (!(imap == nil))) { return xavAmirJtblFindMov(imap, blkStart, alWrap((idx - 1)), xavI1(ins), 3) }; return nil }()
+		if ((!(tlbl == nil)) && alTruthy(xavAmirJtblMetaLocalP(jtbls, tlbl, l2b))) {
+			return alValues(deps, tk)
+		} else {
+			return alValues(nil, 0)
+		}
+	} else if ((op == 20) && numberp(nth(1, ins)) && (nth(1, ins) > 0) && (nth(1, ins) < 65536)) {
+		return alValues(nil, 0)
+	} else if (!((((rmask | wmask) & 12288) & (allowR1213 ^ 65535)) == 0)) {
+		return alValues(nil, 0)
+	} else if (((op == 71) || (op == 150)) &&
+		numberp(nth(1, ins)) &&
+		((nth(1, ins) == 208) || (nth(1, ins) == 70016) || (nth(1, ins) == 70024))) {
+		return alValues(nil, 0)
+	} else if ((op == 9) || (op == 7) || (op == 8) || (op == 5) || (op == 6)) {
+		tgt := func() any { if ((op == 5) || (op == 6)) { return nth(2, ins) }; return nth(1, ins) }()
+		if ((!(op == 9)) && alHas(l2b, xavLblKey(tgt))) {
+			return alValues(deps, tk)
+		} else if (!stringp(tgt)) {
+			return alValues(nil, 0)
+		} else if alTruthy(xavAmirIpraNoreturnP(tgt)) {
+			return alValues(deps, func() any { if (tk > 1) { return tk }; return 1 }())
+		} else if alTruthy(xavAmirNhrFatalTrapP(tgt)) {
+			if (alTruthy(hasFramedHdr) || (allowR1213 == 0)) {
+				return alValues(deps, 2)
+			} else {
+				return alValues(nil, 0)
+			}
+		} else if ((alLen(tgt) >= 3) && alTruthy(stringEqAt(tgt, 0, "rt_"))) {
+			if ((alTruthy(hasFramedHdr) || (allowR1213 == 0)) &&
+				alTruthy(xavAmirRtNhrSafeP(tgt, strictNoalloc))) {
+				return alValues(deps, 2)
+			} else {
+				return alValues(nil, 0)
+			}
+		} else {
+			return alValues(alCons(tgt, func() any { if alEq(deps, true) { return nil }; return deps }()), tk)
+		}
+	} else {
+		return alValues(deps, tk)
+	}
+}()
+			return xavAmirNhrScanInsts(
+				alTail(insts),
+				alWrap((idx + 1)),
+				nextBs,
+				imap,
+				l2b,
+				strictNoalloc,
+				allowR1213,
+				hasFramedHdr,
+				jtbls,
+				d1,
+				tk1,
+			)
+		}
 	}
 }
 
-// Collect optimistic MIR no-heap-regs candidates and user-callee edges across `fents`.
+// Collect optimistic MIR no-heap-regs candidates (`cands`: fn -> trap-kind `0`/`1`/`2`), user-callee edges,
+// and `compact-set` (compact unframed candidates that borrow `r12`/`r13` without a framed `0x5A5A5A__` header).
 // local
-func xavAmirNhrInit(fents []any, strictNoalloc XaiStrSet, cands XaiStrSet, edges []any) any {
+func xavAmirNhrInit(fents []any, strictNoalloc XaiStrSet, icache map[any]any, cands XaiStrIntMap, edges []any, compactSet XaiStrSet) (XaiStrIntMap, []any, XaiStrSet) {
 	if (fents == nil) {
-		return alCons(cands, edges)
+		return cands, edges, compactSet
 	} else {
 		fe := alHead(fents)
 		flen := func() any { if pairp(fe) { return xavListLen(fe) }; return -1 }()
 		nm := func() any { if (flen >= 5) { return alStr(nth(0, fe)) }; return nil }()
 		ngc := func() any { if (flen >= 5) { return nth(1, fe) }; return 1 }()
 		insts := func() any { if (flen >= 5) { return nth(4, fe) }; return nil }()
-		deps := func() any {
-			if ((nm == nil) || (!(ngc == 0))) {
-				return nil
-			} else {
-				return xavAmirNhrScanInsts(
-					insts,
-					xavAmirNhrLocalLbls(insts, map[any]any{}),
-					strictNoalloc,
-					xavAmirNhrHasHdrP(insts),
-					(flen == 6),
-					true,
-				)
-			}
-		}()
-		return xavAmirNhrInit(
-			alTail(fents),
-			strictNoalloc,
-			func() any { if alTruthy(deps) { return alPut(cands, nm, true) }; return cands }(),
-			func() any { if pairp(deps) { return alCons(alCons(nm, deps), edges) }; return edges }(),
-		)
+		jtbls := func() any { if (flen == 6) { return nth(5, fe) }; return nil }()
+		imap := func() any { if ((!(nm == nil)) && (!(icache == nil)) && alHas(icache, nm)) { return nth(1, alGet(icache, nm)) }; return nil }()
+		if ((nm == nil) || (!(ngc == 0))) {
+			return xavAmirNhrInit(alTail(fents), strictNoalloc, icache, cands, edges, compactSet)
+		} else {
+			hasFramedHdr := (xavAmirNhrProHdr(insts) > 0)
+			allowR1213 := xavAmirNhrAllowedMask(insts)
+			deps, tk := xavAmirNhrScanInsts(
+	insts,
+	0,
+	0,
+	imap,
+	xavAmirNhrLocalLbls(insts, map[any]any{}),
+	strictNoalloc,
+	allowR1213,
+	hasFramedHdr,
+	jtbls,
+	true,
+	0,
+)
+			return xavAmirNhrInit(
+				alTail(fents),
+				strictNoalloc,
+				icache,
+				func() any { if alTruthy(deps) { return alPut(cands, nm, tk) }; return cands }(),
+				func() any { if pairp(deps) { return alCons(alCons(nm, deps), edges) }; return edges }(),
+				func() any { if (alTruthy(deps) && (!alTruthy(hasFramedHdr)) && (!(allowR1213 == 0))) { return alPut(compactSet, nm, true) }; return compactSet }(),
+			)
+		}
 	}
 }
 
 // True when every callee label in `ds` remains in `cands`.
 // local
-func xavAmirNhrDepsOkP(ds []any, cands XaiStrSet) bool {
+func xavAmirNhrDepsOkP(ds []any, cands XaiStrIntMap) bool {
 	if (ds == nil) {
 		return true
 	} else if (!(alHas(cands, alHead(ds)))) {
@@ -1721,7 +1947,7 @@ func xavAmirNhrDepsOkP(ds []any, cands XaiStrSet) bool {
 
 // One GFP pruning sweep over MIR no-heap-regs call-graph edges.
 // local
-func xavAmirNhrPrunePass(edges []any, cands XaiStrSet, keep []any, chg bool) any {
+func xavAmirNhrPrunePass(edges []any, cands XaiStrIntMap, keep []any, chg bool) any {
 	if (edges == nil) {
 		return []any{cands, keep, chg}
 	} else {
@@ -1737,24 +1963,159 @@ func xavAmirNhrPrunePass(edges []any, cands XaiStrSet, keep []any, chg bool) any
 	}
 }
 
-// Iterate MIR no-heap-regs GFP pruning to convergence.
+// Iterate MIR no-heap-regs GFP pruning to convergence, returning `(values surviving-cands surviving-edges)`.
 // local
-func xavAmirNhrFix(edges []any, cands XaiStrSet) XaiStrSet {
+func xavAmirNhrFix(edges []any, cands XaiStrIntMap) (XaiStrIntMap, []any) {
 	pr := xavAmirNhrPrunePass(edges, cands, nil, nil)
 	if alTruthy(nth(2, pr)) {
 		return xavAmirNhrFix(nth(1, pr), nth(0, pr))
 	} else {
-		return nth(0, pr)
+		return nth(0, pr), nth(1, pr)
 	}
 }
 
-// Independently compute the set of MIR functions in `fents` proven free of allocation and unsaved `r12`/`r13` use.
-func xavAmirComputeNhrSet(fents []any, strictNoalloc XaiStrSet) XaiStrSet {
-	init := xavAmirNhrInit(fents, strictNoalloc, map[any]any{}, nil)
-	if (alTail(init) == nil) {
-		return alHead(init)
+// Maximum transitive trap kind (`0` < `1` < `2`) across callee labels `ds` in `cands`.
+// local
+func xavAmirNhrMaxTk(ds []any, cands XaiStrIntMap, acc int64) int64 {
+	if (ds == nil) {
+		return acc
 	} else {
-		return xavAmirNhrFix(alTail(init), alHead(init))
+		v := alMapGetOr(cands, alHead(ds), 2)
+		return xavAmirNhrMaxTk(alTail(ds), cands, func() any { if (v > acc) { return v }; return acc }())
+	}
+}
+
+// One LFP pass propagating transitive trap kinds (`0`=trap-free, `1`=IPRA-noreturn fatal, `2`=framed-NHR fatal).
+// local
+func xavAmirNhrTkPass(edges []any, cands XaiStrIntMap, chg bool) (XaiStrIntMap, bool) {
+	if (edges == nil) {
+		return cands, chg
+	} else {
+		e := alHead(edges)
+		nm := alHead(e)
+		ov := alMapGetOr(cands, nm, 2)
+		nv := xavAmirNhrMaxTk(alTail(e), cands, ov)
+		if (nv == ov) {
+			return xavAmirNhrTkPass(alTail(edges), cands, chg)
+		} else {
+			return xavAmirNhrTkPass(alTail(edges), alPut(cands, nm, nv), true)
+		}
+	}
+}
+
+// Iterate NHR trap-kind LFP to convergence, failing closed to empty map if step cap expires.
+// local
+func xavAmirNhrTkFix(edges []any, cands XaiStrIntMap, steps int64) XaiStrIntMap {
+	if (steps <= 0) {
+		return map[any]any{}
+	} else {
+		c2, chg := xavAmirNhrTkPass(edges, cands, nil)
+		if alTruthy(chg) {
+			return xavAmirNhrTkFix(edges, c2, alWrap((steps - 1)))
+		} else {
+			return c2
+		}
+	}
+}
+
+// Prune any compact `r12`/`r13`-borrowing candidate in `ks` whose converged transitive trap kind reached `2`
+// (header-dependent traps / `rt-nhr-safe`), returning `(values pruned-cands changed-p)`.
+// local
+func xavAmirNhrDropCompactTk2(ks []any, cands XaiStrIntMap, chg bool) (XaiStrIntMap, bool) {
+	if (ks == nil) {
+		return cands, chg
+	} else if (alHas(cands, alHead(ks)) && (alMapGetOr(cands, alHead(ks), 0) >= 2)) {
+		return xavAmirNhrDropCompactTk2(alTail(ks), alDel(cands, alHead(ks)), true)
+	} else {
+		return xavAmirNhrDropCompactTk2(alTail(ks), cands, chg)
+	}
+}
+
+// Joint GFP+LFP fixpoint: prune unreachable/disqualified callees, propagate transitive trap kinds, then drop any
+// compact `r12`/`r13` candidate with `tk == 2` and re-prune cascading callers until convergence (fail closed on cap).
+// local
+func xavAmirNhrJointFix(edges []any, cands XaiStrIntMap, compactSet XaiStrSet, steps int64) XaiStrIntMap {
+	if (steps <= 0) {
+		return map[any]any{}
+	} else {
+		c1, e1 := xavAmirNhrFix(edges, cands)
+		c2 := func() any { if (e1 == nil) { return c1 }; return xavAmirNhrTkFix(e1, c1, alWrap((2 + alWrap((4 * alLen(c1)))))) }()
+		if (alLen(compactSet) == 0) {
+			return c2
+		} else {
+			c3, chg := xavAmirNhrDropCompactTk2(mapKeys(compactSet), c2, nil)
+			if alTruthy(chg) {
+				return xavAmirNhrJointFix(e1, c3, compactSet, alWrap((steps - 1)))
+			} else {
+				return c3
+			}
+		}
+	}
+}
+
+// Independently compute the map of MIR functions in `fents` proven free of allocation, unwinding traps, and unsaved
+// `r12`/`r13` use, mapping each qualifying function name to its transitive trap kind (`0`=trap-free,
+// `1`=IPRA-noreturn fatal traps only, `2`=framed-NHR fatal traps). Compact unframed `r12`/`r13` candidates whose
+// transitive trap kind reaches `2` (and their cascading callers) are pruned to a joint fixpoint.
+func xavAmirComputeNhrSet(fents []any, strictNoalloc XaiStrSet, icache map[any]any) XaiStrIntMap {
+	c0, e0, cmp0 := xavAmirNhrInit(fents, strictNoalloc, icache, map[any]any{}, nil, map[any]any{})
+	if (e0 == nil) {
+		if (alLen(cmp0) == 0) {
+			return c0
+		} else {
+			c1, _ := xavAmirNhrDropCompactTk2(mapKeys(cmp0), c0, nil)
+			return c1
+		}
+	} else {
+		return xavAmirNhrJointFix(e0, c0, cmp0, alWrap((2 + alLen(c0))))
+	}
+}
+
+// True when no instruction in `insts` writes `gs:` (TC/catch/sandbox state) or calls any sandbox/unwind routine.
+// local
+func xavAmirInstsNoTcP(insts []any) bool {
+	if (insts == nil) {
+		return true
+	} else if (!pairp(alHead(insts))) {
+		return nil
+	} else {
+		ins := alHead(insts)
+		op := alHead(ins)
+		tgt := func() any {
+			if ((op == 5) || (op == 6)) {
+				return xavI2(ins)
+			} else if ((op == 7) || (op == 8) || (op == 9)) {
+				return xavI1(ins)
+			} else {
+				return nil
+			}
+		}()
+		if ((op == 71) ||
+			(op == 150) ||
+			(stringp(tgt) &&
+				(alEqual(tgt, "rt_unwind_return") ||
+					alEqual(tgt, "rt_b_error") ||
+					alEqual(tgt, "rt_b_error_sb") ||
+					alTruthy(stringEqAt(tgt, 0, "rt_sb_")) ||
+					alTruthy(stringEqAt(tgt, 0, "rt_sandbox_")) ||
+					alTruthy(stringEqAt(tgt, 0, "rt_b_xa_jit_sandbox"))))) {
+			return nil
+		} else {
+			return xavAmirInstsNoTcP(alTail(insts))
+		}
+	}
+}
+
+// True when the entire MIR dump contains zero `gs:` writes and zero sandbox/unwind calls (closed-world `no-tc` dump).
+func xavAmirDumpNoTcP(fents []any) bool {
+	if (fents == nil) {
+		return true
+	} else if (!(pairp(alHead(fents)) && (xavListLen(alHead(fents)) >= 5))) {
+		return nil
+	} else if (!(alTruthy(xavAmirInstsNoTcP(nth(4, alHead(fents)))))) {
+		return nil
+	} else {
+		return xavAmirDumpNoTcP(alTail(fents))
 	}
 }
 
@@ -1888,27 +2249,50 @@ func xavAmirSoffsGet(soffs any, r int64) int64 {
 	}
 }
 
-// Record saved rbp-relative negative offset `off` for callee-saved register `r` in the 5-slot `soffs` vector.
+// Record saved strictly negative offset `off < 0` for callee-saved register `r` in the 5-slot `soffs` vector.
+// Fails closed if a non-negative offset is ever passed (0 is reserved as the absent sentinel).
 func xavAmirSoffsPut(soffs any, r int64, off int64) any {
-	o0 := func() any { if (soffs == nil) { return 0 }; return alAt(soffs, 0) }()
-	o1 := func() any { if (soffs == nil) { return 0 }; return alAt(soffs, 1) }()
-	o2 := func() any { if (soffs == nil) { return 0 }; return alAt(soffs, 2) }()
-	o3 := func() any { if (soffs == nil) { return 0 }; return alAt(soffs, 3) }()
-	o4 := func() any { if (soffs == nil) { return 0 }; return alAt(soffs, 4) }()
-	__xar_case_k := r
-	switch __xar_case_k {
-	case 3:
-		return []any{off, o1, o2, o3, o4}
-	case 12:
-		return []any{o0, off, o2, o3, o4}
-	case 13:
-		return []any{o0, o1, off, o3, o4}
-	case 14:
-		return []any{o0, o1, o2, off, o4}
-	case 15:
-		return []any{o0, o1, o2, o3, off}
-	default:
-		return soffs
+	if (off >= 0) {
+		panic(alCat("xav-amir-soffs-put: non-negative save offset ", alStr(off)))
+	} else {
+		o0 := func() any { if (soffs == nil) { return 0 }; return alAt(soffs, 0) }()
+		o1 := func() any { if (soffs == nil) { return 0 }; return alAt(soffs, 1) }()
+		o2 := func() any { if (soffs == nil) { return 0 }; return alAt(soffs, 2) }()
+		o3 := func() any { if (soffs == nil) { return 0 }; return alAt(soffs, 3) }()
+		o4 := func() any { if (soffs == nil) { return 0 }; return alAt(soffs, 4) }()
+		__xar_case_k := r
+		switch __xar_case_k {
+		case 3:
+			return []any{off, o1, o2, o3, o4}
+		case 12:
+			return []any{o0, off, o2, o3, o4}
+		case 13:
+			return []any{o0, o1, off, o3, o4}
+		case 14:
+			return []any{o0, o1, o2, off, o4}
+		case 15:
+			return []any{o0, o1, o2, o3, off}
+		default:
+			return soffs
+		}
+	}
+}
+
+// Clear saved slot `r` from the 5-slot `soffs` vector, collapsing to `nil` when all five slots are absent.
+func xavAmirSoffsDel(soffs any, r int64) any {
+	if (soffs == nil) {
+		return nil
+	} else {
+		o0 := func() any { if (r == 3) { return 0 }; return alAt(soffs, 0) }()
+		o1 := func() any { if (r == 12) { return 0 }; return alAt(soffs, 1) }()
+		o2 := func() any { if (r == 13) { return 0 }; return alAt(soffs, 2) }()
+		o3 := func() any { if (r == 14) { return 0 }; return alAt(soffs, 3) }()
+		o4 := func() any { if (r == 15) { return 0 }; return alAt(soffs, 4) }()
+		if ((o0 == 0) && (o1 == 0) && (o2 == 0) && (o3 == 0) && (o4 == 0)) {
+			return nil
+		} else {
+			return []any{o0, o1, o2, o3, o4}
+		}
 	}
 }
 
@@ -1937,6 +2321,16 @@ func xavAmirSoffsOverlapP(soffs any, lo int64, hi int64) bool {
 			alTruthy(xavSoffsSlotOvP(alAt(soffs, 2), lo, hi)) ||
 			alTruthy(xavSoffsSlotOvP(alAt(soffs, 3), lo, hi)) ||
 			alTruthy(xavSoffsSlotOvP(alAt(soffs, 4), lo, hi)))
+	}
+}
+
+// Check whether a stack access spanning `[lo, hi)` overlaps any 8-byte slot holding saved `r12` or `r13`.
+func xavAmirSoffsR1213OverlapP(soffs any, lo int64, hi int64) bool {
+	if (soffs == nil) {
+		return nil
+	} else {
+		return (alTruthy(xavSoffsSlotOvP(alAt(soffs, 1), lo, hi)) ||
+			alTruthy(xavSoffsSlotOvP(alAt(soffs, 2), lo, hi)))
 	}
 }
 
@@ -3991,6 +4385,10 @@ func xavAmirThrowEdge(ins []any, st XaiAmirSt, nst XaiAmirSt, tailP bool, l2b Xa
 				(sNhi > 0) &&
 				(alTail(top) > alWrap((-8 * alWrap((sNhi + 2)))))) {
 				return nil, edges, alCat(fnName, "@", alStr(idx), ": unwind to saved rsp=", alStr(alTail(top)), " above active GC root slots (nhi=", alStr(sNhi), ")")
+			} else if (alHas(fpmSt, 38) || (!(alMapGetOr(fpmSt, 39, 0) == 0))) {
+				return nil, edges, alCat(fnName, "@", alStr(idx), ": R4 violation: unwind into catch handler while r12/r13 borrowed")
+			} else if ((!(alTruthy(xavFlagPm(sFl, 1)))) && (!(alAt(st, 7) == nil))) {
+				return nil, edges, alCat(fnName, "@", alStr(idx), ": R3 violation: unwind with live compact callee-save slot")
 			} else {
 				return true, alCons(alCons(alGet(l2b, xavLblKey(alHead(top))), xavAmirHandlerDlvCfi(
 					xavAmirHandlerSt(s, alTail(top), alTail(cs)),

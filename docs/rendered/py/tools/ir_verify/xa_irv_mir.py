@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 139 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1531,62 +1531,361 @@ def xav_amir_nhr_local_lbls(insts: list[Any], m: XaiStrSet) -> XaiStrSet:
         ins = head(insts)
         return xav_amir_nhr_local_lbls(tail(insts), (map_put(m, xav_lbl_key(nth(1, ins)), True) if (pairp(ins) and al_num_eq(head(ins), 0)) else m))
 
-# True when `insts` contains a prologue `(20 imm)` carrying a valid `0x5A5A5A__` no-heap-regs header tag.
-# local
-def xav_amir_nhr_has_hdr_p(insts: list[Any]) -> bool:
-    if (insts is None):
-        return None
-    elif (pairp(head(insts)) and
-        al_num_eq(head(head(insts)), 20) and
-        numberp(nth(1, head(insts))) and
-        (xav_amir_nhr_hdr_meta(nth(1, head(insts))) > 0)):
-        return True
-    else:
-        return xav_amir_nhr_has_hdr_p(tail(insts))
+# Explicit audited allow-list of strictly non-returning pure hardware/bounds fatal traps: every routine in this list
+# tailcalls `rt_fatal_str` (`src/xa_air_rt_core.aln` / `src/xa_air_rt_w2_sb_iso.aln`), which unconditionally calls
+# `exit_group(1)` (uncatchable) when `tc.sandbox == 0` and `act_catch == 0` (guaranteed in closed-world `--strict-unpriv`
+# no-TC dumps where `xav-amir-dump-no-tc-p` holds) and never resumes any caller on Tier-A unwinds either. Compact
+# unframed `push r12/r13` callers are gated strictly to closed-world no-TC dumps (`closed-fatal-ok`).
+def xav_amir_ipra_noreturn_p(tgt: str) -> bool:
+    return (
+        al_equal(tgt, "rt_prim_oob") or
+        (
+            al_equal(tgt, "rt_prim_oob_val") or
+            (
+                al_equal(tgt, "rt_div_zero") or
+                (
+                    al_equal(tgt, "rt_gc_oom") or
+                    (
+                        al_equal(tgt, "rt_fatal") or
+                        (
+                            al_equal(tgt, "rt_fatal_str") or
+                            (
+                                al_equal(tgt, "rt_err_pair") or
+                                (
+                                    al_equal(tgt, "rt_err_pair_val") or
+                                    (
+                                        al_equal(tgt, "rt_err_not_num") or
+                                        (
+                                            al_equal(tgt, "rt_err_not_num_val") or
+                                            (
+                                                al_equal(tgt, "rt_err_not_str") or
+                                                (
+                                                    al_equal(tgt, "rt_err_not_str_val") or
+                                                    (
+                                                        al_equal(tgt, "rt_err_not_vec") or
+                                                        (
+                                                            al_equal(tgt, "rt_err_arity") or
+                                                            (
+                                                                al_equal(tgt, "rt_err_notfn") or
+                                                                (
+                                                                    al_equal(tgt, "rt_err_type") or
+                                                                    (
+                                                                        al_equal(tgt, "rt_err_type_val") or
+                                                                        (
+                                                                            al_equal(tgt, "rt_err_i64raw_ovf") or
+                                                                            (
+                                                                                al_equal(tgt, "rt_err_not_map") or
+                                                                                (
+                                                                                    al_equal(tgt, "rt_err_not_slice") or
+                                                                                    (
+                                                                                        al_equal(tgt, "rt_err_i32_rng") or
+                                                                                        (al_equal(tgt, "rt_err_u8_rng") or al_equal(tgt, "rt_err_depth"))
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
 
-# Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility;
-# returns `t` (no user-call deps), a list of callee user-function labels, or `nil` if disqualified.
+# Explicit audited allow-list of strictly non-returning `rt_fatal_str`-backed traps (which always call
+# `rt_restore_heap_regs` before any unwind or exit; excludes `rt_unwind_return`, `rt_b_error*`, `rt_sb_do_longjmp`,
+# `rt_sb_unwind*`, `rt_err_user`, and returning helpers like `rt_err_i64_msg`).
+def xav_amir_nhr_fatal_trap_p(tgt: str) -> bool:
+    return al_or(
+        xav_amir_ipra_noreturn_p(tgt),
+        lambda: (
+            al_equal(tgt, "rt_sb_stack_err") or
+            (
+                al_equal(tgt, "rt_sandbox_fuel_err") or
+                (
+                    al_equal(tgt, "rt_sandbox_stack_err") or
+                    (
+                        al_equal(tgt, "rt_sandbox_mem_err") or
+                        (
+                            al_equal(tgt, "rt_sb_cap_err") or
+                            (
+                                al_equal(tgt, "rt_err_str_big") or
+                                (
+                                    al_equal(tgt, "rt_err_str_big_val") or
+                                    (
+                                        al_equal(tgt, "rt_err_i64_val") or
+                                        (
+                                            al_equal(tgt, "rt_err_expects") or
+                                            (
+                                                al_equal(tgt, "rt_err_arity_clo") or
+                                                (
+                                                    al_equal(tgt, "rt_err_len_type") or
+                                                    (
+                                                        al_equal(tgt, "rt_err_vsz") or
+                                                        (
+                                                            al_equal(tgt, "rt_err_not_f64") or
+                                                            (
+                                                                al_equal(tgt, "rt_err_not_i64v") or
+                                                                (
+                                                                    al_equal(tgt, "rt_err_not_f64v") or
+                                                                    (
+                                                                        al_equal(tgt, "rt_err_not_f32v") or
+                                                                        (
+                                                                            al_equal(tgt, "rt_err_not_i32v") or
+                                                                            (
+                                                                                al_equal(tgt, "rt_err_not_u8v") or
+                                                                                (
+                                                                                    al_equal(tgt, "rt_err_f32add_len") or
+                                                                                    (
+                                                                                        al_equal(tgt, "rt_err_i32add_len") or
+                                                                                        (
+                                                                                            al_equal(tgt, "rt_err_nul") or
+                                                                                            (
+                                                                                                al_equal(tgt, "rt_err_io") or
+                                                                                                (
+                                                                                                    al_equal(tgt, "rt_err_f64_int") or
+                                                                                                    (
+                                                                                                        al_equal(tgt, "rt_err_arena_depth") or
+                                                                                                        (
+                                                                                                            al_equal(tgt, "rt_err_catch_depth") or
+                                                                                                            (
+                                                                                                                al_equal(tgt, "rt_bad_ret") or
+                                                                                                                (
+                                                                                                                    al_equal(tgt, "rt_type_err") or
+                                                                                                                    (
+                                                                                                                        al_equal(tgt, "rt_fx_ovf") or
+                                                                                                                        (
+                                                                                                                            al_equal(tgt, "rt_oob_err") or
+                                                                                                                            (
+                                                                                                                                al_equal(tgt, "rt_cap_err") or
+                                                                                                                                (
+                                                                                                                                    al_equal(tgt, "rt_contract_err") or
+                                                                                                                                    (al_equal(tgt, "rt_io_err") or (al_equal(tgt, "rt_oom") or al_equal(tgt, "rt_bytes_notstr")))
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# True when every target label string in `tgts` is a defined local label in `l2b`.
 # local
-def xav_amir_nhr_scan_insts(insts: list[Any], l2b: XaiStrSet, strict_noalloc: XaiStrSet, has_hdr: bool, has_jtbl: bool, deps):
+def xav_amir_jtbl_tgts_local_p(tgts, l2b) -> bool:
+    if (tgts is None):
+        return True
+    elif ((not pairp(tgts)) or (not stringp(head(tgts))) or (not (xav_lbl_key(head(tgts)) in l2b))):
+        return None
+    else:
+        return xav_amir_jtbl_tgts_local_p(tail(tgts), l2b)
+
+# True when jump-table `tlbl` (in this unit's `xjtbl_` namespace) appears in function metadata `jtbls` and every
+# target label in that table is a local label in `l2b`.
+def xav_amir_jtbl_meta_local_p(jtbls, tlbl, l2b) -> bool:
+    if ((not stringp(tlbl)) or (not al_truthy(string_eq_at(tlbl, 0, "xjtbl_"))) or (not pairp(jtbls))):
+        return None
+    elif (pairp(head(jtbls)) and al_equal(head(head(jtbls)), tlbl)):
+        return (xav_amir_jtbl_tgts_local_p(tail(head(jtbls)), l2b) if pairp(tail(head(jtbls))) else None)
+    else:
+        return xav_amir_jtbl_meta_local_p(tail(jtbls), tlbl, l2b)
+
+# Skip leading `(0 lbl)` label directives and decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue
+# position `push rbp; mov rbp, rsp; push-i imm` (never mid-stream). Back-edges to leading entry labels with a live
+# frame are rejected by `xav-amir-st-merge` and `xav-amir-step-push-pop`. Returns `0` when absent or non-canonical.
+# local
+def xav_amir_nhr_pro_hdr(insts: list[Any]) -> int:
+    if (not pairp(insts)):
+        return 0
+    elif (pairp(head(insts)) and al_num_eq(head(head(insts)), 0)):
+        return xav_amir_nhr_pro_hdr(tail(insts))
+    elif (pairp(tail(insts)) and pairp(tail(tail(insts)))):
+        i0 = head(insts)
+        i1 = head(tail(insts))
+        i2 = head(tail(tail(insts)))
+        if (pairp(i0) and
+            al_num_eq(head(i0), 18) and
+            pairp(tail(i0)) and
+            al_equal(nth(1, i0), 5) and
+            pairp(i1) and
+            al_num_eq(head(i1), 1) and
+            pairp(tail(i1)) and
+            pairp(tail(tail(i1))) and
+            al_equal(nth(1, i1), 5) and
+            al_equal(nth(2, i1), 4) and
+            pairp(i2) and
+            al_num_eq(head(i2), 20) and
+            pairp(tail(i2)) and
+            numberp(nth(1, i2))):
+            return xav_amir_nhr_hdr_meta(nth(1, i2))
+        else:
+            return 0
+    else:
+        return 0
+
+# Scan unframed `insts` for ordered compact `push -> pop` pairs of `r12`/`r13` (rejecting any function containing
+# `push rbp`). Exact path-sensitive save-before-read/write and restore-before-exit enforcement runs unconditionally
+# in `xav-amir-verify-fn` (`xav-amir-step-regs` / `soffs` / `xav-amir-st-merge`).
+# local
+def xav_amir_nhr_compact_mask(insts: list[Any], p12: int, p13: int) -> int:
+    if (not pairp(insts)):
+        return ((4096 if al_num_eq(p12, 3) else 0) | (8192 if al_num_eq(p13, 3) else 0))
+    else:
+        ins = head(insts)
+        op = (head(ins) if pairp(ins) else -1)
+        a1 = (nth(1, ins) if (pairp(ins) and pairp(tail(ins))) else None)
+        if (al_num_eq(op, 18) and al_equal(a1, 5)):
+            return 0
+        else:
+            return xav_amir_nhr_compact_mask(tail(insts), ((p12 | 1) if (al_num_eq(op, 18) and al_equal(a1, 12)) else ((p12 | 2) if (al_num_eq(op, 19) and al_equal(a1, 12) and (not al_num_eq((p12 & 1), 0))) else p12)), ((p13 | 1) if (al_num_eq(op, 18) and al_equal(a1, 13)) else ((p13 | 2) if (al_num_eq(op, 19) and al_equal(a1, 13) and (not al_num_eq((p13 & 1), 0))) else p13)))
+
+# Determine which heap registers (`r12`=4096, `r13`=8192) a function is eligible to borrow for `mir-nhr`:
+# canonical prologue `0x5A5A5A__` header bits `q12`/`q13`, or ordered unframed compact `push`/`pop` pairs.
+# local
+def xav_amir_nhr_allowed_mask(insts: list[Any]) -> int:
+    hm = xav_amir_nhr_pro_hdr(insts)
+    if (hm > 0):
+        return ((0 if al_num_eq(((hm >> 4) & 15), 0) else 4096) | (0 if al_num_eq((hm & 15), 0) else 8192))
+    else:
+        return xav_amir_nhr_compact_mask(insts, 0, 0)
+
+# Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility; returns
+# `(values deps trap-kind)` where `deps` is `t` (no user-call deps), a callee-label list, or `nil` if disqualified,
+# and `trap-kind` is `0` (trap-free), `1` (pure IPRA-noreturn fatal traps only), or `2` (framed-NHR fatal traps).
+# Rejects out-of-range/reserved opcodes, syscall/`rep`/indirect-call/FSGSBASE ops, cross-block `op 60` jump tables
+# (`icache` `imap` uses 0-based `insts` indexing and `xav-amir-jtbl-find-mov` aborts on `op 9` or any dst write),
+# and `tk=2` header-dependent traps in functions lacking a canonical framed `0x5A5A5A__` header (`has-framed-hdr`).
+# local
+def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2b: XaiStrSet, strict_noalloc: XaiStrSet, allow_r1213: int, has_framed_hdr: bool, jtbls, deps, tk: int):
     if ((deps is None) or (insts is None)):
-        return deps
+        return (deps, tk)
+    elif (not pairp(head(insts))):
+        return (None, 0)
     else:
         ins = head(insts)
         op = head(ins)
-        rmask, wmask, _xrm, _xwm = xav_amir_rw_masks(ins)
-        d1 = (None if (al_num_eq(op, 53) or al_num_eq(op, 59)) else (None if (al_num_eq(op, 60) and (not al_truthy(has_jtbl))) else (None if (al_num_eq(op, 20) and numberp(nth(1, ins)) and (nth(1, ins) > 0) and (nth(1, ins) < 65536)) else (None if ((not al_truthy(has_hdr)) and (not al_num_eq(((rmask | wmask) & 12288), 0))) else (None if ((al_num_eq(op, 71) or al_num_eq(op, 150)) and
-            numberp(nth(1, ins)) and
-            (al_num_eq(nth(1, ins), 208) or al_num_eq(nth(1, ins), 70016) or al_num_eq(nth(1, ins), 70024))) else ((
-            lambda tgt:
-                (deps if ((not al_num_eq(op, 9)) and (xav_lbl_key(tgt) in l2b)) else (deps if (stringp(tgt) and al_truthy(xav_trap_label_p(tgt))) else (None if (not stringp(tgt)) else ((deps if al_truthy(xav_amir_rt_nhr_safe_p(tgt, strict_noalloc)) else None) if ((al_len(tgt) >= 3) and al_truthy(string_eq_at(tgt, 0, "rt_"))) else cons(tgt, (None if al_eq(deps, True) else deps))))))
-        )((nth(2, ins) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else nth(1, ins))) if (al_num_eq(op, 9) or
-            al_num_eq(op, 7) or
-            al_num_eq(op, 8) or
-            al_num_eq(op, 5) or
-            al_num_eq(op, 6)) else deps))))))
-        return xav_amir_nhr_scan_insts(tail(insts), l2b, strict_noalloc, has_hdr, has_jtbl, d1)
+        next_bs = (
+            al_wrap((idx + 1))
+            if (numberp(op) and
+                (al_num_eq(op, 0) or
+                    al_num_eq(op, 5) or
+                    al_num_eq(op, 6) or
+                    al_num_eq(op, 7) or
+                    al_num_eq(op, 8) or
+                    al_num_eq(op, 21) or
+                    al_num_eq(op, 60)))
+            else blk_start
+        )
+        if ((not numberp(op)) or
+            (op < 0) or
+            (op > 207) or
+            al_num_eq(op, 146) or
+            al_num_eq(op, 147) or
+            al_num_eq(op, 149) or
+            al_num_eq(op, 182)):
+            return (None, 0)
+        else:
+            rmask, wmask, _xrm, _xwm = xav_amir_rw_masks(ins)
+            d1, tk1 = ((None, 0) if (al_num_eq(op, 53) or
+    al_num_eq(op, 54) or
+    al_num_eq(op, 55) or
+    al_num_eq(op, 59) or
+    al_num_eq(op, 177) or
+    al_num_eq(op, 178)) else ((
+    lambda tlbl:
+        (
+            (deps, tk)
+            if ((not (tlbl is None)) and al_truthy(xav_amir_jtbl_meta_local_p(jtbls, tlbl, l2b)))
+            else (None, 0)
+        )
+)((
+        xav_amir_jtbl_find_mov(imap, blk_start, al_wrap((idx - 1)), xav_i1(ins), 3)
+        if (pairp(jtbls) and (not (imap is None)))
+        else None
+    )) if al_num_eq(op, 60) else ((None, 0) if (al_num_eq(op, 20) and numberp(nth(1, ins)) and (nth(1, ins) > 0) and (nth(1, ins) < 65536)) else ((None, 0) if (not al_num_eq((((rmask | wmask) & 12288) & (allow_r1213 ^ 65535)), 0)) else ((None, 0) if ((al_num_eq(op, 71) or al_num_eq(op, 150)) and
+    numberp(nth(1, ins)) and
+    (al_num_eq(nth(1, ins), 208) or al_num_eq(nth(1, ins), 70016) or al_num_eq(nth(1, ins), 70024))) else ((
+    lambda tgt:
+        ((deps, tk) if ((not al_num_eq(op, 9)) and (xav_lbl_key(tgt) in l2b)) else ((None, 0) if (not stringp(tgt)) else ((deps, (tk if (tk > 1) else 1)) if al_truthy(xav_amir_ipra_noreturn_p(tgt)) else (((deps, 2) if (al_truthy(has_framed_hdr) or al_num_eq(allow_r1213, 0)) else (None, 0)) if al_truthy(xav_amir_nhr_fatal_trap_p(tgt)) else ((
+            (deps, 2)
+            if ((al_truthy(has_framed_hdr) or al_num_eq(allow_r1213, 0)) and
+                al_truthy(xav_amir_rt_nhr_safe_p(tgt, strict_noalloc)))
+            else (None, 0)
+        ) if ((al_len(tgt) >= 3) and al_truthy(string_eq_at(tgt, 0, "rt_"))) else (cons(tgt, (None if al_eq(deps, True) else deps)), tk))))))
+)((nth(2, ins) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else nth(1, ins))) if (al_num_eq(op, 9) or
+    al_num_eq(op, 7) or
+    al_num_eq(op, 8) or
+    al_num_eq(op, 5) or
+    al_num_eq(op, 6)) else (deps, tk)))))))
+            return xav_amir_nhr_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, strict_noalloc, allow_r1213, has_framed_hdr, jtbls, d1, tk1)
 
-# Collect optimistic MIR no-heap-regs candidates and user-callee edges across `fents`.
+# Collect optimistic MIR no-heap-regs candidates (`cands`: fn -> trap-kind `0`/`1`/`2`), user-callee edges,
+# and `compact-set` (compact unframed candidates that borrow `r12`/`r13` without a framed `0x5A5A5A__` header).
 # local
-def xav_amir_nhr_init(fents: list[Any], strict_noalloc: XaiStrSet, cands: XaiStrSet, edges: list[Any]):
+def xav_amir_nhr_init(fents: list[Any], strict_noalloc: XaiStrSet, icache: dict[Any, Any], cands: XaiStrIntMap, edges: list[Any], compact_set: XaiStrSet) -> tuple[XaiStrIntMap, list[Any], XaiStrSet]:
     if (fents is None):
-        return cons(cands, edges)
+        return (cands, edges, compact_set)
     else:
         fe = head(fents)
         flen = (xav_list_len(fe) if pairp(fe) else -1)
         nm = (str(nth(0, fe)) if (flen >= 5) else None)
         ngc = (nth(1, fe) if (flen >= 5) else 1)
         insts = (nth(4, fe) if (flen >= 5) else None)
-        deps = (
-            None
-            if ((nm is None) or (not al_num_eq(ngc, 0)))
-            else xav_amir_nhr_scan_insts(insts, xav_amir_nhr_local_lbls(insts, {}), strict_noalloc, xav_amir_nhr_has_hdr_p(insts), al_bool(al_num_eq(flen, 6)), True)
+        jtbls = (nth(5, fe) if al_num_eq(flen, 6) else None)
+        imap = (
+            nth(1, icache.get(nm))
+            if ((not (nm is None)) and (not (icache is None)) and (nm in icache))
+            else None
         )
-        return xav_amir_nhr_init(tail(fents), strict_noalloc, (map_put(cands, nm, True) if al_truthy(deps) else cands), (cons(cons(nm, deps), edges) if pairp(deps) else edges))
+        if ((nm is None) or (not al_num_eq(ngc, 0))):
+            return xav_amir_nhr_init(tail(fents), strict_noalloc, icache, cands, edges, compact_set)
+        else:
+            has_framed_hdr = al_bool((xav_amir_nhr_pro_hdr(insts) > 0))
+            allow_r1213 = xav_amir_nhr_allowed_mask(insts)
+            deps, tk = xav_amir_nhr_scan_insts(insts, 0, 0, imap, xav_amir_nhr_local_lbls(insts, {}), strict_noalloc, allow_r1213, has_framed_hdr, jtbls, True, 0)
+            return xav_amir_nhr_init(tail(fents), strict_noalloc, icache, (map_put(cands, nm, tk) if al_truthy(deps) else cands), (cons(cons(nm, deps), edges) if pairp(deps) else edges), (
+                map_put(compact_set, nm, True)
+                if (al_truthy(deps) and (not al_truthy(has_framed_hdr)) and (not al_num_eq(allow_r1213, 0)))
+                else compact_set
+            ))
 
 # True when every callee label in `ds` remains in `cands`.
 # local
-def xav_amir_nhr_deps_ok_p(ds: list[Any], cands: XaiStrSet) -> bool:
+def xav_amir_nhr_deps_ok_p(ds: list[Any], cands: XaiStrIntMap) -> bool:
     if (ds is None):
         return True
     elif (not (head(ds) in cands)):
@@ -1596,7 +1895,7 @@ def xav_amir_nhr_deps_ok_p(ds: list[Any], cands: XaiStrSet) -> bool:
 
 # One GFP pruning sweep over MIR no-heap-regs call-graph edges.
 # local
-def xav_amir_nhr_prune_pass(edges: list[Any], cands: XaiStrSet, keep: list[Any], chg: bool):
+def xav_amir_nhr_prune_pass(edges: list[Any], cands: XaiStrIntMap, keep: list[Any], chg: bool):
     if (edges is None):
         return [cands, keep, chg]
     else:
@@ -1609,22 +1908,129 @@ def xav_amir_nhr_prune_pass(edges: list[Any], cands: XaiStrSet, keep: list[Any],
         else:
             return xav_amir_nhr_prune_pass(tail(edges), map_del(cands, nm), keep, True)
 
-# Iterate MIR no-heap-regs GFP pruning to convergence.
+# Iterate MIR no-heap-regs GFP pruning to convergence, returning `(values surviving-cands surviving-edges)`.
 # local
-def xav_amir_nhr_fix(edges: list[Any], cands: XaiStrSet) -> XaiStrSet:
+def xav_amir_nhr_fix(edges: list[Any], cands: XaiStrIntMap) -> tuple[XaiStrIntMap, list[Any]]:
     pr = xav_amir_nhr_prune_pass(edges, cands, None, None)
     if al_truthy(nth(2, pr)):
         return xav_amir_nhr_fix(nth(1, pr), nth(0, pr))
     else:
-        return nth(0, pr)
+        return (nth(0, pr), nth(1, pr))
 
-# Independently compute the set of MIR functions in `fents` proven free of allocation and unsaved `r12`/`r13` use.
-def xav_amir_compute_nhr_set(fents: list[Any], strict_noalloc: XaiStrSet) -> XaiStrSet:
-    init = xav_amir_nhr_init(fents, strict_noalloc, {}, None)
-    if (tail(init) is None):
-        return head(init)
+# Maximum transitive trap kind (`0` < `1` < `2`) across callee labels `ds` in `cands`.
+# local
+def xav_amir_nhr_max_tk(ds: list[Any], cands: XaiStrIntMap, acc: int) -> int:
+    if (ds is None):
+        return acc
     else:
-        return xav_amir_nhr_fix(tail(init), head(init))
+        v = al_map_get_or(cands, head(ds), 2)
+        return xav_amir_nhr_max_tk(tail(ds), cands, (v if (v > acc) else acc))
+
+# One LFP pass propagating transitive trap kinds (`0`=trap-free, `1`=IPRA-noreturn fatal, `2`=framed-NHR fatal).
+# local
+def xav_amir_nhr_tk_pass(edges: list[Any], cands: XaiStrIntMap, chg: bool) -> tuple[XaiStrIntMap, bool]:
+    if (edges is None):
+        return (cands, chg)
+    else:
+        e = head(edges)
+        nm = head(e)
+        ov = al_map_get_or(cands, nm, 2)
+        nv = xav_amir_nhr_max_tk(tail(e), cands, ov)
+        if al_num_eq(nv, ov):
+            return xav_amir_nhr_tk_pass(tail(edges), cands, chg)
+        else:
+            return xav_amir_nhr_tk_pass(tail(edges), map_put(cands, nm, nv), True)
+
+# Iterate NHR trap-kind LFP to convergence, failing closed to empty map if step cap expires.
+# local
+def xav_amir_nhr_tk_fix(edges: list[Any], cands: XaiStrIntMap, steps: int) -> XaiStrIntMap:
+    if (steps <= 0):
+        return {}
+    else:
+        c2, chg = xav_amir_nhr_tk_pass(edges, cands, None)
+        if al_truthy(chg):
+            return xav_amir_nhr_tk_fix(edges, c2, al_wrap((steps - 1)))
+        else:
+            return c2
+
+# Prune any compact `r12`/`r13`-borrowing candidate in `ks` whose converged transitive trap kind reached `2`
+# (header-dependent traps / `rt-nhr-safe`), returning `(values pruned-cands changed-p)`.
+# local
+def xav_amir_nhr_drop_compact_tk2(ks: list[Any], cands: XaiStrIntMap, chg: bool) -> tuple[XaiStrIntMap, bool]:
+    if (ks is None):
+        return (cands, chg)
+    elif ((head(ks) in cands) and (al_map_get_or(cands, head(ks), 0) >= 2)):
+        return xav_amir_nhr_drop_compact_tk2(tail(ks), map_del(cands, head(ks)), True)
+    else:
+        return xav_amir_nhr_drop_compact_tk2(tail(ks), cands, chg)
+
+# Joint GFP+LFP fixpoint: prune unreachable/disqualified callees, propagate transitive trap kinds, then drop any
+# compact `r12`/`r13` candidate with `tk == 2` and re-prune cascading callers until convergence (fail closed on cap).
+# local
+def xav_amir_nhr_joint_fix(edges: list[Any], cands: XaiStrIntMap, compact_set: XaiStrSet, steps: int) -> XaiStrIntMap:
+    if (steps <= 0):
+        return {}
+    else:
+        c1, e1 = xav_amir_nhr_fix(edges, cands)
+        c2 = (c1 if (e1 is None) else xav_amir_nhr_tk_fix(e1, c1, al_wrap((2 + al_wrap((4 * al_len(c1)))))))
+        if al_num_eq(al_len(compact_set), 0):
+            return c2
+        else:
+            c3, chg = xav_amir_nhr_drop_compact_tk2(map_keys(compact_set), c2, None)
+            if al_truthy(chg):
+                return xav_amir_nhr_joint_fix(e1, c3, compact_set, al_wrap((steps - 1)))
+            else:
+                return c3
+
+# Independently compute the map of MIR functions in `fents` proven free of allocation, unwinding traps, and unsaved
+# `r12`/`r13` use, mapping each qualifying function name to its transitive trap kind (`0`=trap-free,
+# `1`=IPRA-noreturn fatal traps only, `2`=framed-NHR fatal traps). Compact unframed `r12`/`r13` candidates whose
+# transitive trap kind reaches `2` (and their cascading callers) are pruned to a joint fixpoint.
+def xav_amir_compute_nhr_set(fents: list[Any], strict_noalloc: XaiStrSet, icache: dict[Any, Any]) -> XaiStrIntMap:
+    c0, e0, cmp0 = xav_amir_nhr_init(fents, strict_noalloc, icache, {}, None, {})
+    if (e0 is None):
+        if al_num_eq(al_len(cmp0), 0):
+            return c0
+        else:
+            c1, _chg = xav_amir_nhr_drop_compact_tk2(map_keys(cmp0), c0, None)
+            return c1
+    else:
+        return xav_amir_nhr_joint_fix(e0, c0, cmp0, al_wrap((2 + al_len(c0))))
+
+# True when no instruction in `insts` writes `gs:` (TC/catch/sandbox state) or calls any sandbox/unwind routine.
+# local
+def xav_amir_insts_no_tc_p(insts: list[Any]) -> bool:
+    if (insts is None):
+        return True
+    elif (not pairp(head(insts))):
+        return None
+    else:
+        ins = head(insts)
+        op = head(ins)
+        tgt = (xav_i2(ins) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else (xav_i1(ins) if (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) else None))
+        if (al_num_eq(op, 71) or
+            al_num_eq(op, 150) or
+            (stringp(tgt) and
+                (al_equal(tgt, "rt_unwind_return") or
+                    al_equal(tgt, "rt_b_error") or
+                    al_equal(tgt, "rt_b_error_sb") or
+                    al_truthy(string_eq_at(tgt, 0, "rt_sb_")) or
+                    al_truthy(string_eq_at(tgt, 0, "rt_sandbox_")) or
+                    al_truthy(string_eq_at(tgt, 0, "rt_b_xa_jit_sandbox"))))):
+            return None
+        else:
+            return xav_amir_insts_no_tc_p(tail(insts))
+
+# True when the entire MIR dump contains zero `gs:` writes and zero sandbox/unwind calls (closed-world `no-tc` dump).
+def xav_amir_dump_no_tc_p(fents: list[Any]) -> bool:
+    if (fents is None):
+        return True
+    elif (not (pairp(head(fents)) and (xav_list_len(head(fents)) >= 5))):
+        return None
+    elif (not al_truthy(xav_amir_insts_no_tc_p(nth(4, head(fents))))):
+        return None
+    else:
+        return xav_amir_dump_no_tc_p(tail(fents))
 
 # Drop frame-local no-heap-regs metadata on frame teardown while retaining any unrestored `r12`/`r13` dirty bits.
 def xav_amir_nhr_teardown_fpm(fpm: XaiFpMap) -> XaiFpMap:
@@ -1745,26 +2151,49 @@ def xav_amir_soffs_get(soffs, r: int) -> int:
         else:
             return al_at(soffs, si)
 
-# Record saved rbp-relative negative offset `off` for callee-saved register `r` in the 5-slot `soffs` vector.
+# Record saved strictly negative offset `off < 0` for callee-saved register `r` in the 5-slot `soffs` vector.
+# Fails closed if a non-negative offset is ever passed (0 is reserved as the absent sentinel).
 def xav_amir_soffs_put(soffs, r: int, off: int):
-    o0 = (0 if (soffs is None) else al_at(soffs, 0))
-    o1 = (0 if (soffs is None) else al_at(soffs, 1))
-    o2 = (0 if (soffs is None) else al_at(soffs, 2))
-    o3 = (0 if (soffs is None) else al_at(soffs, 3))
-    o4 = (0 if (soffs is None) else al_at(soffs, 4))
-    __xar_case_k = r
-    if al_equal(__xar_case_k, 3):
-        return [off, o1, o2, o3, o4]
-    elif al_equal(__xar_case_k, 12):
-        return [o0, off, o2, o3, o4]
-    elif al_equal(__xar_case_k, 13):
-        return [o0, o1, off, o3, o4]
-    elif al_equal(__xar_case_k, 14):
-        return [o0, o1, o2, off, o4]
-    elif al_equal(__xar_case_k, 15):
-        return [o0, o1, o2, o3, off]
+    if (off >= 0):
+        raise RuntimeError(("xav-amir-soffs-put: non-negative save offset " + str(off)))
     else:
-        return soffs
+        o0 = (0 if (soffs is None) else al_at(soffs, 0))
+        o1 = (0 if (soffs is None) else al_at(soffs, 1))
+        o2 = (0 if (soffs is None) else al_at(soffs, 2))
+        o3 = (0 if (soffs is None) else al_at(soffs, 3))
+        o4 = (0 if (soffs is None) else al_at(soffs, 4))
+        __xar_case_k = r
+        if al_equal(__xar_case_k, 3):
+            return [off, o1, o2, o3, o4]
+        elif al_equal(__xar_case_k, 12):
+            return [o0, off, o2, o3, o4]
+        elif al_equal(__xar_case_k, 13):
+            return [o0, o1, off, o3, o4]
+        elif al_equal(__xar_case_k, 14):
+            return [o0, o1, o2, off, o4]
+        elif al_equal(__xar_case_k, 15):
+            return [o0, o1, o2, o3, off]
+        else:
+            return soffs
+
+# Clear saved slot `r` from the 5-slot `soffs` vector, collapsing to `nil` when all five slots are absent.
+def xav_amir_soffs_del(soffs, r: int):
+    if (soffs is None):
+        return None
+    else:
+        o0 = (0 if al_num_eq(r, 3) else al_at(soffs, 0))
+        o1 = (0 if al_num_eq(r, 12) else al_at(soffs, 1))
+        o2 = (0 if al_num_eq(r, 13) else al_at(soffs, 2))
+        o3 = (0 if al_num_eq(r, 14) else al_at(soffs, 3))
+        o4 = (0 if al_num_eq(r, 15) else al_at(soffs, 4))
+        if (al_num_eq(o0, 0) and
+            al_num_eq(o1, 0) and
+            al_num_eq(o2, 0) and
+            al_num_eq(o3, 0) and
+            al_num_eq(o4, 0)):
+            return None
+        else:
+            return [o0, o1, o2, o3, o4]
 
 # Count how many callee-saved registers are recorded in `soffs` (`0..5`).
 def xav_amir_soffs_count(soffs) -> int:
@@ -1798,6 +2227,16 @@ def xav_amir_soffs_overlap_p(soffs, lo: int, hi: int) -> bool:
                     )
                 )
             )
+        )
+
+# Check whether a stack access spanning `[lo, hi)` overlaps any 8-byte slot holding saved `r12` or `r13`.
+def xav_amir_soffs_r1213_overlap_p(soffs, lo: int, hi: int) -> bool:
+    if (soffs is None):
+        return None
+    else:
+        return al_or(
+            xav_soffs_slot_ov_p(al_at(soffs, 1), lo, hi),
+            lambda: xav_soffs_slot_ov_p(al_at(soffs, 2), lo, hi)
         )
 
 # True if any saved callee-saved slot [rbp+off..off+8) lies below nrsp (i.e. off < nrsp + 8).
@@ -3702,6 +4141,10 @@ def xav_amir_throw_edge(ins: list[Any], st: XaiAmirSt, nst: XaiAmirSt, tail_p: b
                 (s_nhi > 0) and
                 (tail(top) > al_wrap((-8 * al_wrap((s_nhi + 2)))))):
                 return (None, edges, (fn_name + "@" + str(idx) + ": unwind to saved rsp=" + str(tail(top)) + " above active GC root slots (nhi=" + str(s_nhi) + ")"))
+            elif ((38 in fpm_st) or (not al_num_eq(al_map_get_or(fpm_st, 39, 0), 0))):
+                return (None, edges, (fn_name + "@" + str(idx) + ": R4 violation: unwind into catch handler while r12/r13 borrowed"))
+            elif ((not al_truthy(xav_flag_pm(s_fl, 1))) and (not (al_at(st, 7) is None))):
+                return (None, edges, (fn_name + "@" + str(idx) + ": R3 violation: unwind with live compact callee-save slot"))
             else:
                 return (True, cons(
                     cons(

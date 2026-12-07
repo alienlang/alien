@@ -1,9 +1,8 @@
-// [Alien pure view (ts) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 143 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
 function mapDel(m: any, k: any): any { const out = new Map(m); out.delete(k); return out; }
-function cons<A, B>(a: A, b: B): [A, B] { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
@@ -3494,6 +3493,207 @@ export function xavA64EnvFixRounds(cfgs: readonly unknown[], env: XaiStrSet, fre
     return xavA64EnvFixRounds(cfgs, env2, added, al_wrap((k - 1n)));
   } else {
     return env2;
+  }
+}
+
+/**
+ * Scan one `mir-nhr` function's instruction list for IPRA eligibility and local written caller-saved GPR mask:
+ * returns `(values w0 deps)` with `w0 = -1` if disqualified.
+ */
+// local
+function xavAmirIpraScanInsts(insts: readonly unknown[], idx: bigint, blkStart: bigint, imap: unknown, l2b: XaiStrIntMap, mirNhr: XaiStrIntMap, jtbls: unknown, w0: bigint, deps: readonly unknown[]): [bigint, readonly unknown[]] {
+  if ((insts === null)) {
+    return [w0, deps];
+  } else if ((!pairp(head(insts)))) {
+    return [-1n, null];
+  } else {
+    const ins = head(insts);
+    const op = head(ins);
+    const nextBs = (
+      ((op === 0n) ||
+        (op === 5n) ||
+        (op === 6n) ||
+        (op === 7n) ||
+        (op === 8n) ||
+        (op === 21n) ||
+        (op === 60n))
+        ? al_wrap((idx + 1n))
+        : blkStart
+    );
+    const [_rm, _wm, xrm, xwm] = xavAmirRwMasks(ins);
+    if (((op === 53n) ||
+      (op === 54n) ||
+      (op === 55n) ||
+      (op === 59n) ||
+      (op === 70n) ||
+      (op === 71n) ||
+      (op === 103n) ||
+      (op === 104n) ||
+      (op === 105n) ||
+      (op === 150n) ||
+      (op === 177n) ||
+      (op === 178n) ||
+      (op === 180n) ||
+      (!((xrm | xwm) === 0n)))) {
+      return [-1n, null];
+    } else if ((op === 60n)) {
+      const tlbl = (
+        (pairp(jtbls) && (!(imap === null)))
+          ? xavAmirJtblFindMov(imap, blkStart, al_wrap((idx - 1n)), xavI1(ins), 3n)
+          : null
+      );
+      if (((!(tlbl === null)) && al_truthy(xavAmirJtblMetaLocalP(jtbls, tlbl, l2b)))) {
+        return xavAmirIpraScanInsts(tail(insts), al_wrap((idx + 1n)), nextBs, imap, l2b, mirNhr, jtbls, w0, deps);
+      } else {
+        return [-1n, null];
+      }
+    } else if (((op === 5n) || (op === 6n) || (op === 7n) || (op === 8n) || (op === 9n))) {
+      const tgt = (((op === 5n) || (op === 6n)) ? xavI2(ins) : xavI1(ins));
+      if (((!(op === 9n)) && l2b.has(xavLblKey(tgt)))) {
+        return xavAmirIpraScanInsts(tail(insts), al_wrap((idx + 1n)), nextBs, imap, l2b, mirNhr, jtbls, w0, deps);
+      } else if ((stringp(tgt) && al_truthy(xavAmirIpraNoreturnP(tgt)))) {
+        return xavAmirIpraScanInsts(tail(insts), al_wrap((idx + 1n)), nextBs, imap, l2b, mirNhr, jtbls, w0, deps);
+      } else if ((stringp(tgt) && mirNhr.has(tgt))) {
+        return xavAmirIpraScanInsts(tail(insts), al_wrap((idx + 1n)), nextBs, imap, l2b, mirNhr, jtbls, w0, cons(tgt, deps));
+      } else {
+        return [-1n, null];
+      }
+    } else {
+      const iw = (xavGprWriteSuperset(ins) & 4039n);
+      return xavAmirIpraScanInsts(tail(insts), al_wrap((idx + 1n)), nextBs, imap, l2b, mirNhr, jtbls, (w0 | iw), deps);
+    }
+  }
+}
+
+/** Collect optimistic IPRA candidates (`wmap`: fn -> local caller-saved write mask) and callee edges across `fents`. */
+// local
+function xavAmirIpraInit(fents: readonly unknown[], mirNhr: XaiStrIntMap, icache: ReadonlyMap<unknown, unknown>, wmap: XaiStrIntMap, edges: readonly unknown[]): [XaiStrIntMap, readonly unknown[]] {
+  if ((fents === null)) {
+    return [wmap, edges];
+  } else {
+    const fe = head(fents);
+    const flen = (pairp(fe) ? xavListLen(fe) : -1n);
+    const nm = ((flen >= 5n) ? al_str(nth(0n, fe)) : null);
+    if (((nm === null) || (!mirNhr.has(nm)) || (icache === null) || (!icache.has(nm)))) {
+      return xavAmirIpraInit(tail(fents), mirNhr, icache, wmap, edges);
+    } else {
+      const ix = (icache.get(nm) ?? null);
+      const imap = nth(1n, ix);
+      const l2b = nth(4n, ix);
+      const jtbls = ((flen === 6n) ? nth(5n, fe) : null);
+      const [w0, deps] = xavAmirIpraScanInsts(nth(4n, fe), 0n, 0n, imap, l2b, mirNhr, jtbls, 0n, null);
+      if ((w0 < 0n)) {
+        return xavAmirIpraInit(tail(fents), mirNhr, icache, wmap, edges);
+      } else {
+        return xavAmirIpraInit(tail(fents), mirNhr, icache, mapPut(wmap, nm, w0), ((deps === null) ? edges : cons(cons(nm, deps), edges)));
+      }
+    }
+  }
+}
+
+/** True when every callee target in `ds` remains in IPRA map `wmap`. */
+// local
+function xavAmirIpraDepsOkP(ds: readonly unknown[], wmap: XaiStrIntMap): boolean {
+  if ((ds === null)) {
+    return true;
+  } else if ((!wmap.has(head(ds)))) {
+    return null;
+  } else {
+    return xavAmirIpraDepsOkP(tail(ds), wmap);
+  }
+}
+
+/** One GFP eligibility pruning pass over IPRA callee edges: drops any function calling a disqualified callee. */
+// local
+function xavAmirIpraPrunePass(edges: readonly unknown[], wmap: XaiStrIntMap, keep: readonly unknown[], chg: boolean): [XaiStrIntMap, readonly unknown[], boolean] {
+  if ((edges === null)) {
+    return [wmap, keep, chg];
+  } else {
+    const e = head(edges);
+    const nm = head(e);
+    if ((!wmap.has(nm))) {
+      return xavAmirIpraPrunePass(tail(edges), wmap, keep, chg);
+    } else if (al_truthy(xavAmirIpraDepsOkP(tail(e), wmap))) {
+      return xavAmirIpraPrunePass(tail(edges), wmap, cons(e, keep), chg);
+    } else {
+      return xavAmirIpraPrunePass(tail(edges), mapDel(wmap, nm), keep, true);
+    }
+  }
+}
+
+/** Iterate IPRA GFP pruning until all surviving functions call only surviving IPRA functions. */
+// local
+function xavAmirIpraPruneFix(edges: readonly unknown[], wmap: XaiStrIntMap): [XaiStrIntMap, readonly unknown[]] {
+  const [w2, k2, chg] = xavAmirIpraPrunePass(edges, wmap, null, null);
+  if (al_truthy(chg)) {
+    return xavAmirIpraPruneFix(k2, w2);
+  } else {
+    return [w2, k2];
+  }
+}
+
+/** Bitwise OR of `wmap[t]` over all callee labels `ds`. */
+// local
+function xavAmirIpraUnionDeps(ds: readonly unknown[], wmap: XaiStrIntMap, acc: bigint): bigint {
+  if ((ds === null)) {
+    return acc;
+  } else {
+    return xavAmirIpraUnionDeps(tail(ds), wmap, (acc | al_map_get_or(wmap, head(ds), 4039n)));
+  }
+}
+
+/** One LFP pass propagating transitive caller-saved GPR write masks across surviving IPRA edges. */
+// local
+function xavAmirIpraLfpPass(edges: readonly unknown[], wmap: XaiStrIntMap, chg: boolean): [XaiStrIntMap, boolean] {
+  if ((edges === null)) {
+    return [wmap, chg];
+  } else {
+    const e = head(edges);
+    const nm = head(e);
+    const ov = al_map_get_or(wmap, nm, 4039n);
+    const nv = xavAmirIpraUnionDeps(tail(e), wmap, ov);
+    if ((nv === ov)) {
+      return xavAmirIpraLfpPass(tail(edges), wmap, chg);
+    } else {
+      return xavAmirIpraLfpPass(tail(edges), mapPut(wmap, nm, nv), true);
+    }
+  }
+}
+
+/** Iterate IPRA LFP write-mask propagation to convergence, failing closed to empty map if the step cap expires. */
+// local
+function xavAmirIpraLfpFix(edges: readonly unknown[], wmap: XaiStrIntMap, steps: bigint): XaiStrIntMap {
+  if ((steps <= 0n)) {
+    return new Map();
+  } else {
+    const [w2, chg] = xavAmirIpraLfpPass(edges, wmap, null);
+    if (al_truthy(chg)) {
+      return xavAmirIpraLfpFix(edges, w2, al_wrap((steps - 1n)));
+    } else {
+      return w2;
+    }
+  }
+}
+
+/**
+ * Independently compute per-function conservative caller-saved GPR clobber masks (`0..4039`) for closed `no-tc`
+ * integer-only `mir-nhr` functions in `fents` (rt-tbls slot 13).
+ */
+export function xavAmirComputeIpra(fents: readonly unknown[], mirNhr: XaiStrIntMap, icache: ReadonlyMap<unknown, unknown>): XaiStrIntMap {
+  if (((fents === null) || (al_len(mirNhr) === 0n))) {
+    return new Map();
+  } else {
+    const [w0, edges0] = xavAmirIpraInit(fents, mirNhr, icache, new Map(), null);
+    if ((edges0 === null)) {
+      return w0;
+    } else {
+      const [w1, edges1] = xavAmirIpraPruneFix(edges0, w0);
+      if ((edges1 === null)) {
+        return w1;
+      } else {
+        return xavAmirIpraLfpFix(edges1, w1, al_wrap((2n + al_wrap((16n * al_len(w1))))));
+      }
+    }
   }
 }
 
