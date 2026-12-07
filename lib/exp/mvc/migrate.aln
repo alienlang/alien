@@ -12,7 +12,7 @@
     disk-db-create disk-db-open-mode disk-db-with-ckpt-thresh disk-db-checkpoint
     disk-db-exec-txn-checked disk-db-close disk-db-fence
     MVC-TBL-MIGRATIONS MVC-TBL-SEQ MVC-TBL-JOBS MVC-TBL-JOB-DLQ
-    MVC-TBL-CRON-STATE MVC-TBL-REVOKED-SIDS MVC-TBL-USER-EPOCHS MVC-TBL-STREAM-WATERMARKS
+    MVC-TBL-CRON-STATE MVC-TBL-REVOKED-SIDS MVC-TBL-USER-EPOCHS MVC-TBL-STREAM-WATERMARKS MVC-TBL-BLOBS
     mvc-system-table-schemas
     MigrationSpec MigrationDef make-migrationdef migrationdef-p
     migrationdef-version migrationdef-name migrationdef-checksum migrationdef-up
@@ -336,13 +336,16 @@
     (let ((_ (close-fd (diskdb-wal-fd ddb))) (_l (close-fd (diskdb-lock-fd ddb)))) t))
 
   ;; ---------------------------------------------------------------------------
-  ;; 2. Reserved System Table IDs (1..8) & Schemas
+  ;; 2. Reserved System Table IDs (1..9) & Schemas
   ;; ---------------------------------------------------------------------------
 
   (def MVC-TBL-MIGRATIONS () -> i64 1) (def MVC-TBL-SEQ () -> i64 2)
   (def MVC-TBL-JOBS () -> i64 3) (def MVC-TBL-JOB-DLQ () -> i64 4)
   (def MVC-TBL-CRON-STATE () -> i64 5) (def MVC-TBL-REVOKED-SIDS () -> i64 6)
   (def MVC-TBL-USER-EPOCHS () -> i64 7) (def MVC-TBL-STREAM-WATERMARKS () -> i64 8)
+  ;; Storage metadata and tenant generation counters share the previously reserved table ID 9.
+  (def MVC-TBL-BLOBS () -> i64 9)
+
   (def- col ((name str) (ty sym)) -> dbt/ColDef (dbt/make-coldef name ty nil ""))
   (def- idx ((name str) (c str) (ord bool)) -> dbt/IndexDef (dbt/make-indexdef name c ord))
 
@@ -375,7 +378,11 @@
         (list (col "uid" 'i64) (col "epoch" 'i64) (col "role" 'str)) nil 'raft)
       (dbt/make-tableschema 8 "_mvc_stream_watermarks" 1 "id"
         (list (col "id" 'i64) (col "channel" 'str) (col "seq" 'i64))
-        (list (idx "_mvc_stream_watermarks_ch" "channel" nil)) 'raft)))
+        (list (idx "_mvc_stream_watermarks_ch" "channel" nil)) 'raft)
+      (dbt/make-tableschema 9 "_mvc_blobs" 1 "id"
+        (list (col "id" 'i64) (col "tenant-or-counter" 'i64) (col "path" 'str)
+              (col "filename" 'str) (col "mime" 'str))
+        (list (idx "_mvc_blobs_path" "path" nil)) 'raft)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Migration ADTs, Error Mapping & defmigration Macro
