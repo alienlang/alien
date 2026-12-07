@@ -7,7 +7,9 @@
 ;;;      guillemet escape hatches, strict local-module + Init import allowlist, zero em dashes, theorem floor.
 ;;;      The audited public/total counts must also be the ones stated in README.md, docs/README.md,
 ;;;      docs/ALIEN-OS-FORMAL.md, docs/benchmarks.md, docs/cli-and-tooling.md and
-;;;      docs/verification-and-security.md (9 claims, see `doc-count-claims`).
+;;;      docs/verification-and-security.md (9 claims, see `doc-count-claims`), and the 14 implementation fragments
+;;;      transcribed by the Wave 11 models T19..T22 must still appear in tests/alien_s_os_selftest.aln and
+;;;      lib/exp/os_ref_ipc.aln (whitespace-normalized, see `model-anchors`).
 ;;;   3. Canonical `run_verify.aln --scan-lean-file` on all 6 modules + `--verify-native` on os_spec_extract.aln.
 ;;;   4. With `lean` on PATH: builds all 6 modules in dependency order with `lean -DwarningAsError=true` into
 ;;;      an isolated temp dir, runs `#print axioms` on EVERY public theorem across all 6 files (joining
@@ -37,11 +39,13 @@
         "run_cmd" "run_meta" "initialize" "builtin_initialize"
         "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
 
-;; Minimum required public theorem count across bench/verify/os/*.lean (incl. T15->T16 VfsInv bridge).
-(def- min-public-theorems () -> i64 190)
+;; Minimum required public theorem count across bench/verify/os/*.lean (incl. T15->T16 VfsInv bridge
+;; and the four Wave 11 T19..T22 headline invariants).
+(def- min-public-theorems () -> i64 194)
 
-;; 18 headline OS safety & security theorems required in the public `#print axioms`-audited inventory
-;; (14 Layer-0/kernel invariants plus 4 Wave 9/10 VFS, launcher, and scheduler rollback invariants T15..T18).
+;; 22 headline OS safety & security theorems required in the public `#print axioms`-audited inventory
+;; (14 Layer-0/kernel invariants, 4 Wave 9/10 VFS, launcher, and scheduler rollback invariants T15..T18,
+;; and 4 Wave 11 epoch, object-retirement, 32-bit ring, and staged-transfer invariants T19..T22).
 (def- required-headline-theorems () -> (list str)
   (list "cap_derive_monotonic"
         "cap_revoke_epoch_monotonic_no_aba"
@@ -60,7 +64,11 @@
         "vfs_ancestor_conflict_order_independent"
         "vfs_write_no_mutation_on_reject_and_quota"
         "launch_role_intersection_containment"
-        "atomic_step_rollback_consistency"))
+        "atomic_step_rollback_consistency"
+        "cap_epoch_branchless_nonpos_reject"
+        "obj_init_monotonic_no_resurrection"
+        "ipc_ring32_modular_distance_sound"
+        "staged_xfer_seq_reservation_send_recheck"))
 
 ;; Return the first required headline theorem missing from `pubs`, or "" when all are present.
 (def- missing-required-theorem ((req (list str)) (pubs (list str))) -> str
@@ -684,6 +692,65 @@
              t)
       (progn (print-errs errs) nil))))
 
+;; Source fragments the Wave 11 Lean models (T19..T22 in KernelInvariants.lean) transcribe, as `#(path fragment)`.
+;; A refactor that drops one must update the matching Lean model (`capCheckSelected`, `objInit`, `objRevokeAll`,
+;; `ring32Push`, `ring32Pop`, `stagedSeqRoom`, `stagedCommitFor`) and these anchors together.
+(def- model-anchors () -> (list (vec str))
+  (let ((leaf "tests/alien_s_os_selftest.aln") (ipc "lib/exp/os_ref_ipc.aln"))
+    (list (vec leaf "(checked i64 (if (= (bit-and r req_rights) req_rights) cep 0))")
+          (vec leaf "(if (<= checked 0) (return 0))")
+          (vec leaf "(return (if (= checked cur) 1 0))")
+          (vec leaf "(if (or (< old_ep 0) (= old_ep 9223372036854775807))")
+          (vec leaf "(field-put! ObjEntry obj-epoch objs off (+ old_ep 1))")
+          (vec leaf "(if (or (<= ep 0) (= ep 9223372036854775807))")
+          (vec leaf "(used i64 (bit-and (- tail head) 4294967295))")
+          (vec leaf "(if (u> used mask) (return -2))")
+          (vec leaf "(field-put! IpcRingHdr tail ring 0 (bit-and (+ tail 1) 4294967295))")
+          (vec leaf "(if (or (= used 0) (u> used (+ mask 1))) (return -1))")
+          (vec leaf "(field-put! IpcRingHdr head ring 0 (bit-and (+ head 1) 4294967295))")
+          (vec ipc "(fx< (fx+ (get st \"next_ipc\") (map-len (get st \"xfers\"))) (y/os-ctr-max))")
+          (vec ipc "((fx= (fxand (get c \"rights\") 8) 0) (y/os-err \"ERR_RIGHTS\"")
+          (vec ipc "(if (and (equal e \"\") (fx>= (get st \"next_ipc\") (y/os-ctr-max)))"))))
+
+;; Collapse every run of ASCII whitespace to one space so formatter reflows do not break an anchor.
+(def- squash-ws ((x str)) -> str
+  (string-join (s/split-ws x) " "))
+
+;; One failure line per anchor whose whitespace-normalized fragment is absent from its file text in `texts`.
+(def- anchor-errs ((as (list (vec str))) (texts (map str str)) (acc (list str))) -> (list str)
+  (if (null as) (reverse acc)
+    (let* ((a (car as)) (hay (squash-ws (get-or texts (at a 0) ""))))
+      (anchor-errs (cdr as) texts
+                   (if (s/contains hay (squash-ws (at a 1))) acc
+                     (cons (cat (at a 0) " no longer contains `" (at a 1) "`") acc))))))
+
+;; Reflow each anchor fragment onto indented lines, as a formatter would (self-test fixture).
+(def- reflow-anchors ((as (list (vec str))) (acc (list (vec str)))) -> (list (vec str))
+  (if (null as) (reverse acc)
+    (let ((a (car as)))
+      (reflow-anchors (cdr as) (cons (vec (at a 0) (string-join (s/split-char (at a 1) " ") "\n  ")) acc)))))
+
+;; The anchor check accepts reflowed fixture text and flags every anchor against empty files.
+(def- anchor-self-test () -> bool
+  (let* ((as (model-anchors)) (texts (claim-texts (reflow-anchors as nil) (map))))
+    (and (null (anchor-errs as texts nil))
+         (fx= (length (anchor-errs as (map) nil)) (length as)))))
+
+;; Fail when a Wave 11 implementation fragment modeled by T19..T22 has drifted from its Lean transcription.
+(def- check-model-anchors () -> bool (!io !fs-ro !try)
+  (let* ((as (model-anchors)) (errs (anchor-errs as (read-claim-docs as (map)) nil)))
+    (if (null errs)
+      (progn (print (cat "[PASS] model anchors: " (str (length as))
+                         " Wave 11 source fragments transcribed by T19..T22 are present"))
+             t)
+      (progn (print-anchor-errs errs) nil))))
+
+;; Print each anchor failure line to stderr.
+(def- print-anchor-errs ((errs (list str))) -> nil !io
+  (if (null errs) nil
+    (progn (print-err (cat "[FAIL] model anchor drift: " (car errs) " (update the Lean model and anchor)"))
+           (print-anchor-errs (cdr errs)))))
+
 ;; Entrypoint: runs scanner self-test + static + native checks always, then Lean 4 checks when lean is on PATH.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -703,6 +770,8 @@
                               (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
       ((not (doc-count-self-test)) (progn (print-err "[FAIL] doc count drift self-test") 1))
       ((not (check-doc-counts (len (at st 1)) (fx+ (len (at st 1)) (at st 2)))) 1)
+      ((not (anchor-self-test)) (progn (print-err "[FAIL] model anchor self-test") 1))
+      ((not (check-model-anchors)) 1)
       ((not (sh/exec-p alien)) (progn (print-err "[FAIL] build/alien not found") 1))
       ((not (sh/exec-p runner)) (progn (print-err "[FAIL] build/alien-run not found") 1))
       ((not (run-canonical-scan runner)) 1)
@@ -713,7 +782,7 @@
              (npriv (at st 2))
              (nhead (len (required-headline-theorems))))
          (print (cat "[PASS] headline theorems: " (str nhead) "/" (str nhead)
-                     " required OS invariants present (incl. Wave 9/10 T15..T18)"))
+                     " required OS invariants present (incl. Wave 9/10 T15..T18, Wave 11 T19..T22)"))
          (cond
            ((null lean)
             (if require-lean
