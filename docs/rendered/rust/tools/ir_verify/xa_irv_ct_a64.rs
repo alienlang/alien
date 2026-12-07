@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 70 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 74 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Value of operand register r where 31 encodes xzr.
@@ -98,6 +99,8 @@ pub fn xca_decide(cc: String, src: Val) -> i64 {
     let k = xca_cc(cc);
     if ((k == "al") || (k == "nv")) {
         1
+    } else if (pairp(src) && (head(src) == "nzcv")) {
+        xca_nzcv_decide(cc, nth(1, src))
     } else {
         xcb_decide(k, src)
     }
@@ -163,11 +166,21 @@ pub fn xca_bm_any(n: i64, immr: i64, imms: i64, i: i64, hi: i64) -> bool {
     }
 }
 
-/// Public abstract value of a logical immediate: exact low 16 bits, hz when bits 16..63 are clear, nn when bit 63 is.
+/// Public abstract value of a logical immediate: exact low 16 bits, hz when bits 16..63 are clear, a fixnum when bits
+/// 60..63 agree, nn when bit 63 is clear.
 pub fn xca_bm_av(n: i64, immr: i64, imms: i64) -> Val {
     let lo = xca_bm_lo(n, immr, imms, 0, 0);
     let hz = (!(al_truthy(&(xca_bm_any(n, immr, imms, 16, 63)))));
-    let v = xct_mk(None, (lo ^ 65535), lo, hz, hz, None, None);
+    let top = xca_bm_bit(n, immr, imms, 63);
+    let fx = if al_truthy(&(hz)) {
+        hz
+    } else {
+        (
+            al_eq(top, xca_bm_bit(n, immr, imms, 62)) &&
+            (al_eq(top, xca_bm_bit(n, immr, imms, 61)) && al_eq(top, xca_bm_bit(n, immr, imms, 60)))
+        )
+    };
+    let v = xct_mk(None, (lo ^ 65535), lo, hz, fx, None, None);
     if (al_truthy(&(hz)) || (!(al_truthy(&(xca_bm_bit(n, immr, imms, 63)))))) {
         xct_with_nn(v)
     } else {
@@ -188,12 +201,36 @@ pub fn xca_pow16(hw: i64) -> i64 {
     }
 }
 
-/// Public value of a wide constant u (any integer): exact when it is a fixnum, else only its low 16 bits lo.
+/// movk into bits 48..63 with imm: the low 16 bits of old are kept, and imm alone fixes the sign and magnitude class, so
+/// the result is a fixnum when bits 60..63 all agree (imm <= 0x0fff or imm >= 0xf000) and non-negative when bit 63
+/// is clear.
+pub fn xca_movk_top(old: Val, imm: i64) -> Val {
+    let r = xct_mk(xct_s(old), xct_kz(old), xct_ko(old), None, ((imm <= 4095) || (imm >= 61440)), None, None);
+    if (imm <= 32767) {
+        xct_with_nn(r)
+    } else {
+        r
+    }
+}
+
+/// Public value of a wide constant u (any integer, read as the signed 64-bit register value it denotes): exact when
+/// that value is a fixnum, else only its low 16 bits lo.
 pub fn xca_wide_av(u: Val, lo: i64) -> Val {
-    if al_truthy(&(xct_fix_p(u))) {
-        xct_const(u)
+    let w = xca_wrap64(u);
+    if al_truthy(&(xct_fix_p(w))) {
+        xct_const(w)
     } else {
         xct_mk(None, (lo ^ 65535), lo, None, None, None, None)
+    }
+}
+
+/// The signed 64-bit two's-complement value of the integer u (e.g. a movn result -1 - imm * 2^(16 hw)).
+pub fn xca_wrap64(u: Val) -> Val {
+    let m = al_mod(u, 18446744073709551616i128);
+    if (m >= 9223372036854775808i128) {
+        (m - 18446744073709551616i128)
+    } else {
+        m
     }
 }
 
@@ -216,7 +253,7 @@ pub fn xca_step_movw(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let hw = nth(3, ins);
     let u = (imm * xca_pow16(hw));
     let old = xca_rz(st, d);
-    let r = (if al_eq(op, sym("movz")) { xca_wide_av(u, (if (hw == 0) { imm } else { 0 })) } else { (if al_eq(op, sym("movn")) { xca_wide_av((-1 - u), (if (hw == 0) { (imm ^ 65535) } else { 65535 })) } else { (if ((hw == 0) && al_truthy(&(xct_hz(old)))) { xca_keep_rs(xct_const(imm), old) } else { (if (hw == 0) { xca_keep_rs(xct_mk(xct_s(old), (imm ^ 65535), imm, None, None, None, None), old) } else { (if al_truthy(&(xct_known_p(old))) { xca_keep_rs(xca_wide_av((xct_ko(old) + u), xct_ko(old)), old) } else { xca_keep_rs(xct_mk(xct_s(old), xct_kz(old), xct_ko(old), None, None, None, None), old) }) }) }) }) });
+    let r = (if al_eq(op, sym("movz")) { xca_wide_av(u, (if (hw == 0) { imm } else { 0 })) } else { (if al_eq(op, sym("movn")) { xca_wide_av((-1 - u), (if (hw == 0) { (imm ^ 65535) } else { 65535 })) } else { (if ((hw == 0) && al_truthy(&(xct_hz(old)))) { xca_keep_rs(xct_const(imm), old) } else { (if (hw == 0) { xca_keep_rs(xct_mk(xct_s(old), (imm ^ 65535), imm, None, None, None, None), old) } else { (if al_truthy(&(xct_known_p(old))) { xca_keep_rs(xca_wide_av((xct_ko(old) + u), xct_ko(old)), old) } else { (if (hw == 3) { xca_keep_rs(xca_movk_top(old, imm), old) } else { xca_keep_rs(xct_mk(xct_s(old), xct_kz(old), xct_ko(old), None, None, None, None), old) }) }) }) }) }) });
     (c, xca_wz(st, d, r, xcb_fresh(idx)), 0, None)
 }
 
@@ -589,7 +626,7 @@ pub fn xca_step_cmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     };
     let fs = al_or(xct_s(a), || xct_s(b));
     if al_eq(op, sym("ccmp-i")) {
-        (c, xcb_set_flags(st, (if al_truthy(&(fs)) { fs } else { al_at(xcb_flags(st), 0) }), None), 0, None)
+        xca_step_ccmp(c, st, ins, a, b, same, fs)
     } else if (al_eq(op, sym("cmn-i")) || al_eq(op, sym("cmn-i12"))) {
         (c, xcb_set_flags(st, fs, xcb_arith_src(xct_addsub(a, b, None))), 0, None)
     } else if al_truthy(&(xav_str_starts_with_p(s, "tst"))) {
@@ -602,6 +639,37 @@ pub fn xca_step_cmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             (if va.is_none() { None } else { cons(va, xct_nn(b)) }),
             xcb_small_k(b)
         ), 0, None)
+    }
+}
+
+/// ccmp-i rn #imm #nzcv cond: when cond is decided on the current flags the result is either the compare of rn with
+/// imm or the constant NZCV nibble (both carry only their own taint); an undecided cond joins both and the flags taint.
+pub fn xca_step_ccmp(c: XaiCfgMap, st: Val, ins: Val, a: Val, b: Val, same: bool, fs: bool) -> Val {
+    let fl = xcb_flags(st);
+    let dec = xca_decide(nth(4, ins), al_at(fl, 1));
+    if (dec == 1) {
+        (c, xcb_set_flags(st, fs, xcb_cmp_src(a, b, same)), 0, None)
+    } else if (dec == 0) {
+        (c, xcb_set_flags(st, None, vec!["nzcv", nth(3, ins)]), 0, None)
+    } else {
+        (c, xcb_set_flags(st, (if al_truthy(&(fs)) { fs } else { al_at(fl, 0) }), None), 0, None)
+    }
+}
+
+/// Decision of AArch64 condition cc on the constant flags nibble nz (N = 8, Z = 4, C = 2, V = 1): 1, 0, or -1 when
+/// cc is not a condition name.
+pub fn xca_nzcv_decide(cc: String, nz: i64) -> i64 {
+    let n = ((nz & 8) == 8);
+    let z = ((nz & 4) == 4);
+    let cf = ((nz & 2) == 2);
+    let v = ((nz & 1) == 1);
+    let r = (if (cc == "eq") { z } else { (if (cc == "ne") { (!al_truthy(&(z))) } else { (if ((cc == "cs") || (cc == "hs")) { cf } else { (if ((cc == "cc") || (cc == "lo")) { (!al_truthy(&(cf))) } else { (if (cc == "mi") { n } else { (if (cc == "pl") { (!al_truthy(&(n))) } else { (if (cc == "vs") { v } else { (if (cc == "vc") { (!al_truthy(&(v))) } else { (if (cc == "hi") { (if al_truthy(&(cf)) { (!al_truthy(&(z))) } else { None }) } else { (if (cc == "ls") { (if (!al_truthy(&(cf))) { true } else { z }) } else { (if (cc == "ge") { al_eq(n, v) } else { (if (cc == "lt") { (!(al_eq(n, v))) } else { (if (cc == "gt") { ((!al_truthy(&(z))) && al_eq(n, v)) } else { (if (cc == "le") { (if al_truthy(&(z)) { z } else { (!(al_eq(n, v))) }) } else { (if ((cc == "al") || (cc == "nv")) { true } else { sym("unk") }) }) }) }) }) }) }) }) }) }) }) }) }) }) });
+    if al_eq(r, sym("unk")) {
+        -1
+    } else if al_truthy(&(r)) {
+        1
+    } else {
+        0
     }
 }
 
@@ -674,8 +742,9 @@ pub fn xca_st_val(st: Val, rt: i64, vec_p: bool) -> Val {
 pub fn xca_ld(c: XaiCfgMap, st: Val, idx: i64, dst: i64, b: i64, ix: i64, disp: i64, w: i64, signed_p: bool, vn: String) -> Val {
     let tco = (if (ix < 0) { xca_tc_off(xcb_reg(st, b), disp) } else { None });
     if (!tco.is_none()) {
-        let v = xca_tc_region_join(c, al_map_get_or(c.get("gs"), tco, xct_pub()));
-        (xcb_addr_check(c, st, b, ix, idx), (if (dst == 31) { st } else { xcb_set_vn(st, dst, v, vn) }), 0, None)
+        let (c1, v0) = xcb_tc_path_load(c, st, tco, xcb_where(c, idx));
+        let v = xca_tc_region_join(c1, v0);
+        (xcb_addr_check(c1, st, b, ix, idx), (if (dst == 31) { st } else { xcb_set_vn(st, dst, v, vn) }), 0, None)
     } else {
         let (c2, av) = xcb_load(c, st, b, ix, disp, w, signed_p, idx);
         (c2, (if (dst == 31) { st } else { xcb_set_vn(st, dst, av, vn) }), 0, None)
@@ -701,22 +770,38 @@ pub fn xca_tc_p(b: Val) -> bool {
 }
 
 /// Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-/// block is a sink (exact, indexed via either base or index reg, computed or joined); exact offsets update "gs".
+/// block is a sink (exact, indexed via either base or index reg, computed or joined) unless it is an exact 8-byte write
+/// of a GC-scanned value slot of a tagged fixnum (xct-tc-fix-slot-p) or of a public pointer (whose region taint the
+/// slot carries back to its reader, as a GC frame slot would); exact offsets update "gs" and the path-tracked slots.
 pub fn xca_st(c: XaiCfgMap, st: Val, idx: i64, b: i64, ix: i64, disp: i64, w: i64, v: Val) -> Val {
     let base = xcb_reg(st, b);
     let tco = (if (ix < 0) { xca_tc_off(base, disp) } else { None });
     let tc_p = al_or(xca_tc_p(base), || (if (ix >= 0) { xca_tc_p(xcb_reg(st, ix)) } else { None }));
-    let c1 = if (al_truthy(&(tc_p)) && (al_truthy(&(xct_s(v))) || al_truthy(&(xct_store_taint(c, v))))) {
+    let fix_ok = if (!tco.is_none()) {
+        if (w == 8) {
+            al_or(
+                xct_tc_fix_slot_p(tco, v),
+                || (if al_truthy(&(xct_tc_val_slot_p(tco))) { (!al_truthy(&(xct_s(v)))) } else { None })
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let c1 = if (al_truthy(&(tc_p)) &&
+            (al_truthy(&(xct_s(v))) || al_truthy(&(xct_store_taint(c, v)))) &&
+            (!al_truthy(&(fix_ok)))) {
         xct_viol(c, concat(xcb_where(c, idx), ": secret store into the thread control block"))
     } else {
         c
     };
     if (!tco.is_none()) {
         let c2 = xcb_addr_check(c1, st, b, ix, idx);
-        (map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v))), st, 0, None)
+        (map_put(c2, "gs", map_put(c2.get("gs"), tco, xct_join(c2.get("gs").get(tco), v))), (if (w == 8) { xcb_tc_path_store(st, tco, v) } else { xcb_drop_tc(st) }), 0, None)
     } else {
         let (c2, st2) = xcb_store(c1, st, b, ix, disp, w, v, idx);
-        (c2, st2, 0, None)
+        (c2, (if al_truthy(&(tc_p)) { xcb_drop_tc(st2) } else { st2 }), 0, None)
     }
 }
 
@@ -791,8 +876,7 @@ pub fn xca_step_adr(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else if al_eq(op, sym("adr-lbl-add")) {
         (c, xca_wz(st, nth(1, ins), xct_addsub(p, xct_const(nth(3, ins)), None), xcb_fresh(idx)), 0, None)
     } else if al_eq(op, sym("adr-ldr-x")) {
-        let (s, fx) = xct_rg_read_loop(c, vec![concat("g:", lbl.to_string())], None, None, true);
-        (c, xca_wz(st, nth(1, ins), xct_mk(s, 0, 0, None, fx, xct_unk_rs(), None), xcb_fresh(idx)), 0, None)
+        (c, xca_wz(st, nth(1, ins), xct_cell_load_av(c, lbl), xcb_fresh(idx)), 0, None)
     } else {
         let lbl3 = nth(3, ins);
         (xct_rg_write_loop(
@@ -815,11 +899,18 @@ pub fn xca_float_op_p(op: Val) -> bool {
     }
 }
 
-/// Source register keys read by an FP/SIMD instruction (destination included when it accumulates).
+/// Source register keys read by an FP/SIMD instruction (destination included when it accumulates). v-eor has a
+/// 5-operand (arr vd vn vm) and a 4-operand 16B (vd vn vm) form; either reads exactly vn and vm.
 pub fn xca_simd_srcs(ins: Vec<Val>) -> Vec<Val> {
     let op = head(ins);
     let __xar_case_k = op;
-    if __xar_case_k == sym("v-add") || __xar_case_k == sym("v-sub") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-smin") || __xar_case_k == sym("v-smax") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-and") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fsub") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") {
+    if __xar_case_k == sym("v-eor") {
+        if (xav_list_len(ins) == 4) {
+            vec![xca_v(nth(2, ins)), xca_v(nth(3, ins))]
+        } else {
+            vec![xca_v(nth(3, ins)), xca_v(nth(4, ins))]
+        }
+    } else if __xar_case_k == sym("v-add") || __xar_case_k == sym("v-sub") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-smin") || __xar_case_k == sym("v-smax") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-and") || __xar_case_k == sym("v-fadd") || __xar_case_k == sym("v-fsub") || __xar_case_k == sym("v-fmul") || __xar_case_k == sym("v-fcmeq") || __xar_case_k == sym("v-fcmgt") {
         vec![xca_v(nth(3, ins)), xca_v(nth(4, ins))]
     } else if __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-fmla") || __xar_case_k == sym("v-bsl") {
         vec![xca_v(nth(2, ins)), xca_v(nth(3, ins)), xca_v(nth(4, ins))]
@@ -852,7 +943,9 @@ pub fn xca_simd_srcs(ins: Vec<Val>) -> Vec<Val> {
 pub fn xca_simd_dst(ins: Vec<Val>) -> i64 {
     let op = head(ins);
     let __xar_case_k = op;
-    if __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fcmp-s") {
+    if __xar_case_k == sym("v-eor") {
+        xca_v(nth((if (xav_list_len(ins) == 4) { 1 } else { 2 }), ins))
+    } else if __xar_case_k == sym("fcmp-d") || __xar_case_k == sym("fcmp-s") {
         -1
     } else if __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("fcvtzs-xd") || __xar_case_k == sym("v-umov-b") || __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("v-umov-d") || __xar_case_k == sym("v-smov-b") || __xar_case_k == sym("v-smov-h") || __xar_case_k == sym("v-smov-s") {
         nth(1, ins)
@@ -934,7 +1027,7 @@ pub fn xca_rt_call(c: XaiCfgMap, st: Val, name: String, idx: i64) -> Val {
     } else if r.is_none() {
         (c2, None)
     } else {
-        (c2, xcb_set_flags(xcb_set(xca_clobber(st, 0), 0, r), true, None))
+        (c2, xcb_drop_tc(xcb_set_flags(xcb_set(xca_clobber(st, 0), 0, r), true, None)))
     }
 }
 
@@ -1295,7 +1388,7 @@ pub fn xca_simd_op_p(op: Val) -> bool {
         xca_float_op_p(op),
         || {
             let __xar_case_k = op;
-            if __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fmov-sx") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("cnt-8b") || __xar_case_k == sym("addv-8b") || __xar_case_k == sym("v-add") || __xar_case_k == sym("v-sub") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-smin") || __xar_case_k == sym("v-smax") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-and") || __xar_case_k == sym("v-bsl") || __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-dup-gpr") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("v-umov-b") || __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("v-umov-d") || __xar_case_k == sym("v-smov-b") || __xar_case_k == sym("v-smov-h") || __xar_case_k == sym("v-smov-s") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su0") || __xar_case_k == sym("v-sha256su1") {
+            if __xar_case_k == sym("fmov-dd") || __xar_case_k == sym("fmov-dx") || __xar_case_k == sym("fmov-xd") || __xar_case_k == sym("fmov-ss") || __xar_case_k == sym("fmov-sx") || __xar_case_k == sym("fmov-xs") || __xar_case_k == sym("cnt-8b") || __xar_case_k == sym("addv-8b") || __xar_case_k == sym("v-add") || __xar_case_k == sym("v-sub") || __xar_case_k == sym("v-mul") || __xar_case_k == sym("v-mla") || __xar_case_k == sym("v-smin") || __xar_case_k == sym("v-smax") || __xar_case_k == sym("v-cmeq") || __xar_case_k == sym("v-cmgt") || __xar_case_k == sym("v-orr") || __xar_case_k == sym("v-and") || __xar_case_k == sym("v-eor") || __xar_case_k == sym("v-bsl") || __xar_case_k == sym("v-mov") || __xar_case_k == sym("v-sxtl") || __xar_case_k == sym("v-ushr") || __xar_case_k == sym("v-usra") || __xar_case_k == sym("v-addv") || __xar_case_k == sym("v-sminv") || __xar_case_k == sym("v-smaxv") || __xar_case_k == sym("v-addp-d") || __xar_case_k == sym("v-dup-gpr") || __xar_case_k == sym("v-dup-elt") || __xar_case_k == sym("v-dup-s") || __xar_case_k == sym("v-dup-d") || __xar_case_k == sym("v-movi0") || __xar_case_k == sym("v-umov-b") || __xar_case_k == sym("v-umov-h") || __xar_case_k == sym("v-umov-s") || __xar_case_k == sym("v-umov-d") || __xar_case_k == sym("v-smov-b") || __xar_case_k == sym("v-smov-h") || __xar_case_k == sym("v-smov-s") || __xar_case_k == sym("v-rev32") || __xar_case_k == sym("v-sha256h") || __xar_case_k == sym("v-sha256h2") || __xar_case_k == sym("v-sha256su0") || __xar_case_k == sym("v-sha256su1") {
                 true
             } else {
                 None
@@ -1305,12 +1398,13 @@ pub fn xca_simd_op_p(op: Val) -> bool {
 }
 
 /// Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
-/// sp at offset 0 and flags public.
+/// x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
+/// and flags public.
 pub fn xca_entry_state(avs: Vec<Val>) -> Val {
     let regs = xca_entry_pub_loop(0, HashMap::new());
     let regs2 = xcb_bind_arg_regs(regs, vec![0, 1, 2, 3, 4, 5, 6, 7], avs);
     vec![
-        map_put(map_put(regs2, 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(map_put(map_put(regs2, 27, xct_hp_av()), 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)),
         vec![None, None, None],
         HashMap::new(),
         HashMap::new()
