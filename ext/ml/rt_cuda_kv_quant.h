@@ -1416,6 +1416,12 @@ static CUdeviceptr rt_kvq_ensure_ws(RtState *st, RtKvQuantState *kv, size_t need
                                     char *errcode, char *errbuf, size_t errsz) {
     if (st->cu.is_capturing) {
         int gid = st->cu.capturing_gid;
+        if (gid == 0) {
+            for (int s = 0; s < kv->n_sws; ++s) {
+                if (kv->sws[s].stream == st->cu.stream && kv->sws[s].ws && kv->sws[s].ws_bytes >= need)
+                    return kv->sws[s].ws;
+            }
+        }
         CUdeviceptr ptr = (gid > 0 && gid < RT_MAX_CGRAPHS)
             ? rt_ml_capture_ws(st, gid, &st->cgraphs[gid].kv_quant_ws, need) : 0;
         if (!ptr) rt_kvq_set_err(errcode, "ERR_OOM", errbuf, errsz, "kv_quant graph workspace unavailable");
