@@ -624,9 +624,12 @@
     (t (xav-env-ground-tgts (cdr ts) (put g (car ts) t) (cons (car ts) wl)))))
 
 ;; Environment readers of the reference graph `adjl` (`(fn . targets)` for every function of the dump) with no verified
-;; producer: the set of reader names (`readers`) that are the named program entry (xav-amir-top-entry-lbl-p), or that
-;; no non-reader outside the dead lambdas reaches, unless dead themselves. O(V + E) apart from the dead-lambda fixpoint.
-(def xav-env-ungrounded ((adjl list) (readers xai-str-set)) -> xai-str-set
+;; producer: maps each refused reader name (`readers`) to `t` when it is the named program entry
+;; (xav-amir-top-entry-lbl-p), an externally callable entry (xav-env-ext-entry-p), or ungrounded (no non-reader outside
+;; the dead lambdas reaches it, unless dead itself), and to `'wp-top` when it is a locally grounded bare whole-program
+;; top-level function (`xfn_*` outside `xfn_lam_*`, which the host can enter via its static closure record or C/lib
+;; trampoline). O(V + E) apart from the dead-lambda fixpoint.
+(def xav-env-ungrounded ((adjl list) (readers xai-str-set)) -> map
   (let* ((nset (xav-list-fold (lambda ((acc xai-str-set) c) -> xai-str-set (put acc (car c) t)) (map) adjl))
          (adj (xav-list-fold (lambda ((acc map) c) -> map (put acc (car c) (cdr c))) (map) adjl))
          (rev (xav-env-rev adjl nset (map)))
@@ -638,13 +641,16 @@
                                  (if (or (has readers (car c)) (has dead (car c))) acc (cons (car c) acc)))
                   nil adjl))
          (g (xav-env-ground seeds adj (xav-list-fold (lambda ((acc xai-str-set) l) -> xai-str-set (put acc l t)) (map) seeds))))
-    (xav-list-fold (lambda ((acc xai-str-set) c) -> xai-str-set
+    (xav-list-fold (lambda ((acc map) c) -> map
                      (let ((fn (car c)))
-                       (if (and (has readers fn)
-                                (or (xav-amir-top-entry-lbl-p fn) (xav-env-ext-entry-p fn)
-                                    (and (not (has g fn)) (not (has dead fn)))))
-                         (put acc fn t)
-                         acc)))
+                       (cond
+                         ((not (has readers fn)) acc)
+                         ((or (xav-amir-top-entry-lbl-p fn) (xav-env-ext-entry-p fn)
+                              (and (not (has g fn)) (not (has dead fn))))
+                          (put acc fn t))
+                         ((and (xav-amir-user-ns-p fn "xfn_") (not (xav-amir-user-ns-p fn "xfn_lam_")))
+                          (put acc fn 'wp-top))
+                         (t acc))))
       (map) adjl)))
 
 ;;; ---- Static closure records (both architectures): a static record is a closure with no captured slot ----
