@@ -985,16 +985,40 @@
                (comp (if (fx= mi 0) comp0 (kkt-comp-con (pt-cv pt) y meq m comp0)))
                (l1y (if (fx= mi 0) (l1-norm y) (y-l1-pos y meq 0 m 0.0)))
                (l1 (if has-b (f64+ l1y (f64+ (l1-norm zl) (l1-norm zu))) l1y)))
-          (certified? prim (f64/ dual sf) (f64/ comp sf) (f64/ l1 sf) (fx+ m n) (env-tol e) sf)))))
+          (certified? e pt y zl zu prim (f64/ dual sf) (f64/ comp sf) (f64/ l1 sf) (fx+ m n))))))
 
   ;; IPOPT-style dual scale max(1, mean |multiplier| / 100) over the m + n multiplier slots (user units).
   (def- dual-scale ((l1 f64) (cnt i64)) -> f64 (maxf 1.0 (f64/ l1 (f64* 100.0 (f64 cnt)))))
 
-  ;; Termination certificate on user-unit residuals: primal <= tol, dual and complementarity <= tol * dual-scale. The
-  ;; objective scale may only tighten the test (by max(1, sf)); a small sf from a steep start never loosens it.
-  (def- certified? ((prim f64) (dual f64) (comp f64) (l1 f64) (cnt i64) (tol f64) (sf f64)) -> bool
-    (let ((lim (f64/ (f64* tol (dual-scale l1 cnt)) (maxf 1.0 sf))))
-      (and (not (f64> prim tol)) (not (f64> dual lim)) (not (f64> comp lim)))))
+  ;; Termination certificate on user-unit residuals: primal <= tol, dual and complementarity <= tol * dual-scale, in a
+  ;; grade the scaled multipliers y, zl, zu admit at pt (c/cert-cap; NaN fails). The objective scale may only tighten the
+  ;; test (by max(1, sf)); a small sf from a steep start never loosens it.
+  (def- certified? ((e Env) (pt Pt) (y f64-vec) (zl f64-vec) (zu f64-vec) (prim f64) (dual f64) (comp f64) (l1 f64) (cnt i64))
+      -> bool
+    (let* ((tol (env-tol e)) (sf (env-sf e)) (lim (f64/ (f64* tol (dual-scale l1 cnt)) (maxf 1.0 sf))) (lim0 (f64/ tol (maxf 1.0 sf)))
+           (exact (c/parts-exact-first (env-p e))) (g (if (and (le? dual lim0) (le? comp lim0)) 0 1)))
+      (and (le? prim tol) (le? dual lim) (le? comp lim)
+        (or (and exact (fx= g 0))
+          (fx<= g (c/cert-cap exact (f64/ (weighted-max (pt-jac pt) y zl zu (env-meq e) 0 (env-n e) 0.0) sf) (inf-norm (pt-g pt))
+                    dual comp tol sf))))))
+
+  ;; a <= b; false when either is NaN.
+  (def- le? ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; Largest multiplier-weighted Jacobian column max_j (sum_i |J_ij| y+_i + |zl_j| + |zu_j|), where y+ is |y| on equality
+  ;; rows and the nonnegative part on inequality rows, as the residuals use them. A NaN column (NaN data or 0 * inf) is
+  ;; returned at once, so it cannot drop out of the maximum.
+  (def- weighted-max ((jac &f64-vec) (y &f64-vec) (zl &f64-vec) (zu &f64-vec) (meq i64) (j i64) (n i64) (acc f64)) -> f64
+    (if (fx>= j n) acc
+      (let ((v (f64+ (weighted-col jac y meq 0 j (f64-vec-len y) n 0.0) (f64+ (absf (f64-vec-ref zl j)) (absf (f64-vec-ref zu j))))))
+        (if (f64= v v) (weighted-max jac y zl zu meq (fx+ j 1) n (maxf acc v)) v))))
+
+  ;; Accumulates sum_i |J_ij| y+_i down Jacobian column j.
+  (def- weighted-col ((jac &f64-vec) (y &f64-vec) (meq i64) (i i64) (j i64) (m i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i m) acc
+      (let ((yi (f64-vec-ref y i)))
+        (weighted-col jac y meq (fx+ i 1) j m n
+          (f64+ acc (f64* (absf (f64-vec-ref jac (fx+ (fx* i n) j))) (cond ((fx< i meq) (absf yi)) ((f64< yi 0.0) 0.0) (t yi))))))))
 
   ;; Monotone Fiacco-McCormick update reusing precomputed (du-fix, gl) with short-circuit barrier-err-gt?.
   (def- update-mu-gl ((e Env) (st St) (du-fix Du) (gl &f64-vec) (k i64)) -> St
@@ -1861,8 +1885,8 @@
            (le (f64-vec-scale (copy-v (du-y du) 0 meq) inv)) (li (f64-vec-scale (ineq-mult (du-y du) meq mi (f64-vec-make mi 0.0) 0) inv))
            (zl (f64-vec-scale (du-zl du) inv)) (zu (f64-vec-scale (du-zu du) inv))
            (k (c/kkt-core (env-p e) (pt-x pt) (pt-cv pt) (pt-g pt) (pt-jac pt) le li zl zu)) (tol (env-tol e))
-           (ok (certified? (at k 0) (at k 1) (at k 2) (f64+ (f64+ (l1-norm le) (l1-norm li)) (f64+ (l1-norm zl) (l1-norm zu)))
-                 (fx+ (fx+ meq mi) (env-n e)) tol sf)))
+           (ok (certified? e pt (du-y du) (du-zl du) (du-zu du) (at k 0) (at k 1) (at k 2)
+                 (f64+ (f64+ (l1-norm le) (l1-norm li)) (f64+ (l1-norm zl) (l1-norm zu))) (fx+ (fx+ meq mi) (env-n e)))))
       (if (f64> (at k 0) tol) (r/Err "nlp: interior point did not find a feasible point (locally infeasible or budget exhausted)")
         (c/nlp-result (pt-x pt) (pt-f pt) le li zl zu k (st-k st) ok))))
 
