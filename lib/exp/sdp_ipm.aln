@@ -269,11 +269,25 @@
     (let ((n (f64-vec-len v)))
       (div-vec-loop v (f64-vec-make n 0.0) s 0 n)))
 
+  ;; Accumulates sum_k |a_k b_k|, the cancellation scale that bounds the rounding error of a computed a . b.
+  (def- abs-dot-loop ((a &f64-vec) (b &f64-vec) (k i64) (n i64) (acc f64)) -> f64
+    (if (fx>= k n)
+      acc
+      (abs-dot-loop a b (fx+ k 1) n (f64+ acc (fabs (f64* (f64-vec-ref a k) (f64-vec-ref b k)))))))
+
+  ;; True when a computed certificate normalizer v = a . b exceeds 1e4 times its worst-case rounding error
+  ;; (n + 1) eps sum |a_k b_k|. A value left over by cancellation, such as b^T y for a dual iterate diverging along
+  ;; the null space of b in a feasible but not strictly feasible problem, certifies nothing.
+  (def- resolved? ((v f64) (a &f64-vec) (b &f64-vec)) -> bool
+    (let* ((n (f64-vec-len a)) (mag (abs-dot-loop a b 0 n 0.0)))
+      (and (lc/f64-finite-p mag)
+           (f64> (fabs v) (f64* 1.0e4 (f64* (f64* (f64 (fx+ n 1)) 2.220446049250313e-16) mag))))))
+
   ;; Checks independent Farkas certificate on normalized data: b^T y_hat = 1 and -sum y_hat_i A_i >= -cert-tol.
   (def- (check-primal-infeas a) ((amats (vec f64-vec)) (b f64-vec) (y f64-vec) (n i64) (m i64)
                                  (cert-tol f64) (iter i64) (lim a)) -> (r/Option sc/SdpSolution)
     (let ((dobj (dot-full b y 0 m 0.0)))
-      (if (or (not (lc/f64-finite-p dobj)) (not (f64> dobj 1.0e-300)))
+      (if (or (not (lc/f64-finite-p dobj)) (not (f64> dobj 1.0e-300)) (not (resolved? dobj b y)))
         (r/None)
         (let ((yhat (div-vec-by y dobj)))
           (if (not (lc/f64-vec-all-finite-p yhat))
@@ -298,7 +312,7 @@
                                (cert-tol f64) (iter i64) (lim a)) -> (r/Option sc/SdpSolution)
     (let* ((nn (fx* n n))
            (pobj (dot-full c x 0 nn 0.0)))
-      (if (or (not (lc/f64-finite-p pobj)) (not (f64< pobj -1.0e-300)))
+      (if (or (not (lc/f64-finite-p pobj)) (not (f64< pobj -1.0e-300)) (not (resolved? pobj c x)))
         (r/None)
         (let ((xhat (div-vec-by x (f64- 0.0 pobj))))
           (if (not (lc/f64-vec-all-finite-p xhat))
@@ -994,26 +1008,28 @@
            (certify-optimal orig-prob x-orig y-orig s-orig it lim)))
         ((eq st 'infeasible)
          (let* ((y0 (unscale-y-loop (sc/sdpsolution-y sol) rn (f64-vec-make m 0.0) (f64/ 1.0 sb) 0 m))
-                (by0 (dot-full bv-orig y0 0 m 0.0))
-                (yhat (if (and (lc/f64-vec-all-finite-p y0) (lc/f64-finite-p by0) (f64> by0 1.0e-300))
-                        (div-vec-by y0 by0)
-                        (sc/sdpsolution-y sol)))
-                (mray (dual-res-mat amats-orig yhat (f64-vec-make nn 0.0) 0 m nn)))
-           (match (sc/sdp-min-eig mray n lim)
-             ((r/Err _) (r/Ok sol))
-             ((r/Ok lmin)
-              (sc/sdp-make-solution 'infeasible (f64-vec-make nn 0.0) yhat mray
-                0.0 (dot-full bv-orig yhat 0 m 0.0) 0.0 (fmax 0.0 (f64- 0.0 lmin))
-                0.0 0.0 0.0 lmin it)))))
+                (by0 (dot-full bv-orig y0 0 m 0.0)))
+           (if (not (and (lc/f64-vec-all-finite-p y0) (lc/f64-finite-p by0) (f64> by0 1.0e-300) (resolved? by0 bv-orig y0)))
+             (r/Err "sdp-ipm: infeasibility certificate does not verify in original units")
+             (let* ((yhat (div-vec-by y0 by0))
+                    (mray (dual-res-mat amats-orig yhat (f64-vec-make nn 0.0) 0 m nn)))
+               (match (sc/sdp-min-eig mray n lim)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok lmin)
+                  (sc/sdp-make-solution 'infeasible (f64-vec-make nn 0.0) yhat mray
+                    0.0 (dot-full bv-orig yhat 0 m 0.0) 0.0 (fmax 0.0 (f64- 0.0 lmin))
+                    0.0 0.0 0.0 lmin it)))))))
         (t
-         (let* ((x0 (div-vec-by (sc/sdpsolution-x sol) sc))
-                (xhat (if (lc/f64-vec-all-finite-p x0) x0 (sc/sdpsolution-x sol)))
+         (let* ((xhat (div-vec-by (sc/sdpsolution-x sol) sc))
+                (cx (dot-full c-orig xhat 0 nn 0.0))
                 (pres (primal-abs-max amats-orig xhat 0 m nn 0.0)))
-           (match (sc/sdp-min-eig xhat n lim)
-             ((r/Err _) (r/Ok sol))
-             ((r/Ok lmin)
-              (sc/sdp-make-solution 'unbounded xhat (f64-vec-make m 0.0) (f64-vec-make nn 0.0)
-                (dot-full c-orig xhat 0 nn 0.0) 0.0 pres 0.0 0.0 0.0 lmin 0.0 it))))))))
+           (if (not (and (lc/f64-vec-all-finite-p xhat) (lc/f64-finite-p cx) (f64< cx -1.0e-300) (resolved? cx c-orig xhat)))
+             (r/Err "sdp-ipm: unboundedness certificate does not verify in original units")
+             (match (sc/sdp-min-eig xhat n lim)
+               ((r/Err e) (r/Err e))
+               ((r/Ok lmin)
+                (sc/sdp-make-solution 'unbounded xhat (f64-vec-make m 0.0) (f64-vec-make nn 0.0)
+                  cx 0.0 pres 0.0 0.0 0.0 lmin 0.0 it)))))))))
 
   ;; Checks that all problem data magnitudes stay within a safe headroom bound for quadratic products.
   (def- data-in-range? ((c f64-vec) (amats (vec f64-vec)) (bv f64-vec) (i i64) (m i64)) -> bool
