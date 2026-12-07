@@ -1,0 +1,92 @@
+;;; tests/touch/test_aot_wasm32.aln -- Unit tests for Direct Wasm32 AOT emitter, encoder, and inline stubs
+;;; Pure (--caps io --strict-types). Covers touch.aot_wasm32, touch.aot_wasm32_enc, and touch.aot_wasm32_stubs.
+
+(import touch.aot_wasm32 :as wa)
+(import touch.aot_wasm32_enc :as we)
+(import touch.aot_wasm32_stubs :as ws)
+
+;; Assert predicate holds or raise descriptive failure.
+(def- assert-true ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_aot_wasm32 FAIL: " msg))))
+
+;; Check WebAssembly 1.0 LEB128 and section encoders in touch.aot_wasm32_enc.
+(def- test-encoder () -> bool
+  (let* ((hdr (we/wasm-header))
+         (u0 (we/u32-leb 0))
+         (u128 (we/u32-leb 128))
+         (sn1 (we/s32-leb -1))
+         (s64 (we/s64-leb -65))
+         (fxn (we/s64-fixnum-leb 42))
+         (sec (we/wasm-sec (we/SEC-TYPE) (we/wasm-vec (list (we/wasm-str "ok"))))))
+    (and (assert-true (and (fx= (len hdr) 8)
+                           (fx= (byte hdr 0) 0) (fx= (byte hdr 1) 97)
+                           (fx= (byte hdr 2) 115) (fx= (byte hdr 3) 109)
+                           (fx= (byte hdr 4) 1) (fx= (byte hdr 7) 0))
+                      "wasm magic + v1 header")
+         (assert-true (and (fx= (len u0) 1) (fx= (byte u0 0) 0)) "u32-leb 0")
+         (assert-true (and (fx= (len u128) 2) (fx= (byte u128 0) 128) (fx= (byte u128 1) 1)) "u32-leb 128")
+         (assert-true (and (fx= (len sn1) 1) (fx= (byte sn1 0) 127)) "s32-leb -1")
+         (assert-true (fx= (len s64) 2) "s64-leb -65 len=2")
+         (assert-true (fx> (len fxn) 0) "s64-fixnum-leb non-empty")
+         (assert-true (and (fx> (len sec) 4) (fx= (byte sec 0) (we/SEC-TYPE))) "wasm-sec type section"))))
+
+;; Check all 9 module-local inline stub builders in touch.aot_wasm32_stubs.
+(def- test-stubs () -> bool
+  (let* ((f-trap (ws/build-local-trap-fn))
+         (f-ptr (ws/build-local-obj-ptr-fn))
+         (f-pair (ws/build-local-mk-pair-fn 1))
+         (f-vec (ws/build-local-mk-vec-fn 2))
+         (f-car (ws/build-local-car-fn 10 3))
+         (f-cdr (ws/build-local-cdr-fn 10 4))
+         (f-vg (ws/build-local-vec-get-fn 10 5))
+         (f-vl (ws/build-local-vec-len-fn 10 6))
+         (f-sg (ws/build-local-struct-get-fn 10 7)))
+    (and (assert-true (fx> (len f-trap) 2) "local trap stub non-empty")
+         (assert-true (fx> (len f-ptr) 10) "local obj-ptr stub non-empty")
+         (assert-true (fx> (len f-pair) 10) "local mk-pair stub non-empty")
+         (assert-true (fx> (len f-vec) 10) "local mk-vec stub non-empty")
+         (assert-true (fx> (len f-car) 10) "local car stub non-empty")
+         (assert-true (fx> (len f-cdr) 10) "local cdr stub non-empty")
+         (assert-true (not (equal f-car f-cdr)) "car offset != cdr offset")
+         (assert-true (fx> (len f-vg) 10) "local vec-get stub non-empty")
+         (assert-true (fx> (len f-vl) 10) "local vec-len stub non-empty")
+         (assert-true (fx> (len f-sg) 10) "local struct-get stub non-empty"))))
+
+;; Minimal valid AlienTouch counter app source for end-to-end Wasm32 AOT emission.
+(def- sample-touch-app () -> str
+  (cat "(struct State (count i64) (label str))\n"
+       "(def init () -> State (make-State 0 \"ready\"))\n"
+       "(def update ((s State) (ev Event))\n"
+       "  (let* ((hid (ev-handler-id ev)) (c (State-count s)) (nc (if (= hid 1) (+ c 1) c)))\n"
+       "    (cons (make-State nc (str-cat \"n=\" (int->str nc))) nil)))\n"
+       "(def view ((s State))\n"
+       "  (v-vstack 1 (default-style)\n"
+       "    (vec (v-text 2 (default-style) (State-label s))\n"
+       "         (v-button 3 (default-style) \"Inc\" 1))))\n"))
+
+;; Check end-to-end aot-wasm32-compile-src determinism, Wasm magic, and fail-closed error handling.
+(def- test-aot-emit () -> bool
+  (let* ((src (sample-touch-app))
+         (r1 (wa/aot-wasm32-compile-src src))
+         (r2 (wa/aot-wasm32-compile-src src))
+         (bad (wa/aot-wasm32-compile-src "(def init ("))
+         (bs1 (wa/wasm-aot-ok-bytes r1))
+         (bs2 (wa/wasm-aot-ok-bytes r2)))
+    (and (assert-true (wa/wasm-aot-ok? r1) "compile sample app ok")
+         (assert-true (not (wa/wasm-aot-err? r1)) "sample app not err")
+         (assert-true (fx> (len bs1) 64) "emitted wasm non-trivial")
+         (assert-true (and (fx= (byte bs1 0) 0) (fx= (byte bs1 1) 97)
+                           (fx= (byte bs1 2) 115) (fx= (byte bs1 3) 109))
+                      "emitted wasm magic")
+         (assert-true (equal bs1 bs2) "deterministic byte-exact Wasm32 emission")
+         (assert-true (wa/wasm-aot-err? bad) "malformed source fails closed")
+         (assert-true (fx> (len (wa/wasm-aot-err-msg bad)) 0) "error message non-empty"))))
+
+;; Entrypoint for test_aot_wasm32.
+(def main () -> i64 !io
+  (progn
+    (test-encoder)
+    (test-stubs)
+    (test-aot-emit)
+    (print "AOT_WASM32_TESTS_OK")
+    0))
