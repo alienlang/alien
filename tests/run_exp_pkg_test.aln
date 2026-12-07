@@ -3129,6 +3129,14 @@
       "(import exp.orbit_prop :as p)\n(def main () (p/make-orbitbody 1.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))\n" "not exported")
     (transcript-parity repo-dir alien tmp-dir "exp_orbital" "tests/exp_orbital_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_orbital_review" "tests/exp_orbital_review_test.aln")
+    (run-modes repo-dir alien "exp_orbital R78 long-flight Lambert roots near x = -1 and +1" "tests/exp_orbital_r78_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "ORBITAL_R78_OK checks=4 ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_orbital_r78" "tests/exp_orbital_r78_regress_test.aln"
+      "ORBITAL_R78_OK checks=4 ALL_TESTS_PASSED")
+    (run-modes repo-dir alien "exp_orbital R80 unresolvable Lambert flight times fail closed" "tests/exp_orbital_r80_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "ORBITAL_R80_OK checks=4 ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_orbital_r80" "tests/exp_orbital_r80_regress_test.aln"
+      "ORBITAL_R80_OK checks=4 ALL_TESTS_PASSED")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_orbital 51,200 malformed/wide-int inputs"
       "tests/exp_orbital_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
       "ORBITAL_EDGE_OK TRIALS=51200" (mem-limits 16777216 536870912 0) (list 'o2 'o2gc))))
@@ -3394,6 +3402,14 @@
     (run-modes repo-dir alien "MILP review regressions (62 reproducers)" "tests/exp_milp_review_test.aln"
       (list "--strict-types" "--caps" "none") "MILP_REVIEW_OK CASES=62" (all-modes))
     (transcript-parity repo-dir alien tmp-dir "exp_milp_review" "tests/exp_milp_review_test.aln")
+    (run-modes repo-dir alien "MILP R78 scaled drift-floor retry and offset gap (4 reproducers)" "tests/exp_milp_r78_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "MILP_R78_OK checks=4 ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_milp_r78" "tests/exp_milp_r78_regress_test.aln"
+      "MILP_R78_OK checks=4 ALL_TESTS_PASSED")
+    (run-modes repo-dir alien "MILP R80 offset-cancelled LP certificates (4 reproducers)" "tests/exp_milp_r80_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "MILP_R80_OK checks=4 ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64-marker repo-dir alien tmp-dir "exp_milp_r80" "tests/exp_milp_r80_regress_test.aln"
+      "MILP_R80_OK checks=4 ALL_TESTS_PASSED")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "MILP 51,200 malformed and wide inputs"
       "tests/exp_milp_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
       "MILP_EDGE_OK TRIALS=51200 0_RAISES" (mem-limits 16777216 134217728 0) (list 'o2 'o2gc))
