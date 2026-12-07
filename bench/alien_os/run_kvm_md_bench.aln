@@ -156,12 +156,28 @@
 ;; Optional Layer-2 ACR arms run between VMM processes: binary, taskset, arms and rounds per process.
 (struct AcrPlan (acr str) (taskset str) (arms (list AcrArm)) (rounds i64))
 
-;; Runs `procs` independent VMM processes (fresh host page placement each), folding their output into `p`;
-;; the ACR rounds of `plan` run after each process so the two groups interleave in time.
-(def- run-procs ((argv (list str)) (procs i64) (k i64) (plan (? AcrPlan)) (p Parsed)) -> Parsed (!fs-ro !exec !io)
+;; Collect stdout without withholding stderr progress or interpreting partial results.
+(def- read-vmm ((h i64) (lines (list str))) -> (list str) !exec
+  (let ((line (proc-read-line h)))
+    (if (null line) (reverse lines) (read-vmm h (cons line lines)))))
+
+;; Keep stderr live and always reap the bounded child. Runtime proc-wait drains unread stdout
+;; while the child runs, even after proc-read-line fails on an oversized line.
+(def- run-vmm ((argv (list str)) (p Parsed)) -> Parsed (!fs-ro !exec !try)
+  (let* ((timeout (or (sh/sys-which "timeout") (error "timeout not found")))
+         (h (proc-spawn (append (list timeout "-k" "2" "--" "7200") argv)))
+         (result (xa-try (lambda () -> (list str) (proc-write h nil) (read-vmm h nil))))
+         (rc (proc-wait h)))
+    (cond ((eq (at result 0) 'err) (error "KVM multi-domain output:" (at result 1)))
+          ((not (= rc 0)) (error "KVM multi-domain subprocess exited" rc))
+          (t (parse-lines (at result 1) p)))))
+
+;; Interleave independent VMM processes with the Layer-2 arm rounds.
+(def- run-procs ((argv (list str)) (procs i64) (k i64) (plan (? AcrPlan)) (p Parsed)) -> Parsed (!fs-ro !exec !io !try)
   (if (>= k procs)
     p
-    (let* ((p1 (parse-lines (s/split-lines (run 7200 argv)) p))
+    (let* ((_ (print-err (cat "KVM multi-domain VMM " (str (+ k 1)) "/" (str procs))))
+           (p1 (run-vmm argv p))
            (p2 (if (null plan)
                  p1
                  (run-acr (AcrPlan-acr plan) (AcrPlan-taskset plan) (AcrPlan-arms plan) (* k (AcrPlan-rounds plan))
@@ -575,7 +591,7 @@
 
 ;; Builds everything, runs the VMM processes and the ACR arms, checks and reports; returns the exit code.
 (def- benchmark ((work str) (rounds i64) (iters i64) (cpu0 i64) (cpu1 i64) (out (? str)) (svg (? str))) -> i64
-  (!fs-ro !fs !exec !io)
+  (!fs-ro !fs !exec !io !try)
   (let* ((vmm (build-vmm work (or (sh/which "gcc") "gcc")))
          (aos (build-aos work))
          (acr (build-acr work))
@@ -609,7 +625,7 @@
     0))
 
 ;; Checks the arguments and required tools, then runs the benchmark in the caller's scratch directory.
-(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
+(def xa-cli-main () -> i64 (!fs-ro !fs !exec !io !try)
   (let* ((args (cdr (sys-argv)))
          (count (length args))
          (num (lambda (i d) (if (> count i) (s/parse-uint (nth i args)) d)))
@@ -625,7 +641,7 @@
        (print-err "Usage: alien-run --lib-dir lib bench/alien_os/run_kvm_md_bench.aln WORK [ROUNDS [ITERS [CPU0 [CPU1 [OUT_JSON [OUT_SVG]]]]]]")
        2)
       ((null (sh/which "gcc")) (print "[SKIP] AlienOS multi-domain KVM benchmark: gcc not found") 0)
-      ((null (sh/which "timeout")) (print "[SKIP] AlienOS multi-domain KVM benchmark: timeout not found") 0)
+      ((null (sh/sys-which "timeout")) (print "[SKIP] AlienOS multi-domain KVM benchmark: timeout not found") 0)
       ((not (sh/exec-p "./build/alien-compiler"))
        (print "[SKIP] AlienOS multi-domain KVM benchmark: build/alien-compiler not found") 0)
       ((not (sh/mkdir-p (car args))) (print-err (cat "cannot create " (car args))) 2)

@@ -29,21 +29,57 @@ SECTIONS {
     .data : { *(.data .data.*) } :data
     .got : { *(.got .got.plt .igot.plt) } :data
     .rela.dyn : { *(.rela .rela.*) } :data
+    k4_image_end = .;
     .bss ALIGN(4096) (NOLOAD) : ALIGN(4096) {
         k4_bss_start = .;
         *(.bss .bss.* COMMON)
         k4_bss_end = .;
     } :data
+    k4_bss_page_end = ALIGN(k4_bss_end, 4096);
+
+    /* Host-only build metadata extracted via objcopy into host .rodata;
+     * (INFO) keeps it out of kvm_guest.bin and out of guest RAM. */
+    .k4_layout 0 (INFO) : {
+        QUAD(0x4b344c41594f5554); /* K4_LAYOUT_MAGIC ("K4LAYOUT") */
+        QUAD(1);                  /* K4_LAYOUT_VERSION */
+        QUAD(k4_start);
+        QUAD(k4_user_page);
+        QUAD(k4_user_end);
+        QUAD(k4_image_end);
+        QUAD(k4_bss_start);
+        QUAD(k4_bss_end);
+        QUAD(k4_bss_page_end);
+    } :NONE
 
     /DISCARD/ : { *(.comment .note.* .eh_frame .eh_frame.* .llvm_addrsig) }
 
+    /* Link-time ascending region order contract:
+     * domains (0x6000..0x8000) < entry (0x10000) < user (0x11000) <
+     * image_end <= bss < samples (0x200000) < responses (0x280000) <
+     * irq page (0x3df000) < stack (0x400000) <= heap (0x410000). */
+    ASSERT(0x6000 + 0x2000 <= k4_start, "K4 domain roots must precede guest entry")
     ASSERT(k4_start == 0x10000, "K4 entry must be at 0x10000")
+    ASSERT(k4_user_page == 0x11000, "K4 user page must be at K4_USER_CODE_PAGE")
     ASSERT(SIZEOF(.k4_typed) > 0, "K4 typed leaf image is missing")
     ASSERT(k4_user_end > k4_user_page && k4_user_end - k4_user_page <= 4096,
            "K4 user payload must fit in one nonempty page")
+    ASSERT(k4_image_end > k4_user_page + 4096,
+           "K4 guest image must extend past the user code page")
     ASSERT(SIZEOF(.got) + SIZEOF(.iplt) + SIZEOF(.rela.dyn) == 0,
            "K4 guest must not use a GOT, PLT, or dynamic relocations")
-    ASSERT(k4_bss_end <= 0x200000, "K4 guest image or BSS exceeds the identity map")
+    ASSERT((k4_bss_start & 4095) == 0 && k4_bss_start == ALIGN(k4_image_end, 4096),
+           "K4 BSS must begin page-aligned immediately after guest image")
+    ASSERT(k4_bss_end > k4_bss_start, "K4 BSS must be nonempty")
+    ASSERT((k4_bss_page_end & 4095) == 0 && k4_bss_page_end >= k4_bss_end,
+           "K4 BSS page end must be page-aligned")
+    ASSERT(k4_bss_page_end <= 0x200000,
+           "K4 page-aligned BSS exceeds the sample area boundary")
+    ASSERT(0x200000 + 0x62000 <= 0x280000, "K4_SAMPLES must precede K4_RESPONSES")
+    ASSERT(0x280000 + 0x62000 <= 0x3e0000 - 0x1000,
+           "K4_RESPONSES must precede K4 IRQ stack page")
+    ASSERT(0x3e0000 + 0x10000 <= 0x400000 - 0x10000 && 0x400000 + 0x10000 <= 0x410000,
+           "K4 IRQ and supervisor stacks must stay ordered before heap")
+    ASSERT(SIZEOF(.k4_layout) == 72, "K4 host layout metadata size mismatch")
 }
 
 /* The user page runs at an alias, so forbid user-to-supervisor relocations. */

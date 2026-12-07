@@ -41,13 +41,18 @@
     (run work (list ld "-m" "elf_x86_64" "--build-id=none" "--orphan-handling=error" "-T" (cat src "/kvm_guest.ld")
                     "-o" "kvm_guest.elf" "kvm_guest_start.o" "kvm_guest_c.o" "kvm_leaves.o") nil)
     (run work (list objcopy "-O" "binary" "kvm_guest.elf" "kvm_guest.bin") nil)
+    (run work (list objcopy "-O" "binary" "--only-section=.k4_layout"
+                    "--set-section-flags" ".k4_layout=alloc,load,contents"
+                    "kvm_guest.elf" "kvm_layout.bin") nil)
     nil))
 
-;; Bundle guest bytes with the host process so samples do not require extra input files or libraries.
+;; Bundle guest bytes and linker layout metadata in host .rodata with zero extra runtime files.
 (def- host ((work str) (src str) (gcc str)) -> nil (!fs-ro !fs !exec)
   (write-file (cat work "/kvm_embedded_guest.S")
     (cat ".section .rodata.kvm_guest,\"a\",@progbits\n.balign 16\n"
-         ".globl k4_guest_start, k4_guest_end\nk4_guest_start:\n.incbin \"kvm_guest.bin\"\nk4_guest_end:\n"
+         ".globl k4_guest_start, k4_guest_end, k4_guest_layout, k4_guest_layout_end\n"
+         "k4_guest_start:\n.incbin \"kvm_guest.bin\"\nk4_guest_end:\n"
+         ".balign 8\nk4_guest_layout:\n.incbin \"kvm_layout.bin\"\nk4_guest_layout_end:\n"
          ".section .note.GNU-stack,\"\",@progbits\n"))
   (run work (list gcc "-m64" "-O2" "-std=gnu11" "-Wall" "-Wextra" "-Werror" (cat src "/kvm_host.c")
                   "kvm_embedded_guest.S" "-o" "kvm-density") nil)

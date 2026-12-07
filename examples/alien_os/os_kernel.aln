@@ -239,6 +239,11 @@
       (if (json/json-true-p (get o "active"))
         (ipc-rights-loop (map-keys caps) caps src dst (get o "epoch") 0) 0)))
 
+  ;; Return true when `dom` exists in `doms` as a live running domain descriptor.
+  (def- dom-running-p ((doms (map str any)) (dom str)) -> bool
+    (let ((d (get-or doms dom nil)))
+      (and (mapp d) (equal (os-as-str (get-or d "status" "") "") "running"))))
+
   ;; Derive a child capability from `parent-cid` for `to-dom` with monotonically attenuated rights `parent & mask`.
   ;; Returns `(vec new-state msg)`.
   (def os-cap-derive ((st (map str any)) (parent-cid str) (to-dom str) (mask i64)) -> (vec any)
@@ -248,6 +253,8 @@
         ((not (has doms to-dom))
          (vec (os-audit-push st (cat "DENY grant: unknown target domain " to-dom))
               (cat "ERR_DOMAIN: unknown domain " to-dom)))
+        ((not (dom-running-p doms to-dom))
+         (vec st (cat "ERR_DOMAIN: domain " to-dom " is not running")))
         ((not (at chk 0))
          (vec (os-audit-push st (cat "DENY grant from " parent-cid ": " (at chk 1)))
               (cat "GRANT DENIED (requires GRANT bit 32): " (at chk 1))))
@@ -303,15 +310,19 @@
   ;; Allocate a fresh 4 KiB physical frame owned by domain `dom`.
   (def os-frame-alloc ((st (map str any)) (dom str) (label str) (payload str)) -> (vec any)
     (let ((doms (get-or st "domains" (map))))
-      (if (not (has doms dom))
-        (vec st (cat "ERR_DOMAIN: unknown domain " dom))
-        (let* ((nf (os-as-i64 (get-or st "next_frame" 8) 8))
-               (fid (cat "f" (str nf)))
-               (fr (mk-frame fid dom label payload))
-               (frames (put (get-or st "frames" (map)) fid fr))
-               (st1 (put (put st "frames" frames) "next_frame" (fx+ nf 1)))
-               (msg (cat "ALLOC 4KiB: frame " fid " assigned to " dom " (" label ")")))
-          (vec (os-audit-push st1 msg) msg)))))
+      (cond
+        ((not (has doms dom))
+         (vec st (cat "ERR_DOMAIN: unknown domain " dom)))
+        ((not (dom-running-p doms dom))
+         (vec st (cat "ERR_DOMAIN: domain " dom " is not running")))
+        (t
+         (let* ((nf (os-as-i64 (get-or st "next_frame" 8) 8))
+                (fid (cat "f" (str nf)))
+                (fr (mk-frame fid dom label payload))
+                (frames (put (get-or st "frames" (map)) fid fr))
+                (st1 (put (put st "frames" frames) "next_frame" (fx+ nf 1)))
+                (msg (cat "ALLOC 4KiB: frame " fid " assigned to " dom " (" label ")")))
+           (vec (os-audit-push st1 msg) msg))))))
 
   ;; Return true if string `dom` appears in frame tombstone vector `ts`.
   (def- vec-has-str-p ((ts any) (dom str) (i i64)) -> bool
@@ -330,7 +341,7 @@
     (let ((doms (get st "domains"))
           (frames (get st "frames")))
       (cond
-        ((or (not (has doms src)) (not (has doms dst)))
+        ((or (not (dom-running-p doms src)) (not (dom-running-p doms dst)))
          (vec st (cat "ERR_DOMAIN: invalid src/dst (" src " -> " dst ")")))
         ((equal src dst)
          (let ((msg (cat "ERR_SELF_SEND: domain " src " cannot linearly transfer frame " fid " to itself")))
@@ -371,25 +382,33 @@
                                ", unmapped+TLB/IOMMU shootdown, sender tombstone=ERR_MOVED)")))
                 (vec (os-audit-push st1 msg) msg)))))))))
 
-  ;; Read physical frame `fid` from domain `dom`, trapping ERR_MOVED for any prior owner across multi-hop transfers.
+  ;; Read physical frame `fid` from domain `dom`, rejecting unknown or non-running domains
+  ;; before frame lookups and trapping ERR_MOVED for any prior owner across multi-hop transfers.
   (def os-frame-read ((st (map str any)) (dom str) (fid str)) -> (vec any)
-    (let ((frames (get-or st "frames" (map))))
-      (if (not (has frames fid))
-        (vec st (cat "ERR_FRAME: unknown frame " fid))
-        (let* ((fr (get frames fid))
-               (own (os-as-str (get-or fr "owner" "") ""))
-               (prev (os-as-str (get-or fr "prev_owner" "") ""))
-               (ts (get-or fr "tombstones" (vec))))
-          (cond
-            ((and (equal own dom) (not (equal (get fr "state") "reclaimed")))
-             (vec st (cat "READ OK [" fid " owned by " dom "]: " (os-as-str (get-or fr "data" "") ""))))
-            ((or (and (not (equal prev "")) (equal prev dom)) (vec-has-str-p ts dom 0))
-             (let ((msg (cat "TRAP ERR_MOVED: domain " dom " touched linear frame " fid
-                             " after zero-copy transfer to " own " (MMU tombstone fault)")))
-               (vec (os-audit-push st msg) msg)))
-            (t
-             (let ((msg (cat "TRAP ERR_PERM: domain " dom " denied access to frame " fid " (owner=" own ")")))
-               (vec (os-audit-push st msg) msg))))))))
+    (let ((doms (get-or st "domains" (map)))
+          (frames (get-or st "frames" (map))))
+      (cond
+        ((not (has doms dom))
+         (vec st (cat "ERR_DOMAIN: unknown domain " dom)))
+        ((not (dom-running-p doms dom))
+         (vec st (cat "ERR_DOMAIN: domain " dom " is not running")))
+        ((not (has frames fid))
+         (vec st (cat "ERR_FRAME: unknown frame " fid)))
+        (t
+         (let* ((fr (get frames fid))
+                (own (os-as-str (get-or fr "owner" "") ""))
+                (prev (os-as-str (get-or fr "prev_owner" "") ""))
+                (ts (get-or fr "tombstones" (vec))))
+           (cond
+             ((and (equal own dom) (not (equal (get fr "state") "reclaimed")))
+              (vec st (cat "READ OK [" fid " owned by " dom "]: " (os-as-str (get-or fr "data" "") ""))))
+             ((or (and (not (equal prev "")) (equal prev dom)) (vec-has-str-p ts dom 0))
+              (let ((msg (cat "TRAP ERR_MOVED: domain " dom " touched linear frame " fid
+                              " after zero-copy transfer to " own " (MMU tombstone fault)")))
+                (vec (os-audit-push st msg) msg)))
+             (t
+              (let ((msg (cat "TRAP ERR_PERM: domain " dom " denied access to frame " fid " (owner=" own ")")))
+                (vec (os-audit-push st msg) msg)))))))))
 
   ;; Return a crashed domain's frames to kernel custody, retaining tombstones but clearing payloads.
   (def- reclaim-frames-loop ((ks (list str)) (frames (map str any)) (dom str) (cnt i64)) -> (vec any)
@@ -430,6 +449,7 @@
     (let ((doms (get-or st "domains" (map))))
       (cond
         ((not (has doms dom)) (vec st (cat "ERR_DOMAIN: unknown domain " dom)))
+        ((not (dom-running-p doms dom)) (vec st (cat "ERR_DOMAIN: domain " dom " is not running")))
         ((or (equal dom "kernel") (equal dom "init"))
          (vec st (cat "REFUSED: cannot inject driver crash into protected domain " dom)))
         (t
@@ -459,25 +479,37 @@
                           " with " new-fid "; sibling domains still running)")))
            (vec st4 msg))))))
 
-  ;; Read RamFS file `path` as domain `dom`, checking valid READ (1) capability on `o1`.
+  ;; Read RamFS file `path` as domain `dom`, checking live running domain before READ (1) cap on `o1`.
   (def os-fs-read ((st (map str any)) (dom str) (path str)) -> (vec any)
-    (let ((fs (get-or st "fs" (map))))
+    (let ((doms (get-or st "domains" (map)))
+          (fs (get-or st "fs" (map))))
       (cond
+        ((not (has doms dom))
+         (vec st (cat "ERR_DOMAIN: unknown domain " dom)))
+        ((not (dom-running-p doms dom))
+         (vec st (cat "ERR_DOMAIN: domain " dom " is not running")))
         ((not (os-domain-has-cap-p st dom "o1" 1))
          (let ((msg (cat "ERR_CAP_DENIED: domain " dom " lacks valid READ (1) cap on ramfs (o1)")))
            (vec (os-audit-push st msg) msg)))
         ((not (has fs path)) (vec st (cat "ERR_ENOENT: " path)))
         (t (vec st (os-as-str (get fs path) ""))))))
 
-  ;; Write RamFS file `path` as domain `dom`, checking valid WRITE (2) capability on `o1`.
+  ;; Write RamFS file `path` as domain `dom`, checking live running domain before WRITE (2) cap on `o1`.
   (def os-fs-write ((st (map str any)) (dom str) (path str) (text str)) -> (vec any)
-    (if (not (os-domain-has-cap-p st dom "o1" 2))
-      (let ((msg (cat "ERR_CAP_DENIED: domain " dom " lacks valid WRITE (2) cap on ramfs (o1)")))
-        (vec (os-audit-push st msg) msg))
-      (let* ((fs (put (get-or st "fs" (map)) path text))
-             (st1 (put st "fs" fs))
-             (msg (cat "RAMFS WRITE OK (" dom "): " path " (" (str (len text)) " bytes)")))
-        (vec (os-audit-push st1 msg) msg))))
+    (let ((doms (get-or st "domains" (map))))
+      (cond
+        ((not (has doms dom))
+         (vec st (cat "ERR_DOMAIN: unknown domain " dom)))
+        ((not (dom-running-p doms dom))
+         (vec st (cat "ERR_DOMAIN: domain " dom " is not running")))
+        ((not (os-domain-has-cap-p st dom "o1" 2))
+         (let ((msg (cat "ERR_CAP_DENIED: domain " dom " lacks valid WRITE (2) cap on ramfs (o1)")))
+           (vec (os-audit-push st msg) msg)))
+        (t
+         (let* ((fs (put (get-or st "fs" (map)) path text))
+                (st1 (put st "fs" fs))
+                (msg (cat "RAMFS WRITE OK (" dom "): " path " (" (str (len text)) " bytes)")))
+           (vec (os-audit-push st1 msg) msg))))))
 
   ;; Advance the kernel tick counter by bounded `n` ticks (`1 <= n <= 1000000`, saturating monotonically at 10^12).
   (def os-tick ((st (map str any)) (n i64)) -> (vec any)
