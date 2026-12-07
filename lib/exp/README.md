@@ -1,6 +1,6 @@
 # Alien Opt-In Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in package tier** (193 documented package entries: 186 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, electromagnetic and acoustic FDTD wave simulation, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, nonlinear programming, exact network flows and general matching, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in package tier** (194 documented package entries: 187 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, electromagnetic and acoustic FDTD wave simulation, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, nonlinear programming, exact network flows and general matching, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
 
 ## Core Invariants
 
@@ -10,6 +10,18 @@ Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new
 4. **Evolving Surface**: APIs in `lib/exp/` may evolve as patterns harden across practical Alien applications before any eventual graduation.
 
 ## Available Modules
+
+### `exp.ntheory_prime`, `exp.ntheory_factor`, and `exp.ntheory_mod`
+
+Pure computational number theory for exact `int` values (`--caps none --strict-types`).
+
+- [`exp.ntheory_prime`](ntheory_prime.aln) provides `ntheory-prime?`, strict next/previous prime searches, the inclusive mod-30 segmented sieve, exact Lehmer `ntheory-prime-pi`, and one-based `ntheory-nth-prime`. Miller-Rabin is deterministic below `2^64`. Above that, Baillie-PSW reports probable primes, not proof certificates.
+- [`exp.ntheory_factor`](ntheory_factor.aln) returns a sorted list of `(prime . exponent)` pairs for positive inputs. Trial division, exact power recognition, Brent batches, and two-stage Montgomery-curve ECM are bounded searches. A successful factorization is checked by exact reconstruction; primes above `2^64` have the same probable-prime qualification as the prime package. The module also provides totient, Möbius, Carmichael lambda, divisor count, divisor power sums, and sorted divisors.
+- [`exp.ntheory_mod`](ntheory_mod.aln) includes modular power/inverse, Jacobi and Kronecker symbols, Tonelli-Shanks and prime-power Hensel lifting, generalized CRT, primitive roots of prime fields, Pohlig-Hellman with baby-step giant-step, and continued-fraction Pell solutions for both signs. CRT takes a vector of `(residue . modulus)` pairs and returns `(least residue . lcm)`; the empty system is `(0 . 1)`. A consistent, in-domain square-root or logarithm query that has no solution returns `Ok(None)`.
+
+Pass `(p/default-ntheory-limits)` as the first argument to searches and allocations, or construct a policy with `(p/ntheory-limits lanes steps bits)`. Each limit is positive and no greater than 33,554,432. Sieve endpoints and inputs remain exact integers; a range or lookup table that exceeds the workspace policy returns `Err` before allocation. Factorization, logarithm, and Pell search can return `Err` when their budgets are exhausted. `ntheory-next-prime` and `ntheory-prev-prime` use `None` for exhaustion or no candidate. This suite is general-purpose arithmetic, not constant-time.
+
+Run `./tests/run_exp_pkg_test.aln ntheory` for exact oracles and cross-target transcripts. See the [benchmark protocol and results](../../bench/ntheory/README.md) for the six-language comparison.
 
 ### `exp.robo_spatial`, `exp.robo_dyn`, and `exp.robo_ik`
 
