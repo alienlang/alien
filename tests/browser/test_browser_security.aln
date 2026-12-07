@@ -4,6 +4,7 @@
 
 (import result :as res)
 (import exp.raster :as r)
+(import exp.ttf :as ttf)
 (import exp.deflate :as z)
 (import exp.web.types :as wt)
 (import exp.web.html :as html)
@@ -1008,6 +1009,268 @@
                    "v4-reg-opus-h1-c2stroke-thick-bw-pixel-budget-enforced" p)))
     p))
 
+;; Helper populating 64 short-lived cookies for expired-quota purge regression testing.
+(def- fill-64-exp-cookies ((j nc/CookieJar) (o u/Origin) (su u/SafeUrl) (i i64)) -> nc/CookieJar
+  (if (>= i 64)
+    j
+    (match (nc/cookie-jar-set-header-at j o su (cat "c" (str i) "=1; Secure; Path=/; Max-Age=1") 1000)
+      ((res/Ok j1) (fill-64-exp-cookies j1 o su (+ i 1)))
+      ((res/Err _) j))))
+
+;; Helper detecting any DFillRect with negative width or height in a DisplayCmd list.
+(def- has-neg-fill-rect? ((cs (list pt/DisplayCmd))) -> bool
+  (if (null cs)
+    nil
+    (let ((neg (match (car cs)
+                 ((pt/DFillRect rc _) (or (< (lay/rectq4-w rc) 0) (< (lay/rectq4-h rc) 0)))
+                 (_ nil))))
+      (if neg t (has-neg-fill-rect? (cdr cs))))))
+
+;; Group 14: V3 deep-audit regressions (JBC dead-branch let parity, HTTP Cache no-cache/token-boundary/Vary,
+;; CookieJar RFC 6265 Path/Max-Age/expired-quota, SSE CR/NUL-id, GlyphAtlas bounds, PDF CRLF/viewport,
+;; Widgets overflow/caret height, Subresource unknown-kind fail-closed).
+(def test-group14-v3-deep-regressions ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (upol (u/url-default-policy))
+         (orig-a (u/make-origin (vs/SCHEME-HTTPS) "https" "app.alien.dev" 443 nil))
+         (su-app (match (u/sec-url-parse "https://app.alien.dev/app/home" upol) ((res/Ok x) x) ((res/Err e) (error e))))
+         (p p0)
+         ;; JBC: dead-branch `let` must preserve pre-existing realm vars & never create phantom bindings
+         (r-pre (js/make-jsrealm (map "y" (js/JStr "secret"))
+                  (map "out" (js/make-jsdomnode "out" "p" "" (map) nil))
+                  nil nil 0 0 0 (map)))
+         (p (check (match (jc/js-exec-fast "let a = 1; if (a == 0) { let y = 99; }" r-pre lims)
+                     ((res/Ok pr) (equal (js/js-val-to-str (get (js/jsrealm-vars (cdr pr)) "y")) "secret"))
+                     ((res/Err _) nil))
+                   "v3-reg-jbc-dead-branch-preserves-realm-var" p))
+         (r-emp (js/js-realm-new (map "out" (js/make-jsdomnode "out" "p" "" (map) nil))))
+         (p (check (match (jc/js-exec-fast "let a = 1; if (a == 0) { let z = 99; }" r-emp lims)
+                     ((res/Ok pr) (not (has (js/jsrealm-vars (cdr pr)) "z")))
+                     ((res/Err _) nil))
+                   "v3-reg-jbc-dead-branch-no-phantom-var" p))
+         ;; HTTP Cache: no-cache not served fresh, x-max-age boundary, Vary: Cookie/Authorization uncacheable
+         (c-nc (nc/http-cache-put (nc/http-cache-new 16 65536) orig-a "https://app.alien.dev/nc" "text/html"
+                 200 "text/html" "\"e1\"" "no-cache, max-age=3600" "BODY" 1000))
+         (p (check (and (null (nc/http-cache-lookup c-nc orig-a "https://app.alien.dev/nc" "text/html" 2000))
+                        (not (null (nc/http-cache-lookup-stale c-nc orig-a "https://app.alien.dev/nc" "text/html")))
+                        (= (nc/http-cache-parse-max-age "x-max-age=3600") 0)
+                        (= (nc/http-cache-parse-max-age "public, max-age=120") 120)
+                        (nc/http-cache-vary-uncacheable? "Cookie")
+                        (nc/http-cache-vary-uncacheable? "Accept, Authorization")
+                        (not (nc/http-cache-vary-uncacheable? "Accept, Accept-Encoding")))
+                   "v3-reg-http-cache-no-cache-token-boundary-vary" p))
+         ;; CookieJar: trailing-slash Path=/app/, invalid Max-Age=-abc ignored, Path= normalized, expired purged
+         (j0 (nc/cookie-jar-new))
+         (j-tr (match (nc/cookie-jar-set-header-at j0 orig-a su-app "k=1; Secure; Path=/app/" 1000)
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+         (j-ma1 (match (nc/cookie-jar-set-header-at j0 orig-a su-app "s=live; Secure; Path=/; Max-Age=60" 1000)
+                  ((res/Ok x) x) ((res/Err e) (error e))))
+         (j-ma2 (match (nc/cookie-jar-set-header-at j-ma1 orig-a su-app "s=live; Secure; Path=/; Max-Age=-abc" 2000)
+                  ((res/Ok x) x) ((res/Err e) (error e))))
+         (j-p1 (match (nc/cookie-jar-set-header-at j0 orig-a su-app "a=1; Secure; Path=/" 1000)
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+         (j-p2 (match (nc/cookie-jar-set-header-at j-p1 orig-a su-app "a=2; Secure; Path=" 1000)
+                 ((res/Ok x) x) ((res/Err e) (error e))))
+         (j-64 (fill-64-exp-cookies j0 orig-a su-app 0))
+         (p (check (and (equal (nc/cookie-jar-build-header-at j-tr orig-a su-app 2000) "k=1")
+                        (equal (nc/cookie-jar-build-header-at j-ma2 orig-a su-app 3000) "s=live")
+                        (= (nc/cookiejar-count j-p2) 1)
+                        (is-ok? (nc/cookie-jar-set-header-at j-64 orig-a su-app "fresh=1; Secure; Path=/; Max-Age=60" 5000)))
+                   "v3-reg-cookie-path-max-age-and-expired-quota" p))
+         ;; SSE: standalone CR line breaks and ignore id containing NUL byte
+         (sse-nul-in (cat "id: bad" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)) "id\ndata: ok\n\n"))
+         (p (check (and (match (nc/sse-parse-events "data: a\r\rdata: b\r\r" lims)
+                          ((res/Ok xs) (and (= (len xs) 2) (equal (nc/sseevent-data (car xs)) "a")
+                                            (equal (nc/sseevent-data (car (cdr xs))) "b")))
+                          ((res/Err _) nil))
+                        (match (nc/sse-parse-events sse-nul-in lims)
+                          ((res/Ok xs) (and (= (len xs) 1) (equal (nc/sseevent-id (car xs)) "")))
+                          ((res/Err _) nil)))
+                   "v3-reg-sse-cr-and-nul-id" p))
+         ;; PDF: CRLF does not emit phantom blank lines & non-positive viewport rejected
+         (pdoc-cr (pv/make-pdfviewdoc "CRLF" 1 1 (list "L1\r\nL2\r\nL3") nil nil))
+         (p (check (and (match (pv/pdf-render-frame pdoc-cr 640 480 t lims)
+                          ((res/Ok fr) (= (len (pt/validatedframe-cmds fr)) 9))
+                          ((res/Err _) nil))
+                        (is-err? (pv/pdf-render-frame pdoc-cr 0 480 t lims)))
+                   "v3-reg-pdf-crlf-and-viewport-bounds" p))
+         ;; Widgets: 61-bit scroll/caret overflow clamps cleanly & small input caret has non-negative height
+         (ws0 (wid/widget-state-new t))
+         (ws-sc (wid/widget-scroll-container (wid/widget-scroll-container ws0 1 100 500) 1 1152921504606846975 500))
+         (ws-f (wid/widget-focus (wid/widget-register-field ws0 1 (wid/FK-INPUT) "hi" nil (vec) 16) 1))
+         (ws-mv (wid/widget-key-move ws-f 1152921504606846975))
+         (cmds-sm (wid/widget-emit-overlay-cmds ws-f (map 1 (lay/make-rectq4 16 16 400 64))))
+         (p (check (and (= (wid/widget-get-scroll-y ws-sc 1) 500)
+                        (= (wid/widgetstate-caret-pos ws-mv) 2)
+                        (not (has-neg-fill-rect? cmds-sm)))
+                   "v3-reg-widgets-overflow-and-caret-height" p))
+         ;; Subresource: unknown SubKind fails closed
+         (sr-unk (subr/subresource-plan-urls (list (cons 99 "https://cdn.alien.dev/x"))
+                   su-app (lim/CAP-NET-ALLOWLIST) (list "https://cdn.alien.dev") upol lims))
+         (p (check (= (len (subr/subreport-allowed sr-unk)) 0)
+                   "v3-reg-subresource-unknown-kind-denied" p)))
+    p))
+
+;; Append big-endian u16 / u32 helpers for minimal synthetic SFNT TrueType fixture (zero host filesystem deps).
+(def- ttf-be16 ((sb !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-byte! sb (fxand (fxshr v 8) 255)) (fxand v 255)))
+
+(def- ttf-be32 ((sb !strbuf) (v i64)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxand (fxshr v 24) 255)))
+         ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxshr v 16) 255)))
+         ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxshr v 8) 255))))
+    (strbuf-push-byte! s3 (fxand v 255))))
+
+(def- ttf-be16s ((sb !strbuf) (xs (list i64))) -> !strbuf
+  (if (null xs) sb (ttf-be16s (ttf-be16 sb (fxand (car xs) 65535)) (cdr xs))))
+
+(def- ttf-pad4 ((s str)) -> str
+  (let ((rem (fxand (len s) 3)))
+    (cond
+      ((fx= rem 0) s)
+      ((fx= rem 1) (cat s "\x00\x00\x00"))
+      ((fx= rem 2) (cat s "\x00\x00"))
+      (t (cat s "\x00")))))
+
+(def- ttf-pack-recs ((tabs (list (pair str str))) (off i64) (sb !strbuf)) -> !strbuf
+  (if (null tabs)
+    sb
+    (let* ((tlen (len (cdr (car tabs))))
+           (plen (len (ttf-pad4 (cdr (car tabs)))))
+           ((sb !strbuf) (strbuf-push-str! sb (car (car tabs))))
+           ((sb !strbuf) (ttf-be32 sb 0))
+           ((sb !strbuf) (ttf-be32 sb off))
+           ((sb !strbuf) (ttf-be32 sb tlen)))
+      (ttf-pack-recs (cdr tabs) (fx+ off plen) sb))))
+
+(def- ttf-pack-bodies ((tabs (list (pair str str))) (sb !strbuf)) -> str
+  (if (null tabs) (strbuf-to-str sb) (ttf-pack-bodies (cdr tabs) (strbuf-push-str! sb (ttf-pad4 (cdr (car tabs)))))))
+
+;; Minimal valid 2-glyph SFNT TrueType font mapping ASCII 'A' (65) -> gid 1 for GlyphAtlas tests.
+(def- make-min-test-ttf () -> ttf/TtfFont
+  (let* ((head (ttf-pad4 (strbuf-to-str (ttf-be16s (strbuf-new 56)
+                 (list 1 0 1 0 0 0 24335 15605 0 1000 0 0 0 0 0 0 0 0 0 65336 800 800 0 8 2 0 0)))))
+         (hhea (strbuf-to-str (ttf-be16s (strbuf-new 36)
+                 (list 1 0 800 65336 100 700 0 0 0 0 0 0 0 0 0 0 0 2))))
+         (cmap (ttf-pad4 (strbuf-to-str (ttf-be16s (strbuf-new 48)
+                 (list 0 1 3 1 0 12 4 32 0 4 2 1 0 65 65535 0 65 65535 65472 1 0 0)))))
+         ((gb !strbuf) (ttf-be16s (strbuf-new 32) (list 1 0 0 500 700 2 0)))
+         ((gb !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! gb 1) 1) 1))
+         (g1 (ttf-pad4 (strbuf-to-str (ttf-be16s gb (list 0 500 -250 0 0 700)))))
+         (loca (strbuf-to-str (ttf-be16s (strbuf-new 8) (list 0 0 (fxshr (len g1) 1)))))
+         (maxp (strbuf-to-str (ttf-be16 (ttf-be32 (strbuf-new 8) 65536) 2)))
+         (hmtx (strbuf-to-str (ttf-be16s (strbuf-new 8) (list 500 0 600 20))))
+         (tabs (list (cons "cmap" cmap) (cons "glyf" g1) (cons "head" head)
+                     (cons "hhea" hhea) (cons "hmtx" hmtx) (cons "loca" loca) (cons "maxp" maxp)))
+         ((sb !strbuf) (ttf-be16s (ttf-be32 (strbuf-new 512) 65536) (list 7 64 2 48)))
+         (raw (ttf-pack-bodies tabs (ttf-pack-recs tabs (fx+ 12 (fxshl 7 4)) sb))))
+    (match (ttf/ttf-parse raw)
+      ((res/Ok f) f)
+      ((res/Err e) (error (cat "make-min-test-ttf failed: " e))))))
+
+;; R62 seal regressions: MED-1 JBC nested var/50k loop, GlyphAtlas bounds/warm clamp,
+;; PDF exact-width 72-col newline, SSE EOF discard + UTF-8 BOM strip, subresource overwrite accounting.
+(def- test-group14-r62-seals ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (p p0)
+         ;; MED-1: 50,000-iteration loop with nested `var t` MUST compile via JBC and succeed within 500k fuel!
+         (jbc-50k "let s = 0; let i = 0; while (i < 50000) { var t = i * 2; s = s + t; i = i + 1; } document.getElementById(\"out\").textContent = s;")
+         (r-out (js/js-realm-new (map "out" (js/make-jsdomnode "out" "p" "" (map) nil))))
+         (p (check (and (not (null (jc/js-compile jbc-50k)))
+                        (match (jc/js-exec-fast jbc-50k r-out lims)
+                          ((res/Ok pr) (equal (js/jsdomnode-text (get (js/jsrealm-dom (cdr pr)) "out")) "2499950000"))
+                          ((res/Err _) nil)))
+                   "v3-reg-r62-jbc-50k-inner-var-loop-compiled-ok" p))
+         ;; MED-1: nested `var y` in dead branch compiles via JBC, preserves pre-existing realm var, bails cleanly on unassigned read, and reserved names bail.
+         (r-pre (js/make-jsrealm (map "y" (js/JStr "secret"))
+                  (map "out" (js/make-jsdomnode "out" "p" "" (map) nil))
+                  nil nil 0 0 0 (map)))
+         (dead-var "let a = 1; if (a == 0) { var y = 1; }")
+         (unread-var "let a = 1; if (a == 0) { var y = 1; } document.getElementById(\"out\").textContent = y;")
+         (p (check (and (not (null (jc/js-compile dead-var)))
+                        (match (jc/js-exec-fast dead-var r-pre lims)
+                          ((res/Ok pr) (equal (js/js-val-to-str (get (js/jsrealm-vars (cdr pr)) "y")) "secret"))
+                          ((res/Err _) nil))
+                        (match (jc/js-exec-fast unread-var r-pre lims)
+                          ((res/Ok pr) (equal (js/jsdomnode-text (get (js/jsrealm-dom (cdr pr)) "out")) "secret"))
+                          ((res/Err _) nil))
+                        (null (jc/js-compile "let if = 1;")))
+                   "v3-reg-r62-jbc-nested-var-compiled-nonclobber-and-unassigned-bail" p))
+         ;; GlyphAtlas: fast blitter sc<=0 and sc>64 guards + make-text-spans clamp
+         (lut (ga/make-glyph3x5-lut))
+         (clip8 (r/clip-rect 0 0 8 8))
+         (gb0 (ga/draw-text-fast-buf! (r/buf-make 8 8) 8 8 clip8 lut "A" 0 0 0 -1))
+         (gb1 (ga/draw-text-fast-buf! (r/buf-make 8 8) 8 8 clip8 lut "A" 0 0 -3 -1))
+         (gb2 (ga/draw-text-fast-buf! (r/buf-make 8 8) 8 8 clip8 lut "A" 0 0 6000000 -1))
+         (sps-lo (ga/make-text-spans 0 -1))
+         (sps-hi (ga/make-text-spans 999 -1))
+         (gb3 (ga/draw-text-fast-spans-buf! (r/buf-make 8 8) 8 8 clip8 lut "A" 0 0 6000000 -1 "" "" ""))
+         (p (check (and (= (len gb0) 256) (= (len gb1) 256) (= (len gb2) 256) (= (len gb3) 256)
+                        (= (u8-vec-ref gb2 0) 0) (= (len (at sps-lo 0)) 0) (= (len (at sps-hi 0)) 256))
+                   "v3-reg-r62-glyph-fast-scale-bounds" p))
+         ;; GlyphAtlas: TrueType warm-ascii limit clamp, 16-bit px wrap guard (65552), measure-q4 & draw-text! px guards
+         (tf (make-min-test-ttf))
+         (at-oob (ga/glyph-atlas-warm-ascii (ga/glyph-atlas-new) tf 5 lims))
+         (at-oob2 (ga/glyph-atlas-warm-ascii (ga/glyph-atlas-new) tf 97 lims))
+         (at-ok (ga/glyph-atlas-warm-ascii (ga/glyph-atlas-new) tf 16 lims))
+         (gb-px (ga/glyph-atlas-draw-text! (r/buf-make 8 8) 8 8 clip8 at-ok tf 65552 "A" 0 16 -1))
+         (p (check (and (= (ga/glyphatlas-count at-oob) 0)
+                        (= (ga/glyphatlas-count at-oob2) 0)
+                        (> (ga/glyphatlas-count at-ok) 0)
+                        (not (null (ga/glyph-atlas-lookup at-ok 1 16)))
+                        (null (ga/glyph-atlas-lookup at-ok 1 65552))
+                        (null (ga/glyph-atlas-lookup at-ok 1 5))
+                        (> (ga/glyph-atlas-measure-q4 at-ok tf 16 "A") 0)
+                        (= (ga/glyph-atlas-measure-q4 at-ok tf 5 "A") 0)
+                        (= (ga/glyph-atlas-measure-q4 at-ok tf 65552 "A") 0)
+                        (= (u8-vec-ref gb-px 3) 0))
+                   "v3-reg-r62-glyph-atlas-px-bounds-and-warm-clamp" p))
+         ;; PDF: exact 72-col line followed by LF/CRLF must NOT emit a phantom blank line; double LF keeps real blank line
+         (s72 (rep-s "x" 72 ""))
+         (pd-lf (pv/make-pdfviewdoc "W72" 1 1 (list (cat s72 "\nY")) nil nil))
+         (pd-crlf (pv/make-pdfviewdoc "W72" 1 1 (list (cat s72 "\r\nY")) nil nil))
+         (pd-dbl (pv/make-pdfviewdoc "W72" 1 1 (list (cat s72 "\n\nY")) nil nil))
+         (p (check (and (match (pv/pdf-render-frame pd-lf 640 480 t lims)
+                          ((res/Ok fr) (= (len (pt/validatedframe-cmds fr)) 8)) ((res/Err _) nil))
+                        (match (pv/pdf-render-frame pd-crlf 640 480 t lims)
+                          ((res/Ok fr) (= (len (pt/validatedframe-cmds fr)) 8)) ((res/Err _) nil))
+                        (match (pv/pdf-render-frame pd-dbl 640 480 t lims)
+                          ((res/Ok fr) (= (len (pt/validatedframe-cmds fr)) 9)) ((res/Err _) nil)))
+                   "v3-reg-r62-pdf-exact-72col-no-phantom-blank" p))
+         ;; SSE: discard incomplete event at EOF & strip leading UTF-8 BOM (EF BB BF)
+         (bom-sse (cat (pack-bytes (list 239 187 191) (strbuf-new 4)) "data: bom\n\n"))
+         (p (check (and (match (nc/sse-parse-events "data: x\n\ndata: tail" lims)
+                          ((res/Ok xs) (and (= (len xs) 1) (equal (nc/sseevent-data (car xs)) "x")))
+                          ((res/Err _) nil))
+                        (match (nc/sse-parse-events bom-sse lims)
+                          ((res/Ok xs) (and (= (len xs) 1) (equal (nc/sseevent-data (car xs)) "bom")))
+                          ((res/Err _) nil)))
+                   "v3-reg-r62-sse-eof-discard-and-bom-strip" p))
+         ;; Subresource: overwrite accounting subtracts old bytes before budget check
+         (l40k (lim/make-browserlimits 4194304 16777216 50 5 64 50000 2048 8 32768 4194304
+                 3686400 8388608 4194304 40000 524288 4194304 64
+                 4096 8388608 100000 8 500000 1000000 20000000
+                 16384 8388608 10000 32 256 200000 4 4 67108864))
+         (s-sub (sess/session-new 640 400 236000767 (sv/make-auditpolicy (u/url-default-policy) l40k (lim/CAP-ALL-VALID) t nil)))
+         (svg90 "<svg width=\"90\" height=\"90\"><rect width=\"90\" height=\"90\" fill=\"#4ea8de\"/></svg>")
+         (svg95 "<svg width=\"95\" height=\"95\"><rect width=\"95\" height=\"95\" fill=\"#4ea8de\"/></svg>")
+         (svg30 "<svg width=\"30\" height=\"30\"><rect width=\"30\" height=\"30\" fill=\"#4ea8de\"/></svg>")
+         (svg10 "<svg width=\"10\" height=\"10\"><rect width=\"10\" height=\"10\" fill=\"#4ea8de\"/></svg>")
+         (p (check (match (subr/subresource-ingest-image s-sub 1 svg90)
+                     ((res/Err _) nil)
+                     ((res/Ok s1)
+                      (match (subr/subresource-ingest-image s1 1 svg95)
+                        ((res/Err _) nil)
+                        ((res/Ok s2)
+                         (match (subr/subresource-ingest-image s2 2 svg30)
+                           ((res/Err _) nil)
+                           ((res/Ok s3)
+                            (and (= (sess/browsersession-bitmap-bytes s2) 36100)
+                                 (= (sess/browsersession-bitmap-bytes s3) 39700)
+                                 (is-err? (subr/subresource-ingest-image s3 3 svg10)))))))))
+                   "v3-reg-r62-subresource-overwrite-budget-accounting" p)))
+    p))
+
 (def main () -> i64 !io
   (let* ((p0 0)
          (p1 (test-group1-url p0))
@@ -1020,7 +1283,9 @@
          (p8 (test-group10-audit-regressions p7))
          (p9 (test-group11-v2-features p8))
          (p10 (test-group12-v3-features p9))
-         (p11 (test-group13-v4-features p10)))
-    (if (< p11 0)
+         (p11 (test-group13-v4-features p10))
+         (p12 (test-group14-v3-deep-regressions p11))
+         (p13 (test-group14-r62-seals p12)))
+    (if (< p13 0)
       (error "FAIL: test_browser_security failed")
-      (progn (print (cat "[PASS] test_browser_security: " (str p11) "/" (str p11) " security assertions PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_security: " (str p13) "/" (str p13) " security assertions PASSED\n")) 0))))
