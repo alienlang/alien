@@ -13,7 +13,8 @@
     jobinsert-idempotency-key jobinsert-max-attempts jobinsert-run-at-unix-ms
     RepoWriteOp OpPutRow OpDelRow OpAllocSeq OpInsertOutboxJob OpBumpStreamWatermark OpRevokeSid
     OpBumpUserEpoch OpSetUserRole OpPruneRevokedSids OpJobClaimNext OpJobRenewLease OpJobComplete
-    OpJobFailOrRetry OpCronTick MVC-JOB-MAX-LEASE-MS
+    OpJobFailOrRetry OpJobMoveToDlq OpJobRetryAt OpJobRetryAfter OpCronTick MVC-JOB-MAX-LEASE-MS
+    next-blob-gen OpBlobPublish OpBlobRemove repo-compound-read-writer
     WriteBatchResult make-writebatchresult writebatchresult-p writebatchresult-tx-id writebatchresult-lsn
     writebatchresult-allocated-ids writebatchresult-claimed-job writebatchresult-dlq-moved writebatchresult-affected
     ReadSubOp SubGet SubBatchGet SubPkScanAsc SubIndexEq SubIndexRangeAsc SubIndexRangeDesc SubCount SubPreloadByFk
@@ -78,6 +79,12 @@
     (OpJobRenewLease (job-id i64) (expected-epoch i64) (lease-ms i64))
     (OpJobComplete (job-id i64) (expected-epoch i64))
     (OpJobFailOrRetry (job-id i64) (expected-epoch i64) (err-msg str) (base-backoff-ms i64))
+    (OpJobMoveToDlq (jid i64) (epoch i64) (emsg str))
+    (OpJobRetryAt (jid i64) (epoch i64) (emsg str) (next-run-ms i64))
+    (OpJobRetryAfter (jid i64) (epoch i64) (emsg str) (delay-ms i64))
+    (OpNextBlobGen (tenant i64))
+    (OpBlobPublish (path str) (tenant i64) (filename str) (mime str))
+    (OpBlobRemove (pk i64))
     (OpCronTick (schedule-name str) (fire-unix i64) (job JobInsert)))
 
   (struct WriteBatchResult
@@ -147,6 +154,7 @@
                       (sync-mode sym) (rev-uid i64) (rev-sid (? str)) (reply-to (pid RepoReply)))
     (WriterRead (ref i64) (op ReadSubOp) (reply-to (pid RepoReply)))
     (WriterCompoundRead (ref i64) (ops (list ReadSubOp)) (reply-to (pid RepoReply)))
+    (WriterAuthoritativeRead (ref i64) (ops (list ReadSubOp)) (reply-to (pid RepoReply)))
     (WriterCheckAuth (ref i64) (uid i64) (cookie-ep i64) (sid str) (now-unix i64) (reply-to (pid RepoReply)))
     (WriterVerifyFk (ref i64) (child-tid i64) (fk-col str) (reply-to (pid RepoReply)))
     (WriterGetNowMs (ref i64) (reply-to (pid RepoReply)))
@@ -679,6 +687,28 @@
                  (fx+ (batchacc-affected acc) (cdr pr)))))))
         (_ (res/Err (dbt/DbErrUnsupported "unknown sys op"))))))
 
+  ;; Apply one fenced outcome: nil next-run means immediate DLQ, even on the first attempt.
+  (def- finish-job ((acc BatchAcc) (jid i64) (epoch i64) (msg str) (now i64) (next-run (? i64)))
+      -> (res/Result BatchAcc dbt/DbErr)
+    (let ((tx (batchacc-tx acc)))
+      (match (check-job-fence tx jid epoch now)
+        ((res/Err e) (res/Err e))
+        ((res/Ok row)
+         (let ((vs (dbt/dbrow-vals row)))
+           (cond
+             ((or (null next-run) (fx>= (val-i64 (at vs 5)) (val-i64 (at vs 6))))
+              (match (move-job-to-dlq tx row now msg)
+                ((res/Err e) (res/Err e))
+                ((res/Ok tx1) (res/Ok (make-batchacc tx1 (batchacc-ids acc) (batchacc-claimed acc)
+                                      (fx+ (batchacc-dlq acc) 1) (fx+ (batchacc-affected acc) 1))))))
+             ((or (fx< next-run now) (fx< next-run 0)) (res/Err (dbt/DbErrConstraint "retry time precedes writer clock")))
+             (t
+              (let* ((q (val-str (at vs 1)))
+                     (out (put (put (put (put (put (put vs 8 (dbt/DbInt next-run)) 9 (dbt/DbInt 0))
+                                      10 (dbt/DbText "pending")) 11 (dbt/DbText msg))
+                               12 (dbt/DbText (job-q-key q next-run))) 13 (dbt/DbText ""))))
+                (acc-tx acc (st/db-txn-put tx (mig/MVC-TBL-JOBS) (dbt/make-dbrow jid out)) 1)))))))))
+
   ;; Execute job queue & atomic cron-tick write ops using the Writer's authoritative now-ms clock.
   (def- exec-job-op ((acc BatchAcc) (op RepoWriteOp) (now-ms i64)) -> (res/Result BatchAcc dbt/DbErr)
     (let ((tx (batchacc-tx acc)) (ids (batchacc-ids acc)) (cl (batchacc-claimed acc))
@@ -722,6 +752,11 @@
                                        12 (dbt/DbText (job-q-key q nrun)))
                                   13 (dbt/DbText ""))))
                    (acc-tx acc (st/db-txn-put tx (mig/MVC-TBL-JOBS) (dbt/make-dbrow jid vs1)) 1)))))))
+        ((OpJobMoveToDlq jid epoch msg) (finish-job acc jid epoch msg now-ms nil))
+        ((OpJobRetryAt jid epoch msg next-run) (finish-job acc jid epoch msg now-ms next-run))
+        ((OpJobRetryAfter jid epoch msg delay)
+         (if (fx< delay 0) (res/Err (dbt/DbErrConstraint "retry delay must be nonnegative"))
+           (finish-job acc jid epoch msg now-ms (deadline-ms now-ms delay))))
         ((OpCronTick sname fire-unix job)
          (let ((hits (st/db-index-eq (st/dbtxn-staging-snap tx) (mig/MVC-TBL-CRON-STATE)
                        "_mvc_cron_state_name" (dbt/DbText sname))))
@@ -743,6 +778,40 @@
 
   ;; True iff table id lies in reserved AlienMVC system table range 1..9.
   (def- reserved-sys-table-p ((tid i64)) -> bool (and (fx>= tid 1) (fx<= tid 9)))
+
+  ;; Only an absent row initializes a counter. Propagate snapshot errors without writing anything.
+  (def- blob-gen-current ((tx st/DbTxn) (tid i64) (pk i64)) -> (res/Result i64 dbt/DbErr)
+    (match (st/db-snap-get (st/dbtxn-staging-snap tx) tid pk)
+      ((res/Ok row) (match (at (dbt/dbrow-vals row) 1)
+                      ((dbt/DbInt n) (res/Ok n)) (_ (res/Err (dbt/DbErrConstraint "invalid blob counter")))))
+      ((res/Err (dbt/DbErrNotFound _)) (res/Ok 0))
+      ((res/Err e) (res/Err e))))
+
+  ;; Negative PKs hold tenant counters in the reserved blob table, separate from live references.
+  (def- txn-next-blob-gen ((acc BatchAcc) (tenant i64)) -> (res/Result BatchAcc dbt/DbErr)
+    (if (fx<= tenant 0) (res/Err (dbt/DbErrConstraint "invalid blob tenant"))
+      (let ((tx (batchacc-tx acc)) (tid (mig/MVC-TBL-BLOBS)) (pk (fx- 0 tenant)))
+        (match (blob-gen-current tx tid pk)
+          ((res/Err e) (res/Err e))
+          ((res/Ok cur)
+           (if (or (fx< cur 0) (fx>= cur (dbt/DB-I61-MAX))) (res/Err (dbt/DbErrRange "blob generation exhausted"))
+             (let* ((n (fx+ cur 1)) (row (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt n)
+                       (dbt/DbText "") (dbt/DbText "") (dbt/DbText "")))))
+               (acc-tx-id acc (st/db-txn-put tx tid row) n 1))))))))
+
+  ;; Record a fresh physical key, never replacing an existing reference.
+  (def- txn-publish-blob ((acc BatchAcc) (path str) (tenant i64) (filename str) (mime str)) -> (res/Result BatchAcc dbt/DbErr)
+    (let* ((tx (batchacc-tx acc)) (tid (mig/MVC-TBL-BLOBS)) (key (dbt/DbText path)))
+      (if (or (fx<= tenant 0) (equal path "")
+              (not (null (st/db-index-eq (st/dbtxn-staging-snap tx) tid "_mvc_blobs_path" key))))
+        (res/Err (dbt/DbErrConflict "invalid or already published blob"))
+        (match (txn-alloc-seq tx tid)
+          ((res/Err e) (res/Err e))
+          ((res/Ok step)
+           (let* ((pk (cdr step)) (row (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbInt tenant) key
+                                  (dbt/DbText filename) (dbt/DbText mime)))))
+             (if (fx<= pk 0) (res/Err (dbt/DbErrRange "blob reference sequence exhausted"))
+               (acc-tx-id acc (st/db-txn-put (car step) tid row) pk 1))))))))
 
   ;; Dispatch one RepoWriteOp inside tx (enforcing system-table write guard and auto-PK collision check).
   (def- exec-write-op ((acc BatchAcc) (metas (map i64 ResolvedMeta)) (op RepoWriteOp) (now-ms i64))
@@ -790,6 +859,11 @@
            (lambda ((pr (pair st/DbTxn i64))) -> BatchAcc
              (make-batchacc (car pr) (cons (cdr pr) ids) (batchacc-claimed acc) (batchacc-dlq acc)
                (fx+ (batchacc-affected acc) 1)))))
+        ((OpNextBlobGen tenant) (txn-next-blob-gen acc tenant))
+        ((OpBlobPublish path tenant name mime) (txn-publish-blob acc path tenant name mime))
+        ((OpBlobRemove pk)
+         (if (fx> pk 0) (acc-tx acc (st/db-txn-del tx (mig/MVC-TBL-BLOBS) pk) 1)
+           (res/Err (dbt/DbErrConstraint "invalid blob reference"))))
         ((OpBumpStreamWatermark _) (exec-sys-op acc op))
         ((OpRevokeSid _ _) (exec-sys-op acc op))
         ((OpBumpUserEpoch _ _) (exec-sys-op acc op))
@@ -1035,6 +1109,9 @@
         ((or (writerstate-fenced ws) (mig/diskdb-fenced-p ddb0))
          (send rto (RepErr ref (core/RepoErrFenced "writer fenced until recovery")))
          (writerstate-with-fenced ws t))
+        ((and (eq sync-mode 'durable-blob) (not (match (mig/diskdb-mode ddb0) ((mig/DurableTier2Sync) t) (_ nil))))
+         (send rto (RepErr ref (core/RepoErrValidation "blob storage requires DurableTier2Sync")))
+         ws)
         ((writer-try-idle-claim ws ref preconds ops now-ms rto) ws)
         (t
          (match (mig/disk-db-exec-txn-checked ddb0
@@ -1078,6 +1155,12 @@
        (writer-loop ws))
       ((WriterCompoundRead ref ops rto)
        (send-read-vals rto ref (exec-compound-loop (mig/diskdb-snap (writerstate-ddb ws)) ops nil))
+       (writer-loop ws))
+      ((WriterAuthoritativeRead ref ops rto)
+       (let ((db (writerstate-ddb ws)))
+         (if (or (writerstate-fenced ws) (mig/diskdb-fenced-p db))
+           (send rto (RepErr ref (core/RepoErrFenced "authoritative snapshot unavailable until recovery")))
+           (send-read-vals rto ref (exec-compound-loop (mig/diskdb-snap db) ops nil))))
        (writer-loop ws))
       ((WriterCheckAuth ref uid cep sid now rto)
        (match (snap-check-session-auth (mig/diskdb-snap (writerstate-ddb ws)) uid cep sid now)
@@ -1319,6 +1402,17 @@
 
   (def repo-compound-read ((repo MvcRepo) (ops (list ReadSubOp))) -> (res/Result (list ReadSubVal) core/RepoErr) (!io !actors)
     (repo-compound-read-at repo ops 0))
+
+  ;; Take one authoritative snapshot on the Writer, never using a lagging Reader replica.
+  (def repo-compound-read-writer ((repo MvcRepo) (ops (list ReadSubOp)))
+      -> (res/Result (list ReadSubVal) core/RepoErr) (!io !actors)
+    (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
+      (send (mvcrepo-writer repo) (WriterAuthoritativeRead ref ops rep))
+      (match (await-read-loop ref (fx+ (fx/ ref 1000000) 5000) nil 0)
+        ((res/Err e) (res/Err e))
+        ((res/Ok s)
+         (match (unpack-subvals s) ((res/Ok vs) (res/Ok vs)) ((res/Err e) (res/Err (core/RepoErrInternal e))))))))
+
   (def- repo-write-mode ((repo MvcRepo) (preconds (list RowPrecondition)) (ops (list RepoWriteOp))
                          (sync-mode sym) (ruid i64) (rsid (? str))) -> (res/Result WriteBatchResult core/RepoErr) (!io !actors)
     (let ((ref (net/acr-monotonic-ns)) ((rep (pid RepoReply)) (self)))
@@ -1327,6 +1421,14 @@
         ((RepWrite _ w) (res/Ok w)) ((RepErr _ e) (res/Err e)) (_ (res/Err (core/RepoErrInternal "bad write"))))))
   (def repo-write-batch ((repo MvcRepo) (preconds (list RowPrecondition)) (ops (list RepoWriteOp))) -> (res/Result WriteBatchResult core/RepoErr) (!io !actors)
     (repo-write-mode repo preconds ops 'async 0 nil))
+  ;; Durably burn a generation before a blob can be created. Never expose an ID from a buffered WAL.
+  (def next-blob-gen ((repo MvcRepo) (tenant i64)) -> (res/Result i64 core/RepoErr) (!io !actors)
+    (match (repo-write-mode repo nil (list (OpNextBlobGen tenant)) 'durable-blob 0 nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok w)
+       (let ((ids (writebatchresult-allocated-ids w)))
+         (if (null ids) (res/Err (core/RepoErrInternal "missing blob generation")) (res/Ok (car ids)))))))
+
   ;; Normal writes push non-blocking asynchronous deltas to Readers (0 ms writer stall); only RevokeBarrier blocks.
   (def repo-write-batch-sync ((repo MvcRepo) (preconds (list RowPrecondition)) (ops (list RepoWriteOp))) -> (res/Result WriteBatchResult core/RepoErr) (!io !actors)
     (repo-write-mode repo preconds ops 'async 0 nil))

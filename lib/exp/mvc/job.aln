@@ -19,7 +19,8 @@
     CronSchedule cronschedule-p cronschedule-name cronschedule-expr
     cron-schedule-make cron-tick-schedule!
     JobPool jobpool-p jobpool-sup jobpool-worker-count
-    job-pool-start job-pool-stop)
+    job-pool-start job-pool-start-ex job-pool-stop
+    job-dead-letter! job-retry-at! JobExecOutcome JobExecOk JobExecRetryIn JobExecDeadLetter)
 
   (import result :as res)
   (import acr_net :as net)
@@ -131,6 +132,21 @@
     (res/result-map
       (mdl/repo-write-batch repo nil (list (mdl/OpJobFailOrRetry job-id expected-epoch err-msg base-backoff-ms)))
       (lambda ((_ mdl/WriteBatchResult)) -> bool t)))
+
+  ;; Immediately dead-letter a job if its lease still belongs to the caller.
+  (def job-dead-letter! ((repo mdl/MvcRepo) (jid i64) (epoch i64) (msg str))
+      -> (res/Result bool core/RepoErr) (!io !actors)
+    (res/result-map (mdl/repo-write-batch repo nil (list (mdl/OpJobMoveToDlq jid epoch msg)))
+      (lambda ((_ mdl/WriteBatchResult)) -> bool t)))
+
+  ;; Schedule relative to the clock at the fenced write, so even zero delay has no clock-read race.
+  (def job-retry-at! ((repo mdl/MvcRepo) (jid i64) (epoch i64) (msg str) (delay-ms i64))
+      -> (res/Result bool core/RepoErr) (!io !actors)
+    (res/result-map (mdl/repo-write-batch repo nil (list (mdl/OpJobRetryAfter jid epoch msg delay-ms)))
+      (lambda ((_ mdl/WriteBatchResult)) -> bool t)))
+
+  ;; Explicit delivery result for dispatchers that distinguish temporary and permanent failure.
+  (data JobExecOutcome (JobExecOk) (JobExecRetryIn (delay-ms i64) (msg str)) (JobExecDeadLetter (msg str)))
 
   ;; Fetch one job by ID from _mvc_jobs (nil if absent or moved to DLQ).
   (def job-get ((repo mdl/MvcRepo) (job-id i64)) -> (res/Result (? MvcJob) core/RepoErr) (!io !actors)
@@ -416,7 +432,7 @@
 
   ;; Run one claimed job under xa-try isolation with an active lease-renewal heartbeat actor.
   (def- (exec-one-job !e) ((repo mdl/MvcRepo) (job MvcJob) (lease-ms i64) (base-backoff-ms i64)
-                           (dispatch (fn (MvcJob) (res/Result bool str) !e)))
+                           (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e)))
       -> bool (!io !actors !try !e)
     (let* ((jid (mvcjob-id job))
            (ep (mvcjob-lease-epoch job))
@@ -426,19 +442,23 @@
            (hb (spawn (lambda () -> bool
                   (monitor worker)
                   (and (__acr_rt_pid_alive worker) (heartbeat-loop repo jid ep lease-ms tick-ms worker))) nil))
-           (outcome (res/from-try (xa-try (lambda () -> (res/Result bool str) (funcall dispatch job)))))
+           (outcome (res/from-try (xa-try (lambda () -> (res/Result JobExecOutcome str) (funcall dispatch job)))))
            (_hb-done (stop-heartbeat hb)))
       (match outcome
         ((res/Err crash)
          (let ((_ (job-fail-or-retry! repo jid ep (cat "handler crashed: " crash) base-backoff-ms))) t))
         ((res/Ok inner)
          (match inner
-           ((res/Ok _) (let ((_ (job-complete! repo jid ep))) t))
-           ((res/Err msg) (let ((_ (job-fail-or-retry! repo jid ep msg base-backoff-ms))) t)))))))
+           ((res/Ok result)
+            (match result
+              ((JobExecOk) (job-complete! repo jid ep) t)
+              ((JobExecRetryIn delay msg) (job-retry-at! repo jid ep msg (if (fx< delay 0) 0 delay)) t)
+              ((JobExecDeadLetter msg) (job-dead-letter! repo jid ep msg) t)))
+           ((res/Err msg) (job-fail-or-retry! repo jid ep msg base-backoff-ms) t))))))
 
   ;; Tail-recursive worker loop claiming due jobs and sleeping poll-ms when idle.
   (def- (worker-loop !e) ((repo mdl/MvcRepo) (queue str) (lease-ms i64) (poll-ms i64) (base-backoff-ms i64)
-                          (dispatch (fn (MvcJob) (res/Result bool str) !e)))
+                          (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e)))
       -> bool (!io !actors !try !e)
     (match (job-claim-next! repo queue lease-ms)
       ((res/Ok job)
@@ -457,7 +477,7 @@
   (struct PoolSettings (repo mdl/MvcRepo) (queue str) (lease-ms i64) (poll-ms i64) (backoff-ms i64) (max-restarts i64))
 
   ;; Link before releasing the start gate so abnormal supervisor exit also stops every worker.
-  (def- (start-worker !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result bool str) !e)))
+  (def- (start-worker !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e)))
       -> sup/SupPid (!io !actors !try !e)
     (let (((p sup/SupPid) (spawn (lambda () -> bool
              (recv-match ('start (worker-loop (poolsettings-repo s) (poolsettings-queue s)
@@ -467,7 +487,7 @@
       p))
 
   ;; Start uniform children and retain data-only ids for one-for-one restarts.
-  (def- (start-workers !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result bool str) !e))
+  (def- (start-workers !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e))
       (left i64) (ps (map sup/SupPid sym))) -> (map sup/SupPid sym) (!io !actors !try !e)
     (if (fx= left 0) ps
       (start-workers s dispatch (fx- left 1) (put ps (start-worker s dispatch) (sym (cat "mvc-job-worker-" (str left)))))))
@@ -500,7 +520,7 @@
     (let ((pids (map-keys ps))) (kill-workers pids) (join-workers pids)))
 
   ;; Use the standard control messages while restarting only the failed worker.
-  (def- (pool-loop !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result bool str) !e)) (parent (pid sup/SupNotice))
+  (def- (pool-loop !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e)) (parent (pid sup/SupNotice))
       (ps (map sup/SupPid sym)) (ts (list i64))) -> bool (!io !actors !try !e)
     (recv-match
       ('stop (stop-workers ps) (send parent (cons 'sup-stopped (cons (self) nil))) t)
@@ -520,7 +540,7 @@
                         (pool-loop s dispatch parent (put (del ps p) next id) (append past (list now))))))))))))
 
   ;; Own the links independently of the creator so the app handle can transfer to another actor.
-  (def- (pool-entry !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result bool str) !e))
+  (def- (pool-entry !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e))
       (parent (pid sup/SupNotice)) (n i64)) -> bool (!io !actors !try !e)
     (sup/trap-exit t)
     (let ((ps (start-workers s dispatch n (map))))
@@ -537,9 +557,9 @@
 
   ;; Start a supervised one-for-one pool without putting effectful callables in child-spec values.
   ;; Invalid queue or lease settings raise before any actor is spawned.
-  (def (job-pool-start !e) ((repo mdl/MvcRepo) (queue str) (num-workers i64) (lease-ms i64) (poll-ms i64)
-                            (base-backoff-ms i64) (max-restarts i64)
-                            (dispatch (fn (MvcJob) (res/Result bool str) !e)))
+  (def- (start-pool !e) ((repo mdl/MvcRepo) (queue str) (num-workers i64) (lease-ms i64) (poll-ms i64)
+                        (base-backoff-ms i64) (max-restarts i64)
+                        (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e)))
       -> JobPool (!io !actors !try !e)
     (let ((bad (pool-settings-error queue lease-ms)))
       (if (not (null bad))
@@ -554,6 +574,21 @@
             ((:after 5000)
              (sup/exit-actor spid 'kill)
              (error "mvc: job supervisor startup timed out")))))))
+
+  ;; Preserve legacy Result dispatch and its deterministic retry policy (including Ok(nil)).
+  (def (job-pool-start !e) ((repo mdl/MvcRepo) (queue str) (workers i64) (lease-ms i64) (poll-ms i64)
+                            (backoff-ms i64) (max-restarts i64) (dispatch (fn (MvcJob) (res/Result bool str) !e)))
+      -> JobPool (!io !actors !try !e)
+    (start-pool repo queue workers lease-ms poll-ms backoff-ms max-restarts
+      (lambda ((j MvcJob)) -> (res/Result JobExecOutcome str)
+        (match (funcall dispatch j) ((res/Ok _) (res/Ok (JobExecOk))) ((res/Err e) (res/Err e))))))
+
+  ;; Start the same supervisor with explicit completion outcomes. Crashes use the legacy backoff.
+  (def (job-pool-start-ex !e) ((repo mdl/MvcRepo) (queue str) (workers i64) (lease-ms i64) (poll-ms i64)
+                               (backoff-ms i64) (max-restarts i64) (dispatch (fn (MvcJob) JobExecOutcome !e)))
+      -> JobPool (!io !actors !try !e)
+    (start-pool repo queue workers lease-ms poll-ms backoff-ms max-restarts
+      (lambda ((j MvcJob)) -> (res/Result JobExecOutcome str) (res/Ok (funcall dispatch j)))))
 
   ;; Stop the supervised worker pool cleanly, waiting until every worker exits (zero leaked actors).
   (def job-pool-stop ((pool JobPool)) -> bool !actors

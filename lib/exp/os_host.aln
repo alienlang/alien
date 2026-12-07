@@ -88,9 +88,9 @@
   (def os-host-load ((root str)) -> (vec any) (!fs-ro !try)
     (let ((rc (fsafe/realpath-m root)))
       (if (or (not (car rc)) (not (sh/dir-p (cdr rc)))) (vec nil "" (map) (list (cat "ERR_PATH: root is not a directory: " root)))
-        (let* ((croot (cdr rc)) (w (fsafe/walk-files-safe croot croot)))
-          (if (not (car w)) (vec nil croot (map) (list (cat "ERR_PATH: " (cdr w))))
-            (let ((ld (load-loop (cdr w) croot (map) nil 0 nil)))
+        (let* ((croot (cdr rc)) (w (fsafe/walk-files-safe croot croot)) (payload (cdr w)))
+          (if (stringp payload) (vec nil croot (map) (list (cat "ERR_PATH: " payload)))
+            (let ((ld (load-loop payload croot (map) nil 0 nil)))
               (vec (at ld 0) croot (at ld 1) (at ld 2))))))))
 
   ;; ---------------------------------------------------------------------------

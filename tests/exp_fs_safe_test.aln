@@ -234,8 +234,10 @@
     (let ((res (fs/walk-files-safe diam-dir diam-dir)))
       (assert-true "diamond walk ok" (car res))
       (let ((files (cdr res)))
-        (assert-equal "diamond count 1" 1 (len files))
-        (assert-equal "diamond leaf target" (cat diam-dir "/d12/leaf.txt") (car files))))
+        (if (stringp files) (error files)
+          (progn
+            (assert-equal "diamond count 1" 1 (len files))
+            (assert-equal "diamond leaf target" (cat diam-dir "/d12/leaf.txt") (car files))))))
     ;; [M7] Walking d0 alone stays inside d0: its left/right links point at sibling dirs outside d0.
     (let ((res0 (fs/walk-files-safe d0 diam-dir)))
       (assert-true "diamond d0 walk ok" (car res0))
@@ -265,10 +267,12 @@
   (assert-equal "EXP-8 realpath-m good_dir_slash/f2.txt succeeds"
                 (cons t (cat ws "/subdir/f2.txt"))
                 (fs/realpath-m (cat ws "/good_dir_slash/f2.txt")))
-  (let ((wres (fs/walk-files-safe ws ws)))
+  (let* ((wres (fs/walk-files-safe ws ws)) (files (cdr wres)))
     (assert-true "EXP-8 walk-files-safe ok" (car wres))
-    (assert-false "EXP-8 walk skips bad_file_slash" (member (cat ws "/bad_file_slash") (cdr wres)))
-    (assert-false "EXP-8 walk skips bad_file_chain" (member (cat ws "/bad_file_chain") (cdr wres))))
+    (if (stringp files) (error files)
+      (progn
+        (assert-false "EXP-8 walk skips bad_file_slash" (member (cat ws "/bad_file_slash") files))
+        (assert-false "EXP-8 walk skips bad_file_chain" (member (cat ws "/bad_file_chain") files)))))
   (let ((r1 (fs/realpath-m (cat ws "/nonexistent_dir/../link_f1"))))
     (assert-true "missing/.. then symlink ok" (car r1))
     (assert-equal "missing/.. then symlink target" (cat ws "/f1.txt") (cdr r1)))
@@ -381,19 +385,23 @@
     (sh-ok (list "/bin/ln" "-s" "../.env" (cat sub "/leak_env_rel")))
     (sh-ok (list "/bin/ln" "-s" ".git/config" (cat sub "/gitcfg")))
     (sh-ok (list "/bin/ln" "-s" "vis/.hidden" (cat sub "/leak_hidden_in_vis")))
-    (let ((r-sub (fs/walk-files-safe sub w)))
+    (let* ((r-sub (fs/walk-files-safe sub w)) (files (cdr r-sub)))
       (assert-true "M7 sub walk ok" (car r-sub))
-      (assert-all-under "M7 sub walk containment" (cdr r-sub) sub)
-      (assert-equal "M7 sub walk stays in dir, no hidden entries"
-                    (list (cat sub "/flink") (cat sub "/in.txt") (cat sub "/vis/v.txt"))
-                    (s/sort-strings (cdr r-sub))))
-    (let ((r-ws (fs/walk-files-safe w w)))
+      (if (stringp files) (error files)
+        (progn
+          (assert-all-under "M7 sub walk containment" files sub)
+          (assert-equal "M7 sub walk stays in dir, no hidden entries"
+                        (list (cat sub "/flink") (cat sub "/in.txt") (cat sub "/vis/v.txt"))
+                        (s/sort-strings files)))))
+    (let* ((r-ws (fs/walk-files-safe w w)) (files (cdr r-ws)))
       (assert-true "M7 ws walk ok" (car r-ws))
-      (assert-all-under "M7 ws walk containment" (cdr r-ws) w)
-      (assert-equal "M7 ws walk skips hidden entries"
-                    (list (cat w "/other/outside_of_dir.txt") (cat sub "/flink") (cat sub "/in.txt")
-                          (cat sub "/out_file") (cat sub "/vis/v.txt"))
-                    (s/sort-strings (cdr r-ws))))
+      (if (stringp files) (error files)
+        (progn
+          (assert-all-under "M7 ws walk containment" files w)
+          (assert-equal "M7 ws walk skips hidden entries"
+                        (list (cat w "/other/outside_of_dir.txt") (cat sub "/flink") (cat sub "/in.txt")
+                              (cat sub "/out_file") (cat sub "/vis/v.txt"))
+                        (s/sort-strings files)))))
     (let ((r-rel (fs/walk-files-safe "sub/vis" w)))
       (assert-equal "M7 relative dir resolves against workspace" (cons t (list (cat sub "/vis/v.txt"))) r-rel))))
 
