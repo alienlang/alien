@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 213 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 215 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2887,6 +2887,57 @@ def xal_t18b_param_env(ps, env):
     else:
         return xal_t18b_param_env(tail(ps), env)
 
+# Expected tail type of a declared return: an inline refined scalar return `(T pred)` over a builtin scalar
+# contributes its base `T`, since the predicate is a contract and never part of the type a trait method's
+# declared result must match (a scalar name takes no type arguments, so no applied type is unwrapped here).
+# local
+def xal_t18b_want_ret(rt):
+    if (pairp(rt) and
+        al_truthy(xal_proper_list_p(rt)) and
+        al_num_eq(xal_proper_list_len(rt), 2) and
+        symbolp(head(rt)) and
+        (not (head(rt) is None)) and
+        pairp(head(tail(rt))) and
+        al_truthy(xal_t18b_scalar_ty_p(string_downcase(str(head(rt)))))):
+        return head(rt)
+    else:
+        return rt
+
+# Builtin scalar type names, the only ones an inline refined return may wrap.
+# local
+def xal_t18b_scalar_ty_p(s: str) -> bool:
+    return (
+        al_equal(s, "i64") or
+        (
+            al_equal(s, "int") or
+            (
+                al_equal(s, "integer") or
+                (
+                    al_equal(s, "fixnum") or
+                    (
+                        al_equal(s, "num") or
+                        (
+                            al_equal(s, "number") or
+                            (
+                                al_equal(s, "f64") or
+                                (
+                                    al_equal(s, "float") or
+                                    (
+                                        al_equal(s, "bool") or
+                                        (
+                                            al_equal(s, "boolean") or
+                                            (al_equal(s, "str") or (al_equal(s, "string") or (al_equal(s, "sym") or al_equal(s, "symbol"))))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
 # Rewrite one `def` form under its parameter types.
 # local
 def xal_t18b_tw_def(d, st):
@@ -2909,7 +2960,7 @@ def xal_t18b_tw_def(d, st):
             else None
         )
         body = (tail(rest1) if al_truthy(has_cap) else rest1)
-        r = xal_t18b_tw_tails(body, xal_t18b_param_env(nth(2, d), {}), rt, st, None, None)
+        r = xal_t18b_tw_tails(body, xal_t18b_param_env(nth(2, d), {}), xal_t18b_want_ret(rt), st, None, None)
         if (al_at(r, 0) is None):
             return r
         else:

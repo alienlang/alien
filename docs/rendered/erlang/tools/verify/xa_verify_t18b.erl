@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 205 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 207 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xan_t18b_eff_arg_p/1, xan_t18b_eff_norm/3, xan_t18b_eff_fmt/1, xan_t18b_eff_subset_p/2, xan_t18b_eff_union/2, xan_t18b_eff_compat_p/3, xan_t18b_present_p/1, xan_t18b_dyn_trait_of/1, xan_t18b_find_inst/3, xan_t18b_impl_name/3, xan_t18b_gen_inst_name/2, xan_t18b_desugar/1]).
 
@@ -3558,6 +3558,41 @@ xan_t18b_param_env(Ps, Env) ->
         end
     end.
 
+%% Expected tail type of a declared return: an inline refined scalar return `(T pred)` over a builtin scalar
+%% contributes its base `T`, since the predicate is a contract and never part of the type a trait method's
+%% declared result must match (a scalar name takes no type arguments, so no applied type is unwrapped here).
+% local
+xan_t18b_want_ret(Rt) ->
+    case ((is_list(Rt) andalso Rt =/= []) andalso
+        al_truthy(xan_proper_list_p(Rt)) andalso
+        (xan_proper_list_len(Rt) =:= 2) andalso
+        is_atom(al_car(Rt)) andalso
+        (not al_null(al_car(Rt))) andalso
+        al_pairp(al_car(al_cdr(Rt))) andalso
+        al_truthy(xan_t18b_scalar_ty_p(string:lowercase(al_str(al_car(Rt)))))) of
+        true -> al_car(Rt);
+        false -> Rt
+    end.
+
+%% Builtin scalar type names, the only ones an inline refined return may wrap.
+% local
+% -spec xan_t18b_scalar_ty_p(string()) -> boolean().
+xan_t18b_scalar_ty_p(S) ->
+    ((S =:= "i64") orelse
+        (S =:= "int") orelse
+        (S =:= "integer") orelse
+        (S =:= "fixnum") orelse
+        (S =:= "num") orelse
+        (S =:= "number") orelse
+        (S =:= "f64") orelse
+        (S =:= "float") orelse
+        (S =:= "bool") orelse
+        (S =:= "boolean") orelse
+        (S =:= "str") orelse
+        (S =:= "string") orelse
+        (S =:= "sym") orelse
+        (S =:= "symbol")).
+
 %% Rewrite one `def` form under its parameter types.
 % local
 xan_t18b_tw_def(D, St) ->
@@ -3597,7 +3632,7 @@ xan_t18b_tw_def(D, St) ->
                 true -> al_cdr(Rest1);
                 false -> Rest1
             end,
-            R = xan_t18b_tw_tails(Body, xan_t18b_param_env(al_nth(2, D), #{}), Rt, St, nil, nil),
+            R = xan_t18b_tw_tails(Body, xan_t18b_param_env(al_nth(2, D), #{}), xan_t18b_want_ret(Rt), St, nil, nil),
             case al_null(al_at(R, 0)) of
                 true -> R;
                 false ->
