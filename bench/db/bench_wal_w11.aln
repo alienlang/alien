@@ -1,15 +1,10 @@
-;;; bench/db/bench_wal_w11.aln -- Honest 3-tier W4b_2k_wal benchmark: AlienDB WalWriter vs LevelDB 1.23
-;;; Run with: LEVELDB_PREFIX=<prefix> build/alien --strict-types -O2 --lib-dir lib --file bench/db/bench_wal_w11.aln --run main
-;;; Measures median of 5 runs for ALL THREE durability tiers:
-;;;   1. WalSyncUnbuffered (1 pwrite/commit, SIGKILL-safe, apples-to-apples vs LevelDB 1.23 sync=false)
-;;;   2. WalSyncBuffered   (opt-in 32 KiB userspace buffer, flushed to OS page cache before timer stop)
-;;;   3. WalSyncAlways     (pwrite + fdatasync/commit, power-loss durable, apples-to-apples vs LevelDB 1.23 sync=true)
-;;; and writes bench/db/results_wal_w11.json.
-
+;;; W4b, 2,000 updates over 2,000 prefilled accounts. Median of five interleaved rounds.
+;;; LEVELDB_PREFIX=<LevelDB 1.23 prefix> build/alien -O2 --strict-types --lib-dir lib --file bench/db/bench_wal_w11.aln --run main
 (import result :as res)
 (import exp.db.types :as dbt)
 (import exp.db.store :as st)
 (import exp.db.wal :as wal)
+(import exp.db.wal_fast :as fast)
 (import exp.db.storage :as stor)
 
 ;; Create a unique temporary directory under /tmp via mktemp -d.
@@ -24,22 +19,10 @@
 (def- rm-tmp-dir ((dir str)) -> i64 (!exec)
   (let ((_ (sys-exec (list "rm" "-rf" "--" dir) ""))) 0))
 
-;; Format nanosecond duration as milliseconds with 3 decimal places.
-(def- fmt-ms3 ((ns i64)) -> str
-  (let* ((us (fx/ ns 1000))
-         (whole (fx/ us 1000))
-         (frac (fxmod us 1000))
-         (pad (cond ((fx< frac 10) "00") ((fx< frac 100) "0") (t ""))))
-    (cat (str whole) "." pad (str frac))))
-
-;; Format ratio a/b (scaled by 100) with 2 decimal places.
-(def- fmt-ratio2 ((num i64) (den i64)) -> str
-  (if (fx<= den 0)
-    "0.00"
-    (let* ((c (fx/ (fx* num 100) den))
-           (w (fx/ c 100))
-           (f (fxmod c 100)))
-      (cat (str w) "." (if (fx< f 10) "0" "") (str f)))))
+;; Convert nanoseconds to milliseconds without rounding away any measured digits.
+(def- fmt-ms ((ns i64)) -> str
+  (let ((frac (str (fxmod ns 1000000))))
+    (cat (str (fx/ ns 1000000)) "." (sub "000000" 0 (fx- 6 (len frac))) frac)))
 
 ;; Insert integer x into ascending sorted list xs.
 (def- ins-sorted ((x i64) (xs (list i64))) -> (list i64)
@@ -129,12 +112,6 @@
               ((res/Ok snap)
                (if (fx= (st/db-snap-count snap 1) n) dt (error "waldb recovered count mismatch")))))))))))
 
-;; Repeat bench-waldb-once rem times and collect nanosecond samples.
-(def- bench-waldb-runs ((mode wal/WalSyncMode) (n i64) (rem i64) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !exec !try)
-  (if (fx<= rem 0)
-    acc
-    (bench-waldb-runs mode n (fx- rem 1) (cons (bench-waldb-once mode n) acc))))
-
 ;; Prefill n rows into storage.aln DiskDb in one txn for unbuffered baseline comparison.
 (def- prefill-stor-rows ((tx st/DbTxn) (i i64) (n i64)) -> (res/Result st/DbTxn dbt/DbErr)
   (if (fx>= i n)
@@ -176,9 +153,42 @@
                  (_rm (rm-tmp-dir root)))
             dt)))))))
 
-;; Repeat unbuffered storage.aln baseline rem times.
-(def- bench-stor-runs ((n i64) (rem i64) (acc (list i64))) -> (list i64) (!io !fs !fs-ro !exec !try)
-  (if (fx<= rem 0) acc (bench-stor-runs n (fx- rem 1) (cons (bench-stor-unbuf-once n) acc))))
+;; Populate the identical three-value payload in each fast KV record.
+(def- fast-rows ((log fast/WalFastLog) (buf !u8-vec) (i i64) (n i64) (update bool)) -> !u8-vec (!fs !fs-ro)
+  (if (fx= i n) buf
+    (fast-rows log (fast/wal-fast-put log buf i (gen-code i)
+                    (if update (fxmod (fx* i 17) 100000) (gen-bal i)) (fxand i 3))
+      (fx+ i 1) n update)))
+
+;; Verify that every updated key and all payload fields survive reopen.
+(def- check-fast ((log fast/WalFastLog) (buf &u8-vec) (i i64) (n i64)) -> bool !fs-ro
+  (if (fx= i n) t
+    (bind ((found bool) (a i64) (b i64) (c i64)) (fast/wal-fast-get log buf i)
+      (and found (fx= a (gen-code i)) (fx= b (fxmod (fx* i 17) 100000)) (fx= c (fxand i 3))
+           (check-fast log buf (fx+ i 1) n)))))
+
+;; Time only committed updates and the final kernel flush, not setup or validation.
+(def- fast-in-dir ((dir str) (mode fast/WalFastMode) (n i64)) -> i64 (!io !fs !fs-ro !try)
+  (let ((pre (fast/wal-fast-create dir n (fast/FastBuffered))))
+    (if (not pre) (error "fast create failed")
+      (let* ((filled (fast-rows pre (fast/wal-fast-state pre) 0 n nil))
+             (rc (fast/wal-fast-close pre filled))
+             (log (if (fx= rc 0) (fast/wal-fast-open dir n mode) nil)))
+        (if (not log) (error "fast open failed")
+          (let* (((buf !u8-vec) (fast/wal-fast-state log)) (start (sys-time-ns))
+                 ((out !u8-vec) (fast/wal-fast-flush log (fast-rows log buf 0 n t) nil))
+                 (dt (fx- (sys-time-ns) start)) (closed (fast/wal-fast-close log out))
+                 (recovered (if (fx= closed 0) (fast/wal-fast-open dir n mode) nil)))
+            (if (not recovered) (error "fast reopen failed")
+              (let* ((state (fast/wal-fast-state recovered)) (ok (check-fast recovered state 0 n))
+                     (done (fast/wal-fast-close recovered state)))
+                (if (and ok (fx= done 0)) dt (error "fast record mismatch"))))))))))
+
+;; Clean up the temporary database even on a benchmark assertion failure.
+(def- bench-fast ((mode fast/WalFastMode) (n i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (mk-tmp-dir "fast")) (r (res/from-try (xa-try (lambda () -> i64 (fast-in-dir dir mode n)))))
+         (_ (rm-tmp-dir dir)))
+    (match r ((res/Ok ns) ns) ((res/Err e) (error e)))))
 
 ;; C++ source for apples-to-apples LevelDB 1.23 W4b (2,000 updates, sync=false and sync=true, median of 5).
 (def- leveldb-driver-cpp () -> str
@@ -221,108 +231,82 @@
     "  }\n"
     "  int64_t dt = now_ns() - t0;\n"
     "  delete db;\n"
+    "  if (!leveldb::DB::Open(opts, dir, &db).ok()) std::exit(4);\n"
+    "  for (int64_t i = 0; i < n; i++) {\n"
+    "    uint8_t pk[9]; pk[0] = 'P'; enc_be64(pk + 1, static_cast<uint64_t>(i));\n"
+    "    Payload want{((i * 31337) + 7) % 50000, (i * 17) % 100000, i & 3};\n"
+    "    std::string got;\n"
+    "    if (!db->Get(leveldb::ReadOptions{}, leveldb::Slice(reinterpret_cast<const char*>(pk), 9), &got).ok() ||\n"
+    "        got != std::string(reinterpret_cast<const char*>(&want), sizeof(want))) std::exit(5);\n"
+    "  }\n"
+    "  delete db;\n"
     "  std::filesystem::remove_all(dir);\n"
     "  return dt;\n"
     "}\n"
     "int main(int argc, char **argv) {\n"
     "  std::string root = argv[1];\n"
-    "  const int n = 2000, runs = 5;\n"
-    "  run_once(root, false, n);\n"
-    "  std::vector<int64_t> ns, sy;\n"
-    "  for (int r = 0; r < runs; r++) ns.push_back(run_once(root, false, n));\n"
-    "  for (int r = 0; r < runs; r++) sy.push_back(run_once(root, true, n));\n"
-    "  std::sort(ns.begin(), ns.end()); std::sort(sy.begin(), sy.end());\n"
-    "  std::printf(\"%lld %lld\\n\", (long long)ns[runs / 2], (long long)sy[runs / 2]);\n"
+    "  static_assert(leveldb::kMajorVersion == 1 && leveldb::kMinorVersion == 23);\n"
+    "  const bool sync = argv[2][0] == '1';\n"
+    "  std::printf(\"%lld\\n\", (long long)run_once(root, sync, 2000));\n"
     "  return 0;\n"
     "}\n"))
 
-;; Parse two space-separated non-negative decimal integers from line s into (a . b).
-(def- parse-two-i64 ((s str) (i i64) (n i64) (a i64) (in-second bool) (b i64)) -> (pair i64 i64)
-  (if (fx>= i n)
-    (cons a b)
-    (let ((c (byte s i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57))
-         (if in-second
-           (parse-two-i64 s (fx+ i 1) n a t (fx+ (fx* b 10) (fx- c 48)))
-           (parse-two-i64 s (fx+ i 1) n (fx+ (fx* a 10) (fx- c 48)) nil b)))
-        ((fx= c 32) (parse-two-i64 s (fx+ i 1) n a t b))
-        (t (parse-two-i64 s (fx+ i 1) n a in-second b))))))
+;; Run one LevelDB timing adjacent to the corresponding Alien mode.
+(def- leveldb-once ((bin str) (root str) (sync str)) -> i64 !exec
+  (let* ((r (sys-exec (list bin root sync) "")) (out (at r 1))
+         (n (if (fx> (len out) 0) (int (sub out 0 (fx- (len out) 1))) 0)))
+    (if (and (fx= (at r 0) 0) (fixnump n) (fx> n 0)) n
+      (error (cat "LevelDB run failed: " (at r 2))))))
 
-;; Compile and run the C++ LevelDB 1.23 driver, returning (nosync-ns . sync-ns) or (0 . 0) if absent.
-(def- bench-leveldb () -> (pair i64 i64) (!fs !exec)
-  (let* ((pfx-r (sys-exec (list "sh" "-c" "printf '%s' \"${LEVELDB_PREFIX:-}\"") ""))
-         (pfx (at pfx-r 1)))
-    (if (fx= (len pfx) 0)
-      (cons 0 0)
-      (let* ((tdir (mk-tmp-dir "ldb"))
-             (cpp (cat tdir "/ldb_bench.cpp"))
-             (bin (cat tdir "/ldb_bench"))
-             (ddir (cat tdir "/data"))
-             (_m (sys-exec (list "mkdir" "-p" ddir) ""))
-             (_w (write-file cpp (leveldb-driver-cpp)))
-             (cc (sys-exec (list "g++" "-O3" "-std=c++17" (cat "-I" pfx "/include")
-                                 cpp (cat pfx "/lib/libleveldb.a") "-lpthread" "-o" bin) "")))
-        (if (not (fx= (at cc 0) 0))
-          (let ((_rm (rm-tmp-dir tdir))) (error (cat "g++ LevelDB driver failed: " (at cc 2))))
-          (let* ((run (sys-exec (list bin ddir) ""))
-                 (_rm (rm-tmp-dir tdir)))
-            (if (not (fx= (at run 0) 0))
-              (error (cat "LevelDB driver failed: " (at run 2)))
-              (let ((out (at run 1)))
-                (parse-two-i64 out 0 (len out) 0 nil 0)))))))))
+;; Collect all measured modes once per round, rather than timing each in a separate block.
+(def- round ((bin str) (root str) (n i64)) -> (vec i64) (!io !fs !fs-ro !exec !try)
+  (let* ((a (bench-fast (fast/FastUnbuffered) n)) (b (leveldb-once bin root "0"))
+         (c (bench-fast (fast/FastBuffered) n)) (d (bench-fast (fast/FastSync) n))
+         (e (leveldb-once bin root "1")) (f (bench-waldb-once (wal/WalSyncUnbuffered) n))
+         (g (bench-waldb-once (wal/WalSyncBuffered) n)) (h (bench-waldb-once (wal/WalSyncAlways) n))
+         (j (bench-stor-unbuf-once n)))
+    (vec a b c d e f g h j)))
 
-;; Entrypoint: run all 3 AlienDB WalSyncMode tiers + LevelDB 1.23 and write bench/db/results_wal_w11.json.
+;; Gather five complete samples after one warmup round.
+(def- rounds ((bin str) (root str) (r i64) (acc (list (vec i64)))) -> (list (vec i64)) (!io !fs !fs-ro !exec !try)
+  (if (fx= r 0) acc (rounds bin root (fx- r 1) (cons (round bin root 2000) acc))))
+
+;; Extract one comparable series from the interleaved measurements.
+(def- series ((rows (list (vec i64))) (column i64) (acc (list i64))) -> (list i64)
+  (if (null rows) acc (series (cdr rows) column (cons (at (car rows) column) acc))))
+
+;; Serialize a mode's measured median in milliseconds.
+(def- metric ((rows (list (vec i64))) (column i64) (name str)) -> str
+  (cat "    \"" name "\": " (fmt-ms (median-i64 (series rows column nil)))))
+
+;; Compile the pinned version once and verify every benchmark run before reporting it.
+(def- measure ((tdir str) (pfx str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((cpp (cat tdir "/ldb.cpp")) (bin (cat tdir "/ldb")) (_ (write-file cpp (leveldb-driver-cpp)))
+         (cc (sys-exec (list "g++" "-O3" "-std=c++17" (cat "-I" pfx "/include") cpp
+                            (cat pfx "/lib/libleveldb.a") "-lpthread" "-o" bin) "")))
+    (if (not (fx= (at cc 0) 0)) (error (cat "LevelDB build failed: " (at cc 2)))
+      (let* ((_warm (round bin tdir 2000)) (rows (rounds bin tdir 5 nil)))
+        (cat "{\n  \"track\": \"W12-1\",\n  \"benchmark\": \"W4b_2k_wal\",\n  \"commits\": 2000,\n"
+             "  \"runs_median\": 5,\n  \"interleaved\": true,\n  \"flush_before_timer_stop\": true,\n"
+             "  \"buffer_budget_bytes\": 32768,\n  \"buffered_crash_guarantee_matches_leveldb\": false,\n"
+             "  \"milliseconds\": {\n"
+             (metric rows 0 "fast_unbuffered") ",\n" (metric rows 1 "leveldb_1_23_sync_false") ",\n"
+             (metric rows 2 "fast_buffered_32k") ",\n" (metric rows 3 "fast_fdatasync") ",\n"
+             (metric rows 4 "leveldb_1_23_sync_true") ",\n" (metric rows 5 "relational_unbuffered") ",\n"
+             (metric rows 6 "relational_buffered_32k") ",\n" (metric rows 7 "relational_fdatasync") ",\n"
+             (metric rows 8 "storage_unbuffered") "\n  }\n}\n")))))
+
+;; Isolate the old update path for --profile-json without executing other modes.
+(def profile-relational () -> i64 (!io !fs !fs-ro !exec !try)
+  (bench-waldb-once (wal/WalSyncUnbuffered) 2000))
+
+;; Fail without publishing results if the pinned external baseline cannot run.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((n 2000)
-         (runs 5)
-         (_w1 (bench-waldb-once (wal/WalSyncUnbuffered) n))
-         (unbuf-med (median-i64 (bench-waldb-runs (wal/WalSyncUnbuffered) n runs nil)))
-         (_w2 (bench-waldb-once (wal/WalSyncBuffered) n))
-         (buf-med (median-i64 (bench-waldb-runs (wal/WalSyncBuffered) n runs nil)))
-         (_w3 (bench-stor-unbuf-once n))
-         (stor-med (median-i64 (bench-stor-runs n runs nil)))
-         (sync-med (median-i64 (bench-waldb-runs (wal/WalSyncAlways) n runs nil)))
-         (ldb (bench-leveldb))
-         (ldb-ns (car ldb))
-         (ldb-sy (cdr ldb))
-         (json (cat
-                 "{\n"
-                 "  \"track\": \"W11-3\",\n"
-                 "  \"benchmark\": \"W4b_2k_wal\",\n"
-                 "  \"commits\": 2000,\n"
-                 "  \"runs_median\": 5,\n"
-                 "  \"wal_buf_cap_bytes\": 32768,\n"
-                 "  \"flush_before_timer_stop\": true,\n"
-                 "  \"durability_tiers\": {\n"
-                 "    \"WalSyncUnbuffered\": \"1 positional pwrite per commit (survives SIGKILL; apples-to-apples with LevelDB 1.23 sync=false)\",\n"
-                 "    \"WalSyncBuffered\": \"opt-in 32 KiB userspace buffer (tolerates up to 32 KiB loss on SIGKILL; flushed on 32 KiB / sync override / flush / checkpoint / close)\",\n"
-                 "    \"WalSyncAlways\": \"positional pwrite + fdatasync per commit (power-loss durable; apples-to-apples with LevelDB 1.23 sync=true)\"\n"
-                 "  },\n"
-                 "  \"aliendb\": {\n"
-                 "    \"w4b_2k_wal_unbuffered_sync_false_ms\": " (fmt-ms3 unbuf-med) ",\n"
-                 "    \"w4b_2k_wal_opt_in_buffered_32k_ms\": " (fmt-ms3 buf-med) ",\n"
-                 "    \"w4b_2k_wal_storage_unbuffered_ref_ms\": " (fmt-ms3 stor-med) ",\n"
-                 "    \"w4b_2k_wal_durable_sync_true_ms\": " (fmt-ms3 sync-med) "\n"
-                 "  },\n"
-                 "  \"leveldb_1_23\": {\n"
-                 "    \"w4b_2k_wal_sync_false_ms\": " (fmt-ms3 ldb-ns) ",\n"
-                 "    \"w4b_2k_wal_sync_true_ms\": " (fmt-ms3 ldb-sy) "\n"
-                 "  },\n"
-                 "  \"ratios\": {\n"
-                 "    \"aliendb_unbuffered_vs_leveldb_sync_false_speedup\": " (fmt-ratio2 ldb-ns unbuf-med) ",\n"
-                 "    \"aliendb_opt_in_buffered_vs_unbuffered_speedup\": " (fmt-ratio2 unbuf-med buf-med) ",\n"
-                 "    \"aliendb_opt_in_buffered_vs_leveldb_sync_false_speedup\": " (fmt-ratio2 ldb-ns buf-med) ",\n"
-                 "    \"aliendb_vs_leveldb_sync_true_speedup\": " (fmt-ratio2 ldb-sy sync-med) "\n"
-                 "  }\n"
-                 "}\n"))
-         (_wr (write-file "bench/db/results_wal_w11.json" json)))
-    (print (cat "=== W4b_2k_wal (2,000 commits, median of 5, flushed before timer stop) ==="))
-    (print (cat "AlienDB WalSyncUnbuffered (1 pwrite/commit, SIGKILL-safe): " (fmt-ms3 unbuf-med) " ms (vs LevelDB sync=false: " (fmt-ratio2 ldb-ns unbuf-med) "x)"))
-    (print (cat "AlienDB WalSyncBuffered   (opt-in 32 KiB userspace buf)  : " (fmt-ms3 buf-med) " ms (" (fmt-ratio2 unbuf-med buf-med) "x vs unbuffered, " (fmt-ratio2 ldb-ns buf-med) "x vs LevelDB)"))
-    (print (cat "AlienDB storage.aln ref   (unbuffered Tier 1 baseline)   : " (fmt-ms3 stor-med) " ms"))
-    (print (cat "LevelDB 1.23              (sync=false, 1 write/commit)   : " (fmt-ms3 ldb-ns) " ms"))
-    (print (cat "AlienDB WalSyncAlways     (pwrite + fdatasync/commit)    : " (fmt-ms3 sync-med) " ms"))
-    (print (cat "LevelDB 1.23              (sync=true, power-loss durable): " (fmt-ms3 ldb-sy) " ms (AlienDB " (fmt-ratio2 ldb-sy sync-med) "x)"))
-    (print "W11_WAL_BENCH_OK")
-    0))
+  (let* ((probe (sys-exec (list "sh" "-c" "command -v g++ >/dev/null && printf '%s' \"${LEVELDB_PREFIX:-}\"") ""))
+         (pfx (at probe 1)))
+    (if (or (not (fx= (at probe 0) 0)) (fx= (len pfx) 0))
+      (let ((_ (print "[SKIP] WAL comparison: g++ or LEVELDB_PREFIX not found"))) 1)
+      (let* ((dir (mk-tmp-dir "ldb")) (r (res/from-try (xa-try (lambda () -> str (measure dir pfx)))))
+             (_ (rm-tmp-dir dir)))
+        (match r ((res/Err e) (error e))
+          ((res/Ok json) (let ((_ (write-file "bench/db/results_wal_w11.json" json)) (_p (print json))) 0)))))))

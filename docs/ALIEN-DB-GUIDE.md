@@ -120,6 +120,8 @@ All 47 build under `--strict-types -O2` (**47/47 PASS**). Wave 11 added `pager_m
   - 64B `ADBM v1` manifest, `ADBC v1` checkpoint, 36B `ADBW v1` WAL header, 32B header-CRC32C `ADBF` frames (both `WAL-F-SINGLE-OP` compact atomic frames and multi-op `BEGIN`/`OP`/`COMMIT` frames).
   - Strict replay FSM (`wal-replay`) and offline prefix recovery (`wal-salvage`).
   - Wave 11 3-tier positional `WalWriter` (`WalSyncUnbuffered`, opt-in 32 KiB `WalSyncBuffered`, `WalSyncAlways`) with generation-tagged fencing, plus the `WalDb` handle (`wal-db-*`).
+- **[`exp.db.wal_fast`](../lib/exp/db/wal_fast.aln)** (`!fs !fs-ro !try`)
+  - Opt-in fixed-width integer KV WAL, not a replacement for relational `WalDb`. One writer owns a preallocated affine buffer combining reusable frame scratch with a dense index. Its file format is separate from the relational WAL.
 - **`lib/exp/db/chaos_disk.aln`** (`Pure (--caps none)`)
   - Deterministic crash/power-loss/torn-append/bit-flip/EIO disk simulator (`ChaosDisk`) for reproducible recovery testing.
 - **`lib/exp/db/dsl.aln`** (`Pure (--caps none)`)
@@ -195,7 +197,9 @@ All 47 build under `--strict-types -O2` (**47/47 PASS**). Wave 11 added `pager_m
 - **`lib/exp/db/fts.aln`** (`Pure (--caps none)`)
   - Pure BM25 full-text search (delta-varint `AFTS` v1 codec, AND/OR/phrase/prefix, stemming, stopwords, tombstones) + Hybrid Vector+BM25 RRF beating SQLite FTS5 1.5x-55x.
 - **`lib/exp/db/jsonb.aln`** (`Pure (--caps none)`)
-  - Compact binary `JSONB` (`AJNB` v1, sorted binary-searchable keys, `->`/`->>`/`#>`/`#>>`/`@>`/`?`/`?|`/`?&`/`jsonb-set`) + `JsonbGinIndex` (162x vs unindexed SQLite) + `JsonbExprIdx` path-expression index (`317 ns` equality, 2.22x SQLite 3.54.1).
+  - Compact binary `JSONB` (`AJNB` v1, sorted binary-searchable keys, `->`/`->>`/`#>`/`#>>`/`@>`/`?`/`?|`/`?&`/`jsonb-set`) and `JsonbExprIdx` path-expression index.
+- **[`exp.db.jsonb_gin`](../lib/exp/db/jsonb_gin.aln)** (`--caps none --strict-types`)
+  - Import separately for `JsonbGinIdx` and `jsonb-gin-*`, previously in `exp.db.jsonb`. The index intersects sorted path/value postings then runs exact `jsonb-contains?`, so matches on different elements of an array cannot combine into a false result. `put` and `del` return new snapshots, sharing the base and copying only affected posting lists.
 - **`lib/exp/db/acr_elastic.aln`** (`!actors !io !fs !fs-ro !try`)
   - Zero-downtime online Raft shard splitting (`SnapshotCopy -> DualWriteCatchup -> AtomicCutover`), epoch-fenced router, and Raft `ReadIndex` + bounded-staleness follower reads.
 - **`lib/exp/db/acr_cdc_durable.aln`** (`!actors !io !fs !fs-ro !try`)
@@ -986,7 +990,7 @@ The AArch64 column is emulated on an x86-64 host, so it shows portability and co
 
 ### W11-3 3-Tier `WalWriter` vs LevelDB 1.23 (2k Commits)
 
-**`bench/db/bench_wal_w11.aln` (`bench/db/results_wal_w11.json`): the `W4b_2k_wal` workload (2,000 single-row commits), median of 5, with every buffered byte flushed before the timer stops.** Each tier is compared only with the LevelDB mode that gives the same crash guarantee:
+Historical `W4b_2k_wal` medians (2,000 single-row commits, five runs). The current [WAL results](../bench/db/results_wal_w11.json) rerun these baselines alongside Wave 12's opt-in fast KV writer:
 
 - **Power-loss durable (`WalSyncAlways` vs `sync=true`):** **622.1 ms** vs `626.7 ms` (**1.00x**, a tie at the `fdatasync` floor).
 - **`SIGKILL`-safe (`WalSyncUnbuffered` vs `sync=false`):** `3.712 ms` vs LevelDB **2.580 ms** (**0.69x**, a loss); the `exp.db.storage` single-`pwrite` reference takes `3.314 ms`.
@@ -1003,6 +1007,14 @@ The AArch64 column is emulated on an x86-64 host, so it shows portability and co
 | `WalSyncBuffered` 32 KiB (up to 32 KiB loss on `SIGKILL`) | 2.032 | -- |
 
 </details>
+
+### W12-1 Fast KV WAL and Opt-In JSONB Containment
+
+For a dense integer workload, call `wal-fast-create` or `wal-fast-open`, then claim `wal-fast-state` once. Thread the returned `!u8-vec` through each put or flush without modifying its bytes directly. Keys are in `[0, capacity)` and values are three signed fixnums. Reopen with capacity for every persisted key. Use one owner, not concurrent actors sharing a handle. Checkpoint returns a fresh generation from which to claim new state. Use `wal-fast-close` to flush and release the lock, or `wal-fast-abort` to discard pending buffered writes.
+
+- [WAL measurements](../bench/db/results_wal_w11.json): five interleaved samples of 2,000 updates over 2,000 prefilled keys. Unbuffered issues a positional write before acknowledging each commit. Sync adds `fdatasync`; buffered uses up to 32 KiB in userspace and is **not** durability-equivalent to LevelDB `sync=false`. The benchmark flushes before stopping the timer and verifies every fast KV and LevelDB value after reopening.
+  - To profile the relational reference, run the [WAL benchmark](../bench/db/bench_wal_w11.aln) with `--profile-json --run profile-relational`. The inclusive counters separate the snapshot/index update path from frame encoding and positional I/O. Do not use the instrumented run as a latency baseline.
+- [GIN measurements](../bench/db/results_jsonb_w12.json): five samples of 10,000 prepared JSONB probes over 10,000 documents. The SQLite 3.54.1 comparison uses an expression index to prefilter and `json_tree` to confirm containment; a covering index specialized for the entire nested predicate is reported separately. Both sides check exact IDs, including the array correlation decoy.
 
 ### W11-4 Multi-Process Distributed `ALNR` Scaling
 
@@ -1077,9 +1089,9 @@ Honest gaps: scaling is sublinear (2.3x-2.5x on 8 nodes, all on one host), hybri
 
 - **Single-row pager load:** `pg/pager-put` loads 1M rows in `839.3 ms` vs RocksDB `810.2 ms` (`3.6%` behind); only the batched path wins.
 - **LMDB at scale:** LMDB's whole-file mmap wins bulk load at 1M and 10M (`2,642.2` vs `5,762.3 ms` at 10M) and 10M gets by `2.8%`; AlienDB's mmap mode also uses more memory (`902` vs `647 MiB` VmHWM).
-- **`SIGKILL`-safe WAL commits:** LevelDB 1.23 `sync=false` leads `WalSyncUnbuffered` (`2.580` vs `3.712 ms` for 2,000 commits); only the opt-in buffered tier, with a weaker guarantee, is faster.
+- **Relational `SIGKILL`-safe WAL commits:** LevelDB 1.23 `sync=false` leads relational `WalSyncUnbuffered`. The [Wave 12 fast KV path](#w12-1-fast-kv-wal-and-opt-in-jsonb-containment) is a separate workload-specific alternative with the same process-crash guarantee.
 - **Per-row `wasm32` ingest:** one Wasm call per row trails `sql.js` (`55.229` vs `9.387 ms` on Node); the packed batch path wins.
-- **JSONB containment:** SQLite3's path-specific expression index still leads JSONB GIN `@>` (`7.57` vs `25.29 ms`, Wave 9).
+- **Specialized JSONB queries:** SQLite's covering expression index tailored to every term of the fixed nested predicate still leads generic GIN containment. See the [Wave 12 comparison](#w12-1-fast-kv-wal-and-opt-in-jsonb-containment).
 - **Distributed scaling:** sublinear on one host, hybrid search peaks at 4 shards, and there is no external distributed baseline yet.
 - **Benchmark noise:** the Wave 11 storage campaign ran on a shared VM (load average about 45); medians of interleaved runs are reported, but absolute times differ from earlier waves.
 

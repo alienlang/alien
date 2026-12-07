@@ -1,0 +1,8 @@
+{
+  "documents": 10000,
+  "probes_per_sample": 10000,
+  "runs_median": 5,
+  "sqlite_version": "3.54.1",
+  "nested_ns_per_probe": {"gin": 792, "sqlite_covering_expression_index": 534, "sqlite_index_plus_json_tree": 1709},
+  "array_ns_per_probe": {"gin": 1285, "sqlite_index_plus_json_tree": 3364}
+}
