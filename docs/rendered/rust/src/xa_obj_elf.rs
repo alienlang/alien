@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 96 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 105 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1048,6 +1048,117 @@ pub fn xa_obj_elf_filter_locals(defs: Val, gseen: Val, acc: Val) -> Val {
     }
 }
 
+/// True for a `func` symbol in .text that names a code entry (not a `.L*` block or private label).
+pub fn xa_obj_elf_entry_func_p(d: Val) -> Val {
+    let nm = xa_obj_sym_name(d);
+    (
+        (xa_obj_elf_sym_type(xa_obj_sym_kind(d)) == 2) &&
+        (
+            (xa_obj_elf_sec_shndx(xa_obj_sym_sec(d)) == 1) &&
+            (stringp(nm) && (!((nm.len() >= 1) && (al_at(nm, 0) == 46))))
+        )
+    )
+}
+
+/// Offsets of the code-entry `func` symbols of `defs`, prepended to `acc`.
+pub fn xa_obj_elf_func_offs(defs: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        acc
+    } else if al_truthy(&(xa_obj_elf_entry_func_p(head(defs)))) {
+        xa_obj_elf_func_offs(tail(defs), cons(xa_obj_sym_off(head(defs)), acc))
+    } else {
+        xa_obj_elf_func_offs(tail(defs), acc)
+    }
+}
+
+/// Merge two ascending integer lists, dropping duplicates.
+pub fn xa_obj_elf_merge_ints(a: Val, b: Val, acc: Val) -> Val {
+    if a.is_none() {
+        xa_rev_prepend(acc, b)
+    } else if b.is_none() {
+        xa_rev_prepend(acc, a)
+    } else if (head(a) < head(b)) {
+        xa_obj_elf_merge_ints(tail(a), b, cons(head(a), acc))
+    } else if (head(a) > head(b)) {
+        xa_obj_elf_merge_ints(a, tail(b), cons(head(b), acc))
+    } else {
+        xa_obj_elf_merge_ints(tail(a), tail(b), cons(head(a), acc))
+    }
+}
+
+/// One pairwise merge pass over a list of ascending runs.
+pub fn xa_obj_elf_merge_runs(runs: Val, acc: Val) -> Val {
+    if runs.is_none() {
+        reverse(acc)
+    } else if tail(runs).is_none() {
+        reverse(cons(head(runs), acc))
+    } else {
+        xa_obj_elf_merge_runs(tail(tail(runs)), cons(xa_obj_elf_merge_ints(head(runs), head(tail(runs)), None), acc))
+    }
+}
+
+/// Bottom-up merge sort of a run list down to one ascending run.
+pub fn xa_obj_elf_sort_runs(runs: Val) -> Val {
+    if runs.is_none() {
+        None
+    } else if tail(runs).is_none() {
+        head(runs)
+    } else {
+        xa_obj_elf_sort_runs(xa_obj_elf_merge_runs(runs, None))
+    }
+}
+
+/// Ascending, duplicate-free copy of the integer list `xs` (singleton runs merged bottom-up).
+pub fn xa_obj_elf_sort_ints(xs: Val) -> Val {
+    xa_obj_elf_sort_runs(xa_obj_elf_singletons(xs, None))
+}
+
+/// The singleton runs `((x) ...)` of list `xs`.
+pub fn xa_obj_elf_singletons(xs: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        acc
+    } else {
+        xa_obj_elf_singletons(tail(xs), cons(vec![head(xs)], acc))
+    }
+}
+
+/// Map each offset of ascending list `starts` to the next one, the last to `end`.
+pub fn xa_obj_elf_next_map(starts: Val, end: Val, m: Val) -> Val {
+    if starts.is_none() {
+        m
+    } else if tail(starts).is_none() {
+        map_put(m, head(starts), end)
+    } else {
+        xa_obj_elf_next_map(tail(starts), end, map_put(m, head(starts), head(tail(starts))))
+    }
+}
+
+/// `defs` with every zero-size code-entry `func` symbol sized up to the next code entry (or the end of .text), the
+/// extent its DWARF `DW_AT_high_pc` covers; sized symbols, objects and block labels are kept as they are.
+pub fn xa_obj_elf_size_funcs(defs: Val, nxt: Val, acc: Val) -> Val {
+    if defs.is_none() {
+        reverse(acc)
+    } else {
+        let d = head(defs);
+        let nx = if ((xa_obj_sym_size(d) == 0) && al_truthy(&(xa_obj_elf_entry_func_p(d)))) {
+            nxt.get(xa_obj_sym_off(d))
+        } else {
+            None
+        };
+        xa_obj_elf_size_funcs(tail(defs), nxt, cons(
+            if (numberp(nx) && (nx > xa_obj_sym_off(d))) {
+                xa_append_fast(
+                    vec![nth(0, d), nth(1, d), nth(2, d), (nx - xa_obj_sym_off(d)), nth(4, d)],
+                    tail(tail(tail(tail(tail(d)))))
+                )
+            } else {
+                d
+            },
+            acc
+        ))
+    }
+}
+
 /// Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 /// Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 pub fn xa_obj_elf_emit(bundle: Val) -> Val {
@@ -1076,7 +1187,8 @@ pub fn xa_obj_elf_emit(bundle: Val) -> Val {
     let local_m = xa_obj_elf_index_locals(local_defs, text_sz, data_sz, bss_sz, HashMap::new());
     let gseen = xa_obj_elf_check_globals(global_defs, text_sz, data_sz, bss_sz, HashMap::new());
     let __2 = xa_obj_elf_check_exts(ext_syms, gseen);
-    let emit_locals = xa_obj_elf_filter_locals(local_defs, gseen, None);
+    let nxt = xa_obj_elf_next_map(xa_obj_elf_sort_ints(xa_obj_elf_func_offs(local_defs, xa_obj_elf_func_offs(global_defs, None))), text_sz, HashMap::new());
+    let emit_locals = xa_obj_elf_size_funcs(xa_obj_elf_filter_locals(local_defs, gseen, None), nxt, None);
     let str_st0 = vec![HashMap::new(), 1, vec![bytes_byte(0)], 1, None];
     let sym0 = {
         let __th_1 = vec![None, 0, None];
@@ -1087,7 +1199,7 @@ pub fn xa_obj_elf_emit(bundle: Val) -> Val {
     };
     let loc_r = xa_obj_elf_emit_def_syms_blk(emit_locals, 0, sym0, str_st0);
     let first_global = al_wrap((4 + xa_list_len(emit_locals)));
-    let glob_r = xa_obj_elf_emit_def_syms_blk(global_defs, 1, head(loc_r), tail(loc_r));
+    let glob_r = xa_obj_elf_emit_def_syms_blk(xa_obj_elf_size_funcs(global_defs, nxt, None), 1, head(loc_r), tail(loc_r));
     let ext_start = al_wrap((first_global + xa_list_len(global_defs)));
     let ext_r = xa_obj_elf_emit_ext_syms_blk(ext_syms, ext_start, HashMap::new(), head(glob_r), tail(glob_r));
     let ext_idx_m = nth(0, ext_r);

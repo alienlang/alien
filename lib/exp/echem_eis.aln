@@ -1,0 +1,409 @@
+;;; Passive equivalent circuits, complex least squares, and a finite-band linear KK diagnostic.
+(module exp.echem_eis
+  (import result :as r)
+  (import exp.echem_kinetics :as ec)
+  (import exp.quant_math :as m)
+  (import exp.ml.math_pure :as trig)
+  (import exp.stats_num :as num)
+  (import exp.nlsq_linear :as ls)
+  (export EchemCircuit echem-eis-element echem-eis-series echem-eis-parallel echem-eis-randles echem-eis-dual-rc
+    echem-eis-eval echem-eis-cnls-fit echem-eis-kk-check)
+
+  ;; Builds the small fixed-width public output and coefficient vectors.
+  (defmacro packed (&rest xs) `(f64-vec-from-list (list ,@xs)))
+
+  ;; Treats unordered values as outside closed domains.
+  (defmacro f64<= (a b) `(let ((x# ,a) (y# ,b)) (or (f64< x# y#) (f64= x# y#))))
+
+  ;; Uses the same ordered comparisons with swapped operands.
+  (defmacro f64>= (a b) `(f64<= ,b ,a))
+
+  ;; Boxed wrapper around validated postfix element triples (opcode, value, exponent or time).
+  (struct EchemCircuit (code f64-vec))
+
+  ;; Private raw two-lane complex accumulator.
+  (struct Z (re f64) (im f64))
+
+  ;; Short numeric expressions used by the circuit and fit kernels.
+  (defmacro lane (v i) `(f64-vec-ref ,v ,i))
+
+  ;; Squares a scalar without boxing.
+  (defmacro sq (x) `(f64* ,x ,x))
+
+  ;; Checks an ordered physical scale before using division or logarithms.
+  (def- pos? ((x f64)) -> bool (and (f64> x 0.0) (m/finite? x)))
+
+  ;; Alpha is strictly between ideal resistance and ideal capacitance.
+  (def- alpha? ((x f64)) -> bool (and (f64> x 0.0) (f64< x 1.0)))
+
+  ;; Converts a generic field after an explicit representation check.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; Accumulates series impedances.
+  (def- add ((a Z) (b Z)) -> Z (make-z (f64+ (z-re a) (z-re b)) (f64+ (z-im a) (z-im b))))
+
+  ;; Forms products for the analytic Randles Jacobian.
+  (def- mul ((a Z) (b Z)) -> Z
+    (let ((x (z-re a)) (y (z-im a)) (u (z-re b)) (v (z-im b)))
+      (make-z (f64- (f64* x u) (f64* y v)) (f64+ (f64* x v) (f64* y u)))))
+
+  ;; Scales a complex value by a real coefficient.
+  (def- scale ((a Z) (s f64)) -> Z (make-z (f64* (z-re a) s) (f64* (z-im a) s)))
+
+  ;; Measures component size without squaring extreme values.
+  (def- zmax ((a Z)) -> f64 (m/max-f (m/abs-f (z-re a)) (m/abs-f (z-im a))))
+
+  ;; Scaled division avoids forming the squared magnitude at the original scale.
+  (def- div ((a Z) (b Z)) -> Z
+    (let* ((k (zmax b)) (u (f64/ (z-re b) k)) (v (f64/ (z-im b) k))
+           (x (f64/ (z-re a) k)) (y (f64/ (z-im a) k)) (d (f64+ (sq u) (sq v))))
+      (make-z (f64/ (f64+ (f64* x u) (f64* y v)) d) (f64/ (f64- (f64* y u) (f64* x v)) d))))
+
+  ;; A singular branch is invalid independently of the other operand and child order.
+  (def- zfinite? ((z Z)) -> bool (and (m/finite? (z-re z)) (m/finite? (z-im z))))
+
+  ;; Uses the smaller branch as a prefactor to avoid a*b and a+b overflow.
+  (def- parallel-z ((a Z) (b Z)) -> Z
+    (if (not (and (zfinite? a) (zfinite? b))) (make-z (m/nan) (m/nan))
+      (let* ((swap (f64> (zmax a) (zmax b))) (s (if swap b a)) (l (if swap a b)))
+        (if (f64= (zmax s) 0.0) s (div s (add (make-z 1.0 0.0) (div s l)))))))
+
+  ;; Element opcodes: 1 R, 2 C, 3 L, 4 CPE, 5 W, 6 Wo, 7 Ws; 8 series, 9 parallel.
+  (def- valid-element? ((op f64) (x f64) (y f64)) -> bool
+    (and (pos? x)
+         (cond ((f64= op 4.0) (alpha? y))
+               ((or (f64= op 6.0) (f64= op 7.0)) (pos? y))
+               (t (and (f64= y 0.0) (or (f64= op 1.0) (f64= op 2.0) (f64= op 3.0) (f64= op 5.0)))))))
+
+  ;; Stack-depth simulation checks every opcode before numerical evaluation or tree composition.
+  (def- program? ((v f64-vec) (i i64) (end i64) (depth i64)) -> bool
+    (if (fx= i end) (fx= depth 1)
+      (let ((op (lane v i)) (x (lane v (fx+ i 1))) (y (lane v (fx+ i 2))))
+        (if (or (f64= op 8.0) (f64= op 9.0))
+          (and (fx>= depth 2) (f64= x 0.0) (f64= y 0.0) (program? v (fx+ i 3) end (fx- depth 1)))
+          (and (valid-element? op x y) (program? v (fx+ i 3) end (fx+ depth 1)))))))
+
+  ;; Reads a structural candidate only after rejecting forged tag, vector, size, and field layout.
+  (def- (checked-code a) ((input a) (cap (vec i64))) -> (r/Result f64-vec str)
+    (if (and (vecp input) (fx= (len input) 2) (echemcircuit-p input) (f64-vecp (at input 1)))
+      (let* (((v f64-vec) (narrow (at input 1))) (n (len v)))
+        (if (and (fx>= n 3) (fx<= n (at cap 0)) (fx= (fxmod n 3) 0) (fx<= (fx/ n 3) (at cap 1))
+                 (fx<= n (at cap 2)) (program? v 0 n 0)) (r/Ok v) (r/Err "eis: invalid circuit program")))
+      (r/Err "eis: malformed circuit record")))
+
+  ;; Creates a single passive element; unused auxiliary fields must be zero.
+  (def echem-eis-element ((kind sym) (value f64) (aux f64)) -> (r/Result EchemCircuit str)
+    (let ((op (case kind ((r) 1.0) ((c) 2.0) ((l) 3.0) ((cpe) 4.0) ((w) 5.0) ((wo) 6.0) ((ws) 7.0) (else 0.0))))
+      (if (valid-element? op value aux) (r/Ok (make-echemcircuit (packed op value aux)))
+        (r/Err "eis: invalid passive element"))))
+
+  ;; Copies numeric postfix instructions to a new affine buffer.
+  (def- copy-code ((v f64-vec) (i i64) (n i64) (off i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i n) out (copy-code v (fx+ i 1) n off (f64-vec-set out (fx+ off i) (lane v i)))))
+
+  ;; Concatenates two validated subtrees and appends one composition opcode.
+  (def- (compose a b c) ((left a) (right b) (op f64) (limits c)) -> (r/Result EchemCircuit str)
+    (match (ec/echem-budget limits)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (match (checked-code left cap)
+         ((r/Err msg) (r/Err msg))
+         ((r/Ok x)
+          (match (checked-code right cap)
+            ((r/Err msg) (r/Err msg))
+            ((r/Ok y)
+             (let* ((nx (len x)) (ny (len y)) (off (fx+ nx ny)) (n (fx+ off 3)))
+               (if (and (fx<= n (at cap 0)) (fx<= (fx/ n 3) (at cap 1)) (fx<= n (at cap 2)))
+                 (r/Ok (make-echemcircuit (f64-vec-set
+                   (copy-code y 0 ny nx (copy-code x 0 nx 0 (num/fresh-f64 n))) off op)))
+                 (r/Err "eis: composed circuit exceeds budget"))))))))))
+
+  ;; Connects two circuits in series with a fresh checked representation.
+  (def (echem-eis-series a b c) ((left a) (right b) (limits c)) -> (r/Result EchemCircuit str)
+    (compose left right 8.0 limits))
+
+  ;; Connects two circuits in parallel with a fresh checked representation.
+  (def (echem-eis-parallel a b c) ((left a) (right b) (limits c)) -> (r/Result EchemCircuit str)
+    (compose left right 9.0 limits))
+
+  ;; Randles convention: Rs + (CPE || (Rct + W)), with W = aw/sqrt(j omega).
+  (def echem-eis-randles ((rs f64) (rct f64) (q f64) (alpha f64) (aw f64)) -> (r/Result EchemCircuit str)
+    (if (and (pos? rs) (pos? rct) (pos? q) (alpha? alpha) (pos? aw))
+      (r/Ok (make-echemcircuit (packed 1.0 rs 0.0 4.0 q alpha 1.0 rct 0.0 5.0 aw 0.0 8.0 0.0 0.0 9.0 0.0 0.0 8.0 0.0 0.0)))
+      (r/Err "eis: invalid Randles parameters")))
+
+  ;; Two parallel RC arcs in series with the electrolyte resistance.
+  (def echem-eis-dual-rc ((rs f64) (ra f64) (ca f64) (rb f64) (cb f64)) -> (r/Result EchemCircuit str)
+    (if (and (pos? rs) (pos? ra) (pos? ca) (pos? rb) (pos? cb))
+      (r/Ok (make-echemcircuit (packed 1.0 rs 0.0 1.0 ra 0.0 2.0 ca 0.0 9.0 0.0 0.0 8.0 0.0 0.0
+        1.0 rb 0.0 2.0 cb 0.0 9.0 0.0 0.0 8.0 0.0 0.0)))
+      (r/Err "eis: invalid dual-RC parameters")))
+
+  ;; Small-argument expansion in s=j omega tau with the open pole separated analytically.
+  (def- warburg-small ((op f64) (v f64) (s f64) (pole f64)) -> Z
+    (let ((s2 (sq s)))
+      (if (f64= op 6.0)
+        (make-z (f64* v (f64+ 0.3333333333333333 (f64* s2 (f64+ -0.0021164021164021165 (f64* s2 0.000021377799155576934)))))
+          (f64- (f64* (f64* v s) (f64+ -0.022222222222222223 (f64* s2 0.00021164021164021165))) pole))
+        (make-z (f64* v (f64+ 1.0 (f64* s2 (f64+ -0.13333333333333333 (f64* s2 0.021869488536155203)))))
+          (f64* (f64* v s) (f64+ -0.3333333333333333 (f64* s2 (f64+ 0.05396825396825397 (f64* s2 -0.008863235529902196)))))))))
+
+  ;; Uses only a decaying exponential; tanh/coth both tend to one at large frequency.
+  (def- finite-w ((op f64) (v f64) (omega f64) (tau f64)) -> Z
+    (let* ((t0 (f64* (f64* 0.7071067811865476 (f64sqrt omega)) (f64sqrt tau)))
+           (s (f64* omega tau)))
+      (cond ((f64< s 0.005)
+             (warburg-small op v s (cond ((f64= op 7.0) 0.0) ((f64>= s 2.2250738585072014e-308) (f64/ v s))
+               (t (m/exp (f64- (f64- (m/log v) (m/log omega)) (m/log tau)))))))
+        ((f64>= t0 20.0) (let ((k (f64/ (f64* 0.5 v) t0))) (make-z k (f64- 0.0 k))))
+        (t (let* ((arg (f64* 2.0 t0)) (u (m/exp (f64- 0.0 arg))) (sign (if (f64= op 6.0) -1.0 1.0))
+                 (b (f64* (f64* sign 2.0) u)) (den (f64+ (f64+ 1.0 (sq u)) (f64* b (trig/cos arg))))
+                 (x (f64- 1.0 (sq u))) (y (f64* b (trig/sin arg))) (k (f64/ (f64/ (f64* 0.5 v) t0) den)))
+             (make-z (f64* k (f64+ x y)) (f64* k (f64- y x))))))))
+
+  ;; Evaluates a physical element under the exp(+j omega t) convention.
+  (def- element-z ((op f64) (v f64) (aux f64) (w f64)) -> Z
+    (cond ((f64= op 1.0) (make-z v 0.0))
+          ((f64= op 2.0) (let* ((q (f64* v w)) (c (if (pos? q) (f64/ -1.0 q)
+                 (f64- 0.0 (m/exp (f64- 0.0 (f64+ (m/log v) (m/log w)))))))) (make-z 0.0 c)))
+          ((f64= op 3.0) (make-z 0.0 (f64* w v)))
+          ((f64= op 4.0)
+           (let* ((a (f64* 1.5707963267948966 aux)) (q (m/exp (f64- 0.0 (f64+ (m/log v) (f64* aux (m/log w)))))))
+             (make-z (f64* q (trig/cos a)) (f64* (f64- 0.0 q) (trig/sin a)))))
+          ((f64= op 5.0)
+           (let ((z (f64/ (f64* 0.7071067811865476 v) (f64sqrt w)))) (make-z z (f64- 0.0 z))))
+          (t (finite-w op v w aux))))
+
+  ;; Packs a complex pair in an affine element stack or output spectrum.
+  (def- zset ((v !f64-vec) (i i64) (z Z)) -> !f64-vec
+    (f64-vec-set (f64-vec-set v i (z-re z)) (fx+ i 1) (z-im z)))
+
+  ;; Loads a packed pair without copying the stack.
+  (def- zget ((v &f64-vec) (i i64)) -> Z (make-z (lane v i) (lane v (fx+ i 1))))
+
+  ;; Validated postfix interpretation has constant stack depth on the host call stack.
+  (def- interpret ((v f64-vec) (i i64) (n i64) (sp i64) (w f64) (s !f64-vec)) -> Z
+    (if (fx= i n) (zget s 0)
+      (let ((op (lane v i)))
+        (if (f64< op 8.0)
+          (interpret v (fx+ i 3) n (fx+ sp 2) w (zset s sp (element-z op (lane v (fx+ i 1)) (lane v (fx+ i 2)) w)))
+          (let* ((j (fx- sp 4)) (a (zget s j)) (b (zget s (fx+ j 2)))
+                 (z (if (f64= op 8.0) (add a b) (parallel-z a b))))
+            (interpret v (fx+ i 3) n (fx- sp 2) w (zset s j z)))))))
+
+  ;; Rejects frequencies whose angular frequency is not representable.
+  (def- freqs? ((v f64-vec) (i i64) (n i64)) -> bool
+    (if (fx= i n) t
+      (let ((f (lane v i)))
+        (if (and (f64> f 0.0) (f64< f 2.86e307)
+                 (or (fx= i 0) (f64> f (lane v (fx- i 1)))))
+          (freqs? v (fx+ i 1) n) nil))))
+
+  ;; Evaluates each frequency and returns no partial result when an intermediate is unrepresentable.
+  (def- eval-loop ((v f64-vec) (f f64-vec) (i i64) (n i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok out)
+      (let* ((p (len v)) (w (f64* 6.283185307179586 (lane f i)))
+             (z (interpret v 0 p 0 w (num/fresh-f64 (fx* 2 (fx/ p 3))))))
+        (if (zfinite? z)
+          (eval-loop v f (fx+ i 1) n (zset out (fx* 2 i) z)) (r/Err "eis: unrepresentable impedance")))))
+
+  ;; Evaluates a checked circuit at strictly increasing, positive frequencies (Hz).
+  (def (echem-eis-eval a b) ((circuit a) (freq f64-vec) (limits b)) -> (r/Result f64-vec str)
+    (match (ec/echem-budget limits)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (match (checked-code circuit cap)
+         ((r/Err msg) (r/Err msg))
+         ((r/Ok code)
+          (let ((n (len freq)))
+            (if (and (fx> n 0) (fx<= n (at cap 1)) (fx<= (fx* 2 n) (at cap 0))
+                     (fx<= n (fx/ (at cap 2) (fx/ (len code) 3))) (freqs? freq 0 n))
+              (eval-loop code freq 0 n (num/fresh-f64 (fx* 2 n))) (r/Err "eis: invalid sweep or budget"))))))))
+
+  ;; Fit coordinates are log(Rs), log(Rct), log(Q), alpha, log(Aw).
+  (struct Randles (rs f64) (rct f64) (q f64) (alpha f64) (aw f64))
+
+  ;; Packs residual/Jacobian data for one joint real/imaginary least-squares problem.
+  (struct FitRows (residual f64-vec) (jacobian f64-vec) (cost f64))
+
+  ;; Decodes only finite coordinates in a conservative dynamic range for products in the Jacobian.
+  (def- fit-coordinates? ((p f64-vec) (i i64) (logged bool)) -> bool
+    (if (fx= i 5) t
+      (let ((v (lane p i)))
+        (and (cond ((fx= i 3) (alpha? v)) (logged (f64< (m/abs-f v) 75.0))
+                   (t (and (f64> v 2.68e-33) (f64< v 3.73e32))))
+             (fit-coordinates? p (fx+ i 1) logged)))))
+
+  ;; Restores positive physical parameters once per LM trial, not once per sample.
+  (def- unpack ((v f64-vec)) -> Randles
+    (make-randles (m/exp (lane v 0)) (m/exp (lane v 1)) (m/exp (lane v 2)) (lane v 3) (m/exp (lane v 4))))
+
+  ;; Modulus weighting is bounded away from division by zero and shared by fit and KK.
+  (def- weight ((z Z)) -> f64
+    (let* ((mx (m/max-f 1.0e-100 (zmax z))) (x (f64/ (z-re z) mx)) (y (f64/ (z-im z) mx)))
+      (f64/ (f64/ 1.0 mx) (m/max-f 1.0 (f64sqrt (f64+ (sq x) (sq y)))))))
+
+  ;; Transposes five complex derivative pairs into adjacent real and imaginary rows.
+  (def- jac-put ((v !f64-vec) (i i64) (a f64) (b Z) (c Z) (d Z) (e Z) (w f64)) -> !f64-vec
+    (let* (((v0 !f64-vec) (f64-vec-set (f64-vec-set v i (f64* a w)) (fx+ i 5) 0.0))
+           ((v1 !f64-vec) (f64-vec-set (f64-vec-set v0 (fx+ i 1) (f64* w (z-re b))) (fx+ i 6) (f64* w (z-im b))))
+           ((v2 !f64-vec) (f64-vec-set (f64-vec-set v1 (fx+ i 2) (f64* w (z-re c))) (fx+ i 7) (f64* w (z-im c))))
+           ((v3 !f64-vec) (f64-vec-set (f64-vec-set v2 (fx+ i 3) (f64* w (z-re d))) (fx+ i 8) (f64* w (z-im d)))))
+      (f64-vec-set (f64-vec-set v3 (fx+ i 4) (f64* w (z-re e))) (fx+ i 9) (f64* w (z-im e)))))
+
+  ;; Evaluates Z=Rs+F/(1+YF) and the exact analytic derivatives in transformed coordinates.
+  (def- make-rows ((p Randles) (f f64-vec) (obs f64-vec) (i i64) (n i64) (cos-a f64) (sin-a f64) (cost f64)
+                   (v !f64-vec) (j !f64-vec)) -> FitRows
+    (if (fx= i n) (make-fitrows v j cost)
+      (let* ((w (f64* 6.283185307179586 (lane f i))) (lw (m/log w))
+             (yp (f64* (randles-q p) (m/exp (f64* (randles-alpha p) lw))))
+             (y (make-z (f64* yp cos-a) (f64* yp sin-a)))
+             (wz (element-z 5.0 (randles-aw p) 0.0 w)) (s (add (make-z (randles-rct p) 0.0) wz))
+             (den (add (make-z 1.0 0.0) (mul y s))) (inv (div (make-z 1.0 0.0) den))
+             (z (mul s inv)) (s2 (mul inv inv)) (b (scale s2 (randles-rct p))) (c (scale (mul (mul z z) y) -1.0))
+             (d (mul c (make-z lw 1.5707963267948966))) (e (mul s2 wz))
+             (k (fx* 2 i)) (target (zget obs k)) (wt (weight target))
+             (x (f64* wt (f64- (f64+ (randles-rs p) (z-re z)) (z-re target))))
+             (im (f64* wt (f64- (z-im z) (z-im target)))))
+        (make-rows p f obs (fx+ i 1) n cos-a sin-a (f64+ cost (f64+ (sq x) (sq im)))
+          (f64-vec-set (f64-vec-set v k x) (fx+ k 1) im) (jac-put j (fx* 10 i) (randles-rs p) b c d e wt)))))
+
+  ;; Builds one linearization after parameter validation.
+  (def- model-rows ((coords f64-vec) (f f64-vec) (z f64-vec) (n i64)) -> FitRows
+    (let* ((p (unpack coords)) (ang (f64* 1.5707963267948966 (randles-alpha p))))
+      (make-rows p f z 0 n (trig/cos ang) (trig/sin ang) 0.0 (num/fresh-f64 (fx* 2 n)) (num/fresh-f64 (fx* 10 n)))))
+
+  ;; An accepted solution reports physical parameters, not transformed coordinates.
+  (def- fit-answer ((x f64-vec)) -> (r/Result f64-vec str)
+    (let ((p (unpack x))) (r/Ok (packed (randles-rs p) (randles-rct p) (randles-q p) (randles-alpha p) (randles-aw p)))))
+
+  ;; Applies the five-coordinate trust step before testing domain and actual decrease.
+  (def- advance ((x f64-vec) (d f64-vec) (i i64) (v !f64-vec)) -> f64-vec
+    (if (fx= i 5) v (advance x d (fx+ i 1) (f64-vec-set v i (f64+ (lane x i) (lane d i))))))
+
+  ;; Rejects failed trial points by increasing damping without recomputing accepted normal equations.
+  (def- lm-trial ((f f64-vec) (z f64-vec) (n i64) (x f64-vec) (cost f64) (a f64-vec) (g f64-vec)
+                  (active i32-vec) (mu f64) (left i64)) -> (r/Result f64-vec str)
+    (if (or (fx= left 0) (f64> mu 1.0e20)) (r/Err "eis: CNLS did not converge within its iteration limit")
+      (match (ls/cholesky-step a g active mu)
+        ((r/None) (lm-trial f z n x cost a g active (f64* 10.0 mu) (fx- left 1)))
+        ((r/Some d)
+         (let* ((step (ls/norm-inf d 0 5 0.0)) (y (advance x d 0 (num/fresh-f64 5))))
+           (cond ((not (fit-coordinates? y 0 t)) (lm-trial f z n x cost a g active (f64* 10.0 mu) (fx- left 1)))
+             (t (let* ((rows (model-rows y f z n)) (cost1 (fitrows-cost rows)))
+                  (cond ((and (m/finite? cost1) (f64< cost1 cost))
+                         (if (or (f64< cost1 1.0e-30) (f64< step 2.0e-14)
+                                 (and (f64< step 1.0e-9) (f64<= (f64- cost cost1) (f64* 2.0e-14 cost)))) (fit-answer y)
+                           (lm-pass f z n y rows active (m/max-f 1.0e-15 (f64* 0.2 mu)) (fx- left 1))))
+                        ((and (f64< mu 0.1) (f64< step 2.0e-12)) (fit-answer x))
+                        (t (lm-trial f z n x cost a g active (f64* 10.0 mu) (fx- left 1))))))))))))
+
+  ;; Forms the Gram matrix and gradient jointly on real and imaginary residual rows.
+  (def- lm-pass ((f f64-vec) (z f64-vec) (n i64) (x f64-vec) (rows FitRows) (active i32-vec) (mu f64) (left i64)) -> (r/Result f64-vec str)
+    (let* ((j (fitrows-jacobian rows))
+           (g (ls/normal-gradient j (fitrows-residual rows) 5 (fx* 2 n)))
+           (a (ls/normal-hessian j 5 (fx* 2 n)))
+           (cost (fitrows-cost rows)))
+      (cond
+        ((not (and (m/finite? cost) (num/finite-vector? g) (num/finite-vector? a)))
+         (r/Err "eis: unrepresentable CNLS linearization"))
+        ((f64< cost 1.0e-30) (fit-answer x))
+        (t (lm-trial f z n x cost a g active mu left)))))
+
+  ;; Validates data before either fitter forms weighted products.
+  (def- spectrum? ((f f64-vec) (v f64-vec) (n i64)) -> bool
+    (and (fx= (len v) (fx* 2 n)) (freqs? f 0 n) (num/finite-vector? v)
+         (f64>= (lane f 0) 1.0e-30) (f64<= (lane f (fx- n 1)) 1.0e30)))
+
+  ;; Fits the five-parameter Randles model to packed observations by damped analytic-Jacobian LM.
+  (def (echem-eis-cnls-fit a) ((freq f64-vec) (obs f64-vec) (guess f64-vec) (iterations int) (limits a)) -> (r/Result f64-vec str)
+    (match (ec/echem-budget limits)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (let ((n (len freq)))
+         (if (and (fixnump iterations) (ec/echem-size? iterations) (fx<= iterations (at cap 1))
+                  (fx>= n 5) (fx<= n (at cap 1)) (fx<= 25 (at cap 0)) (fx<= (fx* 10 n) (at cap 0))
+                  (fx<= n (fx/ (at cap 2) (fx* 64 iterations)))
+                  (fx= (len guess) 5) (fit-coordinates? guess 0 nil) (spectrum? freq obs n))
+           (let ((x (packed (m/log (lane guess 0)) (m/log (lane guess 1)) (m/log (lane guess 2)) (lane guess 3) (m/log (lane guess 4)))))
+             (lm-pass freq obs n x (model-rows x freq obs n) (i32-vec-make 5 0) 0.001 iterations))
+           (r/Err "eis: invalid CNLS inputs or resource budget"))))))
+
+  ;; Band limits scale ideal reactive tails and anchor the log-time Debye grid.
+  (struct KkWindow (w-min f64) (w-max f64) (lo f64) (dt f64) (scale f64))
+
+  ;; Includes causal R, W, L and C tails alongside log-spaced RC elements.
+  (def- kk-basis ((j i64) (w f64) (lw f64) (win KkWindow)) -> Z
+    (cond ((fx= j 0) (make-z 1.0 0.0))
+          ((fx= j 1) (let ((x (m/exp (f64* -0.5 lw)))) (make-z x (f64- 0.0 x))))
+          ((fx= j 2) (make-z 0.0 (f64/ w (kkwindow-w-max win))))
+          ((fx= j 3) (make-z 0.0 (f64/ (f64- 0.0 (kkwindow-w-min win)) w)))
+          (t (let* ((tau (f64+ (kkwindow-lo win) (f64* (kkwindow-dt win) (f64 (fx- j 4)))))
+                    (x (m/exp (f64+ lw tau))) (den (f64+ 1.0 (sq x))))
+               (make-z (f64/ 1.0 den) (f64/ (f64- 0.0 x) den))))))
+
+  ;; Writes a complex basis column into two adjacent weighted rows.
+  (def- kk-cols ((j i64) (n i64) (base i64) (w f64) (lw f64) (win KkWindow) (wt f64) (v !f64-vec)) -> !f64-vec
+    (if (fx= j n) v
+      (let ((z (kk-basis j w lw win)) (off (fx+ base j)))
+        (kk-cols (fx+ j 1) n base w lw win wt
+          (f64-vec-set (f64-vec-set v off (f64* wt (z-re z))) (fx+ off n) (f64* wt (z-im z)))))))
+
+  ;; Scaled hypot keeps the maximum modulus finite; use the component scale if the norm itself overflows.
+  (def- kk-scale ((obs f64-vec) (i i64) (end i64) (peak f64)) -> f64
+    (if (fx= i end) (if (f64= peak 0.0) 1.0 peak)
+      (let* ((a (m/abs-f (lane obs i))) (b (m/abs-f (lane obs (fx+ i 1))))
+             (big (m/max-f a b)) (ratio (if (f64= big 0.0) 0.0 (f64/ (m/min-f a b) big)))
+             (norm (f64* big (f64sqrt (f64+ 1.0 (sq ratio))))))
+        (kk-scale obs (fx+ i 2) end (m/max-f peak (if (m/finite? norm) norm big))))))
+
+  ;; Uses relative modulus weights in normalized coordinates, keeping the Gram matrix representable.
+  (def- kk-rows ((f f64-vec) (obs f64-vec) (i i64) (n i64) (k i64) (win KkWindow)
+                 (a !f64-vec) (b !f64-vec)) -> FitRows
+    (if (fx= i n) (make-fitrows b a 0.0)
+      (let* ((p (fx* i 2)) (s (kkwindow-scale win))
+             (z (make-z (f64/ (lane obs p) s) (f64/ (lane obs (fx+ p 1)) s)))
+             (wt (weight z)) (w (f64* 6.283185307179586 (lane f i))))
+        (kk-rows f obs (fx+ i 1) n k win
+          (kk-cols 0 k (fx* p k) w (m/log w) win wt a)
+          (zset b p (scale z (f64- 0.0 wt)))))))
+
+  ;; Signed weights are allowed in linear KK: this is a consistency check, not a passivity proof.
+  (def- kk-dot ((a f64-vec) (c f64-vec) (off i64) (n i64) (j i64) (sum f64)) -> f64
+    (if (fx= j n) sum (kk-dot a c off n (fx+ j 1) (f64+ sum (f64* (lane a (fx+ off j)) (lane c j))))))
+
+  ;; Reports RMS and peak relative complex residual rather than masking localized corruption.
+  (def- kk-error ((a f64-vec) (b f64-vec) (c f64-vec) (k i64) (i i64) (n i64) (sum f64) (worst f64)) -> f64-vec
+    (if (fx= i n) (packed (f64sqrt (f64/ sum (f64 n))) (f64sqrt worst))
+      (let* ((p (fx* 2 i)) (x (kk-dot a c (fx* p k) k 0 (lane b p)))
+             (y (kk-dot a c (fx* (fx+ p 1) k) k 0 (lane b (fx+ p 1)))) (q (f64+ (sq x) (sq y))))
+        (kk-error a b c k (fx+ i 1) n (f64+ sum q) (m/max-f worst q)))))
+
+  ;; Fits the causal tails and log-spaced RC relaxation times in normalized coordinates.
+  (def- kk-fit ((f f64-vec) (obs f64-vec) (n i64) (terms i64) (tol f64)) -> (r/Result (pair bool f64-vec) str)
+    (let* ((k (fx+ terms 4)) (p (fx* 2 n))
+           (w-min (f64* 6.283185307179586 (lane f 0))) (w-max (f64* 6.283185307179586 (lane f (fx- n 1))))
+           (lo (f64- -2.302585092994046 (m/log w-max))) (hi (f64- 2.302585092994046 (m/log w-min)))
+           (win (make-kkwindow w-min w-max lo (f64/ (f64- hi lo) (f64 (fx- terms 1))) (kk-scale obs 0 p 0.0)))
+           (rows (kk-rows f obs 0 n k win (num/fresh-f64 (fx* p k)) (num/fresh-f64 p)))
+           (a (fitrows-jacobian rows)) (b (fitrows-residual rows)))
+      (match (ls/cholesky-step (ls/normal-hessian a k p) (ls/normal-gradient a b k p) (i32-vec-make k 0) 1.0e-13)
+        ((r/None) (r/Err "eis: KK normal equations are unrepresentable"))
+        ((r/Some c)
+         (let ((err (kk-error a b c k 0 n 0.0 0.0)))
+           (if (num/finite-vector? err) (r/Ok (cons (f64<= (lane err 1) tol) err))
+             (r/Err "eis: KK residual is unrepresentable")))))))
+
+  ;; Checks compatibility with a causal linear spectrum over the sampled band, not global causality.
+  (def (echem-eis-kk-check a) ((freq f64-vec) (obs f64-vec) (terms int) (tolerance f64) (limits a)) -> (r/Result (pair bool f64-vec) str)
+    (match (ec/echem-budget limits)
+      ((r/Err msg) (r/Err msg))
+      ((r/Ok cap)
+       (let ((n (len freq)))
+         (if (and (fixnump terms) (fx>= terms 4) (fx<= terms 96) (fx<= terms (at cap 1)) (fx>= n 8)
+                  (fx<= n (at cap 1)) (fx<= (fx+ terms 4) n) (pos? tolerance)
+                  (let ((k (fx+ terms 4)))
+                    (and (fx<= (fx* k k) (at cap 0)) (fx<= (fx* (fx* 2 n) k) (at cap 0))
+                         (fx<= (fx+ (fx* k (fx* k k)) (fx* (fx* 2 n) (fx* k k))) (at cap 2))))
+                  (spectrum? freq obs n)) (kk-fit freq obs n terms tolerance)
+           (r/Err "eis: invalid KK spectrum or resource budget")))))))

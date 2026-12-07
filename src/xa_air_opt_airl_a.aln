@@ -2069,7 +2069,8 @@
       (equal rtn "rt_ffi_scan_copy_json_str") (equal rtn "rt_ffi_parse_i64_to")
       (equal rtn "rt_ffi_read_leb128_to") (equal rtn "rt_ffi_read_zigzag_to") (equal rtn "rt_ffi_read_zigzag_array")
       (equal rtn "rt_ffi_write_leb128") (equal rtn "rt_ffi_write_zigzag")
-      (equal rtn "rt_ffi_write_zigzag_from") (equal rtn "rt_ffi_write_zigzag_array")))
+      (equal rtn "rt_ffi_write_zigzag_from") (equal rtn "rt_ffi_write_zigzag_array")
+      (equal rtn "rt_ffi_write_bytes") (equal rtn "rt_ffi_write_i64_dec")))
 
 ;; True for verified call.rt targets that cannot mutate TC[sandbox] (Tier-1 FFI, read-only scan/string, pure numeric).
 (def xa-air-opt-l-sbpos-rt-pure-p (rtn)
@@ -2109,7 +2110,7 @@
         ((fx= c2 108)
          (or (equal op "l.load") (equal op "l.loadx") (equal op "l.load.imm")
              (equal op "l.lt") (equal op "l.le")))
-        ((fx= c2 109) (or (equal op "l.mul") (equal op "l.mul.ovf")))
+        ((fx= c2 109) (or (equal op "l.mul") (equal op "l.mul.ovf") (equal op "l.memcpy")))
         ((fx= c2 110) (or (equal op "l.ne") (equal op "l.neg") (equal op "l.not") (equal op "l.nop")))
         ((fx= c2 111) (equal op "l.or"))
         ((fx= c2 112) (equal op "l.ptr.to.i64"))
@@ -2211,6 +2212,7 @@
            (equal rtn "rt_ffi_read_i32") (equal rtn "rt_ffi_read_u32") (equal rtn "rt_ffi_write_i32")
            (equal rtn "rt_ffi_read_f64") (equal rtn "rt_ffi_write_f64")
            (equal rtn "rt_ffi_write_leb128") (equal rtn "rt_ffi_write_zigzag")
+           (equal rtn "rt_ffi_write_bytes") (equal rtn "rt_ffi_write_i64_dec")
            (equal rtn "rt_ffi_ptr_add"))
        (put nz-m p1 t))
       (t nz-m))))
@@ -2224,6 +2226,7 @@
       (equal rtn "rt_ffi_read_leb128_to") (equal rtn "rt_ffi_read_zigzag_to") (equal rtn "rt_ffi_read_zigzag_array")
       (equal rtn "rt_ffi_write_leb128") (equal rtn "rt_ffi_write_zigzag")
       (equal rtn "rt_ffi_write_zigzag_from") (equal rtn "rt_ffi_write_zigzag_array")
+      (equal rtn "rt_ffi_write_bytes") (equal rtn "rt_ffi_write_i64_dec")
       (equal rtn "rt_ffi_find_json_special") (equal rtn "rt_ffi_skip_json_ws")))
 
 ;; True when operand `opnd` is a proven fixnum SSA variable under `fix-v` (raw `'imm-i` immediates are never

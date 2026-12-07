@@ -1109,7 +1109,7 @@ fn xav_air_neg_group_22() -> Vec<Val> {
             vec![0, 9],
             vec![70, 2, 0],
             vec![11, 2, 8704],
-            vec![15, 0, "xfn_other"],
+            vec![15, 0, "xfn:other"],
             vec![3, 2, 24, 0],
             vec![71, 208, 2],
             vec![1, 4, 5],
@@ -10682,7 +10682,8 @@ fn xav_air_neg_group_44() -> Vec<Val> {
                             vec![13, 11, 7],
                             vec![5, "ne", ".Lw8x"],
                             vec![1, 10, 7],
-                            vec![7, "xfn_w8c_17f"],
+                            vec![2, 11, 10, 4],
+                            vec![60, 11],
                             vec![0, ".Lw8x"],
                             vec![21]
                         ]
@@ -10725,7 +10726,8 @@ fn xav_air_neg_group_44() -> Vec<Val> {
                             vec![13, 11, 7],
                             vec![5, "ne", ".Lw8x"],
                             vec![1, 10, 7],
-                            vec![7, "xfn_w8c_23f"],
+                            vec![2, 11, 10, 4],
+                            vec![60, 11],
                             vec![0, ".Lw8x"],
                             vec![21]
                         ]
@@ -10780,30 +10782,14 @@ fn xav_air_neg_group_44() -> Vec<Val> {
                         0,
                         80,
                         true,
-                        vec![
-                            vec![0, "xfn_w8c_19a"],
-                            vec![2, 0, 10, 36],
-                            vec![10, 0, 0],
-                            vec![5, "e", ".Lw8a"],
-                            vec![7, "xfn_w8c_19b"],
-                            vec![0, ".Lw8a"],
-                            vec![21]
-                        ]
+                        vec![vec![0, "xfn_w8c_19a"], vec![2, 0, 10, 36], vec![15, 1, "xfn_w8c_19b"], vec![21]]
                     ],
                     vec![
                         "xfn_w8c_19b",
                         0,
                         80,
                         true,
-                        vec![
-                            vec![0, "xfn_w8c_19b"],
-                            vec![2, 0, 10, 36],
-                            vec![10, 0, 0],
-                            vec![5, "e", ".Lw8b"],
-                            vec![7, "xfn_w8c_19a"],
-                            vec![0, ".Lw8b"],
-                            vec![21]
-                        ]
+                        vec![vec![0, "xfn_w8c_19b"], vec![2, 0, 10, 36], vec![15, 1, "xfn_w8c_19a"], vec![21]]
                     ]
                 ]
             ]
@@ -10821,47 +10807,16 @@ fn xav_air_neg_group_44() -> Vec<Val> {
                         0,
                         80,
                         true,
-                        vec![
-                            vec![0, "xfn___air_top_init"],
-                            vec![2, 0, 10, 36],
-                            vec![10, 0, 0],
-                            vec![5, "e", ".Lw8a"],
-                            vec![7, "xfn_w8c_20b"],
-                            vec![0, ".Lw8a"],
-                            vec![21]
-                        ]
+                        vec![vec![0, "xfn___air_top_init"], vec![2, 0, 10, 36], vec![15, 1, "xfn_w8c_20b"], vec![21]]
                     ],
                     vec![
                         "xfn_w8c_20b",
                         0,
                         80,
                         true,
-                        vec![
-                            vec![0, "xfn_w8c_20b"],
-                            vec![2, 0, 10, 36],
-                            vec![10, 0, 0],
-                            vec![5, "e", ".Lw8b"],
-                            vec![7, "xfn___air_top_init"],
-                            vec![0, ".Lw8b"],
-                            vec![21]
-                        ]
+                        vec![vec![0, "xfn_w8c_20b"], vec![2, 0, 10, 36], vec![15, 1, "xfn___air_top_init"], vec![21]]
                     ],
-                    vec![
-                        "xfn_w8c_20",
-                        0,
-                        80,
-                        true,
-                        vec![
-                            vec![0, "xfn_w8c_20"],
-                            vec![14, 11, 7, -4],
-                            vec![13, 11, 7],
-                            vec![5, "ne", ".Lw8x"],
-                            vec![1, 10, 7],
-                            vec![7, "xfn_w8c_20b"],
-                            vec![0, ".Lw8x"],
-                            vec![21]
-                        ]
-                    ]
+                    vec!["xfn_w8c_20", 0, 80, true, vec![vec![0, "xfn_w8c_20"], vec![15, 0, "xfn_w8c_20b"], vec![21]]]
                 ]
             ]
         ),
@@ -11241,7 +11196,9 @@ pub fn xav_air_negative_tests() -> Val {
             xav_air_neg_group_44(),
             xav_air_neg_group_45(),
             xav_air_neg_group_46(),
-            xav_air_negative_tests_r67_tc216()
+            xav_air_neg_group_47(),
+            xav_air_negative_tests_r67_tc216(),
+            xav_air_neg_group_48()
         ],
         None
     )

@@ -673,6 +673,21 @@ pub fn xcl_unit_cases() -> Val {
         vec!["x86-64", "488b07 6651 6658 4885c0 7400 c3", None, "16-bit push"],
         vec!["x86-64", "488b07 51 6658 4885c0 7400 c3", None, "16-bit pop"],
         vec!["x86-64", "488b07 50 5c c3", None, "unbalanced stack pointer"],
+        vec!["x86-64", "62e1fe486f07 c5f877 c3", None, "secret left in xmm16"],
+        vec!["x86-64", "62e1fe486f07 62a17d40efc0 c3", true, ""],
+        vec!["x86-64", "62e1fe496f07 c3", None, "unmodeled EVEX"],
+        vec![
+            "x86-64",
+            "4881ec80000000 62f1fe486f07 62f1fe487f442401 c5fc77 4881c480000000 c3",
+            None,
+            "stack cells hold secret"
+        ],
+        vec![
+            "x86-64",
+            "4881ec80000000 62f1fe486f07 62f1fe487f442401 c5fc77 62f1fe487f842440000000 4881c480000000 c3",
+            true,
+            ""
+        ],
         vec!["aarch64", "010040f9 20005fd6", None, "unmodeled branch"],
         vec!["aarch64", "1e0040f9 c0035fd6", None, "secret link register x30"],
         vec![

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 208 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 233 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3604,4 +3604,327 @@ def xa_air_opt_kb_f64_st_fns(fns, acc):
         return reverse(acc)
     else:
         return xa_air_opt_kb_f64_st_fns(tail(fns), cons(xa_air_opt_kb_f64_fn(head(fns)), acc))
+
+# Key of the struct shape proof list of SSA value `v` in the known-struct map.
+def xa_air_opt_kb_sp_key(v):
+    return (v + " sp")
+
+# Known-struct map (FBIP slot 2) of lowering state `st`, or nil.
+def xa_air_opt_kb_sp_km(st):
+    return xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2)
+
+# Store `val` under key `k` of the known-struct map of `st`.
+def xa_air_opt_kb_sp_put(k, val, st):
+    return xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(k, val, xa_air_opt_kb_sp_km(st)))
+
+# First `n` elements of list `xs` (prepended to `acc` in reverse, then restored).
+def xa_air_opt_kb_sp_take(xs, n: int, acc):
+    if ((not pairp(xs)) or (n <= 0)):
+        return reverse(acc)
+    else:
+        return xa_air_opt_kb_sp_take(tail(xs), al_wrap((n - 1)), cons(head(xs), acc))
+
+# Record proof `(kind nf tag c f)` for SSA value `v`, keeping its 8 newest proofs.
+def xa_air_opt_kb_sp_add(v, kind, nf, tag, c, f, st):
+    if ((not stringp(v)) or (not numberp(nf)) or (not stringp(tag))):
+        return st
+    else:
+        old = xa_sb_get_val(xa_air_opt_kb_sp_key(v), xa_air_opt_kb_sp_km(st))
+        return xa_air_opt_kb_sp_put(xa_air_opt_kb_sp_key(v), cons([kind, nf, tag, c, f], xa_air_opt_kb_sp_take(old, 7, None)), st)
+
+# True when the string `s` is a member of list `xs`.
+def xa_air_opt_kb_sp_mem_p(s, xs):
+    if (not pairp(xs)):
+        return None
+    elif al_equal(head(xs), s):
+        return True
+    else:
+        return xa_air_opt_kb_sp_mem_p(s, tail(xs))
+
+# Block names the `blk-ref` operands of `args` name, directly or one level down (`sw-arm`), prepended to `acc`.
+def xa_air_opt_kb_sp_refs(args, acc):
+    if (not pairp(args)):
+        return acc
+    else:
+        a = head(args)
+        return xa_air_opt_kb_sp_refs(tail(args), (acc if (not pairp(a)) else ((cons(nth(1, a), acc) if stringp(nth(1, a)) else acc) if al_eq(head(a), sym("blk-ref")) else xa_air_opt_kb_sp_refs1(a, acc))))
+
+# Block names of the `blk-ref` elements of the operand list `xs`, prepended to `acc`.
+def xa_air_opt_kb_sp_refs1(xs, acc):
+    if (not pairp(xs)):
+        return acc
+    elif (pairp(head(xs)) and al_eq(head(head(xs)), sym("blk-ref")) and stringp(nth(1, head(xs)))):
+        return xa_air_opt_kb_sp_refs1(tail(xs), cons(nth(1, head(xs)), acc))
+    else:
+        return xa_air_opt_kb_sp_refs1(tail(xs), acc)
+
+# Successor names of a finished block `(name params insts term attrs)`: its terminator's and instructions' block refs.
+def xa_air_opt_kb_sp_succs(fblk):
+    term = nth(3, fblk)
+    return xa_air_opt_kb_sp_inst_refs(nth(2, fblk), (xa_air_opt_kb_sp_refs(xa_air_term_args(term), None) if pairp(term) else None))
+
+# Block refs of every instruction operand list in `insts`, prepended to `acc`.
+def xa_air_opt_kb_sp_inst_refs(insts, acc):
+    if (not pairp(insts)):
+        return acc
+    else:
+        return xa_air_opt_kb_sp_inst_refs(tail(insts), xa_air_opt_kb_sp_refs(xa_air_inst_args(head(insts)), acc))
+
+# Add block `name` as a predecessor of every name in `ss` in map `pm`.
+def xa_air_opt_kb_sp_add_preds(ss, name, pm):
+    if (not pairp(ss)):
+        return pm
+    else:
+        return xa_air_opt_kb_sp_add_preds(tail(ss), name, map_put(pm, head(ss), cons(name, pm.get(head(ss)))))
+
+# Fold finished blocks `fbs` into `(pm . hm)`: predecessor map and handler-block set.
+def xa_air_opt_kb_sp_cfg_add(fbs, pm, hm):
+    if (not pairp(fbs)):
+        return cons(pm, hm)
+    else:
+        fb = head(fbs)
+        return xa_air_opt_kb_sp_cfg_add(tail(fbs), xa_air_opt_kb_sp_add_preds(xa_air_opt_kb_sp_succs(fb), head(fb), pm), (
+            map_put(hm, head(fb), True)
+            if al_truthy(xa_air_opt_kb_sp_mem_p("handler", nth(4, fb)))
+            else hm
+        ))
+
+# Blocks of the finished-block list `fbs` in front of the cell `head`, and whether `head` was reached: `(hit . new)`.
+def xa_air_opt_kb_sp_new_blks(fbs, head_2, acc):
+    if al_eq(fbs, head_2):
+        return cons(True, acc)
+    elif (not pairp(fbs)):
+        return cons(None, acc)
+    else:
+        return xa_air_opt_kb_sp_new_blks(tail(fbs), head_2, cons(head(fbs), acc))
+
+# CFG summary `(head pm hm)` of the finished blocks of `st`, extended from the cached one: `(cfg . st)`.
+def xa_air_opt_kb_sp_cfg(st):
+    fbs = xa_air_l_st_fblks(st)
+    c = xa_sb_get_val(" sp-cfg", xa_air_opt_kb_sp_km(st))
+    if (pairp(c) and al_eq(head(c), fbs)):
+        return cons(c, st)
+    else:
+        nw = xa_air_opt_kb_sp_new_blks(fbs, (head(c) if pairp(c) else None), None)
+        keep = (head(nw) if pairp(c) else None)
+        r = xa_air_opt_kb_sp_cfg_add(tail(nw), (nth(1, c) if al_truthy(keep) else {}), (nth(2, c) if al_truthy(keep) else {}))
+        nc = [fbs, head(r), tail(r)]
+        return cons(nc, xa_air_opt_kb_sp_put(" sp-cfg", nc, st))
+
+# Push the names `ps` onto worklist `wl`, skipping `skip`.
+def xa_air_opt_kb_sp_push(ps, skip, wl):
+    if (not pairp(ps)):
+        return wl
+    elif al_equal(head(ps), skip):
+        return xa_air_opt_kb_sp_push(tail(ps), skip, wl)
+    else:
+        return xa_air_opt_kb_sp_push(tail(ps), skip, cons(head(ps), wl))
+
+# Backward walk from worklist `wl`: true when every path from `entry` into it crosses the edge `c -> f` (any edge
+# into `f` when `c` is nil); fails on `entry`, a handler, a block without predecessors or exhausted fuel.
+def xa_air_opt_kb_sp_walk(wl, vis, c, f, pm, hm, fuel: int):
+    if (not pairp(wl)):
+        return True
+    elif (fuel <= 0):
+        return None
+    else:
+        x = head(wl)
+        if (x in vis):
+            return xa_air_opt_kb_sp_walk(tail(wl), vis, c, f, pm, hm, fuel)
+        elif (x in hm):
+            return None
+        elif al_equal(x, f):
+            return xa_air_opt_kb_sp_walk((tail(wl) if (c is None) else xa_air_opt_kb_sp_push(pm.get(x), c, tail(wl))), map_put(vis, x, True), c, f, pm, hm, al_wrap((fuel - 1)))
+        elif al_equal(x, "entry"):
+            return None
+        elif (not pairp(pm.get(x))):
+            return None
+        else:
+            return xa_air_opt_kb_sp_walk(xa_air_opt_kb_sp_push(pm.get(x), None, tail(wl)), map_put(vis, x, True), c, f, pm, hm, al_wrap((fuel - 1)))
+
+# Whether proof scope `c`/`f` covers the open block of `st`: `(bool . st)`.
+def xa_air_opt_kb_sp_dom_p(c, f, st):
+    b = xa_air_l_st_bname(st)
+    if al_eq(c, sym("all")):
+        return cons(True, st)
+    elif ((not stringp(b)) or
+        (not stringp(f)) or
+        al_truthy(xa_air_opt_kb_sp_mem_p("handler", xa_air_l_st_battrs(st)))):
+        return cons(None, st)
+    elif ((c is None) and al_equal(b, f)):
+        return cons(True, st)
+    else:
+        cr = xa_air_opt_kb_sp_cfg(st)
+        return cons(xa_air_opt_kb_sp_walk([b], {}, c, f, nth(1, head(cr)), nth(2, head(cr)), 256), tail(cr))
+
+# First proof in `ps` of kind `kind` (and shape `nf`/`tag` unless `nf` is nil) covering the open block: `(p . st)`.
+def xa_air_opt_kb_sp_find_loop(ps, kind, nf, tag, st):
+    if (not pairp(ps)):
+        return cons(None, st)
+    else:
+        p = head(ps)
+        if (al_eq(head(p), kind) and
+            ((nf is None) or (al_equal(nth(1, p), nf) and al_equal(nth(2, p), tag)))):
+            dr = xa_air_opt_kb_sp_dom_p(nth(3, p), nth(4, p), st)
+            if al_truthy(head(dr)):
+                return cons(p, tail(dr))
+            else:
+                return xa_air_opt_kb_sp_find_loop(tail(ps), kind, nf, tag, tail(dr))
+        else:
+            return xa_air_opt_kb_sp_find_loop(tail(ps), kind, nf, tag, st)
+
+# First proof of SSA value `v` of kind `kind` covering the open block, as `(proof-or-nil . st)`.
+def xa_air_opt_kb_sp_find(v, kind, nf, tag, st):
+    if stringp(v):
+        return xa_air_opt_kb_sp_find_loop(xa_sb_get_val(xa_air_opt_kb_sp_key(v), xa_air_opt_kb_sp_km(st)), kind, nf, tag, st)
+    else:
+        return cons(None, st)
+
+# `(nf . tag)` of a nullable exact boxed struct guard descriptor `(opt (struct nf tag))`, else nil.
+def xa_air_opt_kb_sp_opt_struct(gk):
+    if (pairp(gk) and al_eq(head(gk), sym("opt"))):
+        d = xa_air_l_gk_opt_inner(gk)
+        if (pairp(d) and al_eq(head(d), sym("struct")) and numberp(nth(1, d)) and stringp(nth(2, d))):
+            return cons(nth(1, d), nth(2, d))
+        else:
+            return None
+    else:
+        return None
+
+# `xa-air-l-finish-args` for a planned call: a covering `st` proof proves an -O2 accessor's argument (a temporary
+# `xa-air-l-sacc-key` entry), and an `sp-call` frame records the proofs the returning call yields.
+def xa_air_opt_kb_sp_call(ctag, cdata, vnames, env, kstk, st):
+    cf = al_eq(ctag, sym("call-fn"))
+    sacc = (xa_air_l_nth_or_nil(cdata, 8) if al_truthy(cf) else None)
+    obj = (
+        head(vnames)
+        if (pairp(sacc) and pairp(vnames) and (tail(vnames) is None) and stringp(head(vnames)))
+        else None
+    )
+    rgs = (xa_air_l_nth_or_nil(cdata, 5) if al_truthy(cf) else None)
+    og = (xa_air_opt_kb_sp_opt_struct(head(rgs)) if (pairp(rgs) and (tail(rgs) is None)) else None)
+    if ((obj is None) and (og is None)):
+        return xa_air_l_finish_args(ctag, cdata, vnames, env, kstk, st)
+    else:
+        nf = (None if (obj is None) else nth(1, sacc))
+        tag = (None if (obj is None) else nth(2, sacc))
+        pr = (
+            cons(None, st)
+            if ((obj is None) or al_truthy(xa_air_l_sacc_proven_p(obj, nf, tag, st)))
+            else xa_air_opt_kb_sp_find(obj, sym("st"), nf, tag, st)
+        )
+        tmp = al_bool((not (head(pr) is None)))
+        k = (None if (obj is None) else xa_air_l_sacc_key(obj))
+        prev = (xa_sb_get_val(k, xa_air_opt_kb_sp_km(st)) if al_truthy(tmp) else None)
+        st1 = (xa_air_opt_kb_sp_put(k, cons(nf, tag), tail(pr)) if al_truthy(tmp) else tail(pr))
+        return xa_air_l_finish_args(
+            ctag,
+            cdata,
+            vnames,
+            env,
+            cons([sym("sp-call"), obj, nf, tag, tmp, og, prev], kstk),
+            st1
+        )
+
+# Resume after a call planned by xa-air-opt-kb-sp-call: drop its temporary accessor proof, then record that the
+# accessor's argument is its struct where the call returned and that a `(? S)` guarded result is nil or an `S`.
+def xa_air_opt_kb_sp_call_done(vres, fr, rem, st):
+    obj = nth(1, fr)
+    og = nth(5, fr)
+    st1 = (xa_air_opt_kb_sp_put(xa_air_l_sacc_key(obj), nth(6, fr), st) if al_truthy(nth(4, fr)) else st)
+    b = xa_air_l_st_bname(st1)
+    ok = (al_eq(head(vres), sym("ok")) and stringp(b))
+    st2 = (
+        xa_air_opt_kb_sp_add(obj, sym("st"), nth(2, fr), nth(3, fr), None, b, st1)
+        if (al_truthy(ok) and stringp(obj))
+        else st1
+    )
+    st3 = (
+        xa_air_opt_kb_sp_add(nth(1, vres), sym("ost"), head(og), tail(og), sym("all"), None, st2)
+        if (al_truthy(ok) and pairp(og))
+        else st2
+    )
+    return xa_air_l_cont(vres, rem, st3)
+
+# Before the branch on `(h.null? v)` closes the open block: a covering `ost` proof of `v` becomes an `st` proof on
+# the edge to the non-nil target `nn-b` (none when both targets coincide).
+def xa_air_opt_kb_sp_narrow(v, nn_b, nil_b, st):
+    if ((not stringp(v)) or
+        al_equal(nn_b, nil_b) or
+        (not stringp(xa_air_l_st_bname(st))) or
+        (xa_sb_get_val(xa_air_opt_kb_sp_key(v), xa_air_opt_kb_sp_km(st)) is None)):
+        return st
+    else:
+        pr = xa_air_opt_kb_sp_find(v, sym("ost"), None, None, st)
+        if (head(pr) is None):
+            return tail(pr)
+        else:
+            return xa_air_opt_kb_sp_add(v, sym("st"), nth(1, head(pr)), nth(2, head(pr)), xa_air_l_st_bname(st), nn_b, tail(pr))
+
+# `(nf . tag)` when `e` is the synthesized boxed struct shape test `(and (__xa_plain_vec_p p) (__xa_b_fx=
+# (__xa_b_vec-len p) K) (__xa_b_eq (__xa_b_vec-ref p 0) (quote TAG)))` of symbol `p` (nf = K - 1), else nil.
+def xa_air_opt_kb_sp_shape(e, p):
+    if (al_truthy(xa_air_proper_list_p(e)) and
+        al_num_eq(xa_list_len(e), 4) and
+        al_eq(head(e), sym("and"))):
+        a = nth(1, e)
+        b = nth(2, e)
+        c = nth(3, e)
+        if (al_equal(a, [sym("__xa_plain_vec_p"), p]) and
+            al_truthy(xa_air_proper_list_p(b)) and
+            al_num_eq(xa_list_len(b), 3) and
+            al_eq(head(b), sym("__xa_b_fx=")) and
+            al_equal(nth(1, b), [sym("__xa_b_vec-len"), p]) and
+            numberp(nth(2, b)) and
+            (not f64p(nth(2, b))) and
+            (nth(2, b) >= 1) and
+            al_truthy(xa_air_proper_list_p(c)) and
+            al_num_eq(xa_list_len(c), 3) and
+            al_eq(head(c), sym("__xa_b_eq")) and
+            al_equal(nth(1, c), [sym("__xa_b_vec-ref"), p, 0]) and
+            al_truthy(xa_air_proper_list_p(nth(2, c))) and
+            al_num_eq(xa_list_len(nth(2, c)), 2) and
+            al_eq(head(nth(2, c)), sym("quote")) and
+            symbolp(nth(1, nth(2, c))) and
+            (not (nth(1, nth(2, c)) is None))):
+            return cons(al_wrap((nth(2, b) - 1)), symbol_to_string(nth(1, nth(2, c))))
+        else:
+            return None
+    else:
+        return None
+
+# Record the shape proof an `if` test `tst` gives its then block `thn-b`: `(or (__xa_b_null p) SHAPE)` proves the
+# value of symbol `p` nil or the struct (`ost`), `SHAPE` alone proves the struct (`st`).
+def xa_air_opt_kb_sp_guard(tst, env, thn_b, st):
+    orp = (
+        (
+            (
+                (
+                    (
+                        al_bool(al_num_eq(xa_list_len(nth(1, tst)), 2)) and
+                        al_eq(head(nth(1, tst)), sym("__xa_b_null"))
+                    )
+                    if al_truthy(xa_air_proper_list_p(nth(1, tst)))
+                    else None
+                )
+                if al_eq(head(tst), sym("or"))
+                else None
+            )
+            if al_num_eq(xa_list_len(tst), 3)
+            else None
+        )
+        if al_truthy(xa_air_proper_list_p(tst))
+        else None
+    )
+    p = (nth(1, nth(1, tst)) if al_truthy(orp) else (nth(1, nth(1, tst)) if (al_truthy(xa_air_proper_list_p(tst)) and al_num_eq(xa_list_len(tst), 4) and pairp(nth(1, tst))) else None))
+    s = (
+        xa_air_opt_kb_sp_shape((nth(2, tst) if al_truthy(orp) else tst), p)
+        if (symbolp(p) and (not (p is None)) and (not al_eq(p, True)))
+        else None
+    )
+    v = (None if (s is None) else xa_sb_get_val(symbol_to_string(p), env))
+    if stringp(v):
+        return xa_air_opt_kb_sp_add(v, (sym("ost") if al_truthy(orp) else sym("st")), head(s), tail(s), None, thn_b, st)
+    else:
+        return st
 

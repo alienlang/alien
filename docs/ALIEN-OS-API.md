@@ -1,7 +1,7 @@
 # AlienOS App API & SDK: Capability-Injected Two-Tier Application Interface
 
-- **Status**: Approved v4.2 (unanimous APPROVE after four rounds of independent review by Opus, Codex and Neon; v4.1 folds in their LOW clarifications; v4.2 records the hardening from the post-implementation adversarial review)
-- **Companion**: [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md) (Layer 0/1/2 architecture and the 15 Layer-0 syscalls) and [`examples/alien_os/README.md`](../examples/alien_os/README.md) (runnable prototype).
+- **Status**: Approved v4.3 (v4.0 reached unanimous APPROVE across independent reviews; v4.1 folded in LOW clarifications; v4.2 recorded post-implementation adversarial hardening; v4.3 records subsequent normative hardening, including canonical bytewise `map-keys` snapshot pagination order, strict `AppSpec.roles` launch intersection, boolean `derive` + explicit `mask` validation, trusted `endpoint-response` `ok` boolean, and staged-transfer sequence reservation / ceiling quarantine)
+- **Companion**: [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md) (Layer 0/1/2 architecture and the 15 Layer-0 syscalls), [`docs/ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md) (18 headline Init-only Lean 4.36.0 invariants, 0 `sorry`, including VFS, launcher, and scheduler rollback theorems T15..T18), and [`examples/alien_os/README.md`](../examples/alien_os/README.md) (runnable prototype).
 - **Scope**: the official programming interface for AlienOS applications (Tier 1), the system and driver interface (Tier 2), a portable reference microkernel, a capability-gated VFS, a stateful kernel-service ABI for multi-domain hosts, a host adapter, and three sample applications.
 - **Invariants**: zero ambient authority; every SDK module except the host adapter compiles under `--caps none`; zero external dependencies; Wave R0 caps (every `lib/**/*.aln` file `<= 2,000` LOC, every function `<= 150` LOC, `max-waivers 0`); general-purpose open-source content only.
 
@@ -58,11 +58,11 @@ Key trust invariants:
 
 ## 2. Module Architecture
 
-- **[`lib/exp/os_sys.aln`](../lib/exp/os_sys.aln)** *(Tier 2 · caps `none`)*: Rights, error codes, 52-bit counters, `Principal`, `OsDriver`, typed wrappers for the 15 syscalls and the service calls.
-- **[`lib/exp/os.aln`](../lib/exp/os.aln)** *(Tier 1 · caps `none`)*: Handles, `AppCtx`, `OsProg` programs, request constructors, sequencing macros, the scheduler `os-run`.
-- **[`lib/exp/os_vfs.aln`](../lib/exp/os_vfs.aln)** *(driver · caps `none`)*: Strict canonicalizer, segment-exact scopes, immutable prefixes, CAS writes, quotas, list-only root.
-- **[`lib/exp/os_ref.aln`](../lib/exp/os_ref.aln), [`lib/exp/os_ref_ipc.aln`](../lib/exp/os_ref_ipc.aln), [`lib/exp/os_ref_life.aln`](../lib/exp/os_ref_life.aln)** *(driver · caps `none`)*:
-  - Reference microkernel: manifest boot, principals, slots, one-shot caps, frames, direct and staged IPC, lifecycle, `framed_ro`, effects, trap dispatcher, launcher.
+- **[`lib/exp/os_sys.aln`](../lib/exp/os_sys.aln)** *(Tier 2 · caps `none`)*: Rights, error codes, 52-bit counters, `Principal`, `OsDriver`, typed wrappers for the 15 syscalls and the service calls, `os-trap` immutability enforcement on failed traps, and zero-cons affine `os-vec-push` (`vec-copy-loop` + `vec-make`, cutting forced GCs by 39.5% on the 40-iteration Wasm32 workload, `68,802 -> 41,606`).
+- **[`lib/exp/os.aln`](../lib/exp/os.aln)** *(Tier 1 · caps `none`)*: Handles, `AppCtx`, `OsProg` programs, request constructors, sequencing macros, role-intersecting launchers (`os-launch` / `os-launch-for`), and the scheduler `os-run` with O(1)-amortized effect/console accumulation (2.54x faster on 1,000-write + 1,000-line runs, 7,133 to 2,808 us/run).
+- **[`lib/exp/os_vfs.aln`](../lib/exp/os_vfs.aln)** *(driver · caps `none`)*: Single-pass strict canonicalizer (`segs-ok-p`), segment-exact scopes, immutable prefixes, order-independent manifest loader (`init-files`), fused 12-guard CAS writes, quotas, list-only root (-73.4% native VFS microbenchmark, 9.91 to 2.64 ms; -53.4% WASI).
+- **[`lib/exp/os_ref.aln`](../lib/exp/os_ref.aln), [`lib/exp/os_ref_index.aln`](../lib/exp/os_ref_index.aln), [`lib/exp/os_ref_ipc.aln`](../lib/exp/os_ref_ipc.aln), [`lib/exp/os_ref_life.aln`](../lib/exp/os_ref_life.aln)** *(driver · caps `none`)*:
+  - Reference microkernel: manifest boot, principals, slots, unified capability index (`ci/slot-valid-p`), one-shot caps, zero-cons shifted 64-entry audit ring (`ref-audit` via `copy-shifted`), affine vector IPC queues with single-pass sorted `evq-merge`, direct and staged IPC with sequence reservation and ceiling quarantine, lifecycle with effect-free recovery hydration under queue pressure, `framed_ro`, effects, trap dispatcher, launcher.
 - **[`lib/exp/os_service.aln`](../lib/exp/os_service.aln)** *(service · caps `none`)*: Pure stateful dispatcher behind `os_k_boot` / `os_k_exec` / `os_k_read`, paginated snapshots.
 - **[`lib/exp/os_host.aln`](../lib/exp/os_host.aln)** *(adapter · caps `!fs-ro !fs !try`)*: Loads a scoped host directory into the reference kernel, runs an app, commits its VFS writes back.
 - **[`examples/alien_os/os_app_driver.aln`](../examples/alien_os/os_app_driver.aln)** *(driver · caps `none`)*: Trap binding for the AlienOS Layer-1 demo kernel (`os_kernel.aln`) and its launcher.
@@ -72,9 +72,9 @@ Dependencies (acyclic): `os_sys <- os <- apps`; `os_sys <- os_vfs <- os_ref <- o
 
 The reference kernel keeps a private [capability index](../lib/exp/os_ref_index.aln) on live state:
 
-- Derive quota checks, durable receive lookups, and selection of the oldest invalid unreserved slot no longer sort or scan the capability table.
+- Derive quota checks, durable receive lookups, and selection of the oldest invalid unreserved slot no longer sort or scan the capability table, and `ref-slot-valid-p` delegates directly to `ci/slot-valid-p` so validity scans avoid allocating error strings.
 - Revocation visits the affected slots and their descendants, and changing eviction eligibility can walk the ordered queue (at most 512 slots).
-- The index is excluded from service replies and diagnostic snapshots (which are not kernel checkpoints); a low-level state without a matching index falls back to the original table checks.
+- The index is excluded from service replies and diagnostic snapshots (which are not kernel checkpoints); a low-level state without a matching index falls back to the original table checks. Indexed vs unindexed differential verification passes with 0 diffs across 106,237 transitions. (Published suite baselines in `bench/alien_os/results.json` remain the archived reference capture; latest code timings reflect these optimizations separately.)
 
 ---
 
@@ -136,7 +136,7 @@ Ids, epochs, generations, revisions, ticks, sequence numbers, boot ids and reque
   - On failure (`ok = nil`) it MUST return the input `kst` unchanged, with no exception (drivers whose native kernel logs denials discard that state).
   - An operation whose *outcome* is an unexpected state change (a quarantined staged commit, section 6.2; a recovery ending in `FAILED`, section 8) is reported as success with a structured outcome map.
 - **`drain`**: returns and clears the pending effect records (section 9.2).
-- **`os-trap`**: validates the result shape; a malformed driver result becomes `ERR_STATE` with the input state.
+- **`os-trap`**: validates the result shape and enforces input `kst` immutability on failed driver traps; a malformed driver result becomes `ERR_STATE` with the original input state unchanged.
 
 ---
 
@@ -155,8 +155,9 @@ Ids, epochs, generations, revisions, ticks, sequence numbers, boot ids and reque
 - **Combinators**: `(os-do req k)` builds a step; `(os-exit code msg)` ends the program.
   - `(os-let ((x req) ...) body...)` binds each successful value in sequence and exits with code `1` and the error on the first failure.
   - `(os-try (r req) body...)` binds the full `OsRes` so the app can handle expected errors (used by the negative proofs in section 12).
-- **Scheduler**: `(os-run drv kst launch spec fuel) -> RunOut` (`code`, `console`, `kst'`, `effects`, `steps`). Each step costs one unit of `fuel` (default 10,000); exhaustion ends the run with `ERR_LIMIT`. `launch` maps each role to `#(principal bag)`.
-- **Context**: an `AppCtx` is data containing launch arguments (never authority), the role name, and the role's CapBag.
+- **Scheduler**: `(os-run drv kst launch spec fuel) -> RunOut` (`code`, `console`, `kst'`, `effects`, `steps`). Each step costs one unit of `fuel` (default 10,000); exhaustion ends the run with `ERR_LIMIT`. `launch` maps each role to `#(principal bag borrowed)`. `os-run` intersects `launch` strictly with `spec.roles` (`build-roles`), and `os-launch-for` filters undeclared host rows before deriving any capabilities; invalid rows or grants (including non-boolean `derive` values or missing explicit `mask`) roll back atomically to the pre-launch `kst` (formalized in Lean 4 T17 [`launch_role_intersection_containment`](ALIEN-OS-FORMAL.md#wave-910-vfs-launcher--scheduler-rollback-invariants-t15-through-t18-kernelinvariantslean)).
+- **Atomic step rollback & O(1)-amortized accumulation**: `trap`, `run-loop`, `oneshot-dir` (when `cap_derive` fails after `fs_stat`), and two-trap `advance` (`yield` followed by `clock_ns`) roll back atomically to pre-step state and pre-step effects on any failure or `> 1,024` effect-log overflow (formalized in Lean 4 T18 [`atomic_step_rollback_consistency`](ALIEN-OS-FORMAL.md#wave-910-vfs-launcher--scheduler-rollback-invariants-t15-through-t18-kernelinvariantslean)). Effects and console chunks use O(1)-amortized reversed-list accumulation (`push-effects`, `rev-list-to-vec`) without redundant bag-name sorting (2.54x faster on 1,000-write + 1,000-line runs: 7,133 to 2,808 us/run). `os-arg-or` guards `i >= 0` before indexing launch args.
+- **Context**: an `AppCtx` is data containing launch arguments (never authority), the role name, and the role's CapBag. Handle registry keys (`hkey`) use length-prefixed injective field encoding (`enc-field`) to prevent delimiter collisions.
 - **Fault boundary**: a runtime error raised by app code itself (for example a type error on a value it built) aborts the whole run like a domain fault; the pure scheduler has no catch boundary, so launchers hosting untrusted apps run them behind an effectful `xa-try` boundary.
 - **Request allowlist**:
   - The scheduler accepts only the Tier 1 ops of sections 4.4 to 4.7 and `switch-role`, each with a fixed argument schema and required handle kinds and rights (list below).
@@ -219,7 +220,7 @@ Scheduler enforcement is trusted because the scheduler, not the app, holds the r
 
 ### 4.6 os-clock, os-console
 
-- `(os-now clock)` (`R`) returns `clock_ns`. `(os-advance clock n)` (`X`, `1 <= n <= 10^6`) yields `n` ticks and returns the new time. `(os-timer clock n)` (`X`) returns `Timer(now + n)`; `(os-timer-due clock timer)` (`R`) returns a bool. One tick is one virtual millisecond.
+- `(os-now clock)` (`R`) returns `clock_ns`. `(os-advance clock n)` (`X`, `1 <= n <= 10^6`) yields `n` ticks and returns the new time (rolling back atomically if `clock_ns` fails after `yield`). `(os-timer clock n)` (`X`) checks that `now + n` fits the 52-bit counter bound (`ERR_LIMIT` on overflow) and returns `Timer(now + n)`; `(os-timer-due clock timer)` (`R`) returns a bool. One tick is one virtual millisecond.
 - `(os-print con s)` / `(os-println con s)` (`W`) append to the run's console (bounded to 64 KiB, `ERR_LIMIT` beyond). `(os-console-text con)` (`W`) returns the captured text. Output never reaches a host stream from inside an app; `RunOut.console` carries it to the launcher.
 
 ### 4.7 os-cap
@@ -230,7 +231,7 @@ Scheduler enforcement is trusted because the scheduler, not the app, holds the r
   - On a `DirCap`, `arg` is a relative path; the scheduler stats it through the durable parent slot and returns a one-shot `FileCap` carrying that `rev` (`create = t` when absent), so the single read or CAS write needs no further stat.
   - On a `TxCap`, `arg` is a `FrameCap` and the result is a one-shot `TxCap`.
 - `(os-revoke-slot h)` revokes `h`'s slot and, through the ancestor rule, all descendants; `(os-revoke-obj h)` (needs `K` and an unnarrowed prefix) bumps the object epoch.
-  - A handle the launcher passed through without deriving (a *borrowed* slot such as a service's manifest receive slot) cannot be revoked by the app (`ERR_PERM`); only launcher-derived slots belong to the app's lifecycle.
+  - A handle the launcher passed through without deriving (a *borrowed* slot such as a service's manifest receive slot) cannot be revoked by the app (`ERR_PERM`); borrowed authority is keyed run-wide by `(principal, kernel slot)` (`borrow-key`, rejecting legacy or delimiter-containing slot strings), so only launcher-derived slots belong to the app's lifecycle.
 - `(os-inspect h)` returns `{slot, obj, rights, prefix, valid, reason}` for a slot the caller owns. `(os-inspect-domains insp)` returns `{name, state, gen, restarts, sup}` rows.
 
 ---
@@ -321,7 +322,7 @@ Frame states: `owned`, `queued`, `staged`, `free`, `reclaimed`. A channel object
 `ipc_send_move(slot, handle, dst)` validates preconditions, commits atomically, and delivers via `ipc_recv`:
 
 - **Preconditions**: live principal; sender slot valid with `S` (one-shot: `arg == handle`); `handle` is current, owned by caller, state `owned` (tombstoned id: `ERR_MOVED`); `dst != caller` (`ERR_ARG`); `dst` in `allowed_dst` (`ERR_DST`).
-- **Size & queue bounds**: payload `<= max_bytes` (`ERR_SIZE`); queue not full and `moves + 2 <= 2^52 - 1` (`ERR_LIMIT`).
+- **Size & queue bounds**: payload `<= max_bytes` (`ERR_SIZE`); queue not full, `moves + 2 <= 2^52 - 1`, and `next_ipc + map-len(xfers) < 2^52 - 1` (`send-seq-room-p`, reserving one sequence number per outstanding staged transfer; `ERR_LIMIT` beyond).
 - **Receiver check**: `dst` is `RUNNING` and holds a valid durable `V` slot on the same channel object (`ERR_PERM`; this discloses to a sender with `S` whether a listed destination can receive, accepted since `allowed_dst` is already known).
 - **Atomic commit**: tombstones the handle, increments `moves + 1`, sets `owner = dst` and `state = queued`, and appends `(seq, fid, dst)` to the channel queue.
 - **Queued frames**: inaccessible while queued (`frame_read`, `ipc_send_move`, `ipc_release_frame`, `mem_unmap` fail `ERR_STATE` for `dst` and `ERR_MOVED` for the sender's old handle).
@@ -331,14 +332,14 @@ Frame states: `owned`, `queued`, `staged`, `free`, `reclaimed`. A channel object
 
 For hosts that move the backing memory externally (a `Transferable` buffer between Workers, or DMA):
 
-1. **`ipc_reserve_move(slot, handle, dst)`**: runs every direct-move check, tombstones the handle, sets `state = staged`, records `{xfer, fid, src, src_gen, dst, dst_gen, chan, chan_epoch, slot, slot_epoch}` (`slot_epoch` after any one-shot consumption), and reserves one queue entry.
+1. **`ipc_reserve_move(slot, handle, dst)`**: runs every direct-move check (including `send-seq-room-p` sequence headroom reservation so a valid reservation can always commit), tombstones the handle, sets `state = staged`, records `{xfer, fid, src, src_gen, dst, dst_gen, chan, chan_epoch, slot, slot_epoch}` (`slot_epoch` after any one-shot consumption), and reserves one queue entry.
    - `owner` stays `src` while staged, but every sender handle fails `ERR_MOVED`. Returns transfer id `x:fid@k` (separate namespace from handle ids) and emits `ipc_transfer`.
 2. **External move**: the broker performs the external move only after reserve succeeded.
 3. **`ipc_commit_detach(xfer)`**:
    - **Pre-ownership checks** (fail retryably with state unchanged and frame still `staged`): invalid principal (`ERR_PRINCIPAL`), caller other than the reserving instance or unknown/foreign id (`ERR_PERM` / `ERR_STATE`), or full effect queue (`ERR_LIMIT`).
-   - **Re-validation**: recorded sender slot and ancestors pass rule 2 (a one-shot slot whose only change is this reservation's consumption, detected via `slot_epoch`, counts as active) and still carry `S`; `dst` is `RUNNING` with `gen == dst_gen` and a valid durable `V` slot; channel epoch unchanged.
-   - **On pass**: atomically sets `owner = dst`, `state = queued`, `moves + 1`, turns the reservation into `(seq, fid, dst)`, and returns `{outcome: "committed", seq}`.
-   - **On failure**: moves the frame to kernel custody (`state = reclaimed`, payload cleared, reservation dropped, effect `ipc_quarantine`) and **succeeds** with `{outcome: "quarantined", error}` so there is never a second owner.
+   - **Re-validation**: recorded sender slot and ancestors pass rule 2 (a one-shot slot whose only change is this reservation's consumption, detected via `slot_epoch`, counts as active) and explicitly still carry the `SEND` right (`ERR_RIGHTS` otherwise); `dst` is `RUNNING` with `gen == dst_gen` and a valid durable `V` slot; channel epoch unchanged.
+   - **On pass**: if `next_ipc` is at the 52-bit ceiling (possible only on legacy overcommitted states), fails retryably with `ERR_LIMIT`; otherwise atomically sets `owner = dst`, `state = queued`, `moves + 1`, turns the reservation into `(seq, fid, dst)`, and returns `{outcome: "committed", seq}`.
+   - **On failure**: moves the frame to kernel custody (`state = reclaimed`, payload cleared, reservation dropped, effect `ipc_quarantine`) without consuming an IPC sequence number (so ceiling states can still quarantine), and **succeeds** with `{outcome: "quarantined", error}` so there is never a second owner.
 4. **`ipc_abort_move(xfer)`** (sender principal, only while `staged`): atomically deletes the transfer record, releases its reserved queue entry, and sets `state = owned` under fresh handle `fid@(k+1)` (`moves + 1`).
    - A successful or quarantining commit likewise retires the transfer id; replaying a retired id fails `ERR_STATE` with no change.
    - The broker MUST only abort when it has not started the external move (a broker obligation the kernel cannot observe).
@@ -366,8 +367,8 @@ When a domain begins crashing:
 
 ### 7.1 Canonical Paths
 
-- **Syntax**: Absolute `/` or `/seg(/seg)*`; relative `seg(/seg)*`. Each `seg` is 1..255 bytes of printable ASCII (`0x20..0x7e`), none `/` or `\`, and not `.` or `..`; total `<= 1024` bytes, `<= 32` segments.
-- **Rejection & containment**: the canonicalizer **rejects** (never rewrites) anything else (`..`, `.`, `//`, trailing `/`, NUL or control bytes). Containment is segment-exact: `p` is under `q` iff `q == "/"`, `p == q`, or `p` starts with `q + "/"`.
+- **Syntax**: Absolute `/` or `/seg(/seg)*`; relative `seg(/seg)*`. Each `seg` is 1..255 bytes of printable ASCII (`0x20..0x7e`), none `/` or `\`, and not `.` or `..`; total `<= 1024` bytes, `<= 32` segments. Validated in a single pass (`segs-ok-p`).
+- **Rejection & containment**: the canonicalizer **rejects** (never rewrites) anything else (`..`, `.`, `//`, trailing `/`, NUL or control bytes). Containment is segment-exact: `p` is under `q` iff `q == "/"`, `p == q`, or `p` starts with `q + "/"`. Manifest initialization (`init-files`) checks ancestor conflicts against the whole input map in one pass (proved order-independent in Lean 4 T15 [`vfs_ancestor_conflict_order_independent`](ALIEN-OS-FORMAL.md#wave-910-vfs-launcher--scheduler-rollback-invariants-t15-through-t18-kernelinvariantslean)), and fused 12-guard `os-vfs-write` guarantees zero mutation on rejection (Lean 4 T16 [`vfs_write_no_mutation_on_reject_and_quota`](ALIEN-OS-FORMAL.md#wave-910-vfs-launcher--scheduler-rollback-invariants-t15-through-t18-kernelinvariantslean)); together these single-pass paths cut pure VFS microbenchmark latency by 73.4% natively (9.91 to 2.64 ms) and 53.4% under WASI.
 
 ### 7.2 Mounts, Quotas & Root
 
@@ -392,7 +393,7 @@ All `fs_*` ops require a VFS slot whose prefix contains `path` (segment-exact): 
   - `RUNNING` -> `QUIESCING`: `gen + 1` (exhausted: `FAILED`); section 6.4 frame handling; effect `crash_domain`.
   - `QUIESCING` or `RECOVERING` -> `FAILED`: a crash during recovery is terminal; effect `fail_domain`.
 - **`domain_begin_recovery dom`** *(`init` only)*:
-  - `QUIESCING` -> `RECOVERING` or `FAILED`: if `restarts >= restart_budget` (default 8), transitions to `FAILED` with effect `fail_domain` and result `{outcome: "FAILED"}`; otherwise hydrates and returns `{outcome: "RECOVERING"}`.
+  - `QUIESCING` -> `RECOVERING` or `FAILED`: if `restarts >= restart_budget` (default 8), requires effect-queue room (`ERR_LIMIT` if full) and transitions to `FAILED` with effect `fail_domain` and result `{outcome: "FAILED"}`; otherwise hydrates without emitting an effect record and returns `{outcome: "RECOVERING"}` even under effect-queue pressure.
 - **`domain_finish_respawn dom`** *(`init` only)*:
   - `RECOVERING` -> `RUNNING`: `restarts + 1`; returns the new `Principal`; effect `respawn_domain`.
 - **`domain_fail dom`** *(`init` only)*:
@@ -447,7 +448,7 @@ Reference kernel bounds (manifest may lower them): domains `<= 64`, objects `<= 
 (os-service-read svc req-id endpoint)      -> #(status response-json) ; read-only
 ```
 
-- `svc` holds the kernel state, boot inputs, sticky latch bit, `last_req_id` (initially `-1`), and a ring of the last 64 responses, each recorded with its submitting endpoint.
+- `svc` holds the kernel state, boot inputs, sticky latch bit, `last_req_id` (initially `-1`), and a ring of the last 64 responses, each recorded with its submitting endpoint and a trusted `ok` boolean (checked via shared `endpoint-response` on lifecycle refreshes instead of substring-scanning JSON).
 - A failed boot (invalid `boot_id` or manifest) returns an **unbooted** `svc`, so `exec` answers `-5` and a corrected boot is accepted.
 - Live multi-domain binaries built on this service must never export the stateless `os_step_json`; [`examples/alien_os/os_wasm.aln`](../examples/alien_os/os_wasm.aln) keeps `os_boot_json` / `os_step_json` for the existing single-user demo only.
 - `endpoint` is an opaque id supplied only by the trusted broker (never parsed from the request): exec records it with the response, and read answers `-2` unless the reading endpoint matches.
@@ -478,7 +479,7 @@ Reference kernel bounds (manifest may lower them): domains `<= 64`, objects `<= 
   - Needs a valid `R` slot on a `sysinfo` object (granted to operators by the default manifest), giving global *metadata* visibility; only `caps` is filtered for non-operators.
   - Tables & schemas: `domains {name, state, gen, restarts, sup}`, `objects {id, kind, name, epoch, active}`, `caps {id, obj, owner, rights, prefix, flags, valid}` (own slots for non-operators), `frames {id, owner, state, moves, size}`, `vfs {path, rev, size}`, `audit {seq, line}`.
   - Rows never include file contents, frame payloads, or labels.
-  - Pagination: rows in id order after cursor `after` (`""` for start), whole rows per `< 8 KiB` JSON page returning `{rows, next}` (`null` at end). Printable-ASCII paths (section 7.1) at most double on JSON escaping, keeping every row `< 2.5 KiB` so every page makes progress.
+  - Pagination: rows in canonical bytewise `map-keys` order after cursor `after` (`""` for start), using cursor-first lazy row projection (`page` / `page-table`) that stops at the `< 8 KiB` JSON envelope bound (-34.7% first-page snapshot latency, 102.46 to 66.94 us/req), returning `{rows, next}` (`null` at end). Printable-ASCII paths (section 7.1) at most double on JSON escaping, keeping every row `< 2.5 KiB` so every page makes progress.
 
 ### 10.3 Kernel Compartment (State Ownership) & Deliverable Scope
 
@@ -534,22 +535,23 @@ The manifest is parsed with `json/parse-unique` (duplicate keys rejected), and n
   - Staged IPC, one-shot derive, derive with a non-`/` prefix, `mem_unmap`, `ipc_release_frame`, `dma_alloc_pinned`, `irq_*`, `domain_spawn`, `latch_ro`, and lifecycle service calls except `domain_kill` (mapped to `os-crash-domain`, which restarts immediately).
   - `dom_info` is served from the demo domain table for an API-level `InspectCap`.
 - **Launch & limits**:
-  - Shell-hosted apps run in `shell` with loader-derived slots (e.g. `root` is a fresh `RWG` child of `c1`, never `c1` itself; `tx` is a fresh `S` child of `c7`); `app-pipe`'s worker runs in `ramfs` with a handle on its existing `V` slot `c4`.
+  - Shell-hosted apps run in `shell` with loader-derived slots (e.g. `root` is a fresh `RWG` child of `c1`, never `c1` itself; `tx` is a fresh `S` child of `c7`); `app-pipe`'s worker runs in `ramfs` with a handle on its existing `V` slot `c4`. `aod-launch-rows` returns `nil` on empty role lists, and `os_shell.aln` derives `aod-wrap` run domains from the admitted launch rows' principals while short-circuiting empty-role specs with zero caps.
+  - Multi-page `mem_alloc_pages` checks every `os-frame-alloc` call so crossing the 9-digit snapshot ID ceiling (`< 10^9`) rolls back atomically with zero leaked frames; `map-err` passes canonical Tier 2 registry error codes verbatim. `os_kernel.aln` enforces 9-digit snapshot ID ceilings (`< 10^9`) on caps, frames, and crashes, `0..255` rights masks, 1..64 B frame labels, 4096 B payloads, UTF-8 continuation-safe 256 B audit truncation (`utf8-safe-cut`), and `exp.os_vfs`-backed RamFS canonical paths, list-only root, file/dir non-overlap, and 64 KiB / 256-file / 512 KiB quotas.
   - The registry keeps every other slot unreachable from the app, and every state stays a valid `os_wasm.aln` snapshot.
-  - Disclosed limits: the demo IPC log keeps 20 entries (at most the last 20 moves are receivable), and demo frames allocate without eviction.
+  - Disclosed limits: the demo IPC log keeps 20 entries (at most the last 20 moves are receivable), and demo frames allocate without eviction up to the 9-digit snapshot ID ceiling.
 
 ### 11.3 Host Adapter
 
 `(os-host-run root spec args rights)` (`!fs-ro !fs !try`):
 
 1. **Scoped load into `/host`**:
-   - Resolves `root` canonically and loads at most 192 regular files (leaving 64 creatable entries under `max_files` 256), each `<= 64 KiB`, total `<= 4 MiB`, mounted at `/host` in a fresh reference kernel (`quota_total` 4 MiB).
-   - Skips hidden entries (names starting with `.`, as `exp.fs_safe/walk-files-safe` does), symlinks, special files, and non-printable-ASCII names (reported, never loaded, preventing macOS Unicode normalization aliases).
+   - Resolves `root` canonically and loads at most 192 accepted regular files (counting only accepted files against the 192-file / 4 MiB quota, leaving 64 creatable entries under `max_files` 256), each `<= 64 KiB`, total `<= 4 MiB`, mounted at `/host` in a fresh reference kernel (`quota_total` 4 MiB).
+   - Skips hidden entries (names starting with `.`, as `exp.fs_safe/walk-files-safe` does), symlinks, special files, and non-printable-ASCII names (reported, never loaded, preventing macOS Unicode normalization aliases), and fails closed on unreadable directories (`search-without-read-p`) and `lstat` errors (`dir-entry-err`).
    - Re-validates every relative path with the canonicalizer and fails closed if two paths collide under ASCII case folding.
-2. **Run**: executes the app with the scheduler; `root` is a `DirCap` on `/host` with rights `rights` (for example `R` or `RWG`), plus `console`.
+2. **Run**: executes the app with the scheduler (`launch-rows` binds only roles declared in `AppSpec.roles`); `root` is a `DirCap` on `/host` with rights `rights` (for example `R` or `RWG`), plus `console`.
 3. **All-or-nothing per-file commit (exit code `0` only; nonzero commits nothing)**:
    - Commits the final content of every path named by a `vfs_write` effect (`root/a/b` for `/host/a/b`; effects outside `/host` cannot occur and are ignored).
-   - Refuses per path (`ERR_PATH` in the report): hidden segments, any parent that is a symlink or non-directory, case-fold aliases of existing entries, non-regular targets, and existing host files that were not loaded (preventing a VFS create from clobbering a skipped oversized file).
+   - Refuses per path (`ERR_PATH` in the report): hidden or empty segments anywhere across the full path (`has-hidden-segment-p`, `path-entry-err`), any parent that is a symlink or non-directory, case-fold aliases of existing entries (including exact loaded targets), non-regular targets, and existing host files that were not loaded (preventing a VFS create from clobbering a skipped oversized file).
    - Re-resolves targets with `exp.fs_safe` (rejecting paths outside `root` or case-fold collisions), creates missing parent directories under `root` after the same check, and writes with `exp.sh` `write-atomic`; returns per-path success or error.
 4. **Concurrency**: commit is advisory against concurrent host writers (the same TOCTOU disclosure as `exp.fs_safe`).
 
@@ -559,7 +561,7 @@ Unreadable files are skipped and reported, never fatal. Returns `#(exit-code con
 
 - `examples/alien_os/os_shell.aln` adds `apps` (registered apps with roles and grants) and `run <app> [args]`.
   - Also adds `(os-exec-cmd-fx st line) -> #(st output effects)`, returning structured effects for every command (`crash` -> `crash_domain`, `write` -> `vfs_write`, `reset` -> `reboot`, `run` forwards app effects). `os-exec-cmd` is unchanged.
-- `os_wasm.aln` needs no ABI change: `run` executes inside `os_step_json`. The browser demo gains an "SDK Apps" scenario button and help text. `test_os_wasm.aln` runs all three apps inside the compiled Wasm.
+- `os_wasm.aln` keeps its existing JSON snapshot ABI (`run` executes inside `os_step_json`) and rejects null output pointers with nonzero capacity (`-1`) while keeping zero-capacity (`out-cap == 0`) size probes and 0-import determinism. The browser demo gains an "SDK Apps" scenario button and help text. `test_os_wasm.aln` runs all three apps inside the compiled Wasm. On the 40-iteration workload, zero-cons affine `os-vec-push` cut forced GCs by 39.5% (`68,802 -> 41,606`); `tests/os_wasm_live_test.aln` was then scaled up to 60 stateful iterations (continuing up to 80 if needed) to keep forced GCs above the `>= 60,000` live stress floor (`63,120-68,807` real forced GCs) with reset-survival verification.
 
 ---
 
@@ -584,7 +586,7 @@ Apps import only `exp.os` and `exp.str`. The test suite checks the import list a
 | File | Target LOC |
 |---|---|
 | `lib/exp/os_sys.aln`, `lib/exp/os.aln`, `lib/exp/os_vfs.aln` | ~250, ~700, ~250 |
-| `lib/exp/os_ref.aln`, `os_ref_ipc.aln`, `os_ref_life.aln` | ~700, ~500, ~500 |
+| `lib/exp/os_ref.aln`, `os_ref_index.aln`, `os_ref_ipc.aln`, `os_ref_life.aln` | ~700, ~350, ~500, ~500 |
 | `lib/exp/os_service.aln`, `lib/exp/os_host.aln` | ~450, ~250 |
 | `examples/alien_os/os_app_driver.aln`, `os_apps.aln` | ~450, ~200 |
 | `tests/os_app_api_test.aln` | ~700 |
@@ -593,7 +595,7 @@ Verification gates:
 
 - **`tests/os_app_api_test.aln`**: reference driver, scheduler registry and forgery rejection, service ABI (pre/post-commit and reboot replay), host adapter over a scoped temp dir, and the demo driver via a child run of `examples/alien_os/test_os_apps.aln`.
   - Covers positive/negative cases for derive widening (rights and prefix), one-shot delegation/consumption, traversal, RO denial, CAS, quotas, immutable prefixes, direct and staged use-after-move, slot/object/generation revocation, lifecycle, `framed_ro`, snapshot auth, 52-bit limits, and `--caps none`.
-- **Additional suites & lints**: `test_os_native.aln`, `test_os_fuzz.aln`, `test_os_wasm.aln`, `alien-fmt --check`, `alien-test --only 0`, `sync-doc-links.aln --check`, and `node --check`.
+- **Additional suites & lints**: `test_os_native.aln`, `test_os_fuzz.aln`, `test_os_wasm.aln`, `tests/os_wasm_live_test.aln` (60-iteration GC-pressure stress), `tests/run_os_formal_test.aln` (18 headline Lean 4 invariants, 0 `sorry`; see [`docs/ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md)), `alien-fmt --check`, `alien-test --only 0`, `sync-doc-links.aln --check`, and `node --check`.
 
 ---
 

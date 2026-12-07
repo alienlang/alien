@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 96 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 105 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -930,6 +930,101 @@ def xa_obj_elf_filter_locals(defs, gseen, acc):
         nm = xa_obj_sym_name(d)
         return xa_obj_elf_filter_locals(tail(defs), gseen, (acc if ((nm in gseen) or al_truthy(xa_obj_elf_private_lbl_p(nm))) else cons(d, acc)))
 
+# True for a `func` symbol in .text that names a code entry (not a `.L*` block or private label).
+def xa_obj_elf_entry_func_p(d):
+    nm = xa_obj_sym_name(d)
+    return (
+        al_bool(al_num_eq(xa_obj_elf_sym_type(xa_obj_sym_kind(d)), 2)) and
+        (
+            al_bool(al_num_eq(xa_obj_elf_sec_shndx(xa_obj_sym_sec(d)), 1)) and
+            (stringp(nm) and al_bool((not ((al_len(nm) >= 1) and al_num_eq(al_at(nm, 0), 46)))))
+        )
+    )
+
+# Offsets of the code-entry `func` symbols of `defs`, prepended to `acc`.
+def xa_obj_elf_func_offs(defs, acc):
+    if (defs is None):
+        return acc
+    elif al_truthy(xa_obj_elf_entry_func_p(head(defs))):
+        return xa_obj_elf_func_offs(tail(defs), cons(xa_obj_sym_off(head(defs)), acc))
+    else:
+        return xa_obj_elf_func_offs(tail(defs), acc)
+
+# Merge two ascending integer lists, dropping duplicates.
+def xa_obj_elf_merge_ints(a, b, acc):
+    if (a is None):
+        return xa_rev_prepend(acc, b)
+    elif (b is None):
+        return xa_rev_prepend(acc, a)
+    elif (head(a) < head(b)):
+        return xa_obj_elf_merge_ints(tail(a), b, cons(head(a), acc))
+    elif (head(a) > head(b)):
+        return xa_obj_elf_merge_ints(a, tail(b), cons(head(b), acc))
+    else:
+        return xa_obj_elf_merge_ints(tail(a), tail(b), cons(head(a), acc))
+
+# One pairwise merge pass over a list of ascending runs.
+def xa_obj_elf_merge_runs(runs, acc):
+    if (runs is None):
+        return reverse(acc)
+    elif (tail(runs) is None):
+        return reverse(cons(head(runs), acc))
+    else:
+        return xa_obj_elf_merge_runs(tail(tail(runs)), cons(xa_obj_elf_merge_ints(head(runs), head(tail(runs)), None), acc))
+
+# Bottom-up merge sort of a run list down to one ascending run.
+def xa_obj_elf_sort_runs(runs):
+    if (runs is None):
+        return None
+    elif (tail(runs) is None):
+        return head(runs)
+    else:
+        return xa_obj_elf_sort_runs(xa_obj_elf_merge_runs(runs, None))
+
+# Ascending, duplicate-free copy of the integer list `xs` (singleton runs merged bottom-up).
+def xa_obj_elf_sort_ints(xs):
+    return xa_obj_elf_sort_runs(xa_obj_elf_singletons(xs, None))
+
+# The singleton runs `((x) ...)` of list `xs`.
+def xa_obj_elf_singletons(xs, acc):
+    if (xs is None):
+        return acc
+    else:
+        return xa_obj_elf_singletons(tail(xs), cons([head(xs)], acc))
+
+# Map each offset of ascending list `starts` to the next one, the last to `end`.
+def xa_obj_elf_next_map(starts, end, m):
+    if (starts is None):
+        return m
+    elif (tail(starts) is None):
+        return map_put(m, head(starts), end)
+    else:
+        return xa_obj_elf_next_map(tail(starts), end, map_put(m, head(starts), head(tail(starts))))
+
+# `defs` with every zero-size code-entry `func` symbol sized up to the next code entry (or the end of .text), the
+# extent its DWARF `DW_AT_high_pc` covers; sized symbols, objects and block labels are kept as they are.
+def xa_obj_elf_size_funcs(defs, nxt, acc):
+    if (defs is None):
+        return reverse(acc)
+    else:
+        d = head(defs)
+        nx = (
+            nxt.get(xa_obj_sym_off(d))
+            if (al_equal(xa_obj_sym_size(d), 0) and al_truthy(xa_obj_elf_entry_func_p(d)))
+            else None
+        )
+        return xa_obj_elf_size_funcs(tail(defs), nxt, cons(
+            (
+                xa_append_fast(
+                    [nth(0, d), nth(1, d), nth(2, d), (nx - xa_obj_sym_off(d)), nth(4, d)],
+                    tail(tail(tail(tail(tail(d)))))
+                )
+                if (numberp(nx) and (nx > xa_obj_sym_off(d)))
+                else d
+            ),
+            acc
+        ))
+
 # Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 # Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 def xa_obj_elf_emit(bundle):
@@ -958,7 +1053,8 @@ def xa_obj_elf_emit(bundle):
     local_m = xa_obj_elf_index_locals(local_defs, text_sz, data_sz, bss_sz, {})
     gseen = xa_obj_elf_check_globals(global_defs, text_sz, data_sz, bss_sz, {})
     __2 = xa_obj_elf_check_exts(ext_syms, gseen)
-    emit_locals = xa_obj_elf_filter_locals(local_defs, gseen, None)
+    nxt = xa_obj_elf_next_map(xa_obj_elf_sort_ints(xa_obj_elf_func_offs(local_defs, xa_obj_elf_func_offs(global_defs, None))), text_sz, {})
+    emit_locals = xa_obj_elf_size_funcs(xa_obj_elf_filter_locals(local_defs, gseen, None), nxt, None)
     str_st0 = [{}, 1, [bytes_byte(0)], 1, None]
     sym0 = (
         lambda __th_1:
@@ -975,7 +1071,7 @@ def xa_obj_elf_emit(bundle):
     )([None, 0, None])
     loc_r = xa_obj_elf_emit_def_syms_blk(emit_locals, 0, sym0, str_st0)
     first_global = al_wrap((4 + xa_list_len(emit_locals)))
-    glob_r = xa_obj_elf_emit_def_syms_blk(global_defs, 1, head(loc_r), tail(loc_r))
+    glob_r = xa_obj_elf_emit_def_syms_blk(xa_obj_elf_size_funcs(global_defs, nxt, None), 1, head(loc_r), tail(loc_r))
     ext_start = al_wrap((first_global + xa_list_len(global_defs)))
     ext_r = xa_obj_elf_emit_ext_syms_blk(ext_syms, ext_start, {}, head(glob_r), tail(glob_r))
     ext_idx_m = nth(0, ext_r)

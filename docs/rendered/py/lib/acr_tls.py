@@ -1,8 +1,7 @@
-# [Alien pure view (python) | 177 fns, 3 structs | 70 effectful]
+# [Alien pure view (python) | 163 fns, 3 structs | 70 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Annotated
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -413,179 +412,44 @@ def acr_tls__derive_secret(secret: str, label: str, messages: str) -> str:
 def acr_tls__sha512(msg: str) -> str:
     return sha512_impl(msg)
 
-# Compute v^((p-5)/8) using 251 squares and 11 general products.
-# local
-def acr_tls__ed_pow22523(v: Field) -> Field:
-    return fp_mul(fp_squares(head(fp_chain250(v)), 2), v)
-
-# Ed25519 base point in extended coordinates (x, y, z, t).
-# local
-def acr_tls__ed_b() -> list[Field]:
-    return [ed_bx(), ed_by(), fp_small(1), fp_mul(ed_bx(), ed_by())]
-
-# Ed25519 extended point addition.
-# local
-def acr_tls__ed_point_add(p1: list[Field], p2: list[Field]) -> list[Field]:
-    x1 = nth(0, p1)
-    y1 = nth(1, p1)
-    z1 = nth(2, p1)
-    t1 = nth(3, p1)
-    x2 = nth(0, p2)
-    y2 = nth(1, p2)
-    z2 = nth(2, p2)
-    t2 = nth(3, p2)
-    a = fp_mul(fp_sub(y1, x1), fp_sub(y2, x2))
-    b = fp_mul(fp_add(y1, x1), fp_add(y2, x2))
-    c = fp_mul(ed_d2(), fp_mul(t1, t2))
-    zz = fp_mul(z1, z2)
-    dd = fp_add(zz, zz)
-    e = fp_sub(b, a)
-    f = fp_sub(dd, c)
-    g = fp_add(dd, c)
-    hv = fp_add(b, a)
-    x3 = fp_mul(e, f)
-    y3 = fp_mul(g, hv)
-    t3 = fp_mul(e, hv)
-    z3 = fp_mul(f, g)
-    return [x3, y3, z3, t3]
-
-# Double an extended Edwards point (a = -1) using four squares and four products.
-# local
-def acr_tls__ed_point_double(p: list[Field]) -> list[Field]:
-    x = nth(0, p)
-    y = nth(1, p)
-    z = nth(2, p)
-    a = fp_square(x)
-    b = fp_square(y)
-    z2 = fp_square(z)
-    c = fp_add(z2, z2)
-    d = fp_sub(fp_small(0), a)
-    e = fp_sub(fp_sub(fp_square(fp_add(x, y)), a), b)
-    g = fp_add(d, b)
-    f = fp_sub(g, c)
-    h = fp_sub(d, b)
-    return [fp_mul(e, f), fp_mul(g, h), fp_mul(f, g), fp_mul(e, h)]
-
-# Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
-# local
-def acr_tls__ed_table_fill(tbl: Annotated[list[int], 320], p: list[Field], prev: list[Field], j: int) -> Annotated[list[int], 320]:
-    if al_num_eq(j, 16):
-        return tbl
-    else:
-        cur = (acr_tls__ed_point_double(p) if al_num_eq(j, 2) else acr_tls__ed_point_add(prev, p))
-        tbl_2: Annotated[list[int], 320] = ed_table_store(tbl, cur, al_wrap((j * 20)))
-        return acr_tls__ed_table_fill(tbl_2, p, cur, al_wrap((j + 1)))
-
-# Precompute [0]P..[15]P as one 320-limb table for the radix-16 fixed-window multiplication.
-# local
-def acr_tls__ed_table(p: list[Field]) -> Annotated[list[int], 320]:
-    tbl: Annotated[list[int], 320] = ed_table_store(([0] * 320), ed_identity(), 0)
-    tbl_2: Annotated[list[int], 320] = ed_table_store(tbl, p, 20)
-    return acr_tls__ed_table_fill(tbl_2, p, p, 2)
-
-# Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
-# local
-def acr_tls__ed_window_loop(scalar: str, tbl: Annotated[list[int], 320], secret: bool, w: int, acc: list[Field]) -> list[Field]:
-    if (w < 0):
-        return acc
-    else:
-        d = ((al_at(scalar, (w >> 1)) >> (al_wrap(((w & 1) << 2)) & 63)) & 15)
-        acc_2 = acr_tls__ed_point_double(acr_tls__ed_point_double(acr_tls__ed_point_double(acr_tls__ed_point_double(acc))))
-        return acr_tls__ed_window_loop(scalar, tbl, secret, al_wrap((w - 1)), acr_tls__ed_point_add(acc_2, ed_table_entry(tbl, d, secret)))
-
-# Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
-# local
-def acr_tls__ed_scalarmult(scalar: str, tbl: Annotated[list[int], 320], secret: bool) -> list[Field]:
-    return acr_tls__ed_window_loop(scalar, tbl, secret, 63, ed_identity())
-
-# Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb precomputed comb.
-# local
-def acr_tls__ed_scalarmult_base(s: str) -> list[Field]:
-    st = ed_comb_mul5(s)
-    return [
-        make_field(al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), al_at(st, 4)),
-        make_field(al_at(st, 5), al_at(st, 6), al_at(st, 7), al_at(st, 8), al_at(st, 9)),
-        make_field(al_at(st, 10), al_at(st, 11), al_at(st, 12), al_at(st, 13), al_at(st, 14)),
-        make_field(al_at(st, 15), al_at(st, 16), al_at(st, 17), al_at(st, 18), al_at(st, 19))
-    ]
-
-# The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
-# [L]B = identity.
+# The fixed-base comb and flat-limb Straus verifier must agree, including [L]B = identity and non-zero k.
 # local
 def acr_tls__ed_window_self_check() -> bool:
-    tbl = acr_tls__ed_table(acr_tls__ed_b())
     k = (bytes_u64(-1) + bytes_u64(81985529216486895) + zero_bytes(15) + bytes_byte(15))
-    k2 = (bytes_u64(-1) + bytes_u64(-1) + bytes_u64(-1) + bytes_u64(9223372036854775807))
     lb = decimal_to_le32("7237005577332262213973186563042994240857116359379907606001950938285454250989")
-    kb = acr_tls__ed_encode_point(acr_tls__ed_scalarmult(k, tbl, True))
+    id_enc = (bytes_byte(1) + zero_bytes(31))
+    one = (bytes_byte(1) + zero_bytes(31))
+    b_enc = ed_base_encode5(one)
+    kb_enc = ed_base_encode5(k)
+    b_pt = ed_decode_valid5(b_enc)
+    kb_pt = ed_decode_valid5(kb_enc)
     return (
-        al_equal(kb, acr_tls__ed_encode_point(acr_tls__ed_scalarmult(k, tbl, None))) and
         (
-            al_equal(kb, acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(k))) and
             (
-                al_equal(acr_tls__ed_encode_point(acr_tls__ed_scalarmult(k2, tbl, None)), acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(k2))) and
                 (
-                    al_equal(acr_tls__ed_encode_point(acr_tls__ed_scalarmult(lb, tbl, True)), acr_tls__ed_encode_point(ed_identity())) and
-                    al_equal(acr_tls__ed_encode_point(acr_tls__ed_scalarmult_base(lb)), acr_tls__ed_encode_point(ed_identity()))
+                    ed_verify_flat5(b_pt, kb_pt, (bytes_byte(1) + zero_bytes(31)), zero_bytes(32))
+                    if al_truthy(ed_verify_flat5(kb_pt, b_pt, k, zero_bytes(32)))
+                    else None
                 )
+                if al_equal(ed_base_encode5(lb), id_enc)
+                else None
             )
+            if (not (kb_pt is None))
+            else None
         )
+        if (not (b_pt is None))
+        else None
     )
 
-# ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
+# ed-point-status5 accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
 # y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
 # or has no known discrete log), so this white-box check is what keeps the canonical-y rule mutation-tested.
 # local
 def acr_tls__ed_decode_self_check() -> bool:
     return (
-        al_bool((not (acr_tls__ed_decode_point((bytes_byte(3) + zero_bytes(31))) is None))) and
-        al_bool((acr_tls__ed_decode_point(decimal_to_le32("57896044618658097711785492504343953926634992332820282019728792003956564819952")) is None))
+        al_bool((not al_eq(ed_point_status5((bytes_byte(3) + zero_bytes(31))), sym("invalid")))) and
+        al_eq(ed_point_status5(decimal_to_le32("57896044618658097711785492504343953926634992332820282019728792003956564819952")), sym("invalid"))
     )
-
-# Encode Ed25519 point to 32 bytes.
-# local
-def acr_tls__ed_encode_point(pt: list[Field]) -> str:
-    x = nth(0, pt)
-    y = nth(1, pt)
-    z = nth(2, pt)
-    zi = fp_inv(z)
-    xn = fp_to_bytes(fp_mul(x, zi))
-    yn = fp_mul(y, zi)
-    enc = fp_to_bytes(yn)
-    return (al_sub(enc, 0, 31) + bytes_byte((al_at(enc, 31) | al_wrap(((al_at(xn, 0) & 1) << 7)))))
-
-# Only public point validation uses this field equality helper.
-# local
-def acr_tls__fp_eq(a: Field, b: Field) -> bool:
-    return al_equal(fp_to_bytes(a), fp_to_bytes(b))
-
-# Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding.
-# local
-def acr_tls__ed_decode_point(s: str) -> P:
-    raw_y = (al_sub(s, 0, 31) + bytes_byte((al_at(s, 31) & 127)))
-    y = fp_load(raw_y)
-    x_sign = (al_at(s, 31) & 128)
-    if (not al_equal(raw_y, fp_to_bytes(y))):
-        result = None
-    else:
-        y2 = fp_mul(y, y)
-        num = fp_sub(y2, fp_small(1))
-        den = fp_add(fp_mul(ed_d(), y2), fp_small(1))
-        v2 = fp_mul(den, den)
-        v3 = fp_mul(v2, den)
-        v7 = fp_mul(fp_mul(v3, v3), den)
-        x = fp_mul(fp_mul(num, v3), acr_tls__ed_pow22523(fp_mul(num, v7)))
-        check = fp_mul(den, fp_mul(x, x))
-        x_2 = (x if al_truthy(acr_tls__fp_eq(check, num)) else (fp_mul(x, ed_sqrt_minus_one()) if al_truthy(acr_tls__fp_eq(check, fp_sub(fp_small(0), num))) else None))
-        if (x_2 is None):
-            result = None
-        elif (al_truthy(acr_tls__fp_eq(x_2, fp_small(0))) and (not al_num_eq(x_sign, 0))):
-            result = None
-        else:
-            x_3 = (fp_sub(fp_small(0), x_2) if (al_num_eq((al_at(fp_to_bytes(x_2), 0) & 1), 0) and (not al_num_eq(x_sign, 0))) else (fp_sub(fp_small(0), x_2) if (al_num_eq((al_at(fp_to_bytes(x_2), 0) & 1), 1) and al_num_eq(x_sign, 0)) else x_2))
-            result = [x_3, y, fp_small(1), fp_mul(x_3, y)]
-    assert al_truthy([field]), "ensures"
-    return result
 
 # Compute Ed25519 public key from seed with the constant-time flat-limb base-point multiplication.
 # local
@@ -602,8 +466,8 @@ def acr_tls__ed25519_sign(seed: str, msg: str) -> str:
         return acr_tls__ed_sign_core(seed, None, msg)
 
 # Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
-# (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
-# table and the masked fixed-window lookup, so no table read depends on a key bit; S = r + k*a mod L uses the
+# (pub given), which saves one of the two secret scalar multiplications per signature. Both use the flat-limb
+# masked radix-16 comb, so no table read depends on a key bit; S = r + k*a mod L uses the
 # constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
 # local
 def acr_tls__ed_sign_core(seed: str, pub: str | None, msg: str) -> str:
@@ -619,29 +483,6 @@ def acr_tls__ed_sign_core(seed: str, pub: str | None, msg: str) -> str:
     sv = ed_scalar_muladd_ct(r_sc, k, a)
     return (r_enc + sv)
 
-# Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding.
-# local
-def acr_tls__ed_small_order(p: list[Field]) -> bool:
-    q = acr_tls__ed_point_double(p)
-    q_2 = acr_tls__ed_point_double(q)
-    q_3 = acr_tls__ed_point_double(q_2)
-    return (
-        acr_tls__fp_eq(nth(1, q_3), nth(2, q_3))
-        if al_truthy(acr_tls__fp_eq(nth(0, q_3), fp_small(0)))
-        else None
-    )
-
-# Compare two extended points projectively without computing two field inverses.
-# local
-def acr_tls__ed_point_eq(a: list[Field], b: list[Field]) -> bool:
-    az = nth(2, a)
-    bz = nth(2, b)
-    return (
-        acr_tls__fp_eq(fp_mul(nth(1, a), bz), fp_mul(nth(1, b), az))
-        if al_truthy(acr_tls__fp_eq(fp_mul(nth(0, a), bz), fp_mul(nth(0, b), az)))
-        else None
-    )
-
 # Verify the exact (uncofactored) RFC 8032 equation using canonical inputs and rejecting torsion-only points.
 def acr_tls__ed25519_verify(pub: str, msg: str, sig: str) -> bool:
     if ((not al_num_eq(al_len(pub), 32)) or (not al_num_eq(al_len(sig), 64))):
@@ -652,18 +493,13 @@ def acr_tls__ed25519_verify(pub: str, msg: str, sig: str) -> bool:
             return None
         else:
             r_bytes = al_sub(sig, 0, 32)
-            r = acr_tls__ed_decode_point(r_bytes)
-            a = acr_tls__ed_decode_point(pub)
-            if ((r is None) or
-                (a is None) or
-                al_truthy(acr_tls__ed_small_order(r)) or
-                al_truthy(acr_tls__ed_small_order(a))):
+            r = ed_decode_valid5(r_bytes)
+            a = ed_decode_valid5(pub)
+            if ((r is None) or (a is None)):
                 return None
             else:
                 k = ed_hash_to_scalar(acr_tls__sha512((r_bytes + pub + msg)))
-                sb = acr_tls__ed_scalarmult_base(sv)
-                ka = acr_tls__ed_scalarmult(k, acr_tls__ed_table(a), None)
-                return acr_tls__ed_point_eq(sb, acr_tls__ed_point_add(r, ka))
+                return ed_verify_flat5(r, a, sv, k)
 
 # Verify ASN.1 DER ECDSA-P256-SHA256 with strict point, scalar and integer validation (n is the group order).
 def acr_tls__ecdsa_p256_verify(public_key: str, msg: str, signature: str) -> bool:

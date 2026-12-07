@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 33 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 35 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_obj_coff_payload_len/1, xa_obj_coff_patch_u32/3, xa_obj_coff_patch_u64/3, xa_obj_coff_push_list_patched/4, xa_obj_coff_push_str_patched/5, xa_obj_coff_push_payload_patched/3, xa_obj_coff_push_name8/2, xa_obj_coff_intern_str/3, xa_obj_coff_push_sym/9, xa_obj_coff_push_aux_sec/4, xa_obj_coff_push_reloc/4, xa_obj_coff_push_fhdr/4, xa_obj_coff_push_shdr/7, xa_obj_coff_has_post_fp_rsp_p/2, xa_obj_coff_pick_fpreg_loop/1, xa_obj_coff_pick_fpreg/1, xa_obj_coff_encode_uop/3, xa_obj_coff_encode_uops_loop/3, xa_obj_coff_push_u16_list/2, xa_obj_coff_build_unwind_loop/6, xa_obj_coff_sec_num/1, xa_obj_coff_sec_sym_idx/1, xa_obj_coff_global_set/2, xa_obj_coff_index_locals/2, xa_obj_coff_filter_locals/3, xa_obj_coff_emit_def_syms/6, xa_obj_coff_emit_ext_syms/6, xa_obj_coff_proc_trelocs/6, xa_obj_coff_proc_drelocs/6, xa_obj_coff_push_relocs_loop/2, xa_obj_coff_push_reloc_tbl/3, xa_obj_coff_reloc_tbl_sz/1, xa_obj_coff_emit/1]).
+-export([xa_obj_coff_payload_len/1, xa_obj_coff_patch_u32/3, xa_obj_coff_patch_u64/3, xa_obj_coff_push_list_patched/4, xa_obj_coff_push_str_patched/5, xa_obj_coff_push_payload_patched/3, xa_obj_coff_push_name8/2, xa_obj_coff_intern_str/3, xa_obj_coff_push_sym/9, xa_obj_coff_push_aux_sec/4, xa_obj_coff_push_reloc/4, xa_obj_coff_push_fhdr/4, xa_obj_coff_push_shdr/7, xa_obj_coff_has_post_fp_rsp_p/2, xa_obj_coff_pick_fpreg_loop/1, xa_obj_coff_pick_fpreg/1, xa_obj_coff_encode_uop/3, xa_obj_coff_encode_uops_loop/3, xa_obj_coff_push_u16_list/2, xa_obj_coff_uop_offs_ok_p/2, xa_obj_coff_check_unwind/3, xa_obj_coff_build_unwind_loop/6, xa_obj_coff_sec_num/1, xa_obj_coff_sec_sym_idx/1, xa_obj_coff_global_set/2, xa_obj_coff_index_locals/2, xa_obj_coff_filter_locals/3, xa_obj_coff_emit_def_syms/6, xa_obj_coff_emit_ext_syms/6, xa_obj_coff_proc_trelocs/6, xa_obj_coff_proc_drelocs/6, xa_obj_coff_push_relocs_loop/2, xa_obj_coff_push_reloc_tbl/3, xa_obj_coff_reloc_tbl_sz/1, xa_obj_coff_emit/1]).
 
 %% Return byte length of a raw section payload (list of byte ints or binary string).
 xa_obj_coff_payload_len(Payload) ->
@@ -249,6 +249,52 @@ xa_obj_coff_push_u16_list(Xs, Acc) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> Acc;
         false -> xa_obj_coff_push_u16_list(al_cdr(Xs), xa_obj_elf_push_u16(al_car(Xs), Acc))
+    end.
+
+%% True when every prologue op of `ops` sits at an offset inside the prolog `[0, pro-sz]` (an UNWIND_CODE offset byte).
+xa_obj_coff_uop_offs_ok_p(Ops, ProSz) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> true;
+        false -> case al_truthy(begin
+            O = al_nth(1, al_car(Ops)),
+            (is_number(O) andalso (O >= 0) andalso (O =< ProSz))
+        end) of
+            true -> xa_obj_coff_uop_offs_ok_p(al_cdr(Ops), ProSz);
+            false -> nil
+        end
+    end.
+
+%% Fail closed unless the Win64 unwind entries describe ascending, disjoint, non-empty `.text` ranges whose prolog
+%% (size, op offsets and UNWIND_CODE count) fits the one-byte UNWIND_INFO fields; returns t. A corrupt entry would
+%% otherwise make the OS unwinder misread every frame of that function.
+xa_obj_coff_check_unwind(Entries, PrevEnd, TextSz) ->
+    case (Entries =:= nil orelse Entries =:= []) of
+        true -> true;
+        false ->
+            E = al_car(Entries),
+            St = al_nth(1, E),
+            En = al_nth(2, E),
+            Pro = al_nth(3, E),
+            Ops = al_nth(4, E),
+            Nm = al_str(al_nth(0, E)),
+            case (not (is_number(St) andalso
+                is_number(En) andalso
+                (St >= PrevEnd) andalso
+                (St < En) andalso
+                (En =< TextSz))) of
+                true -> error(("xa-obj-coff-emit: Win64 unwind range out of order or out of .text bounds: " ++ Nm));
+                false -> case (not (is_number(Pro) andalso
+                    (Pro >= 0) andalso
+                    (Pro =< 255) andalso
+                    (Pro =< al_wrap((En - St))) andalso
+                    al_truthy(xa_obj_coff_uop_offs_ok_p(Ops, Pro)))) of
+                    true -> error(("xa-obj-coff-emit: Win64 unwind prolog exceeds UNWIND_INFO limits: " ++ Nm));
+                    false -> case (xa_list_len(xa_obj_coff_encode_uops_loop(lists:reverse(Ops), true, nil)) > 255) of
+                        true -> error(("xa-obj-coff-emit: Win64 unwind code count exceeds 255: " ++ Nm));
+                        false -> xa_obj_coff_check_unwind(al_cdr(Entries), En, TextSz)
+                    end
+                end
+            end
     end.
 
 %% Build .xdata bytes, .pdata bytes, and .pdata relocations from Win64 unwind entries.
@@ -558,6 +604,7 @@ xa_obj_coff_emit(Bundle) ->
         true -> al_nth(15, Bundle);
         false -> nil
     end,
+    _ = xa_obj_coff_check_unwind(UnwIn, 0, TextSz),
     UnwRes = xa_obj_coff_build_unwind_loop(UnwIn, nil, 0, nil, 0, nil),
     XdataBytes = al_nth(0, UnwRes),
     XdataSz = al_nth(1, UnwRes),

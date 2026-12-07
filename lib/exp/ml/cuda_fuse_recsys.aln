@@ -112,7 +112,7 @@
   (def layernorm-ast ((biased bool)) -> any
     (lw/ln-warp-fwd-ast biased))
 
-  ;; CR8-W3: the forward kernel for dtype dt (f32: layernorm-ast; bf16 / f16: packed 16-bit rows, f64 statistics).
+  ;; CR8-W3/CR9-W2: the forward kernel for dtype dt (f32: layernorm-ast with f64 stats; bf16/f16: packed 16-bit rows, f32 warp stats).
   (def layernorm-ast-dt ((biased bool) (dt sym)) -> any
     (lw/ln-warp-fwd-ast-dt biased dt))
 
