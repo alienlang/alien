@@ -709,6 +709,11 @@ function xaBeX64EmitAluGpr(rrOp, riOp, dstXloc, opA0, opB0, dty, locMap, vmap, f
       const __th_1 = st1;
       const __th_2 = xaBeX64Emit([rrOp, dg, ((ag >= 0n) ? ag : 11n)], __th_1);
       return xaBeX64WrapRegWidth(dg, dty, true, __th_2);
+    } else if ((al_truthy(commP) && (ag >= 0n) && (bg < 0n) && (!(ag === dg)))) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpGpr(opB, dg, locMap, vmap, fr, null, dataMap, __th_1);
+      const __th_3 = xaBeX64Emit([rrOp, dg, ag], __th_2);
+      return xaBeX64WrapRegWidth(dg, dty, true, __th_3);
     } else if (((bg === dg) && (!(al_equal(aXloc, bXloc))))) {
       const __th_1 = st;
       const __th_2 = xaBeX64Emit([1n, 11n, bg], __th_1);
@@ -1198,6 +1203,10 @@ function xaBeX64EmitAddrAdd(addrReg, opBase, opOff, locMap, vmap, fr, dataMap, s
       const __th_1 = st;
       const __th_2 = xaBeX64LoadOpGpr(opBase, addrReg, locMap, vmap, fr, null, dataMap, __th_1);
       return xaBeX64Emit([23n, addrReg, og], __th_2);
+    } else if ((al_truthy(bVarP) && (bg >= 0n) && (!(bg === addrReg)))) {
+      const __th_1 = st;
+      const __th_2 = xaBeX64LoadOpGpr(opOff, addrReg, locMap, vmap, fr, null, dataMap, __th_1);
+      return xaBeX64Emit([23n, addrReg, bg], __th_2);
     } else {
       const t0 = xaBeX64PickGprTemp(((bg >= 0n) ? [addrReg, bg] : [addrReg]));
       const tmp2 = xaBeX64FrTmp2(fr);
