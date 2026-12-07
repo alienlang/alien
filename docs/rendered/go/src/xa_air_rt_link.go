@@ -290,9 +290,11 @@ func xaAirRtAddTrampLbls(m any) any {
 	__th_16 := xaSbPut("rt_aead_aes128_gcm_hw", []any{"rt_aead_aes128_gcm_hw", nil, 1}, __th_15)
 	__th_17 := xaSbPut("rt_aead_aes256_gcm_hw", []any{"rt_aead_aes256_gcm_hw", nil, 1}, __th_16)
 	__th_18 := xaSbPut("rt_aead_chacha20_avx2", []any{"rt_aead_chacha20_avx2", nil, 1}, __th_17)
-	__th_19 := xaSbPut("rt_ffi_bmi2_probe", []any{"rt_ffi_bmi2_probe", nil, 1}, __th_18)
-	__th_20 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"rt_ffi_leb128_dec_bmi2", nil, 5}, __th_19)
-	return xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"rt_ffi_leb128_enc_bmi2", nil, 5}, __th_20)
+	__th_19 := xaSbPut("rt_sha512_hw_probe", []any{"rt_sha512_hw_probe", nil, 1}, __th_18)
+	__th_20 := xaSbPut("rt_sha512_blocks_hw", []any{"rt_sha512_blocks_hw", nil, 4}, __th_19)
+	__th_21 := xaSbPut("rt_ffi_bmi2_probe", []any{"rt_ffi_bmi2_probe", nil, 1}, __th_20)
+	__th_22 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"rt_ffi_leb128_dec_bmi2", nil, 5}, __th_21)
+	return xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"rt_ffi_leb128_enc_bmi2", nil, 5}, __th_22)
 }
 
 // True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -842,6 +844,8 @@ func xaAirRtBcloTable() any {
 			[]any{"bytes_aes256_gcm_open", 4},
 			[]any{"bytes_chacha20_poly1305_seal", 4},
 			[]any{"bytes_chacha20_poly1305_open", 4},
+			[]any{"bytes_sha512", 1},
+			[]any{"bytes_sha384", 1},
 			[]any{"bytes_keccak_f1600", 1},
 			[]any{"bytes_keccak_absorb", 3},
 			[]any{"bytes_keccak_sponge", 4},
@@ -2262,6 +2266,8 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_aead_aes128_gcm_hw",
 		"rt_aead_aes256_gcm_hw",
 		"rt_aead_chacha20_avx2",
+		"rt_sha512_hw_probe",
+		"rt_sha512_blocks_hw",
 		"rt_cons_slow",
 		"rt_f64_xmm0_to_int",
 		"rt_bytes_notstr",

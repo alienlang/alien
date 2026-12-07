@@ -656,7 +656,9 @@ def xct_rt_kind(name: str):
         return "vntt"
     elif (al_equal(name, "rt_b_bytes_keccak_f1600") or
         al_equal(name, "rt_b_bytes_keccak_absorb") or
-        al_equal(name, "rt_b_bytes_keccak_sponge")):
+        al_equal(name, "rt_b_bytes_keccak_sponge") or
+        al_equal(name, "rt_b_bytes_sha512") or
+        al_equal(name, "rt_b_bytes_sha384")):
         return "keccak"
     elif al_equal(name, "rt_b_strbuf_new"):
         return "sbnew"
@@ -768,12 +770,15 @@ def xct_rt_ntt(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
     else:
         return (xct_rg_put(c3, site, None, s, fx, "i64vec"), xct_ptr_av(site, "i64vec"))
 
-# CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
-# rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
-# permutation reads every message byte, so the message content taint joins into the content of the fresh result.
+# CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`) and the SHA-2 builtins
+# (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
+# (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
+# independent control flow, so the message content taint joins into the content of the fresh result.
 def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
     a0 = xct_arg(args, 0)
-    na = (1 if al_equal(name, "rt_b_bytes_keccak_f1600") else (3 if al_equal(name, "rt_b_bytes_keccak_absorb") else 4))
+    na = (1 if (al_equal(name, "rt_b_bytes_keccak_f1600") or
+        al_equal(name, "rt_b_bytes_sha512") or
+        al_equal(name, "rt_b_bytes_sha384")) else (3 if al_equal(name, "rt_b_bytes_keccak_absorb") else 4))
     c1 = xct_need_pub(c, a0, ("string pointer passed to " + name), where)
     c2 = (
         c1
