@@ -13,18 +13,22 @@
   (struct EconFit (coefficients f64-vec) (residuals f64-vec) (covariance f64-vec)
     (se (vec (r/Option f64))) (df int) (absorbed int))
 
-  ;; Sum the squared entries of a thin Q row for its exact hat diagonal.
-  (def- leverage ((q f64-vec) (i i64) (j i64) (k i64) (v f64)) -> f64
-    (if (fx= j k) v
-      (let ((x (f64-vec-ref q (fx+ (fx* i k) j))))
-        (leverage q i (fx+ j 1) k (f64+ v (f64* x x))))))
+  ;; Add the squares of one thin-Q column to every row's running hat diagonal.
+  (def- add-squares ((col f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (len col)) out
+      (let ((x (f64-vec-ref col i)))
+        (add-squares col (fx+ i 1) (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64* x x)))))))
+
+  ;; Exact hat diagonals: each row's squared Q entries summed in ascending column order.
+  (def- leverages ((qc (vec f64-vec)) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j (len qc)) out (leverages qc (fx+ j 1) (add-squares (at qc j) 0 out))))
 
   ;; HC2 divides scores by sqrt(1-h), while HC3 divides by 1-h.
-  (def- hc-adjust ((q f64-vec) (u f64-vec) (k i64) (i i64) (hc3 bool) (out !f64-vec)) -> (r/Result f64-vec str)
+  (def- hc-adjust ((lev f64-vec) (u f64-vec) (i i64) (hc3 bool) (out !f64-vec)) -> (r/Result f64-vec str)
     (if (fx= i (len u)) (r/Ok out)
-      (let ((den (f64- 1.0 (leverage q i 0 k 0.0))))
+      (let ((den (f64- 1.0 (f64-vec-ref lev i))))
         (if (not (f64> den 2.0e-14)) (r/Err "econ: leverage too close to one for HC2/HC3")
-          (hc-adjust q u k (fx+ i 1) hc3
+          (hc-adjust lev u (fx+ i 1) hc3
             (put out i (f64/ (f64-vec-ref u i) (if hc3 den (f64sqrt den)))))))))
 
   ;; Negative CGM diagonal entries have no real standard error; preserve the exact covariance.
@@ -33,25 +37,37 @@
       (let ((d0 (f64-vec-ref v (fx* i (fx+ k 1)))))
         (standard-errors v k (fx+ i 1) (cons (if (f64< d0 0.0) (r/None) (r/Some (f64sqrt d0))) out)))))
 
-  ;; QR supplies both the solve and the influence map Q R^-T, without forming X'X.
-  (def- (fit a) ((x f64-vec) (y f64-vec) (k i64) (absorbed i64) (mode sym) (lag i64)
-                 (ids i64-vec) (other i64-vec) (lim a)) -> (r/Result EconFit str)
+  ;; Q^T y from the columns of Q (the values and errors of mat-vec-mul on the transpose).
+  (def- qt-vec ((qc (vec f64-vec)) (y f64-vec)) -> (r/Result f64-vec str)
+    (if (not (m/f64-vec-all-finite-p y)) (r/Err "linalg: vector contains non-finite values")
+      (let ((out (e/econ-col-dots qc y)))
+        (if (m/f64-vec-all-finite-p out) (r/Ok out) (r/Err "linalg: overflow in mat-vec-mul")))))
+
+  ;; Row-major transpose of a small square matrix.
+  (def- transpose-sq ((a f64-vec) (k i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (fx* k k)) out
+      (transpose-sq a k (fx+ i 1) (f64-vec-set out i (f64-vec-ref a (fx+ (fx* (fxmod i k) k) (fx/ i k)))))))
+
+  ;; QR supplies both the solve and the influence map Q R^-T, without forming X'X. The covariance of the influence
+  ;; directions Q R^-T comes from econ-covariance-map on the columns of Q, which forms them only when the
+  ;; basis-space shortcut is not provably accurate.
+  (def- (fit a) ((xc (vec f64-vec)) (y f64-vec) (k i64) (absorbed i64) (mode sym) (lag i64)
+                 (ids i64-vec) (other i64-vec) (peak f64) (lim a)) -> (r/Result EconFit str)
     (let* ((n (len y)) (df (fx- (fx- n k) absorbed))
            (hc (or (eq mode 'hc2) (eq mode 'hc3))))
       (if (not (and (fx> df 0) (c/econ-cov-inputs? n k (if hc 'hc0 mode) lag ids other lim)))
         (r/Err "econ: invalid covariance inputs or no residual degrees of freedom")
-        (mac/let-result (r/Ok r/Err) ((q (e/econ-qr x n k lim))
-                                     (qt (m/mat-transpose (d/qrfactor-q q)))
-                                     (ri (d/mat-inv (d/qrfactor-r q)))
-                                     (rhs (m/mat-vec-mul qt y))
+        (mac/let-result (r/Ok r/Err) ((q (e/econ-qr-cols-peak xc n k peak lim))
+                                     (ri (d/mat-inv (m/make-matrix k k (e/econqr-r q))))
+                                     (rhs (qt-vec (e/econqr-q q) y))
                                      (beta (m/mat-vec-mul ri rhs))
-                                     (pred (e/econ-gemv x beta lim))
-                                     (rt (m/mat-transpose ri))
-                                     (inf (m/mat-mul (d/qrfactor-q q) rt)))
-          (let ((u (f64-vec-axpy -1.0 pred y)))
+                                     (pred (e/econ-gemv-cols xc beta lim)))
+          (let ((u (f64-vec-axpy -1.0 pred y)) (qc (e/econqr-q q)))
             (mac/let-result (r/Ok r/Err)
-              ((adj (if hc (hc-adjust (m/matrix-data (d/qrfactor-q q)) u k 0 (eq mode 'hc3) (f64-vec-make n 0.0)) (r/Ok u)))
-               (vc (c/econ-covariance (m/matrix-data inf) adj k df (if hc 'hc0 mode) lag ids other lim)))
+              ((adj (if hc (hc-adjust (leverages qc 0 (f64-vec-make n 0.0)) u 0 (eq mode 'hc3) (f64-vec-make n 0.0))
+                      (r/Ok u)))
+               (vc (c/econ-covariance-map qc adj (transpose-sq (m/matrix-data ri) k 0 (f64-vec-make (fx* k k) 0.0)) k df
+                     (if hc 'hc0 mode) lag ids other lim)))
               (r/Ok (make-econfit beta u vc (standard-errors vc k 0 nil) df absorbed))))))))
 
   ;; Fit a row-major design as supplied; callers include an intercept column when desired.
@@ -60,7 +76,7 @@
     (let ((n (len y)))
       (if (and (fixnump k) (fixnump lag) (e/econ-fits? n k lag lim) (fx> n k)
                (fx= (len x) (fx* n k)) (m/f64-vec-all-finite-p y))
-        (fit x y k 0 mode lag clusters other lim)
+        (fit (e/econ-cols x n k) y k 0 mode lag clusters other -1.0 lim)
         (r/Err "econ: invalid OLS data, dimension or limit"))))
 
   ;; The bipartite incidence rank equals the number of vertices minus connected components.
@@ -90,51 +106,73 @@
     (if (fx= i (len g)) v
       (let ((j (i64-vec-ref g i))) (counts g (fx+ i 1) (put v j (fx+ (i64-vec-ref v j) 1))))))
 
-  ;; Accumulate group sums for a single projection pass.
+  ;; Accumulate group sums for a single projection pass (sequential in observation order).
   (def- group-sums ((x f64-vec) (g i64-vec) (i i64) (v !f64-vec)) -> !f64-vec
     (if (fx= i (len g)) v
       (let ((j (i64-vec-ref g i)))
         (group-sums x g (fx+ i 1) (put v j (f64+ (f64-vec-ref v j) (f64-vec-ref x i)))))))
 
-  ;; Convert sums to means and track the maximum absolute correction.
-  (def- means ((count i64-vec) (i i64) (peak f64) (v !f64-vec)) -> (pair f64-vec f64)
-    (if (fx= i (len count)) (cons v peak)
-      (let* ((z (f64/ (f64-vec-ref v i) (f64 (i64-vec-ref count i)))) (a (m/f64-abs z)))
-        (means count (fx+ i 1) (if (f64> a peak) a peak) (put v i z)))))
+  ;; Convert group sums to means and track the maximum absolute correction (|z| as max(z * 1.0, 0 - z)).
+  (def- means ((count i64-vec) (sums f64-vec) (i i64) (peak f64) (out !f64-vec)) -> (pair f64-vec f64)
+    (if (fx= i (len count)) (cons out peak)
+      (let* ((z (f64/ (f64-vec-ref sums i) (f64 (i64-vec-ref count i))))
+             (a (let ((p (f64* z 1.0)) (q (f64- 0.0 z))) (if (f64> p q) p q))))
+        (if (f64> a peak) (means count sums (fx+ i 1) a (put out i z))
+          (means count sums (fx+ i 1) peak (put out i z))))))
 
-  ;; Apply the orthogonal projection off one group-incidence space in place.
-  (def- subtract-means ((g i64-vec) (mu f64-vec) (i i64) (v !f64-vec)) -> !f64-vec
+  ;; Apply the orthogonal projection off one group-incidence space, writing x minus its group means into v.
+  (def- subtract-means ((g i64-vec) (mu f64-vec) (x f64-vec) (i i64) (v !f64-vec)) -> !f64-vec
     (if (fx= i (len g)) v
-      (subtract-means g mu (fx+ i 1) (put v i (f64- (f64-vec-ref v i) (f64-vec-ref mu (i64-vec-ref g i)))))))
+      (subtract-means g mu x (fx+ i 1) (put v i (f64- (f64-vec-ref x i) (f64-vec-ref mu (i64-vec-ref g i)))))))
 
-  ;; Store each compressed dimension and its observed counts, not the range of raw IDs.
-  (struct Partition (labels i64-vec) (counts i64-vec))
+  ;; Store each compressed dimension, its observed counts and (up to 2^20 groups) 32-bit codes for the
+  ;; scatter-add builtin, not the range of raw IDs.
+  (struct Partition (labels i64-vec) (counts i64-vec) (codes i32-vec))
 
-  ;; Alternate orthogonal projections, stopping only when both updates are small.
+  ;; Build a partition from compressed labels.
+  (def- partition ((g i64-vec) (ng i64)) -> Partition
+    (make-partition g (counts g 0 (i64-vec-make ng 0))
+      (if (fx<= ng 1048576) (codes32 g 0 (i32-vec-make (len g) 0)) (i32-vec-make 0 0))))
+
+  ;; Copy compressed labels into 32-bit lanes.
+  (def- codes32 ((g i64-vec) (i i64) (out !i32-vec)) -> i32-vec
+    (if (fx= i (len g)) out (codes32 g (fx+ i 1) (i32-vec-set out i (i64-vec-ref g i)))))
+
+  ;; Group means of x and the largest absolute mean. The scatter-add builtin adds in observation order, as
+  ;; group-sums does (which serves partitions beyond the builtin's bin limit).
+  (defmacro group-means (x p)
+    `(let* ((c# (partition-counts ,p)) (codes# (partition-codes ,p)) (n# (len ,x)) (g# (len c#)))
+       (means c# (if (fx> (len codes#) 0) (f64-vec-scatter-add codes# ,x 0 n# g#)
+                   (group-sums ,x (partition-labels ,p) 0 (f64-vec-make g# 0.0)))
+         0 0.0 (f64-vec-make g# 0.0))))
+
+  ;; Alternate orthogonal projections, stopping only when both updates are small. Each projection writes one
+  ;; fresh vector, so the input is never copied first.
   (def- within ((x f64-vec) (a Partition) (b Partition) (tol f64) (steps i64)) -> (r/Result f64-vec str)
     (if (fx= steps 0) (r/Err "econ: alternating projections did not converge")
-      (let* ((ag (partition-labels a)) (ac (partition-counts a)) (bg (partition-labels b)) (bc (partition-counts b))
-             (am (means ac 0 0.0 (group-sums x ag 0 (f64-vec-make (len ac) 0.0))))
-             (ax (subtract-means ag (car am) 0 (f64-vec-scale x 1.0)))
-             (bm (means bc 0 0.0 (group-sums ax bg 0 (f64-vec-make (len bc) 0.0))))
-             (bx (subtract-means bg (car bm) 0 (f64-vec-scale ax 1.0))))
+      (let* ((n (len x)) (am (group-means x a))
+             (ax (subtract-means (partition-labels a) (car am) x 0 (f64-vec-make n 0.0)))
+             (bm (group-means ax b))
+             (bx (subtract-means (partition-labels b) (car bm) ax 0 (f64-vec-make n 0.0))))
         (cond
           ((not (and (m/f64-vec-all-finite-p (car am)) (m/f64-vec-all-finite-p (car bm))))
            (r/Err "econ: group projection overflow"))
           ((and (not (f64> (cdr am) tol)) (not (f64> (cdr bm) tol))) (r/Ok bx))
           (t (within bx a b tol (fx- steps 1)))))))
 
-  ;; Center every design column independently so convergence is unit invariant.
-  (def- within-cols ((cols (vec f64-vec)) (j i64) (k i64) (a Partition) (b Partition) (steps i64))
-    -> (r/Result (vec f64-vec) str)
-    (if (fx= j k) (r/Ok cols)
-      (let* ((x (at cols j)) (s (m/vec-max-abs x 0 (len x) 0.0)))
-        (match (within (f64-vec-scale x 1.0) a b (f64* s 2.0e-15) steps)
+  ;; Center every design column independently so convergence is unit invariant. Also returns the largest
+  ;; magnitude over the projected columns, which the QR prescaling test needs.
+  (def- within-cols ((cols (vec f64-vec)) (j i64) (k i64) (a Partition) (b Partition) (steps i64) (peak f64))
+    -> (r/Result (pair (vec f64-vec) f64) str)
+    (if (fx= j k) (r/Ok (cons cols peak))
+      (let* ((x (at cols j)) (s (e/econ-max-abs x)))
+        (match (within x a b (f64* s 2.0e-15) steps)
           ((r/Err err) (r/Err err))
           ((r/Ok w)
-           (if (not (f64> (m/vec-max-abs w 0 (len w) 0.0) (f64* s 2.0e-13)))
-             (r/Err "econ: regressor absorbed by the fixed effects")
-             (within-cols (put cols j w) (fx+ j 1) k a b steps)))))))
+           (let ((wm (e/econ-max-abs w)))
+             (if (not (f64> wm (f64* s 2.0e-13)))
+               (r/Err "econ: regressor absorbed by the fixed effects")
+               (within-cols (put cols j w) (fx+ j 1) k a b steps (if (f64> wm peak) wm peak)))))))))
 
   ;; Fit on projected rows but use the degrees of freedom of the full dummy regression.
   (def- (fit-within a) ((x f64-vec) (y f64-vec) (k i64) (unit i64-vec) (time i64-vec) (mode sym)
@@ -144,13 +182,11 @@
         (r/Err "econ: fixed-effect graph exceeds workspace limit")
         (let ((rank (absorbed-rank (car ue) (car te) nu 0 0 (i64-vec-make (fx+ nu nt) -1))))
           (if (fx<= n (fx+ k rank)) (r/Err "econ: no within residual degrees of freedom")
-            (let* ((a (make-partition (car ue) (counts (car ue) 0 (i64-vec-make nu 0))))
-                   (b (make-partition (car te) (counts (car te) 0 (i64-vec-make nt 0))))
-                   (z (m/vec-max-abs y 0 n 0.0)))
+            (let* ((a (partition (car ue) nu)) (b (partition (car te) nt)) (z (e/econ-max-abs y)))
               (mac/let-result (r/Ok r/Err)
-                ((yc (within (f64-vec-scale y 1.0) a b (f64* z 2.0e-15) steps))
-                 (xc (within-cols (m/mat-to-cols (m/make-matrix n k x)) 0 k a b steps)))
-                (fit (m/matrix-data (m/cols-to-mat xc n k)) yc k rank mode 0 unit time lim))))))))
+                ((yc (within y a b (f64* z 2.0e-15) steps))
+                 (xc (within-cols (e/econ-cols x n k) 0 k a b steps 0.0)))
+                (fit (car xc) yc k rank mode 0 unit time (cdr xc) lim))))))))
 
   ;; Absorb unit and time effects on balanced, unbalanced or disconnected incidence graphs.
   (def (econ-fe-twoway a) ((x f64-vec) (y f64-vec) (k int) (unit i64-vec) (time i64-vec)

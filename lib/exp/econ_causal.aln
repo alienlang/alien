@@ -21,6 +21,12 @@
   ;; Keep probability, signed residual and working square-root weight separate to avoid cancellation.
   (struct Bernoulli (p f64-vec) (residual f64-vec) (weight f64-vec) (loss f64))
 
+  ;; |x| as exp.linalg_core/f64-abs gives it (either zero maps to 0.0), expanded without a call or a sign branch.
+  (defmacro abs-m (x) `(let* ((x# ,x) (p# (f64* x# 1.0)) (n# (f64- 0.0 x#))) (if (f64> p# n#) p# n#)))
+
+  ;; Finiteness test of exp.linalg_core/f64-finite-p, expanded in place.
+  (defmacro finite-m (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
+
   ;; The treatment split validates every lane, including non-finite values.
   (def- treated-count ((y f64-vec) (i i64) (ones i64)) -> i64
     (if (fx= i (len y)) ones
@@ -36,18 +42,18 @@
 
   ;; Both branches of the sigmoid exponentiate only nonpositive numbers.
   (def- sigmoid ((v f64)) -> f64
-    (let* ((a (math/exp (f64- 0.0 (m/f64-abs v)))) (d0 (f64+ 1.0 a)))
+    (let* ((a (math/exp (f64- 0.0 (abs-m v)))) (d0 (f64+ 1.0 a)))
       (f64/ (if (f64< v 0.0) a 1.0) d0)))
 
   ;; Compute exact Bernoulli score and curvature without subtracting two near-one probabilities.
   (def- logistic-rows ((eta f64-vec) (y f64-vec) (i i64) (p !f64-vec) (g !f64-vec) (w !f64-vec) (loss f64)) -> Bernoulli
     (if (fx= i (len eta)) (make-bernoulli p g w loss)
       (let* ((z (f64-vec-ref eta i)) (v (f64-vec-ref y i)) (negative (f64< z 0.0))
-             (a (math/exp (f64- 0.0 (m/f64-abs z)))) (den (f64+ 1.0 a))
+             (a (math/exp (f64- 0.0 (abs-m z)))) (den (f64+ 1.0 a))
              (sm (f64/ a den)) (bg (f64/ 1.0 den))
              (s (if (f64= v 1.0) (if negative bg sm) (f64- 0.0 (if negative sm bg))))
              (mismatch (if negative (f64= v 1.0) (f64= v 0.0)))
-             (loss1 (f64+ loss (f64+ (if mismatch (m/f64-abs z) 0.0) (log1p a)))))
+             (loss1 (f64+ loss (f64+ (if mismatch (abs-m z) 0.0) (log1p a)))))
         (logistic-rows eta y (fx+ i 1) (put p i (if negative sm bg)) (put g i s)
           (put w i (f64/ (f64sqrt a) den)) loss1))))
 
@@ -56,7 +62,7 @@
     (mac/let-result (r/Ok r/Err) ((z (e/econ-gemv (m/matrix-data x) b lim)))
       (let* ((n (len y)) (penalty (if (f64= ridge 0.0) 0.0 (f64* 0.5 (f64* ridge (f64-vec-dot b b)))))
              (state (logistic-rows z y 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0) (f64-vec-make n 0.0) penalty)))
-        (if (m/f64-finite-p (bernoulli-loss state)) (r/Ok state) (r/Err "econ logit: loss overflow")))))
+        (if (finite-m (bernoulli-loss state)) (r/Ok state) (r/Err "econ logit: loss overflow")))))
 
   ;; Add L2 curvature to the diagonal; every supplied coefficient is penalized.
   (def- penalize ((h !f64-vec) (k i64) (i i64) (ridge f64)) -> f64-vec
@@ -94,13 +100,14 @@
          (if (information-ok? (m/matrix-data l) initial (len score) 0) (d/chol-solve h score)
            (r/Err "econ logit: unpenalized information collapsed; possible separation"))))))
 
-  ;; Stop only when both the Newton decrement and the parameter movement are small.
-  (def- (logit-loop a) ((x m/Matrix) (xt m/Matrix) (y f64-vec) (b f64-vec) (v Bernoulli) (ridge f64)
+  ;; Stop only when both the Newton decrement and the parameter movement are small. xt holds the columns of X
+  ;; (the rows of its transpose), split once per fit for the score and information products.
+  (def- (logit-loop a) ((x m/Matrix) (xt (vec f64-vec)) (y f64-vec) (b f64-vec) (v Bernoulli) (ridge f64)
                         (tol f64) (i i64) (max-iter i64) (initial f64-vec) (lim a)) -> (r/Result EconLogit str)
     (let* ((n (len y)) (k (len b)) (empty (i64-vec-make 0 0)))
       (mac/let-result (r/Ok r/Err)
-        ((g (m/mat-vec-mul xt (bernoulli-residual v)))
-         (gram (c/econ-covariance (m/matrix-data x) (bernoulli-weight v) k n 'hc0 0 empty empty lim)))
+        ((g (e/econ-cols-t-mul xt (bernoulli-residual v)))
+         (gram (c/econ-covariance-cols xt (bernoulli-weight v) k n 'hc0 0 empty empty lim)))
         (let* ((h (m/make-matrix k k (penalize (f64-vec-scale gram 1.0) k 0 ridge)))
                (score (f64-vec-axpy (f64- 0.0 ridge) b g))
                (ref (if (fx= i 0) gram initial))
@@ -108,7 +115,7 @@
           (mac/let-result (r/Ok r/Err) ((delta (logit-step h score ref ridge)))
             (let ((dec (f64-vec-dot delta score)))
               (cond
-                ((not (m/f64-finite-p dec)) (r/Err "econ logit: Newton decrement overflow"))
+                ((not (finite-m dec)) (r/Err "econ logit: Newton decrement overflow"))
                 ((and (not (f64> dec (f64* (f64* tol tol) (f64 n)))) (small-step? b delta tol))
                  (r/Ok (make-econlogit b (bernoulli-p v) loss i)))
                 ((fx= i max-iter) (r/Err "econ logit: did not converge"))
@@ -120,13 +127,13 @@
   (def (econ-logit a) ((x f64-vec) (y f64-vec) (k int) (ridge f64) (tol f64) (steps int) (lim a)) -> (r/Result EconLogit str)
     (let ((n (len y)))
       (if (and (fixnump k) (fixnump steps) (e/econ-fits? n k steps lim) (e/econ-fits? k k 0 lim) (fx> steps 0)
-               (fx= (len x) (fx* n k)) (m/f64-finite-p ridge) (not (f64< ridge 0.0))
+               (fx= (len x) (fx* n k)) (finite-m ridge) (not (f64< ridge 0.0))
                (f64> tol 0.0) (not (f64> tol 0.01)))
         (let ((ones (treated-count y 0 0)))
           (if (or (fx<= ones 0) (fx= ones n)) (r/Err "econ logit: need both binary treatment arms")
             (let* ((design (m/make-matrix n k x)) (b (f64-vec-make k 0.0)))
-              (mac/let-result (r/Ok r/Err) ((xt (m/mat-transpose design)) (state (evaluate design y b ridge lim)))
-                (logit-loop design xt y b state ridge tol 0 steps (f64-vec-make 0 0.0) lim)))))
+              (mac/let-result (r/Ok r/Err) ((state (evaluate design y b ridge lim)))
+                (logit-loop design (e/econ-cols x n k) y b state ridge tol 0 steps (f64-vec-make 0 0.0) lim)))))
         (r/Err "econ logit: invalid shape, ridge, tolerance or limit"))))
 
   ;; Materialize probabilities from the validated linear predictor.
@@ -145,14 +152,14 @@
   (def- probabilities? ((p f64-vec) (i i64)) -> bool
     (or (fx= i (len p))
         (let ((x (f64-vec-ref p i)))
-          (and (m/f64-finite-p x) (not (f64< x 0.0)) (not (f64> x 1.0)) (probabilities? p (fx+ i 1))))))
+          (and (finite-m x) (not (f64< x 0.0)) (not (f64> x 1.0)) (probabilities? p (fx+ i 1))))))
 
   ;; Accumulate per-row Horvitz-Thompson or orthogonal Augmented-IPW scores and Welford moments.
   (def- aipw-loop ((treat f64-vec) (y f64-vec) (p f64-vec) (m0 f64-vec) (m1 f64-vec) (augment bool)
                    (clip f64) (hi f64) (i i64) (mean f64) (ss f64) (nc i64) (scores !f64-vec)) -> (r/Result EconATE str)
     (if (fx= i (len y))
       (let ((se (f64sqrt (f64/ (f64/ ss (f64 (fx- i 1))) (f64 i)))))
-        (if (and (m/f64-finite-p mean) (m/f64-finite-p se)) (r/Ok (make-econate mean se scores nc i))
+        (if (and (finite-m mean) (finite-m se)) (r/Ok (make-econate mean se scores nc i))
           (r/Err "econ AIPW: score variance overflow")))
       (let* ((raw (f64-vec-ref p i)) (pi (cond ((f64< raw clip) clip) ((f64> raw hi) hi) (t raw)))
              (a (if augment (f64-vec-ref m0 i) 0.0)) (b (if augment (f64-vec-ref m1 i) 0.0))
@@ -162,7 +169,7 @@
                     (f64/ (f64- a obs) (f64- 1.0 pi)))))
              (d0 (f64- v mean)) (next (f64+ mean (f64/ d0 (f64 (fx+ i 1)))))
              (ns (f64+ ss (f64* d0 (f64- v next)))))
-        (if (and (m/f64-finite-p ns) (m/f64-finite-p v))
+        (if (and (finite-m ns) (finite-m v))
           (aipw-loop treat y p m0 m1 augment clip hi (fx+ i 1) next ns
             (if (f64= raw pi) nc (fx+ nc 1)) (put scores i v))
           (r/Err "econ AIPW: nonfinite score or moment")))))
@@ -256,7 +263,7 @@
              (eta (fold-dot x (foldmodel-propensity model) off 0 0.0))
              (u0 (fold-dot x (foldmodel-control model) off 0 0.0))
              (u1 (fold-dot x (foldmodel-treated model) off 0 0.0)))
-        (if (and (m/f64-finite-p eta) (m/f64-finite-p u0) (m/f64-finite-p u1))
+        (if (and (finite-m eta) (finite-m u0) (finite-m u1))
           (fold-predict fd models (fx+ i 1) (put p i (sigmoid eta)) (put m0 i u0) (put m1 i u1))
           (r/Err "econ crossfit: held-out prediction overflow")))))
 
@@ -299,7 +306,7 @@
   (def- did-finish ((count i64-vec) (mu f64-vec) (ss f64-vec) (n i64)) -> (r/Result EconATE str)
     (let* ((v (did-var count ss 0 0.0))
            (did (f64- (f64- (f64-vec-ref mu 3) (f64-vec-ref mu 2)) (f64- (f64-vec-ref mu 1) (f64-vec-ref mu 0)))))
-      (if (and (m/f64-finite-p v) (not (f64< v 0.0)) (m/f64-finite-p did))
+      (if (and (finite-m v) (not (f64< v 0.0)) (finite-m did))
         (r/Ok (make-econate did (f64sqrt v) (f64-vec-make 0 0.0) 0 n))
         (r/Err "econ DID: need two observations per cell and finite within-cell variance"))))
 
