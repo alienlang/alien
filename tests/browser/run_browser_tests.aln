@@ -3,7 +3,7 @@
 ;;;   1. Native verifier (`build/alien --verify-native --file lib/exp/browser/verify_sec.aln`)
 ;;;   2. Lean 4 extraction (`build/alien --verify --file lib/exp/browser/verify_sec.aln`, 12 theorems, 0 sorry)
 ;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/exp/browser/verify_sec_theorems.lean`, 90 theorems, 0 sorry -> 102 total)
-;;;   4. 186 adversarial security & V4 regressions (`tests/browser/test_browser_security.aln`)
+;;;   4. 201 adversarial security & V4 regressions (`tests/browser/test_browser_security.aln`)
 ;;;   5. 1,000,000-trial deterministic hostile + differential fuzz gate (`tests/browser/test_browser_fuzz.aln`)
 ;;;   6. Live `--target wasm32-web` compilation & ALL 9 Wasm exports E2E in Node.js (`examples/alien_browser/browser_wasm.aln`)
 ;;;   7. Live `--acr` loopback AlienWeb Dual-Serve + DNS-rebind IP-pinned `net_live` E2E (`examples/alien_browser/dual_serve_demo.aln`)
@@ -38,7 +38,7 @@
                (run-cmd "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 90 theorems, 0 sorry -> 102 total)"
                  "PATH=\"$HOME/.local/bin:$PATH\" ./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/exp/browser/verify_sec_theorems.lean")
                (progn (print "[SKIP] 3. Lean 4 --verify-acr-file (lean not on PATH)\n") 0)))
-         (f3 (run-cmd "4. Adversarial security & V4 suite (186/186 assertions)"
+         (f3 (run-cmd "4. Adversarial security & V4 suite (201/201 assertions)"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security.aln --bin " tmp "/tsec && "
                     tmp "/tsec --call main")))
          (f4 (run-cmd "5. Deterministic 1,000,000-trial hostile + differential fuzz gate"
