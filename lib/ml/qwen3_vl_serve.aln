@@ -243,9 +243,9 @@
   (def- merged-dim ((c VlmConfig)) -> i64
     (fx* (vlmconfig-v-dim c) (fx* (vlmconfig-v-merge c) (vlmconfig-v-merge c))))
 
-  ;; Smallest FlashAttention-2 head dim in {32, 64, 128} that fits d.
+  ;; Smallest supported flash attention head dim in {32, 64, 80, 128} that fits d.
   (def- fa-pad-dim ((d i64)) -> i64
-    (cond ((fx<= d 32) 32) ((fx<= d 64) 64) (t 128)))
+    (cond ((fx<= d 32) 32) ((fx<= d 64) 64) ((fx<= d 80) 80) (t 128)))
 
   ;; Language model layer tensor name helper.
   (def- lm-name ((l i64) (suffix str)) -> str
@@ -610,6 +610,7 @@
     (x i64) (xn i64) (qkv i64) (q-pad i64) (k-pad i64) (v-pad i64) (o-pad i64) (lse i64)
     (attn i64) (proj i64) (mlp-h i64) (m-norm i64) (m-h i64)
     (vis-out i64) (ds-outs (list i64))
+    (vit-ws i64)
     (gid i64) (rgb-gid i64)
     (handles (list i64)))
 
@@ -649,16 +650,23 @@
           (l3/l3-call! sess (j (list "XFORM_LAYERNORM_FWD" x 0 0 (vlmvitblock-n1w b) (vlmvitblock-n1b b)
                                      0 xn np vd 0.000001)))
           nil)
-        (l3/l3-call! sess (j (list "LT_GEMM" "bias" xn (vlmvitblock-qkvw b) qkv np (fx* 3 vd) vd 0 1 (vlmvitblock-qkvb b) 0)))
+        (l3/l3-call! sess (j (list "VIT_GEMM" xn (vlmvitblock-qkvw b) qkv (vlmvitblock-qkvb b) 0 (vlmvitplan-vit-ws p)
+                                   np (fx* 3 vd) vd 0 1 "bias")))
         (l3/l3-call! sess (j (list "VLM_VIT_QKV_ROPE_PAD_BF16" qkv (vlmvitplan-v-cos p) (vlmvitplan-v-sin p)
                                    (vlmvitplan-q-pad p) (vlmvitplan-k-pad p) (vlmvitplan-v-pad p) np vh vhd dp)))
-        (l3/l3-call! sess (j (list "FLASH_ATTN_FWD" (vlmvitplan-q-pad p) (vlmvitplan-k-pad p) (vlmvitplan-v-pad p)
-                                   (vlmvitplan-o-pad p) (vlmvitplan-lse p) 0 1 vh vh np np dp sc 0)))
+        (if (fx= dp 80)
+          (l3/l3-call! sess (j (list "VLM_FLASH_FWD_D80" (vlmvitplan-q-pad p) (vlmvitplan-k-pad p) (vlmvitplan-v-pad p)
+                                     (vlmvitplan-o-pad p) (vlmvitplan-lse p) 0 1 vh vh np np sc 0)))
+          (l3/l3-call! sess (j (list "FLASH_ATTN_FWD" (vlmvitplan-q-pad p) (vlmvitplan-k-pad p) (vlmvitplan-v-pad p)
+                                     (vlmvitplan-o-pad p) (vlmvitplan-lse p) 0 1 vh vh np np dp sc 0))))
         (l3/l3-call! sess (j (list "VLM_VIT_ATTN_UNPAD_BF16" (vlmvitplan-o-pad p) (vlmvitplan-attn p) np vh vhd dp)))
-        (l3/l3-call! sess (j (list "LT_GEMM" "bias" (vlmvitplan-attn p) (vlmvitblock-projw b) proj np vd vd 0 1 (vlmvitblock-projb b) 0)))
+        (l3/l3-call! sess (j (list "VIT_GEMM" (vlmvitplan-attn p) (vlmvitblock-projw b) proj (vlmvitblock-projb b) 0 (vlmvitplan-vit-ws p)
+                                   np vd vd 0 1 "bias")))
         (l3/l3-call! sess (j (list "XFORM_LAYERNORM_FWD" x proj 0 (vlmvitblock-n2w b) (vlmvitblock-n2b b) x xn np vd 0.000001)))
-        (l3/l3-call! sess (j (list "LT_GEMM" "gelu_bias" xn (vlmvitblock-fc1w b) mlph np vf vd 0 1 (vlmvitblock-fc1b b) 0)))
-        (l3/l3-call! sess (j (list "LT_GEMM" "bias" mlph (vlmvitblock-fc2w b) proj np vd vf 0 1 (vlmvitblock-fc2b b) 0)))
+        (l3/l3-call! sess (j (list "VIT_GEMM" xn (vlmvitblock-fc1w b) mlph (vlmvitblock-fc1b b) 0 (vlmvitplan-vit-ws p)
+                                   np vf vd 0 1 "gelu_bias")))
+        (l3/l3-call! sess (j (list "VIT_GEMM" mlph (vlmvitblock-fc2w b) proj (vlmvitblock-fc2b b) 0 (vlmvitplan-vit-ws p)
+                                   np vd vf 0 1 "bias")))
         (if is-last
           (let ((mg (vlmmodel-merger md)))
             (l3/l3-call! sess (j (list "XFORM_LAYERNORM_FWD" x proj 0 (vlmmerger-nw mg) (vlmmerger-nb mg) x xn np vd 0.000001)))
@@ -704,7 +712,8 @@
                      (vlmvitplan-qkv p) (vlmvitplan-q-pad p) (vlmvitplan-k-pad p) (vlmvitplan-v-pad p)
                      (vlmvitplan-o-pad p) (vlmvitplan-lse p) (vlmvitplan-attn p) (vlmvitplan-proj p)
                      (vlmvitplan-mlp-h p) (vlmvitplan-m-norm p) (vlmvitplan-m-h p)
-                     (vlmvitplan-vis-out p) (vlmvitplan-ds-outs p) gid rgid (vlmvitplan-handles p)))
+                     (vlmvitplan-vis-out p) (vlmvitplan-ds-outs p)
+                     (vlmvitplan-vit-ws p) gid rgid (vlmvitplan-handles p)))
 
   ;; Creates a per-resolution Vision Encoder plan and optionally captures CUDA Graphs for RGB & patch paths.
   (def vlm-vit-plan-new! ((sess rt/RtSession) (md VlmModel) (height i64) (width i64) (use-graph bool))
@@ -728,10 +737,11 @@
            (gh (fx/ h ps)) (gw (fx/ w ps)) (np (fx* gh gw)) (nv (fx/ np (fx* ms ms)))
            (vd (vlmconfig-v-dim c)) (vf (vlmconfig-v-ffn c)) (vh (vlmconfig-v-heads c))
            (vhd (vlmconfig-v-hd c)) (dp (fa-pad-dim vhd)) (mdim (merged-dim c)) (od (vlmconfig-v-out-dim c))
-           (rgb-in (l3/l3-alloc! sess "u8" (fx* h (fx* w 3))))
+           (rgb-n (fx* h (fx* w 3)))
+           (rgb-in (s/parse-int-strict (s/trim (l3/l3-call! sess (j (list "FILL" "u8" rgb-n 0))))))
            (patches (zalloc! sess "bf16" (fx* np (patch-dim c))))
-           (vcos (l3/l3-alloc! sess "f32" (fx* np (fx/ vhd 2))))
-           (vsin (l3/l3-alloc! sess "f32" (fx* np (fx/ vhd 2))))
+           (vcos (zalloc! sess "f32" (fx* np (fx/ vhd 2))))
+           (vsin (zalloc! sess "f32" (fx* np (fx/ vhd 2))))
            (_rt (l3/l3-call! sess (j (list "VLM_VIT_ROPE_TABLE" vcos vsin 1 gh gw ms vhd 10000.0))))
            (x (zalloc! sess "bf16" (fx* np vd))) (xn (zalloc! sess "bf16" (fx* np vd)))
            (qkv (zalloc! sess "bf16" (fx* np (fx* 3 vd))))
@@ -743,10 +753,12 @@
            (mn (zalloc! sess "bf16" (fx* nv mdim))) (mh (zalloc! sess "bf16" (fx* nv mdim)))
            (vout (zalloc! sess "bf16" (fx* nv od)))
            (dso (alloc-bf16s sess (length (vlmconfig-v-ds-layers c)) (fx* nv od) nil))
-           (hs (append dso (list rgb-in patches vcos vsin x xn qkv qp kp vp op lse attn proj mlph mn mh vout)))
+           (vws (zalloc! sess "bf16" 33554432))
+           (hs (append dso (list rgb-in patches vcos vsin x xn qkv qp kp vp op lse attn proj mlph mn mh vout vws)))
            (p0 (make-vlmvitplan md h w gh gw np nv dp rgb-in patches vcos vsin x xn qkv qp kp vp op lse
-                                attn proj mlph mn mh vout dso 0 0 hs)))
+                                attn proj mlph mn mh vout dso vws 0 0 hs)))
       (ok! "flash prepare" (rt/rt-raw-rpc sess "V1 1 FLASH_ATTN_PREPARE"))
+      (ok! "vit prepare" (rt/rt-raw-rpc sess "V1 1 VIT_PREPARE"))
       (vit-forward-ops! sess p0 t)
       (l3/l3-call! sess "SYNC")
       (l3/l3-call! sess "L3_TRIM_POOL")
@@ -980,7 +992,7 @@
            (tok (zalloc! sess "i32" b)) (ctx (upload-i32! sess (rep -1 b))) (bt (zalloc! sess "i32" (fx* b mbps)))
            (pos (zalloc! sess "i32" b)) (deltas (zalloc! sess "i32" b))
            (slots (zalloc! sess "i32" b)) (attn-len (zalloc! sess "i32" b)) (err (zalloc! sess "i32" 1))
-           (ct (l3/l3-alloc! sess "f32" (fx* max-ctx half))) (stb (l3/l3-alloc! sess "f32" (fx* max-ctx half)))
+           (ct (zalloc! sess "f32" (fx* max-ctx half))) (stb (zalloc! sess "f32" (fx* max-ctx half)))
            (_rt (l3/l3-call! sess (j (list "L3_ROPE_TABLE" ct stb max-ctx half (vlmconfig-t-theta c)))))
            (cr (zalloc! sess "f32" (fx* b half))) (sr (zalloc! sess "f32" (fx* b half)))
            (h (zalloc! sess "bf16" (fx* b d))) (h2 (zalloc! sess "bf16" (fx* b d))) (xn (zalloc! sess "bf16" (fx* b d)))
@@ -992,8 +1004,8 @@
            (shapes (list (list (qkv-width c) d) (list d (q-width c)) (list (fx* 2 (vlmconfig-t-ffn c)) d)
                          (list d (vlmconfig-t-ffn c)) (list v d)))
            (wsn (ws-need sess b shapes 1))
-           (ws (l3/l3-alloc! sess "f32" wsn)) (sem (zalloc! sess "i32" (fx+ 1 (fx/ v 64))))
-           (wbuf (l3/l3-alloc! sess "bf16" (max-wbuf c)))
+           (ws (zalloc! sess "f32" wsn)) (sem (zalloc! sess "i32" (fx+ 1 (fx/ v 64))))
+           (wbuf (zalloc! sess "bf16" (max-wbuf c)))
            (hs (append kc (append vc (list tok ctx bt pos deltas slots attn-len err ct stb cr sr
                                            h h2 xn qkv q attn gu act logits ws sem wbuf))))
            (e0 (make-vlmengine md b max-ctx mbps nblocks kc vc tok ctx bt pos deltas slots attn-len err
