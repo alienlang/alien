@@ -1411,26 +1411,35 @@
 (def xa-os-s-str-set (xs m)
   (if (null xs) m (xa-os-s-str-set (cdr xs) (put m (car xs) t))))
 
-;; Emits AArch64 (all 19+11+1 fns) and self-contained x86-64 leaf (12+1 fns) MIR dumps into `dir` for `--strict-unpriv`.
+;; Lower and dump optimized Typed Alien-S MIR for both targets; optional `x64-keep` filters x86-64 entries.
+(def xa-os-s-dump-target-mirs-filtered (forms stem x64-keep) !fs-rw
+  (let* ((rs (xa-air-rt-s-expand-mod forms))
+         (labels (xa-os-s-build-labels rs (map)))
+         (a64 (xa-air-opt-l-mod (xa-os-s-lower-and-verify rs "aarch64")))
+         (x64 (xa-air-opt-l-mod (xa-os-s-lower-and-verify rs "x86-64"))))
+    (if (xa-air-err-p a64) (error (cdr a64)))
+    (if (xa-air-err-p x64) (error (cdr x64)))
+    (xa-os-s-dump-a64-mir (cdr a64) labels (cat stem "_a64.mir"))
+    (xa-os-s-dump-x64-mir (cdr x64) labels nil x64-keep (cat stem "_x64.mir"))))
+
+;; Lower and dump every optimized Typed Alien-S function for each target without filtering the module.
+(def xa-os-s-dump-target-mirs (forms stem) !fs-rw
+  (xa-os-s-dump-target-mirs-filtered forms stem nil))
+
+;; Emit AArch64 (all 19+11+1 = 31 fns) and call-closed x86-64 (12+10+1 = 23/31 fns) S1 MIR dumps into `dir`.
+;; The 8 omitted x86-64 inter-leaf callers (cap_mint, cap_check, cap_derive, os_ipra_mix, os_slot_reject_check,
+;; os_slot_bounds_check, os_kernel_e2e, p1c_probe) await x86-64 verifier follow-ups for compact callee-save frames,
+;; module-local no-alloc calls, and call-clobber SIB provenance.
 (def xa-os-s-emit-selftest-mirs (dir) !fs-rw
-  (let* ((k-rs (xa-air-rt-s-expand-mod (xa-os-s-kernel-mod-src)))
-         (k-lbls (xa-os-s-build-labels k-rs (map)))
-         (k-a64 (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify k-rs "aarch64"))))
-         (k-x64 (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify k-rs "x86-64"))))
-         (leaf-set (xa-os-s-str-set
-                     '("os_alu_check" "pte_encode" "pte_phys" "pte_check" "phys_alloc_frame" "phys_free_frame"
-                       "obj_get_epoch" "obj_init" "obj_revoke_all" "cap_revoke_slot" "ipc_ring_push" "ipc_ring_pop")
-                     (map)))
-         (p-rs (xa-air-rt-s-expand-mod (xa-os-s-p1c-src)))
-         (p-lbls (xa-os-s-build-labels p-rs (map)))
-         (p-a64 (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify p-rs "aarch64"))))
-         (b-rs (xa-air-rt-s-expand-mod (xa-os-s-bounded-src)))
-         (b-lbls (xa-os-s-build-labels b-rs (map)))
-         (b-a64 (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify b-rs "aarch64"))))
-         (b-x64 (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify b-rs "x86-64")))))
-    (xa-os-s-dump-a64-mir k-a64 k-lbls (cat dir "/selftest_kernel_a64.mir"))
-    (xa-os-s-dump-a64-mir p-a64 p-lbls (cat dir "/selftest_p1c_a64.mir"))
-    (xa-os-s-dump-a64-mir b-a64 b-lbls (cat dir "/selftest_bounded_a64.mir"))
-    (xa-os-s-dump-x64-mir k-x64 k-lbls nil leaf-set (cat dir "/selftest_leaves_x64.mir"))
-    (xa-os-s-dump-x64-mir b-x64 b-lbls nil nil (cat dir "/selftest_bounded_x64.mir"))
+  (let ((k-x64-keep (xa-os-s-str-set
+                      '("os_alu_check" "pte_encode" "pte_phys" "pte_check" "phys_alloc_frame" "phys_free_frame"
+                        "obj_get_epoch" "obj_init" "obj_revoke_all" "cap_revoke_slot" "ipc_ring_push" "ipc_ring_pop")
+                      (map)))
+        (p-x64-keep (xa-os-s-str-set
+                      '("scan_words" "nest_sum" "ctz_plain" "ctz_guard" "ctz_notm1"
+                        "rmw_and" "rmw_shl" "eager_big" "eager3" "eager2")
+                      (map))))
+    (xa-os-s-dump-target-mirs-filtered (xa-os-s-kernel-mod-src) (cat dir "/selftest_kernel") k-x64-keep)
+    (xa-os-s-dump-target-mirs-filtered (xa-os-s-p1c-src) (cat dir "/selftest_p1c") p-x64-keep)
+    (xa-os-s-dump-target-mirs (xa-os-s-bounded-src) (cat dir "/selftest_bounded"))
     "ok"))
