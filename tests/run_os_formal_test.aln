@@ -2,7 +2,7 @@
 ;;; tests/run_os_formal_test.aln -- AlienOS Layer-0 Lean 4 formal verification & correspondence gate
 ;;; Audits bench/verify/os/{AlienOSModel,CapProofs,FrameProofs,IpcProofs,MovePageProofs,KernelInvariants}.lean
 ;;; and bench/verify/os/os_spec_extract.aln:
-;;;   1. Self-test of the Lean lexical scanner (char literals `'"'`, raw strings `r#"..."#`, primed idents).
+;;;   1. Self-test of the Lean lexical scanner (char literals, raw strings, primed idents, interpolation rejection).
 ;;;   2. Pure static audit on every .lean file: zero sorry/admit/axiom/native_decide/bv_decide/meta/macro/
 ;;;      guillemet escape hatches, strict local-module + Init import allowlist, zero em dashes, theorem floor.
 ;;;   3. Canonical `run_verify.aln --scan-lean-file` on all 6 modules + `--verify-native` on os_spec_extract.aln.
@@ -32,10 +32,10 @@
         "unsafe" "partial" "meta" "macro" "macro_rules" "elab" "elab_rules"
         "syntax" "notation" "infix" "prefix" "postfix" "local" "scoped"
         "run_cmd" "run_meta" "initialize" "builtin_initialize"
-        "dbg_trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
+        "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
 
 ;; Minimum required public theorem count across bench/verify/os/*.lean.
-(def- min-public-theorems () -> i64 160)
+(def- min-public-theorems () -> i64 185)
 
 ;; Pure-Alien Layer-0 spec module checked via --verify-native and --verify.
 (def- os-spec-path () -> str "bench/verify/os/os_spec_extract.aln")
@@ -174,41 +174,49 @@
         -2))
     -2))
 
-;; Replace comments, valid char literals, raw strings, and strings with spaces; fail closed on unterminated EOF.
-(def- strip-loop ((src str) (i i64) (n i64) (seg i64) (acc (list str))) -> (vec any)
+;; Match Lean's whitespace bytes, including tab and CR so the static scan also rejects malformed interpolation.
+(def- lean-whitespace-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+;; Strip comments and literals. Keep a preceding code `!` across whitespace and comments.
+;; Interpolation can contain Lean code, so reject it before treating its quote as a string opener.
+(def- strip-loop ((src str) (i i64) (n i64) (seg i64) (acc (list str)) (bang bool)) -> (vec any)
   (cond
     ((fx>= i n) (vec t (string-join (reverse (cons (sub src seg n) acc)) "")))
     ((and (fx< (fx+ i 1) n) (fx= (byte src i) 47) (fx= (byte src (fx+ i 1)) 45))
      (let ((j (skip-block src (fx+ i 2) n 1)))
        (if (fx< j 0)
          (vec nil "unterminated block comment")
-         (strip-loop src j n j (cons " " (cons (sub src seg i) acc))))))
+         (strip-loop src j n j (cons " " (cons (sub src seg i) acc)) bang))))
     ((and (fx< (fx+ i 1) n) (fx= (byte src i) 45) (fx= (byte src (fx+ i 1)) 45))
      (let ((j (skip-line src (fx+ i 2) n)))
-       (strip-loop src j n j (cons " " (cons (sub src seg i) acc)))))
+       (strip-loop src j n j (cons " " (cons (sub src seg i) acc)) bang)))
     (t
      (let ((jraw (try-skip-raw-str src i n)))
        (cond
          ((fx= jraw -1) (vec nil "unterminated raw string literal"))
          ((fx>= jraw 0)
-          (strip-loop src jraw n jraw (cons " " (cons (sub src seg i) acc))))
+          (strip-loop src jraw n jraw (cons " " (cons (sub src seg i) acc)) nil))
          (t
-          (let ((jchr (try-skip-char src i n)))
+          (let ((jchr (try-skip-char src i n))
+                (b (byte src i)))
             (cond
               ((fx>= jchr 0)
-               (strip-loop src jchr n jchr (cons " " (cons (sub src seg i) acc))))
-              ((and (fx= (byte src i) 34) (fx> i 0) (fx= (byte src (fx- i 1)) 33))
-               (vec nil "interpolated string literal !\" is forbidden in proof modules"))
-              ((fx= (byte src i) 34)
+               (strip-loop src jchr n jchr (cons " " (cons (sub src seg i) acc)) nil))
+              ((and (fx= b 34) bang)
+               (vec nil "interpolated string literal is forbidden in proof modules"))
+              ((fx= b 34)
                (let ((j (skip-string src (fx+ i 1) n)))
                  (if (fx< j 0)
                    (vec nil "unterminated string literal")
-                   (strip-loop src j n j (cons " " (cons (sub src seg i) acc))))))
-              (t (strip-loop src (fx+ i 1) n seg acc))))))))))
+                   (strip-loop src j n j (cons " " (cons (sub src seg i) acc)) nil))))
+              (t
+               (strip-loop src (fx+ i 1) n seg acc
+                           (or (fx= b 33) (and bang (lean-whitespace-p b)))))))))))))
 
 ;; Return `#(ok stripped-or-err)` with comments and string/char literals replaced by spaces (fails closed on EOF).
 (def- strip-lean ((src str)) -> (vec any)
-  (strip-loop src 0 (len src) 0 nil))
+  (strip-loop src 0 (len src) 0 nil nil))
 
 ;; Count UTF-8 em dashes (U+2014 = E2 80 94) in raw source text.
 (def- count-em-dash ((text str) (i i64) (acc i64)) -> i64
@@ -251,13 +259,17 @@
   (let ((r (strip-lean src)))
     (and (at r 0) (not (equal (scan-forbidden (at r 1) (forbidden-tokens) "") "")))))
 
+;; Ensure a balanced interpolation is specifically refused, not merely flagged as unterminated.
+(def- rejects-interpolation-p ((src str)) -> bool
+  (let ((r (strip-lean src)))
+    (and (not (at r 0)) (s/starts-with (at r 1) "interpolated string literal"))))
+
 ;; Self-test the Lean lexical scanner and multi-line `#print axioms` parser against smuggling attacks.
 (def- run-scanner-self-tests () -> bool !io
-  (let* ((c6 (strip-lean "def msg := \"sorry\" -- safe string literal"))
+  (let* ((c6 (strip-lean "def msg := /- ! -/ \"sorry\" -- safe string literal"))
          (c9 (strip-lean "def x := r#\"unterminated raw ; theorem bad := sorry"))
          (c10 (strip-lean "def x := \"unterminated str ; theorem bad := sorry"))
          (c11 (strip-lean "/- unterminated comment ; theorem bad := sorry"))
-         (c12 (strip-lean "def x := s!\"{ (fun _ => \"x\") sorry }\""))
          (ax-ok (join-axiom-lines
                   (list "'AlienOS.foo' depends on axioms: [propext," " Classical.choice, Quot.sound]")
                   "" nil))
@@ -273,18 +285,22 @@
                   (stripped-triggers-p "def s' := 1 ; theorem bad := sorry ; def t' := 2")
                   (stripped-triggers-p "def x := 'ab' ; theorem bad := sorry")
                   (stripped-triggers-p "def x := 'a sorry b'")
+                  (stripped-triggers-p "def x := Macro.trace[probe] \"{sorry}\"")
                   (at c6 0)
                   (equal (scan-forbidden (at c6 1) (forbidden-tokens) "") "")
                   (not (at c9 0))
                   (not (at c10 0))
                   (not (at c11 0))
-                  (not (at c12 0))
+                  (rejects-interpolation-p "def x := s!\"{sorry}\"")
+                  (rejects-interpolation-p "def x := s!  \"{sorry}\"")
+                  (rejects-interpolation-p "def x := s! \t \"{sorry}\"")
+                  (rejects-interpolation-p "def x := s! /- gap /- nested -/ -/ -- gap\n  \"{sorry}\"")
                   (fx= (len ax-ok) 1)
                   (axiom-line-ok-p (car ax-ok))
                   (fx= (len ax-bad) 1)
                   (not (axiom-line-ok-p (car ax-bad))))))
     (if ok
-      (progn (print "[PASS] scanner + axiom-parser self-test (char escapes, raw strings, multi-prime, fail-closed EOF, wrapped axioms)") t)
+      (progn (print "[PASS] scanner + axiom-parser self-test (char escapes, raw strings, primed names, EOF and spaced interpolation rejection, wrapped axioms)") t)
       (progn (print-err "[FAIL] scanner + axiom-parser self-test failed") nil))))
 
 ;; Validate every `import <mod>` statement in token stream against the strict allowlist.
