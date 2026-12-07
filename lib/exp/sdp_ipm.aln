@@ -411,6 +411,20 @@
       ((f64< (f64-vec-ref m (fx+ (fx* n i) i)) neg-tol) nil)
       (t (diag-min-ok? m n neg-tol (fx+ i 1)))))
 
+  ;; Sum_i |y_i| ||A_i||_F, which bounds the norm of every partial sum of -sum_i y_i A_i.
+  (def- weighted-fro ((amats (vec f64-vec)) (y &f64-vec) (i i64) (m i64) (acc f64)) -> f64
+    (if (fx>= i m)
+      acc
+      (weighted-fro amats y (fx+ i 1) m (f64+ acc (f64* (fabs (f64-vec-ref y i)) (sc/sdp-norm-fro (at amats i)))))))
+
+  ;; True when a computed smallest eigenvalue lmin of -sum_i y_i A_i stays >= -cert-tol after subtracting its
+  ;; worst-case error 4 (m + 4n + 4) eps mag, mag = sum_i |y_i| ||A_i||_F (m-term accumulation plus a backward-stable
+  ;; eigensolver). A diverging dual iterate makes the rounding of the accumulated matrix swamp a negative eigenvalue.
+  (def- eig-clears? ((lmin f64) (mag f64) (m i64) (n i64) (cert-tol f64)) -> bool
+    (and (lc/f64-finite-p mag)
+         (not (f64< (f64- lmin (f64* (f64* (f64 (fx* 4 (fx+ m (fx+ (fx* 4 n) 4)))) 2.220446049250313e-16) mag))
+                (f64- 0.0 cert-tol)))))
+
   ;; Checks independent Farkas certificate on normalized data: b^T y_hat = 1 and -sum y_hat_i A_i >= -cert-tol.
   (def- (check-primal-infeas a) ((amats (vec f64-vec)) (b f64-vec) (y f64-vec) (n i64) (m i64)
                                  (cert-tol f64) (iter i64) (lim a)) -> (r/Option sc/SdpSolution)
@@ -428,7 +442,7 @@
                 (match (sc/sdp-min-eig mray n lim)
                   ((r/Err _) (r/None))
                   ((r/Ok lmin)
-                   (if (not (f64< lmin (f64- 0.0 cert-tol)))
+                   (if (and (not (f64< lmin (f64- 0.0 cert-tol))) (eig-clears? lmin (weighted-fro amats yhat 0 m 0.0) m n cert-tol))
                      (let ((dres (fmax 0.0 (f64- 0.0 lmin))))
                        (match (sc/sdp-make-solution 'infeasible (f64-vec-make nn 0.0) yhat mray
                                 0.0 1.0 0.0 dres 0.0 0.0 0.0 lmin iter)
