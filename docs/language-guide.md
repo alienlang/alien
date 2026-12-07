@@ -1240,11 +1240,14 @@ to its base type, and every binder annotated with it gains the predicate as a co
   `(type (W a) ...)` carries no refinement, so `(W i64)` is its plain expansion. Only a declaration opens type
   parameters: a top-level form or a member of an `impl` / `trait` body. In an expression, `(data (+ 0 E) ...)` or
   `(type ...)` calls a local of that name, and its arguments are ordinary code with every guard and check.
-- **Validation**: a cyclic refined alias, a non-variable binder, and a predicate that names a refined alias or a
-  record alias (it would re-enter the alias being expanded) are all rejected. The field specs of a record alias
-  `(type E (record ...))` may name a refined alias, as in `(:k (i64 p (let (((z Even) p)) t)))`, whose check then runs
-  wherever `E` is checked (a `let`, `bind` or `lambda` binder included), but no record alias, `E` itself included, and a
-  record alias whose field types reach it again (`(:next :opt (? L))` in `L`) is the cyclic alias it spells.
+- **Validation**: a cyclic refined alias, a non-variable binder, and a predicate that names a refined, record,
+  container or plain alias (it would re-enter the alias being expanded, or its own check would go unlowered) are all
+  rejected. The field specs of a record alias `(type E (record ...))`, its container fields included, may name a
+  refined alias, as in `(:k (i64 p (let (((z Even) p)) t)))`, or a container alias, whose check then runs wherever `E`
+  is checked (a `let`, `bind` or `lambda` binder included), but no record alias, `E` itself included, and no container
+  alias that reaches one; the element specs of a container alias may name a refined alias but no container or record
+  alias. An alias whose types reach it again (`(:next :opt (? L))` in `L`, `(type A (map str A))`) is the cyclic alias
+  it spells, while one an alias reaches twice (`X` in `(type A (map X X))`) is no cycle.
   Predicates are ordinary pure expressions, so an effectful call inside one fails the capability check instead of
   smuggling an effect into a contract. A predicate reads only its binder, the names it binds itself and function
   names: any other free value name would read whatever the use site binds under it, so it is rejected, inside a
@@ -1262,11 +1265,13 @@ to its base type, and every binder annotated with it gains the predicate as a co
   `bind` / `mv-let` binder named `even-p` beside an `Even` annotation is rejected ("rename that local"). Each binder is
   checked under the names its check sees: a parallel `let` binder under the outer scope and itself, a `let*` binder
   under the binders before it, and a `bind` variable under all of the variables. An inline spec's predicate is code
-  checked the same way, through any `(? ...)` and the fields of a `(record ...)`: a refined `lambda` or typed binder
-  nested in it may not call a local of the enclosing scope either. A record field typed with a refined alias,
+  checked the same way, through any `(? ...)`, the fields of a `(record ...)`, the elements and keys of a container,
+  and both halves of a two-element `(T pred)` return: a refined `lambda` or typed binder nested in it may not call a
+  local of the enclosing scope either. A record field typed with a refined alias,
   `(r (record (:port Even)))`, is checked as `(x Even)` is, and so are a container whose element or key type is one,
   `(v (vec Even))`, every element check of a container alias, `(v Evens)`, and a refined `lambda` or typed binder
-  nested in a record alias's field specs wherever a binder is typed with the alias; the calls a record alias's field
+  nested in a record alias's field specs or a container alias's element specs wherever a binder is typed with the
+  alias; the calls a record alias's field
   specs make directly, and an element check a write into a refined container runs at the write, are not yet (see
   [Known Issues](internals.md#known-issues--open-work)).
 - **Where a refinement is carried**: `def` / `def-` / `defun` / `defun-local` parameters and returns (including
