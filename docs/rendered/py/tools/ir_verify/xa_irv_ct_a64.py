@@ -342,12 +342,23 @@ def xca_step_alu(c: XaiCfgMap, st, ins, idx: int):
         if (al_truthy(ext) and al_num_eq(d, 31))
         else xca_wz(st, d, r, xcb_fresh(idx))
     )
-    if (al_eq(op, sym("adds-r")) or al_eq(op, sym("subs-r"))):
-        return (c, xcb_set_flags(
-            st1,
+    if al_eq(op, sym("subs-r")):
+        va0 = (None if al_num_eq(n, 31) else xcb_vn(st1, n))
+        need_vn = (
+            al_bool((not al_num_eq(n, 31))) and
+            (al_bool((not al_num_eq(d, n))) and al_bool((va0 is None)))
+        )
+        va = (xcb_fresh(idx) if al_truthy(need_vn) else va0)
+        st2 = (xcb_set_vn(st1, n, a, va) if al_truthy(need_vn) else st1)
+        return (c, xcb_set_flags_xk(
+            st2,
             al_or(xct_s(a), lambda: xct_s(b)),
-            (xcb_cmp_src(a, b, same) if al_eq(op, sym("subs-r")) else xcb_arith_src(r))
+            xcb_cmp_src(a, b, same),
+            (None if (va is None) else cons(va, xct_nn(b))),
+            xcb_small_k(b)
         ), 0, None)
+    elif al_eq(op, sym("adds-r")):
+        return (c, xcb_set_flags(st1, al_or(xct_s(a), lambda: xct_s(b)), xcb_arith_src(r)), 0, None)
     else:
         return (c, st1, 0, None)
 
@@ -368,15 +379,24 @@ def xca_step_addi(c: XaiCfgMap, st, ins, idx: int):
     r = xcb_so_imm(xct_addsub(a, b, sub_p), a, k)
     st1 = (xca_wz(st, d, r, xcb_fresh(idx)) if al_truthy(fl) else (xcb_set(st, 31, r) if al_num_eq(d, 31) else xcb_set_vn(st, d, r, xcb_fresh(idx))))
     if al_truthy(fl):
-        return (c, xcb_set_flags_x(
-            st1,
+        rn = nth(2, ins)
+        va0 = xcb_vn(st1, rn)
+        need_vn = (
+            (
+                al_bool((not al_num_eq(rn, 31))) and
+                (al_bool((not al_num_eq(d, rn))) and al_bool((va0 is None)))
+            )
+            if al_truthy(sub_p)
+            else None
+        )
+        va = (xcb_fresh(idx) if al_truthy(need_vn) else va0)
+        st2 = (xcb_set_vn(st1, rn, a, va) if al_truthy(need_vn) else st1)
+        return (c, xcb_set_flags_xk(
+            st2,
             xct_s(a),
             (xcb_cmp_src(a, b, None) if al_truthy(sub_p) else xcb_arith_src(r)),
-            (
-                cons(xcb_vn(st, nth(2, ins)), True)
-                if (al_truthy(sub_p) and (not (xcb_vn(st, nth(2, ins)) is None)))
-                else None
-            )
+            (cons(va, True) if (al_truthy(sub_p) and (not (va is None))) else None),
+            (xcb_small_k(b) if al_truthy(sub_p) else None)
         ), 0, None)
     else:
         return (c, st1, 0, None)
@@ -598,11 +618,14 @@ def xca_step_cmp(c: XaiCfgMap, st, ins, idx: int):
     elif al_truthy(xav_str_starts_with_p(s, "tst")):
         return (c, xcb_set_flags(st, fs, xca_logic_src((a if al_truthy(same) else xct_and(a, b)))), 0, None)
     else:
+        need_vn = (al_bool((va is None)) and al_bool((not al_num_eq(n, 31))))
+        va1 = (xcb_fresh(idx) if al_truthy(need_vn) else va)
+        st1 = (xcb_set_vn(st, n, a, va1) if al_truthy(need_vn) else st)
         return (c, xcb_set_flags_xk(
-            st,
+            st1,
             fs,
             xcb_cmp_src(a, b, same),
-            (None if (va is None) else cons(va, xct_nn(b))),
+            (None if (va1 is None) else cons(va1, xct_nn(b))),
             xcb_small_k(b)
         ), 0, None)
 

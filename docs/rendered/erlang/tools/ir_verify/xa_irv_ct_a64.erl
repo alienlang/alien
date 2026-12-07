@@ -412,16 +412,38 @@ xca_step_alu(C, St, Ins, Idx) ->
         true -> xcb_set(St, 31, R);
         false -> xca_wz(St, D, R, xcb_fresh(Idx))
     end,
-    case ((Op =:= 'adds-r') orelse (Op =:= 'subs-r')) of
-        true -> {values, C, xcb_set_flags(
-    St1,
-    case xct_s(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
     case (Op =:= 'subs-r') of
-        true -> xcb_cmp_src(A, B, Same);
-        false -> xcb_arith_src(R)
-    end
+        true -> Va0 = case (N =:= 31) of
+            true -> nil;
+            false -> xcb_vn(St1, N)
+        end,
+        NeedVn = ((not (N =:= 31)) andalso (not (D =:= N)) andalso (Va0 =:= nil orelse Va0 =:= [])),
+        Va = case al_truthy(NeedVn) of
+            true -> xcb_fresh(Idx);
+            false -> Va0
+        end,
+        St2 = case al_truthy(NeedVn) of
+            true -> xcb_set_vn(St1, N, A, Va);
+            false -> St1
+        end,
+        {values, C, xcb_set_flags_xk(
+    St2,
+    case xct_s(A) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> xct_s(B) end,
+    xcb_cmp_src(A, B, Same),
+    case (Va =:= nil orelse Va =:= []) of
+        true -> nil;
+        false -> al_cons(Va, xct_nn(B))
+    end,
+    xcb_small_k(B)
 ), 0, nil};
-        false -> {values, C, St1, 0, nil}
+        false -> case (Op =:= 'adds-r') of
+            true -> {values, C, xcb_set_flags(
+    St1,
+    case xct_s(A) of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> xct_s(B) end,
+    xcb_arith_src(R)
+), 0, nil};
+            false -> {values, C, St1, 0, nil}
+        end
     end.
 
 %% Immediate add/sub (rn and rd 31 = sp; the flag-setting forms write xzr), with exact stack-offset tracking.
@@ -455,15 +477,34 @@ xca_step_addi(C, St, Ins, Idx) ->
     end,
     case al_truthy(Fl) of
         true ->
-            {values, C, xcb_set_flags_x(
-    St1,
+            Rn = al_nth(2, Ins),
+            Va0 = xcb_vn(St1, Rn),
+            NeedVn = case al_truthy(SubP) of
+                true ->
+                    ((not (Rn =:= 31)) andalso (not (D =:= Rn)) andalso (Va0 =:= nil orelse Va0 =:= []));
+                false -> nil
+            end,
+            Va = case al_truthy(NeedVn) of
+                true -> xcb_fresh(Idx);
+                false -> Va0
+            end,
+            St2 = case al_truthy(NeedVn) of
+                true -> xcb_set_vn(St1, Rn, A, Va);
+                false -> St1
+            end,
+            {values, C, xcb_set_flags_xk(
+    St2,
     xct_s(A),
     case al_truthy(SubP) of
         true -> xcb_cmp_src(A, B, nil);
         false -> xcb_arith_src(R)
     end,
-    case (al_truthy(SubP) andalso (not al_null(xcb_vn(St, al_nth(2, Ins))))) of
-        true -> al_cons(xcb_vn(St, al_nth(2, Ins)), true);
+    case (al_truthy(SubP) andalso (not (Va =:= nil orelse Va =:= []))) of
+        true -> al_cons(Va, true);
+        false -> nil
+    end,
+    case al_truthy(SubP) of
+        true -> xcb_small_k(B);
         false -> nil
     end
 ), 0, nil};
@@ -817,13 +858,22 @@ xca_step_cmp(C, St, Ins, Idx) ->
         end
     )
 ), 0, nil};
-                false -> {values, C, xcb_set_flags_xk(
-    St,
+                false -> NeedVn = ((Va =:= nil orelse Va =:= []) andalso (not (N =:= 31))),
+                Va1 = case al_truthy(NeedVn) of
+                    true -> xcb_fresh(Idx);
+                    false -> Va
+                end,
+                St1 = case al_truthy(NeedVn) of
+                    true -> xcb_set_vn(St, N, A, Va1);
+                    false -> St
+                end,
+                {values, C, xcb_set_flags_xk(
+    St1,
     Fs,
     xcb_cmp_src(A, B, Same),
-    case (Va =:= nil orelse Va =:= []) of
+    case (Va1 =:= nil orelse Va1 =:= []) of
         true -> nil;
-        false -> al_cons(Va, xct_nn(B))
+        false -> al_cons(Va1, xct_nn(B))
     end,
     xcb_small_k(B)
 ), 0, nil}
