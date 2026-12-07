@@ -637,7 +637,11 @@
 
 ;; The pinned heap pointer (x86-64 r12, AArch64 x27): a public pointer into the "hp" region, which holds every object
 ;; allocated inline by bumping it (its content taint is the join of all their stores; object positions are unknown).
+;; Object position 0 marks it fresh: no live copy of its current value exists (see xct-hp-fresh-p).
 (def xct-hp-av () (xct-ptr-av "hp" "obj"))
+
+;; The pinned heap pointer at a function entry: fresh (no copy of its value is live yet).
+(def xct-hp-entry-av () (xct-with-po (xct-hp-av) 0))
 
 ;; Register the "hp" region as initially public (an unknown region would read as fully secret).
 (def xct-hp-init ((c xai-cfg-map)) -> xai-cfg-map (xct-rg-put c "hp" nil nil t "obj"))
@@ -646,9 +650,13 @@
 (def xct-hp-reg-p (v) -> bool
   (and (not (xct-s v)) (not (null (xct-rs v))) (has (xct-rs v) "hp") (fx= (len (map-keys (xct-rs v))) 1)))
 
+;; True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches.
+(def xct-hp-fresh-p (v) -> bool (and (xct-hp-reg-p v) (equal (xct-po v) 0)))
+
 ;; Copy of the pinned heap pointer at instruction idx (the start of an inline bump allocation): (values c av), a public
 ;; pointer at object position 0 into the fresh field-tracked region "hp@<fn>@<idx>", whose stores also join into
-;; "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee.
+;; "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee; callers
+;; take it only from a fresh heap pointer (xcb-hp-copy), so two copies of one value never become two objects.
 (def xct-hp-copy ((c xai-cfg-map) (idx i64))
   (let ((site (cat "hp@" (get c "fn") "@" (str idx))))
     (values (xct-fld-init (xct-rg-put c site nil nil t "obj") site (map))
