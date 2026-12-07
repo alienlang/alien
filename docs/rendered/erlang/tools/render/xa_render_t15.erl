@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 346 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 347 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xar_t15_impl_params/1, xar_t15_param_impl_p/1, xar_t15_header_params/1, xar_t15_where/1, xar_t15_fn_hdr_tail_p/1, xar_t15_trait_params/1, xar_t15_impl_types/1, xar_t15_impl_trait/1, xar_t15_assoc_p/1, xar_t15_assocs/1, xar_t15_trait_p/1, xar_t15_impl_p/3, xar_t15_witness_raw/2, xar_t15_record_p/1, xar_t15_record_optional_p/1, xar_t15_record_field_type/1, xar_t15_record_info/3, xar_t15_record_field/2, xar_t15_type_in/6, xar_t15_render_record/6, xar_t15_call_formal_types/4, xar_t15_register_projections/3, xar_t15_projection_trait/2, xar_t15_render_projection/5, xar_t15_projection_param/1, xar_t15_pair_item_type/3, xar_t15_infer/2, xar_t15_register_record_return/3, xar_t15_prepare/2, xar_t15_nat_eq_map/2, xar_t15_nat_non_eq_where/1, xar_t15_nat_trait_form/3, xar_t15_nat_trait_assoc_names/1, xar_t15_nat_impl_assoc_binding/2, xar_t15_nat_impl_cons_vars/1, xar_t15_nat_impl_cons_where/1, xar_t15_nat_pattern_label/1, xar_t15_nat_zip_subst/3, xar_t15_nat_subst_ty/2, xar_t15_nat_find_impl_for/4, xar_t15_nat_quoted_kw/1, xar_t15_go_method_name/2, xar_t15_go_witness_name/4, xar_t15_go_proj_type/5, xar_t15_go_constraint_type/5, xar_t15_go_extra_proj_params/6, xar_t15_go_dict_params/8, xar_t15_go_defun_where/5, xar_t15_go_bind_dicts_env/2, xar_t15_go_render_trait/3, xar_t15_go_render_impl/3, xar_t15_go_witness_expr/4, xar_t15_go_render_typed_arg/4, xar_t15_nat_method_formal_tys/5, xar_t15_go_render_call/3, xar_t15_go_render_generic/3, xar_t15_go_record_param_atys/3, xar_t15_go_record_op_ty/4, xar_t15_go_render_map_read/4, xar_t15_go_render_ret_hook/4, xar_t15_go_let_inferred_ty/3, xar_t15_go_pair_field_access/4, xar_t15_erl_impl_fn_raw/4, xar_t15_erl_where_comment/3, xar_t15_erl_render_trait/5, xar_t15_erl_impl_renamed_members/3, xar_t15_erl_where_arity/1, xar_t15_erl_where_params/1, xar_t15_erl_collect_impl_funs/5, xar_t15_erl_render_impl/5, xar_t15_erl_witness_expr/3, xar_t15_erl_render_call/4, xar_t15_erl_render_generic/4, xar_t15_erl_record_safe_p/5, xar_t15_erl_record_tvar_used_p/2, xar_t15_cpp_render_trait/3, xar_t15_cpp_tparams_decl/7, xar_t15_cpp_impl_decl/3, xar_t15_cpp_collect_impl_decls/4, xar_t15_cpp_render_impl/3, xar_t15_cpp_render_call/3, xar_t15_cpp_generic_targs/4, xar_t15_sk_join_params/2, xar_t15_sk_merge_tpset/2, xar_t15_sk_bind_var_ty/5, xar_t15_sk_record_field_for/4, xar_t15_sw_record_get/4, xar_t15_sw_record_get_or/5, xar_t15_sw_render_projection/5, xar_t15_sw_render_trait/4, xar_t15_sw_render_impl/4, xar_t15_sw_prep_where/6, xar_t15_sw_render_call/3, xar_t15_sw_render_generic_call/3, xar_t15_kt_len_call_p/1, xar_t15_kt_record_get/4, xar_t15_kt_record_get_or/5, xar_t15_kt_render_projection/5, xar_t15_kt_render_trait/4, xar_t15_kt_render_impl/4, xar_t15_kt_prep_where/6, xar_t15_kt_render_call/3, xar_t15_kt_render_generic_call/3, xar_t15_pjtr_witness_name/6, xar_t15_pjtr_trait/4, xar_t15_pjtr_impl/4, xar_t15_pjtr_prepend_params/2, xar_t15_pjtr_defun_where/9, xar_t15_pjtr_witness_expr/4, xar_t15_pjtr_call/4, xar_t15_pjtr_generic/4, xar_t15_pjtr_seed_rust_stbl/2, xar_t15_pjtr_rust_where_fn_p/3, xar_t15_pjtr_seed_ts_stbl/2, xar_t15_pjtr_let_tys/5, xar_t15_pjtr_mvlet_tys/4, xar_t15_pjtr_lambda_tys/3, xar_t15_pjtr_render_carcdr/5, xar_t15_pjtr_render_get/4, xar_t15_pjtr_ts_accessors/3, xar_t15_pjtr_prelude/2]).
 
@@ -939,14 +939,17 @@ xar_t15_map_record_items(Xs, F) ->
 xar_t15_subst(Ty, Bs) ->
     case is_atom(Ty) of
         true -> al_map_get_or(Bs, xar_t15_bind_key(Ty), Ty);
-        false -> case al_truthy(xar_t15_record_p(Ty)) of
-            true -> al_cons(al_car(Ty), xar_t15_map_record_items(al_cdr(Ty), fun(X) -> xar_t15_subst(X, Bs) end));
-            false -> case (is_list(Ty) andalso Ty =/= []) of
-                true -> al_cons(case is_atom(al_car(Ty)) of
+        false -> case al_truthy(xar_t15_quoted_p(Ty)) of
+            true -> Ty;
+            false -> case al_truthy(xar_t15_record_p(Ty)) of
+                true -> al_cons(al_car(Ty), xar_t15_map_record_items(al_cdr(Ty), fun(X) -> xar_t15_subst(X, Bs) end));
+                false -> case (is_list(Ty) andalso Ty =/= []) of
+                    true -> al_cons(case is_atom(al_car(Ty)) of
     true -> al_car(Ty);
     false -> xar_t15_subst(al_car(Ty), Bs)
 end, xar_map_list(al_cdr(Ty), fun(X_1) -> xar_t15_subst(X_1, Bs) end));
-                false -> Ty
+                    false -> Ty
+                end
             end
         end
     end.
@@ -1033,6 +1036,13 @@ xar_t15_find_binding(Xs, Name) ->
         end
     end.
 
+%% True for a quoted singleton symbol type `'circle`: a literal that names no alias or type variable, even when it
+%% case-folds to an alias name (matching it as a reference recursed through `(type Circle (record (:kind 'circle)))`).
+% local
+% -spec xar_t15_quoted_p(any()) -> boolean().
+xar_t15_quoted_p(X) ->
+    ((is_list(X) andalso X =/= []) andalso (al_car(X) =:= quote)).
+
 %% Match checked constructor trees; nil is mismatch and a map is successful bindings.
 % local
 xar_t15_match(P, Actual, Vars, Bs, St) ->
@@ -1045,41 +1055,47 @@ xar_t15_match(P, Actual, Vars, Bs, St) ->
         true -> nil;
         false -> case (al_truthy(xar_t15_imprecise_p(A)) orelse (P_1 =:= nil orelse P_1 =:= [])) of
             true -> Bs;
-            false -> case (is_atom(P_1) andalso maps:is_key(xar_t15_bind_key(P_1), Vars)) of
-                true -> K = xar_t15_bind_key(P_1),
-                Old = maps:get(K, Bs, nil),
-                case (Old =:= nil orelse Old =:= []) of
-                    true -> al_put(Bs, K, A);
-                    false -> xar_t15_match(Old, A, #{}, Bs, St)
+            false -> case (al_truthy(xar_t15_quoted_p(P_1)) orelse al_truthy(xar_t15_quoted_p(A))) of
+                true -> case (P_1 =:= A) of
+                    true -> Bs;
+                    false -> nil
                 end;
-                false -> case (is_atom(P_1) andalso is_atom(A)) of
-                    true -> case (xar_t15_prim_key(P_1) =:= xar_t15_prim_key(A)) of
-                        true -> Bs;
-                        false -> nil
+                false -> case (is_atom(P_1) andalso maps:is_key(xar_t15_bind_key(P_1), Vars)) of
+                    true -> K = xar_t15_bind_key(P_1),
+                    Old = maps:get(K, Bs, nil),
+                    case (Old =:= nil orelse Old =:= []) of
+                        true -> al_put(Bs, K, A);
+                        false -> xar_t15_match(Old, A, #{}, Bs, St)
                     end;
-                    false -> case (al_truthy(xar_t15_record_p(P_1)) andalso al_truthy(xar_t15_record_p(A))) of
-                        true -> Pi = xar_t15_record_info(P_1, nil, nil),
-                        Ai = xar_t15_record_info(A, nil, nil),
-                        case ((al_car(al_cdr(Pi)) =:= al_car(al_cdr(Ai))) andalso (al_nth(3, Pi) =:= al_nth(3, Ai))) of
-                            true -> xar_t15_match_record_fields(al_car(Pi), al_car(Ai), Vars, Bs, St);
+                    false -> case (is_atom(P_1) andalso is_atom(A)) of
+                        true -> case (xar_t15_prim_key(P_1) =:= xar_t15_prim_key(A)) of
+                            true -> Bs;
                             false -> nil
                         end;
-                        false -> case ((is_list(P_1) andalso P_1 =/= []) andalso
-                            al_truthy(xar_t15_find(
-                                maps:get("registry", St, nil),
-                                "assoc/",
-                                al_car(P_1),
-                                maps:get("scope", St, nil),
-                                maps:get("imports", St, nil)
-                            ))) of
-                            true -> Bs;
+                        false -> case (al_truthy(xar_t15_record_p(P_1)) andalso al_truthy(xar_t15_record_p(A))) of
+                            true -> Pi = xar_t15_record_info(P_1, nil, nil),
+                            Ai = xar_t15_record_info(A, nil, nil),
+                            case ((al_car(al_cdr(Pi)) =:= al_car(al_cdr(Ai))) andalso (al_nth(3, Pi) =:= al_nth(3, Ai))) of
+                                true -> xar_t15_match_record_fields(al_car(Pi), al_car(Ai), Vars, Bs, St);
+                                false -> nil
+                            end;
                             false -> case ((is_list(P_1) andalso P_1 =/= []) andalso
-                                (is_list(A) andalso A =/= []) andalso
-                                (xar_t15_head(P_1) =:= xar_t15_head(A))) of
-                                true -> xar_t15_match_list(al_cdr(P_1), al_cdr(A), Vars, Bs, St);
-                                false -> case (P_1 =:= A) of
-                                    true -> Bs;
-                                    false -> nil
+                                al_truthy(xar_t15_find(
+                                    maps:get("registry", St, nil),
+                                    "assoc/",
+                                    al_car(P_1),
+                                    maps:get("scope", St, nil),
+                                    maps:get("imports", St, nil)
+                                ))) of
+                                true -> Bs;
+                                false -> case ((is_list(P_1) andalso P_1 =/= []) andalso
+                                    (is_list(A) andalso A =/= []) andalso
+                                    (xar_t15_head(P_1) =:= xar_t15_head(A))) of
+                                    true -> xar_t15_match_list(al_cdr(P_1), al_cdr(A), Vars, Bs, St);
+                                    false -> case (P_1 =:= A) of
+                                        true -> Bs;
+                                        false -> nil
+                                    end
                                 end
                             end
                         end

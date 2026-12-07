@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 64 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 95 fns, 0 structs | 5 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -890,4 +890,728 @@ def xae_t12e_butlast(xs, acc):
         return reverse(acc)
     else:
         return xae_t12e_butlast(tail(xs), cons(head(xs), acc))
+
+# Validates type annotations inside any 3-element `(x T pred)` inline predicate of a `lambda` parameter list.
+def xae_t12e_validate_lam_preds(ps, smap, tpset, effset) -> bool:
+    if (not pairp(ps)):
+        return True
+    else:
+        p = head(ps)
+        if (pairp(p) and pairp(tail(p)) and pairp(tail(tail(p))) and (tail(tail(tail(p))) is None)):
+            xae_validate_expr_types(nth(2, p), smap, tpset, effset)
+        else:
+            True
+        return xae_t12e_validate_lam_preds(tail(ps), smap, tpset, effset)
+
+# Splits a `lambda` `-> rawret` annotation into `(base-ret . pred-over-__xa_lrr-or-nil)`, mirroring `xa-ref-lam-ret-pred`.
+def xae_t12e_split_lam_ret(rawret, smap, tpset):
+    ps = xae_t12_preds_for(rawret, smap, tpset, sym("__xa_lrr"))
+    if pairp(ps):
+        return cons(
+            (head(rawret) if al_truthy(xae_t12_refine_p(rawret, smap, tpset)) else rawret),
+            xae_t12_conj(ps)
+        )
+    elif (pairp(rawret) and
+        al_truthy(xae_proper_list_p(rawret)) and
+        al_num_eq(xae_proper_list_len_loop(rawret, 0), 2) and
+        (not (head(rawret) is None)) and
+        al_truthy(xae_t12_ret_pred_form_p(head(tail(rawret)), smap, tpset))):
+        ps2 = xae_t12_preds_for(head(rawret), smap, tpset, sym("__xa_lrr"))
+        if (ps2 is None):
+            return cons(rawret, None)
+        else:
+            p2 = xae_t12_rebind_pred(head(tail(rawret)), "result", sym("__xa_lrr"))
+            return cons(
+                (head(head(rawret)) if al_truthy(xae_t12_refine_p(head(rawret), smap, tpset)) else head(rawret)),
+                xae_t12_conj(append(ps2, [p2]))
+            )
+    else:
+        return cons(rawret, None)
+
+# Builds always-on entry guard forms for every refined parameter `(x T)` or `(x T pred)` of a `lambda`.
+# local
+def xae_t12e_lam_param_guards(ps, smap, tpset, acc):
+    if (not pairp(ps)):
+        return reverse(acc)
+    else:
+        p = head(ps)
+        if al_truthy(xae_rest_marker_p(p)):
+            return reverse(acc)
+        elif (pairp(p) and symbolp(head(p)) and (not (head(p) is None)) and pairp(tail(p))):
+            nm = head(p)
+            tps = xae_t12_preds_for(head(tail(p)), smap, tpset, nm)
+            preds = (append(tps, [nth(2, p)]) if (pairp(tail(tail(p))) and (tail(tail(tail(p))) is None)) else tps)
+            g = (
+                None
+                if (preds is None)
+                else [
+                    sym("if"),
+                    xae_t12_conj(preds),
+                    None,
+                    [sym("__xa_b_error"), ("Type error: lambda parameter " + str(nm) + " failed refinement check")]
+                ]
+            )
+            return xae_t12e_lam_param_guards(tail(ps), smap, tpset, (acc if (g is None) else cons(g, acc)))
+        else:
+            return xae_t12e_lam_param_guards(tail(ps), smap, tpset, acc)
+
+# Wraps a `lambda` body with its always-on parameter and return refinement checks, mirroring `xa-ref-rw-lam`.
+def xae_t12e_wrap_lam_body(ps, ret_pred, body, smap, tpset):
+    gs = xae_t12e_lam_param_guards(ps, smap, tpset, None)
+    body1 = (
+        body
+        if (ret_pred is None)
+        else (
+            lambda bexpr:
+                [
+                    [
+                        sym("let"),
+                        [[sym("__xa_lrr"), bexpr]],
+                        [
+                            sym("if"),
+                            ret_pred,
+                            sym("__xa_lrr"),
+                            [sym("__xa_b_error"), "Type error: lambda return failed refinement check"]
+                        ]
+                    ]
+                ]
+        )((head(body) if (pairp(body) and (tail(body) is None)) else cons(sym("progn"), body)))
+    )
+    if (gs is None):
+        return body1
+    else:
+        return append(gs, body1)
+
+# Splits a container type into `#(kind key-type elem-type)` (`kind` in `'list`, `'vec`, `'pvec`, `'map`, `'uniq`), or nil.
+def xae_t12e_ctr_parts(u, smap):
+    if (not (pairp(u) and al_truthy(xae_proper_list_p(u)) and symbolp(head(u)) and (not (head(u) is None)))):
+        return None
+    else:
+        h = string_downcase(str(head(u)))
+        n = xae_proper_list_len_loop(u, 0)
+        if (not (xae_lookup_tdecl_arity(h, smap) is None)):
+            return None
+        elif (al_num_eq(n, 2) and al_equal(h, "list")):
+            return [sym("list"), None, head(tail(u))]
+        elif (al_num_eq(n, 2) and (al_equal(h, "vec") or al_equal(h, "vector"))):
+            return [sym("vec"), None, head(tail(u))]
+        elif (al_num_eq(n, 2) and al_equal(h, "pvec")):
+            return [sym("pvec"), None, head(tail(u))]
+        elif (al_num_eq(n, 3) and
+            (al_equal(h, "vec") or al_equal(h, "vector")) and
+            al_truthy(xae_t12_len_idx_p(nth(2, u)))):
+            return [sym("vec"), None, head(tail(u))]
+        elif (al_num_eq(n, 3) and al_equal(h, "map")):
+            return [sym("map"), head(tail(u)), nth(2, u)]
+        elif (al_num_eq(n, 2) and al_equal(h, "!vec")):
+            return [sym("uniq"), None, head(tail(u))]
+        elif (al_num_eq(n, 3) and al_equal(h, "!vec") and al_truthy(xae_t12_len_idx_p(nth(2, u)))):
+            return [sym("uniq"), None, head(tail(u))]
+        elif (al_num_eq(n, 3) and al_equal(h, "!map")):
+            return [sym("uniq"), head(tail(u)), nth(2, u)]
+        else:
+            return None
+
+# Cycle-safe wrapper around `xae-t12-preds-for` for container elements, keeping visited alias names in `seen`.
+# local
+def xae_t12e_el_preds(texpr, smap, tpset, to, seen):
+    if al_truthy(xae_t12_opt_type_p(texpr)):
+        inner = xae_t12e_el_preds(head(tail(texpr)), smap, tpset, to, seen)
+        if (inner is None):
+            return None
+        else:
+            return [[sym("if"), [sym("null"), to], True, xae_t12_conj(inner)]]
+    elif (symbolp(texpr) and (not (texpr is None)) and (string_downcase(str(texpr)) in seen)):
+        return None
+    else:
+        r = xae_t12_refine_of(texpr, smap, tpset)
+        if (not (r is None)):
+            return xae_t12_lvl_preds(tail(r), head(r), to, None)
+        else:
+            rnm = xae_t12_recal_name(texpr, smap, tpset)
+            if ((not al_equal(rnm, "")) and (rnm in seen)):
+                return None
+            elif (not (xae_t15_rec_refine_preds(texpr, smap, tpset, to) is None)):
+                return xae_t15_rec_refine_preds(texpr, smap, tpset, to)
+            else:
+                return xae_t12e_ctr_preds_for(texpr, smap, tpset, to, seen)
+
+# Builds the `__xae_b_ref_all` predicate list for a container type or container-alias name bound to `to`, or nil.
+def xae_t12e_ctr_preds_for(texpr, smap, tpset, to, seen):
+    if (symbolp(texpr) and (not (texpr is None)) and (not al_truthy(xae_sym_bang_p(texpr)))):
+        nm = string_downcase(str(texpr))
+        if ((nm in tpset) or (nm in seen)):
+            return None
+        else:
+            arec = xae_lookup_alias(nm, smap)
+            if ((arec is None) or (not (al_at(arec, 0) is None))):
+                return None
+            else:
+                rhs = al_at(arec, 1)
+                if al_truthy(xae_t12_opt_type_p(rhs)):
+                    inner = xae_t12e_ctr_preds_for(head(tail(rhs)), smap, tpset, to, map_put(seen, nm, True))
+                    if (inner is None):
+                        return None
+                    else:
+                        return [[sym("if"), [sym("null"), to], True, xae_t12_conj(inner)]]
+                else:
+                    return xae_t12e_ctr_preds_for(rhs, smap, tpset, to, map_put(seen, nm, True))
+    elif al_truthy(xae_t12_opt_type_p(texpr)):
+        inner = xae_t12e_ctr_preds_for(head(tail(texpr)), smap, tpset, to, seen)
+        if (inner is None):
+            return None
+        else:
+            return [[sym("if"), [sym("null"), to], True, xae_t12_conj(inner)]]
+    else:
+        parts = xae_t12e_ctr_parts(texpr, smap)
+        if (parts is None):
+            return None
+        else:
+            kind = al_at(parts, 0)
+            kt = al_at(parts, 1)
+            vt = al_at(parts, 2)
+            kps = (None if (kt is None) else xae_t12e_el_preds(kt, smap, tpset, sym("__xa_re"), seen))
+            vps = (None if (vt is None) else xae_t12e_el_preds(vt, smap, tpset, sym("__xa_re"), seen))
+            if al_eq(kind, sym("uniq")):
+                if (pairp(kps) or pairp(vps)):
+                    return xae_raise("Type error: refined element type in a unique container is not supported; use (vec T) / (map K V)")
+                else:
+                    return None
+            elif ((kps is None) and (vps is None)):
+                return None
+            else:
+                return [
+                    [
+                        sym("__xae_b_ref_all"),
+                        [sym("quote"), kind],
+                        to,
+                        (None if (kps is None) else [sym("lambda"), [sym("__xa_re")], xae_t12_conj(kps)]),
+                        (None if (vps is None) else [sym("lambda"), [sym("__xa_re")], xae_t12_conj(vps)])
+                    ]
+                ]
+
+# Tail-recursive list element refinement loop for internal `__xae_b_ref_all`.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_t12e_all_list_d(xs, vf, genv, d: int):
+    if (not pairp(xs)):
+        return (True, genv)
+    else:
+        r, ng = xae_apply_tail_d(vf, [head(xs)], genv, d)
+        if al_truthy(xae_single(r)):
+            return xae_t12e_all_list_d(tail(xs), vf, ng, d)
+        else:
+            return (None, ng)
+
+# Tail-recursive vector element refinement loop for internal `__xae_b_ref_all`.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_t12e_all_vec_d(v, vf, i: int, n: int, genv, d: int):
+    if (i >= n):
+        return (True, genv)
+    else:
+        r, ng = xae_apply_tail_d(vf, [al_at(v, i)], genv, d)
+        if al_truthy(xae_single(r)):
+            return xae_t12e_all_vec_d(v, vf, al_wrap((i + 1)), n, ng, d)
+        else:
+            return (None, ng)
+
+# Tail-recursive persistent-vector element refinement loop using unshadowable `xa-pvec-ref`.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_t12e_all_pvec_d(v, vf, i: int, n: int, genv, d: int):
+    if (i >= n):
+        return (True, genv)
+    else:
+        r, ng = xae_apply_tail_d(vf, [xa_pvec_ref(v, i)], genv, d)
+        if al_truthy(xae_single(r)):
+            return xae_t12e_all_pvec_d(v, vf, al_wrap((i + 1)), n, ng, d)
+        else:
+            return (None, ng)
+
+# Tail-recursive map key/value refinement loop for internal `__xae_b_ref_all`.
+# local
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_t12e_all_map_d(m, ks, kf, vf, genv, d: int):
+    if (not pairp(ks)):
+        return (True, genv)
+    else:
+        k = head(ks)
+        kok, ng1 = ((True, genv) if (kf is None) else xae_apply_tail_d(kf, [k], genv, d))
+        if (not al_truthy(xae_single(kok))):
+            return (None, ng1)
+        else:
+            vok, ng2 = ((True, ng1) if (vf is None) else xae_apply_tail_d(vf, [m.get(k)], ng1, d))
+            if (not al_truthy(xae_single(vok))):
+                return (None, ng2)
+            else:
+                return xae_t12e_all_map_d(m, tail(ks), kf, vf, ng2, d)
+
+# Evaluates internal `(__xae_b_ref_all kind container key-fn val-fn)` shadow-proof element checks.
+# !caps: (!io !fs !net !exec !actors !jit !try)
+def xae_t12e_eval_ref_all_d(args, lenv, genv, d: int):
+    vals, ng = xae_eval_args_d(args, lenv, genv, d)
+    kind = head(vals)
+    ctr = head(tail(vals))
+    kf = nth(2, vals)
+    vf = nth(3, vals)
+    if al_eq(kind, sym("list")):
+        return xae_t12e_all_list_d(ctr, vf, ng, d)
+    elif al_eq(kind, sym("vec")):
+        if al_truthy(xae_vecp(ctr)):
+            return xae_t12e_all_vec_d(ctr, vf, 0, al_len(ctr), ng, d)
+        else:
+            return (True, ng)
+    elif al_eq(kind, sym("pvec")):
+        if al_truthy(xa_pvec_ok_p(ctr)):
+            return xae_t12e_all_pvec_d(ctr, vf, 0, xa_pvec_len(ctr), ng, d)
+        else:
+            return (True, ng)
+    elif al_eq(kind, sym("map")):
+        if al_truthy(xae_mapp(ctr)):
+            return xae_t12e_all_map_d(ctr, map_keys(ctr), kf, vf, ng, d)
+        else:
+            return (True, ng)
+    else:
+        return (True, ng)
+
+# Resolves a declared binder type (peeling `?` and following container-alias chains) to `#(kind kt vt)` or nil.
+# local
+def xae_t12e_wr_parts(rawt, smap, tpset, depth: int):
+    if ((rawt is None) or (depth > 16)):
+        return None
+    else:
+        u = xae_t12_unwrap_opt(rawt)
+        if (symbolp(u) and (not (u is None)) and (not (string_downcase(str(u)) in tpset))):
+            arec = xae_lookup_alias(string_downcase(str(u)), smap)
+            if ((not (arec is None)) and (al_at(arec, 0) is None)):
+                return xae_t12e_wr_parts(al_at(arec, 1), smap, tpset, al_wrap((depth + 1)))
+            else:
+                return None
+        else:
+            return xae_t12e_ctr_parts(u, smap)
+
+# Peels `(progn ... last)` wrappers off a write receiver expression so `(vec-set (progn xs) 0 v)` stays tracked.
+# local
+def xae_t12e_wr_recv(c):
+    if (pairp(c) and
+        symbolp(head(c)) and
+        (not (head(c) is None)) and
+        al_equal(string_downcase(str(head(c))), "progn") and
+        pairp(tail(c)) and
+        al_truthy(xae_proper_list_p(c))):
+        return xae_t12e_wr_recv(head(reverse(c)))
+    else:
+        return c
+
+# Extends write-check scope `env` with a parameter or `bind` variable list.
+# local
+def xae_t12e_wr_env_params(ps, env):
+    if (not pairp(ps)):
+        return env
+    else:
+        p = head(ps)
+        if (pairp(p) and symbolp(head(p)) and (not (head(p) is None)) and pairp(tail(p))):
+            return xae_t12e_wr_env_params(tail(ps), map_put(env, string_downcase(str(head(p))), head(tail(p))))
+        elif (symbolp(p) and (not (p is None))):
+            return xae_t12e_wr_env_params(tail(ps), map_put(env, string_downcase(str(p)), sym("shadow")))
+        else:
+            return xae_t12e_wr_env_params(tail(ps), env)
+
+# Extends write-check scope `env` with one `let`/`let*` binding `(lhs init)`, propagating untyped aliases of tracked vars.
+# local
+def xae_t12e_wr_env_let1(b, oenv, env):
+    if (not (pairp(b) and pairp(tail(b)) and (tail(tail(b)) is None))):
+        return env
+    else:
+        lhs = head(b)
+        if (pairp(lhs) and symbolp(head(lhs)) and (not (head(lhs) is None)) and pairp(tail(lhs))):
+            return map_put(env, string_downcase(str(head(lhs))), head(tail(lhs)))
+        elif (symbolp(lhs) and (not (lhs is None))):
+            rc = xae_t12e_wr_recv(head(tail(b)))
+            ty = (
+                al_map_get_or(oenv, string_downcase(str(rc)), None)
+                if (symbolp(rc) and (not (rc is None)))
+                else None
+            )
+            return map_put(env, string_downcase(str(lhs)), (sym("shadow") if ((ty is None) or al_eq(ty, sym("shadow"))) else ty))
+        else:
+            return env
+
+# Wraps a written element or merged map expression in a runtime refinement check under `--check-contracts`.
+# local
+def xae_t12e_wr_wrap(expr, etype, smap, tpset, hs: str, rc, mid: str):
+    ps = (None if (etype is None) else xae_t12_preds_for(etype, smap, tpset, sym("__xa_rv")))
+    if (ps is None):
+        return expr
+    else:
+        return [
+            sym("let"),
+            [[sym("__xa_rv"), expr]],
+            [
+                sym("if"),
+                xae_t12_conj(ps),
+                sym("__xa_rv"),
+                [
+                    sym("__xa_b_error"),
+                    ("Contract violation: " + hs + " " + mid + " " + str(rc) + " failed refinement check")
+                ]
+            ]
+        ]
+
+# Rewrites a direct container write node (`vec-set`, `put`, `map-put`, `pvec-set`, `pvec-push`, `map-merge`).
+# local
+def xae_t12e_wr_fix_direct(node, env, smap, tpset):
+    hs = (
+        string_downcase(str(head(node)))
+        if (pairp(node) and symbolp(head(node)) and (not (head(node) is None)))
+        else ""
+    )
+    is_wr = (
+        al_equal(hs, "vec-set") or
+        (
+            al_equal(hs, "put") or
+            (
+                al_equal(hs, "map-put") or
+                (al_equal(hs, "pvec-set") or (al_equal(hs, "pvec-push") or al_equal(hs, "map-merge")))
+            )
+        )
+    )
+    n = (xae_proper_list_len_loop(node, 0) if al_truthy(is_wr) else 0)
+    c = (head(tail(node)) if (n > 2) else None)
+    rc = xae_t12e_wr_recv(c)
+    ty = (
+        al_map_get_or(env, string_downcase(str(rc)), None)
+        if (al_truthy(is_wr) and symbolp(rc) and (not (rc is None)) and (not (hs in env)))
+        else None
+    )
+    parts = (None if ((ty is None) or al_eq(ty, sym("shadow"))) else xae_t12e_wr_parts(ty, smap, tpset, 0))
+    kind = (None if (parts is None) else al_at(parts, 0))
+    if (al_num_eq(n, 4) and
+        al_eq(kind, sym("vec")) and
+        (al_equal(hs, "vec-set") or al_equal(hs, "put"))):
+        return [
+            head(node),
+            c,
+            nth(2, node),
+            xae_t12e_wr_wrap(nth(3, node), al_at(parts, 2), smap, tpset, hs, rc, "element written into")
+        ]
+    elif (al_num_eq(n, 4) and
+        al_eq(kind, sym("map")) and
+        (al_equal(hs, "put") or al_equal(hs, "map-put"))):
+        return [
+            head(node),
+            c,
+            xae_t12e_wr_wrap(nth(2, node), al_at(parts, 1), smap, tpset, hs, rc, "element written into"),
+            xae_t12e_wr_wrap(nth(3, node), al_at(parts, 2), smap, tpset, hs, rc, "element written into")
+        ]
+    elif (al_num_eq(n, 4) and al_eq(kind, sym("pvec")) and al_equal(hs, "pvec-set")):
+        return [
+            head(node),
+            c,
+            nth(2, node),
+            xae_t12e_wr_wrap(nth(3, node), al_at(parts, 2), smap, tpset, hs, rc, "element written into")
+        ]
+    elif (al_num_eq(n, 3) and al_eq(kind, sym("pvec")) and al_equal(hs, "pvec-push")):
+        return [
+            head(node),
+            c,
+            xae_t12e_wr_wrap(nth(2, node), al_at(parts, 2), smap, tpset, hs, rc, "element written into")
+        ]
+    elif (al_num_eq(n, 3) and al_eq(kind, sym("map")) and al_equal(hs, "map-merge")):
+        return [
+            head(node),
+            c,
+            xae_t12e_wr_wrap(nth(2, node), [sym("map"), al_at(parts, 1), al_at(parts, 2)], smap, tpset, hs, rc, "entries merged into")
+        ]
+    else:
+        return node
+
+# Rewrites a rebuilt call node (direct or via unshadowed `funcall`) when it writes into a refined container binder.
+# local
+def xae_t12e_wr_fix(node, env, smap, tpset):
+    hs = (
+        string_downcase(str(head(node)))
+        if (pairp(node) and symbolp(head(node)) and (not (head(node) is None)))
+        else ""
+    )
+    if (al_equal(hs, "funcall") and
+        pairp(tail(node)) and
+        symbolp(head(tail(node))) and
+        (not (head(tail(node)) is None)) and
+        (not ("funcall" in env))):
+        return cons(head(node), xae_t12e_wr_fix_direct(tail(node), env, smap, tpset))
+    else:
+        return xae_t12e_wr_fix_direct(node, env, smap, tpset)
+
+# Shadows every variable symbol of a pattern in write-check scope `env`.
+# local
+def xae_t12e_wr_shadow_pat(pat, env):
+    if (symbolp(pat) and (not (pat is None))):
+        return map_put(env, string_downcase(str(pat)), sym("shadow"))
+    elif pairp(pat):
+        return xae_t12e_wr_shadow_pat(tail(pat), xae_t12e_wr_shadow_pat(head(pat), env))
+    else:
+        return env
+
+# Rewrites a list of expressions for element write checks under `env`.
+# local
+def xae_t12e_wr_exprs(xs, env, smap, tpset, acc):
+    if (not pairp(xs)):
+        return xae_rev_onto(acc, xs)
+    else:
+        return xae_t12e_wr_exprs(tail(xs), env, smap, tpset, cons(xae_t12e_wr_expr(head(xs), env, smap, tpset), acc))
+
+# Rewrites parallel `let`/`par-let` bindings under outer `oenv` and returns `(nbnds . body-env)`.
+# local
+def xae_t12e_wr_let_bnds(bs, oenv, cur, smap, tpset, acc):
+    if (not pairp(bs)):
+        return cons(reverse(acc), cur)
+    else:
+        b = head(bs)
+        nb = (
+            [head(b), xae_t12e_wr_expr(head(tail(b)), oenv, smap, tpset)]
+            if (pairp(b) and pairp(tail(b)) and (tail(tail(b)) is None))
+            else b
+        )
+        return xae_t12e_wr_let_bnds(tail(bs), oenv, xae_t12e_wr_env_let1(b, oenv, cur), smap, tpset, cons(nb, acc))
+
+# Rewrites sequential `let*` bindings and returns `(nbnds . body-env)`.
+# local
+def xae_t12e_wr_letstar_bnds(bs, env, smap, tpset, acc):
+    if (not pairp(bs)):
+        return cons(reverse(acc), env)
+    else:
+        b = head(bs)
+        nb = (
+            [head(b), xae_t12e_wr_expr(head(tail(b)), env, smap, tpset)]
+            if (pairp(b) and pairp(tail(b)) and (tail(tail(b)) is None))
+            else b
+        )
+        return xae_t12e_wr_letstar_bnds(tail(bs), xae_t12e_wr_env_let1(b, env, env), smap, tpset, cons(nb, acc))
+
+# Rewrites `cond` clauses (each clause is an expression sequence, never a call form).
+# local
+def xae_t12e_wr_cond(cls, env, smap, tpset, acc):
+    if (not pairp(cls)):
+        return reverse(acc)
+    else:
+        cl = head(cls)
+        return xae_t12e_wr_cond(tail(cls), env, smap, tpset, cons((xae_t12e_wr_exprs(cl, env, smap, tpset, None) if pairp(cl) else cl), acc))
+
+# Rewrites `case`/`match`/`recv-match` clauses, leaving clause heads verbatim and shadowing pattern vars when `pat-p`.
+# local
+def xae_t12e_wr_cls(cls, env, pat_p: bool, smap, tpset, acc):
+    if (not pairp(cls)):
+        return reverse(acc)
+    else:
+        cl = head(cls)
+        if pairp(cl):
+            cenv = (xae_t12e_wr_shadow_pat(head(cl), env) if al_truthy(pat_p) else env)
+            return xae_t12e_wr_cls(tail(cls), env, pat_p, smap, tpset, cons(cons(head(cl), xae_t12e_wr_exprs(tail(cl), cenv, smap, tpset, None)), acc))
+        else:
+            return xae_t12e_wr_cls(tail(cls), env, pat_p, smap, tpset, cons(cl, acc))
+
+# Rewrites one expression inserting element write checks for refined container binders under `--check-contracts`.
+# local
+def xae_t12e_wr_expr(e, env, smap, tpset):
+    if (not (pairp(e) and al_truthy(xae_proper_list_p(e)))):
+        return e
+    else:
+        hd = head(e)
+        args = tail(e)
+        hs = (string_downcase(str(head(e))) if (symbolp(head(e)) and (not (head(e) is None))) else "")
+        if (al_equal(hs, "quote") or al_equal(hs, "quasiquote") or al_equal(hs, "__xa_vec_lit")):
+            return e
+        elif ((al_equal(hs, "let") or al_equal(hs, "par-let")) and pairp(args) and pairp(tail(args))):
+            r = xae_t12e_wr_let_bnds(head(args), env, env, smap, tpset, None)
+            return cons(hd, cons(head(r), xae_t12e_wr_exprs(tail(args), tail(r), smap, tpset, None)))
+        elif (al_equal(hs, "let*") and pairp(args) and pairp(tail(args))):
+            r = xae_t12e_wr_letstar_bnds(head(args), env, smap, tpset, None)
+            return cons(hd, cons(head(r), xae_t12e_wr_exprs(tail(args), tail(r), smap, tpset, None)))
+        elif (al_equal(hs, "lambda") and pairp(args) and pairp(tail(args))):
+            benv = xae_t12e_wr_env_params(head(args), env)
+            rest = tail(args)
+            has_ret = xae_return_arrow_p(rest)
+            if al_truthy(has_ret):
+                return cons(
+                    hd,
+                    cons(
+                        head(args),
+                        cons(
+                            head(rest),
+                            cons(head(tail(rest)), xae_t12e_wr_exprs(tail(tail(rest)), benv, smap, tpset, None))
+                        )
+                    )
+                )
+            else:
+                return cons(hd, cons(head(args), xae_t12e_wr_exprs(rest, benv, smap, tpset, None)))
+        elif ((al_equal(hs, "bind") or al_equal(hs, "mv-let")) and
+            pairp(args) and
+            pairp(tail(args)) and
+            pairp(tail(tail(args)))):
+            benv = xae_t12e_wr_env_params(head(args), env)
+            return cons(
+                hd,
+                cons(
+                    head(args),
+                    cons(
+                        xae_t12e_wr_expr(head(tail(args)), env, smap, tpset),
+                        xae_t12e_wr_exprs(tail(tail(args)), benv, smap, tpset, None)
+                    )
+                )
+            )
+        elif al_equal(hs, "cond"):
+            return cons(hd, xae_t12e_wr_cond(args, env, smap, tpset, None))
+        elif ((al_equal(hs, "match") or al_equal(hs, "case")) and pairp(args)):
+            return cons(
+                hd,
+                cons(
+                    xae_t12e_wr_expr(head(args), env, smap, tpset),
+                    xae_t12e_wr_cls(tail(args), env, al_equal(hs, "match"), smap, tpset, None)
+                )
+            )
+        elif al_equal(hs, "recv-match"):
+            return cons(hd, xae_t12e_wr_cls(args, env, True, smap, tpset, None))
+        elif ((al_equal(hs, "if-some") or al_equal(hs, "when-some")) and pairp(args) and pairp(tail(args))):
+            bnds = head(args)
+            if (pairp(bnds) and symbolp(head(bnds)) and pairp(tail(bnds)) and (tail(tail(bnds)) is None)):
+                ne = xae_t12e_wr_expr(head(tail(bnds)), env, smap, tpset)
+                benv = xae_t12e_wr_env_let1(bnds, env, env)
+                if al_equal(hs, "if-some"):
+                    if pairp(tail(tail(args))):
+                        return [
+                            hd,
+                            [head(bnds), ne],
+                            xae_t12e_wr_expr(head(tail(args)), benv, smap, tpset),
+                            xae_t12e_wr_expr(nth(2, args), env, smap, tpset)
+                        ]
+                    else:
+                        return [hd, [head(bnds), ne], xae_t12e_wr_expr(head(tail(args)), benv, smap, tpset)]
+                else:
+                    return cons(hd, cons([head(bnds), ne], xae_t12e_wr_exprs(tail(args), benv, smap, tpset, None)))
+            else:
+                r = xae_t12e_wr_letstar_bnds(bnds, env, smap, tpset, None)
+                if al_equal(hs, "if-some"):
+                    if pairp(tail(tail(args))):
+                        return [
+                            hd,
+                            head(r),
+                            xae_t12e_wr_expr(head(tail(args)), tail(r), smap, tpset),
+                            xae_t12e_wr_expr(nth(2, args), env, smap, tpset)
+                        ]
+                    else:
+                        return [hd, head(r), xae_t12e_wr_expr(head(tail(args)), tail(r), smap, tpset)]
+                else:
+                    return cons(hd, cons(head(r), xae_t12e_wr_exprs(tail(args), tail(r), smap, tpset, None)))
+        elif ((al_equal(hs, "if-match") or al_equal(hs, "when-match")) and
+            pairp(args) and
+            pairp(tail(args)) and
+            pairp(tail(tail(args)))):
+            benv = xae_t12e_wr_shadow_pat(head(args), env)
+            ne = xae_t12e_wr_expr(head(tail(args)), env, smap, tpset)
+            if al_equal(hs, "if-match"):
+                if pairp(tail(tail(tail(args)))):
+                    return [
+                        hd,
+                        head(args),
+                        ne,
+                        xae_t12e_wr_expr(nth(2, args), benv, smap, tpset),
+                        xae_t12e_wr_expr(nth(3, args), env, smap, tpset)
+                    ]
+                else:
+                    return [hd, head(args), ne, xae_t12e_wr_expr(nth(2, args), benv, smap, tpset)]
+            else:
+                return cons(hd, cons(head(args), cons(ne, xae_t12e_wr_exprs(tail(tail(args)), benv, smap, tpset, None))))
+        else:
+            return xae_t12e_wr_fix(xae_t12e_wr_exprs(e, env, smap, tpset, None), env, smap, tpset)
+
+# Rewrites the body of a `def`/`def-`/`defun`/`defun-local` form while preserving signature, caps, and contracts.
+# local
+def xae_t12e_wr_def(f, smap):
+    if ((not pairp(tail(f))) or (not pairp(tail(tail(f)))) or (not pairp(tail(tail(tail(f)))))):
+        return f
+    else:
+        hinfo = xae_parse_fn_hdr(head(tail(f)))
+        tpset = al_at(hinfo, 2)
+        ps = nth(2, f)
+        env0 = xae_t12e_wr_env_params(ps, {})
+        after = tail(tail(tail(f)))
+        has_ret = xae_return_arrow_p(after)
+        after1 = (tail(tail(after)) if al_truthy(has_ret) else after)
+        has_cap = (
+            (xae_trait_cap_form_p(head(after1)) if pairp(tail(after1)) else None)
+            if pairp(after1)
+            else None
+        )
+        after2 = (tail(after1) if al_truthy(has_cap) else after1)
+        ctrs, body = xae_t12e_wr_split_ctrs(after2, None)
+        nbody = xae_t12e_wr_exprs(body, env0, smap, tpset, None)
+        t1 = append(ctrs, nbody)
+        t2 = (cons(head(after1), t1) if al_truthy(has_cap) else t1)
+        t3 = (cons(head(after), cons(head(tail(after)), t2)) if al_truthy(has_ret) else t2)
+        return cons(head(f), cons(head(tail(f)), cons(ps, t3)))
+
+# Splits leading `requires`/`ensures`/`decreases` clauses from a definition body, leaving at least one body form.
+# local
+def xae_t12e_wr_split_ctrs(xs, acc):
+    if (pairp(xs) and
+        pairp(tail(xs)) and
+        pairp(head(xs)) and
+        symbolp(head(head(xs))) and
+        (not (head(head(xs)) is None)) and
+        al_truthy((
+            lambda h:
+                (al_equal(h, "requires") or (al_equal(h, "ensures") or al_equal(h, "decreases")))
+        )(string_downcase(str(head(head(xs))))))):
+        return xae_t12e_wr_split_ctrs(tail(xs), cons(head(xs), acc))
+    else:
+        return (reverse(acc), xs)
+
+# Rewrites method definitions inside an `impl` block.
+# local
+def xae_t12e_wr_impl_items(xs, smap, acc):
+    if (not pairp(xs)):
+        return reverse(acc)
+    else:
+        it = head(xs)
+        return xae_t12e_wr_impl_items(tail(xs), smap, cons(
+            (xae_t12e_wr_def(it, smap) if (pairp(it) and al_truthy(xae_impl_def_head_p(head(it)))) else it),
+            acc
+        ))
+
+# Rewrites one top-level form to enforce element write checks on refined containers under `--check-contracts`.
+# local
+def xae_t12e_wr_top(f, smap):
+    if (not (pairp(f) and symbolp(head(f)) and (not (head(f) is None)))):
+        return f
+    else:
+        h = string_downcase(str(head(f)))
+        if al_equal(h, "progn"):
+            return cons(head(f), xae_t12e_wr_program(tail(f), smap))
+        elif (al_equal(h, "__xa_mod_top") and pairp(tail(f)) and pairp(tail(tail(f)))):
+            return [head(f), head(tail(f)), xae_t12e_wr_top(nth(2, f), smap)]
+        elif al_truthy(xae_impl_def_head_p(head(f))):
+            return xae_t12e_wr_def(f, smap)
+        elif al_equal(h, "impl"):
+            return cons(head(f), xae_t12e_wr_impl_items(tail(f), smap, None))
+        elif (al_equal(h, "struct") or
+            al_equal(h, "defstruct") or
+            al_equal(h, "data") or
+            al_equal(h, "type") or
+            al_equal(h, "trait") or
+            al_equal(h, "export") or
+            al_equal(h, "extern-c") or
+            al_equal(h, "export-c") or
+            al_equal(h, "defmacro")):
+            return f
+        else:
+            return xae_t12e_wr_expr(f, {}, smap, {})
+
+# Rewrites every top-level form of an expanded program with element write checks (called only under `--check-contracts`).
+def xae_t12e_wr_program(forms, smap):
+    if (not pairp(forms)):
+        return None
+    else:
+        return cons(xae_t12e_wr_top(head(forms), smap), xae_t12e_wr_program(tail(forms), smap))
 

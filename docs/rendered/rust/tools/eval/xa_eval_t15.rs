@@ -681,7 +681,7 @@ fn xae_t15_maybe_rec_p(texpr: Val, smap: Val, tpset: Val) -> bool {
     }
 }
 
-/// Extracts `--check-contracts` refinement predicates from a record type (including record-valued type aliases).
+/// Extracts `--check-contracts` refinement predicates from a record type (including plain and nullable record aliases).
 pub fn xae_t15_rec_refine_preds(texpr: Val, smap: Val, tpset: Val, to: Val) -> Val {
     if (!(al_truthy(&(xae_t15_maybe_rec_p(texpr, smap, tpset))))) {
         None
@@ -690,6 +690,15 @@ pub fn xae_t15_rec_refine_preds(texpr: Val, smap: Val, tpset: Val, to: Val) -> V
         if al_truthy(&(xae_t15_record_form_p(et))) {
             let rec = xae_t15_parse_record(et);
             xae_t15_rec_field_preds(al_at(rec, 1), smap, tpset, to, None)
+        } else if (al_truthy(&(xae_t12_opt_type_p(et))) &&
+            al_truthy(&(xae_t15_record_form_p(xae_t12_unwrap_opt(et))))) {
+            let rec = xae_t15_parse_record(xae_t12_unwrap_opt(et));
+            let fps = xae_t15_rec_field_preds(al_at(rec, 1), smap, tpset, to, None);
+            if fps.is_none() {
+                None
+            } else {
+                vec![vec![sym("if"), vec![sym("null"), to], true, xae_t12_conj(fps)]]
+            }
         } else {
             None
         }

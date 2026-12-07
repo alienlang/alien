@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 243 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 246 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -937,8 +937,11 @@ pub fn xa_ref_free_refs(e: Val, tn: Val) -> Val {
 /// containers let `(v (vec Even))` waive it on every element.
 pub fn xa_ref_alias_part(rawt: Val, to: Val, rtab: Val, tn: Val, tpset: Val, ret: Val) -> Val {
     let uw = xa_ref_unwrap_opt(rawt, 0);
+    let rt = xa_ref_recal_tgt(rawt, xa_ref_ratab(rtab, tn), tpset);
     if (tail(uw) > 0) {
         xa_ref_alias_part(head(uw), to, rtab, tn, tpset, None)
+    } else if ((!rt.is_none()) && xa_rec_type_p(rawt).is_none()) {
+        xa_ref_alias_parts_decl(xa_ref_rec_leaves(vec![rt], None), to, rtab, tn, None, 0)
     } else if (symbolp(rawt) && (!rawt.is_none())) {
         al_or(
             xa_ref_alias_pred_tp(xa_ref_low(rawt), to, rtab, tpset),
@@ -959,6 +962,47 @@ pub fn xa_ref_alias_part(rawt: Val, to: Val, rtab: Val, tn: Val, tpset: Val, ret
         xa_ref_alias_part(head(rawt), to, rtab, tn, tpset, None)
     } else {
         None
+    }
+}
+
+/// Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
+/// declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
+/// records and container key and element types (bounded worklist).
+pub fn xa_ref_alias_parts_decl(ts: Val, to: Val, rtab: Val, tn: Val, acc: Val, n: Val) -> Val {
+    if (ts.is_none() || (n > 512)) {
+        acc
+    } else {
+        let u = head(xa_ref_unwrap_opt(head(ts), 0));
+        let els = (if pairp(u) { xa_ref_ctr_elems(u, tn) } else { None });
+        if (!els.is_none()) {
+            xa_ref_alias_parts_decl(xa_append_fast(els, tail(ts)), to, rtab, tn, acc, (n + 1))
+        } else if al_truthy(&(xa_rec_type_p(u))) {
+            xa_ref_alias_parts_decl(xa_append_fast(xa_ref_rec_leaves(vec![u], None), tail(ts)), to, rtab, tn, acc, (n + 1))
+        } else {
+            let own = (if (xa_ref_spec_kind(u, tn, None) == 2) { cons(sym("and"), tail(tail(u))) } else { None });
+            xa_ref_alias_parts_decl(tail(ts), to, rtab, tn, xa_ref_conj(xa_ref_conj(acc, own), xa_ref_alias_part(u, to, rtab, tn, None, None)), (n + 1))
+        }
+    }
+}
+
+/// Record a record alias `rawt` (plain `Cfg` or applied `(Cfg i64)`) names in `ratab` (`xa-rec-refine-target`), or nil
+/// when its head is a generic type parameter of `tpset`, which shadows an alias of the same spelling.
+pub fn xa_ref_recal_tgt(rawt: Val, ratab: Val, tpset: Val) -> Val {
+    let h = (if (symbolp(rawt) && (!rawt.is_none())) { rawt } else { (if (pairp(rawt) && symbolp(head(rawt)) && (!head(rawt).is_none()) && xa_rec_type_p(rawt).is_none()) { head(rawt) } else { None }) });
+    if ((!h.is_none()) && (!(xa_sb_has_p(xa_ref_low(h), tpset)).is_none())) {
+        None
+    } else {
+        xa_rec_refine_target(rawt, ratab)
+    }
+}
+
+/// The record alias table the desugaring passes along in the refined-alias table or the type-name set.
+pub fn xa_ref_ratab(rtab: Val, tn: Val) -> Val {
+    let a = xa_sb_get_val(" ?recalias", rtab);
+    if a.is_none() {
+        xa_sb_get_val(" ?recalias", tn)
+    } else {
+        a
     }
 }
 
@@ -1859,7 +1903,7 @@ pub fn xa_ref_rewrap_opt(base: Val, depth: Val) -> Val {
 /// unrefined. A name in the scope's generic type parameters `tpset` is that parameter, never a refined or container
 /// alias of the same spelling.
 pub fn xa_ref_type_pred_base(rawt: Val, to: Val, rtab: Val, tnames: Val, tpset: Val, ctx: Val) -> Val {
-    if (!(xa_rec_refine_target(rawt, xa_sb_get_val(" ?recalias", rtab))).is_none()) {
+    if (!(xa_ref_recal_tgt(rawt, xa_sb_get_val(" ?recalias", rtab), tpset)).is_none()) {
         xa_rec_refine_pred(rawt, to, rtab, tnames, tpset, ctx, xa_sb_get_val(" ?recalias", rtab))
     } else if (symbolp(rawt) && (!rawt.is_none())) {
         let p = xa_ref_alias_pred_tp(xa_ref_low(rawt), to, rtab, tpset);

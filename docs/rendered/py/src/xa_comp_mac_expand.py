@@ -841,7 +841,9 @@ def xa_chk_push_proper_exprs(xs, istop, acc):
     else:
         raise RuntimeError("Malformed expression: improper argument list")
 
-# Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols.
+# Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols. A
+# `#(...)` vector literal in a refinement predicate (the `__xa_vec_lit` form, or a vector object from the daemon's
+# reader) has only its elements checked: data, and the holes of a quasiquoted template.
 def xa_chk_decl_loop(dstk):
     if (dstk is None):
         return True
@@ -856,6 +858,10 @@ def xa_chk_decl_loop(dstk):
                 return xa_chk_decl_loop(rem)
         elif al_truthy(xa_sym_type_quote_p(d)):
             return xa_chk_decl_loop(rem)
+        elif (pairp(d) and symbolp(head(d)) and al_equal(str(head(d)), "__xa_vec_lit")):
+            return xa_chk_decl_loop(xa_chk_push_list(tail(d), rem))
+        elif vecp(d):
+            return xa_chk_decl_loop(xa_append_fast(xa_qq_vec_to_list(d, (al_len(d) - 1), None), rem))
         elif pairp(d):
             return xa_chk_decl_loop(xa_chk_push_list(d, rem))
         else:

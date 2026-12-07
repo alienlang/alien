@@ -1159,12 +1159,20 @@ function xaTratIfaceMetaNames(as, acc) {
   }
 }
 
-/** Tests whether a type mentions a projection over a name of `atset`. */
+/**
+ * Tests whether a type mentions a projection over a name of `atset`. The left side of a dyn binding
+ * `(= (Elem) T)` names an associated type, not a projection, so only its right side is scanned.
+ */
 function xaTratIfaceProjP(stk, atset) {
   if ((stk === null)) {
     return null;
   } else if ((pairp(head(stk)) === null)) {
     return xaTratIfaceProjP(tail(stk), atset);
+  } else if ((symbolp(head(head(stk))) &&
+    al_equal(al_str(head(head(stk))), "=") &&
+    pairp(tail(head(stk))) &&
+    pairp(tail(tail(head(stk)))))) {
+    return xaTratIfaceProjP(cons(tail(tail(head(stk))), tail(stk)), atset);
   } else if ((symbolp(head(head(stk))) &&
     (!(head(head(stk)) === null)) &&
     al_truthy(xaSbHasP(stringDowncase(al_str(head(head(stk)))), atset)))) {

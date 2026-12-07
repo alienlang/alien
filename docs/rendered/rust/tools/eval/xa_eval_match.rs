@@ -2404,6 +2404,11 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     let expanded_t15 = xae_t15_static_and_rewrite(expanded, smap1);
     let smap1d = xae_xat_prescan_defs(expanded_t15, smap1);
     let g1 = xae_genv_with_structs(genv, smap1d);
+    let eval_forms = if al_truthy(&(xae_genv_ctr(genv))) {
+        xae_t12e_wr_program(expanded_t15, smap1)
+    } else {
+        expanded_t15
+    };
     let g2 = if al_eq(al_at(genv, 17), sym("check-maps")) {
         map_put(g1, 17, if ((!al_truthy(&(hasmac))) &&
                 (!al_truthy(&(hasm))) &&
@@ -2415,7 +2420,7 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     } else {
         g1
     };
-    let (v, ng) = xae_eval_forms_loop(xae_trait_order(expanded_t15), g2, None);
+    let (v, ng) = xae_eval_forms_loop(xae_trait_order(eval_forms), g2, None);
     let smap2 = xae_genv_structs(ng);
     xae_impl_chk_pending(reverse(al_map_get_or(smap2, sym("__xat_pending_sup"), None)), smap2);
     xae_t15_chk_pending(reverse(al_map_get_or(smap2, sym("__xat_t15_pending"), None)), smap2);

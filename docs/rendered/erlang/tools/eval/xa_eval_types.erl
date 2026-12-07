@@ -1038,6 +1038,7 @@ xae_validate_expr_types(Expr, Smap, Tpset, Effset) ->
                                     true -> case (is_list(Args) andalso Args =/= []) of
                                         true ->
                                             _Ps = xae_parse_lambda_bind_params(al_car(Args), "lambda", Smap, Tpset, Effset),
+                                            _Pp = xae_t12e_validate_lam_preds(al_car(Args), Smap, Tpset, Effset),
                                             After = al_cdr(Args),
                                             HasRet = ((is_list(After) andalso After =/= []) andalso
                                                 is_atom(al_car(After)) andalso
@@ -1046,8 +1047,13 @@ xae_validate_expr_types(Expr, Smap, Tpset, Effset) ->
                                                 true ->
                                                     case (al_pairp(al_cdr(After)) andalso al_pairp(al_cdr(al_cdr(After)))) of
                                                         true ->
-                                                            xae_validate_ret_type_nobang(al_car(al_cdr(After)), Smap, Tpset, Effset),
-                                                            xae_check_ret_values_arity(al_car(al_cdr(After)), Smap, Tpset),
+                                                            Rr = xae_t12e_split_lam_ret(al_car(al_cdr(After)), Smap, Tpset),
+                                                            xae_validate_ret_type_nobang(al_car(Rr), Smap, Tpset, Effset),
+                                                            xae_check_ret_values_arity(al_car(Rr), Smap, Tpset),
+                                                            case al_null(al_cdr(Rr)) of
+                                                                true -> true;
+                                                                false -> xae_validate_expr_types(al_cdr(Rr), Smap, Tpset, Effset)
+                                                            end,
                                                             xae_validate_exprs_types(al_cdr(al_cdr(After)), Smap, Tpset, Effset);
                                                         false -> xae_raise("lambda -> requires return type and body")
                                                     end;
@@ -1866,7 +1872,11 @@ xae_parse_lambda_bind_params_loop(Xs, Who, Smap, Tpset, Effset, Seen, Acc, Idx) 
                         is_atom(al_car(P)) andalso
                         (not al_null(al_car(P))) andalso
                         al_pairp(al_cdr(P)) andalso
-                        al_null(al_cdr(al_cdr(P)))) of
+                        (al_null(al_cdr(al_cdr(P))) orelse
+                            ((Who =:= "lambda") andalso
+                                al_pairp(al_cdr(al_cdr(P))) andalso
+                                al_null(al_cdr(al_cdr(al_cdr(P)))) andalso
+                                al_pairp(al_nth(2, P))))) of
                         true -> Nm_1 = al_car(P),
                         Key_2 = string:lowercase(al_str(Nm_1)),
                         case maps:is_key(Key_2, Seen) of

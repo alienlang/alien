@@ -1027,12 +1027,19 @@ export function xaeValidateExprTypes(expr: unknown, smap: unknown, tpset: unknow
       } else if (al_equal(hn, "lambda")) {
         if (pairp(args)) {
           const _ps = xaeParseLambdaBindParams(head(args), "lambda", smap, tpset, effset);
+          const _pp = xaeT12eValidateLamPreds(head(args), smap, tpset, effset);
           const after = tail(args);
           const hasRet = (pairp(after) && (symbolp(head(after)) && al_equal(stringDowncase(al_str(head(after))), "->")));
           if (al_truthy(hasRet)) {
             if ((pairp(tail(after)) && pairp(tail(tail(after))))) {
-              xaeValidateRetTypeNobang(head(tail(after)), smap, tpset, effset);
-              xaeCheckRetValuesArity(head(tail(after)), smap, tpset);
+              const rr = xaeT12eSplitLamRet(head(tail(after)), smap, tpset);
+              xaeValidateRetTypeNobang(head(rr), smap, tpset, effset);
+              xaeCheckRetValuesArity(head(rr), smap, tpset);
+              if ((tail(rr) === null)) {
+                true;
+              } else {
+                xaeValidateExprTypes(tail(rr), smap, tpset, effset);
+              }
               return xaeValidateExprsTypes(tail(tail(after)), smap, tpset, effset);
             } else {
               return xaeRaise("lambda -> requires return type and body");
@@ -1830,7 +1837,11 @@ export function xaeParseLambdaBindParamsLoop(xs: unknown, who: unknown, smap: un
       symbolp(head(p)) &&
       (!(head(p) === null)) &&
       pairp(tail(p)) &&
-      (tail(tail(p)) === null))) {
+      ((tail(tail(p)) === null) ||
+        (al_equal(who, "lambda") &&
+          pairp(tail(tail(p))) &&
+          (tail(tail(tail(p))) === null) &&
+          pairp(nth(2n, p)))))) {
       const nm = head(p);
       const key = stringDowncase(al_str(nm));
       if (seen.has(key)) {

@@ -237,7 +237,8 @@ def xal_t15_subst_sym(e, from_, to):
     else:
         return cons(xal_t15_subst_sym(head(e), from_, to), xal_t15_subst_sym_list(tail(e), from_, to))
 
-# True when a type (through plain aliases) contains a record anywhere below a container head.
+# True when a type (through plain aliases) contains a record anywhere below a container head (a quoted singleton
+# symbol `'circle` is a literal, never a type reference, even when it case-folds to an alias name).
 # local
 def xal_t15_nested_rec_p(ty, rc, top: bool, depth: int) -> bool:
     if (depth > 64):
@@ -251,6 +252,8 @@ def xal_t15_nested_rec_p(ty, rc, top: bool, depth: int) -> bool:
             if ((not al_truthy(top)) and (s in al_at(rc, 0)))
             else (string_eq_at(s, 0, xal_t15_rec_pfx()) if (not al_truthy(top)) else None)
         )
+    elif (pairp(ty) and al_eq(head(ty), sym("quote"))):
+        return None
     elif (pairp(ty) and al_truthy(xal_proper_list_p(ty))):
         return xal_t15_nested_rec_list_p(tail(ty), rc, depth)
     else:

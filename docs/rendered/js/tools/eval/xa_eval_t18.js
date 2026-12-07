@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 96 fns, 0 structs | 10 effectful]
+// [Alien pure view (js) | 114 fns, 0 structs | 10 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === /
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -48,6 +49,12 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_vec_get_or(v, i, d) { // negative i counts from the end; out of range returns default
+  if (!Array.isArray(v)) throw new TypeError("vec-get-or: expected vec");
+  const idx = al_idx(i);
+  const k = idx < 0 ? v.length + idx : idx;
+  return (k >= 0 && k < v.length) ? v[k] : d;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -126,9 +133,9 @@ function xaeT18ChkDfltBinder(fp, k, x, allowAdt, dvarP) {
     return xaeRaise(("Match error: record pattern default for " + xaeFormatSexp(k) + " needs a binder or _ (a refutable pattern cannot follow a default)"));
   } else if (al_truthy((() => {
     const low = stringDowncase(al_str(x));
-    return (al_truthy(allowAdt) ? ((!(al_equal(low, "_"))) ? dvarP(low) : null) : null);
+    return ((!(al_equal(low, "_"))) ? dvarP(low) : null);
   })())) {
-    return xaeRaise(("Match error: record pattern default for " + xaeFormatSexp(k) + " needs a binder or _ (a refutable pattern cannot follow a default)"));
+    return xaeRaise(("Match error: record pattern default for " + stringDowncase(al_str(k)) + " needs a binder or _ (a variant is not a binder)"));
   } else {
     return true;
   }
@@ -167,6 +174,8 @@ function xaeT18ParseFpat(fp, seen, inOr, allowAdt, dvarP) {
       const blow = stringDowncase(bstr);
       if ((al_equal(blow, "t") || al_equal(blow, "nil"))) {
         return xaeRaise(("Match error: record pattern pun " + xaeFormatSexp(fp) + " cannot bind " + blow + "; write (" + xaeFormatSexp(k) + " name)"));
+      } else if (((!(al_equal(blow, "_"))) && al_truthy(dvarP(blow)))) {
+        return xaeRaise(("Match error: record pattern pun (" + klow + ") names a variant; write (" + klow + " name)"));
       } else {
         return [klow, stringToSymbol(klow), sym("pun"), stringToSymbol(bstr), null, fp];
       }
@@ -454,6 +463,9 @@ function xaeT18CompoundTypeTest(ty, rawTy, val, smap, tpset) {
     return al_bool((val instanceof Int32Array));
   } else if ((al_equal(hs, "u8-vec") && (n === 1n))) {
     return al_bool((val instanceof Uint8Array));
+  } else if ((al_equal(hs, "dyn") && (n === 1n))) {
+    const sp = xaeT18bTryParseDynSpec(head(args));
+    return xaeRaise(("Match error: type pattern cannot test (dyn " + ((sp === null) ? xaeFormatSexp(head(args)) : al_at(sp, 0n)) + "); call a trait method instead"));
   } else if (al_truthy(xaeT12RefineP(ty, smap, tpset))) {
     return xaeT18TypeTestP(head(ty), val, smap, tpset);
   } else {
@@ -556,6 +568,9 @@ function xaeT18ChkCompoundTy(ty, rawTy, nomP, refineP, recChk) {
         al_equal(hs, "u8-vec")) &&
       (n === 1n)))) {
     return true;
+  } else if ((al_equal(hs, "dyn") && (n === 1n))) {
+    const sp = xaeT18bTryParseDynSpec(head(args));
+    return xaeRaise(("Match error: type pattern cannot test (dyn " + ((sp === null) ? xaeFormatSexp(head(args)) : al_at(sp, 0n)) + "); call a trait method instead"));
   } else if (al_truthy(refineP(ty))) {
     return recChk(head(ty));
   } else if (al_truthy(nomP(hs))) {
@@ -2066,5 +2081,416 @@ function xaeT18SmvFindOrRecLoop(hd, xs, prevRev, cur, ctx) {
 /** Entry point for `xae-smv-find-or` on `(record ...)` patterns. */
 function xaeT18SmvFindOrRec(cur, ctx) {
   return xaeT18SmvFindOrRecLoop(head(cur), tail(cur), null, cur, ctx);
+}
+
+/** Finds the first dyn trait name inside `raw-ty`, looking through type aliases, `?`, `or`, and `u` (never into containers). */
+/** @param {bigint} depth */
+function xaeT18bDynTraitIn(rawTy, smap, tpset, depth) {
+  if (((rawTy === null) || (depth > 32n))) {
+    return null;
+  } else {
+    const ty = xaeExpandType(rawTy, smap, tpset, new Map(), new Map());
+    if (al_truthy(xaeT18bDynFormP(ty))) {
+      const sp = (pairp(tail(ty)) ? xaeT18bTryParseDynSpec(head(tail(ty))) : null);
+      if ((sp === null)) {
+        return null;
+      } else {
+        return al_at(sp, 0n);
+      }
+    } else if ((pairp(ty) && symbolp(head(ty)) && (!(head(ty) === null)))) {
+      const hs = stringDowncase(al_str(head(ty)));
+      if ((al_equal(hs, "?") && pairp(tail(ty)))) {
+        return xaeT18bDynTraitIn(head(tail(ty)), smap, tpset, al_wrap((depth + 1n)));
+      } else if ((al_equal(hs, "or") || al_equal(hs, "u"))) {
+        return xaeT18bDynTraitInList(tail(ty), smap, tpset, al_wrap((depth + 1n)));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Scans union member types for the first dyn trait name. */
+// local
+/** @param {bigint} depth */
+function xaeT18bDynTraitInList(ts, smap, tpset, depth) {
+  if ((!pairp(ts))) {
+    return null;
+  } else {
+    const hit = xaeT18bDynTraitIn(head(ts), smap, tpset, depth);
+    if ((!(hit === null))) {
+      return hit;
+    } else {
+      return xaeT18bDynTraitInList(tail(ts), smap, tpset, depth);
+    }
+  }
+}
+
+/** Returns the trait name when `raw-ty` is purely `(dyn T)` (or nullable `(? (dyn T))`), never a multi-member union. */
+// local
+/** @param {bigint} depth */
+function xaeT18bPureDynTrait(rawTy, smap, tpset, depth) {
+  if (((rawTy === null) || (depth > 32n))) {
+    return null;
+  } else {
+    const ty = xaeExpandType(rawTy, smap, tpset, new Map(), new Map());
+    if (al_truthy(xaeT18bDynFormP(ty))) {
+      const sp = (pairp(tail(ty)) ? xaeT18bTryParseDynSpec(head(tail(ty))) : null);
+      if ((sp === null)) {
+        return null;
+      } else {
+        return al_at(sp, 0n);
+      }
+    } else if ((pairp(ty) &&
+      symbolp(head(ty)) &&
+      (!(head(ty) === null)) &&
+      al_equal(stringDowncase(al_str(head(ty))), "?") &&
+      pairp(tail(ty)))) {
+      return xaeT18bPureDynTrait(head(tail(ty)), smap, tpset, al_wrap((depth + 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Raises the compiler-parity static opacity diagnostic naming the current function (when inside one) and trait `tn`. */
+// local
+/** @param {string} tn */
+function xaeT18bOpaqueErr(tn, ctx) {
+  const fnm = al_vec_get_or(ctx, 4n, null);
+  return xaeRaise(("Type error" + ((fnm === null) ? "" : (" in " + fnm)) + ": dyn values are opaque; call a trait method of " + tn));
+}
+
+/** Checks that no argument at index `i < lim` has a statically dyn type. */
+// local
+/** @param {bigint} i @param {bigint} lim @returns {boolean} */
+function xaeT18bChkOpaqueArgs(args, i, lim, env, tpset, ctx) {
+  if (((!pairp(args)) || (i >= lim))) {
+    return true;
+  } else {
+    const ty = xaeT18bInferTy(head(args), env, tpset, ctx);
+    const tn = xaeT18bDynTraitIn(ty, al_at(ctx, 0n), tpset, 0n);
+    if ((!(tn === null))) {
+      return xaeT18bOpaqueErr(tn, ctx);
+    } else {
+      return xaeT18bChkOpaqueArgs(tail(args), al_wrap((i + 1n)), lim, env, tpset, ctx);
+    }
+  }
+}
+
+/** Checks that no key argument (even positions) of a `(map k v ...)` literal has a statically dyn type. */
+// local
+/** @returns {boolean} */
+function xaeT18bChkOpaqueKeys(args, env, tpset, ctx) {
+  if ((!pairp(args))) {
+    return true;
+  } else {
+    const ty = xaeT18bInferTy(head(args), env, tpset, ctx);
+    const tn = xaeT18bDynTraitIn(ty, al_at(ctx, 0n), tpset, 0n);
+    if ((!(tn === null))) {
+      return xaeT18bOpaqueErr(tn, ctx);
+    } else {
+      return xaeT18bChkOpaqueKeys((pairp(tail(args)) ? tail(tail(args)) : null), env, tpset, ctx);
+    }
+  }
+}
+
+/** Enforces `(dyn Trait)` opacity on builtin calls, mirroring the compiler's `xa-trdyn-bi-opaque`. */
+/** @param {string} h @returns {boolean} */
+function xaeT18bChkBiOpaque(h, args, env, tpset, ctx) {
+  if ((env.has(h) ||
+    (al_at(ctx, 1n)).has(h) ||
+    (al_at(ctx, 2n)).has(h) ||
+    (al_at(ctx, 3n)).has(h) ||
+    (!(xaeTraitOfMethod(h, al_at(ctx, 0n)) === null)))) {
+    return true;
+  } else if ((al_equal(h, "funcall") && pairp(args) && symbolp(head(args)) && (!(head(args) === null)))) {
+    return xaeT18bChkBiOpaque(stringDowncase(al_str(head(args))), tail(args), env, tpset, ctx);
+  } else if ((al_equal(h, "at") ||
+    al_equal(h, "vec-ref") ||
+    al_equal(h, "elt") ||
+    al_equal(h, "nth") ||
+    al_equal(h, "len") ||
+    al_equal(h, "vec-len") ||
+    al_equal(h, "length") ||
+    al_equal(h, "equal") ||
+    al_equal(h, "eq") ||
+    al_equal(h, "=") ||
+    al_equal(h, "hash") ||
+    al_equal(h, "vec->list") ||
+    al_equal(h, "vec-slice") ||
+    al_equal(h, "slice") ||
+    al_equal(h, "sub") ||
+    al_equal(h, "car") ||
+    al_equal(h, "cdr") ||
+    al_equal(h, "first") ||
+    al_equal(h, "rest") ||
+    al_equal(h, "reverse") ||
+    al_equal(h, "string-length") ||
+    al_equal(h, "aref"))) {
+    return xaeT18bChkOpaqueArgs(args, 0n, 1000n, env, tpset, ctx);
+  } else if ((al_equal(h, "put") ||
+    al_equal(h, "get") ||
+    al_equal(h, "get-or") ||
+    al_equal(h, "map-get") ||
+    al_equal(h, "map-get-or") ||
+    al_equal(h, "map-put") ||
+    al_equal(h, "has") ||
+    al_equal(h, "map-has") ||
+    al_equal(h, "del") ||
+    al_equal(h, "map-del") ||
+    al_equal(h, "vec-set") ||
+    al_equal(h, "vec-get-or"))) {
+    return xaeT18bChkOpaqueArgs(args, 0n, 2n, env, tpset, ctx);
+  } else if (al_equal(h, "map")) {
+    return xaeT18bChkOpaqueKeys(args, env, tpset, ctx);
+  } else {
+    return true;
+  }
+}
+
+/** True when `raw-ty` (expanded, peeling `?` and `or`) contains a `vec`, `vector`, or `tuple` type pattern member. */
+// local
+/** @param {bigint} depth @returns {boolean} */
+function xaeT18bTyVecLikeP(rawTy, smap, tpset, depth) {
+  if (((rawTy === null) || (depth > 32n))) {
+    return null;
+  } else {
+    const ty = xaeExpandType(rawTy, smap, tpset, new Map(), new Map());
+    if ((symbolp(ty) && (!(ty === null)))) {
+      const s = stringDowncase(al_str(ty));
+      return (al_equal(s, "vec") || (al_equal(s, "vector") || al_equal(s, "tuple")));
+    } else if ((pairp(ty) && symbolp(head(ty)) && (!(head(ty) === null)))) {
+      const hs = stringDowncase(al_str(head(ty)));
+      if ((al_equal(hs, "vec") || al_equal(hs, "vector") || al_equal(hs, "tuple"))) {
+        return true;
+      } else if ((al_equal(hs, "?") && pairp(tail(ty)))) {
+        return xaeT18bTyVecLikeP(head(tail(ty)), smap, tpset, al_wrap((depth + 1n)));
+      } else if (al_equal(hs, "or")) {
+        return xaeT18bTyVecLikeListP(tail(ty), smap, tpset, al_wrap((depth + 1n)));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Scans a union member list for any vec/vector/tuple member. */
+// local
+/** @param {bigint} depth @returns {boolean} */
+function xaeT18bTyVecLikeListP(ts, smap, tpset, depth) {
+  if ((!pairp(ts))) {
+    return null;
+  } else if (al_truthy(xaeT18bTyVecLikeP(head(ts), smap, tpset, depth))) {
+    return true;
+  } else {
+    return xaeT18bTyVecLikeListP(tail(ts), smap, tpset, depth);
+  }
+}
+
+/** True when `raw-ty` expands to a structural `(record ...)` or `map` type that can never match a pure `(dyn T)`. */
+// local
+/** @returns {boolean} */
+function xaeT18bTyRecOrMapP(rawTy, smap, tpset) {
+  const ty = xaeExpandType(rawTy, smap, tpset, new Map(), new Map());
+  if ((symbolp(ty) && (!(ty === null)))) {
+    return al_equal(stringDowncase(al_str(ty)), "map");
+  } else if ((pairp(ty) && symbolp(head(ty)) && (!(head(ty) === null)))) {
+    const hs = stringDowncase(al_str(head(ty)));
+    return al_or(xaeT15RecordHeadP(hs), () => al_equal(hs, "map"));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Recursively checks `pat` against scrutinee type `sty` for forged dyn tags, opaque vector/literal patterns,
+ * impossible record patterns, and nested sub-pattern opacity (`cons`, `list`, `vec`, `record`, struct/ADT, `:`, `or`).
+ */
+/** @param {bigint} armIdx @returns {boolean} */
+function xaeT18bChkPatOpaque(pat, sty, armIdx, smap, tpset, ctx) {
+  const dynTn = xaeT18bDynTraitIn(sty, smap, tpset, 0n);
+  const pureTn = xaeT18bPureDynTrait(sty, smap, tpset, 0n);
+  if (vecp(pat)) {
+    if (al_truthy(xaeT18bHasForgedDynP(pat))) {
+      return xaeRaise("Type error: dyn values are built only by pack-dyn");
+    } else if ((!(dynTn === null))) {
+      return xaeT18bOpaqueErr(dynTn, ctx);
+    } else {
+      return true;
+    }
+  } else if ((!(pairp(pat) && symbolp(head(pat)) && (!(head(pat) === null))))) {
+    return true;
+  } else {
+    const hn = stringDowncase(al_str(head(pat)));
+    const fnm = al_vec_get_or(ctx, 4n, null);
+    if (al_equal(hn, "quote")) {
+      if (al_truthy(xaeT18bHasForgedDynP(tail(pat)))) {
+        return xaeRaise("Type error: dyn values are built only by pack-dyn");
+      } else {
+        return true;
+      }
+    } else if (al_equal(hn, "__xa_vec_lit")) {
+      if (al_truthy(xaeT18bHasForgedDynP(tail(pat)))) {
+        return xaeRaise("Type error: dyn values are built only by pack-dyn");
+      } else if ((!(dynTn === null))) {
+        return xaeT18bOpaqueErr(dynTn, ctx);
+      } else {
+        return true;
+      }
+    } else if (al_equal(hn, "or")) {
+      return xaeT18bChkPatsOpaque(tail(pat), sty, armIdx, smap, tpset, ctx);
+    } else if (al_equal(hn, "vec")) {
+      if ((!(dynTn === null))) {
+        return xaeT18bOpaqueErr(dynTn, ctx);
+      } else {
+        return xaeT18bChkVecSubpats(tail(pat), sty, armIdx, smap, tpset, ctx);
+      }
+    } else if ((al_equal(hn, ":") && pairp(tail(pat)) && pairp(tail(tail(pat))))) {
+      const sub = head(tail(pat));
+      const rty = nth(2n, pat);
+      if (((!(dynTn === null)) && al_truthy(xaeT18bTyVecLikeP(rty, smap, tpset, 0n)))) {
+        return xaeT18bOpaqueErr(dynTn, ctx);
+      } else if (((!(pureTn === null)) && al_truthy(xaeT18bTyRecOrMapP(rty, smap, tpset)))) {
+        return xaeRaise(("Type error" + ((fnm === null) ? "" : (" in " + fnm)) + ": match arm " + al_str(armIdx) + " (" + xaeFormatSexp(pat) + ") can never match struct: dyn:" + pureTn));
+      } else {
+        return xaeT18bChkPatOpaque(sub, sty, armIdx, smap, tpset, ctx);
+      }
+    } else if (al_equal(hn, "record")) {
+      if ((!(pureTn === null))) {
+        return xaeRaise(("Type error" + ((fnm === null) ? "" : (" in " + fnm)) + ": match arm " + al_str(armIdx) + " (" + xaeFormatSexp(pat) + ") can never match struct: dyn:" + pureTn));
+      } else {
+        return xaeT18bChkRecSubpats(tail(pat), sty, armIdx, smap, tpset, ctx);
+      }
+    } else {
+      return xaeT18bChkNestedPat(hn, tail(pat), sty, armIdx, smap, tpset, ctx);
+    }
+  }
+}
+
+/** Applies `xae-t18b-chk-pat-opaque` across every alternative of an `or` pattern. */
+// local
+/** @param {bigint} armIdx @returns {boolean} */
+function xaeT18bChkPatsOpaque(ps, sty, armIdx, smap, tpset, ctx) {
+  if ((!pairp(ps))) {
+    return true;
+  } else {
+    xaeT18bChkPatOpaque(head(ps), sty, armIdx, smap, tpset, ctx);
+    return xaeT18bChkPatsOpaque(tail(ps), sty, armIdx, smap, tpset, ctx);
+  }
+}
+
+/** Checks paired sub-patterns against corresponding element types (or nil when the type list ends). */
+// local
+/** @param {bigint} armIdx @returns {boolean} */
+function xaeT18bChkZipPats(ps, ts, armIdx, smap, tpset, ctx) {
+  if ((!pairp(ps))) {
+    return true;
+  } else {
+    xaeT18bChkPatOpaque(head(ps), (pairp(ts) ? head(ts) : null), armIdx, smap, tpset, ctx);
+    return xaeT18bChkZipPats(tail(ps), (pairp(ts) ? tail(ts) : null), armIdx, smap, tpset, ctx);
+  }
+}
+
+/** Checks every sub-pattern in `ps` against one uniform element type `ety`. */
+// local
+/** @param {bigint} armIdx @returns {boolean} */
+function xaeT18bChkAllPats(ps, ety, armIdx, smap, tpset, ctx) {
+  if ((!pairp(ps))) {
+    return true;
+  } else {
+    xaeT18bChkPatOpaque(head(ps), ety, armIdx, smap, tpset, ctx);
+    return xaeT18bChkAllPats(tail(ps), ety, armIdx, smap, tpset, ctx);
+  }
+}
+
+/** Descends into `(vec p ...)` sub-patterns using element/tuple types from expanded `sty`. */
+// local
+/** @param {bigint} armIdx @returns {boolean} */
+function xaeT18bChkVecSubpats(ps, sty, armIdx, smap, tpset, ctx) {
+  const u = ((sty === null) ? null : xaeExpandType(xaeT12UnwrapOpt(sty), smap, tpset, new Map(), new Map()));
+  const ch = ((pairp(u) && symbolp(head(u)) && (!(head(u) === null))) ? xaeUnbangTypeStr(head(u)) : "");
+  if (((al_equal(ch, "vec") || al_equal(ch, "vector")) && pairp(tail(u)))) {
+    return xaeT18bChkAllPats(ps, head(tail(u)), armIdx, smap, tpset, ctx);
+  } else if (al_equal(ch, "tuple")) {
+    return xaeT18bChkZipPats(ps, tail(u), armIdx, smap, tpset, ctx);
+  } else {
+    return xaeT18bChkAllPats(ps, null, armIdx, smap, tpset, ctx);
+  }
+}
+
+/** Descends into `(record f ...)` field sub-patterns using field types from an expanded record or map `sty`. */
+// local
+/** @param {bigint} armIdx @returns {boolean} */
+function xaeT18bChkRecSubpats(fargs, sty, armIdx, smap, tpset, ctx) {
+  if ((!pairp(fargs))) {
+    return true;
+  } else {
+    const u = ((sty === null) ? null : xaeExpandType(xaeT12UnwrapOpt(sty), smap, tpset, new Map(), new Map()));
+    const ch = ((pairp(u) && symbolp(head(u)) && (!(head(u) === null))) ? xaeUnbangTypeStr(head(u)) : "");
+    const rfs = (al_truthy(xaeT15RecordHeadP(ch)) ? al_at(xaeT15ParseRecord(u), 1n) : null);
+    const mvt = ((al_equal(ch, "map") && pairp(tail(tail(u)))) ? [sym("?"), nth(2n, u)] : null);
+    return xaeT18bChkRecFargs(fargs, rfs, mvt, armIdx, smap, tpset, ctx);
+  }
+}
+
+/** Walks raw record pattern entries checking `(:k sub)` and `(:k :opt sub)` sub-patterns against their field types. */
+// local
+/** @param {bigint} armIdx @returns {boolean} */
+function xaeT18bChkRecFargs(fargs, rfs, mvt, armIdx, smap, tpset, ctx) {
+  if ((!pairp(fargs))) {
+    return true;
+  } else {
+    const el = head(fargs);
+    if ((pairp(el) && al_truthy(xaeProperListP(el)) && symbolp(head(el)) && (!(head(el) === null)))) {
+      const n = xaeProperListLenLoop(el, 0n);
+      const kw = stringDowncase(al_str(head(el)));
+      const ft0 = ((rfs === null) ? mvt : xaeT18bRecFty(rfs, kw, null));
+      if (((n === 2n) && (!al_truthy(xaeT18OptKwP(head(tail(el))))))) {
+        xaeT18bChkPatOpaque(head(tail(el)), ft0, armIdx, smap, tpset, ctx);
+      } else if (((n === 3n) && al_truthy(xaeT18OptKwP(head(tail(el)))))) {
+        xaeT18bChkPatOpaque(nth(2n, el), ((ft0 === null) ? null : [sym("?"), ft0]), armIdx, smap, tpset, ctx);
+      } else {
+        true;
+      }
+    } else {
+      true;
+    }
+    return xaeT18bChkRecFargs(tail(fargs), rfs, mvt, armIdx, smap, tpset, ctx);
+  }
+}
+
+/** Descends into `cons`, `list`, and struct/ADT constructor sub-patterns using component types from expanded `sty`. */
+// local
+/** @param {string} hn @param {bigint} armIdx @returns {boolean} */
+function xaeT18bChkNestedPat(hn, args, sty, armIdx, smap, tpset, ctx) {
+  const u = ((sty === null) ? null : xaeExpandType(xaeT12UnwrapOpt(sty), smap, tpset, new Map(), new Map()));
+  const ch = ((pairp(u) && symbolp(head(u)) && (!(head(u) === null))) ? xaeUnbangTypeStr(head(u)) : "");
+  if ((al_equal(hn, "cons") && pairp(args) && pairp(tail(args)))) {
+    if ((al_equal(ch, "list") && pairp(tail(u)))) {
+      xaeT18bChkPatOpaque(head(args), head(tail(u)), armIdx, smap, tpset, ctx);
+      return xaeT18bChkPatOpaque(head(tail(args)), u, armIdx, smap, tpset, ctx);
+    } else if ((al_equal(ch, "pair") && pairp(tail(tail(u))))) {
+      xaeT18bChkPatOpaque(head(args), head(tail(u)), armIdx, smap, tpset, ctx);
+      return xaeT18bChkPatOpaque(head(tail(args)), nth(2n, u), armIdx, smap, tpset, ctx);
+    } else {
+      return xaeT18bChkAllPats(args, null, armIdx, smap, tpset, ctx);
+    }
+  } else if (al_equal(hn, "list")) {
+    return xaeT18bChkAllPats(args, ((al_equal(ch, "list") && pairp(tail(u))) ? head(tail(u)) : null), armIdx, smap, tpset, ctx);
+  } else {
+    const sctors = al_at(ctx, 2n);
+    const mp = xaeSplitModPrefix(hn);
+    const crec = al_or((sctors.get((head(mp) + "make-" + tail(mp))) ?? null), () => (sctors.get(hn) ?? null));
+    const ftys = ((crec === null) ? null : ((pairp(al_at(crec, 1n)) &&
+      pairp(u) &&
+      al_equal(ch, al_at(crec, 0n)) &&
+      (xaeProperListLenLoop(al_at(crec, 1n), 0n) === xaeProperListLenLoop(tail(u), 0n))) ? xaeT15SubstManyList(al_at(crec, 2n), xaeT18bZipBinds(al_at(crec, 1n), tail(u), new Map()), null) : al_at(crec, 2n)));
+    return xaeT18bChkZipPats(args, ftys, armIdx, smap, tpset, ctx);
+  }
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 243 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 246 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1169,8 +1169,11 @@ func xaRefFreeRefs(e any, tn any) any {
 // containers let `(v (vec Even))` waive it on every element.
 func xaRefAliasPart(rawt any, to any, rtab any, tn any, tpset any, ret any) any {
 	uw := xaRefUnwrapOpt(rawt, 0)
+	rt := xaRefRecalTgt(rawt, xaRefRatab(rtab, tn), tpset)
 	if (alTail(uw) > 0) {
 		return xaRefAliasPart(alHead(uw), to, rtab, tn, tpset, nil)
+	} else if ((!(rt == nil)) && (xaRecTypeP(rawt) == nil)) {
+		return xaRefAliasPartsDecl(xaRefRecLeaves([]any{rt}, nil), to, rtab, tn, nil, 0)
 	} else if (symbolp(rawt) && (!(rawt == nil))) {
 		return alOr(
 			xaRefAliasPredTp(xaRefLow(rawt), to, rtab, tpset),
@@ -1195,6 +1198,69 @@ func xaRefAliasPart(rawt any, to any, rtab any, tn any, tpset any, ret any) any 
 		return xaRefAliasPart(alHead(rawt), to, rtab, tn, tpset, nil)
 	} else {
 		return nil
+	}
+}
+
+// Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
+// declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
+// records and container key and element types (bounded worklist).
+func xaRefAliasPartsDecl(ts any, to any, rtab any, tn any, acc any, n any) any {
+	if ((ts == nil) || (n > 512)) {
+		return acc
+	} else {
+		u := alHead(xaRefUnwrapOpt(alHead(ts), 0))
+		els := func() any { if pairp(u) { return xaRefCtrElems(u, tn) }; return nil }()
+		if (!(els == nil)) {
+			return xaRefAliasPartsDecl(xaAppendFast(els, alTail(ts)), to, rtab, tn, acc, (n + 1))
+		} else if alTruthy(xaRecTypeP(u)) {
+			return xaRefAliasPartsDecl(
+				xaAppendFast(xaRefRecLeaves([]any{u}, nil), alTail(ts)),
+				to,
+				rtab,
+				tn,
+				acc,
+				(n + 1),
+			)
+		} else {
+			own := func() any { if alEqual(xaRefSpecKind(u, tn, nil), 2) { return alCons(alSym("and"), alTail(alTail(u))) }; return nil }()
+			return xaRefAliasPartsDecl(
+				alTail(ts),
+				to,
+				rtab,
+				tn,
+				xaRefConj(xaRefConj(acc, own), xaRefAliasPart(u, to, rtab, tn, nil, nil)),
+				(n + 1),
+			)
+		}
+	}
+}
+
+// Record a record alias `rawt` (plain `Cfg` or applied `(Cfg i64)`) names in `ratab` (`xa-rec-refine-target`), or nil
+// when its head is a generic type parameter of `tpset`, which shadows an alias of the same spelling.
+func xaRefRecalTgt(rawt any, ratab any, tpset any) any {
+	h := func() any {
+		if (symbolp(rawt) && (!(rawt == nil))) {
+			return rawt
+		} else if (pairp(rawt) && symbolp(alHead(rawt)) && (!(alHead(rawt) == nil)) && (xaRecTypeP(rawt) == nil)) {
+			return alHead(rawt)
+		} else {
+			return nil
+		}
+	}()
+	if ((!(h == nil)) && (!(xaSbHasP(xaRefLow(h), tpset) == nil))) {
+		return nil
+	} else {
+		return xaRecRefineTarget(rawt, ratab)
+	}
+}
+
+// The record alias table the desugaring passes along in the refined-alias table or the type-name set.
+func xaRefRatab(rtab any, tn any) any {
+	a := xaSbGetVal(" ?recalias", rtab)
+	if (a == nil) {
+		return xaSbGetVal(" ?recalias", tn)
+	} else {
+		return a
 	}
 }
 
@@ -2207,7 +2273,7 @@ func xaRefRewrapOpt(base any, depth any) any {
 // unrefined. A name in the scope's generic type parameters `tpset` is that parameter, never a refined or container
 // alias of the same spelling.
 func xaRefTypePredBase(rawt any, to any, rtab any, tnames any, tpset any, ctx any) any {
-	if (!(xaRecRefineTarget(rawt, xaSbGetVal(" ?recalias", rtab)) == nil)) {
+	if (!(xaRefRecalTgt(rawt, xaSbGetVal(" ?recalias", rtab), tpset) == nil)) {
 		return xaRecRefinePred(rawt, to, rtab, tnames, tpset, ctx, xaSbGetVal(" ?recalias", rtab))
 	} else if (symbolp(rawt) && (!(rawt == nil))) {
 		p := xaRefAliasPredTp(xaRefLow(rawt), to, rtab, tpset)

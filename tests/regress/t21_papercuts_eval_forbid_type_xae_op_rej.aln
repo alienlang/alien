@@ -1,0 +1,9 @@
+;; regress: modes=eval
+;; T21 eval review fix 3: eval-internal __xae_b_* op inside a quasiquoted vector hole in (type ...) is rejected up front.
+(type Bad (i64 x (vecp `#(1 ,(__xae_b_eq x 1)))))
+
+;; Uses Bad so the declaration is referenced.
+(def f ((x Bad)) -> i64 x)
+
+;; Entry point.
+(def main () -> i64 (f 1))

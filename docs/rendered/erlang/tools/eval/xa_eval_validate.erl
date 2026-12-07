@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 142 fns, 0 structs | 18 effectful]
+% [Alien pure view (erlang) | 144 fns, 0 structs | 18 effectful]
 -module(alien_mod).
--export([xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_lambda_bind_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_chk_xat_name/1, xae_pv_def_form/1, xae_pv_chk_dotted_params/1, xae_pv_chk_dotted_entries/1, xae_pv_impl_body/1, xae_pv_impl_clauses/1, xae_pv_trait_form/2, xae_pv_def_items/2, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_top/1, xae_pvi_top_list/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_sym_in_loop/2, xae_mac_chk_out_loop/8, xae_mac_tag_forms/3, xae_mac_chk_progn_defmacro/1, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_clause_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/7, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_ret_refinement_p/1, xae_mac_exp_impl_members/8, xae_mac_exp_top_loop/8, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/7, xae_mac_chk_fn_clash/2, xae_mac_run_waves_acc/8, xae_mod_chk_export_priv/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_same_p/2, xae_nfl_vec_same_p/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_qq_pair/4, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2]).
+-export([xae_pv_plen/2, xae_pv_member/2, xae_pv_internal_op_p/1, xae_pv_xa_pfx_p/1, xae_pv_licm_pfx_p/1, xae_pv_bad_bind_p/2, xae_pv_bad_val_sym_p/1, xae_pv_bad_op_head_p/1, xae_pv_forbid/1, xae_pv_case_else_p/1, xae_pv_shape_special_p/1, xae_pv_shape_let_bnds/2, xae_pv_shape_params/1, xae_pv_shape_lambda_params/1, xae_pv_shape_lambda_bind_params/1, xae_pv_shape_case_cls/2, xae_pv_shape_cond_cls/1, xae_pv_shape_match_cls/1, xae_pv_shape_form_b/3, xae_pv_shape_form_a/3, xae_pv_shape_form/2, xae_pv_shape_form_c/2, xae_pv_decl/1, xae_pv_decl_vec/3, xae_pv_decl_list/1, xae_pv_exprs/2, xae_pv_clauses_bodies/1, xae_pv_clauses_all/1, xae_pv_recv_clauses/1, xae_pv_let_bnds/1, xae_pv_syms_or_exprs/2, xae_pv_typed_params/1, xae_pv_param_list_p/1, xae_pv_chk_xat_name/1, xae_pv_def_form/1, xae_pv_chk_dotted_params/1, xae_pv_chk_dotted_entries/1, xae_pv_impl_body/1, xae_pv_impl_clauses/1, xae_pv_trait_form/2, xae_pv_def_items/2, xae_pv_form_b/3, xae_pv_qq_list/2, xae_pv_qq_vec/4, xae_pv_qq_walk/2, xae_pv_binder_name/1, xae_pv_dup_binders/4, xae_pv_dup_let_bnds/3, xae_pv_case_key_tag/1, xae_pv_case_keys/2, xae_pv_case_dups/2, xae_pv_dup_form/2, xae_pv_form/4, xae_pv_expr/2, xae_prevalidate/1, xae_pvi_qq_list/2, xae_pvi_qq_vec/4, xae_pvi_qq_walk/2, xae_pvi_let_bnds/1, xae_pvi_list/1, xae_pvi_mac_params/1, xae_pvi_def_params/1, xae_pvi_expr/1, xae_pvi_top/1, xae_pvi_top_list/1, xae_pvi_forms/1, xae_eval_forms_loop/3, xae_mac_bind_one/2, xae_mac_bind_ps/2, xae_has_defmacro_p/1, xae_mac_cap_spec_p/1, xae_mac_xam_pfx_p/1, xae_mac_reserved_p/1, xae_mac_mgid_loop/4, xae_mac_mg_collect/2, xae_mac_ids_put/2, xae_mac_derived_p/4, xae_mac_sym_in_loop/2, xae_mac_chk_out_loop/8, xae_mac_tag_forms/3, xae_mac_chk_progn_defmacro/1, xae_mac_chk_no_xam/1, xae_mac_parse_params/4, xae_mac_rw_gs_vec/5, xae_mac_rw_gs/3, xae_mac_parse_mg_id/4, xae_mac_mg_ids/2, xae_mac_max_mg/2, xae_mac_uses_code_qq_vec/6, xae_mac_uses_code_qq/4, xae_mac_push_lex/3, xae_mac_uses_let_bnds/5, xae_mac_uses_case_cls/3, xae_mac_uses_match_cls/4, xae_mac_uses_code/2, xae_mac_uses_any/2, xae_mac_collect_set/2, xae_mac_bind_args/5, xae_mac_apply/5, xae_mac_exp_list/7, xae_mac_exp_qq_vec/10, xae_mac_exp_qq/7, xae_mac_exp_let_bnds/9, xae_mac_exp_cond/7, xae_mac_exp_case/7, xae_mac_push_any/2, xae_mac_pat_lex/2, xae_mac_clause_pat_lex/2, xae_mac_exp_match/8, xae_mac_exp_tsteps/7, xae_mac_exp_expr/7, xae_mac_exp_top_mac/7, xae_mac_exp_params/7, xae_mac_wrap_mtop_onto/3, xae_mac_ret_refinement_p/1, xae_mac_exp_impl_members/8, xae_mac_exp_top_loop/8, xae_mac_def_has_cap_p/1, xae_mac_blocked_pass/3, xae_mac_blocked_closure/2, xae_mac_try_eval/2, xae_mac_prep_wave/7, xae_mac_chk_fn_clash/2, xae_mac_run_waves_acc/8, xae_mod_chk_export_priv/2, xae_nfl_has_f64/1, xae_nfl_push_vec_elems/4, xae_nfl_rev_kids/2, xae_nfl_pk3/6, xae_nfl_list_len/2, xae_nfl_list_tail/1, xae_nfl_pop_n/3, xae_nfl_same_p/2, xae_nfl_vec_same_p/3, xae_nfl_f64_atom/2, xae_nfl_vec_mode/1, xae_nfl_modes/2, xae_nfl_visit_qq_pair/4, xae_nfl_visit_pair/4, xae_nfl_visit/4, xae_nfl_loop/2, xae_norm_f64_lits/1, xae_mh_copy_form_p/1, xae_mh_strip_loop/2]).
 
 %% Up-front program validation (parity with the compiler's xa-check-no-internal-ops): the whole program is walked
 %% before anything runs, so malformed special-form shapes (let/case/cond/lambda/... anywhere in a body, reachable or not),
@@ -62,7 +62,7 @@ xae_pv_xa_pfx_p(S) ->
 xae_pv_licm_pfx_p(S) ->
     ((al_len(S) >= 10) andalso (al_sub(string:lowercase(S), 0, 10) =:= "__xa_licm_")).
 
-%% Rejects forbidden internal names (__xa_*, __xam_*, quote, __xa_vec_lit) in binder positions.
+%% Rejects forbidden internal names (__xa_*, __xae_b_*, __xam_*, quote, __xa_vec_lit) in binder positions.
 xae_pv_bad_bind_p(S, AllowLicm) ->
     Low = string:lowercase(S),
     case ((Low =:= "quote") orelse (Low =:= "__xa_vec_lit")) of
@@ -71,12 +71,15 @@ xae_pv_bad_bind_p(S, AllowLicm) ->
             true -> true;
             false -> case al_truthy(xae_mac_xam_pfx_p(Low)) of
                 true -> true;
-                false -> case al_truthy(xae_pv_xa_pfx_p(Low)) of
-                    true -> case al_truthy(AllowLicm) of
-                        true -> al_null(xae_pv_licm_pfx_p(Low));
-                        false -> true
-                    end;
-                    false -> nil
+                false -> case ((al_len(Low) >= 8) andalso (al_sub(Low, 0, 8) =:= "__xae_b_")) of
+                    true -> true;
+                    false -> case al_truthy(xae_pv_xa_pfx_p(Low)) of
+                        true -> case al_truthy(AllowLicm) of
+                            true -> al_null(xae_pv_licm_pfx_p(Low));
+                            false -> true
+                        end;
+                        false -> nil
+                    end
                 end
             end
         end
@@ -94,10 +97,14 @@ xae_pv_bad_val_sym_p(S) ->
                     case xae_mac_xam_pfx_p(Low) of
                         AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                         _ ->
-                            case al_truthy(xae_pv_xa_pfx_p(Low)) of
-                                true ->
-                                    al_null(xae_pv_licm_pfx_p(Low));
-                                false -> nil
+                            case ((al_len(Low) >= 8) andalso (al_sub(Low, 0, 8) =:= "__xae_b_")) of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case al_truthy(xae_pv_xa_pfx_p(Low)) of
+                                        true ->
+                                            al_null(xae_pv_licm_pfx_p(Low));
+                                        false -> nil
+                                    end
                             end
                     end
             end
@@ -212,7 +219,37 @@ xae_pv_shape_params(Ps) ->
         end
     end.
 
-%% Validates lambda/bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types.
+%% Validates lambda binders (bare non-nil symbol, 2-elem (sym Type), or 3-elem (sym Type pred)) while rejecting top-level ! unique types.
+xae_pv_shape_lambda_params(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case al_null((is_list(Ps) andalso Ps =/= [])) of
+            true -> xae_raise("Malformed argument list");
+            false -> P = al_car(Ps),
+            case (is_atom(P) andalso (not (P =:= nil orelse P =:= []))) of
+                true -> case (string:lowercase(al_str(P)) =:= "&rest") of
+                    true -> xae_pv_shape_lambda_bind_params(al_cdr(Ps));
+                    false -> xae_pv_shape_lambda_params(al_cdr(Ps))
+                end;
+                false -> case ((is_list(P) andalso P =/= []) andalso
+                    is_atom(al_car(P)) andalso
+                    (not al_null(al_car(P))) andalso
+                    al_pairp(al_cdr(P)) andalso
+                    (al_null(al_cdr(al_cdr(P))) orelse
+                        (al_pairp(al_cdr(al_cdr(P))) andalso
+                            al_null(al_cdr(al_cdr(al_cdr(P)))) andalso
+                            al_pairp(al_nth(2, P))))) of
+                    true -> case al_truthy(xae_type_has_top_bang_p(al_car(al_cdr(P)))) of
+                        true -> xae_raise("Type error: uniqueness annotation ! is not supported in lambda/bind");
+                        false -> xae_pv_shape_lambda_params(al_cdr(Ps))
+                    end;
+                    false -> xae_raise("Malformed argument list")
+                end
+            end
+        end
+    end.
+
+%% Validates bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types.
 xae_pv_shape_lambda_bind_params(Ps) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> true;
@@ -389,7 +426,7 @@ xae_pv_shape_form_a(Hn, Args, N) ->
                             true -> case (N < 2) of
                                 true -> xae_raise("lambda requires params and body");
                                 false ->
-                                    _P = xae_pv_shape_lambda_bind_params(al_car(Args)),
+                                    _P = xae_pv_shape_lambda_params(al_car(Args)),
                                     After = al_cdr(Args),
                                     HasRet = ((is_list(After) andalso After =/= []) andalso
                                         is_atom(al_car(After)) andalso
@@ -439,24 +476,37 @@ xae_pv_shape_form_c(Hn, Args) ->
         false -> true
     end.
 
-%% declarations (type names, binder heads): every symbol is checked as a binder name, skipping quoted payloads
-%% (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol literal type such as `'ok`).
+%% declarations (type names, binder heads, and vector literals inside refinement predicates): every symbol is checked
+%% as a binder name, skipping quoted payloads (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol type).
 xae_pv_decl(D) ->
     case is_atom(D) of
         true -> case al_truthy(xae_pv_bad_bind_p(al_str(D), nil)) of
             true -> xae_pv_forbid(al_str(D));
             false -> true
         end;
-        false -> case ((is_list(D) andalso D =/= []) andalso
-            (al_car(D) =:= quote) andalso
-            al_pairp(al_cdr(D)) andalso
-            al_null(al_cdr(al_cdr(D)))) of
-            true -> true;
-            false -> case (is_list(D) andalso D =/= []) of
-                true -> xae_pv_decl_list(D);
-                false -> true
+        false -> case (is_tuple(D) andalso element(1, D) =:= al_vec) of
+            true -> xae_pv_decl_vec(D, 0, al_len(D));
+            false -> case ((is_list(D) andalso D =/= []) andalso
+                (al_car(D) =:= quote) andalso
+                al_pairp(al_cdr(D)) andalso
+                al_null(al_cdr(al_cdr(D)))) of
+                true -> true;
+                false -> case (is_list(D) andalso D =/= []) of
+                    true -> xae_pv_decl_list(D);
+                    false -> true
+                end
             end
         end
+    end.
+
+%% Walks elements of a vector literal inside a declaration with xae-pv-decl.
+% -spec xae_pv_decl_vec(any(), integer(), integer()) -> any().
+xae_pv_decl_vec(V, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false ->
+            _A = xae_pv_decl(al_at(V, I)),
+            xae_pv_decl_vec(V, al_wrap((I + 1)), N)
     end.
 
 %% Walks a declaration list or dotted pair validating every symbol with xae-pv-decl.

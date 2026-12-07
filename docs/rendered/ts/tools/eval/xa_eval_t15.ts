@@ -721,7 +721,7 @@ function xaeT15MaybeRecP(texpr: unknown, smap: unknown, tpset: unknown): boolean
   }
 }
 
-/** Extracts `--check-contracts` refinement predicates from a record type (including record-valued type aliases). */
+/** Extracts `--check-contracts` refinement predicates from a record type (including plain and nullable record aliases). */
 export function xaeT15RecRefinePreds(texpr: unknown, smap: unknown, tpset: unknown, to_2: unknown): unknown {
   if ((!(al_truthy(xaeT15MaybeRecP(texpr, smap, tpset))))) {
     return null;
@@ -730,6 +730,14 @@ export function xaeT15RecRefinePreds(texpr: unknown, smap: unknown, tpset: unkno
     if (al_truthy(xaeT15RecordFormP(et))) {
       const rec = xaeT15ParseRecord(et);
       return xaeT15RecFieldPreds(al_at(rec, 1n), smap, tpset, to_2, null);
+    } else if ((al_truthy(xaeT12OptTypeP(et)) && al_truthy(xaeT15RecordFormP(xaeT12UnwrapOpt(et))))) {
+      const rec = xaeT15ParseRecord(xaeT12UnwrapOpt(et));
+      const fps = xaeT15RecFieldPreds(al_at(rec, 1n), smap, tpset, to_2, null);
+      if ((fps === null)) {
+        return null;
+      } else {
+        return [[sym("if"), [sym("null"), to_2], true, xaeT12Conj(fps)]];
+      }
     } else {
       return null;
     }

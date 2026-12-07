@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 243 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 246 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -857,8 +857,11 @@ def xa_ref_free_refs(e, tn):
 # containers let `(v (vec Even))` waive it on every element.
 def xa_ref_alias_part(rawt, to, rtab, tn, tpset, ret):
     uw = xa_ref_unwrap_opt(rawt, 0)
+    rt = xa_ref_recal_tgt(rawt, xa_ref_ratab(rtab, tn), tpset)
     if (tail(uw) > 0):
         return xa_ref_alias_part(head(uw), to, rtab, tn, tpset, None)
+    elif ((not (rt is None)) and (xa_rec_type_p(rawt) is None)):
+        return xa_ref_alias_parts_decl(xa_ref_rec_leaves([rt], None), to, rtab, tn, None, 0)
     elif (symbolp(rawt) and (not (rawt is None))):
         return al_or(
             xa_ref_alias_pred_tp(xa_ref_low(rawt), to, rtab, tpset),
@@ -881,6 +884,43 @@ def xa_ref_alias_part(rawt, to, rtab, tn, tpset, ret):
         return xa_ref_alias_part(head(rawt), to, rtab, tn, tpset, None)
     else:
         return None
+
+# Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
+# declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
+# records and container key and element types (bounded worklist).
+def xa_ref_alias_parts_decl(ts, to, rtab, tn, acc, n):
+    if ((ts is None) or (n > 512)):
+        return acc
+    else:
+        u = head(xa_ref_unwrap_opt(head(ts), 0))
+        els = (xa_ref_ctr_elems(u, tn) if pairp(u) else None)
+        if (not (els is None)):
+            return xa_ref_alias_parts_decl(xa_append_fast(els, tail(ts)), to, rtab, tn, acc, (n + 1))
+        elif al_truthy(xa_rec_type_p(u)):
+            return xa_ref_alias_parts_decl(xa_append_fast(xa_ref_rec_leaves([u], None), tail(ts)), to, rtab, tn, acc, (n + 1))
+        else:
+            own = (cons(sym("and"), tail(tail(u))) if al_equal(xa_ref_spec_kind(u, tn, None), 2) else None)
+            return xa_ref_alias_parts_decl(tail(ts), to, rtab, tn, xa_ref_conj(xa_ref_conj(acc, own), xa_ref_alias_part(u, to, rtab, tn, None, None)), (n + 1))
+
+# Record a record alias `rawt` (plain `Cfg` or applied `(Cfg i64)`) names in `ratab` (`xa-rec-refine-target`), or nil
+# when its head is a generic type parameter of `tpset`, which shadows an alias of the same spelling.
+def xa_ref_recal_tgt(rawt, ratab, tpset):
+    h = (rawt if (symbolp(rawt) and (not (rawt is None))) else (head(rawt) if (pairp(rawt) and
+        symbolp(head(rawt)) and
+        (not (head(rawt) is None)) and
+        (xa_rec_type_p(rawt) is None)) else None))
+    if ((not (h is None)) and (not (xa_sb_has_p(xa_ref_low(h), tpset) is None))):
+        return None
+    else:
+        return xa_rec_refine_target(rawt, ratab)
+
+# The record alias table the desugaring passes along in the refined-alias table or the type-name set.
+def xa_ref_ratab(rtab, tn):
+    a = xa_sb_get_val(" ?recalias", rtab)
+    if (a is None):
+        return xa_sb_get_val(" ?recalias", tn)
+    else:
+        return a
 
 # Alias-contributed predicate of a container alias name, every element and key check of its declared target, inline
 # element specs included: the declaration is expanded at the use site (`xa-ref-ctr-alias-pred`). nil for a type
@@ -1666,7 +1706,7 @@ def xa_ref_rewrap_opt(base, depth):
 # unrefined. A name in the scope's generic type parameters `tpset` is that parameter, never a refined or container
 # alias of the same spelling.
 def xa_ref_type_pred_base(rawt, to, rtab, tnames, tpset, ctx):
-    if (not (xa_rec_refine_target(rawt, xa_sb_get_val(" ?recalias", rtab)) is None)):
+    if (not (xa_ref_recal_tgt(rawt, xa_sb_get_val(" ?recalias", rtab), tpset) is None)):
         return xa_rec_refine_pred(rawt, to, rtab, tnames, tpset, ctx, xa_sb_get_val(" ?recalias", rtab))
     elif (symbolp(rawt) and (not (rawt is None))):
         p = xa_ref_alias_pred_tp(xa_ref_low(rawt), to, rtab, tpset)

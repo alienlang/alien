@@ -7,7 +7,8 @@
 ;;   are scanned for free variables and captured calls.
 ;; - R64 HIGH-3: the hygiene and type-parameter walks descend into `(? spec)` and binder specs, which are code.
 ;; - R64 HIGH-4: a `data` / `type` head in an expression is a call of a local, whose arguments keep every guard and
-;;   check (alien-eval treats `data` as a declaration form everywhere, so those tiers are unchecked).
+;;   check (alien-eval treats `data` as a declaration form everywhere, so those tiers are unchecked; it calls a local
+;;   `type` like compiled code, and since Wave-T21 runs that call's always-on lambda refinement guard too).
 ;; - R64 HIGH-5: a refined typed binder inside any contract clause or field invariant is lowered, never left as
 ;;   "Unbound variable: __xa_contract_assert"; struct and ADT helper contracts get the macro expansion a `def` gets.
 ;; - R64 HIGH-6: module helpers inside `(? spec)` / `(values spec ...)` are qualified, and parameters stay locals.
@@ -100,7 +101,8 @@
   (type (+ 0 Even) (funcall (lambda ((a Even)) -> i64 a) Even)))
 (def main () -> i64 (f (lambda ((u i64) (v i64)) -> i64 v) 3))"
       "lambda parameter a failed refinement check" "lambda parameter a failed refinement check" "lambda parameter a failed refinement check" "lambda parameter a failed refinement check"
-      "lambda parameter a failed refinement check" "=3" "=3")
+      "lambda parameter a failed refinement check" "lambda parameter a failed refinement check"
+      "lambda parameter a failed refinement check")
     (list "high4-type-hyg"
       "(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
 (type Even (i64 p (even-p p)))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 95 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1081,6 +1081,813 @@ export function xaeT12eButlast(xs: unknown, acc: unknown): unknown {
     return reverse(acc);
   } else {
     return xaeT12eButlast(tail(xs), cons(head(xs), acc));
+  }
+}
+
+/** Validates type annotations inside any 3-element `(x T pred)` inline predicate of a `lambda` parameter list. */
+export function xaeT12eValidateLamPreds(ps: unknown, smap: unknown, tpset: unknown, effset: unknown): boolean {
+  if ((!pairp(ps))) {
+    return true;
+  } else {
+    const p = head(ps);
+    if ((pairp(p) && pairp(tail(p)) && pairp(tail(tail(p))) && (tail(tail(tail(p))) === null))) {
+      xaeValidateExprTypes(nth(2n, p), smap, tpset, effset);
+    } else {
+      true;
+    }
+    return xaeT12eValidateLamPreds(tail(ps), smap, tpset, effset);
+  }
+}
+
+/** Splits a `lambda` `-> rawret` annotation into `(base-ret . pred-over-__xa_lrr-or-nil)`, mirroring `xa-ref-lam-ret-pred`. */
+export function xaeT12eSplitLamRet(rawret: unknown, smap: unknown, tpset: unknown): unknown {
+  const ps = xaeT12PredsFor(rawret, smap, tpset, sym("__xa_lrr"));
+  if (pairp(ps)) {
+    return cons((al_truthy(xaeT12RefineP(rawret, smap, tpset)) ? head(rawret) : rawret), xaeT12Conj(ps));
+  } else if ((pairp(rawret) &&
+    al_truthy(xaeProperListP(rawret)) &&
+    (xaeProperListLenLoop(rawret, 0n) === 2n) &&
+    (!(head(rawret) === null)) &&
+    al_truthy(xaeT12RetPredFormP(head(tail(rawret)), smap, tpset)))) {
+    const ps2 = xaeT12PredsFor(head(rawret), smap, tpset, sym("__xa_lrr"));
+    if ((ps2 === null)) {
+      return cons(rawret, null);
+    } else {
+      const p2 = xaeT12RebindPred(head(tail(rawret)), "result", sym("__xa_lrr"));
+      return cons(
+        (al_truthy(xaeT12RefineP(head(rawret), smap, tpset)) ? head(head(rawret)) : head(rawret)),
+        xaeT12Conj(append(ps2, [p2]))
+      );
+    }
+  } else {
+    return cons(rawret, null);
+  }
+}
+
+/** Builds always-on entry guard forms for every refined parameter `(x T)` or `(x T pred)` of a `lambda`. */
+// local
+function xaeT12eLamParamGuards(ps: unknown, smap: unknown, tpset: unknown, acc: unknown): unknown {
+  if ((!pairp(ps))) {
+    return reverse(acc);
+  } else {
+    const p = head(ps);
+    if (al_truthy(xaeRestMarkerP(p))) {
+      return reverse(acc);
+    } else if ((pairp(p) && symbolp(head(p)) && (!(head(p) === null)) && pairp(tail(p)))) {
+      const nm = head(p);
+      const tps = xaeT12PredsFor(head(tail(p)), smap, tpset, nm);
+      const preds = ((pairp(tail(tail(p))) && (tail(tail(tail(p))) === null)) ? append(tps, [nth(2n, p)]) : tps);
+      const g = (
+        (preds === null)
+          ? null
+          : [
+            sym("if"),
+            xaeT12Conj(preds),
+            null,
+            [sym("__xa_b_error"), ("Type error: lambda parameter " + al_str(nm) + " failed refinement check")]
+          ]
+      );
+      return xaeT12eLamParamGuards(tail(ps), smap, tpset, ((g === null) ? acc : cons(g, acc)));
+    } else {
+      return xaeT12eLamParamGuards(tail(ps), smap, tpset, acc);
+    }
+  }
+}
+
+/** Wraps a `lambda` body with its always-on parameter and return refinement checks, mirroring `xa-ref-rw-lam`. */
+export function xaeT12eWrapLamBody(ps: unknown, retPred: unknown, body: unknown, smap: unknown, tpset: unknown): unknown {
+  const gs = xaeT12eLamParamGuards(ps, smap, tpset, null);
+  const body1 = (
+    (retPred === null)
+      ? body
+      : (() => {
+        const bexpr = ((pairp(body) && (tail(body) === null)) ? head(body) : cons(sym("progn"), body));
+        return [
+          [
+            sym("let"),
+            [[sym("__xa_lrr"), bexpr]],
+            [
+              sym("if"),
+              retPred,
+              sym("__xa_lrr"),
+              [sym("__xa_b_error"), "Type error: lambda return failed refinement check"]
+            ]
+          ]
+        ];
+      })()
+  );
+  if ((gs === null)) {
+    return body1;
+  } else {
+    return append(gs, body1);
+  }
+}
+
+/** Splits a container type into `#(kind key-type elem-type)` (`kind` in `'list`, `'vec`, `'pvec`, `'map`, `'uniq`), or nil. */
+export function xaeT12eCtrParts(u: unknown, smap: unknown): unknown {
+  if ((!(pairp(u) && al_truthy(xaeProperListP(u)) && symbolp(head(u)) && (!(head(u) === null))))) {
+    return null;
+  } else {
+    const h = stringDowncase(al_str(head(u)));
+    const n = xaeProperListLenLoop(u, 0n);
+    if ((!(xaeLookupTdeclArity(h, smap) === null))) {
+      return null;
+    } else if (((n === 2n) && al_equal(h, "list"))) {
+      return [sym("list"), null, head(tail(u))];
+    } else if (((n === 2n) && (al_equal(h, "vec") || al_equal(h, "vector")))) {
+      return [sym("vec"), null, head(tail(u))];
+    } else if (((n === 2n) && al_equal(h, "pvec"))) {
+      return [sym("pvec"), null, head(tail(u))];
+    } else if (((n === 3n) &&
+      (al_equal(h, "vec") || al_equal(h, "vector")) &&
+      al_truthy(xaeT12LenIdxP(nth(2n, u))))) {
+      return [sym("vec"), null, head(tail(u))];
+    } else if (((n === 3n) && al_equal(h, "map"))) {
+      return [sym("map"), head(tail(u)), nth(2n, u)];
+    } else if (((n === 2n) && al_equal(h, "!vec"))) {
+      return [sym("uniq"), null, head(tail(u))];
+    } else if (((n === 3n) && al_equal(h, "!vec") && al_truthy(xaeT12LenIdxP(nth(2n, u))))) {
+      return [sym("uniq"), null, head(tail(u))];
+    } else if (((n === 3n) && al_equal(h, "!map"))) {
+      return [sym("uniq"), head(tail(u)), nth(2n, u)];
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Cycle-safe wrapper around `xae-t12-preds-for` for container elements, keeping visited alias names in `seen`. */
+// local
+function xaeT12eElPreds(texpr: unknown, smap: unknown, tpset: unknown, to_2: unknown, seen: unknown): unknown {
+  if (al_truthy(xaeT12OptTypeP(texpr))) {
+    const inner = xaeT12eElPreds(head(tail(texpr)), smap, tpset, to_2, seen);
+    if ((inner === null)) {
+      return null;
+    } else {
+      return [[sym("if"), [sym("null"), to_2], true, xaeT12Conj(inner)]];
+    }
+  } else if ((symbolp(texpr) && (!(texpr === null)) && seen.has(stringDowncase(al_str(texpr))))) {
+    return null;
+  } else {
+    const r = xaeT12RefineOf(texpr, smap, tpset);
+    if ((!(r === null))) {
+      return xaeT12LvlPreds(tail(r), head(r), to_2, null);
+    } else {
+      const rnm = xaeT12RecalName(texpr, smap, tpset);
+      if (((!(al_equal(rnm, ""))) && seen.has(rnm))) {
+        return null;
+      } else if ((!(xaeT15RecRefinePreds(texpr, smap, tpset, to_2) === null))) {
+        return xaeT15RecRefinePreds(texpr, smap, tpset, to_2);
+      } else {
+        return xaeT12eCtrPredsFor(texpr, smap, tpset, to_2, seen);
+      }
+    }
+  }
+}
+
+/** Builds the `__xae_b_ref_all` predicate list for a container type or container-alias name bound to `to`, or nil. */
+export function xaeT12eCtrPredsFor(texpr: unknown, smap: unknown, tpset: unknown, to_2: unknown, seen: unknown): unknown {
+  if ((symbolp(texpr) && (!(texpr === null)) && (!al_truthy(xaeSymBangP(texpr))))) {
+    const nm = stringDowncase(al_str(texpr));
+    if ((tpset.has(nm) || seen.has(nm))) {
+      return null;
+    } else {
+      const arec = xaeLookupAlias(nm, smap);
+      if (((arec === null) || (!(al_at(arec, 0n) === null)))) {
+        return null;
+      } else {
+        const rhs = al_at(arec, 1n);
+        if (al_truthy(xaeT12OptTypeP(rhs))) {
+          const inner = xaeT12eCtrPredsFor(head(tail(rhs)), smap, tpset, to_2, mapPut(seen, nm, true));
+          if ((inner === null)) {
+            return null;
+          } else {
+            return [[sym("if"), [sym("null"), to_2], true, xaeT12Conj(inner)]];
+          }
+        } else {
+          return xaeT12eCtrPredsFor(rhs, smap, tpset, to_2, mapPut(seen, nm, true));
+        }
+      }
+    }
+  } else if (al_truthy(xaeT12OptTypeP(texpr))) {
+    const inner = xaeT12eCtrPredsFor(head(tail(texpr)), smap, tpset, to_2, seen);
+    if ((inner === null)) {
+      return null;
+    } else {
+      return [[sym("if"), [sym("null"), to_2], true, xaeT12Conj(inner)]];
+    }
+  } else {
+    const parts = xaeT12eCtrParts(texpr, smap);
+    if ((parts === null)) {
+      return null;
+    } else {
+      const kind = al_at(parts, 0n);
+      const kt = al_at(parts, 1n);
+      const vt = al_at(parts, 2n);
+      const kps = ((kt === null) ? null : xaeT12eElPreds(kt, smap, tpset, sym("__xa_re"), seen));
+      const vps = ((vt === null) ? null : xaeT12eElPreds(vt, smap, tpset, sym("__xa_re"), seen));
+      if (al_eq(kind, sym("uniq"))) {
+        if ((pairp(kps) || pairp(vps))) {
+          return xaeRaise("Type error: refined element type in a unique container is not supported; use (vec T) / (map K V)");
+        } else {
+          return null;
+        }
+      } else if (((kps === null) && (vps === null))) {
+        return null;
+      } else {
+        return [
+          [
+            sym("__xae_b_ref_all"),
+            [sym("quote"), kind],
+            to_2,
+            ((kps === null) ? null : [sym("lambda"), [sym("__xa_re")], xaeT12Conj(kps)]),
+            ((vps === null) ? null : [sym("lambda"), [sym("__xa_re")], xaeT12Conj(vps)])
+          ]
+        ];
+      }
+    }
+  }
+}
+
+/** Tail-recursive list element refinement loop for internal `__xae_b_ref_all`. */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeT12eAllListD(xs: unknown, vf: unknown, genv: unknown, d: bigint): unknown {
+  if ((!pairp(xs))) {
+    return [true, genv];
+  } else {
+    const [r, ng] = xaeApplyTailD(vf, [head(xs)], genv, d);
+    if (al_truthy(xaeSingle(r))) {
+      return xaeT12eAllListD(tail(xs), vf, ng, d);
+    } else {
+      return [null, ng];
+    }
+  }
+}
+
+/** Tail-recursive vector element refinement loop for internal `__xae_b_ref_all`. */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeT12eAllVecD(v: unknown, vf: unknown, i: bigint, n: bigint, genv: unknown, d: bigint): unknown {
+  if ((i >= n)) {
+    return [true, genv];
+  } else {
+    const [r, ng] = xaeApplyTailD(vf, [al_at(v, i)], genv, d);
+    if (al_truthy(xaeSingle(r))) {
+      return xaeT12eAllVecD(v, vf, al_wrap((i + 1n)), n, ng, d);
+    } else {
+      return [null, ng];
+    }
+  }
+}
+
+/** Tail-recursive persistent-vector element refinement loop using unshadowable `xa-pvec-ref`. */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeT12eAllPvecD(v: unknown, vf: unknown, i: bigint, n: bigint, genv: unknown, d: bigint): unknown {
+  if ((i >= n)) {
+    return [true, genv];
+  } else {
+    const [r, ng] = xaeApplyTailD(vf, [xaPvecRef(v, i)], genv, d);
+    if (al_truthy(xaeSingle(r))) {
+      return xaeT12eAllPvecD(v, vf, al_wrap((i + 1n)), n, ng, d);
+    } else {
+      return [null, ng];
+    }
+  }
+}
+
+/** Tail-recursive map key/value refinement loop for internal `__xae_b_ref_all`. */
+// local
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+function xaeT12eAllMapD(m: unknown, ks: unknown, kf: unknown, vf: unknown, genv: unknown, d: bigint): unknown {
+  if ((!pairp(ks))) {
+    return [true, genv];
+  } else {
+    const k = head(ks);
+    const [kok, ng1] = ((kf === null) ? [true, genv] : xaeApplyTailD(kf, [k], genv, d));
+    if ((!al_truthy(xaeSingle(kok)))) {
+      return [null, ng1];
+    } else {
+      const [vok, ng2] = ((vf === null) ? [true, ng1] : xaeApplyTailD(vf, [(m.get(k) ?? null)], ng1, d));
+      if ((!al_truthy(xaeSingle(vok)))) {
+        return [null, ng2];
+      } else {
+        return xaeT12eAllMapD(m, tail(ks), kf, vf, ng2, d);
+      }
+    }
+  }
+}
+
+/** Evaluates internal `(__xae_b_ref_all kind container key-fn val-fn)` shadow-proof element checks. */
+/** @caps (!io !fs !net !exec !actors !jit !try) */
+export function xaeT12eEvalRefAllD(args: unknown, lenv: unknown, genv: unknown, d: bigint): unknown {
+  const [vals, ng] = xaeEvalArgsD(args, lenv, genv, d);
+  const kind = head(vals);
+  const ctr = head(tail(vals));
+  const kf = nth(2n, vals);
+  const vf = nth(3n, vals);
+  if (al_eq(kind, sym("list"))) {
+    return xaeT12eAllListD(ctr, vf, ng, d);
+  } else if (al_eq(kind, sym("vec"))) {
+    if (al_truthy(xaeVecp(ctr))) {
+      return xaeT12eAllVecD(ctr, vf, 0n, al_len(ctr), ng, d);
+    } else {
+      return [true, ng];
+    }
+  } else if (al_eq(kind, sym("pvec"))) {
+    if (al_truthy(xaPvecOkP(ctr))) {
+      return xaeT12eAllPvecD(ctr, vf, 0n, xaPvecLen(ctr), ng, d);
+    } else {
+      return [true, ng];
+    }
+  } else if (al_eq(kind, sym("map"))) {
+    if (al_truthy(xaeMapp(ctr))) {
+      return xaeT12eAllMapD(ctr, mapKeys(ctr), kf, vf, ng, d);
+    } else {
+      return [true, ng];
+    }
+  } else {
+    return [true, ng];
+  }
+}
+
+/** Resolves a declared binder type (peeling `?` and following container-alias chains) to `#(kind kt vt)` or nil. */
+// local
+function xaeT12eWrParts(rawt: unknown, smap: unknown, tpset: unknown, depth: bigint): unknown {
+  if (((rawt === null) || (depth > 16n))) {
+    return null;
+  } else {
+    const u = xaeT12UnwrapOpt(rawt);
+    if ((symbolp(u) && (!(u === null)) && (!tpset.has(stringDowncase(al_str(u)))))) {
+      const arec = xaeLookupAlias(stringDowncase(al_str(u)), smap);
+      if (((!(arec === null)) && (al_at(arec, 0n) === null))) {
+        return xaeT12eWrParts(al_at(arec, 1n), smap, tpset, al_wrap((depth + 1n)));
+      } else {
+        return null;
+      }
+    } else {
+      return xaeT12eCtrParts(u, smap);
+    }
+  }
+}
+
+/** Peels `(progn ... last)` wrappers off a write receiver expression so `(vec-set (progn xs) 0 v)` stays tracked. */
+// local
+function xaeT12eWrRecv(c: unknown): unknown {
+  if ((pairp(c) &&
+    symbolp(head(c)) &&
+    (!(head(c) === null)) &&
+    al_equal(stringDowncase(al_str(head(c))), "progn") &&
+    pairp(tail(c)) &&
+    al_truthy(xaeProperListP(c)))) {
+    return xaeT12eWrRecv(head(reverse(c)));
+  } else {
+    return c;
+  }
+}
+
+/** Extends write-check scope `env` with a parameter or `bind` variable list. */
+// local
+function xaeT12eWrEnvParams(ps: unknown, env: unknown): unknown {
+  if ((!pairp(ps))) {
+    return env;
+  } else {
+    const p = head(ps);
+    if ((pairp(p) && symbolp(head(p)) && (!(head(p) === null)) && pairp(tail(p)))) {
+      return xaeT12eWrEnvParams(tail(ps), mapPut(env, stringDowncase(al_str(head(p))), head(tail(p))));
+    } else if ((symbolp(p) && (!(p === null)))) {
+      return xaeT12eWrEnvParams(tail(ps), mapPut(env, stringDowncase(al_str(p)), sym("shadow")));
+    } else {
+      return xaeT12eWrEnvParams(tail(ps), env);
+    }
+  }
+}
+
+/** Extends write-check scope `env` with one `let`/`let*` binding `(lhs init)`, propagating untyped aliases of tracked vars. */
+// local
+function xaeT12eWrEnvLet1(b: unknown, oenv: unknown, env: unknown): unknown {
+  if ((!(pairp(b) && pairp(tail(b)) && (tail(tail(b)) === null)))) {
+    return env;
+  } else {
+    const lhs = head(b);
+    if ((pairp(lhs) && symbolp(head(lhs)) && (!(head(lhs) === null)) && pairp(tail(lhs)))) {
+      return mapPut(env, stringDowncase(al_str(head(lhs))), head(tail(lhs)));
+    } else if ((symbolp(lhs) && (!(lhs === null)))) {
+      const rc = xaeT12eWrRecv(head(tail(b)));
+      const ty = (
+        (symbolp(rc) && (!(rc === null)))
+          ? al_map_get_or(oenv, stringDowncase(al_str(rc)), null)
+          : null
+      );
+      return mapPut(env, stringDowncase(al_str(lhs)), (((ty === null) || al_eq(ty, sym("shadow"))) ? sym("shadow") : ty));
+    } else {
+      return env;
+    }
+  }
+}
+
+/** Wraps a written element or merged map expression in a runtime refinement check under `--check-contracts`. */
+// local
+function xaeT12eWrWrap(expr: unknown, etype: unknown, smap: unknown, tpset: unknown, hs: string, rc: unknown, mid: string): unknown {
+  const ps = ((etype === null) ? null : xaeT12PredsFor(etype, smap, tpset, sym("__xa_rv")));
+  if ((ps === null)) {
+    return expr;
+  } else {
+    return [
+      sym("let"),
+      [[sym("__xa_rv"), expr]],
+      [
+        sym("if"),
+        xaeT12Conj(ps),
+        sym("__xa_rv"),
+        [
+          sym("__xa_b_error"),
+          ("Contract violation: " + hs + " " + mid + " " + al_str(rc) + " failed refinement check")
+        ]
+      ]
+    ];
+  }
+}
+
+/** Rewrites a direct container write node (`vec-set`, `put`, `map-put`, `pvec-set`, `pvec-push`, `map-merge`). */
+// local
+function xaeT12eWrFixDirect(node: unknown, env: unknown, smap: unknown, tpset: unknown): unknown {
+  const hs = (
+    (pairp(node) && symbolp(head(node)) && (!(head(node) === null)))
+      ? stringDowncase(al_str(head(node)))
+      : ""
+  );
+  const isWr = (
+    al_equal(hs, "vec-set") ||
+    (
+      al_equal(hs, "put") ||
+      (
+        al_equal(hs, "map-put") ||
+        (al_equal(hs, "pvec-set") || (al_equal(hs, "pvec-push") || al_equal(hs, "map-merge")))
+      )
+    )
+  );
+  const n = (al_truthy(isWr) ? xaeProperListLenLoop(node, 0n) : 0n);
+  const c = ((n > 2n) ? head(tail(node)) : null);
+  const rc = xaeT12eWrRecv(c);
+  const ty = (
+    (al_truthy(isWr) && symbolp(rc) && (!(rc === null)) && (!env.has(hs)))
+      ? al_map_get_or(env, stringDowncase(al_str(rc)), null)
+      : null
+  );
+  const parts = (((ty === null) || al_eq(ty, sym("shadow"))) ? null : xaeT12eWrParts(ty, smap, tpset, 0n));
+  const kind = ((parts === null) ? null : al_at(parts, 0n));
+  if (((n === 4n) && al_eq(kind, sym("vec")) && (al_equal(hs, "vec-set") || al_equal(hs, "put")))) {
+    return [
+      head(node),
+      c,
+      nth(2n, node),
+      xaeT12eWrWrap(nth(3n, node), al_at(parts, 2n), smap, tpset, hs, rc, "element written into")
+    ];
+  } else if (((n === 4n) && al_eq(kind, sym("map")) && (al_equal(hs, "put") || al_equal(hs, "map-put")))) {
+    return [
+      head(node),
+      c,
+      xaeT12eWrWrap(nth(2n, node), al_at(parts, 1n), smap, tpset, hs, rc, "element written into"),
+      xaeT12eWrWrap(nth(3n, node), al_at(parts, 2n), smap, tpset, hs, rc, "element written into")
+    ];
+  } else if (((n === 4n) && al_eq(kind, sym("pvec")) && al_equal(hs, "pvec-set"))) {
+    return [
+      head(node),
+      c,
+      nth(2n, node),
+      xaeT12eWrWrap(nth(3n, node), al_at(parts, 2n), smap, tpset, hs, rc, "element written into")
+    ];
+  } else if (((n === 3n) && al_eq(kind, sym("pvec")) && al_equal(hs, "pvec-push"))) {
+    return [
+      head(node),
+      c,
+      xaeT12eWrWrap(nth(2n, node), al_at(parts, 2n), smap, tpset, hs, rc, "element written into")
+    ];
+  } else if (((n === 3n) && al_eq(kind, sym("map")) && al_equal(hs, "map-merge"))) {
+    return [
+      head(node),
+      c,
+      xaeT12eWrWrap(nth(2n, node), [sym("map"), al_at(parts, 1n), al_at(parts, 2n)], smap, tpset, hs, rc, "entries merged into")
+    ];
+  } else {
+    return node;
+  }
+}
+
+/** Rewrites a rebuilt call node (direct or via unshadowed `funcall`) when it writes into a refined container binder. */
+// local
+function xaeT12eWrFix(node: unknown, env: unknown, smap: unknown, tpset: unknown): unknown {
+  const hs = (
+    (pairp(node) && symbolp(head(node)) && (!(head(node) === null)))
+      ? stringDowncase(al_str(head(node)))
+      : ""
+  );
+  if ((al_equal(hs, "funcall") &&
+    pairp(tail(node)) &&
+    symbolp(head(tail(node))) &&
+    (!(head(tail(node)) === null)) &&
+    (!env.has("funcall")))) {
+    return cons(head(node), xaeT12eWrFixDirect(tail(node), env, smap, tpset));
+  } else {
+    return xaeT12eWrFixDirect(node, env, smap, tpset);
+  }
+}
+
+/** Shadows every variable symbol of a pattern in write-check scope `env`. */
+// local
+function xaeT12eWrShadowPat(pat: unknown, env: unknown): unknown {
+  if ((symbolp(pat) && (!(pat === null)))) {
+    return mapPut(env, stringDowncase(al_str(pat)), sym("shadow"));
+  } else if (pairp(pat)) {
+    return xaeT12eWrShadowPat(tail(pat), xaeT12eWrShadowPat(head(pat), env));
+  } else {
+    return env;
+  }
+}
+
+/** Rewrites a list of expressions for element write checks under `env`. */
+// local
+function xaeT12eWrExprs(xs: unknown, env: unknown, smap: unknown, tpset: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return xaeRevOnto(acc, xs);
+  } else {
+    return xaeT12eWrExprs(tail(xs), env, smap, tpset, cons(xaeT12eWrExpr(head(xs), env, smap, tpset), acc));
+  }
+}
+
+/** Rewrites parallel `let`/`par-let` bindings under outer `oenv` and returns `(nbnds . body-env)`. */
+// local
+function xaeT12eWrLetBnds(bs: unknown, oenv: unknown, cur: unknown, smap: unknown, tpset: unknown, acc: unknown): unknown {
+  if ((!pairp(bs))) {
+    return cons(reverse(acc), cur);
+  } else {
+    const b = head(bs);
+    const nb = (
+      (pairp(b) && pairp(tail(b)) && (tail(tail(b)) === null))
+        ? [head(b), xaeT12eWrExpr(head(tail(b)), oenv, smap, tpset)]
+        : b
+    );
+    return xaeT12eWrLetBnds(tail(bs), oenv, xaeT12eWrEnvLet1(b, oenv, cur), smap, tpset, cons(nb, acc));
+  }
+}
+
+/** Rewrites sequential `let*` bindings and returns `(nbnds . body-env)`. */
+// local
+function xaeT12eWrLetstarBnds(bs: unknown, env: unknown, smap: unknown, tpset: unknown, acc: unknown): unknown {
+  if ((!pairp(bs))) {
+    return cons(reverse(acc), env);
+  } else {
+    const b = head(bs);
+    const nb = (
+      (pairp(b) && pairp(tail(b)) && (tail(tail(b)) === null))
+        ? [head(b), xaeT12eWrExpr(head(tail(b)), env, smap, tpset)]
+        : b
+    );
+    return xaeT12eWrLetstarBnds(tail(bs), xaeT12eWrEnvLet1(b, env, env), smap, tpset, cons(nb, acc));
+  }
+}
+
+/** Rewrites `cond` clauses (each clause is an expression sequence, never a call form). */
+// local
+function xaeT12eWrCond(cls: unknown, env: unknown, smap: unknown, tpset: unknown, acc: unknown): unknown {
+  if ((!pairp(cls))) {
+    return reverse(acc);
+  } else {
+    const cl = head(cls);
+    return xaeT12eWrCond(tail(cls), env, smap, tpset, cons((pairp(cl) ? xaeT12eWrExprs(cl, env, smap, tpset, null) : cl), acc));
+  }
+}
+
+/** Rewrites `case`/`match`/`recv-match` clauses, leaving clause heads verbatim and shadowing pattern vars when `pat-p`. */
+// local
+function xaeT12eWrCls(cls: unknown, env: unknown, patP: boolean, smap: unknown, tpset: unknown, acc: unknown): unknown {
+  if ((!pairp(cls))) {
+    return reverse(acc);
+  } else {
+    const cl = head(cls);
+    if (pairp(cl)) {
+      const cenv = (al_truthy(patP) ? xaeT12eWrShadowPat(head(cl), env) : env);
+      return xaeT12eWrCls(tail(cls), env, patP, smap, tpset, cons(cons(head(cl), xaeT12eWrExprs(tail(cl), cenv, smap, tpset, null)), acc));
+    } else {
+      return xaeT12eWrCls(tail(cls), env, patP, smap, tpset, cons(cl, acc));
+    }
+  }
+}
+
+/** Rewrites one expression inserting element write checks for refined container binders under `--check-contracts`. */
+// local
+function xaeT12eWrExpr(e: unknown, env: unknown, smap: unknown, tpset: unknown): unknown {
+  if ((!(pairp(e) && al_truthy(xaeProperListP(e))))) {
+    return e;
+  } else {
+    const hd = head(e);
+    const args = tail(e);
+    const hs = ((symbolp(head(e)) && (!(head(e) === null))) ? stringDowncase(al_str(head(e))) : "");
+    if ((al_equal(hs, "quote") || al_equal(hs, "quasiquote") || al_equal(hs, "__xa_vec_lit"))) {
+      return e;
+    } else if (((al_equal(hs, "let") || al_equal(hs, "par-let")) && pairp(args) && pairp(tail(args)))) {
+      const r = xaeT12eWrLetBnds(head(args), env, env, smap, tpset, null);
+      return cons(hd, cons(head(r), xaeT12eWrExprs(tail(args), tail(r), smap, tpset, null)));
+    } else if ((al_equal(hs, "let*") && pairp(args) && pairp(tail(args)))) {
+      const r = xaeT12eWrLetstarBnds(head(args), env, smap, tpset, null);
+      return cons(hd, cons(head(r), xaeT12eWrExprs(tail(args), tail(r), smap, tpset, null)));
+    } else if ((al_equal(hs, "lambda") && pairp(args) && pairp(tail(args)))) {
+      const benv = xaeT12eWrEnvParams(head(args), env);
+      const rest = tail(args);
+      const hasRet = xaeReturnArrowP(rest);
+      if (al_truthy(hasRet)) {
+        return cons(
+          hd,
+          cons(
+            head(args),
+            cons(head(rest), cons(head(tail(rest)), xaeT12eWrExprs(tail(tail(rest)), benv, smap, tpset, null)))
+          )
+        );
+      } else {
+        return cons(hd, cons(head(args), xaeT12eWrExprs(rest, benv, smap, tpset, null)));
+      }
+    } else if (((al_equal(hs, "bind") || al_equal(hs, "mv-let")) &&
+      pairp(args) &&
+      pairp(tail(args)) &&
+      pairp(tail(tail(args))))) {
+      const benv = xaeT12eWrEnvParams(head(args), env);
+      return cons(
+        hd,
+        cons(
+          head(args),
+          cons(
+            xaeT12eWrExpr(head(tail(args)), env, smap, tpset),
+            xaeT12eWrExprs(tail(tail(args)), benv, smap, tpset, null)
+          )
+        )
+      );
+    } else if (al_equal(hs, "cond")) {
+      return cons(hd, xaeT12eWrCond(args, env, smap, tpset, null));
+    } else if (((al_equal(hs, "match") || al_equal(hs, "case")) && pairp(args))) {
+      return cons(
+        hd,
+        cons(
+          xaeT12eWrExpr(head(args), env, smap, tpset),
+          xaeT12eWrCls(tail(args), env, al_equal(hs, "match"), smap, tpset, null)
+        )
+      );
+    } else if (al_equal(hs, "recv-match")) {
+      return cons(hd, xaeT12eWrCls(args, env, true, smap, tpset, null));
+    } else if (((al_equal(hs, "if-some") || al_equal(hs, "when-some")) && pairp(args) && pairp(tail(args)))) {
+      const bnds = head(args);
+      if ((pairp(bnds) && symbolp(head(bnds)) && pairp(tail(bnds)) && (tail(tail(bnds)) === null))) {
+        const ne = xaeT12eWrExpr(head(tail(bnds)), env, smap, tpset);
+        const benv = xaeT12eWrEnvLet1(bnds, env, env);
+        if (al_equal(hs, "if-some")) {
+          if (pairp(tail(tail(args)))) {
+            return [
+              hd,
+              [head(bnds), ne],
+              xaeT12eWrExpr(head(tail(args)), benv, smap, tpset),
+              xaeT12eWrExpr(nth(2n, args), env, smap, tpset)
+            ];
+          } else {
+            return [hd, [head(bnds), ne], xaeT12eWrExpr(head(tail(args)), benv, smap, tpset)];
+          }
+        } else {
+          return cons(hd, cons([head(bnds), ne], xaeT12eWrExprs(tail(args), benv, smap, tpset, null)));
+        }
+      } else {
+        const r = xaeT12eWrLetstarBnds(bnds, env, smap, tpset, null);
+        if (al_equal(hs, "if-some")) {
+          if (pairp(tail(tail(args)))) {
+            return [
+              hd,
+              head(r),
+              xaeT12eWrExpr(head(tail(args)), tail(r), smap, tpset),
+              xaeT12eWrExpr(nth(2n, args), env, smap, tpset)
+            ];
+          } else {
+            return [hd, head(r), xaeT12eWrExpr(head(tail(args)), tail(r), smap, tpset)];
+          }
+        } else {
+          return cons(hd, cons(head(r), xaeT12eWrExprs(tail(args), tail(r), smap, tpset, null)));
+        }
+      }
+    } else if (((al_equal(hs, "if-match") || al_equal(hs, "when-match")) &&
+      pairp(args) &&
+      pairp(tail(args)) &&
+      pairp(tail(tail(args))))) {
+      const benv = xaeT12eWrShadowPat(head(args), env);
+      const ne = xaeT12eWrExpr(head(tail(args)), env, smap, tpset);
+      if (al_equal(hs, "if-match")) {
+        if (pairp(tail(tail(tail(args))))) {
+          return [
+            hd,
+            head(args),
+            ne,
+            xaeT12eWrExpr(nth(2n, args), benv, smap, tpset),
+            xaeT12eWrExpr(nth(3n, args), env, smap, tpset)
+          ];
+        } else {
+          return [hd, head(args), ne, xaeT12eWrExpr(nth(2n, args), benv, smap, tpset)];
+        }
+      } else {
+        return cons(hd, cons(head(args), cons(ne, xaeT12eWrExprs(tail(tail(args)), benv, smap, tpset, null))));
+      }
+    } else {
+      return xaeT12eWrFix(xaeT12eWrExprs(e, env, smap, tpset, null), env, smap, tpset);
+    }
+  }
+}
+
+/** Rewrites the body of a `def`/`def-`/`defun`/`defun-local` form while preserving signature, caps, and contracts. */
+// local
+function xaeT12eWrDef(f: unknown, smap: unknown): unknown {
+  if (((!pairp(tail(f))) || (!pairp(tail(tail(f)))) || (!pairp(tail(tail(tail(f))))))) {
+    return f;
+  } else {
+    const hinfo = xaeParseFnHdr(head(tail(f)));
+    const tpset = al_at(hinfo, 2n);
+    const ps = nth(2n, f);
+    const env0 = xaeT12eWrEnvParams(ps, new Map());
+    const after = tail(tail(tail(f)));
+    const hasRet = xaeReturnArrowP(after);
+    const after1 = (al_truthy(hasRet) ? tail(tail(after)) : after);
+    const hasCap = (pairp(after1) ? (pairp(tail(after1)) ? xaeTraitCapFormP(head(after1)) : null) : null);
+    const after2 = (al_truthy(hasCap) ? tail(after1) : after1);
+    const [ctrs, body] = xaeT12eWrSplitCtrs(after2, null);
+    const nbody = xaeT12eWrExprs(body, env0, smap, tpset, null);
+    const t1 = append(ctrs, nbody);
+    const t2 = (al_truthy(hasCap) ? cons(head(after1), t1) : t1);
+    const t3 = (al_truthy(hasRet) ? cons(head(after), cons(head(tail(after)), t2)) : t2);
+    return cons(head(f), cons(head(tail(f)), cons(ps, t3)));
+  }
+}
+
+/** Splits leading `requires`/`ensures`/`decreases` clauses from a definition body, leaving at least one body form. */
+// local
+function xaeT12eWrSplitCtrs(xs: unknown, acc: unknown): unknown {
+  if ((pairp(xs) &&
+    pairp(tail(xs)) &&
+    pairp(head(xs)) &&
+    symbolp(head(head(xs))) &&
+    (!(head(head(xs)) === null)) &&
+    al_truthy((() => {
+      const h = stringDowncase(al_str(head(head(xs))));
+      return (al_equal(h, "requires") || (al_equal(h, "ensures") || al_equal(h, "decreases")));
+    })()))) {
+    return xaeT12eWrSplitCtrs(tail(xs), cons(head(xs), acc));
+  } else {
+    return [reverse(acc), xs];
+  }
+}
+
+/** Rewrites method definitions inside an `impl` block. */
+// local
+function xaeT12eWrImplItems(xs: unknown, smap: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return reverse(acc);
+  } else {
+    const it = head(xs);
+    return xaeT12eWrImplItems(tail(xs), smap, cons(((pairp(it) && al_truthy(xaeImplDefHeadP(head(it)))) ? xaeT12eWrDef(it, smap) : it), acc));
+  }
+}
+
+/** Rewrites one top-level form to enforce element write checks on refined containers under `--check-contracts`. */
+// local
+function xaeT12eWrTop(f: unknown, smap: unknown): unknown {
+  if ((!(pairp(f) && symbolp(head(f)) && (!(head(f) === null))))) {
+    return f;
+  } else {
+    const h = stringDowncase(al_str(head(f)));
+    if (al_equal(h, "progn")) {
+      return cons(head(f), xaeT12eWrProgram(tail(f), smap));
+    } else if ((al_equal(h, "__xa_mod_top") && pairp(tail(f)) && pairp(tail(tail(f))))) {
+      return [head(f), head(tail(f)), xaeT12eWrTop(nth(2n, f), smap)];
+    } else if (al_truthy(xaeImplDefHeadP(head(f)))) {
+      return xaeT12eWrDef(f, smap);
+    } else if (al_equal(h, "impl")) {
+      return cons(head(f), xaeT12eWrImplItems(tail(f), smap, null));
+    } else if ((al_equal(h, "struct") ||
+      al_equal(h, "defstruct") ||
+      al_equal(h, "data") ||
+      al_equal(h, "type") ||
+      al_equal(h, "trait") ||
+      al_equal(h, "export") ||
+      al_equal(h, "extern-c") ||
+      al_equal(h, "export-c") ||
+      al_equal(h, "defmacro"))) {
+      return f;
+    } else {
+      return xaeT12eWrExpr(f, new Map(), smap, new Map());
+    }
+  }
+}
+
+/** Rewrites every top-level form of an expanded program with element write checks (called only under `--check-contracts`). */
+export function xaeT12eWrProgram(forms: unknown, smap: unknown): unknown {
+  if ((!pairp(forms))) {
+    return null;
+  } else {
+    return cons(xaeT12eWrTop(head(forms), smap), xaeT12eWrProgram(tail(forms), smap));
   }
 }
 

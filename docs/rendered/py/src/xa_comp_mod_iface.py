@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 164 fns, 0 structs | 28 effectful]
+# [Alien pure view (python) | 167 fns, 0 structs | 28 effectful]
 # effects: sys-exec=2, xa-jit-call=1, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1024,7 +1024,7 @@ def xa_xif_sig_line(f, stypes, isgen):
             if al_truthy(hascap)
             else None
         )
-        stub = ([sym("def"), sthdr, sp, sym("->"), rawret, rawcap, None] if (al_truthy(hasret) and al_truthy(keep_cap)) else ([sym("def"), sthdr, sp, sym("->"), rawret, None] if al_truthy(hasret) else ([sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), rawcap, None] if ((mv_cnt > 1) and al_truthy(keep_cap)) else ([sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), None] if (mv_cnt > 1) else ([sym("def"), sthdr, sp, rawcap, None] if al_truthy(keep_cap) else [sym("def"), sthdr, sp, None])))))
+        stub = ([sym("def"), sthdr, sp, sym("->"), rawret, rawcap, None] if (al_truthy(hasret) and al_truthy(keep_cap)) else ([sym("def"), sthdr, sp, sym("->"), rawret, xa_xif_null_body(isgen, params, nth(4, sig))] if al_truthy(hasret) else ([sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), rawcap, None] if ((mv_cnt > 1) and al_truthy(keep_cap)) else ([sym("def"), sthdr, sp, sym("->"), cons(sym("values"), xa_xif_mk_anys(mv_cnt, None)), None] if (mv_cnt > 1) else ([sym("def"), sthdr, sp, rawcap, None] if al_truthy(keep_cap) else [sym("def"), sthdr, sp, None])))))
         return xa_cat5(
             "S ",
             xa_xao_esc(fname),
@@ -1044,6 +1044,35 @@ def xa_xif_sig_line(f, stypes, isgen):
         )
     else:
         return None
+
+# Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
+# `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
+# instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
+def xa_xif_null_body(isgen, params, body):
+    if (al_truthy(isgen) and
+        (params is None) and
+        pairp(body) and
+        (tail(body) is None) and
+        al_truthy(xa_xif_null_lit_p(head(body)))):
+        return head(body)
+    else:
+        return None
+
+# True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`.
+def xa_xif_null_lit_p(b):
+    return (
+        pairp(b) and
+        (
+            symbolp(head(b)) and
+            (
+                al_equal(str(head(b)), "__xa_vec_lit") and
+                (
+                    pairp(tail(b)) and
+                    (al_bool((tail(tail(b)) is None)) and (numberp(nth(1, b)) and al_bool((not f64p(nth(1, b))))))
+                )
+            )
+        )
+    )
 
 # Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
 # seen name (even untyped) so later redefinitions shadow earlier typed signatures; a malformed (dotted or too-short)
@@ -1556,7 +1585,8 @@ def xa_xif_apply_sig_if(name, stub0, ifm, mod):
     )
     mod6 = xa_scan_record_fneff(name, fneff, fneffdecl, mod5)
     ridx = xa_rest_marker_idx(rawparams, 0)
-    mod7 = (mod6 if (ridx < 0) else xa_xif_record_rest(name, ridx, mod6))
+    mod6b = xa_xif_record_xnull(name, sname, rawparams, nth(4, sig), mod6)
+    mod7 = (mod6b if (ridx < 0) else xa_xif_record_rest(name, ridx, mod6b))
     if al_equal(sname, name):
         return mod7
     else:
@@ -1565,6 +1595,22 @@ def xa_xif_apply_sig_if(name, stub0, ifm, mod):
             return mod8
         else:
             return xa_xif_record_rest(sname, ridx, mod8)
+
+# Records a sibling's generated nullary constructor, proven by its stub's tag-only body (`xa-xif-null-body`), under
+# `" ?xnull:<name>"` = tag, which `xa-trdyn-null-ok-p` reads for a `(C)` call no local definition answers.
+def xa_xif_record_xnull(name, sname, rawparams, body, mod):
+    if ((rawparams is None) and
+        pairp(body) and
+        (tail(body) is None) and
+        al_truthy(xa_xif_null_lit_p(head(body)))):
+        tt = xa_cmod_typtbl(mod)
+        ft = (None if (tt is None) else head(tt))
+        st = (None if (tt is None) else head(tail(tt)))
+        k = nth(1, head(body))
+        st1 = xa_sb_put((" ?xnull:" + string_downcase(name)), k, st)
+        return xa_cmod_set_typtbl(mod, [ft, xa_sb_put((" ?xnull:" + string_downcase(sname)), k, st1)])
+    else:
+        return mod
 
 # Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
 # the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.

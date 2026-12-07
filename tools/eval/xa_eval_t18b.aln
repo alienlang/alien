@@ -1050,7 +1050,7 @@
     (t (xae-raise (cat "Type error: malformed dyn type (dyn " (xae-format-sexp spec) ")")))))
 
 ;; Non-throwing version of `xae-t18b-parse-dyn-spec` for predicate and variance walkers; returns nil if malformed.
-(def- xae-t18b-try-parse-dyn-spec (spec)
+(def xae-t18b-try-parse-dyn-spec (spec)
   (cond
     ((and (symbolp spec) (not (null spec)))
      (vec (string-downcase (str spec)) nil nil))
@@ -1653,7 +1653,7 @@
       (t (values nil binds)))))
 
 ;; Binds each pattern variable name in `vars` to the corresponding concrete type argument in `args`.
-(def- xae-t18b-zip-binds (vars args binds)
+(def xae-t18b-zip-binds (vars args binds)
   (if (or (not (pairp vars)) (not (pairp args)))
     binds
     (xae-t18b-zip-binds (cdr vars) (cdr args) (put binds (car vars) (car args)))))
@@ -1796,20 +1796,41 @@
     ((xae-str-pfx-p (str (car ks)) "__trait_eff:") t)
     (t (xae-t18b-smap-has-eff-trait-p (cdr ks)))))
 
-;; Scans forms for any `dyn`, `pack-dyn`, or quoted `|__struct_ dyn:...|` symbol.
+;; Scans forms for any `dyn`, `pack-dyn`, or `|__struct_ dyn:...|` symbol (inside pairs or vectors).
 (def- xae-t18b-forms-mention-dyn-p (x) -> bool
   (cond
     ((and (symbolp x) (not (null x)))
      (let ((low (string-downcase (str x))))
-       (or (equal low "dyn") (equal low "pack-dyn"))))
+       (or (equal low "dyn") (equal low "pack-dyn") (xae-str-pfx-p low "__struct_ dyn:"))))
+    ((vecp x) (xae-t18b-vec-mention-dyn-p x 0 (len x)))
     ((pairp x)
      (if (and (symbolp (car x)) (not (null (car x)))
               (let ((h (string-downcase (str (car x))))) (or (equal h "quote") (equal h "quasiquote"))))
-       (and (equal (string-downcase (str (car x))) "quote")
-            (pairp (cdr x)) (symbolp (cadr x)) (not (null (cadr x)))
-            (xae-str-pfx-p (string-downcase (str (cadr x))) "__struct_ dyn:"))
+       (xae-t18b-has-forged-dyn-p (cdr x))
        (or (xae-t18b-forms-mention-dyn-p (car x)) (xae-t18b-forms-mention-dyn-p (cdr x)))))
     (t nil)))
+
+;; Scans vector elements for `dyn`, `pack-dyn`, or `|__struct_ dyn:...|`.
+(def- xae-t18b-vec-mention-dyn-p (v (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((xae-t18b-forms-mention-dyn-p (at v i)) t)
+    (t (xae-t18b-vec-mention-dyn-p v (fx+ i 1) n))))
+
+;; True when `x` (symbol, vector, or pair tree) contains a forged `|__struct_ dyn:...|` tag symbol.
+(def xae-t18b-has-forged-dyn-p (x) -> bool
+  (cond
+    ((and (symbolp x) (not (null x))) (xae-str-pfx-p (string-downcase (str x)) "__struct_ dyn:"))
+    ((vecp x) (xae-t18b-vec-forged-dyn-p x 0 (len x)))
+    ((pairp x) (or (xae-t18b-has-forged-dyn-p (car x)) (xae-t18b-has-forged-dyn-p (cdr x))))
+    (t nil)))
+
+;; Scans vector elements for a forged `|__struct_ dyn:...|` tag symbol.
+(def- xae-t18b-vec-forged-dyn-p (v (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((xae-t18b-has-forged-dyn-p (at v i)) t)
+    (t (xae-t18b-vec-forged-dyn-p v (fx+ i 1) n))))
 
 ;; Collects function signatures, struct constructors/accessors, and ADT constructors into `#(smap fsigs sctors saccs)`.
 (def- xae-t18b-collect-ctx (forms smap)
@@ -1818,7 +1839,7 @@
 ;; Spine loop populating static audit context maps from top-level forms.
 (def- xae-t18b-collect-ctx-loop (forms smap fsigs sctors saccs)
   (if (not (pairp forms))
-    (vec smap fsigs sctors saccs)
+    (vec smap fsigs sctors saccs nil)
     (let* ((f (car forms))
            (h (if (and (pairp f) (symbolp (car f)) (not (null (car f)))) (string-downcase (str (car f))) "")))
       (cond
@@ -1910,7 +1931,7 @@
       (xae-t18b-audit-abind-tys (cdr abinds) smap tpset effset))))
 
 ;; Infers a conservative raw surface type for expression `e` under `env`, `tpset`, and audit `ctx`.
-(def- xae-t18b-infer-ty (e env tpset ctx)
+(def xae-t18b-infer-ty (e env tpset ctx)
   (cond
     ((null e) nil)
     ((eq e t) 'bool)
@@ -1937,23 +1958,20 @@
       ((and (equal h "if") (fx= (xae-proper-list-len-loop args 0) 3))
        (let ((t1 (xae-t18b-infer-ty (cadr args) env tpset ctx))
              (t2 (xae-t18b-infer-ty (nth 2 args) env tpset ctx)))
-         (if (and (not (null t1)) (not (null t2))
-                  (equal (string-downcase (xae-format-sexp t1)) (string-downcase (xae-format-sexp t2))))
-           t1
-           nil)))
-      ((and (equal h "car") (pairp args) (null (cdr args)))
-       (let ((lt (xae-t18b-infer-ty (car args) env tpset ctx)))
-         (if (and (pairp lt) (symbolp (car lt)) (pairp (cdr lt))
-                  (or (equal (string-downcase (str (car lt))) "list")
-                      (equal (string-downcase (str (car lt))) "pair")))
-           (cadr lt)
-           nil)))
-      ((and (or (equal h "at") (equal h "vec-ref")) (pairp args))
-       (let ((vt (xae-t18b-infer-ty (car args) env tpset ctx)))
-         (if (and (pairp vt) (symbolp (car vt)) (pairp (cdr vt))
-                  (equal (xae-unbang-type-str (car vt)) "vec"))
-           (cadr vt)
-           nil)))
+         (cond
+           ((and (not (null t1)) (not (null t2))
+                 (equal (string-downcase (xae-format-sexp t1)) (string-downcase (xae-format-sexp t2))))
+            t1)
+           ((and (not (null t1)) (null (nth 2 args))) (list '? t1))
+           ((and (null (cadr args)) (not (null t2))) (list '? t2))
+           (t nil))))
+      ((or (equal h "car") (equal h "first") (equal h "list-head-or") (equal h "cadr")
+           (equal h "cdr") (equal h "rest") (equal h "cddr")
+           (equal h "at") (equal h "vec-ref") (equal h "vec-get-or") (equal h "elt") (equal h "nth")
+           (equal h "pvec-ref") (equal h "pvec-get") (equal h "pvec-get-or")
+           (equal h "get") (equal h "map-get") (equal h "get-or") (equal h "map-get-or")
+           (equal h "vec-set") (equal h "pvec-set") (equal h "pvec-push") (equal h "put") (equal h "map-put"))
+       (if (has env h) nil (xae-t18b-infer-coll h args env tpset ctx)))
       ((has env h) nil)
       ((has (at ctx 2) h) (xae-t18b-infer-ctor (get (at ctx 2) h) args env tpset ctx))
       ((has (at ctx 3) h) (xae-t18b-infer-acc (get (at ctx 3) h) args env tpset ctx))
@@ -1964,6 +1982,55 @@
       (t nil))))
 
 ;; Infers the instantiated type of a struct or ADT constructor call `(make-Cached arg1 arg2)`.
+
+;; Looks up the field type of keyword `klow` in a parsed `(record ...)` field list, wrapping optional fields when `wrap-opt`.
+(def xae-t18b-rec-fty (fields (klow str) (wrap-opt bool))
+  (cond
+    ((not (pairp fields)) nil)
+    ((equal (at (car fields) 0) klow)
+     (if (and wrap-opt (at (car fields) 1)) (list '? (at (car fields) 2)) (at (car fields) 2)))
+    (t (xae-t18b-rec-fty (cdr fields) klow wrap-opt))))
+
+;; Extracts a lowercase keyword string from a literal `':k` or `:k` expression, or "".
+(def- xae-t18b-lit-kw (e) -> str
+  (let ((k (if (and (pairp e) (symbolp (car e)) (equal (string-downcase (str (car e))) "quote")
+                    (pairp (cdr e)) (null (cddr e)))
+             (cadr e)
+             e)))
+    (if (and (symbolp k) (not (null k)) (xae-t15-kw-sym-p (string-downcase (str k))))
+      (string-downcase (str k))
+      "")))
+
+;; Infers element/container result type for standard collection read/update builtins after expanding aliases.
+(def- xae-t18b-infer-coll ((h str) args env tpset ctx)
+  (if (not (pairp args))
+    nil
+    (let* ((ct0 (xae-t18b-infer-ty (car args) env tpset ctx))
+           (ct (if (null ct0) nil (xae-expand-type ct0 (at ctx 0) tpset (map) (map))))
+           (ch (if (and (pairp ct) (symbolp (car ct)) (not (null (car ct)))) (xae-unbang-type-str (car ct)) "")))
+      (cond
+        ((null ct) nil)
+        ((or (equal h "car") (equal h "first") (equal h "list-head-or") (equal h "cadr"))
+         (if (and (or (equal ch "list") (equal ch "pair")) (pairp (cdr ct))) (cadr ct) nil))
+        ((or (equal h "cdr") (equal h "rest") (equal h "cddr"))
+         (cond ((equal ch "list") ct) ((and (equal ch "pair") (pairp (cddr ct))) (nth 2 ct)) (t nil)))
+        ((or (equal h "at") (equal h "vec-ref") (equal h "vec-get-or") (equal h "elt") (equal h "nth")
+             (equal h "pvec-ref") (equal h "pvec-get") (equal h "pvec-get-or"))
+         (cond
+           ((and (or (equal ch "vec") (equal ch "vector") (equal ch "pvec") (equal ch "list")) (pairp (cdr ct))) (cadr ct))
+           ((and (or (equal ch "tuple") (equal ch "pair")) (pairp (cdr args)) (integerp (cadr args)) (fx>= (cadr args) 0))
+            (let ((slots (cdr ct))) (if (fx< (cadr args) (xae-proper-list-len-loop slots 0)) (nth (cadr args) slots) nil)))
+           (t nil)))
+        ((or (equal h "get") (equal h "map-get") (equal h "get-or") (equal h "map-get-or"))
+         (let ((is-or (or (equal h "get-or") (equal h "map-get-or"))))
+           (cond
+             ((and (equal ch "map") (pairp (cddr ct))) (if is-or (nth 2 ct) (list '? (nth 2 ct))))
+             ((and (xae-t15-record-head-p ch) (pairp (cdr args)))
+              (let ((kw (xae-t18b-lit-kw (cadr args))))
+                (if (equal kw "") nil (xae-t18b-rec-fty (at (xae-t15-parse-record ct) 1) kw (not is-or)))))
+             (t nil))))
+        ((or (equal h "vec-set") (equal h "pvec-set") (equal h "pvec-push") (equal h "put") (equal h "map-put")) ct0)
+        (t nil)))))
 (def- xae-t18b-infer-ctor (crec args env tpset ctx)
   (let ((sn (at crec 0))
         (tps (at crec 1))
@@ -2228,56 +2295,134 @@
     ((or (null (car xs)) (and (symbolp (car xs)) (has tpset (string-downcase (str (car xs)))))) nil)
     (t (xae-t18b-all-conc-tys-p (cdr xs) tpset))))
 
-;; Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, `:where` calls, and nested `(dyn ...)`.
-(def- xae-t18b-audit-expr (e env tpset effset cns wcons ctx) -> bool
-  (if (not (and (pairp e) (xae-proper-list-p e)))
+;; Conservatively shadows pattern-bound variable symbols in `env` so a match arm body never inherits a shadowed outer type.
+(def- xae-t18b-shadow-pat (pat env)
+  (cond
+    ((and (symbolp pat) (not (null pat)))
+     (let ((s (string-downcase (str pat))))
+       (if (or (equal s "_") (equal s "t") (equal s "nil") (xae-t15-kw-sym-p s)) env (put env s nil))))
+    ((not (and (pairp pat) (symbolp (car pat)) (not (null (car pat))))) env)
+    (t
+     (let ((hn (string-downcase (str (car pat)))))
+       (cond
+         ((or (equal hn "quote") (equal hn "__xa_vec_lit")) env)
+         ((and (equal hn ":") (pairp (cdr pat))) (xae-t18b-shadow-pat (cadr pat) env))
+         ((equal hn "record")
+          (let ((it (xae-t18-rec-extract-items (cdr pat) nil nil)))
+            (xae-t18b-shadow-pat-list (cdr it) (xae-t18b-shadow-pat-list (car it) env))))
+         (t (xae-t18b-shadow-pat-list (cdr pat) env)))))))
+
+;; Applies `xae-t18b-shadow-pat` across a list of sub-patterns or binder symbols.
+(def- xae-t18b-shadow-pat-list (ps env)
+  (if (not (pairp ps)) env (xae-t18b-shadow-pat-list (cdr ps) (xae-t18b-shadow-pat (car ps) env))))
+
+;; Audits `if-some`/`when-some` bindings and branches in `xae-t18b-audit-expr`, peeling `(? T)` on bound values.
+(def- xae-t18b-audit-some ((h str) args env tpset effset cns wcons ctx) -> bool
+  (if (not (and (pairp args) (pairp (cdr args))))
     t
-    (let ((hd (car e))
-          (args (cdr e)))
-      (if (not (and (symbolp hd) (not (null hd))))
-        (xae-t18b-audit-exprs e env tpset effset cns wcons ctx)
-        (let ((h (string-downcase (str hd))))
-          (cond
-            ((or (equal h "quote") (equal h "quasiquote") (equal h "__xa_vec_lit")) t)
-            ((equal h "pack-dyn") (xae-t18b-audit-pack-dyn args env tpset effset cns wcons ctx))
-            ((and (equal h "vec") (pairp args) (pairp (car args)) (symbolp (car (car args)))
-                  (equal (string-downcase (str (car (car args)))) "quote")
-                  (pairp (cdr (car args))) (symbolp (cadr (car args)))
-                  (xae-str-pfx-p (string-downcase (str (cadr (car args)))) "__struct_ dyn:"))
-             (xae-raise "Type error: dyn values are built only by pack-dyn"))
-            ((or (equal h "let") (equal h "let*") (equal h "par-let"))
-             (if (pairp args)
-               (let ((env2 (xae-t18b-audit-let-bnds (car args) env env (equal h "let*") tpset effset cns wcons ctx)))
-                 (xae-t18b-audit-exprs (cdr args) env2 tpset effset cns wcons ctx))
-               t))
-            ((equal h "lambda") (xae-t18b-audit-lambda args env tpset effset cns wcons ctx))
-            ((or (equal h "bind") (equal h "mv-let"))
-             (if (and (pairp args) (pairp (cdr args)))
-               (progn
-                 (xae-t18b-audit-param-tys (car args) (at ctx 0) tpset effset)
-                 (xae-t18b-audit-expr (cadr args) env tpset effset cns wcons ctx)
-                 (xae-t18b-audit-exprs (cddr args) (xae-t18b-bind-params-env (car args) env) tpset effset cns wcons ctx))
-               t))
-            ((equal h "cond") (xae-t18b-audit-cond args env tpset effset cns wcons ctx))
-            ((equal h "case")
-             (if (pairp args)
-               (progn
-                 (xae-t18b-audit-expr (car args) env tpset effset cns wcons ctx)
-                 (xae-t18b-audit-case-cls (cdr args) env tpset effset cns wcons ctx))
-               t))
-            ((equal h "match")
-             (if (pairp args)
-               (progn
-                 (xae-t18b-audit-expr (car args) env tpset effset cns wcons ctx)
-                 (xae-t18b-audit-match-cls (cdr args) env tpset effset cns wcons ctx))
-               t))
-            ((equal h "recv-match") (xae-t18b-audit-match-cls args env tpset effset cns wcons ctx))
-            (t
-             (progn
-               (xae-t18b-audit-exprs args env tpset effset cns wcons ctx)
-               (if (and (not (has env h)) (has (at ctx 1) h))
-                 (xae-t18b-audit-where-call h (get (at ctx 1) h) args env tpset ctx)
-                 t)))))))))
+    (let* ((sp (xae-t18-parse-some h args))
+           (env2 (xae-t18b-audit-some-bnds (at sp 0) env tpset effset cns wcons ctx)))
+      (if (equal h "if-some")
+        (progn
+          (xae-t18b-audit-expr (at sp 1) env2 tpset effset cns wcons ctx)
+          (if (at sp 2) (xae-t18b-audit-expr (at sp 3) env tpset effset cns wcons ctx) t))
+        (xae-t18b-audit-exprs (at sp 1) env2 tpset effset cns wcons ctx)))))
+
+;; Audits sequential `if-some`/`when-some` bindings and extends `env` with non-nil inferred or declared types.
+(def- xae-t18b-audit-some-bnds (bnds env tpset effset cns wcons ctx)
+  (if (not (pairp bnds))
+    env
+    (let* ((b (car bnds))
+           (var (string-downcase (str (at b 0))))
+           (dty (at b 1))
+           (init (at b 2))
+           (_a (if (null dty) t (xae-t18b-audit-ty-expr dty (at ctx 0) tpset effset)))
+           (_e (xae-t18b-audit-expr init env tpset effset cns wcons ctx))
+           (ity (if (not (null dty)) dty (xae-t18b-infer-ty init env tpset ctx)))
+           (nt (if (and (pairp ity) (symbolp (car ity)) (not (null (car ity)))
+                        (equal (string-downcase (str (car ity))) "?") (pairp (cdr ity)))
+                 (cadr ity)
+                 ity)))
+      (xae-t18b-audit-some-bnds (cdr bnds) (put env var nt) tpset effset cns wcons ctx))))
+
+;; Audits `if-match`/`when-match` scrutinee, pattern opacity, record defaults, and branches.
+(def- xae-t18b-audit-ifmatch ((h str) args env tpset effset cns wcons ctx) -> bool
+  (if (not (and (pairp args) (pairp (cdr args)) (pairp (cddr args))))
+    t
+    (let* ((sp (xae-t18-parse-ifmatch h args))
+           (pat (at sp 0))
+           (scrut (at sp 1))
+           (_s (xae-t18b-audit-expr scrut env tpset effset cns wcons ctx))
+           (sty (xae-t18b-infer-ty scrut env tpset ctx))
+           (_op (xae-t18b-chk-pat-opaque pat sty 1 (at ctx 0) tpset ctx))
+           (_df (xae-t18-walk-pat-dflts pat (lambda (de) (xae-t18b-audit-expr de env tpset effset cns wcons ctx))))
+           (env2 (xae-t18b-shadow-pat pat env)))
+      (if (equal h "if-match")
+        (progn
+          (xae-t18b-audit-expr (at sp 2) env2 tpset effset cns wcons ctx)
+          (if (at sp 3) (xae-t18b-audit-expr (at sp 4) env tpset effset cns wcons ctx) t))
+        (xae-t18b-audit-exprs (at sp 2) env2 tpset effset cns wcons ctx)))))
+
+;; Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, opacity, `:where` calls, and nested `(dyn ...)`.
+(def- xae-t18b-audit-expr (e env tpset effset cns wcons ctx) -> bool
+  (cond
+    ((vecp e)
+     (if (xae-t18b-has-forged-dyn-p e) (xae-raise "Type error: dyn values are built only by pack-dyn") t))
+    ((not (and (pairp e) (xae-proper-list-p e))) t)
+    (t
+     (let ((hd (car e))
+           (args (cdr e)))
+       (if (not (and (symbolp hd) (not (null hd))))
+         (xae-t18b-audit-exprs e env tpset effset cns wcons ctx)
+         (let ((h (string-downcase (str hd))))
+           (cond
+             ((or (equal h "quote") (equal h "quasiquote")) t)
+             ((equal h "__xa_vec_lit")
+              (if (xae-t18b-has-forged-dyn-p args) (xae-raise "Type error: dyn values are built only by pack-dyn") t))
+             ((equal h "pack-dyn") (xae-t18b-audit-pack-dyn args env tpset effset cns wcons ctx))
+             ((and (equal h "vec") (pairp args) (pairp (car args)) (symbolp (car (car args)))
+                   (equal (string-downcase (str (car (car args)))) "quote")
+                   (pairp (cdr (car args))) (symbolp (cadr (car args)))
+                   (xae-str-pfx-p (string-downcase (str (cadr (car args)))) "__struct_ dyn:"))
+              (xae-raise "Type error: dyn values are built only by pack-dyn"))
+             ((or (equal h "let") (equal h "let*") (equal h "par-let"))
+              (if (pairp args)
+                (let ((env2 (xae-t18b-audit-let-bnds (car args) env env (equal h "let*") tpset effset cns wcons ctx)))
+                  (xae-t18b-audit-exprs (cdr args) env2 tpset effset cns wcons ctx))
+                t))
+             ((equal h "lambda") (xae-t18b-audit-lambda args env tpset effset cns wcons ctx))
+             ((or (equal h "bind") (equal h "mv-let"))
+              (if (and (pairp args) (pairp (cdr args)))
+                (progn
+                  (xae-t18b-audit-param-tys (car args) (at ctx 0) tpset effset)
+                  (xae-t18b-audit-expr (cadr args) env tpset effset cns wcons ctx)
+                  (xae-t18b-audit-exprs (cddr args) (xae-t18b-bind-params-env (car args) env) tpset effset cns wcons ctx))
+                t))
+             ((equal h "cond") (xae-t18b-audit-cond args env tpset effset cns wcons ctx))
+             ((equal h "case")
+              (if (pairp args)
+                (progn
+                  (xae-t18b-audit-expr (car args) env tpset effset cns wcons ctx)
+                  (xae-t18b-audit-case-cls (cdr args) env tpset effset cns wcons ctx))
+                t))
+             ((equal h "match")
+              (if (pairp args)
+                (let* ((_s (xae-t18b-audit-expr (car args) env tpset effset cns wcons ctx))
+                       (sty (xae-t18b-infer-ty (car args) env tpset ctx)))
+                  (xae-t18b-audit-match-cls (cdr args) sty 1 env tpset effset cns wcons ctx))
+                t))
+             ((equal h "recv-match") (xae-t18b-audit-match-cls args nil 1 env tpset effset cns wcons ctx))
+             ((or (equal h "if-some") (equal h "when-some"))
+              (xae-t18b-audit-some h args env tpset effset cns wcons ctx))
+             ((or (equal h "if-match") (equal h "when-match"))
+              (xae-t18b-audit-ifmatch h args env tpset effset cns wcons ctx))
+             (t
+              (progn
+                (xae-t18b-audit-exprs args env tpset effset cns wcons ctx)
+                (xae-t18b-chk-bi-opaque h args env tpset ctx)
+                (if (and (not (has env h)) (has (at ctx 1) h))
+                  (xae-t18b-audit-where-call h (get (at ctx 1) h) args env tpset ctx)
+                  t))))))))))
 
 ;; Audits a sequence of expressions.
 (def- xae-t18b-audit-exprs (es env tpset effset cns wcons ctx) -> bool
@@ -2338,21 +2483,25 @@
       (if (pairp (car cls)) (xae-t18b-audit-exprs (cdr (car cls)) env tpset effset cns wcons ctx) t)
       (xae-t18b-audit-case-cls (cdr cls) env tpset effset cns wcons ctx))))
 
-;; Audits `match` / `recv-match` clause guards and bodies.
-(def- xae-t18b-audit-match-cls (cls env tpset effset cns wcons ctx) -> bool
+;; Audits `match` / `recv-match` clause patterns (for dyn opacity), record defaults, guards, and bodies.
+(def- xae-t18b-audit-match-cls (cls sty (arm-idx i64) env tpset effset cns wcons ctx) -> bool
   (if (not (pairp cls))
     t
     (let ((cl (car cls)))
       (progn
         (if (pairp cl)
-          (let ((rest (cdr cl)))
+          (let* ((pat (car cl))
+                 (_op (xae-t18b-chk-pat-opaque pat sty arm-idx (at ctx 0) tpset ctx))
+                 (_df (xae-t18-walk-pat-dflts pat (lambda (de) (xae-t18b-audit-expr de env tpset effset cns wcons ctx))))
+                 (aenv (xae-t18b-shadow-pat pat env))
+                 (rest (cdr cl)))
             (if (and (pairp rest) (symbolp (car rest)) (equal (string-downcase (str (car rest))) ":when") (pairp (cdr rest)))
               (progn
-                (xae-t18b-audit-expr (cadr rest) env tpset effset cns wcons ctx)
-                (xae-t18b-audit-exprs (cddr rest) env tpset effset cns wcons ctx))
-              (xae-t18b-audit-exprs rest env tpset effset cns wcons ctx)))
+                (xae-t18b-audit-expr (cadr rest) aenv tpset effset cns wcons ctx)
+                (xae-t18b-audit-exprs (cddr rest) aenv tpset effset cns wcons ctx))
+              (xae-t18b-audit-exprs rest aenv tpset effset cns wcons ctx)))
           t)
-        (xae-t18b-audit-match-cls (cdr cls) env tpset effset cns wcons ctx)))))
+        (xae-t18b-audit-match-cls (cdr cls) sty (fx+ arm-idx 1) env tpset effset cns wcons ctx)))))
 
 ;; Audits parameter type annotations in `((x T) ...)` for nested `(dyn ...)` types.
 (def- xae-t18b-audit-param-tys (ps smap tpset effset) -> bool
@@ -2380,11 +2529,13 @@
            (has-cap (and (pairp after1) (pairp (cdr after1)) (xae-trait-cap-form-p (car after1))))
            (rem (if has-cap (cdr after1) after1))
            (cinfo (xae-split-contracts-loop rem nil nil nil))
-           (env0 (xae-t18b-bind-params-env ps (map))))
+           (env0 (xae-t18b-bind-params-env ps (map)))
+           (fnm (string-downcase (str (at hinfo 0))))
+           (ctx1 (put ctx 4 fnm)))
       (progn
         (xae-t18b-audit-param-tys ps smap tpset effset)
         (if has-ret (xae-t18b-audit-ty-expr (cadr after) smap tpset effset) t)
-        (xae-t18b-audit-exprs (at cinfo 3) env0 tpset effset cns wcons ctx)))))
+        (xae-t18b-audit-exprs (at cinfo 3) env0 tpset effset cns wcons ctx1)))))
 
 ;; Audits one top-level form for Wave-T18B static rules (`dyn` object safety in decls, `pack-dyn`, `:where` effects).
 (def- xae-t18b-audit-top (f ctx) -> bool

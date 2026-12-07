@@ -782,7 +782,7 @@
                                  (xa-trm-impl-fn-p fname))))
               (stub (cond
                       ((and hasret keep-cap) (list 'def sthdr sp '-> rawret rawcap nil))
-                      (hasret (list 'def sthdr sp '-> rawret nil))
+                      (hasret (list 'def sthdr sp '-> rawret (xa-xif-null-body isgen params (nth 4 sig))))
                       ((and (> mv-cnt 1) keep-cap) (list 'def sthdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) rawcap nil))
                       ((> mv-cnt 1) (list 'def sthdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) nil))
                       (keep-cap (list 'def sthdr sp rawcap nil))
@@ -795,6 +795,17 @@
          (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-xif-param-count params 0))
            (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n"))))
       (t nil))))
+
+;; Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
+;; `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
+;; instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
+(def xa-xif-null-body (isgen params body)
+  (if (and isgen (null params) (pairp body) (null (cdr body)) (xa-xif-null-lit-p (car body))) (car body) nil))
+
+;; True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`.
+(def xa-xif-null-lit-p (b)
+  (and (pairp b) (symbolp (car b)) (equal (str (car b)) "__xa_vec_lit") (pairp (cdr b)) (null (cdr (cdr b)))
+       (numberp (nth 1 b)) (not (f64p (nth 1 b)))))
 
 ;; Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
 ;; seen name (even untyped) so later redefinitions shadow earlier typed signatures; a malformed (dotted or too-short)
@@ -1207,11 +1218,24 @@
          (mod5 (if (equal sname name) mod4 (xa-xif-record-gfn sname rawptypes rawret ret-ok fntps need-gen mod4)))
          (mod6 (xa-scan-record-fneff name fneff fneffdecl mod5))
          (ridx (xa-rest-marker-idx rawparams 0))
-         (mod7 (if (< ridx 0) mod6 (xa-xif-record-rest name ridx mod6))))
+         (mod6b (xa-xif-record-xnull name sname rawparams (nth 4 sig) mod6))
+         (mod7 (if (< ridx 0) mod6b (xa-xif-record-rest name ridx mod6b))))
     (if (equal sname name)
       mod7
       (let ((mod8 (xa-scan-record-fneff sname fneff fneffdecl mod7)))
         (if (< ridx 0) mod8 (xa-xif-record-rest sname ridx mod8))))))
+
+;; Records a sibling's generated nullary constructor, proven by its stub's tag-only body (`xa-xif-null-body`), under
+;; `" ?xnull:<name>"` = tag, which `xa-trdyn-null-ok-p` reads for a `(C)` call no local definition answers.
+(def xa-xif-record-xnull (name sname rawparams body mod)
+  (if (and (null rawparams) (pairp body) (null (cdr body)) (xa-xif-null-lit-p (car body)))
+    (let* ((tt (xa-cmod-typtbl mod))
+           (ft (if (null tt) nil (car tt)))
+           (st (if (null tt) nil (car (cdr tt))))
+           (k (nth 1 (car body)))
+           (st1 (xa-sb-put (cat " ?xnull:" (string-downcase name)) k st)))
+      (xa-cmod-set-typtbl mod (list ft (xa-sb-put (cat " ?xnull:" (string-downcase sname)) k st1))))
+    mod))
 
 ;; Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
 ;; the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.

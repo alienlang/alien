@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 96 fns, 0 structs | 10 effectful]
+% [Alien pure view (erlang) | 114 fns, 0 structs | 10 effectful]
 -module(alien_mod).
--export([xae_t18_dflt_tag/0, xae_t18_rec_pat_p/1, xae_t18_ty_pat_p/1, xae_t18_valid_var_sym_p/1, xae_t18_parse_rec_pat/4, xae_t18_parse_ty_pat/1, xae_t18_lenv_tpset/1, xae_t18_type_test_p/4, xae_t18_rt_type_valid_p/3, xae_t18_smv_type_valid_p/3, xae_t18_match_record/4, xae_t18_match_type/4, xae_t18_finish_arm_d/4, xae_t18_typed_match_p/2, xae_t18_smv_typed_match_p/2, xae_t18_pat_dups_rec/3, xae_t18_pat_or_vars_rec/3, xae_t18_validate_pat_rt/4, xae_t18_chk_no_dflt_in_or/2, xae_t18_smv_pt_chk_rec/4, xae_t18_smv_pt_chk_ty/4, xae_t18_smv_pt_chk_or/4, xae_t18_smv_pt_chk_or_list/4, xae_t18_rec_extract_items/3, xae_t18_smv_add_binders_dup/2, xae_t18_add_binders_set/2, xae_t18_walk_pat_dflts/2, xae_t18_walk_cls_dflts/2, xae_t18_parse_some/2, xae_t18_parse_ifmatch/2, xae_t18_eval_some_d/5, xae_t18_eval_ifmatch_d/5, xae_t18_smv_walk_some/3, xae_t18_smv_walk_ifmatch/3, xae_t18_smv_some_binders/2, xae_t18_pv_some/2, xae_t18_pv_ifmatch/2, xae_t18_validate_some_types/5, xae_t18_validate_ifmatch_types/5, xae_t18_mod_rw_rec_pat/5, xae_t18_mod_rw_some/5, xae_t18_mod_rw_ifmatch/5, xae_t18_mac_exp_pat/6, xae_t18_mac_exp_some/8, xae_t18_mac_exp_ifmatch/8, xae_t18_mac_uses_pat_dflts/3, xae_t18_mac_uses_some/4, xae_t18_mac_uses_ifmatch/4, xae_t18_smv_find_or_ty/2, xae_t18_smv_find_or_rec/2]).
+-export([xae_t18_dflt_tag/0, xae_t18_rec_pat_p/1, xae_t18_ty_pat_p/1, xae_t18_valid_var_sym_p/1, xae_t18_parse_rec_pat/4, xae_t18_parse_ty_pat/1, xae_t18_lenv_tpset/1, xae_t18_type_test_p/4, xae_t18_rt_type_valid_p/3, xae_t18_smv_type_valid_p/3, xae_t18_match_record/4, xae_t18_match_type/4, xae_t18_finish_arm_d/4, xae_t18_typed_match_p/2, xae_t18_smv_typed_match_p/2, xae_t18_pat_dups_rec/3, xae_t18_pat_or_vars_rec/3, xae_t18_validate_pat_rt/4, xae_t18_chk_no_dflt_in_or/2, xae_t18_smv_pt_chk_rec/4, xae_t18_smv_pt_chk_ty/4, xae_t18_smv_pt_chk_or/4, xae_t18_smv_pt_chk_or_list/4, xae_t18_rec_extract_items/3, xae_t18_smv_add_binders_dup/2, xae_t18_add_binders_set/2, xae_t18_walk_pat_dflts/2, xae_t18_walk_cls_dflts/2, xae_t18_parse_some/2, xae_t18_parse_ifmatch/2, xae_t18_eval_some_d/5, xae_t18_eval_ifmatch_d/5, xae_t18_smv_walk_some/3, xae_t18_smv_walk_ifmatch/3, xae_t18_smv_some_binders/2, xae_t18_pv_some/2, xae_t18_pv_ifmatch/2, xae_t18_validate_some_types/5, xae_t18_validate_ifmatch_types/5, xae_t18_mod_rw_rec_pat/5, xae_t18_mod_rw_some/5, xae_t18_mod_rw_ifmatch/5, xae_t18_mac_exp_pat/6, xae_t18_mac_exp_some/8, xae_t18_mac_exp_ifmatch/8, xae_t18_mac_uses_pat_dflts/3, xae_t18_mac_uses_some/4, xae_t18_mac_uses_ifmatch/4, xae_t18_smv_find_or_ty/2, xae_t18_smv_find_or_rec/2, xae_t18b_dyn_trait_in/4, xae_t18b_chk_bi_opaque/5, xae_t18b_chk_pat_opaque/6]).
 
 %% Unique sentinel marking pending Phase 2 record defaults inside a Phase 1 lenv prefix.
 xae_t18_dflt_tag() ->
@@ -64,13 +64,9 @@ xae_t18_chk_dflt_binder(Fp, K, X, AllowAdt, DvarP) ->
             true -> xae_raise(("Match error: record pattern default for " ++ xae_format_sexp(K) ++ " needs a binder or _ (a refutable pattern cannot follow a default)"));
             false -> case al_truthy(begin
                 Low = string:lowercase(al_str(X)),
-                case al_truthy(AllowAdt) of
-                    true ->
-                        case (not (Low =:= "_")) of true -> DvarP(Low); false -> nil end;
-                    false -> nil
-                end
+                case (not (Low =:= "_")) of true -> DvarP(Low); false -> nil end
             end) of
-                true -> xae_raise(("Match error: record pattern default for " ++ xae_format_sexp(K) ++ " needs a binder or _ (a refutable pattern cannot follow a default)"));
+                true -> xae_raise(("Match error: record pattern default for " ++ string:lowercase(al_str(K)) ++ " needs a binder or _ (a variant is not a binder)"));
                 false -> true
             end
         end
@@ -115,7 +111,10 @@ xae_t18_parse_fpat(Fp, Seen, InOr, AllowAdt, DvarP) ->
                         Blow = string:lowercase(Bstr),
                         case ((Blow =:= "t") orelse (Blow =:= "nil")) of
                             true -> xae_raise(("Match error: record pattern pun " ++ xae_format_sexp(Fp) ++ " cannot bind " ++ Blow ++ "; write (" ++ xae_format_sexp(K) ++ " name)"));
-                            false -> al_vec([Klow, al_sym(Klow), pun, al_sym(Bstr), nil, Fp])
+                            false -> case ((not (Blow =:= "_")) andalso al_truthy(DvarP(Blow))) of
+                                true -> xae_raise(("Match error: record pattern pun (" ++ Klow ++ ") names a variant; write (" ++ Klow ++ " name)"));
+                                false -> al_vec([Klow, al_sym(Klow), pun, al_sym(Bstr), nil, Fp])
+                            end
                         end;
                         false -> case (N =:= 2) of
                             true -> case al_truthy(xae_t18_opt_kw_p(al_car(al_cdr(Fp)))) of
@@ -429,12 +428,21 @@ xae_t18_compound_type_test(Ty, RawTy, Val, Smap, Tpset) ->
                                                                                 true -> (is_tuple(Val) andalso element(1, Val) =:= al_vec);
                                                                                 false -> case ((Hs =:= "u8-vec") andalso (N =:= 1)) of
                                                                                     true -> (is_tuple(Val) andalso element(1, Val) =:= al_vec);
-                                                                                    false -> case al_truthy(xae_t12_refine_p(Ty, Smap, Tpset)) of
-                                                                                        true -> xae_t18_type_test_p(al_car(Ty), Val, Smap, Tpset);
-                                                                                        false -> Nr = xae_t18_nominal_test(Hd, Val, Smap),
-                                                                                        case (is_list(Nr) andalso Nr =/= []) of
-                                                                                            true -> al_cdr(Nr);
-                                                                                            false -> xae_raise(("Match error: type pattern cannot test " ++ xae_format_sexp(RawTy)))
+                                                                                    false -> case ((Hs =:= "dyn") andalso (N =:= 1)) of
+                                                                                        true -> Sp = xae_t18b_try_parse_dyn_spec(al_car(Args)),
+                                                                                        xae_raise(
+                                                                                            ("Match error: type pattern cannot test (dyn " ++ case (Sp =:= nil orelse Sp =:= []) of
+                                                                                                true -> xae_format_sexp(al_car(Args));
+                                                                                                false -> al_at(Sp, 0)
+                                                                                            end ++ "); call a trait method instead")
+                                                                                        );
+                                                                                        false -> case al_truthy(xae_t12_refine_p(Ty, Smap, Tpset)) of
+                                                                                            true -> xae_t18_type_test_p(al_car(Ty), Val, Smap, Tpset);
+                                                                                            false -> Nr = xae_t18_nominal_test(Hd, Val, Smap),
+                                                                                            case (is_list(Nr) andalso Nr =/= []) of
+                                                                                                true -> al_cdr(Nr);
+                                                                                                false -> xae_raise(("Match error: type pattern cannot test " ++ xae_format_sexp(RawTy)))
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end
@@ -548,11 +556,20 @@ xae_t18_chk_compound_ty(Ty, RawTy, NomP, RefineP, RecChk) ->
                                         (Hs =:= "u8-vec")) andalso
                                     (N =:= 1))) of
                                 true -> true;
-                                false -> case al_truthy(RefineP(Ty)) of
-                                    true -> RecChk(al_car(Ty));
-                                    false -> case al_truthy(NomP(Hs)) of
-                                        true -> true;
-                                        false -> xae_raise(("Match error: type pattern cannot test " ++ xae_format_sexp(RawTy)))
+                                false -> case ((Hs =:= "dyn") andalso (N =:= 1)) of
+                                    true -> Sp = xae_t18b_try_parse_dyn_spec(al_car(Args)),
+                                    xae_raise(
+                                        ("Match error: type pattern cannot test (dyn " ++ case (Sp =:= nil orelse Sp =:= []) of
+                                            true -> xae_format_sexp(al_car(Args));
+                                            false -> al_at(Sp, 0)
+                                        end ++ "); call a trait method instead")
+                                    );
+                                    false -> case al_truthy(RefineP(Ty)) of
+                                        true -> RecChk(al_car(Ty));
+                                        false -> case al_truthy(NomP(Hs)) of
+                                            true -> true;
+                                            false -> xae_raise(("Match error: type pattern cannot test " ++ xae_format_sexp(RawTy)))
+                                        end
                                     end
                                 end
                             end
@@ -2119,6 +2136,519 @@ xae_t18_smv_find_or_rec_loop(Hd, Xs, PrevRev, Cur, Ctx) ->
 xae_t18_smv_find_or_rec(Cur, Ctx) ->
     xae_t18_smv_find_or_rec_loop(al_car(Cur), al_cdr(Cur), nil, Cur, Ctx).
 
+%% Finds the first dyn trait name inside `raw-ty`, looking through type aliases, `?`, `or`, and `u` (never into containers).
+% -spec xae_t18b_dyn_trait_in(any(), any(), any(), integer()) -> any().
+xae_t18b_dyn_trait_in(RawTy, Smap, Tpset, Depth) ->
+    case ((RawTy =:= nil orelse RawTy =:= []) orelse (Depth > 32)) of
+        true -> nil;
+        false ->
+            Ty = xae_expand_type(RawTy, Smap, Tpset, #{}, #{}),
+            case al_truthy(xae_t18b_dyn_form_p(Ty)) of
+                true -> Sp = case al_pairp(al_cdr(Ty)) of
+                    true -> xae_t18b_try_parse_dyn_spec(al_car(al_cdr(Ty)));
+                    false -> nil
+                end,
+                case (Sp =:= nil orelse Sp =:= []) of
+                    true -> nil;
+                    false -> al_at(Sp, 0)
+                end;
+                false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty)) andalso (not al_null(al_car(Ty)))) of
+                    true -> Hs = string:lowercase(al_str(al_car(Ty))),
+                    case ((Hs =:= "?") andalso al_pairp(al_cdr(Ty))) of
+                        true -> xae_t18b_dyn_trait_in(al_car(al_cdr(Ty)), Smap, Tpset, al_wrap((Depth + 1)));
+                        false -> case ((Hs =:= "or") orelse (Hs =:= "u")) of
+                            true -> xae_t18b_dyn_trait_in_list(al_cdr(Ty), Smap, Tpset, al_wrap((Depth + 1)));
+                            false -> nil
+                        end
+                    end;
+                    false -> nil
+                end
+            end
+    end.
+
+%% Scans union member types for the first dyn trait name.
+% local
+% -spec xae_t18b_dyn_trait_in_list(any(), any(), any(), integer()) -> any().
+xae_t18b_dyn_trait_in_list(Ts, Smap, Tpset, Depth) ->
+    case (not (is_list(Ts) andalso Ts =/= [])) of
+        true -> nil;
+        false ->
+            Hit = xae_t18b_dyn_trait_in(al_car(Ts), Smap, Tpset, Depth),
+            case (not (Hit =:= nil orelse Hit =:= [])) of
+                true -> Hit;
+                false -> xae_t18b_dyn_trait_in_list(al_cdr(Ts), Smap, Tpset, Depth)
+            end
+    end.
+
+%% Returns the trait name when `raw-ty` is purely `(dyn T)` (or nullable `(? (dyn T))`), never a multi-member union.
+% local
+% -spec xae_t18b_pure_dyn_trait(any(), any(), any(), integer()) -> any().
+xae_t18b_pure_dyn_trait(RawTy, Smap, Tpset, Depth) ->
+    case ((RawTy =:= nil orelse RawTy =:= []) orelse (Depth > 32)) of
+        true -> nil;
+        false ->
+            Ty = xae_expand_type(RawTy, Smap, Tpset, #{}, #{}),
+            case al_truthy(xae_t18b_dyn_form_p(Ty)) of
+                true -> Sp = case al_pairp(al_cdr(Ty)) of
+                    true -> xae_t18b_try_parse_dyn_spec(al_car(al_cdr(Ty)));
+                    false -> nil
+                end,
+                case (Sp =:= nil orelse Sp =:= []) of
+                    true -> nil;
+                    false -> al_at(Sp, 0)
+                end;
+                false -> case ((is_list(Ty) andalso Ty =/= []) andalso
+                    is_atom(al_car(Ty)) andalso
+                    (not al_null(al_car(Ty))) andalso
+                    (string:lowercase(al_str(al_car(Ty))) =:= "?") andalso
+                    al_pairp(al_cdr(Ty))) of
+                    true -> xae_t18b_pure_dyn_trait(al_car(al_cdr(Ty)), Smap, Tpset, al_wrap((Depth + 1)));
+                    false -> nil
+                end
+            end
+    end.
+
+%% Raises the compiler-parity static opacity diagnostic naming the current function (when inside one) and trait `tn`.
+% local
+% -spec xae_t18b_opaque_err(string(), any()) -> any().
+xae_t18b_opaque_err(Tn, Ctx) ->
+    Fnm = al_vec_get_or(Ctx, 4, nil),
+    xae_raise(
+        ("Type error" ++ case (Fnm =:= nil orelse Fnm =:= []) of
+            true -> "";
+            false -> (" in " ++ Fnm)
+        end ++ ": dyn values are opaque; call a trait method of " ++ Tn)
+    ).
+
+%% Checks that no argument at index `i < lim` has a statically dyn type.
+% local
+% -spec xae_t18b_chk_opaque_args(any(), integer(), integer(), any(), any(), any()) -> boolean().
+xae_t18b_chk_opaque_args(Args, I, Lim, Env, Tpset, Ctx) ->
+    case ((not (is_list(Args) andalso Args =/= [])) orelse (I >= Lim)) of
+        true -> true;
+        false ->
+            Ty = xae_t18b_infer_ty(al_car(Args), Env, Tpset, Ctx),
+            Tn = xae_t18b_dyn_trait_in(Ty, al_at(Ctx, 0), Tpset, 0),
+            case (not (Tn =:= nil orelse Tn =:= [])) of
+                true -> xae_t18b_opaque_err(Tn, Ctx);
+                false -> xae_t18b_chk_opaque_args(al_cdr(Args), al_wrap((I + 1)), Lim, Env, Tpset, Ctx)
+            end
+    end.
+
+%% Checks that no key argument (even positions) of a `(map k v ...)` literal has a statically dyn type.
+% local
+% -spec xae_t18b_chk_opaque_keys(any(), any(), any(), any()) -> boolean().
+xae_t18b_chk_opaque_keys(Args, Env, Tpset, Ctx) ->
+    case (not (is_list(Args) andalso Args =/= [])) of
+        true -> true;
+        false ->
+            Ty = xae_t18b_infer_ty(al_car(Args), Env, Tpset, Ctx),
+            Tn = xae_t18b_dyn_trait_in(Ty, al_at(Ctx, 0), Tpset, 0),
+            case (not (Tn =:= nil orelse Tn =:= [])) of
+                true -> xae_t18b_opaque_err(Tn, Ctx);
+                false ->
+                    xae_t18b_chk_opaque_keys(
+                        case al_pairp(al_cdr(Args)) of
+                            true -> al_cdr(al_cdr(Args));
+                            false -> nil
+                        end,
+                        Env,
+                        Tpset,
+                        Ctx
+                    )
+            end
+    end.
+
+%% Enforces `(dyn Trait)` opacity on builtin calls, mirroring the compiler's `xa-trdyn-bi-opaque`.
+% -spec xae_t18b_chk_bi_opaque(string(), any(), any(), any(), any()) -> boolean().
+xae_t18b_chk_bi_opaque(H, Args, Env, Tpset, Ctx) ->
+    case (maps:is_key(H, Env) orelse
+        maps:is_key(H, al_at(Ctx, 1)) orelse
+        maps:is_key(H, al_at(Ctx, 2)) orelse
+        maps:is_key(H, al_at(Ctx, 3)) orelse
+        (not al_null(xae_trait_of_method(H, al_at(Ctx, 0))))) of
+        true -> true;
+        false -> case ((H =:= "funcall") andalso
+            (is_list(Args) andalso Args =/= []) andalso
+            is_atom(al_car(Args)) andalso
+            (not al_null(al_car(Args)))) of
+            true -> xae_t18b_chk_bi_opaque(string:lowercase(al_str(al_car(Args))), al_cdr(Args), Env, Tpset, Ctx);
+            false -> case ((H =:= "at") orelse
+                (H =:= "vec-ref") orelse
+                (H =:= "elt") orelse
+                (H =:= "nth") orelse
+                (H =:= "len") orelse
+                (H =:= "vec-len") orelse
+                (H =:= "length") orelse
+                (H =:= "equal") orelse
+                (H =:= "eq") orelse
+                (H =:= "=") orelse
+                (H =:= "hash") orelse
+                (H =:= "vec->list") orelse
+                (H =:= "vec-slice") orelse
+                (H =:= "slice") orelse
+                (H =:= "sub") orelse
+                (H =:= "car") orelse
+                (H =:= "cdr") orelse
+                (H =:= "first") orelse
+                (H =:= "rest") orelse
+                (H =:= "reverse") orelse
+                (H =:= "string-length") orelse
+                (H =:= "aref")) of
+                true -> xae_t18b_chk_opaque_args(Args, 0, 1000, Env, Tpset, Ctx);
+                false -> case ((H =:= "put") orelse
+                    (H =:= "get") orelse
+                    (H =:= "get-or") orelse
+                    (H =:= "map-get") orelse
+                    (H =:= "map-get-or") orelse
+                    (H =:= "map-put") orelse
+                    (H =:= "has") orelse
+                    (H =:= "map-has") orelse
+                    (H =:= "del") orelse
+                    (H =:= "map-del") orelse
+                    (H =:= "vec-set") orelse
+                    (H =:= "vec-get-or")) of
+                    true -> xae_t18b_chk_opaque_args(Args, 0, 2, Env, Tpset, Ctx);
+                    false -> case (H =:= "map") of
+                        true -> xae_t18b_chk_opaque_keys(Args, Env, Tpset, Ctx);
+                        false -> true
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when `raw-ty` (expanded, peeling `?` and `or`) contains a `vec`, `vector`, or `tuple` type pattern member.
+% local
+% -spec xae_t18b_ty_vec_like_p(any(), any(), any(), integer()) -> boolean().
+xae_t18b_ty_vec_like_p(RawTy, Smap, Tpset, Depth) ->
+    case ((RawTy =:= nil orelse RawTy =:= []) orelse (Depth > 32)) of
+        true -> nil;
+        false ->
+            Ty = xae_expand_type(RawTy, Smap, Tpset, #{}, #{}),
+            case (is_atom(Ty) andalso (not (Ty =:= nil orelse Ty =:= []))) of
+                true -> S = string:lowercase(al_str(Ty)),
+                ((S =:= "vec") orelse (S =:= "vector") orelse (S =:= "tuple"));
+                false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty)) andalso (not al_null(al_car(Ty)))) of
+                    true -> Hs = string:lowercase(al_str(al_car(Ty))),
+                    case ((Hs =:= "vec") orelse (Hs =:= "vector") orelse (Hs =:= "tuple")) of
+                        true -> true;
+                        false -> case ((Hs =:= "?") andalso al_pairp(al_cdr(Ty))) of
+                            true -> xae_t18b_ty_vec_like_p(al_car(al_cdr(Ty)), Smap, Tpset, al_wrap((Depth + 1)));
+                            false -> case (Hs =:= "or") of
+                                true -> xae_t18b_ty_vec_like_list_p(al_cdr(Ty), Smap, Tpset, al_wrap((Depth + 1)));
+                                false -> nil
+                            end
+                        end
+                    end;
+                    false -> nil
+                end
+            end
+    end.
+
+%% Scans a union member list for any vec/vector/tuple member.
+% local
+% -spec xae_t18b_ty_vec_like_list_p(any(), any(), any(), integer()) -> boolean().
+xae_t18b_ty_vec_like_list_p(Ts, Smap, Tpset, Depth) ->
+    case (not (is_list(Ts) andalso Ts =/= [])) of
+        true -> nil;
+        false -> case al_truthy(xae_t18b_ty_vec_like_p(al_car(Ts), Smap, Tpset, Depth)) of
+            true -> true;
+            false -> xae_t18b_ty_vec_like_list_p(al_cdr(Ts), Smap, Tpset, Depth)
+        end
+    end.
+
+%% True when `raw-ty` expands to a structural `(record ...)` or `map` type that can never match a pure `(dyn T)`.
+% local
+% -spec xae_t18b_ty_rec_or_map_p(any(), any(), any()) -> boolean().
+xae_t18b_ty_rec_or_map_p(RawTy, Smap, Tpset) ->
+    Ty = xae_expand_type(RawTy, Smap, Tpset, #{}, #{}),
+    case (is_atom(Ty) andalso (not (Ty =:= nil orelse Ty =:= []))) of
+        true -> (string:lowercase(al_str(Ty)) =:= "map");
+        false -> case ((is_list(Ty) andalso Ty =/= []) andalso is_atom(al_car(Ty)) andalso (not al_null(al_car(Ty)))) of
+            true -> Hs = string:lowercase(al_str(al_car(Ty))),
+            case xae_t15_record_head_p(Hs) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    (Hs =:= "map")
+            end;
+            false -> nil
+        end
+    end.
+
+%% Recursively checks `pat` against scrutinee type `sty` for forged dyn tags, opaque vector/literal patterns,
+%% impossible record patterns, and nested sub-pattern opacity (`cons`, `list`, `vec`, `record`, struct/ADT, `:`, `or`).
+% -spec xae_t18b_chk_pat_opaque(any(), any(), integer(), any(), any(), any()) -> boolean().
+xae_t18b_chk_pat_opaque(Pat, Sty, ArmIdx, Smap, Tpset, Ctx) ->
+    DynTn = xae_t18b_dyn_trait_in(Sty, Smap, Tpset, 0),
+    PureTn = xae_t18b_pure_dyn_trait(Sty, Smap, Tpset, 0),
+    case (is_tuple(Pat) andalso element(1, Pat) =:= al_vec) of
+        true -> case al_truthy(xae_t18b_has_forged_dyn_p(Pat)) of
+            true -> xae_raise("Type error: dyn values are built only by pack-dyn");
+            false -> case (not (DynTn =:= nil orelse DynTn =:= [])) of
+                true -> xae_t18b_opaque_err(DynTn, Ctx);
+                false -> true
+            end
+        end;
+        false -> case (not ((is_list(Pat) andalso Pat =/= []) andalso
+            is_atom(al_car(Pat)) andalso
+            (not al_null(al_car(Pat))))) of
+            true -> true;
+            false -> Hn = string:lowercase(al_str(al_car(Pat))),
+            Fnm = al_vec_get_or(Ctx, 4, nil),
+            case (Hn =:= "quote") of
+                true -> case al_truthy(xae_t18b_has_forged_dyn_p(al_cdr(Pat))) of
+                    true -> xae_raise("Type error: dyn values are built only by pack-dyn");
+                    false -> true
+                end;
+                false -> case (Hn =:= "__xa_vec_lit") of
+                    true -> case al_truthy(xae_t18b_has_forged_dyn_p(al_cdr(Pat))) of
+                        true -> xae_raise("Type error: dyn values are built only by pack-dyn");
+                        false -> case (not (DynTn =:= nil orelse DynTn =:= [])) of
+                            true -> xae_t18b_opaque_err(DynTn, Ctx);
+                            false -> true
+                        end
+                    end;
+                    false -> case (Hn =:= "or") of
+                        true -> xae_t18b_chk_pats_opaque(al_cdr(Pat), Sty, ArmIdx, Smap, Tpset, Ctx);
+                        false -> case (Hn =:= "vec") of
+                            true -> case (not (DynTn =:= nil orelse DynTn =:= [])) of
+                                true -> xae_t18b_opaque_err(DynTn, Ctx);
+                                false -> xae_t18b_chk_vec_subpats(al_cdr(Pat), Sty, ArmIdx, Smap, Tpset, Ctx)
+                            end;
+                            false -> case ((Hn =:= ":") andalso al_pairp(al_cdr(Pat)) andalso al_pairp(al_cdr(al_cdr(Pat)))) of
+                                true -> Sub = al_car(al_cdr(Pat)),
+                                Rty = al_nth(2, Pat),
+                                case ((not (DynTn =:= nil orelse DynTn =:= [])) andalso
+                                    al_truthy(xae_t18b_ty_vec_like_p(Rty, Smap, Tpset, 0))) of
+                                    true -> xae_t18b_opaque_err(DynTn, Ctx);
+                                    false -> case ((not (PureTn =:= nil orelse PureTn =:= [])) andalso
+                                        al_truthy(xae_t18b_ty_rec_or_map_p(Rty, Smap, Tpset))) of
+                                        true -> xae_raise(
+                                            ("Type error" ++ case (Fnm =:= nil orelse Fnm =:= []) of
+                                                true -> "";
+                                                false -> (" in " ++ Fnm)
+                                            end ++ ": match arm " ++ al_str(ArmIdx) ++ " (" ++ xae_format_sexp(Pat) ++ ") can never match struct: dyn:" ++ PureTn)
+                                        );
+                                        false -> xae_t18b_chk_pat_opaque(Sub, Sty, ArmIdx, Smap, Tpset, Ctx)
+                                    end
+                                end;
+                                false -> case (Hn =:= "record") of
+                                    true -> case (not (PureTn =:= nil orelse PureTn =:= [])) of
+                                        true ->
+                                            xae_raise(
+                                                ("Type error" ++ case (Fnm =:= nil orelse Fnm =:= []) of
+                                                    true -> "";
+                                                    false -> (" in " ++ Fnm)
+                                                end ++ ": match arm " ++ al_str(ArmIdx) ++ " (" ++ xae_format_sexp(Pat) ++ ") can never match struct: dyn:" ++ PureTn)
+                                            );
+                                        false -> xae_t18b_chk_rec_subpats(al_cdr(Pat), Sty, ArmIdx, Smap, Tpset, Ctx)
+                                    end;
+                                    false -> xae_t18b_chk_nested_pat(Hn, al_cdr(Pat), Sty, ArmIdx, Smap, Tpset, Ctx)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Applies `xae-t18b-chk-pat-opaque` across every alternative of an `or` pattern.
+% local
+% -spec xae_t18b_chk_pats_opaque(any(), any(), integer(), any(), any(), any()) -> boolean().
+xae_t18b_chk_pats_opaque(Ps, Sty, ArmIdx, Smap, Tpset, Ctx) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> true;
+        false ->
+            xae_t18b_chk_pat_opaque(al_car(Ps), Sty, ArmIdx, Smap, Tpset, Ctx),
+            xae_t18b_chk_pats_opaque(al_cdr(Ps), Sty, ArmIdx, Smap, Tpset, Ctx)
+    end.
+
+%% Checks paired sub-patterns against corresponding element types (or nil when the type list ends).
+% local
+% -spec xae_t18b_chk_zip_pats(any(), any(), integer(), any(), any(), any()) -> boolean().
+xae_t18b_chk_zip_pats(Ps, Ts, ArmIdx, Smap, Tpset, Ctx) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> true;
+        false ->
+            xae_t18b_chk_pat_opaque(
+                al_car(Ps),
+                case (is_list(Ts) andalso Ts =/= []) of
+                    true -> al_car(Ts);
+                    false -> nil
+                end,
+                ArmIdx,
+                Smap,
+                Tpset,
+                Ctx
+            ),
+            xae_t18b_chk_zip_pats(
+                al_cdr(Ps),
+                case (is_list(Ts) andalso Ts =/= []) of
+                    true -> al_cdr(Ts);
+                    false -> nil
+                end,
+                ArmIdx,
+                Smap,
+                Tpset,
+                Ctx
+            )
+    end.
+
+%% Checks every sub-pattern in `ps` against one uniform element type `ety`.
+% local
+% -spec xae_t18b_chk_all_pats(any(), any(), integer(), any(), any(), any()) -> boolean().
+xae_t18b_chk_all_pats(Ps, Ety, ArmIdx, Smap, Tpset, Ctx) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> true;
+        false ->
+            xae_t18b_chk_pat_opaque(al_car(Ps), Ety, ArmIdx, Smap, Tpset, Ctx),
+            xae_t18b_chk_all_pats(al_cdr(Ps), Ety, ArmIdx, Smap, Tpset, Ctx)
+    end.
+
+%% Descends into `(vec p ...)` sub-patterns using element/tuple types from expanded `sty`.
+% local
+% -spec xae_t18b_chk_vec_subpats(any(), any(), integer(), any(), any(), any()) -> boolean().
+xae_t18b_chk_vec_subpats(Ps, Sty, ArmIdx, Smap, Tpset, Ctx) ->
+    U = case (Sty =:= nil orelse Sty =:= []) of
+        true -> nil;
+        false -> xae_expand_type(xae_t12_unwrap_opt(Sty), Smap, Tpset, #{}, #{})
+    end,
+    Ch = case ((is_list(U) andalso U =/= []) andalso is_atom(al_car(U)) andalso (not al_null(al_car(U)))) of
+        true -> xae_unbang_type_str(al_car(U));
+        false -> ""
+    end,
+    case (((Ch =:= "vec") orelse (Ch =:= "vector")) andalso al_pairp(al_cdr(U))) of
+        true -> xae_t18b_chk_all_pats(Ps, al_car(al_cdr(U)), ArmIdx, Smap, Tpset, Ctx);
+        false -> case (Ch =:= "tuple") of
+            true -> xae_t18b_chk_zip_pats(Ps, al_cdr(U), ArmIdx, Smap, Tpset, Ctx);
+            false -> xae_t18b_chk_all_pats(Ps, nil, ArmIdx, Smap, Tpset, Ctx)
+        end
+    end.
+
+%% Descends into `(record f ...)` field sub-patterns using field types from an expanded record or map `sty`.
+% local
+% -spec xae_t18b_chk_rec_subpats(any(), any(), integer(), any(), any(), any()) -> boolean().
+xae_t18b_chk_rec_subpats(Fargs, Sty, ArmIdx, Smap, Tpset, Ctx) ->
+    case (not (is_list(Fargs) andalso Fargs =/= [])) of
+        true -> true;
+        false ->
+            U = case (Sty =:= nil orelse Sty =:= []) of
+                true -> nil;
+                false -> xae_expand_type(xae_t12_unwrap_opt(Sty), Smap, Tpset, #{}, #{})
+            end,
+            Ch = case ((is_list(U) andalso U =/= []) andalso is_atom(al_car(U)) andalso (not al_null(al_car(U)))) of
+                true -> xae_unbang_type_str(al_car(U));
+                false -> ""
+            end,
+            Rfs = case al_truthy(xae_t15_record_head_p(Ch)) of
+                true -> al_at(xae_t15_parse_record(U), 1);
+                false -> nil
+            end,
+            Mvt = case ((Ch =:= "map") andalso al_pairp(al_cdr(al_cdr(U)))) of
+                true -> ['?', al_nth(2, U)];
+                false -> nil
+            end,
+            xae_t18b_chk_rec_fargs(Fargs, Rfs, Mvt, ArmIdx, Smap, Tpset, Ctx)
+    end.
+
+%% Walks raw record pattern entries checking `(:k sub)` and `(:k :opt sub)` sub-patterns against their field types.
+% local
+% -spec xae_t18b_chk_rec_fargs(any(), any(), any(), integer(), any(), any(), any()) -> boolean().
+xae_t18b_chk_rec_fargs(Fargs, Rfs, Mvt, ArmIdx, Smap, Tpset, Ctx) ->
+    case (not (is_list(Fargs) andalso Fargs =/= [])) of
+        true -> true;
+        false ->
+            El = al_car(Fargs),
+            case ((is_list(El) andalso El =/= []) andalso
+                al_truthy(xae_proper_list_p(El)) andalso
+                is_atom(al_car(El)) andalso
+                (not al_null(al_car(El)))) of
+                true ->
+                    N = xae_proper_list_len_loop(El, 0),
+                    Kw = string:lowercase(al_str(al_car(El))),
+                    Ft0 = case (Rfs =:= nil orelse Rfs =:= []) of
+                        true -> Mvt;
+                        false -> xae_t18b_rec_fty(Rfs, Kw, nil)
+                    end,
+                    case ((N =:= 2) andalso (not al_truthy(xae_t18_opt_kw_p(al_car(al_cdr(El)))))) of
+                        true -> xae_t18b_chk_pat_opaque(al_car(al_cdr(El)), Ft0, ArmIdx, Smap, Tpset, Ctx);
+                        false -> case ((N =:= 3) andalso al_truthy(xae_t18_opt_kw_p(al_car(al_cdr(El))))) of
+                            true -> xae_t18b_chk_pat_opaque(
+                                al_nth(2, El),
+                                case (Ft0 =:= nil orelse Ft0 =:= []) of
+                                    true -> nil;
+                                    false -> ['?', Ft0]
+                                end,
+                                ArmIdx,
+                                Smap,
+                                Tpset,
+                                Ctx
+                            );
+                            false -> true
+                        end
+                    end;
+                false -> true
+            end,
+            xae_t18b_chk_rec_fargs(al_cdr(Fargs), Rfs, Mvt, ArmIdx, Smap, Tpset, Ctx)
+    end.
+
+%% Descends into `cons`, `list`, and struct/ADT constructor sub-patterns using component types from expanded `sty`.
+% local
+% -spec xae_t18b_chk_nested_pat(string(), any(), any(), integer(), any(), any(), any()) -> boolean().
+xae_t18b_chk_nested_pat(Hn, Args, Sty, ArmIdx, Smap, Tpset, Ctx) ->
+    U = case (Sty =:= nil orelse Sty =:= []) of
+        true -> nil;
+        false -> xae_expand_type(xae_t12_unwrap_opt(Sty), Smap, Tpset, #{}, #{})
+    end,
+    Ch = case ((is_list(U) andalso U =/= []) andalso is_atom(al_car(U)) andalso (not al_null(al_car(U)))) of
+        true -> xae_unbang_type_str(al_car(U));
+        false -> ""
+    end,
+    case ((Hn =:= "cons") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+        true -> case ((Ch =:= "list") andalso al_pairp(al_cdr(U))) of
+            true -> xae_t18b_chk_pat_opaque(al_car(Args), al_car(al_cdr(U)), ArmIdx, Smap, Tpset, Ctx),
+            xae_t18b_chk_pat_opaque(al_car(al_cdr(Args)), U, ArmIdx, Smap, Tpset, Ctx);
+            false -> case ((Ch =:= "pair") andalso al_pairp(al_cdr(al_cdr(U)))) of
+                true -> xae_t18b_chk_pat_opaque(al_car(Args), al_car(al_cdr(U)), ArmIdx, Smap, Tpset, Ctx),
+                xae_t18b_chk_pat_opaque(al_car(al_cdr(Args)), al_nth(2, U), ArmIdx, Smap, Tpset, Ctx);
+                false -> xae_t18b_chk_all_pats(Args, nil, ArmIdx, Smap, Tpset, Ctx)
+            end
+        end;
+        false -> case (Hn =:= "list") of
+            true -> xae_t18b_chk_all_pats(
+                Args,
+                case ((Ch =:= "list") andalso al_pairp(al_cdr(U))) of
+                    true -> al_car(al_cdr(U));
+                    false -> nil
+                end,
+                ArmIdx,
+                Smap,
+                Tpset,
+                Ctx
+            );
+            false -> Sctors = al_at(Ctx, 2),
+            Mp = xae_split_mod_prefix(Hn),
+            Crec = case maps:get((al_car(Mp) ++ "make-" ++ al_cdr(Mp)), Sctors, nil) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    maps:get(Hn, Sctors, nil)
+            end,
+            Ftys = case (Crec =:= nil orelse Crec =:= []) of
+                true -> nil;
+                false -> case (al_pairp(al_at(Crec, 1)) andalso
+                    (is_list(U) andalso U =/= []) andalso
+                    (Ch =:= al_at(Crec, 0)) andalso
+                    (xae_proper_list_len_loop(al_at(Crec, 1), 0) =:= xae_proper_list_len_loop(al_cdr(U), 0))) of
+                    true -> xae_t15_subst_many_list(al_at(Crec, 2), xae_t18b_zip_binds(al_at(Crec, 1), al_cdr(U), #{}), nil);
+                    false -> al_at(Crec, 2)
+                end
+            end,
+            xae_t18b_chk_zip_pats(Args, Ftys, ArmIdx, Smap, Tpset, Ctx)
+        end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -2146,6 +2676,15 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_vec_get_or({al_vec, L}, I, D) when is_integer(I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    case K >= 0 andalso K < Len of
+        true -> lists:nth(K + 1, L);
+        false -> D
+    end;
+al_vec_get_or(_, _, _) -> erlang:error(badarg).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

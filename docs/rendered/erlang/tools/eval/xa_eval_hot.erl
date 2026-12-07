@@ -807,21 +807,26 @@ xae_eval_lambda_form(Args, Lenv, Genv) ->
                 true -> xae_return_type_with_body(After, "lambda");
                 false -> nil
             end,
+            Rr = case al_truthy(HasRet) of
+                true -> xae_t12e_split_lam_ret(Rawret, Smap, Tpset);
+                false -> [nil]
+            end,
             _Rchk = case al_truthy(HasRet) of
-                true -> xae_validate_ret_type_nobang(Rawret, Smap, Tpset, Effset);
+                true -> xae_validate_ret_type_nobang(al_car(Rr), Smap, Tpset, Effset);
                 false -> true
             end,
             _Mvchk = case al_truthy(HasRet) of
-                true -> xae_check_ret_values_arity(Rawret, Smap, Tpset);
+                true -> xae_check_ret_values_arity(al_car(Rr), Smap, Tpset);
                 false -> true
             end,
-            Body = case al_truthy(HasRet) of
+            Body0 = case al_truthy(HasRet) of
                 true -> al_cdr(al_cdr(After));
                 false -> After
             end,
+            Body = xae_t12e_wrap_lam_body(al_car(Args), al_cdr(Rr), Body0, Smap, Tpset),
             Ptypes = xae_opt_pts(xae_params_ptypes(al_car(Args), Tpset, Smap)),
             Rt = case al_truthy(HasRet) of
-                true -> xae_lam_ret_marker(Rawret, Tpset, Smap);
+                true -> xae_lam_ret_marker(al_car(Rr), Tpset, Smap);
                 false -> nil
             end,
             {values, xae_make_lam_clo(Params, Body, Lenv, Genv, Ptypes, Rt, RestIdx), Genv}
@@ -1550,6 +1555,7 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
         AlCase_5 when AlCase_5 =:= defun; AlCase_5 =:= 'defun-local'; AlCase_5 =:= def; AlCase_5 =:= 'def-'; AlCase_5 =:= 'extern-c'; AlCase_5 =:= 'export-c'; AlCase_5 =:= defstruct; AlCase_5 =:= struct; AlCase_5 =:= data; AlCase_5 =:= trait; AlCase_5 =:= impl -> xae_eval_nontop_decl_d(Hd, Args, Lenv, Genv, D);
         'pack-dyn' -> xae_t18b_eval_pack_dyn_d(Args, Lenv, Genv, D);
         '__xae_b_tcon_chk' -> xae_eval_trait_check_form(Args, Lenv, Genv);
+        '__xae_b_ref_all' -> xae_t12e_eval_ref_all_d(Args, Lenv, Genv, D);
         match -> xae_eval_match_d(Args, Lenv, Genv, D);
         'recv-match' -> xae_eval_recv_match_d(Args, Lenv, Genv, D);
         AlCase_6 when AlCase_6 =:= 'if-some'; AlCase_6 =:= 'when-some' -> xae_t18_eval_some_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);

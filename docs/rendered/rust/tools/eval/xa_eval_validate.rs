@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 142 fns, 0 structs | 18 effectful]
+// [Alien pure view (rust) | 144 fns, 0 structs | 18 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -87,7 +87,7 @@ pub fn xae_pv_licm_pfx_p(s: Val) -> Val {
     )
 }
 
-/// Rejects forbidden internal names (__xa_*, __xam_*, quote, __xa_vec_lit) in binder positions.
+/// Rejects forbidden internal names (__xa_*, __xae_b_*, __xam_*, quote, __xa_vec_lit) in binder positions.
 pub fn xae_pv_bad_bind_p(s: Val, allow_licm: Val) -> Val {
     let low = string_downcase(s);
     if ((low == "quote") || (low == "__xa_vec_lit")) {
@@ -95,6 +95,9 @@ pub fn xae_pv_bad_bind_p(s: Val, allow_licm: Val) -> Val {
     } else if al_truthy(&(xae_pv_internal_op_p(low))) {
         true
     } else if al_truthy(&(xae_mac_xam_pfx_p(low))) {
+        true
+    } else if ((low.len() >= 8) &&
+        ((&low[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xae_b_")) {
         true
     } else if al_truthy(&(xae_pv_xa_pfx_p(low))) {
         if al_truthy(&(allow_licm)) {
@@ -117,7 +120,12 @@ pub fn xae_pv_bad_val_sym_p(s: Val) -> Val {
             xae_pv_internal_op_p(low),
             || al_or(
                 xae_mac_xam_pfx_p(low),
-                || (if al_truthy(&(xae_pv_xa_pfx_p(low))) { xae_pv_licm_pfx_p(low).is_none() } else { None })
+                || if ((low.len() >= 8) &&
+                        ((&low[0..8] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xae_b_")) {
+                    true
+                } else {
+                    (if al_truthy(&(xae_pv_xa_pfx_p(low))) { xae_pv_licm_pfx_p(low).is_none() } else { None })
+                }
             )
         )
     }
@@ -232,7 +240,38 @@ pub fn xae_pv_shape_params(ps: Val) -> Val {
     }
 }
 
-/// Validates lambda/bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types.
+/// Validates lambda binders (bare non-nil symbol, 2-elem (sym Type), or 3-elem (sym Type pred)) while rejecting top-level ! unique types.
+pub fn xae_pv_shape_lambda_params(ps: Val) -> Val {
+    if ps.is_none() {
+        true
+    } else if pairp(ps).is_none() {
+        xae_raise("Malformed argument list")
+    } else {
+        let p = head(ps);
+        if (symbolp(p) && (!p.is_none())) {
+            if (string_downcase(p.to_string()) == "&rest") {
+                xae_pv_shape_lambda_bind_params(tail(ps))
+            } else {
+                xae_pv_shape_lambda_params(tail(ps))
+            }
+        } else if (pairp(p) &&
+            symbolp(head(p)) &&
+            (!head(p).is_none()) &&
+            pairp(tail(p)) &&
+            (tail(tail(p)).is_none() ||
+                (pairp(tail(tail(p))) && tail(tail(tail(p))).is_none() && pairp(nth(2, p))))) {
+            if al_truthy(&(xae_type_has_top_bang_p(head(tail(p))))) {
+                xae_raise("Type error: uniqueness annotation ! is not supported in lambda/bind")
+            } else {
+                xae_pv_shape_lambda_params(tail(ps))
+            }
+        } else {
+            xae_raise("Malformed argument list")
+        }
+    }
+}
+
+/// Validates bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types.
 pub fn xae_pv_shape_lambda_bind_params(ps: Val) -> Val {
     if ps.is_none() {
         true
@@ -415,7 +454,7 @@ pub fn xae_pv_shape_form_a(hn: Val, args: Val, n: Val) -> Val {
         if (n < 2) {
             xae_raise("lambda requires params and body")
         } else {
-            let _p = xae_pv_shape_lambda_bind_params(head(args));
+            let _p = xae_pv_shape_lambda_params(head(args));
             let after = tail(args);
             let has_ret = (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")));
             if al_truthy(&(has_ret)) {
@@ -464,8 +503,8 @@ pub fn xae_pv_shape_form_c(hn: Val, args: Val) -> Val {
     }
 }
 
-/// declarations (type names, binder heads): every symbol is checked as a binder name, skipping quoted payloads
-/// (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol literal type such as `'ok`).
+/// declarations (type names, binder heads, and vector literals inside refinement predicates): every symbol is checked
+/// as a binder name, skipping quoted payloads (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol type).
 pub fn xae_pv_decl(d: Val) -> Val {
     if symbolp(d) {
         if al_truthy(&(xae_pv_bad_bind_p(d.to_string(), None))) {
@@ -473,12 +512,24 @@ pub fn xae_pv_decl(d: Val) -> Val {
         } else {
             true
         }
+    } else if vecp(d) {
+        xae_pv_decl_vec(d, 0, d.len())
     } else if (pairp(d) && al_eq(head(d), sym("quote")) && pairp(tail(d)) && tail(tail(d)).is_none()) {
         true
     } else if pairp(d) {
         xae_pv_decl_list(d)
     } else {
         true
+    }
+}
+
+/// Walks elements of a vector literal inside a declaration with xae-pv-decl.
+pub fn xae_pv_decl_vec(v: Val, i: i64, n: i64) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let _a = xae_pv_decl(al_at(v, i));
+        xae_pv_decl_vec(v, al_wrap((i + 1)), n)
     }
 }
 

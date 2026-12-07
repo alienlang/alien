@@ -359,7 +359,8 @@
       (if (null inner) nil (list (list 'if (list 'null to) t (xae-t12-conj inner)))))
     (let ((r (xae-t12-refine-of texpr smap tpset)))
       (if (null r)
-        (xae-t15-rec-refine-preds texpr smap tpset to)
+        (let ((rp (xae-t15-rec-refine-preds texpr smap tpset to)))
+          (if (null rp) (xae-t12e-ctr-preds-for texpr smap tpset to (map)) rp))
         (xae-t12-lvl-preds (cdr r) (car r) to nil)))))
 
 ;; Rewrites a refinement's predicates onto `to`: a chain level's from that level's own binder, the outermost ones
@@ -1778,8 +1779,21 @@
                 (t nil))))
        (cond
          ((not (null r)) (xae-t12-lvl-lets (cdr r) (car r) to nil nil))
+         ((not (equal (xae-t12-recal-name rawt smap tpset) ""))
+          (xae-t12-rec-alias-part rawt smap tpset to))
          ((and (symbolp rawt) (not (null rawt))) (xae-t12-ctr-alias-part rawt smap tpset to))
          (t nil))))))
+
+;; Every field predicate of the record a record alias names (`(type E (record (:port Pos)))` or
+;; `(type E (record (:port (i64 p (pos-p p)))))`, chained or generic), inline field specs included, plus any
+;; alias-contributed predicates of a generic record alias's type arguments. Mirrors `xae-t12-ctr-alias-part`.
+(def xae-t12-rec-alias-part (rawt smap tpset to)
+  (let* ((nm (xae-t12-recal-name rawt smap tpset))
+         (rhs (if (equal nm "") nil (xae-t12-recal-rhs nm smap 0)))
+         (arec (if (equal nm "") nil (xae-lookup-alias nm smap)))
+         (rtps (if (and (not (null arec)) (pairp (at arec 0))) (xae-tparam-set (at arec 0) tpset) tpset))
+         (own (if (null rhs) nil (xae-t12-ctr-full-parts (list rhs) smap rtps to nil (put (map) nm t) 0))))
+    (if (pairp rawt) (append own (xae-t12-alias-parts (cdr rawt) smap tpset to nil)) own)))
 
 ;; Every element and key predicate of the container a container alias name declares (`(type Evens (list Even))`,
 ;; chained or nullable), inline element specs included: the declaration is expanded at the use site. nil for a type
@@ -1791,16 +1805,18 @@
       (let ((rhs (xae-t12-ctr-alias-rhs nm smap 0)))
         (if (null rhs) nil (xae-t12-ctr-full-parts (list rhs) smap tpset to nil (put (map) nm t) 0))))))
 
-;; The target the non-generic alias `nm` declares, followed through plain alias chains (16 hops), when it is a container
-;; or a nullable container whose elements may be refined; nil otherwise.
+;; The target the non-generic alias `nm` declares, followed through plain and nullable alias chains (16 hops), when it
+;; is a container or a nullable container whose elements may be refined; nil otherwise.
 (def xae-t12-ctr-alias-rhs ((nm str) smap (n i64))
   (let ((arec (if (fx> n 16) nil (xae-lookup-alias nm smap))))
-    (cond
-      ((or (null arec) (not (null (at arec 0)))) nil)
-      ((pairp (xae-t12-ctr-ref-elems (xae-t12-unwrap-opt (at arec 1)) smap)) (at arec 1))
-      ((and (symbolp (at arec 1)) (not (null (at arec 1))))
-       (xae-t12-ctr-alias-rhs (string-downcase (str (at arec 1))) smap (fx+ n 1)))
-      (t nil))))
+    (if (or (null arec) (not (null (at arec 0))))
+      nil
+      (let ((u (xae-t12-unwrap-opt (at arec 1))))
+        (cond
+          ((pairp (xae-t12-ctr-ref-elems u smap)) (at arec 1))
+          ((and (symbolp u) (not (null u)))
+           (xae-t12-ctr-alias-rhs (string-downcase (str u)) smap (fx+ n 1)))
+          (t nil))))))
 
 ;; Worker of `xae-t12-ctr-alias-part` over a worklist of types as written: the predicate levels of every refined alias
 ;; and inline refinement spec found through `(? ...)` wrappers, container elements, record fields and container aliases
@@ -1814,13 +1830,32 @@
         ((and (symbolp u) (not (null u)))
          (let* ((nm (string-downcase (str u)))
                 (r (xae-t12-refine-of u smap tpset))
-                (crhs (if (or (has seen nm) (has tpset nm)) nil (xae-t12-ctr-alias-rhs nm smap 0))))
+                (rnm (if (or (not (null r)) (has seen nm)) "" (xae-t12-recal-name u smap tpset)))
+                (crhs (if (or (not (null r)) (not (equal rnm "")) (has seen nm) (has tpset nm))
+                        nil
+                        (xae-t12-ctr-alias-rhs nm smap 0))))
            (cond
              ((not (null r))
               (xae-t12-ctr-full-parts rest smap tpset to (append acc (xae-t12-lvl-lets (cdr r) (car r) to nil nil)) seen
                 (fx+ n 1)))
+             ((not (equal rnm ""))
+              (let* ((arec (xae-lookup-alias rnm smap))
+                     (rtps (if (and (not (null arec)) (pairp (at arec 0))) (xae-tparam-set (at arec 0) tpset) tpset))
+                     (acc1 (xae-t12-ctr-full-parts (list (xae-t12-recal-rhs rnm smap 0)) smap rtps to acc
+                             (put seen rnm t) (fx+ n 1))))
+                (xae-t12-ctr-full-parts rest smap tpset to acc1 (put seen rnm t) (fx+ n 1))))
              ((not (null crhs)) (xae-t12-ctr-full-parts (cons crhs rest) smap tpset to acc (put seen nm t) (fx+ n 1)))
              (t (xae-t12-ctr-full-parts rest smap tpset to acc seen (fx+ n 1))))))
+        ((not (equal (xae-t12-recal-name u smap tpset) ""))
+         (let* ((rnm (xae-t12-recal-name u smap tpset))
+                (acc1 (if (has seen rnm)
+                        acc
+                        (let* ((arec (xae-lookup-alias rnm smap))
+                               (rtps (if (and (not (null arec)) (pairp (at arec 0))) (xae-tparam-set (at arec 0) tpset) tpset)))
+                          (xae-t12-ctr-full-parts (list (xae-t12-recal-rhs rnm smap 0)) smap rtps to acc
+                            (put seen rnm t) (fx+ n 1)))))
+                (acc2 (if (pairp u) (append acc1 (xae-t12-alias-parts (cdr u) smap tpset to nil)) acc1)))
+           (xae-t12-ctr-full-parts rest smap tpset to acc2 (put seen rnm t) (fx+ n 1))))
         ((xae-t12-refine-p u smap tpset)
          (xae-t12-ctr-full-parts (cons (car u) rest) smap tpset to
            (append acc (xae-t12-lvl-lets (cddr u) (string-downcase (str (cadr u))) to nil nil)) seen (fx+ n 1)))
@@ -2470,7 +2505,16 @@
 (def xae-t12-sc-chk-node (x (hs str) env smap)
   (let ((tps (cdr env)))
     (cond
-      ((equal hs "lambda") (xae-t12-sc-chk-sig (xae-t12-nth-or 1 x) (xae-t12-tail 2 x) smap tps 3))
+      ((equal hs "lambda")
+       (let* ((ps (xae-t12-nth-or 1 x))
+              (rest (xae-t12-tail 2 x))
+              (locals (xae-t12-fv-add-names ps (car env))))
+         (progn
+           (xae-t12-sc-chk-sig ps rest smap tps 3)
+           (xae-t12-hy-chk-binders ps locals smap tps "lambda")
+           (if (xae-t12-arrow-p rest)
+             (xae-t12-hy-chk-ret (cadr rest) (put locals "__xa_lrr" t) smap tps "lambda")
+             t))))
       ((or (equal hs "let") (equal hs "par-let")) (xae-t12-sc-chk-let (xae-t12-nth-or 1 x) hs (car env) smap tps))
       ((equal hs "let*") (xae-t12-sc-chk-seq (xae-t12-nth-or 1 x) (car env) smap tps))
       ((or (equal hs "bind") (equal hs "mv-let"))
@@ -2642,15 +2686,19 @@
          (s (if (null h) "" (string-downcase (str h)))))
     (if (or (equal s "") (has tpset s) (null (xae-t12-recal-rhs s smap 0))) "" s)))
 
-;; The record form alias `nm` declares, followed through plain alias chains (16 hops) and as written, or nil.
+;; The record form alias `nm` declares, followed through plain and (for 0-arity aliases) nullable alias chains (16 hops)
+;; and as written, or nil.
 (def xae-t12-recal-rhs ((nm str) smap (n i64))
   (let ((arec (if (fx> n 16) nil (xae-lookup-alias nm smap))))
-    (cond
-      ((null arec) nil)
-      ((xae-t15-record-form-p (at arec 1)) (at arec 1))
-      ((and (symbolp (at arec 1)) (not (null (at arec 1))))
-       (xae-t12-recal-rhs (string-downcase (str (at arec 1))) smap (fx+ n 1)))
-      (t nil))))
+    (if (null arec)
+      nil
+      (let* ((rhs (at arec 1))
+             (u (if (null (at arec 0)) (xae-t12-unwrap-opt rhs) rhs)))
+        (cond
+          ((xae-t15-record-form-p u) u)
+          ((and (symbolp u) (not (null u)))
+           (xae-t12-recal-rhs (string-downcase (str u)) smap (fx+ n 1)))
+          (t nil))))))
 
 ;; Lowercase name of the container alias `u` names (`xae-t12-ctral-rhs`), or ""; a type parameter of `tpset` names no
 ;; alias. Mirrors the compiler's `xa-ref-ctral-name`.
@@ -2659,15 +2707,17 @@
     (if (or (equal s "") (has tpset s) (null (xae-t12-ctral-rhs s smap 0))) "" s)))
 
 ;; The container or nullable `(? T)` form the non-generic alias `nm` declares (`xae-t12-ctr-form-p`), followed through
-;; plain alias chains (16 hops) and as written, or nil: the targets of the compiler's container alias table.
+;; plain and nullable alias chains (16 hops) and as written, or nil: the targets of the compiler's container alias table.
 (def xae-t12-ctral-rhs ((nm str) smap (n i64))
   (let ((arec (if (fx> n 16) nil (xae-lookup-alias nm smap))))
-    (cond
-      ((or (null arec) (not (null (at arec 0)))) nil)
-      ((xae-t12-ctr-form-p (at arec 1) smap) (at arec 1))
-      ((and (symbolp (at arec 1)) (not (null (at arec 1))))
-       (xae-t12-ctral-rhs (string-downcase (str (at arec 1))) smap (fx+ n 1)))
-      (t nil))))
+    (if (or (null arec) (not (null (at arec 0))))
+      nil
+      (let ((u (xae-t12-unwrap-opt (at arec 1))))
+        (cond
+          ((xae-t12-ctr-form-p (at arec 1) smap) (at arec 1))
+          ((and (symbolp u) (not (null u)))
+           (xae-t12-ctral-rhs (string-downcase (str u)) smap (fx+ n 1)))
+          (t nil))))))
 
 ;;; ---- module rewriting of refinement specs (mirrors the compiler's `xa-mod-rw-rtype`) ----
 

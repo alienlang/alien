@@ -47,6 +47,49 @@
 (def xa-trxu-tdef-head-p (h)
   (xa-str-in h "__xa_tdef_meta" "__xa_tdef_none"))
 
+;; Records the variant field types of a sibling ADT from its `__xa_data_meta` (`vf:` entries, as a local `data`
+;; declaration does): slot 3 names each variant's fields, slot 6 keeps their raw types under the slot 5 type
+;; parameters. Pass B then types a sibling's variant arguments and wraps its nullary `(C)` at an expected instance
+;; (`xa-trdyn-null-wrap`); the checker still proves the callee a generated constructor. No `acc:` entry is added: a
+;; sibling accessor's result is instantiated from its interface stub (`xa-trxu-xf-ty`), never read as an open `a`.
+(def xa-trxu-seed-vfields (f tlow ctx)
+  (let ((vs (xa-nth-safe 3 f))
+        (raws (xa-nth-safe 6 f))
+        (tps (xa-nth-safe 5 f)))
+    (if (or (null (pairp vs)) (null (pairp raws)) (null (xa-proper-list-p tps)) (null (xa-trxu-strs-p tps)))
+      ctx
+      (xa-trxu-note-vfields tlow (xa-trxu-meta-vdecls vs raws nil) (xa-trxu-lows tps nil) ctx))))
+
+;; `vf:<variant>` field records of rebuilt sibling variant declarations `(C (field T) ...)`.
+(def xa-trxu-note-vfields (tlow vds tvs ctx)
+  (if (null vds)
+    ctx
+    (xa-trxu-note-vfields tlow (cdr vds) tvs
+      (xa-trmp-note-fields (cat "vf:" (string-downcase (str (car (car vds))))) tlow tvs (cdr (car vds)) ctx))))
+
+;; Lowercased copies of the strings `xs`.
+(def xa-trxu-lows (xs acc)
+  (if (null xs) (reverse acc) (xa-trxu-lows (cdr xs) (cons (string-downcase (car xs)) acc))))
+
+;; Variant declarations `(C (field T) ...)` rebuilt from a data meta's descriptors `("c" tag (field ...) ...)` and raw
+;; variants `("c" T ...)`, pairing them by name; a variant whose field names and types disagree in count is skipped.
+(def xa-trxu-meta-vdecls (vs raws acc)
+  (if (or (null (pairp vs)) (null (pairp raws)))
+    (reverse acc)
+    (let* ((v (car vs))
+           (r (car raws))
+           (ok (and (pairp v) (stringp (car v)) (pairp (cdr v)) (pairp r) (stringp (car r)) (equal (car v) (car r))
+                    (xa-proper-list-p (xa-nth-safe 2 v)) (xa-proper-list-p (cdr r))
+                    (equal (xa-list-len (xa-nth-safe 2 v)) (xa-list-len (cdr r))))))
+      (xa-trxu-meta-vdecls (cdr vs) (cdr raws)
+        (if ok (cons (cons (string-to-symbol (car v)) (xa-trxu-zip-fields (xa-nth-safe 2 v) (cdr r) nil)) acc) acc)))))
+
+;; `(name type)` field entries from parallel name and raw type lists.
+(def xa-trxu-zip-fields (ns ts acc)
+  (if (or (null ns) (null ts))
+    (reverse acc)
+    (xa-trxu-zip-fields (cdr ns) (cdr ts) (cons (list (car ns) (car ts)) acc))))
+
 ;; Tests whether a metadata form is any Wave-T18E transport record.
 (def xa-trxu-meta-p (m)
   (let ((h (xa-trxu-head m)))

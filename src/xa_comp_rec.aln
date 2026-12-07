@@ -893,11 +893,12 @@
        (let ((r (xa-ref-type-pred ftype to rtab tnames tpset ctx)))
          (if (null r) nil (cdr r)))))))
 
-;; Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined;
+;; Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined (or the
+;; name is a generic type parameter of `tpset`, which shadows a record alias of the same spelling);
 ;; the base type keeps its spelling with inline field refinements stripped (`xa-rec-strip-ref`), and alias
 ;; expansion reduces refined field aliases to their base later.
 (def xa-rec-refine-pred (rawt to rtab tnames tpset ctx ratab)
-  (let ((rt (xa-rec-refine-target rawt ratab)))
+  (let ((rt (xa-ref-recal-tgt rawt ratab tpset)))
     (if (null rt)
       nil
       (let ((p (xa-rec-refine-fields (xa-rec-p-fields (xa-rec-parse rt)) to rtab tnames tpset ctx ratab 1 nil)))

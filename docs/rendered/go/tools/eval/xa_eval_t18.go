@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 96 fns, 0 structs | 10 effectful]
+// [Alien pure view (go) | 114 fns, 0 structs | 10 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -12,6 +12,7 @@ type AlPair struct {
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
 func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
+func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -80,6 +81,28 @@ func alAt(v any, i int64) any {
 	default:
 		return nil
 	}
+}
+func alVecGetOr(v any, i any, d any) any {
+	xs, ok := v.([]any)
+	if !ok {
+		panic("vec-get-or: expected vec")
+	}
+	var idx int64
+	switch iv := i.(type) {
+	case int64:
+		idx = iv
+	case int:
+		idx = int64(iv)
+	default:
+		panic("vec-get-or: expected integer index")
+	}
+	if idx < 0 {
+		idx += int64(len(xs))
+	}
+	if idx < 0 || idx >= int64(len(xs)) {
+		return d
+	}
+	return xs[idx]
 }
 func alLen(v any) int64 {
 	switch x := v.(type) {
@@ -227,14 +250,9 @@ func xaeT18ChkDfltBinder(fp any, k any, x any, allowAdt any, dvarP any) bool {
 		return xaeRaise(alCat("Match error: record pattern default for ", xaeFormatSexp(k), " needs a binder or _ (a refutable pattern cannot follow a default)"))
 	} else if alTruthy(func() any {
 		low := stringDowncase(alStr(x))
-		return alAnd(
-			allowAdt,
-			func() any {
-				return alAnd((!(alEqual(low, "_"))), func() any { return dvarP(low) })
-			},
-		)
+		return alAnd((!(alEqual(low, "_"))), func() any { return dvarP(low) })
 	}()) {
-		return xaeRaise(alCat("Match error: record pattern default for ", xaeFormatSexp(k), " needs a binder or _ (a refutable pattern cannot follow a default)"))
+		return xaeRaise(alCat("Match error: record pattern default for ", stringDowncase(alStr(k)), " needs a binder or _ (a variant is not a binder)"))
 	} else {
 		return true
 	}
@@ -271,6 +289,8 @@ func xaeT18ParseFpat(fp any, seen any, inOr bool, allowAdt bool, dvarP any) any 
 			blow := stringDowncase(bstr)
 			if (alEqual(blow, "t") || alEqual(blow, "nil")) {
 				return xaeRaise(alCat("Match error: record pattern pun ", xaeFormatSexp(fp), " cannot bind ", blow, "; write (", xaeFormatSexp(k), " name)"))
+			} else if ((!(alEqual(blow, "_"))) && alTruthy(dvarP(blow))) {
+				return xaeRaise(alCat("Match error: record pattern pun (", klow, ") names a variant; write (", klow, " name)"))
 			} else {
 				return []any{klow, alSym(klow), alSym("pun"), alSym(bstr), nil, fp}
 			}
@@ -558,6 +578,9 @@ func xaeT18CompoundTypeTest(ty any, rawTy any, val any, smap any, tpset any) boo
 		return i32Vecp(val)
 	} else if (alEqual(hs, "u8-vec") && (n == 1)) {
 		return u8Vecp(val)
+	} else if (alEqual(hs, "dyn") && (n == 1)) {
+		sp := xaeT18bTryParseDynSpec(alHead(args))
+		return xaeRaise(alCat("Match error: type pattern cannot test (dyn ", func() any { if (sp == nil) { return xaeFormatSexp(alHead(args)) }; return alAt(sp, 0) }(), "); call a trait method instead"))
 	} else if alTruthy(xaeT12RefineP(ty, smap, tpset)) {
 		return xaeT18TypeTestP(alHead(ty), val, smap, tpset)
 	} else {
@@ -656,6 +679,9 @@ func xaeT18ChkCompoundTy(ty any, rawTy any, nomP any, refineP any, recChk any) b
 				alEqual(hs, "u8-vec")) &&
 			(n == 1))) {
 		return true
+	} else if (alEqual(hs, "dyn") && (n == 1)) {
+		sp := xaeT18bTryParseDynSpec(alHead(args))
+		return xaeRaise(alCat("Match error: type pattern cannot test (dyn ", func() any { if (sp == nil) { return xaeFormatSexp(alHead(args)) }; return alAt(sp, 0) }(), "); call a trait method instead"))
 	} else if alTruthy(refineP(ty)) {
 		return recChk(alHead(ty))
 	} else if alTruthy(nomP(hs)) {
@@ -2252,5 +2278,446 @@ func xaeT18SmvFindOrRecLoop(hd any, xs any, prevRev any, cur any, ctx any) any {
 // Entry point for `xae-smv-find-or` on `(record ...)` patterns.
 func xaeT18SmvFindOrRec(cur any, ctx any) any {
 	return xaeT18SmvFindOrRecLoop(alHead(cur), alTail(cur), nil, cur, ctx)
+}
+
+// Finds the first dyn trait name inside `raw-ty`, looking through type aliases, `?`, `or`, and `u` (never into containers).
+func xaeT18bDynTraitIn(rawTy any, smap any, tpset any, depth int64) any {
+	if ((rawTy == nil) || (depth > 32)) {
+		return nil
+	} else {
+		ty := xaeExpandType(rawTy, smap, tpset, map[any]any{}, map[any]any{})
+		if alTruthy(xaeT18bDynFormP(ty)) {
+			sp := func() any { if pairp(alTail(ty)) { return xaeT18bTryParseDynSpec(alHead(alTail(ty))) }; return nil }()
+			if (sp == nil) {
+				return nil
+			} else {
+				return alAt(sp, 0)
+			}
+		} else if (pairp(ty) && symbolp(alHead(ty)) && (!(alHead(ty) == nil))) {
+			hs := stringDowncase(alStr(alHead(ty)))
+			if (alEqual(hs, "?") && pairp(alTail(ty))) {
+				return xaeT18bDynTraitIn(alHead(alTail(ty)), smap, tpset, alWrap((depth + 1)))
+			} else if (alEqual(hs, "or") || alEqual(hs, "u")) {
+				return xaeT18bDynTraitInList(alTail(ty), smap, tpset, alWrap((depth + 1)))
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Scans union member types for the first dyn trait name.
+// local
+func xaeT18bDynTraitInList(ts any, smap any, tpset any, depth int64) any {
+	if (!pairp(ts)) {
+		return nil
+	} else {
+		hit := xaeT18bDynTraitIn(alHead(ts), smap, tpset, depth)
+		if (!(hit == nil)) {
+			return hit
+		} else {
+			return xaeT18bDynTraitInList(alTail(ts), smap, tpset, depth)
+		}
+	}
+}
+
+// Returns the trait name when `raw-ty` is purely `(dyn T)` (or nullable `(? (dyn T))`), never a multi-member union.
+// local
+func xaeT18bPureDynTrait(rawTy any, smap any, tpset any, depth int64) any {
+	if ((rawTy == nil) || (depth > 32)) {
+		return nil
+	} else {
+		ty := xaeExpandType(rawTy, smap, tpset, map[any]any{}, map[any]any{})
+		if alTruthy(xaeT18bDynFormP(ty)) {
+			sp := func() any { if pairp(alTail(ty)) { return xaeT18bTryParseDynSpec(alHead(alTail(ty))) }; return nil }()
+			if (sp == nil) {
+				return nil
+			} else {
+				return alAt(sp, 0)
+			}
+		} else if (pairp(ty) &&
+			symbolp(alHead(ty)) &&
+			(!(alHead(ty) == nil)) &&
+			alEqual(stringDowncase(alStr(alHead(ty))), "?") &&
+			pairp(alTail(ty))) {
+			return xaeT18bPureDynTrait(alHead(alTail(ty)), smap, tpset, alWrap((depth + 1)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// Raises the compiler-parity static opacity diagnostic naming the current function (when inside one) and trait `tn`.
+// local
+func xaeT18bOpaqueErr(tn string, ctx any) any {
+	fnm := alVecGetOr(ctx, 4, nil)
+	return xaeRaise(alCat("Type error", func() any { if (fnm == nil) { return "" }; return alCat(" in ", fnm) }(), ": dyn values are opaque; call a trait method of ", tn))
+}
+
+// Checks that no argument at index `i < lim` has a statically dyn type.
+// local
+func xaeT18bChkOpaqueArgs(args any, i int64, lim int64, env any, tpset any, ctx any) bool {
+	if ((!pairp(args)) || (i >= lim)) {
+		return true
+	} else {
+		ty := xaeT18bInferTy(alHead(args), env, tpset, ctx)
+		tn := xaeT18bDynTraitIn(ty, alAt(ctx, 0), tpset, 0)
+		if (!(tn == nil)) {
+			return xaeT18bOpaqueErr(tn, ctx)
+		} else {
+			return xaeT18bChkOpaqueArgs(alTail(args), alWrap((i + 1)), lim, env, tpset, ctx)
+		}
+	}
+}
+
+// Checks that no key argument (even positions) of a `(map k v ...)` literal has a statically dyn type.
+// local
+func xaeT18bChkOpaqueKeys(args any, env any, tpset any, ctx any) bool {
+	if (!pairp(args)) {
+		return true
+	} else {
+		ty := xaeT18bInferTy(alHead(args), env, tpset, ctx)
+		tn := xaeT18bDynTraitIn(ty, alAt(ctx, 0), tpset, 0)
+		if (!(tn == nil)) {
+			return xaeT18bOpaqueErr(tn, ctx)
+		} else {
+			return xaeT18bChkOpaqueKeys(
+				func() any { if pairp(alTail(args)) { return alTail(alTail(args)) }; return nil }(),
+				env,
+				tpset,
+				ctx,
+			)
+		}
+	}
+}
+
+// Enforces `(dyn Trait)` opacity on builtin calls, mirroring the compiler's `xa-trdyn-bi-opaque`.
+func xaeT18bChkBiOpaque(h string, args any, env any, tpset any, ctx any) bool {
+	if (alHas(env, h) ||
+		alHas(alAt(ctx, 1), h) ||
+		alHas(alAt(ctx, 2), h) ||
+		alHas(alAt(ctx, 3), h) ||
+		(!(xaeTraitOfMethod(h, alAt(ctx, 0)) == nil))) {
+		return true
+	} else if (alEqual(h, "funcall") && pairp(args) && symbolp(alHead(args)) && (!(alHead(args) == nil))) {
+		return xaeT18bChkBiOpaque(stringDowncase(alStr(alHead(args))), alTail(args), env, tpset, ctx)
+	} else if (alEqual(h, "at") ||
+		alEqual(h, "vec-ref") ||
+		alEqual(h, "elt") ||
+		alEqual(h, "nth") ||
+		alEqual(h, "len") ||
+		alEqual(h, "vec-len") ||
+		alEqual(h, "length") ||
+		alEqual(h, "equal") ||
+		alEqual(h, "eq") ||
+		alEqual(h, "=") ||
+		alEqual(h, "hash") ||
+		alEqual(h, "vec->list") ||
+		alEqual(h, "vec-slice") ||
+		alEqual(h, "slice") ||
+		alEqual(h, "sub") ||
+		alEqual(h, "car") ||
+		alEqual(h, "cdr") ||
+		alEqual(h, "first") ||
+		alEqual(h, "rest") ||
+		alEqual(h, "reverse") ||
+		alEqual(h, "string-length") ||
+		alEqual(h, "aref")) {
+		return xaeT18bChkOpaqueArgs(args, 0, 1000, env, tpset, ctx)
+	} else if (alEqual(h, "put") ||
+		alEqual(h, "get") ||
+		alEqual(h, "get-or") ||
+		alEqual(h, "map-get") ||
+		alEqual(h, "map-get-or") ||
+		alEqual(h, "map-put") ||
+		alEqual(h, "has") ||
+		alEqual(h, "map-has") ||
+		alEqual(h, "del") ||
+		alEqual(h, "map-del") ||
+		alEqual(h, "vec-set") ||
+		alEqual(h, "vec-get-or")) {
+		return xaeT18bChkOpaqueArgs(args, 0, 2, env, tpset, ctx)
+	} else if alEqual(h, "map") {
+		return xaeT18bChkOpaqueKeys(args, env, tpset, ctx)
+	} else {
+		return true
+	}
+}
+
+// True when `raw-ty` (expanded, peeling `?` and `or`) contains a `vec`, `vector`, or `tuple` type pattern member.
+// local
+func xaeT18bTyVecLikeP(rawTy any, smap any, tpset any, depth int64) bool {
+	if ((rawTy == nil) || (depth > 32)) {
+		return nil
+	} else {
+		ty := xaeExpandType(rawTy, smap, tpset, map[any]any{}, map[any]any{})
+		if (symbolp(ty) && (!(ty == nil))) {
+			s := stringDowncase(alStr(ty))
+			return (alEqual(s, "vec") || alEqual(s, "vector") || alEqual(s, "tuple"))
+		} else if (pairp(ty) && symbolp(alHead(ty)) && (!(alHead(ty) == nil))) {
+			hs := stringDowncase(alStr(alHead(ty)))
+			if (alEqual(hs, "vec") || alEqual(hs, "vector") || alEqual(hs, "tuple")) {
+				return true
+			} else if (alEqual(hs, "?") && pairp(alTail(ty))) {
+				return xaeT18bTyVecLikeP(alHead(alTail(ty)), smap, tpset, alWrap((depth + 1)))
+			} else if alEqual(hs, "or") {
+				return xaeT18bTyVecLikeListP(alTail(ty), smap, tpset, alWrap((depth + 1)))
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Scans a union member list for any vec/vector/tuple member.
+// local
+func xaeT18bTyVecLikeListP(ts any, smap any, tpset any, depth int64) bool {
+	if (!pairp(ts)) {
+		return nil
+	} else if alTruthy(xaeT18bTyVecLikeP(alHead(ts), smap, tpset, depth)) {
+		return true
+	} else {
+		return xaeT18bTyVecLikeListP(alTail(ts), smap, tpset, depth)
+	}
+}
+
+// True when `raw-ty` expands to a structural `(record ...)` or `map` type that can never match a pure `(dyn T)`.
+// local
+func xaeT18bTyRecOrMapP(rawTy any, smap any, tpset any) bool {
+	ty := xaeExpandType(rawTy, smap, tpset, map[any]any{}, map[any]any{})
+	if (symbolp(ty) && (!(ty == nil))) {
+		return alEqual(stringDowncase(alStr(ty)), "map")
+	} else if (pairp(ty) && symbolp(alHead(ty)) && (!(alHead(ty) == nil))) {
+		hs := stringDowncase(alStr(alHead(ty)))
+		return (alTruthy(xaeT15RecordHeadP(hs)) || alEqual(hs, "map"))
+	} else {
+		return nil
+	}
+}
+
+// Recursively checks `pat` against scrutinee type `sty` for forged dyn tags, opaque vector/literal patterns,
+// impossible record patterns, and nested sub-pattern opacity (`cons`, `list`, `vec`, `record`, struct/ADT, `:`, `or`).
+func xaeT18bChkPatOpaque(pat any, sty any, armIdx int64, smap any, tpset any, ctx any) bool {
+	dynTn := xaeT18bDynTraitIn(sty, smap, tpset, 0)
+	pureTn := xaeT18bPureDynTrait(sty, smap, tpset, 0)
+	if vecp(pat) {
+		if alTruthy(xaeT18bHasForgedDynP(pat)) {
+			return xaeRaise("Type error: dyn values are built only by pack-dyn")
+		} else if (!(dynTn == nil)) {
+			return xaeT18bOpaqueErr(dynTn, ctx)
+		} else {
+			return true
+		}
+	} else if (!(pairp(pat) && symbolp(alHead(pat)) && (!(alHead(pat) == nil)))) {
+		return true
+	} else {
+		hn := stringDowncase(alStr(alHead(pat)))
+		fnm := alVecGetOr(ctx, 4, nil)
+		if alEqual(hn, "quote") {
+			if alTruthy(xaeT18bHasForgedDynP(alTail(pat))) {
+				return xaeRaise("Type error: dyn values are built only by pack-dyn")
+			} else {
+				return true
+			}
+		} else if alEqual(hn, "__xa_vec_lit") {
+			if alTruthy(xaeT18bHasForgedDynP(alTail(pat))) {
+				return xaeRaise("Type error: dyn values are built only by pack-dyn")
+			} else if (!(dynTn == nil)) {
+				return xaeT18bOpaqueErr(dynTn, ctx)
+			} else {
+				return true
+			}
+		} else if alEqual(hn, "or") {
+			return xaeT18bChkPatsOpaque(alTail(pat), sty, armIdx, smap, tpset, ctx)
+		} else if alEqual(hn, "vec") {
+			if (!(dynTn == nil)) {
+				return xaeT18bOpaqueErr(dynTn, ctx)
+			} else {
+				return xaeT18bChkVecSubpats(alTail(pat), sty, armIdx, smap, tpset, ctx)
+			}
+		} else if (alEqual(hn, ":") && pairp(alTail(pat)) && pairp(alTail(alTail(pat)))) {
+			sub := alHead(alTail(pat))
+			rty := nth(2, pat)
+			if ((!(dynTn == nil)) && alTruthy(xaeT18bTyVecLikeP(rty, smap, tpset, 0))) {
+				return xaeT18bOpaqueErr(dynTn, ctx)
+			} else if ((!(pureTn == nil)) && alTruthy(xaeT18bTyRecOrMapP(rty, smap, tpset))) {
+				return xaeRaise(alCat("Type error", func() any { if (fnm == nil) { return "" }; return alCat(" in ", fnm) }(), ": match arm ", alStr(armIdx), " (", xaeFormatSexp(pat), ") can never match struct: dyn:", pureTn))
+			} else {
+				return xaeT18bChkPatOpaque(sub, sty, armIdx, smap, tpset, ctx)
+			}
+		} else if alEqual(hn, "record") {
+			if (!(pureTn == nil)) {
+				return xaeRaise(alCat("Type error", func() any { if (fnm == nil) { return "" }; return alCat(" in ", fnm) }(), ": match arm ", alStr(armIdx), " (", xaeFormatSexp(pat), ") can never match struct: dyn:", pureTn))
+			} else {
+				return xaeT18bChkRecSubpats(alTail(pat), sty, armIdx, smap, tpset, ctx)
+			}
+		} else {
+			return xaeT18bChkNestedPat(hn, alTail(pat), sty, armIdx, smap, tpset, ctx)
+		}
+	}
+}
+
+// Applies `xae-t18b-chk-pat-opaque` across every alternative of an `or` pattern.
+// local
+func xaeT18bChkPatsOpaque(ps any, sty any, armIdx int64, smap any, tpset any, ctx any) bool {
+	if (!pairp(ps)) {
+		return true
+	} else {
+		xaeT18bChkPatOpaque(alHead(ps), sty, armIdx, smap, tpset, ctx)
+		return xaeT18bChkPatsOpaque(alTail(ps), sty, armIdx, smap, tpset, ctx)
+	}
+}
+
+// Checks paired sub-patterns against corresponding element types (or nil when the type list ends).
+// local
+func xaeT18bChkZipPats(ps any, ts any, armIdx int64, smap any, tpset any, ctx any) bool {
+	if (!pairp(ps)) {
+		return true
+	} else {
+		xaeT18bChkPatOpaque(
+			alHead(ps),
+			func() any { if pairp(ts) { return alHead(ts) }; return nil }(),
+			armIdx,
+			smap,
+			tpset,
+			ctx,
+		)
+		return xaeT18bChkZipPats(
+			alTail(ps),
+			func() any { if pairp(ts) { return alTail(ts) }; return nil }(),
+			armIdx,
+			smap,
+			tpset,
+			ctx,
+		)
+	}
+}
+
+// Checks every sub-pattern in `ps` against one uniform element type `ety`.
+// local
+func xaeT18bChkAllPats(ps any, ety any, armIdx int64, smap any, tpset any, ctx any) bool {
+	if (!pairp(ps)) {
+		return true
+	} else {
+		xaeT18bChkPatOpaque(alHead(ps), ety, armIdx, smap, tpset, ctx)
+		return xaeT18bChkAllPats(alTail(ps), ety, armIdx, smap, tpset, ctx)
+	}
+}
+
+// Descends into `(vec p ...)` sub-patterns using element/tuple types from expanded `sty`.
+// local
+func xaeT18bChkVecSubpats(ps any, sty any, armIdx int64, smap any, tpset any, ctx any) bool {
+	u := func() any { if (sty == nil) { return nil }; return xaeExpandType(xaeT12UnwrapOpt(sty), smap, tpset, map[any]any{}, map[any]any{}) }()
+	ch := func() any { if (pairp(u) && symbolp(alHead(u)) && (!(alHead(u) == nil))) { return xaeUnbangTypeStr(alHead(u)) }; return "" }()
+	if ((alEqual(ch, "vec") || alEqual(ch, "vector")) && pairp(alTail(u))) {
+		return xaeT18bChkAllPats(ps, alHead(alTail(u)), armIdx, smap, tpset, ctx)
+	} else if alEqual(ch, "tuple") {
+		return xaeT18bChkZipPats(ps, alTail(u), armIdx, smap, tpset, ctx)
+	} else {
+		return xaeT18bChkAllPats(ps, nil, armIdx, smap, tpset, ctx)
+	}
+}
+
+// Descends into `(record f ...)` field sub-patterns using field types from an expanded record or map `sty`.
+// local
+func xaeT18bChkRecSubpats(fargs any, sty any, armIdx int64, smap any, tpset any, ctx any) bool {
+	if (!pairp(fargs)) {
+		return true
+	} else {
+		u := func() any { if (sty == nil) { return nil }; return xaeExpandType(xaeT12UnwrapOpt(sty), smap, tpset, map[any]any{}, map[any]any{}) }()
+		ch := func() any { if (pairp(u) && symbolp(alHead(u)) && (!(alHead(u) == nil))) { return xaeUnbangTypeStr(alHead(u)) }; return "" }()
+		rfs := func() any { if alTruthy(xaeT15RecordHeadP(ch)) { return alAt(xaeT15ParseRecord(u), 1) }; return nil }()
+		mvt := func() any { if (alEqual(ch, "map") && pairp(alTail(alTail(u)))) { return []any{alSym("?"), nth(2, u)} }; return nil }()
+		return xaeT18bChkRecFargs(fargs, rfs, mvt, armIdx, smap, tpset, ctx)
+	}
+}
+
+// Walks raw record pattern entries checking `(:k sub)` and `(:k :opt sub)` sub-patterns against their field types.
+// local
+func xaeT18bChkRecFargs(fargs any, rfs any, mvt any, armIdx int64, smap any, tpset any, ctx any) bool {
+	if (!pairp(fargs)) {
+		return true
+	} else {
+		el := alHead(fargs)
+		if (pairp(el) && alTruthy(xaeProperListP(el)) && symbolp(alHead(el)) && (!(alHead(el) == nil))) {
+			n := xaeProperListLenLoop(el, 0)
+			kw := stringDowncase(alStr(alHead(el)))
+			ft0 := func() any { if (rfs == nil) { return mvt }; return xaeT18bRecFty(rfs, kw, nil) }()
+			if ((n == 2) && (!alTruthy(xaeT18OptKwP(alHead(alTail(el)))))) {
+				xaeT18bChkPatOpaque(alHead(alTail(el)), ft0, armIdx, smap, tpset, ctx)
+			} else if ((n == 3) && alTruthy(xaeT18OptKwP(alHead(alTail(el))))) {
+				xaeT18bChkPatOpaque(
+					nth(2, el),
+					func() any { if (ft0 == nil) { return nil }; return []any{alSym("?"), ft0} }(),
+					armIdx,
+					smap,
+					tpset,
+					ctx,
+				)
+			} else {
+				_ = true
+			}
+		} else {
+			_ = true
+		}
+		return xaeT18bChkRecFargs(alTail(fargs), rfs, mvt, armIdx, smap, tpset, ctx)
+	}
+}
+
+// Descends into `cons`, `list`, and struct/ADT constructor sub-patterns using component types from expanded `sty`.
+// local
+func xaeT18bChkNestedPat(hn string, args any, sty any, armIdx int64, smap any, tpset any, ctx any) bool {
+	u := func() any { if (sty == nil) { return nil }; return xaeExpandType(xaeT12UnwrapOpt(sty), smap, tpset, map[any]any{}, map[any]any{}) }()
+	ch := func() any { if (pairp(u) && symbolp(alHead(u)) && (!(alHead(u) == nil))) { return xaeUnbangTypeStr(alHead(u)) }; return "" }()
+	if (alEqual(hn, "cons") && pairp(args) && pairp(alTail(args))) {
+		if (alEqual(ch, "list") && pairp(alTail(u))) {
+			xaeT18bChkPatOpaque(alHead(args), alHead(alTail(u)), armIdx, smap, tpset, ctx)
+			return xaeT18bChkPatOpaque(alHead(alTail(args)), u, armIdx, smap, tpset, ctx)
+		} else if (alEqual(ch, "pair") && pairp(alTail(alTail(u)))) {
+			xaeT18bChkPatOpaque(alHead(args), alHead(alTail(u)), armIdx, smap, tpset, ctx)
+			return xaeT18bChkPatOpaque(alHead(alTail(args)), nth(2, u), armIdx, smap, tpset, ctx)
+		} else {
+			return xaeT18bChkAllPats(args, nil, armIdx, smap, tpset, ctx)
+		}
+	} else if alEqual(hn, "list") {
+		return xaeT18bChkAllPats(
+			args,
+			func() any { if (alEqual(ch, "list") && pairp(alTail(u))) { return alHead(alTail(u)) }; return nil }(),
+			armIdx,
+			smap,
+			tpset,
+			ctx,
+		)
+	} else {
+		sctors := alAt(ctx, 2)
+		mp := xaeSplitModPrefix(hn)
+		crec := alOr(
+			alGet(sctors, alCat(alHead(mp), "make-", alTail(mp))),
+			func() any {
+				return alGet(sctors, hn)
+			},
+		)
+		ftys := func() any {
+			if (crec == nil) {
+				return nil
+			} else if (pairp(alAt(crec, 1)) &&
+				pairp(u) &&
+				alEqual(ch, alAt(crec, 0)) &&
+				(xaeProperListLenLoop(alAt(crec, 1), 0) == xaeProperListLenLoop(alTail(u), 0))) {
+				return xaeT15SubstManyList(
+					alAt(crec, 2),
+					xaeT18bZipBinds(alAt(crec, 1), alTail(u), map[any]any{}),
+					nil,
+				)
+			} else {
+				return alAt(crec, 2)
+			}
+		}()
+		return xaeT18bChkZipPats(args, ftys, armIdx, smap, tpset, ctx)
+	}
 }
 
