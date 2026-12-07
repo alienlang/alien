@@ -1,0 +1,133 @@
+;; regress: modes=o1,o2,gc64k,noa64
+;; Sol-4 R85 (R84 MED-1): the `S` stub an impl unit publishes for a default method it inherits from a sibling
+;; effect-polymorphic trait instantiated only the method's effect clause at the impl's effect arguments, so an effect
+;; parameter inside a parameter or return type (a callback `(fn () str !e)`, a `(dyn (Source !e))`) stayed raw and
+;; every unit calling the inherited method failed under `alien-link` with "undeclared effect variable !e", while the
+;; whole-program build accepts it. `xa-trxu-xinh-stub` now substitutes the parameter and return types too, as
+;; `xa-tref-sigma-recs` does for the helper itself. Checks the published stubs at an `!fs` and a pure impl (`fn` and
+;; `dyn` parameters and results), an x86-64 link run at the default and 64 KiB nurseries, an AArch64 link (run under
+;; qemu-aarch64 when it is installed) and the diagnostics, identical to the whole-program build's, of an `!fs`
+;; callback and an `!fs` pack handed to the pure instance.
+
+;; Trait unit: a callback trait, an object-safe trait and a trait over its `dyn`, with defaults over both.
+(def- r85h-src () -> str
+  (cat "(module s85ht (export Sink run-cb run2 keep Source src-get Runner run-src run3 pass)\n"
+    (cat "  (trait (Sink s !e) (run-cb ((x s) (f (fn () str !e))) -> str !e)\n"
+      (cat "    (def run2 ((x s) (f (fn () str !e))) -> str !e (run-cb x f))\n"
+        (cat "    (def keep ((x s) (f (fn () str !e))) -> (fn () str !e) (!e !dyn) f))\n"
+          (cat "  (trait (Source s !e) (src-get ((x s)) -> str !e))\n"
+            (cat "  (trait (Runner r !e) (run-src ((x r) (src (dyn (Source !e)))) -> str !e)\n"
+              (cat "    (def run3 ((x r) (src (dyn (Source !e)))) -> str !e (run-src x src))\n"
+                "    (def pass ((x r) (src (dyn (Source !e)))) -> (dyn (Source !e)) src)))\n"))))))))
+
+;; Impl unit: impls at !fs and at pure, each inheriting the defaults.
+(def- r85h-imp () -> str
+  (cat "(module s85hi (export Disk make-disk Mem make-mem Eng make-eng) (import s85ht :as t)\n"
+    (cat "  (struct Disk (dir str))\n  (struct Mem (m str))\n  (struct Eng (tag str))\n"
+      (cat "  (impl (t/Sink Disk !fs) (def run-cb ((x Disk) (f (fn () str !fs))) -> str !fs (cat \"d:\" (funcall f))))\n"
+        (cat "  (impl (t/Sink Mem) (def run-cb ((x Mem) (f (fn () str !pure))) -> str (cat (Mem-m x) (funcall f))))\n"
+          (cat "  (impl (t/Source Disk !fs) (def src-get ((x Disk)) -> str !fs (or (read-file (cat (Disk-dir x) \"/k\")) \"\")))\n"
+            (cat "  (impl (t/Source Mem) (def src-get ((x Mem)) -> str (Mem-m x)))\n"
+              (cat "  (impl (t/Runner Eng !fs) (def run-src ((x Eng) (src (dyn (t/Source !fs)))) -> str !fs (cat (Eng-tag x) (t/src-get src))))\n"
+                "  (impl (t/Runner Mem) (def run-src ((x Mem) (src (dyn (t/Source !pure)))) -> str (cat (Mem-m x) (t/src-get src)))))\n"))))))))
+
+;; Valid program: every inherited default at !fs, and from pure code at the pure impl.
+(def- r85h-ok ((dir str)) -> str
+  (cat "(import s85ht :as t)\n(import s85hi :as i)\n"
+    (cat "(def rd () -> str !fs (or (read-file \"" (cat dir (cat "/k\") \"\"))\n(def pm () -> str \"p\")\n"
+      (cat "(def pure-part ((m i/Mem)) -> str (let (((s (dyn (t/Source !pure))) (t/pass m (pack-dyn (t/Source !pure) m))))\n"
+        (cat "  (cat (t/run2 m pm) (t/run3 m (pack-dyn (t/Source !pure) m)) (t/src-get s))))\n"
+          (cat "(def main () -> str (!fs !dyn) (let ((d (i/make-disk \"" (cat dir (cat "\")) (m (i/make-mem \"m\")) (e (i/make-eng \"E\")))\n"
+            (cat "  (let (((s (dyn (t/Source !fs))) (t/pass e (pack-dyn (t/Source !fs) d))))\n"
+              (cat "    (cat (t/run2 d rd) \"|\" (funcall (t/keep d rd)) \"|\" (t/run3 e (pack-dyn (t/Source !fs) d)) \"|\" (t/src-get s) \"|\"\n"
+                "      (t/run3 e (t/pass e (pack-dyn (t/Source !fs) d))) \"|\" (pure-part m) \"|\" (funcall (t/keep m pm))))))\n"))))))))))))
+
+;; Invalid program: an !fs callback for the pure instance's `(fn () str !pure)` parameter.
+(def- r85h-bad-cb () -> str
+  (cat "(import s85ht :as t)\n(import s85hi :as i)\n(def rd () -> str !fs (or (read-file \"/tmp/k\") \"\"))\n"
+    "(def main () -> str !fs (t/run2 (i/make-mem \"m\") rd))\n"))
+
+;; Invalid program: an !fs pack for the pure instance's `(dyn (Source !pure))` parameter.
+(def- r85h-bad-dyn () -> str
+  (cat "(import s85ht :as t)\n(import s85hi :as i)\n"
+    "(def main () -> str !fs (t/run3 (i/make-mem \"m\") (pack-dyn (t/Source !fs) (i/make-disk \"/tmp\"))))\n"))
+
+;; Runs a command, returning (status . stdout+stderr).
+(def- r85h-run ((cmd (list str))) -> (pair i64 str) !exec
+  (let ((r (sys-exec cmd ""))) (cons (car r) (cat (nth 1 r) (nth 2 r)))))
+
+;; True when `needle` occurs in `hay`.
+(def- r85h-has ((hay str) (needle str)) -> bool (fx>= (string-find hay needle 0) 0))
+
+;; Fails the case with a labelled message.
+(def- r85h-fail ((label str) (got str)) -> bool (error (cat "r85 sibling hof defaults: " (cat label (cat ": " got)))))
+
+;; Links one manifest for a target with a private cache, returning (status . output).
+(def- r85h-link ((dir str) (mf str) (out str) (target str) (cache str)) -> (pair i64 str) !exec
+  (r85h-run (list "/usr/bin/timeout" "300" "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" (cat dir "/key"))
+              "./build/alien-link" "--target" target "--compiler" "./build/alien-compiler" "--manifest" mf
+              "--out-elf" out "--cache-dir" (cat dir (cat "/" cache)) "--workers" "1")))
+
+;; Requires a successful run printing exactly `want`.
+(def- r85h-expect-run ((label str) (cmd (list str)) (want str)) -> bool !exec
+  (let ((r (r85h-run cmd)))
+    (if (and (fx= (car r) 0) (equal (cdr r) want)) t (r85h-fail label (cdr r)))))
+
+;; Requires a failed link of `mf` whose output names `msg`.
+(def- r85h-expect-rej ((dir str) (label str) (mf str) (cache str) (msg str)) -> bool !exec
+  (let ((r (r85h-link dir mf (cat dir (cat "/" (cat cache ".out"))) "x86_64-linux" cache)))
+    (if (and (not (fx= (car r) 0)) (r85h-has (cdr r) msg)) t (r85h-fail label (cdr r)))))
+
+;; Writes the fixture and the manifests `ok`, `bcb` and `bdy`, each the trait unit, the impl unit and one program.
+(def- r85h-write ((dir str)) -> bool !fs
+  (let ((src (cat dir "/s85ht.aln")) (imp (cat dir "/s85hi.aln")))
+    (progn
+      (write-file src (r85h-src)) (write-file imp (r85h-imp)) (write-file (cat dir "/k") "v1")
+      (write-file (cat dir "/s85hm.aln") (r85h-ok dir)) (write-file (cat dir "/s85hb.aln") (r85h-bad-cb))
+      (write-file (cat dir "/s85hd.aln") (r85h-bad-dyn))
+      (write-file (cat dir "/ok.manifest") (cat src (cat "\n" (cat imp (cat "\n" (cat dir "/s85hm.aln\n"))))))
+      (write-file (cat dir "/bcb.manifest") (cat src (cat "\n" (cat imp (cat "\n" (cat dir "/s85hb.aln\n"))))))
+      (write-file (cat dir "/bdy.manifest") (cat src (cat "\n" (cat imp (cat "\n" (cat dir "/s85hd.aln\n"))))))
+      t)))
+
+;; The impl unit's published stubs (read from the private link cache), both targets of the valid program and the
+;; diagnostics of the two invalid ones.
+(def- r85h-check ((dir str)) -> bool (!io !fs !exec)
+  (let* ((_w (r85h-write dir))
+         (want "\"d:v1|v1|Ev1|v1|Ev1|mpmmm|p\"\n")
+         (x64 (cat dir "/ok_x64")) (a64 (cat dir "/ok_a64"))
+         (q (r85h-run (list "/bin/sh" "-c" "command -v qemu-aarch64 || command -v qemu-aarch64-static")))
+         (qemu (if (fx= (car q) 0) (sub (cdr q) 0 (fx- (len (cdr q)) 1)) ""))
+         (lx (r85h-link dir (cat dir "/ok.manifest") x64 "x86_64-linux" "cx"))
+         (xif (r85h-run (list "/bin/sh" "-c" (cat "cat -- " (cat dir "/cx/xif_*.xif"))))))
+    (and
+      (or (fx= (car lx) 0) (r85h-fail "x86-64 link" (cdr lx)))
+      (or (and (fx= (car xif) 0)
+               (r85h-has (cdr xif) "z2fdisk_run2 ((x s85hi/disk) (f (fn nil str !fs))) -> str !fs nil)")
+               (r85h-has (cdr xif) "z2fdisk_keep ((x s85hi/disk) (f (fn nil str !fs))) -> (fn nil str !fs) (!dyn !fs) nil)")
+               (r85h-has (cdr xif) "z2fmem_run2 ((x s85hi/mem) (f (fn nil str !pure))) -> str nil)")
+               (r85h-has (cdr xif) "z2feng_pass ((x s85hi/eng) (src (dyn (s85ht/source !fs)))) -> (dyn (s85ht/source !fs)) nil)")
+               (r85h-has (cdr xif) "z2fmem_run3 ((x s85hi/mem) (src (dyn (s85ht/source !pure)))) -> str nil)"))
+          (r85h-fail "published stubs of the inherited defaults" (cdr xif)))
+      (r85h-expect-run "x86-64 run" (list x64 "--call" "main") want)
+      (r85h-expect-run "x86-64 GC64K run" (list x64 "--gc-size" "65536" "--call" "main") want)
+      (let ((r (r85h-link dir (cat dir "/ok.manifest") a64 "aarch64-linux" "ca"))) (or (fx= (car r) 0) (r85h-fail "aarch64 link" (cdr r))))
+      (if (equal qemu "")
+        (progn (print-err "[SKIP] r85 sibling hof defaults AArch64 run: qemu-aarch64 not found") t)
+        (r85h-expect-run "aarch64 run" (list qemu a64 "--gc-size" "65536" "--call" "main") want))
+      (r85h-expect-rej dir "!fs callback for the pure instance" (cat dir "/bcb.manifest") "cb"
+        "Capability error in main: argument to __xat_impl_s85htz2fsink_s85hiz2fmem_run2 has effect !fs-ro exceeding expected ()")
+      (r85h-expect-rej dir "!fs pack for the pure instance" (cat dir "/bdy.manifest") "cd"
+        "Type error in main: argument to __xat_impl_s85htz2frunner_s85hiz2fmem_run3 expected ( dyn:s85ht/source ())"))))
+
+;; Builds the fixture in a private temporary directory and always removes it.
+(def main () -> str (!io !fs !exec !try)
+  (let* ((mk (sys-exec (list "/usr/bin/mktemp" "-d" "/tmp/s85_t18e_hof_XXXXXX") ""))
+         (line (nth 1 mk)))
+    (if (not (fx= (car mk) 0))
+      (error (nth 2 mk))
+      (let* ((dir (sub line 0 (fx- (len line) 1)))
+             (_c (sys-exec (list "/bin/chmod" "700" dir) ""))
+             (r (xa-try (lambda () (r85h-check dir)))))
+        (sys-exec (list "/bin/rm" "-rf" "--" dir) "")
+        (if (eq (at r 0) 'ok) "ok" (error (str (at r 1))))))))
