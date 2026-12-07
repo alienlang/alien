@@ -4028,7 +4028,7 @@ export function xaRefDesugarIf(forms: unknown, ifm: unknown): unknown {
   if (((head(ft) === null) && (tail(ft) === null) && (xaRefNeedsP(forms) === null))) {
     return forms;
   } else {
-    const bt = xaRefBuildTabs(forms, ft);
+    const bt = xaRefBuildTabs(forms, ft, xaRefForeignTnames(ifm, null));
     const top = xaRefRwTop(forms, nth(0n, bt), nth(1n, bt), null);
     return xaMpatRefMark(xaRefCtrAddHelpers(xaRefRwLams(top, nth(2n, bt), nth(3n, bt), null)), nth(0n, bt));
   }

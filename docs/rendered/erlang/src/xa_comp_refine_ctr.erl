@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 86 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 87 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_ref_len_idx_p/1, xa_ref_ctr_parts/2, xa_ref_talias_target_p/2, xa_ref_ctr_alias_entry/3, xa_ref_collect_ctr_aliases/3, xa_ref_ctr_acyclic_p/4, xa_ref_ctr_acyc_walk/6, xa_ref_ctr_acyc_type/7, xa_ref_ctr_acyc_push/2, xa_ref_ctr_prune/5, xa_ref_type_kids/2, xa_ref_spec_leaves/3, xa_ref_el_var/0, xa_ref_el_lam/5, xa_ref_ctr_uniq_chk/3, xa_ref_ctr_pred/6, xa_ref_ctr_type_pred/6, xa_ref_ctr_alias_pred/6, xa_ref_ctab_final/3, xa_ref_ctr_strip/3, xa_ref_ctr_strip_items/4, xa_ref_ctr_scan_p/1, xa_ref_ctr_scan_loop/2, xa_ref_ctr_scan_rec/2, xa_ref_ctr_used/2, xa_ref_ctr_helper/1, xa_ref_defines_p/2, xa_ref_ctr_add_helpers/1, xa_ref_ctr_helpers_for/4, xa_ref_wr_var/0, xa_ref_wr_parts/3, xa_ref_wr_bnd/2, xa_ref_wr_env_add/2, xa_ref_wr_recv/1, xa_ref_wr_let_bnd/2, xa_ref_wr_env_lets/3, xa_ref_wr_env_adds/3, xa_ref_wr_env_shadow/2, xa_ref_wr_items/3, xa_ref_wr_let_items/3, xa_ref_wr_letstar_items/3, xa_ref_wr_clause_items/4, xa_ref_wr_cond_items/3, xa_ref_wr_lam_items/2, xa_ref_wr_plan_bind/3, xa_ref_wr_plan/2, xa_ref_wr_wrap/5, xa_ref_wr_fix/3, xa_ref_wr_fix_direct/3, xa_ref_wr_wrap_all/5, xa_ref_wr_eval/4, xa_ref_wr_step/2, xa_ref_wr_cont/3, xa_ref_wr_any_ctr_p/3, xa_ref_wr_binders_p/2, xa_ref_wr_body/6, xa_ref_mark_lim/0, xa_ref_mark_clean_p/2, xa_ref_mark_err/1, xa_ref_chk_level/2, xa_ref_chk_levels/2, xa_ref_chk_mark/2, xa_ref_mark_top_type_p/1, xa_ref_chk_type_mark/3, xa_ref_mark_shape_p/1, xa_ref_foreign_raw/3, xa_ref_plain_ctr_target/1, xa_ref_foreign_resolve/4, xa_ref_foreign_levels/3, xa_ref_foreign_tabs/3, xa_ref_add_foreign/3, xa_ref_foreign_ctr_aliases/2, xa_ref_foreign_rec_aliases/2, xa_ref_foreign_split/5, xa_ref_build_tabs/2, xa_ref_lower_ctab/5, xa_ref_ctr_rec_set/5, xa_ref_ctr_reaches_p/6, xa_ref_chk_ctr_self/4, xa_ref_fv_chk_type_forms/2, xa_ref_fv_chk_type/4, xa_ref_own_mark/3, xa_ref_ctr_final_form/2, xa_ref_ctab_opt_p/3, xa_ref_export_marks/2, xa_ref_export_loop/4]).
+-export([xa_ref_len_idx_p/1, xa_ref_ctr_parts/2, xa_ref_talias_target_p/2, xa_ref_ctr_alias_entry/3, xa_ref_collect_ctr_aliases/3, xa_ref_ctr_acyclic_p/4, xa_ref_ctr_acyc_walk/6, xa_ref_ctr_acyc_type/7, xa_ref_ctr_acyc_push/2, xa_ref_ctr_prune/5, xa_ref_type_kids/2, xa_ref_spec_leaves/3, xa_ref_el_var/0, xa_ref_el_lam/5, xa_ref_ctr_uniq_chk/3, xa_ref_ctr_pred/6, xa_ref_ctr_type_pred/6, xa_ref_ctr_alias_pred/6, xa_ref_ctab_final/3, xa_ref_ctr_strip/3, xa_ref_ctr_strip_items/4, xa_ref_ctr_scan_p/1, xa_ref_ctr_scan_loop/2, xa_ref_ctr_scan_rec/2, xa_ref_ctr_used/2, xa_ref_ctr_helper/1, xa_ref_defines_p/2, xa_ref_ctr_add_helpers/1, xa_ref_ctr_helpers_for/4, xa_ref_wr_var/0, xa_ref_wr_parts/3, xa_ref_wr_bnd/2, xa_ref_wr_env_add/2, xa_ref_wr_recv/1, xa_ref_wr_let_bnd/2, xa_ref_wr_env_lets/3, xa_ref_wr_env_adds/3, xa_ref_wr_env_shadow/2, xa_ref_wr_items/3, xa_ref_wr_let_items/3, xa_ref_wr_letstar_items/3, xa_ref_wr_clause_items/4, xa_ref_wr_cond_items/3, xa_ref_wr_lam_items/2, xa_ref_wr_plan_bind/3, xa_ref_wr_plan/2, xa_ref_wr_wrap/5, xa_ref_wr_fix/3, xa_ref_wr_fix_direct/3, xa_ref_wr_wrap_all/5, xa_ref_wr_eval/4, xa_ref_wr_step/2, xa_ref_wr_cont/3, xa_ref_wr_any_ctr_p/3, xa_ref_wr_binders_p/2, xa_ref_wr_body/6, xa_ref_mark_lim/0, xa_ref_mark_clean_p/2, xa_ref_mark_err/1, xa_ref_chk_level/2, xa_ref_chk_levels/2, xa_ref_chk_mark/2, xa_ref_mark_top_type_p/1, xa_ref_chk_type_mark/3, xa_ref_mark_shape_p/1, xa_ref_foreign_raw/3, xa_ref_plain_ctr_target/1, xa_ref_foreign_resolve/4, xa_ref_foreign_levels/3, xa_ref_foreign_tabs/3, xa_ref_foreign_tnames/2, xa_ref_add_foreign/3, xa_ref_foreign_ctr_aliases/2, xa_ref_foreign_rec_aliases/2, xa_ref_foreign_split/5, xa_ref_build_tabs/3, xa_ref_lower_ctab/5, xa_ref_ctr_rec_set/5, xa_ref_ctr_reaches_p/6, xa_ref_chk_ctr_self/4, xa_ref_fv_chk_type_forms/2, xa_ref_fv_chk_type/4, xa_ref_own_mark/3, xa_ref_ctr_final_form/2, xa_ref_ctab_opt_p/3, xa_ref_export_marks/2, xa_ref_export_loop/4]).
 
 %% True for the length index of a length-indexed `(vec E N)`: an integer literal or a length variable symbol.
 xa_ref_len_idx_p(X) ->
@@ -1269,6 +1269,39 @@ xa_ref_foreign_tabs(Ifm, Lt, Ct) ->
     false -> xa_ref_foreign_levels(xa_avl_keys_stk([At], nil), At, Lt)
 end, al_cdr(Raw)).
 
+%% Type names (with arities) the sibling metas `ifm` declare, so the pass reads a foreign `Score` as a whole-program
+%% compile would: unseen, `(struct Wrap (x Score))` was spliced as two bare fields ("make-wrap expects 2 arguments").
+xa_ref_foreign_tnames(Ifm, Acc) ->
+    case al_null((is_list(Ifm) andalso Ifm =/= [])) of
+        true -> Acc;
+        false ->
+            M = al_car(Ifm),
+            Hd = case ((is_list(M) andalso M =/= []) andalso
+                is_atom(al_car(M)) andalso
+                al_pairp(al_cdr(M)) andalso
+                is_list(al_nth(1, M))) of
+                true -> xa_ref_low(al_car(M));
+                false -> ""
+            end,
+            Ar = case (Hd =:= "__xa_type_meta") of
+                true -> xa_nth_safe(2, M);
+                false -> case al_truthy(xa_str_in(Hd, "__xa_struct_meta", "__xa_data_meta")) of
+                    true -> case is_number(xa_nth_safe(4, M)) of
+                        true -> al_nth(4, M);
+                        false -> 0
+                    end;
+                    false -> nil
+                end
+            end,
+            xa_ref_foreign_tnames(
+                al_cdr(Ifm),
+                case is_number(Ar) of
+                    true -> xa_avl_put(string:lowercase(al_nth(1, M)), Ar, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
 %% Copies every foreign alias's levels into the resolved table unless the unit resolved that name itself.
 xa_ref_add_foreign(Names, Lt, Rtab) ->
     case (Names =:= nil orelse Names =:= []) of
@@ -1338,9 +1371,9 @@ xa_ref_foreign_split(Names, Ct, RecP, Tnames, Acc) ->
 %% every nested refined `let`, `bind` and `lambda` already lowered for the lambda pass, which never walks the checks it
 %% synthesizes. `tnr` is the type names carrying the raw record and container alias tables for the use-site hygiene walk
 %% (`xa-ref-hy-push-recal`), and `raw` the table with every predicate as written, which the unit's interface marks
-%% publish (`xa-ref-export-marks`).
-xa_ref_build_tabs(Forms, Ft) ->
-    Tnames = xa_ref_collect_vars(Forms, xa_ref_collect_tnames(Forms, nil)),
+%% publish (`xa-ref-export-marks`). `ftn` seeds the type names with the sibling units' (`xa-ref-foreign-tnames`).
+xa_ref_build_tabs(Forms, Ft, Ftn) ->
+    Tnames = xa_ref_collect_vars(Forms, xa_ref_collect_tnames(Forms, Ftn)),
     Col = xa_ref_collect_refs(Forms, Tnames, nil, nil, nil),
     Lt = al_car(Ft),
     Tab = case (Lt =:= nil orelse Lt =:= []) of
@@ -1637,7 +1670,7 @@ xa_ref_export_marks(Forms0, Ifm) ->
         al_null(xa_ref_collect_ctr_aliases(Forms0, nil, nil))) of
         true -> nil;
         false ->
-            Bt = xa_ref_build_tabs(Forms0, Ft),
+            Bt = xa_ref_build_tabs(Forms0, Ft, xa_ref_foreign_tnames(Ifm, nil)),
             xa_ref_export_loop(Forms0, al_nth(4, Bt), al_nth(1, Bt), nil)
     end.
 
