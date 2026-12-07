@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 215 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1157,9 +1157,12 @@ pub fn xct_rt_kind(name: String) -> Val {
         (name == "rt_b_bytes_keccak_sponge") ||
         (name == "rt_b_bytes_sha512") ||
         (name == "rt_b_bytes_sha384") ||
+        (name == "rt_b_sha256") ||
         (name == "rt_b_bytes_keccak_f1600_4x") ||
         (name == "rt_b_bytes_keccak_xof4x")) {
         "keccak"
+    } else if (name == "rt_b_hmac_sha256") {
+        "hmac"
     } else if (name == "rt_b_strbuf_new") {
         "sbnew"
     } else if (name == "rt_alloc") {
@@ -1264,6 +1267,8 @@ pub fn xct_rt_write(c: XaiCfgMap, kind: String, name: String, args: Vec<Val>, si
         xct_rt_pqmul(c, name, args, site, where_)
     } else if (kind == "keccak") {
         xct_rt_keccak(c, name, args, site, where_)
+    } else if (kind == "hmac") {
+        xct_rt_hmac(c, name, args, site, where_)
     } else if (kind == "strcopy") {
         xct_rt_strcopy(c, name, args, site, where_)
     } else if (kind == "vmake") {
@@ -1448,13 +1453,14 @@ pub fn xct_rt_pqmul(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, wh
 
 /// CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
 /// and `bytes-keccak-xof4x`) and the SHA-2 builtins
-/// (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
+/// (`bytes-sha512`, `bytes-sha384`, `sha256`): the string pointer, its length, rate, domain byte and output length must be public
 /// (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
 /// independent control flow, so the message content taint joins into the content of the fresh result.
 pub fn xct_rt_keccak(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
     let a0 = xct_arg(args, 0);
     let na = (if ((name == "rt_b_bytes_keccak_f1600") ||
         (name == "rt_b_bytes_sha512") ||
+        (name == "rt_b_sha256") ||
         (name == "rt_b_bytes_sha384") ||
         (name == "rt_b_bytes_keccak_f1600_4x")) { 1 } else { (if (name == "rt_b_bytes_keccak_absorb") { 3 } else { 4 }) });
     let c1 = xct_need_pub(c, a0, concat("string pointer passed to ", name), where_);
@@ -1477,9 +1483,35 @@ pub fn xct_rt_keccak(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, w
     }, site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), xct_hash_ln(name, xct_arg(args, 3))))
 }
 
-/// Length set of a SHA-2 or sponge digest: 64 or 48 bytes, or the sponge's known positive output length (else nil).
+/// CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
+/// key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
+/// `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+pub fn xct_rt_hmac(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
+    let k = xct_base_ids(xct_arg(args, 0));
+    let m = xct_base_ids(xct_arg(args, 1));
+    let c1 = xct_need_pub(xct_need_pub(c, xct_arg(args, 0), concat("key pointer passed to ", name), where_), xct_arg(args, 1), concat("message pointer passed to ", name), where_);
+    let (ks, kfx) = xct_rg_read_meta(c1, k);
+    let (ms, mfx) = xct_rg_read_meta(c1, m);
+    let (kc, kcfx) = xct_rg_read_loop(c1, k, 16, None, true);
+    let (mc, mcfx) = xct_rg_read_loop(c1, m, 16, None, true);
+    let c2 = if al_truthy(&(ks)) {
+        xct_viol(c1, concat(where_, ": secret key length passed to ", name))
+    } else {
+        c1
+    };
+    let c3 = if al_truthy(&(ms)) {
+        xct_viol(c2, concat(where_, ": secret message length passed to ", name))
+    } else {
+        c2
+    };
+    (xct_rg_put(c3, site, None, (if al_truthy(&(kc)) { kc } else { mc }), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put(HashMap::new(), 32, true)))
+}
+
+/// Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
 pub fn xct_hash_ln(name: String, a3: Val) -> Val {
-    if (name == "rt_b_bytes_sha512") {
+    if (name == "rt_b_sha256") {
+        map_put(HashMap::new(), 32, true)
+    } else if (name == "rt_b_bytes_sha512") {
         map_put(HashMap::new(), 64, true)
     } else if (name == "rt_b_bytes_sha384") {
         map_put(HashMap::new(), 48, true)

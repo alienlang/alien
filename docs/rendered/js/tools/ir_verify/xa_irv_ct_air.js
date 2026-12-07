@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 214 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 215 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1285,9 +1285,12 @@ function xctRtKind(name) {
     al_equal(name, "rt_b_bytes_keccak_sponge") ||
     al_equal(name, "rt_b_bytes_sha512") ||
     al_equal(name, "rt_b_bytes_sha384") ||
+    al_equal(name, "rt_b_sha256") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x") ||
     al_equal(name, "rt_b_bytes_keccak_xof4x"))) {
     return "keccak";
+  } else if (al_equal(name, "rt_b_hmac_sha256")) {
+    return "hmac";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
   } else if (al_equal(name, "rt_alloc")) {
@@ -1385,6 +1388,8 @@ function xctRtWrite(c, kind, name, args, site, where) {
     return xctRtPqmul(c, name, args, site, where);
   } else if (al_equal(kind, "keccak")) {
     return xctRtKeccak(c, name, args, site, where);
+  } else if (al_equal(kind, "hmac")) {
+    return xctRtHmac(c, name, args, site, where);
   } else if (al_equal(kind, "strcopy")) {
     return xctRtStrcopy(c, name, args, site, where);
   } else if (al_equal(kind, "vmake")) {
@@ -1565,7 +1570,7 @@ function xctRtPqmul(c, name, args, site, where) {
 /**
  * CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
  * and `bytes-keccak-xof4x`) and the SHA-2 builtins
- * (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
+ * (`bytes-sha512`, `bytes-sha384`, `sha256`): the string pointer, its length, rate, domain byte and output length must be public
  * (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
  * independent control flow, so the message content taint joins into the content of the fresh result.
  */
@@ -1574,6 +1579,7 @@ function xctRtKeccak(c, name, args, site, where) {
   const a0 = xctArg(args, 0n);
   const na = ((al_equal(name, "rt_b_bytes_keccak_f1600") ||
     al_equal(name, "rt_b_bytes_sha512") ||
+    al_equal(name, "rt_b_sha256") ||
     al_equal(name, "rt_b_bytes_sha384") ||
     al_equal(name, "rt_b_bytes_keccak_f1600_4x")) ? 1n : (al_equal(name, "rt_b_bytes_keccak_absorb") ? 3n : 4n));
   const c1 = xctNeedPub(c, a0, ("string pointer passed to " + name), where);
@@ -1588,10 +1594,31 @@ function xctRtKeccak(c, name, args, site, where) {
   return [xctRgPut((al_truthy(ms) ? xctViol(c3, (where + ": secret message length passed to " + name)) : c3), site, null, cs, null, "str"), xctWithLn(xctPtrAv(site, "str"), xctHashLn(name, xctArg(args, 3n)))];
 }
 
-/** Length set of a SHA-2 or sponge digest: 64 or 48 bytes, or the sponge's known positive output length (else nil). */
+/**
+ * CT summary of `hmac-sha256` (`rt_b_hmac_sha256`): both string pointers and lengths must be public (they select the
+ * key-preparation path and fix the block count and padding); the SHA-256 compression (scalar rounds or the
+ * `--ct-leaf`-audited SHA-NI / ARMv8 leaf) is data-independent, so key and message content join into the 32-byte digest.
+ */
+/** @param {XaiCfgMap} c @param {string} name @param {readonly unknown[]} args @param {string} site @param {string} where */
+function xctRtHmac(c, name, args, site, where) {
+  const k = xctBaseIds(xctArg(args, 0n));
+  const m = xctBaseIds(xctArg(args, 1n));
+  const c1 = xctNeedPub(xctNeedPub(c, xctArg(args, 0n), ("key pointer passed to " + name), where), xctArg(args, 1n), ("message pointer passed to " + name), where);
+  const [ks, kfx] = xctRgReadMeta(c1, k);
+  const [ms, mfx] = xctRgReadMeta(c1, m);
+  const [kc, kcfx] = xctRgReadLoop(c1, k, 16n, null, true);
+  const [mc, mcfx] = xctRgReadLoop(c1, m, 16n, null, true);
+  const c2 = (al_truthy(ks) ? xctViol(c1, (where + ": secret key length passed to " + name)) : c1);
+  const c3 = (al_truthy(ms) ? xctViol(c2, (where + ": secret message length passed to " + name)) : c2);
+  return [xctRgPut(c3, site, null, (al_truthy(kc) ? kc : mc), null, "str"), xctWithLn(xctPtrAv(site, "str"), mapPut(new Map(), 32n, true))];
+}
+
+/** Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil). */
 /** @param {string} name */
 function xctHashLn(name, a3) {
-  if (al_equal(name, "rt_b_bytes_sha512")) {
+  if (al_equal(name, "rt_b_sha256")) {
+    return mapPut(new Map(), 32n, true);
+  } else if (al_equal(name, "rt_b_bytes_sha512")) {
     return mapPut(new Map(), 64n, true);
   } else if (al_equal(name, "rt_b_bytes_sha384")) {
     return mapPut(new Map(), 48n, true);
