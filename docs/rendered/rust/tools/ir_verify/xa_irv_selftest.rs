@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 81 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 82 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -1297,7 +1297,11 @@ fn xav_air_mir_pos_group_09() -> Vec<Val> {
                     vec!["xfn:q", 0, 80, true, vec![vec![0, "xfn:q"], vec![4, 0, 7], vec![21]]]
                 ]
             ]
-        )
+        ),
+        xav_amir_pos("air-mir-pos-r86-fx-guard-spill-je", "xfn_r86p1", 2, true, vec![0, "xfn_r86p1"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 1, 7], vec![3, 5, -56, 1], vec![13, 1, 7], vec![5, "e", 1], vec![7, 9], vec![0, 1], vec![2, 0, 5, -56], vec![12, 0, 8], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-r86-fx-guard-spill-jne", "xfn_r86p2", 2, true, vec![0, "xfn_r86p2"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![4, 1, 7], vec![3, 5, -56, 1], vec![13, 1, 7], vec![5, "ne", 9], vec![2, 0, 5, -56], vec![12, 0, 8], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-r86-setcc-zero-reuse", "xfn_r86p3", 2, true, vec![0, "xfn_r86p3"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![10, 7, 7], vec![140, "e", 6], vec![141, 6], vec![5, "e", 9], vec![3, 5, -24, 6], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-r86-setcc-zero-negated", "xfn_r86p4", 2, true, vec![0, "xfn_r86p4"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![18, 3], vec![20, 7], vec![12, 4, 64], vec![10, 7, 7], vec![140, "ne", 6], vec![141, 6], vec![5, "e", 1], vec![7, 9], vec![0, 1], vec![3, 5, -24, 6], vec![9, "rt_b_cons"], vec![0, 9], vec![2, 3, 5, -16], vec![1, 4, 5], vec![19, 5], vec![21])
     ]
 }
 
@@ -5188,6 +5192,42 @@ fn xav_air_neg_expected_group_15() -> XaiStrPairList {
     ]
 }
 
+/// Expected rejection reasons of the R86 negative group 49 (a fixnum guard proves only the slot it reloads or spills, on
+/// its ZF=1 edge; a zero-extended setcc proves zero only where its condition is false).
+// local
+fn xav_air_neg_expected_group_16() -> XaiStrPairList {
+    vec![
+        cons(
+            "air-mir-neg-r86-fx-guard-spill-other-reg",
+            "xfn_r86n1@15: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r86-fx-guard-spill-other-slot",
+            "xfn_r86n2@16: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r86-fx-guard-spill-raw-slot",
+            "xfn_r86n3@15: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r86-fx-guard-spill-polarity",
+            "xfn_r86n4@16: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r86-setcc-zero-polarity",
+            "xfn_r86n5@14: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r86-setcc-zero-other-reg",
+            "xfn_r86n6@12: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r86-setcc-zero-no-movzx",
+            "xfn_r86n7@11: R1 violation: raw/uninit value live in GC-root slot"
+        )
+    ]
+}
+
 /// Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 /// case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 pub fn xav_air_neg_expected() -> XaiStrPairList {
@@ -5207,7 +5247,8 @@ pub fn xav_air_neg_expected() -> XaiStrPairList {
             xav_air_neg_expected_group_12(),
             xav_air_neg_expected_group_13(),
             xav_air_neg_expected_group_14(),
-            xav_air_neg_expected_group_15()
+            xav_air_neg_expected_group_15(),
+            xav_air_neg_expected_group_16()
         ],
         None
     )
@@ -5432,7 +5473,7 @@ fn xav_st_shape_errors(rt_tbls: Vec<Val>) -> Option<String> {
 /// check of xav-st-suite-integrity-err) turns into a self-test failure.
 // local
 fn xav_air_mir_pos_count() -> i64 {
-    117
+    121
 }
 
 /// First string of `xs` already in `seen` (a repeated fixture name), or nil.
