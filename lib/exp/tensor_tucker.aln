@@ -542,24 +542,50 @@
            (if (equal sh shape) (r/Ok init)
              (r/Err "cp: initial factor dimensions do not match input"))))))
 
-  ;; Changes only mode zero, preserving the scale of every other CP factor.
-  (def- cp-scale-first ((as (vec l/Matrix)) (s1 f64) (s2 f64)) -> (r/Result (vec l/Matrix) str)
-    (if (and (f64= s1 1.0) (f64= s2 1.0)) (r/Ok as)
-      (let* ((a (at as 0)) (data (l/scale-f64-vec-2step (l/matrix-data a) s1 s2)))
-        (m/let-result (r/Ok r/Err) ((scaled (l/mat-new (l/matrix-rows a) (l/matrix-cols a) data)))
-          (r/Ok (put as 0 scaled))))))
+  ;; Multiplies factor i by 2^s exactly, failing when a lane leaves the floating-point range.
+  (def- shift-factor ((as (vec l/Matrix)) (i i64) (s i64)) -> (r/Result (vec l/Matrix) str)
+    (if (fx= s 0) (r/Ok as)
+      (let* ((a (at as i)) (data (c/tensor-scale-pow2 (l/matrix-data a) s)))
+        (if (not (l/f64-vec-all-finite-p data)) (r/Err "cp: factors exceed the floating-point range")
+          (r/Ok (put as i (l/make-matrix (l/matrix-rows a) (l/matrix-cols a) data)))))))
+
+  ;; Binary exponent of a factor's peak, or 0 when it lies in [-300, 300) or the factor is zero.
+  (def- factor-expo ((a l/Matrix)) -> i64
+    (let* ((d (l/matrix-data a)) (p (l/vec-max-abs d 0 (len d) 0.0)))
+      (if (c/tensor-pow2-safe? p) 0 (c/tensor-expo2 p))))
+
+  ;; Moves a warm start into the scaled input's unit 2^e: an extreme factor i >= 1 is brought to a [1, 2) peak by its
+  ;; own power of two and factor zero takes the rest, so the model's scale may sit in any factor.
+  (def- cp-scale-init ((as (vec l/Matrix)) (i i64) (e i64)) -> (r/Result (vec l/Matrix) str)
+    (if (fx>= i (len as)) (shift-factor as 0 e)
+      (let ((k (factor-expo (at as i))))
+        (m/let-result (r/Ok r/Err) ((next (shift-factor as i (fx- 0 k))))
+          (cp-scale-init next (fx+ i 1) (fx+ e k))))))
+
+  ;; Spreads 2^e evenly over factors i.. of a fitted model, the remainder on factor zero.
+  (def- cp-spread ((as (vec l/Matrix)) (e i64) (i i64)) -> (r/Result (vec l/Matrix) str)
+    (let ((d (len as)))
+      (if (fx>= i d) (r/Ok as)
+        (m/let-result (r/Ok r/Err) ((next (shift-factor as i (if (fx= i 0) (fx- e (fx* (fx/ e d) (fx- d 1))) (fx/ e d)))))
+          (cp-spread next e (fx+ i 1))))))
+
+  ;; Restores the input unit 2^e in factor zero, or spreads it over all factors when factor zero alone would leave
+  ;; the normal range (inputs near the overflow or underflow threshold).
+  (def- cp-restore ((as (vec l/Matrix)) (e i64)) -> (r/Result (vec l/Matrix) str)
+    (let* ((d0 (l/matrix-data (at as 0))) (k (fx+ e (c/tensor-expo2 (l/vec-max-abs d0 0 (len d0) 0.0)))))
+      (if (and (fx>= k -1022) (fx<= k 1023)) (shift-factor as 0 e) (cp-spread as e 0))))
 
   ;; Runs ALS in unit scale and restores the original units without changing the relative fit history.
   (def- cp-normalized ((x c/Tensor) (k i64) (init (vec l/Matrix)) (sweeps i64) (tol f64) (ridge f64)
                        (lim c/TensorLimits)) -> (r/Result CpResult str)
     (let* ((sh (c/tensor-shape x)) (data (c/tensor-data x)) (peak (l/vec-max-abs data 0 (len data) 0.0)))
       (if (f64= peak 0.0) (r/Err "cp: cannot fit a zero input")
-        (let* ((sf (l/pow2-unit-factors peak))
-               (sd (l/scale-f64-vec-2step data (at sf 0) (at sf 1))))
+        (let* ((e (c/tensor-expo2 peak))
+               (sd (c/tensor-scale-pow2 data (fx- 0 e))))
           (m/let-result (r/Ok r/Err) ((scaled (c/tensor-new sh sd lim))
                                      (norm (c/tensor-norm scaled lim))
                                      (seed (cp-initial init sh k lim))
-                                     (as (if (fx= (len init) 0) (r/Ok seed) (cp-scale-first seed (at sf 0) (at sf 1))))
+                                     (as (if (fx= (len init) 0) (r/Ok seed) (cp-scale-init seed 1 (fx- 0 e))))
                                      (a (tensor-cp-reconstruct as lim)) (err (explicit-residual scaled a lim)))
             (let ((rel (f64/ err norm)))
               (if (not (l/f64-finite-p rel)) (r/Err "cp: initial relative residual overflow")
@@ -569,7 +595,7 @@
                                  (xrows (pack-slabs sd ii (fx* jj kk) 0 (vec-make ii (f64-vec-make 0 0.0)))))
                             (cp-loop-3d scaled xrows ii jj kk as k sweeps ridge tol norm rel (list rel) lim))
                           (cp-loop-nd scaled as k sweeps ridge tol norm rel (list rel) lim)))
-                   (out (cp-scale-first (cpresult-factors fit) (at sf 2) (at sf 3))))
+                   (out (cp-restore (cpresult-factors fit) e)))
                   (r/Ok (make-cpresult out (cpresult-errors fit)))))))))))
 
   ;; Fits in normalized units so a fixed diagonal ridge is meaningful at any input scale.
