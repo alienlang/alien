@@ -291,8 +291,8 @@ function xclA64Dpr(w) {
     } else {
       return xclA4(ds, cons(rn, xclAz(rm)), "addsub-ext");
     }
-  } else if (((w & 534773760n) === 436207616n)) {
-    return xclA4((al_truthy(s) ? cons(80n, xclAz(rd)) : xclAz(rd)), cons(80n, xavAppendFast(xclAz(rn), xclAz(rm))), "adc");
+  } else if (((w & 534838272n) === 436207616n)) {
+    return xclA4((al_truthy(s) ? cons(80n, xclAz(rd)) : xclAz(rd)), cons(80n, xavAppendFast(xclAz(rn), xclAz(rm))), (al_truthy(s) ? "adcs/sbcs" : "adc/sbc"));
   } else if (((w & 534773760n) === 440401920n)) {
     return xclA4([80n], cons(80n, xavAppendFast(xclAz(rn), ((xclAb(w, 11n, 1n) === 0n) ? xclAz(rm) : null))), "ccmp");
   } else if (((w & 534773760n) === 444596224n)) {
@@ -326,6 +326,8 @@ function xclA64Dpr2(w, rd, rn, rm) {
     } else {
       return xclBad(4n, "unmodeled 1-source");
     }
+  } else if (((w & 4292934656n) === 2613083136n)) {
+    return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "umulh");
   } else if (((w & 520093696n) === 452984832n)) {
     return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xavAppendFast(xclAz(rm), xclAz(xclAb(w, 10n, 5n)))), "mul");
   } else {

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 226 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 248 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -2776,4 +2776,261 @@ def xa_rt_aead_x64_ir():
                 )(xa_rt_aead_probe_onto(__th_1))
         )(None)
     )
+
+# Emit `adcx` (pfx 102) or `adox` (pfx 243) `r64 dst, r64 src`.
+# local
+def xa_ecc_adx(acc, pfx, dst, src):
+    return xa_aead_emit_bytes(acc, [
+        pfx,
+        (72 + (4 if (dst >= 8) else 0) + (1 if (src >= 8) else 0)),
+        15,
+        56,
+        246,
+        xa_aead_modrm(dst, src)
+    ])
+
+# Emit a REX.W group-1 `op r64, imm8` (ext 5 = sub, 3 = sbb; imm sign-extended).
+# local
+def xa_ecc_grp1_i8(acc, ext, r, imm):
+    return xa_aead_emit_bytes(acc, [(72 + (1 if (r >= 8) else 0)), 131, (192 + (ext * 8) + (r % 8)), (imm & 255)])
+
+# Emit `cmovc r64 dst, r64 src`.
+# local
+def xa_ecc_cmovc(acc, dst, src):
+    return xa_aead_emit_bytes(acc, [(72 + (4 if (dst >= 8) else 0) + (1 if (src >= 8) else 0)), 15, 66, xa_aead_modrm(dst, src)])
+
+# One product row i >= 1: t[i..i+4) += a * b_i with t[i+4] fresh (rcx, rbp scratch, rax zeroed with the flags).
+# local
+def xa_ecc_row(acc, i, bb):
+    t = (8 + i)
+    a0 = xa_asm(xa_aead_ldq(acc, 2, bb, (8 * i)), xor_rr(0, 0))
+    a1 = xa_ecc_adx(xa_ecc_adx(xa_aead_mulx_m(a0, 5, 1, 6, 0), 102, t, 1), 243, (t + 1), 5)
+    a2 = xa_ecc_adx(xa_ecc_adx(xa_aead_mulx_m(a1, 5, 1, 6, 8), 102, (t + 1), 1), 243, (t + 2), 5)
+    a3 = xa_ecc_adx(xa_ecc_adx(xa_aead_mulx_m(a2, 5, 1, 6, 16), 102, (t + 2), 1), 243, (t + 3), 5)
+    return xa_ecc_adx(xa_ecc_adx(xa_ecc_adx(xa_aead_mulx_m(a3, (t + 4), 1, 6, 24), 102, (t + 3), 1), 243, (t + 4), 0), 102, (t + 4), 0)
+
+# t[0..8) in r8..r15 = [rsi] * [bb] (bb = rbx for a product, rsi for a square).
+# local
+def xa_ecc_prod(acc, bb):
+    a0 = xa_aead_mulx_m(xa_aead_ldq(acc, 2, bb, 0), 9, 8, 6, 0)
+    a1 = xa_asm(xa_aead_mulx_m(a0, 10, 1, 6, 8), add_rr(9, 1))
+    a2 = xa_asm(xa_aead_mulx_m(a1, 11, 1, 6, 16), adc_rr(10, 1))
+    a3 = xa_aead_adc_ri8(xa_asm(xa_aead_mulx_m(a2, 12, 1, 6, 24), adc_rr(11, 1)), 12, 0)
+    return xa_ecc_row(xa_ecc_row(xa_ecc_row(a3, 1, bb), 2, bb), 3, bb)
+
+# t[0..8) in r8..r15 = [rsi]^2: the six cross products on the adcx / adox chains, doubled, plus the four squares
+# (rcx, rbp, rbx scratch).
+# local
+def xa_ecc_sqr(acc):
+    a0 = xa_aead_mulx_m(xa_aead_mulx_m(xa_aead_ldq(acc, 2, 6, 0), 10, 9, 6, 8), 11, 1, 6, 16)
+    a1 = xa_asm(
+        xa_aead_mulx_m(xa_asm(a0, xor_rr(0, 0), adc_rr(10, 1)), 12, 5, 6, 24),
+        mov_rm(2, 6, 8),
+        adc_rr(11, 5)
+    )
+    a2 = xa_ecc_adx(xa_ecc_adx(xa_aead_mulx_m(xa_asm(xa_aead_adc_ri8(a1, 12, 0), xor_rr(13, 13)), 5, 1, 6, 16), 102, 11, 1), 243, 12, 5)
+    a3 = xa_ecc_adx(xa_ecc_adx(xa_asm(xa_aead_mulx_m(a2, 5, 1, 6, 24), mov_rm(2, 6, 16)), 102, 12, 1), 243, 13, 5)
+    a4 = xa_asm(xa_aead_mulx_m(xa_aead_adc_ri8(a3, 13, 0), 14, 1, 6, 24), mov_rm(2, 6, 0), xor_rr(15, 15))
+    a5 = xa_ecc_adx(xa_ecc_adx(xa_ecc_adx(xa_ecc_adx(a4, 102, 9, 9), 243, 13, 1), 102, 10, 10), 243, 14, 15)
+    a6 = xa_ecc_adx(xa_ecc_adx(xa_ecc_adx(xa_asm(xa_aead_mulx(a5, 5, 8, 2), mov_rm(2, 6, 8)), 102, 11, 11), 243, 9, 5), 102, 12, 12)
+    a7 = xa_ecc_adx(xa_ecc_adx(xa_ecc_adx(xa_asm(xa_aead_mulx(a6, 3, 1, 2), mov_rm(2, 6, 16)), 102, 13, 13), 243, 10, 1), 102, 14, 14)
+    a8 = xa_ecc_adx(xa_ecc_adx(xa_ecc_adx(xa_ecc_adx(xa_asm(xa_aead_mulx(a7, 5, 1, 2), mov_rm(2, 6, 24)), 243, 11, 3), 102, 15, 15), 243, 12, 1), 243, 13, 5)
+    return xa_ecc_adx(xa_ecc_adx(xa_aead_mulx(a8, 3, 1, 2), 243, 14, 1), 243, 15, 3)
+
+# Store r(base)..r(base + 3) to [rdi].
+# local
+def xa_ecc_store4(acc, base):
+    return xa_aead_stq(xa_aead_stq(xa_aead_stq(xa_aead_stq(acc, 7, 0, base), 7, 8, (base + 1)), 7, 16, (base + 2)), 7, 24, (base + 3))
+
+# [rdi] = r8..r11 + 38 r12..r15, folded below 2^256.
+# local
+def xa_ecc_red25519(acc):
+    a0 = xa_asm(acc, mov_ri(2, 38), xor_rr(0, 0))
+    a1 = xa_ecc_adx(xa_ecc_adx(xa_aead_mulx(a0, 5, 1, 12), 102, 8, 1), 243, 9, 5)
+    a2 = xa_ecc_adx(xa_ecc_adx(xa_aead_mulx(a1, 5, 1, 13), 102, 9, 1), 243, 10, 5)
+    a3 = xa_ecc_adx(xa_ecc_adx(xa_aead_mulx(a2, 5, 1, 14), 102, 10, 1), 243, 11, 5)
+    a4 = xa_ecc_adx(xa_ecc_adx(xa_ecc_adx(xa_aead_mulx(a3, 12, 1, 15), 102, 11, 1), 243, 12, 0), 102, 12, 0)
+    a5 = xa_asm(
+        xa_aead_mulx(a4, 5, 1, 12),
+        add_rr(8, 1),
+        adc_rr(9, 0),
+        adc_rr(10, 0),
+        adc_rr(11, 0),
+        sbb_rr(1, 1),
+        and_ri(1, 38),
+        add_rr(8, 1)
+    )
+    return xa_ecc_store4(a5, 8)
+
+# One Montgomery step on t[i] = m: t += m p 2^(64 i) (p = 2^256 - 2^224 + 2^192 + 2^96 - 1, rsi = p[3]), carries into
+# rbx.
+# local
+def xa_ecc_pstep(acc, i):
+    t = (8 + i)
+    a0 = xa_asm(
+        xa_aead_mulx(xa_asm(acc, mov_rr(2, t)), 5, 1, 6),
+        mov_rr(0, t),
+        shl_ri(0, 32),
+        shr_ri(2, 32),
+        add_rr((t + 1), 0),
+        adc_rr((t + 2), 2),
+        adc_rr((t + 3), 1),
+        adc_rr((t + 4), 5)
+    )
+    return xa_ecc_adc0(a0, (t + 5))
+
+# Propagate the carry through r(k)..r15 into rbx.
+# local
+def xa_ecc_adc0(acc, k):
+    if (k > 15):
+        return xa_aead_adc_ri8(acc, 3, 0)
+    else:
+        return xa_ecc_adc0(xa_aead_adc_ri8(acc, k, 0), (k + 1))
+
+# [rdi] = r8..r15 * 2^-256 mod p, canonical (four steps, then subtract p unless it borrows: cmovc keeps the sum).
+# local
+def xa_ecc_redp256(acc):
+    a0 = xa_asm(acc, mov_ri(6, -4294967295), xor_rr(3, 3))
+    a1 = xa_ecc_pstep(xa_ecc_pstep(xa_ecc_pstep(xa_ecc_pstep(a0, 0), 1), 2), 3)
+    a2 = xa_asm(a1, mov_rr(8, 12), mov_rr(9, 13), mov_rr(10, 14), mov_rr(11, 15), mov_ri(0, 4294967295))
+    a3 = xa_ecc_grp1_i8(xa_asm(xa_ecc_grp1_i8(a2, 5, 12, -1), sbb_rr(13, 0)), 3, 14, 0)
+    a4 = xa_ecc_grp1_i8(xa_asm(a3, sbb_rr(15, 6)), 3, 3, 0)
+    a5 = xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(xa_ecc_cmovc(a4, 12, 8), 13, 9), 14, 10), 15, 11)
+    return xa_ecc_store4(a5, 12)
+
+# Reduction for field f (0 = 2^255 - 19, 1 = P-256).
+# local
+def xa_ecc_red(acc, f):
+    if al_num_eq(f, 0):
+        return xa_ecc_red25519(acc)
+    else:
+        return xa_ecc_redp256(acc)
+
+# Zero the scratch GPRs, restore rbx, rbp, r12..r15 and return 1.
+# local
+def xa_ecc_exit(acc):
+    return xa_asm(
+        acc,
+        xor_rr(1, 1),
+        xor_rr(2, 2),
+        xor_rr(6, 6),
+        xor_rr(8, 8),
+        xor_rr(9, 9),
+        xor_rr(10, 10),
+        xor_rr(11, 11),
+        pop(15),
+        pop(14),
+        pop(13),
+        pop(12),
+        pop(5),
+        pop(3),
+        mov_ri(0, 1),
+        ret()
+    )
+
+# Emit `lbl(rdi = d, rsi = a, rdx = b)`: d = a * b in field f.
+# local
+def xa_rt_ecc_mul_onto(acc, lbl, f):
+    a0 = xa_asm(acc, label(lbl), push(3), push(5), push(12), push(13), push(14), push(15), mov_rr(3, 2))
+    return xa_ecc_exit(xa_ecc_red(xa_ecc_prod(a0, 3), f))
+
+# Emit `lbl(rdi = d, rsi = a, rdx = n)`: d = a^(2^n) in field f (n >= 1 squarings; the public count lives at [rsp]).
+# local
+def xa_rt_ecc_sq_onto(acc, lbl, f):
+    lp = (".L" + lbl + "_lp")
+    a0 = xa_asm(
+        acc,
+        label(lbl),
+        push(3),
+        push(5),
+        push(12),
+        push(13),
+        push(14),
+        push(15),
+        push(2),
+        label(lp)
+    )
+    a1 = xa_ecc_red(xa_ecc_sqr(a0), f)
+    return xa_ecc_exit(xa_asm(
+        a1,
+        mov_rr(6, 7),
+        mov_rm(0, 4, 0),
+        sub_ri(0, 1),
+        mov_mr(4, 0, 0),
+        jcc("ne", lp),
+        pop(0),
+        xor_rr(0, 0)
+    ))
+
+# Load [rsi] into r8..r11 and add (sub-p nil) or subtract [rdx] with the carry chain.
+# local
+def xa_ecc_load_op(acc, sub_p):
+    a0 = xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(acc, 8, 6, 0), 9, 6, 8), 10, 6, 16), 11, 6, 24)
+    return xa_aead_gm(xa_aead_gm(xa_aead_gm(xa_aead_gm(a0, ([43] if al_truthy(sub_p) else [3]), 8, 2, 0, None), ([27] if al_truthy(sub_p) else [19]), 9, 2, 8, None), ([27] if al_truthy(sub_p) else [19]), 10, 2, 16, None), ([27] if al_truthy(sub_p) else [19]), 11, 2, 24, None)
+
+# Fold the carry (add) or borrow (sub) of r8..r11 twice as +-38 (GF(2^255 - 19), result below 2^256).
+# local
+def xa_ecc_fold38(acc, sub_p):
+    e = (3 if al_truthy(sub_p) else 2)
+    a0 = xa_asm(acc, sbb_rr(0, 0), and_ri(0, 38))
+    a1 = (xa_asm(a0, sub_rr(8, 0)) if al_truthy(sub_p) else xa_asm(a0, add_rr(8, 0)))
+    a2 = xa_ecc_grp1_i8(xa_ecc_grp1_i8(xa_ecc_grp1_i8(a1, e, 9, 0), e, 10, 0), e, 11, 0)
+    a3 = xa_asm(a2, sbb_rr(0, 0), and_ri(0, 38))
+    if al_truthy(sub_p):
+        return xa_asm(a3, sub_rr(8, 0))
+    else:
+        return xa_asm(a3, add_rr(8, 0))
+
+# With rax = 0 (keep) or -1 (add p): r8..r11 += p & rax (rcx, rdx clobbered).
+# local
+def xa_ecc_addp_mask(acc):
+    return xa_asm(
+        acc,
+        mov_ri(1, 4294967295),
+        mov_ri(2, -4294967295),
+        and_rr(1, 0),
+        and_rr(2, 0),
+        add_rr(8, 0),
+        adc_rr(9, 1),
+        adc_rr(10, 6),
+        adc_rr(11, 2)
+    )
+
+# Emit `lbl(rdi = d, rsi = a, rdx = b)`: d = a + b (sub-p nil) or a - b in field f; caller-saved registers only.
+# local
+def xa_rt_ecc_addsub_onto(acc, lbl, f, sub_p):
+    a0 = xa_asm(acc, label(lbl), xor_rr(0, 0))
+    a1 = xa_ecc_load_op(a0, sub_p)
+    a2 = (xa_ecc_fold38(a1, sub_p) if al_num_eq(f, 0) else (xa_ecc_addp_mask(xa_asm(a1, sbb_rr(0, 0), xor_rr(6, 6))) if al_truthy(sub_p) else xa_ecc_addp_mask(xa_ecc_grp1_i8(xa_asm(
+        xa_ecc_grp1_i8(xa_asm(a1, adc_rr(0, 0), mov_ri(1, 4294967295), mov_ri(2, -4294967295), xor_rr(6, 6)), 5, 8, -1),
+        sbb_rr(9, 1),
+        sbb_rr(10, 6),
+        sbb_rr(11, 2)
+    ), 3, 0, 0))))
+    return xa_asm(
+        xa_ecc_store4(a2, 8),
+        xor_rr(1, 1),
+        xor_rr(2, 2),
+        xor_rr(6, 6),
+        xor_rr(8, 8),
+        xor_rr(9, 9),
+        xor_rr(10, 10),
+        xor_rr(11, 11),
+        mov_ri(0, 1),
+        ret()
+    )
+
+# Emit `rt_ecc_hw_probe(rdi) -> rax`: 1 (portable) when `ALIEN_NO_HW_ECC=1`, else 3 when BMI2 (CPUID.7.0:EBX bit 8)
+# and ADX (bit 19) are present (with OSXSAVE + AVX state), else 1.
+# local
+def xa_rt_ecc_probe_onto(acc):
+    return xa_rt_env_cpuid_probe_onto(acc, "rt_ecc_hw_probe", ".Lecp_", [1162431553, 1330536270, 1599555679, 1027818309], 524544, 1, 3)
+
+# True when the field VM is present in the shaken runtime routine set `rt-names`.
+def xa_rt_ecc_needed_p(rt_names):
+    return al_bool((not (xa_sb_has_p("rt_w1d_ecc_hw_flags", rt_names) is None)))
+
+# Emit the ECC probe and the eight field multiply / add / subtract leaves as an xa-asm IR list.
+def xa_rt_ecc_x64_ir():
+    return reverse(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_addsub_onto(xa_rt_ecc_sq_onto(xa_rt_ecc_mul_onto(xa_rt_ecc_sq_onto(xa_rt_ecc_mul_onto(xa_rt_ecc_probe_onto(None), "rt_fe25519_mul_hw", 0), "rt_fe25519_sq_hw", 0), "rt_p256_mont_mul_hw", 1), "rt_p256_mont_sq_hw", 1), "rt_fe25519_add_hw", 0, None), "rt_fe25519_sub_hw", 0, True), "rt_p256_add_hw", 1, None), "rt_p256_sub_hw", 1, True))
 

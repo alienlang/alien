@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 131 fns, 0 structs | 5 effectful]
+// [Alien pure view (js) | 134 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -980,6 +980,22 @@ function xclSecKeys(st, ks, acc) {
   }
 }
 
+/** ECC arithmetic leaves must clear scratch registers and flags, or restore their public entry values. */
+/** @param {bigint} i */
+function xclRetEcc(cx, i, st) {
+  if ((!(al_at((cx.get("pol") ?? null), 0n) === 3n))) {
+    return cx;
+  } else {
+    const lim = (al_equal((cx.get("arch") ?? null), "aarch64") ? 31n : 16n);
+    const ks = xclSecKeys(st, xclRange(0n, lim, [80n]), null);
+    if ((ks === null)) {
+      return cx;
+    } else {
+      return xclErrK(cx, i, "gpr", "missing zeroization: secret left in ECC registers or flags at ret");
+    }
+  }
+}
+
 /** Check stack balance, AArch64 link register taint, and the register and frame wipe requirements at each return. */
 /** @param {bigint} i */
 function xclRet(cx, i, st) {
@@ -991,11 +1007,12 @@ function xclRet(cx, i, st) {
       ? xclErr(cx0, i, "secret link register x30 at ret")
       : cx0
   );
+  const cx1_2 = xclRetEcc(cx1, i, st);
   const vs = xclSecKeys(st, append((cx.get("wipe-gprs") ?? null), al_at(av, 2n)), null);
   const cx2 = (
     (vs === null)
-      ? cx1
-      : xclErrK(cx1, i, "vec", ("missing zeroization: secret left in " + stringJoin(
+      ? cx1_2
+      : xclErrK(cx1_2, i, "vec", ("missing zeroization: secret left in " + stringJoin(
         xclMapl(((k) => {
           return xclKname(cx, k);
         }), vs),
@@ -1144,9 +1161,24 @@ function xclResolve(im, om, n, addr, i, lead, errs) {
   }
 }
 
+/** The x86-64 ECC arithmetic leaves share the stricter register scrub policy and allow no verdict branches. */
+function xclX64EccLeaves() {
+  return [
+    "rt_fe25519_mul_hw",
+    "rt_fe25519_sq_hw",
+    "rt_fe25519_add_hw",
+    "rt_fe25519_sub_hw",
+    "rt_p256_mont_mul_hw",
+    "rt_p256_mont_sq_hw",
+    "rt_p256_add_hw",
+    "rt_p256_sub_hw"
+  ];
+}
+
 /**
  * Policy of a known leaf: (vec kind max-verdicts [strict-cc or GPR wipe list]), or nil for unknown symbols. Kind 0 is a
- * probe (public inputs only), 1 is a context pointer in the first argument, and 2 is pointer arguments.
+ * probe (public inputs only), 1 is a context pointer in the first argument, 2 is pointer arguments, and 3 is
+ * pointer arguments with the ECC register and flag scrub.
  */
 /** @param {string} arch @param {string} name */
 function xclPolicy(arch, name) {
@@ -1182,7 +1214,13 @@ function xclPolicy(arch, name) {
         ["rt_sha256_blocks_shani", 2n, 0n]
       ]
   );
-  return xclPolicyFind(tbl, name);
+  if ((al_equal(arch, "x86-64") && al_equal(name, "rt_ecc_hw_probe"))) {
+    return [0n, 0n];
+  } else if ((al_equal(arch, "x86-64") && al_truthy(member(name, xclX64EccLeaves())))) {
+    return [3n, 0n];
+  } else {
+    return xclPolicyFind(tbl, name);
+  }
 }
 
 /** Linear lookup in a policy table. */
@@ -1221,21 +1259,25 @@ function xclKnownLeaves(arch) {
       "rt_pqmul_a64"
     ];
   } else {
-    return [
-      "rt_aead_hw_probe",
-      "rt_sha512_hw_probe",
-      "rt_pqc_hw_probe",
-      "rt_aead_aes128_ecb_hw",
-      "rt_aead_aes128_gcm_hw",
-      "rt_aead_aes256_gcm_hw",
-      "rt_aead_chacha20_avx2",
-      "rt_sha512_blocks_hw",
-      "rt_keccak1x_hw",
-      "rt_keccak4x_hw",
-      "rt_ntt_avx2",
-      "rt_pqmul_avx2",
-      "rt_sha256_blocks_shani"
-    ];
+    return xavAppendFast(
+      [
+        "rt_aead_hw_probe",
+        "rt_sha512_hw_probe",
+        "rt_pqc_hw_probe",
+        "rt_aead_aes128_ecb_hw",
+        "rt_aead_aes128_gcm_hw",
+        "rt_aead_aes256_gcm_hw",
+        "rt_aead_chacha20_avx2",
+        "rt_sha512_blocks_hw",
+        "rt_keccak1x_hw",
+        "rt_keccak4x_hw",
+        "rt_ntt_avx2",
+        "rt_pqmul_avx2",
+        "rt_sha256_blocks_shani",
+        "rt_ecc_hw_probe"
+      ],
+      xclX64EccLeaves()
+    );
   }
 }
 
@@ -2092,14 +2134,32 @@ function xclX86Sse(code, p0, q, end, pf, rex, b) {
   }
 }
 
-/** Three-byte map 0F 38 (pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2). */
+/**
+ * ADX preserves every flag except its own carry bit. The shared flags key joins all flags, so it is both read
+ * and written, even when the two explicit operands are public.
+ */
+/** @param {string} code @param {bigint} p0 @param {bigint} q @param {bigint} end @param {bigint} pf @param {bigint} rex */
+function xclX86Adx(code, p0, q, end, pf, rex) {
+  const mr = xclModrm(code, al_wrap((q + 1n)), end, rex);
+  if ((mr === null)) {
+    return xclBad(0n, "truncated ADX operand");
+  } else {
+    const g = al_at(mr, 2n);
+    const n = al_wrap((al_wrap((al_wrap((q - p0)) + 1n)) + al_at(mr, 0n)));
+    return xclEop(n, 0n, mr, [al_at(mr, 3n)], (((rex & 8n) === 0n) ? 4n : 8n), true, null, [g, 80n], [g, 80n], ((pf === 1n) ? "adcx" : "adox"));
+  }
+}
+
+/** Three-byte map 0F 38 (ADX, pshufb, aesenc*, aesimc, ptest, sha256rnds2/msg1/msg2). */
 /** @param {string} code @param {bigint} p0 @param {bigint} q @param {bigint} end @param {bigint} pf @param {bigint} rex */
 function xclX860f38(code, p0, q, end, pf, rex) {
   if ((q >= end)) {
     return xclBad(0n, "truncated");
   } else {
     const b = al_at(code, q);
-    if (((pf === 1n) && al_truthy(member(b, [0n, 220n, 221n, 222n, 223n, 4n, 11n, 28n, 29n, 30n])))) {
+    if (((b === 246n) && ((pf === 1n) || (pf === 4n)))) {
+      return xclX86Adx(code, p0, q, end, pf, rex);
+    } else if (((pf === 1n) && al_truthy(member(b, [0n, 220n, 221n, 222n, 223n, 4n, 11n, 28n, 29n, 30n])))) {
       return xclXop(code, p0, q, end, rex, 0n, 16n, 0n, "sse38", null, null, null);
     } else if (((pf === 1n) && (b === 219n))) {
       return xclXop(code, p0, q, end, rex, 1n, 16n, 0n, "aesimc", null, null, null);
@@ -2300,7 +2360,7 @@ function xclVexOp(code, p0, q, end, rx, mm, pp, l, v) {
   } else {
     const f = xclVexForm(mm, pp, o);
     const mr = xclModrm(code, al_wrap((q + 1n)), end, rx);
-    if (((f === 0n) || (mr === null))) {
+    if (((f === 0n) || (mr === null) || ((f === 8n) && (!(l === 0n))))) {
       return xclBad(n1, ("unmodeled VEX opcode map " + al_str(mm) + " 0x" + xclHex(o)));
     } else {
       const isz = (((mm === 3n) || ((mm === 1n) && (o >= 112n) && (o <= 115n))) ? 1n : 0n);
