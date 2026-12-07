@@ -172,7 +172,7 @@ Alien is a pure, zero-libc native language compiling S-expression ASTs through *
 Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
 
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
-- **Fast Compilation & Native Speed**: Compiles **10.5x–56.6x faster** than C `-O2` / Rust `-O` (**~41 ms** cold); beats C `-O2`, Rust `-O` (**1.9x–5.9x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](#1-language).
+- **Fast Compilation & Native Speed**: Compiles **10.5x–56.6x faster** than C `-O2` / Rust `-O` (**~41 ms** cold); beats C `-O2`, Rust `-O` (**1.9x–5.9x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
 - **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with **~41 ms** cold compiles.
@@ -666,10 +666,6 @@ fun view(s: State): Any? {
 
 **Alien-ML (`lib/ml/`, 190 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
-<!-- BENCH:ML_HEADLINE:START -->
-**vs PyTorch 2.15.0 (CPU):** **1.75x–2.58x faster** across GEMM, fused blocks, KV decode & MiniGPT; **589x–14,495x faster** graph compile ([details](#5-machine-learning-alien-ml)).
-<!-- BENCH:ML_HEADLINE:END -->
-
 - **NVIDIA A100 single- & multi-GPU:**
   - **A100-80GB Llama-3 (1B/3B/8B):** Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full parity).
   - **Precision speedups:** **1.03x-1.28x** BF16, **1.03x-1.45x** FP32, **1.11x-2.18x** W8A16, and **1.19x-4.18x** W4A16.
@@ -884,7 +880,7 @@ ORDER BY region ASC;
 **Rendered Rust** (`build/alien-render --lang rust`, semantics helper prelude elided):
 
 ```rust
-use exp::os as os;
+use os as os;
 
 /// Pure capability-injected AlienOS app (--caps none, zero ambient authority).
 pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
@@ -952,7 +948,7 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI (
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-1-light.svg"><img src="docs/assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-2-light.svg"><img src="docs/assets/browser/browser-2-light.svg" alt="AlienBrowser: AML vs Legacy Pipeline" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-3-light.svg"><img src="docs/assets/browser/browser-3-light.svg" alt="AlienBrowser: Tab Isolation Recycle" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-4-light.svg"><img src="docs/assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactive Update" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/browser/browser-4-light.svg"><img src="docs/assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactivity" width="390"></picture>
 </p>
 
 **Start here:** **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md)** · **[Interactive Demos](examples/alien_browser/README.md)**

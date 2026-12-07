@@ -174,7 +174,7 @@
                    (cat "  <title>" (xesc aria-title) "</title>")
                    (cat "  <desc>" (xesc desc) "</desc>")
                    (cat "  <style>text { font-family: " (font-sans) "; }</style>")
-                   (cat "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" (fmt1 panel-h)
+                   (cat "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" (fmt1 (f64 (fx- h 4)))
                         "\" rx=\"10\" fill=\"" (panel-bg) "\" stroke=\"" (border-color)
                         "\" stroke-width=\"1\"/>")))
            (all (append head (reverse body-rev) (list "</svg>"))))
@@ -815,11 +815,19 @@
       (cond
         ((fx= total 0) nil)
         ((and (fx> wins 0) (fx= losses 0))
-         (let ((win-seg (cat (str wins) "/" (str total) " B=8 wins" tie-tag)))
+         (let ((win-seg (cat (str wins) " of " (str total) " B=8 wins" tie-tag)))
            (cons t (if (fx> (len rstr) 0) (cat rstr " faster" mdot-sep win-seg) win-seg))))
         ((fx> wins 0)
-         (cons nil (cat "Alien faster " (str wins) "/" (str total) rtag
-                        mdot-sep "PyTorch " (str losses) "/" (str total))))
+         (cond
+           ((fx> losses wins)
+            (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag
+                           mdot-sep "Alien " (str wins) " of " (str total) rtag)))
+           ((fx> wins losses)
+            (cons nil (cat "Alien faster on " (str wins) " of " (str total) rtag
+                           mdot-sep "PyTorch " (str losses) " of " (str total) tie-tag)))
+           (t
+            (cons nil (cat "Alien " (str wins) " of " (str total) rtag
+                           mdot-sep "PyTorch " (str losses) " of " (str total) tie-tag)))))
         ((and (fx= losses 0) (fx> ties 0))
          (cons nil (cat "Parity on " (str ties) " of " (str total) " B=8 cells")))
         (t
@@ -911,7 +919,7 @@
                (s1 (scan-digits svg s0 n)))
           (if (and (fx> s1 s0) (fx< s1 n) (fx= (byte svg s1) 34))
             (let ((h (string-to-number (sub svg s0 s1))))
-              (if (pos-int-p h) h nil))
+              (if (and (fixnump h) (fx> h 0)) h nil))
             nil)))))
 
   ;; Tests whether txt is a valid non-negative decimal number matching [0-9]+(\.[0-9]+)?.
@@ -954,16 +962,29 @@
     (and (s/starts-with line "  <text x=\"193.0\" y=\"")
          (s/contains line "\" text-anchor=\"middle\"")))
 
-  ;; Updates the first outer card rect line's height attribute by delta while preserving all other lines.
-  (def- resp-shift-card-rect-loop (lines delta done acc)
+  ;; Replaces the numeric attribute value immediately following attr-pfx on line with new-val.
+  (def- resp-set-attr-val (line attr-pfx new-val)
+    (if (not (s/starts-with line attr-pfx))
+      line
+      (let* ((v0 (len attr-pfx))
+             (q (bytes-find-byte line v0 34)))
+        (if (fx<= q v0)
+          line
+          (let ((raw (sub line v0 q)))
+            (if (not (resp-decimal-str-p raw))
+              line
+              (cat attr-pfx new-val (sub line q (len line)))))))))
+
+  ;; Sets the first outer card rect line's height attribute to rect-h-str while preserving all other lines.
+  (def- resp-set-card-rect-loop (lines rect-h-str done acc)
     (if (null lines)
       (reverse acc)
       (let* ((ln (car lines))
              (pfx "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\""))
         (if (and (not done) (s/starts-with ln pfx))
-          (resp-shift-card-rect-loop (cdr lines) delta t
-            (cons (resp-shift-attr-val ln pfx delta) acc))
-          (resp-shift-card-rect-loop (cdr lines) delta done (cons ln acc))))))
+          (resp-set-card-rect-loop (cdr lines) rect-h-str t
+            (cons (resp-set-attr-val ln pfx rect-h-str) acc))
+          (resp-set-card-rect-loop (cdr lines) rect-h-str done (cons ln acc))))))
 
   ;; Shifts the trailing 1- or 2-line bottom badge pill right before </svg> down by delta, leaving badge-free cards intact.
   (def- resp-shift-badge-tail (lines delta)
@@ -991,20 +1012,24 @@
                        (cddr (cddr rev))))))))
         (t lines))))
 
-  ;; Pads one responsive 386px SVG from cur-h to target-h, growing the outer card and anchoring any bottom badge flush.
+  ;; Pads one responsive 386px SVG from cur-h to target-h, aligning the outer card height to target-h - 4 and anchoring any bottom badge flush.
   (def- resp-pad-svg-height (svg cur-h target-h)
-    (if (or (null cur-h) (null target-h) (fx<= target-h cur-h))
+    (if (or (not (fixnump cur-h)) (not (fixnump target-h)) (fx<= target-h 4) (fx< target-h cur-h))
       svg
       (let* ((lines (s/split-lines svg))
+             (rect-h-str (fmt1 (f64 (fx- target-h 4))))
              (old-hdr (cat "viewBox=\"0 0 386 " (str cur-h) "\" width=\"390\" height=\"" (str cur-h) "\""))
              (new-hdr (cat "viewBox=\"0 0 386 " (str target-h) "\" width=\"390\" height=\"" (str target-h) "\"")))
-        (if (or (null lines) (not (s/contains (car lines) old-hdr)))
-          svg
-          (let* ((delta (f64 (fx- target-h cur-h)))
-                 (head0 (s/replace-all (car lines) old-hdr new-hdr))
-                 (step1 (cons head0 (resp-shift-card-rect-loop (cdr lines) delta nil nil)))
-                 (step2 (resp-shift-badge-tail step1 delta)))
-            (cat (string-join step2 "\n") "\n"))))))
+        (cond
+          ((or (null lines) (not (s/contains (car lines) old-hdr))) svg)
+          ((fx= target-h cur-h)
+           (cat (string-join (cons (car lines) (resp-set-card-rect-loop (cdr lines) rect-h-str nil nil)) "\n") "\n"))
+          (t
+           (let* ((delta (f64 (fx- target-h cur-h)))
+                  (head0 (s/replace-all (car lines) old-hdr new-hdr))
+                  (step1 (cons head0 (resp-set-card-rect-loop (cdr lines) rect-h-str nil nil)))
+                  (step2 (resp-shift-badge-tail step1 delta)))
+             (cat (string-join step2 "\n") "\n")))))))
 
   ;; Computes the maximum integer SVG height across one list of (path . svg) entries.
   (def- resp-list-max-h (entries best)
