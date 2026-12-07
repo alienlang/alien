@@ -151,39 +151,44 @@
 ;; Keep fixtures, objects and the test signing key private, then remove them.
 
 ;; Run one examples/alienpic/mvc/ platform target and check expected output line or 42 exit token.
-(def- run-ap-target ((env runner) (label str) (flags (list str)) (file str) (expect str) (failed i64)) -> i64 (!io !exec)
-  (let* ((r (alien env nil (append flags (list "--file" file "--run" "main"))))
+(def- run-ap-target ((env runner) (dir str) (label str) (flags (list str)) (file str) (expect str) (failed i64)) -> i64 (!io !exec)
+  (let* ((r (alien env (list (cons "ALIEN_MVC_TEST_DIR" dir)) (append flags (list "--file" file "--run" "main"))))
          (ok (if (equal expect "42") (success-42 r) (and (fx= (at r 0) 0) (s/contains (at r 1) expect)))))
     (report label ok r failed)))
 
 ;; Exercise all 4 Universal AlienPic platforms (Web, AlienTouch, Desktop, AlienOS) + 4-platform sync E2E.
-(def- run-alienpic-universal ((env runner) (failed i64)) -> i64 (!io !exec)
+(def- run-alienpic-universal ((env runner) (dir str) (failed i64)) -> i64 (!io !exec)
   (->> failed
-    (run-ap-target env
+    (run-ap-target env dir
       "alienpic/mvc/web_app"
       (list "--acr" "--strict-types" "-O2")
       "examples/alienpic/mvc/web_app.aln"
       "[PASS] alienpic/mvc/web_app")
-    (run-ap-target env
+    (run-ap-target env dir
       "alienpic/mvc/touch_app"
       (list "--strict-types" "-O2")
       "examples/alienpic/mvc/touch_app.aln"
       "[PASS] alienpic/mvc/touch_app")
-    (run-ap-target env
+    (run-ap-target env dir
       "alienpic/mvc/desktop_app"
       (list "--strict-types" "-O2")
       "examples/alienpic/mvc/desktop_app.aln"
       "[PASS] alienpic/mvc/desktop_app")
-    (run-ap-target env
+    (run-ap-target env dir
       "alienpic/mvc/alienos_app"
       (list "-O2")
       "examples/alienpic/mvc/alienos_app.aln"
       "[PASS] alienpic/mvc/alienos_app")
-    (run-ap-target env
+    (run-ap-target env dir
       "alienpic/mvc/test_universal_alienpic"
       (list "-O2")
       "examples/alienpic/mvc/test_universal_alienpic.aln"
-      "42")))
+      "42")
+    (run-ap-target env dir
+      "alienpic/mvc/test_privacy_wh_ml"
+      (list "--acr" "-O2")
+      "examples/alienpic/mvc/test_privacy_wh_ml.aln"
+      "ALL PRIVACY+WH+ML TESTS PASSED!")))
 
 (def- run-tests ((env runner) (find str)) -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "alien-mvc"
@@ -192,9 +197,14 @@
              (b (run-suite env "mvc_p1a_test.aln" "-O1" a))
              (c (run-suite env "mvc_core_test.aln" "-O2" b))
              (d (run-suite env "mvc_core_test.aln" "-O1" c))
-             (neg (negative-cases)) (wasm (list "core" "changeset" "schema" "router" "universal" "sync"))
+             (neg (negative-cases)) (wasm (list "core" "changeset" "schema" "router" "universal" "sync" "privacy"))
              (e (run-negatives env dir neg d))
-             (f (run-wasm env dir wasm e))
+             (f0 (run-wasm env dir wasm e))
+             (f (let* ((obj (sh/path-join dir "privacy_policy.wasm"))
+                       (r (alien env nil (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
+                                           "--file" "lib/exp/privacy/policy.aln" "--out-obj" obj)))
+                       (ok (and (fx= (at r 0) 0) (sh/file-p obj) (fx> (sh/file-size obj) 0))))
+                  (report "wasm32-web privacy/policy.aln" ok r f0)))
              (g (run-smoke env dir find f))
              (h (run-acr env dir "mvc_p2a_test" "-O2" g))
              (i (run-acr env dir "mvc_stream_test" "-O2" h))
@@ -203,9 +213,9 @@
              (l (run-board env dir k))
              (m (run-acr env dir "mvc_universal_test" "-O2" l))
              (n (run-acr env dir "fuzz_mvc_adversarial_test" "-O2" m))
-             (o (run-alienpic-universal env n))
+             (o (run-alienpic-universal env dir n))
              (failed (run-cli env o))
-             (total (fx+ 19 (fx+ (len neg) (len wasm)))))
+             (total (fx+ 21 (fx+ (len neg) (len wasm)))))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
         (if (fx= failed 0) 0 1)))))
 
