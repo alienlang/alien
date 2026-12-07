@@ -32,6 +32,11 @@
   (defmacro fmax-v (x y) `(if (f64> ,x ,y) ,x ,y))
   ;; Inline branchless minimum of two f64 variables preserving raw-f64 calling convention.
   (defmacro fmin-v (x y) `(if (f64< ,x ,y) ,x ,y))
+  ;; Inline max(x, 0) that keeps a NaN x, so an indeterminate inf * 0 term reaches finite-ok instead of reading as 0.
+  (defmacro fpos-v (x) `(if (f64> ,x 0.0) ,x (if (f64= ,x ,x) 0.0 ,x)))
+  ;; c Phi(z) for finite c > 0 with p = Phi(z) evaluated only when used: below z = -37.5 Phi(z) enters the subnormal
+  ;; range, so the product is formed in log space as weighted-cdf-1 does.
+  (defmacro tail-mul (c p z) `(if (f64< ,z -37.5) (bs-exp (f64+ (bs-log ,c) (sb/log-norm-cdf ,z))) (f64* ,c ,p)))
   ;; Inline IEEE-754 finiteness test keeping parameter occurrences in direct f64 builtin context.
   (defmacro fin-v (x) `(f64= (f64- ,x ,x) 0.0))
   ;; Inline [lo, hi] clamp preserving raw-f64 calling convention.
@@ -393,10 +398,11 @@
   ;; Far-tail fallback for black-d12 when |d1| >= 1.7678 or |d2| >= 1.7678 (tail-called so black-d12 stays a leaf).
   (def- black-d12-far ((call bool) (a f64) (b f64) (d1 f64) (d2 f64)) -> f64
     (if (f64> a b)
-      (let* ((v0 (f64- (f64* b (norm-cdf-m (f64- 0.0 d2))) (f64* a (norm-cdf-m (f64- 0.0 d1)))))
+      (let* ((v0 (f64- (tail-mul b (norm-cdf-m (f64- 0.0 d2)) (f64- 0.0 d2))
+                       (tail-mul a (norm-cdf-m (f64- 0.0 d1)) (f64- 0.0 d1))))
              (otm (fmax-v v0 0.0)))
         (if call (f64+ (f64- a b) otm) otm))
-      (let* ((v0 (f64- (f64* a (norm-cdf-m d1)) (f64* b (norm-cdf-m d2))))
+      (let* ((v0 (f64- (tail-mul a (norm-cdf-m d1) d1) (tail-mul b (norm-cdf-m d2) d2)))
              (otm (fmax-v v0 0.0)))
         (if call otm (f64+ (f64- b a) otm)))))
 
@@ -437,7 +443,7 @@
     (let* ((gt (f64> a b))
            (hi (if gt (f64+ a 0.0) (f64+ b 0.0))) (lo (if gt (f64+ b 0.0) (f64+ a 0.0)))
            (s1 (if gt (f64- 0.0 d1) (f64+ d2 0.0))) (s2 (if gt (f64- 0.0 d2) (f64+ d1 0.0)))
-           (t-lo (f64* lo (norm-cdf-m s2))) (t-hi (f64* hi (norm-cdf-m s1)))
+           (t-lo (tail-mul lo (norm-cdf-m s2) s2)) (t-hi (tail-mul hi (norm-cdf-m s1) s1))
            (dhl (f64- hi lo)) (v0 (f64- t-lo t-hi)) (otm (fmax-v v0 0.0))
            (px (if (f64> sd 0.0) (if (eq call gt) (f64+ dhl otm) otm)
                  (let ((df (if call (f64- a b) (f64- b a)))) (fmax-v df 0.0))))
@@ -478,7 +484,41 @@
                 (sc (f64+ dhl (f64+ t-lo t-hi))) (rerr (f64- px target)))
            (not (f64> (fabs-v rerr) (f64+ (f64* 1e-9 target) (f64* 1.4210854715202004e-14 sc)))))))))
 
+  ;; log(e^hi - e^lo) given the gap x = hi - lo >= 0 rounded on its own: hi + log1p(-e^-x) above a unit gap, else
+  ;; lo + log(expm1(x)) with Kahan's expm1, so neither overflow nor cancellation of hi - lo enters.
+  (def- log-diff-exp ((hi f64) (lo f64) (x f64)) -> f64
+    (if (f64> x 1.0)
+      (f64+ hi (qm/log1p (f64- 0.0 (bs-exp (f64- 0.0 x)))))
+      (let ((u (bs-exp x)))
+        (f64+ lo (if (f64= u 1.0) (bs-log x) (bs-log (f64/ (f64* (f64- u 1.0) x) (bs-log u))))))))
+
+  ;; Black value from finite log legs la = log a, lb = log b and their separately rounded ratio lnfk when a leg
+  ;; overflowed binary64 or sd is +inf: every term is an exp of a log sum, so nothing reaches inf * 0 = NaN.
+  (def- black-log ((call bool) (la f64) (lb f64) (lnfk f64) (sd f64)) -> f64
+    (let* ((gt (f64> lnfk 0.0))
+           (fwd (if (eq call gt) (bs-exp (log-diff-exp (fmax-v la lb) (fmin-v la lb) (fabs-v lnfk))) 0.0)))
+      (cond
+        ((not (f64> sd 0.0)) fwd)
+        ((not (fin-v sd)) (bs-exp (if call la lb)))
+        (t (let* ((d1 (f64+ (f64/ lnfk sd) (f64* 0.5 sd))) (d2 (f64- d1 sd))
+                  (v0 (if gt
+                        (f64- (bs-exp (f64+ lb (sb/log-norm-cdf (f64- 0.0 d2))))
+                              (bs-exp (f64+ la (sb/log-norm-cdf (f64- 0.0 d1)))))
+                        (f64- (bs-exp (f64+ la (sb/log-norm-cdf d1))) (bs-exp (f64+ lb (sb/log-norm-cdf d2)))))))
+             (f64+ fwd (fpos-v v0)))))))
+
+  ;; Former flat-or-black vanilla value of discounted legs, kept for legs whose logs are not finite (NaN or inf inputs).
+  (def- black-legs ((call bool) (a f64) (b f64) (sd f64)) -> f64
+    (if (or (not (f64> sd 0.0)) (f64= a 0.0) (f64= b 0.0))
+      (let ((d (if call (f64- a b) (f64- b a)))) (fmax-v d 0.0))
+      (black call a b (log-ratio a b) sd)))
+
+  ;; Prices from finite log legs through black-log, else returns the precomputed fallback value.
+  (def- log-legs-value ((call bool) (la f64) (lb f64) (lnfk f64) (sd f64) (fallback f64)) -> f64
+    (if (and (fin-v la) (fin-v lb) (fin-v lnfk)) (black-log call la lb lnfk sd) fallback))
+
   ;; Unboxed private BS pricer shared by bs-price, bs-value and barrier pricing (shared bs-tab for both discount exps).
+  ;; A leg or sd that overflowed from finite logs is priced by black-log instead of clamping inf * 0 = NaN to zero.
   (def- bs-value-raw ((call bool) (s f64) (k f64) (tau f64) (r f64) (q f64) (sigma f64)) -> f64
     (let* ((tab (bs-tab))
            (a (f64* s (bs-exp-inline-t tab (f64- 0.0 (f64* q tau)))))
@@ -486,6 +526,9 @@
            (sd (f64* sigma (f64sqrt tau))))
       (cond
         ((not (f64> tau 0.0)) (let ((d (if call (f64- s k) (f64- k s)))) (fmax-v d 0.0)))
+        ((not (and (fin-v a) (fin-v b) (fin-v sd)))
+         (log-legs-value call (f64- (bs-log s) (f64* q tau)) (f64- (bs-log k) (f64* r tau))
+           (f64+ (log-ratio s k) (f64* (f64- r q) tau)) sd (black-legs call a b sd)))
         ((or (not (f64> sd 0.0)) (f64= a 0.0) (f64= b 0.0)) (let ((d (if call (f64- a b) (f64- b a)))) (fmax-v d 0.0)))
         (t (black call a b (log-ratio a b) sd)))))
 
@@ -544,9 +587,10 @@
            (n2 (if call (f64+ p2 0.0) (f64+ m2 0.0)))
            (px (cond
                  ((and (f64< d1s 0.0625) (f64< d2s 0.0625)) (black-d12 call a b d1 d2))
-                 ((f64> a b) (let ((otm (let ((v0 (f64- (f64* b m2) (f64* a m1)))) (fmax-v v0 0.0))))
+                 ((f64> a b) (let ((otm (let ((v0 (f64- (tail-mul b m2 (f64- 0.0 d2)) (tail-mul a m1 (f64- 0.0 d1)))))
+                                          (fmax-v v0 0.0))))
                                (if call (f64+ (f64- a b) otm) (f64+ otm 0.0))))
-                 (t (let ((otm (let ((v0 (f64- (f64* a p1) (f64* b p2)))) (fmax-v v0 0.0))))
+                 (t (let ((otm (let ((v0 (f64- (tail-mul a p1 d1) (tail-mul b p2 d2)))) (fmax-v v0 0.0))))
                       (if call (f64+ otm 0.0) (f64+ (f64- b a) otm))))))
            (sign (if call 1.0 -1.0))
            (rt (f64sqrt tau))
@@ -934,11 +978,15 @@
         ((not (and (fx>= steps 1) (fx<= steps 1000000))) (res/Err "bs-asian-geometric-price: steps must be in [1, 1000000]"))
         ((not (f64> tau 0.0)) (res/Ok (intrinsic kind s k)))
         (t (let* ((n (f64 steps))
-                  (mu (f64+ (bs-log s) (f64* (f64* (f64- (f64- r q) (f64* 0.5 (f64* sigma sigma))) tau) (f64/ (f64+ n 1.0) (f64* 2.0 n)))))
+                  (drift (f64* (f64* (f64- (f64- r q) (f64* 0.5 (f64* sigma sigma))) tau) (f64/ (f64+ n 1.0) (f64* 2.0 n))))
+                  (mu (f64+ (bs-log s) drift))
                   (var (f64* (f64* (f64* sigma sigma) tau) (f64/ (f64* (f64+ n 1.0) (f64+ (f64* 2.0 n) 1.0)) (f64* 6.0 (f64* n n)))))
                   (fwd (bs-exp (f64+ mu (f64* 0.5 var))))
                   (disc (bs-exp (f64- 0.0 (f64* r tau))))
-                  (sd (f64sqrt var)))
-             (finite-ok (if (f64> sd 0.0)
-                          (f64* disc (black (eq kind 'call) fwd k (log-ratio fwd k) sd))
-                          (f64* disc (intrinsic kind fwd k))))))))))
+                  (sd (f64sqrt var))
+                  (v (if (f64> sd 0.0) (black (eq kind 'call) fwd k (log-ratio fwd k) sd) (intrinsic kind fwd k))))
+             (finite-ok
+               (f64* disc
+                 (if (and (fin-v fwd) (fin-v sd)) v
+                   (log-legs-value (eq kind 'call) (f64+ mu (f64* 0.5 var)) (bs-log k)
+                     (f64+ (log-ratio s k) (f64+ drift (f64* 0.5 var))) sd v))))))))))
