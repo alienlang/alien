@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 167 fns, 0 structs | 6 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -622,6 +622,113 @@ func xarFmtDelim(open string, close_2 string, items XarStrList, unit string, tra
 		return alCat(open, "\n", xarFmtDelimItemsLoop(items, unit, trail, nil), close_2)
 	} else {
 		return alCat(open, stringJoin(items, ", "), close_2)
+	}
+}
+
+// Scan bytes of a rendered token to reject whitespace, commas, semicolons, and bracket delimiters.
+// local
+func xarSimpleScalarAtomLoop(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else {
+		cc := alAt(s, i)
+		if ((cc == 10) ||
+			(cc == 13) ||
+			(cc == 9) ||
+			(cc == 32) ||
+			(cc == 40) ||
+			(cc == 41) ||
+			(cc == 44) ||
+			(cc == 59) ||
+			(cc == 91) ||
+			(cc == 93) ||
+			(cc == 123) ||
+			(cc == 125)) {
+			return nil
+		} else {
+			return xarSimpleScalarAtomLoop(s, alWrap((i + 1)), n)
+		}
+	}
+}
+
+// True when S is a short (1..24 byte), single-line scalar token free of delimiters and whitespace.
+func xarSimpleScalarAtomP(s string) bool {
+	n := alLen(s)
+	return ((n > 0) && (n <= 24) && alTruthy(xarSimpleScalarAtomLoop(s, 0, n)))
+}
+
+// True when every rendered item in ITEMS satisfies `xar-simple-scalar-atom-p`.
+// local
+func xarAllSimpleScalarAtomsP(items XarStrList) bool {
+	if (items == nil) {
+		return true
+	} else if alTruthy(xarSimpleScalarAtomP(alHead(items))) {
+		return xarAllSimpleScalarAtomsP(alTail(items))
+	} else {
+		return nil
+	}
+}
+
+// Pack short scalar items onto indented lines up to PLIM columns per line, preserving commas and trailing-comma policy.
+// local
+func xarFmtDelimPackedLoop(items XarStrList, unit string, trail bool, plim int64, ulen int64, cur XarStrList, curLen int64, lines XarStrList) string {
+	if (items == nil) {
+		if (cur == nil) {
+			return bytesConcat(reverse(lines))
+		} else {
+			lastLine := alCat(unit, stringJoin(reverse(cur), ", "), func() any { if alTruthy(trail) { return ",\n" }; return "\n" }())
+			return bytesConcat(reverse(alCons(lastLine, lines)))
+		}
+	} else {
+		it := alHead(items)
+		rem := alTail(items)
+		ilen := alLen(it)
+		commaLen := func() any { if ((!(rem == nil)) || alTruthy(trail)) { return 1 }; return 0 }()
+		if (cur == nil) {
+			return xarFmtDelimPackedLoop(
+				rem,
+				unit,
+				trail,
+				plim,
+				ulen,
+				alCons(it, nil),
+				alWrap((ulen + ilen)),
+				lines,
+			)
+		} else {
+			candLen := alWrap((curLen + alWrap((2 + ilen))))
+			if (alWrap((candLen + commaLen)) <= plim) {
+				return xarFmtDelimPackedLoop(rem, unit, trail, plim, ulen, alCons(it, cur), candLen, lines)
+			} else {
+				line := alCat(unit, stringJoin(reverse(cur), ", "), ",\n")
+				return xarFmtDelimPackedLoop(
+					rem,
+					unit,
+					trail,
+					plim,
+					ulen,
+					alCons(it, nil),
+					alWrap((ulen + ilen)),
+					alCons(line, lines),
+				)
+			}
+		}
+	}
+}
+
+// Format OPEN + ITEMS + CLOSE like `xar-fmt-delim`, packing 4+ short scalar items onto compact wrapped lines.
+func xarFmtDelimPacked(open string, close_2 string, items XarStrList, unit string, trail bool, limit int64) string {
+	if (items == nil) {
+		return alCat(open, close_2)
+	} else if ((alTail(items) == nil) && (stringFind(alHead(items), "\n", 0) < 0)) {
+		return alCat(open, alHead(items), close_2)
+	} else if (!(alTruthy(xarListNeedsWrapP(items, alWrap((alLen(open) + alLen(close_2))), limit)))) {
+		return alCat(open, stringJoin(items, ", "), close_2)
+	} else if ((xarProperListLen(items) >= 4) && alTruthy(xarAllSimpleScalarAtomsP(items))) {
+		plim := func() any { if (limit > 80) { return 80 }; return limit }()
+		return alCat(open, "\n", xarFmtDelimPackedLoop(items, unit, trail, plim, alLen(unit), nil, 0, nil), close_2)
+	} else {
+		return alCat(open, "\n", xarFmtDelimItemsLoop(items, unit, trail, nil), close_2)
 	}
 }
 
@@ -1707,6 +1814,17 @@ func xarCoreMSymSlash(raw any, n any) any {
 		return -1
 	} else {
 		return xarLastSlashLoop(raw, 0, n, -1)
+	}
+}
+
+// Split an optional `alias/` qualifier from head symbol HN, returning `(values prefix bare)` with `""` when unqualified.
+func xarBareHead(hn string) (any, any) {
+	n := alLen(hn)
+	sl := xarCoreMSymSlash(hn, n)
+	if ((sl > 0) && (alWrap((sl + 1)) < n)) {
+		return alSub(hn, 0, sl), alSub(hn, alWrap((sl + 1)), n)
+	} else {
+		return "", hn
 	}
 }
 

@@ -780,7 +780,7 @@ function xarKtRenderQuoteList(xs, acc) {
     if ((acc === null)) {
       return "emptyList()";
     } else {
-      return xarFmtDelim("listOf(", ")", reverse(acc), "    ", null, 96n);
+      return xarFmtDelimPacked("listOf(", ")", reverse(acc), "    ", null, 96n);
     }
   } else if ((pairp(xs) && (!(symbolp(head(xs)) && al_eq(head(xs), sym("__xa_vec_lit")))))) {
     return xarKtRenderQuoteList(tail(xs), cons(xarKtRenderQuote(head(xs)), acc));
@@ -1389,7 +1389,7 @@ function xarKtRenderValuesExpr(vals) {
   } else if ((n === 3n)) {
     return ("Triple(" + head(vals) + ", " + head(tail(vals)) + ", " + nth(2n, vals) + ")");
   } else {
-    return xarFmtDelim("listOf(", ")", vals, "    ", null, 96n);
+    return xarFmtDelimPacked("listOf(", ")", vals, "    ", null, 96n);
   }
 }
 
@@ -1412,7 +1412,7 @@ function xarKtRenderQqList(xs, env, stbl, depth, acc) {
     if ((acc === null)) {
       return "emptyList()";
     } else {
-      return xarFmtDelim("listOf(", ")", reverse(acc), "    ", null, 96n);
+      return xarFmtDelimPacked("listOf(", ")", reverse(acc), "    ", null, 96n);
     }
   } else if (pairp(xs)) {
     return xarKtRenderQqList(tail(xs), env, stbl, depth, cons(xarKtRenderQq(head(xs), env, stbl, depth), acc));
@@ -1514,7 +1514,7 @@ function xarKtRenderStdBuiltin(hn, args, n, env, stbl) {
   } else if (((al_equal(hn, "list") || al_equal(hn, "vec") || al_equal(hn, "__xa_vec_lit")) && (n === 0n))) {
     return "emptyList()";
   } else if ((al_equal(hn, "list") || al_equal(hn, "vec") || al_equal(hn, "__xa_vec_lit"))) {
-    return xarFmtDelim("listOf(", ")", xarKtRenderExprList(args, env, stbl, null), "    ", null, 96n);
+    return xarFmtDelimPacked("listOf(", ")", xarKtRenderExprList(args, env, stbl, null), "    ", null, 96n);
   } else if ((al_equal(hn, "make-map") && (n === 0n))) {
     return "emptyMap()";
   } else if (al_equal(hn, "map")) {
@@ -1592,7 +1592,7 @@ function xarKtRenderBuiltinExpr(expr, env, stbl) {
   } else if (al_equal(hn, "__xar_t18b_dyn_call")) {
     return xarT18bKtDynCall(args, env, stbl);
   } else if (((!al_truthy(xarGoSpecialHeadP(hn))) && (!((xarEnvRmap(env).get(hn) ?? null) === null)))) {
-    return xarFmtDelim(
+    return xarFmtDelimPacked(
       (xarKtEnvLookup(hn, env, stbl) + "("),
       ")",
       xarKtRenderExprList(args, env, stbl, null),
@@ -1671,7 +1671,7 @@ function xarKtRenderBuiltinExpr(expr, env, stbl) {
       if ((!(sa === null))) {
         return sa;
       } else {
-        return xarFmtDelim(
+        return xarFmtDelimPacked(
           (xarKtEnvLookup(hn, env, stbl) + "("),
           ")",
           xarKtRenderExprList(args, env, stbl, null),
@@ -1722,13 +1722,13 @@ function xarKtRenderExpr(expr, env, stbl) {
     if ((vals === null)) {
       return "emptyList()";
     } else {
-      return xarFmtDelim("listOf(", ")", vals, "    ", null, 96n);
+      return xarFmtDelimPacked("listOf(", ")", vals, "    ", null, 96n);
     }
   } else if (pairp(expr)) {
     if (symbolp(head(expr))) {
       return xarKtRenderBuiltinExpr(expr, env, stbl);
     } else {
-      return xarFmtDelim(
+      return xarFmtDelimPacked(
         (xarKtWrapRecv(xarKtRenderExpr(head(expr), env, stbl)) + "("),
         ")",
         xarKtRenderExprList(tail(expr), env, stbl, null),
