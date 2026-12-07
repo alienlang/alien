@@ -87,7 +87,8 @@
   ;; [2^-16, 2^16) keeps its place, any other moves its peak into [1, 2), but never so far that its smallest lane
   ;; leaves the normal range: then the shift stops where that lane is 2^-1022 (peak up to 2^1023), so a slice holding
   ;; 1e-200 beside 1e200 loses no lane. A slice spanning more than 2045 binades puts its peak at 2^1023, flushing only
-  ;; lanes no double can hold beside it. With no pending row exponents (plain?), an in-range slice is not shifted.
+  ;; lanes no double can hold beside it; the rows that multiply such a slice make room for it (span-shift), so its
+  ;; peak needs no headroom of its own. With no pending row exponents (plain?), an in-range slice is not shifted.
   (def- slice-shift ((lo i64) (hi i64) (plain? bool)) -> i64
     (if (fx= hi -1000000) 0
       (let* ((aim (if (and (fx>= hi -16) (fx< hi 16)) 0 (fx- 0 hi))) (keep (fx- -1022 lo)) (g (if (fx> keep aim) keep aim)))
@@ -99,11 +100,56 @@
       (let ((a (l/f64-abs (at v i))))
         (min-abs v (fx+ i 1) n (if (and (f64> a 0.0) (or (f64= best 0.0) (f64< a best))) a best)))))
 
-  ;; The slice-shift of lanes i..n-1 from their own peak and smallest nonzero lane (0 when all are zero): a run of
-  ;; lanes holding 2^-1000 beside 2^500 keeps both, while a run spanning at most 1022 binades moves its peak into [1, 2).
-  (def- span-shift ((v f64-vec) (i i64) (n i64)) -> i64
+  ;; The rows of the next factor a panel row meets, for fitting the row's shift: the exponents of each row's smallest
+  ;; (lo) and largest (hi, -1000000 for an all-zero row) nonzero lanes, and its peak (pk). All are empty when the
+  ;; bounded span shift alone is safe.
+  (struct Fit (lo i64-vec) (hi i64-vec) (pk f64-vec))
+
+  ;; Smallest k with n <= p * 2^k.
+  (def- clog2 ((n i64) (p i64) (k i64)) -> i64 (if (fx<= n p) k (clog2 n (fx* p 2) (fx+ k 1))))
+
+  ;; Bounds (a, b) on the shift of lanes i..n-1, lane k meeting row k - s0 of the next factor: within them every lane
+  ;; stays finite, a lane meeting a nonzero row stays normal and so does its smallest product, and c such products at
+  ;; their peak (exact exponents, mantissas included) still sum below 2^1024. A lane meeting an all-zero row only has
+  ;; to stay finite; a stays -1000000 when no lane meets a nonzero row. bp bounds the products, bl the lanes.
+  (def- fit-bounds ((v f64-vec) (i i64) (n i64) (s0 i64) (f Fit) (a i64) (bp i64) (bl i64) (c i64)) -> (pair i64 i64)
+    (if (fx>= i n) (cons a (if (fx= c 0) bl (let ((w (fx- bp (clog2 c 1 0)))) (if (fx< w bl) w bl))))
+      (let ((x (at v i)) (k (fx- i s0)))
+        (if (f64= x 0.0) (fit-bounds v (fx+ i 1) n s0 f a bp bl c)
+          (let* ((e (c/tensor-expo2 x)) (top (at (fit-hi f) k)) (l (if (fx< (fx- 1023 e) bl) (fx- 1023 e) bl)))
+            (if (fx= top -1000000) (fit-bounds v (fx+ i 1) n s0 f a bp l c)
+              (let* ((bot (at (fit-lo f) k)) (la (fx- (fx- -1022 e) (if (fx< bot 0) bot 0)))
+                     (mm (f64* (c/tensor-shift (l/f64-abs x) (fx- 0 e)) (c/tensor-shift (at (fit-pk f) k) (fx- 0 top))))
+                     (lp (fx- (fx- 1023 (fx+ e top)) (if (f64< mm 2.0) 0 1))))
+                (fit-bounds v (fx+ i 1) n s0 f (if (fx> la a) la a) (if (fx< lp bp) lp bp) l (fx+ c 1)))))))))
+
+  ;; Shift of lanes i..n-1 (0 when all are zero) before they multiply the next factor f. The slice rule from their own
+  ;; peak and smallest lane comes first: a run spanning at most 1022 binades moves its peak into [1, 2). It then moves
+  ;; only as far as the fit bounds require, so no product with the factor flushes and no sum overflows; when the
+  ;; products span too much for any one shift, overflow is avoided first.
+  (def- span-shift ((v f64-vec) (i i64) (n i64) (f Fit)) -> i64
     (let ((p (l/vec-max-abs v i n 0.0)))
-      (if (f64= p 0.0) 0 (slice-shift (c/tensor-expo2 (min-abs v i n 0.0)) (c/tensor-expo2 p) nil))))
+      (if (f64= p 0.0) 0
+        (let ((g (slice-shift (c/tensor-expo2 (min-abs v i n 0.0)) (c/tensor-expo2 p) nil)))
+          (if (fx= (len (fit-hi f)) 0) g
+            (let* ((ab (fit-bounds v i n i f -1000000 1000000 1000000 0)) (a (car ab)) (b (cdr ab)))
+              (cond ((fx= a -1000000) g) ((fx> a b) b) ((fx< g a) a) ((fx> g b) b) (t g))))))))
+
+  ;; Fit data of every row r.. of m lanes of a core.
+  (def- core-rows ((d f64-vec) (m i64) (lo !i64-vec) (hi !i64-vec) (pk !f64-vec) (r i64)) -> Fit
+    (if (fx>= r (len lo)) (make-fit lo hi pk)
+      (let* ((s (fx* r m)) (n (fx+ s m)) (p (l/vec-max-abs d s n 0.0)))
+        (if (f64= p 0.0) (core-rows d m lo (put hi r -1000000) pk (fx+ r 1))
+          (core-rows d m (put lo r (c/tensor-expo2 (min-abs d s n 0.0))) (put hi r (c/tensor-expo2 p)) (put pk r p)
+            (fx+ r 1))))))
+
+  ;; Fit data of core i of cs as p rows, the next factor of the rows of v (p lanes each). It is empty when there is no
+  ;; core i, or when v and core i keep every nonzero lane inside [2^-300, 2^300): the bounded span shift alone then
+  ;; keeps every product within 2^-900..2^302.
+  (def- fit-rows ((v f64-vec) (cs (vec f64-vec)) (i i64) (p i64)) -> Fit
+    (if (or (fx>= i (len cs)) (not (or (unsafe-lane? v 0) (unsafe-lane? (at cs i) 0))))
+      (make-fit (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make 0 0.0))
+      (let ((d (at cs i))) (core-rows d (fx/ (len d) p) (i64-vec-make p 0) (i64-vec-make p 0) (f64-vec-make p 0.0) 0))))
 
   ;; Shifts of the right slices of a core without pending row exponents, from each slice's peak and smallest lane.
   (def- plain-shifts ((p f64-vec) (q f64-vec) (g !i64-vec) (k i64)) -> i64-vec
@@ -193,21 +239,12 @@
       (if (c/tensor-pow2-safe? p) (cons v 0)
         (let ((k (c/tensor-expo2 p))) (cons (c/tensor-scale-pow2 v (fx- 0 k)) k)))))
 
-  ;; Lifts a dot environment so its peak lies in [2^aim, 2^(aim+1)), returning it with the exponent taken out. It pairs
-  ;; the bond scales of two balanced trains, so its entries may span 2^1200; a high peak keeps the smallest of them
-  ;; normal while the next two products stay below 2^1000. An exact power-of-two shift, so in-range results are unchanged.
-  (def- lift ((v f64-vec) (aim i64)) -> (pair f64-vec i64)
-    (let ((p (l/vec-max-abs v 0 (len v) 0.0)))
-      (if (not (f64> p 0.0)) (cons v 0)
-        (let ((k (fx- (c/tensor-expo2 p) aim))) (if (fx= k 0) (cons v 0) (cons (c/tensor-scale-pow2 v (fx- 0 k)) k))))))
-
-  ;; Sum of the binary exponents of the peaks of mode i's two cores (0 past the last mode). Above 660 a whole-mode
-  ;; product could overflow, so the dot finishes in the per-entry wide loop from that mode on; at or below it the
-  ;; environment is lifted to 2^300 and the two-GEMM step stays below 2^1000.
-  (def- mode-peaks ((x TT) (y TT) (i i64)) -> i64
-    (if (fx>= i (len (tt-shape x))) 0
-      (let ((a (at (tt-cores x) i)) (b (at (tt-cores y) i)))
-        (fx+ (c/tensor-expo2 (l/vec-max-abs a 0 (len a) 0.0)) (c/tensor-expo2 (l/vec-max-abs b 0 (len b) 0.0))))))
+  ;; Exponent c that moves an environment back into [2^-300, 2^300) by the exact shift 2^-c: c = ceil((lo + hi) / 2)
+  ;; for nonzero lanes spanning 2^lo..2^hi, so every lane lands in the band when they span fewer than 600 binades;
+  ;; -1000000 when they span more and no single shift fits them all.
+  (def- center ((v f64-vec)) -> i64
+    (let ((hi (c/tensor-expo2 (l/vec-max-abs v 0 (len v) 0.0))) (lo (c/tensor-expo2 (min-abs v 0 (len v) 0.0))))
+      (if (fx< (fx- hi lo) 600) (floor-div (fx+ (fx+ lo hi) 1) 2) -1000000)))
 
   ;; Restores a scalar from balanced units, failing only when the true value overflows.
   (def- restore ((v f64) (e i64) (what str)) -> (r/Result f64 str)
@@ -297,17 +334,17 @@
         (pick-slices x ix (fx+ i 1)
           (cons (select-slice (at (tt-cores x) i) (f64-vec-make (fx* p b) 0.0) 0 p (at ix i) (at (tt-shape x) i) b) acc)))))
 
-  ;; Moves a running row whose peak left [2^-16, 2^16) by its bounded span shift, returning it with the exponent taken
-  ;; out: a narrow row lands in [1, 2), so the row times a balanced core whose peak reaches 2^1023 stays finite.
-  (def- row-renorm ((v f64-vec)) -> (pair f64-vec i64)
-    (let ((g (span-shift v 0 (len v)))) (if (fx= g 0) (cons v 0) (cons (c/tensor-scale-pow2 v g) (fx- 0 g)))))
+  ;; Moves a running row by its bounded span shift, fitted to the next slice f, returning it with the exponent taken
+  ;; out: a narrow row lands in [1, 2) unless its product with that slice would flush or overflow.
+  (def- row-renorm ((v f64-vec) (f Fit)) -> (pair f64-vec i64)
+    (let ((g (span-shift v 0 (len v) f))) (if (fx= g 0) (cons v 0) (cons (c/tensor-scale-pow2 v g) (fx- 0 g)))))
 
-  ;; Contracts the balanced slices from left to right, renormalizing the running row whenever it leaves 2^-16..2^16.
+  ;; Contracts the balanced slices from left to right, renormalizing the running row against each next slice.
   (def- eval-loop ((rs i64-vec) (cs (vec f64-vec)) (i i64) (a l/Matrix) (e i64) (lim c/TensorLimits)) -> (r/Result f64 str)
     (if (fx>= i (len cs)) (restore (at (l/matrix-data a) 0) e "tt: entry overflow")
       (let ((p (at rs i)) (b (at rs (fx+ i 1))))
         (m/let-result (r/Ok r/Err) ((next (gemm a (l/make-matrix p b (at cs i)) lim)))
-          (let ((q (row-renorm (l/matrix-data next))))
+          (let ((q (row-renorm (l/matrix-data next) (fit-rows (l/matrix-data next) cs (fx+ i 1) b))))
             (eval-loop rs cs (fx+ i 1) (l/make-matrix 1 b (car q)) (fx+ e (cdr q)) lim))))))
 
   ;; Evaluates a single entry in compressed space, independent of the dense volume; only the selected slices are
@@ -319,26 +356,29 @@
           (let ((p (balance-cores (i64-vec-make (len sh) 1) rs (pick-slices x ix 0 nil) 0 (i64-vec-make 1 0) nil)))
             (eval-loop rs (car p) 0 (l/make-matrix 1 1 (f64-vec-make 1 1.0)) (cdr p) lim))))))
 
-  ;; True when some lane is nonzero and outside [2^-300, 2^300): only then can a row need renormalizing.
+  ;; True when some lane is nonzero and outside [2^-300, 2^300): only then can a row need renormalizing. A lane lies
+  ;; inside exactly when its square lies in [2^-600, 2^600), so each costs one product and two comparisons (a square
+  ;; below 2^-600 is unsafe unless the lane is zero).
   (def- unsafe-lane? ((d f64-vec) (i i64)) -> bool
     (and (fx< i (len d))
-      (let* ((x (at d i)) (a (if (f64< x 0.0) (f64- 0.0 x) x)))
-        (or (and (f64> a 0.0) (or (f64< a 4.909093465297727e-91) (not (f64< a 2.037035976334486e+90))))
-          (unsafe-lane? d (fx+ i 1))))))
+      (let* ((x (f64-vec-ref d i)) (s (f64* x x)))
+        (if (f64< s 2.409919865102884e-181) (or (not (f64= x 0.0)) (unsafe-lane? d (fx+ i 1)))
+          (or (not (f64< s 4.149515568880993e+180)) (unsafe-lane? d (fx+ i 1)))))))
 
-  ;; Exponent of each row of b lanes: a row whose peak left 2^-16..2^16 moves into [1, 2) by the bounded span shift,
-  ;; so its smallest nonzero lane never leaves the normal range (a wide row such as [2^-1022, 2^478] keeps its place).
-  ;; Once a panel needs renormalizing, every narrow row is kept near 1, so its small lanes keep headroom.
-  (def- row-shifts ((d f64-vec) (out !i64-vec) (r i64) (b i64)) -> i64-vec
+  ;; Exponent of each row of b lanes before the panel multiplies the core f describes: a row whose peak
+  ;; left 2^-16..2^16 moves into [1, 2) by the bounded span shift, so its smallest nonzero lane never leaves the normal
+  ;; range (a wide row such as [2^-1022, 2^478] keeps its place), and any row moves further when its products with that
+  ;; core would flush or overflow. Once a panel needs renormalizing, every narrow row is kept near 1.
+  (def- row-shifts ((d f64-vec) (out !i64-vec) (r i64) (b i64) (f Fit)) -> i64-vec
     (if (fx>= r (len out)) out
-      (let ((g (span-shift d (fx* r b) (fx+ (fx* r b) b))))
-        (row-shifts d (if (fx= g 0) out (put out r (fx- 0 g))) (fx+ r 1) b))))
+      (let ((g (span-shift d (fx* r b) (fx+ (fx* r b) b) f)))
+        (row-shifts d (if (fx= g 0) out (put out r (fx- 0 g))) (fx+ r 1) b f))))
 
-  ;; True when core i exists and its peak reaches 2^300 (a balanced wide slice): a panel row inside 2^-300..2^300
-  ;; could still overflow against it, so the panel is renormalized row by row before that product.
+  ;; True when core i exists and holds a nonzero lane outside [2^-300, 2^300): a balanced wide slice keeps its smallest
+  ;; lane near 2^-1022 even when its peak stays below 2^300, so a panel row inside 2^-300..2^300 could still underflow
+  ;; or overflow against it, and the panel is renormalized row by row before that product.
   (def- wide-core? ((x TT) (i i64)) -> bool
-    (and (fx< i (len (tt-cores x)))
-      (let ((d (at (tt-cores x) i))) (not (f64< (l/vec-max-abs d 0 (len d) 0.0) 2.037035976334486e+90)))))
+    (and (fx< i (len (tt-cores x))) (unsafe-lane? (at (tt-cores x) i) 0)))
 
   ;; Divides every lane by 2^k of its row.
   (def- apply-rows ((d f64-vec) (ks i64-vec) (out !f64-vec) (i i64) (b i64)) -> f64-vec
@@ -355,21 +395,27 @@
       (dense-restore d ex e (put out i (c/tensor-shift (at d i) (if (fx= (len ex) 0) e (fx+ e (at ex i))))) (fx+ i 1))))
 
   ;; Contracts complete prefix panels in place of recomputing each dense entry separately. Rows never mix, so each row
-  ;; keeps its own binary exponent (ex, empty while all are zero) and is renormalized alone when it leaves the range.
+  ;; keeps its own binary exponent (ex, empty while all are zero) and is renormalized alone when it leaves the range or
+  ;; the next core holds an extreme lane. The last panel meets no further core, so it goes straight to the restore.
   (def- dense-loop ((x TT) (i i64) (prefix i64) (data f64-vec) (ex i64-vec) (e i64) (lim c/TensorLimits))
     -> (r/Result c/Tensor str)
     (let ((sh (tt-shape x)))
       (if (fx>= i (len sh))
         (let ((out (if (fx= (len ex) 0) (c/tensor-scale-pow2 data e) (dense-restore data ex e (f64-vec-make (len data) 0.0) 0))))
           (if (l/f64-vec-all-finite-p out) (c/tensor-new sh out lim) (r/Err "tt: dense expansion overflow")))
-        (let* ((rs (tt-ranks x)) (p (at rs i)) (w (at sh i)) (b (at rs (fx+ i 1))) (rows (fx* prefix w)))
+        (let* ((rs (tt-ranks x)) (p (at rs i)) (w (at sh i)) (b (at rs (fx+ i 1))) (rows (fx* prefix w))
+               (last? (fx= (fx+ i 1) (len sh))))
           (m/let-result (r/Ok r/Err) ((a (gemm (l/make-matrix prefix p data)
                                           (l/make-matrix p (fx* w b) (at (tt-cores x) i)) lim)))
-            (if (and (fx= (len ex) 0) (not (unsafe-lane? (l/matrix-data a) 0)) (not (wide-core? x (fx+ i 1))))
-              (dense-loop x (fx+ i 1) rows (l/matrix-data a) ex e lim)
-              (let ((ks (row-shifts (l/matrix-data a) (i64-vec-make rows 0) 0 b)))
-                (dense-loop x (fx+ i 1) rows (apply-rows (l/matrix-data a) ks (f64-vec-make (fx* rows b) 0.0) 0 b)
-                  (row-expos ex ks (i64-vec-make rows 0) 0 w) e lim))))))))
+            (let ((ad (l/matrix-data a)))
+              (cond
+                ((and (fx= (len ex) 0) (or last? (and (not (unsafe-lane? ad 0)) (not (wide-core? x (fx+ i 1))))))
+                 (dense-loop x (fx+ i 1) rows ad ex e lim))
+                (last? (dense-loop x (fx+ i 1) rows ad (row-expos ex (i64-vec-make rows 0) (i64-vec-make rows 0) 0 w)
+                         e lim))
+                (t (let ((ks (row-shifts ad (i64-vec-make rows 0) 0 b (fit-rows ad (tt-cores x) (fx+ i 1) b))))
+                     (dense-loop x (fx+ i 1) rows (apply-rows ad ks (f64-vec-make (fx* rows b) 0.0) 0 b)
+                       (row-expos ex ks (i64-vec-make rows 0) 0 w) e lim))))))))))
 
   ;; Materializes an explicit dense tensor, rejecting an oversized expansion before contraction. The first core's rows
   ;; are the first prefix panel, so a row outside 2^-300..2^300 is renormalized before the first product too.
@@ -378,7 +424,7 @@
       (if (fx> n (cap lim)) (r/Err "tt: dense expansion exceeds matrix cap")
         (let* ((bx (balanced x)) (b (car bx)) (w (at (tt-shape x) 0)) (r (at (tt-ranks x) 1)) (d0 (at (tt-cores b) 0)))
           (if (not (or (unsafe-lane? d0 0) (wide-core? b 1))) (dense-loop b 1 w d0 (i64-vec-make 0 0) (cdr bx) lim)
-            (let ((ks (row-shifts d0 (i64-vec-make w 0) 0 r)))
+            (let ((ks (row-shifts d0 (i64-vec-make w 0) 0 r (fit-rows d0 (tt-cores b) 1 r))))
               (dense-loop b 1 w (apply-rows d0 ks (f64-vec-make (len d0) 0.0) 0 r) ks (cdr bx) lim)))))))
 
   ;; Advances the two-train environment of an ordinary mode via two GEMMs, requiring O(n*r^3) arithmetic.
@@ -402,9 +448,14 @@
   (struct Wide (xm f64-vec) (xe i64-vec) (em f64-vec) (ee i64-vec) (ym f64-vec) (ye i64-vec) (a i64) (b i64) (n i64)
     (ar i64) (br i64))
 
+  ;; True when |v| lies in [2^-16, 2^16), the range a wide-loop accumulator is kept in.
+  (def- near-one? ((v f64)) -> bool
+    (let ((a (l/f64-abs v))) (and (not (f64< a 1.52587890625e-05)) (f64< a 65536.0))))
+
   ;; Sum over (alpha, beta, j) = u of the terms of environment entry (p, q), each a product of three mantissas at its
-  ;; own exponent, held at the exponent of the largest term so far (-1000000 while empty): only a term negligible
-  ;; beside a larger term of the same entry is rounded away.
+  ;; own exponent. The sum so far is a mantissa acc kept in [2^-16, 2^16) at exponent ea, and ea returns to the empty
+  ;; sentinel -1000000 whenever the terms so far cancel exactly, so a later small term is measured against what is
+  ;; left: only a term negligible beside the running sum is rounded away.
   (def- entry-sum ((w Wide) (p i64) (q i64) (u i64) (acc f64) (ea i64)) -> (pair f64 i64)
     (let ((b (wide-b w)) (n (wide-n w)))
       (if (fx>= u (fx* (fx* (wide-a w) b) n)) (cons acc ea)
@@ -412,11 +463,14 @@
                (xi (fx+ (fx* (fx+ (fx* al n) j) (wide-ar w)) p)) (yi (fx+ (fx* (fx+ (fx* be n) j) (wide-br w)) q))
                (ei (fx+ (fx* al b) be)) (mv (f64* (f64* (at (wide-xm w) xi) (at (wide-em w) ei)) (at (wide-ym w) yi))))
           (if (f64= mv 0.0) (entry-sum w p q (fx+ u 1) acc ea)
-            (let ((te (fx+ (fx+ (at (wide-xe w) xi) (at (wide-ee w) ei)) (at (wide-ye w) yi))))
-              (cond
-                ((fx= ea -1000000) (entry-sum w p q (fx+ u 1) mv te))
-                ((fx> te ea) (entry-sum w p q (fx+ u 1) (f64+ (c/tensor-shift acc (fx- ea te)) mv) te))
-                (t (entry-sum w p q (fx+ u 1) (f64+ acc (c/tensor-shift mv (fx- te ea))) ea)))))))))
+            (let* ((te (fx+ (fx+ (at (wide-xe w) xi) (at (wide-ee w) ei)) (at (wide-ye w) yi)))
+                   (top (if (fx> te ea) te ea))
+                   (s (cond ((fx= ea -1000000) mv)
+                            ((fx> te ea) (f64+ (c/tensor-shift acc (fx- ea te)) mv))
+                            (t (f64+ acc (c/tensor-shift mv (fx- te ea))))))
+                   (k (if (or (f64= s 0.0) (near-one? s)) 0 (c/tensor-expo2 s))))
+              (if (f64= s 0.0) (entry-sum w p q (fx+ u 1) 0.0 -1000000)
+                (entry-sum w p q (fx+ u 1) (c/tensor-shift s (fx- 0 k)) (fx+ top k)))))))))
 
   ;; Every entry of the next environment as a mantissa sum with its own exponent (0 for an empty entry).
   (def- wide-entries ((w Wide) (o i64) (m !f64-vec) (k !i64-vec)) -> (pair f64-vec i64-vec)
@@ -430,8 +484,8 @@
            (rr (l/checked-mul-max ar br (cap lim))))
       (if (or (fx< abn 0) (fx< rr 0)) -1 (l/checked-mul-max abn rr wk))))
 
-  ;; Finishes the dot from the first mode whose cores carry wide slices (peak sum above 660), holding the environment
-  ;; as per-entry mantissas em and exponents ee: a large lane of one train meets only the lanes it multiplies, and no
+  ;; Finishes the dot from the first mode whose environment or cores hold an extreme lane, holding the environment as
+  ;; per-entry mantissas em and exponents ee: a large lane of one train meets only the lanes it multiplies, and no
   ;; entry is ever aligned with another, so none is flushed beside a larger one and a true overflow is reported.
   (def- wide-loop ((x TT) (y TT) (i i64) (em f64-vec) (ee i64-vec) (e i64) (lim c/TensorLimits)) -> (r/Result f64 str)
     (if (fx>= i (len (tt-shape x))) (restore (at em 0) (fx+ e (at ee 0)) "tt: dot overflow")
@@ -445,17 +499,23 @@
                         (f64-vec-make (fx* ar br) 0.0) (i64-vec-make (fx* ar br) 0))))
             (wide-loop x y (fx+ i 1) (car out) (cdr out) e lim))))))
 
-  ;; Advances the two-train environment mode by mode (s is the peak sum of mode i) via two GEMMs, lifting it to 2^300
-  ;; after every mode with its exponent accumulating in e (to 2^0 before a wide mode, never lower, so the lift cannot
-  ;; flush lanes of the next y core); from the first wide mode on, the per-entry wide loop finishes the dot.
-  (def- dot-loop ((x TT) (y TT) (i i64) (s i64) (env l/Matrix) (e i64) (lim c/TensorLimits)) -> (r/Result f64 str)
-    (cond
-      ((fx>= i (len (tt-shape x))) (restore (at (l/matrix-data env) 0) e "tt: dot overflow"))
-      ((fx> s 660) (let ((d (l/matrix-data env))) (wide-loop x y i d (i64-vec-make (len d) 0) e lim)))
-      (t (let ((ar (at (tt-ranks x) (fx+ i 1))) (br (at (tt-ranks y) (fx+ i 1))))
-           (m/let-result (r/Ok r/Err) ((next (narrow-step x y i env lim)))
-             (let* ((s2 (mode-peaks x y (fx+ i 1))) (q (lift next (if (fx> s2 660) 0 300))))
-               (dot-loop x y (fx+ i 1) s2 (l/make-matrix ar br (car q)) (fx+ e (cdr q)) lim)))))))
+  ;; Advances the two-train environment mode by mode via two GEMMs only while the environment and both cores of the
+  ;; mode keep every nonzero lane inside [2^-300, 2^300), where no product can overflow or underflow. An environment
+  ;; that leaves the band is moved back by an exact power of two (its exponent kept in e) when its lanes span fewer
+  ;; than 600 binades. Otherwise, and from the first mode with an extreme lane, the per-entry wide loop finishes the
+  ;; dot from the unshifted environment, so no lane is flushed before it.
+  (def- dot-loop ((x TT) (y TT) (i i64) (env l/Matrix) (e i64) (lim c/TensorLimits)) -> (r/Result f64 str)
+    (let ((d (l/matrix-data env)))
+      (cond
+        ((fx>= i (len (tt-shape x))) (restore (at d 0) e "tt: dot overflow"))
+        ((or (unsafe-lane? (at (tt-cores x) i) 0) (unsafe-lane? (at (tt-cores y) i) 0) (unsafe-lane? d 0))
+         (wide-loop x y i d (i64-vec-make (len d) 0) e lim))
+        (t (m/let-result (r/Ok r/Err) ((next (narrow-step x y i env lim)))
+             (let ((rows (at (tt-ranks x) (fx+ i 1))) (cols (at (tt-ranks y) (fx+ i 1)))
+                   (k (if (unsafe-lane? next 0) (center next) 0)))
+               (if (fx= k -1000000) (wide-loop x y (fx+ i 1) next (i64-vec-make (len next) 0) e lim)
+                 (dot-loop x y (fx+ i 1) (l/make-matrix rows cols (c/tensor-scale-pow2 next (fx- 0 k))) (fx+ e k)
+                   lim))))))))
 
   ;; Tests shape equality in packed form without materializing an index list.
   (def- same-shape? ((a i64-vec) (b i64-vec) (i i64)) -> bool
@@ -468,8 +528,7 @@
     (m/let-result (r/Ok r/Err) ((_ (checked x lim)) (_ (checked y lim)))
       (if (not (same-shape? (tt-shape x) (tt-shape y) 0)) (r/Err "tt: dot shape mismatch")
         (let ((bx (balanced x)) (by (balanced y)))
-          (dot-loop (car bx) (car by) 0 (mode-peaks (car bx) (car by) 0) (l/make-matrix 1 1 (f64-vec-make 1 1.0))
-            (fx+ (cdr bx) (cdr by)) lim)))))
+          (dot-loop (car bx) (car by) 0 (l/make-matrix 1 1 (f64-vec-make 1 1.0)) (fx+ (cdr bx) (cdr by)) lim)))))
 
   ;; Combines interior ranks while keeping both endpoint ranks equal to one.
   (def- sum-ranks ((a i64-vec) (b i64-vec) (out !i64-vec) (i i64)) -> i64-vec
