@@ -296,6 +296,11 @@ Every control frame is a single newline-terminated ASCII line (no `\r`/`\n`, bou
     - `VIT_GEMM <a> <b> <d> <bias> <aux> <ws> <M> <N> <K> <ta> <tb> <epilogue>`: shape-tuned cuBLASLt GEMM (`D[M,N] = op(A) op(B)`) with epilogues `none`, `bias`, `gelu_bias`, `gelu_aux_bias`, or `dgelu_bgrad` (256-byte aligned `f32` or `bf16` tensors; caller-owned workspace `ws`).
 11. **Static-Weight Inference Tuning (`ALIEN_ML_STATIC_WEIGHTS=1`, `ext/ml/rt_cuda_skinny_gemm.h`)**:
     - Setting `ALIEN_ML_STATIC_WEIGHTS=1` opts in to declaring that every FP32 `[N, K]` `B` weight operand of a packed `XFORM_GEMM` (`M > 8`) is immutable after its first use. The prefill tuner may then cache a transposed K-major copy `wt[K, N]` (`N * K * 4` bytes of device memory outside slot accounting, keyed by `(slot, gen, dev_ptr)`) and benchmark/dispatch an NN cuBLASLt GEMM alongside TN and NT candidates. Freed or reallocated slots never reuse a stale copy, and retired copies are freed on the next eager call once no CUDA Graph is live.
+12. **Fused BF16/FP16 GEMM + Bias + SiLU (`ALIEN_ML_FUSED_SILU_GEMM`, `ext/ml/rt_cublaslt.h`)**:
+    - Controls dispatch of the 12 single-pass `sm_80` `mma.sync.m16n8k16` kernels (`32x64`, `64x64`, and `128x128` tiles across `bf16`/`f16` and `NN`/`NT`) for `LT_GEMM silu_bias` (`ta=0`, `K % 16 == 0`, `N % 8 == 0`, `grid_x <= 2^31-1`, `grid_y <= 65535`):
+      - `ALIEN_ML_FUSED_SILU_GEMM=0`: disables the fused kernel and always uses cuBLASLt + in-place SiLU.
+      - `ALIEN_ML_FUSED_SILU_GEMM=1` (or unset): default heuristic; uses the fused kernel for small launch-bound MLPs (`M <= 512 && K <= 512 && M * N <= 524,288`) and large shallow-K outputs (`M * N > 8,388,608 && K <= 256`), falling back to cuBLASLt + SiLU for wide-N, medium L2-resident, or deep-K compute-bound shapes and any shape whose grid exceeds CUDA limits.
+      - `ALIEN_ML_FUSED_SILU_GEMM=2`: forces the fused kernel for every eligible shape whose grid fits within CUDA limits (`grid_x <= 2^31-1`, `grid_y <= 65535`); shapes exceeding those limits or ineligible (`ta=1`, `K % 16 != 0`, `N % 8 != 0`, `f32`) fall back to cuBLASLt + SiLU.
 
 ### 5.3 Storage Ownership, Epochs, Donation Liveness & Failure Semantics
 
