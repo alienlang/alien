@@ -2737,6 +2737,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/gopt/alien_arm.aln",
+        "bench/gopt/run.aln",
         "bench/bvp_colloc/alien_arm.aln",
         "bench/bvp_colloc/run.aln",
         "bench/sat/run.aln",
@@ -2930,8 +2932,8 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
-        "tests/exp_specfn_test.aln",
-        "tests/exp_specfn_edge_test.aln",
+        "tests/exp_gopt_cmaes_test.aln",
+        "tests/exp_gopt_cmaes_edge_test.aln",
         "tests/exp_quad_cubature_test.aln",
         "tests/exp_quad_cubature_edge_test.aln",
         "tests/exp_bvp_colloc_test.aln",
@@ -4103,6 +4105,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-geodesy-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["geodesy"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-gopt-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["gopt"]),
             EnvS,
             Wd,
             nil
