@@ -20,36 +20,40 @@
 ;; Changes ownership only for an active object at the storm replacement epoch. Return -1 on rejection.
 (def xa-k4-rebind-source ()
   '(def k4_obj_rebind ((objs (slice u8 mut)) (slot i64) (owner i64)) -> i64
-     (if (or (< (len objs) (sizeof ObjEntry)) (< owner 0) (> owner 4294967295))
+     (if (or (< owner 0) (> owner 4294967295) (< slot 0) (>= slot (sar (len objs) 4)))
        (return -1))
-     ;; ObjEntry is 16 bytes. The unsigned comparison also rejects negative slots.
-     (if (u>= slot (shr (len objs) 4)) (return -1))
      (let ((off i64 (* slot (sizeof ObjEntry))))
        (if (!= (field-get ObjEntry state objs off) 1) (return -1))
        (if (!= (field-get ObjEntry obj-epoch objs off) 2) (return -1))
        (field-put! ObjEntry owner-dom objs off owner)
        (return 0))))
 
-;; Advances an aligned physical-page cursor if the entire next 4 KiB frame fits in the guest RAM limit.
+;; Advances an aligned physical-page cursor if the entire next 4 KiB frame fits in [4096, limit] (never allocates page 0).
 (def xa-k4-alloc-source ()
   '(def k4_alloc_page ((cursor (slice u8 mut)) (limit i64)) -> i64
      (if (or (< (len cursor) 8) (< limit 4096)) (return -1))
      (let ((page i64 (load-u64 cursor 0)))
-       (if (or (< page 0) (!= (bit-and page 4095) 0) (> page (- limit 4096)))
+       (if (or (< page 4096) (!= (bit-and page 4095) 0) (> page (- limit 4096)))
          (return -1))
        (put-u64! cursor 0 (+ page 4096))
        (return page))))
 
-;; Installs one checked x86-64 PTE, allowing only aligned 52-bit addresses and P/W/U/NX flags.
+;; Installs one checked x86-64 PTE/directory entry: requires 4 KiB alignment, non-null address strictly below
+;; K4_RAM (32 MiB = 33554432), and only P/W/U/NX flags (or an all-zero unmap). Permits P|W[|U] without NX
+;; because x86-64 non-leaf directory pointers (PML4E/PDPTE/PDE) must clear NX so leaf PT[0] can execute;
+;; leaf-level W^X (PT[0] R+X, PT[1..2] RW+NX) is enforced by build_domain and audited at READY by kvm_host.c.
 (def xa-k4-pte-source ()
   '(def k4_write_pte ((table (slice u8 mut)) (index i64) (address i64) (flags i64)) -> i64
-     (if (or (u>= index 512) (!= (bit-and address 4503599627366400) address)
+     (if (or (< index 0) (>= index 512) (>= index (sar (len table) 3))
+             (!= (bit-and address 4503599627366400) address)
+             (>= address 33554432)
              (!= (bit-and flags 9223372036854775800) 0))
        (return -1))
-     (let ((off i64 (* index 8)))
-       (if (< (len table) (+ off 8)) (return -1))
-       (put-u64! table off (bit-or address flags))
-       (return 0))))
+     (if (= (bit-and flags 1) 0)
+       (if (!= (bit-or address flags) 0) (return -1))
+       (if (= address 0) (return -1)))
+     (put-u64! table (* index 8) (bit-or address flags))
+     (return 0)))
 
 ;; Exposes direct SysV entry points into one position-independent ELF byte blob without rewriting any rel32 calls.
 (def xa-k4-leaf-symbols (routines labels first end acc)
@@ -63,12 +67,14 @@
           (cat acc ".globl " name "\n.type " name ", @function\n.set " name
                ", .Lk4_typed_blob + " (str (- addr 4194304)) "\n"))))))
 
-;; Emits only verified capability code; both the unused ELF entry and the guest bounds trap use UD2.
+;; Emits only verified capability code plus x86-64 & AArch64 MIR dumps for `--strict-unpriv` verification;
+;; both the unused ELF entry and the guest bounds trap use UD2.
 (def xa-k4-emit-leaves () !fs-rw
   (let* ((src (append (xa-k4-cap-source (xa-os-s-kernel-mod-src) nil)
                       (list (xa-k4-rebind-source) (xa-k4-alloc-source) (xa-k4-pte-source))))
          (routines (xa-air-rt-s-expand-mod src))
          (m (xa-os-kvm-build-mod routines "inline-opt-align"))
+         (m-a64 (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "aarch64") 64)))
          (labels (xa-os-s-build-labels routines (map)))
          (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
          (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))
@@ -79,6 +85,8 @@
          (final-labels (nth 4 core))
          (symbols (xa-k4-leaf-symbols routines final-labels (xa-lbl-get-val "_start" final-labels)
                     (xa-lbl-get-val "rt_prim_oob" final-labels) "")))
+    (xa-os-s-dump-x64-mir m labels nil nil "kvm_leaves_x64.mir")
+    (xa-os-s-dump-a64-mir m-a64 labels "kvm_leaves_a64.mir")
     (xa-write-elf-raw "kvm_leaves.elf" (cons (nth 1 core) (car core)))
     (write-file "kvm_leaves.S"
       (cat ".section .k4_typed,\"ax\",@progbits\n.p2align 5\n.Lk4_typed_blob:\n"
@@ -95,7 +103,11 @@
 #include <string.h>
 #include <stddef.h>
 
+extern int64_t obj_init(void *, int64_t, int64_t, int64_t, int64_t);
+extern int64_t obj_revoke_all(void *, int64_t, int64_t);
 extern int64_t k4_obj_rebind(void *, int64_t, int64_t, int64_t);
+extern int64_t k4_alloc_page(void *, int64_t, int64_t);
+extern int64_t k4_write_pte(void *, int64_t, int64_t, int64_t, int64_t);
 
 struct entry {
     uint64_t epoch;
@@ -146,7 +158,52 @@ int main(void) {
         fputs(\"failed rebind in exact-size slice with owner zero\\n\", stderr);
         return 1;
     }
-    puts(\"k4_obj_rebind: 15 rejections without mutation, 2 successful rebinds\");
+    int64_t cur = 0;
+    if (k4_alloc_page(&cur, 8, 65536) != -1 || cur != 0) {
+        fputs(\"k4_alloc_page must reject null page 0\\n\", stderr);
+        return 1;
+    }
+    cur = 4096;
+    if (k4_alloc_page(&cur, 7, 65536) != -1 || k4_alloc_page(&cur, 8, 4095) != -1 ||
+        k4_alloc_page(&cur, 8, 4096) != -1 || cur != 4096) {
+        fputs(\"k4_alloc_page failed short/limit rejection\\n\", stderr);
+        return 1;
+    }
+    if (k4_alloc_page(&cur, 8, 8192) != 4096 || cur != 8192) {
+        fputs(\"k4_alloc_page failed valid allocation\\n\", stderr);
+        return 1;
+    }
+    uint64_t pt[512] = {0};
+    if (k4_write_pte(pt, sizeof(pt), 0, 0, 1) != -1 ||
+        k4_write_pte(pt, sizeof(pt), 0, 4096, 0) != -1 ||
+        k4_write_pte(pt, sizeof(pt), 0, 0, 2) != -1 ||
+        k4_write_pte(pt, sizeof(pt), 0, 33554432, 5) != -1 ||
+        k4_write_pte(pt, sizeof(pt), 0, 33554432 + 4096, 7 | (int64_t)(UINT64_C(1) << 63)) != -1 ||
+        k4_write_pte(pt, sizeof(pt), -1, 4096, 1) != -1 ||
+        k4_write_pte(pt, sizeof(pt), 512, 4096, 1) != -1 ||
+        k4_write_pte(pt, 7, 0, 4096, 1) != -1 ||
+        k4_write_pte(pt, -1, 0, 4096, 1) != -1 ||
+        k4_write_pte(pt, sizeof(pt), INT64_C(1) << 61, 4096, 1) != -1) {
+        fputs(\"k4_write_pte failed hardening rejection\\n\", stderr);
+        return 1;
+    }
+    const int64_t nx = (int64_t)(UINT64_C(1) << 63);
+    if (k4_write_pte(pt, sizeof(pt), 0, 0x10000, 5) != 0 || pt[0] != 0x10005 ||
+        k4_write_pte(pt, sizeof(pt), 1, 0x10000, 7 | nx) != 0 || pt[1] != (UINT64_C(0x10007) | (UINT64_C(1) << 63)) ||
+        k4_write_pte(pt, sizeof(pt), 2, 0x10000, 7) != 0 || pt[2] != 0x10007 ||
+        k4_write_pte(pt, sizeof(pt), 1, 0, 0) != 0 || pt[1] != 0) {
+        fputs(\"k4_write_pte failed valid map/unmap\\n\", stderr);
+        return 1;
+    }
+    struct entry fresh[2] = {{0, 0, 0, 0}, {0, 0, 0, 0}};
+    if (obj_init(fresh, sizeof(fresh), 0, 7, 1) != 0 || fresh[0].epoch != 1 ||
+        obj_init(fresh, sizeof(fresh), 0, 8, 1) != 0 || fresh[0].epoch != 2 ||
+        obj_revoke_all(fresh, sizeof(fresh), 1) != -2 ||
+        obj_init(fresh, sizeof(fresh), 1, 9, 1) != -2 || fresh[1].epoch != UINT64_MAX || fresh[1].state != 0) {
+        fputs(\"obj_init monotonic/non-resurrection check failed\\n\", stderr);
+        return 1;
+    }
+    puts(\"k4_leaves: rebind, alloc_page, write_pte, obj_init hardening checks passed\");
     return 0;
 }
 ")

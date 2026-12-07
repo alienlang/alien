@@ -70,6 +70,7 @@ struct guest {
     size_t run_size;
     volatile struct k4_shared *shared;
     uint64_t launch_start_ns;
+    uint64_t text_end;
     uint64_t bss_start;
     uint64_t bss_size;
     uint64_t heap_mapped_end;
@@ -83,6 +84,8 @@ struct guest {
     bool static_mapped;
     bool heap_mapped;
 };
+
+_Static_assert(K4_RAM == 33554432, "K4_RAM must match k4_write_pte physical RAM bound");
 
 static _Noreturn void guest_fatal(const struct guest *g, const char *what);
 
@@ -200,6 +203,9 @@ static void guest_validate_layout(struct guest *g) {
     if (l->user_end <= l->user_page || l->user_end - l->user_page > K4_PAGE ||
         l->user_page < K4_ENTRY || l->user_page - K4_ENTRY + K4_PAGE > image_size)
         fatal("embedded guest user code page out of bounds");
+    if ((l->text_end % K4_PAGE) != 0 || l->text_end < l->user_page + K4_PAGE ||
+        l->text_end >= l->image_end || l->text_end > K4_ENTRY + image_size)
+        fatal("embedded guest W^X text boundary invalid or misaligned");
     if (l->image_end != K4_ENTRY + image_size)
         fatal("embedded guest binary length does not match linker image end");
     if ((l->bss_start % K4_PAGE) != 0 || l->bss_start != image_pages_end ||
@@ -208,11 +214,13 @@ static void guest_validate_layout(struct guest *g) {
         fatal("embedded guest BSS metadata invalid or misaligned");
 
     /* Host-side assertion for strict ascending static region order:
-     * domains -> entry -> user -> bss -> samples -> responses -> irq -> stack -> heap. */
+     * domains -> pt0 -> entry -> user -> text_end -> bss -> samples -> responses -> irq -> stack -> heap. */
     if (!(K4_GDT + K4_PAGE <= K4_DOMAIN_ROOTS &&
-          K4_DOMAIN_ROOTS + K4_DOMAIN_ROOTS_BYTES <= l->entry &&
+          K4_DOMAIN_ROOTS + K4_DOMAIN_ROOTS_BYTES <= K4_PT0 &&
+          K4_PT0 + K4_PAGE <= l->entry &&
           l->entry < l->user_page &&
-          l->user_page + K4_PAGE <= l->bss_start &&
+          l->user_page + K4_PAGE <= l->text_end &&
+          l->text_end < l->bss_start &&
           l->bss_start < l->bss_page_end &&
           l->bss_page_end <= K4_SAMPLES &&
           K4_SAMPLES + K4_RPC_BUF_BYTES <= K4_RESPONSES &&
@@ -222,6 +230,7 @@ static void guest_validate_layout(struct guest *g) {
           K4_FIRST_FREE + K4_HEAP_MAX_DENSITY_BYTES <= K4_RAM))
         fatal("guest layout violates ascending region order");
 
+    g->text_end = l->text_end;
     g->image_pages_end = image_pages_end;
     g->bss_start = l->bss_start;
     g->bss_size = l->bss_page_end - l->bss_start;
@@ -452,6 +461,7 @@ static void guest_memory(struct guest *g, uint64_t mode) {
 
     const uint64_t boot_len = K4_GDT + K4_PAGE - K4_SHARED;
     host_verify_zero_range(g, K4_SHARED, boot_len);
+    host_verify_zero_range(g, K4_PT0, K4_PAGE);
 
     const uintptr_t image_start = (uintptr_t)k4_guest_start;
     const uintptr_t image_end = (uintptr_t)k4_guest_end;
@@ -461,9 +471,19 @@ static void guest_memory(struct guest *g, uint64_t mode) {
 
     *(uint64_t *)(g->ram + K4_PML4) = K4_PDPT | PT_PRESENT | PT_WRITE;
     *(uint64_t *)(g->ram + K4_PDPT) = K4_PD | PT_PRESENT | PT_WRITE;
+    uint64_t *pt0 = (void *)(g->ram + K4_PT0);
+    /* PDE 0 (0x000000..0x1fffff): unmap NULL page 0, map code/rodata R+X, and data/tables/bss R+W+NX. */
+    pt0[0] = 0;
+    for (size_t slot = 1; slot < PT_ENTRIES; ++slot) {
+        const uint64_t addr = (uint64_t)slot * K4_PAGE;
+        const bool is_code = (addr >= K4_ENTRY && addr < g->text_end);
+        pt0[slot] = addr | PT_PRESENT | (is_code ? 0 : (PT_WRITE | PT_NX));
+    }
     uint64_t *pd = (void *)(g->ram + K4_PD);
-    for (uint64_t addr = 0; addr < K4_RAM; addr += PT_LARGE_SIZE)
-        pd[addr / PT_LARGE_SIZE] = addr | PT_PRESENT | PT_WRITE | PT_LARGE;
+    pd[0] = K4_PT0 | PT_PRESENT | PT_WRITE;
+    /* PDE 1..15 (0x200000..K4_RAM): RPC buffers, stacks, and 24 MiB domain heap are strictly NX. */
+    for (uint64_t addr = PT_LARGE_SIZE; addr < K4_RAM; addr += PT_LARGE_SIZE)
+        pd[addr / PT_LARGE_SIZE] = addr | PT_PRESENT | PT_WRITE | PT_LARGE | PT_NX;
 
     const uint64_t gdt[] = {
         0, UINT64_C(0x00af9b000000ffff), UINT64_C(0x00cf93000000ffff),
@@ -559,6 +579,7 @@ static void guest_open(struct guest *g, uint64_t mode) {
     guest_probe_prefault(g);
     /* Populate NPT only for pages guest_memory already wrote plus the initial stack page. */
     guest_prefault_npt(g, K4_SHARED, K4_GDT + K4_PAGE - K4_SHARED);
+    guest_prefault_npt(g, K4_PT0, K4_PAGE);
     guest_prefault_npt(g, K4_ENTRY, g->image_pages_end - K4_ENTRY);
     guest_populate_range(g, K4_STACK_TOP - K4_PAGE, K4_PAGE);
     host_verify_zero_range(g, K4_STACK_TOP - K4_PAGE, K4_PAGE);
@@ -635,7 +656,8 @@ static void guest_run(struct guest *g, uint64_t mode, unsigned char expected,
             guest_fatal(g, "expected guest status I/O");
         if (r->io.direction != KVM_EXIT_IO_OUT || r->io.port != K4_PORT ||
             r->io.size != 1 || r->io.count != 1 || r->io.data_offset < sizeof(*r) ||
-            r->io.data_offset >= g->run_size)
+            r->io.data_offset >= g->run_size ||
+            (uint64_t)r->io.size * r->io.count > g->run_size - r->io.data_offset)
             guest_fatal(g, "malformed guest status I/O");
         const unsigned char status = ((const unsigned char *)r)[r->io.data_offset];
         if (status == K4_FAIL || g->shared->error)
@@ -764,14 +786,26 @@ static void ready_supervisor_map(const struct ready_walk *walk) {
     const uint64_t *pml4 = ready_table(walk->g, K4_PML4);
     const uint64_t *pdpt = ready_table(walk->g, K4_PDPT);
     const uint64_t *pd = ready_table(walk->g, K4_PD);
+    const uint64_t *pt0 = ready_table(walk->g, K4_PT0);
     ready_expect_entry(walk, "PML4", 0, pml4[0], K4_PDPT | supervisor, PT_ACCESSED);
     ready_empty_tail(walk, "PML4", pml4, 1);
     ready_expect_entry(walk, "PDPT", 0, pdpt[0], K4_PD | supervisor, PT_ACCESSED);
     ready_empty_tail(walk, "PDPT", pdpt, 1);
-    for (size_t slot = 0; slot < K4_RAM / PT_LARGE_SIZE; ++slot)
+    ready_expect_entry(walk, "PD", 0, pd[0], K4_PT0 | supervisor, PT_ACCESSED);
+    ready_expect_entry(walk, "PT0", 0, pt0[0], 0, 0); /* NULL page must stay unmapped */
+    for (size_t slot = 1; slot < PT_ENTRIES; ++slot) {
+        const uint64_t addr = (uint64_t)slot * K4_PAGE;
+        const bool is_code = (addr >= K4_ENTRY && addr < walk->g->text_end);
+        const uint64_t want = addr | PT_PRESENT | (is_code ? 0 : (PT_WRITE | PT_NX));
+        const uint64_t hw = is_code ? PT_ACCESSED : (PT_ACCESSED | PT_DIRTY);
+        ready_expect_entry(walk, "PT0", slot, pt0[slot], want, hw);
+    }
+    for (size_t slot = 1; slot < K4_RAM / PT_LARGE_SIZE; ++slot)
         ready_expect_entry(walk, "PD", slot, pd[slot],
-                           slot * PT_LARGE_SIZE | supervisor | PT_LARGE, PT_ACCESSED | PT_DIRTY);
+                           slot * PT_LARGE_SIZE | supervisor | PT_LARGE | PT_NX, PT_ACCESSED | PT_DIRTY);
     ready_empty_tail(walk, "PD", pd, K4_RAM / PT_LARGE_SIZE);
+    if (memcmp(walk->g->ram + K4_ENTRY, k4_guest_start, walk->g->text_end - K4_ENTRY) != 0)
+        guest_fatal(walk->g, "READY guest code/rodata modified in guest RAM");
 }
 
 static void ready_domain_map(struct ready_walk *walk, uint64_t root, uint64_t code_page) {
@@ -883,6 +917,9 @@ static void rpc(struct guest *g) {
     guest_verify_prefault_accounting(g);
     const uint64_t checksum = g->shared->checksum;
     const uint64_t elapsed_cycles = g->shared->elapsed_cycles;
+    const uint64_t expected_loads = 1 + K4_RPC_DOMAINS + 3 + (uint64_t)K4_NRPC * 5;
+    if (g->shared->cr3_domain_loads != expected_loads)
+        guest_fatal(g, "unexpected CR3 domain load count in rpc_pipeline");
     if (checksum != UINT64_C(27347974960210088))
         guest_fatal(g, "unexpected 50,000-request RPC checksum");
 
@@ -911,6 +948,10 @@ static void storm(struct guest *g) {
     guest_verify_prefault_accounting(g);
     const uint64_t recovered = g->shared->recovered, healthy = g->shared->healthy;
     const uint64_t cycles = g->shared->elapsed_cycles;
+    const uint64_t expected_loads = 1 + (uint64_t)K4_NDOMAIN * 2 + (uint64_t)K4_NFAULT +
+        (K4_NDOMAIN - K4_NFAULT) + (uint64_t)K4_NFAULT * 2;
+    if (g->shared->cr3_domain_loads != expected_loads)
+        guest_fatal(g, "unexpected CR3 domain load count in fault_storm_100");
     if (recovered != K4_NFAULT || healthy != K4_NDOMAIN - K4_NFAULT || !cycles)
         guest_fatal(g, "invalid fault-storm result");
     printf("%" PRIu64 " %" PRIu64 " %" PRIu64 "\n", cycles_to_ns(g, cycles), recovered, healthy);

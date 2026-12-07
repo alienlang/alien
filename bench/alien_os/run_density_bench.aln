@@ -5,12 +5,24 @@
 (import exp.sjson :as json)
 (import density.density_chart :as chart)
 
+;; Base CPU for the four-core benchmark affinity window (`ALIEN_DENSITY_CPU_BASE`, default 36).
+(def- cpu-base () -> i64 !exec
+  (let* ((raw (sh/getenv-or "ALIEN_DENSITY_CPU_BASE" ""))
+         (parsed (if (equal raw "") 36 (s/parse-uint raw))))
+    (if (and parsed (<= parsed 4092)) parsed (error (cat "invalid ALIEN_DENSITY_CPU_BASE: " raw)))))
+
 ;; Benchmark affinity and work counts are identical across all admitted arms.
-(def- pins () -> str "36-39")
+(def- pins () -> str !exec
+  (let ((b (cpu-base))) (cat (str b) "-" (str (fx+ b 3)))))
 
 ;; Both single-core controls inherit the same one-CPU subset of the four-CPU run.
-(def- workload-pins ((id str)) -> str
-  (if (equal id "density_matched_1") "36" (pins)))
+(def- workload-pins ((id str)) -> str !exec
+  (if (equal id "density_matched_1") (str (cpu-base)) (pins)))
+
+;; Explicit list of the four pinned CPU IDs for topology recording.
+(def- pin-cpus () -> (list str) !exec
+  (let ((b (cpu-base)))
+    (list (str b) (str (fx+ b 1)) (str (fx+ b 2)) (str (fx+ b 3)))))
 
 ;; Keep the handoff comparisons distinct from the original full-batch/serial comparison.
 (def- handoff-p ((id str)) -> bool
@@ -100,6 +112,7 @@
                    (or (missing-c gcc) (if (null (sh/which "objcopy")) "objcopy not found" nil)))))
     (if missing (arm "AlienOS L1 / KVM" "Hardware MMU CR3" nil missing)
       (let* ((alien-run (require-tool "./build/alien-run"))
+           (_ (require-tool "./build/alien-ir-verify"))
            (_ (run 180 (list alien-run "--lib-dir" "lib" (source "kvm_build.aln") work) nil))
            (exe (cat work "/kvm-density"))
            (probe (one-line (run-raw 20 (list exe "probe") nil))))
@@ -231,7 +244,7 @@
              (put r "recovery_ms" (f64/ (f64 (get r "recovery_ns")) 1000000.0))))))
 
 ;; Record the sweep's maximum offered concurrency even on hosts where an arm is skipped.
-(def- row-metadata ((id str) (entry map)) -> map
+(def- row-metadata ((id str) (entry map)) -> map !exec
   (let* ((n (scheduler-width id entry))
          (base (map "arm" (get entry "arm") "isolation_tier" (get entry "isolation_tier")
                     "cpu_list" (workload-pins id) "runtime_env" (apply vec (tuning id entry))))
@@ -248,7 +261,7 @@
       (prefault-counts (cdr xs) (put counts mode (fx+ 1 (get counts mode)))))))
 
 ;; Render each unavailable arm once per workload and leave its reason in the JSON.
-(def- row ((id str) (entry map) (out map)) -> map !io
+(def- row ((id str) (entry map) (out map)) -> map (!io !exec)
   (let* ((name (get entry "arm")) (why (get entry "skip_reason")) (meta (row-metadata id entry)))
     (if why (progn (print (cat "[SKIP] " id "/" name ": " why))
                    (map-merge meta (map "status" "skipped" "reason" why)))
@@ -261,7 +274,7 @@
               (t measured))))))
 
 ;; Report every arm in presentation order, including explicit skip diagnostics.
-(def- rows ((id str) (arms (list map)) (samples map) (acc (list map))) -> (vec map) !io
+(def- rows ((id str) (arms (list map)) (samples map) (acc (list map))) -> (vec map) (!io !exec)
   (if (null arms) (apply vec (reverse acc))
     (rows id (cdr arms) samples (cons (row id (car arms) samples) acc))))
 
@@ -331,7 +344,7 @@
          (before (load))
          (results (measure-all suites launch single n nil))
          (report (map "schema" 3 "host_isa" "x86-64" "cpu_model" (cpu-model (s/split-lines (read-file "/proc/cpuinfo")))
-                      "cpu_list" (pins) "thread_siblings_list" (siblings '("36" "37" "38" "39") (map))
+                      "cpu_list" (pins) "thread_siblings_list" (siblings (pin-cpus) (map))
                       "rounds" n "discarded_warmup_rounds" 1 "host_loadavg_before" before "host_loadavg_after" (load)
                       "linux_release" (car (s/split-char (s/trim (read-file "/proc/sys/kernel/osrelease")) "-"))
                       "alien_compiler_sha256" (car (s/split-ws (run 10 (list hash "./build/alien-compiler") nil)))

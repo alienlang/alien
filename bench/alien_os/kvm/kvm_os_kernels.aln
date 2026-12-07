@@ -238,12 +238,13 @@
          (xa-os-kvm-space-jcc-ret (cddr ir) 99 (cons '(21) (cons ins (cons '(191 6) acc)))))
         (t (xa-os-kvm-space-jcc-ret (cdr ir) (+ since-jcc 1) (cons ins acc)))))))
 
-;; Applies tail-return inlining, dead label removal, and `jcc..ret` BTB spacing to one function's x86-64 IR.
+;; Applies tail-return inlining, dead label removal, post-peephole folding, and `jcc..ret` BTB spacing.
 (def xa-os-kvm-opt-ret-fn (ir)
   (let* ((rl (xa-os-kvm-ret-lbls ir (map)))
          (ir1 (if (null (map-keys rl)) ir (xa-os-kvm-inline-jmp-ret ir rl nil)))
-         (ir2 (if (null (map-keys rl)) ir1 (xa-os-kvm-drop-dead-lbls ir1 rl (xa-os-kvm-live-lbls ir1 rl (map)) nil))))
-    (xa-os-kvm-space-jcc-ret ir2 99 nil)))
+         (ir2 (if (null (map-keys rl)) ir1 (xa-os-kvm-drop-dead-lbls ir1 rl (xa-os-kvm-live-lbls ir1 rl (map)) nil)))
+         (ir3 (if (null (map-keys rl)) ir2 (xa-be-x64-post-peep-raw-opts ir2 nil t))))
+    (xa-os-kvm-space-jcc-ret ir3 99 nil)))
 
 ;; Applies `xa-os-kvm-opt-ret-fn` to every function in `fn-irs`.
 (def xa-os-kvm-opt-ret-all (fn-irs acc)
@@ -275,4 +276,16 @@
                    (xa-emit-elf-core (append entry ir trap) nil 0)))))
     (xa-write-elf-raw out (cons (nth 1 core) (car core)))
     (write-file offsets (xa-os-kvm-offsets routines (nth 4 core) ""))
+    "ok"))
+
+;; Dumps x86-64 (inline-opt + ret-opt) and AArch64 (inline-opt) MIR of the 28-fn K1 kernel for `--strict-unpriv`.
+(def xa-os-kvm-dump-mir (out-x64 out-a64) !fs-rw
+  (let* ((src (append (xa-os-s-kernel-mod-src) (xa-os-kvm-handlers)))
+         (routines (xa-air-rt-s-expand-mod src))
+         (labels (xa-os-s-build-labels routines (map)))
+         (m-x64 (xa-os-kvm-build-mod routines "inline-opt-align64"))
+         (m-a64-0 (xa-os-s-lower-and-verify routines "aarch64"))
+         (m-a64 (xa-os-kvm-opt (xa-os-il-mod m-a64-0 64))))
+    (xa-os-s-dump-x64-mir m-x64 labels xa-os-kvm-opt-ret-fn nil out-x64)
+    (xa-os-s-dump-a64-mir m-a64 labels out-a64)
     "ok"))
