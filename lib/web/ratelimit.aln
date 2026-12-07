@@ -327,6 +327,26 @@
          (_ (rl-ctl-send-free slot-idx b gate shards shard-key))
          ((:after 10) (rl-ctl-send-free slot-idx b gate shards shard-key))))))
 
+  ;; Settled-binding exit owing the caller its outcome out: drains like rl-ctl-drain, but returns the slot to the gate
+  ;; BEFORE sending (RlAns b out) (and sends it on every other exit), so a caller that checks again as soon as it reads
+  ;; the answer finds the slot back in the gate pool instead of a spurious RlDenied.
+  (def- rl-ctl-drain-answer ((slot-idx i64) (b i64) (gate (pid RlGateMsg)) (shards (vec (pid RlShardMsg)))
+                             (shard-key str) (caller (pid RlCallerReply)) (out RateCheckOutcome))
+    -> bool (!io !actors !try)
+    (recv-match
+      ((RlCtlStop) (safe-send caller (RlAns b out)) t)
+      ((RlForwarded b1 c1 _ _)
+       (if (__acr_rt_pid_alive c1) (safe-send c1 (RlStale b1)) nil)
+       (rl-ctl-drain-answer slot-idx b gate shards shard-key caller out))
+      (_ (rl-ctl-drain-answer slot-idx b gate shards shard-key caller out))
+      ((:after 0)
+       (cond
+         ((not (__acr_rt_pid_alive gate)) (safe-send caller (RlAns b out)) t)
+         ((safe-send gate (RlFree slot-idx b))
+          (safe-send caller (RlAns b out))
+          (rl-ctl-idle slot-idx gate shards shard-key))
+         (t (safe-send caller (RlAns b out)) (rl-ctl-send-free slot-idx b gate shards shard-key))))))
+
   ;; Await one terminal message from target shard (or shard death), answering caller by d-clamped.
   (def- rl-ctl-await-shard ((slot-idx i64) (gate (pid RlGateMsg)) (shards (vec (pid RlShardMsg)))
                             (shard-key str) (b i64) (caller (pid RlCallerReply)) (d-clamped i64)
@@ -345,17 +365,16 @@
         ((RlCtlStop) t)
         ((RlShardTell b1 out)
          (if (fx= b1 b)
-           (progn
-             (if (not ans1)
-               (safe-send caller (RlAns b (if (fx< (net/acr-monotonic-ns) d-clamped) out (RateUnavailable))))
-               nil)
-             (rl-ctl-drain slot-idx b gate shards shard-key))
+           (if ans1
+             (rl-ctl-drain slot-idx b gate shards shard-key)
+             (rl-ctl-drain-answer slot-idx b gate shards shard-key caller
+                                  (if (fx< (net/acr-monotonic-ns) d-clamped) out (RateUnavailable))))
            (rl-ctl-await-shard slot-idx gate shards shard-key b caller d-clamped target ans1)))
         ((RlShardExpired b1)
          (if (fx= b1 b)
-           (progn
-             (if (not ans1) (safe-send caller (RlAns b (RateUnavailable))) nil)
-             (rl-ctl-drain slot-idx b gate shards shard-key))
+           (if ans1
+             (rl-ctl-drain slot-idx b gate shards shard-key)
+             (rl-ctl-drain-answer slot-idx b gate shards shard-key caller (RateUnavailable)))
            (rl-ctl-await-shard slot-idx gate shards shard-key b caller d-clamped target ans1)))
         ((RlForwarded b1 c1 _ _)
          (if (__acr_rt_pid_alive c1) (safe-send c1 (RlStale b1)) nil)
@@ -363,9 +382,9 @@
         (_ (rl-ctl-await-shard slot-idx gate shards shard-key b caller d-clamped target ans1))
         ((:after slice)
          (if dead
-           (progn
-             (if (not ans1) (safe-send caller (RlAns b (RateUnavailable))) nil)
-             (rl-ctl-drain slot-idx b gate shards shard-key))
+           (if ans1
+             (rl-ctl-drain slot-idx b gate shards shard-key)
+             (rl-ctl-drain-answer slot-idx b gate shards shard-key caller (RateUnavailable)))
            (rl-ctl-await-shard slot-idx gate shards shard-key b caller d-clamped target ans1))))))
 
   ;; Compute keyed HMAC-SHA256 56-bit shard index for k.
@@ -390,12 +409,11 @@
            (let* (((me (pid RlSlotCtlMsg)) (self))
                   (sid (rl-shard-index shard-key k (len shards))))
              (if (or (fx>= (net/acr-monotonic-ns) d-clamped) (fx= (fxand live-mask (fxshl 1 sid)) 0))
-               (progn (safe-send caller (RlAns b (RateUnavailable))) (rl-ctl-drain slot-idx b gate shards shard-key))
+               (rl-ctl-drain-answer slot-idx b gate shards shard-key caller (RateUnavailable))
                (let ((tpid (at shards sid)))
                  (if (safe-send tpid (RlShardCheck b me d-clamped stage k))
                    (rl-ctl-await-shard slot-idx gate shards shard-key b caller d-clamped tpid nil)
-                   (progn (safe-send caller (RlAns b (RateUnavailable)))
-                          (rl-ctl-drain slot-idx b gate shards shard-key))))))
+                   (rl-ctl-drain-answer slot-idx b gate shards shard-key caller (RateUnavailable))))))
            (progn
              (if (__acr_rt_pid_alive c1) (safe-send c1 (RlStale b1)) nil)
              (rl-ctl-await-call slot-idx gate shards shard-key b caller d-clamped bd live-mask))))
