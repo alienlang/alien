@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 45 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 46 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_be_a64_fmov_imm8/1, xa_be_a64_imm_f_bits/1, xa_be_a64_emit_f64_bits_fpr/4, xa_be_a64_load_const_fpr/5, xa_be_a64_f64_imm_to_fpr_p/2, xa_be_a64_emit_f64_imm_to_fpr/3, xa_be_a64_rt_nhr_p/1, xa_be_a64_nhr_l_op_ok_p/1, xa_be_a64_nhr_call_deps/4, xa_be_a64_nhr_inst_deps/4, xa_be_a64_nhr_blk_deps/4, xa_be_a64_nhr_fn_deps/1, xa_be_a64_nhr_init/3, xa_be_a64_compute_nhr_fns/1, xa_be_a64_nhr_all_self_p/2, xa_be_a64_fn_local_nhr_p/1, xa_be_a64_nhr_resolve/4, xa_be_a64_user_nhr_fns/2, xa_be_a64_par_tasks_add_nhr/4, xa_be_a64_nhr_demote_call/5, xa_be_a64_peep_cset_neutral_p/2, xa_be_a64_peep_cset_sink_scan/4, xa_be_a64_peep_pre_loop/2, xa_be_a64_peep_has_op_p/2, xa_be_a64_peep_pre/1, xa_be_a64_peep_frame_base_p/1, xa_be_a64_peep_st_ld_rep/2, xa_be_a64_peep_dead_mov_p/2, xa_be_a64_peep_cmp0_br/4, xa_be_a64_peep_post_loop/3, xa_be_a64_peep_has_cmp0_br_p/1, xa_be_a64_peep_has_mov_st_p/1, xa_be_a64_peep_post/1, xa_be_a64_peep_fold_csel_op/2, xa_be_a64_elide_pure_leaf_frame/5, xa_be_a64_nhr_st_src/0, xa_be_a64_nhr_selftest/0, xa_be_a64_nhr_st_find/2, xa_be_a64_fconst_selftest/0, xa_be_a64_post_peep_selftest/0, xa_be_a64_p9_peep_selftest/0]).
 
@@ -34,8 +34,34 @@ xa_be_a64_imm_f_bits(A1) ->
         end
     end.
 
-%% Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a data-pool
-%% `adrp`+`add`+`ldr d` through GPR `tmp` when the move-wide form needs >= 3 insns, else move-wide into `tmp` + `fmov`.
+%% Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 8B `xba_dfk_` pool entry matching `bits`.
+% local
+xa_be_a64_find_f64_pool_lbl(Xs, Bits, Lim) ->
+    case ((Xs =:= nil orelse Xs =:= []) orelse (Lim =< 0)) of
+        true -> nil;
+        false ->
+            D0 = al_car(Xs),
+            R1 = al_cdr(Xs),
+            case ((is_list(D0) andalso D0 =/= []) andalso
+                (al_car(D0) =:= 46) andalso
+                (al_car(al_cdr(D0)) =:= Bits) andalso
+                (is_list(R1) andalso R1 =/= []) andalso
+                al_pairp(al_car(R1)) andalso
+                (al_car(al_car(R1)) =:= 0) andalso
+                is_list(al_car(al_cdr(al_car(R1)))) andalso
+                al_truthy(begin
+                    P = string_find(al_car(al_cdr(al_car(R1))), "xba_dfk_", 0),
+                    (is_number(P) andalso (P >= 0))
+                end) andalso
+                al_pairp(al_cdr(R1)) andalso
+                (al_car(al_cdr(R1)) =:= [50])) of
+                true -> al_car(al_cdr(al_car(R1)));
+                false -> xa_be_a64_find_f64_pool_lbl(R1, Bits, al_wrap((Lim - 1)))
+            end
+    end.
+
+%% Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
+%% data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
 xa_be_a64_emit_f64_bits_fpr(Bits, Freg, Tmp, St) ->
     Imm8 = xa_be_a64_fmov_imm8(Bits),
     case (Bits =:= 0) of
@@ -43,21 +69,29 @@ xa_be_a64_emit_f64_bits_fpr(Bits, Freg, Tmp, St) ->
         false -> case (Imm8 >= 0) of
             true -> xa_be_a64_emit(['fmov-di', Freg, Imm8], St);
             false -> case (xa_list_len(xa_be_a64_emit_imm64_onto(Tmp, Bits, nil)) >= 3) of
-                true -> Lp = xa_be_a64_new_data_lbl("xba_dfk_", St),
-                Lbl = al_car(Lp),
-                St1 = al_cdr(Lp),
-                Cm1 = begin
-                    _Th1 = al_nth(2, St1),
-                    _Th2 = xa_cmod_emit_data([50], _Th1),
-                    _Th3 = xa_cmod_emit_data([0, Lbl], _Th2),
-                    xa_cmod_emit_data([46, Bits], _Th3)
-                end,
-                _Th1_1 = [al_nth(0, St1), al_nth(1, St1), Cm1],
-                _Th2_1 = xa_be_a64_emit(['adr-lbl', Tmp, Lbl], _Th1_1),
-                xa_be_a64_emit_load_off(d, Freg, Tmp, 0, 17, _Th2_1);
-                false -> _Th1_2 = St,
-                _Th2_2 = xa_be_a64_emit_imm64(Tmp, Bits, _Th1_2),
-                xa_be_a64_emit(['fmov-dx', Freg, Tmp], _Th2_2)
+                true -> Hit = xa_be_a64_find_f64_pool_lbl(xa_cmod_xcmdata(al_nth(2, St)), Bits, 512),
+                case (not (Hit =:= nil orelse Hit =:= [])) of
+                    true ->
+                        _Th1 = St,
+                        _Th2 = xa_be_a64_emit(['adr-lbl', Tmp, Hit], _Th1),
+                        xa_be_a64_emit_load_off(d, Freg, Tmp, 0, 17, _Th2);
+                    false ->
+                        Lp = xa_be_a64_new_data_lbl("xba_dfk_", St),
+                        Lbl = al_car(Lp),
+                        St1 = al_cdr(Lp),
+                        Cm1 = begin
+                            _Th1_1 = al_nth(2, St1),
+                            _Th2_1 = xa_cmod_emit_data([50], _Th1_1),
+                            _Th3 = xa_cmod_emit_data([0, Lbl], _Th2_1),
+                            xa_cmod_emit_data([46, Bits], _Th3)
+                        end,
+                        _Th1_2 = [al_nth(0, St1), al_nth(1, St1), Cm1],
+                        _Th2_2 = xa_be_a64_emit(['adr-lbl', Tmp, Lbl], _Th1_2),
+                        xa_be_a64_emit_load_off(d, Freg, Tmp, 0, 17, _Th2_2)
+                end;
+                false -> _Th1_3 = St,
+                _Th2_3 = xa_be_a64_emit_imm64(Tmp, Bits, _Th1_3),
+                xa_be_a64_emit(['fmov-dx', Freg, Tmp], _Th2_3)
             end
         end
     end.

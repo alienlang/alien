@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 151 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 155 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4232,4 +4232,83 @@ def xa_be_x64_pp_dead_at_tgt_p(r, lbl, lt_m):
             lambda: xa_be_x64_pp_overwrites_soon_p(r, lt_m.get(lbl), lt_m, 36)
         )
     )
+
+# Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 16B constant pool entry matching `(lo, hi)`
+# whose label carries prefix `pfx` (`"xbx_dfk_"` or `"xbx_vb16_"`), returning the existing label or nil.
+# local
+def xa_be_x64_find_fp_pool_lbl(xs, lo, hi, pfx, lim):
+    if ((xs is None) or (lim <= 0)):
+        return None
+    else:
+        d0 = head(xs)
+        r1 = tail(xs)
+        if (pairp(d0) and
+            al_eq(head(d0), 46) and
+            al_equal(head(tail(d0)), hi) and
+            pairp(r1) and
+            pairp(head(r1)) and
+            al_eq(head(head(r1)), 46) and
+            al_equal(head(tail(head(r1))), lo)):
+            r2 = tail(r1)
+            if (pairp(r2) and
+                pairp(head(r2)) and
+                al_eq(head(head(r2)), 0) and
+                stringp(head(tail(head(r2)))) and
+                al_truthy((lambda p: (numberp(p) and al_bool((p >= 0))))(string_find(head(tail(head(r2))), pfx, 0))) and
+                pairp(tail(r2)) and
+                al_equal(head(tail(r2)), [50])):
+                return head(tail(head(r2)))
+            else:
+                return xa_be_x64_find_fp_pool_lbl(r1, lo, hi, pfx, al_wrap((lim - 1)))
+        else:
+            return xa_be_x64_find_fp_pool_lbl(r1, lo, hi, pfx, al_wrap((lim - 1)))
+
+# Load a deduplicated 16-byte static data constant `(lo, hi)` into `xreg` via RIP-relative `movdqu` (op 180),
+# reusing any matching `pfx` pool slot already emitted in `cmod`.
+def xa_be_x64_emit_pool_v16_load(lo, hi, pfx, xreg, st):
+    hit = xa_be_x64_find_fp_pool_lbl(xa_cmod_xcmdata(nth(2, st)), lo, hi, pfx, 512)
+    if (not (hit is None)):
+        return xa_be_x64_emit([180, xreg, hit], st)
+    else:
+        lp = xa_be_x64_new_data_lbl(pfx, st)
+        lbl = head(lp)
+        st1 = tail(lp)
+        cm1 = (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        (
+                            lambda __th_3:
+                                (lambda __th_4: xa_cmod_emit_data([46, hi], __th_4))(xa_cmod_emit_data([46, lo], __th_3))
+                        )(xa_cmod_emit_data([0, lbl], __th_2))
+                )(xa_cmod_emit_data([50], __th_1))
+        )(nth(2, st1))
+        return xa_be_x64_emit([180, xreg, lbl], [nth(0, st1), nth(1, st1), cm1])
+
+# Materialize 64-bit IEEE-754 bits into `xreg`: `pxor` for +0.0 (never -0.0), else deduplicated RIP-relative `movdqu`.
+def xa_be_x64_emit_f64_bits_xmm(bits, xreg, st):
+    if al_equal(bits, 0):
+        return xa_be_x64_emit([168, xreg, xreg], st)
+    else:
+        return xa_be_x64_emit_pool_v16_load(bits, 0, "xbx_dfk_", xreg, st)
+
+# Load an AIR operand into `xreg`, pooling `imm-f` constants via `xa-be-x64-emit-f64-bits-xmm` and narrowing to f32
+# via `cvtsd2ss` when `ety` is `"f32"` (skipping `cvtsd2ss` for +0.0).
+def xa_be_x64_load_op_xmm_pooled(op, ety, xreg, loc_map, vmap, fr, data_map, st):
+    if al_eq(xa_air_v_op_tag(op), sym("imm-f")):
+        bits = xa_be_a64_imm_f_bits(xa_air_v_op_arg1(op))
+        if al_equal(bits, 0):
+            return xa_be_x64_emit([168, xreg, xreg], st)
+        else:
+            st1 = xa_be_x64_emit_pool_v16_load(bits, 0, "xbx_dfk_", xreg, st)
+            if al_equal(ety, "f32"):
+                return xa_be_x64_emit([117, xreg, xreg], st1)
+            else:
+                return st1
+    else:
+        st1 = xa_be_x64_load_op_xmm(op, xreg, loc_map, vmap, fr, data_map, st)
+        if (al_equal(ety, "f32") and (not al_eq(xa_air_v_op_tag(op), sym("var")))):
+            return xa_be_x64_emit([117, xreg, xreg], st1)
+        else:
+            return st1
 

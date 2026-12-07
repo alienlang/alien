@@ -3014,6 +3014,7 @@ function xrtFmtCheckTestFiles() {
     "tests/compiler/p11_ipa_ret_sroa_test.aln",
     "tests/compiler/p11_autovec_v4_wasm_simd_test.aln",
     "tests/compiler/p11_ra_loop_opt_test.aln",
+    "tests/compiler/p12_scalar_fp_los_test.aln",
     "tests/multi_target/p10_a64_codegen_w2_test.aln",
     "tests/multi_target/p10_mt_apple_android_ml_test.aln",
     "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
@@ -3478,7 +3479,8 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
       xrtAlnScript(repo, "tests/compiler/p11_autovec_v4_wasm_simd_test.aln", null),
       envS
     ]),
-    xrtMkJob(sym("temp-cmd"), "p11-ra-loop-opt", "", [repo, needCd, "p11rlo", xrtAlnScript(repo, "tests/compiler/p11_ra_loop_opt_test.aln", null), envS])
+    xrtMkJob(sym("temp-cmd"), "p11-ra-loop-opt", "", [repo, needCd, "p11rlo", xrtAlnScript(repo, "tests/compiler/p11_ra_loop_opt_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "p12-scalar-fp-los", "", [repo, needCd, "p12fp", xrtAlnScript(repo, "tests/compiler/p12_scalar_fp_los_test.aln", null), envS])
   ];
 }
 
