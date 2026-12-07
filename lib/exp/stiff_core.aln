@@ -25,7 +25,7 @@
   (type Rhs (fn (f64 f64-vec) f64-vec))
 
   ;; Reifies a type already checked by a representation predicate.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; IEEE finiteness (x - x is zero exactly for finite x), as exp.ode_core/finite-p. The scalar leaves are
   ;; private macros, so hot loops spend no call or cross-module boxing on them.
@@ -85,14 +85,17 @@
   ;; A struct tag alone is not proof that a parsed vector has the expected fields.
   (def- (valid-limits? a) ((x a)) -> bool
     (and (vecp x) (fx= (len x) 3) (eq (at x 0) '__struct_exp.stiff_core/stifflimits)
-      (fixnump (at x 1)) (fixnump (at x 2))
-      (fx> (at x 1) 0) (fx<= (at x 1) 33554432) (fx> (at x 2) 0) (fx<= (at x 2) 33554432)))
+      (let ((lanes (at x 1)) (steps (at x 2)))
+        (and (fixnump lanes) (fixnump steps)
+          (fx> lanes 0) (fx<= lanes 33554432) (fx> steps 0) (fx<= steps 33554432)))))
 
   ;; Returns a fixnum budget only after checking the whole policy record.
-  (def (limits-lanes a) ((x a)) -> i64 (if (and (vecp x) (valid-limits? x)) (at x 1) 0))
+  (def (limits-lanes a) ((x a)) -> i64
+    (if (and (vecp x) (valid-limits? x)) (let ((v (at x 1))) (if (fixnump v) v 0)) 0))
 
   ;; Returns a fixnum budget only after checking the whole policy record.
-  (def (limits-steps a) ((x a)) -> i64 (if (and (vecp x) (valid-limits? x)) (at x 2) 0))
+  (def (limits-steps a) ((x a)) -> i64
+    (if (and (vecp x) (valid-limits? x)) (let ((v (at x 2))) (if (fixnump v) v 0)) 0))
 
   ;; Accepts only finite scale and step controls; no hidden infinity sentinel is needed.
   (def stiff-options ((rtol f64) (atol f64) (first f64) (minimum f64) (maximum f64)) -> (r/Result StiffOpts str)

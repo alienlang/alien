@@ -16,7 +16,7 @@
   (struct CrossSpectrum (real f64-vec) (imag f64-vec) (coherence f64-vec))
 
   ;; Converts dynamically checked reader fields into their declared record representation.
-  (def- (narrow a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Validates the exact layout and payload tags before touching typed taper fields.
   (def- (dpss-shape? a) ((raw a)) -> bool

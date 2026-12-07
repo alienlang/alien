@@ -139,7 +139,7 @@
     (if (and (vecp r) (fx= (vec-len r) 2))
       (let ((tag (vec-ref r 0)))
         (cond
-          ((eq tag 'ok) (Ok (vec-ref r 1)))
+          ((eq tag 'ok) (let ((k 1)) (Ok (vec-ref (vec 0 (vec-ref r 1)) k))))
           ((eq tag 'err)
            (let ((payload (vec-ref r 1)))
              (Err (if (stringp payload) payload (format-sexp payload)))))
