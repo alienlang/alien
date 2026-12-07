@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 119 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2302,7 +2302,10 @@ func xaAirOptSelftest() any {
 				xaAirOptKbSelftest(),
 				append(
 					xaAirOptLoopSelftest(),
-					append(xaAirOptLvSelftest(), append(xaAirSroaSelftest(), xaAirIpaSelftest())),
+					append(
+						xaAirOptLvSelftest(),
+						append(xaAirSroaSelftest(), append(xaAirIpaSelftest(), xaAirOptStScanIvSelftest())),
+					),
 				),
 			),
 		),
@@ -2858,6 +2861,193 @@ func xaAirSroaBxSelftest() any {
 				),
 			},
 			nil,
+		)
+	}
+}
+
+// Fixtures for l.i64.to.ptr CSE, GVN l.le threading, loop-IV Tarski interval prover, and 4x scan-loop unrolling.
+// local
+func xaAirOptStScanIvSrc() any {
+	return alCat("(air-module st_scan_iv (attrs privileged)\n", "  (func si_i2p_cse ((b i64)) -> (i64) (attrs (effects read write) noguard no-tc)\n", "    (block entry ((b i64)) (= (p1 ptr) (l.i64.to.ptr b)) (l.store (type i64) p1 (i 0) (i 7))\n", "      (= (p2 ptr) (l.i64.to.ptr b)) (= (v i64) (l.load (type i64) p2 (i 8))) (ret v)))\n", "  (func si_i2p_sp ((b i64) (x val)) -> (i64) (attrs (effects read write alloc move hp trap div))\n", "    (block entry ((b i64) (x val)) (= (p1 ptr) (l.i64.to.ptr b)) (= (v1 i64) (l.load (type i64) p1 (i 0)))\n", "      (= (r val) (call.rt (sym rt_b_cons) x x)) (= (p2 ptr) (l.i64.to.ptr b))\n", "      (= (v2 i64) (l.load (type i64) p2 (i 8))) (= (s i64) (l.add v1 v2)) (ret s)))\n", "  (func si_iv_bce ((b i64) (n i64)) -> (i64) (attrs (effects read trap div noreturn) noguard no-tc)\n", "    (block entry ((b i64) (n i64)) (= (p ptr) (l.i64.to.ptr b)) (= (bad b1) (l.lt n (i 4168)))\n", "      (br bad er ok))\n", "    (block er () (ret (i -1)))\n", "    (block ok () (= (lm i64) (l.sub n (i 8))) (jump (lp (i 0) (i 0))))\n", "    (block lp ((i i64) (acc i64)) (attrs loop-header) (= (oob b1) (l.ugt i lm)) (br oob trp rd))\n", "    (block trp () (attrs cold) (trap (sym bounds)))\n", "    (block rd () (= (w i64) (l.load (type i64) p i)) (= (a2 i64) (l.add acc w))\n", "      (= (i2 i64) (l.add i (i 8))) (= (go b1) (l.le i2 (i 4088))) (br go (lp i2 a2) (dn a2)))\n", "    (block dn ((res i64)) (ret res)))\n", "  (func si_iv_neg_keep ((b i64) (n i64) (i0 i64)) -> (i64) (attrs (effects read trap div noreturn) noguard no-tc)\n", "    (block entry ((b i64) (n i64) (i0 i64)) (= (p ptr) (l.i64.to.ptr b)) (= (bad b1) (l.lt n (i 4168)))\n", "      (br bad er ok))\n", "    (block er () (ret (i -1)))\n", "    (block ok () (= (lm i64) (l.sub n (i 8))) (jump (lp i0 (i 0))))\n", "    (block lp ((i i64) (acc i64)) (attrs loop-header) (= (oob b1) (l.ugt i lm)) (br oob trp rd))\n", "    (block trp () (attrs cold) (trap (sym bounds)))\n", "    (block rd () (= (w i64) (l.load (type i64) p i)) (= (a2 i64) (l.add acc w))\n", "      (= (i2 i64) (l.add i (i 8))) (= (go b1) (l.le i2 (i 4088))) (br go (lp i2 a2) (dn a2)))\n", "    (block dn ((res i64)) (ret res)))\n", "  (func si_ctz_nn ((b i64)) -> (i64) (attrs (effects read div) noguard no-tc)\n", "    (block entry ((b i64)) (= (p ptr) (l.i64.to.ptr b)) (jump (lp (i 0))))\n", "    (block lp ((off i64)) (attrs loop-header) (= (w i64) (l.load (type i64) p off))\n", "      (= (ne b1) (l.ne w (i -1))) (br ne hit nxt))\n", "    (block hit () (= (sh i64) (l.shl off (i 3))) (= (nw i64) (l.xor w (i -1)))\n", "      (= (tz i64) (l.ctz nw)) (= (r i64) (l.add sh tz)) (jump (chk r)))\n", "    (block nxt () (= (o2 i64) (l.add off (i 8))) (= (go b1) (l.le o2 (i 1016))) (br go (lp o2) miss))\n", "    (block miss () (ret (i -3)))\n", "    (block chk ((v i64)) (= (neg b1) (l.lt v (i 0))) (br neg miss (ok v)))\n", "    (block ok ((v2 i64)) (ret v2)))\n", "  (func si_gvn_le_jt ((x i64) (y i64)) -> (i64) (attrs (effects) noguard no-tc)\n", "    (block entry ((x i64) (y i64)) (= (c0 b1) (l.le x (i 4064))) (br c0 b1 jn))\n", "    (block b1 () (= (c1 b1) (l.eq y (i 0))) (br c1 ret0 jn))\n", "    (block ret0 () (ret (i 0)))\n", "    (block jn () (= (c2 b1) (l.le x (i 4064))) (br c2 t2 f2))\n", "    (block t2 () (ret (i 1)))\n", "    (block f2 () (ret (i 2))))\n", "  (func si_scan_u4 ((b i64)) -> (i64) (attrs (effects read div) noguard no-tc)\n", "    (block entry ((b i64)) (= (p ptr) (l.i64.to.ptr b)) (jump (hdr (i 0))))\n", "    (block hdr ((g i64)) (attrs loop-header) (= (c b1) (l.le g (i 4064))) (br c body (dn (i -1))))\n", "    (block body () (= (w0 i64) (l.load (type i64) p g)) (= (g1 i64) (l.add g (i 8)))\n", "      (= (w1 i64) (l.load (type i64) p g1)) (= (o0 i64) (l.or w0 w1))\n", "      (= (z b1) (l.eq o0 (i 0))) (br z lat hit))\n", "    (block lat () (= (g2 i64) (l.add g (i 32))) (jump (hdr g2)))\n", "    (block hit () (= (r1 i64) (l.add g (i 1))) (jump (dn r1)))\n", "    (block dn ((r i64)) (ret r)))\n", "  (func si_scan_vol_keep ((b i64)) -> (i64) (attrs (effects read div) noguard no-tc)\n", "    (block entry ((b i64)) (= (p ptr) (l.i64.to.ptr b)) (jump (hdr (i 0))))\n", "    (block hdr ((g i64)) (attrs loop-header) (= (c b1) (l.le g (i 4064))) (br c body (dn (i -1))))\n", "    (block body () (= (w0 i64) (l.load (type i64) p g) (attr volatile t))\n", "      (= (z b1) (l.eq w0 (i 0))) (br z lat hit))\n", "    (block lat () (= (g2 i64) (l.add g (i 32))) (jump (hdr g2)))\n", "    (block hit () (= (r1 i64) (l.add g (i 1))) (jump (dn r1)))\n", "    (block dn ((r i64)) (ret r)))\n", "  (func si_irred_keep ((b i64) (n i64) (f i64)) -> (i64) (attrs (effects read trap div noreturn) noguard no-tc)\n", "    (block entry ((b i64) (n i64) (f i64)) (= (p ptr) (l.i64.to.ptr b)) (= (bad b1) (l.lt n (i 100)))\n", "      (br bad er ok))\n", "    (block er () (ret (i -1)))\n", "    (block ok () (= (lm i64) (l.sub n (i 8))) (jump (hdr (i 0))))\n", "    (block hdr ((i i64)) (attrs loop-header) (= (oob b1) (l.ugt i lm)) (br oob trp disp))\n", "    (block trp () (attrs cold) (trap (sym bounds)))\n", "    (block disp () (= (cf b1) (l.eq f (i 0))) (br cf (ba i) (bb (i 200))))\n", "    (block ba ((x i64)) (= (lt10 b1) (l.lt x (i 10))) (br lt10 (bb (i 500)) (hdr x)))\n", "    (block bb ((y i64)) (= (gt300 b1) (l.gt y (i 300))) (br gt300 (ba y) (dn y)))\n", "    (block dn ((r i64)) (ret r)))\n", "  (func si_same_tgt_keep ((c i64)) -> (i64) (attrs (effects) noguard no-tc)\n", "    (block entry ((c i64)) (= (b b1) (l.eq c (i 0))) (br b (jn (i 0)) (jn (i 100))))\n", "    (block jn ((x i64)) (= (lt b1) (l.lt x (i 10))) (br lt t1 f1))\n", "    (block t1 () (ret (i 1)))\n", "    (block f1 () (ret (i 2))))\n", "  (func si_gvn_attr_keep ((x i64)) -> (i64) (attrs (effects) noguard no-tc)\n", "    (block entry ((x i64)) (= (c1 b1) (l.le x (i 10)) (attr ct secret))\n", "      (= (c2 b1) (l.le x (i 10)) (attr ct secret)) (br c1 b1 b2))\n", "    (block b1 () (br c2 t1 f1))\n", "    (block b2 () (ret (i 0)))\n", "    (block t1 () (ret (i 1)))\n", "    (block f1 () (ret (i 2)))))\n")
+}
+
+// Unit checks for signed 64-bit interval arithmetic overflow guards at +-2^62 and INT64_MIN/MAX.
+// local
+func xaAirOptStSrngBinopChecks() any {
+	p62 := 4611686018427387904
+	n62 := -4611686018427387904
+	imax := 9223372036854775807
+	imin := -9223372036854775808
+	return []any{
+		xaAirOptLicmStCheck(
+			alEqual(xaAirOptLDpSrngBinop(nil, alCons(0, p62), alCons(0, (p62 - 1))), alCons(0, imax)),
+			"srng-add-2p62-ok",
+		),
+		xaAirOptLicmStCheck(
+			(xaAirOptLDpSrngBinop(nil, alCons(0, p62), alCons(0, p62)) == nil),
+			"srng-add-2p62-ovf",
+		),
+		xaAirOptLicmStCheck(
+			alEqual(xaAirOptLDpSrngBinop(nil, alCons(n62, 0), alCons(n62, 0)), alCons(imin, 0)),
+			"srng-add-n2p62-ok",
+		),
+		xaAirOptLicmStCheck(
+			(xaAirOptLDpSrngBinop(nil, alCons(imin, 0), alCons(-1, 0)) == nil),
+			"srng-add-imin-ovf",
+		),
+		xaAirOptLicmStCheck(
+			alEqual(xaAirOptLDpSrngBinop(true, alCons(-1, -1), alCons(imin, imin)), alCons(imax, imax)),
+			"srng-sub-imin-ok",
+		),
+		xaAirOptLicmStCheck(
+			(xaAirOptLDpSrngBinop(true, alCons(0, 0), alCons(imin, imin)) == nil),
+			"srng-sub-imin-ovf",
+		),
+		xaAirOptLicmStCheck(
+			(xaAirOptLDpSrngBinop(true, alCons(-2, 0), alCons(0, imax)) == nil),
+			"srng-sub-imax-ovf",
+		),
+		xaAirOptLicmStCheck(
+			(xaAirOptLDpSrngBinop(nil, alCons(10, 5), alCons(0, 1)) == nil),
+			"srng-inv-lo-hi-reject",
+		),
+	}
+}
+
+// Regression checks for l.i64.to.ptr CSE, GVN l.le threading, loop-IV BCE/ctz proofs, and 4x scan unrolling.
+func xaAirOptStScanIvSelftest() any {
+	pr := xaAirParseStr(xaAirOptStScanIvSrc())
+	if alTruthy(xaAirErrP(pr)) {
+		return []any{alCat("scan-iv-parse: ", alStr(alTail(pr)))}
+	} else {
+		m0 := alTail(pr)
+		v0 := xaAirVerifyModOpts(m0, true)
+		lo := xaAirOptLMod(m0)
+		m := func() any { if alTruthy(xaAirErrP(lo)) { return nil }; return alTail(lo) }()
+		v1 := func() any { if (m == nil) { return []any{nil, nil} }; return xaAirVerifyModOpts(m, true) }()
+		fCse := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "si_i2p_cse") }()
+		fSp := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "si_i2p_sp") }()
+		fBce := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "si_iv_bce") }()
+		fNeg := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "si_iv_neg_keep") }()
+		fCtz := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "si_ctz_nn") }()
+		fGjt := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "si_gvn_le_jt") }()
+		fU4 := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "si_scan_u4") }()
+		fVol := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "si_scan_vol_keep") }()
+		fIrr := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "si_irred_keep") }()
+		fSame := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "si_same_tgt_keep") }()
+		fAttr := func() any { if (m == nil) { return nil }; return xaAirOptStFindFn(m, "si_gvn_attr_keep") }()
+		return xaAirOptLicmStFails(
+			append(
+				[]any{
+					xaAirOptLicmStCheck((!(alHead(v0) == nil)), "scan-iv-in-verify"),
+					xaAirOptLicmStCheck((!(alHead(v1) == nil)), "scan-iv-out-verify"),
+					xaAirOptLicmStCheck(
+						alAnd(fCse, func() any { return (xaAirOptStCountOp(fCse, "l.i64.to.ptr") == 1) }),
+						"scan-iv-i2p-cse",
+					),
+					xaAirOptLicmStCheck(
+						alAnd(fSp, func() any { return (xaAirOptStCountOp(fSp, "l.i64.to.ptr") == 2) }),
+						"scan-iv-i2p-sp-kept",
+					),
+					xaAirOptLicmStCheck(
+						alAnd(fBce, func() any { return (xaAirOptStCountOp(fBce, "l.ugt") == 0) }),
+						"scan-iv-bce-folded",
+					),
+					xaAirOptLicmStCheck(
+						alAnd(fNeg, func() any { return (xaAirOptStCountOp(fNeg, "l.ugt") == 1) }),
+						"scan-iv-neg-kept",
+					),
+					xaAirOptLicmStCheck(
+						alAnd(fCtz, func() any { return (xaAirOptStCountOp(fCtz, "l.lt") == 0) }),
+						"scan-iv-ctz-nn-folded",
+					),
+					xaAirOptLicmStCheck(
+						alAnd(fGjt, func() any { return (xaAirOptStCountOp(fGjt, "l.le") == 1) }),
+						"scan-iv-gvn-le-jt",
+					),
+					xaAirOptLicmStCheck(
+						alAnd(fU4, func() any { return (xaAirOptStCountOp(fU4, "l.load") == 10) }),
+						"scan-iv-unroll4",
+					),
+					xaAirOptLicmStCheck(
+						alAnd(fVol, func() any { return (xaAirOptStCountOp(fVol, "l.load") == 1) }),
+						"scan-iv-vol-kept",
+					),
+					xaAirOptLicmStCheck(
+						alAnd(fIrr, func() any { return (xaAirOptStCountOp(fIrr, "l.ugt") == 1) }),
+						"scan-iv-irred-kept",
+					),
+					xaAirOptLicmStCheck(
+						alAnd(fSame, func() any { return (xaAirOptStCountOp(fSame, "l.lt") == 1) }),
+						"scan-iv-same-tgt-kept",
+					),
+					xaAirOptLicmStCheck(
+						alAnd(fAttr, func() any { return (xaAirOptStCountOp(fAttr, "l.le") == 2) }),
+						"scan-iv-gvn-attr-kept",
+					),
+					xaAirOptLicmStCheck(
+						alEqual(xaBeX64DropDeadBlks(
+							[]any{
+								[]any{0, "fn"},
+								[]any{5, "e", 10},
+								[]any{4, 0, 1},
+								[]any{21},
+								[]any{4, 0, 99},
+								[]any{21},
+								[]any{0, 10},
+								[]any{4, 0, 2},
+								[]any{21},
+							},
+							nil,
+						), []any{
+							[]any{0, "fn"},
+							[]any{5, "e", 10},
+							[]any{4, 0, 1},
+							[]any{21},
+							[]any{0, 10},
+							[]any{4, 0, 2},
+							[]any{21},
+						}),
+						"x64-ddb-unlabeled-bs",
+					),
+					xaAirOptLicmStCheck(
+						alEqual(xaBeX64DropDeadBlks(
+							[]any{
+								[]any{0, "fn"},
+								[]any{5, "e", 100000},
+								[]any{0, 1},
+								[]any{4, 0, 1},
+								[]any{21},
+								[]any{4, 0, 99},
+								[]any{21},
+								[]any{0, 100000},
+								[]any{4, 0, 2},
+								[]any{21},
+							},
+							nil,
+						), []any{
+							[]any{0, "fn"},
+							[]any{5, "e", 100000},
+							[]any{0, 1},
+							[]any{4, 0, 1},
+							[]any{21},
+							[]any{0, 100000},
+							[]any{4, 0, 2},
+							[]any{21},
+						}),
+						"x64-ddb-unlabeled-map",
+					),
+					xaAirOptLicmStCheck(
+						alEqual(xaBeX64DropDeadBlks(
+							[]any{[]any{0, "fn"}, []any{4, 0, 1}, []any{21}, []any{0, 70000}, []any{4, 0, 7}, []any{21}},
+							alPut(map[any]any{}, 70000, true),
+						), []any{[]any{0, "fn"}, []any{4, 0, 1}, []any{21}, []any{0, 70000}, []any{4, 0, 7}, []any{21}}),
+						"x64-ddb-ref0-kept",
+					),
+				},
+				xaAirOptStSrngBinopChecks(),
+			),
+			xaAirOptSuSelftest(),
 		)
 	}
 }
