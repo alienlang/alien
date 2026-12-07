@@ -234,17 +234,35 @@
   (def- lock-for ((dir str) (slots i64)) -> i64 !fs
     (if (and (fx>= slots 1) (fx<= slots 1048576)) (lock-dir dir) -22))
 
-  ;; Initialize a new file only; persist its directory entry before allowing any commits.
+  ;; True when no complete log occupies `path`: it is absent, or shorter than a header, which only an interrupted
+  ;; creation leaves (no commit is acknowledged before a synced header). A longer file is never replaced.
+  (def- create-target-free? ((path str)) -> bool (!fs !fs-ro)
+    (let ((fd (fd-open path 64 0)))
+      (if (fx< fd 0)
+        (fx= fd -2)
+        (let* ((n (fd-size fd)) (_ (fd-close fd)))
+          (and (fx>= n 0) (fx< n 24))))))
+
+  ;; Stage the synced header under a temporary name and publish it by rename, so a crash or an I/O error during
+  ;; creation never leaves a header-less log that would make every later create and open fail.
+  (def- create-staged ((dir str) (lock i64) (slots i64) (mode WalFastMode)) -> (? WalFastLog) (!fs !fs-ro)
+    (let* ((path (cat dir "/fast.adbw")) (tmp (cat dir "/fast.adbw.tmp"))
+           (_u (sys-unlink tmp)) (fd (fd-open tmp 78 420)))
+      (cond
+        ((fx< fd 0) (let ((_ (fd-close lock))) nil))
+        ((not (and (fx= (fd-pwrite fd (header 0 0) 0) 24) (fx= (fd-fdatasync fd) 0) (sys-rename tmp path)))
+         (let ((_ (fd-close fd)) (_r (sys-unlink tmp)) (_lk (fd-close lock))) nil))
+        ((not (fx= (fd-fsync-dir dir) 0))
+         (let ((_ (fd-close fd)) (_r (sys-unlink path)) (_lk (fd-close lock))) nil))
+        (t (attach dir fd lock mode 0 0 (bytes-from-tvec (scratch slots) 32776 (fx+ 8 (fx* slots 25))))))))
+
+  ;; Initialize a new log only; persist its directory entry before allowing any commits.
   (def wal-fast-create ((dir str) (slots i64) (mode WalFastMode)) -> (? WalFastLog) (!fs !fs-ro)
     (let ((lock (lock-for dir slots)))
-      (if (fx< lock 0)
-        nil
-        (let ((fd (fd-open (cat dir "/fast.adbw") 78 420)))
-          (cond
-            ((fx< fd 0) (let ((_ (fd-close lock))) nil))
-            ((and (fx= (fd-pwrite fd (header 0 0) 0) 24) (fx= (fd-fdatasync fd) 0) (fx= (fd-fsync-dir dir) 0))
-             (attach dir fd lock mode 0 0 (bytes-from-tvec (scratch slots) 32776 (fx+ 8 (fx* slots 25)))))
-            (t (let ((_ (fd-close fd)) (_lk (fd-close lock))) nil)))))))
+      (cond
+        ((fx< lock 0) nil)
+        ((create-target-free? (cat dir "/fast.adbw")) (create-staged dir lock slots mode))
+        (t (let ((_ (fd-close lock))) nil)))))
 
   ;; Finish open only after validating recovery and durably truncating any incomplete final append.
   (def- open-replayed ((dir str) (fd i64) (lock i64) (slots i64) (mode WalFastMode) (raw str))
