@@ -12,6 +12,9 @@
 ;; Maximum incoming JSON envelope size accepted from the Wasm host (2 MiB).
 (def- max-req-bytes () -> i64 2097152)
 
+;; Limit both sides of the snapshot ABI to the same canonical JSON byte budget.
+(def- max-snapshot-bytes () -> i64 1048576)
+
 ;; Write byte string `s` into caller linear-memory output buffer; returns length, `-1` on null non-empty buffer, or `-1 - len` on resize.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let ((n (len s)))
@@ -28,7 +31,7 @@
 ;; Keep successful snapshots replayable within the 2 MiB request limit even with an escaped next command.
 (def- write-response ((prefix str) (st (map str any)) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let ((body (json/stringify st)))
-    (if (fx> (len body) 1048576)
+    (if (fx> (len body) (max-snapshot-bytes))
       (write-out "{\"ok\":false,\"output\":\"ERR_STATE: snapshot exceeds 1 MiB\"}" out-buf out-cap)
       (write-out (cat prefix body "}") out-buf out-cap))))
 
@@ -41,6 +44,8 @@
         (k/os-boot) out-buf out-cap))))
 
 ;; Decode and validate before executing any command; missing or null state explicitly requests boot.
+;; Oversized (>64 KiB) commands fail up front at the wire envelope with ERR_STATE: (ok=false, no state);
+;; direct native `os-exec-cmd` callers bypass this adapter and receive ERR_SIZE: from `os_shell.aln`.
 (def- step-request ((raw str) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let* ((pr (json/parse-unique raw))
          (req (cdr pr)))
@@ -49,7 +54,13 @@
       (let* ((cmd (get-or req "cmd" nil))
              (st (get-or req "state" (json/json-null)))
              (boot-p (json/json-null-p st)))
-        (if (and (stringp cmd) (fx<= (len cmd) 65536) (or boot-p (snapshot/os-valid-snapshot-p st)))
+        (if (and (fx= (map-len req) (if (has req "state") 2 1))
+                 (stringp cmd) (fx<= (len cmd) 65536)
+                 (or boot-p
+                     (and (snapshot/os-valid-snapshot-p st)
+                          ;; Canonical JSON never lengthens this schema's valid UTF-8 strings or bounded integers.
+                          (or (fx<= (len raw) (max-snapshot-bytes))
+                              (fx<= (len (json/stringify st)) (max-snapshot-bytes))))))
           (let* ((res (sh/os-exec-cmd (if boot-p (k/os-boot) st) cmd))
                  (prefix (cat "{\"ok\":true,\"output\":" (json/quote-str (at res 1)) ",\"state\":")))
             (write-response prefix (at res 0) out-buf out-cap))

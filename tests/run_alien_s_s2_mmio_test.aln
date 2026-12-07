@@ -203,10 +203,56 @@
     (and (run-driver-ok st-bin "xa-s2m-emit-trap-probe" (cat "(\"aarch64\" \"opt\" " (format-sexp p-opt) ")"))
          (run-driver-ok st-bin "xa-s2m-emit-layer0-e2e" (cat "(\"aarch64\" \"opt\" " (format-sexp l0-opt) ")")))))
 
-;; Build combined compiler+S1+S2 driver, run static S2 AIR/IR/machine-byte checks, and run x86-64 + AArch64 suites.
+;; Append a file-writing entrypoint to the driver without modifying the S2 primitive sources.
+(def- mir-emitter-src () -> str
+  (cat "\n(def xa-s2m-emit-mirs (dir) !fs-rw\n"
+       "  (xa-os-s-dump-target-mirs (xa-s2m-codegen-mod-src) (cat dir \"/s2_codegen\"))\n"
+       "  (xa-os-s-dump-target-mirs (xa-s2m-layer0-mod-src) (cat dir \"/s2_layer0\"))\n"
+       "  \"ok\")\n"))
+
+;; Cover every fence/codegen fixture and every UART and VirtIO leaf, including the Layer-0 caller.
+(def- mir-cases () -> (list (pair str i64))
+  (list (cons "s2_codegen_x64" 13) (cons "s2_layer0_x64" 8)
+        (cons "s2_codegen_a64" 13) (cons "s2_layer0_a64" 8)))
+
+;; Unlink even dangling symlinks so leftovers in a reused work directory cannot satisfy the gate.
+(def- clear-mirs ((work str) (xs (list (pair str i64)))) -> bool (!fs-ro !fs !io)
+  (if (null xs) t
+    (let ((p (cat work "/" (car (car xs)) ".mir")))
+      (if (and (sys-lstat p) (not (sys-unlink p)))
+        (progn (print-err (cat "FAIL: cannot clear stale MIR " p)) nil)
+        (clear-mirs work (cdr xs))))))
+
+;; Check the exact MIR count in the verifier trailer, not a substring of the file name or count.
+;; Exact `--air-file` format (tools/xa_ir_verify.aln):
+;; "IR-VERIFY PASS (<ms> ms): air-file=<path> air_fns=<N> mir_fns=<N> mir_insts=<N>"
+;; Parsing from the right keeps `air_fns=`, `mir_fns=`, and `mir_insts=` exact even if `<path>` has spaces.
+(def- verify-mir ((verifier str) (p str) (want i64)) -> bool (!fs-ro !io !exec)
+  (if (not (sh/file-p p))
+    (progn (print-err (cat "FAIL: missing S2 MIR dump " p)) nil)
+    (let* ((r (sh/exec-timeout 30 nil (list verifier "--strict-unpriv" "--air-file" p) ""))
+           (out (s/rstrip-nl (at r 1)))
+           (fields (reverse (s/split-ws out))))
+      (if (and (fx= (at r 0) 0) (fx< (string-find out "\n" 0) 0)
+               (s/starts-with out "IR-VERIFY PASS (")
+               (pairp fields) (pairp (cdr fields)) (pairp (cdr (cdr fields)))
+               (s/starts-with (car fields) "mir_insts=")
+               (equal (car (cdr fields)) (cat "mir_fns=" (str want)))
+               (s/starts-with (car (cdr (cdr fields))) "air_fns="))
+        (progn (print out) t)
+        (progn (print-err (cat "FAIL: S2 strict MIR " p " (wanted " (str want) " fns): " out (at r 2))) nil)))))
+
+;; Verify each architecture and scope independently, preserving all failures in the aggregate result.
+(def- verify-mirs ((verifier str) (work str) (xs (list (pair str i64))) (ok bool)) -> bool (!fs-ro !io !exec)
+  (if (null xs) ok
+    (let* ((c (car xs)) (pass (verify-mir verifier (cat work "/" (car c) ".mir") (cdr c))))
+      (verify-mirs verifier work (cdr xs) (and ok pass)))))
+
+;; Build combined compiler+S1+S2 driver, require strict MIR, and run x86-64 + AArch64 native probes.
 (def xa-cli-main () -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((args (cdr (sys-argv)))
          (comp (env-nonempty "COMPILER" "build/alien-compiler"))
+         (verifier (env-nonempty "IR_VERIFY" "build/alien-ir-verify"))
          (work (if (pairp args) (car args) (sh/mktemp-dir "alien-s-s2-mmio")))
          (own-work (null args))
          (src-path (cat work "/driver.aln"))
@@ -218,12 +264,18 @@
        (progn (print-err (cat "FAIL: src/xa_compiler_all.aln is stale (run make assemble): " (cdr asm-chk))) 1))
       ((or (null work) (not (sh/mkdir-p work)))
        (progn (print-err (cat "FAIL: cannot create " (str work))) 1))
+      ((or (not (clear-mirs work (mir-cases))) (not (sh/exec-p verifier)))
+       (progn
+         (if (not (sh/exec-p verifier)) (print-err (cat "FAIL: S2 strict MIR requires " verifier)))
+         (if own-work (sh/rm-rf work))
+         1))
       (t
        (let* ((combined (bytes-concat (list (read-file "src/xa_compiler_all.aln")
                                             "\n"
                                             (read-file "tests/alien_s_os_selftest.aln")
                                             "\n"
-                                            (read-file "tests/alien_s_s2_mmio_test.aln"))))
+                                            (read-file "tests/alien_s_s2_mmio_test.aln")
+                                            (mir-emitter-src))))
               (_ (write-file src-path combined))
               (build-r (sh/exec-timeout 180 nil
                          (list comp "--call" "xa-compile-air-m4b-elf-packed"
@@ -234,16 +286,19 @@
              (if own-work (sh/rm-rf work))
              1)
            (let* ((ok-static (run-driver-ok st-bin "xa-s2m-check-static" ""))
-                  (ok-x64 (if ok-static (run-arch-suite st-bin work "x86-64" nil) nil))
+                  (ok-mir (and ok-static (run-driver-ok st-bin "xa-s2m-emit-mirs" (cat "(" (format-sexp work) ")"))
+                               (verify-mirs verifier work (mir-cases) t)))
+                  (ok-x64 (and ok-static (run-arch-suite st-bin work "x86-64" nil)))
                   (ok-a64 (cond
-                            ((not ok-x64) nil)
+                            ((not ok-static) nil)
                             ((null qemu)
                              (if (run-a64-emit-only st-bin work)
                                (progn (print "[SKIP] Alien-S S2 aarch64 execution: qemu-aarch64 not found") t)
                                nil))
                             (t (run-arch-suite st-bin work "aarch64" qemu)))))
+             (if ok-mir (print "[PASS] S2 strict MIR: x86-64 21/21, AArch64 21/21"))
              (if own-work (sh/rm-rf work))
              (cond
-               ((not (and ok-static ok-x64 ok-a64)) 1)
+               ((not (and ok-static ok-mir ok-x64 ok-a64)) 1)
                ((null qemu) (progn (print "[PASS] Alien-S S2 x86-64 execution and AArch64 codegen") 0))
                (t (progn (print "[PASS] Alien-S S2 MMIO and hardware fences (x86-64 + aarch64)") 0))))))))))
