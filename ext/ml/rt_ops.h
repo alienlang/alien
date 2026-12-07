@@ -4917,8 +4917,15 @@ static void rt_gemv_f32_nrange(const float * __restrict__ A, const float * __res
             __m512 r2 = _mm512_setzero_ps(), r3 = _mm512_setzero_ps();
             __m512 r4 = _mm512_setzero_ps(), r5 = _mm512_setzero_ps();
             __m512 r6 = _mm512_setzero_ps(), r7 = _mm512_setzero_ps();
+            const uint64_t nstride = (uint64_t)N * 4u;
             for (int64_t k = 0; k < K; ++k) {
                 const float *bk = B + k * N + jc;
+                /* Bounded software prefetch: bring the first cache line of the weight
+                 * chunk 4 K-steps ahead into L1, covering the hardware prefetcher's
+                 * 4 KiB page-crossing blind spots on the strided row-major stream.
+                 * One line per step keeps bandwidth overhead low under contention. */
+                if (k + 4 < K)
+                    _mm_prefetch((const char *)((uintptr_t)bk + 4u * nstride), _MM_HINT_T0);
                 __m512 va = _mm512_set1_ps(A[k]);
                 r0 = _mm512_fmadd_ps(va, _mm512_loadu_ps(bk + 0), r0);
                 r1 = _mm512_fmadd_ps(va, _mm512_loadu_ps(bk + 16), r1);
@@ -5023,6 +5030,11 @@ static void rt_gemv_f32_nrange(const float * __restrict__ A, const float * __res
         for (; j + 4 <= n1; j += 4) {
             const float *b0 = B + (j + 0) * K;
             const float *b1 = b0 + K, *b2 = b1 + K, *b3 = b2 + K;
+            /* Prefetch next 2 rows into L2 to warm TLB and cache for the next iteration. */
+            if (j + 8 <= n1) {
+                _mm_prefetch((const char *)((uintptr_t)b3 + (uint64_t)K * 4u), _MM_HINT_T1);
+                _mm_prefetch((const char *)((uintptr_t)b3 + (uint64_t)K * 8u), _MM_HINT_T1);
+            }
             __m512 s0a = _mm512_setzero_ps(), s0b = _mm512_setzero_ps();
             __m512 s1a = _mm512_setzero_ps(), s1b = _mm512_setzero_ps();
             __m512 s2a = _mm512_setzero_ps(), s2b = _mm512_setzero_ps();
