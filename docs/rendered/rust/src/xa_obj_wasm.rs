@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 131 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 146 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -897,42 +897,153 @@ pub fn xa_obj_wasm_pp_inv_cmp_hi(op: Val) -> Val {
     al_wrap((base + (if (k == 0) { 2 } else { (if (k == 1) { 3 } else { (if (k == 2) { 0 } else { 1 }) }) })))
 }
 
-/// Rewrite a forward body into (body-rev . call-targets). The locals policy holds read counts and safe copy aliases.
+/// Swapped-operand equivalent of a commutative or flippable integer binary opcode (`op(b, a) == swap(op)(a, b)`), or -1.
+pub fn xa_obj_wasm_pp_swap_binop(op: Val) -> Val {
+    if ((op == 70) ||
+        (op == 71) ||
+        (op == 81) ||
+        (op == 82) ||
+        (op == 106) ||
+        (op == 108) ||
+        (op == 113) ||
+        (op == 114) ||
+        (op == 115) ||
+        (op == 124) ||
+        (op == 126) ||
+        (op == 131) ||
+        (op == 132) ||
+        (op == 133)) {
+        op
+    } else if ((op == 72) ||
+        (op == 73) ||
+        (op == 76) ||
+        (op == 77) ||
+        (op == 83) ||
+        (op == 84) ||
+        (op == 87) ||
+        (op == 88)) {
+        al_wrap((op + 2))
+    } else if ((op == 74) ||
+        (op == 75) ||
+        (op == 78) ||
+        (op == 79) ||
+        (op == 85) ||
+        (op == 86) ||
+        (op == 89) ||
+        (op == 90)) {
+        al_wrap((op - 2))
+    } else {
+        -1
+    }
+}
+
+/// Collect the set of copy-source locals that have at least one copy alias in `copies`.
+pub fn xa_obj_wasm_pp_aliased_srcs(ks: Val, copies: Val, m: Val) -> Val {
+    if ks.is_none() {
+        m
+    } else {
+        xa_obj_wasm_pp_aliased_srcs(tail(ks), copies, map_put(m, copies.get(head(ks)), true))
+    }
+}
+
+/// Parse one pure push instruction (`i32.const`, `i64.const`, `global.get`, or `local.get != pend`) for set-push-get fusion.
+/// Returns `(rest-after-push . emitted-rev-bytes)` or nil.
+pub fn xa_obj_wasm_pp_simple_push(xs: Val, pend: Val, lp: Val) -> Val {
+    if (xs.is_none() || pairp(head(xs))) {
+        None
+    } else {
+        let op = head(xs);
+        if ((op == 65) || (op == 66) || (op == 35)) {
+            let r = xa_obj_wasm_pp_copy_imm(op, tail(xs), cons(op, None));
+            cons(head(r), tail(r))
+        } else if (op == 32) {
+            let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+            let src = (nth(1, lp)).get(head(r));
+            let u = (if src.is_none() { head(r) } else { src });
+            if ((head(r) == pend) || (u == pend) || (!xa_obj_wasm_pp_copy_dst(tail(r)).is_none())) {
+                None
+            } else {
+                cons(tail(r), xa_obj_wasm_pp_lop(32, u, None))
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Match `pend` (unaliased 1-use `local.set pend`) followed by `simple-push; local.get pend; comm/flip-binop`.
+/// Rejects any `pend` with copy aliases (`nth 2 lp`) so eliding `local.set pend` can never break alias reads.
+pub fn xa_obj_wasm_pp_match_spg(xs: Val, pend: Val, lp: Val) -> Val {
+    if ((pend < 0) || (!(al_eq((nth(0, lp)).get(pend), 1))) || (!(nth(2, lp)).get(pend).is_none())) {
+        None
+    } else {
+        let p = xa_obj_wasm_pp_simple_push(xs, pend, lp);
+        if p.is_none() {
+            None
+        } else {
+            let r1 = head(p);
+            if (pairp(r1) && (!pairp(head(r1))) && (head(r1) == 32)) {
+                let g = xa_obj_wasm_pp_uleb(tail(r1), 0, 1);
+                let r2 = tail(g);
+                if ((head(g) == pend) && pairp(r2) && (!pairp(head(r2)))) {
+                    let sw = xa_obj_wasm_pp_swap_binop(head(r2));
+                    if (sw >= 0) {
+                        vec![tail(r2), sw, tail(p)]
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Rewrite a forward body into (body-rev . call-targets). `lp` holds `(gets copies aliased-srcs)`.
 pub fn xa_obj_wasm_pp_rw(xs: Val, lp: Val, d: Val, w: Val, pend: Val, lc: Val, cs: Val, acc: Val) -> Val {
     if xs.is_none() {
         cons(xa_obj_wasm_pp_flush(pend, acc), cs)
     } else if pairp(head(xs)) {
         xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, xa_obj_wasm_br_if(al_wrap((d + al_wrap((w - 1)))), xa_obj_wasm_pp_flush(pend, acc)))
     } else {
-        let op = head(xs);
-        if (op == 32) {
-            let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
-            let dst = xa_obj_wasm_pp_copy_dst(tail(r));
-            let src = tail(lp).get(head(r));
-            if ((!dst.is_none()) && al_eq(tail(lp).get(head(dst)), head(r))) {
-                xa_obj_wasm_pp_rw(tail(dst), lp, d, w, pend, lc, cs, acc)
-            } else {
-                xa_obj_wasm_pp_rw_get(tail(r), (if src.is_none() { head(r) } else { src }), lp, d, w, pend, lc, cs, acc)
-            }
-        } else if (op == 33) {
-            let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
-            xa_obj_wasm_pp_rw(tail(r), lp, d, w, head(r), (if al_truthy(&(lc)) { (pend < 0) } else { None }), cs, xa_obj_wasm_pp_flush(pend, acc))
-        } else if (op == 34) {
-            let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
-            xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, head(r), xa_obj_wasm_pp_flush(pend, acc)))
-        } else if ((op == 69) && al_truthy(&(lc)) && (pend < 0)) {
-            xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
+        let spg = xa_obj_wasm_pp_match_spg(xs, pend, lp);
+        if (!spg.is_none()) {
+            let sw = nth(1, spg);
+            xa_obj_wasm_pp_rw(nth(0, spg), lp, d, w, -1, (xa_obj_wasm_pp_inv_cmp(sw) >= 0), cs, cons(sw, xa_obj_wasm_pp_revcat(reverse(nth(2, spg)), acc)))
         } else {
-            xa_obj_wasm_pp_rw_op(op, tail(xs), lp, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
+            let op = head(xs);
+            if (op == 32) {
+                let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+                let dst = xa_obj_wasm_pp_copy_dst(tail(r));
+                let src = (nth(1, lp)).get(head(r));
+                if ((!dst.is_none()) && al_eq((nth(1, lp)).get(head(dst)), head(r))) {
+                    xa_obj_wasm_pp_rw(tail(dst), lp, d, w, pend, lc, cs, acc)
+                } else {
+                    xa_obj_wasm_pp_rw_get(tail(r), (if src.is_none() { head(r) } else { src }), lp, d, w, pend, lc, cs, acc)
+                }
+            } else if (op == 33) {
+                let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+                xa_obj_wasm_pp_rw(tail(r), lp, d, w, head(r), (if al_truthy(&(lc)) { (pend < 0) } else { None }), cs, xa_obj_wasm_pp_flush(pend, acc))
+            } else if (op == 34) {
+                let r = xa_obj_wasm_pp_uleb(tail(xs), 0, 1);
+                xa_obj_wasm_pp_rw(tail(r), lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, head(r), xa_obj_wasm_pp_flush(pend, acc)))
+            } else if ((op == 69) && al_truthy(&(lc)) && (pend < 0)) {
+                xa_obj_wasm_pp_rw(tail(xs), lp, d, w, -1, None, cs, cons(xa_obj_wasm_pp_inv_cmp(head(acc)), tail(acc)))
+            } else {
+                xa_obj_wasm_pp_rw_op(op, tail(xs), lp, d, w, cs, xa_obj_wasm_pp_flush(pend, acc))
+            }
         }
     }
 }
 
-/// Fuse adjacent set/get of the same local, or elide both when no other read can observe the store.
+/// Fuse adjacent set/get of the same local, or elide both when no other read (direct or alias) can observe the store.
 pub fn xa_obj_wasm_pp_rw_get(xs: Val, v: Val, lp: Val, d: Val, w: Val, pend: Val, lc: Val, cs: Val, acc: Val) -> Val {
     if (!(v == pend)) {
         xa_obj_wasm_pp_rw(xs, lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(32, v, xa_obj_wasm_pp_flush(pend, acc)))
-    } else if al_eq(head(lp).get(v), 1) {
+    } else if (al_eq((nth(0, lp)).get(v), 1) && (nth(2, lp)).get(v).is_none()) {
         xa_obj_wasm_pp_rw(xs, lp, d, w, -1, lc, cs, acc)
     } else {
         xa_obj_wasm_pp_rw(xs, lp, d, w, -1, None, cs, xa_obj_wasm_pp_lop(34, v, acc))
@@ -995,7 +1106,8 @@ pub fn xa_obj_wasm_pp_body_rw(body: Val, np: Val, locals: Val, rv: Val, trap_fn:
         true
     };
     let pre = (if (w == 0) { None } else { (if (w == 1) { xa_obj_wasm_block(64, None) } else { xa_obj_wasm_block((if rv.is_none() { 64 } else { head(rv) }), xa_obj_wasm_block(64, None)) }) });
-    let r = xa_obj_wasm_pp_rw(body, cons(nth(0, sc), copies), 0, w, -1, None, None, pre);
+    let aliased = xa_obj_wasm_pp_aliased_srcs(map_keys(copies), copies, HashMap::new());
+    let r = xa_obj_wasm_pp_rw(body, vec![nth(0, sc), copies, aliased], 0, w, -1, None, None, pre);
     if (w == 0) {
         r
     } else {
@@ -1157,12 +1269,133 @@ pub fn xa_obj_wasm_pp_keep(fs: Val, i: Val, seen: Val, remap: Val, acc: Val) -> 
     }
 }
 
+/// Accumulate call-site counts of targets `ts` into `m`.
+pub fn xa_obj_wasm_pp_add_calls(ts: Val, m: Val) -> Val {
+    if ts.is_none() {
+        m
+    } else {
+        xa_obj_wasm_pp_add_calls(tail(ts), xa_obj_wasm_pp_inc(m, head(ts)))
+    }
+}
+
+/// Count total call occurrences to every function across all reachable bodies in `fs`.
+pub fn xa_obj_wasm_pp_call_counts(fs: Val, i: Val, seen: Val, m: Val) -> Val {
+    if fs.is_none() {
+        m
+    } else if seen.get(i).is_none() {
+        xa_obj_wasm_pp_call_counts(tail(fs), al_wrap((i + 1)), seen, m)
+    } else {
+        xa_obj_wasm_pp_call_counts(tail(fs), al_wrap((i + 1)), seen, xa_obj_wasm_pp_add_calls(nth(3, head(fs)), m))
+    }
+}
+
+/// Collect `(neg-call-count . (old-idx . fn-rec))` pairs for reachable functions so hot callees get 1-byte indices.
+pub fn xa_obj_wasm_pp_hot_ents(fs: Val, i: Val, seen: Val, cnts: Val, acc: Val) -> Val {
+    if fs.is_none() {
+        reverse(acc)
+    } else if seen.get(i).is_none() {
+        xa_obj_wasm_pp_hot_ents(tail(fs), al_wrap((i + 1)), seen, cnts, acc)
+    } else {
+        let c = {
+            let v = cnts.get(i);
+            if v.is_none() {
+                0
+            } else {
+                v
+            }
+        };
+        xa_obj_wasm_pp_hot_ents(tail(fs), al_wrap((i + 1)), seen, cnts, cons(cons(al_wrap((0 - c)), cons(i, head(fs))), acc))
+    }
+}
+
+/// Assign consecutive new indices from `next` to sorted `(neg-cnt . (old-idx . fn-rec))` entries.
+pub fn xa_obj_wasm_pp_hot_renum(es: Val, next: Val, m: Val) -> Val {
+    if es.is_none() {
+        m
+    } else {
+        xa_obj_wasm_pp_hot_renum(tail(es), al_wrap((next + 1)), map_put(m, head(tail(head(es))), next))
+    }
+}
+
+/// Materialize sorted surviving functions in their final index order, renumbering calls and locals.
+pub fn xa_obj_wasm_pp_hot_keep(es: Val, remap: Val, acc: Val) -> Val {
+    if es.is_none() {
+        reverse(acc)
+    } else {
+        let f = tail(tail(head(es)));
+        xa_obj_wasm_pp_hot_keep(tail(es), remap, cons(vec![nth(0, f), nth(1, f), xa_obj_wasm_pp_fix(nth(2, f), remap, nth(4, f), None)], acc))
+    }
+}
+
+/// Compare two `(neg-cnt . (old-idx . fn-rec))` entries deterministically by `(neg-cnt, old-idx)` ascending.
+pub fn xa_obj_wasm_pp_hot_lt(a: Val, b: Val) -> Val {
+    ((head(a) < head(b)) || ((head(a) == head(b)) && (head(tail(a)) < head(tail(b)))))
+}
+
+/// Merge two sorted hot-entry lists preserving `(neg-cnt, old-idx)` order.
+pub fn xa_obj_wasm_pp_hot_merge(a: Val, b: Val, acc: Val) -> Val {
+    if a.is_none() {
+        xa_obj_wasm_pp_revcat(b, acc)
+    } else if b.is_none() {
+        xa_obj_wasm_pp_revcat(a, acc)
+    } else if al_truthy(&(xa_obj_wasm_pp_hot_lt(head(a), head(b)))) {
+        xa_obj_wasm_pp_hot_merge(tail(a), b, cons(head(a), acc))
+    } else {
+        xa_obj_wasm_pp_hot_merge(a, tail(b), cons(head(b), acc))
+    }
+}
+
+/// Wrap each entry as a 1-element sorted run for tail-recursive bottom-up merge sort.
+pub fn xa_obj_wasm_pp_hot_runs(es: Val, acc: Val) -> Val {
+    if es.is_none() {
+        acc
+    } else {
+        xa_obj_wasm_pp_hot_runs(tail(es), cons(vec![head(es)], acc))
+    }
+}
+
+/// Merge adjacent sorted run pairs in one tail-recursive pass.
+pub fn xa_obj_wasm_pp_hot_pass(runs: Val, acc: Val) -> Val {
+    if runs.is_none() {
+        acc
+    } else if tail(runs).is_none() {
+        cons(head(runs), acc)
+    } else {
+        xa_obj_wasm_pp_hot_pass(tail(tail(runs)), cons(reverse(xa_obj_wasm_pp_hot_merge(head(runs), head(tail(runs)), None)), acc))
+    }
+}
+
+/// Repeatedly merge sorted runs until one sorted list remains (100% tail-recursive, Stage-0 safe).
+pub fn xa_obj_wasm_pp_hot_fold(runs: Val) -> Val {
+    if runs.is_none() {
+        None
+    } else if tail(runs).is_none() {
+        head(runs)
+    } else {
+        xa_obj_wasm_pp_hot_fold(xa_obj_wasm_pp_hot_pass(runs, None))
+    }
+}
+
+/// Deterministic tail-recursive merge sort of `(neg-cnt . (old-idx . fn-rec))` by `(neg-cnt, old-idx)` ascending.
+pub fn xa_obj_wasm_pp_sort_hot(es: Val) -> Val {
+    xa_obj_wasm_pp_hot_fold(xa_obj_wasm_pp_hot_runs(es, None))
+}
+
 /// Drop every defined function that the roots (exported, table and start function indices) cannot reach. Returns
-/// (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices).
+/// (funcs . remap): encoder funcs plus the old -> new function index map (imports keep their indices). When more
+/// than 128 functions survive, sort by `(neg-call-count, old-index)` so hot callees take 1-byte LEB indices.
 pub fn xa_obj_wasm_pp_shake(fs: Val, nimp: Val, roots: Val) -> Val {
     let seen = xa_obj_wasm_pp_reach(roots, xa_obj_wasm_pp_callmap(fs, nimp, HashMap::new()), HashMap::new());
-    let remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, xa_obj_wasm_pp_imp_map(0, nimp, HashMap::new()));
-    cons(xa_obj_wasm_pp_keep(fs, nimp, seen, remap, None), remap)
+    let imp_m = xa_obj_wasm_pp_imp_map(0, nimp, HashMap::new());
+    if (al_wrap((nimp + seen.len())) <= 128) {
+        let remap = xa_obj_wasm_pp_renum(fs, nimp, nimp, seen, imp_m);
+        cons(xa_obj_wasm_pp_keep(fs, nimp, seen, remap, None), remap)
+    } else {
+        let cnts = xa_obj_wasm_pp_call_counts(fs, nimp, seen, HashMap::new());
+        let sorted = xa_obj_wasm_pp_sort_hot(xa_obj_wasm_pp_hot_ents(fs, nimp, seen, cnts, None));
+        let remap = xa_obj_wasm_pp_hot_renum(sorted, nimp, imp_m);
+        cons(xa_obj_wasm_pp_hot_keep(sorted, remap, None), remap)
+    }
 }
 
 /// Forward bytes of one post-processed body (all locals parameters) with identity call numbering (trap function 7).
@@ -1238,6 +1471,58 @@ pub fn xa_obj_wasm_pp_selftest() -> Val {
             "relocal-body",
             xa_obj_wasm_pp_fix(nth(0, rl), HashMap::new(), nth(3, rl), None),
             vec![32, 1, 32, 1, 124, 32, 2, 26, 34, 0, 26]
+        ],
+        vec![
+            "spg-add",
+            xa_obj_wasm_pp_run(vec![32, 0, 33, 1, 66, 5, 32, 1, 124, 26], None),
+            vec![32, 0, 66, 5, 124, 26]
+        ],
+        vec![
+            "spg-lt-flip",
+            xa_obj_wasm_pp_run(vec![32, 0, 33, 1, 32, 2, 32, 1, 83, 69, 26], None),
+            vec![32, 0, 32, 2, 87, 26]
+        ],
+        vec![
+            "spg-i32-add",
+            xa_obj_wasm_pp_run(vec![32, 0, 33, 1, 65, 5, 32, 1, 106, 26], None),
+            vec![32, 0, 65, 5, 106, 26]
+        ],
+        vec![
+            "spg-i32-lt-flip",
+            xa_obj_wasm_pp_run(vec![32, 0, 33, 1, 32, 2, 32, 1, 72, 69, 26], None),
+            vec![32, 0, 32, 2, 76, 26]
+        ],
+        vec![
+            "spg-neg-two-reads",
+            xa_obj_wasm_pp_run(vec![32, 0, 33, 1, 66, 5, 32, 1, 124, 32, 1, 124, 26], None),
+            vec![32, 0, 33, 1, 66, 5, 32, 1, 124, 32, 1, 124, 26]
+        ],
+        vec![
+            "spg-neg-push-pend",
+            xa_obj_wasm_pp_run(vec![32, 0, 33, 1, 32, 1, 32, 1, 124, 26], None),
+            vec![32, 0, 34, 1, 32, 1, 124, 26]
+        ],
+        vec![
+            "spg-neg-sub",
+            xa_obj_wasm_pp_run(vec![32, 0, 33, 1, 66, 5, 32, 1, 125, 26], None),
+            vec![32, 0, 33, 1, 66, 5, 32, 1, 125, 26]
+        ],
+        vec![
+            "spg-neg-tee",
+            xa_obj_wasm_pp_run(vec![32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26], None),
+            vec![32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26]
+        ],
+        vec![
+            "shake-ref-func",
+            nth(
+                2,
+                head(head(xa_obj_wasm_pp_shake(vec![
+                    xa_obj_wasm_pp_rec(vec![210, 3, 26]),
+                    xa_obj_wasm_pp_rec(vec![16, 1]),
+                    xa_obj_wasm_pp_rec(vec![16, 0])
+                ], 1, vec![1])))
+            ),
+            vec![210, 2, 26]
         ]
     ], None)
 }
@@ -1254,6 +1539,8 @@ pub fn xa_obj_wasm_pp_copy_selftest() -> Val {
     let branch = vec![32, 0, 33, 1, 65, 1, 4, 64, 66, 5, 33, 0, 11, 32, 1, 26];
     let reload = vec![32, 0, 33, 1, 16, 3, 65, 0, 41, 3, 0, 33, 1, 32, 1, 26];
     let twice = vec![32, 0, 33, 1, 1, 32, 1, 32, 1, 124, 26];
+    let spg_alias = vec![32, 0, 66, 1, 124, 33, 1, 32, 1, 33, 2, 66, 5, 32, 2, 124, 26];
+    let spg_alias2 = vec![32, 0, 66, 1, 124, 33, 1, 32, 1, 33, 2, 66, 5, 32, 2, 124, 32, 1, 124, 26];
     xa_obj_wasm_pp_check(vec![
         vec!["copy-single", xa_obj_wasm_pp_copy_test(vec![32, 0, 33, 1, 1, 32, 1, 26]), vec![1, 32, 0, 26]],
         vec!["copy-tee-modified", xa_obj_wasm_pp_copy_test(modified), modified],
@@ -1268,6 +1555,16 @@ pub fn xa_obj_wasm_pp_copy_selftest() -> Val {
             "copy-chain",
             xa_obj_wasm_pp_copy_test(vec![32, 0, 33, 1, 1, 32, 1, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26]),
             vec![1, 32, 0, 33, 2, 1, 66, 5, 33, 0, 32, 2, 26]
+        ],
+        vec![
+            "spg-neg-aliased",
+            xa_obj_wasm_pp_copy_test(spg_alias),
+            vec![32, 0, 66, 1, 124, 33, 1, 66, 5, 32, 1, 124, 26]
+        ],
+        vec![
+            "spg-neg-aliased-extra",
+            xa_obj_wasm_pp_copy_test(spg_alias2),
+            vec![32, 0, 66, 1, 124, 33, 1, 66, 5, 32, 1, 124, 32, 1, 124, 26]
         ]
     ], None)
 }
@@ -1277,7 +1574,7 @@ pub fn xa_obj_wasm_pp_copy_selftest() -> Val {
 pub fn xa_obj_wasm_pp_selftest_cli() -> Val {
     let bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest());
     if bad.is_none() {
-        print("[PASS] wasm body post-pass self-test (18 cases)");
+        print("[PASS] wasm body post-pass self-test (29 cases)");
         0
     } else {
         panic!("{}", concat("wasm body post-pass self-test failed: ", format_sexp(bad)));

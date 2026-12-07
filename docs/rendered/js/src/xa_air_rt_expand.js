@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 171 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 185 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -31,6 +31,13 @@ function al_bytes(s) { // UTF-8 bytes of a string; a lone surrogate U+DC80..U+DC
 function al_idx(i) { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
   if (typeof i !== "bigint") throw new TypeError("index must be an integer");
   return Number(i);
+}
+function al_at(v, i) { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
@@ -332,10 +339,72 @@ function xaAirRtSElimIns(ins, outs, fs) {
   }
 }
 
-/** Forgets atom x but keeps every fact it implied between other atoms (Fourier-Motzkin elimination). */
-function xaAirRtSElim(fs, x) {
+/** True when string s[i..end-1] consists of one or more ASCII digits. */
+function xaAirRtSDigitsP(s, i, end) {
+  if ((i >= end)) {
+    return true;
+  } else {
+    const c = al_at(s, i);
+    if (((c >= 48n) && (c <= 57n))) {
+      return xaAirRtSDigitsP(s, al_wrap((i + 1n)), end);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when atom a is a derived `xa-s-sar-<k>-<len-nm>` atom for slice length atom `len-nm`. */
+function xaAirRtSSarOfLenP(a, lenNm) {
+  const slen = (1n + al_len(lenNm));
+  const alen = al_len(a);
+  return (
+    (alen > (9n + slen))
+      ? (
+        al_equal(al_sub(a, 0n, 9n), "xa-s-sar-")
+          ? (
+            al_equal(al_sub(a, (alen - slen), alen), ("-" + lenNm))
+              ? xaAirRtSDigitsP(a, 9n, (alen - slen))
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Collects all derived `xa-s-sar-<k>-<len-nm>` atoms present in `atoms`. */
+function xaAirRtSSarAtomsFor(atoms, lenNm, acc) {
+  if ((atoms === null)) {
+    return acc;
+  } else {
+    const a = head(atoms);
+    return xaAirRtSSarAtomsFor(tail(atoms), lenNm, (al_truthy(xaAirRtSSarOfLenP(a, lenNm)) ? cons(a, acc) : acc));
+  }
+}
+
+/** Forgets a single atom x while keeping every implied fact between other atoms (Fourier-Motzkin elimination). */
+function xaAirRtSElimOne(fs, x) {
   const sp = xaAirRtSSplit(fs, x, null, null, null);
   return xaAirRtSElimIns(nth(0n, sp), nth(1n, sp), nth(2n, sp));
+}
+
+/** Eliminates each atom in xs using single-atom Fourier-Motzkin elimination. */
+function xaAirRtSElimOnes(fs, xs) {
+  if ((xs === null)) {
+    return fs;
+  } else {
+    return xaAirRtSElimOnes(xaAirRtSElimOne(fs, head(xs)), tail(xs));
+  }
+}
+
+/** Forgets atom x (and any derived `xa-s-sar-*-<x>` atoms when x is a slice length), keeping implied facts. */
+function xaAirRtSElim(fs, x) {
+  const fs1 = xaAirRtSElimOne(fs, x);
+  if (((al_len(x) >= 9n) && al_equal(al_sub(x, 0n, 9n), "xa-s-len-"))) {
+    return xaAirRtSElimOnes(fs1, xaAirRtSSarAtomsFor(xaAirRtSAtoms(fs1, null), x, null));
+  } else {
+    return fs1;
+  }
 }
 
 /** Eliminates every atom named in xs. */
@@ -470,6 +539,8 @@ function xaAirRtSAssigned(stk, acc) {
 function xaAirRtSRoomP(fs, p, k) {
   if ((al_equal(p, xaAirRtSZero()) || (k === 0n))) {
     return true;
+  } else if (((al_len(p) >= 9n) && al_equal(al_sub(p, 0n, 9n), "xa-s-sar-") && al_truthy(xaAirRtSSmallP(k)))) {
+    return true;
   } else if ((k > 0n)) {
     return xaAirRtSRoomKeys(xaAirRtSAtoms(fs, null), xaAirRtSDists(xaAirRtSRev(fs, null), p), p, (0n - k), (9223372036854775807n - k));
   } else {
@@ -560,7 +631,10 @@ function xaAirRtSValueSyms(stk, acc) {
     } else if ((al_truthy(xaAirRtSFormP(x, 2n)) && al_eq(head(x), sym("len")))) {
       return xaAirRtSValueSyms(cons(nth(1n, x), tail(stk)), acc);
     } else if ((al_truthy(xaAirRtSFormP(x, 3n)) &&
-      al_truthy(xaAirRtInListP(head(x), [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("shr")])))) {
+      al_truthy(xaAirRtInListP(
+        head(x),
+        [sym("+"), sym("-"), sym("*"), sym("bit-and"), sym("shr"), sym("shl"), sym("sar")]
+      )))) {
       return xaAirRtSValueSyms(cons(nth(1n, x), cons(nth(2n, x), tail(stk))), acc);
     } else if ((al_truthy(xaAirRtSFormP(x, 4n)) && al_eq(head(x), sym("if")))) {
       return xaAirRtSValueSyms(cons(nth(2n, x), cons(nth(3n, x), tail(stk))), acc);
@@ -714,7 +788,7 @@ function xaAirRtSRelMap(syms, m) {
   }
 }
 
-/** Returns true if fact atom a may carry facts: zero, slice lengths, and relevant locals (all, if no set is known). */
+/** Returns true if fact atom a may carry facts: zero, slice lengths, sar-scaled lengths, and relevant locals. */
 function xaAirRtSRelP(a, env) {
   const rel = xaSbGetVal("xa-s-rel", env);
   return (
@@ -723,7 +797,11 @@ function xaAirRtSRelP(a, env) {
       : (
         al_equal(a, xaAirRtSZero())
           ? true
-          : (((al_len(a) >= 9n) && al_equal(al_sub(a, 0n, 9n), "xa-s-len-")) ? true : xaSbHasP(a, rel))
+          : (
+            ((al_len(a) >= 9n) && al_equal(al_sub(a, 0n, 9n), "xa-s-len-"))
+              ? true
+              : (((al_len(a) >= 9n) && al_equal(al_sub(a, 0n, 9n), "xa-s-sar-")) ? true : xaSbHasP(a, rel))
+          )
       )
   );
 }
@@ -784,7 +862,12 @@ function xaAirRtSSmallLitEnv(x, env) {
   }
 }
 
-/** Resolves the innermost term of a constant chain: an i64 local, a slice length (len s), or a literal/struct const. */
+/** Canonical fact atom name for `(sar (len s) k)` given shift k and slice length atom `len-nm`. */
+function xaAirRtSSarAtom(k, lenNm) {
+  return ("xa-s-sar-" + (numberToString(k) + ("-" + lenNm)));
+}
+
+/** Resolves the innermost term of a constant chain: an i64 local, `(len s)`, `(sar (len s) k)`, or a literal/const. */
 function xaAirRtSLinAtom(x, env) {
   const k = xaAirRtSSmallLitEnv(x, env);
   if ((!(k === null))) {
@@ -800,6 +883,18 @@ function xaAirRtSLinAtom(x, env) {
     const e = ((nth(1n, x) === null) ? null : xaSbGet(symbolToString(nth(1n, x)), env));
     if (((!(e === null)) && pairp(tail(e)))) {
       return cons(symbolToString(nth(1n, tail(e))), 0n);
+    } else {
+      return null;
+    }
+  } else if ((al_truthy(xaAirRtSFormP(x, 3n)) &&
+    al_eq(head(x), sym("sar")) &&
+    al_truthy(xaAirRtSFormP(nth(1n, x), 2n)) &&
+    al_eq(head(nth(1n, x)), sym("len")) &&
+    symbolp(nth(1n, nth(1n, x))))) {
+    const sh = xaAirRtSSmallLitEnv(nth(2n, x), env);
+    const e = ((nth(1n, nth(1n, x)) === null) ? null : xaSbGet(symbolToString(nth(1n, nth(1n, x))), env));
+    if (((!(sh === null)) && (sh >= 1n) && (sh <= 30n) && (!(e === null)) && pairp(tail(e)))) {
+      return cons(xaAirRtSSarAtom(sh, symbolToString(nth(1n, tail(e)))), 0n);
     } else {
       return null;
     }
@@ -1099,7 +1194,158 @@ function xaAirRtSUnsignedUpper(e, env, fs) {
   return xaAirRtSUpperLoop([[sym("expr"), e]], null, env, fs);
 }
 
-/** Facts after local x takes the value of e: use linear relations first, then nonnegative intervals. */
+/** Returns exponent k (1..30) when c == 2^k, or nil otherwise. */
+function xaAirRtSPow2Shift(c) {
+  if ((numberp(c) && (!f64p(c)) && (c >= 2n) && (c <= 1073741824n))) {
+    const k = xaAirOptU64Pow2Exp(c);
+    if (((k >= 1n) && (k <= 30n))) {
+      return k;
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Recognizes a power-of-two scaled expression `(* base 2^k)`, `(* 2^k base)`, or `(shl base k)` for 1 <= k <= 30. */
+function xaAirRtSScaleExpr(e, env) {
+  if ((!(al_truthy(xaAirRtSFormP(e, 3n))))) {
+    return null;
+  } else {
+    const op = head(e);
+    if (al_eq(op, sym("shl"))) {
+      const k = xaAirRtSSmallLitEnv(nth(2n, e), env);
+      if (((!(k === null)) && (k >= 1n) && (k <= 30n))) {
+        return cons(nth(1n, e), k);
+      } else {
+        return null;
+      }
+    } else if (al_eq(op, sym("*"))) {
+      const kr = xaAirRtSPow2Shift(xaAirRtSSmallLitEnv(nth(2n, e), env));
+      const kl = xaAirRtSPow2Shift(xaAirRtSSmallLitEnv(nth(1n, e), env));
+      if ((!(kr === null))) {
+        return cons(nth(1n, e), kr);
+      } else if ((!(kl === null))) {
+        return cons(nth(2n, e), kl);
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Given linear term lb >= 0 and shift k (1..30), proves margin c*2^k when fs shows lb <= sar(len, k) - c (c >= 1).
+ * Since floor(len / 2^k) >= lb + c >= 1 and len <= INT64_MAX, lb * 2^k cannot wrap and satisfies 0 <= lb*2^k <= len - margin.
+ */
+function xaAirRtSSarMargin(fs, lb, sarAtom, k) {
+  if ((!(al_truthy(xaAirRtSNonnegP(fs, lb))))) {
+    return null;
+  } else {
+    const ub = xaAirRtSBound(fs, head(lb), sarAtom);
+    if ((ub === null)) {
+      return null;
+    } else {
+      const d = (ub + tail(lb));
+      if ((d >= 0n)) {
+        return null;
+      } else {
+        const c = (0n - d);
+        const stride = xaAirOptPow2Val(k, 1n);
+        const m = (c * stride);
+        if (al_truthy(xaAirRtSSmallP(m))) {
+          return m;
+        } else {
+          return stride;
+        }
+      }
+    }
+  }
+}
+
+/** Collects (len-name . margin) bounds implied by `e = base * 2^k` against every `xa-s-sar-k-<len>` atom in fs. */
+function xaAirRtSSarBoundsLoop(atoms, pfx, plen, fs, lb, k, acc) {
+  if ((atoms === null)) {
+    return acc;
+  } else {
+    const a = head(atoms);
+    if (((al_len(a) > plen) && al_equal(al_sub(a, 0n, plen), pfx))) {
+      const m = xaAirRtSSarMargin(fs, lb, a, k);
+      return xaAirRtSSarBoundsLoop(tail(atoms), pfx, plen, fs, lb, k, ((m === null) ? acc : cons(cons(al_sub(a, plen, al_len(a)), m), acc)));
+    } else {
+      return xaAirRtSSarBoundsLoop(tail(atoms), pfx, plen, fs, lb, k, acc);
+    }
+  }
+}
+
+/** Adds proven `(0 <= x <= len - margin)` and `(len >= margin)` facts for every `(len . margin)` pair in bs. */
+function xaAirRtSSarAddBounds(fs, x, bs) {
+  if ((bs === null)) {
+    return fs;
+  } else {
+    const lenNm = head(head(bs));
+    const m = tail(head(bs));
+    const fs1 = xaAirRtSFactAdd(fs, xaAirRtSZero(), x, 0n);
+    const fs2 = xaAirRtSFactAdd(fs1, x, lenNm, (0n - m));
+    const fs3 = xaAirRtSFactAdd(fs2, xaAirRtSZero(), lenNm, (0n - m));
+    return xaAirRtSSarAddBounds(fs3, x, tail(bs));
+  }
+}
+
+/** Derives slice-relative bounds when local x is assigned a power-of-two multiple of a `sar(len, k)`-bounded index. */
+function xaAirRtSSarBounds(fs, e, env) {
+  const sc = xaAirRtSScaleExpr(e, env);
+  if ((sc === null)) {
+    return null;
+  } else {
+    const lb = xaAirRtSLin(head(sc), env, fs);
+    const k = tail(sc);
+    const pfx = ("xa-s-sar-" + (numberToString(k) + "-"));
+    if (al_truthy(xaAirRtSNonnegP(fs, lb))) {
+      return xaAirRtSSarBoundsLoop(xaAirRtSAtoms(fs, null), pfx, al_len(pfx), fs, lb, k, null);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Checks that every partial constant offset sum stays inside `[0, max-disp]`, preventing intermediate i64 wraparound. */
+function xaAirRtSDispSafeP(ks, cur, maxDisp) {
+  if ((ks === null)) {
+    return true;
+  } else {
+    const s = (cur + head(ks));
+    if (((s >= 0n) && (s <= maxDisp))) {
+      return xaAirRtSDispSafeP(tail(ks), s, maxDisp);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Proves direct scaled index `(* base 2^k) + disp` in bounds for slice length `n` and span `w` from `sar(len, k)` facts. */
+function xaAirRtSScaledInboundsP(idx, n, w, env, fs) {
+  const pk = xaAirRtSLinPeel(idx, env, null);
+  const sc = xaAirRtSScaleExpr(head(pk), env);
+  if ((sc === null)) {
+    return null;
+  } else {
+    const lb = xaAirRtSLin(head(sc), env, fs);
+    const k = tail(sc);
+    const sarAtom = xaAirRtSSarAtom(k, n);
+    const margin = ((lb === null) ? null : xaAirRtSSarMargin(fs, lb, sarAtom, k));
+    return (
+      (!(margin === null))
+        ? ((margin >= w) ? xaAirRtSDispSafeP(tail(pk), 0n, (margin - w)) : null)
+        : null
+    );
+  }
+}
+
+/** Facts after local x takes the value of e: use linear relations first, then sar-scaled and nonnegative intervals. */
 function xaAirRtSAssign(fs, x, e, env) {
   if ((!(al_truthy(xaAirRtSRelP(x, env))))) {
     return xaAirRtSElim(fs, x);
@@ -1107,7 +1353,8 @@ function xaAirRtSAssign(fs, x, e, env) {
     return xaAirRtSAssignIf(fs, x, e, env);
   } else {
     const l = xaAirRtSRelLin(e, env, fs);
-    const next = xaAirRtSAssignLin(fs, x, l);
+    const sbs = ((l === null) ? xaAirRtSSarBounds(fs, e, env) : null);
+    const next = xaAirRtSSarAddBounds(xaAirRtSAssignLin(fs, x, l), x, sbs);
     const hi = ((l === null) ? xaAirRtSUnsignedUpper(e, env, fs) : null);
     if ((hi === null)) {
       return next;
@@ -1135,7 +1382,7 @@ function xaAirRtSCheckMode(idx, sl, w, env, fs) {
   const n = symbolToString(nth(1n, sl));
   const lo = xaAirRtSNonnegP(fs, l);
   const hi = ((!(l === null)) ? xaAirRtSProve(fs, head(l), n, (0n - (tail(l) + w))) : null);
-  if ((al_truthy(lo) && al_truthy(hi))) {
+  if (((al_truthy(lo) && al_truthy(hi)) || al_truthy(xaAirRtSScaledInboundsP(idx, n, w, env, fs)))) {
     return sym("none");
   } else if (al_truthy(hi)) {
     return sym("neg");
