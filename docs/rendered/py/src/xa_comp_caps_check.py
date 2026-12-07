@@ -2335,7 +2335,13 @@ def xa_rstl_mk_apply(shape, args, k, rmap):
     lead = head(sp)
     tl = head(tail(sp))
     proper = xa_rstl_tail_proper_p(tl, rmap)
-    if (n < k):
+    if (al_truthy(proper) and
+        pairp(tl) and
+        symbolp(head(tl)) and
+        (not al_equal(string_downcase(str(head(tl))), "quote")) and
+        ((n + xa_list_len(tail(tl))) >= k)):
+        return xa_rstl_mk_call(shape, xa_append_fast(lead, tail(tl)), k)
+    elif (n < k):
         return xa_rstl_apply_narrow(shape, lead, (k - n), tl, proper)
     elif al_truthy(proper):
         return xa_rstl_apply_wide(shape, lead, k, tl)
@@ -2888,12 +2894,14 @@ def xa_num_exact_join(acc, t0):
 def xa_num_exact_err(fname, hn):
     raise RuntimeError(("Type error in " + (fname + (": operands of " + (hn + " must be all exact integers or all f64")))))
 
-# Exactness class of a generic-pass builtin call's already-inferred argument types.
+# Exactness class of a generic-pass builtin call's already-inferred argument types (a flow-refined rigid
+# parameter `("tp" a kind)` counts as its refined kind, so a `numberp`-refined `int` never mixes with `f64`).
 def xa_gtyp_num_fold(args, subst, acc):
     if (args is None):
         return acc
     else:
-        return xa_gtyp_num_fold(tail(args), subst, xa_num_exact_join(acc, xa_gtyp_deref(head(args), subst)))
+        t0 = xa_gtyp_deref(head(args), subst)
+        return xa_gtyp_num_fold(tail(args), subst, xa_num_exact_join(acc, al_or(xa_gtyp_tp_ref_kind(t0), lambda: t0)))
 
 # Argument gate of the generic arithmetic and comparison builtins: the exactness rule, then the known-non-numeric
 # check (`=` keeps its gradual argument contract and is held only to exactness).

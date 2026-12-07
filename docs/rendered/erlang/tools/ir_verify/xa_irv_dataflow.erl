@@ -894,7 +894,7 @@ xav_is_gc_slot_p(Framed, Nslots, Off) ->
 xav_align_down_8(X) ->
     (X band -8).
 
-%% Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi)
+%% Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi), keeping `'clob` and `'adr`.
 % -spec xav_taint_gc_loop(integer(), integer(), xai_rslots_map()) -> xai_rslots_map().
 xav_taint_gc_loop(Slot, EndSlot, Rslots) ->
     case (Slot > EndSlot) of
@@ -903,16 +903,19 @@ xav_taint_gc_loop(Slot, EndSlot, Rslots) ->
             xav_taint_gc_loop(
                 al_wrap((Slot + 8)),
                 EndSlot,
-                case (xav_rs_get(Rslots, Slot) =:= clob) of
-                    true -> Rslots;
-                    false -> xav_rs_put(Rslots, Slot, true)
+                begin
+                    Tg = xav_rs_get(Rslots, Slot),
+                    case ((Tg =:= clob) orelse (Tg =:= adr)) of
+                        true -> Rslots;
+                        false -> xav_rs_put(Rslots, Slot, true)
+                    end
                 end
             )
     end.
 
 %% Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
-%% while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
-%% call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
+%% while a partially covered 'uninit or 'adr slot keeps its tag so unwritten bytes stay unreadable and address bytes keep
+%% provenance, and a call-clobbered dead spill ('clob) always stays 'clob.
 % -spec xav_taint_store_loop(integer(), integer(), integer(), integer(), xai_rslots_map()) -> xai_rslots_map().
 xav_taint_store_loop(Slot, EndSlot, Lo, Hi, Rslots) ->
     case (Slot > EndSlot) of
@@ -926,7 +929,8 @@ xav_taint_store_loop(Slot, EndSlot, Lo, Hi, Rslots) ->
                 begin
                     Tag = xav_rs_get(Rslots, Slot),
                     case ((Tag =:= clob) orelse
-                        (((Slot < Lo) orelse (al_wrap((Slot + 8)) > Hi)) andalso (Tag =:= uninit))) of
+                        (((Slot < Lo) orelse (al_wrap((Slot + 8)) > Hi)) andalso
+                            ((Tag =:= uninit) orelse (Tag =:= adr)))) of
                         true -> Rslots;
                         false -> xav_rs_put(Rslots, Slot, true)
                     end
@@ -947,8 +951,8 @@ xav_taint_store_range(Lo, Hi, Rslots) ->
         false -> xav_taint_store_loop(xav_align_down_8(Lo), xav_align_down_8(al_wrap((Ahi - 1))), Lo, Hi, Rslots)
     end.
 
-%% Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
-%% slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
+%% Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); `'clob` dead
+%% spills and `'adr` address spills always keep their tag across slot reuse, and with KEEP-RAW plain raw slots stay raw.
 xav_uninit_range_loop(Off, End, Rslots, KeepRaw) ->
     case (Off < End) of
         true -> Rslots;
@@ -958,7 +962,7 @@ xav_uninit_range_loop(Off, End, Rslots, KeepRaw) ->
                 End,
                 begin
                     Tag = xav_rs_get(Rslots, Off),
-                    case ((Tag =:= clob) orelse (al_truthy(KeepRaw) andalso (Tag =:= true))) of
+                    case ((Tag =:= clob) orelse (Tag =:= adr) orelse (al_truthy(KeepRaw) andalso (Tag =:= true))) of
                         true -> Rslots;
                         false -> xav_rs_put(Rslots, Off, uninit)
                     end
@@ -984,7 +988,7 @@ xav_frame_load_kind(Roff, Top, Rslots, GcP) ->
                 false -> 3
             end;
             false -> Rtag = xav_rs_get(Rslots, Roff),
-            case ((Rtag =:= nfx) orelse (Rtag =:= fx)) of
+            case ((Rtag =:= nfx) orelse (Rtag =:= 'nfx-nil') orelse (Rtag =:= fx)) of
                 true -> 1;
                 false -> case (Rtag =:= uninit) of
                     true -> case al_truthy(GcP) of
@@ -1288,7 +1292,18 @@ xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots,
     Vk,
     Dst_7,
     xav_frame_load_kind(Roff, -40, Rslots, xav_is_gc_slot_p(Framed, Nslots, Roff))
-), Rslots, xav_nfx_put(Nfx, Dst_7, (((Roff band 7) =:= 0) andalso (xav_rs_get(Rslots, Roff) =:= nfx)))};
+), Rslots, xav_nfx_put(
+    Nfx,
+    Dst_7,
+    case ((Roff band 7) =:= 0) of
+        true ->
+            begin
+                Rt = xav_rs_get(Rslots, Roff),
+                ((Rt =:= nfx) orelse (Rt =:= 'nfx-nil'))
+            end;
+        false -> nil
+    end
+)};
                 false -> case is_number(Be) of
                     true -> {values, xav_vk_set(Vk, Dst_7, 2), Rslots, xav_nfx_clr(Nfx, Dst_7)};
                     false -> {values, xav_vk_set(Vk, Dst_7, 3), Rslots, xav_nfx_clr(Nfx, Dst_7)}
@@ -1398,7 +1413,14 @@ end, Nfx};
         end,
         Ln = case al_truthy(Fp) of
             true ->
-                (((Roff_3 band 7) =:= 0) andalso (xav_rs_get(Rslots, Roff_3) =:= nfx));
+                case ((Roff_3 band 7) =:= 0) of
+                    true ->
+                        begin
+                            Rt = xav_rs_get(Rslots, Roff_3),
+                            ((Rt =:= nfx) orelse (Rt =:= 'nfx-nil'))
+                        end;
+                    false -> nil
+                end;
             false -> nil
         end,
         Dnfx = case (Op =:= 74) of

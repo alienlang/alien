@@ -1814,7 +1814,13 @@ export function xaGtypCheckModLim(names: unknown, funs: unknown, tops: unknown, 
   const st0a = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(st1, " ?gfn-index", gidx), " ?gfntp-index", tpidx), " ?gfneff-index", efidx), " ?gfn-mono", midx), " ?ft2-norm", fnidx), " ?has-user-std", hasUstd), " ?has-struct-data", hasSd);
   const st0b = (
     al_truthy(hasGen)
-      ? xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, mapPut(st0a, " ?gtyp-msets", msets)))
+      ? xaGtypWithFnNoms(
+        keys,
+        xaGtypWithPidNoms(
+          keys,
+          xaGtypWithClaimNoms(keys, xaGtypWithTvarNoms(keys, mapPut(st0a, " ?gtyp-msets", msets)))
+        )
+      )
       : st0a
   );
   const evtbl = (al_truthy(hasGen) ? xaGtypEffvarTbl(keys, st0b) : null);

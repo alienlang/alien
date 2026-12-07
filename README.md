@@ -71,7 +71,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** across 6 languages (**73.7 ns/hop** ping-pong, **671.2k req/s** HTTP/1.1; beats Go **1.2x–3.4x**, Erlang **2.9x–7.7x**, and Node **1.1x–5.3x**).
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
 - **Machine-Checked Safety & Self-Hosting:** **0** static hazards (vs **146** in Rust, **968** in C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
-  - Targets **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** with a **180-module** compiler (**159** core + **20** ACR) certified at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
+  - Targets **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** with a **181-module** compiler (**161** core + **20** ACR) certified at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
 
 The headline ACR win count covers the four actor workloads and repeated-request HTTP/1.1; on the sixth workload (`http_ka_varied`, unique `X-Request-Id` per request), Alien also edges Rust by **~1%** and leads C `epoll` by **9.7%**.
 

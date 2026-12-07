@@ -3345,7 +3345,13 @@ func xaRstlMkApply(shape any, args any, k any, rmap any) any {
 	lead := alHead(sp)
 	tl := alHead(alTail(sp))
 	proper := xaRstlTailProperP(tl, rmap)
-	if (n < k) {
+	if (alTruthy(proper) &&
+		pairp(tl) &&
+		symbolp(alHead(tl)) &&
+		(!(alEqual(stringDowncase(alStr(alHead(tl))), "quote"))) &&
+		((n + xaListLen(alTail(tl))) >= k)) {
+		return xaRstlMkCall(shape, xaAppendFast(lead, alTail(tl)), k)
+	} else if (n < k) {
 		return xaRstlApplyNarrow(shape, lead, (k - n), tl, proper)
 	} else if alTruthy(proper) {
 		return xaRstlApplyWide(shape, lead, k, tl)
@@ -4053,12 +4059,18 @@ func xaNumExactErr(fname any, hn any) any {
 	panic(alCat("Type error in ", alCat(fname, alCat(": operands of ", alCat(hn, " must be all exact integers or all f64")))))
 }
 
-// Exactness class of a generic-pass builtin call's already-inferred argument types.
+// Exactness class of a generic-pass builtin call's already-inferred argument types (a flow-refined rigid
+// parameter `("tp" a kind)` counts as its refined kind, so a `numberp`-refined `int` never mixes with `f64`).
 func xaGtypNumFold(args any, subst any, acc any) any {
 	if (args == nil) {
 		return acc
 	} else {
-		return xaGtypNumFold(alTail(args), subst, xaNumExactJoin(acc, xaGtypDeref(alHead(args), subst)))
+		t0 := xaGtypDeref(alHead(args), subst)
+		return xaGtypNumFold(
+			alTail(args),
+			subst,
+			xaNumExactJoin(acc, alOr(xaGtypTpRefKind(t0), func() any { return t0 })),
+		)
 	}
 }
 

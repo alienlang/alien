@@ -833,7 +833,7 @@ export function xaGtypEvalPackedVecn(hn: unknown, argc: unknown, args_orig: unkn
  */
 export function xaGtypEvalVecMake(args_orig: unknown, arg_vals: unknown, state: unknown, dyn: unknown): unknown {
   const dyn1 = xaGtypChkBiArgs("vec-make", 2n, arg_vals, 0n, state, dyn);
-  const er = xaGtypEvalVecElems(tail(arg_vals), dyn1);
+  const er = xaGtypEvalVecElems(tail(arg_vals), dyn1, al_vec_ref(state, 10n));
   const vt = head(er);
   const et0 = ((pairp(vt) && al_equal(head(vt), "g")) ? head(nth(2n, vt)) : null);
   const et = ((al_equal(et0, "nil") || al_equal(head(args_orig), 0n)) ? null : et0);

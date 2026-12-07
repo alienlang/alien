@@ -27,9 +27,10 @@
   ;; The limit vectors are untrusted even if they come with the right reader tag.
   (def- (policy? a) ((x a)) -> bool
     (and (vecp x) (fx= (len x) 5) (eq (at x 0) '__struct_exp.ssm_kalman/ssmlimits)
-      (fixnump (at x 1)) (fixnump (at x 2)) (fixnump (at x 3)) (fixnump (at x 4))
-      (d/ctrl-bounded-int? (at x 1) 1 33554432) (d/ctrl-bounded-int? (at x 2) 1 512)
-      (d/ctrl-bounded-int? (at x 3) 0 33554432) (d/ctrl-bounded-int? (at x 4) 0 100000)))
+      (let ((l (at x 1)) (dm (at x 2)) (st (at x 3)) (it (at x 4)))
+        (and (fixnump l) (fixnump dm) (fixnump st) (fixnump it)
+          (d/ctrl-bounded-int? l 1 33554432) (d/ctrl-bounded-int? dm 1 512)
+          (d/ctrl-bounded-int? st 0 33554432) (d/ctrl-bounded-int? it 0 100000)))))
 
   ;; Sets checked resource caps without coercing wide integers into machine lanes.
   (def ssm-limits ((lanes int) (dim int) (steps int) (iters int)) -> (r/Result SsmLimits str)
@@ -42,7 +43,10 @@
   ;; Returns checked (lanes, dimension, steps, iterations) or refuses malformed policies.
   (def (ssm-budget a) ((x a)) -> (r/Result (tuple i64 i64 i64 i64) str)
     (if (and (vecp x) (policy? x))
-      (let (((b (tuple i64 i64 i64 i64)) (vec (at x 1) (at x 2) (at x 3) (at x 4)))) (r/Ok b))
+      (let ((l (at x 1)) (dm (at x 2)) (st (at x 3)) (it (at x 4)))
+        (if (and (fixnump l) (fixnump dm) (fixnump st) (fixnump it))
+          (let (((b (tuple i64 i64 i64 i64)) (vec l dm st it))) (r/Ok b))
+          (r/Err "ssm: malformed limits")))
       (r/Err "ssm: malformed limits")))
 
   ;; Computes a packed length only if it fits both the policy and the runtime ceiling.
@@ -119,12 +123,13 @@
     (match (ssm-budget limits)
       ((r/Err e) (r/Err e))
       ((r/Ok b)
-       (if (and (vecp model) (fx= (len model) 9) (eq (at model 0) '__struct_exp.ssm_kalman/ssmmodel)
-             (fixnump (at model 1)) (fixnump (at model 2))
-             (f64-vecp (at model 3)) (f64-vecp (at model 4)) (f64-vecp (at model 5))
-             (f64-vecp (at model 6)) (f64-vecp (at model 7)) (f64-vecp (at model 8)))
-         (checked-data (at model 1) (at model 2) (at model 3) (at model 4) (at model 5)
-           (at model 6) (at model 7) (at model 8) (at b 0) (at b 1))
+       (if (and (vecp model) (fx= (len model) 9) (eq (at model 0) '__struct_exp.ssm_kalman/ssmmodel))
+         (let ((n (at model 1)) (p (at model 2)) (f (at model 3)) (h (at model 4)) (q (at model 5))
+               (noise (at model 6)) (a (at model 7)) (p0 (at model 8)))
+           (if (and (fixnump n) (fixnump p) (f64-vecp f) (f64-vecp h) (f64-vecp q)
+                    (f64-vecp noise) (f64-vecp a) (f64-vecp p0))
+             (checked-data n p f h q noise a p0 (at b 0) (at b 1))
+             (r/Err "ssm: malformed model")))
          (r/Err "ssm: malformed model")))))
 
   ;; Conditions only on explicitly observed lanes; missing payloads are never interpreted.

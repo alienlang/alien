@@ -20,7 +20,7 @@
       (r/Err "pgm: invalid limits")))
 
   ;; Refines a value only after type and shape have been checked by the caller.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Returns either cap, or zero for a malformed record. Inspect raw slots before accessors.
   (def- (cap a) ((raw a) (slot i64)) -> i64

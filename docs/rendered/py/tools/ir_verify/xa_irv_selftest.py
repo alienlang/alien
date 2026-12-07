@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 57 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 66 fns, 0 structs | 23 effectful]
 # effects: spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -34,6 +34,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Two dump forms in one file: the first verifies, the second (never checked before) violates Rule P1.
@@ -493,7 +496,7 @@ def xav_air_mir_pos_group_02() -> list[Any]:
         xav_amir_pos("air-mir-pos-r28-self-tailguard", "xfn_r28_pos_1", 0, True, [0, "xfn_r28_pos_1"], [18, 5], [1, 5, 4], [20, 0], [1, 4, 5], [19, 5], [15, 11, "xfn_r28_pos_1"], [4, 0, 8], [7, "rt_tail_guard"])
     ]
 
-# Positive MIR fixtures 03, entries 32-48 of xav-air-mir-positive-tests, in original suite order.
+# Positive MIR fixtures 03, entries 32-50 of xav-air-mir-positive-tests, in original suite order.
 # local
 def xav_air_mir_pos_group_03() -> list[Any]:
     return [
@@ -653,7 +656,89 @@ def xav_air_mir_pos_group_03() -> list[Any]:
                     ]
                 ]
             ]
-        )
+        ),
+        xav_amir_pos("air-mir-pos-r61-leasib-scale3-fx", "xfn_n3r61_pos_1", 2, True, [0, "xfn_n3r61_pos_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [24, 0, 0], [24, 1, 1], [148, 3, 1, 0, 3, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r61-shl3-fx", "xfn_n3r61_pos_2", 2, True, [0, "xfn_n3r61_pos_2"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [24, 0, 0], [34, 0, 3], [1, 3, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r63-handler-clears-adr-rax", "xfn_n3r63_pos_1", 4, True, [0, "xfn_n3r63_pos_1"], [18, 5], [1, 5, 4], [20, 4], [18, 3], [18, 14], [18, 15], [20, 7], [70, 1, 208], [10, 1, 0], [5, "e", 9], [14, 2, 1, 32], [70, 0, 0], [11, 0, 63392], [22, 2, 0], [5, "ae", "rt_err_catch_depth"], [7, 11], [0, 9], [70, 2, 0], [11, 2, 8704], [0, 11], [3, 2, 0, 1], [3, 2, 8, 5], [3, 2, 16, 4], [15, 0, 12], [3, 2, 24, 0], [71, 208, 2], [2, 0, 5, 8], [4, 7, 7], [9, "rt_b_cons"], [70, 11, 208], [2, 11, 11, 0], [71, 208, 11], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [1, 4, 5], [19, 5], [21], [0, 12], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [3, 5, -40, 0], [4, 7, 7], [4, 6, 7], [9, "rt_b_cons"], [2, 3, 5, -16], [2, 14, 5, -24], [2, 15, 5, -32], [1, 4, 5], [19, 5], [21])
+    ]
+
+# Positive MIR fixtures 04: R65 MED-1 nil-only fxand (including across spills and and-rr) and LOW-1/LOW-2 controls.
+# local
+def xav_air_mir_pos_group_04() -> list[Any]:
+    return [
+        xav_amir_pos("air-mir-pos-r65-m01-maynil-fxand-gcslot", "xfn_n3r65_pos_1", 2, True, [0, "xfn_n3r65_pos_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 8], [28, 2, 2], [5, "e", 77], [4, 1, 7], [0, 77], [31, 1, 1073741816], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r65-m02-maynil-fxand-rbx", "xfn_n3r65_pos_2", 2, True, [0, "xfn_n3r65_pos_2"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 8], [28, 2, 2], [5, "e", 77], [4, 1, 7], [0, 77], [31, 1, 1073741816], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r65-m03-mvdefault-cmov-fxand", "xfn_n3r65_pos_3", 2, True, [0, "xfn_n3r65_pos_3"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 2, 8], [70, 11, 216], [4, 0, 7], [10, 11, 1], [76, "le", 2, 0], [1, 1, 2], [31, 1, 1073741816], [3, 5, -24, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r65-m06-mvdefault-spill-fxand", "xfn_n3r65_pos_4", 3, True, [0, "xfn_n3r65_pos_4"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [20, 7], [20, 7], [12, 4, 64], [4, 2, 8], [70, 11, 216], [4, 0, 7], [10, 11, 1], [76, "le", 2, 0], [3, 5, -32, 2], [4, 7, 24], [9, "rt_alloc"], [0, 50], [2, 1, 5, -32], [31, 1, 1073741816], [3, 5, -24, 1], [4, 7, 7], [4, 6, 7], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r65-m07-nil-andrr-fx", "xfn_n3r65_pos_5", 2, True, [0, "xfn_n3r65_pos_5"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 0, 5, -24], [4, 1, -8], [26, 0, 1], [1, 3, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r65-c01-cvt-imm", "xfn_n3r65_pos_6", 2, True, [0, "xfn_n3r65_pos_6"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 12345], [92, 0, 0], [93, 0, 0], [35, 0, 3], [34, 0, 3], [1, 3, 0], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r65-g03-xpc-incr", "xfn_n3r65_pos_7", 2, True, [0, "xfn_n3r65_pos_7"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [16, 0, "xpc_0"], [11, 0, 1], [17, "xpc_0", 0], [16, 1, "xpc_0"], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r65-t08-gs328-imm", "xfn_n3r65_pos_8", 2, True, [0, "xfn_n3r65_pos_8"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 1000], [71, 328, 0], [70, 1, 328], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r65-t12-tcb-imm", "xfn_n3r65_pos_9", 2, True, [0, "xfn_n3r65_pos_9"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [70, 2, 0], [4, 0, 1000], [3, 2, 328, 0], [2, 1, 2, 328], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r67-tcb-clean-xchg73", "xfn_n3r67_pos_1", 2, True, [0, "xfn_n3r67_pos_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [70, 2, 0], [4, 1, 1000], [73, 2, 328, 1], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r67-tcb-clean-xmm95", "xfn_n3r67_pos_2", 2, True, [0, "xfn_n3r67_pos_2"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [70, 2, 0], [95, 0, 2, 328], [80, 1, 0], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r67-tcb-clean-xmmst96", "xfn_n3r67_pos_3", 2, True, [0, "xfn_n3r67_pos_3"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [70, 2, 0], [4, 0, 1000], [79, 0, 0], [96, 2, 328, 0], [70, 1, 328], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r67-tcb-other-slot-xmm95", "xfn_n3r67_pos_4", 2, True, [0, "xfn_n3r67_pos_4"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [70, 2, 0], [2, 0, 5, 8], [71, 328, 0], [95, 0, 2, 32], [80, 1, 0], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r69-nhr-r12r13-arith-and-call", "xfn_n3r69_pos_1", 0, True, [0, "xfn_n3r69_pos_1"], [18, 5], [1, 5, 4], [20, 1515870755], [12, 4, 32], [3, 5, -16, 12], [3, 5, -24, 13], [4, 12, 40], [34, 12, 3], [77, 12, 12, 8], [31, 12, -8], [4, 13, 16], [148, 0, 13, 12, 3, 0], [3, 5, -32, 12], [4, 7, 8], [4, 6, 16], [9, "rt_b_fxand"], [34, 12, 3], [2, 1, 5, -32], [34, 1, 3], [2, 12, 5, -16], [2, 13, 5, -24], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-overwrite", "xfn_n3r69_pos_2", 0, True, [0, "xfn_n3r69_pos_2"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]),
+        xav_amir_pos("air-mir-pos-r69-nhr-r13-deliver-after-overwrite", "xfn_n3r69_pos_3", 0, True, [0, "xfn_n3r69_pos_3"], [18, 5], [1, 5, 4], [20, 1515870722], [12, 4, 24], [3, 5, -16, 13], [4, 13, 40], [35, 13, 3], [34, 13, 3], [1, 7, 13], [7, "rt_unwind_return"]),
+        xav_amir_pos("air-mir-pos-r69-nhr-r12-deliver-after-call", "xfn_n3r69_pos_4", 0, True, [0, "xfn_n3r69_pos_4"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [4, 7, 8], [4, 6, 16], [9, "rt_b_fxand"], [35, 12, 3], [34, 12, 3], [1, 7, 12], [7, "rt_unwind_return"]),
+        xav_amir_pos("air-mir-pos-r71-ctl-fixnum-xchg", "xfn_n3r71_pos_1", 2, True, [0, "xfn_n3r71_pos_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 40], [4, 0, 48], [3, 5, -40, 0], [73, 5, -40, 1], [2, 1, 5, -40], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r71-nhr-r12-lea0-fx", "xfn_n3r71_pos_2", 0, True, [0, "xfn_n3r71_pos_2"], [18, 5], [1, 5, 4], [20, 1515870752], [12, 4, 24], [3, 5, -16, 12], [4, 12, 40], [14, 7, 12, 0], [7, "rt_unwind_return"]),
+        xav_amir_pos("air-mir-pos-r73-a5-push-add-push-fx", "xfn_n3r73_pos_1", 2, True, [0, "xfn_n3r73_pos_1"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 1, 5, 8], [18, 1], [11, 4, 8], [4, 2, 8], [18, 2], [19, 1], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r73-r1c-rc-fx-across-gc", "xfn_n3r73_pos_2", 4, True, [0, "xfn_n3r73_pos_2"], [18, 5], [1, 5, 4], [20, 3], [18, 3], [18, 14], [18, 15], [12, 4, 48], [4, 0, 8], [3, 5, -64, 0], [9, "rt_b_cons"], [2, 3, 5, -64], [9, "rt_b_cons"], [0, 9], [2, 15, 5, -32], [2, 14, 5, -24], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r73-a6b-teardown-reframe-fresh", "xfn_n3r73_pos_3", 2, True, [0, "xfn_n3r73_pos_3"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [2, 3, 5, -16], [1, 4, 5], [19, 5], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 8], [35, 1, 3], [34, 1, 3], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
+    ]
+
+# Positive MIR fixtures 05: R75 LOW-2 benign controls paired with the need-ptr60, bsr, and nfx-nil XMM fixtures.
+# local
+def xav_air_mir_pos_group_05() -> list[Any]:
+    callee = ["xfn_n3r75_pos_callee", 0, 80, True, [[0, "xfn_n3r75_pos_callee"], [4, 0, 8], [21]]]
+    return [
+        cons(
+            "air-mir-pos-r75-b56dc-nil-andm8-ctl",
+            [
+                sym("xa-air-mir-dump"),
+                "pos",
+                None,
+                None,
+                [
+                    [
+                        "xfn_n3r75_pos_1",
+                        2,
+                        80,
+                        True,
+                        [
+                            [0, "xfn_n3r75_pos_1"],
+                            [18, 5],
+                            [1, 5, 4],
+                            [20, 2],
+                            [18, 3],
+                            [20, 7],
+                            [12, 4, 64],
+                            [9, "xfn_n3r75_pos_callee"],
+                            [4, 1, 8],
+                            [4, 7, 8],
+                            [4, 6, 16],
+                            [4, 2, 24],
+                            [9, "rt_b_cons"],
+                            [4, 1, 7],
+                            [31, 1, -8],
+                            [1, 3, 1],
+                            [9, "rt_b_cons"],
+                            [0, 9],
+                            [2, 3, 5, -16],
+                            [1, 4, 5],
+                            [19, 5],
+                            [21]
+                        ]
+                    ],
+                    callee
+                ]
+            ]
+        ),
+        xav_amir_pos("air-mir-pos-r75-p3d-bsr-fx-ctl", "xfn_n3r75_pos_2", 2, True, [0, "xfn_n3r75_pos_2"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 1, 16], [189, 2, 1], [13, 2, 7], [5, "ne", 9], [1, 3, 2], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21]),
+        xav_amir_pos("air-mir-pos-r75-x8-nfxnil-xmm-back-ctl", "xfn_n3r75_pos_3", 2, True, [0, "xfn_n3r75_pos_3"], [18, 5], [1, 5, 4], [20, 2], [18, 3], [20, 7], [12, 4, 64], [4, 0, 7], [3, 5, -40, 0], [95, 0, 5, -40], [80, 1, 0], [13, 1, 7], [5, "ne", 9], [1, 3, 1], [9, "rt_b_cons"], [0, 9], [2, 3, 5, -16], [1, 4, 5], [19, 5], [21])
     ]
 
 # Positive group 04 (W7-4): the compiler sandbox fuel ticks and the closure call shapes the x86-64 closure CFI admits.
@@ -793,7 +878,8 @@ def xav_air_mir_positive_tests():
             xav_air_mir_pos_group_01(),
             xav_air_mir_pos_group_02(),
             xav_air_mir_pos_group_03(),
-            xav_air_mir_pos_group_04()
+            xav_air_mir_pos_group_04(),
+            xav_air_mir_pos_group_05()
         ],
         None
     )
@@ -2950,7 +3036,7 @@ def xav_air_neg_expected_group_05() -> XaiStrPairList:
         )
     ]
 
-# Expected rejection reasons 06, entries 623-688 of xav-air-neg-expected, in original suite order.
+# Expected rejection reasons 06, entries 623-707 of xav-air-neg-expected, in original suite order.
 # local
 def xav_air_neg_expected_group_06() -> XaiStrPairList:
     return [
@@ -3468,6 +3554,644 @@ def xav_air_neg_expected_group_07() -> XaiStrPairList:
         cons("air-mir-neg-w7-unwind-call-forged", "xfn_w7c_62@34: unverified call-r target r11")
     ]
 
+# Expected rejection reasons 08: R2-03 address provenance, SIB-indexed load, XMM round-trip, and catch-return delivery cases.
+# local
+def xav_air_neg_expected_group_08() -> XaiStrPairList:
+    return [
+        cons(
+            "air-mir-neg-adr-shr3-shl3-imul1-rbp",
+            "xfn_n3r49_673@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-shr3-shl3-rbp",
+            "xfn_n3r49_674@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-shr3-shl3-guard-rbp",
+            "xfn_n3r49_675@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-shr3-imul8-tcbase",
+            "xfn_n3r49_676@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-shr3-imulrri8-rbp",
+            "xfn_n3r49_677@10: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-andri-rbp",
+            "xfn_n3r49_678@10: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-andri-retaddr",
+            "xfn_n3r49_679@10: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-andri-fresh-ptr",
+            "xfn_n3r49_680@10: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sub-neg-shr-shl-rbp",
+            "xfn_n3r49_681@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-push-pop-r12",
+            "xfn_n3r49_682@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-leasib-scale3-rbp-shr",
+            "xfn_n3r61_683@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-leasib-scale3-rbp",
+            "xfn_n3r61_684@10: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-leasib-scale3-rbp-d8",
+            "xfn_n3r61_685@10: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-leasib-scale3-r12",
+            "xfn_n3r61_686@9: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-leasib-scale3-retaddr",
+            "xfn_n3r61_687@10: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-shr4-shl4-rbp",
+            "xfn_n3r61_688@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-shr3-imulrri16-rbp",
+            "xfn_n3r61_689@10: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-andrr-rbp",
+            "xfn_n3r61_690@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-andrr-fresh-ptr",
+            "xfn_n3r61_691@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sib44-retaddr-shr-shl",
+            "xfn_n3r63_692@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sib44-savedrbp-andri",
+            "xfn_n3r63_693@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sib44-savedrbp-andrr",
+            "xfn_n3r63_694@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sib44-retaddr-leasib3",
+            "xfn_n3r63_695@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sib44-retaddr-imul8",
+            "xfn_n3r63_696@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-xmm95-retaddr-shr-shl",
+            "xfn_n3r63_697@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-xmm95-savedrbp-andrr",
+            "xfn_n3r63_698@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sib44-rspbase-retaddr",
+            "xfn_n3r63_699@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-r12spill-sib44-shr-shl",
+            "xfn_n3r63_700@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sib120-retaddr-shl3",
+            "xfn_n3r63_701@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sib44-rbpcopy-retaddr",
+            "xfn_n3r63_702@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-xmm79-r12-shr-shl",
+            "xfn_n3r63_703@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-retaddr-xmm79-shr-shl",
+            "xfn_n3r63_704@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-freshptr-xmm79-andri",
+            "xfn_n3r63_705@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sib40-retaddr-2byte-or",
+            "xfn_n3r63_706@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sib42-retaddr-2dword-or",
+            "xfn_n3r63_707@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sib44-gcslot-andrr",
+            "xfn_n3r63_708@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-xmm97-retaddr-andrr",
+            "xfn_n3r63_709@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-xmm114-savedrbp-shl3",
+            "xfn_n3r63_710@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-adr-sib44-retaddr-cmov-andrr",
+            "xfn_n3r63_711@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r63-deliver-adr-k38",
+            "xfn_n3r63_712@5: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        )
+    ]
+
+# Expected rejection reasons 09: R65/R67/R69 XMM, counter, TC-word, pointer-control, op 183, and Wave-10 nhr bypasses.
+# local
+def xav_air_neg_expected_group_09() -> XaiStrPairList:
+    return [
+        cons(
+            "air-mir-neg-r65-cvt92-93-retaddr",
+            "xfn_n3r65_713@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-cvt92-93-r12",
+            "xfn_n3r65_714@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-cvt92-93-savedrbp-andri",
+            "xfn_n3r65_715@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-movq-magic-cvtt-retaddr",
+            "xfn_n3r65_716@17: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-pmovmskb84-retaddr",
+            "xfn_n3r65_717@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-vpmovmskb132-retaddr",
+            "xfn_n3r65_718@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-xmmst96-scratch-reload",
+            "xfn_n3r65_719@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-xmmst151-scratch-reload",
+            "xfn_n3r65_720@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-ymm127-hdr-span-hi",
+            "xfn_n3r65_721@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-ymm106-hdr-span-lane3",
+            "xfn_n3r65_722@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-xmm81-adr-upper-lane",
+            "xfn_n3r65_723@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-cvt92-93-freshptr-andri",
+            "xfn_n3r65_724@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-xmmst115-ss-reload",
+            "xfn_n3r65_725@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-ymmst128-scratch-reload",
+            "xfn_n3r65_726@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-xmm95-nfxslot-andri",
+            "xfn_n3r65_727@16: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-xmm95-nfxslot-shrshl",
+            "xfn_n3r65_728@17: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-xmm81-nfxslot-lane-andri",
+            "xfn_n3r65_729@17: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-join-xmm-taint-one-arm",
+            "xfn_n3r65_730@16: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-xpc-retaddr-retag",
+            "xfn_n3r65_731@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-xpc-r12-retag",
+            "xfn_n3r65_732@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-xpc-join-one-arm",
+            "xfn_n3r65_733@16: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-xpc-freshptr-andri",
+            "xfn_n3r65_734@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-gs328-fuel-retaddr",
+            "xfn_n3r65_735@8: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r65-gs216-mvcnt-retaddr",
+            "xfn_n3r65_736@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-gs328-fuel-r12-andri",
+            "xfn_n3r65_737@7: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r65-tcb-fuel-store-reload",
+            "xfn_n3r65_738@9: forbidden write to private thread-context slot gs:[328] through gs:[0]"
+        ),
+        cons(
+            "air-mir-neg-r65-gs-store-tcb-reload",
+            "xfn_n3r65_739@9: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r65-tcb-store-gs-reload-mvcnt",
+            "xfn_n3r65_740@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r65-ptr-path-fxand",
+            "xfn_n3r65_741@18: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r65-ptr-spill-fxand",
+            "xfn_n3r65_742@19: R1 violation: raw/uninit value live in GC-root slot"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-fuel-xadd72",
+            "xfn_n3r67_743@9: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-fuel-xchg73",
+            "xfn_n3r67_744@9: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-fuel-cmpxchg74",
+            "xfn_n3r67_745@9: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-mvcnt-xchg73",
+            "xfn_n3r67_746@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-xadd72-store-gs-reload",
+            "xfn_n3r67_747@9: forbidden write to private thread-context slot gs:[328] through gs:[0]"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-xchg73-store-gs-reload",
+            "xfn_n3r67_748@9: forbidden write to private thread-context slot gs:[328] through gs:[0]"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-cmpxchg74-store-gs-reload",
+            "xfn_n3r67_749@10: forbidden write to private thread-context slot gs:[328] through gs:[0]"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-fuel-xmm95-movq",
+            "xfn_n3r67_750@9: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-mvcnt-xmm111-movq",
+            "xfn_n3r67_751@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-fuel-xmm114-shl3",
+            "xfn_n3r67_752@9: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-mvcnt-xmm126-shl3",
+            "xfn_n3r67_753@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-fuel-xmm81-span16",
+            "xfn_n3r67_754@9: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-fuel-xmm97-span16",
+            "xfn_n3r67_755@9: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-fuel-xmm134-span16",
+            "xfn_n3r67_756@9: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-fuel-xmm171-span16",
+            "xfn_n3r67_757@9: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-fuel-xmm95-cvtt93",
+            "xfn_n3r67_758@9: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r67-tcb-fuel-xmm95-pmovmskb84",
+            "xfn_n3r67_759@9: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r67-xmm-st96-tcb-fuel-reload",
+            "xfn_n3r67_760@10: forbidden write to private thread-context slot gs:[328] through gs:[0]"
+        ),
+        cons(
+            "air-mir-neg-r67-xmm-st115-tcb-fuel-reload",
+            "xfn_n3r67_761@10: forbidden write to private thread-context slot gs:[328] through gs:[0]"
+        ),
+        cons(
+            "air-mir-neg-r67-xmm-st98-tcb-mvcnt-reload",
+            "xfn_n3r67_762@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r67-xmm-st151-tcb-mvcnt-reload",
+            "xfn_n3r67_763@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r69-adr-ror183-shl3-rbp",
+            "xfn_n3r69_764@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r69-nhr-r12-before-overwrite",
+            "xfn_n3r69_765@9: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r69-nhr-r13-before-overwrite",
+            "xfn_n3r69_766@8: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r69-nhr-r12-one-arm-launder",
+            "xfn_n3r69_767@15: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r69-nhr-r12-saved-slot-reload",
+            "xfn_n3r69_768@10: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r69-nhr-r12-after-restore",
+            "xfn_n3r69_769@11: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r69-adr-retaddr-fxguard",
+            "xfn_n3r69_770@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-rmw-xchg-retaddr",
+            "xfn_n3r71_771@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-rmw-xadd-retaddr",
+            "xfn_n3r71_772@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-rmw-cmpxchg-retaddr",
+            "xfn_n3r71_773@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-rmw-xchg-r12copy",
+            "xfn_n3r71_774@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-rmw-xchg-savedrbp",
+            "xfn_n3r71_775@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-rmw-xadd-old-adr",
+            "xfn_n3r71_776@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-rmw-cmpxchg-old-adr",
+            "xfn_n3r71_777@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-partial8-over-adr",
+            "xfn_n3r71_778@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-partial16-over-adr",
+            "xfn_n3r71_779@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-partial32hi-over-adr",
+            "xfn_n3r71_780@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-partial32hi-over-adr-r12",
+            "xfn_n3r71_781@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-xmm-movss-over-adr",
+            "xfn_n3r71_782@16: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-nhr-xchg-hp",
+            "xfn_n3r71_783@12: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r71-nhr-xadd-hp",
+            "xfn_n3r71_784@12: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r71-nhr-cmpxchg-hpcopy",
+            "xfn_n3r71_785@13: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r71-nhr-partial32hi-hp",
+            "xfn_n3r71_786@12: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r71-nhr-xchg-unsaved-r13",
+            "xfn_n3r71_787@13: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r71-unaligned-movmr-r12",
+            "xfn_n3r71_788@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-partial32-store-r12",
+            "xfn_n3r71_789@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-nhr-r12-lea0-ptr60-andri",
+            "xfn_n3r71_790@9: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r71-nhr-r12-lea1-forge",
+            "xfn_n3r71_791@8: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r71-rc-k57-uninit-root",
+            "xfn_n3r71_792@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r71-frameless-key56-right-merge",
+            "xfn_n3r71_793@11: catch-return value rdi is a frame or thread-context pointer or a raw word"
+        ),
+        cons(
+            "air-mir-neg-r73-a1-push-add-sub-reload",
+            "xfn_n3r73_794@16: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-a2-push-pop-sub-reload",
+            "xfn_n3r73_795@16: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-a3-spill-add-sub-reload",
+            "xfn_n3r73_796@16: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-a4-push-add-sub-pop",
+            "xfn_n3r73_797@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-a6-teardown-reframe-reload",
+            "xfn_n3r73_798@22: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-n3-rmw-known-ptr-andm8",
+            "xfn_n3r73_799@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-r1-rc-adr-across-gc-root",
+            "xfn_n3r73_800@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-r1b-rc-adr-across-gc-launder",
+            "xfn_n3r73_801@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-k1-rc-k57-uninit-pop-root",
+            "xfn_n3r73_802@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-e1-join-adr-clob-launder",
+            "xfn_n3r73_803@22: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-e1b-clob-reload-launder",
+            "xfn_n3r73_804@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-e1c-join-adr-clob-andm8",
+            "xfn_n3r73_805@21: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-j4-join-vdeep-adr-fallthrough",
+            "xfn_n3r73_806@16: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-n6-partial32-over-fx-r12",
+            "xfn_n3r73_807@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-n7-unaligned-over-fx-r12",
+            "xfn_n3r73_808@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-l1-rc-push-pop-sub-reload",
+            "xfn_n3r73_809@17: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-l2-rc-spill-add-sub-reload",
+            "xfn_n3r73_810@16: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r73-n10-rc-k57-uninit-launder",
+            "xfn_n3r73_811@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+        )
+    ]
+
+# Expected negative-case rejection reasons, group 10 (R75 LOW-2 mutation-killing fixtures 812..827).
+# local
+def xav_air_neg_expected_group_10() -> XaiStrPairList:
+    return [
+        cons(
+            "air-mir-neg-r75-k17-xpc-ptr-roundtrip",
+            "xfn_n3r75_812@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-k70-tcb-store-ptr-reload",
+            "xfn_n3r75_813@9: forbidden write to private thread-context slot gs:[328] through gs:[0]"
+        ),
+        cons(
+            "air-mir-neg-r75-k71-gs328-ptr-roundtrip",
+            "xfn_n3r75_814@8: sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"
+        ),
+        cons(
+            "air-mir-neg-r75-k72-xadd-ptr-into-slot",
+            "xfn_n3r75_815@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-k73-xchg-ptr-into-slot",
+            "xfn_n3r75_816@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-k79-movq-ptr-roundtrip",
+            "xfn_n3r75_817@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-k92-cvtsi2sd-ptr-cvttsd2si",
+            "xfn_n3r75_818@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-b56j-join-cons-andm8",
+            "xfn_n3r75_819@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-b56d-usercall-revive-cons-andm8",
+            "xfn_n3r75_820@16: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-p2-rmw-nonrc-uninit",
+            "xfn_n3r75_821@17: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-p2b-xadd-nonrc-uninit",
+            "xfn_n3r75_822@17: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-t3-a6-pop-after-reframe",
+            "xfn_n3r75_823@23: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-f1-movrr-adr-empty-fpm",
+            "xfn_n3r75_824@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-p3-bsr-retaddr-root",
+            "xfn_n3r75_825@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-p3b-bsf-retaddr-root",
+            "xfn_n3r75_826@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        ),
+        cons(
+            "air-mir-neg-r75-p3c-popcnt-retaddr-root",
+            "xfn_n3r75_827@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+        )
+    ]
+
 # Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 # case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 def xav_air_neg_expected() -> XaiStrPairList:
@@ -3479,7 +4203,10 @@ def xav_air_neg_expected() -> XaiStrPairList:
             xav_air_neg_expected_group_04(),
             xav_air_neg_expected_group_05(),
             xav_air_neg_expected_group_06(),
-            xav_air_neg_expected_group_07()
+            xav_air_neg_expected_group_07(),
+            xav_air_neg_expected_group_08(),
+            xav_air_neg_expected_group_09(),
+            xav_air_neg_expected_group_10()
         ],
         None
     )
@@ -3581,6 +4308,15 @@ def xav_air_tri_path() -> str:
 # a user call left rsi..r9 dead, pass the call-clobber checks with the bit casts' exact one-register arity.
 def xav_air_bits_path() -> str:
     return "tests/regress/r16_def_f64_bits_twice.aln"
+
+# Regression sources for R63 MED-1: catch handlers receiving delivered values in rax after throwing points where rax
+# carried fpm key 56 must clear key 56 on rax and verify clean across AIR, AIR-M4b and AIR -O2.
+def xav_air_cr_loop_path() -> str:
+    return "tests/regress/act3_pmap_cr_loop.aln"
+
+# Regression source for R63 MED-1: arena catch-handler paths that spill delivered values in rax must verify clean.
+def xav_air_arena_hnd_path() -> str:
+    return "tests/regress/w9_arena_handler_def_gc64k.aln"
 
 # Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 def xav_air_self_test_targets() -> XaiStrPairList:
@@ -3926,36 +4662,88 @@ def xav_collect_air_reg(rmap, tag: str, af: int, mf: int, mi: int, verbose):
             print(("  [OK] " + tag + " AIR -O2: air_fns=" + str(al_at(r3, 2)) + " mir_fns=" + str(al_at(r3, 3)) + " mir_insts=" + str(al_at(r3, 4))))
         return (True, al_wrap((af + al_wrap((al_at(r1, 2) + al_wrap((al_at(r2, 2) + al_at(r3, 2))))))), al_wrap((mf + al_wrap((al_at(r1, 3) + al_wrap((al_at(r2, 3) + al_at(r3, 3))))))), al_wrap((mi + al_wrap((al_at(r1, 4) + al_wrap((al_at(r2, 4) + al_at(r3, 4))))))), None)
 
-# Collect the reg_tailfall AIR / AIR-M4b results (conditional tail jcc to another function's entry) into the totals.
+# Collect a two-mode positive AIR regression source's (`tag`: reg_gql, reg_tailfall) AIR / AIR-M4b results into the
+# running totals.
 # !caps: !io
-def xav_collect_air_reg_tailfall(rmap, af: int, mf: int, mi: int, verbose):
-    r1 = rmap.get("air:reg_tailfall:air")
-    r2 = rmap.get("air:reg_tailfall:m4b")
+def xav_collect_air_reg_2mode(rmap, tag: str, af: int, mf: int, mi: int, verbose):
+    r1 = rmap.get(("air:" + tag + ":air"))
+    r2 = rmap.get(("air:" + tag + ":m4b"))
     if ((r1 is None) or (al_at(r1, 0) is None)):
-        return (None, af, mf, mi, ("reg_tailfall (AIR): " + ("missing worker result" if (r1 is None) else al_at(r1, 1))))
+        return (None, af, mf, mi, (tag + " (AIR): " + ("missing worker result" if (r1 is None) else al_at(r1, 1))))
     elif ((r2 is None) or (al_at(r2, 0) is None)):
-        return (None, af, mf, mi, ("reg_tailfall (AIR m4b): " + ("missing worker result" if (r2 is None) else al_at(r2, 1))))
+        return (None, af, mf, mi, (tag + " (AIR m4b): " + ("missing worker result" if (r2 is None) else al_at(r2, 1))))
     else:
         if al_truthy(verbose):
-            print(("  [OK] reg_tailfall AIR: air_fns=" + str(al_at(r1, 2)) + " mir_fns=" + str(al_at(r1, 3)) + " mir_insts=" + str(al_at(r1, 4))))
-            print(("  [OK] reg_tailfall AIR m4b: air_fns=" + str(al_at(r2, 2)) + " mir_fns=" + str(al_at(r2, 3)) + " mir_insts=" + str(al_at(r2, 4))))
+            print(("  [OK] " + tag + " AIR: air_fns=" + str(al_at(r1, 2)) + " mir_fns=" + str(al_at(r1, 3)) + " mir_insts=" + str(al_at(r1, 4))))
+            print(("  [OK] " + tag + " AIR m4b: air_fns=" + str(al_at(r2, 2)) + " mir_fns=" + str(al_at(r2, 3)) + " mir_insts=" + str(al_at(r2, 4))))
         return (True, al_wrap((af + al_wrap((al_at(r1, 2) + al_at(r2, 2))))), al_wrap((mf + al_wrap((al_at(r1, 3) + al_at(r2, 3))))), al_wrap((mi + al_wrap((al_at(r1, 4) + al_at(r2, 4))))), None)
 
-# Tags of the positive AIR regression sources verified as AIR, M4b and AIR -O2 (reg_tailfall, AIR and M4b only, is
-# collected on its own).
-def xav_air_reg3_tags() -> XaiStrList:
-    return ["reg_n22", "reg_r3", "reg_mulfx", "reg_wordfx", "reg_tri", "reg_bits"]
+# Resolve the `alien` CLI binary next to `comp` (preferred), next to this verifier, or at `build/alien`.
+# local
+# !caps: (!fs-ro !exec)
+def xav_find_alien_cli(comp: str) -> str:
+    i = xav_last_slash(comp, al_wrap((al_len(comp) - 1)))
+    cdir = (al_sub(comp, 0, i) if (i > 0) else ("/" if al_num_eq(i, 0) else None))
+    p1 = ("" if (cdir is None) else xav_default_path(cdir, "alien"))
+    p2 = xav_default_path(xav_self_dir(), "alien")
+    if ((al_len(p1) > 0) and al_truthy(xav_file_exists_p(p1))):
+        return p1
+    elif ((al_len(p2) > 0) and al_truthy(xav_file_exists_p(p2))):
+        return p2
+    else:
+        return "build/alien"
 
-# Collect all positive AIR regression sources (xav-air-reg3-tags, then reg_tailfall) into the running AIR totals.
+# Flatten `tests/exp_graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
+# local
+# !caps: (!fs-ro !exec)
+def xav_write_gql_reg(comp: str, td: str) -> str:
+    out_p = (td + "/reg_gql.aln")
+    cli = xav_find_alien_cli(comp)
+    _ok, _out = xav_run_cmd(
+    [
+        cli,
+        "--compiler",
+        comp,
+        "--lib-dir",
+        "lib",
+        "--file",
+        "tests/exp_graphql_test.aln",
+        "--expand-macros",
+        "--out",
+        out_p
+    ],
+    "reg_gql"
+)
+    return out_p
+
+# Tags of the positive AIR regression sources verified as AIR, M4b and AIR -O2 (reg_gql and reg_tailfall, AIR and M4b
+# only, are collected afterwards).
+def xav_air_reg3_tags() -> XaiStrList:
+    return [
+        "reg_n22",
+        "reg_r3",
+        "reg_mulfx",
+        "reg_wordfx",
+        "reg_tri",
+        "reg_bits",
+        "reg_cr_loop",
+        "reg_arena_hnd"
+    ]
+
+# Collect all positive AIR regression sources (xav-air-reg3-tags, then reg_gql and reg_tailfall) into the totals.
 # !caps: !io
 def xav_collect_air_regs(rmap, af: int, mf: int, mi: int, verbose):
     return xav_collect_air_regs_loop(xav_air_reg3_tags(), rmap, af, mf, mi, verbose)
 
-# xav-collect-air-reg over the tags `tags`, stopping at the first failure, then reg_tailfall.
+# xav-collect-air-reg over the tags `tags`, stopping at the first failure, then reg_gql and reg_tailfall.
 # !caps: !io
 def xav_collect_air_regs_loop(tags: XaiStrList, rmap, af: int, mf: int, mi: int, verbose):
     if (tags is None):
-        return xav_collect_air_reg_tailfall(rmap, af, mf, mi, verbose)
+        ok1, af1, mf1, mi1, err1 = xav_collect_air_reg_2mode(rmap, "reg_gql", af, mf, mi, verbose)
+        if (ok1 is None):
+            return (None, af1, mf1, mi1, err1)
+        else:
+            return xav_collect_air_reg_2mode(rmap, "reg_tailfall", af1, mf1, mi1, verbose)
     else:
         ok, af1, mf1, mi1, err = xav_collect_air_reg(rmap, head(tags), af, mf, mi, verbose)
         if (ok is None):
@@ -4373,9 +5161,12 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
     n22_lp = xav_write_n22_reg(td)
     r3_lp = xav_write_r3_reg(td)
     tf_lp = xav_write_tailfall_reg(td)
+    gql_lp = xav_write_gql_reg(comp, td)
     all_jobs = [
         [sym("air"), "air:mini_alien:air", "bench/mini_alien.aln", "mini_alien_air", None],
         [sym("air"), "air:mini_alien:m4b", "bench/mini_alien.aln", "mini_alien_m4b", True],
+        [sym("air"), "air:reg_gql:air", gql_lp, "reg_gql_air", None],
+        [sym("air"), "air:reg_gql:m4b", gql_lp, "reg_gql_m4b", True],
         [sym("enc"), "enc"],
         [sym("air"), "air:hello_pure:air", "examples/hello_pure.aln", "hello_pure_air", None],
         [
@@ -4424,6 +5215,12 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
         [sym("air"), "air:reg_bits:air", xav_air_bits_path(), "reg_bits_air", None],
         [sym("air"), "air:reg_bits:m4b", xav_air_bits_path(), "reg_bits_m4b", True],
         [sym("air-o2"), "air:reg_bits:o2", xav_air_bits_path(), "reg_bits_air_o2"],
+        [sym("air"), "air:reg_cr_loop:air", xav_air_cr_loop_path(), "reg_cr_loop_air", None],
+        [sym("air"), "air:reg_cr_loop:m4b", xav_air_cr_loop_path(), "reg_cr_loop_m4b", True],
+        [sym("air-o2"), "air:reg_cr_loop:o2", xav_air_cr_loop_path(), "reg_cr_loop_air_o2"],
+        [sym("air"), "air:reg_arena_hnd:air", xav_air_arena_hnd_path(), "reg_arena_hnd_air", None],
+        [sym("air"), "air:reg_arena_hnd:m4b", xav_air_arena_hnd_path(), "reg_arena_hnd_m4b", True],
+        [sym("air-o2"), "air:reg_arena_hnd:o2", xav_air_arena_hnd_path(), "reg_arena_hnd_air_o2"],
         [sym("air"), "air:funcall_mv:air", xav_air_funcall_mv_path(), "funcall_mv_air", None],
         [sym("air"), "air:funcall_mv:m4b", xav_air_funcall_mv_path(), "funcall_mv_m4b", True],
         [sym("air-o2"), "air:funcall_mv:o2", xav_air_funcall_mv_path(), "funcall_mv_air_o2"],

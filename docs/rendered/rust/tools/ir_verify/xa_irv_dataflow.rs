@@ -1022,22 +1022,25 @@ pub fn xav_align_down_8(x: i64) -> i64 {
     (x & -8)
 }
 
-/// Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi)
+/// Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi), keeping `'clob` and `'adr`.
 pub fn xav_taint_gc_loop(slot: i64, end_slot: i64, rslots: XaiRslotsMap) -> XaiRslotsMap {
     if (slot > end_slot) {
         rslots
     } else {
-        xav_taint_gc_loop(al_wrap((slot + 8)), end_slot, if al_eq(xav_rs_get(rslots, slot), sym("clob")) {
-            rslots
-        } else {
-            xav_rs_put(rslots, slot, true)
+        xav_taint_gc_loop(al_wrap((slot + 8)), end_slot, {
+            let tg = xav_rs_get(rslots, slot);
+            if (al_eq(tg, sym("clob")) || al_eq(tg, sym("adr"))) {
+                rslots
+            } else {
+                xav_rs_put(rslots, slot, true)
+            }
         })
     }
 }
 
 /// Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
-/// while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
-/// call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
+/// while a partially covered 'uninit or 'adr slot keeps its tag so unwritten bytes stay unreadable and address bytes keep
+/// provenance, and a call-clobbered dead spill ('clob) always stays 'clob.
 pub fn xav_taint_store_loop(slot: i64, end_slot: i64, lo: i64, hi: i64, rslots: XaiRslotsMap) -> XaiRslotsMap {
     if (slot > end_slot) {
         rslots
@@ -1045,7 +1048,8 @@ pub fn xav_taint_store_loop(slot: i64, end_slot: i64, lo: i64, hi: i64, rslots: 
         xav_taint_store_loop(al_wrap((slot + 8)), end_slot, lo, hi, {
             let tag = xav_rs_get(rslots, slot);
             if (al_eq(tag, sym("clob")) ||
-                (((slot < lo) || (al_wrap((slot + 8)) > hi)) && al_eq(tag, sym("uninit")))) {
+                (((slot < lo) || (al_wrap((slot + 8)) > hi)) &&
+                    (al_eq(tag, sym("uninit")) || al_eq(tag, sym("adr"))))) {
                 rslots
             } else {
                 xav_rs_put(rslots, slot, true)
@@ -1065,15 +1069,17 @@ pub fn xav_taint_store_range(lo: i64, hi: i64, rslots: XaiRslotsMap) -> XaiRslot
     }
 }
 
-/// Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
-/// slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
+/// Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); `'clob` dead
+/// spills and `'adr` address spills always keep their tag across slot reuse, and with KEEP-RAW plain raw slots stay raw.
 pub fn xav_uninit_range_loop(off: Val, end: Val, rslots: Val, keep_raw: Val) -> Val {
     if (off < end) {
         rslots
     } else {
         xav_uninit_range_loop(al_wrap((off - 8)), end, {
             let tag = xav_rs_get(rslots, off);
-            if (al_eq(tag, sym("clob")) || (al_truthy(&(keep_raw)) && al_eq(tag, true))) {
+            if (al_eq(tag, sym("clob")) ||
+                al_eq(tag, sym("adr")) ||
+                (al_truthy(&(keep_raw)) && al_eq(tag, true))) {
                 rslots
             } else {
                 xav_rs_put(rslots, off, sym("uninit"))
@@ -1100,7 +1106,7 @@ pub fn xav_frame_load_kind(roff: i64, top: i64, rslots: XaiRslotsMap, gc_p: bool
         }
     } else {
         let rtag = xav_rs_get(rslots, roff);
-        if (al_eq(rtag, sym("nfx")) || al_eq(rtag, sym("fx"))) {
+        if (al_eq(rtag, sym("nfx")) || al_eq(rtag, sym("nfx-nil")) || al_eq(rtag, sym("fx"))) {
             1
         } else if al_eq(rtag, sym("uninit")) {
             if al_truthy(&(gc_p)) {
@@ -1469,7 +1475,18 @@ pub fn xav_update_vkind(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
                 (xav_vk_set(vk, dst, 2), rslots, xav_nfx_clr(nfx, dst))
             } else if (al_truthy(&(framed)) && numberp(be)) {
                 let roff = al_wrap((al_wrap((be + off)) + 8));
-                (xav_vk_set(vk, dst, xav_frame_load_kind(roff, -40, rslots, xav_is_gc_slot_p(framed, nslots, roff))), rslots, xav_nfx_put(nfx, dst, (((roff & 7) == 0) && al_eq(xav_rs_get(rslots, roff), sym("nfx")))))
+                (xav_vk_set(vk, dst, xav_frame_load_kind(roff, -40, rslots, xav_is_gc_slot_p(framed, nslots, roff))), rslots, xav_nfx_put(
+                    nfx,
+                    dst,
+                    if ((roff & 7) == 0) {
+                        {
+                            let rt = xav_rs_get(rslots, roff);
+                            (al_eq(rt, sym("nfx")) || al_eq(rt, sym("nfx-nil")))
+                        }
+                    } else {
+                        None
+                    }
+                ))
             } else if numberp(be) {
                 (xav_vk_set(vk, dst, 2), rslots, xav_nfx_clr(nfx, dst))
             } else {
@@ -1548,7 +1565,14 @@ fn xav_update_vkind_mem(ins: Vec<Val>, prev_ins: Val, prev_vk: i64, prev_nfx: i6
             let lk = (if al_eq(be, sym("raw")) { 2 } else { (if al_truthy(&(fp)) { xav_frame_load_kind(roff, -40, rslots, xav_is_gc_slot_p(framed, nslots, roff)) } else { (if numberp(be) { 2 } else { 3 }) }) });
             let dk = (if (op == 74) { xav_vk_join1(lk, xav_vk_get(vk, 0)) } else { lk });
             let ln = if al_truthy(&(fp)) {
-                (((roff & 7) == 0) && al_eq(xav_rs_get(rslots, roff), sym("nfx")))
+                if ((roff & 7) == 0) {
+                    {
+                        let rt = xav_rs_get(rslots, roff);
+                        (al_eq(rt, sym("nfx")) || al_eq(rt, sym("nfx-nil")))
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             };

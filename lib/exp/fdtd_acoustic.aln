@@ -42,7 +42,7 @@
     (bc-x sym) (bc-y sym) (px i64) (py i64) (cpml-x f64-vec) (cpml-y f64-vec))
 
   ;; Type-erasing cast used strictly after explicit runtime tag, arity, and field checks.
-  (def- (cast a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+  (def- (cast a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
 
   ;; Narrow a validated fixnum integer to i64.
   (def- to-i64 ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))

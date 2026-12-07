@@ -595,18 +595,30 @@ func xaGtypNomTblClaimP(t0 any, key any, subst any) any {
 	)
 }
 
-// True when rigid type parameter `nm` is marked effect-carrying in `subst` (`" ?efftp"`, seeded by `xa-gtyp-init-dyn`
-// for the generic re-check `xa-gtyp-eff-tp-recheck` runs once a call instantiates it with a claiming type).
+// True when rigid type parameter `nm` (or the root of a derived opaque pair) is marked effect-carrying in `subst`
+// (`" ?efftp"`, seeded by `xa-gtyp-init-dyn` for the generic re-check `xa-gtyp-eff-tp-recheck` runs on claiming calls).
 func xaGtypTpMarkedP(nm any, subst any) any {
 	ms := func() any { if (subst == nil) { return nil }; return alGet(subst, " ?efftp") }()
-	return alAnd((!(ms == nil)), func() any { return xaSbHasP(nm, ms) })
+	root := xaGtypTpRootName(nm)
+	return alAnd(
+		(!(ms == nil)),
+		func() any {
+			return alAnd((!(alEqual(root, ""))), func() any { return xaSbHasP(root, ms) })
+		},
+	)
 }
 
-// True when rigid type parameter `nm` is marked as owing a negative effect obligation (`" ?effntp"`): the re-check of
-// a generic a call instantiates with such a type, as `(launder pure-g)` of `(def (launder A) ((x A)) -> any x)`.
+// True when rigid type parameter `nm` (or the root of a derived opaque pair) is marked as owing a negative effect
+// obligation (`" ?effntp"`): the re-check of a generic a call instantiates with such a type, as `(launder pure-g)`.
 func xaGtypTpNmarkedP(nm any, subst any) any {
 	ms := func() any { if (subst == nil) { return nil }; return alGet(subst, " ?effntp") }()
-	return alAnd((!(ms == nil)), func() any { return xaSbHasP(nm, ms) })
+	root := xaGtypTpRootName(nm)
+	return alAnd(
+		(!(ms == nil)),
+		func() any {
+			return alAnd((!(alEqual(root, ""))), func() any { return xaSbHasP(root, ms) })
+		},
+	)
 }
 
 // Joins two field-use variances in the lattice `'none < ('cov, 'contra) < 'inv` (`'invt`, invariant for type parameters but effect-transparent, normalizes to `'inv` at the parameter).
@@ -1093,7 +1105,7 @@ func xaGtypResTpOutP(nm any, stk any, n any) any {
 		if (pairp(x) == nil) {
 			return xaGtypResTpOutP(nm, rem, (n + 1))
 		} else if alEqual(alHead(x), "tp") {
-			if ((!(alEq(pol, alSym("neg")))) && alEqual(nth(1, x), nm)) {
+			if ((!(alEq(pol, alSym("neg")))) && alEqual(xaGtypTpRootName(nth(1, x)), nm)) {
 				return true
 			} else {
 				return xaGtypResTpOutP(nm, rem, (n + 1))
@@ -1597,9 +1609,9 @@ func xaGtypPushAllToOne(xs any, target any, stk any) any {
 	}
 }
 
-// Recognizes a rigid type parameter proven to be a vector in the current branch.
+// Tests whether a type term is a `vecp`-refined rigid type parameter `("tp" name "vec")`.
 func xaGtypVecTpP(tp any) any {
-	return (pairp(tp) && alEqual(alHead(tp), "tp") && alEqual(xaNthSafe(2, tp), "vec"))
+	return alEqual(xaGtypTpRefKind(tp), "vec")
 }
 
 // Tests if a type requires only the outer vector kind and makes no claim about its elements.
@@ -1611,7 +1623,7 @@ func xaGtypVecAnyP(tp any, subst any) any {
 			(xaGtypDeref(alHead(nth(2, tp)), subst) == nil)))
 }
 
-// Reports whether a type term contains any flow-refined rigid parameter `("tp" name "vec")` or a
+// Reports whether a type term contains any flow-refined rigid parameter `("tp" name kind)` or a
 // heterogeneous list type that records its element types.
 func xaGtypHasVecTpP(stk any) any {
 	if (stk == nil) {
@@ -1621,7 +1633,7 @@ func xaGtypHasVecTpP(stk any) any {
 		rem := alTail(stk)
 		if (!pairp(t0)) {
 			return xaGtypHasVecTpP(rem)
-		} else if alTruthy(xaGtypVecTpP(t0)) {
+		} else if (!(xaGtypTpRefKind(t0) == nil)) {
 			return true
 		} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
 			s1 := xaRevPrepend(nth(2, t0), rem)
@@ -1655,13 +1667,13 @@ func xaGtypHasVecTpP(stk any) any {
 	}
 }
 
-// Explicit-stack worker replacing every `("tp" name "vec")` with `("tp" name)` inside a compound type term and
-// dropping the recorded element types of heterogeneous lists, preserving `"fn"` effect annotations, `"?"` /
+// Explicit-stack worker replacing every flow-refined `("tp" name kind)` with `("tp" name)` inside a compound type
+// term and dropping the recorded element types of heterogeneous lists, preserving `"fn"` effect annotations, `"?"` /
 // `"values"` flags, and `"g"` / `"h"` vector literal slot lists.
 func xaGtypStripVecTpEv(t0 any, kstk any) any {
 	if (!pairp(t0)) {
 		return xaGtypStripVecTpCont(t0, kstk)
-	} else if alTruthy(xaGtypVecTpP(t0)) {
+	} else if (!(xaGtypTpRefKind(t0) == nil)) {
 		return xaGtypStripVecTpCont([]any{"tp", nth(1, t0)}, kstk)
 	} else if (alEqual(alHead(t0), "g") || alEqual(alHead(t0), "m")) {
 		as := nth(2, t0)
@@ -1817,7 +1829,7 @@ func xaGtypStripVecTpCont(val any, kstk any) any {
 	}
 }
 
-// Strips flow-sensitive `"vec"` refinements from rigid `"tp"` parameters before storing into `subst` or containers,
+// Strips flow-sensitive predicate refinements from rigid `"tp"` parameters before storing into `subst` or containers,
 // together with the element types a heterogeneous list literal records: a type variable or container slot
 // may later hold other lists, which those element types would not cover. The obligations stay (slot 3).
 func xaGtypStripVecTp(tp any) any {
@@ -1829,7 +1841,7 @@ func xaGtypStripVecTp(tp any) any {
 		} else {
 			return xaGtypStripHetList(tp)
 		}
-	} else if alTruthy(xaGtypVecTpP(tp)) {
+	} else if (!(xaGtypTpRefKind(tp) == nil)) {
 		return []any{"tp", nth(1, tp)}
 	} else if alTruthy(xaGtypHasVecTpP([]any{tp})) {
 		return xaGtypStripVecTpEv(tp, nil)
@@ -2561,6 +2573,8 @@ func xaGtypInitDyn(st0 any, wlim any, w any) any {
 		cl := xaSbGetVal(" ?eclaims", st0)
 		ncl := xaSbGetVal(" ?enclaims", st0)
 		tv := xaSbGetVal(" ?tvar", st0)
+		pn := xaSbGetVal(" ?pidnoms", st0)
+		fn := xaSbGetVal(" ?fnnoms", st0)
 		mk := xaSbGetVal(" ?efftp", st0)
 		nmk := xaSbGetVal(" ?effntp", st0)
 		ec := xaSbGetVal(" ?effcov", st0)
@@ -2569,8 +2583,10 @@ func xaGtypInitDyn(st0 any, wlim any, w any) any {
 		s2 := func() any { if (cl == nil) { return s1 }; return xaAvlPut(" ?eclaims", cl, s1) }()
 		s3 := func() any { if (tv == nil) { return s2 }; return xaAvlPut(" ?tvar", tv, s2) }()
 		s4 := func() any { if (ec == nil) { return s3 }; return xaAvlPut(" ?effcov", ec, s3) }()
-		s5 := func() any { if (nmk == nil) { return s4 }; return xaAvlPut(" ?effntp", nmk, s4) }()
-		return alCons(func() any { if (mk == nil) { return s5 }; return xaAvlPut(" ?efftp", mk, s5) }(), gid)
+		s5 := func() any { if (pn == nil) { return s4 }; return xaAvlPut(" ?pidnoms", pn, s4) }()
+		s6 := func() any { if (fn == nil) { return s5 }; return xaAvlPut(" ?fnnoms", fn, s5) }()
+		s7 := func() any { if (nmk == nil) { return s6 }; return xaAvlPut(" ?effntp", nmk, s6) }()
+		return alCons(func() any { if (mk == nil) { return s7 }; return xaAvlPut(" ?efftp", mk, s7) }(), gid)
 	}
 }
 
@@ -2804,99 +2820,123 @@ func xaGtypEffEqP(e1 any, e2 any) any {
 // so every compound (`(? T)`, `(fn ...)` with its effects, `(tuple ...)`, `(vec ...)`, `(pair ...)`,
 // `(list ...)`, `(map ...)`, `(or ...)`, `(pid ...)`, `(future ...)`, structs and ADTs) is compared
 // recursively instead of unifying with a wider or nullable partner. Gradual `any`, `__err__` and unbound
-// `("uv" ...)` slots stay open so inference can still bind them.
+// `("uv" ...)` slots stay open so inference can still bind them; during `--strict-types` pid re-checking
+// (`" ?spid_rechk"`), an actual bare `pid` outside any nested `(pid M)` protocol also meets a rebound `(pid M)`.
 func xaGtypInvEqLoop(stk any, subst any) any {
 	if (stk == nil) {
 		return true
 	} else {
 		pr := alHead(stk)
 		rem := alTail(stk)
-		a := xaGtypDeref(alHead(pr), subst)
-		b := xaGtypDeref(alTail(pr), subst)
-		if ((a == nil) || (b == nil)) {
-			return xaGtypInvEqLoop(rem, subst)
-		} else if (alEqual(a, "__err__") || alEqual(b, "__err__")) {
-			return xaGtypInvEqLoop(rem, subst)
-		} else if ((pairp(a) && alEqual(alHead(a), "uv")) || (pairp(b) && alEqual(alHead(b), "uv"))) {
-			return xaGtypInvEqLoop(rem, subst)
-		} else if (stringp(a) && stringp(b)) {
-			if alEqual(a, b) {
+		if alEq(alHead(pr), alSym("xa-spid-restore")) {
+			return xaGtypInvEqLoop(rem, xaAvlPut(" ?spid_rechk", alTail(pr), subst))
+		} else {
+			a := xaGtypDeref(alHead(pr), subst)
+			b := xaGtypDeref(alTail(pr), subst)
+			if ((a == nil) || (b == nil)) {
 				return xaGtypInvEqLoop(rem, subst)
-			} else {
-				return nil
-			}
-		} else if ((pairp(a) == nil) || (pairp(b) == nil)) {
-			if alEqual(a, b) {
+			} else if (alEqual(a, "__err__") || alEqual(b, "__err__")) {
 				return xaGtypInvEqLoop(rem, subst)
-			} else {
-				return nil
-			}
-		} else if (alTruthy(xaGtrecTermP(a)) && alTruthy(xaGtrecTermP(b))) {
-			r := xaGtrecInvEqPush(a, b, subst, rem)
-			if alEq(r, alSym("fail")) {
-				return nil
-			} else {
-				return xaGtypInvEqLoop(r, subst)
-			}
-		} else if (alEqual(alHead(a), alHead(b)) == nil) {
-			return nil
-		} else if alTruthy(xaGtypOrP(a)) {
-			if (alTruthy(xaGtypOrP(b)) && alTruthy(xaGtypOrSetEqP(nth(1, a), nth(1, b)))) {
+			} else if ((pairp(a) && alEqual(alHead(a), "uv")) || (pairp(b) && alEqual(alHead(b), "uv"))) {
 				return xaGtypInvEqLoop(rem, subst)
-			} else {
-				return nil
-			}
-		} else if alEqual(alHead(a), "?") {
-			return xaGtypInvEqLoop(alCons(alCons(nth(1, a), nth(1, b)), rem), subst)
-		} else if alEqual(alHead(a), "u") {
-			return xaGtypInvEqLoop(
-				alCons(alCons(nth(1, a), nth(1, b)), alCons(alCons(nth(2, a), nth(2, b)), rem)),
-				subst,
-			)
-		} else if alEqual(alHead(a), "tp") {
-			if alEqual(nth(1, a), nth(1, b)) {
+			} else if ((!(alGet(subst, " ?spid_rechk") == nil)) &&
+				alEqual(a, "pid") &&
+				pairp(b) &&
+				alEqual(alHead(b), "g") &&
+				alEqual(nth(1, b), "pid")) {
 				return xaGtypInvEqLoop(rem, subst)
-			} else {
+			} else if (stringp(a) && stringp(b)) {
+				if alEqual(a, b) {
+					return xaGtypInvEqLoop(rem, subst)
+				} else {
+					return nil
+				}
+			} else if ((pairp(a) == nil) || (pairp(b) == nil)) {
+				if alEqual(a, b) {
+					return xaGtypInvEqLoop(rem, subst)
+				} else {
+					return nil
+				}
+			} else if (alTruthy(xaGtrecTermP(a)) && alTruthy(xaGtrecTermP(b))) {
+				r := xaGtrecInvEqPush(a, b, subst, rem)
+				if alEq(r, alSym("fail")) {
+					return nil
+				} else {
+					return xaGtypInvEqLoop(r, subst)
+				}
+			} else if (alEqual(alHead(a), alHead(b)) == nil) {
 				return nil
-			}
-		} else if alEqual(alHead(a), "eff") {
-			if alTruthy(xaGtypEffEqP(a, b)) {
-				return xaGtypInvEqLoop(rem, subst)
-			} else {
-				return nil
-			}
-		} else if alEqual(alHead(a), "fn") {
-			if (alEqual(xaListLen(nth(1, a)), xaListLen(nth(1, b))) &&
-				alTruthy(xaGtypEffEqP(xaGtypFnEff(a), xaGtypFnEff(b)))) {
+			} else if alTruthy(xaGtypOrP(a)) {
+				if (alTruthy(xaGtypOrP(b)) && alTruthy(xaGtypOrSetEqP(nth(1, a), nth(1, b)))) {
+					return xaGtypInvEqLoop(rem, subst)
+				} else {
+					return nil
+				}
+			} else if alEqual(alHead(a), "?") {
+				return xaGtypInvEqLoop(alCons(alCons(nth(1, a), nth(1, b)), rem), subst)
+			} else if alEqual(alHead(a), "u") {
 				return xaGtypInvEqLoop(
-					xaGtypPushPairs(nth(1, a), nth(1, b), alCons(alCons(nth(2, a), nth(2, b)), rem)),
+					alCons(alCons(nth(1, a), nth(1, b)), alCons(alCons(nth(2, a), nth(2, b)), rem)),
 					subst,
 				)
-			} else {
-				return nil
-			}
-		} else if alEqual(alHead(a), "values") {
-			if alEqual(xaListLen(nth(1, a)), xaListLen(nth(1, b))) {
-				return xaGtypInvEqLoop(xaGtypPushPairs(nth(1, a), nth(1, b), rem), subst)
-			} else {
-				return nil
-			}
-		} else if alEqual(alHead(a), "vn") {
-			if (alEqual(nth(1, a), nth(1, b)) && alEqual(nth(3, a), nth(3, b))) {
-				return xaGtypInvEqLoop(alCons(alCons(nth(2, a), nth(2, b)), rem), subst)
-			} else {
-				return nil
-			}
-		} else if (alEqual(alHead(a), "g") || alEqual(alHead(a), "m")) {
-			if (alEqual(nth(1, a), nth(1, b)) && alEqual(xaListLen(nth(2, a)), xaListLen(nth(2, b)))) {
+			} else if alEqual(alHead(a), "tp") {
+				if alEqual(nth(1, a), nth(1, b)) {
+					return xaGtypInvEqLoop(rem, subst)
+				} else {
+					return nil
+				}
+			} else if alEqual(alHead(a), "eff") {
+				if alTruthy(xaGtypEffEqP(a, b)) {
+					return xaGtypInvEqLoop(rem, subst)
+				} else {
+					return nil
+				}
+			} else if alEqual(alHead(a), "fn") {
+				if (alEqual(xaListLen(nth(1, a)), xaListLen(nth(1, b))) &&
+					alTruthy(xaGtypEffEqP(xaGtypFnEff(a), xaGtypFnEff(b)))) {
+					return xaGtypInvEqLoop(
+						xaGtypPushPairs(nth(1, a), nth(1, b), alCons(alCons(nth(2, a), nth(2, b)), rem)),
+						subst,
+					)
+				} else {
+					return nil
+				}
+			} else if alEqual(alHead(a), "values") {
+				if alEqual(xaListLen(nth(1, a)), xaListLen(nth(1, b))) {
+					return xaGtypInvEqLoop(xaGtypPushPairs(nth(1, a), nth(1, b), rem), subst)
+				} else {
+					return nil
+				}
+			} else if alEqual(alHead(a), "vn") {
+				if (alEqual(nth(1, a), nth(1, b)) && alEqual(nth(3, a), nth(3, b))) {
+					return xaGtypInvEqLoop(alCons(alCons(nth(2, a), nth(2, b)), rem), subst)
+				} else {
+					return nil
+				}
+			} else if (alEqual(alHead(a), "g") || alEqual(alHead(a), "m")) {
+				if (alEqual(nth(1, a), nth(1, b)) && alEqual(xaListLen(nth(2, a)), xaListLen(nth(2, b)))) {
+					if (alEqual(nth(1, a), "pid") && (!(alGet(subst, " ?spid_rechk") == nil))) {
+						return xaGtypInvEqLoop(
+							xaGtypPushPairs(nth(2, a), nth(2, b), alCons(alCons(alSym("xa-spid-restore"), true), rem)),
+							xaAvlPut(" ?spid_rechk", nil, subst),
+						)
+					} else {
+						return xaGtypInvEqLoop(xaGtypPushPairs(nth(2, a), nth(2, b), rem), subst)
+					}
+				} else {
+					return nil
+				}
+			} else if (alEqual(alHead(a), "h") &&
+				alEqual(nth(1, a), nth(1, b)) &&
+				pairp(xaNthSafe(2, a)) &&
+				pairp(xaNthSafe(2, b)) &&
+				alEqual(xaListLen(nth(2, a)), xaListLen(nth(2, b)))) {
 				return xaGtypInvEqLoop(xaGtypPushPairs(nth(2, a), nth(2, b), rem), subst)
+			} else if alEqual(a, b) {
+				return xaGtypInvEqLoop(rem, subst)
 			} else {
 				return nil
 			}
-		} else if alEqual(a, b) {
-			return xaGtypInvEqLoop(rem, subst)
-		} else {
-			return nil
 		}
 	}
 }
@@ -3233,7 +3273,12 @@ func xaGtypInvArgModeOkP(mode any, a any, b any, subst any) any {
 func xaGtypInvArgsOkP(name any, mode any, as any, bs any, subst any, idx any) any {
 	if ((as == nil) || (bs == nil)) {
 		return true
-	} else if alTruthy(xaGtypInvArgModeOkP(xaGtypInvModeAt(name, mode, idx, subst), alHead(as), alHead(bs), subst)) {
+	} else if alTruthy(xaGtypInvArgModeOkP(
+		xaGtypInvModeAt(name, mode, idx, subst),
+		alHead(as),
+		alHead(bs),
+		func() any { if (alEqual(name, "pid") && (!(alGet(subst, " ?spid_rechk") == nil))) { return xaAvlPut(" ?spid_rechk", nil, subst) }; return subst }(),
+	)) {
 		return xaGtypInvArgsOkP(name, mode, alTail(as), alTail(bs), subst, (idx + 1))
 	} else {
 		return nil
@@ -3395,15 +3440,43 @@ func xaGtypUnifyOne(t1 any, t2 any, dyn any) any {
 	}
 }
 
-// Directionally checks that actual type `ta` satisfies expected type `tk`: allows a `vecp`-refined rigid
-// parameter `("tp" a "vec")` to upcast to `"vec"`, `(vec any)`, or `(? vec)` without unifying in reverse.
+// Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
+// upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque
+// rigid-element structural view (preventing `any` erasure and concrete element forging), and `"fn"` matches only bare
+// `"fn"`, never unifying in reverse or letting a concrete value forge `a`.
 func xaGtypCompatOne(ta any, tk any, dyn any) any {
 	subst := alHead(dyn)
 	da := xaGtypDeref(ta, subst)
 	dk := xaGtypDeref(tk, subst)
 	dk0 := func() any { if (pairp(dk) && alEqual(alHead(dk), "?")) { return xaGtypDeref(nth(1, dk), subst) }; return dk }()
-	if (alTruthy(xaGtypVecTpP(da)) && alTruthy(xaGtypVecAnyP(dk0, subst))) {
-		return alCons(true, dyn)
+	rk := xaGtypTpRefKind(da)
+	if ((!(rk == nil)) &&
+		(!(dk0 == nil)) &&
+		(!(pairp(dk) && alEqual(alHead(dk), "uv"))) &&
+		(!(pairp(dk0) && alEqual(alHead(dk0), "tp"))) &&
+		(xaGtypEffCastBadP(dk, subst) == nil) &&
+		(xaGtypTypeHasTypedPidP(dk, subst) == nil)) {
+		ur := xaGtypUnifyOne(ta, tk, dyn)
+		if alTruthy(alHead(ur)) {
+			return ur
+		} else if alTruthy(xaGtypTpScalarRefP(rk)) {
+			return xaGtypUnifyOne(rk, dk, dyn)
+		} else if alEqual(rk, "fn") {
+			if alEqual(dk0, "fn") {
+				return alCons(true, dyn)
+			} else {
+				return alCons(nil, dyn)
+			}
+		} else if alTruthy(xaGtypTpPolyRefP(rk)) {
+			vw := xaGtypTpPolyView(da, dk0, xaGtypSubstStrictP(subst))
+			if (vw == nil) {
+				return alCons(nil, dyn)
+			} else {
+				return xaGtypUnifyOne(vw, dk, dyn)
+			}
+		} else {
+			return alCons(nil, dyn)
+		}
 	} else {
 		return xaGtypUnifyOne(ta, tk, dyn)
 	}

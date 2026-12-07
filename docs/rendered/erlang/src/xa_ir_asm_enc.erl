@@ -3456,7 +3456,8 @@ xa_rt_bss_buffer_p(Lbl) ->
         (Lbl =:= "rt_mmap_tab") orelse
         (Lbl =:= "rt_uring_tab") orelse
         (Lbl =:= "rt_pal_futex_table") orelse
-        (Lbl =:= "rt_lib_init_errbuf")).
+        (Lbl =:= "rt_lib_init_errbuf") orelse
+        (Lbl =:= "rt_lib_pool_thr")).
 
 %% Recognize an optional alignment before the next object in either target's data IR.
 % local

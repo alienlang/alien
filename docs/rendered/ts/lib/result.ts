@@ -264,7 +264,8 @@ export namespace result {
     if ((vecp(r) && (al_len(r) === 2n))) {
       const tag = al_vec_ref(r, 0n);
       if (al_eq(tag, sym("ok"))) {
-        return Ok(al_vec_ref(r, 1n));
+        const k = 1n;
+        return Ok(al_vec_ref([0n, al_vec_ref(r, 1n)], k));
       } else if (al_eq(tag, sym("err"))) {
         const payload = al_vec_ref(r, 1n);
         return Err((stringp(payload) ? payload : formatSexp(payload)));

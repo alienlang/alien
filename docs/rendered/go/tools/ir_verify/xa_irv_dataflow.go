@@ -1120,7 +1120,7 @@ func xavAlignDown8(x int64) int64 {
 	return (x & -8)
 }
 
-// Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi)
+// Taint every 8-byte GC slot in [gc-lo, -40] overlapping half-open byte range [lo, hi), keeping `'clob` and `'adr`.
 func xavTaintGcLoop(slot int64, endSlot int64, rslots XaiRslotsMap) XaiRslotsMap {
 	if (slot > endSlot) {
 		return rslots
@@ -1128,14 +1128,21 @@ func xavTaintGcLoop(slot int64, endSlot int64, rslots XaiRslotsMap) XaiRslotsMap
 		return xavTaintGcLoop(
 			alWrap((slot + 8)),
 			endSlot,
-			func() any { if alEq(xavRsGet(rslots, slot), alSym("clob")) { return rslots }; return xavRsPut(rslots, slot, true) }(),
+			func() any {
+				tg := xavRsGet(rslots, slot)
+				if (alEq(tg, alSym("clob")) || alEq(tg, alSym("adr"))) {
+					return rslots
+				} else {
+					return xavRsPut(rslots, slot, true)
+				}
+			}(),
 		)
 	}
 }
 
 // Taint 8-byte stack slots overlapped by a raw/partial/unaligned store over [lo, hi): fully covered slots become raw (t),
-// while a partially covered 'uninit slot stays 'uninit so its unwritten or stale bytes remain unreadable, and a
-// call-clobbered dead spill ('clob) stays 'clob (its untouched bytes still hold the dead value).
+// while a partially covered 'uninit or 'adr slot keeps its tag so unwritten bytes stay unreadable and address bytes keep
+// provenance, and a call-clobbered dead spill ('clob) always stays 'clob.
 func xavTaintStoreLoop(slot int64, endSlot int64, lo int64, hi int64, rslots XaiRslotsMap) XaiRslotsMap {
 	if (slot > endSlot) {
 		return rslots
@@ -1148,7 +1155,8 @@ func xavTaintStoreLoop(slot int64, endSlot int64, lo int64, hi int64, rslots Xai
 			func() any {
 				tag := xavRsGet(rslots, slot)
 				if (alEq(tag, alSym("clob")) ||
-					(((slot < lo) || (alWrap((slot + 8)) > hi)) && alEq(tag, alSym("uninit")))) {
+					(((slot < lo) || (alWrap((slot + 8)) > hi)) &&
+						(alEq(tag, alSym("uninit")) || alEq(tag, alSym("adr"))))) {
 					return rslots
 				} else {
 					return xavRsPut(rslots, slot, true)
@@ -1169,8 +1177,8 @@ func xavTaintStoreRange(lo int64, hi int64, rslots XaiRslotsMap) XaiRslotsMap {
 	}
 }
 
-// Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); with KEEP-RAW,
-// slots already known to hold raw values stay raw, and a call-clobbered dead spill ('clob) always stays 'clob.
+// Mark the 8-byte stack slots at rbp offsets from OFF down to END (step 8) 'uninit (unknown contents); `'clob` dead
+// spills and `'adr` address spills always keep their tag across slot reuse, and with KEEP-RAW plain raw slots stay raw.
 func xavUninitRangeLoop(off any, end any, rslots any, keepRaw any) any {
 	if (off < end) {
 		return rslots
@@ -1180,7 +1188,7 @@ func xavUninitRangeLoop(off any, end any, rslots any, keepRaw any) any {
 			end,
 			func() any {
 				tag := xavRsGet(rslots, off)
-				if (alEq(tag, alSym("clob")) || (alTruthy(keepRaw) && alEq(tag, true))) {
+				if (alEq(tag, alSym("clob")) || alEq(tag, alSym("adr")) || (alTruthy(keepRaw) && alEq(tag, true))) {
 					return rslots
 				} else {
 					return xavRsPut(rslots, off, alSym("uninit"))
@@ -1209,7 +1217,7 @@ func xavFrameLoadKind(roff int64, top int64, rslots XaiRslotsMap, gcP bool) int6
 		}
 	} else {
 		rtag := xavRsGet(rslots, roff)
-		if (alEq(rtag, alSym("nfx")) || alEq(rtag, alSym("fx"))) {
+		if (alEq(rtag, alSym("nfx")) || alEq(rtag, alSym("nfx-nil")) || alEq(rtag, alSym("fx"))) {
 			return 1
 		} else if alEq(rtag, alSym("uninit")) {
 			if alTruthy(gcP) {
@@ -1552,7 +1560,19 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 			return alValues(xavVkSet(vk, dst, 2), rslots, xavNfxClr(nfx, dst))
 		} else if (alTruthy(framed) && numberp(be)) {
 			roff := alWrap((alWrap((be + off)) + 8))
-			return alValues(xavVkSet(vk, dst, xavFrameLoadKind(roff, -40, rslots, xavIsGcSlotP(framed, nslots, roff))), rslots, xavNfxPut(nfx, dst, (((roff & 7) == 0) && alEq(xavRsGet(rslots, roff), alSym("nfx")))))
+			return alValues(xavVkSet(vk, dst, xavFrameLoadKind(roff, -40, rslots, xavIsGcSlotP(framed, nslots, roff))), rslots, xavNfxPut(
+				nfx,
+				dst,
+				alAnd(
+					((roff & 7) == 0),
+					func() any {
+						return func() any {
+							rt := xavRsGet(rslots, roff)
+							return (alEq(rt, alSym("nfx")) || alEq(rt, alSym("nfx-nil")))
+						}()
+					},
+				),
+			))
 		} else if numberp(be) {
 			return alValues(xavVkSet(vk, dst, 2), rslots, xavNfxClr(nfx, dst))
 		} else {
@@ -1661,7 +1681,15 @@ func xavUpdateVkindMem(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp 
 		ln := alAnd(
 			fp,
 			func() any {
-				return (((roff & 7) == 0) && alEq(xavRsGet(rslots, roff), alSym("nfx")))
+				return alAnd(
+					((roff & 7) == 0),
+					func() any {
+						return func() any {
+							rt := xavRsGet(rslots, roff)
+							return (alEq(rt, alSym("nfx")) || alEq(rt, alSym("nfx-nil")))
+						}()
+					},
+				)
 			},
 		)
 		dnfx := func() any { if (op == 74) { return alOr(ln, func() any { return xavNfxP(nfx, 0) }) }; return ln }()

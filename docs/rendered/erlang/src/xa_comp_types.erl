@@ -2978,17 +2978,24 @@ xa_gtyp_or_nil_ok_p(Ms) ->
         end
     end.
 
-%% Tests whether any member of a closed union is statically known not to be a vector-like value, so an
-%% un-narrowed union never reaches `vec-ref` / `vec-set`.
+%% Tests whether any member of a closed union is statically known not to be a vector-like value (including an
+%% unrefined or non-vec rigid `("tp" ...)` parameter), so an un-narrowed union never reaches `vec-ref` / `vec-set`.
 xa_gtyp_or_non_vec_p(Ms) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> nil;
-        false -> case al_truthy(begin
-            K = xa_gtyp_member_kind(al_car(Ms)),
-            ((not (K =:= nil orelse K =:= [])) andalso al_null(xa_str_in(K, "vec", "tuple", "struct")))
-        end) of
+        false -> case (al_pairp(al_car(Ms)) andalso
+            (al_car(al_car(Ms)) =:= "tp") andalso
+            (not al_truthy(xa_gtyp_vec_tp_p(al_car(Ms)))) andalso
+            (not (is_list(xa_gtyp_tp_ref_kind(al_car(Ms))) andalso
+                al_truthy(xa_typ_is_struct_p(xa_gtyp_tp_ref_kind(al_car(Ms))))))) of
             true -> true;
-            false -> xa_gtyp_or_non_vec_p(al_cdr(Ms))
+            false -> case al_truthy(begin
+                K = xa_gtyp_member_kind(al_car(Ms)),
+                ((not (K =:= nil orelse K =:= [])) andalso al_null(xa_str_in(K, "vec", "tuple", "struct")))
+            end) of
+                true -> true;
+                false -> xa_gtyp_or_non_vec_p(al_cdr(Ms))
+            end
         end
     end.
 
@@ -3058,28 +3065,47 @@ xa_gtyp_or_non_len_p(Ms) ->
 xa_gtyp_or_non_idx_p(Ms) ->
     case (Ms =:= nil orelse Ms =:= []) of
         true -> nil;
-        false -> case al_truthy(begin
-            K = xa_gtyp_member_kind(al_car(Ms)),
-            ((not (K =:= nil orelse K =:= [])) andalso
-                al_null(xa_str_in(
-                    K,
-                    "str",
-                    "vec",
-                    "tuple",
-                    "struct",
-                    "list",
-                    "pair",
-                    "slice",
-                    "i64-vec",
-                    "f64-vec",
-                    "f32-vec",
-                    "i32-vec",
-                    "u8-vec",
-                    "nil"
-                )))
-        end) of
+        false -> case (al_pairp(al_car(Ms)) andalso
+            (al_car(al_car(Ms)) =:= "tp") andalso
+            (not al_truthy(xa_str_in(
+                xa_gtyp_tp_ref_kind(al_car(Ms)),
+                "vec",
+                "str",
+                "pair",
+                "nil",
+                "slice",
+                "i64-vec",
+                "f64-vec",
+                "f32-vec",
+                "i32-vec",
+                "u8-vec"
+            ))) andalso
+            (not (is_list(xa_gtyp_tp_ref_kind(al_car(Ms))) andalso
+                al_truthy(xa_typ_is_struct_p(xa_gtyp_tp_ref_kind(al_car(Ms))))))) of
             true -> true;
-            false -> xa_gtyp_or_non_idx_p(al_cdr(Ms))
+            false -> case al_truthy(begin
+                K = xa_gtyp_member_kind(al_car(Ms)),
+                ((not (K =:= nil orelse K =:= [])) andalso
+                    al_null(xa_str_in(
+                        K,
+                        "str",
+                        "vec",
+                        "tuple",
+                        "struct",
+                        "list",
+                        "pair",
+                        "slice",
+                        "i64-vec",
+                        "f64-vec",
+                        "f32-vec",
+                        "i32-vec",
+                        "u8-vec",
+                        "nil"
+                    )))
+            end) of
+                true -> true;
+                false -> xa_gtyp_or_non_idx_p(al_cdr(Ms))
+            end
         end
     end.
 
@@ -3991,7 +4017,7 @@ xa_gtyp_fmt_eval_n(Tp, Subst, Kstk, N) ->
                             false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "uv")) of
                                 true -> xa_gtyp_fmt_cont_n("?", Subst, Kstk, N1);
                                 false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "tp")) of
-                                    true -> xa_gtyp_fmt_cont_n(al_nth(1, D), Subst, Kstk, N1);
+                                    true -> xa_gtyp_fmt_cont_n(xa_gtyp_tp_fmt_name(al_nth(1, D)), Subst, Kstk, N1);
                                     false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "h")) of
                                         true -> xa_gtyp_fmt_cont_n((al_nth(1, D) ++ " (heterogeneous)"), Subst, Kstk, N1);
                                         false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "values")) of

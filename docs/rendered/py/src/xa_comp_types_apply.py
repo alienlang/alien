@@ -132,11 +132,9 @@ def xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn):
             else:
                 return cons(["u", tinit, tret], dyn4)
 
-# Type inference and checking for higher-order builtins (`funcall`, `apply`, `pmap-vec`,
-# `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` is routed through the same callee-type path as
-# `funcall` (checked against the callee's own parameter list, since the spread list hides the arity), so an
-# effectful callback extracted from a container still demands its capability instead of escaping unchecked;
-# its arguments meet the parameters they fill first (`xa-gtyp-chk-apply-claims`).
+# Type inference and checking for higher-order builtins (`funcall`, `apply`, strict `spawn`, `pmap-vec`,
+# `pmap`, `pfold`, `map-fold`); returns `nil` if unhandled. `apply` and strict `spawn` route through
+# `xa-gtyp-eval-apply-like`.
 def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
     if (al_equal(hn, "map-fold") and al_equal(argc, 3)):
         return xa_gtyp_apply_map_fold(hn, args_orig, arg_vals, env, state, dyn)
@@ -155,23 +153,10 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
         al_equal(argc, 2) and
         (not (xa_gtyp_apply_vec_elem(args_orig, arg_vals, env, state, head(dyn)) is None))):
         return cons(["g", "vec", [head(xa_gtyp_apply_vec_elem(args_orig, arg_vals, env, state, head(dyn)))]], dyn)
-    elif (al_equal(hn, "apply") and
-        pairp(arg_vals) and
-        al_truthy((
-            lambda ft0:
-                (pairp(ft0) and al_equal(head(ft0), "fn"))
-        )(xa_gtyp_deref(head(arg_vals), head(dyn))))):
-        ft = xa_gtyp_deref(head(arg_vals), head(dyn))
-        _sl0 = (xa_gtyp_chk_strict_lam_args([head(args_orig)], None, state, dyn) if pairp(args_orig) else True)
-        dyn1 = xa_gtyp_chk_apply_claims(
-            tail(arg_vals),
-            (tail(args_orig) if pairp(args_orig) else None),
-            nth(1, ft),
-            env,
-            state,
-            dyn
-        )
-        return xa_gtyp_call_fn_type("apply", ft, nth(1, ft), None, env, state, dyn1)
+    elif (al_equal(hn, "apply") and pairp(arg_vals)):
+        return xa_gtyp_eval_apply_like("apply", args_orig, arg_vals, env, state, dyn)
+    elif (al_equal(hn, "spawn") and al_equal(argc, 2) and al_truthy(state[10]) and pairp(arg_vals)):
+        return xa_gtyp_eval_apply_like("spawn", args_orig, arg_vals, env, state, dyn)
     elif ((al_equal(hn, "pmap-vec") or al_equal(hn, "pmap")) and al_equal(argc, 2)):
         ctor = ("vec" if al_equal(hn, "pmap-vec") else "list")
         gid = tail(dyn)
@@ -181,6 +166,7 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
         cexp = ["g", ctor, [ua]]
         dyn1 = xa_gtyp_ho_het_chk(hn, nth(1, arg_vals), state, cons(head(dyn), (gid + 2)))
         dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, [fexp, cexp], state, dyn1)
+        _pe = xa_gtyp_strict_pid_chk_erasure(hn, arg_vals, [fexp, cexp], state, dyn2)
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, [fexp, cexp], state, dyn2)
         dyn3 = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, [fexp, cexp], env, state, dyn2)
         _wp = xa_gtyp_chk_worker_pure(hn, head(arg_vals), state, dyn3)
@@ -216,6 +202,7 @@ def xa_gtyp_eval_ho_bi_core(hn, argc, args_orig, arg_vals, env, state, dyn):
             (pairp(txs) and al_equal(head(txs), "uv"))) else raise_err(("Type error in " + (state[0] + (": argument to pfold expected vec/list/packed-vec, got " + xa_gtyp_fmt_eval(txs, head(dyn1), None))))))))
         exps = [fexp, cexp, uacc, xexp]
         dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, exps, state, dyn1)
+        _pe = xa_gtyp_strict_pid_chk_erasure(hn, arg_vals, exps, state, dyn2)
         _sl = xa_gtyp_chk_strict_lam_args(args_orig, exps, state, dyn2)
         dyn3 = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, exps, env, state, dyn2)
         _wp = xa_gtyp_chk_workers_pure(hn, [nth(0, arg_vals), nth(1, arg_vals)], state, dyn3)
@@ -780,7 +767,8 @@ def xa_gtyp_gen_union_eval(ms, spec, state, dyn, acc):
         dyn1 = cons(head(dyn), tail(fr))
         iptypes0 = xa_gtyp_raw_list(rawps, tmap1, st0, None)
         iptypes = (iptypes0 if (fneff is None) else xa_gtyp_inst_eff_ptypes(iptypes0, fneff, None))
-        dyn2a = tail(xa_gtyp_arg_pairs_fit(av, iptypes, dyn1, 0))
+        dyn2a = xa_gtyp_strict_pid_fix(hn, av, iptypes, state, tail(xa_gtyp_arg_pairs_fit(av, iptypes, dyn1, 0)))
+        _pe = xa_gtyp_strict_pid_chk_erasure(hn, av, iptypes, state, dyn2a)
         dyn2 = xa_gtyp_eff_tp_note_ref(hn, xa_gtyp_tmap_names(tmap1), tmap1, state, dyn2a)
         emap = (
             None
@@ -1037,17 +1025,20 @@ def xa_gtyp_apcv_mono(hn, args_orig, arg_vals, env, state, dyn, argc, grhit, cur
                             (
                                 lambda dyn2a:
                                     (
-                                        lambda _sl:
+                                        lambda _pe:
                                             (
-                                                xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, iptypes, env, state, dyn2a)
-                                                if al_truthy(hasc)
-                                                else dyn2a
-                                            )
-                                    )((
-                                            xa_gtyp_chk_strict_lam_args(args_orig, iptypes, state, dyn2a)
-                                            if al_truthy(state[10])
-                                            else True
-                                        ))
+                                                lambda _sl:
+                                                    (
+                                                        xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, iptypes, env, state, dyn2a)
+                                                        if al_truthy(hasc)
+                                                        else dyn2a
+                                                    )
+                                            )((
+                                                    xa_gtyp_chk_strict_lam_args(args_orig, iptypes, state, dyn2a)
+                                                    if al_truthy(state[10])
+                                                    else True
+                                                ))
+                                    )(xa_gtyp_strict_pid_chk_erasure(hn, head(la), iptypes, state, dyn2a))
                             )(xa_gtyp_chk_arg_pairs(hn, head(la), iptypes, state, tail(la)))
                     )((
                             xa_gtyp_lit_args(args_orig, arg_vals, iptypes, env, state, dyn, None)
@@ -1087,7 +1078,10 @@ def xa_gtyp_apcv_plain(hn, args_orig, arg_vals, env, state, dyn, argc, grhit, cu
     _sl = (xa_gtyp_chk_strict_lam_args(args_orig, ptypes, state, dyn) if al_truthy(state[10]) else True)
     dyn1 = (dyn if al_truthy(xa_gtyp_gen_pred_call_p(hn, argc, state)) else ((
         lambda la:
-            xa_gtyp_chk_arg_pairs(hn, head(la), ptypes, state, tail(la))
+            (
+                lambda dn:
+                    (lambda _pe: dn)(xa_gtyp_strict_pid_chk_erasure(hn, head(la), ptypes, state, dn))
+            )(xa_gtyp_chk_arg_pairs(hn, head(la), ptypes, state, tail(la)))
     )((
             xa_gtyp_lit_args(args_orig, arg_vals, ptypes, env, state, dyn, None)
             if ((fnent is None) or al_truthy(al_at(fnent, 3)))
@@ -1151,6 +1145,7 @@ def xa_gtyp_apcv_gen(hn, args_orig, arg_vals, env, state, dyn, argc, ghit, grhit
 # local
 def xa_gtyp_apcv_gen_check(hn, args_orig, arg_vals, env, state, dyn, argc, rawps, rawret, fhit, fneff, tmap1, iptypes0, iptypes, la, grhit, curfn, ft2, st0, isinf, grtbl):
     dyn2a = xa_gtyp_chk_arg_pairs(hn, head(la), iptypes, state, tail(la))
+    _pe = xa_gtyp_strict_pid_chk_erasure(hn, head(la), iptypes, state, dyn2a)
     _sl = xa_gtyp_chk_strict_lam_args(args_orig, iptypes, state, dyn2a)
     dyn2b = xa_gtyp_refine_lambda_args(hn, args_orig, arg_vals, iptypes, env, state, dyn2a)
     dyn2 = xa_gtyp_eff_tp_note_ref(hn, xa_gtyp_tmap_names(tmap1), tmap1, state, dyn2b)
@@ -1637,7 +1632,9 @@ def xa_gtyp_mfld_spec(args):
 # Types an ADT `match` field binder exactly as the generated accessor call `(acc v)` would be typed, so the binder
 # carries the variant's declared (instantiated, effect-parameterized) field type with zero runtime cost. A matched
 # value whose static type is not the variant's ADT (`struct:T` / `("g" T ...)`) is passed as `any`, the accessor's
-# own erased typing (an unknown effect charges `!dyn`); a locally shadowed accessor name leaves the binder `any`.
+# own erased typing (an unknown effect charges `!dyn`); under `--strict-types`, rigid type parameters evaluate `rhs`
+# directly (preserving opaque `<a#e>`) and non-ADT or shadowed-accessor scrutinees carrying typed `(pid M)` or rigid
+# parameters bind a fresh opaque rigid type instead of `any`.
 def xa_gtyp_eval_mfld(rhs, spec, env, kstk, state, dyn):
     vs = (
         nth(1, rhs)
@@ -1653,7 +1650,17 @@ def xa_gtyp_eval_mfld(rhs, spec, env, kstk, state, dyn):
         (pairp(vt) and (al_equal(head(vt), "g") and al_equal(nth(1, vt), tname)))
     )
     shad = al_bool((not (xa_avl_get(acc, head(env)) is None)))
-    if (al_truthy(shad) or (vs is None)):
+    strict_p = state[10]
+    if (al_truthy(strict_p) and pairp(vt) and al_equal(head(vt), "tp")):
+        return xa_gtyp_eval(rhs, env, kstk, state, dyn)
+    elif (al_truthy(strict_p) and
+        (not (vt is None)) and
+        ((not al_truthy(adt_p)) or al_truthy(shad)) and
+        (al_truthy(xa_gtyp_type_has_typed_pid_p(vt, head(dyn))) or
+            al_truthy(xa_gtyp_type_has_tp_p(vt, head(dyn))))):
+        gid = tail(dyn)
+        return xa_gtyp_cont(["tp", cons(None, ("#mf:" + str(gid)))], env, kstk, state, cons(head(dyn), (gid + 1)))
+    elif (al_truthy(shad) or (vs is None)):
         return xa_gtyp_cont(None, env, kstk, state, dyn)
     else:
         return xa_gtyp_apply_call(acc, [vs], [(vt if al_truthy(adt_p) else None)], env, kstk, state, dyn)

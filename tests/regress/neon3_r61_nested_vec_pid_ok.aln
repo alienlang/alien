@@ -1,0 +1,58 @@
+;; regress: modes=o1,noa64
+;; Neon-3 R61 LOW-1 positive controls under `--strict-types`:
+;; Strict typed-pid `-with-` updates (and plain/generic updates) through `tuple`/`pair`/`future` fields accept bare
+;; `(self)` nested inside heterogeneous vector literals (`(vec 1 (vec 2 (self)))`, 3-level `(vec 1 (vec 2 (vec 3 s)))`,
+;; `PairT`, `BoxPair`, `BoxFut`, reversed arg order, plain `Box`, generic `pick`) and preserve `(pid i64)` live at
+;; both -O1 and -O2.
+
+;; Combined live strict-types program exercising L14, L14l, L14m, L14n, L14o, L14f, L14g, and L14h.
+(def- r61-ok-src () -> str
+  (string-join
+    (list
+      "(struct (BoxT a) (t (tuple i64 a)))"
+      "(struct (PairT a) (seed a) (tup (tuple i64 a)))"
+      "(struct (BoxPair a) (pr (pair i64 a)))"
+      "(struct (BoxFut a) (f (future a)))"
+      "(struct (Box a) (v a))"
+      "(def (upd-rev a) ((t (tuple i64 a)) (b (BoxT a))) -> (BoxT a) (boxt-with-t b t))"
+      "(def (pick a) ((x a) (y a)) -> a y)"
+      "(def- recv-sum ((k i64) (acc i64)) -> i64 !actors"
+      "  (if (fx= k 0) acc (let ((m (recv))) (recv-sum (fx- k 1) (fx+ acc (if (fixnump m) m -999))))))"
+      "(def- low1-nested-sends ((p (pid i64))) -> i64 !actors"
+      "  (let* ((s (self))"
+      "         (b1 (boxt-with-t (make-boxt (vec 1 (vec 2 s))) (vec 1 (vec 2 p))))"
+      "         (b2 (boxt-with-t (make-boxt (vec 1 (vec 2 (vec 3 s)))) (vec 1 (vec 2 (vec 3 p)))))"
+      "         (b3 (pairt-with-tup (make-pairt (vec 2 s) (vec 1 (vec 2 s))) (vec 1 (vec 2 p))))"
+      "         (b4 (boxpair-with-pr (make-boxpair (cons 1 (vec 2 s))) (cons 1 (vec 2 p))))"
+      "         (b5 (boxfut-with-f (make-boxfut (future (vec 2 s))) (future (vec 2 p))))"
+      "         (b6 (upd-rev (vec 1 (vec 2 p)) (make-boxt (vec 1 (vec 2 s)))))"
+      "         (b7 (box-with-v (make-box (vec 2 s)) (vec 2 p)))"
+      "         (v8 (pick (vec 2 s) (vec 2 p))))"
+      "    (progn"
+      "      (send (vec-ref (vec-ref (boxt-t b1) 1) 1) 1)"
+      "      (send (vec-ref (vec-ref (vec-ref (boxt-t b2) 1) 1) 1) 2)"
+      "      (send (vec-ref (vec-ref (pairt-tup b3) 1) 1) 3)"
+      "      (send (vec-ref (cdr (boxpair-pr b4)) 1) 4)"
+      "      (send (vec-ref (force (boxfut-f b5)) 1) 5)"
+      "      (send (vec-ref (vec-ref (boxt-t b6) 1) 1) 6)"
+      "      (send (vec-ref (box-v b7) 1) 7)"
+      "      (send (vec-ref v8 1) 8)"
+      "      (recv-sum 8 0))))"
+      "(def main () -> i64 (!io !actors)"
+      "  (if (fx= (low1-nested-sends (self)) 36) (progn (print \"R61_OK_ALL\") 0) 1))")
+    "\n"))
+
+;; `t` when `path` builds under `--strict-types` with `extra` flags, runs, and prints `R61_OK_ALL`.
+(def- r61-run-p ((path str) (extra (list str))) -> bool !exec
+  (let ((r (sys-exec (append (list "./build/alien" "--file" path "--strict-types") (append extra (list "--run" "main")))
+             "")))
+    (and (fx= (car r) 0) (fx>= (string-find (cadr r) "R61_OK_ALL" 0) 0))))
+
+;; Run the R61 strict-types nested-vec positive suite at both -O1 and -O2.
+(def main () (!io !fs !exec)
+  (let* ((ts (str (sys-time-ns)))
+         (p (cat "/tmp/alien_neon3_r61_ok_" ts ".aln"))
+         (_w (write-file p (r61-ok-src)))
+         (res (list (r61-run-p p nil) (r61-run-p p (list "-O2"))))
+         (_u (sys-unlink p)))
+    res))

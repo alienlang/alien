@@ -18,7 +18,7 @@
     (make-orbitlimits 6291456 96 1000000))
 
   ;; Refines a value's static type only after its physical representation was checked.
-  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Tests all fields and exact arity before any typed accessor or fixnum operation.
   (def (orbit-limits-valid? a) ((raw a)) -> bool

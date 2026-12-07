@@ -359,7 +359,8 @@ func fromTry[A any, B any](r A) Result[B, string] {
 	if (vecp(r) && (alLen(r) == 2)) {
 		tag := alVecRef(r, 0)
 		if alEq(tag, alSym("ok")) {
-			return Ok[B, string]{Val: alVecRef(r, 1)}
+			k := 1
+			return Ok[B, string]{Val: alVecRef([]any{0, alVecRef(r, 1)}, k)}
 		} else if alEq(tag, alSym("err")) {
 			payload := alVecRef(r, 1)
 			return Err[B, string]{Err: func() any { if stringp(payload) { return payload }; return formatSexp(payload) }()}

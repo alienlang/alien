@@ -3422,7 +3422,10 @@ fn xa_rt_bss_buffer_p(lbl: Val) -> Val {
                                         (lbl == "rt_proc_tab") ||
                                         (
                                             (lbl == "rt_mmap_tab") ||
-                                            ((lbl == "rt_uring_tab") || ((lbl == "rt_pal_futex_table") || (lbl == "rt_lib_init_errbuf")))
+                                            (
+                                                (lbl == "rt_uring_tab") ||
+                                                ((lbl == "rt_pal_futex_table") || ((lbl == "rt_lib_init_errbuf") || (lbl == "rt_lib_pool_thr")))
+                                            )
                                         )
                                     )
                                 )
