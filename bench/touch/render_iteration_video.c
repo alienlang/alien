@@ -210,23 +210,50 @@ static void blit_exact(Image *dst, const uint8_t *src, int sw, int sh, int dx, i
     }
 }
 
-static void blit_resized(Image *dst, const Image *src, int dx, int dy, int dw, int dh) {
-    if (dw <= 0 || dh <= 0 || src->w <= 0 || src->h <= 0) return;
+static void blit_resized_rgb(Image *dst, const uint8_t *src, int sw, int sh,
+                             int dx, int dy, int dw, int dh) {
+    if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    if (sw == dw && sh == dh) {
+        blit_exact(dst, src, sw, sh, dx, dy);
+        return;
+    }
     for (int y = 0; y < dh; ++y) {
         int ty = dy + y;
         if (ty < 0 || ty >= dst->h) continue;
-        int sy = (int)((double)y * src->h / dh);
-        if (sy >= src->h) sy = src->h - 1;
+        double syf = ((double)y + 0.5) * (double)sh / (double)dh - 0.5;
+        if (syf < 0.0) syf = 0.0;
+        int sy0 = (int)syf, sy1 = sy0 + 1;
+        if (sy0 >= sh) sy0 = sh - 1;
+        if (sy1 >= sh) sy1 = sh - 1;
+        double wy = syf - (double)sy0;
+        if (wy < 0.0) wy = 0.0;
         for (int x = 0; x < dw; ++x) {
             int tx = dx + x;
             if (tx < 0 || tx >= dst->w) continue;
-            int sx = (int)((double)x * src->w / dw);
-            if (sx >= src->w) sx = src->w - 1;
-            const uint8_t *p = src->rgb + ((size_t)sy * (size_t)src->w + (size_t)sx) * 3U;
+            double sxf = ((double)x + 0.5) * (double)sw / (double)dw - 0.5;
+            if (sxf < 0.0) sxf = 0.0;
+            int sx0 = (int)sxf, sx1 = sx0 + 1;
+            if (sx0 >= sw) sx0 = sw - 1;
+            if (sx1 >= sw) sx1 = sw - 1;
+            double wx = sxf - (double)sx0;
+            if (wx < 0.0) wx = 0.0;
+            const uint8_t *p00 = src + ((size_t)sy0 * (size_t)sw + (size_t)sx0) * 3U;
+            const uint8_t *p10 = src + ((size_t)sy0 * (size_t)sw + (size_t)sx1) * 3U;
+            const uint8_t *p01 = src + ((size_t)sy1 * (size_t)sw + (size_t)sx0) * 3U;
+            const uint8_t *p11 = src + ((size_t)sy1 * (size_t)sw + (size_t)sx1) * 3U;
             uint8_t *d = dst->rgb + ((size_t)ty * (size_t)dst->w + (size_t)tx) * 3U;
-            d[0] = p[0]; d[1] = p[1]; d[2] = p[2];
+            for (int c = 0; c < 3; ++c) {
+                double top = p00[c] * (1.0 - wx) + p10[c] * wx;
+                double bot = p01[c] * (1.0 - wx) + p11[c] * wx;
+                int val = (int)(top * (1.0 - wy) + bot * wy + 0.5);
+                d[c] = (uint8_t)(val < 0 ? 0 : (val > 255 ? 255 : val));
+            }
         }
     }
+}
+
+static void blit_resized(Image *dst, const Image *src, int dx, int dy, int dw, int dh) {
+    blit_resized_rgb(dst, src->rgb, src->w, src->h, dx, dy, dw, dh);
 }
 
 static void draw_touch_ring(Image *im, int cx, int cy, int rad, uint32_t fill_hex,
@@ -463,11 +490,23 @@ int main(int argc, char **argv) {
         snprintf(s3_lbl, sizeof(s3_lbl), "3/3 ADB INSTALL + COLD LAUNCH...");
     }
 
+    /* Always fit phone frames strictly inside each panel's safe viewport slot
+     * (14+ px below the header pill and 14+ px above the bottom status card). */
     int pan_w = 684, pan_y = 166, pan_h = 816;
     int lx = 26, rx = CW - 26 - pan_w;
-    int lpx = lx + (pan_w - pw) / 2;
-    int rpx = rx + (pan_w - pw) / 2;
-    int py = pan_y + 56 + (654 - ph) / 2;
+    int slot_top = pan_y + 58;
+    int slot_bot = pan_y + pan_h - 98;
+    int max_dpw = pan_w - 48;
+    int max_dph = (slot_bot - slot_top) - 18;
+    double fit_s = fmin((double)max_dpw / (double)pw, (double)max_dph / (double)ph);
+    if (fit_s > 1.0) fit_s = 1.0;
+    int dpw = (int)round((double)pw * fit_s);
+    int dph = (int)round((double)ph * fit_s);
+    if (dpw < 1) dpw = 1;
+    if (dph < 1) dph = 1;
+    int lpx = lx + (pan_w - dpw) / 2;
+    int rpx = rx + (pan_w - dpw) / 2;
+    int py = slot_top + ((slot_bot - slot_top) - dph) / 2;
     int io_err = 0;
 
     for (int f = 0; f < total_frames; ++f) {
@@ -574,20 +613,20 @@ int main(int argc, char **argv) {
         fill_round_rect(&canvas, rx + pan_w - 224, pan_y + 12, 206, 34, 8, rcol);
         draw_text_centered(&canvas, rx + pan_w - 121, pan_y + 22, 2, 0xFFFFFF, rpill);
 
-        fill_round_rect(&canvas, lpx - 8, py - 8, pw + 16, ph + 16, 16, 0x1F2937);
-        fill_round_rect(&canvas, rpx - 8, py - 8, pw + 16, ph + 16, 16, 0x1F2937);
-        blit_exact(&canvas, af + (size_t)ai * fsz, pw, ph, lpx, py);
-        if (use_n_after) blit_resized(&canvas, &n_after_im, rpx, py, pw, ph);
-        else if (use_n_restart) blit_resized(&canvas, &n_restart_im, rpx, py, pw, ph);
-        else blit_exact(&canvas, nf + (size_t)ni * fsz, pw, ph, rpx, py);
+        fill_round_rect(&canvas, lpx - 8, py - 8, dpw + 16, dph + 16, 16, 0x1F2937);
+        fill_round_rect(&canvas, rpx - 8, py - 8, dpw + 16, dph + 16, 16, 0x1F2937);
+        blit_resized_rgb(&canvas, af + (size_t)ai * fsz, pw, ph, lpx, py, dpw, dph);
+        if (use_n_after) blit_resized(&canvas, &n_after_im, rpx, py, dpw, dph);
+        else if (use_n_restart) blit_resized(&canvas, &n_restart_im, rpx, py, dpw, dph);
+        else blit_resized_rgb(&canvas, nf + (size_t)ni * fsz, pw, ph, rpx, py, dpw, dph);
 
         int pxs[2] = {lpx, rpx};
         for (int p = 0; p < 2; ++p) {
-            int cx = pxs[p] + pw / 2;
-            int photo_cy = py + (int)(ph * 0.35);
+            int cx = pxs[p] + dpw / 2;
+            int photo_cy = py + (int)(dph * 0.35);
             if (t >= 0.50 && t <= 2.60) {
                 double cyc = fmod(t - 0.50, 0.52) / 0.52;
-                int fy = py + (int)(ph * 0.78) - (int)(cyc * ph * 0.42);
+                int fy = py + (int)(dph * 0.78) - (int)(cyc * dph * 0.42);
                 draw_touch_ring(&canvas, cx + 40, fy, 18, 0xFFFFFF, 0x22D3EE, (float)sin(cyc * M_PI));
             } else if (t >= 2.95 && t <= 4.15) {
                 double u = (t - 2.95) / 1.20;
@@ -606,14 +645,14 @@ int main(int argc, char **argv) {
         }
 
         if (show_overlay) {
-            blend_rect(&canvas, rpx, py, pw, ph, 0x0F172A, 175);
-            int ow = pw - 26, oh = 152, ox = rpx + 13, oy = py + (ph - oh) / 2;
+            blend_rect(&canvas, rpx, py, dpw, dph, 0x0F172A, 175);
+            int ow = dpw - 24, oh = 152, ox = rpx + 12, oy = py + (dph - oh) / 2;
             fill_round_rect(&canvas, ox, oy, ow, oh, 12, 0x1E293B);
             stroke_rect(&canvas, ox, oy, ow, oh, 3, 0xF59E0B);
-            draw_text_centered(&canvas, rpx + pw / 2, oy + 20, 1, 0xFBBF24, stage);
+            draw_text_centered(&canvas, rpx + dpw / 2, oy + 20, 1, 0xFBBF24, stage);
             char eb[48];
             snprintf(eb, sizeof(eb), "ELAPSED: %.2f S", build_t);
-            draw_text_centered(&canvas, rpx + pw / 2, oy + 48, 3, 0xFFFFFF, eb);
+            draw_text_centered(&canvas, rpx + dpw / 2, oy + 52, 2, 0xFFFFFF, eb);
             int pbw = ow - 36, pbx = ox + 18, pby = oy + 102;
             fill_rect(&canvas, pbx, pby, pbw, 18, 0x0F172A);
             double frac = build_t / nat_tot_s;

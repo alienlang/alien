@@ -2612,8 +2612,17 @@ public final class AndroidViewBackend implements AlienViewBackend {
                     rec.scrollView.surface.setClipChildren(true);
                     rec.scrollView.surface.setClipToPadding(true);
                 } else if (v instanceof ViewGroup) {
-                    ((ViewGroup) v).setClipChildren(value != 0);
-                    ((ViewGroup) v).setClipToPadding(value != 0);
+                    boolean clip = (value != 0);
+                    ((ViewGroup) v).setClipChildren(clip);
+                    ((ViewGroup) v).setClipToPadding(clip);
+                    if (rec.appliedClipRadius <= 0f) {
+                        if (clip) {
+                            v.setOutlineProvider(ViewOutlineProvider.BOUNDS);
+                            v.setClipToOutline(true);
+                        } else {
+                            v.setClipToOutline(false);
+                        }
+                    }
                 }
                 break;
             case AmProtocol.PROP_TEXT_REV: {
