@@ -4227,33 +4227,44 @@ func xaAirRaRematF64P(op any, dsts any, args any, tname any) any {
 																	return alAnd(
 																		alEq(alHead(alHead(args)), alSym("imm-type")),
 																		func() any {
-																			return func() any {
-																				b := nth(1, args)
-																				return alAnd(
-																					pairp(b),
-																					func() any {
-																						return alAnd(
-																							alEq(alHead(b), alSym("imm-i")),
-																							func() any {
+																			return alAnd(
+																				pairp(alTail(alHead(args))),
+																				func() any {
+																					return alAnd(
+																						alEqual(alStr(nth(1, alHead(args))), "f64"),
+																						func() any {
+																							return func() any {
+																								b := nth(1, args)
 																								return alAnd(
-																									pairp(alTail(b)),
+																									pairp(b),
 																									func() any {
-																										return func() any {
-																											bits := nth(1, b)
-																											return (alEqual(bits, 0) ||
-																												(alEqual(tname, "aarch64") &&
-																													numberp(bits) &&
-																													(!f64p(bits)) &&
-																													(bits >= 0) &&
-																													(xaBeA64FmovImm8(bits) >= 0)))
-																										}()
+																										return alAnd(
+																											alEq(alHead(b), alSym("imm-i")),
+																											func() any {
+																												return alAnd(
+																													pairp(alTail(b)),
+																													func() any {
+																														return func() any {
+																															bits := nth(1, b)
+																															return (alEqual(bits, 0) ||
+																																(alEqual(tname, "aarch64") &&
+																																	numberp(bits) &&
+																																	(!f64p(bits)) &&
+																																	(bits >= 0) &&
+																																	(bits < (4294967296 * 4294967296)) &&
+																																	(xaBeA64FmovImm8(bits) >= 0)))
+																														}()
+																													},
+																												)
+																											},
+																										)
 																									},
 																								)
-																							},
-																						)
-																					},
-																				)
-																			}()
+																							}()
+																						},
+																					)
+																				},
+																			)
 																		},
 																	)
 																},
@@ -4500,7 +4511,7 @@ func xaAirRaBsLcSameP(rm any, a any, b any) any {
 }
 
 // One target's loop-coalescing check of the backend allocation `rm` of a fixture: the post-RA checker accepts it,
-// the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
+// the allocator sees the loop, the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
 func xaAirRaBsLcOkP(rm any, target any, maxMovs any, a any, b any) any {
 	mfn := nth(0, nth(1, rm))
 	res := nth(2, rm)
@@ -4508,9 +4519,14 @@ func xaAirRaBsLcOkP(rm any, target any, maxMovs any, a any, b any) any {
 		(!(alHead(xaAirRaCheckResult(mfn, target, res)) == nil)),
 		func() any {
 			return alAnd(
-				(nth(1, xaAirRaLoopStatsRes(mfn, res, xaAirRaLsFw(rm, target))) <= maxMovs),
+				(!(xaAirRaLoopDepths(xaAirRaResOrder(res), alVecRef(mfn, 3)) == nil)),
 				func() any {
-					return alOr((a == nil), func() any { return xaAirRaBsLcSameP(rm, a, b) })
+					return alAnd(
+						(nth(1, xaAirRaLoopStatsRes(mfn, res, xaAirRaLsFw(rm, target))) <= maxMovs),
+						func() any {
+							return alOr((a == nil), func() any { return xaAirRaBsLcSameP(rm, a, b) })
+						},
+					)
 				},
 			)
 		},
@@ -4768,7 +4784,8 @@ func xaAirRaLsNSlots(vregs any, i any, n any, locMap any, acc any) any {
 	}
 }
 
-// Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`:
+// Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`
+// (MIR-level estimates: an instruction may count both a copy and a constraint move, and an operand per reference):
 // all edge-copy moves; the register moves inside hot loop blocks (their outgoing edge copies, unmet fixed and tied
 // constraints and re-typing copies between two registers); the stack-slot operand references there (reloads and spill
 // stores); the stack-slot vregs; the callee-saved registers saved; the frame size; the weighted cost xa-air-ra-ls-wcost
@@ -4826,7 +4843,7 @@ func xaAirRaLoopStatsForms(forms any, tx any, ta any, acc any) any {
 			alTail(forms),
 			tx,
 			ta,
-			func() any { if alTruthy(alHead(pr)) { return alCons(xaAirRaLoopStatsFn(alTail(pr), tx, ta), acc) }; return acc }(),
+			alCons(func() any { if alTruthy(alHead(pr)) { return xaAirRaLoopStatsFn(alTail(pr), tx, ta) }; return []any{xaAirIdentStr(nth(1, alHead(forms))), alSym("error"), alTail(pr)} }(), acc),
 		)
 	} else {
 		return xaAirRaLoopStatsForms(alTail(forms), tx, ta, acc)
@@ -4834,24 +4851,20 @@ func xaAirRaLoopStatsForms(forms any, tx any, ta any, acc any) any {
 }
 
 // `--call xa-air-ra-loop-stats --aln-file-arg <air-l>`: per-function loop allocation statistics of an AIR-L module
-// dump (`alien --emit-air-l`), one `(name (x64 ...) (a64 ...))` entry each (fields as xa-air-ra-loop-stats-res).
+// dump (`alien --emit-air-l`, or bare `func` forms), one `(name (x64 ...) (a64 ...))` entry each (fields as
+// xa-air-ra-loop-stats-res), or `(name error msg)` for a function that does not parse.
 func xaAirRaLoopStats(forms any) any {
-	mod := func() any {
+	fs := func() any {
 		if (pairp(forms) &&
 			pairp(alHead(forms)) &&
 			alEqual(xaAirIdentStr(alHead(alHead(forms))), "air-module")) {
-			return alHead(forms)
+			return alTail(alHead(forms))
 		} else if pairp(forms) {
 			return forms
 		} else {
 			return nil
 		}
 	}()
-	return xaAirRaLoopStatsForms(
-		func() any { if (mod == nil) { return nil }; return alTail(mod) }(),
-		xaAirRaTargetX64(),
-		xaAirRaTargetA64(),
-		nil,
-	)
+	return xaAirRaLoopStatsForms(fs, xaAirRaTargetX64(), xaAirRaTargetA64(), nil)
 }
 
