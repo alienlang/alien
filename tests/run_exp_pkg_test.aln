@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy|milp] ...
 ;;;   (default: all)
 ;;;   spatial Pure STR R-Tree brute-force parity, 54+ polygon boolean algebraic/grid oracles, Hilbert/Geohash, SHA-256 parity, and 51,200 edge/wide-int trials per mode.
 ;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
@@ -186,6 +186,7 @@
 ;;;   survival  Strict Kaplan-Meier, logrank, competing-risks, Cox and AFT oracles, parity and edge trials.
 ;;;   econ     Pure econometric oracles, native/GC64K/AArch64 transcript parity, and 56,000 wide-input trials per heap mode.
 ;;;   stats    exp.stats / exp.optim strict pure suites (R83 tail/scale and R85 beta-ppf/t-test scale regressions included), AArch64 -O2, and optional Python math, NumPy, and SciPy differential checks.
+;;;   milp   Strict primal/dual and GMI certificates, HiGHS objective/status oracle, SHA-256 target parity, and 51,200 validation trials.
 ;;;   combopt  exp.flow, exp.assign, and exp.milp strict zero-caps compiles, certificate and exhaustive oracles,
 ;;;            60,000 rejection cases in every mode including AArch64, and optional live SciPy assignment parity.
 ;;;   trees    exp.trees strict pure exact search, clustering and boosting suites, also AArch64 -O2.
@@ -3036,6 +3037,41 @@
     (run-pure-a64 repo-dir alien tmp-dir "exp_stats_r85" "tests/exp_stats_r85_regress_test.aln")
     (run-stats-oracle repo-dir alien tmp-dir)))
 
+;; Runs the independent SciPy/HiGHS oracle in every target mode when that optional tool is available.
+(def- run-milp-oracle ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((configured (env-nonempty-nil "ALIEN_PYTHON_BIN"))
+         (python (if (null configured) (sh/which "python3") configured)))
+    (cond
+      ((or (null python) (not (sh/exec-p python))) (progn (print "[SKIP] MILP HiGHS oracle: python3 not found") tally))
+      (t (let* ((env (list (cons "OPENBLAS_NUM_THREADS" "1") (cons "OMP_NUM_THREADS" "1")))
+                (r (sh/exec-in-dir repo-dir env (list python "tests/data/milp_reference.py") ""))
+                (file (sh/path-join tmp-dir "milp_reference.aln")))
+           (cond
+             ((fx= (at r 0) 77) (progn (print-skips (skip-lines (at r 2))) tally))
+             ((not (fx= (at r 0) 0))
+              (progn (print (cat "[FAIL] MILP HiGHS fixture generation: " (at r 2))) (cons (car tally) (fx+ (cdr tally) 1))))
+             (t (write-file file (at r 1))
+                (let ((checked (run-marker-check repo-dir "MILP HiGHS objective and status parity"
+                                 (list alien "--strict-types" "--caps" "none" "-O2" "--lib-dir" "lib" "--file" file "--run" "main")
+                                 nil "MILP_HIGHS_OK CASES=51 GMI=6" tally)))
+                  (transcript-parity repo-dir alien tmp-dir "milp_highs" file checked)))))))))
+
+;; The MILP gate checks strict standalone modules, deterministic replay and bounded rejection paths.
+(def- run-milp ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (->> tally
+    (run-catalog-count repo-dir)
+    (run-pdf-compiles repo-dir alien tmp-dir (list "milp_exact" "milp_dict" "milp_simplex" "milp_cut" "milp"))
+    (run-modes repo-dir alien "MILP primal/dual, warm starts and GMI" "tests/exp_milp_test.aln"
+      (list "--strict-types" "--caps" "none") "MILP_CERTIFICATES_OK" (all-modes))
+    (transcript-parity repo-dir alien tmp-dir "exp_milp" "tests/exp_milp_test.aln")
+    (run-modes repo-dir alien "MILP review regressions (62 reproducers)" "tests/exp_milp_review_test.aln"
+      (list "--strict-types" "--caps" "none") "MILP_REVIEW_OK CASES=62" (all-modes))
+    (transcript-parity repo-dir alien tmp-dir "exp_milp_review" "tests/exp_milp_review_test.aln")
+    (run-peak-live-cases-rt repo-dir alien tmp-dir "MILP 51,200 malformed and wide inputs"
+      "tests/exp_milp_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
+      "MILP_EDGE_OK TRIALS=51200 0_RAISES" (mem-limits 16777216 134217728 0) (list 'o2 'o2gc))
+    (run-milp-oracle repo-dir alien tmp-dir)))
+
 ;; Runs strict standalone compile checks and certificate/validation suites, plus optional SciPy parity.
 (def run-combopt (repo-dir alien tmp-dir tally) (!io !fs !exec)
   (->> tally
@@ -4955,7 +4991,8 @@
          (t58a (if (or all-p (equal section "cheb")) (run-cheb repo-dir alien tmp-dir t58surv) t58surv))
          (t58pde (if (or all-p (equal section "spectral_pde")) (run-spectral-pde repo-dir alien tmp-dir t58a) t58a))
          (t58b (if (or all-p (equal section "combopt")) (run-combopt repo-dir alien tmp-dir t58pde) t58pde))
-         (t59 (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58b) t58b))
+         (t58m (if (or all-p (equal section "milp")) (run-milp repo-dir alien tmp-dir t58b) t58b))
+         (t59 (if (or all-p (equal section "trees")) (run-trees repo-dir alien tmp-dir t58m) t58m))
          (t60 (if (or all-p (equal section "binfmt")) (run-binfmt repo-dir alien tmp-dir t59) t59))
          (t61 (if (or all-p (equal section "bpe")) (run-bpe repo-dir alien tmp-dir t60) t60))
          (t62 (if (or all-p (equal section "audio")) (run-audio repo-dir alien tmp-dir t61) t61))
@@ -5308,12 +5345,12 @@
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "cheb" "stats" "sig_stats" "gp_bo" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
 
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "ann" "nbody" "cheb" "stats" "sig_stats" "gp_bo" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "ann" "nbody" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "physics3d" "timeseries"
 
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "sig_stats" "gp_bo" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "ann" "ddg" "nbody" "cone" "cheb" "stats" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
         "scicomp" "stiff_dae" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "dsp" "prob" "bayes_nuts" "bio" "fem" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial"))
 
