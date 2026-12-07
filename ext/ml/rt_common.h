@@ -1144,6 +1144,9 @@ typedef struct {
     uint64_t comp_completed_epoch;
     uint64_t comp_any_slot_epoch;
     uint64_t last_alloc_free_epoch;
+    /* Set by the first stream feature other than the bulk copy streams (rt_streams_ensure): client work may
+     * then run on streams the epochs above do not track, so small bulk uploads join and the overlap lanes
+     * stand down. */
     bool has_user_streams;
 } RtState;
 
