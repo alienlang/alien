@@ -32,16 +32,19 @@
   (def- cross3 ((a Site) (b Site)) -> Site
     (let ((x (site-x a)) (y (site-y a)) (z (site-z a)) (u (site-x b)) (v (site-y b)) (w (site-z b)))
       (make-site (- (* y w) (* z v)) (- (* z u) (* x w)) (- (* x v) (* y u)))))
-  ;; Retain the earliest support site on a projection tie.
-  (def- extreme ((p (vec int)) (dir Site) (best Site) (value int) (i i64) (n i64)) -> Site
-    (if (fx= i n) best
-      (let* ((q (site-at p i)) (score (dot3 q dir)))
-        (if (> score value) (extreme p dir q score (fx+ i 3) n)
-          (extreme p dir best value (fx+ i 3) n)))))
+  ;; Retain the earliest support site on a projection tie without per-vertex Site heap boxing.
+  (def- extreme ((p (vec int)) (dx int) (dy int) (dz int) (bi i64) (value int) (i i64) (n i64)) -> Site
+    (if (fx>= i n) (site-at p bi)
+      (let ((score (+ (+ (* (at p i) dx) (* (at p (fx+ i 1)) dy)) (* (at p (fx+ i 2)) dz))))
+        (if (> score value) (extreme p dx dy dz i score (fx+ i 3) n)
+          (extreme p dx dy dz bi value (fx+ i 3) n)))))
   ;; Support of A-B is support(A,d) minus support(B,-d).
   (def- support ((a (vec int)) (b (vec int)) (d Site)) -> Site
-    (let ((u (site-at a 0)) (v (site-at b 0)) (rev (scale d -1)))
-      (sub3 (extreme a d u (dot3 u d) 3 (len a)) (extreme b rev v (dot3 v rev) 3 (len b)))))
+    (let* ((dx (site-x d)) (dy (site-y d)) (dz (site-z d))
+           (rx (- 0 dx)) (ry (- 0 dy)) (rz (- 0 dz))
+           (sa (+ (+ (* (at a 0) dx) (* (at a 1) dy)) (* (at a 2) dz)))
+           (sb (+ (+ (* (at b 0) rx) (* (at b 1) ry)) (* (at b 2) rz))))
+      (sub3 (extreme a dx dy dz 0 sa 3 (len a)) (extreme b rx ry rz 0 sb 3 (len b)))))
 
   ;; Capture a projection with its exact squared norm factorization.
   (def- candidate ((n Site) (d int) (f (list Site))) -> Projection
