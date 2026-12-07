@@ -189,6 +189,17 @@ static UIFontWeight weight(int32_t w) {
 @property(nonatomic) uint32_t scrollSampleSeq;
 @property(nonatomic) uint32_t scrollSampleEpoch;
 @property(nonatomic) int32_t displayScaleQ4;
+/* ui_measure font + NSStringDrawing attribute cache. Keys are packed
+ * (fid,fw,fs) NSNumbers (NSCache requires reference-type keys); values are
+ * immutable NSDictionary attribute bags that boundingRectWithSize re-uses
+ * so every repeated label on a scrolling feed skips the UIFontMetrics
+ * scaling + UIFont construction + NSDictionary allocation (w6 hot-path
+ * PERF). The cache is flushed on every Dynamic Type content size change
+ * (contentSizeCategoryDidChange:) so a user bumping Dynamic Type never
+ * sees a stale font. NSCache additionally evicts automatically under
+ * memory pressure, so zero unbounded growth on long sessions. */
+@property(nonatomic, strong)
+    NSCache<NSNumber *, NSDictionary<NSAttributedStringKey, id> *> *measureAttrCache;
 - (int)sendViewportRequestReset:(BOOL)reset;
 - (void)retryPendingScrollForNode:(AMUIKitNode *)node;
 - (void)dismissPresentation:(AMUIKitDismissControl *)sender;
@@ -1781,20 +1792,48 @@ static int ui_scroll(void *c, uint32_t id, int64_t y, uint32_t seq,
   vc.suppressCallbacks = wasSuppressed;
   return AM_OK;
 }
-static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs,
-                      int32_t mw, uint16_t ml, const uint8_t *s, uint16_t z,
-                      int32_t *ow, int32_t *oh) {
-  (void)c;
-  (void)fid;
-  NSString *x = S(s, z);
+/* Pack (fid,fw,fs) into a single 64-bit key. fid and fw are 16-bit; fs is
+ * 32-bit, so the tuple fits with zero collisions. */
+static NSNumber *measureAttrKey(uint16_t fid, uint16_t fw, int32_t fs) {
+  uint64_t k = ((uint64_t)fid << 48) | ((uint64_t)fw << 32) | (uint32_t)fs;
+  return @(k);
+}
+
+/* Build or reuse the cached (font, attributes-dict) bag for one
+ * (fid,fw,fs) tuple. Called exclusively from ui_measure which runs on the
+ * owner (main) thread; NSCache is internally synchronized, but we never
+ * race the lookup+insert against a concurrent flush because flushing is
+ * also main-thread-only. */
+static NSDictionary<NSAttributedStringKey, id> *
+measureAttrsFor(AMUIKitViewController *vc, uint16_t fid, uint16_t fw,
+                int32_t fs) {
+  NSCache<NSNumber *, NSDictionary<NSAttributedStringKey, id> *> *cache =
+      vc.measureAttrCache;
+  NSNumber *key = measureAttrKey(fid, fw, fs);
+  NSDictionary<NSAttributedStringKey, id> *attrs = [cache objectForKey:key];
+  if (attrs)
+    return attrs;
   CGFloat scaled =
       [[UIFontMetrics defaultMetrics] scaledValueForValue:pt(fs)];
   UIFont *font = [UIFont systemFontOfSize:scaled weight:weight(fw)];
+  attrs = @{NSFontAttributeName : font};
+  [cache setObject:attrs forKey:key];
+  return attrs;
+}
+
+static int ui_measure(void *c, uint16_t fid, uint16_t fw, int32_t fs,
+                      int32_t mw, uint16_t ml, const uint8_t *s, uint16_t z,
+                      int32_t *ow, int32_t *oh) {
+  AMUIKitViewController *vc = VC(c);
+  NSString *x = S(s, z);
+  NSDictionary<NSAttributedStringKey, id> *attrs =
+      measureAttrsFor(vc, fid, fw, fs);
+  UIFont *font = attrs[NSFontAttributeName];
   CGRect r =
       [x boundingRectWithSize:CGSizeMake(MAX(1, pt(mw)), CGFLOAT_MAX)
                       options:NSStringDrawingUsesLineFragmentOrigin |
                               NSStringDrawingUsesFontLeading
-                   attributes:@{NSFontAttributeName : font}
+                   attributes:attrs
                       context:nil];
   CGFloat lh = font.lineHeight;
   if (ml && r.size.height > lh * ml)
@@ -1847,6 +1886,13 @@ AMUIKitOps am_uikit_host_ops(void) {
     _nativeViewFactories = [NSMutableDictionary new];
     _nativeEffectHandlers = [NSMutableDictionary new];
     _displayScaleQ4 = AM_SCALE_Q4_MIN;
+    _measureAttrCache = [NSCache new];
+    /* Bound the cached (fid,fw,fs) tuples. In practice feeds and chats
+     * stay well under a few dozen distinct font variants; this matches
+     * the per-view font attachment path and NSCache will also evict
+     * automatically under memory pressure. */
+    _measureAttrCache.countLimit = 128;
+    _measureAttrCache.name = @"com.alien.touch.ui_measure.attrs";
     AMUIKitOps o = am_uikit_host_ops();
     const AmSlabConfig *effective = (cfg != NULL) ? cfg : &AM_SLAB_MAX;
     _alienHost = am_ios_host_create_with_config_profile(profile, mask, &o,
@@ -2156,6 +2202,18 @@ AMUIKitOps am_uikit_host_ops(void) {
 - (void)contentSizeCategoryDidChange:(NSNotification *)notification {
   (void)notification;
   NSCAssert([NSThread isMainThread], @"Dynamic Type off main thread");
+  /* Dynamic Type changes every scaled font size so the cached attribute
+   * bags (which hold the pre-scaled UIFont) must go first. Flushing
+   * before applyFont avoids every subsequent ui_measure call feeding a
+   * stale bag into NSStringDrawing. */
+  [_measureAttrCache removeAllObjects];
+  /* A Dynamic Type event implies the user has moved past any earlier
+   * style transition, so clear any stuck themeSwitching latch as a
+   * defense in depth against the main-queue async never firing (for
+   * example a zombie VC still receiving notifications). The regular
+   * dispatch_async path still clears it on the next runloop tick in the
+   * common case. */
+  _themeSwitching = NO;
   for (AMUIKitNode *n in _nodes.allValues)
     applyFont(n);
   int r = am_ios_host_invalidate_measure_env(_alienHost);
