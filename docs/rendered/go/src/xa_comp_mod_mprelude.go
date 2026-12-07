@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 156 fns, 0 structs | 27 effectful]
+// [Alien pure view (go) | 157 fns, 0 structs | 28 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2887,7 +2887,15 @@ func xaAirRegLiftedLamsPfxLoop(funcs any, fnLblMap any, objpfx any, idx any) any
 			a := xaAirVGetAttr(xaAirFnAttrs(afn), "ipa-owner")
 			io := func() any { if (pairp(a) && stringp(alTail(a))) { return alTail(a) }; return nil }()
 			ofid0 := func() any { if stringp(io) { return xaAirLblUserFid(io, fnLblMap) }; return nil }()
-			owner := func() any { if (!(ofid0 == nil)) { return io }; return func() any { if stringp(io) { return xaAirLamOwner(io) }; return xaAirLamOwner(fname) }() }()
+			owner := func() any {
+				if (!(ofid0 == nil)) {
+					return io
+				} else if stringp(io) {
+					return xaAirLamOwner(io)
+				} else {
+					return xaAirLamOwner(fname)
+				}
+			}()
 			ofid := func() any { if (!(ofid0 == nil)) { return ofid0 }; return xaAirLblUserFid(owner, fnLblMap) }()
 			flbl := xaCat3(objpfx, "xfn_lam_", alStr(idx))
 			clbl := func() any { if (ofid == nil) { return xaCat3(objpfx, "xclo_lam_t_", alStr(idx)) }; return xaCat4(objpfx, "xclo_lam_f", alStr(ofid), alCat("_", alStr(idx))) }()
@@ -3180,13 +3188,31 @@ func xaDumpAirMirJtblsSexp(jtbls any) any {
 // Dump AIR-H, AIR-L, and AIR-lowered x86-64 MIR for external machine verification (alien-ir-verify --file).
 // Format:
 //   (xa-air-mir-dump <mode-str> <air-h-mod> <air-l-mod> ((<fn-lbl> <n-gc-slots> <tot-bytes> <noguard-p> <insts> <jtbls>) ...))
-func xaDumpAirMirFnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, acc any) any {
+func xaDumpAirMirFnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, facts any, ipra any, acc any) any {
 	if (funcs == nil) {
 		return xaJoinRev(alCons(")", acc))
 	} else {
 		afn := alHead(funcs)
 		oldData := xaCmodXcmdata(cmod)
-		res := xaBeX64CompileFnOpts(afn, fnLblMap, dataMap, cmod, nil, true)
+		res := func() any {
+			if (facts == nil) {
+				return xaBeX64CompileFnOpts(afn, fnLblMap, dataMap, cmod, nil, true)
+			} else {
+				return xaBeX64CompileFnWithFactsIpra(
+					afn,
+					fnLblMap,
+					dataMap,
+					cmod,
+					nil,
+					true,
+					nth(0, facts),
+					nth(1, facts),
+					nth(2, facts),
+					nth(3, facts),
+					func() any { if (ipra == nil) { return nil }; return alAt(ipra, 1) }(),
+				)
+			}
+		}()
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
 		} else {
@@ -3197,7 +3223,7 @@ func xaDumpAirMirFnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, acc any
 			nGcSlots := nth(1, meta)
 			totBytes := nth(2, meta)
 			noguardP := xaAirVHasAttrP(xaAirFnAttrs(afn), "noguard")
-			opt := xaPeepholeForMod(irList, newCmod)
+			opt := xaPeepholeForMod(xaBeX64IpraAlign(ipra, afn, irList), newCmod)
 			ninsts := xaNormInsts(opt)
 			flbl := xaBeX64FnLbl(xaAirFnName(afn), fnLblMap)
 			jtbls := xaDumpAirMirExtractJtbls(xaCmodXcmdata(newCmod), oldData, nil, map[any]any{}, nil)
@@ -3208,7 +3234,15 @@ func xaDumpAirMirFnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, acc any
 				xaIrSexpList(ninsts),
 				xaCat3(" ", xaDumpAirMirJtblsSexp(jtbls), ")\n"),
 			)
-			return xaDumpAirMirFnsLoop(alTail(funcs), fnLblMap, dataMap, newCmod, alCons(entry, acc))
+			return xaDumpAirMirFnsLoop(
+				alTail(funcs),
+				fnLblMap,
+				dataMap,
+				newCmod,
+				facts,
+				xaBeX64IpraRecord(ipra, afn, irList),
+				alCons(entry, acc),
+			)
 		}
 	}
 }
@@ -3230,7 +3264,19 @@ func xaDumpAirMirSexpCore(forms any, m4bP any, o2 any) any {
 	cmod0b := xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0)
 	sh := xaAirPrintMod(hmod)
 	sl := xaAirPrintMod(lmod)
-	smir := xaDumpAirMirFnsLoop(lfuncs, fnLblMap, dataMap, cmod0b, alCons("(\n", nil))
+	productionP := alAnd(m4bP, func() any { return o2 })
+	target := xaAirRaTargetX64()
+	nhr := func() any { if alTruthy(productionP) { return xaBeX64MkNhrCtx(lfuncs, target) }; return nil }()
+	facts := func() any { if alTruthy(productionP) { return []any{target, xaBeX64ComputeSvLbls(lfuncs, fnLblMap), xaBeX64ComputeNogcFns(lfuncs), nhr} }; return nil }()
+	smir := xaDumpAirMirFnsLoop(
+		lfuncs,
+		fnLblMap,
+		dataMap,
+		cmod0b,
+		facts,
+		func() any { if alTruthy(productionP) { return xaBeX64IpraInit(lfuncs, nhr) }; return nil }(),
+		alCons("(\n", nil),
+	)
 	modeStr := func() any {
 		if alTruthy(m4bP) {
 			if alTruthy(o2) {
@@ -3268,6 +3314,13 @@ func xaDumpAirMirO2To(forms any, outPath any) any {
 func xaDumpAirM4bMirTo(forms any, outPath any) any {
 	src := xaDumpAirMirSexpCore(forms, true, nil)
 	_ = writeFile(outPath, src)
+	return "OK"
+}
+
+// Dump the shaken M4b -O2 path for independent production AIR/MIR checks.
+// !caps: (!fs-rw !jit !io !try)
+func xaDumpAirM4bMirO2To(forms any, outPath any) any {
+	_ = writeFile(outPath, xaDumpAirMirSexpCore(forms, true, true))
 	return "OK"
 }
 

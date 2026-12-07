@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 55 fns, 0 structs | 34 effectful]
-// effects: sys-exec=20
+// [Alien pure view (ts) | 57 fns, 0 structs | 36 effectful]
+// effects: sys-exec=21
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -50,19 +50,19 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /**
- * Options vec (10 slots):
- * 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode
- * Construct the default 10-slot CLI options vector expected by xal-parse-cli.
+ * Options vec (11 slots):
+ * 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
+ * Construct the default CLI options vector expected by xal-parse-cli.
  */
 // local
 function xalDefaultCliOpts(): readonly unknown[] {
-  return ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", ""];
+  return ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", "", null];
 }
 
-/** Parse alien-link CLI flags into the 10-slot options vector, validating target, worker count (0..64), BSS size, and typecheck mode. */
+/** Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode. */
 export function xalParseCli(args: XalStrlist, opts: readonly unknown[]): unknown {
-  if ((al_len(opts) < 10n)) {
-    return [null, "Internal error: xal-parse-cli requires a 10-slot options vector"];
+  if ((al_len(opts) < 11n)) {
+    return [null, "Internal error: xal-parse-cli requires an 11-slot options vector"];
   } else if ((args === null)) {
     return [opts, null];
   } else {
@@ -74,6 +74,8 @@ export function xalParseCli(args: XalStrlist, opts: readonly unknown[]): unknown
       return xalParseCli(rem, mapPut(opts, 7n, true));
     } else if (al_equal(flag, "--json")) {
       return xalParseCli(rem, mapPut(opts, 6n, true));
+    } else if (al_equal(flag, "--verify-ir")) {
+      return xalParseCli(rem, mapPut(opts, 10n, true));
     } else if (al_equal(flag, "--strict-types")) {
       if (al_equal(al_at(opts, 9n), "notc")) {
         return [null, "CLI error: --strict-types cannot be combined with --no-typecheck"];
@@ -2791,6 +2793,61 @@ export function xalStR16XaoChecks(comp: string, qemu: string): unknown {
   );
 }
 
+/** Exercise real linker argv and require a fresh compile or cache hit in exactly the requested verification mode. */
+// local
+/** @caps !exec */
+function xalStVerifyIrModes(argv: XalStrlist, modes: readonly boolean[], misses: readonly bigint[]): string | null {
+  if ((modes === null)) {
+    return null;
+  } else {
+    const verified = head(modes);
+    const r = sysExec((al_truthy(verified) ? append(argv, ["--verify-ir"]) : argv), "");
+    const want = ("\"user_misses\": " + al_str(head(misses)) + ",");
+    if (((head(r) === 0n) && (stringFind(head(tail(r)), want, 0n) >= 0n))) {
+      return xalStVerifyIrModes(argv, tail(modes), tail(misses));
+    } else {
+      return ("XAO --verify-ir cache mode=" + al_str(verified) + ": expected " + want + "\n" + head(tail(r)) + nth(2n, r));
+    }
+  }
+}
+
+/** Check cold and warm cache isolation, including a first-class function from another unit, on both ISAs. */
+// local
+/** @caps (!io !fs !exec !try) */
+function xalStVerifyIr(comp: string): string | null {
+  const [td, err] = xalMktempDir("xa_verify_ir");
+  if (al_truthy(err)) {
+    return err;
+  } else {
+    const man = xalPathJoin(td, "test.manifest");
+    const paths = xalStXifWriteUnits(td, [
+      ("(def bump ((x i64)) -> i64 (+ x 1)) (def through (f) f)" + "(def read-len ((v (&vec i64))) -> i64 !io (print (len v)) (len v))"),
+      ("(def main () (let ((f (through bump))) (funcall f 41)))" + "(def borrow-demo () -> i64 !io (let (((v (!vec i64)) (vec 1 2 3))) (read-len v)))")
+    ], 0n, null);
+    const _w = bytesWriteFile(bytesConcat(paths), man, 384n);
+    const argv = [
+      head(sysArgv()),
+      "--manifest",
+      man,
+      "--compiler",
+      comp,
+      "--json",
+      "--out-elf",
+      xalPathJoin(td, "out.elf"),
+      "--cache-dir",
+      xalPathJoin(td, "cache")
+    ];
+    const modes = [null, true, true, null];
+    const misses = [2n, 2n, 0n, 0n];
+    const problem = al_or(
+      xalStVerifyIrModes(argv, modes, misses),
+      () => xalStVerifyIrModes(append(argv, ["--target", "aarch64-linux"]), modes, misses)
+    );
+    xalRmTempDir(td);
+    return problem;
+  }
+}
+
 /** Run reader parity, XAO1 escaping, cache/alias security, AArch64, and end-to-end ELF64 linker self-tests. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xalRunSelfTestAll(comp: string): unknown {
@@ -2804,11 +2861,11 @@ export function xalRunSelfTestAll(comp: string): unknown {
   print((((rerr === null) ? "[PASS] " : "[FAIL] ") + "linker reader parity (|...| strings comments vs compiler reader) + XAO1 name escaping + cache identity/reaping + AArch64 XAO7/BTBL/relocs/veneers" + ((rerr === null) ? "" : (": " + rerr))));
   const ierr = (al_truthy(rerr) ? rerr : (((!(al_equal(comp, ""))) && (xalStatQuiet(comp) === null)) ? ("Compiler not found: " + comp) : (((!(al_equal(comp, ""))) || al_truthy(xalStatQuiet("build/alien-compiler"))) ? (() => {
     const c = (al_equal(comp, "") ? "build/alien-compiler" : comp);
-    const err = al_or(xalStXifResolution(c), () => xalStXifT9cCrossUnit(c));
+    const err = al_or(xalStVerifyIr(c), () => al_or(xalStXifResolution(c), () => xalStXifT9cCrossUnit(c)));
     if (al_truthy(err)) {
       return err;
     } else {
-      const _p = print("[PASS] XIF field resolution, Wave-2 aliases, reserved names, untyped cross-unit values and Wave-T9C cross-unit traits/impl coherence (x86-64 AIR)");
+      const _p = print("[PASS] Verified XAO cache isolation (both targets); XIF field resolution, aliases, names, cross-unit values and traits (x86-64 AIR)");
       const qemu = xalStFindQemu();
       const aerr = xalStXifAdtBases(c, qemu);
       if (al_truthy(aerr)) {

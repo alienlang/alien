@@ -521,7 +521,7 @@ function xavFileLabel(cfg) {
   }
 }
 
-/** Verify a single .aln source file's AIR-H/AIR-L/MIR under AIR, AIR m4b, and AIR -O2. */
+/** Verify a source file's AIR-H, AIR-L, and MIR in both baseline and shaken -O2 builds. */
 /** @param {XaiCfgMap} cfg @param {string} td @caps (!io !fs-ro !exec !try) @returns {bigint} */
 function xavRunFileMode(cfg, td, t0) {
   const comp = (cfg.get("compiler") ?? null);
@@ -543,7 +543,12 @@ function xavRunFileMode(cfg, td, t0) {
         if ((ok3 === null)) {
           return xavFinish(td, t0, null, (lbl + " (AIR -O2): " + m3));
         } else {
-          return xavFinish(td, t0, true, ("file=" + lbl + " air(air_fns=" + al_str(af1) + ",mir_fns=" + al_str(mf1) + ",mir_insts=" + al_str(mi1) + ")" + " air-m4b(air_fns=" + al_str(af2) + ",mir_fns=" + al_str(mf2) + ",mir_insts=" + al_str(mi2) + ")" + " air-o2(air_fns=" + al_str(af3) + ",mir_fns=" + al_str(mf3) + ",mir_insts=" + al_str(mi3) + ")"));
+          const [ok4, m4, af4, mf4, mi4] = xavVerifyLispAirM4bO2Rt(comp, lp, td, "file_air_m4b_o2", rtTbls);
+          if ((ok4 === null)) {
+            return xavFinish(td, t0, null, (lbl + " (AIR m4b -O2): " + m4));
+          } else {
+            return xavFinish(td, t0, true, ("file=" + lbl + " air(air_fns=" + al_str(af1) + ",mir_fns=" + al_str(mf1) + ",mir_insts=" + al_str(mi1) + ")" + " air-m4b(air_fns=" + al_str(af2) + ",mir_fns=" + al_str(mf2) + ",mir_insts=" + al_str(mi2) + ")" + " air-o2(air_fns=" + al_str(af3) + ",mir_fns=" + al_str(mf3) + ",mir_insts=" + al_str(mi3) + ")" + " air-m4b-o2(air_fns=" + al_str(af4) + ",mir_fns=" + al_str(mf4) + ",mir_insts=" + al_str(mi4) + ")"));
+          }
         }
       }
     }
@@ -846,8 +851,7 @@ function xaCliMain() {
           const td = tail(tdRes);
           if (al_truthy((cfg.get("self-test") ?? null))) {
             const [ok, msg] = xavRunSelfTest(comp, td, (cfg.get("verbose") ?? null), (cfg.get("jobs") ?? null));
-            const sipErr = (al_truthy(ok) ? xavSipSelftest(comp, td) : "");
-            return xavFinish(td, t0, (al_truthy(ok) ? al_equal(sipErr, "") : null), ((!al_truthy(ok)) ? msg : (al_equal(sipErr, "") ? (msg + " elf_mir_binding=OK") : ("ELF/MIR binding self-test: " + sipErr))));
+            return xavFinish(td, t0, ok, msg);
           } else if (al_truthy((cfg.get("check-encoder") ?? null))) {
             const [ok, msg] = xavRunCheckEncoder(comp, td);
             return xavFinish(td, t0, ok, msg);

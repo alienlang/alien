@@ -126,7 +126,7 @@ func alTail(x any) any { return x.(AlPair).Tail }
 
 // Return the single-line CLI usage string for alien-link.
 func xalUsageLine() string {
-	return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--json] | --self-test | --help"
+	return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--json] | --self-test | --help"
 }
 
 // Check whether the leading CLI argument requests help (--help or -h).
@@ -151,6 +151,9 @@ func xaCliMain() int64 {
 		} else if alEq(opts, alSym("help")) {
 			print(xalUsageLine())
 			return 0
+		} else if (alTruthy(alAt(opts, 7)) && alTruthy(alAt(opts, 10))) {
+			print("ERROR: --verify-ir cannot be combined with --self-test")
+			return 1
 		} else if alTruthy(alAt(opts, 7)) {
 			stats, serr := xalRunSelfTestAll(alAt(opts, 2))
 			if alTruthy(serr) {
@@ -186,14 +189,14 @@ func xaCliMain() int64 {
 			workers := alAt(opts, 4)
 			bssSz := alAt(opts, 5)
 			asJson := alAt(opts, 6)
-			tcMode := alAt(opts, 9)
+			mode := xalCompilerBuildMode(alAt(opts, 9), alAt(opts, 10))
 			target := alAt(opts, 8)
 			if (alEqual(man, "") || alEqual(outElf, "") || alEqual(comp, "")) {
 				print("ERROR: --manifest, --out-elf, and --compiler are required unless --self-test is set")
 				return 1
 			} else {
 				cdir := func() any { if alEqual(cdir0, "") { return xalPathJoin(xalPathDirname(outElf), ".xao_cache") }; return cdir0 }()
-				st, berr := xalBuildManifestTargetTc(man, outElf, comp, cdir, alCons(workers, bssSz), target, tcMode)
+				st, berr := xalBuildManifestTargetTc(man, outElf, comp, cdir, alCons(workers, bssSz), target, mode)
 				if alTruthy(berr) {
 					print(alCat("ERROR: ", berr))
 					return 1

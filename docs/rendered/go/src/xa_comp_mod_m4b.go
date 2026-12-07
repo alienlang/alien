@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 177 fns, 0 structs | 16 effectful]
+// [Alien pure view (go) | 183 fns, 0 structs | 18 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2897,7 +2897,7 @@ func xaAirM4bStage1UserMt(forms any, capsStr any, shk any, pure any, o2 any, mtO
 	return xaAirM4bStage1UserMtOpts(forms, capsStr, shk, pure, o2, mtOpts, nil)
 }
 
-// `xa-air-m4b-stage1-user-mt` with optional ACR preemption flag (disables loop-invariant FBIP map vectorization).
+// Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
 // !caps: (!jit !io !try)
 func xaAirM4bStage1UserMtOpts(forms any, capsStr any, shk any, pure any, o2 any, mtOpts any, preemptP any) any {
 	cmod00 := func() any {
@@ -2982,9 +2982,24 @@ func xaAirM4bStage1UserMtOpts(forms any, capsStr any, shk any, pure any, o2 any,
 	cmod0b := nth(1, resPr)
 	dataMap := nth(2, resPr)
 	lmod := nth(3, resPr)
+	_verify := func() any { if alTruthy(verifyP) { return xaAirM4bVerifyUser(lmod) }; return true }()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0b)
 	usesJitP := xaAirM4bModUsesJitP(lmod, bcloRefs0)
 	return []any{topFn, fnLblMap, cmod0b, dataMap, lmod, usesJitP, bcloRefs0}
+}
+
+// Abort before emission if user AIR violates the module verifier's unprivileged rules.
+func xaAirM4bVerifyUser(lmod any) any {
+	return xaAirM4bRequireVerified(xaAirVerifyModOpts(lmod, nil))
+}
+
+// Convert a verifier failure into a compiler diagnostic before any user code emission.
+func xaAirM4bRequireVerified(res any) any {
+	if alTruthy(alHead(res)) {
+		return true
+	} else {
+		panic(xaAirDrvJoinErrs(nth(1, res), ""))
+	}
 }
 
 // M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
@@ -3065,17 +3080,38 @@ func xaCompileAirM4bElfFullProf(forms any, capsStr any, shk any, prof any, pure 
 		nil,
 		nil,
 	)
-	mod1c := alAt(hd, 0)
-	mres0 := alAt(hd, 1)
-	r := xaTry(
-		func() any {
-			return xaAirM4bOverlapElf(mod1c, mres0, o2, prof)
-		},
-	)
-	if alEqual(alAt(r, 0), alSym("ok")) {
-		return alAt(r, 1)
+	return xaAirM4bElfFromPrep(alAt(hd, 0), alAt(hd, 1), o2, prof)
+}
+
+// Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
+// !caps: (!jit !io !try)
+func xaAirM4bElfFromPrep(mod1c any, mres0 any, o2 any, prof any) any {
+	if alTruthy(xaCliVerifyIrP()) {
+		cmod := xaAirPrepCmodCanonTail(mod1c, mres0, o2)
+		topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod), 0)
+		lr := xaAirLLowerModCmodOpts(cmod, topFn, []any{"module", true, nil})
+		hmod := func() any { if alTruthy(xaAirErrP(lr)) { return func() any { panic(alTail(lr)) }() }; return alTail(lr) }()
+		noInl := xaAirM4bNoInlineP(cmod, prof)
+		return xaAirM4bFinishHmodIr(
+			cmod,
+			topFn,
+			prof,
+			alAnd(o2, func() any { return (noInl == nil) }),
+			noInl,
+			hmod,
+			true,
+		)
 	} else {
-		return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof)
+		r := xaTry(
+			func() any {
+				return xaAirM4bOverlapElf(mod1c, mres0, o2, prof)
+			},
+		)
+		if alEqual(alAt(r, 0), alSym("ok")) {
+			return alAt(r, 1)
+		} else {
+			return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof)
+		}
 	}
 }
 
@@ -4393,6 +4429,11 @@ func xaCompileAirM4bCmodElfPlan(cmod0 any, prof any, chk any) any {
 
 // Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
 func xaAirM4bFinishHmod(cmod0 any, topFn any, prof any, inlineP any, noInl any, hmod any) any {
+	return xaAirM4bFinishHmodIr(cmod0, topFn, prof, inlineP, noInl, hmod, nil)
+}
+
+// Verify the fully optimized module before emission and request post-RA checks for every user function.
+func xaAirM4bFinishHmodIr(cmod0 any, topFn any, prof any, inlineP any, noInl any, hmod any, verifyIr any) any {
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	hfuncs0 := xaAirModFuncs(hmod)
 	modData := xaAirModData(hmod)
@@ -4415,6 +4456,7 @@ func xaAirM4bFinishHmod(cmod0 any, topFn any, prof any, inlineP any, noInl any, 
 			)
 		}
 	}()
+	_verify := func() any { if alTruthy(verifyIr) { return xaAirM4bVerifyUser(lmod) }; return true }()
 	bcloRefs0 := xaAirRtCollectBcloRefs(lmod, cmod0b)
 	usesJitP := xaAirM4bModUsesJitP(lmod, bcloRefs0)
 	jitNoteP := xaAirM4bJitNoteP(usesJitP, cmod0b)
@@ -4423,7 +4465,7 @@ func xaAirM4bFinishHmod(cmod0 any, topFn any, prof any, inlineP any, noInl any, 
 	sst2 := nth(1, s2)
 	bcloRefs := nth(2, s2)
 	jitSyms := nth(3, s2)
-	ipr := xaAirM4bStage3Compile(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0d, topFn, sst2)
+	ipr := func() any { if alTruthy(verifyIr) { return xaAirM4bStage3Verified(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0d, topFn, sst2) }; return xaAirM4bStage3Compile(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0d, topFn, sst2) }()
 	modf := alHead(ipr)
 	sstf := alTail(ipr)
 	bcloRefsF := func() any { if alTruthy(usesJitP) { return bcloRefs }; return xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(nil, modf)) }()
@@ -4436,6 +4478,33 @@ func xaAirM4bFinishHmod(cmod0 any, topFn any, prof any, inlineP any, noInl any, 
 		udata,
 		func() any { if alTruthy(jitNoteP) { return alCat("M4B_X64_", "JIT_V01") }; return nil }(),
 	)
+}
+
+// Emit checked functions and top-level initialization in the same order as the stock ELF path.
+// local
+func xaAirM4bStage3Verified(funcs any, fnLblMap any, dataMap any, cmod any, topFn any, sst any) any {
+	split := xaAirSplitTopFn(funcs, topFn, xaCmodXcmfuns(cmod), nil, nil)
+	tgt := xaAirRaTargetX64()
+	user := xaObjX64CompileFnsTdIr(alHead(split), fnLblMap, dataMap, cmod, tgt, nil, true, nil)
+	top := xaObjX64CompileFnsTdIr(alTail(split), fnLblMap, dataMap, alHead(user), tgt, nil, true, nil)
+	init := xaAirM4bCompileInitProgram(alHead(top), topFn, xaAirStreamIrs(alTail(user), sst))
+	return alCons(alHead(init), xaAirStreamIrs(alTail(top), alTail(init)))
+}
+
+// A distinct native ELF entry prevents older compilers from silently accepting a verified build request.
+// !caps: (!jit !io !fs-ro !try)
+func xaCompileAirElfVerified(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, a64 any, dbg any) any {
+	if (xaCliVerifyIrP() == nil) {
+		panic("Missing --verify-ir for the verified ELF entry")
+	} else if (alTruthy(a64) && alTruthy(dbg)) {
+		return xaCompileAirA64ElfDbg(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, dbg)
+	} else if alTruthy(a64) {
+		return xaBeA64BuildElfFromAirOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn)
+	} else if alTruthy(dbg) {
+		return xaCompileAirM4bElfDbg(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, dbg)
+	} else {
+		return xaCompileAirM4bElfFullProf(forms, capsStr, shk, prof, pure, o2, contracts, traceFn)
+	}
 }
 
 // Default-option M4b build (no profiling, contracts, or tracing).

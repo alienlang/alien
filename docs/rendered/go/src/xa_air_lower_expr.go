@@ -1539,7 +1539,7 @@ func xaAirLEval(expr any, env any, inTail any, wantMv any, kstk any, st any) any
 		if (!(vh == nil)) {
 			return xaAirLReturn([]any{alSym("ok"), xaAirLLookupVar(vh, st)}, inTail, wantMv, kstk, st)
 		} else if (!(fh == nil)) {
-			fcaps := nth(2, fh)
+			fcaps := func() any { if alTruthy(xaAirVDynThunkP(nm)) { return 0 }; return nth(2, fh) }()
 			attrs := xaAirLCapsAttrs(fcaps)
 			st0 := xaAirLStAddCap(st, fcaps)
 			r := xaAirLEmit1Attrs("clo", "val", "h.clo.new", []any{[]any{alSym("imm-sym"), nm}}, attrs, st0)

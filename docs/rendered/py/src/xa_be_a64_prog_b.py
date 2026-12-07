@@ -1077,12 +1077,13 @@ def xa_be_a64_cmod_with_tgt(cmod):
 # Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target.
 # !caps: (!jit !io !try)
 def xa_be_a64_build_elf_from_cmod_tgt(cmod0, prof):
+    verify_ir = xa_cli_verify_ir_p()
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
     n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     sb = xa_cmod_sandbox_p(cmod0)
     bclo_tbl = xa_air_rt_bclo_table()
-    if ((sb is None) and (n_f0 >= 64)):
+    if ((verify_ir is None) and (sb is None) and (n_f0 >= 64)):
         sr = xa_air_l_scan_cmod(cmod0, top_fn, None)
         if al_truthy(xa_air_err_p(sr)):
             raise RuntimeError(tail(sr))
@@ -1176,6 +1177,7 @@ def xa_be_a64_build_elf_from_cmod_tgt(cmod0, prof):
         data_map = xa_be_a64_build_data_map_loop(mod_data, {})
         no_inl = (al_bool((not (prof is None))) or al_bool((not (xa_cmod_trace_fn(cmod0) is None))))
         lmod = xa_air_opt_compile_hmod_opts(None, hmod, no_inl)
+        _verify = (xa_air_m4b_verify_user(lmod) if al_truthy(verify_ir) else True)
         lfuncs0 = xa_air_mod_funcs(lmod)
         fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, 0)
         lam_dacc = xa_air_emit_lam_clos_loop(
@@ -1194,14 +1196,30 @@ def xa_be_a64_build_elf_from_cmod_tgt(cmod0, prof):
         )
         f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0p), None, None)
         u_nhr = xa_be_a64_user_nhr_fns(head(f_sp), cmod0p)
-        u_res = xa_be_a64_compile_mod_packed_par_nhr(head(f_sp), fn_lbl_map, data_map, cmod0p, None, None, u_nhr)
+        u_res = xa_be_a64_compile_mod_packed_par_nhr(
+            head(f_sp),
+            fn_lbl_map,
+            data_map,
+            cmod0p,
+            None,
+            verify_ir,
+            u_nhr
+        )
         u_pl = (raise_err(tail(u_res)) if al_truthy(xa_air_err_p(u_res)) else tail(u_res))
         u_chunks = nth(0, u_pl)
         cmod0c1 = nth(1, u_pl)
         t_res = (
             xa_air_ok([None, cmod0c1])
             if (tail(f_sp) is None)
-            else xa_be_a64_compile_mod_packed_par_nhr(tail(f_sp), fn_lbl_map, data_map, cmod0c1, None, None, u_nhr)
+            else xa_be_a64_compile_mod_packed_par_nhr(
+                tail(f_sp),
+                fn_lbl_map,
+                data_map,
+                cmod0c1,
+                None,
+                verify_ir,
+                u_nhr
+            )
         )
         t_pl = (raise_err(tail(t_res)) if al_truthy(xa_air_err_p(t_res)) else tail(t_res))
         top_chunks = nth(0, t_pl)
@@ -1450,7 +1468,9 @@ def xa_be_a64_compile_jit(forms, symalist, jitvbase):
         if (al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
-    mod1 = xa_rstl_lower_cmod(xa_scan_top_loop_pre(mforms, mod0))
+    mod1r = xa_scan_top_loop_pre(mforms, mod0)
+    _ffi = xa_ffi_validate_mod(mod1r)
+    mod1 = xa_rstl_lower_cmod(mod1r)
     mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None)
     mod1f = xa_infer_fixparams(mod1s)
     mod1ty = xa_infer_types_mod(mod1f)

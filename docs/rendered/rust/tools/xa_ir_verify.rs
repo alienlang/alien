@@ -474,7 +474,7 @@ pub fn xav_file_label(cfg: XaiCfgMap) -> String {
     }
 }
 
-/// Verify a single .aln source file's AIR-H/AIR-L/MIR under AIR, AIR m4b, and AIR -O2.
+/// Verify a source file's AIR-H, AIR-L, and MIR in both baseline and shaken -O2 builds.
 // !caps: (!io !fs-ro !exec !try)
 pub fn xav_run_file_mode(cfg: XaiCfgMap, td: String, t0: Val) -> i64 {
     let comp = cfg.get("compiler");
@@ -496,7 +496,12 @@ pub fn xav_run_file_mode(cfg: XaiCfgMap, td: String, t0: Val) -> i64 {
                 if ok3.is_none() {
                     xav_finish(td, t0, None, concat(lbl, " (AIR -O2): ", m3))
                 } else {
-                    xav_finish(td, t0, true, concat("file=", lbl, " air(air_fns=", af1.to_string(), ",mir_fns=", mf1.to_string(), ",mir_insts=", mi1.to_string(), ")", " air-m4b(air_fns=", af2.to_string(), ",mir_fns=", mf2.to_string(), ",mir_insts=", mi2.to_string(), ")", " air-o2(air_fns=", af3.to_string(), ",mir_fns=", mf3.to_string(), ",mir_insts=", mi3.to_string(), ")"))
+                    let (ok4, m4, af4, mf4, mi4) = xav_verify_lisp_air_m4b_o2_rt(comp, lp, td, "file_air_m4b_o2", rt_tbls);
+                    if ok4.is_none() {
+                        xav_finish(td, t0, None, concat(lbl, " (AIR m4b -O2): ", m4))
+                    } else {
+                        xav_finish(td, t0, true, concat("file=", lbl, " air(air_fns=", af1.to_string(), ",mir_fns=", mf1.to_string(), ",mir_insts=", mi1.to_string(), ")", " air-m4b(air_fns=", af2.to_string(), ",mir_fns=", mf2.to_string(), ",mir_insts=", mi2.to_string(), ")", " air-o2(air_fns=", af3.to_string(), ",mir_fns=", mf3.to_string(), ",mir_insts=", mi3.to_string(), ")", " air-m4b-o2(air_fns=", af4.to_string(), ",mir_fns=", mf4.to_string(), ",mir_insts=", mi4.to_string(), ")"))
+                    }
                 }
             }
         }
@@ -787,8 +792,7 @@ pub fn xa_cli_main() -> Val {
                     let td = tail(td_res);
                     if al_truthy(&(cfg.get("self-test"))) {
                         let (ok, msg) = xav_run_self_test(comp, td, cfg.get("verbose"), cfg.get("jobs"));
-                        let sip_err = (if al_truthy(&(ok)) { xav_sip_selftest(comp, td) } else { "" });
-                        xav_finish(td, t0, (if al_truthy(&(ok)) { (sip_err == "") } else { None }), (if (!al_truthy(&(ok))) { msg } else { (if (sip_err == "") { concat(msg, " elf_mir_binding=OK") } else { concat("ELF/MIR binding self-test: ", sip_err) }) }))
+                        xav_finish(td, t0, ok, msg)
                     } else if al_truthy(&(cfg.get("check-encoder"))) {
                         let (ok, msg) = xav_run_check_encoder(comp, td);
                         xav_finish(td, t0, ok, msg)

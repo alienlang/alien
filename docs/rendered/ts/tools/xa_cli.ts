@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 35 fns, 0 structs | 13 effectful]
+// [Alien pure view (ts) | 36 fns, 0 structs | 13 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1220,6 +1220,33 @@ export function xacActiveNonCompileFlag(opts: XacOpts): unknown {
   }
 }
 
+/** Reject modes that do not compile user code through a verified native backend. */
+// local
+function xacVerifyIrConflictErr(opts: XacOpts): unknown {
+  if (al_truthy((opts.get("verify-ir") ?? null))) {
+    const other = al_or(
+      xacActiveNonCompileFlag(opts),
+      () => al_or(
+        (al_truthy((opts.get("check-only") ?? null)) ? "--check-only" : null),
+        () => al_or(
+          (al_truthy((opts.get("assemble") ?? null)) ? "--assemble" : null),
+          () => al_or(
+            (al_truthy((opts.get("acr") ?? null)) ? "--acr" : null),
+            () => (al_truthy(xacWasmTargetP(opts)) ? "--target wasm32" : null)
+          )
+        )
+      )
+    );
+    if (al_truthy(other)) {
+      return cons("cli", ("--verify-ir cannot be combined with " + other));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
 /** Validate multi-target, --out-obj, --lib, Apple version, and --link-* flag combinations fail-closed. */
 /** @caps !exec */
 export function xacMtConflictErr(opts: XacOpts): unknown {
@@ -1364,8 +1391,9 @@ export function xaCliMain(): bigint {
         const lseEnv = (((opts00.get("a64-lse") ?? null) === null) ? xacGetenv("ALIEN_A64_LSE") : null);
         const opts0 = (al_equal(lseEnv, "1") ? mapPut(opts00, "a64-lse", "on") : (al_equal(lseEnv, "0") ? mapPut(opts00, "a64-lse", "off") : opts00));
         const sourceOutputErr = xacSourceOutputConflictErr(opts0);
+        const irErr = xacVerifyIrConflictErr(opts0);
         const preErr = (al_truthy((opts0.get("help") ?? null)) ? null : ((al_truthy((opts0.get("strict-types") ?? null)) &&
-          al_truthy((opts0.get("no-typecheck") ?? null))) ? cons("cli", "--strict-types cannot be combined with --no-typecheck") : (al_truthy(sourceOutputErr) ? cons("cli", sourceOutputErr) : ((!(xacCheckOnlyConflictErr(opts0) === null)) ? cons("cli", xacCheckOnlyConflictErr(opts0)) : ((al_truthy((opts0.get("native") ?? null)) &&
+          al_truthy((opts0.get("no-typecheck") ?? null))) ? cons("cli", "--strict-types cannot be combined with --no-typecheck") : (al_truthy(sourceOutputErr) ? cons("cli", sourceOutputErr) : (al_truthy(irErr) ? irErr : ((!(xacCheckOnlyConflictErr(opts0) === null)) ? cons("cli", xacCheckOnlyConflictErr(opts0)) : ((al_truthy((opts0.get("native") ?? null)) &&
           ((opts0.get("verify") ?? null) === null) &&
           ((opts0.get("verify-native") ?? null) === null)) ? cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") : ((al_truthy((opts0.get("verify-native") ?? null)) ||
           (al_truthy((opts0.get("verify") ?? null)) && al_truthy((opts0.get("native") ?? null)))) ? (() => {
@@ -1396,7 +1424,7 @@ export function xaCliMain(): bigint {
           } else {
             return cons((al_truthy((opts0.get("emit-air-l") ?? null)) ? "emit-air-l" : "emit-air"), ce);
           }
-        })() : ((!(xacMtConflictErr(opts0) === null)) ? xacMtConflictErr(opts0) : null))))))))))))))));
+        })() : ((!(xacMtConflictErr(opts0) === null)) ? xacMtConflictErr(opts0) : null)))))))))))))))));
         if ((!(preErr === null))) {
           return xacErrOpts(opts0, head(preErr), tail(preErr), 1n, t0);
         } else {

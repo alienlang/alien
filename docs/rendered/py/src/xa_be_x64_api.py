@@ -4045,6 +4045,7 @@ def xa_be_x64_jit_frontend(forms):
         else mod0a
     )
     mod1r = xa_scan_top_loop_pre(mforms, mod0)
+    _ffi = xa_ffi_validate_mod(mod1r)
     mod1 = xa_rstl_lower_cmod(mod1r)
     mod1s = xa_shake_mod(xa_check_unique_mod(xa_check_fn_caps_mod(xa_check_jit_export_uniq(mod1), None)), None)
     mod1f = xa_infer_fixparams(mod1s)

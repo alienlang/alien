@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 153 fns, 0 structs | 64 effectful]
+// [Alien pure view (go) | 154 fns, 0 structs | 64 effectful]
 // effects: sys-exec=14
 package alien
 
@@ -355,7 +355,7 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							)
 							r1 := func() any { if alTruthy(xacPosUintStr(workersS)) { return xacPushOptKv(r0, "--workers", workersS) }; return r0 }()
 							r2 := func() any { if alTruthy(xacA64TargetP(opts)) { return xacPushOptKv(r1, "--target", "aarch64-linux") }; return r1 }()
-							cmd := reverse(r2)
+							cmd := reverse(xacPushOptFlag(r2, "--verify-ir", alGet(opts, "verify-ir")))
 							ex := sysExec(cmd, "")
 							rc := nth(0, ex)
 							out := nth(1, ex)
@@ -702,8 +702,14 @@ func xacAcrOptsArgs(opts XacOpts) string {
 	return alCat("(", func() any { if alTruthy(alGet(opts, "o2")) { return "t " }; return "nil " }(), func() any { if alTruthy(alGet(opts, "acr-coop")) { return "nil " }; return "t " }(), func() any { if alTruthy(alGet(opts, "acr-rt-qos")) { return "t " }; return "nil " }(), xacLispStr(alMapGetOr(opts, "caps", "all")), " ", func() any { if alTruthy(alGet(opts, "check-contracts")) { return "t " }; return "nil " }(), func() any { if (spec == nil) { return "nil" }; return spec }(), ")")
 }
 
-// Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
-// the `*-full-prof` entry with the flag argument list.
+// Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry.
+// local
+func xacAirVerifiedArgs(opts XacOpts, isA64 bool) string {
+	full := xacAirFullProfArgs(opts)
+	return alCat(alSub(full, 0, alWrap((alLen(full) - 1))), func() any { if alTruthy(isA64) { return " t " }; return " nil " }(), alOr(alGet(opts, "debug-spec"), func() any { return "nil" }), ")")
+}
+
+// Dispatch ELF compilation to the native backend, requiring a verified-only entry for --verify-ir.
 // !caps: !exec
 func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 	if (alTruthy(xacHasBadCtrlP(alGet(opts, "caps"))) ||
@@ -739,7 +745,12 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 			}
 		}()
 		lseF := func() any { if alTruthy(isA64) { return xacA64LseFlag(opts) }; return nil }()
-		tail := func() any { if (!(lseF == nil)) { return append(tail1, []any{"--", lseF}) }; return tail1 }()
+		verifyIr := alGet(opts, "verify-ir")
+		extra := append(
+			func() any { if alTruthy(verifyIr) { return []any{"--verify-ir"} }; return nil }(),
+			func() any { if alTruthy(lseF) { return []any{lseF} }; return nil }(),
+		)
+		tail := func() any { if alTruthy(extra) { return append(tail1, alCons("--", extra)) }; return tail1 }()
 		cmd := func() any {
 			if (alTruthy(alGet(opts, "acr")) && (alGet(opts, "acr-fastpath") == nil)) {
 				coop := alGet(opts, "acr-coop")
@@ -774,6 +785,13 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 				} else {
 					return append([]any{compiler, "--call", entry}, inFlags, tail)
 				}
+			} else if alTruthy(verifyIr) {
+				return append(
+					[]any{compiler, "--call", "xa-compile-air-elf-verified"},
+					inFlags,
+					[]any{"--args", xacAirVerifiedArgs(opts, isA64)},
+					tail,
+				)
 			} else if alTruthy(alGet(opts, "debug-spec")) {
 				return append(
 					[]any{
@@ -1101,6 +1119,7 @@ func xacFastEligibleP(opts XacOpts) bool {
 		(alGet(opts, "emit-air-l") == nil) &&
 		(alGet(opts, "xao-cache") == nil) &&
 		(alGet(opts, "gc-size") == nil) &&
+		(alGet(opts, "verify-ir") == nil) &&
 		(alGet(opts, "profile") == nil) &&
 		(alGet(opts, "debug-info") == nil))
 }
@@ -1381,7 +1400,11 @@ func xacStockObjCompileArgv(opts XacOpts, compiler string, objPath string) XacSt
 		}
 	}()
 	r9 := alCons(func() any { if alTruthy(alGet(opts, "no-shake")) { return "--no-shake" }; return "--shake" }(), r8)
-	r10 := xacPushOptFlag(r9, "--check-contracts", alGet(opts, "check-contracts"))
+	r10 := xacPushOptFlag(
+		xacPushOptFlag(r9, "--check-contracts", alGet(opts, "check-contracts")),
+		"--verify-ir",
+		alGet(opts, "verify-ir"),
+	)
 	lseF := xacA64LseFlag(opts)
 	r10a := xacPushWasmFlags(
 		opts,
