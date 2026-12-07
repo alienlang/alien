@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 237 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 238 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -886,18 +886,32 @@ def xa_air_opt_fset_rt_p(rtn):
         )
     )
 
-# The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a
-# name of the result: the greatest fixpoint over the parameter graph, so a loop-carried parameter fed only by itself and
-# `ok` names joins it. `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose
-# targets take values outside terminator edges) or a `handler` block gets `ok` unchanged.
+# The set `ok` of value names plus every `val` parameter of a reachable non-entry block that each reachable incoming
+# terminator edge feeds a name of the result: the greatest fixpoint over the reachable parameter graph, so a
+# loop-carried parameter fed only by itself and `ok` names joins it while unreachable blocks and dead cycles never do.
+# `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose targets take values
+# outside terminator edges) or a `handler` block gets `ok` unchanged.
 def xa_air_opt_edge_fed_params(blocks, nb, bps, ok):
-    if (al_truthy(xa_air_opt_efp_bail_p(blocks, 0, nb)) or
+    if ((nb <= 1) or
+        al_truthy(xa_air_opt_efp_bail_p(blocks, 0, nb)) or
         al_truthy(xa_air_opt_has_handler_p(blocks, 0, nb))):
         return ok
     else:
-        cs = xa_air_opt_efp_cands(blocks, 1, nb, ok, {})
-        inc = xa_air_opt_efp_incoming(blocks, 0, nb, bps, {})
-        return xa_air_opt_efp_merge(map_keys(cs), xa_air_opt_efp_fix(map_keys(cs), cs, inc, ok, None), ok)
+        rpo = xa_air_opt_rpo_dense(blocks, xa_air_opt_efp_bidx(blocks, 0, nb, {}), None, None)
+        cs = xa_air_opt_efp_cands(rpo, blocks, ok, {})
+        if al_num_eq(al_len(cs), 0):
+            return ok
+        else:
+            inc = xa_air_opt_efp_incoming(rpo, blocks, bps, {})
+            return xa_air_opt_efp_merge(map_keys(cs), xa_air_opt_efp_fix(map_keys(cs), cs, inc, ok, None), ok)
+
+# Block-name to index map over `blocks` from `b` to `nb`.
+# local
+def xa_air_opt_efp_bidx(blocks, b, nb, acc):
+    if (b >= nb):
+        return acc
+    else:
+        return xa_air_opt_efp_bidx(blocks, al_wrap((b + 1)), nb, map_put(acc, xa_air_blk_name(al_vec_ref(blocks, b)), b))
 
 # True when a block of `blocks` from `b` holds an `h.case` or `h.catch.enter`.
 # local
@@ -922,13 +936,15 @@ def xa_air_opt_efp_catch_p(ins, i):
     else:
         return xa_air_opt_efp_catch_p(ins, al_wrap((i + 1)))
 
-# The `val` parameters of `blocks` from `b` not in `ok`, as a set.
+# The `val` parameters of reachable non-entry blocks in `rpo` not in `ok`, as a set.
 # local
-def xa_air_opt_efp_cands(blocks, b, nb, ok, acc):
-    if (b >= nb):
+def xa_air_opt_efp_cands(rpo, blocks, ok, acc):
+    if (rpo is None):
         return acc
+    elif al_num_eq(head(rpo), 0):
+        return xa_air_opt_efp_cands(tail(rpo), blocks, ok, acc)
     else:
-        return xa_air_opt_efp_cands(blocks, al_wrap((b + 1)), nb, ok, xa_air_opt_efp_cand_ps(xa_air_blk_params(al_vec_ref(blocks, b)), ok, acc))
+        return xa_air_opt_efp_cands(tail(rpo), blocks, ok, xa_air_opt_efp_cand_ps(xa_air_blk_params(al_vec_ref(blocks, head(rpo))), ok, acc))
 
 # xa-air-opt-efp-cands over one parameter list.
 # local
@@ -940,14 +956,14 @@ def xa_air_opt_efp_cand_ps(ps, ok, acc):
     else:
         return xa_air_opt_efp_cand_ps(tail(ps), ok, acc)
 
-# Map of each parameter to the operands the terminator edges of `blocks` from `b` pass it (`bps`: block parameters).
+# Map of each parameter to the operands the terminator edges of reachable blocks `rpo` pass it (`bps`: block parameters).
 # local
-def xa_air_opt_efp_incoming(blocks, b, nb, bps, acc):
-    if (b >= nb):
+def xa_air_opt_efp_incoming(rpo, blocks, bps, acc):
+    if (rpo is None):
         return acc
     else:
-        term = xa_air_blk_term(al_vec_ref(blocks, b))
-        return xa_air_opt_efp_incoming(blocks, al_wrap((b + 1)), nb, bps, (acc if (term is None) else xa_air_opt_efp_ops(xa_air_term_args(term), bps, acc)))
+        term = xa_air_blk_term(al_vec_ref(blocks, head(rpo)))
+        return xa_air_opt_efp_incoming(tail(rpo), blocks, bps, (acc if (term is None) else xa_air_opt_efp_ops(xa_air_term_args(term), bps, acc)))
 
 # Adds the edges of a terminator operand list `ops` (`blk-ref`, also inside `sw-arm`) to the incoming map `acc`.
 # local
@@ -985,8 +1001,8 @@ def xa_air_opt_efp_all_p(ops, cs, ok):
     else:
         return None
 
-# Greatest fixpoint: drops from `cs` each candidate of `ks` with an incoming operand outside `ok` and `cs`, rescanning
-# until a pass drops nothing (`chg`). Returns the final candidate set.
+# Greatest fixpoint: drops from `cs` each candidate of `ks` without incoming edges or with an incoming operand outside
+# `ok` and `cs`, rescanning until a pass drops nothing (`chg`). Returns the final candidate set.
 # local
 def xa_air_opt_efp_fix(ks, cs, inc, ok, chg):
     if (ks is None):
@@ -994,7 +1010,7 @@ def xa_air_opt_efp_fix(ks, cs, inc, ok, chg):
             return xa_air_opt_efp_fix(map_keys(cs), cs, inc, ok, None)
         else:
             return cs
-    elif al_truthy(xa_air_opt_efp_all_p(inc.get(head(ks)), cs, ok)):
+    elif al_truthy((lambda ops: (xa_air_opt_efp_all_p(ops, cs, ok) if pairp(ops) else None))(inc.get(head(ks)))):
         return xa_air_opt_efp_fix(tail(ks), cs, inc, ok, chg)
     else:
         return xa_air_opt_efp_fix(tail(ks), map_del(cs, head(ks)), inc, ok, True)
