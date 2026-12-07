@@ -405,20 +405,21 @@
       (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out a re) (fx+ a n) (f64* -1.0 im)) b0 im) (fx+ b0 n) re)))
 
   ;; Returns S for the hypersingular regularization and the chosen combined-field matrix part.
-  (def- wave-mats ((v f64-vec) (prod f64-vec) (k f64) (n i64) (hard bool) (i i64) (j i64)
+  ;; The wavenumber k enters the kernels; the coupling eta multiplies only the single-layer part.
+  (def- wave-mats ((v f64-vec) (prod f64-vec) (k f64) (eta f64) (n i64) (hard bool) (i i64) (j i64)
                    (layer !f64-vec) (out !f64-vec)) -> (pair f64-vec f64-vec)
     (cond ((fx= i n) (cons layer out))
-          ((fx= j n) (wave-mats v prod k n hard (fx+ i 1) 0 layer out))
+          ((fx= j n) (wave-mats v prod k eta n hard (fx+ i 1) 0 layer out))
           (t (bind (sr si dr di ar ai) (wave-entry v prod k n i j)
                (if hard
                  (let* ((ndot (dot (sample v i 2) (sample v i 3) (sample v j 2) (sample v j 3)))
                         (scale (f64* (f64* k k) ndot)) (aj (f64+ ar (if (fx= i j) -0.5 0.0)))
                         (pos (fx+ (fx* i n) j)))
-                   (wave-mats v prod k n hard i (fx+ j 1)
+                   (wave-mats v prod k eta n hard i (fx+ j 1)
                      (f64-vec-set (f64-vec-set layer pos sr) (fx+ pos (fx* n n)) si)
-                     (cset out n i j (dot scale k sr ai) (f64- (f64* scale si) (f64* k aj)))))
-                 (wave-mats v prod k n hard i (fx+ j 1) layer
-                   (cset out n i j (f64+ (f64+ dr (if (fx= i j) 0.5 0.0)) (f64* k si)) (f64- di (f64* k sr)))))))))
+                     (cset out n i j (dot scale eta sr ai) (f64- (f64* scale si) (f64* eta aj)))))
+                 (wave-mats v prod k eta n hard i (fx+ j 1) layer
+                   (cset out n i j (f64+ (f64+ dr (if (fx= i j) 0.5 0.0)) (f64* eta si)) (f64- di (f64* eta sr)))))))))
 
   ;; Fourier differentiation on even (cotangent) and odd (cosecant) uniform periodic grids.
   (def- diff-table ((n i64) (j i64) (out !f64-vec)) -> f64-vec
@@ -472,10 +473,15 @@
              (re (if hard (f64* w b0) (f64* -1.0 a))) (im (if hard (f64* -1.0 (f64* w a)) (f64* -1.0 b0))))
         (wave-rhs v k px py hard n (fx+ i 1) (f64-vec-set (f64-vec-set out i re) (fx+ n i) im)))))
 
+  ;; Coupling is k, floored at pi/perimeter: with eta = k the constant mode of D + 1/2 decouples as k -> 0
+  ;; (CFIE low-frequency breakdown), while any fixed eta > 0 keeps the combined layer uniquely solvable.
+  (def- coupling ((v f64-vec) (n i64) (k f64)) -> f64
+    (let ((low (f64/ 3.141592653589793 (perimeter v n 0 t 0.0)))) (if (f64< k low) low k)))
+
   ;; Solves the combined-field equation on a validated periodic analytic boundary.
   (def- scatter-core ((shape p/BemBoundary) (v f64-vec) (k f64) (px f64) (py f64) (hard bool) (n i64)) -> (r/Result BemHelmholtz str)
     (let* ((prod (product-table n 0 (f64-vec-make n 0.0))) (dim (fx* 2 n))
-           (ms (wave-mats v prod k n hard 0 0 (f64-vec-make (if hard (fx* dim n) 0) 0.0)
+           (ms (wave-mats v prod k (coupling v n k) n hard 0 0 (f64-vec-make (if hard (fx* dim n) 0) 0.0)
                  (f64-vec-make (fx* dim dim) 0.0)))
            (a (if hard (let* ((d (diff-table n 1 (f64-vec-make n 0.0)))
                               (sd (left-diff v (car ms) d n 0 0 (f64-vec-make (fx* dim n) 0.0))))
@@ -484,7 +490,7 @@
         ((r/Err e) (r/Err e))
         ((r/Ok x) (if (p/bem-finite-vector? x) (r/Ok (make-bemhelmholtz shape x k)) (r/Err "bem: nonfinite wave density"))))))
 
-  ;; Outgoing CFIE D - i*k*S for sound-soft or its Maue-regularized Neumann trace for sound-hard.
+  ;; Outgoing CFIE D - i*eta*S (eta = max(k, pi/perimeter)) for sound-soft, or its Maue-regularized Neumann trace.
   (def (bem-helmholtz-scatter a b0) ((shape a) (k f64) (px f64) (py f64) (kind sym) (lim b0)) -> (r/Result BemHelmholtz str)
     (if (not (and (f64> k 0.0) (le k 10000.0) (p/bem-point? px py)
                   (f64< (absf (f64- (g/geo-hypot px py) 1.0)) 1e-12) (or (eq kind 'soft) (eq kind 'hard))))
@@ -501,7 +507,7 @@
                            (scatter-core (narrow shape) v k px py (eq kind 'hard) n))))))))))
 
   ;; Integrates the outgoing combined layer for the scattered (not total) complex field.
-  (def- wave-eval ((v f64-vec) (density f64-vec) (x f64) (y f64) (k f64) (n i64) (i i64)
+  (def- wave-eval ((v f64-vec) (density f64-vec) (x f64) (y f64) (k f64) (eta f64) (n i64) (i i64)
                    (re f64) (im f64)) -> (r/Result f64-vec str)
     (if (fx= i n) (if (and (p/bem-finite? re) (p/bem-finite? im)) (r/Ok (f64-vec-set (f64-vec-make 2 re) 1 im))
                     (r/Err "bem: singular or nonfinite scattered field"))
@@ -509,8 +515,8 @@
              (w (measure v n i t)) (a (ref density i)) (b0 (ref density (fx+ i n)))
              (src (dot (f64/ dx rr) (f64/ dy rr) (sample v i 2) (sample v i 3))))
         (bind (sr si dr di _ar _ai _j0 _j1) (wave-kernel k rr src 0.0)
-          (let ((cr (f64+ dr (f64* k si))) (ci (f64- di (f64* k sr))))
-            (wave-eval v density x y k n (fx+ i 1)
+          (let ((cr (f64+ dr (f64* eta si))) (ci (f64- di (f64* eta sr))))
+            (wave-eval v density x y k eta n (fx+ i 1)
               (f64+ re (f64* w (f64- (f64* cr a) (f64* ci b0)))) (f64+ im (f64* w (dot cr ci b0 a)))))))))
 
   ;; Rejects a forged Helmholtz state before accessing packed coefficients or geometry.
@@ -532,6 +538,6 @@
           ((r/Ok v)
            (let ((n (fx/ (len v) 6)))
              (if (and (fx>= n 8) (fx= (fx* 2 n) (len density)))
-               (wave-eval v density x y (bemhelmholtz-k s) n 0 0.0 0.0)
+               (wave-eval v density x y (bemhelmholtz-k s) (coupling v n (bemhelmholtz-k s)) n 0 0.0 0.0)
                (r/Err "bem: invalid wave density length")))))))))
 )

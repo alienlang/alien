@@ -288,8 +288,9 @@
     (if (fx= i (len seeds)) b (seed-values seeds (fx+ i 1) (put b (i32-vec-ref seeds i) 0.0))))
 
   ;; Construct a boundary only after checking speed and seeds, including blocked seeds.
+  ;; Repeated indices are legal and may outnumber the cells; every entry is still range-checked.
   (def- boundary ((speed f64-vec) (seeds i32-vec)) -> (r/Result f64-vec str)
-    (if (and (fx> (len seeds) 0) (fx<= (len seeds) (len speed)) (speed? speed 0) (seeds? seeds speed 0))
+    (if (and (fx> (len seeds) 0) (speed? speed 0) (seeds? seeds speed 0))
       (r/Ok (seed-values seeds 0 (f64-vec-make (len speed) (absent))))
       (r/Err "fmm: invalid speed or seed set")))
 

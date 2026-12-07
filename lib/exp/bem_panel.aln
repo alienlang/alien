@@ -132,14 +132,19 @@
       -> (values f64 f64 f64 f64 f64 f64)
     (panel-ops ax ay bx by x y pv))
 
+  ;; Signed normal offset measured from the nearer endpoint: beside the far end, the cross product
+  ;; of two long, almost parallel vectors would cancel and leave only rounding noise.
+  (defmacro offset (px py qx qy dx dy ell near-a)
+    `(if ,near-a (f64/ (f64- (f64* ,px ,dy) (f64* ,py ,dx)) ,ell) (f64/ (f64- (f64* ,qx ,dy) (f64* ,qy ,dx)) ,ell)))
+
   ;; Converts the signed local angle and derivatives back to Cartesian coordinates.
   (def- panel-ops ((ax f64) (ay f64) (bx f64) (by f64) (x f64) (y f64) (pv bool))
       -> (values f64 f64 f64 f64 f64 f64)
     (let* ((dx (f64- bx ax)) (dy (f64- by ay)) (ell (hypot dx dy))
            (tx (f64/ dx ell)) (ty (f64/ dy ell)) (nx (f64- ty 0.0)) (ny (f64* -1.0 tx))
-           (px (f64- x ax)) (py (f64- y ay)) (u (dp px py tx ty))
-           (v (dp (f64- x bx) (f64- y by) tx ty))
-           (h (if pv 0.0 (f64/ (f64- (f64* px dy) (f64* py dx)) ell))))
+           (px (f64- x ax)) (py (f64- y ay)) (qx (f64- x bx)) (qy (f64- y by))
+           (u (dp px py tx ty)) (v (dp qx qy tx ty))
+           (h (if pv 0.0 (offset px py qx qy dx dy ell (f64< (f64+ u v) 0.0)))))
       (bind ((s f64) (d f64) (st f64) (sn f64) (dt f64) (dn f64))
         (if (f64> (hypot u h) (f64* 16.0 ell))
           (local-far u h ell 0 0.0 0.0 0.0 0.0 0.0) (local-near u v h ell))
@@ -150,8 +155,8 @@
       -> (values f64 f64 f64)
     (let* ((dx (f64- bx ax)) (dy (f64- by ay)) (ell (hypot dx dy))
            (tx (f64/ dx ell)) (ty (f64/ dy ell)) (px (f64- x ax)) (py (f64- y ay))
-           (h (if pv 0.0 (f64/ (f64- (f64* px dy) (f64* py dx)) ell)))
-           (u (dp px py tx ty)) (v (dp (f64- x bx) (f64- y by) tx ty))
+           (qx (f64- x bx)) (qy (f64- y by)) (u (dp px py tx ty)) (v (dp qx qy tx ty))
+           (h (if pv 0.0 (offset px py qx qy dx dy ell (f64< (f64+ u v) 0.0))))
            (a (hypot u h)) (b (hypot v h))
            (d (if (f64= h 0.0) 0.0 (f64* 0.15915494309189535 (g/geo-atan2 (f64* h ell) (dp h u h v)))))
            (scale (f64* 0.15915494309189535 (f64/ (f64/ ell a) b)))
