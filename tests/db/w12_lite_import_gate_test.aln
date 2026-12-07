@@ -107,7 +107,7 @@
 
 ;; Convert a path like "lib/db/aql.aln" into its full module name "db.aql".
 (def- path->mod-name ((path str)) -> str
-  (let* ((p1 (if (starts-with-p path "lib/db/") (sub path 11 (len path)) path))
+  (let* ((p1 (if (starts-with-p path "lib/db/") (sub path 7 (len path)) path))
          (p2 (if (ends-with-p p1 ".aln") (sub p1 0 (fx- (len p1) 4)) p1)))
     (cat "db." p2)))
 
