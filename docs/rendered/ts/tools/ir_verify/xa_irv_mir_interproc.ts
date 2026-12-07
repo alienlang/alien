@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 69 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 78 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function mapPut(m: any, k: any, v: any): any { const out = new Map(m); out.set(k, v); return out; }
@@ -9,6 +9,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -43,6 +44,10 @@ function al_at(v: any, i: any): any { // at: string -> byte code; negative i cou
 }
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
+  if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
+  return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
@@ -673,8 +678,8 @@ function xavAmirCsTgts(cs: readonly unknown[], acc: unknown): readonly unknown[]
 /**
  * Per-function pre-pass: index one well-formed MIR function entry (kept in `icache` for xav-amir-verify-fn) and fold
  * its argument-liveness block summaries, local live-in mask and MV-count scan into `(masks cfgs mvmap edges)`, and
- * its references to other user functions (direct transfers, lea-rip entry addresses) into `xrefs` as
- * `(fn callees erefs)` (xav-amir-env-callers, xav-env-ungrounded).
+ * its references to other user functions (direct transfers, lea-rip entry addresses) and static closure records into
+ * `xrefs` as `(fn callees erefs crefs)` (xav-amir-env-callers, xav-env-ungrounded, xav-sclo-roots).
  */
 // local
 function xavAmirInterprocFn(fe: unknown, masks: XaiStrIntMap, cfgs: readonly unknown[], mvmap: XaiStrIntMap, edges: readonly unknown[], icache: ReadonlyMap<unknown, unknown>, xrefs: readonly unknown[]): unknown {
@@ -704,11 +709,12 @@ function xavAmirInterprocFn(fe: unknown, masks: XaiStrIntMap, cfgs: readonly unk
   const m0 = (al_truthy(okS) ? xavAmirFnLiveIn(nb, bsum, masks, acyc) : 53199n);
   const initK = ((mk <= 1n) ? 1n : ((mk > 4n) ? ((tcs === null) ? 1n : 4n) : mk));
   const er = nth(9n, idxRes);
+  const cr = nth(10n, idxRes);
   return [mapPut(masks, fnName, m0), (
     (al_truthy(okS) && al_truthy(xavAmirFnHasCalleesP(0n, nb, bsum)))
       ? cons([fnName, nb, bsum, acyc], cfgs)
       : cfgs
-  ), ((initK > 1n) ? mapPut(mvmap, fnName, initK) : mvmap), (((initK > 1n) && (!(tcs === null))) ? cons(cons(fnName, tcs), edges) : edges), mapPut(icache, fnName, idxRes), (((cl === null) && (er === null)) ? xrefs : cons([fnName, cl, er], xrefs))];
+  ), ((initK > 1n) ? mapPut(mvmap, fnName, initK) : mvmap), (((initK > 1n) && (!(tcs === null))) ? cons(cons(fnName, tcs), edges) : edges), mapPut(icache, fnName, idxRes), (((cl === null) && (er === null) && (cr === null)) ? xrefs : cons([fnName, cl, er, cr], xrefs))];
 }
 
 /**
@@ -1088,13 +1094,167 @@ export function xavEnvUngrounded(adjl: readonly unknown[], readers: XaiStrSet): 
 }
 
 /**
+ * True when `lbl` names a static closure record of the user namespace (`xclo_*` / `xclo:*`, bare or behind an object
+ * prefix, xav-amir-user-ns-p).
+ */
+export function xavScloLblP(lbl: unknown): boolean {
+  return (stringp(lbl) ? al_or(xavAmirUserNsP(lbl, "xclo_"), () => xavAmirUserNsP(lbl, "xclo:")) : null);
+}
+
+/**
+ * Index `k` of the `<digits>` that end `lbl` at `n` when its rest from `i` is `lam_t_<digits>` or
+ * `lam_f<digits>_<digits>` (a lifted-lambda record), else -1.
+ */
+// local
+function xavScloLamIdx(lbl: string, i: bigint, n: bigint): bigint {
+  if ((!((al_wrap((i + 5n)) < n) && al_truthy(stringEqAt(lbl, i, "lam_"))))) {
+    return -1n;
+  } else if (al_truthy(stringEqAt(lbl, al_wrap((i + 4n)), "t_"))) {
+    const k = al_wrap((i + 6n));
+    if (((k < n) && (xavAmirDigitEnd(lbl, k, n) === n))) {
+      return k;
+    } else {
+      return -1n;
+    }
+  } else if (al_truthy(stringEqAt(lbl, al_wrap((i + 4n)), "f"))) {
+    const e = xavAmirDigitEnd(lbl, al_wrap((i + 5n)), n);
+    if (((e > al_wrap((i + 5n))) &&
+      (al_wrap((e + 1n)) < n) &&
+      (al_at(lbl, e) === 95n) &&
+      (xavAmirDigitEnd(lbl, al_wrap((e + 1n)), n) === n))) {
+      return al_wrap((e + 1n));
+    } else {
+      return -1n;
+    }
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * Function labels static closure record `lbl` may hold under the compiler's naming (the lambda body and, for an
+ * `xclo_lam_*` record, also the plain `xfn_lam_*` reading, so either spelling is checked), or nil when `lbl` is no
+ * static closure record (xav-sclo-lbl-p).
+ */
+export function xavScloCodeLbls(lbl: unknown): readonly unknown[] {
+  if ((!al_truthy(xavScloLblP(lbl)))) {
+    return null;
+  } else {
+    const p = xavAmirObjpfxLen(lbl);
+    const n = al_len(lbl);
+    const pf = al_sub(lbl, 0n, p);
+    const rest = al_sub(lbl, al_wrap((p + 5n)), n);
+    if (al_truthy(stringEqAt(lbl, p, "xclo:"))) {
+      return [(pf + "xfn:" + rest)];
+    } else {
+      const k = xavScloLamIdx(lbl, al_wrap((p + 5n)), n);
+      const direct = (pf + "xfn_" + rest);
+      if ((k < 0n)) {
+        return [direct];
+      } else {
+        return [(pf + "xfn_lam_" + al_sub(lbl, k, n)), direct];
+      }
+    }
+  }
+}
+
+/** First label of `ls` in `m`, or nil. */
+// local
+function xavScloFirstIn(ls: unknown, m: unknown): unknown {
+  if ((ls === null)) {
+    return null;
+  } else if (m.has(head(ls))) {
+    return head(ls);
+  } else {
+    return xavScloFirstIn(tail(ls), m);
+  }
+}
+
+/**
+ * True when static closure record `lbl` must hold a function of the dump itself: a lifted-lambda record (lambdas are
+ * private to their unit, behind any object prefix) or an unprefixed `xclo_*` record. Only the top-level function
+ * records of another unit (an object prefix, or the exported `xclo:` namespace) may name code outside the dump.
+ */
+// local
+function xavScloSameUnitP(lbl: string): boolean {
+  const p = xavAmirObjpfxLen(lbl);
+  return (
+    al_truthy(stringEqAt(lbl, p, "xclo_"))
+      ? (al_bool((p === 0n)) || al_bool((xavScloLamIdx(lbl, al_wrap((p + 5n)), al_len(lbl)) >= 0n)))
+      : null
+  );
+}
+
+/**
+ * Why the dump may not materialize static closure record `lbl`, or nil: its function (xav-sclo-code-lbls) reads the
+ * closure environment register `env` on entry (`readers`), or it is none of the dump's functions `fns` while the record
+ * is a same-unit one (xav-sclo-same-unit-p) or Tier B (`strict-p`) is on. In Tier A a top-level record of another unit
+ * is that unit's to check (its functions never read the environment unless a verified caller passes one).
+ */
+export function xavScloErr(lbl: unknown, fns: unknown, readers: XaiStrSet, env: string, strictP: boolean): string | null {
+  const cs = xavScloCodeLbls(lbl);
+  const rd = xavScloFirstIn(cs, readers);
+  if ((cs === null)) {
+    return null;
+  } else if ((!(rd === null))) {
+    return ("static closure record " + lbl + " materialized for " + rd + ", which reads " + env + " as its closure environment (its captured slots lie past the 0-capture static record)");
+  } else if (((xavScloFirstIn(cs, fns) === null) && (al_truthy(strictP) || al_truthy(xavScloSameUnitP(lbl))))) {
+    return ("static closure record " + lbl + " of a function this dump does not define");
+  } else {
+    return null;
+  }
+}
+
+/**
+ * First refusal (xav-sclo-err) among the static closure labels `ls` (a function's lea-rip `(idx . lbl)` records when
+ * `pairs`, else its AArch64 transfer and `adr-lbl` targets, of which only static closure records count), or nil.
+ */
+// local
+function xavScloFirstErr(ls: readonly unknown[], pairs: boolean, fns: unknown, readers: XaiStrSet, env: string, strictP: boolean): string | null {
+  if ((ls === null)) {
+    return null;
+  } else {
+    const l = (al_truthy(pairs) ? tail(head(ls)) : head(ls));
+    const e = (
+      (stringp(l) && (stringFind(l, "xclo", 0n) >= 0n))
+        ? xavScloErr(l, fns, readers, env, strictP)
+        : null
+    );
+    if ((e === null)) {
+      return xavScloFirstErr(tail(ls), pairs, fns, readers, env, strictP);
+    } else if (al_truthy(pairs)) {
+      return ("@" + al_str(head(head(ls))) + ": " + e);
+    } else {
+      return (": " + e);
+    }
+  }
+}
+
+/**
+ * Environment roots `roots` (xav-env-ungrounded) plus every function of `refs` (`(fn . labels)` pairs, see
+ * xav-sclo-first-err) that materializes a refused static closure record, mapped to its diagnostic suffix; a function
+ * already rejected as a root keeps that diagnostic (xav-amir-verify-fn, xav-a64-verify-fns-loop report both after
+ * the function's own body verifies).
+ */
+export function xavScloRoots(refs: readonly unknown[], pairs: boolean, fns: unknown, readers: XaiStrSet, env: string, strictP: boolean, roots: unknown): ReadonlyMap<unknown, unknown> {
+  if ((refs === null)) {
+    return roots;
+  } else {
+    const fn = head(head(refs));
+    const e = (roots.has(fn) ? null : xavScloFirstErr(tail(head(refs)), pairs, fns, readers, env, strictP));
+    return xavScloRoots(tail(refs), pairs, fns, readers, env, strictP, ((e === null) ? roots : mapPut(roots, fn, e)));
+  }
+}
+
+/**
  * Module-wide Analysis 1 bounds check fused with the inter-procedural summaries of a dump whose shape and labels
  * passed (xav-amir-dump-pre; `llmaps` its local label maps, `bx` = `(fn-entries code-lbls strict-p)`): (values berr
  * fn-amasks fn-mv-min icache env-callers env-roots), berr nil or the first bounds error (then no summary is used),
  * `icache` each function's xav-index-fn result, reused by xav-amir-verify-fn instead of indexing the function twice,
- * `env-callers` (xav-amir-env-callers) and `env-roots` the r10 readers with no verified producer (xav-env-ungrounded).
+ * `env-callers` (xav-amir-env-callers) and `env-roots` the r10 readers with no verified producer (xav-env-ungrounded,
+ * value t) plus the functions materializing a refused static closure record (xav-sclo-roots, value its diagnostic).
  */
-export function xavAmirComputeInterproc(fents: readonly unknown[], llmaps: readonly unknown[], bx: readonly unknown[]): [string | null, XaiStrIntMap, XaiStrIntMap, ReadonlyMap<unknown, unknown>, XaiStrSet, XaiStrSet] {
+export function xavAmirComputeInterproc(fents: readonly unknown[], llmaps: readonly unknown[], bx: readonly unknown[]): [string | null, XaiStrIntMap, XaiStrIntMap, ReadonlyMap<unknown, unknown>, XaiStrSet, ReadonlyMap<unknown, unknown>] {
   const [berr, masks0, cfgs, mvmap, edges, icache, xrefs] = xavAmirInterprocInit(fents, llmaps, bx, xavAmirArgMasksSeed(fents, new Map()), null, new Map(), null, new Map(), null);
   if ((!(berr === null))) {
     return [berr, new Map(), new Map(), new Map(), new Map(), new Map()];
@@ -1105,7 +1265,19 @@ export function xavAmirComputeInterproc(fents: readonly unknown[], llmaps: reado
         ? masks0
         : xavAmirArgMasksFix(cfgs, masks0, al_wrap((2n + al_wrap((16n * nf)))))
     );
-    return [null, masks, ((edges === null) ? mvmap : xavAmirMvMinFix(edges, mvmap, al_wrap((2n + al_wrap((3n * nf)))))), icache, xavAmirEnvCallers(xrefs, masks, new Map()), xavEnvUngrounded(xavAmirEnvAdjl(fents, xavAmirXrefsMap(xrefs, new Map()), null), xavAmirR10Readers(fents, masks, new Map()))];
+    const readers = xavAmirR10Readers(fents, masks, new Map());
+    return [null, masks, ((edges === null) ? mvmap : xavAmirMvMinFix(edges, mvmap, al_wrap((2n + al_wrap((3n * nf)))))), icache, xavAmirEnvCallers(xrefs, masks, new Map()), xavScloRoots(xavAmirScloRefs(xrefs, null), true, masks, readers, "r10", nth(2n, bx), xavEnvUngrounded(xavAmirEnvAdjl(fents, xavAmirXrefsMap(xrefs, new Map()), null), readers))];
+  }
+}
+
+/** `(fn . crefs)` pairs of the functions of `xrefs` (`(fn callees erefs crefs)`) that materialize static closure records. */
+// local
+function xavAmirScloRefs(xrefs: readonly unknown[], acc: readonly unknown[]): readonly unknown[] {
+  if ((xrefs === null)) {
+    return acc;
+  } else {
+    const x = head(xrefs);
+    return xavAmirScloRefs(tail(xrefs), ((nth(3n, x) === null) ? acc : cons(cons(nth(0n, x), reverse(nth(3n, x))), acc)));
   }
 }
 
@@ -1706,9 +1878,10 @@ function xavA64X9LiveInP(cfg: readonly unknown[], env: XaiStrSet, live: XaiIntSe
 }
 
 /**
- * Liveness CFG `(imap bmap nb l2b addr jt tgts llbls)` of the function entry `fe`, or nil when it is malformed or
+ * Liveness CFG `(imap bmap nb l2b addr jt tgts llbls scl)` of the function entry `fe`, or nil when it is malformed or
  * fails the operand pre-check (xav-a64-verify-fn rejects it then); `tgts` the labels its transfers and `adr-lbl`s name
- * (xav-a64-fn-tgts), and the whole CFG is reused by xav-a64-verify-fn instead of indexing the function twice.
+ * and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
+ * xav-a64-verify-fn instead of indexing the function twice.
  */
 // local
 function xavA64X9Cfg(fe: unknown): readonly unknown[] {
@@ -1724,7 +1897,7 @@ function xavA64X9Cfg(fe: unknown): readonly unknown[] {
       const ix = xavA64IndexLoop(insts, 0n, 0n, 0n, null, null, new Map(), new Map());
       const bmap = vec(...(nth(0n, ix)));
       const l2b = nth(1n, ix);
-      const [addr, tgts] = xavA64AddrTgts(imap, 0n, n, l2b, nth(0n, fe), null, null);
+      const [addr, tgts, scl] = xavA64AddrTgts(imap, 0n, n, l2b, nth(0n, fe), null, null, null);
       return [
         imap,
         bmap,
@@ -1733,23 +1906,24 @@ function xavA64X9Cfg(fe: unknown): readonly unknown[] {
         addr,
         xavA64JtBlks(((xavListLen(fe) >= 6n) ? nth(5n, fe) : null), l2b, null),
         tgts,
-        nth(2n, ix)
+        nth(2n, ix),
+        reverse(scl)
       ];
     }
   }
 }
 
 /**
- * One walk over `imap[i..n)` (function `fn`): (values addr tgts), `addr` the blocks of the local labels that `adr-lbl` /
- * `adr-lbl-add` take the address of (catch handlers, xav-a64-x9-succs) and `tgts` the labels other than `fn` that the
- * transfers (b, bl, b.cond, cbz/cbnz, tbz/tbnz) and `adr-lbl`s name: the functions whose x9 summary can change this
- * function's (its callees and rt_tail_guard targets), and the references that give a function a verified caller
- * (xav-a64-env-roots).
+ * One walk over `imap[i..n)` (function `fn`): (values addr tgts scl), `addr` the blocks of the local labels that
+ * `adr-lbl` / `adr-lbl-add` take the address of (catch handlers, xav-a64-x9-succs), `tgts` the labels other than `fn`
+ * that the transfers (b, bl, b.cond, cbz/cbnz, tbz/tbnz) and `adr-lbl`s name: the functions whose x9 summary can change
+ * this function's (its callees and rt_tail_guard targets), and the references that give a function a verified caller
+ * (xav-a64-env-roots), and `scl` the static closure records (`xclo_*` / `xclo:*`) the `adr-lbl`s name (xav-sclo-roots).
  */
 // local
-function xavA64AddrTgts(imap: readonly unknown[], i: bigint, n: bigint, l2b: XaiStrIntMap, fn: string, addr: readonly unknown[], tgts: readonly unknown[]): unknown {
+function xavA64AddrTgts(imap: readonly unknown[], i: bigint, n: bigint, l2b: XaiStrIntMap, fn: string, addr: readonly unknown[], tgts: readonly unknown[], scl: readonly unknown[]): unknown {
   if ((i >= n)) {
-    return [addr, tgts];
+    return [addr, tgts, scl];
   } else {
     const ins = al_at(imap, i);
     const op = head(ins);
@@ -1779,11 +1953,8 @@ function xavA64AddrTgts(imap: readonly unknown[], i: bigint, n: bigint, l2b: Xai
         }
       }
     })();
-    return xavA64AddrTgts(imap, al_wrap((i + 1n)), n, l2b, fn, (
-      ((al_eq(op, sym("adr-lbl")) || al_eq(op, sym("adr-lbl-add"))) && l2b.has(xavLblKey(l)))
-        ? cons((l2b.get(xavLblKey(l)) ?? null), addr)
-        : addr
-    ), ((stringp(l) && (!(al_equal(l, fn)))) ? cons(l, tgts) : tgts));
+    const adr = (al_eq(op, sym("adr-lbl")) || al_eq(op, sym("adr-lbl-add")));
+    return xavA64AddrTgts(imap, al_wrap((i + 1n)), n, l2b, fn, ((al_truthy(adr) && l2b.has(xavLblKey(l))) ? cons((l2b.get(xavLblKey(l)) ?? null), addr) : addr), ((stringp(l) && (!(al_equal(l, fn)))) ? cons(l, tgts) : tgts), ((al_truthy(adr) && stringp(l) && (stringFind(l, "xclo", 0n) >= 0n)) ? cons(l, scl) : scl));
   }
 }
 
@@ -1856,16 +2027,29 @@ function xavA64EnvCfgsLoop(fents: readonly unknown[], cfgs: readonly unknown[], 
 /**
  * Environment readers of an AArch64 dump with no verified producer (xav-env-ungrounded over the liveness CFGs `cfgs`,
  * whose targets are the labels each function transfers to or takes the address of; `env` the x9 readers of
- * xav-a64-env-fix-rounds), as on x86-64.
+ * xav-a64-env-fix-rounds), value t, plus the functions whose `adr-lbl` / `adr-lbl-add` name a refused static closure
+ * record (xav-sclo-roots over each CFG's `scl`, value its diagnostic), as on x86-64.
  */
-export function xavA64EnvRoots(cfgs: readonly unknown[], env: XaiStrSet): XaiStrSet {
-  return xavEnvUngrounded(xavListFold(
+export function xavA64EnvRoots(cfgs: readonly unknown[], env: XaiStrSet, strictP: boolean): ReadonlyMap<unknown, unknown> {
+  const adjl = xavListFold(
     ((acc: readonly unknown[], c: any): readonly unknown[] => {
       return cons(cons(head(c), (pairp(tail(c)) ? nth(6n, tail(c)) : null)), acc);
     }),
     null,
     cfgs
-  ), xavListFold(
+  );
+  const refs = xavListFold(
+    ((acc: readonly unknown[], c: any): readonly unknown[] => {
+      if ((pairp(tail(c)) && pairp(nth(8n, tail(c))))) {
+        return cons(cons(head(c), nth(8n, tail(c))), acc);
+      } else {
+        return acc;
+      }
+    }),
+    null,
+    cfgs
+  );
+  const readers = xavListFold(
     ((acc: XaiStrSet, c: any): XaiStrSet => {
       if (al_truthy(xavA64EnvFnP(head(c), env))) {
         return mapPut(acc, head(c), true);
@@ -1875,7 +2059,8 @@ export function xavA64EnvRoots(cfgs: readonly unknown[], env: XaiStrSet): XaiStr
     }),
     new Map(),
     cfgs
-  ));
+  );
+  return xavScloRoots(refs, null, env, readers, "x9", strictP, xavEnvUngrounded(adjl, readers));
 }
 
 /**

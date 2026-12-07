@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 163 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_check_call_ext_args/2, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_battrs_has_handler_p/1, xav_air_all_val_params_p/1, xav_air_parse_blocks_loop/7, xav_air_check_tgt_list/8, xav_air_collect_inst_blk_refs/2, xav_air_partition_inst_blk_refs/3, xav_air_build_cfg_loop/7, xav_air_add_preds/3, xav_air_inter_keys/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_step_bound/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_count_ptr_vals/3, xav_air_op_rows/0, xav_air_build_op_map/2, xav_air_tc_slot_rows/0, xav_air_tc_slot_row/2, xav_air_builtin_clo_names/0, xav_air_build_str_set/2, xav_air_bi_alias_p/1, xav_air_var_opnd_p/1, xav_air_valid_ty_p/1, xav_air_raw_int_ty_p/1, xav_air_bitcast_bytes/1, xav_air_ty_in_p/2, xav_air_ty_name/1, xav_air_opnd_ty/2, xav_air_nth_opnd/2, xav_air_opnd_in_err/4, xav_air_opnds_in_err/5, xav_air_dst1_err/3, xav_air_dsts_in_err/3, xav_air_no_dst_err/2, xav_air_dsts_valid_err/2, xav_air_has_ptr_dst_p/1, xav_air_lead_ty/1, xav_air_after_ty/1, xav_air_kind_opnd_p/1, xav_air_struct_kind/2, xav_air_sym_opnd_p/1, xav_air_int_imm_p/1, xav_air_op_family_p/2, xav_air_type0_op_p/1, xav_air_mem_load_op_p/1, xav_air_mem_base_op_p/1, xav_air_raw_int_op_p/1, xav_air_ovf_op_p/1, xav_air_int_cmp_op_p/1, xav_air_h_pred_op_p/1, xav_air_h_val_op_p/1, xav_air_mem_base/1, xav_air_has_ptr_type_arg_p/1, xav_air_mem_value_err/5, xav_air_mem_typing_err/4, xav_air_tc_slot_name/1, xav_air_tc_idx_err/5, xav_air_tc_store_val_err/5, xav_air_tc_typing_err/4, xav_air_conv_typing_err/4, xav_air_l_misc_typing_err/4, xav_air_l_typing_err/4, xav_air_h_typing_err/4, xav_air_v_typing_err/4, xav_air_opnds_match_err/6, xav_air_dsts_match_err/3, xav_air_callee_name/1, xav_air_direct_sig/3, xav_air_all_val_tys_p/1, xav_air_ext_args_err/5, xav_air_ext_call_typing_err/4, xav_air_call_typing_err/5, xav_air_clo_new_err/4, xav_air_op_typing_err/6, xav_air_ptr_opnd_pos_ok_p/3, xav_air_ptr_opnds_err/5, xav_air_ptr_dst_ok_p/2, xav_air_clauses_ffi_cap_p/1, xav_air_fn_has_ffi_cap_p/1, xav_air_check_inst_types/3, xav_air_edges_types_err/5, xav_air_has_ty_p/2, xav_air_ret_guard_kind_p/1, xav_air_clause_attr/2, xav_air_rt_returns_val_p/2, xav_air_tailcall_types_err/4, xav_air_check_term_types/3, xav_air_check_blks_types/3, xav_air_check_insts_types/3, xav_air_pair_tys/2, xav_air_blk_param_tys/2, xav_air_result_tys/2, xav_air_sig_tys_err/2, xav_air_blk_params_valid_err/2, xav_air_fn_sig_err/4, xav_air_collect_sigs/2, xav_air_mod_privileged_p/1, xav_air_items_privileged_p/1, xav_air_verify_fn_form/3, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/4, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_air_verify_mod_opts/2]).
+-export([xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_check_call_ext_args/2, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_battrs_has_handler_p/1, xav_air_all_val_params_p/1, xav_air_parse_blocks_loop/7, xav_air_check_tgt_list/8, xav_air_collect_inst_blk_refs/2, xav_air_partition_inst_blk_refs/3, xav_air_build_cfg_loop/7, xav_air_add_preds/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_step_bound/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_count_ptr_vals/1, xav_air_op_rows/0, xav_air_build_op_map/2, xav_air_tc_slot_rows/0, xav_air_tc_slot_row/2, xav_air_builtin_clo_names/0, xav_air_build_str_set/2, xav_air_bi_alias_p/1, xav_air_var_opnd_p/1, xav_air_valid_ty_p/1, xav_air_raw_int_ty_p/1, xav_air_bitcast_bytes/1, xav_air_ty_in_p/2, xav_air_ty_name/1, xav_air_opnd_ty/2, xav_air_nth_opnd/2, xav_air_opnd_in_err/4, xav_air_opnds_in_err/5, xav_air_dst1_err/3, xav_air_dsts_in_err/3, xav_air_no_dst_err/2, xav_air_dsts_valid_err/2, xav_air_has_ptr_dst_p/1, xav_air_lead_ty/1, xav_air_after_ty/1, xav_air_kind_opnd_p/1, xav_air_struct_kind/2, xav_air_sym_opnd_p/1, xav_air_int_imm_p/1, xav_air_op_family_p/2, xav_air_type0_op_p/1, xav_air_mem_load_op_p/1, xav_air_mem_base_op_p/1, xav_air_raw_int_op_p/1, xav_air_ovf_op_p/1, xav_air_int_cmp_op_p/1, xav_air_h_pred_op_p/1, xav_air_h_val_op_p/1, xav_air_mem_base/1, xav_air_has_ptr_type_arg_p/1, xav_air_mem_value_err/5, xav_air_mem_typing_err/4, xav_air_tc_slot_name/1, xav_air_tc_idx_err/5, xav_air_tc_store_val_err/5, xav_air_tc_typing_err/4, xav_air_conv_typing_err/4, xav_air_l_misc_typing_err/4, xav_air_l_typing_err/4, xav_air_h_typing_err/4, xav_air_v_typing_err/4, xav_air_opnds_match_err/6, xav_air_dsts_match_err/3, xav_air_callee_name/1, xav_air_direct_sig/3, xav_air_all_val_tys_p/1, xav_air_ext_args_err/5, xav_air_ext_call_typing_err/4, xav_air_call_typing_err/5, xav_air_clo_new_err/4, xav_air_op_typing_err/6, xav_air_ptr_opnd_pos_ok_p/3, xav_air_ptr_opnds_err/5, xav_air_ptr_dst_ok_p/2, xav_air_clauses_ffi_cap_p/1, xav_air_fn_has_ffi_cap_p/1, xav_air_check_inst_types/3, xav_air_edges_types_err/5, xav_air_has_ty_p/2, xav_air_ret_guard_kind_p/1, xav_air_clause_attr/2, xav_air_rt_returns_val_p/2, xav_air_tailcall_types_err/4, xav_air_check_term_types/3, xav_air_check_blks_types/3, xav_air_check_insts_types/3, xav_air_pair_tys/2, xav_air_blk_param_tys/2, xav_air_result_tys/2, xav_air_sig_tys_err/2, xav_air_blk_params_valid_err/2, xav_air_fn_sig_err/4, xav_air_collect_sigs/2, xav_air_mod_privileged_p/1, xav_air_items_privileged_p/1, xav_air_verify_fn_form/3, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/4, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_air_verify_mod_opts/2]).
 
 %% Normalize symbol/string identifier to lowercase string (nil for non-ident)
 xav_air_id(X) ->
@@ -728,22 +728,15 @@ xav_air_add_preds(Sids, FromB, PredsM) ->
             xav_air_add_preds(al_cdr(Sids), FromB, al_put(PredsM, Sb, al_cons(FromB, Cur)))
     end.
 
-%% Remove keys absent from the other dominator set, reusing unchanged trie nodes.
-% -spec xav_air_inter_keys(xai_int_list(), xai_int_set(), xai_int_set()) -> xai_int_set().
-xav_air_inter_keys(Ks, B, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
+%% `small` minus the keys absent from the other dominator set `big`, reusing unchanged trie nodes: an unordered
+%% zero-allocation traversal (map-fold), since a set intersection does not depend on the visiting order.
+% local
+% -spec xav_air_inter_set(xai_int_set(), xai_int_set()) -> xai_int_set().
+xav_air_inter_set(Small, Big) ->
+    al_map_fold(fun(Acc, K, _V) -> case maps:is_key(K, Big) of
         true -> Acc;
-        false ->
-            Key = al_car(Ks),
-            xav_air_inter_keys(
-                al_cdr(Ks),
-                B,
-                case maps:is_key(Key, B) of
-                    true -> Acc;
-                    false -> maps:remove(Key, Acc)
-                end
-            )
-    end.
+        false -> maps:remove(K, Acc)
+    end end, Small, Small).
 
 %% Intersect the smaller dominator set with the larger one without rebuilding it.
 % -spec xav_air_map_inter(xai_int_set(), xai_int_set()) -> xai_int_set().
@@ -751,8 +744,8 @@ xav_air_map_inter(A, B) ->
     case (A =:= B) of
         true -> A;
         false -> case (al_len(A) =< al_len(B)) of
-            true -> xav_air_inter_keys(maps:keys(A), B, A);
-            false -> xav_air_inter_keys(maps:keys(B), A, B)
+            true -> xav_air_inter_set(A, B);
+            false -> xav_air_inter_set(B, A)
         end
     end.
 
@@ -1378,22 +1371,15 @@ xav_air_index_blks_m(Blks, M) ->
         false -> xav_air_index_blks_m(al_cdr(Blks), al_put(M, al_nth(0, al_car(Blks)), al_car(Blks)))
     end.
 
-%% Count the SSA values declared `ptr`. The P1 merge only unions the live, poisoned and untagged sets (all ptr
-%% names), so each block's in-state grows at most 3x this many times: the worklist budget scales with it.
-% -spec xav_air_count_ptr_vals(xai_str_list(), xai_str_str_map(), integer()) -> integer().
-xav_air_count_ptr_vals(Ks, ValTy, Acc) ->
-    case (Ks =:= nil orelse Ks =:= []) of
-        true -> Acc;
-        false ->
-            xav_air_count_ptr_vals(
-                al_cdr(Ks),
-                ValTy,
-                case (al_map_get_or(ValTy, al_car(Ks), nil) =:= "ptr") of
-                    true -> al_wrap((Acc + 1));
-                    false -> Acc
-                end
-            )
-    end.
+%% Count the SSA values declared `ptr` (an unordered map-fold: a count needs no sorted key list). The P1 merge only
+%% unions the live, poisoned and untagged sets (all ptr names), so each block's in-state grows at most 3x this many
+%% times: the worklist budget scales with it.
+% -spec xav_air_count_ptr_vals(xai_str_str_map()) -> integer().
+xav_air_count_ptr_vals(ValTy) ->
+    al_map_fold(fun(Acc, _K, V) -> case (V =:= "ptr") of
+        true -> al_wrap((Acc + 1));
+        false -> Acc
+    end end, 0, ValTy).
 
 %% AIR op table mirrored from xa-air-op-info (src/xa_air.aln): (name min-args max-args privileged-p); max -1 = unbounded.
 %% One deliberate difference: the C calls call.ext and call.ext.raw (privileged in the compiler, whose FFI lowering
@@ -4309,7 +4295,7 @@ xav_air_verify_fn_form(Fform, FnEffMap, Menv) ->
                                                                     false -> BlkM = xav_air_index_blks_m(Blks, #{}),
                                                                     EDefd = xav_air_p1_add_param_ptrs(Fparams, #{}),
                                                                     In0 = al_put(#{}, 0, [EDefd, #{}, #{}]),
-                                                                    P1Steps = xav_air_p1_step_bound(xav_list_len(Blks), xav_air_count_ptr_vals(maps:keys(ValTy), ValTy, 0)),
+                                                                    P1Steps = xav_air_p1_step_bound(xav_list_len(Blks), xav_air_count_ptr_vals(ValTy)),
                                                                     P1Err = xav_air_p1_wl_loop([0], BlkM, B2i, FnEffMap, In0, FnName, P1Steps),
                                                                     case (not (P1Err =:= nil orelse P1Err =:= [])) of
                                                                         true -> {values, nil, P1Err};
@@ -4582,6 +4568,10 @@ al_map_get_or(M, K, D) when is_map(M) ->
         error -> D
     end;
 al_map_get_or(_, _, _) -> erlang:error(badarg).
+
+al_map_fold(Fn, Init, M) when is_function(Fn, 3), is_map(M) ->
+    maps:fold(fun(K, V, Acc) -> Fn(Acc, K, V) end, Init, M);
+al_map_fold(_, _, _) -> erlang:error(badarg).
 
 al_list_head_or(nil, D) -> D;
 al_list_head_or([], D) -> D;

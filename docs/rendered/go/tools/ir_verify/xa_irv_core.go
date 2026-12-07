@@ -2464,9 +2464,10 @@ func xavInstNeedsCfiP(ins []any, op int64) bool {
 
 // Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, packed
 // need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`, bit 2 = the static CFI sink flag `need-cfi`,
-// xav-inst-needs-cfi-p) and the user function entries whose exact address a lea-rip takes (`erefs`), without
-// intermediate `bstarts`/`l2i`/`i2b` sorting.
-func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm bool, bacc []any, l2b XaiStrIntMap, llist []any, nfBits int64, erefs []any) []any {
+// xav-inst-needs-cfi-p), the user function entries whose exact address a lea-rip takes (`erefs`) and the
+// `(idx . lbl)` static closure records it takes (`crefs`, xav-sclo-roots), without intermediate
+// `bstarts`/`l2i`/`i2b` sorting.
+func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm bool, bacc []any, l2b XaiStrIntMap, llist []any, nfBits int64, erefs []any, crefs []any) []any {
 	if (insts == nil) {
 		hasTail := (curStart < idx)
 		bacc2 := func() any { if alTruthy(hasTail) { return alCons(alCons(curStart, idx), bacc) }; return bacc }()
@@ -2481,6 +2482,7 @@ func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm b
 			(!((nfBits & 2) == 0)),
 			(!((nfBits & 4) == 0)),
 			erefs,
+			crefs,
 		}
 	} else {
 		ins := alHead(insts)
@@ -2496,11 +2498,9 @@ func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm b
 		nf1 := func() any { if (((nfBits & 1) == 0) && alTruthy(xavInstNeedsUbndP(ins, op))) { return (nfBits | 1) }; return nfBits }()
 		nf2 := func() any { if (((nf1 & 2) == 0) && alTruthy(xavInstNeedsPtr60P(ins, op))) { return (nf1 | 2) }; return nf1 }()
 		nf3 := func() any { if (((nf2 & 4) == 0) && alTruthy(xavInstNeedsCfiP(ins, op))) { return (nf2 | 4) }; return nf2 }()
+		lrip := ((op == 15) && pairp(alTail(ins)) && pairp(alTail(alTail(ins))) && stringp(xavI2(ins)))
 		er1 := func() any {
-			if ((op == 15) &&
-				pairp(alTail(ins)) &&
-				pairp(alTail(alTail(ins))) &&
-				stringp(xavI2(ins)) &&
+			if (alTruthy(lrip) &&
 				(stringFind(xavI2(ins), "xfn", 0) >= 0) &&
 				(alTruthy(xavAmirUserNsP(xavI2(ins), "xfn_")) || alTruthy(xavAmirUserNsP(xavI2(ins), "xfn:")))) {
 				return alCons(xavI2(ins), erefs)
@@ -2508,15 +2508,36 @@ func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm b
 				return erefs
 			}
 		}()
-		return xavIndexFnLoop(alTail(insts), alWrap((idx + 1)), cs1, nb1, termP, bacc1, l2b1, llist1, nf3, er1)
+		cr1 := func() any {
+			if (alTruthy(lrip) &&
+				(stringFind(xavI2(ins), "xclo", 0) >= 0) &&
+				alTruthy(xavScloLblP(xavI2(ins)))) {
+				return alCons(alCons(idx, xavI2(ins)), crefs)
+			} else {
+				return crefs
+			}
+		}()
+		return xavIndexFnLoop(
+			alTail(insts),
+			alWrap((idx + 1)),
+			cs1,
+			nb1,
+			termP,
+			bacc1,
+			l2b1,
+			llist1,
+			nf3,
+			er1,
+			cr1,
+		)
 	}
 }
 
 // Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, `need-ubnd`, `need-ptr60`, the
-// static CFI sink flag and the lea-rip user entry references (xav-index-fn-loop) in one pass:
-// (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs).
+// static CFI sink flag, the lea-rip user entry references and the lea-rip static closure records (xav-index-fn-loop)
+// in one pass: (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs crefs).
 func xavIndexFn(insts []any) []any {
-	res := xavIndexFnLoop(insts, 0, 0, 0, nil, nil, map[any]any{}, nil, 0, nil)
+	res := xavIndexFnLoop(insts, 0, 0, 0, nil, nil, map[any]any{}, nil, 0, nil, nil)
 	return []any{
 		nth(0, res),
 		alApply(vec, insts),
@@ -2528,6 +2549,7 @@ func xavIndexFn(insts []any) []any {
 		nth(6, res),
 		nth(7, res),
 		nth(8, res),
+		nth(9, res),
 	}
 }
 

@@ -2447,7 +2447,7 @@ def xav_amir_wl_loop(wl: XaiIntList, nb: int, bmap: XaiBlkVec, imap: XaiInstVec,
                     )(xav_amir_cempty_blk(imap, s, e, l2b, nb1, out_st))
                 )
                 ok_p, is2, wl2, err_p = (
-    (None, in_states, rem, (fn_name + "@" + str(al_wrap((e - 1))) + ": jump back to the entry of a function that reads r10 as its closure" + " environment with an r10 that is not a guarded closure"))
+    (None, in_states, rem, (fn_name + "@" + str(al_wrap((e - 1))) + ": jump back to the entry of a function that reads r10 as its closure" + " environment with an r10 that is not a guarded closure (or is a static closure record)"))
     if ((not al_num_eq((need & 4), 0)) and (not al_truthy(xav_amir_entry_edges_ok_p(all_edges))))
     else xav_amir_prop_edges(all_edges, in_states, rem, fn_name)
 )
@@ -2563,8 +2563,9 @@ def xav_amir_fn_bounds_err(fent, ll, fn_entries: XaiStrSet, code_lbls: XaiStrSet
 
 # Verify one AIR-lowered x86-64 MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])` that already
 # passed the module-wide Analysis 1 pre-pass (xav-amir-fn-bounds-err in xav-amir-compute-interproc). A function
-# that reads r10 on entry with no verified producer of its environment (xav-env-ungrounded, rt-tbls slot 11) is
-# rejected once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
+# that reads r10 on entry with no verified producer of its environment (xav-env-ungrounded, rt-tbls slot 11 value t)
+# or that materializes a refused static closure record (xav-sclo-roots, slot 11 value its diagnostic) is rejected
+# once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
 # (xav-inst-needs-cfi-p) or a direct transfer into an r10-reading closure body (rt-tbls slot 10); any other function
 # runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults.
 def xav_amir_verify_fn(fent, fn_entries: XaiStrSet, rt_tbls: list[Any], code_lbls: XaiStrSet):
@@ -2589,7 +2590,7 @@ def xav_amir_verify_fn(fent, fn_entries: XaiStrSet, rt_tbls: list[Any], code_lbl
         need_ptr60 = nth(7, idx_res)
         cd0 = (72057594037927936 if al_truthy(need_ptr60) else 0)
         cfi_p = (al_bool((not (nth(8, idx_res) is None))) or al_bool((fn_name in xav_rt_tbl(rt_tbls, 10, {}))))
-        root_p = al_bool((fn_name in xav_rt_tbl(rt_tbls, 11, {})))
+        root_v = al_map_get_or(xav_rt_tbl(rt_tbls, 11, {}), fn_name, None)
         need = (((1 if al_truthy(nth(6, idx_res)) else 0) | (2 if al_truthy(cfi_p) else 0)) | (4 if al_truthy(xav_amir_env_reader_p(fn_name, rt_tbls)) else 0))
         in0 = map_put({}, 0, (
             xav_amir_st_cfi(
@@ -2626,10 +2627,12 @@ def xav_amir_verify_fn(fent, fn_entries: XaiStrSet, rt_tbls: list[Any], code_lbl
             ((True, "OK", n) if al_truthy(ok) else (None, msg, n))
     )(*(xav_amir_wl_loop([0], nb, bmap, imap, llist, l2b, in0, fn_name, meta_ngc, rt_tbls, code_lbls, None, {}, {}, {}, 40000, xav_amir_copy_eq(n, nb, bmap, imap, llist, l2b, fn_name, None, {}), need, {})))
 )
-        if (al_truthy(vok) and al_truthy(root_p)):
-            return (None, (fn_name + ": root entrypoint reads r10 as its closure environment on entry, but no verified" + " caller in this dump passes it one (no function that does not read r10 itself reaches it through" + " direct transfers or entry addresses)"), vn)
-        else:
+        if ((not al_truthy(vok)) or (root_v is None)):
             return (vok, vmsg, vn)
+        elif stringp(root_v):
+            return (None, (fn_name + root_v), vn)
+        else:
+            return (None, (fn_name + ": root entrypoint reads r10 as its closure environment on entry, but no verified" + " caller in this dump passes it one (no function that does not read r10 itself reaches it" + " through direct transfers or entry addresses)"), vn)
 
 # Record the jump-table metadata names of `jtbls` (function `fname`) in `owners`: (values owners err), err the first
 # table name already defined by any function.
