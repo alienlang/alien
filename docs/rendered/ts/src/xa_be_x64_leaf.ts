@@ -30,6 +30,14 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
+}
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /**
@@ -972,7 +980,25 @@ export function xaBeX64LeafEmitInsts(xs: unknown, lm: unknown, conv: unknown, de
     } else if ((!(al_truthy(xaBeX64LeafMinsOkP(ins, lm))))) {
       return sym("fail");
     } else if (al_equal(op, 21n)) {
-      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, cons(ins, xaRevPrepend(conv, acc)));
+      const acc1 = (
+        (al_equal(conv, [[36n, 0n, 3n]]) && pairp(acc))
+          ? (() => {
+            const prev = head(acc);
+            if ((al_equal(prev, [27n, 0n, 0n]) || al_equal(prev, [163n, 0n, 0n]))) {
+              return acc;
+            } else if ((pairp(prev) &&
+              al_equal(head(prev), 4n) &&
+              al_equal(nth(1n, prev), 0n) &&
+              numberp(nth(2n, prev)) &&
+              ((nth(2n, prev) & 7n) === 0n))) {
+              return cons([4n, 0n, al_div(nth(2n, prev), 8n)], tail(acc));
+            } else {
+              return xaRevPrepend(conv, acc);
+            }
+          })()
+          : xaRevPrepend(conv, acc)
+      );
+      return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, cons(ins, acc1));
     } else if ((al_equal(op, 7n) || al_equal(op, 8n))) {
       return xaBeX64LeafEmitInsts(tail(xs), lm, conv, true, cons([7n, (lm.get(nth(1n, ins)) ?? null)], acc));
     } else if ((al_equal(op, 5n) || al_equal(op, 6n))) {

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 207 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -366,7 +366,7 @@ function xaAirOptGvnOpP(op, hi) {
       return (
         (c0 === 108n)
           ? al_or(
-            ((c2 === 97n) ? al_equal(op, "l.and") : ((c2 === 101n) ? al_equal(op, "l.eq") : ((c2 === 102n) ? al_equal(op, "l.fix.word") : ((c2 === 103n) ? (al_equal(op, "l.gt") || al_equal(op, "l.ge")) : ((c2 === 108n) ? (al_equal(op, "l.load.imm") || al_equal(op, "l.load")) : ((c2 === 110n) ? al_equal(op, "l.ne") : ((c2 === 117n) ? al_equal(op, "l.ult") : ((c2 === 118n) ? al_equal(op, "l.val.bits") : null)))))))),
+            ((c2 === 97n) ? al_equal(op, "l.and") : ((c2 === 101n) ? al_equal(op, "l.eq") : ((c2 === 102n) ? al_equal(op, "l.fix.word") : ((c2 === 103n) ? (al_equal(op, "l.gt") || al_equal(op, "l.ge")) : ((c2 === 105n) ? al_equal(op, "l.i64.to.ptr") : ((c2 === 108n) ? (al_equal(op, "l.load.imm") || al_equal(op, "l.load")) : ((c2 === 110n) ? al_equal(op, "l.ne") : ((c2 === 117n) ? al_equal(op, "l.ult") : ((c2 === 118n) ? al_equal(op, "l.val.bits") : null))))))))),
             () => xaAirOptGvnArithOpP(op)
           )
           : null
@@ -517,7 +517,19 @@ function xaAirOptGvnKey(op, args, attrs, hi, valtbl) {
   const b = head(tail(args));
   const atag = xaAirVOpTag(a);
   const btag = xaAirVOpTag(b);
-  if ((pairp(args) &&
+  if (((!al_truthy(hi)) && al_equal(op, "l.i64.to.ptr"))) {
+    if ((pairp(args) && (tail(args) === null) && al_eq(atag, sym("var")))) {
+      if ((attrs === null)) {
+        return ("#l.i64.to.ptr|0|" + xaAirVOpArg1(a));
+      } else if (al_equal(attrs, [["cap", "ffi"]])) {
+        return ("#l.i64.to.ptr|ffi|" + xaAirVOpArg1(a));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  } else if ((pairp(args) &&
     (tail(args) === null) &&
     al_eq(atag, sym("var")) &&
     (al_truthy(hi) || (!al_truthy(xaAirOptGvnArithOpP(op)))))) {
@@ -4564,5 +4576,120 @@ function xaAirOptLMod(lmod) {
     const fns = xaAirLFixEffectsOpts(fns1, privP);
     return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)));
   }
+}
+
+/** Computes constant byte offset `k * sc + disp` when `idx` is a constant i64 and result fits signed 32-bit. */
+// local
+function xaAirOptLIdxConstDisp(idxOp, scOp, dispOp, ci64M) {
+  const kc = xaAirOptLOpConstI64(idxOp, ci64M);
+  if (((kc === null) || (!(al_eq(xaAirVOpTag(scOp), sym("imm-i")))))) {
+    return null;
+  } else {
+    const k = tail(kc);
+    const sc = xaAirVOpArg1(scOp);
+    const d = (
+      (dispOp === null)
+        ? 0n
+        : (al_eq(xaAirVOpTag(dispOp), sym("imm-i")) ? xaAirVOpArg1(dispOp) : null)
+    );
+    if (((d === null) ||
+      (!numberp(k)) ||
+      (!numberp(sc)) ||
+      (!numberp(d)) ||
+      (k < -2147483648n) ||
+      (k > 2147483647n) ||
+      (sc < 1n) ||
+      (sc > 8n))) {
+      return null;
+    } else {
+      const comb = ((k * sc) + d);
+      if (((comb >= -2147483648n) && (comb <= 2147483647n))) {
+        return cons(true, comb);
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** Folds `(l.loadx (type T) base (i k) (i sc) [(i d)])` to `(l.load (type T) base (i k*sc+d))`. */
+function xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M) {
+  const n = xaListLen(args);
+  if (((n < 4n) || (n > 5n) || (!(al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-type")))))) {
+    return null;
+  } else {
+    const c = xaAirOptLIdxConstDisp(nth(2n, args), nth(3n, args), ((n === 5n) ? nth(4n, args) : null), ci64M);
+    if ((c === null)) {
+      return null;
+    } else {
+      return xaAirMkInst(
+        dsts,
+        "l.load",
+        [nth(0n, args), nth(1n, args), [sym("imm-i"), tail(c)]],
+        facts,
+        isrc,
+        attrs
+      );
+    }
+  }
+}
+
+/** Folds `(l.storex (type T) base (i k) (i sc) [(i d)] val)` to `(l.store (type T) base (i k*sc+d) val)`. */
+function xaAirOptLFoldStorexInst(args, facts, isrc, attrs, ci64M) {
+  const n = xaListLen(args);
+  if (((n < 5n) || (n > 6n) || (!(al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-type")))))) {
+    return null;
+  } else {
+    const c = xaAirOptLIdxConstDisp(nth(2n, args), nth(3n, args), ((n === 6n) ? nth(4n, args) : null), ci64M);
+    const valOp = ((n === 6n) ? nth(5n, args) : nth(4n, args));
+    if ((c === null)) {
+      return null;
+    } else {
+      return xaAirMkInst(
+        null,
+        "l.store",
+        [nth(0n, args), nth(1n, args), [sym("imm-i"), tail(c)], valOp],
+        facts,
+        isrc,
+        attrs
+      );
+    }
+  }
+}
+
+/** Handles void instructions in `xa-air-opt-l-sr-insts`: tracks f64 box stores, folds const-idx `l.storex` -> `l.store`. */
+function xaAirOptLSrVoidInst(insts, i, n, valtbl, blocks, tag0M, ci64M, cb1M, notB1M, defM, subst, ext, tmpId, acc, chg, iop, iargs, ifacts, isrc, iattrs, ins, subChg, fit61M, allocM, fstoreM) {
+  const opstr = (stringp(iop) ? iop : al_str(iop));
+  const nalloc = (
+    al_equal(opstr, "h.case")
+      ? mapPut(((allocM === null) ? new Map() : allocM), "__hcase__", true)
+      : allocM
+  );
+  const nfstore = (al_equal(opstr, "l.store") ? xaAirOptLUpdateFstore(iargs, valtbl, nalloc) : (((!(fstoreM === null)) && al_truthy(xaAirOptLSrKillsMemP(ins))) ? null : fstoreM));
+  const next = ((al_eq(nfstore, fstoreM) && al_eq(nalloc, allocM)) ? ext : [fit61M, nalloc, nfstore]);
+  const sxf = (
+    al_equal(opstr, "l.storex")
+      ? xaAirOptLFoldStorexInst(iargs, ifacts, isrc, iattrs, ci64M)
+      : null
+  );
+  const ins1 = ((sxf === null) ? ins : sxf);
+  const schg1 = (al_truthy(subChg) ? subChg : al_bool((!(sxf === null))));
+  return xaAirOptLSrInsts(
+    insts,
+    al_wrap((i + 1n)),
+    n,
+    valtbl,
+    blocks,
+    tag0M,
+    ci64M,
+    cb1M,
+    notB1M,
+    defM,
+    subst,
+    next,
+    tmpId,
+    xaAirOptLSrAcc(insts, i, ins1, acc, chg, schg1),
+    (al_truthy(chg) ? chg : schg1)
+  );
 }
 

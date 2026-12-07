@@ -28,6 +28,14 @@ def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact 
         return True
     if hasattr(a, "__dataclass_fields__"): return True if all(al_equal(getattr(a, f), getattr(b, f)) is True for f in a.__dataclass_fields__) else None
     return True if a == b else None
+def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixing int and float is an error
+    if type(a) is int and type(b) is int: return a // b
+    if type(a) is float and type(b) is float:
+        if b == 0.0:
+            if a == 0.0 or a != a: return float("nan")
+            return float("-inf") if ((a < 0.0) != (str(b) == "-0.0")) else float("inf")
+        return a / b
+    raise TypeError("Cannot mix integer and float operands")
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
@@ -817,7 +825,19 @@ def xa_be_x64_leaf_emit_insts(xs, lm, conv, dead, acc):
         elif (not al_truthy(xa_be_x64_leaf_mins_ok_p(ins, lm))):
             return sym("fail")
         elif al_equal(op, 21):
-            return xa_be_x64_leaf_emit_insts(tail(xs), lm, conv, True, cons(ins, xa_rev_prepend(conv, acc)))
+            acc1 = (
+                (
+                    lambda prev:
+                        (acc if (al_equal(prev, [27, 0, 0]) or al_equal(prev, [163, 0, 0])) else (cons([4, 0, al_div(nth(2, prev), 8)], tail(acc)) if (pairp(prev) and
+                            al_equal(head(prev), 4) and
+                            al_equal(nth(1, prev), 0) and
+                            numberp(nth(2, prev)) and
+                            al_num_eq((nth(2, prev) & 7), 0)) else xa_rev_prepend(conv, acc)))
+                )(head(acc))
+                if (al_equal(conv, [[36, 0, 3]]) and pairp(acc))
+                else xa_rev_prepend(conv, acc)
+            )
+            return xa_be_x64_leaf_emit_insts(tail(xs), lm, conv, True, cons(ins, acc1))
         elif (al_equal(op, 7) or al_equal(op, 8)):
             return xa_be_x64_leaf_emit_insts(tail(xs), lm, conv, True, cons([7, lm.get(nth(1, ins))], acc))
         elif (al_equal(op, 5) or al_equal(op, 6)):

@@ -1276,23 +1276,9 @@ func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag
 		allocM := nth(1, ext)
 		fstoreM := nth(2, ext)
 		if (!stringp(d0)) {
-			op := iop
-			opstr := func() any { if stringp(op) { return op }; return alStr(op) }()
-			nalloc := func() any { if alEqual(opstr, "h.case") { return alPut(func() any { if (allocM == nil) { return map[any]any{} }; return allocM }(), "__hcase__", true) }; return allocM }()
-			nfstore := func() any {
-				if alEqual(opstr, "l.store") {
-					return xaAirOptLUpdateFstore(iargs, valtbl, nalloc)
-				} else if ((!(fstoreM == nil)) && alTruthy(xaAirOptLSrKillsMemP(ins))) {
-					return nil
-				} else {
-					return fstoreM
-				}
-			}()
-			next := func() any { if (alEq(nfstore, fstoreM) && alEq(nalloc, allocM)) { return ext }; return []any{fit61M, nalloc, nfstore} }()
-			nchg := alOr(chg, func() any { return subChg })
-			return xaAirOptLSrInsts(
+			return xaAirOptLSrVoidInst(
 				insts,
-				alWrap((i + 1)),
+				i,
 				n,
 				valtbl,
 				blocks,
@@ -1302,10 +1288,20 @@ func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag
 				notB1M,
 				defM,
 				subst,
-				next,
+				ext,
 				tmpId,
-				xaAirOptLSrAcc(insts, i, ins, acc, chg, subChg),
-				nchg,
+				acc,
+				chg,
+				iop,
+				iargs,
+				ifacts,
+				isrc,
+				iattrs,
+				ins,
+				subChg,
+				fit61M,
+				allocM,
+				fstoreM,
 			)
 		} else {
 			op := iop
@@ -1518,6 +1514,25 @@ func xaAirOptLSrInsts(insts []any, i int64, n int64, valtbl any, blocks any, tag
 					ins_2,
 					fit61M,
 					fstore1,
+				)
+			} else if ((c2 == 108) && alEqual(opstr, "l.loadx") && pairp(args)) {
+				lxf := xaAirOptLFoldLoadxInst(dsts, args, facts, isrc, attrs, ci64M)
+				return xaAirOptLSrInsts(
+					insts,
+					alWrap((i + 1)),
+					n,
+					valtbl,
+					blocks,
+					tag0M,
+					ci64M,
+					cb1M,
+					notB1M,
+					defM,
+					subst,
+					ext1,
+					tmpId,
+					func() any { if (lxf == nil) { return accKeep }; return xaAirOptLSrAcc(insts, i, lxf, acc, chg, true) }(),
+					alOr(nchgKeep, func() any { return (!(lxf == nil)) }),
 				)
 			} else if ((c2 == 117) &&
 				alEqual(alStr(xaAirVDstType(alHead(dsts))), "i64") &&
@@ -5903,7 +5918,6 @@ func xaAirOptLBuildBlkidx(blocks any, i any, n any, acc any) any {
 }
 
 // Copies `blocks[0..nb)` into a list with `extra` appended.
-// local
 func xaAirOptLAppendBlks(blocks any, i any, nb any, extra any, acc any) any {
 	if (i >= nb) {
 		return xaAirListToVec(xaAppendFast(reverse(acc), extra))
@@ -5913,7 +5927,6 @@ func xaAirOptLAppendBlks(blocks any, i any, nb any, extra any, acc any) any {
 }
 
 // True when operand list `ops` references SSA name `v1` or `v2` (strictly tail-recursive worklist).
-// local
 func xaAirOptLSbposOpsUse2P(ops any, v1 any, v2 any) any {
 	if (ops == nil) {
 		return nil
@@ -5978,7 +5991,6 @@ func xaAirOptLSbposInstsDefHitP(insts any, i any, n any, pfx any, pn any, v1 any
 }
 
 // True when any block in `blocks[i..nb)` defines an SSA param/dst colliding with `pfx`/`v1`/`v2`.
-// local
 func xaAirOptLSbposSsaClashP(blocks any, i any, nb any, pfx any, pn any, v1 any, v2 any) any {
 	if (i >= nb) {
 		return nil
@@ -5995,7 +6007,6 @@ func xaAirOptLSbposSsaClashP(blocks any, i any, nb any, pfx any, pn any, v1 any,
 }
 
 // True when any block other than `skip-b` references `v1` or `v2`.
-// local
 func xaAirOptLSbposUsedOtherP(blocks any, i any, nb any, skipB any, v1 any, v2 any) any {
 	if (i >= nb) {
 		return nil
@@ -6036,7 +6047,6 @@ func xaAirOptLSbposLeadGatedCallP(insts any, i any, n any) any {
 }
 
 // True when block `lt-idx` unconditionally raises a Tier-1 sandbox capability trap when `sandbox == 2`.
-// local
 func xaAirOptLSbposIsSbtrapBlkP(blocks any, ltIdx any) any {
 	if (ltIdx == nil) {
 		return nil
@@ -6062,7 +6072,6 @@ func xaAirOptLSbposIsSbtrapBlkP(blocks any, ltIdx any) any {
 
 // Inspects all incoming edges from `ps` into `dst-b`: returns `(cons has-t has-nil)` if every edge is `jump`/`br`
 // with computed exit state, else `nil`.
-// local
 func xaAirOptLSbposPredSbMix(ps any, dstB any, blocks any, outM any, blkidx any, info any, hasT any, hasNil any) any {
 	if (ps == nil) {
 		if (alTruthy(hasT) && alTruthy(hasNil)) {
@@ -6142,7 +6151,6 @@ func xaAirOptLSbposPredSbMix(ps any, dstB any, blocks any, outM any, blkidx any,
 }
 
 // Builds fresh pre-check block params and forwarding var args mirroring `bparams`.
-// local
 func xaAirOptLSbposMkPreParams(bparams any, pfx any, k any, pacc any, aacc any) any {
 	if (bparams == nil) {
 		return alCons(reverse(pacc), reverse(aacc))
@@ -6163,7 +6171,6 @@ func xaAirOptLSbposMkPreParams(bparams any, pfx any, k any, pacc any, aacc any) 
 }
 
 // Redirects `sb == nil` edges targeting `dst-b` inside predecessor `p` to `pre-name`.
-// local
 func xaAirOptLSbposRedirPreds(ps any, dstB any, preName any, blocks any, outM any, blkidx any, info any, blksM any) any {
 	if (ps == nil) {
 		return blksM
@@ -6426,7 +6433,8 @@ func xaAirOptLSbPosCore(blocks any, blkidx any, rrOpt any, hasHnd any, hasHcase 
 					if (alLen(blksM) > 0) {
 						return alCons(xaAirOptHMergeBlks(blocks, 0, nb, blksM, nil), true)
 					} else {
-						sblks := xaAirOptLSbposTrySplitLoop(rpo, blocks, preds, inM, outM, blkidx, info, nb)
+						s1 := xaAirOptLSbposTrySplitLoop(rpo, blocks, preds, inM, outM, blkidx, info, nb)
+						sblks := func() any { if (s1 == nil) { return xaAirOptLSbposTrySplitHdr(rpo, blocks, preds, inM, outM, blkidx, info, nb) }; return s1 }()
 						if (sblks == nil) {
 							return alCons(blocks, nil)
 						} else {

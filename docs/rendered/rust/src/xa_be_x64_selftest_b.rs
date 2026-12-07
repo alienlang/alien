@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 47 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 49 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -92,30 +92,53 @@ pub fn xa_be_x64_tramp_save_fprs(i: Val, n: Val, acc: Val) -> Val {
 
 /// Accumulate 61-bit fixnum range failures for i64/int/u64/c-ptr leaf-entry C arguments into r11 without
 /// branching per argument; all C argument registers remain intact until the single guard branch completes.
-pub fn xa_be_x64_tramp_leaf_chk_args(params: Val, gi: Val, lslow: Val, acc: Val) -> Val {
+// local
+fn xa_be_x64_tramp_leaf_cnt_i64(params: Val, n: Val) -> Val {
+    if params.is_none() {
+        n
+    } else {
+        let fty = xa_be_x64_param_fty(head(params));
+        xa_be_x64_tramp_leaf_cnt_i64(tail(params), (if ((fty == "i64") || (fty == "int")) { al_wrap((n + 1)) } else { n }))
+    }
+}
+
+// local
+fn xa_be_x64_tramp_leaf_chk_loop(params: Val, gi: Val, use_bias: Val, lslow: Val, acc: Val) -> Val {
     if params.is_none() {
         acc
     } else {
         let fty = xa_be_x64_param_fty(head(params));
         let reg = nth(gi, vec![7, 6, 2, 1, 8, 9]);
-        if ((fty == "i64") || (fty == "int")) {
+        if (al_truthy(&(use_bias)) && ((fty == "i64") || (fty == "int"))) {
+            let __th_1 = acc;
+            let __th_2 = cons(vec![148, 0, reg, 10, 0, 0], __th_1);
+            let __th_3 = cons(vec![35, 0, 61], __th_2);
+            let __th_4 = cons(vec![25, 11, 0], __th_3);
+            xa_be_x64_tramp_leaf_chk_loop(tail(params), al_wrap((gi + 1)), use_bias, lslow, __th_4)
+        } else if ((fty == "i64") || (fty == "int")) {
             let __th_1 = acc;
             let __th_2 = cons(vec![1, 0, reg], __th_1);
             let __th_3 = cons(vec![34, 0, 3], __th_2);
             let __th_4 = cons(vec![36, 0, 3], __th_3);
             let __th_5 = cons(vec![27, 0, reg], __th_4);
             let __th_6 = cons(vec![25, 11, 0], __th_5);
-            xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_6)
+            xa_be_x64_tramp_leaf_chk_loop(tail(params), al_wrap((gi + 1)), use_bias, lslow, __th_6)
         } else if ((fty == "u64") || (fty == "c-ptr")) {
             let __th_1 = acc;
             let __th_2 = cons(vec![1, 0, reg], __th_1);
             let __th_3 = cons(vec![35, 0, 60], __th_2);
             let __th_4 = cons(vec![25, 11, 0], __th_3);
-            xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, __th_4)
+            xa_be_x64_tramp_leaf_chk_loop(tail(params), al_wrap((gi + 1)), use_bias, lslow, __th_4)
         } else {
-            xa_be_x64_tramp_leaf_chk_args(tail(params), al_wrap((gi + 1)), lslow, acc)
+            xa_be_x64_tramp_leaf_chk_loop(tail(params), al_wrap((gi + 1)), use_bias, lslow, acc)
         }
     }
+}
+
+pub fn xa_be_x64_tramp_leaf_chk_args(params: Val, gi: Val, lslow: Val, acc: Val) -> Val {
+    let use_bias = ((gi == 0) && (xa_be_x64_tramp_leaf_cnt_i64(params, 0) >= 2));
+    let acc0 = (if al_truthy(&(use_bias)) { cons(vec![4, 10, 1152921504606846976], acc) } else { acc });
+    xa_be_x64_tramp_leaf_chk_loop(params, gi, use_bias, lslow, acc0)
 }
 
 /// Tag range-checked leaf-entry C scalar arguments in place in the SysV GPRs (rdi..r9) exactly as the general

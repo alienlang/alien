@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 203 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 207 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -438,6 +438,8 @@ func xaAirOptGvnOpP(op any, hi any) any {
 								return alEqual(op, "l.fix.word")
 							} else if (c2 == 103) {
 								return (alEqual(op, "l.gt") || alEqual(op, "l.ge"))
+							} else if (c2 == 105) {
+								return alEqual(op, "l.i64.to.ptr")
 							} else if (c2 == 108) {
 								return (alEqual(op, "l.load.imm") || alEqual(op, "l.load"))
 							} else if (c2 == 110) {
@@ -596,7 +598,19 @@ func xaAirOptGvnKey(op any, args any, attrs any, hi any, valtbl any) any {
 	b := alHead(alTail(args))
 	atag := xaAirVOpTag(a)
 	btag := xaAirVOpTag(b)
-	if (pairp(args) &&
+	if ((!alTruthy(hi)) && alEqual(op, "l.i64.to.ptr")) {
+		if (pairp(args) && (alTail(args) == nil) && alEq(atag, alSym("var"))) {
+			if (attrs == nil) {
+				return alCat("#l.i64.to.ptr|0|", xaAirVOpArg1(a))
+			} else if alEqual(attrs, []any{[]any{"cap", "ffi"}}) {
+				return alCat("#l.i64.to.ptr|ffi|", xaAirVOpArg1(a))
+			} else {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	} else if (pairp(args) &&
 		(alTail(args) == nil) &&
 		alEq(atag, alSym("var")) &&
 		(alTruthy(hi) || (!alTruthy(xaAirOptGvnArithOpP(op))))) {
@@ -5486,5 +5500,126 @@ func xaAirOptLMod(lmod any) any {
 		fns := xaAirLFixEffectsOpts(fns1, privP)
 		return xaAirOk(xaAirMkMod(xaAirModName(lmod), xaAirModData(lmod), fns, xaAirModAttrs(lmod)))
 	}
+}
+
+// Computes constant byte offset `k * sc + disp` when `idx` is a constant i64 and result fits signed 32-bit.
+// local
+func xaAirOptLIdxConstDisp(idxOp any, scOp any, dispOp any, ci64M any) any {
+	kc := xaAirOptLOpConstI64(idxOp, ci64M)
+	if ((kc == nil) || (!(alEq(xaAirVOpTag(scOp), alSym("imm-i"))))) {
+		return nil
+	} else {
+		k := alTail(kc)
+		sc := xaAirVOpArg1(scOp)
+		d := func() any { if (dispOp == nil) { return 0 }; return func() any { if alEq(xaAirVOpTag(dispOp), alSym("imm-i")) { return xaAirVOpArg1(dispOp) }; return nil }() }()
+		if ((d == nil) ||
+			(!numberp(k)) ||
+			(!numberp(sc)) ||
+			(!numberp(d)) ||
+			(k < -2147483648) ||
+			(k > 2147483647) ||
+			(sc < 1) ||
+			(sc > 8)) {
+			return nil
+		} else {
+			comb := ((k * sc) + d)
+			if ((comb >= -2147483648) && (comb <= 2147483647)) {
+				return alCons(true, comb)
+			} else {
+				return nil
+			}
+		}
+	}
+}
+
+// Folds `(l.loadx (type T) base (i k) (i sc) [(i d)])` to `(l.load (type T) base (i k*sc+d))`.
+func xaAirOptLFoldLoadxInst(dsts any, args any, facts any, isrc any, attrs any, ci64M any) any {
+	n := xaListLen(args)
+	if ((n < 4) || (n > 5) || (!(alEq(xaAirVOpTag(nth(0, args)), alSym("imm-type"))))) {
+		return nil
+	} else {
+		c := xaAirOptLIdxConstDisp(
+			nth(2, args),
+			nth(3, args),
+			func() any { if (n == 5) { return nth(4, args) }; return nil }(),
+			ci64M,
+		)
+		if (c == nil) {
+			return nil
+		} else {
+			return xaAirMkInst(
+				dsts,
+				"l.load",
+				[]any{nth(0, args), nth(1, args), []any{alSym("imm-i"), alTail(c)}},
+				facts,
+				isrc,
+				attrs,
+			)
+		}
+	}
+}
+
+// Folds `(l.storex (type T) base (i k) (i sc) [(i d)] val)` to `(l.store (type T) base (i k*sc+d) val)`.
+func xaAirOptLFoldStorexInst(args any, facts any, isrc any, attrs any, ci64M any) any {
+	n := xaListLen(args)
+	if ((n < 5) || (n > 6) || (!(alEq(xaAirVOpTag(nth(0, args)), alSym("imm-type"))))) {
+		return nil
+	} else {
+		c := xaAirOptLIdxConstDisp(
+			nth(2, args),
+			nth(3, args),
+			func() any { if (n == 6) { return nth(4, args) }; return nil }(),
+			ci64M,
+		)
+		valOp := func() any { if (n == 6) { return nth(5, args) }; return nth(4, args) }()
+		if (c == nil) {
+			return nil
+		} else {
+			return xaAirMkInst(
+				nil,
+				"l.store",
+				[]any{nth(0, args), nth(1, args), []any{alSym("imm-i"), alTail(c)}, valOp},
+				facts,
+				isrc,
+				attrs,
+			)
+		}
+	}
+}
+
+// Handles void instructions in `xa-air-opt-l-sr-insts`: tracks f64 box stores, folds const-idx `l.storex` -> `l.store`.
+func xaAirOptLSrVoidInst(insts any, i any, n any, valtbl any, blocks any, tag0M any, ci64M any, cb1M any, notB1M any, defM any, subst any, ext any, tmpId any, acc any, chg any, iop any, iargs any, ifacts any, isrc any, iattrs any, ins any, subChg any, fit61M any, allocM any, fstoreM any) any {
+	opstr := func() any { if stringp(iop) { return iop }; return alStr(iop) }()
+	nalloc := func() any { if alEqual(opstr, "h.case") { return alPut(func() any { if (allocM == nil) { return map[any]any{} }; return allocM }(), "__hcase__", true) }; return allocM }()
+	nfstore := func() any {
+		if alEqual(opstr, "l.store") {
+			return xaAirOptLUpdateFstore(iargs, valtbl, nalloc)
+		} else if ((!(fstoreM == nil)) && alTruthy(xaAirOptLSrKillsMemP(ins))) {
+			return nil
+		} else {
+			return fstoreM
+		}
+	}()
+	next := func() any { if (alEq(nfstore, fstoreM) && alEq(nalloc, allocM)) { return ext }; return []any{fit61M, nalloc, nfstore} }()
+	sxf := func() any { if alEqual(opstr, "l.storex") { return xaAirOptLFoldStorexInst(iargs, ifacts, isrc, iattrs, ci64M) }; return nil }()
+	ins1 := func() any { if (sxf == nil) { return ins }; return sxf }()
+	schg1 := alOr(subChg, func() any { return (!(sxf == nil)) })
+	return xaAirOptLSrInsts(
+		insts,
+		alWrap((i + 1)),
+		n,
+		valtbl,
+		blocks,
+		tag0M,
+		ci64M,
+		cb1M,
+		notB1M,
+		defM,
+		subst,
+		next,
+		tmpId,
+		xaAirOptLSrAcc(insts, i, ins1, acc, chg, schg1),
+		alOr(chg, func() any { return schg1 }),
+	)
 }
 
