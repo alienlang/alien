@@ -120,7 +120,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Highlights:**
   - AlienQL-only lakehouse: **2.0x-56x** faster Core OLAP and **3.6x-460x** faster Parquet metadata (**0.227 ms**).
   - Faster 22-query TPC-H SF1 than DuckDB (**1,180 ms** vs `1,258 ms`); **85.9 KiB** `AlienDW-Lite` Wasm (**>400x** smaller than DuckDB-Wasm).
-  - **10B-row (480 GB)** 8xA100 OOV in **1.98 s** (**5.06B rows/s**); **132** audited (**134** public) Lean proofs.
+  - **10B-row (480 GB)** 8xA100 OOV in **1.98 s** (**5.06B rows/s**); [Lean model proofs](bench/verify/dw/DwOptProofs.lean).
 
 <p>
   <a href="#7-operating-system-alienos">
@@ -756,7 +756,7 @@ def loss_and_grads(params, x, target):
 
 ## 6. Data Warehouse (AlienDW)
 
-**AlienDW (`lib/dw/`, 48 modules)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and **22 statically-verified Alien PTX/CUDA GPU OLAP & ML kernels**.
+**AlienDW (`lib/dw/`)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and **22 statically-verified Alien PTX/CUDA GPU OLAP & ML kernels**.
 It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, Arrow/Iceberg v2, live AlienDB HTAP delta-stripes, and zero-copy 8xA100 GPU VRAM feature-store handoff into Alien-ML DDP.
 
 - **CPU OLAP, `io_uring` Parquet, disk spill & 8xA100 GPU ([full results](docs/ALIEN-DW-GUIDE.md#multi-wave-scale-out-alienql-coreclickbenchtpc-h-direct-on-parquet-io_uring-streaming-spill--8x-a100-gpu-benchmarks-waves-2-9)):**
@@ -765,8 +765,7 @@ It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, A
   - **850 ms @ 108 MB RSS** external HashAgg (**2.4x** less RAM than DuckDB, which OOMs at `48-128 MB`).
   - **1B-row** Q6 in **1.86 ms**, **10B-row (480 GB)** 8xA100 OOV in **1.98 s** (**5.06B rows/s**), and **11.7x** faster zero-copy GPU VRAM OLAP-to-ML handoff.
 - **Verified optimizer & lakehouse:**
-  - **132 `#print axioms`-audited (134 public / 138 total)** zero-sorry Lean 4.36.0 theorems ([`DwOptProofs.lean`](bench/verify/dw/DwOptProofs.lean)).
-  - Covers zone maps, 3VL, pushdown, bitset/direct joins, zero-DOM Thrift, Iceberg v2, HTAP delta-stripes, spill, and GPU striping.
+  - [Lean 4 model proofs](bench/verify/dw/DwOptProofs.lean) cover query rewrites, pruning, storage, GPU slab alignment and jagged CSR bounds.
   - Backed by **2,500** 4-oracle DuckDB fuzz trials and **24** test suites.
 - **Clean AQL perimeter, `<90 KiB` edge Wasm & open-format interop:**
   - `alien-dw` CLI/REPL, `ALNR`/HTTP AQL server, SQL export-only rendering, W^X UDF JIT, and multimodal BM25 + HNSW + TSDB.
@@ -1006,7 +1005,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 - **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
 - **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 41 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, CORS/SRI, pinned TLS 1.3 pool, and 203 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
-- **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`, 48 modules), `io_uring` Parquet, `AlienDW-Lite` Wasm, 22 PTX kernels, 132 audited (134 public) Lean proofs.
+- **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`), `io_uring` Parquet, `AlienDW-Lite` Wasm, GPU kernels, and Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Capability OS SDK (`--caps none`), [KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [209 Lean proofs](docs/ALIEN-OS-FORMAL.md), [Design](docs/ALIEN-OS-DESIGN.md).
 
 **Verification, Security & Internals**
@@ -1029,7 +1028,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`.
   - Also holds [`tools/scripts/`](tools/scripts/), sharded tool sources, [`tools/ci/`](tools/ci/), and the C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)) and 53 ACR modules (`lib/acr_*.aln`).
-  - [`lib/`](lib/README.md) (`1,341` `.aln` modules): [`db/`](lib/db/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`dw/`](lib/dw/), [`browser/`](lib/browser/).
+  - [`lib/`](lib/README.md) (`1,300+` `.aln` modules): [`db/`](lib/db/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`dw/`](lib/dw/), [`browser/`](lib/browser/).
 - [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`) and AlienTouch (`ext/touch/`).
 - [`examples/`](examples/): 6 core demos (`make examples`), 16 Alien-ML, 9 AlienTouch, AlienWeb, and AlienOS (`examples/alien_os/`).
   - Plus AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)) and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).
