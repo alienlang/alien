@@ -1,0 +1,100 @@
+;;; tests/mvc/mvc_warehouse_os_test.aln -- Focused tests for mvc.os (AlienOS isolation) and mvc.warehouse (privacy AQL bridge)
+;;; Exercises AlienOS 5-property isolation proof (mvc.os) and privacy-governed AQL view/rejection (mvc.warehouse).
+
+(import result :as res)
+(import str :as s)
+(import mvc.os :as mos)
+(import mvc.warehouse :as mwh)
+(import db.types :as dbt)
+(import db.store :as st)
+(import dw.plan :as dwp)
+(import privacy.policy :as pol)
+
+;; Assert predicate holds or raise descriptive failure.
+(def- assert-true ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "mvc_warehouse_os_test FAIL: " msg))))
+
+;; Test mvc.os filename sanitization, manifest generation, boot, and full 5-property AlienOS isolation proof.
+(def- test-mvc-os () -> bool
+  (let* ((mf (mos/os-mvc-manifest-json (map "/app/seed.json" "{}") (mos/OS-MVC-APP-VFS-RIGHTS)))
+         (boot-r (mos/os-mvc-boot (map "/app/seed.json" "{}")))
+         (iso (mos/os-mvc-verify-isolation)))
+    (and (assert-true (fx= (mos/OS-MVC-MAX-STATE-BYTES) 65536) "state cap 64 KiB")
+         (assert-true (fx= (mos/OS-MVC-APP-VFS-RIGHTS) 3) "least-privilege app VFS rights=3")
+         (assert-true (mos/os-mvc-filename-ok-p "state.json") "accept valid filename")
+         (assert-true (not (mos/os-mvc-filename-ok-p "")) "reject empty filename")
+         (assert-true (not (mos/os-mvc-filename-ok-p "../etc/passwd")) "reject path traversal")
+         (assert-true (not (mos/os-mvc-filename-ok-p "/abs/path")) "reject leading slash")
+         (assert-true (fx> (len mf) 32) "manifest json non-empty")
+         (match boot-r
+           ((res/Err e) (assert-true nil (cat "os-mvc-boot failed: " e)))
+           ((res/Ok sess)
+            (and (assert-true (fx= (mos/osmvc-session-frame-seq sess) 0) "initial frame-seq=0")
+                 (assert-true (null (mos/osmvc-session-canvas sess)) "initial canvas=nil"))))
+         (assert-true (mos/osisoproof-p iso) "iso proof struct")
+         (assert-true (mos/osisoproof-switch-denied iso) "os-switch-role denied")
+         (assert-true (mos/osisoproof-path-denied iso) "path escape denied")
+         (assert-true (mos/osisoproof-ro-denied iso) "attenuated RO write denied")
+         (assert-true (mos/osisoproof-moved-denied iso) "post-move handle use denied")
+         (assert-true (mos/osisoproof-comp-painted iso) "compositor painted frame")
+         (assert-true (mos/osisoproof-all-ok iso) "all 5 AlienOS MVC isolation proofs hold"))))
+
+;; Build a small privacy-governed table schema (id, owner_id, score, secret_email).
+(def- sample-db-schema () -> dbt/TableSchema
+  (dbt/make-tableschema 1 "items" 1 "id"
+    (list (dbt/make-coldef "id" 'i64 nil "")
+          (dbt/make-coldef "owner_id" 'i64 nil "")
+          (dbt/make-coldef "score" 'i64 nil "")
+          (dbt/make-coldef "secret_email" 'str nil ""))
+    nil 'local))
+
+;; Build a privacy policy marking `score` exportable for analytics and `secret_email` owner-only.
+(def- sample-policy () -> pol/PrivacyPolicy
+  (match (pol/privacy-policy-new "items" 1 "owner_id"
+           (list (pol/privacy-rule-new "id" (pol/VIS-PUBLIC) (fxor (pol/PURP-CORE) (pol/PURP-ANALYTICS)) 0 nil)
+                 (pol/privacy-rule-new "owner_id" (pol/VIS-PUBLIC) (fxor (pol/PURP-CORE) (pol/PURP-ANALYTICS)) 0 nil)
+                 (pol/privacy-rule-new "score" (pol/VIS-PUBLIC) (pol/PURP-ANALYTICS) 0 nil)
+                 (pol/privacy-rule-new "secret_email" (pol/VIS-OWNER) (pol/PURP-CORE) 0 nil)))
+    ((res/Ok p) p)
+    ((res/Err e) (error (cat "sample-policy failed: " e)))))
+
+;; Test mvc.warehouse schema derivation, projection, MvcWhView open, and single-table plan check.
+(def- test-mvc-warehouse () -> bool
+  (let* ((sc (sample-db-schema))
+         (policy (sample-policy))
+         (cfg (mwh/make-mvcwhconfig 1))
+         (snap0 (st/db-empty-snap "mvc-wh-test"))
+         (snap1 (match (st/db-create-table snap0 sc) ((res/Ok s) s) ((res/Err e) (error (str e)))))
+         (r-proj (mwh/mvc-dw-derive-schema sc policy)))
+    (and (assert-true (fx= (mwh/mvcwhconfig-admin-analytics-role cfg) 1) "config admin role=1")
+         (assert-true (mwh/mvc-dw-plan-single-table-p (dwp/PlanScan "items" (pvec-empty) nil) "items") "single-table scan ok")
+         (assert-true (not (mwh/mvc-dw-plan-single-table-p (dwp/PlanScan "other" (pvec-empty) nil) "items")) "reject wrong table scan")
+         (match (mwh/mvc-dw-derive-schema sc
+                  (match (pol/privacy-policy-new "items" 1 "owner_id"
+                           (list (pol/privacy-rule-new "id" (pol/VIS-OWNER) (pol/PURP-CORE) 0 nil)
+                                 (pol/privacy-rule-new "owner_id" (pol/VIS-OWNER) (pol/PURP-CORE) 0 nil)))
+                    ((res/Ok bp) bp)
+                    ((res/Err e) (error e))))
+           ((res/Ok _) (assert-true nil "expected bad policy to fail mvc-dw-derive-schema"))
+           ((res/Err e) (assert-true (s/contains e "PK") (cat "unexpected bad-policy err: " e))))
+         (match r-proj
+           ((res/Err e) (assert-true nil (cat "mvc-dw-derive-schema failed: " e)))
+           ((res/Ok proj)
+            (let ((r-view (mwh/mvc-dw-view-open snap1 proj (lambda ((uid i64)) -> i64 0) (lambda ((uid i64)) -> bool nil))))
+              (match r-view
+                ((res/Err e) (assert-true nil (cat "mvc-dw-view-open failed: " e)))
+                ((res/Ok wh)
+                 (and (assert-true (equal (mwh/mvcwhview-table-name wh) "items") "view table name")
+                      (match (mwh/mvc-dw-view-table wh)
+                        ((res/Err e) (assert-true nil (cat "mvc-dw-view-table failed: " e)))
+                        ((res/Ok tbl)
+                         (match (mwh/mvc-dw-validate-proj-spec policy proj tbl)
+                           ((res/Err e) (assert-true nil (cat "validate-proj-spec failed: " e)))
+                           ((res/Ok ok) (assert-true ok "proj spec validated"))))))))))))))
+
+;; Entrypoint for mvc_warehouse_os_test (returns 42 per run_mvc_tests convention).
+(def main () -> i64
+  (progn
+    (test-mvc-os)
+    (test-mvc-warehouse)
+    42))
