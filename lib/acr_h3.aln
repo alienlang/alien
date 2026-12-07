@@ -18,9 +18,11 @@
     qpack-encode-field-section qpack-decode-field-section
     h3-encode-frame h3-encode-frames h3-decode-frames h3-header-get h3-parse-request h3-parse-response
     h3-control-check h3-control-check-client h3-request-frame-check h3-uni-check
-    acr-h3-start acr-h3-start-opts acr-h3-start-qpack acr-h3-port acr-h3-stop
-    acr-h3-connect acr-h3-connect-qpack acr-h3-qpack-stats
+    acr-h3-start acr-h3-start-opts acr-h3-start-qpack acr-h3-port acr-h3-stop acr-h3-stop-deadline
+    acr-h3-connect acr-h3-connect-qpack acr-h3-qpack-stats acr-h3-client-with-authority
     acr-h3-request acr-h3-goaway acr-h3-client-polling acr-h3-close)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
   (import acr_quic :as q)
   (import acr_h3_qpack :as qp)
 
@@ -190,6 +192,7 @@
   ;; actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
   (data H3Ctl
     (H3Stop (reply (pid H3Ack)) (tag i64))
+    (H3StopDeadline (reply (pid H3Ack)) (tag i64) (dl-ns i64))
     (H3GoawaySeen (id i64))
     (H3PeerSettings (qcap i64) (qblocked i64))
     (H3QpackEncBytes (data str))
@@ -1121,6 +1124,14 @@
          (conn-drain c active (fx+ (sys-time-ns) 5000000000) bud)
          (send reply (H3Ok rtag goaway))
          'stopped))
+      ((H3StopDeadline reply rtag dl-ns)
+       (let* ((goaway (if (fx< max-bidi 0) 0 (fx+ max-bidi 4)))
+              (rem (fx- dl-ns (net/acr-monotonic-ns)))
+              (span (cond ((fx<= rem 0) 0) ((fx< rem 5000000000) rem) (t 5000000000))))
+         (q/quic-stream-send c ctl-sid (h3-encode-frame (H3Goaway goaway)) nil)
+         (conn-drain c active (fx+ (sys-time-ns) span) bud)
+         (send reply (H3Ok rtag goaway))
+         'stopped))
       ((H3GoawaySeen _) (server-conn c handler ctl-sid tag active max-bidi claimed bud qctx))
       ((:after 60000) (server-conn c handler ctl-sid tag active max-bidi claimed bud qctx))))
 
@@ -1143,6 +1154,31 @@
         (send (car ps) (H3Stop (self) tag))
         (send-stops (cdr ps) tag))))
 
+  ;; Ask every connection actor to shut down within dl-ns, all at once.
+  (def- send-stops-dl ((ps (list (pid H3Ctl))) (tag i64) (dl-ns i64)) -> bool !actors
+    (if (null ps) t
+      (progn
+        (send (car ps) (H3StopDeadline (self) tag dl-ns))
+        (send-stops-dl (cdr ps) tag dl-ns))))
+
+  ;; Run live acr_quic's 60 s quic-listener-close inside a spawned bounded-wait helper clipped to dl-ns.
+  ;; Kills the wait helper on timeout and returns nil so callers report ShutdownDeadlineExpired.
+  (def- close-quic-listener-bounded ((l q/QuicListener) (dl-ns i64)) -> bool (!io !actors)
+    (let* ((tag (net/acr-monotonic-ns))
+           ((me (pid H3Ack)) (self))
+           (helper (spawn (lambda () -> bool
+                            (let ((ok (q/quic-listener-close l)))
+                              (send me (H3Ok tag (if ok 1 0)))
+                              ok))
+                          nil))
+           (rem-ms (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000))
+           (wait-ms (if (fx> rem-ms 0) rem-ms 0)))
+      (recv-match
+        ((H3Ok tg v) :when (fx= tg tag) (fx= v 1))
+        ((:after wait-ms)
+         (sup/exit-actor helper 'kill)
+         nil))))
+
   ;; Wait (bounded by deadline) until every connection actor acknowledged or exited.
   (def- await-stops ((ps (list (pid H3Ctl))) (tag i64) (deadline i64)) -> bool (!io !actors)
     (let ((left (fx/ (fx- deadline (sys-time-ns)) 1000000)))
@@ -1151,6 +1187,22 @@
           ((list 'down p _) (await-stops (remove-pid ps p nil) tag deadline))
           ((H3Ok tg _) :when (fx= tg tag) (await-stops ps tag deadline))
           ((:after left) nil)))))
+
+  ;; Force-kill surviving H3 connection actors after deadline expiry so none are orphaned.
+  (def- kill-h3-conns ((ps (list (pid H3Ctl)))) -> bool !actors
+    (if (null ps) nil (progn (sup/exit-actor (car ps) 'kill) (kill-h3-conns (cdr ps)))))
+
+  ;; Wait (bounded by deadline) until every connection actor exits; kills survivors on expiry.
+  (def- await-stops-kill ((ps (list (pid H3Ctl))) (tag i64) (deadline i64)) -> bool (!io !actors)
+    (let ((left (fx/ (fx- deadline (sys-time-ns)) 1000000)))
+      (cond
+        ((null ps) t)
+        ((fx<= left 0) (kill-h3-conns ps))
+        (t
+         (recv-match
+           ((list 'down p _) (await-stops-kill (remove-pid ps p nil) tag deadline))
+           ((H3Ok tg _) :when (fx= tg tag) (await-stops-kill ps tag deadline))
+           ((:after left) (kill-h3-conns ps)))))))
 
   ;; Remove a pid from a list.
   (def- remove-pid ((ps (list (pid H3Ctl))) (p (pid H3Ctl)) (acc (list (pid H3Ctl)))) -> (list (pid H3Ctl))
@@ -1177,6 +1229,15 @@
        (q/quic-listener-close l)
        (send reply (H3Ok rtag (len conns)))
        'stopped)
+      ((H3StopDeadline reply rtag dl-ns)
+       (let* ((tag2 (sys-time-ns))
+              (rem (fx- dl-ns (net/acr-monotonic-ns)))
+              (cdl (fx+ (sys-time-ns) (if (fx> rem 0) rem 0))))
+         (send-stops-dl conns tag2 dl-ns)
+         (let* ((conns-ok (await-stops-kill conns tag2 cdl))
+                (q-ok (close-quic-listener-bounded l dl-ns)))
+           (send reply (H3Ok rtag (if (and conns-ok q-ok) 1 0)))
+           'stopped)))
       ((:after 60000) (acceptor l handler tag conns cap qcap qblk))))
 
   ;; Start an HTTP/3 server with explicit request-body budget and RFC 9204 QPACK dynamic table limits.
@@ -1226,6 +1287,24 @@
       (recv-match
         ((H3Ok tg _) :when (fx= tg tag) t)
         ((:after 30000) nil))))
+
+  ;; Bounded deadline stop: bounds connection drain and quic-listener-close to monotonic dl-ns
+  ;; with a 250 ms inner margin so the acceptor completes force-kill cleanup before the caller times out.
+  (def acr-h3-stop-deadline ((s H3Server) (dl-ns i64)) -> bool (!io !actors)
+    (let* ((now (net/acr-monotonic-ns))
+           (inner0 (fx- dl-ns 250000000))
+           (inner-dl (if (fx> inner0 now) inner0 now))
+           (tag now)
+           (ap (h3server-pid s))
+           ((me (pid H3Ack)) (self))
+           (rem-ms (fx/ (fx- dl-ns now) 1000000))
+           (wait-ms (if (fx> rem-ms 0) rem-ms 0)))
+      (send ap (H3StopDeadline me tag inner-dl))
+      (recv-match
+        ((H3Ok tg v) :when (fx= tg tag) (fx= v 1))
+        ((:after wait-ms)
+         (sup/exit-actor ap 'kill)
+         nil))))
 
   ;; ==========================================================================
   ;; 8. Client
@@ -1327,6 +1406,10 @@
   ;; Connect to an HTTP/3 server with static QPACK (SETTINGS_QPACK_MAX_TABLE_CAPACITY = 0).
   (def acr-h3-connect ((host str) (port i64) (cfg q/QuicConfig) (tmo i64)) -> (? H3Client) (!io !actors !fs-ro)
     (acr-h3-connect-qpack host port cfg tmo 0 0))
+
+  ;; Return a copy of cl sending explicit RFC 9114 :authority (e.g. "host:port") on requests.
+  (def acr-h3-client-with-authority ((cl H3Client) (authority str)) -> H3Client
+    (h3client-with-host cl authority))
 
   ;; Return (encoder-insert-count . decoder-insert-count) for an HTTP/3 client connection.
   (def acr-h3-qpack-stats ((cl H3Client)) -> (pair i64 i64) (!io !actors)
