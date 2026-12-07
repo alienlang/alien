@@ -1179,9 +1179,17 @@ static inline bool rt_parse_dtype(const char *s, RtDtype *out) {
     return false;
 }
 
-/* Forward declaration (defined in rt_nccl_p2p.h): bounded drain of active per-PG NCCL comm streams. */
-static bool rt_dist_sync_comm_streams(RtState *st, bool abort_on_timeout, bool only_waited,
-                                      char *errcode, char *errbuf, size_t errsz);
+#if defined(__GNUC__) || defined(__clang__)
+#define RT_MAYBE_UNUSED __attribute__((unused))
+#else
+#define RT_MAYBE_UNUSED
+#endif
+
+/* Hook registered by rt_nccl_p2p.h when per-PG NCCL comm streams are active; NULL in standalone
+ * rt_common.h builds so -Werror never sees an undefined static forward declaration. */
+typedef bool (*RtDistSyncCommFn)(RtState *st, bool abort_on_timeout, bool only_waited,
+                                 char *errcode, char *errbuf, size_t errsz);
+RT_MAYBE_UNUSED static RtDistSyncCommFn g_rt_dist_sync_comm_fn = NULL;
 
 /* A failed synchronization may leave queued writes or a faulted CUDA context.
  * Do not let a later RPC continue using those allocations. */
@@ -1192,7 +1200,7 @@ static inline CUresult rt_cuda_sync(RtState *st) {
     /* Only drain per-PG NCCL comm streams that st->cu.stream actually depends on (via
      * DIST_COMM_WAIT or sync-op ordering). Unrelated tensor downloads/ops skip this
      * completely so they never block on or abort healthy in-flight collectives. */
-    if (!rt_dist_sync_comm_streams(st, true, true, NULL, NULL, 0)) {
+    if (g_rt_dist_sync_comm_fn && !g_rt_dist_sync_comm_fn(st, true, true, NULL, NULL, 0)) {
         return (CUresult)999; /* CUDA_ERROR_UNKNOWN */
     }
     CUresult r = st->cu.cuStreamSynchronize(st->cu.stream);
@@ -1250,12 +1258,6 @@ static inline bool rt_cgraph_uses_live(const RtState *st, RtGraphUses u) {
 }
 
 #define RT_CUDA_ERROR_OUT_OF_MEMORY 2
-
-#if defined(__GNUC__) || defined(__clang__)
-#define RT_MAYBE_UNUSED __attribute__((unused))
-#else
-#define RT_MAYBE_UNUSED
-#endif
 
 RT_MAYBE_UNUSED static const RtSlot *g_rt_l3_sem_slot;
 RT_MAYBE_UNUSED static bool g_rt_l3_sem_dirty = true;

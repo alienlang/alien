@@ -1556,7 +1556,8 @@ static void rt_bulk_prefetch_output(RtState *st, CUdeviceptr src, size_t nbytes,
  * so a serving run needs no separate download round trip. The DMA lands in pinned staging when available.
  * On any failure the reply is left as the plain line and the client downloads the handle itself. */
 static uint32_t rt_bulk_shm_append_output(RtState *st, uint8_t *resp, uint32_t n, uint32_t cap) {
-    if (n > cap || n < 6u || memcmp(resp, "OK ", 3) != 0 || resp[n - 1u] != '\n' || st->poisoned || st->cu.is_capturing) return n;
+    if (n > cap) return cap;
+    if (n < 6u || memcmp(resp, "OK ", 3) != 0 || resp[n - 1u] != '\n' || st->poisoned || st->cu.is_capturing) return n;
     uint32_t i = 3u;
     while (i < n && resp[i] >= '0' && resp[i] <= '9') ++i;
     if (i == 3u || i >= n || resp[i] != ' ') return n;

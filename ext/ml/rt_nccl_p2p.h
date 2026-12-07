@@ -3237,6 +3237,7 @@ static bool rt_nccl_comm_ensure_stream(RtState *st, RtDistGroup *pg,
             return false;
         }
         g_nccl_comm_stream_active++;
+        g_rt_dist_sync_comm_fn = rt_dist_sync_comm_streams;
     }
     if (!pg->nccl_ev_compute_ready) {
         CUresult er = st->cu.cuEventCreate(&pg->nccl_ev_compute_ready, 2u /* CU_EVENT_DISABLE_TIMING */);
