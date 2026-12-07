@@ -538,14 +538,15 @@
   (case op
     ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d scvtf-dx fcvtzs-xd
       fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fcvt-ds fcvt-sd
-      v-fadd v-fmul v-fmla v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d) t)
+      v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d) t)
     (else nil)))
 
 ;; Source register keys read by an FP/SIMD instruction (destination included when it accumulates).
 (def xca-simd-srcs ((ins list)) -> list
   (let ((op (car ins)))
     (case op
-      ((v-add v-mul v-cmeq v-cmgt v-orr v-fadd v-fmul v-fcmeq v-fcmgt) (list (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
+      ((v-add v-sub v-mul v-smin v-smax v-cmeq v-cmgt v-orr v-and v-fadd v-fsub v-fmul v-fcmeq v-fcmgt)
+       (list (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
       ((v-mla v-fmla v-bsl) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
       ((v-ushr v-addv v-sminv v-smaxv v-dup-elt) (list (xca-v (nth 3 ins))))
       (v-usra (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins))))

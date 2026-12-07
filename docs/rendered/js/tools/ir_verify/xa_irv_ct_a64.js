@@ -902,6 +902,7 @@ function xcaFloatOpP(op) {
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
     case sym("v-fcmeq"):
@@ -925,11 +926,16 @@ function xcaSimdSrcs(ins) {
   const op = head(ins);
   switch (op) {
     case sym("v-add"):
+    case sym("v-sub"):
     case sym("v-mul"):
+    case sym("v-smin"):
+    case sym("v-smax"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-orr"):
+    case sym("v-and"):
     case sym("v-fadd"):
+    case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):

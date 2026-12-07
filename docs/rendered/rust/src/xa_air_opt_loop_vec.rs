@@ -1416,15 +1416,9 @@ pub fn xa_air_opt_lv_map_expr(val: Val, ety: Val, kind: Val, sc: i64, lp: Val, i
             (!l1.is_none()) &&
             (al_eq(head(l0), sym("vec")) || al_eq(head(l1), sym("vec")))) {
             vec![sym("bin"), vop, l0, l1]
-        } else if (((ety == "f64") || (ety == "f32")) &&
-            (op == "l.fadd") &&
-            (!l1.is_none()) &&
-            al_eq(head(l1), sym("vec"))) {
+        } else if ((ety == "f64") && (op == "l.fadd") && (!l1.is_none()) && al_eq(head(l1), sym("vec"))) {
             xa_air_opt_lv_match_axpy(nth(0, args), nth(1, l1), ety, kind, sc, None, lp, iv, fx)
-        } else if (((ety == "f64") || (ety == "f32")) &&
-            (op == "l.fadd") &&
-            (!l0.is_none()) &&
-            al_eq(head(l0), sym("vec"))) {
+        } else if ((ety == "f64") && (op == "l.fadd") && (!l0.is_none()) && al_eq(head(l0), sym("vec"))) {
             xa_air_opt_lv_match_axpy(nth(1, args), nth(1, l0), ety, kind, sc, true, lp, iv, fx)
         } else {
             None
@@ -1453,10 +1447,11 @@ pub fn xa_air_opt_lv_match_i32_mul(a0: Val, a1: Val, lp: Val, iv: Val, fx: Val) 
     }
 }
 
-/// Matches `fmul(alpha, a[i])` or `fmul(a[i], alpha)` inside `fadd(..., b[i])`, preserving scalar operand order for
-/// IEEE-754 NaN payload parity: returns `('axpy a b alpha mul-swap add-swap)` or nil.
+/// Matches `fmul(alpha, a[i])` or `fmul(a[i], alpha)` inside `fadd(..., b[i])` for `f64` only (scalar `f32` saxpy
+/// widens to `f64` before adding and rounds once, whereas `mulps+addps` rounds the intermediate product), preserving
+/// scalar operand order for IEEE-754 NaN payload parity: returns `('axpy a b alpha mul-swap add-swap)` or nil.
 pub fn xa_air_opt_lv_match_axpy(mul_op: Val, b_vec: Val, ety: Val, kind: Val, sc: i64, add_swap: Val, lp: Val, iv: Val, fx: Val) -> Val {
-    if (!(xa_air_opt_loop_def_op(mul_op, fx) == "l.fmul")) {
+    if ((!(ety == "f64")) || (!(xa_air_opt_loop_def_op(mul_op, fx) == "l.fmul"))) {
         None
     } else {
         let ma = xa_air_opt_loop_def_args(mul_op, fx);
@@ -2946,8 +2941,9 @@ pub fn xa_air_opt_lv_int_mm_exit(ve_nm: Val, lp: Val, dps: Val, spec: Val, vty: 
     }
 }
 
-/// Recognizes an `f64-vec` or `f32-vec` `min`/`max` reduction (2-block `l.fmin`/`l.fmax` or 3-block `br l.fcmp`):
-/// returns `#(ety vop src aidx cidx acc-first-p)` or nil.
+/// Recognizes an element-first `f64-vec` or `f32-vec` `min`/`max` reduction (2-block `l.fmin`/`l.fmax` or 3-block
+/// `br l.fcmp`): returns `#(ety vop src aidx cidx)` or nil. Accumulator-first forms are refused because a NaN element
+/// can overwrite `acc` and later be washed out by a subsequent element, making reduction order observable.
 pub fn xa_air_opt_lv_match_flt_mm(lp: Val, iv: Val, fx: Val) -> Val {
     let blocks = fx[0];
     let blkidx = fx[1];
@@ -2973,7 +2969,7 @@ pub fn xa_air_opt_lv_match_flt_mm_2b(lp: Val, iv: Val, fx: Val) -> Val {
     xa_air_opt_lv_find_fmm2_param(hps, 0, lp, iv, fx)
 }
 
-/// Scans header params for a 2-block `f64` `l.fmin`/`l.fmax` accumulator.
+/// Scans header params for a 2-block element-first `f64` `l.fmin`/`l.fmax` accumulator (`l.fmin x acc`).
 pub fn xa_air_opt_lv_find_fmm2_param(hps: Val, k: i64, lp: Val, iv: Val, fx: Val) -> Val {
     if hps.is_none() {
         None
@@ -2995,8 +2991,7 @@ pub fn xa_air_opt_lv_find_fmm2_param(hps: Val, k: i64, lp: Val, iv: Val, fx: Val
             } else {
                 let a0 = nth(0, args);
                 let a1 = nth(1, args);
-                let acc_first = (a0 == vec![sym("var"), pn]);
-                let xop = (if al_truthy(&(acc_first)) { a1 } else { (if (a1 == vec![sym("var"), pn]) { a0 } else { None }) });
+                let xop = (if (a1 == vec![sym("var"), pn]) { a0 } else { None });
                 let s64 = if xop.is_none() {
                     None
                 } else {
@@ -3008,9 +3003,9 @@ pub fn xa_air_opt_lv_find_fmm2_param(hps: Val, k: i64, lp: Val, iv: Val, fx: Val
                     xa_air_opt_lv_f32_load(xop, lp, iv, fx)
                 };
                 if (!s64.is_none()) {
-                    vec!["f64", vop, s64, k, -1, acc_first]
+                    vec!["f64", vop, s64, k, -1]
                 } else if (!s32.is_none()) {
-                    vec!["f32", vop, s32, k, -1, acc_first]
+                    vec!["f32", vop, s32, k, -1]
                 } else {
                     None
                 }
@@ -3019,7 +3014,7 @@ pub fn xa_air_opt_lv_find_fmm2_param(hps: Val, k: i64, lp: Val, iv: Val, fx: Val
     }
 }
 
-/// Matches a 3-block `br (l.fcmp olt/ogt ...)` float reduction loop (with optional boxed-cache companion param `cidx`).
+/// Matches a 3-block element-first `br (l.fcmp olt/ogt ...)` float reduction loop (with optional boxed-cache param `cidx`).
 pub fn xa_air_opt_lv_match_flt_mm_3b(tblk: Val, lp: Val, iv: Val, fx: Val) -> Val {
     let blocks = fx[0];
     let lbid = lp[3];
@@ -3067,20 +3062,20 @@ pub fn xa_air_opt_lv_match_flt_mm_3b(tblk: Val, lp: Val, iv: Val, fx: Val) -> Va
             } else {
                 xa_air_opt_lv_mm_dir(cc, nth(1, fa), nth(2, fa), xop, vec![sym("var"), anm], f_is_a)
             };
-            let s64 = if dir.is_none() {
+            let s64 = if (dir.is_none() || al_truthy(&(tail(dir)))) {
                 None
             } else {
                 xa_air_opt_lv_loadx_op(xop, "f64", 8, 11, "f64-vec", lp, iv, fx)
             };
-            let s32 = if (dir.is_none() || (!s64.is_none())) {
+            let s32 = if (dir.is_none() || al_truthy(&(tail(dir))) || (!s64.is_none())) {
                 None
             } else {
                 xa_air_opt_lv_f32_load(xop, lp, iv, fx)
             };
             if (!s64.is_none()) {
-                vec!["f64", head(dir), s64, aidx, cidx, tail(dir)]
+                vec!["f64", head(dir), s64, aidx, cidx]
             } else if (!s32.is_none()) {
-                vec!["f32", head(dir), s32, aidx, cidx, tail(dir)]
+                vec!["f32", head(dir), s32, aidx, cidx]
             } else {
                 None
             }
@@ -3173,7 +3168,7 @@ pub fn xa_air_opt_lv_emit_flt_mm(fn_: Val, fx: Val, lp: Val, iv: Val, spec: Val)
     }
 }
 
-/// Builds the `f32`/`f64` `min`/`max` reduction loop body preserving exact scalar operand order: returns `(blk . taken)`.
+/// Builds the element-first `f32`/`f64` `min`/`max` reduction loop body (`v.min`/`v.max ld acc`): returns `(blk . taken)`.
 pub fn xa_air_opt_lv_flt_mm_body(vb_nm: Val, vh_nm: Val, hvars: Val, evars: Val, xv: Val, msrc: Val, iv: Val, spec: Val, vty: Val, lanes: i64, fx: Val, taken: Val) -> Val {
     let sc = (if (lanes == 4) { 4 } else { 8 });
     let ms0 = xa_air_opt_loop_ms(taken);
@@ -3186,12 +3181,7 @@ pub fn xa_air_opt_lv_flt_mm_body(vb_nm: Val, vh_nm: Val, hvars: Val, evars: Val,
         vec![vec![sym("imm-type"), vty], msrc, head(off)],
         fx
     );
-    let args = if al_truthy(&(spec[5])) {
-        vec![nth(0, evars), head(ld)]
-    } else {
-        vec![head(ld), nth(0, evars)]
-    };
-    let va2 = xa_air_opt_loop_emit(tail(ld), "lv_va", vty, spec[1], args, fx);
+    let va2 = xa_air_opt_loop_emit(tail(ld), "lv_va", vty, spec[1], vec![head(ld), nth(0, evars)], fx);
     let in_ = xa_air_opt_lv_step_iv(xv, iv, lanes, tail(va2), fx);
     let args1 = xa_air_opt_lv_set_nth(hvars, iv[0], head(in_), 0, None);
     let blk = xa_air_mk_blk(
@@ -3205,8 +3195,8 @@ pub fn xa_air_opt_lv_flt_mm_body(vb_nm: Val, vh_nm: Val, hvars: Val, evars: Val,
     cons(blk, tail(in_)[1])
 }
 
-/// Extracts lane `k` of `vop` (`f64` or `f32` widened to `f64`) and combines with `acc` using `sop` (`l.fmin`/`l.fmax`).
-pub fn xa_air_opt_lv_flt_mm_lane(vop: Val, k: i64, f32_p: Val, sop: Val, acc_first: Val, acc: Val, ms: Val, fx: Val) -> Val {
+/// Extracts lane `k` of `vop` (`f64` or `f32` widened to `f64`) and combines element-first with `acc` via `l.fmin`/`l.fmax`.
+pub fn xa_air_opt_lv_flt_mm_lane(vop: Val, k: i64, f32_p: Val, sop: Val, acc: Val, ms: Val, fx: Val) -> Val {
     let e0 = xa_air_opt_loop_emit(
         ms,
         "lv_el",
@@ -3224,17 +3214,15 @@ pub fn xa_air_opt_lv_flt_mm_lane(vop: Val, k: i64, f32_p: Val, sop: Val, acc_fir
     } else {
         e0
     };
-    let args = (if al_truthy(&(acc_first)) { vec![acc, head(ef)] } else { vec![head(ef), acc] });
-    xa_air_opt_loop_emit(tail(ef), "lv_rd", "f64", sop, args, fx)
+    xa_air_opt_loop_emit(tail(ef), "lv_rd", "f64", sop, vec![head(ef), acc], fx)
 }
 
-/// Builds the `f32`/`f64` `min`/`max` horizontal reduction + zero/NaN fallback exit block.
+/// Builds the `f32`/`f64` `min`/`max` horizontal reduction + zero fallback exit block.
 pub fn xa_air_opt_lv_flt_mm_exit(ve_nm: Val, lp: Val, dps: Val, spec: Val, vty: Val, fx: Val, taken: Val) -> Val {
     let f32_p = (spec[0] == "f32");
     let sop = (if (spec[1] == "v.min") { "l.fmin" } else { "l.fmax" });
     let aidx = spec[3];
     let cidx = spec[4];
-    let af = spec[5];
     let hps = xa_air_blk_params(al_vec_ref(fx[0], lp[0]));
     let r = xa_air_opt_loop_name_vals(hps, fx, HashMap::new(), taken);
     let eps0 = xa_air_opt_loop_ren_params(hps, head(r), None);
@@ -3242,12 +3230,12 @@ pub fn xa_air_opt_lv_flt_mm_exit(ve_nm: Val, lp: Val, dps: Val, spec: Val, vty: 
     let va_n = xa_air_opt_licm_fresh("lv_ea", "_", 0, fx[2], tail(r));
     let ms0 = xa_air_opt_loop_ms(map_put(tail(r), va_n, true));
     let vop = vec![sym("var"), va_n];
-    let r0 = xa_air_opt_lv_flt_mm_lane(vop, 0, f32_p, sop, af, nth(aidx, hvs), ms0, fx);
-    let r1 = xa_air_opt_lv_flt_mm_lane(vop, 1, f32_p, sop, af, head(r0), tail(r0), fx);
+    let r0 = xa_air_opt_lv_flt_mm_lane(vop, 0, f32_p, sop, nth(aidx, hvs), ms0, fx);
+    let r1 = xa_air_opt_lv_flt_mm_lane(vop, 1, f32_p, sop, head(r0), tail(r0), fx);
     let rf = if al_truthy(&(f32_p)) {
         {
-            let r2 = xa_air_opt_lv_flt_mm_lane(vop, 2, true, sop, af, head(r1), tail(r1), fx);
-            xa_air_opt_lv_flt_mm_lane(vop, 3, true, sop, af, head(r2), tail(r2), fx)
+            let r2 = xa_air_opt_lv_flt_mm_lane(vop, 2, true, sop, head(r1), tail(r1), fx);
+            xa_air_opt_lv_flt_mm_lane(vop, 3, true, sop, head(r2), tail(r2), fx)
         }
     } else {
         r1
@@ -3260,42 +3248,10 @@ pub fn xa_air_opt_lv_flt_mm_exit(ve_nm: Val, lp: Val, dps: Val, spec: Val, vty: 
         vec![vec![sym("imm-sym"), "oeq"], head(rf), vec![sym("imm-f"), "0.0"]],
         fx
     );
-    let bad = if al_truthy(&(af)) {
-        {
-            let cn = xa_air_opt_loop_emit(
-                tail(cz),
-                "lv_cn",
-                "b1",
-                "l.fcmp",
-                vec![vec![sym("imm-sym"), "uno"], head(rf), head(rf)],
-                fx
-            );
-            let z0 = xa_air_opt_loop_emit(
-                tail(cn),
-                "lv_z0",
-                "i64",
-                "l.zext",
-                vec![vec![sym("imm-type"), "i64"], head(cz)],
-                fx
-            );
-            let z1 = xa_air_opt_loop_emit(
-                tail(z0),
-                "lv_z1",
-                "i64",
-                "l.zext",
-                vec![vec![sym("imm-type"), "i64"], head(cn)],
-                fx
-            );
-            let bo = xa_air_opt_loop_emit(tail(z1), "lv_bo", "i64", "l.or", vec![head(z0), head(z1)], fx);
-            xa_air_opt_loop_emit(tail(bo), "lv_bd", "b1", "l.ne", vec![head(bo), vec![sym("imm-i"), 0]], fx)
-        }
-    } else {
-        cz
-    };
     let cnil = if (cidx >= 0) {
-        xa_air_opt_loop_emit(tail(bad), "lv_nl", "val", "h.const", vec![vec![sym("imm-nil")]], fx)
+        xa_air_opt_loop_emit(tail(cz), "lv_nl", "val", "h.const", vec![vec![sym("imm-nil")]], fx)
     } else {
-        cons(None, tail(bad))
+        cons(None, tail(cz))
     };
     let rem1 = xa_air_opt_lv_set_nth(hvs, aidx, head(rf), 0, None);
     let rem2 = (if (cidx >= 0) { xa_air_opt_lv_set_nth(rem1, cidx, head(cnil), 0, None) } else { rem1 });
@@ -3306,7 +3262,7 @@ pub fn xa_air_opt_lv_flt_mm_exit(ve_nm: Val, lp: Val, dps: Val, spec: Val, vty: 
         xa_air_list_to_vec(reverse(tail(cnil)[0])),
         xa_air_mk_term(
             "br",
-            vec![head(bad), vec![sym("blk-ref"), lp[5], dps], vec![sym("blk-ref"), lp[5], rem2]],
+            vec![head(cz), vec![sym("blk-ref"), lp[5], dps], vec![sym("blk-ref"), lp[5], rem2]],
             None,
             None
         ),
