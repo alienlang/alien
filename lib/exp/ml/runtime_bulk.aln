@@ -16,7 +16,12 @@
           rt-upload-multi-bytes rt-upload-multi-into rt-download-multi-bytes
           ArenaView arenaview-dtype arenaview-numel arenaview-handle arenaview-size
           arena-read-bytes arena-read-f32-vec arena-view-live? rt-with-download-multi-arena
-          DlBuf dlbuf-cap dlbuf-fd rt-dl-buf-alloc rt-dl-buf-free rt-download-multi-into!)
+          DlBuf dlbuf-cap dlbuf-fd rt-dl-buf-alloc rt-dl-buf-free rt-download-multi-into!
+          UlBuf ulbuf-fd ulbuf-cap rt-ul-buf-alloc rt-ul-buf-free rt-ul-buf-fd rt-ul-buf-cap rt-ul-buf-live?
+          UlSpec make-ulspec ulspec-dtype ulspec-numel ulspec-off ulspec-bytes rt-ul-plan-offsets
+          rt-ul-buf-stage-bytes! rt-ul-buf-stage-u8-vec! rt-ul-buf-stage-f32-vec! rt-ul-buf-stage-i64-vec!
+          rt-upload-multi-from! rt-upload-multi-into-from! rt-upload-multi-into-from-overlap!
+          rt-download-multi-into-async! rt-download-multi-into-wait! rt-bulk-pipeline-step!)
 
   ;; Raw little-endian tensor storage, as accepted by single-tensor rt-upload-bytes.
   (struct BulkTensor (dtype str) (numel i64) (bytes str))
@@ -608,4 +613,263 @@
             (if (fx> n (dlbuf-cap b)) (r/Err "bulk download exceeds the download buffer capacity")
               (match (stamped-ranges b n (len hs))
                 ((r/Err e) (r/Err e))
-                ((r/Ok sr) (lease-views (cdr sr) hs (dlbuf-mapping b) (car sr) nil))))))))))
+                ((r/Ok sr) (lease-views (cdr sr) hs (dlbuf-mapping b) (car sr) nil)))))))))
+
+  ;; A caller-owned reusable upload buffer backed by its own sealed daemon memfd (no aliasing with
+  ;; other live UlBufs or legacy arena uploads). The guard is a generational read-only mmap handle
+  ;; on the same fd; freeing unmaps it before closing fd and unlinking the session symlink.
+  (struct UlBuf (fd i64) (guard i64) (cap i64) (dir str) (id i64))
+
+  ;; Descriptor of one tensor staged into an UlBuf at MLB1 frame byte offset off.
+  (struct UlSpec (dtype str) (numel i64) (off i64) (bytes i64))
+
+  ;; Return the underlying file descriptor of an upload buffer.
+  (def rt-ul-buf-fd ((b UlBuf)) -> i64 (ulbuf-fd b))
+
+  ;; Return the payload capacity in bytes of an upload buffer.
+  (def rt-ul-buf-cap ((b UlBuf)) -> i64 (ulbuf-cap b))
+
+  ;; True until rt-ul-buf-free unmaps the generational guard handle (never raises).
+  (def rt-ul-buf-live? ((b UlBuf)) -> bool !fs-ro
+    (fx>= (fd-mmap-len (ulbuf-guard b)) 8))
+
+  ;; Allocate a fresh sealed per-UlBuf memfd on the daemon and open it read-write on the client.
+  ;; Release with rt-ul-buf-free; steady-state uploads issue zero open/close/mmap syscalls.
+  (def rt-ul-buf-alloc ((sess rt/RtSession) (cap i64)) -> (r/Result UlBuf str) (!io !fs !fs-ro !net !try)
+    (if (or (fx< cap 8) (fx> cap (frame-cap)))
+      (r/Err "upload buffer capacity must be 8 bytes..64 MiB")
+      (match (command sess "UPLOAD_MULTI_RESERVE ulbuf")
+        ((r/Err e) (r/Err e))
+        ((r/Ok s)
+         (let ((uid (s/parse-int-strict s)))
+           (if (or (null uid) (fx<= uid 0)) (r/Err "invalid upload buffer id")
+             (let* ((dir (rt/rtsession-dir sess))
+                    (path (cat dir "/bulk-ulbuf-" (str uid) ".bin"))
+                    (fd (fd-open path 2 0)))
+               (if (fx< fd 0)
+                 (progn (sys-unlink path) (r/Err "bulk upload buffer unavailable"))
+                 (let ((g (fd-mmap-ro fd 8 0)))
+                   (if (fx< g 0)
+                     (progn (fd-close fd) (sys-unlink path) (r/Err "could not guard the bulk upload buffer"))
+                     (r/Ok (make-ulbuf fd g cap dir uid))))))))))))
+
+  ;; Unmap the generational guard, close fd, and unlink the session symlink so the daemon reclaims
+  ;; the memfd. Returns Ok t on first release and Ok nil on double-free without touching recycled FDs.
+  (def rt-ul-buf-free ((b UlBuf)) -> (r/Result bool str) (!fs !fs-ro)
+    (cond
+      ((not (rt-ul-buf-live? b)) (r/Ok nil))
+      ((not (fx= (fd-munmap (ulbuf-guard b)) 0)) (r/Err "could not unmap the upload buffer"))
+      ((fx= (fd-close (ulbuf-fd b)) 0)
+       (progn (sys-unlink (cat (ulbuf-dir b) "/bulk-ulbuf-" (str (ulbuf-id b)) ".bin")) (r/Ok t)))
+      (t (r/Err "could not close the upload buffer"))))
+
+  ;; Compute aligned MLB1 payload offsets for (dtype . numel) pairs.
+  (def- plan-offsets-loop ((xs (list (pair str i64))) (end i64) (acc (list UlSpec)))
+    -> (r/Result (pair i64 (list UlSpec)) str)
+    (if (null xs) (r/Ok (cons end (reverse acc)))
+      (let* ((item (car xs)) (dt (car item)) (n (cdr item))
+             (code (dtype-code dt)) (off (align8 end)))
+        (if (or (fx< code 0) (fx< n 0) (fx> n (frame-cap)))
+          (r/Err "invalid bulk dtype or numel")
+          (let* ((w (dtype-width code))
+                 (lim (fx/ (fx- (frame-cap) off) w)))
+            (if (fx> n lim) (r/Err "bulk frame exceeds 64 MiB")
+              (let ((sz (fx* n w)))
+                (plan-offsets-loop (cdr xs) (fx+ off sz)
+                                   (cons (make-ulspec dt n off sz) acc)))))))))
+
+  ;; Plan validated MLB1 frame offsets and total frame size for 1..256 (dtype . numel) pairs.
+  (def rt-ul-plan-offsets ((items (list (pair str i64)))) -> (r/Result (pair i64 (list UlSpec)) str)
+    (let ((n (len items)))
+      (if (or (fx< n 1) (fx> n 256)) (r/Err "bulk upload requires 1..256 tensors")
+        (plan-offsets-loop items (fx+ 8 (fx* 32 n)) nil))))
+
+  ;; Validate buffer liveness and overflow-safe [off, off + nbytes) range within cap.
+  (def- ul-check-range ((b UlBuf) (off i64) (nbytes i64)) -> (r/Result i64 str) !fs-ro
+    (cond
+      ((not (rt-ul-buf-live? b)) (r/Err "upload buffer has been released"))
+      ((or (fx< off 0) (fx< nbytes 0) (fx> off (ulbuf-cap b)) (fx> nbytes (fx- (ulbuf-cap b) off)))
+       (r/Err "upload buffer write exceeds capacity"))
+      (t (r/Ok (fx+ off 8)))))
+
+  ;; Stage raw little-endian bytes directly into UlBuf at MLB1 frame byte offset off.
+  (def rt-ul-buf-stage-bytes! ((b UlBuf) (off i64) (data str)) -> (r/Result i64 str) (!fs !fs-ro)
+    (let ((n (len data)))
+      (match (ul-check-range b off n)
+        ((r/Err e) (r/Err e))
+        ((r/Ok foff)
+          (cond
+            ((fx= n 0) (r/Ok 0))
+            ((fx= (fd-pwrite (ulbuf-fd b) data foff) n) (r/Ok n))
+            (t (r/Err "could not write staged bytes into upload buffer")))))))
+
+  ;; Stage a u8-vec directly into UlBuf at MLB1 frame byte offset off with zero heap allocation.
+  (def rt-ul-buf-stage-u8-vec! ((b UlBuf) (off i64) (v u8-vec)) -> (r/Result i64 str) (!fs !fs-ro)
+    (let ((n (u8-vec-len v)))
+      (match (ul-check-range b off n)
+        ((r/Err e) (r/Err e))
+        ((r/Ok foff)
+          (cond
+            ((fx= n 0) (r/Ok 0))
+            ((fx= (fd-pwrite-u8 (ulbuf-fd b) v 0 n foff) n) (r/Ok n))
+            (t (r/Err "could not write staged u8-vec into upload buffer")))))))
+
+  ;; Stage a packed f32-vec into UlBuf at MLB1 frame byte offset off.
+  (def rt-ul-buf-stage-f32-vec! ((b UlBuf) (off i64) (v f32-vec)) -> (r/Result i64 str) (!fs !fs-ro)
+    (let* ((n (f32-vec-len v))
+           (nbytes (if (fx> n 16777216) (fx+ (frame-cap) 1) (fx* n 4))))
+      (match (ul-check-range b off nbytes)
+        ((r/Err e) (r/Err e))
+        ((r/Ok foff)
+          (cond
+            ((fx= nbytes 0) (r/Ok 0))
+            ((fx= (fd-pwrite (ulbuf-fd b) (bytes-from-tvec v 0 n) foff) nbytes)
+             (r/Ok nbytes))
+            (t (r/Err "could not write staged f32-vec into upload buffer")))))))
+
+  ;; Stage a packed i64-vec into UlBuf at MLB1 frame byte offset off.
+  (def rt-ul-buf-stage-i64-vec! ((b UlBuf) (off i64) (v i64-vec)) -> (r/Result i64 str) (!fs !fs-ro)
+    (let* ((n (i64-vec-len v))
+           (nbytes (if (fx> n 8388608) (fx+ (frame-cap) 1) (fx* n 8))))
+      (match (ul-check-range b off nbytes)
+        ((r/Err e) (r/Err e))
+        ((r/Ok foff)
+          (cond
+            ((fx= nbytes 0) (r/Ok 0))
+            ((fx= (fd-pwrite (ulbuf-fd b) (bytes-from-tvec v 0 n) foff) nbytes)
+             (r/Ok nbytes))
+            (t (r/Err "could not write staged i64-vec into upload buffer")))))))
+
+  ;; Validate staged UlSpec entries against cap and MLB1 alignment, building the descriptor table.
+  (def- ul-header-loop ((xs (list UlSpec)) (hs (list i64)) (into bool) (end i64) (cap i64) (acc (list str)))
+    -> (r/Result (pair i64 str) str)
+    (if (null xs) (r/Ok (cons end (bytes-concat (reverse acc))))
+      (let* ((x (car xs)) (h (if into (car hs) 0))
+             (code (dtype-code (ulspec-dtype x)))
+             (n (ulspec-numel x)) (off (ulspec-off x)) (sz (ulspec-bytes x)))
+        (cond
+          ((or (fx< code 0) (fx< n 0) (fx> n (frame-cap))) (r/Err "invalid bulk dtype or numel"))
+          ((or (not (fx= off (align8 end))) (fx< sz 0) (fx> sz (fx- cap off))
+               (not (fx= sz (fx* n (dtype-width code)))))
+           (r/Err "upload buffer spec offset/size mismatch or exceeds capacity"))
+          ((and into (fx<= h 0)) (r/Err "invalid bulk target handle"))
+          (t (ul-header-loop (cdr xs) (if into (cdr hs) nil) into (fx+ off sz) cap
+                             (cons (descriptor code n off sz h) acc)))))))
+
+  ;; Stamp the ticket and MLB1 descriptor table into the live UlBuf and commit the arena upload RPC.
+  (def- ul-commit ((sess rt/RtSession) (b UlBuf) (specs (list UlSpec)) (targets (list i64))
+                   (verb str) (into bool)) -> (r/Result (list i64) str) (!io !fs !fs-ro !net !try)
+    (let ((n (len specs)))
+      (cond
+        ((or (fx< n 1) (fx> n 256)) (r/Err "bulk upload requires 1..256 tensors"))
+        ((and into (not (fx= n (len targets)))) (r/Err "bulk update requires matching target handles"))
+        ((not (equal (ulbuf-dir b) (rt/rtsession-dir sess))) (r/Err "upload buffer belongs to another session"))
+        ((not (rt-ul-buf-live? b)) (r/Err "upload buffer has been released"))
+        (t (let ((hdr-end (fx+ 8 (fx* 32 n))))
+             (if (fx> hdr-end (ulbuf-cap b)) (r/Err "upload buffer capacity too small for descriptor table")
+               (match (ul-header-loop specs targets into hdr-end (ulbuf-cap b)
+                                      (list (cat "MLB1" (bytes-u32 n))))
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok pair)
+                  (let* ((fsize (car pair)) (hdr (cdr pair))
+                         (ticket (sys-time-ns))
+                         (prefix (cat (word64 ticket) hdr))
+                         (plen (len prefix)))
+                    (if (not (fx= (fd-pwrite (ulbuf-fd b) prefix 0) plen))
+                      (r/Err "could not write bulk upload header")
+                      (match (finish-upload sess (cat verb " " (str fsize) " " (str ticket) " @" (str (ulbuf-id b))) n)
+                        ((r/Err e) (r/Err e))
+                        ((r/Ok hs) (if (or (not into) (equal hs targets))
+                                     (r/Ok hs) (r/Err "bulk update target mismatch"))))))))))))))
+
+  ;; Allocate fresh device/host slots from tensors already staged in UlBuf (zero open/mmap/copy).
+  (def rt-upload-multi-from! ((sess rt/RtSession) (b UlBuf) (specs (list UlSpec)))
+    -> (r/Result (list i64) str) (!io !fs !fs-ro !net !try)
+    (ul-commit sess b specs nil "UPLOAD_MULTI_ARENA" nil))
+
+  ;; Overwrite existing slots in-place from tensors already staged in UlBuf.
+  (def rt-upload-multi-into-from! ((sess rt/RtSession) (b UlBuf) (targets (list i64)) (specs (list UlSpec)))
+    -> (r/Result (list i64) str) (!io !fs !fs-ro !net !try)
+    (if (null targets) (r/Err "bulk update requires target handles")
+      (ul-commit sess b specs targets "UPLOAD_MULTI_INTO_ARENA" t)))
+
+  ;; Overwrite existing slots on the dedicated H2D copy stream with event handoff to the compute
+  ;; stream, overlapping with prior compute on disjoint slots.
+  (def rt-upload-multi-into-from-overlap! ((sess rt/RtSession) (b UlBuf) (targets (list i64)) (specs (list UlSpec)))
+    -> (r/Result (list i64) str) (!io !fs !fs-ro !net !try)
+    (if (null targets) (r/Err "bulk update requires target handles")
+      (ul-commit sess b specs targets "UPLOAD_MULTI_INTO_ARENA_OVERLAP" t)))
+
+  ;; Parse "<size> <token>" returned by DOWNLOAD_MULTI_ARENA_ASYNC / WAIT.
+  (def- parse-async-reply ((s str)) -> (r/Result (pair i64 i64) str)
+    (let ((sp (string-find s " " 0)))
+      (if (fx<= sp 0) (r/Err "invalid bulk async reply")
+        (let ((n (s/parse-int-strict (sub s 0 sp)))
+              (tok (s/parse-int-strict (sub s (fx+ sp 1) (len s)))))
+          (if (or (null n) (null tok) (fx< n 8) (fx> n (frame-cap)) (fx<= tok 0))
+            (r/Err "invalid bulk async reply size or token")
+            (r/Ok (cons n tok)))))))
+
+  ;; Enqueue an async D2H into DlBuf on the dedicated copy stream and return (packed-tag . handles)
+  ;; immediately (packing frame size and monotonic wait token). Call rt-download-multi-into-wait!
+  ;; before reading views.
+  (def rt-download-multi-into-async! ((sess rt/RtSession) (b DlBuf) (hs (list i64)))
+    -> (r/Result (pair i64 (list i64)) str) (!io !fs !fs-ro !net !try)
+    (cond
+      ((or (null hs) (fx> (len hs) 256)) (r/Err "bulk download requires 1..256 handles"))
+      ((not (equal (dlbuf-dir b) (rt/rtsession-dir sess))) (r/Err "download buffer belongs to another session"))
+      ((not (dlbuf-live? b)) (r/Err "download buffer has been released"))
+      (t (match (command sess (cat "DOWNLOAD_MULTI_ARENA_ASYNC " (string-join (handle-tokens hs nil) " ")))
+           ((r/Err e) (r/Err e))
+           ((r/Ok s)
+            (match (parse-async-reply s)
+              ((r/Err e) (r/Err e))
+              ((r/Ok nt)
+               (let ((n (car nt)) (tok (cdr nt)))
+                 (if (fx> n (dlbuf-cap b)) (r/Err "bulk download exceeds the download buffer capacity")
+                   (r/Ok (cons (fx+ (fx* tok 134217728) n) hs)))))))))))
+
+  ;; Join the pending async D2H from rt-download-multi-into-async!, verifying both the monotonic
+  ;; wait token and frame size, and return live DlBuf views.
+  (def rt-download-multi-into-wait! ((sess rt/RtSession) (b DlBuf) (pend (pair i64 (list i64))))
+    -> (r/Result (list ArenaView) str) (!io !fs !fs-ro !net !try)
+    (cond
+      ((not (equal (dlbuf-dir b) (rt/rtsession-dir sess))) (r/Err "download buffer belongs to another session"))
+      ((not (dlbuf-live? b)) (r/Err "download buffer has been released"))
+      (t (let* ((tag (car pend))
+                (want-size (fxand tag 134217727))
+                (want-tok (fx/ tag 134217728)))
+           (if (or (fx<= want-tok 0) (fx< want-size 8)) (r/Err "invalid pending async download token")
+             (match (command sess (cat "DOWNLOAD_MULTI_ARENA_WAIT " (str want-tok)))
+               ((r/Err e) (r/Err e))
+               ((r/Ok s)
+                (match (parse-async-reply s)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok nt)
+                   (if (or (not (fx= (car nt) want-size)) (not (fx= (cdr nt) want-tok)))
+                     (r/Err "bulk async download size or token mismatch")
+                     (match (stamped-ranges b want-size (len (cdr pend)))
+                       ((r/Err e) (r/Err e))
+                       ((r/Ok sr) (lease-views (cdr sr) (cdr pend) (dlbuf-mapping b) (car sr) nil)))))))))))))
+
+  ;; One steady-state pipelined step: upload next batch on h2d_stream, launch compute on the compute
+  ;; stream (returning output handles), wait for the previous batch's async D2H, consume its DlBuf
+  ;; views while current compute executes, and kick off async D2H for the current outputs on d2h_stream.
+  (def (rt-bulk-pipeline-step! a !e)
+    ((sess rt/RtSession) (ul UlBuf) (dl DlBuf) (in-targets (list i64)) (specs (list UlSpec))
+     (prev-dl (pair i64 (list i64))) (launch (fn () (r/Result (list i64) str) !e))
+     (consume (fn ((list ArenaView)) a !e)))
+    -> (r/Result (pair a (pair i64 (list i64))) str) (!io !fs !fs-ro !net !try !e)
+    (match (rt-upload-multi-into-from-overlap! sess ul in-targets specs)
+      ((r/Err e) (r/Err e))
+      ((r/Ok _)
+       (match (funcall launch)
+         ((r/Err e) (progn (rt-download-multi-into-wait! sess dl prev-dl) (r/Err e)))
+         ((r/Ok out-handles)
+          (match (rt-download-multi-into-wait! sess dl prev-dl)
+            ((r/Err e) (r/Err e))
+            ((r/Ok views)
+             (let ((out-val (funcall consume views)))
+               (match (rt-download-multi-into-async! sess dl out-handles)
+                 ((r/Err e) (r/Err e))
+                 ((r/Ok next-pend) (r/Ok (cons out-val next-pend)))))))))))))
