@@ -1967,7 +1967,18 @@
 ;; Retguard code for a tailcall attribute list (0 = MV truncation only, nil = none).
 (def xa-be-wasm-retguard (attrs) (xa-be-a64-retguard-code attrs))
 
-;; Lower tailcall / tailcall.u: wasm `return_call` when result types match, else call + return.
+;; Tail call f: `return_call`, or `call` + `return` under --wasm-no-tail-call (hosts without the tail-call proposal).
+(def xa-be-wasm-rcall (f mc acc)
+  (if (xa-be-wasm-o mc "no-tail-call") (xa-obj-wasm-return (xa-obj-wasm-call f acc)) (xa-obj-wasm-return-call f acc)))
+
+;; Tail call through the closure table at type ty: `return_call_indirect`, or `call_indirect` + `return`.
+(def xa-be-wasm-ricall (ty mc acc)
+  (if (xa-be-wasm-o mc "no-tail-call")
+    (xa-obj-wasm-return (xa-obj-wasm-call-indirect ty acc))
+    (xa-obj-wasm-return-call-indirect ty acc)))
+
+;; Lower tailcall / tailcall.u: wasm `return_call` (call + return under --wasm-no-tail-call) when result types
+;; match, else call + return.
 (def xa-be-wasm-emit-tailcall (tm fx mc acc)
   (let* ((args (xa-air-term-args tm))
          (nm (xa-air-v-callee-name args))
@@ -1978,7 +1989,7 @@
          (tg (xa-be-wasm-retguard (xa-air-term-attrs tm))))
     (if (and same (null tg) (not (xa-be-wasm-variadic-p nm mc)))
       (let ((r (xa-be-wasm-ops (cdr args) (xa-be-wasm-info-pvts info) fx mc acc)))
-        (cons (xa-obj-wasm-return-call (nth 0 info) (xa-be-wasm-epi fx (cdr r) (car r))) (cdr r)))
+        (cons (xa-be-wasm-rcall (nth 0 info) (cdr r) (xa-be-wasm-epi fx (cdr r) (car r))) (cdr r)))
       (let ((cr (xa-be-wasm-emit-call-core nm (cdr args) fx mc acc)))
         (cons (xa-be-wasm-guard-ret tg (nth 2 cr) fx (nth 1 cr) (xa-be-wasm-call-legacy info (nth 0 cr)))
               (nth 1 cr))))))
@@ -2016,7 +2027,7 @@
          (r1 (if tail-p (xa-be-wasm-stage-tail cargs 0 fx mc acc) (xa-be-wasm-stage cargs 0 fx mc acc)))
          (r2 (xa-be-wasm-clo-callee (car args) argc tail-p fx (cdr r1) (car r1))))
     (if tail-p
-      (cons (xa-obj-wasm-return-call-indirect (xa-be-wasm-clo-type) (xa-be-wasm-epi fx (cdr r2) (car r2))) (cdr r2))
+      (cons (xa-be-wasm-ricall (xa-be-wasm-clo-type) (cdr r2) (xa-be-wasm-epi fx (cdr r2) (car r2))) (cdr r2))
       (cons (xa-be-wasm-guard-ret tg 126 fx (cdr r2) (xa-obj-wasm-call-indirect (xa-be-wasm-clo-type) (car r2)))
             (cdr r2)))))
 
@@ -2473,14 +2484,14 @@
        (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress))
        (xa-obj-wasm-if 64)
        (xa-obj-wasm-local-get 0)
-       (xa-obj-wasm-return-call (xa-be-wasm-fidx "rt_alloc_slow" mc))
+       (xa-be-wasm-rcall (xa-be-wasm-fidx "rt_alloc_slow" mc) mc)
        (xa-obj-wasm-end)))
     ((equal nm "rt_b_cons")
      (->> acc
        (xa-obj-wasm-global-get (xa-be-wasm-g-gc-stress))
        (xa-obj-wasm-if 64)
        (xa-obj-wasm-local-get 0) (xa-obj-wasm-local-get 1)
-       (xa-obj-wasm-return-call (xa-be-wasm-fidx "rt_cons_slow" mc))
+       (xa-be-wasm-rcall (xa-be-wasm-fidx "rt_cons_slow" mc) mc)
        (xa-obj-wasm-end)))
     ((equal nm "rt_alloc_slow")
      (->> acc
@@ -2606,8 +2617,8 @@
          (pre (if imm acc (cons (xa-air-mk-inst (list (list tmp "i64")) "l.add" (list off (list 'imm-i 8)) nil nil nil) acc)))
          (lo (cat (str nm) "%lo")) (hi (cat (str nm) "%hi"))
          (ty (list 'imm-type "i64")) (base (nth 1 args))
-         (vt1 (->> vt (xa-be-wasm-mput tmp (list tmp "i64" nil)) (xa-be-wasm-mput lo (list lo "i64" nil))
-                (xa-be-wasm-mput hi (list hi "i64" nil)))))
+         (vt0 (if imm vt (xa-be-wasm-mput tmp (list tmp "i64" nil) vt)))
+         (vt1 (->> vt0 (xa-be-wasm-mput lo (list lo "i64" nil)) (xa-be-wasm-mput hi (list hi "i64" nil)))))
     (cons (if ld
             (cons (xa-air-mk-inst (list (list hi "i64")) "l.load" (list ty base off8) nil nil nil)
               (cons (xa-air-mk-inst (list (list lo "i64")) "l.load" (list ty base off) nil nil nil) pre))

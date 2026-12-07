@@ -350,7 +350,7 @@ function xaBeWasmAsmStep(form: unknown): unknown {
   } else if ((pairp(form) && symbolp(head(form)))) {
     const h = stringDowncase(al_str(head(form)));
     const a = tail(form);
-    return xaBeWasmStrCase(h, "lget"([cons(sym("xa-obj-wasm-local-get"), a)]), "lset"([cons(sym("xa-obj-wasm-local-set"), a)]), "ltee"([cons(sym("xa-obj-wasm-local-tee"), a)]), "gget"([cons(sym("xa-obj-wasm-global-get"), a)]), "gset"([cons(sym("xa-obj-wasm-global-set"), a)]), "i32"([cons(sym("xa-obj-wasm-i32-const"), a)]), "i64"([cons(sym("xa-obj-wasm-i64-const"), a)]), "f64b"([cons(sym("xa-obj-wasm-f64-const-bits"), a)]), "op"([cons(sym("xa-obj-wasm-op"), a)]), "mem"([cons(sym("xa-obj-wasm-mem"), a)]), "call"([cons(sym("xa-obj-wasm-call"), a)]), "call-fn"([[sym("xa-obj-wasm-call"), [sym("xa-be-wasm-fidx"), head(a), head(tail(a))]]]), "rcall"([cons(sym("xa-obj-wasm-return-call"), a)]), "icall"([cons(sym("xa-obj-wasm-call-indirect"), a)]), "ricall"([cons(sym("xa-obj-wasm-return-call-indirect"), a)]), "if"([cons(sym("xa-obj-wasm-if"), a)]), "else"([[sym("xa-obj-wasm-else")]]), "end"([[sym("xa-obj-wasm-end")]]), "br"([cons(sym("xa-obj-wasm-br"), a)]), "drop"([[sym("xa-obj-wasm-drop")]]), "ret"([[sym("xa-obj-wasm-return")]]), "unreach"([[sym("xa-obj-wasm-unreachable")]]), "select"([[sym("xa-obj-wasm-select")]]), "try"([cons(sym("xa-obj-wasm-try"), a)]), "catch"([cons(sym("xa-obj-wasm-catch"), a)]), "catch-all"([[sym("xa-obj-wasm-catch-all")]]), "rethrow"([cons(sym("xa-obj-wasm-rethrow"), a)]), "throw"([cons(sym("xa-obj-wasm-throw"), a)]), "mcopy"([[sym("xa-obj-wasm-memory-copy")]]), "mfill"([[sym("xa-obj-wasm-memory-fill")]]), "msize"([[sym("xa-obj-wasm-memory-size")]]), "mgrow"([[sym("xa-obj-wasm-memory-grow")]]), "trap-if"(
+    return xaBeWasmStrCase(h, "lget"([cons(sym("xa-obj-wasm-local-get"), a)]), "lset"([cons(sym("xa-obj-wasm-local-set"), a)]), "ltee"([cons(sym("xa-obj-wasm-local-tee"), a)]), "gget"([cons(sym("xa-obj-wasm-global-get"), a)]), "gset"([cons(sym("xa-obj-wasm-global-set"), a)]), "i32"([cons(sym("xa-obj-wasm-i32-const"), a)]), "i64"([cons(sym("xa-obj-wasm-i64-const"), a)]), "f64b"([cons(sym("xa-obj-wasm-f64-const-bits"), a)]), "op"([cons(sym("xa-obj-wasm-op"), a)]), "mem"([cons(sym("xa-obj-wasm-mem"), a)]), "call"([cons(sym("xa-obj-wasm-call"), a)]), "call-fn"([[sym("xa-obj-wasm-call"), [sym("xa-be-wasm-fidx"), head(a), head(tail(a))]]]), "rcall"([cons(sym("xa-be-wasm-rcall"), a)]), "icall"([cons(sym("xa-obj-wasm-call-indirect"), a)]), "ricall"([cons(sym("xa-be-wasm-ricall"), a)]), "if"([cons(sym("xa-obj-wasm-if"), a)]), "else"([[sym("xa-obj-wasm-else")]]), "end"([[sym("xa-obj-wasm-end")]]), "br"([cons(sym("xa-obj-wasm-br"), a)]), "drop"([[sym("xa-obj-wasm-drop")]]), "ret"([[sym("xa-obj-wasm-return")]]), "unreach"([[sym("xa-obj-wasm-unreachable")]]), "select"([[sym("xa-obj-wasm-select")]]), "try"([cons(sym("xa-obj-wasm-try"), a)]), "catch"([cons(sym("xa-obj-wasm-catch"), a)]), "catch-all"([[sym("xa-obj-wasm-catch-all")]]), "rethrow"([cons(sym("xa-obj-wasm-rethrow"), a)]), "throw"([cons(sym("xa-obj-wasm-throw"), a)]), "mcopy"([[sym("xa-obj-wasm-memory-copy")]]), "mfill"([[sym("xa-obj-wasm-memory-fill")]]), "msize"([[sym("xa-obj-wasm-memory-size")]]), "mgrow"([[sym("xa-obj-wasm-memory-grow")]]), "trap-if"(
       [
         [sym("xa-obj-wasm-if"), 64n],
         [sym("xa-obj-wasm-call"), [sym("xa-be-wasm-fidx"), head(a), head(tail(a))]],
@@ -2232,7 +2232,7 @@ export function xaBeWasmStubBody(nm: unknown, mc: unknown): unknown {
   return xaBeWasmStrCase(nm, "rt_gc_entry"([null, xaObjWasmCall(xaBeWasmFidx("rt_gc_run", mc), null)]), "rt_call_clo"(
     [
       [126n],
-      xaBeWasmAsm(null, lget(0n), i64(7n), op(131n), i64(4n), op(82n), trapIf("rt_err_notfn", mc), lget(0n), lget(2n), op(167n), lget(1n), op(167n), xaBeWasmLoadCloIndex(0n, mapPut(new Map(), "ta", 3n), mc), ricall(xaBeWasmCloType()))
+      xaBeWasmAsm(null, lget(0n), i64(7n), op(131n), i64(4n), op(82n), trapIf("rt_err_notfn", mc), lget(0n), lget(2n), op(167n), lget(1n), op(167n), xaBeWasmLoadCloIndex(0n, mapPut(new Map(), "ta", 3n), mc), ricall(xaBeWasmCloType(), mc))
     ]
   ), "rt_call_clo_vec"(xaBeWasmCallVectorBody(mc)), ("rt_sha256_blocks_shani"("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([null, xaObjWasmUnreachable(null)]), "rt_crc32c_hw"([null, xaObjWasmI64Const(0n, null)]), "rt_clone_thread"([null, xaObjWasmI64Const(-38n, null)]), "rt_wasm_memory_size"([[126n], xaBeWasmAsm(null, msize(), op(173n), ltee(0n), xaBeWasmSyncMemlim(), lget(0n))]), "rt_wasm_memory_grow"(
     [
@@ -2333,7 +2333,7 @@ export function xaBeWasmPro0Body(ng: unknown, mc: unknown): unknown {
 
 /** Bodies of outlined memory, shadow-frame, and bump-allocator helper stubs. */
 export function xaBeWasmCompactStubBody(nm: unknown, mc: unknown): unknown {
-  return xaBeWasmStrCase(nm, "__wasm_ld64"(xaBeWasmLd64KBody(0n, mc)), "__wasm_ld64_o"([null, xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), rcall(xaBeWasmFidx("__wasm_ld64", mc)))]), "__wasm_ld64_m5"(xaBeWasmLd64KBody(-5n, mc)), "__wasm_ld64_3"(xaBeWasmLd64KBody(3n, mc)), "__wasm_ld64_6"(xaBeWasmLd64KBody(6n, mc)), "__wasm_ld64_7"(xaBeWasmLd64KBody(7n, mc)), "__wasm_ld64_8"(xaBeWasmLd64KBody(8n, mc)), "__wasm_ld64_11"(xaBeWasmLd64KBody(11n, mc)), "__wasm_ld64_14"(xaBeWasmLd64KBody(14n, mc)), "__wasm_ld64_15"(xaBeWasmLd64KBody(15n, mc)), "__wasm_ld64_16"(xaBeWasmLd64KBody(16n, mc)), "__wasm_ld64_19"(xaBeWasmLd64KBody(19n, mc)), "__wasm_ld64_24"(xaBeWasmLd64KBody(24n, mc)), "__wasm_ld64_27"(xaBeWasmLd64KBody(27n, mc)), "__wasm_ld8"([null, xaBeWasmAsm(null, lget(0n), callFn("__wasm_chk1", mc), mem(48n, 0n, 0n))]), "__wasm_ld8_o"([null, xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), callFn("__wasm_chk1", mc), mem(48n, 0n, 0n))]), "__wasm_st8"([null, xaBeWasmAsm(null, lget(0n), callFn("__wasm_chk1", mc), lget(1n), mem(60n, 0n, 0n))]), "__wasm_st8_o"(
+  return xaBeWasmStrCase(nm, "__wasm_ld64"(xaBeWasmLd64KBody(0n, mc)), "__wasm_ld64_o"([null, xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), rcall(xaBeWasmFidx("__wasm_ld64", mc), mc))]), "__wasm_ld64_m5"(xaBeWasmLd64KBody(-5n, mc)), "__wasm_ld64_3"(xaBeWasmLd64KBody(3n, mc)), "__wasm_ld64_6"(xaBeWasmLd64KBody(6n, mc)), "__wasm_ld64_7"(xaBeWasmLd64KBody(7n, mc)), "__wasm_ld64_8"(xaBeWasmLd64KBody(8n, mc)), "__wasm_ld64_11"(xaBeWasmLd64KBody(11n, mc)), "__wasm_ld64_14"(xaBeWasmLd64KBody(14n, mc)), "__wasm_ld64_15"(xaBeWasmLd64KBody(15n, mc)), "__wasm_ld64_16"(xaBeWasmLd64KBody(16n, mc)), "__wasm_ld64_19"(xaBeWasmLd64KBody(19n, mc)), "__wasm_ld64_24"(xaBeWasmLd64KBody(24n, mc)), "__wasm_ld64_27"(xaBeWasmLd64KBody(27n, mc)), "__wasm_ld8"([null, xaBeWasmAsm(null, lget(0n), callFn("__wasm_chk1", mc), mem(48n, 0n, 0n))]), "__wasm_ld8_o"([null, xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), callFn("__wasm_chk1", mc), mem(48n, 0n, 0n))]), "__wasm_st8"([null, xaBeWasmAsm(null, lget(0n), callFn("__wasm_chk1", mc), lget(1n), mem(60n, 0n, 0n))]), "__wasm_st8_o"(
     [
       null,
       xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), callFn("__wasm_chk1", mc), lget(2n), mem(60n, 0n, 0n))
@@ -2341,7 +2341,7 @@ export function xaBeWasmCompactStubBody(nm: unknown, mc: unknown): unknown {
   ), "__wasm_st64"(xaBeWasmSt64KBody(0n, mc)), "__wasm_st64_o"(
     [
       null,
-      xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), lget(2n), rcall(xaBeWasmFidx("__wasm_st64", mc)))
+      xaBeWasmAsm(null, lget(0n), lget(1n), op(124n), lget(2n), rcall(xaBeWasmFidx("__wasm_st64", mc), mc))
     ]
   ), "__wasm_st64_8"(xaBeWasmSt64KBody(8n, mc)), "__wasm_st64_16"(xaBeWasmSt64KBody(16n, mc)), "__wasm_st64_24"(xaBeWasmSt64KBody(24n, mc)), "__wasm_st64_32"(xaBeWasmSt64KBody(32n, mc)), "__wasm_chk1"(xaBeWasmChkBody(1n, mc)), "__wasm_chk2"(xaBeWasmChkBody(2n, mc)), "__wasm_chk4"(xaBeWasmChkBody(4n, mc)), "__wasm_chk8"(xaBeWasmChkBody(8n, mc)), "__wasm_chk16"(xaBeWasmChkBody(16n, mc)), "__wasm_chk16_off"(
     [
@@ -2482,7 +2482,7 @@ export function xaBeWasmThunkBody(nm: unknown, mc: unknown): unknown {
     const a0 = xaBeWasmAsm(null, lget(2n), i32(n), op(71n), if_(64n), lget(0n), lget(2n), op(173n), callFn("rt_err_arity_clo", mc), unreach(), end(), lget(0n), gset(xaBeWasmGClo()));
     const a1 = xaBeWasmThunkArgs(ptys, 0n, a0);
     if (((!(al_truthy(nth(4n, info)))) && (!(rvt === null)) && (rvt === 126n))) {
-      return xaObjWasmReturnCall(nth(0n, info), a1);
+      return xaBeWasmRcall(nth(0n, info), mc, a1);
     } else {
       return xaBeWasmThunkRet(rvt, xaBeWasmCallLegacy(info, xaObjWasmCall(nth(0n, info), a1)));
     }
@@ -3262,7 +3262,7 @@ export function xaBeWasmFfiPvts(ps: unknown, acc: unknown): unknown {
 
 /**
  * Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
- * ("no-eh", "no-simd", "compact", "strip", "min-pages"); nil when unset, so the defaults stay byte-identical.
+ * ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages"); nil when unset (defaults byte-identical).
  */
 export function xaBeWasmO(mc: unknown, k: unknown): unknown {
   const o = (mc.get("wo") ?? null);
@@ -3277,7 +3277,9 @@ export function xaBeWasmO(mc: unknown, k: unknown): unknown {
  * Wrap a host helper body under the activation protocol of export-c wrappers: recover a trapped previous activation,
  * save the state into the six locals from sv, run the reversed fragment body (leaving a bt-typed value) inside try,
  * yield the reversed fragment dflt on the exit tag, and restore the state on every exit. Under --wasm-no-eh the body
- * runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag.
+ * runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag, but a host
+ * exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
+ * top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
  */
 export function xaBeWasmHelperGuard(sv: unknown, bt: unknown, body: unknown, dflt: unknown, mc: unknown): unknown {
   if (al_truthy(xaBeWasmO(mc, "no-eh"))) {

@@ -1571,11 +1571,16 @@ def xac_print_help() -> int:
 # !caps: !io
 def xac_print_help_wasm() -> int:
     print("  --wasm-no-eh              wasm32: emit no exception handling (no tag section, try or throw; errors trap)")
+    print("                            a host exception thrown out of an extern-c import needs alien_wasm_reset()")
+    print("                            from top level before the instance is reused")
     print("  --wasm-no-simd            wasm32: emit no v128 (runtime copies lowered to i64; loops stay scalar)")
+    print("  --wasm-no-tail-call       wasm32: emit call + return instead of return_call / return_call_indirect")
+    print("                            (self tail loops stay in constant stack; other tail-call chains use the host stack)")
     print("  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery")
     print("  --wasm-strip              wasm32: omit the custom name section")
     print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..4095 (default: 128)")
-    print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-compact --wasm-strip --wasm-min-pages 1")
+    print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip")
+    print("                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)")
     return 0
 
 # Print the Execution help section (run-time flags forwarded to --run / --call / --jit-aln).
@@ -1822,17 +1827,21 @@ def xac_wasm_target_p(opts: XacOpts) -> bool:
         al_equal(opts.get("target"), "wasm32-wasi")
     )
 
-# Check whether any opt-in embedded wasm32 flag (--wasm-no-eh/-no-simd/-compact/-strip/-embedded/-min-pages) is set.
+# Check whether any opt-in embedded wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
+# -min-pages) is set.
 def xac_wasm_flags_p(opts: XacOpts) -> bool:
     return al_or(
         opts.get("wasm-no-eh"),
         lambda: al_or(
             opts.get("wasm-no-simd"),
             lambda: al_or(
-                opts.get("wasm-compact"),
+                opts.get("wasm-no-tail-call"),
                 lambda: al_or(
-                    opts.get("wasm-strip"),
-                    lambda: al_or(opts.get("wasm-embedded"), lambda: al_bool((not (opts.get("wasm-min-pages") is None))))
+                    opts.get("wasm-compact"),
+                    lambda: al_or(
+                        opts.get("wasm-strip"),
+                        lambda: al_or(opts.get("wasm-embedded"), lambda: al_bool((not (opts.get("wasm-min-pages") is None))))
+                    )
                 )
             )
         )
@@ -2181,6 +2190,8 @@ def xac_bool_flag_key(a: str) -> Any:
         return "wasm-no-eh"
     elif al_equal(a, "--wasm-no-simd"):
         return "wasm-no-simd"
+    elif al_equal(a, "--wasm-no-tail-call"):
+        return "wasm-no-tail-call"
     elif al_equal(a, "--wasm-compact"):
         return "wasm-compact"
     elif al_equal(a, "--wasm-strip"):
