@@ -145,10 +145,8 @@
          (mod0 (xa-cmod-upd mod0b :objpfx objid))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
-         (mod1 (xa-rstl-lower-cmod
-                 (if (not (null (xa-sb-get "xa-std-proper-list-p" (xa-cmod-xcmfuns mod1a))))
-                   mod1a
-                   (xa-xao-seed-externs (list (cons "xa-std-proper-list-p" 1)) mod1a))))
+         (gen-refs (xa-xao-gen-std-refs (xa-cmod-xcmfuns mod1a)))
+         (mod1 (xa-rstl-lower-cmod (xa-xao-seed-gen-refs gen-refs mod1a)))
          (mod1u (xa-check-unique-mod (xa-check-fn-caps-mod mod1 nil)))
          (mod1s0 (xa-shake-mod (xa-trm-keep-impls mod1u) nil))
          (mod1s (if (eq (xa-cmod-xcmfunord mod1s0) (xa-cmod-xcmfunord mod1u))
@@ -157,9 +155,7 @@
          (mod1f (xa-infer-fixparams mod1s))
          (mod1ty (xa-xao-eta-wrap-effpoly-mod (xa-infer-types-mod mod1f)))
          (local-set (xa-build-name-set (xa-cmod-xcmfunord mod1ty) nil))
-         (extalist1 (if (not (null (xa-sb-get "xa-std-proper-list-p" local-set)))
-                      extalist
-                      (cons (cons "xa-std-proper-list-p" 1) extalist)))
+         (extalist1 (xa-xao-gen-ref-externs gen-refs local-set extalist))
          (alias-metas (xa-append-fast ifm (xa-ta-own-metas mforms ifm)))
          (mv-ret-map (xa-xao-a64-mv-ret-map (xa-tgx-ext-items ifitems) alias-metas (map)))
          (ext-sigs (xa-xao-a64-ext-sigs-loop extalist1 local-set mv-ret-map (map)))
