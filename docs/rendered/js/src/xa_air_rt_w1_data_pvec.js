@@ -2540,9 +2540,13 @@ function xaAirRtW1dPvecPart08() {
       [[sym("v"), sym("val")], [sym("s"), sym("val")]],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
         sym("let"),
-        [[sym("wv"), sym("i64"), [sym("val->i64"), sym("v")]]],
+        [
+          [sym("wv"), sym("i64"), [sym("val->i64"), sym("v")]],
+          [sym("ws"), sym("i64"), [sym("val->i64"), sym("s")]]
+        ],
         [
           sym("if"),
           [
@@ -2554,42 +2558,26 @@ function xaAirRtW1dPvecPart08() {
               56n
             ]
           ],
-          [sym("progn"), [sym("call-void"), "rt_err_not_f64v", sym("wv")], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_w1d_err_not_f64v_val", sym("wv")]
         ],
         [
-          sym("let*"),
+          sym("if"),
           [
-            [sym("sc"), sym("f64"), [sym("call"), "rt_w1d_scalar_f64", sym("s")]],
+            sym("or"),
+            [sym("!="), [sym("and"), sym("ws"), 7n], 5n],
             [
-              sym("n"),
-              sym("i64"),
-              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("v")], 5n]], 8n]
-            ],
-            [sym("totb"), sym("i64"), [sym("+"), 16n, [sym("*"), sym("n"), 8n]]]
+              sym("!="),
+              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("ws"), 5n]], 0n], 248n],
+              216n
+            ]
           ],
-          [
-            sym("if"),
-            [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
-            [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("n"), 1n]]
-          ],
-          [
-            sym("let*"),
-            [
-              [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
-              [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]]
-            ],
-            [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 56n]],
-            [sym("store"), sym("i64"), sym("pp"), 8n, sym("n")],
-            [
-              sym("call-void"),
-              "rt_w1d_f64_scale_lanes",
-              [sym("+"), sym("p"), 16n],
-              [sym("+"), [sym("val->i64"), sym("v")], 11n],
-              sym("n"),
-              sym("sc")
-            ],
-            [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
-          ]
+          [sym("tailcall"), "rt_w1n_err_not_f64_val", sym("ws")]
+        ],
+        [
+          sym("tailcall"),
+          "rt_b_f64_vec_scale_u",
+          sym("v"),
+          [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), sym("ws"), 5n]], 8n]
         ]
       ]
     ],
@@ -2614,10 +2602,11 @@ function xaAirRtW1dPvecPart08() {
         [sym("py"), sym("i64")],
         [sym("nf"), sym("i64")],
         [sym("nu"), sym("i64")],
-        [sym("sc"), sym("f64")]
+        [sym("sc"), sym("f64")],
+        [sym("res"), sym("val")]
       ],
       sym("->"),
-      null,
+      [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
         sym("impl"),
@@ -2634,10 +2623,20 @@ function xaAirRtW1dPvecPart08() {
               sym("py"),
               sym("nf"),
               sym("nu"),
-              sym("sc")
+              sym("sc"),
+              sym("res")
             ]
           ],
-          [sym("tailcall"), "rt_w1x_f64_axpy_sse", sym("dp"), sym("px"), sym("py"), sym("nu"), sym("sc")]
+          [
+            sym("tailcall"),
+            "rt_w1x_f64_axpy_sse",
+            sym("dp"),
+            sym("px"),
+            sym("py"),
+            sym("nu"),
+            sym("sc"),
+            sym("res")
+          ]
         ],
         [
           sym("aarch64"),
@@ -2652,10 +2651,20 @@ function xaAirRtW1dPvecPart08() {
               sym("py"),
               sym("nf"),
               sym("nu"),
-              sym("sc")
+              sym("sc"),
+              sym("res")
             ]
           ],
-          [sym("tailcall"), "rt_w1x_f64_axpy_sse", sym("dp"), sym("px"), sym("py"), sym("nu"), sym("sc")]
+          [
+            sym("tailcall"),
+            "rt_w1x_f64_axpy_sse",
+            sym("dp"),
+            sym("px"),
+            sym("py"),
+            sym("nu"),
+            sym("sc"),
+            sym("res")
+          ]
         ],
         [
           sym("portable"),
@@ -2743,7 +2752,7 @@ function xaAirRtW1dPvecPart08() {
               [sym("set!"), sym("y"), [sym("ptr+"), sym("y"), 8n]],
               [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
             ],
-            [sym("ret")]
+            [sym("ret"), sym("res")]
           ]
         ]
       ]
@@ -2754,81 +2763,29 @@ function xaAirRtW1dPvecPart08() {
       [[sym("a"), sym("val")], [sym("x"), sym("val")], [sym("y"), sym("val")]],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
-        sym("let*"),
-        [
-          [sym("sc"), sym("f64"), [sym("call"), "rt_w1d_scalar_f64", sym("a")]],
-          [sym("wx"), sym("i64"), [sym("val->i64"), sym("x")]],
-          [sym("wy"), sym("i64"), [sym("val->i64"), sym("y")]]
-        ],
+        sym("let"),
+        [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]]],
         [
           sym("if"),
           [
             sym("or"),
-            [sym("!="), [sym("and"), sym("wx"), 7n], 5n],
+            [sym("!="), [sym("and"), sym("wa"), 7n], 5n],
             [
               sym("!="),
-              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wx"), 5n]], 0n], 248n],
-              56n
+              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5n]], 0n], 248n],
+              216n
             ]
           ],
-          [sym("progn"), [sym("call-void"), "rt_err_not_f64v", sym("wx")], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_w1n_err_not_f64_val", sym("wa")]
         ],
         [
-          sym("if"),
-          [
-            sym("or"),
-            [sym("!="), [sym("and"), sym("wy"), 7n], 5n],
-            [
-              sym("!="),
-              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wy"), 5n]], 0n], 248n],
-              56n
-            ]
-          ],
-          [sym("progn"), [sym("call-void"), "rt_err_not_f64v", sym("wy")], [sym("ret"), [null]]]
-        ],
-        [
-          sym("let*"),
-          [
-            [sym("nx"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wx"), 5n]], 8n]],
-            [sym("ny"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wy"), 5n]], 8n]]
-          ],
-          [
-            sym("if"),
-            [sym("!="), sym("nx"), sym("ny")],
-            [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
-          ],
-          [
-            sym("if"),
-            [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
-            [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("nx"), 1n]]
-          ],
-          [
-            sym("let*"),
-            [
-              [sym("totb"), sym("i64"), [sym("+"), 16n, [sym("*"), sym("nx"), 8n]]],
-              [sym("p"), sym("i64"), [sym("call"), "rt_alloc", sym("totb")]],
-              [sym("pp"), sym("ptr"), [sym("i64->ptr"), sym("p")]],
-              [
-                sym("has_avx"),
-                sym("i64"),
-                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0n]
-              ]
-            ],
-            [sym("store"), sym("i64"), sym("pp"), 0n, [sym("or"), [sym("shl"), sym("totb"), 8n], 56n]],
-            [sym("store"), sym("i64"), sym("pp"), 8n, sym("nx")],
-            [
-              sym("call-void"),
-              "rt_w1d_f64_axpy_lanes",
-              [sym("+"), sym("p"), 16n],
-              [sym("+"), [sym("val->i64"), sym("x")], 11n],
-              [sym("+"), [sym("val->i64"), sym("y")], 11n],
-              [sym("if"), [sym("!="), sym("has_avx"), 0n], [sym("shr"), sym("nx"), 2n], 0n],
-              [sym("if"), [sym("!="), sym("has_avx"), 0n], [sym("and"), sym("nx"), 3n], sym("nx")],
-              sym("sc")
-            ],
-            [sym("ret"), [sym("i64->val"), [sym("or"), sym("p"), 5n]]]
-          ]
+          sym("tailcall"),
+          "rt_b_f64_vec_axpy_u",
+          [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5n]], 8n],
+          sym("x"),
+          sym("y")
         ]
       ]
     ]
@@ -2848,94 +2805,29 @@ function xaAirRtW1dPvecPart09() {
       [[sym("a"), sym("val")], [sym("x"), sym("val")], [sym("y"), sym("val")]],
       sym("->"),
       [sym("val")],
+      [sym("attrs"), sym("noguard")],
       [
-        sym("if"),
-        [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
-        [sym("tailcall"), "rt_b_f64_vec_axpy", sym("a"), sym("x"), sym("y")]
-      ],
-      [
-        sym("let*"),
-        [
-          [sym("sc"), sym("f64"), [sym("call"), "rt_w1d_scalar_f64", sym("a")]],
-          [sym("wx"), sym("i64"), [sym("val->i64"), sym("x")]],
-          [sym("wy"), sym("i64"), [sym("val->i64"), sym("y")]]
-        ],
+        sym("let"),
+        [[sym("wa"), sym("i64"), [sym("val->i64"), sym("a")]]],
         [
           sym("if"),
           [
             sym("or"),
-            [sym("!="), [sym("and"), sym("wx"), 7n], 5n],
+            [sym("!="), [sym("and"), sym("wa"), 7n], 5n],
             [
               sym("!="),
-              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wx"), 5n]], 0n], 248n],
-              56n
+              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5n]], 0n], 248n],
+              216n
             ]
           ],
-          [sym("progn"), [sym("call-void"), "rt_err_not_f64v", sym("wx")], [sym("ret"), [null]]]
+          [sym("tailcall"), "rt_w1n_err_not_f64_val", sym("wa")]
         ],
         [
-          sym("if"),
-          [
-            sym("or"),
-            [sym("!="), [sym("and"), sym("wy"), 7n], 5n],
-            [
-              sym("!="),
-              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wy"), 5n]], 0n], 248n],
-              56n
-            ]
-          ],
-          [sym("progn"), [sym("call-void"), "rt_err_not_f64v", sym("wy")], [sym("ret"), [null]]]
-        ],
-        [
-          sym("if"),
-          [sym("=="), [sym("call"), "rt_w1d_in_nursery", [sym("-"), sym("wy"), 5n]], 0n],
-          [sym("tailcall"), "rt_b_f64_vec_axpy", sym("a"), sym("x"), sym("y")]
-        ],
-        [
-          sym("let*"),
-          [
-            [
-              sym("nx"),
-              sym("i64"),
-              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("x")], 5n]], 8n]
-            ],
-            [
-              sym("ny"),
-              sym("i64"),
-              [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), [sym("val->i64"), sym("y")], 5n]], 8n]
-            ]
-          ],
-          [
-            sym("if"),
-            [sym("!="), sym("nx"), sym("ny")],
-            [sym("progn"), [sym("call-void"), "rt_prim_oob"], [sym("ret"), [null]]]
-          ],
-          [
-            sym("if"),
-            [sym("=="), [sym("tc-load"), sym("sandbox")], 2n],
-            [sym("call-void"), "rt_w1d_sb_charge", [sym("+"), sym("nx"), 1n]]
-          ],
-          [
-            sym("let"),
-            [
-              [
-                sym("has_avx"),
-                sym("i64"),
-                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "rt_has_avx2_fma"]], 0n]
-              ]
-            ],
-            [
-              sym("call-void"),
-              "rt_w1d_f64_axpy_lanes",
-              [sym("+"), [sym("val->i64"), sym("y")], 11n],
-              [sym("+"), [sym("val->i64"), sym("x")], 11n],
-              [sym("+"), [sym("val->i64"), sym("y")], 11n],
-              [sym("if"), [sym("!="), sym("has_avx"), 0n], [sym("shr"), sym("nx"), 2n], 0n],
-              [sym("if"), [sym("!="), sym("has_avx"), 0n], [sym("and"), sym("nx"), 3n], sym("nx")],
-              sym("sc")
-            ],
-            [sym("ret"), sym("y")]
-          ]
+          sym("tailcall"),
+          "rt_fbip_f64_vec_axpy_u",
+          [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 5n]], 8n],
+          sym("x"),
+          sym("y")
         ]
       ]
     ],

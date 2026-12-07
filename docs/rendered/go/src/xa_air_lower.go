@@ -4049,7 +4049,9 @@ func xaAirLSaccCopy(v any, nv any, st any) any {
 }
 
 // Emit an `h.refine` flow-sensitive type narrowing instruction at a branch target and rebind the refined variable
-// (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact).
+// (the fixnum kind is the bare `fix` fact; every other predicate kind is a `(kind K)` fact). The refinement is the same
+// object, so it inherits the variable's ownership and known-struct facts (`xa-air-l-s1-km-copy`): a raw f64/i64 struct
+// parameter its own body-wrapping guard refines keeps its unchecked, unboxed field reads.
 func xaAirLApplyRefine(bname any, refInfo any, env any, st any) any {
 	if ((!(refInfo == nil)) && alEqual(bname, nth(0, refInfo))) {
 		sym := nth(1, refInfo)
@@ -4068,7 +4070,7 @@ func xaAirLApplyRefine(bname any, refInfo any, env any, st any) any {
 			},
 			st,
 		)
-		return alCons(xaSbPut(sym, alHead(rr), env), xaAirLRefineOwnCopy(sym, origV, alHead(rr), xaAirLSaccCopy(origV, alHead(rr), alTail(rr))))
+		return alCons(xaSbPut(sym, alHead(rr), env), xaAirLRefineOwnCopy(sym, origV, alHead(rr), xaAirLS1KmCopy(origV, alHead(rr), alTail(rr))))
 	} else {
 		return alCons(env, st)
 	}

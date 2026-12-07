@@ -1236,7 +1236,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_f32_vec_from_list") ||
 			alEqual(nm, "rt_b_f32_vec_len") ||
 			alEqual(nm, "rt_b_f32_vec_sum") ||
-			alEqual(nm, "rt_b_f64_to_bits")) {
+			alEqual(nm, "rt_b_f64_to_bits") ||
+			alEqual(nm, "rt_b_f64_vec_scale_u")) {
 			return 1
 		} else if (alEqual(nm, "rt_b_f64_vec_axpy") ||
 			alEqual(nm, "rt_b_f64_vec_set") ||
