@@ -142,6 +142,25 @@
         (record (equal (p/p256-base-mul-comb k) (p/p256-base-mul-ladder k))
           (cat "comb vs ladder k=" (str (car ks))) tl)))))
 
+;; The exported test hooks reject out-of-range inputs with ("" . "") instead of returning garbage or trapping.
+(def- test-hook-guards ((tl Tally)) -> Tally
+  (let ((none (cons "" ""))
+        (n (order)))
+    (->> tl
+      (record (equal (p/p256-base-mul-comb (be32 0)) none) "hook: comb k = 0 rejected")
+      (record (equal (p/p256-base-mul-comb (be32 n)) none) "hook: comb k = N rejected")
+      (record (equal (p/p256-base-mul-comb (be32 (+ n 1))) none) "hook: comb k = N + 1 rejected")
+      (record (equal (p/p256-base-mul-comb (be32 (- (pow2 256) 1))) none) "hook: comb k = 2^256 - 1 rejected")
+      (record (equal (p/p256-base-mul-comb "short") none) "hook: comb short scalar rejected")
+      (record (equal (p/p256-base-mul-ladder (be32 0)) none) "hook: ladder k = 0 rejected")
+      (record (equal (p/p256-base-mul-ladder (be32 n)) none) "hook: ladder k = N rejected")
+      (record (equal (p/p256-comb-entry 16 0) none) "hook: comb entry j = 16 rejected")
+      (record (equal (p/p256-comb-entry -1 0) none) "hook: comb entry j = -1 rejected")
+      (record (equal (p/p256-comb-entry 0 8) none) "hook: comb entry m = 8 rejected")
+      (record (equal (p/p256-comb-entry 0 -1) none) "hook: comb entry m = -1 rejected")
+      (record (equal (p/p256-godd-entry 32) none) "hook: godd entry 32 rejected")
+      (record (equal (p/p256-godd-entry -1) none) "hook: godd entry -1 rejected"))))
+
 ;; Scalars rand-scalar(i) for i = from..to-1.
 (def- rand-scalars ((i i64) (to i64) (acc (list int))) -> (list int)
   (if (fx>= i to) acc (rand-scalars (fx+ i 1) to (cons (rand-scalar i) acc))))
@@ -374,6 +393,7 @@
                (test-godd-table 0)
                (test-comb-vs-ladder (edge-scalars))
                (test-comb-vs-ladder (rand-scalars 0 200 nil))
+               (test-hook-guards)
                (test-key-edges)
                (test-verify-edges)
                (test-verify-collisions)

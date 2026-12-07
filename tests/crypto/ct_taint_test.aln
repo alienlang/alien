@@ -374,23 +374,38 @@
         (list "aes-block-probe:0s,1s" "secret store into the thread control block")
         (list "aes-ct-key-schedule:0s" "unproven fixnum range")))
 
-;; P-256 CT primitives that must PASS both levels; on AArch64 the allocation-free 5-limb reductions, which return
-;; their limbs in registers, PASS as well.
+;; P-256 CT primitives that must PASS both levels: the limb helpers, the masked comb-table limb scan over the
+;; packed i64-vec tables and the comb digit recoding on limbs. On AArch64 the allocation-free 5-limb functions,
+;; which return their limbs in registers and take at most 8 register arguments, PASS as well (the masked 5-limb comb
+;; lookup, the 26-divstep safegcd kernel, SEC1 byte-to-limb decoding and scalar negation included).
 (def- x509-pass-specs ((a64-p bool)) -> (list str)
   (append (list "exp.crypto_p256/ct-sel:0x,1x,2x" "exp.crypto_p256/borrow52:0x" "exp.crypto_p256/ct-eq-mask:0x,1x"
-                "exp.crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x")
+                "exp.crypto_p256/ct-zero-mask:0x,1x,2x,3x,4x" "exp.crypto_p256/comb-sel1:2x,4x"
+                "exp.crypto_p256/limb-at:1x,2x,3x,4x,5x" "exp.crypto_p256/odd-digit:0x,1x,2x,3x,4x"
+                "exp.crypto_p256/even-mask:0s")
           (if a64-p
             (list "exp.crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "exp.crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x"
-                  "exp.crypto_p256/fe-wide:0x,1x,2x,3x,4x")
+                  "exp.crypto_p256/fe-wide:0x,1x,2x,3x,4x" "exp.crypto_p256/comb-sel5:2x"
+                  "exp.crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x" "exp.crypto_p256/be32-limbs:0s"
+                  "exp.crypto_p256/sn-neg:0x,1x,2x,3x,4x")
             nil)))
 
-;; P-256 findings on x86-64: the allocation-free 5-limb reductions return some limbs through thread-control-block
-;; scratch slots, which Level B does not model (fails closed); no rt_alloc remains on the limb path.
+;; P-256 findings that fail closed (verifier-model gaps; the code is branch-free with public indices). Both targets:
+;; the safegcd f, g and d, e batch updates read limbs back from their i64-vec state, whose fixnum range Level A cannot
+;; prove (the limbs are always below 2^31, so the boxing check of `at` never changes direction). AArch64: comb-odd
+;; tests the tags of limbs returned by its 5-value callees. x86-64: 5-limb results return some limbs through
+;; thread-control-block scratch slots, and the 8-argument divsteps kernel passes secret arguments on the stack.
 (def- x509-findings ((a64-p bool)) -> (list (list str))
-  (if a64-p
-    nil
-    (list (list "exp.crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "secret store into the thread control block")
-          (list "exp.crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x" "secret store into the thread control block"))))
+  (append (list (list "exp.crypto_p256/upd-fg:0v,1x,2x,3x,4x" "unproven fixnum range")
+                (list "exp.crypto_p256/upd-de:0v,2x,3x,4x,5x" "unproven fixnum range"))
+          (if a64-p
+            (list (list "exp.crypto_p256/comb-odd:0s" "secret NZCV"))
+            (list (list "exp.crypto_p256/fe-sub-p-if-ge:0x,1x,2x,3x,4x,5x" "secret store into the thread control block")
+                  (list "exp.crypto_p256/sn-sub-n-if-ge:0x,1x,2x,3x,4x,5x" "secret store into the thread control block")
+                  (list "exp.crypto_p256/comb-sel5:2x" "secret store into the thread control block")
+                  (list "exp.crypto_p256/comb-odd:0s" "secret store into the thread control block")
+                  (list "exp.crypto_p256/be32-limbs:0s" "secret store into the thread control block")
+                  (list "exp.crypto_p256/divsteps:1x,2x,3x,4x,5x,6x,7x" "stack-passed arguments are not modeled")))))
 
 ;; Live audit of one bundled fixture on one target: every pass spec PASSes and every finding FAILs with its needle,
 ;; at -O1 and -O2: (pair fails count).
