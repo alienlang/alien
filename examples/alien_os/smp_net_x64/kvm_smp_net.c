@@ -8,11 +8,11 @@
  * socketpair(AF_UNIX, SOCK_DGRAM); the host end is driven by the scripted test/benchmark client in
  * vmm_wire.h. Intended for trusted guests only.
  *
- * Usage: kvm_smp_net --kernel ELF [--cpus N] [--pin C0,C1,...] [--dev-cpu C] [--wire-cpu C]
- *                    [--script FILE | --script-text TEXT] [--net-test] [--bench-net ITERS]
- *                    [--net-mode notify|poll] [--timeout SEC] [--quiet]
- * Exit 0 after a clean guest poweroff (and, with --net-test/--bench-net, every wire phase passing), 1 on any
- * failure, 77 when /dev/kvm is missing or denied (ENOENT, ENODEV, EACCES, EPERM). */
+ * Usage: kvm_smp_net --kernel ELF [--cpus N] [--pin C0,..] [--dev-cpu C] [--wire-cpu C] [--script F | --script-text T]
+ *        [--net-test | --bench-net ITERS] [--net-mode notify|poll] [--timeout SEC] [--quiet] [--kvm-dev PATH]
+ *        [--nosmap] [--noumip]. Exit 0 after a clean poweroff (and every wire phase passing), 1 on any failure (the
+ *        ELF and script are O_NONBLOCK regular files validated before the KVM device opens), 2 with Usage: on a bad,
+ *        repeated or conflicting option, 77 when the KVM device is missing, denied or not a KVM device. */
 #define _GNU_SOURCE
 #include <elf.h>
 #include <errno.h>
@@ -51,10 +51,9 @@ struct hvm_memmap_entry {
 };
 
 typedef struct {
-    int cpus, pin[MAX_CPUS], dev_cpu, wire_cpu, net_test, bench_iters, poll_mode, timeout, quiet;
-    const char *kernel, *script_path, *script_text;
+    int cpus, pin[MAX_CPUS], dev_cpu, wire_cpu, net_test, bench_iters, poll_mode, timeout, quiet, mask_smap, mask_umip;
+    const char *kernel, *script_path, *script_text, *kvm_dev;
 } Opts;
-
 typedef struct {
     pthread_mutex_t lock;
     char *script;
@@ -258,7 +257,7 @@ static const char *elf_validate(ElfImage *k) {
         if (ph.p_offset > k->size || ph.p_filesz > k->size - ph.p_offset) return "phdr file span out of bounds";
         if (ph.p_type == PT_INTERP || ph.p_type == PT_DYNAMIC || ph.p_type == PT_TLS)
             return "unexpected PT_INTERP/PT_DYNAMIC/PT_TLS";
-        const char *bad = NULL;
+        const char *bad = ph.p_type == PT_GNU_STACK && (ph.p_flags & PF_X) ? "executable PT_GNU_STACK" : NULL;
         if (ph.p_type == PT_NOTE) bad = elf_scan_notes(k, ph.p_offset, ph.p_filesz, ph.p_align == 8 ? 8 : 4, &found);
         else if (ph.p_type == PT_LOAD) {
             ElfSpan s;
@@ -367,11 +366,12 @@ static int com1_rx_ready(void) {
     }
     return com1.script_pos < com1.script_len;
 }
-/* Handles one port access; returns -1 when a finished script leaves the guest waiting for input. */
+/* Handles one port access; -1 when a finished script leaves the guest waiting for input, -2 for DLAB string output. */
 static int com1_io(uint16_t port, int out, uint8_t *data, uint32_t size, uint32_t count) {
     unsigned reg = port - 0x3f8u;
     int idle = 0;
     pthread_mutex_lock(&com1.lock);
+    if (out && count != 1 && (com1.lcr & 0x80)) return pthread_mutex_unlock(&com1.lock), -2; /* LCR is shared */
     for (uint32_t i = 0; i < count; ++i) {
         uint8_t *d = data + (size_t)i * size;
         int dlab = (com1.lcr & 0x80) != 0; /* read under the lock: any vCPU may write LCR */
@@ -450,7 +450,25 @@ static int handle_io(int i) {
             vm_finish(1, "COM1 access wider than one byte");
             return -1;
         }
-        if (com1_io(port, out, data, size, count) != 0) {
+        unsigned reg = port - 0x3f8u;
+        if (!out && count != 1) { /* the guest reads one register per IN */
+            vm_finish(1, "COM1 string input (count != 1)");
+            return -1;
+        }
+        if (out && count != 1 && (reg != 0 || count > 16)) { /* rep outsb batches at most 16 THR bytes */
+            vm_finish(1, "COM1 string output outside THR or beyond 16 bytes");
+            return -1;
+        }
+        if (out && (reg == 5 || reg == 6)) { /* LSR and MSR are read-only */
+            vm_finish(1, "write to a read-only COM1 register");
+            return -1;
+        }
+        int crc = com1_io(port, out, data, size, count);
+        if (crc == -2) {
+            vm_finish(1, "COM1 string output with DLAB set");
+            return -1;
+        }
+        if (crc != 0) {
             vm_finish(1, "script ended while the guest waited for input");
             return -1;
         }
@@ -524,6 +542,10 @@ static int set_cpuid(int kvm, int vcpu, int id) {
                 struct kvm_cpuid_entry2 *e = &c->entries[k];
                 if (e->function == 1) e->ebx = (e->ebx & 0x00ffffffu) | ((uint32_t)id << 24);
                 if (e->function == 0xb || e->function == 0x1f) e->edx = (uint32_t)id;
+                if (e->function == 7 && e->index == 0) {
+                    if (opt.mask_smap) e->ebx &= ~(1u << 20); /* CPUID.7.0:EBX.SMAP */
+                    if (opt.mask_umip) e->ecx &= ~(1u << 2);  /* CPUID.7.0:ECX.UMIP */
+                }
             }
             int rc = ioctl(vcpu, KVM_SET_CPUID2, c);
             free(c);
@@ -569,13 +591,22 @@ static int bsp_regs(uint64_t entry) {
 }
 
 static int vm_create(void) {
-    vm.kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
+    vm.kvm = open(opt.kvm_dev, O_RDWR | O_CLOEXEC);
     if (vm.kvm < 0) {
         int e = errno;
-        fprintf(stderr, "[SKIP] kvm_smp_net: /dev/kvm unavailable: %s\n", strerror(e));
-        return (e == ENOENT || e == ENODEV || e == EACCES || e == EPERM) ? EXIT_NO_KVM : 1;
+        if (e == ENOENT || e == ENODEV || e == EACCES || e == EPERM) {
+            fprintf(stderr, "[SKIP] kvm_smp_net: %s unavailable: %s\n", opt.kvm_dev, strerror(e));
+            return EXIT_NO_KVM;
+        }
+        fprintf(stderr, "kvm_smp_net: open %s: %s\n", opt.kvm_dev, strerror(e));
+        return 1;
     }
-    if (ioctl(vm.kvm, KVM_GET_API_VERSION, 0) != 12 || ioctl(vm.kvm, KVM_CHECK_EXTENSION, KVM_CAP_IRQCHIP) <= 0) {
+    int api = ioctl(vm.kvm, KVM_GET_API_VERSION, 0);
+    if (api < 0 && (errno == ENOTTY || errno == EINVAL)) {
+        fprintf(stderr, "[SKIP] kvm_smp_net: %s is not a KVM device: %s\n", opt.kvm_dev, strerror(errno));
+        return EXIT_NO_KVM;
+    }
+    if (api != 12 || ioctl(vm.kvm, KVM_CHECK_EXTENSION, KVM_CAP_IRQCHIP) <= 0) {
         fprintf(stderr, "kvm_smp_net: KVM API 12 with KVM_CAP_IRQCHIP required\n");
         return 1;
     }
@@ -682,13 +713,22 @@ static void *wire_main(void *arg) {
 }
 
 static void usage(void);
-/* Strict decimal integer in [lo, hi]; anything else (empty, trailing junk, overflow) is a usage error. */
+/* Strict decimal integer in [lo, hi]: ASCII digits only (no sign, whitespace or leading zero); anything else
+ * (empty, trailing junk, overflow) is a usage error. */
 static int opt_int(const char *s, long lo, long hi) {
-    char *end;
-    errno = 0;
-    long v = strtol(s, &end, 10);
-    if (errno || end == s || *end || v < lo || v > hi) usage();
+    long v = 0;
+    if (s[0] < '0' || s[0] > '9' || (s[0] == '0' && s[1])) usage();
+    for (const char *p = s; *p; ++p) {
+        if (*p < '0' || *p > '9' || v > (hi - (*p - '0')) / 10) usage();
+        v = v * 10 + (*p - '0');
+    }
+    if (v < lo) usage();
     return (int)v;
+}
+/* A path operand: non-empty and not option-like. */
+static const char *opt_path(const char *s) {
+    if (!s[0] || !strncmp(s, "--", 2)) usage();
+    return s;
 }
 /* "C0,C1,..": 1..MAX_CPUS host CPU numbers below CPU_SETSIZE, no empty entries. */
 static void parse_pins(const char *s) {
@@ -702,67 +742,89 @@ static void parse_pins(const char *s) {
     }
     if (n == 0 || s[0] == ',' || s[strlen(s) - 1] == ',' || strstr(s, ",,")) usage();
 }
+/* Snapshots a bounded (16 MiB) regular script file completely; NULL on any error. O_NONBLOCK makes a FIFO fail the
+ * regular-file check instead of blocking open() until a writer appears, and a short read never runs a truncated
+ * script. */
 static char *read_text(const char *path, size_t *len) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    char *buf = NULL;
-    size_t cap = 0;
-    *len = 0;
-    for (;;) {
-        if (*len + 4096 > cap) {
-            char *nb = realloc(buf, cap = cap * 2 + 8192);
-            if (!nb) { /* never run a silently truncated script */
-                free(buf);
-                fclose(f);
-                return NULL;
-            }
-            buf = nb;
-        }
-        size_t n = fread(buf + *len, 1, 4096, f);
-        *len += n;
-        if (n < 4096) break;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    struct stat st;
+    if (fd < 0) return NULL;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_size > (off_t)(16u << 20)) {
+        close(fd);
+        return NULL;
     }
-    int err = ferror(f);
-    fclose(f);
-    if (err) {
+    size_t want = (size_t)st.st_size, done = 0;
+    char *buf = malloc(want + 1);
+    while (buf && done < want) {
+        ssize_t n = read(fd, buf + done, want - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += (size_t)n;
+    }
+    close(fd);
+    if (!buf || done != want) {
         free(buf);
         return NULL;
     }
+    *len = want;
     return buf;
 }
 static void usage(void) {
     fprintf(stderr,
-            "usage: kvm_smp_net --kernel ELF [--cpus 1..4] [--pin C0,C1,..] [--dev-cpu C] [--wire-cpu C]\n"
-            "       [--script FILE | --script-text TEXT] [--net-test] [--bench-net ITERS]\n"
-            "       [--net-mode notify|poll] [--timeout SEC] [--quiet]\n");
+            "Usage: kvm_smp_net --kernel ELF [--cpus 1..4] [--pin C0,C1,..] [--dev-cpu C] [--wire-cpu C]\n"
+            "       [--script FILE | --script-text TEXT] [--net-test | --bench-net ITERS]\n"
+            "       [--net-mode notify|poll] [--timeout SEC] [--quiet] [--kvm-dev PATH] [--nosmap] [--noumip]\n");
     exit(2);
 }
+/* Sets a flag option once; a repeated flag is a usage error. */
+static void opt_flag(int *flag) {
+    if (*flag) usage();
+    *flag = 1;
+}
+/* Every option may appear at most once; values are strict and path operands may not look like options. */
 static void parse_args(int argc, char **argv) {
+    enum { S_KERNEL, S_CPUS, S_PIN, S_DEV, S_WIRE, S_SCRIPT, S_TEXT, S_BENCH, S_TIMEOUT, S_MODE, S_KVM, S_N };
+    int seen[S_N] = {0};
     opt.cpus = 1;
     opt.dev_cpu = opt.wire_cpu = -1;
     opt.timeout = 120;
+    opt.kvm_dev = "/dev/kvm";
     for (int i = 0; i < MAX_CPUS; ++i) opt.pin[i] = -1;
     for (int i = 1; i < argc; ++i) {
         const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
-        if (!strcmp(a, "--net-test")) opt.net_test = 1;
-        else if (!strcmp(a, "--quiet")) opt.quiet = 1;
-        else if (!v) usage();
-        else if (!strcmp(a, "--kernel")) opt.kernel = v, ++i;
-        else if (!strcmp(a, "--cpus")) opt.cpus = opt_int(v, 1, MAX_CPUS), ++i;
-        else if (!strcmp(a, "--pin")) parse_pins(v), ++i;
-        else if (!strcmp(a, "--dev-cpu")) opt.dev_cpu = opt_int(v, 0, CPU_SETSIZE - 1), ++i;
-        else if (!strcmp(a, "--wire-cpu")) opt.wire_cpu = opt_int(v, 0, CPU_SETSIZE - 1), ++i;
-        else if (!strcmp(a, "--script")) opt.script_path = v, ++i;
-        else if (!strcmp(a, "--script-text")) opt.script_text = v, ++i;
-        else if (!strcmp(a, "--bench-net")) opt.bench_iters = opt_int(v, 1, 1000000), ++i;
-        else if (!strcmp(a, "--timeout")) opt.timeout = opt_int(v, 1, 3600), ++i;
-        else if (!strcmp(a, "--net-mode")) {
-            if (strcmp(v, "notify") && strcmp(v, "poll")) usage();
-            opt.poll_mode = !strcmp(v, "poll");
+        int slot = !strcmp(a, "--kernel") ? S_KERNEL : !strcmp(a, "--cpus") ? S_CPUS : !strcmp(a, "--pin") ? S_PIN
+                   : !strcmp(a, "--dev-cpu") ? S_DEV : !strcmp(a, "--wire-cpu") ? S_WIRE
+                   : !strcmp(a, "--script") ? S_SCRIPT : !strcmp(a, "--script-text") ? S_TEXT
+                   : !strcmp(a, "--bench-net") ? S_BENCH : !strcmp(a, "--timeout") ? S_TIMEOUT
+                   : !strcmp(a, "--net-mode") ? S_MODE : !strcmp(a, "--kvm-dev") ? S_KVM : -1;
+        if (!strcmp(a, "--net-test")) opt_flag(&opt.net_test);
+        else if (!strcmp(a, "--quiet")) opt_flag(&opt.quiet);
+        else if (!strcmp(a, "--nosmap")) opt_flag(&opt.mask_smap);
+        else if (!strcmp(a, "--noumip")) opt_flag(&opt.mask_umip);
+        else if (slot < 0 || !v || seen[slot]++) usage();
+        else {
             ++i;
-        } else usage();
+            switch (slot) {
+            case S_KERNEL: opt.kernel = opt_path(v); break;
+            case S_CPUS: opt.cpus = opt_int(v, 1, MAX_CPUS); break;
+            case S_PIN: parse_pins(v); break;
+            case S_DEV: opt.dev_cpu = opt_int(v, 0, CPU_SETSIZE - 1); break;
+            case S_WIRE: opt.wire_cpu = opt_int(v, 0, CPU_SETSIZE - 1); break;
+            case S_SCRIPT: opt.script_path = opt_path(v); break;
+            case S_TEXT: opt.script_text = v; break;
+            case S_BENCH: opt.bench_iters = opt_int(v, 1, 1000000); break;
+            case S_TIMEOUT: opt.timeout = opt_int(v, 1, 3600); break;
+            case S_MODE:
+                if (strcmp(v, "notify") && strcmp(v, "poll")) usage();
+                opt.poll_mode = !strcmp(v, "poll");
+                break;
+            default: opt.kvm_dev = opt_path(v); break;
+            }
+        }
     }
-    if (!opt.kernel || opt.cpus < 1 || opt.cpus > MAX_CPUS || opt.timeout < 1) usage();
+    if (!opt.kernel || opt.cpus < 1 || opt.cpus > MAX_CPUS || opt.timeout < 1 || (seen[S_SCRIPT] && seen[S_TEXT]) ||
+        (opt.net_test && seen[S_BENCH]))
+        usage();
 }
 
 int main(int argc, char **argv) {

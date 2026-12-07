@@ -542,7 +542,8 @@ pub fn xa_obj_coff_reloc_tbl_sz(nrels: Val) -> Val {
 }
 
 /// Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
-pub fn xa_obj_coff_emit(bundle: Val) -> Val {
+pub fn xa_obj_coff_emit(bundle0: Val) -> Val {
+    let bundle = xa_obj_prune_bss_bundle(bundle0);
     let text_payload = xa_obj_b_text(bundle);
     let text_sz = xa_obj_coff_payload_len(text_payload);
     let data_payload = xa_obj_b_data(bundle);
