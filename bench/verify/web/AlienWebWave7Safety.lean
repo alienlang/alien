@@ -6635,7 +6635,7 @@ theorem generated_and_case_collisions_rejected
     ((allSchemaNames models extra).map lowerL).Nodup :=
   nodupCI_iff_nodup (allSchemaNames models extra)
 
-/-! ### Operations, auth modes, CSRF, response shapes & full build validation (§5.3–§5.6) -/
+/-! ### Operations, auth modes, CSRF, response shapes & full build validation (§5.3 to §5.6) -/
 
 inductive MvcAuthMode where
   | session
@@ -6839,7 +6839,7 @@ def validateSpecOk (spec : BuiltSpec) : Bool :=
     | none => true
     | some sn => spec.schemas.any (fun s => tokEqCI s.name sn))
 
-/-- Full `mvcOpenApiBuild` model (§5.2–§5.6). -/
+/-- Full `mvcOpenApiBuild` model (§5.2 to §5.6). -/
 def mvcOpenApiBuild (models : List (Tok × List Col)) (extra : List Schema)
     (routes : List RouteSpec) (bearerOn includeHtml : Bool) (allowPublic : List Tok) :
     Option BuiltSpec :=
