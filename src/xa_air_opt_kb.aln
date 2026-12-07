@@ -1565,10 +1565,10 @@
         "kb-plan-rejects-nonfixnum"))))
 
 ;; Known-bits self-test: abstract transfers agree with concrete words on every chain, the fixture module optimizes
-;; to the expected shapes, and both the fixture and the optimized module pass the AIR verifier. Returns the failing
-;; check names.
+;; to the expected shapes, and both the fixture and the optimized module pass the AIR verifier; also runs the f64 and
+;; non-imm32 constant CSE self-tests. Returns the failing check names.
 (def xa-air-opt-kb-selftest ()
-  (append (xa-air-opt-kb-selftest-core) (xa-air-opt-kb-f64-selftest)))
+  (append (xa-air-opt-kb-selftest-core) (append (xa-air-opt-kb-f64-selftest) (xa-air-opt-ci64-selftest))))
 
 ;; Known-bits fixture checks of xa-air-opt-kb-selftest (transfer agreement, fixture rewrites, review checks).
 (def xa-air-opt-kb-selftest-core ()
@@ -1798,10 +1798,11 @@
           (xa-air-opt-ci64-pick (cdr ks) cnt-m valtbl (cdr fr) (fx- lim 1) (put km k (car fr))))
         (xa-air-opt-ci64-pick (cdr ks) cnt-m valtbl id lim km)))))
 
-;; Rewrites a block's instructions, materializing each chosen constant right before its first use.
+;; Rewrites the instructions `insts[i..n)` onto `acc` (reversed), materializing each chosen constant right before its
+;; first use.
 (def- xa-air-opt-ci64-rw-insts ((insts vec) (i i64) (n i64) valtbl km emitted acc)
   (if (fx>= i n)
-    (xa-air-list-to-vec (reverse acc))
+    acc
     (let ((ins (vec-ref insts i)))
       (if (not (xa-air-opt-ci64-inst-ok-p ins valtbl))
         (xa-air-opt-ci64-rw-insts insts (fx+ i 1) n valtbl km emitted (cons ins acc))
@@ -1824,27 +1825,65 @@
                          (xa-air-inst-facts ins) (xa-air-inst-src ins) (xa-air-inst-attrs ins)))))
           (xa-air-opt-ci64-rw-insts insts (fx+ i 1) n valtbl km em1 (cons nins acc1)))))))
 
-;; Walks blocks `b..nb-1` materializing repeated intra-block non-imm32 `imm-i` constants (at most 2 per block).
+;; True when `ins` ends a constant-sharing run: a call, an allocation, a barrier store or a region/safepoint AIR-H op
+;; (xa-air-l-r1w-call-ins-p, except the code-free `h.const` and `h.refine`). A shared constant live across one would
+;; take a callee-saved register or a spill and reload, which cost more than a second `movabs`, and alien-ir-verify
+;; treats a raw spill slot left unscanned across a GC call as stale, so an `l.and` by a constant reloaded there no
+;; longer proves the `tag0` of the fixnum it builds (R1 at a later GC root count).
+(def- xa-air-opt-ci64-barrier-p (ins)
+  (let ((o (str (xa-air-inst-op ins))))
+    (and (not (equal o "h.const")) (not (equal o "h.refine")) (xa-air-l-r1w-call-ins-p ins))))
+
+;; Index of the first instruction of `insts[i..n)` that ends a constant-sharing run (xa-air-opt-ci64-barrier-p), or `n`.
+(def- xa-air-opt-ci64-run-end ((insts vec) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((xa-air-opt-ci64-barrier-p (vec-ref insts i)) i)
+    (t (xa-air-opt-ci64-run-end insts (fx+ i 1) n))))
+
+;; Rewrites `insts[i..n)` onto `acc` (reversed) one barrier-free run at a time, each run sharing only its own repeated
+;; constants (at most 2, xa-air-opt-ci64-pick) and each barrier copied unchanged: `(acc id changed)`.
+(def- xa-air-opt-ci64-runs ((insts vec) (i i64) (n i64) valtbl id acc chg)
+  (if (fx>= i n)
+    (list acc id chg)
+    (let* ((e (xa-air-opt-ci64-run-end insts i n))
+           (cr (xa-air-opt-ci64-count insts i e valtbl (map) nil))
+           (pr (xa-air-opt-ci64-pick (cdr cr) (car cr) valtbl id 2 (map)))
+           (km (car pr))
+           (acc1 (xa-air-opt-ci64-rw-insts insts i e valtbl km (map) acc)))
+      (xa-air-opt-ci64-runs insts (fx+ e 1) n valtbl (cdr pr) (if (fx< e n) (cons (vec-ref insts e) acc1) acc1)
+        (or chg (fx> (map-len km) 0))))))
+
+;; True when some constant of `ks` occurs at least twice in `cnt-m` (xa-air-opt-ci64-count), so a run may share it.
+(def- xa-air-opt-ci64-rep-p (ks cnt-m)
+  (cond
+    ((null ks) nil)
+    ((fx>= (get cnt-m (car ks)) 2) t)
+    (t (xa-air-opt-ci64-rep-p (cdr ks) cnt-m))))
+
+;; Walks blocks `b..nb-1` materializing the non-imm32 `imm-i` constants repeated within one barrier-free run of a
+;; block (xa-air-opt-ci64-runs), after a whole-block count rules out the blocks without a repeated constant.
 (def- xa-air-opt-ci64-blks ((blocks vec) (b i64) (nb i64) valtbl id acc chg)
   (if (fx>= b nb)
     (cons (if chg (xa-air-list-to-vec (reverse acc)) blocks) chg)
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
-           (ni (vec-len insts)))
-      (if (fx< ni 2)
-        (xa-air-opt-ci64-blks blocks (fx+ b 1) nb valtbl id (cons blk acc) chg)
-        (let* ((cr (xa-air-opt-ci64-count insts 0 ni valtbl (map) nil))
-               (pr (xa-air-opt-ci64-pick (cdr cr) (car cr) valtbl id 2 (map)))
-               (km (car pr)))
-          (if (fx= (map-len km) 0)
-            (xa-air-opt-ci64-blks blocks (fx+ b 1) nb valtbl (cdr pr) (cons blk acc) chg)
-            (let ((ninsts (xa-air-opt-ci64-rw-insts insts 0 ni valtbl km (map) nil)))
-              (xa-air-opt-ci64-blks blocks (fx+ b 1) nb valtbl (cdr pr)
-                (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) ninsts
-                        (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc)
-                t))))))))
+           (ni (vec-len insts))
+           (r (if (fx< ni 2)
+                nil
+                (let ((cr (xa-air-opt-ci64-count insts 0 ni valtbl (map) nil)))
+                  (if (xa-air-opt-ci64-rep-p (cdr cr) (car cr))
+                    (xa-air-opt-ci64-runs insts 0 ni valtbl id nil nil)
+                    nil)))))
+      (if (or (null r) (not (nth 2 r)))
+        (xa-air-opt-ci64-blks blocks (fx+ b 1) nb valtbl (if (null r) id (nth 1 r)) (cons blk acc) chg)
+        (xa-air-opt-ci64-blks blocks (fx+ b 1) nb valtbl (nth 1 r)
+          (cons (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-list-to-vec (reverse (nth 0 r)))
+                  (xa-air-blk-term blk) (xa-air-blk-attrs blk)) acc)
+          t)))))
 
-;; Intra-block CSE for repeated non-imm32 64-bit `imm-i` constants (max 2 per block), avoiding repeated `movabs`.
+;; Intra-block CSE for non-imm32 64-bit `imm-i` constants repeated between two calls or safepoints (max 2 per run,
+;; xa-air-opt-ci64-barrier-p), avoiding repeated `movabs` without keeping a constant live across a call.
 (def xa-air-opt-l-cse-imm64-fn (fn)
   (let* ((blocks (xa-air-fn-blocks fn))
          (nb (vec-len blocks)))
@@ -1852,6 +1891,53 @@
       fn
       (let ((r (xa-air-opt-ci64-blks blocks 0 nb (xa-air-fn-valtbl fn) 0 nil nil)))
         (if (null (cdr r)) fn (xa-air-opt-rebuild-fn-bi fn (car r) (xa-air-fn-blkidx fn)))))))
+
+;; AIR-L fixture of xa-air-opt-l-cse-imm64-fn: `ci_run` masks two words by 0x7FFFFFFF8 with no call between (one shared
+;; constant), `ci_call` masks before and after a call (each use keeps its immediate).
+(def xa-air-opt-ci64-st-src ()
+  (cat
+    "(air-module ci64_st\n"
+    "  (func ci_run ((x val (fix)) (y val (fix))) -> (val)\n"
+    "    (attrs (effects read write alloc move hp trap div))\n"
+    "    (block entry ((x val (fix)) (y val (fix)))\n"
+    "      (= (w i64) (l.val.bits x))\n"
+    "      (= (u i64) (l.val.bits y))\n"
+    "      (= (a i64) (l.and w (i 34359738360)))\n"
+    "      (= (b i64) (l.and u (i 34359738360)))\n"
+    "      (= (c i64) (l.or a b))\n"
+    "      (= (r val) (l.fix.word c) (attr tag0 t))\n"
+    "      (ret r)))\n"
+    "  (func ci_call ((x val (fix))) -> (val)\n"
+    "    (attrs (effects read write alloc move hp trap div))\n"
+    "    (block entry ((x val (fix)))\n"
+    "      (= (w i64) (l.val.bits x))\n"
+    "      (= (a i64) (l.and w (i 34359738360)))\n"
+    "      (= (q val) (call (sym ci_run) x x))\n"
+    "      (= (k i64) (l.val.bits q))\n"
+    "      (= (b i64) (l.and k (i 34359738360)))\n"
+    "      (= (c i64) (l.or a b))\n"
+    "      (= (r val) (l.fix.word c) (attr tag0 t))\n"
+    "      (ret r))))\n"))
+
+;; xa-air-opt-l-cse-imm64-fn over a function list.
+(def xa-air-opt-ci64-st-fns (fns acc)
+  (if (null fns) (reverse acc) (xa-air-opt-ci64-st-fns (cdr fns) (cons (xa-air-opt-l-cse-imm64-fn (car fns)) acc))))
+
+;; Non-imm32 constant CSE self-test: the call-free pair shares one materialized constant, the pair split by a call
+;; shares none, and the rewritten module verifies. Returns the failing check names.
+(def xa-air-opt-ci64-selftest ()
+  (let ((pr (xa-air-parse-str (xa-air-opt-ci64-st-src))))
+    (if (xa-air-err-p pr)
+      (list "ci64-parse")
+      (let* ((m0 (cdr pr))
+             (m (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+                  (xa-air-opt-ci64-st-fns (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0))))
+        (xa-air-opt-licm-st-fails
+          (list
+            (xa-air-opt-kb-st-check (not (null (car (xa-air-verify-mod m)))) "ci64-out-verify")
+            (xa-air-opt-kb-st-check (fx= (xa-air-opt-kb-st-ops m "ci_run" "l.add") 1) "ci64-call-free-pair-shared")
+            (xa-air-opt-kb-st-check (fx= (xa-air-opt-kb-st-ops m "ci_call" "l.add") 0) "ci64-no-constant-across-call"))
+          nil)))))
 
 ;;; ============================================================================
 ;;; 10. Dominator-Subtree Invariant Guard Unswitching (no-tc raw routines)
