@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 191 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 218 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3233,6 +3233,536 @@ func xaAirRaLoopDepths(ord any, blks any) any {
 			n,
 			i64VecMake(alWrap((2 * n)), 0),
 		)
+	}
+}
+
+// Block indices named by the `blk-ref` and `sw-arm` operands of `args` (`bm`: block name -> index), consed onto `acc`.
+func xaAirRaXcRefs(args any, bm any, acc any) any {
+	if (args == nil) {
+		return acc
+	} else {
+		a := alHead(args)
+		tag := xaAirVOpTag(a)
+		r := func() any {
+			if alEq(tag, alSym("blk-ref")) {
+				return a
+			} else if alEq(tag, alSym("sw-arm")) {
+				return xaAirVOpArg2(a)
+			} else {
+				return nil
+			}
+		}()
+		id := func() any { if (pairp(r) && alEq(xaAirVOpTag(r), alSym("blk-ref"))) { return alGet(bm, xaAirVOpArg1(r)) }; return nil }()
+		return xaAirRaXcRefs(
+			alTail(args),
+			bm,
+			func() any { if (id == nil) { return acc }; return alCons(id, acc) }(),
+		)
+	}
+}
+
+// True for the call ops x86-64 MIR turns into cold safepoints in a cold block (xa-be-x64-mir-cold-call).
+func xaAirRaXcCallOpP(op any) any {
+	return (alEqual(op, "call") ||
+		alEqual(op, "call.u") ||
+		alEqual(op, "call.rt") ||
+		alEqual(op, "call.clo"))
+}
+
+// Scans instructions [i, n) of a block: `(vec refs ncalls region-p)`, the block references of their operands consed
+// onto `refs`, the number of calls added to `ncalls`, and whether a catch or arena region opens.
+func xaAirRaXcScan(insts any, i any, n any, bm any, refs any, ncalls any, region any) any {
+	if (i >= n) {
+		return []any{refs, ncalls, region}
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		callP := xaAirRaXcCallOpP(op)
+		return xaAirRaXcScan(
+			insts,
+			alWrap((i + 1)),
+			n,
+			bm,
+			xaAirRaXcRefs(xaAirInstArgs(ins), bm, refs),
+			func() any { if alTruthy(callP) { return alWrap((ncalls + 1)) }; return ncalls }(),
+			alOr(
+				region,
+				func() any {
+					return (alEqual(op, "h.catch.enter") || alEqual(op, "h.arena.enter"))
+				},
+			),
+		)
+	}
+}
+
+// `(vec succs calls region-p)` of AIR blocks [i, n): successor index lists (a superset of the CFG edges: every block
+// reference of the terminator and the instructions), per-block call counts (0 for a block ending in `trap` or
+// `unreachable`, whose calls never resume), and whether a region or handler exists.
+func xaAirRaXcBlocks(blocks any, i any, n any, bm any, succs any, calls any, region any) any {
+	if (i >= n) {
+		return []any{xaAirListToVec(reverse(succs)), reverse(calls), region}
+	} else {
+		blk := alVecRef(blocks, i)
+		insts := xaAirBlkInsts(blk)
+		tm := xaAirBlkTerm(blk)
+		sc := xaAirRaXcScan(
+			insts,
+			0,
+			xaAirVNinsts(insts),
+			bm,
+			xaAirRaXcRefs(func() any { if (tm == nil) { return nil }; return xaAirTermArgs(tm) }(), bm, nil),
+			0,
+			nil,
+		)
+		top := func() any { if (tm == nil) { return "trap" }; return alStr(xaAirTermOp(tm)) }()
+		trapP := (alEqual(top, "trap") || alEqual(top, "unreachable"))
+		ba := xaAirBlkAttrs(blk)
+		return xaAirRaXcBlocks(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			bm,
+			alCons(alVecRef(sc, 0), succs),
+			alCons(func() any { if alTruthy(trapP) { return 0 }; return alVecRef(sc, 1) }(), calls),
+			alOr(
+				region,
+				func() any {
+					return alOr(
+						alVecRef(sc, 2),
+						func() any {
+							return alAnd(pairp(ba), func() any { return xaAirVHasAttrP(ba, "handler") })
+						},
+					)
+				},
+			),
+		)
+	}
+}
+
+// Adds block `b` to the predecessor list of each successor in `ss` (`preds`: index -> list, one entry per edge).
+func xaAirRaXcAddPreds(ss any, b any, preds any) any {
+	if (ss == nil) {
+		return preds
+	} else {
+		return xaAirRaXcAddPreds(alTail(ss), b, alPut(preds, alHead(ss), alCons(b, alGet(preds, alHead(ss)))))
+	}
+}
+
+// `(preds . degs)` of the successor vector `sv` from index i: predecessor lists and out-degrees by block index.
+func xaAirRaXcPreds(sv any, i any, n any, preds any, degs any) any {
+	if (i >= n) {
+		return alCons(preds, degs)
+	} else {
+		return xaAirRaXcPreds(
+			sv,
+			alWrap((i + 1)),
+			n,
+			xaAirRaXcAddPreds(alVecRef(sv, i), i, preds),
+			alPut(degs, i, xaListLen(alVecRef(sv, i))),
+		)
+	}
+}
+
+// Lowers the out-degree of every predecessor in `ps` and queues the ones left with none: `(degs . q)`.
+func xaAirRaXcDec(ps any, degs any, q any) any {
+	if (ps == nil) {
+		return alCons(degs, q)
+	} else {
+		k := alWrap((alGet(degs, alHead(ps)) - 1))
+		return xaAirRaXcDec(
+			alTail(ps),
+			alPut(degs, alHead(ps), k),
+			func() any { if (k == 0) { return alCons(alHead(ps), q) }; return q }(),
+		)
+	}
+}
+
+// Peels from the successor-free blocks queued in `q` every block whose successors all peel: the result `b -> t` holds
+// exactly the blocks that reach no cycle (and so belong to no loop).
+func xaAirRaXcPeel(q any, preds any, degs any, done any) any {
+	if (q == nil) {
+		return done
+	} else if alHas(done, alHead(q)) {
+		return xaAirRaXcPeel(alTail(q), preds, degs, done)
+	} else {
+		r := xaAirRaXcDec(alGet(preds, alHead(q)), degs, alTail(q))
+		return xaAirRaXcPeel(alTail(r), preds, alHead(r), alPut(done, alHead(q), true))
+	}
+}
+
+// Block indices in [i, n) whose out-degree in `degs` is 0 (`want-p`) or with no `done` entry (otherwise).
+func xaAirRaXcPick(degs any, done any, wantP any, i any, n any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else if alTruthy(func() any { if alTruthy(wantP) { return (alGet(degs, i) == 0) }; return (!(alHas(done, i))) }()) {
+		return xaAirRaXcPick(degs, done, wantP, alWrap((i + 1)), n, alCons(i, acc))
+	} else {
+		return xaAirRaXcPick(degs, done, wantP, alWrap((i + 1)), n, acc)
+	}
+}
+
+// Blocks reached from the worklist `wl` along the successor vector `sv`, added to `seen` (`b -> t`).
+func xaAirRaXcReach(wl any, sv any, seen any) any {
+	if (wl == nil) {
+		return seen
+	} else if alHas(seen, alHead(wl)) {
+		return xaAirRaXcReach(alTail(wl), sv, seen)
+	} else {
+		return xaAirRaXcReach(
+			xaRevPrepend(alVecRef(sv, alHead(wl)), alTail(wl)),
+			sv,
+			alPut(seen, alHead(wl), true),
+		)
+	}
+}
+
+// In-degree map `b -> k` of blocks [i, n) from the predecessor lists `preds`.
+func xaAirRaXcIndeg(preds any, i any, n any, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		return xaAirRaXcIndeg(preds, alWrap((i + 1)), n, alPut(m, i, xaListLen(alGet(preds, i))))
+	}
+}
+
+// Forward peel from the predecessor-free blocks queued in `q`: every block whose predecessors all peel. The result
+// `b -> t` holds exactly the blocks that no cycle reaches (the region ahead of every loop).
+func xaAirRaXcFpeel(q any, sv any, indeg any, acc any) any {
+	if (q == nil) {
+		return acc
+	} else if alHas(acc, alHead(q)) {
+		return xaAirRaXcFpeel(alTail(q), sv, indeg, acc)
+	} else {
+		r := xaAirRaXcDec(alVecRef(sv, alHead(q)), indeg, alTail(q))
+		return xaAirRaXcFpeel(alTail(r), sv, alHead(r), alPut(acc, alHead(q), true))
+	}
+}
+
+// The worklist `ks` followed by the successors (in `sv`) of each of its blocks.
+func xaAirRaXcWithSuccs(ks any, sv any, acc any) any {
+	if (ks == nil) {
+		return acc
+	} else {
+		return xaAirRaXcWithSuccs(
+			alTail(ks),
+			sv,
+			alCons(alHead(ks), xaRevPrepend(alVecRef(sv, alHead(ks)), acc)),
+		)
+	}
+}
+
+// Exit-region (`done`) blocks reached from the worklist `wl` along `sv` without leaving the exit region, added to `seen`.
+func xaAirRaXcReachIn(wl any, sv any, done any, seen any) any {
+	if (wl == nil) {
+		return seen
+	} else if (alHas(seen, alHead(wl)) || (!(alHas(done, alHead(wl))))) {
+		return xaAirRaXcReachIn(alTail(wl), sv, done, seen)
+	} else {
+		return xaAirRaXcReachIn(
+			xaRevPrepend(alVecRef(sv, alHead(wl)), alTail(wl)),
+			sv,
+			done,
+			alPut(seen, alHead(wl), true),
+		)
+	}
+}
+
+// Exit-region blocks some path from the entry reaches without passing a loop: those reached, inside the exit region,
+// from the blocks no cycle reaches (`preds`: predecessor lists, `sv`: successor vector).
+func xaAirRaXcBypass(sv any, preds any, n any, done any) any {
+	ahead := xaAirRaXcFpeel(
+		xaAirRaXcPick(xaAirRaXcIndeg(preds, 0, n, map[any]any{}), nil, true, 0, n, nil),
+		sv,
+		xaAirRaXcIndeg(preds, 0, n, map[any]any{}),
+		map[any]any{},
+	)
+	return xaAirRaXcReachIn(xaAirRaXcWithSuccs(mapKeys(ahead), sv, nil), sv, done, map[any]any{})
+}
+
+// `(marks . ncalls)`: marks (`acc`: index -> t) each non-entry, not yet cold block of [i, n) with calls (`calls`, the
+// per-block counts from index i) that reaches no cycle (`done`) and is reached only through one (`seen` holds it,
+// `byp` does not), and their calls.
+func xaAirRaXcCands(blocks any, i any, n any, calls any, done any, seen any, byp any, acc any, k any) any {
+	if (i >= n) {
+		return alCons(acc, k)
+	} else {
+		ba := xaAirBlkAttrs(alVecRef(blocks, i))
+		ok := ((i > 0) &&
+			(alHead(calls) > 0) &&
+			alHas(done, i) &&
+			alHas(seen, i) &&
+			(!(alHas(byp, i))) &&
+			(!(pairp(ba) && alTruthy(xaAirVHasAttrP(ba, "cold")))))
+		return xaAirRaXcCands(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			alTail(calls),
+			done,
+			seen,
+			byp,
+			func() any { if alTruthy(ok) { return alPut(acc, i, true) }; return acc }(),
+			func() any { if alTruthy(ok) { return alWrap((k + alHead(calls))) }; return k }(),
+		)
+	}
+}
+
+// Adds the names of the (name type) entries `ps` (block parameters or instruction destinations) to the set `d`.
+func xaAirRaXcNameSet(ps any, d any) any {
+	if (ps == nil) {
+		return d
+	} else {
+		return xaAirRaXcNameSet(alTail(ps), alPut(d, xaAirVParamName(alHead(ps)), true))
+	}
+}
+
+// The set `d` plus every name defined in the `done` blocks of [i, n): the values the exit region computes itself.
+func xaAirRaXcRegionDefs(blocks any, i any, n any, done any, d any) any {
+	if (i >= n) {
+		return d
+	} else if (!(alHas(done, i))) {
+		return xaAirRaXcRegionDefs(blocks, alWrap((i + 1)), n, done, d)
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blocks, i))
+		return xaAirRaXcRegionDefs(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			done,
+			xaAirRaXcInstDefs(
+				insts,
+				0,
+				xaAirVNinsts(insts),
+				xaAirRaXcNameSet(xaAirBlkParams(alVecRef(blocks, i)), d),
+			),
+		)
+	}
+}
+
+// The set `d` plus the destination names of instructions [i, n).
+func xaAirRaXcInstDefs(insts any, i any, n any, d any) any {
+	if (i >= n) {
+		return d
+	} else {
+		return xaAirRaXcInstDefs(
+			insts,
+			alWrap((i + 1)),
+			n,
+			xaAirRaXcNameSet(xaAirInstDsts(xaAirVInstAt(insts, i)), d),
+		)
+	}
+}
+
+// True when a name of `vs` is a raw (neither `val` nor SIMD) value from outside the exit region; `dv` is `(defs .
+// valtbl)`, the names the region defines and the function's value table.
+func xaAirRaXcAnyOutP(vs any, dv any) any {
+	if (vs == nil) {
+		return nil
+	} else if ((!(alHas(alHead(dv), alHead(vs)))) &&
+		alTruthy(func() any {
+			ty := xaAirVValType(alHead(vs), alTail(dv))
+			r := xaAirRaNormRep(func() any { if (ty == nil) { return "val" }; return ty }())
+			return (!(alEqual(r, "val") || alEqual(r, "simd")))
+		}())) {
+		return true
+	} else {
+		return xaAirRaXcAnyOutP(alTail(vs), dv)
+	}
+}
+
+// Index just past the first call among instructions [i, n), or n without one.
+func xaAirRaXcAfterCall(insts any, i any, n any) any {
+	if (i >= n) {
+		return n
+	} else if alTruthy(xaAirRaXcCallOpP(alStr(xaAirInstOp(xaAirVInstAt(insts, i))))) {
+		return alWrap((i + 1))
+	} else {
+		return xaAirRaXcAfterCall(insts, alWrap((i + 1)), n)
+	}
+}
+
+// True when block `blk` reads a raw value from outside the exit region (`dv`, xa-air-ra-xc-any-out-p) from
+// instruction `i` on, or in its terminator.
+func xaAirRaXcBlkOutP(blk any, i any, dv any) any {
+	insts := xaAirBlkInsts(blk)
+	tm := xaAirBlkTerm(blk)
+	return alOr(
+		xaAirRaXcInstsOutP(insts, i, xaAirVNinsts(insts), dv),
+		func() any {
+			return alAnd((!(tm == nil)), func() any { return xaAirRaXcAnyOutP(xaAirVTermVars(tm), dv) })
+		},
+	)
+}
+
+// True when an instruction of [i, n) reads a raw value from outside the exit region (`dv`).
+func xaAirRaXcInstsOutP(insts any, i any, n any, dv any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaAirRaXcAnyOutP(xaAirVInstVars(xaAirVInstAt(insts, i)), dv)) {
+		return true
+	} else {
+		return xaAirRaXcInstsOutP(insts, alWrap((i + 1)), n, dv)
+	}
+}
+
+// True when an exit-region (`done`) block of the worklist `wl`, or one it reaches, reads a raw value from outside the
+// exit region (`dv`).
+func xaAirRaXcReachOutP(wl any, blocks any, sv any, done any, dv any, seen any) any {
+	if (wl == nil) {
+		return nil
+	} else if (alHas(seen, alHead(wl)) || (!(alHas(done, alHead(wl))))) {
+		return xaAirRaXcReachOutP(alTail(wl), blocks, sv, done, dv, seen)
+	} else if alTruthy(xaAirRaXcBlkOutP(alVecRef(blocks, alHead(wl)), 0, dv)) {
+		return true
+	} else {
+		return xaAirRaXcReachOutP(
+			xaRevPrepend(alVecRef(sv, alHead(wl)), alTail(wl)),
+			blocks,
+			sv,
+			done,
+			dv,
+			alPut(seen, alHead(wl), true),
+		)
+	}
+}
+
+// `(marks . ncalls)` restricted to the candidates `ks` (calls per block in the vector `cv`) after whose first call a
+// raw value from outside the exit region (`dv`) is read, in the block or in exit blocks it reaches.
+func xaAirRaXcGainers(ks any, blocks any, sv any, done any, dv any, cv any, acc any, k any) any {
+	if (ks == nil) {
+		return alCons(acc, k)
+	} else {
+		b := alHead(ks)
+		insts := xaAirBlkInsts(alVecRef(blocks, b))
+		g := alOr(
+			xaAirRaXcBlkOutP(alVecRef(blocks, b), xaAirRaXcAfterCall(insts, 0, xaAirVNinsts(insts)), dv),
+			func() any {
+				return xaAirRaXcReachOutP(alVecRef(sv, b), blocks, sv, done, dv, map[any]any{})
+			},
+		)
+		return xaAirRaXcGainers(
+			alTail(ks),
+			blocks,
+			sv,
+			done,
+			dv,
+			cv,
+			func() any { if alTruthy(g) { return alPut(acc, b, true) }; return acc }(),
+			func() any { if alTruthy(g) { return alWrap((k + alVecRef(cv, b))) }; return k }(),
+		)
+	}
+}
+
+// Blocks [i, n) as a vector, with "cold" added to the attributes of the blocks marked in `mk`.
+func xaAirRaXcMark(blocks any, i any, n any, mk any, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		blk := alVecRef(blocks, i)
+		return xaAirRaXcMark(
+			blocks,
+			alWrap((i + 1)),
+			n,
+			mk,
+			alCons(func() any {
+				if alHas(mk, i) {
+					return xaAirMkBlk(
+						xaAirBlkId(blk),
+						xaAirBlkName(blk),
+						xaAirBlkParams(blk),
+						xaAirBlkInsts(blk),
+						xaAirBlkTerm(blk),
+						alCons("cold", xaAirBlkAttrs(blk)),
+					)
+				} else {
+					return blk
+				}
+			}(), acc),
+		)
+	}
+}
+
+// `air-fn` with its loop-exit call blocks that gain marked `cold` (section 3c) on x86-64 targets that pin `r12`, or
+// `air-fn` itself when there are none, they hold more than two calls, or it has a handler, catch or arena region.
+func xaAirRaXcMarkExitCalls(airFn any, target any) any {
+	blocks := xaAirFnBlocks(airFn)
+	n := func() any { if vecp(blocks) { return alLen(blocks) }; return 0 }()
+	if ((n < 2) ||
+		(!(alEqual(xaAirRaTgtName(target), "x86-64"))) ||
+		(!(alTruthy(xaAirRaTgtIsPinnedP(target, "r12"))))) {
+		return airFn
+	} else {
+		bi := xaAirRaXcBlocks(
+			blocks,
+			0,
+			n,
+			xaAirRaBridgeBlkMapLoop(blocks, 0, n, map[any]any{}),
+			nil,
+			nil,
+			nil,
+		)
+		pd := func() any { if alTruthy(alVecRef(bi, 2)) { return nil }; return xaAirRaXcPreds(alVecRef(bi, 0), 0, n, map[any]any{}, map[any]any{}) }()
+		done := func() any {
+			if (pd == nil) {
+				return nil
+			} else {
+				return xaAirRaXcPeel(
+					xaAirRaXcPick(alTail(pd), nil, true, 0, n, nil),
+					alHead(pd),
+					alTail(pd),
+					map[any]any{},
+				)
+			}
+		}()
+		cands := func() any {
+			if ((done == nil) || (alLen(done) == n)) {
+				return alCons(map[any]any{}, 0)
+			} else {
+				return xaAirRaXcCands(
+					blocks,
+					0,
+					n,
+					alVecRef(bi, 1),
+					done,
+					xaAirRaXcReach(xaAirRaXcPick(nil, done, nil, 0, n, nil), alVecRef(bi, 0), map[any]any{}),
+					xaAirRaXcBypass(alVecRef(bi, 0), alHead(pd), n, done),
+					map[any]any{},
+					0,
+				)
+			}
+		}()
+		mk := func() any {
+			if (alLen(alHead(cands)) == 0) {
+				return cands
+			} else {
+				return xaAirRaXcGainers(
+					mapKeys(alHead(cands)),
+					blocks,
+					alVecRef(bi, 0),
+					done,
+					alCons(xaAirRaXcRegionDefs(blocks, 0, n, done, map[any]any{}), xaAirFnValtbl(airFn)),
+					xaAirListToVec(alVecRef(bi, 1)),
+					map[any]any{},
+					0,
+				)
+			}
+		}()
+		if ((alLen(alHead(mk)) == 0) || (alTail(mk) > 2)) {
+			return airFn
+		} else {
+			return xaAirMkFn(
+				xaAirFnName(airFn),
+				xaAirFnParams(airFn),
+				xaAirFnRets(airFn),
+				xaAirFnEffects(airFn),
+				xaAirFnCaps(airFn),
+				xaAirRaXcMark(blocks, 0, n, alHead(mk), nil),
+				xaAirFnValtbl(airFn),
+				xaAirFnValord(airFn),
+				xaAirFnBlkidx(airFn),
+				xaAirFnAttrs(airFn),
+			)
+		}
 	}
 }
 
