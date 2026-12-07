@@ -1458,10 +1458,19 @@ static int finish_turn_locked(AmIosHost *h, int rc, AmPatchEnvelope *p,
  * measure_text and UIKit callback sees apply_in_progress, so a re-entrant
  * apply, step, reload or viewport call is refused with AM_ERR_BUSY and a
  * destroy is deferred until the turn has unwound (Neon HIGH-2). Callers must
- * not touch h after a turn during which it may have been destroyed. */
+ * not touch h after a turn during which it may have been destroyed. The
+ * `bulk` flag publishes bulk_update_in_progress to UIKit callbacks (so
+ * applyVisualProps skips animations during hot_reload) and is cleared
+ * before any deferred destroy_now, so the Objective-C host never queries
+ * the flag through a freed AmIosHost on the UAF path (w6 HIGH). On any
+ * abort/error/EBUSY/destroy path the flag is guaranteed to reset to false
+ * before this helper returns, so a subsequent event step is never
+ * misdiagnosed as still-bulk. */
 static int finish_turn(AmIosHost *h, int rc, AmPatchEnvelope *p,
-                       AmMeasureEnvelope *m, const AmEvRec *origin) {
+                       AmMeasureEnvelope *m, const AmEvRec *origin, bool bulk) {
   h->apply_in_progress = true;
+  if (bulk)
+    h->bulk_update_in_progress = true;
   int out = finish_turn_locked(h, rc, p, m);
   /* Record successful local revisions before a callback's deferred destroy.
    * IDs are only stable within the epoch where the edit was accepted. */
@@ -1473,6 +1482,10 @@ static int finish_turn(AmIosHost *h, int rc, AmPatchEnvelope *p,
       n->local_text_rev = rev;
   }
   h->apply_in_progress = false;
+  /* Clear bulk_update_in_progress BEFORE destroy_now: writing to the flag
+   * after the host is freed would be a use-after-free (w6 HIGH). */
+  if (bulk)
+    h->bulk_update_in_progress = false;
   if (h->deferred_destroy)
     destroy_now(h);
   return out;
@@ -1491,7 +1504,8 @@ static int step_raw(AmIosHost *h, const uint8_t *b, size_t n,
   AmMeasureEnvelope m;
   am_memset(&p, 0, sizeof(p));
   am_memset(&m, 0, sizeof(m));
-  return finish_turn(h, am_app_step(h->app, b, n, &p, &m), &p, &m, origin);
+  return finish_turn(h, am_app_step(h->app, b, n, &p, &m), &p, &m, origin,
+                     false);
 }
 
 int am_ios_host_step_raw(AmIosHost *h, const uint8_t *b, size_t n) {
@@ -1514,11 +1528,12 @@ int am_ios_host_hot_reload(AmIosHost *h, const uint8_t *b, size_t n,
   AmMeasureEnvelope m;
   am_memset(&p, 0, sizeof(p));
   am_memset(&m, 0, sizeof(m));
-  h->bulk_update_in_progress = true;
-  int out = finish_turn(h, am_app_hot_reload(h->app, b, n, vp, vn, &p, &m), &p,
-                        &m, NULL);
-  h->bulk_update_in_progress = false;
-  return out;
+  /* finish_turn flips bulk_update_in_progress across the whole callback
+   * window and clears it before any destroy_now so a measure_text that
+   * requests destroy does not leave the flag writable through a freed
+   * AmIosHost (w6 HIGH UAF). */
+  return finish_turn(h, am_app_hot_reload(h->app, b, n, vp, vn, &p, &m), &p,
+                     &m, NULL, true);
 }
 int am_ios_host_hot_reload_diff(AmIosHost *h, const uint8_t *b, size_t n,
                                 const uint8_t *vp, size_t vn) {
@@ -1533,11 +1548,8 @@ int am_ios_host_hot_reload_diff(AmIosHost *h, const uint8_t *b, size_t n,
   AmMeasureEnvelope m;
   am_memset(&p, 0, sizeof(p));
   am_memset(&m, 0, sizeof(m));
-  h->bulk_update_in_progress = true;
-  int out = finish_turn(h, am_app_hot_reload_diff(h->app, b, n, vp, vn, &p, &m),
-                        &p, &m, NULL);
-  h->bulk_update_in_progress = false;
-  return out;
+  return finish_turn(h, am_app_hot_reload_diff(h->app, b, n, vp, vn, &p, &m),
+                     &p, &m, NULL, true);
 }
 int am_ios_host_hot_reload_authenticated(AmIosHost *h, AmReloadAuth *a,
                                          const uint8_t *r, size_t rn,
@@ -1558,12 +1570,9 @@ int am_ios_host_hot_reload_authenticated(AmIosHost *h, AmReloadAuth *a,
   AmMeasureEnvelope m;
   am_memset(&p, 0, sizeof(p));
   am_memset(&m, 0, sizeof(m));
-  h->bulk_update_in_progress = true;
-  int out = finish_turn(
+  return finish_turn(
       h, am_app_hot_reload_authenticated(h->app, a, r, rn, vp, vn, &p, &m, mac),
-      &p, &m, NULL);
-  h->bulk_update_in_progress = false;
-  return out;
+      &p, &m, NULL, true);
 }
 #endif
 
