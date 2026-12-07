@@ -1,4 +1,4 @@
-;;; Six post-review regressions. Each check can be evaluated against the original library without raising.
+;;; Seven post-review regressions. Each check can be evaluated against the original library without raising.
 (import result :as r)
 (import exp.ml.math_pure :as m)
 (import exp.geotech_slope :as s)
@@ -114,7 +114,31 @@
             (r/err-p (s/geotech-slope-circle (fv (0.0 10.0 12.0 20.0)) (fv (0.0 0.0 -1e308 1e308))
                        1.0 9.0 1.0 30 5.0 0.4 20.0 w l)))))))
 
-;; Keep all six checks independently observable on the baseline and revised implementations.
+;; A steep toe pins the root just above the m_alpha pole (toe m_alpha about 0.0015), where adjacent floats change the
+;; residual by more than its 2e-15 stopping tolerance. Both roots are 50-digit mpmath values on independently built slices.
+(def- pole () -> bool
+  (let ((l (c/geotech-default-limits)))
+    (match (s/geotech-slope-water 0.65 0.0 0.0 0.0)
+      ((r/Err _) nil)
+      ((r/Ok w)
+       (match (s/geotech-slope-circle (fv (-35.0 0.0 25.0 60.0)) (fv (18.0 18.0 0.0 0.0)) -17.0 57.0 27.0 60 0.0 0.75 21.0 w l)
+         ((r/Err _) nil)
+         ((r/Ok p)
+          (match (s/geotech-slope-bishop p 0.35 l)
+            ((r/Err _) nil)
+            ((r/Ok q)
+             (let ((f (s/geotechequilibrium-factor q)))
+               (and (near f 1.3556409883327862 1e-12)
+                    (match (s/geotech-slope-bishop-residual p 0.35 (f64* f 0.999999999999) l)
+                      ((r/Err _) nil) ((r/Ok below) (f64> below 0.0)))
+                    (match (s/geotech-slope-bishop-residual p 0.35 (f64* f 1.000000000001) l)
+                      ((r/Err _) nil) ((r/Ok above) (f64< above 0.0)))
+                    (match (s/geotech-slope-janbu p 0.35 l)
+                      ((r/Err _) nil)
+                      ((r/Ok j) (and (near (s/geotechequilibrium-unadjusted j) 1.354558707785293 1e-12)
+                                  (near (s/geotechequilibrium-factor j) 1.4295391861333936 1e-12))))))))))))))
+
+;; Keep all seven checks independently observable on the baseline and revised implementations.
 (def main () -> str
-  (let ((out (list (tilt) (sliding) (steep) (uplift) (inertia) (span))))
-    (cat (str out) (if (equal out '(t t t t t t)) " GEOTECH_REVIEW_OK cases=6 ALL_TESTS_PASSED" " GEOTECH_REVIEW_FAILED"))))
+  (let ((out (list (tilt) (sliding) (steep) (uplift) (inertia) (span) (pole))))
+    (cat (str out) (if (equal out '(t t t t t t t)) " GEOTECH_REVIEW_OK cases=7 ALL_TESTS_PASSED" " GEOTECH_REVIEW_FAILED"))))
