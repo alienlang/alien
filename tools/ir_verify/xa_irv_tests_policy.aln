@@ -1842,6 +1842,98 @@
         (list (list 0 "xfn_s1n48") (list 18 12) (list 19 0) (list 21)))
       "R4 violation: unframed push of heap register r12 outside no-heap-regs function")))
 
+;; Positive ISR callee-save exemption regressions: saving/reloading caller-saved GPRs (never rax, zero gs: ops) in
+;; entry block / epilogue tail does not mark those registers live-on-entry for callers.
+(def- xav-pol-pos-isr-cases () -> list
+  (list
+    (list "isr-pos-save-reload-caller-saved" t
+      (xav-pol-fns-dump
+        (list (list "xfn_isrp1a" 0 80 t
+                (list (list 0 "xfn_isrp1a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 7 7) (list 4 6 7)
+                      (list 9 "rt_b_cons") (list 4 7 8) (list 9 "xfn_isrp1b") (list 4 0 7)
+                      (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_isrp1b" 0 80 t
+                (list (list 0 "xfn_isrp1b") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 24)
+                      (list 3 5 -16 1) (list 3 5 -24 2) (list 3 5 -32 10)
+                      (list 1 0 7) (list 2 1 5 -16) (list 2 2 5 -24) (list 2 10 5 -32)
+                      (list 1 4 5) (list 19 5) (list 21))))))))
+
+;; Build one x86-64 negative case where caller passes `rsp` in exempt GPR `(reg . rname)` and callee tries to launder
+;; the saved slot via `pop rcx` before epilogue reload.
+(def- xav-pol-neg-isr-pop-fp-cases ((regs list)) -> list
+  (if (null regs)
+    nil
+    (let* ((r (car (car regs))) (rn (cdr (car regs)))
+           (fa (cat "xfn_isrfpa_" rn)) (fb (cat "xfn_isrfpb_" rn))
+           (pop-r (if (fx= r 1) 2 1)))
+      (cons
+        (list (cat "isr-neg-pop-fp-" rn) t
+          (xav-pol-fns-dump
+            (list (list fa 0 80 t
+                    (list (list 0 fa) (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
+                          (list 1 r 4) (list 9 fb) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+                  (list fb 0 80 t
+                    (list (list 0 fb) (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+                          (list 3 5 -16 r) (list 19 pop-r) (list 4 6 4919) (list 3 pop-r 16 6)
+                          (list 4 0 7) (list 2 r 5 -16) (list 1 4 5) (list 19 5) (list 21)))))
+          (if (fx= r 10)
+            (cat "function " fb " reads r10 as its closure environment")
+            (cat "frame pointer passed in " rn " to " fb)))
+        (xav-pol-neg-isr-pop-fp-cases (cdr regs))))))
+
+;; Negative ISR callee-save exemption regressions: rax, multi-value (gs:[216]), pop laundering of r10 and frame
+;; pointers across all 8 exempt GPRs, and post-save stack adjustments must never bypass liveness checks.
+(def- xav-pol-neg-isr-cases () -> list
+  (append
+    (list
+      ;; Saving/reloading rax in callee must still mark rax live-on-entry (blocks frame-pointer laundering).
+      (list "isr-neg-save-reload-rax" t
+        (xav-pol-fns-dump
+          (list (list "xfn_isrn1a" 0 80 t
+                  (list (list 0 "xfn_isrn1a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
+                        (list 1 0 4) (list 9 "xfn_isrn1b") (list 1 7 0) (list 1 6 0) (list 9 "rt_b_cons")
+                        (list 1 4 5) (list 19 5) (list 21)))
+                (list "xfn_isrn1b" 0 80 t
+                  (list (list 0 "xfn_isrn1b") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
+                        (list 3 5 -16 0) (list 2 0 5 -16) (list 1 4 5) (list 19 5) (list 21)))))
+        "frame pointer passed in rax to xfn_isrn1b")
+      ;; Saving/reloading rdx in a multi-value callee (gs:[216] store) must still mark rdx live-on-entry.
+      (list "isr-neg-save-reload-mv-rdx" t
+        (xav-pol-fns-dump
+          (list (list "xfn_isrn2a" 0 80 t
+                  (list (list 0 "xfn_isrn2a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
+                        (list 1 2 4) (list 9 "xfn_isrn2b") (list 1 7 0) (list 1 6 2) (list 9 "rt_b_cons")
+                        (list 1 4 5) (list 19 5) (list 21)))
+                (list "xfn_isrn2b" 0 80 t
+                  (list (list 0 "xfn_isrn2b") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
+                        (list 3 5 -16 2) (list 4 2 8) (list 4 0 8) (list 4 11 2) (list 71 216 11)
+                        (list 14 11 5 16) (list 71 224 11) (list 2 2 5 -16) (list 1 4 5) (list 19 5) (list 21)))))
+        "frame pointer passed in rdx to xfn_isrn2b")
+      ;; Laundering saved r10 closure-environment via `pop rcx` must still flag r10 closure-env read.
+      (list "isr-neg-pop-r10-clo" t
+        (xav-pol-fns-dump
+          (list (list "xfn_isrn3a" 0 80 t
+                  (list (list 0 "xfn_isrn3a") (list 18 5) (list 1 5 4) (list 20 0) (list 4 10 4096)
+                        (list 9 "xfn_isrn3b") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+                (list "xfn_isrn3b" 0 80 t
+                  (list (list 0 "xfn_isrn3b") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+                        (list 3 5 -16 10) (list 19 1) (list 2 2 1 36)
+                        (list 4 0 7) (list 2 10 5 -16) (list 1 4 5) (list 19 5) (list 21)))))
+        "reads r10")
+      ;; Post-save `sub rsp` disqualifies the ISR save/reload exemption.
+      (list "isr-neg-post-save-sub-rsp" t
+        (xav-pol-fns-dump
+          (list (list "xfn_isrn4a" 0 80 t
+                  (list (list 0 "xfn_isrn4a") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8)
+                        (list 1 2 4) (list 9 "xfn_isrn4b") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+                (list "xfn_isrn4b" 0 80 t
+                  (list (list 0 "xfn_isrn4b") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 16)
+                        (list 3 5 -16 2) (list 12 4 8) (list 4 0 7) (list 2 2 5 -16)
+                        (list 1 4 5) (list 19 5) (list 21)))))
+        "frame pointer passed in rdx to xfn_isrn4b"))
+    (xav-pol-neg-isr-pop-fp-cases
+      '((1 . "rcx") (2 . "rdx") (6 . "rsi") (7 . "rdi") (8 . "r8") (9 . "r9") (10 . "r10") (11 . "r11")))))
+
 ;; Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 ;; the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 (def xav-run-v1-policy-tests ((rt-a list))
@@ -1851,7 +1943,9 @@
                   (append (xav-pol-pos-v2-cases)
                     (append (xav-pol-pos-v3-cases)
                       (append (xav-pol-pos-arity-cases)
-                        (append (xav-pol-pos-clo-cases) (append (xav-pol-pos-s1-cases) (xav-pol-pos-jtbl-copy-cases)))))))))
+                        (append (xav-pol-pos-clo-cases)
+                          (append (xav-pol-pos-s1-cases)
+                            (append (xav-pol-pos-jtbl-copy-cases) (xav-pol-pos-isr-cases))))))))))
         (negs (xav-pol-acr-neg (xav-pol-acr-internal)
                 (append (xav-pol-neg-jtbl-cases)
                   (append (xav-pol-neg-call-cases)
@@ -1862,7 +1956,8 @@
                             (append (xav-pol-neg-clo-cases)
                               (append (xav-pol-neg-s1-frame-cases)
                                 (append (xav-pol-neg-s1-nhr-cases)
-                                  (append (xav-pol-neg-s1-ipra-cases) (xav-pol-neg-s1-r2-cases))))))))))))))
+                                  (append (xav-pol-neg-s1-ipra-cases)
+                                    (append (xav-pol-neg-s1-r2-cases) (xav-pol-neg-isr-cases)))))))))))))))
     (bind (oku erru) (xav-run-rslots-ubnd-unit-tests rt-a)
       (if (null oku)
         (values nil 0 0 erru)

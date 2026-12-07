@@ -2128,7 +2128,9 @@ xa_be_x64_build_frame_opts(AirFn, Mfn, RaRes, VrepM, FramelessMode) ->
     AllocaOffsMap = al_cdr(AllocaScan),
     HasAlloca = (TotalAllocaBytes > 0),
     HasMvExtras = (xa_list_len(xa_air_fn_rets(AirFn)) > 4),
+    IsrP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirFn), "isr"),
     CanFramelessBase = ((not al_truthy(EffCounted)) andalso
+        (not al_truthy(IsrP)) andalso
         (not al_truthy(HasCall)) andalso
         (SavedRoots =:= nil orelse SavedRoots =:= []) andalso
         (not al_truthy(HasRaw)) andalso
@@ -2172,7 +2174,10 @@ xa_be_x64_build_frame_opts(AirFn, Mfn, RaRes, VrepM, FramelessMode) ->
     TopUsed = al_wrap((8 * al_wrap((1 + NTot)))),
     SavedRawRegs = case al_truthy(EffCounted) of
         true -> nil;
-        false -> SavedRoots
+        false -> case al_truthy(IsrP) of
+            true -> xa_append_fast(SavedRoots, ["rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"]);
+            false -> SavedRoots
+        end
     end,
     NSavedRaw = xa_list_len(SavedRawRegs),
     SavedRawOffs = xa_be_x64_map_saved_regs(SavedRawRegs, TopUsed, nil),

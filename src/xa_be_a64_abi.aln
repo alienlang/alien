@@ -832,8 +832,10 @@
          (total-alloca-bytes (car alloca-scan))
          (alloca-offs-map (cdr alloca-scan))
          (has-alloca (fx> total-alloca-bytes 0))
+         (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "isr"))
          (can-frameless-base (and (not force-frame-p)
                                   (not eff-counted)
+                                  (not isr-p)
                                   (not has-call)
                                   (not has-simd)
                                   (null saved-roots)
@@ -861,7 +863,13 @@
            (if (fx> n16 0)
              (xa-be-a64-map-16b-slots s16 (xa-be-a64-align-up top-used 16) (map))
              (map)))
-         (saved-raw-regs (if eff-counted nil saved-roots))
+         (saved-raw-regs
+           (cond
+             (eff-counted nil)
+             (isr-p
+              (xa-append-fast saved-roots
+                '("x16" "x17" "x1" "x2" "x3" "x4" "x5" "x6" "x7" "x8" "x9" "x10" "x11" "x12" "x13" "x14" "x15")))
+             (t saved-roots)))
          (saved-raw-offs (xa-be-a64-map-saved-regs saved-raw-regs pos-after-16 nil))
          (pos-after-rr (fx+ pos-after-16 (fx* 8 (xa-list-len saved-raw-regs))))
          (saved-rawsave-offs (xa-be-a64-map-saved-regs saved-rawsave pos-after-rr nil))

@@ -2636,23 +2636,31 @@ func xaBeX64EmitFnBodySvTd(airLFn any, raRes any, locMap any, vmap any, fr any, 
 	coldSet0 := xaBeX64ColdLblSet(alHead(layout), blks, bjoinM, blkLblMap, nil)
 	gcdColdM := func() any { if (pairp(coldFirst) && (alHead(coldFirst) == 0)) { return alPut(func() any { if (coldSet0 == nil) { return map[any]any{} }; return coldSet0 }(), nth(1, coldFirst), true) }; return coldSet0 }()
 	callArM := func() any { if ((func() any { if (fscanFl == nil) { return 17 }; return fscanFl }() & 17) == 0) { return nil }; return xaBeX64CollectFnArities(blks, 0, xaAirVNblks(blks), fnLblMap, map[any]any{}) }()
-	irPeep := xaBeX64PeepholeSv(irRaw, fr, hasSw, hasFpGet, cmod1, nth(2, st3), coldFirst, callArM, svM)
-	irRcs := xaBeX64RemapCalleeSaved(irPeep, fr, cloSelfVids, hasFpGet, callArM)
-	irGcd := xaBeX64Gcd(xaBeX64TrimFrame(irRcs, fr), fr, cmod1, nth(2, st3), gcdColdM)
-	ccwRes := xaBeX64ColdCallWrap(
-		irGcd,
-		airLFn,
-		fr,
-		gcdColdM,
-		cloSelfVids,
-		hasSw,
-		hasFpGet,
-		callArM,
-		nth(2, st3),
-	)
-	swRes := xaBeX64ShrinkWrapEx(alHead(ccwRes), airLFn, fr, fnLbl, noguardP, svM, useCntM, alTail(ccwRes))
+	isrP := xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr")
+	irPeep := func() any { if alTruthy(isrP) { return irRaw }; return xaBeX64PeepholeSv(irRaw, fr, hasSw, hasFpGet, cmod1, nth(2, st3), coldFirst, callArM, svM) }()
+	irRcs := func() any { if alTruthy(isrP) { return irPeep }; return xaBeX64RemapCalleeSaved(irPeep, fr, cloSelfVids, hasFpGet, callArM) }()
+	irGcd := func() any { if alTruthy(isrP) { return xaBeX64TrimFrame(irRcs, fr) }; return xaBeX64Gcd(xaBeX64TrimFrame(irRcs, fr), fr, cmod1, nth(2, st3), gcdColdM) }()
+	ccwRes := func() any {
+		if alTruthy(isrP) {
+			return alCons(irGcd, nth(2, st3))
+		} else {
+			return xaBeX64ColdCallWrap(
+				irGcd,
+				airLFn,
+				fr,
+				gcdColdM,
+				cloSelfVids,
+				hasSw,
+				hasFpGet,
+				callArM,
+				nth(2, st3),
+			)
+		}
+	}()
+	swRes := func() any { if alTruthy(isrP) { return ccwRes }; return xaBeX64ShrinkWrapEx(alHead(ccwRes), airLFn, fr, fnLbl, noguardP, svM, useCntM, alTail(ccwRes)) }()
 	fxRes := xaBeX64FixExtJcc(alHead(swRes), fr, alTail(swRes), (!(alEq(irRcs, irPeep))))
-	irClean := xaBeX64CompactRawFrame(xaBeX64DropDeadBlks(alHead(fxRes), nil), airLFn, fr, noguardP, hasFpGet)
+	irDead := xaBeX64DropDeadBlks(alHead(fxRes), nil)
+	irClean := func() any { if alTruthy(isrP) { return irDead }; return xaBeX64CompactRawFrame(irDead, airLFn, fr, noguardP, hasFpGet) }()
 	return alCons(xaDwsX64Label(xaBeX64GuardSink(irClean, alTail(fxRes)), dbgM, fnLbl), xaDwsX64Reset(alTail(fxRes)))
 }
 

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 152 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1487,6 +1487,22 @@ function xaAirRtFreshMvDsts(bs, pfx, st, dstsRev, varsRev) {
   }
 }
 
+/** Emits branchless 64-bit SWAR Hamming weight using pure integer ALU ops (ISR-safe, zero CPUID/FP/SIMD). */
+function xaAirRtEmitPopcntSwar(op, st) {
+  const s1 = xaAirRtEmit1("ps_", "i64", "l.shr", [op, [sym("imm-i"), 1n]], st);
+  const m1 = xaAirRtEmit1("ps_", "i64", "l.and", [head(head(s1)), [sym("imm-i"), 6148914691236517205n]], tail(s1));
+  const x1 = xaAirRtEmit1("ps_", "i64", "l.sub", [op, head(head(m1))], tail(m1));
+  const a2 = xaAirRtEmit1("ps_", "i64", "l.and", [head(head(x1)), [sym("imm-i"), 3689348814741910323n]], tail(x1));
+  const s2 = xaAirRtEmit1("ps_", "i64", "l.shr", [head(head(x1)), [sym("imm-i"), 2n]], tail(a2));
+  const b2 = xaAirRtEmit1("ps_", "i64", "l.and", [head(head(s2)), [sym("imm-i"), 3689348814741910323n]], tail(s2));
+  const x2 = xaAirRtEmit1("ps_", "i64", "l.add", [head(head(a2)), head(head(b2))], tail(b2));
+  const s3 = xaAirRtEmit1("ps_", "i64", "l.shr", [head(head(x2)), [sym("imm-i"), 4n]], tail(x2));
+  const a3 = xaAirRtEmit1("ps_", "i64", "l.add", [head(head(x2)), head(head(s3))], tail(s3));
+  const x3 = xaAirRtEmit1("ps_", "i64", "l.and", [head(head(a3)), [sym("imm-i"), 1085102592571150095n]], tail(a3));
+  const p4 = xaAirRtEmit1("ps_", "i64", "l.mul", [head(head(x3)), [sym("imm-i"), 72340172838076673n]], tail(x3));
+  return xaAirRtEmit1("ps_", "i64", "l.shr", [head(head(p4)), [sym("imm-i"), 56n]], tail(p4));
+}
+
 /** Emits the AIR-L instruction for a unary Alien-S v2 operator (casts, bitops, float converts, boolean not). */
 function xaAirRtApplyUnop(hd, pairOp, st) {
   const op = head(pairOp);
@@ -1514,6 +1530,8 @@ function xaAirRtApplyUnop(hd, pairOp, st) {
     return xaAirRtEmit1("cf_", "f32", "l.cvt.f32.f64", [op], st);
   } else if (al_equal(hd, "popcnt")) {
     return xaAirRtEmit1("pc_", "i64", "l.popcnt", [op], st);
+  } else if (al_equal(hd, "popcnt-swar")) {
+    return xaAirRtEmitPopcntSwar(op, st);
   } else if (al_equal(hd, "clz")) {
     return xaAirRtEmit1("lz_", "i64", "l.clz", [op], st);
   } else if (al_equal(hd, "ctz")) {
@@ -1817,6 +1835,72 @@ function xaAirRtSMmioPut(extra, vals, st) {
   return xaAirRtEmit0("l.store.vol", [[sym("imm-type"), ty], ptr, idx, head(v)], tail(v));
 }
 
+/** Checks 8-byte alignment (unless already proven) and bounds for a 64-bit atomic slice operation. */
+function xaAirRtSAtomicChecked(extra, len_2, base, idx, st) {
+  const alP = head(extra);
+  const mode = xaAirRtKwStr(tail(extra));
+  const _chk = (
+    al_truthy(xaAirRtInListP("wasm32", xaAirRtTargetChain(xaAirRtStTarget(st))))
+      ? (() => { throw new Error("Alien-S: atomic slice ops are not supported on wasm32"); })()
+      : true
+  );
+  const bchecks = xaAirRtSIdxSpecs(mode, len_2, idx, 8n);
+  if (al_truthy(alP)) {
+    if ((bchecks === null)) {
+      return st;
+    } else {
+      return xaAirRtSGuarded(bchecks, st);
+    }
+  } else {
+    const idxAl = (al_eq(xaAirVOpTag(idx), sym("imm-i")) && al_bool((al_mod(xaAirVOpArg1(idx), 8n) === 0n)));
+    const low = (
+      al_truthy(idxAl)
+        ? xaAirRtEmit1("aa_", "i64", "l.and", [base, [sym("imm-i"), 7n]], st)
+        : (() => {
+          const bits = xaAirRtEmit1("ao_", "i64", "l.or", [base, idx], st);
+          return xaAirRtEmit1("aa_", "i64", "l.and", [head(head(bits)), [sym("imm-i"), 7n]], tail(bits));
+        })()
+    );
+    return xaAirRtSGuarded(cons(["l.ne", head(head(low)), [sym("imm-i"), 0n]], bchecks), tail(low));
+  }
+}
+
+/** Issues a checked 64-bit acquire atomic load from a byte slice. */
+function xaAirRtSAtomicLoad(extra, vals, st) {
+  const ptr = head(nth(0n, vals));
+  const idx = head(nth(3n, vals));
+  const st1 = xaAirRtSAtomicChecked(extra, head(nth(1n, vals)), head(nth(2n, vals)), idx, st);
+  return xaAirRtEmit1Attrs("la_", "i64", "l.load.acq", [[sym("imm-type"), "i64"], ptr, idx], [["ord", "acq"]], st1);
+}
+
+/** Issues a checked 64-bit release atomic store to a mutable byte slice. */
+function xaAirRtSAtomicStore(extra, vals, st) {
+  const ptr = head(nth(0n, vals));
+  const idx = head(nth(3n, vals));
+  const val = head(nth(4n, vals));
+  const st1 = xaAirRtSAtomicChecked(extra, head(nth(1n, vals)), head(nth(2n, vals)), idx, st);
+  return xaAirRtEmit0Attrs("l.store.rel", [[sym("imm-type"), "i64"], ptr, idx, val], [["ord", "rel"]], st1);
+}
+
+/** Issues a checked 64-bit seq-cst compare-and-swap returning the previous 64-bit word. */
+function xaAirRtSAtomicCas(extra, vals, st) {
+  const ptr = head(nth(0n, vals));
+  const idx = head(nth(3n, vals));
+  const exp = head(nth(4n, vals));
+  const des = head(nth(5n, vals));
+  const st1 = xaAirRtSAtomicChecked(extra, head(nth(1n, vals)), head(nth(2n, vals)), idx, st);
+  return xaAirRtEmit1Attrs("ac_", "i64", "l.cas", [[sym("imm-type"), "i64"], ptr, idx, exp, des], [["ord", "sc"]], st1);
+}
+
+/** Issues a checked 64-bit seq-cst atomic fetch-add returning the previous 64-bit word. */
+function xaAirRtSAtomicXadd(extra, vals, st) {
+  const ptr = head(nth(0n, vals));
+  const idx = head(nth(3n, vals));
+  const delta = head(nth(4n, vals));
+  const st1 = xaAirRtSAtomicChecked(extra, head(nth(1n, vals)), head(nth(2n, vals)), idx, st);
+  return xaAirRtEmit1Attrs("ax_", "i64", "l.xadd", [[sym("imm-type"), "i64"], ptr, idx, delta], [["ord", "sc"]], st1);
+}
+
 /** Emits a non-GC leaf call with read/write/trap/div effects, plus sync only for I/O-bearing callees. */
 function xaAirRtSCallLeaf(callee, vals, st) {
   const ops = xaAirRtCollectOps(vals, null);
@@ -1860,6 +1944,12 @@ function xaAirRtFinishExprCall(kind, extra, vals, st) {
     return xaAirRtSLoadW(nth(0n, extra), nth(1n, extra), nth(2n, extra), head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
   } else if (al_equal(kind, sym("s-mmio-load"))) {
     return xaAirRtSMmioLoad(extra, vals, st);
+  } else if (al_equal(kind, sym("s-atomic-load"))) {
+    return xaAirRtSAtomicLoad(extra, vals, st);
+  } else if (al_equal(kind, sym("s-atomic-cas"))) {
+    return xaAirRtSAtomicCas(extra, vals, st);
+  } else if (al_equal(kind, sym("s-atomic-xadd"))) {
+    return xaAirRtSAtomicXadd(extra, vals, st);
   } else if (al_equal(kind, sym("s-call-leaf"))) {
     return xaAirRtSCallLeaf(extra, vals, st);
   } else if (al_equal(kind, sym("load"))) {
@@ -1973,6 +2063,12 @@ function xaAirRtFinishStmtCall(kind, extra, vals, st) {
     return xaAirRtSPutW(nth(0n, extra), nth(1n, extra), nth(2n, extra), head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), head(nth(3n, vals)), st);
   } else if (al_equal(kind, sym("s-mmio-put"))) {
     return xaAirRtSMmioPut(extra, vals, st);
+  } else if (al_equal(kind, sym("s-atomic-store"))) {
+    return xaAirRtSAtomicStore(extra, vals, st);
+  } else if (al_equal(kind, sym("s-atomic-cas-void"))) {
+    return tail(xaAirRtSAtomicCas(extra, vals, st));
+  } else if (al_equal(kind, sym("s-atomic-xadd-void"))) {
+    return tail(xaAirRtSAtomicXadd(extra, vals, st));
   } else if (al_equal(kind, sym("store"))) {
     return xaAirRtEmit0("l.store", [[sym("imm-type"), extra], head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else if (al_equal(kind, sym("store-rel"))) {
@@ -2583,6 +2679,7 @@ function xaAirRtStepExprAlu(hd, form, kstk, st) {
     al_equal(hd, "f32->f64") ||
     al_equal(hd, "f64->f32") ||
     al_equal(hd, "popcnt") ||
+    al_equal(hd, "popcnt-swar") ||
     al_equal(hd, "clz") ||
     al_equal(hd, "ctz") ||
     al_equal(hd, "bswap32") ||
@@ -2699,6 +2796,12 @@ function xaAirRtStepExprMem(hd, form, kstk, st) {
     return xaAirRtEvalArgs(sym("s-load-w"), [nth(1n, form), nth(2n, form), xaAirRtKwStr(nth(3n, form))], tail(tail(tail(tail(form)))), null, kstk, st);
   } else if (al_equal(hd, "xa-s-mmio-load")) {
     return xaAirRtEvalArgs(sym("s-mmio-load"), nth(1n, form), tail(tail(form)), null, kstk, st);
+  } else if (al_equal(hd, "xa-s-atomic-load")) {
+    return xaAirRtEvalArgs(sym("s-atomic-load"), nth(1n, form), tail(tail(form)), null, kstk, st);
+  } else if (al_equal(hd, "xa-s-atomic-cas")) {
+    return xaAirRtEvalArgs(sym("s-atomic-cas"), nth(1n, form), tail(tail(form)), null, kstk, st);
+  } else if (al_equal(hd, "xa-s-atomic-xadd")) {
+    return xaAirRtEvalArgs(sym("s-atomic-xadd"), nth(1n, form), tail(tail(form)), null, kstk, st);
   } else if ((al_equal(hd, "xa-s-call-leaf") || al_equal(hd, "xa-s-call-leaf-sync"))) {
     return xaAirRtEvalArgs(sym("s-call-leaf"), cons(xaAirRtLblStr(nth(1n, form)), al_equal(hd, "xa-s-call-leaf-sync")), tail(tail(form)), null, kstk, st);
   } else if (al_equal(hd, "load")) {
@@ -2974,6 +3077,12 @@ function xaAirRtStepStmtCtl(hd, form, kstk, st) {
     return xaAirRtEvalArgs(sym("s-put-w"), [nth(1n, form), nth(2n, form), xaAirRtKwStr(nth(3n, form))], tail(tail(tail(tail(form)))), true, kstk, st);
   } else if (al_equal(hd, "xa-s-mmio-put")) {
     return xaAirRtEvalArgs(sym("s-mmio-put"), nth(1n, form), tail(tail(form)), true, kstk, st);
+  } else if (al_equal(hd, "xa-s-atomic-store")) {
+    return xaAirRtEvalArgs(sym("s-atomic-store"), nth(1n, form), tail(tail(form)), true, kstk, st);
+  } else if (al_equal(hd, "xa-s-atomic-cas")) {
+    return xaAirRtEvalArgs(sym("s-atomic-cas-void"), nth(1n, form), tail(tail(form)), true, kstk, st);
+  } else if (al_equal(hd, "xa-s-atomic-xadd")) {
+    return xaAirRtEvalArgs(sym("s-atomic-xadd-void"), nth(1n, form), tail(tail(form)), true, kstk, st);
   } else {
     return xaAirRtStepStmtMem(hd, form, kstk, st);
   }

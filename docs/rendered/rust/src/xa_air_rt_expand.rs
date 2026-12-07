@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 201 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -676,7 +676,11 @@ pub fn xa_air_rt_s_rel_pass(stk: Val, rel: Val, changed: Val) -> Val {
                         sym("put!"),
                         sym("put-u16!"),
                         sym("put-u32!"),
-                        sym("put-u64!")
+                        sym("put-u64!"),
+                        sym("atomic-load-acq-u64"),
+                        sym("atomic-store-rel-u64!"),
+                        sym("atomic-cas-u64!"),
+                        sym("atomic-xadd-u64!")
                     ]
                 ))) &&
                 (n >= 3)) { xa_air_rt_s_rel_add(xa_air_rt_s_syms(vec![nth(2, f)], None), rel, changed) } else { (if ((al_eq(op, sym("field-get")) || al_eq(op, sym("field-put!"))) && (n >= 5)) { xa_air_rt_s_rel_add(xa_air_rt_s_syms(vec![nth(4, f)], None), rel, changed) } else { (if (al_eq(op, sym("set!")) && (n == 3) && symbolp(nth(1, f))) { xa_air_rt_s_rel_flow(nth(1, f), nth(2, f), rel, changed) } else { (if ((al_eq(op, sym("let")) || al_eq(op, sym("let*"))) && (n >= 2)) { xa_air_rt_s_rel_binds(nth(1, f), rel, changed) } else { (if ((n == 3) &&
@@ -1520,6 +1524,10 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
         } else if ((al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-load-u64"))) &&
             al_truthy(&(xa_air_rt_s_form_p(x, 3)))) {
             cons(sym("i64"), xa_air_rt_s_mmio_form(x, env, fs, None))
+        } else if ((al_eq(op, sym("atomic-load-acq-u64")) && al_truthy(&(xa_air_rt_s_form_p(x, 3)))) ||
+            (al_eq(op, sym("atomic-xadd-u64!")) && al_truthy(&(xa_air_rt_s_form_p(x, 4)))) ||
+            (al_eq(op, sym("atomic-cas-u64!")) && al_truthy(&(xa_air_rt_s_form_p(x, 5))))) {
+            cons(sym("i64"), xa_air_rt_s_atomic_form(x, env, fs))
         } else if (al_eq(op, sym("sizeof")) && al_truthy(&(xa_air_rt_s_form_p(x, 2)))) {
             cons(sym("i64"), nth(0, xa_air_rt_s_lookup_struct(nth(1, x), env)))
         } else if (al_eq(op, sym("offsetof")) && al_truthy(&(xa_air_rt_s_form_p(x, 3)))) {
@@ -1542,6 +1550,11 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
         } else if (al_eq(op, sym("call-leaf")) && (xa_list_len(x) >= 2)) {
             cons(sym("i64"), xa_air_rt_s_expand_call_leaf(nth(1, x), tail(tail(x)), env, fs))
         } else if (al_truthy(&(xa_air_rt_s_unop_p(op))) && al_truthy(&(xa_air_rt_s_form_p(x, 2)))) {
+            let _isr = if (al_eq(op, sym("popcnt")) && al_truthy(&(xa_sb_get_val("xa-s-isr", env)))) {
+                panic!("{}", "Alien-S: popcnt is not ISR-safe; use popcnt-swar in (attrs isr) leaves")
+            } else {
+                true
+            };
             let e = xa_air_rt_s_expr(nth(1, x), sym("i64"), env, fs);
             cons(sym("i64"), (if al_eq(op, sym("bit-not")) { vec![sym("xor"), e, -1] } else { vec![op, e] }))
         } else if (al_eq(op, sym("if")) &&
@@ -1593,7 +1606,15 @@ pub fn xa_air_rt_s_expr_type(x: Val, env: Val, fs: Val) -> Val {
 pub fn xa_air_rt_s_unop_p(op: Val) -> Val {
     xa_air_rt_in_list_p(
         op,
-        vec![sym("ctz"), sym("clz"), sym("popcnt"), sym("bswap64"), sym("neg"), sym("bit-not")]
+        vec![
+            sym("ctz"),
+            sym("clz"),
+            sym("popcnt"),
+            sym("popcnt-swar"),
+            sym("bswap64"),
+            sym("neg"),
+            sym("bit-not")
+        ]
     )
 }
 
@@ -1955,9 +1976,15 @@ pub fn xa_air_rt_s_read_span(e: Val, env: Val) -> Val {
             vec![nth(1, e), nth(2, e), 4, 4]
         } else if al_eq(op, sym("mmio-load-u64")) {
             vec![nth(1, e), nth(2, e), 8, 8]
+        } else if al_eq(op, sym("atomic-load-acq-u64")) {
+            vec![nth(1, e), nth(2, e), 8, 8]
         } else {
             None
         }
+    } else if (al_eq(head(e), sym("atomic-xadd-u64!")) && al_truthy(&(xa_air_rt_s_form_p(e, 4)))) {
+        vec![nth(1, e), nth(2, e), 8, 8]
+    } else if (al_eq(head(e), sym("atomic-cas-u64!")) && al_truthy(&(xa_air_rt_s_form_p(e, 5)))) {
+        vec![nth(1, e), nth(2, e), 8, 8]
     } else if (al_eq(head(e), sym("field-get")) && al_truthy(&(xa_air_rt_s_form_p(e, 5)))) {
         let fld = xa_air_rt_s_lookup_field(nth(1, e), nth(2, e), env);
         vec![nth(3, e), nth(4, e), (nth(0, fld) + nth(1, fld)), nth(1, fld)]
@@ -1992,7 +2019,10 @@ pub fn xa_air_rt_s_after_read_loop(stk: Val, env: Val, entry: Val, fs: Val) -> V
             let sl = xa_air_rt_s_slice(head(span), env);
             let op = head(e);
             let fs1 = xa_air_rt_s_after_access(sl, nth(1, span), nth(2, span), env, entry, fs);
-            let fs2 = (if al_eq(op, sym("mmio-load-u32")) { xa_air_rt_s_add_mmio_align(sl, nth(1, span), 4, fs1) } else { (if al_eq(op, sym("mmio-load-u64")) { xa_air_rt_s_add_mmio_align(sl, nth(1, span), 8, fs1) } else { fs1 }) });
+            let fs2 = (if al_eq(op, sym("mmio-load-u32")) { xa_air_rt_s_add_mmio_align(sl, nth(1, span), 4, fs1) } else { (if (al_eq(op, sym("mmio-load-u64")) ||
+                al_eq(op, sym("atomic-load-acq-u64")) ||
+                al_eq(op, sym("atomic-xadd-u64!")) ||
+                al_eq(op, sym("atomic-cas-u64!"))) { xa_air_rt_s_add_mmio_align(sl, nth(1, span), 8, fs1) } else { fs1 }) });
             xa_air_rt_s_after_read_loop(cons(nth(1, span), rest), env, entry, fs2)
         } else if (pairp(e) && al_truthy(&(xa_air_proper_list_p(e)))) {
             let op = head(e);
@@ -2120,6 +2150,48 @@ pub fn xa_air_rt_s_while_fix(x: Val, env: Val, base: Val, cands: Val, brk: Val) 
     }
 }
 
+/// Expands a checked aligned 64-bit atomic slice op (`atomic-load-acq-u64`, `atomic-store-rel-u64!`,
+/// `atomic-cas-u64!`, `atomic-xadd-u64!`), reusing BCE bounds mode and proven 8-byte alignment facts from `fs`.
+pub fn xa_air_rt_s_atomic_form(x: Val, env: Val, fs: Val) -> Val {
+    let op = head(x);
+    let is_ld = al_eq(op, sym("atomic-load-acq-u64"));
+    let sl = if al_truthy(&(is_ld)) {
+        xa_air_rt_s_slice(nth(1, x), env)
+    } else {
+        xa_air_rt_s_mut_slice(nth(1, x), env)
+    };
+    let mode = xa_air_rt_s_check_mode(nth(2, x), sl, 8, env, fs);
+    let idx = xa_air_rt_s_expr(nth(2, x), sym("i64"), env, fs);
+    let al_p = xa_air_rt_s_mmio_aligned_p(sl, idx, 8, fs);
+    let tag = cons(al_p, mode);
+    let base_args = vec![tag, head(sl), nth(1, sl), nth(3, sl), idx];
+    if al_truthy(&(is_ld)) {
+        if (al_truthy(&(al_p)) && al_eq(mode, sym("none"))) {
+            vec![sym("load-acq"), sym("i64"), head(sl), idx]
+        } else {
+            cons(sym("xa-s-atomic-load"), base_args)
+        }
+    } else if al_eq(op, sym("atomic-store-rel-u64!")) {
+        let val = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs);
+        if (al_truthy(&(al_p)) && al_eq(mode, sym("none"))) {
+            vec![sym("store-rel"), sym("i64"), head(sl), idx, val]
+        } else {
+            cons(sym("xa-s-atomic-store"), append(base_args, vec![val]))
+        }
+    } else if al_eq(op, sym("atomic-xadd-u64!")) {
+        let delta = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs);
+        if (al_truthy(&(al_p)) && al_eq(mode, sym("none"))) {
+            vec![sym("xadd"), sym("i64"), head(sl), idx, delta]
+        } else {
+            cons(sym("xa-s-atomic-xadd"), append(base_args, vec![delta]))
+        }
+    } else {
+        let exp = xa_air_rt_s_expr(nth(3, x), sym("i64"), env, fs);
+        let des = xa_air_rt_s_expr(nth(4, x), sym("i64"), env, fs);
+        cons(sym("xa-s-atomic-cas"), append(base_args, vec![exp, des]))
+    }
+}
+
 /// Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
 /// Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
 pub fn xa_air_rt_s_mmio_form(x: Val, env: Val, fs: Val, write_p: Val) -> Val {
@@ -2210,6 +2282,15 @@ pub fn xa_air_rt_s_stmt(x: Val, env: Val, fs: Val, brk: Val) -> Val {
             vec![
                 xa_air_rt_s_mmio_form(x, env, fs, true),
                 xa_air_rt_s_add_mmio_align(sl, nth(2, x), w, xa_air_rt_s_after_access(sl, nth(2, x), w, env, fs, fs)),
+                None,
+                brk
+            ]
+        } else if (((al_eq(op, sym("atomic-store-rel-u64!")) || al_eq(op, sym("atomic-xadd-u64!"))) && (n == 4)) ||
+            (al_eq(op, sym("atomic-cas-u64!")) && (n == 5))) {
+            let sl = xa_air_rt_s_mut_slice(nth(1, x), env);
+            vec![
+                xa_air_rt_s_atomic_form(x, env, fs),
+                xa_air_rt_s_add_mmio_align(sl, nth(2, x), 8, xa_air_rt_s_after_access(sl, nth(2, x), 8, env, fs, fs)),
                 None,
                 brk
             ]
@@ -2528,7 +2609,17 @@ pub fn xa_air_rt_s_guard_count(stk: Val, k: Val) -> Val {
         let hd = head(f);
         let mode = (if (al_truthy(&(xa_air_rt_in_list_p(hd, vec![sym("xa-s-byte-at"), sym("xa-s-load-u64"), sym("xa-s-byte-put")]))) &&
             pairp(tail(f))) { nth(1, f) } else { (if (al_truthy(&(xa_air_rt_in_list_p(hd, vec![sym("xa-s-load-w"), sym("xa-s-put-w")]))) &&
-            (xa_list_len(f) >= 4)) { nth(3, f) } else { (if (al_truthy(&(xa_air_rt_in_list_p(hd, vec![sym("xa-s-mmio-load"), sym("xa-s-mmio-put")]))) &&
+            (xa_list_len(f) >= 4)) { nth(3, f) } else { (if (al_truthy(&(xa_air_rt_in_list_p(
+                hd,
+                vec![
+                    sym("xa-s-mmio-load"),
+                    sym("xa-s-mmio-put"),
+                    sym("xa-s-atomic-load"),
+                    sym("xa-s-atomic-store"),
+                    sym("xa-s-atomic-cas"),
+                    sym("xa-s-atomic-xadd")
+                ]
+            ))) &&
             pairp(tail(f)) &&
             pairp(nth(1, f))) { tail(nth(1, f)) } else { sym("none") }) }) });
         xa_air_rt_s_guard_count(cons(head(f), cons(tail(f), tail(stk))), (if al_eq(mode, sym("none")) { k } else { al_wrap((k + 1)) }))
@@ -3227,7 +3318,41 @@ pub fn xa_air_rt_s_call_args(args: Val, kinds: Val, env: Val, fs: Val, seen_sl: 
     }
 }
 
+/// Parses optional `(attrs isr)` immediately after `-> i64` on a Typed Alien-S `def`, returning `(isr-p . body-stmts)`.
+pub fn xa_air_rt_s_parse_def_attrs(tail_2: Val) -> Val {
+    if (pairp(tail_2) &&
+        pairp(head(tail_2)) &&
+        al_truthy(&(xa_air_proper_list_p(head(tail_2)))) &&
+        al_eq(head(head(tail_2)), sym("attrs"))) {
+        let as_ = tail(head(tail_2));
+        let body = tail(tail_2);
+        let _body = if pairp(body) {
+            true
+        } else {
+            panic!("{}", "Alien-S: missing body statements after (attrs ...)")
+        };
+        cons(xa_air_rt_s_check_def_attrs(as_, None), body)
+    } else {
+        cons(None, tail_2)
+    }
+}
+
+/// Validates Typed Alien-S leaf attributes (currently only `isr`) and returns true when `isr` is present.
+pub fn xa_air_rt_s_check_def_attrs(as_: Val, isr_p: Val) -> Val {
+    if as_.is_none() {
+        isr_p
+    } else {
+        let a = head(as_);
+        if al_eq(a, sym("isr")) {
+            xa_air_rt_s_check_def_attrs(tail(as_), true)
+        } else {
+            panic!("{}", concat("Alien-S: unsupported leaf attribute ", format_sexp(a)));
+        }
+    }
+}
+
 /// Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
+/// Enforces that `(attrs isr)` leaves may only call other `(attrs isr)` leaves.
 pub fn xa_air_rt_s_expand_call_leaf(callee: Val, args: Val, env: Val, fs: Val) -> Val {
     let cnm = xa_air_rt_s_name(callee);
     let ftbl = xa_sb_get_val("xa-s-fns", env);
@@ -3235,17 +3360,25 @@ pub fn xa_air_rt_s_expand_call_leaf(callee: Val, args: Val, env: Val, fs: Val) -
     if e.is_none() {
         panic!("{}", concat("Alien-S: unknown call-leaf callee ", cnm));
     } else {
+        let info = tail(e);
+        let callee_isr = head(info);
+        let kinds = tail(info);
+        let _isr = if (al_truthy(&(xa_sb_get_val("xa-s-isr", env))) && (!al_truthy(&(callee_isr)))) {
+            panic!("{}", concat("Alien-S: ISR leaf cannot call non-ISR leaf ", cnm))
+        } else {
+            true
+        };
         let syncs = xa_sb_get_val("xa-s-syncs", env);
         let op = if al_eq(xa_sb_get_val(cnm, syncs), sym("sync")) {
             sym("xa-s-call-leaf-sync")
         } else {
             sym("xa-s-call-leaf")
         };
-        cons(op, cons(cnm, xa_air_rt_s_call_args(args, tail(e), env, fs, HashMap::new(), None)))
+        cons(op, cons(cnm, xa_air_rt_s_call_args(args, kinds, env, fs, HashMap::new(), None)))
     }
 }
 
-/// Identifies the Typed Alien-S operations that introduce hardware I/O synchronization.
+/// Identifies the Typed Alien-S operations that introduce hardware I/O or atomic synchronization.
 pub fn xa_air_rt_s_io_op_p(op: Val) -> Val {
     (
         al_eq(op, sym("fence-acq")) ||
@@ -3257,7 +3390,19 @@ pub fn xa_air_rt_s_io_op_p(op: Val) -> Val {
                     al_eq(op, sym("mmio-load-u32")) ||
                     (
                         al_eq(op, sym("mmio-load-u64")) ||
-                        (al_eq(op, sym("mmio-put-u32!")) || al_eq(op, sym("mmio-put-u64!")))
+                        (
+                            al_eq(op, sym("mmio-put-u32!")) ||
+                            (
+                                al_eq(op, sym("mmio-put-u64!")) ||
+                                (
+                                    al_eq(op, sym("atomic-load-acq-u64")) ||
+                                    (
+                                        al_eq(op, sym("atomic-store-rel-u64!")) ||
+                                        (al_eq(op, sym("atomic-cas-u64!")) || al_eq(op, sym("atomic-xadd-u64!")))
+                                    )
+                                )
+                            )
+                        )
                     )
                 )
             )
@@ -3385,9 +3530,11 @@ pub fn xa_air_rt_s_scan_mod(forms: Val, stbl: Val, ftbl: Val, edges: Val, defs: 
                 panic!("{}", concat("Alien-S: duplicate leaf def ", nm))
             };
             let kinds = xa_air_rt_s_param_kinds(nth(2, f), None, 0);
-            let src = tail(tail(tail(tail(tail(f)))));
+            let ap = xa_air_rt_s_parse_def_attrs(tail(tail(tail(tail(tail(f))))));
+            let isr_p = head(ap);
+            let src = tail(ap);
             let dep = xa_air_rt_s_collect_deps(src, None, None);
-            xa_air_rt_s_scan_mod(tail(forms), stbl, xa_sb_put(nm, kinds, ftbl), xa_sb_put(nm, dep, edges), cons(f, defs), cons(nm, names))
+            xa_air_rt_s_scan_mod(tail(forms), stbl, xa_sb_put(nm, cons(isr_p, kinds), ftbl), xa_sb_put(nm, dep, edges), cons(f, defs), cons(nm, names))
         } else {
             panic!("{}", "Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module");
         }
@@ -3407,36 +3554,26 @@ pub fn xa_air_rt_s_expand_in(form: Val, stbl: Val, ftbl: Val, syncs: Val) -> Val
     } else {
         let name = xa_air_rt_s_name(nth(1, form));
         let p = xa_air_rt_s_params(nth(2, form), HashMap::new(), None, None);
-        let src = tail(tail(tail(tail(tail(form)))));
+        let ap = xa_air_rt_s_parse_def_attrs(tail(tail(tail(tail(tail(form))))));
+        let isr_p = head(ap);
+        let src = tail(ap);
         let env0 = xa_sb_put(
             "xa-s-rel",
             xa_air_rt_s_relevant(src, xa_air_rt_s_slice_syms(nth(2, form), None)),
             nth(0, p)
         );
         let env1 = (if stbl.is_none() { env0 } else { xa_sb_put("xa-s-structs", stbl, env0) });
-        let env = if ftbl.is_none() {
+        let env2 = if ftbl.is_none() {
             env1
         } else {
             xa_sb_put("xa-s-syncs", syncs, xa_sb_put("xa-s-fns", ftbl, env1))
         };
+        let env = (if al_truthy(&(isr_p)) { xa_sb_put("xa-s-isr", true, env2) } else { env2 });
         let body = nth(0, xa_air_rt_s_stmts(src, env, None, sym("none"), None, None));
         let ptrs = nth(2, p);
         let stmts = (if ptrs.is_none() { body } else { vec![cons(sym("let"), cons(ptrs, body))] });
-        append(
-            vec![
-                sym("routine"),
-                name,
-                nth(1, p),
-                sym("->"),
-                vec![sym("i64")],
-                if ftbl.is_none() {
-                    vec![sym("attrs"), sym("noguard")]
-                } else {
-                    vec![sym("attrs"), sym("noguard"), sym("no-tc")]
-                }
-            ],
-            stmts
-        )
+        let rattrs = (if al_truthy(&(isr_p)) { vec![sym("attrs"), sym("noguard"), sym("no-tc"), sym("isr")] } else { (if ftbl.is_none() { vec![sym("attrs"), sym("noguard")] } else { vec![sym("attrs"), sym("noguard"), sym("no-tc")] }) });
+        append(vec![sym("routine"), name, nth(1, p), sym("->"), vec![sym("i64")], rattrs], stmts)
     }
 }
 

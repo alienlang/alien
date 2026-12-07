@@ -2624,23 +2624,41 @@ export function xaBeX64EmitFnBodySvTd(airLFn: unknown, raRes: unknown, locMap: u
       ? null
       : xaBeX64CollectFnArities(blks, 0n, xaAirVNblks(blks), fnLblMap, new Map())
   );
-  const irPeep = xaBeX64PeepholeSv(irRaw, fr, hasSw, hasFpGet, cmod1, nth(2n, st3), coldFirst, callArM, svM);
-  const irRcs = xaBeX64RemapCalleeSaved(irPeep, fr, cloSelfVids, hasFpGet, callArM);
-  const irGcd = xaBeX64Gcd(xaBeX64TrimFrame(irRcs, fr), fr, cmod1, nth(2n, st3), gcdColdM);
-  const ccwRes = xaBeX64ColdCallWrap(
-    irGcd,
-    airLFn,
-    fr,
-    gcdColdM,
-    cloSelfVids,
-    hasSw,
-    hasFpGet,
-    callArM,
-    nth(2n, st3)
+  const isrP = xaAirVHasAttrP(xaAirFnAttrs(airLFn), "isr");
+  const irPeep = (
+    al_truthy(isrP)
+      ? irRaw
+      : xaBeX64PeepholeSv(irRaw, fr, hasSw, hasFpGet, cmod1, nth(2n, st3), coldFirst, callArM, svM)
   );
-  const swRes = xaBeX64ShrinkWrapEx(head(ccwRes), airLFn, fr, fnLbl, noguardP, svM, useCntM, tail(ccwRes));
+  const irRcs = (al_truthy(isrP) ? irPeep : xaBeX64RemapCalleeSaved(irPeep, fr, cloSelfVids, hasFpGet, callArM));
+  const irGcd = (
+    al_truthy(isrP)
+      ? xaBeX64TrimFrame(irRcs, fr)
+      : xaBeX64Gcd(xaBeX64TrimFrame(irRcs, fr), fr, cmod1, nth(2n, st3), gcdColdM)
+  );
+  const ccwRes = (
+    al_truthy(isrP)
+      ? cons(irGcd, nth(2n, st3))
+      : xaBeX64ColdCallWrap(
+        irGcd,
+        airLFn,
+        fr,
+        gcdColdM,
+        cloSelfVids,
+        hasSw,
+        hasFpGet,
+        callArM,
+        nth(2n, st3)
+      )
+  );
+  const swRes = (
+    al_truthy(isrP)
+      ? ccwRes
+      : xaBeX64ShrinkWrapEx(head(ccwRes), airLFn, fr, fnLbl, noguardP, svM, useCntM, tail(ccwRes))
+  );
   const fxRes = xaBeX64FixExtJcc(head(swRes), fr, tail(swRes), al_bool((!(al_eq(irRcs, irPeep)))));
-  const irClean = xaBeX64CompactRawFrame(xaBeX64DropDeadBlks(head(fxRes), null), airLFn, fr, noguardP, hasFpGet);
+  const irDead = xaBeX64DropDeadBlks(head(fxRes), null);
+  const irClean = (al_truthy(isrP) ? irDead : xaBeX64CompactRawFrame(irDead, airLFn, fr, noguardP, hasFpGet));
   return cons(xaDwsX64Label(xaBeX64GuardSink(irClean, tail(fxRes)), dbgM, fnLbl), xaDwsX64Reset(tail(fxRes)));
 }
 

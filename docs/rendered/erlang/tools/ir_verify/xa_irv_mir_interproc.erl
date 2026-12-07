@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 148 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 158 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_amir_top_entry_lbl_p/1, xav_env_ext_entry_p/1, xav_env_ext_call_p/1, xav_a64_fn_lbl_ok_p/2, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_env_unbounded/0, xav_a64_env_extents/3, xav_a64_arg_masks/1, xav_a64_alloc_roots/5, xav_amir_fn_same_unit_p/1, xav_a64_env_cfgs/2, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4, xav_amir_compute_ipra/3]).
 
@@ -568,15 +568,232 @@ end, nil}
         end
     end.
 
+%% True when `imap[i..n)` is a pure x86-64 epilogue restore tail ending in `mov rsp, rbp; pop rbp; ret`.
+% local
+% -spec xav_amir_isr_epi_tail_p(xai_inst_vec(), integer(), integer()) -> boolean().
+xav_amir_isr_epi_tail_p(Imap, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Imap, I),
+            Op = al_car(Ins),
+            case ((Ins =:= [1, 4, 5]) andalso
+                (al_wrap((I + 2)) < N) andalso
+                (al_at(Imap, al_wrap((I + 1))) =:= [19, 5]) andalso
+                (al_at(Imap, al_wrap((I + 2))) =:= [21])) of
+                true -> true;
+                false -> case ((Op =:= 2) andalso (xav_i2(Ins) =:= 5)) of
+                    true -> xav_amir_isr_epi_tail_p(Imap, al_wrap((I + 1)), N);
+                    false -> nil
+                end
+            end
+    end.
+
+%% True when `imap[i..save-idx)` consists solely of contiguous prologue saves `(3 5 off r)` to negative slots distinct
+%% from `slot`.
+% local
+% -spec xav_amir_isr_pro_saves_p(xai_inst_vec(), integer(), integer(), integer()) -> boolean().
+xav_amir_isr_pro_saves_p(Imap, I, SaveIdx, Slot) ->
+    case (I >= SaveIdx) of
+        true -> true;
+        false ->
+            Ins = al_at(Imap, I),
+            case (al_car(Ins) =:= 3) of
+                true ->
+                    case (xav_i1(Ins) =:= 5) of
+                        true ->
+                            case al_truthy(fixnump(xav_i2(Ins))) of
+                                true ->
+                                    case (xav_i2(Ins) =< -16) of
+                                        true ->
+                                            case (not (xav_i2(Ins) =:= Slot)) of
+                                                true ->
+                                                    xav_amir_isr_pro_saves_p(Imap, al_wrap((I + 1)), SaveIdx, Slot);
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% True when `imap[0..save-idx)` matches the exact uncounted ISR prologue: entry label(s) `(0 lbl)`, `push rbp`,
+%% `mov rbp, rsp`, `push tag`, `sub rsp, frame` covering `[rbp + slot]`, and contiguous prologue saves.
+% local
+% -spec xav_amir_isr_pro_ok_p(xai_inst_vec(), integer(), integer(), integer()) -> boolean().
+xav_amir_isr_pro_ok_p(Imap, I, SaveIdx, Slot) ->
+    case ((Slot > -16) orelse (not ((Slot band 7) =:= 0))) of
+        true -> nil;
+        false -> case ((I < SaveIdx) andalso (al_car(al_at(Imap, I)) =:= 0)) of
+            true -> xav_amir_isr_pro_ok_p(Imap, al_wrap((I + 1)), SaveIdx, Slot);
+            false -> case ((I =:= 0) orelse (al_wrap((SaveIdx - I)) < 4)) of
+                true -> nil;
+                false -> I0 = al_at(Imap, I),
+                I1 = al_at(Imap, al_wrap((I + 1))),
+                I2 = al_at(Imap, al_wrap((I + 2))),
+                I3 = al_at(Imap, al_wrap((I + 3))),
+                case (I0 =:= [18, 5]) of
+                    true ->
+                        case (I1 =:= [1, 5, 4]) of
+                            true ->
+                                case (al_car(I2) =:= 20) of
+                                    true ->
+                                        case al_truthy(fixnump(xav_i1(I2))) of
+                                            true ->
+                                                case (al_car(I3) =:= 12) of
+                                                    true ->
+                                                        case (xav_i1(I3) =:= 4) of
+                                                            true ->
+                                                                case al_truthy(fixnump(xav_i2(I3))) of
+                                                                    true ->
+                                                                        case (xav_i2(I3) >= al_wrap((al_wrap((0 - Slot)) - 8))) of
+                                                                            true ->
+                                                                                xav_amir_isr_pro_saves_p(Imap, al_wrap((I + 4)), SaveIdx, Slot);
+                                                                            false -> nil
+                                                                        end;
+                                                                    false -> nil
+                                                                end;
+                                                            false -> nil
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% True when `op` is a modelled zero-GPR-mask x86-64 MIR op that touches neither `rsp`/`rbp` nor stack memory.
+% local
+% -spec xav_amir_isr_zero_rw_ok_p(integer()) -> boolean().
+xav_amir_isr_zero_rw_ok_p(Op) ->
+    case Op of
+        AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 21; AlCase_1 =:= 46; AlCase_1 =:= 47; AlCase_1 =:= 48; AlCase_1 =:= 49; AlCase_1 =:= 50; AlCase_1 =:= 51; AlCase_1 =:= 75; AlCase_1 =:= 105; AlCase_1 =:= 186; AlCase_1 =:= 191 -> true;
+        _ -> nil
+    end.
+
+%% True when `imap[i..n)` after an exact ISR prologue save at `save-idx` never escapes `rbp` or aliases `[rbp + slot]`
+%% via `rsp`, never runs stack/TLS/string/syscall/indirect/unmodelled ops, only accesses `[rbp + slot]` via epilogue
+%% reloads into `reg`, and sees at least one such epilogue reload (`seen-reload`). Only sound for the 8 caller-saved
+%% GPRs (mask 4038), never `rax`.
+% local
+% -spec xav_amir_isr_slot_ok_p(xai_inst_vec(), integer(), integer(), integer(), integer(), integer(), boolean()) -> boolean().
+xav_amir_isr_slot_ok_p(Imap, I, N, SaveIdx, Slot, Reg, SeenReload) ->
+    case (I >= N) of
+        true -> SeenReload;
+        false ->
+            Ins = al_at(Imap, I),
+            Op = al_car(Ins),
+            case ((Op =:= 70) orelse
+                (Op =:= 71) orelse
+                (Op =:= 150) orelse
+                (Op =:= 18) orelse
+                (Op =:= 20) orelse
+                (Op =:= 53) orelse
+                (Op =:= 54) orelse
+                (Op =:= 55) orelse
+                (Op =:= 59) orelse
+                (Op =:= 60) orelse
+                (Op =:= 103) orelse
+                (Op =:= 104)) of
+                true -> nil;
+                false -> case (Op =:= 19) of
+                    true -> case (Ins =:= [19, 5]) of
+                        true ->
+                            case (I > 0) of
+                                true ->
+                                    case (al_at(Imap, al_wrap((I - 1))) =:= [1, 4, 5]) of
+                                        true ->
+                                            case (al_wrap((I + 1)) < N) of
+                                                true ->
+                                                    case (al_at(Imap, al_wrap((I + 1))) =:= [21]) of
+                                                        true ->
+                                                            xav_amir_isr_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, Reg, SeenReload);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                    false -> case (Ins =:= [1, 4, 5]) of
+                        true -> case (al_wrap((I + 2)) < N) of
+                            true ->
+                                case (al_at(Imap, al_wrap((I + 1))) =:= [19, 5]) of
+                                    true ->
+                                        case (al_at(Imap, al_wrap((I + 2))) =:= [21]) of
+                                            true ->
+                                                xav_amir_isr_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, Reg, SeenReload);
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                        false -> case ((Op =:= 2) andalso (xav_i2(Ins) =:= 5) andalso al_truthy(fixnump(xav_i3(Ins)))) of
+                            true -> O = xav_i3(Ins),
+                            case ((O < al_wrap((Slot + 8))) andalso (al_wrap((O + 8)) > Slot)) of
+                                true ->
+                                    case (O =:= Slot) of
+                                        true ->
+                                            case (xav_i1(Ins) =:= Reg) of
+                                                true ->
+                                                    case al_truthy(xav_amir_isr_epi_tail_p(Imap, al_wrap((I + 1)), N)) of
+                                                        true ->
+                                                            xav_amir_isr_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, Reg, true);
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> xav_amir_isr_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, Reg, SeenReload)
+                            end;
+                            false -> case ((Op =:= 3) andalso (xav_i1(Ins) =:= 5) andalso al_truthy(fixnump(xav_i2(Ins)))) of
+                                true -> O_1 = xav_i2(Ins),
+                                case ((O_1 < al_wrap((Slot + 8))) andalso (al_wrap((O_1 + 8)) > Slot)) of
+                                    true -> nil;
+                                    false -> xav_amir_isr_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, Reg, SeenReload)
+                                end;
+                                false -> case al_truthy(xav_amir_isr_zero_rw_ok_p(Op)) of
+                                    true -> xav_amir_isr_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, Reg, SeenReload);
+                                    false -> {values, Rm, Wm, Xr, Xw} = xav_amir_rw_masks(Ins),
+                                    case ((not (((Rm bor Wm) band 48) =:= 0)) orelse
+                                        ((Rm =:= 0) andalso (Wm =:= 0) andalso (Xr =:= 0) andalso (Xw =:= 0))) of
+                                        true -> nil;
+                                        false -> xav_amir_isr_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, Reg, SeenReload)
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
 %% Summarize block `[idx, end)` for conservative live-on-entry GPR reads (mask 53199: every GPR but rsp/rbp/r12/r13):
 %% `(values use-mask def-mask user-callees)` where each user callee is `(tgt . avail)`, `avail` the registers the
 %% block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, partial and implicit
-%% writes never do); a frame spill feeding a trap-only leaf successor (`trap-succ`) is no use. A multi-value count store
-%% `(71 216 r)` or `(150 216 K)` uses the rdx/rcx/r8 registers its count returns (all three when the count is not an
-%% adjacent constant), since a caller reads them as values after the call.
+%% writes never do); a frame spill feeding a trap-only leaf successor (`trap-succ`) or a pure ISR prologue callee-save
+%% restored only in epilogue tails is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
+%% rdx/rcx/r8 registers its count returns (all three when the count is not an adjacent constant), since a caller reads
+%% them as values after the call.
 % local
-% -spec xav_amir_blk_arg_sum(xai_inst_vec(), integer(), integer(), xai_str_int_map(), boolean(), boolean(), integer(), integer(), list()) -> any().
-xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees) ->
+% -spec xav_amir_blk_arg_sum(xai_inst_vec(), integer(), integer(), xai_str_int_map(), boolean(), boolean(), boolean(), integer(), integer(), list()) -> any().
+xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Used, Defd, Callees) ->
     case (Idx >= End) of
         true -> {values, Used, Defd, Callees};
         false ->
@@ -590,10 +807,49 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees)
                         false -> xav_i1(Ins)
                     end
                 ), L2b) of
-                    true -> xav_amir_blk_arg_sum(Imap, al_wrap((Idx + 1)), End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees);
-                    false -> xav_amir_blk_arg_xfer(Imap, Ins, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees, Avail)
+                    true ->
+                        xav_amir_blk_arg_sum(
+                            Imap,
+                            al_wrap((Idx + 1)),
+                            End,
+                            L2b,
+                            IsJtbl,
+                            TrapSucc,
+                            EntryP,
+                            Used,
+                            Defd,
+                            Callees
+                        );
+                    false ->
+                        xav_amir_blk_arg_xfer(
+                            Imap,
+                            Ins,
+                            Idx,
+                            End,
+                            L2b,
+                            IsJtbl,
+                            TrapSucc,
+                            EntryP,
+                            Used,
+                            Defd,
+                            Callees,
+                            Avail
+                        )
                 end;
-                AlCase_2 when AlCase_2 =:= 9; AlCase_2 =:= 59; AlCase_2 =:= 60 -> xav_amir_blk_arg_xfer(Imap, Ins, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees, Avail);
+                AlCase_2 when AlCase_2 =:= 9; AlCase_2 =:= 59; AlCase_2 =:= 60 -> xav_amir_blk_arg_xfer(
+                    Imap,
+                    Ins,
+                    Idx,
+                    End,
+                    L2b,
+                    IsJtbl,
+                    TrapSucc,
+                    EntryP,
+                    Used,
+                    Defd,
+                    Callees,
+                    Avail
+                );
                 21 -> xav_amir_blk_arg_sum(
                     Imap,
                     al_wrap((Idx + 1)),
@@ -601,13 +857,29 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees)
                     L2b,
                     IsJtbl,
                     TrapSucc,
+                    EntryP,
                     (Used bor (1 band Avail)),
                     Defd,
                     Callees
                 );
                 18 -> case ((al_wrap((Idx + 20)) =:= End) andalso al_truthy(xav_amir_catch_arena_unwind_p(Imap, Idx, End))) of
                     true -> {values, (Used bor (512 band Avail)), Defd, Callees};
-                    false -> xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees, Avail)
+                    false ->
+                        xav_amir_blk_arg_plain(
+                            Imap,
+                            Ins,
+                            Op,
+                            Idx,
+                            End,
+                            L2b,
+                            IsJtbl,
+                            TrapSucc,
+                            EntryP,
+                            Used,
+                            Defd,
+                            Callees,
+                            Avail
+                        )
                 end;
                 4 -> case ((al_wrap((Idx + 11)) =:= End) andalso al_truthy(xav_amir_catch_ret_tail_p(Imap, Idx, End))) of
                     true ->
@@ -620,7 +892,22 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees)
                             end
                         end,
                         {values, (Used bor (Rm band Avail)), Defd, Callees};
-                    false -> xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees, Avail)
+                    false ->
+                        xav_amir_blk_arg_plain(
+                            Imap,
+                            Ins,
+                            Op,
+                            Idx,
+                            End,
+                            L2b,
+                            IsJtbl,
+                            TrapSucc,
+                            EntryP,
+                            Used,
+                            Defd,
+                            Callees,
+                            Avail
+                        )
                 end;
                 71 -> case (xav_i1(Ins) =:= 216) of
                     true ->
@@ -644,11 +931,27 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees)
                             L2b,
                             IsJtbl,
                             TrapSucc,
+                            EntryP,
                             (Used bor (Rm_1 band Avail)),
                             Defd,
                             Callees
                         );
-                    false -> xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees, Avail)
+                    false ->
+                        xav_amir_blk_arg_plain(
+                            Imap,
+                            Ins,
+                            Op,
+                            Idx,
+                            End,
+                            L2b,
+                            IsJtbl,
+                            TrapSucc,
+                            EntryP,
+                            Used,
+                            Defd,
+                            Callees,
+                            Avail
+                        )
                 end;
                 150 -> case (xav_i1(Ins) =:= 216) of
                     true ->
@@ -666,11 +969,27 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees)
                             L2b,
                             IsJtbl,
                             TrapSucc,
+                            EntryP,
                             (Used bor (Rm_2 band Avail)),
                             Defd,
                             Callees
                         );
-                    false -> xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees, Avail)
+                    false ->
+                        xav_amir_blk_arg_plain(
+                            Imap,
+                            Ins,
+                            Op,
+                            Idx,
+                            End,
+                            L2b,
+                            IsJtbl,
+                            TrapSucc,
+                            EntryP,
+                            Used,
+                            Defd,
+                            Callees,
+                            Avail
+                        )
                 end;
                 140 -> case ((al_wrap((Idx + 1)) < End) andalso
                     al_truthy(xav_amir_setcc_zext_p(al_at(Imap, al_wrap((Idx + 1))), Ins))) of
@@ -682,25 +1001,89 @@ xav_amir_blk_arg_sum(Imap, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees)
                             L2b,
                             IsJtbl,
                             TrapSucc,
+                            EntryP,
                             Used,
                             (Defd bor (xav_bitm(xav_i2(Ins)) band 53199)),
                             Callees
                         );
-                    false -> xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees, Avail)
+                    false ->
+                        xav_amir_blk_arg_plain(
+                            Imap,
+                            Ins,
+                            Op,
+                            Idx,
+                            End,
+                            L2b,
+                            IsJtbl,
+                            TrapSucc,
+                            EntryP,
+                            Used,
+                            Defd,
+                            Callees,
+                            Avail
+                        )
                 end;
-                3 -> case (al_truthy(TrapSucc) andalso (xav_i1(Ins) =:= 5)) of
-                    true -> xav_amir_blk_arg_sum(Imap, al_wrap((Idx + 1)), End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees);
-                    false -> xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees, Avail)
+                3 -> case ((xav_i1(Ins) =:= 5) andalso
+                    (al_truthy(TrapSucc) orelse
+                        (al_truthy(EntryP) andalso
+                            al_truthy(fixnump(xav_i2(Ins))) andalso
+                            al_truthy(fixnump(xav_i3(Ins))) andalso
+                            (not ((xav_bitm(xav_i3(Ins)) band 4038) =:= 0)) andalso
+                            al_truthy(xav_amir_isr_pro_ok_p(Imap, 0, Idx, xav_i2(Ins))) andalso
+                            al_truthy(xav_amir_isr_slot_ok_p(Imap, al_wrap((Idx + 1)), al_len(Imap), Idx, xav_i2(Ins), xav_i3(Ins), nil))))) of
+                    true ->
+                        xav_amir_blk_arg_sum(
+                            Imap,
+                            al_wrap((Idx + 1)),
+                            End,
+                            L2b,
+                            IsJtbl,
+                            TrapSucc,
+                            EntryP,
+                            Used,
+                            Defd,
+                            Callees
+                        );
+                    false ->
+                        xav_amir_blk_arg_plain(
+                            Imap,
+                            Ins,
+                            Op,
+                            Idx,
+                            End,
+                            L2b,
+                            IsJtbl,
+                            TrapSucc,
+                            EntryP,
+                            Used,
+                            Defd,
+                            Callees,
+                            Avail
+                        )
                 end;
-                _ -> xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees, Avail)
+                _ -> xav_amir_blk_arg_plain(
+                    Imap,
+                    Ins,
+                    Op,
+                    Idx,
+                    End,
+                    L2b,
+                    IsJtbl,
+                    TrapSucc,
+                    EntryP,
+                    Used,
+                    Defd,
+                    Callees,
+                    Avail
+                )
             end
     end.
 
 %% xav-amir-blk-arg-sum step for a non-local transfer (xav-amir-xfer-arg-use): its argument uses, return-register
 %% definitions and user callee edge.
 % local
-% -spec xav_amir_blk_arg_xfer(xai_inst_vec(), list(), integer(), integer(), xai_str_int_map(), boolean(), boolean(), integer(), integer(), list(), integer()) -> any().
-xav_amir_blk_arg_xfer(Imap, Ins, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees, Avail) ->
+% -spec xav_amir_blk_arg_xfer(xai_inst_vec(), list(), integer(), integer(), xai_str_int_map(), boolean(), boolean(), boolean(), integer(), integer(), list(), integer()) -> any().
+xav_amir_blk_arg_xfer(Imap, Ins, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Used, Defd, Callees, Avail) ->
     {values, Rm, Dm, Callee} = xav_amir_xfer_arg_use(Imap, Ins, Idx, IsJtbl),
     xav_amir_blk_arg_sum(
         Imap,
@@ -709,6 +1092,7 @@ xav_amir_blk_arg_xfer(Imap, Ins, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Ca
         L2b,
         IsJtbl,
         TrapSucc,
+        EntryP,
         (Used bor (Rm band Avail)),
         (Defd bor (Dm band 53199)),
         case (Callee =:= nil orelse Callee =:= []) of
@@ -720,8 +1104,8 @@ xav_amir_blk_arg_xfer(Imap, Ins, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Ca
 %% xav-amir-blk-arg-sum step for any other instruction: its GPR reads are uses, and only a full write (never cmov,
 %% setcc, bsf/bsr or syscall) defines its destination.
 % local
-% -spec xav_amir_blk_arg_plain(xai_inst_vec(), list(), integer(), integer(), integer(), xai_str_int_map(), boolean(), boolean(), integer(), integer(), list(), integer()) -> any().
-xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, Used, Defd, Callees, Avail) ->
+% -spec xav_amir_blk_arg_plain(xai_inst_vec(), list(), integer(), integer(), integer(), xai_str_int_map(), boolean(), boolean(), boolean(), integer(), integer(), list(), integer()) -> any().
+xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, EntryP, Used, Defd, Callees, Avail) ->
     {values, Rm, Wm, _Xr, _Xw} = xav_amir_rw_masks(Ins),
     FullW = (not ((Op =:= 76) orelse (Op =:= 140) orelse (Op =:= 78) orelse (Op =:= 139) orelse (Op =:= 53))),
     xav_amir_blk_arg_sum(
@@ -731,6 +1115,7 @@ xav_amir_blk_arg_plain(Imap, Ins, Op, Idx, End, L2b, IsJtbl, TrapSucc, Used, Def
         L2b,
         IsJtbl,
         TrapSucc,
+        EntryP,
         (Used bor (Rm band Avail)),
         case al_truthy(FullW) of
             true -> (Defd bor (Wm band 53199));
@@ -781,7 +1166,7 @@ xav_amir_fn_arg_blks(B, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtbl, JtblMap, Ac
                             end;
                         false -> nil
                     end,
-                    {values, U, D, Cs} = xav_amir_blk_arg_sum(Imap, al_car(Br), al_cdr(Br), L2b, IsJtbl, TrapSucc, 0, 0, nil),
+                    {values, U, D, Cs} = xav_amir_blk_arg_sum(Imap, al_car(Br), al_cdr(Br), L2b, IsJtbl, TrapSucc, (B =:= 0), 0, 0, nil),
                     xav_amir_fn_arg_blks(
                         al_wrap((B + 1)),
                         Nb,
@@ -3100,17 +3485,188 @@ xav_a64_names_9_10_p(Xs) ->
         end
     end.
 
+%% True when `imap[i..n)` is a pure AArch64 epilogue restore tail ending in `mov sp, x29; ldp x29, x30, [sp], #16; ret`.
+% local
+% -spec xav_a64_x9_epi_tail_p(list(), integer(), integer()) -> boolean().
+xav_a64_x9_epi_tail_p(Imap, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false ->
+            Ins = al_at(Imap, I),
+            Op = al_car(Ins),
+            case ((Op =:= 'mov-rr') andalso
+                (xav_i1(Ins) =:= 31) andalso
+                (xav_i2(Ins) =:= 29) andalso
+                (al_wrap((I + 2)) < N) andalso
+                (al_at(Imap, al_wrap((I + 1))) =:= ['ldp-post', 29, 30, 31, 2]) andalso
+                (al_at(Imap, al_wrap((I + 2))) =:= [ret])) of
+                true -> true;
+                false -> case (((Op =:= 'ldp-off') orelse
+                        (Op =:= 'ldp-d-off') orelse
+                        (Op =:= 'ldur-x') orelse
+                        (Op =:= 'ldr-x') orelse
+                        (Op =:= 'ldur-d') orelse
+                        (Op =:= 'ldr-d')) andalso
+                    (case ((Op =:= 'ldp-off') orelse (Op =:= 'ldp-d-off')) of
+                        true -> xav_i3(Ins);
+                        false -> xav_i2(Ins)
+                    end =:= 29)) of
+                    true -> xav_a64_x9_epi_tail_p(Imap, al_wrap((I + 1)), N);
+                    false -> nil
+                end
+            end
+    end.
+
+%% True when `ins` is a load from x29-relative `slot` exclusively into `x9` (and not aliasing `x9` with another reg).
+% local
+% -spec xav_a64_x9_slot_reload_p(list(), integer()) -> boolean().
+xav_a64_x9_slot_reload_p(Ins, Slot) ->
+    Op = al_car(Ins),
+    case (((Op =:= 'ldur-x') orelse (Op =:= 'ldr-x')) andalso
+        (xav_i1(Ins) =:= 9) andalso
+        (xav_i2(Ins) =:= 29) andalso
+        (xav_i3(Ins) =:= Slot)) of
+        true -> true;
+        false -> case ((Op =:= 'ldp-off') andalso
+            (xav_i3(Ins) =:= 29) andalso
+            al_truthy(fixnump(xav_i4(Ins))) andalso
+            (not (xav_i1(Ins) =:= xav_i2(Ins)))) of
+            true -> (((xav_i1(Ins) =:= 9) andalso (al_wrap((8 * xav_i4(Ins))) =:= Slot)) orelse
+                ((xav_i2(Ins) =:= 9) andalso (al_wrap((al_wrap((8 * xav_i4(Ins))) + 8)) =:= Slot)));
+            false -> nil
+        end
+    end.
+
+%% Base GPR index for any instruction matched by `xav-a64-any-mem-p`, or -1 for non-memory ops.
+% local
+% -spec xav_a64_any_mem_base(list()) -> integer().
+xav_a64_any_mem_base(Ins) ->
+    Op = al_car(Ins),
+    case Op of
+        AlCase_1 when AlCase_1 =:= 'ldp-post'; AlCase_1 =:= 'ldp-off'; AlCase_1 =:= 'ldp-d-off'; AlCase_1 =:= 'ldp-q-off'; AlCase_1 =:= 'stp-pre'; AlCase_1 =:= 'stp-off'; AlCase_1 =:= 'stp-d-off'; AlCase_1 =:= 'stp-q-off'; AlCase_1 =:= 'stlxr-x'; AlCase_1 =:= 'stlxr-w'; AlCase_1 =:= 'stlxr-h'; AlCase_1 =:= 'stlxr-b'; AlCase_1 =:= 'casal-x'; AlCase_1 =:= 'casal-w'; AlCase_1 =:= 'casal-h'; AlCase_1 =:= 'casal-b'; AlCase_1 =:= 'ldaddal-x'; AlCase_1 =:= 'ldaddal-w'; AlCase_1 =:= 'ldaddal-h'; AlCase_1 =:= 'ldaddal-b'; AlCase_1 =:= 'swpal-x'; AlCase_1 =:= 'swpal-w'; AlCase_1 =:= 'swpal-h'; AlCase_1 =:= 'swpal-b'; AlCase_1 =:= 'ldsetal-x'; AlCase_1 =:= 'ldsetal-w'; AlCase_1 =:= 'ldclral-x'; AlCase_1 =:= 'ldclral-w' -> xav_i3(Ins);
+        AlCase_2 when AlCase_2 =:= 'ldr-x'; AlCase_2 =:= 'ldr-w'; AlCase_2 =:= 'ldrsw-x'; AlCase_2 =:= 'ldr-h'; AlCase_2 =:= 'ldrsh-x'; AlCase_2 =:= 'ldr-b'; AlCase_2 =:= 'ldrsb-x'; AlCase_2 =:= 'ldr-d'; AlCase_2 =:= 'ldr-s'; AlCase_2 =:= 'ldr-q'; AlCase_2 =:= 'ldur-x'; AlCase_2 =:= 'ldur-w'; AlCase_2 =:= 'ldursw-x'; AlCase_2 =:= 'ldur-h'; AlCase_2 =:= 'ldursh-x'; AlCase_2 =:= 'ldur-b'; AlCase_2 =:= 'ldursb-x'; AlCase_2 =:= 'ldur-d'; AlCase_2 =:= 'ldur-s'; AlCase_2 =:= 'ldur-q'; AlCase_2 =:= 'ldr-rx'; AlCase_2 =:= 'ldr-rw'; AlCase_2 =:= 'ldrsw-rx'; AlCase_2 =:= 'ldr-rh'; AlCase_2 =:= 'ldrsh-rx'; AlCase_2 =:= 'ldr-rb'; AlCase_2 =:= 'ldrsb-rx'; AlCase_2 =:= 'ldr-rd'; AlCase_2 =:= 'ldr-rs'; AlCase_2 =:= 'ldr-rq'; AlCase_2 =:= 'str-x'; AlCase_2 =:= 'str-w'; AlCase_2 =:= 'str-h'; AlCase_2 =:= 'str-b'; AlCase_2 =:= 'str-d'; AlCase_2 =:= 'str-s'; AlCase_2 =:= 'str-q'; AlCase_2 =:= 'stur-x'; AlCase_2 =:= 'stur-w'; AlCase_2 =:= 'stur-h'; AlCase_2 =:= 'stur-b'; AlCase_2 =:= 'stur-d'; AlCase_2 =:= 'stur-s'; AlCase_2 =:= 'stur-q'; AlCase_2 =:= 'str-rx'; AlCase_2 =:= 'str-rw'; AlCase_2 =:= 'str-rh'; AlCase_2 =:= 'str-rb'; AlCase_2 =:= 'str-rd'; AlCase_2 =:= 'str-rs'; AlCase_2 =:= 'str-rq'; AlCase_2 =:= 'ldar-x'; AlCase_2 =:= 'ldar-w'; AlCase_2 =:= 'ldar-h'; AlCase_2 =:= 'ldar-b'; AlCase_2 =:= 'ldaxr-x'; AlCase_2 =:= 'ldaxr-w'; AlCase_2 =:= 'ldaxr-h'; AlCase_2 =:= 'ldaxr-b'; AlCase_2 =:= 'stlr-x'; AlCase_2 =:= 'stlr-w'; AlCase_2 =:= 'stlr-h'; AlCase_2 =:= 'stlr-b' -> xav_i2(Ins);
+        _ -> -1
+    end.
+
+%% True when `imap[i..n)` never escapes `x29` or aliases `[x29 + slot]` via `sp`, only accesses `[x29 + slot]`
+%% via epilogue reloads into `x9`, balances any scratch `(stp-pre r1 r2 31 -2)`/`(ldp-post r1 r2 31 2)` pairs below
+%% `sp` (`depth` tracks push depth and must return to 0), and sees at least one such epilogue reload (`seen-reload`).
+%% Sound ONLY for `x9` (closure-environment liveness); do not generalize to return/result registers (`x0`..`x7`).
+% local
+% -spec xav_a64_x9_slot_ok_p(list(), integer(), integer(), integer(), integer(), boolean(), integer()) -> boolean().
+xav_a64_x9_slot_ok_p(Imap, I, N, SaveIdx, Slot, SeenReload, Depth) ->
+    case (I >= N) of
+        true -> case al_truthy(SeenReload) of true -> (Depth =:= 0); false -> nil end;
+        false -> case (I =:= SaveIdx) of
+            true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth);
+            false -> Ins = al_at(Imap, I),
+            Op = al_car(Ins),
+            Rng = xav_a64_x29_slot_range(Ins),
+            case (not (Rng =:= nil orelse Rng =:= [])) of
+                true -> case ((al_car(Rng) < al_wrap((Slot + 8))) andalso (al_cdr(Rng) > Slot)) of
+                    true ->
+                        case al_truthy(xav_a64_x9_slot_reload_p(Ins, Slot)) of
+                            true ->
+                                case al_truthy(xav_a64_x9_epi_tail_p(Imap, al_wrap((I + 1)), N)) of
+                                    true ->
+                                        xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, true, Depth);
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth)
+                end;
+                false -> case (Op =:= lbl) of
+                    true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth);
+                    false -> case ((I < SaveIdx) andalso
+                        ((Ins =:= ['stp-pre', 29, 30, 31, -2]) orelse
+                            (Ins =:= ['mov-rr', 29, 31]) orelse
+                            (((Op =:= 'sub-i') orelse (Op =:= 'sub-i12') orelse (Op =:= 'sub-ext')) andalso
+                                (xav_i1(Ins) =:= 31) andalso
+                                (xav_i2(Ins) =:= 31)))) of
+                        true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth);
+                        false -> case ((I > SaveIdx) andalso
+                            (Ins =:= ['mov-rr', 31, 29]) andalso
+                            (al_wrap((I + 2)) < N) andalso
+                            (al_at(Imap, al_wrap((I + 1))) =:= ['ldp-post', 29, 30, 31, 2]) andalso
+                            (al_at(Imap, al_wrap((I + 2))) =:= [ret])) of
+                            true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth);
+                            false -> case ((I > SaveIdx) andalso
+                                (Ins =:= ['ldp-post', 29, 30, 31, 2]) andalso
+                                (I > 0) andalso
+                                (al_at(Imap, al_wrap((I - 1))) =:= ['mov-rr', 31, 29]) andalso
+                                (al_wrap((I + 1)) < N) andalso
+                                (al_at(Imap, al_wrap((I + 1))) =:= [ret])) of
+                                true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth);
+                                false -> case ((I > SaveIdx) andalso
+                                    (Op =:= 'stp-pre') andalso
+                                    (xav_i3(Ins) =:= 31) andalso
+                                    (xav_i4(Ins) =:= -2) andalso
+                                    (not (xav_i1(Ins) =:= 29)) andalso
+                                    (not (xav_i2(Ins) =:= 29)) andalso
+                                    (not (xav_i1(Ins) =:= 31)) andalso
+                                    (not (xav_i2(Ins) =:= 31))) of
+                                    true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, al_wrap((Depth + 1)));
+                                    false -> case ((I > SaveIdx) andalso
+                                        (Depth > 0) andalso
+                                        (Op =:= 'ldp-post') andalso
+                                        (xav_i3(Ins) =:= 31) andalso
+                                        (xav_i4(Ins) =:= 2) andalso
+                                        (not (xav_i1(Ins) =:= 29)) andalso
+                                        (not (xav_i2(Ins) =:= 29)) andalso
+                                        (not (xav_i1(Ins) =:= 31)) andalso
+                                        (not (xav_i2(Ins) =:= 31))) of
+                                        true -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, al_wrap((Depth - 1)));
+                                        false -> case ((Op =:= 'stp-pre') orelse (Op =:= 'ldp-post')) of
+                                            true -> nil;
+                                            false -> case al_truthy(xav_a64_any_mem_p(Ins)) of
+                                                true -> B = xav_a64_any_mem_base(Ins),
+                                                case ((B =:= 29) orelse (B =:= 31) orelse al_truthy(xav_a64_op_has_reg_p(al_cdr(Ins), 29))) of
+                                                    true -> nil;
+                                                    false -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth)
+                                                end;
+                                                false -> case (al_truthy(xav_a64_op_has_reg_p(al_cdr(Ins), 29)) orelse
+                                                    (not ((xav_a64_gpr_val_read_mask(Ins) band (xav_bit(29) bor xav_bit(31))) =:= 0)) orelse
+                                                    (not ((xav_a64_gpr_write_mask(Ins) band xav_bit(29)) =:= 0)) orelse
+                                                    ((Op =:= 'mov-rr') andalso (xav_i1(Ins) =:= 31))) of
+                                                    true -> nil;
+                                                    false -> xav_a64_x9_slot_ok_p(Imap, al_wrap((I + 1)), N, SaveIdx, Slot, SeenReload, Depth)
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when operand list `xs` contains register number `reg`.
+% local
+% -spec xav_a64_op_has_reg_p(any(), integer()) -> boolean().
+xav_a64_op_has_reg_p(Xs, Reg) ->
+    case (not (is_list(Xs) andalso Xs =/= [])) of
+        true -> nil;
+        false -> case (al_car(Xs) =:= Reg) of
+            true -> true;
+            false -> xav_a64_op_has_reg_p(al_cdr(Xs), Reg)
+        end
+    end.
+
 %% x9 effect of the instructions `imap[i..e)` of a block: 1 when one may read the x9 the block was entered with
 %% (xav-a64-x9-read-p, or a rt_tail_guard transfer while x10 holds a same-block `adr-lbl` of an x9 reader, `x10e`),
-%% 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block is treated
-%% as a pass-through (jumping past the matching reload so any subsequent read of x9 is still detected).
+%% 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block (or an ISR
+%% prologue callee-save in block 0 restored only in epilogue tails) is treated as a pass-through.
 % local
-% -spec xav_a64_x9_blk_eff(list(), integer(), integer(), xai_str_set(), boolean()) -> integer().
-xav_a64_x9_blk_eff(Imap, I, E, Env, X10e) ->
+% -spec xav_a64_x9_blk_eff(list(), integer(), integer(), xai_str_set(), boolean(), boolean()) -> integer().
+xav_a64_x9_blk_eff(Imap, I, E, Env, X10e, EntryP) ->
     case (I >= E) of
         true -> 0;
         false -> case (not al_truthy(xav_a64_x9_cand_p(al_at(Imap, I)))) of
-            true -> xav_a64_x9_blk_eff(Imap, al_wrap((I + 1)), E, Env, X10e);
+            true -> xav_a64_x9_blk_eff(Imap, al_wrap((I + 1)), E, Env, X10e, EntryP);
             false -> Ins = al_at(Imap, I),
             Op = al_car(Ins),
             Wm = xav_a64_gpr_write_mask(Ins),
@@ -3120,27 +3676,34 @@ xav_a64_x9_blk_eff(Imap, I, E, Env, X10e) ->
                 false -> -1
             end,
             case (Ri >= 0) of
-                true -> xav_a64_x9_blk_eff(Imap, al_wrap((Ri + 1)), E, Env, X10e);
-                false -> case (al_truthy(xav_a64_x9_read_p(Ins, Env)) orelse
-                    (al_truthy(X10e) andalso
-                        ((Op =:= b) orelse (Op =:= bl)) andalso
-                        (xav_i1(Ins) =:= "rt_tail_guard"))) of
-                    true -> 1;
-                    false -> case (not ((Wm band 512) =:= 0)) of
-                        true -> 2;
-                        false -> xav_a64_x9_blk_eff(
-                            Imap,
-                            al_wrap((I + 1)),
-                            E,
-                            Env,
-                            case ((Op =:= 'adr-lbl') andalso (xav_i1(Ins) =:= 10)) of
-                                true -> xav_a64_env_fn_p(xav_i2(Ins), Env);
-                                false -> case (not ((Wm band 1024) =:= 0)) of
-                                    true -> nil;
-                                    false -> X10e
-                                end
-                            end
-                        )
+                true -> xav_a64_x9_blk_eff(Imap, al_wrap((Ri + 1)), E, Env, X10e, EntryP);
+                false -> case (al_truthy(EntryP) andalso
+                    (Sl >= -4096) andalso
+                    (Sl =< -8) andalso
+                    al_truthy(xav_a64_x9_slot_ok_p(Imap, 0, al_len(Imap), I, Sl, nil, 0))) of
+                    true -> xav_a64_x9_blk_eff(Imap, al_wrap((I + 1)), E, Env, X10e, nil);
+                    false -> case (al_truthy(xav_a64_x9_read_p(Ins, Env)) orelse
+                        (al_truthy(X10e) andalso
+                            ((Op =:= b) orelse (Op =:= bl)) andalso
+                            (xav_i1(Ins) =:= "rt_tail_guard"))) of
+                        true -> 1;
+                        false -> case (not ((Wm band 512) =:= 0)) of
+                            true -> 2;
+                            false -> xav_a64_x9_blk_eff(
+                                Imap,
+                                al_wrap((I + 1)),
+                                E,
+                                Env,
+                                case ((Op =:= 'adr-lbl') andalso (xav_i1(Ins) =:= 10)) of
+                                    true -> xav_a64_env_fn_p(xav_i2(Ins), Env);
+                                    false -> case (not ((Wm band 1024) =:= 0)) of
+                                        true -> nil;
+                                        false -> X10e
+                                    end
+                                end,
+                                EntryP
+                            )
+                        end
                     end
                 end
             end
@@ -3218,7 +3781,7 @@ xav_a64_x9_pass(Cfg, B, Env, Live, Changed) ->
             Jt = al_nth(5, Cfg),
             Eff = case maps:is_key(B, Live) of
                 true -> 3;
-                false -> xav_a64_x9_blk_eff(Imap, al_car(al_at(Bmap, B)), al_cdr(al_at(Bmap, B)), Env, nil)
+                false -> xav_a64_x9_blk_eff(Imap, al_car(al_at(Bmap, B)), al_cdr(al_at(Bmap, B)), Env, nil, (B =:= 0))
             end,
             On = case (Eff =:= 1) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;

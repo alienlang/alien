@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 198 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 201 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -723,7 +723,11 @@ function xaAirRtSRelPass(stk, rel, changed) {
             sym("put!"),
             sym("put-u16!"),
             sym("put-u32!"),
-            sym("put-u64!")
+            sym("put-u64!"),
+            sym("atomic-load-acq-u64"),
+            sym("atomic-store-rel-u64!"),
+            sym("atomic-cas-u64!"),
+            sym("atomic-xadd-u64!")
           ]
         )) &&
         (n >= 3n)) ? xaAirRtSRelAdd(xaAirRtSSyms([nth(2n, f)], null), rel, changed) : (((al_eq(op, sym("field-get")) || al_eq(op, sym("field-put!"))) && (n >= 5n)) ? xaAirRtSRelAdd(xaAirRtSSyms([nth(4n, f)], null), rel, changed) : ((al_eq(op, sym("set!")) && (n === 3n) && symbolp(nth(1n, f))) ? xaAirRtSRelFlow(nth(1n, f), nth(2n, f), rel, changed) : (((al_eq(op, sym("let")) || al_eq(op, sym("let*"))) && (n >= 2n)) ? xaAirRtSRelBinds(nth(1n, f), rel, changed) : (((n === 3n) &&
@@ -1536,6 +1540,10 @@ function xaAirRtSExprType(x, env, fs) {
     } else if (((al_eq(op, sym("mmio-load-u32")) || al_eq(op, sym("mmio-load-u64"))) &&
       al_truthy(xaAirRtSFormP(x, 3n)))) {
       return cons(sym("i64"), xaAirRtSMmioForm(x, env, fs, null));
+    } else if (((al_eq(op, sym("atomic-load-acq-u64")) && al_truthy(xaAirRtSFormP(x, 3n))) ||
+      (al_eq(op, sym("atomic-xadd-u64!")) && al_truthy(xaAirRtSFormP(x, 4n))) ||
+      (al_eq(op, sym("atomic-cas-u64!")) && al_truthy(xaAirRtSFormP(x, 5n))))) {
+      return cons(sym("i64"), xaAirRtSAtomicForm(x, env, fs));
     } else if ((al_eq(op, sym("sizeof")) && al_truthy(xaAirRtSFormP(x, 2n)))) {
       return cons(sym("i64"), nth(0n, xaAirRtSLookupStruct(nth(1n, x), env)));
     } else if ((al_eq(op, sym("offsetof")) && al_truthy(xaAirRtSFormP(x, 3n)))) {
@@ -1558,6 +1566,11 @@ function xaAirRtSExprType(x, env, fs) {
     } else if ((al_eq(op, sym("call-leaf")) && (xaListLen(x) >= 2n))) {
       return cons(sym("i64"), xaAirRtSExpandCallLeaf(nth(1n, x), tail(tail(x)), env, fs));
     } else if ((al_truthy(xaAirRtSUnopP(op)) && al_truthy(xaAirRtSFormP(x, 2n)))) {
+      const _isr = (
+        (al_eq(op, sym("popcnt")) && al_truthy(xaSbGetVal("xa-s-isr", env)))
+          ? (() => { throw new Error("Alien-S: popcnt is not ISR-safe; use popcnt-swar in (attrs isr) leaves"); })()
+          : true
+      );
       const e = xaAirRtSExpr(nth(1n, x), sym("i64"), env, fs);
       return cons(sym("i64"), (al_eq(op, sym("bit-not")) ? [sym("xor"), e, -1n] : [op, e]));
     } else if ((al_eq(op, sym("if")) &&
@@ -1606,7 +1619,15 @@ function xaAirRtSExprType(x, env, fs) {
 function xaAirRtSUnopP(op) {
   return xaAirRtInListP(
     op,
-    [sym("ctz"), sym("clz"), sym("popcnt"), sym("bswap64"), sym("neg"), sym("bit-not")]
+    [
+      sym("ctz"),
+      sym("clz"),
+      sym("popcnt"),
+      sym("popcnt-swar"),
+      sym("bswap64"),
+      sym("neg"),
+      sym("bit-not")
+    ]
   );
 }
 
@@ -1969,9 +1990,15 @@ function xaAirRtSReadSpan(e, env) {
       return [nth(1n, e), nth(2n, e), 4n, 4n];
     } else if (al_eq(op, sym("mmio-load-u64"))) {
       return [nth(1n, e), nth(2n, e), 8n, 8n];
+    } else if (al_eq(op, sym("atomic-load-acq-u64"))) {
+      return [nth(1n, e), nth(2n, e), 8n, 8n];
     } else {
       return null;
     }
+  } else if ((al_eq(head(e), sym("atomic-xadd-u64!")) && al_truthy(xaAirRtSFormP(e, 4n)))) {
+    return [nth(1n, e), nth(2n, e), 8n, 8n];
+  } else if ((al_eq(head(e), sym("atomic-cas-u64!")) && al_truthy(xaAirRtSFormP(e, 5n)))) {
+    return [nth(1n, e), nth(2n, e), 8n, 8n];
   } else if ((al_eq(head(e), sym("field-get")) && al_truthy(xaAirRtSFormP(e, 5n)))) {
     const fld = xaAirRtSLookupField(nth(1n, e), nth(2n, e), env);
     return [nth(3n, e), nth(4n, e), (nth(0n, fld) + nth(1n, fld)), nth(1n, fld)];
@@ -2008,7 +2035,10 @@ function xaAirRtSAfterReadLoop(stk, env, entry, fs) {
       const sl = xaAirRtSSlice(head(span), env);
       const op = head(e);
       const fs1 = xaAirRtSAfterAccess(sl, nth(1n, span), nth(2n, span), env, entry, fs);
-      const fs2 = (al_eq(op, sym("mmio-load-u32")) ? xaAirRtSAddMmioAlign(sl, nth(1n, span), 4n, fs1) : (al_eq(op, sym("mmio-load-u64")) ? xaAirRtSAddMmioAlign(sl, nth(1n, span), 8n, fs1) : fs1));
+      const fs2 = (al_eq(op, sym("mmio-load-u32")) ? xaAirRtSAddMmioAlign(sl, nth(1n, span), 4n, fs1) : ((al_eq(op, sym("mmio-load-u64")) ||
+        al_eq(op, sym("atomic-load-acq-u64")) ||
+        al_eq(op, sym("atomic-xadd-u64!")) ||
+        al_eq(op, sym("atomic-cas-u64!"))) ? xaAirRtSAddMmioAlign(sl, nth(1n, span), 8n, fs1) : fs1));
       return xaAirRtSAfterReadLoop(cons(nth(1n, span), rest), env, entry, fs2);
     } else if ((pairp(e) && al_truthy(xaAirProperListP(e)))) {
       const op = head(e);
@@ -2141,6 +2171,46 @@ function xaAirRtSWhileFix(x, env, base, cands, brk) {
 }
 
 /**
+ * Expands a checked aligned 64-bit atomic slice op (`atomic-load-acq-u64`, `atomic-store-rel-u64!`,
+ * `atomic-cas-u64!`, `atomic-xadd-u64!`), reusing BCE bounds mode and proven 8-byte alignment facts from `fs`.
+ */
+function xaAirRtSAtomicForm(x, env, fs) {
+  const op = head(x);
+  const isLd = al_eq(op, sym("atomic-load-acq-u64"));
+  const sl = (al_truthy(isLd) ? xaAirRtSSlice(nth(1n, x), env) : xaAirRtSMutSlice(nth(1n, x), env));
+  const mode = xaAirRtSCheckMode(nth(2n, x), sl, 8n, env, fs);
+  const idx = xaAirRtSExpr(nth(2n, x), sym("i64"), env, fs);
+  const alP = xaAirRtSMmioAlignedP(sl, idx, 8n, fs);
+  const tag = cons(alP, mode);
+  const baseArgs = [tag, head(sl), nth(1n, sl), nth(3n, sl), idx];
+  if (al_truthy(isLd)) {
+    if ((al_truthy(alP) && al_eq(mode, sym("none")))) {
+      return [sym("load-acq"), sym("i64"), head(sl), idx];
+    } else {
+      return cons(sym("xa-s-atomic-load"), baseArgs);
+    }
+  } else if (al_eq(op, sym("atomic-store-rel-u64!"))) {
+    const val = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs);
+    if ((al_truthy(alP) && al_eq(mode, sym("none")))) {
+      return [sym("store-rel"), sym("i64"), head(sl), idx, val];
+    } else {
+      return cons(sym("xa-s-atomic-store"), append(baseArgs, [val]));
+    }
+  } else if (al_eq(op, sym("atomic-xadd-u64!"))) {
+    const delta = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs);
+    if ((al_truthy(alP) && al_eq(mode, sym("none")))) {
+      return [sym("xadd"), sym("i64"), head(sl), idx, delta];
+    } else {
+      return cons(sym("xa-s-atomic-xadd"), append(baseArgs, [delta]));
+    }
+  } else {
+    const exp = xaAirRtSExpr(nth(3n, x), sym("i64"), env, fs);
+    const des = xaAirRtSExpr(nth(4n, x), sym("i64"), env, fs);
+    return cons(sym("xa-s-atomic-cas"), append(baseArgs, [exp, des]));
+  }
+}
+
+/**
  * Keeps the slice's raw ABI base for alignment and selects residual bounds mode from `fs`.
  * Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
  */
@@ -2230,6 +2300,15 @@ function xaAirRtSStmt(x, env, fs, brk) {
       return [
         xaAirRtSMmioForm(x, env, fs, true),
         xaAirRtSAddMmioAlign(sl, nth(2n, x), w, xaAirRtSAfterAccess(sl, nth(2n, x), w, env, fs, fs)),
+        null,
+        brk
+      ];
+    } else if ((((al_eq(op, sym("atomic-store-rel-u64!")) || al_eq(op, sym("atomic-xadd-u64!"))) && (n === 4n)) ||
+      (al_eq(op, sym("atomic-cas-u64!")) && (n === 5n)))) {
+      const sl = xaAirRtSMutSlice(nth(1n, x), env);
+      return [
+        xaAirRtSAtomicForm(x, env, fs),
+        xaAirRtSAddMmioAlign(sl, nth(2n, x), 8n, xaAirRtSAfterAccess(sl, nth(2n, x), 8n, env, fs, fs)),
         null,
         brk
       ];
@@ -2552,7 +2631,17 @@ function xaAirRtSGuardCount(stk, k) {
     const f = head(stk);
     const hd = head(f);
     const mode = ((al_truthy(xaAirRtInListP(hd, [sym("xa-s-byte-at"), sym("xa-s-load-u64"), sym("xa-s-byte-put")])) &&
-      pairp(tail(f))) ? nth(1n, f) : ((al_truthy(xaAirRtInListP(hd, [sym("xa-s-load-w"), sym("xa-s-put-w")])) && (xaListLen(f) >= 4n)) ? nth(3n, f) : ((al_truthy(xaAirRtInListP(hd, [sym("xa-s-mmio-load"), sym("xa-s-mmio-put")])) &&
+      pairp(tail(f))) ? nth(1n, f) : ((al_truthy(xaAirRtInListP(hd, [sym("xa-s-load-w"), sym("xa-s-put-w")])) && (xaListLen(f) >= 4n)) ? nth(3n, f) : ((al_truthy(xaAirRtInListP(
+        hd,
+        [
+          sym("xa-s-mmio-load"),
+          sym("xa-s-mmio-put"),
+          sym("xa-s-atomic-load"),
+          sym("xa-s-atomic-store"),
+          sym("xa-s-atomic-cas"),
+          sym("xa-s-atomic-xadd")
+        ]
+      )) &&
       pairp(tail(f)) &&
       pairp(nth(1n, f))) ? tail(nth(1n, f)) : sym("none"))));
     return xaAirRtSGuardCount(cons(head(f), cons(tail(f), tail(stk))), (al_eq(mode, sym("none")) ? k : al_wrap((k + 1n))));
@@ -3253,7 +3342,43 @@ function xaAirRtSCallArgs(args, kinds, env, fs, seenSl, acc) {
   }
 }
 
-/** Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O. */
+/** Parses optional `(attrs isr)` immediately after `-> i64` on a Typed Alien-S `def`, returning `(isr-p . body-stmts)`. */
+function xaAirRtSParseDefAttrs(tail_2) {
+  if ((pairp(tail_2) &&
+    pairp(head(tail_2)) &&
+    al_truthy(xaAirProperListP(head(tail_2))) &&
+    al_eq(head(head(tail_2)), sym("attrs")))) {
+    const as = tail(head(tail_2));
+    const body = tail(tail_2);
+    const _body = (
+      pairp(body)
+        ? true
+        : (() => { throw new Error("Alien-S: missing body statements after (attrs ...)"); })()
+    );
+    return cons(xaAirRtSCheckDefAttrs(as, null), body);
+  } else {
+    return cons(null, tail_2);
+  }
+}
+
+/** Validates Typed Alien-S leaf attributes (currently only `isr`) and returns true when `isr` is present. */
+function xaAirRtSCheckDefAttrs(as, isrP) {
+  if ((as === null)) {
+    return isrP;
+  } else {
+    const a = head(as);
+    if (al_eq(a, sym("isr"))) {
+      return xaAirRtSCheckDefAttrs(tail(as), true);
+    } else {
+      throw new Error(("Alien-S: unsupported leaf attribute " + formatSexp(a)));
+    }
+  }
+}
+
+/**
+ * Selects a sync-bearing call only when the checked module graph marks the callee as doing I/O.
+ * Enforces that `(attrs isr)` leaves may only call other `(attrs isr)` leaves.
+ */
 function xaAirRtSExpandCallLeaf(callee, args, env, fs) {
   const cnm = xaAirRtSName(callee);
   const ftbl = xaSbGetVal("xa-s-fns", env);
@@ -3261,17 +3386,25 @@ function xaAirRtSExpandCallLeaf(callee, args, env, fs) {
   if ((e === null)) {
     throw new Error(("Alien-S: unknown call-leaf callee " + cnm));
   } else {
+    const info = tail(e);
+    const calleeIsr = head(info);
+    const kinds = tail(info);
+    const _isr = (
+      (al_truthy(xaSbGetVal("xa-s-isr", env)) && (!al_truthy(calleeIsr)))
+        ? (() => { throw new Error(("Alien-S: ISR leaf cannot call non-ISR leaf " + cnm)); })()
+        : true
+    );
     const syncs = xaSbGetVal("xa-s-syncs", env);
     const op = (
       al_eq(xaSbGetVal(cnm, syncs), sym("sync"))
         ? sym("xa-s-call-leaf-sync")
         : sym("xa-s-call-leaf")
     );
-    return cons(op, cons(cnm, xaAirRtSCallArgs(args, tail(e), env, fs, new Map(), null)));
+    return cons(op, cons(cnm, xaAirRtSCallArgs(args, kinds, env, fs, new Map(), null)));
   }
 }
 
-/** Identifies the Typed Alien-S operations that introduce hardware I/O synchronization. */
+/** Identifies the Typed Alien-S operations that introduce hardware I/O or atomic synchronization. */
 function xaAirRtSIoOpP(op) {
   return (
     al_eq(op, sym("fence-acq")) ||
@@ -3283,7 +3416,19 @@ function xaAirRtSIoOpP(op) {
           al_eq(op, sym("mmio-load-u32")) ||
           (
             al_eq(op, sym("mmio-load-u64")) ||
-            (al_eq(op, sym("mmio-put-u32!")) || al_eq(op, sym("mmio-put-u64!")))
+            (
+              al_eq(op, sym("mmio-put-u32!")) ||
+              (
+                al_eq(op, sym("mmio-put-u64!")) ||
+                (
+                  al_eq(op, sym("atomic-load-acq-u64")) ||
+                  (
+                    al_eq(op, sym("atomic-store-rel-u64!")) ||
+                    (al_eq(op, sym("atomic-cas-u64!")) || al_eq(op, sym("atomic-xadd-u64!")))
+                  )
+                )
+              )
+            )
           )
         )
       )
@@ -3407,9 +3552,11 @@ function xaAirRtSScanMod(forms, stbl, ftbl, edges, defs, names) {
           : (() => { throw new Error(("Alien-S: duplicate leaf def " + nm)); })()
       );
       const kinds = xaAirRtSParamKinds(nth(2n, f), null, 0n);
-      const src = tail(tail(tail(tail(tail(f)))));
+      const ap = xaAirRtSParseDefAttrs(tail(tail(tail(tail(tail(f))))));
+      const isrP = head(ap);
+      const src = tail(ap);
       const dep = xaAirRtSCollectDeps(src, null, null);
-      return xaAirRtSScanMod(tail(forms), stbl, xaSbPut(nm, kinds, ftbl), xaSbPut(nm, dep, edges), cons(f, defs), cons(nm, names));
+      return xaAirRtSScanMod(tail(forms), stbl, xaSbPut(nm, cons(isrP, kinds), ftbl), xaSbPut(nm, dep, edges), cons(f, defs), cons(nm, names));
     } else {
       throw new Error("Alien-S: expected (struct-layout ...) or (def name (params...) -> i64 ...) in module");
     }
@@ -3429,28 +3576,18 @@ function xaAirRtSExpandIn(form, stbl, ftbl, syncs) {
   } else {
     const name = xaAirRtSName(nth(1n, form));
     const p = xaAirRtSParams(nth(2n, form), new Map(), null, null);
-    const src = tail(tail(tail(tail(tail(form)))));
+    const ap = xaAirRtSParseDefAttrs(tail(tail(tail(tail(tail(form))))));
+    const isrP = head(ap);
+    const src = tail(ap);
     const env0 = xaSbPut("xa-s-rel", xaAirRtSRelevant(src, xaAirRtSSliceSyms(nth(2n, form), null)), nth(0n, p));
     const env1 = ((stbl === null) ? env0 : xaSbPut("xa-s-structs", stbl, env0));
-    const env = ((ftbl === null) ? env1 : xaSbPut("xa-s-syncs", syncs, xaSbPut("xa-s-fns", ftbl, env1)));
+    const env2 = ((ftbl === null) ? env1 : xaSbPut("xa-s-syncs", syncs, xaSbPut("xa-s-fns", ftbl, env1)));
+    const env = (al_truthy(isrP) ? xaSbPut("xa-s-isr", true, env2) : env2);
     const body = nth(0n, xaAirRtSStmts(src, env, null, sym("none"), null, null));
     const ptrs = nth(2n, p);
     const stmts = ((ptrs === null) ? body : [cons(sym("let"), cons(ptrs, body))]);
-    return append(
-      [
-        sym("routine"),
-        name,
-        nth(1n, p),
-        sym("->"),
-        [sym("i64")],
-        (
-          (ftbl === null)
-            ? [sym("attrs"), sym("noguard")]
-            : [sym("attrs"), sym("noguard"), sym("no-tc")]
-        )
-      ],
-      stmts
-    );
+    const rattrs = (al_truthy(isrP) ? [sym("attrs"), sym("noguard"), sym("no-tc"), sym("isr")] : ((ftbl === null) ? [sym("attrs"), sym("noguard")] : [sym("attrs"), sym("noguard"), sym("no-tc")]));
+    return append([sym("routine"), name, nth(1n, p), sym("->"), [sym("i64")], rattrs], stmts);
   }
 }
 

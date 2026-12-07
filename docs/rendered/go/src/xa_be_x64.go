@@ -2334,7 +2334,9 @@ func xaBeX64BuildFrameOpts(airFn any, mfn any, raRes any, vrepM any, framelessMo
 	allocaOffsMap := alTail(allocaScan)
 	hasAlloca := (totalAllocaBytes > 0)
 	hasMvExtras := (xaListLen(xaAirFnRets(airFn)) > 4)
+	isrP := xaAirVHasAttrP(xaAirFnAttrs(airFn), "isr")
 	canFramelessBase := ((!alTruthy(effCounted)) &&
+		(!alTruthy(isrP)) &&
 		(!alTruthy(hasCall)) &&
 		(savedRoots == nil) &&
 		(!alTruthy(hasRaw)) &&
@@ -2379,7 +2381,15 @@ func xaBeX64BuildFrameOpts(airFn any, mfn any, raRes any, vrepM any, framelessMo
 	n16 := xaListLen(s16)
 	n8 := xaListLen(s8)
 	topUsed := alWrap((8 * alWrap((1 + nTot))))
-	savedRawRegs := func() any { if alTruthy(effCounted) { return nil }; return savedRoots }()
+	savedRawRegs := func() any {
+		if alTruthy(effCounted) {
+			return nil
+		} else if alTruthy(isrP) {
+			return xaAppendFast(savedRoots, []any{"rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11"})
+		} else {
+			return savedRoots
+		}
+	}()
 	nSavedRaw := xaListLen(savedRawRegs)
 	savedRawOffs := xaBeX64MapSavedRegs(savedRawRegs, topUsed, nil)
 	posAfterSaved := alWrap((topUsed + alWrap((8 * nSavedRaw))))
