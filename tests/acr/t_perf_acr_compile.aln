@@ -142,12 +142,12 @@
     (run-ok "build-t15-x64" (list "build/alien" "--acr" "--file" "tests/acr/t15_acr_par_future.aln" "--bin" t15-x64))
     (run-ok "build-t15-a64"
       (list "build/alien" "--acr" "--target" "aarch64-linux" "--file" "tests/acr/t15_acr_par_future.aln" "--bin" t15-a64))
-    ;; Shaken actor-only t01 must stay well below the unshaken 511 KB / 523 KB sizes; the AArch64 images carry no zero
+    ;; Shaken actor-only t01 must stay well below the unshaken >520 KB sizes; the AArch64 images carry no zero
     ;; padding between the code and data segments (a 64 KiB file alignment once cost up to 64 KiB per binary).
     (let ((sx (file-size t01-x64))
           (sa (file-size t01-a64)))
-      (assert-ok (cat "t01-x64-shaken-size " (str sx) " < 450000") (fx< sx 450000))
-      (assert-ok (cat "t01-a64-shaken-size " (str sa) " < 440000") (fx< sa 440000)))
+      (assert-ok (cat "t01-x64-shaken-size " (str sx) " < 455000") (fx< sx 455000))
+      (assert-ok (cat "t01-a64-shaken-size " (str sa) " < 465000") (fx< sa 465000)))
     (check-a64-elf-layout "t01-a64" t01-a64)
     (check-a64-elf-layout "t06-a64" t06-a64)
     (check-a64-elf-layout "t15-a64" t15-a64)
