@@ -4846,6 +4846,7 @@
       (bem-air repo-dir alien tmp-dir mods)
       (transcript-parity repo-dir alien tmp-dir "exp_bem_hmatrix" "tests/exp_bem_hmatrix_test.aln")
       (transcript-parity repo-dir alien tmp-dir "exp_bem_hmatrix_review" "tests/exp_bem_hmatrix_review_test.aln")
+      (transcript-parity repo-dir alien tmp-dir "exp_bem_precision" "tests/exp_bem_precision_test.aln")
       (bem-edges repo-dir alien tmp-dir))))
 
 ;; Compiles and hashes the exact printed oracle transcript, retaining diagnostics on a failed run.
