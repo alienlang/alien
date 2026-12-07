@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 142 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -13,6 +13,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Map a known fixed call arity `k` (0..5) to the SysV GPR argument mask plus `r10`, `rsp`, `rbp`, `r12`, `r13`.
@@ -4369,6 +4370,7 @@ pub fn xa_be_x64_pp_flags_dead_p(xs: Val, fuel: i64) -> Val {
             (op == 44) ||
             (op == 45) ||
             (op == 51) ||
+            (op == 186) ||
             (op == 191) ||
             (op == 135) ||
             (op == 136) ||
@@ -4568,5 +4570,223 @@ pub fn xa_be_x64_trim_framed_cs(ir: Val) -> Val {
             xa_be_x64_framed_strip_cs(ir, head(sd), xa_be_x64_nhr_hdr_tag(tail(sd)), None, None)
         }
     }
+}
+
+/// True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
+/// (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
+pub fn xa_be_x64_pp_dead_at_lbl_p(r: Val, lbl: Val, lt_m: Val) -> Val {
+    let tail_2 = lt_m.get(lbl);
+    if (tail_2.is_none() ||
+        (r == 3) ||
+        (r == 4) ||
+        (r == 5) ||
+        (r == 12) ||
+        (r == 13) ||
+        (r == 14) ||
+        (r == 15)) {
+        None
+    } else {
+        xa_be_x64_pp_const_ret_p(r, tail_2, 12)
+    }
+}
+
+/// True when GPR `r` is a caller-saved scratch register never used as a SysV argument (only rax=0, r10=10, r11=11).
+// local
+fn xa_be_x64_pp_non_arg_p(r: Val) -> Val {
+    ((r == 0) || ((r == 10) || (r == 11)))
+}
+
+/// Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`.
+pub fn xa_be_x64_pp_const_ret_p(r: Val, xs: Val, fuel: i64) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if (op == 21) {
+            (!(r == 0))
+        } else if (((op == 7) || (op == 9)) && al_truthy(&(xa_be_x64_noreturn_rt_p(nth(1, ins))))) {
+            xa_be_x64_pp_non_arg_p(r)
+        } else if ((op == 4) && (head(tail(ins)) == r)) {
+            true
+        } else if (((op == 27) || (op == 163)) && (head(tail(ins)) == r) && (nth(2, ins) == r)) {
+            true
+        } else if ((op == 4) || (((op == 27) || (op == 163)) && (head(tail(ins)) == nth(2, ins)))) {
+            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+        } else if ((op == 2) && (nth(2, ins) == 5) && (!(head(tail(ins)) == r))) {
+            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+        } else if ((op == 33) && (!(head(tail(ins)) == r))) {
+            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+        } else if ((op == 190) && (!(nth(1, ins) == r)) && (!(nth(2, ins) == r)) && (!(nth(3, ins) == r))) {
+            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+        } else if ((ins == vec![1, 4, 5]) || (op == 19) || ((op == 11) && (head(tail(ins)) == 4))) {
+            xa_be_x64_pp_const_ret_p(r, tail(xs), al_wrap((fuel - 1)))
+        } else {
+            None
+        }
+    }
+}
+
+/// True when the first non-label instruction at label `lbl` in `lt-m` immediately overwrites GPR `a` without reading it.
+pub fn xa_be_x64_pp_lbl_overwrites_p(a: Val, lbl: Val, lt_m: Val) -> Val {
+    xa_be_x64_pp_first_ow_p(a, lt_m.get(lbl), 4)
+}
+
+/// Walk up to `fuel` leading labels/NOPs checking if the first real instruction overwrites `a` without reading `a`.
+/// Single-base `[base+disp]` ops (`2, 14, 135`) check `base=(nth 2)`; indexed ops (`40, 42, 44, 120, 148, 187`) check both `base` and `idx`.
+// local
+fn xa_be_x64_pp_first_ow_p(a: Val, xs: Val, fuel: i64) -> Val {
+    if (xs.is_none() || (fuel <= 0)) {
+        None
+    } else {
+        let ins = head(xs);
+        let op = head(ins);
+        if ((op == 0) || (op == 51) || (op == 191)) {
+            xa_be_x64_pp_first_ow_p(a, tail(xs), al_wrap((fuel - 1)))
+        } else if ((op == 4) && (head(tail(ins)) == a)) {
+            true
+        } else if (((op == 27) || (op == 163)) && (head(tail(ins)) == a) && (nth(2, ins) == a)) {
+            true
+        } else if (((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
+            (head(tail(ins)) == a) &&
+            (!(nth(2, ins) == a))) {
+            true
+        } else if (((op == 40) || (op == 42) || (op == 44) || (op == 120) || (op == 148) || (op == 187)) &&
+            (head(tail(ins)) == a) &&
+            (!(nth(2, ins) == a)) &&
+            (!(nth(3, ins) == a))) {
+            true
+        } else {
+            None
+        }
+    }
+}
+
+/// Tail-recursive worklist proving GPR `a` is overwritten before any read along every `(xs . fuel)` branch path.
+/// At `ret` (21) `r10`/`r11` are always dead; volatile non-return GPRs (`rcx,rdx,r8,r9`) are dead only when `single-ret-p` is true.
+// local
+fn xa_be_x64_pp_ow_work(a: Val, work: Val, lt_m: Val, single_ret_p: Val) -> Val {
+    if work.is_none() {
+        true
+    } else {
+        let item = head(work);
+        let xs = head(item);
+        let fuel = tail(item);
+        let rest_w = tail(work);
+        if (xs.is_none() || (fuel <= 0)) {
+            None
+        } else {
+            let ins = head(xs);
+            let op = head(ins);
+            if ((op == 0) || (op == 51) || (op == 191) || (op == 186)) {
+                xa_be_x64_pp_ow_work(a, cons(cons(tail(xs), al_wrap((fuel - 1))), rest_w), lt_m, single_ret_p)
+            } else if (op == 21) {
+                if ((a == 10) ||
+                    (a == 11) ||
+                    (al_truthy(&(single_ret_p)) && ((a == 1) || (a == 2) || (a == 8) || (a == 9)))) {
+                    xa_be_x64_pp_ow_work(a, rest_w, lt_m, single_ret_p)
+                } else {
+                    None
+                }
+            } else if (((op == 7) || (op == 9)) && al_truthy(&(xa_be_x64_noreturn_rt_p(nth(1, ins))))) {
+                if al_truthy(&(xa_be_x64_pp_non_arg_p(a))) {
+                    xa_be_x64_pp_ow_work(a, rest_w, lt_m, single_ret_p)
+                } else {
+                    None
+                }
+            } else if (((op == 7) || (op == 8)) && lt_m.contains_key(nth(1, ins))) {
+                xa_be_x64_pp_ow_work(a, cons(cons(lt_m.get(nth(1, ins)), al_wrap((fuel - 1))), rest_w), lt_m, single_ret_p)
+            } else if ((((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
+                    (head(tail(ins)) == a) &&
+                    (!(nth(2, ins) == a))) ||
+                (((op == 40) || (op == 42) || (op == 44) || (op == 120) || (op == 148) || (op == 187)) &&
+                    (head(tail(ins)) == a) &&
+                    (!(nth(2, ins) == a)) &&
+                    (!(nth(3, ins) == a))) ||
+                ((op == 4) && (head(tail(ins)) == a)) ||
+                (((op == 27) || (op == 163)) && (head(tail(ins)) == a) && (nth(2, ins) == a))) {
+                xa_be_x64_pp_ow_work(a, rest_w, lt_m, single_ret_p)
+            } else if ((((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) &&
+                    (!(head(tail(ins)) == a)) &&
+                    (!(nth(2, ins) == a))) ||
+                (((op == 40) || (op == 42) || (op == 44) || (op == 120) || (op == 148) || (op == 187)) &&
+                    (!(head(tail(ins)) == a)) &&
+                    (!(nth(2, ins) == a)) &&
+                    (!(nth(3, ins) == a))) ||
+                (((op == 4) ||
+                        (op == 10) ||
+                        (op == 11) ||
+                        (op == 12) ||
+                        (op == 13) ||
+                        (op == 31) ||
+                        (op == 32) ||
+                        (op == 33) ||
+                        (op == 34) ||
+                        (op == 35) ||
+                        (op == 36) ||
+                        (op == 61) ||
+                        (op == 62) ||
+                        (op == 137) ||
+                        (op == 138) ||
+                        (op == 141) ||
+                        (op == 142) ||
+                        (op == 183)) &&
+                    (!(head(tail(ins)) == a))) ||
+                ((op == 140) && (!(nth(2, ins) == a))) ||
+                (((op == 22) ||
+                        (op == 25) ||
+                        (op == 26) ||
+                        (op == 27) ||
+                        (op == 23) ||
+                        (op == 24) ||
+                        (op == 28) ||
+                        (op == 163)) &&
+                    (!(head(tail(ins)) == a)) &&
+                    (!(nth(2, ins) == a))) ||
+                (((op == 3) || (op == 39) || (op == 136) || (op == 144)) &&
+                    (!(head(tail(ins)) == a)) &&
+                    (!(nth(3, ins) == a))) ||
+                (((op == 188) || (op == 190)) &&
+                    (!(nth(1, ins) == a)) &&
+                    (!(nth(2, ins) == a)) &&
+                    (!(nth(3, ins) == a))) ||
+                ((op == 77) && (!(head(tail(ins)) == a)) && (!(nth(2, ins) == a)))) {
+                xa_be_x64_pp_ow_work(a, cons(cons(tail(xs), al_wrap((fuel - 1))), rest_w), lt_m, single_ret_p)
+            } else if ((op == 5) || (op == 6)) {
+                let tgt = nth(2, ins);
+                if (al_truthy(&(xa_be_x64_pp_dead_at_lbl_p(a, tgt, lt_m))) ||
+                    al_truthy(&(xa_be_x64_pp_lbl_overwrites_p(a, tgt, lt_m)))) {
+                    xa_be_x64_pp_ow_work(a, cons(cons(tail(xs), al_wrap((fuel - 1))), rest_w), lt_m, single_ret_p)
+                } else if ((fuel > 12) && lt_m.contains_key(tgt)) {
+                    xa_be_x64_pp_ow_work(a, cons(cons(tail(xs), al_wrap((fuel - 1))), cons(cons(lt_m.get(tgt), al_wrap((fuel - 12))), rest_w)), lt_m, single_ret_p)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// True when `xs` overwrites GPR `a` without reading it (conservative: only `r10`/`r11` dead at `ret`).
+pub fn xa_be_x64_pp_overwrites_soon_p(a: Val, xs: Val, lt_m: Val, fuel: i64) -> Val {
+    xa_be_x64_pp_ow_work(a, vec![cons(xs, fuel)], lt_m, None)
+}
+
+/// Single-return-aware variant: treats volatile non-return GPRs (`rcx,rdx,r8,r9`) as dead at `ret` only when `single-ret-p` is true.
+pub fn xa_be_x64_pp_overwrites_soon_sr_p(a: Val, xs: Val, lt_m: Val, fuel: i64, single_ret_p: Val) -> Val {
+    xa_be_x64_pp_ow_work(a, vec![cons(xs, fuel)], lt_m, single_ret_p)
+}
+
+/// True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read).
+pub fn xa_be_x64_pp_dead_at_tgt_p(r: Val, lbl: Val, lt_m: Val) -> Val {
+    al_or(
+        xa_be_x64_pp_dead_at_lbl_p(r, lbl, lt_m),
+        || al_or(
+            xa_be_x64_pp_lbl_overwrites_p(r, lbl, lt_m),
+            || xa_be_x64_pp_overwrites_soon_p(r, lt_m.get(lbl), lt_m, 36)
+        )
+    )
 }
 
