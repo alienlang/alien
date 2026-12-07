@@ -4588,7 +4588,7 @@ def xat_run_regress(cfg, td):
         )((jobs if (jobs < nu) else nu))))
         return xat_rg_aggregate(prep, res_map, td, t0)
 
-# Construct the default test-runner configuration map (paths, jobs=6, all 24 phases).
+# Construct the default test-runner configuration map (paths, jobs=16, all 24 phases).
 def xat_default_cfg():
     m = {}
     m_2 = map_put(m, "dir", "src")
@@ -4598,11 +4598,12 @@ def xat_default_cfg():
     m_6 = map_put(m_5, "cli", "build/alien")
     m_7 = map_put(m_6, "regress-dir", "tests/regress")
     m_8 = map_put(m_7, "only", -1)
-    m_9 = map_put(m_8, "jobs", 6)
-    m_10 = map_put(m_9, "phases", None)
-    m_11 = map_put(m_10, "worker", None)
-    m_12 = map_put(m_11, "skip-out", "")
-    m_13 = map_put(m_12, "summary-out", "")
-    m_14 = map_put(m_13, "work-dir", "")
-    return m_14
+    m_9 = map_put(m_8, "jobs", 16)
+    m_10 = map_put(m_9, "skip-bootstrap", None)
+    m_11 = map_put(m_10, "phases", None)
+    m_12 = map_put(m_11, "worker", None)
+    m_13 = map_put(m_12, "skip-out", "")
+    m_14 = map_put(m_13, "summary-out", "")
+    m_15 = map_put(m_14, "work-dir", "")
+    return m_15
 

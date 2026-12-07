@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 51 fns, 0 structs | 23 effectful]
+% [Alien pure view (erlang) | 53 fns, 0 structs | 24 effectful]
 % effects: sys-exec=7, spawn=1
 -module(alien_mod).
--export([xat_all_digits/3, xat_parse_only/2, xat_parse_jobs/2, xat_int_in_list/2, xat_parse_phases_loop/2, xat_parse_phases/2, xat_parse_args_loop/2, xat_parse_args/1, xat_mktemp_dir/1, xat_darwin_phase/3, xat_run_phase_n/4, xat_total_phases/0, xat_all_phase_nums/0, xat_order_phase_deps/2, xat_selected_phases/1, xat_print_skips_loop/3, xat_skip_count/1, xat_run_phase_list/8, xat_print_fails/1, xat_flatten_str_loop/4, xat_strip_cr_loop/4, xat_flatten_fail/1, xat_map_flatten_fails/2, xat_write_worker_outs/6, xat_cleanup_and_finish_cfg/4, xat_cleanup_and_finish/3, xat_build_worker_base_args/1, xat_lpt_phase_buckets/0, xat_canonical_specs_22/0, xat_unified_worker/10, xat_unified_spawn_workers/9, xat_phase_crash_msg/2, xat_unified_fail_queued/4, xat_unified_pool_loop/6, xat_strip_one_nl/1, xat_append_skip_file/2, xat_split_lines_loop/4, xat_valid_uint_p/1, xat_filter_nonempty/2, xat_parse_summary_file/1, xat_aggregate_buckets/8, xat_run_parallel_phases/2, xat_usage_line/0, xat_main_run/2, xat_self_dir/0, xat_join_or_empty/2, xat_resolve_default/4, xat_resolve_defaults/1, xat_cookie_ok/0, xat_selected_has_6/1, xa_cli_main/0]).
+-export([xat_all_digits/3, xat_parse_only/2, xat_parse_jobs/2, xat_int_in_list/2, xat_parse_phases_loop/2, xat_parse_phases/2, xat_parse_args_loop/2, xat_parse_args/1, xat_mktemp_dir/1, xat_darwin_phase/3, xat_run_phase_n/4, xat_total_phases/0, xat_all_phase_nums/0, xat_order_phase_deps/2, xat_selected_phases/1, xat_print_skips_loop/3, xat_skip_count/1, xat_run_phase_list/8, xat_print_fails/1, xat_flatten_str_loop/4, xat_strip_cr_loop/4, xat_flatten_fail/1, xat_map_flatten_fails/2, xat_write_worker_outs/6, xat_cleanup_and_finish_cfg/4, xat_cleanup_and_finish/3, xat_build_worker_base_args/1, xat_lpt_phase_buckets/0, xat_filter_lpt_buckets/2, xat_canonical_specs_22/0, xat_unified_worker/10, xat_unified_spawn_workers/9, xat_phase_crash_msg/2, xat_unified_fail_queued/4, xat_unified_pool_loop/6, xat_strip_one_nl/1, xat_append_skip_file/2, xat_split_lines_loop/4, xat_valid_uint_p/1, xat_filter_nonempty/2, xat_parse_summary_file/1, xat_aggregate_buckets_sb/9, xat_aggregate_buckets/8, xat_run_parallel_phases/2, xat_usage_line/0, xat_main_run/2, xat_self_dir/0, xat_join_or_empty/2, xat_resolve_default/4, xat_resolve_defaults/1, xat_cookie_ok/0, xat_selected_has_6/1, xa_cli_main/0]).
 
 %% Strict --only parsing: decimal digits only, 1-2 chars, and < total phases (24).
 %% Check that a CLI argument string consists solely of ASCII decimal digits.
@@ -24,16 +24,16 @@ xat_parse_only(Cfg, V) ->
         false -> al_put(Cfg, "bad-arg", ("--only expects a phase number 0..23, got '" ++ xat_trunc(V, 40) ++ "'"))
     end.
 
-%% Validate and store `--jobs N` (strictly 1..16).
+%% Validate and store `--jobs N` (strictly 1..64).
 xat_parse_jobs(Cfg, V) ->
     case ((al_len(V) > 0) andalso (al_len(V) =< 2) andalso al_truthy(xat_all_digits(V, 0, al_len(V)))) of
         true ->
             N = al_int(V),
-            case ((N >= 1) andalso (N =< 16)) of
+            case ((N >= 1) andalso (N =< 64)) of
                 true -> al_put(Cfg, "jobs", N);
-                false -> al_put(Cfg, "bad-arg", ("--jobs expects an integer 1..16, got '" ++ xat_trunc(V, 40) ++ "'"))
+                false -> al_put(Cfg, "bad-arg", ("--jobs expects an integer 1..64, got '" ++ xat_trunc(V, 40) ++ "'"))
             end;
-        false -> al_put(Cfg, "bad-arg", ("--jobs expects an integer 1..16, got '" ++ xat_trunc(V, 40) ++ "'"))
+        false -> al_put(Cfg, "bad-arg", ("--jobs expects an integer 1..64, got '" ++ xat_trunc(V, 40) ++ "'"))
     end.
 
 %% Check integer membership in a phase-number list (for duplicate detection and Phase 6 cookie checks).
@@ -124,26 +124,29 @@ xat_parse_args_loop(Args, Cfg) ->
                                                 true -> xat_parse_args_loop(al_cdr(Rem), xat_parse_phases(Cfg, al_car(Rem)));
                                                 false -> case (A =:= "--worker") of
                                                     true -> xat_parse_args_loop(Rem, al_put(Cfg, "worker", true));
-                                                    false -> case ((A =:= "--skip-out") andalso (is_list(Rem) andalso Rem =/= [])) of
-                                                        true -> xat_parse_args_loop(al_cdr(Rem), al_put(Cfg, "skip-out", al_car(Rem)));
-                                                        false -> case ((A =:= "--summary-out") andalso (is_list(Rem) andalso Rem =/= [])) of
-                                                            true -> xat_parse_args_loop(al_cdr(Rem), al_put(Cfg, "summary-out", al_car(Rem)));
-                                                            false -> case ((A =:= "--work-dir") andalso (is_list(Rem) andalso Rem =/= [])) of
-                                                                true -> xat_parse_args_loop(
-                                                                    al_cdr(Rem),
-                                                                    case ((al_len(al_car(Rem)) > 1) andalso (al_at(al_car(Rem), 0) =:= 47)) of
-                                                                        true -> al_put(Cfg, "work-dir", al_car(Rem));
-                                                                        false -> al_put(Cfg, "bad-arg", ("--work-dir expects an absolute path, got '" ++ xat_trunc(al_car(Rem), 60) ++ "'"))
-                                                                    end
-                                                                );
-                                                                false -> case ((A =:= "--regress-dir") andalso (is_list(Rem) andalso Rem =/= [])) of
-                                                                    true -> xat_parse_args_loop(al_cdr(Rem), al_put(Cfg, "regress-dir", al_car(Rem)));
-                                                                    false -> case ((A =:= "--help") orelse (A =:= "-h")) of
-                                                                        true -> xat_parse_args_loop(Rem, al_put(Cfg, "help", true));
-                                                                        false -> xat_parse_args_loop(
-                                                                            Rem,
-                                                                            al_put(Cfg, "bad-arg", ("unknown or incomplete argument '" ++ xat_trunc(A, 60) ++ "'"))
-                                                                        )
+                                                    false -> case (A =:= "--skip-bootstrap") of
+                                                        true -> xat_parse_args_loop(Rem, al_put(Cfg, "skip-bootstrap", true));
+                                                        false -> case ((A =:= "--skip-out") andalso (is_list(Rem) andalso Rem =/= [])) of
+                                                            true -> xat_parse_args_loop(al_cdr(Rem), al_put(Cfg, "skip-out", al_car(Rem)));
+                                                            false -> case ((A =:= "--summary-out") andalso (is_list(Rem) andalso Rem =/= [])) of
+                                                                true -> xat_parse_args_loop(al_cdr(Rem), al_put(Cfg, "summary-out", al_car(Rem)));
+                                                                false -> case ((A =:= "--work-dir") andalso (is_list(Rem) andalso Rem =/= [])) of
+                                                                    true -> xat_parse_args_loop(
+                                                                        al_cdr(Rem),
+                                                                        case ((al_len(al_car(Rem)) > 1) andalso (al_at(al_car(Rem), 0) =:= 47)) of
+                                                                            true -> al_put(Cfg, "work-dir", al_car(Rem));
+                                                                            false -> al_put(Cfg, "bad-arg", ("--work-dir expects an absolute path, got '" ++ xat_trunc(al_car(Rem), 60) ++ "'"))
+                                                                        end
+                                                                    );
+                                                                    false -> case ((A =:= "--regress-dir") andalso (is_list(Rem) andalso Rem =/= [])) of
+                                                                        true -> xat_parse_args_loop(al_cdr(Rem), al_put(Cfg, "regress-dir", al_car(Rem)));
+                                                                        false -> case ((A =:= "--help") orelse (A =:= "-h")) of
+                                                                            true -> xat_parse_args_loop(Rem, al_put(Cfg, "help", true));
+                                                                            false -> xat_parse_args_loop(
+                                                                                Rem,
+                                                                                al_put(Cfg, "bad-arg", ("unknown or incomplete argument '" ++ xat_trunc(A, 60) ++ "'"))
+                                                                            )
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -164,11 +167,15 @@ xat_parse_args_loop(Args, Cfg) ->
 %% Parse CLI arguments into a config map and reject mutually exclusive `--only` + `--phases`.
 xat_parse_args(Args) ->
     Cfg = xat_parse_args_loop(Args, xat_default_cfg()),
-    case (al_null(maps:get("bad-arg", Cfg, nil)) andalso
-        (maps:get("only", Cfg, nil) >= 0) andalso
-        (not al_null(maps:get("phases", Cfg, nil)))) of
-        true -> al_put(Cfg, "bad-arg", "--only and --phases cannot be combined");
-        false -> Cfg
+    case (not al_null(maps:get("bad-arg", Cfg, nil))) of
+        true -> Cfg;
+        false -> case ((maps:get("only", Cfg, nil) >= 0) andalso (not al_null(maps:get("phases", Cfg, nil)))) of
+            true -> al_put(Cfg, "bad-arg", "--only and --phases cannot be combined");
+            false -> case ((not al_null(maps:get("skip-bootstrap", Cfg, nil))) andalso (maps:get("only", Cfg, nil) =:= 2)) of
+                true -> al_put(Cfg, "bad-arg", "--skip-bootstrap cannot be combined with --only 2");
+                false -> Cfg
+            end
+        end
     end.
 
 %% Create a private 0700 run directory under the requested parent or the system temp root.
@@ -400,7 +407,12 @@ xat_run_phase_list(Phases, Cfg, Td, Pexp, Npass, Fails, Nws, Nps) ->
         false ->
             N = al_car(Phases),
             Sk0 = xat_skip_count(Td),
-            {values, E, Pe2} = xat_run_phase_n(N, Cfg, Td, Pexp),
+            {values, E, Pe2} = case ((N =:= 2) andalso (not al_null(maps:get("skip-bootstrap", Cfg, nil)))) of
+                true ->
+                    xat_skip("=", "Phase 2: omitted via --skip-bootstrap", Td),
+                    {values, 'xat-skipped', Pexp};
+                false -> xat_run_phase_n(N, Cfg, Td, Pexp)
+            end,
             Pexp2 = case (N =:= 1) of
                 true -> Pe2;
                 false -> Pexp
@@ -586,29 +598,39 @@ xat_build_worker_base_args(Cfg) ->
 %% Dispatch queue is ordered LPT (longest-processing-time-first) to minimize tail latency.
 xat_lpt_phase_buckets() ->
     [
-        al_vec([phase, 2, "2"]),
+        al_vec([phase, 5, "6"]),
         al_vec([phase, 16, "17"]),
         al_vec([phase, 17, "18"]),
-        al_vec([phase, 4, "5"]),
         al_vec([phase, 20, "21"]),
+        al_vec([phase, 2, "2"]),
         al_vec([phase, 21, "22"]),
-        al_vec([phase, 13, "14"]),
         al_vec([phase, 14, "15"]),
-        al_vec([phase, 5, "6"]),
-        al_vec([phase, 9, "10"]),
-        al_vec([phase, 8, "9"]),
-        al_vec([phase, 11, "12"]),
-        al_vec([phase, 18, "19"]),
-        al_vec([phase, 15, "16"]),
-        al_vec([phase, 10, "11"]),
-        al_vec([phase, 0, "0"]),
         al_vec([phase, 12, "13"]),
+        al_vec([phase, 4, "5"]),
+        al_vec([phase, 10, "11"]),
+        al_vec([phase, 11, "12"]),
+        al_vec([phase, 8, "9"]),
+        al_vec([phase, 18, "19"]),
+        al_vec([phase, 9, "10"]),
+        al_vec([phase, 13, "14"]),
+        al_vec([phase, 0, "0"]),
+        al_vec([phase, 15, "16"]),
+        al_vec([phase, 19, "20"]),
         al_vec([phase, 3, "4"]),
         al_vec([phase, 1, "1,3"]),
-        al_vec([phase, 19, "20"]),
-        al_vec([phase, 7, "8"]),
-        al_vec([phase, 6, "7"])
+        al_vec([phase, 6, "7"]),
+        al_vec([phase, 7, "8"])
     ].
+
+%% Filter Phase 2 bucket out of LPT list when --skip-bootstrap is set.
+xat_filter_lpt_buckets(Buckets, SkipBoot) ->
+    case (Buckets =:= nil orelse Buckets =:= []) of
+        true -> nil;
+        false -> case (al_truthy(SkipBoot) andalso (al_at(al_car(Buckets), 2) =:= "2")) of
+            true -> xat_filter_lpt_buckets(al_cdr(Buckets), SkipBoot);
+            false -> al_cons(al_car(Buckets), xat_filter_lpt_buckets(al_cdr(Buckets), SkipBoot))
+        end
+    end.
 
 %% Return the canonical ordered list of all 22 self-test phase specs (`"0"` through `"22"`, with `"1,3"` paired) for ordered output aggregation.
 xat_canonical_specs_22() ->
@@ -942,6 +964,42 @@ xat_parse_summary_file(SumP) ->
             end
     end.
 
+%% Replay worker logs in canonical 0..23 order (honoring skip-boot for bucket 2), merge skip logs, and sum pass/skip/fail counts.
+% !caps: (!io !fs)
+xat_aggregate_buckets_sb(Idx, Specs, Td, ResMap, SkipBoot, Npass, FailsRev, Nws, Nps) ->
+    case ((is_list(Specs) andalso Specs =/= []) andalso
+        al_truthy(SkipBoot) andalso
+        (al_car(Specs) =:= "2")) of
+        true -> print("  [SKIP] Phase 2 omitted via --skip-bootstrap"),
+        xat_skip("=", "Phase 2: omitted via --skip-bootstrap", Td),
+        xat_aggregate_buckets_sb(
+            al_wrap((Idx + 1)),
+            al_cdr(Specs),
+            Td,
+            ResMap,
+            SkipBoot,
+            Npass,
+            FailsRev,
+            Nws,
+            al_wrap((Nps + 1))
+        );
+        false -> case (Specs =:= nil orelse Specs =:= []) of
+            true -> [Npass, lists:reverse(FailsRev), Nws, Nps];
+            false -> One = xat_aggregate_buckets(Idx, [al_car(Specs)], Td, ResMap, Npass, FailsRev, Nws, Nps),
+            xat_aggregate_buckets_sb(
+                al_wrap((Idx + 1)),
+                al_cdr(Specs),
+                Td,
+                ResMap,
+                SkipBoot,
+                al_car(One),
+                lists:reverse(al_car(al_cdr(One))),
+                al_nth(2, One),
+                al_nth(3, One)
+            )
+        end
+    end.
+
 %% Replay worker logs in canonical 0..23 order, merge skip logs, and sum pass/skip/fail counts across all buckets.
 % !caps: (!io !fs)
 xat_aggregate_buckets(Idx, Specs, Td, ResMap, Npass, FailsRev, Nws, Nps) ->
@@ -1058,7 +1116,8 @@ xat_run_parallel_phases(Cfg, Td) ->
         true -> al_at(Prep, 3);
         false -> ""
     end,
-    AllJobs = xat_append_list(xat_lpt_phase_buckets(), RgUnits),
+    SkipBoot = (not al_null(maps:get("skip-bootstrap", Cfg, nil))),
+    AllJobs = xat_append_list(xat_filter_lpt_buckets(xat_lpt_phase_buckets(), SkipBoot), RgUnits),
     Nj = xat_list_len(AllJobs),
     Nw = case (Jobs < Nj) of
         true -> Jobs;
@@ -1067,7 +1126,7 @@ xat_run_parallel_phases(Cfg, Td) ->
     Pids = xat_unified_spawn_workers(self(), SelfExe, BaseArgs, Comp, EvalBin, RgQemu, Td, Nw, nil),
     {values, Rem, Pend, Active} = xat_rg_dispatch_init(Pids, AllJobs, 0, #{}),
     {values, PhMap, RgMap} = xat_unified_pool_loop(Rem, Pend, Nw, #{}, #{}, Active),
-    BaseRes = xat_aggregate_buckets(0, xat_canonical_specs_22(), Td, PhMap, 0, nil, 0, 0),
+    BaseRes = xat_aggregate_buckets_sb(0, xat_canonical_specs_22(), Td, PhMap, SkipBoot, 0, nil, 0, 0),
     Npass0 = al_car(BaseRes),
     Fails0 = al_car(al_cdr(BaseRes)),
     Nws0 = al_nth(2, BaseRes),
@@ -1095,7 +1154,7 @@ xat_run_parallel_phases(Cfg, Td) ->
 
 %% Return the CLI usage and environment help text for `alien-test`.
 xat_usage_line() ->
-    "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..16)] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test".
+    "usage: alien-test [--dir D] [--compiler P] [--eval P] [--linker P] [--cli P] [--regress-dir D] [--only N(0..23)] [--phases LIST] [--jobs N(1..64)] [--skip-bootstrap] [--work-dir ABS] [--help|-h]\n  --work-dir is a parent for per-run scratch; existing contents are preserved.\n  defaults: --dir/--regress-dir/tool paths resolve next to this executable (build/ -> repo root) when they exist, else relative to CWD.\n  phase 6 (actors/TCP) needs ALIEN_NODE_COOKIE (16..256 bytes) in the environment; make/alien-runner set it, e.g. ALIEN_NODE_COOKIE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n') alien-test".
 
 %% Print the banner/preflight, create the scratch workspace, run phases (parallel or sequential), and finish.
 % !caps: (!io !fs !net !exec !actors !try)

@@ -442,7 +442,7 @@ pub fn xat_td_of(path: Val) -> Val {
 // !caps: (!io !fs)
 pub fn xat_skip(tool: Val, label: Val, ref_path: Val) -> Val {
     let td = xat_td_of(ref_path);
-    print(concat("  [SKIP] ", label, ": ", tool, " not found"));
+    print(concat("  [SKIP] ", label, (if (tool == "=") { "" } else { concat(": ", tool, " not found") })));
     if (td == "") {
         None;
     } else {
