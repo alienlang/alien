@@ -1,0 +1,91 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; AIR-L dominating-predicate propagation (src/xa_air_opt.aln, xa-air-opt-l-dom-prop-fn) must count the edges of every
+;; `switch` arm when it decides that a block has a single predecessor. A `case` lowered to a jump table whose arms are
+;; threaded into the block after an `or` reaches that block next to one plain jump; counting only the jump let the
+;; jump edge's branch fact (here `class > 0`) leak into the switch path, so `(fx= class 0)` folded to false. Every
+;; level and target miscompiled `header` for 0x31 (a universal constructed SET), and DER decoding through the inlined
+;; form and contents checks skipped the SET OF order check, accepting the unsorted SET {2, 1}.
+
+;; Header form check: any non-universal class, or a universal tag valid for the constructed bit.
+(def- form-ok? ((class i64) (tag i64) (constructed bool)) -> bool
+  (or (fx> class 0)
+      (if constructed (case tag ((8 11 16 17 29) t) (else nil)) (case tag ((1 2 3) t) (else nil)))))
+
+;; Classify one identifier octet: -1 invalid, 1 universal constructed SET, 0 other constructed, 2 primitive.
+(def- header ((b i64)) -> i64
+  (let ((class (fxshr b 6))
+        (tag (fxand b 31))
+        (constructed (not (fx= (fxand b 32) 0))))
+    (cond
+      ((not (form-ok? class tag constructed)) -1)
+      (constructed (if (and (fx= class 0) (fx= tag 17)) 1 0))
+      (t 2))))
+
+;; Tally the classes of all 256 octets with a position-weighted checksum: (sets other primitive invalid checksum).
+(def- sweep ((b i64) (n1 i64) (n0 i64) (n2 i64) (nm i64) (sum i64)) -> (list i64)
+  (if (fx= b 256)
+    (list n1 n0 n2 nm sum)
+    (let ((r (header b)))
+      (sweep (fx+ b 1) (if (fx= r 1) (fx+ n1 1) n1) (if (fx= r 0) (fx+ n0 1) n0) (if (fx= r 2) (fx+ n2 1) n2)
+             (if (fx= r -1) (fx+ nm 1) nm) (fx+ sum (fx* (fx+ b 1) (fx+ r 2)))))))
+
+;; Primitive contents: INTEGER must be minimal, NULL empty, anything else is accepted.
+(def- contents-ok? ((s str) (i i64) (end i64) (class i64) (tag i64)) -> bool
+  (or (fx> class 0)
+      (case tag
+        (2 (and (fx< i end)
+                (or (fx= (fx+ i 1) end)
+                    (let ((a (byte s i)) (b (byte s (fx+ i 1))))
+                      (not (or (and (fx= a 0) (fx< b 128)) (and (fx= a 255) (fx>= b 128))))))))
+        (5 (fx= i end))
+        (else t))))
+
+;; Unsigned order of two byte ranges.
+(def- byte-order ((s str) (i i64) (a-end i64) (j i64) (b-end i64)) -> i64
+  (cond
+    ((fx= i a-end) (if (fx= j b-end) 0 -1))
+    ((fx= j b-end) 1)
+    ((fx= (byte s i) (byte s j)) (byte-order s (fx+ i 1) a-end (fx+ j 1) b-end))
+    ((fx< (byte s i) (byte s j)) -1)
+    (t 1)))
+
+;; Children of a constructed node; SET OF (universal tag 17) children must be sorted by their encodings.
+(def- read-children ((s str) (p i64) (end i64) (ordered bool) (prev i64)) -> (values i64 i64)
+  (if (fx= p end)
+    (values 0 end)
+    (bind ((ok i64) (q i64)) (read-node s p end)
+      (if (or (fx< ok 0) (and ordered (fx>= prev 0) (fx> (byte-order s prev p p q) 0)))
+        (values -1 -1)
+        (bind ((n i64) (after i64)) (read-children s q end ordered p)
+          (values (if (fx< after 0) -1 (fx+ n 1)) after))))))
+
+;; One short-form TLV: (child-count end), or -1 in both on failure.
+(def- read-node ((s str) (p i64) (end i64)) -> (values i64 i64)
+  (if (fx< (fx- end p) 2)
+    (values -1 -1)
+    (let* ((b (byte s p)) (class (fxshr b 6)) (tag (fxand b 31)) (constructed (not (fx= (fxand b 32) 0)))
+           (body (fx+ p 2)) (q (fx+ body (byte s (fx+ p 1)))))
+      (cond
+        ((or (fx> q end) (fx>= tag 31) (not (form-ok? class tag constructed))) (values -1 -1))
+        (constructed
+         (bind ((n i64) (after i64)) (read-children s body q (and (fx= class 0) (fx= tag 17)) -1)
+           (if (fx< after 0) (values -1 -1) (values n q))))
+        ((contents-ok? s body q class tag) (values 0 q))
+        (t (values -1 -1))))))
+
+;; Child count of a complete DER input, or -1 when it is rejected.
+(def- decode ((s str)) -> i64
+  (bind ((n i64) (q i64)) (read-node s 0 (len s))
+    (if (fx= q (len s)) n -1)))
+
+;; Bytes of a list of octets.
+(def- octets ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (octets (cdr xs) (cat acc (bytes-byte (car xs))))))
+
+;; Entry point: the header tallies, then SET OF {2, 1} (rejected), {1, 2}, SEQUENCE {2, 1}, and a non-minimal INTEGER.
+(def main ()
+  (list (sweep 0 0 0 0 0 0)
+        (decode (octets (list 49 6 2 1 2 2 1 1) ""))
+        (decode (octets (list 49 6 2 1 1 2 1 2) ""))
+        (decode (octets (list 48 6 2 1 2 2 1 1) ""))
+        (decode (octets (list 49 7 2 2 0 1 2 1 1) ""))))
