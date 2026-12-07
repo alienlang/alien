@@ -964,8 +964,8 @@
                         (fx= (at r4m 0) 1) (s/contains (at r4m 2) a100diag))
                 "update-bench-docs rejects missing and non-regular explicit A100 ML files" f4f))
          (r5 (sh/exec-env env-base (append bench (list "--check")) "")))
-    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "130 benchmark output files"))
-         "update-bench-docs counts 12 combined SVGs, 114 responsive Light/Dark SVGs, plus 4 Markdown files (130 outputs)" f4g)))
+    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "128 benchmark output files"))
+         "update-bench-docs counts 12 combined SVGs, 112 responsive Light/Dark SVGs, plus 4 Markdown files (128 outputs)" f4g)))
 
 ;; Counts non-overlapping occurrences of needle in txt from byte offset pos.
 (def count-occurrences (txt needle pos acc)
