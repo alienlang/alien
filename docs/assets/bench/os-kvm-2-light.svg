@@ -6,25 +6,25 @@
   <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#1f2328">KVM HW-MMU: Demand Page Fault</text>
   <text x="16.0" y="39.0" font-size="10" fill="#57606a">Ring-3 #PF -&gt; alloc+PTE -&gt; IRETQ · Lower is better</text>
   <text x="16.0" y="58.0" font-size="10.6" font-weight="600" fill="#57606a">Hardware #PF floor</text>
-  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">109.3 ns</text>
+  <text x="370.0" y="58.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">110.7 ns</text>
   <rect x="16.0" y="63.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="63.5" width="17.6" height="10.0" rx="3" fill="#94a3b8"/>
+  <rect x="16.0" y="63.5" width="17.7" height="10.0" rx="3" fill="#94a3b8"/>
   <text x="16.0" y="90.0" font-size="10.6" font-weight="600" fill="#57606a">Bare-metal C -O3</text>
-  <text x="370.0" y="90.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">460.5 ns</text>
+  <text x="370.0" y="90.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">462.2 ns</text>
   <rect x="16.0" y="95.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="95.5" width="74.0" height="10.0" rx="3" fill="#475569"/>
+  <rect x="16.0" y="95.5" width="73.8" height="10.0" rx="3" fill="#475569"/>
   <text x="16.0" y="122.0" font-size="10.6" font-weight="700" fill="#1f2328">AlienOS (Ring 0)</text>
-  <text x="370.0" y="122.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">463.6 ns</text>
+  <text x="370.0" y="122.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#0f766e">460.4 ns</text>
   <rect x="16.0" y="127.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="127.5" width="74.5" height="10.0" rx="3" fill="#0f766e"/>
+  <rect x="16.0" y="127.5" width="73.5" height="10.0" rx="3" fill="#0f766e"/>
   <text x="16.0" y="154.0" font-size="10.6" font-weight="600" fill="#57606a">Linux madvise + touch</text>
-  <text x="370.0" y="154.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">972.0 ns</text>
+  <text x="370.0" y="154.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">965.2 ns</text>
   <rect x="16.0" y="159.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
-  <rect x="16.0" y="159.5" width="156.1" height="10.0" rx="3" fill="#0284c7"/>
+  <rect x="16.0" y="159.5" width="154.1" height="10.0" rx="3" fill="#0284c7"/>
   <text x="16.0" y="186.0" font-size="10.6" font-weight="600" fill="#57606a">Linux mmap + touch</text>
-  <text x="370.0" y="186.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">2.20 us</text>
+  <text x="370.0" y="186.0" text-anchor="end" font-size="10.6" font-weight="700" fill="#1f2328">2.22 us</text>
   <rect x="16.0" y="191.5" width="354.0" height="10.0" rx="3" fill="#eaeef2"/>
   <rect x="16.0" y="191.5" width="354.0" height="10.0" rx="3" fill="#b45309"/>
   <rect x="16.0" y="228.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="193.0" y="242.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">99.3% of C -O3 · 4.75x faster vs Linux mmap</text>
+  <text x="193.0" y="242.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">1.00x faster vs C -O3 · 4.82x faster vs Linux mmap</text>
 </svg>
