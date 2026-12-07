@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 31 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 47 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_amir_compute_interproc/1]).
 
@@ -851,6 +851,439 @@ end, case (Edges =:= nil orelse Edges =:= []) of
     false -> xav_amir_mv_min_fix(Edges, Mvmap, al_wrap((2 + al_wrap((3 * Nf)))))
 end, Icache}.
 
+%% True when transfer target `lbl` is a function of the dump that reads x9 on entry: fn-entries holds the key
+%% newline + `lbl` (xav-a64-env-fix; no function label starts with a newline, and a stray key could only add checks).
+% local
+% -spec xav_a64_env_fn_p(any(), xai_str_set()) -> boolean().
+xav_a64_env_fn_p(Lbl, Env) ->
+    (is_list(Lbl) andalso maps:is_key(("\n" ++ Lbl), Env)).
+
+%% True when `ins` may read GPR x9: as a value operand (xav-a64-gpr-val-read-mask), a memory base or index register, or
+%% by a direct transfer to a function of `env` that reads x9 on entry.
+% local
+% -spec xav_a64_x9_read_p(list(), xai_str_set()) -> boolean().
+xav_a64_x9_read_p(Ins, Env) ->
+    Op = al_car(Ins),
+    case (not ((xav_a64_gpr_val_read_mask(Ins) band 512) =:= 0)) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case Op of
+                AlCase_1 when AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldr-w'; AlCase_1 =:= 'ldrsw-x'; AlCase_1 =:= 'ldr-h'; AlCase_1 =:= 'ldrsh-x'; AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldrsb-x'; AlCase_1 =:= 'ldr-d'; AlCase_1 =:= 'ldr-s'; AlCase_1 =:= 'ldr-q'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldur-w'; AlCase_1 =:= 'ldursw-x'; AlCase_1 =:= 'ldur-h'; AlCase_1 =:= 'ldursh-x'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldursb-x'; AlCase_1 =:= 'ldur-d'; AlCase_1 =:= 'ldur-s'; AlCase_1 =:= 'ldur-q'; AlCase_1 =:= 'ldar-x'; AlCase_1 =:= 'ldar-w'; AlCase_1 =:= 'ldar-h'; AlCase_1 =:= 'ldar-b'; AlCase_1 =:= 'ldaxr-x'; AlCase_1 =:= 'ldaxr-w'; AlCase_1 =:= 'ldaxr-h'; AlCase_1 =:= 'ldaxr-b'; AlCase_1 =:= 'str-x'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'str-d'; AlCase_1 =:= 'str-s'; AlCase_1 =:= 'str-q'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'stur-b'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'stur-s'; AlCase_1 =:= 'stur-q'; AlCase_1 =:= 'stlr-x'; AlCase_1 =:= 'stlr-w'; AlCase_1 =:= 'stlr-h'; AlCase_1 =:= 'stlr-b' -> (al_nth(2, Ins) =:= 9);
+                AlCase_2 when AlCase_2 =:= 'ldr-rx'; AlCase_2 =:= 'ldr-rw'; AlCase_2 =:= 'ldrsw-rx'; AlCase_2 =:= 'ldr-rh'; AlCase_2 =:= 'ldrsh-rx'; AlCase_2 =:= 'ldr-rb'; AlCase_2 =:= 'ldrsb-rx'; AlCase_2 =:= 'ldr-rd'; AlCase_2 =:= 'ldr-rs'; AlCase_2 =:= 'ldr-rq'; AlCase_2 =:= 'str-rx'; AlCase_2 =:= 'str-rw'; AlCase_2 =:= 'str-rh'; AlCase_2 =:= 'str-rb'; AlCase_2 =:= 'str-rd'; AlCase_2 =:= 'str-rs'; AlCase_2 =:= 'str-rq' -> ((al_nth(2, Ins) =:= 9) orelse (al_nth(3, Ins) =:= 9));
+                AlCase_3 when AlCase_3 =:= 'stp-pre'; AlCase_3 =:= 'stp-off'; AlCase_3 =:= 'stp-d-off'; AlCase_3 =:= 'stp-q-off'; AlCase_3 =:= 'ldp-post'; AlCase_3 =:= 'ldp-off'; AlCase_3 =:= 'ldp-d-off'; AlCase_3 =:= 'ldp-q-off'; AlCase_3 =:= 'stlxr-x'; AlCase_3 =:= 'stlxr-w'; AlCase_3 =:= 'stlxr-h'; AlCase_3 =:= 'stlxr-b'; AlCase_3 =:= 'casal-x'; AlCase_3 =:= 'casal-w'; AlCase_3 =:= 'casal-h'; AlCase_3 =:= 'casal-b'; AlCase_3 =:= 'ldaddal-x'; AlCase_3 =:= 'ldaddal-w'; AlCase_3 =:= 'ldaddal-h'; AlCase_3 =:= 'ldaddal-b'; AlCase_3 =:= 'swpal-x'; AlCase_3 =:= 'swpal-w'; AlCase_3 =:= 'swpal-h'; AlCase_3 =:= 'swpal-b'; AlCase_3 =:= 'ldsetal-x'; AlCase_3 =:= 'ldsetal-w'; AlCase_3 =:= 'ldclral-x'; AlCase_3 =:= 'ldclral-w' -> (al_nth(3, Ins) =:= 9);
+                AlCase_4 when AlCase_4 =:= b; AlCase_4 =:= bl -> xav_a64_env_fn_p(al_nth(1, Ins), Env);
+                AlCase_5 when AlCase_5 =:= bcond; AlCase_5 =:= cbz; AlCase_5 =:= cbnz -> xav_a64_env_fn_p(al_nth(2, Ins), Env);
+                AlCase_6 when AlCase_6 =:= tbz; AlCase_6 =:= tbnz -> xav_a64_env_fn_p(al_nth(3, Ins), Env);
+                _ -> nil
+            end
+    end.
+
+%% Frame slot (x29-relative byte offset, at least -4096) a store `ins` spills x9 into (`stur-x 9 29 off`, or x9 in an
+%% `stp-off` pair through x29), else -1000000: a spill the same block restores untouched (xav-a64-x9-restored-p) only
+%% saves x9 around a call (the compiler's slow-path allocation spills) and reads no environment.
+% local
+% -spec xav_a64_x9_spill_slot(list()) -> integer().
+xav_a64_x9_spill_slot(Ins) ->
+    Op = al_car(Ins),
+    case (((Op =:= 'stur-x') orelse (Op =:= 'str-x')) andalso
+        (al_nth(1, Ins) =:= 9) andalso
+        (al_nth(2, Ins) =:= 29) andalso
+        al_truthy(fixnump(al_nth(3, Ins)))) of
+        true -> al_nth(3, Ins);
+        false -> case ((Op =:= 'stp-off') andalso
+            (al_nth(3, Ins) =:= 29) andalso
+            al_truthy(fixnump(al_nth(4, Ins))) andalso
+            (not (al_nth(1, Ins) =:= al_nth(2, Ins)))) of
+            true -> case (al_nth(1, Ins) =:= 9) of
+                true -> al_wrap((8 * al_nth(4, Ins)));
+                false -> case (al_nth(2, Ins) =:= 9) of
+                    true -> al_wrap((al_wrap((8 * al_nth(4, Ins))) + 8));
+                    false -> -1000000
+                end
+            end;
+            false -> -1000000
+        end
+    end.
+
+%% Frame byte range `(lo . hi)` accessed through x29 by a 64-bit or pair load/store `ins` (`nil` for any other op):
+%% used by xav-a64-x9-restore-idx to verify that nothing between an x9 save and its reload aliases or reads `slot`.
+% local
+% -spec xav_a64_x29_slot_range(list()) -> any().
+xav_a64_x29_slot_range(Ins) ->
+    Op = al_car(Ins),
+    case (((Op =:= 'ldur-x') orelse
+            (Op =:= 'ldr-x') orelse
+            (Op =:= 'ldur-d') orelse
+            (Op =:= 'ldr-d') orelse
+            (Op =:= 'stur-x') orelse
+            (Op =:= 'str-x') orelse
+            (Op =:= 'stur-d') orelse
+            (Op =:= 'str-d')) andalso
+        (al_nth(2, Ins) =:= 29) andalso
+        al_truthy(fixnump(al_nth(3, Ins)))) of
+        true -> al_cons(al_nth(3, Ins), al_wrap((al_nth(3, Ins) + 8)));
+        false -> case (((Op =:= 'ldp-off') orelse
+                (Op =:= 'ldp-d-off') orelse
+                (Op =:= 'stp-off') orelse
+                (Op =:= 'stp-d-off')) andalso
+            (al_nth(3, Ins) =:= 29) andalso
+            al_truthy(fixnump(al_nth(4, Ins)))) of
+            true -> Lo = al_wrap((8 * al_nth(4, Ins))),
+            al_cons(Lo, al_wrap((Lo + 16)));
+            false -> nil
+        end
+    end.
+
+%% True when `ins` is any AArch64 memory load or store instruction (other than the safe x29 64-bit/pair forms checked
+%% separately): rejecting all other memory ops inside an x9 save/reload window blocks partial-width loads/stores and
+%% pre-aliased-base reads of `slot`.
+% local
+% -spec xav_a64_any_mem_p(list()) -> boolean().
+xav_a64_any_mem_p(Ins) ->
+    case al_car(Ins) of
+        AlCase_1 when AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldr-w'; AlCase_1 =:= 'ldrsw-x'; AlCase_1 =:= 'ldr-h'; AlCase_1 =:= 'ldrsh-x'; AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldrsb-x'; AlCase_1 =:= 'ldr-d'; AlCase_1 =:= 'ldr-s'; AlCase_1 =:= 'ldr-q'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldur-w'; AlCase_1 =:= 'ldursw-x'; AlCase_1 =:= 'ldur-h'; AlCase_1 =:= 'ldursh-x'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldursb-x'; AlCase_1 =:= 'ldur-d'; AlCase_1 =:= 'ldur-s'; AlCase_1 =:= 'ldur-q'; AlCase_1 =:= 'ldr-rx'; AlCase_1 =:= 'ldr-rw'; AlCase_1 =:= 'ldrsw-rx'; AlCase_1 =:= 'ldr-rh'; AlCase_1 =:= 'ldrsh-rx'; AlCase_1 =:= 'ldr-rb'; AlCase_1 =:= 'ldrsb-rx'; AlCase_1 =:= 'ldr-rd'; AlCase_1 =:= 'ldr-rs'; AlCase_1 =:= 'ldr-rq'; AlCase_1 =:= 'ldp-post'; AlCase_1 =:= 'ldp-off'; AlCase_1 =:= 'ldp-d-off'; AlCase_1 =:= 'ldp-q-off'; AlCase_1 =:= 'str-x'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'str-d'; AlCase_1 =:= 'str-s'; AlCase_1 =:= 'str-q'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'stur-b'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'stur-s'; AlCase_1 =:= 'stur-q'; AlCase_1 =:= 'str-rx'; AlCase_1 =:= 'str-rw'; AlCase_1 =:= 'str-rh'; AlCase_1 =:= 'str-rb'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq'; AlCase_1 =:= 'stp-pre'; AlCase_1 =:= 'stp-off'; AlCase_1 =:= 'stp-d-off'; AlCase_1 =:= 'stp-q-off'; AlCase_1 =:= 'ldar-x'; AlCase_1 =:= 'ldar-w'; AlCase_1 =:= 'ldar-h'; AlCase_1 =:= 'ldar-b'; AlCase_1 =:= 'ldaxr-x'; AlCase_1 =:= 'ldaxr-w'; AlCase_1 =:= 'ldaxr-h'; AlCase_1 =:= 'ldaxr-b'; AlCase_1 =:= 'stlr-x'; AlCase_1 =:= 'stlr-w'; AlCase_1 =:= 'stlr-h'; AlCase_1 =:= 'stlr-b'; AlCase_1 =:= 'stlxr-x'; AlCase_1 =:= 'stlxr-w'; AlCase_1 =:= 'stlxr-h'; AlCase_1 =:= 'stlxr-b'; AlCase_1 =:= 'casal-x'; AlCase_1 =:= 'casal-w'; AlCase_1 =:= 'casal-h'; AlCase_1 =:= 'casal-b'; AlCase_1 =:= 'ldaddal-x'; AlCase_1 =:= 'ldaddal-w'; AlCase_1 =:= 'ldaddal-h'; AlCase_1 =:= 'ldaddal-b'; AlCase_1 =:= 'swpal-x'; AlCase_1 =:= 'swpal-w'; AlCase_1 =:= 'swpal-h'; AlCase_1 =:= 'swpal-b'; AlCase_1 =:= 'ldsetal-x'; AlCase_1 =:= 'ldsetal-w'; AlCase_1 =:= 'ldclral-x'; AlCase_1 =:= 'ldclral-w' -> true;
+        _ -> nil
+    end.
+
+%% Instruction index in `imap[i..e)` of the matching reload of x9 from frame slot `slot` (x29-relative), or -1 when
+%% not cleanly restored: rejects any overlapping x29 load/store, any other memory op (blocking partial-width and
+%% aliased-x29 accesses to `slot`), any x9 read, any x29 write/alias, rt_tail_guard, or control-flow op in between.
+% local
+% -spec xav_a64_x9_restore_idx(list(), integer(), integer(), integer(), xai_str_set()) -> integer().
+xav_a64_x9_restore_idx(Imap, I, E, Slot, Env) ->
+    case (I >= E) of
+        true -> -1;
+        false ->
+            Ins = al_at(Imap, I),
+            Op = al_car(Ins),
+            Rng = xav_a64_x29_slot_range(Ins),
+            Lo = case (is_list(Rng) andalso Rng =/= []) of
+                true -> al_car(Rng);
+                false -> -1000000
+            end,
+            Hi = case (is_list(Rng) andalso Rng =/= []) of
+                true -> al_cdr(Rng);
+                false -> -1000000
+            end,
+            case (((Op =:= 'ldur-x') orelse (Op =:= 'ldr-x')) andalso
+                (al_nth(1, Ins) =:= 9) andalso
+                (Lo =:= Slot)) of
+                true -> I;
+                false -> case ((Op =:= 'ldp-off') andalso
+                    (al_nth(1, Ins) =:= 9) andalso
+                    (not (al_nth(2, Ins) =:= 9)) andalso
+                    (Lo =:= Slot)) of
+                    true -> I;
+                    false -> case ((Op =:= 'ldp-off') andalso
+                        (al_nth(2, Ins) =:= 9) andalso
+                        (not (al_nth(1, Ins) =:= 9)) andalso
+                        (al_wrap((Lo + 8)) =:= Slot)) of
+                        true -> I;
+                        false -> case ((is_list(Rng) andalso Rng =/= []) andalso (Lo < al_wrap((Slot + 8))) andalso (Hi > Slot)) of
+                            true -> -1;
+                            false -> case ((not (is_list(Rng) andalso Rng =/= [])) andalso al_truthy(xav_a64_any_mem_p(Ins))) of
+                                true -> -1;
+                                false -> case ((not (is_list(Rng) andalso Rng =/= [])) andalso
+                                    (not ((xav_a64_gpr_val_read_mask(Ins) band xav_bit(29)) =:= 0))) of
+                                    true -> -1;
+                                    false -> case al_truthy(xav_a64_x9_read_p(Ins, Env)) of
+                                        true -> -1;
+                                        false -> case ((Op =:= 'adr-lbl') andalso (al_nth(1, Ins) =:= 10)) of
+                                            true -> -1;
+                                            false -> case (((Op =:= b) orelse (Op =:= bl)) andalso (al_nth(1, Ins) =:= "rt_tail_guard")) of
+                                                true -> -1;
+                                                false -> case (not ((xav_a64_gpr_write_mask(Ins) band xav_bit(29)) =:= 0)) of
+                                                    true -> -1;
+                                                    false -> case ((Op =:= lbl) orelse
+                                                        (Op =:= b) orelse
+                                                        (Op =:= br) orelse
+                                                        (Op =:= ret) orelse
+                                                        (Op =:= bcond) orelse
+                                                        (Op =:= cbz) orelse
+                                                        (Op =:= cbnz) orelse
+                                                        (Op =:= tbz) orelse
+                                                        (Op =:= tbnz)) of
+                                                        true -> -1;
+                                                        false -> xav_a64_x9_restore_idx(Imap, al_wrap((I + 1)), E, Slot, Env)
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% x9 effect of the instructions `imap[i..e)` of a block: 1 when one may read the x9 the block was entered with
+%% (xav-a64-x9-read-p, or a rt_tail_guard transfer while x10 holds a same-block `adr-lbl` of an x9 reader, `x10e`),
+%% 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block is treated
+%% as a pass-through (jumping past the matching reload so any subsequent read of x9 is still detected).
+% local
+% -spec xav_a64_x9_blk_eff(list(), integer(), integer(), xai_str_set(), boolean()) -> integer().
+xav_a64_x9_blk_eff(Imap, I, E, Env, X10e) ->
+    case (I >= E) of
+        true -> 0;
+        false ->
+            Ins = al_at(Imap, I),
+            Op = al_car(Ins),
+            Wm = xav_a64_gpr_write_mask(Ins),
+            Sl = xav_a64_x9_spill_slot(Ins),
+            Ri = case (Sl >= -4096) of
+                true -> xav_a64_x9_restore_idx(Imap, al_wrap((I + 1)), E, Sl, Env);
+                false -> -1
+            end,
+            case (Ri >= 0) of
+                true -> xav_a64_x9_blk_eff(Imap, al_wrap((Ri + 1)), E, Env, X10e);
+                false -> case (al_truthy(xav_a64_x9_read_p(Ins, Env)) orelse
+                    (al_truthy(X10e) andalso
+                        ((Op =:= b) orelse (Op =:= bl)) andalso
+                        (al_nth(1, Ins) =:= "rt_tail_guard"))) of
+                    true -> 1;
+                    false -> case (not ((Wm band 512) =:= 0)) of
+                        true -> 2;
+                        false -> xav_a64_x9_blk_eff(
+                            Imap,
+                            al_wrap((I + 1)),
+                            E,
+                            Env,
+                            case ((Op =:= 'adr-lbl') andalso (al_nth(1, Ins) =:= 10)) of
+                                true -> xav_a64_env_fn_p(al_nth(2, Ins), Env);
+                                false -> case (not ((Wm band 1024) =:= 0)) of
+                                    true -> nil;
+                                    false -> X10e
+                                end
+                            end
+                        )
+                    end
+                end
+            end
+    end.
+
+%% CFG successors of block `b` (of `nb`, `bmap` holding `(s . e)` ranges) for the x9 liveness pre-pass: its local branch
+%% targets and fallthrough, the jump-table arms `jt` after a `br` (a `br` outside a verified dispatch leaves the
+%% function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
+% local
+% -spec xav_a64_x9_succs(list(), list(), integer(), integer(), xai_str_int_map(), list(), list()) -> list().
+xav_a64_x9_succs(Imap, Bmap, B, Nb, L2b, Addr, Jt) ->
+    Ins = al_at(Imap, al_wrap((al_cdr(al_at(Bmap, B)) - 1))),
+    Op = al_car(Ins),
+    Tl = case Op of
+        b -> al_nth(1, Ins);
+        AlCase_1 when AlCase_1 =:= bcond; AlCase_1 =:= cbz; AlCase_1 =:= cbnz -> al_nth(2, Ins);
+        AlCase_2 when AlCase_2 =:= tbz; AlCase_2 =:= tbnz -> al_nth(3, Ins);
+        _ -> nil
+    end,
+    Tb = case ((not (Tl =:= nil orelse Tl =:= [])) andalso maps:is_key(xav_lbl_key(Tl), L2b)) of
+        true -> [maps:get(xav_lbl_key(Tl), L2b, nil)];
+        false -> nil
+    end,
+    Fall = case (al_wrap((B + 1)) < Nb) of
+        true -> [al_wrap((B + 1))];
+        false -> nil
+    end,
+    (Addr ++ case Op of
+    b -> Tb;
+    AlCase_3 when AlCase_3 =:= bcond; AlCase_3 =:= cbz; AlCase_3 =:= cbnz; AlCase_3 =:= tbz; AlCase_3 =:= tbnz -> (Tb ++ Fall);
+    br -> Jt;
+    AlCase_4 when AlCase_4 =:= ret; AlCase_4 =:= brk -> nil;
+    _ -> Fall
+end).
+
+%% Blocks of the jump-table arm labels of the function's table metadata `jtbls` (`(xjtbl_* lbl ...)` lists).
+% local
+% -spec xav_a64_jt_blks(any(), xai_str_int_map(), list()) -> list().
+xav_a64_jt_blks(Jtbls, L2b, Acc) ->
+    case (not (is_list(Jtbls) andalso Jtbls =/= [])) of
+        true -> Acc;
+        false ->
+            xav_a64_jt_blks(
+                al_cdr(Jtbls),
+                L2b,
+                case al_pairp(al_car(Jtbls)) of
+                    true ->
+                        xav_list_fold(
+                            fun(A, L) -> case maps:is_key(xav_lbl_key(L), L2b) of
+                                    true -> al_cons(maps:get(xav_lbl_key(L), L2b, nil), A);
+                                    false -> A
+                                end end,
+                            Acc,
+                            al_cdr(al_car(Jtbls))
+                        );
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Blocks of the local labels that `adr-lbl` / `adr-lbl-add` in `imap[i..n)` take the address of.
+% local
+% -spec xav_a64_addr_blks(list(), integer(), integer(), xai_str_int_map(), list()) -> list().
+xav_a64_addr_blks(Imap, I, N, L2b, Acc) ->
+    case (I >= N) of
+        true -> Acc;
+        false ->
+            Ins = al_at(Imap, I),
+            xav_a64_addr_blks(
+                Imap,
+                al_wrap((I + 1)),
+                N,
+                L2b,
+                case (((al_car(Ins) =:= 'adr-lbl') orelse (al_car(Ins) =:= 'adr-lbl-add')) andalso
+                    maps:is_key(xav_lbl_key(al_nth(2, Ins)), L2b)) of
+                    true -> al_cons(maps:get(xav_lbl_key(al_nth(2, Ins)), L2b, nil), Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% One backward pass of the x9 liveness of a function: the blocks from `b` down to 0 joining `live` (a set), returning
+%% `(values live changed)`.
+% local
+% -spec xav_a64_x9_pass(list(), integer(), xai_str_set(), xai_int_set(), boolean()) -> {xai_int_set(), boolean()}.
+xav_a64_x9_pass(Cfg, B, Env, Live, Changed) ->
+    case (B < 0) of
+        true -> {values, Live, Changed};
+        false ->
+            Imap = al_nth(0, Cfg),
+            Bmap = al_nth(1, Cfg),
+            Nb = al_nth(2, Cfg),
+            L2b = al_nth(3, Cfg),
+            Addr = al_nth(4, Cfg),
+            Jt = al_nth(5, Cfg),
+            Eff = case maps:is_key(B, Live) of
+                true -> 3;
+                false -> xav_a64_x9_blk_eff(Imap, al_car(al_at(Bmap, B)), al_cdr(al_at(Bmap, B)), Env, nil)
+            end,
+            On = case (Eff =:= 1) of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Eff =:= 0) of
+                        true ->
+                            xav_list_fold(
+                                fun(Acc, Sb) -> case Acc of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            maps:is_key(Sb, Live)
+                                    end end,
+                                nil,
+                                xav_a64_x9_succs(Imap, Bmap, B, Nb, L2b, Addr, Jt)
+                            );
+                        false -> nil
+                    end
+            end,
+            case ((not (Eff =:= 3)) andalso al_truthy(On)) of
+                true -> xav_a64_x9_pass(Cfg, al_wrap((B - 1)), Env, al_put(Live, B, true), true);
+                false -> xav_a64_x9_pass(Cfg, al_wrap((B - 1)), Env, Live, Changed)
+            end
+    end.
+
+%% True when the function of `cfg` (xav-a64-x9-cfg) may read the x9 it was entered with on some path (backward passes
+%% until no block changes; a pass budget `k` that runs out answers t, fail closed).
+% local
+% -spec xav_a64_x9_live_in_p(list(), xai_str_set(), xai_int_set(), integer()) -> boolean().
+xav_a64_x9_live_in_p(Cfg, Env, Live, K) ->
+    {values, Nlive, Ch} = xav_a64_x9_pass(Cfg, al_wrap((al_nth(2, Cfg) - 1)), Env, Live, nil),
+    case maps:is_key(0, Nlive) of
+        true -> true;
+        false -> case (not al_truthy(Ch)) of
+            true -> nil;
+            false -> case (K > 0) of
+                true -> xav_a64_x9_live_in_p(Cfg, Env, Nlive, al_wrap((K - 1)));
+                false -> true
+            end
+        end
+    end.
+
+%% Liveness CFG `(imap bmap nb l2b addr jt)` of the function entry `fe`, or nil when it is malformed or fails the
+%% operand pre-check (xav-a64-verify-fn rejects it then).
+% local
+% -spec xav_a64_x9_cfg(any()) -> list().
+xav_a64_x9_cfg(Fe) ->
+    case (not ((is_list(Fe) andalso Fe =/= []) andalso
+        (xav_list_len(Fe) >= 5) andalso
+        is_list(al_nth(0, Fe)) andalso
+        al_pairp(al_nth(4, Fe)))) of
+        true -> nil;
+        false ->
+            Insts = al_nth(4, Fe),
+            Imap = al_apply(vec, Insts),
+            N = al_len(Imap),
+            case (not (xav_a64_precheck_loop(Imap, 0, N, nil, al_nth(0, Fe)) =:= "")) of
+                true -> nil;
+                false ->
+                    Ix = xav_a64_index_loop(Insts, 0, 0, 0, nil, nil, #{}, #{}),
+                    Bmap = al_apply(vec, al_nth(0, Ix)),
+                    L2b = al_nth(1, Ix),
+                    [
+                        Imap,
+                        Bmap,
+                        al_len(Bmap),
+                        L2b,
+                        xav_a64_addr_blks(Imap, 0, N, L2b, nil),
+                        xav_a64_jt_blks(
+                            case (xav_list_len(Fe) >= 6) of
+                                true -> al_nth(5, Fe);
+                                false -> nil
+                            end,
+                            L2b,
+                            nil
+                        )
+                    ]
+            end
+    end.
+
+%% One round of the inter-procedural x9 summary: mark in `env` (xav-a64-env-fn-p) every function of `cfgs` (`(name . cfg)` pairs)
+%% that reads x9 on entry, transfers to such a function included; `(values env changed)`.
+% local
+% -spec xav_a64_env_round(list(), xai_str_set(), boolean()) -> {xai_str_set(), boolean()}.
+xav_a64_env_round(Cfgs, Env, Changed) ->
+    case (Cfgs =:= nil orelse Cfgs =:= []) of
+        true -> {values, Env, Changed};
+        false ->
+            Nm = al_car(al_car(Cfgs)),
+            Cfg = al_cdr(al_car(Cfgs)),
+            case ((Cfg =:= nil orelse Cfg =:= []) orelse
+                al_truthy(xav_a64_env_fn_p(Nm, Env)) orelse
+                (not al_truthy(xav_a64_x9_live_in_p(Cfg, Env, #{}, al_wrap((al_nth(2, Cfg) + 2)))))) of
+                true -> xav_a64_env_round(al_cdr(Cfgs), Env, Changed);
+                false -> xav_a64_env_round(al_cdr(Cfgs), al_put(Env, ("\n" ++ Nm), true), true)
+            end
+    end.
+
+%% Function entries `entries` of dump functions `fents` marked (xav-a64-env-fn-p) for each function that reads x9 (its closure
+%% environment) on entry, a least fixed point over direct and tail transfers bounded by `k` rounds. A function that
+%% loads through or computes from its entry x9 is found in the first round; a summary that has not converged can only
+%% miss functions that merely forward x9 to a reader, whose own forwarding transfer then fails xav-a64-sink-err, so it
+%% never accepts more.
+% local
+% -spec xav_a64_env_fix(any(), xai_str_set(), integer()) -> xai_str_set().
+xav_a64_env_fix(Fents, Entries, K) ->
+    xav_a64_env_fix_loop(
+        xav_list_fold(
+            fun(Acc, Fe) -> al_cons(al_cons(al_car(Fe), xav_a64_x9_cfg(Fe)), Acc) end,
+            nil,
+            case (is_list(Fents) andalso Fents =/= []) of
+                true -> Fents;
+                false -> nil
+            end
+        ),
+        Entries,
+        K
+    ).
+
+%% Iterate xav-a64-env-round from `env` until no function changes or `k` rounds ran.
+% local
+% -spec xav_a64_env_fix_loop(list(), xai_str_set(), integer()) -> xai_str_set().
+xav_a64_env_fix_loop(Cfgs, Env, K) ->
+    {values, Env2, Ch} = xav_a64_env_round(Cfgs, Env, nil),
+    case (al_truthy(Ch) andalso (K > 0)) of
+        true -> xav_a64_env_fix_loop(Cfgs, Env2, al_wrap((K - 1)));
+        false -> Env2
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -886,6 +1319,12 @@ al_put({al_vec, L}, I, V) ->
     {Prefix, [_ | Suffix]} = lists:split(K, L),
     {al_vec, Prefix ++ [V | Suffix]}.
 
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of
         true -> lists:nth(I + 1, L);
@@ -907,6 +1346,11 @@ al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
 al_str(X) when is_atom(X) -> atom_to_list(X);
 al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 
 al_null(nil) -> true;
 al_null([]) -> true;

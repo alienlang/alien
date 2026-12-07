@@ -1897,8 +1897,14 @@ pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: XaiAmirSt, fn
                 num,
                 al_at(st, 13)
             );
+            let nstc = xav_amir_st_cfi(
+                nst,
+                ((al_at(st, 14) & (17347372908544 ^ -1)) | 205589569),
+                ((al_at(st, 15) & 4294967295) & (264703943 ^ -1)),
+                al_at(st, 16)
+            );
             if (derr == "") {
-                (true, nst, catch_edges, None)
+                (true, nstc, catch_edges, None)
             } else {
                 (None, st, catch_edges, concat(fn_name, "@", idx.to_string(), ": ", derr))
             }
@@ -1951,6 +1957,7 @@ pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: XaiAmirSt, fn
             xav_amir_exec_blk(al_wrap((idx + 1)), end, imap, st, fn_name, meta_ngc, is_jtbl, jinfo, next_tail_k, l2b, rt_tbls, code_lbls, catch_edges, ins, cur_vk, cur_aux, cur_nfx, lrip, need_ubnd, jspan_map)
         } else {
             let is_last = (idx == al_wrap((end - 1)));
+            let pins = (if lrip.is_none() { prev_ins } else { xav_amir_lrip_prev(ins, prev_ins, lrip) });
             let jberr = if (pairp(jinfo) && (idx == head(jinfo))) {
                 xav_amir_jtbl_bounds_err(ins, st, xav_i1(jinfo), xav_i2(jinfo), fn_name, idx)
             } else {
@@ -1959,12 +1966,17 @@ pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: XaiAmirSt, fn
             if (!(jberr == "")) {
                 (None, st, catch_edges, jberr)
             } else {
-                let (ok, nst0, err) = xav_amir_step_inst(ins, (if lrip.is_none() { prev_ins } else { xav_amir_lrip_prev(ins, prev_ins, lrip) }), prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, (if al_truthy(&(is_last)) { is_jtbl } else { None }), l2b, rt_tbls, code_lbls);
-                if ok.is_none() {
-                    (None, st, catch_edges, err)
+                let (ok, nst0, err) = xav_amir_step_inst(ins, pins, prev_vk, prev_aux, prev_nfx, st, fn_name, idx, meta_ngc, (if al_truthy(&(is_last)) { is_jtbl } else { None }), l2b, rt_tbls, code_lbls);
+                if (ok.is_none() ||
+                    (!(xav_amir_cfi_sink_err(ins, st, (if al_truthy(&(is_last)) { is_jtbl } else { None })) == ""))) {
+                    (None, st, catch_edges, if ok.is_none() {
+                        err
+                    } else {
+                        concat(fn_name, "@", idx.to_string(), ": ", xav_amir_cfi_sink_err(ins, st, (if al_truthy(&(is_last)) { is_jtbl } else { None })))
+                    })
                 } else {
                     let nst1 = (if ((al_at(nst0, 10)).len() == 0) { nst0 } else { xav_amir_llbl_raw_st(nst0) });
-                    let nst = if (!al_truthy(&(need_ubnd))) {
+                    let nstu = if (!al_truthy(&(need_ubnd))) {
                         nst1
                     } else {
                         {
@@ -1993,6 +2005,7 @@ pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: XaiAmirSt, fn
                             }
                         }
                     };
+                    let nst = xav_amir_cfi_step(ins, pins, st, nstu, l2b, code_lbls);
                     let (tok, ce1, terr) = if ((al_at(st, 10)).len() == 0) {
     (true, catch_edges, "")
 } else {
@@ -2008,21 +2021,24 @@ pub fn xav_amir_exec_blk(idx: i64, end: i64, imap: XaiInstVec, st: XaiAmirSt, fn
                                 cons(
                                     l2b.get(xav_lbl_key(xav_i2(ins))),
                                     xav_amir_handler_st(
-                                        xav_amir_mk_st(
-                                            al_at(nst, 0),
-                                            al_at(nst, 1),
-                                            al_at(nst, 2),
-                                            al_at(nst, 3),
-                                            al_at(nst, 4),
-                                            al_at(nst, 5),
-                                            xav_rslots_drop_fx(al_at(nst, 6)),
-                                            al_at(nst, 7),
-                                            al_at(nst, 8),
-                                            al_at(nst, 9),
-                                            al_at(nst, 10),
-                                            al_at(nst, 11),
-                                            al_at(nst, 12),
-                                            al_at(nst, 13)
+                                        xav_amir_st_cfi_of(
+                                            xav_amir_mk_st(
+                                                al_at(nst, 0),
+                                                al_at(nst, 1),
+                                                al_at(nst, 2),
+                                                al_at(nst, 3),
+                                                al_at(nst, 4),
+                                                al_at(nst, 5),
+                                                xav_rslots_drop_fx(al_at(nst, 6)),
+                                                al_at(nst, 7),
+                                                al_at(nst, 8),
+                                                al_at(nst, 9),
+                                                al_at(nst, 10),
+                                                al_at(nst, 11),
+                                                al_at(nst, 12),
+                                                al_at(nst, 13)
+                                            ),
+                                            nst
                                         ),
                                         al_at(st, 0),
                                         (if ((al_at(st, 10)).len() == 0) { None } else { al_map_get_or(al_at(st, 10), 35, None) })
@@ -2058,8 +2074,10 @@ fn xav_amir_jtbl_lrip_p(lrip: Vec<Val>, r: i64) -> bool {
 }
 
 /// Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
-/// still holds a same-block `lea-rip` of a jump table must index inside that table's span, and a rt_tail_guard
-/// transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err). "" or why.
+/// still holds a same-block `lea-rip` of a jump table must index inside that table's span, a rt_tail_guard
+/// transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a transfer into
+/// a closure body passes it a guarded closure environment in r10 (xav-amir-cfi-env-err), and a decremented fuel store
+/// has the exact fuel tick shape (xav-amir-fuel-tick-err; a forged value is refused by xav-amir-cfi-sink-err). "" or why.
 // local
 fn xav_amir_pre_step_err(ins: Vec<Val>, op: i64, st: XaiAmirSt, imap: XaiInstVec, lrip: Vec<Val>, jspan_map: XaiStrIntMap, rt_tbls: Vec<Val>, fn_name: String, idx: i64) -> String {
     if ((op == 44) && (!lrip.is_none())) {
@@ -2081,8 +2099,17 @@ fn xav_amir_pre_step_err(ins: Vec<Val>, op: i64, st: XaiAmirSt, imap: XaiInstVec
         concat(fn_name, "@", idx.to_string(), ": unscaled SIB load from a jump table")
     } else if (((op == 7) || (op == 8) || (op == 9)) &&
         (xav_i1(ins) == "rt_tail_guard") &&
-        (!(xav_cd_dead(al_at(st, 13)) == 0))) {
+        (!(xav_cd_dead(al_at(st, 13)) == 0)) &&
+        (!(xav_amir_tg_clob_err(st, imap, rt_tbls, fn_name, idx) == ""))) {
         xav_amir_tg_clob_err(st, imap, rt_tbls, fn_name, idx)
+    } else if (((op == 5) || (op == 6) || (op == 7) || (op == 8) || (op == 9) || (op == 59) || (op == 60)) &&
+        (!(xav_amir_cfi_env_err(ins, st, imap, rt_tbls, idx) == ""))) {
+        concat(fn_name, "@", idx.to_string(), ": ", xav_amir_cfi_env_err(ins, st, imap, rt_tbls, idx))
+    } else if ((op == 71) &&
+        (xav_i1(ins) == 328) &&
+        al_truthy(&(xav_cfi_has_p(al_at(st, 15), 48, xav_i2(ins)))) &&
+        (!(xav_amir_fuel_tick_err(ins, imap, idx) == ""))) {
+        concat(fn_name, "@", idx.to_string(), ": ", xav_amir_fuel_tick_err(ins, imap, idx))
     } else {
         ""
     }
@@ -2328,28 +2355,31 @@ pub fn xav_amir_make_edges_fx(succs: XaiIntList, st: XaiAmirSt, fall_blk: i64, f
                 } else {
                     al_at(st, 6)
                 };
-                xav_amir_mk_st(
-                    al_at(st, 0),
-                    al_at(st, 1),
-                    nfl,
-                    al_at(st, 3),
-                    al_at(st, 4),
-                    nvk,
-                    nrs,
-                    al_at(st, 7),
-                    naux,
-                    nnfx,
-                    al_at(st, 10),
-                    al_at(st, 11),
-                    al_at(st, 12),
-                    {
-                        let cd = al_at(st, 13);
-                        if (al_truthy(&(do_mv)) && (!((cd & 262) == 0))) {
-                            (cd & (262 ^ -1))
-                        } else {
-                            cd
+                xav_amir_st_cfi_of(
+                    xav_amir_mk_st(
+                        al_at(st, 0),
+                        al_at(st, 1),
+                        nfl,
+                        al_at(st, 3),
+                        al_at(st, 4),
+                        nvk,
+                        nrs,
+                        al_at(st, 7),
+                        naux,
+                        nnfx,
+                        al_at(st, 10),
+                        al_at(st, 11),
+                        al_at(st, 12),
+                        {
+                            let cd = al_at(st, 13);
+                            if (al_truthy(&(do_mv)) && (!((cd & 262) == 0))) {
+                                (cd & (262 ^ -1))
+                            } else {
+                                cd
+                            }
                         }
-                    }
+                    ),
+                    st
                 )
             }
         } else {
@@ -2464,21 +2494,24 @@ pub fn xav_amir_mark_facts(edges: XaiEdgeList, cb: i64, facts: Vec<Val>, acc: Xa
         let ned = if (head(ed) == cb) {
             cons(
                 head(ed),
-                xav_amir_mk_st(
-                    al_at(st, 0),
-                    al_at(st, 1),
-                    al_at(st, 2),
-                    al_at(st, 3),
-                    al_at(st, 4),
-                    al_at(st, 5),
-                    al_at(st, 6),
-                    al_at(st, 7),
-                    al_at(st, 8),
-                    al_at(st, 9),
-                    xav_fpm_put_facts(al_at(st, 10), facts),
-                    al_at(st, 11),
-                    al_at(st, 12),
-                    al_at(st, 13)
+                xav_amir_st_cfi_of(
+                    xav_amir_mk_st(
+                        al_at(st, 0),
+                        al_at(st, 1),
+                        al_at(st, 2),
+                        al_at(st, 3),
+                        al_at(st, 4),
+                        al_at(st, 5),
+                        al_at(st, 6),
+                        al_at(st, 7),
+                        al_at(st, 8),
+                        al_at(st, 9),
+                        xav_fpm_put_facts(al_at(st, 10), facts),
+                        al_at(st, 11),
+                        al_at(st, 12),
+                        al_at(st, 13)
+                    ),
+                    st
                 )
             )
         } else {
@@ -2558,7 +2591,22 @@ fn xav_amir_blk_desc(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist: 
                 ub_reg,
                 ub_lim,
                 xav_amir_fallthrough_catch_ptr_p(imap, s, e),
-                xav_amir_fallthrough_mv_marker_p(imap, s, e, l2b, nb1)
+                xav_amir_fallthrough_mv_marker_p(imap, s, e, l2b, nb1),
+                xav_amir_clo_guard_info(
+                    imap,
+                    s,
+                    e,
+                    l2b,
+                    nb1,
+                    {
+                        let pre = (if (eq_m.len() == 0) { None } else { eq_m.get(b) });
+                        if pairp(pre) {
+                            head(pre)
+                        } else {
+                            None
+                        }
+                    }
+                )
             ])
         }
     }
@@ -2606,10 +2654,15 @@ pub fn xav_amir_wl_loop(wl: XaiIntList, nb: i64, bmap: XaiBlkVec, imap: XaiInstV
                 let nb1 = al_wrap((b + 1));
                 let fx_edges = xav_amir_make_edges_fx(succs, out_st, nb1, al_at(desc, 7), al_at(desc, 8), al_at(desc, 11), al_at(desc, 9), al_at(desc, 10), al_at(desc, 15), al_at(desc, 16), None);
                 let ub_blk = al_at(desc, 12);
-                let ub_edges = if (ub_blk < 0) {
+                let ub_edges0 = if (ub_blk < 0) {
                     fx_edges
                 } else {
                     xav_ubnd_mark_edges(fx_edges, ub_blk, al_at(desc, 13), al_at(desc, 14), None)
+                };
+                let ub_edges = if (al_at(desc, 17)).is_none() {
+                    ub_edges0
+                } else {
+                    xav_amir_mark_clo_edges(ub_edges0, al_at(desc, 17), None)
                 };
                 let all_edges = if ((al_at(out_st, 10)).len() == 0) {
                     (if cedges.is_none() { ub_edges } else { xav_append_fast(ub_edges, cedges) })

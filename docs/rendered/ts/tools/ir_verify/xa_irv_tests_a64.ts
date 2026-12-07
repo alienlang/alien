@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 33 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 36 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3399,6 +3399,801 @@ function xavA64NegVecCases(): readonly unknown[] {
   ];
 }
 
+/**
+ * Negative W7-4 fixtures (W6-A open R3): the sandbox fuel word [x28 + 328] takes only the compiler fuel tick (the
+ * current fuel minus a positive immediate, stored right after its subs-i and right before its b.lt trap), so guest
+ * code can neither reset nor raise its own budget nor run it past zero into a signed wraparound.
+ */
+// local
+function xavA64NegW7FuelCases(): readonly unknown[] {
+  return [
+    [
+      "a64-neg-w7-fuel-const-reset",
+      null,
+      xavA64Dump("xfn_w7a1", [
+        [sym("lbl"), "xfn_w7a1"],
+        [sym("movz"), 16n, 1000n, 0n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("ret")]
+      ]),
+      "sandbox fuel [x28 + 328]"
+    ],
+    [
+      "a64-neg-w7-fuel-increment",
+      null,
+      xavA64Dump("xfn_w7a2", [
+        [sym("lbl"), "xfn_w7a2"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("add-i"), 16n, 16n, 1000n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("ret")]
+      ]),
+      "sandbox fuel [x28 + 328]"
+    ],
+    [
+      "a64-neg-w7-fuel-noop-store",
+      null,
+      xavA64Dump("xfn_w7a3", [
+        [sym("lbl"), "xfn_w7a3"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("ret")]
+      ]),
+      "sandbox fuel [x28 + 328]"
+    ],
+    [
+      "a64-neg-w7-fuel-fp-store",
+      null,
+      xavA64Dump("xfn_w7a4", [[sym("lbl"), "xfn_w7a4"], [sym("str-d"), 0n, 28n, 328n], [sym("ret")]]),
+      "sandbox fuel [x28 + 328]"
+    ],
+    [
+      "a64-neg-w7-fuel-two-copies",
+      null,
+      xavA64Dump("xfn_w7a5", [
+        [sym("lbl"), "xfn_w7a5"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("ldr-x"), 17n, 28n, 328n],
+        [sym("subs-i"), 16n, 16n, 100n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+        [sym("subs-i"), 17n, 17n, 1n],
+        [sym("str-x"), 17n, 28n, 328n],
+        [sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+        [sym("ret")]
+      ]),
+      "sandbox fuel [x28 + 328]"
+    ],
+    [
+      "a64-neg-w7-fuel-tc-alias-store",
+      null,
+      xavA64Dump("xfn_w7a6", [
+        [sym("lbl"), "xfn_w7a6"],
+        [sym("add-i"), 1n, 28n, 328n],
+        [sym("movz"), 16n, 1000n, 0n],
+        [sym("str-x"), 16n, 1n, 0n],
+        [sym("ret")]
+      ]),
+      "sandbox fuel [x28 + 328]"
+    ],
+    [
+      "a64-neg-w7-fuel-sub-zero",
+      null,
+      xavA64Dump("xfn_w7a7", [
+        [sym("lbl"), "xfn_w7a7"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("subs-i"), 16n, 16n, 0n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("ret")]
+      ]),
+      "sandbox fuel [x28 + 328]"
+    ],
+    [
+      "a64-neg-w7-fuel-stale-across-bl",
+      null,
+      xavA64Dump("xfn_w7a8", [
+        [sym("lbl"), "xfn_w7a8"],
+        [sym("stp-pre"), 29n, 30n, 31n, -2n],
+        [sym("mov-rr"), 29n, 31n],
+        [sym("sub-i"), 31n, 31n, 32n],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("subs-i"), 16n, 16n, 1n],
+        [sym("bl"), "rt_b_cons"],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("mov-rr"), 31n, 29n],
+        [sym("ldp-post"), 29n, 30n, 31n, 2n],
+        [sym("ret")]
+      ]),
+      "sandbox fuel [x28 + 328]"
+    ],
+    [
+      "a64-neg-w7-fuel-pair-store",
+      null,
+      xavA64Dump("xfn_w7a9", [[sym("lbl"), "xfn_w7a9"], [sym("stp-off"), 0n, 1n, 28n, 41n], [sym("ret")]]),
+      "forbidden write to private TC slot [x28 + 328]"
+    ],
+    [
+      "a64-neg-w7-fuel-merge-forged",
+      null,
+      xavA64Dump("xfn_w7a10", [
+        [sym("lbl"), "xfn_w7a10"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("cbz"), 0n, ".Lw7f"],
+        [sym("movz"), 16n, 9n, 0n],
+        [sym("lbl"), ".Lw7f"],
+        [sym("subs-i"), 16n, 16n, 1n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+        [sym("ret")]
+      ]),
+      "sandbox fuel [x28 + 328]"
+    ],
+    [
+      "a64-neg-w7-fuel-sub-reg",
+      null,
+      xavA64Dump("xfn_w7a11", [
+        [sym("lbl"), "xfn_w7a11"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("sub-r"), 16n, 16n, 1n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("ret")]
+      ]),
+      "sandbox fuel [x28 + 328]"
+    ],
+    [
+      "a64-neg-w7-fuel-fd-loop-wrap",
+      null,
+      xavA64Dump("xfn_w7a12", [
+        [sym("lbl"), "xfn_w7a12"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("lbl"), ".Lw7l"],
+        [sym("subs-i"), 16n, 16n, 4095n],
+        [sym("cbnz"), 0n, ".Lw7l"],
+        [sym("subs-i"), 16n, 16n, 1n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+        [sym("ret")]
+      ]),
+      "sandbox fuel [x28 + 328] written"
+    ],
+    [
+      "a64-neg-w7-fuel-store-no-trap",
+      null,
+      xavA64Dump("xfn_w7a13", [
+        [sym("lbl"), "xfn_w7a13"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("subs-i"), 16n, 16n, 4095n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("ret")]
+      ]),
+      "not directly followed by the b.lt"
+    ],
+    [
+      "a64-neg-w7-fuel-trap-bogus-label",
+      null,
+      xavA64Dump("xfn_w7a14", [
+        [sym("lbl"), "xfn_w7a14"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("subs-i"), 16n, 16n, 1n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("bcond"), "lt", ".Lw7n"],
+        [sym("ret")],
+        [sym("lbl"), ".Lw7n"],
+        [sym("ret")]
+      ]),
+      "not directly followed by the b.lt"
+    ],
+    [
+      "a64-neg-w7-fuel-sub-not-adjacent",
+      null,
+      xavA64Dump("xfn_w7a15", [
+        [sym("lbl"), "xfn_w7a15"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("subs-i"), 16n, 16n, 1n],
+        [sym("movz"), 0n, 0n, 0n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+        [sym("ret")]
+      ]),
+      "not directly after the subs-i"
+    ],
+    [
+      "a64-neg-w7-fuel-sub-no-flags",
+      null,
+      xavA64Dump("xfn_w7a16", [
+        [sym("lbl"), "xfn_w7a16"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("sub-i"), 16n, 16n, 1n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+        [sym("ret")]
+      ]),
+      "sandbox fuel [x28 + 328] written"
+    ],
+    [
+      "a64-neg-w7-fuel-trap-not-lt",
+      null,
+      xavA64Dump("xfn_w7a17", [
+        [sym("lbl"), "xfn_w7a17"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("subs-i"), 16n, 16n, 1n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("bcond"), "le", "rt_sandbox_fuel_err"],
+        [sym("ret")]
+      ]),
+      "not directly followed by the b.lt"
+    ]
+  ];
+}
+
+/**
+ * Negative W7-4 fixtures (closure environments, the AArch64 X8 port): a function that reads x9 on entry (its closure
+ * environment, an inter-procedural summary) is entered by a direct, conditional or rt_tail_guard transfer only with
+ * a guarded closure in x9.
+ */
+// local
+function xavA64NegW7EnvCases(): readonly unknown[] {
+  return [
+    [
+      "a64-neg-w7-env-direct-tail",
+      null,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_w7e20",
+            0n,
+            32n,
+            true,
+            [[sym("lbl"), "xfn_w7e20"], [sym("movz"), 9n, 4096n, 0n], [sym("b"), "xfn_lam_w7e20"]]
+          ],
+          [
+            "xfn_lam_w7e20",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_lam_w7e20"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("ldur-x"), 0n, 9n, 36n],
+              [sym("and-bm"), 17n, 0n, 0n, 2n],
+              [sym("cmp-i"), 17n, 4n],
+              [sym("bcond"), "ne", ".Lx"],
+              [sym("mov-rr"), 9n, 0n],
+              [sym("ldur-x"), 16n, 0n, 4n],
+              [sym("blr"), 16n],
+              [sym("lbl"), ".Lx"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-w7-env-direct-call",
+      null,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_w7e21",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_w7e21"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("add-i"), 9n, 0n, 64n],
+              [sym("bl"), "xfn_lam_w7e21"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "xfn_lam_w7e21",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_lam_w7e21"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("ldur-x"), 0n, 9n, 36n],
+              [sym("and-bm"), 17n, 0n, 0n, 2n],
+              [sym("cmp-i"), 17n, 4n],
+              [sym("bcond"), "ne", ".Lx"],
+              [sym("mov-rr"), 9n, 0n],
+              [sym("ldur-x"), 16n, 0n, 4n],
+              [sym("blr"), 16n],
+              [sym("lbl"), ".Lx"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-w7-env-cond-tail",
+      null,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_w7e22",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_w7e22"],
+              [sym("movz"), 9n, 4096n, 0n],
+              [sym("cbz"), 0n, "xfn_lam_w7e22"],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "xfn_lam_w7e22",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_lam_w7e22"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("ldur-x"), 0n, 9n, 36n],
+              [sym("and-bm"), 17n, 0n, 0n, 2n],
+              [sym("cmp-i"), 17n, 4n],
+              [sym("bcond"), "ne", ".Lx"],
+              [sym("mov-rr"), 9n, 0n],
+              [sym("ldur-x"), 16n, 0n, 4n],
+              [sym("blr"), 16n],
+              [sym("lbl"), ".Lx"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-w7-env-tailguard-entry",
+      null,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_w7e23",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_w7e23"],
+              [sym("movz"), 9n, 4096n, 0n],
+              [sym("adr-lbl"), 10n, "xfn_lam_w7e23"],
+              [sym("movz"), 11n, 1n, 0n],
+              [sym("b"), "rt_tail_guard"]
+            ]
+          ],
+          [
+            "xfn_lam_w7e23",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_lam_w7e23"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("ldur-x"), 0n, 9n, 36n],
+              [sym("and-bm"), 17n, 0n, 0n, 2n],
+              [sym("cmp-i"), 17n, 4n],
+              [sym("bcond"), "ne", ".Lx"],
+              [sym("mov-rr"), 9n, 0n],
+              [sym("ldur-x"), 16n, 0n, 4n],
+              [sym("blr"), 16n],
+              [sym("lbl"), ".Lx"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "rt_tail_guard target x10"
+    ],
+    [
+      "a64-neg-w7-env-forward",
+      null,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_w7e24",
+            0n,
+            32n,
+            true,
+            [[sym("lbl"), "xfn_w7e24"], [sym("movz"), 9n, 4096n, 0n], [sym("b"), "xfn_w7e24f"]]
+          ],
+          ["xfn_w7e24f", 0n, 32n, true, [[sym("lbl"), "xfn_w7e24f"], [sym("b"), "xfn_lam_w7e24"]]],
+          [
+            "xfn_lam_w7e24",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_lam_w7e24"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("ldur-x"), 0n, 9n, 36n],
+              [sym("and-bm"), 17n, 0n, 0n, 2n],
+              [sym("cmp-i"), 17n, 4n],
+              [sym("bcond"), "ne", ".Lx"],
+              [sym("mov-rr"), 9n, 0n],
+              [sym("ldur-x"), 16n, 0n, 4n],
+              [sym("blr"), 16n],
+              [sym("lbl"), ".Lx"],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-w7-env-spill-reload-read",
+      null,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_w7e25",
+            0n,
+            32n,
+            true,
+            [[sym("lbl"), "xfn_w7e25"], [sym("movz"), 9n, 4096n, 0n], [sym("b"), "xfn_lam_w7e25"]]
+          ],
+          [
+            "xfn_lam_w7e25",
+            0n,
+            48n,
+            true,
+            [
+              [sym("lbl"), "xfn_lam_w7e25"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 32n],
+              [sym("stur-x"), 9n, 29n, -16n],
+              [sym("ldur-x"), 9n, 29n, -16n],
+              [sym("ldur-x"), 0n, 9n, 36n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-w7-env-spill-w-read",
+      null,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_w7e26",
+            0n,
+            32n,
+            true,
+            [[sym("lbl"), "xfn_w7e26"], [sym("movz"), 9n, 4096n, 0n], [sym("b"), "xfn_lam_w7e26"]]
+          ],
+          [
+            "xfn_lam_w7e26",
+            0n,
+            48n,
+            true,
+            [
+              [sym("lbl"), "xfn_lam_w7e26"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 32n],
+              [sym("stur-x"), 9n, 29n, -16n],
+              [sym("ldur-w"), 0n, 29n, -16n],
+              [sym("ldur-x"), 9n, 29n, -16n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-w7-env-spill-alias-read",
+      null,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_w7e27",
+            0n,
+            32n,
+            true,
+            [[sym("lbl"), "xfn_w7e27"], [sym("movz"), 9n, 4096n, 0n], [sym("b"), "xfn_lam_w7e27"]]
+          ],
+          [
+            "xfn_lam_w7e27",
+            0n,
+            48n,
+            true,
+            [
+              [sym("lbl"), "xfn_lam_w7e27"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 32n],
+              [sym("sub-i"), 1n, 29n, 16n],
+              [sym("stur-x"), 9n, 29n, -16n],
+              [sym("ldr-x"), 0n, 1n, 0n],
+              [sym("ldur-x"), 9n, 29n, -16n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ],
+    [
+      "a64-neg-w7-env-spill-tailguard",
+      null,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_w7e28",
+            0n,
+            32n,
+            true,
+            [[sym("lbl"), "xfn_w7e28"], [sym("movz"), 9n, 4096n, 0n], [sym("b"), "xfn_w7e28_fwd"]]
+          ],
+          [
+            "xfn_w7e28_fwd",
+            0n,
+            48n,
+            true,
+            [
+              [sym("lbl"), "xfn_w7e28_fwd"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 32n],
+              [sym("adr-lbl"), 10n, "xfn_lam_w7e28"],
+              [sym("stur-x"), 9n, 29n, -16n],
+              [sym("ldur-x"), 9n, 29n, -16n],
+              [sym("movz"), 11n, 1n, 0n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("b"), "rt_tail_guard"]
+            ]
+          ],
+          [
+            "xfn_lam_w7e28",
+            0n,
+            32n,
+            true,
+            [[sym("lbl"), "xfn_lam_w7e28"], [sym("ldur-x"), 0n, 9n, 36n], [sym("ret")]]
+          ]
+        ]
+      ],
+      "reads x9 as its closure environment"
+    ]
+  ];
+}
+
+/**
+ * Positive W7-4 fixtures: the compiler fuel tick at an entry, at a loop header, through a copy and through an exact
+ * TC pointer copy, and closure bodies entered with a guarded x9 (Tier A and Tier B).
+ */
+// local
+function xavA64W7FuelPosCases(): readonly unknown[] {
+  return [
+    [
+      "a64-pos-w7-fuel-entry-tick",
+      true,
+      xavA64Dump("xfn_w7ap1", [
+        [sym("lbl"), "xfn_w7ap1"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("subs-i"), 16n, 16n, 1n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+        [sym("ret")]
+      ])
+    ],
+    [
+      "a64-pos-w7-fuel-loop-tick",
+      true,
+      xavA64Dump("xfn_w7ap2", [
+        [sym("lbl"), "xfn_w7ap2"],
+        [sym("movz"), 0n, 0n, 0n],
+        [sym("lbl"), ".Lw7h"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("subs-i"), 16n, 16n, 1n],
+        [sym("str-x"), 16n, 28n, 328n],
+        [sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+        [sym("add-i"), 0n, 0n, 8n],
+        [sym("cmp-i"), 0n, 80n],
+        [sym("bcond"), "lt", ".Lw7h"],
+        [sym("ret")]
+      ])
+    ],
+    [
+      "a64-pos-w7-fuel-copy-tick",
+      true,
+      xavA64Dump("xfn_w7ap3", [
+        [sym("lbl"), "xfn_w7ap3"],
+        [sym("ldr-x"), 16n, 28n, 328n],
+        [sym("mov-rr"), 17n, 16n],
+        [sym("subs-i"), 17n, 17n, 4n],
+        [sym("str-x"), 17n, 28n, 328n],
+        [sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+        [sym("ret")]
+      ])
+    ],
+    [
+      "a64-pos-w7-fuel-tc-alias-tick",
+      true,
+      xavA64Dump("xfn_w7ap4", [
+        [sym("lbl"), "xfn_w7ap4"],
+        [sym("add-i"), 1n, 28n, 320n],
+        [sym("ldr-x"), 16n, 1n, 8n],
+        [sym("subs-i"), 16n, 16n, 1n],
+        [sym("str-x"), 16n, 1n, 8n],
+        [sym("bcond"), "lt", "rt_sandbox_fuel_err"],
+        [sym("ret")]
+      ])
+    ],
+    [
+      "a64-pos-w7-env-self-tail",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_lam_w7ap5",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_lam_w7ap5"],
+              [sym("ldur-x"), 0n, 9n, 36n],
+              [sym("cbz"), 0n, ".Lq"],
+              [sym("b"), "xfn_lam_w7ap5"],
+              [sym("lbl"), ".Lq"],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ]
+    ],
+    [
+      "a64-pos-w7-env-guarded-call",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_w7ap6",
+            0n,
+            32n,
+            true,
+            [
+              [sym("lbl"), "xfn_w7ap6"],
+              [sym("and-bm"), 17n, 0n, 0n, 2n],
+              [sym("cmp-i"), 17n, 4n],
+              [sym("bcond"), "ne", ".Lq"],
+              [sym("mov-rr"), 9n, 0n],
+              [sym("b"), "xfn_lam_w7ap6"],
+              [sym("lbl"), ".Lq"],
+              [sym("ret")]
+            ]
+          ],
+          [
+            "xfn_lam_w7ap6",
+            0n,
+            32n,
+            true,
+            [[sym("lbl"), "xfn_lam_w7ap6"], [sym("ldur-x"), 0n, 9n, 36n], [sym("ret")]]
+          ]
+        ]
+      ]
+    ],
+    [
+      "a64-pos-w7-env-spill-slowpath",
+      true,
+      [
+        sym("xa-air-a64-mir-dump"),
+        "a64-test",
+        null,
+        null,
+        [
+          [
+            "xfn_w7ap7",
+            0n,
+            32n,
+            true,
+            [[sym("lbl"), "xfn_w7ap7"], [sym("movz"), 9n, 4096n, 0n], [sym("b"), "xfn_w7ap7_callee"]]
+          ],
+          [
+            "xfn_w7ap7_callee",
+            0n,
+            48n,
+            true,
+            [
+              [sym("lbl"), "xfn_w7ap7_callee"],
+              [sym("stp-pre"), 29n, 30n, 31n, -2n],
+              [sym("mov-rr"), 29n, 31n],
+              [sym("sub-i"), 31n, 31n, 32n],
+              [sym("stur-x"), 9n, 29n, -16n],
+              [sym("movz"), 0n, 24n, 0n],
+              [sym("bl"), "rt_alloc"],
+              [sym("ldur-x"), 9n, 29n, -16n],
+              [sym("movz"), 0n, 0n, 0n],
+              [sym("mov-rr"), 31n, 29n],
+              [sym("ldp-post"), 29n, 30n, 31n, 2n],
+              [sym("ret")]
+            ]
+          ]
+        ]
+      ]
+    ]
+  ];
+}
+
 /** Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked). */
 // local
 function xavA64RunPosLoop(cases: readonly unknown[], rtA: readonly unknown[], rtB: readonly unknown[], cnt: bigint): [boolean, bigint, string | null] {
@@ -3761,7 +4556,13 @@ export function xavRunA64Selftest(comp: string, td: string, rtA: readonly unknow
                       xavA64NegW6A6Cases(),
                       append(
                         xavA64NegW6BCases(),
-                        append(xavA64NegW6CatchCases(), append(xavA64NegW6ReviewCases(), xavA64NegVecCases()))
+                        append(
+                          xavA64NegW6CatchCases(),
+                          append(
+                            xavA64NegW6ReviewCases(),
+                            append(xavA64NegVecCases(), append(xavA64NegW7FuelCases(), xavA64NegW7EnvCases()))
+                          )
+                        )
                       )
                     )
                   )
@@ -3773,7 +4574,10 @@ export function xavRunA64Selftest(comp: string, td: string, rtA: readonly unknow
       )
     )
   );
-  const poss = append(xavA64PosCases(), append(xavA64B4PosCases(), xavA64W6PosCases()));
+  const poss = append(
+    xavA64PosCases(),
+    append(xavA64B4PosCases(), append(xavA64W6PosCases(), xavA64W7FuelPosCases()))
+  );
   const [okp, np, errp] = xavA64RunPosLoop(poss, rtA, rtB, 0n);
   if ((okp === null)) {
     return [null, 0n, np, null, errp];

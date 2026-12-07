@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 140 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 147 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/4, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
 
@@ -845,7 +845,7 @@ xav_a64_gpr_val_read_mask(Ins) ->
         _ -> 0
     end.
 
-%% Construct a 29-slot AArch64 abstract state vector:
+%% Construct a 30-slot AArch64 abstract state vector:
 %%   0:sp-off 1:framed 2:fp-saved 3:fp-off 4:cs-dirty (bits 0..6 x19..x25, 7..14 d8..d15)
 %%   5:cs-saves (keys 19..25 GPR, 108..115 d8..d15) 6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
 %%   13:consts 14:tc-ptrs 15:stk-ptrs 16:unk-m 17:ctop-m 18:ccand-m 19:crec-m
@@ -856,10 +856,12 @@ xav_a64_gpr_val_read_mask(Ins) ->
 %%   26:hstk (own installed catch handlers: nil never installed, (h (blk sp fp) ...) innermost first, or unk)
 %%   27:ftop-m (GPRs holding the current catch top, loaded from [x28 + 208] since the last catch-top store or call)
 %%   28:fsa-m (FP/SIMD registers v0..v31 holding bits derived from a static label address)
+%%   29:fuel-m (sandbox fuel copies, xav-a64-step-fuel: bits 0..29 x0..x29 equal [x28 + 328], bits 30..59 x0..x29
+%%      hold it minus a positive immediate)
 %%   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop)
 % local
-% -spec xav_a64_mk_st(integer(), any(), any(), integer(), integer(), xai_int_int_map(), xai_int_int_map(), integer(), xai_int_int_map(), integer(), integer(), integer(), integer(), xai_int_int_map(), xai_int_int_map(), xai_int_int_map(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), xai_int_int_map(), xai_int_int_map(), integer(), any(), integer(), integer()) -> list().
-xav_a64_mk_st(SpOff, Framed, FpSaved, FpOff, CsDirty, CsSaves, Ubnds, Um, HpPre, HpCand, HpRem, CloM, ClofnM, Consts, TcPtrs, StkPtrs, UnkM, CtopM, CcandM, CrecM, Flags, X9SaveSp, EligM, Eslots, Tcf, SaM, Hstk, FtopM, FsaM) ->
+% -spec xav_a64_mk_st(integer(), any(), any(), integer(), integer(), xai_int_int_map(), xai_int_int_map(), integer(), xai_int_int_map(), integer(), integer(), integer(), integer(), xai_int_int_map(), xai_int_int_map(), xai_int_int_map(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), xai_int_int_map(), xai_int_int_map(), integer(), any(), integer(), integer(), integer()) -> list().
+xav_a64_mk_st(SpOff, Framed, FpSaved, FpOff, CsDirty, CsSaves, Ubnds, Um, HpPre, HpCand, HpRem, CloM, ClofnM, Consts, TcPtrs, StkPtrs, UnkM, CtopM, CcandM, CrecM, Flags, X9SaveSp, EligM, Eslots, Tcf, SaM, Hstk, FtopM, FsaM, FuelM) ->
     al_vec([
         SpOff,
         Framed,
@@ -889,7 +891,8 @@ xav_a64_mk_st(SpOff, Framed, FpSaved, FpOff, CsDirty, CsSaves, Ubnds, Um, HpPre,
         SaM,
         Hstk,
         FtopM,
-        FsaM
+        FsaM,
+        FuelM
     ]).
 
 %% Return the initial AArch64 entry state (sp-off=0, unframed, all callee-saved clean, x28 -> TC+0, only the
@@ -925,6 +928,7 @@ xav_a64_entry_st() ->
         #{},
         0,
         nil,
+        0,
         0,
         0
     ).
@@ -1102,21 +1106,25 @@ xav_a64_st_eq_p(A, B) ->
                                                                                                                                                                 true ->
                                                                                                                                                                     case (al_at(A, 28) =:= al_at(B, 28)) of
                                                                                                                                                                         true ->
-                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 23), al_at(B, 23))) of
+                                                                                                                                                                            case (al_at(A, 29) =:= al_at(B, 29)) of
                                                                                                                                                                                 true ->
-                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 24), al_at(B, 24))) of
+                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 23), al_at(B, 23))) of
                                                                                                                                                                                         true ->
-                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 5), al_at(B, 5))) of
+                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 24), al_at(B, 24))) of
                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 6), al_at(B, 6))) of
+                                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 5), al_at(B, 5))) of
                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 8), al_at(B, 8))) of
+                                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 6), al_at(B, 6))) of
                                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 13), al_at(B, 13))) of
+                                                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 8), al_at(B, 8))) of
                                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 14), al_at(B, 14))) of
+                                                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 13), al_at(B, 13))) of
                                                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                                                    xav_a64_imap_eq_p(al_at(A, 15), al_at(B, 15));
+                                                                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 14), al_at(B, 14))) of
+                                                                                                                                                                                                                                        true ->
+                                                                                                                                                                                                                                            xav_a64_imap_eq_p(al_at(A, 15), al_at(B, 15));
+                                                                                                                                                                                                                                        false -> nil
+                                                                                                                                                                                                                                    end;
                                                                                                                                                                                                                                 false -> nil
                                                                                                                                                                                                                             end;
                                                                                                                                                                                                                         false -> nil
@@ -1363,7 +1371,8 @@ end),
     (al_at(A, 25) bor al_at(B, 25)),
     xav_a64_hstk_merge(al_at(A, 26), al_at(B, 26)),
     (al_at(A, 27) band al_at(B, 27)),
-    (al_at(A, 28) bor al_at(B, 28))
+    (al_at(A, 28) bor al_at(B, 28)),
+    (al_at(A, 29) band al_at(B, 29))
 ), ""}
             end
         end
@@ -1637,6 +1646,170 @@ xav_a64_crec_install_src_p(Rt, St) ->
         ((not ((al_at(St, 19) band xav_bit(Rt)) =:= 0)) orelse
             (maps:is_key(Rt, al_at(St, 14)) andalso (maps:get(Rt, al_at(St, 14), nil) =:= 8704)))).
 
+%% True when `[base + disp]` is the thread-context word at byte offset `off` in state `st` (through x28 or an exact
+%% `tc-ptrs` copy of it).
+% local
+% -spec xav_a64_tc_off_p(list(), any(), any(), integer()) -> boolean().
+xav_a64_tc_off_p(St, Base, Disp, Off) ->
+    case al_truthy(fixnump(Base)) of
+        true ->
+            case al_truthy(fixnump(Disp)) of
+                true ->
+                    (((Base =:= 28) andalso (Disp =:= Off)) orelse
+                        (maps:is_key(Base, al_at(St, 14)) andalso
+                            (al_wrap((maps:get(Base, al_at(St, 14), nil) + Disp)) =:= Off)));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when TC store `ins` at offset `elo` may write the sandbox fuel word: only a whole `str-x` / `stur-x` of a GPR
+%% holding the current fuel minus a positive immediate (fuel-m bits 30..59), the compiler's fuel tick, so guest code
+%% can never reset or raise its own budget (W6-A R3).
+% local
+% -spec xav_a64_fuel_store_ok_p(list(), list(), integer()) -> boolean().
+xav_a64_fuel_store_ok_p(Ins, St, Elo) ->
+    Rt = al_nth(1, Ins),
+    case ((al_car(Ins) =:= 'str-x') orelse (al_car(Ins) =:= 'stur-x')) of
+        true ->
+            case (Elo =:= 328) of
+                true ->
+                    case al_truthy(fixnump(Rt)) of
+                        true ->
+                            ((Rt < 30) andalso (not (((al_at(St, 29) bsr 30) band xav_bit(Rt)) =:= 0)));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% True when local label `lbl` of `imap` starts a block whose first instruction calls or branches to
+%% rt_sandbox_fuel_err (a cold fuel-exhaustion stub).
+% local
+% -spec xav_a64_fuel_stub_p(list(), any(), integer(), integer()) -> boolean().
+xav_a64_fuel_stub_p(Imap, Lbl, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(begin
+            Ins = al_at(Imap, I),
+            ((al_car(Ins) =:= lbl) andalso (xav_lbl_key(al_nth(1, Ins)) =:= xav_lbl_key(Lbl)))
+        end) of
+            true -> J = xav_a64_skip_lbl_idx(Imap, al_wrap((I + 1)), N),
+            case (J < N) of
+                true ->
+                    begin
+                        Nx = al_at(Imap, J),
+                        (((al_car(Nx) =:= bl) orelse (al_car(Nx) =:= b)) andalso
+                            (al_nth(1, Nx) =:= "rt_sandbox_fuel_err"))
+                    end;
+                false -> nil
+            end;
+            false -> xav_a64_fuel_stub_p(Imap, Lbl, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% First index at or after `i` (below `n`) of `imap` that is no `lbl` pseudo-instruction.
+% local
+% -spec xav_a64_skip_lbl_idx(list(), integer(), integer()) -> integer().
+xav_a64_skip_lbl_idx(Imap, I, N) ->
+    case ((I < N) andalso (al_car(al_at(Imap, I)) =:= lbl)) of
+        true -> xav_a64_skip_lbl_idx(Imap, al_wrap((I + 1)), N);
+        false -> I
+    end.
+
+%% Fuel tick shape check of instruction `i` of block `[s, ..)` in state `st` (before it): "" unless it stores to the
+%% fuel word [x28 + 328] without the instruction before it being the `subs-i` that produced the stored register (its
+%% flags reach the check) and the one after it `b.lt` to rt_sandbox_fuel_err or a cold stub calling it, the compiler
+%% fuel tick; without that trap a guest could keep storing smaller budgets past zero until the signed fuel wraps.
+% local
+% -spec xav_a64_fuel_tick_err(list(), integer(), integer(), list(), string()) -> string().
+xav_a64_fuel_tick_err(Imap, S, I, St, FnName) ->
+    Ins = al_at(Imap, I),
+    case (not (((al_car(Ins) =:= 'str-x') orelse (al_car(Ins) =:= 'stur-x')) andalso
+        al_truthy(xav_a64_tc_off_p(St, al_nth(2, Ins), al_nth(3, Ins), 328)))) of
+        true -> "";
+        false ->
+            N = al_len(Imap),
+            Rt = al_nth(1, Ins),
+            Pv = case (I > S) of
+                true -> al_at(Imap, al_wrap((I - 1)));
+                false -> [none]
+            end,
+            Nx = case (al_wrap((I + 1)) < N) of
+                true -> al_at(Imap, al_wrap((I + 1)));
+                false -> [none]
+            end,
+            Tgt = case (al_car(Nx) =:= bcond) of
+                true -> al_nth(2, Nx);
+                false -> nil
+            end,
+            case (not ((al_car(Pv) =:= 'subs-i') andalso (al_nth(1, Pv) =:= Rt))) of
+                true -> (FnName ++ "@" ++ al_str(I) ++ ": sandbox fuel [x28 + 328] store not directly after the subs-i of its fuel tick");
+                false -> case (not ((al_car(Nx) =:= bcond) andalso
+                    ((al_nth(1, Nx) =:= "lt") orelse (al_nth(1, Nx) =:= "l")) andalso
+                    ((Tgt =:= "rt_sandbox_fuel_err") orelse al_truthy(xav_a64_fuel_stub_p(Imap, Tgt, 0, N))))) of
+                    true -> (FnName ++ "@" ++ al_str(I) ++ ": sandbox fuel [x28 + 328] store not directly followed by the b.lt" ++ " rt_sandbox_fuel_err trap of its fuel tick");
+                    false -> ""
+                end
+            end
+    end.
+
+%% Sandbox fuel copies (slot 29) after `ins` from state `st` (`wmask` its GPR write mask): bits 0..29 mark x0..x29
+%% equal to the current fuel [x28 + 328] (a qword load of it, or a copy), bits 30..59 mark them holding it minus a
+%% positive immediate (one flag-setting `subs-i` of a current-fuel copy, the compiler tick, or a copy); the fuel store
+%% leaves its source the only copy equal to the new fuel, and a call (whose callee ticks the fuel) or any other write
+%% drops the marks.
+% local
+% -spec xav_a64_step_fuel(list(), list(), integer()) -> integer().
+xav_a64_step_fuel(Ins, St, Wmask) ->
+    Op = al_car(Ins),
+    Fm = al_at(St, 29),
+    Keep = ((Wmask bxor -1) band 1073741823),
+    F0 = ((Fm band Keep) bor al_wrap((((Fm bsr 30) band Keep) bsl 30))),
+    case Op of
+        AlCase_1 when AlCase_1 =:= bl; AlCase_1 =:= blr -> 0;
+        AlCase_2 when AlCase_2 =:= 'ldr-x'; AlCase_2 =:= 'ldur-x' -> Rd = al_nth(1, Ins),
+        case (al_truthy(fixnump(Rd)) andalso
+            (Rd < 30) andalso
+            al_truthy(xav_a64_tc_off_p(St, al_nth(2, Ins), al_nth(3, Ins), 328))) of
+            true -> (F0 bor xav_bit(Rd));
+            false -> F0
+        end;
+        'subs-i' -> Rd_1 = al_nth(1, Ins),
+        Rn = al_nth(2, Ins),
+        K = al_nth(3, Ins),
+        case ((Rd_1 < 30) andalso
+            (Rn < 30) andalso
+            al_truthy(fixnump(K)) andalso
+            (K >= 1) andalso
+            (not ((Fm band xav_bit(Rn)) =:= 0))) of
+            true -> (F0 bor al_wrap((xav_bit(Rd_1) bsl 30)));
+            false -> F0
+        end;
+        'mov-rr' -> Rd_2 = al_nth(1, Ins),
+        Rn_1 = al_nth(2, Ins),
+        case ((Rd_2 < 30) andalso (Rn_1 < 30)) of
+            true ->
+                (F0 bor (case ((Fm band xav_bit(Rn_1)) =:= 0) of
+    true -> 0;
+    false -> xav_bit(Rd_2)
+end bor case (((Fm bsr 30) band xav_bit(Rn_1)) =:= 0) of
+    true -> 0;
+    false -> al_wrap((xav_bit(Rd_2) bsl 30))
+end));
+            false -> F0
+        end;
+        AlCase_3 when AlCase_3 =:= 'str-x'; AlCase_3 =:= 'stur-x' -> Rt = al_nth(1, Ins),
+        case (al_truthy(fixnump(Rt)) andalso
+            (Rt < 30) andalso
+            al_truthy(xav_a64_tc_off_p(St, al_nth(2, Ins), al_nth(3, Ins), 328))) of
+            true -> xav_bit(Rt);
+            false -> F0
+        end;
+        _ -> F0
+    end.
+
 %% Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, or `unk-m`
 %% for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, and pointer escape.
 % local
@@ -1709,23 +1882,28 @@ xav_a64_check_store(Ins, St, StrictP, FnName, Idx, InPat) ->
                                         Ehi_1 = al_wrap((Boff_1 + Hi)),
                                         case (not al_truthy(xav_a64_tc_store_span_ok_p(Elo_1, Ehi_1, StrictP))) of
                                             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden write to private TC slot [x28 + " ++ al_str(Elo_1) ++ "]");
-                                            false -> case ((Elo_1 < 8736) andalso
-                                                (Ehi_1 > 8704) andalso
-                                                (not al_truthy(xav_a64_crec_store_ok_p(Ins, al_wrap((Elo_1 - 8704)), St)))) of
-                                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": unverified catch record field store at [x28 + " ++ al_str(Elo_1) ++ "]");
-                                                false -> case ((Elo_1 < 8736) andalso (Ehi_1 > 8704) andalso (not al_truthy(InPat))) of
-                                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch record field store outside the verified catch-enter sequence");
-                                                    false -> case ((Elo_1 < 216) andalso
-                                                        (Ehi_1 > 208) andalso
-                                                        ((not (Elo_1 =:= 208)) orelse
-                                                            (not (Ehi_1 =:= 216)) orelse
-                                                            (not al_truthy(xav_a64_catch_top_src_ok_p(Ins, St))))) of
-                                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch top [x28 + 208] set to an unverified catch record");
-                                                        false -> case ((Elo_1 =:= 208) andalso
-                                                            (not al_truthy(InPat)) andalso
-                                                            al_truthy(xav_a64_crec_install_src_p(al_nth(1, Ins), St))) of
-                                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch record installed outside the verified catch-enter sequence");
-                                                            false -> ""
+                                            false -> case ((Elo_1 < 336) andalso
+                                                (Ehi_1 > 328) andalso
+                                                (not al_truthy(xav_a64_fuel_store_ok_p(Ins, St, Elo_1)))) of
+                                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": sandbox fuel [x28 + 328] written with a value that is not the current" ++ " fuel minus a positive immediate");
+                                                false -> case ((Elo_1 < 8736) andalso
+                                                    (Ehi_1 > 8704) andalso
+                                                    (not al_truthy(xav_a64_crec_store_ok_p(Ins, al_wrap((Elo_1 - 8704)), St)))) of
+                                                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": unverified catch record field store at [x28 + " ++ al_str(Elo_1) ++ "]");
+                                                    false -> case ((Elo_1 < 8736) andalso (Ehi_1 > 8704) andalso (not al_truthy(InPat))) of
+                                                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch record field store outside the verified catch-enter sequence");
+                                                        false -> case ((Elo_1 < 216) andalso
+                                                            (Ehi_1 > 208) andalso
+                                                            ((not (Elo_1 =:= 208)) orelse
+                                                                (not (Ehi_1 =:= 216)) orelse
+                                                                (not al_truthy(xav_a64_catch_top_src_ok_p(Ins, St))))) of
+                                                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch top [x28 + 208] set to an unverified catch record");
+                                                            false -> case ((Elo_1 =:= 208) andalso
+                                                                (not al_truthy(InPat)) andalso
+                                                                al_truthy(xav_a64_crec_install_src_p(al_nth(1, Ins), St))) of
+                                                                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch record installed outside the verified catch-enter sequence");
+                                                                false -> ""
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -2745,6 +2923,14 @@ xav_a64_clo_disp_kind(Lbl) ->
 xav_a64_fn_entry_mark() ->
     -1152921504606846973.
 
+%% Marker value in `consts` of a register holding the address of a verified function entry that reads x9 as its
+%% closure environment (xav-a64-env-fn-p): a legal rt_alloc_clo code pointer, and a rt_tail_guard target only
+%% while x9 is a guarded closure.
+% local
+% -spec xav_a64_env_entry_mark() -> integer().
+xav_a64_env_entry_mark() ->
+    -1152921504606846972.
+
 %% Marker value in `consts` of a register holding the address of a closure dispatcher of kind `k` (xav-a64-clo-disp-kind)
 %% from `adr-lbl`: a legal rt_tail_guard target only when xav-a64-clo-disp-ok-p holds, never closure code.
 % local
@@ -2768,7 +2954,10 @@ xav_a64_code_addr_mark(Lbl, FnEntries, StrictP) ->
                 true -> 0;
                 false -> case (xav_a64_clo_disp_kind(Lbl) > 0) of
                     true -> xav_a64_disp_mark(xav_a64_clo_disp_kind(Lbl));
-                    false -> xav_a64_fn_entry_mark()
+                    false -> case al_truthy(xav_a64_env_fn_p(Lbl, FnEntries)) of
+                        true -> xav_a64_env_entry_mark();
+                        false -> xav_a64_fn_entry_mark()
+                    end
                 end
             end
         end
@@ -3327,36 +3516,42 @@ xav_a64_clo_disp_ok_p(K, St) ->
 %% (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
 %% rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry.
 % local
-% -spec xav_a64_sink_err(any(), list(), string(), integer()) -> string().
-xav_a64_sink_err(Tgt, St, FnName, Idx) ->
+% -spec xav_a64_sink_err(any(), list(), xai_str_set(), string(), integer()) -> string().
+xav_a64_sink_err(Tgt, St, FnEntries, FnName, Idx) ->
     Consts = al_at(St, 13),
     case (not is_list(Tgt)) of
         true -> "";
-        false -> case (xav_a64_clo_disp_kind(Tgt) > 0) of
-            true -> case al_truthy(xav_a64_clo_disp_ok_p(xav_a64_clo_disp_kind(Tgt), St)) of
-                true -> "";
-                false ->
-                    (FnName ++ "@" ++ al_str(Idx) ++ ": closure dispatcher " ++ Tgt ++ " called with an unverified closure value in " ++ case (xav_a64_clo_disp_kind(Tgt) =:= 1) of
+        false -> case (al_truthy(xav_a64_env_fn_p(Tgt, FnEntries)) andalso ((al_at(St, 11) band xav_bit(9)) =:= 0)) of
+            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": function " ++ Tgt ++ " reads x9 as its closure environment but is entered with an x9 that is not a guarded closure");
+            false -> case (xav_a64_clo_disp_kind(Tgt) > 0) of
+                true -> case al_truthy(xav_a64_clo_disp_ok_p(xav_a64_clo_disp_kind(Tgt), St)) of
+                    true -> "";
+                    false ->
+                        (FnName ++ "@" ++ al_str(Idx) ++ ": closure dispatcher " ++ Tgt ++ " called with an unverified closure value in " ++ case (xav_a64_clo_disp_kind(Tgt) =:= 1) of
     true -> "x0";
     false -> "argv[0]"
 end)
-            end;
-            false -> case (Tgt =:= "rt_alloc_clo") of
-                true -> case (maps:is_key(0, Consts) andalso (maps:get(0, Consts, nil) =:= xav_a64_fn_entry_mark())) of
-                    true -> "";
-                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": rt_alloc_clo code pointer x0 is not a verified function entry")
                 end;
-                false -> case (Tgt =:= "rt_tail_guard") of
-                    true -> M10 = al_map_get_or(Consts, 10, 0),
-                    case (((not ((al_at(St, 12) band xav_bit(10)) =:= 0)) andalso
-                            (not ((al_at(St, 11) band xav_bit(9)) =:= 0))) orelse
-                        (M10 =:= xav_a64_fn_entry_mark()) orelse
-                        ((M10 =:= xav_a64_disp_mark(1)) andalso al_truthy(xav_a64_clo_disp_ok_p(1, St))) orelse
-                        ((M10 =:= xav_a64_disp_mark(2)) andalso al_truthy(xav_a64_clo_disp_ok_p(2, St)))) of
+                false -> case (Tgt =:= "rt_alloc_clo") of
+                    true -> case (maps:is_key(0, Consts) andalso
+                        ((maps:get(0, Consts, nil) =:= xav_a64_fn_entry_mark()) orelse
+                            (maps:get(0, Consts, nil) =:= xav_a64_env_entry_mark()))) of
                         true -> "";
-                        false -> (FnName ++ "@" ++ al_str(Idx) ++ ": rt_tail_guard target x10 is not a verified closure code word or function entry")
+                        false -> (FnName ++ "@" ++ al_str(Idx) ++ ": rt_alloc_clo code pointer x0 is not a verified function entry")
                     end;
-                    false -> ""
+                    false -> case (Tgt =:= "rt_tail_guard") of
+                        true -> M10 = al_map_get_or(Consts, 10, 0),
+                        case (((not ((al_at(St, 12) band xav_bit(10)) =:= 0)) andalso
+                                (not ((al_at(St, 11) band xav_bit(9)) =:= 0))) orelse
+                            (M10 =:= xav_a64_fn_entry_mark()) orelse
+                            ((M10 =:= xav_a64_env_entry_mark()) andalso (not ((al_at(St, 11) band xav_bit(9)) =:= 0))) orelse
+                            ((M10 =:= xav_a64_disp_mark(1)) andalso al_truthy(xav_a64_clo_disp_ok_p(1, St))) orelse
+                            ((M10 =:= xav_a64_disp_mark(2)) andalso al_truthy(xav_a64_clo_disp_ok_p(2, St)))) of
+                            true -> "";
+                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": rt_tail_guard target x10 is not a verified closure code word or function entry")
+                        end;
+                        false -> ""
+                    end
                 end
             end
         end
@@ -3370,7 +3565,7 @@ xav_a64_check_inst_policy(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx) -
     case (Op =:= bl) of
         true -> Pe = xav_a64_target_policy_err(al_nth(1, Ins), FnEntries, StrictP, FnName, Idx),
         case (Pe =:= "") of
-            true -> xav_a64_sink_err(al_nth(1, Ins), St, FnName, Idx);
+            true -> xav_a64_sink_err(al_nth(1, Ins), St, FnEntries, FnName, Idx);
             false -> Pe
         end;
         false -> case (Op =:= blr) of
@@ -3570,7 +3765,8 @@ end),
     xav_a64_step_sa(Ins, St, Wmask),
     al_at(St, 26),
     xav_a64_step_ftop(Ins, St, Wmask),
-    xav_a64_step_fsa(Ins, St)
+    xav_a64_step_fsa(Ins, St),
+    xav_a64_step_fuel(Ins, St, Wmask)
 ), ""}
                     end
             end
@@ -3665,7 +3861,7 @@ xav_a64_precheck_loop(Imap, I, N, PrevTrapBl, FnName) ->
             end
     end.
 
-%% Clone an AArch64 29-slot abstract state vector for an edge refinement.
+%% Clone an AArch64 30-slot abstract state vector for an edge refinement.
 % local
 % -spec xav_a64_st_clone(list()) -> list().
 xav_a64_st_clone(St) ->
@@ -3698,7 +3894,8 @@ xav_a64_st_clone(St) ->
         al_at(St, 25),
         al_at(St, 26),
         al_at(St, 27),
-        al_at(St, 28)
+        al_at(St, 28),
+        al_at(St, 29)
     ]).
 
 %% Apply an unsigned upper-bound refinement `(r < u)` onto an AArch64 abstract state.
@@ -4089,7 +4286,8 @@ xav_a64_unwind_edges(St, H, FnName, Idx) ->
         (al_at(St, 25) band 66584576),
         al_cons(h, al_cdr(al_cdr(H))),
         0,
-        (al_at(St, 28) band 65280)
+        (al_at(St, 28) band 65280),
+        0
     ))
 ], ""}
             end
@@ -4204,8 +4402,12 @@ xav_a64_step_blk_body(Imap, S, I, Lim, St, FnEntries, LocalLbls, L2b, StrictP, F
             NextBrk = ((al_wrap((I + 1)) < al_len(Imap)) andalso (al_at(Imap, al_wrap((I + 1))) =:= [brk, 0])),
             K = xav_a64_catch_enter_k(Imap, S, Lim, I),
             {values, Ok, Nst, Err} = xav_a64_step_inst(Ins, St, FnEntries, LocalLbls, StrictP, FnName, I, NextBrk, (K >= 0)),
-            case (not al_truthy(Ok)) of
-                true -> {values, nil, St, Err, Acc, nil};
+            case ((not al_truthy(Ok)) orelse (not (xav_a64_fuel_tick_err(Imap, S, I, St, FnName) =:= ""))) of
+                true ->
+                    {values, nil, St, case (not al_truthy(Ok)) of
+    true -> Err;
+    false -> xav_a64_fuel_tick_err(Imap, S, I, St, FnName)
+end, Acc, nil};
                 false ->
                     {values, Okc, Nst2, Errc, Edges} = xav_a64_catch_step(Ins, St, Nst, Imap, S, K, I, L2b, FnName),
                     Acc1 = case (Edges =:= nil orelse Edges =:= []) of
@@ -4255,7 +4457,7 @@ xav_a64_step_term(Imap, B, Nb, S, E, St, L2b, JtblM, FnEntries, StrictP, FnName)
             false -> case al_truthy(xav_a64_local_lbl_p(Tgt)) of
                 true -> {values, nil, nil, (FnName ++ "@" ++ al_str(I0) ++ ": branch to undefined local label: " ++ al_str(Tgt))};
                 false -> Pe = xav_a64_target_policy_err(Tgt, FnEntries, StrictP, FnName, I0),
-                Se = xav_a64_sink_err(Tgt, St, FnName, I0),
+                Se = xav_a64_sink_err(Tgt, St, FnEntries, FnName, I0),
                 case (not (Pe =:= "")) of
                     true -> {values, nil, nil, Pe};
                     false -> case (not (Se =:= "")) of
@@ -4286,7 +4488,7 @@ xav_a64_step_term(Imap, B, Nb, S, E, St, L2b, JtblM, FnEntries, StrictP, FnName)
                     false -> case al_truthy(xav_a64_local_lbl_p(Tgt_1)) of
                         true -> {values, nil, nil, (FnName ++ "@" ++ al_str(I0) ++ ": conditional branch to undefined local label: " ++ al_str(Tgt_1))};
                         false -> Pe_1 = xav_a64_target_policy_err(Tgt_1, FnEntries, StrictP, FnName, I0),
-                        Se_1 = xav_a64_sink_err(Tgt_1, StT, FnName, I0),
+                        Se_1 = xav_a64_sink_err(Tgt_1, StT, FnEntries, FnName, I0),
                         case (not (Pe_1 =:= "")) of
                             true -> {values, nil, nil, Pe_1};
                             false -> case (not (Se_1 =:= "")) of
@@ -4562,7 +4764,10 @@ xav_a64_verify_fn(Fent, FnEntries, StrictP) ->
                                     Llbls = al_nth(2, Ix),
                                     Nb = al_len(Bmap),
                                     JtblM = xav_a64_build_jtbl_map(Jtbls, #{}),
-                                    InMap = al_put(#{}, 0, xav_a64_entry_st()),
+                                    InMap = al_put(#{}, 0, case al_truthy(xav_a64_env_fn_p(FnName, FnEntries)) of
+    true -> xav_a64_st_set_bit(xav_a64_entry_st(), 11, xav_bit(9));
+    false -> xav_a64_entry_st()
+end),
                                     {values, Ok, Msg} = xav_a64_wl_loop(
                                         [0],
                                         InMap,
@@ -4633,7 +4838,7 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                 case (not (Dup =:= nil orelse Dup =:= [])) of
                                     true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ Dup), al_wrap((NfH + NfL)), 0, 0};
                                     false ->
-                                        Entries = xav_a64_collect_entries(MirFns, #{}),
+                                        Entries = xav_a64_env_fix(MirFns, xav_a64_collect_entries(MirFns, #{}), 64),
                                         {values, OkM, MsgM, Mf, Mi} = xav_a64_verify_fns_loop(MirFns, Entries, StrictP, 0, 0),
                                         case (not al_truthy(OkM)) of
                                             true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ MsgM), al_wrap((NfH + NfL)), Mf, Mi};

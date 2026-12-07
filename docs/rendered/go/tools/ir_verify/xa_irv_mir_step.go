@@ -1990,8 +1990,14 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 				num,
 				alAt(st, 13),
 			)
+			nstc := xavAmirStCfi(
+				nst,
+				((alAt(st, 14) & (17347372908544 ^ -1)) | 205589569),
+				((alAt(st, 15) & 4294967295) & (264703943 ^ -1)),
+				alAt(st, 16),
+			)
 			if alEqual(derr, "") {
-				return alValues(true, nst, catchEdges, nil)
+				return alValues(true, nstc, catchEdges, nil)
 			} else {
 				return alValues(nil, st, catchEdges, alCat(fnName, "@", alStr(idx), ": ", derr))
 			}
@@ -2067,13 +2073,14 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 			)
 		} else {
 			isLast := (idx == alWrap((end - 1)))
+			pins := func() any { if (lrip == nil) { return prevIns }; return xavAmirLripPrev(ins, prevIns, lrip) }()
 			jberr := func() any { if (pairp(jinfo) && (idx == alHead(jinfo))) { return xavAmirJtblBoundsErr(ins, st, xavI1(jinfo), xavI2(jinfo), fnName, idx) }; return xavAmirPreStepErr(ins, op, st, imap, lrip, jspanMap, rtTbls, fnName, idx) }()
 			if (!(alEqual(jberr, ""))) {
 				return alValues(nil, st, catchEdges, jberr)
 			} else {
 				ok, nst0, err := xavAmirStepInst(
 	ins,
-	func() any { if (lrip == nil) { return prevIns }; return xavAmirLripPrev(ins, prevIns, lrip) }(),
+	pins,
 	prevVk,
 	prevAux,
 	prevNfx,
@@ -2086,11 +2093,12 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 	rtTbls,
 	codeLbls,
 )
-				if (ok == nil) {
-					return alValues(nil, st, catchEdges, err)
+				if ((ok == nil) ||
+					(!(alEqual(xavAmirCfiSinkErr(ins, st, alAnd(isLast, func() any { return isJtbl })), "")))) {
+					return alValues(nil, st, catchEdges, func() any { if (ok == nil) { return err }; return alCat(fnName, "@", alStr(idx), ": ", xavAmirCfiSinkErr(ins, st, alAnd(isLast, func() any { return isJtbl }))) }())
 				} else {
 					nst1 := func() any { if (alLen(alAt(nst0, 10)) == 0) { return nst0 }; return xavAmirLlblRawSt(nst0) }()
-					nst := func() any {
+					nstu := func() any {
 						if (!alTruthy(needUbnd)) {
 							return nst1
 						} else {
@@ -2119,6 +2127,7 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 							}
 						}
 					}()
+					nst := xavAmirCfiStep(ins, pins, st, nstu, l2b, codeLbls)
 					tok, ce1, terr := func() any { if (alLen(alAt(st, 10)) == 0) { return alValues(true, catchEdges, "") }; return xavAmirThrowEdge(ins, st, nst, nil, l2b, fnName, idx, catchEdges) }()
 					if (tok == nil) {
 						return alValues(nil, st, catchEdges, terr)
@@ -2126,21 +2135,24 @@ func xavAmirExecBlk(idx int64, end int64, imap XaiInstVec, st XaiAmirSt, fnName 
 						ce2 := func() any {
 							if ((op == 15) && alHas(l2b, xavLblKey(xavI2(ins))) && (alGet(l2b, xavLblKey(xavI2(ins))) > 0)) {
 								return alCons(alCons(alGet(l2b, xavLblKey(xavI2(ins))), xavAmirHandlerSt(
-									xavAmirMkSt(
-										alAt(nst, 0),
-										alAt(nst, 1),
-										alAt(nst, 2),
-										alAt(nst, 3),
-										alAt(nst, 4),
-										alAt(nst, 5),
-										xavRslotsDropFx(alAt(nst, 6)),
-										alAt(nst, 7),
-										alAt(nst, 8),
-										alAt(nst, 9),
-										alAt(nst, 10),
-										alAt(nst, 11),
-										alAt(nst, 12),
-										alAt(nst, 13),
+									xavAmirStCfiOf(
+										xavAmirMkSt(
+											alAt(nst, 0),
+											alAt(nst, 1),
+											alAt(nst, 2),
+											alAt(nst, 3),
+											alAt(nst, 4),
+											alAt(nst, 5),
+											xavRslotsDropFx(alAt(nst, 6)),
+											alAt(nst, 7),
+											alAt(nst, 8),
+											alAt(nst, 9),
+											alAt(nst, 10),
+											alAt(nst, 11),
+											alAt(nst, 12),
+											alAt(nst, 13),
+										),
+										nst,
 									),
 									alAt(st, 0),
 									func() any { if (alLen(alAt(st, 10)) == 0) { return nil }; return alMapGetOr(alAt(st, 10), 35, nil) }(),
@@ -2187,8 +2199,10 @@ func xavAmirJtblLripP(lrip []any, r int64) bool {
 }
 
 // Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
-// still holds a same-block `lea-rip` of a jump table must index inside that table's span, and a rt_tail_guard
-// transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err). "" or why.
+// still holds a same-block `lea-rip` of a jump table must index inside that table's span, a rt_tail_guard
+// transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a transfer into
+// a closure body passes it a guarded closure environment in r10 (xav-amir-cfi-env-err), and a decremented fuel store
+// has the exact fuel tick shape (xav-amir-fuel-tick-err; a forged value is refused by xav-amir-cfi-sink-err). "" or why.
 // local
 func xavAmirPreStepErr(ins []any, op int64, st XaiAmirSt, imap XaiInstVec, lrip []any, jspanMap XaiStrIntMap, rtTbls []any, fnName string, idx int64) string {
 	if ((op == 44) && (!(lrip == nil))) {
@@ -2209,8 +2223,17 @@ func xavAmirPreStepErr(ins []any, op int64, st XaiAmirSt, imap XaiInstVec, lrip 
 		return alCat(fnName, "@", alStr(idx), ": unscaled SIB load from a jump table")
 	} else if (((op == 7) || (op == 8) || (op == 9)) &&
 		alEqual(xavI1(ins), "rt_tail_guard") &&
-		(!(xavCdDead(alAt(st, 13)) == 0))) {
+		(!(xavCdDead(alAt(st, 13)) == 0)) &&
+		(!(alEqual(xavAmirTgClobErr(st, imap, rtTbls, fnName, idx), "")))) {
 		return xavAmirTgClobErr(st, imap, rtTbls, fnName, idx)
+	} else if (((op == 5) || (op == 6) || (op == 7) || (op == 8) || (op == 9) || (op == 59) || (op == 60)) &&
+		(!(alEqual(xavAmirCfiEnvErr(ins, st, imap, rtTbls, idx), "")))) {
+		return alCat(fnName, "@", alStr(idx), ": ", xavAmirCfiEnvErr(ins, st, imap, rtTbls, idx))
+	} else if ((op == 71) &&
+		alEqual(xavI1(ins), 328) &&
+		alTruthy(xavCfiHasP(alAt(st, 15), 48, xavI2(ins))) &&
+		(!(alEqual(xavAmirFuelTickErr(ins, imap, idx), "")))) {
+		return alCat(fnName, "@", alStr(idx), ": ", xavAmirFuelTickErr(ins, imap, idx))
 	} else {
 		return ""
 	}
@@ -2474,28 +2497,31 @@ func xavAmirMakeEdgesFx(succs XaiIntList, st XaiAmirSt, fallBlk int64, fxBlk int
 						return alAt(st, 6)
 					}
 				}()
-				return xavAmirMkSt(
-					alAt(st, 0),
-					alAt(st, 1),
-					nfl,
-					alAt(st, 3),
-					alAt(st, 4),
-					nvk,
-					nrs,
-					alAt(st, 7),
-					naux,
-					nnfx,
-					alAt(st, 10),
-					alAt(st, 11),
-					alAt(st, 12),
-					func() any {
-						cd := alAt(st, 13)
-						if (alTruthy(doMv) && (!((cd & 262) == 0))) {
-							return (cd & (262 ^ -1))
-						} else {
-							return cd
-						}
-					}(),
+				return xavAmirStCfiOf(
+					xavAmirMkSt(
+						alAt(st, 0),
+						alAt(st, 1),
+						nfl,
+						alAt(st, 3),
+						alAt(st, 4),
+						nvk,
+						nrs,
+						alAt(st, 7),
+						naux,
+						nnfx,
+						alAt(st, 10),
+						alAt(st, 11),
+						alAt(st, 12),
+						func() any {
+							cd := alAt(st, 13)
+							if (alTruthy(doMv) && (!((cd & 262) == 0))) {
+								return (cd & (262 ^ -1))
+							} else {
+								return cd
+							}
+						}(),
+					),
+					st,
 				)
 			} else {
 				return st
@@ -2629,21 +2655,24 @@ func xavAmirMarkFacts(edges XaiEdgeList, cb int64, facts []any, acc XaiEdgeList)
 		st := alTail(ed)
 		ned := func() any {
 			if (alHead(ed) == cb) {
-				return alCons(alHead(ed), xavAmirMkSt(
-					alAt(st, 0),
-					alAt(st, 1),
-					alAt(st, 2),
-					alAt(st, 3),
-					alAt(st, 4),
-					alAt(st, 5),
-					alAt(st, 6),
-					alAt(st, 7),
-					alAt(st, 8),
-					alAt(st, 9),
-					xavFpmPutFacts(alAt(st, 10), facts),
-					alAt(st, 11),
-					alAt(st, 12),
-					alAt(st, 13),
+				return alCons(alHead(ed), xavAmirStCfiOf(
+					xavAmirMkSt(
+						alAt(st, 0),
+						alAt(st, 1),
+						alAt(st, 2),
+						alAt(st, 3),
+						alAt(st, 4),
+						alAt(st, 5),
+						alAt(st, 6),
+						alAt(st, 7),
+						alAt(st, 8),
+						alAt(st, 9),
+						xavFpmPutFacts(alAt(st, 10), facts),
+						alAt(st, 11),
+						alAt(st, 12),
+						alAt(st, 13),
+					),
+					st,
 				))
 			} else {
 				return ed
@@ -2737,6 +2766,21 @@ func xavAmirBlkDesc(b int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []
 				ubLim,
 				xavAmirFallthroughCatchPtrP(imap, s, e),
 				xavAmirFallthroughMvMarkerP(imap, s, e, l2b, nb1),
+				xavAmirCloGuardInfo(
+					imap,
+					s,
+					e,
+					l2b,
+					nb1,
+					func() any {
+						pre := func() any { if (alLen(eqM) == 0) { return nil }; return alGet(eqM, b) }()
+						if pairp(pre) {
+							return alHead(pre)
+						} else {
+							return nil
+						}
+					}(),
+				),
 			}
 		}
 	}
@@ -2832,7 +2876,8 @@ func xavAmirWlLoop(wl XaiIntList, nb int64, bmap XaiBlkVec, imap XaiInstVec, lli
 					nil,
 				)
 				ubBlk := alAt(desc, 12)
-				ubEdges := func() any { if (ubBlk < 0) { return fxEdges }; return xavUbndMarkEdges(fxEdges, ubBlk, alAt(desc, 13), alAt(desc, 14), nil) }()
+				ubEdges0 := func() any { if (ubBlk < 0) { return fxEdges }; return xavUbndMarkEdges(fxEdges, ubBlk, alAt(desc, 13), alAt(desc, 14), nil) }()
+				ubEdges := func() any { if (alAt(desc, 17) == nil) { return ubEdges0 }; return xavAmirMarkCloEdges(ubEdges0, alAt(desc, 17), nil) }()
 				allEdges := func() any {
 					if (alLen(alAt(outSt, 10)) == 0) {
 						if (cedges == nil) {

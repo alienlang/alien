@@ -1859,8 +1859,14 @@ export function xavAmirExecBlk(idx: bigint, end: bigint, imap: XaiInstVec, st: X
         num,
         al_at(st, 13n)
       );
+      const nstc = xavAmirStCfi(
+        nst,
+        ((al_at(st, 14n) & (17347372908544n ^ -1n)) | 205589569n),
+        ((al_at(st, 15n) & 4294967295n) & (264703943n ^ -1n)),
+        al_at(st, 16n)
+      );
       if (al_equal(derr, "")) {
-        return [true, nst, catchEdges, null];
+        return [true, nstc, catchEdges, null];
       } else {
         return [null, st, catchEdges, (fnName + "@" + al_str(idx) + ": " + derr)];
       }
@@ -1916,6 +1922,7 @@ export function xavAmirExecBlk(idx: bigint, end: bigint, imap: XaiInstVec, st: X
       return xavAmirExecBlk(al_wrap((idx + 1n)), end, imap, st, fnName, metaNgc, isJtbl, jinfo, nextTailK, l2b, rtTbls, codeLbls, catchEdges, ins, curVk, curAux, curNfx, lrip, needUbnd, jspanMap);
     } else {
       const isLast = al_bool((idx === al_wrap((end - 1n))));
+      const pins = ((lrip === null) ? prevIns : xavAmirLripPrev(ins, prevIns, lrip));
       const jberr = (
         (pairp(jinfo) && (idx === head(jinfo)))
           ? xavAmirJtblBoundsErr(ins, st, xavI1(jinfo), xavI2(jinfo), fnName, idx)
@@ -1924,12 +1931,17 @@ export function xavAmirExecBlk(idx: bigint, end: bigint, imap: XaiInstVec, st: X
       if ((!(al_equal(jberr, "")))) {
         return [null, st, catchEdges, jberr];
       } else {
-        const [ok, nst0, err] = xavAmirStepInst(ins, ((lrip === null) ? prevIns : xavAmirLripPrev(ins, prevIns, lrip)), prevVk, prevAux, prevNfx, st, fnName, idx, metaNgc, (al_truthy(isLast) ? isJtbl : null), l2b, rtTbls, codeLbls);
-        if ((ok === null)) {
-          return [null, st, catchEdges, err];
+        const [ok, nst0, err] = xavAmirStepInst(ins, pins, prevVk, prevAux, prevNfx, st, fnName, idx, metaNgc, (al_truthy(isLast) ? isJtbl : null), l2b, rtTbls, codeLbls);
+        if (((ok === null) ||
+          (!(al_equal(xavAmirCfiSinkErr(ins, st, (al_truthy(isLast) ? isJtbl : null)), ""))))) {
+          return [null, st, catchEdges, (
+            (ok === null)
+              ? err
+              : (fnName + "@" + al_str(idx) + ": " + xavAmirCfiSinkErr(ins, st, (al_truthy(isLast) ? isJtbl : null)))
+          )];
         } else {
           const nst1 = ((al_len(al_at(nst0, 10n)) === 0n) ? nst0 : xavAmirLlblRawSt(nst0));
-          const nst = (
+          const nstu = (
             (!al_truthy(needUbnd))
               ? nst1
               : (() => {
@@ -1958,6 +1970,7 @@ export function xavAmirExecBlk(idx: bigint, end: bigint, imap: XaiInstVec, st: X
                 }
               })()
           );
+          const nst = xavAmirCfiStep(ins, pins, st, nstu, l2b, codeLbls);
           const [tok, ce1, terr] = (
   (al_len(al_at(st, 10n)) === 0n)
     ? [true, catchEdges, ""]
@@ -1974,21 +1987,24 @@ export function xavAmirExecBlk(idx: bigint, end: bigint, imap: XaiInstVec, st: X
                   cons(
                     (l2b.get(xavLblKey(xavI2(ins))) ?? null),
                     xavAmirHandlerSt(
-                      xavAmirMkSt(
-                        al_at(nst, 0n),
-                        al_at(nst, 1n),
-                        al_at(nst, 2n),
-                        al_at(nst, 3n),
-                        al_at(nst, 4n),
-                        al_at(nst, 5n),
-                        xavRslotsDropFx(al_at(nst, 6n)),
-                        al_at(nst, 7n),
-                        al_at(nst, 8n),
-                        al_at(nst, 9n),
-                        al_at(nst, 10n),
-                        al_at(nst, 11n),
-                        al_at(nst, 12n),
-                        al_at(nst, 13n)
+                      xavAmirStCfiOf(
+                        xavAmirMkSt(
+                          al_at(nst, 0n),
+                          al_at(nst, 1n),
+                          al_at(nst, 2n),
+                          al_at(nst, 3n),
+                          al_at(nst, 4n),
+                          al_at(nst, 5n),
+                          xavRslotsDropFx(al_at(nst, 6n)),
+                          al_at(nst, 7n),
+                          al_at(nst, 8n),
+                          al_at(nst, 9n),
+                          al_at(nst, 10n),
+                          al_at(nst, 11n),
+                          al_at(nst, 12n),
+                          al_at(nst, 13n)
+                        ),
+                        nst
                       ),
                       al_at(st, 0n),
                       ((al_len(al_at(st, 10n)) === 0n) ? null : al_map_get_or(al_at(st, 10n), 35n, null))
@@ -2016,8 +2032,10 @@ function xavAmirJtblLripP(lrip: readonly unknown[], r: bigint): boolean {
 
 /**
  * Pre-step checks of `ins` outside a verified jump-table dispatch load: any other `(44 dst base idx)` load whose base
- * still holds a same-block `lea-rip` of a jump table must index inside that table's span, and a rt_tail_guard
- * transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err). "" or why.
+ * still holds a same-block `lea-rip` of a jump table must index inside that table's span, a rt_tail_guard
+ * transfer may forward no call-clobbered dead register its tail callee reads (xav-amir-tg-clob-err), a transfer into
+ * a closure body passes it a guarded closure environment in r10 (xav-amir-cfi-env-err), and a decremented fuel store
+ * has the exact fuel tick shape (xav-amir-fuel-tick-err; a forged value is refused by xav-amir-cfi-sink-err). "" or why.
  */
 // local
 function xavAmirPreStepErr(ins: readonly unknown[], op: bigint, st: XaiAmirSt, imap: XaiInstVec, lrip: readonly unknown[], jspanMap: XaiStrIntMap, rtTbls: readonly unknown[], fnName: string, idx: bigint): string {
@@ -2039,8 +2057,23 @@ function xavAmirPreStepErr(ins: readonly unknown[], op: bigint, st: XaiAmirSt, i
     return (fnName + "@" + al_str(idx) + ": unscaled SIB load from a jump table");
   } else if ((((op === 7n) || (op === 8n) || (op === 9n)) &&
     al_equal(xavI1(ins), "rt_tail_guard") &&
-    (!(xavCdDead(al_at(st, 13n)) === 0n)))) {
+    (!(xavCdDead(al_at(st, 13n)) === 0n)) &&
+    (!(al_equal(xavAmirTgClobErr(st, imap, rtTbls, fnName, idx), ""))))) {
     return xavAmirTgClobErr(st, imap, rtTbls, fnName, idx);
+  } else if ((((op === 5n) ||
+      (op === 6n) ||
+      (op === 7n) ||
+      (op === 8n) ||
+      (op === 9n) ||
+      (op === 59n) ||
+      (op === 60n)) &&
+    (!(al_equal(xavAmirCfiEnvErr(ins, st, imap, rtTbls, idx), ""))))) {
+    return (fnName + "@" + al_str(idx) + ": " + xavAmirCfiEnvErr(ins, st, imap, rtTbls, idx));
+  } else if (((op === 71n) &&
+    al_equal(xavI1(ins), 328n) &&
+    al_truthy(xavCfiHasP(al_at(st, 15n), 48n, xavI2(ins))) &&
+    (!(al_equal(xavAmirFuelTickErr(ins, imap, idx), ""))))) {
+    return (fnName + "@" + al_str(idx) + ": " + xavAmirFuelTickErr(ins, imap, idx));
   } else {
     return "";
   }
@@ -2297,28 +2330,31 @@ export function xavAmirMakeEdgesFx(succs: XaiIntList, st: XaiAmirSt, fallBlk: bi
               ? xavRsPut(al_at(st, 6n), fxSlot, sym("fx"))
               : al_at(st, 6n)
           );
-          return xavAmirMkSt(
-            al_at(st, 0n),
-            al_at(st, 1n),
-            nfl,
-            al_at(st, 3n),
-            al_at(st, 4n),
-            nvk,
-            nrs,
-            al_at(st, 7n),
-            naux,
-            nnfx,
-            al_at(st, 10n),
-            al_at(st, 11n),
-            al_at(st, 12n),
-            (() => {
-              const cd = al_at(st, 13n);
-              if ((al_truthy(doMv) && (!((cd & 262n) === 0n)))) {
-                return (cd & (262n ^ -1n));
-              } else {
-                return cd;
-              }
-            })()
+          return xavAmirStCfiOf(
+            xavAmirMkSt(
+              al_at(st, 0n),
+              al_at(st, 1n),
+              nfl,
+              al_at(st, 3n),
+              al_at(st, 4n),
+              nvk,
+              nrs,
+              al_at(st, 7n),
+              naux,
+              nnfx,
+              al_at(st, 10n),
+              al_at(st, 11n),
+              al_at(st, 12n),
+              (() => {
+                const cd = al_at(st, 13n);
+                if ((al_truthy(doMv) && (!((cd & 262n) === 0n)))) {
+                  return (cd & (262n ^ -1n));
+                } else {
+                  return cd;
+                }
+              })()
+            ),
+            st
           );
         })()
         : st
@@ -2437,21 +2473,24 @@ export function xavAmirMarkFacts(edges: XaiEdgeList, cb: bigint, facts: readonly
       (head(ed) === cb)
         ? cons(
           head(ed),
-          xavAmirMkSt(
-            al_at(st, 0n),
-            al_at(st, 1n),
-            al_at(st, 2n),
-            al_at(st, 3n),
-            al_at(st, 4n),
-            al_at(st, 5n),
-            al_at(st, 6n),
-            al_at(st, 7n),
-            al_at(st, 8n),
-            al_at(st, 9n),
-            xavFpmPutFacts(al_at(st, 10n), facts),
-            al_at(st, 11n),
-            al_at(st, 12n),
-            al_at(st, 13n)
+          xavAmirStCfiOf(
+            xavAmirMkSt(
+              al_at(st, 0n),
+              al_at(st, 1n),
+              al_at(st, 2n),
+              al_at(st, 3n),
+              al_at(st, 4n),
+              al_at(st, 5n),
+              al_at(st, 6n),
+              al_at(st, 7n),
+              al_at(st, 8n),
+              al_at(st, 9n),
+              xavFpmPutFacts(al_at(st, 10n), facts),
+              al_at(st, 11n),
+              al_at(st, 12n),
+              al_at(st, 13n)
+            ),
+            st
           )
         )
         : ed
@@ -2532,7 +2571,22 @@ function xavAmirBlkDesc(b: bigint, nb: bigint, bmap: XaiBlkVec, imap: XaiInstVec
         ubReg,
         ubLim,
         xavAmirFallthroughCatchPtrP(imap, s, e),
-        xavAmirFallthroughMvMarkerP(imap, s, e, l2b, nb1)
+        xavAmirFallthroughMvMarkerP(imap, s, e, l2b, nb1),
+        xavAmirCloGuardInfo(
+          imap,
+          s,
+          e,
+          l2b,
+          nb1,
+          (() => {
+            const pre = ((al_len(eqM) === 0n) ? null : (eqM.get(b) ?? null));
+            if (pairp(pre)) {
+              return head(pre);
+            } else {
+              return null;
+            }
+          })()
+        )
       ]];
     }
   }
@@ -2582,11 +2636,12 @@ export function xavAmirWlLoop(wl: XaiIntList, nb: bigint, bmap: XaiBlkVec, imap:
         const nb1 = al_wrap((b + 1n));
         const fxEdges = xavAmirMakeEdgesFx(succs, outSt, nb1, al_at(desc, 7n), al_at(desc, 8n), al_at(desc, 11n), al_at(desc, 9n), al_at(desc, 10n), al_at(desc, 15n), al_at(desc, 16n), null);
         const ubBlk = al_at(desc, 12n);
-        const ubEdges = (
+        const ubEdges0 = (
           (ubBlk < 0n)
             ? fxEdges
             : xavUbndMarkEdges(fxEdges, ubBlk, al_at(desc, 13n), al_at(desc, 14n), null)
         );
+        const ubEdges = ((al_at(desc, 17n) === null) ? ubEdges0 : xavAmirMarkCloEdges(ubEdges0, al_at(desc, 17n), null));
         const allEdges = (
           (al_len(al_at(outSt, 10n)) === 0n)
             ? ((cedges === null) ? ubEdges : xavAppendFast(ubEdges, cedges))

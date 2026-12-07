@@ -183,8 +183,10 @@
       (if (fx= b tgt-blk)
         (bind (nub num) (xav-ubnd-tighten (at st 11) (at st 12) r u)
           (xav-ubnd-mark-edges (cdr edges) tgt-blk r u
-            (cons (cons b (xav-amir-mk-st (at st 0) (at st 1) (at st 2) (at st 3) (at st 4)
-                            (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) nub num (at st 13)))
+            (cons (cons b (xav-amir-st-cfi-of
+                            (xav-amir-mk-st (at st 0) (at st 1) (at st 2) (at st 3) (at st 4)
+                              (at st 5) (at st 6) (at st 7) (at st 8) (at st 9) (at st 10) nub num (at st 13))
+                            st))
                   acc)))
         (xav-ubnd-mark-edges (cdr edges) tgt-blk r u (cons ed acc))))))
 
@@ -1189,3 +1191,583 @@
           ""
           (cat fn-name "@" (str idx) ": call-clobbered register " (xav-reg-name (xav-first-bit-loop bad 0))
                " forwarded through rt_tail_guard to " (if (stringp tg-lbl) tg-lbl "<dynamic>")))))))
+
+;;; ---- Section 9d: x86-64 closure CFI provenance and sandbox fuel integrity ----
+;;; Slots 14..16 of the AIR MIR state (xav-amir-mk-st) carry, per GPR:
+;;;   14 `cfa`: bits 0..15 F (may hold a forged word: a constant with the closure tag 4 in its low bits, an ALU result
+;;;      that is no proven fixnum, a label address, a partial or XMM-derived load, a word reloaded from a forged frame
+;;;      or thread-context word, or a word read through a static-data-derived pointer), bits 16..31 S (computed from a
+;;;      static data object address or an immediate of at least 64 KiB, an absolute address: no word read through it is
+;;;      a value), bits 32..47 E (the exact lea-rip address of a user function entry);
+;;;   15 `cfb`: bits 0..15 G (a closure that passed the inline tag-4 guard while not forged), bits 16..31 W (the code
+;;;      word `[c+4]` of such a closure), bits 32..47 FL (equals the current sandbox fuel gs:[328]), bits 48..59 FD
+;;;      (rax..r11 only: the current fuel minus a positive immediate);
+;;;   16 `cfm`: nil, 'all or a map from frame (entry-rsp-relative address) and thread-context (2^40 + offset) word keys
+;;;      to the F (1) and S (2) bits of the word last stored there.
+;;; F and S join by union and E, G, W, FL and FD by intersection. xav-amir-mk-st builds every state fail-closed (all F
+;;; and S, no proof, every memory word forged) and xav-amir-exec-blk sets the exact words after each instruction.
+;;; Open (the memory-trust boundary, as on AArch64): a word stored to the heap or other untracked memory and loaded back
+;;; through a value pointer, a value passed to or returned by another function, and a closure argument of a runtime
+;;; routine outside xav-amir-rt-clo-arg-mask are trusted Alien values.
+
+;; True when bit `r` of the 16-bit mask at bit offset `sh` of the packed CFI word `w` is set.
+(def xav-cfi-has-p ((w i64) (sh i64) (r i64)) -> bool
+  (and (fx>= r 0) (fx< r 16) (not (fx= (fxand (fxshr w sh) (xav-bit r)) 0))))
+
+;; `cfa` word `a` with GPR `d` re-marked: forged `f`, static-derived `s`, exact user entry address `e`.
+(def xav-cfa-put ((a i64) (d i64) (f bool) (s bool) (e bool)) -> i64
+  (let* ((bt (xav-bit d))
+         (clr (fxand a (fxxor (fxor bt (fxor (fxshl bt 16) (fxshl bt 32))) -1))))
+    (fxor clr (fxor (if f bt 0) (fxor (if s (fxshl bt 16) 0) (if e (fxshl bt 32) 0))))))
+
+;; `cfb` word `b` with GPR `d` re-marked: guarded closure `g`, closure code word `w`, current fuel `fl`, current fuel
+;; minus a positive immediate `fd` (rax..r11 only).
+(def xav-cfb-put ((b i64) (d i64) (g bool) (w bool) (fl bool) (fd bool)) -> i64
+  (let* ((bt (xav-bit d))
+         (bd (if (fx< d 12) (fxshl bt 48) 0))
+         (clr (fxand b (fxxor (fxor bt (fxor (fxshl bt 16) (fxor (fxshl bt 32) bd))) -1))))
+    (fxor clr (fxor (if g bt 0) (fxor (if w (fxshl bt 16) 0) (fxor (if fl (fxshl bt 32) 0) (if (and fd (fx< d 12)) bd 0)))))))
+
+;; F/S bits (1 forged, 2 static-derived) of the memory word at key `k` of map `m`: 3 for the fail-closed 'all.
+(def xav-cfm-get (m (k i64)) -> i64
+  (cond ((null m) 0) ((eq m 'all) 3) (t (get-or m k 0))))
+
+;; Memory map `m` with the word at key `k` set to F/S bits `v`, removed when 0; 'all stays 'all.
+(def xav-cfm-put (m (k i64) (v i64))
+  (cond
+    ((eq m 'all) m)
+    ((fx= v 0) (cond ((null m) m) ((not (has m k)) m) ((fx= (map-len m) 1) nil) (t (del m k))))
+    ((null m) (put (map) k v))
+    ((fx= (get-or m k 0) v) m)
+    (t (put m k v))))
+
+;; Memory map `m` with every aligned word from key `k` (8-aligned) below `end` marked forged.
+(def- xav-cfm-taint-loop (m (k i64) (end i64))
+  (if (fx>= k end) m (xav-cfm-taint-loop (xav-cfm-put m k (fxor (fxand (xav-cfm-get m k) 3) 1)) (fx+ k 8) end)))
+
+;; Join of two memory maps at a CFG merge: the union of their words, each with the union of its F/S bits; `a`
+;; itself when it already covers `b`.
+(def xav-cfm-merge (a b)
+  (cond
+    ((eq a b) a)
+    ((or (eq a 'all) (eq b 'all)) 'all)
+    ((null b) (xav-cfm-drop-g a (map-keys a) a))
+    ((null a) (xav-cfm-drop-g b (map-keys b) b))
+    (t (let ((res (xav-cfm-merge-loop (map-keys a) a b (xav-cfm-merge-loop (map-keys b) b a a))))
+         (if (fx= (map-len res) 0) nil res)))))
+
+;; Fold the words of keys `ks` of map `b` into `acc` (xav-cfm-merge against the other side `o`): F/S bits unite and
+;; the guarded-closure bit 4 survives only where both sides carry it.
+(def- xav-cfm-merge-loop ((ks list) b o acc)
+  (if (null ks)
+    acc
+    (let* ((k (car ks))
+           (old (get-or acc k 0))
+           (vb (get b k))
+           (v (fxor (fxand (fxor old vb) 3) (fxand (fxand vb (get-or o k 0)) 4))))
+      (xav-cfm-merge-loop (cdr ks) b o (cond ((fx= v old) acc) ((fx= v 0) (del acc k)) (t (put acc k v)))))))
+
+;; Map `m` without the guarded-closure bit 4 on keys `ks` (a merge with a side that marks nothing), `m0` itself when
+;; none carried it.
+(def- xav-cfm-drop-g (m0 (ks list) m)
+  (if (null ks)
+    (if (fx= (map-len m) 0) nil m)
+    (let ((v (get m (car ks))))
+      (xav-cfm-drop-g m0
+        (cdr ks)
+        (cond
+          ((fx= (fxand v 4) 0) m)
+          ((fx= v 4) (del m (car ks)))
+          (t (put m (car ks) (fxand v 3))))))))
+
+;; True when the memory maps `a` and `b` mark the same words with the same bits.
+(def xav-cfm-eq-p (a b) -> bool
+  (cond
+    ((eq a b) t)
+    ((or (null a) (null b) (eq a 'all) (eq b 'all)) nil)
+    ((not (fx= (map-len a) (map-len b))) nil)
+    (t (xav-cfm-eq-loop (map-keys a) a b))))
+
+;; True when every key of `ks` maps to the same bits in `a` and `b`.
+(def- xav-cfm-eq-loop ((ks list) a b) -> bool
+  (cond
+    ((null ks) t)
+    ((not (fx= (get a (car ks)) (get-or b (car ks) -1))) nil)
+    (t (xav-cfm-eq-loop (cdr ks) a b))))
+
+;; State `st` with CFI words `a`, `b` and memory map `m` (slots 14..16), `st` itself when they are unchanged.
+(def xav-amir-st-cfi ((st xai-amir-st) (a i64) (b i64) m) -> xai-amir-st
+  (if (and (fx= (at st 14) a) (fx= (at st 15) b) (eq (at st 16) m))
+    st
+    (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6) (at st 7) (at st 8) (at st 9)
+         (at st 10) (at st 11) (at st 12) (at st 13) a b m)))
+
+;; State `dst` carrying the CFI slots of `src`.
+(def xav-amir-st-cfi-of ((dst xai-amir-st) (src xai-amir-st)) -> xai-amir-st
+  (xav-amir-st-cfi dst (at src 14) (at src 15) (at src 16)))
+
+;; CFI slots joined at a CFG merge of `old` and `new`: (values cfa cfb cfm), F and S by union, the rest by intersection.
+(def xav-amir-cfi-join ((old xai-amir-st) (new xai-amir-st))
+  (let ((a1 (at old 14)) (a2 (at new 14)))
+    (values (fxor (fxand (fxor a1 a2) 4294967295) (fxand (fxand a1 a2) (fxshl 65535 32)))
+            (fxand (at old 15) (at new 15))
+            (xav-cfm-merge (at old 16) (at new 16)))))
+
+;; True when GPR `r` of state `st` may hold a real closure if its low 3 bits are the tag 4: not forged, a value kind
+;; (tagged or any), no fresh allocation and no frame, thread-context, local code label or label address provenance.
+(def xav-amir-cfi-elig-p ((st xai-amir-st) (r i64)) -> bool
+  (let ((fpm (at st 10))
+        (k (xav-vk-get (at st 5) r)))
+    (and (fx>= r 0) (fx< r 16) (not (fx= r 4)) (not (fx= r 5)) (not (fx= r 12)) (not (fx= r 13))
+         (not (xav-cfi-has-p (at st 14) 0 r))
+         (or (fx= k 1) (fx= k 3))
+         (fx= (fxand (at st 3) (xav-bit r)) 0)
+         (or (fx= (map-len fpm) 0)
+             (and (not (has fpm r)) (not (has fpm (fx+ r 16)))
+                  (fx= (fxand (fxor (get-or fpm 36 0) (get-or fpm 37 0)) (xav-bit r)) 0))))))
+
+;; Memory-map key of the word at `[base+disp]` in state `st`: its entry-rsp-relative frame address, 2^40 plus its
+;; thread-context offset through the exact TC base, or nil (heap or other untracked memory, or an unknown offset).
+(def xav-amir-cfi-mem-key ((st xai-amir-st) (base i64) disp)
+  (let* ((fpm (at st 10))
+         (be (xav-fp-base-ea base (at st 0) (xav-flag-pm (at st 2) 1) fpm))
+         (p (xav-fpm-tc-prov fpm base)))
+    (cond
+      ((not (and (numberp disp) (>= disp -1000000000) (<= disp 1000000000))) nil)
+      ((numberp be) (fx+ be disp))
+      ((and (pairp p) (eq (car p) 'tcb) (numberp (cdr p))) (fx+ 1099511627776 (fx+ (cdr p) disp)))
+      (t nil))))
+
+;; F/S bits of the qword a load of `[base+disp]` reads in state `st`: an aligned frame word or a thread-context value
+;; word its memory-map bits (every raw TC word, the fuel included, is forged), a frame or TC address of unknown offset
+;; forged, a word read through a static-data-derived base forged (string bytes and constant pools are no values), and
+;; any other heap word clean (the memory-trust boundary: words stored to the heap are not tracked).
+(def xav-amir-cfi-load-bits ((st xai-amir-st) (base i64) disp) -> i64
+  (let* ((fpm (at st 10))
+         (be (xav-fp-base-ea base (at st 0) (xav-flag-pm (at st 2) 1) fpm))
+         (p (xav-fpm-tc-prov fpm base)))
+    (cond
+      ((not (and (numberp disp) (>= disp -1000000000) (<= disp 1000000000))) 1)
+      ((numberp be) (let ((ea (fx+ be disp))) (if (fx= (fxand ea 7) 0) (xav-cfm-get (at st 16) ea) 1)))
+      ((not (null be)) 1)
+      ((not (null p))
+       (if (and (pairp p) (eq (car p) 'tcb) (numberp (cdr p)) (xav-tc-value-off-p (fx+ (cdr p) disp)))
+         (xav-cfm-get (at st 16) (fx+ 1099511627776 (fx+ (cdr p) disp)))
+         1))
+      ((xav-cfi-has-p (at st 14) 16 base) 1)
+      (t 0))))
+
+;; True when a qword SIB load `[base + idx*k]` in state `st` may read a forged word: a frame or thread-context base or
+;; index (those words are tracked only at exact offsets), or a static-data or constant-derived base (string bytes,
+;; constant pools, absolute addresses); the index is an offset, so a constant index into a value stays clean.
+(def- xav-amir-cfi-sib-forged-p ((st xai-amir-st) (base i64) (idx i64)) -> bool
+  (let ((fpm (at st 10))
+        (rsp (at st 0))
+        (framed (xav-flag-pm (at st 2) 1)))
+    (or (not (null (xav-fp-base-ea base rsp framed fpm))) (not (null (xav-fp-base-ea idx rsp framed fpm)))
+        (not (null (xav-fpm-tc-prov fpm base))) (not (null (xav-fpm-tc-prov fpm idx)))
+        (xav-cfi-has-p (at st 14) 16 base))))
+
+;; F/S bits a qword store records for source GPR `r` in `cfa` word `a`.
+(def- xav-cfi-src-bits ((a i64) (r i64)) -> i64
+  (fxor (if (xav-cfi-has-p a 0 r) 1 0) (if (xav-cfi-has-p a 16 r) 2 0)))
+
+;; F/S bits a qword store records for an immediate: forged when its low 3 bits are the closure tag 4.
+(def- xav-cfi-imm-bits (imm) -> i64
+  (if (and (numberp imm) (not (f64p imm)) (equal (mod imm 8) 4)) 1 0))
+
+;; True when immediate `imm` may be an absolute address of mapped memory: at least 64 KiB (Linux never maps the pages
+;; below mmap_min_addr, so nil, small fixnums and other small constants that merge with pointers stay clean).
+(def- xav-cfi-abs-imm-p (imm) -> bool
+  (and (numberp imm) (not (f64p imm)) (>= imm 65536)))
+
+;; Memory map `m` after a store of `w` bytes at key `k` (nil: untracked memory) whose qword F/S bits are `v` (-1 for
+;; a partial, XMM or atomic store): an aligned qword records `v`, anything else marks every touched word forged.
+(def- xav-cfm-store (m k (w i64) (v i64))
+  (cond
+    ((null k) m)
+    ((and (fx= w 8) (fx>= v 0) (fx= (fxand k 7) 0)) (xav-cfm-put m k v))
+    (t (xav-cfm-taint-loop m (fxand k -8) (fx+ k w)))))
+
+;; Memory map after `ins` in state `st` (`a` its pre-state `cfa` word): every store into a tracked frame or
+;; thread-context word (push, mov, immediate, partial, XMM, atomic, direct gs:) updates it (xav-cfm-store).
+(def xav-amir-cfi-store-map ((ins list) (st xai-amir-st) (a i64))
+  (let ((op (car ins))
+        (m (at st 16)))
+    (case op
+      (18 (xav-cfm-store m (fx- (at st 0) 8) 8 (xav-cfi-src-bits a (xav-i1 ins))))
+      (20 (xav-cfm-store m (fx- (at st 0) 8) 8 (xav-cfi-imm-bits (xav-i1 ins))))
+      (3 (xav-cfm-store m (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)) 8 (xav-cfi-src-bits a (xav-i3 ins))))
+      (142 (xav-cfm-store m (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)) 8 (xav-cfi-imm-bits (xav-i3 ins))))
+      (73 (xav-cfm-store m (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)) 8 (xav-cfi-src-bits a (xav-i3 ins))))
+      ((71 150)
+       (let ((off (xav-i1 ins)))
+         (if (not (and (numberp off) (>= off -1000000000) (<= off 1000000000)))
+           m
+           (xav-cfm-store m (fx+ 1099511627776 off) 8
+             (if (fx= op 71) (xav-cfi-src-bits a (xav-i2 ins)) (xav-cfi-imm-bits (xav-i2 ins)))))))
+      ((39 136 144 72 74 96 98 107 115 122 128 151)
+       (let ((w (case op (39 1) (144 2) ((136 115) 4) ((72 74 96) 8) ((98 151) 16) (else 32))))
+         (xav-cfm-store m (xav-amir-cfi-mem-key st (xav-i1 ins) (xav-i2 ins)) w -1)))
+      (else m))))
+
+;; True when lea-rip label `lbl` is the exact entry of a user function (`xfn_*` / `xfn:*`, bare or behind an object
+;; prefix), never a local block label of the current function (xav-amir-code-ref-p) or a runtime routine.
+(def- xav-amir-cfi-entry-lbl-p (lbl (l2b xai-str-int-map)) -> bool
+  (and (stringp lbl) (or (xav-amir-user-ns-p lbl "xfn_") (xav-amir-user-ns-p lbl "xfn:"))
+       (not (xav-amir-code-ref-p lbl l2b))))
+
+;; `(values cfa cfb)` for GPR destination `d` of a load (or the old memory word of xadd / xchg / cmpxchg) of
+;; `[base+disp]` in state `st` over defaults `a0`/`b0`: the code word `[c+4]` of a guarded closure `c` (W, forged: a
+;; code address is no value), otherwise the word's F/S bits (xav-amir-cfi-load-bits) unless `fx` proves a fixnum, and a
+;; guarded closure (G) from a frame word a closure guard marked (memory-map bit 4) that reloads as a value (`dvk`, the
+;; destination's value kind after the step: a slot left unscanned across a GC call reloads raw).
+(def- xav-amir-cfi-load-dst ((st xai-amir-st) (a0 i64) (b0 i64) (d i64) (base i64) disp (fx bool) (ext i64) (dvk i64))
+  (let* ((cw (and (equal disp 4) (fx< ext 0) (xav-cfi-has-p (at st 15) 0 base)))
+         (bits (fxor (if (fx< ext 0) 0 ext) (xav-amir-cfi-load-bits st base disp)))
+         (g (and (fx< ext 0) (not cw) (fx= (fxand bits 5) 4) (or (fx= dvk 1) (fx= dvk 3)))))
+    (values (xav-cfa-put a0 d (or cw (and (not fx) (not (fx= (fxand bits 1) 0)))) (not (fx= (fxand bits 2) 0)) nil)
+            (xav-cfb-put b0 d g cw nil nil))))
+
+;; `(values cfa cfb)` after non-call `ins` (state `st` before it, `nst` after the step, `rmask`/`wmask` its GPR read
+;; and write masks): every written GPR loses its G/W/E/FL/FD marks and becomes forged unless `nst` proves it a fixnum,
+;; and static-derived when it read a static-derived GPR; copies, cmov, loads, constants (static-derived when they may
+;; be an absolute address, xav-cfi-abs-imm-p), lea-sib (static-derived through its base only), rip-relative value loads, static-object and allocation
+;; tags and the fuel tick refine that (Section 9d).
+(def xav-amir-cfi-regs ((ins list) prev-ins (st xai-amir-st) (nst xai-amir-st) (rmask i64) (wmask i64)
+                        (l2b xai-str-int-map) (code-lbls xai-str-set))
+  (let* ((op (car ins))
+         (a (at st 14))
+         (b (at st 15))
+         (wm3 (fxor wmask (fxor (fxshl wmask 16) (fxshl wmask 32))))
+         (fxp (fxand (fxshr (at nst 8) 16) 65535))
+         (sdef (if (fx= (fxand (fxshr a 16) rmask) 0) 0 wmask))
+         (a0 (fxor (fxand a (fxxor wm3 -1)) (fxor (fxand wmask (fxxor fxp -1)) (fxshl sdef 16))))
+         (b0 (fxand b (fxxor (fxor wm3 (fxshl (fxand wmask 4095) 48)) -1)))
+         (d (if (or (fx= op 76) (fx= op 140)) (xav-i2 ins) (xav-i1 ins)))
+         (dfx (and (numberp d) (xav-cfi-has-p fxp 0 d))))
+    (case op
+      (1 (let ((s (xav-i2 ins)))
+           (values (xav-cfa-put a0 d (xav-cfi-has-p a 0 s) (xav-cfi-has-p a 16 s) (xav-cfi-has-p a 32 s))
+                   (xav-cfb-put b0 d (xav-cfi-has-p b 0 s) (xav-cfi-has-p b 16 s) (xav-cfi-has-p b 32 s)
+                     (xav-cfi-has-p b 48 s)))))
+      (76 (let ((s (xav-i3 ins)))
+            (values (xav-cfa-put a0 d (or (xav-cfi-has-p a 0 d) (xav-cfi-has-p a 0 s))
+                      (or (xav-cfi-has-p a 16 d) (xav-cfi-has-p a 16 s)) (and (xav-cfi-has-p a 32 d) (xav-cfi-has-p a 32 s)))
+                    (xav-cfb-put b0 d (and (xav-cfi-has-p b 0 d) (xav-cfi-has-p b 0 s))
+                      (and (xav-cfi-has-p b 16 d) (xav-cfi-has-p b 16 s)) (and (xav-cfi-has-p b 32 d) (xav-cfi-has-p b 32 s))
+                      (and (xav-cfi-has-p b 48 d) (xav-cfi-has-p b 48 s))))))
+      (2 (xav-amir-cfi-load-dst st a0 b0 d (xav-i2 ins) (xav-i3 ins) dfx -1 (xav-vk-get (at nst 5) d)))
+      ((44 187) (values (xav-cfa-put a0 d (and (not dfx) (xav-amir-cfi-sib-forged-p st (xav-i2 ins) (xav-i3 ins))) nil nil) b0))
+      ((72 73) (xav-amir-cfi-load-dst st a0 b0 (xav-i3 ins) (xav-i1 ins) (xav-i2 ins) nil 0 0))
+      (74 (xav-amir-cfi-load-dst st a0 b0 0 (xav-i1 ins) (xav-i2 ins) nil (xav-cfi-src-bits a 0) 0))
+      (19 (let ((bits (xav-cfm-get (at st 16) (at st 0))))
+            (values (xav-cfa-put a0 d (and (not dfx) (not (fx= (fxand bits 1) 0))) (not (fx= (fxand bits 2) 0)) nil) b0)))
+      (70 (let* ((off (xav-i2 ins))
+                 (bits (if (and (numberp off) (xav-tc-value-off-p off)) (xav-cfm-get (at st 16) (fx+ 1099511627776 off)) 1)))
+            (values (xav-cfa-put a0 d (not (fx= (fxand bits 1) 0)) (not (fx= (fxand bits 2) 0)) nil)
+                    (xav-cfb-put b0 d nil nil (equal off 328) nil))))
+      (4 (values (xav-cfa-put a0 d (fx= (xav-cfi-imm-bits (xav-i2 ins)) 1) (xav-cfi-abs-imm-p (xav-i2 ins)) nil) b0))
+      (148 (values (xav-cfa-put a0 d (not dfx) (xav-cfi-has-p a 16 (xav-i2 ins)) nil) b0))
+      (16 (values (xav-cfa-put a0 d (not (xav-amir-rrip-val-lbl-p (xav-i2 ins) code-lbls)) nil nil) b0))
+      (15 (values (xav-cfa-put a0 d t (xav-amir-static-obj-lbl-p (xav-i2 ins) code-lbls) (xav-amir-cfi-entry-lbl-p (xav-i2 ins) l2b))
+                  b0))
+      ((11 14) (values (xav-amir-cfi-tag-a ins prev-ins st a a0 dfx code-lbls) (xav-amir-cfi-tick-b ins b b0)))
+      (12 (values a0 (xav-amir-cfi-tick-b ins b b0)))
+      ((24 27 163) (values (if (equal d (xav-i2 ins)) (xav-cfa-put a0 d nil nil nil) a0) b0))
+      (71 (if (equal (xav-i1 ins) 328)
+            (values a0 (fxor (fxand b 4294967295) (fxshl (xav-bit (xav-i2 ins)) 32)))
+            (values a0 b0)))
+      (else (values a0 b0)))))
+
+;; `cfa` word after `add d, imm` (11) or `lea d, [base+disp]` (14) over default `a0`: the static-object tag right
+;; after its lea-rip (xav-amir-static-tag-p) is a static value (clean, static-derived), an allocation tag of a fresh
+;; nursery object is a clean value unless it is the closure tag 4 (AIR never builds a closure inline), and
+;; `lea d, [s+0]` copies s's F/S/E bits.
+(def- xav-amir-cfi-tag-a ((ins list) prev-ins (st xai-amir-st) (a i64) (a0 i64) (dfx bool) (code-lbls xai-str-set)) -> i64
+  (let* ((op (car ins))
+         (d (xav-i1 ins))
+         (base (if (fx= op 11) d (xav-i2 ins)))
+         (k (if (fx= op 11) (xav-i2 ins) (xav-i3 ins))))
+    (cond
+      ((not (numberp k)) a0)
+      ((xav-amir-static-tag-p prev-ins base k code-lbls) (xav-cfa-put a0 d nil t nil))
+      ((and (not (fx= (fxand (at st 3) (xav-bit base)) 0)) (not (fx= (fxand k 7) 0)))
+       (xav-cfa-put a0 d (fx= (fxand k 7) 4) nil nil))
+      ((and (fx= op 14) (equal k 0))
+       (xav-cfa-put a0 d (and (not dfx) (xav-cfi-has-p a 0 base)) (xav-cfi-has-p a 16 base) (xav-cfi-has-p a 32 base)))
+      (t a0))))
+
+;; `cfb` word after `sub d, imm` (12) over default `b0`: the sandbox fuel tick makes `d` a decremented fuel copy (FD)
+;; when it held the current fuel (FL, never an earlier decrement: one tick, one subtraction) and `imm` is a positive
+;; i32.
+(def- xav-amir-cfi-tick-b ((ins list) (b i64) (b0 i64)) -> i64
+  (let ((d (xav-i1 ins))
+        (k (xav-i2 ins)))
+    (if (and (fx= (car ins) 12) (numberp k) (not (f64p k)) (>= k 1) (<= k 2147483647) (xav-cfi-has-p b 32 d))
+      (xav-cfb-put b0 d nil nil nil t)
+      b0)))
+
+;; `(values cfa cfb)` after call `ins` (9 / 59) from state `st`: the caller-saved GPRs (rax, rcx, rdx, rsi, rdi,
+;; r8..r11) lose every mark and become forged except the return registers (rax, and rdx/rcx/r8 after a user call that
+;; may return several values), rt_tail_guard_chk passes rax through, and no fuel copy survives (the callee ticks it).
+(def xav-amir-cfi-call ((ins list) (st xai-amir-st))
+  (let* ((a (at st 14))
+         (tgt (if (fx= (car ins) 9) (xav-i1 ins) nil))
+         (tgc (equal tgt "rt_tail_guard_chk"))
+         (res (fxor (if tgc 0 1)
+                (if (and (xav-mv-user-call-p tgt) (not (equal tgt "rt_b_funcall"))
+                         (not (and (stringp tgt) (xav-str-ends-with-p tgt "$f64"))))
+                  262 0)))
+         (c (if tgc 4038 4039))
+         (c3 (fxor c (fxor (fxshl c 16) (fxshl c 32)))))
+    (values (fxor (fxand a (fxxor c3 -1)) (fxand c (fxxor res -1)))
+            (fxand (fxand (at st 15) 4294967295) (fxxor (fxor c (fxshl c 16)) -1)))))
+
+;; State after `ins` stepped from `st` to `nst` (xav-amir-step-inst builds `nst` with fail-closed CFI slots): `nst`
+;; with slots 14..16 computed from `st` (xav-amir-cfi-regs, xav-amir-cfi-call, xav-amir-cfi-store-map).
+(def xav-amir-cfi-step ((ins list) prev-ins (st xai-amir-st) (nst xai-amir-st) (l2b xai-str-int-map) (code-lbls xai-str-set)) -> xai-amir-st
+  (let ((op (car ins)))
+    (if (or (fx= op 9) (fx= op 59))
+      (bind (a b) (xav-amir-cfi-call ins st)
+        (xav-amir-st-cfi nst a b (at st 16)))
+      (bind (rmask wmask _xr _xw) (xav-amir-rw-masks ins)
+        (bind (a b) (xav-amir-cfi-regs ins prev-ins st nst rmask wmask l2b code-lbls)
+          (xav-amir-st-cfi nst a b (xav-amir-cfi-store-map ins st (at st 14))))))))
+
+;; Indirect transfer check of target GPR `tr` (`what` names the transfer) under `cfa`/`cfb` words `a`/`b`: "" when it
+;; holds the exact address of a user function entry, or the code word of a guarded closure while r10 (the closure
+;; environment the callee reads) is a guarded closure too; else why not.
+(def- xav-amir-cfi-tgt-err ((tr i64) (a i64) (b i64) (what str)) -> str
+  (cond
+    ((xav-cfi-has-p a 32 tr) "")
+    ((and (xav-cfi-has-p b 16 tr) (xav-cfi-has-p b 0 10)) "")
+    ((xav-cfi-has-p b 16 tr)
+     (cat what " through " (xav-reg-name tr) " with a closure environment r10 that is not a guarded closure"))
+    (t (cat "unverified " what " target " (xav-reg-name tr)
+            ": not the code word of a tag-4-guarded closure nor a function entry address"))))
+
+;; rt_b_funcall / rt_b_apply check: "" unless the staged argv[0] (the closure, a counted frame word at the frame
+;; pointer in rsi, verified by xav-amir-staged-window-err) may be forged.
+(def- xav-amir-cfi-argv0-err ((st xai-amir-st) (tgt str)) -> str
+  (let* ((fpm (at st 10))
+         (be (if (fx= (map-len fpm) 0) nil (get-or fpm 6 nil))))
+    (cond
+      ((not (xav-amir-staged-cnt-pos-p st 7)) "")
+      ((not (numberp be)) (cat "closure dispatcher " tgt " argv[0] is not a tracked frame word"))
+      ((not (fx= (fxand (xav-cfm-get (at st 16) be) 1) 0))
+       (cat "closure dispatcher " tgt " called with a forged closure in argv[0]"))
+      (t ""))))
+
+;; GPRs holding a closure that runtime routine `tgt` calls (audited against its AIR routine signature in
+;; src/xa_air_rt_w1_data_hamt_b.aln, xa_air_rt_w2_par*.aln, xa_acr_par.aln, xa_acr_runtime.aln and the M4b
+;; rt_b_xa_try trampoline): the thunk or function in rdi of rt_b_xa_try, rt_b_map_fold, rt_b_spawn, rt_acr_spawn,
+;; rt_b_pmap, rt_b_pmap_vec, rt_acr_pmap, rt_acr_pmap_vec, rt_b_future and rt_acr_future, and both closures (rdi, rsi)
+;; of rt_b_pfold and rt_acr_pfold; 0 for every other routine (closures inside heap lists are trusted heap words).
+(def- xav-amir-rt-clo-arg-mask (tgt) -> i64
+  (cond
+    ((not (stringp tgt)) 0)
+    ((or (equal tgt "rt_b_xa_try") (equal tgt "rt_b_map_fold") (equal tgt "rt_b_spawn") (equal tgt "rt_acr_spawn")
+         (equal tgt "rt_b_pmap") (equal tgt "rt_b_pmap_vec") (equal tgt "rt_acr_pmap") (equal tgt "rt_acr_pmap_vec")
+         (equal tgt "rt_b_future") (equal tgt "rt_acr_future"))
+     128)
+    ((or (equal tgt "rt_b_pfold") (equal tgt "rt_acr_pfold")) 192)
+    (t 0)))
+
+;; CFI and fuel sink check of `ins` in state `st` (before it; `jtbl-last` marks a verified jump-table dispatch): every
+;; indirect call or jump (call-r, jmp-r, rt_tail_guard's r11) goes to a guarded closure's code word or a function
+;; entry, the closure dispatchers get an unforged closure (rt_call_clo* in rdi, rt_b_funcall / rt_b_apply in argv[0],
+;; the closure arguments of xav-amir-rt-clo-arg-mask), rt_alloc_clo gets a function entry, and gs:[328] only ever
+;; receives the current fuel minus a positive immediate.
+(def xav-amir-cfi-sink-err ((ins list) (st xai-amir-st) (jtbl-last bool)) -> str
+  (let ((op (car ins))
+        (a (at st 14))
+        (b (at st 15)))
+    (cond
+      ((or (fx= op 59) (fx= op 60))
+       (if (and (fx= op 60) jtbl-last) "" (xav-amir-cfi-tgt-err (xav-i1 ins) a b (if (fx= op 59) "call-r" "jmp-r"))))
+      ((and (fx= op 71) (equal (xav-i1 ins) 328))
+       (if (xav-cfi-has-p b 48 (xav-i2 ins))
+         ""
+         "sandbox fuel gs:[328] written with a value that is not the current fuel minus a positive immediate"))
+      ((not (or (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 9))) "")
+      (t
+       (let ((tgt (if (or (fx= op 5) (fx= op 6)) (xav-i2 ins) (xav-i1 ins))))
+         (cond
+           ((not (stringp tgt)) "")
+           ((equal tgt "rt_tail_guard") (xav-amir-cfi-tgt-err 11 a b "rt_tail_guard"))
+           ((or (equal tgt "rt_call_clo") (equal tgt "rt_call_clo_vec"))
+            (if (xav-amir-cfi-elig-p st 7) "" (cat "closure dispatcher " tgt " called with a forged closure value in rdi")))
+           ((equal tgt "rt_alloc_clo")
+            (if (xav-cfi-has-p a 32 7) "" "rt_alloc_clo code pointer rdi is not the address of a user function entry"))
+           ((or (equal tgt "rt_b_funcall") (equal tgt "rt_b_apply")) (xav-amir-cfi-argv0-err st tgt))
+           ((and (not (fx= (fxand (xav-amir-rt-clo-arg-mask tgt) 128) 0)) (not (xav-amir-cfi-elig-p st 7)))
+            (cat "runtime routine " tgt " called with a forged closure value in rdi"))
+           ((and (not (fx= (fxand (xav-amir-rt-clo-arg-mask tgt) 64) 0)) (not (xav-amir-cfi-elig-p st 6)))
+            (cat "runtime routine " tgt " called with a forged closure value in rsi"))
+           (t "")))))))
+
+;; Successor entered when the closure tag test ending block `[s, e)` (last instruction `i0`) matched (ZF=1: the
+;; fallthrough of `ne`, the local target of `e`), or -1.
+(def- xav-amir-clo-match-blk ((i0 list) (l2b xai-str-int-map) (fall-blk i64)) -> i64
+  (let* ((tgt (xav-i2 i0))
+         (tk (xav-lbl-key tgt))
+         (tb (if (has l2b tk) (get l2b tk) -1)))
+    (cond
+      ((not (or (fx= (car i0) 5) (fx= (car i0) 6))) -1)
+      ((and (equal (xav-i1 i0) "ne") (or (xav-trap-label-p tgt) (and (fx>= tb 0) (not (fx= tb fall-blk))))) fall-blk)
+      ((and (equal (xav-i1 i0) "e") (fx>= tb 0) (not (fx= tb fall-blk))) tb)
+      (t -1))))
+
+;; True when the last write to GPR `c` in `imap[s..i)` is a constant whose low 3 bits are not the closure tag 4 (so a
+;; tag-4 test of it never matches), scanning back with the fail-closed write superset.
+(def- xav-amir-clo-const-p ((imap xai-inst-vec) (s i64) (i i64) (c i64)) -> bool
+  (if (fx< i s)
+    nil
+    (let ((ins (at imap i)))
+      (cond
+        ((fx= (fxand (xav-gpr-write-superset ins) (xav-bit c)) 0) (xav-amir-clo-const-p imap s (fx- i 1) c))
+        ((and (fx= (car ins) 4) (equal (xav-i1 ins) c) (numberp (xav-i2 ins)) (not (f64p (xav-i2 ins))))
+         (not (equal (mod (xav-i2 ins) 8) 4)))
+        (t nil)))))
+
+;; Closure tag guard ending block `[s, e)` (`eq0` the copy partition at its entry, xav-amir-copy-eq): nil, or
+;; `(blk reg mask base disp drop)` for the successor `blk` entered when the low 3 bits matched the tag 4. Register forms
+;; `(14 t c -4) (13 t 7) (5|6 cc L)` and `(1 t c) (31 t 7) (10 t 4) (5|6 cc L)` test c (`reg`; `mask` the GPRs then
+;; bit-identical to it); `(2 t base disp) (31 t 7) (10 t 4) (5|6 cc L)` tests a frame word (`reg` -1); `drop` is t when
+;; c is a block-local constant whose low bits are not 4, so the matching edge is never taken.
+(def xav-amir-clo-guard-info ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64) eq0)
+  (if (fx< (fx- e s) 3)
+    nil
+    (let* ((i0 (at imap (fx- e 1)))
+           (i1 (at imap (fx- e 2)))
+           (i2 (at imap (fx- e 3)))
+           (i3 (if (fx>= (fx- e 4) s) (at imap (fx- e 4)) (list -1)))
+           (lea-p (and (fx= (car i2) 14) (equal (xav-i3 i2) -4) (fx= (car i1) 13) (equal (xav-i2 i1) 7)
+                       (equal (xav-i1 i1) (xav-i1 i2)) (fixnump (xav-i2 i2)) (not (equal (xav-i1 i2) (xav-i2 i2)))))
+           (and-p (and (not lea-p) (fx= (car i1) 10) (equal (xav-i2 i1) 4) (fx= (car i2) 31) (equal (xav-i2 i2) 7)
+                       (equal (xav-i1 i1) (xav-i1 i2)) (or (fx= (car i3) 1) (fx= (car i3) 2))
+                       (equal (xav-i1 i3) (xav-i1 i2)) (fixnump (xav-i2 i3)) (not (equal (xav-i1 i3) (xav-i2 i3)))))
+           (blk (if (or lea-p and-p) (xav-amir-clo-match-blk i0 l2b fall-blk) -1)))
+      (cond
+        ((fx< blk 0) nil)
+        ((and and-p (fx= (car i3) 2)) (list blk -1 0 (xav-i2 i3) (xav-i3 i3) nil))
+        (t
+         (let* ((c (xav-i2 (if lea-p i2 i3)))
+                (lim (fx- e (if lea-p 3 4)))
+                (vids (xav-vid-sim-loop imap s (fx- e 1) (xav-eq-to-vids eq0 0 (map)) 16))
+                (v (get-or vids c c)))
+           (list blk c (fxand (xav-vid-match-mask-loop vids v v 0 0) 53199) 0 0
+                 (xav-amir-clo-const-p imap s (fx- lim 1) c))))))))
+
+;; True when the aligned frame word at `[base+disp]` of state `st` may hold a real closure: an unforged memory-map
+;; word holding a tagged value (no raw, uninitialized, allocation or call-clobbered slot tag) in a framed function.
+(def- xav-amir-cfi-slot-elig-p ((st xai-amir-st) (base i64) disp) -> bool
+  (let* ((framed (xav-flag-pm (at st 2) 1))
+         (be (xav-fp-base-ea base (at st 0) framed (at st 10))))
+    (and framed (numberp be) (numberp disp) (>= disp -1000000000) (<= disp 1000000000)
+         (let* ((ea (fx+ be disp))
+                (tag (xav-rs-get (at st 6) (fx+ ea 8))))
+           (and (fx= (fxand ea 7) 0) (fx<= (fx+ ea 8) -16) (fx= (fxand (xav-cfm-get (at st 16) ea) 5) 0)
+                (or (null tag) (eq tag 'nfx)))))))
+
+;; Apply closure guard `gi` (xav-amir-clo-guard-info) to `edges`: the matching edge into `(car gi)` is dropped when it is
+;; never taken, otherwise a closure-eligible guarded register and its copies become guarded closures (G) and a guarded
+;; eligible frame word is marked guarded (memory-map bit 4) for its reloads.
+(def xav-amir-mark-clo-edges ((edges xai-edge-list) gi (acc xai-edge-list)) -> xai-edge-list
+  (if (null edges)
+    (reverse acc)
+    (let* ((ed (car edges))
+           (st (cdr ed))
+           (c (nth 1 gi)))
+      (cond
+        ((not (fx= (car ed) (car gi))) (xav-amir-mark-clo-edges (cdr edges) gi (cons ed acc)))
+        ((nth 5 gi) (xav-amir-mark-clo-edges (cdr edges) gi acc))
+        ((and (fx>= c 0) (xav-amir-cfi-elig-p st c))
+         (xav-amir-mark-clo-edges (cdr edges) gi
+           (cons (cons (car ed) (xav-amir-st-cfi st (at st 14) (fxor (at st 15) (fxor (nth 2 gi) (xav-bit c))) (at st 16)))
+                 acc)))
+        ((and (fx< c 0) (xav-amir-cfi-slot-elig-p st (nth 3 gi) (nth 4 gi)))
+         (let ((k (xav-amir-cfi-mem-key st (nth 3 gi) (nth 4 gi))))
+           (xav-amir-mark-clo-edges (cdr edges) gi
+             (cons (cons (car ed) (xav-amir-st-cfi st (at st 14) (at st 15) (xav-cfm-put (at st 16) k (fxor (xav-cfm-get (at st 16) k) 4))))
+                   acc))))
+        (t (xav-amir-mark-clo-edges (cdr edges) gi (cons ed acc)))))))
+
+;; True when the user function `lbl` of this dump reads r10 on entry (its live-on-entry mask, rt-tbls slot 7, computed
+;; by xav-amir-compute-interproc): a closure body that takes its captured values from the closure in r10. A function of
+;; another unit is verified there, against the same rule for its own callers.
+(def- xav-amir-env-reader-p (lbl (rt-tbls list)) -> bool
+  (let ((amap (if (fx>= (xav-list-len rt-tbls) 8) (nth 7 rt-tbls) nil)))
+    (and (stringp lbl) (not (null amap)) (has amap lbl) (not (fx= (fxand (get amap lbl) 1024) 0)))))
+
+;; Label that the same-block `lea-rip` feeding GPR `r` at `imap[i]` (scanning back at most `rem` instructions through
+;; `mov` and `lea r, [s+0]` copies) materialized, or nil when a label, call, other write or the scan limit comes first.
+(def- xav-amir-lrip-src ((imap xai-inst-vec) (i i64) (r i64) (rem i64))
+  (if (or (fx< i 0) (fx< rem 0))
+    nil
+    (let* ((ins (at imap i))
+           (op (car ins)))
+      (cond
+        ((or (fx= op 0) (fx= op 9) (fx= op 59)) nil)
+        ((fx= (fxand (xav-gpr-write-superset ins) (xav-bit r)) 0) (xav-amir-lrip-src imap (fx- i 1) r (fx- rem 1)))
+        ((and (fx= op 15) (equal (xav-i1 ins) r) (stringp (xav-i2 ins))) (xav-i2 ins))
+        ((and (fx= op 1) (equal (xav-i1 ins) r) (fixnump (xav-i2 ins)))
+         (xav-amir-lrip-src imap (fx- i 1) (xav-i2 ins) (fx- rem 1)))
+        ((and (fx= op 14) (equal (xav-i1 ins) r) (fixnump (xav-i2 ins)) (equal (xav-i3 ins) 0))
+         (xav-amir-lrip-src imap (fx- i 1) (xav-i2 ins) (fx- rem 1)))
+        (t nil)))))
+
+;; Closure-environment check of transfer `ins` at `idx` in state `st`: a user function that reads r10 on entry
+;; (xav-amir-env-reader-p) takes its captured values from the closure in r10, so r10 must be a guarded closure there
+;; (an entry's own r10 counts, xav-amir-entry-st). A direct call or jump names its callee; an indirect transfer through
+;; an exact entry address (E) is resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
+(def xav-amir-cfi-env-err ((ins list) (st xai-amir-st) (imap xai-inst-vec) (rt-tbls list) (idx i64)) -> str
+  (let* ((op (car ins))
+         (tgt (cond ((or (fx= op 7) (fx= op 8) (fx= op 9)) (xav-i1 ins)) ((or (fx= op 5) (fx= op 6)) (xav-i2 ins)) (t nil)))
+         (ireg (cond ((or (fx= op 59) (fx= op 60)) (xav-i1 ins)) ((equal tgt "rt_tail_guard") 11) (t -1)))
+         (lbl (cond
+                ((xav-cfi-has-p (at st 15) 0 10) nil)
+                ((and (stringp tgt) (not (string-eq-at tgt 0 "rt_"))) tgt)
+                ((and (fixnump ireg) (fx>= ireg 0) (xav-cfi-has-p (at st 14) 32 ireg))
+                 (let ((l (xav-amir-lrip-src imap (fx- idx 1) ireg 24))) (if (null l) 'unknown l)))
+                (t nil))))
+    (if (or (eq lbl 'unknown) (and (stringp lbl) (xav-amir-env-reader-p lbl rt-tbls)))
+      (cat "function " (if (stringp lbl) lbl "<indirect entry>")
+           " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure")
+      "")))
+
+;; True when local label `lbl` of `imap` starts a block whose first instruction calls or jumps to rt_sandbox_fuel_err:
+;; the cold fuel-exhaustion stub of a framed loop-header tick (xa-be-x64-emit-sb-fuel-loop).
+(def- xav-amir-fuel-stub-p ((imap xai-inst-vec) lbl (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((ins (at imap i)))
+       (and (fx= (car ins) 0) (equal (xav-lbl-key (xav-i1 ins)) (xav-lbl-key lbl))))
+     (let ((j (xav-amir-skip-lbl-idx imap (fx+ i 1) n)))
+       (and (fx< j n)
+            (let ((nx (at imap j)))
+              (and (or (fx= (car nx) 9) (fx= (car nx) 7)) (equal (xav-i1 nx) "rt_sandbox_fuel_err"))))))
+    (t (xav-amir-fuel-stub-p imap lbl (fx+ i 1) n))))
+
+;; First index at or after `i` (below `n`) of `imap` that is no label pseudo-instruction.
+(def- xav-amir-skip-lbl-idx ((imap xai-inst-vec) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (fx= (car (at imap i)) 0)) (xav-amir-skip-lbl-idx imap (fx+ i 1) n) i))
+
+;; Fuel tick shape check of the fuel store `ins` = `(71 328 r)` at `idx`: "" when the instruction before it is the
+;; `sub r, imm` that produced r (its flags reach the check) and the one after it is `jl` to rt_sandbox_fuel_err or to
+;; a cold stub calling it (xav-amir-fuel-stub-p), the compiler fuel tick; else why not. Without that trap a guest could
+;; keep storing smaller budgets past zero until the signed 64-bit fuel wraps around to a huge positive value.
+(def xav-amir-fuel-tick-err ((ins list) (imap xai-inst-vec) (idx i64)) -> str
+  (let* ((n (vec-len imap))
+         (r (xav-i2 ins))
+         (pv (if (fx> idx 0) (at imap (fx- idx 1)) (list -1)))
+         (nx (if (fx< (fx+ idx 1) n) (at imap (fx+ idx 1)) (list -1)))
+         (tgt (if (fx= (car nx) 5) (xav-i2 nx) nil)))
+    (cond
+      ((not (and (fx= (car pv) 12) (equal (xav-i1 pv) r)))
+       "sandbox fuel gs:[328] store not directly after the subtraction of its fuel tick")
+      ((not (and (fx= (car nx) 5) (equal (xav-i1 nx) "l")
+                 (or (equal tgt "rt_sandbox_fuel_err") (xav-amir-fuel-stub-p imap tgt 0 n))))
+       "sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick")
+      (t ""))))

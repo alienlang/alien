@@ -60,6 +60,11 @@
 ;;;   - Register-offset accesses (ldr-r*, str-r*): with shift 0 the index is a full
 ;;;     address operand, so it is checked exactly like the base (no frame/stack/TC
 ;;;     pointer, no static label address).
+;;;   - Sandbox fuel (W6-A R3): the fuel word [x28 + 328] takes only a whole str-x /
+;;;     stur-x of a register holding the current fuel minus a positive immediate
+;;;     (fuel-m, slot 29: a qword load of the word, sub(s)-i of such a copy, mov
+;;;     copies; a call or any other write drops the proof), the compiler fuel tick,
+;;;     so guest code can neither reset nor raise its own budget.
 ;;;   - Trust boundary: a value that enters through a parameter, a call result or
 ;;;     a heap/global load is trusted to be a well-typed Alien value (the AIR-level
 ;;;     invariant, as on x86-64). A word that MIR code stores into the heap and
@@ -567,7 +572,7 @@
 
 ;;; ---- A3: Abstract State (Stack, Callee-Saved, Heap/TC, Bounds, Closure/Catch Provenance) ----
 
-;; Construct a 29-slot AArch64 abstract state vector:
+;; Construct a 30-slot AArch64 abstract state vector:
 ;;   0:sp-off 1:framed 2:fp-saved 3:fp-off 4:cs-dirty (bits 0..6 x19..x25, 7..14 d8..d15)
 ;;   5:cs-saves (keys 19..25 GPR, 108..115 d8..d15) 6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
 ;;   13:consts 14:tc-ptrs 15:stk-ptrs 16:unk-m 17:ctop-m 18:ccand-m 19:crec-m
@@ -578,21 +583,24 @@
 ;;   26:hstk (own installed catch handlers: nil never installed, (h (blk sp fp) ...) innermost first, or unk)
 ;;   27:ftop-m (GPRs holding the current catch top, loaded from [x28 + 208] since the last catch-top store or call)
 ;;   28:fsa-m (FP/SIMD registers v0..v31 holding bits derived from a static label address)
+;;   29:fuel-m (sandbox fuel copies, xav-a64-step-fuel: bits 0..29 x0..x29 equal [x28 + 328], bits 30..59 x0..x29
+;;      hold it minus a positive immediate)
 ;;   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop)
 (def- xav-a64-mk-st ((sp-off i64) framed fp-saved (fp-off i64) (cs-dirty i64) (cs-saves xai-int-int-map)
                      (ubnds xai-int-int-map) (um i64) (hp-pre xai-int-int-map) (hp-cand i64) (hp-rem i64)
                      (clo-m i64) (clofn-m i64) (consts xai-int-int-map) (tc-ptrs xai-int-int-map)
                      (stk-ptrs xai-int-int-map) (unk-m i64) (ctop-m i64) (ccand-m i64)
                      (crec-m i64) (flags i64) (x9-save-sp i64) (elig-m i64) (eslots xai-int-int-map)
-                     (tcf xai-int-int-map) (sa-m i64) hstk (ftop-m i64) (fsa-m i64)) -> vec
+                     (tcf xai-int-int-map) (sa-m i64) hstk (ftop-m i64) (fsa-m i64) (fuel-m i64)) -> vec
   (vec sp-off framed fp-saved fp-off cs-dirty cs-saves ubnds um hp-pre hp-cand hp-rem
-       clo-m clofn-m consts tc-ptrs stk-ptrs unk-m ctop-m ccand-m crec-m flags x9-save-sp elig-m eslots tcf sa-m hstk ftop-m fsa-m))
+       clo-m clofn-m consts tc-ptrs stk-ptrs unk-m ctop-m ccand-m crec-m flags x9-save-sp elig-m eslots tcf sa-m hstk ftop-m fsa-m
+       fuel-m))
 
 ;; Return the initial AArch64 entry state (sp-off=0, unframed, all callee-saved clean, x28 -> TC+0, only the
 ;; parameter registers x0..x7 closure-eligible).
 (def- xav-a64-entry-st () -> vec
   (xav-a64-mk-st 0 nil nil 0 0 (map) (map) 0 (map) 0 0 0 0 (map) (put (map) 28 0) (map) 0 0 0 0 0 0
-    255 (map) (map) 0 nil 0 0))
+    255 (map) (map) 0 nil 0 0 0))
 
 ;; True when catch-handler stack `h` may hold a record this function installed (or is unknown), so the frame must not
 ;; be left and a potential throw reaches one of its handlers.
@@ -690,6 +698,7 @@
        (equal (at a 26) (at b 26))
        (fx= (at a 27) (at b 27))
        (fx= (at a 28) (at b 28))
+       (fx= (at a 29) (at b 29))
        (xav-a64-imap-eq-p (at a 23) (at b 23))
        (xav-a64-imap-eq-p (at a 24) (at b 24))
        (xav-a64-imap-eq-p (at a 5) (at b 5))
@@ -804,7 +813,7 @@
                        (fxand (at a 18) (at b 18))
                        ncrec nflags nx9s nelig neslots ntcf (fxor (at a 25) (at b 25))
                        (xav-a64-hstk-merge (at a 26) (at b 26)) (fxand (at a 27) (at b 27))
-                       (fxor (at a 28) (at b 28)))
+                       (fxor (at a 28) (at b 28)) (fxand (at a 29) (at b 29)))
                      "")))))))))))
 
 ;;; ---- A4: Stack/Frame, Callee-Saved, Heap/TC & Indirect-Branch Transfer ----
@@ -975,6 +984,91 @@
        (or (not (fx= (fxand (at st 19) (xav-bit rt)) 0))
            (and (has (at st 14) rt) (fx= (get (at st 14) rt) 8704)))))
 
+;; True when `[base + disp]` is the thread-context word at byte offset `off` in state `st` (through x28 or an exact
+;; `tc-ptrs` copy of it).
+(def- xav-a64-tc-off-p ((st vec) base disp (off i64)) -> bool
+  (and (fixnump base) (fixnump disp)
+       (or (and (fx= base 28) (fx= disp off))
+           (and (has (at st 14) base) (fx= (fx+ (get (at st 14) base) disp) off)))))
+
+;; True when TC store `ins` at offset `elo` may write the sandbox fuel word: only a whole `str-x` / `stur-x` of a GPR
+;; holding the current fuel minus a positive immediate (fuel-m bits 30..59), the compiler's fuel tick, so guest code
+;; can never reset or raise its own budget (W6-A R3).
+(def- xav-a64-fuel-store-ok-p ((ins list) (st vec) (elo i64)) -> bool
+  (let ((rt (nth 1 ins)))
+    (and (or (eq (car ins) 'str-x) (eq (car ins) 'stur-x)) (fx= elo 328) (fixnump rt) (fx< rt 30)
+         (not (fx= (fxand (fxshr (at st 29) 30) (xav-bit rt)) 0)))))
+
+;; True when local label `lbl` of `imap` starts a block whose first instruction calls or branches to
+;; rt_sandbox_fuel_err (a cold fuel-exhaustion stub).
+(def- xav-a64-fuel-stub-p ((imap vec) lbl (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((let ((ins (at imap i))) (and (eq (car ins) 'lbl) (equal (xav-lbl-key (nth 1 ins)) (xav-lbl-key lbl))))
+     (let ((j (xav-a64-skip-lbl-idx imap (fx+ i 1) n)))
+       (and (fx< j n)
+            (let ((nx (at imap j)))
+              (and (or (eq (car nx) 'bl) (eq (car nx) 'b)) (equal (nth 1 nx) "rt_sandbox_fuel_err"))))))
+    (t (xav-a64-fuel-stub-p imap lbl (fx+ i 1) n))))
+
+;; First index at or after `i` (below `n`) of `imap` that is no `lbl` pseudo-instruction.
+(def- xav-a64-skip-lbl-idx ((imap vec) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (eq (car (at imap i)) 'lbl)) (xav-a64-skip-lbl-idx imap (fx+ i 1) n) i))
+
+;; Fuel tick shape check of instruction `i` of block `[s, ..)` in state `st` (before it): "" unless it stores to the
+;; fuel word [x28 + 328] without the instruction before it being the `subs-i` that produced the stored register (its
+;; flags reach the check) and the one after it `b.lt` to rt_sandbox_fuel_err or a cold stub calling it, the compiler
+;; fuel tick; without that trap a guest could keep storing smaller budgets past zero until the signed fuel wraps.
+(def- xav-a64-fuel-tick-err ((imap vec) (s i64) (i i64) (st vec) (fn-name str)) -> str
+  (let ((ins (at imap i)))
+    (if (not (and (or (eq (car ins) 'str-x) (eq (car ins) 'stur-x))
+                  (xav-a64-tc-off-p st (nth 2 ins) (nth 3 ins) 328)))
+      ""
+      (let* ((n (vec-len imap))
+             (rt (nth 1 ins))
+             (pv (if (fx> i s) (at imap (fx- i 1)) (list 'none)))
+             (nx (if (fx< (fx+ i 1) n) (at imap (fx+ i 1)) (list 'none)))
+             (tgt (if (eq (car nx) 'bcond) (nth 2 nx) nil)))
+        (cond
+          ((not (and (eq (car pv) 'subs-i) (equal (nth 1 pv) rt)))
+           (cat fn-name "@" (str i) ": sandbox fuel [x28 + 328] store not directly after the subs-i of its fuel tick"))
+          ((not (and (eq (car nx) 'bcond) (or (equal (nth 1 nx) "lt") (equal (nth 1 nx) "l"))
+                     (or (equal tgt "rt_sandbox_fuel_err") (xav-a64-fuel-stub-p imap tgt 0 n))))
+           (cat fn-name "@" (str i) ": sandbox fuel [x28 + 328] store not directly followed by the b.lt"
+                " rt_sandbox_fuel_err trap of its fuel tick"))
+          (t ""))))))
+
+;; Sandbox fuel copies (slot 29) after `ins` from state `st` (`wmask` its GPR write mask): bits 0..29 mark x0..x29
+;; equal to the current fuel [x28 + 328] (a qword load of it, or a copy), bits 30..59 mark them holding it minus a
+;; positive immediate (one flag-setting `subs-i` of a current-fuel copy, the compiler tick, or a copy); the fuel store
+;; leaves its source the only copy equal to the new fuel, and a call (whose callee ticks the fuel) or any other write
+;; drops the marks.
+(def- xav-a64-step-fuel ((ins list) (st vec) (wmask i64)) -> i64
+  (let* ((op (car ins))
+         (fm (at st 29))
+         (keep (fxand (fxxor wmask -1) 1073741823))
+         (f0 (fxor (fxand fm keep) (fxshl (fxand (fxshr fm 30) keep) 30))))
+    (case op
+      ((bl blr) 0)
+      ((ldr-x ldur-x)
+       (let ((rd (nth 1 ins)))
+         (if (and (fixnump rd) (fx< rd 30) (xav-a64-tc-off-p st (nth 2 ins) (nth 3 ins) 328)) (fxor f0 (xav-bit rd)) f0)))
+      (subs-i
+       (let ((rd (nth 1 ins)) (rn (nth 2 ins)) (k (nth 3 ins)))
+         (if (and (fx< rd 30) (fx< rn 30) (fixnump k) (fx>= k 1) (not (fx= (fxand fm (xav-bit rn)) 0)))
+           (fxor f0 (fxshl (xav-bit rd) 30))
+           f0)))
+      (mov-rr
+       (let ((rd (nth 1 ins)) (rn (nth 2 ins)))
+         (if (and (fx< rd 30) (fx< rn 30))
+           (fxor f0 (fxor (if (fx= (fxand fm (xav-bit rn)) 0) 0 (xav-bit rd))
+                          (if (fx= (fxand (fxshr fm 30) (xav-bit rn)) 0) 0 (fxshl (xav-bit rd) 30))))
+           f0)))
+      ((str-x stur-x)
+       (let ((rt (nth 1 ins)))
+         (if (and (fixnump rt) (fx< rt 30) (xav-a64-tc-off-p st (nth 2 ins) (nth 3 ins) 328)) (xav-bit rt) f0)))
+      (else f0))))
+
 ;; Check a store through `sp` (31), `x29` (29), `x28` (28), `stk-ptrs`, `tc-ptrs`, `crec-m`, or `unk-m`
 ;; for below-SP writes, saved FP/LR/caller-frame clobber, private TC writes, and pointer escape.
 (def- xav-a64-check-store ((ins list) (st vec) (strict-p bool) (fn-name str) (idx i64) (in-pat bool)) -> str
@@ -1027,6 +1121,9 @@
                   (cond
                     ((not (xav-a64-tc-store-span-ok-p elo ehi strict-p))
                      (cat fn-name "@" (str idx) ": forbidden write to private TC slot [x28 + " (str elo) "]"))
+                    ((and (fx< elo 336) (fx> ehi 328) (not (xav-a64-fuel-store-ok-p ins st elo)))
+                     (cat fn-name "@" (str idx) ": sandbox fuel [x28 + 328] written with a value that is not the current"
+                          " fuel minus a positive immediate"))
                     ((and (fx< elo 8736) (fx> ehi 8704) (not (xav-a64-crec-store-ok-p ins (fx- elo 8704) st)))
                      (cat fn-name "@" (str idx) ": unverified catch record field store at [x28 + " (str elo) "]"))
                     ((and (fx< elo 8736) (fx> ehi 8704) (not in-pat))
@@ -1638,6 +1735,11 @@
 ;; from `adr-lbl` (a legal rt_tail_guard target or rt_alloc_clo code pointer); far negative like xav-a64-code-lbl-mark.
 (def- xav-a64-fn-entry-mark () -> i64 -1152921504606846973)
 
+;; Marker value in `consts` of a register holding the address of a verified function entry that reads x9 as its
+;; closure environment (xav-a64-env-fn-p): a legal rt_alloc_clo code pointer, and a rt_tail_guard target only
+;; while x9 is a guarded closure.
+(def- xav-a64-env-entry-mark () -> i64 -1152921504606846972)
+
 ;; Marker value in `consts` of a register holding the address of a closure dispatcher of kind `k` (xav-a64-clo-disp-kind)
 ;; from `adr-lbl`: a legal rt_tail_guard target only when xav-a64-clo-disp-ok-p holds, never closure code.
 (def- xav-a64-disp-mark ((k i64)) -> i64 (fx+ -1152921504606846973 (fx* 2 k)))
@@ -1651,6 +1753,7 @@
     ((or (xav-a64-trap-lbl-p lbl) (xav-str-starts-with-p lbl "rt_tail_guard") (equal lbl "rt_alloc_clo")) 0)
     ((not (equal (xav-a64-target-policy-err lbl fn-entries strict-p "" 0) "")) 0)
     ((fx> (xav-a64-clo-disp-kind lbl) 0) (xav-a64-disp-mark (xav-a64-clo-disp-kind lbl)))
+    ((xav-a64-env-fn-p lbl fn-entries) (xav-a64-env-entry-mark))
     (t (xav-a64-fn-entry-mark))))
 
 ;; Delete every key of `m` whose 8-byte word `[k, k + 8)` overlaps the byte span `[lo, hi)`.
@@ -1930,21 +2033,25 @@
 ;; Check a direct call or tail branch to a runtime routine that transfers to a register-supplied closure or code address
 ;; (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
 ;; rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry.
-(def- xav-a64-sink-err (tgt (st vec) (fn-name str) (idx i64)) -> str
+(def- xav-a64-sink-err (tgt (st vec) (fn-entries xai-str-set) (fn-name str) (idx i64)) -> str
   (let ((consts (at st 13)))
     (cond
       ((not (stringp tgt)) "")
+      ((and (xav-a64-env-fn-p tgt fn-entries) (fx= (fxand (at st 11) (xav-bit 9)) 0))
+       (cat fn-name "@" (str idx) ": function " tgt
+            " reads x9 as its closure environment but is entered with an x9 that is not a guarded closure"))
       ((fx> (xav-a64-clo-disp-kind tgt) 0)
        (if (xav-a64-clo-disp-ok-p (xav-a64-clo-disp-kind tgt) st)
          "" (cat fn-name "@" (str idx) ": closure dispatcher " tgt " called with an unverified closure value in "
                  (if (fx= (xav-a64-clo-disp-kind tgt) 1) "x0" "argv[0]"))))
       ((equal tgt "rt_alloc_clo")
-       (if (and (has consts 0) (fx= (get consts 0) (xav-a64-fn-entry-mark)))
+       (if (and (has consts 0) (or (fx= (get consts 0) (xav-a64-fn-entry-mark)) (fx= (get consts 0) (xav-a64-env-entry-mark))))
          "" (cat fn-name "@" (str idx) ": rt_alloc_clo code pointer x0 is not a verified function entry")))
       ((equal tgt "rt_tail_guard")
        (let ((m10 (get-or consts 10 0)))
          (if (or (and (not (fx= (fxand (at st 12) (xav-bit 10)) 0)) (not (fx= (fxand (at st 11) (xav-bit 9)) 0)))
                  (fx= m10 (xav-a64-fn-entry-mark))
+                 (and (fx= m10 (xav-a64-env-entry-mark)) (not (fx= (fxand (at st 11) (xav-bit 9)) 0)))
                  (and (fx= m10 (xav-a64-disp-mark 1)) (xav-a64-clo-disp-ok-p 1 st))
                  (and (fx= m10 (xav-a64-disp-mark 2)) (xav-a64-clo-disp-ok-p 2 st)))
            "" (cat fn-name "@" (str idx) ": rt_tail_guard target x10 is not a verified closure code word or function entry"))))
@@ -1957,7 +2064,7 @@
     (cond
       ((eq op 'bl)
        (let ((pe (xav-a64-target-policy-err (nth 1 ins) fn-entries strict-p fn-name idx)))
-         (if (equal pe "") (xav-a64-sink-err (nth 1 ins) st fn-name idx) pe)))
+         (if (equal pe "") (xav-a64-sink-err (nth 1 ins) st fn-entries fn-name idx) pe)))
       ((eq op 'blr)
        (cond
          ((fx= (fxand (at st 12) (xav-bit (nth 1 ins))) 0)
@@ -2068,7 +2175,8 @@
                                     (xav-a64-mk-st nsp nfr nfps nfpo ndirty nsaves nub num nhp-pre hp-cand nhp-rem
                                       clo-m clofn-m nconsts ntc nstk nunk nctop nccand ncrec f2 nx9s
                                       nelig neslots ntcf (xav-a64-step-sa ins st wmask) (at st 26)
-                                      (xav-a64-step-ftop ins st wmask) (xav-a64-step-fsa ins st))
+                                      (xav-a64-step-ftop ins st wmask) (xav-a64-step-fsa ins st)
+                                      (xav-a64-step-fuel ins st wmask))
                                     ""))))))))))))))))))
 
 ;;; ---- A5: CFG Construction, Edge Refinements, Jump-Table Validation & Worklist Solver ----
@@ -2108,12 +2216,12 @@
         (let ((is-trap-bl (and (pairp ins) (eq (car ins) 'bl) (xav-a64-trap-lbl-p (nth 1 ins)))))
           (xav-a64-precheck-loop imap (fx+ i 1) n is-trap-bl fn-name))))))
 
-;; Clone an AArch64 29-slot abstract state vector for an edge refinement.
+;; Clone an AArch64 30-slot abstract state vector for an edge refinement.
 (def- xav-a64-st-clone ((st vec)) -> vec
   (vec (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) (at st 5) (at st 6)
        (at st 7) (at st 8) (at st 9) (at st 10) (at st 11) (at st 12) (at st 13)
        (at st 14) (at st 15) (at st 16) (at st 17) (at st 18) (at st 19) (at st 20) (at st 21)
-       (at st 22) (at st 23) (at st 24) (at st 25) (at st 26) (at st 27) (at st 28)))
+       (at st 22) (at st 23) (at st 24) (at st 25) (at st 26) (at st 27) (at st 28) (at st 29)))
 
 ;; Apply an unsigned upper-bound refinement `(r < u)` onto an AArch64 abstract state.
 (def- xav-a64-st-with-ubnd ((st vec) (r i64) (u i64)) -> vec
@@ -2311,7 +2419,7 @@
                      (if (fx= (map-len (at st 23)) 0)
                        (at st 23)
                        (xav-a64-del-below-loop (map-keys (at st 23)) (at st 23) hsp))
-                     (at st 24) (fxand (at st 25) 66584576) (cons 'h (cdr (cdr h))) 0 (fxand (at st 28) 65280))))
+                     (at st 24) (fxand (at st 25) 66584576) (cons 'h (cdr (cdr h))) 0 (fxand (at st 28) 65280) 0)))
            ""))))))
 
 ;; Advance the catch-handler stack across instruction `i` (pre-state `st`, post-state `nst`): the catch-enter install
@@ -2388,8 +2496,8 @@
            (next-brk (and (fx< (fx+ i 1) (vec-len imap)) (equal (at imap (fx+ i 1)) '(brk 0))))
            (k (xav-a64-catch-enter-k imap s lim i)))
       (bind (ok nst err) (xav-a64-step-inst ins st fn-entries local-lbls strict-p fn-name i next-brk (fx>= k 0))
-        (if (not ok)
-          (values nil st err acc nil)
+        (if (or (not ok) (not (equal (xav-a64-fuel-tick-err imap s i st fn-name) "")))
+          (values nil st (if (not ok) err (xav-a64-fuel-tick-err imap s i st fn-name)) acc nil)
           (bind (okc nst2 errc edges) (xav-a64-catch-step ins st nst imap s k i l2b fn-name)
             (let ((acc1 (if (null edges) acc (append edges acc))))
               (cond
@@ -2419,7 +2527,7 @@
             (values nil nil (cat fn-name "@" (str i0) ": branch to undefined local label: " (str tgt))))
            (t
             (let ((pe (xav-a64-target-policy-err tgt fn-entries strict-p fn-name i0))
-                  (se (xav-a64-sink-err tgt st fn-name i0)))
+                  (se (xav-a64-sink-err tgt st fn-entries fn-name i0)))
               (cond
                 ((not (equal pe "")) (values nil nil pe))
                 ((not (equal se "")) (values nil nil se))
@@ -2439,7 +2547,7 @@
                 (values nil nil (cat fn-name "@" (str i0) ": conditional branch to undefined local label: " (str tgt))))
                (t
                 (let ((pe (xav-a64-target-policy-err tgt fn-entries strict-p fn-name i0))
-                      (se (xav-a64-sink-err tgt st-t fn-name i0)))
+                      (se (xav-a64-sink-err tgt st-t fn-entries fn-name i0)))
                   (cond
                     ((not (equal pe "")) (values nil nil pe))
                     ((not (equal se "")) (values nil nil se))
@@ -2613,7 +2721,9 @@
                          (llbls (nth 2 ix))
                          (nb (vec-len bmap))
                          (jtbl-m (xav-a64-build-jtbl-map jtbls (map)))
-                         (in-map (put (map) 0 (xav-a64-entry-st))))
+                         (in-map (put (map) 0 (if (xav-a64-env-fn-p fn-name fn-entries)
+                                                (xav-a64-st-set-bit (xav-a64-entry-st) 11 (xav-bit 9))
+                                                (xav-a64-entry-st)))))
                     (bind (ok msg)
                       (xav-a64-wl-loop (list 0) in-map bmap imap l2b llbls jtbl-m fn-entries strict-p
                         fn-name 0 (fx+ 256 (fx* nb 32)))
@@ -2659,7 +2769,7 @@
                 (let ((dup (xav-a64-dup-entry-err mir-fns (map))))
                   (if (not (null dup))
                     (values nil (cat "[" mode " A64-MIR] " dup) (fx+ nf-h nf-l) 0 0)
-                    (let ((entries (xav-a64-collect-entries mir-fns (map))))
+                    (let ((entries (xav-a64-env-fix mir-fns (xav-a64-collect-entries mir-fns (map)) 64)))
                       (bind (ok-m msg-m mf mi) (xav-a64-verify-fns-loop mir-fns entries strict-p 0 0)
                         (if (not ok-m)
                           (values nil (cat "[" mode " A64-MIR] " msg-m) (fx+ nf-h nf-l) mf mi)

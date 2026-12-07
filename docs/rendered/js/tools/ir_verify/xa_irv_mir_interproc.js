@@ -1,10 +1,12 @@
-// [Alien pure view (js) | 31 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 47 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
+const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_str = (x) => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
   if (Array.isArray(a) !== Array.isArray(b)) return null;
@@ -35,6 +37,9 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
   const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
   if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
   return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
+function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
+  return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
 function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
@@ -817,5 +822,671 @@ function xavAmirComputeInterproc(fents) {
   const [masks, cfgs, mvmap, edges, icache] = xavAmirInterprocInit(fents, xavAmirArgMasksSeed(fents, new Map()), null, new Map(), null, new Map());
   const nf = xavListLen(fents);
   return [((cfgs === null) ? masks : xavAmirArgMasksFix(cfgs, masks, al_wrap((2n + al_wrap((16n * nf)))))), ((edges === null) ? mvmap : xavAmirMvMinFix(edges, mvmap, al_wrap((2n + al_wrap((3n * nf)))))), icache];
+}
+
+/**
+ * True when transfer target `lbl` is a function of the dump that reads x9 on entry: fn-entries holds the key
+ * newline + `lbl` (xav-a64-env-fix; no function label starts with a newline, and a stray key could only add checks).
+ */
+// local
+/** @param {XaiStrSet} env @returns {boolean} */
+function xavA64EnvFnP(lbl, env) {
+  return (stringp(lbl) && al_bool(env.has(("\n" + lbl))));
+}
+
+/**
+ * True when `ins` may read GPR x9: as a value operand (xav-a64-gpr-val-read-mask), a memory base or index register, or
+ * by a direct transfer to a function of `env` that reads x9 on entry.
+ */
+// local
+/** @param {readonly unknown[]} ins @param {XaiStrSet} env @returns {boolean} */
+function xavA64X9ReadP(ins, env) {
+  const op = head(ins);
+  return (
+    (!((xavA64GprValReadMask(ins) & 512n) === 0n))
+      ? true
+      : (() => {
+        switch (op) {
+          case sym("ldr-x"):
+          case sym("ldr-w"):
+          case sym("ldrsw-x"):
+          case sym("ldr-h"):
+          case sym("ldrsh-x"):
+          case sym("ldr-b"):
+          case sym("ldrsb-x"):
+          case sym("ldr-d"):
+          case sym("ldr-s"):
+          case sym("ldr-q"):
+          case sym("ldur-x"):
+          case sym("ldur-w"):
+          case sym("ldursw-x"):
+          case sym("ldur-h"):
+          case sym("ldursh-x"):
+          case sym("ldur-b"):
+          case sym("ldursb-x"):
+          case sym("ldur-d"):
+          case sym("ldur-s"):
+          case sym("ldur-q"):
+          case sym("ldar-x"):
+          case sym("ldar-w"):
+          case sym("ldar-h"):
+          case sym("ldar-b"):
+          case sym("ldaxr-x"):
+          case sym("ldaxr-w"):
+          case sym("ldaxr-h"):
+          case sym("ldaxr-b"):
+          case sym("str-x"):
+          case sym("str-w"):
+          case sym("str-h"):
+          case sym("str-b"):
+          case sym("str-d"):
+          case sym("str-s"):
+          case sym("str-q"):
+          case sym("stur-x"):
+          case sym("stur-w"):
+          case sym("stur-h"):
+          case sym("stur-b"):
+          case sym("stur-d"):
+          case sym("stur-s"):
+          case sym("stur-q"):
+          case sym("stlr-x"):
+          case sym("stlr-w"):
+          case sym("stlr-h"):
+          case sym("stlr-b"):
+          {
+            return al_equal(nth(2n, ins), 9n);
+          }
+          case sym("ldr-rx"):
+          case sym("ldr-rw"):
+          case sym("ldrsw-rx"):
+          case sym("ldr-rh"):
+          case sym("ldrsh-rx"):
+          case sym("ldr-rb"):
+          case sym("ldrsb-rx"):
+          case sym("ldr-rd"):
+          case sym("ldr-rs"):
+          case sym("ldr-rq"):
+          case sym("str-rx"):
+          case sym("str-rw"):
+          case sym("str-rh"):
+          case sym("str-rb"):
+          case sym("str-rd"):
+          case sym("str-rs"):
+          case sym("str-rq"):
+          {
+            return (al_equal(nth(2n, ins), 9n) || al_equal(nth(3n, ins), 9n));
+          }
+          case sym("stp-pre"):
+          case sym("stp-off"):
+          case sym("stp-d-off"):
+          case sym("stp-q-off"):
+          case sym("ldp-post"):
+          case sym("ldp-off"):
+          case sym("ldp-d-off"):
+          case sym("ldp-q-off"):
+          case sym("stlxr-x"):
+          case sym("stlxr-w"):
+          case sym("stlxr-h"):
+          case sym("stlxr-b"):
+          case sym("casal-x"):
+          case sym("casal-w"):
+          case sym("casal-h"):
+          case sym("casal-b"):
+          case sym("ldaddal-x"):
+          case sym("ldaddal-w"):
+          case sym("ldaddal-h"):
+          case sym("ldaddal-b"):
+          case sym("swpal-x"):
+          case sym("swpal-w"):
+          case sym("swpal-h"):
+          case sym("swpal-b"):
+          case sym("ldsetal-x"):
+          case sym("ldsetal-w"):
+          case sym("ldclral-x"):
+          case sym("ldclral-w"):
+          {
+            return al_equal(nth(3n, ins), 9n);
+          }
+          case sym("b"):
+          case sym("bl"):
+          {
+            return xavA64EnvFnP(nth(1n, ins), env);
+          }
+          case sym("bcond"):
+          case sym("cbz"):
+          case sym("cbnz"):
+          {
+            return xavA64EnvFnP(nth(2n, ins), env);
+          }
+          case sym("tbz"):
+          case sym("tbnz"):
+          {
+            return xavA64EnvFnP(nth(3n, ins), env);
+          }
+          default:
+          {
+            return null;
+          }
+        }
+      })()
+  );
+}
+
+/**
+ * Frame slot (x29-relative byte offset, at least -4096) a store `ins` spills x9 into (`stur-x 9 29 off`, or x9 in an
+ * `stp-off` pair through x29), else -1000000: a spill the same block restores untouched (xav-a64-x9-restored-p) only
+ * saves x9 around a call (the compiler's slow-path allocation spills) and reads no environment.
+ */
+// local
+/** @param {readonly unknown[]} ins @returns {bigint} */
+function xavA64X9SpillSlot(ins) {
+  const op = head(ins);
+  if (((al_eq(op, sym("stur-x")) || al_eq(op, sym("str-x"))) &&
+    al_equal(nth(1n, ins), 9n) &&
+    al_equal(nth(2n, ins), 29n) &&
+    al_truthy(fixnump(nth(3n, ins))))) {
+    return nth(3n, ins);
+  } else if ((al_eq(op, sym("stp-off")) &&
+    al_equal(nth(3n, ins), 29n) &&
+    al_truthy(fixnump(nth(4n, ins))) &&
+    (!(al_equal(nth(1n, ins), nth(2n, ins)))))) {
+    if (al_equal(nth(1n, ins), 9n)) {
+      return al_wrap((8n * nth(4n, ins)));
+    } else if (al_equal(nth(2n, ins), 9n)) {
+      return al_wrap((al_wrap((8n * nth(4n, ins))) + 8n));
+    } else {
+      return -1000000n;
+    }
+  } else {
+    return -1000000n;
+  }
+}
+
+/**
+ * Frame byte range `(lo . hi)` accessed through x29 by a 64-bit or pair load/store `ins` (`nil` for any other op):
+ * used by xav-a64-x9-restore-idx to verify that nothing between an x9 save and its reload aliases or reads `slot`.
+ */
+// local
+/** @param {readonly unknown[]} ins */
+function xavA64X29SlotRange(ins) {
+  const op = head(ins);
+  if (((al_eq(op, sym("ldur-x")) ||
+      al_eq(op, sym("ldr-x")) ||
+      al_eq(op, sym("ldur-d")) ||
+      al_eq(op, sym("ldr-d")) ||
+      al_eq(op, sym("stur-x")) ||
+      al_eq(op, sym("str-x")) ||
+      al_eq(op, sym("stur-d")) ||
+      al_eq(op, sym("str-d"))) &&
+    al_equal(nth(2n, ins), 29n) &&
+    al_truthy(fixnump(nth(3n, ins))))) {
+    return cons(nth(3n, ins), al_wrap((nth(3n, ins) + 8n)));
+  } else if (((al_eq(op, sym("ldp-off")) ||
+      al_eq(op, sym("ldp-d-off")) ||
+      al_eq(op, sym("stp-off")) ||
+      al_eq(op, sym("stp-d-off"))) &&
+    al_equal(nth(3n, ins), 29n) &&
+    al_truthy(fixnump(nth(4n, ins))))) {
+    const lo = al_wrap((8n * nth(4n, ins)));
+    return cons(lo, al_wrap((lo + 16n)));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when `ins` is any AArch64 memory load or store instruction (other than the safe x29 64-bit/pair forms checked
+ * separately): rejecting all other memory ops inside an x9 save/reload window blocks partial-width loads/stores and
+ * pre-aliased-base reads of `slot`.
+ */
+// local
+/** @param {readonly unknown[]} ins @returns {boolean} */
+function xavA64AnyMemP(ins) {
+  switch (head(ins)) {
+    case sym("ldr-x"):
+    case sym("ldr-w"):
+    case sym("ldrsw-x"):
+    case sym("ldr-h"):
+    case sym("ldrsh-x"):
+    case sym("ldr-b"):
+    case sym("ldrsb-x"):
+    case sym("ldr-d"):
+    case sym("ldr-s"):
+    case sym("ldr-q"):
+    case sym("ldur-x"):
+    case sym("ldur-w"):
+    case sym("ldursw-x"):
+    case sym("ldur-h"):
+    case sym("ldursh-x"):
+    case sym("ldur-b"):
+    case sym("ldursb-x"):
+    case sym("ldur-d"):
+    case sym("ldur-s"):
+    case sym("ldur-q"):
+    case sym("ldr-rx"):
+    case sym("ldr-rw"):
+    case sym("ldrsw-rx"):
+    case sym("ldr-rh"):
+    case sym("ldrsh-rx"):
+    case sym("ldr-rb"):
+    case sym("ldrsb-rx"):
+    case sym("ldr-rd"):
+    case sym("ldr-rs"):
+    case sym("ldr-rq"):
+    case sym("ldp-post"):
+    case sym("ldp-off"):
+    case sym("ldp-d-off"):
+    case sym("ldp-q-off"):
+    case sym("str-x"):
+    case sym("str-w"):
+    case sym("str-h"):
+    case sym("str-b"):
+    case sym("str-d"):
+    case sym("str-s"):
+    case sym("str-q"):
+    case sym("stur-x"):
+    case sym("stur-w"):
+    case sym("stur-h"):
+    case sym("stur-b"):
+    case sym("stur-d"):
+    case sym("stur-s"):
+    case sym("stur-q"):
+    case sym("str-rx"):
+    case sym("str-rw"):
+    case sym("str-rh"):
+    case sym("str-rb"):
+    case sym("str-rd"):
+    case sym("str-rs"):
+    case sym("str-rq"):
+    case sym("stp-pre"):
+    case sym("stp-off"):
+    case sym("stp-d-off"):
+    case sym("stp-q-off"):
+    case sym("ldar-x"):
+    case sym("ldar-w"):
+    case sym("ldar-h"):
+    case sym("ldar-b"):
+    case sym("ldaxr-x"):
+    case sym("ldaxr-w"):
+    case sym("ldaxr-h"):
+    case sym("ldaxr-b"):
+    case sym("stlr-x"):
+    case sym("stlr-w"):
+    case sym("stlr-h"):
+    case sym("stlr-b"):
+    case sym("stlxr-x"):
+    case sym("stlxr-w"):
+    case sym("stlxr-h"):
+    case sym("stlxr-b"):
+    case sym("casal-x"):
+    case sym("casal-w"):
+    case sym("casal-h"):
+    case sym("casal-b"):
+    case sym("ldaddal-x"):
+    case sym("ldaddal-w"):
+    case sym("ldaddal-h"):
+    case sym("ldaddal-b"):
+    case sym("swpal-x"):
+    case sym("swpal-w"):
+    case sym("swpal-h"):
+    case sym("swpal-b"):
+    case sym("ldsetal-x"):
+    case sym("ldsetal-w"):
+    case sym("ldclral-x"):
+    case sym("ldclral-w"):
+    {
+      return true;
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * Instruction index in `imap[i..e)` of the matching reload of x9 from frame slot `slot` (x29-relative), or -1 when
+ * not cleanly restored: rejects any overlapping x29 load/store, any other memory op (blocking partial-width and
+ * aliased-x29 accesses to `slot`), any x9 read, any x29 write/alias, rt_tail_guard, or control-flow op in between.
+ */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} e @param {bigint} slot @param {XaiStrSet} env @returns {bigint} */
+function xavA64X9RestoreIdx(imap, i, e, slot, env) {
+  if ((i >= e)) {
+    return -1n;
+  } else {
+    const ins = al_at(imap, i);
+    const op = head(ins);
+    const rng = xavA64X29SlotRange(ins);
+    const lo = (pairp(rng) ? head(rng) : -1000000n);
+    const hi = (pairp(rng) ? tail(rng) : -1000000n);
+    if (((al_eq(op, sym("ldur-x")) || al_eq(op, sym("ldr-x"))) &&
+      al_equal(nth(1n, ins), 9n) &&
+      (lo === slot))) {
+      return i;
+    } else if ((al_eq(op, sym("ldp-off")) &&
+      al_equal(nth(1n, ins), 9n) &&
+      (!(al_equal(nth(2n, ins), 9n))) &&
+      (lo === slot))) {
+      return i;
+    } else if ((al_eq(op, sym("ldp-off")) &&
+      al_equal(nth(2n, ins), 9n) &&
+      (!(al_equal(nth(1n, ins), 9n))) &&
+      (al_wrap((lo + 8n)) === slot))) {
+      return i;
+    } else if ((pairp(rng) && (lo < al_wrap((slot + 8n))) && (hi > slot))) {
+      return -1n;
+    } else if (((!pairp(rng)) && al_truthy(xavA64AnyMemP(ins)))) {
+      return -1n;
+    } else if (((!pairp(rng)) && (!((xavA64GprValReadMask(ins) & xavBit(29n)) === 0n)))) {
+      return -1n;
+    } else if (al_truthy(xavA64X9ReadP(ins, env))) {
+      return -1n;
+    } else if ((al_eq(op, sym("adr-lbl")) && al_equal(nth(1n, ins), 10n))) {
+      return -1n;
+    } else if (((al_eq(op, sym("b")) || al_eq(op, sym("bl"))) && al_equal(nth(1n, ins), "rt_tail_guard"))) {
+      return -1n;
+    } else if ((!((xavA64GprWriteMask(ins) & xavBit(29n)) === 0n))) {
+      return -1n;
+    } else if ((al_eq(op, sym("lbl")) ||
+      al_eq(op, sym("b")) ||
+      al_eq(op, sym("br")) ||
+      al_eq(op, sym("ret")) ||
+      al_eq(op, sym("bcond")) ||
+      al_eq(op, sym("cbz")) ||
+      al_eq(op, sym("cbnz")) ||
+      al_eq(op, sym("tbz")) ||
+      al_eq(op, sym("tbnz")))) {
+      return -1n;
+    } else {
+      return xavA64X9RestoreIdx(imap, al_wrap((i + 1n)), e, slot, env);
+    }
+  }
+}
+
+/**
+ * x9 effect of the instructions `imap[i..e)` of a block: 1 when one may read the x9 the block was entered with
+ * (xav-a64-x9-read-p, or a rt_tail_guard transfer while x10 holds a same-block `adr-lbl` of an x9 reader, `x10e`),
+ * 2 when x9 is overwritten first, 0 when neither; a frame spill of x9 cleanly restored in the same block is treated
+ * as a pass-through (jumping past the matching reload so any subsequent read of x9 is still detected).
+ */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} e @param {XaiStrSet} env @param {boolean} x10e @returns {bigint} */
+function xavA64X9BlkEff(imap, i, e, env, x10e) {
+  if ((i >= e)) {
+    return 0n;
+  } else {
+    const ins = al_at(imap, i);
+    const op = head(ins);
+    const wm = xavA64GprWriteMask(ins);
+    const sl = xavA64X9SpillSlot(ins);
+    const ri = ((sl >= -4096n) ? xavA64X9RestoreIdx(imap, al_wrap((i + 1n)), e, sl, env) : -1n);
+    if ((ri >= 0n)) {
+      return xavA64X9BlkEff(imap, al_wrap((ri + 1n)), e, env, x10e);
+    } else if ((al_truthy(xavA64X9ReadP(ins, env)) ||
+      (al_truthy(x10e) &&
+        (al_eq(op, sym("b")) || al_eq(op, sym("bl"))) &&
+        al_equal(nth(1n, ins), "rt_tail_guard")))) {
+      return 1n;
+    } else if ((!((wm & 512n) === 0n))) {
+      return 2n;
+    } else {
+      return xavA64X9BlkEff(imap, al_wrap((i + 1n)), e, env, ((al_eq(op, sym("adr-lbl")) && al_equal(nth(1n, ins), 10n)) ? xavA64EnvFnP(nth(2n, ins), env) : ((!((wm & 1024n) === 0n)) ? null : x10e)));
+    }
+  }
+}
+
+/**
+ * CFG successors of block `b` (of `nb`, `bmap` holding `(s . e)` ranges) for the x9 liveness pre-pass: its local branch
+ * targets and fallthrough, the jump-table arms `jt` after a `br` (a `br` outside a verified dispatch leaves the
+ * function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
+ */
+// local
+/** @param {readonly unknown[]} imap @param {readonly unknown[]} bmap @param {bigint} b @param {bigint} nb @param {XaiStrIntMap} l2b @param {readonly unknown[]} addr @param {readonly unknown[]} jt @returns {readonly unknown[]} */
+function xavA64X9Succs(imap, bmap, b, nb, l2b, addr, jt) {
+  const ins = al_at(imap, al_wrap((tail(al_at(bmap, b)) - 1n)));
+  const op = head(ins);
+  const tl = (() => {
+    switch (op) {
+      case sym("b"):
+      {
+        return nth(1n, ins);
+      }
+      case sym("bcond"):
+      case sym("cbz"):
+      case sym("cbnz"):
+      {
+        return nth(2n, ins);
+      }
+      case sym("tbz"):
+      case sym("tbnz"):
+      {
+        return nth(3n, ins);
+      }
+      default:
+      {
+        return null;
+      }
+    }
+  })();
+  const tb = (((!(tl === null)) && l2b.has(xavLblKey(tl))) ? [(l2b.get(xavLblKey(tl)) ?? null)] : null);
+  const fall = ((al_wrap((b + 1n)) < nb) ? [al_wrap((b + 1n))] : null);
+  return append(
+    addr,
+    (() => {
+      switch (op) {
+        case sym("b"):
+        {
+          return tb;
+        }
+        case sym("bcond"):
+        case sym("cbz"):
+        case sym("cbnz"):
+        case sym("tbz"):
+        case sym("tbnz"):
+        {
+          return append(tb, fall);
+        }
+        case sym("br"):
+        {
+          return jt;
+        }
+        case sym("ret"):
+        case sym("brk"):
+        {
+          return null;
+        }
+        default:
+        {
+          return fall;
+        }
+      }
+    })()
+  );
+}
+
+/** Blocks of the jump-table arm labels of the function's table metadata `jtbls` (`(xjtbl_* lbl ...)` lists). */
+// local
+/** @param {XaiStrIntMap} l2b @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xavA64JtBlks(jtbls, l2b, acc) {
+  if ((!pairp(jtbls))) {
+    return acc;
+  } else {
+    return xavA64JtBlks(tail(jtbls), l2b, (
+      pairp(head(jtbls))
+        ? xavListFold(
+          ((a, l) => {
+            if (l2b.has(xavLblKey(l))) {
+              return cons((l2b.get(xavLblKey(l)) ?? null), a);
+            } else {
+              return a;
+            }
+          }),
+          acc,
+          tail(head(jtbls))
+        )
+        : acc
+    ));
+  }
+}
+
+/** Blocks of the local labels that `adr-lbl` / `adr-lbl-add` in `imap[i..n)` take the address of. */
+// local
+/** @param {readonly unknown[]} imap @param {bigint} i @param {bigint} n @param {XaiStrIntMap} l2b @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xavA64AddrBlks(imap, i, n, l2b, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    const ins = al_at(imap, i);
+    return xavA64AddrBlks(imap, al_wrap((i + 1n)), n, l2b, (
+      ((al_eq(head(ins), sym("adr-lbl")) || al_eq(head(ins), sym("adr-lbl-add"))) &&
+        l2b.has(xavLblKey(nth(2n, ins))))
+        ? cons((l2b.get(xavLblKey(nth(2n, ins))) ?? null), acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * One backward pass of the x9 liveness of a function: the blocks from `b` down to 0 joining `live` (a set), returning
+ * `(values live changed)`.
+ */
+// local
+/** @param {readonly unknown[]} cfg @param {bigint} b @param {XaiStrSet} env @param {XaiIntSet} live @param {boolean} changed @returns {[XaiIntSet, boolean]} */
+function xavA64X9Pass(cfg, b, env, live, changed) {
+  if ((b < 0n)) {
+    return [live, changed];
+  } else {
+    const imap = nth(0n, cfg);
+    const bmap = nth(1n, cfg);
+    const nb = nth(2n, cfg);
+    const l2b = nth(3n, cfg);
+    const addr = nth(4n, cfg);
+    const jt = nth(5n, cfg);
+    const eff = (live.has(b) ? 3n : xavA64X9BlkEff(imap, head(al_at(bmap, b)), tail(al_at(bmap, b)), env, null));
+    const on = (
+      (eff === 1n)
+        ? true
+        : (
+          (eff === 0n)
+            ? xavListFold(
+              ((acc, sb) => {
+                return (al_truthy(acc) ? acc : al_bool(live.has(sb)));
+              }),
+              null,
+              xavA64X9Succs(imap, bmap, b, nb, l2b, addr, jt)
+            )
+            : null
+        )
+    );
+    if (((!(eff === 3n)) && al_truthy(on))) {
+      return xavA64X9Pass(cfg, al_wrap((b - 1n)), env, mapPut(live, b, true), true);
+    } else {
+      return xavA64X9Pass(cfg, al_wrap((b - 1n)), env, live, changed);
+    }
+  }
+}
+
+/**
+ * True when the function of `cfg` (xav-a64-x9-cfg) may read the x9 it was entered with on some path (backward passes
+ * until no block changes; a pass budget `k` that runs out answers t, fail closed).
+ */
+// local
+/** @param {readonly unknown[]} cfg @param {XaiStrSet} env @param {XaiIntSet} live @param {bigint} k @returns {boolean} */
+function xavA64X9LiveInP(cfg, env, live, k) {
+  const [nlive, ch] = xavA64X9Pass(cfg, al_wrap((nth(2n, cfg) - 1n)), env, live, null);
+  if (nlive.has(0n)) {
+    return true;
+  } else if ((!al_truthy(ch))) {
+    return null;
+  } else if ((k > 0n)) {
+    return xavA64X9LiveInP(cfg, env, nlive, al_wrap((k - 1n)));
+  } else {
+    return true;
+  }
+}
+
+/**
+ * Liveness CFG `(imap bmap nb l2b addr jt)` of the function entry `fe`, or nil when it is malformed or fails the
+ * operand pre-check (xav-a64-verify-fn rejects it then).
+ */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64X9Cfg(fe) {
+  if ((!(pairp(fe) && (xavListLen(fe) >= 5n) && stringp(nth(0n, fe)) && pairp(nth(4n, fe))))) {
+    return null;
+  } else {
+    const insts = nth(4n, fe);
+    const imap = vec(...insts);
+    const n = al_len(imap);
+    if ((!(al_equal(xavA64PrecheckLoop(imap, 0n, n, null, nth(0n, fe)), "")))) {
+      return null;
+    } else {
+      const ix = xavA64IndexLoop(insts, 0n, 0n, 0n, null, null, new Map(), new Map());
+      const bmap = vec(...(nth(0n, ix)));
+      const l2b = nth(1n, ix);
+      return [
+        imap,
+        bmap,
+        al_len(bmap),
+        l2b,
+        xavA64AddrBlks(imap, 0n, n, l2b, null),
+        xavA64JtBlks(((xavListLen(fe) >= 6n) ? nth(5n, fe) : null), l2b, null)
+      ];
+    }
+  }
+}
+
+/**
+ * One round of the inter-procedural x9 summary: mark in `env` (xav-a64-env-fn-p) every function of `cfgs` (`(name . cfg)` pairs)
+ * that reads x9 on entry, transfers to such a function included; `(values env changed)`.
+ */
+// local
+/** @param {readonly unknown[]} cfgs @param {XaiStrSet} env @param {boolean} changed @returns {[XaiStrSet, boolean]} */
+function xavA64EnvRound(cfgs, env, changed) {
+  if ((cfgs === null)) {
+    return [env, changed];
+  } else {
+    const nm = head(head(cfgs));
+    const cfg = tail(head(cfgs));
+    if (((cfg === null) ||
+      al_truthy(xavA64EnvFnP(nm, env)) ||
+      (!(al_truthy(xavA64X9LiveInP(cfg, env, new Map(), al_wrap((nth(2n, cfg) + 2n)))))))) {
+      return xavA64EnvRound(tail(cfgs), env, changed);
+    } else {
+      return xavA64EnvRound(tail(cfgs), mapPut(env, ("\n" + nm), true), true);
+    }
+  }
+}
+
+/**
+ * Function entries `entries` of dump functions `fents` marked (xav-a64-env-fn-p) for each function that reads x9 (its closure
+ * environment) on entry, a least fixed point over direct and tail transfers bounded by `k` rounds. A function that
+ * loads through or computes from its entry x9 is found in the first round; a summary that has not converged can only
+ * miss functions that merely forward x9 to a reader, whose own forwarding transfer then fails xav-a64-sink-err, so it
+ * never accepts more.
+ */
+// local
+/** @param {XaiStrSet} entries @param {bigint} k @returns {XaiStrSet} */
+function xavA64EnvFix(fents, entries, k) {
+  return xavA64EnvFixLoop(xavListFold(
+    ((acc, fe) => {
+      return cons(cons(head(fe), xavA64X9Cfg(fe)), acc);
+    }),
+    null,
+    (pairp(fents) ? fents : null)
+  ), entries, k);
+}
+
+/** Iterate xav-a64-env-round from `env` until no function changes or `k` rounds ran. */
+// local
+/** @param {readonly unknown[]} cfgs @param {XaiStrSet} env @param {bigint} k @returns {XaiStrSet} */
+function xavA64EnvFixLoop(cfgs, env, k) {
+  const [env2, ch] = xavA64EnvRound(cfgs, env, null);
+  if ((al_truthy(ch) && (k > 0n))) {
+    return xavA64EnvFixLoop(cfgs, env2, al_wrap((k - 1n)));
+  } else {
+    return env2;
+  }
 }
 
