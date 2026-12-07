@@ -166,8 +166,16 @@ static int warm_cpu_capture_fp(const Vm *vm, WarmCpu *cpu) {
     return 0;
 }
 
+/* Reject incomplete or out-of-range ioctl inputs before changing the current VM. */
+static int warm_cpu_valid(const WarmCpu *cpu) {
+    return cpu->msrs.nmsrs >= WARM_REQUIRED_MSRS && cpu->msrs.nmsrs <= WARM_MAX_MSRS &&
+           cpu->xsave != NULL && cpu->xsave_size >= sizeof *cpu->xsave && cpu->tsc_khz > 0u &&
+           cpu->tsc_direct <= 1u && cpu->xcrs.nr_xcrs <= KVM_MAX_XCRS;
+}
+
 /* Once the I/O exit is drained, capture exclusively with GET ioctls. */
 static int warm_cpu_capture(const Vm *vm, WarmCpu *cpu, const WarmMsrs *plan, int allow_tsc_direct) {
+    if (plan->nmsrs < WARM_REQUIRED_MSRS || plan->nmsrs > WARM_MAX_MSRS) return -1;
     int fd = vm->vcpu_fd;
     static const int caps[] = {KVM_CAP_VCPU_EVENTS, KVM_CAP_DEBUGREGS, KVM_CAP_XCRS, KVM_CAP_MP_STATE};
     for (size_t i = 0; i < sizeof caps / sizeof caps[0]; ++i) {
@@ -201,7 +209,7 @@ static int warm_cpu_capture(const Vm *vm, WarmCpu *cpu, const WarmMsrs *plan, in
     }
     cpu->tsc_direct = (uint8_t)(probe_direct && tsc_direct_a == 1 && tsc_direct_b == 1);
     int n = ioctl(fd, KVM_GET_MSRS, &cpu->msrs);
-    if (n == (int)plan->nmsrs) return 0;
+    if (n == (int)plan->nmsrs && warm_cpu_valid(cpu)) return 0;
     fprintf(stderr, "kvm_boot: KVM_GET_MSRS captured %d/%u\n", n, plan->nmsrs);
     return -1;
 }

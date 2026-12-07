@@ -27,6 +27,7 @@ typedef struct {
     WarmMode mode;
     WarmCpu cpu;
     uint8_t *clean_ram;
+    size_t clean_bytes;
     uint8_t ram_sha[32], disk_sha[32];
     int hash_fd;
     const char *sha256sum; /* Fallback for kernels or sandboxes without AF_ALG. */
@@ -177,14 +178,21 @@ static unsigned warm_copy_bitmap(WarmVm *w, uint64_t bits[DIRTY_WORDS], size_t b
 static int warm_restore_hybrid(WarmVm *w) {
     Vm *vm = &w->vm;
     uint64_t low[DIRTY_WORDS] = {0}, high[DIRTY_WORDS] = {0};
+    if (!boot_hybrid_span_valid(vm->rw_start, vm->rw_end)) return -1;
+    size_t low_pages = (size_t)(vm->rw_start / GUEST_PAGE_SIZE);
+    size_t high_base = (size_t)(vm->rw_end / GUEST_PAGE_SIZE);
+    size_t high_pages = (size_t)GUEST_PAGES - high_base;
     if (warm_dirty_log(vm, 1u, low) != 0 || warm_dirty_log(vm, 2u, high) != 0) return -1;
+    if (!boot_dirty_bitmap_valid(0u, low_pages, low, DIRTY_WORDS) ||
+        !boot_dirty_bitmap_valid(high_base, high_pages, high, DIRTY_WORDS)) {
+        fprintf(stderr, "kvm_boot: invalid warm dirty bitmap\n");
+        return -1;
+    }
     size_t rw_len = (size_t)(vm->rw_end - vm->rw_start);
     memcpy(vm->ram + vm->rw_start, w->clean_ram + vm->rw_start, rw_len);
     unsigned pages = (unsigned)(rw_len / GUEST_PAGE_SIZE);
-    if (!warm_fault_is(FAULT_SLOT1)) pages += warm_copy_bitmap(w, low, 0u, (size_t)(vm->rw_start / GUEST_PAGE_SIZE));
-    if (!warm_fault_is(FAULT_SLOT2))
-        pages += warm_copy_bitmap(w, high, (size_t)(vm->rw_end / GUEST_PAGE_SIZE),
-                                  (size_t)((GUEST_RAM_SIZE - vm->rw_end) / GUEST_PAGE_SIZE));
+    if (!warm_fault_is(FAULT_SLOT1)) pages += warm_copy_bitmap(w, low, 0u, low_pages);
+    if (!warm_fault_is(FAULT_SLOT2)) pages += warm_copy_bitmap(w, high, high_base, high_pages);
     if (!warm_fault_is(FAULT_HOST)) pages += warm_copy_bitmap(w, vm->host_dirty, 0u, (size_t)GUEST_PAGES);
     memset(vm->host_dirty, 0, sizeof vm->host_dirty);
     if (pages > w->restored_pages_max) w->restored_pages_max = pages;
@@ -193,11 +201,16 @@ static int warm_restore_hybrid(WarmVm *w) {
 
 static int warm_reset(WarmVm *w) {
     Vm *vm = &w->vm;
+    if (!boot_snapshot_ram_valid(vm->ram, w->clean_ram, w->clean_bytes) ||
+        !warm_cpu_valid(&w->cpu) || (unsigned)w->mode >= WARM_NMODES) {
+        fprintf(stderr, "kvm_boot: invalid warm checkpoint\n");
+        return -1;
+    }
     if (warm_drain_io(vm) != 0) return -1;
     if (w->mode == WARM_PVH) {
         memset(vm->ram, 0, (size_t)GUEST_RAM_SIZE);
         elf64_image_copy_to_ram(&w->elf, vm->ram);
-        (void)vm_write_start_info(vm, ALIENOS_KVM_BENCH_CMDLINE);
+        if (!vm_write_start_info(vm, ALIENOS_KVM_BENCH_CMDLINE)) return -1;
     } else {
         if (warm_restore_hybrid(w) != 0) return -1;
         /* Force an MMU mode change before replay, even if tenant and checkpoint
@@ -257,6 +270,7 @@ static int warm_capture(WarmVm *w, const WarmMsrs *plan, int allow_tsc_direct) {
         fprintf(stderr, "kvm_boot: warm checkpoint does not have clean witness locations\n");
         return -1;
     }
+    w->clean_bytes = (size_t)GUEST_RAM_SIZE;
     return 0;
 }
 

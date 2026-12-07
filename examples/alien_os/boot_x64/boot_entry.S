@@ -32,6 +32,8 @@ boot32_flat:
     mov %ax, %es
     mov %ax, %ss
     mov $stack_top, %esp
+    pushl $2                 /* Do not inherit AC, DF, TF, NT or IOPL from the loader. */
+    popfl
 
     /* Multiboot2 loaders set EAX=0x36d76289. A PVH loader instead passes EBX = the
      * physical address of hvm_start_info, which must start with magic 0x336ec578 and
@@ -100,6 +102,8 @@ boot64:
     mov %ax, %fs
     mov %ax, %gs
     mov $stack_top, %esp
+    pushq $2                 /* Normalize 64-bit RFLAGS before entering C on all boot paths. */
+    popfq
     xor %ebp, %ebp
     call kernel_main
     jmp isr_bad
@@ -164,45 +168,33 @@ kernel_stack_fault:
     push %rax
     ud2
 
-.global isr_ud, isr_gp, isr_pf, isr_df, isr_bad
-/* Normalize the architectural error word for synchronous traps and fatal IST events. */
-.macro user_isr vector, has_error=0
-.global isr_\vector
+/* Every exception owns a vector stub. Add a synthetic error word only where
+ * the CPU doesn't push one, including for the reserved vectors. */
+.macro boot_isr vector
+.pushsection .rodata,"a",@progbits
+    .quad isr_\vector
+.popsection
 isr_\vector:
-.if !\has_error
+.if (\vector != 8) && (\vector != 10) && (\vector != 11) && (\vector != 12) && (\vector != 13) && (\vector != 14) && (\vector != 17) && (\vector != 21) && (\vector != 29) && (\vector != 30)
     pushq $0
 .endif
     pushq $\vector
     jmp trap
 .endm
-user_isr 0
-user_isr 1
-user_isr 2                 /* NMI uses IST4 even when SYSCALL has a user RSP. */
-user_isr 3
-user_isr 4
-user_isr 5
-user_isr 7
-user_isr 10, 1
-user_isr 11, 1
-user_isr 12, 1
-user_isr 16
-user_isr 17, 1
-user_isr 18                /* #MC terminates from IST5, without touching GS. */
-user_isr 19
-user_isr 21, 1
-isr_df:
-    pushq $8                 /* Runs on IST2; the CPU pushed a zero error word. */
-    jmp trap
-isr_ud:
-    pushq $0                 /* #UD supplies no error word. */
-    pushq $6
-    jmp trap
-isr_gp:
-    pushq $13
-    jmp trap
-isr_pf:
-    pushq $14                /* Runs on IST1, even when the faulting CPL0 stack is bad. */
-    jmp trap
+.pushsection .rodata,"a",@progbits
+.balign 8
+.global boot_exception_vectors
+boot_exception_vectors:
+.popsection
+.irp v,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+boot_isr \v
+.endr
+
+/* Hardware exception dispatcher. This path never resumes the interrupted context:
+ * CPL0 traps panic via _Noreturn kernel_trap, while user ELF and probe faults retire
+ * via os_leave_user or probe_resume_sp (restoring kernel callee-saved registers).
+ * Clobbering %rax before calling kernel_fault(%rdi..%r9) therefore affects no live register. */
+.global isr_bad
 isr_bad:
     mov $0x10, %ax
     mov %ax, %ds
@@ -213,6 +205,7 @@ isr_bad:
     xor %edx, %edx
     xor %ecx, %ecx
     xor %r8d, %r8d
+    xor %r9d, %r9d
     jmp trap_dispatch
 trap:
     mov $0x10, %ax
@@ -224,12 +217,17 @@ trap:
     mov 24(%rsp), %rdx       /* saved CS (RPL indicates origin) */
     mov %cr2, %rcx
     mov 16(%rsp), %r8        /* saved RIP */
+    mov 32(%rsp), %r9        /* saved RFLAGS (for live Ring-3 AC/DF witness) */
 trap_dispatch:
     pushfq                   /* Clear access override without requiring CPUID.SMAP/STAC. */
     andq $~(1 << 18), (%rsp)
     popfq
     cld
-    and $-16, %rsp
+    mov %cr4, %rax
+    bt $21, %rax             /* CLAC is only defined on CPUs with SMAP. */
+    jnc 1f
+    clac
+1:  and $-16, %rsp
     call kernel_fault
     test %eax, %eax
     jnz os_leave_user
