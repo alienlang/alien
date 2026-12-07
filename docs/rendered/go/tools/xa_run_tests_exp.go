@@ -11,6 +11,8 @@ type XrtExpJobSpec = []any
 // Formatter manifest for benchmark sources, in the runner's original order.
 func xrtFmtCheckBenchFiles() []string {
 	return []any{
+		"bench/mat_constit/alien_arm.aln",
+		"bench/mat_constit/run.aln",
 		"bench/vib_rotor/alien_arm.aln",
 		"bench/vib_rotor/run.aln",
 		"bench/optics_ray/alien_arm.aln",
@@ -259,6 +261,8 @@ func xrtFmtCheckBenchFiles() []string {
 // local
 func xrtFmtCheckTestFilesA() []any {
 	return []any{
+		"tests/exp_mat_constit_test.aln",
+		"tests/exp_mat_constit_edge_test.aln",
 		"tests/exp_vib_rotor_test.aln",
 		"tests/exp_vib_rotor_edge_test.aln",
 		"tests/exp_vib_rotor_review_test.aln",
@@ -818,6 +822,7 @@ func xrtWave1ExpJobsB() []XrtExpJobSpec {
 		pkgJob("exp-sharm-optics-test", []any{"sharm_optics"}),
 		pkgJob("exp-mvg-test", []any{"mvg"}),
 		pkgJob("exp-mplan-test", []any{"mplan"}),
+		pkgJob("exp-mat-constit-test", []any{"mat_constit"}),
 		pkgJob("exp-manifold-test", []any{"manifold"}),
 		pkgJob("exp-bvp-colloc-test", []any{"bvp_colloc"}),
 		pkgJob("exp-specfn-test", []any{"specfn"}),
