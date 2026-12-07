@@ -883,6 +883,23 @@
          (opc (cond ((equal kind "shl") 134) ((equal kind "shr") 136) (t 135))))
     (cons (xa-be-wasm-set (xa-air-v-dst-name d) 126 fx (xa-be-wasm-wrap dt (cons opc (car r1)))) (cdr r1))))
 
+;; Detect signed overflow by shifting the wrapped product back, avoiding division for positive powers of two.
+(def xa-be-wasm-mul-pow2-ovf (ins k fx mc acc)
+  (let* ((r (xa-be-wasm-op (car (xa-air-inst-args ins)) 126 nil fx mc acc))
+         (ds (xa-air-inst-dsts ins))
+         (x (get fx "ta")) (p (get fx "tc"))
+         (a (xa-be-wasm-asm (car r) (ltee x) (i64 k) (op 134) (ltee p) (i64 k) (op 135) (lget x) (op 82)))
+         (a1 (if (null (cdr ds)) (xa-obj-wasm-drop a)
+               (xa-be-wasm-set (xa-air-v-dst-name (nth 1 ds)) 127 fx a))))
+    (cons (xa-be-wasm-set (xa-air-v-dst-name (car ds)) 126 fx (xa-obj-wasm-local-get p a1)) (cdr r))))
+
+;; Avoid the generic multiply/divide overflow check for hot fixnum boxing and other constant shifts.
+(def xa-be-wasm-mul-ovf (ins fx mc acc)
+  (let* ((b (nth 1 (xa-air-inst-args ins)))
+         (k (if (eq (xa-air-v-op-tag b) 'imm-i) (xa-air-opt-u64-pow2-exp (xa-air-v-op-arg1 b)) -1)))
+    (if (and (fx> k 0) (fx< k 63)) (xa-be-wasm-mul-pow2-ovf ins k fx mc acc)
+      (xa-be-wasm-ovf ins "mul" fx mc acc))))
+
 ;; Lower overflow-checked and carry ops producing (result, flag).
 (def xa-be-wasm-ovf (ins kind fx mc acc)
   (let* ((args (xa-air-inst-args ins))
@@ -1558,7 +1575,7 @@
       ("l.sar" (xa-be-wasm-shift ins "sar" fx mc acc))
       ("l.add.ovf" (xa-be-wasm-ovf ins "add" fx mc acc))
       ("l.sub.ovf" (xa-be-wasm-ovf ins "sub" fx mc acc))
-      ("l.mul.ovf" (xa-be-wasm-ovf ins "mul" fx mc acc))
+      ("l.mul.ovf" (xa-be-wasm-mul-ovf ins fx mc acc))
       ("l.add.c" (xa-be-wasm-ovf ins "addc" fx mc acc))
       ("l.sub.c" (xa-be-wasm-ovf ins "subc" fx mc acc))
       ("l.sdiv" (xa-be-wasm-divrem ins "sdiv" fx mc acc))

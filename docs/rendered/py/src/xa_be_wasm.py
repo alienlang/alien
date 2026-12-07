@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 255 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 259 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 from typing import Annotated
 # Alien semantics helpers used below
@@ -4134,55 +4134,121 @@ def xa_be_wasm_simd_fx_groups(tys, t, acc):
     else:
         return xa_be_wasm_simd_fx_groups(tail(tys), al_wrap((t + 1)), xa_be_wasm_simd_fx_group(t, head(tys), acc))
 
-# The SIMD128 fixture module: `simd_run () -> i64` over every lowered v.* op (see the section note above).
+# Distinct source/destination offsets expose wrong address folding on either SIMD memory instruction.
+def xa_be_wasm_simd_copy_cases():
+    return [
+        [sym("simd_copy"), 16, 32],
+        [sym("simd_copy_zero"), 0, 16],
+        [sym("simd_copy_neg"), -16, 0],
+        [sym("simd_copy_wide"), 4097, 4113],
+        [sym("simd_copy_limit"), 4096, 4112]
+    ]
+
+# Emit one checked copy per offset pair, including both immediate fallback paths.
+def xa_be_wasm_simd_copy_fns(cases, acc):
+    if (cases is None):
+        return reverse(acc)
+    else:
+        c = head(cases)
+        return xa_be_wasm_simd_copy_fns(tail(cases), cons(
+            [
+                sym("func"),
+                head(c),
+                [[sym("base"), sym("i64")]],
+                sym("->"),
+                [sym("i64")],
+                [sym("attrs"), [sym("effects"), sym("read"), sym("write")]],
+                [
+                    sym("block"),
+                    sym("entry"),
+                    [[sym("base"), sym("i64")]],
+                    [sym("="), [sym("ptr"), sym("ptr")], [sym("l.i64.to.ptr"), sym("base")]],
+                    [
+                        sym("="),
+                        [sym("x"), [sym("vec"), sym("i32"), 4]],
+                        [sym("v.load"), [sym("type"), [sym("vec"), sym("i32"), 4]], sym("ptr"), [sym("i"), nth(1, c)]]
+                    ],
+                    [
+                        sym("v.store"),
+                        [sym("type"), [sym("vec"), sym("i32"), 4]],
+                        sym("ptr"),
+                        [sym("i"), nth(2, c)],
+                        sym("x")
+                    ],
+                    [sym("ret"), [sym("i"), 1]]
+                ]
+            ],
+            acc
+        ))
+
+# Return the wrapped product on success or 1 on overflow (not a multiple of 8).
+def xa_be_wasm_simd_fx_mul8():
+    return [
+        sym("func"),
+        sym("mul8_overflow"),
+        [[sym("x"), sym("i64")]],
+        sym("->"),
+        [sym("i64")],
+        [
+            sym("block"),
+            sym("entry"),
+            [[sym("x"), sym("i64")]],
+            [
+                sym("="),
+                [[sym("p"), sym("i64")], [sym("ov"), sym("b1")]],
+                [sym("l.mul.ovf"), sym("x"), [sym("i"), 8]]
+            ],
+            [sym("br"), sym("ov"), sym("overflow"), sym("ok")]
+        ],
+        [sym("block"), sym("overflow"), None, [sym("ret"), [sym("i"), 1]]],
+        [sym("block"), sym("ok"), None, [sym("ret"), sym("p")]]
+    ]
+
+# The SIMD128 fixture covers every lowered v.* op plus checked copies at the memarg folding boundaries.
 def xa_be_wasm_simd_fixture():
     pre = [
         [sym("="), [sym("pa"), sym("ptr")], [sym("l.i64.to.ptr"), [sym("i"), 4096]]],
         [sym("="), [sym("po"), sym("ptr")], [sym("l.i64.to.ptr"), [sym("i"), 8192]]]
     ]
     body = xa_be_wasm_simd_fx_misc(xa_be_wasm_simd_fx_tys(), 0, xa_be_wasm_simd_fx_groups(xa_be_wasm_simd_fx_tys(), 0, reverse(pre)))
-    return [
+    return cons(
         sym("air-module"),
-        sym("wasmsimd"),
-        [sym("attrs"), sym("privileged")],
-        [
-            sym("func"),
-            sym("simd_run"),
-            None,
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), [sym("effects"), sym("read"), sym("write")]],
-            append([sym("block"), sym("entry"), None], reverse(cons([sym("ret"), [sym("i"), 0]], body)))
-        ],
-        [
-            sym("func"),
-            sym("simd_copy"),
-            [[sym("base"), sym("i64")]],
-            sym("->"),
-            [sym("i64")],
-            [sym("attrs"), [sym("effects"), sym("read"), sym("write")]],
-            [
-                sym("block"),
-                sym("entry"),
-                [[sym("base"), sym("i64")]],
-                [sym("="), [sym("ptr"), sym("ptr")], [sym("l.i64.to.ptr"), sym("base")]],
-                [
-                    sym("="),
-                    [sym("x"), [sym("vec"), sym("i32"), 4]],
-                    [sym("v.load"), [sym("type"), [sym("vec"), sym("i32"), 4]], sym("ptr"), [sym("i"), 16]]
-                ],
-                [sym("v.store"), [sym("type"), [sym("vec"), sym("i32"), 4]], sym("ptr"), [sym("i"), 32], sym("x")],
-                [sym("ret"), [sym("i"), 1]]
-            ]
-        ]
-    ]
+        cons(
+            sym("wasmsimd"),
+            cons(
+                [sym("attrs"), sym("privileged")],
+                cons(
+                    [
+                        sym("func"),
+                        sym("simd_run"),
+                        None,
+                        sym("->"),
+                        [sym("i64")],
+                        [sym("attrs"), [sym("effects"), sym("read"), sym("write")]],
+                        append([sym("block"), sym("entry"), None], reverse(cons([sym("ret"), [sym("i"), 0]], body)))
+                    ],
+                    append(xa_be_wasm_simd_copy_fns(xa_be_wasm_simd_copy_cases(), None), [xa_be_wasm_simd_fx_mul8()])
+                )
+            )
+        )
+    )
 
 # Encode a fixture function with an identity map for its calls into the shared check stub or host.
 def xa_be_wasm_simd_fn(fn, ty, np, mc):
     fx = xa_be_wasm_mk_fx(fn, None, None, None, mc)
     r = xa_be_wasm_emit_body(fn, fx, mc)
     pp = xa_obj_wasm_pp_body(reverse(head(r)), np, reverse(fx.get("ltypes")), [126], 0)
-    return [ty, nth(2, pp), xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 5, {}), nth(3, pp), None)]
+    return [ty, nth(2, pp), xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 3, {}), nth(3, pp), None)]
+
+# Append the copies and signed-overflow probe with matching export indices after the SIMD op matrix.
+def xa_be_wasm_simd_copy_encode(fs, cases, i, mc, bodies, exports):
+    if (cases is None):
+        return cons(
+            reverse(cons(xa_be_wasm_simd_fn(head(fs), 4, 1, mc), bodies)),
+            reverse(cons(["mul8_overflow", 0, i], exports))
+        )
+    else:
+        return xa_be_wasm_simd_copy_encode(tail(fs), tail(cases), al_wrap((i + 1)), mc, cons(xa_be_wasm_simd_fn(head(fs), 4, 1, mc), bodies), cons([str(head(head(cases))), 0, i], exports))
 
 # Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
 # host.fma (rt_wasm_fma, function 1).
@@ -4198,6 +4264,7 @@ def xa_be_wasm_simd_fixture_bytes():
     infos = map_put(map_put(map_put({}, "rt_wasm_fma", [1]), "rt_wasm_oob_trap", [0]), "__wasm_chk16_off", [2])
     mc = map_put(map_put({}, "nogc", {}), "fns", infos)
     chk = nth(1, xa_be_wasm_stub_body("__wasm_chk16_off", mc))
+    copies = xa_be_wasm_simd_copy_encode(tail(fs), xa_be_wasm_simd_copy_cases(), 4, mc, [xa_be_wasm_simd_fn(head(fs), 0, 0, mc), [3, None, reverse(chk)]], [["simd_run", 0, 3], ["memory", 2, 0]])
     return xa_obj_wasm_emit(
         [
             cons(
@@ -4205,17 +4272,10 @@ def xa_be_wasm_simd_fixture_bytes():
                 [[None, [126]], [[124, 124, 124], [124]], [None, None], [[126, 126], [127]], [[126], [126]]]
             ),
             cons(sym("imports"), [["host", "trap", 2], ["host", "fma", 1]]),
-            cons(
-                sym("funcs"),
-                [
-                    [3, None, reverse(chk)],
-                    xa_be_wasm_simd_fn(head(fs), 0, 0, mc),
-                    xa_be_wasm_simd_fn(nth(1, fs), 4, 1, mc)
-                ]
-            ),
+            cons(sym("funcs"), head(copies)),
             cons(sym("memory"), [1, 1]),
             cons(sym("globals"), xa_be_wasm_globals(61440, 0, 0)),
-            cons(sym("exports"), [["simd_run", 0, 3], ["simd_copy", 0, 4], ["memory", 2, 0]])
+            cons(sym("exports"), tail(copies))
         ]
     )
 

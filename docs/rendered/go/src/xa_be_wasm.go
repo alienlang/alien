@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 255 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 259 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -6132,7 +6132,90 @@ func xaBeWasmSimdFxGroups(tys any, t any, acc any) any {
 	}
 }
 
-// The SIMD128 fixture module: `simd_run () -> i64` over every lowered v.* op (see the section note above).
+// Distinct source/destination offsets expose wrong address folding on either SIMD memory instruction.
+func xaBeWasmSimdCopyCases() any {
+	return []any{
+		[]any{alSym("simd_copy"), 16, 32},
+		[]any{alSym("simd_copy_zero"), 0, 16},
+		[]any{alSym("simd_copy_neg"), -16, 0},
+		[]any{alSym("simd_copy_wide"), 4097, 4113},
+		[]any{alSym("simd_copy_limit"), 4096, 4112},
+	}
+}
+
+// Emit one checked copy per offset pair, including both immediate fallback paths.
+func xaBeWasmSimdCopyFns(cases any, acc any) any {
+	if (cases == nil) {
+		return reverse(acc)
+	} else {
+		c := alHead(cases)
+		return xaBeWasmSimdCopyFns(
+			alTail(cases),
+			alCons([]any{
+				alSym("func"),
+				alHead(c),
+				[]any{[]any{alSym("base"), alSym("i64")}},
+				alSym("->"),
+				[]any{alSym("i64")},
+				[]any{alSym("attrs"), []any{alSym("effects"), alSym("read"), alSym("write")}},
+				[]any{
+					alSym("block"),
+					alSym("entry"),
+					[]any{[]any{alSym("base"), alSym("i64")}},
+					[]any{
+						alSym("="),
+						[]any{alSym("ptr"), alSym("ptr")},
+						[]any{alSym("l.i64.to.ptr"), alSym("base")},
+					},
+					[]any{
+						alSym("="),
+						[]any{alSym("x"), []any{alSym("vec"), alSym("i32"), 4}},
+						[]any{
+							alSym("v.load"),
+							[]any{alSym("type"), []any{alSym("vec"), alSym("i32"), 4}},
+							alSym("ptr"),
+							[]any{alSym("i"), nth(1, c)},
+						},
+					},
+					[]any{
+						alSym("v.store"),
+						[]any{alSym("type"), []any{alSym("vec"), alSym("i32"), 4}},
+						alSym("ptr"),
+						[]any{alSym("i"), nth(2, c)},
+						alSym("x"),
+					},
+					[]any{alSym("ret"), []any{alSym("i"), 1}},
+				},
+			}, acc),
+		)
+	}
+}
+
+// Return the wrapped product on success or 1 on overflow (not a multiple of 8).
+func xaBeWasmSimdFxMul8() any {
+	return []any{
+		alSym("func"),
+		alSym("mul8_overflow"),
+		[]any{[]any{alSym("x"), alSym("i64")}},
+		alSym("->"),
+		[]any{alSym("i64")},
+		[]any{
+			alSym("block"),
+			alSym("entry"),
+			[]any{[]any{alSym("x"), alSym("i64")}},
+			[]any{
+				alSym("="),
+				[]any{[]any{alSym("p"), alSym("i64")}, []any{alSym("ov"), alSym("b1")}},
+				[]any{alSym("l.mul.ovf"), alSym("x"), []any{alSym("i"), 8}},
+			},
+			[]any{alSym("br"), alSym("ov"), alSym("overflow"), alSym("ok")},
+		},
+		[]any{alSym("block"), alSym("overflow"), nil, []any{alSym("ret"), []any{alSym("i"), 1}}},
+		[]any{alSym("block"), alSym("ok"), nil, []any{alSym("ret"), alSym("p")}},
+	}
+}
+
+// The SIMD128 fixture covers every lowered v.* op plus checked copies at the memarg folding boundaries.
 func xaBeWasmSimdFixture() any {
 	pre := []any{
 		[]any{
@@ -6151,59 +6234,18 @@ func xaBeWasmSimdFixture() any {
 		0,
 		xaBeWasmSimdFxGroups(xaBeWasmSimdFxTys(), 0, reverse(pre)),
 	)
-	return []any{
-		alSym("air-module"),
-		alSym("wasmsimd"),
-		[]any{alSym("attrs"), alSym("privileged")},
-		[]any{
-			alSym("func"),
-			alSym("simd_run"),
-			nil,
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), []any{alSym("effects"), alSym("read"), alSym("write")}},
-			append(
-				[]any{alSym("block"), alSym("entry"), nil},
-				reverse(alCons([]any{alSym("ret"), []any{alSym("i"), 0}}, body)),
-			),
-		},
-		[]any{
-			alSym("func"),
-			alSym("simd_copy"),
-			[]any{[]any{alSym("base"), alSym("i64")}},
-			alSym("->"),
-			[]any{alSym("i64")},
-			[]any{alSym("attrs"), []any{alSym("effects"), alSym("read"), alSym("write")}},
-			[]any{
-				alSym("block"),
-				alSym("entry"),
-				[]any{[]any{alSym("base"), alSym("i64")}},
-				[]any{
-					alSym("="),
-					[]any{alSym("ptr"), alSym("ptr")},
-					[]any{alSym("l.i64.to.ptr"), alSym("base")},
-				},
-				[]any{
-					alSym("="),
-					[]any{alSym("x"), []any{alSym("vec"), alSym("i32"), 4}},
-					[]any{
-						alSym("v.load"),
-						[]any{alSym("type"), []any{alSym("vec"), alSym("i32"), 4}},
-						alSym("ptr"),
-						[]any{alSym("i"), 16},
-					},
-				},
-				[]any{
-					alSym("v.store"),
-					[]any{alSym("type"), []any{alSym("vec"), alSym("i32"), 4}},
-					alSym("ptr"),
-					[]any{alSym("i"), 32},
-					alSym("x"),
-				},
-				[]any{alSym("ret"), []any{alSym("i"), 1}},
-			},
-		},
-	}
+	return alCons(alSym("air-module"), alCons(alSym("wasmsimd"), alCons([]any{alSym("attrs"), alSym("privileged")}, alCons([]any{
+		alSym("func"),
+		alSym("simd_run"),
+		nil,
+		alSym("->"),
+		[]any{alSym("i64")},
+		[]any{alSym("attrs"), []any{alSym("effects"), alSym("read"), alSym("write")}},
+		append(
+			[]any{alSym("block"), alSym("entry"), nil},
+			reverse(alCons([]any{alSym("ret"), []any{alSym("i"), 0}}, body)),
+		),
+	}, append(xaBeWasmSimdCopyFns(xaBeWasmSimdCopyCases(), nil), []any{xaBeWasmSimdFxMul8()})))))
 }
 
 // Encode a fixture function with an identity map for its calls into the shared check stub or host.
@@ -6214,7 +6256,23 @@ func xaBeWasmSimdFn(fn any, ty any, np any, mc any) any {
 	return []any{
 		ty,
 		nth(2, pp),
-		xaObjWasmPpFix(nth(0, pp), xaObjWasmPpImpMap(0, 5, map[any]any{}), nth(3, pp), nil),
+		xaObjWasmPpFix(nth(0, pp), xaObjWasmPpImpMap(0, 3, map[any]any{}), nth(3, pp), nil),
+	}
+}
+
+// Append the copies and signed-overflow probe with matching export indices after the SIMD op matrix.
+func xaBeWasmSimdCopyEncode(fs any, cases any, i any, mc any, bodies any, exports any) any {
+	if (cases == nil) {
+		return alCons(reverse(alCons(xaBeWasmSimdFn(alHead(fs), 4, 1, mc), bodies)), reverse(alCons([]any{"mul8_overflow", 0, i}, exports)))
+	} else {
+		return xaBeWasmSimdCopyEncode(
+			alTail(fs),
+			alTail(cases),
+			alWrap((i + 1)),
+			mc,
+			alCons(xaBeWasmSimdFn(alHead(fs), 4, 1, mc), bodies),
+			alCons([]any{alStr(alHead(alHead(cases))), 0, i}, exports),
+		)
 	}
 }
 
@@ -6228,6 +6286,14 @@ func xaBeWasmSimdFixtureBytes() any {
 	infos := alPut(alPut(alPut(map[any]any{}, "rt_wasm_fma", []any{1}), "rt_wasm_oob_trap", []any{0}), "__wasm_chk16_off", []any{2})
 	mc := alPut(alPut(map[any]any{}, "nogc", map[any]any{}), "fns", infos)
 	chk := nth(1, xaBeWasmStubBody("__wasm_chk16_off", mc))
+	copies := xaBeWasmSimdCopyEncode(
+		alTail(fs),
+		xaBeWasmSimdCopyCases(),
+		4,
+		mc,
+		[]any{xaBeWasmSimdFn(alHead(fs), 0, 0, mc), []any{3, nil, reverse(chk)}},
+		[]any{[]any{"simd_run", 0, 3}, []any{"memory", 2, 0}},
+	)
 	return xaObjWasmEmit(
 		[]any{
 			alCons(alSym("types"), []any{
@@ -6238,14 +6304,10 @@ func xaBeWasmSimdFixtureBytes() any {
 				[]any{[]any{126}, []any{126}},
 			}),
 			alCons(alSym("imports"), []any{[]any{"host", "trap", 2}, []any{"host", "fma", 1}}),
-			alCons(alSym("funcs"), []any{
-				[]any{3, nil, reverse(chk)},
-				xaBeWasmSimdFn(alHead(fs), 0, 0, mc),
-				xaBeWasmSimdFn(nth(1, fs), 4, 1, mc),
-			}),
+			alCons(alSym("funcs"), alHead(copies)),
 			alCons(alSym("memory"), []any{1, 1}),
 			alCons(alSym("globals"), xaBeWasmGlobals(61440, 0, 0)),
-			alCons(alSym("exports"), []any{[]any{"simd_run", 0, 3}, []any{"simd_copy", 0, 4}, []any{"memory", 2, 0}}),
+			alCons(alSym("exports"), alTail(copies)),
 		},
 	)
 }
