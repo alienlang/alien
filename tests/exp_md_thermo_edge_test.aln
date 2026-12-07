@@ -139,11 +139,59 @@
             ((fx>= n 28) (trials f (fx+ i 1) s (fx+ accepted 1) rejected))
             (t (trials f (fx+ i 1) s accepted (fx+ rejected 1)))))))
 
+;; Check that a corner-screen regression fixture produces a verified lower-Gibbs two-phase split.
+(def- flash-split-ok ((e te/ThermoEos) (temp f64) (pres f64) (z f64-vec)) -> bool
+  (match (te/thermo-flash-pt e temp pres z 400)
+    ((r/Err _) nil)
+    ((r/Ok fl)
+     (let ((l (te/thermoflash-liquid fl)) (v (te/thermoflash-vapor fl)) (b (te/thermoflash-beta fl)))
+       (and (eq (te/thermoflash-kind fl) 'two-phase) (f64> b 0.0) (f64< b 1.0)
+            (not (f64> (te/thermophase-z l) (te/thermophase-z v)))
+            (p/md-finite-vector? (te/thermoflash-x fl)) (p/md-finite-vector? (te/thermoflash-y fl)))))))
+
+;; Regressions for near-azeotropic, identical-component, two-cluster, and CO2/heavy-HC corner-screen misses.
+(def- corner-screen-ok () -> bool
+  (let* ((ea (ok (te/thermo-eos 'pr
+                   (f64-vec-from-list (list 476.17846071756713 3686208.7597009838 0.6585688033689432
+                                            481.5165649812542 3944154.563988593 0.7006262760566617))
+                   (f64-vec-from-list (list 0.0 0.19664564340449933 0.19664564340449933 0.0)))))
+         (es (ok (te/thermo-eos 'srk
+                   (f64-vec-from-list (list 464.4625695614826 2062306.2781116492 0.17345635467708162
+                                            464.4625695614826 2062306.2781116492 0.17345635467708162))
+                   (f64-vec-from-list (list 0.0 0.29173745936473794 0.29173745936473794 0.0)))))
+         (ec (ok (te/thermo-eos 'pr
+                   (f64-vec-from-list (list 304.128 7377300.0 0.22394
+                                            831.1166352976159 2714648.304944452 0.8081371442654466
+                                            805.5403057249104 2506959.3487968044 0.38621737825629154))
+                   (f64-vec-from-list (list 0.0 0.05750047587331866 0.11663013301898557
+                                            0.05750047587331866 0.0 0.024947234292203285
+                                            0.11663013301898557 0.024947234292203285 0.0)))))
+         (em (ok (te/thermo-eos 'pr
+                   (f64-vec-from-list (list 690.1981829021448 7514808.451157746 0.5062992203409995
+                                            691.8110338313047 8469400.060026608 0.5545414508188805
+                                            649.0940276046512 5840575.517890113 0.13891372847352643
+                                            698.9026540931943 5876183.553999227 0.13897401815848237
+                                            698.6147484959827 5866691.397647359 0.14404265302557642
+                                            639.4770975589363 6135508.49677736 0.1438442680762356))
+                   (f64-vec-from-list (list 0.0 0.015636045353081416 0.6318784082911594 0.6318784082911594 0.6318784082911594 0.6318784082911594
+                                            0.015636045353081416 0.0 0.6318784082911594 0.6318784082911594 0.6318784082911594 0.6318784082911594
+                                            0.6318784082911594 0.6318784082911594 0.0 0.015636045353081416 0.015636045353081416 0.015636045353081416
+                                            0.6318784082911594 0.6318784082911594 0.015636045353081416 0.0 0.015636045353081416 0.015636045353081416
+                                            0.6318784082911594 0.6318784082911594 0.015636045353081416 0.015636045353081416 0.0 0.015636045353081416
+                                            0.6318784082911594 0.6318784082911594 0.015636045353081416 0.015636045353081416 0.015636045353081416 0.0))))))
+    (and (flash-split-ok ea 389.56693277986784 763354.8179900573 (f64-vec-from-list (list 0.32725998395743655 0.6727400160425634)))
+         (flash-split-ok es 412.05870315709575 1245196.8869530028 (f64-vec-from-list (list 0.17595368049720522 0.8240463195027948)))
+         (flash-split-ok ec 248.909568076668 15059140.382526115 (f64-vec-from-list (list 0.4355570571051576 0.446519805977645 0.11792313691719748)))
+         (flash-split-ok em 549.6178985133124 3495606.467895285
+           (f64-vec-from-list (list 0.2214151179217932 0.13370648970506482 0.13886342645996413
+                                    0.17112023853137687 0.19326781177589297 0.14162691560590793))))))
+
 ;; Allocate only tiny fixtures; all oversized counts are rejected before allocation.
 (def main () -> str
-  (let* ((q (f64-vec-from-list (list 0.0 0.0 0.0 1.4 0.1 0.0))) (l (p/md-default-limits))
-         (c (f64-vec-from-list (list 190.564 4599200.0 0.01142 305.322 4872200.0 0.0995)))
-         (ij (f64-vec-make 4 0.0)) (m (f64-vec-make 2 1.0)) (st (ok (md/md-state q (f64-vec-make 6 0.0) m l)))
-         (f (make-fixture q (f64-vec-make 3 6.0) (f64-vec-make 0 0.0) m c ij
-                          (ok (te/thermo-eos 'pr c ij)) (ok (p/md-lj-model 2.5 1.0 0.2)) st l)))
-    (trials f 0 517 0 0)))
+  (if (not (corner-screen-ok)) (error "corner-screen regression failed")
+    (let* ((q (f64-vec-from-list (list 0.0 0.0 0.0 1.4 0.1 0.0))) (l (p/md-default-limits))
+           (c (f64-vec-from-list (list 190.564 4599200.0 0.01142 305.322 4872200.0 0.0995)))
+           (ij (f64-vec-make 4 0.0)) (m (f64-vec-make 2 1.0)) (st (ok (md/md-state q (f64-vec-make 6 0.0) m l)))
+           (f (make-fixture q (f64-vec-make 3 6.0) (f64-vec-make 0 0.0) m c ij
+                            (ok (te/thermo-eos 'pr c ij)) (ok (p/md-lj-model 2.5 1.0 0.2)) st l)))
+      (trials f 0 517 0 0))))
