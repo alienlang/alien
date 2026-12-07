@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 254 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 255 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alOr(a any, b func() any) any { if alTruthy(a) { return a }; return b() }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
@@ -2492,6 +2493,7 @@ func xaBeWasmCompactSpecs() any {
 			[]any{"__wasm_chk4", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
 			[]any{"__wasm_chk8", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
 			[]any{"__wasm_chk16", []any{"i64"}, []any{"i32"}, []any{126}, []any{127}},
+			[]any{"__wasm_chk16_off", []any{"i64", "i64"}, []any{"i32"}, []any{126, 126}, []any{127}},
 			[]any{"__wasm_pro", []any{"i32", "i32", "i32"}, []any{"i32"}, []any{127, 127, 127}, []any{127}},
 			[]any{
 				"__wasm_pro_ng",
@@ -3125,6 +3127,22 @@ func xaBeWasmCompactStubBody(nm any, mc any) any {
 		"__wasm_chk4"(xaBeWasmChkBody(4, mc)),
 		"__wasm_chk8"(xaBeWasmChkBody(8, mc)),
 		"__wasm_chk16"(xaBeWasmChkBody(16, mc)),
+		"__wasm_chk16_off"(
+			[]any{
+				nil,
+				xaBeWasmAsm(
+					nil,
+					lget(0),
+					lget(1),
+					op(125),
+					gget(xaBeWasmGLim(16)),
+					op(86),
+					trapIf("rt_wasm_oob_trap", mc),
+					lget(0),
+					op(167),
+				),
+			},
+		),
 		"__wasm_pro"(xaBeWasmProBody(nil, mc)),
 		"__wasm_pro_ng"(xaBeWasmProBody(true, mc)),
 		"__wasm_pro0"(xaBeWasmPro0Body(nil, mc)),
@@ -3414,10 +3432,10 @@ func xaBeWasmThunkBody(nm any, mc any) any {
 			gset(xaBeWasmGClo()),
 		)
 		a1 := xaBeWasmThunkArgs(ptys, 0, a0)
-		if ((!(rvt == nil)) && (rvt == 126)) {
+		if ((!(alTruthy(nth(4, info)))) && (!(rvt == nil)) && (rvt == 126)) {
 			return xaObjWasmReturnCall(nth(0, info), a1)
 		} else {
-			return xaBeWasmThunkRet(rvt, xaObjWasmCall(nth(0, info), a1))
+			return xaBeWasmThunkRet(rvt, xaBeWasmCallLegacy(info, xaObjWasmCall(nth(0, info), a1)))
 		}
 	}
 }
@@ -4152,10 +4170,11 @@ func xaBeWasmGenInitProgram(topFn any, mc0 any) any {
 	a4 := func() any {
 		if alTruthy(hasTop) {
 			a := xaObjWasmCall(xaBeWasmFidx(topFn, mc3), alHead(r3))
-			if (xaBeWasmInfoRvt(xaBeWasmFnInfo(topFn, mc3)) == nil) {
+			info := xaBeWasmFnInfo(topFn, mc3)
+			if (xaBeWasmInfoRvt(info) == nil) {
 				return a
 			} else {
-				return xaObjWasmDrop(a)
+				return xaObjWasmDrop(xaBeWasmCallLegacy(info, a))
 			}
 		} else {
 			return alHead(r3)
@@ -4301,7 +4320,11 @@ func xaBeWasmGenMain(entry any, mc any) any {
 		} else if (xaBeWasmInfoRvt(einfo) == nil) {
 			return xaObjWasmI64Const(7, xaObjWasmCall(nth(0, einfo), nil))
 		} else {
-			return xaBeWasmConv(xaBeWasmInfoRvt(einfo), 126, xaObjWasmCall(nth(0, einfo), nil))
+			return xaBeWasmConv(
+				xaBeWasmInfoRvt(einfo),
+				126,
+				xaBeWasmCallLegacy(einfo, xaObjWasmCall(nth(0, einfo), nil)),
+			)
 		}
 	}()
 	body := xaBeWasmAsm(
@@ -4434,7 +4457,7 @@ func xaBeWasmGenExport(d any, mc any) any {
 		if (xaBeWasmInfoRvt(info) == nil) {
 			return xaObjWasmI64Const(7, a)
 		} else {
-			return xaBeWasmConv(xaBeWasmInfoRvt(info), 126, a)
+			return xaBeWasmConv(xaBeWasmInfoRvt(info), 126, xaBeWasmCallLegacy(info, a))
 		}
 	}()
 	body := xaBeWasmAsm(
@@ -4783,22 +4806,46 @@ func xaBeWasmDataLbls(ins any, m any) any {
 	}
 }
 
-// Register a list of AIR functions as callables with consecutive indices, returning (mc . next-idx).
-func xaBeWasmRegAir(fns any, idx any, mc any) any {
+// Register AIR callables, enabling native fixed multi-results only for user code.
+func xaBeWasmRegAir(fns any, idx any, mc any, userP any) any {
 	if (fns == nil) {
 		return alCons(mc, idx)
 	} else {
 		f := alHead(fns)
+		rets := xaAirFnRets(f)
+		varP := xaAirVHasAttrP(xaAirFnAttrs(f), "var-results")
 		rec := []any{
 			idx,
 			xaBeWasmPtypes(xaAirFnParams(f), nil),
-			xaAirFnRets(f),
-			(!(xaAirVHasAttrP(xaAirFnAttrs(f), "var-results") == nil)),
+			rets,
+			varP,
+			alAnd(
+				userP,
+				func() any {
+					return alAnd(
+						(!alTruthy(varP)),
+						func() any {
+							return alAnd(
+								pairp(alTail(rets)),
+								func() any {
+									return alAnd(
+										(xaListLen(rets) <= 8),
+										func() any {
+											return xaBeWasmNativeRetsP(xaAirFnBlocks(f), 0, xaListLen(rets))
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			),
 		}
 		return xaBeWasmRegAir(
 			alTail(fns),
 			alWrap((idx + 1)),
 			alPut(mc, "fns", alPut(alGet(mc, "fns"), xaAirFnName(f), rec)),
+			userP,
 		)
 	}
 }
@@ -5403,9 +5450,9 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	mc0c := alPut(mc0b, "nogc", xaBeWasmNogcSet(xaAppendFast(ufns, xaAppendFast(rfns, ownFns))))
 	stubSpecs := xaBeWasmStubSpecs()
 	r0 := xaBeWasmRegNamed(stubSpecs, nimp, mc0c)
-	r1 := xaBeWasmRegAir(ufns, alTail(r0), alHead(r0))
-	r2 := xaBeWasmRegAir(rfns, alTail(r1), alHead(r1))
-	r3 := xaBeWasmRegAir(ownFns, alTail(r2), alHead(r2))
+	r1 := xaBeWasmRegAir(ufns, alTail(r0), alHead(r0), true)
+	r2 := xaBeWasmRegAir(rfns, alTail(r1), alHead(r1), nil)
+	r3 := xaBeWasmRegAir(ownFns, alTail(r2), alHead(r2), nil)
 	gspecs := xaBeWasmGenSpecs(libP, exps)
 	r5 := xaBeWasmRegNamed(gspecs, alTail(r3), alHead(r3))
 	helpersN := 14
@@ -5484,10 +5531,11 @@ func xaBeWasmCompileMod(cmod any, lmod any, topFn any, fnLblMap any, dataMap any
 	shk := xaObjWasmPpShake(nth(0, fin), nimp, xaAppendFast(tslots, xaBeWasmExportFidxs(exports0, nil)))
 	remap := alTail(shk)
 	exports := xaBeWasmRemapExports(exports0, remap, nil)
+	types := xaObjWasmPpTypes(reverse(alGet(mc6, "typelist")), alHead(impR), alHead(shk))
 	spec := []any{
-		alCons(alSym("types"), reverse(alGet(mc6, "typelist"))),
-		alCons(alSym("imports"), alHead(impR)),
-		alCons(alSym("funcs"), alHead(shk)),
+		alCons(alSym("types"), nth(0, types)),
+		alCons(alSym("imports"), nth(1, types)),
+		alCons(alSym("funcs"), nth(2, types)),
 		alCons(alSym("table"), []any{alWrap((nthunk + 1)), alWrap((nthunk + 1))}),
 		alCons(alSym("memory"), []any{initPages, xaBeWasmMaxPages()}),
 		alCons(alSym("tags"), []any{xaBeWasmVoidType(), xaBeWasmVoidType()}),
@@ -6119,6 +6167,54 @@ func xaBeWasmSimdFixture() any {
 				reverse(alCons([]any{alSym("ret"), []any{alSym("i"), 0}}, body)),
 			),
 		},
+		[]any{
+			alSym("func"),
+			alSym("simd_copy"),
+			[]any{[]any{alSym("base"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), []any{alSym("effects"), alSym("read"), alSym("write")}},
+			[]any{
+				alSym("block"),
+				alSym("entry"),
+				[]any{[]any{alSym("base"), alSym("i64")}},
+				[]any{
+					alSym("="),
+					[]any{alSym("ptr"), alSym("ptr")},
+					[]any{alSym("l.i64.to.ptr"), alSym("base")},
+				},
+				[]any{
+					alSym("="),
+					[]any{alSym("x"), []any{alSym("vec"), alSym("i32"), 4}},
+					[]any{
+						alSym("v.load"),
+						[]any{alSym("type"), []any{alSym("vec"), alSym("i32"), 4}},
+						alSym("ptr"),
+						[]any{alSym("i"), 16},
+					},
+				},
+				[]any{
+					alSym("v.store"),
+					[]any{alSym("type"), []any{alSym("vec"), alSym("i32"), 4}},
+					alSym("ptr"),
+					[]any{alSym("i"), 32},
+					alSym("x"),
+				},
+				[]any{alSym("ret"), []any{alSym("i"), 1}},
+			},
+		},
+	}
+}
+
+// Encode a fixture function with an identity map for its calls into the shared check stub or host.
+func xaBeWasmSimdFn(fn any, ty any, np any, mc any) any {
+	fx_2 := xaBeWasmMkFx(fn, nil, nil, nil, mc)
+	r := xaBeWasmEmitBody(fn, fx_2, mc)
+	pp := xaObjWasmPpBody(reverse(alHead(r)), np, reverse(alGet(fx_2, "ltypes")), []any{126}, 0)
+	return []any{
+		ty,
+		nth(2, pp),
+		xaObjWasmPpFix(nth(0, pp), xaObjWasmPpImpMap(0, 5, map[any]any{}), nth(3, pp), nil),
 	}
 }
 
@@ -6128,25 +6224,28 @@ func xaBeWasmSimdFixtureBytes() any {
 	parsed := xaAirParseMod(xaBeWasmSimdFixture())
 	m := func() any { if alTruthy(xaAirErrP(parsed)) { return func() any { panic(alTail(parsed)) }() }; return alTail(parsed) }()
 	check := xaAirVerifyModOpts(m, true)
-	fn := func() any { if alTruthy(alHead(check)) { return alHead(xaAirModFuncs(m)) }; return func() any { panic(xaAirDrvJoinErrs(nth(1, check), "")) }() }()
-	mc := alPut(alPut(map[any]any{}, "nogc", map[any]any{}), "fns", alPut(map[any]any{}, "rt_wasm_fma", []any{1}))
-	fx_2 := xaBeWasmMkFx(fn, nil, nil, nil, mc)
-	r := xaBeWasmEmitBody(fn, fx_2, mc)
-	pp := xaObjWasmPpBody(reverse(alHead(r)), 0, reverse(alGet(fx_2, "ltypes")), []any{126}, 0)
+	fs := func() any { if alTruthy(alHead(check)) { return xaAirModFuncs(m) }; return func() any { panic(xaAirDrvJoinErrs(nth(1, check), "")) }() }()
+	infos := alPut(alPut(alPut(map[any]any{}, "rt_wasm_fma", []any{1}), "rt_wasm_oob_trap", []any{0}), "__wasm_chk16_off", []any{2})
+	mc := alPut(alPut(map[any]any{}, "nogc", map[any]any{}), "fns", infos)
+	chk := nth(1, xaBeWasmStubBody("__wasm_chk16_off", mc))
 	return xaObjWasmEmit(
 		[]any{
-			alCons(alSym("types"), []any{[]any{nil, []any{126}}, []any{[]any{124, 124, 124}, []any{124}}, []any{nil, nil}}),
+			alCons(alSym("types"), []any{
+				[]any{nil, []any{126}},
+				[]any{[]any{124, 124, 124}, []any{124}},
+				[]any{nil, nil},
+				[]any{[]any{126, 126}, []any{127}},
+				[]any{[]any{126}, []any{126}},
+			}),
 			alCons(alSym("imports"), []any{[]any{"host", "trap", 2}, []any{"host", "fma", 1}}),
 			alCons(alSym("funcs"), []any{
-				[]any{
-					0,
-					nth(2, pp),
-					xaObjWasmPpFix(nth(0, pp), xaObjWasmPpImpMap(0, 2, map[any]any{}), nth(3, pp), nil),
-				},
+				[]any{3, nil, reverse(chk)},
+				xaBeWasmSimdFn(alHead(fs), 0, 0, mc),
+				xaBeWasmSimdFn(nth(1, fs), 4, 1, mc),
 			}),
 			alCons(alSym("memory"), []any{1, 1}),
 			alCons(alSym("globals"), xaBeWasmGlobals(61440, 0, 0)),
-			alCons(alSym("exports"), []any{[]any{"simd_run", 0, 2}, []any{"memory", 2, 0}}),
+			alCons(alSym("exports"), []any{[]any{"simd_run", 0, 3}, []any{"simd_copy", 0, 4}, []any{"memory", 2, 0}}),
 		},
 	)
 }
