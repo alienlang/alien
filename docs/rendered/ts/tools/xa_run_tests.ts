@@ -1390,7 +1390,7 @@ export function xrtDupNamesOnly(names: XrtStrList): XrtStrList {
   return xrtFindSortedDups(s.sortStrings(names), null, null, xrtDupDefsAllow(), null);
 }
 
-/** Check each tools/*.aln file individually for duplicate top-level definitions and unterminated literals. */
+/** Check each tools/ *.aln file individually for duplicate top-level definitions and unterminated literals. */
 /** @caps !fs-ro */
 export function xrtDupDefsToolsLoop(rootDir: string, files: XrtStrList, outRev: XrtStrList, failP: boolean): [boolean, XrtStrList] {
   if ((files === null)) {
@@ -1409,7 +1409,7 @@ export function xrtDupDefsToolsLoop(rootDir: string, files: XrtStrList, outRev: 
   }
 }
 
-/** Check tools/*.aln (per file) and src/xa_*.aln (across modules, excluding xa_compiler_all.aln) for duplicate defs. */
+/** Check tools/ *.aln (per file) and src/xa_*.aln (across modules, excluding xa_compiler_all.aln) for duplicate defs. */
 /** @caps !fs-ro */
 export function xrtDupDefsCheck(rootDir: string): XrtCmdRes {
   const toolFiles = xrtListMatchingFiles(rootDir, "tools", "", ".aln", null);

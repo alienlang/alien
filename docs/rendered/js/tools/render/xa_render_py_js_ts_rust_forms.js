@@ -1816,7 +1816,7 @@ function xarJsdocContractTags(exprs, tag, env, stbl, lang, acc) {
 }
 
 /**
- * Assemble a single-line JSDoc `/** ... * /` block combining `@param` (with a `...` rest marker on a
+ * Assemble a single-line JSDoc `/ ** ... * /` block combining `@param` (with a `...` rest marker on a
  * variadic tail), `@returns`, `@caps`, `@unique`, and contract tags.
  */
 function xarJsJsdocTags(pnames, ptypes, hasRet, retTy, hasRest, extraTags, acc) {
