@@ -10,7 +10,11 @@
 ;;; participant (presumed abort), so dist-alnr-recover can resolve every in-doubt prepare after crashes.
 ;;; Searches fan out in parallel (all frames written before any reply is read) and merge at the coordinator:
 ;;; vector top-k, globally normalized BM25 (statistics round then scoring round) and RRF hybrid ranking.
-;;; Shard moves (split / merge) freeze the moved interval, export, import and drop with checksum verification.
+;;; Shard moves (split / merge) page the moved interval in byte-bounded cursor pages while writers continue, then
+;;; freeze it, ship the tracked delta, commit ownership at the destination and drop at the source with a verified
+;;; (rows . KV sum) checksum. Transfers read both balances and PREPARE both participants in pipelined parallel
+;;; rounds. Killed replicas rejoin their group through a paginated snapshot, and an online reaper resolves aged
+;;; abandoned prepares while 2PC traffic continues.
 (module exp.db.acr_dist_alnr
   (export
     DanProc danproc-gid danproc-rep danproc-port danproc-primary
@@ -28,7 +32,8 @@
     dist-alnr-in-doubt
     dist-alnr-doc-put dist-alnr-vec-search dist-alnr-fts-search dist-alnr-hybrid
     dist-alnr-oracle-vec dist-alnr-oracle-fts dist-alnr-oracle-hybrid
-    dist-alnr-move dist-alnr-split dist-alnr-merge)
+    dist-alnr-move dist-alnr-move-paged dist-alnr-split dist-alnr-merge
+    dist-alnr-promote-to dist-alnr-rejoin dist-alnr-stats dist-alnr-followers dist-alnr-wait-followers dist-alnr-reap-online)
 
   (import acr_net :as net)
   (import result :as res)
@@ -187,8 +192,10 @@
   ;; Decoded HEALTH reply.
   (struct DanHealth (primary bool) (gid i64) (lo i64) (hi i64) (flo i64) (fhi i64) (seq i64) (kv i64) (intents i64) (docs i64))
 
-  ;; Client session: routing mode, seed ports, routing view, port -> fd sessions, client id and txid counter.
-  (struct DanSess (hash bool) (seeds (list i64)) (routes (list DanRoute)) (conns (map i64 i64)) (id i64) (ctr i64))
+  ;; Client session: routing mode, seed ports, routing view, port -> fd sessions, client id, txid counter and the
+  ;; number of pipelined replies still owed per port (asynchronous 2PC secondary commits).
+  (struct DanSess (hash bool) (seeds (list i64)) (routes (list DanRoute)) (conns (map i64 i64)) (id i64) (ctr i64)
+    (pend (map i64 i64)))
 
   ;; Synthetic status: the request was never sent (safe to retry).
   (def- NOT-SENT () -> i64 254)
@@ -198,18 +205,36 @@
 
   ;; Copy of s with new connections.
   (def- with-conns ((s DanSess) (c (map i64 i64))) -> DanSess
-    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) c (dansess-id s) (dansess-ctr s)))
+    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) c (dansess-id s) (dansess-ctr s) (dansess-pend s)))
+
+  ;; Copy of s with new owed-reply counts.
+  (def- with-pend ((s DanSess) (p (map i64 i64))) -> DanSess
+    (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (dansess-ctr s) p))
 
   ;; Copy of s with a new routing view.
   (def- with-routes ((s DanSess) (rs (list DanRoute))) -> DanSess
-    (make-dansess (dansess-hash s) (dansess-seeds s) rs (dansess-conns s) (dansess-id s) (dansess-ctr s)))
+    (make-dansess (dansess-hash s) (dansess-seeds s) rs (dansess-conns s) (dansess-id s) (dansess-ctr s) (dansess-pend s)))
 
   ;; Open a session for client id (0 < id < 2^22) and discover the routing view.
   (def dist-alnr-session ((seeds (list i64)) (hash bool) (id i64)) -> DanSess !io
-    (dist-alnr-refresh (make-dansess hash seeds nil (map) id 0)))
+    (dist-alnr-refresh (make-dansess hash seeds nil (map) id 0 (map))))
 
-  ;; Close every TCP session of s.
-  (def dist-alnr-close ((s DanSess)) -> bool !io (close-fds (dansess-conns s) (map-keys (dansess-conns s))))
+  ;; Close every TCP session of s after collecting any owed pipelined replies (so queued commits are processed first).
+  (def dist-alnr-close ((s DanSess)) -> bool !io
+    (let ((d (drain-all s (map-keys (dansess-pend s))))) (close-fds (dansess-conns d) (map-keys (dansess-conns d)))))
+
+  ;; Collect owed replies on every port of ports.
+  (def- drain-all ((s DanSess) (ports (list i64))) -> DanSess !io
+    (if (null ports) s (drain-all (drain s (car ports)) (cdr ports))))
+
+  ;; Read and discard the replies still owed on port; a failed read closes the session (the owed requests are
+  ;; asynchronous 2PC secondary commits whose outcome recovery settles from the durable decision anyway).
+  (def- drain ((s DanSess) (port i64)) -> DanSess !io
+    (let ((n (get-or (dansess-pend s) port 0)) (fd (get-or (dansess-conns s) port -1)))
+      (cond ((fx= n 0) s)
+            ((fx< fd 0) (with-pend s (del (dansess-pend s) port)))
+            ((null (rpc/alnr-read-frame fd 30000)) (forget s port))
+            (t (drain (with-pend s (if (fx= n 1) (del (dansess-pend s) port) (put (dansess-pend s) port (fx- n 1)))) port)))))
 
   ;; Close the fds of ports.
   (def- close-fds ((m (map i64 i64)) (ports (list i64))) -> bool !io
@@ -218,15 +243,57 @@
   ;; Cached or new TCP session to port (-1 when the connect fails). A cached session that already shows EOF or
   ;; stray bytes (its node died or restarted) is replaced before any request is written to it.
   (def- conn-for ((s DanSess) (port i64)) -> (pair DanSess i64) !io
-    (let ((have (get-or (dansess-conns s) port -1)))
-      (if (and (fx>= have 0) (null (net/acr-tcp-read-opt have 1 0))) (cons s have)
-        (let* ((s1 (forget s port)) (c (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
+    (let* ((s0 (drain s port)) (have (get-or (dansess-conns s0) port -1)))
+      (if (and (fx>= have 0) (null (net/acr-tcp-read-opt have 1 0))) (cons s0 have)
+        (let* ((s1 (forget s0 port)) (c (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
           (if (null c) (cons s1 -1) (cons (with-conns s1 (put (dansess-conns s1) port c)) c))))))
 
-  ;; Forget (and close) the session to port.
+  ;; Forget (and close) the session to port, together with any replies owed on it.
   (def- forget ((s DanSess) (port i64)) -> DanSess !io
-    (let ((fd (get-or (dansess-conns s) port -1)))
-      (if (fx< fd 0) s (let ((_ (net/acr-tcp-close fd))) (with-conns s (del (dansess-conns s) port))))))
+    (let ((fd (get-or (dansess-conns s) port -1)) (s1 (with-pend s (del (dansess-pend s) port))))
+      (if (fx< fd 0) s1 (let ((_ (net/acr-tcp-close fd))) (with-conns s1 (del (dansess-conns s1) port))))))
+
+  ;; Write a request on port without waiting: its reply is owed and collected before the next use of the session.
+  ;; Returns nil when the request could not be written.
+  (def- post ((s DanSess) (port i64) (op i64) (body str)) -> (pair DanSess bool) !io
+    (let* ((c (conn-for s port)) (frame (rpc/alnr-frame op 7 body))
+           (n (if (or (fx< (cdr c) 0) (fx= (len frame) 0)) nil (net/acr-tcp-write-opt (cdr c) frame 5000))))
+      (if (and (not (null n)) (fx= n (len frame)))
+        (cons (with-pend (car c) (put (dansess-pend (car c)) port (fx+ 1 (get-or (dansess-pend (car c)) port 0)))) t)
+        (cons (forget (car c) port) nil))))
+
+  ;; Pipelined calls: open one session per distinct port, write every (port, op, body) request before reading any
+  ;; reply, then read the replies in request order. Each reply starts with its status byte (NOT-SENT when it was
+  ;; never written, LOST when no reply arrived; later requests on a broken session are LOST too).
+  (def- pcall ((s DanSess) (reqs (list (tuple i64 i64 str)))) -> (pair DanSess (list str)) !io
+    (let* ((c (open-ports s reqs (map))) (sent (pc-write (car c) (cdr c) reqs nil)))
+      (pc-read (car c) (cdr c) reqs sent nil)))
+
+  ;; Sessions (port -> fd, -1 on connect failure) for the distinct ports of reqs.
+  (def- open-ports ((s DanSess) (reqs (list (tuple i64 i64 str))) (fds (map i64 i64))) -> (pair DanSess (map i64 i64)) !io
+    (cond ((null reqs) (cons s fds))
+          ((has fds (at (car reqs) 0)) (open-ports s (cdr reqs) fds))
+          (t (let ((c (conn-for s (at (car reqs) 0)))) (open-ports (car c) (cdr reqs) (put fds (at (car reqs) 0) (cdr c)))))))
+
+  ;; Write every request; returns per-request written flags in order.
+  (def- pc-write ((s DanSess) (fds (map i64 i64)) (reqs (list (tuple i64 i64 str))) (acc (list bool))) -> (list bool) !io
+    (if (null reqs) (reverse acc)
+      (let* ((r (car reqs)) (fd (get fds (at r 0))) (frame (rpc/alnr-frame (at r 1) 7 (at r 2)))
+             (n (if (or (fx< fd 0) (fx= (len frame) 0)) nil (net/acr-tcp-write-opt fd frame 5000))))
+        (pc-write s fds (cdr reqs) (cons (and (not (null n)) (fx= n (len frame))) acc)))))
+
+  ;; Read the reply of every written request in order, forgetting sessions whose reply stream broke.
+  (def- pc-read ((s DanSess) (fds (map i64 i64)) (reqs (list (tuple i64 i64 str))) (sent (list bool)) (acc (list str)))
+      -> (pair DanSess (list str)) !io
+    (if (null reqs) (cons s (reverse acc))
+      (let* ((r (car reqs)) (port (at r 0)) (fd (get-or (dansess-conns s) port -1)))
+        (cond
+          ((not (car sent)) (pc-read s fds (cdr reqs) (cdr sent) (cons (bytes-byte (NOT-SENT)) acc)))
+          ((or (fx< fd 0) (not (fx= fd (get fds port)))) (pc-read s fds (cdr reqs) (cdr sent) (cons (bytes-byte (LOST)) acc)))
+          (t (let ((f (rpc/alnr-read-frame fd 30000)))
+               (if (or (null f) (fx< (len f) 14) (not (fx= (byte f 8) (at r 1))))
+                 (pc-read (forget s port) fds (cdr reqs) (cdr sent) (cons (bytes-byte (LOST)) acc))
+                 (pc-read s fds (cdr reqs) (cdr sent) (cons (sub f 13 (len f)) acc)))))))))
 
   ;; One request/reply on port; the reply starts with a status byte (NOT-SENT / LOST when transport fails).
   (def- call-port ((s DanSess) (port i64) (op i64) (body str)) -> (pair DanSess str) !io
@@ -261,8 +328,8 @@
   (def dist-alnr-refresh ((s DanSess)) -> DanSess !io
     (let ((r (health-all s (dansess-seeds s) nil))) (with-routes (car r) (cdr r))))
 
-  ;; Short back-off before retrying a rejected (not executed) request.
-  (def- pause ((s DanSess) (ms i64)) -> DanSess !actors (let ((_ (recv-timeout ms))) s))
+  ;; Short back-off before retrying a rejected (not executed) request; never consumes the caller's mailbox.
+  (def- pause ((s DanSess) (ms i64)) -> DanSess !actors (recv-match ((:after ms) s)))
 
   ;; True when rk is in [lo, hi].
   (def- in-p ((rk i64) (lo i64) (hi i64)) -> bool (and (fx<= lo rk) (fx<= rk hi)))
@@ -413,7 +480,8 @@
 
   ;; Next transaction id of the session (client id in the high bits).
   (def- next-txid ((s DanSess)) -> (pair DanSess i64)
-    (cons (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (fx+ (dansess-ctr s) 1))
+    (cons (make-dansess (dansess-hash s) (dansess-seeds s) (dansess-routes s) (dansess-conns s) (dansess-id s) (fx+ (dansess-ctr s) 1)
+            (dansess-pend s))
       (fx+ (fx* (dansess-id s) 4294967296) (fx+ (dansess-ctr s) 1))))
 
   ;; Raw PREPARE of writes (key, expected version, new value) on group gid; returns the status (test hook for
@@ -425,43 +493,56 @@
   (def dist-alnr-commit-raw ((s DanSess) (gid i64) (txid i64)) -> (pair DanSess i64) !io
     (let ((r (route-gid (dansess-routes s) gid))) (if (null r) (cons s (NOT-SENT)) (tx-call s r 33 (dn/dan-i61 txid)))))
 
-  ;; Phase two after both participants prepared: commit the primary (the decision point), then the secondary.
-  (def- finish-2pc ((s DanSess) (txid i64) (ra DanRoute) (rb (? DanRoute))) -> (pair DanSess TxOut) !io
-    (let* ((c (tx-call s ra 33 (dn/dan-i61 txid))) (st (cdr c)))
-      (cond ((fx= st 0) (cons (if (null rb) (car c) (car (tx-call (car c) rb 33 (dn/dan-i61 txid)))) (TxCommitted txid)))
-            ((fx= st 1) (cons (if (null rb) (car c) (car (tx-call (car c) rb 34 (dn/dan-i61 txid)))) (TxAborted txid "aborted by recovery")))
-            (t (cons (car c) (TxInDoubt txid (danroute-gid ra)))))))
+  ;; Outcome of the last-agent COMMIT_LA at the primary participant ra once the secondary rb (if any) is prepared:
+  ;; 0 committed (the secondary COMMIT is then pipelined without waiting: its reply is collected before the session's
+  ;; next request on that port, and a lost one is settled by recovery from the durable decision), 1 / 2 / 3 refused
+  ;; or re-routed without effect (the secondary is aborted), anything else in doubt.
+  (def- finish-la ((s DanSess) (txid i64) (ra DanRoute) (rb (? DanRoute)) (st i64)) -> (pair DanSess TxOut) !io
+    (cond ((fx= st 0) (cons (if (null rb) s (car (post s (danroute-port rb) 33 (dn/dan-i61 txid)))) (TxCommitted txid)))
+          ((or (fx= st 1) (fx= st 2) (fx= st 3) (reroute-p st))
+           (cons (if (null rb) s (car (tx-call s rb 34 (dn/dan-i61 txid))))
+             (TxAborted txid (if (fx= st 1) "aborted by recovery" (cat "commit refused: " (str st))))))
+          (t (cons s (TxInDoubt txid (danroute-gid ra))))))
 
-  ;; Prepare the secondary participant (if any) and finish, aborting both on refusal.
-  (def- prepare-rest ((s DanSess) (txid i64) (ra DanRoute) (rb (? DanRoute)) (wb (list (tuple i64 i64 i64)))) -> (pair DanSess TxOut) !io
-    (if (null rb) (finish-2pc s txid ra nil)
-      (let ((c (tx-call s rb 32 (prep-body txid (danroute-gid ra) wb))))
-        (if (fx= (cdr c) 0) (finish-2pc (car c) txid ra rb)
-          (let* ((x (car (tx-call (car c) rb 34 (dn/dan-i61 txid)))) (y (car (tx-call x ra 34 (dn/dan-i61 txid)))))
-            (cons y (TxAborted txid (cat "prepare refused: " (str (cdr c))))))))))
-
-  ;; Run 2PC for already-read balances: a debits amt, b credits amt, at their read versions.
-  (def- run-2pc ((s DanSess) (txid i64) (a i64) (va (pair i64 i64)) (b i64) (vb (pair i64 i64)) (amt i64)) -> (pair DanSess TxOut) !io
+  ;; Run the transfer as commutative delta writes (expected version -1: add the amount, refusing a negative result)
+  ;; under the last-agent protocol: the secondary participant (b's group) PREPAREs its credit durably; then the
+  ;; primary participant (a's group) certifies the debit (row exists, balance covers it, key unlocked), applies it and
+  ;; records the commit decision in ONE durable COMMIT_LA. A transfer within one group is a single COMMIT_LA. No read
+  ;; round is needed and concurrent transfers never abort on stale versions, only on locks or insufficient funds.
+  ;; Presumed abort holds: until COMMIT_LA commits, recovery aborts (tombstoning the primary participant).
+  (def- run-2pc ((s DanSess) (txid i64) (a i64) (b i64) (amt i64)) -> (pair DanSess TxOut) !io
     (let* ((hash (dansess-hash s))
            (ra (route-for (dansess-routes s) (dn/dan-route-key hash a) nil)) (rb (route-for (dansess-routes s) (dn/dan-route-key hash b) nil))
-           (wa (vec a (cdr va) (fx- (car va) amt))) (wb (vec b (cdr vb) (fx+ (car vb) amt))))
+           (wa (vec a -1 (fx- 0 amt))) (wb (vec b -1 amt)))
       (cond ((or (null ra) (null rb)) (cons s (TxAborted txid "no route")))
             ((fx= (danroute-gid ra) (danroute-gid rb))
-             (let ((c (tx-call s ra 32 (prep-body txid (danroute-gid ra) (list wa wb)))))
-               (if (fx= (cdr c) 0) (finish-2pc (car c) txid ra nil)
-                 (cons (car (tx-call (car c) ra 34 (dn/dan-i61 txid))) (TxAborted txid (cat "prepare refused: " (str (cdr c))))))))
-            (t (let ((c (tx-call s ra 32 (prep-body txid (danroute-gid ra) (list wa)))))
-                 (if (fx= (cdr c) 0) (prepare-rest (car c) txid ra rb (list wb))
-                   (cons (car (tx-call (car c) ra 34 (dn/dan-i61 txid))) (TxAborted txid (cat "prepare refused: " (str (cdr c)))))))))))
+             (let ((c (tx-call s ra 37 (prep-body txid (danroute-gid ra) (list wa wb))))) (finish-la (car c) txid ra nil (cdr c))))
+            (t (let* ((g (danroute-gid ra)) (pb (tx-call s rb 32 (prep-body txid g (list wb)))))
+                 (cond ((fx= (cdr pb) 0) (let ((c (tx-call (car pb) ra 37 (prep-body txid g (list wa))))) (finish-la (car c) txid ra rb (cdr c))))
+                       ((or (fx= (cdr pb) 2) (fx= (cdr pb) 3) (reroute-p (cdr pb)))
+                        (cons (car pb) (TxAborted txid (cat "prepare refused: " (str (cdr pb))))))
+                       (t (cons (car (tx-call (car pb) rb 34 (dn/dan-i61 txid))) (TxAborted txid (cat "prepare refused: " (str (cdr pb))))))))))))
 
-  ;; Atomically move amt from account a to account b (a != b) across shards with 2PC; refuses overdrafts.
+  ;; True when a refusal was a re-route (routing changed or the request never left), so the transfer may retry.
+  (def- retry-p ((o TxOut)) -> bool
+    (match o
+      ((TxAborted _ why) (or (equal why "no route") (has (retry-whys) why)))
+      (_ nil)))
+
+  ;; Abort reasons of requests refused without effect because routing changed (6, 7, 8) or they never left (254).
+  (def- retry-whys () -> (map str bool)
+    (map "commit refused: 6" t "commit refused: 7" t "commit refused: 8" t "commit refused: 254" t
+         "prepare refused: 6" t "prepare refused: 7" t "prepare refused: 8" t "prepare refused: 254" t))
+
+  ;; Run a transfer, re-routing (after a short pause and a routing refresh) while it was refused without effect.
+  (def- transfer-loop ((s DanSess) (txid i64) (a i64) (b i64) (amt i64) (tries i64)) -> (pair DanSess TxOut) (!io !actors)
+    (let ((r (run-2pc s txid a b amt)))
+      (if (and (fx> tries 0) (retry-p (cdr r))) (transfer-loop (dist-alnr-refresh (pause (car r) 2)) txid a b amt (fx- tries 1)) r)))
+
+  ;; Atomically move amt from account a to account b (a != b, both existing) across shards; refuses overdrafts.
   (def dist-alnr-transfer ((s DanSess) (a i64) (b i64) (amt i64)) -> (pair DanSess TxOut) (!io !actors)
-    (let* ((t0 (next-txid s)) (txid (cdr t0)) (ga (dist-alnr-get (car t0) a)) (gb (dist-alnr-get (car ga) b)) (s2 (car gb))
-           (va (cdr ga)) (vb (cdr gb)))
-      (cond ((or (null va) (null vb)) (cons s2 (TxAborted txid "read failed")))
-            ((or (fx= a b) (fx<= amt 0)) (cons s2 (TxAborted txid "invalid transfer")))
-            ((fx< (car va) amt) (cons s2 (TxAborted txid "insufficient funds")))
-            (t (run-2pc s2 txid a va b vb amt)))))
+    (let* ((t0 (next-txid s)) (txid (cdr t0)))
+      (if (or (fx= a b) (fx<= amt 0)) (cons (car t0) (TxAborted txid "invalid transfer")) (transfer-loop (car t0) txid a b amt 2000))))
 
   ;; State of txid at its primary group: 0 committed, 1 still prepared, 2 unknown (aborted), -1 unreachable.
   (def dist-alnr-txstatus ((s DanSess) (txid i64) (prim i64)) -> (pair DanSess i64) !io
@@ -573,11 +654,26 @@
   (def dist-alnr-fts-search ((s DanSess) (text str) (k i64)) -> (pair DanSess (? (list (pair i64 f64)))) (!io !actors)
     (unwrap-hits (fts-raw s text k)))
 
-  ;; Hybrid search: Reciprocal Rank Fusion (k = 60) of the distributed vector and BM25 candidates (4k each).
-  ;; nil only when a shard failed; an empty side (for example zero lexical matches) still fuses the other side.
+  ;; Statistics part of a fused hybrid reply (status byte re-prefixed so sum-stats can read it).
+  (def- hyb-stats ((rs (list str)) (acc (list str))) -> (list str)
+    (if (null rs) (reverse acc)
+      (let ((off (fx+ 5 (fx* 16 (bytes-u32-at (car rs) 1))))) (hyb-stats (cdr rs) (cons (cat (bytes-byte 0) (sub (car rs) off (len (car rs)))) acc)))))
+
+  ;; Hybrid search: Reciprocal Rank Fusion (k = 60) of the distributed vector and BM25 candidates (4k each). The
+  ;; vector top-k and the BM25 statistics travel in ONE fused round (op 44), followed by the BM25 scoring round, so
+  ;; every shard serves two requests per query instead of three. nil only when a shard failed; an empty side (for
+  ;; example zero lexical matches) still fuses the other side.
   (def dist-alnr-hybrid ((s DanSess) (q f32-vec) (text str) (k i64)) -> (pair DanSess (? (list (pair i64 f64)))) (!io !actors)
-    (let* ((v (vec-raw s q (fx* k 4))) (f (fts-raw (car v) text (fx* k 4))) (vh (cdr v)) (fh (cdr f)))
-      (if (or (null vh) (null fh)) (cons (car f) nil) (cons (car f) (aq/aql-rrf (list (car vh) (car fh)) k 60.0)))))
+    (let* ((kk (fx* k 4)) (terms (dn/dan-uniq (dn/dan-toks text) (map) nil))
+           (c (fanout s 44 (cat (bytes-u32 kk) (dn/dan-enc-f32s q) (dn/dan-enc-strs terms)) 400)))
+      (if (null (cdr c)) (cons (car c) nil)
+        (let* ((vh (dn/dan-sort-hits (all-hits (cdr c) nil) nil kk)) (st (sum-stats (hyb-stats (cdr c) nil) 0 0 nil)) (n (at st 0)))
+          (if (or (null terms) (fx= n 0) (fx<= kk 0)) (cons (car c) (aq/aql-rrf (list vh nil) k 60.0))
+            (let* ((avgdl (f64/ (f64 (at st 1)) (f64 n)))
+                   (body (cat (bytes-u32 kk) (dn/dan-i61 n) (dn/dan-f64 avgdl) (dn/dan-enc-strs terms) (dn/dan-enc-i61s (at st 2))))
+                   (c2 (fanout (car c) 43 body 400)))
+              (if (null (cdr c2)) (cons (car c2) nil)
+                (cons (car c2) (aq/aql-rrf (list vh (dn/dan-sort-hits (all-hits (cdr c2) nil) t kk)) k 60.0)))))))))
 
   ;; Vectors of docs.
   (def- doc-vecs ((docs (list (tuple i64 f32-vec str))) (acc (list f32-vec))) -> (list f32-vec)
@@ -614,17 +710,16 @@
   ;; 6. Online Shard Split & Merge
   ;; ---------------------------------------------------------------------------
 
-  ;; (rows . KV value sum) checksum of an EXPORT payload's entries.
-  (def- export-sum ((r str) (off i64) (n i64) (cnt i64) (sum i64)) -> (pair i64 i64)
-    (if (fx= n 0) (cons cnt sum)
-      (let* ((tid (byte r off)) (sz (bytes-u32-at r (fx+ off 1))) (p (dbt/dec-dbrow (sub r (fx+ off 5) (fx+ off (fx+ 5 sz))))))
-        (export-sum r (fx+ off (fx+ 5 sz)) (fx- n 1) (fx+ cnt 1)
-          (match p ((res/Ok x) (if (fx= tid 1) (fx+ sum (int-at (cdr x) 1)) sum)) ((res/Err _) sum))))))
+  ;; Move result (rows, KV sum, pages, bytes) as a typed tuple.
+  (def- move-out ((a i64) (b i64) (c i64) (d i64)) -> (tuple i64 i64 i64 i64) (vec a b c d))
 
-  ;; EXPORT with retries while in-flight prepares still lock keys of the interval.
-  (def- export-retry ((s DanSess) (r DanRoute) (body str) (tries i64)) -> (pair DanSess str) (!io !actors)
-    (let ((c (call-port s (danroute-port r) 48 body)))
-      (if (and (fx= (byte (cdr c) 0) 3) (fx> tries 0)) (export-retry (pause (car c) 2) r body (fx- tries 1)) c)))
+  ;; Encoded interval (lo, hi).
+  (def- span ((lo i64) (hi i64)) -> str (cat (dn/dan-i61 lo) (dn/dan-i61 hi)))
+
+  ;; FREEZE with retries while in-flight prepares still lock keys of the interval.
+  (def- freeze-retry ((s DanSess) (r DanRoute) (body str) (tries i64)) -> (pair DanSess str) (!io !actors)
+    (let ((c (call-port s (danroute-port r) 53 body)))
+      (if (and (fx= (byte (cdr c) 0) 3) (fx> tries 0)) (freeze-retry (pause (car c) 2) r body (fx- tries 1)) c)))
 
   ;; New source and destination intervals when [lo, hi] (an edge of the source) moves to dst.
   (def- move-ranges ((src DanRoute) (dst DanRoute) (lo i64) (hi i64)) -> (? (tuple i64 i64 i64 i64))
@@ -633,29 +728,78 @@
            (nd (cond ((fx> dlo dhi) (cons lo hi)) ((fx= (fx+ dhi 1) lo) (cons dlo hi)) ((fx= (fx+ hi 1) dlo) (cons lo dhi)) (t nil))))
       (if (or (null ns) (null nd) (fx> lo hi)) nil (vec (car ns) (cdr ns) (car nd) (cdr nd)))))
 
-  ;; Import then drop after a successful export; a failed import rolls the freeze back.
-  (def- move-finish ((s DanSess) (src DanRoute) (dst DanRoute) (nr (tuple i64 i64 i64 i64)) (ex str)) -> (pair DanSess (res/Result (pair i64 i64) str)) !io
-    (let* ((n (bytes-u32-at ex 1)) (cs (export-sum ex 5 n 0 0))
-           (im (call-port s (danroute-port dst) 49 (cat (dn/dan-i61 (at nr 2)) (dn/dan-i61 (at nr 3)) (sub ex 1 (len ex))))))
-      (if (not (and (fx= (len (cdr im)) 17) (fx= (byte (cdr im) 0) 0)))
-        (cons (car (call-port (car im) (danroute-port src) 50 (cat (dn/dan-i61 (danroute-lo src)) (dn/dan-i61 (danroute-hi src)))))
-          (res/Err (cat "import failed: " (str (byte (cdr im) 0)))))
-        (let ((got (cons (dn/dan-rd-i61 (cdr im) 1) (dn/dan-rd-i61 (cdr im) 9))))
-          (if (not (equal got cs)) (cons (car im) (res/Err "import checksum mismatch"))
-            (let ((dr (call-port (car im) (danroute-port src) 50 (cat (dn/dan-i61 (at nr 0)) (dn/dan-i61 (at nr 1))))))
-              (if (and (fx= (byte (cdr dr) 0) 0) (fx= (dn/dan-rd-i61 (cdr dr) 1) n)) (cons (dist-alnr-refresh (car dr)) (res/Ok cs))
-                (cons (car dr) (res/Err "drop failed")))))))))
+  ;; Stream copy (or, once frozen, delta) pages of [lo, hi] from src into dst until the last page; returns the running
+  ;; (pages . bytes) totals. Every page is one durable, replicated IMPORT_PAGE transaction at the destination.
+  (def- ship-pages ((s DanSess) (src DanRoute) (dst DanRoute) (lo i64) (hi i64) (delta bool) (begin bool) (tid i64) (cur i64)
+                    (limit i64) (tot (pair i64 i64))) -> (pair DanSess (res/Result (pair i64 i64) str)) !io
+    (let* ((pb (cat (span lo hi) (bytes-byte (if delta 1 0)) (bytes-byte tid) (dn/dan-i61 cur) (bytes-u32 limit) (bytes-byte (if begin 1 0))))
+           (c (call-port s (danroute-port src) 51 pb)) (r (cdr c)))
+      (if (or (not (fx= (byte r 0) 0)) (fx< (len r) 15)) (cons (car c) (res/Err (cat "page export failed: " (str (byte r 0)))))
+        (let* ((im (if (fx= (bytes-u32-at r 11) 0) (cons (car c) (bytes-byte 0)) (call-port (car c) (danroute-port dst) 52 (cat (span lo hi) (sub r 11 (len r))))))
+               (next (cons (fx+ (car tot) 1) (fx+ (cdr tot) (len r)))))
+          (cond ((not (fx= (byte (cdr im) 0) 0)) (cons (car im) (res/Err (cat "page import failed: " (str (byte (cdr im) 0))))))
+                ((fx= (byte r 1) 1) (cons (car im) (res/Ok next)))
+                (t (ship-pages (car im) src dst lo hi delta nil (byte r 2) (dn/dan-rd-i61 r 3) limit next)))))))
 
-  ;; Move the edge interval [lo, hi] of group src to group dst (empty or adjacent) over live TCP: freeze + export,
-  ;; durable import, verified (rows . KV sum) checksum, then drop. Concurrent writers are re-routed, never lost.
-  (def dist-alnr-move ((s DanSess) (src i64) (dst i64) (lo i64) (hi i64)) -> (pair DanSess (res/Result (pair i64 i64) str)) (!io !actors)
+  ;; Final step once the delta landed: the destination takes ownership and reports the incoming (rows . KV sum),
+  ;; which must equal the frozen source's; then the source drops exactly that many rows. A DROP failure after the
+  ;; destination committed is reported with a "committed:" prefix and is never rolled back (the source may already
+  ;; have dropped; its frozen rows are unreachable either way and a retried DROP removes them).
+  (def- move-commit ((s DanSess) (rs DanRoute) (rd DanRoute) (nr (tuple i64 i64 i64 i64)) (want (pair i64 i64)) (tot (pair i64 i64))) -> (pair DanSess (res/Result (tuple i64 i64 i64 i64) str)) !io
+    (let ((mc (call-port s (danroute-port rd) 54 (span (at nr 2) (at nr 3)))))
+      (cond
+        ((not (and (fx= (len (cdr mc)) 17) (fx= (byte (cdr mc) 0) 0)))
+         (cons (car mc) (res/Err (cat "commit failed: " (str (byte (cdr mc) 0))))))
+        ((not (equal (cons (dn/dan-rd-i61 (cdr mc) 1) (dn/dan-rd-i61 (cdr mc) 9)) want))
+         (cons (car mc) (res/Err "move checksum mismatch")))
+        (t
+         (let ((dr (call-port (car mc) (danroute-port rs) 50 (span (at nr 0) (at nr 1)))))
+           (if (and (fx= (byte (cdr dr) 0) 0) (fx= (len (cdr dr)) 9) (fx= (dn/dan-rd-i61 (cdr dr) 1) (car want)))
+             (cons (car dr) (res/Ok (move-out (car want) (cdr want) (car tot) (cdr tot))))
+             (cons (car dr) (res/Err "committed: destination owns the interval but the source DROP failed (retry it)"))))))))
+
+  ;; Reserve the incoming interval at dst, copy pages under the source's dirty tracker while writers continue, freeze
+  ;; the source (fixing its (rows . KV sum)), ship the tracked delta, then commit.
+  (def- move-run ((s DanSess) (rs DanRoute) (rd DanRoute) (nr (tuple i64 i64 i64 i64)) (lo i64) (hi i64) (limit i64))
+      -> (pair DanSess (res/Result (tuple i64 i64 i64 i64) str)) (!io !actors)
+    (let ((rv (call-port s (danroute-port rd) 52 (cat (span lo hi) (bytes-u32 0)))))
+      (if (not (fx= (byte (cdr rv) 0) 0)) (cons (car rv) (res/Err (cat "reserve failed: " (str (byte (cdr rv) 0)))))
+        (let ((cp (ship-pages (car rv) rs rd lo hi nil t 1 (dbt/DB-I61-MIN) limit (cons 0 0))))
+          (match (cdr cp)
+            ((res/Err e) (cons (car cp) (res/Err e)))
+            ((res/Ok t1)
+             (let ((fz (freeze-retry (car cp) rs (span lo hi) 2000)))
+               (if (not (and (fx= (len (cdr fz)) 17) (fx= (byte (cdr fz) 0) 0))) (cons (car fz) (res/Err (cat "freeze failed: " (str (byte (cdr fz) 0)))))
+                 (let ((dl (ship-pages (car fz) rs rd lo hi t nil 1 (dbt/DB-I61-MIN) limit t1)))
+                   (match (cdr dl)
+                     ((res/Err e) (cons (car dl) (res/Err e)))
+                     ((res/Ok t2) (move-commit (car dl) rs rd nr (cons (dn/dan-rd-i61 (cdr fz) 1) (dn/dan-rd-i61 (cdr fz) 9)) t2))))))))))))
+
+  ;; Undo a failed move: the destination drops staged incoming rows (back to its old interval) and the source
+  ;; clears its freeze and tracker (keeping every row).
+  (def- move-abort ((s DanSess) (rs DanRoute) (rd DanRoute)) -> DanSess !io
+    (let ((x (call-port s (danroute-port rd) 50 (span (danroute-lo rd) (danroute-hi rd)))))
+      (car (call-port (car x) (danroute-port rs) 50 (span (danroute-lo rs) (danroute-hi rs))))))
+
+  ;; Cursor-paginated online move of the edge interval [lo, hi] of group src into group dst (empty or adjacent) with
+  ;; pages of at most limit bytes: (rows, KV sum, pages, bytes shipped). Writers keep writing to the source during
+  ;; the copy (their keys are re-shipped in the delta), are re-routed during the short freeze, and are never lost.
+  (def dist-alnr-move-paged ((s DanSess) (src i64) (dst i64) (lo i64) (hi i64) (limit i64))
+      -> (pair DanSess (res/Result (tuple i64 i64 i64 i64) str)) (!io !actors)
     (let* ((s2 (dist-alnr-refresh s)) (rs (route-gid (dansess-routes s2) src)) (rd (route-gid (dansess-routes s2) dst)))
       (if (or (null rs) (null rd)) (cons s2 (res/Err "unknown group"))
         (let ((nr (move-ranges rs rd lo hi)))
           (if (null nr) (cons s2 (res/Err "interval is not a movable edge"))
-            (let ((ex (export-retry s2 rs (cat (dn/dan-i61 lo) (dn/dan-i61 hi)) 2000)))
-              (if (not (fx= (byte (cdr ex) 0) 0)) (cons (car ex) (res/Err (cat "export failed: " (str (byte (cdr ex) 0)))))
-                (move-finish (car ex) rs rd nr (cdr ex)))))))))
+            (let ((m (move-run s2 rs rd nr lo hi limit)))
+              (match (cdr m)
+                ((res/Ok v) (cons (dist-alnr-refresh (car m)) (res/Ok v)))
+                ((res/Err e)
+                 (cons (dist-alnr-refresh (if (string-eq-at e 0 "committed:") (car m) (move-abort (car m) rs rd))) (res/Err e))))))))))
+
+  ;; Move [lo, hi] of src to dst in default 256 KiB pages; returns the verified (rows . KV sum) checksum.
+  (def dist-alnr-move ((s DanSess) (src i64) (dst i64) (lo i64) (hi i64)) -> (pair DanSess (res/Result (pair i64 i64) str)) (!io !actors)
+    (let ((m (dist-alnr-move-paged s src dst lo hi (dn/dan-page-limit))))
+      (match (cdr m) ((res/Ok v) (cons (car m) (res/Ok (cons (at v 0) (at v 1))))) ((res/Err e) (cons (car m) (res/Err e))))))
 
   ;; Split: move the upper part [mid, hi] of group src to the empty group dst.
   (def dist-alnr-split ((s DanSess) (src i64) (dst i64) (mid i64)) -> (pair DanSess (res/Result (pair i64 i64) str)) (!io !actors)
@@ -694,13 +838,81 @@
     (cond ((null ps) (reverse acc)) ((fx= (danproc-rep (car ps)) (danproc-rep p)) (other-ports (cdr ps) p acc))
           (t (other-ports (cdr ps) p (cons (danproc-port (car ps)) acc)))))
 
+  ;; Ask p to become primary of its group with the other live replicas ps as followers; returns the cluster and the
+  ;; number of followers it attached.
+  (def- promote-proc ((cl DanCluster) (ps (list DanProc)) (p DanProc)) -> (res/Result (pair DanCluster i64) str) !io
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (danproc-port p) 1000)))
+      (if (null fd) (res/Err "promote connect failed")
+        (let* ((r (rpc/alnr-client-call fd 58 1 (cat (bytes-byte 1) (dn/dan-enc-i61s (other-ports ps p nil))))) (_ (net/acr-tcp-close fd)))
+          (if (or (null r) (not (fx= (len r) 5)) (not (fx= (byte r 0) 0))) (res/Err "promote refused")
+            (res/Ok (cons (with-procs cl (mark-primary (dancluster-procs cl) p nil)) (bytes-u32-at r 1))))))))
+
   ;; Promote the most up-to-date surviving follower of gid (after its primary died) and attach the remaining
   ;; in-sync followers; returns the cluster and the number of attached followers.
   (def dist-alnr-promote ((cl DanCluster) (gid i64)) -> (res/Result (pair DanCluster i64) str) !io
     (let* ((ps (group-procs (dancluster-procs cl) gid nil)) (p (best ps nil -1)))
-      (if (null p) (res/Err "no live follower")
-        (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" (danproc-port p) 1000)))
-          (if (null fd) (res/Err "promote connect failed")
-            (let* ((r (rpc/alnr-client-call fd 58 1 (cat (bytes-byte 1) (dn/dan-enc-i61s (other-ports ps p nil))))) (_ (net/acr-tcp-close fd)))
-              (if (or (null r) (not (fx= (len r) 5)) (not (fx= (byte r 0) 0))) (res/Err "promote refused")
-                (res/Ok (cons (with-procs cl (mark-primary (dancluster-procs cl) p nil)) (bytes-u32-at r 1)))))))))))
+      (if (null p) (res/Err "no live follower") (promote-proc cl ps p))))
+
+  ;; Replication seq of the replica at port (-1 when unreachable).
+  (def- seq-of ((port i64)) -> i64 !io (let ((h (dist-alnr-health port))) (if (null h) -1 (danhealth-seq h))))
+
+  ;; Promote replica rep of gid, refusing unless it holds the highest replication seq among the live replicas (a
+  ;; tie with another replica is allowed: both hold every quorum-acknowledged write).
+  (def dist-alnr-promote-to ((cl DanCluster) (gid i64) (rep i64)) -> (res/Result (pair DanCluster i64) str) !io
+    (let* ((ps (group-procs (dancluster-procs cl) gid nil)) (p (find-proc ps gid rep)) (top (best ps nil -1)))
+      (cond ((or (null p) (null top)) (res/Err "no such live replica"))
+            ((fx< (seq-of (danproc-port p)) (seq-of (danproc-port top))) (res/Err "replica is behind"))
+            (t (promote-proc cl ps p)))))
+
+  ;; Restart a killed (or lagging) replica as a follower that rejoins its group's current primary: it reopens its old
+  ;; directory, finds the primary among the other live replicas, installs the primary's paginated snapshot and is
+  ;; attached after the primary replays its WAL tail. Use dist-alnr-wait-followers to await the attach.
+  (def dist-alnr-rejoin ((cl DanCluster) (old DanProc)) -> (res/Result DanCluster str) (!exec !try)
+    (let* ((a (danproc-args old)) (peers (other-ports (group-procs (dancluster-procs cl) (danproc-gid old) nil) old nil))
+           (args (append (list (nth 0 a) (nth 1 a) (nth 2 a) (nth 3 a) (nth 4 a) "0" (nth 6 a) (nth 7 a) (nth 8 a)) (strs peers nil)))
+           (p (spawn-node (dancluster-exe cl) (danproc-gid old) (danproc-rep old) args nil)))
+      (if (null p) (res/Err "rejoin restart failed") (res/Ok (with-procs cl (cons p (dancluster-procs cl)))))))
+
+  ;; STATS of the node at port: (committed transactions, attached followers, commit groups, largest group), or nil.
+  (def dist-alnr-stats ((port i64)) -> (? (list i64)) !io
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 1000)))
+      (if (null fd) nil
+        (let* ((r (rpc/alnr-client-call fd 11 1 "")) (_ (net/acr-tcp-close fd)))
+          (if (and (not (null r)) (fx= (len r) 33) (fx= (byte r 0) 0))
+            (list (bytes-u32-at r 1) (bytes-u32-at r 9) (bytes-u32-at r 17) (bytes-u32-at r 25)) nil)))))
+
+  ;; Attached follower count reported by the node at port (STATS), or -1.
+  (def dist-alnr-followers ((port i64)) -> i64 !io
+    (let ((st (dist-alnr-stats port))) (if (null st) -1 (nth 1 st))))
+
+  ;; Live primary process of gid, if any.
+  (def- primary-of ((ps (list DanProc)) (gid i64)) -> (? DanProc)
+    (cond ((null ps) nil) ((and (fx= (danproc-gid (car ps)) gid) (danproc-primary (car ps))) (car ps)) (t (primary-of (cdr ps) gid))))
+
+  ;; Poll (every 50 ms, up to ms) until the primary of gid has want attached followers; returns the last count.
+  (def dist-alnr-wait-followers ((cl DanCluster) (gid i64) (want i64) (ms i64)) -> i64 (!io !actors)
+    (let* ((p (primary-of (dancluster-procs cl) gid)) (n (if (null p) -1 (dist-alnr-followers (danproc-port p)))))
+      (if (or (fx>= n want) (fx<= ms 0)) n (recv-match ((:after 50) (dist-alnr-wait-followers cl gid want (fx- ms 50)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Online 2PC Reaper
+  ;; ---------------------------------------------------------------------------
+
+  ;; (txid . primary gid) pairs of AGED (txid, prim, age ms) triples.
+  (def- aged-pairs ((xs (list i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (null xs) (null (cdr xs)) (null (cdr (cdr xs)))) (reverse acc)
+      (aged-pairs (cdr (cdr (cdr xs))) (cons (cons (car xs) (car (cdr xs))) acc))))
+
+  ;; Reap aged prepares of routes rs.
+  (def- reap-routes ((s DanSess) (rs (list DanRoute)) (min-ms i64) (acc (pair i64 i64))) -> (pair DanSess (pair i64 i64)) !io
+    (if (null rs) (cons s acc)
+      (let* ((c (call-port s (danroute-port (car rs)) 60 (bytes-u32 min-ms))) (r (cdr c)))
+        (if (not (fx= (byte r 0) 0)) (reap-routes (car c) (cdr rs) min-ms acc)
+          (let ((x (resolve-all (car c) (car rs) (aged-pairs (cdr (dn/dan-dec-i61s r 1)) nil) acc)))
+            (reap-routes (car x) (cdr rs) min-ms (cdr x)))))))
+
+  ;; Online reaper, safe while 2PC writers run: only prepares that each primary has seen for at least min-age-ms
+  ;; are resolved (commit when the primary participant recorded the decision, otherwise abort it there first), so a
+  ;; live transaction younger than the threshold is never aborted. Returns (committed . aborted).
+  (def dist-alnr-reap-online ((s DanSess) (min-age-ms i64)) -> (pair DanSess (pair i64 i64)) !io
+    (let ((s2 (dist-alnr-refresh s))) (reap-routes s2 (dansess-routes s2) min-age-ms (cons 0 0)))))

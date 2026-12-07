@@ -1,0 +1,328 @@
+;;; Dual active-set (Goldfarb-Idnani) solver for the strictly convex QP subproblems of exp.nlp_sqp.
+(module exp.nlp_qp
+  (import result :as r)
+  (import exp.nlp_core :as c)
+  (import exp.nlp_linalg :as la)
+  (export QpOut qp-solve)
+
+  ;; Module-private scalar helpers keep the unboxed f64 calling convention on these hot paths.
+  ;; True for every finite double including +-DBL_MAX: x - x is exactly 0 then, and NaN for NaN or an infinity.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Absolute value that maps -0.0 to 0.0.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) (f64+ x 0.0)))
+
+  ;; Larger of two doubles; a NaN first argument yields the second.
+  (def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Smaller of two doubles; a NaN first argument yields the second.
+  (def- minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+  ;; Fresh copy of n lanes of src starting at off.
+  (def- copy-v ((src &f64-vec) (off i64) (n i64)) -> !f64-vec (copy-into src off (f64-vec-make n 0.0) 0 n))
+
+  ;; Copies lanes [i, n) from offset off.
+  (def- copy-into ((src &f64-vec) (off i64) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (copy-into src off (f64-vec-set out i (f64-vec-ref src (fx+ off i))) (fx+ i 1) n)))
+
+  ;; z = A^T y for a row-major m*n matrix.
+  (def- mat-t ((a &f64-vec) (y &f64-vec) (m i64) (n i64)) -> !f64-vec (mat-t-into a y (f64-vec-make n 0.0) 0 m n))
+
+  ;; Fills lane j of A^T y by a sequential row scan.
+  (def- mat-t-into ((a &f64-vec) (y &f64-vec) (out !f64-vec) (j i64) (m i64) (n i64)) -> !f64-vec
+    (if (fx>= j n) out (mat-t-into a y (f64-vec-set out j (col-dot a y 0 j m n 0.0)) (fx+ j 1) m n)))
+
+  ;; Accumulates column j of A^T y.
+  (def- col-dot ((a &f64-vec) (y &f64-vec) (i i64) (j i64) (m i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i m) acc (col-dot a y (fx+ i 1) j m n (f64+ acc (f64* (f64-vec-ref a (fx+ (fx* i n) j)) (f64-vec-ref y i))))))
+
+  ;; Dot product of n lanes at the given offsets in index order (private, so the f64 result stays unboxed).
+  (def- dot ((a &f64-vec) (a0 i64) (b &f64-vec) (b0 i64) (n i64)) -> f64 (dot-from a a0 b b0 0 n 0.0))
+
+  ;; Accumulates a[a0+k] * b[b0+k] for k in [k, n).
+  (def- dot-from ((a &f64-vec) (a0 i64) (b &f64-vec) (b0 i64) (k i64) (n i64) (acc f64)) -> f64
+    (if (fx>= k n) acc
+      (dot-from a a0 b b0 (fx+ k 1) n (f64+ acc (f64* (f64-vec-ref a (fx+ a0 k)) (f64-vec-ref b (fx+ b0 k)))))))
+
+  ;; Solution, multipliers per constraint (inequalities nonnegative), and status: 0 optimal, 1 infeasible.
+  (type QpOut (tuple f64-vec f64-vec i64))
+
+  ;; Active-set state: point, encoded active constraints (sign*(index+1)) and their multipliers.
+  (type State (tuple f64-vec (list i64) (list f64)))
+
+  ;; Row-major entry index.
+  (def- ix ((i i64) (j i64) (n i64)) -> i64 (fx+ (fx* i n) j))
+
+  ;; Index of an encoded constraint.
+  (def- code-index ((e i64)) -> i64 (if (fx> e 0) (fx- e 1) (fx- -1 e)))
+
+  ;; Orientation (+1.0 or -1.0) of an encoded constraint.
+  (def- code-sign ((e i64)) -> f64 (if (fx> e 0) 1.0 -1.0))
+
+  ;; Copies row i of a row-major matrix scaled by s.
+  (def- row-scaled ((a &f64-vec) (i i64) (n i64) (s f64) (out !f64-vec) (j i64)) -> !f64-vec
+    (if (fx>= j n) out (row-scaled a i n s (f64-vec-set out j (f64* s (f64-vec-ref a (ix i j n)))) (fx+ j 1))))
+
+  ;; Transforms every constraint normal: row i of the result is L^-1 c_i.
+  (def- transform ((l f64-vec) (cm f64-vec) (mc i64) (nv i64) (out !f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i mc) out
+      (let ((v (la/lower-solve l (row-scaled cm i nv 1.0 (f64-vec-make nv 0.0) 0) nv)))
+        (transform l cm mc nv (put-row out i nv v 0) (fx+ i 1)))))
+
+  ;; Writes vector v into row i.
+  (def- put-row ((out !f64-vec) (i i64) (n i64) (v &f64-vec) (j i64)) -> !f64-vec
+    (if (fx>= j n) out (put-row (f64-vec-set out (ix i j n) (f64-vec-ref v j)) i n v (fx+ j 1))))
+
+  ;; Gathers oriented transformed normals of the active set as rows.
+  (def- gather ((vv f64-vec) (act (list i64)) (nv i64) (out !f64-vec) (k i64)) -> !f64-vec
+    (if (null act) out
+      (let ((e (car act)))
+        (gather vv (cdr act) nv (put-row out k nv (row-scaled vv (code-index e) nv (code-sign e) (f64-vec-make nv 0.0) 0) 0) (fx+ k 1)))))
+
+  ;; Subtracts coef * row k of q from v.
+  (def- minus-row ((v !f64-vec) (q &f64-vec) (k i64) (nv i64) (coef f64) (j i64)) -> !f64-vec
+    (if (fx>= j nv) v (minus-row (f64-vec-set v j (f64- (f64-vec-ref v j) (f64* coef (f64-vec-ref q (ix k j nv))))) q k nv coef (fx+ j 1))))
+
+  ;; One Gram-Schmidt sweep of v against rows [0, upto) of q, accumulating coefficients.
+  (def- sweep ((v !f64-vec) (q &f64-vec) (k i64) (upto i64) (nv i64) (coefs !f64-vec)) -> !f64-vec
+    (if (fx>= k upto) (pack v coefs nv upto)
+      (let ((cf (dot q (fx* k nv) v 0 nv)))
+        (sweep (minus-row v q k nv cf 0) q (fx+ k 1) upto nv (f64-vec-set coefs k (f64+ (f64-vec-ref coefs k) cf))))))
+
+  ;; Joins the residual (first nv lanes) and coefficients (next upto lanes) in one buffer.
+  (def- pack ((v f64-vec) (coefs f64-vec) (nv i64) (upto i64)) -> !f64-vec
+    (put-tail (put-head (f64-vec-make (fx+ nv upto) 0.0) v nv 0) coefs nv upto 0))
+
+  ;; Copies the first n lanes of v.
+  (def- put-head ((out !f64-vec) (v &f64-vec) (n i64) (j i64)) -> !f64-vec
+    (if (fx>= j n) out (put-head (f64-vec-set out j (f64-vec-ref v j)) v n (fx+ j 1))))
+
+  ;; Copies k lanes of coefs after offset off.
+  (def- put-tail ((out !f64-vec) (coefs &f64-vec) (off i64) (k i64) (j i64)) -> !f64-vec
+    (if (fx>= j k) out (put-tail (f64-vec-set out (fx+ off j) (f64-vec-ref coefs j)) coefs off k (fx+ j 1))))
+
+  ;; Two-pass (reorthogonalized) projection of v off the first upto rows of q: residual then coefficients.
+  (def- project ((q &f64-vec) (upto i64) (nv i64) (v &f64-vec)) -> f64-vec
+    (let* ((p1 (sweep (copy-v v 0 nv) q 0 upto nv (f64-vec-make upto 0.0)))
+           (p2 (sweep (copy-v p1 0 nv) q 0 upto nv (copy-v p1 nv upto))))
+      p2))
+
+  ;; Euclidean norm of the first n lanes from offset off.
+  (def- norm2 ((v &f64-vec) (off i64) (n i64)) -> f64 (f64sqrt (dot v off v off n)))
+
+  ;; Modified Gram-Schmidt QR of the q active rows: returns Q rows then R (upper, q*q) in one buffer.
+  (def- mgs ((m f64-vec) (k i64) (q i64) (nv i64) (qm !f64-vec) (rm !f64-vec)) -> (r/Result (pair f64-vec f64-vec) str)
+    (if (fx>= k q) (r/Ok (cons qm rm))
+      (let* ((p (project qm k nv (copy-v m (fx* k nv) nv))) (h (norm2 p 0 nv)) (scale (norm2 m (fx* k nv) nv)))
+        (if (not (f64> h (f64* 1.0e-13 scale))) (r/Err "nlp: dependent active constraints")
+          (mgs m (fx+ k 1) q nv (put-row qm k nv (f64-vec-scale (copy-v p 0 nv) (f64/ 1.0 h)) 0)
+            (put-r (f64-vec-set rm (ix k k q) h) p k q nv 0))))))
+
+  ;; Stores the projection coefficients as column k of R.
+  (def- put-r ((rm !f64-vec) (p &f64-vec) (k i64) (q i64) (nv i64) (j i64)) -> !f64-vec
+    (if (fx>= j k) rm (put-r (f64-vec-set rm (ix j k q) (f64-vec-ref p (fx+ nv j))) p k q nv (fx+ j 1))))
+
+  ;; Back substitution with the upper-triangular q*q factor.
+  (def- rsolve ((rm f64-vec) (q i64) (x !f64-vec) (i i64)) -> !f64-vec
+    (if (fx< i 0) x
+      (let ((v (f64/ (f64- (f64-vec-ref x i) (tail-dot rm x i (fx+ i 1) q 0.0)) (f64-vec-ref rm (ix i i q)))))
+        (rsolve rm q (f64-vec-set x i v) (fx- i 1)))))
+
+  ;; Sum of R[i,k] x[k] for k > i.
+  (def- tail-dot ((rm &f64-vec) (x &f64-vec) (i i64) (k i64) (q i64) (acc f64)) -> f64
+    (if (fx>= k q) acc (tail-dot rm x i (fx+ k 1) q (f64+ acc (f64* (f64-vec-ref rm (ix i k q)) (f64-vec-ref x k))))))
+
+  ;; Value c_i . x - b_i of constraint i.
+  (def- slack ((cm f64-vec) (b f64-vec) (x f64-vec) (i i64) (nv i64)) -> f64
+    (f64- (dot cm (fx* i nv) x 0 nv) (f64-vec-ref b i)))
+
+  ;; Smallest ratio u_j / r_j over active inequalities with r_j > 0: (ratio, position) or (+inf, -1).
+  (def- ratio ((act (list i64)) (u (list f64)) (rr f64-vec) (meq i64) (k i64) (best f64) (pos i64)) -> (pair f64 i64)
+    (if (null act) (cons best pos)
+      (let ((rk (f64-vec-ref rr k)) (uk (car u)))
+        (if (and (fx>= (code-index (car act)) meq) (f64> rk 0.0) (f64< (f64/ uk rk) best))
+          (ratio (cdr act) (cdr u) rr meq (fx+ k 1) (f64/ uk rk) k)
+          (ratio (cdr act) (cdr u) rr meq (fx+ k 1) best pos)))))
+
+  ;; Multipliers after a step of length t: u_j - t r_j, clamped at zero for inequalities.
+  (def- step-duals ((act (list i64)) (u (list f64)) (rr f64-vec) (t f64) (meq i64) (k i64)) -> (list f64)
+    (if (null act) nil
+      (let ((v (f64- (car u) (f64* t (f64-vec-ref rr k)))))
+        (cons (if (and (fx>= (code-index (car act)) meq) (f64< v 0.0)) 0.0 v)
+          (step-duals (cdr act) (cdr u) rr t meq (fx+ k 1))))))
+
+  ;; Removes position pos from the aligned active and multiplier lists.
+  (def- (drop-at a) ((xs (list a)) (pos i64)) -> (list a)
+    (cond ((null xs) nil) ((fx= pos 0) (cdr xs)) (t (cons (car xs) (drop-at (cdr xs) (fx- pos 1))))))
+
+  ;; Appends one entry at the end of a short list.
+  (def- (snoc a) ((xs (list a)) (v a)) -> (list a)
+    (if (null xs) (list v) (cons (car xs) (snoc (cdr xs) v))))
+
+  ;; Primal direction z = L^-T w and dual direction r for adding oriented constraint e.
+  (def- directions ((l f64-vec) (vv f64-vec) (act (list i64)) (e i64) (nv i64)) -> (r/Result (tuple f64-vec f64-vec f64) str)
+    (let* ((q (len act)) (v (row-scaled vv (code-index e) nv (code-sign e) (f64-vec-make nv 0.0) 0)))
+      (match (mgs (gather vv act nv (f64-vec-make (fx* (fx+ q 1) nv) 0.0) 0) 0 q nv (f64-vec-make (fx* (fx+ q 1) nv) 0.0) (f64-vec-make (fx* (fx+ q 1) (fx+ q 1)) 0.0))
+        ((r/Err e2) (r/Err e2))
+        ((r/Ok qr)
+         (let* ((p (project (car qr) q nv v)) (w (copy-v p 0 nv)) (ww (dot w 0 w 0 nv))
+                (rr (rsolve (cdr qr) q (copy-v p nv q) (fx- q 1)))
+                (dep (not (f64> (f64sqrt ww) (f64* 1.0e-10 (norm2 v 0 nv)))))
+                ((out (tuple f64-vec f64-vec f64)) (vec (if dep (f64-vec-make nv 0.0) (la/upper-t-solve l w nv)) rr (if dep 0.0 ww))))
+           (r/Ok out))))))
+
+  ;; Adds oriented constraint e by full and partial dual steps: status 0 added, 1 infeasible, 2 dependent but consistent (skipped).
+  (def- add-con ((l f64-vec) (vv f64-vec) (cm f64-vec) (b f64-vec) (st State) (e i64) (up f64) (meq i64) (nv i64) (left i64))
+      -> (r/Result (pair State i64) str)
+    (if (fx<= left 0) (r/Err "nlp: QP iteration limit")
+      (let* ((x (at st 0)) (act (at st 1)) (u (at st 2)) (i (code-index e))
+             (s (f64* (code-sign e) (slack cm b x i nv))))
+        (match (directions l vv act e nv)
+          ((r/Err er) (r/Err er))
+          ((r/Ok dz)
+           (let* ((z (at dz 0)) (rr (at dz 1)) (zn (at dz 2)) (rt (ratio act u rr meq 0 (c/inf-f64) -1))
+                  (t1 (car rt)) (t2 (if (f64> zn 0.0) (f64/ (f64- 0.0 s) zn) (c/inf-f64))) (t (minf t1 t2)))
+             (cond
+               ((not (f64< s (f64- 0.0 (tol-of b i))))
+                (if (or (f64> up 0.0) (and (fx< i meq) (f64> zn 0.0)))
+                  (let (((s2 State) (vec x (snoc act e) (snoc u up)))) (r/Ok (cons s2 0)))
+                  (let (((s2 State) (vec x act u))) (r/Ok (cons s2 0)))))
+               ((not (finite? t)) (let (((s2 State) (vec x act u)))
+                                      (r/Ok (cons s2 (if (and (f64= up 0.0) (not (f64> (f64- 0.0 s) (loose-tol cm b x i nv)))) 2 1)))))
+               (t (let ((x2 (if (f64> zn 0.0) (f64-vec-axpy t z (copy-v x 0 nv)) x)) (u2 (step-duals act u rr t meq 0)))
+                    (if (f64< t1 t2)
+                      (let (((s2 State) (vec x2 (drop-at act (cdr rt)) (drop-at u2 (cdr rt)))))
+                        (add-con l vv cm b s2 e (f64+ up t) meq nv (fx- left 1)))
+                      (let (((s2 State) (vec x2 (snoc act e) (snoc u2 (f64+ up t))))) (r/Ok (cons s2 0)))))))))))))
+
+  ;; Processes equality rows in order; a dependent but consistent row is skipped.
+  (def- equalities ((l f64-vec) (vv f64-vec) (cm f64-vec) (b f64-vec) (st State) (i i64) (meq i64) (nv i64) (left i64))
+      -> (r/Result (pair State i64) str)
+    (if (fx>= i meq) (r/Ok (cons st 0))
+      (let* ((s (slack cm b (at st 0) i nv)) (e (if (f64> s 0.0) (fx- -1 i) (fx+ i 1))))
+        (match (add-con l vv cm b st e 0.0 meq nv left)
+          ((r/Err er) (r/Err er))
+          ((r/Ok res) (equality-next l vv cm b res i meq nv left))))))
+
+  ;; After row i: stops on infeasibility or an unresolved residual, otherwise continues with row i + 1.
+  (def- equality-next ((l f64-vec) (vv f64-vec) (cm f64-vec) (b f64-vec) (res (pair State i64)) (i i64) (meq i64) (nv i64)
+                       (left i64)) -> (r/Result (pair State i64) str)
+    (let (((st State) (car res)))
+      (cond ((fx= (cdr res) 1) (r/Ok res))
+        ((f64> (absf (slack cm b (at st 0) i nv)) (f64* 1.0e2 (loose-tol cm b (at st 0) i nv))) (r/Ok (cons st 1)))
+        (t (equalities l vv cm b st (fx+ i 1) meq nv (fx- left 1))))))
+
+  ;; Absolute satisfaction tolerance of row i, relative to its right-hand side.
+  (def- tol-of ((b f64-vec) (i i64)) -> f64 (f64* 1.0e-12 (f64+ 1.0 (absf (f64-vec-ref b i)))))
+
+  ;; Consistency tolerance for a row proven dependent on the active set: 1e-9 times the rounding scale of its slack.
+  (def- loose-tol ((cm f64-vec) (b f64-vec) (x f64-vec) (i i64) (nv i64)) -> f64
+    (f64* 1.0e-9 (f64+ (f64+ 1.0 (absf (f64-vec-ref b i))) (abs-dot cm (fx* i nv) x 0 nv 0.0))))
+
+  ;; Sum of |a_k x_k| over one row.
+  (def- abs-dot ((a f64-vec) (off i64) (x f64-vec) (k i64) (n i64) (acc f64)) -> f64
+    (if (fx>= k n) acc (abs-dot a off x (fx+ k 1) n (f64+ acc (absf (f64* (f64-vec-ref a (fx+ off k)) (f64-vec-ref x k)))))))
+
+  ;; True when constraint i is already active in either orientation.
+  (def- active? ((act (list i64)) (i i64)) -> bool
+    (cond ((null act) nil) ((fx= (code-index (car act)) i) t) (t (active? (cdr act) i))))
+
+  ;; Most violated inequality by normalized slack among rows neither active nor skipped, or -1.
+  (def- most-violated ((cm f64-vec) (b f64-vec) (x f64-vec) (act (list i64)) (skip (list i64)) (i i64) (mc i64) (nv i64) (best i64) (worst f64)) -> i64
+    (if (fx>= i mc) best
+      (let ((s (slack cm b x i nv)))
+        (if (and (f64< s (f64- 0.0 (tol-of b i))) (not (active? act i)) (not (active? skip i)))
+          (let ((nrm (maxf (f64sqrt (dot cm (fx* i nv) cm (fx* i nv) nv)) 1.0e-300)))
+            (if (f64< (f64/ s nrm) worst) (most-violated cm b x act skip (fx+ i 1) mc nv i (f64/ s nrm))
+              (most-violated cm b x act skip (fx+ i 1) mc nv best worst)))
+          (most-violated cm b x act skip (fx+ i 1) mc nv best worst)))))
+
+  ;; Outer dual loop: add the most violated inequality until none remains or infeasibility is proven. Rows found dependent
+  ;; but consistent are skipped until the next successful addition, which may have dropped the rows pinning them.
+  (def- inequalities ((l f64-vec) (vv f64-vec) (cm f64-vec) (b f64-vec) (st State) (skip (list i64)) (meq i64) (mc i64) (nv i64) (left i64))
+      -> (r/Result (pair State i64) str)
+    (if (fx<= left 0) (r/Err "nlp: QP iteration limit")
+      (let ((p (most-violated cm b (at st 0) (at st 1) skip meq mc nv -1 0.0)))
+        (if (fx< p 0) (r/Ok (cons st 0))
+          (match (add-con l vv cm b st (fx+ p 1) 0.0 meq nv left)
+            ((r/Err er) (r/Err er))
+            ((r/Ok res) (cond ((fx= (cdr res) 1) (r/Ok res))
+                          ((fx= (cdr res) 2) (inequalities l vv cm b (car res) (cons (fx+ p 1) skip) meq mc nv (fx- left 1)))
+                          (t (inequalities l vv cm b (car res) nil meq mc nv (fx- left 1))))))))))
+
+  ;; Forward substitution with R^T (R upper, stride q): solves R^T y = rhs.
+  (def- rtsolve ((rm f64-vec) (q i64) (y !f64-vec) (i i64)) -> !f64-vec
+    (if (fx>= i q) y
+      (let ((v (f64/ (f64- (f64-vec-ref y i) (head-dot rm y i 0 q 0.0)) (f64-vec-ref rm (ix i i q)))))
+        (rtsolve rm q (f64-vec-set y i v) (fx+ i 1)))))
+
+  ;; Sum of R[k,i] y[k] for k < i.
+  (def- head-dot ((rm &f64-vec) (y &f64-vec) (i i64) (k i64) (q i64) (acc f64)) -> f64
+    (if (fx>= k i) acc (head-dot rm y i (fx+ k 1) q (f64+ acc (f64* (f64-vec-ref rm (ix k i q)) (f64-vec-ref y k))))))
+
+  ;; Negated oriented residuals -sign*(c_i . x - b_i) of the active rows.
+  (def- active-res ((cm f64-vec) (b f64-vec) (x f64-vec) (act (list i64)) (nv i64) (out !f64-vec) (j i64)) -> f64-vec
+    (if (null act) out
+      (let ((e (car act)))
+        (active-res cm b x (cdr act) nv (f64-vec-set out j (f64* (f64- 0.0 (code-sign e)) (slack cm b x (code-index e) nv))) (fx+ j 1)))))
+
+  ;; Minimum H-norm correction restoring the active rows: dx = L^-T Q^T R^-T (-r), passes times (iterative refinement).
+  (def- refine ((l f64-vec) (cm f64-vec) (b f64-vec) (qm f64-vec) (rm f64-vec) (act (list i64)) (q i64) (nv i64) (x f64-vec) (passes i64)) -> f64-vec
+    (if (fx<= passes 0) x
+      (let* ((y (rtsolve rm q (copy-v (active-res cm b x act nv (f64-vec-make q 0.0) 0) 0 q) 0))
+             (dx (la/upper-t-solve l (mat-t qm y q nv) nv)) (x2 (f64-vec-add x dx)))
+        (if (c/vfinite? x2) (refine l cm b qm rm act q nv x2 (fx- passes 1)) x))))
+
+  ;; Removes the drift accumulated by the dual steps from the active rows, keeping the active set and multipliers.
+  (def- polish ((l f64-vec) (vv f64-vec) (cm f64-vec) (b f64-vec) (st State) (nv i64)) -> State
+    (let* ((act (at st 1)) (q (len act)))
+      (if (fx= q 0) st
+        (match (mgs (gather vv act nv (f64-vec-make (fx* q nv) 0.0) 0) 0 q nv (f64-vec-make (fx* q nv) 0.0) (f64-vec-make (fx* q q) 0.0))
+          ((r/Err _) st)
+          ((r/Ok qr) (let (((s2 State) (vec (refine l cm b (car qr) (cdr qr) act q nv (at st 0) 2) act (at st 2)))) s2))))))
+
+  ;; Scatters signed active multipliers into the full constraint vector.
+  (def- scatter ((out !f64-vec) (act (list i64)) (u (list f64))) -> !f64-vec
+    (if (null act) out
+      (scatter (f64-vec-set out (code-index (car act)) (f64* (code-sign (car act)) (car u))) (cdr act) (cdr u))))
+
+  ;; min 0.5 x'Hx + g'x s.t. rows [0,meq) of C x = b and the rest C x >= b; H must be positive definite.
+  (def qp-solve ((h f64-vec) (g f64-vec) (cm f64-vec) (b f64-vec) (nv int) (mc int) (meq int) (maxit int)) -> (r/Result QpOut str)
+    (if (not (and (fixnump nv) (fixnump mc) (fixnump meq) (fixnump maxit) (shape-ok? h g cm b nv mc meq maxit)))
+      (r/Err "nlp: invalid QP")
+      (solve-checked h g cm b nv mc meq maxit)))
+
+  ;; Sizes (nv <= 5791 keeps every (q+1)^2 workspace inside the lane cap; mc*nv is checked by division, so no product
+  ;; can wrap), lengths, and finite data; a NaN or infinite entry would otherwise compare as satisfied.
+  (def- shape-ok? ((h f64-vec) (g f64-vec) (cm f64-vec) (b f64-vec) (nv i64) (mc i64) (meq i64) (maxit i64)) -> bool
+    (and (fx> nv 0) (fx<= nv 5791) (fx>= mc 0) (fx<= mc (fx/ 33554432 nv)) (fx>= meq 0) (fx<= meq mc) (fx> maxit 0)
+      (fx= (f64-vec-len h) (fx* nv nv)) (fx= (f64-vec-len g) nv) (fx= (f64-vec-len cm) (fx* mc nv)) (fx= (f64-vec-len b) mc)
+      (c/vfinite? g) (c/vfinite? cm) (c/vfinite? b)))
+
+  ;; The dual active-set solve on validated data.
+  (def- solve-checked ((h f64-vec) (g f64-vec) (cm f64-vec) (b f64-vec) (nv i64) (mc i64) (meq i64) (maxit i64)) -> (r/Result QpOut str)
+    (match (la/chol-factor h nv)
+      ((r/Err e) (r/Err e))
+      ((r/Ok l)
+       (let* ((vv (transform l cm mc nv (f64-vec-make (fx* mc nv) 0.0) 0))
+              (x0 (f64-vec-scale (la/chol-solve l g nv) -1.0)) ((s0 State) (vec x0 nil nil)))
+         (match (equalities l vv cm b s0 0 meq nv maxit)
+           ((r/Err e) (r/Err e))
+           ((r/Ok eq) (if (fx= (cdr eq) 1) (qp-out (car eq) cm b mc meq nv 1)
+                        (match (inequalities l vv cm b (car eq) nil meq mc nv maxit)
+                          ((r/Err e) (r/Err e))
+                          ((r/Ok res) (qp-out (if (fx= (cdr res) 0) (polish l vv cm b (car res) nv) (car res)) cm b mc meq nv (cdr res)))))))))))
+
+  ;; First row violated beyond 1000 times its tolerance, or -1.
+  (def- bad-row ((cm f64-vec) (b f64-vec) (x f64-vec) (i i64) (mc i64) (meq i64) (nv i64)) -> i64
+    (if (fx>= i mc) -1
+      (let ((s (slack cm b x i nv)) (tl (f64* 1.0e2 (loose-tol cm b x i nv))))
+        (if (or (not (finite? s)) (not (finite? tl)) (if (fx< i meq) (f64> (absf s) tl) (f64< s (f64- 0.0 tl)))) i
+          (bad-row cm b x (fx+ i 1) mc meq nv)))))
+
+  ;; Packages a finished state; nonfinite or (when optimal) infeasible iterates are numerical failures.
+  (def- qp-out ((st State) (cm f64-vec) (b f64-vec) (mc i64) (meq i64) (nv i64) (status i64)) -> (r/Result QpOut str)
+    (let* ((x (at st 0)) (lam (scatter (f64-vec-make mc 0.0) (at st 1) (at st 2))) (bad (if (fx= status 0) (bad-row cm b x 0 mc meq nv) -1)))
+      (cond ((not (and (c/vfinite? x) (c/vfinite? lam))) (r/Err "nlp: nonfinite QP iterate"))
+        ((fx>= bad 0) (r/Err (cat "nlp: QP solution violates row " (str bad) " by " (str (slack cm b x bad nv)))))
+        (t (let (((o QpOut) (vec x lam status))) (r/Ok o)))))))

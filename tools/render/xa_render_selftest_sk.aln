@@ -146,8 +146,8 @@
     "  (cons (if (= (ev-handler-id ev) 1) (make-State (+ (State-count s) 1)) s) nil))\n"
     ";; Keep widget identities stable.\n"
     "(def view ((s State))\n"
-    "  (let ((st (make-style -1 -1 0 16))\n"
-    "        (button-style (make-style 1536 704 0 0)))\n"
+    "  (let ((st (make-style -1 -1 0 536870911 0 536870911 16 16 16 16 16 0 1 -1 3 0 255))\n"
+    "        (button-style (make-style 1536 704 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 0 0 255)))\n"
     "    (v-vstack 1 st\n"
     "      (vec (v-text 2 (default-style) (str-cat \"Count: \" (int->str (State-count s))))\n"
     "           (v-button 3 button-style \"Increment\" 1)))))\n"))
@@ -185,7 +185,9 @@
     "      (+ acc k))))\n"
     "(def color-code ((c m/Color)) -> i64\n"
     "  (match c (m/Red 1) (m/Blue 2)))\n"
-    "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n"))
+    "(def drop-rest ((_ i64) &rest (_ (list str))) -> i64 0)\n"
+    "(def packed-nums () -> (list i64)\n"
+    "  (vec 10000 20000 30000 40000 50000 60000 70000 80000 90000 100000 110000 120000 130000 140000))\n"))
 
 ;; Verify Swift H1/H2/M7/M8/L1 regressions against the rendered regression fixture.
 (def- xar-st-swift-regress-ok ((s str)) -> bool
@@ -227,7 +229,9 @@
          "var i = 0L"
          "val k = 2L"
          "    // !caps: !ffi\n    // extern-c:"
-         "    // export-c:")
+         "    // export-c:"
+         "listOf(\n        10000L, 20000L, 30000L, 40000L, 50000L, 60000L, 70000L, 80000L, 90000L,\n        100000L, 110000L, 120000L, 130000L, 140000L\n    )")
+       (not (xar-str-contains-p s "10000L,\n        20000L,"))
        (not (xar-str-contains-p s "s.size"))
        (not (xar-str-contains-p s "s2.size"))
        (not (xar-str-contains-p s "error(\"non-exhaustive\")"))))
@@ -389,15 +393,18 @@
                                     "s.copy(count = 9L)" "(s2 is State)" "\"a\", \"b\" -> {"))
                          (reg-ok (xar-st-kotlin-regress-ok kt-reg))
                          (ann-ok (xar-str-contains-p kt-ann "// Alien: (struct state (count i64))"))
-                         (mob-ok (xar-has-all kt-mob
-                                   "data class State(val count: Long)"
-                                   "fun init(): State {"
-                                   "State(0L)"
-                                   "State(s.count + 1L)"
-                                   "Pair(if (evHandlerId(ev) == 1L) State(s.count + 1L) else s, null)"
-                                   "vVstack("
-                                   "\"Count: \" + s.count.toString()"
-                                   "vButton(3L, buttonStyle, \"Increment\", 1L)"))
+                         (mob-ok (and (xar-has-all kt-mob
+                                        "data class State(val count: Long)"
+                                        "fun init(): State {"
+                                        "State(0L)"
+                                        "State(s.count + 1L)"
+                                        "Pair(if (evHandlerId(ev) == 1L) State(s.count + 1L) else s, null)"
+                                        "makeStyle(\n        -1L, -1L, 0L, 536870911L, 0L, 536870911L, 16L, 16L, 16L, 16L, 16L, 0L, 1L,\n        -1L, 3L, 0L, 255L\n    )"
+                                        "makeStyle(\n        1536L, 704L, 0L, 536870911L, 0L, 536870911L, 0L, 0L, 0L, 0L, 0L, 0L, 0L,\n        -1L, 0L, 0L, 255L\n    )"
+                                        "vVstack(\n        1L,\n        st,\n        listOf(\n"
+                                        "\"Count: \" + s.count.toString()"
+                                        "vButton(3L, buttonStyle, \"Increment\", 1L)")
+                                      (not (xar-str-contains-p kt-mob "-1L,\n        -1L,"))))
                          (tool-ok (xar-st-kotlin-tool-check td kt1))
                          (ok (and det bal core-ok edge-ok reg-ok ann-ok mob-ok tool-ok)))
                     (xar-st-report "kotlin-renderer" ok

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 70 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 74 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -42,9 +42,11 @@ function al_at(v, i) { // at: string -> byte code; negative i counts from the en
 function al_len(v) { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
 }
-function al_map_get_or(m, k, d) { // preserves nil values when key is present
-  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
-  return m.has(k) ? m.get(k) : d;
+function al_mod(a, b) { // integer floored modulo: result has the sign of b
+  if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
+  if (b === 0n) throw new Error("division by zero");
+  const m = a % b;
+  return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -135,6 +137,8 @@ function xcaDecide(cc, src) {
   const k = xcaCc(cc);
   if ((al_equal(k, "al") || al_equal(k, "nv"))) {
     return 1n;
+  } else if ((pairp(src) && al_equal(head(src), "nzcv"))) {
+    return xcaNzcvDecide(cc, nth(1n, src));
   } else {
     return xcbDecide(k, src);
   }
@@ -200,12 +204,24 @@ function xcaBmAny(n, immr, imms, i, hi) {
   }
 }
 
-/** Public abstract value of a logical immediate: exact low 16 bits, hz when bits 16..63 are clear, nn when bit 63 is. */
+/**
+ * Public abstract value of a logical immediate: exact low 16 bits, hz when bits 16..63 are clear, a fixnum when bits
+ * 60..63 agree, nn when bit 63 is clear.
+ */
 /** @param {bigint} n @param {bigint} immr @param {bigint} imms */
 function xcaBmAv(n, immr, imms) {
   const lo = xcaBmLo(n, immr, imms, 0n, 0n);
   const hz = al_bool((!(al_truthy(xcaBmAny(n, immr, imms, 16n, 63n)))));
-  const v = xctMk(null, (lo ^ 65535n), lo, hz, hz, null, null);
+  const top = xcaBmBit(n, immr, imms, 63n);
+  const fx_2 = (
+    al_truthy(hz)
+      ? hz
+      : (
+        al_eq(top, xcaBmBit(n, immr, imms, 62n)) &&
+        (al_eq(top, xcaBmBit(n, immr, imms, 61n)) && al_eq(top, xcaBmBit(n, immr, imms, 60n)))
+      )
+  );
+  const v = xctMk(null, (lo ^ 65535n), lo, hz, fx_2, null, null);
   if ((al_truthy(hz) || (!(al_truthy(xcaBmBit(n, immr, imms, 63n)))))) {
     return xctWithNn(v);
   } else {
@@ -227,13 +243,50 @@ function xcaPow16(hw) {
   }
 }
 
-/** Public value of a wide constant u (any integer): exact when it is a fixnum, else only its low 16 bits lo. */
+/**
+ * movk into bits 48..63 with imm: the low 16 bits of old are kept, and imm alone fixes the sign and magnitude class, so
+ * the result is a fixnum when bits 60..63 all agree (imm <= 0x0fff or imm >= 0xf000) and non-negative when bit 63
+ * is clear.
+ */
+/** @param {bigint} imm */
+function xcaMovkTop(old, imm) {
+  const r = xctMk(
+    xctS(old),
+    xctKz(old),
+    xctKo(old),
+    null,
+    (al_bool((imm <= 4095n)) || al_bool((imm >= 61440n))),
+    null,
+    null
+  );
+  if ((imm <= 32767n)) {
+    return xctWithNn(r);
+  } else {
+    return r;
+  }
+}
+
+/**
+ * Public value of a wide constant u (any integer, read as the signed 64-bit register value it denotes): exact when
+ * that value is a fixnum, else only its low 16 bits lo.
+ */
 /** @param {bigint} lo */
 function xcaWideAv(u, lo) {
-  if (al_truthy(xctFixP(u))) {
-    return xctConst(u);
+  const w = xcaWrap64(u);
+  if (al_truthy(xctFixP(w))) {
+    return xctConst(w);
   } else {
     return xctMk(null, (lo ^ 65535n), lo, null, null, null, null);
+  }
+}
+
+/** The signed 64-bit two's-complement value of the integer u (e.g. a movn result -1 - imm * 2^(16 hw)). */
+function xcaWrap64(u) {
+  const m = al_mod(u, 18446744073709551616n);
+  if ((m >= 9223372036854775808n)) {
+    return (m - 18446744073709551616n);
+  } else {
+    return m;
   }
 }
 
@@ -259,7 +312,7 @@ function xcaStepMovw(c, st, ins, idx) {
   const hw = nth(3n, ins);
   const u = (imm * xcaPow16(hw));
   const old = xcaRz(st, d);
-  const r = (al_eq(op, sym("movz")) ? xcaWideAv(u, ((hw === 0n) ? imm : 0n)) : (al_eq(op, sym("movn")) ? xcaWideAv((-1n - u), ((hw === 0n) ? (imm ^ 65535n) : 65535n)) : (((hw === 0n) && al_truthy(xctHz(old))) ? xcaKeepRs(xctConst(imm), old) : ((hw === 0n) ? xcaKeepRs(xctMk(xctS(old), (imm ^ 65535n), imm, null, null, null, null), old) : (al_truthy(xctKnownP(old)) ? xcaKeepRs(xcaWideAv((xctKo(old) + u), xctKo(old)), old) : xcaKeepRs(xctMk(xctS(old), xctKz(old), xctKo(old), null, null, null, null), old))))));
+  const r = (al_eq(op, sym("movz")) ? xcaWideAv(u, ((hw === 0n) ? imm : 0n)) : (al_eq(op, sym("movn")) ? xcaWideAv((-1n - u), ((hw === 0n) ? (imm ^ 65535n) : 65535n)) : (((hw === 0n) && al_truthy(xctHz(old))) ? xcaKeepRs(xctConst(imm), old) : ((hw === 0n) ? xcaKeepRs(xctMk(xctS(old), (imm ^ 65535n), imm, null, null, null, null), old) : (al_truthy(xctKnownP(old)) ? xcaKeepRs(xcaWideAv((xctKo(old) + u), xctKo(old)), old) : ((hw === 3n) ? xcaKeepRs(xcaMovkTop(old, imm), old) : xcaKeepRs(xctMk(xctS(old), xctKz(old), xctKo(old), null, null, null, null), old)))))));
   return [c, xcaWz(st, d, r, xcbFresh(idx)), 0n, null];
 }
 
@@ -649,7 +702,7 @@ function xcaStepCmp(c, st, ins, idx) {
   );
   const fs = al_or(xctS(a), () => xctS(b));
   if (al_eq(op, sym("ccmp-i"))) {
-    return [c, xcbSetFlags(st, (al_truthy(fs) ? fs : al_at(xcbFlags(st), 0n)), null), 0n, null];
+    return xcaStepCcmp(c, st, ins, a, b, same, fs);
   } else if ((al_eq(op, sym("cmn-i")) || al_eq(op, sym("cmn-i12")))) {
     return [c, xcbSetFlags(st, fs, xcbArithSrc(xctAddsub(a, b, null))), 0n, null];
   } else if (al_truthy(xavStrStartsWithP(s, "tst"))) {
@@ -662,6 +715,43 @@ function xcaStepCmp(c, st, ins, idx) {
       ((va === null) ? null : cons(va, xctNn(b))),
       xcbSmallK(b)
     ), 0n, null];
+  }
+}
+
+/**
+ * ccmp-i rn #imm #nzcv cond: when cond is decided on the current flags the result is either the compare of rn with
+ * imm or the constant NZCV nibble (both carry only their own taint); an undecided cond joins both and the flags taint.
+ */
+/** @param {XaiCfgMap} c @param {boolean} same @param {boolean} fs */
+function xcaStepCcmp(c, st, ins, a, b, same, fs) {
+  const fl = xcbFlags(st);
+  const dec = xcaDecide(nth(4n, ins), al_at(fl, 1n));
+  if ((dec === 1n)) {
+    return [c, xcbSetFlags(st, fs, xcbCmpSrc(a, b, same)), 0n, null];
+  } else if ((dec === 0n)) {
+    return [c, xcbSetFlags(st, null, ["nzcv", nth(3n, ins)]), 0n, null];
+  } else {
+    return [c, xcbSetFlags(st, (al_truthy(fs) ? fs : al_at(fl, 0n)), null), 0n, null];
+  }
+}
+
+/**
+ * Decision of AArch64 condition cc on the constant flags nibble nz (N = 8, Z = 4, C = 2, V = 1): 1, 0, or -1 when
+ * cc is not a condition name.
+ */
+/** @param {string} cc @param {bigint} nz @returns {bigint} */
+function xcaNzcvDecide(cc, nz) {
+  const n = al_bool(((nz & 8n) === 8n));
+  const z = al_bool(((nz & 4n) === 4n));
+  const cf = al_bool(((nz & 2n) === 2n));
+  const v = al_bool(((nz & 1n) === 1n));
+  const r = (al_equal(cc, "eq") ? z : (al_equal(cc, "ne") ? al_bool((!al_truthy(z))) : ((al_equal(cc, "cs") || al_equal(cc, "hs")) ? cf : ((al_equal(cc, "cc") || al_equal(cc, "lo")) ? al_bool((!al_truthy(cf))) : (al_equal(cc, "mi") ? n : (al_equal(cc, "pl") ? al_bool((!al_truthy(n))) : (al_equal(cc, "vs") ? v : (al_equal(cc, "vc") ? al_bool((!al_truthy(v))) : (al_equal(cc, "hi") ? (al_truthy(cf) ? al_bool((!al_truthy(z))) : null) : (al_equal(cc, "ls") ? ((!al_truthy(cf)) ? true : z) : (al_equal(cc, "ge") ? al_eq(n, v) : (al_equal(cc, "lt") ? al_bool((!(al_eq(n, v)))) : (al_equal(cc, "gt") ? (al_bool((!al_truthy(z))) && al_eq(n, v)) : (al_equal(cc, "le") ? (al_truthy(z) ? z : al_bool((!(al_eq(n, v))))) : ((al_equal(cc, "al") || al_equal(cc, "nv")) ? true : sym("unk"))))))))))))))));
+  if (al_eq(r, sym("unk"))) {
+    return -1n;
+  } else if (al_truthy(r)) {
+    return 1n;
+  } else {
+    return 0n;
   }
 }
 
@@ -741,8 +831,9 @@ function xcaStVal(st, rt, vecP) {
 function xcaLd(c, st, idx, dst, b, ix, disp, w, signedP, vn) {
   const tco = ((ix < 0n) ? xcaTcOff(xcbReg(st, b), disp) : null);
   if ((!(tco === null))) {
-    const v = xcaTcRegionJoin(c, al_map_get_or((c.get("gs") ?? null), tco, xctPub()));
-    return [xcbAddrCheck(c, st, b, ix, idx), ((dst === 31n) ? st : xcbSetVn(st, dst, v, vn)), 0n, null];
+    const [c1, v0] = xcbTcPathLoad(c, st, tco, xcbWhere(c, idx));
+    const v = xcaTcRegionJoin(c1, v0);
+    return [xcbAddrCheck(c1, st, b, ix, idx), ((dst === 31n) ? st : xcbSetVn(st, dst, v, vn)), 0n, null];
   } else {
     const [c2, av] = xcbLoad(c, st, b, ix, disp, w, signedP, idx);
     return [c2, ((dst === 31n) ? st : xcbSetVn(st, dst, av, vn)), 0n, null];
@@ -773,24 +864,40 @@ function xcaTcP(b) {
 
 /**
  * Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
- * block is a sink (exact, indexed via either base or index reg, computed or joined); exact offsets update "gs".
+ * block is a sink (exact, indexed via either base or index reg, computed or joined) unless it is an exact 8-byte write
+ * of a GC-scanned value slot of a tagged fixnum (xct-tc-fix-slot-p) or of a public pointer (whose region taint the
+ * slot carries back to its reader, as a GC frame slot would); exact offsets update "gs" and the path-tracked slots.
  */
 /** @param {XaiCfgMap} c @param {bigint} idx @param {bigint} b @param {bigint} ix @param {bigint} disp @param {bigint} w */
 function xcaSt(c, st, idx, b, ix, disp, w, v) {
   const base = xcbReg(st, b);
   const tco = ((ix < 0n) ? xcaTcOff(base, disp) : null);
   const tcP = al_or(xcaTcP(base), () => ((ix >= 0n) ? xcaTcP(xcbReg(st, ix)) : null));
+  const fixOk = (
+    (!(tco === null))
+      ? (
+        (w === 8n)
+          ? al_or(
+            xctTcFixSlotP(tco, v),
+            () => (al_truthy(xctTcValSlotP(tco)) ? al_bool((!al_truthy(xctS(v)))) : null)
+          )
+          : null
+      )
+      : null
+  );
   const c1 = (
-    (al_truthy(tcP) && (al_truthy(xctS(v)) || al_truthy(xctStoreTaint(c, v))))
+    (al_truthy(tcP) &&
+      (al_truthy(xctS(v)) || al_truthy(xctStoreTaint(c, v))) &&
+      (!al_truthy(fixOk)))
       ? xctViol(c, (xcbWhere(c, idx) + ": secret store into the thread control block"))
       : c
   );
   if ((!(tco === null))) {
     const c2 = xcbAddrCheck(c1, st, b, ix, idx);
-    return [mapPut(c2, "gs", mapPut((c2.get("gs") ?? null), tco, xctJoin(((c2.get("gs") ?? null).get(tco) ?? null), v))), st, 0n, null];
+    return [mapPut(c2, "gs", mapPut((c2.get("gs") ?? null), tco, xctJoin(((c2.get("gs") ?? null).get(tco) ?? null), v))), ((w === 8n) ? xcbTcPathStore(st, tco, v) : xcbDropTc(st)), 0n, null];
   } else {
     const [c2, st2] = xcbStore(c1, st, b, ix, disp, w, v, idx);
-    return [c2, st2, 0n, null];
+    return [c2, (al_truthy(tcP) ? xcbDropTc(st2) : st2), 0n, null];
   }
 }
 
@@ -869,8 +976,7 @@ function xcaStepAdr(c, st, ins, idx) {
   } else if (al_eq(op, sym("adr-lbl-add"))) {
     return [c, xcaWz(st, nth(1n, ins), xctAddsub(p, xctConst(nth(3n, ins)), null), xcbFresh(idx)), 0n, null];
   } else if (al_eq(op, sym("adr-ldr-x"))) {
-    const [s, fx_2] = xctRgReadLoop(c, [("g:" + al_str(lbl))], null, null, true);
-    return [c, xcaWz(st, nth(1n, ins), xctMk(s, 0n, 0n, null, fx_2, xctUnkRs(), null), xcbFresh(idx)), 0n, null];
+    return [c, xcaWz(st, nth(1n, ins), xctCellLoadAv(c, lbl), xcbFresh(idx)), 0n, null];
   } else {
     const lbl3 = nth(3n, ins);
     return [xctRgWriteLoop(c, [("g:" + al_str(lbl3))], null, xctStoreTaint(c, xcaRz(st, nth(1n, ins))), null), xcaWz(st, nth(2n, ins), xctPtrAv(("g:" + al_str(lbl3)), "obj"), null), 0n, null];
@@ -920,11 +1026,22 @@ function xcaFloatOpP(op) {
   }
 }
 
-/** Source register keys read by an FP/SIMD instruction (destination included when it accumulates). */
+/**
+ * Source register keys read by an FP/SIMD instruction (destination included when it accumulates). v-eor has a
+ * 5-operand (arr vd vn vm) and a 4-operand 16B (vd vn vm) form; either reads exactly vn and vm.
+ */
 /** @param {readonly unknown[]} ins @returns {readonly unknown[]} */
 function xcaSimdSrcs(ins) {
   const op = head(ins);
   switch (op) {
+    case sym("v-eor"):
+    {
+      if ((xavListLen(ins) === 4n)) {
+        return [xcaV(nth(2n, ins)), xcaV(nth(3n, ins))];
+      } else {
+        return [xcaV(nth(3n, ins)), xcaV(nth(4n, ins))];
+      }
+    }
     case sym("v-add"):
     case sym("v-sub"):
     case sym("v-mul"):
@@ -1019,6 +1136,10 @@ function xcaSimdSrcs(ins) {
 function xcaSimdDst(ins) {
   const op = head(ins);
   switch (op) {
+    case sym("v-eor"):
+    {
+      return xcaV(nth(((xavListLen(ins) === 4n) ? 1n : 2n), ins));
+    }
     case sym("fcmp-d"):
     case sym("fcmp-s"):
     {
@@ -1142,7 +1263,7 @@ function xcaRtCall(c, st, name, idx) {
   } else if ((r === null)) {
     return [c2, null];
   } else {
-    return [c2, xcbSetFlags(xcbSet(xcaClobber(st, 0n), 0n, r), true, null)];
+    return [c2, xcbDropTc(xcbSetFlags(xcbSet(xcaClobber(st, 0n), 0n, r), true, null))];
   }
 }
 
@@ -1768,6 +1889,7 @@ function xcaSimdOpP(op) {
         case sym("v-cmgt"):
         case sym("v-orr"):
         case sym("v-and"):
+        case sym("v-eor"):
         case sym("v-bsl"):
         case sym("v-mov"):
         case sym("v-sxtl"):
@@ -1808,14 +1930,15 @@ function xcaSimdOpP(op) {
 
 /**
  * Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
- * sp at offset 0 and flags public.
+ * x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
+ * and flags public.
  */
 /** @param {readonly unknown[]} avs */
 function xcaEntryState(avs) {
   const regs = xcaEntryPubLoop(0n, new Map());
   const regs2 = xcbBindArgRegs(regs, [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n], avs);
   return [
-    mapPut(mapPut(regs2, 28n, xcaTcAv()), 31n, xctMk(null, 0n, 0n, null, null, null, 0n)),
+    mapPut(mapPut(mapPut(regs2, 27n, xctHpAv()), 28n, xcaTcAv()), 31n, xctMk(null, 0n, 0n, null, null, null, 0n)),
     [null, null, null],
     new Map(),
     new Map()

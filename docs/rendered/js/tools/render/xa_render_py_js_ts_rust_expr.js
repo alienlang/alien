@@ -1422,13 +1422,16 @@ function xarRenderCompoundExpr(expr, env, stbl, lang) {
   const hd = head(expr);
   const args = tail(expr);
   const hn = al_str(hd);
-  if (al_truthy(xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match"))) {
+  if ((al_truthy(xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "case", "match", "recv-match")) ||
+    al_truthy(xarMonadicFormP(expr)))) {
     if (al_truthy(xarStrEq2(lang, "js", "ts"))) {
       const bstr = xarRenderStmts([expr], "ret", 1n, env, stbl, lang, null);
       return ("(() => {\n" + bstr + "})()");
     } else if (al_equal(lang, "rust")) {
       const bstr = xarRenderStmts([expr], "ret", 1n, env, stbl, lang, null);
       return ("{\n" + bstr + "}");
+    } else if (al_truthy(xarMonadicFormP(expr))) {
+      return xarPyMonadicExpr(expr, env, stbl);
     } else if (al_truthy(xarStrEq2(hn, "let", "par-let"))) {
       return xarPyLetExpr(head(args), tail(args), env, stbl);
     } else if (al_equal(hn, "let*")) {
@@ -2058,7 +2061,8 @@ function xarRenderCompoundCall(expr, hd, hn, args, n, env, stbl, lang) {
     } else {
       return ("(" + stringJoin(vals, ", ") + ")");
     }
-  } else if (al_truthy(xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "progn", "with-arena", "cond", "case", "match", "recv-match", "lambda", "error", "catch-return", "return-val"))) {
+  } else if ((al_truthy(xarPjtrMStrIn(hn, "let", "par-let", "let*", "mv-let", "bind", "progn", "with-arena", "cond", "case", "match", "recv-match", "lambda", "error", "catch-return", "return-val")) ||
+    al_truthy(xarMonadicFormP(expr)))) {
     return xarRenderCompoundExpr(expr, env, stbl, lang);
   } else if (al_truthy(xarPjtrMStrIn(hn, "mmap-file", "f64-vec-axpy", "f64-vec-set", "f32-vec-set", "f32-vec-dot", "f32-vec-add", "f32-vec-scale", "i32-vec-set", "i32-vec-add", "i32-vec-dot", "u8-vec-set", "u8-vec-find", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated", "unix-listen", "unix-accept", "unix-connect", "unix-read-line", "unix-write", "unix-close"))) {
     return xarPjtrMCallList(xarEnvLookupStr(hn, env, lang), args, env, stbl, lang);
