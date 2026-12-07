@@ -225,8 +225,9 @@
              (r (run-suite env "mvc_w6_mail_pure_test.aln" "-O2" q))
              (s (run-suite env "mvc_w6_mail_pure_test.aln" "-O1" r))
              (u (run-acr env dir "mvc_w6_storage_mail_acr_test" "-O2" s))
-             (failed (run-cli env u))
-             (total (fx+ 32 (fx+ (len neg) (len wasm)))))
+             (u1 (run-acr env dir "fuzz_wave6_adversarial_test" "-O2" u))
+             (failed (run-cli env u1))
+             (total (fx+ 33 (fx+ (len neg) (len wasm)))))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
         (if (fx= failed 0) 0 1)))))
 
@@ -243,7 +244,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (sh/cwd))
          (tools (list "sh" "timeout" "find" "mktemp" "rm" "stat" "mkdir" "touch" "sha256sum" "realpath" "id" "getent"
-                  "cat" "grep" "sed" "awk" "sort" "chmod" "mv" "cp" "tr" "cmp" "head" "od" "env"))
+                  "cat" "grep" "sed" "awk" "sort" "chmod" "mv" "cp" "tr" "cmp" "head" "od" "env" "ln"))
          (missing (missing-tools tools 0))
          (timeout (sh/sys-which "timeout")) (find (sh/sys-which "find")))
     (cond

@@ -49,7 +49,7 @@
   (def cubic-spline ((x f64-vec) (y f64-vec) (bc sym)) -> (res/Result is/Spline1D str) (is/cubic-spline x y bc))
 
   ;; Cubic spline with boundary kinds (0 not-a-knot, 1 first, 2 second derivative) and values.
-  (def cubic-spline-bc ((x f64-vec) (y f64-vec) (lk i64) (lv f64) (rk i64) (rv f64)) -> (res/Result is/Spline1D str)
+  (def cubic-spline-bc ((x f64-vec) (y f64-vec) (lk int) (lv f64) (rk int) (rv f64)) -> (res/Result is/Spline1D str)
     (is/cubic-spline-bc x y lk lv rk rv))
 
   ;; Cubic Hermite spline from values and node derivatives.
@@ -71,10 +71,10 @@
   (def spline-eval-vec ((s is/Spline1D) (xs f64-vec)) -> f64-vec (is/spline-eval-vec s xs))
 
   ;; Derivative of the given order at one point.
-  (def spline-deriv ((s is/Spline1D) (v f64) (order i64)) -> f64 (is/spline-deriv s v order))
+  (def spline-deriv ((s is/Spline1D) (v f64) (order int)) -> f64 (is/spline-deriv s v order))
 
   ;; Derivative of the given order at every lane of xs.
-  (def spline-deriv-vec ((s is/Spline1D) (xs f64-vec) (order i64)) -> f64-vec (is/spline-deriv-vec s xs order))
+  (def spline-deriv-vec ((s is/Spline1D) (xs f64-vec) (order int)) -> f64-vec (is/spline-deriv-vec s xs order))
 
   ;; Exact integral over [a, b].
   (def spline-integrate ((s is/Spline1D) (a f64) (b f64)) -> (res/Result f64 str) (is/spline-integrate s a b))
