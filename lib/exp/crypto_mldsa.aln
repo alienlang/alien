@@ -146,18 +146,42 @@
              ((pos !i64-vec) (ball-move pos 0 k j (fx+ first k))))
         (ball-steps (put pos k j) w first tau (fx+ k 1)))))
 
-  ;; Sum over the tau entries of the sign of the entry at slot s (positions are distinct); sign k is bit k of buf.
-  (def- ball-at ((pos i64-vec) (buf str) (s i64) (m i64) (tau i64) (acc i64)) -> i64
-    (if (fx>= m tau)
-      acc
-      (let ((sgn (fx- 1 (fxshl (fxand 1 (fxshr (byte buf (fxshr m 3)) (fxand m 7))) 1))))
-        (ball-at pos buf s (fx+ m 1) tau (fx+ acc (fxand (n/eq-mask (i64-vec-ref pos m) s) sgn))))))
+  ;; Pack five entries per word: nine position bits (256 pads the final word) and one sign bit.
+  (def- ball-lanes ((pos i64-vec) (buf str) (tau i64) (k i64) (lane i64) (word i64)) -> i64
+    (if (fx= lane 50)
+      word
+      (let ((entry (if (fx< k tau)
+                     (fxor (i64-vec-ref pos k) (fxshl (fxand 1 (fxshr (byte buf (fxshr k 3)) (fxand k 7))) 9))
+                     256)))
+        (ball-lanes pos buf tau (fx+ k 1) (fx+ lane 10) (fxor word (fxshl entry lane))))))
 
-  ;; Materialize the ball coefficients 0..255 from the entry positions, touching every entry for every slot.
-  (def- ball-emit ((v !i64-vec) (pos i64-vec) (buf str) (tau i64) (s i64)) -> !i64-vec
+  ;; Prepack secret positions and signs once, with addressing determined only by tau (at most 60 entries).
+  (def- ball-words ((out (!i64-vec 12)) (pos i64-vec) (buf str) (tau i64) (i i64) (end i64)) -> (!i64-vec 12)
+    (if (fx= i end)
+      out
+      (let ((w (fxand (ball-lanes pos buf tau (fx* i 5) 0 0) 1125899906842623)))
+        (ball-words (put out i w) pos buf tau (fx+ i 1) end))))
+
+  ;; OR-reduce the guard bits of five ten-bit lanes to one bit.
+  (def- ball-any ((x i64)) -> i64
+    (let* ((a (fxor x (fxshr x 20))) (b (fxor a (fxshr a 10))))
+      (fxand 1 (fxshr (fxor b (fxshr x 40)) 9))))
+
+  ;; Adding 511 to each 9-bit XOR sets the lane's guard bit exactly when its position differs.
+  ;; No sum exceeds 1022, so there is no carry between lanes. At most one position matches.
+  (def- ball-at ((words (i64-vec 12)) (slot i64) (i i64) (end i64) (hit i64) (neg i64)) -> i64
+    (if (fx= i end)
+      (fx- (ball-any hit) (fxshl (ball-any neg) 1))
+      (let* ((w (i64-vec-ref words i))
+             (diff (fxand 562399660211711 (fxxor w slot)))
+             (same (fxand 563500246630912 (fxxor -1 (fx+ diff 562399660211711)))))
+        (ball-at words slot (fx+ i 1) end (fxor hit same) (fxor neg (fxand same w))))))
+
+  ;; Materialize all coefficients, touching every packed word for every public slot.
+  (def- ball-emit ((v !i64-vec) (words (i64-vec 12)) (end i64) (s i64)) -> !i64-vec
     (if (fx>= s 256)
       v
-      (ball-emit (put v s (ball-at pos buf s 0 tau 0)) pos buf tau (fx+ s 1))))
+      (ball-emit (put v s (ball-at words (fx* s 1100586419201) 0 end 0 0)) words end (fx+ s 1))))
 
   ;; Oblivious SampleInBall: compact the accepted candidates, replay the swaps on positions and emit the ball,
   ;; with slot 256 = 256 minus the final cursor.
@@ -166,7 +190,9 @@
            ((w !i64-vec) (compact (ball-pack (i64-vec-make 513 0) buf first 0 first) 512 8 0 9))
            (status (i64-vec-ref w 512))
            (pos (ball-steps (i64-vec-make tau 0) w first tau 0))
-           ((v !i64-vec) (ball-emit (i64-vec-make 257 0) pos buf tau 0)))
+           (end (fx/ (fx+ tau 4) 5))
+           (words (ball-words (i64-vec-make 12 0) pos buf tau 0 end))
+           ((v !i64-vec) (ball-emit (i64-vec-make 257 0) words end 0)))
       (put v 256 status)))
 
   ;; Testable SampleInBall from 8 sign bytes + 512 candidates. Each step succeeds with probability >= 197/256;
@@ -242,14 +268,14 @@
     (i64-vec-ntt v (if inv 1 0) (fxshl i 8) (fx- cnt i)))
 
   ;; Accumulate one A-hat row's products with a transformed vector.
-  (def- mat-cols ((dst !i64-vec) (a i64-vec) (b i64-vec) (row i64) (l i64) (col i64)) -> !i64-vec
+  (def- mat-cols ((dst !i64-vec) (a i64-vec) (b &i64-vec) (row i64) (l i64) (col i64)) -> !i64-vec
     (if (fx= col l)
       dst
       (mat-cols (n/product-at dst (fxshl row 8) a (fxshl (fx+ (fx* row l) col) 8) b (fxshl col 8) 256 (fx> col 0))
                 a b row l (fx+ col 1))))
 
   ;; Multiply remaining rows of a matrix by b in the NTT domain.
-  (def- mat-rows ((dst !i64-vec) (a i64-vec) (b i64-vec) (k i64) (l i64) (row i64)) -> !i64-vec
+  (def- mat-rows ((dst !i64-vec) (a i64-vec) (b &i64-vec) (k i64) (l i64) (row i64)) -> !i64-vec
     (if (fx= row k)
       dst
       (mat-rows (mat-cols dst a b row l 0) a b k l (fx+ row 1))))
@@ -259,7 +285,7 @@
     (mat-rows (i64-vec-make (fxshl k 8) 0) a b k l 0))
 
   ;; Copy and optionally scale coefficients at public offsets into an affine vector.
-  (def- copy-loop ((v !i64-vec) (s i64-vec) (o i64) (i i64) (end i64) (shift i64)) -> !i64-vec
+  (def- copy-loop ((v !i64-vec) (s &i64-vec) (o i64) (i i64) (end i64) (shift i64)) -> !i64-vec
     (if (fx= i end)
       v
       (copy-loop (put v i (fxshl (i64-vec-ref s (fx+ o i)) shift)) s o (fx+ i 1) end shift)))
@@ -269,20 +295,12 @@
     (copy-loop (i64-vec-make cnt 0) s o 0 cnt shift))
 
   ;; Add/subtract with public scale and convert to the selected representative.
-  (def- combine ((v !i64-vec) (s i64-vec) (o i64) (i i64) (end i64) (scale i64) (canonical bool)) -> !i64-vec
+  (def- combine ((v !i64-vec) (s &i64-vec) (o i64) (i i64) (end i64) (scale i64) (canonical bool)) -> !i64-vec
     (if (fx= i end)
       v
       (let* ((x (fx+ (i64-vec-ref v i) (fx* scale (i64-vec-ref s (fx+ o i)))))
              (r (if canonical (n/freeze x) (n/reduce32 x))))
         (combine (put v i r) s o (fx+ i 1) end scale canonical))))
-
-  ;; Normalize a single vector without aliasing the affine destination.
-  (def- normalize ((v !i64-vec) (i i64) (end i64) (canonical bool)) -> !i64-vec
-    (if (fx= i end)
-      v
-      (let* ((x (i64-vec-ref v i))
-             (r (if canonical (n/freeze x) (n/reduce32 x))))
-        (normalize (put v i r) (fx+ i 1) end canonical))))
 
   ;; Select either Power2Round part for each canonical coefficient of t.
   (def- round-t ((v !i64-vec) (t0 i64-vec) (i i64) (end i64) (high bool)) -> !i64-vec
@@ -342,8 +360,8 @@
     (if (fx>= t cnt)
       v
       (let ((d (params-z-bits p)))
-        (mask-x4 (n/unpack (sha3/x4-out r t (fxshl d 5)) 0 v (fxshl (fx+ i t) 8) 256 d -1 (params-gamma1 p)) r i (fx+ t 1)
-                 cnt p))))
+        (mask-x4 (n/unpack r (fx* t (fxshl d 5)) v (fxshl (fx+ i t) 8) 256 d -1 (params-gamma1 p))
+                 r i (fx+ t 1) cnt p))))
 
   ;; Expand the mask vector y from rho-prime and the public attempt nonce, four polynomials per 4-way pass (padding
   ;; streams reuse the last nonce).
@@ -363,27 +381,45 @@
       (let ((o (fxshl i 8)))
         (times-challenge (n/product-at v o c 0 s o 256 nil) c s (fx+ i 1) cnt))))
 
-  ;; Extract high or low parts of a canonical vector using public parameters (allocation-free decompose-ct).
-  (def- parts ((v !i64-vec) (s i64-vec) (i i64) (end i64) (g i64) (high bool)) -> !i64-vec
-    (if (fx>= i end)
-      v
-      (bind ((hi i64) (lo i64)) (n/decompose-ct (i64-vec-ref s i) g)
-        (parts (put v i (if high hi lo)) s (fx+ i 1) end g high))))
+  ;; Public scratch offsets never exceed 2048 (including the mask lane). Retain that bound in
+  ;; lowering so the CT checker need not infer header provenance through loop-versioned vectors.
+  (def- scratch-index ((i i64)) -> i64 (fxand i 4095))
 
-  ;; Compute each hint bit without revealing its position before acceptance.
-  (def- hints ((v !i64-vec) (r i64-vec) (ct0 i64-vec) (i i64) (end i64) (g i64)) -> !i64-vec
-    (if (fx>= i end)
+  ;; Canonicalize and extract the high bits of A*y in one pass for the challenge hash.
+  (def- w-high ((v !i64-vec) (w &i64-vec) (i i64) (end i64) (g i64)) -> !i64-vec
+    (if (fx= i end)
       v
-      (let* ((x (i64-vec-ref ct0 i))
-             (y (n/freeze (fx+ (i64-vec-ref r i) x)))
-             (bit (n/make-hint (fx- 0 x) y g)))
-        (hints (put v i bit) r ct0 (fx+ i 1) end g))))
+      (let ((j (scratch-index i)))
+        (w-high (put v j (n/high-bits (n/freeze (i64-vec-ref w j)) g)) w (fx+ i 1) end g))))
+
+  ;; Combine z = y + c*s1 and accumulate its strict norm violation in the final lane.
+  (def- combine-z ((z !i64-vec) (y &i64-vec) (i i64) (end i64) (bound i64) (mask i64)) -> !i64-vec
+    (if (fx= i end)
+      (put z (scratch-index end) mask)
+      (let* ((j (scratch-index i))
+             (x (n/reduce32 (fx+ (i64-vec-ref z j) (i64-vec-ref y j)))))
+        (combine-z (put z j x) y (fx+ i 1) end bound (n/norm-accumulate mask x bound)))))
+
+  ;; Fill the hint bits and fold the r0, c*t0 and hint-weight bounds into the final lane, without early exit.
+  (def- hints ((v !i64-vec) (r &i64-vec) (ct0 &i64-vec) (i i64) (end i64) (g i64) (bound i64)
+               (omega i64) (weight i64) (mask i64)) -> !i64-vec
+    (if (fx= i end)
+      (put v (scratch-index end) (fxor mask (n/sign-mask (fx- omega weight))))
+      (let* ((j (scratch-index i))
+             (x (i64-vec-ref r j))
+             (d (n/reduce32 (i64-vec-ref ct0 j)))
+             (hi (n/high-bits (n/freeze (fx+ x d)) g)))
+        (bind ((r1 i64) (r0 i64)) (n/decompose-ct x g)
+          (let ((bit (fxand 1 (fxxor -1 (n/eq-mask r1 hi))))
+                (bad (n/norm-accumulate (n/norm-accumulate mask r0 bound) d g)))
+            (hints (put v j bit) r ct0 (fx+ i 1) end g bound omega (fx+ weight bit) bad))))))
 
   ;; Precompute transformed secret vectors once, rather than in each signing attempt.
   (struct SignState (p Params) (a i64-vec) (s1 i64-vec) (s2 i64-vec) (t0 i64-vec) (mu str) (rho str))
 
   ;; Test the complete candidate, packing hints sparsely only after the candidate is public.
-  (def- finish-attempt ((st SignState) (nonce i64) (y i64-vec) (w i64-vec) (ch str) (c0 i64-vec)) -> (res/Result str str)
+  (def- finish-attempt ((st SignState) (nonce i64) (y !i64-vec) (w !i64-vec) (z !i64-vec) (tmp !i64-vec)
+                        (h !i64-vec) (ch str) (c0 i64-vec)) -> (res/Result str str)
     (let* ((p (signstate-p st))
            (k (params-k p))
            (l (params-l p))
@@ -391,21 +427,20 @@
            (ln (fxshl l 8))
            (g (params-gamma2 p))
            ((c i64-vec) (n/ntt-at (copy c0 0 256 0) 0))
-           ((z !i64-vec) (transform (times-challenge (i64-vec-make ln 0) c (signstate-s1 st) 0 l) 0 l t))
-           ((z i64-vec) (combine z y 0 0 ln 1 nil))
-           ((cs2 !i64-vec) (transform (times-challenge (i64-vec-make kn 0) c (signstate-s2 st) 0 k) 0 k t))
-           ((r i64-vec) (combine (copy w 0 kn 0) cs2 0 0 kn -1 t))
-           (r0 (parts (i64-vec-make kn 0) r 0 kn g nil))
-           ((ct0 !i64-vec) (transform (times-challenge (i64-vec-make kn 0) c (signstate-t0 st) 0 k) 0 k t))
-           ((ct0 i64-vec) (normalize ct0 0 kn nil))
-           (h (hints (i64-vec-make kn 0) r ct0 0 kn g))
-           (mask (n/reject-mask z r0 ct0 h (params-gamma1 p) g (params-beta p) (params-omega p))))
-      (if (fx= mask 0)
+           (beta (params-beta p))
+           ((z !i64-vec) (transform (times-challenge z c (signstate-s1 st) 0 l) 0 l t))
+           ((z !i64-vec) (combine-z z y 0 ln (fx- (params-gamma1 p) beta) 0))
+           ((tmp !i64-vec) (transform (times-challenge tmp c (signstate-s2 st) 0 k) 0 k t))
+           ((w !i64-vec) (combine w tmp 0 0 kn -1 t))
+           ((tmp !i64-vec) (transform (times-challenge tmp c (signstate-t0 st) 0 k) 0 k t))
+           ((h !i64-vec) (hints h w tmp 0 kn g (fx- g beta) (params-omega p) 0 0)))
+      (if (fx= (fxor (i64-vec-ref z ln) (i64-vec-ref h kn)) 0)
         (res/Ok (cat ch (n/pack z ln (params-z-bits p) -1 (params-gamma1 p)) (n/hint-pack h k (params-omega p))))
-        (sign-loop st (fx+ nonce l)))))
+        (sign-loop st (fx+ nonce l) y w z tmp h))))
 
-  ;; Produce one candidate from a distinct 16-bit nonce range, failing closed before nonce reuse.
-  (def- sign-loop ((st SignState) (nonce i64)) -> (res/Result str str)
+  ;; Produce one candidate from a distinct nonce range, fully overwriting scratch before reuse.
+  (def- sign-loop ((st SignState) (nonce i64) (y !i64-vec) (w !i64-vec) (z !i64-vec) (tmp !i64-vec) (h !i64-vec))
+                  -> (res/Result str str)
     (let* ((p (signstate-p st))
            (k (params-k p))
            (l (params-l p))
@@ -413,14 +448,13 @@
            (ln (fxshl l 8)))
       (if (fx> (fx+ nonce l) 65536)
         (res/Err "mldsa: signing nonce exhausted")
-        (let* ((y (expand-mask (i64-vec-make ln 0) (signstate-rho st) nonce 0 p))
-               ((yhat i64-vec) (transform (copy y 0 ln 0) 0 l nil))
-               ((w !i64-vec) (transform (matvec (signstate-a st) yhat k l) 0 k t))
-               ((w i64-vec) (normalize w 0 kn t))
-               (w1 (parts (i64-vec-make kn 0) w 0 kn (params-gamma2 p) t))
-               (ch (sha3/shake256 (cat (signstate-mu st) (n/pack w1 kn (params-w-bits p) 1 0)) (params-cbytes p))))
+        (let* (((y !i64-vec) (expand-mask y (signstate-rho st) nonce 0 p))
+               ((z !i64-vec) (transform (copy-loop z y 0 0 ln 0) 0 l nil))
+               ((w !i64-vec) (transform (mat-rows w (signstate-a st) z k l 0) 0 k t))
+               ((h !i64-vec) (w-high h w 0 kn (params-gamma2 p)))
+               (ch (sha3/shake256 (cat (signstate-mu st) (n/pack h kn (params-w-bits p) 1 0)) (params-cbytes p))))
           (match (sample-in-ball (sha3/shake256 ch 520) (params-tau p))
-            ((res/Ok c) (finish-attempt st nonce y w ch c))
+            ((res/Ok c) (finish-attempt st nonce y w z tmp h ch c))
             ((res/Err msg) (res/Err msg)))))))
 
   ;; FIPS 204 pure-mode message representative mu = H(tr || 0 || |ctx| || ctx || msg, 64) for tr = H(pk, 64).
@@ -443,13 +477,16 @@
                        (transform (copy s 0 ln 0) 0 l nil) (transform (copy s ln kn 0) 0 k nil)
                        (transform (copy (expanded-t0 e) 0 kn 0) 0 k nil))))
 
-  ;; Sign with a SigningKey: derive mu and rho-prime, then run the rejection loop.
+  ;; Prepare the signing transcript and one affine workspace: y, w/r, y-hat/z, c*s2/c*t0 and w1/h.
   (def- sign-with ((sk SigningKey) (msg str) (ctx str) (rnd str)) -> (res/Result str str)
     (let* ((mu (message-rep-tr (signingkey-tr sk) ctx msg))
-           (rho (sha3/shake256 (cat (signingkey-key sk) rnd mu) 64)))
-      (sign-loop (make-signstate (params (signingkey-id sk)) (signingkey-a sk) (signingkey-s1 sk) (signingkey-s2 sk)
-                                 (signingkey-t0 sk) mu rho)
-                 0)))
+           (rho (sha3/shake256 (cat (signingkey-key sk) rnd mu) 64))
+           (p (params (signingkey-id sk)))
+           (ln (fxshl (params-l p) 8))
+           (kn (fxshl (params-k p) 8)))
+      (sign-loop (make-signstate p (signingkey-a sk) (signingkey-s1 sk) (signingkey-s2 sk) (signingkey-t0 sk) mu rho)
+                 0 (i64-vec-make ln 0) (i64-vec-make kn 0) (i64-vec-make (fx+ ln 1) 0)
+                 (i64-vec-make kn 0) (i64-vec-make (fx+ kn 1) 0))))
 
   ;; Expand a 32-byte seed for ID 44, 65 or 87 into a reusable SigningKey, doing once the key expansion that every
   ;; mldsa-sign call repeats.
