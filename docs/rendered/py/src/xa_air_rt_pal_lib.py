@@ -452,6 +452,15 @@ def xa_air_rt_pal_lib_messages_and_actors():
                     [sym("ret")]
                 ]
             ]
+        ],
+        [
+            sym("routine"),
+            "rt_lib_actor_detach_nopar",
+            [[sym("act"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard"), sym("no-tc")],
+            [sym("ret")]
         ]
     ]
 

@@ -589,7 +589,8 @@ end * 10))
     end.
 
 %% Emit a complete PE/COFF AMD64 .obj byte list from an x86-64 ObjBundle (with optional 16th unwind field).
-xa_obj_coff_emit(Bundle) ->
+xa_obj_coff_emit(Bundle0) ->
+    Bundle = xa_obj_prune_bss_bundle(Bundle0),
     TextPayload = xa_obj_b_text(Bundle),
     TextSz = xa_obj_coff_payload_len(TextPayload),
     DataPayload = xa_obj_b_data(Bundle),
