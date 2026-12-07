@@ -2676,6 +2676,8 @@ function xrtFmtCheckBenchFiles(): unknown {
     "bench/prox_opt/run.aln",
     "bench/mini_alien.aln",
     "bench/workload_eval.aln",
+    "bench/survival/run.aln",
+    "bench/survival/alien_arm.aln",
     "bench/f64_bench_run.aln",
     "bench/hmac_bench_run.aln",
     "bench/run_bench.aln",
@@ -2951,6 +2953,9 @@ function xrtFmtCheckTestFiles(): unknown {
     "tests/exp_git_test.aln",
     "tests/exp_git_scale_test.aln",
     "tests/exp_git_oracle_test.aln",
+    "tests/exp_survival_test.aln",
+    "tests/exp_survival_edge_test.aln",
+    "tests/exp_survival_review_test.aln",
     "tests/exp_stats_test.aln",
     "tests/exp_stats_numeric_review_test.aln",
     "tests/exp_sig_stats_test.aln",
@@ -3244,6 +3249,7 @@ function xrtWave1ExpJobsA(repo: unknown, envS: unknown, wd: unknown): unknown {
 function xrtWave1ExpJobsB(repo: unknown, envS: unknown, wd: unknown): unknown {
   return [
     xrtCmdJob("exp-prox-opt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prox_opt"]), envS, wd, null),
+    xrtCmdJob("exp-survival-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["survival"]), envS, wd, null),
     xrtCmdJob("exp-stats-trees-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["stats", "trees"]), envS, wd, null),
     xrtCmdJob("exp-sig-stats-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sig_stats"]), envS, wd, null),
     xrtCmdJob("exp-graph-analytics-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["graph_comm"]), envS, wd, null),
