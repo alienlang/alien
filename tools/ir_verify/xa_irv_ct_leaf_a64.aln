@@ -79,6 +79,8 @@
            ((fx= opc 3) (xcl-a4 (xcl-az rd) (xcl-az rd) "movk"))
            (t (xcl-bad 4 "unallocated move wide")))))
       ((fx= k 3) (xcl-bad 4 "add/sub immediate with tags"))
+      ((and (fx= k 6) (fx= (xcl-ab w 29 3) 6) (fx= (xcl-ab w 16 7) 64) (fx<= (xcl-ab w 10 6) 30))
+       (vec-set (xcl-ins 4 16 (xcl-az rd) (xcl-az rn) nil -1 "ubfx lo") 9 (fx- (fxshl 2 (xcl-ab w 10 6)) 1)))
       ((fx= k 6) (xcl-a4 (xcl-az rd) (xav-append-fast (xcl-az rn) (if (fx= (xcl-ab w 29 2) 1) (xcl-az rd) nil)) "bitfield"))
       (t (xcl-a4 (xcl-az rd) (xav-append-fast (xcl-az rn) (xcl-az (xcl-ab w 16 5))) "extr")))))
 
@@ -96,7 +98,8 @@
               ((fx= (xcl-ab w 31 1) 1) (xcl-ins 4 1 (xcl-az rd) (list rm) nil -1 "mov"))
               (t (xcl-a4 (xcl-az rd) (list rm) "mov"))))
            ((fx= opc 3) (xcl-a4 (cons 80 (xcl-az rd)) (xav-append-fast (xcl-az rn) (xcl-az rm)) "ands"))
-           ((and (fx= opc 1) (fx= nb 0) (not (fx= rn rm)) (not (fx= rn 31)) (not (fx= rm 31)))
+           ((and (fx= opc 1) (fx= nb 0) sh0 (fx= (xcl-ab w 31 1) 1)
+                 (not (fx= rn rm)) (not (fx= rn 31)) (not (fx= rm 31)))
             (xcl-vd (xcl-a4 (xcl-az rd) (list rn rm) "orr")))
            (t (xcl-a4 (xcl-az rd) (xav-append-fast (xcl-az rn) (xcl-az rm)) "logic")))))
       ((fx= (fxand w 522190848) 184549376)
@@ -207,7 +210,9 @@
        (xcl-a4 (list rd) (if (fx< (xcl-ab w 12 5) 6) (list rd rn) (list rn)) "aes"))
       ((fx= (fxand w 4280323072) 1577058304) (xcl-a4 (list rd) (list rd rn rm) "sha256 3-reg"))
       ((fx= (fxand w 4294839296) 1579681792) (xcl-a4 (list rd) (list rd rn) "sha256su0"))
-      ((fx= (fxand w 4292915200) 3462430720) (xcl-a4 (list rd) (list rd rn rm) "sha512 3-reg"))
+      ((fx= (fxand w 4292934656) 3462433792) (xcl-a4 (list rd) (list rn rm) "rax1"))
+      ((and (fx= (fxand w 4292931584) 3462430720) (fx<= (xcl-ab w 10 2) 2))
+       (xcl-a4 (list rd) (list rd rn rm) "sha512 3-reg"))
       ((fx= (fxand w 4294963200) 3468722176) (xcl-a4 (list rd) (list rd rn) "sha512su0"))
       ((fx= (fxand w 4290805760) 3456106496) (xcl-a4 (list rd) (list rn rm (xcl-avk (xcl-ab w 10 5))) "eor3/bcax"))
       ((fx= (fxand w 4292870144) 3464495104) (xcl-a4 (list rd) (list rn rm) "xar"))
@@ -309,8 +314,30 @@
     (list "aarch64" "010440f9 020840f9 030080d2 24686338 45686338 8400054a 840007aa a40000b5 63040091 7f4000f1 23ffff54 c0035fd6 c0035fd6"
           nil "verdict branch inside a loop" "rt_aead_aes128_gcm_hw")
     (list "aarch64" "010440f9 240040f9 250440f9 840005aa 240000b4 c0035fd6" t "" "rt_aead_aes128_gcm_hw")
+    ;; Neither the ORR nor the branch may discard any bits of a tag difference.
+    (list "aarch64" "010440f9 240040f9 250440f9 8400052a 240000b4 c0035fd6" nil "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
+    (list "aarch64" "010440f9 240040f9 250440f9 84fc45aa 240000b4 c0035fd6" nil "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
+    (list "aarch64" "010440f9 240040f9 250440f9 840005aa 24000034 c0035fd6" nil "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
+    (list "aarch64" "010440f9 240040f9 250440f9 840005aa 24000036 c0035fd6" nil "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
+    ;; A jump directly to CBZ x4 can bypass the previous instruction's full-width ORR.
+    (list "aarch64" "010440f9 240040f9 250440f9 400000b4 840005aa 240000b4 c0035fd6" nil "conditional branch on secret data" "rt_aead_aes128_gcm_hw")
     (list "aarch64" "0000c03d 2028a14e c0035fd6" nil "secret left in v0")
     (list "aarch64" "0000c03d 2040a14e c0035fd6" nil "secret left in v0")
+    (list "aarch64" "0000c03d 038c65ce 00e4006f c0035fd6" nil "secret left in v3")
+    (list "aarch64" "0000c03d 038c65ce 00e4006f 03e4006f c0035fd6" t "")
+    (list "aarch64" "0000c03d 808c65ce c0035fd6" t "")
+    (list "aarch64" "ff831ff8 c0035fd6" nil "outside the allocated frame")
+    (list "aarch64" "e10340f9 c0035fd6" nil "outside the allocated frame")
+    ;; UBFX x1, x1, #0, #9 bounds a public frame index but cannot declassify a secret operand.
+    (list "aarch64" "ff4308d1 212040d3 e06ba13c 00e4006f ff430891 c0035fd6" t "")
+    (list "aarch64" "010040f9 212040d3 410000b4 c0035fd6 c0035fd6" nil "conditional branch on secret data")
+    ;; Loading a secret ECB schedule word into x1 requires overwriting it before returning.
+    (list "aarch64" "0b0040f9 610140b9 c0035fd6" nil "secret left in x1" "rt_aead_aes128_ecb_hw")
+    (list "aarch64" "0b0040f9 610140b9 010080d2 c0035fd6" t "" "rt_aead_aes128_ecb_hw")
+    (list "aarch64" "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa 280000b4 c0035fd6"
+      t "" "rt_aead_chacha20_avx2")
+    (list "aarch64" "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 1f2003d5 080109aa 280000b4 c0035fd6"
+      nil "conditional branch on secret data" "rt_aead_chacha20_avx2")
     (list "aarch64" "ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6" nil "conditional branch on secret data")
     (list "aarch64" "ff0304d1 021080d2 e20300f9 e1038039 0000c03d e06ba13c 00e4006f e003803d e007803d e00b803d e00f803d e013803d e017803d e01b803d e01f803d e023803d ff030491 c0035fd6" nil "unbounded offset")
     (list "aarch64" "ff4300d1 0000c03d e003803d 00e4006f e003803d e10b8039 ff430091 410000b4 c0035fd6 c0035fd6" t "")

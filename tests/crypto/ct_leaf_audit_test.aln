@@ -7,7 +7,8 @@
 ;;; binaries for x86-64 and aarch64-linux, then requires `alien-ir-verify --ct-leaf` to decode and PASS every leaf
 ;;; symbol: the AES-NI/VAES GCM, AES ECB, fused AVX2 ChaCha20-Poly1305, BMI2 SHA-512, SHA-NI SHA-256, scalar and
 ;;; AVX2 Keccak, AVX2 NTT / NTT-domain product leaves and their probes on x86-64; the AESE/PMULL GCM and ECB, NEON
-;;; ChaCha20, SHA512H and SHA256H leaves and their probes on AArch64. Synthetic machine-code byte streams on both
+;;; ChaCha20-Poly1305, SHA512H, SHA256H, SHA3 Keccak and NEON polynomial leaves and their probes on AArch64.
+;;; Synthetic machine-code byte streams on both
 ;;; architectures (secret branches, secret-indexed loads, divides, unzeroized vector registers and stack slots,
 ;;; unknown opcodes, calls, indirect branches, literal pools, inline data, falling off the end) must FAIL closed,
 ;;; and their zeroized twins must PASS. Prints "CT_LEAF_AUDIT_PASSED <n> checks" or "FAIL: <labels>" (then main
@@ -79,7 +80,8 @@
 ;; Every hand-emitted crypto leaf symbol of the AArch64 fixture.
 (def- a64-leaves () -> (list str)
   (list "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw" "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw"
-        "rt_aead_chacha20_avx2" "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_sha256_blocks_shani"))
+        "rt_aead_chacha20_avx2" "rt_sha512_hw_probe" "rt_sha512_blocks_hw" "rt_pqc_hw_probe" "rt_keccak1x_hw"
+        "rt_sha256_blocks_shani" "rt_ntt_a64" "rt_pqmul_a64"))
 
 ;; "--leaf" arguments for every name.
 (def- leaf-args ((names (list str))) -> (list str)
@@ -102,8 +104,8 @@
          (rd (run (list ivf "--ct-leaf" bin)))
          (f (->> nil
               (chk (fx= (cdr cb) 0) (cat arch " fixture compiles: " (car cb)))
-              (chk (fx= (cdr r) 0) (cat arch " every named leaf passes"))
-              (chk (and (fx= (cdr rd) 0) (str-has (car rd) (cat (str (if a64-p 9 13)) " leaves audited, all pass")))
+              (chk (fx= (cdr r) 0) (cat arch " leaf audit: " (car r)))
+              (chk (and (fx= (cdr rd) 0) (str-has (car rd) (cat (str (len names)) " leaves audited, all pass")))
                 (cat arch " default leaf set passes")))))
     (cons (leaf-lines (car r) arch names f) (fx+ 3 (len names)))))
 

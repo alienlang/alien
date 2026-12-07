@@ -660,7 +660,7 @@
   '(
     ;; Run the fused ChaCha20-Poly1305 hardware leaf on the 88-byte ctx {key, nonce, aad, aad_len, in, in_len, out,
     ;; tag, is_decrypt, otk, hw_flags} whose first 4 words the caller filled: returns 1, or 0 on an open tag mismatch
-    ;; (the leaf wipes the output). The one-time key block is wiped afterwards.
+    ;; (the leaf wipes the output). Dispatch uses bit 2 on x86-64 or bit 6 on AArch64.
     (routine "rt_w1d_cc_aead_hw" ((ctx ptr) (inp i64) (ilen i64) (outp i64) (isdec i64) (otk ptr)) -> (i64)
       (attrs noguard)
       (store i64 ctx 32 inp)
@@ -672,24 +672,8 @@
       (store i64 ctx 80 (call "rt_w1d_aead_hw_flags"))
       (let ((rc i64 (call "rt_aead_chacha20_avx2" (ptr->i64 ctx))))
         (store i64 otk 0 0) (store i64 otk 8 0) (store i64 otk 16 0) (store i64 otk 24 0)
+        (store i64 otk 32 0) (store i64 otk 40 0) (store i64 otk 48 0) (store i64 otk 56 0)
         (ret rc)))
-
-    ;; ChaCha20 XOR from counter 1 for the portable AEAD path: the AArch64 NEON keystream leaf (flags bit 5) takes the
-    ;; 256-byte multiples, the portable block function the rest.
-    (routine "rt_w1d_chacha20_xor_simd" ((kp i64) (np i64) (inp i64) (ilen i64) (outp i64)) -> ()
-      (attrs noguard)
-      (let ((done i64 0))
-        (if (and (>= ilen 256) (!= (and (call "rt_w1d_aead_hw_flags") 32) 0))
-          (let ((ctx ptr (alloca 48)))
-            (store i64 ctx 0 kp)
-            (store i64 ctx 8 np)
-            (store i64 ctx 16 1)
-            (store i64 ctx 24 inp)
-            (store i64 ctx 32 ilen)
-            (store i64 ctx 40 outp)
-            (set! done (call "rt_aead_chacha20_avx2" (ptr->i64 ctx)))))
-        (if (< done ilen)
-          (call-void "rt_w1d_chacha20_xor_sw" kp np (+ 1 (shr done 6)) (+ inp done) (- ilen done) (+ outp done)))))
 
     ;; Fill the first 4 words of an AEAD ctx with the key, nonce and AAD pointers and the AAD length.
     (routine "rt_w1d_cc_ctx_init" ((ctx ptr) (kp i64) (np i64) (ap i64) (alen i64)) -> ()
@@ -722,12 +706,12 @@
                  (op i64 (+ (- (val->i64 out) 2) 16))
                  (otk ptr (alloca 64)))
             (call-void "rt_w1d_chacha20_block_sw" kp np 0 otk)
-            (if (!= (and (call "rt_w1d_aead_hw_flags") 4) 0)
+            (if (!= (and (call "rt_w1d_aead_hw_flags") 68) 0)
               (let ((ctx ptr (alloca 88)))
                 (call-void "rt_w1d_cc_ctx_init" ctx kp np ap alen)
                 (if (== (call "rt_w1d_cc_aead_hw" ctx pp plen op 0 otk) 1) (ret out) (ret (nil)))))
             (if (> plen 0)
-              (call-void "rt_w1d_chacha20_xor_simd" kp np pp plen op))
+              (call-void "rt_w1d_chacha20_xor_sw" kp np 1 pp plen op))
             (call-void "rt_w1d_poly1305_aead" otk ap alen op plen (+ op plen))
             (ret out)))))
 
@@ -756,7 +740,7 @@
                    (otk ptr (alloca 64))
                    (tag ptr (alloca 16)))
               (call-void "rt_w1d_chacha20_block_sw" kp np 0 otk)
-              (if (!= (and (call "rt_w1d_aead_hw_flags") 4) 0)
+              (if (!= (and (call "rt_w1d_aead_hw_flags") 68) 0)
                 (let ((ctx ptr (alloca 88)))
                   (call-void "rt_w1d_cc_ctx_init" ctx kp np ap alen)
                   (if (== (call "rt_w1d_cc_aead_hw" ctx cp clen op 1 otk) 1) (ret out) (ret (nil)))))
@@ -764,7 +748,7 @@
               (if (!= (call "rt_w1d_aead_tag_eq" (ptr->i64 tag) (+ cp clen)) 1)
                 (ret (nil)))
               (if (> clen 0)
-                (call-void "rt_w1d_chacha20_xor_simd" kp np cp clen op))
+                (call-void "rt_w1d_chacha20_xor_sw" kp np 1 cp clen op))
               (ret out))))))
   ))
 
@@ -875,8 +859,8 @@
 ;; Keccak sponge helpers: permutation dispatch, absorb with FIPS 202 pad10*1 plus domain byte, and squeeze.
 (def- xa-air-rt-w1d-keccak-sponge-sw ()
   '(
-    ;; Permute the 200-byte state at stp: the x86-64 scalar leaf `rt_keccak1x_hw` unless ALIEN_NO_HW_PQC=1 (PQC flags
-    ;; bit 2), else the portable constant-time scalar Keccak-f[1600]; both are bit-exact.
+    ;; Permute the 200-byte state at stp: use the native Keccak leaf when PQC flag bit 2 is set (x86-64 scalar
+    ;; or AArch64 FEAT_SHA3), else use the bit-exact portable permutation.
     (routine "rt_w1d_keccak_p" ((stp i64)) -> ()
       (attrs noguard)
       (let ((done i64 0))
@@ -992,8 +976,8 @@
 ;; AVX2 leaf `rt_keccak4x_hw` (x86-64, unless ALIEN_NO_HW_PQC=1), else four portable scalar permutations.
 (def- xa-air-rt-w1d-keccak4-sw ()
   '(
-    ;; Return the cached PQC HW flags (calling `rt_pqc_hw_probe` once): bit 1 = AVX2 Keccak-4x and NTT leaves, bit 2 =
-    ;; scalar Keccak leaf.
+    ;; Cache the PQC dispatch flags: bit 1 enables polynomial leaves (and x86-64 AVX2 Keccak-4x),
+    ;; bit 2 enables the single-state Keccak leaf.
     (routine "rt_w1d_pqc_hw_flags" () -> (i64)
       (attrs noguard)
       (let* ((p ptr (i64->ptr (val->i64 (data "rt_d_pqc_hw_flags"))))
@@ -1842,11 +1826,12 @@
     (routine "rt_aead_aes128_gcm_hw" ((ctx i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 0))
     (routine "rt_aead_aes256_gcm_hw" ((ctx i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 0))
     (routine "rt_aead_chacha20_avx2" ((ctx i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 0))
-    (routine "rt_pqc_hw_probe" ((dummy i64)) -> (i64) (attrs noguard) (ret 1))
+    (routine "rt_pqc_hw_probe" ((dummy i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 1))
     (routine "rt_keccak4x_hw" ((stp i64) (rcp i64)) -> (i64) (attrs noguard) (ret 0))
-    (routine "rt_keccak1x_hw" ((stp i64) (rcp i64)) -> (i64) (attrs noguard) (ret 0))
-    (routine "rt_ntt_avx2" ((vp i64) (mode i64) (zt i64) (aux i64)) -> (i64) (attrs noguard) (ret 0))
-    (routine "rt_pqmul_avx2" ((dp i64) (ap i64) (bp i64) (ctl i64) (asb i64) (zt i64)) -> (i64) (attrs noguard) (ret 0))
+    (routine "rt_keccak1x_hw" ((stp i64) (rcp i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 0))
+    (routine "rt_ntt_avx2" ((vp i64) (mode i64) (zt i64) (aux i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 0))
+    (routine "rt_pqmul_avx2" ((dp i64) (ap i64) (bp i64) (ctl i64) (asb i64) (zt i64)) -> (i64)
+      (attrs noguard noinline a64-aead-hw) (ret 0))
   ))
 
 ;; Complete AEAD routine list merged into `xa-air-rt-w1d-routines`.

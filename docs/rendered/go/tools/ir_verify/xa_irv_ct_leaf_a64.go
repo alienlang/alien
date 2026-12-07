@@ -277,6 +277,12 @@ func xclA64Dpi(w int64) any {
 		}
 	} else if (k == 3) {
 		return xclBad(4, "add/sub immediate with tags")
+	} else if ((k == 6) && (xclAb(w, 29, 3) == 6) && (xclAb(w, 16, 7) == 64) && (xclAb(w, 10, 6) <= 30)) {
+		return vecSet(
+			xclIns(4, 16, xclAz(rd), xclAz(rn), nil, -1, "ubfx lo"),
+			9,
+			alWrap((alWrap(alShl(2, xclAb(w, 10, 6))) - 1)),
+		)
 	} else if (k == 6) {
 		return xclA4(
 			xclAz(rd),
@@ -313,7 +319,13 @@ func xclA64Dpr(w int64) any {
 			}
 		} else if (opc == 3) {
 			return xclA4(alCons(80, xclAz(rd)), xavAppendFast(xclAz(rn), xclAz(rm)), "ands")
-		} else if ((opc == 1) && (nb == 0) && (!(rn == rm)) && (!(rn == 31)) && (!(rm == 31))) {
+		} else if ((opc == 1) &&
+			(nb == 0) &&
+			alTruthy(sh0) &&
+			(xclAb(w, 31, 1) == 1) &&
+			(!(rn == rm)) &&
+			(!(rn == 31)) &&
+			(!(rm == 31))) {
 			return xclVd(xclA4(xclAz(rd), []any{rn, rm}, "orr"))
 		} else {
 			return xclA4(xclAz(rd), xavAppendFast(xclAz(rn), xclAz(rm)), "logic")
@@ -583,7 +595,9 @@ func xclA64Simd(w int64) any {
 		return xclA4([]any{rd}, []any{rd, rn, rm}, "sha256 3-reg")
 	} else if ((w & 4294839296) == 1579681792) {
 		return xclA4([]any{rd}, []any{rd, rn}, "sha256su0")
-	} else if ((w & 4292915200) == 3462430720) {
+	} else if ((w & 4292934656) == 3462433792) {
+		return xclA4([]any{rd}, []any{rn, rm}, "rax1")
+	} else if (((w & 4292931584) == 3462430720) && (xclAb(w, 10, 2) <= 2)) {
 		return xclA4([]any{rd}, []any{rd, rn, rm}, "sha512 3-reg")
 	} else if ((w & 4294963200) == 3468722176) {
 		return xclA4([]any{rd}, []any{rd, rn}, "sha512su0")
@@ -819,8 +833,77 @@ func xclUnitCases() any {
 			"",
 			"rt_aead_aes128_gcm_hw",
 		},
+		[]any{
+			"aarch64",
+			"010440f9 240040f9 250440f9 8400052a 240000b4 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_aes128_gcm_hw",
+		},
+		[]any{
+			"aarch64",
+			"010440f9 240040f9 250440f9 84fc45aa 240000b4 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_aes128_gcm_hw",
+		},
+		[]any{
+			"aarch64",
+			"010440f9 240040f9 250440f9 840005aa 24000034 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_aes128_gcm_hw",
+		},
+		[]any{
+			"aarch64",
+			"010440f9 240040f9 250440f9 840005aa 24000036 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_aes128_gcm_hw",
+		},
+		[]any{
+			"aarch64",
+			"010440f9 240040f9 250440f9 400000b4 840005aa 240000b4 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_aes128_gcm_hw",
+		},
 		[]any{"aarch64", "0000c03d 2028a14e c0035fd6", nil, "secret left in v0"},
 		[]any{"aarch64", "0000c03d 2040a14e c0035fd6", nil, "secret left in v0"},
+		[]any{"aarch64", "0000c03d 038c65ce 00e4006f c0035fd6", nil, "secret left in v3"},
+		[]any{"aarch64", "0000c03d 038c65ce 00e4006f 03e4006f c0035fd6", true, ""},
+		[]any{"aarch64", "0000c03d 808c65ce c0035fd6", true, ""},
+		[]any{"aarch64", "ff831ff8 c0035fd6", nil, "outside the allocated frame"},
+		[]any{"aarch64", "e10340f9 c0035fd6", nil, "outside the allocated frame"},
+		[]any{"aarch64", "ff4308d1 212040d3 e06ba13c 00e4006f ff430891 c0035fd6", true, ""},
+		[]any{
+			"aarch64",
+			"010040f9 212040d3 410000b4 c0035fd6 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+		},
+		[]any{
+			"aarch64",
+			"0b0040f9 610140b9 c0035fd6",
+			nil,
+			"secret left in x1",
+			"rt_aead_aes128_ecb_hw",
+		},
+		[]any{"aarch64", "0b0040f9 610140b9 010080d2 c0035fd6", true, "", "rt_aead_aes128_ecb_hw"},
+		[]any{
+			"aarch64",
+			"ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa 280000b4 c0035fd6",
+			true,
+			"",
+			"rt_aead_chacha20_avx2",
+		},
+		[]any{
+			"aarch64",
+			"ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 1f2003d5 080109aa 280000b4 c0035fd6",
+			nil,
+			"conditional branch on secret data",
+			"rt_aead_chacha20_avx2",
+		},
 		[]any{
 			"aarch64",
 			"ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6",

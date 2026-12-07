@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 122 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1693,6 +1693,14 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64Dproc2Word(3468722176, a1, a2, 0)
 	case alSym("v-rev64"):
 		return xaBeA64Dproc2Word(1310722048, a1, a2, 0)
+	case alSym("v-eor3"):
+		return xaBeA64Dproc3Word(3456106496, a1, a2, a3, a4)
+	case alSym("v-bcax"):
+		return xaBeA64Dproc3Word(3458203648, a1, a2, a3, a4)
+	case alSym("v-rax1"):
+		return xaBeA64Dproc2Word(3462433792, a1, a2, a3)
+	case alSym("v-xar"):
+		return xaBeA64Dproc2ShWord(3464495104, a1, a2, a3, a4)
 	case alSym("v-rev32-h"):
 		return xaBeA64Dproc2Word(1851787264, a1, a2, 0)
 	case alSym("v-shl-s4"):
@@ -1719,6 +1727,34 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64Dproc2Word(3120562176, a1, a2, a3)
 	case alSym("adc"):
 		return xaBeA64Dproc2Word(2583691264, a1, a2, a3)
+	default:
+		return xaBeA64InstWordPq(op, a1, a2, a3, a4)
+	}
+}
+
+// Integer NEON encodings for the two-lane PQC arithmetic.
+// local
+func xaBeA64InstWordPq(op any, a1 any, a2 any, a3 any, a4 any) any {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case alSym("v-uzp1-s4"):
+		return xaBeA64Dproc2Word(1317017600, a1, a2, a3)
+	case alSym("v-rev64-s4"):
+		return xaBeA64Dproc2Word(1319110656, a1, a2, 0)
+	case alSym("v-addp-s4"):
+		return xaBeA64Dproc2Word(1319156736, a1, a2, a3)
+	case alSym("v-umull-s2"):
+		return xaBeA64Dproc2Word(782286848, a1, a2, a3)
+	case alSym("v-smull-s2"):
+		return xaBeA64Dproc2Word(245415936, a1, a2, a3)
+	case alSym("v-shll-s2"):
+		return xaBeA64Dproc2Word(782317568, a1, a2, 0)
+	case alSym("v-sshr"):
+		return xaBeA64VShrWord(251659264, a1, a2, a3, a4)
+	case alSym("v-shl-d2"):
+		return xaBeA64Dproc2Word((1329615872 | alWrap(alShl(xaBeA64ChkU(a3, 63, "shl imm"), 16))), a1, a2, 0)
+	case alSym("v-shl-s2"):
+		return xaBeA64Dproc2Word((253776896 | alWrap(alShl(xaBeA64ChkU(a3, 31, "shl imm"), 16))), a1, a2, 0)
 	default:
 		panic(alCat("Unknown AArch64 opcode: ", alStr(op)))
 	}
