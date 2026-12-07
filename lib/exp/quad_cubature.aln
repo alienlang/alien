@@ -63,6 +63,19 @@
     (axis i64)
     (ok bool))
 
+  ;; Loop-invariant controls of one scalar parallel HCubature run, threaded through its pop, evaluate and push
+  ;; stages so the box heap can stay a single unique buffer updated in place across every batch.
+  (struct HcubParCtl
+    (f QuadNdFn)
+    (d i64)
+    (stride i64)
+    (npts i64)
+    (atol f64)
+    (rtol f64)
+    (cap i64)
+    (max-ev i64)
+    (workers i64))
+
   ;; Evaluated vector-valued child box returned by a pmap-vec worker.
   (struct BoxVecRes
     (c f64-vec)
@@ -86,6 +99,10 @@
 
   ;; Type-refining cast invoked strictly after dynamic runtime representation checks.
   (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; Identity on f64 that hands an integrand's boxed return to the caller as a raw value, so the finiteness checks
+  ;; and orbit sums applied to it do not re-box every intermediate result.
+  (def- rawf ((x f64)) -> f64 x)
 
   ;; Unboxes an already fixnump-verified exact integer to i64.
   (def- to-fx ((x int)) -> i64 (if (fixnump x) (fx+ x 0) 0))
@@ -207,10 +224,10 @@
     (if (fx>= i d) (values s2 s3 best-ax t)
       (let* ((ci (f64-vec-ref c i)) (hi (f64-vec-ref h i)) (ahi (ab hi))
              (d2 (f64* (gm-l2) hi)) (d3 (f64* (gm-l4) hi))
-             (f2p (f (f64-vec-set c i (f64+ ci d2))))
-             (f2m (f (f64-vec-set c i (f64- ci d2))))
-             (f3p (f (f64-vec-set c i (f64+ ci d3))))
-             (f3m (f (f64-vec-set c i (f64- ci d3)))))
+             (f2p (rawf (f (f64-vec-set c i (f64+ ci d2)))))
+             (f2m (rawf (f (f64-vec-set c i (f64- ci d2)))))
+             (f3p (rawf (f (f64-vec-set c i (f64+ ci d3)))))
+             (f3m (rawf (f (f64-vec-set c i (f64- ci d3))))))
         (if (not (and (fin f2p) (fin f2m) (fin f3p) (fin f3m)))
           (values 0.0 0.0 -1 nil)
           (let* ((v2 (f64+ f2p f2m)) (v3 (f64+ f3p f3m)) (two-s1 (f64* 2.0 s1))
@@ -231,8 +248,8 @@
     (if (fx>= j d) (values acc t)
       (let* ((cj (f64-vec-ref c j)) (dj (f64* (gm-l4) (f64-vec-ref h j)))
              (jp (f64+ cj dj)) (jm (f64- cj dj))
-             (pp (f (f64-vec-set cp j jp))) (pm (f (f64-vec-set cp j jm)))
-             (mp (f (f64-vec-set cm j jp))) (mm (f (f64-vec-set cm j jm))))
+             (pp (rawf (f (f64-vec-set cp j jp)))) (pm (rawf (f (f64-vec-set cp j jm))))
+             (mp (rawf (f (f64-vec-set cm j jp)))) (mm (rawf (f (f64-vec-set cm j jm)))))
         (if (not (and (fin pp) (fin pm) (fin mp) (fin mm)))
           (values 0.0 nil)
           (gm-s4-inner f c h cp cm (fx+ j 1) d (f64+ acc (f64+ (f64+ pp pm) (f64+ mp mm))))))))
@@ -256,7 +273,7 @@
   ;; Evaluates all 2^d corner orbit points S5 in Gray-code order (1 coordinate update per corner).
   (def- gm-s5-scalar ((f QuadNdFn) (c f64-vec) (h f64-vec) (pt f64-vec) (step i64) (total i64) (gcur i64) (acc f64))
     -> (values f64 bool)
-    (let ((v (f pt)))
+    (let ((v (rawf (f pt))))
       (if (not (fin v))
         (values 0.0 nil)
         (let ((acc1 (f64+ acc v)) (nxt (fx+ step 1)))
@@ -278,7 +295,7 @@
         (bind ((v f64) (e f64) (ra f64) (sc f64) (ok bool))
           (qk/quad-gk15-raw f1 (f64- c0 h0) (f64+ c0 h0))
           (values v e (if (axis-splittable? c h 0) 0 -1) ok)))
-      (let ((s1 (f c)))
+      (let ((s1 (rawf (f c))))
         (if (not (fin s1))
           (values 0.0 0.0 -1 nil)
           (bind ((s2 f64) (s3 f64) (ax i64) (ok23 bool)) (gm-s23-scalar f c h s1 0 d 0.0 0.0 -1 -1.0 -1.0)
@@ -403,12 +420,6 @@
                                      (f64-vec-ref ,buf (fx+ rb-o# 8)) (f64-vec-ref ,buf (fx+ rb-o# 9))
                                      (f64-vec-ref ,buf (fx+ rb-o# 10)) (f64-vec-ref ,buf (fx+ rb-o# 11))))))))
 
-  ;; Swaps stride-lane records at slots oi and oj inside buf in place.
-  (def- swap-stride ((buf !f64-vec) (oi i64) (oj i64) (k i64) (stride i64)) -> !f64-vec
-    (if (fx>= k stride) buf
-      (let ((vi (f64-vec-ref buf (fx+ oi k))) (vj (f64-vec-ref buf (fx+ oj k))))
-        (swap-stride (f64-vec-set (f64-vec-set buf (fx+ oi k) vj) (fx+ oj k) vi) oi oj (fx+ k 1) stride))))
-
   ;; Copies stride-lane record from os to od inside buf in place.
   (def- move-stride ((buf !f64-vec) (od i64) (os i64) (k i64) (stride i64)) -> !f64-vec
     (if (fx>= k stride) buf
@@ -424,36 +435,40 @@
                      (fx+ off (fx+ (fx* 2 d) 1)) err)
         (fx+ off (fx+ (fx* 2 d) 2)) (f64 ax))))
 
-  ;; Sifts slot pos upward in max-heap keyed by lane (pos*stride + err-off).
-  (def- box-heap-up ((buf !f64-vec) (pos i64) (stride i64) (err-off i64)) -> !f64-vec
-    (if (fx<= pos 0) buf
-      (let ((par (fx/ (fx- pos 1) 2)))
-        (if (f64> (f64-vec-ref buf (fx+ (fx* pos stride) err-off))
-                  (f64-vec-ref buf (fx+ (fx* par stride) err-off)))
-          (box-heap-up (swap-stride buf (fx* pos stride) (fx* par stride) 0 stride) par stride err-off)
-          buf))))
+  ;; Inserts box (c, h, val, err, axis) at the end slot pos of max-heap [0..pos-1] keyed by lane eoff: each parent
+  ;; with a smaller key moves down one record into the hole, then the box is written once into the final hole. The
+  ;; comparisons and the resulting layout are those of writing at pos and sifting up by swaps.
+  (def- box-push ((buf !f64-vec) (pos i64) (d i64) (stride i64) (eoff i64)
+                  (c f64-vec) (h f64-vec) (val f64) (err f64) (ax i64)) -> !f64-vec
+    (let ((par (fx/ (fx- pos 1) 2)))
+      (if (and (fx> pos 0) (f64> err (f64-vec-ref buf (fx+ (fx* par stride) eoff))))
+        (box-push (move-stride buf (fx* pos stride) (fx* par stride) 0 stride) par d stride eoff c h val err ax)
+        (box-write buf pos d stride c h val err ax))))
 
-  ;; Sifts slot pos downward in max-heap [0..sz-1] keyed by lane (pos*stride + err-off).
-  (def- box-heap-down ((buf !f64-vec) (pos i64) (sz i64) (stride i64) (err-off i64)) -> !f64-vec
+  ;; Sifts a hole at slot pos down max-heap [0..sz-1] keyed by lane err-off: while the larger child's key exceeds
+  ;; key (that of the record at lane offset src, outside the heap), that child moves up into the hole; the record
+  ;; then lands once in the final hole, as the swap-based sift-down would leave it.
+  (def- box-hole-down ((buf !f64-vec) (pos i64) (sz i64) (stride i64) (err-off i64) (key f64) (src i64)) -> !f64-vec
     (let* ((l (fx+ (fx* 2 pos) 1)) (r (fx+ l 1)))
-      (if (fx>= l sz) buf
+      (if (fx>= l sz) (move-stride buf (fx* pos stride) src 0 stride)
         (let ((best (if (and (fx< r sz)
                              (f64> (f64-vec-ref buf (fx+ (fx* r stride) err-off))
                                    (f64-vec-ref buf (fx+ (fx* l stride) err-off))))
                       r l)))
-          (if (f64> (f64-vec-ref buf (fx+ (fx* best stride) err-off))
-                    (f64-vec-ref buf (fx+ (fx* pos stride) err-off)))
-            (box-heap-down (swap-stride buf (fx* pos stride) (fx* best stride) 0 stride) best sz stride err-off)
-            buf)))))
+          (if (f64> (f64-vec-ref buf (fx+ (fx* best stride) err-off)) key)
+            (box-hole-down (move-stride buf (fx* pos stride) (fx* best stride) 0 stride) best sz stride err-off key src)
+            (move-stride buf (fx* pos stride) src 0 stride))))))
 
-  ;; Drops root of non-empty box max-heap [0..sz-1] in place.
+  ;; Drops root of non-empty box max-heap [0..sz-1] in place, sifting the last record down from the root hole (its
+  ;; vacated slot keeps a copy, exactly as after the swap-based drop).
   (def- box-heap-drop ((buf !f64-vec) (sz i64) (stride i64) (err-off i64)) -> !f64-vec
     (let ((nsz (fx- sz 1)))
       (if (fx= nsz 0) buf
-        (box-heap-down (move-stride buf 0 (fx* nsz stride) 0 stride) 0 nsz stride err-off))))
+        (let* ((src (fx* nsz stride)) (key (f64-vec-ref buf (fx+ src err-off))))
+          (box-hole-down buf 0 nsz stride err-off key src)))))
 
-  ;; Re-sums scalar values and errors across all n boxes in buf.
-  (def- box-resum-scalar ((buf f64-vec) (i i64) (n i64) (stride i64) (voff i64) (vs f64) (es f64))
+  ;; Re-sums scalar values and errors across all n boxes in buf (borrowed, so a unique heap stays updatable).
+  (def- box-resum-scalar ((buf &f64-vec) (i i64) (n i64) (stride i64) (voff i64) (vs f64) (es f64))
     -> (values f64 f64)
     (if (fx>= i n) (values vs es)
       (let ((off (fx* i stride)))
@@ -465,9 +480,10 @@
   ;; Adaptive Scalar HCubature (Serial & Deterministic Parallel Multi-Box)
   ;; ---------------------------------------------------------------------------
 
-  ;; Verifies convergence by exact re-sum of buf, continuing hcub-loop only if drift exceeds tolerance.
+  ;; Verifies convergence by exact re-sum of buf, continuing hcub-loop on the same unique buffer only if drift
+  ;; exceeds tolerance.
   (def- hcub-check-conv ((f QuadNdFn) (d i64) (stride i64) (npts i64) (atol f64) (rtol f64)
-                         (cap i64) (max-ev i64) (buf f64-vec) (bcap i64) (n1 i64) (nev1 i64))
+                         (cap i64) (max-ev i64) (buf !f64-vec) (bcap i64) (n1 i64) (nev1 i64))
     -> (r/Result qk/QuadResult str)
     (let ((voff (fx* 2 d)))
       (bind ((sv f64) (se f64)) (box-resum-scalar buf 0 n1 stride voff 0.0 0.0)
@@ -477,7 +493,7 @@
           ((or (fx>= n1 cap) (fx> (fx+ nev1 (fx* 2 npts)) max-ev))
            (qk/quad-make-result sv se nev1 n1 nil (if (fx>= n1 cap) 'max-subdiv 'max-evals)))
           (t
-           (hcub-loop f d stride npts atol rtol cap max-ev (f64-vec-scale buf 1.0) bcap n1 nev1 sv se))))))
+           (hcub-loop f d stride npts atol rtol cap max-ev buf bcap n1 nev1 sv se))))))
 
   ;; Main serial adaptive loop bisecting the highest-error box along its 4th-difference axis.
   (def- hcub-loop ((f QuadNdFn) (d i64) (stride i64) (npts i64) (atol f64) (rtol f64) (cap i64) (max-ev i64)
@@ -510,10 +526,8 @@
                          ((bufg !f64-vec) (if grow
                                             (copy-lanes (f64-vec-make (fx* ncap stride) 0.0) 0 buf0 0 0 (fx* (fx- n 1) stride))
                                             buf0))
-                         ((buf1 !f64-vec) (box-heap-up (box-write bufg (fx- n 1) d stride cl h1 vl el axl)
-                                            (fx- n 1) stride eoff))
-                         ((buf2 !f64-vec) (box-heap-up (box-write buf1 n d stride cr h1 vr er axr)
-                                            n stride eoff)))
+                         ((buf1 !f64-vec) (box-push bufg (fx- n 1) d stride eoff cl h1 vl el axl))
+                         ((buf2 !f64-vec) (box-push buf1 n d stride eoff cr h1 vr er axr)))
                     (cond
                       ((fle esum1 ebnd) (hcub-check-conv f d stride npts atol rtol cap max-ev buf2 ncap n1 nev1))
                       ((or (fx>= n1 cap) (fx> (fx+ nev1 (fx* 2 npts)) max-ev))
@@ -564,83 +578,88 @@
                                                      0 d stride c0 h0 v0 e0 ax0)))
                               (hcub-loop f d stride npts atol rtol cap max-ev buf bcap 1 npts v0 e0)))))))))))))))))
 
-  ;; Pops up to bmax splittable boxes from buf, accumulating 2*k child BoxTasks and subtracted totals.
-  (def- pop-par-tasks ((buf !f64-vec) (n i64) (d i64) (stride i64) (bmax i64) (k i64)
-                       (tasks (list BoxTask)) (sub-v f64) (sub-e f64))
-    -> (values f64-vec i64 (list BoxTask) f64 f64 i64)
-    (let* ((voff (fx* 2 d)) (eoff (fx+ voff 1)))
-      (if (or (fx>= k bmax) (fx<= n 0))
-        (values buf n (reverse tasks) sub-v sub-e k)
-        (let ((ax (f64->int (f64-vec-ref buf (fx+ voff 2)))))
-          (if (fx< ax 0)
-            (values buf n (reverse tasks) sub-v sub-e k)
-            (let* ((c0 (read-d buf 0 d))
-                   (h0 (read-d buf d d))
-                   (v0 (f64-vec-ref buf voff)) (e0 (f64-vec-ref buf eoff))
-                   (hh (f64* 0.5 (f64-vec-ref h0 ax))) (ca (f64-vec-ref c0 ax))
-                   (h1 (f64-vec-set h0 ax hh))
-                   (tl (make-boxtask (f64-vec-set c0 ax (f64- ca hh)) h1))
-                   (tr (make-boxtask (f64-vec-set c0 ax (f64+ ca hh)) h1))
-                   ((buf1 !f64-vec) (box-heap-drop buf n stride eoff)))
-              (pop-par-tasks buf1 (fx- n 1) d stride bmax (fx+ k 1)
-                (cons tr (cons tl tasks)) (f64+ sub-v v0) (f64+ sub-e e0))))))))
+  ;; Pops up to bmax splittable boxes from the unique heap buf, accumulating 2*k child BoxTasks and subtracted
+  ;; totals, then hands the batch to par-eval-push (stops early at an unsplittable root).
+  (def- pop-par-tasks ((ctl HcubParCtl) (buf !f64-vec) (n i64) (neval i64) (area f64) (errsum f64)
+                       (bmax i64) (k i64) (tasks (list BoxTask)) (sub-v f64) (sub-e f64))
+    -> (r/Result qk/QuadResult str)
+    (let* ((d (hcubparctl-d ctl)) (stride (hcubparctl-stride ctl)) (voff (fx* 2 d)) (eoff (fx+ voff 1)))
+      (if (or (fx>= k bmax) (fx<= n 0) (fx< (f64->int (f64-vec-ref buf (fx+ voff 2))) 0))
+        (par-eval-push ctl buf n neval area errsum (reverse tasks) sub-v sub-e k)
+        (let* ((ax (f64->int (f64-vec-ref buf (fx+ voff 2))))
+               (c0 (read-d buf 0 d))
+               (h0 (read-d buf d d))
+               (v0 (f64-vec-ref buf voff)) (e0 (f64-vec-ref buf eoff))
+               (hh (f64* 0.5 (f64-vec-ref h0 ax))) (ca (f64-vec-ref c0 ax))
+               (h1 (f64-vec-set h0 ax hh))
+               (tl (make-boxtask (f64-vec-set c0 ax (f64- ca hh)) h1))
+               (tr (make-boxtask (f64-vec-set c0 ax (f64+ ca hh)) h1))
+               ((buf1 !f64-vec) (box-heap-drop buf n stride eoff)))
+          (pop-par-tasks ctl buf1 (fx- n 1) neval area errsum bmax (fx+ k 1)
+            (cons tr (cons tl tasks)) (f64+ sub-v v0) (f64+ sub-e e0))))))
 
-  ;; Pushes evaluated parallel BoxRes children back into buf in exact deterministic index order.
-  (def- push-par-results ((buf !f64-vec) (n i64) (d i64) (stride i64) (res (vec BoxRes))
-                          (i i64) (m i64) (add-v f64) (add-e f64))
-    -> (values f64-vec i64 f64 f64 bool)
+  ;; Evaluates a popped batch on pmap-vec workers (deterministic order) and pushes the children back into buf;
+  ;; an empty batch means every remaining box is unsplittable ('roundoff).
+  (def- par-eval-push ((ctl HcubParCtl) (buf !f64-vec) (n-rem i64) (neval i64) (area f64) (errsum f64)
+                       (tlist (list BoxTask)) (sub-v f64) (sub-e f64) (popped i64))
+    -> (r/Result qk/QuadResult str)
+    (let ((d (hcubparctl-d ctl)) (f (hcubparctl-f ctl)))
+      (if (fx= popped 0)
+        (bind ((sv f64) (se f64)) (box-resum-scalar buf 0 n-rem (hcubparctl-stride ctl) (fx* 2 d) 0.0 0.0)
+          (qk/quad-make-result sv se neval n-rem nil 'roundoff))
+        (let* ((tvec (apply vec tlist))
+               (rvec (pmap-vec
+                       (lambda ((tk BoxTask)) -> BoxRes
+                         (bind ((v f64) (e f64) (ax i64) (ok bool))
+                           (gm7-box-scalar f (boxtask-c tk) (boxtask-h tk) d)
+                           (make-boxres (boxtask-c tk) (boxtask-h tk) v e ax ok)))
+                       tvec)))
+          (push-par-results ctl buf n-rem neval area errsum sub-v sub-e rvec 0 (len rvec) 0.0 0.0)))))
+
+  ;; Pushes evaluated parallel BoxRes children into the unique heap buf in exact deterministic index order, then
+  ;; settles the batch totals in par-batch-done (a non-finite child fails the whole integration).
+  (def- push-par-results ((ctl HcubParCtl) (buf !f64-vec) (n i64) (neval i64) (area f64) (errsum f64)
+                          (sub-v f64) (sub-e f64) (res (vec BoxRes)) (i i64) (m i64) (add-v f64) (add-e f64))
+    -> (r/Result qk/QuadResult str)
     (if (fx>= i m)
-      (values buf n add-v add-e t)
+      (par-batch-done ctl buf n (fx+ neval (fx* m (hcubparctl-npts ctl))) area errsum sub-v sub-e add-v add-e)
       (let ((br (vec-ref res i)))
         (if (not (boxres-ok br))
-          (values buf n 0.0 0.0 nil)
-          (let* ((eoff (fx+ (fx* 2 d) 1))
-                 ((b1 !f64-vec) (box-heap-up (box-write buf n d stride (boxres-c br) (boxres-h br)
-                                               (boxres-val br) (boxres-err br) (boxres-axis br))
-                                  n stride eoff)))
-            (push-par-results b1 (fx+ n 1) d stride res (fx+ i 1) m
+          (r/Err "quad-hcubature-par: non-finite integrand")
+          (let* ((d (hcubparctl-d ctl)) (stride (hcubparctl-stride ctl)) (eoff (fx+ (fx* 2 d) 1))
+                 ((b1 !f64-vec) (box-push buf n d stride eoff (boxres-c br) (boxres-h br)
+                                  (boxres-val br) (boxres-err br) (boxres-axis br))))
+            (push-par-results ctl b1 (fx+ n 1) neval area errsum sub-v sub-e res (fx+ i 1) m
               (f64+ add-v (boxres-val br)) (f64+ add-e (boxres-err br))))))))
 
-  ;; Synchronous batch-parallel HCubature loop using pmap-vec (100% deterministic across 1c and 8c).
-  (def- hcub-par-loop ((f QuadNdFn) (d i64) (stride i64) (npts i64) (atol f64) (rtol f64)
-                       (cap i64) (max-ev i64) (workers i64)
-                       (buf f64-vec) (n i64) (neval i64) (area f64) (errsum f64))
+  ;; Updates the running totals after a batch and either verifies convergence by an exact re-sum or continues.
+  (def- par-batch-done ((ctl HcubParCtl) (buf !f64-vec) (n1 i64) (nev1 i64) (area f64) (errsum f64)
+                        (sub-v f64) (sub-e f64) (add-v f64) (add-e f64)) -> (r/Result qk/QuadResult str)
+    (let* ((atol (hcubparctl-atol ctl)) (rtol (hcubparctl-rtol ctl))
+           (area1 (f64+ area (f64- add-v sub-v)))
+           (esum1 (fmax2 0.0 (f64+ errsum (f64- add-e sub-e))))
+           (ebnd (fmax2 atol (f64* rtol (ab area1)))))
+      (if (fle esum1 ebnd)
+        (bind ((sv f64) (se f64)) (box-resum-scalar buf 0 n1 (hcubparctl-stride ctl) (fx* 2 (hcubparctl-d ctl)) 0.0 0.0)
+          (if (fle se (fmax2 atol (f64* rtol (ab sv))))
+            (qk/quad-make-result sv se nev1 n1 t 'ok)
+            (hcub-par-loop ctl buf n1 nev1 sv se)))
+        (hcub-par-loop ctl buf n1 nev1 area1 esum1))))
+
+  ;; Synchronous batch-parallel HCubature loop using pmap-vec (100% deterministic across 1c and 8c); the heap buffer
+  ;; is threaded uniquely through every stage, so batches update it in place with no per-batch copies.
+  (def- hcub-par-loop ((ctl HcubParCtl) (buf !f64-vec) (n i64) (neval i64) (area f64) (errsum f64))
     -> (r/Result qk/QuadResult str)
-    (let* ((voff (fx* 2 d))
+    (let* ((cap (hcubparctl-cap ctl)) (workers (hcubparctl-workers ctl))
            (rem-boxes (fx- cap n))
-           (rem-ev (fx/ (fx- max-ev neval) (fx* 2 npts)))
+           (rem-ev (fx/ (fx- (hcubparctl-max-ev ctl) neval) (fx* 2 (hcubparctl-npts ctl))))
            (b0 (if (fx< n workers) 1 workers))
            (b1 (if (fx< rem-boxes b0) rem-boxes b0))
            (bmax (if (fx< rem-ev b1) rem-ev b1)))
       (if (fx<= bmax 0)
-        (bind ((sv f64) (se f64)) (box-resum-scalar buf 0 n stride voff 0.0 0.0)
+        (bind ((sv f64) (se f64)) (box-resum-scalar buf 0 n (hcubparctl-stride ctl) (fx* 2 (hcubparctl-d ctl)) 0.0 0.0)
           (qk/quad-make-result sv se neval n nil (if (fx<= rem-boxes 0) 'max-subdiv 'max-evals)))
-        (bind ((buf0 f64-vec) (n-rem i64) (tlist (list BoxTask)) (sub-v f64) (sub-e f64) (popped i64))
-          (pop-par-tasks (f64-vec-scale buf 1.0) n d stride bmax 0 nil 0.0 0.0)
-          (if (fx= popped 0)
-            (bind ((sv f64) (se f64)) (box-resum-scalar buf0 0 n-rem stride voff 0.0 0.0)
-              (qk/quad-make-result sv se neval n-rem nil 'roundoff))
-            (let* ((tvec (apply vec tlist))
-                   (rvec (pmap-vec
-                           (lambda ((tk BoxTask)) -> BoxRes
-                             (bind ((v f64) (e f64) (ax i64) (ok bool))
-                               (gm7-box-scalar f (boxtask-c tk) (boxtask-h tk) d)
-                               (make-boxres (boxtask-c tk) (boxtask-h tk) v e ax ok)))
-                           tvec)))
-              (bind ((buf1 f64-vec) (n1 i64) (add-v f64) (add-e f64) (all-ok bool))
-                (push-par-results (f64-vec-scale buf0 1.0) n-rem d stride rvec 0 (len rvec) 0.0 0.0)
-                (if (not all-ok)
-                  (r/Err "quad-hcubature-par: non-finite integrand")
-                  (let* ((nev1 (fx+ neval (fx* (len rvec) npts)))
-                         (area1 (f64+ area (f64- add-v sub-v)))
-                         (esum1 (fmax2 0.0 (f64+ errsum (f64- add-e sub-e))))
-                         (ebnd (fmax2 atol (f64* rtol (ab area1)))))
-                    (if (fle esum1 ebnd)
-                      (bind ((sv f64) (se f64)) (box-resum-scalar buf1 0 n1 stride voff 0.0 0.0)
-                        (if (fle se (fmax2 atol (f64* rtol (ab sv))))
-                          (qk/quad-make-result sv se nev1 n1 t 'ok)
-                          (hcub-par-loop f d stride npts atol rtol cap max-ev workers buf1 n1 nev1 sv se)))
-                      (hcub-par-loop f d stride npts atol rtol cap max-ev workers buf1 n1 nev1 area1 esum1)))))))))))
+        (pop-par-tasks ctl buf n neval area errsum bmax 0 nil 0.0 0.0))))
 
   ;; Deterministic parallel N-dimensional Genz-Malik cubature (workers in 1..64; bit-exact across core counts).
   (def (quad-hcubature-par a) ((f QuadNdFn) (a f64-vec) (b f64-vec) (atol f64) (rtol f64)
@@ -684,9 +703,9 @@
                           ((fle e0 (fmax2 atol (f64* rtol (ab v0))))
                            (qk/quad-make-result v0 e0 npts 1 t 'ok))
                           (t
-                           (let ((buf (box-write (f64-vec-make (fx* cap stride) 0.0)
-                                        0 d stride c0 h0 v0 e0 ax0)))
-                             (hcub-par-loop f d stride npts atol rtol cap max-ev (to-fx workers)
+                           (let (((buf !f64-vec) (box-write (f64-vec-make (fx* cap stride) 0.0)
+                                                  0 d stride c0 h0 v0 e0 ax0)))
+                             (hcub-par-loop (make-hcubparctl f d stride npts atol rtol cap max-ev (to-fx workers))
                                buf 1 npts v0 e0)))))))))))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -730,8 +749,7 @@
         (bind ((v f64) (e f64) (ax i64) (ok bool)) (gm7-box-scalar f cc ch d)
           (if (not ok)
             (values buf 0.0 0.0 nil)
-            (let (((b1 !f64-vec) (box-heap-up (box-write buf cid d stride cc ch v e ax)
-                                   cid stride (fx+ (fx* 2 d) 1))))
+            (let (((b1 !f64-vec) (box-push buf cid d stride (fx+ (fx* 2 d) 1) cc ch v e ax)))
               (grid-init-heap f a b splits d stride (fx+ cid 1) ncells b1
                 (f64+ area v) (f64+ errsum e))))))))
 

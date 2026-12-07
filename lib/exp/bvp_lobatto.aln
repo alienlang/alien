@@ -62,17 +62,18 @@
   ;; Right interior 5-point Gauss-Lobatto node on [0, 1]: (1 + sqrt(3/7)) / 2.
   (def- lobatto-t3 () -> f64 0.8273268353539886)
 
-  ;; Private unboxed finiteness check for hot loops.
-  (def- finite-f64? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; Private unboxed finiteness check for hot loops, expanded inline (x - x is exactly 0.0 only for finite x).
+  (defmacro finite-f64? (x) `(let ((bl-x# ,x)) (f64= (f64- bl-x# bl-x#) 0.0)))
 
-  ;; Private unboxed magnitude for hot loops.
-  (def- abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Private unboxed magnitude for hot loops, expanded inline as max(x, -x), which compiles to a branchless maxsd
+  ;; instead of a sign branch that mispredicts on mixed-sign data (-0.0 maps to +0.0: callers add it to 1.0).
+  (defmacro abs-f64 (x) `(let* ((bl-a# ,x) (bl-n# (f64- 0.0 bl-a#))) (if (f64> bl-a# bl-n#) bl-a# bl-n#)))
 
-  ;; Private unboxed maximum for hot loops.
-  (def- max-f64 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+  ;; Private unboxed maximum for hot loops, expanded inline.
+  (defmacro max-f64 (a b) `(let ((bl-m# ,a) (bl-n# ,b)) (if (f64> bl-m# bl-n#) bl-m# bl-n#)))
 
-  ;; Private unboxed <= comparison for hot loops.
-  (def- le-f64? ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  ;; Private unboxed <= comparison for hot loops, expanded inline (false if either operand is NaN).
+  (defmacro le-f64? (a b) `(let ((bl-l# ,a) (bl-r# ,b)) (or (f64< bl-l# bl-r#) (f64= bl-l# bl-r#))))
 
   ;; Scans packed f64 lanes [i, n) for any NaN or infinity without cross-module calls.
   (def- vec-fin-loop ((v f64-vec) (i i64) (n i64)) -> bool
@@ -81,9 +82,14 @@
       ((not (finite-f64? (f64-vec-ref v i))) nil)
       (t (vec-fin-loop v (fx+ i 1) n))))
 
-  ;; Fast local finiteness predicate using the AVX2 sum fast path.
+  ;; Fast local finiteness predicate: short vectors (callback states and outputs) are scanned lane by lane, longer
+  ;; ones take the SIMD sum fast path (a finite sum proves every lane finite; otherwise the lanes are scanned).
   (def- vec-fin? ((v f64-vec)) -> bool
-    (if (finite-f64? (f64-vec-sum v)) t (vec-fin-loop v 0 (f64-vec-len v))))
+    (let ((n (f64-vec-len v)))
+      (cond
+        ((fx<= n 8) (vec-fin-loop v 0 n))
+        ((finite-f64? (f64-vec-sum v)) t)
+        (t (vec-fin-loop v 0 n)))))
 
   ;; Scans mesh nodes [i..len-1] verifying finite strictly increasing coordinates and finite widths.
   (def- mesh-mono-loop ((x f64-vec) (i i64) (len-x i64)) -> bool
