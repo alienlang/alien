@@ -373,6 +373,11 @@
   (cond
     ((and (symbolp p) p (not (eq p t)) (not (eq p '_)) (not (and (has sigs p) (vecp (get sigs p)))))
      (put env p ty))
+    ((and (pairp p) (eq (car p) '__xt18a_ty) (pairp (cdr p)) (pairp (cddr p)))
+     (let ((q (cadr p)))
+       (xat9-pattern-types (nth 2 p)
+         (if (and (pairp q) (eq (car q) 'quote) (pairp (cdr q)) (symbolp (cadr q)) (cadr q)) (cadr q) nil) env sigs)))
+    ((and (pairp p) (eq (car p) '__xt18a_rec)) (xat9-t18a-rec-fields (cddr p) (xat9-map-elem ty 2) env sigs))
     ((not (and (pairp p) (symbolp (car p)) (car p) (not (eq (car p) 'quote)))) env)
     (t
      (let* ((raw (get-or sigs (car p) nil))
@@ -381,6 +386,18 @@
             (sol (if sig (xat9-unify (at sig 2) ty vs (map)) (map)))
             (fields (if sig (xat9-subst (at sig 1) vs sol) nil)))
        (xat9-pattern-items (cdr p) fields env sigs)))))
+
+;; Binds Wave-T18A record field subpatterns `(__xt18a_f '(key mode n) sub)` over map value type `vty`.
+(def- xat9-t18a-rec-fields ((fs any) (vty any) (env (map sym any)) (sigs (map sym any))) -> (map sym any)
+  (if (not (pairp fs))
+    env
+    (let* ((f (car fs))
+           (ok (and (pairp f) (eq (car f) '__xt18a_f) (pairp (cdr f)) (pairp (cddr f))))
+           (q (if ok (cadr f) nil))
+           (spec (if (and (pairp q) (pairp (cdr q))) (cadr q) nil))
+           (mode (if (and (pairp spec) (pairp (cdr spec))) (cadr spec) nil))
+           (fty (cond ((null vty) nil) ((eq mode 'req) vty) ((eq mode 'opt) (list '? vty)) (t nil))))
+      (xat9-t18a-rec-fields (cdr fs) vty (if ok (xat9-pattern-types (nth 2 f) fty env sigs) env) sigs))))
 
 ;; Walks a pattern's subpatterns and its instantiated constructor fields in lockstep.
 (def- xat9-pattern-items ((ps any) (ts any) (env (map sym any)) (sigs (map sym any))) -> (map sym any)
@@ -1486,13 +1503,17 @@
             ((and (member h '(cons put map-put list vec values)) (fx<= (xat9-charge-nodes dts 4096) 0))
              (vec "Type error: inferred type exceeds the type size budget" nil st1 -1))
             (sig
-             (let* ((vs (at sig 0))
-                    (sps0 (at sig 1))
+             (let* ((asig (xat9-t15-pick-sig h sig dts expected sigs vars))
+                    (vs (at asig 0))
+                    (sps0 (at asig 1))
                     (sol0 (xat9-unify-list-m sps0 ts vs (map) (at st1 0)))
                     (sps (xat9-subst sps0 vs sol0))
                     (dsps (xat9-deref-list sps (at st1 0) nil))
-                    (sret (xat9-subst (at sig 2) vs (xat9-free-vs-to-any (map-keys vs) sps0 sol0)))
-                    (need-push (and (null pre-ps) (not (and (fx>= (len sig) 4) (xat9-trait-tv-recv-p sps0 dts vs vars)))))
+                    (sret0 (xat9-subst (at asig 2) vs (xat9-free-vs-to-any (map-keys vs) sps0 sol0)))
+                    (t15 (get-or sigs '__xat9_t15_ctx nil))
+                    (sret (if (and (vecp t15) (not (xat9-budget-err-p sret0)))
+                            (xat9-t15-fix-ty sret0 (at t15 0) (at t15 1) (at t15 2) 16) sret0))
+                    (need-push (and (null pre-ps) (not (and (fx>= (len asig) 4) (xat9-trait-tv-recv-p sps0 dts vs vars)))))
                     (serr (or (xat9-budget-err-msg sps) (xat9-budget-err-msg sret)
                               (xat9-budget-err-msg (xat9-budget-err-in dsps)))))
                (if serr
@@ -1501,7 +1522,7 @@
                    (if (at cr 0)
                      cr
                      (let ((st2 (xat9-refine-map-args ts sps (at cr 2)))
-                           (rty (if (and (null (at sig 2)) (fx= (len vs) 0)) 'any sret)))
+                           (rty (if (and (null (at asig 2)) (fx= (len vs) 0)) 'any sret)))
                        (xat9-finish rty expected pos ctx st2 (at cr 3))))))))
             (t
              (let* ((ps (xat9-builtin-params h (xat9-list-len args 0)))
@@ -1626,3 +1647,304 @@
           ((eq eret '__xat9_budget_err) "Type alias expansion size limit exceeded")
           (t (at (xat9-check-body body eret "return" (xat9-bind-types ps nil (map) esigs vars)
                    (vec esigs vars name) (vec (map) 0) 65536) 0)))))))
+
+;;; ---- Wave-T15 multi-parameter and associated-type generic body audit ----
+
+;; True when every symbol in `xs` appears in trait parameter list `tps` (case-insensitive).
+(def- xat9-t15-in-tps-p ((s sym) (tps any)) -> bool
+  (and (pairp tps)
+       (or (and (symbolp (car tps)) (equal (string-downcase (str s)) (string-downcase (str (car tps)))))
+           (xat9-t15-in-tps-p s (cdr tps)))))
+
+;; True when every element of `xs` is a symbol declared in `tps`.
+(def- xat9-t15-all-tps-p ((xs any) (tps any)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((and (symbolp (car xs)) (xat9-t15-in-tps-p (car xs) tps)) (xat9-t15-all-tps-p (cdr xs) tps))
+    (t nil)))
+
+;; Normalizes a `:super` specification into a list of `(Super arg ...)` applications.
+(def- xat9-t15-norm-supers ((sv any) (tps any)) -> (list any)
+  (cond
+    ((and (symbolp sv) (not (null sv))) (list (cons sv tps)))
+    ((and (pairp sv) (pairp (car sv))) sv)
+    ((and (pairp sv) (symbolp (car sv)) (pairp (cdr sv)) (xat9-t15-all-tps-p (cdr sv) tps)) (list sv))
+    ((pairp sv) (xat9-t15-wrap-bare-supers sv tps nil))
+    (t nil)))
+
+;; Wraps bare legacy supertrait names `(Ord Eq)` with the declaring trait's parameter list `tps`.
+(def- xat9-t15-wrap-bare-supers ((xs any) (tps any) (acc (list any))) -> (list any)
+  (if (not (pairp xs))
+    (reverse acc)
+    (xat9-t15-wrap-bare-supers (cdr xs) tps
+      (if (and (symbolp (car xs)) (not (null (car xs)))) (cons (cons (car xs) tps) acc) acc))))
+
+;; Expands bare associated-type references inside a trait's method signature into `(Assoc tparams...)`.
+(def- xat9-t15-expand-bare-assoc ((ty any) (tassocs (map str bool)) (tps any)) -> any
+  (cond
+    ((null ty) nil)
+    ((symbolp ty) (if (has tassocs (string-downcase (str ty))) (cons ty tps) ty))
+    ((not (pairp ty)) ty)
+    ((eq (car ty) 'quote) ty)
+    ((and (symbolp (car ty)) (has tassocs (string-downcase (str (car ty)))))
+     (cons (car ty) (xat9-t15-expand-bare-assoc-list (cdr ty) tassocs tps)))
+    (t (cons (xat9-t15-expand-bare-assoc (car ty) tassocs tps)
+             (xat9-t15-expand-bare-assoc-list (cdr ty) tassocs tps)))))
+
+;; Applies `xat9-t15-expand-bare-assoc` across a list or dotted tail.
+(def- xat9-t15-expand-bare-assoc-list ((xs any) (tassocs (map str bool)) (tps any)) -> any
+  (cond
+    ((null xs) nil)
+    ((not (pairp xs)) (xat9-t15-expand-bare-assoc xs tassocs tps))
+    (t (cons (xat9-t15-expand-bare-assoc (car xs) tassocs tps)
+             (xat9-t15-expand-bare-assoc-list (cdr xs) tassocs tps)))))
+
+;; Extracts raw parameter annotation types in positional order from a method parameter list.
+(def- xat9-t15-raw-param-tys ((ps any) (tassocs (map str bool)) (tps any) (acc (list any))) -> (list any)
+  (if (not (pairp ps))
+    (reverse acc)
+    (xat9-t15-raw-param-tys (cdr ps) tassocs tps
+      (cons (xat9-t15-expand-bare-assoc (xat9-ann (car ps)) tassocs tps) acc))))
+
+;; Parses one trait body into `(vec tassocs assoc-syms supers raw-methods)`.
+(def- xat9-t15-parse-trait-body ((ms any) (tps any) (tassocs (map str bool)) (asyms (list sym))
+                                 (supers (list any)) (rawms (list any))) -> (vec any)
+  (cond
+    ((not (pairp ms)) (vec tassocs (reverse asyms) supers (reverse rawms)))
+    ((and (symbolp (car ms)) (equal (string-downcase (str (car ms))) ":super") (pairp (cdr ms)))
+     (xat9-t15-parse-trait-body (cddr ms) tps tassocs asyms
+       (append supers (xat9-t15-norm-supers (cadr ms) tps)) rawms))
+    ((and (pairp (car ms)) (symbolp (caar ms)) (equal (string-downcase (str (caar ms))) ":type")
+          (pairp (cdar ms)) (symbolp (cadr (car ms))) (not (null (cadr (car ms)))))
+     (let ((asym (cadr (car ms))))
+       (xat9-t15-parse-trait-body (cdr ms) tps (put tassocs (string-downcase (str asym)) t)
+         (cons asym asyms) supers rawms)))
+    (t
+     (let* ((m (car ms))
+            (d (if (and (pairp m) (or (eq (car m) 'def) (eq (car m) 'def-))) (cdr m) m)))
+       (if (and (pairp d) (symbolp (car d)) (car d) (pairp (cdr d)) (pairp (cddr d)))
+         (xat9-t15-parse-trait-body (cdr ms) tps tassocs asyms supers (cons d rawms))
+         (xat9-t15-parse-trait-body (cdr ms) tps tassocs asyms supers rawms))))))
+
+;; Finalizes a trait's method signatures with bare associated types expanded to `(Assoc tparams...)`.
+(def- xat9-t15-fin-methods ((rawms any) (tassocs (map str bool)) (tps any) (acc (list any))) -> (list any)
+  (if (not (pairp rawms))
+    (reverse acc)
+    (let* ((d (car rawms))
+           (ptys (xat9-t15-raw-param-tys (cadr d) tassocs tps nil))
+           (rt (xat9-t15-expand-bare-assoc (xat9-ret (cddr d)) tassocs tps)))
+      (xat9-t15-fin-methods (cdr rawms) tassocs tps (cons (vec (car d) ptys rt) acc)))))
+
+;; Registers every associated type in `asyms` as owned by trait `tlow`.
+(def- xat9-t15-reg-aown ((asyms any) (tlow str) (aown (map str str))) -> (map str str)
+  (if (not (pairp asyms))
+    aown
+    (xat9-t15-reg-aown (cdr asyms) tlow (put aown (string-downcase (str (car asyms))) tlow))))
+
+;; Collects all traits (single-parameter and T15) and their associated-type ownership from top-level forms.
+(def- xat9-t15-collect-traits ((forms any) (tmap (map str any)) (aown (map str str))) -> (pair (map str any) (map str str))
+  (if (not (pairp forms))
+    (cons tmap aown)
+    (let ((f (car forms)))
+      (if (and (pairp f) (eq (car f) 'trait) (pairp (cdr f)) (pairp (cadr f))
+               (symbolp (car (cadr f))) (not (null (car (cadr f)))))
+        (let* ((hdr (cadr f))
+               (tlow (string-downcase (str (car hdr))))
+               (tps (cdr hdr))
+               (bd (xat9-t15-parse-trait-body (cddr f) tps (map) nil nil nil))
+               (ms (xat9-t15-fin-methods (at bd 3) (at bd 0) tps nil)))
+          (xat9-t15-collect-traits (cdr forms)
+            (put tmap tlow (vec tps (at bd 1) (at bd 2) ms))
+            (xat9-t15-reg-aown (at bd 1) tlow aown)))
+        (xat9-t15-collect-traits (cdr forms) tmap aown)))))
+
+;; Builds a lowercase substitution map zipping trait formal parameters `tps` with constraint arguments `args`.
+(def- xat9-t15-zip-lc ((tps any) (args any) (sub (map str any))) -> (map str any)
+  (if (not (and (pairp tps) (pairp args)))
+    sub
+    (xat9-t15-zip-lc (cdr tps) (cdr args)
+      (if (and (symbolp (car tps)) (not (null (car tps))))
+        (put sub (string-downcase (str (car tps))) (car args)) sub))))
+
+;; Substitutes trait parameters case-insensitively through `sub`, preserving quoted data.
+(def- xat9-t15-subst-lc ((ty any) (sub (map str any))) -> any
+  (cond
+    ((null ty) nil)
+    ((symbolp ty) (let ((k (string-downcase (str ty)))) (if (has sub k) (get sub k) ty)))
+    ((not (pairp ty)) ty)
+    ((eq (car ty) 'quote) ty)
+    (t (cons (xat9-t15-subst-lc (car ty) sub) (xat9-t15-subst-lc (cdr ty) sub)))))
+
+;; Instantiates a list of supertrait applications under substitution `sub`.
+(def- xat9-t15-subst-supers ((ss any) (sub (map str any)) (acc (list any))) -> (list any)
+  (if (not (pairp ss))
+    (reverse acc)
+    (xat9-t15-subst-supers (cdr ss) sub (cons (xat9-t15-subst-lc (car ss) sub) acc))))
+
+;; True when `x` is a compound associated-type projection `(Assoc arg ...)` owned in `aown`.
+(def- xat9-t15-proj-p ((x any) (aown (map str str))) -> bool
+  (and (pairp x) (symbolp (car x)) (not (null (car x))) (pairp (cdr x))
+       (has aown (string-downcase (str (car x))))))
+
+;; Expands `:where` constraints into `(cons trait-constraints eq-map)`, closing transitively over `:super`.
+(def- xat9-t15-expand-cs ((work (list any)) (tmap (map str any)) (aown (map str str))
+                          (seen (map str bool)) (tcs (list any)) (eqs (map str any))) -> (pair (list any) (map str any))
+  (if (not (pairp work))
+    (cons (reverse tcs) eqs)
+    (let ((c (car work)) (rem (cdr work)))
+      (cond
+        ((and (pairp c) (eq (car c) '=) (pairp (cdr c)) (pairp (cddr c)))
+         (let ((lhs (cadr c)) (rhs (nth 2 c)))
+           (xat9-t15-expand-cs rem tmap aown seen tcs
+             (cond
+               ((xat9-t15-proj-p lhs aown) (put eqs (xat9-t15-ty-key lhs) rhs))
+               ((xat9-t15-proj-p rhs aown) (put eqs (xat9-t15-ty-key rhs) lhs))
+               (t eqs)))))
+        ((and (pairp c) (symbolp (car c)) (not (null (car c))))
+         (let ((ck (xat9-t15-ty-key c)))
+           (if (has seen ck)
+             (xat9-t15-expand-cs rem tmap aown seen tcs eqs)
+             (let* ((tlow (string-downcase (str (car c))))
+                    (trec (get-or tmap tlow nil))
+                    (extra (if (and (vecp trec) (pairp (at trec 2)))
+                             (xat9-t15-subst-supers (at trec 2) (xat9-t15-zip-lc (at trec 0) (cdr c) (map)) nil)
+                             nil)))
+               (xat9-t15-expand-cs (append extra rem) tmap aown (put seen ck t) (cons c tcs) eqs)))))
+        (t (xat9-t15-expand-cs rem tmap aown seen tcs eqs))))))
+
+;; Registers rigid Skolem variables for every unfixed open associated type implied by trait constraints `tcs`.
+(def- xat9-t15-tc-skolems ((tcs any) (tmap (map str any)) (eqs (map str any)) (aown (map str str))
+                           (bvars (map sym bool)) (vars (map sym bool))) -> (map sym bool)
+  (if (not (pairp tcs))
+    vars
+    (let* ((c (car tcs))
+           (trec (if (and (pairp c) (symbolp (car c))) (get-or tmap (string-downcase (str (car c))) nil) nil)))
+      (xat9-t15-tc-skolems (cdr tcs) tmap eqs aown bvars
+        (if (vecp trec)
+          (xat9-t15-add-assoc-skolems (at trec 1) (cdr c) eqs aown bvars vars)
+          vars)))))
+
+;; Registers Skolem symbols for one trait constraint's associated types when open and not fixed by `eqs`.
+(def- xat9-t15-add-assoc-skolems ((asyms any) (targs any) (eqs (map str any)) (aown (map str str))
+                                  (bvars (map sym bool)) (vars (map sym bool))) -> (map sym bool)
+  (if (not (pairp asyms))
+    vars
+    (let* ((p (cons (car asyms) targs))
+           (fp (xat9-t15-fix-ty p eqs aown bvars 16)))
+      (xat9-t15-add-assoc-skolems (cdr asyms) targs eqs aown bvars
+        (if (and (symbolp fp) (string-eq-at (str fp) 0 "__xat_at_")) (put vars fp t) vars)))))
+
+;; Collects Skolem symbols for any additional open projections occurring inside `stk` (params, return, body).
+(def- xat9-t15-scan-skolems ((stk (list any)) (eqs (map str any)) (aown (map str str))
+                             (bvars (map sym bool)) (vars (map sym bool))) -> (map sym bool)
+  (if (not (pairp stk))
+    vars
+    (let ((x (car stk)) (rem (cdr stk)))
+      (cond
+        ((not (pairp x)) (xat9-t15-scan-skolems rem eqs aown bvars vars))
+        ((eq (car x) 'quote) (xat9-t15-scan-skolems rem eqs aown bvars vars))
+        ((xat9-t15-proj-p x aown)
+         (let* ((fp (xat9-t15-fix-ty x eqs aown bvars 16))
+                (v2 (if (and (symbolp fp) (string-eq-at (str fp) 0 "__xat_at_")) (put vars fp t) vars)))
+           (xat9-t15-scan-skolems (cons (cdr x) rem) eqs aown bvars v2)))
+        (t (xat9-t15-scan-skolems (cons (car x) (cons (cdr x) rem)) eqs aown bvars vars))))))
+
+;; Expands every parameter type in a specialized trait method signature under `sigs` and `vars`.
+(def- xat9-t15-exp-list ((tys any) (sigs (map sym any)) (vars (map sym bool)) (acc (list any))) -> (list any)
+  (if (not (pairp tys))
+    (reverse acc)
+    (xat9-t15-exp-list (cdr tys) sigs vars (cons (xat9-expand (car tys) sigs vars) acc))))
+
+;; Specializes one trait's methods under substitution `sub` and inserts them into `csmap`.
+(def- xat9-t15-spec-methods ((ms any) (sub (map str any)) (sigs (map sym any)) (vars (map sym bool))
+                             (csmap (map sym any))) -> (map sym any)
+  (if (not (pairp ms))
+    csmap
+    (let* ((m (car ms))
+           (mn (at m 0))
+           (ps (xat9-t15-exp-list (xat9-t15-subst-lc (at m 1) sub) sigs vars nil))
+           (rt (xat9-expand (xat9-t15-subst-lc (at m 2) sub) sigs vars))
+           (entry (vec (map) ps rt t)))
+      (xat9-t15-spec-methods (cdr ms) sub sigs vars (put csmap mn (cons entry (get-or csmap mn nil)))))))
+
+;; Specializes every trait constraint in `tcs` into `csmap` (method-sym -> list of specialized sig vectors).
+(def- xat9-t15-spec-tcs ((tcs any) (tmap (map str any)) (sigs (map sym any)) (vars (map sym bool))
+                         (csmap (map sym any))) -> (map sym any)
+  (if (not (pairp tcs))
+    csmap
+    (let* ((c (car tcs))
+           (trec (if (and (pairp c) (symbolp (car c))) (get-or tmap (string-downcase (str (car c))) nil) nil)))
+      (xat9-t15-spec-tcs (cdr tcs) tmap sigs vars
+        (if (vecp trec)
+          (xat9-t15-spec-methods (at trec 3) (xat9-t15-zip-lc (at trec 0) (cdr c) (map)) sigs vars csmap)
+          csmap)))))
+
+;; True when `x` is a `!cap` symbol or non-empty proper list of `!cap` symbols in a def header tail.
+(def- xat9-t15-cap-spec-p ((x any)) -> bool
+  (cond
+    ((and (symbolp x) (not (null x))) (and (fx> (len (str x)) 1) (fx= (byte (str x) 0) 33)))
+    ((pairp x) (xat9-t15-all-caps-p x))
+    (t nil)))
+
+;; True when every element of a proper list is a `!cap` symbol.
+(def- xat9-t15-all-caps-p ((xs any)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    ((and (symbolp (car xs)) (not (null (car xs))) (fx> (len (str (car xs))) 1) (fx= (byte (str (car xs)) 0) 33))
+     (xat9-t15-all-caps-p (cdr xs)))
+    (t nil)))
+
+;; Strips leading `requires`/`ensures`/`decreases` contract clauses from a def body when followed by body forms.
+(def- xat9-t15-strip-contracts ((xs any)) -> any
+  (if (and (pairp xs) (pairp (cdr xs)) (pairp (car xs)) (member (caar xs) '(requires ensures decreases)))
+    (xat9-t15-strip-contracts (cdr xs))
+    xs))
+
+;; Extracts `(cons raw-ret body-exprs)` from a def form tail after its parameter list.
+(def- xat9-t15-split-def-tail ((tail any)) -> (pair any any)
+  (let* ((has-ret (and (pairp tail) (eq (car tail) '->) (pairp (cdr tail))))
+         (ret (if has-ret (cadr tail) nil))
+         (r1 (if has-ret (cddr tail) tail))
+         (r2 (if (and (pairp r1) (pairp (cdr r1)) (xat9-t15-cap-spec-p (car r1))) (cdr r1) r1)))
+    (cons ret (xat9-t15-strip-contracts r2))))
+
+;; Runs the abstract T9C soundness audit on one Wave-T15 constrained generic record `gr`.
+(def- xat9-audit-t15-one ((gr any) (base-sigs (map sym any)) (tmap (map str any)) (aown (map str str))) -> (? str)
+  (let* ((gname (at gr 0))
+         (cs (at gr 3))
+         (f (at gr 4))
+         (hdr (cadr f))
+         (ps (nth 2 f))
+         (tb (xat9-t15-split-def-tail (cdr (cddr f))))
+         (ret (car tb))
+         (body (cdr tb))
+         (bvars (xat9-vars (if (pairp hdr) (cdr hdr) nil) (map)))
+         (ce (xat9-t15-expand-cs cs tmap aown (map) nil (map)))
+         (tcs (car ce))
+         (eqs (cdr ce))
+         (v1 (xat9-t15-tc-skolems tcs tmap eqs aown bvars bvars))
+         (vars (xat9-t15-scan-skolems (list ps ret body) eqs aown bvars v1))
+         (sigs1 (put base-sigs '__xat9_t15_ctx (vec eqs aown bvars))))
+    (->> (xat9-t15-spec-tcs tcs tmap sigs1 vars (map))
+      (put sigs1 '__xat9_t15_csigs)
+      (xat9-audit gname vars ps body ret))))
+
+;; Walks every collected Wave-T15 generic key in `ks`, stopping at the first T9C audit error.
+(def- xat9-audit-t15-loop ((ks any) (gens (map str any)) (base-sigs (map sym any))
+                           (tmap (map str any)) (aown (map str str))) -> (pair bool any)
+  (if (not (pairp ks))
+    (cons t nil)
+    (let ((err (xat9-audit-t15-one (get gens (car ks)) base-sigs tmap aown)))
+      (if err
+        (cons nil err)
+        (xat9-audit-t15-loop (cdr ks) gens base-sigs tmap aown)))))
+
+;; Audits every Wave-T15 multi-parameter and associated-type constrained generic before T15 monomorphization.
+(def xat9-audit-t15-gens ((forms any) (gens (map str any))) -> (pair bool any)
+  (if (fx= (len gens) 0)
+    (cons t nil)
+    (let* ((base-sigs (xat9-signatures forms (map)))
+           (ta (xat9-t15-collect-traits forms (map) (map))))
+      (xat9-audit-t15-loop (map-keys gens) gens base-sigs (car ta) (cdr ta)))))
