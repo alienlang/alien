@@ -254,10 +254,10 @@ A separate `strace -f -c` sample of `udp_mshot 16 160 5` counted 11,425 `recvmms
 
 ### Six-language concurrency and HTTP/1.1 benchmark
 
-The [Wave 12F concurrency scorecard](../bench/acr/conc_bench/README.md) on `d8a53c549` used `W=4` and normal CPU scheduling. All **180 samples** matched their expected checksums with no failures or skips.
+The [six-language concurrency scorecard](../bench/acr/conc_bench/README.md) on `7061532c1` (192-CPU Genoa, `W=4`, median of 5 runs, normal CPU scheduling) verified all **180 samples** with zero failures or skips.
 
-- **Actor workloads:** Alien led on the primary metrics at matched counts: ping-pong (**61.91 ns/hop**), ring (**126.24 ns/hop**, **14,608 KiB** peak RSS), 50,000-actor fan-out (**87.66 ms**, **0.88 KiB/actor**), and churn (**0.47 µs/actor**).
-- **HTTP/1.1 throughput:** Alien led `http_ka` at **499,207.7 req/s**. On `http_ka_varied`, Alien beat C `epoll` (**464,270.3** vs **446,051.6 req/s**) but trailed Rust (**506,197.5 req/s**), for **5/6** wins overall.
+- **Actor workloads:** Alien leads the primary metrics at matched counts: ping-pong (**71.10 ns/hop**), ring (**119.36 ns/hop**, **12,288 KiB** peak RSS), 50,000-actor fan-out (**78.87 ms**, **0.89 KiB/actor**), and churn (**0.44 µs/actor**).
+- **HTTP/1.1 throughput:** Alien leads `http_ka` at **603,146.7 req/s** (beating C `epoll` `596,101.8` and Rust `447,095.8`). On `http_ka_varied`, Alien hits **642,358.9 req/s** (**1.40x** Rust `459,836.2`) and trails only C `epoll` (**668,526.9 req/s**) by 3.9%, for **5/6** wins overall.
 
 ### Protocol and actor scale benchmark
 

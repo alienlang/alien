@@ -8,7 +8,7 @@
 
 # AlienDW User Guide (`exp.dw`)
 
-**AlienDW (`exp.dw`)** is an opt-in, pure-by-default, formally verified columnar analytical warehouse and lakehouse (`lib/exp/dw/`, 47 modules, 39,370 LOC) built directly on Alien. It unifies:
+**AlienDW (`exp.dw`)** is an opt-in, pure-by-default, formally verified columnar analytical warehouse and lakehouse (`lib/exp/dw/`, 47 modules, 40,124 LOC) built directly on Alien. It unifies:
 
 - **Native columnar lakehouse storage (`ALNDW1` / `ALNDWC1`) & direct-on-disk `io_uring` Parquet pushdown**:
   - Immutable Castagnoli CRC32C-checksummed stripes (`<= 65,536` rows per stripe, fixed `2,048`-row vectorized chunks), per-stripe total-order zone maps, and 256-bit split-block Bloom filters (SBBF).
