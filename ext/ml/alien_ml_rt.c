@@ -426,6 +426,9 @@ static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_in
     s->last_use_epoch = st->is_cuda ? (st->comp_epoch ? st->comp_epoch : 1u) : 0u;
     s->is_metal = metal_h != 0;
     s->metal_handle = metal_h;
+    s->is_external = false;
+    s->ext_free_fn = NULL;
+    s->ext_free_ctx = NULL;
     st->active_handles++;
     st->active_bytes += nbytes;
     if (st->active_bytes > st->peak_bytes) st->peak_bytes = st->active_bytes;
@@ -647,7 +650,40 @@ static void rt_free_slot_idx(RtState *st, int slot) {
     if (st->active_bytes >= s->nbytes) st->active_bytes -= s->nbytes;
     else st->active_bytes = 0;
     /* CR1-W3 begin */
-    if (s->is_mmap) {
+    if (s->is_external) {
+        void (*ext_fn)(void *) = s->ext_free_fn;
+        void *ext_ctx = s->ext_free_ctx;
+        bool was_cuda = s->is_cuda;
+        s->is_external = false;
+        s->ext_free_fn = NULL;
+        s->ext_free_ctx = NULL;
+        s->host_ptr = NULL;
+        s->dev_ptr = 0;
+        if (ext_fn) {
+            if (was_cuda && st->is_cuda && st->cu.loaded && !st->cu.is_capturing && st->cu.cuStreamSynchronize) {
+                if (st->cu.cuStreamSynchronize(st->cu.stream) != CUDA_SUCCESS) st->poisoned = true;
+            }
+            if (st->is_inproc) {
+                if (st->n_ext_defers >= st->cap_ext_defers) {
+                    int ncap = st->cap_ext_defers ? st->cap_ext_defers * 2 : 8;
+                    RtExtDefer *nd = (RtExtDefer *)realloc(st->ext_defers, (size_t)ncap * sizeof(RtExtDefer));
+                    if (nd) {
+                        st->ext_defers = nd;
+                        st->cap_ext_defers = ncap;
+                    }
+                }
+                if (st->n_ext_defers < st->cap_ext_defers) {
+                    st->ext_defers[st->n_ext_defers].fn = ext_fn;
+                    st->ext_defers[st->n_ext_defers].ctx = ext_ctx;
+                    st->n_ext_defers++;
+                } else {
+                    ext_fn(ext_ctx);
+                }
+            } else {
+                ext_fn(ext_ctx);
+            }
+        }
+    } else if (s->is_mmap) {
         if (s->host_ptr && s->alloc_bytes > 0) {
             if (s->mmap_writable) {
                 (void)msync(s->host_ptr, s->alloc_bytes, MS_SYNC);
