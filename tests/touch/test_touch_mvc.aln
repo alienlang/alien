@@ -142,11 +142,57 @@
                ((res/Ok _) 0))))
     (+ f1 (+ f2 f3))))
 
+;; Builds one legacy mvc-op SSE frame whose "h" field carries the given raw JSON string body.
+(def- op-frame ((h-json str)) -> str
+  (cat "event: mvc-op\ndata: {\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"update\",\"t\":\"x\",\"h\":\"" h-json "\"}\n\n"))
+
+;; Returns the decoded "h" payload of a parsed mvc-op frame, or a marker that cannot collide with any payload here.
+(def- op-h ((h-json str)) -> str
+  (match (mvc/parse-mvc-sse-frame (op-frame h-json))
+    ((mvc/SyncOp _ _ _ _ _ h) h)
+    (_ "<invalid>")))
+
+;; True iff decode-alienpic-delta returns exactly the body that encode-alienpic-delta serialized.
+(def- delta-round-trip? ((body str)) -> bool
+  (match (mvc/decode-alienpic-delta (mvc/encode-alienpic-delta (mvc/make-alienpicdelta "comment" 7 9 1 body)))
+    ((res/None) nil)
+    ((res/Some d) (equal (mvc/alienpicdelta-body d) body))))
+
+;; R104: every RFC 8259 escape that json/quote-str emits (\b, \f, \u00XX, surrogate pairs) decodes, so decode
+;; inverts encode and producer frames carrying control bytes are not dropped; U+0000 and lone surrogates fail closed.
+(def- test-sse-json-escapes () -> i64 !io
+  (let* ((ff (bytes-byte 12)) (vt (bytes-byte 11))
+         (e-acute (cat (bytes-byte 195) (bytes-byte 169)))
+         (grin (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))))
+    (+ (check (delta-round-trip? (cat "a" ff "b" (bytes-byte 8) "c" vt "d" (bytes-byte 1) "e" (bytes-byte 27)))
+              "decode-alienpic-delta inverts encode-alienpic-delta on control bytes")
+      (+ (check (delta-round-trip? (cat "caf" e-acute " " grin (bytes-byte 127))) "delta round trip keeps UTF-8 and DEL")
+        (+ (check (equal (op-h "a\\fb\\bc") (cat "a" ff "b" (bytes-byte 8) "c")) "SSE h decodes \\f and \\b")
+          (+ (check (equal (op-h "a\\u000bb\\u00E9") (cat "a" vt "b" e-acute)) "SSE h decodes \\u000b and \\u00E9")
+            (+ (check (equal (op-h "\\ud83d\\ude00") grin) "SSE h joins a surrogate pair into UTF-8")
+              (+ (check (equal (op-h "a\\u0000b") "<invalid>") "SSE h rejects escaped NUL")
+                (+ (check (equal (op-h "\\ud83dx") "<invalid>") "SSE h rejects a lone high surrogate")
+                  (+ (check (equal (op-h "\\ude00") "<invalid>") "SSE h rejects a lone low surrogate")
+                    (check (equal (op-h "\\u12g4") "<invalid>") "SSE h rejects malformed \\u hex")))))))))))
+
+;; Repeats s n times.
+(def- rep-str ((s str) (n i64) (acc (list str))) -> str
+  (if (= n 0) (bytes-concat acc) (rep-str s (- n 1) (cons s acc))))
+
+;; R104: exp.mvc.stream emits mvc-op frames for SafeHtml fragments up to 256 KiB (about 1.5 MiB once JSON-escaped),
+;; so frames above the old 64 KiB cap must parse while a 2 MiB frame is still refused.
+(def- test-sse-large-frames () -> i64 !io
+  (let ((big (rep-str "abcdefghij" 10000 nil)) (ctl (rep-str "\\u0001" 200000 nil)))
+    (+ (check (equal (op-h big) big) "SSE accepts a 100 KB producer fragment")
+      (+ (check (= (len (op-h ctl)) 200000) "SSE accepts a 1.2 MB escaped producer fragment")
+        (check (match (mvc/parse-mvc-sse-frame (op-frame (rep-str "a" 2097152 nil))) ((mvc/SyncInvalid _) t) (_ nil))
+               "SSE refuses a 2 MiB frame")))))
+
 ;; Entry point invoked by run_touch_tests.aln --call main.
 (def main () -> i64 !io
   (let ((fails (+ (test-shared-schema-and-changeset)
                  (+ (test-before-actions)
-                   (+ (test-routes) (test-view-macro))))))
+                   (+ (test-routes) (+ (test-view-macro) (+ (test-sse-json-escapes) (test-sse-large-frames))))))))
     (if (= fails 0)
       (progn (print "[PASS] test_touch_mvc: unified exp.mvc.{core,changeset,schema} + routes + view DSL verified") 0)
       (error (cat "[FAIL] test_touch_mvc: " (cat (str fails) " failure(s)"))))))

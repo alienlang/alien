@@ -68,9 +68,34 @@
        (and lu h (r/err-p (o/vib-unbalance-orbit s (f64sqrt 7.0) 0 1 0 1 0.01 0.0 l))
             (r/ok-p (o/vib-unbalance-orbit s (f64* 1.000001 (f64sqrt 7.0)) 0 1 0 1 0.01 0.0 l)))))))
 
-;; Reports all four independent outcomes even when running on the pre-fix implementation.
+;; Writes x on the diagonal of an n x n zero matrix.
+(def- diag ((n i64) (x f64) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx= i n) out (diag n x (f64-vec-set out (fx+ (fx* i n) i) x) (fx+ i 1))))
+
+;; Requires every pole to sit on the exact conjugate pair re +/- i wd.
+(def- on-pair? ((p f64-vec) (re f64) (wd f64) (i i64)) -> bool
+  (or (fx>= i (len p))
+      (and (f64< (f64* (f64- (f64-vec-ref p i) re) (f64- (f64-vec-ref p i) re)) 1.0e-26)
+           (f64< (f64* (f64- (f64* (f64-vec-ref p (fx+ i 1)) (f64-vec-ref p (fx+ i 1))) (f64* wd wd))
+                       (f64- (f64* (f64-vec-ref p (fx+ i 1)) (f64-vec-ref p (fx+ i 1))) (f64* wd wd))) 1.0e-26)
+           (on-pair? p re wd (fx+ i 2)))))
+
+;; n decoupled identical copies of m s^2 + d s + k give one semisimple conjugate pair of multiplicity n.
+(def- iso-case? ((n i64) (m f64) (d f64) (k f64) (l v/VibLimits)) -> bool
+  (let ((nn (fx* n n)))
+    (match (v/vib-state-modes (diag n m (f64-vec-make nn 0.0) 0) (diag n d (f64-vec-make nn 0.0) 0)
+             (diag n k (f64-vec-make nn 0.0) 0) n l)
+      ((r/Err _) nil)
+      ((r/Ok q) (on-pair? (v/vibmodes-poles q) (f64/ (f64- 0.0 d) (f64* 2.0 m))
+                  (f64/ (f64sqrt (f64- (f64* 4.0 (f64* m k)) (f64* d d))) (f64* 2.0 m)) 0)))))
+
+;; R104: repeated semisimple roots certify instead of failing as split Francis QR poles.
+(def- isotropic? ((l v/VibLimits)) -> bool
+  (and (iso-case? 4 3.0 0.1 4.0 l) (iso-case? 6 1.0 0.5 1.0 l) (iso-case? 7 1.0 0.5 1.0 l)))
+
+;; Reports all five independent outcomes even when running on the pre-fix implementation.
 (def main () -> str
   (let* ((l (v/vib-default-limits)) (m (modal-scales? l)) (c (free-free? l)) (u (singular? l))
-         (b (r/err-p (f/vib-half-power-damping 0.99 1.0 1.72))))
+         (b (r/err-p (f/vib-half-power-damping 0.99 1.0 1.72))) (iso (isotropic? l)))
     (cat "VIB_REVIEW modal=" (str m) " free-free=" (str c) " singular=" (str u) " bandwidth=" (str b)
-      (if (and m c u b) " ALL_TESTS_PASSED" " REGRESSION"))))
+      " isotropic=" (str iso) (if (and m c u b iso) " ALL_TESTS_PASSED" " REGRESSION"))))
