@@ -28,7 +28,9 @@ extern "C" {
 #define RT_DLPACK_RUN_NO_CGRAPH 2u /* Force eager execution without CUDA Graph capture/replay. */
 
 /* Caller-owned contiguous buffer descriptor passed to alien_ml_dlpack_plan_run_ptrs().
- * On CUDA sessions dev_ptr is a CUdeviceptr; on CPU sessions it is (uint64_t)(uintptr_t)host_ptr. */
+ * On CUDA sessions dev_ptr is a CUdeviceptr; on CPU sessions it is (uint64_t)(uintptr_t)host_ptr.
+ * A non-empty buffer must be aligned to its element size (as for every pointer this API accepts:
+ * wrap_cuda, rebind_cuda and from_dlpack too); a misaligned one fails with RT_FFI_E_INVAL. */
 typedef struct {
     uint64_t dev_ptr;
     int64_t numel;
