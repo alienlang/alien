@@ -4128,9 +4128,10 @@ func xaTrLows(xs any, acc any) any {
 }
 
 // Constraint slot of a blanket-impl coherence record: one `("<tparam>" "<trait>" ...)` entry per constrained type
-// parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none).
+// parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none). The walk
+// stops at `:where`: a constraint there names its trait first, and the impl's transported templates carry it.
 func xaTrBimplCons(xs any, acc any) any {
-	if (pairp(xs) == nil) {
+	if ((pairp(xs) == nil) || alTruthy(xaTrefWhereKwP(alHead(xs)))) {
 		return reverse(acc)
 	} else {
 		e := func() any { if (pairp(alHead(xs)) && alTruthy(xaProperListP(alHead(xs)))) { return xaTrLows(alHead(xs), nil) }; return nil }()

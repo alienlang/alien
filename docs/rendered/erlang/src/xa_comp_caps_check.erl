@@ -4103,9 +4103,10 @@ xa_tr_lows(Xs, Acc) ->
     end.
 
 %% Constraint slot of a blanket-impl coherence record: one `("<tparam>" "<trait>" ...)` entry per constrained type
-%% parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none).
+%% parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none). The walk
+%% stops at `:where`: a constraint there names its trait first, and the impl's transported templates carry it.
 xa_tr_bimpl_cons(Xs, Acc) ->
-    case al_null((is_list(Xs) andalso Xs =/= [])) of
+    case (al_null((is_list(Xs) andalso Xs =/= [])) orelse al_truthy(xa_tref_where_kw_p(al_car(Xs)))) of
         true -> lists:reverse(Acc);
         false ->
             E = case (al_pairp(al_car(Xs)) andalso al_truthy(xa_proper_list_p(al_car(Xs)))) of

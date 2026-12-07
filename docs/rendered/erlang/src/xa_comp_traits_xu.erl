@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 112 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 116 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_trxu_tdef_name/2, xa_trxu_tdef_name_p/1, xa_trxu_head/1, xa_trxu_pimpl_head_p/1, xa_trxu_tdef_head_p/1, xa_trxu_meta_p/1, xa_trxu_own_traits/2, xa_trxu_pass_a_post/2, xa_trxu_tdef_traits/4, xa_trxu_tdef_methods/5, xa_trxu_tdef_def/4, xa_trxu_drop_tdefs/2, xa_trxu_has_tdefs_p/1, xa_trxu_strip_tdefs/1, xa_trxu_maybe_form_p/2, xa_trxu_any_dmethod_p/1, xa_trxu_spec_table/2, xa_trxu_local_pimpls/3, xa_trxu_pp_recs/3, xa_trxu_p_rec/4, xa_trxu_pub_ivars/2, xa_trxu_pick_defs/3, xa_trxu_bimpl_names/4, xa_trxu_roots_closure/4, xa_trxu_defs_stk/2, xa_trxu_group_links/3, xa_trxu_group_frees/3, xa_trxu_plan_pimpls/8, xa_trxu_refusal/1, xa_trxu_plan_tdefs/7, xa_trxu_plan_xu/6, xa_trxu_seed_tdef/2, xa_trxu_inherit_x/9, xa_trxu_fwd_mrec/2, xa_trxu_param_syms/2, xa_trxu_tdef_known_p/3, xa_trxu_norm_recs/2, xa_trxu_norm_defs/4, xa_trxu_seed_b/2, xa_trxu_owners/3, xa_trxu_seed_pimpl/2, xa_trxu_seed_p1/4, xa_trxu_sym_list_p/1, xa_trxu_seed_pp/3, xa_trxu_split_pp/4, xa_trxu_pimpl_refusal/3, xa_trxu_refused/3, xa_trxu_gen_owner/2, xa_trxu_tname_p/1, xa_trxu_comp_p/1, xa_trxu_comp_loop/3, xa_trxu_owner_p/1, xa_trxu_ivars_p/2, xa_trxu_strs_p/1, xa_trxu_targets_p/1, xa_trxu_bdef_p/2, xa_trxu_bdefs_p/3, xa_trxu_links_p/2, xa_trxu_valid_meta_p/1, xa_trxu_meth_p/1, xa_trxu_iface_inh/3, xa_trxu_inh_walk/4, xa_trxu_find_trait_meta/2, xa_trxu_tdef_methods_of/3, xa_trxu_xinh_stubs/4, xa_trxu_xinh_loop/8, xa_trxu_xinh_stub/4, xa_trxu_stub_params/4, xa_trxu_subst/3, xa_trxu_subst1/3, xa_trxu_bind_of/2, xa_trxu_metas_inh/4, xa_trxu_meta_inh/3, xa_trxu_defaulted_of/3, xa_trxu_form_defaults/2, xa_trxu_mangled_pfx/1, xa_trxu_add_inh/4, xa_trxu_gid_ctx/4, xa_trxu_gid/4, xa_trxu_gen_list/5, xa_trxu_gen_set/2, xa_trxu_ref_map/3, xa_trxu_mentions/3, xa_trxu_reach/3, xa_trxu_push_new/3, xa_trxu_add_all/2, xa_trxu_group_loop/4, xa_trxu_all_gen/2, xa_trxu_scc_members/5, xa_trxu_group_put/2, xa_trxu_order/1, xa_trxu_order_keys/3, xa_trxu_order_vals/3, xa_trxu_anon/3, xa_trxu_replace/5, xa_trxu_delim_p/2, xa_trxu_group_text/4, xa_trxu_index_refs/3, xa_trxu_group_assign/4, xa_trxu_tnames_p/1, xa_trxu_ivar_names/2, xa_trxu_ivars_in_p/2, xa_trxu_targets_comp/3, xa_trxu_pimpl_shape_ok_p/3, xa_trxu_pub_recs/4, xa_trxu_chk_pub_link/3, xa_trxu_seed_sigs/3, xa_trxu_seed_sig/4, xa_trxu_stub_sig/2, xa_trxu_plain_hdr_p/1, xa_trxu_hdr_names/2, xa_trxu_xf_ty/4]).
+-export([xa_trxu_tdef_name/2, xa_trxu_tdef_name_p/1, xa_trxu_head/1, xa_trxu_pimpl_head_p/1, xa_trxu_tdef_head_p/1, xa_trxu_meta_p/1, xa_trxu_own_traits/2, xa_trxu_pass_a_post/2, xa_trxu_tdef_traits/4, xa_trxu_tdef_methods/5, xa_trxu_tdef_def/4, xa_trxu_drop_tdefs/2, xa_trxu_has_tdefs_p/1, xa_trxu_strip_tdefs/1, xa_trxu_maybe_form_p/2, xa_trxu_any_dmethod_p/1, xa_trxu_spec_table/2, xa_trxu_local_pimpls/3, xa_trxu_pp_recs/3, xa_trxu_p_rec/4, xa_trxu_pub_ivars/2, xa_trxu_pick_defs/3, xa_trxu_bimpl_names/4, xa_trxu_roots_closure/4, xa_trxu_defs_stk/2, xa_trxu_group_links/3, xa_trxu_group_frees/3, xa_trxu_plan_pimpls/8, xa_trxu_refusal/1, xa_trxu_plan_tdefs/7, xa_trxu_plan_xu/6, xa_trxu_seed_tdef/2, xa_trxu_inherit_x/9, xa_trxu_fwd_mrec/2, xa_trxu_param_syms/2, xa_trxu_tdef_known_p/3, xa_trxu_norm_recs/2, xa_trxu_norm_defs/4, xa_trxu_seed_b/2, xa_trxu_owners/3, xa_trxu_seed_pimpl/2, xa_trxu_seed_p1/4, xa_trxu_sym_list_p/1, xa_trxu_seed_pp/3, xa_trxu_find_old_pimpl/3, xa_trxu_seed_pp_old/3, xa_trxu_split_pp/4, xa_trxu_pimpl_refusal/3, xa_trxu_refused/3, xa_trxu_gen_owner/2, xa_trxu_tname_p/1, xa_trxu_comp_p/1, xa_trxu_comp_loop/3, xa_trxu_owner_p/1, xa_trxu_ivars_p/2, xa_trxu_strs_p/1, xa_trxu_targets_p/1, xa_trxu_bdef_p/2, xa_trxu_bdefs_p/3, xa_trxu_links_p/2, xa_trxu_valid_meta_p/1, xa_trxu_meth_p/1, xa_trxu_iface_inh/3, xa_trxu_inh_walk/4, xa_trxu_find_trait_meta/2, xa_trxu_tdef_methods_of/3, xa_trxu_xinh_stubs/4, xa_trxu_xinh_sigma/2, xa_trxu_impl_sigma/2, xa_trxu_xinh_loop/9, xa_trxu_xinh_stub/5, xa_trxu_stub_params/5, xa_trxu_subst/3, xa_trxu_subst1/3, xa_trxu_bind_of/2, xa_trxu_metas_inh/4, xa_trxu_meta_inh/3, xa_trxu_defaulted_of/3, xa_trxu_form_defaults/2, xa_trxu_mangled_pfx/1, xa_trxu_add_inh/4, xa_trxu_gid_ctx/4, xa_trxu_gid/4, xa_trxu_gen_list/5, xa_trxu_gen_set/2, xa_trxu_ref_map/3, xa_trxu_mentions/3, xa_trxu_reach/3, xa_trxu_push_new/3, xa_trxu_add_all/2, xa_trxu_group_loop/4, xa_trxu_all_gen/2, xa_trxu_scc_members/5, xa_trxu_group_put/2, xa_trxu_order/1, xa_trxu_order_keys/3, xa_trxu_order_vals/3, xa_trxu_anon/3, xa_trxu_replace/5, xa_trxu_delim_p/2, xa_trxu_group_text/4, xa_trxu_index_refs/3, xa_trxu_group_assign/4, xa_trxu_tnames_p/1, xa_trxu_ivar_names/2, xa_trxu_ivars_in_p/2, xa_trxu_targets_comp/3, xa_trxu_pimpl_shape_ok_p/3, xa_trxu_pub_recs/4, xa_trxu_chk_pub_link/3, xa_trxu_seed_sigs/3, xa_trxu_seed_sig/4, xa_trxu_stub_sig/2, xa_trxu_plain_hdr_p/1, xa_trxu_hdr_names/2, xa_trxu_xf_ty/4]).
 
 %% Name of the template one default method of a trait is published under: the shared naming contract's z-encoded
 %% trait and method base name, in the reserved `__xat_` namespace no source definition can take.
@@ -100,17 +100,16 @@ xa_trxu_tdef_methods(Recs, Tlow, Trec, Defs, Infos) ->
     end.
 
 %% The default-method template of one method record: a constrained generic over the trait's own parameters (`(a T)`
-%% for one parameter, `a b :where (T a b)` for several), with the method's parameters, return type, capability
-%% clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
+%% for one parameter, `a b :where (T a b)` for several or when the trait declares effect parameters, which then
+%% follow its type parameters, `a !e :where (T a !e)`, as rule 10 requires), with the method's parameters, return
+%% type, capability clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
 xa_trxu_tdef_def(Nm, Tlow, Trec, Mrec) ->
     Tps = xa_trmp_trec_tps(Trec),
-    Hdr = case al_null(al_cdr(Tps)) of
+    Eps = xa_tref_trec_eps(Trec),
+    Vs = xa_append_fast(xa_tr_syms(Tps, nil), xa_tref_sym_list(Eps, nil)),
+    Hdr = case (al_null(al_cdr(Tps)) andalso (Eps =:= nil orelse Eps =:= [])) of
         true -> [al_sym(Nm), [al_sym(al_car(Tps)), al_sym(Tlow)]];
-        false ->
-            xa_append_fast(
-                al_cons(al_sym(Nm), xa_tr_syms(Tps, nil)),
-                [al_sym(":where"), al_cons(al_sym(Tlow), xa_tr_syms(Tps, nil))]
-            )
+        false -> xa_append_fast(al_cons(al_sym(Nm), Vs), [al_sym(":where"), al_cons(al_sym(Tlow), Vs)])
     end,
     Ps = xa_tr_default_params(al_nth(2, Mrec), nil, nil, nil),
     Cap = xa_tr_default_caps(al_nth(4, Mrec)),
@@ -576,7 +575,7 @@ xa_trxu_seed_pimpl(R, Ctx) ->
     case (Trec =:= nil orelse Trec =:= []) of
         true -> Ctx;
         false -> case al_truthy(xa_trmp_mp_trec_p(Trec)) of
-            true -> xa_trxu_seed_pp(Tlow, al_nth(2, R), Ctx);
+            true -> xa_trxu_seed_pp(Tlow, R, Ctx);
             false -> xa_trxu_seed_p1(Tlow, al_nth(3, R), al_nth(4, R), Ctx)
         end
     end.
@@ -610,11 +609,13 @@ xa_trxu_sym_list_p(Xs) ->
         end
     end.
 
-%% Wave-T15 path: gives the seeded `pp:` record whose patterns mangle to `comp` its component (making it
-%% instantiable), re-registering it through `xa-trmp-reg-pimpl` so a single-parameter trait gets its `p:` twin. A
-%% trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
-%% transport is left unused there; for a sibling trait a transport without its impl record is malformed.
-xa_trxu_seed_pp(Tlow, Comp, Ctx) ->
+%% Wave-T15 path: the seeded `pp:` record whose patterns mangle to the transport's component gets that component
+%% (making it instantiable) and is re-registered through `xa-trmp-reg-pimpl`, so a single-parameter trait gets its `p:`
+%% twin. A trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
+%% transport is left unused there. For a sibling trait, a pure impl its unit published as the 5-slot Wave-T11 record
+%% seeds its record from the transport (`xa-trxu-seed-pp-old`); a transport without any impl record is malformed.
+xa_trxu_seed_pp(Tlow, R, Ctx) ->
+    Comp = al_nth(2, R),
     Old = xa_avl_get(("pp:" ++ Tlow), Ctx),
     Sp = xa_trxu_split_pp(
         case (Old =:= nil orelse Old =:= []) of
@@ -626,23 +627,68 @@ xa_trxu_seed_pp(Tlow, Comp, Ctx) ->
         nil
     ),
     Ifm = xa_avl_get(" ?ifm", Ctx),
-    case (al_null(al_car(Sp)) andalso
-        al_null(xa_trxu_find_trait_meta(
-            Tlow,
-            case (Ifm =:= nil orelse Ifm =:= []) of
-                true -> nil;
-                false -> al_cdr(Ifm)
-            end
-        ))) of
+    Ms = case (Ifm =:= nil orelse Ifm =:= []) of
+        true -> nil;
+        false -> al_cdr(Ifm)
+    end,
+    case (al_null(al_car(Sp)) andalso al_null(xa_trxu_find_trait_meta(Tlow, Ms))) of
         true -> Ctx;
-        false -> case al_null(al_car(Sp)) of
-            true -> error(("Impl error: parameterized impl record of trait " ++ (Tlow ++ " has no matching impl record")));
-            false -> Rec = al_car(Sp),
-            xa_trmp_reg_pimpl(
-                [Tlow, Tlow, al_nth(0, Rec), al_nth(5, Rec), al_nth(2, Rec), al_nth(1, Rec), al_nth(3, Rec), Comp],
-                xa_avl_put(("pp:" ++ Tlow), al_cdr(Sp), Ctx)
-            )
+        false -> case (al_null(al_car(Sp)) andalso
+            al_truthy(xa_trxu_find_old_pimpl(Tlow, xa_tr_bimpl_chead(al_car(al_nth(3, R))), Ms))) of
+            true -> xa_trxu_seed_pp_old(Tlow, R, Ctx);
+            false -> case al_null(al_car(Sp)) of
+                true -> error(("Impl error: parameterized impl record of trait " ++ (Tlow ++ " has no matching impl record")));
+                false -> Rec = al_car(Sp),
+                xa_trmp_reg_pimpl(
+                    [Tlow, Tlow, al_nth(0, Rec), al_nth(5, Rec), al_nth(2, Rec), al_nth(1, Rec), al_nth(3, Rec), Comp],
+                    xa_avl_put(("pp:" ++ Tlow), al_cdr(Sp), Ctx)
+                )
+            end
         end
+    end.
+
+%% The 5-slot Wave-T11 `__xa_impl_meta` record a sibling published for a parameterized impl of `tlow` at the
+%% constructor `chead`, among interface metas, or nil.
+xa_trxu_find_old_pimpl(Tlow, Chead, Ifm) ->
+    case ((Chead =:= nil orelse Chead =:= []) orelse al_null((is_list(Ifm) andalso Ifm =/= []))) of
+        true -> nil;
+        false -> case ((xa_trxu_head(al_car(Ifm)) =:= "__xa_impl_meta") andalso
+            (xa_list_len(al_car(Ifm)) =:= 5) andalso
+            (al_nth(1, al_car(Ifm)) =:= Tlow) andalso
+            (al_nth(2, al_car(Ifm)) =:= Chead)) of
+            true -> al_car(Ifm);
+            false -> xa_trxu_find_old_pimpl(Tlow, Chead, al_cdr(Ifm))
+        end
+    end.
+
+%% Seeds the `pp:` record of a sibling's pure parameterized impl of a Wave-T15 trait, which its unit, not seeing the
+%% trait, published as the effect-free 5-slot Wave-T11 record that `xa-tr-seed-impl` skips (`xa-trmp-seed-note-old`
+%% covers the concrete case): the transport's one target `(C v ...)`, whose arguments must be exactly its impl
+%% variables, becomes the `(k c v ...)` pattern a local impl yields, instantiable at the transport's component and
+%% joined to the overlap check. No `pe:` record is written, so `xa-tref-inst-effs` reads every instance as pure.
+xa_trxu_seed_pp_old(Tlow, R, Ctx) ->
+    Targets = al_nth(3, R),
+    Ty = al_car(Targets),
+    Ivars = al_nth(4, R),
+    Vs = case (is_list(Ty) andalso Ty =/= []) of
+        true -> xa_tr_lows(al_cdr(Ty), nil);
+        false -> nil
+    end,
+    Pats = [[k | al_cons(xa_tr_bimpl_chead(Ty), Vs)]],
+    Tydisp = xa_tr_ty_show(Ty),
+    case (al_pairp(al_cdr(Targets)) orelse
+        (Vs =:= nil orelse Vs =:= []) orelse
+        al_null(xa_trxu_sym_list_p(al_cdr(Ty))) orelse
+        al_null((xa_list_len(Vs) =:= xa_list_len(Ivars))) orelse
+        al_null(xa_trmp_all_in_p(xa_trxu_ivar_names(Ivars, nil), Vs)) orelse
+        al_null((xa_trmp_patterns_comp(Pats, nil) =:= al_nth(2, R)))) of
+        true -> error(("Impl error: malformed parameterized impl record of trait " ++ Tlow));
+        false ->
+            _Ov = xa_trmp_chk_overlap(Pats, Tydisp, Tlow, xa_trmp_ip_of(Tlow, Ctx)),
+            xa_trmp_reg_pimpl(
+                [Tlow, Tlow, Pats, Targets, Tydisp, Ivars, nil, al_nth(2, R)],
+                xa_trmp_note_ip(Tlow, Pats, Tydisp, Ctx)
+            )
     end.
 
 %% Splits a `pp:` list into `(matching-seeded-record . others)`.
@@ -1103,14 +1149,45 @@ xa_trxu_xinh_stubs(F, H, Tlow, Ifm) ->
                 false -> xa_tr_zenc(xa_tr_tyname(al_nth(1, H)))
             end,
             Have = xa_trmp_iface_methods(Body, Tlow, Comp, nil, nil),
+            Sg = xa_trxu_xinh_sigma(
+                F,
+                case al_truthy(Mp) of
+                    true -> xa_nth_safe(8, Tm);
+                    false -> nil
+                end
+            ),
             case (Comp =:= nil orelse Comp =:= []) of
                 true -> nil;
-                false -> xa_trxu_xinh_loop(al_nth(4, Tm), Dms, Have, Tlow, Comp, Env, Bm, nil)
+                false -> xa_trxu_xinh_loop(al_nth(4, Tm), Dms, Have, Tlow, Comp, Env, Bm, Sg, nil)
             end
     end.
 
+%% Effect substitution of the inherited stubs of a concrete impl: each effect parameter of the trait's meta2 `:eff`
+%% slot `s` bound to the impl's effect argument (pure when omitted), or nil for a trait without effect parameters.
+xa_trxu_xinh_sigma(F, S) ->
+    xa_trxu_impl_sigma(
+        F,
+        case (is_list(S) andalso S =/= []) of
+            true -> al_nth(1, S);
+            false -> nil
+        end
+    ).
+
+%% Effect substitution of a concrete impl `f` of a trait with the effect parameters `eps` (`"!e"` strings in header
+%% order), read from the impl form alone: the substitution `xa-tref-impl-eff` builds in Pass A, nil without any.
+xa_trxu_impl_sigma(F, Eps) ->
+    case (is_list(Eps) andalso Eps =/= []) of
+        true ->
+            xa_tref_mk_sigma(
+                Eps,
+                xa_tref_pad(xa_tref_meta_sets(xa_tref_impl_effargs(F), nil), xa_list_len(Eps), nil),
+                nil
+            );
+        false -> nil
+    end.
+
 %% One stub per published default method the impl does not define.
-xa_trxu_xinh_loop(Ms, Dms, Have, Tlow, Comp, Env, Bm, Acc) ->
+xa_trxu_xinh_loop(Ms, Dms, Have, Tlow, Comp, Env, Bm, Sg, Acc) ->
     case al_null((is_list(Ms) andalso Ms =/= [])) of
         true -> lists:reverse(Acc);
         false ->
@@ -1123,25 +1200,34 @@ xa_trxu_xinh_loop(Ms, Dms, Have, Tlow, Comp, Env, Bm, Acc) ->
                 Comp,
                 Env,
                 Bm,
+                Sg,
                 case (al_null(xa_str_in_list_p(Nm, Dms)) orelse al_truthy(xa_trmp_ms_has_p(Nm, Have))) of
                     true -> Acc;
-                    false -> al_cons(xa_trxu_xinh_stub(al_car(Ms), al_sym(xa_tr_impl_name_c(Tlow, Comp, Nm)), Env, Bm), Acc)
+                    false -> al_cons(xa_trxu_xinh_stub(al_car(Ms), al_sym(xa_tr_impl_name_c(Tlow, Comp, Nm)), Env, Bm, Sg), Acc)
                 end
             )
     end.
 
-%% Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`.
-xa_trxu_xinh_stub(Mt, Nm, Env, Bm) ->
-    Ps = xa_trxu_stub_params(al_nth(1, Mt), Env, Bm, nil),
-    Cap = xa_tr_default_caps(al_nth(3, Mt)),
+%% Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`,
+%% the trait's effect parameters instantiated at the impl's effect arguments (`sg`) in its clause and in its parameter
+%% and return types (a callback's `fn` effects, a `dyn` effect argument), as `xa-tref-sigma-recs` instantiates the
+%% helper the impl's unit compiles.
+xa_trxu_xinh_stub(Mt, Nm, Env, Bm, Sg) ->
+    Ps = xa_trxu_stub_params(al_nth(1, Mt), Env, Bm, Sg, nil),
+    Cap = xa_tr_default_caps(
+        case (Sg =:= nil orelse Sg =:= []) of
+            true -> al_nth(3, Mt);
+            false -> xa_tref_norm(al_nth(3, Mt), Sg)
+        end
+    ),
     Tail = case (Cap =:= nil orelse Cap =:= []) of
         true -> [nil];
         false -> [Cap, nil]
     end,
-    [def | [Nm | [Ps | ['->' | al_cons(xa_trxu_subst(al_nth(2, Mt), Env, Bm), Tail)]]]].
+    [def | [Nm | [Ps | ['->' | al_cons(xa_tref_subst(xa_trxu_subst(al_nth(2, Mt), Env, Bm), Sg), Tail)]]]].
 
 %% Typed parameters `((x T) ...)` of a stub.
-xa_trxu_stub_params(Ps, Env, Bm, Acc) ->
+xa_trxu_stub_params(Ps, Env, Bm, Sg, Acc) ->
     case al_null((is_list(Ps) andalso Ps =/= [])) of
         true -> lists:reverse(Acc);
         false ->
@@ -1149,7 +1235,8 @@ xa_trxu_stub_params(Ps, Env, Bm, Acc) ->
                 al_cdr(Ps),
                 Env,
                 Bm,
-                al_cons([al_sym(al_nth(0, al_car(Ps))), xa_trxu_subst(al_nth(1, al_car(Ps)), Env, Bm)], Acc)
+                Sg,
+                al_cons([al_sym(al_nth(0, al_car(Ps))), xa_tref_subst(xa_trxu_subst(al_nth(1, al_car(Ps)), Env, Bm), Sg)], Acc)
             )
     end.
 
