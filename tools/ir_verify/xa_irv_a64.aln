@@ -2045,16 +2045,25 @@
     (or (and (has (at st 13) 0) (fx= (get (at st 13) 0) 0))
         (and (has (at st 15) 1) (fx= (fxand (get-or (at st 23) (get (at st 15) 1) 0) 1) 1)))))
 
+;; True when x9 of `st` is a guarded closure that is no static closure record: no static-label-address taint (sa-m),
+;; which every `adr-lbl` / `adr-lbl-add` result carries, so a 40-byte record without captured slots never becomes the
+;; environment of a function that reads x9 (xav-sclo-err).
+(def- xav-a64-env-x9-ok-p ((st vec)) -> bool
+  (and (not (fx= (fxand (at st 11) 512) 0)) (fx= (fxand (at st 25) 512) 0)))
+
 ;; Check a direct call or tail branch to a runtime routine that transfers to a register-supplied closure or code address
 ;; (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
-;; rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry.
+;; rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry; a
+;; function that reads x9 on entry needs a guarded closure in x9 that is no static closure record.
 (def- xav-a64-sink-err (tgt (st vec) (fn-entries xai-str-set) (fn-name str) (idx i64)) -> str
   (let ((consts (at st 13)))
     (cond
       ((not (stringp tgt)) "")
-      ((and (xav-a64-env-fn-p tgt fn-entries) (fx= (fxand (at st 11) (xav-bit 9)) 0))
-       (cat fn-name "@" (str idx) ": function " tgt
-            " reads x9 as its closure environment but is entered with an x9 that is not a guarded closure"))
+      ((and (not (xav-a64-env-x9-ok-p st)) (xav-a64-env-fn-p tgt fn-entries))
+       (cat fn-name "@" (str idx) ": function " tgt " reads x9 as its closure environment but is entered with "
+            (if (fx= (fxand (at st 11) (xav-bit 9)) 0)
+              "an x9 that is not a guarded closure"
+              "a static closure record in x9 (no captured slots)")))
       ((fx> (xav-a64-clo-disp-kind tgt) 0)
        (if (xav-a64-clo-disp-ok-p (xav-a64-clo-disp-kind tgt) st)
          "" (cat fn-name "@" (str idx) ": closure dispatcher " tgt " called with an unverified closure value in "
@@ -2071,7 +2080,7 @@
          (if (or (and (not (fx= (fxand (at st 12) (xav-bit 10)) 0)) (not (fx= (fxand (at st 11) (xav-bit 9)) 0))
                       (xav-a64-env-wr-p st 10))
                  (fx= m10 (xav-a64-fn-entry-mark))
-                 (and (fx= m10 (xav-a64-env-entry-mark)) (not (fx= (fxand (at st 11) (xav-bit 9)) 0)))
+                 (and (fx= m10 (xav-a64-env-entry-mark)) (xav-a64-env-x9-ok-p st))
                  (and (fx= m10 (xav-a64-disp-mark 1)) (xav-a64-clo-disp-ok-p 1 st))
                  (and (fx= m10 (xav-a64-disp-mark 2)) (xav-a64-clo-disp-ok-p 2 st)))
            "" (cat fn-name "@" (str idx) ": rt_tail_guard target x10 is not a verified closure code word or function entry"))))
@@ -2669,11 +2678,12 @@
               (t
                (xav-a64-push-edges (cdr edges) (put in-map dst mst) (cons dst wl) fn-name)))))))))
 
-;; True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9.
+;; True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9 that is no
+;; static closure record (xav-a64-env-x9-ok-p).
 (def- xav-a64-entry-edges-bad-p ((edges list)) -> bool
   (cond
     ((null edges) nil)
-    ((and (fx= (car (car edges)) 0) (fx= (fxand (at (cdr (car edges)) 11) (xav-bit 9)) 0)) t)
+    ((and (fx= (car (car edges)) 0) (not (xav-a64-env-x9-ok-p (cdr (car edges))))) t)
     (t (xav-a64-entry-edges-bad-p (cdr edges)))))
 
 ;; xav-a64-push-edges after the entry check of a function that reads x9 on entry (xav-a64-env-fn-p): a branch back to
@@ -2683,7 +2693,7 @@
   -> (values bool (map i64 vec) list str)
   (if (and (xav-a64-entry-edges-bad-p edges) (xav-a64-env-fn-p fn-name fn-entries))
     (values nil in-map nil (cat fn-name "@" (str i) ": branch back to the entry of a function that reads x9 as its closure"
-                                " environment with an x9 that is not a guarded closure"))
+                                " environment with an x9 that is not a guarded closure (or is a static closure record)"))
     (xav-a64-push-edges edges in-map wl fn-name)))
 
 ;; Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks.
@@ -2817,9 +2827,10 @@
                       (values ok msg n))))))))))))
 
 ;; Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count; a root entrypoint
-;; that reads x9 on entry (`roots`, xav-a64-env-roots) is rejected once its body verifies. `cfgm` maps each function
-;; to its liveness CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
-(def- xav-a64-verify-fns-loop (fents (fn-entries xai-str-set) (strict-p bool) (roots xai-str-set) (cfgm map)
+;; that reads x9 on entry (`roots` value t, xav-a64-env-roots) or a function materializing a refused static closure
+;; record (`roots` value its diagnostic) is rejected once its body verifies. `cfgm` maps each function to its liveness
+;; CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
+(def- xav-a64-verify-fns-loop (fents (fn-entries xai-str-set) (strict-p bool) (roots map) (cfgm map)
                                (nf i64) (ni i64)) -> (values bool str i64 i64)
   (if (null fents)
     (values t "OK" nf ni)
@@ -2827,6 +2838,8 @@
                          (if (and (pairp (car fents)) (stringp (nth 0 (car fents)))) (get-or cfgm (nth 0 (car fents)) nil) nil))
       (cond
         ((not ok) (values nil msg nf ni))
+        ((and (fx> (map-len roots) 0) (stringp (get-or roots (nth 0 (car fents)) nil)))
+         (values nil (cat (nth 0 (car fents)) (get roots (nth 0 (car fents)))) nf ni))
         ((and (fx> (map-len roots) 0) (has roots (nth 0 (car fents))))
          (values nil (cat (nth 0 (car fents)) ": root entrypoint reads x9 as its closure environment on entry, but no"
                           " verified caller in this dump passes it one (no function that does not read x9 itself reaches it"
@@ -2866,7 +2879,7 @@
                     (values nil (cat "[" mode " A64-MIR] " dup) (fx+ nf-h nf-l) 0 0)
                     (bind (cfgs env1 added) (xav-a64-env-cfgs mir-fns (xav-a64-collect-entries mir-fns (map)))
                      (let* ((entries (if (fx= (map-len added) 0) env1 (xav-a64-env-fix-rounds cfgs env1 added 63)))
-                           (roots (xav-a64-env-roots cfgs entries)))
+                           (roots (xav-a64-env-roots cfgs entries strict-p)))
                       (bind (ok-m msg-m mf mi)
                         (xav-a64-verify-fns-loop mir-fns entries strict-p roots
                           (xav-list-fold (lambda ((acc map) c) -> map (if (pairp (cdr c)) (put acc (car c) (cdr c)) acc))

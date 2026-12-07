@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 42 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 46 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4219,7 +4219,7 @@ func xavA64W6PosCases() []any {
 		[]any{
 			"a64-pos-w6-a7-static-clo",
 			true,
-			xavA64W6CloCall("xfn_w6p2", []any{[]any{alSym("adr-lbl-add"), 0, "xclo_w6", 4}}),
+			xavA64W6CloCall("xfn_w6p2", []any{[]any{alSym("adr-lbl-add"), 0, "xclo_w6p2", 4}}),
 		},
 		[]any{
 			"a64-pos-w6-a7-csel-nil",
@@ -6049,6 +6049,473 @@ func xavA64W8PosCases() []any {
 	}
 }
 
+// Build a W8-7 AArch64 fixture: function `fname` running `pre` (which leaves a closure in x0), then the guarded closure
+// call through x0's code word with x0 as the environment x9, plus the extra function entries `more`.
+// local
+func xavA64W87Call(fname string, pre []any, more []any) []any {
+	return []any{
+		alSym("xa-air-a64-mir-dump"),
+		"a64-test",
+		nil,
+		nil,
+		alCons([]any{
+			fname,
+			0,
+			32,
+			true,
+			append(
+				[]any{
+					[]any{alSym("lbl"), fname},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+				},
+				append(
+					pre,
+					[]any{
+						[]any{alSym("and-bm"), 17, 0, 0, 2},
+						[]any{alSym("cmp-i"), 17, 4},
+						[]any{alSym("bcond"), "ne", ".Lx"},
+						[]any{alSym("mov-rr"), 9, 0},
+						[]any{alSym("ldur-x"), 16, 0, 4},
+						[]any{alSym("blr"), 16},
+						[]any{alSym("lbl"), ".Lx"},
+						[]any{alSym("mov-rr"), 31, 29},
+						[]any{alSym("ldp-post"), 29, 30, 31, 2},
+						[]any{alSym("ret")},
+					},
+				),
+			),
+		}, more),
+	}
+}
+
+// A one-instruction-body AArch64 closure body `fname` reading its first captured slot `[x9 + 36]`.
+// local
+func xavA64W87Reader(fname string) []any {
+	return []any{
+		fname,
+		0,
+		32,
+		true,
+		[]any{[]any{alSym("lbl"), fname}, []any{alSym("ldur-x"), 0, 9, 36}, []any{alSym("ret")}},
+	}
+}
+
+// Negative W8-7 fixtures: a static closure record (40 bytes, no captured slot) never reaches a closure body that reads
+// its captured values from x9 (its own code word, rt_call_clo, another function, a direct, rt_tail_guard or back-edge
+// transfer, a frame spill), and a same-unit record (or, in Tier B, any record) names a function of the dump.
+// local
+func xavA64NegW87Cases() []any {
+	return []any{
+		[]any{
+			"a64-neg-w87-sclo-codeword-call",
+			nil,
+			xavA64W87Call(
+				"xfn_w87a1",
+				[]any{[]any{alSym("adr-lbl-add"), 0, "xclo_lam_t_8751", 4}},
+				[]any{xavA64W87Reader("xfn_lam_8751")},
+			),
+			"xfn_w87a1: static closure record xclo_lam_t_8751 materialized for xfn_lam_8751, which reads x9",
+		},
+		[]any{
+			"a64-neg-w87-sclo-callclo",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w87a2",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w87a2"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("adr-lbl-add"), 0, "xclo_lam_f4_8752", 4},
+							[]any{alSym("movz"), 1, 0, 0},
+							[]any{alSym("bl"), "rt_call_clo"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					xavA64W87Reader("xfn_lam_8752"),
+				},
+			},
+			"xfn_w87a2: static closure record xclo_lam_f4_8752 materialized for xfn_lam_8752, which reads x9",
+		},
+		[]any{
+			"a64-neg-w87-sclo-pass-value",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w87a3",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w87a3"},
+							[]any{alSym("adr-lbl-add"), 0, "xclo_lam_t_8753", 4},
+							[]any{alSym("b"), "xfn_w87a3b"},
+						},
+					},
+					nth(0, nth(4, xavA64W87Call("xfn_w87a3b", nil, nil))),
+					xavA64W87Reader("xfn_lam_8753"),
+				},
+			},
+			"xfn_w87a3: static closure record xclo_lam_t_8753 materialized for xfn_lam_8753, which reads x9",
+		},
+		[]any{
+			"a64-neg-w87-sclo-direct-env",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w87a4",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w87a4"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("adr-lbl-add"), 0, "xclo_w87a4", 4},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("bl"), "xfn_lam_8754"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					xavA64W87Reader("xfn_lam_8754"),
+				},
+			},
+			"xfn_w87a4@8: function xfn_lam_8754 reads x9 as its closure environment but is entered with a static closure record in x9",
+		},
+		[]any{
+			"a64-neg-w87-sclo-tailguard-entry",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w87a5",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w87a5"},
+							[]any{alSym("adr-lbl-add"), 0, "xclo_w87a5", 4},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("adr-lbl"), 10, "xfn_lam_8755"},
+							[]any{alSym("movz"), 11, 1, 0},
+							[]any{alSym("b"), "rt_tail_guard"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("ret")},
+						},
+					},
+					xavA64W87Reader("xfn_lam_8755"),
+				},
+			},
+			"xfn_w87a5@8: rt_tail_guard target x10 is not a verified closure code word or function entry",
+		},
+		[]any{
+			"a64-neg-w87-sclo-back-edge",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					nth(0, nth(4, xavA64W87Call("xfn_w87a6", nil, nil))),
+					[]any{
+						"xfn_w87a6p",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w87a6p"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Ly"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("bl"), "xfn_lam_8756"},
+							[]any{alSym("lbl"), ".Ly"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_lam_8756",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_8756"},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("cbz"), 0, ".Lq"},
+							[]any{alSym("adr-lbl-add"), 9, "xclo_w87a6", 4},
+							[]any{alSym("and-bm"), 17, 9, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lq"},
+							[]any{alSym("b"), "xfn_lam_8756"},
+							[]any{alSym("lbl"), ".Lq"},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"xfn_lam_8756@7: branch back to the entry of a function that reads x9 as its closure environment with an x9 that is not a guarded closure (or is a static closure record)",
+		},
+		[]any{
+			"a64-neg-w87-sclo-spill-env",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w87a7",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w87a7"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("sub-i"), 31, 31, 16},
+							[]any{alSym("adr-lbl-add"), 0, "xclo_w87a7", 4},
+							[]any{alSym("stur-x"), 0, 29, -16},
+							[]any{alSym("ldur-x"), 9, 29, -16},
+							[]any{alSym("and-bm"), 17, 9, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("bl"), "xfn_lam_8757"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					xavA64W87Reader("xfn_lam_8757"),
+				},
+			},
+			"xfn_w87a7@10: function xfn_lam_8757 reads x9 as its closure environment but is entered with a static closure record in x9",
+		},
+		[]any{
+			"a64-neg-w87-sclo-undefined",
+			nil,
+			xavA64W87Call("xfn_w87a8", []any{[]any{alSym("adr-lbl-add"), 0, "xclo_lam_t_8758", 4}}, nil),
+			"xfn_w87a8: static closure record xclo_lam_t_8758 of a function this dump does not define",
+		},
+		[]any{
+			"a64-neg-w87-sclo-objpfx-lambda",
+			nil,
+			xavA64Dump(
+				"xfn_w87a9",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w87a9"},
+					[]any{alSym("adr-lbl-add"), 0, "o5a1_xclo_lam_f2_8759", 4},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_w87a9: static closure record o5a1_xclo_lam_f2_8759 of a function this dump does not define",
+		},
+		[]any{
+			"a64-neg-w87-sclo-toplevel-reader",
+			nil,
+			xavA64W87Call(
+				"xfn_w87a10",
+				[]any{[]any{alSym("adr-lbl-add"), 0, "xclo_w87a10r", 4}},
+				[]any{
+					xavA64W87Reader("xfn_w87a10r"),
+					[]any{
+						"xfn_w87a10p",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w87a10p"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Ly"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("bl"), "xfn_w87a10r"},
+							[]any{alSym("lbl"), ".Ly"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			),
+			"xfn_w87a10: static closure record xclo_w87a10r materialized for xfn_w87a10r, which reads x9",
+		},
+		[]any{
+			"a64-neg-w87-sclo-forwarding-reader",
+			nil,
+			xavA64W87Call(
+				"xfn_w87a11",
+				[]any{[]any{alSym("adr-lbl-add"), 0, "xclo_lam_t_8760", 4}},
+				[]any{
+					[]any{
+						"xfn_lam_8760",
+						0,
+						32,
+						true,
+						[]any{[]any{alSym("lbl"), "xfn_lam_8760"}, []any{alSym("b"), "xfn_lam_8761"}},
+					},
+					xavA64W87Reader("xfn_lam_8761"),
+				},
+			),
+			"xfn_w87a11: static closure record xclo_lam_t_8760 materialized for xfn_lam_8760, which reads x9",
+		},
+		[]any{
+			"a64-neg-w87-sclo-cross-unit-tier-b",
+			true,
+			xavA64Dump(
+				"xfn_w87a12",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w87a12"},
+					[]any{alSym("adr-lbl-add"), 0, "xclo:w87ext", 4},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_w87a12: static closure record xclo:w87ext of a function this dump does not define",
+		},
+	}
+}
+
+// Positive W8-7 fixtures: static closure records of functions that never read x9 (called through their code word,
+// handed to rt_call_clo), a capturing lambda reached only through its heap closure, and (Tier A only) the exported
+// record of another unit.
+// local
+func xavA64W87PosCases() []any {
+	return []any{
+		[]any{
+			"a64-pos-w87-sclo-codeword-call",
+			true,
+			xavA64W87Call(
+				"xfn_w87ap1",
+				[]any{[]any{alSym("adr-lbl-add"), 0, "xclo_lam_t_8771", 4}},
+				[]any{
+					[]any{
+						"xfn_lam_8771",
+						0,
+						32,
+						true,
+						[]any{[]any{alSym("lbl"), "xfn_lam_8771"}, []any{alSym("movz"), 0, 7, 0}, []any{alSym("ret")}},
+					},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-w87-sclo-callclo",
+			true,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w87ap2",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w87ap2"},
+							[]any{alSym("stp-pre"), 29, 30, 31, -2},
+							[]any{alSym("mov-rr"), 29, 31},
+							[]any{alSym("adr-lbl-add"), 0, "xclo_lam_f4_8772", 4},
+							[]any{alSym("movz"), 1, 0, 0},
+							[]any{alSym("bl"), "rt_call_clo"},
+							[]any{alSym("mov-rr"), 31, 29},
+							[]any{alSym("ldp-post"), 29, 30, 31, 2},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_lam_8772",
+						0,
+						32,
+						true,
+						[]any{[]any{alSym("lbl"), "xfn_lam_8772"}, []any{alSym("movz"), 0, 8, 0}, []any{alSym("ret")}},
+					},
+				},
+			},
+		},
+		[]any{
+			"a64-pos-w87-sclo-heap-capturing-sibling",
+			true,
+			xavA64W87Call(
+				"xfn_w87ap3",
+				[]any{
+					[]any{alSym("adr-lbl"), 0, "xfn_lam_8773"},
+					[]any{alSym("movz"), 1, 8, 0},
+					[]any{alSym("movz"), 2, 8, 0},
+					[]any{alSym("movz"), 3, 7, 0},
+					[]any{alSym("bl"), "rt_alloc_clo"},
+					[]any{alSym("adr-lbl-add"), 1, "xclo_lam_t_8774", 4},
+				},
+				[]any{
+					xavA64W87Reader("xfn_lam_8773"),
+					[]any{
+						"xfn_lam_8774",
+						0,
+						32,
+						true,
+						[]any{[]any{alSym("lbl"), "xfn_lam_8774"}, []any{alSym("movz"), 0, 7, 0}, []any{alSym("ret")}},
+					},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-w87-sclo-cross-unit-export",
+			nil,
+			xavA64Dump(
+				"xfn_w87ap4",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w87ap4"},
+					[]any{alSym("adr-lbl-add"), 0, "xclo:w87ext", 4},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+	}
+}
+
 // Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 // local
 func xavA64RunPosLoop(cases []any, rtA []any, rtB []any, cnt int64) (bool, int64, *string) {
@@ -6418,7 +6885,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 																xavA64NegVecCases(),
 																append(
 																	xavA64NegW7FuelCases(),
-																	append(xavA64NegW7EnvCases(), append(xavA64NegW8Cases(), xavA64NegW8r2Cases())),
+																	append(
+																		xavA64NegW7EnvCases(),
+																		append(xavA64NegW8Cases(), append(xavA64NegW8r2Cases(), xavA64NegW87Cases())),
+																	),
 																),
 															),
 														),
@@ -6441,7 +6911,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 			xavA64PosCases(),
 			append(
 				xavA64B4PosCases(),
-				append(xavA64W6PosCases(), append(xavA64W7FuelPosCases(), xavA64W8PosCases())),
+				append(
+					xavA64W6PosCases(),
+					append(xavA64W7FuelPosCases(), append(xavA64W8PosCases(), xavA64W87PosCases())),
+				),
 			),
 		),
 	)

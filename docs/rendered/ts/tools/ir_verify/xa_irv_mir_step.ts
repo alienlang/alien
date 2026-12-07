@@ -2620,7 +2620,7 @@ export function xavAmirWlLoop(wl: XaiIntList, nb: bigint, bmap: XaiBlkVec, imap:
         );
         const [okP, is2, wl2, errP] = (
   ((!((need & 4n) === 0n)) && (!al_truthy(xavAmirEntryEdgesOkP(allEdges))))
-    ? [null, inStates, rem, (fnName + "@" + al_str(al_wrap((e - 1n))) + ": jump back to the entry of a function that reads r10 as its closure" + " environment with an r10 that is not a guarded closure")]
+    ? [null, inStates, rem, (fnName + "@" + al_str(al_wrap((e - 1n))) + ": jump back to the entry of a function that reads r10 as its closure" + " environment with an r10 that is not a guarded closure (or is a static closure record)")]
     : xavAmirPropEdges(allEdges, inStates, rem, fnName)
 );
         if ((okP === null)) {
@@ -2751,8 +2751,9 @@ function xavAmirFnBoundsErr(fent: unknown, ll: unknown, fnEntries: XaiStrSet, co
 /**
  * Verify one AIR-lowered x86-64 MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])` that already
  * passed the module-wide Analysis 1 pre-pass (xav-amir-fn-bounds-err in xav-amir-compute-interproc). A function
- * that reads r10 on entry with no verified producer of its environment (xav-env-ungrounded, rt-tbls slot 11) is
- * rejected once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
+ * that reads r10 on entry with no verified producer of its environment (xav-env-ungrounded, rt-tbls slot 11 value t)
+ * or that materializes a refused static closure record (xav-sclo-roots, slot 11 value its diagnostic) is rejected
+ * once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
  * (xav-inst-needs-cfi-p) or a direct transfer into an r10-reading closure body (rt-tbls slot 10); any other function
  * runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults.
  */
@@ -2781,7 +2782,7 @@ export function xavAmirVerifyFn(fent: unknown, fnEntries: XaiStrSet, rtTbls: rea
       al_bool((!(nth(8n, idxRes) === null))) ||
       al_bool((xavRtTbl(rtTbls, 10n, new Map())).has(fnName))
     );
-    const rootP = al_bool((xavRtTbl(rtTbls, 11n, new Map())).has(fnName));
+    const rootV = al_map_get_or(xavRtTbl(rtTbls, 11n, new Map()), fnName, null);
     const need = (((al_truthy(nth(6n, idxRes)) ? 1n : 0n) | (al_truthy(cfiP) ? 2n : 0n)) | (al_truthy(xavAmirEnvReaderP(fnName, rtTbls)) ? 4n : 0n));
     const in0 = mapPut(new Map(), 0n, (
       al_truthy(cfiP)
@@ -2823,10 +2824,12 @@ export function xavAmirVerifyFn(fent: unknown, fnEntries: XaiStrSet, rtTbls: rea
       }
     })()
 );
-    if ((al_truthy(vok) && al_truthy(rootP))) {
-      return [null, (fnName + ": root entrypoint reads r10 as its closure environment on entry, but no verified" + " caller in this dump passes it one (no function that does not read r10 itself reaches it through" + " direct transfers or entry addresses)"), vn];
-    } else {
+    if (((!al_truthy(vok)) || (rootV === null))) {
       return [vok, vmsg, vn];
+    } else if (stringp(rootV)) {
+      return [null, (fnName + rootV), vn];
+    } else {
+      return [null, (fnName + ": root entrypoint reads r10 as its closure environment on entry, but no verified" + " caller in this dump passes it one (no function that does not read r10 itself reaches it" + " through direct transfers or entry addresses)"), vn];
     }
   }
 }

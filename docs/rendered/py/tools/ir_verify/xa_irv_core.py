@@ -2136,9 +2136,10 @@ def xav_inst_needs_cfi_p(ins: list[Any], op: int) -> bool:
 
 # Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, packed
 # need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`, bit 2 = the static CFI sink flag `need-cfi`,
-# xav-inst-needs-cfi-p) and the user function entries whose exact address a lea-rip takes (`erefs`), without
-# intermediate `bstarts`/`l2i`/`i2b` sorting.
-def xav_index_fn_loop(insts: list[Any], idx: int, cur_start: int, nb: int, prev_term: bool, bacc: list[Any], l2b: XaiStrIntMap, llist: list[Any], nf_bits: int, erefs: list[Any]) -> list[Any]:
+# xav-inst-needs-cfi-p), the user function entries whose exact address a lea-rip takes (`erefs`) and the
+# `(idx . lbl)` static closure records it takes (`crefs`, xav-sclo-roots), without intermediate
+# `bstarts`/`l2i`/`i2b` sorting.
+def xav_index_fn_loop(insts: list[Any], idx: int, cur_start: int, nb: int, prev_term: bool, bacc: list[Any], l2b: XaiStrIntMap, llist: list[Any], nf_bits: int, erefs: list[Any], crefs: list[Any]) -> list[Any]:
     if (insts is None):
         has_tail = al_bool((cur_start < idx))
         bacc2 = (cons(cons(cur_start, idx), bacc) if al_truthy(has_tail) else bacc)
@@ -2152,7 +2153,8 @@ def xav_index_fn_loop(insts: list[Any], idx: int, cur_start: int, nb: int, prev_
             al_bool((not al_num_eq((nf_bits & 1), 0))),
             al_bool((not al_num_eq((nf_bits & 2), 0))),
             al_bool((not al_num_eq((nf_bits & 4), 0))),
-            erefs
+            erefs,
+            crefs
         ]
     else:
         ins = head(insts)
@@ -2172,24 +2174,32 @@ def xav_index_fn_loop(insts: list[Any], idx: int, cur_start: int, nb: int, prev_
         )
         nf2 = ((nf1 | 2) if (al_num_eq((nf1 & 2), 0) and al_truthy(xav_inst_needs_ptr60_p(ins, op))) else nf1)
         nf3 = ((nf2 | 4) if (al_num_eq((nf2 & 4), 0) and al_truthy(xav_inst_needs_cfi_p(ins, op))) else nf2)
+        lrip = (
+            al_bool(al_num_eq(op, 15)) and
+            (pairp(tail(ins)) and (pairp(tail(tail(ins))) and stringp(xav_i2(ins))))
+        )
         er1 = (
             cons(xav_i2(ins), erefs)
-            if (al_num_eq(op, 15) and
-                pairp(tail(ins)) and
-                pairp(tail(tail(ins))) and
-                stringp(xav_i2(ins)) and
+            if (al_truthy(lrip) and
                 (string_find(xav_i2(ins), "xfn", 0) >= 0) and
                 (al_truthy(xav_amir_user_ns_p(xav_i2(ins), "xfn_")) or
                     al_truthy(xav_amir_user_ns_p(xav_i2(ins), "xfn:"))))
             else erefs
         )
-        return xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), cs1, nb1, term_p, bacc1, l2b1, llist1, nf3, er1)
+        cr1 = (
+            cons(cons(idx, xav_i2(ins)), crefs)
+            if (al_truthy(lrip) and
+                (string_find(xav_i2(ins), "xclo", 0) >= 0) and
+                al_truthy(xav_sclo_lbl_p(xav_i2(ins))))
+            else crefs
+        )
+        return xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), cs1, nb1, term_p, bacc1, l2b1, llist1, nf3, er1, cr1)
 
 # Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, `need-ubnd`, `need-ptr60`, the
-# static CFI sink flag and the lea-rip user entry references (xav-index-fn-loop) in one pass:
-# (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs).
+# static CFI sink flag, the lea-rip user entry references and the lea-rip static closure records (xav-index-fn-loop)
+# in one pass: (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs crefs).
 def xav_index_fn(insts: list[Any]) -> list[Any]:
-    res = xav_index_fn_loop(insts, 0, 0, 0, None, None, {}, None, 0, None)
+    res = xav_index_fn_loop(insts, 0, 0, 0, None, None, {}, None, 0, None, None)
     return [
         nth(0, res),
         vec(*insts),
@@ -2200,7 +2210,8 @@ def xav_index_fn(insts: list[Any]) -> list[Any]:
         nth(5, res),
         nth(6, res),
         nth(7, res),
-        nth(8, res)
+        nth(8, res),
+        nth(9, res)
     ]
 
 # Check if jmp-r at last-idx is a case jump-table dispatch:

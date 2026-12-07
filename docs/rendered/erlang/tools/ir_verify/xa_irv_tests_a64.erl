@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 42 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 46 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xav_run_a64_selftest/4]).
 
@@ -3331,7 +3331,7 @@ xav_a64_w6_pos_cases() ->
         [
             "a64-pos-w6-a7-static-clo",
             true,
-            xav_a64_w6_clo_call("xfn_w6p2", [['adr-lbl-add', 0, "xclo_w6", 4]])
+            xav_a64_w6_clo_call("xfn_w6p2", [['adr-lbl-add', 0, "xclo_w6p2", 4]])
         ],
         [
             "a64-pos-w6-a7-csel-nil",
@@ -4869,6 +4869,409 @@ xav_a64_w8_pos_cases() ->
         ]
     ].
 
+%% Build a W8-7 AArch64 fixture: function `fname` running `pre` (which leaves a closure in x0), then the guarded closure
+%% call through x0's code word with x0 as the environment x9, plus the extra function entries `more`.
+% local
+% -spec xav_a64_w87_call(string(), list(), list()) -> list().
+xav_a64_w87_call(Fname, Pre, More) ->
+    [
+        'xa-air-a64-mir-dump',
+        "a64-test",
+        nil,
+        nil,
+        al_cons([
+            Fname,
+            0,
+            32,
+            true,
+            ([[lbl, Fname], ['stp-pre', 29, 30, 31, -2], ['mov-rr', 29, 31]] ++ (Pre ++ [
+                ['and-bm', 17, 0, 0, 2],
+                ['cmp-i', 17, 4],
+                [bcond, "ne", ".Lx"],
+                ['mov-rr', 9, 0],
+                ['ldur-x', 16, 0, 4],
+                [blr, 16],
+                [lbl, ".Lx"],
+                ['mov-rr', 31, 29],
+                ['ldp-post', 29, 30, 31, 2],
+                [ret]
+            ]))
+        ], More)
+    ].
+
+%% A one-instruction-body AArch64 closure body `fname` reading its first captured slot `[x9 + 36]`.
+% local
+% -spec xav_a64_w87_reader(string()) -> list().
+xav_a64_w87_reader(Fname) ->
+    [Fname, 0, 32, true, [[lbl, Fname], ['ldur-x', 0, 9, 36], [ret]]].
+
+%% Negative W8-7 fixtures: a static closure record (40 bytes, no captured slot) never reaches a closure body that reads
+%% its captured values from x9 (its own code word, rt_call_clo, another function, a direct, rt_tail_guard or back-edge
+%% transfer, a frame spill), and a same-unit record (or, in Tier B, any record) names a function of the dump.
+% local
+% -spec xav_a64_neg_w87_cases() -> list().
+xav_a64_neg_w87_cases() ->
+    [
+        [
+            "a64-neg-w87-sclo-codeword-call",
+            nil,
+            xav_a64_w87_call(
+                "xfn_w87a1",
+                [['adr-lbl-add', 0, "xclo_lam_t_8751", 4]],
+                [xav_a64_w87_reader("xfn_lam_8751")]
+            ),
+            "xfn_w87a1: static closure record xclo_lam_t_8751 materialized for xfn_lam_8751, which reads x9"
+        ],
+        [
+            "a64-neg-w87-sclo-callclo",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_w87a2",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_w87a2"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['adr-lbl-add', 0, "xclo_lam_f4_8752", 4],
+                            [movz, 1, 0, 0],
+                            [bl, "rt_call_clo"],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    xav_a64_w87_reader("xfn_lam_8752")
+                ]
+            ],
+            "xfn_w87a2: static closure record xclo_lam_f4_8752 materialized for xfn_lam_8752, which reads x9"
+        ],
+        [
+            "a64-neg-w87-sclo-pass-value",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_w87a3",
+                        0,
+                        32,
+                        true,
+                        [[lbl, "xfn_w87a3"], ['adr-lbl-add', 0, "xclo_lam_t_8753", 4], [b, "xfn_w87a3b"]]
+                    ],
+                    al_nth(0, al_nth(4, xav_a64_w87_call("xfn_w87a3b", nil, nil))),
+                    xav_a64_w87_reader("xfn_lam_8753")
+                ]
+            ],
+            "xfn_w87a3: static closure record xclo_lam_t_8753 materialized for xfn_lam_8753, which reads x9"
+        ],
+        [
+            "a64-neg-w87-sclo-direct-env",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_w87a4",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_w87a4"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['adr-lbl-add', 0, "xclo_w87a4", 4],
+                            ['and-bm', 17, 0, 0, 2],
+                            ['cmp-i', 17, 4],
+                            [bcond, "ne", ".Lx"],
+                            ['mov-rr', 9, 0],
+                            [bl, "xfn_lam_8754"],
+                            [lbl, ".Lx"],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    xav_a64_w87_reader("xfn_lam_8754")
+                ]
+            ],
+            "xfn_w87a4@8: function xfn_lam_8754 reads x9 as its closure environment but is entered with a static closure record in x9"
+        ],
+        [
+            "a64-neg-w87-sclo-tailguard-entry",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_w87a5",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_w87a5"],
+                            ['adr-lbl-add', 0, "xclo_w87a5", 4],
+                            ['and-bm', 17, 0, 0, 2],
+                            ['cmp-i', 17, 4],
+                            [bcond, "ne", ".Lx"],
+                            ['mov-rr', 9, 0],
+                            ['adr-lbl', 10, "xfn_lam_8755"],
+                            [movz, 11, 1, 0],
+                            [b, "rt_tail_guard"],
+                            [lbl, ".Lx"],
+                            [ret]
+                        ]
+                    ],
+                    xav_a64_w87_reader("xfn_lam_8755")
+                ]
+            ],
+            "xfn_w87a5@8: rt_tail_guard target x10 is not a verified closure code word or function entry"
+        ],
+        [
+            "a64-neg-w87-sclo-back-edge",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    al_nth(0, al_nth(4, xav_a64_w87_call("xfn_w87a6", nil, nil))),
+                    [
+                        "xfn_w87a6p",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_w87a6p"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['and-bm', 17, 0, 0, 2],
+                            ['cmp-i', 17, 4],
+                            [bcond, "ne", ".Ly"],
+                            ['mov-rr', 9, 0],
+                            [bl, "xfn_lam_8756"],
+                            [lbl, ".Ly"],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    [
+                        "xfn_lam_8756",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_lam_8756"],
+                            ['ldur-x', 0, 9, 36],
+                            [cbz, 0, ".Lq"],
+                            ['adr-lbl-add', 9, "xclo_w87a6", 4],
+                            ['and-bm', 17, 9, 0, 2],
+                            ['cmp-i', 17, 4],
+                            [bcond, "ne", ".Lq"],
+                            [b, "xfn_lam_8756"],
+                            [lbl, ".Lq"],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ],
+            "xfn_lam_8756@7: branch back to the entry of a function that reads x9 as its closure environment with an x9 that is not a guarded closure (or is a static closure record)"
+        ],
+        [
+            "a64-neg-w87-sclo-spill-env",
+            nil,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_w87a7",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_w87a7"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['sub-i', 31, 31, 16],
+                            ['adr-lbl-add', 0, "xclo_w87a7", 4],
+                            ['stur-x', 0, 29, -16],
+                            ['ldur-x', 9, 29, -16],
+                            ['and-bm', 17, 9, 0, 2],
+                            ['cmp-i', 17, 4],
+                            [bcond, "ne", ".Lx"],
+                            [bl, "xfn_lam_8757"],
+                            [lbl, ".Lx"],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    xav_a64_w87_reader("xfn_lam_8757")
+                ]
+            ],
+            "xfn_w87a7@10: function xfn_lam_8757 reads x9 as its closure environment but is entered with a static closure record in x9"
+        ],
+        [
+            "a64-neg-w87-sclo-undefined",
+            nil,
+            xav_a64_w87_call("xfn_w87a8", [['adr-lbl-add', 0, "xclo_lam_t_8758", 4]], nil),
+            "xfn_w87a8: static closure record xclo_lam_t_8758 of a function this dump does not define"
+        ],
+        [
+            "a64-neg-w87-sclo-objpfx-lambda",
+            nil,
+            xav_a64_dump(
+                "xfn_w87a9",
+                [[lbl, "xfn_w87a9"], ['adr-lbl-add', 0, "o5a1_xclo_lam_f2_8759", 4], [ret]]
+            ),
+            "xfn_w87a9: static closure record o5a1_xclo_lam_f2_8759 of a function this dump does not define"
+        ],
+        [
+            "a64-neg-w87-sclo-toplevel-reader",
+            nil,
+            xav_a64_w87_call(
+                "xfn_w87a10",
+                [['adr-lbl-add', 0, "xclo_w87a10r", 4]],
+                [
+                    xav_a64_w87_reader("xfn_w87a10r"),
+                    [
+                        "xfn_w87a10p",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_w87a10p"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['and-bm', 17, 0, 0, 2],
+                            ['cmp-i', 17, 4],
+                            [bcond, "ne", ".Ly"],
+                            ['mov-rr', 9, 0],
+                            [bl, "xfn_w87a10r"],
+                            [lbl, ".Ly"],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ]
+                ]
+            ),
+            "xfn_w87a10: static closure record xclo_w87a10r materialized for xfn_w87a10r, which reads x9"
+        ],
+        [
+            "a64-neg-w87-sclo-forwarding-reader",
+            nil,
+            xav_a64_w87_call(
+                "xfn_w87a11",
+                [['adr-lbl-add', 0, "xclo_lam_t_8760", 4]],
+                [
+                    ["xfn_lam_8760", 0, 32, true, [[lbl, "xfn_lam_8760"], [b, "xfn_lam_8761"]]],
+                    xav_a64_w87_reader("xfn_lam_8761")
+                ]
+            ),
+            "xfn_w87a11: static closure record xclo_lam_t_8760 materialized for xfn_lam_8760, which reads x9"
+        ],
+        [
+            "a64-neg-w87-sclo-cross-unit-tier-b",
+            true,
+            xav_a64_dump("xfn_w87a12", [[lbl, "xfn_w87a12"], ['adr-lbl-add', 0, "xclo:w87ext", 4], [ret]]),
+            "xfn_w87a12: static closure record xclo:w87ext of a function this dump does not define"
+        ]
+    ].
+
+%% Positive W8-7 fixtures: static closure records of functions that never read x9 (called through their code word,
+%% handed to rt_call_clo), a capturing lambda reached only through its heap closure, and (Tier A only) the exported
+%% record of another unit.
+% local
+% -spec xav_a64_w87_pos_cases() -> list().
+xav_a64_w87_pos_cases() ->
+    [
+        [
+            "a64-pos-w87-sclo-codeword-call",
+            true,
+            xav_a64_w87_call(
+                "xfn_w87ap1",
+                [['adr-lbl-add', 0, "xclo_lam_t_8771", 4]],
+                [["xfn_lam_8771", 0, 32, true, [[lbl, "xfn_lam_8771"], [movz, 0, 7, 0], [ret]]]]
+            )
+        ],
+        [
+            "a64-pos-w87-sclo-callclo",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    [
+                        "xfn_w87ap2",
+                        0,
+                        32,
+                        true,
+                        [
+                            [lbl, "xfn_w87ap2"],
+                            ['stp-pre', 29, 30, 31, -2],
+                            ['mov-rr', 29, 31],
+                            ['adr-lbl-add', 0, "xclo_lam_f4_8772", 4],
+                            [movz, 1, 0, 0],
+                            [bl, "rt_call_clo"],
+                            ['mov-rr', 31, 29],
+                            ['ldp-post', 29, 30, 31, 2],
+                            [ret]
+                        ]
+                    ],
+                    ["xfn_lam_8772", 0, 32, true, [[lbl, "xfn_lam_8772"], [movz, 0, 8, 0], [ret]]]
+                ]
+            ]
+        ],
+        [
+            "a64-pos-w87-sclo-heap-capturing-sibling",
+            true,
+            xav_a64_w87_call(
+                "xfn_w87ap3",
+                [
+                    ['adr-lbl', 0, "xfn_lam_8773"],
+                    [movz, 1, 8, 0],
+                    [movz, 2, 8, 0],
+                    [movz, 3, 7, 0],
+                    [bl, "rt_alloc_clo"],
+                    ['adr-lbl-add', 1, "xclo_lam_t_8774", 4]
+                ],
+                [
+                    xav_a64_w87_reader("xfn_lam_8773"),
+                    ["xfn_lam_8774", 0, 32, true, [[lbl, "xfn_lam_8774"], [movz, 0, 7, 0], [ret]]]
+                ]
+            )
+        ],
+        [
+            "a64-pos-w87-sclo-cross-unit-export",
+            nil,
+            xav_a64_dump("xfn_w87ap4", [[lbl, "xfn_w87ap4"], ['adr-lbl-add', 0, "xclo:w87ext", 4], [ret]])
+        ]
+    ].
+
 %% Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 % local
 % -spec xav_a64_run_pos_loop(list(), list(), list(), integer()) -> {boolean(), integer(), string() | nil}.
@@ -5190,11 +5593,11 @@ xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
     RtB = xav_make_rt_tables_opts(true),
     Negs = xav_a64_acr_neg(
         xav_pol_acr_internal(),
-        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ xav_a64_neg_w8r2_cases())))))))))))))))))
+        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ xav_a64_neg_w87_cases()))))))))))))))))))
     ),
     Poss = xav_a64_acr_pos(
         xav_pol_acr_public(),
-        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ xav_a64_w8_pos_cases()))))
+        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ xav_a64_w87_pos_cases())))))
     ),
     {values, Okp, Np, Errp} = xav_a64_run_pos_loop(Poss, RtA, RtB, 0),
     case (Okp =:= nil orelse Okp =:= []) of

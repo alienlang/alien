@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 25 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6750,6 +6750,426 @@ function xavAirNegGroup19(): readonly unknown[] {
       [1n, 4n, 5n],
       [19n, 5n],
       [21n]
+    )
+  ];
+}
+
+/**
+ * Negative MIR tests 966..977 (W8-7): a static closure record (`xclo_*`, 40 bytes, no captured slot) never reaches a
+ * closure body that reads its captured values from r10: not through its own code word, a closure dispatcher or another
+ * function, not as the environment of a direct, rt_tail_guard or back-edge transfer (spilled to the frame or merged by
+ * cmov included), and a same-unit static record names a function the dump defines (xav-sclo-err).
+ */
+// local
+function xavAirNegGroup46(): readonly unknown[] {
+  return [
+    cons(
+      "air-mir-neg-w87-sclo-codeword-call",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_w87c_1",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87c_1"],
+              [15n, 7n, "xclo_lam_t_8701"],
+              [11n, 7n, 4n],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [1n, 10n, 7n],
+              [2n, 11n, 10n, 4n],
+              [60n, 11n],
+              [0n, ".Lw87x"],
+              [21n]
+            ]
+          ],
+          ["xfn_lam_8701", 0n, 80n, true, [[0n, "xfn_lam_8701"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-callclo",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_w87c_2",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87c_2"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [15n, 7n, "xclo_lam_f3_8702"],
+              [11n, 7n, 4n],
+              [4n, 6n, 0n],
+              [4n, 2n, 0n],
+              [9n, "rt_call_clo"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          ["xfn_lam_8702", 0n, 80n, true, [[0n, "xfn_lam_8702"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-pass-value",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_w87c_3",
+            0n,
+            80n,
+            true,
+            [[0n, "xfn_w87c_3"], [15n, 7n, "xclo_lam_t_8703"], [11n, 7n, 4n], [7n, "xfn_w87c_3b"]]
+          ],
+          [
+            "xfn_w87c_3b",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87c_3b"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [1n, 10n, 7n],
+              [2n, 11n, 10n, 4n],
+              [60n, 11n],
+              [0n, ".Lw87x"],
+              [21n]
+            ]
+          ],
+          ["xfn_lam_8703", 0n, 80n, true, [[0n, "xfn_lam_8703"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-direct-env",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_w87c_4",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87c_4"],
+              [15n, 10n, "xclo_w87c_4"],
+              [11n, 10n, 4n],
+              [14n, 11n, 10n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [7n, "xfn_lam_8704"],
+              [0n, ".Lw87x"],
+              [21n]
+            ]
+          ],
+          ["xfn_lam_8704", 0n, 80n, true, [[0n, "xfn_lam_8704"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-back-edge",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_w87c_5",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87c_5"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [1n, 10n, 7n],
+              [7n, "xfn_lam_8705"],
+              [0n, ".Lw87x"],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_lam_8705",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_lam_8705"],
+              [2n, 0n, 10n, 36n],
+              [10n, 0n, 0n],
+              [5n, "e", ".Lw87q"],
+              [15n, 10n, "xclo_w87c_5"],
+              [11n, 10n, 4n],
+              [14n, 11n, 10n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87q"],
+              [7n, "xfn_lam_8705"],
+              [0n, ".Lw87q"],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-tailguard-entry",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_w87c_6",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87c_6"],
+              [15n, 10n, "xclo_w87c_6"],
+              [11n, 10n, 4n],
+              [14n, 11n, 10n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [15n, 11n, "xfn_lam_8706"],
+              [4n, 0n, 1n],
+              [7n, "rt_tail_guard"],
+              [0n, ".Lw87x"],
+              [21n]
+            ]
+          ],
+          ["xfn_lam_8706", 0n, 80n, true, [[0n, "xfn_lam_8706"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-spill-env",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_w87c_7",
+            1n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87c_7"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 1n],
+              [12n, 4n, 8n],
+              [15n, 7n, "xclo_w87c_7"],
+              [11n, 7n, 4n],
+              [3n, 5n, -16n, 7n],
+              [2n, 10n, 5n, -16n],
+              [14n, 11n, 10n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [9n, "xfn_lam_8707"],
+              [0n, ".Lw87x"],
+              [142n, 5n, -16n, 7n],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          ["xfn_lam_8707", 0n, 80n, true, [[0n, "xfn_lam_8707"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-cmov-env",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_w87c_8",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87c_8"],
+              [15n, 6n, "xclo_w87c_8"],
+              [11n, 6n, 4n],
+              [10n, 1n, 0n],
+              [76n, "e", 7n, 6n],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [1n, 10n, 7n],
+              [7n, "xfn_lam_8708"],
+              [0n, ".Lw87x"],
+              [21n]
+            ]
+          ],
+          ["xfn_lam_8708", 0n, 80n, true, [[0n, "xfn_lam_8708"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
+    ),
+    xavAmirNeg(
+      "air-mir-neg-w87-sclo-undefined",
+      "xfn_w87c_9",
+      0n,
+      true,
+      [0n, "xfn_w87c_9"],
+      [15n, 7n, "xclo_lam_t_8709"],
+      [11n, 7n, 4n],
+      [14n, 11n, 7n, -4n],
+      [13n, 11n, 7n],
+      [5n, "ne", ".Lw87x"],
+      [1n, 10n, 7n],
+      [2n, 11n, 10n, 4n],
+      [60n, 11n],
+      [0n, ".Lw87x"],
+      [21n]
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-toplevel-reader",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_w87c_10",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87c_10"],
+              [15n, 7n, "xclo_w87c_10r"],
+              [11n, 7n, 4n],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [1n, 10n, 7n],
+              [2n, 11n, 10n, 4n],
+              [60n, 11n],
+              [0n, ".Lw87x"],
+              [21n]
+            ]
+          ],
+          ["xfn_w87c_10r", 0n, 80n, true, [[0n, "xfn_w87c_10r"], [2n, 0n, 10n, 36n], [21n]]],
+          [
+            "xfn_w87c_10p",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87c_10p"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87y"],
+              [1n, 10n, 7n],
+              [7n, "xfn_w87c_10r"],
+              [0n, ".Lw87y"],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-objpfx-lambda",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_w87c_11",
+            0n,
+            80n,
+            true,
+            [[0n, "xfn_w87c_11"], [15n, 7n, "o5a1_xclo_lam_f2_8711"], [11n, 7n, 4n], [7n, "xfn_w87c_3b"]]
+          ],
+          [
+            "xfn_w87c_3b",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87c_3b"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [1n, 10n, 7n],
+              [2n, 11n, 10n, 4n],
+              [60n, 11n],
+              [0n, ".Lw87x"],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-forwarding-reader",
+      [
+        sym("xa-air-mir-dump"),
+        "neg",
+        null,
+        null,
+        [
+          [
+            "xfn_w87c_12",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87c_12"],
+              [15n, 7n, "xclo_lam_t_8712"],
+              [11n, 7n, 4n],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [1n, 10n, 7n],
+              [2n, 11n, 10n, 4n],
+              [60n, 11n],
+              [0n, ".Lw87x"],
+              [21n]
+            ]
+          ],
+          ["xfn_lam_8712", 0n, 80n, true, [[0n, "xfn_lam_8712"], [7n, "xfn_lam_8713"]]],
+          ["xfn_lam_8713", 0n, 80n, true, [[0n, "xfn_lam_8713"], [2n, 0n, 10n, 36n], [21n]]]
+        ]
+      ]
     )
   ];
 }

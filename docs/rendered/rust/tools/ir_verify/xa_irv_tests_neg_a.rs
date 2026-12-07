@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 25 fns, 0 structs | 0 effectful]
 
 /// Helper for AIR negative MIR cases carrying explicit 6th-element jump-table target metadata.
 // macro
@@ -6819,6 +6819,429 @@ fn xav_air_neg_group_19() -> Vec<Val> {
             vec![1, 4, 5],
             vec![19, 5],
             vec![21]
+        )
+    ]
+}
+
+/// Negative MIR tests 966..977 (W8-7): a static closure record (`xclo_*`, 40 bytes, no captured slot) never reaches a
+/// closure body that reads its captured values from r10: not through its own code word, a closure dispatcher or another
+/// function, not as the environment of a direct, rt_tail_guard or back-edge transfer (spilled to the frame or merged by
+/// cmov included), and a same-unit static record names a function the dump defines (xav-sclo-err).
+// local
+fn xav_air_neg_group_46() -> Vec<Val> {
+    vec![
+        cons(
+            "air-mir-neg-w87-sclo-codeword-call",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87c_1",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_1"],
+                            vec![15, 7, "xclo_lam_t_8701"],
+                            vec![11, 7, 4],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw87x"],
+                            vec![1, 10, 7],
+                            vec![2, 11, 10, 4],
+                            vec![60, 11],
+                            vec![0, ".Lw87x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn_lam_8701", 0, 80, true, vec![vec![0, "xfn_lam_8701"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w87-sclo-callclo",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87c_2",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_2"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![12, 4, 8],
+                            vec![15, 7, "xclo_lam_f3_8702"],
+                            vec![11, 7, 4],
+                            vec![4, 6, 0],
+                            vec![4, 2, 0],
+                            vec![9, "rt_call_clo"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn_lam_8702", 0, 80, true, vec![vec![0, "xfn_lam_8702"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w87-sclo-pass-value",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87c_3",
+                        0,
+                        80,
+                        true,
+                        vec![vec![0, "xfn_w87c_3"], vec![15, 7, "xclo_lam_t_8703"], vec![11, 7, 4], vec![7, "xfn_w87c_3b"]]
+                    ],
+                    vec![
+                        "xfn_w87c_3b",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_3b"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw87x"],
+                            vec![1, 10, 7],
+                            vec![2, 11, 10, 4],
+                            vec![60, 11],
+                            vec![0, ".Lw87x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn_lam_8703", 0, 80, true, vec![vec![0, "xfn_lam_8703"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w87-sclo-direct-env",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87c_4",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_4"],
+                            vec![15, 10, "xclo_w87c_4"],
+                            vec![11, 10, 4],
+                            vec![14, 11, 10, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw87x"],
+                            vec![7, "xfn_lam_8704"],
+                            vec![0, ".Lw87x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn_lam_8704", 0, 80, true, vec![vec![0, "xfn_lam_8704"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w87-sclo-back-edge",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87c_5",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_5"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw87x"],
+                            vec![1, 10, 7],
+                            vec![7, "xfn_lam_8705"],
+                            vec![0, ".Lw87x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_lam_8705",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_lam_8705"],
+                            vec![2, 0, 10, 36],
+                            vec![10, 0, 0],
+                            vec![5, "e", ".Lw87q"],
+                            vec![15, 10, "xclo_w87c_5"],
+                            vec![11, 10, 4],
+                            vec![14, 11, 10, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw87q"],
+                            vec![7, "xfn_lam_8705"],
+                            vec![0, ".Lw87q"],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w87-sclo-tailguard-entry",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87c_6",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_6"],
+                            vec![15, 10, "xclo_w87c_6"],
+                            vec![11, 10, 4],
+                            vec![14, 11, 10, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw87x"],
+                            vec![15, 11, "xfn_lam_8706"],
+                            vec![4, 0, 1],
+                            vec![7, "rt_tail_guard"],
+                            vec![0, ".Lw87x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn_lam_8706", 0, 80, true, vec![vec![0, "xfn_lam_8706"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w87-sclo-spill-env",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87c_7",
+                        1,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_7"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 1],
+                            vec![12, 4, 8],
+                            vec![15, 7, "xclo_w87c_7"],
+                            vec![11, 7, 4],
+                            vec![3, 5, -16, 7],
+                            vec![2, 10, 5, -16],
+                            vec![14, 11, 10, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw87x"],
+                            vec![9, "xfn_lam_8707"],
+                            vec![0, ".Lw87x"],
+                            vec![142, 5, -16, 7],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn_lam_8707", 0, 80, true, vec![vec![0, "xfn_lam_8707"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w87-sclo-cmov-env",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87c_8",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_8"],
+                            vec![15, 6, "xclo_w87c_8"],
+                            vec![11, 6, 4],
+                            vec![10, 1, 0],
+                            vec![76, "e", 7, 6],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw87x"],
+                            vec![1, 10, 7],
+                            vec![7, "xfn_lam_8708"],
+                            vec![0, ".Lw87x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn_lam_8708", 0, 80, true, vec![vec![0, "xfn_lam_8708"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w87-sclo-undefined",
+            "xfn_w87c_9",
+            0,
+            true,
+            vec![0, "xfn_w87c_9"],
+            vec![15, 7, "xclo_lam_t_8709"],
+            vec![11, 7, 4],
+            vec![14, 11, 7, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw87x"],
+            vec![1, 10, 7],
+            vec![2, 11, 10, 4],
+            vec![60, 11],
+            vec![0, ".Lw87x"],
+            vec![21]
+        ),
+        cons(
+            "air-mir-neg-w87-sclo-toplevel-reader",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87c_10",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_10"],
+                            vec![15, 7, "xclo_w87c_10r"],
+                            vec![11, 7, 4],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw87x"],
+                            vec![1, 10, 7],
+                            vec![2, 11, 10, 4],
+                            vec![60, 11],
+                            vec![0, ".Lw87x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn_w87c_10r", 0, 80, true, vec![vec![0, "xfn_w87c_10r"], vec![2, 0, 10, 36], vec![21]]],
+                    vec![
+                        "xfn_w87c_10p",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_10p"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw87y"],
+                            vec![1, 10, 7],
+                            vec![7, "xfn_w87c_10r"],
+                            vec![0, ".Lw87y"],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w87-sclo-objpfx-lambda",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87c_11",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_11"],
+                            vec![15, 7, "o5a1_xclo_lam_f2_8711"],
+                            vec![11, 7, 4],
+                            vec![7, "xfn_w87c_3b"]
+                        ]
+                    ],
+                    vec![
+                        "xfn_w87c_3b",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_3b"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw87x"],
+                            vec![1, 10, 7],
+                            vec![2, 11, 10, 4],
+                            vec![60, 11],
+                            vec![0, ".Lw87x"],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w87-sclo-forwarding-reader",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w87c_12",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w87c_12"],
+                            vec![15, 7, "xclo_lam_t_8712"],
+                            vec![11, 7, 4],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw87x"],
+                            vec![1, 10, 7],
+                            vec![2, 11, 10, 4],
+                            vec![60, 11],
+                            vec![0, ".Lw87x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec!["xfn_lam_8712", 0, 80, true, vec![vec![0, "xfn_lam_8712"], vec![7, "xfn_lam_8713"]]],
+                    vec!["xfn_lam_8713", 0, 80, true, vec![vec![0, "xfn_lam_8713"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
         )
     ]
 }

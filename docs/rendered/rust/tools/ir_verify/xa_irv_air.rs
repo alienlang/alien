@@ -712,14 +712,17 @@ pub fn xav_air_add_preds(sids: XaiIntList, from_b: i64, preds_m: XaiIntListMap) 
     }
 }
 
-/// Remove keys absent from the other dominator set, reusing unchanged trie nodes.
-pub fn xav_air_inter_keys(ks: XaiIntList, b: XaiIntSet, acc: XaiIntSet) -> XaiIntSet {
-    if ks.is_none() {
-        acc
-    } else {
-        let key = head(ks);
-        xav_air_inter_keys(tail(ks), b, (if b.contains_key(key) { acc } else { map_del(acc, key) }))
-    }
+/// `small` minus the keys absent from the other dominator set `big`, reusing unchanged trie nodes: an unordered
+/// zero-allocation traversal (map-fold), since a set intersection does not depend on the visiting order.
+// local
+fn xav_air_inter_set(small: XaiIntSet, big: XaiIntSet) -> XaiIntSet {
+    al_map_fold((|acc: XaiIntSet, k: i64, _v| -> XaiIntSet {
+        if big.contains_key(k) {
+            acc
+        } else {
+            map_del(acc, k)
+        }
+    }), small, small)
 }
 
 /// Intersect the smaller dominator set with the larger one without rebuilding it.
@@ -727,9 +730,9 @@ pub fn xav_air_map_inter(a: XaiIntSet, b: XaiIntSet) -> XaiIntSet {
     if al_eq(a, b) {
         a
     } else if (a.len() <= b.len()) {
-        xav_air_inter_keys(map_keys(a), b, a)
+        xav_air_inter_set(a, b)
     } else {
-        xav_air_inter_keys(map_keys(b), a, b)
+        xav_air_inter_set(b, a)
     }
 }
 
@@ -1309,14 +1312,17 @@ pub fn xav_air_index_blks_m(blks: Vec<Val>, m: XaiInstMap) -> XaiInstMap {
     }
 }
 
-/// Count the SSA values declared `ptr`. The P1 merge only unions the live, poisoned and untagged sets (all ptr
-/// names), so each block's in-state grows at most 3x this many times: the worklist budget scales with it.
-pub fn xav_air_count_ptr_vals(ks: XaiStrList, val_ty: XaiStrStrMap, acc: i64) -> i64 {
-    if ks.is_none() {
-        acc
-    } else {
-        xav_air_count_ptr_vals(tail(ks), val_ty, (if (al_map_get_or(val_ty, head(ks), None) == "ptr") { al_wrap((acc + 1)) } else { acc }))
-    }
+/// Count the SSA values declared `ptr` (an unordered map-fold: a count needs no sorted key list). The P1 merge only
+/// unions the live, poisoned and untagged sets (all ptr names), so each block's in-state grows at most 3x this many
+/// times: the worklist budget scales with it.
+pub fn xav_air_count_ptr_vals(val_ty: XaiStrStrMap) -> i64 {
+    al_map_fold((|acc: i64, _k, v| -> i64 {
+        if (v == "ptr") {
+            al_wrap((acc + 1))
+        } else {
+            acc
+        }
+    }), 0, val_ty)
 }
 
 /// AIR op table mirrored from xa-air-op-info (src/xa_air.aln): (name min-args max-args privileged-p); max -1 = unbounded.
@@ -4013,7 +4019,7 @@ pub fn xav_air_verify_fn_form(fform: Val, fn_eff_map: XaiStrSet, menv: Vec<Val>)
                                     let blk_m = xav_air_index_blks_m(blks, HashMap::new());
                                     let e_defd = xav_air_p1_add_param_ptrs(fparams, HashMap::new());
                                     let in0 = map_put(HashMap::new(), 0, vec![e_defd, HashMap::new(), HashMap::new()]);
-                                    let p1_steps = xav_air_p1_step_bound(xav_list_len(blks), xav_air_count_ptr_vals(map_keys(val_ty), val_ty, 0));
+                                    let p1_steps = xav_air_p1_step_bound(xav_list_len(blks), xav_air_count_ptr_vals(val_ty));
                                     let p1_err = xav_air_p1_wl_loop(vec![0], blk_m, b2i, fn_eff_map, in0, fn_name, p1_steps);
                                     if (!p1_err.is_none()) {
                                         (None, p1_err)

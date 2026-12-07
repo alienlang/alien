@@ -3185,21 +3185,26 @@ def xav_amir_lrip_src(imap: XaiInstVec, i: int, r: int, rem: int):
 
 # Closure-environment check of transfer `ins` at `idx` in state `st`: a user function that reads r10 on entry
 # (xav-amir-env-reader-p) takes its captured values from the closure in r10, so r10 must be a guarded closure there
-# (an entry's own r10 counts, xav-amir-entry-st). A direct call or jump names its callee; an indirect transfer through
-# an exact entry address (E) is resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
+# (an entry's own r10 counts, xav-amir-entry-st) and no static closure record (S: its 40 bytes hold no captured slot,
+# xav-sclo-err). A direct call or jump names its callee; an indirect transfer through an exact entry address (E) is
+# resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
 def xav_amir_cfi_env_err(ins: list[Any], st: XaiAmirSt, imap: XaiInstVec, rt_tbls: list[Any], idx: int) -> str:
     op = head(ins)
+    g = xav_cfi_has_p(al_at(st, 15), 0, 10)
+    s = xav_cfi_has_p(al_at(st, 14), 16, 10)
     tgt = (xav_i1(ins) if (al_num_eq(op, 7) or al_num_eq(op, 8) or al_num_eq(op, 9)) else (xav_i2(ins) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else None))
     ireg = (xav_i1(ins) if (al_num_eq(op, 59) or al_num_eq(op, 60)) else (11 if al_equal(tgt, "rt_tail_guard") else -1))
-    lbl = (None if al_truthy(xav_cfi_has_p(al_at(st, 15), 0, 10)) else (tgt if (stringp(tgt) and (not al_truthy(string_eq_at(tgt, 0, "rt_")))) else ((
+    lbl = (None if (al_truthy(g) and (not al_truthy(s))) else (tgt if (stringp(tgt) and (not al_truthy(string_eq_at(tgt, 0, "rt_")))) else ((
         lambda l:
             (sym("unknown") if (l is None) else l)
     )(xav_amir_lrip_src(imap, al_wrap((idx - 1)), ireg, 24)) if (al_truthy(fixnump(ireg)) and (ireg >= 0) and al_truthy(xav_cfi_has_p(al_at(st, 14), 32, ireg))) else None)))
-    if (al_eq(lbl, sym("unknown")) or
-        (stringp(lbl) and al_truthy(xav_amir_env_reader_p(lbl, rt_tbls)))):
+    if (not (al_eq(lbl, sym("unknown")) or
+        (stringp(lbl) and al_truthy(xav_amir_env_reader_p(lbl, rt_tbls))))):
+        return ""
+    elif (not al_truthy(g)):
         return ("function " + (lbl if stringp(lbl) else "<indirect entry>") + " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure")
     else:
-        return ""
+        return ("function " + (lbl if stringp(lbl) else "<indirect entry>") + " reads r10 as its closure environment but is entered with a static closure record in r10" + " (no captured slots)")
 
 # True when local label `lbl` of `imap` starts a block whose first instruction calls or jumps to rt_sandbox_fuel_err:
 # the cold fuel-exhaustion stub of a framed loop-header tick (xa-be-x64-emit-sb-fuel-loop).
@@ -3253,14 +3258,16 @@ def xav_amir_fuel_tick_err(ins: list[Any], imap: XaiInstVec, idx: int) -> str:
     else:
         return ""
 
-# True when every edge of `edges` into the entry block 0 carries a guarded closure in r10: a jump back to the entry of
-# a function that reads r10 on entry re-enters its body with that environment (`need` bit 2, xav-amir-verify-fn).
+# True when every edge of `edges` into the entry block 0 carries a guarded closure in r10 that is no static closure
+# record (xav-amir-cfi-env-err): a jump back to the entry of a function that reads r10 on entry re-enters its body
+# with that environment (`need` bit 2, xav-amir-verify-fn).
 # local
 def xav_amir_entry_edges_ok_p(edges: XaiEdgeList) -> bool:
     if (edges is None):
         return True
     elif (al_num_eq(head(head(edges)), 0) and
-        (not al_truthy(xav_cfi_has_p(al_at(tail(head(edges)), 15), 0, 10)))):
+        ((not al_truthy(xav_cfi_has_p(al_at(tail(head(edges)), 15), 0, 10))) or
+            al_truthy(xav_cfi_has_p(al_at(tail(head(edges)), 14), 16, 10)))):
         return None
     else:
         return xav_amir_entry_edges_ok_p(tail(edges))

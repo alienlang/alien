@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 0 structs | 4 effectful]
+// [Alien pure view (rust) | 154 fns, 0 structs | 4 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -3605,16 +3605,29 @@ fn xav_a64_clo_disp_ok_p(k: i64, st: Vec<Val>) -> bool {
     }
 }
 
+/// True when x9 of `st` is a guarded closure that is no static closure record: no static-label-address taint (sa-m),
+/// which every `adr-lbl` / `adr-lbl-add` result carries, so a 40-byte record without captured slots never becomes the
+/// environment of a function that reads x9 (xav-sclo-err).
+// local
+fn xav_a64_env_x9_ok_p(st: Vec<Val>) -> bool {
+    ((!((al_at(st, 11) & 512) == 0)) && ((al_at(st, 25) & 512) == 0))
+}
+
 /// Check a direct call or tail branch to a runtime routine that transfers to a register-supplied closure or code address
 /// (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
-/// rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry.
+/// rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry; a
+/// function that reads x9 on entry needs a guarded closure in x9 that is no static closure record.
 // local
 fn xav_a64_sink_err(tgt: Val, st: Vec<Val>, fn_entries: XaiStrSet, fn_name: String, idx: i64) -> String {
     let consts = al_at(st, 13);
     if (!stringp(tgt)) {
         ""
-    } else if (al_truthy(&(xav_a64_env_fn_p(tgt, fn_entries))) && ((al_at(st, 11) & xav_bit(9)) == 0)) {
-        concat(fn_name, "@", idx.to_string(), ": function ", tgt, " reads x9 as its closure environment but is entered with an x9 that is not a guarded closure")
+    } else if ((!al_truthy(&(xav_a64_env_x9_ok_p(st)))) && al_truthy(&(xav_a64_env_fn_p(tgt, fn_entries)))) {
+        concat(fn_name, "@", idx.to_string(), ": function ", tgt, " reads x9 as its closure environment but is entered with ", if ((al_at(st, 11) & xav_bit(9)) == 0) {
+            "an x9 that is not a guarded closure"
+        } else {
+            "a static closure record in x9 (no captured slots)"
+        })
     } else if (xav_a64_clo_disp_kind(tgt) > 0) {
         if al_truthy(&(xav_a64_clo_disp_ok_p(xav_a64_clo_disp_kind(tgt), st))) {
             ""
@@ -3639,7 +3652,7 @@ fn xav_a64_sink_err(tgt: Val, st: Vec<Val>, fn_entries: XaiStrSet, fn_name: Stri
                 (!((al_at(st, 11) & xav_bit(9)) == 0)) &&
                 al_truthy(&(xav_a64_env_wr_p(st, 10)))) ||
             (m10 == xav_a64_fn_entry_mark()) ||
-            ((m10 == xav_a64_env_entry_mark()) && (!((al_at(st, 11) & xav_bit(9)) == 0))) ||
+            ((m10 == xav_a64_env_entry_mark()) && al_truthy(&(xav_a64_env_x9_ok_p(st)))) ||
             ((m10 == xav_a64_disp_mark(1)) && al_truthy(&(xav_a64_clo_disp_ok_p(1, st)))) ||
             ((m10 == xav_a64_disp_mark(2)) && al_truthy(&(xav_a64_clo_disp_ok_p(2, st))))) {
             ""
@@ -4590,12 +4603,13 @@ fn xav_a64_push_edges(edges: Vec<Val>, in_map: HashMap<i64, Vec<Val>>, wl: Vec<V
     }
 }
 
-/// True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9.
+/// True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9 that is no
+/// static closure record (xav-a64-env-x9-ok-p).
 // local
 fn xav_a64_entry_edges_bad_p(edges: Vec<Val>) -> bool {
     if edges.is_none() {
         None
-    } else if ((head(head(edges)) == 0) && ((al_at(tail(head(edges)), 11) & xav_bit(9)) == 0)) {
+    } else if ((head(head(edges)) == 0) && (!al_truthy(&(xav_a64_env_x9_ok_p(tail(head(edges))))))) {
         true
     } else {
         xav_a64_entry_edges_bad_p(tail(edges))
@@ -4609,7 +4623,7 @@ fn xav_a64_entry_edges_bad_p(edges: Vec<Val>) -> bool {
 fn xav_a64_push_edges_env(edges: Vec<Val>, in_map: HashMap<i64, Vec<Val>>, wl: Vec<Val>, fn_name: String, fn_entries: XaiStrSet, i: i64) -> (bool, HashMap<i64, Vec<Val>>, Vec<Val>, String) {
     if (al_truthy(&(xav_a64_entry_edges_bad_p(edges))) &&
         al_truthy(&(xav_a64_env_fn_p(fn_name, fn_entries)))) {
-        (None, in_map, None, concat(fn_name, "@", i.to_string(), ": branch back to the entry of a function that reads x9 as its closure", " environment with an x9 that is not a guarded closure"))
+        (None, in_map, None, concat(fn_name, "@", i.to_string(), ": branch back to the entry of a function that reads x9 as its closure", " environment with an x9 that is not a guarded closure (or is a static closure record)"))
     } else {
         xav_a64_push_edges(edges, in_map, wl, fn_name)
     }
@@ -4785,10 +4799,11 @@ fn xav_a64_verify_fn_cfg(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool, 
 }
 
 /// Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count; a root entrypoint
-/// that reads x9 on entry (`roots`, xav-a64-env-roots) is rejected once its body verifies. `cfgm` maps each function
-/// to its liveness CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
+/// that reads x9 on entry (`roots` value t, xav-a64-env-roots) or a function materializing a refused static closure
+/// record (`roots` value its diagnostic) is rejected once its body verifies. `cfgm` maps each function to its liveness
+/// CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
 // local
-fn xav_a64_verify_fns_loop(fents: Val, fn_entries: XaiStrSet, strict_p: bool, roots: XaiStrSet, cfgm: HashMap<Val, Val>, nf: i64, ni: i64) -> (bool, String, i64, i64) {
+fn xav_a64_verify_fns_loop(fents: Val, fn_entries: XaiStrSet, strict_p: bool, roots: HashMap<Val, Val>, cfgm: HashMap<Val, Val>, nf: i64, ni: i64) -> (bool, String, i64, i64) {
     if fents.is_none() {
         (true, "OK", nf, ni)
     } else {
@@ -4799,6 +4814,8 @@ fn xav_a64_verify_fns_loop(fents: Val, fn_entries: XaiStrSet, strict_p: bool, ro
 });
         if (!al_truthy(&(ok))) {
             (None, msg, nf, ni)
+        } else if ((roots.len() > 0) && stringp(al_map_get_or(roots, nth(0, head(fents)), None))) {
+            (None, concat(nth(0, head(fents)), roots.get(nth(0, head(fents)))), nf, ni)
         } else if ((roots.len() > 0) && roots.contains_key(nth(0, head(fents)))) {
             (None, concat(nth(0, head(fents)), ": root entrypoint reads x9 as its closure environment on entry, but no", " verified caller in this dump passes it one (no function that does not read x9 itself reaches it", " through direct transfers or entry addresses)"), nf, ni)
         } else {
@@ -4848,7 +4865,7 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
                 } else {
                     let (cfgs, env1, added) = xav_a64_env_cfgs(mir_fns, xav_a64_collect_entries(mir_fns, HashMap::new()));
                     let entries = (if (added.len() == 0) { env1 } else { xav_a64_env_fix_rounds(cfgs, env1, added, 63) });
-                    let roots = xav_a64_env_roots(cfgs, entries);
+                    let roots = xav_a64_env_roots(cfgs, entries, strict_p);
                     let (ok_m, msg_m, mf, mi) = xav_a64_verify_fns_loop(mir_fns, entries, strict_p, roots, xav_list_fold(
     (|acc: HashMap<Val, Val>, c| -> HashMap<Val, Val> {
         if pairp(tail(c)) {

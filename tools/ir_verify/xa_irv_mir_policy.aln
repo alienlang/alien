@@ -1786,22 +1786,30 @@
 
 ;; Closure-environment check of transfer `ins` at `idx` in state `st`: a user function that reads r10 on entry
 ;; (xav-amir-env-reader-p) takes its captured values from the closure in r10, so r10 must be a guarded closure there
-;; (an entry's own r10 counts, xav-amir-entry-st). A direct call or jump names its callee; an indirect transfer through
-;; an exact entry address (E) is resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
+;; (an entry's own r10 counts, xav-amir-entry-st) and no static closure record (S: its 40 bytes hold no captured slot,
+;; xav-sclo-err). A direct call or jump names its callee; an indirect transfer through an exact entry address (E) is
+;; resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
 (def xav-amir-cfi-env-err ((ins list) (st xai-amir-st) (imap xai-inst-vec) (rt-tbls list) (idx i64)) -> str
   (let* ((op (car ins))
+         (g (xav-cfi-has-p (at st 15) 0 10))
+         (s (xav-cfi-has-p (at st 14) 16 10))
          (tgt (cond ((or (fx= op 7) (fx= op 8) (fx= op 9)) (xav-i1 ins)) ((or (fx= op 5) (fx= op 6)) (xav-i2 ins)) (t nil)))
          (ireg (cond ((or (fx= op 59) (fx= op 60)) (xav-i1 ins)) ((equal tgt "rt_tail_guard") 11) (t -1)))
          (lbl (cond
-                ((xav-cfi-has-p (at st 15) 0 10) nil)
+                ((and g (not s)) nil)
                 ((and (stringp tgt) (not (string-eq-at tgt 0 "rt_"))) tgt)
                 ((and (fixnump ireg) (fx>= ireg 0) (xav-cfi-has-p (at st 14) 32 ireg))
                  (let ((l (xav-amir-lrip-src imap (fx- idx 1) ireg 24))) (if (null l) 'unknown l)))
                 (t nil))))
-    (if (or (eq lbl 'unknown) (and (stringp lbl) (xav-amir-env-reader-p lbl rt-tbls)))
-      (cat "function " (if (stringp lbl) lbl "<indirect entry>")
-           " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure")
-      "")))
+    (cond
+      ((not (or (eq lbl 'unknown) (and (stringp lbl) (xav-amir-env-reader-p lbl rt-tbls)))) "")
+      ((not g)
+       (cat "function " (if (stringp lbl) lbl "<indirect entry>")
+            " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure"))
+      (t
+       (cat "function " (if (stringp lbl) lbl "<indirect entry>")
+            " reads r10 as its closure environment but is entered with a static closure record in r10"
+            " (no captured slots)")))))
 
 ;; True when local label `lbl` of `imap` starts a block whose first instruction calls or jumps to rt_sandbox_fuel_err:
 ;; the cold fuel-exhaustion stub of a framed loop-header tick (xa-be-x64-emit-sb-fuel-loop).
@@ -1838,10 +1846,13 @@
        "sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick")
       (t ""))))
 
-;; True when every edge of `edges` into the entry block 0 carries a guarded closure in r10: a jump back to the entry of
-;; a function that reads r10 on entry re-enters its body with that environment (`need` bit 2, xav-amir-verify-fn).
+;; True when every edge of `edges` into the entry block 0 carries a guarded closure in r10 that is no static closure
+;; record (xav-amir-cfi-env-err): a jump back to the entry of a function that reads r10 on entry re-enters its body
+;; with that environment (`need` bit 2, xav-amir-verify-fn).
 (def- xav-amir-entry-edges-ok-p ((edges xai-edge-list)) -> bool
   (cond
     ((null edges) t)
-    ((and (fx= (car (car edges)) 0) (not (xav-cfi-has-p (at (cdr (car edges)) 15) 0 10))) nil)
+    ((and (fx= (car (car edges)) 0)
+          (or (not (xav-cfi-has-p (at (cdr (car edges)) 15) 0 10)) (xav-cfi-has-p (at (cdr (car edges)) 14) 16 10)))
+     nil)
     (t (xav-amir-entry-edges-ok-p (cdr edges)))))

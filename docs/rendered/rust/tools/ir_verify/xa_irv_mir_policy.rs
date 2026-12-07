@@ -3637,13 +3637,16 @@ fn xav_amir_lrip_src(imap: XaiInstVec, i: i64, r: i64, rem: i64) -> Val {
 
 /// Closure-environment check of transfer `ins` at `idx` in state `st`: a user function that reads r10 on entry
 /// (xav-amir-env-reader-p) takes its captured values from the closure in r10, so r10 must be a guarded closure there
-/// (an entry's own r10 counts, xav-amir-entry-st). A direct call or jump names its callee; an indirect transfer through
-/// an exact entry address (E) is resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
+/// (an entry's own r10 counts, xav-amir-entry-st) and no static closure record (S: its 40 bytes hold no captured slot,
+/// xav-sclo-err). A direct call or jump names its callee; an indirect transfer through an exact entry address (E) is
+/// resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
 pub fn xav_amir_cfi_env_err(ins: Vec<Val>, st: XaiAmirSt, imap: XaiInstVec, rt_tbls: Vec<Val>, idx: i64) -> String {
     let op = head(ins);
+    let g = xav_cfi_has_p(al_at(st, 15), 0, 10);
+    let s = xav_cfi_has_p(al_at(st, 14), 16, 10);
     let tgt = (if ((op == 7) || (op == 8) || (op == 9)) { xav_i1(ins) } else { (if ((op == 5) || (op == 6)) { xav_i2(ins) } else { None }) });
     let ireg = (if ((op == 59) || (op == 60)) { xav_i1(ins) } else { (if (tgt == "rt_tail_guard") { 11 } else { -1 }) });
-    let lbl = (if al_truthy(&(xav_cfi_has_p(al_at(st, 15), 0, 10))) { None } else { (if (stringp(tgt) && (!(al_truthy(&(string_eq_at(tgt, 0, "rt_")))))) { tgt } else { (if (al_truthy(&(fixnump(ireg))) &&
+    let lbl = (if (al_truthy(&(g)) && (!al_truthy(&(s)))) { None } else { (if (stringp(tgt) && (!(al_truthy(&(string_eq_at(tgt, 0, "rt_")))))) { tgt } else { (if (al_truthy(&(fixnump(ireg))) &&
         (ireg >= 0) &&
         al_truthy(&(xav_cfi_has_p(al_at(st, 14), 32, ireg)))) { {
         let l = xav_amir_lrip_src(imap, al_wrap((idx - 1)), ireg, 24);
@@ -3653,11 +3656,13 @@ pub fn xav_amir_cfi_env_err(ins: Vec<Val>, st: XaiAmirSt, imap: XaiInstVec, rt_t
             l
         }
     } } else { None }) }) });
-    if (al_eq(lbl, sym("unknown")) ||
-        (stringp(lbl) && al_truthy(&(xav_amir_env_reader_p(lbl, rt_tbls))))) {
+    if (!(al_eq(lbl, sym("unknown")) ||
+        (stringp(lbl) && al_truthy(&(xav_amir_env_reader_p(lbl, rt_tbls)))))) {
+        ""
+    } else if (!al_truthy(&(g))) {
         concat("function ", (if stringp(lbl) { lbl } else { "<indirect entry>" }), " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure")
     } else {
-        ""
+        concat("function ", (if stringp(lbl) { lbl } else { "<indirect entry>" }), " reads r10 as its closure environment but is entered with a static closure record in r10", " (no captured slots)")
     }
 }
 
@@ -3716,14 +3721,16 @@ pub fn xav_amir_fuel_tick_err(ins: Vec<Val>, imap: XaiInstVec, idx: i64) -> Stri
     }
 }
 
-/// True when every edge of `edges` into the entry block 0 carries a guarded closure in r10: a jump back to the entry of
-/// a function that reads r10 on entry re-enters its body with that environment (`need` bit 2, xav-amir-verify-fn).
+/// True when every edge of `edges` into the entry block 0 carries a guarded closure in r10 that is no static closure
+/// record (xav-amir-cfi-env-err): a jump back to the entry of a function that reads r10 on entry re-enters its body
+/// with that environment (`need` bit 2, xav-amir-verify-fn).
 // local
 fn xav_amir_entry_edges_ok_p(edges: XaiEdgeList) -> bool {
     if edges.is_none() {
         true
     } else if ((head(head(edges)) == 0) &&
-        (!(al_truthy(&(xav_cfi_has_p(al_at(tail(head(edges)), 15), 0, 10)))))) {
+        ((!(al_truthy(&(xav_cfi_has_p(al_at(tail(head(edges)), 15), 0, 10))))) ||
+            al_truthy(&(xav_cfi_has_p(al_at(tail(head(edges)), 14), 16, 10))))) {
         None
     } else {
         xav_amir_entry_edges_ok_p(tail(edges))

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 69 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 78 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_amir_top_entry_lbl_p/1, xav_env_ungrounded/2, xav_amir_compute_interproc/3, xav_a64_env_cfgs/2, xav_a64_env_roots/2, xav_a64_env_fix_rounds/4]).
+-export([xav_amir_top_entry_lbl_p/1, xav_env_ungrounded/2, xav_sclo_lbl_p/1, xav_sclo_code_lbls/1, xav_sclo_err/5, xav_sclo_roots/7, xav_amir_compute_interproc/3, xav_a64_env_cfgs/2, xav_a64_env_roots/3, xav_a64_env_fix_rounds/4]).
 
 %% SysV GPR argument mask for a fixed arity `n` (rdi, rsi, rdx, rcx, r8, r9 in order; 6 or more means all six).
 % local
@@ -705,8 +705,8 @@ xav_amir_cs_tgts(Cs, Acc) ->
 
 %% Per-function pre-pass: index one well-formed MIR function entry (kept in `icache` for xav-amir-verify-fn) and fold
 %% its argument-liveness block summaries, local live-in mask and MV-count scan into `(masks cfgs mvmap edges)`, and
-%% its references to other user functions (direct transfers, lea-rip entry addresses) into `xrefs` as
-%% `(fn callees erefs)` (xav-amir-env-callers, xav-env-ungrounded).
+%% its references to other user functions (direct transfers, lea-rip entry addresses) and static closure records into
+%% `xrefs` as `(fn callees erefs crefs)` (xav-amir-env-callers, xav-env-ungrounded, xav-sclo-roots).
 % local
 % -spec xav_amir_interproc_fn(any(), xai_str_int_map(), list(), xai_str_int_map(), list(), map(), list()) -> any().
 xav_amir_interproc_fn(Fe, Masks, Cfgs, Mvmap, Edges, Icache, Xrefs) ->
@@ -745,6 +745,7 @@ xav_amir_interproc_fn(Fe, Masks, Cfgs, Mvmap, Edges, Icache, Xrefs) ->
         end
     end,
     Er = al_nth(9, IdxRes),
+    Cr = al_nth(10, IdxRes),
     {values, al_put(Masks, FnName, M0), case (al_truthy(OkS) andalso al_truthy(xav_amir_fn_has_callees_p(0, Nb, Bsum))) of
     true -> al_cons([FnName, Nb, Bsum, Acyc], Cfgs);
     false -> Cfgs
@@ -754,9 +755,11 @@ end, case (InitK > 1) of
 end, case ((InitK > 1) andalso (not (Tcs =:= nil orelse Tcs =:= []))) of
     true -> al_cons(al_cons(FnName, Tcs), Edges);
     false -> Edges
-end, al_put(Icache, FnName, IdxRes), case ((Cl =:= nil orelse Cl =:= []) andalso (Er =:= nil orelse Er =:= [])) of
+end, al_put(Icache, FnName, IdxRes), case ((Cl =:= nil orelse Cl =:= []) andalso
+    (Er =:= nil orelse Er =:= []) andalso
+    (Cr =:= nil orelse Cr =:= [])) of
     true -> Xrefs;
-    false -> al_cons([FnName, Cl, Er], Xrefs)
+    false -> al_cons([FnName, Cl, Er, Cr], Xrefs)
 end}.
 
 %% Run the Analysis 1 bounds check (xav-amir-fn-bounds-err with the local labels of `llmaps`, rt context `bx` =
@@ -1152,12 +1155,175 @@ xav_env_ungrounded(Adjl, Readers) ->
         Adjl
     ).
 
+%% True when `lbl` names a static closure record of the user namespace (`xclo_*` / `xclo:*`, bare or behind an object
+%% prefix, xav-amir-user-ns-p).
+% -spec xav_sclo_lbl_p(any()) -> boolean().
+xav_sclo_lbl_p(Lbl) ->
+    case is_list(Lbl) of
+        true ->
+            case xav_amir_user_ns_p(Lbl, "xclo_") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    xav_amir_user_ns_p(Lbl, "xclo:")
+            end;
+        false -> nil
+    end.
+
+%% Index `k` of the `<digits>` that end `lbl` at `n` when its rest from `i` is `lam_t_<digits>` or
+%% `lam_f<digits>_<digits>` (a lifted-lambda record), else -1.
+% local
+% -spec xav_sclo_lam_idx(string(), integer(), integer()) -> integer().
+xav_sclo_lam_idx(Lbl, I, N) ->
+    case (not ((al_wrap((I + 5)) < N) andalso al_truthy(string_eq_at(Lbl, I, "lam_")))) of
+        true -> -1;
+        false -> case al_truthy(string_eq_at(Lbl, al_wrap((I + 4)), "t_")) of
+            true -> K = al_wrap((I + 6)),
+            case ((K < N) andalso (xav_amir_digit_end(Lbl, K, N) =:= N)) of
+                true -> K;
+                false -> -1
+            end;
+            false -> case al_truthy(string_eq_at(Lbl, al_wrap((I + 4)), "f")) of
+                true -> E = xav_amir_digit_end(Lbl, al_wrap((I + 5)), N),
+                case ((E > al_wrap((I + 5))) andalso
+                    (al_wrap((E + 1)) < N) andalso
+                    (al_at(Lbl, E) =:= 95) andalso
+                    (xav_amir_digit_end(Lbl, al_wrap((E + 1)), N) =:= N)) of
+                    true -> al_wrap((E + 1));
+                    false -> -1
+                end;
+                false -> -1
+            end
+        end
+    end.
+
+%% Function labels static closure record `lbl` may hold under the compiler's naming (the lambda body and, for an
+%% `xclo_lam_*` record, also the plain `xfn_lam_*` reading, so either spelling is checked), or nil when `lbl` is no
+%% static closure record (xav-sclo-lbl-p).
+% -spec xav_sclo_code_lbls(any()) -> list().
+xav_sclo_code_lbls(Lbl) ->
+    case (not al_truthy(xav_sclo_lbl_p(Lbl))) of
+        true -> nil;
+        false ->
+            P = xav_amir_objpfx_len(Lbl),
+            N = al_len(Lbl),
+            Pf = al_sub(Lbl, 0, P),
+            Rest = al_sub(Lbl, al_wrap((P + 5)), N),
+            case al_truthy(string_eq_at(Lbl, P, "xclo:")) of
+                true -> [(Pf ++ "xfn:" ++ Rest)];
+                false ->
+                    K = xav_sclo_lam_idx(Lbl, al_wrap((P + 5)), N),
+                    Direct = (Pf ++ "xfn_" ++ Rest),
+                    case (K < 0) of
+                        true -> [Direct];
+                        false -> [(Pf ++ "xfn_lam_" ++ al_sub(Lbl, K, N)), Direct]
+                    end
+            end
+    end.
+
+%% First label of `ls` in `m`, or nil.
+% local
+xav_sclo_first_in(Ls, M) ->
+    case (Ls =:= nil orelse Ls =:= []) of
+        true -> nil;
+        false -> case maps:is_key(al_car(Ls), M) of
+            true -> al_car(Ls);
+            false -> xav_sclo_first_in(al_cdr(Ls), M)
+        end
+    end.
+
+%% True when static closure record `lbl` must hold a function of the dump itself: a lifted-lambda record (lambdas are
+%% private to their unit, behind any object prefix) or an unprefixed `xclo_*` record. Only the top-level function
+%% records of another unit (an object prefix, or the exported `xclo:` namespace) may name code outside the dump.
+% local
+% -spec xav_sclo_same_unit_p(string()) -> boolean().
+xav_sclo_same_unit_p(Lbl) ->
+    P = xav_amir_objpfx_len(Lbl),
+    case al_truthy(string_eq_at(Lbl, P, "xclo_")) of
+        true ->
+            ((P =:= 0) orelse (xav_sclo_lam_idx(Lbl, al_wrap((P + 5)), al_len(Lbl)) >= 0));
+        false -> nil
+    end.
+
+%% Why the dump may not materialize static closure record `lbl`, or nil: its function (xav-sclo-code-lbls) reads the
+%% closure environment register `env` on entry (`readers`), or it is none of the dump's functions `fns` while the record
+%% is a same-unit one (xav-sclo-same-unit-p) or Tier B (`strict-p`) is on. In Tier A a top-level record of another unit
+%% is that unit's to check (its functions never read the environment unless a verified caller passes one).
+% -spec xav_sclo_err(any(), any(), xai_str_set(), string(), boolean()) -> string() | nil.
+xav_sclo_err(Lbl, Fns, Readers, Env, StrictP) ->
+    Cs = xav_sclo_code_lbls(Lbl),
+    Rd = xav_sclo_first_in(Cs, Readers),
+    case (Cs =:= nil orelse Cs =:= []) of
+        true -> nil;
+        false -> case (not (Rd =:= nil orelse Rd =:= [])) of
+            true -> ("static closure record " ++ Lbl ++ " materialized for " ++ Rd ++ ", which reads " ++ Env ++ " as its closure environment (its captured slots lie past the 0-capture static record)");
+            false -> case (al_null(xav_sclo_first_in(Cs, Fns)) andalso
+                (al_truthy(StrictP) orelse al_truthy(xav_sclo_same_unit_p(Lbl)))) of
+                true -> ("static closure record " ++ Lbl ++ " of a function this dump does not define");
+                false -> nil
+            end
+        end
+    end.
+
+%% First refusal (xav-sclo-err) among the static closure labels `ls` (a function's lea-rip `(idx . lbl)` records when
+%% `pairs`, else its AArch64 transfer and `adr-lbl` targets, of which only static closure records count), or nil.
+% local
+% -spec xav_sclo_first_err(list(), boolean(), any(), xai_str_set(), string(), boolean()) -> string() | nil.
+xav_sclo_first_err(Ls, Pairs, Fns, Readers, Env, StrictP) ->
+    case (Ls =:= nil orelse Ls =:= []) of
+        true -> nil;
+        false ->
+            L = case al_truthy(Pairs) of
+                true -> al_cdr(al_car(Ls));
+                false -> al_car(Ls)
+            end,
+            E = case (is_list(L) andalso (string_find(L, "xclo", 0) >= 0)) of
+                true -> xav_sclo_err(L, Fns, Readers, Env, StrictP);
+                false -> nil
+            end,
+            case (E =:= nil orelse E =:= []) of
+                true -> xav_sclo_first_err(al_cdr(Ls), Pairs, Fns, Readers, Env, StrictP);
+                false -> case al_truthy(Pairs) of
+                    true -> ("@" ++ al_str(al_car(al_car(Ls))) ++ ": " ++ E);
+                    false -> (": " ++ E)
+                end
+            end
+    end.
+
+%% Environment roots `roots` (xav-env-ungrounded) plus every function of `refs` (`(fn . labels)` pairs, see
+%% xav-sclo-first-err) that materializes a refused static closure record, mapped to its diagnostic suffix; a function
+%% already rejected as a root keeps that diagnostic (xav-amir-verify-fn, xav-a64-verify-fns-loop report both after
+%% the function's own body verifies).
+% -spec xav_sclo_roots(list(), boolean(), any(), xai_str_set(), string(), boolean(), any()) -> map().
+xav_sclo_roots(Refs, Pairs, Fns, Readers, Env, StrictP, Roots) ->
+    case (Refs =:= nil orelse Refs =:= []) of
+        true -> Roots;
+        false ->
+            Fn = al_car(al_car(Refs)),
+            E = case maps:is_key(Fn, Roots) of
+                true -> nil;
+                false -> xav_sclo_first_err(al_cdr(al_car(Refs)), Pairs, Fns, Readers, Env, StrictP)
+            end,
+            xav_sclo_roots(
+                al_cdr(Refs),
+                Pairs,
+                Fns,
+                Readers,
+                Env,
+                StrictP,
+                case (E =:= nil orelse E =:= []) of
+                    true -> Roots;
+                    false -> al_put(Roots, Fn, E)
+                end
+            )
+    end.
+
 %% Module-wide Analysis 1 bounds check fused with the inter-procedural summaries of a dump whose shape and labels
 %% passed (xav-amir-dump-pre; `llmaps` its local label maps, `bx` = `(fn-entries code-lbls strict-p)`): (values berr
 %% fn-amasks fn-mv-min icache env-callers env-roots), berr nil or the first bounds error (then no summary is used),
 %% `icache` each function's xav-index-fn result, reused by xav-amir-verify-fn instead of indexing the function twice,
-%% `env-callers` (xav-amir-env-callers) and `env-roots` the r10 readers with no verified producer (xav-env-ungrounded).
-% -spec xav_amir_compute_interproc(list(), list(), list()) -> {string() | nil, xai_str_int_map(), xai_str_int_map(), map(), xai_str_set(), xai_str_set()}.
+%% `env-callers` (xav-amir-env-callers) and `env-roots` the r10 readers with no verified producer (xav-env-ungrounded,
+%% value t) plus the functions materializing a refused static closure record (xav-sclo-roots, value its diagnostic).
+% -spec xav_amir_compute_interproc(list(), list(), list()) -> {string() | nil, xai_str_int_map(), xai_str_int_map(), map(), xai_str_set(), map()}.
 xav_amir_compute_interproc(Fents, Llmaps, Bx) ->
     {values, Berr, Masks0, Cfgs, Mvmap, Edges, Icache, Xrefs} = xav_amir_interproc_init(
         Fents,
@@ -1178,13 +1344,36 @@ xav_amir_compute_interproc(Fents, Llmaps, Bx) ->
                 true -> Masks0;
                 false -> xav_amir_arg_masks_fix(Cfgs, Masks0, al_wrap((2 + al_wrap((16 * Nf)))))
             end,
+            Readers = xav_amir_r10_readers(Fents, Masks, #{}),
             {values, nil, Masks, case (Edges =:= nil orelse Edges =:= []) of
     true -> Mvmap;
     false -> xav_amir_mv_min_fix(Edges, Mvmap, al_wrap((2 + al_wrap((3 * Nf)))))
-end, Icache, xav_amir_env_callers(Xrefs, Masks, #{}), xav_env_ungrounded(
-    xav_amir_env_adjl(Fents, xav_amir_xrefs_map(Xrefs, #{}), nil),
-    xav_amir_r10_readers(Fents, Masks, #{})
+end, Icache, xav_amir_env_callers(Xrefs, Masks, #{}), xav_sclo_roots(
+    xav_amir_sclo_refs(Xrefs, nil),
+    true,
+    Masks,
+    Readers,
+    "r10",
+    al_nth(2, Bx),
+    xav_env_ungrounded(xav_amir_env_adjl(Fents, xav_amir_xrefs_map(Xrefs, #{}), nil), Readers)
 )}
+    end.
+
+%% `(fn . crefs)` pairs of the functions of `xrefs` (`(fn callees erefs crefs)`) that materialize static closure records.
+% local
+% -spec xav_amir_sclo_refs(list(), list()) -> list().
+xav_amir_sclo_refs(Xrefs, Acc) ->
+    case (Xrefs =:= nil orelse Xrefs =:= []) of
+        true -> Acc;
+        false ->
+            X = al_car(Xrefs),
+            xav_amir_sclo_refs(
+                al_cdr(Xrefs),
+                case al_null(al_nth(3, X)) of
+                    true -> Acc;
+                    false -> al_cons(al_cons(al_nth(0, X), lists:reverse(al_nth(3, X))), Acc)
+                end
+            )
     end.
 
 %% True when transfer target `lbl` is a function of the dump that reads x9 on entry: fn-entries holds the key
@@ -1536,9 +1725,10 @@ xav_a64_x9_live_in_p(Cfg, Env, Live, K) ->
         end
     end.
 
-%% Liveness CFG `(imap bmap nb l2b addr jt tgts llbls)` of the function entry `fe`, or nil when it is malformed or
+%% Liveness CFG `(imap bmap nb l2b addr jt tgts llbls scl)` of the function entry `fe`, or nil when it is malformed or
 %% fails the operand pre-check (xav-a64-verify-fn rejects it then); `tgts` the labels its transfers and `adr-lbl`s name
-%% (xav-a64-fn-tgts), and the whole CFG is reused by xav-a64-verify-fn instead of indexing the function twice.
+%% and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
+%% xav-a64-verify-fn instead of indexing the function twice.
 % local
 % -spec xav_a64_x9_cfg(any()) -> list().
 xav_a64_x9_cfg(Fe) ->
@@ -1557,7 +1747,7 @@ xav_a64_x9_cfg(Fe) ->
                     Ix = xav_a64_index_loop(Insts, 0, 0, 0, nil, nil, #{}, #{}),
                     Bmap = al_apply(vec, al_nth(0, Ix)),
                     L2b = al_nth(1, Ix),
-                    {values, Addr, Tgts} = xav_a64_addr_tgts(Imap, 0, N, L2b, al_nth(0, Fe), nil, nil),
+                    {values, Addr, Tgts, Scl} = xav_a64_addr_tgts(Imap, 0, N, L2b, al_nth(0, Fe), nil, nil, nil),
                     [
                         Imap,
                         Bmap,
@@ -1573,21 +1763,22 @@ xav_a64_x9_cfg(Fe) ->
                             nil
                         ),
                         Tgts,
-                        al_nth(2, Ix)
+                        al_nth(2, Ix),
+                        lists:reverse(Scl)
                     ]
             end
     end.
 
-%% One walk over `imap[i..n)` (function `fn`): (values addr tgts), `addr` the blocks of the local labels that `adr-lbl` /
-%% `adr-lbl-add` take the address of (catch handlers, xav-a64-x9-succs) and `tgts` the labels other than `fn` that the
-%% transfers (b, bl, b.cond, cbz/cbnz, tbz/tbnz) and `adr-lbl`s name: the functions whose x9 summary can change this
-%% function's (its callees and rt_tail_guard targets), and the references that give a function a verified caller
-%% (xav-a64-env-roots).
+%% One walk over `imap[i..n)` (function `fn`): (values addr tgts scl), `addr` the blocks of the local labels that
+%% `adr-lbl` / `adr-lbl-add` take the address of (catch handlers, xav-a64-x9-succs), `tgts` the labels other than `fn`
+%% that the transfers (b, bl, b.cond, cbz/cbnz, tbz/tbnz) and `adr-lbl`s name: the functions whose x9 summary can change
+%% this function's (its callees and rt_tail_guard targets), and the references that give a function a verified caller
+%% (xav-a64-env-roots), and `scl` the static closure records (`xclo_*` / `xclo:*`) the `adr-lbl`s name (xav-sclo-roots).
 % local
-% -spec xav_a64_addr_tgts(list(), integer(), integer(), xai_str_int_map(), string(), list(), list()) -> any().
-xav_a64_addr_tgts(Imap, I, N, L2b, Fn, Addr, Tgts) ->
+% -spec xav_a64_addr_tgts(list(), integer(), integer(), xai_str_int_map(), string(), list(), list(), list()) -> any().
+xav_a64_addr_tgts(Imap, I, N, L2b, Fn, Addr, Tgts, Scl) ->
     case (I >= N) of
-        true -> {values, Addr, Tgts};
+        true -> {values, Addr, Tgts, Scl};
         false ->
             Ins = al_at(Imap, I),
             Op = al_car(Ins),
@@ -1597,19 +1788,24 @@ xav_a64_addr_tgts(Imap, I, N, L2b, Fn, Addr, Tgts) ->
                 AlCase_3 when AlCase_3 =:= tbz; AlCase_3 =:= tbnz -> xav_i3(Ins);
                 _ -> nil
             end,
+            Adr = ((Op =:= 'adr-lbl') orelse (Op =:= 'adr-lbl-add')),
             xav_a64_addr_tgts(
                 Imap,
                 al_wrap((I + 1)),
                 N,
                 L2b,
                 Fn,
-                case (((Op =:= 'adr-lbl') orelse (Op =:= 'adr-lbl-add')) andalso maps:is_key(xav_lbl_key(L), L2b)) of
+                case (al_truthy(Adr) andalso maps:is_key(xav_lbl_key(L), L2b)) of
                     true -> al_cons(maps:get(xav_lbl_key(L), L2b, nil), Addr);
                     false -> Addr
                 end,
                 case (is_list(L) andalso (not (L =:= Fn))) of
                     true -> al_cons(L, Tgts);
                     false -> Tgts
+                end,
+                case (al_truthy(Adr) andalso is_list(L) andalso (string_find(L, "xclo", 0) >= 0)) of
+                    true -> al_cons(L, Scl);
+                    false -> Scl
                 end
             )
     end.
@@ -1694,27 +1890,35 @@ xav_a64_env_cfgs_loop(Fents, Cfgs, Env, Added) ->
 
 %% Environment readers of an AArch64 dump with no verified producer (xav-env-ungrounded over the liveness CFGs `cfgs`,
 %% whose targets are the labels each function transfers to or takes the address of; `env` the x9 readers of
-%% xav-a64-env-fix-rounds), as on x86-64.
-% -spec xav_a64_env_roots(list(), xai_str_set()) -> xai_str_set().
-xav_a64_env_roots(Cfgs, Env) ->
-    xav_env_ungrounded(
-        xav_list_fold(
-            fun(Acc, C) -> al_cons(al_cons(al_car(C), case al_pairp(al_cdr(C)) of
-                true -> al_nth(6, al_cdr(C));
-                false -> nil
-            end), Acc) end,
-            nil,
-            Cfgs
-        ),
-        xav_list_fold(
-            fun(Acc_1, C_1) -> case al_truthy(xav_a64_env_fn_p(al_car(C_1), Env)) of
-                    true -> al_put(Acc_1, al_car(C_1), true);
-                    false -> Acc_1
-                end end,
-            #{},
-            Cfgs
-        )
-    ).
+%% xav-a64-env-fix-rounds), value t, plus the functions whose `adr-lbl` / `adr-lbl-add` name a refused static closure
+%% record (xav-sclo-roots over each CFG's `scl`, value its diagnostic), as on x86-64.
+% -spec xav_a64_env_roots(list(), xai_str_set(), boolean()) -> map().
+xav_a64_env_roots(Cfgs, Env, StrictP) ->
+    Adjl = xav_list_fold(
+        fun(Acc, C) -> al_cons(al_cons(al_car(C), case al_pairp(al_cdr(C)) of
+            true -> al_nth(6, al_cdr(C));
+            false -> nil
+        end), Acc) end,
+        nil,
+        Cfgs
+    ),
+    Refs = xav_list_fold(
+        fun(Acc_1, C_1) -> case (al_pairp(al_cdr(C_1)) andalso al_pairp(al_nth(8, al_cdr(C_1)))) of
+                true -> al_cons(al_cons(al_car(C_1), al_nth(8, al_cdr(C_1))), Acc_1);
+                false -> Acc_1
+            end end,
+        nil,
+        Cfgs
+    ),
+    Readers = xav_list_fold(
+        fun(Acc_2, C_2) -> case al_truthy(xav_a64_env_fn_p(al_car(C_2), Env)) of
+                true -> al_put(Acc_2, al_car(C_2), true);
+                false -> Acc_2
+            end end,
+        #{},
+        Cfgs
+    ),
+    xav_sclo_roots(Refs, nil, Env, Readers, "x9", StrictP, xav_env_ungrounded(Adjl, Readers)).
 
 %% Function entries `env` marked (xav-a64-env-fn-p) for each function of `cfgs` that reads x9 (its closure
 %% environment) on entry, a least fixed point over direct and tail transfers: after the first round (xav-a64-env-cfgs),
@@ -1770,6 +1974,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of

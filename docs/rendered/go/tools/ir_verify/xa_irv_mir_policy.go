@@ -3577,10 +3577,13 @@ func xavAmirLripSrc(imap XaiInstVec, i int64, r int64, rem int64) any {
 
 // Closure-environment check of transfer `ins` at `idx` in state `st`: a user function that reads r10 on entry
 // (xav-amir-env-reader-p) takes its captured values from the closure in r10, so r10 must be a guarded closure there
-// (an entry's own r10 counts, xav-amir-entry-st). A direct call or jump names its callee; an indirect transfer through
-// an exact entry address (E) is resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
+// (an entry's own r10 counts, xav-amir-entry-st) and no static closure record (S: its 40 bytes hold no captured slot,
+// xav-sclo-err). A direct call or jump names its callee; an indirect transfer through an exact entry address (E) is
+// resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
 func xavAmirCfiEnvErr(ins []any, st XaiAmirSt, imap XaiInstVec, rtTbls []any, idx int64) string {
 	op := alHead(ins)
+	g := xavCfiHasP(alAt(st, 15), 0, 10)
+	s := xavCfiHasP(alAt(st, 14), 16, 10)
 	tgt := func() any {
 		if ((op == 7) || (op == 8) || (op == 9)) {
 			return xavI1(ins)
@@ -3600,7 +3603,7 @@ func xavAmirCfiEnvErr(ins []any, st XaiAmirSt, imap XaiInstVec, rtTbls []any, id
 		}
 	}()
 	lbl := func() any {
-		if alTruthy(xavCfiHasP(alAt(st, 15), 0, 10)) {
+		if (alTruthy(g) && (!alTruthy(s))) {
 			return nil
 		} else if (stringp(tgt) && (!(alTruthy(stringEqAt(tgt, 0, "rt_"))))) {
 			return tgt
@@ -3615,10 +3618,12 @@ func xavAmirCfiEnvErr(ins []any, st XaiAmirSt, imap XaiInstVec, rtTbls []any, id
 			return nil
 		}
 	}()
-	if (alEq(lbl, alSym("unknown")) || (stringp(lbl) && alTruthy(xavAmirEnvReaderP(lbl, rtTbls)))) {
+	if (!(alEq(lbl, alSym("unknown")) || (stringp(lbl) && alTruthy(xavAmirEnvReaderP(lbl, rtTbls))))) {
+		return ""
+	} else if (!alTruthy(g)) {
 		return alCat("function ", func() any { if stringp(lbl) { return lbl }; return "<indirect entry>" }(), " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure")
 	} else {
-		return ""
+		return alCat("function ", func() any { if stringp(lbl) { return lbl }; return "<indirect entry>" }(), " reads r10 as its closure environment but is entered with a static closure record in r10", " (no captured slots)")
 	}
 }
 
@@ -3674,14 +3679,16 @@ func xavAmirFuelTickErr(ins []any, imap XaiInstVec, idx int64) string {
 	}
 }
 
-// True when every edge of `edges` into the entry block 0 carries a guarded closure in r10: a jump back to the entry of
-// a function that reads r10 on entry re-enters its body with that environment (`need` bit 2, xav-amir-verify-fn).
+// True when every edge of `edges` into the entry block 0 carries a guarded closure in r10 that is no static closure
+// record (xav-amir-cfi-env-err): a jump back to the entry of a function that reads r10 on entry re-enters its body
+// with that environment (`need` bit 2, xav-amir-verify-fn).
 // local
 func xavAmirEntryEdgesOkP(edges XaiEdgeList) bool {
 	if (edges == nil) {
 		return true
 	} else if ((alHead(alHead(edges)) == 0) &&
-		(!(alTruthy(xavCfiHasP(alAt(alTail(alHead(edges)), 15), 0, 10))))) {
+		((!(alTruthy(xavCfiHasP(alAt(alTail(alHead(edges)), 15), 0, 10)))) ||
+			alTruthy(xavCfiHasP(alAt(alTail(alHead(edges)), 14), 16, 10)))) {
 		return nil
 	} else {
 		return xavAmirEntryEdgesOkP(alTail(edges))
