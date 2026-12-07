@@ -1,6 +1,9 @@
-% [Alien pure view (erlang) | 72 fns, 15 structs | 25 effectful]
+% [Alien pure view (erlang) | 74 fns, 16 structs | 26 effectful]
 -module(acr_h2_conn).
--export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, writer_ack_close/2, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1]).
+-export([reader_refill/0, parse_header_block/2, map_to_header_pairs/3, drop_pending_stream/3, adjust_stream_wins/3, stream_wins_overflow_p/2, writer_ack/1, writer_ack_close/2, outbuf_new/0, outbuf_push/2, outbuf_defer/2, outbuf_drop_bytes/1, outbuf_wire/1, outbuf_fits_p/3, outbuf_full_p/2, outbuf_data_limit/3, outbuf_idle_p/1, reader_await_credit/1, header_block_too_big/1, active_set/3, active_clear/3, srv_idle_p/2, srv_wake_reader/1, srv_goaway/3, srv_drop_stream/2, srv_send_ctl/2, srv_grant_credit/1, srv_reset_stream/3, srv_apply_writer_ev/3, srv_apply_writer_evs/2, srv_await_slot/2, srv_clear_cont/1, srv_on_settings/2, stop_all_srv_conns/1, h2_srv_mgr_drain/0, h2_accept_loop/2, srv_pool_cap/1, srv_small_job_p/2, srv_worker_take/1, srv_worker_assign/3, srv_worker_cancel/2, srv_worker_done/4, srv_worker_down/2, srv_worker_idle_exit/2, srv_worker_verdict/3, srv_stop_workers/1, resp_hpack_encode/4]).
+
+%% Cached HPACK response header block when a response's headers are already indexed without mutating HpackCtx.
+-record(h2resphpcache, {st, hdrs, hp, blk}).
 
 %% Pending outbound DATA buffer for one stream awaiting connection or stream flow-control window.
 -record(h2pendingdata, {sid, data, off, end_stream}).
@@ -42,7 +45,7 @@
 %% Incoming frame events, writer/worker lifecycle events, and control signals for a server connection.
 %% H2SrvWorkerDone reports a clean handler completion (reuse nil after a large body: retire, do not pool the
 %% worker); H2SrvWorkerIdleExit asks to retire an idle worker.
-%% -type h2srvcoordmsg() :: {h2srvinframe, h2frame()} | {h2srvinerr, integer(), string()} | {h2srvineof} | {h2srvwriterev, integer(), integer()} | {h2srvctlack} | {h2srvworkerdone, integer(), pid(), boolean()} | {h2srvworkeridleexit, pid()} | {h2srvstopconn}.
+%% -type h2srvcoordmsg() :: {h2srvinframe, h2frame()} | {h2srvinerr, integer(), string()} | {h2srvineof} | {h2srvwriterev, integer(), integer()} | {h2srvwriterevs, list(integer())} | {h2srvctlack} | {h2srvworkerdone, integer(), pid(), boolean()} | {h2srvworkeridleexit, pid()} | {h2srvstopconn}.
 
 %% Receive credit a coordinator grants its frame reader actor, bounding frames in flight between them
 %% so a flood cannot grow the coordinator mailbox without limit.
@@ -61,6 +64,17 @@
 %% -type h2exactres() :: {h2exactok, string(), string()} | {h2exacteof}.
 
 % module acr_h2_conn
+
+make_h2resphpcache(St, Hdrs, Hp, Blk) -> #h2resphpcache{st = St, hdrs = Hdrs, hp = Hp, blk = Blk}.
+h2resphpcache_p(X) -> is_record(X, h2resphpcache).
+h2resphpcache_st(#h2resphpcache{st = Val}) -> Val.
+h2resphpcache_with_st(Rec, Val) -> Rec#h2resphpcache{st = Val}.
+h2resphpcache_hdrs(#h2resphpcache{hdrs = Val}) -> Val.
+h2resphpcache_with_hdrs(Rec, Val) -> Rec#h2resphpcache{hdrs = Val}.
+h2resphpcache_hp(#h2resphpcache{hp = Val}) -> Val.
+h2resphpcache_with_hp(Rec, Val) -> Rec#h2resphpcache{hp = Val}.
+h2resphpcache_blk(#h2resphpcache{blk = Val}) -> Val.
+h2resphpcache_with_blk(Rec, Val) -> Rec#h2resphpcache{blk = Val}.
 
 make_h2pendingdata(Sid, Data, Off, EndStream) -> #h2pendingdata{sid = Sid, data = Data, off = Off, end_stream = EndStream}.
 h2pendingdata_p(X) -> is_record(X, h2pendingdata).
@@ -831,6 +845,24 @@ srv_apply_writer_ev(Ss, Sid, Kind) ->
         false -> Ss1
     end.
 
+%% Apply a batch of deferred writer events (control acks and stream completions/resets) in wire order.
+% !caps: !actors
+% -spec srv_apply_writer_evs(h2srvstate(), list(integer())) -> h2srvstate().
+srv_apply_writer_evs(Ss, Evs) ->
+    case (Evs =:= nil orelse Evs =:= []) of
+        true -> Ss;
+        false ->
+            Ev = al_car(Evs),
+            case (Ev < 0) of
+                true ->
+                    srv_apply_writer_evs(
+                        h2srvstate_with_ctl_pending(Ss, fx_max(0, al_wrap((h2srvstate_ctl_pending(Ss) - 1)))),
+                        al_cdr(Evs)
+                    );
+                false -> srv_apply_writer_evs(srv_apply_writer_ev(Ss, al_wrap(al_div(Ev, 2)), (Ev band 1)), al_cdr(Evs))
+            end
+    end.
+
 %% At the concurrency limit, absorb already-sent writer/handler completion events for up to ms so
 %% a stream whose END_STREAM was just written is not miscounted (the peer may legally reuse its slot).
 % !caps: !actors
@@ -841,6 +873,7 @@ srv_await_slot(Ss, Ms) ->
         false ->
             receive
                 {h2srvwriterev, Sid, Kind} -> srv_await_slot(srv_apply_writer_ev(Ss, Sid, Kind), Ms);
+                {h2srvwriterevs, Evs} -> srv_await_slot(srv_apply_writer_evs(Ss, Evs), Ms);
                 {h2srvworkerdone, Sid_1, W, Reuse} -> srv_await_slot(srv_worker_done(Ss, Sid_1, W, Reuse), Ms);
                 [down, P, _] ->
                     case maps:is_key(P, h2srvstate_workers(Ss)) of
@@ -1091,8 +1124,8 @@ srv_worker_idle_exit(Ss, W) ->
 %% After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
 %% stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
 %% swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
-%% rem-ms is the wait left until deadline-ns, which the caller derives from the same clock read, so only a
-%% stray message costs another clock read.
+%% rem-ms is the wait left until deadline-ns, which the caller derives on entry, so stray messages never
+%% extend the deadline.
 % !caps: (!io !actors)
 % -spec srv_worker_verdict(pid(), integer(), integer()) -> boolean().
 srv_worker_verdict(Coord, DeadlineNs, RemMs) ->
@@ -1132,6 +1165,34 @@ stop_worker_list(Ws) ->
 srv_stop_workers(Ss) ->
     stop_worker_list(maps:keys(h2srvstate_workers(Ss))).
 
+%% Encode response status + headers with a single-slot HPACK cache (reused when status, headers and HpackCtx match).
+%% Returns #(hblock new-hpack new-rcache).
+% -spec resp_hpack_encode(hpackctx(), h2resphpcache() | nil, integer(), #{string() => string()}) -> {string(), hpackctx(), h2resphpcache() | nil}.
+resp_hpack_encode(Hp, Rc, St, Headers) ->
+    case ((not (Rc =:= nil orelse Rc =:= [])) andalso
+        (h2resphpcache_st(Rc) =:= St) andalso
+        (h2resphpcache_hp(Rc) =:= Hp) andalso
+        (al_len(Headers) =:= al_len(h2resphpcache_hdrs(Rc))) andalso
+        (h2resphpcache_hdrs(Rc) =:= Headers)) of
+        true -> al_vec([h2resphpcache_blk(Rc), Hp, Rc]);
+        false ->
+            Sts = case (St =:= 200) of
+                true -> "200";
+                false -> al_str(St)
+            end,
+            Reg = map_to_header_pairs(Headers, maps:keys(Headers), nil),
+            Enc = acr_h2_hpack_encode(Hp, al_cons(al_cons(":status", Sts), Reg), true),
+            Hp1 = al_cdr(Enc),
+            al_vec([
+                al_car(Enc),
+                Hp1,
+                case (Hp1 =:= Hp) of
+                    true -> make_h2resphpcache(St, Headers, Hp1, al_car(Enc));
+                    false -> Rc
+                end
+            ])
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -1149,6 +1210,8 @@ al_div(A, B) when is_float(A), is_float(B) ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_vec(Xs) -> {al_vec, Xs}.
 
 al_at(nil, _) -> nil;
 al_at({al_vec, L}, I) ->
@@ -1191,6 +1254,12 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_null(nil) -> true;
 al_null([]) -> true;
