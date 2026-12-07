@@ -1824,19 +1824,21 @@ def xa_air_l_plan_call_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_mv,
         elif (argc > 1030):
             return xa_air_err("Too many call arguments (max 1030)")
         else:
+            wn = xa_air_l_dual_target(sig)
+            s = (sig if (wn is None) else xa_sb_get_val(wn, fn_sigs))
             return xa_air_ok(
                 [
                     sym("call-fn"),
                     [
-                        fn_name,
+                        (fn_name if (wn is None) else wn),
                         retcnt,
                         fcaps,
                         in_tail,
                         want_mv,
-                        nth(3, sig),
-                        nth(4, sig),
-                        (nth(5, sig) if (xa_list_len(sig) > 5) else None),
-                        (nth(7, sig) if ((xa_list_len(sig) > 7) and al_eq(nth(6, sig), sym("sacc"))) else None)
+                        nth(3, s),
+                        nth(4, s),
+                        (nth(5, s) if (xa_list_len(s) > 5) else None),
+                        (nth(7, s) if ((xa_list_len(s) > 7) and al_eq(nth(6, s), sym("sacc"))) else None)
                     ]
                 ]
             )

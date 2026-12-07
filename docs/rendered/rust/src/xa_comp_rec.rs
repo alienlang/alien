@@ -1951,6 +1951,7 @@ pub fn xa_cwh_pass(defs: Val, sqs: Val, ir: Val, cands: Val, fn_sigs: Val, elig:
         HashMap::new(),
         HashMap::new(),
         eh,
+        HashMap::new(),
         HashMap::new()
     ];
     let fx = xa_air_l_cw_fix(
@@ -1974,6 +1975,7 @@ pub fn xa_cwh_pass(defs: Val, sqs: Val, ir: Val, cands: Val, fn_sigs: Val, elig:
         ctx1[8],
         ctx1[9],
         eh,
+        HashMap::new(),
         HashMap::new()
     ];
     if tail(fx).is_none() {

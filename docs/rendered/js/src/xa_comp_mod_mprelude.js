@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 151 fns, 0 structs | 27 effectful]
+// [Alien pure view (js) | 152 fns, 0 structs | 27 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1828,26 +1828,44 @@ function xaAirBuildFnLblMap(cmod, topFn) {
 
 /**
  * Gives every scanned definition missing from a function-label map (the Wave-T15 record guard predicates
- * `__xa_recg_*` the scan synthesizes) a global `xfn_<name>` / `xclo_<name>` label, so a parallel fused chunk never
+ * `__xa_recg_*` the scan synthesizes, the dual-entry workers) a global label, so a parallel fused chunk never
  * mistakes one for a chunk-local lifted lambda that callers in other chunks cannot reach. An error scan is ignored.
  */
 function xaAirAddScanDefLbls(sr, lblMap) {
   if (al_truthy(xaAirErrP(sr))) {
     return lblMap;
   } else {
-    return xaAirAddDefLblsLoop(nth(1n, tail(sr)), lblMap);
+    return xaAirAddDefLblsLoop(nth(1n, tail(sr)), nth(0n, tail(sr)), lblMap);
   }
 }
 
-/** Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions. */
-function xaAirAddDefLblsLoop(defs, m) {
+/**
+ * Worker of `xa-air-add-scan-def-lbls` over scanned `(name params ...)` definitions (signatures `sigs`): `xfn_<name>` /
+ * `xclo_<name>`, but a dual-entry worker of an owner with function id `f` gets the lambda pair `xfn_lam_<f>` /
+ * `xclo_lam_f<f>_<f>`, whose closure record (xa-air-emit-lam-clos-loop) gives backtraces and `-g` symbols the owner's
+ * name wherever the chunks place it.
+ */
+function xaAirAddDefLblsLoop(defs, sigs, m) {
   if ((defs === null)) {
     return m;
   } else if (al_truthy(xaSbHasP(nth(0n, head(defs)), m))) {
-    return xaAirAddDefLblsLoop(tail(defs), m);
+    return xaAirAddDefLblsLoop(tail(defs), sigs, m);
   } else {
     const n = nth(0n, head(defs));
-    return xaAirAddDefLblsLoop(tail(defs), xaSbPut(n, [("xfn_" + n), ("xclo_" + n), xaListLen(nth(1n, head(defs))), null], m));
+    const o = (stringp(n) ? xaAirLamOwner(n) : null);
+    const oe = ((stringp(o) && al_equal(xaAirLDualTarget(xaSbGetVal(o, sigs)), n)) ? xaSbGetVal(o, m) : null);
+    const f = (pairp(oe) ? xaAirLNthOrNil(oe, 3n) : null);
+    const k = (numberp(f) ? al_str(f) : null);
+    return xaAirAddDefLblsLoop(tail(defs), sigs, xaSbPut(
+      n,
+      [
+        ((k === null) ? ("xfn_" + n) : ("xfn_lam_" + k)),
+        ((k === null) ? ("xclo_" + n) : xaCat4("xclo_lam_f", k, "_", k)),
+        xaListLen(nth(1n, head(defs))),
+        null
+      ],
+      m
+    ));
   }
 }
 
@@ -2501,14 +2519,18 @@ function xaAirRegLiftedLamsLoop(funcs, fnLblMap, idx) {
   return xaAirRegLiftedLamsPfxLoop(funcs, fnLblMap, "", idx);
 }
 
-/** Emit static closure records (`xclo_lam_*`) in `.data` for lifted AIR lambda functions. */
+/**
+ * Emit static closure records (`xclo_lam_*`) in `.data` for lifted AIR lambda functions, and for the functions of
+ * `funs` given a global lambda pair (the dual-entry workers of xa-air-add-def-lbls-loop).
+ */
 function xaAirEmitLamClosLoop(funcs, fnLblMap, topFn, funs, dacc) {
   if ((funcs === null)) {
     return dacc;
   } else {
     const afn = head(funcs);
     const fname = xaAirFnName(afn);
-    if (((xaSbGet(fname, funs) === null) && (!(al_equal(fname, topFn))))) {
+    if ((((xaSbGet(fname, funs) === null) || al_truthy(xaAirLamPairP(xaSbGetVal(fname, fnLblMap)))) &&
+      (!(al_equal(fname, topFn))))) {
       const hit = xaSbGet(fname, fnLblMap);
       if ((hit === null)) {
         return xaAirEmitLamClosLoop(tail(funcs), fnLblMap, topFn, funs, dacc);
@@ -2523,6 +2545,23 @@ function xaAirEmitLamClosLoop(funcs, fnLblMap, topFn, funs, dacc) {
       return xaAirEmitLamClosLoop(tail(funcs), fnLblMap, topFn, funs, dacc);
     }
   }
+}
+
+/** True when label entry `e` (`(fn-label clo-label arity ...)`) carries an unprefixed lambda closure label. */
+function xaAirLamPairP(e) {
+  return (
+    pairp(e)
+      ? (
+        pairp(tail(e))
+          ? (
+            stringp(nth(1n, e))
+              ? ((al_len(nth(1n, e)) > 10n) ? stringEqAt(nth(1n, e), 0n, "xclo_lam_f") : null)
+              : null
+          )
+          : null
+      )
+      : null
+  );
 }
 
 /** Append static closure records for all lifted AIR lambdas onto `cmod`'s data section. */

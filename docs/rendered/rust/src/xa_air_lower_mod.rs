@@ -1692,10 +1692,10 @@ pub fn xa_air_l_cw_ret_kind_rk(sig: Val, rk: Val) -> Val {
 }
 
 /// Replace slot `i` of the closed-world context `#(cands fn-sigs proofs escaped ret-kinds callers cur-fn log bi-kinds
-/// rec-fields hyps hyp-track)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text, `hyps` and
-/// `hyp-track` are the parameter kind hypotheses of xa-cwh-solve),
-/// where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`, and
-/// `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
+/// rec-fields hyps hyp-track called)` (`rec-fields` memoizes `xa-rec-cw-fields` per canonical record text, `hyps` and
+/// `hyp-track` are the parameter kind hypotheses of xa-cwh-solve, `called` holds the candidates with a recorded direct
+/// call), where `log` is nil or, while a fixpoint walk records its escape and call events, `('log . events-newest-first)`,
+/// and `bi-kinds` memoizes the builtin result kinds that depend on the builtin's name alone (xa-air-l-cw-bi-memo).
 pub fn xa_air_l_cw_ctx_set(ctx: Val, i: Val, v: Val) -> Val {
     vec![
         (if (i == 0) { v } else { ctx[0] }),
@@ -1709,7 +1709,8 @@ pub fn xa_air_l_cw_ctx_set(ctx: Val, i: Val, v: Val) -> Val {
         (if (i == 8) { v } else { ctx[8] }),
         (if (i == 9) { v } else { ctx[9] }),
         (if (i == 10) { v } else { ctx[10] }),
-        (if (i == 11) { v } else { ctx[11] })
+        (if (i == 11) { v } else { ctx[11] }),
+        (if (i == 12) { v } else { ctx[12] })
     ]
 }
 
@@ -1729,7 +1730,8 @@ pub fn xa_air_l_cw_ctx_set_logged(ctx: Val, i: Val, v: Val, ev: Val) -> Val {
         ctx[8],
         ctx[9],
         ctx[10],
-        ctx[11]
+        ctx[11],
+        ctx[12]
     ]
 }
 
@@ -2503,24 +2505,25 @@ pub fn xa_air_l_cw_and_proofs(pg: Val, kinds: Val, old: Val, acc: Val) -> Val {
     }
 }
 
-/// Record one direct call of `nm` with argument kinds `kinds` (in order) against its guard proofs and hypotheses.
+/// Record one direct call of `nm` (argument kinds `kinds`, in order) against its hypotheses and, escaped or not, its
+/// guard proofs, marking a candidate called (slot 12).
 pub fn xa_air_l_cw_record(nm: Val, kinds: Val, ctx0: Val) -> Val {
-    let ctx = xa_cwh_note(nm, kinds, ctx0);
-    let pg = xa_sb_get_val(nm, ctx[0]);
-    if pg.is_none() {
-        if al_truthy(&(xa_cwh_elig_p(nm, ctx))) {
-            xa_air_l_cw_ctx_set_logged(ctx, 2, ctx[2], cons(sym("rec"), cons(nm, kinds)))
-        } else {
-            ctx
-        }
-    } else if al_truthy(&(xa_sb_has_p(nm, ctx[3]))) {
-        if ctx[7].is_none() {
-            ctx
-        } else {
-            xa_air_l_cw_ctx_set_logged(ctx, 2, ctx[2], cons(sym("rec"), cons(nm, kinds)))
-        }
+    let ctx1 = xa_cwh_note(nm, kinds, ctx0);
+    let cs = ctx1[12];
+    let cand_p = xa_sb_has_p(nm, ctx1[0]);
+    let ctx = if ((!al_truthy(&(cand_p))) || al_truthy(&(xa_sb_has_p(nm, cs)))) {
+        ctx1
     } else {
-        xa_air_l_cw_ctx_set_logged(ctx, 2, xa_sb_put(nm, xa_air_l_cw_and_proofs(pg, kinds, xa_sb_get_val(nm, ctx[2]), None), ctx[2]), cons(sym("rec"), cons(nm, kinds)))
+        xa_air_l_cw_ctx_set(ctx1, 12, xa_sb_put(nm, true, cs))
+    };
+    let pg = xa_sb_get_val(nm, ctx[0]);
+    let ev = cons(sym("rec"), cons(nm, kinds));
+    if (!pg.is_none()) {
+        xa_air_l_cw_ctx_set_logged(ctx, 2, xa_sb_put(nm, xa_air_l_cw_and_proofs(pg, kinds, xa_sb_get_val(nm, ctx[2]), None), ctx[2]), ev)
+    } else if (al_truthy(&(cand_p)) || al_truthy(&(xa_cwh_elig_p(nm, ctx)))) {
+        xa_air_l_cw_ctx_set_logged(ctx, 2, ctx[2], ev)
+    } else {
+        ctx
     }
 }
 
@@ -3410,17 +3413,22 @@ pub fn xa_air_l_rcc_lambdas(stk: Val, acc: Val) -> Val {
 }
 
 /// Tail-call map `callee -> (caller-set)` over all definitions; lambda bodies count as the caller "" (never raw).
-pub fn xa_air_l_rcc_tail_map(defs: Val, fn_sigs: Val, acc: Val) -> Val {
+/// A definition in set `skip` is only entered from outside (no tail-call cycle), so its own tail calls are left out.
+pub fn xa_air_l_rcc_tail_map(defs: Val, fn_sigs: Val, skip: Val, acc: Val) -> Val {
     if defs.is_none() {
         acc
     } else {
         let d = head(defs);
         let nm = nth(0, d);
         let body = nth(4, d);
-        let t1 = xa_air_l_rcc_tails(xa_air_l_rcc_push_last(body, None), fn_sigs, HashMap::new());
+        let t1 = if al_truthy(&(xa_sb_has_p(nm, skip))) {
+            None
+        } else {
+            xa_air_l_rcc_tails(xa_air_l_rcc_push_last(body, None), fn_sigs, HashMap::new())
+        };
         let acc1 = xa_air_l_rcc_add_callers((if t1.is_none() { None } else { map_keys(t1) }), (if stringp(nm) { nm } else { "" }), acc);
         let lams = xa_air_l_rcc_lambdas(vec![body], None);
-        xa_air_l_rcc_tail_map(tail(defs), fn_sigs, xa_air_l_rcc_lam_tails(lams, fn_sigs, acc1))
+        xa_air_l_rcc_tail_map(tail(defs), fn_sigs, skip, xa_air_l_rcc_lam_tails(lams, fn_sigs, acc1))
     }
 }
 
@@ -3593,7 +3601,13 @@ pub fn xa_air_l_rcc_seed(defs: Val, ctx: Val, pm: Val, rset: Val) -> Val {
                     pairp(rg) &&
                     (
                         tail(rg).is_none() &&
-                        ((head(rg) == "f64") && (!(al_truthy(&(xa_air_l_rcc_body_bad_p(nth(4, d)))))))
+                        (
+                            (head(rg) == "f64") &&
+                            (
+                                (!(al_truthy(&(xa_air_l_dual_noraw_p(nm, ctx))))) &&
+                                (!(al_truthy(&(xa_air_l_rcc_body_bad_p(nth(4, d))))))
+                            )
+                        )
                     )
                 )
             )
@@ -4095,7 +4109,7 @@ pub fn xa_air_l_rcc_apply(defs: Val, ctx: Val, fcap: Val, fn_sigs: Val) -> Val {
     let rset = if (rset0.len() == 0) {
         rset0
     } else {
-        xa_air_l_rcc_ret_fix(xa_air_l_rcc_tail_map(defs, fn_sigs, HashMap::new()), rset0, al_wrap((rset0.len() + 2)))
+        xa_air_l_rcc_ret_fix(xa_air_l_rcc_tail_map(defs, fn_sigs, xa_air_l_dual_skip(ctx), HashMap::new()), rset0, al_wrap((rset0.len() + 2)))
     };
     let pm = if (pm0.len() == 0) {
         pm0
@@ -4165,40 +4179,40 @@ pub fn xa_air_l_cw_any_retguard_p(defs: Val, tfn: Val) -> Val {
     }
 }
 
-/// Closed-world guard elision over resolved `(fn-sigs defs)`: disabled under `--trace` and `--no-typecheck`.
+/// Closed-world guard elision and dual entries over resolved `(fn-sigs defs)`: off under `--trace` and `--no-typecheck`.
 pub fn xa_air_l_cw_apply(sd: Val, cmod: Val, tfn: Val) -> Val {
     let fn_sigs = nth(0, sd);
     let defs = nth(1, sd);
     if ((!xa_cmod_trace_fn(cmod).is_none()) || al_truthy(&(xa_cmod_no_typecheck_p(cmod)))) {
         vec![fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
     } else {
-        let cands = xa_air_l_cw_cands(defs, xa_cmod_xcmlocals(cmod), xa_air_l_cw_export_set(xa_cmod_xcmexports(cmod), HashMap::new()), tfn, HashMap::new());
+        let locals = xa_cmod_xcmlocals(cmod);
+        let exports = xa_air_l_cw_export_set(xa_cmod_xcmexports(cmod), HashMap::new());
+        let cands0 = xa_air_l_cw_cands(defs, locals, exports, tfn, HashMap::new());
+        let dset = if al_truthy(&(xa_air_l_dual_on_p(cmod))) {
+            xa_air_l_dual_cands(defs, locals, exports, fn_sigs, cmod, tfn, cands0, HashMap::new())
+        } else {
+            HashMap::new()
+        };
+        let cands = xa_air_l_dual_merge(map_keys(dset), dset, cands0);
         if ((cands.len() == 0) && (!(al_truthy(&(xa_air_l_cw_any_retguard_p(defs, tfn)))))) {
             vec![fn_sigs, xa_air_l_cw_strip_defs(defs, None)]
         } else {
             let sqs = xa_air_l_cw_setq_sets(defs, None);
-            let sr = xa_cwh_solve(
-                defs,
-                sqs,
-                cands,
-                fn_sigs,
-                xa_cwh_elig(
-                    defs,
-                    xa_cmod_xcmlocals(cmod),
-                    xa_air_l_cw_export_set(xa_cmod_xcmexports(cmod), HashMap::new()),
-                    tfn,
-                    HashMap::new()
-                )
-            );
-            vec![
-                xa_air_l_rcc_apply(defs, head(sr), xa_air_l_rcc_fp_cap(cmod), fn_sigs),
-                xa_cwh_apply_defs(
-                    xa_air_l_cw_rewrite_defs(defs, head(sr), tail(sr), cmod, tfn, None),
-                    sqs,
-                    head(sr)[10],
-                    None
-                )
-            ]
+            let sr = xa_cwh_solve(defs, sqs, cands, fn_sigs, xa_cwh_elig(defs, locals, exports, tfn, HashMap::new()));
+            if (dset.len() > 0) {
+                xa_air_l_dual_finish(defs, sqs, sr, dset, fn_sigs, cmod, tfn)
+            } else {
+                vec![
+                    xa_air_l_rcc_apply(defs, head(sr), xa_air_l_rcc_fp_cap(cmod), fn_sigs),
+                    xa_cwh_apply_defs(
+                        xa_air_l_cw_rewrite_defs(defs, head(sr), tail(sr), cmod, tfn, None),
+                        sqs,
+                        head(sr)[10],
+                        None
+                    )
+                ]
+            }
         }
     }
 }
