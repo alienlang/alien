@@ -2589,6 +2589,8 @@ func xaBeA64SysNum(sname any) any {
 		return 215
 	} else if alEqual(sname, "madvise") {
 		return 233
+	} else if alEqual(sname, "mlock") {
+		return 228
 	} else if alEqual(sname, "clone") {
 		return 220
 	} else if alEqual(sname, "execve") {

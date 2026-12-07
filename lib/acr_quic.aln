@@ -1,6 +1,6 @@
 ;;; lib/acr_quic.aln -- Pure-Alien RFC 9000/9001/9002/9438 QUIC transport on ACR green actors
-;;; Zero external dependencies: RFC 9001 AES-128-GCM/ECB (Initial & negotiated) + ChaCha20-Poly1305,
-;;; RFC 8446 TLS 1.3 CRYPTO-frame handshake (X25519/X25519MLKEM768), X.509 Ed25519 certs, RFC 9000 Section 18 transport
+;;; Zero external dependencies: RFC 9001 AES-128/256-GCM (SHA-256/384 schedules) + ChaCha20-Poly1305,
+;;; RFC 8446 TLS 1.3 CRYPTO-frame handshake (X25519/X25519MLKEM768), Ed25519/ML-DSA certs, RFC 9000 Section 18 transport
 ;;; parameters, RFC 9438 CUBIC + HyStart++ congestion control, RFC 9000 Section 9 active connection
 ;;; migration (PATH_CHALLENGE/PATH_RESPONSE + 3x anti-amplification), and batched recvmmsg/sendmmsg UDP.
 ;;; Helpers live in lib/acr_quic_wire.aln, lib/acr_quic_crypto.aln, and lib/acr_quic_cc.aln.
@@ -276,9 +276,9 @@
     (let ((r (qc/unprotect-raw pkt (qhdr-pnoff h) (qhdr-end h) (qhdr-long h) (qkeys-key k) (qkeys-iv k) (qkeys-hp k) largest)))
       (if (null r) nil (make-qpacket (car r) (car (cdr r)) (cdr (cdr r))))))
 
-  ;; Header protection removal and AEAD authentication leaving the reserved bits to the caller.
-  (def- unprotect-any ((pkt str) (h QHdr) (k QKeys) (largest i64)) -> (? QPacket)
-    (let ((r (qc/unprotect-raw-any pkt (qhdr-pnoff h) (qhdr-end h) (qhdr-long h) (qkeys-key k) (qkeys-iv k) (qkeys-hp k) largest)))
+  ;; Header protection removal and AEAD authentication under negotiated suite cs, leaving reserved bits to the caller.
+  (def- unprotect-any ((cs i64) (pkt str) (h QHdr) (k QKeys) (largest i64)) -> (? QPacket)
+    (let ((r (qc/unprotect-raw-any-for cs pkt (qhdr-pnoff h) (qhdr-end h) (qhdr-long h) (qkeys-key k) (qkeys-iv k) (qkeys-hp k) largest)))
       (if (null r) nil (make-qpacket (car r) (car (cdr r)) (cdr (cdr r))))))
 
   ;; ==========================================================================
@@ -939,7 +939,7 @@
              (if (fx< (len (qconn-early c)) 16) (qconn-with-early c (append (qconn-early c) (list pkt))) c))
             ((and (fx= i 2) (keys-ok (qspace-rx sp))) (on-1rtt-packet c pkt h now))
             ((keys-ok (qspace-rx sp))
-             (let ((up (unprotect-any pkt h (qspace-rx sp) (qspace-largest-rx sp))))
+             (let ((up (unprotect-any (qhs-cipher (qconn-hs c)) pkt h (qspace-rx sp) (qspace-largest-rx sp))))
                (if (null up) c (accept-packet c i h up now))))
             (t c))))))
 
@@ -1868,7 +1868,7 @@
       (send (quiclistener-pid l) (QStop (self) tag))
       (quic-await tag 60000 (QRBool tg ok) ok nil)))
 
-  ;; Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301 or 0x1303) OR qc/kex-* X25519MLKEM768 bits.
+  ;; Connect to host:port with an optional TLS 1.3 cipher preference (0, 0x1301, 0x1302 or 0x1303) OR qc/kex-* bits.
   (def quic-connect-cipher ((host str) (port i64) (cfg QuicConfig) (tmo i64) (cipher-pref i64))
     -> (? QuicConn) (!io !actors !fs-ro)
     (let* ((ip (if (equal host "localhost") "127.0.0.1" host))
