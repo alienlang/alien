@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 242 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 254 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5755,6 +5755,350 @@ func xaBeWasmOptFixtureBytes() any {
 func xaBeWasmOptSelftestCli() any {
 	av := xaObjCliAfterDd(sysArgv())
 	xaObjWriteFile(alHead(av), xaBeWasmOptFixtureBytes())
+	return 0
+}
+
+// The six 128-bit lane shapes of the SIMD128 fixture, in slot-group order.
+func xaBeWasmSimdFxTys() any {
+	return []any{
+		[]any{alSym("vec"), alSym("i8"), 16},
+		[]any{alSym("vec"), alSym("i16"), 8},
+		[]any{alSym("vec"), alSym("i32"), 4},
+		[]any{alSym("vec"), alSym("i64"), 2},
+		[]any{alSym("vec"), alSym("f32"), 4},
+		[]any{alSym("vec"), alSym("f64"), 2},
+	}
+}
+
+// Fixture SSA name `<pfx><t>_<k>` for type group t and item k.
+func xaBeWasmSimdFxNm(pfx any, t any, k any) any {
+	return alSym(alCat(pfx, alCat(alStr(t), alCat("_", alStr(k)))))
+}
+
+// Store a scalar fixture result r of element type ety in slot (integers sign-extended to i64 first).
+func xaBeWasmSimdFxSstore(r any, ety any, t any, k any, slot any, acc any) any {
+	if (alEqual(ety, "f32") || alEqual(ety, "f64")) {
+		return alCons([]any{
+			alSym("l.store"),
+			[]any{alSym("type"), alSym(ety)},
+			alSym("po"),
+			[]any{alSym("i"), alWrap((16 * slot))},
+			r,
+		}, acc)
+	} else {
+		x := xaBeWasmSimdFxNm("x", t, k)
+		__th_1 := acc
+		__th_2 := alCons([]any{
+			alSym("="),
+			[]any{x, alSym("i64")},
+			[]any{alSym("l.sext"), []any{alSym("type"), alSym("i64")}, r},
+		}, __th_1)
+		return alCons([]any{
+			alSym("l.store"),
+			[]any{alSym("type"), alSym("i64")},
+			alSym("po"),
+			[]any{alSym("i"), alWrap((16 * slot))},
+			x,
+		}, __th_2)
+	}
+}
+
+// Binary ops of one lane shape (slots 16t .. 16t+9), then fma (16t+10, integer lanes or host-fma float lanes).
+func xaBeWasmSimdFxBins(t any, vty any, ops any, k any, acc any) any {
+	if (ops == nil) {
+		f := xaBeWasmSimdFxNm("r", t, k)
+		a := xaBeWasmSimdFxNm("a", t, 0)
+		__th_1 := acc
+		__th_2 := alCons([]any{
+			alSym("="),
+			[]any{f, vty},
+			[]any{alSym("v.fma"), a, xaBeWasmSimdFxNm("a", t, 1), xaBeWasmSimdFxNm("a", t, 2)},
+		}, __th_1)
+		return alCons([]any{
+			alSym("v.store"),
+			[]any{alSym("type"), vty},
+			alSym("po"),
+			[]any{alSym("i"), alWrap((16 * alWrap((alWrap((16 * t)) + k))))},
+			f,
+		}, __th_2)
+	} else {
+		r := xaBeWasmSimdFxNm("r", t, k)
+		return xaBeWasmSimdFxBins(
+			t,
+			vty,
+			alTail(ops),
+			alWrap((k + 1)),
+			func() any {
+				__th_1 := acc
+				__th_2 := alCons([]any{
+					alSym("="),
+					[]any{r, vty},
+					[]any{alHead(ops), xaBeWasmSimdFxNm("a", t, 0), xaBeWasmSimdFxNm("a", t, 1)},
+				}, __th_1)
+				return alCons([]any{
+					alSym("v.store"),
+					[]any{alSym("type"), vty},
+					alSym("po"),
+					[]any{alSym("i"), alWrap((16 * alWrap((alWrap((16 * t)) + k))))},
+					r,
+				}, __th_2)
+			}(),
+		)
+	}
+}
+
+// Lane-shape group t: loads, binary ops and fma, movemask (16t+11), reduce add/min/max (16t+12..14) and the last
+// lane's extract (16t+15).
+func xaBeWasmSimdFxGroup(t any, vty any, acc any) any {
+	ety := alStr(nth(1, vty))
+	ty := []any{alSym("type"), vty}
+	a := xaBeWasmSimdFxNm("a", t, 0)
+	a0 := func() any {
+		__th_1 := acc
+		__th_2 := alCons([]any{alSym("="), []any{a, vty}, []any{alSym("v.load"), ty, alSym("pa"), []any{alSym("i"), 0}}}, __th_1)
+		__th_3 := alCons([]any{
+			alSym("="),
+			[]any{xaBeWasmSimdFxNm("a", t, 1), vty},
+			[]any{alSym("v.load"), ty, alSym("pa"), []any{alSym("i"), 16}},
+		}, __th_2)
+		return alCons([]any{
+			alSym("="),
+			[]any{xaBeWasmSimdFxNm("a", t, 2), vty},
+			[]any{alSym("v.load"), ty, alSym("pa"), []any{alSym("i"), 32}},
+		}, __th_3)
+	}()
+	a1 := xaBeWasmSimdFxBins(
+		t,
+		vty,
+		[]any{
+			alSym("v.add"),
+			alSym("v.sub"),
+			alSym("v.mul"),
+			alSym("v.min"),
+			alSym("v.max"),
+			alSym("v.cmpeq"),
+			alSym("v.cmpgt"),
+			alSym("v.and"),
+			alSym("v.or"),
+			alSym("v.xor"),
+		},
+		0,
+		a0,
+	)
+	m := xaBeWasmSimdFxNm("m", t, 0)
+	a2 := func() any {
+		__th_1 := a1
+		__th_2 := alCons([]any{alSym("="), []any{m, alSym("i64")}, []any{alSym("v.movemask"), ty, a}}, __th_1)
+		return alCons([]any{
+			alSym("l.store"),
+			[]any{alSym("type"), alSym("i64")},
+			alSym("po"),
+			[]any{alSym("i"), alWrap((16 * alWrap((alWrap((16 * t)) + 11))))},
+			m,
+		}, __th_2)
+	}()
+	a3 := xaBeWasmSimdFxReds(t, vty, a, []any{alSym("add"), alSym("min"), alSym("max")}, 12, a2)
+	e := xaBeWasmSimdFxNm("e", t, 0)
+	a4 := alCons([]any{
+		alSym("="),
+		[]any{e, nth(1, vty)},
+		[]any{
+			alSym("v.extract"),
+			[]any{alSym("type"), nth(1, vty)},
+			a,
+			[]any{alSym("i"), alWrap((nth(2, vty) - 1))},
+		},
+	}, a3)
+	return xaBeWasmSimdFxSstore(e, ety, t, 99, alWrap((alWrap((16 * t)) + 15)), a4)
+}
+
+// v.reduce of vector a with each reduction in rops, results in consecutive slots from 16t + k.
+func xaBeWasmSimdFxReds(t any, vty any, a any, rops any, k any, acc any) any {
+	if (rops == nil) {
+		return acc
+	} else {
+		r := xaBeWasmSimdFxNm("q", t, k)
+		return xaBeWasmSimdFxReds(
+			t,
+			vty,
+			a,
+			alTail(rops),
+			alWrap((k + 1)),
+			xaBeWasmSimdFxSstore(
+				r,
+				alStr(nth(1, vty)),
+				t,
+				k,
+				func() any { if (k < 20) { return alWrap((alWrap((16 * t)) + k)) }; return alWrap((96 + k)) }(),
+				alCons([]any{
+					alSym("="),
+					[]any{r, nth(1, vty)},
+					[]any{alSym("v.reduce"), []any{alSym("sym"), alHead(rops)}, []any{alSym("type"), vty}, a},
+				}, acc),
+			),
+		)
+	}
+}
+
+// Slots 96..: broadcast of a loaded scalar (96+t) and of an immediate (102+t), the two widenings (110, 111) and
+// integer reduce mul/and/or/xor plus float reduce mul (k 20.. maps to slot 96 + k).
+func xaBeWasmSimdFxMisc(tys any, t any, acc any) any {
+	if (tys == nil) {
+		__th_1 := acc
+		__th_2 := xaBeWasmSimdFxWiden(2, 3, 110, __th_1)
+		return xaBeWasmSimdFxWiden(4, 5, 111, __th_2)
+	} else {
+		vty := alHead(tys)
+		ety := nth(1, vty)
+		fl := (alEq(ety, alSym("f32")) || alEq(ety, alSym("f64")))
+		s := xaBeWasmSimdFxNm("s", t, 0)
+		b := xaBeWasmSimdFxNm("b", t, 0)
+		c := xaBeWasmSimdFxNm("b", t, 1)
+		sty := func() any { if alTruthy(fl) { return ety }; return alSym("i64") }()
+		__th_1 := func() any {
+			__th_1 := acc
+			__th_2 := alCons([]any{
+				alSym("="),
+				[]any{s, sty},
+				[]any{alSym("l.load"), []any{alSym("type"), sty}, alSym("pa"), []any{alSym("i"), 0}},
+			}, __th_1)
+			__th_3 := alCons([]any{alSym("="), []any{b, vty}, []any{alSym("v.broadcast"), []any{alSym("type"), vty}, s}}, __th_2)
+			__th_4 := alCons([]any{
+				alSym("v.store"),
+				[]any{alSym("type"), vty},
+				alSym("po"),
+				[]any{alSym("i"), alWrap((16 * alWrap((96 + t))))},
+				b,
+			}, __th_3)
+			__th_5 := alCons([]any{
+				alSym("="),
+				[]any{c, vty},
+				[]any{
+					alSym("v.broadcast"),
+					[]any{alSym("type"), vty},
+					func() any { if alTruthy(fl) { return []any{alSym("f"), 3} }; return []any{alSym("i"), -5} }(),
+				},
+			}, __th_4)
+			return alCons([]any{
+				alSym("v.store"),
+				[]any{alSym("type"), vty},
+				alSym("po"),
+				[]any{alSym("i"), alWrap((16 * alWrap((102 + t))))},
+				c,
+			}, __th_5)
+		}()
+		__th_2 := xaBeWasmSimdFxReds(
+			t,
+			vty,
+			xaBeWasmSimdFxNm("a", t, 0),
+			func() any { if alTruthy(fl) { return []any{alSym("mul")} }; return []any{alSym("mul"), alSym("and"), alSym("or"), alSym("xor")} }(),
+			alWrap((20 + alWrap((4 * t)))),
+			__th_1,
+		)
+		return xaBeWasmSimdFxMisc(alTail(tys), alWrap((t + 1)), __th_2)
+	}
+}
+
+// v.widen of group ts's vector a into group td's lane shape, stored in slot.
+func xaBeWasmSimdFxWiden(ts any, td any, slot any, acc any) any {
+	w := xaBeWasmSimdFxNm("w", ts, 0)
+	vty := nth(td, xaBeWasmSimdFxTys())
+	__th_1 := acc
+	__th_2 := alCons([]any{
+		alSym("="),
+		[]any{w, vty},
+		[]any{alSym("v.widen"), []any{alSym("type"), vty}, xaBeWasmSimdFxNm("a", ts, 0)},
+	}, __th_1)
+	return alCons([]any{
+		alSym("v.store"),
+		[]any{alSym("type"), vty},
+		alSym("po"),
+		[]any{alSym("i"), alWrap((16 * slot))},
+		w,
+	}, __th_2)
+}
+
+// Walk the six lane-shape groups for xa-be-wasm-simd-fixture.
+func xaBeWasmSimdFxGroups(tys any, t any, acc any) any {
+	if (tys == nil) {
+		return acc
+	} else {
+		return xaBeWasmSimdFxGroups(alTail(tys), alWrap((t + 1)), xaBeWasmSimdFxGroup(t, alHead(tys), acc))
+	}
+}
+
+// The SIMD128 fixture module: `simd_run () -> i64` over every lowered v.* op (see the section note above).
+func xaBeWasmSimdFixture() any {
+	pre := []any{
+		[]any{
+			alSym("="),
+			[]any{alSym("pa"), alSym("ptr")},
+			[]any{alSym("l.i64.to.ptr"), []any{alSym("i"), 4096}},
+		},
+		[]any{
+			alSym("="),
+			[]any{alSym("po"), alSym("ptr")},
+			[]any{alSym("l.i64.to.ptr"), []any{alSym("i"), 8192}},
+		},
+	}
+	body := xaBeWasmSimdFxMisc(
+		xaBeWasmSimdFxTys(),
+		0,
+		xaBeWasmSimdFxGroups(xaBeWasmSimdFxTys(), 0, reverse(pre)),
+	)
+	return []any{
+		alSym("air-module"),
+		alSym("wasmsimd"),
+		[]any{alSym("attrs"), alSym("privileged")},
+		[]any{
+			alSym("func"),
+			alSym("simd_run"),
+			nil,
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), []any{alSym("effects"), alSym("read"), alSym("write")}},
+			append(
+				[]any{alSym("block"), alSym("entry"), nil},
+				reverse(alCons([]any{alSym("ret"), []any{alSym("i"), 0}}, body)),
+			),
+		},
+	}
+}
+
+// Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
+// host.fma (rt_wasm_fma, function 1).
+func xaBeWasmSimdFixtureBytes() any {
+	parsed := xaAirParseMod(xaBeWasmSimdFixture())
+	m := func() any { if alTruthy(xaAirErrP(parsed)) { return func() any { panic(alTail(parsed)) }() }; return alTail(parsed) }()
+	check := xaAirVerifyModOpts(m, true)
+	fn := func() any { if alTruthy(alHead(check)) { return alHead(xaAirModFuncs(m)) }; return func() any { panic(xaAirDrvJoinErrs(nth(1, check), "")) }() }()
+	mc := alPut(alPut(map[any]any{}, "nogc", map[any]any{}), "fns", alPut(map[any]any{}, "rt_wasm_fma", []any{1}))
+	fx_2 := xaBeWasmMkFx(fn, nil, nil, nil, mc)
+	r := xaBeWasmEmitBody(fn, fx_2, mc)
+	pp := xaObjWasmPpBody(reverse(alHead(r)), 0, reverse(alGet(fx_2, "ltypes")), []any{126}, 0)
+	return xaObjWasmEmit(
+		[]any{
+			alCons(alSym("types"), []any{[]any{nil, []any{126}}, []any{[]any{124, 124, 124}, []any{124}}, []any{nil, nil}}),
+			alCons(alSym("imports"), []any{[]any{"host", "trap", 2}, []any{"host", "fma", 1}}),
+			alCons(alSym("funcs"), []any{
+				[]any{
+					0,
+					nth(2, pp),
+					xaObjWasmPpFix(nth(0, pp), xaObjWasmPpImpMap(0, 2, map[any]any{}), nth(3, pp), nil),
+				},
+			}),
+			alCons(alSym("memory"), []any{1, 1}),
+			alCons(alSym("globals"), xaBeWasmGlobals(61440, 0, 0)),
+			alCons(alSym("exports"), []any{[]any{"simd_run", 0, 2}, []any{"memory", 2, 0}}),
+		},
+	)
+}
+
+// Write the SIMD128 fixture from the test driver (`--call xa-be-wasm-simd-selftest-cli -- OUT.wasm`).
+// !caps: (!io !fs)
+func xaBeWasmSimdSelftestCli() any {
+	av := xaObjCliAfterDd(sysArgv())
+	xaObjWriteFile(alHead(av), xaBeWasmSimdFixtureBytes())
 	return 0
 }
 

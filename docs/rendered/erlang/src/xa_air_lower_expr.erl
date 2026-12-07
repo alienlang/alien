@@ -3610,7 +3610,7 @@ xa_air_l_lower_def(DefItem, St) ->
     end.
 
 %% Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
-%% (plus `no-loop-vec` on wasm32 or `acr-preempt` under preemptive ACR) when the `-O2` scan marked field 14.
+%% (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
 xa_air_l_def_fn_attrs(DefItem, Retcnt) ->
     Lo = case (xa_list_len(DefItem) > 14) of
         true -> al_nth(14, DefItem);

@@ -489,10 +489,17 @@
     (progn (print (cat "[PASS] " label)) 1)
     (error (cat label ": expected diagnostic " msg ", got " (nth 2 res)))))
 
-;; Discover the engines from the absolute paths that the Alien process launcher can execute.
-(def- w3-engine ((name str)) -> (? str) !fs-ro
+;; Discover the engines from /usr/local/bin and /usr/bin, else an absolute `$PATH` hit (such as a user-installed bun).
+(def- w3-engine ((name str)) -> (? str) (!fs-ro !exec)
   (let ((local (cat "/usr/local/bin/" name)) (system (cat "/usr/bin/" name)))
-    (cond ((sys-stat local) local) ((sys-stat system) system) (t nil))))
+    (cond ((sys-stat local) local) ((sys-stat system) system) (t (w3-path-engine name)))))
+
+;; Resolve an engine through `command -v`, accepting only an absolute path (never a relative or `.` PATH entry).
+(def- w3-path-engine ((name str)) -> (? str) !exec
+  (let* ((r (sys-exec (list "/bin/sh" "-c" "command -v \"$1\"" "_" name) ""))
+         (out (nth 1 r))
+         (p (if (and (fx> (len out) 0) (fx= (at out (fx- (len out) 1)) 10)) (sub out 0 (fx- (len out) 1)) out)))
+    (if (and (equal (car r) 0) (fx> (len p) 1) (fx= (at p 0) 47) (fx< (string-find p "\n" 0) 0)) p nil)))
 
 ;; Run and count one live validation or differential assertion; pre (an environment prefix such as /usr/bin/env
 ;; VAR=value) and eargs (engine flags before the script) adjust the engine invocation.
