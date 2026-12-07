@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 15 fns, 0 structs | 3 effectful]
+// [Alien pure view (js) | 22 fns, 0 structs | 3 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -244,6 +244,123 @@ function xavElfTableNamesP(tables) {
   );
 }
 
+/** Push a block's successors onto the reachability worklist, newest first. */
+// local
+/** @param {readonly unknown[]} xs @param {readonly unknown[]} wl @returns {readonly unknown[]} */
+function xavElfPushBlks(xs, wl) {
+  if ((xs === null)) {
+    return wl;
+  } else {
+    return xavElfPushBlks(tail(xs), cons(head(xs), wl));
+  }
+}
+
+/**
+ * Mark the blocks the entry reaches through the MIR verifier's own CFG (`cx` is
+ * `(vec imap bmap nb l2b llist fn-name has-jtbl jtbl-map)`), so verified jump-table arms count as reached.
+ */
+// local
+/** @param {readonly unknown[]} wl @param {readonly unknown[]} cx @param {XaiIntSet} seen @returns {XaiIntSet} */
+function xavElfReach(wl, cx, seen) {
+  if ((wl === null)) {
+    return seen;
+  } else {
+    const b = head(wl);
+    if (((b < 0n) || (b >= al_at(cx, 2n)) || seen.has(b))) {
+      return xavElfReach(tail(wl), cx, seen);
+    } else {
+      const [succs, _j, _e, _d] = xavAmirBlockSuccs(
+  b,
+  al_at(cx, 2n),
+  al_at(cx, 1n),
+  al_at(cx, 0n),
+  al_at(cx, 4n),
+  al_at(cx, 3n),
+  al_at(cx, 5n),
+  al_at(cx, 6n),
+  al_at(cx, 7n)
+);
+      return xavElfReach(xavElfPushBlks(succs, tail(wl)), cx, mapPut(seen, b, true));
+    }
+  }
+}
+
+/** Index of the first instruction of block `[s, e)` that emits bytes; a bare label emits none. */
+// local
+/** @param {XaiInstVec} imap @param {bigint} s @param {bigint} e @returns {bigint} */
+function xavElfBlkCode(imap, s, e) {
+  if ((s >= e)) {
+    return -1n;
+  } else if ((head(al_at(imap, s)) === 0n)) {
+    return xavElfBlkCode(imap, al_wrap((s + 1n)), e);
+  } else {
+    return s;
+  }
+}
+
+/**
+ * Report the first unreached block that emits bytes. The dataflow pass visits reachable blocks only, so such
+ * bytes (an unguarded indirect jump, an absolute store, a thread-context write) would enter the bound image
+ * with no check beyond opcode and label bounds.
+ */
+// local
+/** @param {bigint} b @param {bigint} nb @param {XaiBlkVec} bmap @param {XaiInstVec} imap @param {XaiIntSet} seen @param {string} fname @returns {string} */
+function xavElfDeadErr(b, nb, bmap, imap, seen, fname) {
+  if ((b >= nb)) {
+    return "";
+  } else if (seen.has(b)) {
+    return xavElfDeadErr(al_wrap((b + 1n)), nb, bmap, imap, seen, fname);
+  } else {
+    const i = xavElfBlkCode(imap, head(al_at(bmap, b)), tail(al_at(bmap, b)));
+    if ((i < 0n)) {
+      return xavElfDeadErr(al_wrap((b + 1n)), nb, bmap, imap, seen, fname);
+    } else {
+      return (fname + "@" + al_str(i) + ": unreachable instruction in the closed packed profile" + " (no dataflow check verifies its bytes)");
+    }
+  }
+}
+
+/** Resolve a function's jump-table manifest to target blocks exactly as the dispatch verifier does. */
+// local
+/** @param {XaiStrIntMap} l2b @param {string} fname @returns {XaiJtblMap} */
+function xavElfJmap(jtbls, l2b, fname) {
+  const [ok, _err, jm, _cl] = xavAmirBuildJtblMap(jtbls, l2b, fname, new Map(), new Map());
+  if (al_truthy(ok)) {
+    return jm;
+  } else {
+    return new Map();
+  }
+}
+
+/** Build one function's CFG and report its first unreachable instruction, or "" when every block is reached. */
+// local
+/** @returns {string} */
+function xavElfFnDeadErr(fe) {
+  const fname = al_str(nth(0n, fe));
+  const idx = xavIndexFn(nth(4n, fe));
+  const l2b = nth(4n, idx);
+  const hasJ = al_bool((xavListLen(fe) === 6n));
+  const jmap = (al_truthy(hasJ) ? xavElfJmap(nth(5n, fe), l2b, fname) : new Map());
+  const cx = [nth(1n, idx), nth(2n, idx), nth(3n, idx), l2b, nth(5n, idx), fname, hasJ, jmap];
+  return xavElfDeadErr(0n, nth(3n, idx), nth(2n, idx), nth(1n, idx), xavElfReach([0n], cx, new Map()), fname);
+}
+
+/** Every emitted byte must belong to verified code, so one unreachable instruction rejects the whole image. */
+// local
+/** @param {readonly unknown[]} fns @returns {string} */
+function xavElfDeadCodeErr(fns) {
+  if ((!pairp(fns))) {
+    return "";
+  } else {
+    const e = xavElfFnDeadErr(head(fns));
+    if (al_equal(e, "")) {
+      return xavElfDeadCodeErr(tail(fns));
+    } else {
+      return e;
+    }
+  }
+}
+
 /** Commit to the complete function list and every table; legacy entries lack a binding manifest. */
 // local
 /** @param {readonly unknown[]} fns @param {readonly unknown[]} codeRev @param {readonly unknown[]} dataRev @returns {[boolean, readonly unknown[], readonly unknown[]]} */
@@ -300,8 +417,11 @@ function xavElfBindForm(elf, form, comp, td) {
     return "ELF binding requires a nonempty x86-64 MIR dump";
   } else {
     const [ok, msg, _af, _mf, _mi] = xavVerifyAirFormRt(form, xavMakeRtTablesOpts(true));
+    const dead = (al_truthy(ok) ? xavElfDeadCodeErr(nth(4n, form)) : "");
     if ((!al_truthy(ok))) {
       return msg;
+    } else if ((!(al_equal(dead, "")))) {
+      return dead;
     } else {
       const [planned, code, data] = xavElfPlan(nth(4n, form), [[0n, "_start"]], null);
       if ((!al_truthy(planned))) {
