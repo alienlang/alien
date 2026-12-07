@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 155 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 157 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -329,6 +329,9 @@ func xaO2InlineAstLoop(stk any, fname any, funs any, nodes any, selfcnt any, ucn
 					}
 				} else if alTruthy(xaO2InlineBannedHeadP(hname)) {
 					return nil
+				} else if ((alEqual(hname, "let") || alEqual(hname, "let*")) &&
+					(xaO2InlineShadowIdx(alHead(args), fname, 0) >= 0)) {
+					return xaO2InlineAstShadow(alEqual(hname, "let*"), args, rem, fname, funs, nn, selfcnt, ucnt)
 				} else if (alEqual(hname, "let") || alEqual(hname, "let*")) {
 					s1 := xaPushMcRhss(alHead(args), rem)
 					return xaO2InlineAstLoop(xaRevPrepend(alTail(args), s1), fname, funs, nn, selfcnt, ucnt)
@@ -351,6 +354,35 @@ func xaO2InlineAstLoop(stk any, fname any, funs any, nodes any, selfcnt any, ucn
 				}
 			}
 		}
+	}
+}
+
+// Index of the first `let`/`let*` binding of `bnds` from `i` whose variable is `fname`, or -1: a local that lexically
+// shadows the inlinee's own name, so references to it in its scope are neither self-calls nor self-references.
+func xaO2InlineShadowIdx(bnds any, fname any, i int64) any {
+	if (!pairp(bnds)) {
+		return -1
+	} else if (pairp(alHead(bnds)) &&
+		symbolp(xaMacBndVar(alHead(bnds))) &&
+		alEqual(alStr(xaMacBndVar(alHead(bnds))), fname)) {
+		return i
+	} else {
+		return xaO2InlineShadowIdx(alTail(bnds), fname, alWrap((i + 1)))
+	}
+}
+
+// xa-o2-inline-ast-loop step for a `let` (`seq` nil) or `let*` binding `fname` at xa-o2-inline-shadow-idx `k`: the
+// initializers outside the shadow's scope (all of a `let`'s, a `let*`'s up to its shadowing binding) are scanned
+// against `fname` with the rest of the stack, while the body and the later `let*` initializers are scanned first
+// with a name no symbol matches, keeping the node, self-call and user-call budgets exact.
+func xaO2InlineAstShadow(seq any, args any, rem any, fname any, funs any, nn any, selfcnt any, ucnt any) any {
+	bnds := alHead(args)
+	sp := func() any { if alTruthy(seq) { return xaTakeDrop(bnds, alWrap((xaO2InlineShadowIdx(bnds, fname, 0) + 1)), nil) }; return alCons(bnds, nil) }()
+	r := xaO2InlineAstLoop(xaPushMcRhss(alTail(sp), alTail(args)), "", funs, nn, selfcnt, ucnt)
+	if (r == nil) {
+		return nil
+	} else {
+		return xaO2InlineAstLoop(xaPushMcRhss(alHead(sp), rem), fname, funs, nth(0, r), nth(1, r), nth(2, r))
 	}
 }
 

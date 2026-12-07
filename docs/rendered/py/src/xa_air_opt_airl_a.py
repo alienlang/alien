@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -42,9 +42,6 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
-def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
-    if not isinstance(s, str): return s[i:j]
-    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -3749,7 +3746,8 @@ def xa_air_opt_l_sbpos_insts_use2_p(insts, i, n, v1, v2):
     else:
         return xa_air_opt_l_sbpos_insts_use2_p(insts, al_wrap((i + 1)), n, v1, v2)
 
-# True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2`.
+# True when any name in `(name ...)` entry list `es` starts with `pfx` or equals `v1` or `v2` (allocation-free prefix
+# test: this scan runs over every SSA definition once per sandbox-peeling candidate header).
 # local
 def xa_air_opt_l_sbpos_entries_hit_p(es, pfx, pn, v1, v2):
     if (es is None):
@@ -3758,7 +3756,7 @@ def xa_air_opt_l_sbpos_entries_hit_p(es, pfx, pn, v1, v2):
         nm = head(head(es))
         if (al_equal(nm, v1) or
             al_equal(nm, v2) or
-            (stringp(nm) and (al_len(nm) >= pn) and al_equal(al_sub(nm, 0, pn), pfx))):
+            (stringp(nm) and (al_len(nm) >= pn) and al_truthy(string_eq_at(nm, 0, pfx)))):
             return True
         else:
             return xa_air_opt_l_sbpos_entries_hit_p(tail(es), pfx, pn, v1, v2)
@@ -4026,8 +4024,7 @@ def xa_air_opt_l_sbpos_try_split_loop(rpo, blocks, preds, in_m, out_m, blkidx, i
                 (term is None) or
                 (not al_equal(str(xa_air_term_op(term)), "br")) or
                 (pre_name in blkidx) or
-                (trp_name in blkidx) or
-                al_truthy(xa_air_opt_l_sbpos_ssa_clash_p(blocks, 0, nb, ppfx, al_len(ppfx), v_sb2, v_eq2))):
+                (trp_name in blkidx)):
                 return xa_air_opt_l_sbpos_try_split_loop(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, nb)
             else:
                 i0 = insts[0]
@@ -4056,7 +4053,8 @@ def xa_air_opt_l_sbpos_try_split_loop(rpo, blocks, preds, in_m, out_m, blkidx, i
                     (not al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_v_op_arg2(bt_op), vsb, veq))) and
                     (not al_truthy(xa_air_opt_l_sbpos_ops_use2_p(xa_air_v_op_arg2(bf_op), vsb, veq))) and
                     (not al_truthy(xa_air_opt_l_sbpos_used_other_p(blocks, 0, nb, b, vsb, veq))) and
-                    (not (xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None) is None))):
+                    (not (xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None) is None)) and
+                    (not al_truthy(xa_air_opt_l_sbpos_ssa_clash_p(blocks, 0, nb, ppfx, al_len(ppfx), v_sb2, v_eq2)))):
                     pp = xa_air_opt_l_sbpos_mk_pre_params(xa_air_blk_params(blk), ppfx, 0, None, None)
                     pi0 = xa_air_mk_inst(
                         [[v_sb2, "i64"]],
@@ -4096,6 +4094,48 @@ def xa_air_opt_l_sbpos_try_split_loop(rpo, blocks, preds, in_m, out_m, blkidx, i
                 else:
                     return xa_air_opt_l_sbpos_try_split_loop(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, nb)
 
+# Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
+# `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
+# skip every other block, so walking only these finds the same first match without per-block name-clash scans.
+def xa_air_opt_l_sbpos_split_cands(rpo, blocks, preds, in_m, out_m, blkidx, info, acc):
+    if (rpo is None):
+        return reverse(acc)
+    else:
+        b = head(rpo)
+        st = in_m.get(b)
+        ps = preds.get(b)
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
+        ok = (
+            al_bool((not al_num_eq(b, 0))) and
+            (
+                al_bool((not (st is None))) and
+                (
+                    al_bool((not al_truthy(nth(0, st)))) and
+                    (
+                        al_bool((not al_eq(ps, sym("handler")))) and
+                        (
+                            pairp(ps) and
+                            (
+                                pairp(tail(ps)) and
+                                (
+                                    al_bool((al_len(xa_air_blk_insts(blk)) <= 8)) and
+                                    (
+                                        al_bool((not (term is None))) and
+                                        (
+                                            al_equal(str(xa_air_term_op(term)), "br") and
+                                            al_bool((not (xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None) is None)))
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        return xa_air_opt_l_sbpos_split_cands(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, (cons(b, acc) if al_truthy(ok) else acc))
+
 # Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants,
 # plus W12C loop-header sandbox pre-check peeling when entry has `sb=nil` and back-edges prove `sb=t`.
 def xa_air_opt_l_sb_pos_core(blocks, blkidx, rr_opt, has_hnd, has_hcase):
@@ -4125,11 +4165,16 @@ def xa_air_opt_l_sb_pos_core(blocks, blkidx, rr_opt, has_hnd, has_hcase):
                     if (al_len(blks_m) > 0):
                         return cons(xa_air_opt_h_merge_blks(blocks, 0, nb, blks_m, None), True)
                     else:
-                        s1 = xa_air_opt_l_sbpos_try_split_loop(rpo, blocks, preds, in_m, out_m, blkidx, info, nb)
+                        cands = xa_air_opt_l_sbpos_split_cands(rpo, blocks, preds, in_m, out_m, blkidx, info, None)
+                        s1 = (
+                            None
+                            if (cands is None)
+                            else xa_air_opt_l_sbpos_try_split_loop(cands, blocks, preds, in_m, out_m, blkidx, info, nb)
+                        )
                         sblks = (
-                            xa_air_opt_l_sbpos_try_split_hdr(rpo, blocks, preds, in_m, out_m, blkidx, info, nb)
-                            if (s1 is None)
-                            else s1
+                            s1
+                            if (al_truthy(s1) or (cands is None))
+                            else xa_air_opt_l_sbpos_try_split_hdr(cands, blocks, preds, in_m, out_m, blkidx, info, nb)
                         )
                         if (sblks is None):
                             return cons(blocks, None)
