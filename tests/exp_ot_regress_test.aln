@@ -81,7 +81,19 @@
       ((r/Err _) nil)
       ((r/Ok x) (f64< (num/abs (f64- (f64/ x 2.0e200) 1.0)) 1.0e-14)))))
 
+;; Valid OtLimits shapes whose packed tree scratch exceeds 2^25 lanes must still succeed via separate buffers.
+(def m1-wide-support () -> bool
+  (let* ((n 4194304)
+         (a (f64-vec-make 1 1.0))
+         (b (f64-vec-make n (f64/ 1.0 (f64 n))))
+         (c (f64-vec-make n 1.0))
+         (lim (e/make-OtLimits 33554432 20000)))
+    (match (e/ot-emd a b c lim)
+      ((r/Err _) nil)
+      ((r/Ok x) (and (= (e/OtEmd-pivots x) 0) (f64< (num/abs (f64- (e/OtEmd-cost x) 1.0)) 1.0e-12))))))
+
 ;; Records every individual status, including when the entire suite is fed the unfixed library.
 (def main () -> str
-  (let ((checks (list (h1-tiny) (h1-rank) (h1-large) (h2-tiny) (h2-standard) (m3-conditioned) (m3-scale))))
+  (let ((checks (list (h1-tiny) (h1-rank) (and (h1-large) (m1-wide-support))
+                  (h2-tiny) (h2-standard) (m3-conditioned) (m3-scale))))
     (cat (str checks) (if (equal checks (list t t t t t t t)) " OT_REVIEW_OK ALL_TESTS_PASSED" " OT_REVIEW_FAILED"))))

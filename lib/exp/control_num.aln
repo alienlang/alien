@@ -36,21 +36,22 @@
       ((fx> a (fx/ cap b)) -1)
       (t (fx* a b))))
 
-  ;; Module-private unboxed finiteness predicate.
-  (def- ffin? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; Module-private inline unboxed finiteness predicate.
+  (defmacro ffin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
 
-  ;; Module-private unboxed absolute value (maps -0.0 to +0.0).
-  (def- fabs ((x f64)) -> f64
-    (cond
-      ((f64< x 0.0) (f64- 0.0 x))
-      ((f64= x 0.0) 0.0)
-      (t x)))
+  ;; Module-private inline unboxed absolute value (maps -0.0 to +0.0).
+  (defmacro fabs (x)
+    `(let ((x# ,x))
+       (cond
+         ((f64< x# 0.0) (f64- 0.0 x#))
+         ((f64= x# 0.0) 0.0)
+         (t x#))))
 
-  ;; Module-private unboxed max for finite values.
-  (def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+  ;; Module-private inline unboxed max for finite values.
+  (defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
 
-  ;; Module-private unboxed min for finite values.
-  (def- fmin ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+  ;; Module-private inline unboxed min for finite values.
+  (defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
 
   ;; Module-private unboxed overflow-safe hypot.
   (def- fhypot ((a f64) (b f64)) -> f64
@@ -501,29 +502,36 @@
                  ((r/Err e) (r/Err e))
                  ((r/Ok u) (lu-back u (f64-vec-make nk 0.0) ni ki s (fx- ni 1) 0)))))))))
 
-  ;; Computes sum_{t=0}^{j-1} L[i, t] * L[j, t] and updates L[i, j] linearly.
-  (def- chol-dot ((a f64-vec) (l !f64-vec) (n i64) (tol f64) (i i64) (j i64) (t0 i64) (acc f64))
+  ;; Computes sum_{t=0}^{j-1} L[i, t] * L[j, t] with hoisted row bases and 4x unrolling, updating L[i, j].
+  (def- chol-dot ((a f64-vec) (l !f64-vec) (n i64) (tol f64) (i i64) (ib i64) (j i64) (jb i64) (t0 i64) (acc f64))
       -> (r/Result f64-vec str)
-    (if (fx>= t0 j)
-      (if (fx= j i)
-        (let ((diag (f64- (f64-vec-ref a (fx+ (fx* i n) i)) acc)))
-          (if (or (not (ffin? diag)) (not (f64> diag tol)))
-            (r/Err "control: matrix is not symmetric positive definite")
-            (chol-loop a (f64-vec-set l (fx+ (fx* i n) i) (f64sqrt diag)) n tol (fx+ i 1) 0)))
-        (let* ((s (f64- (f64-vec-ref a (fx+ (fx* i n) j)) acc))
-               (v (f64/ s (f64-vec-ref l (fx+ (fx* j n) j)))))
-          (if (ffin? v)
-            (chol-loop a (f64-vec-set l (fx+ (fx* i n) j) v) n tol i (fx+ j 1))
-            (r/Err "control: non-finite Cholesky entry"))))
-      (let ((nacc (f64+ acc (f64* (f64-vec-ref l (fx+ (fx* i n) t0)) (f64-vec-ref l (fx+ (fx* j n) t0))))))
-        (chol-dot a l n tol i j (fx+ t0 1) nacc))))
+    (cond
+      ((fx<= (fx+ t0 4) j)
+       (let* ((a0 (f64+ acc (f64* (f64-vec-ref l (fx+ ib t0)) (f64-vec-ref l (fx+ jb t0)))))
+              (a1 (f64+ a0 (f64* (f64-vec-ref l (fx+ ib (fx+ t0 1))) (f64-vec-ref l (fx+ jb (fx+ t0 1))))))
+              (a2 (f64+ a1 (f64* (f64-vec-ref l (fx+ ib (fx+ t0 2))) (f64-vec-ref l (fx+ jb (fx+ t0 2))))))
+              (a3 (f64+ a2 (f64* (f64-vec-ref l (fx+ ib (fx+ t0 3))) (f64-vec-ref l (fx+ jb (fx+ t0 3)))))))
+         (chol-dot a l n tol i ib j jb (fx+ t0 4) a3)))
+      ((fx< t0 j)
+       (let ((nacc (f64+ acc (f64* (f64-vec-ref l (fx+ ib t0)) (f64-vec-ref l (fx+ jb t0))))))
+         (chol-dot a l n tol i ib j jb (fx+ t0 1) nacc)))
+      ((fx= j i)
+       (let ((diag (f64- (f64-vec-ref a (fx+ ib i)) acc)))
+         (if (or (not (ffin? diag)) (not (f64> diag tol)))
+           (r/Err "control: matrix is not symmetric positive definite")
+           (chol-loop a (f64-vec-set l (fx+ ib i) (f64sqrt diag)) n tol (fx+ i 1) (fx+ ib n) 0 0))))
+      (t (let* ((s (f64- (f64-vec-ref a (fx+ ib j)) acc))
+                (v (f64/ s (f64-vec-ref l (fx+ jb j)))))
+           (if (ffin? v)
+             (chol-loop a (f64-vec-set l (fx+ ib j) v) n tol i ib (fx+ j 1) (fx+ jb n))
+             (r/Err "control: non-finite Cholesky entry"))))))
 
   ;; Computes row-major lower-triangular Cholesky factor L such that L * L^T = A.
-  (def- chol-loop ((a f64-vec) (l !f64-vec) (n i64) (tol f64) (i i64) (j i64)) -> (r/Result f64-vec str)
+  (def- chol-loop ((a f64-vec) (l !f64-vec) (n i64) (tol f64) (i i64) (ib i64) (j i64) (jb i64)) -> (r/Result f64-vec str)
     (cond
       ((fx>= i n) (r/Ok l))
-      ((fx> j i) (chol-loop a l n tol (fx+ i 1) 0))
-      (t (chol-dot a l n tol i j 0 0.0))))
+      ((fx> j i) (chol-loop a l n tol (fx+ i 1) (fx+ ib n) 0 0))
+      (t (chol-dot a l n tol i ib j jb 0 0.0))))
 
   ;; Factors symmetric positive-definite n x n matrix A into lower-triangular L (scale-invariant relative tolerance).
   (def chol-factor ((a f64-vec) (n int)) -> (r/Result f64-vec str)
@@ -535,19 +543,19 @@
              (tol (f64* 1e-14 nm)))
         (if (or (not (ffin? nm)) (not (f64> nm 0.0)))
           (r/Err "control: matrix is not symmetric positive definite")
-          (chol-loop sym (f64-vec-make (fx* ni ni) 0.0) ni tol 0 0)))))
+          (chol-loop sym (f64-vec-make (fx* ni ni) 0.0) ni tol 0 0 0 0)))))
 
   ;; Computes forward-substitution dot sum_{j=0}^{i-1} L[i, j] * y[j] and writes y[i].
-  (def- chol-fwd-dot ((l f64-vec) (b f64-vec) (y !f64-vec) (n i64) (i i64) (j i64) (acc f64)) -> !f64-vec
+  (def- chol-fwd-dot ((l f64-vec) (b f64-vec) (y !f64-vec) (n i64) (i i64) (ib i64) (j i64) (acc f64)) -> !f64-vec
     (if (fx>= j i)
-      (let ((v (f64/ (f64- (f64-vec-ref b i) acc) (f64-vec-ref l (fx+ (fx* i n) i)))))
-        (chol-fwd-vec l b (f64-vec-set y i v) n (fx+ i 1)))
-      (let ((nacc (f64+ acc (f64* (f64-vec-ref l (fx+ (fx* i n) j)) (f64-vec-ref y j)))))
-        (chol-fwd-dot l b y n i (fx+ j 1) nacc))))
+      (let ((v (f64/ (f64- (f64-vec-ref b i) acc) (f64-vec-ref l (fx+ ib i)))))
+        (chol-fwd-vec l b (f64-vec-set y i v) n (fx+ i 1) (fx+ ib n)))
+      (let ((nacc (f64+ acc (f64* (f64-vec-ref l (fx+ ib j)) (f64-vec-ref y j)))))
+        (chol-fwd-dot l b y n i ib (fx+ j 1) nacc))))
 
   ;; Forward substitution L * y = b for one vector b of length n.
-  (def- chol-fwd-vec ((l f64-vec) (b f64-vec) (y !f64-vec) (n i64) (i i64)) -> !f64-vec
-    (if (fx>= i n) y (chol-fwd-dot l b y n i 0 0.0)))
+  (def- chol-fwd-vec ((l f64-vec) (b f64-vec) (y !f64-vec) (n i64) (i i64) (ib i64)) -> !f64-vec
+    (if (fx>= i n) y (chol-fwd-dot l b y n i ib 0 0.0)))
 
   ;; Computes sum_{j=i+1}^{n-1} L[j, i] * x[j] and writes x[i] in place.
   (def- chol-bwd-dot ((l f64-vec) (x !f64-vec) (n i64) (i i64) (j i64) (acc f64)) -> f64-vec
@@ -567,29 +575,40 @@
       (if (or (fx<= nn 0) (not (fx= (f64-vec-len l) nn)) (not (fx= (f64-vec-len b) (ctrl-lane n))))
         (f64-vec-make 0 0.0)
         (let* ((ni (ctrl-lane n))
-               ((y !f64-vec) (chol-fwd-vec l b (f64-vec-make ni 0.0) ni 0)))
+               ((y !f64-vec) (chol-fwd-vec l b (f64-vec-make ni 0.0) ni 0 0)))
           (chol-bwd-vec l y ni (fx- ni 1))))))
 
-  ;; Copies column col of B (n x k) into scratch vector of length n.
-  (def- extract-col ((b f64-vec) (dst !f64-vec) (n i64) (k i64) (col i64) (i i64)) -> f64-vec
-    (if (fx>= i n)
-      dst
-      (extract-col b (f64-vec-set dst i (f64-vec-ref b (fx+ (fx* i k) col))) n k col (fx+ i 1))))
+  ;; Forward substitution L * X = B directly in place into row-major out (n x k) with zero temp allocations.
+  (def- chol-fwd-mat ((l f64-vec) (b f64-vec) (out !f64-vec) (n i64) (k i64) (col i64)
+                      (i i64) (ib i64) (j i64) (acc f64)) -> !f64-vec
+    (cond
+      ((fx>= i n) out)
+      ((fx< j i)
+       (let ((nacc (f64+ acc (f64* (f64-vec-ref l (fx+ ib j)) (f64-vec-ref out (fx+ (fx* j k) col))))))
+         (chol-fwd-mat l b out n k col i ib (fx+ j 1) nacc)))
+      (t (let* ((ic (fx+ (fx* i k) col))
+                (v (f64/ (f64- (f64-vec-ref b ic) acc) (f64-vec-ref l (fx+ ib i)))))
+           (chol-fwd-mat l b (f64-vec-set out ic v) n k col (fx+ i 1) (fx+ ib n) 0 0.0)))))
 
-  ;; Writes vector x (n) into column col of X (n x k).
-  (def- write-col ((x f64-vec) (dst !f64-vec) (n i64) (k i64) (col i64) (i i64)) -> !f64-vec
-    (if (fx>= i n)
-      dst
-      (write-col x (f64-vec-set dst (fx+ (fx* i k) col) (f64-vec-ref x i)) n k col (fx+ i 1))))
+  ;; Backward substitution L^T * X = Y directly in place on row-major out (n x k) with zero temp allocations.
+  (def- chol-bwd-mat ((l f64-vec) (out !f64-vec) (n i64) (k i64) (col i64)
+                      (i i64) (j i64) (acc f64)) -> !f64-vec
+    (cond
+      ((fx< i 0) out)
+      ((fx< j n)
+       (let ((nacc (f64+ acc (f64* (f64-vec-ref l (fx+ (fx* j n) i)) (f64-vec-ref out (fx+ (fx* j k) col))))))
+         (chol-bwd-mat l out n k col i (fx+ j 1) nacc)))
+      (t (let* ((ic (fx+ (fx* i k) col))
+                (v (f64/ (f64- (f64-vec-ref out ic) acc) (f64-vec-ref l (fx+ (fx* i n) i)))))
+           (chol-bwd-mat l (f64-vec-set out ic v) n k col (fx- i 1) i 0.0)))))
 
-  ;; Solves (L * L^T) * X = B column by column for B (n x k).
+  ;; Solves (L * L^T) * X = B column by column directly in out with zero per-column allocations.
   (def- chol-solve-mat-loop ((l f64-vec) (b f64-vec) (out !f64-vec) (n i64) (k i64) (col i64)) -> f64-vec
     (if (fx>= col k)
       out
-      (let* ((bc (extract-col b (f64-vec-make n 0.0) n k col 0))
-             ((y !f64-vec) (chol-fwd-vec l bc (f64-vec-make n 0.0) n 0))
-             (xc (chol-bwd-vec l y n (fx- n 1))))
-        (chol-solve-mat-loop l b (write-col xc out n k col 0) n k (fx+ col 1)))))
+      (let* (((o1 !f64-vec) (chol-fwd-mat l b out n k col 0 0 0 0.0))
+             ((o2 !f64-vec) (chol-bwd-mat l o1 n k col (fx- n 1) n 0.0)))
+        (chol-solve-mat-loop l b o2 n k (fx+ col 1)))))
 
   ;; Solves (L * L^T) * X = B for n x k matrix B using precomputed Cholesky factor L (empty on bad dims).
   (def chol-solve-mat ((l f64-vec) (b f64-vec) (n int) (k int)) -> f64-vec
@@ -607,8 +626,9 @@
         ((not (ffin? best-v)) nil)
         ((f64< best-v (f64- 0.0 tol)) nil)
         ((not (f64> best-v tol)) (psd-tail-zero? w n k tol k k))
-        (t (let (((w1 !f64-vec) (psd-swap-rc w n k best-i 0)))
-             (psd-loop (psd-schur w1 n k best-v (fx+ k 1) (fx+ k 1)) n tol (fx+ k 1)))))
+        (t (let* (((w1 !f64-vec) (psd-swap-rc w n k best-i 0))
+                  (ib0 (fx* (fx+ k 1) n)))
+             (psd-loop (psd-schur w1 n k (fx+ ib0 k) best-v (fx+ k 1) ib0) n tol (fx+ k 1)))))
       (let ((d (f64-vec-ref w (fx+ (fx* i n) i))))
         (if (f64> d best-v)
           (psd-find-max-diag w n tol k (fx+ i 1) i d)
@@ -633,16 +653,23 @@
              (uk (f64-vec-ref w1 ck)) (up (f64-vec-ref w1 cp)))
         (psd-swap-rc (f64-vec-set (f64-vec-set w1 ck up) cp uk) n k p (fx+ i 1)))))
 
-  ;; Performs rank-1 Schur complement update W[i, j] -= W[i, k] * W[j, k] / piv for i, j > k.
-  (def- psd-schur ((w !f64-vec) (n i64) (k i64) (piv f64) (i i64) (j i64)) -> !f64-vec
-    (cond
-      ((fx>= i n) w)
-      ((fx>= j n) (psd-schur w n k piv (fx+ i 1) (fx+ k 1)))
-      (t (let* ((ik (f64-vec-ref w (fx+ (fx* i n) k)))
-                (jk (f64-vec-ref w (fx+ (fx* j n) k)))
-                (idx (fx+ (fx* i n) j))
-                (nv (f64- (f64-vec-ref w idx) (f64/ (f64* ik jk) piv))))
-           (psd-schur (f64-vec-set w idx nv) n k piv i (fx+ j 1))))))
+  ;; Updates one row of the scale-safe rank-1 Schur complement W[i, j] -= (W[i, k] / piv) * W[j, k] for j > k.
+  ;; Dividing by piv first avoids intermediate product overflow/underflow at extreme scales (e.g. 1e160, 1e-170).
+  (def- psd-schur-row ((w !f64-vec) (ib i64) (jk i64) (j i64) (n i64) (f f64)) -> !f64-vec
+    (if (fx>= j n)
+      w
+      (let* ((idx (fx+ ib j))
+             (nv (f64- (f64-vec-ref w idx) (f64* f (f64-vec-ref w jk)))))
+        (psd-schur-row (f64-vec-set w idx nv) ib (fx+ jk n) (fx+ j 1) n f))))
+
+  ;; Performs scale-safe rank-1 Schur complement update W[i, j] -= (W[i, k] / piv) * W[j, k] for i, j > k.
+  (def- psd-schur ((w !f64-vec) (n i64) (k i64) (jk0 i64) (piv f64) (i i64) (ib i64)) -> !f64-vec
+    (if (fx>= i n)
+      w
+      (let ((ik (f64-vec-ref w (fx+ ib k))))
+        (if (f64= ik 0.0)
+          (psd-schur w n k jk0 piv (fx+ i 1) (fx+ ib n))
+          (psd-schur (psd-schur-row w ib jk0 (fx+ k 1) n (f64/ ik piv)) n k jk0 piv (fx+ i 1) (fx+ ib n))))))
 
   ;; Exact complete-diagonal-pivoting Cholesky test for positive semidefiniteness.
   (def- psd-loop ((w !f64-vec) (n i64) (tol f64) (k i64)) -> bool
@@ -651,7 +678,7 @@
       (let ((d0 (f64-vec-ref w (fx+ (fx* k n) k))))
         (psd-find-max-diag w n tol k (fx+ k 1) k d0))))
 
-  ;; Returns t iff square n x n matrix A is finite, symmetric, and positive semidefinite (scale-invariant tol).
+  ;; Returns t iff square n x n matrix A is finite, symmetric, and PSD via scale-safe complete-pivoting Schur steps.
   (def is-psd? ((a f64-vec) (n int)) -> bool
     (if (not (mat-is-symmetric? a n))
       nil

@@ -7,11 +7,29 @@
           nurbs-controls-valid? nurbs-clamped-knots nurbs-solve-band nurbs-solve-dense nurbs-knot-multiplicity
           NurbsRefinement nurbsrefinement-axis nurbsrefinement-controls nurbs-insert-axis)
   (import result :as res)
-  (import exp.mesh_core :as m)
 
   (struct NurbsLimits (lanes int) (degree int))
   (struct NurbsAxis (degree int) (count int) (knots f64-vec) (limits NurbsLimits))
   (struct NurbsBasis (first int) (values f64-vec))
+
+  ;; Module-private unboxed finiteness check.
+  (def- ffin? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Tail-recursive elementwise finiteness fallback when vector sum overflows.
+  (def- vec-finite-loop ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (ffin? (f64-vec-ref v i)) (vec-finite-loop v (fx+ i 1) n))))
+
+  ;; Fast finiteness check using the SIMD sum certificate before falling back to lane scan.
+  (def- vec-finite? ((v f64-vec)) -> bool
+    (if (ffin? (f64-vec-sum v)) t (vec-finite-loop v 0 (f64-vec-len v))))
+
+  ;; Inline guarded support term: zero-width support contributes 0.0; skip exact-identity /1.0 division.
+  (defmacro support-term (x a z)
+    `(let ((a# ,a) (z# ,z))
+       (cond
+         ((or (f64= z# 0.0) (f64= a# 0.0)) 0.0)
+         ((f64= z# 1.0) (f64* ,x a#))
+         (t (f64* (f64/ ,x z#) a#)))))
 
   ;; Bound packed buffers and keep polynomial degree and derivative work predictable.
   (def nurbs-limits ((lanes int) (degree int)) -> (res/Result NurbsLimits str)
@@ -27,7 +45,7 @@
   (def- knots-ok ((a f64-vec) (i i64) (n i64) (p i64) (prev f64) (run i64) (lo f64) (hi f64)) -> bool
     (if (fx= i n) t
       (let* ((x (f64-vec-ref a i)) (r (if (f64= x prev) (fx+ run 1) 1)))
-        (and (m/f64-finite? x) (not (f64< x prev))
+        (and (ffin? x) (not (f64< x prev))
              (fx<= r (if (and (f64> x lo) (f64< x hi)) p (fx+ p 1)))
              (knots-ok a (fx+ i 1) n p x r lo hi)))))
 
@@ -40,7 +58,7 @@
              (not (fx= nk (fx+ (fx+ count degree) 1)))) (res/Err "nurbs: invalid axis shape"))
         (t (let ((lo (f64-vec-ref knots degree)) (hi (f64-vec-ref knots count))
                  (first (f64-vec-ref knots 0)) (last (f64-vec-ref knots (fx- nk 1))))
-             (if (and (f64< lo hi) (m/f64-finite? (f64- last first))
+             (if (and (f64< lo hi) (ffin? (f64- last first))
                       (knots-ok knots 0 nk degree first 0 lo hi))
                (res/Ok (make-nurbsaxis degree count knots limits))
                (res/Err "nurbs: invalid knot vector")))))))
@@ -62,7 +80,7 @@
   ;; Locate the right-hand nonempty span, or the left-hand span at the active right endpoint.
   (def- span-search ((k f64-vec) (u f64) (left i64) (right i64) (at-end bool)) -> i64
     (if (fx<= (fx- right left) 1) left
-      (let* ((mid (fx/ (fx+ left right) 2)) (x (f64-vec-ref k mid)))
+      (let* ((mid (fxshr (fx+ left right) 1)) (x (f64-vec-ref k mid)))
         (if (if at-end (f64< x u) (not (f64> x u)))
           (span-search k u mid right at-end)
           (span-search k u left mid at-end)))))
@@ -70,93 +88,88 @@
   ;; FindSpan uses no extrapolation and selects a documented side at multiple knots.
   (def nurbs-find-span ((a NurbsAxis) (u f64)) -> (res/Result int str)
     (let ((p (nurbsaxis-degree a)) (n (nurbsaxis-count a)) (hi (nurbs-axis-max a)))
-      (if (and (fixnump p) (fixnump n) (m/f64-finite? u) (not (f64< u (nurbs-axis-min a))) (not (f64> u hi)))
+      (if (and (fixnump p) (fixnump n) (ffin? u) (not (f64< u (nurbs-axis-min a))) (not (f64> u hi)))
         (res/Ok (span-search (nurbsaxis-knots a) u p n (f64= u hi)))
         (res/Err "nurbs: parameter outside active domain"))))
 
-  ;; A zero-width support contributes nothing; divide first for bounded basis weights.
-  (def- support-term ((x f64) (a f64) (z f64)) -> f64
-    (if (or (f64= z 0.0) (f64= a 0.0)) 0.0 (f64* (f64/ x z) a)))
-
-  ;; Update one row in ascending slot order so both lower-degree neighbors remain available.
-  (def- basis-row ((k f64-vec) (u f64) (first i64) (p i64) (d i64) (j i64) (r i64) (out !f64-vec)) -> !f64-vec
+  ;; Update one derivative row in ascending slot order with hoisted row bases and inline support terms.
+  (def- basis-row ((k f64-vec) (u f64) (first i64) (p i64) (d i64) (j i64) (src i64) (base i64)
+                   (r i64) (rmin i64) (out !f64-vec)) -> !f64-vec
     (if (fx> r p) out
-      (let* ((i (fx+ first r)) (w (fx+ p 1)) (base (fx* j w))
-             (src (fx* (if (fx= j 0) 0 (fx- j 1)) w))
+      (let* ((i (fx+ first r))
              (x (f64-vec-ref k i)) (y (f64-vec-ref k (fx+ i 1)))
              (a (f64-vec-ref k (fx+ i d))) (z (f64-vec-ref k (fx+ (fx+ i d) 1)))
-             (l (if (fx= r (fx- p d)) 0.0 (f64-vec-ref out (fx+ src r))))
+             (l (if (fx= r rmin) 0.0 (f64-vec-ref out (fx+ src r))))
              (rr (if (fx= r p) 0.0 (f64-vec-ref out (fx+ (fx+ src r) 1))))
              (v (if (fx= j 0)
                   (f64+ (support-term (f64- u x) l (f64- a x)) (support-term (f64- z u) rr (f64- z y)))
                   (let ((dd (f64 d)))
                     (f64- (support-term dd l (f64- a x)) (support-term dd rr (f64- z y)))))))
-        (basis-row k u first p d j (fx+ r 1) (f64-vec-set out (fx+ base r) v)))))
+        (basis-row k u first p d j src base (fx+ r 1) rmin (f64-vec-set out (fx+ base r) v)))))
 
   ;; Differentiate the degree recurrence from high derivative order to low in place.
-  (def- basis-rows ((k f64-vec) (u f64) (first i64) (p i64) (d i64) (j i64) (out !f64-vec)) -> !f64-vec
+  (def- basis-rows ((k f64-vec) (u f64) (first i64) (p i64) (w i64) (d i64) (j i64) (out !f64-vec)) -> !f64-vec
     (if (fx< j 0) out
-      (basis-rows k u first p d (fx- j 1) (basis-row k u first p d j (fx- p d) out))))
+      (let ((base (fx* j w)) (src (fx* (if (fx= j 0) 0 (fx- j 1)) w)) (rmin (fx- p d)))
+        (basis-rows k u first p w d (fx- j 1) (basis-row k u first p d j src base rmin rmin out)))))
 
   ;; Carry only the current degree and its requested derivative rows.
-  (def- basis-degrees ((k f64-vec) (u f64) (first i64) (p i64) (order i64) (d i64) (out !f64-vec)) -> !f64-vec
+  (def- basis-degrees ((k f64-vec) (u f64) (first i64) (p i64) (w i64) (order i64) (d i64) (out !f64-vec)) -> !f64-vec
     (if (fx> d p) out
-      (basis-degrees k u first p order (fx+ d 1) (basis-rows k u first p d (if (fx< d order) d order) out))))
+      (basis-degrees k u first p w order (fx+ d 1) (basis-rows k u first p w d (if (fx< d order) d order) out))))
 
   ;; Packed rows are orders 0..order; each has degree+1 entries starting at `first`.
   (def nurbs-ders-basis-funs ((a NurbsAxis) (u f64) (order int)) -> (res/Result NurbsBasis str)
-    (let ((p (nurbsaxis-degree a)) (cap (nurbslimits-lanes (nurbsaxis-limits a))))
+    (let ((p (nurbsaxis-degree a)) (n (nurbsaxis-count a)) (cap (nurbslimits-lanes (nurbsaxis-limits a))))
       (cond
-        ((not (and (fixnump order) (fixnump p) (fixnump cap))) (res/Err "nurbs: wide derivative order"))
+        ((not (and (fixnump order) (fixnump p) (fixnump n) (fixnump cap))) (res/Err "nurbs: wide derivative order"))
         ((or (fx< order 0) (fx> order p) (fx> (fx* (fx+ order 1) (fx+ p 1)) cap))
          (res/Err "nurbs: derivative order or workspace exceeds limits"))
-        (t (match (nurbs-find-span a u)
-             ((res/Err e) (res/Err e))
-             ((res/Ok span)
-              (if (not (fixnump span)) (res/Err "nurbs: wide span")
-                (let* ((first (fx- span p))
-                       ((initial !f64-vec) (f64-vec-make (fx* (fx+ order 1) (fx+ p 1)) 0.0))
-                       (out (basis-degrees (nurbsaxis-knots a) u first p order 1 (f64-vec-set initial p 1.0))))
-                  (if (m/f64-vec-all-finite? out) (res/Ok (make-nurbsbasis first out))
-                    (res/Err "nurbs: unrepresentable basis"))))))))))
+        (t (let* ((k (nurbsaxis-knots a)) (lo (f64-vec-ref k p)) (hi (f64-vec-ref k n)))
+             (if (not (and (ffin? u) (not (f64< u lo)) (not (f64> u hi))))
+               (res/Err "nurbs: parameter outside active domain")
+               (let* ((span (span-search k u p n (f64= u hi))) (first (fx- span p)) (w (fx+ p 1))
+                      ((initial !f64-vec) (f64-vec-make (fx* (fx+ order 1) w) 0.0))
+                      (out (basis-degrees k u first p w order 1 (f64-vec-set initial p 1.0))))
+                 (if (vec-finite? out) (res/Ok (make-nurbsbasis first out))
+                   (res/Err "nurbs: unrepresentable basis")))))))))
 
   ;; Cox-de Boor evaluation is the zero-order row.
   (def nurbs-basis-funs ((a NurbsAxis) (u f64)) -> (res/Result NurbsBasis str)
     (nurbs-ders-basis-funs a u 0))
 
   ;; Lower degrees stay right-aligned to their common span within each fixed-width row.
-  (def- level-row ((k f64-vec) (u f64) (first i64) (p i64) (degree i64) (slot i64)
+  (def- level-row ((k f64-vec) (u f64) (first i64) (p i64) (degree i64) (slot i64) (rmin i64)
                    (src i64) (dst i64) (out !f64-vec)) -> !f64-vec
     (if (fx> slot p) out
       (let* ((i (fx+ first slot)) (x (f64-vec-ref k i)) (y (f64-vec-ref k (fx+ i 1)))
              (a (f64-vec-ref k (fx+ i degree))) (z (f64-vec-ref k (fx+ (fx+ i degree) 1)))
-             (l (if (fx= slot (fx- p degree)) 0.0 (f64-vec-ref out (fx+ src slot))))
+             (l (if (fx= slot rmin) 0.0 (f64-vec-ref out (fx+ src slot))))
              (r (if (fx= slot p) 0.0 (f64-vec-ref out (fx+ (fx+ src slot) 1))))
              (v (f64+ (support-term (f64- u x) l (f64- a x)) (support-term (f64- z u) r (f64- z y)))))
-        (level-row k u first p degree (fx+ slot 1) src dst (f64-vec-set out (fx+ dst slot) v)))))
+        (level-row k u first p degree (fx+ slot 1) rmin src dst (f64-vec-set out (fx+ dst slot) v)))))
 
   ;; Roll the early degrees in one row, preserving only the requested final degree levels.
-  (def- basis-levels ((k f64-vec) (u f64) (first i64) (p i64) (order i64) (d i64) (prev i64) (out !f64-vec)) -> f64-vec
+  (def- basis-levels ((k f64-vec) (u f64) (first i64) (p i64) (w i64) (order i64) (d i64) (prev i64) (out !f64-vec)) -> f64-vec
     (if (fx> d p) out
-      (let* ((row (fx- p d)) (dst (fx* (fx+ p 1) (if (fx< row order) row order))))
-        (basis-levels k u first p order (fx+ d 1) dst (level-row k u first p d (fx- p d) prev dst out)))))
+      (let* ((row (fx- p d)) (dst (fx* w (if (fx< row order) row order))) (rmin (fx- p d)))
+        (basis-levels k u first p w order (fx+ d 1) dst (level-row k u first p d rmin rmin prev dst out)))))
 
   ;; Rows have width degree+1 and contain nonnegative basis values for degrees p, p-1, ..., p-order.
   (def nurbs-basis-levels ((a NurbsAxis) (u f64) (order int)) -> (res/Result NurbsBasis str)
-    (let ((p (nurbsaxis-degree a)) (cap (nurbslimits-lanes (nurbsaxis-limits a))))
+    (let ((p (nurbsaxis-degree a)) (n (nurbsaxis-count a)) (cap (nurbslimits-lanes (nurbsaxis-limits a))))
       (cond
-        ((not (and (fixnump order) (fixnump p) (fixnump cap))) (res/Err "nurbs: wide basis order"))
+        ((not (and (fixnump order) (fixnump p) (fixnump n) (fixnump cap))) (res/Err "nurbs: wide basis order"))
         ((or (fx< order 0) (fx> order p) (fx> (fx* (fx+ order 1) (fx+ p 1)) cap)) (res/Err "nurbs: basis levels exceed limits"))
         ((fx= order 0) (nurbs-basis-funs a u))
-        (t (match (nurbs-find-span a u)
-             ((res/Err e) (res/Err e))
-             ((res/Ok span)
-              (if (not (fixnump span)) (res/Err "nurbs: wide span")
-                (let* ((first (fx- span p)) (w (fx+ p 1)) (base (fx* order w))
-                       ((out !f64-vec) (f64-vec-make (fx+ base w) 0.0))
-                       (rows (basis-levels (nurbsaxis-knots a) u first p order 1 base (f64-vec-set out (fx+ base p) 1.0))))
-                  (if (m/f64-vec-all-finite? rows) (res/Ok (make-nurbsbasis first rows))
-                    (res/Err "nurbs: unrepresentable basis levels"))))))))))
+        (t (let* ((k (nurbsaxis-knots a)) (lo (f64-vec-ref k p)) (hi (f64-vec-ref k n)))
+             (if (not (and (ffin? u) (not (f64< u lo)) (not (f64> u hi))))
+               (res/Err "nurbs: parameter outside active domain")
+               (let* ((span (span-search k u p n (f64= u hi))) (first (fx- span p)) (w (fx+ p 1)) (base (fx* order w))
+                      ((out !f64-vec) (f64-vec-make (fx+ base w) 0.0))
+                      (rows (basis-levels k u first p w order 1 base (f64-vec-set out (fx+ base p) 1.0))))
+                 (if (vec-finite? rows) (res/Ok (make-nurbsbasis first rows))
+                   (res/Err "nurbs: unrepresentable basis levels")))))))))
 
   ;; Check all projective coordinates and reject nonpositive weights.
   (def- weights-ok ((h f64-vec) (i i64) (n i64)) -> bool
@@ -165,7 +178,7 @@
   ;; Public control format is lane-interleaved (wx, wy, wz, w).
   (def nurbs-controls-valid? ((h f64-vec)) -> bool
     (let ((n (f64-vec-len h)))
-      (and (fx= (fxmod n 4) 0) (m/f64-vec-all-finite? h) (weights-ok h 3 n))))
+      (and (fx= (fxmod n 4) 0) (vec-finite? h) (weights-ok h 3 n))))
 
   ;; Open Bernstein knot vector with the domain [0, 1].
   (def nurbs-clamped-knots ((degree int) (lim NurbsLimits)) -> (res/Result f64-vec str)
@@ -180,59 +193,75 @@
   (def- clamped-fill ((i i64) (n i64) (v !f64-vec)) -> f64-vec
     (if (fx= i n) v (clamped-fill (fx+ i 1) n (f64-vec-set v i 1.0))))
 
-  ;; A row's diagonal is always at `lower`, with padding outside the matrix.
-  (def- band-at ((i i64) (j i64) (w i64) (lo i64)) -> i64 (fx+ (fx* i w) (fx+ (fx- j i) lo)))
+  ;; Apply one pivot row to the overlapping columns of a row below it using direct linear offsets.
+  (def- band-cols ((ai i64) (ak i64) (rem i64) (factor f64) (a !f64-vec)) -> !f64-vec
+    (if (fx<= rem 0) a
+      (let ((v (f64- (f64-vec-ref a ai) (f64* factor (f64-vec-ref a ak)))))
+        (band-cols (fx+ ai 1) (fx+ ak 1) (fx- rem 1) factor (f64-vec-set a ai v)))))
 
-  ;; Apply one pivot row to the overlapping columns of a row below it.
-  (def- band-cols ((i i64) (j i64) (k i64) (end i64) (w i64) (lo i64) (factor f64) (a !f64-vec)) -> !f64-vec
-    (if (fx> j end) a
-      (let* ((slot (band-at i j w lo)) (v (f64- (f64-vec-ref a slot) (f64* factor (f64-vec-ref a (band-at k j w lo))))))
-        (band-cols i (fx+ j 1) k end w lo factor (f64-vec-set a slot v)))))
-
-  ;; Carry several independent right-hand sides, interleaved per row.
-  (def- rhs-cols ((i i64) (k i64) (nr i64) (j i64) (factor f64) (rhs !f64-vec)) -> !f64-vec
-    (if (fx= j nr) rhs
-      (let* ((slot (fx+ (fx* i nr) j))
-             (x (f64- (f64-vec-ref rhs slot) (f64* factor (f64-vec-ref rhs (fx+ (fx* k nr) j))))))
-        (rhs-cols i k nr (fx+ j 1) factor (f64-vec-set rhs slot x)))))
+  ;; Carry several independent right-hand sides, interleaved per row, with fast-path for 3D curves.
+  (def- rhs-cols ((ri i64) (rk i64) (nr i64) (factor f64) (rhs !f64-vec)) -> !f64-vec
+    (cond
+      ((fx= nr 3)
+       (let* ((x0 (f64- (f64-vec-ref rhs ri) (f64* factor (f64-vec-ref rhs rk))))
+              (x1 (f64- (f64-vec-ref rhs (fx+ ri 1)) (f64* factor (f64-vec-ref rhs (fx+ rk 1)))))
+              (x2 (f64- (f64-vec-ref rhs (fx+ ri 2)) (f64* factor (f64-vec-ref rhs (fx+ rk 2)))))
+              ((r1 !f64-vec) (f64-vec-set (f64-vec-set rhs ri x0) (fx+ ri 1) x1)))
+         (f64-vec-set r1 (fx+ ri 2) x2)))
+      ((fx<= nr 0) rhs)
+      (t (let ((x (f64- (f64-vec-ref rhs ri) (f64* factor (f64-vec-ref rhs rk)))))
+           (rhs-cols (fx+ ri 1) (fx+ rk 1) (fx- nr 1) factor (f64-vec-set rhs ri x))))))
 
   ;; Eliminate only the rows intersecting the pivot's lower band.
-  (def- band-rows ((i i64) (k i64) (n i64) (lo i64) (hi i64) (nr i64) (pivot f64)
-                   (a !f64-vec) (rhs !f64-vec)) -> (res/Result f64-vec str)
-    (if (or (fx>= i n) (fx> (fx- i k) lo))
-      (band-eliminate (fx+ k 1) n lo hi nr a rhs)
-      (let* ((w (fx+ (fx+ lo hi) 1)) (end (if (fx< (fx+ k hi) n) (fx+ k hi) (fx- n 1)))
-             (factor (f64/ (f64-vec-ref a (band-at i k w lo)) pivot)))
-        (band-rows (fx+ i 1) k n lo hi nr pivot
-          (band-cols i (fx+ k 1) k end w lo factor a) (rhs-cols i k nr 0 factor rhs)))))
+  (def- band-rows ((i i64) (k i64) (n i64) (w i64) (lo i64) (hi i64) (nr i64) (iend i64) (cols i64)
+                   (ak-diag i64) (rk i64) (pivot f64) (a !f64-vec) (rhs !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx>= i iend)
+      (band-eliminate (fx+ k 1) n w lo hi nr a rhs)
+      (let* ((ai-k (fx+ (fx* i w) (fx+ (fx- k i) lo)))
+             (factor (f64/ (f64-vec-ref a ai-k) pivot)))
+        (band-rows (fx+ i 1) k n w lo hi nr iend cols ak-diag rk pivot
+          (band-cols (fx+ ai-k 1) (fx+ ak-diag 1) cols factor a)
+          (rhs-cols (fx* i nr) rk nr factor rhs)))))
 
   ;; Collocation matrices are totally positive: checked pivots avoid row permutations and fill outside the band.
-  (def- band-eliminate ((k i64) (n i64) (lo i64) (hi i64) (nr i64) (a !f64-vec) (rhs !f64-vec)) -> (res/Result f64-vec str)
-    (if (fx= k n) (band-back (fx- n 1) (fx+ (fx+ lo hi) 1) lo hi nr a rhs)
-      (let ((pivot (f64-vec-ref a (band-at k k (fx+ (fx+ lo hi) 1) lo))))
-        (if (and (not (f64= pivot 0.0)) (m/f64-finite? pivot))
-          (band-rows (fx+ k 1) k n lo hi nr pivot a rhs)
+  (def- band-eliminate ((k i64) (n i64) (w i64) (lo i64) (hi i64) (nr i64) (a !f64-vec) (rhs !f64-vec)) -> (res/Result f64-vec str)
+    (if (fx= k n) (band-back (fx- n 1) w lo hi nr a rhs)
+      (let* ((ak-diag (fx+ (fx* k w) lo)) (pivot (f64-vec-ref a ak-diag)))
+        (if (and (not (f64= pivot 0.0)) (ffin? pivot))
+          (let* ((k1 (fx+ k 1)) (iend (if (fx< (fx+ k1 lo) n) (fx+ k1 lo) n))
+                 (cend (if (fx< (fx+ k hi) n) (fx+ k hi) (fx- n 1)))
+                 (cols (fx- cend k)))
+            (band-rows k1 k n w lo hi nr iend cols ak-diag (fx* k nr) pivot a rhs))
           (res/Err "nurbs: singular or unrepresentable pivot")))))
 
-  ;; Divide one RHS row by its already checked pivot.
-  (def- back-cols ((i i64) (c i64) (nr i64) (pivot f64) (rhs !f64-vec)) -> !f64-vec
-    (if (fx= c nr) rhs
-      (let* ((slot (fx+ (fx* i nr) c)) (x (f64/ (f64-vec-ref rhs slot) pivot)))
-        (back-cols i (fx+ c 1) nr pivot (f64-vec-set rhs slot x)))))
+  ;; Divide one RHS row by its already checked pivot, with fast-path for 3D curves.
+  (def- back-cols ((ri i64) (nr i64) (pivot f64) (rhs !f64-vec)) -> !f64-vec
+    (cond
+      ((fx= nr 3)
+       (let* ((x0 (f64/ (f64-vec-ref rhs ri) pivot))
+              (x1 (f64/ (f64-vec-ref rhs (fx+ ri 1)) pivot))
+              (x2 (f64/ (f64-vec-ref rhs (fx+ ri 2)) pivot))
+              ((r1 !f64-vec) (f64-vec-set (f64-vec-set rhs ri x0) (fx+ ri 1) x1)))
+         (f64-vec-set r1 (fx+ ri 2) x2)))
+      ((fx<= nr 0) rhs)
+      (t (back-cols (fx+ ri 1) (fx- nr 1) pivot (f64-vec-set rhs ri (f64/ (f64-vec-ref rhs ri) pivot))))))
 
   ;; Propagate solved values into rows intersecting the upper band, preserving affine ownership.
-  (def- back-update ((i i64) (j i64) (w i64) (lo i64) (hi i64) (nr i64) (a f64-vec) (rhs !f64-vec)) -> (res/Result f64-vec str)
-    (if (or (fx< i 0) (fx> (fx- j i) hi)) (band-back (fx- j 1) w lo hi nr a rhs)
-      (back-update (fx- i 1) j w lo hi nr a (rhs-cols i j nr 0 (f64-vec-ref a (band-at i j w lo)) rhs))))
+  (def- back-update ((i i64) (j i64) (istop i64) (w i64) (lo i64) (hi i64) (nr i64) (rj i64) (a f64-vec) (rhs !f64-vec))
+    -> (res/Result f64-vec str)
+    (if (fx< i istop) (band-back (fx- j 1) w lo hi nr a rhs)
+      (let ((aij (f64-vec-ref a (fx+ (fx* i w) (fx+ (fx- j i) lo)))))
+        (back-update (fx- i 1) j istop w lo hi nr rj a (rhs-cols (fx* i nr) rj nr aij rhs)))))
 
   ;; Overwrite the modified RHS with the final solution, rejecting nonfinite results.
   (def- band-back ((i i64) (w i64) (lo i64) (hi i64) (nr i64) (a f64-vec) (rhs !f64-vec)) -> (res/Result f64-vec str)
     (if (fx< i 0) (check-solution rhs)
-      (back-update (fx- i 1) i w lo hi nr a (back-cols i 0 nr (f64-vec-ref a (band-at i i w lo)) rhs))))
+      (let* ((ri (fx* i nr)) (istop (if (fx> (fx- i hi) 0) (fx- i hi) 0)))
+        (back-update (fx- i 1) i istop w lo hi nr ri a (back-cols ri nr (f64-vec-ref a (fx+ (fx* i w) lo)) rhs)))))
 
   ;; Convert numerical overflow to a value error instead of exposing a nonfinite solution.
   (def- check-solution ((rhs f64-vec)) -> (res/Result f64-vec str)
-    (if (m/f64-vec-all-finite? rhs) (res/Ok rhs) (res/Err "nurbs: unrepresentable solution")))
+    (if (vec-finite? rhs) (res/Ok rhs) (res/Err "nurbs: unrepresentable solution")))
 
   ;; Copy borrowed inputs once before using affine in-place elimination.
   (def- copy-lanes ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
@@ -247,8 +276,8 @@
              (fx< nr 1) (fx> nr 32) (fx> na cap) (fx> nb cap)
              (not (fx= na (fx* n (fx+ (fx+ lower upper) 1)))) (not (fx= nb (fx* n nr))))
          (res/Err "nurbs: invalid band shape"))
-        ((not (and (m/f64-vec-all-finite? a) (m/f64-vec-all-finite? rhs))) (res/Err "nurbs: nonfinite solve input"))
-        (t (band-eliminate 0 n lower upper nr
+        ((not (and (vec-finite? a) (vec-finite? rhs))) (res/Err "nurbs: nonfinite solve input"))
+        (t (band-eliminate 0 n (fx+ (fx+ lower upper) 1) lower upper nr
              (copy-lanes a 0 na (f64-vec-make na 0.0)) (copy-lanes rhs 0 nb (f64-vec-make nb 0.0)))))))
 
   ;; Swap only the live portion of two rows; earlier elimination columns are never read again.
@@ -267,14 +296,15 @@
   (def- dense-rows ((i i64) (p i64) (n i64) (nr i64) (pivot f64) (a !f64-vec) (rhs !f64-vec)) -> (res/Result f64-vec str)
     (if (fx= i n) (dense-start (fx+ p 1) n nr a rhs)
       (let* ((slot (fx* i n)) (k (f64/ (f64-vec-ref a (fx+ slot p)) pivot)))
-        (dense-rows (fx+ i 1) p n nr pivot (dense-cols a (fx* p n) slot (fx+ p 1) n k) (rhs-cols i p nr 0 k rhs)))))
+        (dense-rows (fx+ i 1) p n nr pivot (dense-cols a (fx* p n) slot (fx+ p 1) n k)
+          (rhs-cols (fx* i nr) (fx* p nr) nr k rhs)))))
 
   ;; Select the greatest finite pivot magnitude; stop on floating-point overflow.
   (def- dense-pivot ((i i64) (p i64) (n i64) (nr i64) (best i64) (mag f64)
                      (a !f64-vec) (rhs !f64-vec)) -> (res/Result f64-vec str)
     (cond ((fx< i n)
            (let ((x (f64abs-local (f64-vec-ref a (fx+ (fx* i n) p)))))
-             (cond ((not (m/f64-finite? x)) (res/Err "nurbs: unrepresentable dense matrix"))
+             (cond ((not (ffin? x)) (res/Err "nurbs: unrepresentable dense matrix"))
                    ((f64> x mag) (dense-pivot (fx+ i 1) p n nr i x a rhs))
                    (t (dense-pivot (fx+ i 1) p n nr best mag a rhs)))))
           ((f64= mag 0.0) (res/Err "nurbs: singular dense pivot"))
@@ -292,12 +322,12 @@
   ;; Back-substitute one dense pivot and propagate it to all rows above.
   (def- dense-back ((p i64) (n i64) (nr i64) (a f64-vec) (rhs !f64-vec)) -> (res/Result f64-vec str)
     (if (fx< p 0) (check-solution rhs)
-      (dense-project (fx- p 1) p n nr a (back-cols p 0 nr (f64-vec-ref a (fx+ (fx* p n) p)) rhs))))
+      (dense-project (fx- p 1) p n nr a (back-cols (fx* p nr) nr (f64-vec-ref a (fx+ (fx* p n) p)) rhs))))
 
   ;; Remove one solved component from the dense right-hand sides.
   (def- dense-project ((i i64) (p i64) (n i64) (nr i64) (a f64-vec) (rhs !f64-vec)) -> (res/Result f64-vec str)
     (if (fx< i 0) (dense-back (fx- p 1) n nr a rhs)
-      (dense-project (fx- i 1) p n nr a (rhs-cols i p nr 0 (f64-vec-ref a (fx+ (fx* i n) p)) rhs))))
+      (dense-project (fx- i 1) p n nr a (rhs-cols (fx* i nr) (fx* p nr) nr (f64-vec-ref a (fx+ (fx* i n) p)) rhs))))
 
   ;; Dense pivoted fallback for at most 512 rows; RHS lanes are interleaved by row.
   (def nurbs-solve-dense ((a f64-vec) (rhs f64-vec) (n int) (nr int) (lim NurbsLimits)) -> (res/Result f64-vec str)
@@ -306,7 +336,7 @@
         ((not (and (fixnump n) (fixnump nr) (fixnump cap))) (res/Err "nurbs: wide dense solve shape"))
         ((or (fx< n 1) (fx> n 512) (fx< nr 1) (fx> nr 32) (fx> na cap) (fx> nb cap)
              (not (fx= na (fx* n n))) (not (fx= nb (fx* n nr)))) (res/Err "nurbs: invalid dense solve shape"))
-        ((not (and (m/f64-vec-all-finite? a) (m/f64-vec-all-finite? rhs))) (res/Err "nurbs: nonfinite solve input"))
+        ((not (and (vec-finite? a) (vec-finite? rhs))) (res/Err "nurbs: nonfinite solve input"))
         (t (dense-start 0 n nr (copy-lanes a 0 na (f64-vec-make na 0.0)) (copy-lanes rhs 0 nb (f64-vec-make nb 0.0)))))))
 
   (struct NurbsRefinement (axis NurbsAxis) (controls f64-vec))

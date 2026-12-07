@@ -71,18 +71,19 @@
   ;; Matrix packing helpers, Schur/Hurwitz certification & Smith Lyapunov solver
   ;; ---------------------------------------------------------------------------
 
-  ;; Module-private unboxed finiteness predicate.
-  (def- ffin? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; Module-private inline unboxed finiteness predicate.
+  (defmacro ffin? (x) `(let ((x# ,x)) (f64= (f64- x# x#) 0.0)))
 
-  ;; Module-private unboxed absolute value.
-  (def- fabs ((x f64)) -> f64
-    (cond
-      ((f64< x 0.0) (f64- 0.0 x))
-      ((f64= x 0.0) 0.0)
-      (t x)))
+  ;; Module-private inline unboxed absolute value.
+  (defmacro fabs (x)
+    `(let ((x# ,x))
+       (cond
+         ((f64< x# 0.0) (f64- 0.0 x#))
+         ((f64= x# 0.0) 0.0)
+         (t x#))))
 
-  ;; Module-private unboxed max.
-  (def- fmax ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+  ;; Module-private inline unboxed max.
+  (defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
 
   ;; Adds the n x n identity matrix to flat row-major square matrix A.
   (def- add-eye-loop ((a f64-vec) (out !f64-vec) (n i64) (i i64) (j i64) (idx i64)) -> f64-vec
@@ -122,9 +123,33 @@
   (def- sqrt-k ((v f64) (k i64)) -> f64
     (if (fx<= k 0) v (sqrt-k (f64sqrt v) (fx- k 1))))
 
-  ;; Proves rho(F) < 1 by repeated squaring using Gelfand's theorem rho(F) <= ||F^(2^k)||_inf^(2^-k).
+  ;; Computes ||A||_inf = max_r sum_c |A[r, c]| without allocating.
+  (def- norm-inf-raw ((a f64-vec) (n i64) (r i64) (roff i64) (c i64) (row f64) (mx f64)) -> f64
+    (cond
+      ((fx>= r n) mx)
+      ((fx>= c n) (norm-inf-raw a n (fx+ r 1) (fx+ roff n) 0 0.0 (if (f64> row mx) row mx)))
+      (t (norm-inf-raw a n r roff (fx+ c 1) (f64+ row (fabs (f64-vec-ref a (fx+ roff c)))) mx))))
+
+  ;; Transposes square n x n matrix src into dst in place (6 GPRs -> zero stack spills).
+  (def- trans-sq-into ((src f64-vec) (dst !f64-vec) (n i64) (r i64) (roff i64) (c i64)) -> !f64-vec
+    (cond
+      ((fx>= r n) dst)
+      ((fx>= c n) (trans-sq-into src dst n (fx+ r 1) (fx+ roff n) 0))
+      (t (trans-sq-into src (f64-vec-set dst (fx+ (fx* c n) r) (f64-vec-ref src (fx+ roff c)))
+           n r roff (fx+ c 1)))))
+
+  ;; Squares f * ft^T into out (n x n) via 6-param unboxed dot-rr (zero stack spills).
+  (def- sq-mat-into ((f f64-vec) (ft f64-vec) (out !f64-vec) (n i64)
+                     (r i64) (roff i64) (c i64) (coff i64) (idx i64)) -> f64-vec
+    (cond
+      ((fx>= r n) out)
+      ((fx>= c n) (sq-mat-into f ft out n (fx+ r 1) (fx+ roff n) 0 0 idx))
+      (t (let ((d (dot-rr f ft roff coff n 0.0)))
+           (sq-mat-into f ft (f64-vec-set out idx d) n r roff (fx+ c 1) (fx+ coff n) (fx+ idx 1))))))
+
+  ;; Proves rho(F) < 1 by repeated squaring using Gelfand's theorem via fast 6-param dot-rr and zero-alloc norm.
   (def- schur-loop ((f f64-vec) (n i64) (k i64)) -> (r/Result f64 str)
-    (let ((nm (cn/mat-norm-inf f n n)))
+    (let ((nm (norm-inf-raw f n 0 0 0 0.0 0.0)))
       (cond
         ((or (not (ffin? nm)) (f64> nm 1e30))
          (r/Err "control: closed-loop matrix is not Schur stable"))
@@ -132,7 +157,9 @@
         ((f64< nm 1e-6) (r/Ok (sqrt-k nm k)))
         ((and (fx>= k 32) (f64< nm 0.5)) (r/Ok (sqrt-k nm k)))
         ((fx>= k 32) (r/Err "control: closed-loop matrix is not Schur stable (spectral radius >= 1)"))
-        (t (schur-loop (cn/mat-mul f f n n n) n (fx+ k 1))))))
+        (t (let* ((nn (fx* n n))
+                  (ft (trans-sq-into f (f64-vec-make nn 0.0) n 0 0 0)))
+             (schur-loop (sq-mat-into f ft (f64-vec-make nn 0.0) n 0 0 0 0 0) n (fx+ k 1)))))))
 
   ;; Certifies Schur stability (rho(F) < 1) and returns a rigorous Gelfand upper bound < 1.0.
   (def ctrl-schur-bound ((f f64-vec) (n int) (limits ss/ControlLimits)) -> (r/Result f64 str)
@@ -209,29 +236,31 @@
       (t (dot-rr a b (fx+ ia 1) (fx+ ib 1) (fx- left 1)
            (f64+ acc (f64* (f64-vec-ref a ia) (f64-vec-ref b ib)))))))
 
-  ;; Packs [I + Gk*Hk | Ak | Gk] into aug (n x 3n) using 6-param unboxed dot-rr (Hk is symmetric).
-  (def- sda-pack-aug ((ak f64-vec) (gk f64-vec) (hk f64-vec) (aug !f64-vec) (n i64) (n2 i64) (n3 i64) (r i64) (c i64)) -> !f64-vec
+  ;; Packs [I + Gk*Hk | Ak | Gk] into ws[0..3*nn) using 6-param unboxed dot-rr (Hk is symmetric).
+  (def- sda-pack-aug ((ak f64-vec) (gk f64-vec) (hk f64-vec) (ws !f64-vec)
+                      (n i64) (n2 i64) (n3 i64) (r i64) (rn i64) (rn3 i64) (c i64)) -> !f64-vec
     (cond
-      ((fx>= r n) aug)
-      ((fx>= c n) (sda-pack-aug ak gk hk aug n n2 n3 (fx+ r 1) 0))
-      (t (let* ((d (dot-rr gk hk (fx* r n) (fx* c n) n 0.0))
+      ((fx>= r n) ws)
+      ((fx>= c n) (sda-pack-aug ak gk hk ws n n2 n3 (fx+ r 1) (fx+ rn n) (fx+ rn3 n3) 0))
+      (t (let* ((d (dot-rr gk hk rn (fx* c n) n 0.0))
                 (w (if (fx= r c) (f64+ 1.0 d) d))
-                (rc (fx+ (fx* r n) c))
-                (rb (fx+ (fx* r n3) c))
-                ((w1 !f64-vec) (f64-vec-set aug rb w))
+                (rc (fx+ rn c))
+                (rb (fx+ rn3 c))
+                ((w1 !f64-vec) (f64-vec-set ws rb w))
                 ((w2 !f64-vec) (f64-vec-set w1 (fx+ rb n) (f64-vec-ref ak rc))))
-           (sda-pack-aug ak gk hk (f64-vec-set w2 (fx+ rb n2) (f64-vec-ref gk rc)) n n2 n3 r (fx+ c 1))))))
+           (sda-pack-aug ak gk hk (f64-vec-set w2 (fx+ rb n2) (f64-vec-ref gk rc)) n n2 n3 r rn rn3 (fx+ c 1))))))
 
-  ;; Computes row max scales of aug[0..n-1, 0..n-1] linearly and continues straight into LU forward elimination.
-  (def- sda-fill-sc ((aug !f64-vec) (sc !f64-vec) (n i64) (n3 i64) (r i64) (c i64) (mx f64)) -> (r/Result f64-vec str)
+  ;; Computes row max scales of aug[0..n-1, 0..n-1] linearly and launches compact 7-GPR LU elimination.
+  (def- sda-fill-sc ((aug !f64-vec) (sc !f64-vec) (n i64) (n3 i64) (r i64) (rn3 i64) (c i64) (mx f64))
+      -> (r/Result f64-vec str)
     (cond
       ((fx>= r n) (sda-lu-piv aug sc n n3 0 0 0 -1.0))
       ((fx>= c n)
        (if (and (ffin? mx) (f64> mx 0.0))
-         (sda-fill-sc aug (f64-vec-set sc r mx) n n3 (fx+ r 1) 0 0.0)
+         (sda-fill-sc aug (f64-vec-set sc r mx) n n3 (fx+ r 1) (fx+ rn3 n3) 0 0.0)
          (r/Err "control: singular SDA pencil (zero or non-finite row)")))
-      (t (let ((av (fabs (f64-vec-ref aug (fx+ (fx* r n3) c)))))
-           (sda-fill-sc aug sc n n3 r (fx+ c 1) (fmax mx av))))))
+      (t (let ((av (fabs (f64-vec-ref aug (fx+ rn3 c)))))
+           (sda-fill-sc aug sc n n3 r rn3 (fx+ c 1) (fmax mx av))))))
 
   ;; Swaps two rows of aug from column c through n3 - 1 in place.
   (def- sda-swap-rows ((aug !f64-vec) (rb1 i64) (rb2 i64) (c i64) (n3 i64)) -> !f64-vec
@@ -266,7 +295,7 @@
           (sda-elim-col (sda-elim-row aug (fx+ ib k1) (fx+ kb k1) (fx- n3 k1) (f64/ aik piv))
             n n3 k kb piv (fx+ i 1) (fx+ ib n3))))))
 
-  ;; Forward elimination with scaled partial pivoting on n x 3n aug.
+  ;; Compact 7-GPR forward elimination with scaled partial pivoting on n x 3n aug (zero stack spills).
   (def- sda-lu-piv ((aug !f64-vec) (sc !f64-vec) (n i64) (n3 i64) (k i64) (i i64) (best-r i64) (best-v f64))
       -> (r/Result f64-vec str)
     (cond
@@ -288,80 +317,96 @@
              (sda-lu-piv aug sc n n3 k (fx+ i 1) i v)
              (sda-lu-piv aug sc n n3 k (fx+ i 1) best-r best-v))))))
 
-  ;; Back-substitutes column col of X into column-major buffer xt (col*n + i) linearly with 4x unrolling.
-  (def- sda-bwd-col ((aug f64-vec) (xt !f64-vec) (n i64) (n2 i64) (n3 i64) (col i64) (i i64) (j i64) (acc f64))
-      -> (r/Result f64-vec str)
+  ;; Compact 9-GPR back-substitution of X into column-major xt with hoisted ib/cb and 4x unrolling.
+  (def- sda-bwd-col ((aug f64-vec) (xt !f64-vec) (n i64) (n2 i64) (n3 i64)
+                     (col i64) (cb i64) (i i64) (ib i64) (j i64) (acc f64)) -> (r/Result f64-vec str)
     (cond
       ((fx>= col n2) (r/Ok xt))
-      ((fx< i 0) (sda-bwd-col aug xt n n2 n3 (fx+ col 1) (fx- n 1) n 0.0))
+      ((fx< i 0)
+       (let ((last (fx- n 1)))
+         (sda-bwd-col aug xt n n2 n3 (fx+ col 1) (fx+ cb n) last (fx* last n3) n 0.0)))
       ((fx<= (fx+ j 4) n)
-       (let* ((ib (fx* i n3)) (cb (fx* col n))
-              (a0 (f64+ acc (f64* (f64-vec-ref aug (fx+ ib j)) (f64-vec-ref xt (fx+ cb j)))))
+       (let* ((a0 (f64+ acc (f64* (f64-vec-ref aug (fx+ ib j)) (f64-vec-ref xt (fx+ cb j)))))
               (a1 (f64+ a0 (f64* (f64-vec-ref aug (fx+ ib (fx+ j 1))) (f64-vec-ref xt (fx+ cb (fx+ j 1))))))
               (a2 (f64+ a1 (f64* (f64-vec-ref aug (fx+ ib (fx+ j 2))) (f64-vec-ref xt (fx+ cb (fx+ j 2))))))
               (a3 (f64+ a2 (f64* (f64-vec-ref aug (fx+ ib (fx+ j 3))) (f64-vec-ref xt (fx+ cb (fx+ j 3)))))))
-         (sda-bwd-col aug xt n n2 n3 col i (fx+ j 4) a3)))
+         (sda-bwd-col aug xt n n2 n3 col cb i ib (fx+ j 4) a3)))
       ((fx< j n)
-       (let ((a0 (f64+ acc (f64* (f64-vec-ref aug (fx+ (fx* i n3) j)) (f64-vec-ref xt (fx+ (fx* col n) j))))))
-         (sda-bwd-col aug xt n n2 n3 col i (fx+ j 1) a0)))
-      (t (let* ((ib (fx* i n3))
-                (v (f64/ (f64- (f64-vec-ref aug (fx+ ib (fx+ n col))) acc) (f64-vec-ref aug (fx+ ib i)))))
+       (let ((a0 (f64+ acc (f64* (f64-vec-ref aug (fx+ ib j)) (f64-vec-ref xt (fx+ cb j))))))
+         (sda-bwd-col aug xt n n2 n3 col cb i ib (fx+ j 1) a0)))
+      (t (let ((v (f64/ (f64- (f64-vec-ref aug (fx+ ib (fx+ n col))) acc) (f64-vec-ref aug (fx+ ib i)))))
            (if (ffin? v)
-             (sda-bwd-col aug (f64-vec-set xt (fx+ (fx* col n) i) v) n n2 n3 col (fx- i 1) i 0.0)
+             (sda-bwd-col aug (f64-vec-set xt (fx+ cb i) v) n n2 n3 col cb (fx- i 1) (fx- ib n3) i 0.0)
              (r/Err "control: non-finite result in SDA solve"))))))
 
-  ;; Computes out[r, c] = dot(A[r, :], Xt[col0 + c, :]) for X1^T (col0=0) or X2^T (col0=n) via 6-param dot-rr.
-  (def- sda-mul-xt ((a f64-vec) (xt f64-vec) (out !f64-vec) (n i64) (col0 i64) (r i64) (c i64) (idx i64)) -> f64-vec
+  ;; Computes out[r, c] = dot(A[r, :], Xt[col0 + c, :]) via 6-param unboxed dot-rr with hoisted row offsets.
+  (def- sda-mul-xt ((a f64-vec) (xt f64-vec) (out !f64-vec) (n i64) (cb0 i64)
+                    (r i64) (roff i64) (c i64) (coff i64) (idx i64)) -> f64-vec
     (cond
       ((fx>= r n) out)
-      ((fx>= c n) (sda-mul-xt a xt out n col0 (fx+ r 1) 0 idx))
-      (t (let ((d (dot-rr a xt (fx* r n) (fx* (fx+ col0 c) n) n 0.0)))
-           (sda-mul-xt a xt (f64-vec-set out idx d) n col0 r (fx+ c 1) (fx+ idx 1))))))
+      ((fx>= c n) (sda-mul-xt a xt out n cb0 (fx+ r 1) (fx+ roff n) 0 cb0 idx))
+      (t (let ((d (dot-rr a xt roff coff n 0.0)))
+           (sda-mul-xt a xt (f64-vec-set out idx d) n cb0 r roff (fx+ c 1) (fx+ coff n) (fx+ idx 1))))))
 
-  ;; Computes symmetric base + sym(A * B^T) via 6-param dot-rr in one pass.
-  (def- sda-add-sym-mt ((base f64-vec) (a f64-vec) (b f64-vec) (out !f64-vec) (n i64) (r i64) (c i64)) -> f64-vec
+  ;; Computes symmetric base + sym(A * B^T) via 6-param unboxed dot-rr with hoisted row offsets.
+  (def- sda-add-sym-mt ((base f64-vec) (a f64-vec) (b f64-vec) (out !f64-vec) (n i64)
+                        (r i64) (roff i64) (c i64) (coff i64)) -> f64-vec
     (cond
       ((fx>= r n) out)
-      ((fx> c r) (sda-add-sym-mt base a b out n (fx+ r 1) 0))
+      ((fx> c r) (sda-add-sym-mt base a b out n (fx+ r 1) (fx+ roff n) 0 0))
       ((fx= r c)
-       (let* ((rc (fx+ (fx* r n) c))
-              (v (f64+ (f64-vec-ref base rc) (dot-rr a b (fx* r n) (fx* c n) n 0.0))))
-         (sda-add-sym-mt base a b (f64-vec-set out rc v) n (fx+ r 1) 0)))
-      (t (let* ((rc (fx+ (fx* r n) c)) (cr (fx+ (fx* c n) r))
-                (v1 (f64+ (f64-vec-ref base rc) (dot-rr a b (fx* r n) (fx* c n) n 0.0)))
-                (v2 (f64+ (f64-vec-ref base cr) (dot-rr a b (fx* c n) (fx* r n) n 0.0)))
+       (let* ((rc (fx+ roff c))
+              (v (f64+ (f64-vec-ref base rc) (dot-rr a b roff coff n 0.0))))
+         (sda-add-sym-mt base a b (f64-vec-set out rc v) n (fx+ r 1) (fx+ roff n) 0 0)))
+      (t (let* ((rc (fx+ roff c)) (cr (fx+ coff r))
+                (v1 (f64+ (f64-vec-ref base rc) (dot-rr a b roff coff n 0.0)))
+                (v2 (f64+ (f64-vec-ref base cr) (dot-rr a b coff roff n 0.0)))
                 (v (f64+ (f64* 0.5 v1) (f64* 0.5 v2))))
-           (sda-add-sym-mt base a b (f64-vec-set (f64-vec-set out rc v) cr v) n r (fx+ c 1))))))
+           (sda-add-sym-mt base a b (f64-vec-set (f64-vec-set out rc v) cr v) n r roff (fx+ c 1) (fx+ coff n))))))
 
-  ;; Runs quadratically convergent SDA iterations using scale-invariant relative stopping.
+  ;; Computes ||h-next - hk||_inf, ||h-next||_inf, ||a-next||_inf, and finiteness of (a,g,h) in one zero-alloc pass.
+  (def- sda-conv-check ((an f64-vec) (gn f64-vec) (hn f64-vec) (hk f64-vec) (n i64)
+                        (r i64) (roff i64) (c i64) (dr f64) (hr f64) (ar f64)
+                        (diff f64) (hnorm f64) (anorm f64) (fin bool) (iter i64) (max-it i64)) -> (r/Result SdaOut str)
+    (cond
+      ((fx>= r n)
+       (if (not fin)
+         (r/Err "control: Riccati SDA diverged (non-finite iterate)")
+         (let ((htol (if (f64> hnorm 0.0) (f64* 1e-13 hnorm) 0.0)))
+           (if (and (not (f64> diff htol))
+                    (or (f64< anorm 1e-10) (and (fx>= iter 4) (f64= diff 0.0))))
+             (r/Ok (make-sdaout hn (fx+ iter 1)))
+             (sda-loop an gn hn n (fx+ iter 1) max-it)))))
+      ((fx>= c n)
+       (sda-conv-check an gn hn hk n (fx+ r 1) (fx+ roff n) 0 0.0 0.0 0.0
+         (fmax diff dr) (fmax hnorm hr) (fmax anorm ar) fin iter max-it))
+      (t (let* ((idx (fx+ roff c)) (av (f64-vec-ref an idx)) (gv (f64-vec-ref gn idx)) (hv (f64-vec-ref hn idx))
+                (ok (and fin (ffin? av) (ffin? gv) (ffin? hv))))
+           (sda-conv-check an gn hn hk n r roff (fx+ c 1)
+             (f64+ dr (fabs (f64- hv (f64-vec-ref hk idx)))) (f64+ hr (fabs hv)) (f64+ ar (fabs av))
+             diff hnorm anorm ok iter max-it)))))
+
+  ;; Runs quadratically convergent SDA iterations with compact zero-spill LU, hoisted 6-param dot-rr, and fused norm check.
   (def- sda-loop ((ak f64-vec) (gk f64-vec) (hk f64-vec) (n i64) (iter i64) (max-it i64)) -> (r/Result SdaOut str)
     (if (fx>= iter max-it)
       (r/Err "control: Riccati SDA failed to converge (unstabilizable or unit-circle mode)")
       (let* ((nn (fx* n n)) (n2 (fx* 2 n)) (n3 (fx* 3 n))
-             ((aug0 !f64-vec) (sda-pack-aug ak gk hk (f64-vec-make (fx* n n3) 0.0) n n2 n3 0 0)))
-        (match (sda-fill-sc aug0 (f64-vec-make n 0.0) n n3 0 0 0.0)
+             ((aug0 !f64-vec) (sda-pack-aug ak gk hk (f64-vec-make (fx* n n3) 0.0) n n2 n3 0 0 0 0)))
+        (match (sda-fill-sc aug0 (f64-vec-make n 0.0) n n3 0 0 0 0.0)
           ((r/Err e) (r/Err e))
           ((r/Ok u)
-           (match (sda-bwd-col u (f64-vec-make (fx* n n2) 0.0) n n2 n3 0 (fx- n 1) n 0.0)
-             ((r/Err e) (r/Err e))
-             ((r/Ok xt)
-              (let* ((a-next (sda-mul-xt ak xt (f64-vec-make nn 0.0) n 0 0 0 0))
-                     (ax2t (sda-mul-xt ak xt (f64-vec-make nn 0.0) n n 0 0 0))
-                     (g-next (sda-add-sym-mt gk ak ax2t (f64-vec-make nn 0.0) n 0 0))
-                     (hx1 (sda-mul-xt hk xt (f64-vec-make nn 0.0) n 0 0 0 0))
-                     (akt (cn/mat-trans ak n n))
-                     (hx1t (cn/mat-trans hx1 n n))
-                     (h-next (sda-add-sym-mt hk akt hx1t (f64-vec-make nn 0.0) n 0 0)))
-                (if (not (and (cn/ctrl-vec-finite? a-next) (cn/ctrl-vec-finite? g-next) (cn/ctrl-vec-finite? h-next)))
-                  (r/Err "control: Riccati SDA diverged (non-finite iterate)")
-                  (let* ((diff (cn/mat-norm-inf (cn/mat-sub h-next hk) n n))
-                         (hnorm (cn/mat-norm-inf h-next n n))
-                         (anorm (cn/mat-norm-inf a-next n n))
-                         (htol (if (f64> hnorm 0.0) (f64* 1e-13 hnorm) 0.0)))
-                    (if (and (not (f64> diff htol))
-                             (or (f64< anorm 1e-10) (and (fx>= iter 4) (f64= diff 0.0))))
-                      (r/Ok (make-sdaout h-next (fx+ iter 1)))
-                      (sda-loop a-next g-next h-next n (fx+ iter 1) max-it))))))))))))
+           (let ((last (fx- n 1)))
+             (match (sda-bwd-col u (f64-vec-make (fx* n n2) 0.0) n n2 n3 0 0 last (fx* last n3) n 0.0)
+               ((r/Err e) (r/Err e))
+               ((r/Ok xt)
+                (let* ((a-next (sda-mul-xt ak xt (f64-vec-make nn 0.0) n 0 0 0 0 0 0))
+                       (ax2t (sda-mul-xt ak xt (f64-vec-make nn 0.0) n nn 0 0 0 nn 0))
+                       (g-next (sda-add-sym-mt gk ak ax2t (f64-vec-make nn 0.0) n 0 0 0 0))
+                       (hx1 (sda-mul-xt hk xt (f64-vec-make nn 0.0) n 0 0 0 0 0 0))
+                       (akt (trans-sq-into ak (f64-vec-make nn 0.0) n 0 0 0))
+                       (hx1t (trans-sq-into hx1 (f64-vec-make nn 0.0) n 0 0 0))
+                       (h-next (sda-add-sym-mt hk akt hx1t (f64-vec-make nn 0.0) n 0 0 0 0)))
+                  (sda-conv-check a-next g-next h-next hk n 0 0 0 0.0 0.0 0.0 0.0 0.0 0.0 t iter max-it))))))))))
 
   ;; Validates dimensions, cell budgets, buffer lengths, Q >= 0, and R > 0 for DARE/CARE.
   (def- validate-riccati ((a f64-vec) (b f64-vec) (q f64-vec) (r f64-vec)

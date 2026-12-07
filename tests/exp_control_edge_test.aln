@@ -187,6 +187,19 @@
     i
     (campaign l ss-ok mp-ok mp-inf (fxand 2147483647 (fx+ 12345 (fx* 1103515245 seed))) (fx+ i 1))))
 
+;; Verifies scale-safe Schur updates in is-psd? and ctrl-dare at extreme scales (1e160 PSD, 1e-170 indefinite, 1e155 Q).
+(def- m3-psd-scale-checks ((l ss/ControlLimits)) -> bool
+  (let* ((p-hi (cn/is-psd? (f64-vec-from-list (list 1e160 1e160 1e160 1e160)) 2))
+         (p-lo (cn/is-psd? (f64-vec-from-list (list 1e-170 1e-170 1e-170 9.9999e-171)) 2))
+         (a (f64-vec-from-list (list 0.5 0.0 0.0 0.5)))
+         (b (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         (q (f64-vec-from-list (list 4e155 2e155 2e155 3e155)))
+         (rm (f64-vec-from-list (list 1.0 0.0 0.0 1.0)))
+         (dare-ok (match (lqr/ctrl-dare a b q rm 2 2 l)
+                    ((r/Err _) nil)
+                    ((r/Ok sol) (f64< (lqr/dareresult-residual sol) 1e146)))))
+    (and p-hi (not p-lo) dare-ok)))
+
 ;; Entrypoint executing fixed hostile edge checks and 50,000 randomized trials with zero raises.
 (def main () -> str
   (let* ((l (ss/ctrl-default-limits))
@@ -210,7 +223,7 @@
                    (f64-vec-from-list (list -0.5)) (f64-vec-from-list (list 0.5)) 1 1 5 l)
             ((r/Err e) (cat "CONTROL_EDGE_FAILED mpinf=" e))
             ((r/Ok mp-inf)
-             (if (not (fixed-checks l ss-ok mp-ok))
+             (if (not (and (fixed-checks l ss-ok mp-ok) (m3-psd-scale-checks l)))
                "CONTROL_EDGE_FAILED fixed checks"
                (let ((k (campaign l ss-ok mp-ok mp-inf 48271 0)))
                  (if (fx= k 50000)
