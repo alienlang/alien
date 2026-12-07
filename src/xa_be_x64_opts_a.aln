@@ -1519,18 +1519,25 @@
              (xa-be-x64-ddb-index rest nil all-m addr-m dead tramps))))
         ((5 6)
          (let ((l (nth 2 ins)))
-           (xa-be-x64-ddb-index rest nil (if (and (xa-be-x64-peep-local-lbl-p l) (not (has all-m l))) (put all-m l t) all-m) addr-m dead tramps)))
+           (xa-be-x64-ddb-index rest nil (if (and (xa-be-x64-peep-local-lbl-p l) (not (has all-m l))) (put all-m l t) all-m) addr-m
+             (if (and after-term (or (null dead) (not (eq (car dead) 'unlabeled-dead)))) (cons 'unlabeled-dead dead) dead) tramps)))
         ((7 8)
          (let ((l (nth 1 ins)))
-           (xa-be-x64-ddb-index rest t (if (and (xa-be-x64-peep-local-lbl-p l) (not (has all-m l))) (put all-m l t) all-m) addr-m dead tramps)))
+           (xa-be-x64-ddb-index rest t (if (and (xa-be-x64-peep-local-lbl-p l) (not (has all-m l))) (put all-m l t) all-m) addr-m
+             (if (and after-term (or (null dead) (not (eq (car dead) 'unlabeled-dead)))) (cons 'unlabeled-dead dead) dead) tramps)))
         ((15 16 17 47)
          (let ((l (if (fx<= op 16) (nth 2 ins) (nth 1 ins))))
            (xa-be-x64-ddb-index rest nil
              (if (and (xa-be-x64-peep-local-lbl-p l) (not (has all-m l))) (put all-m l t) all-m)
-             (if (and (xa-be-x64-peep-local-lbl-p l) (not (has addr-m l))) (put addr-m l t) addr-m) dead tramps)))
-        ((21 60 75) (xa-be-x64-ddb-index rest t all-m addr-m dead tramps))
+             (if (and (xa-be-x64-peep-local-lbl-p l) (not (has addr-m l))) (put addr-m l t) addr-m)
+             (if (and after-term (or (null dead) (not (eq (car dead) 'unlabeled-dead)))) (cons 'unlabeled-dead dead) dead) tramps)))
+        ((21 60 75)
+         (xa-be-x64-ddb-index rest t all-m addr-m
+           (if (and after-term (or (null dead) (not (eq (car dead) 'unlabeled-dead)))) (cons 'unlabeled-dead dead) dead) tramps))
         ((51 191) (xa-be-x64-ddb-index rest after-term all-m addr-m dead tramps))
-        (else (xa-be-x64-ddb-index rest nil all-m addr-m dead tramps))))))
+        (else
+         (xa-be-x64-ddb-index rest nil all-m addr-m
+           (if (and after-term (or (null dead) (not (eq (car dead) 'unlabeled-dead)))) (cons 'unlabeled-dead dead) dead) tramps))))))
 
 ;; xa-be-x64-ddb-index with each referenced fixnum label of `lo..hi` marked in slot `l - lo` of `sb` (filled in place)
 ;; instead of `all-m`, which keeps every other referenced label; returns `(list all-m addr-m dead tramps sb)`.
@@ -1560,15 +1567,22 @@
         ((5 6 7 8 15 16 17 47)
          (let* ((l (if (or (fx= op 5) (fx= op 6) (fx= op 15) (fx= op 16)) (nth 2 ins) (nth 1 ins)))
                 (term-p (or (fx= op 7) (fx= op 8)))
+                (dead1 (if (and after-term (or (null dead) (not (eq (car dead) 'unlabeled-dead))))
+                         (cons 'unlabeled-dead dead)
+                         dead))
                 (addr-m1 (if (or (fx= op 15) (fx= op 16) (fx= op 17) (fx= op 47))
                            (if (and (xa-be-x64-peep-local-lbl-p l) (not (has addr-m l))) (put addr-m l t) addr-m)
                            addr-m)))
            (if (and (numberp l) (fx>= l lo) (fx<= l hi))
-             (xa-be-x64-ddb-index-bs rest term-p all-m (i64-vec-set sb (fx- l lo) 1) lo hi addr-m1 dead tramps)
-             (xa-be-x64-ddb-index-bs rest term-p (if (and (xa-be-x64-peep-local-lbl-p l) (not (has all-m l))) (put all-m l t) all-m) sb lo hi addr-m1 dead tramps))))
-        ((21 60 75) (xa-be-x64-ddb-index-bs rest t all-m sb lo hi addr-m dead tramps))
+             (xa-be-x64-ddb-index-bs rest term-p all-m (i64-vec-set sb (fx- l lo) 1) lo hi addr-m1 dead1 tramps)
+             (xa-be-x64-ddb-index-bs rest term-p (if (and (xa-be-x64-peep-local-lbl-p l) (not (has all-m l))) (put all-m l t) all-m) sb lo hi addr-m1 dead1 tramps))))
+        ((21 60 75)
+         (xa-be-x64-ddb-index-bs rest t all-m sb lo hi addr-m
+           (if (and after-term (or (null dead) (not (eq (car dead) 'unlabeled-dead)))) (cons 'unlabeled-dead dead) dead) tramps))
         ((51 191) (xa-be-x64-ddb-index-bs rest after-term all-m sb lo hi addr-m dead tramps))
-        (else (xa-be-x64-ddb-index-bs rest nil all-m sb lo hi addr-m dead tramps))))))
+        (else
+         (xa-be-x64-ddb-index-bs rest nil all-m sb lo hi addr-m
+           (if (and after-term (or (null dead) (not (eq (car dead) 'unlabeled-dead)))) (cons 'unlabeled-dead dead) dead) tramps))))))
 
 ;; Marks the fixnum labels of `ks` within `lo..hi` in `sb` (the jump-table seed labels of xa-be-x64-ddb-index-bs).
 (def- xa-be-x64-ddb-seed-bits (ks (sb !i64-vec) (lo i64) (hi i64)) -> !i64-vec

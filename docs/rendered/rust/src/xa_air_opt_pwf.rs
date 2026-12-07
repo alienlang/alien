@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 202 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 234 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3490,5 +3490,755 @@ pub fn xa_air_pwf_gc_unsafe(rpo: Val, blocks: Vec<Val>, blkidx: Val, tm: Val) ->
     let ord = reverse(rpo);
     let ubdm = xa_air_pwf_gc_ubdm(ord, blocks, tm, HashMap::new());
     xa_air_pwf_gc_unsafe_set(ord, blocks, blkidx, ubdm, xa_air_pwf_gc_live_fix(ord, blocks, blkidx, ubdm, HashMap::new()), HashMap::new())
+}
+
+/// Wrapping-safe signed 64-bit interval addition or subtraction of two known intervals `(lo . hi)`, else nil.
+/// Pre-checks all bounds against `[-2^63, 2^63-1]` before adding/subtracting and enforces `lo <= hi`.
+pub fn xa_air_opt_l_dp_srng_binop(sub_p: Val, ra: Val, rb: Val) -> Val {
+    if (ra.is_none() ||
+        rb.is_none() ||
+        head(ra).is_none() ||
+        tail(ra).is_none() ||
+        head(rb).is_none() ||
+        tail(rb).is_none()) {
+        None
+    } else {
+        let alo = head(ra);
+        let ahi = tail(ra);
+        let blo = head(rb);
+        let bhi = tail(rb);
+        if (!(al_truthy(&(xa_air_opt_kb_word_p(alo))) &&
+            al_truthy(&(xa_air_opt_kb_word_p(ahi))) &&
+            (alo <= ahi) &&
+            al_truthy(&(xa_air_opt_kb_word_p(blo))) &&
+            al_truthy(&(xa_air_opt_kb_word_p(bhi))) &&
+            (blo <= bhi))) {
+            None
+        } else if al_truthy(&(sub_p)) {
+            if (((bhi <= 0) || (alo >= (-9223372036854775808 + bhi))) &&
+                ((blo >= 0) || (ahi <= (9223372036854775807 + blo)))) {
+                let lo = (alo - bhi);
+                let hi = (ahi - blo);
+                if ((lo <= hi) && (lo >= -9223372036854775808) && (hi <= 9223372036854775807)) {
+                    cons(lo, hi)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if (((blo >= 0) || (alo >= (-9223372036854775808 - blo))) &&
+            ((bhi <= 0) || (ahi <= (9223372036854775807 - bhi)))) {
+            let lo = (alo + blo);
+            let hi = (ahi + bhi);
+            if ((lo <= hi) && (lo >= -9223372036854775808) && (hi <= 9223372036854775807)) {
+                cons(lo, hi)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Binds `i64` block parameter names in `params` to their edge argument intervals evaluated under `srng0`.
+pub fn xa_air_opt_l_dp_bind_params(params: Val, eargs: Val, srng0: Val, srng: Val) -> Val {
+    if (params.is_none() || eargs.is_none()) {
+        srng
+    } else {
+        let p = head(params);
+        let pn = xa_air_v_param_name(p);
+        let ty = xa_air_v_param_type(p).to_string();
+        let r = (if (ty == "i64") { xa_air_opt_l_dp_op_srng(head(eargs), srng0) } else { None });
+        let s1 = if r.is_none() {
+            (if srng.contains_key(pn) { map_del(srng, pn) } else { srng })
+        } else {
+            map_put(srng, pn, r)
+        };
+        xa_air_opt_l_dp_bind_params(tail(params), tail(eargs), srng0, s1)
+    }
+}
+
+/// Removes all block parameter names in `params` from interval map `srng`.
+// local
+fn xa_air_opt_l_dp_strip_params(params: Val, srng: Val) -> Val {
+    if params.is_none() {
+        srng
+    } else {
+        let pn = xa_air_v_param_name(head(params));
+        xa_air_opt_l_dp_strip_params(tail(params), (if srng.contains_key(pn) { map_del(srng, pn) } else { srng }))
+    }
+}
+
+/// Computes the interval hull of two `(lo . hi)` intervals (nil = unbounded endpoint or top).
+// local
+fn xa_air_opt_l_dp_rng_hull(r1: Val, r2: Val) -> Val {
+    if (r1.is_none() || r2.is_none()) {
+        None
+    } else {
+        let l1 = head(r1);
+        let h1 = tail(r1);
+        let l2 = head(r2);
+        let h2 = tail(r2);
+        let lo = (if (l1.is_none() || l2.is_none()) { None } else { (if (l1 < l2) { l1 } else { l2 }) });
+        let hi = (if (h1.is_none() || h2.is_none()) { None } else { (if (h1 > h2) { h1 } else { h2 }) });
+        if (lo.is_none() && hi.is_none()) {
+            None
+        } else {
+            cons(lo, hi)
+        }
+    }
+}
+
+/// Tail-recursive key walk joining two `srng` interval maps into their sound intersection hull.
+// local
+fn xa_air_opt_l_dp_srng_join_loop(ks: Val, s1: Val, s2: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        let h = (if s2.contains_key(k) { xa_air_opt_l_dp_rng_hull(s1.get(k), s2.get(k)) } else { None });
+        xa_air_opt_l_dp_srng_join_loop(tail(ks), s1, s2, (if h.is_none() { acc } else { map_put(acc, k, h) }))
+    }
+}
+
+/// Sound interval-map join across two predecessor CFG edges.
+// local
+fn xa_air_opt_l_dp_srng_join(s1: Val, s2: Val) -> Val {
+    if al_eq(s1, s2) {
+        s1
+    } else if ((s1.len() == 0) || (s2.len() == 0)) {
+        HashMap::new()
+    } else if (s1.len() <= s2.len()) {
+        xa_air_opt_l_dp_srng_join_loop(map_keys(s1), s1, s2, HashMap::new())
+    } else {
+        xa_air_opt_l_dp_srng_join_loop(map_keys(s2), s2, s1, HashMap::new())
+    }
+}
+
+/// Collects all backedge predecessors of `tid` (predecessors other than `from-b`).
+// local
+fn xa_air_opt_l_dp_back_preds(ps: Val, from_b: Val, acc: Val) -> Val {
+    if ps.is_none() {
+        acc
+    } else if (head(ps) == from_b) {
+        xa_air_opt_l_dp_back_preds(tail(ps), from_b, acc)
+    } else {
+        xa_air_opt_l_dp_back_preds(tail(ps), from_b, cons(head(ps), acc))
+    }
+}
+
+/// True when `blk` has only `jump`/`br`/`ret`/`trap`/`unreachable` terminators and zero `h.case`/`h.catch.enter` ops.
+// local
+fn xa_air_opt_l_dp_loop_blk_ok_p(blk: Val) -> Val {
+    let tm = xa_air_blk_term(blk);
+    let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+    if ((top == "jump") ||
+            (top == "br") ||
+            (top == "ret") ||
+            (top == "trap") ||
+            (top == "unreachable")) {
+        xa_air_opt_l_dp_loop_insts_ok_p(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len())
+    } else {
+        None
+    }
+}
+
+/// Scans instructions of one candidate loop block, rejecting `h.case` and `h.catch.enter`.
+// local
+fn xa_air_opt_l_dp_loop_insts_ok_p(insts: Vec<Val>, i: i64, n: i64) -> Val {
+    if (i >= n) {
+        true
+    } else {
+        let op = (xa_air_inst_op(al_vec_ref(insts, i))).to_string();
+        if ((op == "h.case") || (op == "h.catch.enter")) {
+            None
+        } else {
+            xa_air_opt_l_dp_loop_insts_ok_p(insts, al_wrap((i + 1)), n)
+        }
+    }
+}
+
+/// Backward BFS from backedge predecessors `wl` to collect a bounded natural loop body (<= 32 blocks) dominated by `tid`.
+// local
+fn xa_air_opt_l_dp_collect_bfs(wl: Val, tid: Val, preds_m: Val, idom: Val, blocks: Val, rpo_pos: Val, body: Val) -> Val {
+    if wl.is_none() {
+        body
+    } else {
+        let b = head(wl);
+        if body.contains_key(b) {
+            xa_air_opt_l_dp_collect_bfs(tail(wl), tid, preds_m, idom, blocks, rpo_pos, body)
+        } else if ((body.len() >= 32) ||
+            (xa_air_opt_rn_get(rpo_pos, b)).is_none() ||
+            (!(al_truthy(&(xa_air_v_dom_p(tid, b, idom))))) ||
+            (!(al_truthy(&(xa_air_opt_l_dp_loop_blk_ok_p(al_vec_ref(blocks, b))))))) {
+            None
+        } else {
+            let ps = (if (b == tid) { None } else { preds_m.get(b) });
+            xa_air_opt_l_dp_collect_bfs(append(ps, tail(wl)), tid, preds_m, idom, blocks, rpo_pos, map_put(body, b, true))
+        }
+    }
+}
+
+/// Inserts block id `b` into ascending `rpo-pos`-sorted list `xs`.
+// local
+fn xa_air_opt_l_dp_ins_rpo(b: Val, xs: Val, rpo_pos: Val, acc: Val) -> Val {
+    if xs.is_none() {
+        reverse(cons(b, acc))
+    } else {
+        let rb = xa_air_opt_rn_get(rpo_pos, b);
+        let rx = xa_air_opt_rn_get(rpo_pos, head(xs));
+        if ((!rb.is_none()) && (!rx.is_none()) && (rb < rx)) {
+            xa_rev_prepend(acc, cons(b, xs))
+        } else {
+            xa_air_opt_l_dp_ins_rpo(b, tail(xs), rpo_pos, cons(head(xs), acc))
+        }
+    }
+}
+
+/// Sorts block IDs `ks` in ascending RPO rank order.
+// local
+fn xa_air_opt_l_dp_sort_rpo(ks: Val, rpo_pos: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        xa_air_opt_l_dp_sort_rpo(tail(ks), rpo_pos, xa_air_opt_l_dp_ins_rpo(head(ks), acc, rpo_pos, None))
+    }
+}
+
+/// Returns the sole `blk-ref` to `tname` in block `bid`'s `jump`/`br` terminator, or nil if absent or ambiguous.
+// local
+fn xa_air_opt_l_dp_sole_bref(bid: Val, tname: Val, blocks: Val) -> Val {
+    let tm = xa_air_blk_term(al_vec_ref(blocks, bid));
+    let op = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+    let args = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+    if ((op == "jump") &&
+        pairp(args) &&
+        al_eq(xa_air_v_op_tag(head(args)), sym("blk-ref")) &&
+        (xa_air_v_op_arg1(head(args)) == tname)) {
+        head(args)
+    } else if ((op == "br") && pairp(args) && pairp(tail(args)) && pairp(tail(tail(args)))) {
+        let t1 = nth(1, args);
+        let f1 = nth(2, args);
+        let mt = (al_eq(xa_air_v_op_tag(t1), sym("blk-ref")) && (xa_air_v_op_arg1(t1) == tname));
+        let mf = (al_eq(xa_air_v_op_tag(f1), sym("blk-ref")) && (xa_air_v_op_arg1(f1) == tname));
+        if (al_truthy(&(mt)) && (!al_truthy(&(mf)))) {
+            t1
+        } else if (al_truthy(&(mf)) && (!al_truthy(&(mt)))) {
+            f1
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Finds the defining `(op a b)` comparison for SSA name `cname` in `blk` (or fallback `cmp-m`), else nil.
+// local
+fn xa_air_opt_l_dp_find_cmp_loop(insts: Vec<Val>, i: i64, cname: Val) -> Val {
+    if (i < 0) {
+        None
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        if (pairp(ds) && tail(ds).is_none() && (xa_air_v_dst_name(head(ds)) == cname)) {
+            let op = xa_air_inst_op(ins).to_string();
+            let as_ = xa_air_inst_args(ins);
+            if (al_truthy(&(xa_air_opt_l_cmp_op_p(op))) && pairp(as_) && pairp(tail(as_))) {
+                vec![op, head(as_), nth(1, as_)]
+            } else {
+                None
+            }
+        } else {
+            xa_air_opt_l_dp_find_cmp_loop(insts, al_wrap((i - 1)), cname)
+        }
+    }
+}
+
+/// Returns constant step `K > 0` (<= 1048576) if `arg` is `(l.add p K)` defined in `blk`, else nil.
+// local
+fn xa_air_opt_l_dp_find_step_loop(insts: Vec<Val>, i: i64, vn: Val, pn: Val) -> Val {
+    if (i < 0) {
+        None
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        if (pairp(ds) && tail(ds).is_none() && (xa_air_v_dst_name(head(ds)) == vn)) {
+            let op = xa_air_inst_op(ins).to_string();
+            let as_ = xa_air_inst_args(ins);
+            if ((op == "l.add") && pairp(as_) && pairp(tail(as_))) {
+                let a = head(as_);
+                let b = nth(1, as_);
+                if (al_eq(xa_air_v_op_tag(a), sym("var")) &&
+                    (xa_air_v_op_arg1(a) == pn) &&
+                    al_eq(xa_air_v_op_tag(b), sym("imm-i")) &&
+                    numberp(xa_air_v_op_arg1(b)) &&
+                    (!f64p(xa_air_v_op_arg1(b))) &&
+                    (xa_air_v_op_arg1(b) > 0) &&
+                    (xa_air_v_op_arg1(b) <= 1048576)) {
+                    xa_air_v_op_arg1(b)
+                } else if (al_eq(xa_air_v_op_tag(b), sym("var")) &&
+                    (xa_air_v_op_arg1(b) == pn) &&
+                    al_eq(xa_air_v_op_tag(a), sym("imm-i")) &&
+                    numberp(xa_air_v_op_arg1(a)) &&
+                    (!f64p(xa_air_v_op_arg1(a))) &&
+                    (xa_air_v_op_arg1(a) > 0) &&
+                    (xa_air_v_op_arg1(a) <= 1048576)) {
+                    xa_air_v_op_arg1(a)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            xa_air_opt_l_dp_find_step_loop(insts, al_wrap((i - 1)), vn, pn)
+        }
+    }
+}
+
+/// Derives a candidate upper bound for `pn` on backedge `bp -> tid` (from `bp`'s own branch guard or `tid`'s header guard).
+// local
+fn xa_air_opt_l_dp_be_cand_hi(bp: Val, tid: Val, tname: Val, pn: Val, k: Val, body_set: Val, base_srng: Val, cmp_m: Val, blocks: Val, blkidx: Val, valtbl: Val) -> Val {
+    let bblk = al_vec_ref(blocks, bp);
+    let tm = xa_air_blk_term(bblk);
+    let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+    let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+    let bref = xa_air_opt_l_dp_sole_bref(bp, tname, blocks);
+    let ea = (if bref.is_none() { None } else { xa_air_v_op_arg2(bref) });
+    let ba = (if (pairp(ea) && (k < xa_list_len(ea))) { nth(k, ea) } else { None });
+    let bav = if ((!ba.is_none()) && al_eq(xa_air_v_op_tag(ba), sym("var"))) {
+        xa_air_v_op_arg1(ba)
+    } else {
+        None
+    };
+    let bi = xa_air_blk_insts(bblk);
+    if bav.is_none() {
+        None
+    } else if ((top == "br") && al_eq(xa_air_v_op_tag(head(targs)), sym("var"))) {
+        let cn = xa_air_v_op_arg1(head(targs));
+        let ci0 = xa_air_opt_l_dp_find_cmp_loop(bi, al_wrap((bi.len() - 1)), cn);
+        let ci = (if ci0.is_none() { cmp_m.get(cn) } else { ci0 });
+        let pol = (xa_air_v_op_arg1(nth(1, targs)) == tname);
+        let sr1 = (if pairp(ci) { xa_air_opt_l_dp_srng_edge(ci, pol, valtbl, base_srng) } else { None });
+        let r = (if sr1.is_none() { None } else { sr1.get(bav) });
+        if (pairp(r) && (!tail(r).is_none())) {
+            tail(r)
+        } else {
+            None
+        }
+    } else {
+        let step = xa_air_opt_l_dp_find_step_loop(bi, al_wrap((bi.len() - 1)), bav, pn);
+        let hblk = al_vec_ref(blocks, tid);
+        let htm = xa_air_blk_term(hblk);
+        let htargs = if ((!htm.is_none()) && (xa_air_term_op(htm).to_string() == "br")) {
+            xa_air_term_args(htm)
+        } else {
+            None
+        };
+        if (step.is_none() || htargs.is_none() || (!(al_eq(xa_air_v_op_tag(head(htargs)), sym("var"))))) {
+            None
+        } else {
+            let hcn = xa_air_v_op_arg1(head(htargs));
+            let hi = xa_air_blk_insts(hblk);
+            let hci0 = xa_air_opt_l_dp_find_cmp_loop(hi, al_wrap((hi.len() - 1)), hcn);
+            let hci = (if hci0.is_none() { cmp_m.get(hcn) } else { hci0 });
+            let tid1 = blkidx.get(xa_air_v_op_arg1(nth(1, htargs)));
+            let fid1 = blkidx.get(xa_air_v_op_arg1(nth(2, htargs)));
+            let in_t = ((!tid1.is_none()) && body_set.contains_key(tid1));
+            let in_f = ((!fid1.is_none()) && body_set.contains_key(fid1));
+            if (hci.is_none() || al_eq(in_t, in_f)) {
+                None
+            } else {
+                let sr1 = xa_air_opt_l_dp_srng_edge(hci, in_t, valtbl, base_srng);
+                let r = sr1.get(pn);
+                if (pairp(r) && (!tail(r).is_none()) && (tail(r) <= (4611686018427387903 - step))) {
+                    (tail(r) + step)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Computes the max candidate upper bound across all backedges `bps` for param `pn` (nil if any backedge has none).
+// local
+fn xa_air_opt_l_dp_all_be_hi(bps: Val, tid: Val, tname: Val, pn: Val, k: Val, body_set: Val, base_srng: Val, cmp_m: Val, blocks: Val, blkidx: Val, valtbl: Val, cur: Val) -> Val {
+    if bps.is_none() {
+        cur
+    } else {
+        let h = xa_air_opt_l_dp_be_cand_hi(head(bps), tid, tname, pn, k, body_set, base_srng, cmp_m, blocks, blkidx, valtbl);
+        if (h.is_none() || (h > 4611686018427387903)) {
+            None
+        } else {
+            xa_air_opt_l_dp_all_be_hi(tail(bps), tid, tname, pn, k, body_set, base_srng, cmp_m, blocks, blkidx, valtbl, (if (h > cur) { h } else { cur }))
+        }
+    }
+}
+
+/// Builds candidate `(elo . H)` intervals for `i64` loop params of `tid` with non-negative entry bounds.
+// local
+fn xa_air_opt_l_dp_cand_params(params: Val, eargs: Val, k: i64, tid: Val, tname: Val, bps: Val, body_set: Val, base_srng: Val, cmp_m: Val, blocks: Val, blkidx: Val, valtbl: Val, acc: Val) -> Val {
+    if (params.is_none() || eargs.is_none()) {
+        acc
+    } else {
+        let p = head(params);
+        let pn = xa_air_v_param_name(p);
+        let ty = xa_air_v_param_type(p).to_string();
+        let er = (if (ty == "i64") { xa_air_opt_l_dp_op_srng(head(eargs), base_srng) } else { None });
+        let h = if (pairp(er) &&
+                (!head(er).is_none()) &&
+                (head(er) >= 0) &&
+                (!tail(er).is_none()) &&
+                (tail(er) <= 4611686018427387903)) {
+            xa_air_opt_l_dp_all_be_hi(bps, tid, tname, pn, k, body_set, base_srng, cmp_m, blocks, blkidx, valtbl, tail(er))
+        } else {
+            None
+        };
+        xa_air_opt_l_dp_cand_params(tail(params), tail(eargs), al_wrap((k + 1)), tid, tname, bps, body_set, base_srng, cmp_m, blocks, blkidx, valtbl, (if h.is_none() { acc } else { map_put(acc, pn, cons(head(er), h)) }))
+    }
+}
+
+/// Steps `srng` and `cmp-m` across all instructions of one block inside loop-IV post-fixpoint verification.
+// local
+fn xa_air_opt_l_dp_vfy_insts(insts: Vec<Val>, i: i64, n: i64, srng: Val, cmp_m: Val, valtbl: Val) -> Val {
+    if (i >= n) {
+        cons(srng, cmp_m)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let ds = xa_air_inst_dsts(ins);
+        let attrs = xa_air_inst_attrs(ins);
+        if (pairp(ds) && tail(ds).is_none() && attrs.is_none()) {
+            let d0 = xa_air_v_dst_name(head(ds));
+            let dty = xa_air_v_dst_type(head(ds)).to_string();
+            let op = xa_air_inst_op(ins).to_string();
+            let as_ = xa_air_inst_args(ins);
+            let sr1 = (if (dty == "i64") { xa_air_opt_l_dp_srng_inst(d0, op, as_, valtbl, srng) } else { srng });
+            let cm1 = if ((dty == "b1") &&
+                    al_truthy(&(xa_air_opt_l_cmp_op_p(op))) &&
+                    pairp(as_) &&
+                    pairp(tail(as_)) &&
+                    al_truthy(&(xa_air_opt_l_dp_i64_op_p(head(as_), valtbl))) &&
+                    al_truthy(&(xa_air_opt_l_dp_i64_op_p(nth(1, as_), valtbl)))) {
+                map_put(cmp_m, d0, vec![op, head(as_), nth(1, as_)])
+            } else {
+                cmp_m
+            };
+            xa_air_opt_l_dp_vfy_insts(insts, al_wrap((i + 1)), n, sr1, cm1, valtbl)
+        } else {
+            xa_air_opt_l_dp_vfy_insts(insts, al_wrap((i + 1)), n, srng, cmp_m, valtbl)
+        }
+    }
+}
+
+/// Checks every candidate param `(pn . (elo . H))` in `cand-m` against backedge args `ea` under `esrng`, updating `ok-m`.
+// local
+fn xa_air_opt_l_dp_vfy_be(params: Val, ea: Val, cand_m: Val, esrng: Val, ok_m: Val) -> Val {
+    if (params.is_none() || ea.is_none()) {
+        ok_m
+    } else {
+        let pn = xa_air_v_param_name(head(params));
+        let want = cand_m.get(pn);
+        let ok1 = if (want.is_none() || (!al_truthy(&(ok_m.get(pn))))) {
+            ok_m
+        } else {
+            {
+                let got = xa_air_opt_l_dp_op_srng(head(ea), esrng);
+                if (pairp(got) &&
+                    (!head(got).is_none()) &&
+                    (!tail(got).is_none()) &&
+                    (head(got) >= head(want)) &&
+                    (tail(got) <= tail(want))) {
+                    ok_m
+                } else {
+                    map_put(ok_m, pn, None)
+                }
+            }
+        };
+        xa_air_opt_l_dp_vfy_be(tail(params), tail(ea), cand_m, esrng, ok1)
+    }
+}
+
+/// True when block `b` has a predecessor inside `body-set` with `rpo-pos[p] >= rpo-pos[b]` (nested loop header).
+// local
+fn xa_air_opt_l_dp_nested_hdr_p(ps: Val, b: Val, body_set: Val, rpo_pos: Val) -> Val {
+    if ps.is_none() {
+        None
+    } else if (body_set.contains_key(head(ps)) &&
+        al_truthy(&({
+            let rp = xa_air_opt_rn_get(rpo_pos, head(ps));
+            let rb = xa_air_opt_rn_get(rpo_pos, b);
+            ((!rp.is_none()) && ((!rb.is_none()) && (rp >= rb)))
+        }))) {
+        true
+    } else {
+        xa_air_opt_l_dp_nested_hdr_p(tail(ps), b, body_set, rpo_pos)
+    }
+}
+
+/// Finds the unique non-backedge entry pred of nested header `b` inside `body-set`, or nil.
+// local
+fn xa_air_opt_l_dp_nested_entry(ps: Val, b: Val, body_set: Val, rpo_pos: Val, found: Val) -> Val {
+    if ps.is_none() {
+        found
+    } else {
+        let p = head(ps);
+        let rp = xa_air_opt_rn_get(rpo_pos, p);
+        let rb = xa_air_opt_rn_get(rpo_pos, b);
+        if ((!rp.is_none()) && (!rb.is_none()) && (rp < rb)) {
+            if (found.is_none() && body_set.contains_key(p)) {
+                xa_air_opt_l_dp_nested_entry(tail(ps), b, body_set, rpo_pos, p)
+            } else {
+                None
+            }
+        } else {
+            xa_air_opt_l_dp_nested_entry(tail(ps), b, body_set, rpo_pos, found)
+        }
+    }
+}
+
+/// Pushes one active edge `(bref, esrng)` during loop-IV verification (checking backedges to `tid`, joining body targets).
+// local
+fn xa_air_opt_l_dp_vfy_edge(bref: Val, esrng: Val, tid: Val, params: Val, cand_m: Val, body_set: Val, nest_m: Val, cfg: Val, in_m: Val, ok_m: Val) -> Val {
+    let blocks = al_at(cfg, 0);
+    let blkidx = al_at(cfg, 1);
+    let s = if (pairp(bref) && al_eq(xa_air_v_op_tag(bref), sym("blk-ref"))) {
+        blkidx.get(xa_air_v_op_arg1(bref))
+    } else {
+        None
+    };
+    if s.is_none() {
+        cons(in_m, ok_m)
+    } else if (s == tid) {
+        cons(in_m, xa_air_opt_l_dp_vfy_be(params, xa_air_v_op_arg2(bref), cand_m, esrng, ok_m))
+    } else if (!body_set.contains_key(s)) {
+        cons(in_m, ok_m)
+    } else {
+        let sblk = al_vec_ref(blocks, s);
+        let es1 = if nest_m.contains_key(s) {
+            xa_air_opt_l_dp_strip_params(xa_air_blk_params(sblk), esrng)
+        } else {
+            xa_air_opt_l_dp_bind_params(xa_air_blk_params(sblk), xa_air_v_op_arg2(bref), esrng, esrng)
+        };
+        let old = in_m.get(s);
+        let jn = (if old.is_none() { es1 } else { xa_air_opt_l_dp_srng_join(old, es1) });
+        cons(map_put(in_m, s, jn), ok_m)
+    }
+}
+
+/// Walks blocks `rpo` in RPO order to verify candidate invariants `cand-m` across all reachable loop backedges.
+// local
+fn xa_air_opt_l_dp_vfy_walk(rpo: Val, tid: Val, params: Val, cand_m: Val, body_set: Val, nest_m: Val, cfg: Val, in_m: Val, cmp_m: Val, ok_m: Val, depth: i64) -> Val {
+    if rpo.is_none() {
+        ok_m
+    } else {
+        let b = head(rpo);
+        let blocks = al_at(cfg, 0);
+        let preds_m = al_at(cfg, 3);
+        let idom = al_at(cfg, 4);
+        let valtbl = al_at(cfg, 5);
+        let rpo_pos = al_at(cfg, 6);
+        let sb0 = in_m.get(b);
+        if sb0.is_none() {
+            xa_air_opt_l_dp_vfy_walk(tail(rpo), tid, params, cand_m, body_set, nest_m, cfg, in_m, cmp_m, ok_m, depth)
+        } else {
+            let blk = al_vec_ref(blocks, b);
+            let sb = if ((!(b == tid)) && nest_m.contains_key(b) && (depth > 0)) {
+                {
+                    let ep = xa_air_opt_l_dp_nested_entry(preds_m.get(b), b, body_set, rpo_pos, None);
+                    if ((!ep.is_none()) && al_truthy(&(xa_air_opt_l_dp_loop_entry_p(ep, b, preds_m, idom)))) {
+                        xa_air_opt_l_dp_loop_srng_rec(ep, b, cfg, sb0, cmp_m, al_wrap((depth - 1)))
+                    } else {
+                        sb0
+                    }
+                }
+            } else {
+                sb0
+            };
+            let ir = xa_air_opt_l_dp_vfy_insts(xa_air_blk_insts(blk), 0, xa_air_blk_insts(blk).len(), sb, cmp_m, valtbl);
+            let sb1 = head(ir);
+            let cm1 = tail(ir);
+            let tm = xa_air_blk_term(blk);
+            let top = (if tm.is_none() { "" } else { xa_air_term_op(tm).to_string() });
+            let targs = (if tm.is_none() { None } else { xa_air_term_args(tm) });
+            if ((top == "jump") && pairp(targs)) {
+                let r = xa_air_opt_l_dp_vfy_edge(head(targs), sb1, tid, params, cand_m, body_set, nest_m, cfg, in_m, ok_m);
+                xa_air_opt_l_dp_vfy_walk(tail(rpo), tid, params, cand_m, body_set, nest_m, cfg, head(r), cm1, tail(r), depth)
+            } else if ((top == "br") &&
+                pairp(targs) &&
+                pairp(tail(targs)) &&
+                pairp(tail(tail(targs))) &&
+                al_eq(xa_air_v_op_tag(head(targs)), sym("var"))) {
+                let ci = cm1.get(xa_air_v_op_arg1(head(targs)));
+                let ev = if pairp(ci) {
+                    xa_air_opt_l_dp_eval_srng_cmp(head(ci), nth(1, ci), nth(2, ci), sb1)
+                } else {
+                    None
+                };
+                let srt = (if pairp(ci) { xa_air_opt_l_dp_srng_edge(ci, true, valtbl, sb1) } else { sb1 });
+                let srf = (if pairp(ci) { xa_air_opt_l_dp_srng_edge(ci, None, valtbl, sb1) } else { sb1 });
+                let r1 = if al_eq(ev, sym("false")) {
+                    cons(in_m, ok_m)
+                } else {
+                    xa_air_opt_l_dp_vfy_edge(nth(1, targs), srt, tid, params, cand_m, body_set, nest_m, cfg, in_m, ok_m)
+                };
+                let r2 = if al_eq(ev, sym("true")) {
+                    r1
+                } else {
+                    xa_air_opt_l_dp_vfy_edge(nth(2, targs), srf, tid, params, cand_m, body_set, nest_m, cfg, head(r1), tail(r1))
+                };
+                xa_air_opt_l_dp_vfy_walk(tail(rpo), tid, params, cand_m, body_set, nest_m, cfg, head(r2), cm1, tail(r2), depth)
+            } else {
+                xa_air_opt_l_dp_vfy_walk(tail(rpo), tid, params, cand_m, body_set, nest_m, cfg, in_m, cm1, ok_m, depth)
+            }
+        }
+    }
+}
+
+/// True when every backward/self edge `(p -> b)` in `body-set \ {tid}` satisfies `b dom p` (strictly reducible body).
+// local
+fn xa_air_opt_l_dp_reducible_preds_p(ps: Val, b: Val, rb: Val, body_set: Val, rpo_pos: Val, idom: Val) -> Val {
+    if ps.is_none() {
+        true
+    } else {
+        let p = head(ps);
+        let rp = xa_air_opt_rn_get(rpo_pos, p);
+        if (rp.is_none() ||
+            (!body_set.contains_key(p)) ||
+            ((rp >= rb) && (!(al_truthy(&(xa_air_v_dom_p(b, p, idom))))))) {
+            None
+        } else {
+            xa_air_opt_l_dp_reducible_preds_p(tail(ps), b, rb, body_set, rpo_pos, idom)
+        }
+    }
+}
+
+/// Verifies strict reducibility across every non-header block in `loop-rpo` so one RPO pass is sound.
+// local
+fn xa_air_opt_l_dp_reducible_p(rpo: Val, tid: Val, preds_m: Val, body_set: Val, rpo_pos: Val, idom: Val) -> Val {
+    if rpo.is_none() {
+        true
+    } else if (head(rpo) == tid) {
+        xa_air_opt_l_dp_reducible_p(tail(rpo), tid, preds_m, body_set, rpo_pos, idom)
+    } else {
+        let b = head(rpo);
+        let rb = xa_air_opt_rn_get(rpo_pos, b);
+        if ((!rb.is_none()) &&
+            al_truthy(&(xa_air_opt_l_dp_reducible_preds_p(preds_m.get(b), b, rb, body_set, rpo_pos, idom)))) {
+            xa_air_opt_l_dp_reducible_p(tail(rpo), tid, preds_m, body_set, rpo_pos, idom)
+        } else {
+            None
+        }
+    }
+}
+
+/// Builds the set of nested loop headers inside `body-set` (excluding `tid` itself).
+// local
+fn xa_air_opt_l_dp_nest_map(rpo: Val, tid: Val, preds_m: Val, body_set: Val, rpo_pos: Val, acc: Val) -> Val {
+    if rpo.is_none() {
+        acc
+    } else {
+        let b = head(rpo);
+        xa_air_opt_l_dp_nest_map(tail(rpo), tid, preds_m, body_set, rpo_pos, if ((!(b == tid)) &&
+                al_truthy(&(xa_air_opt_l_dp_nested_hdr_p(preds_m.get(b), b, body_set, rpo_pos)))) {
+            map_put(acc, b, true)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Installs all `(k . v)` entries of `cand-m` into `srng` and initializes `ok-m` to all `t`.
+// local
+fn xa_air_opt_l_dp_seed_cand(ks: Val, cand_m: Val, srng: Val, ok_m: Val) -> Val {
+    if ks.is_none() {
+        cons(srng, ok_m)
+    } else {
+        let k = head(ks);
+        xa_air_opt_l_dp_seed_cand(tail(ks), cand_m, map_put(srng, k, cand_m.get(k)), map_put(ok_m, k, true))
+    }
+}
+
+/// Filters `cand-m` to only the keys that stayed `t` in `ok-m`.
+// local
+fn xa_air_opt_l_dp_keep_ok(ks: Val, cand_m: Val, ok_m: Val, acc: Val) -> Val {
+    if ks.is_none() {
+        acc
+    } else {
+        let k = head(ks);
+        xa_air_opt_l_dp_keep_ok(tail(ks), cand_m, ok_m, (if al_truthy(&(ok_m.get(k))) { map_put(acc, k, cand_m.get(k)) } else { acc }))
+    }
+}
+
+/// Verifies candidate loop-IV invariants `cand-m` by Tarski post-fixpoint check (re-verifying on partial failure).
+// local
+fn xa_air_opt_l_dp_vfy_fix(tid: Val, params: Val, loop_rpo: Val, body_set: Val, nest_m: Val, base_srng: Val, cand_m: Val, cmp_m: Val, cfg: Val, depth: i64) -> Val {
+    if (cand_m.len() == 0) {
+        base_srng
+    } else {
+        let seeded = xa_air_opt_l_dp_seed_cand(map_keys(cand_m), cand_m, base_srng, HashMap::new());
+        let sr_hdr = head(seeded);
+        let ok0 = tail(seeded);
+        let ok1 = xa_air_opt_l_dp_vfy_walk(loop_rpo, tid, params, cand_m, body_set, nest_m, cfg, map_put(HashMap::new(), tid, sr_hdr), cmp_m, ok0, depth);
+        let kept = xa_air_opt_l_dp_keep_ok(map_keys(cand_m), cand_m, ok1, HashMap::new());
+        if (kept.len() == cand_m.len()) {
+            sr_hdr
+        } else {
+            xa_air_opt_l_dp_vfy_fix(tid, params, loop_rpo, body_set, nest_m, base_srng, kept, cmp_m, cfg, depth)
+        }
+    }
+}
+
+/// Recursive bounded-depth prover for natural-loop header `tid` entered from `from-b`; returns updated `srng`.
+// local
+fn xa_air_opt_l_dp_loop_srng_rec(from_b: Val, tid: Val, cfg: Val, srng: Val, cmp_m: Val, depth: i64) -> Val {
+    let blocks = al_at(cfg, 0);
+    let blkidx = al_at(cfg, 1);
+    let pred_cnt = al_at(cfg, 2);
+    let preds_m = al_at(cfg, 3);
+    let idom = al_at(cfg, 4);
+    let valtbl = al_at(cfg, 5);
+    let rpo_pos = al_at(cfg, 6);
+    let hblk = al_vec_ref(blocks, tid);
+    let tname = xa_air_blk_name(hblk);
+    let params = xa_air_blk_params(hblk);
+    let base = xa_air_opt_l_dp_strip_params(params, srng);
+    let all_ps = preds_m.get(tid);
+    let bps = xa_air_opt_l_dp_back_preds(all_ps, from_b, None);
+    let pc = pred_cnt.get(tid);
+    let ebref = if (pairp(params) && pairp(bps) && (!pc.is_none()) && (pc == xa_list_len(all_ps))) {
+        xa_air_opt_l_dp_sole_bref(from_b, tname, blocks)
+    } else {
+        None
+    };
+    if ebref.is_none() {
+        base
+    } else {
+        let body_set = xa_air_opt_l_dp_collect_bfs(bps, tid, preds_m, idom, blocks, rpo_pos, map_put(HashMap::new(), tid, true));
+        if (body_set.is_none() || (!al_truthy(&(xa_air_opt_l_dp_loop_blk_ok_p(hblk))))) {
+            base
+        } else {
+            let cand_m = xa_air_opt_l_dp_cand_params(params, xa_air_v_op_arg2(ebref), 0, tid, tname, bps, body_set, base, cmp_m, blocks, blkidx, valtbl, HashMap::new());
+            if (cand_m.len() == 0) {
+                base
+            } else {
+                let loop_rpo = xa_air_opt_l_dp_sort_rpo(map_keys(body_set), rpo_pos, None);
+                if (!(al_truthy(&(xa_air_opt_l_dp_reducible_p(loop_rpo, tid, preds_m, body_set, rpo_pos, idom))))) {
+                    base
+                } else {
+                    let nest_m = xa_air_opt_l_dp_nest_map(loop_rpo, tid, preds_m, body_set, rpo_pos, HashMap::new());
+                    xa_air_opt_l_dp_vfy_fix(tid, params, loop_rpo, body_set, nest_m, base, cand_m, cmp_m, cfg, depth)
+                }
+            }
+        }
+    }
+}
+
+/// Entry point called by `xa-air-opt-l-dp-push-edge` to seed proven inductive `i64` IV intervals at natural loop `tid`.
+pub fn xa_air_opt_l_dp_loop_srng(from_b: Val, tid: Val, cfg: Val, srng: Val, cmp_m: Val) -> Val {
+    xa_air_opt_l_dp_loop_srng_rec(from_b, tid, cfg, srng, cmp_m, 2)
 }
 
