@@ -29,7 +29,8 @@ def al_map_get_or(m, k, d):  # preserves nil values when key is present
 # T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
 # T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases,
 # T15 multi-parameter traits, associated types and typed structural records,
-# T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite.
+# T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite
+# and the Wave-T21 closed-world dyn and inline-refinement suite.
 # !caps: (!io !try)
 def xan_run_self_test():
     t0 = sys_time_ns()
@@ -64,6 +65,7 @@ def xan_run_self_test():
     p29 = xan_st_t18_container_ref_open_rec()
     p30 = xan_st_t18a_patterns()
     pt18c = xan_st_t18c_borrows()
+    pt21 = xan_st_t21_dyn_refines()
     ok = (
         (
             (
@@ -91,7 +93,11 @@ def xan_run_self_test():
                                                                                                     (
                                                                                                         (
                                                                                                             (
-                                                                                                                (((pt18c if al_truthy(p30) else None) if al_truthy(p29) else None) if al_truthy(p28) else None)
+                                                                                                                (
+                                                                                                                    (((pt21 if al_truthy(pt18c) else None) if al_truthy(p30) else None) if al_truthy(p29) else None)
+                                                                                                                    if al_truthy(p28)
+                                                                                                                    else None
+                                                                                                                )
                                                                                                                 if al_truthy(p27)
                                                                                                                 else None
                                                                                                             )

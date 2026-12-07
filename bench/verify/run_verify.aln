@@ -4875,7 +4875,9 @@
                                                nil
                                                (let ((e2 (rv-scan-digits tail (fx+ e1 1) tn)))
                                                  (if (and (fx> e2 (fx+ e1 1))
-                                                          (equal (sub tail e2 tn) " exact_match=100%"))
+                                                          (or (equal (sub tail e2 tn) " exact_match=100%")
+                                                              ;; ir-verify 9b45c5893+ appends its strict ELF-to-MIR binding verdict.
+                                                              (equal (sub tail e2 tn) " exact_match=100% elf_mir_binding=OK")))
                                                    (vec tr neg-p neg-t sz-c nil
                                                         (s/parse-uint (sub tail 0 e1))
                                                         (s/parse-uint (sub tail (fx+ e1 1) e2))
@@ -6940,6 +6942,156 @@
        (cons 'err (cat "Expected-failure fixture t18b_forged_pure_io_neg.aln failed for an unexpected reason:\n" out)))
       (t (cons 'ok t)))))
 
+
+;; Wave-T21 Pillar D live-generated negatives (docs/WAVE-T21-DESIGN.md Section 5.3): `(vec fixture spec witness twin)`.
+;; Each fixture is extracted through build/alien-lean; Lean must fail exactly at theorem `spec`, a companion file (the
+;; same extraction with `spec` removed) must prove `witness` (the claim's negation on a concrete packed value) by
+;; `decide`, and the positive twin must verify with 0 sorry and standard axioms only.
+(def rv-t21-fixtures ()
+  (let ((two "¬ (run_typed (XaDynGet.__xa_dync_get__two (Two.mk 0)) = 1)"))
+    (list
+      (vec "t21_neg_dyn_offset" "run_spec" "¬ (run_typed (XaDynGet.__xa_dync_get__two (Two.mk 0)) ≥ 0)" "t21_dyn_offset_ok")
+      (vec "t21_neg_dyn_const" "run_spec" two "t21_dyn_closed_ok")
+      (vec "t21_neg_dyn_dead_pack" "run_spec" two "t21_dyn_dead_pack_ok")
+      (vec "t21_neg_dyn_shadow_let" "run_spec" two "t21_dyn_shadow_let_ok")
+      (vec "t21_neg_dyn_impl_body_pack" "run_spec" two "t21_dyn_impl_body_pack_ok")
+      (vec "t21_neg_dyn_default_method_pack" "run_spec" two "t21_dyn_default_method_pack_ok")
+      (vec "t21_neg_dyn_two_values" "run_spec"
+           "¬ (run_typed (XaDynGet.__xa_dync_get__one (One.mk 0)) (XaDynGet.__xa_dync_get__two (Two.mk 0)) = 0)"
+           "t21_dyn_two_values_ok")
+      (vec "t21_neg_dyn_generic_pack" "run_spec" two "t21_dyn_generic_pack_ok")
+      (vec "t21_neg_refine_capture" "f_spec" "¬ (f_typed 0 (by decide) > 100)" "t21_refine_capture_ok"))))
+
+;; Extraction job of one fixture.
+(def rv-t21-extract-spec (alien-lean verify-dir tmp-dir (n str) step-timeout)
+  (vec (cat "t21x:" n) (list alien-lean "--file" (sh/path-join verify-dir (cat n ".aln")) "--out" (sh/path-join tmp-dir (cat n ".lean")))
+       nil nil step-timeout))
+
+;; Extraction jobs of every fixture and twin.
+(def rv-t21-extract-specs (fs alien-lean verify-dir tmp-dir step-timeout acc)
+  (if (null fs)
+    (reverse acc)
+    (rv-t21-extract-specs (cdr fs) alien-lean verify-dir tmp-dir step-timeout
+      (cons (rv-t21-extract-spec alien-lean verify-dir tmp-dir (at (car fs) 3) step-timeout)
+            (cons (rv-t21-extract-spec alien-lean verify-dir tmp-dir (at (car fs) 0) step-timeout) acc)))))
+
+;; Byte span of a contract theorem block (its `set_option ... in` prefix through its `#print axioms` line), or nil.
+(def rv-t21-block ((s str) (spec str))
+  (let* ((i (string-find s (cat "theorem " spec " ") 0))
+         (pfx "set_option linter.unusedSimpArgs false in\n")
+         (tail (cat "#print axioms " spec "\n"))
+         (j (if (fx< i 0) -1 (string-find s tail i))))
+    (cond
+      ((or (fx< i 0) (fx< j 0)) nil)
+      ((and (fx>= i (len pfx)) (equal (sub s (fx- i (len pfx)) i) pfx)) (cons (fx- i (len pfx)) (fx+ j (len tail))))
+      (t (cons i (fx+ j (len tail)))))))
+
+;; Offset of the last `\nend ` (the namespace close), or -1.
+(def rv-t21-last-end ((s str) (from i64) (last i64)) -> i64
+  (let ((k (string-find s "\nend " from))) (if (fx< k 0) last (rv-t21-last-end s (fx+ k 1) k))))
+
+;; Companion witness text: the extraction without its failing theorem plus `theorem <n>_witness : <prop> := by decide`.
+(def rv-t21-witness-text ((s str) (spec str) (wname str) (prop str))
+  (let ((b (rv-t21-block s spec)))
+    (if (null b)
+      nil
+      (let* ((s2 (cat (sub s 0 (car b)) (sub s (cdr b) (len s)))) (k (rv-t21-last-end s2 0 -1)))
+        (if (fx< k 0)
+          nil
+          (cat (sub s2 0 (fx+ k 1)) "theorem " wname " : " prop " := by decide\n#print axioms " wname "\n\n"
+               (sub s2 (fx+ k 1) (len s2))))))))
+
+;; 1-based line of a byte offset.
+(def rv-t21-line-of ((s str) (off i64) (i i64) (n i64)) -> i64
+  (cond ((fx>= i off) n) ((fx= (byte s i) 10) (rv-t21-line-of s off (fx+ i 1) (fx+ n 1))) (t (rv-t21-line-of s off (fx+ i 1) n))))
+
+;; Line numbers of every `<file>:<L>:<C>: error` in a Lean output (-1 for an unparseable one).
+(def rv-t21-err-lines ((out str) (from i64) acc)
+  (let ((k (string-find out ": error" from)))
+    (if (fx< k 0)
+      acc
+      (let* ((ls (rv-t21-line-start out k))
+             (parts (s/split-char (sub out ls k) ":"))
+             (n (length parts))
+             (l (if (fx>= n 3) (s/parse-uint (nth (fx- n 2) parts)) nil)))
+        (rv-t21-err-lines out (fx+ k 7) (cons (if (null l) -1 l) acc))))))
+
+;; Start offset of the line containing offset `k`.
+(def rv-t21-line-start ((s str) (k i64)) -> i64
+  (cond ((fx<= k 0) 0) ((fx= (byte s (fx- k 1)) 10) k) (t (rv-t21-line-start s (fx- k 1)))))
+
+;; True when every error line lies inside `[lo, hi]` and at least one error exists.
+(def rv-t21-errs-in-p (ls (lo i64) (hi i64)) -> bool
+  (and (not (null ls)) (rv-t21-all-in-p ls lo hi)))
+(def rv-t21-all-in-p (ls (lo i64) (hi i64)) -> bool
+  (cond ((null ls) t) ((and (fx>= (car ls) lo) (fx<= (car ls) hi)) (rv-t21-all-in-p (cdr ls) lo hi)) (t nil)))
+
+;; Write the witness files; `(cons 'ok lean-specs)` (negative, witness and twin Lean jobs) or `(cons 'err msg)`.
+(def rv-t21-phase-b (fs xmap lean-bin tmp-dir step-timeout acc) (!fs !try)
+  (if (null fs)
+    (cons 'ok (reverse acc))
+    (let* ((f (car fs)) (n (at f 0)) (tw (at f 3))
+           (rn (get-or xmap (cat "t21x:" n) nil)) (rt (get-or xmap (cat "t21x:" tw) nil)))
+      (cond
+        ((or (null rn) (not (fx= (at rn 1) 0))) (cons 'err (cat "alien-lean failed to extract " n ".aln: " (if (null rn) "" (cat (at rn 2) (at rn 3))))))
+        ((or (null rt) (not (fx= (at rt 1) 0))) (cons 'err (cat "alien-lean failed to extract " tw ".aln: " (if (null rt) "" (cat (at rt 2) (at rt 3))))))
+        (t (let* ((lf (sh/path-join tmp-dir (cat n ".lean")))
+                  (rd (rv-try-read-file lf))
+                  (wt (if (car rd) (rv-t21-witness-text (cdr rd) (at f 1) (cat n "_witness") (at f 2)) nil))
+                  (wf (sh/path-join tmp-dir (cat n "_witness.lean"))))
+             (if (null wt)
+               (cons 'err (cat "Wave-T21 negative " n ": theorem " (at f 1) " not found in its extraction"))
+               (let ((wr (rv-try-write-file wf wt)))
+                 (if (not (car wr))
+                   (cons 'err (cat "failed to write " wf ": " (cdr wr)))
+                   (rv-t21-phase-b (cdr fs) xmap lean-bin tmp-dir step-timeout
+                     (cons (vec (cat "t21tw:" tw) (list lean-bin (sh/path-join tmp-dir (cat tw ".lean"))) nil nil step-timeout)
+                       (cons (vec (cat "t21wit:" n) (list lean-bin wf) nil nil step-timeout)
+                         (cons (vec (cat "t21neg:" n) (list lean-bin lf) nil nil step-timeout) acc)))))))))))))
+
+;; Check one fixture's three Lean results.
+(def rv-t21-check-one (f rmap tmp-dir) (!fs !try)
+  (let* ((n (at f 0))
+         (rn (get-or rmap (cat "t21neg:" n) nil)) (rw (get-or rmap (cat "t21wit:" n) nil)) (rt (get-or rmap (cat "t21tw:" (at f 3)) nil))
+         (rd (rv-try-read-file (sh/path-join tmp-dir (cat n ".lean"))))
+         (b (if (car rd) (rv-t21-block (cdr rd) (at f 1)) nil)))
+    (cond
+      ((or (null rn) (null rw) (null rt) (null b)) (cons 'err (cat "Wave-T21 negative " n ": a live Lean job did not run")))
+      ((fx= (at rn 1) 0) (cons 'err (cat "Wave-T21 negative " n " was ACCEPTED by Lean (its false contract must be refuted)")))
+      ((not (rv-t21-errs-in-p (rv-t21-err-lines (cat (at rn 2) (at rn 3)) 0 nil)
+                              (rv-t21-line-of (cdr rd) (car b) 0 1) (rv-t21-line-of (cdr rd) (cdr b) 0 1)))
+       (cons 'err (cat "Wave-T21 negative " n " failed outside theorem " (at f 1) " (not a genuine refutation):\n" (at rn 2) (at rn 3))))
+      ((not (fx= (at rw 1) 0)) (cons 'err (cat "Wave-T21 decide witness for " n " failed:\n" (at rw 2) (at rw 3))))
+      ((not (eq (car (rv-parse-and-verify-axioms (cat (at rw 2) (at rw 3)) 1 (cat n "_witness") nil)) 'ok))
+       (rv-parse-and-verify-axioms (cat (at rw 2) (at rw 3)) 1 (cat n "_witness") nil))
+      ((not (fx= (at rt 1) 0)) (cons 'err (cat "Wave-T21 positive twin " (at f 3) " failed:\n" (at rt 2) (at rt 3))))
+      ((not (eq (car (rv-parse-and-verify-axioms (cat (at rt 2) (at rt 3)) 1 (at f 3) nil)) 'ok))
+       (rv-parse-and-verify-axioms (cat (at rt 2) (at rt 3)) 1 (at f 3) nil))
+      (t (cons 'ok t)))))
+
+;; Check every fixture.
+(def rv-t21-check-all (fs rmap tmp-dir) (!fs !try)
+  (if (null fs)
+    (cons 'ok t)
+    (let ((r (rv-t21-check-one (car fs) rmap tmp-dir)))
+      (if (eq (car r) 'ok) (rv-t21-check-all (cdr fs) rmap tmp-dir) r))))
+
+;; Run the Wave-T21 live negatives end to end: extraction DAG, witness construction, Lean DAG, checks.
+(def rv-t21-live-negatives (alien-lean lean-bin verify-dir tmp-dir verify-jobs step-timeout) (!io !fs !exec !actors !try)
+  (let* ((fs (rv-t21-fixtures))
+         (xmap (rv-run-dag verify-jobs (rv-t21-extract-specs fs alien-lean verify-dir tmp-dir step-timeout nil) nil))
+         (pb (rv-t21-phase-b fs xmap lean-bin tmp-dir step-timeout nil)))
+    (if (not (eq (car pb) 'ok))
+      pb
+      (let ((r (rv-t21-check-all fs (rv-run-dag verify-jobs (cdr pb) nil) tmp-dir)))
+        (progn
+          (if (eq (car r) 'ok)
+            (print (cat "  [OK] Wave-T21 live negatives: " (str (length fs)) "/" (str (length fs))
+                        " refuted at their named theorems, " (str (length fs)) " decide witnesses, "
+                        (str (length fs)) " positive twins (0 sorry, standard axioms)"))
+            nil)
+          r)))))
+
 ;; Verify all 6 security suites' axiom reports, public theorem counts, and minimum theorem thresholds.
 ;; Returns (ok . #(summary-map total-theorems opt-proved-map)) or (err . msg).
 (def rv-verify-security-suites (suites rmap raw-map strip-map sum-map total-thms opt-proved) !io
@@ -7483,6 +7635,7 @@
                                                                    (r-oc-p (get rmap "oc_prep"))
                                                                    (sw1-rc (rv-check-wave1-suites-rc suites rmap))
                                                                    (mac-pr-r (rv-verify-macro-probes rmap))
+                                                                   (t21-r (rv-t21-live-negatives alien-lean lean-bin verify-dir tmp-dir verify-jobs step-timeout))
                                                                    (mac-probe-max (rv-max-probe-ms
                                                                                     (list "mac:big_id" "mac:huge_id" "mac:vec_mtop" "mac:vec_vlit"
                                                                                           "mac:dag2" "mac:cyc2" "mac:p5" "mac:p6a" "mac:p6b"
@@ -7511,6 +7664,10 @@
                                                                 ((not (fx>= (string-find st-out "[PASS] t18b-eff-traits-dyn-lean4" 0) 0))
                                                                  (cons 'err (cat "alien-lean --self-test did not report [PASS] t18b-eff-traits-dyn-lean4"
                                                                                  " (pure effect-trait monomorphization, fail-closed impure/dyn checks, and kernel-refuted negative)")))
+                                                                ((not (fx>= (string-find st-out "[PASS] t21d-dyn-refines-lean4" 0) 0))
+                                                                 (cons 'err (cat "alien-lean --self-test did not report [PASS] t21d-dyn-refines-lean4"
+                                                                                 " (closed-world dyn, inline refinements, kernel-refuted negatives and decide witnesses)")))
+                                                                ((not (eq (car t21-r) 'ok)) t21-r)
                                                                 ((not (fx= (at r-laws 1) 0))
                                                                  (cons 'err (cat "alien-opt --list-builtin-laws failed (exit " (str (at r-laws 1)) "):\n" (at r-laws 3))))
                                                                 ((not (fx= (at r-ir1-p 1) 0))

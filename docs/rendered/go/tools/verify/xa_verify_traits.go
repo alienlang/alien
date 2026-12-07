@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 230 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 231 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4546,13 +4546,19 @@ func xanT9cRmapSops(keys any, sops any, rmap any) any {
 
 // Prepare & audit parsed AST forms -> (cons t (vec smap dmap vmap defuns fnmap laws tsigs cg sopmap recursion tmap norm-amap allowed effects)) | (cons nil err)
 func xanPrepareForms(rawForms0 any) any {
+	return xanLetOk(rf(xanT21RefineDesugar(rawForms0))(), xanPrepareForms1(rf))
+}
+
+// Prepare & audit forms after the Wave-T21 refinement front end (see `xan-prepare-forms`).
+func xanPrepareForms1(rawForms0 any) any {
 	structForms := xanNormStructForms(rawForms0, nil)
 	return xanLetOk(
 		t18f(xanT18aDesugar(structForms))(
 			nforms(func() any { if alTruthy(xanMnormNeededP(t18f, nil)) { return xanMnormEval(t18f, nil) }; return alCons(true, t18f) }()),
 			flat(xanFlattenModules(nforms)),
 			threaded(xanExpandThreadForms(flat)),
-			t18bf(xanT18bDesugar(threaded)),
+			t21f(func() any { if alTruthy(xat21HasDynP([]any{threaded})) { return xanT21DynDesugar(threaded, nforms, xanT18bComputeReach(threaded)) }; return alCons(true, threaded) }()),
+			t18bf(xanT18bDesugar(t21f)),
 			t15f(xanT15Desugar(t18bf)),
 			forms(xanT9cDesugar(t15f)),
 			tav(xanCollectTypeArities(forms, map[any]any{}, map[any]any{}, nil, map[any]any{})),

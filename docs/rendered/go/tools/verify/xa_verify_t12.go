@@ -1406,26 +1406,10 @@ func xanT12SplitRefine(an any, tps any, ty any, tmap any, amap any) any {
 }
 
 // Name the first symbol a predicate list uses as a VALUE (an argument position, never a call head, never inside
-// quoted data) other than its own binder. Such a name would mean different things at different use sites, so a
-// refinement carrying one is refused rather than silently captured.
+// quoted data) other than its own binder or a name a predicate `let` binds (Wave-T21 Section 5.5, scope-aware via
+// the shared core). Such a name would mean different things at different use sites, so it is refused.
 func xanT12PredFreeBad(stk any, binder any) any {
-	if (stk == nil) {
-		return nil
-	} else {
-		e := alHead(stk)
-		rem := alTail(stk)
-		if (pairp(e) && alTruthy(xanProperListP(e)) && alEq(alHead(e), alSym("quote"))) {
-			return xanT12PredFreeBad(rem, binder)
-		} else if pairp(e) {
-			return xanT12PredFreeBad(xanAppendFast(alTail(e), rem), binder)
-		} else if (!symbolp(e)) {
-			return xanT12PredFreeBad(rem, binder)
-		} else if ((e == nil) || alEq(e, true) || alEq(e, binder)) {
-			return xanT12PredFreeBad(rem, binder)
-		} else {
-			return e
-		}
-	}
+	return xanT21PredFree(stk, binder)
 }
 
 // Walk every alias target, splitting the refined ones out into a raw refinement map and rewriting their alias

@@ -190,9 +190,9 @@
     ;; A nested union carrying symbol literals is rejected rather than flattened.
     "(def f ((x (or (or 'get 'post) 'put))) -> i64 0)"
     "(def f ((x (or (or 'get 'post) 'get))) -> i64 0)"
-    ;; A refinement TYPE reaches a value position only through a named alias, matching alien-verify;
-    ;; the existing 3-element parameter spec (x i64 (> x 0)) is a different form and still works.
-    "(def f ((x (i64 p (> p 0)))) -> i64 (ensures (> result 0)) x)"
+    ;; Wave-T21: an anonymous inline refinement is modelled in parameter and return position, but one nested
+    ;; inside a container still fails closed (R1), matching alien-verify.
+    "(def f ((xs (list (i64 p (> p 0))))) -> i64 (ensures (> result 0)) 1)"
     ;; Binder hygiene: a binder may not shadow a declared name or a builtin operation, and an alias
     ;; whose base is its own name refines itself.
     "(struct Foo (a i64)) (type Bad (i64 Foo (> Foo 0))) (def f ((x Bad)) -> i64 x)"

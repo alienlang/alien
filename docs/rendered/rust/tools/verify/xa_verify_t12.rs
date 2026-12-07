@@ -1175,26 +1175,10 @@ pub fn xan_t12_split_refine(an: Val, tps: Val, ty: Val, tmap: Val, amap: Val) ->
 }
 
 /// Name the first symbol a predicate list uses as a VALUE (an argument position, never a call head, never inside
-/// quoted data) other than its own binder. Such a name would mean different things at different use sites, so a
-/// refinement carrying one is refused rather than silently captured.
+/// quoted data) other than its own binder or a name a predicate `let` binds (Wave-T21 Section 5.5, scope-aware via
+/// the shared core). Such a name would mean different things at different use sites, so it is refused.
 pub fn xan_t12_pred_free_bad(stk: Val, binder: Val) -> Val {
-    if stk.is_none() {
-        None
-    } else {
-        let e = head(stk);
-        let rem = tail(stk);
-        if (pairp(e) && al_truthy(&(xan_proper_list_p(e))) && al_eq(head(e), sym("quote"))) {
-            xan_t12_pred_free_bad(rem, binder)
-        } else if pairp(e) {
-            xan_t12_pred_free_bad(xan_append_fast(tail(e), rem), binder)
-        } else if (!symbolp(e)) {
-            xan_t12_pred_free_bad(rem, binder)
-        } else if (e.is_none() || al_eq(e, true) || al_eq(e, binder)) {
-            xan_t12_pred_free_bad(rem, binder)
-        } else {
-            e
-        }
-    }
+    xan_t21_pred_free(stk, binder)
 }
 
 /// Walk every alias target, splitting the refined ones out into a raw refinement map and rewriting their alias

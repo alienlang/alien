@@ -622,28 +622,12 @@ xal_t12_syms_loop(Work, Acc) ->
             end
     end.
 
-%% Is every value position of a refinement predicate either the binder itself or a literal?  A
-%% predicate that mentions ANY other name is REJECTED: substituting the subject for the binder
-%% would otherwise capture that name at the use site and yield a vacuous hypothesis such as
-%% `x < x`, from which the kernel proves anything.  Operator heads are not value positions.
+%% Is every value position of a refinement predicate the binder, a literal or a name a predicate `let` binds
+%% (Wave-T21 Section 5.5; such names are renamed fresh before substitution)? Any other name is REJECTED:
+%% substituting the subject for the binder would capture it and yield a vacuous hypothesis such as `x < x`.
 % -spec xal_t12_pred_closed_p(any(), any()) -> boolean().
 xal_t12_pred_closed_p(E, Binder) ->
-    case al_truthy(xal_t12_quote_form_p(E)) of
-        true -> true;
-        false -> case (is_atom(E) andalso (not (E =:= nil orelse E =:= [])) andalso (not (E =:= true))) of
-            true -> (E =:= Binder);
-            false -> case (not (is_list(E) andalso E =/= [])) of
-                true -> true;
-                false -> case (not al_truthy(xal_proper_list_p(E))) of
-                    true -> nil;
-                    false -> case (is_atom(al_car(E)) andalso (not al_null(al_car(E))) andalso (not (al_car(E) =:= true))) of
-                        true -> xal_t12_pred_closed_list(al_cdr(E), Binder);
-                        false -> nil
-                    end
-                end
-            end
-        end
-    end.
+    xal_t21_pred_closed_p(E, Binder).
 
 %% Applies the closed-predicate test across an argument or predicate list.
 % -spec xal_t12_pred_closed_list(any(), any()) -> boolean().

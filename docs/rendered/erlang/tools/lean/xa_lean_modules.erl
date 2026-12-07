@@ -2747,9 +2747,12 @@ xal_mod_rw_type_eval(Texpr, Tpset, Env, Kstk) ->
                     false -> xal_mod_rw_type_cont(xal_mod_rw_sym(Texpr, Tpset, true, Env), Tpset, Env, Kstk)
                 end
         end;
-        false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso al_truthy(xal_proper_list_p(Texpr))) of
-            true -> xal_mod_rw_type_list(Texpr, Tpset, Env, Kstk);
-            false -> xal_mod_rw_type_cont(al_cons(true, Texpr), Tpset, Env, Kstk)
+        false -> case al_truthy(xal_t21_dyn_type_p(Texpr)) of
+            true -> xal_mod_rw_type_cont(xal_t21_rw_dyn_type(Texpr, Tpset, Env), Tpset, Env, Kstk);
+            false -> case ((is_list(Texpr) andalso Texpr =/= []) andalso al_truthy(xal_proper_list_p(Texpr))) of
+                true -> xal_mod_rw_type_list(Texpr, Tpset, Env, Kstk);
+                false -> xal_mod_rw_type_cont(al_cons(true, Texpr), Tpset, Env, Kstk)
+            end
         end
     end.
 
@@ -3169,7 +3172,7 @@ xal_mod_rw_expr_eval(Expr, Lex, Env, Kstk) ->
                                                         end;
                                                         false -> case ((Hn =:= "pack-dyn") andalso (xal_proper_list_len(Args) =:= 2)) of
                                                             true -> xal_let_ok(
-                                                                (sp(xal_mod_rw_type(al_car(Args), nil, Env)))(),
+                                                                (sp(xal_t21_rw_dyn_spec(al_car(Args), nil, Env)))(),
                                                                 xal_mod_rw_expr_list(al_cdr(Args), Lex, Env, al_cons(al_vec([1, [Hd, sp]]), Kstk))
                                                             );
                                                             false -> case ((Hn =:= "if") orelse

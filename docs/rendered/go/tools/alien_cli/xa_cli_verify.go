@@ -3672,7 +3672,7 @@ func xacVerifyNativeBadKey(ks XacStrlist, opts XacOpts) any {
 // Validate that --verify-native is not combined with disallowed laws, manifests, capabilities, or flags.
 func xacVerifyNativeConflictErr(opts XacOpts) any {
 	if alTruthy(alGet(opts, "no-typecheck")) {
-		return "--verify-native cannot be combined with --no-typecheck (formal verification requires full static type checking)"
+		return "--verify-native cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program"
 	} else if alTruthy(alGet(opts, "opt-laws")) {
 		return "--verify-native requires built-in optimizer laws"
 	} else if (!(alGet(opts, "manifest") == nil)) {
@@ -3767,7 +3767,7 @@ func xacDoVerify(opts XacOpts, selfDir string, t0 int64) int64 {
 			return xacErrOpts(
 				opts,
 				"verify",
-				"--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)",
+				"--verify cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program",
 				1,
 				t0,
 			)

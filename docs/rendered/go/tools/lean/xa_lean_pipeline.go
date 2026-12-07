@@ -1388,11 +1388,13 @@ func xalTranslateProgramRoots(forms0 any, modName any, usePre any, roots any) an
 				}
 			}(),
 		))(
-			t18f(xalT18aDesugar(xalMvBoxForms(forms0))),
+			rf0(xalT21RefineDesugar(forms0)),
+			t18f(xalT18aDesugar(xalMvBoxForms(rf0))),
 			nforms(func() any { if alTruthy(xalMnormNeededP(t18f, nil)) { return xalMnormEval(t18f, nil) }; return alCons(true, t18f) }()),
 			_pc(xalT9cPrecheckRaw(nforms)),
 			mforms(xalExpandModules(nforms)),
-			t18bf(xalT18bDesugar(mforms, roots)),
+			t21f(xalT21DynDesugar(mforms, nforms, roots)),
+			t18bf(xalT18bDesugar(t21f, roots)),
 			t15(xalT15Desugar(t18bf)),
 			tforms(xalT9cDesugar(alAt(t15, 0))),
 			forms1(xalExpandThreadForms(tforms)),

@@ -96,34 +96,38 @@ function xalStT18bExtractNegs(): unknown {
     [
       null,
       (src + "(def bad ((d (dyn Source))) -> i64 0)"),
-      "Unmodelled dyn type (dyn source) in defun bad"
+      "Unmodelled dyn value: (dyn source) has no pack site in the verified program (needed by defun bad)"
     ],
     [
       null,
       (src + "(def bad ((xs (list (dyn (Source !fs))))) -> i64 0)"),
-      "Unmodelled dyn type (dyn source) in defun bad"
+      "Unmodelled dyn value: (dyn source) has no pack site in the verified program (needed by defun bad)"
     ],
     [
       null,
-      (src + "(def bad ((m Mem)) -> any (pack-dyn Source m))"),
-      "Unmodelled dyn type (dyn source) in defun bad"
+      (src + "(def bad ((d Disk)) -> any (pack-dyn (Source !fs) d))"),
+      "Unmodelled dyn value: (dyn source) packs disk, whose method read-key is impure"
     ],
     [
       null,
-      (src + "(def bad ((m Mem)) -> any (pack-dyn (Source !fs) m))"),
-      "Unmodelled dyn type (dyn source) in defun bad"
+      (src + "(def bad (m) (pack-dyn (Source !fs) m))"),
+      "Unmodelled dyn pack site: cannot determine the concrete type packed at (pack-dyn (source !fs) ...) in defun bad"
     ],
     [
       null,
       (src + "(type DynSrc (dyn Source)) (def bad ((d DynSrc)) -> i64 0)"),
-      "Unmodelled dyn type (dyn source) in defun bad"
+      "Unmodelled dyn value: (dyn source) has no pack site in the verified program"
     ],
     [
       null,
       "(trait (Show s) (shw ((x s)) -> i64)) (struct Pt (x i64)) (impl (Show Pt) (def shw ((x Pt)) -> i64 (Pt-x x))) (def bad ((d (dyn Show))) -> i64 0)",
-      "Unmodelled dyn type (dyn show) in defun bad"
+      "Unmodelled dyn value: (dyn show) has no pack site in the verified program (needed by defun bad)"
     ],
-    [["dyn-bad"], rsrc, "Unmodelled dyn type (dyn store) in defun dyn-bad"],
+    [
+      ["dyn-bad"],
+      rsrc,
+      "Unmodelled dyn value: (dyn store) has no pack site in the verified program (needed by defun dyn-bad)"
+    ],
     [
       null,
       ("(trait (Store s !e) (store-get ((x s) (k str)) -> i64 !e))" + " (struct Bad (v i64))" + " (def io-helper ((n i64)) -> i64 !io (print n) n)" + " (impl (Store Bad) (def store-get ((x Bad) (k str)) -> i64 (io-helper (Bad-v x))))" + " (def demo ((b Bad)) -> i64 (store-get b \"k\"))"),
