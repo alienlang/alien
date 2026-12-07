@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 59 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 60 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -120,6 +120,10 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{4, "rt_b_bytes_chacha20_poly1305_open", "rt_clo_bytes_chacha20_poly1305_open"}
 	} else if alEqual(name, "bytes-keccak-f1600") {
 		return []any{1, "rt_b_bytes_keccak_f1600", "rt_clo_bytes_keccak_f1600"}
+	} else if alEqual(name, "bytes-sha512") {
+		return []any{1, "rt_b_bytes_sha512", "rt_clo_bytes_sha512"}
+	} else if alEqual(name, "bytes-sha384") {
+		return []any{1, "rt_b_bytes_sha384", "rt_clo_bytes_sha384"}
 	} else if alEqual(name, "bytes-keccak-absorb") {
 		return []any{3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"}
 	} else if alEqual(name, "bytes-keccak-sponge") {
@@ -200,6 +204,11 @@ func xaWordKeccakP(hn any, argc any) any {
 	}
 }
 
+// The one-argument SHA-2 builtins `(bytes-sha512 s)` and `(bytes-sha384 s)`.
+func xaWordSha512P(hn any) any {
+	return xaStrIn(hn, "bytes-sha512", "bytes-sha384")
+}
+
 // Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 // f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 // XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -229,6 +238,8 @@ func xaWordRetType(hn any, argc any) any {
 	} else if (alEqual(argc, 1) && alEqual(hn, "bits->f64")) {
 		return "f64"
 	} else if alTruthy(xaWordKeccakP(hn, argc)) {
+		return "str"
+	} else if (alEqual(argc, 1) && alTruthy(xaWordSha512P(hn))) {
 		return "str"
 	} else if (alEqual(argc, 4) && alEqual(hn, "i64-vec-ntt")) {
 		return "i64-vec"
@@ -276,6 +287,8 @@ func xaWordArgType(hn any, argc any, idx any) any {
 		} else {
 			return 1
 		}
+	} else if (alEqual(argc, 1) && alTruthy(xaWordSha512P(hn))) {
+		return "str"
 	} else if (alEqual(argc, 4) && alEqual(hn, "i64-vec-ntt")) {
 		if alEqual(idx, 0) {
 			return "i64-vec"
@@ -320,6 +333,8 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_keccak_f1600",
 		"rt_b_bytes_keccak_absorb",
 		"rt_b_bytes_keccak_sponge",
+		"rt_b_bytes_sha512",
+		"rt_b_bytes_sha384",
 	)) {
 		return "string"
 	} else if alTruthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")) {
@@ -429,7 +444,7 @@ func xaWordRtArity2P(rtn any) any {
 
 // Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
 // casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
-// `rt_w1d_vec_writable` inline), and the AEAD hardware leaf entrypoints.
+// `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
 func xaWordRtArity1P(rtn any) any {
 	return alOr(
 		xaWordRtBitsP(rtn),
@@ -448,6 +463,9 @@ func xaWordRtArity1P(rtn any) any {
 				"rt_aead_aes256_gcm_hw",
 				"rt_aead_chacha20_avx2",
 				"rt_b_bytes_keccak_f1600",
+				"rt_b_bytes_sha512",
+				"rt_b_bytes_sha384",
+				"rt_sha512_hw_probe",
 			)
 		},
 	)
@@ -464,7 +482,8 @@ func xaWordRtArity3P(rtn any) any {
 	return alEqual(rtn, "rt_b_bytes_keccak_absorb")
 }
 
-// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes and AEAD seal/open.
+// Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
+// Keccak sponge, the NTT and the SHA-512 hardware compressor.
 func xaWordRtArity4P(rtn any) any {
 	return xaStrIn(
 		rtn,
@@ -480,6 +499,7 @@ func xaWordRtArity4P(rtn any) any {
 		"rt_b_bytes_keccak_sponge",
 		"rt_b_i64_vec_ntt",
 		"rt_fbip_i64_vec_ntt",
+		"rt_sha512_blocks_hw",
 	)
 }
 

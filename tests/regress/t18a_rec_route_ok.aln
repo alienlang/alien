@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: Section 2.1 route: literal sub-pattern, binder, defaulted optional field; the last arm covers Req.
+(type Req (record (:method str) (:path str) (:timeout :opt i64)))
+
+(def route ((q Req)) -> i64
+  (match q
+    ((record (:method "GET") (:path p) (:timeout :opt tmo 5000)) (+ (len p) tmo))
+    ((record (:method m) (:path _) (:timeout :opt _)) (len m))))
+(def main () (list (route (map ':method "GET" ':path "/ab")) (route (map ':method "GET" ':path "/ab" ':timeout 7))
+  (route (map ':method "POST" ':path "/"))))

@@ -1432,7 +1432,8 @@ func xanT9cCheckRetMatch(cls any, stags any, rkind any, tvenv any, cenv any, loc
 		return alCons(true, nil)
 	} else {
 		c := alHead(cls)
-		if (!(pairp(c) && alTruthy(xanProperListP(c)) && pairp(alTail(c)))) {
+		if ((!(pairp(c) && alTruthy(xanProperListP(c)) && pairp(alTail(c)))) ||
+			alEq(alHead(c), alSym("__xt18a_end"))) {
 			return xanT9cCheckRetMatch(alTail(cls), stags, rkind, tvenv, cenv, locs, gtvs, gt, ctx)
 		} else {
 			r := xanT9cCheckRetTv(

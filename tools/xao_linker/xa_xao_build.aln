@@ -1830,10 +1830,11 @@
 (def xal-dup-sym-fn ((sym str)) -> str
   (string-downcase (sub sym (if (string-eq-at sym 0 "xfn:") 4 5) (len sym))))
 
-;; Two definers of one COMDAT symbol must export the same capability and uniqueness masks for it.
+;; Two definers of one COMDAT symbol must export the same capability, uniqueness and (Wave-T18) borrow masks for it.
 (def xal-comdat-agree-p ((sym str) (a vec) (b vec)) -> bool
   (let ((fn (xal-dup-sym-fn sym)))
-    (and (equal (get (xal-unpack-u64-map (at a 18)) fn) (get (xal-unpack-u64-map (at b 18)) fn))
+    (and (xal-t18c-comdat-bor-agree-p fn a b)
+         (equal (get (xal-unpack-u64-map (at a 18)) fn) (get (xal-unpack-u64-map (at b 18)) fn))
          (equal (get (xal-unpack-u64-map (at a 16)) fn) (get (xal-unpack-u64-map (at b 16)) fn)))))
 
 ;; Wave-T15 (Section 3.6): two definers of one COMDAT symbol fold only when both record a generated-body identity

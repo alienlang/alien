@@ -1644,7 +1644,7 @@ xa_air_rt_core_num_part_1() ->
                     ['!=', ['and', ['or', wa, wb], 7], 0],
                     [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
                 ],
-                [ret, ['if', ['<', wa, wb], [true], [nil]]]
+                [ret, ['if', ['<', wa, wb], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -1662,7 +1662,7 @@ xa_air_rt_core_num_part_1() ->
                     ['!=', ['and', ['or', wa, wb], 7], 0],
                     [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
                 ],
-                [ret, ['if', ['>', wa, wb], [true], [nil]]]
+                [ret, ['if', ['>', wa, wb], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -1680,7 +1680,7 @@ xa_air_rt_core_num_part_1() ->
                     ['!=', ['and', ['or', wa, wb], 7], 0],
                     [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
                 ],
-                [ret, ['if', ['<=', wa, wb], [true], [nil]]]
+                [ret, ['if', ['<=', wa, wb], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -1698,7 +1698,7 @@ xa_air_rt_core_num_part_1() ->
                     ['!=', ['and', ['or', wa, wb], 7], 0],
                     [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
                 ],
-                [ret, ['if', ['>=', wa, wb], [true], [nil]]]
+                [ret, ['if', ['>=', wa, wb], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -1716,7 +1716,7 @@ xa_air_rt_core_num_part_1() ->
                     ['!=', ['and', ['or', wa, wb], 7], 0],
                     [progn, ['call-void', "rt_err_not_num"], [ret, [nil]]]
                 ],
-                [ret, ['if', ['==', wa, wb], [true], [nil]]]
+                [ret, ['if', ['==', wa, wb], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -1909,7 +1909,7 @@ xa_air_rt_core_num_part_2() ->
             [
                 'let',
                 [[tg, i64, ['and', ['val->i64', x], 7]]],
-                [ret, ['if', ['or', ['==', tg, 0], ['==', tg, 6]], [true], [nil]]]
+                [ret, ['if', ['or', ['==', tg, 0], ['==', tg, 6]], ['$alien:sym:true'], [nil]]]
             ]
         ],
         [
@@ -1919,7 +1919,7 @@ xa_air_rt_core_num_part_2() ->
             '->',
             [val],
             [attrs, noguard, [entry, "rt_b_not"]],
-            [ret, ['if', ['==', ['val->i64', x], 7], [true], [nil]]]
+            [ret, ['if', ['==', ['val->i64', x], 7], ['$alien:sym:true'], [nil]]]
         ],
         [
             routine,
@@ -1928,7 +1928,7 @@ xa_air_rt_core_num_part_2() ->
             '->',
             [val],
             [attrs, noguard],
-            [ret, ['if', ['==', ['and', ['val->i64', x], 7], 1], [true], [nil]]]
+            [ret, ['if', ['==', ['and', ['val->i64', x], 7], 1], ['$alien:sym:true'], [nil]]]
         ],
         [
             routine,
@@ -1937,7 +1937,7 @@ xa_air_rt_core_num_part_2() ->
             '->',
             [val],
             [attrs, noguard],
-            [ret, ['if', ['==', ['and', ['val->i64', x], 7], 3], [true], [nil]]]
+            [ret, ['if', ['==', ['and', ['val->i64', x], 7], 3], ['$alien:sym:true'], [nil]]]
         ],
         [
             routine,
@@ -1946,7 +1946,7 @@ xa_air_rt_core_num_part_2() ->
             '->',
             [val],
             [attrs, noguard],
-            [ret, ['if', ['==', ['and', ['val->i64', x], 7], 2], [true], [nil]]]
+            [ret, ['if', ['==', ['and', ['val->i64', x], 7], 2], ['$alien:sym:true'], [nil]]]
         ],
         [
             routine,
@@ -1955,7 +1955,7 @@ xa_air_rt_core_num_part_2() ->
             '->',
             [val],
             [attrs, noguard],
-            [ret, ['if', ['==', ['and', ['val->i64', x], 7], 4], [true], [nil]]]
+            [ret, ['if', ['==', ['and', ['val->i64', x], 7], 4], ['$alien:sym:true'], [nil]]]
         ],
         [
             routine,
@@ -1971,7 +1971,10 @@ xa_air_rt_core_num_part_2() ->
                 [
                     'let',
                     [[sub, i64, ['and', [load, i64, ['i64->ptr', ['-', w, 5]], 0], 248]]],
-                    [ret, ['if', ['or', ['==', sub, 104], ['==', sub, 120], ['==', sub, 152]], [true], [nil]]]
+                    [
+                        ret,
+                        ['if', ['or', ['==', sub, 104], ['==', sub, 120], ['==', sub, 152]], ['$alien:sym:true'], [nil]]
+                    ]
                 ]
             ]
         ],
@@ -1982,7 +1985,7 @@ xa_air_rt_core_num_part_2() ->
             '->',
             [val],
             [attrs, noguard],
-            [ret, ['if', ['==', ['val->i64', a], ['val->i64', b]], [true], [nil]]]
+            [ret, ['if', ['==', ['val->i64', a], ['val->i64', b]], ['$alien:sym:true'], [nil]]]
         ],
         [
             routine,
@@ -3325,7 +3328,7 @@ xa_air_rt_core_list_part_5() ->
             '->',
             [val],
             [attrs, noguard],
-            [ret, ['if', ['!=', [call, "rt_equal_bool", a, b], 0], [true], [nil]]]
+            [ret, ['if', ['!=', [call, "rt_equal_bool", a, b], 0], ['$alien:sym:true'], [nil]]]
         ]
     ].
 
@@ -3346,7 +3349,11 @@ xa_air_rt_core_list_part_6() ->
                 [
                     'if',
                     ['==', wa, wb],
-                    [progn, ['if', ['!=', ['and', wa, 3], 1], [ret, [true]]], [tailcall, "rt_equal_slow", a, b]]
+                    [
+                        progn,
+                        ['if', ['!=', ['and', wa, 3], 1], [ret, ['$alien:sym:true']]],
+                        [tailcall, "rt_equal_slow", a, b]
+                    ]
                 ],
                 ['if', ['!=', ['and', ['xor', wa, wb], 7], 0], [ret, [nil]]],
                 [
@@ -3362,7 +3369,7 @@ xa_air_rt_core_list_part_6() ->
                                 'let',
                                 [[la, i64, [load, i64, ['i64->ptr', wa], 6]]],
                                 ['if', ['!=', la, [load, i64, ['i64->ptr', wb], 6]], [ret, [nil]]],
-                                ['if', ['==', la, 0], [ret, [true]]],
+                                ['if', ['==', la, 0], [ret, ['$alien:sym:true']]],
                                 [
                                     'if',
                                     ['u<=', la, 8],
@@ -3372,7 +3379,7 @@ xa_air_rt_core_list_part_6() ->
                                             [diff, i64, ['xor', [load, i64, ['i64->ptr', wa], 14], [load, i64, ['i64->ptr', wb], 14]]],
                                             [mask, i64, [shr, -1, [shl, ['-', 8, la], 3]]]
                                         ],
-                                        [ret, ['if', ['==', ['and', diff, mask], 0], [true], [nil]]]
+                                        [ret, ['if', ['==', ['and', diff, mask], 0], ['$alien:sym:true'], [nil]]]
                                     ]
                                 ],
                                 [
@@ -3388,7 +3395,7 @@ xa_air_rt_core_list_part_6() ->
                                                 ['xor', [load, i64, ['i64->ptr', ['+', wa, la]], 6], [load, i64, ['i64->ptr', ['+', wb, la]], 6]]
                                             ]
                                         ],
-                                        [ret, ['if', ['==', ['or', d0, d1], 0], [true], [nil]]]
+                                        [ret, ['if', ['==', ['or', d0, d1], 0], ['$alien:sym:true'], [nil]]]
                                     ]
                                 ],
                                 [
@@ -3405,7 +3412,7 @@ xa_air_rt_core_list_part_6() ->
                                                 ['==', [load, i64, ['i64->ptr', ['+', wa, la]], -2], [load, i64, ['i64->ptr', ['+', wb, la]], -2]],
                                                 ['==', [load, i64, ['i64->ptr', ['+', wa, la]], 6], [load, i64, ['i64->ptr', ['+', wb, la]], 6]]
                                             ],
-                                            [true],
+                                            ['$alien:sym:true'],
                                             [nil]
                                         ]
                                     ]
@@ -3428,7 +3435,7 @@ xa_air_rt_core_list_part_6() ->
                                         [
                                             'if',
                                             ['==', [load, i64, ['i64->ptr', ['+', wa, lim]], 14], [load, i64, ['i64->ptr', ['+', wb, lim]], 14]],
-                                            [true],
+                                            ['$alien:sym:true'],
                                             [nil]
                                         ]
                                     ]

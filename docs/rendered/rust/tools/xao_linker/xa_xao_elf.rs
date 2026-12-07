@@ -207,11 +207,16 @@ pub fn xal_flush_mod_refs(mst: Vec<Val>) -> XalStrset {
 /// Record a parsed defun signature either at file scope or inside the active (module ...) accumulator.
 pub fn xal_rec_form_def(kind: i64, name: String, pc: i64, umask: i64, cmask: i64, mst: Vec<Val>, defuns: XalIntmap, ldefuns: XalIntmap, top_ord: Vec<XalStrintpair>) -> Val {
     let cur_mod = al_at(mst, 0);
-    let mst0 = map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0);
+    let bmask = al_at(mst, 14);
+    let mst0 = map_put(map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0), 14, 0);
     if (cur_mod.len() == 0) {
-        xal_rec_defun(vec![kind, name, pc], umask, cmask, defuns, ldefuns, top_ord, mst0)
+        xal_rec_defun(vec![kind, name, pc], umask, cmask, defuns, ldefuns, top_ord, if (kind == 1) {
+            map_put(mst0, 15, xal_put_nonzero_mask(al_at(mst0, 15), name, bmask))
+        } else {
+            mst0
+        })
     } else {
-        let nm2 = map_put(map_put(mst0, 2, cons(vec![kind, name, pc, umask, cmask], al_at(mst0, 2))), 3, map_put(al_at(mst0, 3), name, true));
+        let nm2 = map_put(map_put(mst0, 2, cons(vec![kind, name, pc, umask, cmask, bmask], al_at(mst0, 2))), 3, map_put(al_at(mst0, 3), name, true));
         (defuns, ldefuns, top_ord, nm2)
     }
 }
@@ -253,10 +258,17 @@ pub fn xal_finish_scan_decls(u2: XalIntmap, c2: XalIntmap, mst: Vec<Val>) -> Str
     } else {
         xal_push_mask_decls_loop("!c:", xal_sort_str_list(ckeys), c2, drev1)
     };
-    if drev2.is_none() {
+    let b2 = al_at(mst, 15);
+    let bkeys = map_keys(b2);
+    let drev3 = if bkeys.is_none() {
+        drev2
+    } else {
+        xal_push_mask_decls_loop("!b:", xal_sort_str_list(bkeys), b2, drev2)
+    };
+    if drev3.is_none() {
         ""
     } else {
-        xal_hash16(bytes_concat(reverse(drev2)))
+        xal_hash16(bytes_concat(reverse(drev3)))
     }
 }
 
@@ -406,8 +418,9 @@ fn xal_scan_close(s: String, i: i64, n: i64, depth: i64, hst: i64, hkind: i64, h
     } else if ((depth == 1) && al_truthy(&(in_mod))) {
         let (d2, ld2, to2, u2, c2) = xal_finalize_mod_defs_loop(cur_mod, al_at(mst, 1), reverse(al_at(mst, 2)), defuns, ldefuns, top_ord, al_at(mst, 9), al_at(mst, 11));
         let tr2 = xal_flush_mod_refs(mst);
-        let nmst = map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(mst, 0, ""), 1, HashMap::new()), 2, None), 7, 0), 8, 0), 9, u2), 10, 0), 11, c2), 12, tr2), 13, HashMap::new());
-        xal_scan_loop(s, al_wrap((i + 1)), n, 0, None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+        let __th_1 = xal_t18c_mod_bor(cur_mod, al_at(mst, 1), al_at(mst, 2), al_at(mst, 15));
+        let __th_2 = map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(mst, 0, ""), 1, HashMap::new()), 2, None), 7, 0), 8, 0), 9, u2), 10, 0), 11, c2), 12, tr2), 13, HashMap::new()), 15, __th_1);
+        xal_scan_loop(s, al_wrap((i + 1)), n, 0, None, 0, 0, "", 0, d2, ld2, to2, refs, __th_2)
     } else if ((depth == al_wrap((bdepth + 2))) && (hst == 16)) {
         xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 3, hkind, hname, 0, defuns, ldefuns, top_ord, refs, map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0))
     } else if ((depth == al_wrap((bdepth + 3))) && (hst == 18)) {
@@ -539,7 +552,7 @@ fn xal_scan_atom_head(s: String, e: i64, n: i64, depth: i64, hst: i64, hkind: i6
         if al_truthy(&(is_int)) {
             xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
         } else {
-            xal_scan_loop(s, e, n, depth, None, 3, hkind, tok, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0))
+            xal_scan_loop(s, e, n, depth, None, 3, hkind, tok, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0), 14, 0))
         }
     } else if (hst == 3) {
         if ((!(c == 124)) && (tok == "nil")) {
@@ -591,7 +604,7 @@ fn xal_scan_atom_head(s: String, e: i64, n: i64, depth: i64, hst: i64, hkind: i6
                 };
                 map_put(mst_tr, 7, um1)
             } } else { mst_tr }) });
-            xal_scan_loop(s, e, n, depth, None, 4, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, nmst)
+            xal_scan_loop(s, e, n, depth, None, 4, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, map_put(nmst, 14, xal_t18c_scan_bor_bit(mst_tr, al_wrap((depth - bdepth)), pc, is_sym, tok)))
         }
     } else if (hst == 5) {
         if (al_truthy(&(is_sym)) && (!(tok == "nil")) && (!(tok == "t"))) {
@@ -687,9 +700,23 @@ pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, 
     if (i >= n) {
         if al_truthy(&(in_mod)) {
             let (d2, ld2, to2, u2, c2) = xal_finalize_mod_defs_loop(cur_mod, al_at(mst, 1), reverse(al_at(mst, 2)), defuns, ldefuns, top_ord, al_at(mst, 9), al_at(mst, 11));
-            let dh16 = xal_finish_scan_decls(u2, c2, mst);
+            let mstb = map_put(mst, 15, xal_t18c_mod_bor(cur_mod, al_at(mst, 1), al_at(mst, 2), al_at(mst, 15)));
+            let dh16 = xal_finish_scan_decls(u2, c2, mstb);
             let tr2 = xal_flush_mod_refs(mst);
-            vec![d2, ld2, reverse(to2), refs, al_at(mst, 4), al_at(mst, 5), al_at(mst, 3), dh16, u2, c2, tr2]
+            vec![
+                d2,
+                ld2,
+                reverse(to2),
+                refs,
+                al_at(mst, 4),
+                al_at(mst, 5),
+                al_at(mst, 3),
+                dh16,
+                u2,
+                c2,
+                tr2,
+                al_at(mstb, 15)
+            ]
         } else {
             let u2 = al_at(mst, 9);
             let c2 = al_at(mst, 11);
@@ -705,7 +732,8 @@ pub fn xal_scan_loop(s: String, i: i64, n: i64, depth: i64, tq: bool, hst: i64, 
                 dh16,
                 u2,
                 c2,
-                al_at(mst, 12)
+                al_at(mst, 12),
+                al_at(mst, 15)
             ]
         }
     } else {
@@ -763,6 +791,8 @@ pub fn xal_scan_sigs(src: String) -> Vec<Val> {
         0,
         HashMap::new(),
         HashMap::new(),
+        HashMap::new(),
+        0,
         HashMap::new()
     ])
 }
@@ -841,11 +871,12 @@ pub fn xal_pack_imports_loop(keys: XalStrlist, self_mods: XalStrset, acc: XalStr
     }
 }
 
-/// Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
+/// Compact cached signature summary vec (12 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs, bor-bin):
 /// 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+/// 11:bor-bin (Wave-T18 exported `&` borrow masks)
 /// Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 pub fn xal_sig_scanner_ver() -> String {
-    "xsg8-scan-v7"
+    "xsg8-scan-v8"
 }
 
 /// Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
@@ -853,7 +884,7 @@ pub fn xal_sig_entry_hash(src_hash16: String) -> String {
     xal_hash16_multi(vec![xal_sig_scanner_ver(), src_hash16])
 }
 
-/// Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector.
+/// Scan a source file inside a temporary arena and pack its 12-slot XSG8 cached signature summary vector.
 pub fn xal_scan_summary(src: String, sz: Val, mt: Val, hash16: String) -> Vec<Val> {
     {
         // with-arena
@@ -874,7 +905,20 @@ pub fn xal_scan_summary(src: String, sz: Val, mt: Val, hash16: String) -> Vec<Va
         let cbin = xal_pack_ext_cands_loop(ref_keys, defuns, ldefuns, mod_raw, al_at(sig, 10), None);
         let pbin = xal_pack_pruned_refs_loop(ref_keys, defuns, ldefuns, mod_raw, al_at(sig, 10), None);
         let ibin = xal_pack_imports_loop(xal_sort_str_list(map_keys(imports)), self_mods, None);
-        vec![sz, mt, xal_sig_entry_hash(hash16), has_std, tbin, cbin, ibin, dbin, ubin, cbin_caps, pbin]
+        vec![
+            sz,
+            mt,
+            xal_sig_entry_hash(hash16),
+            has_std,
+            tbin,
+            cbin,
+            ibin,
+            dbin,
+            ubin,
+            cbin_caps,
+            pbin,
+            xal_pack_u64_map(al_at(sig, 11))
+        ]
     }
 }
 
@@ -897,6 +941,7 @@ pub fn xal_enc_sig_entries(keys: XalStrlist, cmap: XalVecmap, acc: XalStrlist) -
         let ubin = al_at(ent, 8);
         let cpbin = al_at(ent, 9);
         let pbin = al_at(ent, 10);
+        let bbin = xal_t18c_sum_bor(ent);
         let a1 = cons(p, cons(bytes_u32(p.len()), acc));
         let __th_1 = cons(bytes_u32(hstd), cons(h16, cons(bytes_u64(mt), cons(bytes_u64(sz), a1))));
         let __th_2 = cons(bytes_u32(tbin.len()), __th_1);
@@ -913,7 +958,9 @@ pub fn xal_enc_sig_entries(keys: XalStrlist, cmap: XalVecmap, acc: XalStrlist) -
         let __th_13 = cons(cpbin, __th_12);
         let __th_14 = cons(bytes_u32(pbin.len()), __th_13);
         let __th_15 = cons(pbin, __th_14);
-        xal_enc_sig_entries(tail(keys), cmap, __th_15)
+        let __th_16 = cons(bytes_u32(bbin.len()), __th_15);
+        let __th_17 = cons(bbin, __th_16);
+        xal_enc_sig_entries(tail(keys), cmap, __th_17)
     }
 }
 
@@ -970,7 +1017,11 @@ pub fn xal_dec_sig_entries(buf: String, pos: i64, n: i64, rem: i64, cmap: XalUni
         let p0 = al_wrap((cp1 + 4));
         let pbin = xal_read_slice_at(buf, p0, pl, "XSG8 pruned-refs");
         let p2 = al_wrap((p0 + pl));
-        xal_dec_sig_entries(buf, p2, n, al_wrap((rem - 1)), map_put(cmap, p, vec![sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin, pbin]))
+        let bl = xal_read_u32_at(buf, p2);
+        let b0 = al_wrap((p2 + 4));
+        let bbin = xal_read_slice_at(buf, b0, bl, "XSG8 borrows");
+        let b1 = al_wrap((b0 + bl));
+        xal_dec_sig_entries(buf, b1, n, al_wrap((rem - 1)), map_put(cmap, p, vec![sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin, pbin, bbin]))
     }
 }
 
@@ -989,7 +1040,16 @@ pub fn xal_load_sig_cache(key: String, cache_path: String) -> XalVecmap {
         if ((cnt < 0) || (cnt > 1000000)) {
             panic!("{}", "Invalid XSG8 sig cache entry count");
         } else {
-            xal_dec_sig_entries(buf, 8, buf.len(), cnt, HashMap::new())
+            let r = xa_try(
+                (|| {
+                    xal_dec_sig_entries(buf, 8, buf.len(), cnt, HashMap::new())
+                })
+            );
+            if al_eq(al_at(r, 0), sym("ok")) {
+                al_at(r, 1)
+            } else {
+                HashMap::new()
+            }
         }
     }
 }
@@ -1007,7 +1067,23 @@ pub fn xal_fmt_extern_items(xs: Vec<XalStranypair>, acc: XalStrlist) -> XalStrli
             {
                 let ar = head(v);
                 let rest = tail(v);
-                if pairp(rest) {
+                if (pairp(rest) && pairp(tail(rest))) {
+                    bytes_concat(
+                        vec![
+                            "(",
+                            nm,
+                            " ",
+                            ar.to_string(),
+                            " ",
+                            head(rest).to_string(),
+                            " ",
+                            head(tail(rest)).to_string(),
+                            " . ",
+                            tail(tail(rest)).to_string(),
+                            ")"
+                        ]
+                    )
+                } else if pairp(rest) {
                     bytes_concat(vec!["(", nm, " ", ar.to_string(), " ", head(rest).to_string(), " . ", tail(rest).to_string(), ")"])
                 } else {
                     bytes_concat(vec!["(", nm, " ", ar.to_string(), " . ", rest.to_string(), ")"])
@@ -3542,7 +3618,10 @@ pub fn xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: String
                 fail_if(
                     al_or(
                         xal_check_dup_syms(iobjs),
-                        || al_or(xal_verify_uniq_links(iobjs), || xal_verify_cap_links(iobjs))
+                        || al_or(
+                            xal_verify_uniq_links(iobjs),
+                            || al_or(xal_verify_borrow_links(iobjs), || xal_verify_cap_links(iobjs))
+                        )
                     )
                 ),
                 tlay(xal_p1_layout_text(iobjs, is_a64, veneer_thresh)),

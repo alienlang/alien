@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 102 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -374,6 +374,8 @@ func xaMacHasMatchLoop(stk any) any {
 			args := alTail(expr)
 			if (symbolp(hd) == nil) {
 				return xaMacHasMatchLoop(xaRevPrependSafe(expr, rem))
+			} else if alTruthy(xaStrIn(alStr(hd), "if-some", "when-some", "if-match", "when-match")) {
+				return true
 			} else {
 				__xar_case_k := hd
 				switch __xar_case_k {
@@ -1027,7 +1029,7 @@ func xaCcMutMarkCall(pvals any, pu any, mut any) any {
 	if ((pvals == nil) || (pu == nil)) {
 		return mut
 	} else {
-		mut1 := func() any { if alTruthy(alHead(pu)) { return xaCcMutMark(alHead(pvals), mut) }; return mut }()
+		mut1 := func() any { if stringp(alHead(pu)) { return xaCcMutMark(alHead(pvals), mut) }; return mut }()
 		return xaCcMutMarkCall(alTail(pvals), alTail(pu), mut1)
 	}
 }
@@ -1452,7 +1454,14 @@ func xaCcCopyBindsLoop(params any, pu any, dead any, val any, free any, mut any,
 
 // Reuse the affine checker (including lexical shadowing and callee ownership) to detect moves and
 // potential in-place mutations in the body.
-func xaCcCopyBinds(fname any, params any, pu any, enss any, body any, results any, state any) any {
+func xaCcCopyBinds(fname any, params any, pu0 any, enss any, body any, results any, state any) any {
+	pu := xaBorUniqOnly(pu0)
+	return xaCcCopyBindsU(fname, params, pu, enss, body, results, state)
+}
+
+// Worker of `xa-cc-copy-binds` over the owned (`!T`) slots only: a `&` borrow parameter is never mutated by its
+// callee, so a postcondition reading it needs no pre-state copy.
+func xaCcCopyBindsU(fname any, params any, pu any, enss any, body any, results any, state any) any {
 	if (pu == nil) {
 		return nil
 	} else {
@@ -1771,6 +1780,7 @@ func xaMacValidateFields(fields any, pfx any, ctx any, seen any) any {
 			panic(alCat(pfx, alCat(": invalid field specification in ", ctx)))
 		} else {
 			fnm := stringDowncase(alStr(func() any { if pairp(sp) { return alHead(sp) }; return sp }()))
+			_b := func() any { if pairp(sp) { return xaBorChkNotHere(nth(1, sp)) }; return true }()
 			if (!(xaSbHasP(fnm, seen) == nil)) {
 				panic(alCat(pfx, alCat(": duplicate field name ", alCat(fnm, alCat(" in ", ctx)))))
 			} else {
@@ -1794,7 +1804,7 @@ func xaMacDataBuildVmetaIn(tname any, vars any, base any, idx any, acc any, racc
 			panic(alCat("Data error: invalid variant spec in ", tname))
 		} else {
 			vname := func() any { if symbolp(v) { return stringDowncase(alStr(v)) }; return stringDowncase(alStr(alHead(v))) }()
-			if (alEqual(vname, "nil") || alEqual(vname, "t") || alEqual(vname, "_")) {
+			if alTruthy(xaStrIn(vname, "nil", "t", "_", "record", ":")) {
 				panic(alCat("Data error: reserved variant name ", vname))
 			} else {
 				fspecs := func() any { if pairp(v) { return alTail(v) }; return nil }()
@@ -1844,6 +1854,7 @@ func xaChkUserTypeName(nm any, pfx any) any {
 	if (alEqual(alLen(nm), 0) || alEqual(alAt(nm, 0), 33) || alTruthy(xaBuiltinTypeNameP(nm))) {
 		panic(alCat(pfx, alCat(": cannot redefine builtin type ", nm)))
 	} else {
+		_b := xaBorChkTypeName(nm)
 		return xaRecChkDeclName(nm)
 	}
 }

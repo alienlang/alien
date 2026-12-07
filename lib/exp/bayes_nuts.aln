@@ -1,0 +1,368 @@
+;;; Multinomial dynamic HMC with Stan-style trajectory doubling and metric windows.
+(module exp.bayes_nuts
+  (import exp.bayes_core :as b)
+  (import exp.bayes_diagnostics :as d)
+  (import exp.ml.math_pure :as m)
+  (import exp.prop :as rng)
+  (import result :as r)
+  (export BayesLimits bayes-limits bayes-default-limits BayesDiagnostics bayes-rhat-ess
+    NutsOptions NutsChain bayes-nuts-options bayes-nuts-sample bayes-nuts-chains bayes-leapfrog bayes-u-turn?)
+  (type BayesLimits b/BayesLimits)
+  (type BayesDiagnostics d/BayesDiagnostics)
+
+  ;; Narrows an erased reader value only after validating its representation.
+  (def- (narrow a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+  ;; Constructs a bounded shared inference budget.
+  (def bayes-limits ((cells int) (work int)) -> (r/Result BayesLimits str) (b/bayes-limits cells work))
+
+  ;; Supplies default bounds shared by NUTS, ADVI, SMC and diagnostics.
+  (def bayes-default-limits () -> BayesLimits (b/bayes-default-limits))
+
+  ;; Computes the scalar split diagnostics from one packed series per chain.
+  (def (bayes-rhat-ess a c) ((streams (vec a)) (limits c)) -> (r/Result BayesDiagnostics str)
+    (d/bayes-rhat-ess streams limits))
+
+  ;; Stores input options; raw records are revalidated at each entry point.
+  (struct NutsOptions (warmup int) (draws int) (step-size f64) (target-accept f64) (max-tree-depth int))
+  ;; Draws are time-major; counts report warmup divergences, retained divergences and depth hits.
+  (type NutsChain (tuple f64-vec f64-vec f64 int int int))
+  ;; Caches the gradient and potential energy at each trajectory endpoint.
+  (struct Phase (q f64-vec) (p f64-vec) (logp f64) (grad f64-vec))
+  ;; Summarizes a contiguous binary subtree in geometric, not integration, order.
+  (struct Tree (lo Phase) (hi Phase) (pick Phase) (rho f64-vec) (peak f64) (mass f64)
+    (alpha f64) (steps i64) (diverged bool) (valid bool))
+  ;; Holds the fixed pieces of the Hamiltonian and its initial reference energy.
+  (struct Orbit (target b/GaussianTarget) (metric f64-vec) (logp f64) (kinetic f64))
+  ;; Stores per-transition statistics, not just the selected position.
+  (struct Move (pick Phase) (accept f64) (diverged bool) (depth-hit bool))
+  ;; Tracks the Nesterov running discrepancy and smoothed log step size.
+  (struct Average (center f64) (error f64) (log-step f64) (n i64))
+  ;; Tracks a slow metric window and its Welford accumulators.
+  (struct Window (lo i64) (hi i64) (stop i64) (count i64) (mean f64-vec) (m2 f64-vec))
+  ;; Groups the quantities that change only during warmup.
+  (struct Tuning (eps f64) (metric f64-vec) (average Average) (window Window))
+  ;; Associates each chain with an index-derived stream independent of scheduling.
+  (struct Job (start f64-vec) (id i64))
+
+  ;; Checks numerical ranges without deriving sizes from untrusted integers.
+  (def- options-fields? ((warm int) (draws int) (eps f64) (target f64) (depth int)) -> bool
+    (and (b/in-range? warm 0 33554432) (b/in-range? draws 1 33554432)
+         (b/in-range? depth 1 16) (b/positive? eps) (b/unit? target)))
+
+  ;; Accepts max depths 1 through 16; use target 0.8 for standard warmup.
+  (def bayes-nuts-options ((warmup int) (draws int) (step-size f64) (target-accept f64) (depth int)) -> (r/Result NutsOptions str)
+    (if (options-fields? warmup draws step-size target-accept depth)
+      (r/Ok (make-NutsOptions warmup draws step-size target-accept depth))
+      (r/Err "nuts: invalid sampler options")))
+
+  ;; Checks raw slot representations before narrowing any parsed option record.
+  (def- (options? a) ((raw a)) -> bool
+    (and (nutsoptions-p raw)
+         (let (((v (vec a)) (narrow raw)))
+           (and (b/in-range? (at v 1) 0 33554432) (b/in-range? (at v 2) 1 33554432)
+                (f64p (at v 3)) (f64p (at v 4)) (b/in-range? (at v 5) 1 16)
+                (let (((o NutsOptions) (narrow raw)))
+                  (options-fields? (nutsoptions-warmup o) (nutsoptions-draws o) (nutsoptions-step-size o)
+                                   (nutsoptions-target-accept o) (nutsoptions-max-tree-depth o)))))))
+
+  ;; Accounts for all chains, worst-case tree expansion, and live depth-dependent workspace.
+  (def- bounds? ((n i64) (k i64) (o NutsOptions) (l b/BayesLimits)) -> bool
+    (let* ((w (b/as-fix (nutsoptions-warmup o))) (s (b/as-fix (nutsoptions-draws o)))
+           (d (b/as-fix (nutsoptions-max-tree-depth o))) (cap (b/cell-cap l)) (work (b/work-cap l)))
+      (and (fx> n 0) (fx> k 0) (b/fits? n k cap)
+           (let ((nk (fx* n k)))
+             (and (b/fits? nk s cap) (b/fits? nk (fx+ 8 (fx* 6 d)) cap)
+                  (b/fits? nk (fx+ w s) work)
+                  (b/fits? (fx* nk (fx+ w s)) (fx- (fxshl 1 d) 1) work))))))
+
+  ;; Validates a user gradient before the integrator treats it as a packed increment.
+  (def- evaluate ((target b/GaussianTarget) (q f64-vec) (p f64-vec)) -> (r/Option Phase)
+    (if (not (and (b/finite-vector? q) (b/finite-vector? p))) (r/None)
+      (let ((y (funcall target q)))
+        (if (and (b/finite? (car y)) (fx= (len q) (len (cdr y))) (b/finite-vector? (cdr y)))
+          (r/Some (make-Phase q p (car y) (cdr y))) (r/None)))))
+
+  ;; Fuses the first half kick and drift while keeping their rounding order explicit.
+  (def- kick-drift! ((q f64-vec) (p f64-vec) (g f64-vec) (metric f64-vec) (eps f64) (half f64)
+                     (i i64) (n i64) (next !f64-vec) (kick !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx= i n) (cons next kick)
+      (let* ((v (f64+ (f64-vec-ref p i) (f64* half (f64-vec-ref g i))))
+             (x (f64+ (f64-vec-ref q i) (f64* eps (f64* (f64-vec-ref metric i) v)))))
+        (kick-drift! q p g metric eps half (fx+ i 1) n (f64-vec-set next i x) (f64-vec-set kick i v)))))
+
+  ;; Takes a signed, symmetric kick-drift-kick step or rejects a nonfinite trajectory.
+  (def- integrate ((target b/GaussianTarget) (x Phase) (metric f64-vec) (eps f64)) -> (r/Option Phase)
+    (let* ((h (f64* 0.5 eps)) (q (phase-q x)) (n (len q))
+           (drift (kick-drift! q (phase-p x) (phase-grad x) metric eps h 0 n (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
+           (next (car drift)) (p (cdr drift)))
+      (match (evaluate target next p)
+        ((r/None) (r/None))
+        ((r/Some y)
+         (let ((v (b/axpy p (phase-grad y) h)))
+           (if (b/finite-vector? v) (r/Some (make-Phase next v (phase-logp y) (phase-grad y))) (r/None)))))))
+
+  ;; Rejects nonpositive inverse masses without taking square roots or reciprocals.
+  (def- metric? ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (b/positive? (f64-vec-ref v i)) (metric? v (fx+ i 1) n))))
+
+  ;; Exposes the signed integrator for reversibility checks and custom transitions.
+  (def (bayes-leapfrog a) ((target b/GaussianTarget) (q f64-vec) (p f64-vec) (metric f64-vec)
+                           (eps f64) (limits a)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let ((n (len q)))
+      (if (not (and (b/limits? limits) (fx> n 0) (fx= n (len p)) (fx= n (len metric))
+                    (fx<= n (b/cell-cap (narrow limits))) (fx<= n (b/work-cap (narrow limits)))
+                    (b/finite? eps) (not (f64= eps 0.0)) (metric? metric 0 n)))
+        (r/Err "nuts: invalid leapfrog inputs")
+        (match (evaluate target q p)
+          ((r/None) (r/Err "nuts: invalid initial phase"))
+          ((r/Some start)
+           (match (integrate target start metric eps)
+             ((r/None) (r/Err "nuts: nonfinite leapfrog"))
+             ((r/Some end) (r/Ok (cons (phase-q end) (phase-p end))))))))))
+
+  ;; Accumulates the original endpoint-displacement test without allocating a displacement.
+  (def- displacement ((qm f64-vec) (qp f64-vec) (p f64-vec) (v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx= i n) acc
+      (displacement qm qp p v (fx+ i 1) n (f64+ acc
+        (f64* (f64- (f64-vec-ref qp i) (f64-vec-ref qm i)) (f64* (f64-vec-ref p i) (f64-vec-ref v i)))))))
+
+  ;; Implements the Euclidean endpoint U-turn test for a finite diagonal metric.
+  (def (bayes-u-turn? a) ((qm f64-vec) (qp f64-vec) (pm f64-vec) (pp f64-vec) (v f64-vec)
+                         (limits a)) -> (r/Result bool str)
+    (let ((n (len qm)))
+      (if (not (and (b/limits? limits) (fx> n 0) (fx<= n (b/cell-cap (narrow limits)))
+                    (fx<= n (b/work-cap (narrow limits))) (fx= n (len qp)) (fx= n (len pm))
+                    (fx= n (len pp)) (fx= n (len v)) (metric? v 0 n)
+                    (b/finite-vector? qm) (b/finite-vector? qp) (b/finite-vector? pm) (b/finite-vector? pp)))
+        (r/Err "nuts: invalid endpoint geometry")
+        (let ((a (displacement qm qp pm v 0 n 0.0)) (z (displacement qm qp pp v 0 n 0.0)))
+          (if (and (b/finite? a) (b/finite? z)) (r/Ok (or (f64< a 0.0) (f64< z 0.0)))
+            (r/Err "nuts: endpoint arithmetic overflow"))))))
+
+  ;; Contracts a momentum sum against an endpoint velocity in fixed coordinate order.
+  (def- metric-dot ((rho f64-vec) (p f64-vec) (v f64-vec) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx= i n) acc
+      (metric-dot rho p v (fx+ i 1) n
+        (f64+ acc (f64* (f64-vec-ref rho i) (f64* (f64-vec-ref p i) (f64-vec-ref v i)))))))
+
+  ;; Tests both endpoint velocities in one pass, fusing the partial momentum sum when present.
+  (def- forward-dot? ((rho f64-vec) (extra f64-vec) (add bool) (pm f64-vec) (pp f64-vec) (v f64-vec)
+                       (i i64) (n i64) (left f64) (right f64)) -> bool
+    (if (fx= i n)
+      (and (b/finite? left) (b/finite? right) (f64> left 0.0) (f64> right 0.0))
+      (let* ((r (f64-vec-ref rho i)) (z (if add (f64+ r (f64-vec-ref extra i)) r)) (a (f64-vec-ref v i)))
+        (forward-dot? rho extra add pm pp v (fx+ i 1) n
+          (f64+ left (f64* z (f64* (f64-vec-ref pm i) a)))
+          (f64+ right (f64* z (f64* (f64-vec-ref pp i) a)))))))
+
+  ;; Applies all three Stan no-turn tests without materializing the two partial sums.
+  (def- merge-forward? ((left Tree) (right Tree) (rho f64-vec) (v f64-vec)) -> bool
+    (let ((n (len v)) (lm (phase-p (tree-lo left))) (lp (phase-p (tree-hi left)))
+          (rm (phase-p (tree-lo right))) (rp (phase-p (tree-hi right))))
+      (and (forward-dot? rho rho nil lm rp v 0 n 0.0 0.0)
+           (forward-dot? (tree-rho left) rm t lm rm v 0 n 0.0 0.0)
+           (forward-dot? lp (tree-rho right) t lp rp v 0 n 0.0 0.0))))
+
+  ;; Records a divergence once per transition while keeping all visited acceptance contributions.
+  (def- invalid-leaf ((x Phase)) -> Tree (make-Tree x x x (phase-p x) 0.0 0.0 0.0 1 t nil))
+
+  ;; Gives each finite trajectory point its Hamiltonian-relative multinomial log mass.
+  (def- leaf ((x Phase) (o Orbit) (eps f64)) -> Tree
+    (match (integrate (orbit-target o) x (orbit-metric o) eps)
+      ((r/None) (invalid-leaf x))
+      ((r/Some y)
+       (let* ((p (phase-p y)) (v (orbit-metric o))
+              (kin (f64* 0.5 (metric-dot p p v 0 (len v) 0.0)))
+              (w (f64+ (f64- (phase-logp y) (orbit-logp o)) (f64- (orbit-kinetic o) kin))))
+         (if (not (b/finite? w)) (invalid-leaf y)
+           (let ((a (if (b/ge? w 0.0) 1.0 (m/exp w))))
+             (make-Tree y y y p w 1.0 a 1 (f64< w -1000.0) (b/ge? w -1000.0))))))))
+
+  ;; Combines subtree masses relative to the larger log peak, never exponentiating either raw weight.
+  (def- merge-tree ((old Tree) (new Tree) (left Tree) (right Tree) (v f64-vec)
+                    (s rng/PropRng) (outer bool)) -> Tree
+    (let* ((a (tree-peak old)) (z (tree-peak new)) (peak (if (f64> a z) a z))
+           (u (f64* (tree-mass old) (m/exp (f64- a peak))))
+           (w (f64* (tree-mass new) (m/exp (f64- z peak)))) (mass (f64+ u w))
+           (den (if outer u mass)) (pick (if (or (b/ge? w den) (f64< (f64* (b/uniform s) den) w))
+                                          (tree-pick new) (tree-pick old)))
+           (rho (b/axpy (tree-rho left) (tree-rho right) 1.0)))
+      (make-Tree (tree-lo left) (tree-hi right) pick rho peak mass (f64+ (tree-alpha old) (tree-alpha new))
+        (fx+ (tree-steps old) (tree-steps new)) nil (merge-forward? left right rho v))))
+
+  ;; Discards a rejected subtree from proposal selection, never from diagnostics.
+  (def- reject-tree ((old Tree) (new Tree)) -> Tree
+    (make-Tree (tree-lo old) (tree-hi old) (tree-pick old) (tree-rho old) (tree-peak old) (tree-mass old)
+      (f64+ (tree-alpha old) (tree-alpha new)) (fx+ (tree-steps old) (tree-steps new)) (tree-diverged new) nil))
+
+  ;; Expands a balanced subtree recursively, stopping at the first divergent or turning split.
+  (def- build-tree ((x Phase) (o Orbit) (eps f64) (depth i64) (s rng/PropRng) (back bool)) -> (pair Tree rng/PropRng)
+    (if (fx= depth 0) (cons (leaf x o eps) s)
+      (let* ((h (fx- depth 1)) (a (build-tree x o eps h s back)) (old (car a)))
+        (if (not (tree-valid old)) a
+          (let* ((b (build-tree (if back (tree-lo old) (tree-hi old)) o eps h (cdr a) back)) (new (car b)))
+            (if (not (tree-valid new)) (cons (reject-tree old new) (cdr b))
+              (cons (merge-tree old new (if back new old) (if back old new) (orbit-metric o) (cdr b) nil)
+                (rng/rng-next (cdr b)))))))))
+
+  ;; Grows a trajectory by a binary subtree with Stan's biased progressive outer selection.
+  (def- double ((old Tree) (o Orbit) (eps f64) (i i64) (cap i64) (s rng/PropRng)) -> (pair Move rng/PropRng)
+    (if (or (fx= i cap) (not (tree-valid old)))
+      (cons (make-Move (tree-pick old) (f64/ (tree-alpha old) (f64 (tree-steps old)))
+              (tree-diverged old) (and (fx= i cap) (tree-valid old))) s)
+      (let* ((back (f64< (b/uniform s) 0.5)) (start (if back (tree-lo old) (tree-hi old)))
+             (b (build-tree start o (if back (f64- 0.0 eps) eps) i (rng/rng-next s) back)) (new (car b)))
+        (if (not (tree-valid new)) (double (reject-tree old new) o eps (fx+ i 1) cap (cdr b))
+          (double (merge-tree old new (if back new old) (if back old new) (orbit-metric o) (cdr b) t)
+            o eps (fx+ i 1) cap (rng/rng-next (cdr b)))))))
+
+  ;; Refreshes each momentum from N(0, M), consuming exactly two RNG words per lane.
+  (def- momentum! ((metric f64-vec) (i i64) (n i64) (s rng/PropRng) (out !f64-vec)) -> (pair f64-vec rng/PropRng)
+    (if (fx= i n) (cons out s)
+      (momentum! metric (fx+ i 1) n (rng/rng-next (rng/rng-next s))
+        (f64-vec-set out i (f64/ (b/normal s) (f64sqrt (f64-vec-ref metric i)))))))
+
+  ;; Starts a trajectory at its initial state with unit relative probability mass.
+  (def- move ((target b/GaussianTarget) (x Phase) (metric f64-vec) (eps f64) (depth i64) (s rng/PropRng)) -> (pair Move rng/PropRng)
+    (let* ((n (len metric)) (p* (momentum! metric 0 n s (f64-vec-make n 0.0))) (p (car p*))
+           (k (f64* 0.5 (metric-dot p p metric 0 n 0.0)))
+           (start (make-Phase (phase-q x) p (phase-logp x) (phase-grad x))))
+      (double (make-Tree start start start p 0.0 1.0 0.0 0 nil t)
+        (make-Orbit target metric (phase-logp x) k) eps 0 depth (cdr p*))))
+
+  ;; Restarts dual averaging after an inverse-mass change.
+  (def- average-start ((eps f64)) -> Average
+    (let ((v (b/clamp (m/log eps) -20.0 8.0))) (make-Average (f64+ v 2.302585092994046) 0.0 v 0)))
+
+  ;; Updates log epsilon and its t^-0.75 running average.
+  (def- adapt-step ((a Average) (alpha f64) (target f64)) -> (pair Average f64)
+    (let* ((i (fx+ 1 (average-n a))) (n (f64 i)) (eta (f64/ 1.0 (f64+ n 10.0)))
+           (err (f64+ (f64* (f64- 1.0 eta) (average-error a)) (f64* eta (f64- target alpha))))
+           (v (b/clamp (f64- (average-center a) (f64* (f64/ (f64sqrt n) 0.05) err)) -20.0 8.0))
+           (w (f64/ 1.0 (f64sqrt (f64* n (f64sqrt n)))))
+           (avg (f64+ (f64* w v) (f64* (f64- 1.0 w) (average-log-step a)))))
+      (cons (make-Average (average-center a) err avg i) (m/exp v))))
+
+  ;; Opens a metric window with zeroed Welford moments.
+  (def- new-window ((lo i64) (hi i64) (stop i64) (n i64)) -> Window
+    (make-Window lo hi stop 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0)))
+
+  ;; Uses Stan's 75/25/50 buffers, folding any short remainder into the first slow window.
+  (def- first-window ((warm i64) (n i64)) -> Window
+    (cond ((fx< warm 20) (new-window warm warm warm n))
+          ((fx>= warm 150)
+           (let ((stop (fx- warm 50))) (new-window 75 (if (fx< stop 150) stop 100) stop n)))
+          (t (let ((lo (fx/ (fx* 15 warm) 100)) (hi (fx- warm (fx/ warm 10))))
+               (new-window lo hi hi n)))))
+
+  ;; Halves memory traffic by filling the running means and centered sums together.
+  (def- welford! ((q f64-vec) (w Window) (i i64) (n i64) (count i64)
+                   (mean !f64-vec) (m2 !f64-vec)) -> Window
+    (if (fx= i n) (make-Window (window-lo w) (window-hi w) (window-stop w) count mean m2)
+      (let* ((x (f64-vec-ref q i)) (a (f64-vec-ref (window-mean w) i)) (delta (f64- x a))
+             (next (f64+ a (f64/ delta (f64 count))))
+             (sum (f64+ (f64-vec-ref (window-m2 w) i) (f64* delta (f64- x next)))))
+        (welford! q w (fx+ i 1) n count (f64-vec-set mean i next) (f64-vec-set m2 i sum)))))
+
+  ;; Builds the regularized diagonal inverse mass from estimated position variances.
+  (def- estimate! ((w Window) (old f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let* ((c (f64 (window-count w))) (den (f64+ c 5.0))
+             (var (f64/ (f64-vec-ref (window-m2 w) i) (f64- c 1.0)))
+             (v (f64+ (f64* (f64/ c den) var) (f64/ 0.005 den))))
+        (estimate! w old (fx+ i 1) n (f64-vec-set out i
+          (if (b/positive? v) (b/clamp v 1e-8 1e8) (f64-vec-ref old i)))))))
+
+  ;; Doubles successive slow windows, folding a short remainder into the last window.
+  (def- next-window ((w Window) (n i64)) -> Window
+    (let* ((lo (window-hi w)) (stop (window-stop w)) (span (fx* 2 (fx- lo (window-lo w))))
+           (hi (if (fx>= (fx+ lo (fx* 3 span)) stop) stop (fx+ lo span))))
+      (new-window lo hi stop n)))
+
+  ;; Adapts only during warmup, freezing the averaged step for retained draws.
+  (def- tune ((x Tuning) (p Phase) (alpha f64) (target f64) (i i64) (warm i64)) -> Tuning
+    (let* ((up (adapt-step (tuning-average x) alpha target)) (a (car up)) (w (tuning-window x))
+           (v (tuning-metric x)) (n (len v)) (j (fx+ i 1)) (eps (if (fx= j warm) (m/exp (average-log-step a)) (cdr up))))
+      (if (not (and (fx>= i (window-lo w)) (fx< i (window-hi w)))) (make-Tuning eps v a w)
+        (let ((next (welford! (phase-q p) w 0 n (fx+ (window-count w) 1) (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
+          (if (fx< j (window-hi w)) (make-Tuning eps v a next)
+            (let ((restart (m/exp (average-log-step a))))
+              (make-Tuning restart (estimate! next v 0 n (f64-vec-make n 0.0))
+                (average-start restart) (next-window next n))))))))
+
+  ;; Runs warmup and sampling in a single tail loop; no chain state is shared between workers.
+  (def- sample! ((target b/GaussianTarget) (cur Phase) (tune0 Tuning) (s rng/PropRng) (i i64)
+                  (warm i64) (end i64) (depth i64) (ta f64) (badw i64) (bad i64) (hits i64) (out !f64-vec)) -> NutsChain
+    (if (fx= i end) (vec out (tuning-metric tune0) (tuning-eps tune0) badw bad hits)
+      (let* ((v (tuning-metric tune0)) (z (move target cur v (tuning-eps tune0) depth s)) (mv (car z))
+             (p (move-pick mv)) (div (if (move-diverged mv) 1 0)) (j (fx+ i 1)))
+        (if (fx< i warm)
+          (sample! target p (tune tune0 p (move-accept mv) ta i warm) (cdr z) j warm end depth ta (fx+ badw div) bad hits out)
+          (sample! target p tune0 (cdr z) j warm end depth ta badw (fx+ bad div)
+            (fx+ hits (if (move-depth-hit mv) 1 0)) (b/store! (phase-q p) (fx* (fx- i warm) (len v)) out))))))
+
+  ;; Begins from a finite gradient and an identity mass matrix.
+  (def- run ((target b/GaussianTarget) (start f64-vec) (o NutsOptions) (seed rng/PropRng)) -> (r/Result NutsChain str)
+    (let* ((n (len start)) (w (b/as-fix (nutsoptions-warmup o))) (d (b/as-fix (nutsoptions-draws o)))
+           (depth (b/as-fix (nutsoptions-max-tree-depth o))) (eps (nutsoptions-step-size o)))
+      (match (evaluate target start (f64-vec-make n 0.0))
+        ((r/None) (r/Err "nuts: nonfinite start or invalid gradient"))
+        ((r/Some x)
+         (let ((init (make-Tuning eps (f64-vec-make n 1.0) (average-start eps) (first-window w n))))
+           (r/Ok (sample! target x init seed 0 w (fx+ w d) depth (nutsoptions-target-accept o)
+                   0 0 0 (f64-vec-make (fx* n d) 0.0))))))))
+
+  ;; Runs one chain, using the same index-based seed mapping as the batch API.
+  (def (bayes-nuts-sample a c) ((target b/GaussianTarget) (start f64-vec) (opts a) (seed int) (id int)
+                                (limits c)) -> (r/Result NutsChain str)
+    (if (not (and (fixnump seed) (b/in-range? id 0 33554431) (options? opts) (b/limits? limits)))
+      (r/Err "nuts: invalid options, limits, seed or chain id")
+      (let (((o NutsOptions) (narrow opts)))
+        (if (bounds? (len start) 1 o (narrow limits)) (run target start o (rng/rng-fold (rng/rng-from-seed (b/as-fix seed)) (b/as-fix id)))
+          (r/Err "nuts: dimension or worst-case work exceeds limit")))))
+
+  ;; Validates raw vector elements before making worker jobs or falling into a typed accessor.
+  (def- (starts? a) ((xs (vec a)) (i i64) (k i64) (n i64)) -> bool
+    (or (fx= i k)
+        (let ((x (at xs i)))
+          (and (f64-vecp x) (let (((q f64-vec) (narrow x)))
+                            (and (fx= n (len q)) (b/finite-vector? q) (starts? xs (fx+ i 1) k n)))))))
+
+  ;; Makes one independent RNG work item per chain in stable input order.
+  (def- jobs! ((xs (vec f64-vec)) (i i64) (k i64) (out (!vec Job))) -> (vec Job)
+    (if (fx= i k) out (jobs! xs (fx+ i 1) k (put out i (make-Job (at xs i) i)))))
+
+  ;; Applies the identical worker serially, without depending on the runtime pool size.
+  (def- serial! ((f (fn (Job) (r/Result NutsChain str))) (js (vec Job)) (i i64) (k i64)
+                  (out (!vec (r/Result NutsChain str)))) -> (vec (r/Result NutsChain str))
+    (if (fx= i k) out (serial! f js (fx+ i 1) k (put out i (funcall f (at js i))))))
+
+  ;; Collects contiguous results or returns the first error by chain index.
+  (def- collect! ((xs (vec (r/Result NutsChain str))) (i i64) (k i64) (out (!vec NutsChain))) -> (r/Result (vec NutsChain) str)
+    (if (fx= i k) (r/Ok out)
+      (match (at xs i)
+        ((r/Err msg) (r/Err msg))
+        ((r/Ok x) (collect! xs (fx+ i 1) k (put out i x))))))
+
+  ;; Dispatches up to four chains through ordered pmap-vec or the bit-identical serial path.
+  (def- batch ((target b/GaussianTarget) (xs (vec f64-vec)) (o NutsOptions) (s rng/PropRng) (k i64)
+                (parallel bool)) -> (r/Result (vec NutsChain) str)
+    (let* ((js (jobs! xs 0 k (vec-make k (make-Job (at xs 0) 0))))
+           (f (lambda ((j Job)) -> (r/Result NutsChain str) (run target (job-start j) o (rng/rng-fold s (job-id j)))))
+           ((missing (r/Result NutsChain str)) (r/Err "nuts: missing worker result"))
+           (rs (if parallel (pmap-vec f js) (serial! f js 0 k (vec-make k missing))))
+           (empty (f64-vec-make 0 0.0)) ((row NutsChain) (vec empty empty 0.0 0 0 0)))
+      (collect! rs 0 k (vec-make k row))))
+
+  ;; Validates the entire batch before dispatch. The only thread modes are 1 and 4.
+  (def (bayes-nuts-chains a c d) ((target b/GaussianTarget) (starts (vec a)) (opts c) (seed int) (threads int)
+                                  (limits d)) -> (r/Result (vec NutsChain) str)
+    (let ((k (len starts)))
+      (if (not (and (fx>= k 1) (fx<= k 4) (f64-vecp (at starts 0)) (fixnump seed) (fixnump threads)
+                    (or (fx= threads 1) (fx= threads 4)) (options? opts) (b/limits? limits)))
+        (r/Err "nuts: invalid batch, thread mode, options, limits or seed")
+        (let* (((x f64-vec) (narrow (at starts 0))) (n (len x)) ((o NutsOptions) (narrow opts)))
+          (if (and (bounds? n k o (narrow limits)) (starts? starts 0 k n))
+            (batch target (narrow starts) o (rng/rng-from-seed (b/as-fix seed)) k (fx= threads 4))
+            (r/Err "nuts: mismatched starts or worst-case work exceeds limit")))))))

@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 108 fns, 0 structs | 11 effectful]
+% [Alien pure view (erlang) | 121 fns, 0 structs | 13 effectful]
 % effects: sys-exec=3
 -module(alien_mod).
--export([xat_phase0_t7_selfcheck/0, xat_phase0_t9a_selfcheck/0, xat_phase0_t9b_selfcheck/0, xat_phase0_t11_selfcheck/0, xat_phase0_t9c_selfcheck/0, xat_phase0_regress_lint/1, xat_phase0_regress_lint_loop/2, xat_sl_root/1, xat_sl_loc/1, xat_sl_scan_defs/1, xat_sl_parse_ratchet/1, xat_sl_check/2, xat_sl_errs/1, xat_sl_discover/1, xat_phase0_size_lint/1, xat_phase0_modlist_sync/1, xat_phase0_size_lint_selfcheck/0, xat_phase0_init_prefix_budget/0, xat_phase0_init_prefix/1, xat_run_phase0/1, xat_ir_test_args_str/0]).
+-export([xat_phase0_t7_selfcheck/0, xat_phase0_t9a_selfcheck/0, xat_phase0_t9b_selfcheck/0, xat_phase0_t11_selfcheck/0, xat_phase0_t9c_selfcheck/0, xat_phase0_regress_lint/1, xat_phase0_regress_lint_loop/2, xat_sl_root/1, xat_sl_loc/1, xat_sl_scan_defs/1, xat_sl_parse_ratchet/1, xat_sl_check/2, xat_sl_errs/1, xat_sl_discover/1, xat_phase0_size_lint/1, xat_phase0_modlist_sync/1, xat_phase0_t18_selfcheck/1, xat_phase0_size_lint_selfcheck/0, xat_phase0_init_prefix_budget/0, xat_phase0_init_prefix/1, xat_run_phase0/1, xat_ir_test_args_str/0, xat_t18c_bor_head_p/1, xat_phase0_t18c_borrow_guard/1, xat_t18c_guard_loop/1, xat_phase0_t18c_guard_selfcheck/0]).
 
 %% Verify Phase 0 auditor handles Wave T7 forms (typed lambda/bind, effect-poly def, ?/tuple/future/values) while catching bugs and non-tail recursion.
 xat_phase0_t7_selfcheck() ->
@@ -1745,6 +1745,139 @@ xat_phase0_modlist_sync(Root) ->
             end
     end.
 
+%% Wave-T18 Stage-0 source guard: compiler modules may not use record or type patterns, the four optional binding
+%% forms, `pack-dyn` or a borrow type (exact symbols, so `&rest` / `&open` never trip it). Returns nil or a message.
+% !caps: !fs-ro
+xat_phase0_t18_selfcheck(Root) ->
+    case (not al_truthy(xat_stat_exists(xat_path_join(Root, "Makefile")))) of
+        true -> nil;
+        false -> xat_t18_mods_loop(Root, xat_compiler_modules())
+    end.
+
+%% Scans each compiler module in turn for a Wave-T18 form.
+% local
+% !caps: !fs-ro
+xat_t18_mods_loop(Root, Mods) ->
+    case (Mods =:= nil orelse Mods =:= []) of
+        true -> nil;
+        false ->
+            Rel = ("src/" ++ al_car(Mods) ++ ".aln"),
+            Hit = xat_t18_scan(xa_std_parse_lisp(read_file(xat_path_join(Root, Rel))), 0),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> xat_t18_mods_loop(Root, al_cdr(Mods));
+                false -> (Rel ++ ": " ++ Hit)
+            end
+    end.
+
+%% True for a symbol spelling one of the Wave-T18 forms or borrow types a compiler module may not use.
+% local
+% -spec xat_t18_bad_sym_p(string()) -> boolean().
+xat_t18_bad_sym_p(S) ->
+    xat_member_str_p(
+        S,
+        [
+            "if-some",
+            "when-some",
+            "if-match",
+            "when-match",
+            "pack-dyn",
+            "&vec",
+            "&map",
+            "&record",
+            "&strbuf",
+            "&i64-vec",
+            "&f64-vec",
+            "&f32-vec",
+            "&i32-vec",
+            "&u8-vec"
+        ]
+    ).
+
+%% True when `s` is `equal` to an element of `xs`.
+% local
+% -spec xat_member_str_p(string(), list(string())) -> boolean().
+xat_member_str_p(S, Xs) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> nil;
+        false -> case (S =:= al_car(Xs)) of
+            true -> true;
+            false -> xat_member_str_p(S, al_cdr(Xs))
+        end
+    end.
+
+%% Lowercased head name of a list form, or "".
+% local
+xat_t18_head(X) ->
+    case ((is_list(X) andalso X =/= []) andalso is_atom(al_car(X)) andalso (not al_null(al_car(X)))) of
+        true -> string:lowercase(al_str(al_car(X)));
+        false -> ""
+    end.
+
+%% True when a `match` clause list holds a record or type pattern at any depth of a clause pattern.
+% local
+xat_t18_cls_rich_p(Cls) ->
+    case al_null((is_list(Cls) andalso Cls =/= [])) of
+        true -> nil;
+        false -> case (al_pairp(al_car(Cls)) andalso al_truthy(xat_t18_pat_rich_p([al_car(al_car(Cls))]))) of
+            true -> true;
+            false -> xat_t18_cls_rich_p(al_cdr(Cls))
+        end
+    end.
+
+%% Explicit-stack scan of patterns for a `record` or `:` head (quoted data skipped).
+% local
+xat_t18_pat_rich_p(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false -> case al_null(al_pairp(al_car(Stk))) of
+            true -> xat_t18_pat_rich_p(al_cdr(Stk));
+            false -> case al_truthy(xat_member_str_p(xat_t18_head(al_car(Stk)), ["record", ":"])) of
+                true -> true;
+                false -> case al_truthy(xat_member_str_p(xat_t18_head(al_car(Stk)), ["quote", "__xa_vec_lit"])) of
+                    true -> xat_t18_pat_rich_p(al_cdr(Stk));
+                    false -> xat_t18_pat_rich_p(xat_t18_push(al_cdr(al_car(Stk)), al_cdr(Stk)))
+                end
+            end
+        end
+    end.
+
+%% Pushes the elements of a (possibly dotted) list.
+% local
+xat_t18_push(Xs, Stk) ->
+    case (is_list(Xs) andalso Xs =/= []) of
+        true -> xat_t18_push(al_cdr(Xs), al_cons(al_car(Xs), Stk));
+        false -> case (Xs =:= nil orelse Xs =:= []) of
+            true -> Stk;
+            false -> al_cons(Xs, Stk)
+        end
+    end.
+
+%% Explicit-stack scan of forms: a banned symbol anywhere outside quoted data, or a rich `match` clause pattern.
+% local
+xat_t18_scan(Stk, N) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false -> case is_atom(al_car(Stk)) of
+            true -> case ((not al_null(al_car(Stk))) andalso
+                al_truthy(xat_t18_bad_sym_p(string:lowercase(al_str(al_car(Stk)))))) of
+                true -> ("Wave-T18 form " ++ al_str(al_car(Stk)) ++ " is not allowed in a Stage-0 compiler module");
+                false -> xat_t18_scan(al_cdr(Stk), N)
+            end;
+            false -> case al_null(al_pairp(al_car(Stk))) of
+                true -> xat_t18_scan(al_cdr(Stk), N);
+                false -> case al_truthy(xat_member_str_p(xat_t18_head(al_car(Stk)), ["quote", "__xa_vec_lit"])) of
+                    true -> xat_t18_scan(al_cdr(Stk), N);
+                    false -> case ((xat_t18_head(al_car(Stk)) =:= "match") andalso
+                        al_pairp(al_cdr(al_car(Stk))) andalso
+                        al_truthy(xat_t18_cls_rich_p(al_cdr(al_cdr(al_car(Stk)))))) of
+                        true -> "a record or type pattern is not allowed in a Stage-0 compiler module";
+                        false -> xat_t18_scan(xat_t18_push(al_car(Stk), al_cdr(Stk)), (N + 1))
+                    end
+                end
+            end
+        end
+    end.
+
 %% Build size-ratchet text with the fixed caps, a waiver budget, and raw `(files ...)` / `(funcs ...)` entry text.
 % local
 xat_sl_rt(Maxw, Files, Funcs) ->
@@ -2232,156 +2365,184 @@ xat_run_phase0(Cfg) ->
                             Issues = xat_static_audit(Forms, Arities),
                             BadTr = xat_audit_tail_rec(Forms),
                             BadNs = xat_append_list(xat_check_ns_loop(Names, nil), xat_check_type_ns_loop(Tnames, nil)),
-                            case (not (DupDefs =:= nil orelse DupDefs =:= [])) of
-                                true -> ("Phase 0 duplicate def: " ++ al_car(DupDefs));
-                                false -> case (not (DupTypes =:= nil orelse DupTypes =:= [])) of
-                                    true -> ("Phase 0 duplicate type alias: " ++ al_car(DupTypes));
-                                    false -> case (not (Issues =:= nil orelse Issues =:= [])) of
-                                        true -> ("Phase 0 static issues (" ++ al_str(xat_list_len(Issues)) ++ "): " ++ string_join(Issues, ", "));
-                                        false -> case (not (BadTr =:= nil orelse BadTr =:= [])) of
-                                            true -> ("Phase 0 non-tail self-rec: " ++ al_car(BadTr));
-                                            false -> case (not (BadNs =:= nil orelse BadNs =:= [])) of
-                                                true -> ("Phase 0 namespace violation: " ++ al_car(BadNs));
-                                                false -> ToolsDir = case al_truthy(xat_contains(Dir, "/")) of
-                                                    true -> xat_path_join(ParentDir, "tools");
-                                                    false -> "tools"
-                                                end,
-                                                Entries = sys_readdir(ToolsDir),
-                                                {values, SibMap0, Fcnt0} = xat_scan_siblings_loop(ToolsDir, Entries, #{}, 0),
-                                                {values, SibMap, Fcnt} = xat_scan_tool_subdirs_loop(ToolsDir, Entries, SibMap0, Fcnt0),
-                                                Dups = xat_find_collisions_loop(Names, SibMap, nil),
-                                                W12Sc = xat_phase0_wave12_selfcheck(),
-                                                T7Sc = xat_phase0_t7_selfcheck(),
-                                                T9aSc = xat_phase0_t9a_selfcheck(),
-                                                T9bSc = xat_phase0_t9b_selfcheck(),
-                                                T9cSc = xat_phase0_t9c_selfcheck(),
-                                                T11Sc = xat_phase0_t11_selfcheck(),
-                                                SlSc = xat_phase0_size_lint_selfcheck(),
-                                                ObjErr = case (al_truthy(Dups) orelse
-                                                    al_truthy(W12Sc) orelse
-                                                    al_truthy(T7Sc) orelse
-                                                    al_truthy(T9aSc) orelse
-                                                    al_truthy(T9bSc) orelse
-                                                    al_truthy(T9cSc) orelse
-                                                    al_truthy(T11Sc) orelse
-                                                    al_truthy(SlSc)) of
-                                                    true -> nil;
-                                                    false -> xat_objdump_selfcheck()
-                                                end,
-                                                EmbedErr = case (al_truthy(Dups) orelse
-                                                    al_truthy(W12Sc) orelse
-                                                    al_truthy(T7Sc) orelse
-                                                    al_truthy(T9aSc) orelse
-                                                    al_truthy(T9bSc) orelse
-                                                    al_truthy(T9cSc) orelse
-                                                    al_truthy(T11Sc) orelse
-                                                    al_truthy(SlSc) orelse
-                                                    al_truthy(ObjErr)) of
-                                                    true -> nil;
-                                                    false -> xat_check_std_embed_parity(Dir)
-                                                end,
-                                                RgErr = case (al_truthy(Dups) orelse
-                                                    al_truthy(W12Sc) orelse
-                                                    al_truthy(T7Sc) orelse
-                                                    al_truthy(T9aSc) orelse
-                                                    al_truthy(T9bSc) orelse
-                                                    al_truthy(T9cSc) orelse
-                                                    al_truthy(T11Sc) orelse
-                                                    al_truthy(SlSc) orelse
-                                                    al_truthy(ObjErr) orelse
-                                                    al_truthy(EmbedErr)) of
-                                                    true -> nil;
-                                                    false -> xat_phase0_regress_lint(maps:get("regress-dir", Cfg, nil))
-                                                end,
-                                                Root = xat_sl_root(Dir),
-                                                TSl = sys_time_ns(),
-                                                MlErr = case (al_truthy(Dups) orelse
-                                                    al_truthy(W12Sc) orelse
-                                                    al_truthy(T7Sc) orelse
-                                                    al_truthy(T9aSc) orelse
-                                                    al_truthy(T9bSc) orelse
-                                                    al_truthy(T9cSc) orelse
-                                                    al_truthy(T11Sc) orelse
-                                                    al_truthy(SlSc) orelse
-                                                    al_truthy(ObjErr) orelse
-                                                    al_truthy(EmbedErr) orelse
-                                                    al_truthy(RgErr)) of
-                                                    true -> nil;
-                                                    false -> xat_phase0_modlist_sync(Root)
-                                                end,
-                                                SizeErr = case (al_truthy(Dups) orelse
-                                                    al_truthy(W12Sc) orelse
-                                                    al_truthy(T7Sc) orelse
-                                                    al_truthy(T9aSc) orelse
-                                                    al_truthy(T9bSc) orelse
-                                                    al_truthy(T9cSc) orelse
-                                                    al_truthy(T11Sc) orelse
-                                                    al_truthy(SlSc) orelse
-                                                    al_truthy(ObjErr) orelse
-                                                    al_truthy(EmbedErr) orelse
-                                                    al_truthy(RgErr) orelse
-                                                    al_truthy(MlErr)) of
-                                                    true -> nil;
-                                                    false -> xat_phase0_size_lint(Root)
-                                                end,
-                                                SlMs = xat_ms_since(TSl),
-                                                Ip = case (al_truthy(Dups) orelse
-                                                    al_truthy(W12Sc) orelse
-                                                    al_truthy(T7Sc) orelse
-                                                    al_truthy(T9aSc) orelse
-                                                    al_truthy(T9bSc) orelse
-                                                    al_truthy(T9cSc) orelse
-                                                    al_truthy(T11Sc) orelse
-                                                    al_truthy(SlSc) orelse
-                                                    al_truthy(ObjErr) orelse
-                                                    al_truthy(EmbedErr) orelse
-                                                    al_truthy(RgErr) orelse
-                                                    al_truthy(MlErr) orelse
-                                                    al_truthy(SizeErr)) of
-                                                    true -> nil;
-                                                    false -> xat_phase0_init_prefix(Comp)
-                                                end,
-                                                Ms = xat_ms_since(T0),
-                                                case (not (Dups =:= nil orelse Dups =:= [])) of
-                                                    true -> ("Phase 0 tools/src name collision: " ++ al_car(Dups));
-                                                    false -> case (not (W12Sc =:= nil orelse W12Sc =:= [])) of
-                                                        true -> ("Phase 0 Wave 1+2 auditor self-check: " ++ W12Sc);
-                                                        false -> case (not (T7Sc =:= nil orelse T7Sc =:= [])) of
-                                                            true -> ("Phase 0 Wave T7 auditor self-check: " ++ T7Sc);
-                                                            false -> case (not (T9aSc =:= nil orelse T9aSc =:= [])) of
-                                                                true -> ("Phase 0 Wave T9A auditor self-check: " ++ T9aSc);
-                                                                false -> case (not (T9bSc =:= nil orelse T9bSc =:= [])) of
-                                                                    true -> ("Phase 0 Wave T9B auditor self-check: " ++ T9bSc);
-                                                                    false -> case (not (T9cSc =:= nil orelse T9cSc =:= [])) of
-                                                                        true -> ("Phase 0 Wave T9C auditor self-check: " ++ T9cSc);
-                                                                        false -> case (not (T11Sc =:= nil orelse T11Sc =:= [])) of
-                                                                            true -> ("Phase 0 Wave T11 auditor self-check: " ++ T11Sc);
-                                                                            false -> case (not (SlSc =:= nil orelse SlSc =:= [])) of
-                                                                                true -> ("Phase 0 size-lint self-check: " ++ SlSc);
-                                                                                false -> case al_truthy(ObjErr) of
-                                                                                    true -> ("Phase 0 objdump sanity self-check: " ++ ObjErr);
-                                                                                    false -> case al_truthy(EmbedErr) of
-                                                                                        true -> EmbedErr;
-                                                                                        false -> case al_truthy(RgErr) of
-                                                                                            true -> ("Phase 0 regress corpus lint: " ++ RgErr);
-                                                                                            false -> case al_truthy(MlErr) of
-                                                                                                true -> ("Phase 0 compiler module-list parity: " ++ MlErr);
-                                                                                                false -> case al_truthy(SizeErr) of
-                                                                                                    true -> ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " ++ SizeErr);
-                                                                                                    false -> case is_list(Ip) of
-                                                                                                        true -> ("Phase 0 init-prefix budget (docs/internals.md): " ++ Ip);
-                                                                                                        false -> case (Fcnt < 8) of
-                                                                                                            true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
-                                                                                                            false -> print(
-                                                                                                                ("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ al_str(xat_list_len(xat_compiler_modules())) ++ "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " ++ case (Ip < 0) of
-                                                                                                                    true -> "init prefix skipped (Linux x86-64 compiler only), ";
-                                                                                                                    false -> ("init prefix " ++ al_str(Ip) ++ " B <= " ++ al_str(xat_phase0_init_prefix_budget()) ++ " B, ")
-                                                                                                                end ++ case al_truthy(xat_stat_exists(xat_path_join(Root, "tools/size_ratchet.sexp"))) of
-                                                                                                                    true -> "module lists in sync + size ratchet OK (";
-                                                                                                                    false -> "module lists + size ratchet skipped (scratch --dir without a Makefile) ("
-                                                                                                                end ++ al_str(SlMs) ++ " ms)")
-                                                                                                            ),
-                                                                                                            nil
+                            BorG = case xat_phase0_t18c_guard_selfcheck() of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    xat_phase0_t18c_borrow_guard(RawForms)
+                            end,
+                            case (not (BorG =:= nil orelse BorG =:= [])) of
+                                true -> ("Phase 0 Wave-T18 borrow source guard: " ++ BorG);
+                                false -> case (not (DupDefs =:= nil orelse DupDefs =:= [])) of
+                                    true -> ("Phase 0 duplicate def: " ++ al_car(DupDefs));
+                                    false -> case (not (DupTypes =:= nil orelse DupTypes =:= [])) of
+                                        true -> ("Phase 0 duplicate type alias: " ++ al_car(DupTypes));
+                                        false -> case (not (Issues =:= nil orelse Issues =:= [])) of
+                                            true -> ("Phase 0 static issues (" ++ al_str(xat_list_len(Issues)) ++ "): " ++ string_join(Issues, ", "));
+                                            false -> case (not (BadTr =:= nil orelse BadTr =:= [])) of
+                                                true -> ("Phase 0 non-tail self-rec: " ++ al_car(BadTr));
+                                                false -> case (not (BadNs =:= nil orelse BadNs =:= [])) of
+                                                    true -> ("Phase 0 namespace violation: " ++ al_car(BadNs));
+                                                    false -> ToolsDir = case al_truthy(xat_contains(Dir, "/")) of
+                                                        true -> xat_path_join(ParentDir, "tools");
+                                                        false -> "tools"
+                                                    end,
+                                                    Entries = sys_readdir(ToolsDir),
+                                                    {values, SibMap0, Fcnt0} = xat_scan_siblings_loop(ToolsDir, Entries, #{}, 0),
+                                                    {values, SibMap, Fcnt} = xat_scan_tool_subdirs_loop(ToolsDir, Entries, SibMap0, Fcnt0),
+                                                    Dups = xat_find_collisions_loop(Names, SibMap, nil),
+                                                    W12Sc = xat_phase0_wave12_selfcheck(),
+                                                    T7Sc = xat_phase0_t7_selfcheck(),
+                                                    T9aSc = xat_phase0_t9a_selfcheck(),
+                                                    T9bSc = xat_phase0_t9b_selfcheck(),
+                                                    T9cSc = xat_phase0_t9c_selfcheck(),
+                                                    T11Sc = xat_phase0_t11_selfcheck(),
+                                                    SlSc = xat_phase0_size_lint_selfcheck(),
+                                                    ObjErr = case (al_truthy(Dups) orelse
+                                                        al_truthy(W12Sc) orelse
+                                                        al_truthy(T7Sc) orelse
+                                                        al_truthy(T9aSc) orelse
+                                                        al_truthy(T9bSc) orelse
+                                                        al_truthy(T9cSc) orelse
+                                                        al_truthy(T11Sc) orelse
+                                                        al_truthy(SlSc)) of
+                                                        true -> nil;
+                                                        false -> xat_objdump_selfcheck()
+                                                    end,
+                                                    EmbedErr = case (al_truthy(Dups) orelse
+                                                        al_truthy(W12Sc) orelse
+                                                        al_truthy(T7Sc) orelse
+                                                        al_truthy(T9aSc) orelse
+                                                        al_truthy(T9bSc) orelse
+                                                        al_truthy(T9cSc) orelse
+                                                        al_truthy(T11Sc) orelse
+                                                        al_truthy(SlSc) orelse
+                                                        al_truthy(ObjErr)) of
+                                                        true -> nil;
+                                                        false -> xat_check_std_embed_parity(Dir)
+                                                    end,
+                                                    RgErr = case (al_truthy(Dups) orelse
+                                                        al_truthy(W12Sc) orelse
+                                                        al_truthy(T7Sc) orelse
+                                                        al_truthy(T9aSc) orelse
+                                                        al_truthy(T9bSc) orelse
+                                                        al_truthy(T9cSc) orelse
+                                                        al_truthy(T11Sc) orelse
+                                                        al_truthy(SlSc) orelse
+                                                        al_truthy(ObjErr) orelse
+                                                        al_truthy(EmbedErr)) of
+                                                        true -> nil;
+                                                        false -> xat_phase0_regress_lint(maps:get("regress-dir", Cfg, nil))
+                                                    end,
+                                                    Root = xat_sl_root(Dir),
+                                                    TSl = sys_time_ns(),
+                                                    MlErr = case (al_truthy(Dups) orelse
+                                                        al_truthy(W12Sc) orelse
+                                                        al_truthy(T7Sc) orelse
+                                                        al_truthy(T9aSc) orelse
+                                                        al_truthy(T9bSc) orelse
+                                                        al_truthy(T9cSc) orelse
+                                                        al_truthy(T11Sc) orelse
+                                                        al_truthy(SlSc) orelse
+                                                        al_truthy(ObjErr) orelse
+                                                        al_truthy(EmbedErr) orelse
+                                                        al_truthy(RgErr)) of
+                                                        true -> nil;
+                                                        false -> xat_phase0_modlist_sync(Root)
+                                                    end,
+                                                    T18Err = case (al_truthy(Dups) orelse
+                                                        al_truthy(W12Sc) orelse
+                                                        al_truthy(T7Sc) orelse
+                                                        al_truthy(T9aSc) orelse
+                                                        al_truthy(T9bSc) orelse
+                                                        al_truthy(T9cSc) orelse
+                                                        al_truthy(T11Sc) orelse
+                                                        al_truthy(SlSc) orelse
+                                                        al_truthy(ObjErr) orelse
+                                                        al_truthy(EmbedErr) orelse
+                                                        al_truthy(RgErr) orelse
+                                                        al_truthy(MlErr)) of
+                                                        true -> nil;
+                                                        false -> xat_phase0_t18_selfcheck(Root)
+                                                    end,
+                                                    SizeErr = case (al_truthy(Dups) orelse
+                                                        al_truthy(W12Sc) orelse
+                                                        al_truthy(T7Sc) orelse
+                                                        al_truthy(T9aSc) orelse
+                                                        al_truthy(T9bSc) orelse
+                                                        al_truthy(T9cSc) orelse
+                                                        al_truthy(T11Sc) orelse
+                                                        al_truthy(SlSc) orelse
+                                                        al_truthy(ObjErr) orelse
+                                                        al_truthy(EmbedErr) orelse
+                                                        al_truthy(RgErr) orelse
+                                                        al_truthy(MlErr) orelse
+                                                        al_truthy(T18Err)) of
+                                                        true -> nil;
+                                                        false -> xat_phase0_size_lint(Root)
+                                                    end,
+                                                    SlMs = xat_ms_since(TSl),
+                                                    Ip = case (al_truthy(Dups) orelse
+                                                        al_truthy(W12Sc) orelse
+                                                        al_truthy(T7Sc) orelse
+                                                        al_truthy(T9aSc) orelse
+                                                        al_truthy(T9bSc) orelse
+                                                        al_truthy(T9cSc) orelse
+                                                        al_truthy(T11Sc) orelse
+                                                        al_truthy(SlSc) orelse
+                                                        al_truthy(ObjErr) orelse
+                                                        al_truthy(EmbedErr) orelse
+                                                        al_truthy(RgErr) orelse
+                                                        al_truthy(MlErr) orelse
+                                                        al_truthy(T18Err) orelse
+                                                        al_truthy(SizeErr)) of
+                                                        true -> nil;
+                                                        false -> xat_phase0_init_prefix(Comp)
+                                                    end,
+                                                    Ms = xat_ms_since(T0),
+                                                    case (not (Dups =:= nil orelse Dups =:= [])) of
+                                                        true -> ("Phase 0 tools/src name collision: " ++ al_car(Dups));
+                                                        false -> case (not (W12Sc =:= nil orelse W12Sc =:= [])) of
+                                                            true -> ("Phase 0 Wave 1+2 auditor self-check: " ++ W12Sc);
+                                                            false -> case (not (T7Sc =:= nil orelse T7Sc =:= [])) of
+                                                                true -> ("Phase 0 Wave T7 auditor self-check: " ++ T7Sc);
+                                                                false -> case (not (T9aSc =:= nil orelse T9aSc =:= [])) of
+                                                                    true -> ("Phase 0 Wave T9A auditor self-check: " ++ T9aSc);
+                                                                    false -> case (not (T9bSc =:= nil orelse T9bSc =:= [])) of
+                                                                        true -> ("Phase 0 Wave T9B auditor self-check: " ++ T9bSc);
+                                                                        false -> case (not (T9cSc =:= nil orelse T9cSc =:= [])) of
+                                                                            true -> ("Phase 0 Wave T9C auditor self-check: " ++ T9cSc);
+                                                                            false -> case (not (T11Sc =:= nil orelse T11Sc =:= [])) of
+                                                                                true -> ("Phase 0 Wave T11 auditor self-check: " ++ T11Sc);
+                                                                                false -> case (not (SlSc =:= nil orelse SlSc =:= [])) of
+                                                                                    true -> ("Phase 0 size-lint self-check: " ++ SlSc);
+                                                                                    false -> case al_truthy(ObjErr) of
+                                                                                        true -> ("Phase 0 objdump sanity self-check: " ++ ObjErr);
+                                                                                        false -> case al_truthy(EmbedErr) of
+                                                                                            true -> EmbedErr;
+                                                                                            false -> case al_truthy(RgErr) of
+                                                                                                true -> ("Phase 0 regress corpus lint: " ++ RgErr);
+                                                                                                false -> case al_truthy(MlErr) of
+                                                                                                    true -> ("Phase 0 compiler module-list parity: " ++ MlErr);
+                                                                                                    false -> case al_truthy(T18Err) of
+                                                                                                        true -> ("Phase 0 Wave-T18 Stage-0 source guard: " ++ T18Err);
+                                                                                                        false -> case al_truthy(SizeErr) of
+                                                                                                            true -> ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " ++ SizeErr);
+                                                                                                            false -> case is_list(Ip) of
+                                                                                                                true -> ("Phase 0 init-prefix budget (docs/internals.md): " ++ Ip);
+                                                                                                                false -> case (Fcnt < 8) of
+                                                                                                                    true -> ("Phase 0 tools scan found only " ++ al_str(Fcnt) ++ " tools/*.aln files (expected >= 8) in " ++ ToolsDir);
+                                                                                                                    false -> print(
+                                                                                                                        ("  [PASS] Phase 0 (" ++ al_str(Ms) ++ " ms): " ++ al_str(Ndefs) ++ " defuns (" ++ al_str(al_len(Assembled)) ++ " B), " ++ al_str(xat_list_len(xat_compiler_modules())) ++ "-mod==all, stdlib==embed, 0 static, 0 non-tail, xa- ns, 0 src/tools name collisions across " ++ al_str(al_len(SibMap)) ++ " tool defuns (" ++ al_str(Fcnt) ++ " tools/*.aln + tools/<subdir>/*.aln files), tests/regress headers OK, " ++ case (Ip < 0) of
+                                                                                                                            true -> "init prefix skipped (Linux x86-64 compiler only), ";
+                                                                                                                            false -> ("init prefix " ++ al_str(Ip) ++ " B <= " ++ al_str(xat_phase0_init_prefix_budget()) ++ " B, ")
+                                                                                                                        end ++ case al_truthy(xat_stat_exists(xat_path_join(Root, "tools/size_ratchet.sexp"))) of
+                                                                                                                            true -> "module lists in sync + size ratchet OK (";
+                                                                                                                            false -> "module lists + size ratchet skipped (scratch --dir without a Makefile) ("
+                                                                                                                        end ++ al_str(SlMs) ++ " ms)")
+                                                                                                                    ),
+                                                                                                                    nil
+                                                                                                                end
+                                                                                                            end
                                                                                                         end
                                                                                                     end
                                                                                                 end
@@ -2560,6 +2721,52 @@ xat_ir_test_args_str() ->
         ]
     ).
 
+%% True for an exact Wave-T18 borrow head name (lowercased): never a prefix match, so `&rest` and `&open` are not.
+% -spec xat_t18c_bor_head_p(string()) -> boolean().
+xat_t18c_bor_head_p(S) ->
+    ((S =:= "&vec") orelse
+        (S =:= "&map") orelse
+        (S =:= "&record") orelse
+        (S =:= "&strbuf") orelse
+        (S =:= "&i64-vec") orelse
+        (S =:= "&f64-vec") orelse
+        (S =:= "&f32-vec") orelse
+        (S =:= "&i32-vec") orelse
+        (S =:= "&u8-vec")).
+
+%% Wave-T18 Stage-0 source guard (docs/WAVE-T18-DESIGN.md Section 11.5, borrow part): no compiler module may use a
+%% `&` borrow type, so the cold bootstrap never needs to understand one. String literals naming the heads (the
+%% compiler's own tables) are not symbols and pass. Returns an error string or nil.
+xat_phase0_t18c_borrow_guard(Forms) ->
+    xat_t18c_guard_loop([Forms]).
+
+%% Explicit-stack worker of `xat-phase0-t18c-borrow-guard`: a message naming the offending symbol, or nil.
+xat_t18c_guard_loop(Stk) ->
+    case (Stk =:= nil orelse Stk =:= []) of
+        true -> nil;
+        false ->
+            X = al_car(Stk),
+            case (is_list(X) andalso X =/= []) of
+                true -> xat_t18c_guard_loop([al_car(X) | al_cons(al_cdr(X), al_cdr(Stk))]);
+                false -> case (is_atom(X) andalso
+                    (not (X =:= nil orelse X =:= [])) andalso
+                    al_truthy(xat_t18c_bor_head_p(string:lowercase(al_str(X))))) of
+                    true -> ("borrow type " ++ (al_str(X) ++ " used in a compiler module"));
+                    false -> xat_t18c_guard_loop(al_cdr(Stk))
+                end
+            end
+    end.
+
+%% Self-check of the borrow guard: a `(&vec i64)` parameter is caught, while `&rest`, `&open` and a string are not.
+xat_phase0_t18c_guard_selfcheck() ->
+    case al_null(xat_phase0_t18c_borrow_guard(xa_std_parse_lisp("(def xa-f ((v (&vec i64))) 0)"))) of
+        true -> "auditor self-check: a (&vec i64) parameter was not caught";
+        false -> case al_truthy(xat_phase0_t18c_borrow_guard(xa_std_parse_lisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))"))) of
+            true -> "auditor self-check: &rest, &open or a string literal was taken for a borrow type";
+            false -> nil
+        end
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -2627,6 +2834,9 @@ al_str(X) when is_list(X) -> X;
 al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_apply(F, Args) when is_function(F) -> erlang:apply(F, Args).
+
+al_pairp([_ | _]) -> true;
+al_pairp(_) -> false.
 
 al_null(nil) -> true;
 al_null([]) -> true;

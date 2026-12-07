@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 68 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 146 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_rt_aead_needed_p/1, xa_rt_aead_x64_ir/0]).
 
@@ -224,13 +224,264 @@ xa_aead_vinserti128(Acc, Dst, Src1, Src2, Imm) ->
 xa_aead_vextracti128(Acc, Dst, Src, Imm) ->
     xa_aead_vex256(Acc, 3, 0, 57, Src, Dst, Imm).
 
-%% Emit `rt_aead_hw_probe(rdi=dummy) -> rax=flags` (1=sw, 3=aesni+pclmul, 5=avx2, 7=both).
-%% Respects `ALIEN_NO_HW_AEAD=1` so tests can verify HW vs portable bit-exact parity on one host.
+%% Little-endian bytes of the displacement `v` as disp8 (`n` = 1) or disp32 (`n` = 4).
+% local
+xa_aead_le(V, N) ->
+    case (N == 1) of
+        true -> [(V band 255)];
+        false -> [(V band 255), ((V bsr 8) band 255), ((V bsr 16) band 255), ((V bsr 24) band 255)]
+    end.
+
+%% ModRM [+ SIB] + displacement bytes for `[base + disp]` with ModRM.reg = `reg` (disp8 when it fits, else disp32;
+%% an rsp/r12 base takes the SIB byte 0x24, and rbp/r13 never use the displacement-free mod 00 form).
+% local
+xa_aead_memop(Reg, Base, Disp) ->
+    Rm = al_mod(Base, 8),
+    N = case ((Disp >= -128) andalso (Disp =< 127)) of
+        true -> 1;
+        false -> 4
+    end,
+    M = ((case (N == 1) of
+    true -> 64;
+    false -> 128
+end + (al_mod(Reg, 8) * 8)) + Rm),
+    al_cons(M, case (Rm == 4) of
+    true -> al_cons(36, xa_aead_le(Disp, N));
+    false -> xa_aead_le(Disp, N)
+end).
+
+%% Emit a REX.W general-purpose instruction with opcode bytes `opcs`, ModRM.reg `reg`, a `[base + disp]` operand
+%% and trailing bytes `tail` (an imm8 or nil).
+% local
+xa_aead_gm(Acc, Opcs, Reg, Base, Disp, Tail) ->
+    xa_aead_emit_bytes(
+        Acc,
+        al_cons(((72 + case (Reg >= 8) of
+            true -> 4;
+            false -> 0
+        end) + case (Base >= 8) of
+            true -> 1;
+            false -> 0
+        end), (Opcs ++ (xa_aead_memop(Reg, Base, Disp) ++ Tail)))
+    ).
+
+%% Emit `mov r64, [base + disp]`.
+% local
+xa_aead_ldq(Acc, R, Base, Disp) ->
+    xa_aead_gm(Acc, [139], R, Base, Disp, nil).
+
+%% Emit `mov [base + disp], r64`.
+% local
+xa_aead_stq(Acc, Base, Disp, R) ->
+    xa_aead_gm(Acc, [137], R, Base, Disp, nil).
+
+%% Emit `add r64, [base + disp]`.
+% local
+xa_aead_addq_m(Acc, R, Base, Disp) ->
+    xa_aead_gm(Acc, [3], R, Base, Disp, nil).
+
+%% Emit `adc r64, [base + disp]`.
+% local
+xa_aead_adcq_m(Acc, R, Base, Disp) ->
+    xa_aead_gm(Acc, [19], R, Base, Disp, nil).
+
+%% Emit `xor r64, [base + disp]`.
+% local
+xa_aead_xorq_m(Acc, R, Base, Disp) ->
+    xa_aead_gm(Acc, [51], R, Base, Disp, nil).
+
+%% Emit unsigned `mul qword [base + disp]` (rdx:rax = rax * m64).
+% local
+xa_aead_mulq_m(Acc, Base, Disp) ->
+    xa_aead_gm(Acc, [247], 4, Base, Disp, nil).
+
+%% Emit `imul r64, [base + disp]` (low 64 bits of the product).
+% local
+xa_aead_imulq_m(Acc, R, Base, Disp) ->
+    xa_aead_gm(Acc, [15, 175], R, Base, Disp, nil).
+
+%% Emit `adc r64, imm8` (sign-extended imm8).
+% local
+xa_aead_adc_ri8(Acc, R, Imm) ->
+    xa_aead_emit_bytes(
+        Acc,
+        [
+            (72 + case (R >= 8) of
+                true -> 1;
+                false -> 0
+            end),
+            131,
+            (208 + al_mod(R, 8)),
+            (Imm band 255)
+        ]
+    ).
+
+%% Emit a 3-byte VEX instruction: `l` = 0 (xmm) or 1 (ymm), `pp` (1 = 66, 2 = F3), map `mm` (1 = 0F, 2 = 0F38,
+%% 3 = 0F3A), second source `v` (register 0 when unused), ModRM.reg `reg` and register `rm`; `imm` < 0 omits imm8.
+% local
+xa_aead_vx(Acc, L, Pp, Mm, V, Opc, Reg, Rm, Imm) ->
+    B1 = (((case (Reg >= 8) of
+    true -> 0;
+    false -> 128
+end + 64) + case (Rm >= 8) of
+    true -> 0;
+    false -> 32
+end) + Mm),
+    B2 = ((((15 - V) * 8) + (L * 4)) + Pp),
+    M = xa_aead_modrm(Reg, Rm),
+    xa_aead_emit_bytes(
+        Acc,
+        case (Imm < 0) of
+            true -> [196, B1, B2, Opc, M];
+            false -> [196, B1, B2, Opc, M, Imm]
+        end
+    ).
+
+%% As `xa-aead-vx` with a `[base + disp]` memory operand in place of the register `rm`.
+% local
+xa_aead_vxm(Acc, L, Pp, Mm, V, Opc, Reg, Base, Disp, Imm) ->
+    B1 = (((case (Reg >= 8) of
+    true -> 0;
+    false -> 128
+end + 64) + case (Base >= 8) of
+    true -> 0;
+    false -> 32
+end) + Mm),
+    B2 = ((((15 - V) * 8) + (L * 4)) + Pp),
+    xa_aead_emit_bytes(
+        Acc,
+        [196 | [B1 | [B2 | al_cons(Opc, (xa_aead_memop(Reg, Base, Disp) ++ case (Imm < 0) of
+            true -> nil;
+            false -> [Imm]
+        end))]]]
+    ).
+
+%% Emit `vmovdqu ymm, [base + disp]`.
+% local
+xa_aead_yld(Acc, Y, Base, Disp) ->
+    xa_aead_vxm(Acc, 1, 2, 1, 0, 111, Y, Base, Disp, -1).
+
+%% Emit `vmovdqu [base + disp], ymm`.
+% local
+xa_aead_yst(Acc, Base, Disp, Y) ->
+    xa_aead_vxm(Acc, 1, 2, 1, 0, 127, Y, Base, Disp, -1).
+
+%% Emit `vpaddd ymm_dst, ymm_src, [base + disp]`.
+% local
+xa_aead_ypaddd_m(Acc, Dst, Src, Base, Disp) ->
+    xa_aead_vxm(Acc, 1, 1, 1, Src, 254, Dst, Base, Disp, -1).
+
+%% Emit `vpxor ymm_dst, ymm_src, [base + disp]`.
+% local
+xa_aead_ypxor_m(Acc, Dst, Src, Base, Disp) ->
+    xa_aead_vxm(Acc, 1, 1, 1, Src, 239, Dst, Base, Disp, -1).
+
+%% Emit `vpshufb ymm_dst, ymm_src, [base + disp]`.
+% local
+xa_aead_ypshufb_m(Acc, Dst, Src, Base, Disp) ->
+    xa_aead_vxm(Acc, 1, 1, 2, Src, 0, Dst, Base, Disp, -1).
+
+%% Emit `vbroadcasti128 ymm, [base + disp]`.
+% local
+xa_aead_ybcast_m(Acc, Y, Base, Disp) ->
+    xa_aead_vxm(Acc, 1, 1, 2, 0, 90, Y, Base, Disp, -1).
+
+%% Emit `vperm2i128 ymm_dst, ymm_src1, ymm_src2, imm8`.
+% local
+xa_aead_vperm2i128(Acc, Dst, Src1, Src2, Imm) ->
+    xa_aead_vx(Acc, 1, 1, 3, Src1, 70, Dst, Src2, Imm).
+
+%% Emit EVEX `vprold ymm_dst, ymm_src, imm8` (AVX-512VL rotate left within 32-bit lanes; registers 0..15).
+% local
+xa_aead_vprold(Acc, Dst, Src, Imm) ->
+    xa_aead_emit_bytes(
+        Acc,
+        [
+            98,
+            (209 + case (Src >= 8) of
+                true -> 0;
+                false -> 32
+            end),
+            (((15 - Dst) * 8) + 5),
+            40,
+            114,
+            (200 + al_mod(Src, 8)),
+            Imm
+        ]
+    ).
+
+%% Emit BMI2 `mulx hi, lo, src` (hi:lo = rdx * src, flags untouched).
+% local
+xa_aead_mulx(Acc, Hi, Lo, Src) ->
+    xa_aead_emit_bytes(
+        Acc,
+        [
+            196,
+            (((case (Hi >= 8) of
+                true -> 0;
+                false -> 128
+            end + 64) + case (Src >= 8) of
+                true -> 0;
+                false -> 32
+            end) + 2),
+            ((128 + ((15 - Lo) * 8)) + 3),
+            246,
+            xa_aead_modrm(Hi, Src)
+        ]
+    ).
+
+%% Emit BMI2 `mulx hi, lo, [base + disp]`.
+% local
+xa_aead_mulx_m(Acc, Hi, Lo, Base, Disp) ->
+    xa_aead_emit_bytes(
+        Acc,
+        [196 | [(((case (Hi >= 8) of
+            true -> 0;
+            false -> 128
+        end + 64) + case (Base >= 8) of
+            true -> 0;
+            false -> 32
+        end) + 2) | [((128 + ((15 - Lo) * 8)) + 3) | al_cons(246, xa_aead_memop(Hi, Base, Disp))]]]
+    ).
+
+%% Emit `vzeroall` (clears every ymm register, including key and keystream material).
+% local
+xa_aead_vzeroall(Acc) ->
+    xa_aead_emit_bytes(Acc, [197, 252, 119]).
+
+%% Store `n` zero 16-byte words (xmm1 must be zero) from `[rsp + off]` with legacy SSE stores.
+% local
+xa_aead_wipe16(Acc, Off, N) ->
+    case (N == 0) of
+        true -> Acc;
+        false -> xa_aead_wipe16(xa_asm(Acc, movdqu_mx(4, Off, 1)), (Off + 16), (N - 1))
+    end.
+
+%% Zero xmm`i`..xmm15 with legacy `pxor` (no AVX requirement).
+% local
+xa_aead_zero_xmms(Acc, I) ->
+    case (I > 15) of
+        true -> Acc;
+        false -> xa_aead_zero_xmms(xa_asm(Acc, pxor_xx(I, I)), (I + 1))
+    end.
+
+%% Store `n` zero ymm words (ymm0 must be zero) from `[rsp + off]`, wiping a stack frame region.
+% local
+xa_aead_wipe_frame(Acc, Off, N) ->
+    case (N == 0) of
+        true -> Acc;
+        false -> xa_aead_wipe_frame(xa_aead_yst(Acc, 4, Off, 0), (Off + 32), (N - 1))
+    end.
+
+%% Emit `rt_aead_hw_probe(rdi=dummy) -> rax=flags` (bit layout above; 1 = portable only).
+%% `ALIEN_NO_HW_AEAD=1` forces 1 and `ALIEN_NO_HW_AEAD=2` clears bits 3 and 4 (the 4-block AES-NI and AVX2 leaves),
+%% so tests can check every leaf against the portable code bit-for-bit on one host.
 % local
 xa_rt_aead_probe_onto(Acc) ->
     xa_asm(
         Acc,
         label("rt_aead_hw_probe"),
+        xor_rr(7, 7),
         mov_rrip(8, "rt_cli_envp"),
         cmp_ri(8, 0),
         jcc("e", ".Laead_probe_cpuid"),
@@ -264,12 +515,17 @@ xa_rt_aead_probe_onto(Acc) ->
         sub_ri(11, 1),
         jmp(".Laead_env_cmp"),
         label(".Laead_env_hit"),
-        movzx_rm8(0, 9, 0),
-        cmp_ri(0, 49),
-        jcc("ne", ".Laead_env_lp"),
         movzx_rm8(0, 9, 1),
         cmp_ri(0, 0),
         jcc("ne", ".Laead_env_lp"),
+        movzx_rm8(0, 9, 0),
+        cmp_ri(0, 49),
+        jcc("e", ".Laead_env_sw"),
+        cmp_ri(0, 50),
+        jcc("ne", ".Laead_env_lp"),
+        mov_ri(7, 1),
+        jmp(".Laead_env_none"),
+        label(".Laead_env_sw"),
         add_ri(4, 24),
         mov_ri(0, 1),
         ret(),
@@ -294,6 +550,7 @@ xa_rt_aead_probe_onto(Acc) ->
         jcc("ne", ".Laead_probe_done"),
         xor_rr(1, 1),
         xgetbv(),
+        mov_rr(11, 0),
         and_ri(0, 6),
         cmp_ri(0, 6),
         jcc("ne", ".Laead_probe_done"),
@@ -307,7 +564,29 @@ xa_rt_aead_probe_onto(Acc) ->
         test_ri(3, 32),
         jcc("e", ".Laead_probe_done"),
         or_ri(8, 4),
+        mov_rr(10, 1),
+        and_ri(10, 1536),
+        cmp_ri(10, 1536),
+        jcc("ne", ".Laead_probe_avx512"),
+        test_ri(8, 2),
+        jcc("e", ".Laead_probe_avx512"),
+        or_ri(8, 8),
+        label(".Laead_probe_avx512"),
+        mov_ri(9, 2147549440),
+        mov_rr(10, 3),
+        and_rr(10, 9),
+        cmp_rr(10, 9),
+        jcc("ne", ".Laead_probe_done"),
+        and_ri(11, 230),
+        cmp_ri(11, 230),
+        jcc("ne", ".Laead_probe_done"),
+        or_ri(8, 16),
         label(".Laead_probe_done"),
+        test_rr(7, 7),
+        jcc("e", ".Laead_probe_ret"),
+        and_ri(8, -25),
+        label(".Laead_probe_ret"),
+        xor_rr(11, 11),
         pop(3),
         mov_rr(0, 8),
         ret()
@@ -429,7 +708,15 @@ xa_rt_aead_ecb_onto(Acc) ->
     A1 = xa_aead_aes128_expand_onto(A0),
     A2 = xa_asm(A1, mov_rm(6, 8, 8), movdqu_xm(3, 6, 0)),
     A3 = xa_aead_enc1(A2, 3, 10),
-    xa_asm(A3, mov_rm(2, 8, 16), movdqu_mx(2, 0, 3), add_ri(4, 184), xor_rr(0, 0), ret()).
+    xa_asm(
+        xa_aead_zero_xmms(
+            xa_aead_wipe16(xa_asm(A3, mov_rm(2, 8, 16), movdqu_mx(2, 0, 3), pxor_xx(1, 1)), 0, 11),
+            0
+        ),
+        add_ri(4, 184),
+        xor_rr(0, 0),
+        ret()
+    ).
 
 %% Reduce the 256-bit product [xmm13 : xmm12] modulo the reflected GCM polynomial (xmm7) into xmm10
 %% with two PCLMULQDQ folds (clobbers xmm12, xmm14).
@@ -547,6 +834,355 @@ xa_aead_ghash_partial(Acc, LblPfx) ->
         0
     ).
 
+%% Emit `vaesenc ymm, ymm, [rsp + off]` (`last` selects vaesenclast).
+% local
+xa_aead_yaes_m(Acc, Y, Off, Last) ->
+    xa_aead_vxm(
+        Acc,
+        1,
+        1,
+        2,
+        Y,
+        case al_truthy(Last) of
+            true -> 221;
+            false -> 220
+        end,
+        Y,
+        4,
+        Off,
+        -1
+    ).
+
+%% Emit `vpclmulqdq ymm_dst, ymm_src, [rsp + off], imm8`.
+% local
+xa_aead_yclmul_m(Acc, Dst, Src, Off, Imm) ->
+    xa_aead_vxm(Acc, 1, 1, 3, Src, 68, Dst, 4, Off, Imm).
+
+%% Emit a VEX.128 `vpxor xmm_dst, xmm_a, xmm_b` (zeroes the upper lane of the destination).
+% local
+xa_aead_xvpxor(Acc, Dst, A, B) ->
+    xa_aead_vx(Acc, 0, 1, 1, A, 239, Dst, B, -1).
+
+%% Apply AES rounds r..nr to ymm0..ymm3 with the broadcast round keys at `[rsp + 448 + 32 r]`.
+% local
+xa_aead_yenc4_loop(Acc, R, Nr) ->
+    Off = (448 + (32 * R)),
+    Lst = (R == Nr),
+    A0 = xa_aead_yaes_m(
+        xa_aead_yaes_m(xa_aead_yaes_m(xa_aead_yaes_m(Acc, 0, Off, Lst), 1, Off, Lst), 2, Off, Lst),
+        3,
+        Off,
+        Lst
+    ),
+    case al_truthy(Lst) of
+        true -> A0;
+        false -> xa_aead_yenc4_loop(A0, (R + 1), Nr)
+    end.
+
+%% Encrypt the 8 counter blocks in ymm0..ymm3 with `nr` rounds (round 0 is the key whitening XOR).
+% local
+xa_aead_yenc4(Acc, Nr) ->
+    xa_aead_yenc4_loop(
+        xa_aead_ypxor_m(
+            xa_aead_ypxor_m(xa_aead_ypxor_m(xa_aead_ypxor_m(Acc, 0, 0, 4, 448), 1, 1, 4, 448), 2, 2, 4, 448),
+            3,
+            3,
+            4,
+            448
+        ),
+        1,
+        Nr
+    ).
+
+%% Accumulate the 4 carry-less products of block pair ymm `c` by H pair slot `j` into lo ymm12, hi ymm13 and middle
+%% ymm14 (`first` initializes them; temporary ymm15, and `c` is consumed).
+% local
+xa_aead_yghash_acc(Acc, C, J, First) ->
+    Off = (928 + (32 * J)),
+    case al_truthy(First) of
+        true ->
+            xa_asm(
+                xa_aead_yclmul_m(
+                    xa_aead_yclmul_m(
+                        xa_aead_yclmul_m(xa_aead_yclmul_m(Acc, 12, C, Off, 0), 13, C, Off, 17),
+                        14,
+                        C,
+                        Off,
+                        1
+                    ),
+                    15,
+                    C,
+                    Off,
+                    16
+                ),
+                vpxor_yyy(14, 14, 15)
+            );
+        false ->
+            A0 = xa_asm(xa_aead_yclmul_m(Acc, 15, C, Off, 0), vpxor_yyy(12, 12, 15)),
+            A1 = xa_asm(xa_aead_yclmul_m(A0, 15, C, Off, 17), vpxor_yyy(13, 13, 15)),
+            A2 = xa_asm(xa_aead_yclmul_m(A1, 15, C, Off, 1), vpxor_yyy(14, 14, 15)),
+            xa_asm(xa_aead_yclmul_m(A2, C, C, Off, 16), vpxor_yyy(14, 14, C))
+    end.
+
+%% Fold the two 128-bit lanes of ymm `r` into xmm `r` (VEX.128, temporary xmm15).
+% local
+xa_aead_yfold_lanes(Acc, R) ->
+    xa_aead_xvpxor(xa_aead_vextracti128(Acc, 15, R, 1), R, R, 15).
+
+%% Emit the aggregated 8-block GHASH of the big-endian block pairs in ymm `c0`..`c3` (memory order) into xmm10:
+%% X = (X ^ C0) * H^8 ^ C1 * H^7 ^ ... ^ C7 * H. The block products do not depend on X; X * H^8 is added after the
+%% lane fold, so the loop-carried chain is one 128-bit multiply plus the reduction. VEX-encoded throughout.
+% local
+xa_aead_yghash8(Acc, C0, C1, C2, C3) ->
+    A0 = xa_aead_ypshufb_m(
+        xa_aead_ypshufb_m(
+            xa_aead_ypshufb_m(xa_aead_ypshufb_m(Acc, C0, C0, 4, 1216), C1, C1, 4, 1216),
+            C2,
+            C2,
+            4,
+            1216
+        ),
+        C3,
+        C3,
+        4,
+        1216
+    ),
+    A1 = xa_aead_yghash_acc(xa_aead_yghash_acc(A0, C0, 0, true), C1, 1, nil),
+    A2 = xa_aead_yghash_acc(xa_aead_yghash_acc(A1, C2, 2, nil), C3, 3, nil),
+    A3 = xa_aead_yfold_lanes(xa_aead_yfold_lanes(xa_aead_yfold_lanes(A2, 12), 13), 14),
+    A4 = xa_aead_xvpxor(xa_aead_vxm(A3, 0, 1, 3, 10, 68, 15, 4, 928, 0), 12, 12, 15),
+    A5 = xa_aead_xvpxor(xa_aead_vxm(A4, 0, 1, 3, 10, 68, 15, 4, 928, 17), 13, 13, 15),
+    A6 = xa_aead_xvpxor(xa_aead_vxm(A5, 0, 1, 3, 10, 68, 15, 4, 928, 1), 14, 14, 15),
+    A7 = xa_aead_xvpxor(xa_aead_vxm(A6, 0, 1, 3, 10, 68, 15, 4, 928, 16), 14, 14, 15),
+    A8 = xa_aead_xvpxor(
+        xa_aead_xvpxor(
+            xa_aead_vx(xa_aead_vx(A7, 0, 1, 1, 15, 115, 7, 14, 8), 0, 1, 1, 14, 115, 3, 14, 8),
+            12,
+            12,
+            15
+        ),
+        13,
+        13,
+        14
+    ),
+    A9 = xa_aead_xvpxor(
+        xa_aead_vx(xa_aead_vx(A8, 0, 1, 3, 12, 68, 14, 7, 0), 0, 1, 1, 0, 112, 12, 12, 78),
+        12,
+        12,
+        14
+    ),
+    A10 = xa_aead_xvpxor(
+        xa_aead_vx(xa_aead_vx(A9, 0, 1, 3, 12, 68, 14, 7, 0), 0, 1, 1, 0, 112, 12, 12, 78),
+        12,
+        12,
+        14
+    ),
+    xa_aead_xvpxor(A10, 10, 13, 12).
+
+%% Move up to `k` instructions from the forward list `xs` onto the reverse accumulator `acc`; returns (acc . rest).
+% local
+xa_aead_push_n(Acc, Xs, K) ->
+    case ((K == 0) orelse (Xs =:= nil orelse Xs =:= [])) of
+        true -> al_cons(Acc, Xs);
+        false -> xa_aead_push_n(al_cons(al_car(Xs), Acc), al_cdr(Xs), (K - 1))
+    end.
+
+%% Emit AES round group `r` (0 = whitening XOR, `nr` = vaesenclast) on ymm0..ymm3.
+% local
+xa_aead_yround(Acc, R, Nr) ->
+    case (R == 0) of
+        true ->
+            xa_aead_ypxor_m(
+                xa_aead_ypxor_m(xa_aead_ypxor_m(xa_aead_ypxor_m(Acc, 0, 0, 4, 448), 1, 1, 4, 448), 2, 2, 4, 448),
+                3,
+                3,
+                4,
+                448
+            );
+        false ->
+            Off = (448 + (32 * R)),
+            Lst = (R == Nr),
+            xa_aead_yaes_m(
+                xa_aead_yaes_m(xa_aead_yaes_m(xa_aead_yaes_m(Acc, 0, Off, Lst), 1, Off, Lst), 2, Off, Lst),
+                3,
+                Off,
+                Lst
+            )
+    end.
+
+%% Emit AES rounds r..nr on ymm0..ymm3, each followed by the next `k` instructions of the forward list `g` (the
+%% stitched GHASH), so the AES and carry-less multiply pipes overlap; any leftover instructions follow the last round.
+% local
+xa_aead_ystitch(Acc, R, Nr, G, K) ->
+    Pr = xa_aead_push_n(xa_aead_yround(Acc, R, Nr), G, K),
+    case (R == Nr) of
+        true -> al_car(xa_aead_push_n(al_car(Pr), al_cdr(Pr), 1000000));
+        false -> xa_aead_ystitch(al_car(Pr), (R + 1), Nr, al_cdr(Pr), K)
+    end.
+
+%% Emit 8 AES-CTR blocks with `nr` rounds stitched with the 8-block GHASH of ymm4, ymm5, ymm8, ymm9.
+% local
+xa_aead_yenc_ghash(Acc, Nr) ->
+    G = lists:reverse(xa_aead_yghash8(nil, 4, 5, 8, 9)),
+    K = al_div((al_len(G) + Nr), (Nr + 1)),
+    xa_aead_ystitch(Acc, 0, Nr, G, K).
+
+%% Emit the 4 next counter-block pairs into ymm0..ymm3 (byte-swapped to big-endian) and advance ymm11 by 8.
+% local
+xa_aead_yctr(Acc) ->
+    A0 = xa_aead_ypaddd_m(
+        xa_aead_ypaddd_m(
+            xa_aead_ypaddd_m(xa_aead_ypaddd_m(Acc, 0, 11, 4, 1056), 1, 11, 4, 1088),
+            2,
+            11,
+            4,
+            1120
+        ),
+        3,
+        11,
+        4,
+        1152
+    ),
+    xa_aead_ypshufb_m(
+        xa_aead_ypshufb_m(
+            xa_aead_ypshufb_m(
+                xa_aead_ypshufb_m(xa_aead_ypaddd_m(A0, 11, 11, 4, 1184), 0, 0, 4, 1216),
+                1,
+                1,
+                4,
+                1216
+            ),
+            2,
+            2,
+            4,
+            1216
+        ),
+        3,
+        3,
+        4,
+        1216
+    ).
+
+%% Emit `ymm(d_i) = ymm_i ^ [rsi + 32 i]; [rdx + 32 i] = ymm(d_i)` for the 4 keystream pairs into registers `ds`.
+% local
+xa_aead_yxor_out(Acc, Ds, I) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> Acc;
+        false ->
+            xa_aead_yxor_out(
+                xa_aead_yst(xa_aead_vxm(Acc, 1, 1, 1, I, 239, al_car(Ds), 6, (32 * I), -1), 2, (32 * I), al_car(Ds)),
+                al_cdr(Ds),
+                (I + 1)
+            )
+    end.
+
+%% Emit `rsi += 128; rdx += 128; rcx -= 128`.
+% local
+xa_aead_yadvance(Acc) ->
+    xa_asm(Acc, add_ri(6, 128), add_ri(2, 128), sub_ri(1, 128)).
+
+%% Duplicate the 128-bit value at `[rsp + src]` into both lanes of the 32-byte slot at `[rsp + dst]` (clobbers xmm15).
+% local
+xa_aead_dup_slot(Acc, Src, Dst) ->
+    xa_asm(Acc, movdqu_xm(15, 4, Src), movdqu_mx(4, Dst, 15), movdqu_mx(4, (Dst + 16), 15)).
+
+%% Copy round keys rk[r..nr] into their broadcast slots.
+% local
+xa_aead_yrk_loop(Acc, R, Nr) ->
+    case (R > Nr) of
+        true -> Acc;
+        false -> xa_aead_yrk_loop(xa_aead_dup_slot(Acc, (16 * R), (448 + (32 * R))), (R + 1), Nr)
+    end.
+
+%% Store the H^k' values at `[rsp + lo-src]` and `[rsp + hi-src]` as one 32-byte pair slot at `[rsp + dst]`.
+% local
+xa_aead_hpair(Acc, LoSrc, HiSrc, Dst) ->
+    xa_asm(
+        Acc,
+        movdqu_xm(15, 4, LoSrc),
+        movdqu_mx(4, Dst, 15),
+        movdqu_xm(15, 4, HiSrc),
+        movdqu_mx(4, (Dst + 16), 15)
+    ).
+
+%% With flags bit 3 (r8 = ctx, xmm10 = H^4'), compute H^5'..H^8' and fill the VAES frame: broadcast round keys,
+%% H pairs, counter steps and the ymm byte-swap mask (label prefix `p`).
+% local
+xa_aead_vaes_setup(Acc, Nr, P) ->
+    A0 = xa_asm(Acc, mov_rm(0, 8, 72), test_ri(0, 8), jcc("e", (P ++ "_novaes"))),
+    A1 = xa_asm(xa_aead_ghash_mul(A0), movdqu_mx(4, 1248, 10)),
+    A2 = xa_asm(xa_aead_ghash_mul(A1), movdqu_mx(4, 1264, 10)),
+    A3 = xa_asm(xa_aead_ghash_mul(A2), movdqu_mx(4, 1280, 10)),
+    A4 = xa_asm(xa_aead_ghash_mul(A3), movdqu_mx(4, 1296, 10)),
+    A5 = xa_aead_hpair(
+        xa_aead_hpair(xa_aead_hpair(xa_aead_hpair(A4, 1296, 1280, 928), 1264, 1248, 960), 368, 352, 992),
+        336,
+        320,
+        1024
+    ),
+    A6 = xa_aead_store_u32s(
+        xa_aead_store_u32s(
+            xa_aead_yrk_loop(A5, 0, Nr),
+            0,
+            1056,
+            [1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0]
+        ),
+        0,
+        1120,
+        [5, 0, 0, 0, 6, 0, 0, 0, 7, 0, 0, 0, 8, 0, 0, 0]
+    ),
+    A7 = xa_aead_store_u32s(A6, 0, 1184, [8, 0, 0, 0, 8, 0, 0, 0]),
+    xa_asm(
+        xa_aead_store_u32s(
+            A7,
+            0,
+            1216,
+            [202182159, 134810123, 67438087, 66051, 202182159, 134810123, 67438087, 66051]
+        ),
+        label((P ++ "_novaes"))
+    ).
+
+%% Emit the VAES CTR loops (128 bytes per iteration), entered with rsi = in, rdx = out, rcx = remaining,
+%% r9 = is_decrypt, r8 = ctx; both fall through to the 4-block loop with fewer than 128 bytes left. Seal hashes the
+%% previous iteration's ciphertext (kept in ymm4, ymm5, ymm8, ymm9) while encrypting the next 8 blocks; open hashes the
+%% 8 ciphertext blocks it is decrypting.
+% local
+xa_aead_vaes_ctr(Acc, Nr, P) ->
+    A0 = xa_asm(
+        xa_aead_vinserti128(
+            xa_asm(
+                Acc,
+                mov_rm(0, 8, 72),
+                test_ri(0, 8),
+                jcc("e", (P ++ "_bulk4")),
+                cmp_ri(1, 128),
+                jcc("b", (P ++ "_bulk4")),
+                vzeroupper()
+            ),
+            11,
+            11,
+            11,
+            1
+        ),
+        cmp_ri(9, 0),
+        jcc("ne", (P ++ "_v8o"))
+    ),
+    A1 = xa_aead_yadvance(xa_aead_yxor_out(xa_aead_yenc4(xa_aead_yctr(A0), Nr), [4, 5, 8, 9], 0)),
+    A2 = xa_asm(A1, label((P ++ "_v8s")), cmp_ri(1, 128), jcc("b", (P ++ "_v8s_end"))),
+    A3 = xa_aead_yadvance(xa_aead_yxor_out(xa_aead_yenc_ghash(xa_aead_yctr(A2), Nr), [4, 5, 8, 9], 0)),
+    A4 = xa_aead_yghash8(xa_asm(A3, jmp((P ++ "_v8s")), label((P ++ "_v8s_end"))), 4, 5, 8, 9),
+    A5 = xa_asm(A4, jmp((P ++ "_v8_end")), label((P ++ "_v8o")), cmp_ri(1, 128), jcc("b", (P ++ "_v8_end"))),
+    A6 = xa_aead_yctr(xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(A5, 4, 6, 0), 5, 6, 32), 8, 6, 64), 9, 6, 96)),
+    A7 = xa_aead_yadvance(xa_aead_yxor_out(xa_aead_yenc_ghash(A6, Nr), [0, 1, 2, 3], 0)),
+    xa_asm(
+        A7,
+        jmp((P ++ "_v8o")),
+        label((P ++ "_v8_end")),
+        vzeroupper(),
+        movdqu_xm(8, 4, 320),
+        movdqu_xm(9, 4, 384)
+    ).
+
 %% Emit the 4-block (64 B per iteration) AES-CTR + aggregated GHASH bulk loop with `nr` rounds and label prefix `p`.
 %% On entry: rsi=in_ptr, rdx=out_ptr, rcx=rem_len, r9=is_decrypt.
 % local
@@ -586,19 +1222,18 @@ xa_aead_gcm_bulk4_onto(Acc, Nr, P) ->
         movdqu_mx(2, 32, 2),
         movdqu_mx(2, 48, 3),
         cmp_ri(9, 0),
-        jcc("ne", (P ++ "_bulk4_next"))
+        jcc("e", (P ++ "_bulk4_h")),
+        movdqu_xm(0, 6, 0),
+        movdqu_xm(1, 6, 16),
+        movdqu_xm(2, 6, 32),
+        movdqu_xm(3, 6, 48),
+        label((P ++ "_bulk4_h"))
     ),
     A3 = xa_aead_ghash4(A2),
-    xa_asm(
-        A3,
-        label((P ++ "_bulk4_next")),
-        add_ri(6, 64),
-        add_ri(2, 64),
-        sub_ri(1, 64),
-        jmp((P ++ "_bulk4"))
-    ).
+    xa_asm(A3, add_ri(6, 64), add_ri(2, 64), sub_ri(1, 64), jmp((P ++ "_bulk4"))).
 
-%% Emit the 1-block + partial-tail AES-CTR + GHASH epilogue with `nr` rounds and label prefix `p`.
+%% Emit the 1-block + partial-tail AES-CTR + GHASH epilogue with `nr` rounds and label prefix `p` (seal hashes the
+%% ciphertext it writes, open the ciphertext it reads).
 % local
 xa_aead_gcm_tail_onto(Acc, Nr, P) ->
     A0 = xa_asm(
@@ -618,12 +1253,13 @@ xa_aead_gcm_tail_onto(Acc, Nr, P) ->
         pxor_xx(0, 4),
         movdqu_mx(2, 0, 0),
         cmp_ri(9, 0),
-        jcc("ne", (P ++ "_bulk1_next"))
+        jcc("e", (P ++ "_bulk1_h")),
+        movdqa_xx(0, 4),
+        label((P ++ "_bulk1_h"))
     ),
     A3 = xa_aead_ghash_block(A2, 0),
     A4 = xa_asm(
         A3,
-        label((P ++ "_bulk1_next")),
         add_ri(6, 16),
         add_ri(2, 16),
         sub_ri(1, 16),
@@ -652,64 +1288,19 @@ xa_aead_gcm_tail_onto(Acc, Nr, P) ->
         xor_rr(8, 0),
         mov_mr8(2, 0, 8),
         cmp_ri(9, 0),
-        jcc("ne", (P ++ "_rem_next")),
+        cmovcc("ne", 8, 0),
         mov_rr(11, 4),
         add_ri(11, 288),
         add_rr(11, 10),
         mov_mr8(11, 0, 8),
-        label((P ++ "_rem_next")),
         add_ri(6, 1),
         add_ri(2, 1),
         add_ri(10, 1),
         cmp_rr(10, 1),
         jcc("b", (P ++ "_rem_lp")),
-        cmp_ri(9, 0),
-        jcc("ne", (P ++ "_success")),
         movdqu_xm(0, 4, 288)
     ),
     xa_aead_ghash_block(A6, 0).
-
-%% Hash the ciphertext (4-block aggregated, then 1-block and partial) before entering the AES-CTR loop on open.
-%% Seal jumps straight to CTR.
-% local
-xa_aead_gcm_auth_onto(Acc, P) ->
-    A0 = xa_asm(
-        Acc,
-        mov_rm(9, 8, 64),
-        cmp_ri(9, 0),
-        jcc("e", (P ++ "_ctr_setup")),
-        mov_rm(6, 8, 32),
-        mov_rm(1, 8, 40),
-        label((P ++ "_auth4")),
-        cmp_ri(1, 64),
-        jcc("b", (P ++ "_auth_lp")),
-        movdqu_xm(0, 6, 0),
-        movdqu_xm(1, 6, 16),
-        movdqu_xm(2, 6, 32),
-        movdqu_xm(3, 6, 48)
-    ),
-    A1 = xa_aead_ghash4(A0),
-    A2 = xa_asm(
-        A1,
-        add_ri(6, 64),
-        sub_ri(1, 64),
-        jmp((P ++ "_auth4")),
-        label((P ++ "_auth_lp")),
-        cmp_ri(1, 16),
-        jcc("b", (P ++ "_auth_rem")),
-        movdqu_xm(0, 6, 0)
-    ),
-    A3 = xa_aead_ghash_block(A2, 0),
-    A4 = xa_asm(
-        A3,
-        add_ri(6, 16),
-        sub_ri(1, 16),
-        jmp((P ++ "_auth_lp")),
-        label((P ++ "_auth_rem")),
-        cmp_ri(1, 0),
-        jcc("e", (P ++ "_lenblk"))
-    ),
-    xa_asm(xa_aead_ghash_partial(A4, (P ++ "_auth")), jmp((P ++ "_lenblk"))).
 
 %% Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, J0 and E(K, J0), zero X, then GHASH the AAD.
 %% Leaves r8 = ctx.
@@ -736,7 +1327,7 @@ xa_aead_gcm_setup_onto(Acc, Nr, P) ->
     ),
     A6 = xa_aead_enc1(A5, 0, Nr),
     A7 = xa_asm(
-        A6,
+        xa_aead_vaes_setup(A6, Nr, P),
         movdqu_mx(4, 240, 0),
         pshufb_xx(11, 6),
         pxor_xx(10, 10),
@@ -759,28 +1350,30 @@ xa_aead_gcm_setup_onto(Acc, Nr, P) ->
     ),
     xa_asm(xa_aead_ghash_partial(A9, (P ++ "_aad")), label((P ++ "_aad_done")), mov_rm(8, 4, 272)).
 
-%% Emit AES-NI/PCLMULQDQ GCM `name` with `nr` rounds and local label prefix `p`. Seal writes the tag; open
-%% verifies it before CTR. Return 1 on success, 0 on tag mismatch.
+%% Zero the 1312-byte GCM frame (round keys, H powers, keystream and tag scratch) and xmm0..xmm15 before return
+%% (legacy SSE only, so the AES-NI path never needs AVX; the VAES loop already ran vzeroupper).
+% local
+xa_aead_gcm_wipe(Acc) ->
+    xa_aead_zero_xmms(xa_aead_wipe16(xa_asm(Acc, pxor_xx(1, 1)), 0, 82), 0).
+
+%% Emit AES-NI/PCLMULQDQ GCM `name` with `nr` rounds and local label prefix `p`, one pass over the payload. Seal
+%% writes the tag; open hashes the ciphertext while decrypting, compares the tag in constant time and wipes the output
+%% on mismatch. Return 1 on success, 0 on tag mismatch.
 % local
 xa_rt_aead_gcm_onto(Acc, Nr, Name, P) ->
-    A0 = xa_asm(Acc, label(Name), sub_ri(4, 448), mov_mr(4, 272, 7), mov_rm(7, 7, 0)),
-    Auth = xa_aead_gcm_auth_onto(xa_aead_gcm_setup_onto(A0, Nr, P), P),
+    A0 = xa_asm(Acc, label(Name), sub_ri(4, 1312), mov_mr(4, 272, 7), mov_rm(7, 7, 0)),
     A11 = xa_asm(
-        Auth,
-        label((P ++ "_ctr_setup")),
+        xa_aead_gcm_setup_onto(A0, Nr, P),
         mov_rm(8, 4, 272),
         mov_rm(6, 8, 32),
         mov_rm(1, 8, 40),
         mov_rm(2, 8, 48),
         mov_rm(9, 8, 64)
     ),
-    A13 = xa_aead_gcm_tail_onto(xa_aead_gcm_bulk4_onto(A11, Nr, P), Nr, P),
+    A13 = xa_aead_gcm_tail_onto(xa_aead_gcm_bulk4_onto(xa_aead_vaes_ctr(A11, Nr, P), Nr, P), Nr, P),
     A14 = xa_asm(
         A13,
         label((P ++ "_payload_done")),
-        cmp_ri(9, 0),
-        jcc("ne", (P ++ "_success")),
-        label((P ++ "_lenblk")),
         mov_rm(8, 4, 272),
         mov_rm(0, 8, 40),
         shl_ri(0, 3),
@@ -806,15 +1399,20 @@ xa_rt_aead_gcm_onto(Acc, Nr, Name, P) ->
         mov_rm(0, 4, 256),
         mov_rm(2, 4, 264),
         or_rr(0, 2),
-        jcc("e", (P ++ "_ctr_setup")),
+        jcc("e", (P ++ "_success")),
+        mov_rm(1, 8, 40),
+        mov_rm(7, 8, 48),
         xor_rr(0, 0),
-        add_ri(4, 448),
-        ret(),
+        ascii(xa_aead_bytes_loop([243, 170], nil)),
+        xor_rr(0, 0),
+        jmp((P ++ "_exit")),
         label((P ++ "_store_tag")),
         movdqu_mx(2, 0, 10),
         label((P ++ "_success")),
         mov_ri(0, 1),
-        add_ri(4, 448),
+        label((P ++ "_exit")),
+        fun xa_aead_gcm_wipe/1,
+        add_ri(4, 1312),
         ret()
     ).
 
@@ -828,245 +1426,900 @@ xa_rt_aead_gcm128_onto(Acc) ->
 xa_rt_aead_gcm256_onto(Acc) ->
     xa_rt_aead_gcm_onto(Acc, 14, "rt_aead_aes256_gcm_hw", ".Lg256").
 
-%% Emit one AVX2 ChaCha20 column/diagonal quarter-round pair on (a0..d0) and (a1..d1) interleaved.
+%% Emit the Poly1305 multiply head for `h + m + 2^128` (m = 16 bytes at `[base + disp]`): with `bmi2` via mulx,
+%% else via mul. Leaves d0 = r8:r14 = h0*r0 + h1*s1 and r10:r9 = h0*r1 + h1*r0 (clobbers rax, rdx).
 % local
-xa_aead_cc_qr2(Acc, A0, B0, C0, D0, A1, B1, C1, D1) ->
-    S0 = xa_asm(
-        Acc,
-        vpaddd_yyy(A0, A0, B0),
-        vpaddd_yyy(A1, A1, B1),
-        vpxor_yyy(D0, D0, A0),
-        vpxor_yyy(D1, D1, A1)
-    ),
-    S1 = xa_aead_vpshufb(xa_aead_vpshufb(S0, D0, D0, 13), D1, D1, 13),
-    S2 = xa_asm(
-        S1,
-        vpaddd_yyy(C0, C0, D0),
-        vpaddd_yyy(C1, C1, D1),
-        vpxor_yyy(B0, B0, C0),
-        vpxor_yyy(B1, B1, C1)
-    ),
-    S3 = xa_aead_vpor(xa_aead_vpsrld(xa_aead_vpslld(S2, 15, B0, 12), B0, B0, 20), B0, B0, 15),
-    S4 = xa_aead_vpor(xa_aead_vpsrld(xa_aead_vpslld(S3, 15, B1, 12), B1, B1, 20), B1, B1, 15),
-    S5 = xa_asm(
-        S4,
-        vpaddd_yyy(A0, A0, B0),
-        vpaddd_yyy(A1, A1, B1),
-        vpxor_yyy(D0, D0, A0),
-        vpxor_yyy(D1, D1, A1)
-    ),
-    S6 = xa_aead_vpshufb(xa_aead_vpshufb(S5, D0, D0, 14), D1, D1, 14),
-    S7 = xa_asm(
-        S6,
-        vpaddd_yyy(C0, C0, D0),
-        vpaddd_yyy(C1, C1, D1),
-        vpxor_yyy(B0, B0, C0),
-        vpxor_yyy(B1, B1, C1)
-    ),
-    S8 = xa_aead_vpor(xa_aead_vpsrld(xa_aead_vpslld(S7, 15, B0, 7), B0, B0, 25), B0, B0, 15),
-    xa_aead_vpor(xa_aead_vpsrld(xa_aead_vpslld(S8, 15, B1, 7), B1, B1, 25), B1, B1, 15).
-
-%% Emit one ChaCha20 double-round on 4 blocks in ymm0..ymm7.
-% local
-xa_aead_cc_dr4(Acc) ->
-    A1 = xa_aead_cc_qr2(Acc, 0, 1, 2, 3, 4, 5, 6, 7),
-    A2 = xa_aead_vpshufd(xa_aead_vpshufd(A1, 1, 1, 57), 5, 5, 57),
-    A3 = xa_aead_vpshufd(xa_aead_vpshufd(A2, 2, 2, 78), 6, 6, 78),
-    A4 = xa_aead_vpshufd(xa_aead_vpshufd(A3, 3, 3, 147), 7, 7, 147),
-    A5 = xa_aead_cc_qr2(A4, 0, 1, 2, 3, 4, 5, 6, 7),
-    A6 = xa_aead_vpshufd(xa_aead_vpshufd(A5, 1, 1, 147), 5, 5, 147),
-    A7 = xa_aead_vpshufd(xa_aead_vpshufd(A6, 2, 2, 78), 6, 6, 78),
-    xa_aead_vpshufd(xa_aead_vpshufd(A7, 3, 3, 57), 7, 7, 57).
-
-%% Emit `vpxor xmm15, xmm_src1, [rsi + disp]` (128-bit VEX, disp >= 0).
-% local
-xa_aead_vpxor_rsi(Acc, Src1, Disp) ->
-    B1 = 97,
-    B2 = (((15 - Src1) * 8) + 1),
-    case (Disp < 128) of
-        true -> xa_aead_emit_bytes(Acc, [196, B1, B2, 239, 126, Disp]);
+xa_aead_poly_head(Acc, Base, Disp, Bmi2) ->
+    A0 = xa_aead_adc_ri8(xa_aead_adcq_m(xa_aead_addq_m(Acc, 14, Base, Disp), 3, Base, (Disp + 8)), 5, 1),
+    case al_truthy(Bmi2) of
+        true ->
+            A1 = xa_aead_mulx_m(xa_aead_mulx(xa_asm(A0, mov_rr(2, 14)), 8, 14, 11), 10, 9, 4, 920),
+            A2 = xa_aead_mulx_m(xa_asm(A1, mov_rr(2, 3)), 3, 0, 4, 928),
+            xa_asm(xa_aead_mulx(xa_asm(A2, add_rr(14, 0), adc_rr(8, 3)), 3, 0, 11), add_rr(9, 0), adc_rr(10, 3));
         false ->
-            xa_aead_emit_bytes(
-                Acc,
-                [
-                    196,
-                    B1,
-                    B2,
-                    239,
-                    190,
-                    (Disp band 255),
-                    ((Disp bsr 8) band 255),
-                    ((Disp bsr 16) band 255),
-                    ((Disp bsr 24) band 255)
-                ]
-            )
+            A1_1 = xa_asm(
+                xa_aead_ldq(A0, 0, 4, 920),
+                mul_r(14),
+                mov_rr(9, 0),
+                mov_rr(10, 2),
+                mov_rr(0, 11),
+                mul_r(14),
+                mov_rr(14, 0),
+                mov_rr(8, 2),
+                mov_rr(0, 11),
+                mul_r(3),
+                add_rr(9, 0),
+                adc_rr(10, 2)
+            ),
+            xa_asm(xa_aead_ldq(A1_1, 0, 4, 928), mul_r(3), add_rr(14, 0), adc_rr(8, 2))
     end.
 
-%% Emit `vmovdqu [rdx + disp], xmm15` (128-bit VEX, disp >= 0).
+%% Emit one Poly1305 block `h = (h + m + 2^128) * r mod 2^130 - 5` (partially reduced, h2 <= 4) for the 16 bytes at
+%% `[base + disp]` (clobbers rax, rdx, r8..r10).
 % local
-xa_aead_vmovdqu_rdx15(Acc, Disp) ->
-    case (Disp < 128) of
-        true -> xa_aead_emit_bytes(Acc, [197, 122, 127, 122, Disp]);
-        false ->
-            xa_aead_emit_bytes(
-                Acc,
-                [
-                    197,
-                    122,
-                    127,
-                    186,
-                    (Disp band 255),
-                    ((Disp bsr 8) band 255),
-                    ((Disp bsr 16) band 255),
-                    ((Disp bsr 24) band 255)
-                ]
-            )
-    end.
-
-%% Emit XOR+store of one 64-byte block from low 128-bit lanes of (r0..r3) into [rdx+off] from [rsi+off].
-% local
-xa_aead_cc_xor_lo(Acc, R0, R1, R2, R3, Off) ->
-    A0 = xa_aead_vmovdqu_rdx15(xa_aead_vpxor_rsi(Acc, R0, Off), Off),
-    A1 = xa_aead_vmovdqu_rdx15(xa_aead_vpxor_rsi(A0, R1, (Off + 16)), (Off + 16)),
-    A2 = xa_aead_vmovdqu_rdx15(xa_aead_vpxor_rsi(A1, R2, (Off + 32)), (Off + 32)),
-    xa_aead_vmovdqu_rdx15(xa_aead_vpxor_rsi(A2, R3, (Off + 48)), (Off + 48)).
-
-%% Emit XOR+store of one 64-byte block from high 128-bit lanes of (r0..r3) into [rdx+off] from [rsi+off].
-% local
-xa_aead_cc_xor_hi(Acc, R0, R1, R2, R3, Off) ->
-    A0 = xa_aead_vmovdqu_rdx15(xa_aead_vpxor_rsi(xa_aead_vextracti128(Acc, 15, R0, 1), 15, Off), Off),
-    A1 = xa_aead_vmovdqu_rdx15(
-        xa_aead_vpxor_rsi(xa_aead_vextracti128(A0, 15, R1, 1), 15, (Off + 16)),
-        (Off + 16)
+xa_aead_poly_blk(Acc, Base, Disp, Bmi2) ->
+    A0 = xa_aead_adc_ri8(
+        xa_asm(
+            xa_aead_imulq_m(xa_asm(xa_aead_poly_head(Acc, Base, Disp, Bmi2), mov_rr(3, 5)), 3, 4, 928),
+            add_rr(9, 3),
+            mov_rr(3, 8)
+        ),
+        10,
+        0
     ),
-    A2 = xa_aead_vmovdqu_rdx15(
-        xa_aead_vpxor_rsi(xa_aead_vextracti128(A1, 15, R2, 1), 15, (Off + 32)),
-        (Off + 32)
-    ),
-    xa_aead_vmovdqu_rdx15(
-        xa_aead_vpxor_rsi(xa_aead_vextracti128(A2, 15, R3, 1), 15, (Off + 48)),
-        (Off + 48)
+    xa_aead_adc_ri8(
+        xa_aead_adc_ri8(
+            xa_asm(
+                A0,
+                imul_rr(5, 11),
+                add_rr(3, 9),
+                mov_ri(0, -4),
+                adc_rr(10, 5),
+                and_rr(0, 10),
+                mov_rr(5, 10),
+                shr_ri(10, 2),
+                and_ri(5, 3),
+                add_rr(0, 10),
+                add_rr(14, 0)
+            ),
+            3,
+            0
+        ),
+        5,
+        0
     ).
 
-%% Emit `rt_aead_chacha20_avx2(rdi=ctx) -> rax=bytes_done` (multiple of 256).
-%% ctx = {key_ptr, nonce_ptr, ctr_u32, in_ptr, in_len, out_ptr}. Return 0 without
-%% writing if the requested stream (including its scalar tail) would wrap the counter.
+%% Emit a padded Poly1305 pass over `rsi` bytes at `rcx` (16-byte blocks, then a zero-padded final block built at
+%% `[rsp + 896]`); label prefix `p` (advances rcx, clobbers rsi, rdi, rax, rdx, r8..r10).
 % local
-xa_rt_aead_chacha20_onto(Acc) ->
+xa_aead_poly_buf(Acc, P) ->
+    A0 = xa_asm(Acc, label((P ++ "_16")), cmp_ri(6, 16), jcc("b", (P ++ "_rem"))),
+    A1 = xa_asm(
+        xa_aead_poly_blk(A0, 1, 0, nil),
+        add_ri(1, 16),
+        sub_ri(6, 16),
+        jmp((P ++ "_16")),
+        label((P ++ "_rem")),
+        cmp_ri(6, 0),
+        jcc("e", (P ++ "_done")),
+        xor_rr(0, 0)
+    ),
+    A2 = xa_asm(
+        xa_aead_stq(xa_aead_stq(A1, 4, 896, 0), 4, 904, 0),
+        mov_rr(7, 4),
+        add_ri(7, 896),
+        label((P ++ "_cp")),
+        movzx_rm8(0, 1, 0),
+        mov_mr8(7, 0, 0),
+        add_ri(1, 1),
+        add_ri(7, 1),
+        sub_ri(6, 1),
+        jcc("ne", (P ++ "_cp"))
+    ),
+    xa_asm(xa_aead_poly_blk(A2, 4, 896, nil), label((P ++ "_done"))).
+
+%% Emit `ymm_b <<<= n` within 32-bit lanes: one AVX-512VL vprold when `v512`, else shifts through `tmp`.
+% local
+xa_aead_yrot(Acc, B, Tmp, N, V512) ->
+    case al_truthy(V512) of
+        true -> xa_aead_vprold(Acc, B, B, N);
+        false -> xa_aead_vpor(xa_aead_vpslld(xa_aead_vpsrld(Acc, Tmp, B, (32 - N)), B, B, N), B, B, Tmp)
+    end.
+
+%% Emit `a += b; d ^= a; d <<<= (16 or 8)` for all 4 groups: vprold when `v512`, else the vpshufb byte-rotate mask
+%% at `[rsp + moff]` (224 for 16, 256 for 8).
+% local
+xa_aead_cc8_ad(Acc, Moff, V512) ->
     A0 = xa_asm(
         Acc,
-        label("rt_aead_chacha20_avx2"),
-        mov_rm(1, 7, 32),
-        cmp_ri(1, 256),
-        jcc("b", ".Lcc_zero"),
-        mov_rm(9, 7, 16),
-        mov_ri(8, 4294967296),
-        cmp_rr(9, 8),
-        jcc("ae", ".Lcc_zero"),
-        sub_rr(8, 9),
-        shl_ri(8, 6),
-        cmp_rr(1, 8),
-        jcc("a", ".Lcc_zero"),
-        sub_ri(4, 88),
-        mov_ri(0, 1634760805),
-        mov_mr32(4, 16, 0),
-        mov_ri(0, 857760878),
-        mov_mr32(4, 20, 0),
-        mov_ri(0, 2036477234),
-        mov_mr32(4, 24, 0),
-        mov_ri(0, 1797285236),
-        mov_mr32(4, 28, 0),
-        movdqu_xm(8, 4, 16),
-        mov_rm(6, 7, 0),
-        movdqu_xm(9, 6, 0),
-        movdqu_xm(10, 6, 16),
-        mov_rm(6, 7, 8),
-        mov_rm32(0, 7, 16),
-        mov_mr32(4, 0, 0),
-        mov_rm32(0, 6, 0),
-        mov_mr32(4, 4, 0),
-        mov_rm32(0, 6, 4),
-        mov_mr32(4, 8, 0),
-        mov_rm32(0, 6, 8),
-        mov_mr32(4, 12, 0),
-        movdqu_xm(11, 4, 0)
+        vpaddd_yyy(0, 0, 1),
+        vpaddd_yyy(4, 4, 5),
+        vpaddd_yyy(8, 8, 9),
+        vpaddd_yyy(12, 12, 13),
+        vpxor_yyy(3, 3, 0),
+        vpxor_yyy(7, 7, 4),
+        vpxor_yyy(11, 11, 8),
+        vpxor_yyy(15, 15, 12)
     ),
-    A1 = xa_aead_vinserti128(A0, 8, 8, 8, 1),
-    A2 = xa_aead_vinserti128(A1, 9, 9, 9, 1),
-    A3 = xa_aead_vinserti128(A2, 10, 10, 10, 1),
-    A4 = xa_aead_vinserti128(A3, 11, 11, 11, 1),
-    A4a = xa_aead_load_ymm256(A4, 15, 0, 16, [0, 0, 0, 0, 1, 0, 0, 0]),
-    A4b = xa_aead_load_ymm256(xa_asm(A4a, vpaddd_yyy(11, 11, 15)), 15, 0, 16, [2, 0, 0, 0, 2, 0, 0, 0]),
-    A4c = xa_aead_load_ymm256(
-        xa_asm(A4b, vpaddd_yyy(12, 11, 15)),
+    N = case (Moff == 224) of
+        true -> 16;
+        false -> 8
+    end,
+    case al_truthy(V512) of
+        true ->
+            xa_aead_vprold(
+                xa_aead_vprold(xa_aead_vprold(xa_aead_vprold(A0, 3, 3, N), 7, 7, N), 11, 11, N),
+                15,
+                15,
+                N
+            );
+        false ->
+            xa_aead_ypshufb_m(
+                xa_aead_ypshufb_m(
+                    xa_aead_ypshufb_m(xa_aead_ypshufb_m(A0, 3, 3, 4, Moff), 7, 7, 4, Moff),
+                    11,
+                    11,
+                    4,
+                    Moff
+                ),
+                15,
+                15,
+                4,
+                Moff
+            )
+    end.
+
+%% Emit `c += d; b ^= c; b <<<= n` for all 4 groups; without `v512`, ymm11/ymm15 are spilled and borrowed as
+%% rotate temporaries.
+% local
+xa_aead_cc8_cb(Acc, N, V512) ->
+    A0 = xa_asm(
+        Acc,
+        vpaddd_yyy(2, 2, 3),
+        vpaddd_yyy(6, 6, 7),
+        vpaddd_yyy(10, 10, 11),
+        vpaddd_yyy(14, 14, 15),
+        vpxor_yyy(1, 1, 2),
+        vpxor_yyy(5, 5, 6),
+        vpxor_yyy(9, 9, 10),
+        vpxor_yyy(13, 13, 14)
+    ),
+    case al_truthy(V512) of
+        true ->
+            xa_aead_yrot(
+                xa_aead_yrot(xa_aead_yrot(xa_aead_yrot(A0, 1, 0, N, true), 5, 0, N, true), 9, 0, N, true),
+                13,
+                0,
+                N,
+                true
+            );
+        false ->
+            A1 = xa_aead_yst(xa_aead_yst(A0, 4, 320, 11), 4, 352, 15),
+            A2 = xa_aead_yrot(
+                xa_aead_yrot(xa_aead_yrot(xa_aead_yrot(A1, 1, 11, N, nil), 5, 15, N, nil), 9, 11, N, nil),
+                13,
+                15,
+                N,
+                nil
+            ),
+            xa_aead_yld(xa_aead_yld(A2, 11, 4, 320), 15, 4, 352)
+    end.
+
+%% Emit `vpshufd` lane rotations `ib`, `ic`, `id` of rows b, c, d in all 4 groups (diagonalize / undiagonalize).
+% local
+xa_aead_cc8_shuf(Acc, Ib, Ic, Id) ->
+    A0 = xa_aead_vpshufd(
+        xa_aead_vpshufd(xa_aead_vpshufd(xa_aead_vpshufd(Acc, 1, 1, Ib), 5, 5, Ib), 9, 9, Ib),
         13,
+        13,
+        Ib
+    ),
+    A1 = xa_aead_vpshufd(
+        xa_aead_vpshufd(xa_aead_vpshufd(xa_aead_vpshufd(A0, 2, 2, Ic), 6, 6, Ic), 10, 10, Ic),
+        14,
+        14,
+        Ic
+    ),
+    xa_aead_vpshufd(
+        xa_aead_vpshufd(xa_aead_vpshufd(xa_aead_vpshufd(A1, 3, 3, Id), 7, 7, Id), 11, 11, Id),
+        15,
+        15,
+        Id
+    ).
+
+%% Emit one Poly1305 block at `[rcx + disp]` when `poly` is true (interleaved with the vector rounds; mulx with
+%% `fast`).
+% local
+xa_aead_cc8_maybe_poly(Acc, Poly, Disp, Fast) ->
+    case al_truthy(Poly) of
+        true -> xa_aead_poly_blk(Acc, 1, Disp, Fast);
+        false -> Acc
+    end.
+
+%% Emit one ChaCha20 double round on all 8 blocks; with `poly`, also hash 3 ciphertext blocks at `[rcx + 0..47]`.
+%% `fast` selects the AVX-512VL rotates and the BMI2 multiplies.
+% local
+xa_aead_cc8_dround(Acc, Poly, Fast) ->
+    A0 = xa_aead_cc8_maybe_poly(xa_aead_cc8_cb(xa_aead_cc8_ad(Acc, 224, Fast), 12, Fast), Poly, 0, Fast),
+    A1 = xa_aead_cc8_maybe_poly(xa_aead_cc8_cb(xa_aead_cc8_ad(A0, 256, Fast), 7, Fast), Poly, 16, Fast),
+    A2 = xa_aead_cc8_cb(xa_aead_cc8_ad(xa_aead_cc8_shuf(A1, 57, 78, 147), 224, Fast), 12, Fast),
+    A3 = xa_aead_cc8_cb(xa_aead_cc8_ad(xa_aead_cc8_maybe_poly(A2, Poly, 32, Fast), 256, Fast), 7, Fast),
+    xa_aead_cc8_shuf(A3, 147, 78, 57).
+
+%% Emit the feed-forward and output of group `g` using the temporary `t`: XOR with `[rsi]` into `[rdi]` (`ks` nil)
+%% or store the raw keystream to `[rsp + 384]` (`ks` true). Block 2g lands at offset 128g, block 2g + 1 at 128g + 64.
+% local
+xa_aead_cc8_out(Acc, G, T, Ks) ->
+    A = (4 * G),
+    B = (A + 1),
+    C = (A + 2),
+    D = (A + 3),
+    Off = (128 * G),
+    A0 = xa_aead_ypaddd_m(
+        xa_aead_ypaddd_m(xa_aead_ypaddd_m(xa_aead_ypaddd_m(Acc, A, A, 4, 0), B, B, 4, 32), C, C, 4, 64),
+        D,
+        D,
+        4,
+        (96 + (32 * G))
+    ),
+    A1 = xa_aead_vperm2i128(
+        xa_aead_vperm2i128(
+            xa_aead_vperm2i128(xa_aead_vperm2i128(A0, T, A, B, 32), A, A, B, 49),
+            B,
+            C,
+            D,
+            32
+        ),
+        C,
+        C,
+        D,
+        49
+    ),
+    case al_truthy(Ks) of
+        true ->
+            xa_aead_yst(
+                xa_aead_yst(xa_aead_yst(xa_aead_yst(A1, 4, (384 + Off), T), 4, (416 + Off), B), 4, (448 + Off), A),
+                4,
+                (480 + Off),
+                C
+            );
+        false ->
+            X0 = xa_aead_yst(xa_aead_ypxor_m(A1, T, T, 6, Off), 7, Off, T),
+            X1 = xa_aead_yst(xa_aead_ypxor_m(X0, B, B, 6, (Off + 32)), 7, (Off + 32), B),
+            X2 = xa_aead_yst(xa_aead_ypxor_m(X1, A, A, 6, (Off + 64)), 7, (Off + 64), A),
+            xa_aead_yst(xa_aead_ypxor_m(X2, C, C, 6, (Off + 96)), 7, (Off + 96), C)
+    end.
+
+%% Emit `[rsp + off] += 8 blocks` for the 4 row-3 counter words at `[rsp + 96..223]` (clobbers ymm0).
+% local
+xa_aead_cc8_step_ctrs(Acc, Off) ->
+    case (Off > 192) of
+        true -> Acc;
+        false ->
+            xa_aead_cc8_step_ctrs(
+                xa_aead_yst(xa_aead_ypaddd_m(xa_aead_yld(Acc, 0, 4, Off), 0, 0, 4, 288), 4, Off, 0),
+                (Off + 32)
+            )
+    end.
+
+%% Emit one 512-byte ChaCha20 batch with label prefix `p`: 10 double rounds (hashing the 32 ciphertext blocks at
+%% `[rcx]` when `poly`, advancing rcx by 512), output per `ks`, and the 4 row-3 counters advanced by 8 blocks.
+% local
+xa_aead_cc8_batch(Acc, P, Poly, Ks, Fast) ->
+    A0 = xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(Acc, 0, 4, 0), 1, 4, 32), 2, 4, 64), 3, 4, 96),
+    A1 = xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(A0, 4, 4, 0), 5, 4, 32), 6, 4, 64), 7, 4, 128),
+    A2 = xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(A1, 8, 4, 0), 9, 4, 32), 10, 4, 64), 11, 4, 160),
+    A3 = xa_aead_yld(xa_aead_yld(xa_aead_yld(xa_aead_yld(A2, 12, 4, 0), 13, 4, 32), 14, 4, 64), 15, 4, 192),
+    A4 = xa_aead_cc8_dround(
+        xa_asm(xa_aead_stq(xa_asm(A3, mov_ri(0, 10)), 4, 960, 0), label((P ++ "_rnd"))),
+        Poly,
+        Fast
+    ),
+    A5 = xa_aead_stq(
+        xa_asm(
+            xa_aead_ldq(
+                case al_truthy(Poly) of
+                    true -> xa_asm(A4, add_ri(1, 48));
+                    false -> A4
+                end,
+                0,
+                4,
+                960
+            ),
+            sub_ri(0, 1)
+        ),
+        4,
+        960,
+        0
+    ),
+    A6 = xa_asm(A5, jcc("ne", (P ++ "_rnd"))),
+    A7 = case al_truthy(Poly) of
+        true -> xa_asm(xa_aead_poly_blk(xa_aead_poly_blk(A6, 1, 0, Fast), 1, 16, Fast), add_ri(1, 32));
+        false -> A6
+    end,
+    A8 = xa_aead_cc8_out(
+        xa_aead_cc8_out(xa_aead_cc8_out(xa_aead_yst(A7, 4, 320, 15), 0, 15, Ks), 1, 15, Ks),
+        2,
+        15,
+        Ks
+    ),
+    A9 = xa_aead_cc8_out(xa_aead_yld(A8, 15, 4, 320), 3, 0, Ks),
+    xa_aead_cc8_step_ctrs(A9, 96).
+
+%% Emit the Poly1305 key setup from otk (`[ctx + 72]`, ctx in rdi): clamped r0 in r11, r1 and s1 at `[rsp + 920/928]`,
+%% pad s at `[rsp + 936..951]`, and h = 0.
+% local
+xa_aead_cc8_poly_key(Acc) ->
+    A0 = xa_aead_ldq(xa_aead_ldq(Acc, 0, 7, 72), 11, 0, 0),
+    A1 = xa_aead_ldq(xa_asm(A0, mov_ri(8, 1152921487695413247), and_rr(11, 8)), 9, 0, 8),
+    A2 = xa_aead_stq(xa_asm(A1, mov_ri(8, 1152921487695413244), and_rr(9, 8)), 4, 920, 9),
+    A3 = xa_aead_stq(xa_asm(A2, mov_rr(10, 9), shr_ri(10, 2), add_rr(10, 9)), 4, 928, 10),
+    A4 = xa_aead_stq(xa_aead_ldq(xa_aead_stq(xa_aead_ldq(A3, 8, 0, 16), 4, 936, 8), 8, 0, 24), 4, 944, 8),
+    xa_asm(A4, xor_rr(14, 14), xor_rr(3, 3), xor_rr(5, 5)).
+
+%% Emit the leaf prologue: callee-saved pushes, frame, ChaCha20 rows, counters and masks, Poly1305 key and zero h.
+% local
+xa_aead_cc8_setup(Acc) ->
+    A0 = xa_aead_stq(
+        xa_asm(Acc, label("rt_aead_chacha20_avx2"), push(3), push(5), push(14), sub_ri(4, 992)),
+        4,
+        912,
+        7
+    ),
+    A1 = xa_aead_store_u32s(
+        A0,
         0,
-        16,
+        0,
+        [1634760805, 857760878, 2036477234, 1797285236, 1634760805, 857760878, 2036477234, 1797285236]
+    ),
+    A2 = xa_aead_ybcast_m(xa_aead_ldq(A1, 0, 7, 0), 0, 0, 0),
+    A3 = xa_aead_yst(xa_aead_ybcast_m(xa_aead_yst(A2, 4, 32, 0), 0, 0, 16), 4, 64, 0),
+    A4 = xa_asm(
+        xa_aead_ldq(A3, 6, 7, 8),
+        mov_ri(0, 1),
+        mov_mr32(4, 896, 0),
+        mov_rm32(0, 6, 0),
+        mov_mr32(4, 900, 0),
+        mov_rm32(0, 6, 4),
+        mov_mr32(4, 904, 0),
+        mov_rm32(0, 6, 8),
+        mov_mr32(4, 908, 0)
+    ),
+    A5 = xa_aead_ypaddd_m(
+        xa_aead_store_u32s(xa_aead_ybcast_m(A4, 0, 4, 896), 0, 320, [0, 0, 0, 0, 1, 0, 0, 0]),
+        0,
+        0,
+        4,
+        320
+    ),
+    A6 = xa_aead_store_u32s(xa_aead_yst(A5, 4, 96, 0), 0, 320, [2, 0, 0, 0, 2, 0, 0, 0]),
+    A7 = xa_aead_yst(
+        xa_aead_ypaddd_m(xa_aead_yst(xa_aead_ypaddd_m(A6, 0, 0, 4, 320), 4, 128, 0), 0, 0, 4, 320),
+        4,
+        160,
+        0
+    ),
+    A8 = xa_aead_yst(xa_aead_ypaddd_m(A7, 0, 0, 4, 320), 4, 192, 0),
+    A9 = xa_aead_store_u32s(
+        A8,
+        0,
+        224,
         [16777986, 84150022, 151522058, 218894094, 16777986, 84150022, 151522058, 218894094]
     ),
-    A4d = xa_aead_load_ymm256(
-        A4c,
-        14,
+    A10 = xa_aead_store_u32s(
+        A9,
         0,
-        16,
+        256,
         [33619971, 100992007, 168364043, 235736079, 33619971, 100992007, 168364043, 235736079]
     ),
-    A4e = xa_aead_store_u32s(A4d, 0, 48, [4, 0, 0, 0, 4, 0, 0, 0]),
-    A5 = xa_asm(
-        A4e,
-        mov_rm(6, 7, 24),
-        mov_rm(2, 7, 40),
-        xor_rr(9, 9),
-        label(".Lcc_lp"),
-        cmp_ri(1, 256),
-        jcc("b", ".Lcc_done"),
-        vpxor_yyy(15, 15, 15),
-        vpaddd_yyy(0, 8, 15),
-        vpaddd_yyy(1, 9, 15),
-        vpaddd_yyy(2, 10, 15),
-        vpaddd_yyy(3, 11, 15),
-        vpaddd_yyy(4, 8, 15),
-        vpaddd_yyy(5, 9, 15),
-        vpaddd_yyy(6, 10, 15),
-        vpaddd_yyy(7, 12, 15),
-        mov_ri(10, 10),
-        label(".Lcc_rnd")
+    xa_aead_cc8_poly_key(xa_aead_store_u32s(A10, 0, 288, [8, 0, 0, 0, 8, 0, 0, 0])).
+
+%% Emit the AAD pass and the CTR state: rsi = in, rdi = out, rcx = ciphertext base (in for open, out for seal),
+%% remaining length at `[rsp + 952]`, ciphertext base at `[rsp + 968]`.
+% local
+xa_aead_cc8_aad(Acc) ->
+    A0 = xa_aead_ldq(xa_aead_ldq(Acc, 1, 7, 16), 6, 7, 24),
+    A1 = xa_aead_ldq(xa_aead_poly_buf(A0, ".Lcc_aad"), 0, 4, 912),
+    A2 = xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(A1, 6, 0, 32), 7, 0, 48), 8, 0, 40),
+    A3 = xa_aead_ldq(xa_asm(xa_aead_stq(A2, 4, 952, 8), mov_rr(1, 7)), 8, 0, 64),
+    xa_aead_stq(xa_asm(A3, test_rr(8, 8), cmovcc("ne", 1, 6)), 4, 968, 1).
+
+%% Emit `rsi += 512; rdi += 512; [rsp + 952] -= 512`.
+% local
+xa_aead_cc8_advance(Acc) ->
+    xa_aead_stq(
+        xa_asm(xa_aead_ldq(xa_asm(Acc, add_ri(6, 512), add_ri(7, 512)), 0, 4, 952), sub_ri(0, 512)),
+        4,
+        952,
+        0
+    ).
+
+%% Emit a batch loop with label prefix `p` (`fast` = AVX-512VL + BMI2): a first batch without hashing, then batches
+%% that hash the previous batch's ciphertext; exits to `.Lcc_tail` with fewer than 512 bytes left.
+% local
+xa_aead_cc8_bulk(Acc, P, Fast) ->
+    A0 = xa_asm(xa_aead_ldq(Acc, 0, 4, 952), cmp_ri(0, 512), jcc("b", ".Lcc_tail")),
+    A1 = xa_aead_cc8_advance(xa_aead_cc8_batch(A0, (P ++ "_b0"), nil, nil, Fast)),
+    A2 = xa_asm(
+        xa_aead_ldq(xa_asm(A1, label((P ++ "_loop"))), 0, 4, 952),
+        cmp_ri(0, 512),
+        jcc("b", ".Lcc_tail")
     ),
-    A6 = xa_aead_cc_dr4(A5),
-    A7 = xa_asm(
-        A6,
-        sub_ri(10, 1),
-        jcc("ne", ".Lcc_rnd"),
-        vpaddd_yyy(0, 0, 8),
-        vpaddd_yyy(1, 1, 9),
-        vpaddd_yyy(2, 2, 10),
-        vpaddd_yyy(3, 3, 11),
-        vpaddd_yyy(4, 4, 8),
-        vpaddd_yyy(5, 5, 9),
-        vpaddd_yyy(6, 6, 10),
-        vpaddd_yyy(7, 7, 12)
-    ),
-    A8 = xa_aead_cc_xor_lo(A7, 0, 1, 2, 3, 0),
-    A9 = xa_aead_cc_xor_hi(A8, 0, 1, 2, 3, 64),
-    A10 = xa_aead_cc_xor_lo(A9, 4, 5, 6, 7, 128),
-    A11 = xa_aead_cc_xor_hi(A10, 4, 5, 6, 7, 192),
     xa_asm(
-        A11,
-        vmovdqu_ym(15, 4, 48),
-        vpaddd_yyy(11, 11, 15),
-        vpaddd_yyy(12, 12, 15),
-        add_ri(6, 256),
-        add_ri(2, 256),
-        add_ri(9, 256),
-        sub_ri(1, 256),
-        jmp(".Lcc_lp"),
-        label(".Lcc_done"),
-        vzeroupper(),
-        add_ri(4, 88),
-        mov_rr(0, 9),
+        xa_aead_cc8_advance(xa_aead_cc8_batch(A2, (P ++ "_b1"), true, nil, Fast)),
+        jmp((P ++ "_loop"))
+    ).
+
+%% Emit the 1..511-byte tail (one keystream batch into `[rsp + 384]`, XOR 8 then 1 bytes at a time), the remaining
+%% ciphertext hash from rcx to the end, and the length block.
+% local
+xa_aead_cc8_tail(Acc) ->
+    A0 = xa_asm(
+        xa_aead_ldq(xa_asm(Acc, label(".Lcc_tail")), 0, 4, 952),
+        cmp_ri(0, 0),
+        jcc("e", ".Lcc_hrest")
+    ),
+    A1 = xa_asm(
+        xa_aead_ldq(xa_aead_cc8_batch(A0, ".Lcc_bt", nil, true, nil), 0, 4, 952),
+        mov_rr(9, 4),
+        add_ri(9, 384),
+        label(".Lcc_t8"),
+        cmp_ri(0, 8),
+        jcc("b", ".Lcc_t1"),
+        mov_rm(10, 6, 0)
+    ),
+    A2 = xa_asm(
+        xa_aead_xorq_m(A1, 10, 9, 0),
+        mov_mr(7, 0, 10),
+        add_ri(6, 8),
+        add_ri(7, 8),
+        add_ri(9, 8),
+        sub_ri(0, 8),
+        jmp(".Lcc_t8"),
+        label(".Lcc_t1"),
+        cmp_ri(0, 0),
+        jcc("e", ".Lcc_hrest"),
+        label(".Lcc_t1l"),
+        movzx_rm8(10, 6, 0),
+        movzx_rm8(2, 9, 0),
+        xor_rr(10, 2),
+        mov_mr8(7, 0, 10),
+        add_ri(6, 1),
+        add_ri(7, 1),
+        add_ri(9, 1),
+        sub_ri(0, 1),
+        jcc("ne", ".Lcc_t1l"),
+        label(".Lcc_hrest")
+    ),
+    A3 = xa_aead_ldq(xa_aead_addq_m(xa_aead_ldq(xa_aead_ldq(A2, 0, 4, 912), 6, 0, 40), 6, 4, 968), 0, 4, 912),
+    A4 = xa_aead_poly_buf(xa_asm(A3, sub_rr(6, 1)), ".Lcc_ct"),
+    A5 = xa_aead_ldq(xa_aead_stq(xa_aead_ldq(xa_aead_ldq(A4, 0, 4, 912), 8, 0, 24), 4, 896, 8), 8, 0, 40),
+    xa_aead_poly_blk(xa_aead_stq(A5, 4, 904, 8), 4, 896, nil).
+
+%% Emit the final reduction, tag store (seal) or constant-time compare with output wipe on mismatch (open), frame
+%% wipe, `vzeroall`, scratch GPR clears and the epilogue.
+% local
+xa_aead_cc8_final(Acc) ->
+    A0 = xa_aead_adc_ri8(xa_asm(Acc, mov_rr(8, 14), add_ri(8, 5), mov_rr(9, 3)), 9, 0),
+    A1 = xa_asm(xa_aead_adc_ri8(A0, 5, 0), shr_ri(5, 2), cmovcc("ne", 14, 8), cmovcc("ne", 3, 9)),
+    A2 = xa_aead_adcq_m(xa_aead_addq_m(A1, 14, 4, 936), 3, 4, 944),
+    A3 = xa_aead_ldq(xa_aead_ldq(xa_aead_ldq(A2, 0, 4, 912), 2, 0, 56), 8, 0, 64),
+    A4 = xa_asm(
+        xa_aead_stq(xa_aead_stq(xa_asm(A3, test_rr(8, 8), jcc("ne", ".Lcc_chk")), 2, 0, 14), 2, 8, 3),
+        mov_ri(8, 1),
+        jmp(".Lcc_exit"),
+        label(".Lcc_chk")
+    ),
+    A5 = xa_asm(
+        xa_aead_xorq_m(xa_aead_xorq_m(A4, 14, 2, 0), 3, 2, 8),
+        mov_ri(8, 1),
+        or_rr(14, 3),
+        jcc("e", ".Lcc_exit")
+    ),
+    A6 = xa_asm(xa_aead_ldq(xa_aead_ldq(A5, 1, 0, 40), 7, 0, 48), xor_rr(0, 0)),
+    A7 = xa_aead_wipe_frame(
+        xa_asm(xa_aead_emit_bytes(A6, [243, 170]), xor_rr(8, 8), label(".Lcc_exit"), vpxor_yyy(0, 0, 0)),
+        0,
+        31
+    ),
+    xa_asm(
+        xa_aead_vzeroall(A7),
+        mov_rr(0, 8),
+        xor_rr(11, 11),
+        xor_rr(10, 10),
+        xor_rr(9, 9),
+        xor_rr(8, 8),
+        xor_rr(2, 2),
+        add_ri(4, 992),
+        pop(14),
+        pop(5),
+        pop(3),
+        ret()
+    ).
+
+%% Emit the fused ChaCha20-Poly1305 leaf `rt_aead_chacha20_avx2(rdi = ctx) -> rax = 1 ok / 0 tag mismatch`.
+% local
+xa_rt_aead_chacha20_onto(Acc) ->
+    A0 = xa_aead_ldq(xa_aead_cc8_aad(xa_aead_cc8_setup(Acc)), 0, 4, 912),
+    xa_aead_cc8_final(
+        xa_aead_cc8_tail(
+            xa_aead_cc8_bulk(
+                xa_asm(
+                    xa_aead_cc8_bulk(
+                        xa_asm(xa_aead_ldq(A0, 0, 0, 80), test_ri(0, 16), jcc("e", ".Lcc_avx2")),
+                        ".Lcz",
+                        true
+                    ),
+                    label(".Lcc_avx2")
+                ),
+                ".Lcc",
+                nil
+            )
+        )
+    ).
+
+%% Emit BMI2 `rorx dst, src, imm8` (64-bit rotate right without flags).
+% local
+xa_aead_rorx(Acc, Dst, Src, Imm) ->
+    xa_aead_emit_bytes(
+        Acc,
+        [
+            196,
+            (((case (Dst >= 8) of
+                true -> 0;
+                false -> 128
+            end + 64) + case (Src >= 8) of
+                true -> 0;
+                false -> 32
+            end) + 3),
+            251,
+            240,
+            xa_aead_modrm(Dst, Src),
+            Imm
+        ]
+    ).
+
+%% Emit BMI1 `andn dst, a, b` (dst = ~a & b).
+% local
+xa_aead_andn(Acc, Dst, A, B) ->
+    xa_aead_emit_bytes(
+        Acc,
+        [
+            196,
+            (((case (Dst >= 8) of
+                true -> 0;
+                false -> 128
+            end + 64) + case (B >= 8) of
+                true -> 0;
+                false -> 32
+            end) + 2),
+            (128 + ((15 - A) * 8)),
+            242,
+            xa_aead_modrm(Dst, B)
+        ]
+    ).
+
+%% Emit VEX.128 `vpsrlq` (`ext` 2) or `vpsllq` (`ext` 6) `xmm_dst, xmm_src, imm8`.
+% local
+xa_aead_xshq(Acc, Ext, Dst, Src, Imm) ->
+    xa_aead_vx(Acc, 0, 1, 1, Dst, 115, Ext, Src, Imm).
+
+%% Emit VEX.128 `vpaddq xmm_dst, xmm_a, xmm_b`.
+% local
+xa_aead_xpaddq(Acc, Dst, A, B) ->
+    xa_aead_vx(Acc, 0, 1, 1, A, 212, Dst, B, -1).
+
+%% Emit `t ^= rotr(x, r)` on both 64-bit lanes of xmm `x` (temporary `u`).
+% local
+xa_aead_xrotr_acc(Acc, T, U, X, R) ->
+    xa_aead_xvpxor(
+        xa_aead_xvpxor(xa_aead_xshq(xa_aead_xshq(Acc, 2, U, X, R), 6, 12, X, (64 - R)), T, T, U),
+        T,
+        T,
+        12
+    ).
+
+%% Emit `t = rotr(x, r1) ^ rotr(x, r2) ^ (x >> s)` on both lanes of xmm `x` (temporaries `u`, xmm12): s0 or s1.
+% local
+xa_aead_xsigma(Acc, T, U, X, R1, R2, S) ->
+    xa_aead_xrotr_acc(xa_aead_xrotr_acc(xa_aead_xshq(Acc, 2, T, X, S), T, U, X, R1), T, U, X, R2).
+
+%% Emit schedule step `s` (0..31) for words 2s + 16 and 2s + 17 into the ring register xmm(s mod 8), then store
+%% W + K for them at [rsp + 128 + 16 s] (K from its frame copy at [rsp + 704]).
+% local
+xa_aead_sha512_xsched(Acc, S) ->
+    J = al_mod(S, 8),
+    X0 = J,
+    X1 = al_mod((J + 1), 8),
+    X4 = al_mod((J + 4), 8),
+    X5 = al_mod((J + 5), 8),
+    X7 = al_mod((J + 7), 8),
+    A0 = xa_aead_vx(xa_aead_vx(Acc, 0, 1, 3, X1, 15, 8, X0, 8), 0, 1, 3, X5, 15, 9, X4, 8),
+    A1 = xa_aead_xsigma(xa_aead_xsigma(A0, 10, 11, 8, 1, 8, 7), 8, 11, X7, 19, 61, 6),
+    A2 = xa_aead_xpaddq(xa_aead_xpaddq(xa_aead_xpaddq(A1, X0, X0, 10), X0, X0, 9), X0, X0, 8),
+    xa_aead_vxm(
+        xa_aead_vxm(A2, 0, 1, 1, X0, 212, 9, 4, (832 + (16 * S)), -1),
+        0,
+        2,
+        1,
+        0,
+        127,
+        9,
+        4,
+        (128 + (16 * S)),
+        -1
+    ).
+
+%% Emit the 16 big-endian message words of the block at rsi into xmm0..xmm7 and W + K into [rsp + 0..127].
+% local
+xa_aead_sha512_xload(Acc, I) ->
+    case (I > 7) of
+        true -> Acc;
+        false ->
+            A0 = xa_aead_vxm(xa_aead_vxm(Acc, 0, 2, 1, 0, 111, I, 6, (16 * I), -1), 0, 1, 2, I, 0, I, 4, 640, -1),
+            A1 = xa_aead_vxm(
+                xa_aead_vxm(A0, 0, 1, 1, I, 212, 9, 4, (704 + (16 * I)), -1),
+                0,
+                2,
+                1,
+                0,
+                127,
+                9,
+                4,
+                (16 * I),
+                -1
+            ),
+            xa_aead_sha512_xload(A1, (I + 1))
+    end.
+
+%% Emit round `t` on state registers `sv` = (a b c d e f g h); `bc` holds b ^ c and receives a ^ b for the next round
+%% in `ab` (the two alternate), temporaries r10, r11.
+% local
+xa_aead_sha512_round(Acc, T, Sv, Bc, Ab) ->
+    A = al_nth(0, Sv),
+    B = al_nth(1, Sv),
+    C = al_nth(2, Sv),
+    D = al_nth(3, Sv),
+    E = al_nth(4, Sv),
+    F = al_nth(5, Sv),
+    G = al_nth(6, Sv),
+    H = al_nth(7, Sv),
+    A0 = xa_aead_addq_m(xa_aead_rorx(xa_aead_rorx(Acc, 10, E, 14), 11, E, 18), H, 4, (8 * T)),
+    A1 = xa_aead_andn(xa_asm(xa_aead_rorx(xa_asm(A0, xor_rr(10, 11)), 11, E, 41), xor_rr(10, 11)), 11, E, G),
+    A2 = xa_asm(
+        A1,
+        add_rr(10, 11),
+        mov_rr(11, E),
+        and_rr(11, F),
+        add_rr(10, 11),
+        add_rr(H, 10),
+        add_rr(D, H)
+    ),
+    A3 = xa_asm(
+        xa_aead_rorx(
+            xa_asm(xa_aead_rorx(xa_aead_rorx(A2, 10, A, 28), 11, A, 34), xor_rr(10, 11)),
+            11,
+            A,
+            39
+        ),
+        xor_rr(10, 11)
+    ),
+    xa_asm(
+        A3,
+        add_rr(H, 10),
+        mov_rr(Ab, A),
+        xor_rr(Ab, B),
+        and_rr(Bc, Ab),
+        xor_rr(Bc, B),
+        add_rr(H, Bc)
+    ).
+
+%% Move items alternately from the forward lists `r` (2 at a time) and `v` (1 at a time) onto the reverse
+%% accumulator until both are empty.
+% local
+xa_aead_interleave(Acc, R, V) ->
+    case ((R =:= nil orelse R =:= []) andalso (V =:= nil orelse V =:= [])) of
+        true -> Acc;
+        false ->
+            Pr = xa_aead_push_n(Acc, R, 2),
+            Pv = xa_aead_push_n(al_car(Pr), V, 1),
+            xa_aead_interleave(al_car(Pv), al_cdr(Pr), al_cdr(Pv))
+    end.
+
+%% State register names after one round: (h a b c d e f g).
+% local
+xa_aead_sha512_rot(Sv) ->
+    [
+        al_nth(7, Sv),
+        al_nth(0, Sv),
+        al_nth(1, Sv),
+        al_nth(2, Sv),
+        al_nth(3, Sv),
+        al_nth(4, Sv),
+        al_nth(5, Sv),
+        al_nth(6, Sv)
+    ].
+
+%% Emit rounds t..79 two at a time; while t < 64 each pair is interleaved with schedule step t / 2.
+% local
+xa_aead_sha512_rounds(Acc, T, Sv, Bc, Ab) ->
+    case (T > 79) of
+        true -> Acc;
+        false ->
+            R = lists:reverse(xa_aead_sha512_round(
+    xa_aead_sha512_round(nil, T, Sv, Bc, Ab),
+    (T + 1),
+    xa_aead_sha512_rot(Sv),
+    Ab,
+    Bc
+)),
+            V = case (T < 64) of
+                true -> lists:reverse(xa_aead_sha512_xsched(nil, al_div(T, 2)));
+                false -> nil
+            end,
+            xa_aead_sha512_rounds(
+                xa_aead_interleave(Acc, R, V),
+                (T + 2),
+                xa_aead_sha512_rot(xa_aead_sha512_rot(Sv)),
+                Bc,
+                Ab
+            )
+    end.
+
+%% Emit `[r14 + 8 i] += reg` for the state registers `regs` from word i (r14 = st).
+% local
+xa_aead_sha512_addback(Acc, Regs, I) ->
+    case (Regs =:= nil orelse Regs =:= []) of
+        true -> Acc;
+        false -> xa_aead_sha512_addback(xa_aead_gm(Acc, [1], al_car(Regs), 14, (8 * I), nil), al_cdr(Regs), (I + 1))
+    end.
+
+%% Emit `reg = [r14 + 8 i]` for the state registers `regs` from word i.
+% local
+xa_aead_sha512_loadst(Acc, Regs, I) ->
+    case (Regs =:= nil orelse Regs =:= []) of
+        true -> Acc;
+        false -> xa_aead_sha512_loadst(xa_aead_ldq(Acc, al_car(Regs), 14, (8 * I)), al_cdr(Regs), (I + 1))
+    end.
+
+%% Copy the 640-byte K table at rcx into [rsp + 704..1343] (16 bytes at a time through xmm8), so the interleaved
+%% schedule addresses it from rsp while every other GPR holds round state.
+% local
+xa_aead_sha512_kcopy(Acc, I) ->
+    case (I > 39) of
+        true -> Acc;
+        false ->
+            xa_aead_sha512_kcopy(
+                xa_asm(Acc, movdqu_xm(8, 1, (16 * I)), movdqu_mx(4, (704 + (16 * I)), 8)),
+                (I + 1)
+            )
+    end.
+
+%% Zero the 1344-byte SHA-512 frame (W + K, mask, saved pointers and K copy; xmm1 = 0) and then xmm0..xmm15.
+% local
+xa_aead_sha512_wipe(Acc) ->
+    xa_aead_zero_xmms(xa_aead_wipe16(Acc, 0, 84), 0).
+
+%% Emit `rt_sha512_blocks_hw` (state a..h in rax, rbx, rcx, rdx, rsi, rdi, r8, r9; after 80 rounds the names have
+%% rotated back to the start, since 80 is a multiple of 8). The frame and every xmm register are zeroed before return.
+% local
+xa_rt_sha512_blocks_onto(Acc) ->
+    Sv = [0, 3, 1, 2, 6, 7, 8, 9],
+    A0 = xa_aead_sha512_kcopy(
+        xa_asm(Acc, label("rt_sha512_blocks_hw"), push(3), push(5), push(14), sub_ri(4, 1344)),
+        0
+    ),
+    A1 = xa_aead_stq(xa_aead_stq(xa_aead_stq(xa_aead_stq(A0, 4, 656, 7), 4, 664, 6), 4, 672, 2), 4, 680, 1),
+    A2 = xa_aead_store_u32s(A1, 0, 640, [67438087, 66051, 202182159, 134810123]),
+    A3 = xa_asm(A2, label(".Lsha512_blk"), mov_rm(6, 4, 664)),
+    A4 = xa_aead_sha512_loadst(xa_asm(xa_aead_sha512_xload(A3, 0), mov_rm(14, 4, 656)), Sv, 0),
+    A5 = xa_aead_sha512_rounds(xa_asm(A4, mov_rr(5, 3), xor_rr(5, 1)), 0, Sv, 5, 14),
+    A6 = xa_aead_sha512_addback(xa_asm(A5, mov_rm(14, 4, 656)), Sv, 0),
+    xa_asm(
+        A6,
+        mov_rm(0, 4, 664),
+        add_ri(0, 128),
+        mov_mr(4, 664, 0),
+        mov_rm(0, 4, 672),
+        sub_ri(0, 1),
+        mov_mr(4, 672, 0),
+        jcc("ne", ".Lsha512_blk"),
+        pxor_xx(1, 1),
+        fun xa_aead_sha512_wipe/1,
+        xor_rr(10, 10),
+        xor_rr(11, 11),
+        xor_rr(9, 9),
+        xor_rr(8, 8),
+        xor_rr(7, 7),
+        xor_rr(6, 6),
+        xor_rr(2, 2),
+        xor_rr(1, 1),
+        mov_ri(0, 1),
+        add_ri(4, 1344),
+        pop(14),
+        pop(5),
+        pop(3),
+        ret()
+    ).
+
+%% Emit `rt_sha512_hw_probe(rdi) -> rax`: 3 when AVX is usable, CPUID.7.0:EBX has BMI1 (bit 3) and BMI2 (bit 8) and
+%% the environment has no `ALIEN_NO_HW_SHA=1`, else 1 (portable).
+% local
+xa_rt_sha512_probe_onto(Acc) ->
+    xa_asm(
+        Acc,
+        label("rt_sha512_hw_probe"),
+        mov_rrip(8, "rt_cli_envp"),
+        cmp_ri(8, 0),
+        jcc("e", ".Lshap_cpuid"),
+        sub_ri(4, 24),
+        mov_ri(0, 1162431553),
+        mov_mr32(4, 0, 0),
+        mov_ri(0, 1330536270),
+        mov_mr32(4, 4, 0),
+        mov_ri(0, 1599555679),
+        mov_mr32(4, 8, 0),
+        mov_ri(0, 1027688531),
+        mov_mr32(4, 12, 0),
+        label(".Lshap_env_lp"),
+        mov_rm(9, 8, 0),
+        cmp_ri(9, 0),
+        jcc("e", ".Lshap_env_none"),
+        add_ri(8, 8),
+        mov_rr(10, 4),
+        mov_ri(11, 16),
+        label(".Lshap_env_cmp"),
+        cmp_ri(11, 0),
+        jcc("e", ".Lshap_env_hit"),
+        movzx_rm8(0, 9, 0),
+        movzx_rm8(2, 10, 0),
+        cmp_rr(0, 2),
+        jcc("ne", ".Lshap_env_lp"),
+        add_ri(9, 1),
+        add_ri(10, 1),
+        sub_ri(11, 1),
+        jmp(".Lshap_env_cmp"),
+        label(".Lshap_env_hit"),
+        movzx_rm8(0, 9, 0),
+        cmp_ri(0, 49),
+        jcc("ne", ".Lshap_env_lp"),
+        movzx_rm8(0, 9, 1),
+        cmp_ri(0, 0),
+        jcc("ne", ".Lshap_env_lp"),
+        add_ri(4, 24),
+        mov_ri(0, 1),
         ret(),
-        label(".Lcc_zero"),
+        label(".Lshap_env_none"),
+        add_ri(4, 24),
+        label(".Lshap_cpuid"),
+        push(3),
+        mov_ri(8, 1),
+        mov_ri(0, 1),
+        xor_rr(1, 1),
+        cpuid(),
+        and_ri(1, 402653184),
+        cmp_ri(1, 402653184),
+        jcc("ne", ".Lshap_done"),
+        xor_rr(1, 1),
+        xgetbv(),
+        and_ri(0, 6),
+        cmp_ri(0, 6),
+        jcc("ne", ".Lshap_done"),
         xor_rr(0, 0),
+        xor_rr(1, 1),
+        cpuid(),
+        cmp_ri(0, 7),
+        jcc("b", ".Lshap_done"),
+        mov_ri(0, 7),
+        xor_rr(1, 1),
+        cpuid(),
+        and_ri(3, 264),
+        cmp_ri(3, 264),
+        jcc("ne", ".Lshap_done"),
+        mov_ri(8, 3),
+        label(".Lshap_done"),
+        pop(3),
+        mov_rr(0, 8),
         ret()
     ).
 
@@ -1078,7 +2331,9 @@ xa_rt_aead_needed_p(RtNames) ->
         (not al_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_seal", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_open", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_seal", RtNames))) orelse
-        (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", RtNames)))).
+        (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_sha512", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_sha384", RtNames)))).
 
 %% Emit all x86-64 hardware AEAD leaves as an xa-asm IR list (constants materialized via instructions).
 xa_rt_aead_x64_ir() ->
@@ -1088,7 +2343,9 @@ xa_rt_aead_x64_ir() ->
     _Th3 = xa_rt_aead_ecb_onto(_Th2),
     _Th4 = xa_rt_aead_gcm128_onto(_Th3),
     _Th5 = xa_rt_aead_gcm256_onto(_Th4),
-    xa_rt_aead_chacha20_onto(_Th5)
+    _Th6 = xa_rt_aead_chacha20_onto(_Th5),
+    _Th7 = xa_rt_sha512_probe_onto(_Th6),
+    xa_rt_sha512_blocks_onto(_Th7)
 end).
 
 %% Alien semantics helpers
@@ -1097,12 +2354,34 @@ al_truthy(nil) -> false;
 al_truthy(false) -> false;
 al_truthy(_) -> true.
 
+al_div(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
+    Q = A div B,
+    case (A rem B =/= 0) andalso ((A < 0) =/= (B < 0)) of
+        true -> Q - 1;
+        false -> Q
+    end;
+al_div(A, B) when is_float(A), is_float(B) ->
+    A / B.
+
 al_mod(A, B) when is_integer(A), is_integer(B), B =/= 0 ->
     M = A rem B,
     case (M =/= 0) andalso ((M < 0) =/= (B < 0)) of
         true -> M + B;
         false -> M
     end.
+
+al_len(nil) -> 0;
+al_len({al_vec, L}) -> length(L);
+al_len(M) when is_map(M) -> map_size(M);
+al_len(L) when is_list(L) -> length(L);
+al_len(B) when is_binary(B) -> byte_size(B).
+
+al_nth(I, L) when is_list(L), I >= 0 ->
+    case I < length(L) of
+        true -> lists:nth(I + 1, L);
+        false -> nil
+    end;
+al_nth(_, _) -> nil.
 
 al_cons(H, nil) -> [H];
 al_cons(H, T) -> [H | T].

@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -2418,7 +2420,9 @@ def xa_is_type_expr_loop(stk, stbl, isstypes, tpset, allow_alltp, strict):
         expr = head(head(stk))
         intarg = tail(head(stk))
         rem = tail(stk)
-        if symbolp(expr):
+        if ((intarg is None) and al_truthy(xa_bor_type_p(expr))):
+            return xa_is_type_expr_loop(cons(cons(xa_bor_erase(expr), None), rem), stbl, isstypes, tpset, allow_alltp, strict)
+        elif symbolp(expr):
             s = string_downcase(str(expr))
             if ((al_len(s) > 1) and al_equal(al_at(s, 0), 33)):
                 if (not (xa_eff_token_name(expr) is None)):
@@ -2575,7 +2579,10 @@ def xa_norm_type_validate_core(stk, stbl, isstypes, tpset, allow_alltp, partial,
                 return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
         elif symbolp(expr):
             s = string_downcase(str(expr))
-            if ((al_len(s) > 0) and al_equal(al_at(s, 0), 33)):
+            if al_truthy(xa_bor_head_p(s)):
+                _bb = (raise_err(xa_bor_pos_msg()) if al_truthy(intarg) else xa_bor_base(expr))
+                return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
+            elif ((al_len(s) > 0) and al_equal(al_at(s, 0), 33)):
                 if (not (xa_eff_token_name(expr) is None)):
                     return xa_norm_type_validate_core(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
                 elif al_truthy(intarg):
@@ -2633,7 +2640,10 @@ def xa_norm_type_validate_app(expr, intarg, rem, stbl, isstypes, tpset, allow_al
     args = tail(expr)
     td = xa_lookup_tdecl_info(hs, stbl, isstypes)
     got = xa_list_len(args)
-    if al_truthy(xa_rec_type_p(expr)):
+    if al_truthy(xa_bor_type_p(expr)):
+        _bb = (raise_err(xa_bor_pos_msg()) if al_truthy(intarg) else xa_bor_base(expr))
+        return xa_norm_type_validate_core(cons(cons(xa_bor_erase(expr), None), rem), stbl, isstypes, tpset, allow_alltp, partial, pending)
+    elif al_truthy(xa_rec_type_p(expr)):
         return xa_norm_type_validate_rec(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
     elif al_truthy(xa_sym_type_quote_p(expr)):
         _qn = xa_sym_type_quote_name(expr)
@@ -2867,6 +2877,8 @@ def xa_norm_type_in(typ, stbl, isstypes, tpset, allow_alltp):
         return 0
     elif (al_equal(typ, 0) or al_equal(typ, 1)):
         return typ
+    elif al_truthy(xa_bor_type_p(typ)):
+        return xa_norm_type_in(xa_bor_erase(typ), stbl, isstypes, tpset, allow_alltp)
     elif (not (xa_vecn_parse(typ) is None)):
         pr = xa_vecn_parse(typ)
         return xa_vecn_desc(nth(0, pr), xa_vecn_norm_len(pr, typ, stbl, isstypes, tpset, allow_alltp))

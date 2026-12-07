@@ -207,7 +207,8 @@ function xaAcrReactorCoreShardRoutines() {
         [sym("fd"), sym("i64")],
         [sym("hp"), sym("i64")],
         [sym("cell"), sym("i64")],
-        [sym("want"), sym("i64")]
+        [sym("want"), sym("i64")],
+        [sym("local_p"), sym("i64")]
       ],
       sym("->"),
       [sym("i64")],
@@ -404,7 +405,12 @@ function xaAcrReactorCoreShardRoutines() {
               ],
               [
                 sym("if"),
-                [sym("or"), [sym("=="), sym("want"), 0n], [sym("<="), sym("nws"), 1n]],
+                [
+                  sym("or"),
+                  [sym("=="), sym("want"), 0n],
+                  [sym("<="), sym("nws"), 1n],
+                  [sym("!="), sym("local_p"), 0n]
+                ],
                 [
                   sym("progn"),
                   [
@@ -578,7 +584,7 @@ function xaAcrReactorCoreHeapRoutines() {
                 sym("i64"),
                 [
                   sym("if"),
-                  [sym(">"), sym("nws"), 1n],
+                  [sym("and"), [sym(">"), sym("nws"), 1n], [sym("!="), sym("persist"), 2n]],
                   [
                     sym("+"),
                     [
@@ -726,7 +732,7 @@ function xaAcrReactorCoreHeapRoutines() {
                             [
                               sym("rh"),
                               sym("i64"),
-                              [sym("call"), "rt_acr_reactor_rehome", sym("sp"), sym("fd"), sym("hp"), sym("cell"), 0n]
+                              [sym("call"), "rt_acr_reactor_rehome", sym("sp"), sym("fd"), sym("hp"), sym("cell"), 0n, 0n]
                             ]
                           ],
                           [
@@ -777,7 +783,16 @@ function xaAcrReactorCoreHeapRoutines() {
                         [
                           sym("rh"),
                           sym("i64"),
-                          [sym("call"), "rt_acr_reactor_rehome", sym("sp"), sym("fd"), sym("hp"), sym("cell"), sym("want")]
+                          [
+                            sym("call"),
+                            "rt_acr_reactor_rehome",
+                            sym("sp"),
+                            sym("fd"),
+                            sym("hp"),
+                            sym("cell"),
+                            sym("want"),
+                            [sym("if"), [sym("=="), sym("persist"), 2n], 1n, 0n]
+                          ]
                         ]
                       ],
                       [sym("if"), [sym("=="), sym("rh"), 0n], [sym("ret"), sym("sp")]],

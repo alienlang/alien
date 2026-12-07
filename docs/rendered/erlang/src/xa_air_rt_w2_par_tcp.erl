@@ -3928,7 +3928,7 @@ xa_air_rt_w2p_tcp_part_09() ->
                                                 ]
                                             ]
                                         ],
-                                        [ret, [true]]
+                                        [ret, ['$alien:sym:true']]
                                     ],
                                     [
                                         portable,
@@ -3985,7 +3985,7 @@ xa_air_rt_w2p_tcp_part_09() ->
                                                     ]
                                                 ]
                                             ],
-                                            [ret, [true]]
+                                            [ret, ['$alien:sym:true']]
                                         ]
                                     ]
                                 ]
@@ -4153,7 +4153,7 @@ xa_air_rt_w2p_tcp_part_10() ->
                                                     ['if', ['>=', old_fd, 0], ['sys-void', close, old_fd]]
                                                 ],
                                                 ['call-void', "rt_spin_unlock", ['+', cur, 16]],
-                                                [ret, [true]]
+                                                [ret, ['$alien:sym:true']]
                                             ]
                                         ],
                                         ['set!', new_p, [call, "rt_perm_alloc_try", 32]],
@@ -4180,7 +4180,7 @@ xa_air_rt_w2p_tcp_part_10() ->
                                         ],
                                         ['call-void', "rt_w2p_tc_lock_clr", 64],
                                         ['call-void', "rt_spin_unlock", plk],
-                                        [ret, [true]]
+                                        [ret, ['$alien:sym:true']]
                                     ]
                                 ]
                             ]

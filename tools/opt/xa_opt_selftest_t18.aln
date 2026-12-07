@@ -1,0 +1,142 @@
+;;; xa_opt_selftest_t18.aln -- Wave-T18 Pillar A self-test suite for alien-opt:
+;;; pattern binder collection for (: p T) and (record ...), reserved names and ->> bad heads,
+;;; no rewriting inside types or record keys, shadowing by record puns/binders, rewriting of
+;;; defaults as expressions in enclosing scope, taint/purity safety, and if-some/when-some/if-match/when-match.
+
+;; Verifies `xao-collect-match-subpat-vars` on type patterns and record patterns (puns, subpats, defaults, keys).
+(def- xao-st-t18-binders () -> bool !io
+  (let ((v1 (xao-collect-match-subpat-vars '(: x i64) nil))
+        (v2 (xao-collect-match-subpat-vars '(: x (or i64 str)) nil))
+        (v3 (xao-collect-match-subpat-vars '(record (:host) (:port p) (:timeout :opt tmo (+ a 1)) &open) nil))
+        (v4 (xao-collect-match-subpat-vars '(record (:_) (:t) (:nil) (:a :opt _ (+ b 1))) nil))
+        (v5 (xao-collect-match-subpat-vars '(record (:a (: x i64)) (:b :opt (cons y z))) nil)))
+    (xao-st-report "t18-pattern-binder-collection"
+      (and (equal v1 '(x))
+           (equal v2 '(x))
+           (not (null (member 'host v3)))
+           (not (null (member 'p v3)))
+           (not (null (member 'tmo v3)))
+           (fx= (len v3) 3)
+           (null v4)
+           (not (null (member 'x v5)))
+           (not (null (member 'y v5)))
+           (not (null (member 'z v5)))
+           (fx= (len v5) 3))
+      "(: p T) collects only p; record collects puns, subpats, and default binders only")))
+
+;; Verifies reserved-name and ->> bad-head parity for if-some/when-some/if-match/when-match and default ->> checks.
+(def- xao-st-t18-reserved-and-thread () -> bool !io
+  (xao-st-report "t18-reserved-and-thread-heads"
+    (and (xao-macro-reserved-p 'if-some)
+         (xao-macro-reserved-p 'when-some)
+         (xao-macro-reserved-p 'if-match)
+         (xao-macro-reserved-p 'when-match)
+         (xao-thread-bad-head-p "if-some")
+         (xao-thread-bad-head-p "when-some")
+         (xao-thread-bad-head-p "if-match")
+         (xao-thread-bad-head-p "when-match")
+         (null (car (xao-parse-program "(def f () (->> 1 (if-some (x 2))))")))
+         (null (car (xao-parse-program "(def f () (->> 1 (when-match _ 2)))")))
+         (null (car (xao-parse-program "(def f (v) (match v ((record (:a :opt x (->>))) x)))")))
+         (car (xao-parse-program "(def f (v) (match v ((record (:a :opt x (->> 1 inc))) x)))")))
+    "if-some/when-some/if-match/when-match reserved and bad ->> heads; defaults checked for ->>"))
+
+;; Verifies purity tracking of record defaults and the four binding forms (with exact binder scoping).
+(def- xao-st-t18-purity () -> bool !io
+  (xao-st-report "t18-purity-defaults-and-binding-forms"
+    (and (xao-pure-expr-p '(match v ((record (:a x) (:b :opt y (+ 1 2))) (+ x y))))
+         (null (xao-pure-expr-p '(match v ((record (:a x) (:b :opt y (print 1))) (+ x y)))))
+         (xao-pure-expr-p '(if-some ((x 1) (y (+ x 2))) (+ x y) 0))
+         (null (xao-pure-expr-p '(if-some ((x 1) (y (print x))) (+ x y) 0)))
+         (null (xao-pure-expr-p '(if-some (x 1) x (print 0))))
+         (xao-pure-expr-p '(when-some (x 1) (+ x 2)))
+         (xao-pure-expr-p '(if-match (record (:a x) (:b :opt y (+ 1 2))) v (+ x y) 0))
+         (null (xao-pure-expr-p '(if-match (record (:a x) (:b :opt y (print 1))) v (+ x y) 0)))
+         (xao-pure-expr-p '(when-match (: x i64) v (+ x 1))))
+    "record defaults and if-some/when-some/if-match/when-match purity classification"))
+
+;; Verifies optimizations never rewrite inside a type of (: p T) or a record key, never rewrite a
+;; variable/builtin shadowed by a record pun or pattern binder, and DO rewrite defaults in enclosing scope.
+(def- xao-st-t18-pattern-rewrites (laws) -> bool (!io !fs-ro !try)
+  (xao-all-pass
+    ;; Type in (: p T) is never rewritten and never shadows a same-named variable in the body; record keys stay intact.
+    (xao-st-t15-chk "t18-no-rewrite-in-type-or-key"
+      (cat "(type Pos (i64 it (> it (fx+ 0 0))))\n"
+           "(def f ((v any) (n i64)) -> i64 (match v ((: x (i64 it (> it (fx+ 1 0)))) (fx+ n 0)) ((record (:a x)) (fx+ n 0)) (_ 0)))\n")
+      (list "(: x (i64 it (> it (fx+ 1 0))))" "(record (:a x))" "((: x (i64 it (> it (fx+ 1 0)))) n)" "((record (:a x)) n)")
+      (list "(fx+ n 0)")
+      1 laws)
+    ;; A type name in (: p T) does NOT shadow an outer variable or builtin of that name in the arm body.
+    (xao-st-t15-chk "t18-type-name-does-not-shadow-body"
+      "(def f ((i64 i64) v) -> i64 (match v ((: x i64) (fx+ i64 0)) (_ 0)))\n"
+      (list "((: x i64) i64)")
+      (list "(fx+ i64 0)")
+      1 laws)
+    ;; A record pun (:fx+) or (:get) shadows that builtin in the arm body so no law fires there.
+    (xao-st-t15-chk "t18-pun-shadows-builtin-and-litget"
+      (cat "(def f ((x i64) v) (match v ((record (:fx+)) (fx+ x 0)) ((record (:get)) (get (map ':a 1) ':a)) (_ 0)))\n"
+           (xao-st-t15-sib))
+      (list "((record (:fx+)) (fx+ x 0))" "((record (:get)) (get (map ':a 1) ':a))" "(def sib ((x i64)) -> i64 7)")
+      nil
+      1 laws)
+    ;; Record pun (:x) shadows outer (x i64) with a tainted map value; default runs in ENCLOSING scope so (fx+ x 0)
+    ;; inside the default DOES rewrite to x while (fx* x 8) in the body does NOT rewrite!
+    (xao-st-t15-chk "t18-default-rewritten-in-enclosing-scope-body-shadowed"
+      "(def f ((x i64) v) (match v ((record (:a :opt x (fx+ x 0))) (fx* x 8)) ((record (:x)) (fx* x 8)) (_ 0)))\n"
+      (list "((record (:a :opt x x)) (fx* x 8))" "((record (:x)) (fx* x 8))")
+      (list "(fx+ x 0)")
+      1 laws)
+    ;; Nested record default rewrites and passes independent congruence verification; tainted int in default stays safe.
+    (xao-st-t15-chk "t18-nested-default-rewritten-and-taint-safe"
+      (cat "(def g ((x i64) (bi int) v) (match v ((record (:k (record (:m :opt m (fx+ x 0)))) (:q :opt q (fx* bi 8))) (list m q)) (_ nil)))\n")
+      (list "(:m :opt m x)" "(:q :opt q (fx* bi 8))")
+      (list "(fx+ x 0)")
+      1 laws)))
+
+;; Verifies scoping, shadowing, taint, and optimization for if-some, when-some, if-match, and when-match.
+(def- xao-st-t18-binding-forms (laws) -> bool (!io !fs-ro !try)
+  (xao-all-pass
+    ;; if-some binding list: earlier binder shadows builtin fx+ in later initializer and then, NOT in else!
+    (xao-st-t15-chk "t18-if-some-sequential-shadow-and-else-scope"
+      "(def f ((a i64) b) (if-some ((fx+ b) (y (fx+ a 0))) (fx+ a 0) (fx+ a 0)))\n"
+      (list "(if-some ((fx+ b) (y (fx+ a 0))) (fx+ a 0) a)")
+      nil
+      1 laws)
+    ;; if-some / when-some rewrite valid expressions in initializers, then, and body.
+    (xao-st-t15-chk "t18-if-some-and-when-some-rewrites"
+      (cat "(def f1 ((a i64)) (if-some (x (fx+ a 0)) (fx+ a 0) (fx+ a 0)))\n"
+           "(def f2 ((a i64)) (when-some ((x (fx+ a 0)) ((y i64) (fx+ a 0))) (fx+ y 0)))\n")
+      (list "(if-some (x a) a a)" "(when-some ((x a) ((y i64) a)) y)")
+      (list "(fx+ a 0)" "(fx+ y 0)")
+      2 laws)
+    ;; if-match: pattern binder shadows outer (x i64) and builtin fx+ in then ONLY, NOT in else; default rewritten in enclosing scope!
+    (xao-st-t15-chk "t18-if-match-scoping-and-default-rewrite"
+      (cat "(def m1 ((x i64) v) (if-match (record (:a :opt x (fx+ x 0))) v (fx* x 8) (fx+ x 0)))\n"
+           "(def m2 ((x i64) v) (if-match (record (:fx+)) v (fx+ x 0) (fx+ x 0)))\n"
+           "(def m3 ((x i64) v) (when-match (: y i64) (fx+ x 0) (fx+ x 0)))\n")
+      (list "(if-match (record (:a :opt x x)) v (fx* x 8) x)"
+            "(if-match (record (:fx+)) v (fx+ x 0) x)"
+            "(when-match (: y i64) x x)")
+      nil
+      3 laws)))
+
+;; Verifies that the independent congruence verifier accepts legal default rewrites and rejects forged type/key/binder rewrites.
+(def- xao-st-t18-verifier (laws) -> bool !io
+  (let ((lmap (xao-build-law-map laws))
+        (iv (put (map) 'x 'fix)))
+    (xao-st-report "t18-pattern-congruence-verifier"
+      (and (xao-t18-vstep-pat '(record (:a :opt y (fx+ x 0))) '(record (:a :opt y x)) 'fxadd-zero-r 'fwd lmap nil (map) iv nil)
+           (null (xao-t18-vstep-pat '(: y (fx+ x 0)) '(: y x) 'fxadd-zero-r 'fwd lmap nil (map) iv nil))
+           (null (xao-t18-vstep-pat '(record (:a y)) '(record (:b y)) 'fxadd-zero-r 'fwd lmap nil (map) iv nil))
+           (null (xao-t18-vstep-pat '(record (:a :opt y x)) '(record (:a :opt z x)) 'fxadd-zero-r 'fwd lmap nil (map) iv nil)))
+      "verifier accepts default rewrites and rejects forged type, key, or binder changes")))
+
+;; Wave-T18 Pillar A gate for alien-opt.
+(def xao-st-test-t18 (laws) -> bool (!io !fs-ro !try)
+  (xao-all-pass
+    (xao-st-t18-binders)
+    (xao-st-t18-reserved-and-thread)
+    (xao-st-t18-purity)
+    (xao-st-t18-pattern-rewrites laws)
+    (xao-st-t18-binding-forms laws)
+    (xao-st-t18-verifier laws)))

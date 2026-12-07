@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 255 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 260 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -298,8 +300,58 @@ def xa_air_ra_parcopy_emit_mov(dst, src, mem_tmp, acc):
     else:
         return cons([sym("mov"), dst, src], acc)
 
-# Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded steps.
-def xa_air_ra_parcopy_loop(rem, cycle_tmp, mem_tmp, slot_cycle_tmp, steps, max_steps, acc):
+# The pending copy of `rem` reading location `loc`, or nil.
+def xa_air_ra_parcopy_reader(rem, loc):
+    if (rem is None):
+        return None
+    elif al_equal(tail(head(rem)), loc):
+        return head(rem)
+    else:
+        return xa_air_ra_parcopy_reader(tail(rem), loc)
+
+# True when the cycle from copy `p` (each destination read by the next pending copy, back to `p0`, at most `k` steps)
+# holds a slot-to-slot copy, or is no simple cycle, so the memory temp `r11` cannot hold its broken value.
+def xa_air_ra_parcopy_cycle_m2m_p(rem, p0, p, k):
+    nx = xa_air_ra_parcopy_reader(rem, head(p))
+    if ((nx is None) or (k <= 0)):
+        return True
+    elif (al_truthy(xa_air_ra_parcopy_slot_p(head(p))) and al_truthy(xa_air_ra_parcopy_slot_p(tail(p)))):
+        return True
+    elif al_equal(head(nx), head(p0)):
+        return None
+    else:
+        return xa_air_ra_parcopy_cycle_m2m_p(rem, p0, nx, al_wrap((k - 1)))
+
+# The first register of `rtmps` (`(reg . free-p)`) that may break the cycle through pending copy `p0` (all pending
+# copies lie on simple cycles when none is ready): a free register (no memory move uses it) always, the memory temp
+# only for a cycle without a slot-to-slot copy, since only that cycle's copies run while it holds the broken value.
+# `m2m` is 'unknown until the cycle is walked; nil when no register may.
+def xa_air_ra_parcopy_pick_rtmp(rem, p0, rtmps, m2m):
+    if (rtmps is None):
+        return None
+    elif al_truthy(tail(head(rtmps))):
+        return head(head(rtmps))
+    elif al_eq(m2m, sym("unknown")):
+        return xa_air_ra_parcopy_pick_rtmp(rem, p0, rtmps, xa_air_ra_parcopy_cycle_m2m_p(rem, p0, p0, xa_list_len(rem)))
+    elif (not al_truthy(m2m)):
+        return head(head(rtmps))
+    else:
+        return xa_air_ra_parcopy_pick_rtmp(rem, p0, tail(rtmps), m2m)
+
+# True when a copy of `copies` reads or writes location `loc`.
+def xa_air_ra_parcopy_touches_p(copies, loc):
+    if (copies is None):
+        return None
+    elif (al_equal(head(head(copies)), loc) or al_equal(tail(head(copies)), loc)):
+        return True
+    else:
+        return xa_air_ra_parcopy_touches_p(tail(copies), loc)
+
+# Sequentializes a register-class copy partition by emitting ready moves and breaking remaining cycles with bounded
+# steps. The cycle to break is the one through a slot destination when `slot-cycle-tmp` (x64 scratch-slot) is set
+# and one exists, else the first pending copy's; its temp is a register of `rtmps` (xa-air-ra-parcopy-pick-rtmp) when
+# one may, else `slot-cycle-tmp` at that slot or `cycle-tmp` (A64 x16 while x17 moves mem-to-mem, or fp/simd temps).
+def xa_air_ra_parcopy_loop(rem, cycle_tmp, mem_tmp, slot_cycle_tmp, rtmps, steps, max_steps, acc):
     if (rem is None):
         return reverse(acc)
     elif (steps >= max_steps):
@@ -313,26 +365,34 @@ def xa_air_ra_parcopy_loop(rem, cycle_tmp, mem_tmp, slot_cycle_tmp, steps, max_s
         if (not (ready is None)):
             p = head(ready)
             nrem = tail(ready)
-            return xa_air_ra_parcopy_loop(nrem, cycle_tmp, mem_tmp, slot_cycle_tmp, al_wrap((steps + 1)), max_steps, xa_air_ra_parcopy_emit_mov(head(p), tail(p), mem_tmp, acc))
+            return xa_air_ra_parcopy_loop(nrem, cycle_tmp, mem_tmp, slot_cycle_tmp, rtmps, al_wrap((steps + 1)), max_steps, xa_air_ra_parcopy_emit_mov(head(p), tail(p), mem_tmp, acc))
         else:
-            slot_p = xa_air_ra_parcopy_find_slot_pair(rem)
-            use_slot_break = (al_bool((not (slot_p is None))) and al_bool((not (slot_cycle_tmp is None))))
-            p0 = (slot_p if al_truthy(use_slot_break) else head(rem))
+            slot_p = (None if (slot_cycle_tmp is None) else xa_air_ra_parcopy_find_slot_pair(rem))
+            p0 = (head(rem) if (slot_p is None) else slot_p)
+            rt = xa_air_ra_parcopy_pick_rtmp(rem, p0, rtmps, sym("unknown"))
             d0 = head(p0)
-            ctmp = (slot_cycle_tmp if al_truthy(use_slot_break) else cycle_tmp)
+            ctmp = (rt if (not (rt is None)) else (slot_cycle_tmp if (not (slot_p is None)) else cycle_tmp))
             nrem = xa_air_ra_parcopy_rewrite_src(rem, d0, ctmp, None)
             acc1 = xa_air_ra_parcopy_emit_mov(ctmp, d0, mem_tmp, acc)
-            return xa_air_ra_parcopy_loop(nrem, cycle_tmp, mem_tmp, slot_cycle_tmp, al_wrap((steps + 1)), max_steps, acc1)
+            return xa_air_ra_parcopy_loop(nrem, cycle_tmp, mem_tmp, slot_cycle_tmp, rtmps, al_wrap((steps + 1)), max_steps, acc1)
 
 # Runs the parallel-copy scheduler on one non-empty class partition with a `4*(N+1)` step bound.
-def xa_air_ra_parcopy_run_part(part, cycle_tmp, mem_tmp, slot_cycle_tmp):
+def xa_air_ra_parcopy_run_part(part, cycle_tmp, mem_tmp, slot_cycle_tmp, rtmps):
     if (part is None):
         return None
     else:
-        return xa_air_ra_parcopy_loop(part, cycle_tmp, mem_tmp, slot_cycle_tmp, 0, al_wrap((4 * al_wrap((1 + xa_list_len(part))))), None)
+        return xa_air_ra_parcopy_loop(part, cycle_tmp, mem_tmp, slot_cycle_tmp, rtmps, 0, al_wrap((4 * al_wrap((1 + xa_list_len(part))))), None)
 
-# Top-level parallel-copy resolver validating inputs, partitioning GPR vs FP/SIMD copies, and emitting mem-to-mem-free moves.
+# Top-level parallel-copy resolver without frame facts (xa-air-ra-resolve-parcopy-fp).
 def xa_air_ra_resolve_parcopy(copies, tmp_reg):
+    return xa_air_ra_resolve_parcopy_fp(copies, tmp_reg, None)
+
+# Validates, partitions GPR vs FP/SIMD copies and emits mem-to-mem-free moves. x86-64 GPR cycles break through `r11`
+# unless a slot-to-slot copy needs it (never through an XMM register: a `val` would lose its GC-root provenance).
+# `fpo`, a frame fact of a function without SIMD values (nil: none), is `(list fp-reg)`: scalar FP slot-to-slot copies
+# then move through `r11` and FP cycles break through `fp-reg` (the free FP scratch `xmm15`) or `r11`, never through a
+# frame slot.
+def xa_air_ra_resolve_parcopy_fp(copies, tmp_reg, fpo):
     verr = (
         xa_air_ra_parcopy_validate_l(copies, tmp_reg, None)
         if al_truthy(xa_air_ra_len_le_p(copies, 8))
@@ -342,28 +402,39 @@ def xa_air_ra_resolve_parcopy(copies, tmp_reg):
         return verr
     else:
         filtered = xa_air_ra_parcopy_filter_self(copies, None)
+        is_a64 = al_equal(tmp_reg, "x16")
+        scal_p = (pairp(fpo) and al_bool((not al_truthy(is_a64))))
+        fpr = (
+            head(fpo)
+            if (al_truthy(scal_p) and
+                (not (head(fpo) is None)) and
+                (not al_truthy(xa_air_ra_parcopy_touches_p(filtered, head(fpo)))))
+            else None
+        )
         if (filtered is None):
             return None
         elif (tail(filtered) is None):
             d = head(head(filtered))
             s = tail(head(filtered))
-            return reverse(xa_air_ra_parcopy_emit_mov(d, s, (("x17" if al_equal(tmp_reg, "x16") else tmp_reg) if (not (al_truthy(xa_air_ra_parcopy_fp_simd_p(d)) or al_truthy(xa_air_ra_parcopy_fp_simd_p(s)))) else ([sym("simd-tmp2")] if (al_truthy(xa_air_ra_parcopy_simd_loc_p(d)) or al_truthy(xa_air_ra_parcopy_simd_loc_p(s))) else [sym("fp-tmp2")])), None))
+            return reverse(xa_air_ra_parcopy_emit_mov(d, s, (("x17" if al_truthy(is_a64) else tmp_reg) if (not (al_truthy(xa_air_ra_parcopy_fp_simd_p(d)) or al_truthy(xa_air_ra_parcopy_fp_simd_p(s)))) else ([sym("simd-tmp2")] if (al_truthy(xa_air_ra_parcopy_simd_loc_p(d)) or al_truthy(xa_air_ra_parcopy_simd_loc_p(s))) else (tmp_reg if al_truthy(scal_p) else [sym("fp-tmp2")]))), None))
         else:
             parts = xa_air_ra_parcopy_partition(filtered)
             gpr_part = nth(0, parts)
             fp_simd_part = nth(1, parts)
-            is_a64 = al_equal(tmp_reg, "x16")
             gpr_mem_tmp = ("x17" if al_truthy(is_a64) else tmp_reg)
             gpr_slot_tmp = (None if al_truthy(is_a64) else [sym("scratch-slot")])
-            r_gpr = xa_air_ra_parcopy_run_part(gpr_part, tmp_reg, gpr_mem_tmp, gpr_slot_tmp)
+            gpr_rt = (None if al_truthy(is_a64) else [cons(tmp_reg, None)])
+            r_gpr = xa_air_ra_parcopy_run_part(gpr_part, tmp_reg, gpr_mem_tmp, gpr_slot_tmp, gpr_rt)
             if (pairp(r_gpr) and al_eq(head(r_gpr), sym("err"))):
                 return r_gpr
             else:
                 has_ymm = xa_air_ra_parcopy_has_ymm_p(fp_simd_part)
                 has_simd = xa_air_ra_parcopy_has_simd_p(fp_simd_part)
+                scal = (al_bool((not al_truthy(has_simd))) if al_truthy(scal_p) else None)
                 fp_cycle_tmp = ([sym("ymm-tmp")] if al_truthy(has_ymm) else ([sym("simd-tmp")] if al_truthy(has_simd) else [sym("fp-tmp")]))
-                fp_mem_tmp = ([sym("simd-tmp2")] if al_truthy(has_simd) else [sym("fp-tmp2")])
-                r_fp_simd = xa_air_ra_parcopy_run_part(fp_simd_part, fp_cycle_tmp, fp_mem_tmp, None)
+                fp_mem_tmp = ([sym("simd-tmp2")] if al_truthy(has_simd) else (tmp_reg if al_truthy(scal) else [sym("fp-tmp2")]))
+                fp_rt = (None if (not al_truthy(scal)) else ([cons(tmp_reg, None)] if (fpr is None) else [cons(fpr, True)]))
+                r_fp_simd = xa_air_ra_parcopy_run_part(fp_simd_part, fp_cycle_tmp, fp_mem_tmp, None, fp_rt)
                 if (pairp(r_fp_simd) and al_eq(head(r_fp_simd), sym("err"))):
                     return r_fp_simd
                 else:
@@ -3537,8 +3608,10 @@ def xa_air_ra_remat_sp_split(blocks, b: int, nb: int, defpos, totals, bad, split
 
 # Pre-allocation rematerialization: clones every cheap constant whose value is live across a call or safepoint at
 # its uses (where it would otherwise occupy a root register or a GC slot), so the common case needs no second
-# allocation. Returns the function unchanged when no constant crosses a safepoint.
-def xa_air_ra_remat_presplit(air_fn, target):
+# allocation, after marking x86-64 loop-exit call blocks cold (xa-air-ra-xc-mark-exit-calls). Returns the function
+# unchanged when neither applies.
+def xa_air_ra_remat_presplit(air_fn0, target):
+    air_fn = xa_air_ra_xc_mark_exit_calls(air_fn0, target)
     blocks = xa_air_fn_blocks(air_fn)
     nb = al_len(blocks)
     sc = xa_air_ra_remat_scan_blks(blocks, 0, nb, xa_air_ra_tgt_name(target), {}, {})

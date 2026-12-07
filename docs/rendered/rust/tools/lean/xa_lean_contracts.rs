@@ -2998,7 +2998,21 @@ pub fn xal_check_match_dups_loop(stk: Val, tenv: Val) -> Val {
                 } else {
                     let hadt = xal_match_has_adt_p(cls, vmap);
                     xal_let_ok(
-                        (wfr(xal_check_adt_pat_wf(tail(er), hadt, vmap, smap)))(exr(xal_match_exhaust_step(tail(er), hadt, None, None, None, None, None, None, None, HashMap::new(), None, true, tenv))),
+                        (wfr(
+                            if al_truthy(&(xal_t18a_typed_cls_p(cls))) {
+                                cons(true, None)
+                            } else {
+                                xal_check_adt_pat_wf(tail(er), hadt, vmap, smap)
+                            }
+                        ))(
+                            exr(
+                                if al_truthy(&(xal_t18a_typed_cls_p(cls))) {
+                                    cons(true, None)
+                                } else {
+                                    xal_match_exhaust_step(tail(er), hadt, None, None, None, None, None, None, None, HashMap::new(), None, true, tenv)
+                                }
+                            )
+                        ),
                         {
                             let stk1 = cons(head(tail(expr)), rem);
                             xal_let_ok(

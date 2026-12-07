@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 76 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 78 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -996,19 +996,32 @@ function xaoT15LetBinders(bs: unknown, shadow: unknown): unknown {
 }
 
 /**
- * Every symbol of a `match` pattern, entered as `'type`: it shadows a builtin of that name but is never trusted as
- * a bound, already-evaluated variable (a pattern also holds constructor names and literals).
+ * Every symbol bound by a `match` pattern (including record puns and default binders), entered as `'type`:
+ * it shadows a builtin of that name without trusting it as a value.
  */
 // local
 function xaoT15PatSyms(p: unknown, shadow: unknown): unknown {
-  if ((pairp(p) && al_eq(head(p), sym("quote")))) {
+  return xaoT15AddTypeSyms(xaoCollectMatchPatVars(p, null), shadow);
+}
+
+/** Marks a list of bound symbols as `'type` in `shadow` for the literal-get pass. */
+// local
+function xaoT15AddTypeSyms(vs: unknown, shadow: unknown): unknown {
+  if ((vs === null)) {
     return shadow;
-  } else if (pairp(p)) {
-    return xaoT15PatSyms(tail(p), xaoT15PatSyms(head(p), shadow));
-  } else if ((al_truthy(xaoNonNilSymP(p)) && (!(al_eq(p, true))))) {
-    return mapPut(shadow, p, sym("type"));
   } else {
+    return xaoT15AddTypeSyms(tail(vs), mapPut(shadow, head(vs), sym("type")));
+  }
+}
+
+/** Marks bound pattern symbols across all clauses of a `match` as `'type` in `shadow`. */
+// local
+function xaoT15ClsPatSyms(cls: unknown, shadow: unknown): unknown {
+  if ((!pairp(cls))) {
     return shadow;
+  } else {
+    const cl = head(cls);
+    return xaoT15ClsPatSyms(tail(cls), (pairp(cl) ? xaoT15PatSyms(head(cl), shadow) : shadow));
   }
 }
 
@@ -1024,7 +1037,7 @@ export function xaoT15BinderNames(e: unknown): unknown {
   } else if (al_truthy(member(head(e), [sym("lambda"), sym("bind"), sym("mv-let")]))) {
     return xaoT15ParamNames(head(tail(e)), null);
   } else if (al_eq(head(e), sym("match"))) {
-    return mapKeys(xaoT15PatSyms(tail(tail(e)), new Map()));
+    return mapKeys(xaoT15ClsPatSyms(tail(tail(e)), new Map()));
   } else {
     return null;
   }
@@ -1210,7 +1223,7 @@ export function xaoT15FormShadow(e: unknown, shadow: unknown): unknown {
       return shadow;
     }
   } else if (al_eq(head(e), sym("match"))) {
-    return xaoT15PatSyms(tail(tail(e)), shadow);
+    return xaoT15ClsPatSyms(tail(tail(e)), shadow);
   } else {
     return shadow;
   }
@@ -1232,7 +1245,11 @@ export function xaoT15LgOpaqueHeadP(h: unknown): boolean {
         sym("import"),
         sym("defvar"),
         sym("defmacro"),
-        sym("recv-match")
+        sym("recv-match"),
+        sym("if-some"),
+        sym("when-some"),
+        sym("if-match"),
+        sym("when-match")
       ]
     ) === null)))
   );

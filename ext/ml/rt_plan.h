@@ -1915,7 +1915,9 @@ static bool rt_plan_create_buf(RtState *st, const char *raw, size_t raw_len,
 }
 
 /* Use the same f32 operation and exceptional-value rules as eager rt_ops: the activations are
- * rt_ops.h's one-lane helpers, equal to a lane of the vector tiles below and of eager EW_UNARY. */
+ * rt_ops.h's one-lane helpers, equal to a lane of the vector tiles below and of eager EW_UNARY.
+ * ReLU decides on the bit pattern (rt_relu_f32 / rt_relu_f64): the old isnan-guarded `a > 0`
+ * select was if-converted into a signaling compare, raising FE_INVALID on a quiet-NaN lane. */
 static inline float rt_cpu_fused_scalar(unsigned code, float a, float b) {
     switch (code) {
         case CF_ADD: return a + b;
@@ -1926,7 +1928,7 @@ static inline float rt_cpu_fused_scalar(unsigned code, float a, float b) {
         case CF_ABS: return fabsf(a);
         case CF_SQRT: return sqrtf(a);
         case CF_RSQRT: return 1.0f / sqrtf(a);
-        case CF_RELU: return isnan(a) ? a : (a > 0.0f ? a : 0.0f);
+        case CF_RELU: return rt_relu_f32(a);
         case CF_EXP: return rt_exp_f32(a);
         case CF_TANH: return rt_tanh_f32(a);
         case CF_SIGMOID: return rt_sigmoid_f32(a);
@@ -1946,7 +1948,7 @@ static inline double rt_cpu_fused_scalar_wide(unsigned code, double a, double b)
         case CF_ABS: return fabs(a);
         case CF_SQRT: return sqrt(a);
         case CF_RSQRT: return 1.0 / sqrt(a);
-        case CF_RELU: return isnan(a) ? a : (a > 0.0 ? a : 0.0);
+        case CF_RELU: return rt_relu_f64(a);
         default: return 0.0;
     }
 }
@@ -1996,10 +1998,8 @@ static inline __m512d rt_cpu_fused_vector_wide(unsigned code, __m512d a, __m512d
             return _mm512_castsi512_pd(_mm512_and_si512(_mm512_castpd_si512(a), _mm512_set1_epi64(INT64_MAX)));
         case CF_SQRT: return _mm512_sqrt_pd(a);
         case CF_RSQRT: return _mm512_div_pd(_mm512_set1_pd(1.0), _mm512_sqrt_pd(a));
-        default: {
-            __m512d zero = _mm512_setzero_pd();
-            return _mm512_mask_mov_pd(zero, _mm512_cmp_pd_mask(a, zero, _CMP_NLE_UQ), a);
-        }
+        /* ReLU keep-mask from the bits: clang lowers _CMP_NLE_UQ to the signaling VCMPNLEPD. */
+        default: return _mm512_maskz_mov_pd(rt_avx512_relu_keep_pd(a), a);
     }
 }
 
@@ -2058,11 +2058,7 @@ static inline void rt_cpu_fused_tiles(const RtCpuFused *p, uint8_t result, int64
                 break;
             case CF_SQRT: CF_TILE_MAP(_mm512_sqrt_ps(a[k])); break;
             case CF_RSQRT: CF_TILE_MAP(_mm512_div_ps(_mm512_set1_ps(1.0f), _mm512_sqrt_ps(a[k]))); break;
-            case CF_RELU: {
-                __m512 zero = _mm512_setzero_ps();
-                CF_TILE_MAP(_mm512_mask_mov_ps(zero, _mm512_cmp_ps_mask(a[k], zero, _CMP_NLE_UQ), a[k]));
-                break;
-            }
+            case CF_RELU: CF_TILE_MAP(_mm512_maskz_mov_ps(rt_avx512_relu_keep_ps(a[k]), a[k])); break;
             default: CF_TILE_MAP(rt_cpu_fused_activation(code, a[k])); break;
         }
 #undef CF_TILE_MAP

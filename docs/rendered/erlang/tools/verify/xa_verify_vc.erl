@@ -3501,11 +3501,14 @@ xan_vc_find_bound_ctor(Sv, St) ->
 xan_pat_wild_like_p(Pat, Vmap) ->
     case ((Pat =:= '_') orelse (Pat =:= 'else') orelse (Pat =:= true)) of
         true -> true;
-        false -> case (is_atom(Pat) andalso (not (Pat =:= nil orelse Pat =:= []))) of
-            true -> (not (maps:is_key(Pat, Vmap) andalso al_null(al_at(maps:get(Pat, Vmap, nil), 2))));
-            false -> case ((is_list(Pat) andalso Pat =/= []) andalso (al_car(Pat) =:= 'or')) of
-                true -> xan_pats_any_wild_like_p(al_cdr(Pat), Vmap);
-                false -> nil
+        false -> case (Pat =:= '__xt18a_end') of
+            true -> nil;
+            false -> case (is_atom(Pat) andalso (not (Pat =:= nil orelse Pat =:= []))) of
+                true -> (not (maps:is_key(Pat, Vmap) andalso al_null(al_at(maps:get(Pat, Vmap, nil), 2))));
+                false -> case ((is_list(Pat) andalso Pat =/= []) andalso (al_car(Pat) =:= 'or')) of
+                    true -> xan_pats_any_wild_like_p(al_cdr(Pat), Vmap);
+                    false -> nil
+                end
             end
         end
     end.
@@ -3526,120 +3529,123 @@ xan_pats_any_wild_like_p(Ps, Vmap) ->
 xan_vc_match_pat(Pat, Sv, Sk0, Env, St, Genv, FromOr, IsTop, TrustInv) ->
     U = xan_utd_p(Sk0),
     Sk = xan_strip_utd(Sk0),
-    case (al_truthy(U) andalso
-        al_truthy(IsTop) andalso
-        (is_list(Sk) andalso Sk =/= []) andalso
-        ((al_car(Sk) =:= data) orelse (al_car(Sk) =:= struct)) andalso
-        al_truthy(xan_pat_wild_like_p(Pat, xan_ge_vmap(Genv)))) of
-        true -> al_cons(nil, ("Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " ++ al_str(Sk)));
-        false -> case (al_truthy(U) andalso ((Pat =:= true) orelse (Pat =:= nil orelse Pat =:= []))) of
-            true -> al_cons(nil, ("Pattern t/nil on an unvalidated value is unmodeled: " ++ al_str(Sk)));
-            false -> case (al_truthy(U) andalso (is_number(Pat) orelse is_list(Pat))) of
-                true -> al_cons(nil, ("Literal pattern on an unvalidated value (payload, element or generic field) is unmodeled: " ++ al_str(Sk)));
-                false -> case (Pat =:= '_') of
-                    true -> al_cons(true, al_vec([[al_cons(Env, St)], nil]));
-                    false -> case al_truthy(xan_name_sym_p(Pat)) of
-                        true -> Vmap = xan_ge_vmap(Genv),
-                        case (maps:is_key(Pat, Vmap) andalso al_null(al_at(maps:get(Pat, Vmap, nil), 2))) of
-                            true ->
-                                case (not ((is_list(Sk) andalso Sk =/= []) andalso
-                                    (al_car(Sk) =:= data) andalso
-                                    (al_car(al_cdr(Sk)) =:= al_at(maps:get(Pat, Vmap, nil), 0)))) of
-                                    true -> al_cons(nil, ("ADT pattern '" ++ al_str(Pat) ++ "' does not match scrutinee type " ++ al_str(Sk)));
-                                    false ->
-                                        Bc = xan_vc_find_bound_ctor(Sv, St),
-                                        case (not (Bc =:= nil orelse Bc =:= [])) of
-                                            true ->
-                                                case (al_car(Bc) =:= Pat) of
-                                                    true -> al_cons(true, al_vec([[al_cons(Env, St)], nil]));
-                                                    false -> al_cons(true, al_vec([nil, [St]]))
-                                                end;
-                                            false ->
-                                                Cr = xan_st_app(St, ("ctor:" ++ al_str(Pat)), al_cons(ctor, Pat), nil, Sk),
-                                                Cid = al_car(Cr),
-                                                S1 = al_cdr(Cr),
-                                                MSt = xan_st_add_teq(S1, Sv, Cid),
-                                                FSt = xan_st_add_tne(S1, Sv, Cid),
-                                                xan_let_ok(
-                                                    (mp(xan_vc_prune_states([MSt], nil)))(fp(xan_vc_prune_states([FSt], nil))),
-                                                    al_cons(true, al_vec([xan_vc_tag_env(Env, mp, nil), fp]))
-                                                )
-                                        end
-                                end;
-                            false -> al_cons(true, al_vec([[al_cons(al_put(Env, Pat, al_cons(Sv, Sk0)), St)], nil]))
-                        end;
-                        false -> case (Pat =:= true) of
-                            true -> case (Sk =:= bool) of
-                                true -> xan_let_ok(
-                                    (mp(xan_vc_prune_states([xan_st_add_teq(St, Sv, xan_st_true_id())], nil)))(fp(xan_vc_prune_states([xan_st_add_tne(St, Sv, xan_st_true_id())], nil))),
-                                    al_cons(true, al_vec([xan_vc_tag_env(Env, mp, nil), fp]))
-                                );
-                                false -> case (al_truthy(IsTop) andalso
-                                    (not al_truthy(FromOr)) andalso
-                                    (is_list(Sk) andalso Sk =/= []) andalso
-                                    (al_car(Sk) =:= data)) of
-                                    true -> al_cons(true, al_vec([[al_cons(Env, St)], nil]));
-                                    false -> xan_err_cat("Pattern 't' is not a valid wildcard for type ", al_str(Sk))
-                                end
+    case al_truthy(xan_t18a_pat_p(Pat)) of
+        true -> xan_t18a_vc_match_pat(Pat, Sv, Sk0, Env, St, Genv, TrustInv);
+        false -> case (al_truthy(U) andalso
+            al_truthy(IsTop) andalso
+            (is_list(Sk) andalso Sk =/= []) andalso
+            ((al_car(Sk) =:= data) orelse (al_car(Sk) =:= struct)) andalso
+            al_truthy(xan_pat_wild_like_p(Pat, xan_ge_vmap(Genv)))) of
+            true -> al_cons(nil, ("Catch-all match arm on an unvalidated ADT/struct value (payload, element or generic field) is unmodeled; match every constructor explicitly: " ++ al_str(Sk)));
+            false -> case (al_truthy(U) andalso ((Pat =:= true) orelse (Pat =:= nil orelse Pat =:= []))) of
+                true -> al_cons(nil, ("Pattern t/nil on an unvalidated value is unmodeled: " ++ al_str(Sk)));
+                false -> case (al_truthy(U) andalso (is_number(Pat) orelse is_list(Pat))) of
+                    true -> al_cons(nil, ("Literal pattern on an unvalidated value (payload, element or generic field) is unmodeled: " ++ al_str(Sk)));
+                    false -> case (Pat =:= '_') of
+                        true -> al_cons(true, al_vec([[al_cons(Env, St)], nil]));
+                        false -> case al_truthy(xan_name_sym_p(Pat)) of
+                            true -> Vmap = xan_ge_vmap(Genv),
+                            case (maps:is_key(Pat, Vmap) andalso al_null(al_at(maps:get(Pat, Vmap, nil), 2))) of
+                                true ->
+                                    case (not ((is_list(Sk) andalso Sk =/= []) andalso
+                                        (al_car(Sk) =:= data) andalso
+                                        (al_car(al_cdr(Sk)) =:= al_at(maps:get(Pat, Vmap, nil), 0)))) of
+                                        true -> al_cons(nil, ("ADT pattern '" ++ al_str(Pat) ++ "' does not match scrutinee type " ++ al_str(Sk)));
+                                        false ->
+                                            Bc = xan_vc_find_bound_ctor(Sv, St),
+                                            case (not (Bc =:= nil orelse Bc =:= [])) of
+                                                true ->
+                                                    case (al_car(Bc) =:= Pat) of
+                                                        true -> al_cons(true, al_vec([[al_cons(Env, St)], nil]));
+                                                        false -> al_cons(true, al_vec([nil, [St]]))
+                                                    end;
+                                                false ->
+                                                    Cr = xan_st_app(St, ("ctor:" ++ al_str(Pat)), al_cons(ctor, Pat), nil, Sk),
+                                                    Cid = al_car(Cr),
+                                                    S1 = al_cdr(Cr),
+                                                    MSt = xan_st_add_teq(S1, Sv, Cid),
+                                                    FSt = xan_st_add_tne(S1, Sv, Cid),
+                                                    xan_let_ok(
+                                                        (mp(xan_vc_prune_states([MSt], nil)))(fp(xan_vc_prune_states([FSt], nil))),
+                                                        al_cons(true, al_vec([xan_vc_tag_env(Env, mp, nil), fp]))
+                                                    )
+                                            end
+                                    end;
+                                false -> al_cons(true, al_vec([[al_cons(al_put(Env, Pat, al_cons(Sv, Sk0)), St)], nil]))
                             end;
-                            false -> case (Pat =:= nil orelse Pat =:= []) of
+                            false -> case (Pat =:= true) of
                                 true -> case (Sk =:= bool) of
                                     true -> xan_let_ok(
-                                        (mp(xan_vc_prune_states([xan_st_add_teq(St, Sv, xan_st_false_id())], nil)))(fp(xan_vc_prune_states([xan_st_add_tne(St, Sv, xan_st_false_id())], nil))),
+                                        (mp(xan_vc_prune_states([xan_st_add_teq(St, Sv, xan_st_true_id())], nil)))(fp(xan_vc_prune_states([xan_st_add_tne(St, Sv, xan_st_true_id())], nil))),
                                         al_cons(true, al_vec([xan_vc_tag_env(Env, mp, nil), fp]))
                                     );
-                                    false -> case al_truthy(xan_list_kind_p(Sk)) of
-                                        true -> Lr = xan_st_vlen(St, Sv),
-                                        Lid = al_car(Lr),
-                                        S1_1 = al_cdr(Lr),
-                                        xan_let_ok(
-                                            (mp(xan_vc_prune_states([xan_st_add_eq_int(S1_1, xan_lin_var(Lid))], nil)))(fp(
-                                                xan_vc_prune_states(
-                                                    [xan_st_add_le(S1_1, xan_lin_add(xan_lin_var_c(Lid, -1), xan_lin_const(1)))],
-                                                    nil
-                                                )
-                                            )),
-                                            al_cons(true, al_vec([xan_vc_tag_env(Env, mp, nil), fp]))
-                                        );
-                                        false -> xan_err_cat("Pattern 'nil' does not match type ", al_str(Sk))
+                                    false -> case (al_truthy(IsTop) andalso
+                                        (not al_truthy(FromOr)) andalso
+                                        (is_list(Sk) andalso Sk =/= []) andalso
+                                        (al_car(Sk) =:= data)) of
+                                        true -> al_cons(true, al_vec([[al_cons(Env, St)], nil]));
+                                        false -> xan_err_cat("Pattern 't' is not a valid wildcard for type ", al_str(Sk))
                                     end
                                 end;
-                                false -> case is_number(Pat) of
-                                    true -> case (not al_truthy(xan_int_k_p(Sk))) of
-                                        true -> al_cons(nil, ("Integer pattern " ++ al_str(Pat) ++ " does not match type " ++ al_str(Sk)));
-                                        false ->
-                                            MSt_1 = xan_st_add_eq_int(St, xan_lin_add(xan_lin_var(Sv), xan_lin_const((0 - Pat)))),
-                                            F1 = xan_st_add_le(St, xan_lin_add(xan_lin_var(Sv), xan_lin_const((1 + (0 - Pat))))),
-                                            F2 = xan_st_add_le(St, xan_lin_add(xan_lin_var_c(Sv, -1), xan_lin_const((Pat + 1)))),
+                                false -> case (Pat =:= nil orelse Pat =:= []) of
+                                    true -> case (Sk =:= bool) of
+                                        true -> xan_let_ok(
+                                            (mp(xan_vc_prune_states([xan_st_add_teq(St, Sv, xan_st_false_id())], nil)))(fp(xan_vc_prune_states([xan_st_add_tne(St, Sv, xan_st_false_id())], nil))),
+                                            al_cons(true, al_vec([xan_vc_tag_env(Env, mp, nil), fp]))
+                                        );
+                                        false -> case al_truthy(xan_list_kind_p(Sk)) of
+                                            true -> Lr = xan_st_vlen(St, Sv),
+                                            Lid = al_car(Lr),
+                                            S1_1 = al_cdr(Lr),
                                             xan_let_ok(
-                                                (mp(xan_vc_prune_states([MSt_1], nil)))(fp(xan_vc_prune_states([F1, F2], nil))),
+                                                (mp(xan_vc_prune_states([xan_st_add_eq_int(S1_1, xan_lin_var(Lid))], nil)))(fp(
+                                                    xan_vc_prune_states(
+                                                        [xan_st_add_le(S1_1, xan_lin_add(xan_lin_var_c(Lid, -1), xan_lin_const(1)))],
+                                                        nil
+                                                    )
+                                                )),
                                                 al_cons(true, al_vec([xan_vc_tag_env(Env, mp, nil), fp]))
-                                            )
+                                            );
+                                            false -> xan_err_cat("Pattern 'nil' does not match type ", al_str(Sk))
+                                        end
                                     end;
-                                    false -> case is_list(Pat) of
-                                        true -> case (not (Sk =:= str)) of
-                                            true -> xan_err_cat("String pattern does not match type ", al_str(Sk));
+                                    false -> case is_number(Pat) of
+                                        true -> case (not al_truthy(xan_int_k_p(Sk))) of
+                                            true -> al_cons(nil, ("Integer pattern " ++ al_str(Pat) ++ " does not match type " ++ al_str(Sk)));
                                             false ->
-                                                Lr_1 = xan_st_lit(St, Pat, str),
-                                                Lid_1 = al_car(Lr_1),
-                                                S1_2 = al_cdr(Lr_1),
+                                                MSt_1 = xan_st_add_eq_int(St, xan_lin_add(xan_lin_var(Sv), xan_lin_const((0 - Pat)))),
+                                                F1 = xan_st_add_le(St, xan_lin_add(xan_lin_var(Sv), xan_lin_const((1 + (0 - Pat))))),
+                                                F2 = xan_st_add_le(St, xan_lin_add(xan_lin_var_c(Sv, -1), xan_lin_const((Pat + 1)))),
                                                 xan_let_ok(
-                                                    (mp(xan_vc_prune_states([xan_st_add_teq(S1_2, Sv, Lid_1)], nil)))(fp(xan_vc_prune_states([xan_st_add_tne(S1_2, Sv, Lid_1)], nil))),
+                                                    (mp(xan_vc_prune_states([MSt_1], nil)))(fp(xan_vc_prune_states([F1, F2], nil))),
                                                     al_cons(true, al_vec([xan_vc_tag_env(Env, mp, nil), fp]))
                                                 )
                                         end;
-                                        false -> case ((is_list(Pat) andalso Pat =/= []) andalso
-                                            al_truthy(xan_proper_list_p(Pat)) andalso
-                                            is_atom(al_car(Pat))) of
-                                            true -> Hd = al_car(Pat),
-                                            case (Hd =:= 'or') of
-                                                true -> xan_vc_match_or_alts(al_cdr(Pat), Sv, Sk0, Env, [St], Genv, TrustInv, nil);
-                                                false -> case maps:is_key(Hd, xan_ge_vmap(Genv)) of
-                                                    true -> xan_vc_match_adt_ctor(Hd, al_cdr(Pat), Sv, Sk, Env, St, Genv, TrustInv);
-                                                    false -> xan_err_cat("Unsupported match pattern: ", al_str(Hd))
-                                                end
+                                        false -> case is_list(Pat) of
+                                            true -> case (not (Sk =:= str)) of
+                                                true -> xan_err_cat("String pattern does not match type ", al_str(Sk));
+                                                false ->
+                                                    Lr_1 = xan_st_lit(St, Pat, str),
+                                                    Lid_1 = al_car(Lr_1),
+                                                    S1_2 = al_cdr(Lr_1),
+                                                    xan_let_ok(
+                                                        (mp(xan_vc_prune_states([xan_st_add_teq(S1_2, Sv, Lid_1)], nil)))(fp(xan_vc_prune_states([xan_st_add_tne(S1_2, Sv, Lid_1)], nil))),
+                                                        al_cons(true, al_vec([xan_vc_tag_env(Env, mp, nil), fp]))
+                                                    )
                                             end;
-                                            false -> al_cons(nil, "Unsupported match pattern")
+                                            false -> case ((is_list(Pat) andalso Pat =/= []) andalso
+                                                al_truthy(xan_proper_list_p(Pat)) andalso
+                                                is_atom(al_car(Pat))) of
+                                                true -> Hd = al_car(Pat),
+                                                case (Hd =:= 'or') of
+                                                    true -> xan_vc_match_or_alts(al_cdr(Pat), Sv, Sk0, Env, [St], Genv, TrustInv, nil);
+                                                    false -> case maps:is_key(Hd, xan_ge_vmap(Genv)) of
+                                                        true -> xan_vc_match_adt_ctor(Hd, al_cdr(Pat), Sv, Sk, Env, St, Genv, TrustInv);
+                                                        false -> xan_err_cat("Unsupported match pattern: ", al_str(Hd))
+                                                    end
+                                                end;
+                                                false -> al_cons(nil, "Unsupported match pattern")
+                                            end
                                         end
                                     end
                                 end
@@ -4215,12 +4221,7 @@ xan_vc_eval_match_clauses_loop(Cls, Sv, Sk, Env, Sts, CovAdts, Genv, ExpK, AccBr
                             MEsts = al_at(mr, 0),
                             FSts = al_at(mr, 1),
                             xan_let_ok(
-                                (gr(
-                                    case al_truthy(Hasg) of
-                                        true -> xan_vc_eval_guard_ests(Guard, MEsts, Genv, nil, nil);
-                                        false -> [true | [MEsts]]
-                                    end
-                                ))(),
+                                (gr(xan_t18a_guard_ests(Hasg, Guard, MEsts, Env, Genv)))(),
                                 begin
                                     RunEsts = al_car(gr),
                                     GfailSts = al_cdr(gr),

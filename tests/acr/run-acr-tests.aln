@@ -115,7 +115,24 @@
          (ms (if (> t1 t0) (/ (- t1 t0) 1000000) 0)))
     (vec (at res 0) (at res 1) (at res 2) ms)))
 
-;; Stage 1: Verify the CLI, runtime/verifier self-tests, and the module-importing jump-table regression.
+;; Compile tests/acr/t_r98_acr_jtbl_restore.aln into an --acr -O2 x86-64 Android object (ACR objects take no
+;; --strict-types), whose compile runs the same post-RA CFG verifier that once rejected its constant-forwarded
+;; jump-table temp restores.
+(def- run-jtbl-android-obj ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str)) -> Tally (!io !fs-ro !exec)
+  (let ((label "compile t_r98_acr_jtbl_restore [x86-64-linux-android --out-obj O2]"))
+    (if (or (null alien-cli) (not (sh/exec-p alien-cli)))
+      (record-skip tly (cat label ": build/alien CLI not found"))
+      (let* ((obj (sh/path-join work-dir "t_r98_acr_jtbl_restore_android.o"))
+             (r (sh/exec-timeout 120 nil
+                  (list alien-cli "--acr" "--compiler" acr-comp "--lib-dir" "lib" "--target" "x86-64-linux-android"
+                        "-O2" "--file" "tests/acr/t_r98_acr_jtbl_restore.aln" "--out-obj" obj)
+                  "")))
+        (if (and (fx= (at r 0) 0) (sh/file-p obj))
+          (record-pass tly label)
+          (record-fail tly label (cat "rc=" (str (at r 0)) " " (short-diag (at r 1) (at r 2)))))))))
+
+;; Stage 1: Verify the CLI, runtime/verifier self-tests, the module-importing jump-table regression and the x86-64
+;; Android object build of the jump-table restore fixture.
 (def- run-stage-selftests ((tly Tally) (acr-comp str) (alien-cli str) (work-dir str) (verbose bool)) -> Tally (!io !fs-ro !exec)
   (let* ((tly1 (cond
                  ((or (null alien-cli) (not (sh/exec-p alien-cli)))
@@ -157,7 +174,8 @@
                    (record-pass tly1 (cat "ACR selftest (xa-acr-selftest-all) [" (str ms) " ms]")))
                  (record-fail tly1 "ACR selftest (xa-acr-selftest-all)"
                    (cat "rc=" (str (at sr 0)) " " (short-diag (at sr 1) (at sr 2)))))))
-    (run-one-lib-fixture-matrix tly2 acr-comp alien-cli work-dir "t_w11a_cfg_http_tls" verbose t)))
+    (run-jtbl-android-obj (run-one-lib-fixture-matrix tly2 acr-comp alien-cli work-dir "t_w11a_cfg_http_tls" verbose t)
+      acr-comp alien-cli work-dir)))
 
 ;; Run scheduler-model-test.aln under alien-run for one optimization tier (O1 or O2).
 (def- run-one-model-tier ((tly Tally) (alien-run str) (stock-comp str) (stock-cli str) (o2-p bool)) -> Tally (!io !fs-ro !exec)
@@ -975,7 +993,8 @@
                                     "t_r12_acr_net_sup_cluster"
                                     "t_w11e_grpc_bidi_health"
                                     "t_w11e_http_pool_psk"
-                                    "t_w11e_raft_wal_membership"))
+                                    "t_w11e_raft_wal_membership"
+                                    "t_r98_acr_jtbl_restore"))
              (strict-p (get opts "strict"))
              (t0 (mk-tally))
              (t1 (run-stage-selftests t0 acr-comp stock-cli work-dir verbose))

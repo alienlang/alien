@@ -1047,7 +1047,9 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             (Nm =:= "rt_b_bits_to_f64") orelse
             (Nm =:= "rt_b_bytes_ascii_upcase") orelse
             (Nm =:= "rt_b_bytes_ascii_downcase") orelse
-            (Nm =:= "rt_b_bytes_keccak_f1600")) of
+            (Nm =:= "rt_b_bytes_keccak_f1600") orelse
+            (Nm =:= "rt_b_bytes_sha512") orelse
+            (Nm =:= "rt_b_bytes_sha384")) of
             true -> 1;
             false -> case ((Nm =:= "rt_b_bytes_u32_at") orelse
                 (Nm =:= "rt_b_bytes_u64_at") orelse

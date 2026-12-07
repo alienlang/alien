@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 175 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -1498,7 +1500,11 @@ def xa_mod_push_clause_bodies(cls, stk):
         return stk
     else:
         cl = head(cls)
-        ns = (xa_rev_prepend(tail(cl), stk) if pairp(cl) else stk)
+        ns = (
+            xa_rev_prepend(tail(cl), xa_rev_prepend(xa_mpat_dflt_exprs(head(cl)), stk))
+            if pairp(cl)
+            else stk
+        )
         return xa_mod_push_clause_bodies(tail(cls), ns)
 
 # Pushes all elements (including improper tails) of a list onto a module-validation stack.
@@ -2525,7 +2531,59 @@ def xa_ta_rw_expr_clauses(cls, isrecv, submap, sdmap, tamap, tlim, kstk):
             pairp(tail(head(cl0)))):
             return xa_ta_rw_expr_eval(nth(1, head(cl0)), submap, sdmap, tamap, tlim, cons([5, None, tail(cls), tail(cl0), isrecv], kstk))
         else:
-            return xa_ta_rw_expr_list(tail(cl0), submap, sdmap, tamap, tlim, cons([4, None, tail(cls), head(cl0), isrecv], kstk))
+            return xa_ta_rw_expr_list(tail(cl0), submap, sdmap, tamap, tlim, cons([4, None, tail(cls), xa_ta_rw_pat(head(cl0), submap, sdmap, tamap, tlim), isrecv], kstk))
+
+# Expands aliases in the typed binders and initializers of an `if-some` / `when-some` binding spec.
+def xa_ta_rw_some_spec(spec, submap, sdmap, tamap, tlim):
+    if (pairp(spec) and symbolp(head(spec))):
+        return cons(head(spec), xa_ta_rw_some_inits(tail(spec), submap, sdmap, tamap, tlim, None))
+    else:
+        return xa_ta_rw_some_ents(spec, submap, sdmap, tamap, tlim, None)
+
+# Rewrites initializer expressions of one binding entry.
+def xa_ta_rw_some_inits(es, submap, sdmap, tamap, tlim, acc):
+    if (pairp(es) is None):
+        return xa_rev_prepend(acc, es)
+    else:
+        return xa_ta_rw_some_inits(tail(es), submap, sdmap, tamap, tlim, cons(xa_ta_rw_expr_eval(head(es), submap, sdmap, tamap, tlim, None), acc))
+
+# Rewrites binding-list entries: typed binder types as types, initializers as expressions.
+def xa_ta_rw_some_ents(bs, submap, sdmap, tamap, tlim, acc):
+    if (pairp(bs) is None):
+        return xa_rev_prepend(acc, bs)
+    else:
+        b = head(bs)
+        nb = (
+            cons(
+                xa_ta_rw_bnd_lhs(b, submap, sdmap, tamap, tlim),
+                xa_ta_rw_some_inits(tail(b), submap, sdmap, tamap, tlim, None)
+            )
+            if pairp(b)
+            else b
+        )
+        return xa_ta_rw_some_ents(tail(bs), submap, sdmap, tamap, tlim, cons(nb, acc))
+
+# Expands aliases in the types of a clause pattern's type patterns and walks its record defaults as expressions.
+def xa_ta_rw_pat(pat, submap, sdmap, tamap, tlim):
+    if (xa_mpat_pslots_p(pat) is None):
+        return pat
+    else:
+        return xa_mpat_pfill(pat, xa_ta_rw_pslots(xa_mpat_pslots(pat), submap, sdmap, tamap, tlim, None))
+
+# Rewrites pattern slots: types through `xa-ta-rw-type`, defaults through `xa-ta-rw-expr-eval`.
+def xa_ta_rw_pslots(slots, submap, sdmap, tamap, tlim, acc):
+    if (slots is None):
+        return reverse(acc)
+    else:
+        s = head(slots)
+        return xa_ta_rw_pslots(tail(slots), submap, sdmap, tamap, tlim, cons(
+            (
+                xa_ta_rw_type(nth(1, s), submap, sdmap, tamap, tlim)
+                if al_equal(head(s), "T")
+                else xa_ta_rw_expr_eval(nth(1, s), submap, sdmap, tamap, tlim, None)
+            ),
+            acc
+        ))
 
 # Rewrites a single `let`/`let*`/`par-let` binding LHS to expand any type alias in `((x T) init)`; a malformed typed
 # binder keeps its extra elements or dotted tail so `xa-mac-rw-bnd-type-in` still rejects it.
@@ -2595,7 +2653,9 @@ def xa_ta_rw_need_expr(x, kind, rest, stk):
             return True
         else:
             hn = str(hd)
-            if al_equal(hn, "__xa_vec_lit"):
+            if al_truthy(xa_str_in(hn, "if-some", "when-some", "if-match", "when-match")):
+                return True
+            elif al_equal(hn, "__xa_vec_lit"):
                 return xa_rw_need_loop(kind, rest, stk, 1)
             elif al_equal(hn, "__xa_setq"):
                 if pairp(args):
@@ -2649,6 +2709,10 @@ def xa_ta_rw_expr_eval(expr, submap, sdmap, tamap, tlim, kstk):
                     return xa_ta_rw_expr_list(nth(4, lh), submap, sdmap, tamap, tlim, cons([1, pfx], kstk))
                 else:
                     return xa_ta_rw_expr_cont(expr, submap, sdmap, tamap, tlim, kstk)
+            elif (al_truthy(xa_str_in(hn, "if-some", "when-some")) and pairp(args)):
+                return xa_ta_rw_expr_list(tail(args), submap, sdmap, tamap, tlim, cons([1, [hd, xa_ta_rw_some_spec(head(args), submap, sdmap, tamap, tlim)]], kstk))
+            elif (al_truthy(xa_str_in(hn, "if-match", "when-match")) and pairp(args)):
+                return xa_ta_rw_expr_list(tail(args), submap, sdmap, tamap, tlim, cons([1, [hd, xa_ta_rw_pat(head(args), submap, sdmap, tamap, tlim)]], kstk))
             elif (al_equal(hn, "mv-let") or al_equal(hn, "bind")):
                 if pairp(args):
                     nps = xa_ta_rw_params(head(args), submap, sdmap, tamap, tlim, None)
@@ -2725,7 +2789,7 @@ def xa_ta_rw_expr_cont(val, submap, sdmap, tamap, tlim, kstk):
                     pairp(tail(head(nxt)))):
                     return xa_ta_rw_expr_eval(nth(1, head(nxt)), submap, sdmap, tamap, tlim, cons([5, ndone, tail(todo), tail(nxt), isrecv], rem))
                 else:
-                    return xa_ta_rw_expr_list(tail(nxt), submap, sdmap, tamap, tlim, cons([4, ndone, tail(todo), head(nxt), isrecv], rem))
+                    return xa_ta_rw_expr_list(tail(nxt), submap, sdmap, tamap, tlim, cons([4, ndone, tail(todo), xa_ta_rw_pat(head(nxt), submap, sdmap, tamap, tlim), isrecv], rem))
         elif al_equal(kind, 5):
             return xa_ta_rw_expr_list(nth(3, fr), submap, sdmap, tamap, tlim, cons([4, nth(1, fr), nth(2, fr), [sym(":after"), val], nth(4, fr)], rem))
         else:

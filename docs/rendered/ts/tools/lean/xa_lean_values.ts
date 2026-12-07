@@ -186,7 +186,9 @@ export function xalAvalOrConds(alts: unknown, sv: unknown, vmap: unknown, smap: 
 
 /** Compiles an Alien `match` pattern into Lean `Option Bool` predicates over the scrutinee (`none` means opaque/unmodelled). */
 export function xalAvalPatConds(pat: unknown, sv: unknown, vmap: unknown, smap: unknown, acc: unknown): unknown {
-  if ((pat === null)) {
+  if (al_truthy(xalT18aPatP(pat))) {
+    return xalT18aPatConds(pat, sv, vmap, smap, acc);
+  } else if ((pat === null)) {
     return cons(("(some (decide (" + sv + " = AVal.nil)))"), acc);
   } else if (al_eq(pat, true)) {
     return cons(("(some (decide (" + sv + " = aTrue)))"), acc);
@@ -280,7 +282,9 @@ export function xalAvalPatVecBinds(pats: unknown, sv: unknown, idx: unknown, vma
  * `xal-mnorm-pat` binds like any variable).
  */
 export function xalAvalPatBinds(pat: unknown, sv: unknown, vmap: unknown, smap: unknown, bnds: unknown, bvs: unknown): unknown {
-  if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
+  if (al_truthy(xalT18aPatP(pat))) {
+    return xalT18aPatBinds(pat, sv, vmap, smap, bnds, bvs);
+  } else if (((pat === null) || al_eq(pat, true) || numberp(pat) || stringp(pat))) {
     return cons(bnds, bvs);
   } else if (symbolp(pat)) {
     if ((al_eq(pat, sym("_")) ||
@@ -569,6 +573,8 @@ export function xalEmitMatchClauses(clauses: unknown, nf: unknown, intVars: unkn
     const sr = xalSplitMatchClause(cl);
     if ((al_at(sr, 0n) === null)) {
       return xalEmitMatchClauses(tail(clauses), nf, intVars, tenv, bvars, isAdt);
+    } else if (al_truthy(xalT18aClauseP(sr))) {
+      return xalT18aEmitClause(sr, tail(clauses), nf, intVars, tenv, bvars, isAdt);
     } else {
       const pat = al_at(sr, 1n);
       const hasg = al_at(sr, 2n);

@@ -3105,10 +3105,11 @@ func xalDupSymFn(sym string) string {
 	return stringDowncase(alSub(sym, func() any { if alTruthy(stringEqAt(sym, 0, "xfn:")) { return 4 }; return 5 }(), alLen(sym)))
 }
 
-// Two definers of one COMDAT symbol must export the same capability and uniqueness masks for it.
+// Two definers of one COMDAT symbol must export the same capability, uniqueness and (Wave-T18) borrow masks for it.
 func xalComdatAgreeP(sym string, a []any, b []any) bool {
 	fn := xalDupSymFn(sym)
-	return (alEqual(alGet(xalUnpackU64Map(alAt(a, 18)), fn), alGet(xalUnpackU64Map(alAt(b, 18)), fn)) &&
+	return (alTruthy(xalT18cComdatBorAgreeP(fn, a, b)) &&
+		alEqual(alGet(xalUnpackU64Map(alAt(a, 18)), fn), alGet(xalUnpackU64Map(alAt(b, 18)), fn)) &&
 		alEqual(alGet(xalUnpackU64Map(alAt(a, 16)), fn), alGet(xalUnpackU64Map(alAt(b, 16)), fn)))
 }
 

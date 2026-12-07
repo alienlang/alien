@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 Pillar A: Deleting an arm of describe is a compile-time error naming the missing atom.
+(type Req (record (:method str) (:path str) (:timeout :opt i64)))
+
+(def describe ((v (or i64 str (? Req)))) -> i64
+  (match v
+    (nil 0)
+    ((: s str) (len s))
+    ((record (:path p) &open) (len p))))
+(def main () (describe nil))

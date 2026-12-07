@@ -540,7 +540,9 @@
   (def- admit-request ((r Runtime) (req wt/WebReq) (env wt/ReqEnv) (body-p bool)) -> Admit (!io !actors)
     (let* ((path (wt/webreq-path req))
            (now (wt/reqenv-now-unix env))
-           (bearer (and (not (asset-path-p path)) (not (equal path "/mvc/stream/grant")) (bearer-path-p r path)))
+           (bearer (and (not (asset-path-p path)) (not (equal path "/mvc/stream/grant"))
+                        (not (equal path "/mvc/stream/snapshot")) (not (equal path "/mvc/stream"))
+                        (bearer-path-p r path)))
            (bpv (if bearer (ctrl/mvc-pre-verify-bearer (runtime-ctrl r) req now) nil)))
       (cond
         ((and bearer (null bpv))
@@ -810,9 +812,10 @@
   (data WorkCmd (WorkReq (ref i64) (head srv/H1Head) (prefix str) (slot i64) (seq i64) (raw str) (ka bool)) (WorkStop))
 
   ;; A worker is retired after this many requests or response bytes, whichever comes first: a fresh worker heap is
-  ;; cheaper than collecting a long-lived one, while the runtime copy into each new worker stays amortized.
+  ;; cheaper than collecting a long-lived one, while the runtime copy into each new worker stays amortized (256 KiB
+  ;; keeps a full 20 KB SSR page from respawning the worker and recopying the runtime every third request).
   (def- WORKER-REQS () -> i64 64)
-  (def- WORKER-BYTES () -> i64 65536)
+  (def- WORKER-BYTES () -> i64 262144)
 
   ;; Serve finite requests for one connection until stopped. Linked to the connection, so a forced stop of the
   ;; connection also cancels an in-flight action; a trapped action is reported, never interpreted as success.

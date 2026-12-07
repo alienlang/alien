@@ -159,7 +159,7 @@ pub fn xa_mod_uses_clauses(cs: Val, bnd: Val, patp: Val, stk: Val) -> Val {
             if pairp(c).is_none() {
                 stk
             } else {
-                xa_mod_uses_push(xa_list_tail_safe(c, 1), (if al_truthy(&(patp)) { xa_mod_uses_pat_names(xa_mod_pat_vars(head(c)), bnd) } else { bnd }), stk)
+                xa_mod_uses_push(xa_list_tail_safe(c, 1), (if al_truthy(&(patp)) { xa_mod_uses_pat_names(xa_mod_pat_vars(head(c)), bnd) } else { bnd }), (if al_truthy(&(patp)) { xa_mod_uses_push(xa_mpat_dflt_exprs(head(c)), bnd, stk) } else { stk }))
             }
         })
     }

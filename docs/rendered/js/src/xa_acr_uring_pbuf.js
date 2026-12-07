@@ -3712,11 +3712,20 @@ function xaAcrUpbOpRoutines() {
       sym("->"),
       [sym("i64")],
       [sym("attrs"), sym("noguard")],
+      [sym("tailcall"), "rt_acr_upb_begin_mode", sym("fd"), 1n]
+    ],
+    [
+      sym("routine"),
+      "rt_acr_upb_begin_mode",
+      [[sym("fd"), sym("i64")], [sym("persist"), sym("i64")]],
+      sym("->"),
+      [sym("i64")],
+      [sym("attrs"), sym("noguard")],
       [sym("if"), [sym("u>="), sym("fd"), 65536n], [sym("ret"), 0n]],
       [sym("call-void"), "rt_acr_reactor_ensure"],
       [
         sym("let"),
-        [[sym("sb"), sym("i64"), [sym("call"), "rt_acr_reactor_lock_route", sym("fd"), 1n]]],
+        [[sym("sb"), sym("i64"), [sym("call"), "rt_acr_reactor_lock_route", sym("fd"), sym("persist")]]],
         [
           sym("if"),
           [sym("=="), [sym("call"), "rt_acr_uring_local_p", sym("sb")], 0n],
@@ -3734,6 +3743,18 @@ function xaAcrUpbOpRoutines() {
         [
           sym("let"),
           [[sym("r"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("sb")], 48n]]],
+          [
+            sym("if"),
+            [
+              sym("and"),
+              [sym("!="), sym("r"), 0n],
+              [sym("=="), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("r")], 216n], 0n],
+              [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 232n], 0n],
+              [sym(">="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 160n], 0n],
+              [sym("!="), [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("r")], 240n], 8192n], 0n]
+            ],
+            [sym("call"), "rt_acr_uring_enable_locked", sym("r")]
+          ],
           [
             sym("if"),
             [
@@ -5787,7 +5808,7 @@ function xaAcrUpbSendRoutines() {
                   [sym("=="), sym("lk"), 0n],
                   [
                     sym("let"),
-                    [[sym("b"), sym("i64"), [sym("call"), "rt_acr_upb_begin", sym("fd")]]],
+                    [[sym("b"), sym("i64"), [sym("call"), "rt_acr_upb_begin_mode", sym("fd"), 2n]]],
                     [
                       sym("if"),
                       [sym("=="), [sym("and"), sym("b"), 1n], 0n],
@@ -6039,7 +6060,7 @@ function xaAcrUpbSendRoutines() {
         ],
         [
           sym("let"),
-          [[sym("sbl"), sym("i64"), [sym("call"), "rt_acr_upb_begin", sym("fd")]]],
+          [[sym("sbl"), sym("i64"), [sym("call"), "rt_acr_upb_begin_mode", sym("fd"), 2n]]],
           [
             sym("if"),
             [sym("=="), [sym("and"), sym("sbl"), 1n], 0n],
@@ -6568,7 +6589,7 @@ function xaAcrUpbZcWriteRoutines() {
                 ],
                 [
                   sym("let"),
-                  [[sym("sb"), sym("i64"), [sym("call"), "rt_acr_upb_begin", sym("fd")]]],
+                  [[sym("sb"), sym("i64"), [sym("call"), "rt_acr_upb_begin_mode", sym("fd"), 2n]]],
                   [
                     sym("if"),
                     [sym("!="), sym("sb"), 0n],
@@ -7802,6 +7823,7 @@ function xaAcrUpbExpectedSigs() {
     ["rt_acr_upb_retire_locked", ["i64", "i64", "i64"], ["i64"]],
     ["rt_acr_upb_test_stat", ["i64"], ["i64"]],
     ["rt_acr_upb_begin", ["i64"], ["i64"]],
+    ["rt_acr_upb_begin_mode", ["i64", "i64"], ["i64"]],
     ["rt_acr_upb_park", ["i64", "i64", "i64"], ["i64"]],
     ["rt_acr_upb_abort_park", ["i64", "i64", "i64"], ["i64"]],
     ["rt_acr_upb_token_locked", ["i64", "i64", "i64"], ["i64"]],

@@ -3438,6 +3438,8 @@ pub fn xan_vc_find_bound_ctor(sv: Val, st: Val) -> Val {
 pub fn xan_pat_wild_like_p(pat: Val, vmap: Val) -> Val {
     if (al_eq(pat, sym("_")) || al_eq(pat, sym("else")) || al_eq(pat, true)) {
         true
+    } else if al_eq(pat, sym("__xt18a_end")) {
+        None
     } else if (symbolp(pat) && (!pat.is_none())) {
         (!(vmap.contains_key(pat) && (al_at(vmap.get(pat), 2)).is_none()))
     } else if (pairp(pat) && al_eq(head(pat), sym("or"))) {
@@ -3464,7 +3466,9 @@ pub fn xan_pats_any_wild_like_p(ps: Val, vmap: Val) -> Val {
 pub fn xan_vc_match_pat(pat: Val, sv: Val, sk0: Val, env: Val, st: Val, genv: Val, from_or: Val, is_top: Val, trust_inv: Val) -> Val {
     let u = xan_utd_p(sk0);
     let sk = xan_strip_utd(sk0);
-    if (al_truthy(&(u)) &&
+    if al_truthy(&(xan_t18a_pat_p(pat))) {
+        xan_t18a_vc_match_pat(pat, sv, sk0, env, st, genv, trust_inv)
+    } else if (al_truthy(&(u)) &&
         al_truthy(&(is_top)) &&
         pairp(sk) &&
         (al_eq(head(sk), sym("data")) || al_eq(head(sk), sym("struct"))) &&
@@ -4168,13 +4172,7 @@ pub fn xan_vc_eval_match_clauses_loop(cls: Val, sv: Val, sk: Val, env: Val, sts:
                     let m_ests = al_at(mr, 0);
                     let f_sts = al_at(mr, 1);
                     xan_let_ok(
-                        (gr(
-                            if al_truthy(&(hasg)) {
-                                xan_vc_eval_guard_ests(guard, m_ests, genv, None, None)
-                            } else {
-                                cons(true, cons(m_ests, None))
-                            }
-                        ))(),
+                        (gr(xan_t18a_guard_ests(hasg, guard, m_ests, env, genv)))(),
                         {
                             let run_ests = head(gr);
                             let gfail_sts = tail(gr);

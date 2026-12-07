@@ -1563,3 +1563,17 @@
                 (xa-be-x64-collect-fn-arities blks (fx+ i 1) n fn-lbl-map (put m1 (nth 0 h) (nth 2 h)))
                 (xa-be-x64-collect-fn-arities blks (fx+ i 1) n fn-lbl-map m1)))
             (xa-be-x64-collect-fn-arities blks (fx+ i 1) n fn-lbl-map m1)))))))
+
+;; Frame facts `fr` for xa-air-ra-resolve-parcopy-fp: nil when the function has SIMD values (their 16-byte XMM moves
+;; go through the frame scratch), else `(list "xmm15")` when the RA target reserves the free FP scratch `xmm15` (SysV
+;; and Android x86-64), or `(list nil)` (Win64, where `xmm15` is callee-saved and only `r11` may break FP cycles).
+(def xa-be-x64-parcopy-fpo (fr)
+  (cond
+    ((xa-be-x64-fr-has-simd fr) nil)
+    ((xa-be-x64-xmm-free-p fr 15) (list "xmm15"))
+    (t (list nil))))
+
+;; Resolves the x86-64 parallel copy `pairs` of a call, entry, result or syscall setup with the frame facts of `fr`, so
+;; its cycles break through registers instead of frame scratch slots (xa-air-ra-resolve-parcopy-fp).
+(def xa-be-x64-resolve-parcopy-fr (pairs fr)
+  (xa-air-ra-resolve-parcopy-fp pairs "r11" (xa-be-x64-parcopy-fpo fr)))

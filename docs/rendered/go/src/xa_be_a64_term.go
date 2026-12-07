@@ -2723,9 +2723,13 @@ func xaBeA64EmitFusedCmpSelect(m any, ins0 any, airFn any, ctx any, st any) any 
 	return xaBeA64EmitSelectCsel(dg, effCc, kt, kf, opT, opF, locMap, vmap, fr, dataMap, st1)
 }
 
-// Match 64-bit `l.shr` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
+// Match 64-bit `l.shr`/`l.sar` by immediate `sh` feeding `l.and` with a low contiguous mask `((1 << w) - 1)` for 1-insn `ubfx`.
 func xaBeA64MatchUbfx(ins0 any, ins1 any, useCntM any, locMap any, vmap any, fr any) any {
-	if (!(alEqual(alStr(xaAirInstOp(ins0)), "l.shr") && alEqual(alStr(xaAirInstOp(ins1)), "l.and"))) {
+	if (!(alTruthy(func() any {
+			o0 := alStr(xaAirInstOp(ins0))
+			return (alEqual(o0, "l.shr") || alEqual(o0, "l.sar"))
+		}()) &&
+		alEqual(alStr(xaAirInstOp(ins1)), "l.and"))) {
 		return nil
 	} else {
 		d0s := xaAirInstDsts(ins0)
@@ -3253,7 +3257,10 @@ func xaBeA64LowerBlkInstsFuse(insts any, i any, n any, bstart any, airFn any, ct
 					st1 := xaBeA64LowerInstOp(ins, ipos, airFn, ctx, st, op0, c0)
 					return xaBeA64LowerBlkInstsOp(insts, alWrap((i + 1)), n, bstart, airFn, ctx, st1, ins1, op1, c01)
 				}
-			} else if ((c20 == 115) && (c21 == 97) && alEqual(op0, "l.shr") && alEqual(op1, "l.and")) {
+			} else if ((c20 == 115) &&
+				(c21 == 97) &&
+				(alEqual(op0, "l.shr") || alEqual(op0, "l.sar")) &&
+				alEqual(op1, "l.and")) {
 				ubM := xaBeA64MatchUbfx(ins, ins1, useCntM, locMap, vmap, fr)
 				if (!(ubM == nil)) {
 					return xaBeA64LowerBlkInsts(

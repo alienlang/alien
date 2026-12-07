@@ -101,12 +101,38 @@
                          (mw/cookiecfg-host cfg) (mw/cookiecfg-tls cfg) age (mw/cookiecfg-same-site cfg))))
          (if (fx> (len payload) 2000) (res/Err "ErrSessionTooLarge") (mw/cookie-seal bounded nonce payload now))))))
 
-  ;; Absence is different from a present but invalid cookie; neither authenticates a mutation.
+  ;; Scan one Cookie header for name=value pairs matching want, rejecting duplicates (cookie tossing).
+  (def- cookie-scan-unique ((s str) (pos i64) (n i64) (want str) (found (? str))) -> (res/Result (? str) str)
+    (if (fx>= pos n)
+      (res/Ok found)
+      (let* ((semi (bytes-find-byte s pos 59))
+             (end (if (fx< semi 0) n semi))
+             (eq0 (bytes-find-byte s pos 61)))
+        (if (and (fx>= eq0 pos) (fx< eq0 end) (equal (wt/trim-ows (sub s pos eq0)) want))
+          (if (not (null found))
+            (res/Err "session: duplicate session cookie")
+            (cookie-scan-unique s (fx+ end 1) n want (wt/trim-ows (sub s (fx+ eq0 1) end))))
+          (cookie-scan-unique s (fx+ end 1) n want found)))))
+
+  ;; Scan all Cookie headers for want: allows H2 split Cookie headers with distinct names, rejects duplicate want.
+  (def- cookie-hdrs-unique ((hs (list str)) (want str) (found (? str))) -> (res/Result (? str) str)
+    (if (null hs)
+      (res/Ok found)
+      (match (cookie-scan-unique (car hs) 0 (len (car hs)) want found)
+        ((res/Err e) (res/Err e))
+        ((res/Ok next) (cookie-hdrs-unique (cdr hs) want next)))))
+
+  ;; Absence is different from a present but invalid or duplicated cookie; neither authenticates a mutation.
+  ;; In non-TLS mode the cookie name is plain `sid` (without `__Host-`), so a sibling subdomain setting a
+  ;; domain-wide `sid` produces a duplicate header that is rejected here (persistent logout / 403 on mutations)
+  ;; rather than silently allowing session fixation; TLS mode uses `__Host-sid` and is immune.
   (def session-read ((cfg mw/CookieCfg) (req wt/WebReq) (now i64)) -> (res/Result (? mvc/SessionData) str)
-    (let ((value (mw/req-cookie-get req (session-cookie-name cfg))))
-      (if (null value) (res/Ok nil)
-        (match (session-cookie-open cfg value now)
-          ((res/Err e) (res/Err e)) ((res/Ok s) (res/Ok s))))))
+    (match (cookie-hdrs-unique (wt/req-headers-all req "cookie") (session-cookie-name cfg) nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok value)
+       (if (null value) (res/Ok nil)
+         (match (session-cookie-open cfg value now)
+           ((res/Err e) (res/Err e)) ((res/Ok s) (res/Ok s)))))))
 
   (def session-cache-private ((resp wt/WebResp)) -> wt/WebResp
     (wt/resp-with-header resp "Cache-Control" "private, no-store"))
@@ -144,11 +170,17 @@
         ((res/Err e) (res/Err e))
         ((res/Ok next) (session-refresh-csrf cfg (rotated-context ctx next))))))
 
+  ;; Validate same-origin Fetch Metadata / Origin headers (at most one of each; never accepts Origin: null).
   (def session-origin-ok-p ((req wt/WebReq) (origin str)) -> bool
-    (let ((o (wt/req-header-get req "origin")) (site (wt/req-header-get req "sec-fetch-site")))
-      (and (or (not (null o)) (not (null site)))
+    (let* ((os (wt/req-headers-all req "origin"))
+           (sites (wt/req-headers-all req "sec-fetch-site"))
+           (o (if (null os) nil (car os)))
+           (site (if (null sites) nil (car sites))))
+      (and (or (null os) (null (cdr os)))
+           (or (null sites) (null (cdr sites)))
+           (or (not (null o)) (not (null site)))
            (or (null site) (equal site "same-origin"))
-           (or (null o) (and (not (equal origin "")) (equal o origin))))))
+           (or (null o) (and (not (equal origin "")) (not (equal o "null")) (equal o origin))))))
 
   (def- csrf-key-and-sid-p ((key str) (sid str)) -> bool
     (and (fx= (len key) 32) (fx> (len sid) 0)))
@@ -176,16 +208,20 @@
       -> (res/Result bool wt/WebErr)
     (if (not (session-origin-ok-p req (sessioncfg-origin cfg)))
       (res/Err (wt/WebErrForbidden "CSRF origin check failed"))
-      (let ((header (wt/req-header-get req "x-csrf-token")))
-        (match (core/rawparams-get-scalar form "_csrf")
-          ((res/Err _) (res/Err (wt/WebErrBadRequest "duplicate CSRF field")))
-          ((res/Ok hidden)
-           (cond
-             ((and (not (null header)) (not (header-token-clean-p header 0)))
-              (res/Err (wt/WebErrBadRequest "malformed X-CSRF-Token")))
-             ((and (not (null header)) (not (null hidden)) (not (equal header hidden)))
-              (res/Err (wt/WebErrBadRequest "conflicting CSRF tokens")))
-             (t
-              (let ((token (or header hidden "")) (key (sessioncfg-csrf-key cfg)) (sid (mvc/sessiondata-sid s)))
-                (if (and (fx= (len token) 86) (csrf-key-and-sid-p key sid) (mw/csrf-verify-token key sid token))
-                  (res/Ok t) (res/Err (wt/WebErrForbidden "CSRF token verification failed"))))))))))))
+      (let* ((headers (wt/req-headers-all req "x-csrf-token"))
+             (dup-hdr (and (not (null headers)) (not (null (cdr headers)))))
+             (header (if (null headers) nil (car headers))))
+        (if dup-hdr
+          (res/Err (wt/WebErrBadRequest "duplicate X-CSRF-Token"))
+          (match (core/rawparams-get-scalar form "_csrf")
+            ((res/Err _) (res/Err (wt/WebErrBadRequest "duplicate CSRF field")))
+            ((res/Ok hidden)
+             (cond
+               ((and (not (null header)) (not (header-token-clean-p header 0)))
+                (res/Err (wt/WebErrBadRequest "malformed X-CSRF-Token")))
+               ((and (not (null header)) (not (null hidden)) (not (equal header hidden)))
+                (res/Err (wt/WebErrBadRequest "conflicting CSRF tokens")))
+               (t
+                (let ((token (or header hidden "")) (key (sessioncfg-csrf-key cfg)) (sid (mvc/sessiondata-sid s)))
+                  (if (and (fx= (len token) 86) (csrf-key-and-sid-p key sid) (mw/csrf-verify-token key sid token))
+                    (res/Ok t) (res/Err (wt/WebErrForbidden "CSRF token verification failed")))))))))))))

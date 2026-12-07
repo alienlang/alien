@@ -2,7 +2,7 @@
 ;;; Runs real pure AlienWeb (radix router, SafeHtml SSR, HS256 JWT + CSRF auth, RFC 7578 multipart
 ;;; upload parser, SSE CDC framing) + real pure AlienDB (MVCC DbEngine, secondary B+Tree/hash indexes,
 ;;; AlienGraph social edges, ADBC v1 checkpoints, ADBW v1 WAL encoding & replay) + live-editable
-;;; backend.aln routes & interactive SQL directly inside browser WebAssembly with zero server!
+;;; backend.aln routes & interactive AlienQL (AQL) directly inside browser WebAssembly with zero server!
 ;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --file ... --out-obj alienpic_backend.wasm
 
 (import result :as res)
@@ -19,7 +19,7 @@
 (import exp.web.upload :as wu)
 (import exp.web.sse :as wsse)
 (import backend_eval :as bev)
-(import backend_sql :as bsql)
+(import backend_aql :as baql)
 
 ;; Fixed 16-byte AlienDB database UUID for the browser playground instance.
 (def- db-uuid () -> str "alienpic-play-01")
@@ -394,13 +394,13 @@
            ((sb2 !strbuf) (strbuf-push-str! sb1 (json/quote-str (car xs)))))
       (strs-to-json (cdr xs) nil sb2))))
 
-;; Serialize a 2D SQL row grid to a JSON array of arrays.
-(def- sql-rows-to-json ((rows (list (list str))) (first bool) (sb !strbuf)) -> str
+;; Serialize a 2D AlienQL row grid to a JSON array of arrays.
+(def- aql-rows-to-json ((rows (list (list str))) (first bool) (sb !strbuf)) -> str
   (if (null rows)
     (strbuf-to-str (strbuf-push-str! sb "]"))
     (let* (((sb1 !strbuf) (if first sb (strbuf-push-str! sb ",")))
            ((sb2 !strbuf) (strbuf-push-str! sb1 (strs-to-json (car rows) t (strbuf-push-str! (strbuf-new 64) "[")))))
-      (sql-rows-to-json (cdr rows) nil sb2))))
+      (aql-rows-to-json (cdr rows) nil sb2))))
 
 ;; Collect display names ("METHOD /path") for custom user routes.
 (def- route-labels-loop ((rs (list bev/UserRoute)) (acc (list str))) -> (list str)
@@ -489,7 +489,7 @@
             (wr/make-routespec "POST" "/api/posts/:id/bookmark" 6)
             (wr/make-routespec "POST" "/api/posts/:id/comments" 7)
             (wr/make-routespec "GET" "/p/:id" 8)
-            (wr/make-routespec "POST" "/api/sql" 9)
+            (wr/make-routespec "POST" "/api/aql" 9)
             (wr/make-routespec "GET" "/api/db/inspect" 10))
       (reverse acc))
     (let ((ur (car user-routes)))
@@ -852,29 +852,33 @@
          (make-resp-envelope 200 "text/html; charset=utf-8" (wh/html-render doc)
            "GET /p/:id" snap g cfg routes "" "" "" ""))))))
 
-;; POST /api/sql: execute interactive SQL query or DML against AlienDB and emit WAL frames.
-(def- handle-sql ((eng dbs/DbEngine) (cfg bev/BackendCfg) (routes (list bev/UserRoute)) (body-raw str)) -> str
+;; POST /api/aql: execute interactive AlienQL (AQL) query or DML against AlienDB and emit WAL frames.
+(def- handle-aql ((eng dbs/DbEngine) (cfg bev/BackendCfg) (routes (list bev/UserRoute)) (body-raw str)) -> str
   (let* ((snap0 (dbs/dbengine-snap eng))
          (prev-lsn (dbs/dbsnap-lsn snap0))
          (pr (json/parse-unique body-raw))
-         (q (if (and (car pr) (mapp (cdr pr))) (json/json-get-str (cdr pr) "sql" "") "")))
-    (match (bsql/run-sql-stmt eng q)
+         (q (if (and (car pr) (mapp (cdr pr))) (json/json-get-str (cdr pr) "aql" "") "")))
+    (match (baql/run-aql-stmt eng q)
       ((res/Err msg)
        (make-resp-envelope 400 "application/json" (cat "{\"ok\":false,\"error\":" (json/quote-str msg) "}")
-         "POST /api/sql" snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
-      ((res/Ok sr)
-       (let* ((snap1 (dbs/dbengine-snap (bsql/sqlres-engine sr)))
+         "POST /api/aql" snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
+      ((res/Ok ar)
+       (let* ((snap1 (dbs/dbengine-snap (baql/aqlres-engine ar)))
               (g1 (build-social-graph snap1))
-              (ops (bsql/sqlres-ops sr))
+              (ops (baql/aqlres-ops ar))
               (ws (if (null ops)
                     (cons "" "")
-                    (encode-wal-and-sse snap1 prev-lsn ops "delta" "{\"type\":\"sql\"}")))
-              (cols-js (strs-to-json (bsql/sqlres-cols sr) t (strbuf-push-str! (strbuf-new 64) "[")))
-              (rows-js (sql-rows-to-json (bsql/sqlres-rows sr) t (strbuf-push-str! (strbuf-new 256) "[")))
+                    (encode-wal-and-sse snap1 prev-lsn ops "delta" "{\"type\":\"aql\"}")))
+              (cols-js (strs-to-json (baql/aqlres-cols ar) t (strbuf-push-str! (strbuf-new 64) "[")))
+              (rows-js (aql-rows-to-json (baql/aqlres-rows ar) t (strbuf-push-str! (strbuf-new 256) "[")))
+              (rp-js (strs-to-json (baql/aqlres-rendered-params ar) t (strbuf-push-str! (strbuf-new 64) "[")))
               (out-js (cat "{\"ok\":true,\"cols\":" cols-js ",\"rows\":" rows-js
-                           ",\"affected\":" (str (bsql/sqlres-affected sr))
-                           ",\"tx_id\":" (str (dbs/dbsnap-tx-id snap1)) "}")))
-         (make-resp-envelope 200 "application/json" out-js "POST /api/sql"
+                           ",\"affected\":" (str (baql/aqlres-affected ar))
+                           ",\"tx_id\":" (str (dbs/dbsnap-tx-id snap1))
+                           ",\"rendered_sql\":" (json/quote-str (baql/aqlres-rendered-sql ar))
+                           ",\"rendered_params\":" rp-js
+                           ",\"explain\":" (json/quote-str (baql/aqlres-explain ar)) "}")))
+         (make-resp-envelope 200 "application/json" out-js "POST /api/aql"
            snap1 g1 cfg routes (car ws) (cdr ws) "" ""))))))
 
 ;; Dispatch a custom user route defined in backend.aln through backend_eval.
@@ -997,14 +1001,14 @@
                      (handle-user-route prog ur pmap qmap "@nova" snap g))))
                 ((fx= rid 9)
                  (let* ((pr (json/parse-unique body))
-                        (q (if (and (car pr) (mapp (cdr pr))) (json/json-get-str (cdr pr) "sql" "") "")))
-                   (if (bsql/sql-is-read-only-p q)
-                     (handle-sql eng cfg routes body)
+                        (q (if (and (car pr) (mapp (cdr pr))) (json/json-get-str (cdr pr) "aql" "") "")))
+                   (if (baql/aql-is-read-only-p q)
+                     (handle-aql eng cfg routes body)
                      (match (check-write-auth cfg auth-h csrf-h csrf-c now-u)
                        ((res/Err msg)
                         (make-resp-envelope 401 "application/json" (cat "{\"error\":" (json/quote-str msg) "}")
                           "auth-rejected" snap g cfg routes "" "" "" ""))
-                       ((res/Ok _user) (handle-sql eng cfg routes body))))))
+                       ((res/Ok _user) (handle-aql eng cfg routes body))))))
                 (t
                  (match (check-write-auth cfg auth-h csrf-h csrf-c now-u)
                    ((res/Err msg)

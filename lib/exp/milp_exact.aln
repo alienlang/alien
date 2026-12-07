@@ -1,7 +1,51 @@
 ;;; Exact signs of finite binary64 dot products used by MILP certificates.
 (module exp.milp_exact
   (import exp.stats_num :as n)
-  (export residual-sign)
+  (export residual-sign residual-within? FarkasCtx make-farkasctx
+          farkas-original? farkas-original-fast? farkas-original-status rationalize-vec)
+
+  ;; Greatest common divisor of positive fixnum denominators.
+  (def- gcd-i64 ((a i64) (b i64)) -> i64
+    (if (fx= b 0) a (gcd-i64 b (fx- a (fx* (fx/ a b) b)))))
+
+  ;; Largest finite absolute entry of d, or -1.0 if any entry is non-finite.
+  (def- max-abs ((d f64-vec) (i i64) (best f64)) -> f64
+    (if (fx= i (len d)) best
+      (let ((v (n/abs (f64-vec-ref d i))))
+        (if (not (n/finite? v)) -1.0 (max-abs d (fx+ i 1) (n/max-f best v))))))
+
+  ;; Continued-fraction best rational convergent p/q to x in [0, 1] with 1 <= q <= max-den.
+  (def- cf-approx ((x f64) (max-den i64) (p0 i64) (q0 i64) (p1 i64) (q1 i64) (steps i64)) -> (values i64 i64)
+    (if (or (not (n/finite? x)) (f64> x 1e15)) (values p1 q1)
+      (let ((a (f64->int x)))
+        (if (and (fx> q1 0) (fx> a (fx/ (fx- max-den q0) q1))) (values p1 q1)
+          (let ((p2 (fx+ (fx* a p1) p0)) (q2 (fx+ (fx* a q1) q0)) (rem (f64- x (f64 a))))
+            (if (or (fx<= steps 1) (f64< rem 1e-12)) (values p2 q2)
+              (cf-approx (f64/ 1.0 rem) max-den p1 q1 p2 q2 (fx- steps 1))))))))
+
+  ;; Scales rationalized entries by the common denominator L, preserving exact original signs.
+  (def- rat-build ((d f64-vec) (ps i64-vec) (qs i64-vec) (lcm i64) (out !f64-vec) (j i64)) -> f64-vec
+    (if (fx= j (len d)) out
+      (let* ((mag (f64 (fx* (fx/ lcm (i64-vec-ref qs j)) (i64-vec-ref ps j))))
+             (v (if (and (f64> mag 0.0) (f64< (f64-vec-ref d j) 0.0)) (f64- 0.0 mag) mag)))
+        (rat-build d ps qs lcm (put out j v) (fx+ j 1)))))
+
+  ;; Collects bounded rational convergents and builds the integer-scaled vector, or nil on LCM overflow past 2^52.
+  (def- rat-collect ((d f64-vec) (mx f64) (max-den i64) (ps !i64-vec) (qs !i64-vec) (j i64) (lcm i64)) -> (? f64-vec)
+    (if (fx= j (len d)) (rat-build d ps qs lcm (f64-vec-make (len d) 0.0) 0)
+      (let ((r (f64/ (n/abs (f64-vec-ref d j)) mx)))
+        (if (f64< r 1e-13)
+          (rat-collect d mx max-den (put ps j 0) (put qs j 1) (fx+ j 1) lcm)
+          (bind ((p i64) (q i64)) (cf-approx r max-den 0 1 1 0 24)
+            (let ((step (fx/ q (gcd-i64 lcm q))))
+              (if (fx> lcm (fx/ 4503599627370496 step)) nil
+                (rat-collect d mx max-den (put ps j p) (put qs j q) (fx+ j 1) (fx* lcm step)))))))))
+
+  ;; Returns an exact integer-valued binary64 multiple of a candidate direction, or nil if no bounded rational fits.
+  (def rationalize-vec ((d f64-vec) (max-den i64)) -> (? f64-vec)
+    (let ((mx (max-abs d 0 0.0)) (w (len d)))
+      (if (or (fx= w 0) (not (f64> mx 0.0))) nil
+        (rat-collect d mx max-den (i64-vec-make w 0) (i64-vec-make w 1) 0 1))))
 
   ;; A signed integer significand times 2^exponent, including subnormals.
   (struct Dyadic (value int) (exponent i64))
@@ -44,4 +88,446 @@
 
   ;; Checks A_i*x - rhs without FP underflow, overflow, or a feasibility tolerance.
   (def residual-sign ((a f64-vec) (x f64-vec) (off i64) (rhs f64)) -> i64
-    (let ((q (exact rhs))) (dot a x off 0 (- 0 (dyadic-value q)) (dyadic-exponent q)))))
+    (let ((q (exact rhs))) (dot a x off 0 (- 0 (dyadic-value q)) (dyadic-exponent q))))
+
+  ;; Exact sum of two dyadic rationals, normalizing exact zeros to exponent 0.
+  (def- dyadic-add ((a Dyadic) (b Dyadic)) -> Dyadic
+    (let ((av (dyadic-value a)) (ae (dyadic-exponent a)) (bv (dyadic-value b)) (be (dyadic-exponent b)))
+      (cond
+        ((= av 0) (if (= bv 0) (make-dyadic 0 0) b))
+        ((= bv 0) a)
+        ((fx= ae be) (let ((s (+ av bv))) (if (= s 0) (make-dyadic 0 0) (make-dyadic s ae))))
+        ((fx< ae be)
+         (let ((s (+ av (* bv (power (fx- be ae) 2 1)))))
+           (if (= s 0) (make-dyadic 0 0) (make-dyadic s ae))))
+        (t (let ((s (+ (* av (power (fx- ae be) 2 1)) bv)))
+             (if (= s 0) (make-dyadic 0 0) (make-dyadic s be)))))))
+
+  ;; Exact product of two dyadic rationals.
+  (def- dyadic-mul ((a Dyadic) (b Dyadic)) -> Dyadic
+    (let ((av (dyadic-value a)) (bv (dyadic-value b)))
+      (if (or (= av 0) (= bv 0)) (make-dyadic 0 0)
+        (make-dyadic (* av bv) (fx+ (dyadic-exponent a) (dyadic-exponent b))))))
+
+  ;; Exact negation of a dyadic rational.
+  (def- dyadic-neg ((a Dyadic)) -> Dyadic
+    (make-dyadic (- 0 (dyadic-value a)) (dyadic-exponent a)))
+
+  ;; Checks A_i*x - rhs <= tol in exact dyadic arithmetic without rounding rhs + tol.
+  (def residual-within? ((a f64-vec) (x f64-vec) (off i64) (rhs f64) (tol f64)) -> bool
+    (let ((init (dyadic-add (dyadic-neg (exact rhs)) (dyadic-neg (exact tol)))))
+      (fx<= (dot a x off 0 (dyadic-value init) (dyadic-exponent init)) 0)))
+
+  ;; Trailing zero bit count of a positive power-of-two fixnum.
+  (def- ctz-pow2 ((m i64) (k i64)) -> i64
+    (if (fx= m 1) k (ctz-pow2 (fxshr m 1) (fx+ k 1))))
+
+  ;; Floor log2 of a positive fixnum.
+  (def- msb-pos ((m i64) (k i64)) -> i64
+    (if (fx<= m 1) k (msb-pos (fxshr m 1) (fx+ k 1))))
+
+  ;; Exact base-2 exponent of a positive binary64 power of two (including subnormals), or nil otherwise.
+  (def- pow2-log2 ((x f64)) -> (? i64)
+    (cond
+      ((f64= x 1.0) 0)
+      ((not (and (n/finite? x) (f64> x 0.0))) nil)
+      (t (let* ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)))
+                (top (bytes-u16-at b 6)) (exp (fxand (fxshr top 4) 2047))
+                (low (fxand (bytes-u56-at b 0) 4503599627370495)))
+           (cond
+             ((fx> (fxand top 32768) 0) nil)
+             ((fx= exp 0)
+              (if (and (fx> low 0) (fx= (fxand low (fx- low 1)) 0)) (fx- (ctz-pow2 low 0) 1074) nil))
+             ((fx= low 0) (fx- exp 1023))
+             (t nil))))))
+
+  ;; Exact floor(log2(x)) of a finite positive binary64, including subnormals.
+  (def- floor-log2 ((x f64)) -> i64
+    (let* ((b (strbuf-to-str (strbuf-push-f64! (strbuf-new 8) x)))
+           (top (bytes-u16-at b 6)) (exp (fxand (fxshr top 4) 2047))
+           (low (fxand (bytes-u56-at b 0) 4503599627370495)))
+      (if (fx= exp 0) (fx- (msb-pos low 0) 1074) (fx- exp 1023))))
+
+  ;; Builds exact nonnegative unscaled row multipliers lambda_r = pi_r / (row_scales[r] * extras[r]).
+  (def- build-lambdas ((pi f64-vec) (row-scales f64-vec) (extras f64-vec) (h i64) (r i64)
+                       (out (!vec Dyadic)) (any-nz bool)) -> (? (vec Dyadic))
+    (if (fx= r h) (if any-nz out nil)
+      (let ((pr (f64-vec-ref pi r)))
+        (cond
+          ((or (not (n/finite? pr)) (f64< pr 0.0)) nil)
+          ((f64= pr 0.0) (build-lambdas pi row-scales extras h (fx+ r 1) out any-nz))
+          (t (let ((e1 (pow2-log2 (f64-vec-ref row-scales r)))
+                   (e2 (pow2-log2 (f64-vec-ref extras r))))
+               (if (or (null e1) (null e2)) nil
+                 (let* ((d (exact pr))
+                        (lam (make-dyadic (dyadic-value d) (fx- (fx- (dyadic-exponent d) e1) e2))))
+                   (build-lambdas pi row-scales extras h (fx+ r 1) (put out r lam) t)))))))))
+
+  ;; Computes exact b' * lambda in dyadic arithmetic.
+  (def- farkas-rhs ((b f64-vec) (lams (vec Dyadic)) (r i64) (acc Dyadic)) -> Dyadic
+    (if (fx= r (len lams)) acc
+      (let ((lr (at lams r)) (br (f64-vec-ref b r)))
+        (farkas-rhs b lams (fx+ r 1)
+          (if (or (= (dyadic-value lr) 0) (f64= br 0.0)) acc (dyadic-add acc (dyadic-mul lr (exact br))))))))
+
+  ;; Computes exact column dot product g_j = sum_r lambda_r * A_{r,j}.
+  (def- farkas-col ((a f64-vec) (lams (vec Dyadic)) (w i64) (j i64) (r i64) (acc Dyadic)) -> Dyadic
+    (if (fx= r (len lams)) acc
+      (let ((lr (at lams r)) (arj (f64-vec-ref a (fx+ (fx* r w) j))))
+        (farkas-col a lams w j (fx+ r 1)
+          (if (or (= (dyadic-value lr) 0) (f64= arj 0.0)) acc (dyadic-add acc (dyadic-mul lr (exact arj))))))))
+
+  ;; Checks box-bound dual feasibility and accumulates b'lambda - sum_j g_j * bound_j < 0 exactly.
+  (def- farkas-check-cols ((a f64-vec) (lo (vec (? f64))) (hi (vec (? f64))) (lams (vec Dyadic))
+                           (w i64) (j i64) (acc Dyadic)) -> bool
+    (if (fx= j w) (< (dyadic-value acc) 0)
+      (let* ((g (farkas-col a lams w j 0 (make-dyadic 0 0))) (gv (dyadic-value g)))
+        (cond
+          ((= gv 0) (farkas-check-cols a lo hi lams w (fx+ j 1) acc))
+          ((> gv 0)
+           (let ((lj (at lo j)))
+             (if (null lj) nil
+               (farkas-check-cols a lo hi lams w (fx+ j 1)
+                 (if (f64= lj 0.0) acc (dyadic-add acc (dyadic-mul (dyadic-neg g) (exact lj))))))))
+          (t (let ((uj (at hi j)))
+               (if (null uj) nil
+                 (farkas-check-cols a lo hi lams w (fx+ j 1)
+                   (if (f64= uj 0.0) acc (dyadic-add acc (dyadic-mul (dyadic-neg g) (exact uj))))))))))))
+
+  ;; Absolute value of an arbitrary-precision integer.
+  (def- abs-int ((x int)) -> int
+    (if (< x 0) (- 0 x) x))
+
+  ;; Maximum allowed intermediate integer magnitude (2^4096) during exact Farkas repair.
+  (def- max-repair-int () -> int
+    (power 4096 2 1))
+
+  ;; True when |x| fits within the exact repair bit-width cap.
+  (def- within-cap? ((x int) (cap int)) -> bool
+    (not (> (abs-int x) cap)))
+
+  ;; Collects column indices where A'lambda violates a missing lower or upper box bound.
+  (def- offending-cols ((a f64-vec) (lo (vec (? f64))) (hi (vec (? f64))) (lams (vec Dyadic))
+                        (w i64) (j i64) (acc (list i64))) -> (list i64)
+    (if (fx= j w) (reverse acc)
+      (let* ((gv (dyadic-value (farkas-col a lams w j 0 (make-dyadic 0 0))))
+             (bad (or (and (> gv 0) (null (at lo j))) (and (< gv 0) (null (at hi j))))))
+        (offending-cols a lo hi lams w (fx+ j 1) (if bad (cons j acc) acc)))))
+
+  ;; True when x appears in xs.
+  (def- in-list-i64? ((x i64) (xs (list i64))) -> bool
+    (and (not (null xs)) (or (fx= x (car xs)) (in-list-i64? x (cdr xs)))))
+
+  ;; Appends any indices from more not already present in base.
+  (def- merge-cols ((base (list i64)) (more (list i64))) -> (list i64)
+    (if (null more) base
+      (merge-cols (if (in-list-i64? (car more) base) base (append base (list (car more)))) (cdr more))))
+
+  ;; Finds (min . max) dyadic exponents among nonzero multipliers for spread checking and integer shifting.
+  (def- lam-exp-range ((lams (vec Dyadic)) (r i64) (lo i64) (hi i64) (found bool)) -> (pair i64 i64)
+    (if (fx= r (len lams)) (if found (cons lo hi) (cons 0 0))
+      (let ((d (at lams r)))
+        (if (= (dyadic-value d) 0) (lam-exp-range lams (fx+ r 1) lo hi found)
+          (let ((e (dyadic-exponent d)))
+            (lam-exp-range lams (fx+ r 1)
+              (if (or (not found) (fx< e lo)) e lo)
+              (if (or (not found) (fx> e hi)) e hi) t))))))
+
+  ;; Finds (min . max) binary exponents of nonzero entries in column j across rows 0..h-1.
+  (def- col-exp-range ((a f64-vec) (w i64) (h i64) (j i64) (r i64) (lo i64) (hi i64) (found bool)) -> (pair i64 i64)
+    (if (fx= r h) (if found (cons lo hi) (cons 0 0))
+      (let ((v (n/abs (f64-vec-ref a (fx+ (fx* r w) j)))))
+        (if (f64= v 0.0) (col-exp-range a w h j (fx+ r 1) lo hi found)
+          (let ((e (floor-log2 v)))
+            (col-exp-range a w h j (fx+ r 1)
+              (if (or (not found) (fx< e lo)) e lo)
+              (if (or (not found) (fx> e hi)) e hi) t))))))
+
+  ;; True when every column in ucols has nonzero coefficient binary-exponent spread within 256 bits.
+  (def- col-spread-ok? ((a f64-vec) (w i64) (h i64) (ucols (list i64))) -> bool
+    (if (null ucols) t
+      (let ((rg (col-exp-range a w h (car ucols) 0 0 0 nil)))
+        (and (fx<= (fx- (cdr rg) (car rg)) 256) (col-spread-ok? a w h (cdr ucols))))))
+
+  ;; Minimum exact dyadic exponent among nonzero entries in column j for exact integer row scaling.
+  (def- col-min-dexp ((a f64-vec) (w i64) (h i64) (j i64) (r i64) (best i64) (found bool)) -> i64
+    (if (fx= r h) (if found best 0)
+      (let ((v (f64-vec-ref a (fx+ (fx* r w) j))))
+        (if (f64= v 0.0) (col-min-dexp a w h j (fx+ r 1) best found)
+          (let ((e (dyadic-exponent (exact v))))
+            (col-min-dexp a w h j (fx+ r 1) (if (or (not found) (fx< e best)) e best) t))))))
+
+  ;; Shifts nonnegative dyadic multipliers by -sh into exact integers.
+  (def- lams->ints ((lams (vec Dyadic)) (sh i64) (r i64) (out (!vec int))) -> (vec int)
+    (if (fx= r (len lams)) out
+      (let* ((d (at lams r)) (v (dyadic-value d)))
+        (lams->ints lams sh (fx+ r 1)
+          (if (= v 0) out (put out r (* v (power (fx- (dyadic-exponent d) sh) 2 1))))))))
+
+  ;; Fills one shifted exact-integer row [A_j^T * 2^(-min-e) | -g_j * 2^(-min-e)] of the repair system.
+  (def- fill-bareiss-row ((a f64-vec) (sints (vec int)) (w i64) (h i64) (t0 i64) (j i64) (min-e i64)
+                          (r i64) (rhs int) (mat (!vec int))) -> (!vec int)
+    (let ((cols (fx+ h 1)))
+      (if (fx= r h) (put mat (fx+ (fx* t0 cols) h) rhs)
+        (let ((v (f64-vec-ref a (fx+ (fx* r w) j))))
+          (if (f64= v 0.0)
+            (fill-bareiss-row a sints w h t0 j min-e (fx+ r 1) rhs mat)
+            (let* ((d (exact v)) (iv (* (dyadic-value d) (power (fx- (dyadic-exponent d) min-e) 2 1))))
+              (fill-bareiss-row a sints w h t0 j min-e (fx+ r 1) (- rhs (* iv (at sints r)))
+                (put mat (fx+ (fx* t0 cols) r) iv))))))))
+
+  ;; Builds the exact u x (h + 1) integer repair matrix for ucols with per-column power-of-two shifts.
+  (def- build-bareiss-mat ((a f64-vec) (sints (vec int)) (w i64) (h i64) (ucols (list i64)) (t0 i64)
+                           (mat (!vec int))) -> (!vec int)
+    (if (null ucols) mat
+      (let* ((j (car ucols)) (min-e (col-min-dexp a w h j 0 0 nil)))
+        (build-bareiss-mat a sints w h (cdr ucols) (fx+ t0 1)
+          (fill-bareiss-row a sints w h t0 j min-e 0 0 mat)))))
+
+  ;; Selects the best unused support column maximizing |M[t0, r] * sints[r]| for row t0.
+  (def- pick-piv-support ((mat (vec int)) (sints (vec int)) (used u8-vec) (h i64) (t0 i64) (r i64)
+                          (best-r i64) (best-w int)) -> i64
+    (if (fx= r h) best-r
+      (let* ((cols (fx+ h 1)) (lr (at sints r)) (m (at mat (fx+ (fx* t0 cols) r))))
+        (if (or (fx= (at used r) 1) (= lr 0) (= m 0))
+          (pick-piv-support mat sints used h t0 (fx+ r 1) best-r best-w)
+          (let ((wt (* (abs-int m) lr)))
+            (if (or (fx< best-r 0) (> wt best-w))
+              (pick-piv-support mat sints used h t0 (fx+ r 1) r wt)
+              (pick-piv-support mat sints used h t0 (fx+ r 1) best-r best-w)))))))
+
+  ;; Fallback pivot selector over unused non-support columns preferring positive delta_r = rhs / M[t0, r].
+  (def- pick-piv-other ((mat (vec int)) (sints (vec int)) (used u8-vec) (h i64) (t0 i64) (r i64)
+                        (rhs int) (best-r i64) (best-pos bool) (best-m int)) -> i64
+    (if (fx= r h) best-r
+      (let* ((cols (fx+ h 1)) (lr (at sints r)) (m (at mat (fx+ (fx* t0 cols) r))))
+        (if (or (fx= (at used r) 1) (not (= lr 0)) (= m 0))
+          (pick-piv-other mat sints used h t0 (fx+ r 1) rhs best-r best-pos best-m)
+          (let* ((am (abs-int m))
+                 (pos (or (= rhs 0) (> (* rhs m) 0)))
+                 (better (or (fx< best-r 0)
+                           (and pos (not best-pos))
+                           (and (eq pos best-pos) (> am best-m)))))
+            (pick-piv-other mat sints used h t0 (fx+ r 1) rhs
+              (if better r best-r) (if better pos best-pos) (if better am best-m)))))))
+
+  ;; Copies src into a fresh unique vector for in-place Bareiss elimination on one pivot step.
+  (def- copy-int-vec ((src (vec int)) (i i64) (out (!vec int))) -> (!vec int)
+    (if (fx= i (len src)) out (copy-int-vec src (fx+ i 1) (put out i (at src i)))))
+
+  ;; Applies one fraction-free Bareiss row update in place, setting the overflow sentinel if any entry exceeds cap.
+  (def- bareiss-elim-cols ((mat (!vec int)) (dst i64) (src i64) (used u8-vec) (h i64) (flag i64) (c i64)
+                          (piv int) (fac int) (prev int) (cap int)) -> (!vec int)
+    (cond
+      ((fx> c h) mat)
+      ((and (fx< c h) (fx= (at used c) 1))
+       (bareiss-elim-cols mat dst src used h flag (fx+ c 1) piv fac prev cap))
+      (t
+       (let* ((dc (at mat (fx+ dst c))) (sc (at mat (fx+ src c)))
+              (nv (/ (- (* piv dc) (* fac sc)) prev)))
+         (if (not (within-cap? nv cap)) (put mat flag 1)
+           (bareiss-elim-cols (put mat (fx+ dst c) nv) dst src used h flag (fx+ c 1) piv fac prev cap))))))
+
+  ;; Eliminates column pc from all rows i > t0 using fraction-free Bareiss updates, stopping on cap overflow.
+  (def- bareiss-elim-rows ((mat (!vec int)) (used u8-vec) (u i64) (h i64) (flag i64) (t0 i64) (pc i64) (i i64)
+                          (piv int) (prev int) (cap int)) -> (vec int)
+    (if (or (fx= i u) (not (= (at mat flag) 0))) mat
+      (let* ((cols (fx+ h 1)) (fac (at mat (fx+ (fx* i cols) pc)))
+             ((m1 (!vec int)) (bareiss-elim-cols mat (fx* i cols) (fx* t0 cols) used h flag 0 piv fac prev cap)))
+        (bareiss-elim-rows m1 used u h flag t0 pc (fx+ i 1) piv prev cap))))
+
+  ;; Outcome of forward fraction-free Bareiss elimination: upper-triangular system, entry-cap hit, or non-cap failure.
+  (data BareissRes (BareissOk (mat (vec int)) (pivs i64-vec) (det int)) (BareissCap) (BareissFail))
+
+  ;; Outcome of exact Cramer back-substitution: scaled delta vector, entry-cap hit, or non-cap failure.
+  (data BacksubRes (BacksubOk (ys (vec int))) (BacksubCap) (BacksubFail))
+
+  ;; Runs forward fraction-free Bareiss elimination with entry bit-width cap, returning the reduced system or cap/fail status.
+  (def- bareiss-solve ((mat (vec int)) (sints (vec int)) (used u8-vec) (pivs i64-vec)
+                       (u i64) (h i64) (flag i64) (t0 i64) (prev int) (cap int)) -> BareissRes
+    (if (fx= t0 u) (BareissOk mat pivs prev)
+      (let* ((cols (fx+ h 1)) (rhs (at mat (fx+ (fx* t0 cols) h)))
+             (p1 (pick-piv-support mat sints used h t0 0 -1 0))
+             (pc (if (fx>= p1 0) p1 (pick-piv-other mat sints used h t0 0 rhs -1 nil 0))))
+        (cond
+          ((fx< pc 0)
+           (if (not (= rhs 0)) (BareissFail)
+             (bareiss-solve mat sints used (put pivs t0 -1) u h flag (fx+ t0 1) prev cap)))
+          (t (let* ((piv (at mat (fx+ (fx* t0 cols) pc)))
+                    (used1 (put used pc 1))
+                    (m1 (bareiss-elim-rows (copy-int-vec mat 0 (vec-make (len mat) 0))
+                          used1 u h flag t0 pc (fx+ t0 1) piv prev cap)))
+               (if (not (= (at m1 flag) 0)) (BareissCap)
+                 (bareiss-solve m1 sints used1 (put pivs t0 pc) u h flag (fx+ t0 1) piv cap))))))))
+
+  ;; Computes sum_{k > t0} M[t0, pivs[k]] * ys[pivs[k]] for exact Cramer back-substitution.
+  (def- backsub-dot ((mat (vec int)) (pivs i64-vec) (u i64) (cols i64) (t0 i64) (k i64)
+                     (ys (vec int)) (acc int)) -> int
+    (if (fx= k u) acc
+      (let ((pk (i64-vec-ref pivs k)))
+        (if (fx< pk 0) (backsub-dot mat pivs u cols t0 (fx+ k 1) ys acc)
+          (backsub-dot mat pivs u cols t0 (fx+ k 1) ys
+            (+ acc (* (at mat (fx+ (fx* t0 cols) pk)) (at ys pk))))))))
+
+  ;; Solves the upper-triangular Bareiss system for det * delta as exact integers, aborting on cap overflow.
+  (def- bareiss-backsub ((mat (vec int)) (pivs i64-vec) (u i64) (h i64) (det int) (cap int)
+                         (t0 i64) (ys (vec int))) -> BacksubRes
+    (if (fx< t0 0) (BacksubOk ys)
+      (let ((pc (i64-vec-ref pivs t0)))
+        (if (fx< pc 0) (bareiss-backsub mat pivs u h det cap (fx- t0 1) ys)
+          (let* ((cols (fx+ h 1)) (off (fx* t0 cols)) (piv (at mat (fx+ off pc)))
+                 (acc (- (* det (at mat (fx+ off h))) (backsub-dot mat pivs u cols t0 (fx+ t0 1) ys 0))))
+            (if (not (= (mod acc piv) 0)) (BacksubFail)
+              (let ((yk (/ acc piv)))
+                (if (not (within-cap? yk cap)) (BacksubCap)
+                  (bareiss-backsub mat pivs u h det cap (fx- t0 1) (put ys pc yk))))))))))
+
+  ;; Combines |det| * sints + sign(det) * ys into nonnegative integer dyadic multipliers, or nil if any goes negative.
+  (def- apply-bareiss-deltas ((sints (vec int)) (ys (vec int)) (det int) (h i64) (r i64)
+                              (out (!vec Dyadic)) (any-nz bool)) -> (? (vec Dyadic))
+    (if (fx= r h) (if any-nz out nil)
+      (let* ((dpos (abs-int det))
+             (v (if (< det 0) (- (* dpos (at sints r)) (at ys r)) (+ (* dpos (at sints r)) (at ys r)))))
+        (if (< v 0) nil
+          (apply-bareiss-deltas sints ys det h (fx+ r 1) (put out r (make-dyadic v 0)) (or any-nz (> v 0)))))))
+
+  ;; Attempts bounded fraction-free active-set repair of lams, returning 'certified, 'spread-cap, 'entry-cap, or 'failed.
+  (def- farkas-repair-loop ((a f64-vec) (b f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+                            (sints (vec int)) (w i64) (h i64) (ucols (list i64)) (left i64) (cap int)) -> sym
+    (let ((u (length ucols)))
+      (cond
+        ((or (fx= left 0) (fx= u 0) (fx> u 16)) 'failed)
+        ((not (col-spread-ok? a w h ucols)) 'spread-cap)
+        (t (let* ((flag (fx* u (fx+ h 1)))
+                  (mat0 (build-bareiss-mat a sints w h ucols 0 (vec-make (fx+ flag 1) 0))))
+             (match (bareiss-solve mat0 sints (u8-vec-make h 0) (i64-vec-make u -1) u h flag 0 1 cap)
+               ((BareissCap) 'entry-cap)
+               ((BareissFail) 'failed)
+               ((BareissOk mat pivs det)
+                (match (bareiss-backsub mat pivs u h det cap (fx- u 1) (vec-make h 0))
+                  ((BacksubCap) 'entry-cap)
+                  ((BacksubFail) 'failed)
+                  ((BacksubOk ys)
+                   (let ((nlams (apply-bareiss-deltas sints ys det h 0 (vec-make h (make-dyadic 0 0)) nil)))
+                     (cond
+                       ((null nlams) 'failed)
+                       ((farkas-check-cols a lo hi nlams w 0 (farkas-rhs b nlams 0 (make-dyadic 0 0))) 'certified)
+                       (t (let* ((more (offending-cols a lo hi nlams w 0 nil))
+                                 (next (merge-cols ucols more)))
+                            (if (fx<= (length next) u) 'failed
+                              (farkas-repair-loop a b lo hi sints w h next (fx- left 1) cap)))))))))))))))
+
+  ;; Attempts bounded exact nullspace repair on lams when FP roundoff left nonzero entries on unbounded columns.
+  (def- farkas-repair-exact ((a f64-vec) (b f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+                             (lams (vec Dyadic)) (w i64) (h i64)) -> sym
+    (if (fx> h 64) 'failed
+      (let* ((bad (offending-cols a lo hi lams w 0 nil))
+             (lr (lam-exp-range lams 0 0 0 nil)))
+        (cond
+          ((or (null bad) (fx> (length bad) 16)) 'failed)
+          ((or (fx> (fx- (cdr lr) (car lr)) 256) (not (col-spread-ok? a w h bad))) 'spread-cap)
+          (t (let ((sints (lams->ints lams (car lr) 0 (vec-make h 0))))
+               (farkas-repair-loop a b lo hi sints w h bad 6 (max-repair-int))))))))
+
+  ;; Verifies one exact nonnegative multiplier vector pi directly against original (A, b, lo, hi) without repair.
+  (def- farkas-direct-one ((a f64-vec) (b f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+                           (row-scales f64-vec) (extras f64-vec) (pi f64-vec)) -> bool
+    (let ((h (len b)) (w (len lo)))
+      (if (or (fx= h 0) (fx< (len pi) h)) nil
+        (let ((lams (build-lambdas pi row-scales extras h 0 (vec-make h (make-dyadic 0 0)) nil)))
+          (and (not (null lams))
+            (farkas-check-cols a lo hi lams w 0 (farkas-rhs b lams 0 (make-dyadic 0 0))))))))
+
+  ;; Copies the first h entries of pi into a fresh vector for rationalization.
+  (def- slice-f64 ((v f64-vec) (h i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i h) out (slice-f64 v h (fx+ i 1) (put out i (f64-vec-ref v i)))))
+
+  ;; Finds the maximum base-2 exponent among positive unscaled multipliers lambda_r, or nil if invalid/all zero.
+  (def- max-lam-exp ((pi f64-vec) (row-scales f64-vec) (extras f64-vec) (h i64) (r i64)
+                     (best i64) (found bool)) -> (? i64)
+    (if (fx= r h) (if found best nil)
+      (let ((pr (f64-vec-ref pi r)))
+        (cond
+          ((or (not (n/finite? pr)) (f64< pr 0.0)) nil)
+          ((f64= pr 0.0) (max-lam-exp pi row-scales extras h (fx+ r 1) best found))
+          (t (let ((e1 (pow2-log2 (f64-vec-ref row-scales r)))
+                   (e2 (pow2-log2 (f64-vec-ref extras r))))
+               (if (or (null e1) (null e2)) nil
+                 (let ((e (fx- (fx- (floor-log2 pr) e1) e2)))
+                   (max-lam-exp pi row-scales extras h (fx+ r 1) (if (or (not found) (fx> e best)) e best) t)))))))))
+
+  ;; Normalizes unscaled lambda_r by 2^(-max-e) into a representable f64 vector for cross-scale rationalization.
+  (def- build-lam-norm ((pi f64-vec) (row-scales f64-vec) (extras f64-vec) (h i64) (max-e i64)
+                        (r i64) (out !f64-vec)) -> f64-vec
+    (if (fx= r h) out
+      (let ((pr (f64-vec-ref pi r)))
+        (if (not (f64> pr 0.0)) (build-lam-norm pi row-scales extras h max-e (fx+ r 1) out)
+          (let ((e1 (pow2-log2 (f64-vec-ref row-scales r))) (e2 (pow2-log2 (f64-vec-ref extras r))))
+            (if (or (null e1) (null e2)) (build-lam-norm pi row-scales extras h max-e (fx+ r 1) out)
+              (let ((shift (fx- 0 (fx+ (fx+ e1 e2) max-e))))
+                (build-lam-norm pi row-scales extras h max-e (fx+ r 1) (put out r (n/scale2 pr shift))))))))))
+
+  ;; Original unshifted node LP data and row power-of-two scales for exact Farkas verification.
+  (struct FarkasCtx (a f64-vec) (b f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+    (row-scales f64-vec) (extras f64-vec))
+
+  ;; Direct exact Farkas checks on pi and its bounded/cross-scale rationalizations without nullspace repair.
+  (def farkas-original-fast? ((ctx FarkasCtx) (pi f64-vec)) -> bool
+    (let* ((a (farkasctx-a ctx)) (b (farkasctx-b ctx)) (lo (farkasctx-lo ctx)) (hi (farkasctx-hi ctx))
+           (row-scales (farkasctx-row-scales ctx)) (extras (farkasctx-extras ctx)) (h (len b)))
+      (cond
+        ((or (fx= h 0) (fx< (len pi) h)) nil)
+        ((farkas-direct-one a b lo hi row-scales extras pi) t)
+        (t (let* ((p0 (slice-f64 pi h 0 (f64-vec-make h 0.0)))
+                  (r1 (rationalize-vec p0 1000)))
+             (if (and (not (null r1)) (farkas-direct-one a b lo hi row-scales extras r1)) t
+               (let ((r2 (rationalize-vec p0 1000000)))
+                 (if (and (not (null r2)) (farkas-direct-one a b lo hi row-scales extras r2)) t
+                   (let ((me (max-lam-exp p0 row-scales extras h 0 0 nil)))
+                     (if (null me) nil
+                       (let* ((ln (build-lam-norm p0 row-scales extras h me 0 (f64-vec-make h 0.0)))
+                              (ones (f64-vec-make h 1.0))
+                              (q1 (rationalize-vec ln 1000)))
+                         (if (and (not (null q1)) (farkas-direct-one a b lo hi ones ones q1)) t
+                           (let ((q2 (rationalize-vec ln 1000000)))
+                             (and (not (null q2)) (farkas-direct-one a b lo hi ones ones q2)))))))))))))))
+
+  ;; Attempts bounded fraction-free exact repair on one candidate multiplier vector pi.
+  (def- farkas-repair-one ((a f64-vec) (b f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+                           (row-scales f64-vec) (extras f64-vec) (pi f64-vec)) -> sym
+    (let ((h (len b)) (w (len lo)))
+      (if (or (fx= h 0) (fx< (len pi) h)) 'failed
+        (let ((lams (build-lambdas pi row-scales extras h 0 (vec-make h (make-dyadic 0 0)) nil)))
+          (if (null lams) 'failed (farkas-repair-exact a b lo hi lams w h))))))
+
+  ;; Combines two non-certified repair outcomes, preserving entry-cap over spread-cap over failed.
+  (def- merge-repair-status ((s1 sym) (s2 sym)) -> sym
+    (cond
+      ((or (eq s1 'entry-cap) (eq s2 'entry-cap)) 'entry-cap)
+      ((or (eq s1 'spread-cap) (eq s2 'spread-cap)) 'spread-cap)
+      (t 'failed)))
+
+  ;; Certifies infeasibility against the original unshifted node LP, returning 'certified, 'spread-cap, 'entry-cap, or 'failed.
+  (def farkas-original-status ((ctx FarkasCtx) (pi f64-vec)) -> sym
+    (if (farkas-original-fast? ctx pi) 'certified
+      (let* ((a (farkasctx-a ctx)) (b (farkasctx-b ctx)) (lo (farkasctx-lo ctx)) (hi (farkasctx-hi ctx))
+             (row-scales (farkasctx-row-scales ctx)) (extras (farkasctx-extras ctx)) (h (len b)))
+        (if (or (fx= h 0) (fx< (len pi) h)) 'failed
+          (let ((s1 (farkas-repair-one a b lo hi row-scales extras pi)))
+            (if (eq s1 'certified) 'certified
+              (let* ((p0 (slice-f64 pi h 0 (f64-vec-make h 0.0)))
+                     (r1 (rationalize-vec p0 1000))
+                     (s2 (if (null r1) 'failed (farkas-repair-one a b lo hi row-scales extras r1))))
+                (if (eq s2 'certified) 'certified
+                  (let* ((st (merge-repair-status s1 s2))
+                         (me (max-lam-exp p0 row-scales extras h 0 0 nil)))
+                    (if (null me) st
+                      (let* ((ln (build-lam-norm p0 row-scales extras h me 0 (f64-vec-make h 0.0)))
+                             (ones (f64-vec-make h 1.0))
+                             (q1 (rationalize-vec ln 1000))
+                             (s3 (if (null q1) 'failed (farkas-repair-one a b lo hi ones ones q1))))
+                        (if (eq s3 'certified) 'certified (merge-repair-status st s3)))))))))))))
+
+  ;; Verifies a Farkas certificate strictly against the original unshifted node LP, trying direct checks before bounded repair.
+  (def farkas-original? ((ctx FarkasCtx) (pi f64-vec)) -> bool
+    (eq (farkas-original-status ctx pi) 'certified)))

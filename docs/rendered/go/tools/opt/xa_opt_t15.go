@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 76 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -991,18 +991,34 @@ func xaoT15LetBinders(bs any, shadow any) any {
 	}
 }
 
-// Every symbol of a `match` pattern, entered as `'type`: it shadows a builtin of that name but is never trusted as
-// a bound, already-evaluated variable (a pattern also holds constructor names and literals).
+// Every symbol bound by a `match` pattern (including record puns and default binders), entered as `'type`:
+// it shadows a builtin of that name without trusting it as a value.
 // local
 func xaoT15PatSyms(p any, shadow any) any {
-	if (pairp(p) && alEq(alHead(p), alSym("quote"))) {
+	return xaoT15AddTypeSyms(xaoCollectMatchPatVars(p, nil), shadow)
+}
+
+// Marks a list of bound symbols as `'type` in `shadow` for the literal-get pass.
+// local
+func xaoT15AddTypeSyms(vs any, shadow any) any {
+	if (vs == nil) {
 		return shadow
-	} else if pairp(p) {
-		return xaoT15PatSyms(alTail(p), xaoT15PatSyms(alHead(p), shadow))
-	} else if (alTruthy(xaoNonNilSymP(p)) && (!(alEq(p, true)))) {
-		return alPut(shadow, p, alSym("type"))
 	} else {
+		return xaoT15AddTypeSyms(alTail(vs), alPut(shadow, alHead(vs), alSym("type")))
+	}
+}
+
+// Marks bound pattern symbols across all clauses of a `match` as `'type` in `shadow`.
+// local
+func xaoT15ClsPatSyms(cls any, shadow any) any {
+	if (!pairp(cls)) {
 		return shadow
+	} else {
+		cl := alHead(cls)
+		return xaoT15ClsPatSyms(
+			alTail(cls),
+			func() any { if pairp(cl) { return xaoT15PatSyms(alHead(cl), shadow) }; return shadow }(),
+		)
 	}
 }
 
@@ -1016,7 +1032,7 @@ func xaoT15BinderNames(e any) any {
 	} else if alTruthy(member(alHead(e), []any{alSym("lambda"), alSym("bind"), alSym("mv-let")})) {
 		return xaoT15ParamNames(alHead(alTail(e)), nil)
 	} else if alEq(alHead(e), alSym("match")) {
-		return mapKeys(xaoT15PatSyms(alTail(alTail(e)), map[any]any{}))
+		return mapKeys(xaoT15ClsPatSyms(alTail(alTail(e)), map[any]any{}))
 	} else {
 		return nil
 	}
@@ -1224,7 +1240,7 @@ func xaoT15FormShadow(e any, shadow any) any {
 			return shadow
 		}
 	} else if alEq(alHead(e), alSym("match")) {
-		return xaoT15PatSyms(alTail(alTail(e)), shadow)
+		return xaoT15ClsPatSyms(alTail(alTail(e)), shadow)
 	} else {
 		return shadow
 	}
@@ -1246,6 +1262,10 @@ func xaoT15LgOpaqueHeadP(h any) bool {
 				alSym("defvar"),
 				alSym("defmacro"),
 				alSym("recv-match"),
+				alSym("if-some"),
+				alSym("when-some"),
+				alSym("if-match"),
+				alSym("when-match"),
 			},
 		) == nil)))
 }

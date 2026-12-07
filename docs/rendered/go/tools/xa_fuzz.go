@@ -2354,7 +2354,7 @@ func xafRunCuratedLoop(cfg XafzCfg, td string, cases XafzCuratedList, leanCnt in
 	}
 }
 
-// Dispatch a PRNG seed and generator mode (0..5) to the corresponding fuzz program synthesizer.
+// Dispatch a PRNG seed and generator mode (0..5 default, 6 opt-in t18a) to the corresponding fuzz program synthesizer.
 func xafGenByMode(seed int64, mode int64) (int64, string) {
 	__xar_case_k := mode
 	switch __xar_case_k {
@@ -2368,6 +2368,8 @@ func xafGenByMode(seed int64, mode int64) (int64, string) {
 		return xafGenAdvProg(seed)
 	case 4:
 		return xafGenJitStressProg(seed)
+	case 6:
+		return xafGenT18aProg(seed)
 	default:
 		return xafGenWave2Prog(seed)
 	}
@@ -3489,6 +3491,7 @@ func xafPrintHelp() int64 {
 	print("")
 	print("Usage: alien-fuzz [options]")
 	print("  --seed <N>            PRNG seed (default: 1337)")
+	print("  --family <name>       Opt-in generator family (t18a; excluded from default; supports --parse-only)")
 	print("  --count <K>           Full ELF/opt/eval/AIR/IR fuzz count (default: 15 self-test, 25 default)")
 	print("  --jit-batch <N>       Fast batch JIT/GC64K/seccomp count (default: 40 self-test, 60 default; 0 disables)")
 	print("  --jobs <N>            Parallel worker actors 1..16 (default: 6)")
@@ -3763,156 +3766,161 @@ func xafCleanupAndExit(td *string, t0 any, okP any, msg string) int64 {
 // !caps: (!io !fs !exec !actors !try)
 func xaCliMain() int64 {
 	t0 := sysTimeNs()
-	pres := xafParseArgsLoop(alTail(sysArgv()), xafDefaultCfg())
-	if (alHead(pres) == nil) {
-		print(alCat("alien-fuzz: error: ", alTail(pres)))
-		return 2
+	argv := alTail(sysArgv())
+	if alTruthy(xafT18CliInterceptP(argv)) {
+		return xafT18CliMain(argv, t0)
 	} else {
-		rawCfg := alTail(pres)
-		expLeanTool := alGet(rawCfg, "lean")
-		expIrVer := alGet(rawCfg, "ir-verifier")
-		cfg0 := xafFillDefaults(rawCfg)
-		if alTruthy(alGet(cfg0, "help")) {
-			return xafPrintHelp()
+		pres := xafParseArgsLoop(argv, xafDefaultCfg())
+		if (alHead(pres) == nil) {
+			print(alCat("alien-fuzz: error: ", alTail(pres)))
+			return 2
 		} else {
-			selfTest := alGet(cfg0, "self-test")
-			rawCnt := alGet(cfg0, "count")
-			count := func() any { if (rawCnt == nil) { return func() any { if alTruthy(selfTest) { return 15 }; return 25 }() }; return rawCnt }()
-			rawJb := alGet(cfg0, "jit-batch")
-			jitN := func() any { if (rawJb == nil) { return func() any { if alTruthy(selfTest) { return 40 }; return 60 }() }; return rawJb }()
-			expLeanBin := alGet(cfg0, "lean-bin")
-			expLeanOracle := alGet(cfg0, "lean-oracle")
-			leanTool := alGet(cfg0, "lean")
-			leanToolOk := xafExecutableP(leanTool)
-			expLeanBinBad := ((!(expLeanBin == nil)) && (!alTruthy(xafExecutableP(expLeanBin))))
-			expLeanToolBad := ((!(expLeanTool == nil)) && (!alTruthy(xafExecutableP(expLeanTool))))
-			expIrVerBad := ((!(expIrVer == nil)) && (!alTruthy(xafExecutableP(expIrVer))))
-			leanBin := func() any {
-				if (alTruthy(expLeanBinBad) ||
-					((!alTruthy(selfTest)) && (!alTruthy(expLeanOracle)) && (expLeanBin == nil))) {
-					return nil
-				} else {
-					return xafResolveLean(expLeanBin)
-				}
-			}()
-			irVer := alGet(cfg0, "ir-verifier")
-			irMode0 := alGet(cfg0, "ir-verify-mode")
-			irMode := func() any { if (alTruthy(selfTest) && alEq(irMode0, alSym("auto"))) { return alSym("on") }; return irMode0 }()
-			irAvail := xafExecutableP(irVer)
-			wantIr := func() any {
-				if alEq(irMode, alSym("on")) {
-					return true
-				} else if alEq(irMode, alSym("off")) {
-					return nil
-				} else {
-					return irAvail
-				}
-			}()
-			comp := alGet(cfg0, "compiler")
-			optBin := alGet(cfg0, "opt")
-			evalBin := alGet(cfg0, "eval")
-			airEvalBin := alGet(cfg0, "air-eval")
-			jobs := alGet(cfg0, "jobs")
-			if alTruthy(expLeanBinBad) {
-				print(alCat("alien-fuzz: --lean-bin not executable: ", expLeanBin))
-				return 1
-			} else if alTruthy(expLeanToolBad) {
-				print(alCat("alien-fuzz: --lean not executable: ", expLeanTool))
-				return 1
-			} else if alTruthy(expIrVerBad) {
-				print(alCat("alien-fuzz: --ir-verifier not executable: ", expIrVer))
-				return 1
-			} else if (alTruthy(expLeanOracle) && (leanBin == nil)) {
-				print("alien-fuzz: --lean-oracle requested but lean binary not found")
-				return 1
-			} else if (alTruthy(expLeanOracle) && (!alTruthy(leanToolOk))) {
-				print(alCat("alien-fuzz: --lean-oracle requested but alien-lean not executable: ", leanTool))
-				return 1
-			} else if (!alTruthy(xafExecutableP(comp))) {
-				print(alCat("alien-fuzz: compiler not executable: ", comp))
-				return 1
-			} else if (!alTruthy(xafExecutableP(optBin))) {
-				print(alCat("alien-fuzz: optimizer not executable: ", optBin))
-				return 1
-			} else if (!alTruthy(xafExecutableP(evalBin))) {
-				print(alCat("alien-fuzz: evaluator not executable: ", evalBin))
-				return 1
-			} else if (!alTruthy(xafExecutableP(airEvalBin))) {
-				print(alCat("alien-fuzz: AIR evaluator not executable: ", airEvalBin))
-				return 1
-			} else if (alEq(irMode, alSym("on")) && (!alTruthy(irAvail))) {
-				print(alCat("alien-fuzz: --ir-verify enabled but verifier not executable: ", irVer))
-				return 1
-			} else if (alTruthy(selfTest) && (!alTruthy(xafIrSummarySelfTest()))) {
-				print("alien-fuzz: IR summary parser self-test failed")
-				return 1
-			} else if (alTruthy(selfTest) && (!alTruthy(xafLeanOracleTemplateSelfTest()))) {
-				print("alien-fuzz: Lean oracle template self-test failed")
-				return 1
+			rawCfg := alTail(pres)
+			expLeanTool := alGet(rawCfg, "lean")
+			expIrVer := alGet(rawCfg, "ir-verifier")
+			cfg0 := xafFillDefaults(rawCfg)
+			if alTruthy(alGet(cfg0, "help")) {
+				return xafPrintHelp()
 			} else {
-				leanSkip := alAnd(
-					selfTest,
-					func() any {
-						return ((!alTruthy(expLeanOracle)) && ((leanBin == nil) || (!alTruthy(leanToolOk))))
-					},
-				)
-				leanSkipWhy := func() any { if (leanBin == nil) { return "lean not found" }; return "alien-lean not found" }()
-				irSkip := (alEq(irMode, alSym("auto")) && (!alTruthy(irAvail)))
-				_lsk := func() any { if alTruthy(leanSkip) { return print(alCat("[SKIP] Lean 4 differential oracle: ", leanSkipWhy)) }; return nil }()
-				_isk := func() any { if alTruthy(irSkip) { return print("[SKIP] Live IR CFG verifier: alien-ir-verify not found") }; return nil }()
-				skipBanner := func() any {
-					if (alTruthy(leanSkip) && alTruthy(irSkip)) {
-						return alCat(leanSkipWhy, "; alien-ir-verify not found")
-					} else if alTruthy(leanSkip) {
-						return alCat(leanSkipWhy, "; Lean oracle NOT verified")
-					} else if alTruthy(irSkip) {
-						return "alien-ir-verify not found; IR verification NOT run"
+				selfTest := alGet(cfg0, "self-test")
+				rawCnt := alGet(cfg0, "count")
+				count := func() any { if (rawCnt == nil) { return func() any { if alTruthy(selfTest) { return 15 }; return 25 }() }; return rawCnt }()
+				rawJb := alGet(cfg0, "jit-batch")
+				jitN := func() any { if (rawJb == nil) { return func() any { if alTruthy(selfTest) { return 40 }; return 60 }() }; return rawJb }()
+				expLeanBin := alGet(cfg0, "lean-bin")
+				expLeanOracle := alGet(cfg0, "lean-oracle")
+				leanTool := alGet(cfg0, "lean")
+				leanToolOk := xafExecutableP(leanTool)
+				expLeanBinBad := ((!(expLeanBin == nil)) && (!alTruthy(xafExecutableP(expLeanBin))))
+				expLeanToolBad := ((!(expLeanTool == nil)) && (!alTruthy(xafExecutableP(expLeanTool))))
+				expIrVerBad := ((!(expIrVer == nil)) && (!alTruthy(xafExecutableP(expIrVer))))
+				leanBin := func() any {
+					if (alTruthy(expLeanBinBad) ||
+						((!alTruthy(selfTest)) && (!alTruthy(expLeanOracle)) && (expLeanBin == nil))) {
+						return nil
 					} else {
-						return true
+						return xafResolveLean(expLeanBin)
 					}
 				}()
-				wantLean := alAnd(
-					(!(leanBin == nil)),
-					func() any {
-						return alAnd(leanToolOk, func() any { return alOr(expLeanOracle, func() any { return selfTest }) })
-					},
-				)
-				cfg1 := alPut(cfg0, "lean-bin", leanBin)
-				cfg2 := alPut(cfg1, "lean-oracle", wantLean)
-				cfg := alPut(cfg2, "ir-verify", wantIr)
-				tdRes := xafMktempDir()
-				if (alHead(tdRes) == nil) {
-					print(alCat("alien-fuzz: ", alTail(tdRes)))
+				irVer := alGet(cfg0, "ir-verifier")
+				irMode0 := alGet(cfg0, "ir-verify-mode")
+				irMode := func() any { if (alTruthy(selfTest) && alEq(irMode0, alSym("auto"))) { return alSym("on") }; return irMode0 }()
+				irAvail := xafExecutableP(irVer)
+				wantIr := func() any {
+					if alEq(irMode, alSym("on")) {
+						return true
+					} else if alEq(irMode, alSym("off")) {
+						return nil
+					} else {
+						return irAvail
+					}
+				}()
+				comp := alGet(cfg0, "compiler")
+				optBin := alGet(cfg0, "opt")
+				evalBin := alGet(cfg0, "eval")
+				airEvalBin := alGet(cfg0, "air-eval")
+				jobs := alGet(cfg0, "jobs")
+				if alTruthy(expLeanBinBad) {
+					print(alCat("alien-fuzz: --lean-bin not executable: ", expLeanBin))
+					return 1
+				} else if alTruthy(expLeanToolBad) {
+					print(alCat("alien-fuzz: --lean not executable: ", expLeanTool))
+					return 1
+				} else if alTruthy(expIrVerBad) {
+					print(alCat("alien-fuzz: --ir-verifier not executable: ", expIrVer))
+					return 1
+				} else if (alTruthy(expLeanOracle) && (leanBin == nil)) {
+					print("alien-fuzz: --lean-oracle requested but lean binary not found")
+					return 1
+				} else if (alTruthy(expLeanOracle) && (!alTruthy(leanToolOk))) {
+					print(alCat("alien-fuzz: --lean-oracle requested but alien-lean not executable: ", leanTool))
+					return 1
+				} else if (!alTruthy(xafExecutableP(comp))) {
+					print(alCat("alien-fuzz: compiler not executable: ", comp))
+					return 1
+				} else if (!alTruthy(xafExecutableP(optBin))) {
+					print(alCat("alien-fuzz: optimizer not executable: ", optBin))
+					return 1
+				} else if (!alTruthy(xafExecutableP(evalBin))) {
+					print(alCat("alien-fuzz: evaluator not executable: ", evalBin))
+					return 1
+				} else if (!alTruthy(xafExecutableP(airEvalBin))) {
+					print(alCat("alien-fuzz: AIR evaluator not executable: ", airEvalBin))
+					return 1
+				} else if (alEq(irMode, alSym("on")) && (!alTruthy(irAvail))) {
+					print(alCat("alien-fuzz: --ir-verify enabled but verifier not executable: ", irVer))
+					return 1
+				} else if (alTruthy(selfTest) && (!alTruthy(xafIrSummarySelfTest()))) {
+					print("alien-fuzz: IR summary parser self-test failed")
+					return 1
+				} else if (alTruthy(selfTest) && (!alTruthy(xafLeanOracleTemplateSelfTest()))) {
+					print("alien-fuzz: Lean oracle template self-test failed")
 					return 1
 				} else {
-					td := alTail(tdRes)
-					tr := xaTry(
-						func() []any {
-							runErr, leanC1, irC1, airC1, t2N, jeN := func() any { if (jobs <= 1) { return xafRunSerial(cfg, td, selfTest, count, jitN) }; return xafRunParallel(cfg, td, selfTest, count, jitN, jobs) }()
-							return []any{runErr, leanC1, irC1, airC1, t2N, jeN}
+					leanSkip := alAnd(
+						selfTest,
+						func() any {
+							return ((!alTruthy(expLeanOracle)) && ((leanBin == nil) || (!alTruthy(leanToolOk))))
 						},
 					)
-					if (!(vecp(tr) && alEq(alAt(tr, 0), alSym("ok")))) {
-						return xafCleanupAndExit(td, t0, nil, alCat("fuzz runtime error: ", alStr(alVecGetOr(tr, 1, nil))))
-					} else {
-						rv := alAt(tr, 1)
-						runErr := alAt(rv, 0)
-						leanC1 := alAt(rv, 1)
-						irC1 := alAt(rv, 2)
-						airC1 := alAt(rv, 3)
-						t2N := alAt(rv, 4)
-						jeN := alAt(rv, 5)
-						if (!(runErr == nil)) {
-							return xafCleanupAndExit(td, t0, nil, runErr)
+					leanSkipWhy := func() any { if (leanBin == nil) { return "lean not found" }; return "alien-lean not found" }()
+					irSkip := (alEq(irMode, alSym("auto")) && (!alTruthy(irAvail)))
+					_lsk := func() any { if alTruthy(leanSkip) { return print(alCat("[SKIP] Lean 4 differential oracle: ", leanSkipWhy)) }; return nil }()
+					_isk := func() any { if alTruthy(irSkip) { return print("[SKIP] Live IR CFG verifier: alien-ir-verify not found") }; return nil }()
+					skipBanner := func() any {
+						if (alTruthy(leanSkip) && alTruthy(irSkip)) {
+							return alCat(leanSkipWhy, "; alien-ir-verify not found")
+						} else if alTruthy(leanSkip) {
+							return alCat(leanSkipWhy, "; Lean oracle NOT verified")
+						} else if alTruthy(irSkip) {
+							return "alien-ir-verify not found; IR verification NOT run"
 						} else {
-							curN := func() any { if alTruthy(selfTest) { return xafListLen(xafCuratedCases()) }; return 0 }()
-							tot := alWrap((alWrap((curN + count)) + jitN))
-							return xafCleanupAndExit(
-								td,
-								t0,
-								skipBanner,
-								alCat("cases=", alStr(tot), " curated=", alStr(curN), " random=", alStr(count), " seed=", alStr(alGet(cfg, "seed")), " lean_oracles=", alStr(leanC1), func() any { if alTruthy(leanSkip) { return alCat("(SKIPPED: ", leanSkipWhy, ")") }; return "" }(), " air_eval=", alStr(airC1), " ir_verified=", alStr(irC1), func() any { if alTruthy(irSkip) { return "(SKIPPED: alien-ir-verify not found)" }; return "" }(), " jit_batch=", alStr(jitN), " tier2_seccomp=", alStr(t2N), " jit_eval=", alStr(jeN), " mismatches=0 crashes=0"),
-							)
+							return true
+						}
+					}()
+					wantLean := alAnd(
+						(!(leanBin == nil)),
+						func() any {
+							return alAnd(leanToolOk, func() any { return alOr(expLeanOracle, func() any { return selfTest }) })
+						},
+					)
+					cfg1 := alPut(cfg0, "lean-bin", leanBin)
+					cfg2 := alPut(cfg1, "lean-oracle", wantLean)
+					cfg := alPut(cfg2, "ir-verify", wantIr)
+					tdRes := xafMktempDir()
+					if (alHead(tdRes) == nil) {
+						print(alCat("alien-fuzz: ", alTail(tdRes)))
+						return 1
+					} else {
+						td := alTail(tdRes)
+						tr := xaTry(
+							func() []any {
+								runErr, leanC1, irC1, airC1, t2N, jeN := func() any { if (jobs <= 1) { return xafRunSerial(cfg, td, selfTest, count, jitN) }; return xafRunParallel(cfg, td, selfTest, count, jitN, jobs) }()
+								return []any{runErr, leanC1, irC1, airC1, t2N, jeN}
+							},
+						)
+						if (!(vecp(tr) && alEq(alAt(tr, 0), alSym("ok")))) {
+							return xafCleanupAndExit(td, t0, nil, alCat("fuzz runtime error: ", alStr(alVecGetOr(tr, 1, nil))))
+						} else {
+							rv := alAt(tr, 1)
+							runErr := alAt(rv, 0)
+							leanC1 := alAt(rv, 1)
+							irC1 := alAt(rv, 2)
+							airC1 := alAt(rv, 3)
+							t2N := alAt(rv, 4)
+							jeN := alAt(rv, 5)
+							if (!(runErr == nil)) {
+								return xafCleanupAndExit(td, t0, nil, runErr)
+							} else {
+								curN := func() any { if alTruthy(selfTest) { return xafListLen(xafCuratedCases()) }; return 0 }()
+								tot := alWrap((alWrap((curN + count)) + jitN))
+								return xafCleanupAndExit(
+									td,
+									t0,
+									skipBanner,
+									alCat("cases=", alStr(tot), " curated=", alStr(curN), " random=", alStr(count), " seed=", alStr(alGet(cfg, "seed")), " lean_oracles=", alStr(leanC1), func() any { if alTruthy(leanSkip) { return alCat("(SKIPPED: ", leanSkipWhy, ")") }; return "" }(), " air_eval=", alStr(airC1), " ir_verified=", alStr(irC1), func() any { if alTruthy(irSkip) { return "(SKIPPED: alien-ir-verify not found)" }; return "" }(), " jit_batch=", alStr(jitN), " tier2_seccomp=", alStr(t2N), " jit_eval=", alStr(jeN), " mismatches=0 crashes=0"),
+								)
+							}
 						}
 					}
 				}

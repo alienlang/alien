@@ -7,6 +7,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -2851,8 +2853,9 @@ def xa_gtyp_chk_claim_arg(ta, tk, state, dyn):
 # `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
 # fills: `nil` fills nothing, a literal `(list e1 ... en)` fills them in order (each element typed on its own), a
 # `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
-# recorded element types may put any of them anywhere, a union or `(? L)` may be any of its lists, and any other list
-# holds elements of unknown type.
+# recorded element types may put any of them anywhere, an element-less one owing obligations (slot 3) may put any of
+# them or an unknown value anywhere, a union or `(? L)` may be any of its lists, and any other list holds elements of
+# unknown type.
 def xa_gtyp_chk_apply_rest_claims(lt, lo, ps, env, state, dyn):
     if ((ps is None) or al_equal(lt, "nil")):
         return dyn
@@ -2882,6 +2885,8 @@ def xa_gtyp_chk_apply_rest_claims(lt, lo, ps, env, state, dyn):
         al_equal(nth(1, lt), "list") and
         pairp(xa_nth_safe(2, lt))):
         return xa_gtyp_chk_apply_same_claims(nth(2, lt), ps, state, dyn)
+    elif (pairp(lt) and al_equal(head(lt), "h") and pairp(xa_gtyp_het_obl(lt))):
+        return xa_gtyp_chk_apply_same_claims(cons(None, xa_gtyp_het_obl(lt)), ps, state, dyn)
     else:
         return xa_gtyp_chk_apply_same_claims([None], ps, state, dyn)
 

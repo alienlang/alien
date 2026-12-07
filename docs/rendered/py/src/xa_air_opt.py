@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 219 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 225 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1830,6 +1830,106 @@ def xa_air_opt_h_facts_non_nil_p(flist):
                 (al_bool((tg >= 0)) and al_bool((not al_num_eq(tg, 7))))
         )(xa_air_opt_h_facts_known_tag(flist))
     )
+
+# Records the branch-condition descriptors the AIR-H fact pass reads from `cond-m`, keyed by each result's SSA name:
+# `h.eq` as `('eq a b)` (its true edge shares the operands' facts), and the raw low-tag chain of the `case` type
+# dispatch, `(l.val.bits x)` as `('bits x-op)` and `(l.and bits 7)` as `('lowtag x-op)`, so a test of that tag folds.
+def xa_air_opt_h_note_cond_src(cond_m, opstr, d0, args):
+    if (not (stringp(d0) and pairp(args))):
+        return cond_m
+    else:
+        n = al_len(opstr)
+        if (al_num_eq(n, 4) and
+            al_equal(opstr, "h.eq") and
+            pairp(tail(args)) and
+            (al_eq(xa_air_v_op_tag(nth(0, args)), sym("var")) or
+                al_eq(xa_air_v_op_tag(nth(1, args)), sym("var")))):
+            return map_put(cond_m, d0, [sym("eq"), nth(0, args), nth(1, args)])
+        elif (al_num_eq(n, 10) and al_equal(opstr, "l.val.bits") and (tail(args) is None)):
+            return map_put(cond_m, d0, [sym("bits"), head(args)])
+        elif (al_num_eq(n, 5) and al_equal(opstr, "l.and")):
+            vk = xa_air_opt_l_kgf_var_imm(args)
+            src = (cond_m.get(head(vk)) if (pairp(vk) and al_equal(tail(vk), 7)) else None)
+            if (pairp(src) and al_eq(head(src), sym("bits"))):
+                return map_put(cond_m, d0, [sym("lowtag"), nth(1, src)])
+            else:
+                return cond_m
+        else:
+            return cond_m
+
+# `(x-op . k)` for an `l.eq` / `l.ne` comparing the low tag recorded for `x-op` with the constant `k`, else nil.
+def xa_air_opt_h_lowtag_test(cond_m, args):
+    vk = xa_air_opt_l_kgf_var_imm(args)
+    src = (cond_m.get(head(vk)) if pairp(vk) else None)
+    if (pairp(src) and al_eq(head(src), sym("lowtag"))):
+        return cons(nth(1, src), tail(vk))
+    else:
+        return None
+
+# Classifies the tests the AIR-H fact pass can decide, only when their operand spines support the specialized
+# paths: `h.check`, `h.is`, `h.null?`, and a raw low-tag `l.eq` / `l.ne` (xa-air-opt-h-lowtag-test).
+def xa_air_opt_h_facts_inst_class(opstr, dsts, args, cond_m):
+    if (not (pairp(dsts) and pairp(args))):
+        return None
+    elif (al_equal(opstr, "h.check") and pairp(tail(args))):
+        return sym("check")
+    elif (al_equal(opstr, "h.is") and pairp(tail(args))):
+        return sym("is")
+    elif al_equal(opstr, "h.null?"):
+        return sym("null")
+    elif ((al_equal(opstr, "l.eq") or al_equal(opstr, "l.ne")) and
+        pairp(xa_air_opt_h_lowtag_test(cond_m, args))):
+        return sym("lowtag")
+    else:
+        return None
+
+# `(x-op . kind)` of a classified test: the tested operand with the queried kind (`h.is`), nil (`h.null?`), or for a
+# raw low-tag test the pair `(k . eq-p)` of the constant compared against and whether the test is an `l.eq`.
+def xa_air_opt_h_facts_test_spec(class_, opstr, args, cond_m):
+    if al_eq(class_, sym("is")):
+        return cons(nth(1, args), xa_air_v_op_arg1(nth(0, args)))
+    elif al_eq(class_, sym("lowtag")):
+        lt = xa_air_opt_h_lowtag_test(cond_m, args)
+        return cons(head(lt), cons(tail(lt), al_equal(opstr, "l.eq")))
+    else:
+        return cons(nth(0, args), None)
+
+# Returns a predicate's proven boolean result, or 'unknown when the facts cannot fold it. A raw low-tag test folds
+# either way once the facts name the operand's tag (xa-air-opt-h-facts-known-tag), as a decided `h.is` does.
+def xa_air_opt_h_facts_test_truth(class_, xf, kind):
+    if al_eq(class_, sym("is")):
+        if al_truthy(xa_air_opt_h_facts_satisfy_p(xf, kind)):
+            return True
+        elif al_truthy(xa_air_opt_h_facts_disjoint_p(xf, kind)):
+            return None
+        else:
+            return sym("unknown")
+    elif al_eq(class_, sym("lowtag")):
+        tg = xa_air_opt_h_facts_known_tag(xf)
+        if (tg < 0):
+            return sym("unknown")
+        elif al_truthy(tail(kind)):
+            return al_equal(tg, head(kind))
+        else:
+            return al_bool((not al_equal(tg, head(kind))))
+    elif al_truthy(xa_air_opt_h_facts_is_nil_p(xf)):
+        return True
+    elif al_truthy(xa_air_opt_h_facts_non_nil_p(xf)):
+        return None
+    else:
+        return sym("unknown")
+
+# Records the variable tested by an unfolded `h.is` or `h.null?` so its outgoing edges can learn different facts; an
+# unfolded raw low-tag test records nothing.
+def xa_air_opt_h_facts_test_source(class_, cond_m, d0, x_op, kind):
+    if (not al_eq(xa_air_v_op_tag(x_op), sym("var"))):
+        return cond_m
+    elif al_eq(class_, sym("is")):
+        return map_put(cond_m, d0, [sym("is"), kind, xa_air_v_op_arg1(x_op)])
+    elif al_eq(class_, sym("null")):
+        return map_put(cond_m, d0, [sym("null"), xa_air_v_op_arg1(x_op)])
+    else:
+        return cond_m
 
 # Single-pass reverse-RPO use-count DCE (max 2 passes if loop-carried; reuses updated uses-m)
 def xa_air_opt_dce_rpo_loop_u(blocks, rev_rpo, uses_m, rem_iters, any_changed):

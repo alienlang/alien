@@ -8,6 +8,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -221,11 +223,16 @@ def xal_flush_mod_refs(mst: list[Any]) -> XalStrset:
 # Record a parsed defun signature either at file scope or inside the active (module ...) accumulator.
 def xal_rec_form_def(kind: int, name: str, pc: int, umask: int, cmask: int, mst: list[Any], defuns: XalIntmap, ldefuns: XalIntmap, top_ord: list[XalStrintpair]):
     cur_mod = al_at(mst, 0)
-    mst0 = map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0)
+    bmask = al_at(mst, 14)
+    mst0 = map_put(map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0), 14, 0)
     if al_num_eq(al_len(cur_mod), 0):
-        return xal_rec_defun([kind, name, pc], umask, cmask, defuns, ldefuns, top_ord, mst0)
+        return xal_rec_defun([kind, name, pc], umask, cmask, defuns, ldefuns, top_ord, (
+            map_put(mst0, 15, xal_put_nonzero_mask(al_at(mst0, 15), name, bmask))
+            if al_num_eq(kind, 1)
+            else mst0
+        ))
     else:
-        nm2 = map_put(map_put(mst0, 2, cons([kind, name, pc, umask, cmask], al_at(mst0, 2))), 3, map_put(al_at(mst0, 3), name, True))
+        nm2 = map_put(map_put(mst0, 2, cons([kind, name, pc, umask, cmask, bmask], al_at(mst0, 2))), 3, map_put(al_at(mst0, 3), name, True))
         return (defuns, ldefuns, top_ord, nm2)
 
 # Append a length-prefixed token to the structural declaration fingerprint stream for cache invalidation.
@@ -261,10 +268,17 @@ def xal_finish_scan_decls(u2: XalIntmap, c2: XalIntmap, mst: list[Any]) -> str:
         if (ckeys is None)
         else xal_push_mask_decls_loop("!c:", xal_sort_str_list(ckeys), c2, drev1)
     )
-    if (drev2 is None):
+    b2 = al_at(mst, 15)
+    bkeys = map_keys(b2)
+    drev3 = (
+        drev2
+        if (bkeys is None)
+        else xal_push_mask_decls_loop("!b:", xal_sort_str_list(bkeys), b2, drev2)
+    )
+    if (drev3 is None):
         return ""
     else:
-        return xal_hash16(bytes_concat(reverse(drev2)))
+        return xal_hash16(bytes_concat(reverse(drev3)))
 
 # Check whether the signature scanner state is currently inspecting a defun's return-type or capability header.
 def xal_scan_in_hdr_p(hst: int) -> bool:
@@ -440,8 +454,9 @@ def xal_scan_close(s: str, i: int, n: int, depth: int, hst: int, hkind: int, hna
     elif (al_num_eq(depth, 1) and al_truthy(in_mod)):
         d2, ld2, to2, u2, c2 = xal_finalize_mod_defs_loop(cur_mod, al_at(mst, 1), reverse(al_at(mst, 2)), defuns, ldefuns, top_ord, al_at(mst, 9), al_at(mst, 11))
         tr2 = xal_flush_mod_refs(mst)
-        nmst = map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(mst, 0, ""), 1, {}), 2, None), 7, 0), 8, 0), 9, u2), 10, 0), 11, c2), 12, tr2), 13, {})
-        return xal_scan_loop(s, al_wrap((i + 1)), n, 0, None, 0, 0, "", 0, d2, ld2, to2, refs, nmst)
+        __th_1 = xal_t18c_mod_bor(cur_mod, al_at(mst, 1), al_at(mst, 2), al_at(mst, 15))
+        __th_2 = map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(map_put(mst, 0, ""), 1, {}), 2, None), 7, 0), 8, 0), 9, u2), 10, 0), 11, c2), 12, tr2), 13, {}), 15, __th_1)
+        return xal_scan_loop(s, al_wrap((i + 1)), n, 0, None, 0, 0, "", 0, d2, ld2, to2, refs, __th_2)
     elif (al_num_eq(depth, al_wrap((bdepth + 2))) and al_num_eq(hst, 16)):
         return xal_scan_loop(s, al_wrap((i + 1)), n, al_wrap((depth - 1)), None, 3, hkind, hname, 0, defuns, ldefuns, top_ord, refs, map_put(map_put(map_put(mst, 7, 0), 8, 0), 10, 0))
     elif (al_num_eq(depth, al_wrap((bdepth + 3))) and al_num_eq(hst, 18)):
@@ -557,7 +572,7 @@ def xal_scan_atom_head(s: str, e: int, n: int, depth: int, hst: int, hkind: int,
         if al_truthy(is_int):
             return xal_scan_loop(s, e, n, depth, None, 0, 0, "", 0, defuns, ldefuns, top_ord, nrefs, mst_tr)
         else:
-            return xal_scan_loop(s, e, n, depth, None, 3, hkind, tok, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0))
+            return xal_scan_loop(s, e, n, depth, None, 3, hkind, tok, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0), 14, 0))
     elif al_num_eq(hst, 3):
         if ((not al_num_eq(c, 124)) and al_equal(tok, "nil")):
             return xal_scan_loop(s, e, n, depth, None, 9, hkind, hname, 0, defuns, ldefuns, top_ord, nrefs, map_put(map_put(map_put(mst_tr, 7, 0), 8, 0), 10, 0))
@@ -622,7 +637,7 @@ def xal_scan_atom_head(s: str, e: int, n: int, depth: int, hst: int, hkind: int,
                     al_equal(tok, "!i32-vec") or
                     al_equal(tok, "!u8-vec")) and
                 al_num_eq(al_at(mst_tr, 8), 2)) else mst_tr))
-            return xal_scan_loop(s, e, n, depth, None, 4, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, nmst)
+            return xal_scan_loop(s, e, n, depth, None, 4, hkind, hname, pc, defuns, ldefuns, top_ord, nrefs, map_put(nmst, 14, xal_t18c_scan_bor_bit(mst_tr, al_wrap((depth - bdepth)), pc, is_sym, tok)))
     elif al_num_eq(hst, 5):
         if (al_truthy(is_sym) and (not al_equal(tok, "nil")) and (not al_equal(tok, "t"))):
             nmst = map_put(map_put(map_put(map_put(map_put(mst_tr, 0, tok), 1, {}), 2, None), 5, map_put(al_at(mst_tr, 5), tok, True)), 13, {})
@@ -708,9 +723,23 @@ def xal_scan_loop(s: str, i: int, n: int, depth: int, tq: bool, hst: int, hkind:
     if (i >= n):
         if al_truthy(in_mod):
             d2, ld2, to2, u2, c2 = xal_finalize_mod_defs_loop(cur_mod, al_at(mst, 1), reverse(al_at(mst, 2)), defuns, ldefuns, top_ord, al_at(mst, 9), al_at(mst, 11))
-            dh16 = xal_finish_scan_decls(u2, c2, mst)
+            mstb = map_put(mst, 15, xal_t18c_mod_bor(cur_mod, al_at(mst, 1), al_at(mst, 2), al_at(mst, 15)))
+            dh16 = xal_finish_scan_decls(u2, c2, mstb)
             tr2 = xal_flush_mod_refs(mst)
-            return [d2, ld2, reverse(to2), refs, al_at(mst, 4), al_at(mst, 5), al_at(mst, 3), dh16, u2, c2, tr2]
+            return [
+                d2,
+                ld2,
+                reverse(to2),
+                refs,
+                al_at(mst, 4),
+                al_at(mst, 5),
+                al_at(mst, 3),
+                dh16,
+                u2,
+                c2,
+                tr2,
+                al_at(mstb, 15)
+            ]
         else:
             u2 = al_at(mst, 9)
             c2 = al_at(mst, 11)
@@ -726,7 +755,8 @@ def xal_scan_loop(s: str, i: int, n: int, depth: int, tq: bool, hst: int, hkind:
                 dh16,
                 u2,
                 c2,
-                al_at(mst, 12)
+                al_at(mst, 12),
+                al_at(mst, 15)
             ]
     else:
         c = al_at(s, i)
@@ -763,7 +793,7 @@ def xal_skip_shebang(s: str, n: int) -> int:
 # Run the single-pass signature scanner over a source string to produce module/signature metadata.
 def xal_scan_sigs(src: str) -> list[Any]:
     n = al_len(src)
-    return xal_scan_loop(src, xal_skip_shebang(src, n), n, 0, None, 0, 0, "", 0, {}, {}, None, {}, ["", {}, None, {}, {}, {}, None, 0, 0, {}, 0, {}, {}, {}])
+    return xal_scan_loop(src, xal_skip_shebang(src, n), n, 0, None, 0, 0, "", 0, {}, {}, None, {}, ["", {}, None, {}, {}, {}, None, 0, 0, {}, 0, {}, {}, {}, 0, {}])
 
 # Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
 def xal_pack_top_ord_loop(xs: list[XalStrintpair], acc: XalStrlist) -> str:
@@ -820,17 +850,18 @@ def xal_pack_imports_loop(keys: XalStrlist, self_mods: XalStrset, acc: XalStrlis
         else:
             return xal_pack_imports_loop(tail(keys), self_mods, cons(k, cons(bytes_u32(al_len(k)), acc)))
 
-# Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
+# Compact cached signature summary vec (12 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs, bor-bin):
 # 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+# 11:bor-bin (Wave-T18 exported `&` borrow masks)
 # Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
 def xal_sig_scanner_ver() -> str:
-    return "xsg8-scan-v7"
+    return "xsg8-scan-v8"
 
 # Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 def xal_sig_entry_hash(src_hash16: str) -> str:
     return xal_hash16_multi([xal_sig_scanner_ver(), src_hash16])
 
-# Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector.
+# Scan a source file inside a temporary arena and pack its 12-slot XSG8 cached signature summary vector.
 def xal_scan_summary(src: str, sz: Any, mt: Any, hash16: str) -> list[Any]:
     # with-arena
     sig = xal_scan_sigs(src)
@@ -850,7 +881,20 @@ def xal_scan_summary(src: str, sz: Any, mt: Any, hash16: str) -> list[Any]:
     cbin = xal_pack_ext_cands_loop(ref_keys, defuns, ldefuns, mod_raw, al_at(sig, 10), None)
     pbin = xal_pack_pruned_refs_loop(ref_keys, defuns, ldefuns, mod_raw, al_at(sig, 10), None)
     ibin = xal_pack_imports_loop(xal_sort_str_list(map_keys(imports)), self_mods, None)
-    return [sz, mt, xal_sig_entry_hash(hash16), has_std, tbin, cbin, ibin, dbin, ubin, cbin_caps, pbin]
+    return [
+        sz,
+        mt,
+        xal_sig_entry_hash(hash16),
+        has_std,
+        tbin,
+        cbin,
+        ibin,
+        dbin,
+        ubin,
+        cbin_caps,
+        pbin,
+        xal_pack_u64_map(al_at(sig, 11))
+    ]
 
 # Binary Sig Cache (_sigs_v8.bin, magic "XSG8": zero-decode-loop O(1) entry slicing!)
 # Serialize sorted signature cache map entries into the XSG8 binary blob.
@@ -871,6 +915,7 @@ def xal_enc_sig_entries(keys: XalStrlist, cmap: XalVecmap, acc: XalStrlist) -> s
         ubin = al_at(ent, 8)
         cpbin = al_at(ent, 9)
         pbin = al_at(ent, 10)
+        bbin = xal_t18c_sum_bor(ent)
         a1 = cons(p, cons(bytes_u32(al_len(p)), acc))
         __th_1 = cons(bytes_u32(hstd), cons(h16, cons(bytes_u64(mt), cons(bytes_u64(sz), a1))))
         __th_2 = cons(bytes_u32(al_len(tbin)), __th_1)
@@ -887,7 +932,9 @@ def xal_enc_sig_entries(keys: XalStrlist, cmap: XalVecmap, acc: XalStrlist) -> s
         __th_13 = cons(cpbin, __th_12)
         __th_14 = cons(bytes_u32(al_len(pbin)), __th_13)
         __th_15 = cons(pbin, __th_14)
-        return xal_enc_sig_entries(tail(keys), cmap, __th_15)
+        __th_16 = cons(bytes_u32(al_len(bbin)), __th_15)
+        __th_17 = cons(bbin, __th_16)
+        return xal_enc_sig_entries(tail(keys), cmap, __th_17)
 
 # Atomically write and HMAC-sign the _sigs_v8.bin (XSG8) signature cache file.
 # !caps: (!io !fs)
@@ -940,7 +987,11 @@ def xal_dec_sig_entries(buf: str, pos: int, n: int, rem: int, cmap: XalUniqvecma
         p0 = al_wrap((cp1 + 4))
         pbin = xal_read_slice_at(buf, p0, pl, "XSG8 pruned-refs")
         p2 = al_wrap((p0 + pl))
-        return xal_dec_sig_entries(buf, p2, n, al_wrap((rem - 1)), map_put(cmap, p, [sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin, pbin]))
+        bl = xal_read_u32_at(buf, p2)
+        b0 = al_wrap((p2 + 4))
+        bbin = xal_read_slice_at(buf, b0, bl, "XSG8 borrows")
+        b1 = al_wrap((b0 + bl))
+        return xal_dec_sig_entries(buf, b1, n, al_wrap((rem - 1)), map_put(cmap, p, [sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin, pbin, bbin]))
 
 # Authenticate via HMAC-SHA256 and decode the XSG8 signature cache, returning an empty map on miss.
 # !caps: (!fs-ro !try)
@@ -957,7 +1008,11 @@ def xal_load_sig_cache(key: str, cache_path: str) -> XalVecmap:
         if ((cnt < 0) or (cnt > 1000000)):
             raise RuntimeError("Invalid XSG8 sig cache entry count")
         else:
-            return xal_dec_sig_entries(buf, 8, al_len(buf), cnt, {})
+            r = xa_try((lambda : xal_dec_sig_entries(buf, 8, al_len(buf), cnt, {})))
+            if al_eq(al_at(r, 0), sym("ok")):
+                return al_at(r, 1)
+            else:
+                return {}
 
 # Format externs alist
 # Format extern signature alist entries (arity plus optional uniqueness and capability masks) as safely quoted S-expression strings.
@@ -971,11 +1026,21 @@ def xal_fmt_extern_items(xs: list[XalStranypair], acc: XalStrlist) -> XalStrlist
         item = (
             (
                 lambda ar, rest:
-                    (
-                        bytes_concat(["(", nm, " ", str(ar), " ", str(head(rest)), " . ", str(tail(rest)), ")"])
-                        if pairp(rest)
-                        else bytes_concat(["(", nm, " ", str(ar), " . ", str(rest), ")"])
-                    )
+                    (bytes_concat(
+                        [
+                            "(",
+                            nm,
+                            " ",
+                            str(ar),
+                            " ",
+                            str(head(rest)),
+                            " ",
+                            str(head(tail(rest))),
+                            " . ",
+                            str(tail(tail(rest))),
+                            ")"
+                        ]
+                    ) if (pairp(rest) and pairp(tail(rest))) else (bytes_concat(["(", nm, " ", str(ar), " ", str(head(rest)), " . ", str(tail(rest)), ")"]) if pairp(rest) else bytes_concat(["(", nm, " ", str(ar), " . ", str(rest), ")"])))
             )(head(v), tail(v))
             if pairp(v)
             else bytes_concat(["(", nm, " . ", str(v), ")"])
@@ -3111,7 +3176,10 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: str, bss_
                 fail_if(
                     al_or(
                         xal_check_dup_syms(iobjs),
-                        lambda: al_or(xal_verify_uniq_links(iobjs), lambda: xal_verify_cap_links(iobjs))
+                        lambda: al_or(
+                            xal_verify_uniq_links(iobjs),
+                            lambda: al_or(xal_verify_borrow_links(iobjs), lambda: xal_verify_cap_links(iobjs))
+                        )
                     )
                 ),
                 tlay(xal_p1_layout_text(iobjs, is_a64, veneer_thresh)),

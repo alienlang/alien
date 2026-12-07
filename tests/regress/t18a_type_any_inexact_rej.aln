@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 Pillar A: A function type with a signature is inexact against any.
+(def f (v) (match v ((: g (fn (i64) i64)) (funcall g 1)) (_ 0)))
+(def main () (f 1))
