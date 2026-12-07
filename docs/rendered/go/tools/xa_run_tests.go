@@ -2867,6 +2867,8 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/power_grid/alien_arm.aln",
+		"bench/power_grid/run.aln",
 		"bench/astro_ephem/alien_arm.aln",
 		"bench/astro_ephem/run.aln",
 		"bench/rf_network/alien_arm.aln",
@@ -3097,6 +3099,9 @@ func xrtFmtCheckBenchFiles() any {
 // local
 func xrtFmtCheckTestFiles() any {
 	return []any{
+		"tests/exp_power_grid_test.aln",
+		"tests/exp_power_grid_edge_test.aln",
+		"tests/exp_power_grid_review_test.aln",
 		"tests/exp_astro_ephem_test.aln",
 		"tests/exp_astro_ephem_edge_test.aln",
 		"tests/exp_rf_network_test.aln",
@@ -4278,6 +4283,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			"exp-rf-network-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"rf_network"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-power-grid-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"power_grid"}),
 			envS,
 			wd,
 			nil,

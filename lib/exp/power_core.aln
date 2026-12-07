@@ -1,0 +1,179 @@
+;;; Shared shape, resource, topology and dense real algebra for the grid solvers.
+(module exp.power_core
+  (import result :as r)
+  (import exp.stats_num :as num)
+  (export PowerLimits power-limits power-default-limits power-budget grid-shape? connected?
+    dense-solve dense-inverse finite-output)
+
+  ;; These independent ceilings bound packed allocation size, network dimensions and iteration count.
+  (struct PowerLimits (lanes int) (buses int) (branches int) (generators int) (steps int))
+
+  ;; A public integer must be a fixnum before use in any native arithmetic.
+  (def- cap? ((n int)) -> bool (and (fixnump n) (fx> n 0) (fx<= n 33554432)))
+
+  ;; Exposes a checked policy constructor rather than the underlying record allocator.
+  (def power-limits ((lanes int) (buses int) (branches int) (generators int) (steps int)) -> (r/Result PowerLimits str)
+    (if (and (cap? lanes) (cap? buses) (cap? branches) (cap? generators) (cap? steps))
+      (r/Ok (make-powerlimits lanes buses branches generators steps))
+      (r/Err "power: invalid resource limits")))
+
+  ;; Conservative defaults for dense educational and planning cases.
+  (def power-default-limits () -> PowerLimits (make-powerlimits 1048576 128 512 128 256))
+
+  ;; Check nominal tag, boxed representation, arity and every field before narrowing.
+  (def (power-budget a) ((lim a)) -> (r/Result (vec i64) str)
+    (if (not (and (vecp lim) (powerlimits-p lim) (fx= (len lim) 6))) (r/Err "power: malformed limits")
+      (let ((a (at lim 1)) (b (at lim 2)) (c (at lim 3)) (d (at lim 4)) (e (at lim 5)))
+        (if (and (fixnump a) (fixnump b) (fixnump c) (fixnump d) (fixnump e)
+                 (cap? a) (cap? b) (cap? c) (cap? d) (cap? e))
+          (r/Ok (vec (fx+ a 0) (fx+ b 0) (fx+ c 0) (fx+ d 0) (fx+ e 0)))
+          (r/Err "power: invalid limits fields")))))
+
+  ;; Validates branch endpoint types before executing fixed-width bounds tests.
+  (def- (endpoints? a) ((ends (vec a)) (n i64) (i i64)) -> bool
+    (or (fx= i (len ends))
+      (let ((f (at ends i)) (t0 (at ends (fx+ i 1))))
+        (and (fixnump f) (fixnump t0) (fx>= f 0) (fx< f n) (fx>= t0 0) (fx< t0 n)
+             (not (fx= f t0)) (endpoints? ends n (fx+ i 2))))))
+
+  ;; Check [r, x, charging, tap, shift, thermal rating] rows; zero rating denotes unlimited.
+  (def- parameters? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v))
+      (and (not (and (f64= (f64-vec-ref v i) 0.0) (f64= (f64-vec-ref v (fx+ i 1)) 0.0)))
+           (f64> (f64-vec-ref v (fx+ i 3)) 0.0) (not (f64< (f64-vec-ref v (fx+ i 5)) 0.0))
+           (parameters? v (fx+ i 6)))))
+
+  ;; Bound dimensions before multiplying; permit an empty line list for one-bus systems.
+  (def (grid-shape? a) ((n int) (ends (vec a)) (v f64-vec) (cap (vec i64))) -> bool
+    (let ((m (fx/ (len ends) 2)))
+      (and (fixnump n) (fx>= n 1) (fx<= n 256) (fx<= m 2048) (fx= (len cap) 5)
+           (fx<= n (at cap 1)) (fx<= m (at cap 2))
+           (fx<= (fx* 9 n) (at cap 0)) (fx<= (fx* 6 m) (at cap 0))
+           (fx= (len ends) (fx* 2 m)) (fx= (len v) (fx* 6 m))
+           (endpoints? ends n 0) (num/finite-vector? v) (parameters? v 0))))
+
+  ;; Walks a disjoint-set parent chain; roots always point toward lower IDs.
+  (def- root ((parent &i64-vec) (i i64)) -> i64
+    (let ((p (i64-vec-ref parent i))) (if (fx= p i) i (root parent p))))
+
+  ;; Initializes the connectivity forest without boxing any indices.
+  (def- roots ((p !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx= i n) p (roots (i64-vec-set p i i) (fx+ i 1) n)))
+
+  ;; Counts surviving components, skipping a requested line by row number.
+  (def- (join a) ((ends (vec a)) (p !i64-vec) (i i64) (skip i64) (left i64)) -> bool
+    (cond ((fx= left 1) t)
+          ((fx= i (len ends)) nil)
+          ((fx= i skip) (join ends p (fx+ i 2) skip left))
+          (t (let ((a (at ends i)) (b (at ends (fx+ i 1))))
+               (if (and (fixnump a) (fixnump b) (fx>= a 0) (fx< a (len p)) (fx>= b 0) (fx< b (len p)))
+                 (let ((u (root p a)) (v (root p b)))
+                   (cond ((fx= u v) (join ends p (fx+ i 2) skip left))
+                         ((fx< u v) (join ends (i64-vec-set p v u) (fx+ i 2) skip (fx- left 1)))
+                         (t (join ends (i64-vec-set p u v) (fx+ i 2) skip (fx- left 1)))))
+                 nil)))))
+
+  ;; Exact graph connectivity, independent of floating-point cancellation in outage sensitivities.
+  (def (connected? a) ((n int) (ends (vec a)) (skip int)) -> bool
+    (and (fixnump n) (fx>= n 1) (fx<= n 256) (fixnump skip) (fx>= skip -1) (fx< skip 2048)
+         (fx<= (len ends) 4096) (fx= (fxmod (len ends) 2) 0)
+         (join ends (roots (i64-vec-make n 0) 0 n) 0 (fx* 2 skip) n)))
+
+  ;; Centralizes the contract that no successful vector output contains NaNs or infinities.
+  (def finite-output ((v f64-vec)) -> (r/Result f64-vec str)
+    (if (num/finite-vector? v) (r/Ok v) (r/Err "power: nonfinite result")))
+
+  ;; Swaps trailing portions of two rows; eliminated columns are dead.
+  (def- swap ((a !f64-vec) (i i64) (j i64) (end i64)) -> !f64-vec
+    (if (or (fx= i end) (fx= i j)) a
+      (let ((x (f64-vec-ref a i)) (y (f64-vec-ref a j)))
+        (swap (f64-vec-set (f64-vec-set a i y) j x) (fx+ i 1) (fx+ j 1) end))))
+
+  ;; Finds the maximum magnitude pivot in the current column, using deterministic ties.
+  (def- pivot ((a &f64-vec) (i i64) (end i64) (w i64) (k i64) (best i64) (mx f64)) -> i64
+    (if (fx>= i end) best
+      (let* ((x (f64-vec-ref a (fx+ i k))) (z (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (if (f64> z mx) (pivot a (fx+ i w) end w k i z) (pivot a (fx+ i w) end w k best mx)))))
+
+  ;; Computes one elimination lane without changing the operation or rounding order.
+  (defmacro row-lane (a i j s)
+    `(f64- (f64-vec-ref ,a ,i) (f64* ,s (f64-vec-ref ,a ,j))))
+
+  ;; Four adjacent independent lanes amortize the hot elimination-loop branch.
+  (def- subtract-row ((a !f64-vec) (i i64) (j i64) (end i64) (s f64)) -> !f64-vec
+    (cond ((fx= i end) a)
+          ((fx<= (fx+ i 4) end)
+           (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
+                  (v0 (row-lane a i j s)) (v1 (row-lane a i1 (fx+ j 1) s))
+                  (v2 (row-lane a i2 (fx+ j 2) s)) (v3 (row-lane a i3 (fx+ j 3) s)))
+             (subtract-row (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a i v0) i1 v1) i2 v2) i3 v3)
+               (fx+ i 4) (fx+ j 4) end s)))
+          (t (let ((x (row-lane a i j s)))
+               (subtract-row (f64-vec-set a i x) (fx+ i 1) (fx+ j 1) end s)))))
+
+  ;; Eliminate the pivot from all rows below it, applying the same operation to all right sides.
+  (def- below ((a !f64-vec) (row i64) (end i64) (w i64) (col i64) (p i64) (den f64)) -> !f64-vec
+    (if (fx= row end) a
+      (let* ((i (fx+ row col)) (s (f64/ (f64-vec-ref a i) den)))
+        (below (if (f64= s 0.0) a (subtract-row a (fx+ i 1) (fx+ p 1) (fx+ row w) s))
+          (fx+ row w) end w col p den))))
+
+  ;; Reject noise-sized pivots relative to the original column scale.
+  (def- triangular ((a !f64-vec) (src f64-vec) (k i64) (n i64) (w i64)) -> (r/Result f64-vec str)
+    (if (fx= k n) (r/Ok a)
+      (let* ((row (fx* k w)) (end (fx* n w)) (p (pivot a row end w k row 0.0))
+             (z (f64-vec-ref a (fx+ p k))) (base (pivot src 0 (fx* n n) n k 0 0.0))
+             (floor (f64* 1e-15 (num/abs (f64-vec-ref src (fx+ base k))))))
+        (if (and (f64= (f64- z z) 0.0) (f64> (num/abs z) floor))
+          (triangular (below (swap a (fx+ row k) (fx+ p k) (fx+ row w))
+                        (fx+ row w) end w k (fx+ row k) z) src (fx+ k 1) n w)
+          (r/Err "power: singular real matrix")))))
+
+  ;; Constructs [A | B] or [A | I] directly in a single mutable packed array.
+  (def- augment ((a f64-vec) (b f64-vec) (identity bool) (n i64) (m i64) (i i64) (j i64) (out !f64-vec)) -> !f64-vec
+    (cond ((fx= i n) out)
+          ((fx= j (fx+ n m)) (augment a b identity n m (fx+ i 1) 0 out))
+          (t (let ((x (cond ((fx< j n) (f64-vec-ref a (fx+ (fx* i n) j)))
+                           (identity (if (fx= i (fx- j n)) 1.0 0.0))
+                           (t (f64-vec-ref b (fx+ (fx* i m) (fx- j n)))))))
+               (augment a b identity n m i (fx+ j 1) (f64-vec-set out (fx+ (fx* i (fx+ n m)) j) x))))))
+
+  ;; Back substitution for one right-hand-side lane of the current row.
+  (def- back-dot ((a f64-vec) (out &f64-vec) (row i64) (k i64) (n i64) (m i64) (j i64) (s f64)) -> f64
+    (if (fx= k n) s
+      (back-dot a out row (fx+ k 1) n m j
+        (f64- s (f64* (f64-vec-ref a (fx+ row k)) (f64-vec-ref out (fx+ (fx* k m) j)))))))
+
+  ;; Visits solved rows in reverse order and right-hand sides in increasing order.
+  (def- back ((a f64-vec) (n i64) (m i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx< i 0) out)
+          ((fx= j m) (back a n m (fx- i 1) 0 out))
+          (t (let* ((row (fx* i (fx+ n m)))
+                    (s (back-dot a out row (fx+ i 1) n m j (f64-vec-ref a (fx+ row (fx+ n j)))))
+                    (x (f64/ s (f64-vec-ref a (fx+ row i)))))
+               (back a n m i (fx+ j 1) (f64-vec-set out (fx+ (fx* i m) j) x))))))
+
+  ;; Shared solution path for one or many columns; callers first check the workspace budget.
+  (def- solve ((a f64-vec) (b f64-vec) (n i64) (m i64) (identity bool)) -> (r/Result f64-vec str)
+    (let* ((w (fx+ n m)) ((work !f64-vec) (augment a b identity n m 0 0 (f64-vec-make (fx* n w) 0.0))))
+      (match (triangular work a 0 n w)
+        ((r/Err why) (r/Err why))
+        ((r/Ok u) (finite-output (back u n m (fx- n 1) 0 (f64-vec-make (fx* n m) 0.0)))))))
+
+  ;; Real solve with checked row-major matrix, vector and allocation size.
+  (def dense-solve ((a f64-vec) (b f64-vec) (limit int)) -> (r/Result f64-vec str)
+    (let ((n (len b)))
+      (cond ((not (and (cap? limit) (fixnump limit))) (r/Err "power: bad solve budget"))
+            ((fx= n 0) (if (fx= (len a) 0) (r/Ok b) (r/Err "power: bad solve shape")))
+            ((and (fx<= n 512) (fx<= (fx* n (fx+ n 1)) limit) (fx= (len a) (fx* n n))
+                  (num/finite-vector? a) (num/finite-vector? b)) (solve a b n 1 nil))
+            (t (r/Err "power: invalid real system")))))
+
+  ;; Inverts once when multiple scenarios or fast-decoupled steps share the same system.
+  (def dense-inverse ((a f64-vec) (n int) (limit int)) -> (r/Result f64-vec str)
+    (cond ((not (and (fixnump n) (fixnump limit) (cap? limit) (fx>= n 0) (fx<= n 512)))
+           (r/Err "power: invalid inverse dimensions"))
+          ((fx= n 0) (if (fx= (len a) 0) (r/Ok a) (r/Err "power: bad inverse shape")))
+          ((and (fx<= (fx* 2 (fx* n n)) limit) (fx= (len a) (fx* n n)) (num/finite-vector? a))
+           (solve a a n n t))
+          (t (r/Err "power: invalid real matrix")))))
