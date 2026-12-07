@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 171 fns, 0 structs | 90 effectful]
+// [Alien pure view (rust) | 172 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -703,6 +703,17 @@ pub fn xrt_detect_jobs() -> Val {
 pub fn xrt_cap16(n: Val) -> Val {
     if (n > 16) {
         16
+    } else if (n < 1) {
+        1
+    } else {
+        n
+    }
+}
+
+/// Clamp a parallel worker count to the 1..64 range accepted by alien-test --jobs.
+pub fn xrt_cap64(n: Val) -> Val {
+    if (n > 64) {
+        64
     } else if (n < 1) {
         1
     } else {
@@ -2870,6 +2881,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             "p9lv2",
             xrt_aln_script(repo, "tests/compiler/p9_loop_v2_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "r16-bce-window-airl", "", vec![
+            repo,
+            need_cd,
+            "r16bw",
+            xrt_aln_script(repo, "tests/compiler/r16_bce_window_airl_test.aln", None),
+            env_s
         ])
     ]
 }
@@ -2937,7 +2955,7 @@ pub fn xrt_wave2_jobs(cfg: Val, test_config: Val, test_jobs: Val, lean_jobs: Val
     let repo = cfg.get("repo");
     let wd = (if al_truthy(&(cfg.get("need-cd"))) { repo } else { None });
     let script_path = cfg.get("script-path");
-    let tj_str = xrt_cap16(test_jobs).to_string();
+    let tj_str = xrt_cap64(test_jobs).to_string();
     let lj_str = xrt_cap16(lean_jobs).to_string();
     let fj_str = xrt_cap16(fuzz_jobs).to_string();
     let env_s = vec![cons("PATH", script_path)];

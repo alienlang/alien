@@ -50,20 +50,20 @@ pub fn xa_vlin_in_bound_p(x: Val, lim: Val) -> Val {
     (if al_truthy(&(xa_vecn_int_lit_p(x))) { ((x >= (0 - lim)) && (x <= lim)) } else { None })
 }
 
-/// Adds signed coefficients by identity and drops zero terms immediately.
-pub fn xa_vlin_insert(v: Val, c: Val, ts: Val, acc: Val) -> Val {
+/// Adds signed coefficients by identity and drops zero terms immediately; `vk` is `v`'s identity key, computed once
+/// per insertion by the caller rather than on every step of the sorted walk.
+pub fn xa_vlin_insert(v: Val, vk: Val, c: Val, ts: Val, acc: Val) -> Val {
     if (c == 0) {
         cons(true, xa_append_fast(reverse(acc), ts))
     } else if ts.is_none() {
         cons(true, reverse(cons(cons(v, c), acc)))
     } else {
         let e = head(ts);
-        let vk = xa_vlin_key(v);
         let ek = xa_vlin_key(head(e));
         if al_truthy(&(xa_rec_str_lt(vk, ek))) {
             cons(true, xa_append_fast(reverse(cons(cons(v, c), acc)), ts))
         } else if al_truthy(&(xa_rec_str_lt(ek, vk))) {
-            xa_vlin_insert(v, c, tail(ts), cons(e, acc))
+            xa_vlin_insert(v, vk, c, tail(ts), cons(e, acc))
         } else {
             let n = (c + tail(e));
             if (xa_vlin_in_bound_p(n, 1073741824)).is_none() {
@@ -85,7 +85,7 @@ pub fn xa_vlin_insert_all(xs: Val, ts: Val) -> Val {
         let v = head(head(xs));
         let c = tail(head(xs));
         let r = if al_truthy(&(xa_vlin_in_bound_p(c, 1073741824))) {
-            xa_vlin_insert(v, c, ts, None)
+            xa_vlin_insert(v, xa_vlin_key(v), c, ts, None)
         } else {
             None
         };

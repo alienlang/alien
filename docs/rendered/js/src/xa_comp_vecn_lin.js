@@ -75,20 +75,22 @@ function xaVlinInBoundP(x, lim) {
   return (al_truthy(xaVecnIntLitP(x)) ? (al_bool((x >= (0n - lim))) && al_bool((x <= lim))) : null);
 }
 
-/** Adds signed coefficients by identity and drops zero terms immediately. */
-function xaVlinInsert(v, c, ts, acc) {
+/**
+ * Adds signed coefficients by identity and drops zero terms immediately; `vk` is `v`'s identity key, computed once
+ * per insertion by the caller rather than on every step of the sorted walk.
+ */
+function xaVlinInsert(v, vk, c, ts, acc) {
   if (al_equal(c, 0n)) {
     return cons(true, xaAppendFast(reverse(acc), ts));
   } else if ((ts === null)) {
     return cons(true, reverse(cons(cons(v, c), acc)));
   } else {
     const e = head(ts);
-    const vk = xaVlinKey(v);
     const ek = xaVlinKey(head(e));
     if (al_truthy(xaRecStrLt(vk, ek))) {
       return cons(true, xaAppendFast(reverse(cons(cons(v, c), acc)), ts));
     } else if (al_truthy(xaRecStrLt(ek, vk))) {
-      return xaVlinInsert(v, c, tail(ts), cons(e, acc));
+      return xaVlinInsert(v, vk, c, tail(ts), cons(e, acc));
     } else {
       const n = (c + tail(e));
       if ((xaVlinInBoundP(n, 1073741824n) === null)) {
@@ -109,7 +111,7 @@ function xaVlinInsertAll(xs, ts) {
   } else {
     const v = head(head(xs));
     const c = tail(head(xs));
-    const r = (al_truthy(xaVlinInBoundP(c, 1073741824n)) ? xaVlinInsert(v, c, ts, null) : null);
+    const r = (al_truthy(xaVlinInBoundP(c, 1073741824n)) ? xaVlinInsert(v, xaVlinKey(v), c, ts, null) : null);
     if ((r === null)) {
       return null;
     } else {

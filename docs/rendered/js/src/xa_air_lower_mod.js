@@ -558,9 +558,9 @@ function xaAirLCmodWrapParamGuardsRev(rparams, rptypes, body, cmod) {
 }
 
 /**
- * The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
- * `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
- * are alpha-renamed first.
+ * The struct/ADT and linear-length guards are emitted as source calls to pure `__xa_b_*` aliases and special forms
+ * (and bind `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+ * are alpha-renamed first; the self-tail guard bypass (`xa-air-l-s1-pure-p`) also reads this list as the pure set.
  */
 /** @returns {XaAirLStrList} */
 function xaAirLCmodGuardReservedNames() {
@@ -585,6 +585,12 @@ function xaAirLCmodGuardReservedNames() {
     "__xa_b_symbolp",
     "__xa_b_pairp",
     "__xa_b_not",
+    "__xa_b_=",
+    "__xa_b_+",
+    "__xa_b_*",
+    "__xa_b_fx-",
+    "__xa_b_fxmod",
+    "__xa_b_fx/",
     "__xa_b_functionp",
     "__xa_b_mapp",
     "__xa_b_slicep",

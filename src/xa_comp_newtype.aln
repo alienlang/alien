@@ -58,15 +58,15 @@
 (def xa-nt-any-top-p (forms)
   (cond
     ((null (pairp forms)) nil)
-    ((xa-nt-head-any-p (xa-nt-head-name (car forms))) t)
+    ((xa-nt-head-any-p (xa-nt-head-cand (car forms))) t)
     (t (xa-nt-any-top-p (cdr forms)))))
 
 ;; True when some form of the list, or of a directly nested module body, is headed like a newtype declaration.
 (def xa-nt-any-p (forms)
   (cond
     ((null (pairp forms)) nil)
-    ((xa-nt-head-any-p (xa-nt-head-name (car forms))) t)
-    ((and (equal (xa-nt-head-name (car forms)) "module") (pairp (cdr (car forms)))
+    ((xa-nt-head-any-p (xa-nt-head-cand (car forms))) t)
+    ((and (equal (xa-nt-head-cand (car forms)) "module") (pairp (cdr (car forms)))
        (xa-nt-any-top-p (cdr (cdr (car forms)))))
      t)
     (t (xa-nt-any-p (cdr forms)))))
@@ -74,7 +74,7 @@
 ;; Desugars every newtype declaration at top level and in module bodies; returns `forms` itself when none occurs.
 ;; A declaration nested anywhere else raises message 9.
 (def xa-nt-desugar-forms (forms)
-  (let ((_n (xa-nt-chk-nested (xa-nt-nested-roots forms nil))))
+  (let ((_n (xa-nt-chk-nested (xa-nt-nested-roots forms nil) nil)))
     (if (null (xa-nt-any-p forms))
       forms
       (xa-nt-ds-list forms (xa-nt-import-aliases forms nil) nil))))
@@ -83,9 +83,9 @@
 (def xa-nt-nested-roots (forms acc)
   (cond
     ((null (pairp forms)) acc)
-    ((and (equal (xa-nt-head-name (car forms)) "module") (pairp (cdr (car forms))) (xa-proper-list-p (car forms)))
+    ((and (equal (xa-nt-head-cand (car forms)) "module") (pairp (cdr (car forms))) (xa-proper-list-p (car forms)))
      (xa-nt-nested-roots (xa-rev-prepend (cdr (cdr (car forms))) (cdr forms)) acc))
-    ((xa-nt-head-any-p (xa-nt-head-name (car forms))) (xa-nt-nested-roots (cdr forms) acc))
+    ((xa-nt-head-any-p (xa-nt-head-cand (car forms))) (xa-nt-nested-roots (cdr forms) acc))
     ((and (pairp (car forms)) (xa-proper-list-p (car forms))) (xa-nt-nested-roots (cdr forms) (xa-rev-prepend (cdr (car forms)) acc)))
     (t (xa-nt-nested-roots (cdr forms) acc))))
 
@@ -96,18 +96,34 @@
     ((and (pairp (car cls)) (xa-proper-list-p (car cls))) (xa-nt-case-bodies (cdr cls) (xa-rev-prepend (cdr (car cls)) stk)))
     (t (xa-nt-case-bodies (cdr cls) stk))))
 
-;; Explicit-stack walk raising message 9 on a `newtype`-headed form below declaration position (quoted data skipped).
-(def xa-nt-chk-nested (stk)
+;; Downcased head name of a symbol-headed form when its byte length could spell a head the declaration walks test
+;; (`case`, `quote`, `module`, `newtype`, `quasiquote` or `<alias>/newtype`), else nil, so most forms skip the downcase.
+(def xa-nt-head-cand (f)
+  (if (and (pairp f) (symbolp (car f)) (not (null (car f))))
+    (let* ((s (str (car f)))
+           (n (len s)))
+      (if (or (and (>= n 4) (<= n 7)) (equal n 10) (and (> n 8) (equal (at s (- n 8)) 47)))
+        (string-downcase s)
+        nil))
+    nil))
+
+;; Raises message 9 on a `newtype`-headed form below declaration position (quoted data skipped), walking proper-list
+;; tails `cur` with a stack of pending tails so a nested list costs one cons instead of one per element.
+(def xa-nt-chk-nested (cur stk)
   (cond
-    ((null stk) t)
-    ((null (pairp (car stk))) (xa-nt-chk-nested (cdr stk)))
-    ((xa-str-in (xa-nt-head-name (car stk)) "quote" "quasiquote") (xa-nt-chk-nested (cdr stk)))
-    ((and (equal (xa-nt-head-name (car stk)) "case") (pairp (cdr (car stk))) (xa-proper-list-p (car stk)))
-     (xa-nt-chk-nested (cons (nth 1 (car stk)) (xa-nt-case-bodies (cdr (cdr (car stk))) (cdr stk)))))
-    ((and (xa-nt-head-any-p (xa-nt-head-name (car stk))) (pairp (cdr (car stk))) (pairp (cdr (cdr (car stk)))))
-     (xa-nt-nested-err))
-    ((xa-proper-list-p (car stk)) (xa-nt-chk-nested (xa-rev-prepend (car stk) (cdr stk))))
-    (t (xa-nt-chk-nested (cdr stk)))))
+    ((not (pairp cur)) (if (null stk) t (xa-nt-chk-nested (car stk) (cdr stk))))
+    ((not (pairp (car cur))) (xa-nt-chk-nested (cdr cur) stk))
+    (t
+     (let* ((e (car cur))
+            (hn (xa-nt-head-cand e))
+            (stk2 (if (null (cdr cur)) stk (cons (cdr cur) stk))))
+       (cond
+         ((xa-str-in hn "quote" "quasiquote") (xa-nt-chk-nested (cdr cur) stk))
+         ((and (equal hn "case") (pairp (cdr e)) (xa-proper-list-p e))
+          (xa-nt-chk-nested (cons (nth 1 e) (xa-nt-case-bodies (cdr (cdr e)) nil)) stk2))
+         ((and (xa-nt-head-any-p hn) (pairp (cdr e)) (pairp (cdr (cdr e)))) (xa-nt-nested-err))
+         ((xa-proper-list-p e) (xa-nt-chk-nested e stk2))
+         (t (xa-nt-chk-nested (cdr cur) stk)))))))
 
 ;; Rewrites one scope's form list, recursing into directly nested module bodies.
 (def xa-nt-ds-list (forms als acc)

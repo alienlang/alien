@@ -528,9 +528,9 @@ pub fn xa_air_l_cmod_wrap_param_guards_rev(rparams: Vec<Val>, rptypes: Vec<Val>,
     }
 }
 
-/// The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
-/// `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
-/// are alpha-renamed first.
+/// The struct/ADT and linear-length guards are emitted as source calls to pure `__xa_b_*` aliases and special forms
+/// (and bind `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+/// are alpha-renamed first; the self-tail guard bypass (`xa-air-l-s1-pure-p`) also reads this list as the pure set.
 pub fn xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList {
     vec![
         "__xa_b_vecp",
@@ -553,6 +553,12 @@ pub fn xa_air_l_cmod_guard_reserved_names() -> XaAirLStrList {
         "__xa_b_symbolp",
         "__xa_b_pairp",
         "__xa_b_not",
+        "__xa_b_=",
+        "__xa_b_+",
+        "__xa_b_*",
+        "__xa_b_fx-",
+        "__xa_b_fxmod",
+        "__xa_b_fx/",
         "__xa_b_functionp",
         "__xa_b_mapp",
         "__xa_b_slicep",

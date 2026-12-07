@@ -931,7 +931,7 @@ never-assigned `let`-bound variables initialized by a length expression.
 - Shadowing: a user definition of any of these names shadows the builtin in checking and lowering (the existing
   user-std mechanism), at top level and in modules.
 
-**Runtime routines** (`src/xa_air_rt_w1_data_poly.aln`, Alien-S v2): `rt_b_vecx_append`, `rt_b_vecx_push`,
+**Runtime routines** (`src/xa_air_rt_w1_data_str.aln`, Alien-S v2): `rt_b_vecx_append`, `rt_b_vecx_push`,
 `rt_b_vecx_sub`, and thin `rt_b_vecx_take`, `rt_b_vecx_drop`, `rt_b_vecx_tail` tail-calling `rt_b_vecx_sub`.
 
 - **Layout.** Per family, exactly the payload layout the existing `<k>-ref` / `<k>-set` routines read: tagged `val`
@@ -945,10 +945,14 @@ never-assigned `let`-bound variables initialized by a length expression.
   (`rt_prim_oob`); (5) result size above the family's maximum vector size (`rt_prim_oob`).
 - **Fresh results.** Every result, including an empty one, is a newly allocated object; no shared empty constant.
 - **GC safety.** Operands are kept as tagged `val` values live across the allocation (register-allocator roots, rules
-  R1 to R4); raw payload pointers are re-derived after the allocation. A packed payload is copied with one bulk copy. A
-  `vec` result that the allocator places outside the nursery (large-object old space) records its pointer slots with
-  `rt_rem_slot`, the discipline `rt_b_vec` already follows; inside `with-arena` the result is allocated in the arena as
-  every other allocation.
+  R1 to R4); raw payload pointers are re-derived after the allocation. A payload is copied exactly with one bulk copy,
+  except that a 256..447-byte segment (where `rep movs` start-up dominates) is tail-called into `rt_w1d_vecx_fin`, a
+  32-byte-per-iteration lane loop with 16/8/4/2/1-byte tails (Wave-T23: 256-byte appends 40% faster). A `vec` result
+  that the allocator places outside the nursery is a large old-space block that already carries a whole-object
+  remembered-set entry (`rt_w2s_alloc_old_large`), so it needs no per-slot barrier; inside `with-arena` a result in the
+  nursery above the innermost arena base needs none either (every `rt_rem_slot` would be a no-op), and any other arena
+  result runs `rt_rem_slot` on each pointer slot (Wave-T23: GC64K 64 KiB pointer-vector appends 3.5x faster, arena
+  appends 7x to 10x faster).
 - **Single evaluation.** Ordinary call semantics: each operand is evaluated once, left to right.
 - x86-64 template shards regenerated with `make templates`; AArch64 lowers the routines on each compile.
 

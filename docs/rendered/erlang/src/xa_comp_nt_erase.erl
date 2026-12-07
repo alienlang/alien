@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 68 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xa_nte_needed_p/1, xa_nte_name_code/2, xa_nte_opt/1, xa_nte_code/2, xa_nte_codes/3, xa_nte_union/2, xa_nte_dedupe/2, xa_nte_ftab/2, xa_nte_ftab_loop/3, xa_nte_st0/1, xa_nte_st0_loop/3, xa_nte_names/1, xa_nte_add_helpers/3, xa_nte_helpers/3, xa_nte_binders/2, xa_nte_bind_names/2, xa_nte_known_p/3, xa_nte_kind_of/2, xa_nte_call_kind/3, xa_nte_guard_expr/4, xa_nte_call/3, xa_nte_expr/2, xa_nte_cx_forget/2, xa_nte_forget_env/2, xa_nte_letstar_binds/3, xa_nte_cx_env/2, xa_nte_let/2, xa_nte_let_binds/3, xa_nte_let_env/3, xa_nte_list/3, xa_nte_param_env/3, xa_nte_funs/6, xa_nte_unmark/1, xa_nte_unmark_list/2, xa_nte_cmod_with/3, xa_nte_syms/2, xa_nte_ref_syms/4, xa_nte_live_ord/5, xa_nte_live_ord_loop/5, xa_nte_drop_refined/2, xa_nte_drop_refined_loop/3, xa_nte_cmod/1, xa_nte_finish/1, xa_nte_finish_funs/2, xa_nte_code_left_p/1, xa_nte_ft_left/2, xa_nte_cast_left_p/1, xa_nte_fn_cast_left/2, xa_nte_assert_done/1, xa_nte_stage/5, xa_nte_valid_meta_p/1, xa_nte_lc_name_p/1, xa_nte_lc_names_p/1, xa_nte_clean_p/1, xa_nte_meta_names/2, xa_nte_strip_sigil/1, xa_nte_mentions_p/2, xa_nte_iface_t21_p/3, xa_nte_item_t21_p/2, xa_nte_item_names/2, xa_nte_chk_groups/5, xa_nte_has_units_p/1, xa_nte_items/1, xa_nte_has_t21_marker_p/1, xa_nte_user_spell/1, xa_nte_spell_list/2, xa_nte_rw_items/2, xa_nte_rw_items_loop/3]).
+-export([xa_nte_needed_p/1, xa_nte_name_code/2, xa_nte_opt/1, xa_nte_code/2, xa_nte_codes/3, xa_nte_union/2, xa_nte_dedupe/2, xa_nte_ftab/2, xa_nte_ftab_loop/3, xa_nte_st0/1, xa_nte_st0_loop/3, xa_nte_names/1, xa_nte_add_helpers/3, xa_nte_helpers/3, xa_nte_binders/2, xa_nte_bind_names/2, xa_nte_known_p/3, xa_nte_kind_of/2, xa_nte_call_kind/3, xa_nte_guard_expr/4, xa_nte_call/3, xa_nte_expr/2, xa_nte_cx_forget/2, xa_nte_forget_env/2, xa_nte_letstar_binds/3, xa_nte_cx_env/2, xa_nte_let/2, xa_nte_let_binds/3, xa_nte_let_env/3, xa_nte_list/3, xa_nte_param_env/3, xa_nte_funs/6, xa_nte_unmark/1, xa_nte_unmark_list/2, xa_nte_cmod_with/3, xa_nte_syms/3, xa_nte_ref_syms/4, xa_nte_live_ord/5, xa_nte_live_ord_loop/5, xa_nte_drop_refined/2, xa_nte_drop_refined_loop/3, xa_nte_cmod/1, xa_nte_finish/1, xa_nte_finish_funs/2, xa_nte_code_left_p/1, xa_nte_ft_left/2, xa_nte_cast_left_p/2, xa_nte_fn_cast_left/2, xa_nte_assert_done/1, xa_nte_stage/5, xa_nte_valid_meta_p/1, xa_nte_lc_name_p/1, xa_nte_lc_names_p/1, xa_nte_clean_p/1, xa_nte_meta_names/2, xa_nte_strip_sigil/1, xa_nte_mentions_p/2, xa_nte_iface_t21_p/3, xa_nte_item_t21_p/2, xa_nte_item_names/2, xa_nte_chk_groups/5, xa_nte_has_units_p/1, xa_nte_items/1, xa_nte_has_t21_marker_p/1, xa_nte_user_spell/1, xa_nte_spell_list/2, xa_nte_rw_items/2, xa_nte_rw_items_loop/3]).
 
 %% True when stypes `st` declares at least one newtype, so the module needs erasure.
 xa_nte_needed_p(St) ->
@@ -570,23 +570,37 @@ xa_nte_cmod_with(Mod, Ft, St) ->
     ),
     xa_cmod_set_typtbl(Mod1, [Ft1, xa_nte_st0(St)]).
 
-%% Adds every symbol name occurring in a form tree (quoted data skipped) to set `acc`.
-xa_nte_syms(Stk, Acc) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> Acc;
-        false -> case (is_atom(al_car(Stk)) andalso (not al_null(al_car(Stk)))) of
-            true -> xa_nte_syms(al_cdr(Stk), al_put(Acc, string:lowercase(al_str(al_car(Stk))), true));
-            false -> case al_null(al_pairp(al_car(Stk))) of
-                true -> xa_nte_syms(al_cdr(Stk), Acc);
-                false -> case (is_atom(al_car(al_car(Stk))) andalso (al_str(al_car(al_car(Stk))) =:= "quote")) of
-                    true -> xa_nte_syms(al_cdr(Stk), Acc);
-                    false -> case al_truthy(xa_proper_list_p(al_car(Stk))) of
-                        true -> xa_nte_syms(xa_rev_prepend(al_car(Stk), al_cdr(Stk)), Acc);
-                        false -> xa_nte_syms(al_cdr(Stk), Acc)
+%% Adds every symbol name occurring in the forms of proper list `cur` (quoted data skipped) to set `acc`, keeping
+%% the pending list tails on `stk` so a nested list costs one cons instead of one per element.
+xa_nte_syms(Cur, Stk, Acc) ->
+    case (not (is_list(Cur) andalso Cur =/= [])) of
+        true ->
+            case (Stk =:= nil orelse Stk =:= []) of
+                true -> Acc;
+                false -> xa_nte_syms(al_car(Stk), al_cdr(Stk), Acc)
+            end;
+        false ->
+            E = al_car(Cur),
+            case (is_atom(E) andalso (not (E =:= nil orelse E =:= []))) of
+                true -> xa_nte_syms(al_cdr(Cur), Stk, al_put(Acc, string:lowercase(al_str(E)), true));
+                false -> case al_null((is_list(E) andalso E =/= [])) of
+                    true -> xa_nte_syms(al_cdr(Cur), Stk, Acc);
+                    false -> case (is_atom(al_car(E)) andalso (al_str(al_car(E)) =:= "quote")) of
+                        true -> xa_nte_syms(al_cdr(Cur), Stk, Acc);
+                        false -> case al_truthy(xa_proper_list_p(E)) of
+                            true -> xa_nte_syms(
+                                E,
+                                case al_null(al_cdr(Cur)) of
+                                    true -> Stk;
+                                    false -> al_cons(al_cdr(Cur), Stk)
+                                end,
+                                Acc
+                            );
+                            false -> xa_nte_syms(al_cdr(Cur), Stk, Acc)
+                        end
                     end
                 end
             end
-        end
     end.
 
 %% Symbols referenced by the bodies of the non-helper functions of `names`.
@@ -601,7 +615,7 @@ xa_nte_ref_syms(Names, Funs, Hm, Acc) ->
                 Hm,
                 case (al_truthy(xa_sb_has_p(al_car(Names), Hm)) orelse al_null((is_list(Frec) andalso Frec =/= []))) of
                     true -> Acc;
-                    false -> xa_nte_syms([al_nth(3, Frec)], Acc)
+                    false -> xa_nte_syms([al_nth(3, Frec)], nil, Acc)
                 end
             )
     end.
@@ -609,7 +623,7 @@ xa_nte_ref_syms(Names, Funs, Hm, Acc) ->
 %% Function order without the erased helpers nothing references any more (exported helpers stay), so an erased
 %% program carries no dead wrapper functions.
 xa_nte_live_ord(Names, Funs, Hm, Tops, Exps) ->
-    Refs = xa_nte_ref_syms(Names, Funs, Hm, xa_nte_syms([Tops], #{})),
+    Refs = xa_nte_ref_syms(Names, Funs, Hm, xa_nte_syms([Tops], nil, #{})),
     xa_nte_live_ord_loop(Names, Hm, Refs, Exps, nil).
 
 %% Filter loop of `xa-nte-live-ord`.
@@ -701,21 +715,34 @@ xa_nte_ft_left(Ks, Ft) ->
         end
     end.
 
-%% True when an expression tree still holds a cast.
-xa_nte_cast_left_p(Stk) ->
-    case (Stk =:= nil orelse Stk =:= []) of
-        true -> nil;
-        false -> case al_null(al_pairp(al_car(Stk))) of
-            true -> xa_nte_cast_left_p(al_cdr(Stk));
-            false -> case (is_atom(al_car(al_car(Stk))) andalso (al_str(al_car(al_car(Stk))) =:= "quote")) of
-                true -> xa_nte_cast_left_p(al_cdr(Stk));
-                false -> case (is_atom(al_car(al_car(Stk))) andalso
-                    (not al_null(al_car(al_car(Stk)))) andalso
-                    al_truthy(xa_nt_cast_head_p(al_str(al_car(al_car(Stk)))))) of
+%% True when a form of proper list `cur` still holds a cast (quoted data skipped); pending list tails wait on `stk`,
+%% so the walk conses once per nested list and converts each head symbol to a string once.
+xa_nte_cast_left_p(Cur, Stk) ->
+    case (not (is_list(Cur) andalso Cur =/= [])) of
+        true -> case (Stk =:= nil orelse Stk =:= []) of
+            true -> nil;
+            false -> xa_nte_cast_left_p(al_car(Stk), al_cdr(Stk))
+        end;
+        false -> case al_null(al_pairp(al_car(Cur))) of
+            true -> xa_nte_cast_left_p(al_cdr(Cur), Stk);
+            false -> E = al_car(Cur),
+            Hs = case (is_atom(al_car(E)) andalso (not al_null(al_car(E)))) of
+                true -> al_str(al_car(E));
+                false -> nil
+            end,
+            case (Hs =:= "quote") of
+                true -> xa_nte_cast_left_p(al_cdr(Cur), Stk);
+                false -> case (al_truthy(Hs) andalso al_truthy(xa_nt_cast_head_p(Hs))) of
                     true -> true;
-                    false -> case al_truthy(xa_proper_list_p(al_car(Stk))) of
-                        true -> xa_nte_cast_left_p(xa_rev_prepend(al_car(Stk), al_cdr(Stk)));
-                        false -> xa_nte_cast_left_p(al_cdr(Stk))
+                    false -> case al_truthy(xa_proper_list_p(E)) of
+                        true -> xa_nte_cast_left_p(
+                            E,
+                            case al_null(al_cdr(Cur)) of
+                                true -> Stk;
+                                false -> al_cons(al_cdr(Cur), Stk)
+                            end
+                        );
+                        false -> xa_nte_cast_left_p(al_cdr(Cur), Stk)
                     end
                 end
             end
@@ -730,7 +757,7 @@ xa_nte_fn_cast_left(Names, Funs) ->
             Frec = xa_sb_get_val(al_car(Names), Funs),
             case (is_list(Frec) andalso Frec =/= []) of
                 true ->
-                    xa_nte_cast_left_p([al_nth(3, Frec)]);
+                    xa_nte_cast_left_p([al_nth(3, Frec)], nil);
                 false -> nil
             end
         end) of

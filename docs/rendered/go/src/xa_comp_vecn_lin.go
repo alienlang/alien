@@ -151,20 +151,20 @@ func xaVlinInBoundP(x any, lim any) any {
 	return alAnd(xaVecnIntLitP(x), func() any { return ((x >= (0 - lim)) && (x <= lim)) })
 }
 
-// Adds signed coefficients by identity and drops zero terms immediately.
-func xaVlinInsert(v any, c any, ts any, acc any) any {
+// Adds signed coefficients by identity and drops zero terms immediately; `vk` is `v`'s identity key, computed once
+// per insertion by the caller rather than on every step of the sorted walk.
+func xaVlinInsert(v any, vk any, c any, ts any, acc any) any {
 	if alEqual(c, 0) {
 		return alCons(true, xaAppendFast(reverse(acc), ts))
 	} else if (ts == nil) {
 		return alCons(true, reverse(alCons(alCons(v, c), acc)))
 	} else {
 		e := alHead(ts)
-		vk := xaVlinKey(v)
 		ek := xaVlinKey(alHead(e))
 		if alTruthy(xaRecStrLt(vk, ek)) {
 			return alCons(true, xaAppendFast(reverse(alCons(alCons(v, c), acc)), ts))
 		} else if alTruthy(xaRecStrLt(ek, vk)) {
-			return xaVlinInsert(v, c, alTail(ts), alCons(e, acc))
+			return xaVlinInsert(v, vk, c, alTail(ts), alCons(e, acc))
 		} else {
 			n := (c + alTail(e))
 			if (xaVlinInBoundP(n, 1073741824) == nil) {
@@ -185,7 +185,7 @@ func xaVlinInsertAll(xs any, ts any) any {
 	} else {
 		v := alHead(alHead(xs))
 		c := alTail(alHead(xs))
-		r := func() any { if alTruthy(xaVlinInBoundP(c, 1073741824)) { return xaVlinInsert(v, c, ts, nil) }; return nil }()
+		r := func() any { if alTruthy(xaVlinInBoundP(c, 1073741824)) { return xaVlinInsert(v, xaVlinKey(v), c, ts, nil) }; return nil }()
 		if (r == nil) {
 			return nil
 		} else {
