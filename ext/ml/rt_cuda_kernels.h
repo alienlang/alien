@@ -343,6 +343,10 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.w4t_v2_mod);
             st->cu.w4t_v2_mod = NULL;
         }
+        if (st->cu.q3_mod) {
+            st->cu.cuModuleUnload(st->cu.q3_mod);
+            st->cu.q3_mod = NULL;
+        }
         if (st->cu.awq_mod) {
             st->cu.cuModuleUnload(st->cu.awq_mod);
             st->cu.awq_mod = NULL;
@@ -351,9 +355,22 @@ static void rt_cuda_shutdown(RtState *st) {
             st->cu.cuModuleUnload(st->cu.nvfp4_mod);
             st->cu.nvfp4_mod = NULL;
         }
+        if (st->cu.grammar_mod) {
+            st->cu.cuModuleUnload(st->cu.grammar_mod);
+            st->cu.grammar_mod = NULL;
+        }
+        if (st->cu.ann_mod) {
+            st->cu.cuModuleUnload(st->cu.ann_mod);
+            st->cu.ann_mod = NULL;
+        }
+        if (st->cu.vitf_mod) {
+            st->cu.cuModuleUnload(st->cu.vitf_mod);
+            st->cu.vitf_mod = NULL;
+        }
         if (st->cu.w8a8_teardown) st->cu.w8a8_teardown(st);
         if (st->cu.sparse24_teardown) st->cu.sparse24_teardown(st);
         if (st->cu.qs_teardown) st->cu.qs_teardown(st);
+        if (st->cu.jagged_teardown) st->cu.jagged_teardown(st);
         rt_cuda_colred_teardown(st); /* CR5-W1 */
         rt_cuda_paged_attn_teardown(st);
         if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);

@@ -3436,10 +3436,7 @@ static int rt_ann_dispatch_impl(RtState *st, const char *verb, char **toks, int 
     };
     RtAnnVerb op = ANN_CREATE;
     while (op < ANN_VERB_COUNT && strcmp(verb, names[op]) != 0) ++op;
-    if (op == ANN_VERB_COUNT) {
-        rt_ann_err(errcode, errbuf, errsz, "ERR_PARSE", "unknown verb");
-        return -1;
-    }
+    if (op == ANN_VERB_COUNT) return 0;
     if (st->is_cuda) {
         rt_ann_err(errcode, errbuf, errsz, "ERR_UNSUPPORTED", "ANN verbs require the cpu backend");
         return -1;

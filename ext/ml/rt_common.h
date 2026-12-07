@@ -687,6 +687,7 @@ typedef struct {
     CUfunction fn_v2_copy_2d_to_3d_bf16;
     CUfunction fn_v2_copy_3d_to_2d_bf16;
     CUfunction fn_v2_copy_2d_slice_bf16;
+    CUfunction fn_v2_copy_2d_slice_scaled_bf16;
     CUfunction fn_v2_unpack_sharded_bf16;
     /* Built-in PTX 7.0 multi-tensor optimizer engine (rt_cuda_optim.h) */
     CUmodule optim_mod;
@@ -723,12 +724,27 @@ typedef struct {
     /* Universal quantizer & calibrated pruning suite (rt_cuda_quant_suite.h) */
     void *qs_state;
     void (*qs_teardown)(void *st);
+    /* Qwen3 QK-Norm & MoE serving kernels (rt_cuda_qwen3_moe.h) */
+    CUmodule q3_mod;
+    CUfunction q3_fn[16];
+    /* Jagged FlashAttention-2 / HSTU state (RtJagState*, rt_cuda_jagged_attn.h) */
+    void *jagged;
+    void (*jagged_teardown)(void *st);
     /* Native AWQ & GPTQ W4A16 kernels (rt_cuda_awq_gptq.h) */
     CUmodule awq_mod;
     CUfunction awq_fn[16];
     /* Native NVFP4 (E2M1 + FP8-E4M3) kernels (rt_cuda_nvfp4.h) */
     CUmodule nvfp4_mod;
     CUfunction nvfp4_fn[36];
+    /* GPU constrained structured decoding (rt_cuda_grammar.h) */
+    CUmodule grammar_mod;
+    CUfunction grammar_fn[4];
+    /* GPU RAG & Vector-Search ANN kernels (rt_cuda_ann.h) */
+    CUmodule ann_mod;
+    CUfunction ann_fn[20];
+    /* Vision Foundation ViT kernels (rt_cuda_vision_vit.h) */
+    CUmodule vitf_mod;
+    CUfunction vitf_fn[32];
     /* Serving PTX modules have the same lifetime as the session's CUDA graphs. */
     CUmodule l3_mod, sv_mod;
     CUfunction l3_fn[16], sv_fn[13];
@@ -753,6 +769,10 @@ typedef struct {
 } CudaPoolEntry;
 
 #define RT_MAX_CGRAPHS 64
+
+typedef struct {
+    uint64_t first, last;
+} RtGraphUses;
 
 typedef struct {
     bool in_use;
@@ -1129,6 +1149,29 @@ static inline const char *rt_cuda_sync_errcode(const RtState *st, CUresult r) {
 
 static inline CUresult rt_cuda_free_quiesced(RtState *st, CUdeviceptr p) {
     return st->cu.cuMemFree_v2(p);
+}
+
+static inline CUresult rt_cuda_sync_quiesced(RtState *st) {
+    return rt_cuda_sync(st);
+}
+
+static inline void rt_cgraph_note_use(RtState *st, RtGraphUses *u) {
+    if (!st || !u || !st->cu.is_capturing) return;
+    int gid = st->cu.capturing_gid;
+    if (gid <= 0 || gid >= RT_MAX_CGRAPHS) return;
+    uint64_t seq = st->cgraphs[gid].cap_seq;
+    if (!seq) return;
+    if (!u->first || seq < u->first) u->first = seq;
+    if (seq > u->last) u->last = seq;
+}
+
+static inline bool rt_cgraph_uses_live(const RtState *st, RtGraphUses u) {
+    if (!st || !u.first) return false;
+    for (int i = 1; i < RT_MAX_CGRAPHS; ++i) {
+        const RtCudaGraph *cg = &st->cgraphs[i];
+        if (cg->in_use && cg->cap_seq >= u.first && cg->cap_seq <= u.last) return true;
+    }
+    return false;
 }
 
 #define RT_CUDA_ERROR_OUT_OF_MEMORY 2

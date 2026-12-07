@@ -1129,10 +1129,15 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
 #include "rt_cuda_serve_ext.h"
 #include "rt_cuda_w8a8.h"
 #include "rt_cuda_sparse24.h"
+#include "rt_cuda_qwen3_moe.h"
 #include "rt_cuda_awq_gptq.h"
 #include "rt_cuda_mxfp4.h"
 #include "rt_cuda_nvfp4.h"
 #include "rt_cuda_quant_suite.h"
+#include "rt_cuda_grammar.h"
+#include "rt_cuda_ann.h"
+#include "rt_cuda_vision_vit.h"
+#include "rt_cuda_jagged_attn.h"
 
 static int split_ws(char *s, char **toks, int max_toks) {
     int n = 0;
@@ -3505,8 +3510,11 @@ static bool rt_is_big_ext_verb(const char *verb) {
            strncmp(verb, "LLAMA3_", 7) == 0 ||
            strncmp(verb, "L3_", 3) == 0 ||
            strncmp(verb, "SV_", 3) == 0 ||
+           strncmp(verb, "Q3_", 3) == 0 ||
            strncmp(verb, "AWQ_", 4) == 0 ||
-           strncmp(verb, "NVFP4_", 6) == 0;
+           strncmp(verb, "NVFP4_", 6) == 0 ||
+           strncmp(verb, "ANN_", 4) == 0 ||
+           strncmp(verb, "VITF_", 5) == 0;
 }
 
 /* Unified extension dispatcher shared by handle_line and EXT_MULTI. */
@@ -3524,8 +3532,11 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
         if (dr == 0) dr = rt_cuda_llama3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_serve_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_llama3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_qwen3_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_awq_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_nvfp4_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_ann_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_vitf_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr != 0) return dr;
     }
     int dr = rt_nccl_p2p_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
@@ -3560,6 +3571,8 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
     if (dr == 0) dr = rt_cuda_w8a8_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_mxfp4_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_qs_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_grammar_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_jagged_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     return dr;
 }
 
@@ -5227,6 +5240,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             rt_cuda_mxfp4_prepare_capture(st);
             rt_cuda_w8a8_prepare_capture(st);
             rt_cuda_qs_prepare_capture(st);
+            rt_cuda_grammar_prepare_capture(st);
         }
         char ext_payload[128] = {0}, errcode[64] = {0}, errbuf[256] = {0};
         char *big_payload = rt_is_big_ext_verb(verb) ? (char *)calloc(1, RT_ST_PAYLOAD) : NULL;
