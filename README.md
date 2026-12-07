@@ -11,7 +11,7 @@
 **Our mission is to unlock extreme performance and efficiency across the software ecosystem while improving correctness and trust.**
 
 Alien is one pure, native, formally verifiable language across systems, databases, web, mobile, browser, ML, analytics, and operating systems.
-Its pure S-expression core lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can read Alien code in their favorite syntax via `alien-render`.
+Its simple core lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can read Alien code rendered in their favorite syntax via `alien-render`.
 
 For updates follow [@yarivs](http://x.com/yarivs).
 
