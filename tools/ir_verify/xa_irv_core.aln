@@ -401,13 +401,10 @@
 (def xav-split-lines ((s str)) -> xai-str-list
   (xav-split-lines-loop s 0 (len s) nil))
 
-;; Insert keys from a source map into a destination map when not already present.
-(def (xav-map-union-keys k v) ((ks (list k)) (src (map k v)) (dst (map k v))) -> (map k v)
-  (if (null ks)
-    dst
-    (let ((key (car ks)))
-      (xav-map-union-keys (cdr ks) src
-        (if (has dst key) dst (put dst key (get src key)))))))
+;; Insert the entries of set `src` missing from set `dst` into `dst` (an unordered zero-allocation map-fold: the
+;; union does not depend on the visiting order, so no sorted key list is built).
+(def- xav-map-union-into ((src xai-str-set) (dst xai-str-set)) -> xai-str-set
+  (map-fold (lambda ((acc xai-str-set) k v) -> xai-str-set (if (has acc k) acc (put acc k v))) dst src))
 
 ;; Union the P1 sets, retaining either input unchanged when they already agree.
 (def xav-map-union ((a xai-str-set) (b xai-str-set)) -> xai-str-set
@@ -415,8 +412,8 @@
     ((eq a b) a)
     ((fx= (map-len a) 0) b)
     ((fx= (map-len b) 0) a)
-    ((fx< (map-len a) (map-len b)) (xav-map-union-keys (map-keys a) a b))
-    (t (xav-map-union-keys (map-keys b) b a))))
+    ((fx< (map-len a) (map-len b)) (xav-map-union-into a b))
+    (t (xav-map-union-into b a))))
 
 ;; Compare boolean sets without materializing and sorting their keys.
 (def (xav-set-eq-p k) ((a (map k bool)) (b (map k bool))) -> bool
@@ -962,7 +959,7 @@
         (xav-rt-xmm-partial-map)))
 
 ;; Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
-;; MIR summaries in slots 5..11), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
+;; MIR summaries in slots 5..12), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
 ;; list on every call or jump the step verifies.
 (def xav-rt-tbl ((rt-tbls list) (k i64) dflt)
   (cond

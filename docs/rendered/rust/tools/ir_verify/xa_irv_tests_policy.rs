@@ -2106,6 +2106,7 @@ fn xav_pol_neg_v3_cases() -> Vec<Val> {
                         vec![1, 4, 5],
                         vec![19, 5],
                         vec![2, 11, 7, 8],
+                        vec![4, 10, 7],
                         vec![60, 11]
                     ]
                 ]
