@@ -288,6 +288,14 @@ export function xaOpIdM2(op: string): bigint {
     return 184n;
   } else if (al_equal(op, "maxsd-xx")) {
     return 185n;
+  } else if (al_equal(op, "minps-xx")) {
+    return 200n;
+  } else if (al_equal(op, "minpd-xx")) {
+    return 201n;
+  } else if (al_equal(op, "maxps-xx")) {
+    return 202n;
+  } else if (al_equal(op, "maxpd-xx")) {
+    return 203n;
   } else if (al_equal(op, "mulpd-xx")) {
     return 100n;
   } else if (al_equal(op, "movsd-xx")) {
@@ -371,6 +379,14 @@ export function xaOpIdP(op: string): bigint {
     return 193n;
   } else if (al_equal(op, "pand-xx")) {
     return 195n;
+  } else if (al_equal(op, "psubd-xx")) {
+    return 199n;
+  } else if (al_equal(op, "pcmpgtd-xx")) {
+    return 204n;
+  } else if (al_equal(op, "pmuludq-xx")) {
+    return 205n;
+  } else if (al_equal(op, "punpckldq-xx")) {
+    return 206n;
   } else if (al_equal(op, "pshufd-xxi")) {
     return 155n;
   } else if (al_equal(op, "pshufb-xx")) {
@@ -410,6 +426,8 @@ export function xaOpIdS(op: string): bigint {
     return 87n;
   } else if (al_equal(op, "subpd-xx")) {
     return 194n;
+  } else if (al_equal(op, "subps-xx")) {
+    return 198n;
   } else if (al_equal(op, "sqrtsd-xx")) {
     return 90n;
   } else if (al_equal(op, "setcc")) {
@@ -2610,6 +2628,15 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 195n:
     case 196n:
     case 197n:
+    case 198n:
+    case 199n:
+    case 200n:
+    case 201n:
+    case 202n:
+    case 203n:
+    case 204n:
+    case 205n:
+    case 206n:
     {
       return null;
     }
@@ -4009,6 +4036,15 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 193n:
     case 194n:
     case 195n:
+    case 198n:
+    case 199n:
+    case 200n:
+    case 201n:
+    case 202n:
+    case 203n:
+    case 204n:
+    case 205n:
+    case 206n:
     {
       return null;
     }
@@ -5786,6 +5822,42 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     case 195n:
     {
       return xaGasXx("  pand ", nth(1n, ins), nth(2n, ins));
+    }
+    case 198n:
+    {
+      return xaGasXx("  subps ", nth(1n, ins), nth(2n, ins));
+    }
+    case 199n:
+    {
+      return xaGasXx("  psubd ", nth(1n, ins), nth(2n, ins));
+    }
+    case 200n:
+    {
+      return xaGasXx("  minps ", nth(1n, ins), nth(2n, ins));
+    }
+    case 201n:
+    {
+      return xaGasXx("  minpd ", nth(1n, ins), nth(2n, ins));
+    }
+    case 202n:
+    {
+      return xaGasXx("  maxps ", nth(1n, ins), nth(2n, ins));
+    }
+    case 203n:
+    {
+      return xaGasXx("  maxpd ", nth(1n, ins), nth(2n, ins));
+    }
+    case 204n:
+    {
+      return xaGasXx("  pcmpgtd ", nth(1n, ins), nth(2n, ins));
+    }
+    case 205n:
+    {
+      return xaGasXx("  pmuludq ", nth(1n, ins), nth(2n, ins));
+    }
+    case 206n:
+    {
+      return xaGasXx("  punpckldq ", nth(1n, ins), nth(2n, ins));
     }
     case 186n:
     {

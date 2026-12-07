@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 88 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 89 fns, 0 structs | 1 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1652,6 +1652,18 @@ pub fn xa_be_a64_v_neon_mn(opstr: Val, ety: Val) -> Val {
         } else {
             sym("v-mul")
         }
+    } else if (opstr == "v.min") {
+        if (al_truthy(&(fl)) || (ety == "i64")) {
+            None
+        } else {
+            sym("v-smin")
+        }
+    } else if (opstr == "v.max") {
+        if (al_truthy(&(fl)) || (ety == "i64")) {
+            None
+        } else {
+            sym("v-smax")
+        }
     } else if (opstr == "v.cmpeq") {
         if al_truthy(&(fl)) {
             sym("v-fcmeq")
@@ -1693,6 +1705,56 @@ pub fn xa_be_a64_v_op_arr(opstr: Val, vty: Val) -> Val {
         }
     } else {
         xa_be_a64_v_arr_of(vty)
+    }
+}
+
+/// Lower `v.min`/`v.max` on f32/f64/i64 lanes via NEON `fcmgt`/`cmgt` + `bsl` so float NaN and -0.0/+0.0 match
+/// scalar `(if (< a b) a b)` / `(if (> a b) a b)` and x86-64 SSE `minps`/`minpd`/`maxps`/`maxpd` bit-for-bit.
+pub fn xa_be_a64_emit_v_neon_minmax(min_p: Val, vty: Val, d0_xloc: Val, op_a: Val, op_b: Val, loc_map: Val, vmap: Val, fr: Val, data_map: Val, st: Val) -> Val {
+    let vi = xa_be_a64_vec_info(vty);
+    let ety = nth(0, vi);
+    let fl = ((ety == "f64") || (ety == "f32"));
+    let cmp_mn = (if al_truthy(&(fl)) { sym("v-fcmgt") } else { sym("v-cmgt") });
+    let arr = xa_be_a64_v_arr_of(vty);
+    let barr = (if (nth(3, vi) > 8) { sym("b16") } else { sym("b8") });
+    let pa = xa_be_a64_v_src(op_a, 30, loc_map, vmap, fr, data_map, st);
+    let pb = xa_be_a64_v_src(op_b, 31, loc_map, vmap, fr, data_map, tail(pa));
+    let ra = head(pa);
+    let rb = head(pb);
+    let dx = xa_be_a64_op_fpr_id(d0_xloc);
+    let borrow = (
+        ((dx < 0) || ((dx == ra) || (dx == rb))) &&
+        (((ra == 30) || (rb == 30)) && ((ra == 31) || (rb == 31)))
+    );
+    let rm = (if ((dx >= 0) && (!(dx == ra)) && (!(dx == rb))) { dx } else { (if ((!(ra == 30)) && (!(rb == 30))) { 30 } else { (if ((!(ra == 31)) && (!(rb == 31))) { 31 } else { xa_be_a64_pick_fpr_temp(vec![dx, 30, 31]) }) }) });
+    let s0 = if al_truthy(&(borrow)) {
+        {
+            let __th_1 = tail(pb);
+            let __th_2 = xa_be_a64_emit(vec![sym("sub-i"), 31, 31, 16], __th_1);
+            xa_be_a64_emit(vec![sym("str-q"), rm, 31, 0], __th_2)
+        }
+    } else {
+        tail(pb)
+    };
+    let s1 = {
+        let __th_1 = s0;
+        let __th_2 = xa_be_a64_emit(
+            if al_truthy(&(min_p)) {
+                vec![cmp_mn, arr, rm, rb, ra]
+            } else {
+                vec![cmp_mn, arr, rm, ra, rb]
+            },
+            __th_1
+        );
+        let __th_3 = xa_be_a64_emit(vec![sym("v-bsl"), barr, rm, ra, rb], __th_2);
+        xa_be_a64_v_put(d0_xloc, rm, fr, __th_3)
+    };
+    if al_truthy(&(borrow)) {
+        let __th_1 = s1;
+        let __th_2 = xa_be_a64_emit(vec![sym("ldr-q"), rm, 31, 0], __th_1);
+        xa_be_a64_emit(vec![sym("add-i"), 31, 31, 16], __th_2)
+    } else {
+        s1
     }
 }
 
@@ -2536,6 +2598,8 @@ pub fn xa_be_a64_lower_inst_op(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: V
         } else if ((opstr == "v.add") ||
             (opstr == "v.sub") ||
             (opstr == "v.mul") ||
+            (opstr == "v.min") ||
+            (opstr == "v.max") ||
             (opstr == "v.cmpeq") ||
             (opstr == "v.cmpgt") ||
             (opstr == "v.or") ||
@@ -2545,10 +2609,12 @@ pub fn xa_be_a64_lower_inst_op(ins: Val, ipos: Val, air_fn: Val, ctx: Val, st: V
             let op_b = nth(1, args);
             let vty = xa_air_v_op_type(op_a, valtbl);
             let mn = xa_be_a64_v_neon_mn(opstr, nth(0, xa_be_a64_vec_info(vty)));
-            if mn.is_none() {
-                xa_be_a64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
-            } else {
+            if (!mn.is_none()) {
                 xa_be_a64_emit_v_neon_bin(mn, xa_be_a64_v_op_arr(opstr, vty), d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st)
+            } else if ((opstr == "v.min") || (opstr == "v.max")) {
+                xa_be_a64_emit_v_neon_minmax((opstr == "v.min"), vty, d0_xloc, op_a, op_b, loc_map, vmap, fr, data_map, st)
+            } else {
+                xa_be_a64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
             }
         } else if (opstr == "v.fma") {
             let op_a = nth(0, args);

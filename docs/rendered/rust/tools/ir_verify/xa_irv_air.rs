@@ -1489,6 +1489,8 @@ pub fn xav_air_op_rows() -> Vec<Val> {
         vec!["v.add", 2, 2, None],
         vec!["v.sub", 2, 2, None],
         vec!["v.mul", 2, 2, None],
+        vec!["v.min", 2, 2, None],
+        vec!["v.max", 2, 2, None],
         vec!["v.or", 2, 2, None],
         vec!["v.and", 2, 2, None],
         vec!["v.xor", 2, 2, None],
@@ -3082,6 +3084,8 @@ pub fn xav_air_v_typing_err(dsts: XaiStrPairList, op: String, args: Val, val_ty:
     if ((op == "v.add") ||
         (op == "v.sub") ||
         (op == "v.mul") ||
+        (op == "v.min") ||
+        (op == "v.max") ||
         (op == "v.fma") ||
         (op == "v.cmpeq") ||
         (op == "v.cmpgt") ||

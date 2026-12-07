@@ -2285,32 +2285,38 @@ function xaBeX64InstMayUseTmpP(ins) {
                                                                                         (
                                                                                           al_equal(op, "v.mul") ||
                                                                                           (
-                                                                                            al_equal(op, "v.fma") ||
+                                                                                            al_equal(op, "v.min") ||
                                                                                             (
-                                                                                              al_equal(op, "v.cmpeq") ||
+                                                                                              al_equal(op, "v.max") ||
                                                                                               (
-                                                                                                al_equal(op, "v.cmpgt") ||
+                                                                                                al_equal(op, "v.fma") ||
                                                                                                 (
-                                                                                                  al_equal(op, "v.movemask") ||
+                                                                                                  al_equal(op, "v.cmpeq") ||
                                                                                                   (
-                                                                                                    al_equal(op, "v.broadcast") ||
+                                                                                                    al_equal(op, "v.cmpgt") ||
                                                                                                     (
-                                                                                                      al_equal(op, "v.reduce") ||
+                                                                                                      al_equal(op, "v.movemask") ||
                                                                                                       (
-                                                                                                        al_equal(op, "l.eq") ||
+                                                                                                        al_equal(op, "v.broadcast") ||
                                                                                                         (
-                                                                                                          al_equal(op, "l.ne") ||
+                                                                                                          al_equal(op, "v.reduce") ||
                                                                                                           (
-                                                                                                            al_equal(op, "l.lt") ||
+                                                                                                            al_equal(op, "l.eq") ||
                                                                                                             (
-                                                                                                              al_equal(op, "l.le") ||
+                                                                                                              al_equal(op, "l.ne") ||
                                                                                                               (
-                                                                                                                al_equal(op, "l.gt") ||
+                                                                                                                al_equal(op, "l.lt") ||
                                                                                                                 (
-                                                                                                                  al_equal(op, "l.ge") ||
+                                                                                                                  al_equal(op, "l.le") ||
                                                                                                                   (
-                                                                                                                    al_equal(op, "l.ult") ||
-                                                                                                                    (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+                                                                                                                    al_equal(op, "l.gt") ||
+                                                                                                                    (
+                                                                                                                      al_equal(op, "l.ge") ||
+                                                                                                                      (
+                                                                                                                        al_equal(op, "l.ult") ||
+                                                                                                                        (al_equal(op, "l.ule") || (al_equal(op, "l.ugt") || al_equal(op, "l.uge")))
+                                                                                                                      )
+                                                                                                                    )
                                                                                                                   )
                                                                                                                 )
                                                                                                               )
@@ -3895,6 +3901,8 @@ function xaBeX64MirVTieIdx(opstr, rawArgs, dsts) {
   } else if ((al_equal(opstr, "v.add") ||
     al_equal(opstr, "v.sub") ||
     al_equal(opstr, "v.mul") ||
+    al_equal(opstr, "v.min") ||
+    al_equal(opstr, "v.max") ||
     al_equal(opstr, "v.cmpeq") ||
     al_equal(opstr, "v.cmpgt") ||
     al_equal(opstr, "v.or") ||
