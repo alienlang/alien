@@ -68,12 +68,11 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with **~42 ms** cold compiles.
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
-- **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** across 6 languages (**73.7 ns/hop** ping-pong, **671.2k req/s** HTTP/1.1; beats Go **1.2x–3.4x**, Erlang **2.9x–7.7x**, and Node **1.1x–5.3x**).
+- **Lock-Free Parallelism & Green Actors (`--acr`)**: Wins **5/5** across 6 languages (**61.9 ns/hop** ping-pong, **499.2k req/s** HTTP/1.1; beats Go **1.2x–2.9x**, Erlang **2.5x–7.5x**, and Node **1.4x–4.9x**).
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
+- **Full ACR suite: [5/6 primary-metric wins](bench/acr/conc_bench/README.md).** The generated line above covers four actor workloads and repeated-request HTTP/1.1. Rust leads the sixth workload, unique-request-ID HTTP/1.1, on throughput.
 - **Machine-Checked Safety & Self-Hosting:** **0** static hazards (vs **146** in Rust, **968** in C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
   - Targets **[10 platforms](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** with a **182-module** compiler (**162** core + **20** ACR) certified at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart).
-
-The headline ACR win count covers the four actor workloads and repeated-request HTTP/1.1; on the sixth workload (`http_ka_varied`, unique `X-Request-Id` per request), Alien also edges Rust by **~1%** and leads C `epoll` by **9.7%**.
 
 **Start here:** **[Language Intro & Walkthroughs](docs/language-intro.md)** (full examples, execution/checking continuum, compiler architecture, and Quickstart).
 
@@ -156,14 +155,14 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 **ACR benchmarks:** [Six-language concurrency and HTTP/1.1](bench/acr/conc_bench/README.md) · [Four-language protocol and scale suite](bench/acr/proto_bench/README.md).
 
 <!-- BENCH:CONCURRENCY_SUMMARY:START -->
-- **Ping-pong (W=4 workers, median of 5 runs, verified checksums):** Leads at **73.7 ns/hop** (**2.28x** Go, **2.11x** Node.js, **5.22x** Erlang, **85x–88x** C/Rust; **1.54 MB** VmHWM).
-- **Ring & actor churn:** `ring` at **125.5 ns/hop** (**1.70x** Go, **2.44x** Node.js, **4.65x** Erlang); `churn` at **0.44 us/actor** (**7.73x** Erlang, **50.6x–59.5x** C/Rust).
-- **HTTP/1.1 keep-alive:** Delivers **671.2k req/s** (**3.36x** Go `net/http`, **2.87x** Erlang, **5.35x** Node.js) with actor-per-connection isolation.
-- **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **1.60 KB/actor** (vs Go 2.80, Node.js 3.61, Erlang 4.03 KB/actor; C/Rust hit OS-thread limits at 1,000).
+- **Ping-pong (W=4 workers, median of 5 runs, verified checksums):** Leads at **61.9 ns/hop** (**2.47x** Go, **3.12x** Node.js, **3.50x** Erlang, **128x–145x** C/Rust; **1.35 MB** VmHWM).
+- **Ring & actor churn:** `ring` at **126.2 ns/hop** (**1.41x** Go, **2.65x** Node.js, **2.62x** Erlang); `churn` at **0.47 us/actor** (**7.49x** Erlang, **48.3x–69.6x** C/Rust).
+- **HTTP/1.1 keep-alive:** Delivers **499.2k req/s** (**2.87x** Go `net/http`, **2.54x** Erlang, **4.93x** Node.js) with actor-per-connection isolation.
+- **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **0.88 KB/actor** (vs Go 2.79, Node.js 3.65, Erlang 3.94 KB/actor; C/Rust hit OS-thread limits at 1,000).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
-- **Protocol & TLS scale (`b429e9642` / Wave 12B `8a54bab3f`):** **180/180** concurrency checksums passed (leading **6/6**, including unique-ID HTTP/1.1 at **580.0k req/s**, **~1%** over Rust `574.4k` and **+9.7%** over C `528.6k`).
-  - **140/140** protocol checksums passed (`b429e9642`: **183k req/s** HTTPS keep-alive, **99.4k req/s** gRPC/TLS, **1.59 KiB/actor** at **500k** actors; [scorecards](bench/acr/conc_bench/README.md)).
+- **Wave 12F ACR (`d8a53c549`):** **180/180** concurrency samples passed. Alien led **5/6** workloads; on unique-ID HTTP/1.1 it beat C (**464.3k** vs **446.1k req/s**) but trailed Rust (**506.2k req/s**).
+  - **140/140** protocol samples passed. Alien led Raft at **85.0k commits/s**, beat Go's gRPC/TLS p99 (**0.76 vs 2.17 ms**), and used the least peak memory per actor at all three scale sizes (**0.71–0.83 KiB/actor**).
 - **Test & proof coverage:** [ACR runners](docs/ACR.md#test-gates-make-test-acr-make-test-acr-a64) configure **656** x86-64 and **169** AArch64 checks (configured cases, not pass totals); see [ACR Lean proofs](bench/verify/acr/README.md).
 
 <details>

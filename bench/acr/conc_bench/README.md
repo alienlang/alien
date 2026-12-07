@@ -43,35 +43,47 @@ All six implementations build and run with **zero external packages** (language 
 | `http_ka` | `64` clients x `200` keep-alive reqs = `12,800` reqs | `39129600` | `req/sec`, `p50_us`, `p99_us` |
 | `http_ka_varied` | as `http_ka`, each request with a unique `X-Request-Id` | `39129600` | `req/sec`, `p50_us`, `p99_us` |
 
-## Wave 12B results (median of 5, `W=4`, `8a54bab3f`)
+## Wave 12F results (median of 5, `W=4`, `d8a53c549`)
 
-Linux x86-64, AMD EPYC Genoa, 192 logical CPUs. The unmodified runner used normal system scheduling without fixed CPU affinity, with four Alien server workers and `GOMAXPROCS=8` for the shared HTTP client. Node.js ran directly via its resolved `process.execPath` binary. All **180 samples** across **36 cells** matched their expected checksums with zero failures or skips. See [results.json](results.json) for the measured medians.
+Linux x86-64, AMD EPYC Genoa, 166 logical CPUs. The runner used normal system scheduling without fixed CPU affinity, with four Alien server workers and `GOMAXPROCS=8` for the shared HTTP client. Node.js ran directly via its resolved `process.execPath` binary. All **180 samples** across **36 cells** matched their expected checksums with zero failures or skips. [Results JSON](results.json) retains the elapsed-time median sample for each cell.
+
+- **Actors:** Alien led the primary metric on all four workloads at matched actor counts. For `ring`, Alien led on ns/hop, while Go had a lower `total_ms` on the selected median samples (**19.47 ms** vs **22.24 ms**), including setup and readiness.
+- **Fan-out memory:** Alien used **0.88 KiB/actor** at 50,000 actors, down from **1.59 KiB/actor** in Wave 11. C and Rust ran the configured 1,000-thread workload and are not ranked against the 50,000-actor arms.
+- **HTTP/1.1:** Alien led repeated-request `http_ka` at **499,207.7 req/s**. With a unique request ID, Alien beat C `epoll` (**464,270.3** vs **446,051.6 req/s**) but trailed Rust (**506,197.5 req/s**). Overall Alien led **5/6** workloads by the primary metric.
+
+<details>
+<summary>Six-language medians</summary>
 
 | Workload | Metric | Alien ACR | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pingpong` | ns/hop (wall ms) | **73.65** (14.73) | 168.22 (33.64) | 384.24 (76.85) | 155.14 (31.03) | 6,266.56 (1,253.31) | 6,446.12 (1,289.22) |
-| `ring` | ns/hop (wall ms) | **125.51** (12.55) | 213.46 (21.35) | 583.79 (58.38) | 306.55 (30.65) | 13,284.69 (1,328.47) | 14,099.61 (1,409.96) |
-| `fanout` | wall ms / VmHWM KiB (KiB/actor) | **88.76 / 79,872 (1.60)** | 104.17 / 139,852 (2.80) | 253.31 / 201,372 (4.03) | 98.15 / 180,336 (3.61) | 40.91 / 3,072 (3.07), N=1k | 55.17 / 4,624 (4.62), N=1k |
-| `churn` | µs/actor (wall ms) | **0.44** (4.43) | 1.02 (10.16) | 3.40 (34.03) | 0.59 (5.89) | 22.25 (222.55) | 26.18 (261.77) |
-| `http_ka` | req/s (p50 / p99 µs) | **671,230.0** (82.6 / 197.8) | 199,946.2 (239.4 / 1,216.8) | 233,954.9 (246.6 / 434.8) | 125,534.4 (310.0 / 1,595.8) | 597,289.9 (78.3 / 229.2) | 425,568.1 (65.0 / 240.0) |
-| `http_ka_varied` | req/s (p50 / p99 µs) | **580,001.0** (86.0 / 209.2) | 196,708.1 (243.2 / 1,151.2) | 205,787.7 (252.0 / 509.3) | 119,387.2 (337.4 / 2,446.1) | 528,603.4 (76.5 / 232.1) | 574,382.2 (67.1 / 283.4) |
+| `pingpong` | ns/hop (wall ms) | **61.91** (12.38) | 153.19 (30.64) | 216.67 (43.33) | 193.24 (38.65) | 7,953.56 (1,590.71) | 9,004.95 (1,800.99) |
+| `ring` | ns/hop (wall ms) | **126.24** (12.62) | 177.49 (17.75) | 331.08 (33.11) | 333.94 (33.39) | 19,467.60 (1,946.76) | 19,628.11 (1,962.81) |
+| `fanout` | wall ms / VmHWM KiB (KiB/actor) | **87.66** / 43,824 (0.88) | 107.79 / 139,588 (2.79) | 267.70 / 196,808 (3.94) | 122.80 / 182,656 (3.65) | 41.59 / 5,316 (5.32), N=1k | 54.51 / 5,352 (5.35), N=1k |
+| `churn` | µs/actor (wall ms) | **0.47** (4.71) | 1.05 (10.53) | 3.52 (35.24) | 0.66 (6.56) | 22.69 (226.86) | 32.73 (327.34) |
+| `http_ka` | req/s (p50 / p99 µs) | **499,207.7** (118.9 / 253.2) | 174,008.7 (278.2 / 1,377.3) | 196,395.6 (218.8 / 603.6) | 101,169.6 (389.8 / 2,245.6) | 446,475.1 (110.0 / 289.9) | 471,167.5 (79.5 / 236.4) |
+| `http_ka_varied` | req/s (p50 / p99 µs) | 464,270.3 (124.1 / 281.4) | 175,628.7 (284.2 / 1,304.0) | 171,895.9 (351.1 / 552.9) | 97,760.4 (398.8 / 2,304.8) | 446,051.6 (112.2 / 277.8) | **506,197.5** (84.3 / 284.2) |
 
-Alien led all four actor workloads at equal actor counts, had the lowest memory per actor in fan-out, measured `12,288 KiB` peak RSS on `ring` (vs `17,264 KiB` in Wave 11), and led both HTTP/1.1 keep-alive workloads (leading `http_ka` over C by 12.4%, and edging Rust on `http_ka_varied` by ~1.0% while leading C `epoll` by 9.7%). C and Rust's fan-out timings are not directly comparable with the 50,000-actor arms.
+</details>
 
 ### Before and after: Alien medians
 
-| Metric | Wave 11 (`b429e9642`) | Wave 12B (`8a54bab3f`) | Change vs Wave 11 |
-| --- | ---: | ---: | ---: |
-| `pingpong` ns/hop | 61.42 | 73.65 | +19.91% |
-| `ring` ns/hop | 130.91 | 125.51 | -4.12% |
-| `ring` VmHWM KiB | 17,264 | 12,288 | -28.82% |
-| `fanout` ms (50k live) | 84.06 | 88.76 | +5.59% |
-| `fanout` KiB/actor | 1.59 | 1.60 | +0.24% |
-| `churn` µs/actor | 0.51 | 0.44 | -13.09% |
-| `http_ka` req/s | 469,619.2 | 671,230.0 | +42.93% |
-| `http_ka_varied` req/s | 427,213.5 | 580,001.0 | +35.76% |
+The baseline is the [published Wave 11 `b429e9642` scorecard](https://github.com/yariv/alien/blob/1c997c01c/bench/acr/conc_bench/results.json), also on 166-logical-CPU Genoa (superseding the intermediate 192-CPU Wave 12B snapshot, which ran on a different host class and is not directly comparable). These are separate runs, not isolated effects of a single change. Percentages use elapsed time or RSS before rounding, and the recorded `req_per_sec` for HTTP.
 
-Wave 11 values come from the [published `b429e9642` scorecard](https://github.com/yariv/alien/blob/1c997c01c/bench/acr/conc_bench/results.json) (166-vCPU Genoa host); Wave 12B ran on a 192-vCPU Genoa host with normal scheduling without fixed server/client affinity. These are cross-run differences across distinct hosts and commits, not isolated effects of a single change. Percent changes use the underlying elapsed time or RSS where available, and the recorded `req_per_sec` for HTTP.
+<details>
+<summary>Wave 11 and Wave 12F comparison</summary>
+
+| Metric | Wave 11 (`b429e9642`) | Wave 12F (`d8a53c549`) | Change vs Wave 11 |
+| --- | ---: | ---: | ---: |
+| `pingpong` ns/hop | 61.42 | 61.91 | +0.79% |
+| `ring` ns/hop | 130.91 | 126.24 | -3.56% |
+| `ring` VmHWM KiB | 17,264 | 14,608 | -15.38% |
+| `fanout` ms (50k live) | 84.06 | 87.66 | +4.28% |
+| `fanout` KiB/actor | 1.59 | 0.88 | -45.00% |
+| `churn` µs/actor | 0.51 | 0.47 | -7.71% |
+| `http_ka` req/s | 469,619.2 | 499,207.7 | +6.30% |
+| `http_ka_varied` req/s | 427,213.5 | 464,270.3 | +8.67% |
+
+</details>
 
 ## How to Reproduce
 

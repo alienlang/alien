@@ -178,10 +178,10 @@ See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.m
 </p>
 
 <!-- BENCH:CONCURRENCY_SUMMARY:START -->
-- **Ping-pong (W=4 workers, median of 5 runs, verified checksums):** Leads at **73.7 ns/hop** (**2.28x** Go, **2.11x** Node.js, **5.22x** Erlang, **85x–88x** C/Rust; **1.54 MB** VmHWM).
-- **Ring & actor churn:** `ring` at **125.5 ns/hop** (**1.70x** Go, **2.44x** Node.js, **4.65x** Erlang); `churn` at **0.44 us/actor** (**7.73x** Erlang, **50.6x–59.5x** C/Rust).
-- **HTTP/1.1 keep-alive:** Delivers **671.2k req/s** (**3.36x** Go `net/http`, **2.87x** Erlang, **5.35x** Node.js) with actor-per-connection isolation.
-- **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **1.60 KB/actor** (vs Go 2.80, Node.js 3.61, Erlang 4.03 KB/actor; C/Rust hit OS-thread limits at 1,000).
+- **Ping-pong (W=4 workers, median of 5 runs, verified checksums):** Leads at **61.9 ns/hop** (**2.47x** Go, **3.12x** Node.js, **3.50x** Erlang, **128x–145x** C/Rust; **1.35 MB** VmHWM).
+- **Ring & actor churn:** `ring` at **126.2 ns/hop** (**1.41x** Go, **2.65x** Node.js, **2.62x** Erlang); `churn` at **0.47 us/actor** (**7.49x** Erlang, **48.3x–69.6x** C/Rust).
+- **HTTP/1.1 keep-alive:** Delivers **499.2k req/s** (**2.87x** Go `net/http`, **2.54x** Erlang, **4.93x** Node.js) with actor-per-connection isolation.
+- **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **0.88 KB/actor** (vs Go 2.79, Node.js 3.65, Erlang 3.94 KB/actor; C/Rust hit OS-thread limits at 1,000).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
 <details>
@@ -190,19 +190,19 @@ See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.m
 <!-- BENCH:CONCURRENCY_TABLE:START -->
 | Workload | Metric | **Alien ACR** | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `pingpong` (`100k` rounds / `200k` hops) | ns/hop (wall ms) | **73.65** (14.73 ms) | 168.22 (33.64 ms) | 384.24 (76.85 ms) | 155.14 (31.03 ms) | 6,266.56 (1,253.31 ms) | 6,446.12 (1,289.22 ms) |
-| `ring` (`N=1,000`, `M=100` / `100k` hops) | ns/hop (wall ms) | **125.51** (12.55 ms) | 213.46 (21.35 ms) | 583.79 (58.38 ms) | 306.55 (30.65 ms) | 13,284.69 (1,328.47 ms) | 14,099.61 (1,409.96 ms) |
-| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | **88.76 ms / 79,872 KB** (1.60 KB/act, N=50k) | 104.17 ms / 139,852 KB (2.80 KB/act, N=50k) | 253.31 ms / 201,372 KB (4.03 KB/act, N=50k) | 98.15 ms / 180,336 KB (3.61 KB/act, N=50k) | 40.91 ms / 3,072 KB (3.07 KB/act, N=1k OS-limit) | 55.17 ms / 4,624 KB (4.62 KB/act, N=1k OS-limit) |
-| `churn` (`N=10,000`, `batch=64`) | us/actor (wall ms) | **0.44** (4.43 ms) | 1.02 (10.16 ms) | 3.40 (34.03 ms) | 0.59 (5.89 ms) | 22.25 (222.55 ms) | 26.18 (261.77 ms) |
-| `http_ka` (`64x200` = `12,800` reqs) | req/s (`p50` / `p99` us, server VmHWM) | **671,230.0** (82.6 / 197.8 us, 3,948 KB) | 199,946.2 (239.4 / 1,216.8 us, 14,384 KB) | 233,954.9 (246.6 / 434.8 us, 72,180 KB) | 125,534.4 (310.0 / 1,595.8 us, 349,744 KB) | 597,289.9 (78.3 / 229.2 us, 2,176 KB) | 425,568.1 (65.0 / 240.0 us, 3,392 KB) |
-| `http_ka_varied` (`64x200` = `12,800` reqs, unique `X-Request-Id`) | req/s (`p50` / `p99` us, server VmHWM) | **580,001.0** (86.0 / 209.2 us, 4,040 KB) | 196,708.1 (243.2 / 1,151.2 us, 13,584 KB) | 205,787.7 (252.0 / 509.3 us, 72,832 KB) | 119,387.2 (337.4 / 2,446.1 us, 352,380 KB) | 528,603.4 (76.5 / 232.1 us, 2,152 KB) | 574,382.2 (67.1 / 283.4 us, 3,416 KB) |
+| `pingpong` (`100k` rounds / `200k` hops) | ns/hop (wall ms) | **61.91** (12.38 ms) | 153.19 (30.64 ms) | 216.67 (43.33 ms) | 193.24 (38.65 ms) | 7,953.56 (1,590.71 ms) | 9,004.95 (1,800.99 ms) |
+| `ring` (`N=1,000`, `M=100` / `100k` hops) | ns/hop (wall ms) | **126.24** (12.62 ms) | 177.49 (17.75 ms) | 331.08 (33.11 ms) | 333.94 (33.39 ms) | 19,467.60 (1,946.76 ms) | 19,628.11 (1,962.81 ms) |
+| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | **87.66 ms / 43,824 KB** (0.88 KB/act, N=50k) | 107.79 ms / 139,588 KB (2.79 KB/act, N=50k) | 267.70 ms / 196,808 KB (3.94 KB/act, N=50k) | 122.80 ms / 182,656 KB (3.65 KB/act, N=50k) | 41.59 ms / 5,316 KB (5.32 KB/act, N=1k OS-limit) | 54.51 ms / 5,352 KB (5.35 KB/act, N=1k OS-limit) |
+| `churn` (`N=10,000`, `batch=64`) | us/actor (wall ms) | **0.47** (4.71 ms) | 1.05 (10.53 ms) | 3.52 (35.24 ms) | 0.66 (6.56 ms) | 22.69 (226.86 ms) | 32.73 (327.34 ms) |
+| `http_ka` (`64x200` = `12,800` reqs) | req/s (`p50` / `p99` us, server VmHWM) | **499,207.7** (118.9 / 253.2 us, 4,000 KB) | 174,008.7 (278.2 / 1,377.3 us, 14,264 KB) | 196,395.6 (218.8 / 603.6 us, 69,540 KB) | 101,169.6 (389.8 / 2,245.6 us, 346,752 KB) | 446,475.1 (110.0 / 289.9 us, 2,240 KB) | 471,167.5 (79.5 / 236.4 us, 3,468 KB) |
+| `http_ka_varied` (`64x200` = `12,800` reqs, unique `X-Request-Id`) | req/s (`p50` / `p99` us, server VmHWM) | 464,270.3 (124.1 / 281.4 us, 4,064 KB) | 175,628.7 (284.2 / 1,304.0 us, 14,588 KB) | 171,895.9 (351.1 / 552.9 us, 69,072 KB) | 97,760.4 (398.8 / 2,304.8 us, 352,448 KB) | 446,051.6 (112.2 / 277.8 us, 2,232 KB) | **506,197.5** (84.3 / 284.2 us, 3,500 KB) |
 
-Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `8a54bab3f`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `d8a53c549`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
 </details>
 
-> Note: In the median-of-5 `8a54bab3f` sweep, Alien ACR leads all 6/6 workloads across all 6 languages, including `http_ka` (`671.2k` vs C `597.3k` req/s) and unique-request-ID `http_ka_varied` (`580.0k`, within ~1% over Rust `574.4k` and +9.7% over C `528.6k` req/s; see [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md)).
+> In the [Wave 12F concurrency scorecard](../bench/acr/conc_bench/README.md) (`d8a53c549`), Alien leads **5/6** workloads at matched counts. It leads repeated-request `http_ka` (**499.2k req/s**); on unique-request-ID `http_ka_varied`, it beats C (**464.3k** vs **446.1k req/s**) but trails Rust (**506.2k req/s**). The [protocol and scale scorecard](../bench/acr/proto_bench/README.md) covers TLS, gRPC, Raft, larger actor counts, and an Alien-only HTTP/3 showcase.
 
 ---
 
