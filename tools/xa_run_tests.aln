@@ -1778,6 +1778,7 @@
                          "bench/stiff_ode/run.aln" "bench/stiff_ode/alien_arm.aln"
                          "bench/fem/run.aln" "bench/fem/alien.aln" "bench/cfd/run.aln" "bench/cfd/alien.aln"
                          "bench/fvm_euler/run.aln" "bench/fvm_euler/alien.aln"
+                         "bench/em_fdtd/run.aln" "bench/em_fdtd/alien_arm.aln"
                          "bench/gp_bo/run.aln" "bench/gp_bo/alien.aln"
                          "bench/spectral_pde/run.aln" "bench/spectral_pde/alien.aln"
                          "bench/raytrace/run.aln" "bench/raytrace/raytrace_alien.aln"
@@ -1835,6 +1836,7 @@
                         "tests/exp_gp_bo_test.aln" "tests/exp_gp_bo_edge_test.aln" "tests/exp_gp_bo_review_test.aln"
                         "tests/exp_spectral_pde_test.aln" "tests/exp_spectral_pde_edge_test.aln"
                         "tests/exp_cfd_ns_regress_test.aln" "tests/exp_fvm_euler_test.aln" "tests/exp_fvm_euler_edge_test.aln"
+                        "tests/exp_fdtd_test.aln" "tests/exp_fdtd_edge_test.aln"
                         "tests/exp_sparse_direct_test.aln" "tests/exp_sparse_direct_edge_test.aln"
                         "tests/exp_multigrid_test.aln" "tests/exp_multigrid_edge_test.aln" "tests/exp_multigrid_review_test.aln"
                         "tests/exp_stiff_dae_test.aln" "tests/exp_stiff_dae_edge_test.aln" "tests/exp_stiff_dae_review_test.aln"
@@ -2180,6 +2182,8 @@
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "cfd")) env-s wd nil)
     (xrt-cmd-job "exp-fvm-euler-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fvm_euler")) env-s wd nil)
+    (xrt-cmd-job "exp-fdtd-test" ""
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "fdtd")) env-s wd nil)
     (xrt-cmd-job "exp-combopt-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "combopt")) env-s wd nil)
     (xrt-cmd-job "exp-arrow-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "arrow")) env-s wd nil)
