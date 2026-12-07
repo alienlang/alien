@@ -34,12 +34,31 @@
     (if (fx= i n) s
       (row-dot a x base (fx+ i 1) n (f64+ s (f64* (f64-vec-ref a (fx+ base i)) (f64-vec-ref x i))))))
 
-  ;; Form Ax-b, or just Ax when b is empty (used by the quadratic line search).
+  ;; Row i of Ax - b (or of Ax when b is empty).
+  (defmacro residual (b i dot) `(if (fx= (f64-vec-len ,b) 0) ,dot (f64- ,dot (f64-vec-ref ,b ,i))))
+
+  ;; Rows r..r+3 of Ax - b in one sweep: four independent chains, each accumulated in `row-dot`'s order, so their
+  ;; latencies overlap and every x lane is read once; the four residuals are stored at the end.
+  (def- row-dot4 ((a f64-vec) (x f64-vec) (b f64-vec) (r i64) (n i64) (k i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)
+                  (out !f64-vec)) -> !f64-vec
+    (if (fx>= k n)
+      (let (((o !f64-vec) (f64-vec-set (f64-vec-set out r (residual b r s0)) (fx+ r 1) (residual b (fx+ r 1) s1))))
+        (f64-vec-set (f64-vec-set o (fx+ r 2) (residual b (fx+ r 2) s2)) (fx+ r 3) (residual b (fx+ r 3) s3)))
+      (let ((xk (f64-vec-ref x k)) (q (fx+ (fx* r n) k)))
+        (row-dot4 a x b r n (fx+ k 1)
+                  (f64+ s0 (f64* (f64-vec-ref a q) xk))
+                  (f64+ s1 (f64* (f64-vec-ref a (fx+ q n)) xk))
+                  (f64+ s2 (f64* (f64-vec-ref a (fx+ q (fx* 2 n))) xk))
+                  (f64+ s3 (f64* (f64-vec-ref a (fx+ q (fx* 3 n))) xk)) out))))
+
+  ;; Form Ax-b, or just Ax when b is empty (used by the quadratic line search), four rows per sweep.
   (def- dense-mul ((a f64-vec) (x f64-vec) (b f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
-    (if (fx= i (f64-vec-len out)) out
-      (let* ((dot (row-dot a x (fx* i n) 0 n 0.0))
-             (v (if (fx= (f64-vec-len b) 0) dot (f64- dot (f64-vec-ref b i)))))
-        (dense-mul a x b n (fx+ i 1) (f64-vec-set out i v)))))
+    (let ((rows (f64-vec-len out)))
+      (cond
+        ((fx>= i rows) out)
+        ((fx<= (fx+ i 4) rows) (dense-mul a x b n (fx+ i 4) (row-dot4 a x b i n 0 0.0 0.0 0.0 0.0 out)))
+        (t (let ((dot (row-dot a x (fx* i n) 0 n 0.0)))
+             (dense-mul a x b n (fx+ i 1) (f64-vec-set out i (residual b i dot))))))))
 
   ;; Observe only the entries selected by nonzero bytes.
   (def- masked ((x f64-vec) (b f64-vec) (mask u8-vec) (i i64) (out !f64-vec)) -> f64-vec

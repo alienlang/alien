@@ -51,6 +51,10 @@
     (and (prox-limits-valid? l) (fixnump steps) (fx> steps 0)
          (let ((cap (limit-slot l 2))) (and (fixnump cap) (fx<= steps cap)))))
 
+  ;; The per-vector lane cap of a policy already checked by `prox-limits-valid?` (0 for anything else).
+  (def- (lane-cap lim) ((l lim)) -> i64
+    (if (prox-limits-valid? l) (let ((cap (limit-slot l 1))) (if (fixnump cap) (fx+ cap 0) 0)) 0))
+
   ;; Reject empty or oversized vectors before scanning their data.
   (def (prox-data-valid? lim) ((x f64-vec) (l lim)) -> bool
     (and (prox-shape-valid? 1 (f64-vec-len x) l) (mc/f64-vec-all-finite? x)))
@@ -150,6 +154,68 @@
       (let ((v (f64-vec-ref a end)) (root (f64-vec-ref a 0)))
         (heapsort (sift (f64-vec-set a end root) 0 end v) (fx- end 1)))))
 
+  ;; Appends the IEEE-754 bytes of every lane with -0.0 folded into +0.0, as the comparisons treat them (a zero
+  ;; distance takes the peak's sign, so -0.0 occurs); non-negative finite values then order as unsigned keys.
+  (def- key-bytes ((d f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb (key-bytes d (fx+ i 1) n (strbuf-push-f64! sb (f64+ (f64-vec-ref d i) 0.0)))))
+
+  ;; Digit k (11, 11 and 10 bits of the low then the high 32-bit key word) of key j in the byte string s.
+  (defmacro key-digit (s j k)
+    `(let* ((kd-k ,k) (kd-w (bytes-u32-at ,s (fx+ (fx* 8 ,j) (if (fx< kd-k 3) 0 4)))) (kd-m (fxmod kd-k 3)))
+       (fxand (fxshr kd-w (fx* 11 kd-m)) (if (fx= kd-m 2) 1023 2047))))
+
+  ;; Counts all six key digits of every lane in one pass into six 2048-lane histograms from lane c.
+  (def- digit-count ((s str) (i i64) (n i64) (c i64) (w !i64-vec)) -> !i64-vec
+    (if (fx>= i n) w
+      (let* ((l (bytes-u32-at s (fx* 8 i))) (h (bytes-u32-at s (fx+ (fx* 8 i) 4)))
+             (k0 (fx+ c (fxand l 2047))) ((w0 !i64-vec) (i64-vec-set w k0 (fx+ (i64-vec-ref w k0) 1)))
+             (k1 (fx+ c (fx+ 2048 (fxand (fxshr l 11) 2047)))) ((w1 !i64-vec) (i64-vec-set w0 k1 (fx+ (i64-vec-ref w0 k1) 1)))
+             (k2 (fx+ c (fx+ 4096 (fxshr l 22)))) ((w2 !i64-vec) (i64-vec-set w1 k2 (fx+ (i64-vec-ref w1 k2) 1)))
+             (k3 (fx+ c (fx+ 6144 (fxand h 2047)))) ((w3 !i64-vec) (i64-vec-set w2 k3 (fx+ (i64-vec-ref w2 k3) 1)))
+             (k4 (fx+ c (fx+ 8192 (fxand (fxshr h 11) 2047)))) ((w4 !i64-vec) (i64-vec-set w3 k4 (fx+ (i64-vec-ref w3 k4) 1)))
+             (k5 (fx+ c (fx+ 10240 (fxshr h 22)))))
+        (digit-count s (fx+ i 1) n c (i64-vec-set w4 k5 (fx+ (i64-vec-ref w4 k5) 1))))))
+
+  ;; Turns one histogram into exclusive bucket offsets in place.
+  (def- digit-scan ((w !i64-vec) (k i64) (end i64) (acc i64)) -> !i64-vec
+    (if (fx>= k end) w
+      (let ((v (i64-vec-ref w k))) (digit-scan (i64-vec-set w k acc) (fx+ k 1) end (fx+ acc v)))))
+
+  ;; Stable scatter of the n lane ids at so into dst by digit k through the bucket offsets at cb.
+  (def- digit-move ((s str) (w !i64-vec) (so i64) (dst i64) (cb i64) (k i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) w
+      (let* ((id (i64-vec-ref w (fx+ so i))) (slot (fx+ cb (key-digit s id k))) (pos (i64-vec-ref w slot))
+             ((a !i64-vec) (i64-vec-set w slot (fx+ pos 1))))
+        (digit-move s (i64-vec-set a (fx+ dst pos) id) so dst cb k (fx+ i 1) n))))
+
+  ;; Runs the LSD passes for digits k..5, skipping digits every key shares; the sorted ids end at lane so.
+  (def- digit-passes ((s str) (w !i64-vec) (so i64) (dst i64) (c i64) (k i64) (n i64)) -> (pair i64 i64-vec)
+    (if (fx>= k 6) (cons so w)
+      (let ((cb (fx+ c (fx* 2048 k))))
+        (if (fx= (i64-vec-ref w (fx+ cb (key-digit s 0 k))) n)
+          (digit-passes s w so dst c (fx+ k 1) n)
+          (digit-passes s (digit-move s (digit-scan w cb (fx+ cb 2048) 0) so dst cb k 0 n) dst so c (fx+ k 1) n)))))
+
+  ;; Gathers the lanes in sorted id order.
+  (def- gather ((d f64-vec) (ids i64-vec) (so i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out (gather d ids so (fx+ i 1) n (f64-vec-set out i (f64-vec-ref d (i64-vec-ref ids (fx+ so i)))))))
+
+  ;; Writes the identity ids 0..n-1 at the start of the workspace.
+  (def- identity-ids ((w !i64-vec) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) w (identity-ids (i64-vec-set w i i) (fx+ i 1) n)))
+
+  ;; Sorts the non-negative finite distances ascending: an LSD radix sort on their bits for 4096 or more lanes
+  ;; whose 2 n + 12288 lane workspace fits the per-vector cap (equal keys are equal values up to the sign of zero,
+  ;; which no later step can observe, so the projection is exactly the heapsort's), else the in-place heapsort.
+  (def- sort-distances ((d !f64-vec) (cap i64)) -> f64-vec
+    (let ((n (f64-vec-len d)))
+      (if (or (fx< n 4096) (fx> n 16771072) (fx> (fx+ (fx* 2 n) 12288) cap)) (heapsort (heapify d (fx- (fx/ n 2) 1) n) (fx- n 1))
+        (let* (((v f64-vec) d)
+               (s (strbuf-to-str (key-bytes v 0 n (strbuf-new (fx* 8 n)))))
+               (c (fx* 2 n))
+               (r (digit-passes s (digit-count s 0 n c (identity-ids (i64-vec-make (fx+ c 12288) 0) 0 n)) 0 n c 0 n)))
+          (gather v (cdr r) (car r) 0 n (f64-vec-make n 0.0))))))
+
   ;; Find a reference origin without computing a sum of uncentered coefficients.
   (def- peak ((x f64-vec) (abs-p bool) (i i64) (best f64)) -> f64
     (if (fx= i (f64-vec-len x)) best
@@ -186,18 +252,18 @@
                          (if (f64> u 0.0) (fx+ active 1) active) polish
                          (f64-vec-set out i (if abs-p (signed u v) u))))))
 
-  ;; Duchi's sorted support search, in units of the requested mass.
-  (def- project-mass ((x f64-vec) (z f64) (abs-p bool)) -> (r/Result f64-vec str)
+  ;; Duchi's sorted support search, in units of the requested mass; cap is the validated per-vector lane cap.
+  (def- project-mass ((x f64-vec) (z f64) (abs-p bool) (cap i64)) -> (r/Result f64-vec str)
     (let* ((n (f64-vec-len x)) (m (peak x abs-p 1 (if abs-p (f64abs (f64-vec-ref x 0)) (f64-vec-ref x 0))))
            ((d !f64-vec) (distances x m z abs-p 0 (f64-vec-make n 0.0)))
-           (sorted (heapsort (heapify d (fx- (fx/ n 2) 1) n) (fx- n 1))))
+           (sorted (sort-distances d cap)))
       (bind (prev delta) (level sorted 1 0.0 0.0 0.0)
         (emit-projection x m z prev delta abs-p 0 0.0 0.0 0 t (f64-vec-make n 0.0)))))
 
   ;; Project onto the nonnegative simplex of strictly positive prescribed mass.
   (def (proj-simplex lim) ((x f64-vec) (radius f64) (l lim)) -> (r/Result f64-vec str)
     (if (and (mc/f64-finite? radius) (f64> radius 0.0) (prox-data-valid? x l))
-      (project-mass x radius nil) (r/Err "prox: invalid simplex input")))
+      (project-mass x radius nil (lane-cap l)) (r/Err "prox: invalid simplex input")))
 
   ;; Compensated L1 norm in radius units, stopping before a sum can overflow.
   (def- within-l1? ((x f64-vec) (z f64) (i i64) (s f64) (c f64)) -> bool
@@ -209,7 +275,7 @@
   ;; Interior points are fixed; boundary projection is a simplex on magnitudes.
   (def (proj-l1-ball lim) ((x f64-vec) (radius f64) (l lim)) -> (r/Result f64-vec str)
     (if (and (mc/f64-finite? radius) (f64> radius 0.0) (prox-data-valid? x l))
-      (if (within-l1? x radius 0 0.0 0.0) (r/Ok x) (project-mass x radius t))
+      (if (within-l1? x radius 0 0.0 0.0) (r/Ok x) (project-mass x radius t (lane-cap l)))
       (r/Err "prox: invalid l1 ball input")))
 
   ;; Fill a confirmed constant segment; each output lane is written once.
