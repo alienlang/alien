@@ -12,6 +12,10 @@ def al_truthy(x): return x is not None and x is not False  # only nil is false (
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
 def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
+def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
+    if a is b: return True
+    if (a is None or a is False) and (b is None or b is False): return True
+    return True if (type(a) is int and type(b) is int and a == b) else None
 def al_equal(a, b):  # equal: structural (bool != int, int != float, type-exact dict keys); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -693,17 +697,21 @@ def acr_quic_tx__with_tx(st: w.Qstream, head_2: str, pos: int, q: list[str], rq:
         w.qstream_fin_delivered(st)
     )
 
-# Append outbound data (and FIN) onto stream st in O(1): an empty queue takes data as its head chunk, a busy
-# one conses it onto the reversed tail, and an empty write stores no chunk (so a queued chunk is never empty).
+# Append outbound data (and a latched FIN) onto st in O(1): an empty queue takes data as its head chunk, a busy
+# one conses it onto the reversed tail; an empty write stores no chunk and returns st itself when FIN is unchanged.
 def acr_quic_tx__stream_append_tx(st: w.Qstream, data: str, fin: bool) -> w.Qstream:
     n = al_len(data)
     u = w.qstream_tx_unsent(st)
+    f = al_or(w.qstream_tx_fin(st), lambda: fin)
     if al_num_eq(n, 0):
-        return w.qstream_with_tx_fin(st, fin)
+        if al_eq(f, w.qstream_tx_fin(st)):
+            return st
+        else:
+            return w.qstream_with_tx_fin(st, f)
     elif al_num_eq(u, 0):
-        return acr_quic_tx__with_tx(st, data, 0, None, None, n, w.qstream_tx_off(st), fin, w.qstream_tx_fin_sent(st))
+        return acr_quic_tx__with_tx(st, data, 0, None, None, n, w.qstream_tx_off(st), f, w.qstream_tx_fin_sent(st))
     else:
-        return acr_quic_tx__with_tx(st, w.qstream_tx_head(st), w.qstream_tx_pos(st), w.qstream_tx_q(st), cons(data, w.qstream_tx_rq(st)), al_wrap((u + n)), w.qstream_tx_off(st), fin, w.qstream_tx_fin_sent(st))
+        return acr_quic_tx__with_tx(st, w.qstream_tx_head(st), w.qstream_tx_pos(st), w.qstream_tx_q(st), cons(data, w.qstream_tx_rq(st)), al_wrap((u + n)), w.qstream_tx_off(st), f, w.qstream_tx_fin_sent(st))
 
 # Abandon the send side (RFC 9000 Section 3.1 "Reset Sent"): mark st reset and drop every queued chunk.
 def acr_quic_tx__stream_reset_tx(st: w.Qstream) -> w.Qstream:
@@ -782,7 +790,9 @@ def acr_quic_tx__fill_one_stream(st: w.Qstream, fl: w.Qflow, sid: int, room: int
         if al_truthy(w.qstream_tx_fin(st))
         else None
     )
-    if (al_truthy(w.qstream_tx_reset(st)) or (al_num_eq(n, 0) and (not al_truthy(fin_now)))):
+    if (al_truthy(w.qstream_tx_reset(st)) or
+        (room < hdr) or
+        (al_num_eq(n, 0) and (not al_truthy(fin_now)))):
         return acr_quic_tx__make_fillstep(None, st, fl, off, "", None, 0, None)
     else:
         tk = (

@@ -1404,14 +1404,18 @@ sn_join3(L, P, R) ->
         end
     end.
 
-%% Join two trees where every packet of l is numbered below every packet of r.
+%% Join two trees where every packet of l is numbered below every packet of r (r itself when l is empty, so the
+%% right boundary of a cut stays O(log n)).
 % local
 % -spec sn_join2(senttree(F), senttree(F)) -> senttree(F).
 sn_join2(L, R) ->
-    M = sn_min(R),
-    case (M =:= nil orelse M =:= []) of
-        true -> L;
-        false -> sn_join3(L, M, sn_drop_min(R))
+    case L of
+        {snnode, _, _, _, _, _, _} -> M = sn_min(R),
+        case (M =:= nil orelse M =:= []) of
+            true -> L;
+            false -> sn_join3(L, M, sn_drop_min(R))
+        end;
+        _ -> R
     end.
 
 %% Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the

@@ -855,14 +855,22 @@ with_tx(St, Head, Pos, Q, Rq, Unsent, Off, Fin, FinSent) ->
         acr_quic_wire:qstream_fin_delivered(St)
     ).
 
-%% Append outbound data (and FIN) onto stream st in O(1): an empty queue takes data as its head chunk, a busy
-%% one conses it onto the reversed tail, and an empty write stores no chunk (so a queued chunk is never empty).
+%% Append outbound data (and a latched FIN) onto st in O(1): an empty queue takes data as its head chunk, a busy
+%% one conses it onto the reversed tail; an empty write stores no chunk and returns st itself when FIN is unchanged.
 % -spec stream_append_tx(acr_quic_wire:qstream(), string(), boolean()) -> acr_quic_wire:qstream().
 stream_append_tx(St, Data, Fin) ->
     N = al_len(Data),
     U = acr_quic_wire:qstream_tx_unsent(St),
+    F = case acr_quic_wire:qstream_tx_fin(St) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            Fin
+    end,
     case (N =:= 0) of
-        true -> acr_quic_wire:qstream_with_tx_fin(St, Fin);
+        true -> case (F =:= acr_quic_wire:qstream_tx_fin(St)) of
+            true -> St;
+            false -> acr_quic_wire:qstream_with_tx_fin(St, F)
+        end;
         false -> case (U =:= 0) of
             true -> with_tx(
                 St,
@@ -872,7 +880,7 @@ stream_append_tx(St, Data, Fin) ->
                 nil,
                 N,
                 acr_quic_wire:qstream_tx_off(St),
-                Fin,
+                F,
                 acr_quic_wire:qstream_tx_fin_sent(St)
             );
             false -> with_tx(
@@ -883,7 +891,7 @@ stream_append_tx(St, Data, Fin) ->
                 al_cons(Data, acr_quic_wire:qstream_tx_rq(St)),
                 al_wrap((U + N)),
                 acr_quic_wire:qstream_tx_off(St),
-                Fin,
+                F,
                 acr_quic_wire:qstream_tx_fin_sent(St)
             )
         end
@@ -1007,6 +1015,7 @@ end)))),
         false -> nil
     end,
     case (al_truthy(acr_quic_wire:qstream_tx_reset(St)) orelse
+        (Room < Hdr) orelse
         ((N =:= 0) andalso (not al_truthy(FinNow)))) of
         true -> make_fillstep(nil, St, Fl, Off, "", nil, 0, nil);
         false ->
