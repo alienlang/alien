@@ -73,9 +73,10 @@
     (cond ((f64> x 3.141592653589793) (wrap (f64- x 6.283185307179586)))
           ((f64< x -3.141592653589793) (wrap (f64+ x 6.283185307179586)))
           (t x)))
-  ;; For arbitrary finite headings, use the libm argument reducer outside the small range.
+  ;; For arbitrary finite headings, use the libm argument reducer outside the small range. A binary64
+  ;; full turn is one revolution here, so +-2pi itself wraps to an exact zero heading.
   (def- heading ((x f64)) -> f64
-    (if (f64< (mag x) 6.283185307179586) (f64* 1.0 (wrap x)) (atan2-k (m/sin x) (m/cos x))))
+    (if (le (mag x) 6.283185307179586) (f64* 1.0 (wrap x)) (atan2-k (m/sin x) (m/cos x))))
   ;; A tiny negative wrap residual represents zero turn, not a full revolution.
   (def- advance ((x f64)) -> f64
     (let ((z (wrap x)))
@@ -116,6 +117,11 @@
   ;; Preserve the first candidate in exact ties for deterministic enumeration.
   (def- better ((a Candidate) (b Candidate)) -> Candidate
     (if (and (fx> (len (at b 0)) 0) (or (fx= (len (at a 0)) 0) (f64< (at b 2) (at a 2)))) b a))
+  ;; With no heading change, a same-side tangent whose turns are exactly zero is the chord itself.
+  (def- straight? ((c Candidate)) -> bool
+    (let ((w (at c 0)) (v (at c 1)))
+      (and (fx= (len w) 3) (fx= (byte w 1) 83) (fx= (byte w 0) (byte w 2))
+           (f64= (f64-vec-ref v 0) 0.0) (f64= (f64-vec-ref v 2) 0.0))))
 
   ;; Bind the center offset dx dy and distance d between the left start circle and the left (opposite nil) or right
   ;; goal circle of a signed unit-radius goal frame; the direction is atan2(dy, dx).
@@ -437,13 +443,23 @@
             ((fx< bi 0) (absent))
             ((fx< bi 6) (dubins-at p bi))
             (t (rs-at p (fx- bi 6))))))
-  ;; Rotate and scale into the start frame so all analytic constructions use unit radius.
+  ;; With no heading change no curve undercuts a straight word, so the first straight one in search order wins: a
+  ;; shorter rival is unit-radius cancellation, an LSR or LRLR whose middle vanishes for a hop far below the radius.
+  ;; Only the LSL generator can be straight (Dubins words 0 and 3, then RS words 0 to 3); with none, the scan decides.
+  (def- level-shortest ((p f64-vec) (reverse? bool) (i i64)) -> Candidate
+    (if (fx= i (if reverse? 6 2)) (shortest p reverse?)
+      (let ((c (if (fx< i 2) (dubins-at p (fx* 3 i)) (rs-at p (fx- i 2)))))
+        (if (straight? c) c (level-shortest p reverse? (fx+ i 1))))))
+  ;; Rotate and scale into the start frame so all analytic constructions use unit radius. A nonzero
+  ;; heading change within the 2e-15 zero-turn floor of advance is rounding in theta + 2k pi, not a
+  ;; turn; its sine would otherwise outweigh a hop far below the radius.
   (def- local-goal ((a f64-vec) (b f64-vec) (rho f64)) -> f64-vec
     (let* ((h (heading (f64-vec-ref a 2))) (s (m/sin h)) (c (m/cos h))
            (x (f64/ (f64- (f64-vec-ref b 0) (f64-vec-ref a 0)) rho))
-           (y (f64/ (f64- (f64-vec-ref b 1) (f64-vec-ref a 1)) rho)))
+           (y (f64/ (f64- (f64-vec-ref b 1) (f64-vec-ref a 1)) rho))
+           (phi (wrap (f64- (heading (f64-vec-ref b 2)) h))))
       (lanes (f64+ (f64* c x) (f64* s y)) (f64- (f64* c y) (f64* s x))
-        (wrap (f64- (heading (f64-vec-ref b 2)) h)))))
+        (if (or (f64= phi 0.0) (f64> (mag phi) 2.0e-15)) phi 0.0))))
   ;; Reuse goal trigonometry and the reversed problem frame across all signed generators.
   (def- goal-frame ((p f64-vec)) -> f64-vec
     (let* ((x (f64-vec-ref p 0)) (y (f64-vec-ref p 1)) (phi (f64-vec-ref p 2)) (s (m/sin phi)) (c (m/cos phi)))
@@ -455,7 +471,8 @@
         (if (not (and (pose? p) (le (mag (f64-vec-ref p 0)) 1.0e150) (le (mag (f64-vec-ref p 1)) 1.0e150)))
           (r/Err "mplan: normalized displacement out of range")
           (let* ((frame (goal-frame p))
-                 (c (if (fx>= id 0) (if reverse? (rs-at frame id) (dubins-at frame id)) (shortest frame reverse?)))
+                 (c (cond ((fx>= id 0) (if reverse? (rs-at frame id) (dubins-at frame id)))
+                          ((f64= (f64-vec-ref p 2) 0.0) (level-shortest frame reverse? 0)) (t (shortest frame reverse?))))
                  (length (f64* rho (at c 2))))
             (if (or (fx= (len (at c 0)) 0) (not (finite? length)) (not (finite-world? a length)) (and (f64= length 0.0) (f64> (at c 2) 0.0)))
               (r/Err "mplan: infeasible word or unrepresentable length")
