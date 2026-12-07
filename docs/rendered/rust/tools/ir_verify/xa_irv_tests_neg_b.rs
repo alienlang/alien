@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 26 fns, 0 structs | 0 effectful]
 
 /// Negative suite group 20, suite entries 284-302 (section F: frame-pointer aliasing (P2) and later lowered-MIR fault injections), in original order.
 // local
@@ -10321,6 +10321,582 @@ fn xav_air_neg_group_42() -> Vec<Val> {
     ]
 }
 
+/// Negative suite group 43 (W8-1 x86-64 closure provenance and root entrypoints): an indirect closure transfer passes
+/// the very closure its code word came from as the environment r10, a root entrypoint never reads r10, and a cold fuel
+/// trap stub only calls or jumps to rt_sandbox_fuel_err.
+// local
+fn xav_air_neg_group_43() -> Vec<Val> {
+    vec![
+        xav_amir_neg(
+            "air-mir-neg-w8-mixed-jmpr",
+            "xfn_w8c_1",
+            0,
+            true,
+            vec![0, "xfn_w8c_1"],
+            vec![14, 11, 7, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![14, 11, 6, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![2, 11, 7, 4],
+            vec![1, 10, 6],
+            vec![60, 11],
+            vec![0, ".Lw8x"],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-mixed-callr",
+            "xfn_w8c_2",
+            0,
+            true,
+            vec![0, "xfn_w8c_2"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 0],
+            vec![14, 11, 7, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![14, 11, 6, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![2, 11, 7, 4],
+            vec![1, 10, 6],
+            vec![59, 11],
+            vec![0, ".Lw8x"],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-mixed-tailguard",
+            "xfn_w8c_3",
+            0,
+            true,
+            vec![0, "xfn_w8c_3"],
+            vec![14, 11, 7, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![14, 11, 6, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![2, 11, 7, 4],
+            vec![1, 10, 6],
+            vec![4, 0, 1],
+            vec![7, "rt_tail_guard"],
+            vec![0, ".Lw8x"],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-env-swap-after-load",
+            "xfn_w8c_4",
+            0,
+            true,
+            vec![0, "xfn_w8c_4"],
+            vec![14, 11, 7, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![14, 11, 6, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![1, 10, 7],
+            vec![2, 11, 10, 4],
+            vec![1, 10, 6],
+            vec![60, 11],
+            vec![0, ".Lw8x"],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-stale-env-copy",
+            "xfn_w8c_5",
+            0,
+            true,
+            vec![0, "xfn_w8c_5"],
+            vec![14, 11, 7, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![14, 11, 6, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![1, 10, 7],
+            vec![1, 1, 10],
+            vec![1, 10, 6],
+            vec![2, 11, 1, 4],
+            vec![60, 11],
+            vec![0, ".Lw8x"],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-cmov-env",
+            "xfn_w8c_6",
+            0,
+            true,
+            vec![0, "xfn_w8c_6"],
+            vec![14, 11, 7, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![14, 11, 6, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![1, 10, 7],
+            vec![10, 2, 0],
+            vec![76, "e", 10, 6],
+            vec![2, 11, 7, 4],
+            vec![60, 11],
+            vec![0, ".Lw8x"],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-merge-env",
+            "xfn_w8c_7",
+            0,
+            true,
+            vec![0, "xfn_w8c_7"],
+            vec![14, 11, 7, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![14, 11, 6, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![10, 2, 0],
+            vec![5, "e", ".Lw8a"],
+            vec![1, 10, 7],
+            vec![7, ".Lw8b"],
+            vec![0, ".Lw8a"],
+            vec![1, 10, 6],
+            vec![0, ".Lw8b"],
+            vec![2, 11, 7, 4],
+            vec![60, 11],
+            vec![0, ".Lw8x"],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-pop-env",
+            "xfn_w8c_8",
+            0,
+            true,
+            vec![0, "xfn_w8c_8"],
+            vec![14, 11, 7, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![14, 11, 6, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![18, 6],
+            vec![1, 10, 7],
+            vec![2, 11, 10, 4],
+            vec![19, 10],
+            vec![60, 11],
+            vec![0, ".Lw8x"],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-lea-env",
+            "xfn_w8c_9",
+            0,
+            true,
+            vec![0, "xfn_w8c_9"],
+            vec![14, 11, 7, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![14, 11, 6, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![2, 11, 7, 4],
+            vec![14, 10, 6, 0],
+            vec![60, 11],
+            vec![0, ".Lw8x"],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-root-reads-r10",
+            "xfn_w8c_10",
+            0,
+            true,
+            vec![0, "xfn_w8c_10"],
+            vec![2, 0, 10, 36],
+            vec![21]
+        ),
+        cons(
+            "air-mir-neg-w8-root-forward",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec!["xfn_w8c_11", 0, 80, true, vec![vec![0, "xfn_w8c_11"], vec![7, "xfn_lam_w8c11"]]],
+                    vec!["xfn_lam_w8c11", 0, 80, true, vec![vec![0, "xfn_lam_w8c11"], vec![2, 0, 10, 36], vec![21]]]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w8-root-top-init",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn___air_top_init",
+                        0,
+                        80,
+                        true,
+                        vec![vec![0, "xfn___air_top_init"], vec![2, 0, 10, 36], vec![21]]
+                    ],
+                    vec![
+                        "xfn_w8c_12",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w8c_12"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw8x"],
+                            vec![1, 10, 7],
+                            vec![7, "xfn___air_top_init"],
+                            vec![0, ".Lw8x"],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-root-callr-own-env",
+            "xfn_w8c_13",
+            0,
+            true,
+            vec![0, "xfn_w8c_13"],
+            vec![1, 7, 10],
+            vec![14, 11, 7, -4],
+            vec![13, 11, 7],
+            vec![5, "ne", ".Lw8x"],
+            vec![2, 11, 10, 4],
+            vec![60, 11],
+            vec![0, ".Lw8x"],
+            vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-fuel-stub-branch-back",
+            "xfn_w8c_14",
+            0,
+            true,
+            vec![0, "xfn_w8c_14"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 0],
+            vec![4, 1, 0],
+            vec![0, ".Lw8l"],
+            vec![70, 11, 328],
+            vec![12, 11, 1],
+            vec![71, 328, 11],
+            vec![5, "l", ".Lsbf_w8"],
+            vec![11, 1, 8],
+            vec![10, 1, 80],
+            vec![5, "l", ".Lw8l"],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21],
+            vec![0, ".Lsbf_w8"],
+            vec![7, ".Lw8l"]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-fuel-stub-jcc-back",
+            "xfn_w8c_15",
+            0,
+            true,
+            vec![0, "xfn_w8c_15"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 0],
+            vec![4, 1, 0],
+            vec![0, ".Lw8l"],
+            vec![70, 11, 328],
+            vec![12, 11, 1],
+            vec![71, 328, 11],
+            vec![5, "l", ".Lsbf_w8"],
+            vec![11, 1, 8],
+            vec![10, 1, 80],
+            vec![5, "l", ".Lw8l"],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21],
+            vec![0, ".Lsbf_w8"],
+            vec![5, "ne", ".Lw8l"],
+            vec![9, "rt_sandbox_fuel_err"],
+            vec![75]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-w8-fuel-stub-label-chain",
+            "xfn_w8c_16",
+            0,
+            true,
+            vec![0, "xfn_w8c_16"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 0],
+            vec![4, 1, 0],
+            vec![0, ".Lw8l"],
+            vec![70, 11, 328],
+            vec![12, 11, 1],
+            vec![71, 328, 11],
+            vec![5, "l", ".Lsbf_w8"],
+            vec![11, 1, 8],
+            vec![10, 1, 80],
+            vec![5, "l", ".Lw8l"],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21],
+            vec![0, ".Lsbf_w8"],
+            vec![0, ".Lsbf2_w8"],
+            vec![7, ".Lw8l"]
+        )
+    ]
+}
+
+/// Negative suite group 44 (W8-1 review R2): a self-recursive r10 reader is a CFI sink of its own, environment readers
+/// need a verified producer (no dead lambda stub, reader-only cycle or named program entry), and malformed jump-table
+/// metadata is still refused by the fused pre-pass.
+// local
+fn xav_air_neg_group_44() -> Vec<Val> {
+    vec![
+        cons(
+            "air-mir-neg-w8-self-recursive-env",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w8c_17",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w8c_17"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw8x"],
+                            vec![1, 10, 7],
+                            vec![7, "xfn_w8c_17f"],
+                            vec![0, ".Lw8x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_w8c_17f",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w8c_17f"],
+                            vec![2, 0, 10, 36],
+                            vec![10, 0, 0],
+                            vec![5, "e", ".Lw8q"],
+                            vec![4, 10, 4198400],
+                            vec![7, "xfn_w8c_17f"],
+                            vec![0, ".Lw8q"],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w8-self-call-env",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w8c_23",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w8c_23"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw8x"],
+                            vec![1, 10, 7],
+                            vec![7, "xfn_w8c_23f"],
+                            vec![0, ".Lw8x"],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_w8c_23f",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w8c_23f"],
+                            vec![18, 5],
+                            vec![1, 5, 4],
+                            vec![20, 0],
+                            vec![2, 0, 10, 36],
+                            vec![10, 0, 0],
+                            vec![5, "e", ".Lw8q"],
+                            vec![4, 10, 4198400],
+                            vec![9, "xfn_w8c_23f"],
+                            vec![0, ".Lw8q"],
+                            vec![1, 4, 5],
+                            vec![19, 5],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w8-dead-lambda-stub",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec!["xfn_w8c_18", 0, 80, true, vec![vec![0, "xfn_w8c_18"], vec![2, 0, 10, 36], vec![21]]],
+                    vec!["xfn_lam_w8c18", 0, 80, true, vec![vec![0, "xfn_lam_w8c18"], vec![7, "xfn_w8c_18"]]]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w8-mutual-recursion",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w8c_19a",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w8c_19a"],
+                            vec![2, 0, 10, 36],
+                            vec![10, 0, 0],
+                            vec![5, "e", ".Lw8a"],
+                            vec![7, "xfn_w8c_19b"],
+                            vec![0, ".Lw8a"],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_w8c_19b",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w8c_19b"],
+                            vec![2, 0, 10, 36],
+                            vec![10, 0, 0],
+                            vec![5, "e", ".Lw8b"],
+                            vec![7, "xfn_w8c_19a"],
+                            vec![0, ".Lw8b"],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w8-top-in-cycle",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn___air_top_init",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn___air_top_init"],
+                            vec![2, 0, 10, 36],
+                            vec![10, 0, 0],
+                            vec![5, "e", ".Lw8a"],
+                            vec![7, "xfn_w8c_20b"],
+                            vec![0, ".Lw8a"],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_w8c_20b",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w8c_20b"],
+                            vec![2, 0, 10, 36],
+                            vec![10, 0, 0],
+                            vec![5, "e", ".Lw8b"],
+                            vec![7, "xfn___air_top_init"],
+                            vec![0, ".Lw8b"],
+                            vec![21]
+                        ]
+                    ],
+                    vec![
+                        "xfn_w8c_20",
+                        0,
+                        80,
+                        true,
+                        vec![
+                            vec![0, "xfn_w8c_20"],
+                            vec![14, 11, 7, -4],
+                            vec![13, 11, 7],
+                            vec![5, "ne", ".Lw8x"],
+                            vec![1, 10, 7],
+                            vec![7, "xfn_w8c_20b"],
+                            vec![0, ".Lw8x"],
+                            vec![21]
+                        ]
+                    ]
+                ]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w8-jtbls-not-list",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![vec!["xfn_w8c_21", 0, 80, true, vec![vec![0, "xfn_w8c_21"], vec![21]], 5]]
+            ]
+        ),
+        cons(
+            "air-mir-neg-w8-jtbls-bad-entry",
+            vec![
+                sym("xa-air-mir-dump"),
+                "neg",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w8c_22",
+                        0,
+                        80,
+                        true,
+                        vec![vec![0, "xfn_w8c_22"], vec![21]],
+                        vec![vec![1, 2], vec!["xjtbl_w8", 3]]
+                    ]
+                ]
+            ]
+        )
+    ]
+}
+
 /// Return the built-in suite of fault-injected AIR-H/AIR-L (CFG, dominance, Rule P1) and lowered x86-64 MIR (R1-R4, laundering, jump-table) negative test cases.
 pub fn xav_air_negative_tests() -> Val {
     xav_amir_cat_segs(
@@ -10375,7 +10951,9 @@ pub fn xav_air_negative_tests() -> Val {
             xav_air_negative_tests_r69_w10_ror(),
             xav_air_negative_tests_r71_rmw_partial(),
             xav_air_negative_tests_r73_low1_low2(),
-            xav_air_negative_tests_r75_low2()
+            xav_air_negative_tests_r75_low2(),
+            xav_air_neg_group_43(),
+            xav_air_neg_group_44()
         ],
         None
     )

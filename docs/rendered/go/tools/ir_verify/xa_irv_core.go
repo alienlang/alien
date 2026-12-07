@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 104 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 103 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 package alien
 
@@ -1308,32 +1308,6 @@ func xavNfxPut(nfx int64, r int64, flag any) int64 {
 	}
 }
 
-// Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
-func xavCollectCodeLblsInsts(insts any, m XaiStrSet) XaiStrSet {
-	if (!pairp(insts)) {
-		return m
-	} else {
-		ins := alHead(insts)
-		return xavCollectCodeLblsInsts(
-			alTail(insts),
-			func() any { if (pairp(ins) && alEqual(alHead(ins), 0) && pairp(alTail(ins))) { return alPut(m, xavLblKey(nth(1, ins)), true) }; return m }(),
-		)
-	}
-}
-
-// Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts [jtbls])`: every
-// function label and every label defined in any function's instruction stream, with or without jump-table metadata.
-func xavAmirCollectCodeLbls(fents any, m XaiStrSet) XaiStrSet {
-	if (!pairp(fents)) {
-		return m
-	} else {
-		fe := alHead(fents)
-		m1 := func() any { if (pairp(fe) && (!(nth(0, fe) == nil))) { return alPut(m, xavLblKey(alStr(nth(0, fe))), true) }; return m }()
-		m2 := func() any { if (pairp(fe) && ((xavListLen(fe) == 5) || (xavListLen(fe) == 6))) { return xavCollectCodeLblsInsts(nth(4, fe), m1) }; return m1 }()
-		return xavAmirCollectCodeLbls(alTail(fents), m2)
-	}
-}
-
 // Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics.
 func xavRegName(r int64) string {
 	__xar_case_k := r
@@ -2006,6 +1980,19 @@ func xavMakeRtTables() []any {
 	}
 }
 
+// Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
+// MIR summaries in slots 5..11), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
+// list on every call or jump the step verifies.
+func xavRtTbl(rtTbls []any, k int64, dflt any) any {
+	if (!pairp(rtTbls)) {
+		return dflt
+	} else if (k <= 0) {
+		return alHead(rtTbls)
+	} else {
+		return xavRtTbl(alTail(rtTbls), alWrap((k - 1)), dflt)
+	}
+}
+
 // Convert a register index 0..15 into its single-bit 16-bit mask.
 func xavBit(r int64) int64 {
 	return alWrap(alShl(1, r))
@@ -2389,24 +2376,6 @@ func xavIsTgSublabelP(lbl string) bool {
 	}
 }
 
-// Collect valid local label definitions `(0 lbl)` in an instruction stream into a map.
-func xavCollectLabelsLoop(insts []any, m XaiStrSet) XaiStrSet {
-	if (insts == nil) {
-		return m
-	} else {
-		ins := alHead(insts)
-		if (pairp(ins) &&
-			numberp(alHead(ins)) &&
-			(alHead(ins) == 0) &&
-			(xavListLen(ins) == 2) &&
-			alTruthy(xavLblOperandOkP(xavI1(ins)))) {
-			return xavCollectLabelsLoop(alTail(insts), alPut(m, xavLblKey(xavI1(ins)), true))
-		} else {
-			return xavCollectLabelsLoop(alTail(insts), m)
-		}
-	}
-}
-
 // Index function instructions into map (idx -> ins), lbl-to-idx map, local-lbls list, block-starts set
 // Return true if an instruction terminates a basic block (branch, jump, ret, jmp-r, or trap call).
 func xavIsTermInstP(ins []any) bool {
@@ -2472,9 +2441,32 @@ func xavInstNeedsPtr60P(ins []any, op int64) bool {
 	}
 }
 
-// Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and
-// packed need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`) without intermediate `bstarts`/`l2i`/`i2b` sorting.
-func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm bool, bacc []any, l2b XaiStrIntMap, llist []any, nfBits int64) []any {
+// True when MIR instruction `ins` (opcode `op`) reads the closure CFI or fuel state of Section 9d (a static CFI sink):
+// an indirect call or jump, a sandbox fuel store, or a direct transfer to a closure-taking runtime routine
+// (xav-amir-cfi-rt-kind). A function with no such sink and no direct transfer into an r10-reading closure body is
+// verified with fail-closed constant CFI slots (xav-amir-verify-fn), so no CFI word is computed for it.
+// local
+func xavInstNeedsCfiP(ins []any, op int64) bool {
+	__xar_case_k := op
+	switch __xar_case_k {
+	case 59, 60:
+		return true
+	case 71:
+		return (pairp(alTail(ins)) && alEqual(xavI1(ins), 328))
+	case 5, 6:
+		return (pairp(alTail(ins)) && pairp(alTail(alTail(ins))) && (xavAmirCfiRtKind(xavI2(ins)) > 0))
+	case 7, 8, 9:
+		return (pairp(alTail(ins)) && (xavAmirCfiRtKind(xavI1(ins)) > 0))
+	default:
+		return nil
+	}
+}
+
+// Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, packed
+// need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`, bit 2 = the static CFI sink flag `need-cfi`,
+// xav-inst-needs-cfi-p) and the user function entries whose exact address a lea-rip takes (`erefs`), without
+// intermediate `bstarts`/`l2i`/`i2b` sorting.
+func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm bool, bacc []any, l2b XaiStrIntMap, llist []any, nfBits int64, erefs []any) []any {
 	if (insts == nil) {
 		hasTail := (curStart < idx)
 		bacc2 := func() any { if alTruthy(hasTail) { return alCons(alCons(curStart, idx), bacc) }; return bacc }()
@@ -2487,6 +2479,8 @@ func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm b
 			reverse(llist),
 			(!((nfBits & 1) == 0)),
 			(!((nfBits & 2) == 0)),
+			(!((nfBits & 4) == 0)),
+			erefs,
 		}
 	} else {
 		ins := alHead(insts)
@@ -2501,13 +2495,28 @@ func xavIndexFnLoop(insts []any, idx int64, curStart int64, nb int64, prevTerm b
 		termP := xavIsTermInstP(ins)
 		nf1 := func() any { if (((nfBits & 1) == 0) && alTruthy(xavInstNeedsUbndP(ins, op))) { return (nfBits | 1) }; return nfBits }()
 		nf2 := func() any { if (((nf1 & 2) == 0) && alTruthy(xavInstNeedsPtr60P(ins, op))) { return (nf1 | 2) }; return nf1 }()
-		return xavIndexFnLoop(alTail(insts), alWrap((idx + 1)), cs1, nb1, termP, bacc1, l2b1, llist1, nf2)
+		nf3 := func() any { if (((nf2 & 4) == 0) && alTruthy(xavInstNeedsCfiP(ins, op))) { return (nf2 | 4) }; return nf2 }()
+		er1 := func() any {
+			if ((op == 15) &&
+				pairp(alTail(ins)) &&
+				pairp(alTail(alTail(ins))) &&
+				stringp(xavI2(ins)) &&
+				(stringFind(xavI2(ins), "xfn", 0) >= 0) &&
+				(alTruthy(xavAmirUserNsP(xavI2(ins), "xfn_")) || alTruthy(xavAmirUserNsP(xavI2(ins), "xfn:")))) {
+				return alCons(xavI2(ins), erefs)
+			} else {
+				return erefs
+			}
+		}()
+		return xavIndexFnLoop(alTail(insts), alWrap((idx + 1)), cs1, nb1, termP, bacc1, l2b1, llist1, nf3, er1)
 	}
 }
 
-// Build O(1) instruction vector, flat block vector, block count, `l2b`, label list, `need-ubnd`, and `need-ptr60` in one pass.
+// Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, `need-ubnd`, `need-ptr60`, the
+// static CFI sink flag and the lea-rip user entry references (xav-index-fn-loop) in one pass:
+// (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs).
 func xavIndexFn(insts []any) []any {
-	res := xavIndexFnLoop(insts, 0, 0, 0, nil, nil, map[any]any{}, nil, 0)
+	res := xavIndexFnLoop(insts, 0, 0, 0, nil, nil, map[any]any{}, nil, 0, nil)
 	return []any{
 		nth(0, res),
 		alApply(vec, insts),
@@ -2517,6 +2526,8 @@ func xavIndexFn(insts []any) []any {
 		nth(4, res),
 		nth(5, res),
 		nth(6, res),
+		nth(7, res),
+		nth(8, res),
 	}
 }
 

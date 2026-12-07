@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 104 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 103 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1128,41 +1128,6 @@ pub fn xav_nfx_put(nfx: i64, r: i64, flag: Val) -> i64 {
     }
 }
 
-/// Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
-pub fn xav_collect_code_lbls_insts(insts: Val, m: XaiStrSet) -> XaiStrSet {
-    if (!pairp(insts)) {
-        m
-    } else {
-        let ins = head(insts);
-        xav_collect_code_lbls_insts(tail(insts), if (pairp(ins) && (head(ins) == 0) && pairp(tail(ins))) {
-            map_put(m, xav_lbl_key(nth(1, ins)), true)
-        } else {
-            m
-        })
-    }
-}
-
-/// Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts [jtbls])`: every
-/// function label and every label defined in any function's instruction stream, with or without jump-table metadata.
-pub fn xav_amir_collect_code_lbls(fents: Val, m: XaiStrSet) -> XaiStrSet {
-    if (!pairp(fents)) {
-        m
-    } else {
-        let fe = head(fents);
-        let m1 = if (pairp(fe) && (!(nth(0, fe)).is_none())) {
-            map_put(m, xav_lbl_key((nth(0, fe)).to_string()), true)
-        } else {
-            m
-        };
-        let m2 = if (pairp(fe) && ((xav_list_len(fe) == 5) || (xav_list_len(fe) == 6))) {
-            xav_collect_code_lbls_insts(nth(4, fe), m1)
-        } else {
-            m1
-        };
-        xav_amir_collect_code_lbls(tail(fents), m2)
-    }
-}
-
 /// Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics.
 pub fn xav_reg_name(r: i64) -> String {
     match r {
@@ -1885,6 +1850,19 @@ pub fn xav_make_rt_tables() -> Vec<Val> {
     ]
 }
 
+/// Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
+/// MIR summaries in slots 5..11), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
+/// list on every call or jump the step verifies.
+pub fn xav_rt_tbl(rt_tbls: Vec<Val>, k: i64, dflt: Val) -> Val {
+    if (!pairp(rt_tbls)) {
+        dflt
+    } else if (k <= 0) {
+        head(rt_tbls)
+    } else {
+        xav_rt_tbl(tail(rt_tbls), al_wrap((k - 1)), dflt)
+    }
+}
+
 /// Convert a register index 0..15 into its single-bit 16-bit mask.
 pub fn xav_bit(r: i64) -> i64 {
     al_wrap((1 << (r & 63)))
@@ -2306,24 +2284,6 @@ pub fn xav_is_tg_sublabel_p(lbl: String) -> bool {
     }
 }
 
-/// Collect valid local label definitions `(0 lbl)` in an instruction stream into a map.
-pub fn xav_collect_labels_loop(insts: Vec<Val>, m: XaiStrSet) -> XaiStrSet {
-    if insts.is_none() {
-        m
-    } else {
-        let ins = head(insts);
-        if (pairp(ins) &&
-            numberp(head(ins)) &&
-            (head(ins) == 0) &&
-            (xav_list_len(ins) == 2) &&
-            al_truthy(&(xav_lbl_operand_ok_p(xav_i1(ins))))) {
-            xav_collect_labels_loop(tail(insts), map_put(m, xav_lbl_key(xav_i1(ins)), true))
-        } else {
-            xav_collect_labels_loop(tail(insts), m)
-        }
-    }
-}
-
 /// Index function instructions into map (idx -> ins), lbl-to-idx map, local-lbls list, block-starts set
 /// Return true if an instruction terminates a basic block (branch, jump, ret, jmp-r, or trap call).
 pub fn xav_is_term_inst_p(ins: Vec<Val>) -> bool {
@@ -2437,9 +2397,36 @@ fn xav_inst_needs_ptr60_p(ins: Vec<Val>, op: i64) -> bool {
     }
 }
 
-/// Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and
-/// packed need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`) without intermediate `bstarts`/`l2i`/`i2b` sorting.
-pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, cur_start: i64, nb: i64, prev_term: bool, bacc: Vec<Val>, l2b: XaiStrIntMap, llist: Vec<Val>, nf_bits: i64) -> Vec<Val> {
+/// True when MIR instruction `ins` (opcode `op`) reads the closure CFI or fuel state of Section 9d (a static CFI sink):
+/// an indirect call or jump, a sandbox fuel store, or a direct transfer to a closure-taking runtime routine
+/// (xav-amir-cfi-rt-kind). A function with no such sink and no direct transfer into an r10-reading closure body is
+/// verified with fail-closed constant CFI slots (xav-amir-verify-fn), so no CFI word is computed for it.
+// local
+fn xav_inst_needs_cfi_p(ins: Vec<Val>, op: i64) -> bool {
+    match op {
+        59 | 60 => {
+            true
+        }
+        71 => {
+            (pairp(tail(ins)) && (xav_i1(ins) == 328))
+        }
+        5 | 6 => {
+            (pairp(tail(ins)) && (pairp(tail(tail(ins))) && (xav_amir_cfi_rt_kind(xav_i2(ins)) > 0)))
+        }
+        7 | 8 | 9 => {
+            (pairp(tail(ins)) && (xav_amir_cfi_rt_kind(xav_i1(ins)) > 0))
+        }
+        _ => {
+            None
+        }
+    }
+}
+
+/// Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, packed
+/// need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`, bit 2 = the static CFI sink flag `need-cfi`,
+/// xav-inst-needs-cfi-p) and the user function entries whose exact address a lea-rip takes (`erefs`), without
+/// intermediate `bstarts`/`l2i`/`i2b` sorting.
+pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, cur_start: i64, nb: i64, prev_term: bool, bacc: Vec<Val>, l2b: XaiStrIntMap, llist: Vec<Val>, nf_bits: i64, erefs: Vec<Val>) -> Vec<Val> {
     if insts.is_none() {
         let has_tail = (cur_start < idx);
         let bacc2 = (if al_truthy(&(has_tail)) { cons(cons(cur_start, idx), bacc) } else { bacc });
@@ -2451,7 +2438,9 @@ pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, cur_start: i64, nb: i64, pre
             l2b,
             reverse(llist),
             (!((nf_bits & 1) == 0)),
-            (!((nf_bits & 2) == 0))
+            (!((nf_bits & 2) == 0)),
+            (!((nf_bits & 4) == 0)),
+            erefs
         ]
     } else {
         let ins = head(insts);
@@ -2474,13 +2463,31 @@ pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, cur_start: i64, nb: i64, pre
         } else {
             nf1
         };
-        xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), cs1, nb1, term_p, bacc1, l2b1, llist1, nf2)
+        let nf3 = if (((nf2 & 4) == 0) && al_truthy(&(xav_inst_needs_cfi_p(ins, op)))) {
+            (nf2 | 4)
+        } else {
+            nf2
+        };
+        let er1 = if ((op == 15) &&
+                pairp(tail(ins)) &&
+                pairp(tail(tail(ins))) &&
+                stringp(xav_i2(ins)) &&
+                (string_find(xav_i2(ins), "xfn", 0) >= 0) &&
+                (al_truthy(&(xav_amir_user_ns_p(xav_i2(ins), "xfn_"))) ||
+                    al_truthy(&(xav_amir_user_ns_p(xav_i2(ins), "xfn:"))))) {
+            cons(xav_i2(ins), erefs)
+        } else {
+            erefs
+        };
+        xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), cs1, nb1, term_p, bacc1, l2b1, llist1, nf3, er1)
     }
 }
 
-/// Build O(1) instruction vector, flat block vector, block count, `l2b`, label list, `need-ubnd`, and `need-ptr60` in one pass.
+/// Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, `need-ubnd`, `need-ptr60`, the
+/// static CFI sink flag and the lea-rip user entry references (xav-index-fn-loop) in one pass:
+/// (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs).
 pub fn xav_index_fn(insts: Vec<Val>) -> Vec<Val> {
-    let res = xav_index_fn_loop(insts, 0, 0, 0, None, None, HashMap::new(), None, 0);
+    let res = xav_index_fn_loop(insts, 0, 0, 0, None, None, HashMap::new(), None, 0, None);
     vec![
         nth(0, res),
         apply(vec, insts),
@@ -2489,7 +2496,9 @@ pub fn xav_index_fn(insts: Vec<Val>) -> Vec<Val> {
         nth(3, res),
         nth(4, res),
         nth(5, res),
-        nth(6, res)
+        nth(6, res),
+        nth(7, res),
+        nth(8, res)
     ]
 }
 

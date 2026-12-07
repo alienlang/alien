@@ -1129,6 +1129,7 @@ func xavRunRslotsUbndUnitTests(rtA []any) any {
 	map[any]any{},
 	rtA,
 	map[any]any{},
+	0,
 )
 	if (!(alEq(xavRsGet(xavRslotsMerge(a18, 0), -160), true) &&
 		alEq(xavRsGet(xavRslotsMerge(a19, 0), -168), true) &&
@@ -3401,7 +3402,8 @@ func xavFuzzGenProvNeg(i int64, s int64) []any {
 	}
 }
 
-// Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv).
+// Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv);
+// its input register is never r10, which a root entrypoint may not read (xav-env-ungrounded).
 // local
 func xavFuzzGenValidPos(i int64, s int64) []any {
 	s1 := xavFuzzNext(s)
@@ -3409,7 +3411,7 @@ func xavFuzzGenValidPos(i int64, s int64) []any {
 	tlbl := alCat("xjtbl_fze_", alStr(i))
 	albl := alCat("xjta_fze_", alStr(i))
 	dlbl := alCat("xjtd_fze_", alStr(i))
-	ireg := xavFuzzPick([]any{0, 1, 2, 6, 7, 8, 9, 10}, s)
+	ireg := xavFuzzPick([]any{0, 1, 2, 6, 7, 8, 9}, s)
 	mode := alMod(s1, 4)
 	__xar_case_k := mode
 	switch __xar_case_k {
