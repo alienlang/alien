@@ -5,11 +5,9 @@
 ;;;   1. Self-test of the Lean lexical scanner (char literals, raw strings, primed idents, interpolation rejection).
 ;;;   2. Pure static audit on every .lean file: zero sorry/admit/axiom/native_decide/bv_decide/meta/macro/
 ;;;      guillemet escape hatches, strict local-module + Init import allowlist, zero em dashes, theorem floor.
-;;;      The audited public/total counts must also be the ones stated in README.md, docs/README.md,
-;;;      docs/ALIEN-OS-FORMAL.md, docs/benchmarks.md, docs/cli-and-tooling.md and
-;;;      docs/verification-and-security.md (9 claims, see `doc-count-claims`), and the 14 implementation fragments
-;;;      transcribed by the Wave 11 models T19..T22 must still appear in tests/alien_s_os_selftest.aln and
-;;;      lib/exp/os_ref_ipc.aln (whitespace-normalized, see `model-anchors`).
+;;;      The audited counts must match the formal guide, OS design/API/example docs, and the broader
+;;;      proof summaries (`doc-count-claims`). Implementation fragments for T19..T26 must still appear
+;;;      in the leaf, loader, entry, teardown, or reference-kernel source (`model-anchors`).
 ;;;   3. Canonical `run_verify.aln --scan-lean-file` on all 6 modules + `--verify-native` on os_spec_extract.aln.
 ;;;   4. With `lean` on PATH: builds all 6 modules in dependency order with `lean -DwarningAsError=true` into
 ;;;      an isolated temp dir, runs `#print axioms` on EVERY public theorem across all 6 files (joining
@@ -39,13 +37,10 @@
         "run_cmd" "run_meta" "initialize" "builtin_initialize"
         "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
 
-;; Minimum required public theorem count across bench/verify/os/*.lean (incl. T15->T16 VfsInv bridge
-;; and the four Wave 11 T19..T22 headline invariants).
-(def- min-public-theorems () -> i64 194)
+;; Reject accidental removals below the audited inventory, including the public Wave 14 witness.
+(def- min-public-theorems () -> i64 199)
 
-;; 22 headline OS safety & security theorems required in the public `#print axioms`-audited inventory
-;; (14 Layer-0/kernel invariants, 4 Wave 9/10 VFS, launcher, and scheduler rollback invariants T15..T18,
-;; and 4 Wave 11 epoch, object-retirement, 32-bit ring, and staged-transfer invariants T19..T22).
+;; Require all 26 headline invariants in the public `#print axioms` inventory, including T23..T26.
 (def- required-headline-theorems () -> (list str)
   (list "cap_derive_monotonic"
         "cap_revoke_epoch_monotonic_no_aba"
@@ -68,7 +63,11 @@
         "cap_epoch_branchless_nonpos_reject"
         "obj_init_monotonic_no_resurrection"
         "ipc_ring32_modular_distance_sound"
-        "staged_xfer_seq_reservation_send_recheck"))
+        "staged_xfer_seq_reservation_send_recheck"
+        "elf64_load_page_wx_reserved_sound"
+        "x64_sysret_window_entry_flags_sound"
+        "k3_teardown_four_pte_exact"
+        "staged_grant_send_revoke_dst_sound"))
 
 ;; Return the first required headline theorem missing from `pubs`, or "" when all are present.
 (def- missing-required-theorem ((req (list str)) (pubs (list str))) -> str
@@ -639,15 +638,25 @@
 
 ;; Every doc location that states the AlienOS proof-suite counts, as `#(path expected-text)` pairs built
 ;; from the audited public, total and module counts (the AGENTS.md doc-sync rule for theorem counts).
-(def- doc-count-claims ((npub i64) (ntot i64) (nmod i64)) -> (list (vec str))
-  (let ((p (str npub)) (tot (str ntot)) (m (str nmod)))
+(def- doc-count-claims ((npub i64) (ntot i64) (nmod i64) (nhead i64)) -> (list (vec str))
+  (let* ((p (str npub)) (tot (str ntot)) (m (str nmod))
+         (head (str nhead))
+         (headline (cat head "/" head " headline invariants"))
+         (inventory (cat p " public / " tot " total theorems")))
     (list (vec "docs/ALIEN-OS-FORMAL.md" (cat "**" p " public theorems** (**" tot " total**"))
           (vec "docs/ALIEN-OS-FORMAL.md" (cat "**" p " (" tot ")**"))
+          (vec "docs/ALIEN-OS-FORMAL.md" headline)
+          (vec "docs/ALIEN-OS-DESIGN.md" headline)
+          (vec "docs/ALIEN-OS-DESIGN.md" inventory)
+          (vec "docs/ALIEN-OS-API.md" headline)
+          (vec "docs/ALIEN-OS-API.md" inventory)
+          (vec "examples/alien_os/README.md" headline)
+          (vec "examples/alien_os/README.md" inventory)
           (vec "docs/cli-and-tooling.md" (cat m " modules, " p " public / " tot " total theorems"))
           (vec "docs/verification-and-security.md" (cat "| " m " | " p " | " tot " | `make verify-os`"))
           (vec "README.md" (cat "**" p "** public Lean 4 proofs."))
           (vec "README.md" (cat "**" p " public (" tot " total)**"))
-          (vec "README.md" (cat "[" p " Lean 4 proofs](docs/ALIEN-OS-FORMAL.md)"))
+          (vec "README.md" (cat "[" p " Lean proofs](docs/ALIEN-OS-FORMAL.md)"))
           (vec "docs/README.md" (cat "(" p " public / " tot " total theorems"))
           (vec "docs/benchmarks.md" (cat "**" p "** public (`" tot "` total) Init-only Lean 4.36.0 microkernel proofs")))))
 
@@ -667,9 +676,9 @@
 
 ;; The drift check accepts documents stating the current counts and flags every claim of stale ones.
 (def- doc-count-self-test () -> bool
-  (let ((claims (doc-count-claims 190 245 6)))
+  (let ((claims (doc-count-claims 190 245 6 26)))
     (and (null (doc-count-errs claims (claim-texts claims (map)) nil))
-         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims 185 221 6) (map)) nil))
+         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims 185 221 6 22) (map)) nil))
               (length claims)))))
 
 ;; Read every claimed document once; a missing file reads as "" and so fails its claims.
@@ -684,7 +693,7 @@
 
 ;; Fail when any document states public/total AlienOS theorem counts other than the audited ones.
 (def- check-doc-counts ((npub i64) (ntot i64)) -> bool (!io !fs-ro !try)
-  (let* ((claims (doc-count-claims npub ntot (len (os-lean-modules))))
+  (let* ((claims (doc-count-claims npub ntot (len (os-lean-modules)) (len (required-headline-theorems))))
          (errs (doc-count-errs claims (read-claim-docs claims (map)) nil)))
     (if (null errs)
       (progn (print (cat "[PASS] doc counts: " (str npub) " public / " (str ntot) " total theorems stated in all "
@@ -692,10 +701,8 @@
              t)
       (progn (print-errs errs) nil))))
 
-;; Source fragments the Wave 11 Lean models (T19..T22 in KernelInvariants.lean) transcribe, as `#(path fragment)`.
-;; A refactor that drops one must update the matching Lean model (`capCheckSelected`, `objInit`, `objRevokeAll`,
-;; `ring32Push`, `ring32Pop`, `stagedSeqRoom`, `stagedCommitFor`) and these anchors together.
-(def- model-anchors () -> (list (vec str))
+;; Pin the epoch, object retirement, ring and staged-transfer guards in the T19..T22 models.
+(def- wave11-anchors () -> (list (vec str))
   (let ((leaf "tests/alien_s_os_selftest.aln") (ipc "lib/exp/os_ref_ipc.aln"))
     (list (vec leaf "(checked i64 (if (= (bit-and r req_rights) req_rights) cep 0))")
           (vec leaf "(if (<= checked 0) (return 0))")
@@ -711,6 +718,129 @@
           (vec ipc "(fx< (fx+ (get st \"next_ipc\") (map-len (get st \"xfers\"))) (y/os-ctr-max))")
           (vec ipc "((fx= (fxand (get c \"rights\") 8) 0) (y/os-err \"ERR_RIGHTS\"")
           (vec ipc "(if (and (equal e \"\") (fx>= (get st \"next_ipc\") (y/os-ctr-max)))"))))
+
+;; Pin T23's nonempty file/RAM spans, permission checks, page rounding, and layout policies.
+(def- elf-load-anchors () -> (list (vec str))
+  (let ((boot "examples/alien_os/boot_x64/kvm_boot_elf.h")
+        (boot-c "examples/alien_os/boot_x64/kvm_boot.c")
+        (boot-h "examples/alien_os/boot_x64/boot_bench_protocol.h")
+        (smp "examples/alien_os/smp_net_x64/kvm_smp_net.c")
+        (smp-h "examples/alien_os/smp_net_x64/smp_net.h")
+        (k1 "bench/alien_os/kvm/kvm_os_bench.c")
+        (k3 "bench/alien_os/kvm_md/kvm_md_bench.c")
+        (k4 "bench/alien_os/density/kvm_build.aln"))
+    (list (vec boot "ph->p_offset > file_size || ph->p_filesz > file_size - ph->p_offset")
+          (vec boot "(ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)")
+          (vec boot "if ((ph->p_flags & PF_R) == 0u)")
+          (vec boot "addr < GUEST_PAGE_SIZE || addr >= ram_size || ph->p_memsz > ram_size - addr")
+          (vec boot "if (addr < PVH_LOW_END && PVH_INFO_ADDR < end)")
+          (vec boot "pg_start < spans[j].pg_end && spans[j].pg_start < pg_end && ((ph->p_flags ^ spans[j].flags) & (PF_W | PF_X)) != 0u")
+          (vec boot-c "#define GUEST_RAM_SIZE (UINT64_C(8) * UINT64_C(1024) * UINT64_C(1024))")
+          (vec boot-c "#define PVH_INFO_ADDR UINT64_C(0x6000)")
+          (vec boot-c "#define PVH_LOW_END UINT64_C(0x7000)")
+          (vec boot-h "#define WARM_GUEST_LOW_GPA UINT64_C(0x7000)")
+          (vec boot-h "#define WARM_GUEST_HIGH_GPA UINT64_C(0x7fe000)")
+          (vec smp "if (!(ph->p_flags & PF_R))")
+          (vec smp "ph.p_offset > k->size || ph.p_filesz > k->size - ph.p_offset")
+          (vec smp "if (a >= G_RAM_SIZE || ph->p_memsz > G_RAM_SIZE - a)")
+          (vec smp "if (a < G_NET + NET_LEN && end > G_NET)")
+          (vec smp "if (end > G_DOM_POOL)")
+          (vec smp "s->pg_lo = a & ~0xfffull; s->pg_hi = (end + 0xfffull) & ~0xfffull;")
+          (vec smp "s->pg_lo < spans[j].pg_hi && spans[j].pg_lo < s->pg_hi && ((s->flags ^ spans[j].flags) & (PF_W | PF_X))")
+          (vec smp-h "#define G_DOM_POOL 0x1000000ull")
+          (vec smp-h "#define G_DOM_POOL_END 0x1800000ull")
+          (vec smp-h "#define G_NET 0x1800000ull")
+          (vec smp-h "#define NET_LEN 0x43000")
+          (vec smp-h "#define G_PVH_INFO 0x6000ull")
+          (vec smp-h "#define G_PVH_END 0x7000ull")
+          (vec k1 "return flags == PF_R || flags == (PF_R | PF_X) || flags == (PF_R | PF_W);")
+          (vec k1 "#define G_IMG_LO 0x400000 #define G_IMG_HI 0x800000")
+          (vec k1 "ph[i].p_offset > UINT64_MAX - ph[i].p_filesz")
+          (vec k1 "flags[p] |= f; if ((flags[p] & (PF_W | PF_X)) == (PF_W | PF_X)) return -1;")
+          (vec k3 "p->p_type == PT_LOAD && (p->p_flags & PF_R) && !(p->p_flags & ~(PF_R | PF_W | PF_X))")
+          (vec k3 "if (seen[idx]) return -1;")
+          (vec "bench/alien_os/kvm_md/kvm_md.h" "#define G_IMG_LO 0x400000")
+          (vec "bench/alien_os/kvm_md/kvm_md.h" "#define G_IMG_HI 0x800000")
+          (vec k4 "(or (<= rx-hi rw-lo) (<= rw-hi rx-lo))")
+          (vec k4 "(pg-lo (* (/ va 4096) 4096)) (pg-hi (* (/ (+ (+ va msz) 4095) 4096) 4096))")
+          (vec k4 "((and (fx= fl 5) (= va 65536))")
+          (vec k4 "((fx= fl 6)")
+          (vec "bench/alien_os/density/kvm_guest.ld" "ASSERT(k4_bss_page_end <= 0x200000,")
+          (vec "bench/alien_os/density/kvm_host.c" "l->bss_start < l->bss_page_end && l->bss_page_end <= K4_SAMPLES &&"))))
+
+;; Pin T24's actual K3/K4 return guards and the per-profile supervisor entry flag clears.
+(def- x64-entry-anchors () -> (list (vec str))
+  (let ((k1 "bench/alien_os/kvm/kvm_os_bench.c")
+        (k3 "bench/alien_os/kvm_md/kvm_md_stubs.S")
+        (k3-h "bench/alien_os/kvm_md/kvm_md.h")
+        (k4 "bench/alien_os/density/kvm_guest.S")
+        (k4-h "bench/alien_os/density/kvm_abi.h")
+        (boot "examples/alien_os/boot_x64/user_domain.c")
+        (boot-h "examples/alien_os/boot_x64/user_abi.h"))
+    (list (vec k3 "lea -U_CODE(%rcx), %r9 cmp $8192, %r9 jae kmd_badret\\c")
+          (vec k3 "mov T_ERSP(%r10), %r9 sub %r8, %r9 cmp $4096, %r9 ja kmd_badret\\c")
+          (vec k3 "test $~\\flags, %r11 jnz kmd_badret\\c test $2, %r11b jz kmd_badret\\c")
+          (vec k3 "CHECK_USER_CONTEXT \\c, USER_RFLAGS_SYSRET")
+          (vec k3 "clac cld")
+          (vec k3-h "#define U_CODE 0x40000000")
+          (vec k3-h "#define USER_RFLAGS_SYSRET 0xed7")
+          (vec k3-h "#define SFMASK 0x57700")
+          (vec "bench/alien_os/kvm_md/kvm_md_bench.c" "set_msr(g->vcpu[c], 0xc0000084, SFMASK)")
+          (vec k4 "mov %rsi, %rax shr $12, %rax mov $K4_USER_BASE_PFN, %ecx cmp %rcx, %rax jne k4_unexpected_trap")
+          (vec k4 "mov %rdx, %rax shr $12, %rax mov $K4_USER_STACK_PFN, %ecx cmp %rcx, %rax jne k4_unexpected_trap")
+          (vec k4 "mov $2, %r11d")
+          (vec k4-h "#define K4_USER_BASE_PFN (1 << 27)")
+          (vec k4-h "#define K4_USER_STACK_PFN (K4_USER_BASE_PFN + 2)")
+          (vec k4-h "#define K4_FMASK_VALUE UINT64_C(0x57700)")
+          (vec "bench/alien_os/density/kvm_guest.c" "wrmsr(K4_MSR_FMASK, K4_FMASK_VALUE)")
+          (vec k1 "check_msr(g, MSR_SFMASK, 0x47700, 1)")
+          (vec k1 "\" cld\\n\" \" clac\\n\"")
+          (vec boot "wrmsr(0xc0000084, UINT64_C(0x3f7fd5))")
+          (vec boot "if (va < USER_BASE || va >= USER_TOP || n > PAGE - (va & (PAGE - 1))) return NULL;")
+          (vec boot "return user_span(p, rip, 1, 0) && !(*pte(p, rip) & (NX | WRITE)) && rsp > USER_STACK && rsp <= USER_TOP && user_span(p, rsp - 1, 1, WRITE);")
+          (vec boot "r->flags = (r->flags & USER_FLAGS) | 2;")
+          (vec boot "#define USER_FLAGS UINT64_C(0x8d5)")
+          (vec boot-h "#define USER_BASE 0x40000000u")
+          (vec boot-h "#define USER_STACK 0x4001f000u")
+          (vec boot-h "#define USER_TOP 0x40020000u")
+          (vec "examples/alien_os/boot_x64/boot_entry.S" "andq $~(1 << 18), (%rsp) popfq cld")
+          (vec "examples/alien_os/smp_net_x64/smp_entry.S" "andq $~(1 << 18), (%rsp)")
+          (vec "examples/alien_os/smp_net_x64/smp_entry.S" "popfq cld mov %rsp, %rdi call trap_dispatch"))))
+
+;; Pin both T25 teardown loops and the T26 reference kernel's fresh slot and destination gates.
+(def- teardown-ipc-anchors () -> (list (vec str))
+  (let ((aos "bench/alien_os/kvm_md/kvm_md_kernels.aln")
+        (c "bench/alien_os/kvm_md/kvm_md_c_kernel.h")
+        (h "bench/alien_os/kvm_md/kvm_md.h")
+        (ref "lib/exp/os_ref.aln")
+        (ipc "lib/exp/os_ref_ipc.aln"))
+    (list (vec aos "(while (<= g 4064)")
+          (vec aos "(= (bit-or (bit-or (load-u64 dom g) (load-u64 dom (+ g 8))) (bit-or (load-u64 dom (+ g 16)) (load-u64 dom (+ g 24)))) 0)")
+          (vec aos "(set! g (+ g 32))")
+          (vec aos "(if (= (bit-and pte 513) 513) (let ((pg i64 (shr (shl pte 12) 24))) (if (u>= (- pg 8200) 8184) (set! bad -2)")
+          (vec aos "(let ((off i64 (bit-and (shr pg 3) 1016))) (put-u64! bm off (bit-and (load-u64 bm off) (bit-not (shl 1 pg))))")
+          (vec c "for (int64_t g = 0; g < 4096; g += 32)")
+          (vec c "if ((ld64(dom, ld, g) | ld64(dom, ld, g + 8) | ld64(dom, ld, g + 16) | ld64(dom, ld, g + 24)) == 0) continue;")
+          (vec c "if ((pte & 513) == 513) { uint64_t fid = (c_pte_phys(pte) - POOL_BASE) >> 12;")
+          (vec c "if (fid - POOL_STATIC_FRAMES >= POOL_FRAMES - POOL_STATIC_FRAMES) bad = -2;")
+          (vec c "#define POOL_BASE UINT64_C(0x2000000)")
+          (vec c "(fid >> 6) * 8; if (len < 8 || off > len - 8) return -1; st64(bm, len, off, ld64(bm, len, off) & ~(UINT64_C(1) << (fid & 63)));")
+          (vec c "return pte & UINT64_C(4503599627366400);")
+          (vec h "#define POOL_FRAMES 8192")
+          (vec h "#define POOL_STATIC_FRAMES 8")
+          (vec ref "(let* ((n (get st0 \"next_cap\"))")
+          (vec ref "(let* ((id (cat \"c\" (str n)))")
+          (vec ref "(vec (ci/insert-slot st c (fx+ n 1)) id)")
+          (vec ref "(put (put c \"active\" nil) \"slot_retired\" t)")
+          (vec ipc "((not (dst-recv-p st dst (get o \"id\")))")
+          (vec ipc "(fx> (ci/recv-count idx dst oid) 0)")
+          (vec ipc "(r/ref-kind-gate st p (at args 0) 16 \"ipc-chan\")")
+          (vec ipc "(not (fx= (get d \"gen\") (get x \"dst_gen\"))) (not (dst-recv-p st (get x \"dst\") (get x \"chan\")))")
+          (vec ipc "(let ((st1 (evq-add (put-frame st (reclaim fr)) fid)))"))))
+
+;; Keep all handwritten correspondence pins in one inventory for the gate and negative self-test.
+(def- model-anchors () -> (list (vec str))
+  (append (wave11-anchors) (append (elf-load-anchors) (append (x64-entry-anchors) (teardown-ipc-anchors)))))
 
 ;; Collapse every run of ASCII whitespace to one space so formatter reflows do not break an anchor.
 (def- squash-ws ((x str)) -> str
@@ -736,12 +866,12 @@
     (and (null (anchor-errs as texts nil))
          (fx= (length (anchor-errs as (map) nil)) (length as)))))
 
-;; Fail when a Wave 11 implementation fragment modeled by T19..T22 has drifted from its Lean transcription.
+;; Fail if any of the implementation fragments modeled by T19..T26 has drifted.
 (def- check-model-anchors () -> bool (!io !fs-ro !try)
   (let* ((as (model-anchors)) (errs (anchor-errs as (read-claim-docs as (map)) nil)))
     (if (null errs)
       (progn (print (cat "[PASS] model anchors: " (str (length as))
-                         " Wave 11 source fragments transcribed by T19..T22 are present"))
+                         " source fragments transcribed by T19..T26 are present"))
              t)
       (progn (print-anchor-errs errs) nil))))
 
@@ -768,6 +898,8 @@
       ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
        (progn (print-err (cat "[FAIL] missing required headline theorem: "
                               (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
+      ((equal (missing-required-theorem (list "wave14_nonvacuity_witness") (at st 1)) "wave14_nonvacuity_witness")
+       (progn (print-err "[FAIL] missing public Wave 14 non-vacuity witness") 1))
       ((not (doc-count-self-test)) (progn (print-err "[FAIL] doc count drift self-test") 1))
       ((not (check-doc-counts (len (at st 1)) (fx+ (len (at st 1)) (at st 2)))) 1)
       ((not (anchor-self-test)) (progn (print-err "[FAIL] model anchor self-test") 1))
@@ -782,7 +914,7 @@
              (npriv (at st 2))
              (nhead (len (required-headline-theorems))))
          (print (cat "[PASS] headline theorems: " (str nhead) "/" (str nhead)
-                     " required OS invariants present (incl. Wave 9/10 T15..T18, Wave 11 T19..T22)"))
+                     " required OS invariants present (including T23..T26)"))
          (cond
            ((null lean)
             (if require-lean
