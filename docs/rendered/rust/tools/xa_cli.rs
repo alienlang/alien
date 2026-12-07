@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 35 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 36 fns, 0 structs | 13 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1162,6 +1162,33 @@ pub fn xac_active_non_compile_flag(opts: XacOpts) -> Val {
     }
 }
 
+/// Reject modes that do not compile user code through a verified native backend.
+// local
+fn xac_verify_ir_conflict_err(opts: XacOpts) -> Val {
+    if al_truthy(&(opts.get("verify-ir"))) {
+        let other = al_or(
+            xac_active_non_compile_flag(opts),
+            || al_or(
+                (if al_truthy(&(opts.get("check-only"))) { "--check-only" } else { None }),
+                || al_or(
+                    (if al_truthy(&(opts.get("assemble"))) { "--assemble" } else { None }),
+                    || al_or(
+                        (if al_truthy(&(opts.get("acr"))) { "--acr" } else { None }),
+                        || (if al_truthy(&(xac_wasm_target_p(opts))) { "--target wasm32" } else { None })
+                    )
+                )
+            )
+        );
+        if al_truthy(&(other)) {
+            cons("cli", concat("--verify-ir cannot be combined with ", other))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
 /// Validate multi-target, --out-obj, --lib, Apple version, and --link-* flag combinations fail-closed.
 // !caps: !exec
 pub fn xac_mt_conflict_err(opts: XacOpts) -> Val {
@@ -1306,7 +1333,8 @@ pub fn xa_cli_main() -> i64 {
                 let lse_env = (if opts00.get("a64-lse").is_none() { xac_getenv("ALIEN_A64_LSE") } else { None });
                 let opts0 = (if (lse_env == "1") { map_put(opts00, "a64-lse", "on") } else { (if (lse_env == "0") { map_put(opts00, "a64-lse", "off") } else { opts00 }) });
                 let source_output_err = xac_source_output_conflict_err(opts0);
-                let pre_err = (if al_truthy(&(opts0.get("help"))) { None } else { (if (al_truthy(&(opts0.get("strict-types"))) && al_truthy(&(opts0.get("no-typecheck")))) { cons("cli", "--strict-types cannot be combined with --no-typecheck") } else { (if al_truthy(&(source_output_err)) { cons("cli", source_output_err) } else { (if (!xac_check_only_conflict_err(opts0).is_none()) { cons("cli", xac_check_only_conflict_err(opts0)) } else { (if (al_truthy(&(opts0.get("native"))) &&
+                let ir_err = xac_verify_ir_conflict_err(opts0);
+                let pre_err = (if al_truthy(&(opts0.get("help"))) { None } else { (if (al_truthy(&(opts0.get("strict-types"))) && al_truthy(&(opts0.get("no-typecheck")))) { cons("cli", "--strict-types cannot be combined with --no-typecheck") } else { (if al_truthy(&(source_output_err)) { cons("cli", source_output_err) } else { (if al_truthy(&(ir_err)) { ir_err } else { (if (!xac_check_only_conflict_err(opts0).is_none()) { cons("cli", xac_check_only_conflict_err(opts0)) } else { (if (al_truthy(&(opts0.get("native"))) &&
                     opts0.get("verify").is_none() &&
                     opts0.get("verify-native").is_none()) { cons("cli", "--native is only valid with --verify (use --verify --native or --verify-native)") } else { (if (al_truthy(&(opts0.get("verify-native"))) ||
                     (al_truthy(&(opts0.get("verify"))) && al_truthy(&(opts0.get("native"))))) { {
@@ -1337,7 +1365,7 @@ pub fn xa_cli_main() -> i64 {
                     } else {
                         cons((if al_truthy(&(opts0.get("emit-air-l"))) { "emit-air-l" } else { "emit-air" }), ce)
                     }
-                } } else { (if (!xac_mt_conflict_err(opts0).is_none()) { xac_mt_conflict_err(opts0) } else { None }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) });
+                } } else { (if (!xac_mt_conflict_err(opts0).is_none()) { xac_mt_conflict_err(opts0) } else { None }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) }) });
                 if (!pre_err.is_none()) {
                     xac_err_opts(opts0, head(pre_err), tail(pre_err), 1, t0)
                 } else {

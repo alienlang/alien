@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 177 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 183 fns, 0 structs | 18 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2504,7 +2504,7 @@ pub fn xa_air_m4b_stage1_user_mt(forms: Val, caps_str: Val, shk: Val, pure: Val,
     xa_air_m4b_stage1_user_mt_opts(forms, caps_str, shk, pure, o2, mt_opts, None)
 }
 
-/// `xa-air-m4b-stage1-user-mt` with optional ACR preemption flag (disables loop-invariant FBIP map vectorization).
+/// Prepare lowered user AIR for multi-target callers, checking it against unprivileged rules under sandboxing or a cap grant.
 // !caps: (!jit !io !try)
 pub fn xa_air_m4b_stage1_user_mt_opts(forms: Val, caps_str: Val, shk: Val, pure: Val, o2: Val, mt_opts: Val, preempt_p: Val) -> Val {
     let cmod00 = if mt_opts.is_none() {
@@ -2589,9 +2589,24 @@ pub fn xa_air_m4b_stage1_user_mt_opts(forms: Val, caps_str: Val, shk: Val, pure:
     let cmod0b = nth(1, res_pr);
     let data_map = nth(2, res_pr);
     let lmod = nth(3, res_pr);
+    let _verify = (if al_truthy(&(verify_p)) { xa_air_m4b_verify_user(lmod) } else { true });
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
     let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
     vec![top_fn, fn_lbl_map, cmod0b, data_map, lmod, uses_jit_p, bclo_refs0]
+}
+
+/// Abort before emission if user AIR violates the module verifier's unprivileged rules.
+pub fn xa_air_m4b_verify_user(lmod: Val) -> Val {
+    xa_air_m4b_require_verified(xa_air_verify_mod_opts(lmod, None))
+}
+
+/// Convert a verifier failure into a compiler diagnostic before any user code emission.
+pub fn xa_air_m4b_require_verified(res: Val) -> Val {
+    if al_truthy(&(head(res))) {
+        true
+    } else {
+        panic!("{}", xa_air_drv_join_errs(nth(1, res), ""));
+    }
 }
 
 /// M4b Stage 2 (`jit-note-p` reserves the AIR JIT ELF note): select full or shaken AIR runtime, emit trampolines +
@@ -2665,17 +2680,30 @@ pub fn xa_compile_air_m4b_elf_full_prof(forms: Val, caps_str: Val, shk: Val, pro
         None,
         None
     );
-    let mod1c = al_at(hd, 0);
-    let mres0 = al_at(hd, 1);
-    let r = xa_try(
-        (|| {
-            xa_air_m4b_overlap_elf(mod1c, mres0, o2, prof)
-        })
-    );
-    if (al_at(r, 0) == sym("ok")) {
-        al_at(r, 1)
+    xa_air_m4b_elf_from_prep(al_at(hd, 0), al_at(hd, 1), o2, prof)
+}
+
+/// Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
+// !caps: (!jit !io !try)
+pub fn xa_air_m4b_elf_from_prep(mod1c: Val, mres0: Val, o2: Val, prof: Val) -> Val {
+    if al_truthy(&(xa_cli_verify_ir_p())) {
+        let cmod = xa_air_prep_cmod_canon_tail(mod1c, mres0, o2);
+        let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0);
+        let lr = xa_air_l_lower_mod_cmod_opts(cmod, top_fn, vec!["module", true, None]);
+        let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
+        let no_inl = xa_air_m4b_no_inline_p(cmod, prof);
+        xa_air_m4b_finish_hmod_ir(cmod, top_fn, prof, (if al_truthy(&(o2)) { no_inl.is_none() } else { None }), no_inl, hmod, true)
     } else {
-        xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
+        let r = xa_try(
+            (|| {
+                xa_air_m4b_overlap_elf(mod1c, mres0, o2, prof)
+            })
+        );
+        if (al_at(r, 0) == sym("ok")) {
+            al_at(r, 1)
+        } else {
+            xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
+        }
     }
 }
 
@@ -3896,6 +3924,11 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
 
 /// Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.
 pub fn xa_air_m4b_finish_hmod(cmod0: Val, top_fn: Val, prof: Val, inline_p: Val, no_inl: Val, hmod: Val) -> Val {
+    xa_air_m4b_finish_hmod_ir(cmod0, top_fn, prof, inline_p, no_inl, hmod, None)
+}
+
+/// Verify the fully optimized module before emission and request post-RA checks for every user function.
+pub fn xa_air_m4b_finish_hmod_ir(cmod0: Val, top_fn: Val, prof: Val, inline_p: Val, no_inl: Val, hmod: Val, verify_ir: Val) -> Val {
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let hfuncs0 = xa_air_mod_funcs(hmod);
     let mod_data = xa_air_mod_data(hmod);
@@ -3924,6 +3957,7 @@ pub fn xa_air_m4b_finish_hmod(cmod0: Val, top_fn: Val, prof: Val, inline_p: Val,
             xa_air_mod_attrs(lmod0)
         )
     };
+    let _verify = (if al_truthy(&(verify_ir)) { xa_air_m4b_verify_user(lmod) } else { true });
     let bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b);
     let uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0);
     let jit_note_p = xa_air_m4b_jit_note_p(uses_jit_p, cmod0b);
@@ -3932,7 +3966,11 @@ pub fn xa_air_m4b_finish_hmod(cmod0: Val, top_fn: Val, prof: Val, inline_p: Val,
     let sst2 = nth(1, s2);
     let bclo_refs = nth(2, s2);
     let jit_syms = nth(3, s2);
-    let ipr = xa_air_m4b_stage3_compile(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0d, top_fn, sst2);
+    let ipr = if al_truthy(&(verify_ir)) {
+        xa_air_m4b_stage3_verified(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0d, top_fn, sst2)
+    } else {
+        xa_air_m4b_stage3_compile(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0d, top_fn, sst2)
+    };
     let modf = head(ipr);
     let sstf = tail(ipr);
     let bclo_refs_f = if al_truthy(&(uses_jit_p)) {
@@ -3949,6 +3987,33 @@ pub fn xa_air_m4b_finish_hmod(cmod0: Val, top_fn: Val, prof: Val, inline_p: Val,
         udata,
         (if al_truthy(&(jit_note_p)) { concat("M4B_X64_", "JIT_V01") } else { None })
     )
+}
+
+/// Emit checked functions and top-level initialization in the same order as the stock ELF path.
+// local
+fn xa_air_m4b_stage3_verified(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, top_fn: Val, sst: Val) -> Val {
+    let split = xa_air_split_top_fn(funcs, top_fn, xa_cmod_xcmfuns(cmod), None, None);
+    let tgt = xa_air_ra_target_x64();
+    let user = xa_obj_x64_compile_fns_td_ir(head(split), fn_lbl_map, data_map, cmod, tgt, None, true, None);
+    let top = xa_obj_x64_compile_fns_td_ir(tail(split), fn_lbl_map, data_map, head(user), tgt, None, true, None);
+    let init = xa_air_m4b_compile_init_program(head(top), top_fn, xa_air_stream_irs(tail(user), sst));
+    cons(head(init), xa_air_stream_irs(tail(top), tail(init)))
+}
+
+/// A distinct native ELF entry prevents older compilers from silently accepting a verified build request.
+// !caps: (!jit !io !fs-ro !try)
+pub fn xa_compile_air_elf_verified(forms: Val, caps_str: Val, shk: Val, prof: Val, pure: Val, o2: Val, contracts: Val, trace_fn: Val, a64: Val, dbg: Val) -> Val {
+    if xa_cli_verify_ir_p().is_none() {
+        panic!("{}", "Missing --verify-ir for the verified ELF entry");
+    } else if (al_truthy(&(a64)) && al_truthy(&(dbg))) {
+        xa_compile_air_a64_elf_dbg(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, dbg)
+    } else if al_truthy(&(a64)) {
+        xa_be_a64_build_elf_from_air_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn)
+    } else if al_truthy(&(dbg)) {
+        xa_compile_air_m4b_elf_dbg(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, dbg)
+    } else {
+        xa_compile_air_m4b_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn)
+    }
 }
 
 /// Default-option M4b build (no profiling, contracts, or tracing).

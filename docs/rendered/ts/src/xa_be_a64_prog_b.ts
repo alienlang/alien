@@ -1119,12 +1119,13 @@ export function xaBeA64CmodWithTgt(cmod: unknown): unknown {
 /** Worker of `xa-be-a64-build-elf-from-cmod` on a module that names its target. */
 /** @caps (!jit !io !try) */
 export function xaBeA64BuildElfFromCmodTgt(cmod0: unknown, prof: unknown): unknown {
+  const verifyIr = xaCliVerifyIrP();
   const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const sb = xaCmodSandboxP(cmod0);
   const bcloTbl = xaAirRtBcloTable();
-  if (((sb === null) && (nF0 >= 64n))) {
+  if (((verifyIr === null) && (sb === null) && (nF0 >= 64n))) {
     const sr = xaAirLScanCmod(cmod0, topFn, null);
     if (al_truthy(xaAirErrP(sr))) {
       throw new Error(tail(sr));
@@ -1216,6 +1217,7 @@ export function xaBeA64BuildElfFromCmodTgt(cmod0: unknown, prof: unknown): unkno
     const dataMap = xaBeA64BuildDataMapLoop(modData, new Map());
     const noInl = (al_bool((!(prof === null))) || al_bool((!(xaCmodTraceFn(cmod0) === null))));
     const lmod = xaAirOptCompileHmodOpts(null, hmod, noInl);
+    const _verify = (al_truthy(verifyIr) ? xaAirM4bVerifyUser(lmod) : true);
     const lfuncs0 = xaAirModFuncs(lmod);
     const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs0, fnLblMap0, 0n);
     const lamDacc = xaAirEmitLamClosLoop(lfuncs0, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0));
@@ -1228,14 +1230,14 @@ export function xaBeA64BuildElfFromCmodTgt(cmod0: unknown, prof: unknown): unkno
     );
     const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0p), null, null);
     const uNhr = xaBeA64UserNhrFns(head(fSp), cmod0p);
-    const uRes = xaBeA64CompileModPackedParNhr(head(fSp), fnLblMap, dataMap, cmod0p, null, null, uNhr);
+    const uRes = xaBeA64CompileModPackedParNhr(head(fSp), fnLblMap, dataMap, cmod0p, null, verifyIr, uNhr);
     const uPl = (al_truthy(xaAirErrP(uRes)) ? (() => { throw new Error(tail(uRes)); })() : tail(uRes));
     const uChunks = nth(0n, uPl);
     const cmod0c1 = nth(1n, uPl);
     const tRes = (
       (tail(fSp) === null)
         ? xaAirOk([null, cmod0c1])
-        : xaBeA64CompileModPackedParNhr(tail(fSp), fnLblMap, dataMap, cmod0c1, null, null, uNhr)
+        : xaBeA64CompileModPackedParNhr(tail(fSp), fnLblMap, dataMap, cmod0c1, null, verifyIr, uNhr)
     );
     const tPl = (al_truthy(xaAirErrP(tRes)) ? (() => { throw new Error(tail(tRes)); })() : tail(tRes));
     const topChunks = nth(0n, tPl);
@@ -1501,7 +1503,9 @@ export function xaBeA64CompileJit(forms: unknown, symalist: unknown, jitvbase: u
       ? xaCmodUpd(mod0a, _o2, [null, null, null, xaCflagsWithTc(null, noTc, strictTc)])
       : mod0a
   );
-  const mod1 = xaRstlLowerCmod(xaScanTopLoopPre(mforms, mod0));
+  const mod1r = xaScanTopLoopPre(mforms, mod0);
+  const _ffi = xaFfiValidateMod(mod1r);
+  const mod1 = xaRstlLowerCmod(mod1r);
   const mod1s = xaShakeMod(xaCheckUniqueMod(xaCheckFnCapsMod(xaCheckJitExportUniq(mod1), null)), null);
   const mod1f = xaInferFixparams(mod1s);
   const mod1ty = xaInferTypesMod(mod1f);

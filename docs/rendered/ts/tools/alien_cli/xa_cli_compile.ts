@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 153 fns, 0 structs | 64 effectful]
+// [Alien pure view (ts) | 154 fns, 0 structs | 64 effectful]
 // effects: sys-exec=14
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -222,7 +222,7 @@ export function xacBuildXao(opts: XacOpts, compiler: string, selfDir: string, bi
                 const r0 = reverse([linker, "--manifest", manPath, "--out-elf", binPath, "--compiler", compiler, "--cache-dir", xaoDir]);
                 const r1 = (al_truthy(xacPosUintStr(workersS)) ? xacPushOptKv(r0, "--workers", workersS) : r0);
                 const r2 = (al_truthy(xacA64TargetP(opts)) ? xacPushOptKv(r1, "--target", "aarch64-linux") : r1);
-                const cmd = reverse(r2);
+                const cmd = reverse(xacPushOptFlag(r2, "--verify-ir", (opts.get("verify-ir") ?? null)));
                 const ex = sysExec(cmd, "");
                 const rc = nth(0n, ex);
                 const out = nth(1n, ex);
@@ -580,10 +580,14 @@ export function xacAcrOptsArgs(opts: XacOpts): string {
   return ("(" + (al_truthy((opts.get("o2") ?? null)) ? "t " : "nil ") + (al_truthy((opts.get("acr-coop") ?? null)) ? "nil " : "t ") + (al_truthy((opts.get("acr-rt-qos") ?? null)) ? "t " : "nil ") + xacLispStr(al_map_get_or(opts, "caps", "all")) + " " + (al_truthy((opts.get("check-contracts") ?? null)) ? "t " : "nil ") + ((spec === null) ? "nil" : spec) + ")");
 }
 
-/**
- * Dispatch ELF compilation to the AIR x86-64 or AArch64 compiler entrypoint: the packed entry for default flags, else
- * the `*-full-prof` entry with the flag argument list.
- */
+/** Add the ISA and optional DWARF spec to the arguments of the verified-only ELF entry. */
+// local
+function xacAirVerifiedArgs(opts: XacOpts, isA64: boolean): string {
+  const full = xacAirFullProfArgs(opts);
+  return (al_sub(full, 0n, al_wrap((al_len(full) - 1n))) + (al_truthy(isA64) ? " t " : " nil ") + al_or((opts.get("debug-spec") ?? null), () => "nil") + ")");
+}
+
+/** Dispatch ELF compilation to the native backend, requiring a verified-only entry for --verify-ir. */
 /** @caps !exec */
 export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: string): readonly unknown[] {
   if ((al_truthy(xacHasBadCtrlP((opts.get("caps") ?? null))) ||
@@ -607,7 +611,9 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
     const tail0 = ["--out-elf", binPath];
     const tail1 = (al_truthy((opts.get("no-typecheck") ?? null)) ? append(tail0, ["--no-typecheck"]) : (al_truthy((opts.get("strict-types") ?? null)) ? append(tail0, ["--strict-types"]) : tail0));
     const lseF = (al_truthy(isA64) ? xacA64LseFlag(opts) : null);
-    const tail_2 = ((!(lseF === null)) ? append(tail1, ["--", lseF]) : tail1);
+    const verifyIr = (opts.get("verify-ir") ?? null);
+    const extra = append((al_truthy(verifyIr) ? ["--verify-ir"] : null), (al_truthy(lseF) ? [lseF] : null));
+    const tail_2 = (al_truthy(extra) ? append(tail1, cons("--", extra)) : tail1);
     const cmd = ((al_truthy((opts.get("acr") ?? null)) && ((opts.get("acr-fastpath") ?? null) === null)) ? (() => {
       const coop = (opts.get("acr-coop") ?? null);
       const o2 = (opts.get("o2") ?? null);
@@ -623,7 +629,12 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
       } else {
         return append([compiler, "--call", entry], inFlags, tail_2);
       }
-    })() : (al_truthy((opts.get("debug-spec") ?? null)) ? append(
+    })() : (al_truthy(verifyIr) ? append(
+      [compiler, "--call", "xa-compile-air-elf-verified"],
+      inFlags,
+      ["--args", xacAirVerifiedArgs(opts, isA64)],
+      tail_2
+    ) : (al_truthy((opts.get("debug-spec") ?? null)) ? append(
       [
         compiler,
         "--call",
@@ -657,7 +668,7 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
       ],
       inFlags,
       tail_2
-    )))));
+    ))))));
     return sysExec(cmd, "");
   }
 }
@@ -977,8 +988,11 @@ export function xacFastEligibleP(opts: XacOpts): boolean {
               (
                 al_bool(((opts.get("gc-size") ?? null) === null)) &&
                 (
-                  al_bool(((opts.get("profile") ?? null) === null)) &&
-                  al_bool(((opts.get("debug-info") ?? null) === null))
+                  al_bool(((opts.get("verify-ir") ?? null) === null)) &&
+                  (
+                    al_bool(((opts.get("profile") ?? null) === null)) &&
+                    al_bool(((opts.get("debug-info") ?? null) === null))
+                  )
                 )
               )
             )
@@ -1275,7 +1289,11 @@ export function xacStockObjCompileArgv(opts: XacOpts, compiler: string, objPath:
   const r7 = xacPushOptKv(r6, "--caps", (opts.get("caps") ?? null));
   const r8 = (al_truthy((opts.get("no-typecheck") ?? null)) ? cons("--no-typecheck", r7) : (al_truthy((opts.get("strict-types") ?? null)) ? cons("--strict-types", r7) : r7));
   const r9 = cons((al_truthy((opts.get("no-shake") ?? null)) ? "--no-shake" : "--shake"), r8);
-  const r10 = xacPushOptFlag(r9, "--check-contracts", (opts.get("check-contracts") ?? null));
+  const r10 = xacPushOptFlag(
+    xacPushOptFlag(r9, "--check-contracts", (opts.get("check-contracts") ?? null)),
+    "--verify-ir",
+    (opts.get("verify-ir") ?? null)
+  );
   const lseF = xacA64LseFlag(opts);
   const r10a = xacPushWasmFlags(opts, ((!(lseF === null)) ? cons(lseF, r10) : r10));
   const man = (opts.get("manifest") ?? null);

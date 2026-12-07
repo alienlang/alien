@@ -82,38 +82,23 @@ def xal_run_self_test_in(opts: dict[str, Any], tmp_dir: str) -> int:
     t0 = sys_time_ns()
     lean_bin = xal_resolve_lean(al_map_get_or(opts, "lean", None))
     cpus = (1 if (lean_bin is None) else xal_st_cpus())
-    cap = (12 if (cpus >= 48) else 8)
+    cap = (16 if (cpus >= 48) else 8)
     njobs = xal_min2(cpus, xal_min2(cap, al_map_get_or(opts, "jobs", 12)))
     threads = xal_min2(3, al_wrap((xal_min2(24, cpus) // njobs)))
-    all_ok = (
-        (
-            (
-                (
-                    xal_run_self_test_serial(lean_bin, tmp_dir)
-                    if ((lean_bin is None) or (njobs <= 1))
-                    else xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads)
-                )
-                if al_truthy(xal_st_mv_boxing())
-                else None
-            )
-            if al_truthy(xal_st_t18c_lean_erasure())
-            else None
-        )
+    pre_ok = (
+        (xal_st_mv_boxing() if al_truthy(xal_st_t18c_lean_erasure()) else None)
         if al_truthy(xal_st_prelude_opaque())
         else None
     )
-    ms = xal_format_ms((sys_time_ns() - t0))
-    print(
-        ("SELF-TEST " + (
-            ("PASSED WITH 22 SKIPPED CHECKS (lean not found)" if (lean_bin is None) else "ALL PASSED")
-            if al_truthy(all_ok)
-            else "FAILED"
-        ) + " in " + ms + " ms" + (
-            " (22 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
-            if (lean_bin is None)
-            else ""
-        ))
+    res = (
+        xal_run_self_test_suites(lean_bin, tmp_dir, njobs, threads)
+        if al_truthy(pre_ok)
+        else cons(None, 0)
     )
+    all_ok = head(res)
+    skips = tail(res)
+    ms = xal_format_ms((sys_time_ns() - t0))
+    print(("SELF-TEST " + ("FAILED" if (not al_truthy(all_ok)) else (("PASSED WITH " + str(skips) + " SKIPPED CHECKS (suite-level; lean not found; not counted as PASS)") if (skips > 0) else "ALL PASSED")) + " in " + ms + " ms"))
     if al_truthy(all_ok):
         return 0
     else:
@@ -156,7 +141,7 @@ def xal_print_help():
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)")
     print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)")
     print("  --lean <path>        Explicit lean4 binary path for --self-test")
-    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)")
+    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)")
     print("  --stats              Print LEAN stats line")
     print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)")
     print("  --help, -h           Show this help message")

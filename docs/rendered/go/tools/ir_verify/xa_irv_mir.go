@@ -1836,7 +1836,7 @@ func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b X
 		}()
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 207) ||
+			(op > 211) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||

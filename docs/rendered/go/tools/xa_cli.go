@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 35 fns, 0 structs | 13 effectful]
+// [Alien pure view (go) | 36 fns, 0 structs | 13 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1234,6 +1234,41 @@ func xacActiveNonCompileFlag(opts XacOpts) any {
 	}
 }
 
+// Reject modes that do not compile user code through a verified native backend.
+// local
+func xacVerifyIrConflictErr(opts XacOpts) any {
+	if alTruthy(alGet(opts, "verify-ir")) {
+		other := alOr(
+			xacActiveNonCompileFlag(opts),
+			func() any {
+				return alOr(
+					func() any { if alTruthy(alGet(opts, "check-only")) { return "--check-only" }; return nil }(),
+					func() any {
+						return alOr(
+							func() any { if alTruthy(alGet(opts, "assemble")) { return "--assemble" }; return nil }(),
+							func() any {
+								return alOr(
+									func() any { if alTruthy(alGet(opts, "acr")) { return "--acr" }; return nil }(),
+									func() any {
+										return func() any { if alTruthy(xacWasmTargetP(opts)) { return "--target wasm32" }; return nil }()
+									},
+								)
+							},
+						)
+					},
+				)
+			},
+		)
+		if alTruthy(other) {
+			return alCons("cli", alCat("--verify-ir cannot be combined with ", other))
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 // Validate multi-target, --out-obj, --lib, Apple version, and --link-* flag combinations fail-closed.
 // !caps: !exec
 func xacMtConflictErr(opts XacOpts) any {
@@ -1359,6 +1394,7 @@ func xaCliMain() int64 {
 					}
 				}()
 				sourceOutputErr := xacSourceOutputConflictErr(opts0)
+				irErr := xacVerifyIrConflictErr(opts0)
 				preErr := func() any {
 					if alTruthy(alGet(opts0, "help")) {
 						return nil
@@ -1366,6 +1402,8 @@ func xaCliMain() int64 {
 						return alCons("cli", "--strict-types cannot be combined with --no-typecheck")
 					} else if alTruthy(sourceOutputErr) {
 						return alCons("cli", sourceOutputErr)
+					} else if alTruthy(irErr) {
+						return irErr
 					} else if (!(xacCheckOnlyConflictErr(opts0) == nil)) {
 						return alCons("cli", xacCheckOnlyConflictErr(opts0))
 					} else if (alTruthy(alGet(opts0, "native")) &&

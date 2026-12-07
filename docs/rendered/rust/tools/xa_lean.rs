@@ -49,42 +49,23 @@ pub fn xal_run_self_test_in(opts: HashMap<String, Val>, tmp_dir: String) -> i64 
     let t0 = sys_time_ns();
     let lean_bin = xal_resolve_lean(al_map_get_or(opts, "lean", None));
     let cpus = (if lean_bin.is_none() { 1 } else { xal_st_cpus() });
-    let cap = (if (cpus >= 48) { 12 } else { 8 });
+    let cap = (if (cpus >= 48) { 16 } else { 8 });
     let njobs = xal_min2(cpus, xal_min2(cap, al_map_get_or(opts, "jobs", 12)));
     let threads = xal_min2(3, al_wrap(al_div(xal_min2(24, cpus), njobs)));
-    let all_ok = if al_truthy(&(xal_st_prelude_opaque())) {
-        if al_truthy(&(xal_st_t18c_lean_erasure())) {
-            if al_truthy(&(xal_st_mv_boxing())) {
-                if (lean_bin.is_none() || (njobs <= 1)) {
-                    xal_run_self_test_serial(lean_bin, tmp_dir)
-                } else {
-                    xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads)
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+    let pre_ok = if al_truthy(&(xal_st_prelude_opaque())) {
+        (if al_truthy(&(xal_st_t18c_lean_erasure())) { xal_st_mv_boxing() } else { None })
     } else {
         None
     };
+    let res = if al_truthy(&(pre_ok)) {
+        xal_run_self_test_suites(lean_bin, tmp_dir, njobs, threads)
+    } else {
+        cons(None, 0)
+    };
+    let all_ok = head(res);
+    let skips = tail(res);
     let ms = xal_format_ms((sys_time_ns() - t0));
-    print(
-        concat("SELF-TEST ", if al_truthy(&(all_ok)) {
-            if lean_bin.is_none() {
-                "PASSED WITH 22 SKIPPED CHECKS (lean not found)"
-            } else {
-                "ALL PASSED"
-            }
-        } else {
-            "FAILED"
-        }, " in ", ms, " ms", if lean_bin.is_none() {
-            " (22 lean-dependent checks SKIPPED: lean not found; they are NOT counted as PASS)"
-        } else {
-            ""
-        })
-    );
+    print(concat("SELF-TEST ", (if (!al_truthy(&(all_ok))) { "FAILED" } else { (if (skips > 0) { concat("PASSED WITH ", skips.to_string(), " SKIPPED CHECKS (suite-level; lean not found; not counted as PASS)") } else { "ALL PASSED" }) }), " in ", ms, " ms"));
     if al_truthy(&(all_ok)) {
         0
     } else {
@@ -136,7 +117,7 @@ pub fn xal_print_help() -> Val {
     print("  --module <Name>      Lean 4 namespace name (default: AlienExtracted)");
     print("  --roots <a,b,...>    Extract only these definitions and their callees (module-qualified names optional)");
     print("  --lean <path>        Explicit lean4 binary path for --self-test");
-    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 or 12 by CPU affinity)");
+    print("  --jobs <N>           Requested Lean workers for --self-test (1..16; capped at 8 on narrower hosts)");
     print("  --stats              Print LEAN stats line");
     print("  --self-test          Extract suite & verify live with Lean 4 kernel (0 sorry)");
     print("  --help, -h           Show this help message");

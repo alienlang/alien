@@ -3508,9 +3508,10 @@ def xa_be_wasm_layout_data(pre_recs, bclo_refs, mc3):
     segs = xa_be_wasm_segments(reverse(head(p2)), base)
     return [segs, amap, ffi_base, ffi_limit, mmap_base, tail(p2)]
 
-# Compile a verified AIR-L module (plus the shaken portable runtime) to a binary .wasm module byte list.
+# Verify user AIR before emitting Wasm. Lowering marks modules with validated extern-c imports privileged for FFI.
 def xa_be_wasm_compile_mod(cmod, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes):
-    check = xa_air_verify_mod_opts(lmod, True)
+    ffi_priv_p = (xa_air_v_has_attr_p(xa_air_mod_attrs(lmod), "privileged") if pairp(exts) else None)
+    check = xa_air_verify_mod_opts(lmod, ffi_priv_p)
     _ = (True if al_truthy(head(check)) else raise_err(xa_air_drv_join_errs(nth(1, check), "")))
     td = tgt_desc
     wasi = xa_tgt_wasi_p(td)
