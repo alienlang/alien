@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 130 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -360,21 +360,21 @@ func xaGtypJoinEval(t1 any, t2 any, kstk any, dyn any, n any, strictP any) any {
 			strictP,
 		)
 	} else if (stringp(d2) && pairp(d1) && alEqual(alHead(d1), "h") && alTruthy(xaGtypHetCompatStrP(d1, d2))) {
-		return xaGtypJoinCont(xaGtypNormBase(d2), kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(xaGtypJoinHetKeep(d1, xaGtypNormBase(d2), subst), kstk, dyn, n1, strictP)
 	} else if (stringp(d1) && pairp(d2) && alEqual(alHead(d2), "h") && alTruthy(xaGtypHetCompatStrP(d2, d1))) {
-		return xaGtypJoinCont(xaGtypNormBase(d1), kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(xaGtypJoinHetKeep(d2, xaGtypNormBase(d1), subst), kstk, dyn, n1, strictP)
 	} else if (pairp(d1) &&
 		pairp(d2) &&
 		alEqual(alHead(d1), "h") &&
 		(alEqual(alHead(d2), "g") || alEqual(alHead(d2), "m")) &&
 		alTruthy(xaGtypHetCompatGP(d1, d2, alHead(dyn)))) {
-		return xaGtypJoinCont(d2, kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(xaGtypJoinHetKeep(d1, d2, subst), kstk, dyn, n1, strictP)
 	} else if (pairp(d1) &&
 		pairp(d2) &&
 		alEqual(alHead(d2), "h") &&
 		(alEqual(alHead(d1), "g") || alEqual(alHead(d1), "m")) &&
 		alTruthy(xaGtypHetCompatGP(d2, d1, alHead(dyn)))) {
-		return xaGtypJoinCont(d1, kstk, dyn, n1, strictP)
+		return xaGtypJoinCont(xaGtypJoinHetKeep(d2, d1, subst), kstk, dyn, n1, strictP)
 	} else if (pairp(d1) &&
 		pairp(d2) &&
 		alEqual(alHead(d1), "h") &&
@@ -446,6 +446,19 @@ func xaGtypJoinEvalFallback(d1 any, d2 any, dyn any) any {
 		} else {
 			return alCons(nil, dyn)
 		}
+	}
+}
+
+// Branch join `r` of a heterogeneous type `h` with a bare or `any`-element container, kept when `h` owes a negative
+// effect obligation that `r` no longer does: a list joins as an element-less list owing both sides' obligations, any
+// other container as the closed union of both sides, so the obligation survives the join.
+func xaGtypJoinHetKeep(h any, r any, subst any) any {
+	if ((xaGtypEffClaimNegP(h, subst) == nil) || alTruthy(xaGtypEffClaimNegP(r, subst))) {
+		return r
+	} else if alEqual(nth(1, h), "list") {
+		return xaGtypMkH("list", nil, xaGtypHetOwnObl(h, subst))
+	} else {
+		return xaGtypMkOr([]any{h, r})
 	}
 }
 
@@ -1909,12 +1922,23 @@ func xaGtypLitElemsFit(es any, u any, dyn any) any {
 	if (es == nil) {
 		return alCons(true, dyn)
 	} else {
-		ur := xaGtypCompatOne(alHead(es), u, dyn)
+		ur := xaGtypLitElemFit(alHead(es), u, dyn)
 		if alTruthy(alHead(ur)) {
 			return xaGtypLitElemsFit(alTail(es), u, alTail(ur))
 		} else {
 			return alCons(nil, dyn)
 		}
+	}
+}
+
+// One literal element type `te` against the expected element type `u` (`(ok . dyn)`): an element owing a negative
+// effect obligation fits only an element type that owes one too (never `any`, a bare container or a bare `fn`, which
+// would erase it); any other element meets `u` as usual (`xa-gtyp-compat-one`).
+func xaGtypLitElemFit(te any, u any, dyn any) any {
+	if (alTruthy(xaGtypEffClaimNegP(te, alHead(dyn))) && (xaGtypEffClaimNegP(u, alHead(dyn)) == nil)) {
+		return alCons(nil, dyn)
+	} else {
+		return xaGtypCompatOne(te, u, dyn)
 	}
 }
 
@@ -1938,7 +1962,43 @@ func xaGtypLitFit(e any, ta any, tk any, env any, state any, dyn any) any {
 		alTruthy(xaGtypLitCtorExprP(e, env, state))) {
 		return xaGtypLitElemsFit(xaGtypHetElems(da), alHead(nth(2, dk)), dyn)
 	} else {
+		return xaGtypLitFitOblList(e, da, dk, env, state, dyn)
+	}
+}
+
+// `xa-gtyp-lit-fit` for a `(list ...)` literal `e` whose inferred type `da` is an element-less heterogeneous list
+// owing obligations (slot 3) against an expected `(list U)` `dk` (xa-gtyp-lit-fit-obl), else `(nil . dyn)`.
+func xaGtypLitFitOblList(e any, da any, dk any, env any, state any, dyn any) any {
+	if (pairp(da) &&
+		alEqual(alHead(da), "h") &&
+		alEqual(nth(1, da), "list") &&
+		pairp(xaGtypHetObl(da)) &&
+		pairp(dk) &&
+		alEqual(alHead(dk), "g") &&
+		alEqual(nth(1, dk), "list") &&
+		alEqual(xaListLen(nth(2, dk)), 1) &&
+		alTruthy(xaGtypLitCtorExprP(e, env, state)) &&
+		alEqual(xaBiName(stringDowncase(alStr(alHead(e)))), "list")) {
+		return xaGtypLitFitObl(alTail(e), alHead(nth(2, dk)), env, state, dyn)
+	} else {
 		return alCons(nil, dyn)
+	}
+}
+
+// `xa-gtyp-lit-fit` for an element-less `(list e1 ... en)` literal owing obligations (`("h" "list" nil obl)`): the
+// element forms `es` are typed again one by one and each must fit `u`, so a declared `(list (or i64 (fn ...)))`
+// binder keeps the claim of every element. Returns `(ok . dyn)`.
+func xaGtypLitFitObl(es any, u any, env any, state any, dyn any) any {
+	if (es == nil) {
+		return alCons(true, dyn)
+	} else {
+		er := xaGtypEval(alHead(es), env, nil, state, dyn)
+		ur := xaGtypLitElemFit(alHead(er), u, alTail(er))
+		if alTruthy(alHead(ur)) {
+			return xaGtypLitFitObl(alTail(es), u, env, state, alTail(ur))
+		} else {
+			return alCons(nil, dyn)
+		}
 	}
 }
 
@@ -2129,7 +2189,23 @@ func xaGtypJoinList(xs any, dyn any) any {
 	} else {
 		d0 := xaSymWidenDeep(xaGtypStripVecTp(xaGtypDeref(alHead(xs), alHead(dyn))))
 		hasany := (d0 == nil)
-		return xaGtypJoinListLoop(alTail(xs), d0, hasany, dyn)
+		return xaGtypJoinListKeepNeg(xs, xaGtypJoinListLoop(alTail(xs), d0, hasany, dyn))
+	}
+}
+
+// Join answer `jr` of the element types `xs`, made `"__het__"` when an element owes a negative effect obligation the
+// joined type no longer owes (an `any` sibling, or two list-like or vec-like elements widened to a bare container),
+// so the literal keeps each element's type (`xa-gtyp-mk-het-list` collects the obligation, a vector its slots).
+func xaGtypJoinListKeepNeg(xs any, jr any) any {
+	r := alHead(jr)
+	subst := alHead(alTail(jr))
+	if (alEqual(r, "__het__") ||
+		alEqual(r, "__err__") ||
+		alTruthy(xaGtypEffClaimNegP(r, subst)) ||
+		(xaGtypAnyNegP(xs, subst) == nil)) {
+		return jr
+	} else {
+		return alCons("__het__", alTail(jr))
 	}
 }
 
@@ -3511,7 +3587,8 @@ func xaGtypEvalAppendLoop(xs any, elemUv any, dyn any) any {
 }
 
 // Infers the result type of `(append ...)`, returning `("g" "list" (T))` when homogeneous, `"list"` if
-// unconstrained, or `("h" "list")` when operand element types conflict.
+// unconstrained, or an element-less `("h" "list")` when operand element types conflict, which owes the union of the
+// operands' obligations (`xa-gtyp-append-obl`).
 func xaGtypEvalAppend(arg_vals any, dyn any) any {
 	if (arg_vals == nil) {
 		return alCons(nil, dyn)
@@ -3521,16 +3598,59 @@ func xaGtypEvalAppend(arg_vals any, dyn any) any {
 		dyn1 := alCons(alHead(dyn), (gid + 1))
 		res := xaGtypEvalAppendLoop(arg_vals, uv, dyn1)
 		if (alHead(res) == nil) {
-			return alCons([]any{"h", "list"}, dyn)
+			return alCons(xaGtypMkH("list", nil, xaGtypAppendObl(arg_vals, alHead(dyn), nil)), dyn)
 		} else {
 			dyn2 := alTail(res)
 			rt := xaGtypResolveEval(uv, alHead(dyn2), nil)
-			if ((rt == nil) || (xaGtypOwnUvOrNil(rt, gid) == nil)) {
-				return alCons("list", dyn2)
-			} else {
-				return alCons([]any{"g", "list", []any{rt}}, dyn2)
-			}
+			return alCons(xaGtypAppendKeepNeg(
+				func() any { if ((rt == nil) || (xaGtypOwnUvOrNil(rt, gid) == nil)) { return "list" }; return []any{"g", "list", []any{rt}} }(),
+				arg_vals,
+				alHead(dyn2),
+			), dyn2)
 		}
+	}
+}
+
+// `append` result `r` kept as an element-less list owing the operands' obligations (`xa-gtyp-append-obl`) when an
+// operand owes one that `r` no longer does (an `any` element slot or a bare `list` absorbed it).
+func xaGtypAppendKeepNeg(r any, ts any, subst any) any {
+	if alTruthy(xaGtypEffClaimNegP(r, subst)) {
+		return r
+	} else {
+		obl := xaGtypAppendObl(ts, subst, nil)
+		if (obl == nil) {
+			return r
+		} else {
+			return xaGtypMkH("list", nil, obl)
+		}
+	}
+}
+
+// Union of the obligations the `append` operands `ts` owe: a heterogeneous operand's own (`xa-gtyp-het-own-obl`), the
+// element type of an obligated `(list E)`, or any other obligated operand type itself.
+func xaGtypAppendObl(ts any, subst any, acc any) any {
+	if (ts == nil) {
+		return acc
+	} else {
+		d := xaGtypDeref(alHead(ts), subst)
+		return xaGtypAppendObl(
+			alTail(ts),
+			subst,
+			func() any {
+				if (pairp(d) && alEqual(alHead(d), "h")) {
+					return xaGtypHetOblUnion(acc, xaGtypHetOwnObl(d, subst))
+				} else if (xaGtypEffClaimNegP(d, subst) == nil) {
+					return acc
+				} else if (pairp(d) &&
+					alEqual(alHead(d), "g") &&
+					alEqual(nth(1, d), "list") &&
+					alEqual(xaListLen(nth(2, d)), 1)) {
+					return xaGtypHetOblUnion(acc, []any{xaGtypResolveEval(alHead(nth(2, d)), subst, nil)})
+				} else {
+					return xaGtypHetOblUnion(acc, []any{xaGtypResolveEval(d, subst, nil)})
+				}
+			}(),
+		)
 	}
 }
 

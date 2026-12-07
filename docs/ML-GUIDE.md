@@ -113,7 +113,7 @@ Do not modify input files while a reader is open.
 | **Distributed Safety** | Collective mismatch or rank drop commonly hangs until NCCL watchdog timeout | Preflight schedule digest rejects mismatches immediately (`ERR_DIST_SCHEDULE_MISMATCH`); bounded `poll()` deadlines; auth-token TCP ring; fail-closed `ERR_DIST_GROUP_ABORTED` |
 | **Buffer Reuse & Memory Safety** | Caching allocator + manual `del`/in-place ops (aliasing hazards) | Whole-graph `:donate` liveness analysis + `pytree_uniq` static/dynamic linear ownership (`ERR_DOUBLE_DONATE`, `ERR_ALIAS_LIVE_INPUT`, `ERR_USE_AFTER_DONATE`) + generation-tagged handles (`ERR_STALE_HANDLE`) + `with-ml-epoch` deterministic cleanup + transactional rollback |
 | **Weight Interchange** | Native `.safetensors`, HuggingFace Hub, massive pretrained ecosystem | Strict `.safetensors` read/write (duplicate-key & overlap rejecting, `"__metadata__"` compatible with PyTorch/HF), HuggingFace GPT-2 & Llama-3/Qwen loaders, byte-level BPE, KV-cache, and LoRA |
-| **Ecosystem & Maturity (Honest Trade-off)** | Production-hardened across thousands of models, FlashAttention-3, FP8/FP4 Tensor Cores, multi-node RDMA/InfiniBand | Active systems ML stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx`/`cuBLASLt` + `mma.sync.aligned.m16n8k16`), native-BSHD FlashAttention-2, GPU PagedAttention & W4/W8 Tensor-Core MMA / Turbo GEMV, fused `ROPE_PAGED_KV_WRITE`, CUDA Graphs, 4xA100 P2P IPC / Host-SHM DDIO + NCCL TP/FSDP, zero-copy DLPack CPU offload, AVX-512F/BF16/VNNI CPU microkernels (`140/144` Genoa scale CPU wins, `53/7/0` A100-80GB Llama-3 inference), full M9 LLM serving & closed-loop RLVR; single-GPU A100 training optimization/parity against `max-autotune-no-cudagraphs` is still in progress, and Hopper `wgmma`/`tcgen05` and multi-node InfiniBand RDMA are not yet implemented |
+| **Ecosystem & Maturity (Honest Trade-off)** | Production-hardened across thousands of models, FlashAttention-3, FP8/FP4 Tensor Cores, multi-node RDMA/InfiniBand | Active systems ML stack: `f32`/`f64` + `bf16`/`f16` mixed precision (`cublasGemmEx`/`cuBLASLt` + `mma.sync.aligned.m16n8k16`), native-BSHD FlashAttention-2, GPU PagedAttention & W4/W8 Tensor-Core MMA / Turbo GEMV, fused `ROPE_PAGED_KV_WRITE`, CUDA Graphs, 4xA100 P2P IPC / Host-SHM DDIO + NCCL TP/FSDP, zero-copy DLPack CPU offload, AVX-512F/BF16/VNNI CPU microkernels (`140/144` Genoa scale CPU wins, `53/7/0` A100-80GB Llama-3 inference), full M9 LLM serving & closed-loop RLVR; single-GPU A100 `gpt-f32` training is a parity-verified win (`1.007x` PyTorch 2.17 / `1.057x` JAX 0.12.1) while strict 5-step BF16 training parity (7/8 cells currently `parity_failed`, timing-only `1.080x-1.281x` PT / `1.070x-1.184x` JAX) remains in progress, and Hopper `wgmma`/`tcgen05` and multi-node InfiniBand RDMA are not yet implemented |
 
 ---
 
@@ -1424,23 +1424,23 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **708x–42,900x faster** than PyTorch `2.5.1+cpu` (`0.044`–`0.124 ms` vs `80.3`–`5,329 ms`), runs the MiniGPT training step **1.80x faster** (`4.40` vs `7.92 ms`), runs fused RMSNorm+GELU **3.50x faster** (`0.024` vs `0.083 ms`), and runs `256x256` single GEMM **1.36x faster** (`488` vs `358 GF/s`).
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **2,128x–33,579x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.098 ms` vs `57.0`–`2,938 ms`), runs the MiniGPT training step **2.64x faster** (`1.84` vs `4.85 ms`), runs fused RMSNorm+GELU **1.98x faster** (`0.016` vs `0.032 ms`), and runs `256x256` single GEMM **2.56x faster** (`982` vs `384 GF/s`).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 <!-- BENCH:ML_BENCH_TABLE:START -->
-#### Alien-ML vs. PyTorch (`2.5.1+cpu`) (CPU Training, Fusion & Graph Compilation)
+#### Alien-ML vs. PyTorch (`2.15.0+cpu`) (CPU Training, Fusion & Graph Compilation)
 
-| Workload | **Alien-ML** | PyTorch (`2.5.1+cpu`) | Comparison | Alien-ML tensor-pool peak | PyTorch process RSS |
+| Workload | **Alien-ML** | PyTorch (`2.15.0+cpu`) | Comparison | Alien-ML tensor-pool peak | PyTorch process RSS |
 |---|---:|---:|---:|---:|---:|
-| `gemm_f32_256` (single) | **0.069 ms (488 GF/s)** | 0.094 ms (358 GF/s) | **1.36x faster single** | 6.00 MiB | 213.8 MiB |
-| `gemm_f32_256` (batch-8) | **0.477 ms (563 GF/s)** | 0.558 ms (481 GF/s) | **1.17x faster batch-8** | 6.00 MiB | 213.8 MiB |
-| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.093 ms** | 0.248 ms | **2.67x faster eager** | 0.44 MiB | 310.7 MiB |
-| `fused_rmsnorm_gelu_block` (fused) | **0.024 ms** (29 -> 1 launches) | 0.083 ms | **3.50x faster fused** | 0.44 MiB | 310.7 MiB |
-| `fused_rmsnorm_gelu_block` (graph compile) | **0.124 ms** | 5,329 ms | **42,900x faster** | 0.44 MiB | 310.7 MiB |
-| `cold_compile_plan` (1st) | **0.119 ms** | 84.4 ms | **708x faster** | 0 B | 312.0 MiB |
-| `cold_compile_plan` (median) | **0.044 ms** | 80.3 ms | **1,835x faster** | 0 B | 312.0 MiB |
-| `gpt2_kv_decode` (16 tok) | **0.312 ms/tok (3,203 tok/s)** | 0.468 ms/tok (2,139 tok/s) | **1.50x faster** (1.36x vs recompute) | 0.54 MiB | 310.7 MiB |
-| `minigpt_step_small` (64 tok/step) | **4.40 ms (14,551 tok/s)** | 7.92 ms (8,076 tok/s) | **1.80x faster** | 2.82 MiB | 269.1 MiB |
+| `gemm_f32_256` (single) | **0.034 ms (982 GF/s)** | 0.087 ms (384 GF/s) | **2.56x faster single** | 6.00 MiB | 232.1 MiB |
+| `gemm_f32_256` (batch-8) | **0.204 ms (1319 GF/s)** | 0.504 ms (532 GF/s) | **2.48x faster batch-8** | 6.00 MiB | 232.1 MiB |
+| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.077 ms** | 0.121 ms | **1.57x faster eager** | 0.44 MiB | 411.2 MiB |
+| `fused_rmsnorm_gelu_block` (fused) | **0.016 ms** (29 -> 1 launches) | 0.032 ms | **1.98x faster fused** | 0.44 MiB | 411.2 MiB |
+| `fused_rmsnorm_gelu_block` (graph compile) | **0.087 ms** | 2,938 ms | **33,579x faster** | 0.44 MiB | 411.2 MiB |
+| `cold_compile_plan` (1st) | **0.098 ms** | 867.7 ms | **8,847x faster** | 0 B | 419.3 MiB |
+| `cold_compile_plan` (median) | **0.027 ms** | 57.0 ms | **2,128x faster** | 0 B | 419.3 MiB |
+| `gpt2_kv_decode` (16 tok) | **0.106 ms/tok (9,466 tok/s)** | 0.266 ms/tok (3,757 tok/s) | **2.52x faster** (1.57x vs recompute) | 0.51 MiB | 411.2 MiB |
+| `minigpt_step_small` (64 tok/step) | **1.84 ms (34,865 tok/s)** | 4.85 ms (13,209 tok/s) | **2.64x faster** | 2.63 MiB | 310.7 MiB |
 
 *Memory note: `Alien-ML tensor-pool peak` measures the daemon tensor-pool allocator peak, while `PyTorch process RSS` measures full-process `ru_maxrss`; they measure different quantities and are not a like-for-like comparison.*
 
@@ -1448,15 +1448,15 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked hand
 
 | Inference Mode / Feature | Metric | Storage / Speedup | Notes |
 |---|---|---:|---|
-| FP32 | 0.33 ms TTFT / 0.09 ms TPOT (10,742 tok/s) | 1,152 KiB (1.00x) | Baseline weights |
-| Q8_0 | 0.28 ms TTFT / 0.09 ms TPOT (10,780 tok/s) | 296 KiB (3.89x) | 74% smaller linear weights |
-| Q8_VNNI | 0.27 ms TTFT / 0.08 ms TPOT (**12,960 tok/s**) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
-| **Q4_G32** | 0.31 ms TTFT / 0.09 ms TPOT (11,011 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
-| **Radix Prefix Cache** (32-tok prefix) | 1.59 ms cold -> **0.12 ms** warm TTFT | **14x faster** | 93% lower warm TTFT |
-| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 3.59 ms indep -> **2.34 ms** fork | **1.53x faster** | Copy-on-write KV sharing |
-| Speculative Decode (Q4 draft `k=4` -> FP32) | 2.80 ms vs **2.04 ms** FP32 ref (12 tok) | 0.73x | Exact speculative-decode parity verified |
+| FP32 | 0.15 ms TTFT / 0.04 ms TPOT (27,750 tok/s) | 1,152 KiB (1.00x) | Baseline weights |
+| Q8_0 | 0.14 ms TTFT / 0.03 ms TPOT (35,391 tok/s) | 296 KiB (3.89x) | 74% smaller linear weights |
+| Q8_VNNI | 0.12 ms TTFT / 0.02 ms TPOT (**42,547 tok/s**) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
+| **Q4_G32** | 0.15 ms TTFT / 0.03 ms TPOT (33,332 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
+| **Radix Prefix Cache** (32-tok prefix) | 0.64 ms cold -> **0.08 ms** warm TTFT | **7.58x faster** | 87% lower warm TTFT |
+| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 1.98 ms indep -> **1.18 ms** fork | **1.68x faster** | Copy-on-write KV sharing |
+| Speculative Decode (Q4 draft `k=4` -> FP32) | 1.29 ms vs **0.82 ms** FP32 ref (12 tok) | 0.64x | Exact speculative-decode parity verified |
 
-*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `3fc64913`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
+*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `a7fe4640b`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
 <!-- BENCH:ML_BENCH_TABLE:END -->
 
 <p align="center">
@@ -1465,7 +1465,7 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked hand
 </p>
 
 <!-- BENCH:ML_INFER_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **14x** with radix prefix caching (`0.12` vs `1.59 ms`), and speeds up CoW fork rollouts by **1.53x** (`2.34` vs `3.59 ms`).
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **7.58x** with radix prefix caching (`0.08` vs `0.64 ms`), and speeds up CoW fork rollouts by **1.68x** (`1.18` vs `1.98 ms`).
 <!-- BENCH:ML_INFER_SUMMARY:END -->
 
 ### Scale CPU LLM Inference Scorecard (192-vCPU AMD EPYC-Genoa, GAP-4/4b)
@@ -1540,7 +1540,7 @@ On `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per 
 - **By precision**: `W8A16` **15 / 0 / 0** (clean sweep, up to **2.18x** prefill and **1.35x** decode), `W4A16` **15 / 0 / 0** (clean sweep, up to **4.18x** prefill and **2.61x** `B=32` decode), `BF16` **13 / 2 / 0** (`8B` `S=512` at `33.52` vs `34.62 ms` and `B=1` at `10.04` vs `11.24 ms`, `73.4%` HBM2e peak; ties at `1B S=128` and `8B B=8`), strict IEEE `FP32` **10 / 5 / 0** (`9/9` decode wins, `1/6` prefill win + `5` prefill ties within `0.6%-2.3%`).
 - **Key landed optimizations**: `GAP-1` W8A16/W4A16 tensor-core MMA GEMM (`M > 8`) + batched W4T GEMV; `GAP-2` native-BSHD `FLASH_ATTN_FWD` + bounded cached cuBLASLt on cuBLAS `13.5.1`; `GAP-2b` stream-drained cuBLASLt tuning budget + 64-row CTA FP32 FlashAttention forward; `GAP-3` fused `ROPE_PAGED_KV_WRITE`, 128-bit BF16 GEMV, and fused residual RMSNorm + SwiGLU.
 - **Parity & leak gate**: **7/7** parity cases PASS (`f32`/`bf16`/`w8a16`/`w4a16` on `1B`, `f32`/`bf16` on `3B`, `bf16` on `8B`), `active_handles == 0` on every run. See the full 60-cell table in [`docs/benchmarks.md`](benchmarks.md#51-nvidia-a100-80gb-60-cell-llama-3-inference-scorecard).
-- **Single-GPU A100 training status (honest note)**: Single-GPU A100 training optimization and BF16 parity remain in progress ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json)): PyTorch `torch.compile(mode="max-autotune-no-cudagraphs")` currently leads 4/8 cells (`gpt-f32` `0.94x`, `gpt-bf16` `0.87x`, `350m-b4` `0.89x`, `350m-b8` `0.85x`), and no single-GPU A100 training wins are claimed yet.
+- **Single-GPU A100-SXM4 LLM pre-training status (honest note, [`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json))**: `gpt-f32` (1/8) is a parity-verified win (`128.56 ms`, `1.007x` vs PyTorch 2.17, `1.057x` vs JAX 0.12.1). All 7 BF16 cells (`gpt-bf16`, `350m-b4`, `350m-b8`, `1b-v32k`, `1b-v128k`, `8b-block`, `8b-4layer`) currently record `parity_failed` on strict 5-step gradient parity (timing-only ratios of `1.080x-1.281x` vs PyTorch / `1.070x-1.184x` vs JAX); BF16 parity remains in progress and no BF16 training wins are claimed yet.
 
 ### Measured 4xA100-40GB Multi-GPU Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload (GAP-6)
 
@@ -1675,3 +1675,14 @@ Run `./tests/ml/run_ml_tests.aln m14` (also included in `./tests/ml/run_ml_tests
   - **LLM serving, PagedAttention & Wave 3.1/4 scale serving (13)**: `kv_pager.aln`, `sampling.aln`, `spec_decode.aln`, `infer_engine.aln`, `infer_engine_publish.aln`, `infer_model.aln`, `infer_openai.aln`, `llama3_70b_tp4.aln`, `llama3_scheduler.aln`, `llama3_serve.aln`, `serve_gpu.aln`, `serve_pool.aln`, `serve_quant.aln`
   - **Data pipelines, FeatPrep, ANN retrieval, RecSys & HSTU (23)**: `data.aln`, `parquet.aln`, `parquet_rt.aln`, `featprep.aln`, `featprep_rt.aln`, `ann.aln`, `ann_rt.aln`, `recsys.aln`, `recsys_models.aln`, `recsys_serve.aln`, `recsys_serve_bundle.aln`, `recsys_serve_codec.aln`, `recsys_serve_plan.aln`, `recsys_serve_recommend.aln`, `recsys_serve_util.aln`, `recsys_sharded_4gpu.aln`, `tbe.aln`, `tbe_rt.aln`, `dyn_emb.aln`, `dyn_emb_rt.aln`, `hybrid_tbe.aln`, `hybrid_tbe_rt.aln`, `flash_hstu.aln`
   - **Distributed training & collectives (4)**: `dist.aln`, `dist_comm.aln`, `dist_train.aln`, `dist_4gpu.aln`
+
+---
+
+## Using Alien-ML with Universal AlienMVC & Verified Privacy (Level 4)
+
+Applications built on Universal AlienMVC can opt into pure `--caps none` ML ranking, warehouse feature export, and streaming AI assist via [`lib/exp/mvc/ml.aln`](../lib/exp/mvc/ml.aln):
+
+- **Policy-checked feature specs (`MvcFeatureSpec`)**: Every feature input column is validated by name against the table's `PrivacyPolicy` (blocking `VIS-OWNER` fields like `email` or `private_notes` and requiring `PURP-ML-RANKING` or `PURP-ML-TRAINING`).
+- **Consent- & erasure-filtered WH -> ML export & RecSys/ANN ranking**: `mvc-ml-export-dw-matrix` enforces the live warehouse analytics fence and `PURP-ML-TRAINING` consent before exporting `[N, D]` `DwMlTensor` via `exp.dw.ml_bridge`; `mvc-ml-rank-candidates` pre-filters erased and opted-out subjects before `dw-ann-exact-simd-topk` and `exp.ml.recsys_serve/format-recommend-response`.
+- **Policy-checked AI prompt projection & SSE (`exp.ml.infer_openai`)**: `mvc-ai-build-chat-prompt` admits only `PURP-AI-ASSIST` record fields into Llama-3/ChatML templates, and `mvc-ai-stream-tokens` emits UTF-8-safe OpenAI SSE chunks.
+- **Reference sample**: See [`examples/alienpic/mvc/alienpic_ml.aln`](../examples/alienpic/mvc/alienpic_ml.aln), the **[App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, and the **[Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)**.

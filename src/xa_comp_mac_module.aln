@@ -1136,7 +1136,7 @@
   (if (null cls)
     stk
     (let* ((cl (car cls))
-           (ns (if (pairp cl) (xa-rev-prepend (cdr cl) stk) stk)))
+           (ns (if (pairp cl) (xa-rev-prepend (cdr cl) (xa-rev-prepend (xa-mpat-dflt-exprs (car cl)) stk)) stk)))
       (xa-mod-push-clause-bodies (cdr cls) ns))))
 
 ;; Pushes all elements (including improper tails) of a list onto a module-validation stack.
@@ -1946,7 +1946,47 @@
               (equal (string-downcase (str (car (car cl0)))) ":after") (pairp (cdr (car cl0))))
          (xa-ta-rw-expr-eval (nth 1 (car cl0)) submap sdmap tamap tlim (cons (list 5 nil (cdr cls) (cdr cl0) isrecv) kstk)))
         (t
-         (xa-ta-rw-expr-list (cdr cl0) submap sdmap tamap tlim (cons (list 4 nil (cdr cls) (car cl0) isrecv) kstk)))))))
+         (xa-ta-rw-expr-list (cdr cl0) submap sdmap tamap tlim
+           (cons (list 4 nil (cdr cls) (xa-ta-rw-pat (car cl0) submap sdmap tamap tlim) isrecv) kstk)))))))
+
+;; Expands aliases in the typed binders and initializers of an `if-some` / `when-some` binding spec.
+(def xa-ta-rw-some-spec (spec submap sdmap tamap tlim)
+  (if (and (pairp spec) (symbolp (car spec)))
+    (cons (car spec) (xa-ta-rw-some-inits (cdr spec) submap sdmap tamap tlim nil))
+    (xa-ta-rw-some-ents spec submap sdmap tamap tlim nil)))
+
+;; Rewrites initializer expressions of one binding entry.
+(def xa-ta-rw-some-inits (es submap sdmap tamap tlim acc)
+  (if (null (pairp es))
+    (xa-rev-prepend acc es)
+    (xa-ta-rw-some-inits (cdr es) submap sdmap tamap tlim (cons (xa-ta-rw-expr-eval (car es) submap sdmap tamap tlim nil) acc))))
+
+;; Rewrites binding-list entries: typed binder types as types, initializers as expressions.
+(def xa-ta-rw-some-ents (bs submap sdmap tamap tlim acc)
+  (if (null (pairp bs))
+    (xa-rev-prepend acc bs)
+    (let* ((b (car bs))
+           (nb (if (pairp b)
+                 (cons (xa-ta-rw-bnd-lhs b submap sdmap tamap tlim) (xa-ta-rw-some-inits (cdr b) submap sdmap tamap tlim nil))
+                 b)))
+      (xa-ta-rw-some-ents (cdr bs) submap sdmap tamap tlim (cons nb acc)))))
+
+;; Expands aliases in the types of a clause pattern's type patterns and walks its record defaults as expressions.
+(def xa-ta-rw-pat (pat submap sdmap tamap tlim)
+  (if (null (xa-mpat-pslots-p pat))
+    pat
+    (xa-mpat-pfill pat (xa-ta-rw-pslots (xa-mpat-pslots pat) submap sdmap tamap tlim nil))))
+
+;; Rewrites pattern slots: types through `xa-ta-rw-type`, defaults through `xa-ta-rw-expr-eval`.
+(def xa-ta-rw-pslots (slots submap sdmap tamap tlim acc)
+  (if (null slots)
+    (reverse acc)
+    (let ((s (car slots)))
+      (xa-ta-rw-pslots (cdr slots) submap sdmap tamap tlim
+        (cons (if (equal (car s) "T")
+                (xa-ta-rw-type (nth 1 s) submap sdmap tamap tlim)
+                (xa-ta-rw-expr-eval (nth 1 s) submap sdmap tamap tlim nil))
+          acc)))))
 
 ;; Rewrites a single `let`/`let*`/`par-let` binding LHS to expand any type alias in `((x T) init)`; a malformed typed
 ;; binder keeps its extra elements or dotted tail so `xa-mac-rw-bnd-type-in` still rejects it.
@@ -1993,6 +2033,7 @@
         (else
          (let ((hn (str hd)))
            (cond
+             ((xa-str-in hn "if-some" "when-some" "if-match" "when-match") t)
              ((equal hn "__xa_vec_lit") (xa-rw-need-loop kind rest stk 1))
              ((equal hn "__xa_setq")
               (if (pairp args)
@@ -2037,6 +2078,12 @@
                              (list hd nps))))
                  (xa-ta-rw-expr-list (nth 4 lh) submap sdmap tamap tlim (cons (list 1 pfx) kstk)))
                (xa-ta-rw-expr-cont expr submap sdmap tamap tlim kstk)))
+            ((and (xa-str-in hn "if-some" "when-some") (pairp args))
+             (xa-ta-rw-expr-list (cdr args) submap sdmap tamap tlim
+               (cons (list 1 (list hd (xa-ta-rw-some-spec (car args) submap sdmap tamap tlim))) kstk)))
+            ((and (xa-str-in hn "if-match" "when-match") (pairp args))
+             (xa-ta-rw-expr-list (cdr args) submap sdmap tamap tlim
+               (cons (list 1 (list hd (xa-ta-rw-pat (car args) submap sdmap tamap tlim))) kstk)))
             ((or (equal hn "mv-let") (equal hn "bind"))
              (if (pairp args)
                (let ((nps (xa-ta-rw-params (car args) submap sdmap tamap tlim nil)))
@@ -2100,7 +2147,8 @@
                (if (and isrecv (pairp (car nxt)) (symbolp (car (car nxt)))
                         (equal (string-downcase (str (car (car nxt)))) ":after") (pairp (cdr (car nxt))))
                  (xa-ta-rw-expr-eval (nth 1 (car nxt)) submap sdmap tamap tlim (cons (list 5 ndone (cdr todo) (cdr nxt) isrecv) rem))
-                 (xa-ta-rw-expr-list (cdr nxt) submap sdmap tamap tlim (cons (list 4 ndone (cdr todo) (car nxt) isrecv) rem)))))))
+                 (xa-ta-rw-expr-list (cdr nxt) submap sdmap tamap tlim
+                   (cons (list 4 ndone (cdr todo) (xa-ta-rw-pat (car nxt) submap sdmap tamap tlim) isrecv) rem)))))))
         ((equal kind 5)
          (xa-ta-rw-expr-list (nth 3 fr) submap sdmap tamap tlim (cons (list 4 (nth 1 fr) (nth 2 fr) (list ':after val) (nth 4 fr)) rem)))
         (t

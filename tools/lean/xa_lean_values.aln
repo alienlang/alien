@@ -86,6 +86,7 @@
 ;; Compiles an Alien `match` pattern into Lean `Option Bool` predicates over the scrutinee (`none` means opaque/unmodelled).
 (def xal-aval-pat-conds (pat sv vmap smap acc)
   (cond
+    ((xal-t18a-pat-p pat) (xal-t18a-pat-conds pat sv vmap smap acc))
     ((null pat) (cons (cat "(some (decide (" sv " = AVal.nil)))") acc))
     ((eq pat t) (cons (cat "(some (decide (" sv " = aTrue)))") acc))
     ((or (numberp pat) (stringp pat))
@@ -161,6 +162,7 @@
 ;; `xal-mnorm-pat` binds like any variable).
 (def xal-aval-pat-binds (pat sv vmap smap bnds bvs)
   (cond
+    ((xal-t18a-pat-p pat) (xal-t18a-pat-binds pat sv vmap smap bnds bvs))
     ((or (null pat) (eq pat t) (numberp pat) (stringp pat))
      (cons bnds bvs))
     ((symbolp pat)
@@ -375,57 +377,60 @@
            (cl (if (vecp item) (at item 0) item))
            (from-or (if (vecp item) (at item 1) nil))
            (sr (xal-split-match-clause cl)))
-      (if (null (at sr 0))
-        (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt)
-        (let* ((pat (at sr 1))
-               (hasg (at sr 2))
-               (guard (at sr 3))
-               (body0 (at sr 4))
-               (body (if (null body0) (list nil) body0))
-               (top-or (and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or)))
-               (nested-or (and (not top-or) (xal-pat-has-or-p pat))))
-          (if (or top-or nested-or)
-            (let ((alts (if top-or (cdr pat) (xal-dist-pat-or pat 64))))
-              (cond
-                ((null alts)
-                 (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt))
-                (hasg
-                 (cat "(let __xal_ofall := fun (_ : Unit) => "
-                      (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt) "; "
-                      (xal-emit-or-guard-alts (xal-or-pat-flat-alts alts nil) guard body nf int-vars tenv bvars)
-                      ")"))
-                (t
-                 (xal-emit-match-clauses
-                   (xal-match-expand-or-tagged-rev (reverse alts) (cdr cl) (cdr clauses))
-                   nf int-vars tenv bvars is-adt))))
-            (let* ((vmap (xal-tenv-vmap tenv))
-                   (smap (xal-tenv-smap tenv))
-                   (is-wild (or (eq pat '_) (and (not from-or) (eq pat t) is-adt)))
-                   (conds (if is-wild nil (reverse (xal-aval-pat-conds pat "__xal_m" vmap smap nil))))
-                   (bres (if is-wild (cons nil nil) (xal-aval-pat-binds pat "__xal_m" vmap smap nil nil)))
-                   (rbnds (car bres))
-                   (new-bvs (xal-append-fast (cdr bres) bvars))
-                   (iv2 (xal-remove-syms (cdr bres) int-vars))
-                   (raw-bstr (xal-emit-progn body nf iv2 tenv new-bvs)))
-              (if hasg
-                (let* ((gstr (xal-emit-expr guard nf iv2 tenv new-bvs))
-                       (next-str (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt))
-                       (gbody (xal-aval-wrap-binds-rev rbnds
-                                (cat "(if aTruth " gstr " then " raw-bstr " else __xal_fall ())"))))
-                  ;; Hoist the fallback continuation outside all pattern binders (even for irrefutable patterns like bare
-                  ;; variable binders) so a failed guard never sees shadowed bindings from this arm.
-                  (cat "(let __xal_fall := fun (_ : Unit) => " next-str "; "
-                       (if (null conds)
-                         gbody
-                         (let ((cstr (xal-aval-join-pat-conds conds)))
-                           (xal-match-pat-test-as cstr gbody next-str "__xal_fall ()")))
-                       ")"))
-                (let ((bstr (xal-aval-wrap-binds-rev rbnds raw-bstr)))
-                  (if (null conds)
-                    bstr
-                    (let* ((cstr (xal-aval-join-pat-conds conds))
-                           (rstr (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt)))
-                      (xal-match-pat-test cstr bstr rstr))))))))))))
+      (cond
+        ((null (at sr 0))
+         (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt))
+        ((xal-t18a-clause-p sr) (xal-t18a-emit-clause sr (cdr clauses) nf int-vars tenv bvars is-adt))
+        (t
+          (let* ((pat (at sr 1))
+                 (hasg (at sr 2))
+                 (guard (at sr 3))
+                 (body0 (at sr 4))
+                 (body (if (null body0) (list nil) body0))
+                 (top-or (and (pairp pat) (xal-proper-list-p pat) (xaln-tag-p pat 'or)))
+                 (nested-or (and (not top-or) (xal-pat-has-or-p pat))))
+            (if (or top-or nested-or)
+              (let ((alts (if top-or (cdr pat) (xal-dist-pat-or pat 64))))
+                (cond
+                  ((null alts)
+                   (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt))
+                  (hasg
+                   (cat "(let __xal_ofall := fun (_ : Unit) => "
+                        (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt) "; "
+                        (xal-emit-or-guard-alts (xal-or-pat-flat-alts alts nil) guard body nf int-vars tenv bvars)
+                        ")"))
+                  (t
+                   (xal-emit-match-clauses
+                     (xal-match-expand-or-tagged-rev (reverse alts) (cdr cl) (cdr clauses))
+                     nf int-vars tenv bvars is-adt))))
+              (let* ((vmap (xal-tenv-vmap tenv))
+                     (smap (xal-tenv-smap tenv))
+                     (is-wild (or (eq pat '_) (and (not from-or) (eq pat t) is-adt)))
+                     (conds (if is-wild nil (reverse (xal-aval-pat-conds pat "__xal_m" vmap smap nil))))
+                     (bres (if is-wild (cons nil nil) (xal-aval-pat-binds pat "__xal_m" vmap smap nil nil)))
+                     (rbnds (car bres))
+                     (new-bvs (xal-append-fast (cdr bres) bvars))
+                     (iv2 (xal-remove-syms (cdr bres) int-vars))
+                     (raw-bstr (xal-emit-progn body nf iv2 tenv new-bvs)))
+                (if hasg
+                  (let* ((gstr (xal-emit-expr guard nf iv2 tenv new-bvs))
+                         (next-str (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt))
+                         (gbody (xal-aval-wrap-binds-rev rbnds
+                                  (cat "(if aTruth " gstr " then " raw-bstr " else __xal_fall ())"))))
+                    ;; Hoist the fallback continuation outside all pattern binders (even for irrefutable patterns like bare
+                    ;; variable binders) so a failed guard never sees shadowed bindings from this arm.
+                    (cat "(let __xal_fall := fun (_ : Unit) => " next-str "; "
+                         (if (null conds)
+                           gbody
+                           (let ((cstr (xal-aval-join-pat-conds conds)))
+                             (xal-match-pat-test-as cstr gbody next-str "__xal_fall ()")))
+                         ")"))
+                  (let ((bstr (xal-aval-wrap-binds-rev rbnds raw-bstr)))
+                    (if (null conds)
+                      bstr
+                      (let* ((cstr (xal-aval-join-pat-conds conds))
+                             (rstr (xal-emit-match-clauses (cdr clauses) nf int-vars tenv bvars is-adt)))
+                        (xal-match-pat-test cstr bstr rstr)))))))))))))
 
 ;; Translates a `match` form into Lean, propagating `AVal.err` scrutinees before testing pattern arms.
 (def xal-emit-match (scrut clauses nf int-vars tenv bvars)

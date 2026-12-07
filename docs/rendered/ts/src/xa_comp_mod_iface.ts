@@ -1611,7 +1611,8 @@ export function xaXifRecordXu(name: unknown, pu: unknown, mod: unknown): unknown
  * Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
  * A Wave-T9B length-indexed vector (`(f64-vec 16)` .. `(u8-vec 16)`, and their `!`-unique spellings) counts:
  * its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
- * `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head.
+ * `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head. A Wave-T18 `&` borrow type counts
+ * too, so an importer learns the borrow slot from the raw signature.
  */
 export function xaXifRawHasParamP(stk: unknown, stypes: unknown): unknown {
   if ((stk === null)) {
@@ -1619,7 +1620,9 @@ export function xaXifRawHasParamP(stk: unknown, stypes: unknown): unknown {
   } else {
     const x = head(stk);
     const rem = tail(stk);
-    if ((pairp(x) && symbolp(head(x)) && pairp(tail(x)))) {
+    if (al_truthy(xaBorTypeP(x))) {
+      return true;
+    } else if ((pairp(x) && symbolp(head(x)) && pairp(tail(x)))) {
       const hs = stringDowncase(al_str(head(x)));
       if ((al_equal(hs, "vec") ||
         al_equal(hs, "!vec") ||
@@ -1740,7 +1743,8 @@ export function xaXifApplySigIf(name: unknown, stub0: unknown, ifm: unknown, mod
   const fntpset = ((fntps === null) ? null : xaStrListToAvl(fntps, null));
   const effset = ((fneff === null) ? null : xaStrListToAvl(fneff, null));
   const rawparams = nth(2n, stub);
-  const pu = xaParseParamUniques(rawparams, null, null);
+  const pu0 = xaParseParamUniques(rawparams, null, null);
+  const pu = cons(xaBorCap60(head(pu0), 0n, null), tail(pu0));
   const params = xaXifSanitizeParams(rawparams, stypes, fntpset, name, null);
   const pr = xaParseTypedParamsTp(params, stypes, fntpset, null, null, null, null, null);
   const sig = xaSplitDefunSig(tail(tail(tail(stub))));
@@ -1779,7 +1783,11 @@ export function xaXifApplySigIf(name: unknown, stub0: unknown, ifm: unknown, mod
           )
       )
   );
-  const mod1 = xaXifRecordXu(name, head(pu), xaScanRecordFnmeta(sname, cons(tail(pu), head(pu)), runiq, null, mod));
+  const mod1 = xaBorRecordXb(
+    name,
+    head(pu),
+    xaXifRecordXu(name, head(pu), xaScanRecordFnmeta(sname, cons(tail(pu), head(pu)), runiq, null, mod))
+  );
   const mod2 = xaXifPutExtft(name, nth(1n, pr), rtype, nth(2n, pr), mod1);
   const mod3 = (al_equal(sname, name) ? mod2 : xaXifPutExtft(sname, nth(1n, pr), rtype, nth(2n, pr), mod2));
   const mod4 = xaXifRecordGfn(name, rawptypes, rawret, retOk, fntps, needGen, mod3);

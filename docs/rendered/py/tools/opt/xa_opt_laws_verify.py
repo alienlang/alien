@@ -2086,6 +2086,10 @@ def xao_pat_walk(pat, exp_ty, exp_al, is_top: bool, scrut_k, ctors, aliases, acc
         args = tail(pat)
         if (al_equal(hn, "quote") or al_equal(hn, "__xa_vec_lit")):
             return acc
+        elif al_equal(hn, ":"):
+            return xao_t18_pat_walk_ty(args, ctors, aliases, acc)
+        elif al_equal(hn, "record"):
+            return xao_t18_pat_walk_rec(args, ctors, aliases, acc)
         elif al_equal(hn, "or"):
             return xao_pat_walk_or(args, exp_ty, exp_al, is_top, scrut_k, ctors, aliases, acc)
         elif al_equal(hn, "cons"):
@@ -2162,7 +2166,8 @@ def xao_taint_push_match_clauses(clauses, scrut, scrut_k, recv: bool, shadow, iv
             pat, has_g, guard, body, _wkw = xao_split_match_clause(cl)
             civ = xao_match_clause_iv(pat, scrut, scrut_k, shadow, iv0, tctx)
             civ1 = (xao_intvars_del_mut_syms(xao_collect_setq_vars(guard, None), civ) if al_truthy(has_g) else civ)
-            s1 = xao_taint_push_list(body, civ1, stk)
+            s0 = xao_t18_taint_push_pat_dflts(pat, iv0, stk)
+            s1 = xao_taint_push_list(body, civ1, s0)
             s2 = (cons(cons(guard, civ), s1) if al_truthy(has_g) else s1)
             return xao_taint_push_match_clauses(tail(clauses), scrut, scrut_k, recv, shadow, iv0, tctx, s2)
 
@@ -2207,6 +2212,10 @@ def xao_expr_has_kind_ctx_loop(stk: list[Any], shadow, tctx, num_only: bool) -> 
                 return xao_expr_has_kind_ctx_loop(cons(cons(scrut, iv), s1), shadow, tctx, num_only)
             elif (al_eq(hd, sym("recv-match")) and (xao_proper_list_len(e) >= 1)):
                 return xao_expr_has_kind_ctx_loop(xao_taint_push_match_clauses(tail(e), None, sym("num"), True, shadow, iv, tctx, rem), shadow, tctx, num_only)
+            elif (al_eq(hd, sym("if-some")) or al_eq(hd, sym("when-some"))):
+                return xao_expr_has_kind_ctx_loop(xao_t18_taint_push_some(e, shadow, iv, tctx, rem), shadow, tctx, num_only)
+            elif (al_eq(hd, sym("if-match")) or al_eq(hd, sym("when-match"))):
+                return xao_expr_has_kind_ctx_loop(xao_t18_taint_push_ifmatch(e, shadow, iv, tctx, rem), shadow, tctx, num_only)
             elif ((al_eq(hd, sym("let")) or al_eq(hd, sym("par-let"))) and
                 (xao_proper_list_len(e) >= 3) and
                 al_truthy(xao_proper_list_p(head(tail(e)))) and
@@ -2531,6 +2540,18 @@ def xao_expr_may_be_non_int_loop_ctx(stk, tctx) -> bool:
                 scrut_k = xao_scrutinee_pvar_kind_ctx(scrut, xao_expr_may_be_non_int_ctx_p(scrut, sh, iv, tctx), sh, iv, tctx)
                 iv0 = xao_intvars_del_mut_syms(xao_collect_setq_vars(scrut, None), iv)
                 r = xao_push_ni_match(tail(args), scrut, sh, iv0, scrut_k, tctx, rem)
+                if al_truthy(head(r)):
+                    return xao_expr_may_be_non_int_loop_ctx(tail(r), tctx)
+                else:
+                    return True
+            elif (al_eq(hd, sym("if-some")) or al_eq(hd, sym("when-some"))):
+                r = xao_t18_ni_push_some(e, sh, iv, tctx, rem)
+                if al_truthy(head(r)):
+                    return xao_expr_may_be_non_int_loop_ctx(tail(r), tctx)
+                else:
+                    return True
+            elif (al_eq(hd, sym("if-match")) or al_eq(hd, sym("when-match"))):
+                r = xao_t18_ni_push_ifmatch(e, sh, iv, tctx, rem)
                 if al_truthy(head(r)):
                     return xao_expr_may_be_non_int_loop_ctx(tail(r), tctx)
                 else:
@@ -3131,7 +3152,18 @@ def xao_vstep_match(hd, from_, to, rule_name, dir, law_map, impure_fns, shadow, 
                 else:
                     return None
             elif (not al_equal(head(c1), head(c2))):
-                return None
+                return (
+                    (
+                        lambda iv0:
+                            xao_t18_vstep_pat(head(c1), head(c2), rule_name, dir, law_map, impure_fns, shadow, iv0, tctx)
+                    )((
+                            xao_intvars_del_mut_syms(xao_collect_setq_vars(s1, None), int_vars)
+                            if al_truthy(is_m)
+                            else int_vars
+                        ))
+                    if al_equal(tail(c1), tail(c2))
+                    else None
+                )
             else:
                 pvars = xao_collect_match_pat_vars(head(c1), None)
                 csh = xao_shadow_add_syms(pvars, shadow)
@@ -3237,6 +3269,10 @@ def xao_verify_one_step_ctx_eff(from_, to, rule_name, dir, law_map, impure_fns, 
             (xao_proper_list_len(from_) >= (2 if al_eq(hd, sym("match")) else 1)) and
             al_truthy(xao_list_len_eq(from_, xao_proper_list_len(to)))):
             return xao_vstep_match(hd, from_, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        elif (al_eq(hd, sym("if-some")) or al_eq(hd, sym("when-some"))):
+            return xao_t18_vstep_some(hd, from_, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
+        elif (al_eq(hd, sym("if-match")) or al_eq(hd, sym("when-match"))):
+            return xao_t18_vstep_ifmatch(hd, from_, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
         elif (al_eq(hd, sym("cond")) and al_truthy(xao_list_len_eq(from_, xao_proper_list_len(to)))):
             return xao_vstep_cond(from_, to, rule_name, dir, law_map, impure_fns, shadow, int_vars, tctx)
         elif al_eq(hd, sym("while")):

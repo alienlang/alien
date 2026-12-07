@@ -832,6 +832,10 @@ function xafBindPatVars(patNd, bound) {
       const hn = xafSymLow(xafItemNode(head(items)));
       if (al_equal(hn, "quote")) {
         return bound;
+      } else if ((al_equal(hn, ":") && pairp(tail(items)))) {
+        return xafBindPatVars(xafItemNode(head(tail(items))), bound);
+      } else if (al_equal(hn, "record")) {
+        return xafT18BindRecPatVars(tail(items), bound);
       } else {
         return xafBindPatVarsItems(tail(items), bound);
       }
@@ -3791,12 +3795,15 @@ function xafBindPatSpecialsLoop(patNd, bound, names) {
   }
 }
 
-/** Keep formatter-introduced special forms from capturing pattern variables. */
+/** Keep formatter-introduced special forms from capturing pattern variables (including record puns). */
 function xafBindPatSpecials(patNd, bound) {
-  return xafBindPatSpecialsLoop(patNd, bound, ["t", "cond", "and", "or", "->>", "let*"]);
+  return xafT18BindPatPunSpecials(
+    patNd,
+    xafBindPatSpecialsLoop(patNd, bound, ["t", "cond", "and", "or", "->>", "let*"])
+  );
 }
 
-/** Transform `match`/`recv-match` clause guards and bodies with pattern variables added to the bound map. */
+/** Transform `match`/`recv-match` clause patterns (record/type/defaults), guards, and bodies with pattern variables bound. */
 function xafXformMatchCls(cls, bound, flags, acc, anyChg) {
   if ((cls === null)) {
     return [anyChg, reverse(acc)];
@@ -3804,22 +3811,25 @@ function xafXformMatchCls(cls, bound, flags, acc, anyChg) {
     const ci = head(cls);
     const cnd = xafItemNode(ci);
     if ((al_eq(al_at(cnd, 0n), sym("list")) && pairp(al_at(cnd, 1n)) && pairp(tail(al_at(cnd, 1n))))) {
-      const patNd = xafItemNode(head(al_at(cnd, 1n)));
+      const patIt = head(al_at(cnd, 1n));
+      const patNd = xafItemNode(patIt);
       const b1 = xafBindPatSpecials(patNd, bound);
       const b2 = (al_truthy(al_at(flags, 4n)) ? xafBindPatVars(patNd, b1) : b1);
       const rest = tail(al_at(cnd, 1n));
+      const [pchg, patNd2] = xafT18XformPat(patNd, bound, flags);
+      const patIt2 = (al_truthy(pchg) ? xafItemWithNode(patIt, patNd2) : patIt);
       if ((al_equal(xafSymLow(xafItemNode(head(rest))), ":when") &&
         pairp(tail(rest)) &&
         pairp(tail(tail(rest))))) {
         const [chg1, g2] = xafXformNode(xafItemNode(head(tail(rest))), b2, flags);
         const [chg2, bd2] = xafXformItems(tail(tail(rest)), b2, flags);
-        const chg = (al_truthy(chg1) ? chg1 : chg2);
+        const chg = (al_truthy(pchg) ? pchg : (al_truthy(chg1) ? chg1 : chg2));
         const ci2 = (
           al_truthy(chg)
             ? xafItemWithNode(
               ci,
               xafMkListNode(
-                cons(head(al_at(cnd, 1n)), cons(head(rest), cons(xafItemWithNode(head(tail(rest)), g2), bd2))),
+                cons(patIt2, cons(head(rest), cons(xafItemWithNode(head(tail(rest)), g2), bd2))),
                 al_at(cnd, 2n)
               )
             )
@@ -3827,12 +3837,9 @@ function xafXformMatchCls(cls, bound, flags, acc, anyChg) {
         );
         return xafXformMatchCls(tail(cls), bound, flags, cons(ci2, acc), (al_truthy(anyChg) ? anyChg : chg));
       } else {
-        const [chg, bd2] = xafXformItems(rest, b2, flags);
-        const ci2 = (
-          al_truthy(chg)
-            ? xafItemWithNode(ci, xafMkListNode(cons(head(al_at(cnd, 1n)), bd2), al_at(cnd, 2n)))
-            : ci
-        );
+        const [chg0, bd2] = xafXformItems(rest, b2, flags);
+        const chg = (al_truthy(pchg) ? pchg : chg0);
+        const ci2 = (al_truthy(chg) ? xafItemWithNode(ci, xafMkListNode(cons(patIt2, bd2), al_at(cnd, 2n))) : ci);
         return xafXformMatchCls(tail(cls), bound, flags, cons(ci2, acc), (al_truthy(anyChg) ? anyChg : chg));
       }
     } else {
@@ -4426,8 +4433,18 @@ function xafXformNodeInner(nd, bound, flags) {
             {
               if (al_equal(hn, "if")) {
                 return xafXformIfForm(nd, bound, flags);
+              } else if ((al_equal(hn, "if-some") || al_equal(hn, "if-match"))) {
+                return xafT18XformForm(nd, hn, items, bound, flags);
               } else if ((al_equal(hn, "impl") && ((bound.get(hn) ?? null) === null) && (xafListLen(items) >= 2n))) {
                 return xafXformTraitImplForm(nd, hn, items, bound, flags);
+              } else {
+                return xafXformCallDefault(nd, items, bound, flags);
+              }
+            }
+            case 119n:
+            {
+              if ((al_equal(hn, "when-some") || al_equal(hn, "when-match"))) {
+                return xafT18XformForm(nd, hn, items, bound, flags);
               } else {
                 return xafXformCallDefault(nd, items, bound, flags);
               }

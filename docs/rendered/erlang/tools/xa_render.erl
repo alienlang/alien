@@ -149,7 +149,7 @@ xar_run_render_file(Opts) ->
                     WantStats = maps:get("stats", Opts, nil),
                     Tr = al_try(fun() -> {values, Out, Df, St, Ef, Lines} = case (Lang =:= "compact") of
         true -> xar_render_compact_src(Src, al_cdr(Pres), Opts);
-        false -> xar_render_program_src(Src, al_cdr(Pres), Lang, WantAnn)
+        false -> xar_render_program_src(Src, xar_t18c_erase_forms(al_cdr(Pres), nil), Lang, WantAnn)
     end,
     al_vec([Out, Df, St, Ef, Lines]) end),
                     case (not ((is_tuple(Tr) andalso element(1, Tr) =:= al_vec) andalso (al_at(Tr, 0) =:= ok))) of
@@ -222,8 +222,8 @@ xa_cli_main() ->
                 true -> xar_err(("invalid --st-case index: " ++ Sidx));
                 false ->
                     Idx = al_int(Sidx),
-                    case ((Idx < 1) orelse (Idx > 51)) of
-                        true -> xar_err(("invalid --st-case index (expected 1..51): " ++ Sidx));
+                    case ((Idx < 1) orelse (Idx > 52)) of
+                        true -> xar_err(("invalid --st-case index (expected 1..52): " ++ Sidx));
                         false -> case al_truthy(xar_st_run_one(Idx, al_nth(2, Args))) of
                             true -> 0;
                             false -> 1

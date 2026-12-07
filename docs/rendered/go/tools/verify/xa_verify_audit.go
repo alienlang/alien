@@ -3405,6 +3405,8 @@ func xanPatCollectVars(pat any, vmap any, smap any, seen any, ctx any) any {
 		hd := alHead(pat)
 		if (alEq(hd, alSym("quote")) || alEq(hd, alSym("__xa_vec_lit")) || alEq(hd, alSym("__xan_float"))) {
 			return alCons(true, seen)
+		} else if alTruthy(xanT18aPatHeadP(hd)) {
+			return xanPatCollectVarsList(alTail(pat), vmap, smap, seen, ctx)
 		} else if alEq(hd, alSym("or")) {
 			if (alTail(pat) == nil) {
 				return xanErrCat("Match error: empty (or) pattern in ", ctx)
@@ -3529,6 +3531,8 @@ func xanPatCheckOrAlts(alts any, vmap any, smap any, outerSeen any, ctx any, ref
 func xanPatIrrefutableP(pat any, vmap any) any {
 	if alEq(pat, alSym("_")) {
 		return true
+	} else if alEq(pat, alSym("__xt18a_end")) {
+		return nil
 	} else if alTruthy(xanNameSymP(pat)) {
 		return (!(alHas(vmap, pat) && (alAt(alGet(vmap, pat), 2) == nil)))
 	} else {
@@ -3687,7 +3691,10 @@ func xanExpandMatchClauses(cls any, acc any) any {
 		if (alAt(sr, 0) == nil) {
 			return alCons(nil, "Match error: malformed match clause")
 		} else {
-			return xanExpandMatchClauses(alTail(cls), xanExpandOrItems(alAt(sr, 1), alAt(sr, 2), nil, acc))
+			return xanExpandMatchClauses(
+				alTail(cls),
+				xanExpandOrItems(alAt(sr, 1), xanT18aRealGuardP(alAt(sr, 2), alAt(sr, 3)), nil, acc),
+			)
 		}
 	}
 }
@@ -4509,6 +4516,8 @@ func xanAuditExpr(expr any, bnd any, ctx any, allowed any, effects any, dmap any
 			return alCons(nil, alCat("Purity violation in ", ctx, ": non-symbol call head"))
 		} else if (alEq(hd, alSym("quote")) || alEq(hd, alSym("__xa_vec_lit")) || alEq(hd, alSym("__xan_float"))) {
 			return alCons(true, nil)
+		} else if alTruthy(xanT18aExprHeadP(hd)) {
+			return xanAuditExprList(alTail(expr), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx)
 		} else if alTruthy(xanImpureOpP(hd)) {
 			return alCons(nil, alCat("Purity violation in ", ctx, ": forbidden impure form (", alStr(hd), " ...)"))
 		} else if alHas(bnd, hd) {
@@ -4602,24 +4611,30 @@ func xanAuditExpr(expr any, bnd any, ctx any, allowed any, effects any, dmap any
 					func() any {
 						hasAdt := xanItemsHasAdtP(items, vmap)
 						return xanLetOk(
-							exr(
-								xanCheckMatchExhaust(
-									items,
-									hasAdt,
-									nil,
-									nil,
-									nil,
-									nil,
-									nil,
-									nil,
-									nil,
-									map[any]any{},
-									true,
-									dmap,
-									vmap,
-									ctx,
-								),
-							)(),
+							(exr(
+								func() any {
+									if alTruthy(xanT18aTypedClsP(alTail(alTail(expr)))) {
+										return alCons(true, nil)
+									} else {
+										return xanCheckMatchExhaust(
+											items,
+											hasAdt,
+											nil,
+											nil,
+											nil,
+											nil,
+											nil,
+											nil,
+											nil,
+											map[any]any{},
+											true,
+											dmap,
+											vmap,
+											ctx,
+										)
+									}
+								}(),
+							))(),
 							xanAuditMatchClauses(alTail(alTail(expr)), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx),
 						)
 					}(),

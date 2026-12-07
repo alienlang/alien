@@ -54,13 +54,13 @@ function al_vec_ref(v: any, i: any): any { // negative i counts from the end; ou
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /**
- * Lowercased head name of a record type form (`"record"` or `"!record"`), else nil, so callers can test a raw
+ * Lowercased head name of a record type form (`"record"`, `"!record"` or the Wave-T18 borrow `"&record"`), else nil, so callers can test a raw
  * annotation without parsing it.
  */
 export function xaRecHeadName(typ: unknown): unknown {
   if ((pairp(typ) && symbolp(head(typ)) && (!(head(typ) === null)))) {
     const s = stringDowncase(al_str(head(typ)));
-    if ((al_equal(s, "record") || al_equal(s, "!record"))) {
+    if ((al_equal(s, "record") || al_equal(s, "!record") || al_equal(s, "&record"))) {
       return s;
     } else {
       return null;
@@ -70,7 +70,7 @@ export function xaRecHeadName(typ: unknown): unknown {
   }
 }
 
-/** True when a raw type annotation is a `(record ...)` or `(!record ...)` form. */
+/** True when a raw type annotation is a `(record ...)`, `(!record ...)` or `(&record ...)` form. */
 export function xaRecTypeP(typ: unknown): unknown {
   return al_bool((!(xaRecHeadName(typ) === null)));
 }

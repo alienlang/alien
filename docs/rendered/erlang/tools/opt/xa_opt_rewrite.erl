@@ -684,9 +684,11 @@ xao_opt_case_clauses(Clauses, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVar
 % -spec xao_opt_pattern_clause(any(), any(), any(), integer(), integer(), any(), any(), any(), boolean(), any(), any()) -> any().
 xao_opt_pattern_clause(Cl, Scrut, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, HasSetq, Epset, ScrutK) ->
     {values, Pat, HasG, Guard, Body, Wkw} = xao_split_match_clause(Cl),
+    {values, Opat, Ok0, ChgP, Pcerts} = xao_t18_opt_pat(Pat, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, HasSetq, Epset),
+    IvD = xao_drop_setq_iv_list(xao_t18_collect_pat_dflts(Pat, nil), HasSetq, IntVars),
     Pvars = xao_collect_match_pat_vars(Pat, nil),
     Csh = xao_shadow_add_syms(Pvars, Shadow),
-    Civ = xao_match_clause_iv(Pat, Scrut, ScrutK, Shadow, IntVars, Epset),
+    Civ = xao_match_clause_iv(Pat, Scrut, ScrutK, Shadow, IvD, Epset),
     case al_truthy(HasG) of
         true ->
             {values, Og, _Gs, Ok1, Chg1, Gpc} = xao_optimize_expr_rec(Guard, Laws, MaxIters, NodeCap, ImpureFns, Csh, Civ, HasSetq, Epset),
@@ -706,7 +708,15 @@ xao_opt_pattern_clause(Cl, Scrut, Laws, MaxIters, NodeCap, ImpureFns, Shadow, In
                 true,
                 nil
             ),
-            {values, [Pat | [Wkw | al_cons(Og, Obody)]], case al_truthy(Ok1) of true -> Ok2; false -> nil end, case Chg1 of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Chg2 end, al_cons(Gpc, Bcerts)};
+            {values, [Opat | [Wkw | al_cons(Og, Obody)]], case al_truthy(Ok0) of
+    true ->
+        case al_truthy(Ok1) of true -> Ok2; false -> nil end;
+    false -> nil
+end, case ChgP of
+    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+    _ ->
+        case Chg1 of AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2; _ -> Chg2 end
+end, xao_append_fast(Pcerts, al_cons(Gpc, Bcerts))};
         false ->
             {values, Obody0, Ok, Chg0, Bcerts_1} = xao_opt_expr_list(
                 Body,
@@ -724,7 +734,7 @@ xao_opt_pattern_clause(Cl, Scrut, Laws, MaxIters, NodeCap, ImpureFns, Shadow, In
                 nil
             ),
             Obody_1 = xao_guardless_body_fix(Body, Obody0),
-            Chg = case al_truthy(Chg0) of
+            ChgB = case al_truthy(Chg0) of
                 true ->
                     ((Obody_1 =:= Obody0) orelse (not (Obody_1 =:= Body)));
                 false -> nil
@@ -733,7 +743,7 @@ xao_opt_pattern_clause(Cl, Scrut, Laws, MaxIters, NodeCap, ImpureFns, Shadow, In
                 true -> Bcerts_1;
                 false -> al_cons(nil, al_cdr(Bcerts_1))
             end,
-            {values, al_cons(Pat, Obody_1), Ok, Chg, Bcerts1}
+            {values, al_cons(Opat, Obody_1), case al_truthy(Ok0) of true -> Ok; false -> nil end, case ChgP of AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3; _ -> ChgB end, xao_append_fast(Pcerts, Bcerts1)}
     end.
 
 %% Optimize a receive timeout before its body so assignments in the timeout invalidate body type facts.
@@ -1181,121 +1191,127 @@ end, nil, Ok_2, Chg_2, case al_truthy(Chg_2) of
     true -> Cpc_3;
     false -> nil
 end};
-                                                                    false -> case ((Hd =:= module) orelse (Hd =:= import)) of
-                                                                        true -> {values, Expr, nil, true, nil, nil};
-                                                                        false -> case (Hd =:= while) of
-                                                                            true -> IvW = xao_drop_setq_iv_list(al_cdr(Expr), HasSetq, IntVars),
-                                                                            {values, Oargs_1, Ok_3, Chg_3, Certs} = xao_opt_expr_list(
-                                                                                al_cdr(Expr),
-                                                                                Laws,
-                                                                                MaxIters,
-                                                                                NodeCap,
-                                                                                ImpureFns,
-                                                                                Shadow,
-                                                                                IvW,
-                                                                                HasSetq,
-                                                                                Epset,
-                                                                                nil,
-                                                                                nil,
-                                                                                true,
-                                                                                nil
-                                                                            ),
-                                                                            {values, case al_truthy(Chg_3) of
+                                                                    false -> case ((Hd =:= 'if-some') orelse (Hd =:= 'when-some')) of
+                                                                        true -> xao_t18_opt_some(Hd, Expr, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, HasSetq, Epset);
+                                                                        false -> case ((Hd =:= 'if-match') orelse (Hd =:= 'when-match')) of
+                                                                            true -> xao_t18_opt_ifmatch(Hd, Expr, Laws, MaxIters, NodeCap, ImpureFns, Shadow, IntVars, HasSetq, Epset);
+                                                                            false -> case ((Hd =:= module) orelse (Hd =:= import)) of
+                                                                                true -> {values, Expr, nil, true, nil, nil};
+                                                                                false -> case (Hd =:= while) of
+                                                                                    true -> IvW = xao_drop_setq_iv_list(al_cdr(Expr), HasSetq, IntVars),
+                                                                                    {values, Oargs_1, Ok_3, Chg_3, Certs} = xao_opt_expr_list(
+                                                                                        al_cdr(Expr),
+                                                                                        Laws,
+                                                                                        MaxIters,
+                                                                                        NodeCap,
+                                                                                        ImpureFns,
+                                                                                        Shadow,
+                                                                                        IvW,
+                                                                                        HasSetq,
+                                                                                        Epset,
+                                                                                        nil,
+                                                                                        nil,
+                                                                                        true,
+                                                                                        nil
+                                                                                    ),
+                                                                                    {values, case al_truthy(Chg_3) of
     true -> al_cons(while, Oargs_1);
     false -> Expr
 end, nil, Ok_3, Chg_3, case al_truthy(Chg_3) of
     true -> al_vec([opaque, Certs]);
     false -> nil
 end};
-                                                                            false -> case ((Hd =:= progn) orelse
-                                                                                (Hd =:= 'with-arena') orelse
-                                                                                (Hd =:= 'catch-return') orelse
-                                                                                (Hd =:= 'return-val')) of
-                                                                                true -> {values, Oargs_2, Ok_4, Chg_4, Certs_1} = xao_opt_expr_list(
-                                                                                    al_cdr(Expr),
-                                                                                    Laws,
-                                                                                    MaxIters,
-                                                                                    NodeCap,
-                                                                                    ImpureFns,
-                                                                                    Shadow,
-                                                                                    IntVars,
-                                                                                    HasSetq,
-                                                                                    Epset,
-                                                                                    nil,
-                                                                                    nil,
-                                                                                    true,
-                                                                                    nil
-                                                                                ),
-                                                                                {values, case al_truthy(Chg_4) of
+                                                                                    false -> case ((Hd =:= progn) orelse
+                                                                                        (Hd =:= 'with-arena') orelse
+                                                                                        (Hd =:= 'catch-return') orelse
+                                                                                        (Hd =:= 'return-val')) of
+                                                                                        true -> {values, Oargs_2, Ok_4, Chg_4, Certs_1} = xao_opt_expr_list(
+                                                                                            al_cdr(Expr),
+                                                                                            Laws,
+                                                                                            MaxIters,
+                                                                                            NodeCap,
+                                                                                            ImpureFns,
+                                                                                            Shadow,
+                                                                                            IntVars,
+                                                                                            HasSetq,
+                                                                                            Epset,
+                                                                                            nil,
+                                                                                            nil,
+                                                                                            true,
+                                                                                            nil
+                                                                                        ),
+                                                                                        {values, case al_truthy(Chg_4) of
     true -> al_cons(Hd, Oargs_2);
     false -> Expr
 end, nil, Ok_4, Chg_4, case al_truthy(Chg_4) of
     true -> al_vec([opaque, Certs_1]);
     false -> nil
 end};
-                                                                                false -> case ((Hd =:= setq) andalso al_truthy(xao_list_len_eq_fast(Expr, 3))) of
-                                                                                    true -> {values, Ov, Vsteps, Ok_5, Chg_5, Vpc} = xao_optimize_expr_rec(
-                                                                                        al_nth(2, Expr),
-                                                                                        Laws,
-                                                                                        MaxIters,
-                                                                                        NodeCap,
-                                                                                        ImpureFns,
-                                                                                        Shadow,
-                                                                                        IntVars,
-                                                                                        HasSetq,
-                                                                                        Epset
-                                                                                    ),
-                                                                                    {values, case al_truthy(Chg_5) of
+                                                                                        false -> case ((Hd =:= setq) andalso al_truthy(xao_list_len_eq_fast(Expr, 3))) of
+                                                                                            true -> {values, Ov, Vsteps, Ok_5, Chg_5, Vpc} = xao_optimize_expr_rec(
+                                                                                                al_nth(2, Expr),
+                                                                                                Laws,
+                                                                                                MaxIters,
+                                                                                                NodeCap,
+                                                                                                ImpureFns,
+                                                                                                Shadow,
+                                                                                                IntVars,
+                                                                                                HasSetq,
+                                                                                                Epset
+                                                                                            ),
+                                                                                            {values, case al_truthy(Chg_5) of
     true -> [setq, al_car(al_cdr(Expr)), Ov];
     false -> Expr
 end, nil, Ok_5, Chg_5, case al_truthy(Chg_5) of
     true -> al_vec([opaque, [Vpc]]);
     false -> nil
 end};
-                                                                                    false -> case (Hd =:= defvar) of
-                                                                                        true -> {values, Expr, nil, true, nil, nil};
-                                                                                        false -> case maps:is_key(Hd, Shadow) of
-                                                                                            true -> {values, Oargs0, Ok_6, Chg0, Certs0} = xao_opt_expr_list(
-                                                                                                al_cdr(Expr),
-                                                                                                Laws,
-                                                                                                MaxIters,
-                                                                                                NodeCap,
-                                                                                                ImpureFns,
-                                                                                                Shadow,
-                                                                                                IntVars,
-                                                                                                HasSetq,
-                                                                                                Epset,
-                                                                                                nil,
-                                                                                                nil,
-                                                                                                true,
-                                                                                                nil
-                                                                                            ),
-                                                                                            Oargs_3 = xao_keep_vec_tag(Hd, al_cdr(Expr), Oargs0),
-                                                                                            Chg_6 = case al_truthy(Chg0) of true -> (not (Oargs_3 =:= al_cdr(Expr))); false -> nil end,
-                                                                                            Certs_2 = case (Oargs_3 =:= Oargs0) of
-                                                                                                true -> Certs0;
-                                                                                                false -> al_cons(nil, al_cdr(Certs0))
-                                                                                            end,
-                                                                                            {values, case al_truthy(Chg_6) of
+                                                                                            false -> case (Hd =:= defvar) of
+                                                                                                true -> {values, Expr, nil, true, nil, nil};
+                                                                                                false -> case maps:is_key(Hd, Shadow) of
+                                                                                                    true -> {values, Oargs0, Ok_6, Chg0, Certs0} = xao_opt_expr_list(
+                                                                                                        al_cdr(Expr),
+                                                                                                        Laws,
+                                                                                                        MaxIters,
+                                                                                                        NodeCap,
+                                                                                                        ImpureFns,
+                                                                                                        Shadow,
+                                                                                                        IntVars,
+                                                                                                        HasSetq,
+                                                                                                        Epset,
+                                                                                                        nil,
+                                                                                                        nil,
+                                                                                                        true,
+                                                                                                        nil
+                                                                                                    ),
+                                                                                                    Oargs_3 = xao_keep_vec_tag(Hd, al_cdr(Expr), Oargs0),
+                                                                                                    Chg_6 = case al_truthy(Chg0) of true -> (not (Oargs_3 =:= al_cdr(Expr))); false -> nil end,
+                                                                                                    Certs_2 = case (Oargs_3 =:= Oargs0) of
+                                                                                                        true -> Certs0;
+                                                                                                        false -> al_cons(nil, al_cdr(Certs0))
+                                                                                                    end,
+                                                                                                    {values, case al_truthy(Chg_6) of
     true -> al_cons(Hd, Oargs_3);
     false -> Expr
 end, nil, Ok_6, Chg_6, case al_truthy(Chg_6) of
     true -> al_vec([opaque, Certs_2]);
     false -> nil
 end};
-                                                                                            false -> xao_opt_rec_app(
-                                                                                                Hd,
-                                                                                                Expr,
-                                                                                                Laws,
-                                                                                                MaxIters,
-                                                                                                NodeCap,
-                                                                                                ImpureFns,
-                                                                                                Shadow,
-                                                                                                IntVars,
-                                                                                                HasSetq,
-                                                                                                Epset,
-                                                                                                RootK
-                                                                                            )
+                                                                                                    false -> xao_opt_rec_app(
+                                                                                                        Hd,
+                                                                                                        Expr,
+                                                                                                        Laws,
+                                                                                                        MaxIters,
+                                                                                                        NodeCap,
+                                                                                                        ImpureFns,
+                                                                                                        Shadow,
+                                                                                                        IntVars,
+                                                                                                        HasSetq,
+                                                                                                        Epset,
+                                                                                                        RootK
+                                                                                                    )
+                                                                                                end
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end

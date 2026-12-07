@@ -3096,7 +3096,7 @@ func xaRwNeedLoop(kind any, xs any, stk any, mode any) any {
 				return true
 			}
 		} else if alEqual(kind, 3) {
-			if pairp(x) {
+			if (pairp(x) && (xaMpatRichP(alHead(x)) == nil)) {
 				return xaRwNeedLoop(0, alTail(x), xaRwNeedPush(3, rest, stk), mode)
 			} else {
 				return true
@@ -3249,6 +3249,8 @@ func xaStrictCheckRawTypeLoop(stk any, st0 any, ctx any, what any) any {
 		rem := alTail(stk)
 		if (t0 == nil) {
 			return xaStrictCheckRawTypeLoop(rem, st0, ctx, what)
+		} else if alTruthy(xaBorTypeP(t0)) {
+			return xaStrictCheckRawTypeLoop(alCons(xaBorErase(t0), rem), st0, ctx, what)
 		} else if (!(xaEffTokenName(t0) == nil)) {
 			return xaStrictCheckRawTypeLoop(rem, st0, ctx, what)
 		} else if symbolp(t0) {

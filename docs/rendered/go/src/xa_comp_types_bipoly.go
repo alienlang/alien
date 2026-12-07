@@ -4020,8 +4020,9 @@ func xaGtypChkClaimArg(ta any, tk any, state any, dyn any) any {
 // `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
 // fills: `nil` fills nothing, a literal `(list e1 ... en)` fills them in order (each element typed on its own), a
 // `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
-// recorded element types may put any of them anywhere, a union or `(? L)` may be any of its lists, and any other list
-// holds elements of unknown type.
+// recorded element types may put any of them anywhere, an element-less one owing obligations (slot 3) may put any of
+// them or an unknown value anywhere, a union or `(? L)` may be any of its lists, and any other list holds elements of
+// unknown type.
 func xaGtypChkApplyRestClaims(lt any, lo any, ps any, env any, state any, dyn any) any {
 	if ((ps == nil) || alEqual(lt, "nil")) {
 		return dyn
@@ -4058,6 +4059,8 @@ func xaGtypChkApplyRestClaims(lt any, lo any, ps any, env any, state any, dyn an
 		alEqual(nth(1, lt), "list") &&
 		pairp(xaNthSafe(2, lt))) {
 		return xaGtypChkApplySameClaims(nth(2, lt), ps, state, dyn)
+	} else if (pairp(lt) && alEqual(alHead(lt), "h") && pairp(xaGtypHetObl(lt))) {
+		return xaGtypChkApplySameClaims(alCons(nil, xaGtypHetObl(lt)), ps, state, dyn)
 	} else {
 		return xaGtypChkApplySameClaims([]any{nil}, ps, state, dyn)
 	}

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2384,9 +2384,21 @@ pub fn xa_mac_subst_sym_cont(val: Val, target: Val, rep: Val, kstk: Val) -> Val 
     }
 }
 
-/// Main `match` macro expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
+/// Main `match` macro expander: typed matches and arms with record or type patterns go to `xa-mpat-expand-match`;
+/// every other match expands exactly as before through `xa-mac-expand-match-base`.
+pub fn xa_mac_expand_match(scrut: Val, clauses: Val, stbl: Val, gid: Val) -> Val {
+    let scls = xa_mac_split_all_clauses(clauses, None);
+    let kind = xa_mpat_match_kind(scls, stbl);
+    if kind.is_none() {
+        xa_mac_expand_match_base(scrut, xa_mpat_desyn_clauses(clauses, None), stbl, gid)
+    } else {
+        xa_mpat_expand_match(scrut, scls, stbl, gid, kind)
+    }
+}
+
+/// Untyped `match` expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
 /// or `if` chain.
-pub fn xa_mac_expand_match(scrut: Val, clauses: Val, stbl0: Val, gid0: Val) -> Val {
+pub fn xa_mac_expand_match_base(scrut: Val, clauses: Val, stbl0: Val, gid0: Val) -> Val {
     let scls0 = xa_mac_split_all_clauses(clauses, None);
     let adt = xa_mac_adt_detect(clauses, stbl0);
     let allow_adt = (if (!adt.is_none()) { true } else { xa_mac_has_any_adt_p(clauses, stbl0) });
@@ -2504,6 +2516,7 @@ pub fn xa_mac_rw_bnd_type_in(b: Val, stbl: Val) -> Val {
                 }
             };
             let _chk = xa_norm_type_val_in(rawt, stbl, None, fntp, true);
+            let _bchk = xa_bor_chk_not_here(rawt);
             let utyp = (if al_truthy(&(xa_type_is_unique_p(rawt))) { xa_type_unique_base(rawt) } else { None });
             cons(utyp, rawt)
         }
@@ -3276,7 +3289,11 @@ pub fn xa_mac_thread_bad_head_p(hn: Val) -> Val {
         "quasiquote",
         "unquote",
         "unquote-splicing",
-        "defmacro"
+        "defmacro",
+        "if-some",
+        "when-some",
+        "if-match",
+        "when-match"
     )
 }
 

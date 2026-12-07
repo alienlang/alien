@@ -1,0 +1,5 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 Pillar A: A typed binder is checked at every placement, also inside later initializers.
+(def f ((a (? i64)) (b (? (vec i64)))) -> i64
+  (if-some (((x i64) a) ((w (vec i64)) (if (> x 0) b nil))) (+ x (len w)) 0))
+(def main () (list (f 1 (vec 1 2)) (f -1 (vec 1)) (f nil nil)))

@@ -21,10 +21,6 @@
   ;; Pure helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; True when every byte is printable ASCII.
-  (def- ascii-p ((x str) (i i64)) -> bool
-    (or (fx>= i (len x)) (and (fx>= (byte x i) 32) (fx<= (byte x i) 126) (ascii-p x (fx+ i 1)))))
-
   ;; ASCII lower-case for case-fold collision checks.
   (def- fold ((x str)) -> str
     (string-downcase x))
@@ -73,8 +69,10 @@
       (if (fold-collision-p rels (map)) (vec nil (map) (list "ERR_PATH: case-fold collision in host tree"))
         (vec t files (reverse report)))
       (let* ((full (car paths)) (rel (if (and (stringp full) (s/starts-with full (cat root "/"))) (sub full (fx+ (len root) 1) (len full)) ""))
-             (st (if (equal rel "") nil (sys-lstat full))))
-        (cond ((or (equal rel "") (not (ascii-p rel 0)) (not (v/os-vfs-rel-p rel)))
+             (mounted (cat "/host/" rel))
+             (canonical (v/os-vfs-canon-p mounted))
+             (st (if canonical (sys-lstat full) nil)))
+        (cond ((not canonical)
                (load-loop (cdr paths) root files rels total (cons (cat "skipped non-canonical or non-ASCII name") report)))
               ((or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768)))
                (load-loop (cdr paths) root files rels total (cons (cat "skipped non-regular " rel) report)))
@@ -84,7 +82,7 @@
               (t (let ((rd (xa-try (lambda () (read-file full)))))
                    (if (not (eq (at rd 0) 'ok))
                      (load-loop (cdr paths) root files rels total (cons (cat "skipped unreadable " rel) report))
-                     (load-loop (cdr paths) root (put files (cat "/host/" rel) (at rd 1)) (cons rel rels) (fx+ total (len (at rd 1))) report))))))))
+                     (load-loop (cdr paths) root (put files mounted (at rd 1)) (cons rel rels) (fx+ total (len (at rd 1))) report))))))))
 
   ;; Resolve `root` and load its files: `#(ok canonical-root files-map report)`.
   (def os-host-load ((root str)) -> (vec any) (!fs-ro !try)

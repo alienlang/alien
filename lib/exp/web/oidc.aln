@@ -592,9 +592,9 @@
         nil
         (cons d1 d2))))
 
-  ;; True iff alg names an HMAC (shared-secret) algorithm.
+  ;; True iff alg names an HMAC (shared-secret) algorithm, case-insensitively so "hs256" cannot pass as asymmetric.
   (def- hmac-alg-p ((alg str)) -> bool
-    (and (fx>= (len alg) 2) (equal (sub alg 0 2) "HS")))
+    (and (fx>= (len alg) 2) (equal (wt/ascii-lower (sub alg 0 2)) "hs")))
 
   ;; Count HMAC algorithms in an allow-list; also rejects "none" and empty names by returning -1.
   (def- algs-hmac-count ((xs (list str)) (acc i64)) -> i64

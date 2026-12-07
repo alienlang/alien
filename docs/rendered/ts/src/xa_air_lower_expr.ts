@@ -788,13 +788,17 @@ export function xaAirLUniqSymBase(e: unknown, env: unknown, st: unknown): unknow
   }
 }
 
-/** Builtins always allocating a fresh container, mapped to its kind, else nil. */
+/**
+ * Builtins always allocating a fresh container (any even-arity `map` literal, as xa-uq-fresh-prod-type), mapped to its
+ * kind, else nil.
+ */
 export function xaAirLUniqFreshBase(bn: unknown, argc: unknown): unknown {
   if (((argc === 1n) && al_equal(bn, "strbuf-new"))) {
     return "strbuf";
   } else if ((al_equal(bn, "vec") || ((argc === 2n) && al_equal(bn, "vec-make")))) {
     return "vec";
-  } else if (((al_equal(bn, "make-map") || al_equal(bn, "map")) && (argc === 0n))) {
+  } else if (((al_equal(bn, "make-map") && (argc === 0n)) ||
+    (al_equal(bn, "map") && (al_mod(argc, 2n) === 0n)))) {
     return "map";
   } else if ((((argc === 2n) && (al_equal(bn, "i64-vec-make") || al_equal(bn, "ffi-read-i64-vec"))) ||
     ((argc === 1n) && al_equal(bn, "i64-vec-from-list")))) {
@@ -893,8 +897,8 @@ export function xaAirLUniqUpdIdx(bn: unknown, argc: unknown): unknown {
 /**
  * Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
  * fresh-container builtin, a direct call of a `!T`-returning module function, an update chain on one, or an
- * `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every value arm yields that kind (the uniqueness checker's
- * `ufresh` join, where each arm consumes its owner, so no live binding can observe the joined value); else nil.
+ * `if`/`cond`/`case`/`progn`/`let`/`let*`/`mv-let` join (an ADT `match` expansion included) whose every value arm
+ * yields that kind (the uniqueness checker's `ufresh` join, where each arm consumes its owner); else nil.
  */
 export function xaAirLUniqExprBase(e: unknown, env: unknown, st: unknown): unknown {
   return xaAirLUniqWalk([cons(e, null)], null, env, st);

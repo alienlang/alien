@@ -2096,6 +2096,7 @@ fn xal_check_pure_regular_call(hd: Val, expr: Val, bnd: Val, rem: Val, ctx: Val,
     } else if (al_truthy(&(xal_pure_special_p(hd))) ||
         al_truthy(&(xal_pure_builtin_p(hd))) ||
         al_truthy(&(xal_t18_contract_head_p(hd))) ||
+        al_truthy(&(xal_t18a_expr_head_p(hd))) ||
         ((!allowed.is_none()) && allowed.contains_key(hd))) {
         if al_truthy(&(xal_proper_list_p(tail(expr)))) {
             xal_check_expr_pure_loop(xal_pure_push(reverse(tail(expr)), bnd, rem), ctx, allowed, effects, vmap, tmap, epset)

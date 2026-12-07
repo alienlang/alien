@@ -2034,6 +2034,7 @@
                  (null bad-ver)))
              (xao-st-test-t12 laws tmp-dir)
              (xao-st-test-t15 laws)
+             (xao-st-test-t18 laws)
              (xao-st-finish-lean-chain chain certs)))
          (ms (xao-format-ms (- (sys-time-ns) t0))))
     (progn

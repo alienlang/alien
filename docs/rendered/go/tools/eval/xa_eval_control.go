@@ -1469,6 +1469,10 @@ func xaeMatchPat(pat any, val any, lenv any, genv any) any {
 			}
 		} else if alEq(hd, alSym("or")) {
 			return xaeMatchOrPats(pargs, val, lenv, genv)
+		} else if alTruthy(xaeT18RecPatP(pat)) {
+			return xaeT18MatchRecord(pat, val, lenv, genv)
+		} else if alTruthy(xaeT18TyPatP(pat)) {
+			return xaeT18MatchType(pat, val, lenv, genv)
 		} else {
 			return xaeMatchConstructor(hd, pargs, val, lenv, genv)
 		}
@@ -1530,6 +1534,10 @@ func xaePatCheckDups(pat any, genv any, seen any) any {
 			}
 		} else if alEq(hd, alSym("or")) {
 			return xaePatCheckDupsOr(pargs, genv, seen, seen)
+		} else if alTruthy(xaeT18RecPatP(pat)) {
+			return xaeT18PatDupsRec(pat, genv, seen)
+		} else if alTruthy(xaeT18TyPatP(pat)) {
+			return xaePatCheckDups(alHead(xaeT18ParseTyPat(pat)), genv, seen)
 		} else {
 			return xaePatCheckDupsList(pargs, genv, seen)
 		}
@@ -1556,6 +1564,14 @@ func xaePatOrVars(pat any, genv any, acc any) any {
 		return acc
 	} else if (alEq(alHead(pat), alSym("quote")) || alEq(alHead(pat), alSym("__xa_vec_lit"))) {
 		return acc
+	} else if alTruthy(xaeT18RecPatP(pat)) {
+		return xaeT18PatOrVarsRec(pat, genv, acc)
+	} else if alTruthy(xaeT18TyPatP(pat)) {
+		if pairp(alTail(pat)) {
+			return xaePatOrVars(alHead(alTail(pat)), genv, acc)
+		} else {
+			return acc
+		}
 	} else if alEq(alHead(pat), alSym("or")) {
 		if pairp(alTail(pat)) {
 			return xaePatOrVars(alHead(alTail(pat)), genv, acc)
@@ -1608,6 +1624,14 @@ func xaePatCheckOrs(pat any, genv any) any {
 		return true
 	} else if (alEq(alHead(pat), alSym("quote")) || alEq(alHead(pat), alSym("__xa_vec_lit"))) {
 		return true
+	} else if alTruthy(xaeT18TyPatP(pat)) {
+		if pairp(alTail(pat)) {
+			return xaePatCheckOrs(alHead(alTail(pat)), genv)
+		} else {
+			return true
+		}
+	} else if alTruthy(xaeT18RecPatP(pat)) {
+		return xaePatCheckOrsList(alTail(xaeT18RecExtractItems(alTail(pat), nil, nil)), genv)
 	} else {
 		if alEq(alHead(pat), alSym("or")) {
 			if ((alTail(pat) == nil) || (xaeProperListLenLoop(alTail(pat), 0) < 0)) {
@@ -1659,8 +1683,8 @@ func xaeSplitMatchClause(cl any) any {
 	}
 }
 
-// Validates all match arms up front for syntax, duplicate binders, and unreachable arms after ADT wildcards.
-func xaeValidateMatchClauses(cls any, genv any, isAdt any) any {
+// Validates all match arms up front for syntax, duplicate binders, T18 patterns, and unreachable arms after ADT wildcards.
+func xaeValidateMatchClauses(cls any, genv any, isAdt any, tpset any) any {
 	if (cls == nil) {
 		return true
 	} else if (!pairp(cls)) {
@@ -1668,13 +1692,17 @@ func xaeValidateMatchClauses(cls any, genv any, isAdt any) any {
 	} else {
 		sc := xaeSplitMatchClause(alHead(cls))
 		pat := alAt(sc, 0)
-		npat := xaeNormTopPat(pat, isAdt)
+		npat := xaeNormTopPat(pat, alEq(isAdt, true))
 		xaePatCheckDups(npat, genv, map[any]any{})
 		xaePatCheckOrs(npat, genv)
-		if (alTruthy(isAdt) && (!(alTruthy(alAt(sc, 1)))) && alEq(npat, alSym("_")) && pairp(alTail(cls))) {
+		xaeT18ValidatePatRt(npat, xaeGenvStructs(genv), tpset, nil)
+		if (alEq(isAdt, true) &&
+			(!(alTruthy(alAt(sc, 1)))) &&
+			alEq(npat, alSym("_")) &&
+			pairp(alTail(cls))) {
 			return xaeRaise("Match error: unreachable arm after wildcard")
 		} else {
-			return xaeValidateMatchClauses(alTail(cls), genv, isAdt)
+			return xaeValidateMatchClauses(alTail(cls), genv, isAdt, tpset)
 		}
 	}
 }
@@ -1696,24 +1724,25 @@ func xaeEvalMatchClausesD(scrut any, cls any, lenv any, genv any, isAdt any, d i
 		hasg := alAt(sc, 1)
 		guard := alAt(sc, 2)
 		body := alAt(sc, 3)
-		res := xaeMatchPat(xaeNormTopPat(pat, isAdt), scrut, lenv, genv)
+		res := xaeMatchPat(xaeNormTopPat(pat, alEq(isAdt, true)), scrut, lenv, genv)
 		if (res == nil) {
 			return xaeEvalMatchClausesD(scrut, alTail(cls), lenv, genv, isAdt, d)
 		} else {
-			mg := func() any { if ((xaeGenvHotRedef(genv) == 0) && alTruthy(xaeLenvHasHotBiP(alTail(res), lenv))) { return alPut(genv, 16, 1) }; return genv }()
+			alenv, ng0 := xaeT18FinishArmD(alTail(res), lenv, genv, d)
+			mg := func() any { if ((xaeGenvHotRedef(ng0) == 0) && alTruthy(xaeLenvHasHotBiP(alenv, lenv))) { return alPut(ng0, 16, 1) }; return ng0 }()
 			if (!alTruthy(hasg)) {
 				if (body == nil) {
 					return alValues(nil, mg)
 				} else {
-					return xaeEvalSeqD(body, alTail(res), mg, d)
+					return xaeEvalSeqD(body, alenv, mg, d)
 				}
 			} else {
-				gv, ng := xaeEvalNtD(guard, alTail(res), mg, d)
+				gv, ng := xaeEvalNtD(guard, alenv, mg, d)
 				if alTruthy(gv) {
 					if (body == nil) {
 						return alValues(nil, ng)
 					} else {
-						return xaeEvalSeqD(body, alTail(res), ng, d)
+						return xaeEvalSeqD(body, alenv, ng, d)
 					}
 				} else {
 					return xaeEvalMatchClausesD(scrut, alTail(cls), lenv, ng, isAdt, d)

@@ -2312,7 +2312,7 @@ xar_render_swift_program_full(Forms0, Annotate, Cases, Docs) ->
         Env0 = xar_sw_env_seed_top_defs(Forms, xar_sw_env_empty(Stbl), Stbl),
         Banner = xar_sw_render_banner(Stats),
         Body = xar_sw_render_top_loop(Forms, Stbl, Annotate, Env0, Docs, "t:", 0, nil, 0, nil),
-        Out = xar_go_fix_utf8((Banner ++ Body)),
+        Out = xar_go_fix_utf8((Banner ++ xar_t18_swift_prelude(Body) ++ Body)),
         al_vec([Out, al_at(Stats, 0), al_at(Stats, 1), al_at(Stats, 2), xar_count_lines(Out)])
     end,
     {values, al_at(R, 0), al_at(R, 1), al_at(R, 2), al_at(R, 3), al_at(R, 4)}.

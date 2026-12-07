@@ -1866,6 +1866,7 @@
        (cond
          ((or (eq hd 'quote) (eq hd '__xa_vec_lit) (eq hd '__xan_float))
           (cons t seen))
+         ((xan-t18a-pat-head-p hd) (xan-pat-collect-vars-list (cdr pat) vmap smap seen ctx))
          ((eq hd 'or)
           (if (null (cdr pat))
             (xan-err-cat "Match error: empty (or) pattern in " ctx)
@@ -1943,6 +1944,7 @@
 (def xan-pat-irrefutable-p (pat vmap)
   (cond
     ((eq pat '_) t)
+    ((eq pat '__xt18a_end) nil)
     ((xan-name-sym-p pat)
      (not (and (has vmap pat) (null (at (get vmap pat) 2)))))
     (t nil)))
@@ -2044,7 +2046,7 @@
       (if (null (at sr 0))
         (cons nil "Match error: malformed match clause")
         (xan-expand-match-clauses (cdr cls)
-          (xan-expand-or-items (at sr 1) (at sr 2) nil acc))))))
+          (xan-expand-or-items (at sr 1) (xan-t18a-real-guard-p (at sr 2) (at sr 3)) nil acc))))))
 
 ;; Return true if every variant of an ADT is present in the covered-variant map.
 (def xan-all-variants-cov-p (vlist cov-map)
@@ -2471,6 +2473,7 @@
           (cons nil (cat "Purity violation in " ctx ": non-symbol call head")))
          ((or (eq hd 'quote) (eq hd '__xa_vec_lit) (eq hd '__xan_float))
           (cons t nil))
+         ((xan-t18a-expr-head-p hd) (xan-audit-expr-list (cdr expr) bnd ctx allowed effects dmap smap vmap tctx))
          ((xan-impure-op-p hd)
           (cons nil (cat "Purity violation in " ctx ": forbidden impure form (" (str hd) " ...)")))
          ((has bnd hd)
@@ -2519,7 +2522,9 @@
             (xan-let-ok ((sr (xan-audit-expr (cadr expr) bnd ctx allowed effects dmap smap vmap tctx))
                          (items (xan-expand-match-clauses (cddr expr) nil)))
               (let ((has-adt (xan-items-has-adt-p items vmap)))
-                (xan-let-ok ((exr (xan-check-match-exhaust items has-adt nil nil nil nil nil nil nil (map) t dmap vmap ctx)))
+                (xan-let-ok ((exr (if (xan-t18a-typed-cls-p (cddr expr))
+                                    (cons t nil)
+                                    (xan-check-match-exhaust items has-adt nil nil nil nil nil nil nil (map) t dmap vmap ctx))))
                   (xan-audit-match-clauses (cddr expr) bnd ctx allowed effects dmap smap vmap tctx))))))
          ((has effects hd)
           (cons nil (cat "Purity violation in " ctx ": pure code cannot call effectful function " (str hd))))

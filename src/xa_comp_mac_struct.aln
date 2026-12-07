@@ -166,9 +166,10 @@
         (xa-mac-has-match-loop rem)
         (let* ((hd (car expr))
                (args (cdr expr)))
-          (if (null (symbolp hd))
-            (xa-mac-has-match-loop (xa-rev-prepend-safe expr rem))
-            (case hd
+          (cond
+            ((null (symbolp hd)) (xa-mac-has-match-loop (xa-rev-prepend-safe expr rem)))
+            ((xa-str-in (str hd) "if-some" "when-some" "if-match" "when-match") t)
+            (t (case hd
               ((match bind recv-match par-let future ->> quasiquote unquote unquote-splicing) t)
               (quote (xa-mac-has-match-loop rem))
               (map (if (xa-mac-even-len-p args) t (xa-mac-has-match-loop (xa-rev-prepend-safe args rem))))
@@ -203,7 +204,7 @@
                       (if (xa-str-has-upper-p raw 1 n)
                         (xa-mac-has-match-str (string-downcase raw) args rem)
                         (xa-mac-has-match-loop (xa-rev-prepend-safe args rem))))
-                     (else (xa-mac-has-match-loop (xa-rev-prepend-safe args rem))))))))))))))
+                     (else (xa-mac-has-match-loop (xa-rev-prepend-safe args rem)))))))))))))))
 
 ;; Checks whether a `defun` signature tail begins with `-> <ret-type>` followed by body forms.
 (def xa-defun-has-ret-p (rest)
@@ -553,7 +554,7 @@
 (def xa-cc-mut-mark-call (pvals pu mut)
   (if (or (null pvals) (null pu))
     mut
-    (let ((mut1 (if (car pu) (xa-cc-mut-mark (car pvals) mut) mut)))
+    (let ((mut1 (if (stringp (car pu)) (xa-cc-mut-mark (car pvals) mut) mut)))
       (xa-cc-mut-mark-call (cdr pvals) (cdr pu) mut1))))
 
 ;; Evaluates a sequence of forms in the contract mutation-provenance scan, forwarding only the final provenance.
@@ -802,7 +803,13 @@
 
 ;; Reuse the affine checker (including lexical shadowing and callee ownership) to detect moves and
 ;; potential in-place mutations in the body.
-(def xa-cc-copy-binds (fname params pu enss body results state)
+(def xa-cc-copy-binds (fname params pu0 enss body results state)
+  (let ((pu (xa-bor-uniq-only pu0)))
+    (xa-cc-copy-binds-u fname params pu enss body results state)))
+
+;; Worker of `xa-cc-copy-binds` over the owned (`!T`) slots only: a `&` borrow parameter is never mutated by its
+;; callee, so a postcondition reading it needs no pre-state copy.
+(def xa-cc-copy-binds-u (fname params pu enss body results state)
   (if (null pu)
     nil
     (let* ((pset (xa-o2-uniq-param-names params pu nil))
@@ -1017,7 +1024,8 @@
                          (pairp (cdr sp))
                          (xa-ref-field-tail-ok-p (cdr (cdr sp))))))
          (error (cat pfx (cat ": invalid field specification in " ctx)))
-         (let ((fnm (string-downcase (str (if (pairp sp) (car sp) sp)))))
+         (let ((fnm (string-downcase (str (if (pairp sp) (car sp) sp))))
+               (_b (if (pairp sp) (xa-bor-chk-not-here (nth 1 sp)) t)))
            (if (not (null (xa-sb-has-p fnm seen)))
              (error (cat pfx (cat ": duplicate field name " (cat fnm (cat " in " ctx)))))
              (xa-mac-validate-fields (cdr fields) pfx ctx (xa-sb-put fnm t seen)))))))))
@@ -1035,7 +1043,7 @@
        (if (not (or (symbolp v) (and (pairp v) (xa-proper-list-p v) (symbolp (car v)))))
          (error (cat "Data error: invalid variant spec in " tname))
          (let ((vname (if (symbolp v) (string-downcase (str v)) (string-downcase (str (car v))))))
-           (if (or (equal vname "nil") (equal vname "t") (equal vname "_"))
+           (if (xa-str-in vname "nil" "t" "_" "record" ":")
              (error (cat "Data error: reserved variant name " vname))
              (let* ((fspecs (if (pairp v) (cdr v) nil))
                     (_fchk (xa-mac-validate-fields fspecs "Data error" (cat tname (cat "/" vname)) nil))
@@ -1066,7 +1074,7 @@
   (cond
     ((or (equal (len nm) 0) (equal (at nm 0) 33) (xa-builtin-type-name-p nm))
      (error (cat pfx (cat ": cannot redefine builtin type " nm))))
-    (t (xa-rec-chk-decl-name nm))))
+    (t (let ((_b (xa-bor-chk-type-name nm))) (xa-rec-chk-decl-name nm)))))
 
 ;; Recognizes builtin names used in compiler-generated struct/ADT helpers that must switch to `__xa_b_*` if shadowed.
 (def xa-mac-shad-bi-p (nm)

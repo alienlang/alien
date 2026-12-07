@@ -26,7 +26,8 @@
   ;; Cache representable physical geometry after checking integer budgets.
   (struct Grid (nx i64) (ny i64) (n i64) (sx f64) (sy f64) (lx f64) (ly f64))
 
-  ;; Construct the geometry only when its complete Fourier Laplacian is representable.
+  ;; Construct the geometry only when its complete Fourier Laplacian is representable. Each axis must keep
+  ;; its fundamental k^2 normal: a subnormal one carries too few bits for the Poisson multipliers k/k^2.
   (def- geometry ((u f64-vec) (nx int) (ny int) (lx f64) (ly f64) (lim Limit)) -> (r/Result Grid str)
     (if (not (and (e/spde-shape? nx ny lim) (fixnump ny) (fx>= ny 4) (e/spde-period? lx) (e/spde-period? ly)))
       (r/Err "spectral PDE: invalid rectangular grid or domain")
@@ -34,7 +35,7 @@
              (sx (f64/ 6.283185307179586 lx)) (sy (f64/ 6.283185307179586 ly))
              (kx (f64* sx (f64 (fx/ w 2)))) (ky (f64* sy (f64 (fx/ h 2)))))
         (if (and (fx= n (len u)) (e/spde-finite-vector? u)
-                 (f64> (f64* sx sx) 0.0) (f64> (f64* sy sy) 0.0)
+                 (not (f64< (f64* sx sx) 2.2250738585072014e-308)) (not (f64< (f64* sy sy) 2.2250738585072014e-308))
                  (e/spde-finite? (f64+ (f64* kx kx) (f64* ky ky))))
           (r/Ok (make-grid w h n sx sy lx ly))
           (r/Err "spectral PDE: field length, non-finite field, or unrepresentable wavenumber")))))

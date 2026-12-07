@@ -582,6 +582,7 @@
          (ctrs (if has (cdr tail) tail))
          (_eok (xa-tr-chk-contracts ctrs mdisp tdisp))
          (effs (xa-tr-norm-effs has (if has (car tail) nil)))
+         (_bor (xa-bor-chk-trait-sig ps ret mdisp tdisp))
          (_bang (if (or (xa-tr-has-bang-p ps) (xa-tr-has-bang-p ret))
                   (error (cat "Trait error: uniqueness annotation ! is not supported in the signature of method "
                            (cat mdisp (cat " of trait " tdisp))))
@@ -662,6 +663,7 @@
                    (xa-tr-parse-dmethod (car ms) tdisp tp)
                    (xa-tr-parse-method (car ms) tdisp tp)))
             (mlow (nth 0 rec))
+            (_bal (xa-bor-chk-trait-rec rec tdisp ctx))
             (_dup (if (xa-sb-has-p mlow seen)
                     (error (cat "Trait error: duplicate method " (cat (nth 1 rec) (cat " in trait " tdisp))))
                     t))

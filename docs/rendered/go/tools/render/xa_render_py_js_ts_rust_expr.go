@@ -553,7 +553,9 @@ func xarRenderCond(expr any, env any, stbl any, lang any) any {
 	local := (!(alGet(xarEnvRmap(env), hn) == nil))
 	args := func() any { if pairp(expr) { return alTail(expr) }; return nil }()
 	n := xarProperListLen(args)
-	if ((!alTruthy(local)) && alEqual(hn, "not") && (n == 1)) {
+	if alTruthy(xarT18PredicateP(expr)) {
+		return xarT18Expr(expr, env, stbl, lang)
+	} else if ((!alTruthy(local)) && alEqual(hn, "not") && (n == 1)) {
 		return xarNotStr(xarRenderCond(alHead(args), env, stbl, lang), lang)
 	} else if ((!alTruthy(local)) && alTruthy(xarStrEq2(hn, "and", "or")) && (n >= 2)) {
 		return xarFmtBinChain(
@@ -729,6 +731,7 @@ func xarHelperNames() any {
 		"al_idx",
 		"al_str",
 		"sym",
+		"raise_err",
 	}
 }
 
@@ -752,6 +755,7 @@ func xarPreludePy(used any) any {
 	return xarPjtrMPrelude(
 		used,
 		"sym"(alCat("class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)\n", "    __slots__ = (\"name\",)\n", "    def __init__(self, name): self.name = name\n", "    def __repr__(self): return self.name\n", "_al_syms = {}\n", "def sym(s): return _al_syms.setdefault(s, _AlSym(s))\n")),
+		"raise_err"("class AlienError(RuntimeError): pass\ndef raise_err(message): raise AlienError(message)\n"),
 		"al_truthy"("def al_truthy(x): return x is not None and x is not False  # only nil is false (0, \"\", [] are true)\n"),
 		"al_bool"("def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)\n"),
 		"al_num_eq"("def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)\n"),
@@ -1670,42 +1674,182 @@ func xarSpecialHeadP(hn any) any {
 // Reject special forms and declarations as `->>` pipeline steps, matching the compiler's thread-last
 // expansion rules.
 func xarThreadBadHeadP(hn any) any {
-	return (alEqual(hn, "quote") ||
-		alEqual(hn, "__xa_vec_lit") ||
-		alEqual(hn, "if") ||
-		alEqual(hn, "cond") ||
-		alEqual(hn, "case") ||
-		alEqual(hn, "match") ||
-		alEqual(hn, "recv-match") ||
-		alEqual(hn, "let") ||
-		alEqual(hn, "let*") ||
-		alEqual(hn, "par-let") ||
-		alEqual(hn, "mv-let") ||
-		alEqual(hn, "bind") ||
-		alEqual(hn, "lambda") ||
-		alEqual(hn, "progn") ||
-		alEqual(hn, "and") ||
-		alEqual(hn, "or") ||
-		alEqual(hn, "def") ||
-		alEqual(hn, "defun") ||
-		alEqual(hn, "def-") ||
-		alEqual(hn, "defun-local") ||
-		alEqual(hn, "struct") ||
-		alEqual(hn, "defstruct") ||
-		alEqual(hn, "data") ||
-		alEqual(hn, "module") ||
-		alEqual(hn, "import") ||
-		alEqual(hn, "export") ||
-		alEqual(hn, "setq") ||
-		alEqual(hn, "defvar") ||
-		alEqual(hn, "while") ||
-		alEqual(hn, "with-arena") ||
-		alEqual(hn, "catch-return") ||
-		alEqual(hn, "return-val") ||
-		alEqual(hn, "values") ||
-		alEqual(hn, "future") ||
-		alEqual(hn, "map") ||
-		alEqual(hn, "->>"))
+	return alOr(
+		alEqual(hn, "quote"),
+		func() any {
+			return alOr(
+				alEqual(hn, "__xa_vec_lit"),
+				func() any {
+					return alOr(
+						alEqual(hn, "if"),
+						func() any {
+							return alOr(
+								alEqual(hn, "cond"),
+								func() any {
+									return alOr(
+										alEqual(hn, "case"),
+										func() any {
+											return alOr(
+												alEqual(hn, "match"),
+												func() any {
+													return alOr(
+														alEqual(hn, "recv-match"),
+														func() any {
+															return alOr(
+																alEqual(hn, "let"),
+																func() any {
+																	return alOr(
+																		alEqual(hn, "let*"),
+																		func() any {
+																			return alOr(
+																				alEqual(hn, "par-let"),
+																				func() any {
+																					return alOr(
+																						alEqual(hn, "mv-let"),
+																						func() any {
+																							return alOr(
+																								alEqual(hn, "bind"),
+																								func() any {
+																									return alOr(
+																										alEqual(hn, "lambda"),
+																										func() any {
+																											return alOr(
+																												alEqual(hn, "progn"),
+																												func() any {
+																													return alOr(
+																														alEqual(hn, "and"),
+																														func() any {
+																															return alOr(
+																																alEqual(hn, "or"),
+																																func() any {
+																																	return alOr(
+																																		alEqual(hn, "def"),
+																																		func() any {
+																																			return alOr(
+																																				alEqual(hn, "defun"),
+																																				func() any {
+																																					return alOr(
+																																						alEqual(hn, "def-"),
+																																						func() any {
+																																							return alOr(
+																																								alEqual(hn, "defun-local"),
+																																								func() any {
+																																									return alOr(
+																																										alEqual(hn, "struct"),
+																																										func() any {
+																																											return alOr(
+																																												alEqual(hn, "defstruct"),
+																																												func() any {
+																																													return alOr(
+																																														alEqual(hn, "data"),
+																																														func() any {
+																																															return alOr(
+																																																alEqual(hn, "module"),
+																																																func() any {
+																																																	return alOr(
+																																																		alEqual(hn, "import"),
+																																																		func() any {
+																																																			return alOr(
+																																																				alEqual(hn, "export"),
+																																																				func() any {
+																																																					return alOr(
+																																																						alEqual(hn, "setq"),
+																																																						func() any {
+																																																							return alOr(
+																																																								alEqual(hn, "defvar"),
+																																																								func() any {
+																																																									return alOr(
+																																																										alEqual(hn, "while"),
+																																																										func() any {
+																																																											return alOr(
+																																																												alEqual(hn, "with-arena"),
+																																																												func() any {
+																																																													return alOr(
+																																																														alEqual(hn, "catch-return"),
+																																																														func() any {
+																																																															return alOr(
+																																																																alEqual(hn, "return-val"),
+																																																																func() any {
+																																																																	return alOr(
+																																																																		alEqual(hn, "values"),
+																																																																		func() any {
+																																																																			return alOr(
+																																																																				alEqual(hn, "future"),
+																																																																				func() any {
+																																																																					return alOr(
+																																																																						alEqual(hn, "map"),
+																																																																						func() any {
+																																																																							return alOr(alEqual(hn, "->>"), func() any { return xarT18BindingP(alSym(hn)) })
+																																																																						},
+																																																																					)
+																																																																				},
+																																																																			)
+																																																																		},
+																																																																	)
+																																																																},
+																																																															)
+																																																														},
+																																																													)
+																																																												},
+																																																											)
+																																																										},
+																																																									)
+																																																								},
+																																																							)
+																																																						},
+																																																					)
+																																																				},
+																																																			)
+																																																		},
+																																																	)
+																																																},
+																																															)
+																																														},
+																																													)
+																																												},
+																																											)
+																																										},
+																																									)
+																																								},
+																																							)
+																																						},
+																																					)
+																																				},
+																																			)
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Validate that a `->>` step is a callable symbol or proper call list whose head is not a disallowed
@@ -2433,7 +2577,9 @@ func xarStblGetFieldTysIn(hn any, env any, stbl any) any {
 // Top-level expression renderer handling literals, symbols, zero-field ADT constructors, vectors,
 // builtin forms, and indirect calls.
 func xarRenderExpr(expr any, env any, stbl any, lang any) any {
-	if (expr == nil) {
+	if alTruthy(xarT18MarkerP(expr)) {
+		return xarT18Expr(expr, env, stbl, lang)
+	} else if (expr == nil) {
 		return xarLitNil(lang)
 	} else if (alEq(expr, true) && (alGet(xarEnvRmap(env), "t") == nil)) {
 		return xarLitTrue(lang)
@@ -2692,7 +2838,6 @@ func xarPjtrMPatStructFieldsIn(fields any, args any, scrut any, env any, stbl an
 }
 
 // Compile a struct or ADT variant test with all non-trivial field sub-conditions.
-// local
 func xarPjtrMPatStructIn(hn any, fields any, args any, scrut any, env any, stbl any, lang any) any {
 	kw := xarStblKw(stbl, lang)
 	hdr := xarLangCase(

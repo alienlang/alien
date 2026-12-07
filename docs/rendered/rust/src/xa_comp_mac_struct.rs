@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 101 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 102 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -246,6 +246,8 @@ pub fn xa_mac_has_match_loop(stk: Val) -> Val {
             let args = tail(expr);
             if symbolp(hd).is_none() {
                 xa_mac_has_match_loop(xa_rev_prepend_safe(expr, rem))
+            } else if al_truthy(&(xa_str_in(hd.to_string(), "if-some", "when-some", "if-match", "when-match"))) {
+                true
             } else {
                 let __xar_case_k = hd;
                 if __xar_case_k == sym("match") || __xar_case_k == sym("bind") || __xar_case_k == sym("recv-match") || __xar_case_k == sym("par-let") || __xar_case_k == sym("future") || __xar_case_k == sym("->>") || __xar_case_k == sym("quasiquote") || __xar_case_k == sym("unquote") || __xar_case_k == sym("unquote-splicing") {
@@ -921,7 +923,7 @@ pub fn xa_cc_mut_mark_call(pvals: Val, pu: Val, mut_: Val) -> Val {
     if (pvals.is_none() || pu.is_none()) {
         mut_
     } else {
-        let mut1 = (if al_truthy(&(head(pu))) { xa_cc_mut_mark(head(pvals), mut_) } else { mut_ });
+        let mut1 = (if stringp(head(pu)) { xa_cc_mut_mark(head(pvals), mut_) } else { mut_ });
         xa_cc_mut_mark_call(tail(pvals), tail(pu), mut1)
     }
 }
@@ -1266,7 +1268,14 @@ pub fn xa_cc_copy_binds_loop(params: Val, pu: Val, dead: Val, val: Val, free: Va
 
 /// Reuse the affine checker (including lexical shadowing and callee ownership) to detect moves and
 /// potential in-place mutations in the body.
-pub fn xa_cc_copy_binds(fname: Val, params: Val, pu: Val, enss: Val, body: Val, results: Val, state: Val) -> Val {
+pub fn xa_cc_copy_binds(fname: Val, params: Val, pu0: Val, enss: Val, body: Val, results: Val, state: Val) -> Val {
+    let pu = xa_bor_uniq_only(pu0);
+    xa_cc_copy_binds_u(fname, params, pu, enss, body, results, state)
+}
+
+/// Worker of `xa-cc-copy-binds` over the owned (`!T`) slots only: a `&` borrow parameter is never mutated by its
+/// callee, so a postcondition reading it needs no pre-state copy.
+pub fn xa_cc_copy_binds_u(fname: Val, params: Val, pu: Val, enss: Val, body: Val, results: Val, state: Val) -> Val {
     if pu.is_none() {
         None
     } else {
@@ -1592,6 +1601,7 @@ pub fn xa_mac_validate_fields(fields: Val, pfx: Val, ctx: Val, seen: Val) -> Val
             panic!("{}", concat(pfx, concat(": invalid field specification in ", ctx)));
         } else {
             let fnm = string_downcase((if pairp(sp) { head(sp) } else { sp }).to_string());
+            let _b = (if pairp(sp) { xa_bor_chk_not_here(nth(1, sp)) } else { true });
             if (!(xa_sb_has_p(fnm, seen)).is_none()) {
                 panic!("{}", concat(pfx, concat(": duplicate field name ", concat(fnm, concat(" in ", ctx)))));
             } else {
@@ -1615,7 +1625,7 @@ pub fn xa_mac_data_build_vmeta_in(tname: Val, vars: Val, base: Val, idx: Val, ac
             panic!("{}", concat("Data error: invalid variant spec in ", tname));
         } else {
             let vname = (if symbolp(v) { string_downcase(v.to_string()) } else { string_downcase(head(v).to_string()) });
-            if ((vname == "nil") || (vname == "t") || (vname == "_")) {
+            if al_truthy(&(xa_str_in(vname, "nil", "t", "_", "record", ":"))) {
                 panic!("{}", concat("Data error: reserved variant name ", vname));
             } else {
                 let fspecs = (if pairp(v) { tail(v) } else { None });
@@ -1656,6 +1666,7 @@ pub fn xa_chk_user_type_name(nm: Val, pfx: Val) -> Val {
     if ((nm.len() == 0) || (al_at(nm, 0) == 33) || al_truthy(&(xa_builtin_type_name_p(nm)))) {
         panic!("{}", concat(pfx, concat(": cannot redefine builtin type ", nm)));
     } else {
+        let _b = xa_bor_chk_type_name(nm);
         xa_rec_chk_decl_name(nm)
     }
 }
