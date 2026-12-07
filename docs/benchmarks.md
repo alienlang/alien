@@ -148,7 +148,9 @@ Task results are packed into per-worker output arenas and the caller copies larg
 
 In steady state, returning a medium vector makes no system call and retained results scale close to transient ones.
 
-Best round time (median of 5 runs) on a 192-vCPU AMD EPYC (Genoa) KVM guest:
+Best round time (median of 5 runs) on a 192-vCPU AMD EPYC (Genoa) KVM guest reaches **4.1x-7.1x** speedup on 8 cores (**6.1x** pure arithmetic, **7.1x** transient 16 KiB, **4.1x-5.2x** retained 16-64 KiB):
+
+<details><summary>8-core pmap_alloc_scaling table</summary>
 
 | Workload (`mode items lanes`) | 1 core | 8 cores | Speedup |
 |---|---|---|---|
@@ -158,6 +160,8 @@ Best round time (median of 5 runs) on a 192-vCPU AMD EPYC (Genoa) KVM guest:
 | Retained 16 KiB (`2 126 2048`) | 434 µs | 103 µs | 4.2x |
 | Retained 16 KiB, chunked (`2 256 2048`) | 1,000 µs | 201 µs | 5.0x |
 | Retained 64 KiB (`2 64 8192`) | 855 µs | 166 µs | 5.2x |
+
+</details>
 
 ## 4. Concurrency Comparison (`--acr`, 6 Languages)
 
