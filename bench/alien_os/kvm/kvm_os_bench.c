@@ -10,8 +10,17 @@
  * are timed on the same pinned CPU. Every arm of a workload must produce the same checksum
  * (sum of syscall results folded with an FNV-1a hash of the final kernel state).
  *
+ * Before /dev/kvm is opened, a validate-then-copy ELF64 loader checks the embedded supervisor image (this
+ * executable's own PT_LOAD segments) or an on-disk --kernel copy of it, the Alien-S image and its offsets.
+ * The guest checks CPUID SMEP/SMAP before activating its clac-prefixed IDT, enables CR4.SMEP|SMAP (and UMIP
+ * when advertised), and the host attests CR0/CR4/EFER/IDTR and the SYSCALL MSRs with KVM_GET_SREGS/MSRS.
+ *
  * Build: gcc -std=gnu11 -O3 -Wall -Wextra -Werror -no-pie -fno-stack-protector kvm_os_bench.c
- * Usage: kvm_os_bench AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU [BEFORE_ELF BEFORE_OFFSETS] [--no-kvm]
+ * Usage: kvm_os_bench [OPTIONS] AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU [BEFORE_ELF BEFORE_OFFSETS]   (bench)
+ *        kvm_os_bench [OPTIONS] --mode parity AOS_ELF AOS_OFFSETS ITERS CPU [BEFORE_ELF BEFORE_OFFSETS]
+ *        kvm_os_bench [OPTIONS] --mode probe|witness|io_test|nosmap AOS_ELF AOS_OFFSETS CPU
+ * OPTIONS: --kernel ELF, --kvm-dev PATH, --io-case 0..4 (io_test only), --no-kvm. Exit status: 0 ok, 1 failure,
+ * 2 usage, 77 (EXIT_NO_KVM) when a KVM-only mode has no usable /dev/kvm; bench mode instead skips guest arms.
  * Output: META/SKIP/SAMPLE lines on stdout (parsed by bench/alien_os/run_kvm_bench.aln). */
 #define _GNU_SOURCE
 #include <asm/prctl.h>
@@ -39,6 +48,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "kvm_policy.h"
+
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__)
 #define KVM_SANITIZED 1
 #elif defined(__has_feature)
@@ -59,7 +70,9 @@
 #define G_TSS 0x5000
 #define G_KTABLE 0x6000
 #define G_SAVED_RSP 0x7f80 /* low 12 bits clear of the kernel state, table and stack slots (no 4K aliasing) */
-#define G_EXC 0x8000
+#define G_EXC 0x8000 /* cold trap/exit record (EX_* words), host-poisoned before every run */
+#define G_CONT 0x8100 /* single-use supervisor continuation, armed by kvm_kstart and consumed by every halt */
+#define G_IDTR 0x8200 /* lidt operand: limit at +0, base at +2 */
 #define G_GSAREA 0x9000
 #define G_PT0 0xa000 /* unmaps NULL and marks supervisor data/stack NX */
 #define G_PT_IMG 0xb000 /* four contiguous PTs for the host and Alien-S image windows (PDEs 2..5) */
@@ -82,20 +95,56 @@
 #define G_PTE_RW 2u
 #define G_PTE_NX (UINT64_C(1) << 63)
 #define AOS_VBASE UINT64_C(0x400000)
+#define CR0_PE (1u << 0)
 #define CR0_WP (1u << 16)
+#define CR0_PG (1u << 31)
+#define CR4_PAE (1u << 5)
+#define CR4_UMIP (1u << 11)
 #define CR4_SMEP (1u << 20)
 #define CR4_SMAP (1u << 21)
+#define EFER_SCE (1u << 0)
+#define EFER_LME (1u << 8)
+#define EFER_LMA (1u << 10)
 #define EFER_NXE (1u << 11)
+#define RFLAGS_DF (1u << 10)
+#define RFLAGS_AC (1u << 18)
+#define RFLAGS_DIRTY (RFLAGS_AC | RFLAGS_DF)
+#define MSR_SYSENTER_CS 0x174u
+#define MSR_SYSENTER_ESP 0x175u
+#define MSR_SYSENTER_EIP 0x176u
 #define MSR_EFER 0xc0000080u
 #define MSR_STAR 0xc0000081u
 #define MSR_LSTAR 0xc0000082u
 #define MSR_CSTAR 0xc0000083u
 #define MSR_SFMASK 0xc0000084u
+#define SFMASK_VALUE 0x47700 /* TF|IF|DF|IOPL|NT|AC */
+#define USER_CS 0x2b
+#define KERNEL_CS 0x08
+#define KERNEL_SS 0x10
 #define KNOPS 9
 #define KLEAFS 10
 #define OP_EXIT 0x100
-#define OP_FAULT 0x1ff
+#define OP_DIAG 0x1fc     /* boot CPUID/CR4 gate failed before the IDT was activated (rdi = code) */
+#define OP_BADTRAP 0x1fd  /* unexpected trap CS or a missing single-use continuation */
+#define OP_KFAULT 0x1fe   /* exception taken at CPL0 (the C twins' ud2 trap probes) */
+#define OP_FAULT 0x1ff    /* exception taken from Ring 3 (CS 0x2b) */
 #define OP_ALIEN_TRAP 60
+#define DIAG_NO_FEATURE 49 /* vCPU CPUID lacks SMEP or SMAP (or UMIP when requested) */
+#define DIAG_CR4 50        /* CR4 did not retain SMEP|SMAP[|UMIP] */
+#define BOOT_UMIP 1        /* kvm_kstart rdi flag: enable CR4.UMIP */
+/* G_EXC record words (byte offsets). */
+#define EX_VEC 0
+#define EX_ERR 8
+#define EX_RIP 16
+#define EX_CS 24
+#define EX_RFLAGS 32
+#define EX_RSP 40
+#define EX_SS 48
+#define EX_TRAP_RFLAGS 56  /* live CPL0 RFLAGS right after the IDT stub's cld; clac */
+#define EX_CR2 64
+#define EX_SYS_RFLAGS 72   /* raw CPL0 RFLAGS at the SYSCALL exit path (IA32_FMASK result, before any cld/clac) */
+#define EX_SYS_USER 80     /* hardware-saved caller RFLAGS (r11) at the SYSCALL exit path */
+#define EX_WORDS 11
 #define KADDR_MASK UINT64_C(4503599627366400)
 _Static_assert(G_IMG_HI == G_AOS && G_IMG_HI - G_IMG_LO == 2 * G_PDE_SIZE &&
                G_AOSB - G_AOS == G_PDE_SIZE && G_AOS_HI - G_AOSB == G_PDE_SIZE &&
@@ -150,15 +199,16 @@ _Static_assert(sizeof(KDesc) == 64, "descriptor stride is hard-coded in the entr
 #undef CK_SUFFIX
 #undef CK_LEAF
 
-/* ---- Ring-0 stubs (supervisor pages; the host image is mapped at the same guest address) ---- */
-extern const char kvm_kstart[], kvm_syscall_entry[], kvm_raw_entry[], kvm_exc_stubs[], kvm_exc_stubs_end[];
+/* ---- Ring-0 stubs (supervisor pages; the host image is mapped at the same guest address) ----
+ * The block starts on a 4 KiB boundary so the hot entry stubs keep a fixed page offset whatever the size of
+ * the cold host code linked before them. Only kvm_syscall_entry's numbered fast path and kvm_raw_entry's
+ * SYSRET are timed; boot hardening, exits, traps and the I/O probes live in .text.unlikely. */
+extern const char kvm_kstart[], kvm_syscall_entry[], kvm_raw_entry[], kvm_exc_stubs[], kvm_exc_stubs_end[],
+    kvm_io_entry[];
 __asm__(".text\n"
-        ".p2align 6\n"
-        "kvm_kstart:\n" /* rsi = iterations, rdx = Ring-3 entry; enter Ring 3 with SYSRET. */
-        "  mov $" STR(G_USER_STACK_TOP) ", %rsp\n"
-        "  mov %rdx, %rcx\n"
-        "  mov $0x202, %r11d\n"
-        "  sysretq\n"
+        ".p2align 12\n"
+        "kvm_kstart:\n" /* rsi = iterations, rdx = Ring-3 entry, rdi = boot flags (BOOT_UMIP). */
+        "  jmp kvm_boot\n"
         ".p2align 6\n"
         "kvm_syscall_entry:\n" /* rax = number, rdi/rsi = args; rcx/r11 = user rip/rflags. */
         "  movq %rsp, " STR(G_SAVED_RSP) "\n"
@@ -178,40 +228,179 @@ __asm__(".text\n"
         "  pop %rcx\n"
         "  movq " STR(G_SAVED_RSP) ", %rsp\n"
         "  sysretq\n"
-        "9: hlt\n" /* exit (rax = OP_EXIT) or fatal number such as the Alien-S trap (rax = 60). */
-        "  jmp 9b\n"
+        "9: jmp kvm_sys_exit\n" /* exit (rax = OP_EXIT) or fatal number such as the Alien-S trap (rax = 60). */
         ".p2align 6\n"
         "kvm_raw_entry:\n" /* hardware floor: SYSCALL straight back to SYSRET. */
         "  cmp $" STR(OP_EXIT) ", %eax\n"
         "  je 9f\n"
         "  sysretq\n"
-        "9: hlt\n"
-        "  jmp 9b\n"
-        ".p2align 4\n"
-        "kvm_exc_stubs:\n" /* IDT gates do not clear DF/AC (SFMASK only covers SYSCALL); clear both first. */
-        ".irp v,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+        "9: jmp kvm_raw_exit\n"
+        /* Every architectural exception (0..31) owns a 16-byte stub. IDT gates do not clear DF or AC (SFMASK only
+         * covers SYSCALL), so both are cleared first; vectors without a hardware error code push a zero so the
+         * common handler sees one frame layout. */
+        ".macro k1_isr v\n"
         ".p2align 4\n"
         "  cld\n"
         "  clac\n"
+        ".if (\\v != 8) && (\\v != 10) && (\\v != 11) && (\\v != 12) && (\\v != 13) && (\\v != 14) && (\\v != 17) && "
+        "(\\v != 21) && (\\v != 29) && (\\v != 30)\n"
+        "  pushq $0\n"
+        ".endif\n"
         "  pushq $\\v\n"
         "  jmp kvm_exc_common\n"
+        ".endm\n"
+        ".p2align 4\n"
+        "kvm_exc_stubs:\n"
+        ".irp v,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31\n"
+        "k1_isr \\v\n"
         ".endr\n"
         ".p2align 4\n"
         "kvm_exc_stubs_end:\n"
-        "kvm_exc_common:\n"
-        "  popq " STR(G_EXC) "\n"
-        "  mov (%rsp), %rax\n"
-        "  mov %rax, " STR(G_EXC) "+8\n"
+        /* Cold code goes to .text.unlikely so the C handlers stay directly behind the stubs, as before. */
+        ".pushsection .text.unlikely,\"ax\",@progbits\n"
+        ".p2align 4\n"
+        "kvm_exc_common:\n" /* 0=vector 8=error 16=rip 24=cs 32=rflags 40=rsp 48=ss */
+        "  pushfq\n"
+        "  popq " STR(G_EXC) "+" STR(EX_TRAP_RFLAGS) "\n" /* live CPL0 RFLAGS right after cld; clac */
+        "  mov $0x10, %eax\n"
+        "  mov %ax, %ds\n" /* canonical CPL0 data and stack segments */
+        "  mov %ax, %es\n"
+        "  mov %ax, %ss\n"
+        "  mov 0(%rsp), %rax\n"
+        "  mov %rax, " STR(G_EXC) "+" STR(EX_VEC) "\n"
         "  mov 8(%rsp), %rax\n"
-        "  mov %rax, " STR(G_EXC) "+16\n"
-        "  mov $" STR(OP_FAULT) ", %eax\n"
+        "  mov %rax, " STR(G_EXC) "+" STR(EX_ERR) "\n"
+        "  mov 16(%rsp), %rax\n"
+        "  mov %rax, " STR(G_EXC) "+" STR(EX_RIP) "\n"
+        "  mov 24(%rsp), %rax\n"
+        "  mov %rax, " STR(G_EXC) "+" STR(EX_CS) "\n"
+        "  mov 32(%rsp), %rax\n"
+        "  mov %rax, " STR(G_EXC) "+" STR(EX_RFLAGS) "\n"
+        "  mov 40(%rsp), %rax\n"
+        "  mov %rax, " STR(G_EXC) "+" STR(EX_RSP) "\n"
+        "  mov 48(%rsp), %rax\n"
+        "  mov %rax, " STR(G_EXC) "+" STR(EX_SS) "\n"
+        "  mov %cr2, %rax\n"
+        "  mov %rax, " STR(G_EXC) "+" STR(EX_CR2) "\n"
+        "  mov $" STR(OP_FAULT) ", %eax\n" /* Ring-3 CS: user fault */
+        "  cmpq $" STR(USER_CS) ", 24(%rsp)\n"
+        "  je kvm_halt_cont\n"
+        "  mov $" STR(OP_KFAULT) ", %eax\n" /* CPL0 CS: supervisor fault (the C twins' ud2 trap probes) */
+        "  cmpq $" STR(KERNEL_CS) ", 24(%rsp)\n"
+        "  je kvm_halt_cont\n"
+        "  jmp kvm_bad_trap\n"
+        /* Boot: verify CPUID SMEP/SMAP (and UMIP when requested) BEFORE lidt activates the clac-prefixed gates.
+         * This path runs no clac and touches no stack, so a vCPU without SMAP halts with a diagnostic instead of
+         * faulting on clac into an absent IDT (triple fault). */
+        "kvm_boot:\n"
+        "  mov %rdx, %r9\n"
+        "  mov %rdi, %r10\n"
+        "  xor %eax, %eax\n"
+        "  cpuid\n"
+        "  cmp $7, %eax\n"
+        "  jb .Lboot_nofeat\n"
+        "  mov $7, %eax\n"
+        "  xor %ecx, %ecx\n"
+        "  cpuid\n"
+        "  mov $0x300000, %r8d\n" /* CR4.SMEP | CR4.SMAP */
+        "  test $0x80, %ebx\n"     /* CPUID.7.0:EBX.SMEP */
+        "  jz .Lboot_nofeat\n"
+        "  test $0x100000, %ebx\n" /* CPUID.7.0:EBX.SMAP: required because every IDT stub executes clac */
+        "  jz .Lboot_nofeat\n"
+        "  test $" STR(BOOT_UMIP) ", %r10d\n"
+        "  jz .Lboot_cr4\n"
+        "  test $4, %ecx\n" /* CPUID.7.0:ECX.UMIP */
+        "  jz .Lboot_nofeat\n"
+        "  or $0x800, %r8d\n" /* CR4.UMIP */
+        ".Lboot_cr4:\n"
+        "  mov %cr4, %rax\n"
+        "  or %r8, %rax\n"
+        "  mov %rax, %cr4\n"
+        "  mov %cr4, %rax\n"
+        "  and %r8, %rax\n"
+        "  cmp %r8, %rax\n"
+        "  jne .Lboot_badcr4\n"
+        "  lidt " STR(G_IDTR) "\n" /* activate the 32 exception gates only now */
+        "  movq $" STR(G_KSTACK_TOP) ", " STR(G_CONT) "\n" /* arm the single-use continuation */
+        "  mov $" STR(G_USER_STACK_TOP) ", %rsp\n"
+        "  mov %r9, %rcx\n"
+        "  mov $0x202, %r11d\n"
+        "  xor %eax, %eax\n" /* expose no supervisor or CPUID values to Ring 3 */
+        "  xor %ebx, %ebx\n"
+        "  xor %edx, %edx\n"
+        "  xor %edi, %edi\n"
+        "  xor %ebp, %ebp\n"
+        "  xor %r8d, %r8d\n"
+        "  xor %r9d, %r9d\n"
+        "  xor %r10d, %r10d\n"
+        "  sysretq\n"
+        ".Lboot_nofeat:\n"
+        "  mov $" STR(DIAG_NO_FEATURE) ", %edi\n"
+        "  jmp .Lboot_diag\n"
+        ".Lboot_badcr4:\n"
+        "  mov $" STR(DIAG_CR4) ", %edi\n"
+        ".Lboot_diag:\n" /* one diagnostic byte on the modeled port, then halt */
+        "  mov %edi, %eax\n"
+        "  outb %al, $0xe9\n"
+        "  mov $" STR(OP_DIAG) ", %eax\n"
         "8: hlt\n"
-        "  jmp 8b\n");
+        "  jmp 8b\n"
+        "kvm_sys_exit:\n" /* SYSCALL exit/fatal path: capture raw IA32_FMASK RFLAGS before any cld/clac. */
+        "  pushfq\n"
+        "  popq " STR(G_EXC) "+" STR(EX_SYS_RFLAGS) "\n"
+        "  movq %r11, " STR(G_EXC) "+" STR(EX_SYS_USER) "\n"
+        "  jmp kvm_halt_cont\n"
+        "kvm_raw_exit:\n"
+        "  movq %rsp, " STR(G_SAVED_RSP) "\n"
+        "  mov $" STR(G_KSTACK_TOP) ", %rsp\n" /* never write the Ring-3 stack from CPL0 */
+        "  jmp kvm_sys_exit\n"
+        "kvm_halt_cont:\n" /* consume the single-use continuation, then halt with rax/rdi/rsi as the result */
+        "  mov " STR(G_CONT) ", %r10\n"
+        "  test %r10, %r10\n"
+        "  jz kvm_bad_trap\n"
+        "  movq $0, " STR(G_CONT) "\n"
+        "  mov %r10, %rsp\n"
+        "8: hlt\n"
+        "  jmp 8b\n"
+        "kvm_bad_trap:\n" /* unexpected trap CS or no armed continuation: halt on a known-good stack */
+        "  mov $" STR(G_KSTACK_TOP) ", %rsp\n"
+        "  mov $" STR(OP_BADTRAP) ", %eax\n"
+        "8: hlt\n"
+        "  jmp 8b\n"
+        "kvm_io_entry:\n" /* rdi = io_test case: 0 port 0x80, 1 outw, 2 inb, 3 outl, 4 the modeled outb */
+        "  mov $0x4b, %eax\n"
+        "  cmp $1, %edi\n"
+        "  je .Lio_outw\n"
+        "  cmp $2, %edi\n"
+        "  je .Lio_inb\n"
+        "  cmp $3, %edi\n"
+        "  je .Lio_outl\n"
+        "  cmp $4, %edi\n"
+        "  je .Lio_ok\n"
+        "  outb %al, $0x80\n"
+        "  jmp .Lio_done\n"
+        ".Lio_outw:\n"
+        "  outw %ax, $0xe9\n"
+        "  jmp .Lio_done\n"
+        ".Lio_inb:\n"
+        "  inb $0xe9, %al\n"
+        "  jmp .Lio_done\n"
+        ".Lio_outl:\n"
+        "  outl %eax, $0xe9\n"
+        "  jmp .Lio_done\n"
+        ".Lio_ok:\n"
+        "  outb %al, $0xe9\n"
+        ".Lio_done:\n"
+        "  mov $" STR(OP_EXIT) ", %eax\n"
+        "8: hlt\n"
+        "  jmp 8b\n"
+        ".popsection\n");
 
 /* ---- Ring-3 user loops (copied to the user page; position independent) ----
  * In: rsi = iterations. r12 = i, r13 = n, r14 = sum, r15 = start TSC. Exit: rdi = cycles, rsi = sum. */
 extern const char __start_guest_user[], __stop_guest_user[];
 extern const char ku_null[], ku_cap[], ku_frame[], ku_pte[], ku_ipc[], ku_caplife[], ku_probe_u32[];
+extern const char ku_w_sc[], ku_w_ud[], ku_w_ud_at[], ku_w_pf[], ku_w_pf_at[], ku_w_sgdt[], ku_w_sgdt_at[];
 #define U_HEAD(name) ".p2align 6\n" #name ":\n  mov %rsi, %r13\n  xor %r12d, %r12d\n  xor %r14d, %r14d\n"
 #define U_TSC0 "  lfence\n  rdtsc\n  lfence\n  shl $32, %rdx\n  or %rdx, %rax\n  mov %rax, %r15\n.p2align 5\n1:\n"
 #define U_TAIL                                                                                          \
@@ -239,7 +428,42 @@ __asm__(".pushsection guest_user,\"ax\",@progbits\n"
         "  mov $" STR(OP_EXIT) ", %eax\n"
         "  syscall\n"
         "  ud2\n"
+        /* Untimed hardening witnesses: Ring 3 sets AC|DF, then enters CPL0 through SYSCALL (IA32_FMASK must clear
+         * both before the first entry instruction), #UD and #PF (the IDT stub's cld; clac must clear both), and
+         * under CR4.UMIP executes sgdt (#GP, vector 13). */
+        ".p2align 6\nku_w_sc:\n"
+        "  pushfq\n  orq $0x40400, (%rsp)\n  popfq\n"
+        "  mov $" STR(OP_EXIT) ", %eax\n  syscall\n  ud2\n"
+        ".p2align 6\nku_w_ud:\n"
+        "  pushfq\n  orq $0x40400, (%rsp)\n  popfq\n"
+        "ku_w_ud_at:\n  ud2\n"
+        ".p2align 6\nku_w_pf:\n"
+        "  pushfq\n  orq $0x40400, (%rsp)\n  popfq\n"
+        "ku_w_pf_at:\n  mov " STR(G_GDT) ", %rax\n  ud2\n" /* supervisor-only page: #PF error 5 */
+        ".p2align 6\nku_w_sgdt:\n"
+        "  sub $16, %rsp\n"
+        "ku_w_sgdt_at:\n  sgdt (%rsp)\n"
+        "  mov $" STR(OP_EXIT) ", %eax\n  syscall\n  ud2\n"
         ".popsection\n");
+_Static_assert(K1_DIAG_PORT == 0xe9 && RFLAGS_DIRTY == 0x40400 && CR4_UMIP == 0x800 &&
+                   (CR4_SMEP | CR4_SMAP) == 0x300000,
+               "constants spelled literally in the Ring-0 and Ring-3 assembly");
+
+/* Guest layout metadata, kept in its own section so an on-disk --kernel image can be matched against the
+ * running VMM: the guest jumps to these addresses, so a kernel ELF with any other layout is refused. */
+typedef struct {
+    char magic[8];
+    uint32_t version, size;
+    uint64_t img_lo, img_hi, aos, aosb, user, user_stack_top, mem_size, state, ktable, idt, exc, kstack_top;
+    uint64_t kstart, syscall_entry, raw_entry, exc_stubs, exc_stubs_end, io_entry, user_lo, user_hi;
+} K1Layout;
+#define K1_LAYOUT_VERSION 1u
+__attribute__((section(".k1_layout"), used, aligned(8))) static const K1Layout k1_layout = {
+    {'K', '1', 'L', 'A', 'Y', 'O', 'U', 'T'}, K1_LAYOUT_VERSION, (uint32_t)sizeof(K1Layout),
+    G_IMG_LO, G_IMG_HI, G_AOS, G_AOSB, G_USER, G_USER_STACK_TOP, G_MEM_SIZE, G_STATE, G_KTABLE, G_IDT, G_EXC,
+    G_KSTACK_TOP, (uint64_t)(uintptr_t)kvm_kstart, (uint64_t)(uintptr_t)kvm_syscall_entry,
+    (uint64_t)(uintptr_t)kvm_raw_entry, (uint64_t)(uintptr_t)kvm_exc_stubs, (uint64_t)(uintptr_t)kvm_exc_stubs_end,
+    (uint64_t)(uintptr_t)kvm_io_entry, (uint64_t)(uintptr_t)__start_guest_user, (uint64_t)(uintptr_t)__stop_guest_user};
 
 enum { K_NULL, K_CAP, K_FRAME, K_PTE, K_IPC, K_CAPLIFE, K_COUNT };
 static const char *const kind_names[K_COUNT] = {"null", "cap_check", "frame_alloc_free",
@@ -378,6 +602,7 @@ typedef struct {
     int has_leaves;
     uint8_t *bytes;
     size_t size;
+    size_t map_len; /* current mapping length, for the idempotent atexit teardown */
 } AosImage;
 static AosImage aos, aosb; /* current image and the optional baseline ("before") image */
 
@@ -546,6 +771,7 @@ static void seal_aos(AosImage *img, size_t size, size_t align) {
     } else if (rounded < size && munmap(img->bytes + rounded, size - rounded)) {
         die("unmap Alien-S snapshot tail");
     }
+    img->map_len = rounded;
     memset(img->bytes + img->size, 0, rounded - img->size);
     if (mprotect(img->bytes, rounded, PROT_READ | PROT_EXEC)) die("mprotect Alien-S snapshot RX");
 }
@@ -555,7 +781,11 @@ static void load_aos(AosImage *img, const char *elf, const char *offsets, int cu
     size_t size, align;
     int fd = open_bounded(elf, G_PDE_SIZE, &size);
     img->bytes = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (img->bytes == MAP_FAILED) die("mmap Alien-S snapshot");
+    if (img->bytes == MAP_FAILED) {
+        img->bytes = NULL;
+        die("mmap Alien-S snapshot");
+    }
+    img->map_len = size;
     read_snapshot(fd, img->bytes, size, elf);
     uint64_t hdr_end;
     if (aos_layout(img, size, &hdr_end, &align)) {
@@ -566,16 +796,249 @@ static void load_aos(AosImage *img, const char *elf, const char *offsets, int cu
     seal_aos(img, size, align);
 }
 
+/* ---- Pre-/dev/kvm supervisor image loader ----
+ * The guest's Ring-0 code is this executable's own image, mapped at its link addresses. Both the embedded
+ * image (the live PT_LOAD segments) and an on-disk --kernel copy are validated into a copy plan before
+ * /dev/kvm is opened; only the plan is copied into guest RAM afterwards. */
+#define K1_MAX_SPANS 8
+#define K1_ELF_MAX_PHDRS 64u
+#define K1_ELF_MAX_BYTES (UINT64_C(64) << 20)
+typedef struct { uint64_t lo, hi, file_hi, off; unsigned flags; } K1Span;
+typedef struct {
+    K1Span span[K1_MAX_SPANS];
+    size_t nspans;
+    uint8_t page_flags[(G_IMG_HI - G_IMG_LO) / G_PAGE];
+    uint8_t *file; /* owned --kernel snapshot; NULL copies the embedded image from its live mapping */
+    size_t file_size;
+} K1Plan;
+static K1Plan kplan; /* the plan the guest is built from */
+
+/* Validates every program header into `plan`: overflow-free file spans, PT_LOAD permissions, alignment and
+ * identity, PA 0 and reserved-region disjointness, sorted non-overlapping spans, 4 KiB page-level W^X, and a
+ * file-backed executable e_entry. `have_file` bounds file spans by `file_size` (unknown for the live image). */
+static int k1_plan_phdrs(const Elf64_Ehdr *eh, const Elf64_Phdr *ph, size_t phnum, int have_file, uint64_t file_size,
+                         K1Plan *plan, const char **err) {
+    uint8_t *flags = plan->page_flags;
+    memset(flags, 0, sizeof plan->page_flags);
+    plan->nspans = 0;
+    uint64_t prev_end = G_IMG_LO, phend = G_IMG_LO + eh->e_phoff + phnum * sizeof(*ph);
+    int have_headers = 0, entry_ok = 0;
+    for (size_t i = 0; i < phnum; ++i) {
+        *err = "ELF64 phdr file span overflows";
+        if (ph[i].p_offset > UINT64_MAX - ph[i].p_filesz) return -1;
+        *err = "ELF64 phdr file span out of bounds";
+        if (have_file && (ph[i].p_offset > file_size || ph[i].p_filesz > file_size - ph[i].p_offset)) return -1;
+        if (ph[i].p_type == PT_TLS) return *err = "unexpected PT_TLS segment", -1;
+        if (ph[i].p_type == PT_GNU_STACK && (ph[i].p_flags & PF_X)) return *err = "executable PT_GNU_STACK", -1;
+        if (ph[i].p_type != PT_LOAD) continue;
+        uint64_t addr = ph[i].p_paddr, len = ph[i].p_memsz;
+        unsigned f = ph[i].p_flags;
+        if (f & ~(unsigned)(PF_R | PF_W | PF_X)) return *err = "PT_LOAD has unsupported p_flags bits", -1;
+        if ((f & (PF_W | PF_X)) == (PF_W | PF_X)) return *err = "W+X PT_LOAD segment", -1;
+        if (!(f & PF_R)) return *err = "PT_LOAD without PF_R", -1;
+        if (!load_flags_ok(f)) return *err = "unexpected PT_LOAD permission combination", -1;
+        if (ph[i].p_filesz > len) return *err = "PT_LOAD filesz > memsz", -1;
+        if (!len) return *err = "empty PT_LOAD segment", -1;
+        if (ph[i].p_align < G_PAGE || (ph[i].p_align & (ph[i].p_align - 1)))
+            return *err = "PT_LOAD p_align is not a power of two >= 4096", -1;
+        if (!load_alignment_ok(&ph[i])) return *err = "PT_LOAD p_offset not congruent to p_vaddr modulo p_align", -1;
+        if (ph[i].p_vaddr != addr) return *err = "PT_LOAD not identity-linked (p_vaddr != p_paddr)", -1;
+        if (addr < G_PAGE) return *err = "PT_LOAD maps guest physical page 0", -1;
+        if (addr >= G_MEM_SIZE || len > G_MEM_SIZE - addr) return *err = "PT_LOAD out of guest RAM", -1;
+        if (addr < G_IMG_LO) return *err = "PT_LOAD overlaps reserved low supervisor region", -1;
+        if (addr >= G_IMG_HI || len > G_IMG_HI - addr) return *err = "PT_LOAD overlaps reserved Alien-S/user region", -1;
+        if (addr < prev_end) return *err = "PT_LOAD segments unsorted or overlapping", -1;
+        if (plan->nspans == K1_MAX_SPANS) return *err = "too many PT_LOAD segments", -1;
+        prev_end = addr + len;
+        size_t first = (k1_page_floor(addr) - G_IMG_LO) / G_PAGE, last = (k1_page_floor(prev_end - 1) - G_IMG_LO) / G_PAGE;
+        for (size_t p = first; p <= last; ++p) {
+            *err = "PT_LOAD segments with conflicting W/X share a 4 KiB page";
+            flags[p] |= f;
+            if ((flags[p] & (PF_W | PF_X)) == (PF_W | PF_X)) return -1;
+        }
+        plan->span[plan->nspans++] = (K1Span){addr, prev_end, addr + ph[i].p_filesz, ph[i].p_offset, f};
+        if (f == (PF_R | PF_X) && eh->e_entry >= addr && eh->e_entry - addr < ph[i].p_filesz) entry_ok = 1;
+        if (addr == G_IMG_LO && ph[i].p_offset == 0 && phend - addr <= ph[i].p_filesz) have_headers = 1;
+    }
+    if (!have_headers) return *err = "ELF and program headers are not file-backed by the PT_LOAD at 0x400000", -1;
+    if (!entry_ok) return *err = "entry point not covered by file-backed executable PT_LOAD", -1;
+    return 0;
+}
+
+/* True when [lo, hi) is nonempty and lies in the file-backed part of one executable span. */
+static int k1_in_rx(const K1Plan *p, uint64_t lo, uint64_t hi) {
+    for (size_t i = 0; i < p->nspans; ++i)
+        if (p->span[i].flags == (PF_R | PF_X) && lo < hi && lo >= p->span[i].lo && hi <= p->span[i].file_hi) return 1;
+    return 0;
+}
+
+/* Checks layout metadata against this VMM's constants and requires every guest entry point to be file-backed RX. */
+static int k1_validate_layout(const K1Layout *l, const K1Plan *p, const char **err) {
+    if (memcmp(l->magic, "K1LAYOUT", 8) || l->version != K1_LAYOUT_VERSION || l->size != sizeof *l)
+        return *err = "invalid guest layout metadata header", -1;
+    if (l->img_lo != G_IMG_LO || l->img_hi != G_IMG_HI || l->aos != G_AOS || l->aosb != G_AOSB || l->user != G_USER ||
+        l->user_stack_top != G_USER_STACK_TOP || l->mem_size != G_MEM_SIZE || l->state != G_STATE ||
+        l->ktable != G_KTABLE || l->idt != G_IDT || l->exc != G_EXC || l->kstack_top != G_KSTACK_TOP)
+        return *err = "guest layout constants disagree with this VMM", -1;
+    if (!k1_in_rx(p, l->kstart, l->kstart + 16) || !k1_in_rx(p, l->syscall_entry, l->syscall_entry + 64) ||
+        !k1_in_rx(p, l->raw_entry, l->raw_entry + 16) || !k1_in_rx(p, l->io_entry, l->io_entry + 16))
+        return *err = "guest Ring-0 entry stubs outside the file-backed executable PT_LOAD", -1;
+    if (l->exc_stubs_end - l->exc_stubs != 32 * 16 || !k1_in_rx(p, l->exc_stubs, l->exc_stubs_end))
+        return *err = "guest IDT stub table is not 32 x 16 bytes of file-backed executable code", -1;
+    if (l->user_hi <= l->user_lo || l->user_hi - l->user_lo > G_PDE_SIZE || !k1_in_rx(p, l->user_lo, l->user_hi))
+        return *err = "guest Ring-3 code is empty, exceeds its 2 MiB window, or is not file-backed executable", -1;
+    return 0;
+}
+
+/* Validates the running executable's own headers (the embedded guest image) through the shared checks. */
+extern const Elf64_Ehdr __ehdr_start;
+static int k1_plan_embedded(K1Plan *p, const char **err) {
+    const Elf64_Ehdr *eh = &__ehdr_start;
+    uint64_t phaddr = getauxval(AT_PHDR), phnum = getauxval(AT_PHNUM);
+    if ((uintptr_t)eh != G_IMG_LO || !elf64_x86(eh) || eh->e_type != ET_EXEC ||
+        getauxval(AT_PHENT) != sizeof(Elf64_Phdr) || phnum == 0 || phnum != eh->e_phnum || phnum > K1_ELF_MAX_PHDRS ||
+        phaddr < G_IMG_LO + sizeof(*eh) || phaddr >= G_IMG_HI || eh->e_phoff != phaddr - G_IMG_LO ||
+        (phaddr % _Alignof(Elf64_Phdr)) != 0 || phnum > (G_IMG_HI - phaddr) / sizeof(Elf64_Phdr))
+        return *err = "embedded image is not a non-PIE ELF64 x86-64 executable with headers at 0x400000", -1;
+    p->file = NULL;
+    p->file_size = 0;
+    if (k1_plan_phdrs(eh, (const Elf64_Phdr *)(uintptr_t)phaddr, phnum, 0, 0, p, err)) return -1;
+    return k1_validate_layout(&k1_layout, p, err);
+}
+
+/* Snapshots a bounded regular file completely. O_NONBLOCK makes a FIFO fail the regular-file check instead of
+ * blocking open(); a file that grows during the read is refused. */
+static int k1_read_file(const char *path, uint8_t **out, size_t *out_size, const char **err) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return *err = "cannot open kernel ELF image", -1;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < (off_t)sizeof(Elf64_Ehdr) ||
+        (uint64_t)st.st_size > K1_ELF_MAX_BYTES) {
+        close(fd);
+        return *err = "kernel image is not a regular file of a plausible size", -1;
+    }
+    size_t size = (size_t)st.st_size, done = 0;
+    uint8_t *buf = malloc(size);
+    if (!buf) {
+        close(fd);
+        return *err = "cannot allocate the kernel ELF snapshot", -1;
+    }
+    while (done < size) {
+        ssize_t n = read(fd, buf + done, size - done);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        done += (size_t)n;
+    }
+    uint8_t extra;
+    ssize_t tail;
+    do tail = read(fd, &extra, 1);
+    while (tail < 0 && errno == EINTR);
+    close(fd);
+    if (done != size || tail != 0) {
+        free(buf);
+        return *err = "short or concurrent-growth read on kernel ELF image", -1;
+    }
+    *out = buf;
+    *out_size = size;
+    return 0;
+}
+
+/* Finds exactly one .k1_layout section (bounded section headers and names) and copies its record. */
+static int k1_find_layout(const uint8_t *buf, size_t size, const Elf64_Ehdr *eh, K1Layout *out, const char **err) {
+    if (eh->e_shnum == 0 || eh->e_shentsize != sizeof(Elf64_Shdr) || eh->e_shstrndx >= eh->e_shnum)
+        return *err = "missing or invalid ELF64 section headers for .k1_layout", -1;
+    uint64_t sh_bytes = (uint64_t)eh->e_shnum * sizeof(Elf64_Shdr);
+    if (eh->e_shoff < sizeof *eh || eh->e_shoff > size || sh_bytes > size - eh->e_shoff)
+        return *err = "ELF64 section header table out of bounds", -1;
+    Elf64_Shdr names;
+    memcpy(&names, buf + eh->e_shoff + (uint64_t)eh->e_shstrndx * sizeof names, sizeof names);
+    if (names.sh_type != SHT_STRTAB || names.sh_offset > size || names.sh_size == 0 ||
+        names.sh_size > size - names.sh_offset)
+        return *err = "invalid ELF64 .shstrtab section", -1;
+    const char *strtab = (const char *)buf + names.sh_offset;
+    int found = 0;
+    for (size_t i = 0; i < eh->e_shnum; ++i) {
+        Elf64_Shdr sh;
+        memcpy(&sh, buf + eh->e_shoff + i * sizeof sh, sizeof sh);
+        if (sh.sh_name >= names.sh_size) return *err = "ELF64 section name outside .shstrtab", -1;
+        size_t max = (size_t)(names.sh_size - sh.sh_name);
+        if (strnlen(strtab + sh.sh_name, max) == max) return *err = "unterminated ELF64 section name", -1;
+        if (strcmp(strtab + sh.sh_name, ".k1_layout")) continue;
+        if (found) return *err = "duplicate .k1_layout metadata section", -1;
+        if (sh.sh_type != SHT_PROGBITS || sh.sh_size != sizeof *out || sh.sh_offset > size ||
+            sh.sh_size > size - sh.sh_offset || sh.sh_addr != (uint64_t)(uintptr_t)&k1_layout)
+            return *err = "invalid .k1_layout metadata section", -1;
+        memcpy(out, buf + sh.sh_offset, sizeof *out);
+        found = 1;
+    }
+    return found ? 0 : (*err = "missing .k1_layout metadata section", -1);
+}
+
+/* Validates an on-disk --kernel image with the embedded image's checks, then requires layout parity with the
+ * running VMM: the same PT_LOAD spans and layout record, and byte-identical read-only and executable segments
+ * (the guest enters the supervisor code at the addresses this VMM was linked at). */
+static int k1_plan_file(const char *path, const K1Plan *live, K1Plan *p, const char **err) {
+    if (k1_read_file(path, &p->file, &p->file_size, err)) return -1;
+    const uint8_t *buf = p->file;
+    size_t size = p->file_size;
+    Elf64_Ehdr eh;
+    memcpy(&eh, buf, sizeof eh);
+    if (!elf64_x86(&eh) || eh.e_type != ET_EXEC)
+        return *err = "invalid ELF64 header (expected ELF64 LSB x86-64 ET_EXEC)", -1;
+    if (eh.e_phnum == 0 || eh.e_phnum > K1_ELF_MAX_PHDRS) return *err = "bad ELF64 program header count", -1;
+    uint64_t ph_bytes = (uint64_t)eh.e_phnum * sizeof(Elf64_Phdr);
+    if (eh.e_phoff < sizeof eh || eh.e_phoff > size || ph_bytes > size - eh.e_phoff || eh.e_phoff % 8)
+        return *err = "ELF64 program header table out of bounds", -1;
+    Elf64_Phdr ph[K1_ELF_MAX_PHDRS];
+    memcpy(ph, buf + eh.e_phoff, (size_t)ph_bytes);
+    if (k1_plan_phdrs(&eh, ph, eh.e_phnum, 1, size, p, err)) return -1;
+    K1Layout l;
+    if (k1_find_layout(buf, size, &eh, &l, err) || k1_validate_layout(&l, p, err)) return -1;
+    if (memcmp(&l, &k1_layout, sizeof l)) return *err = "guest layout metadata disagrees with the running VMM", -1;
+    int same = p->nspans == live->nspans;
+    for (size_t i = 0; same && i < p->nspans; ++i) /* field by field: K1Span has padding */
+        same = p->span[i].lo == live->span[i].lo && p->span[i].hi == live->span[i].hi &&
+               p->span[i].file_hi == live->span[i].file_hi && p->span[i].off == live->span[i].off &&
+               p->span[i].flags == live->span[i].flags;
+    if (!same) return *err = "kernel PT_LOAD layout differs from the running VMM", -1;
+    for (size_t i = 0; i < p->nspans; ++i) {
+        const K1Span *s = &p->span[i];
+        if (!(s->flags & PF_W) && memcmp(buf + s->off, (const void *)(uintptr_t)s->lo, s->file_hi - s->lo))
+            return *err = "kernel read-only or executable bytes differ from the running VMM image", -1;
+    }
+    return 0;
+}
+
+/* Reports a loader rejection; always runs before /dev/kvm is opened. */
+static void k1_loader_fail(const char *what, const char *err) {
+    fprintf(stderr, "kvm_os_bench: cannot load ELF64 guest kernel (%s): %s\n", what, err);
+    exit(1);
+}
+
 /* ---- /dev/kvm guest ---- */
+enum { M_BENCH, M_PARITY, M_PROBE, M_WITNESS, M_IO, M_NOSMAP, M_COUNT };
+static const char *const mode_names[M_COUNT] = {"bench", "parity", "probe", "witness", "io_test", "nosmap"};
+typedef struct {
+    int mode, no_kvm, io_case, rounds, cpu;
+    int64_t iters;
+    const char *kernel, *kvm_dev, *aos_elf, *aos_off, *before_elf, *before_off;
+} Opts;
+
 typedef struct {
     int kvm, vm, vcpu;
     uint8_t *mem;
     struct kvm_run *run;
     size_t run_size;
     uint64_t tsc_khz;
+    uint64_t boot_flags; /* kvm_kstart rdi: BOOT_UMIP when the vCPU advertises UMIP */
+    uint64_t lstar;      /* the LSTAR programmed for the last run */
+    int has_umip;
+    uint8_t diag[64]; /* bytes the guest wrote to the modeled diagnostic port during the last run */
+    size_t ndiag;
 } Guest;
 
 static const char *kvm_skip_reason;
+static Guest *g_live; /* the guest every exit path closes (idempotent) */
 
 static void guest_close(Guest *g) {
     if (g->run && g->run != MAP_FAILED) munmap(g->run, g->run_size);
@@ -587,6 +1050,23 @@ static void guest_close(Guest *g) {
     g->mem = NULL;
     g->run = NULL;
     g->run_size = 0;
+    if (g_live == g) g_live = NULL;
+}
+
+static void aos_release(AosImage *img) {
+    if (img->bytes && img->map_len) munmap(img->bytes, img->map_len);
+    img->bytes = NULL;
+    img->map_len = 0;
+}
+
+/* atexit teardown: every exit(), including die() and the loader and policy rejections, releases the VM fds,
+ * guest RAM, the kvm_run mapping, both Alien-S snapshots and the kernel snapshot exactly once. */
+static void teardown(void) {
+    if (g_live) guest_close(g_live);
+    free(kplan.file);
+    kplan.file = NULL;
+    aos_release(&aos);
+    aos_release(&aosb);
 }
 
 static struct kvm_cpuid2 *get_supported_cpuid(int kvm_fd) {
@@ -595,13 +1075,16 @@ static struct kvm_cpuid2 *get_supported_cpuid(int kvm_fd) {
         if (!cpuid) die("calloc");
         cpuid->nent = n;
         if (ioctl(kvm_fd, KVM_GET_SUPPORTED_CPUID, cpuid) == 0) return cpuid;
-        if (errno != E2BIG) die("KVM_GET_SUPPORTED_CPUID");
+        int err = errno;
         free(cpuid);
+        if (err != E2BIG) return NULL;
     }
-    fprintf(stderr, "kvm_os_bench: KVM_GET_SUPPORTED_CPUID exceeds 4096 entries\n");
-    exit(1);
+    errno = E2BIG;
+    return NULL;
 }
 
+/* Paging, GDT/TSS and the 32-gate IDT table. The guest activates the IDT itself (lidt) only after its own
+ * CPUID SMEP/SMAP check, and the host writes these tables only after KVM_GET_SUPPORTED_CPUID passed. */
 static void guest_tables(uint8_t *m) {
     uint64_t *pml4 = (uint64_t *)(m + G_PML4), *pdpt = (uint64_t *)(m + G_PDPT), *pd = (uint64_t *)(m + G_PD);
     uint64_t *pt0 = (uint64_t *)(m + G_PT0);
@@ -634,18 +1117,18 @@ static void guest_tables(uint8_t *m) {
     gdt[7] = tss >> 32;
     uint64_t rsp0 = G_EXC_STACK_TOP;
     memcpy(m + G_TSS + 4, &rsp0, 8);
-    uint16_t iomap = 104;
+    uint16_t iomap = 104; /* no I/O bitmap: Ring-3 port I/O always faults */
     memcpy(m + G_TSS + 102, &iomap, 2);
-    if ((uintptr_t)kvm_exc_stubs_end - (uintptr_t)kvm_exc_stubs != 32 * 16) {
-        fprintf(stderr, "kvm_os_bench: unexpected IDT exception stub stride\n");
-        exit(1);
-    }
     uint64_t *idt = (uint64_t *)(m + G_IDT);
     for (uint64_t v = 0; v < 32; ++v) {
         uint64_t h = (uint64_t)(uintptr_t)kvm_exc_stubs + 16 * v;
         idt[2 * v] = (h & 0xffff) | (UINT64_C(0x08) << 16) | (UINT64_C(0x8e) << 40) | (((h >> 16) & 0xffff) << 48);
         idt[2 * v + 1] = h >> 32;
     }
+    uint16_t idt_limit = 32 * 16 - 1;
+    uint64_t idt_base = G_IDT;
+    memcpy(m + G_IDTR, &idt_limit, 2);
+    memcpy(m + G_IDTR + 2, &idt_base, 8);
 }
 
 static void guest_image_page(uint8_t *m, uint64_t addr, unsigned flags) {
@@ -654,44 +1137,16 @@ static void guest_image_page(uint8_t *m, uint64_t addr, unsigned flags) {
                                     ((flags & PF_X) ? 0 : G_PTE_NX);
 }
 
-/* Copy the already-loaded non-PIE image at its original addresses, with page-level W^X. */
-extern const Elf64_Ehdr __ehdr_start;
-static int guest_image(uint8_t *m) {
-    const Elf64_Ehdr *eh = &__ehdr_start;
-    uint64_t phaddr = getauxval(AT_PHDR), phnum = getauxval(AT_PHNUM);
-    if ((uintptr_t)eh != G_IMG_LO || !elf64_x86(eh) || eh->e_type != ET_EXEC ||
-        getauxval(AT_PHENT) != sizeof(Elf64_Phdr) || phnum == 0 || phnum != eh->e_phnum ||
-        phaddr < G_IMG_LO + sizeof(*eh) || phaddr >= G_IMG_HI || eh->e_phoff != phaddr - G_IMG_LO ||
-        (phaddr % _Alignof(Elf64_Phdr)) != 0 || phnum > (G_IMG_HI - phaddr) / sizeof(Elf64_Phdr))
-        return -1;
-    const Elf64_Phdr *ph = (const Elf64_Phdr *)(uintptr_t)phaddr;
-    uint8_t flags[(G_IMG_HI - G_IMG_LO) / G_PAGE] = {0};
-    uint64_t prev_end = G_IMG_LO, phend = phaddr + phnum * sizeof(*ph);
-    int have_headers = 0;
-    for (size_t i = 0; i < phnum; ++i) {
-        if (ph[i].p_type != PT_LOAD) continue;
-        uint64_t addr = ph[i].p_vaddr, len = ph[i].p_memsz;
-        unsigned f = ph[i].p_flags;
-        if (addr < prev_end || addr > G_IMG_HI || len > G_IMG_HI - addr || ph[i].p_filesz > len ||
-            ph[i].p_offset > UINT64_MAX - ph[i].p_filesz || !load_alignment_ok(&ph[i]) || !load_flags_ok(f))
-            return -1;
-        if (!len) continue;
-        if (addr == G_IMG_LO && ph[i].p_offset == 0 && phend - addr <= ph[i].p_filesz) have_headers = 1;
-        prev_end = addr + len;
-        size_t first = (addr - G_IMG_LO) / G_PAGE, last = (prev_end - 1 - G_IMG_LO) / G_PAGE;
-        for (size_t p = first; p <= last; ++p) {
-            flags[p] |= f;
-            if ((flags[p] & (PF_W | PF_X)) == (PF_W | PF_X)) return -1;
-        }
+/* Copies the validated plan at its link addresses (initialized bytes only: guest RAM is zeroed and the host's
+ * live BSS is never copied), then maps exactly the planned pages with their page-level W^X permissions. */
+static void guest_copy_plan(uint8_t *m, const K1Plan *p) {
+    for (size_t i = 0; i < p->nspans; ++i) {
+        const K1Span *s = &p->span[i];
+        const void *src = p->file ? (const void *)(p->file + s->off) : (const void *)(uintptr_t)s->lo;
+        if (s->file_hi > s->lo) memcpy(m + s->lo, src, s->file_hi - s->lo);
     }
-    if (!have_headers) return -1;
-    /* Guest RAM is zeroed. Copy initialized bytes, not the host's live BSS. */
-    for (size_t i = 0; i < phnum; ++i)
-        if (ph[i].p_type == PT_LOAD && ph[i].p_filesz)
-            memcpy(m + ph[i].p_vaddr, (const void *)(uintptr_t)ph[i].p_vaddr, ph[i].p_filesz);
-    for (size_t p = 0; p < sizeof flags; ++p)
-        if (flags[p]) guest_image_page(m, G_IMG_LO + p * G_PAGE, flags[p]);
-    return 0;
+    for (size_t pg = 0; pg < sizeof p->page_flags; ++pg)
+        if (p->page_flags[pg]) guest_image_page(m, G_IMG_LO + pg * G_PAGE, p->page_flags[pg]);
 }
 
 static void guest_aos(uint8_t *m, uint64_t base, const AosImage *img) {
@@ -723,49 +1178,236 @@ static void check_msr(Guest *g, uint32_t idx, uint64_t val, int set) {
         fprintf(stderr, "kvm_os_bench: KVM_SET_MSRS failed for %#x\n", idx);
         exit(1);
     }
-    msrs.e.data = ~val;
+    msrs.e.data = ~val; /* poisoned readback slot */
     if (ioctl(g->vcpu, KVM_GET_MSRS, &msrs) != 1 || msrs.e.data != val) {
         fprintf(stderr, "kvm_os_bench: MSR %#x readback failed (expected %#" PRIx64 ")\n", idx, val);
         exit(1);
     }
 }
 
-static int guest_open(Guest *g) {
+static uint64_t user_va(const char *sym) { return G_USER + (uint64_t)(sym - __start_guest_user); }
+static uint64_t ex_word(const uint64_t ex[EX_WORDS], int off) { return ex[off / 8]; }
+
+/* One halted guest run: registers, the G_EXC record, and the KVM_RUN wall time. */
+typedef struct {
+    struct kvm_regs r;
+    uint64_t ex[EX_WORDS];
+    uint64_t wall_ns;
+} GExit;
+
+/* Fail-closed KVM_EXIT_IO policy (kvm_policy.h): classify before touching the payload, bound the payload inside
+ * the kvm_run mapping, and resume only after one modeled one-byte diagnostic write. */
+static void guest_io(Guest *g, const char *what) {
+    const struct kvm_run *run = g->run;
+    int cls = k1_io_classify(run->io.port, run->io.direction, run->io.size, run->io.count);
+    if (cls != K1_IO_OK) {
+        fprintf(stderr, "kvm_os_bench: %s: KVM_EXIT_IO rejected: %s (port=%#x dir=%s size=%u count=%u)\n", what,
+                k1_io_reason(cls), (unsigned)run->io.port, run->io.direction == KVM_EXIT_IO_OUT ? "out" : "in",
+                (unsigned)run->io.size, (unsigned)run->io.count);
+        exit(1);
+    }
+    if (!k1_io_payload_valid(run, g->run_size)) {
+        fprintf(stderr, "kvm_os_bench: %s: KVM_EXIT_IO payload outside the kvm_run mapping\n", what);
+        exit(1);
+    }
+    if (g->ndiag == sizeof g->diag) {
+        fprintf(stderr, "kvm_os_bench: %s: guest diagnostic stream overflow\n", what);
+        exit(1);
+    }
+    g->diag[g->ndiag++] = *((const uint8_t *)run + run->io.data_offset);
+}
+
+/* Enters the guest at `rip` and runs it to HLT, servicing only the modeled diagnostic port. The trap record is
+ * poisoned first so a missing SYSCALL or IDT capture reads as a flag leak, never as a clean entry. */
+static void guest_enter(Guest *g, uint64_t rip, uint64_t rdi, uint64_t rsi, uint64_t rdx, uint64_t lstar, GExit *x,
+                        const char *what) {
+    uint64_t poison[EX_WORDS];
+    memset(poison, 0xff, sizeof poison);
+    poison[EX_SYS_RFLAGS / 8] = poison[EX_TRAP_RFLAGS / 8] = RFLAGS_DIRTY;
+    poison[EX_SYS_USER / 8] = poison[EX_RFLAGS / 8] = 0;
+    memcpy(g->mem + G_EXC, poison, sizeof poison);
+    memset(g->mem + G_CONT, 0, 8);
+    check_msr(g, MSR_LSTAR, lstar, 1);
+    g->lstar = lstar;
+    struct kvm_regs r;
+    memset(&r, 0, sizeof r);
+    r.rip = rip;
+    r.rflags = 2;
+    r.rdi = rdi;
+    r.rsi = rsi;
+    r.rdx = rdx;
+    if (ioctl(g->vcpu, KVM_SET_REGS, &r)) die("KVM_SET_REGS");
+    g->ndiag = 0;
+    int64_t t0 = now_ns();
+    for (;;) {
+        int rc;
+        do rc = ioctl(g->vcpu, KVM_RUN, 0);
+        while (rc < 0 && errno == EINTR);
+        if (rc < 0) die("KVM_RUN");
+        uint32_t reason = g->run->exit_reason;
+        if (reason == KVM_EXIT_HLT) break;
+        if (reason == KVM_EXIT_IO) {
+            guest_io(g, what);
+            continue;
+        }
+        fprintf(stderr, "kvm_os_bench: %s rejected exit_reason=%u (HLT plus the modeled diagnostic port only)\n",
+                what, reason);
+        exit(1);
+    }
+    x->wall_ns = (uint64_t)(now_ns() - t0);
+    if (ioctl(g->vcpu, KVM_GET_REGS, &x->r)) die("KVM_GET_REGS");
+    memcpy(x->ex, g->mem + G_EXC, sizeof x->ex);
+    uint64_t cont;
+    memcpy(&cont, g->mem + G_CONT, sizeof cont);
+    if (cont != 0) { /* every halt path consumes the continuation that kvm_kstart armed */
+        fprintf(stderr, "kvm_os_bench: %s halted without consuming its single-use continuation\n", what);
+        exit(1);
+    }
+}
+
+static void guest_report(const char *what, const GExit *x) {
+    fprintf(stderr,
+            "kvm_os_bench: %s guest stopped: rax=%#llx rdi=%#llx rip=%#llx vector=%#llx error=%#llx trap_rip=%#llx "
+            "cs=%#llx rflags=%#llx cr2=%#llx\n",
+            what, (unsigned long long)x->r.rax, (unsigned long long)x->r.rdi, (unsigned long long)x->r.rip,
+            (unsigned long long)ex_word(x->ex, EX_VEC), (unsigned long long)ex_word(x->ex, EX_ERR),
+            (unsigned long long)ex_word(x->ex, EX_RIP), (unsigned long long)ex_word(x->ex, EX_CS),
+            (unsigned long long)ex_word(x->ex, EX_RFLAGS), (unsigned long long)ex_word(x->ex, EX_CR2));
+}
+
+/* Decodes the 32 exception gates in guest memory: each must be a present DPL0 64-bit interrupt gate (IST 0) on
+ * the kernel code selector, pointing at its own 16-byte stub whose guest copy starts with cld; clac. */
+static int guest_idt_vectors(const Guest *g) {
+    const uint8_t want[4] = {0xfc, 0x0f, 0x01, 0xca};
+    for (uint64_t v = 0; v < 32; ++v) {
+        uint64_t lo, hi;
+        memcpy(&lo, g->mem + G_IDT + 16 * v, 8);
+        memcpy(&hi, g->mem + G_IDT + 16 * v + 8, 8);
+        uint64_t h = (lo & 0xffff) | (((lo >> 48) & 0xffff) << 16) | ((hi & 0xffffffff) << 32);
+        if (h != (uint64_t)(uintptr_t)kvm_exc_stubs + 16 * v || ((lo >> 16) & 0xffff) != KERNEL_CS ||
+            ((lo >> 32) & 0xff) != 0 || ((lo >> 40) & 0xff) != 0x8e || (hi >> 32) != 0 ||
+            h < G_IMG_LO || h > G_IMG_HI - 16 || memcmp(g->mem + h, want, sizeof want))
+            return -1;
+    }
+    return 32;
+}
+
+/* Attests the halted vCPU with KVM_GET_SREGS/KVM_GET_MSRS (poisoned readback): paging and NX, the CR4 bits the
+ * guest enabled, the IDT the guest activated, a CPL0 halt, and every SYSCALL/SYSENTER MSR. */
+static void guest_attest(Guest *g, const char *phase) {
+    struct kvm_sregs s;
+    memset(&s, 0xff, sizeof s);
+    if (ioctl(g->vcpu, KVM_GET_SREGS, &s)) die("KVM_GET_SREGS attestation");
+    uint64_t cr0 = CR0_PG | CR0_WP | CR0_PE, cr4 = CR4_PAE | CR4_SMEP | CR4_SMAP | (g->has_umip ? CR4_UMIP : 0);
+    const char *bad = (s.cr0 & cr0) != cr0                                   ? "CR0.PG|WP|PE"
+                      : (s.cr4 & cr4) != cr4                                 ? "CR4.PAE|SMEP|SMAP[|UMIP]"
+                      : !g->has_umip && (s.cr4 & CR4_UMIP)                   ? "unexpected CR4.UMIP"
+                      : s.efer != (EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE) ? "EFER.SCE|LME|LMA|NXE"
+                      : s.cr3 != G_PML4                                      ? "CR3"
+                      : s.idt.base != G_IDT || s.idt.limit != 32 * 16 - 1    ? "IDTR"
+                      : s.gdt.base != G_GDT || s.gdt.limit != 8 * 8 - 1      ? "GDTR"
+                      : s.cs.selector != KERNEL_CS || s.ss.selector != KERNEL_SS ? "CPL0 CS/SS at HLT"
+                      : guest_idt_vectors(g) != 32                           ? "32 exception gates"
+                                                                             : NULL;
+    if (bad) {
+        fprintf(stderr, "kvm_os_bench: %s attestation failed: %s (cr0=%#llx cr4=%#llx efer=%#llx)\n", phase, bad,
+                (unsigned long long)s.cr0, (unsigned long long)s.cr4, (unsigned long long)s.efer);
+        exit(1);
+    }
+    check_msr(g, MSR_EFER, s.efer, 0);
+    check_msr(g, MSR_STAR, (UINT64_C(0x1b) << 48) | (UINT64_C(0x08) << 32), 0);
+    check_msr(g, MSR_LSTAR, g->lstar, 0);
+    check_msr(g, MSR_CSTAR, 0, 0);
+    check_msr(g, MSR_SFMASK, SFMASK_VALUE, 0);
+    check_msr(g, MSR_SYSENTER_CS, 0, 0);
+    check_msr(g, MSR_SYSENTER_ESP, 0, 0);
+    check_msr(g, MSR_SYSENTER_EIP, 0, 0);
+}
+
+/* A KVM resource that is missing or unusable: bench mode skips the guest arms, KVM-only modes exit 77. */
+static int guest_unavailable(Guest *g, const char *why) {
+    kvm_skip_reason = why;
+    guest_close(g);
+    return -1;
+}
+
+/* Long-mode SREGS without SMEP/SMAP/UMIP (the guest enables them after its CPUID check) and no IDT yet. */
+static void guest_sregs(Guest *g) {
+    struct kvm_sregs sr;
+    if (ioctl(g->vcpu, KVM_GET_SREGS, &sr)) die("KVM_GET_SREGS");
+    set_seg(&sr.cs, KERNEL_CS, 11, 1, 0);
+    set_seg(&sr.ds, KERNEL_SS, 3, 0, 0);
+    sr.es = sr.fs = sr.ss = sr.ds;
+    set_seg(&sr.gs, KERNEL_SS, 3, 0, G_GSAREA);
+    memset(&sr.tr, 0, sizeof sr.tr);
+    sr.tr.base = G_TSS;
+    sr.tr.limit = 103;
+    sr.tr.selector = 0x30;
+    sr.tr.type = 11;
+    sr.tr.present = 1;
+    sr.gdt.base = G_GDT;
+    sr.gdt.limit = 8 * 8 - 1;
+    sr.idt.base = 0;
+    sr.idt.limit = 0;
+    sr.cr3 = G_PML4;
+    sr.cr4 = CR4_PAE | (1u << 9) | (1u << 10) | (1u << 18); /* PAE, OSFXSR, OSXMMEXCPT, OSXSAVE */
+    sr.cr0 = 0x80040033 | CR0_WP;                         /* PG, AM, WP, NE, ET, MP, PE */
+    sr.efer = EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE;
+    if (ioctl(g->vcpu, KVM_SET_SREGS, &sr)) die("KVM_SET_SREGS");
+    struct kvm_sregs actual;
+    memset(&actual, 0xff, sizeof actual);
+    if (ioctl(g->vcpu, KVM_GET_SREGS, &actual)) die("KVM_GET_SREGS readback");
+    if (actual.cr3 != sr.cr3 || (actual.cr0 & sr.cr0) != sr.cr0 || (actual.cr4 & sr.cr4) != sr.cr4 ||
+        actual.efer != sr.efer || (actual.cr4 & (CR4_SMEP | CR4_SMAP | CR4_UMIP)) || actual.idt.limit != 0) {
+        fprintf(stderr, "kvm_os_bench: KVM SREGS did not retain the required boot state\n");
+        exit(1);
+    }
+    check_msr(g, MSR_EFER, sr.efer, 0);
+}
+
+/* Opens /dev/kvm (or --kvm-dev), gates on KVM_GET_SUPPORTED_CPUID before any IDT table is written, builds the
+ * guest from the validated plan, programs SREGS and MSRs, and (except in nosmap mode) runs and attests a boot. */
+static int guest_open(Guest *g, const Opts *o) {
     memset(g, 0, sizeof *g);
     g->kvm = g->vm = g->vcpu = -1;
-    if (KVM_SANITIZED) return kvm_skip_reason = "sanitizer build (Ring-0 code cannot call the sanitizer runtime)", -1;
-    if (((uintptr_t)kvm_kstart) < G_IMG_LO || ((uintptr_t)kvm_kstart) >= G_IMG_HI)
-        return kvm_skip_reason = "executable not linked -no-pie at 0x400000", -1;
-    g->kvm = open("/dev/kvm", O_RDWR | O_CLOEXEC);
-    if (g->kvm < 0) return kvm_skip_reason = "/dev/kvm not available", -1;
-    if (ioctl(g->kvm, KVM_GET_API_VERSION, 0) != 12) {
-        kvm_skip_reason = "KVM API version != 12";
-        guest_close(g);
-        return -1;
+    g_live = g;
+    g->kvm = open(o->kvm_dev, O_RDWR | O_CLOEXEC);
+    if (g->kvm < 0) return guest_unavailable(g, "/dev/kvm not available");
+    if (ioctl(g->kvm, KVM_GET_API_VERSION, 0) != 12) return guest_unavailable(g, "KVM API version != 12");
+    struct kvm_cpuid2 *cpuid = get_supported_cpuid(g->kvm);
+    if (!cpuid) return guest_unavailable(g, "KVM_GET_SUPPORTED_CPUID failed");
+    int has_nx = 0, has_smep = 0, has_smap = 0;
+    uint64_t xcr0 = 3; /* x87 | SSE, plus supported AVX and AVX-512 state */
+    for (uint32_t i = 0; i < cpuid->nent; ++i) {
+        struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
+        if (e->function == 0x80000001u && (e->edx & (1u << 20))) has_nx = 1;
+        if (e->function == 7 && e->index == 0) {
+            has_smep = (e->ebx & (1u << 7)) != 0;
+            has_smap = (e->ebx & (1u << 20)) != 0;
+            g->has_umip = (e->ecx & (1u << 2)) != 0;
+            if (o->mode == M_NOSMAP) e->ebx &= ~(1u << 20); /* live check of the guest's own CPUID gate */
+        }
+        if (e->function == 0xd && e->index == 0) xcr0 |= e->eax & 0xe7;
     }
+    if (!has_nx || !has_smep || !has_smap) {
+        free(cpuid);
+        return guest_unavailable(g, !has_nx     ? "KVM guest CPUID lacks required NX"
+                                    : !has_smep ? "KVM guest CPUID lacks required SMEP"
+                                                : "KVM guest CPUID lacks required SMAP");
+    }
+    g->boot_flags = g->has_umip ? BOOT_UMIP : 0;
     g->vm = ioctl(g->kvm, KVM_CREATE_VM, 0);
     if (g->vm < 0) {
-        kvm_skip_reason = "KVM_CREATE_VM failed";
-        guest_close(g);
-        return -1;
+        free(cpuid);
+        return guest_unavailable(g, "KVM_CREATE_VM failed");
     }
     g->mem = mmap(NULL, G_MEM_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
     if (g->mem == MAP_FAILED) die("mmap guest memory");
     struct kvm_userspace_memory_region region = {0, 0, 0, G_MEM_SIZE, (uint64_t)(uintptr_t)g->mem};
     if (ioctl(g->vm, KVM_SET_USER_MEMORY_REGION, &region)) die("KVM_SET_USER_MEMORY_REGION");
     guest_tables(g->mem);
-    if (guest_image(g->mem)) {
-        fprintf(stderr, "kvm_os_bench: incompatible host PT_LOAD layout for W^X guest mappings\n");
-        exit(1);
-    }
-    if ((uintptr_t)__stop_guest_user <= (uintptr_t)__start_guest_user ||
-        (size_t)((uintptr_t)__stop_guest_user - (uintptr_t)__start_guest_user) > (UINT64_C(1) << 21)) {
-        kvm_skip_reason = "guest_user section empty or exceeds 2 MiB user code window";
-        guest_close(g);
-        return -1;
-    }
-    size_t ulen = (size_t)((uintptr_t)__stop_guest_user - (uintptr_t)__start_guest_user);
-    memcpy(g->mem + G_USER, __start_guest_user, ulen);
+    guest_copy_plan(g->mem, &kplan);
+    memcpy(g->mem + G_USER, __start_guest_user, (size_t)(__stop_guest_user - __start_guest_user));
     guest_aos(g->mem, G_AOS, &aos);
     guest_aos(g->mem, G_AOSB, &aosb);
     g->vcpu = ioctl(g->vm, KVM_CREATE_VCPU, 0);
@@ -775,57 +1417,10 @@ static int guest_open(Guest *g) {
     g->run_size = (size_t)msz;
     g->run = mmap(NULL, g->run_size, PROT_READ | PROT_WRITE, MAP_SHARED, g->vcpu, 0);
     if (g->run == MAP_FAILED) die("mmap kvm_run");
-    struct kvm_cpuid2 *cpuid = get_supported_cpuid(g->kvm);
-    int has_nx = 0, has_smep = 0, has_smap = 0;
-    uint64_t xcr0 = 3; /* x87 | SSE, plus supported AVX and AVX-512 state */
-    for (uint32_t i = 0; i < cpuid->nent; ++i) {
-        const struct kvm_cpuid_entry2 *e = &cpuid->entries[i];
-        if (e->function == 0x80000001u && (e->edx & (1u << 20))) has_nx = 1;
-        if (e->function == 7 && e->index == 0) {
-            has_smep = (e->ebx & (1u << 7)) != 0;
-            has_smap = (e->ebx & (1u << 20)) != 0;
-        }
-        if (e->function == 0xd && e->index == 0) xcr0 |= e->eax & 0xe7;
-    }
-    if (!has_nx || !has_smep || !has_smap) {
-        free(cpuid);
-        kvm_skip_reason = !has_nx ? "KVM guest CPUID lacks required NX" :
-                          !has_smep ? "KVM guest CPUID lacks required SMEP" : "KVM guest CPUID lacks required SMAP";
-        guest_close(g);
-        return -1;
-    }
     /* KVM_SET_CPUID2 must precede KVM_SET_SREGS so the vCPU advertises NX before setting EFER.NXE. */
     if (ioctl(g->vcpu, KVM_SET_CPUID2, cpuid)) die("KVM_SET_CPUID2");
     free(cpuid);
-    struct kvm_sregs sr;
-    if (ioctl(g->vcpu, KVM_GET_SREGS, &sr)) die("KVM_GET_SREGS");
-    set_seg(&sr.cs, 0x08, 11, 1, 0);
-    set_seg(&sr.ds, 0x10, 3, 0, 0);
-    sr.es = sr.fs = sr.ss = sr.ds;
-    set_seg(&sr.gs, 0x10, 3, 0, G_GSAREA);
-    memset(&sr.tr, 0, sizeof sr.tr);
-    sr.tr.base = G_TSS;
-    sr.tr.limit = 103;
-    sr.tr.selector = 0x30;
-    sr.tr.type = 11;
-    sr.tr.present = 1;
-    sr.gdt.base = G_GDT;
-    sr.gdt.limit = 8 * 8 - 1;
-    sr.idt.base = G_IDT;
-    sr.idt.limit = 32 * 16 - 1;
-    sr.cr3 = G_PML4;
-    sr.cr4 = (1u << 5) | (1u << 9) | (1u << 10) | (1u << 18) | CR4_SMEP | CR4_SMAP;
-    sr.cr0 = 0x80040033 | CR0_WP; /* PG, AM, WP, NE, ET, MP, PE */
-    sr.efer = (1u << 0) | (1u << 8) | (1u << 10) | EFER_NXE; /* SCE, LME, LMA, NXE */
-    if (ioctl(g->vcpu, KVM_SET_SREGS, &sr)) die("KVM_SET_SREGS");
-    struct kvm_sregs actual;
-    if (ioctl(g->vcpu, KVM_GET_SREGS, &actual)) die("KVM_GET_SREGS readback");
-    if (actual.cr3 != sr.cr3 || (actual.cr0 & sr.cr0) != sr.cr0 ||
-        (actual.cr4 & sr.cr4) != sr.cr4 || actual.efer != sr.efer) {
-        fprintf(stderr, "kvm_os_bench: KVM SREGS did not retain the required paging protections\n");
-        exit(1);
-    }
-    check_msr(g, MSR_EFER, sr.efer, 0);
+    guest_sregs(g);
     struct kvm_xcrs xcrs;
     memset(&xcrs, 0, sizeof xcrs);
     xcrs.nr_xcrs = 1;
@@ -837,14 +1432,26 @@ static int guest_open(Guest *g) {
     check_msr(g, MSR_LSTAR, (uint64_t)(uintptr_t)kvm_syscall_entry, 1);
     check_msr(g, MSR_CSTAR, 0, 1);
     check_msr(g, MSR_SFMASK, 0x47700, 1); /* clear AC among the masked flags for SMAP */
+    check_msr(g, MSR_SYSENTER_CS, 0, 1);  /* disarm the inherited SYSENTER entry point */
+    check_msr(g, MSR_SYSENTER_ESP, 0, 1);
+    check_msr(g, MSR_SYSENTER_EIP, 0, 1);
     long khz = ioctl(g->vcpu, KVM_GET_TSC_KHZ, 0);
     g->tsc_khz = khz > 0 ? (uint64_t)khz : 0;
+    if (o->mode == M_NOSMAP) return 0;
+    /* Boot once through kvm_kstart (CPUID gate, CR4, lidt, SYSRET, SYSCALL, HLT) and attest the result. */
+    GExit x;
+    guest_enter(g, (uint64_t)(uintptr_t)kvm_kstart, g->boot_flags, 1000, user_va(ku_null),
+                (uint64_t)(uintptr_t)kvm_raw_entry, &x, "boot");
+    if (x.r.rax != OP_EXIT || g->ndiag || (ex_word(x.ex, EX_SYS_RFLAGS) & RFLAGS_DIRTY)) {
+        guest_report("boot", &x);
+        exit(1);
+    }
+    guest_attest(g, "boot");
     return 0;
 }
 
 typedef struct { uint64_t cycles, sum, wall_ns; } Result;
 
-/* Runs one Ring-3 workload to completion (HLT) and decodes the exit registers. */
 /* Handler addresses of one arm, in the guest address space or the host's. */
 static void arm_fns(int arm, int guest, uint64_t fns[KNOPS]) {
     int impl = arms[arm].impl;
@@ -880,51 +1487,31 @@ static void prepare(int probe, int arm, int guest, uint8_t *st, KDesc *tab, uint
 enum { XK_OK, XK_ALIEN_TRAP, XK_UD, XK_OTHER };
 typedef struct { int kind; Result r; } Exit;
 
-/* Runs one Ring-3 workload until the guest halts and classifies how it stopped. */
+/* Runs one Ring-3 workload until the guest halts and classifies how it stopped. Every SYSCALL exit must have
+ * entered CPL0 with AC and DF clear (IA32_FMASK); a C twin's ud2 must trap at CPL0 on the kernel CS. */
 static Exit guest_exec(Guest *g, int arm, int kind, int64_t n, int probe) {
     uint64_t fns[KNOPS];
     arm_fns(arm, 1, fns);
     prepare(probe, arm, 1, g->mem + G_STATE, (KDesc *)(g->mem + G_KTABLE), G_STATE, fns);
-    memset(g->mem + G_EXC, 0xff, 24);
     int floor = arms[arm].impl == I_FLOOR;
-    check_msr(g, MSR_LSTAR, (uint64_t)(uintptr_t)(floor ? kvm_raw_entry : kvm_syscall_entry), 1);
-    struct kvm_regs r;
-    memset(&r, 0, sizeof r);
-    r.rip = (uint64_t)(uintptr_t)kvm_kstart;
-    r.rflags = 2;
-    r.rsi = (uint64_t)n;
     const char *ucode = probe == P_U32 ? ku_probe_u32 : kind_user[kind];
-    r.rdx = G_USER + (uint64_t)(ucode - __start_guest_user);
-    if (ioctl(g->vcpu, KVM_SET_REGS, &r)) die("KVM_SET_REGS");
-    int64_t t0 = now_ns();
-    int rc;
-    do rc = ioctl(g->vcpu, KVM_RUN, 0);
-    while (rc < 0 && errno == EINTR);
-    int64_t t1 = now_ns();
-    if (rc < 0) die("KVM_RUN");
-    /* HLT is the whole protocol. In particular, never read an I/O exit payload or reenter to service it. */
-    uint32_t reason = g->run->exit_reason;
-    if (reason != KVM_EXIT_HLT) {
-        fprintf(stderr, "kvm_os_bench: %s/%s rejected exit_reason=%u%s (HLT-only protocol)\n",
-                arms[arm].name, kind_names[kind], reason, reason == KVM_EXIT_IO ? " (KVM_EXIT_IO)" : "");
-        exit(1);
+    char what[96];
+    snprintf(what, sizeof what, "%s/%s", arms[arm].name, kind_names[kind]);
+    GExit e;
+    guest_enter(g, (uint64_t)(uintptr_t)kvm_kstart, g->boot_flags, (uint64_t)n, user_va(ucode),
+                (uint64_t)(uintptr_t)(floor ? kvm_raw_entry : kvm_syscall_entry), &e, what);
+    Exit x = {XK_OTHER, {e.r.rdi, fold_state(e.r.rsi, g->mem + G_STATE), e.wall_ns}};
+    uint64_t vec = ex_word(e.ex, EX_VEC), cs = ex_word(e.ex, EX_CS);
+    if (e.r.rax == OP_EXIT) x.kind = XK_OK;
+    else if (e.r.rax == OP_ALIEN_TRAP && e.r.rdi == 99) x.kind = XK_ALIEN_TRAP;
+    else if (e.r.rax == OP_KFAULT && vec == 6 && cs == KERNEL_CS) x.kind = XK_UD;
+    if ((x.kind == XK_OK || x.kind == XK_ALIEN_TRAP) && (ex_word(e.ex, EX_SYS_RFLAGS) & RFLAGS_DIRTY)) {
+        fprintf(stderr, "kvm_os_bench: %s entered CPL0 with AC or DF set\n", what);
+        x.kind = XK_OTHER;
     }
-    if (ioctl(g->vcpu, KVM_GET_REGS, &r)) die("KVM_GET_REGS");
-    uint64_t vec;
-    memcpy(&vec, g->mem + G_EXC, sizeof vec);
-    Exit x = {XK_OTHER, {r.rdi, fold_state(r.rsi, g->mem + G_STATE), (uint64_t)(t1 - t0)}};
-    if (r.rax == OP_EXIT) x.kind = XK_OK;
-    else if (r.rax == OP_ALIEN_TRAP && r.rdi == 99) x.kind = XK_ALIEN_TRAP;
-    else if (r.rax == OP_FAULT && vec == 6) x.kind = XK_UD;
+    if (g->ndiag) x.kind = XK_OTHER;
     if (x.kind == XK_OTHER || (x.kind != XK_OK && probe == P_NONE)) {
-        uint64_t exc[3];
-        memcpy(exc, g->mem + G_EXC, sizeof exc);
-        fprintf(stderr,
-                "kvm_os_bench: %s/%s guest stopped: exit_reason=%u rax=%#llx rdi=%#llx rip=%#llx "
-                "vector=%#llx word0=%#llx word1=%#llx\n",
-                arms[arm].name, kind_names[kind], g->run->exit_reason, (unsigned long long)r.rax,
-                (unsigned long long)r.rdi, (unsigned long long)r.rip, (unsigned long long)exc[0],
-                (unsigned long long)exc[1], (unsigned long long)exc[2]);
+        guest_report(what, &e);
         exit(1);
     }
     return x;
@@ -1134,15 +1721,79 @@ static Result linux_run(int which, int64_t n) {
 }
 
 /* ---- Driver ---- */
-static int64_t parse(const char *s, int64_t lo, int64_t hi) {
-    char *end;
-    errno = 0;
-    long long v = strtoll(s, &end, 10);
-    if (errno || end == s || *end || v < lo || v > hi) {
-        fprintf(stderr, "kvm_os_bench: bad numeric argument '%s'\n", s);
-        exit(2);
+static _Noreturn void usage(const char *prog) {
+    fprintf(stderr,
+            "Usage: %s [--kernel ELF] [--kvm-dev PATH] [--no-kvm] AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU "
+            "[BEFORE_ELF BEFORE_OFFSETS]\n"
+            "       %s [--kernel ELF] [--kvm-dev PATH] --mode parity AOS_ELF AOS_OFFSETS ITERS CPU "
+            "[BEFORE_ELF BEFORE_OFFSETS]\n"
+            "       %s [--kernel ELF] [--kvm-dev PATH] --mode probe|witness|nosmap AOS_ELF AOS_OFFSETS CPU\n"
+            "       %s [--kernel ELF] [--kvm-dev PATH] --mode io_test --io-case 0..4 AOS_ELF AOS_OFFSETS CPU\n"
+            "  ROUNDS 1..99, ITERS 1000..50000000; exit 77 when a KVM-only mode has no usable /dev/kvm\n",
+            prog, prog, prog, prog);
+    exit(2);
+}
+
+/* Strict CLI: each option at most once, option values never option-like, exact per-mode positional counts and
+ * strictly decimal in-range numbers. Any violation exits 2 with Usage: on stderr. */
+static void parse_args(int argc, char **argv, Opts *o) {
+    const char *prog = argc > 0 && argv[0] ? argv[0] : "kvm_os_bench", *pos[8];
+    int npos = 0, seen_mode = 0;
+    uint64_t v;
+    memset(o, 0, sizeof *o);
+    o->io_case = -1;
+    for (int i = 1; i < argc; ++i) {
+        const char *a = argv[i];
+        if (!strcmp(a, "--no-kvm")) {
+            if (o->no_kvm) usage(prog);
+            o->no_kvm = 1;
+        } else if (!strcmp(a, "--mode") || !strcmp(a, "--kernel") || !strcmp(a, "--kvm-dev") ||
+                   !strcmp(a, "--io-case")) {
+            const char *val = i + 1 < argc ? argv[++i] : NULL;
+            if (!k1_path_arg_valid(val)) usage(prog);
+            if (!strcmp(a, "--mode")) {
+                int m = 0;
+                while (m < M_COUNT && strcmp(val, mode_names[m])) ++m;
+                if (seen_mode || m == M_COUNT) usage(prog);
+                o->mode = m;
+                seen_mode = 1;
+            } else if (!strcmp(a, "--kernel")) {
+                if (o->kernel) usage(prog);
+                o->kernel = val;
+            } else if (!strcmp(a, "--kvm-dev")) {
+                if (o->kvm_dev) usage(prog);
+                o->kvm_dev = val;
+            } else {
+                if (o->io_case >= 0 || !k1_parse_u64_range(val, 0, 4, &v)) usage(prog);
+                o->io_case = (int)v;
+            }
+        } else if (!k1_path_arg_valid(a) || npos == 8) {
+            usage(prog);
+        } else {
+            pos[npos++] = a;
+        }
     }
-    return v;
+    int bench = o->mode == M_BENCH, parity = o->mode == M_PARITY, base = bench ? 5 : parity ? 4 : 3;
+    if ((npos != base && (!(bench || parity) || npos != base + 2)) || ((o->mode == M_IO) != (o->io_case >= 0)))
+        usage(prog);
+    o->aos_elf = pos[0];
+    o->aos_off = pos[1];
+    int k = 2;
+    if (bench) {
+        if (!k1_parse_u64_range(pos[k++], 1, 99, &v)) usage(prog);
+        o->rounds = (int)v;
+    }
+    if (bench || parity) {
+        if (!k1_parse_u64_range(pos[k++], 1000, 50000000, &v)) usage(prog);
+        o->iters = (int64_t)v;
+    }
+    if (!k1_parse_u64_range(pos[k++], 0, CPU_SETSIZE - 1, &v)) usage(prog);
+    o->cpu = (int)v;
+    if (npos == base + 2) {
+        o->before_elf = pos[k];
+        o->before_off = pos[k + 1];
+    }
+    if (!o->kvm_dev) o->kvm_dev = "/dev/kvm";
 }
 
 static uint64_t calibrate_tsc_khz(void) {
@@ -1202,6 +1853,7 @@ static int arm_enabled(int arm, int kind, int kvm_ok) {
 static int trap_probes(Guest *g, int kvm_ok) {
     static const char *const probe_names[] = {"", "slice_bounds", "u32_range"};
     static const int probe_kind[] = {0, K_PTE, K_IPC};
+    int count = 0;
     for (int a = 0; a < A_COUNT; ++a)
         for (int p = P_SLICE; p <= P_U32; ++p) {
             int k = probe_kind[p];
@@ -1219,8 +1871,9 @@ static int trap_probes(Guest *g, int kvm_ok) {
             }
             printf("META trap_probe_%s_%s %s\n", arms[a].name, probe_names[p],
                    want == XK_ALIEN_TRAP ? "alien_s_trap" : "ud2_trap");
+            ++count;
         }
-    return 0;
+    return count;
 }
 
 typedef int64_t (*lf_obj_epoch_fn)(const uint8_t *, int64_t, int64_t);
@@ -1481,20 +2134,178 @@ static int leaf_security_checks(void) {
     return 0;
 }
 
-int main(int argc, char **argv) {
-    int no_kvm = argc > 1 && !strcmp(argv[argc - 1], "--no-kvm");
-    int npos = argc - 1 - no_kvm;
-    if (npos != 5 && npos != 7) {
-        fprintf(stderr, "Usage: %s AOS_ELF AOS_OFFSETS ROUNDS ITERS CPU [BEFORE_ELF BEFORE_OFFSETS] [--no-kvm]\n",
-                argv[0]);
-        return 2;
+/* Pre-timing gate shared by bench and parity: S1 trap probes, direct-leaf hardening, differential fuzz, and every
+ * enabled arm (KVM and direct, Alien-S and both C twins) matching the c_direct oracle on every workload. */
+static int run_checks(Guest *g, int kvm_ok, int64_t n, uint64_t expect[K_COUNT], int *nprobes, uint64_t *fz_out) {
+    *nprobes = trap_probes(g, kvm_ok);
+    if (*nprobes < 0 || leaf_security_checks()) return -1;
+    uint64_t fz = fuzz_arm(6, 200000); /* c_direct is the oracle */
+    for (int a = 0; a < A_COUNT; ++a)
+        if (!arms[a].kvm && arm_enabled(a, K_NULL, kvm_ok) && fuzz_arm(a, 200000) != fz) {
+            fprintf(stderr, "kvm_os_bench: differential fuzz mismatch for %s\n", arms[a].name);
+            return -1;
+        }
+    printf("META fuzz_steps 200000\nMETA fuzz_hash %016" PRIx64 "\n", fz);
+    *fz_out = fz;
+    /* Warm-up and oracle: every arm must agree with c_direct on a short run before timing. */
+    for (int k = 0; k < K_COUNT; ++k) {
+        expect[k] = direct_run(6, k, n).sum; /* c_direct is the oracle */
+        for (int a = 0; a < A_COUNT; ++a) {
+            if (!arm_enabled(a, k, kvm_ok)) continue;
+            Result r = run_arm(g, a, k, n);
+            if (arms[a].impl != I_FLOOR && r.sum != expect[k]) {
+                fprintf(stderr, "kvm_os_bench: checksum mismatch %s/%s: %016" PRIx64 " != %016" PRIx64 "\n",
+                        arms[a].name, kind_names[k], r.sum, expect[k]);
+                return -1;
+            }
+        }
+        printf("META checksum_%s %016" PRIx64 "\n", kind_names[k], expect[k]);
     }
-    int rounds = (int)parse(argv[3], 1, 99);
-    int64_t n = parse(argv[4], 1000, 50000000);
-    int cpu = (int)parse(argv[5], 0, CPU_SETSIZE - 1);
+    return 0;
+}
+
+/* Interleaved, rotated timing rounds (unchanged protocol): every arm keeps the oracle checksum. */
+static int run_rounds(Guest *g, int kvm_ok, int rounds, int64_t n, const uint64_t expect[K_COUNT]) {
+    for (int round = 0; round < rounds; ++round) {
+        for (int k = 0; k < K_COUNT; ++k)
+            for (int j = 0; j < A_COUNT; ++j) {
+                int a = (j + round) % A_COUNT;
+                if (!arm_enabled(a, k, kvm_ok)) continue;
+                Result r = run_arm(g, a, k, n);
+                if (arms[a].impl != I_FLOOR && r.sum != expect[k]) {
+                    fprintf(stderr, "kvm_os_bench: checksum drift %s/%s\n", arms[a].name, kind_names[k]);
+                    return -1;
+                }
+                emit("layer0", kind_names[k], arms[a].name, round, n, kind_syscalls[k], r);
+            }
+        for (int l = 0; l < L_COUNT; ++l) {
+            int64_t ln = n / linux_div[l];
+            emit("linux", linux_names[l], "linux_host", round, ln, linux_syscalls[l], linux_run(l, ln));
+        }
+    }
+    return 0;
+}
+
+/* Runs one untimed Ring-3 witness step from a fresh kvm_kstart boot. */
+static void witness_step(Guest *g, const char *uentry, GExit *x, const char *what) {
+    guest_enter(g, (uint64_t)(uintptr_t)kvm_kstart, g->boot_flags, 1, user_va(uentry),
+                (uint64_t)(uintptr_t)kvm_syscall_entry, x, what);
+    if (g->ndiag) {
+        fprintf(stderr, "kvm_os_bench: %s wrote %zu unexpected diagnostic byte(s)\n", what, g->ndiag);
+        exit(1);
+    }
+}
+
+/* Requires a Ring-3 fault (CS 0x2b) with the given vector, error code and faulting user RIP. */
+static void witness_fault(const GExit *x, uint64_t vec, uint64_t err, const char *at, const char *what) {
+    if (x->r.rax != OP_FAULT || ex_word(x->ex, EX_VEC) != vec || ex_word(x->ex, EX_ERR) != err ||
+        ex_word(x->ex, EX_CS) != USER_CS || ex_word(x->ex, EX_RIP) != user_va(at)) {
+        guest_report(what, x);
+        exit(1);
+    }
+}
+
+/* Live Ring-3 AC/DF flag-leak witness across raw IA32_FMASK SYSCALL entry, #UD and #PF, the UMIP witness
+ * (sgdt -> #GP, vector 13) when the vCPU advertises UMIP, then a full SREGS/MSR/IDT attestation. */
+static int run_witness(Guest *g) {
+    GExit x;
+    unsigned dirty = 0, leaks = 0;
+    witness_step(g, ku_w_sc, &x, "witness/syscall");
+    if (x.r.rax != OP_EXIT) {
+        guest_report("witness/syscall", &x);
+        return 1;
+    }
+    dirty += (ex_word(x.ex, EX_SYS_USER) & RFLAGS_DIRTY) == RFLAGS_DIRTY;
+    leaks += (ex_word(x.ex, EX_SYS_RFLAGS) & RFLAGS_DIRTY) != 0;
+    witness_step(g, ku_w_ud, &x, "witness/ud");
+    witness_fault(&x, 6, 0, ku_w_ud_at, "witness/ud");
+    dirty += (ex_word(x.ex, EX_RFLAGS) & RFLAGS_DIRTY) == RFLAGS_DIRTY;
+    leaks += (ex_word(x.ex, EX_TRAP_RFLAGS) & RFLAGS_DIRTY) != 0;
+    witness_step(g, ku_w_pf, &x, "witness/pf");
+    witness_fault(&x, 14, 5, ku_w_pf_at, "witness/pf"); /* present | user, read */
+    if (ex_word(x.ex, EX_CR2) != G_GDT) {
+        guest_report("witness/pf cr2", &x);
+        return 1;
+    }
+    dirty += (ex_word(x.ex, EX_RFLAGS) & RFLAGS_DIRTY) == RFLAGS_DIRTY;
+    leaks += (ex_word(x.ex, EX_TRAP_RFLAGS) & RFLAGS_DIRTY) != 0;
+    if (dirty != 3 || leaks != 0) {
+        fprintf(stderr, "kvm_os_bench: flag-leak witness failed: dirty_traps=%u flag_leaks=%u\n", dirty, leaks);
+        return 1;
+    }
+    unsigned umip_gp = 0, umip_vec = 0;
+    if (g->has_umip) {
+        witness_step(g, ku_w_sgdt, &x, "witness/umip");
+        witness_fault(&x, 13, 0, ku_w_sgdt_at, "witness/umip");
+        umip_gp = 1;
+        umip_vec = (unsigned)ex_word(x.ex, EX_VEC);
+    }
+    guest_attest(g, "witness");
+    printf("witness ok idt_vectors=%d dirty_traps=%u flag_leaks=%u smep=1 smap=1 umip=%d umip_gp=%u umip_vec=%u "
+           "nxe=1 wp=1 sfmask=0x%x\n",
+           guest_idt_vectors(g), dirty, leaks, g->has_umip, umip_gp, umip_vec, SFMASK_VALUE);
+    return 0;
+}
+
+/* Ring-0 I/O probes: cases 0..3 must be rejected by guest_io (exit 1); case 4 is the modeled positive control. */
+static int run_io_test(Guest *g, int io_case) {
+    GExit x;
+    guest_enter(g, (uint64_t)(uintptr_t)kvm_io_entry, (uint64_t)io_case, 0, 0,
+                (uint64_t)(uintptr_t)kvm_syscall_entry, &x, "io_test");
+    if (io_case != 4) {
+        fprintf(stderr, "kvm_os_bench: io_test case %d was not rejected\n", io_case);
+        return 1;
+    }
+    if (x.r.rax != OP_EXIT || g->ndiag != 1 || g->diag[0] != 0x4b) {
+        guest_report("io_test", &x);
+        return 1;
+    }
+    printf("io_test ok case=4 port=0xe9 diag=0x4b\n");
+    return 0;
+}
+
+/* With CPUID SMAP masked, kvm_kstart must report diagnostic 49 on the modeled port and halt before lidt: no
+ * clac runs, no IDT is activated, and CR4.SMEP/SMAP stay clear (no triple fault). */
+static int run_nosmap(Guest *g) {
+    GExit x;
+    guest_enter(g, (uint64_t)(uintptr_t)kvm_kstart, g->boot_flags, 1, user_va(ku_null),
+                (uint64_t)(uintptr_t)kvm_raw_entry, &x, "nosmap");
+    struct kvm_sregs s;
+    memset(&s, 0xff, sizeof s);
+    if (ioctl(g->vcpu, KVM_GET_SREGS, &s)) die("KVM_GET_SREGS nosmap");
+    if (x.r.rax != OP_DIAG || x.r.rdi != DIAG_NO_FEATURE || g->ndiag != 1 || g->diag[0] != DIAG_NO_FEATURE ||
+        s.idt.base != 0 || s.idt.limit != 0 || (s.cr4 & (CR4_SMEP | CR4_SMAP | CR4_UMIP))) {
+        guest_report("nosmap", &x);
+        return 1;
+    }
+    printf("nosmap ok diag=%d idt_activated=0 cr4_smep=0 cr4_smap=0\n", DIAG_NO_FEATURE);
+    return 0;
+}
+
+/* Validates every image before /dev/kvm: the embedded supervisor image (or --kernel, matched against it), then
+ * the Alien-S image and its offsets. Sanitizer and PIE builds cannot host the guest and skip only KVM arms. */
+static const char *load_images(const Opts *o) {
+    const char *err = NULL, *why = NULL;
+    static K1Plan live;
+    if (KVM_SANITIZED) why = "sanitizer build (Ring-0 code cannot call the sanitizer runtime)";
+    else if ((uintptr_t)kvm_kstart < G_IMG_LO || (uintptr_t)kvm_kstart >= G_IMG_HI)
+        why = "executable not linked -no-pie at 0x400000";
+    else if (k1_plan_embedded(&live, &err)) k1_loader_fail("embedded", err);
+    if (o->kernel && why) k1_loader_fail(o->kernel, why);
+    if (o->kernel && k1_plan_file(o->kernel, &live, &kplan, &err)) k1_loader_fail(o->kernel, err);
+    if (!o->kernel && !why) kplan = live;
+    load_aos(&aos, o->aos_elf, o->aos_off, 1);
+    if (o->before_elf) load_aos(&aosb, o->before_elf, o->before_off, 0);
+    return why;
+}
+
+int main(int argc, char **argv) {
+    Opts o;
+    parse_args(argc, argv, &o);
+    if (atexit(teardown)) die("atexit");
     cpu_set_t set;
     CPU_ZERO(&set);
-    CPU_SET(cpu, &set);
+    CPU_SET(o.cpu, &set);
     if (sched_setaffinity(0, sizeof set, &set)) die("sched_setaffinity");
     setvbuf(stdout, NULL, _IOLBF, 0);
     int pers = personality(0xffffffffUL);
@@ -1503,62 +2314,53 @@ int main(int argc, char **argv) {
         fprintf(stderr, "kvm_os_bench: READ_IMPLIES_EXEC is incompatible with an RW-only snapshot\n");
         return 1;
     }
-    load_aos(&aos, argv[1], argv[2], 1);
-    if (npos == 7) load_aos(&aosb, argv[6], argv[7], 0);
+    const char *no_guest = load_images(&o);
     /* Alien's x86-64 runtime convention reserves GS for thread state; give direct calls a scratch block. */
     static _Alignas(64) unsigned char gs_area[512];
     if (syscall(SYS_arch_prctl, ARCH_SET_GS, gs_area)) die("arch_prctl");
-    Guest g = {-1, -1, -1, NULL, NULL, 0, 0};
-    int kvm_ok = !no_kvm && guest_open(&g) == 0;
-    if (no_kvm) kvm_skip_reason = "--no-kvm";
+    static Guest g;
+    memset(&g, 0, sizeof g);
+    g.kvm = g.vm = g.vcpu = -1;
+    int kvm_ok = !o.no_kvm && !no_guest && guest_open(&g, &o) == 0;
+    if (o.no_kvm) kvm_skip_reason = "--no-kvm";
+    else if (no_guest) kvm_skip_reason = no_guest;
+    if (!kvm_ok && o.mode != M_BENCH) {
+        fprintf(stderr, "kvm_os_bench: %s mode needs KVM: %s\n", mode_names[o.mode],
+                kvm_skip_reason ? kvm_skip_reason : "/dev/kvm unavailable");
+        return EXIT_NO_KVM;
+    }
+    switch (o.mode) {
+    case M_PROBE: printf("ok\n"); return 0;
+    case M_WITNESS: return run_witness(&g);
+    case M_IO: return run_io_test(&g, o.io_case);
+    case M_NOSMAP: return run_nosmap(&g);
+    default: break;
+    }
     uint64_t khz = kvm_ok && g.tsc_khz ? g.tsc_khz : calibrate_tsc_khz();
-    print_meta(cpu, khz, kvm_ok);
-    if (kvm_ok) printf("META kvm_protections nxe,wp,smep,smap\n");
+    print_meta(o.cpu, khz, kvm_ok);
+    if (kvm_ok)
+        printf("META kvm_protections nxe,wp,smep,smap%s\nMETA idt_vectors %d\nMETA guest_image %s\n",
+               g.has_umip ? ",umip" : "", guest_idt_vectors(&g), o.kernel ? "kernel_file" : "embedded");
     else printf("SKIP %s\n", kvm_skip_reason ? kvm_skip_reason : "/dev/kvm unavailable");
-    if (trap_probes(&g, kvm_ok)) return 1;
-    if (leaf_security_checks()) return 1;
-    uint64_t fz = fuzz_arm(6, 200000); /* c_direct is the oracle */
-    for (int a = 0; a < A_COUNT; ++a)
-        if (!arms[a].kvm && arm_enabled(a, K_NULL, kvm_ok) && fuzz_arm(a, 200000) != fz) {
-            fprintf(stderr, "kvm_os_bench: differential fuzz mismatch for %s\n", arms[a].name);
-            return 1;
-        }
-    printf("META fuzz_steps 200000\nMETA fuzz_hash %016" PRIx64 "\n", fz);
-    /* Warm-up and oracle: every arm must agree with c_direct on a short run before timing. */
-    uint64_t expect[K_COUNT];
-    for (int k = 0; k < K_COUNT; ++k) {
-        expect[k] = direct_run(6, k, n).sum; /* c_direct is the oracle */
+    uint64_t expect[K_COUNT], fz = 0;
+    int nprobes = 0;
+    if (run_checks(&g, kvm_ok, o.iters, expect, &nprobes, &fz)) return 1;
+    if (o.mode == M_PARITY) {
+        int nkvm = 0, ndirect = 0;
         for (int a = 0; a < A_COUNT; ++a) {
-            if (!arm_enabled(a, k, kvm_ok)) continue;
-            Result r = run_arm(&g, a, k, n);
-            if (arms[a].impl != I_FLOOR && r.sum != expect[k]) {
-                fprintf(stderr, "kvm_os_bench: checksum mismatch %s/%s: %016" PRIx64 " != %016" PRIx64 "\n",
-                        arms[a].name, kind_names[k], r.sum, expect[k]);
-                return 1;
-            }
+            if (!arm_enabled(a, K_NULL, kvm_ok)) continue;
+            if (arms[a].kvm) ++nkvm;
+            else ++ndirect;
         }
-        printf("META checksum_%s %016" PRIx64 "\n", kind_names[k], expect[k]);
+        guest_attest(&g, "parity");
+        printf("parity ok workloads=%d kvm_arms=%d direct_arms=%d trap_probes=%d fuzz=%016" PRIx64, K_COUNT, nkvm,
+               ndirect, nprobes, fz);
+        for (int k = 0; k < K_COUNT; ++k) printf(" %s=%016" PRIx64, kind_names[k], expect[k]);
+        printf("\n");
+        return 0;
     }
-    for (int round = 0; round < rounds; ++round) {
-        for (int k = 0; k < K_COUNT; ++k)
-            for (int j = 0; j < A_COUNT; ++j) {
-                int a = (j + round) % A_COUNT;
-                if (!arm_enabled(a, k, kvm_ok)) continue;
-                Result r = run_arm(&g, a, k, n);
-                if (arms[a].impl != I_FLOOR && r.sum != expect[k]) {
-                    fprintf(stderr, "kvm_os_bench: checksum drift %s/%s\n", arms[a].name, kind_names[k]);
-                    return 1;
-                }
-                emit("layer0", kind_names[k], arms[a].name, round, n, kind_syscalls[k], r);
-            }
-        for (int l = 0; l < L_COUNT; ++l) {
-            int64_t ln = n / linux_div[l];
-            emit("linux", linux_names[l], "linux_host", round, ln, linux_syscalls[l],
-                 linux_run(l, ln));
-        }
-    }
-    if (kvm_ok) guest_close(&g);
-    munmap(aos.bytes, aos.size);
-    if (aosb.bytes) munmap(aosb.bytes, aosb.size);
+    if (run_rounds(&g, kvm_ok, o.rounds, o.iters, expect)) return 1;
+    if (kvm_ok) guest_attest(&g, "final");
+    guest_close(&g);
     return 0;
 }

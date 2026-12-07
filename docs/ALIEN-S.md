@@ -75,9 +75,9 @@ On x86-64, all runtime routines (including these Typed Alien-S leaves) are preas
 
 Typed Alien-S Layer-0 OS modules are verified across both execution and machine-IR gates:
 
-- **Layer-0 self-test** ([`tests/run_alien_s_os_selftest.aln`](../tests/run_alien_s_os_selftest.aln)): executes `os_kernel_e2e`, `os_hardening_e2e` (overflow-free `sar` bounds, branchless forged `-1`/zero/negative epoch rejection, monotonic `obj_init` non-resurrection, and 32-bit modular IPC ring wraparound/corruption rejection), and trap-boundary probes on x86-64 and AArch64 (`qemu-aarch64`), and verifies **31/31** AArch64 functions (19 kernel + 11 p1c + 1 bounded) and **13/13** standalone x86-64 leaves (12 leaves + 1 bounded) under `build/alien-ir-verify --strict-unpriv`.
+- **Layer-0 self-test** ([`tests/run_alien_s_os_selftest.aln`](../tests/run_alien_s_os_selftest.aln)): executes `os_kernel_e2e`, `os_hardening_e2e` (overflow-free `sar` bounds, branchless forged `-1`/zero/negative epoch rejection, monotonic `obj_init` non-resurrection, and 32-bit modular IPC ring wraparound/corruption rejection), and trap-boundary probes on x86-64 and AArch64 (`qemu-aarch64`), and verifies **31/31** x86-64 and **31/31** AArch64 functions (19 kernel + 11 p1c + 1 bounded) under `build/alien-ir-verify --strict-unpriv`.
 - **KVM microkernel leaf suites under `alien-ir-verify --strict-unpriv`**:
-  - **K1 Ring-0 syscall microkernel** ([`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md)): **27/28** x86-64 (all **9/9** Ring-0 syscall handlers + 18/19 leaves; only the synthetic 8-live-value IPRA test leaf `os_ipra_mix`, which emits a frameless `push r14` save/restore, remains outside x86-64 `--strict-unpriv`) and **28/28** AArch64.
+  - **K1 Ring-0 syscall microkernel** ([`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md)): **28/28** x86-64 and **28/28** AArch64 wired directly into `kvm_build.aln` and `tests/run_os_kvm_test.aln`.
   - **K4 1,000-domain density KVM** ([`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md)): **9/9** x86-64 and **9/9** AArch64 wired directly into `kvm_build.aln` and `run_density_bench.aln` (including RAM-bounded `sar`-BCE `k4_write_pte`).
   - **SMP + VirtIO-Net guest** ([`docs/ALIEN-OS-SMP-NET.md`](ALIEN-OS-SMP-NET.md)): **45/45** x86-64 and **45/45** AArch64 verified with zero stubbing.
 
