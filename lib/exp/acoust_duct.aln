@@ -297,14 +297,49 @@
            (,ndr (zre ,cr ,ci ,ybr ,ybi ,dr ,di ,ydr ,ydi)) (,ndi (zim ,cr ,ci ,ybr ,ybi ,dr ,di ,ydr ,ydi))
            (,ns (f64* ,sc ,ys)))
        ,body))
-  ;; Expose an auditable matrix product while keeping unchecked storage constructors private.
+  ;; Magnitude of one finite lane as a new value (a zero lane gives +0).
+  (defmacro lane-mag (x) `(let ((u# ,x)) (if (f64< u# 0.0) (f64- 0.0 u#) (f64+ u# 0.0))))
+  ;; Larger magnitude of two finite lanes.
+  (defmacro wider (x y) `(let ((p# (lane-mag ,x)) (q# (lane-mag ,y))) (if (f64< p# q#) q# p#)))
+  ;; Largest lane magnitude of a row, or of a column, given as two complex entries.
+  (defmacro top4 (ar ai br bi) `(wider (wider ,ar ,ai) (wider ,br ,bi)))
+  ;; Real lane of one complex product of operands already scaled to at most unit magnitude.
+  (defmacro zmul-re (ar ai br bi) `(f64- (f64* ,ar ,br) (f64* ,ai ,bi)))
+  ;; Imaginary lane of the same complex product.
+  (defmacro zmul-im (ar ai br bi) `(f64+ (f64* ,ar ,bi) (f64* ,ai ,br)))
+  ;; Binds the nine lanes of the product of two exact poles (s=0) for body. Such factors are rank-one u_a*v_a^T
+  ;; and u_b*v_b^T, whose product keeps direction u_a*v_b^T even when the scalar v_a^T*u_b cancels, so that
+  ;; scalar is never formed: the pole u*v^T takes the left factor's dominant column u and the right factor's
+  ;; dominant row v, each divided by its largest lane. Every lane is then at most 2 in magnitude and the product
+  ;; of the two unit-lane entries has modulus at least 1, so the result of finite nonzero factors always passes
+  ;; lanes-ok?. Each selected lane is divided in its own branch, keeping operands out of value merges (all
+  ;; names are variables).
+  (defmacro with-pole (ar ai br bi cr ci dr di yar yai ybr ybi ycr yci ydr ydi nar nai nbr nbi ncr nci ndr ndi ns body)
+    `(let* ((c1# (top4 ,ar ,ai ,cr ,ci)) (c2# (top4 ,br ,bi ,dr ,di))
+            (r1# (top4 ,yar ,yai ,ybr ,ybi)) (r2# (top4 ,ycr ,yci ,ydr ,ydi))
+            (left# (f64>= c1# c2#)) (cn# (if left# c1# c2#)) (up# (f64>= r1# r2#)) (rn# (if up# r1# r2#))
+            (ur# (if left# (f64/ ,ar cn#) (f64/ ,br cn#))) (ui# (if left# (f64/ ,ai cn#) (f64/ ,bi cn#)))
+            (wr# (if left# (f64/ ,cr cn#) (f64/ ,dr cn#))) (wi# (if left# (f64/ ,ci cn#) (f64/ ,di cn#)))
+            (xr# (if up# (f64/ ,yar rn#) (f64/ ,ycr rn#))) (xi# (if up# (f64/ ,yai rn#) (f64/ ,yci rn#)))
+            (vr# (if up# (f64/ ,ybr rn#) (f64/ ,ydr rn#))) (vi# (if up# (f64/ ,ybi rn#) (f64/ ,ydi rn#)))
+            (,nar (zmul-re ur# ui# xr# xi#)) (,nai (zmul-im ur# ui# xr# xi#))
+            (,nbr (zmul-re ur# ui# vr# vi#)) (,nbi (zmul-im ur# ui# vr# vi#))
+            (,ncr (zmul-re wr# wi# xr# xi#)) (,nci (zmul-im wr# wi# xr# xi#))
+            (,ndr (zmul-re wr# wi# vr# vi#)) (,ndi (zmul-im wr# wi# vr# vi#))
+            (,ns 0.0))
+       ,body))
+  ;; Expose an auditable matrix product while keeping unchecked storage constructors private; two exact poles
+  ;; compose by with-pole.
   (def (acoust-transfer-multiply a b) ((x a) (y b)) -> (r/Result Transfer str)
     (with-lanes x ar ai br bi cr ci dr di sc
       (with-lanes y yar yai ybr ybi ycr yci ydr ydi ys
-        (with-product ar ai br bi cr ci dr di sc yar yai ybr ybi ycr yci ydr ydi ys
-                      nar nai nbr nbi ncr nci ndr ndi ns
-          (if (lanes-ok? nar nai nbr nbi ncr nci ndr ndi ns) (r/Ok (transfer nar nai nbr nbi ncr nci ndr ndi ns))
-            (r/Err "acoustics: indeterminate or overflowing cascade")))
+        (if (and (f64= sc 0.0) (f64= ys 0.0))
+          (with-pole ar ai br bi cr ci dr di yar yai ybr ybi ycr yci ydr ydi nar nai nbr nbi ncr nci ndr ndi ns
+            (r/Ok (transfer nar nai nbr nbi ncr nci ndr ndi ns)))
+          (with-product ar ai br bi cr ci dr di sc yar yai ybr ybi ycr yci ydr ydi ys
+                        nar nai nbr nbi ncr nci ndr ndi ns
+            (if (lanes-ok? nar nai nbr nbi ncr nci ndr ndi ns) (r/Ok (transfer nar nai nbr nbi ncr nci ndr ndi ns))
+              (r/Err "acoustics: indeterminate or overflowing cascade"))))
         (r/Err "acoustics: invalid transfer matrix"))
       (r/Err "acoustics: invalid transfer matrix")))
   ;; Compact output retains the ninth scale lane, including zero for a lossless pole.
@@ -342,6 +377,8 @@
   ;; the cardinal window with a nonzero fraction and a 2-part reduction forms its lanes (c, 0, 0, z0 s, 0,
   ;; s/z0, c, 0, 1) in registers, repeating cylinder, with-phase and with-sincos exactly; the shared phase
   ;; terms are harmless finite garbage for other segments, which step writes into the scratch row instead.
+  ;; Its scale is exactly 1, so only a stepped segment can meet a running cascade pole; two exact poles compose
+  ;; by with-pole, whose result needs no lanes-ok? check.
   (def- walk ((p f64-vec) (i i64) (n i64) (f f64) (rho f64) (speed f64) (w !f64-vec) (ar f64) (ai f64)
               (br f64) (bi f64) (cr f64) (ci f64) (dr f64) (di f64) (sc f64)) -> !f64-vec
     (if (fx= i n) (put9 w ar ai br bi cr ci dr di sc)
@@ -367,7 +404,10 @@
                  (yar (f64-vec-ref v 0)) (yai (f64-vec-ref v 1)) (ybr (f64-vec-ref v 2)) (ybi (f64-vec-ref v 3))
                  (ycr (f64-vec-ref v 4)) (yci (f64-vec-ref v 5)) (ydr (f64-vec-ref v 6)) (ydi (f64-vec-ref v 7))
                  (ys (f64-vec-ref v 8)))
-            (advance p i n f rho speed v ar ai br bi cr ci dr di sc yar yai ybr ybi ycr yci ydr ydi ys))))))
+            (if (and (f64= sc 0.0) (f64= ys 0.0))
+              (with-pole ar ai br bi cr ci dr di yar yai ybr ybi ycr yci ydr ydi nar nai nbr nbi ncr nci ndr ndi ns
+                (walk p (fx+ i 1) n f rho speed v nar nai nbr nbi ncr nci ndr ndi ns))
+              (advance p i n f rho speed v ar ai br bi cr ci dr di sc yar yai ybr ybi ycr yci ydr ydi ys)))))))
   ;; Boxes the walked cascade once, or reports the first rejected product.
   (def- cascade-result ((v f64-vec)) -> (r/Result Transfer str)
     (if (f64= (f64-vec-ref v 9) 0.0)
