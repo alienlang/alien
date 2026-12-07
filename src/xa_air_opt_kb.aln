@@ -1568,6 +1568,10 @@
 ;; to the expected shapes, and both the fixture and the optimized module pass the AIR verifier. Returns the failing
 ;; check names.
 (def xa-air-opt-kb-selftest ()
+  (append (xa-air-opt-kb-selftest-core) (xa-air-opt-kb-f64-selftest)))
+
+;; Known-bits fixture checks of xa-air-opt-kb-selftest (transfer agreement, fixture rewrites, review checks).
+(def xa-air-opt-kb-selftest-core ()
   (let* ((tr (xa-air-opt-kb-st-chains (xa-air-opt-kb-st-chain-list) (xa-air-opt-kb-st-words) nil
                (xa-air-opt-kb-st-chains (xa-air-opt-kb-st-chain-list) (xa-air-opt-kb-st-words) t nil)))
          (pr (xa-air-parse-str (xa-air-opt-kb-st-src))))
@@ -2104,3 +2108,486 @@
                      (ab (xa-air-opt-us-assemble blocks 0 nb reg-m sname gname pfx bren vren nil nil))
                      (all-blks (xa-air-list-to-vec (xa-append-fast (car ab) (cons gblk (cdr ab))))))
                 (xa-air-opt-l-fn-core (xa-air-opt-rebuild-fn fn all-blks))))))))))
+
+;;; ============================================================================
+;;; 11. Exact IEEE-754 f64 Constant Folding & Strength Reduction (xa-air-opt-kb-f64-fn)
+;;; ============================================================================
+;;; Runs first in the AIR-L cleanup pipeline (xa-air-opt-l-fn-core) on `loop-opt` functions, the user definitions of
+;;; `-O2` builds. An `f64` constant is `(l.bitcast (type f64) (i BITS))`. Each rewrite yields the very bits of the
+;;; original operation for every operand, under round-to-nearest-even, the only rounding mode AIR runs in:
+;;;   - `l.fdiv x c` with c = +-2^k, -1022 <= k <= 1022 (significand 0, biased exponent 1..2045) becomes
+;;;     `l.fmul x c'` with c' = 1/c = +-2^-k. c and c' are both normal and exact, so x / c and x * c' are the same
+;;;     real number x * 2^-k, which each operation rounds once, to the same subnormal, zero or infinity when it
+;;;     underflows or overflows. A zero x gives the zero of sign sign(x) * sign(c) either way, an infinite x the
+;;;     infinity of that sign and a NaN x the quieted x, its only NaN operand. k = 1023 is excluded: 1/c is subnormal.
+;;;   - `l.fmul x 2.0` (either operand order) becomes `l.fadd x x`: both are the correctly rounded 2x, with the same
+;;;     overflow to infinity, the same signed zero (-0 * 2 = -0 + -0 = -0) and the same quieted NaN payload.
+;;;   - `l.fadd`, `l.fsub`, `l.fmul` and `l.fdiv` of two constants, `l.fsqrt` of one and `l.fcmp` of two fold with the
+;;;     compiler's own binary64 arithmetic, IEEE-754 exact on every host it runs on, unless an operand or the result is
+;;;     a NaN: the sign of a newly generated NaN differs between targets, so NaNs are always left to the hardware.
+;;; Constant bits are read and written with exact integer arithmetic (xa-air-opt-kb-f64-of-bits, xa-be-a64-f64-to-bits),
+;;; so no host bit cast is involved.
+
+;; Bit pattern of the binary64 constant 2.0, the multiplier that `l.fmul x 2.0` -> `l.fadd x x` removes.
+(def xa-air-opt-kb-f64-two-bits () 4611686018427387904)
+
+;; 2^52, the weight of the lowest biased-exponent bit of a binary64 pattern.
+(def xa-air-opt-kb-f64-p52 () 4503599627370496)
+
+;; Fields `(neg e m)` of a signed 64-bit binary64 pattern: the sign flag, the biased exponent 0..2047 and the 52
+;; significand bits.
+(def xa-air-opt-kb-f64-fields (b)
+  (let* ((neg (< b 0))
+         (mag (if neg (+ b (xa-air-opt-kb-two63)) b))
+         (e (/ mag (xa-air-opt-kb-f64-p52))))
+    (list neg e (- mag (* e (xa-air-opt-kb-f64-p52))))))
+
+;; Exact binary64 value of a signed 64-bit pattern, or nil for a NaN pattern. Only power-of-two scaling of an integer
+;; below 2^53 is used (xa-be-a64-f64-ldexp), and every intermediate value is representable, so no step rounds.
+(def xa-air-opt-kb-f64-of-bits (b)
+  (let* ((fl (xa-air-opt-kb-f64-fields b))
+         (e (nth 1 fl))
+         (m (nth 2 fl)))
+    (if (and (= e 2047) (not (= m 0)))
+      nil
+      (let ((v (cond
+                 ((= e 2047) (f64 "inf"))
+                 ((= e 0) (xa-be-a64-f64-ldexp (f64 m) -1074))
+                 (t (xa-be-a64-f64-ldexp (f64 (+ m (xa-air-opt-kb-f64-p52))) (- e 1075))))))
+        (if (nth 0 fl) (f64* v (f64 -1)) v)))))
+
+;; Pattern of 1/c for a constant pattern c = +-2^k with -1022 <= k <= 1022 (zero significand, biased exponent e in
+;; 1..2045, so 1/c = +-2^-k has biased exponent 2046 - e and is normal too), or nil for any other pattern.
+(def xa-air-opt-kb-f64-recip-pow2 (b)
+  (let* ((fl (xa-air-opt-kb-f64-fields b))
+         (e (nth 1 fl)))
+    (if (or (not (= (nth 2 fl) 0)) (< e 1) (> e 2045))
+      nil
+      (let ((r (* (- 2046 e) (xa-air-opt-kb-f64-p52))))
+        (if (nth 0 fl) (- r (xa-air-opt-kb-two63)) r)))))
+
+;; Pattern of a folded result, or nil when it is a NaN (whose sign is target-specific).
+(def xa-air-opt-kb-f64-result (r)
+  (if (f64= r r) (xa-be-a64-f64-to-bits r) nil))
+
+;; Folds `l.fadd`/`l.fsub`/`l.fmul`/`l.fdiv` over two constant patterns with the compiler's IEEE-754 arithmetic, or
+;; nil when an operand or the result is a NaN.
+(def xa-air-opt-kb-f64-bin (opstr ba bb)
+  (let ((x (xa-air-opt-kb-f64-of-bits ba))
+        (y (xa-air-opt-kb-f64-of-bits bb)))
+    (cond
+      ((or (null x) (null y)) nil)
+      ((equal opstr "l.fadd") (xa-air-opt-kb-f64-result (f64+ x y)))
+      ((equal opstr "l.fsub") (xa-air-opt-kb-f64-result (f64- x y)))
+      ((equal opstr "l.fmul") (xa-air-opt-kb-f64-result (f64* x y)))
+      (t (xa-air-opt-kb-f64-result (f64/ x y))))))
+
+;; Folds `l.fsqrt` of a constant pattern (correctly rounded on every host; sqrt(-0) = -0), or nil for a NaN operand or
+;; a negative one (NaN result).
+(def xa-air-opt-kb-f64-sqrt (ba)
+  (let ((x (xa-air-opt-kb-f64-of-bits ba)))
+    (if (null x) nil (xa-air-opt-kb-f64-result (f64sqrt x)))))
+
+;; Truth ('true or 'false) of `l.fcmp pred` over two non-NaN constant patterns, or nil for a NaN operand or an unknown
+;; predicate. With no NaN, every ordered and unordered predicate reduces to the plain comparison (x <= y is not y < x).
+(def xa-air-opt-kb-f64-cmp (pred ba bb)
+  (let ((x (xa-air-opt-kb-f64-of-bits ba))
+        (y (xa-air-opt-kb-f64-of-bits bb)))
+    (cond
+      ((or (null x) (null y)) nil)
+      ((or (equal pred "olt") (equal pred "lt")) (if (f64< x y) 'true 'false))
+      ((or (equal pred "ogt") (equal pred "gt")) (if (f64< y x) 'true 'false))
+      ((or (equal pred "ole") (equal pred "le")) (if (f64< y x) 'false 'true))
+      ((or (equal pred "oge") (equal pred "ge")) (if (f64< x y) 'false 'true))
+      ((or (equal pred "oeq") (equal pred "eq") (equal pred "ueq")) (if (f64= x y) 'true 'false))
+      ((or (equal pred "one") (equal pred "une") (equal pred "ne")) (if (f64= x y) 'false 'true))
+      (t nil))))
+
+;; Constant pattern of an operand under the constant map cm (an `f64` SSA name -> its pattern), or nil.
+(def xa-air-opt-kb-f64-opnd (op cm)
+  (if (eq (xa-air-v-op-tag op) 'var) (get cm (xa-air-v-op-arg1 op)) nil))
+
+;; Pattern an instruction defines when it is an `f64` constant `(l.bitcast (type f64) (i BITS))`, or nil.
+(def xa-air-opt-kb-f64-const-of (ins opstr)
+  (let ((args (xa-air-inst-args ins))
+        (ds (xa-air-inst-dsts ins)))
+    (if (and (equal opstr "l.bitcast") (pairp ds) (null (cdr ds)) (equal (str (xa-air-v-dst-type (car ds))) "f64")
+             (pairp args) (pairp (cdr args)) (null (cdr (cdr args)))
+             (eq (xa-air-v-op-tag (car args)) 'imm-type) (equal (str (xa-air-v-op-arg1 (car args))) "f64")
+             (eq (xa-air-v-op-tag (nth 1 args)) 'imm-i) (numberp (xa-air-v-op-arg1 (nth 1 args)))
+             (not (f64p (xa-air-v-op-arg1 (nth 1 args)))) (xa-air-opt-kb-word-p (xa-air-v-op-arg1 (nth 1 args))))
+      (xa-air-v-op-arg1 (nth 1 args))
+      nil)))
+
+;; True for the float ops this section rewrites.
+(def xa-air-opt-kb-f64-op-p (opstr)
+  (or (equal opstr "l.fdiv") (equal opstr "l.fmul") (equal opstr "l.fadd") (equal opstr "l.fsub")
+      (equal opstr "l.fsqrt") (equal opstr "l.fcmp")))
+
+;; Scan of insts[i..n) adding every `f64` constant to cm and setting the flag once a rewritable float op appears;
+;; returns `(cm . flag)`.
+(def xa-air-opt-kb-f64-scan-insts ((insts vec) (i i64) (n i64) cm flag)
+  (if (fx>= i n)
+    (cons cm flag)
+    (let* ((ins (vec-ref insts i))
+           (op (xa-air-inst-op ins))
+           (opstr (if (stringp op) op (str op)))
+           (c (if (or (fx< (len opstr) 4) (not (fx= (char-code-at opstr 2) 98))) nil (xa-air-opt-kb-f64-const-of ins opstr))))
+      (xa-air-opt-kb-f64-scan-insts insts (fx+ i 1) n
+        (if (null c) cm (put cm (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) c))
+        (or flag (and (fx>= (len opstr) 5) (fx= (char-code-at opstr 2) 102) (xa-air-opt-kb-f64-op-p opstr)))))))
+
+;; xa-air-opt-kb-f64-scan-insts over blocks[b..nb).
+(def xa-air-opt-kb-f64-scan ((blocks vec) (b i64) (nb i64) cm flag)
+  (if (fx>= b nb)
+    (cons cm flag)
+    (let* ((insts (xa-air-blk-insts (vec-ref blocks b)))
+           (r (xa-air-opt-kb-f64-scan-insts insts 0 (vec-len insts) cm flag)))
+      (xa-air-opt-kb-f64-scan blocks (fx+ b 1) nb (car r) (cdr r)))))
+
+;; `f64` constant instruction defining dsts as the pattern bits, keeping the replaced instruction's source.
+(def xa-air-opt-kb-f64-const-inst (dsts bits isrc)
+  (xa-air-mk-inst dsts "l.bitcast" (list (list 'imm-type "f64") (list 'imm-i bits)) nil isrc nil))
+
+;; Rewrite of one binary `f64` op (dst d, operands a and b): a folded constant (outside loops, lp nil), `x / 2^k` as
+;; `x * 2^-k` (with a fresh constant from tmp) or `x * 2.0` as `x + x`. Returns `(acc cm tmp)` with the replacement
+;; prepended to the reversed list acc, or nil when the instruction stays.
+(def xa-air-opt-kb-f64-rw-bin (ins opstr d a b cm valtbl tmp acc lp)
+  (let* ((ca (xa-air-opt-kb-f64-opnd a cm))
+         (cb (xa-air-opt-kb-f64-opnd b cm))
+         (dsts (xa-air-inst-dsts ins))
+         (isrc (xa-air-inst-src ins))
+         (fv (if (or lp (null ca) (null cb)) nil (xa-air-opt-kb-f64-bin opstr ca cb)))
+         (rb (if (or (not (null fv)) (null cb) (not (equal opstr "l.fdiv"))) nil (xa-air-opt-kb-f64-recip-pow2 cb))))
+    (cond
+      ((not (null fv)) (list (cons (xa-air-opt-kb-f64-const-inst dsts fv isrc) acc) (put cm d fv) tmp))
+      ((not (null rb))
+       (let ((fr (xa-air-opt-fresh-var "kf_" tmp valtbl)))
+         (list (cons (xa-air-mk-inst dsts "l.fmul" (list a (list 'var (car fr))) (xa-air-inst-facts ins) isrc
+                       (xa-air-inst-attrs ins))
+                 (cons (xa-air-opt-kb-f64-const-inst (list (list (car fr) "f64")) rb isrc) acc))
+           cm (cdr fr))))
+      ((not (equal opstr "l.fmul")) nil)
+      ((and (not (null cb)) (= cb (xa-air-opt-kb-f64-two-bits)))
+       (list (cons (xa-air-mk-inst dsts "l.fadd" (list a a) (xa-air-inst-facts ins) isrc (xa-air-inst-attrs ins)) acc)
+         cm tmp))
+      ((and (not (null ca)) (= ca (xa-air-opt-kb-f64-two-bits)))
+       (list (cons (xa-air-mk-inst dsts "l.fadd" (list b b) (xa-air-inst-facts ins) isrc (xa-air-inst-attrs ins)) acc)
+         cm tmp))
+      (t nil))))
+
+;; Rewrite of one instruction (see xa-air-opt-kb-f64-rw-bin; `l.fsqrt` folds outside loops, `l.fcmp` anywhere).
+;; Returns `(acc cm tmp)` or nil when the instruction stays.
+(def xa-air-opt-kb-f64-rw (ins cm valtbl tmp acc lp)
+  (let* ((ds (xa-air-inst-dsts ins))
+         (dn (if (and (pairp ds) (null (cdr ds))) (xa-air-v-dst-name (car ds)) nil))
+         (dty (if (null dn) "" (str (xa-air-v-dst-type (car ds)))))
+         (op (xa-air-inst-op ins))
+         (opstr (if (stringp op) op (str op)))
+         (args (xa-air-inst-args ins))
+         (na (xa-list-len args)))
+    (cond
+      ((or (null dn) (fx< (len opstr) 6) (not (fx= (char-code-at opstr 2) 102)) (not (xa-air-opt-kb-f64-op-p opstr)))
+       nil)
+      ((equal opstr "l.fcmp")
+       (let ((tv (if (and (equal dty "b1") (fx= na 3) (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                          (not (null (xa-air-opt-kb-f64-opnd (nth 1 args) cm)))
+                          (not (null (xa-air-opt-kb-f64-opnd (nth 2 args) cm))))
+                   (xa-air-opt-kb-f64-cmp (str (xa-air-v-op-arg1 (car args)))
+                     (xa-air-opt-kb-f64-opnd (nth 1 args) cm) (xa-air-opt-kb-f64-opnd (nth 2 args) cm))
+                   nil)))
+         (if (null tv)
+           nil
+           (list (cons (xa-air-opt-l-b1-fold-inst ds (xa-air-inst-src ins) (xa-air-inst-attrs ins) (eq tv 'true)) acc)
+             cm tmp))))
+      ((not (equal dty "f64")) nil)
+      ((equal opstr "l.fsqrt")
+       (let* ((ca (if (and (fx= na 1) (not lp)) (xa-air-opt-kb-f64-opnd (car args) cm) nil))
+              (fv (if (null ca) nil (xa-air-opt-kb-f64-sqrt ca))))
+         (if (null fv)
+           nil
+           (list (cons (xa-air-opt-kb-f64-const-inst ds fv (xa-air-inst-src ins)) acc) (put cm dn fv) tmp))))
+      ((fx= na 2) (xa-air-opt-kb-f64-rw-bin ins opstr dn (car args) (nth 1 args) cm valtbl tmp acc lp))
+      (t nil))))
+
+;; Rewrites insts[i..n) under cm (lp: the block lies on a cycle); returns `(insts-or-nil cm tmp)`, the new vector
+;; being nil when nothing changed.
+(def xa-air-opt-kb-f64-rw-insts ((insts vec) (i i64) (n i64) cm valtbl tmp acc chg lp)
+  (if (fx>= i n)
+    (list (if chg (xa-air-list-to-vec (reverse acc)) nil) cm tmp)
+    (let* ((ins (vec-ref insts i))
+           (r (xa-air-opt-kb-f64-rw ins cm valtbl tmp acc lp)))
+      (if (null r)
+        (xa-air-opt-kb-f64-rw-insts insts (fx+ i 1) n cm valtbl tmp (cons ins acc) chg lp)
+        (xa-air-opt-kb-f64-rw-insts insts (fx+ i 1) n (nth 1 r) valtbl (nth 2 r) (car r) t lp)))))
+
+;; True when insts[i..n) hold an `f64` arithmetic op or square root whose operands are all constants under cm (a
+;; fold candidate).
+(def xa-air-opt-kb-f64-cc-p ((insts vec) (i i64) (n i64) cm)
+  (if (fx>= i n)
+    nil
+    (let* ((ins (vec-ref insts i))
+           (opstr (str (xa-air-inst-op ins)))
+           (args (xa-air-inst-args ins)))
+      (if (and (xa-air-opt-kb-f64-op-p opstr) (not (equal opstr "l.fcmp")) (pairp args)
+               (not (null (xa-air-opt-kb-f64-opnd (car args) cm)))
+               (or (null (cdr args)) (not (null (xa-air-opt-kb-f64-opnd (nth 1 args) cm)))))
+        t
+        (xa-air-opt-kb-f64-cc-p insts (fx+ i 1) n cm)))))
+
+;; Rewrites the reachable blocks in reverse post-order, so a constant folded in a dominator feeds its users; returns
+;; the block index -> rewritten block map. Arithmetic folds only in blocks off every cycle: inside a loop, LICM already
+;; computes an invariant constant expression once in the preheader, while a folded constant becomes an optional move
+;; that LICM's register-pressure budget may keep in the loop, rematerialized on every iteration.
+(def xa-air-opt-kb-f64-rw-blks (rpo (blocks vec) blkidx cm valtbl tmp blks-m)
+  (if (null rpo)
+    blks-m
+    (let* ((b (car rpo))
+           (blk (vec-ref blocks b))
+           (insts (xa-air-blk-insts blk))
+           (lp (and (xa-air-opt-kb-f64-cc-p insts 0 (vec-len insts) cm)
+                    (xa-air-opt-licm-sink-cyc-p (xa-air-opt-blk-succs-opt blk blkidx nil) b -1 (map) blocks blkidx)))
+           (r (xa-air-opt-kb-f64-rw-insts insts 0 (vec-len insts) cm valtbl tmp nil nil lp)))
+      (xa-air-opt-kb-f64-rw-blks (cdr rpo) blocks blkidx (nth 1 r) valtbl (nth 2 r)
+        (if (null (car r))
+          blks-m
+          (put blks-m (car rpo) (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                                  (car r) (xa-air-blk-term blk) (xa-air-blk-attrs blk))))))))
+
+;; Exact f64 constant folding and strength reduction over one `loop-opt` function (see the section header): returns
+;; the rebuilt function, or fn itself when it has no `f64` constant feeding a rewritable float op.
+(def xa-air-opt-kb-f64-fn (fn)
+  (let* ((blocks (xa-air-fn-blocks fn))
+         (nb (if (vecp blocks) (vec-len blocks) 0))
+         (sc (if (or (fx= nb 0) (not (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "loop-opt")))
+               nil
+               (xa-air-opt-kb-f64-scan blocks 0 nb (map) nil))))
+    (if (or (null sc) (null (cdr sc)) (fx= (map-len (car sc)) 0))
+      fn
+      (let* ((blkidx (xa-air-fn-blkidx fn))
+             (rpo (car (xa-air-opt-blks-rpo-opt blocks blkidx (xa-air-opt-has-handler-p blocks 0 nb))))
+             (bm (xa-air-opt-kb-f64-rw-blks rpo blocks blkidx (car sc) (xa-air-fn-valtbl fn) 0 (map))))
+        (if (fx= (map-len bm) 0)
+          fn
+          (xa-air-opt-rebuild-fn-bi fn (xa-air-opt-h-merge-blks blocks 0 nb bm nil) blkidx))))))
+
+;; Non-NaN bit patterns the f64 self-test round-trips: both zeros, the smallest and largest positive subnormals,
+;; the smallest normal, +-1.0, 0.1, 1e-300, 2^1023, +-DBL_MAX, both infinities and the smallest negative subnormal.
+(def xa-air-opt-kb-f64-st-pats ()
+  (list 0 -9223372036854775808 1 4503599627370495 4503599627370496 4607182418800017408 -4616189618054758400
+        4591870180066957722 118622047889322841 9214364837600034816 9218868437227405311 -4503599627370497
+        9218868437227405312 -4503599627370496 -9223372036854775807))
+
+;; NaN bit patterns (quiet, signaling, negative quiet, all ones): none may decode or fold.
+(def xa-air-opt-kb-f64-st-nans ()
+  (list 9221120237041090560 9218868437227405313 -2251799813685248 -1))
+
+;; Failing pattern of a list whose decode and re-encode is not the identity, or nil.
+(def xa-air-opt-kb-f64-st-rt (ps)
+  (cond
+    ((null ps) nil)
+    ((let ((v (xa-air-opt-kb-f64-of-bits (car ps))))
+       (and (not (null v)) (= (xa-be-a64-f64-to-bits v) (car ps))))
+     (xa-air-opt-kb-f64-st-rt (cdr ps)))
+    (t (car ps))))
+
+;; True when no pattern of the list decodes (all are NaNs).
+(def xa-air-opt-kb-f64-st-nan-p (ps)
+  (cond
+    ((null ps) t)
+    ((null (xa-air-opt-kb-f64-of-bits (car ps))) (xa-air-opt-kb-f64-st-nan-p (cdr ps)))
+    (t nil)))
+
+;; Pattern of +-2^k for -1074 <= k <= 1023 (negative when neg).
+(def xa-air-opt-kb-f64-st-pow2 ((k i64) neg)
+  (let ((m (if (fx>= k -1022) (* (fx+ k 1023) (xa-air-opt-kb-f64-p52)) (xa-air-opt-kb-pow2 (fx+ k 1074)))))
+    (if neg (- m (xa-air-opt-kb-two63)) m)))
+
+;; True when, for every x pattern, x / c and x * c' have equal bits, x * 2 equals x + x, and c' is 1/c for c = +-2^k.
+(def xa-air-opt-kb-f64-st-ident-p (xs c rc)
+  (cond
+    ((null xs) t)
+    (t
+     (let ((x (xa-air-opt-kb-f64-of-bits (car xs)))
+           (cv (xa-air-opt-kb-f64-of-bits c))
+           (rv (xa-air-opt-kb-f64-of-bits rc)))
+       (and (= (xa-be-a64-f64-to-bits (f64/ x cv)) (xa-be-a64-f64-to-bits (f64* x rv)))
+            (= (xa-be-a64-f64-to-bits (f64* x (f64 2))) (xa-be-a64-f64-to-bits (f64+ x x)))
+            (xa-air-opt-kb-f64-st-ident-p (cdr xs) c rc))))))
+
+;; True when every exponent k of ks (and -k) has a reciprocal pattern 2^-k that also satisfies the identities.
+(def xa-air-opt-kb-f64-st-recip-p (ks neg)
+  (cond
+    ((null ks) t)
+    (t
+     (let* ((c (xa-air-opt-kb-f64-st-pow2 (car ks) neg))
+            (rc (xa-air-opt-kb-f64-recip-pow2 c)))
+       (and (not (null rc)) (= rc (xa-air-opt-kb-f64-st-pow2 (fx- 0 (car ks)) neg))
+            (xa-air-opt-kb-f64-st-ident-p (xa-air-opt-kb-f64-st-pats) c rc)
+            (xa-air-opt-kb-f64-st-recip-p (cdr ks) neg))))))
+
+;; Fixture functions of the f64 folding self-test: reducible and irreducible divisions, doubling, constant folds
+;; (finite, subnormal, overflowing, signed-zero) and NaN-producing operations that must stay, and a folded compare.
+(def xa-air-opt-kb-f64-st-src ()
+  (cat
+    "(air-module kbf_st\n"
+    "  (func kbf_div ((x f64)) -> (f64)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ((x f64))\n"
+    "      (= (c2 f64) (l.bitcast (type f64) (i 4611686018427387904)))\n"
+    "      (= (q1 f64) (l.fdiv x c2))\n"
+    "      (= (cq f64) (l.bitcast (type f64) (i -4625196817309499392)))\n"
+    "      (= (q2 f64) (l.fdiv q1 cq))\n"
+    "      (= (c3 f64) (l.bitcast (type f64) (i 4613937818241073152)))\n"
+    "      (= (q3 f64) (l.fdiv q2 c3))\n"
+    "      (= (cb f64) (l.bitcast (type f64) (i 9214364837600034816)))\n"
+    "      (= (q4 f64) (l.fdiv q3 cb))\n"
+    "      (= (cs f64) (l.bitcast (type f64) (i 2251799813685248)))\n"
+    "      (= (q5 f64) (l.fdiv q4 cs))\n"
+    "      (= (cz f64) (l.bitcast (type f64) (i -9223372036854775808)))\n"
+    "      (= (q6 f64) (l.fdiv q5 cz))\n"
+    "      (= (q7 f64) (l.fdiv c2 q6))\n"
+    "      (ret q7)))\n"
+    "  (func kbf_mul ((x f64)) -> (f64)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ((x f64))\n"
+    "      (= (c2 f64) (l.bitcast (type f64) (i 4611686018427387904)))\n"
+    "      (= (m1 f64) (l.fmul x c2))\n"
+    "      (= (m2 f64) (l.fmul c2 m1))\n"
+    "      (= (c3 f64) (l.bitcast (type f64) (i 4613937818241073152)))\n"
+    "      (= (m3 f64) (l.fmul m2 c3))\n"
+    "      (ret m3)))\n"
+    "  (func kbf_fold () -> (f64)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ()\n"
+    "      (= (a f64) (l.bitcast (type f64) (i 4609434218613702656)))\n"
+    "      (= (b f64) (l.bitcast (type f64) (i 4611686018427387904)))\n"
+    "      (= (c f64) (l.bitcast (type f64) (i 4613937818241073152)))\n"
+    "      (= (p f64) (l.fmul b c))\n"
+    "      (= (s f64) (l.fadd a p))\n"
+    "      (= (o1 f64) (l.bitcast (type f64) (i 4591870180066957722)))\n"
+    "      (= (o2 f64) (l.bitcast (type f64) (i 4596373779694328218)))\n"
+    "      (= (o3 f64) (l.fadd o1 o2))\n"
+    "      (= (g f64) (l.bitcast (type f64) (i 4612248968380809216)))\n"
+    "      (= (sq f64) (l.fsqrt g))\n"
+    "      (= (d f64) (l.fdiv s sq))\n"
+    "      (= (e f64) (l.fsub d o3))\n"
+    "      (ret e)))\n"
+    "  (func kbf_edge () -> (f64)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ()\n"
+    "      (= (mn f64) (l.bitcast (type f64) (i 4503599627370496)))\n"
+    "      (= (c4 f64) (l.bitcast (type f64) (i 4616189618054758400)))\n"
+    "      (= (sn f64) (l.fdiv mn c4))\n"
+    "      (= (h f64) (l.bitcast (type f64) (i 9094988921128908188)))\n"
+    "      (= (ov f64) (l.fmul h h))\n"
+    "      (= (nz f64) (l.bitcast (type f64) (i -9223372036854775808)))\n"
+    "      (= (zz f64) (l.fadd nz nz))\n"
+    "      (= (z f64) (l.bitcast (type f64) (i 0)))\n"
+    "      (= (nn f64) (l.fdiv z z))\n"
+    "      (= (iv f64) (l.bitcast (type f64) (i 9218868437227405312)))\n"
+    "      (= (ni f64) (l.fsub iv iv))\n"
+    "      (= (m1 f64) (l.bitcast (type f64) (i -4616189618054758400)))\n"
+    "      (= (sr f64) (l.fsqrt m1))\n"
+    "      (= (qn f64) (l.bitcast (type f64) (i 9221120237041090561)))\n"
+    "      (= (pn f64) (l.fadd qn z))\n"
+    "      (= (t1 f64) (l.fadd sn ov))\n"
+    "      (= (t2 f64) (l.fadd t1 zz))\n"
+    "      (= (t3 f64) (l.fadd t2 nn))\n"
+    "      (= (t4 f64) (l.fadd t3 ni))\n"
+    "      (= (t5 f64) (l.fadd t4 sr))\n"
+    "      (= (t6 f64) (l.fadd t5 pn))\n"
+    "      (ret t6)))\n"
+    "  (func kbf_cmp () -> (i64)\n"
+    "    (attrs loop-opt)\n"
+    "    (block entry ()\n"
+    "      (= (a f64) (l.bitcast (type f64) (i 4609434218613702656)))\n"
+    "      (= (b f64) (l.bitcast (type f64) (i 4611686018427387904)))\n"
+    "      (= (k1 b1) (l.fcmp (sym olt) a b))\n"
+    "      (= (k2 b1) (l.fcmp (sym oge) a b))\n"
+    "      (= (one i64) (l.add (i 1) (i 0)))\n"
+    "      (= (two i64) (l.add (i 2) (i 0)))\n"
+    "      (br k1 yes no))\n"
+    "    (block yes () (ret one))\n"
+    "    (block no () (ret two))))\n"))
+
+;; Number of instructions of function fname in module m whose op is op, after xa-air-opt-kb-f64-fn.
+(def xa-air-opt-kb-f64-st-ops (m fname op) -> i64
+  (let ((fn (xa-air-opt-licm-st-find-fn m fname)))
+    (if (null fn) -1 (let ((bs (xa-air-fn-blocks fn))) (xa-air-opt-kb-st-count-op bs 0 (vec-len bs) op 0)))))
+
+;; Constant pattern now defining dn in function fname of module m, or nil when dn is not an `f64` constant.
+(def xa-air-opt-kb-f64-st-bits (m fname dn)
+  (let ((ins (xa-air-opt-kb-st-def m fname dn)))
+    (if (null ins) nil (xa-air-opt-kb-f64-const-of ins (str (xa-air-inst-op ins))))))
+
+;; True when an instruction of function fname multiplies by an `f64` constant of pattern bits.
+(def xa-air-opt-kb-f64-st-mul-by-p (m fname bits)
+  (let ((fn (xa-air-opt-licm-st-find-fn m fname)))
+    (and (not (null fn)) (xa-air-opt-kb-f64-st-mul-insts-p (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fn) 0)) 0 m fname bits))))
+
+;; xa-air-opt-kb-f64-st-mul-by-p over insts[i..].
+(def xa-air-opt-kb-f64-st-mul-insts-p ((insts vec) (i i64) m fname bits)
+  (cond
+    ((fx>= i (vec-len insts)) nil)
+    ((and (equal (str (xa-air-inst-op (vec-ref insts i))) "l.fmul")
+          (let ((a1 (nth 1 (xa-air-inst-args (vec-ref insts i)))))
+            (and (eq (xa-air-v-op-tag a1) 'var) (equal (xa-air-opt-kb-f64-st-bits m fname (xa-air-v-op-arg1 a1)) bits))))
+     t)
+    (t (xa-air-opt-kb-f64-st-mul-insts-p insts (fx+ i 1) m fname bits))))
+
+;; f64 folding self-test: exact pattern decoding, the reciprocal rule and its identities on the host's own IEEE-754
+;; arithmetic (signed zeros, subnormals, DBL_MAX and infinities included), and the fixture's rewrites. Returns the
+;; failing check names.
+(def xa-air-opt-kb-f64-selftest ()
+  (let* ((pr (xa-air-parse-str (xa-air-opt-kb-f64-st-src)))
+         (m0 (if (xa-air-err-p pr) nil (cdr pr)))
+         (m (if (null m0) nil (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
+                                (xa-air-opt-kb-f64-st-fns (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0))))
+         (ks (list 1 2 3 100 1022 0)))
+    (if (null m)
+      (list "kbf-parse")
+      (xa-air-opt-licm-st-fails
+        (list
+          (xa-air-opt-kb-st-check (null (xa-air-opt-kb-f64-st-rt (xa-air-opt-kb-f64-st-pats))) "kbf-roundtrip")
+          (xa-air-opt-kb-st-check (xa-air-opt-kb-f64-st-nan-p (xa-air-opt-kb-f64-st-nans)) "kbf-nan-no-decode")
+          (xa-air-opt-kb-st-check (and (xa-air-opt-kb-f64-st-recip-p ks nil) (xa-air-opt-kb-f64-st-recip-p ks t)
+                                       (xa-air-opt-kb-f64-st-recip-p (list -1 -3 -100 -1022) nil)
+                                       (xa-air-opt-kb-f64-st-recip-p (list -1 -3 -100 -1022) t))
+            "kbf-recip-identities")
+          (xa-air-opt-kb-st-check (and (null (xa-air-opt-kb-f64-recip-pow2 9214364837600034816))
+                                       (null (xa-air-opt-kb-f64-recip-pow2 2251799813685248))
+                                       (null (xa-air-opt-kb-f64-recip-pow2 4613937818241073152))
+                                       (null (xa-air-opt-kb-f64-recip-pow2 -9223372036854775808))
+                                       (null (xa-air-opt-kb-f64-recip-pow2 9218868437227405312)))
+            "kbf-recip-rejects")
+          (xa-air-opt-kb-st-check (not (null (car (xa-air-verify-mod m0)))) "kbf-fixture-verify")
+          (xa-air-opt-kb-st-check (not (null (car (xa-air-verify-mod m)))) "kbf-out-verify")
+          (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-kb-f64-st-ops m "kbf_div" "l.fdiv") 5)
+                                       (fx= (xa-air-opt-kb-f64-st-ops m "kbf_div" "l.fmul") 2)
+                                       (xa-air-opt-kb-f64-st-mul-by-p m "kbf_div" 4602678819172646912)
+                                       (xa-air-opt-kb-f64-st-mul-by-p m "kbf_div" -4607182418800017408))
+            "kbf-div-pow2")
+          (xa-air-opt-kb-st-check (and (fx= (xa-air-opt-kb-f64-st-ops m "kbf_mul" "l.fadd") 2)
+                                       (fx= (xa-air-opt-kb-f64-st-ops m "kbf_mul" "l.fmul") 1))
+            "kbf-mul2-add")
+          (xa-air-opt-kb-st-check (and (equal (xa-air-opt-kb-f64-st-bits m "kbf_fold" "s") 4620130267728707584)
+                                       (equal (xa-air-opt-kb-f64-st-bits m "kbf_fold" "o3") 4599075939470750516)
+                                       (equal (xa-air-opt-kb-f64-st-bits m "kbf_fold" "sq") 4609434218613702656)
+                                       (equal (xa-air-opt-kb-f64-st-bits m "kbf_fold" "e") 4616977747989548237))
+            "kbf-fold-chain")
+          (xa-air-opt-kb-st-check (and (equal (xa-air-opt-kb-f64-st-bits m "kbf_edge" "sn") 1125899906842624)
+                                       (equal (xa-air-opt-kb-f64-st-bits m "kbf_edge" "ov") 9218868437227405312)
+                                       (equal (xa-air-opt-kb-f64-st-bits m "kbf_edge" "zz") -9223372036854775808)
+                                       (null (xa-air-opt-kb-f64-st-bits m "kbf_edge" "nn"))
+                                       (null (xa-air-opt-kb-f64-st-bits m "kbf_edge" "ni"))
+                                       (null (xa-air-opt-kb-f64-st-bits m "kbf_edge" "sr"))
+                                       (null (xa-air-opt-kb-f64-st-bits m "kbf_edge" "pn")))
+            "kbf-fold-edges")
+          (xa-air-opt-kb-st-check (and (xa-air-opt-kb-st-folded-p m "kbf_cmp" "k1") (xa-air-opt-kb-st-folded-p m "kbf_cmp" "k2"))
+            "kbf-fcmp-fold"))
+        nil))))
+
+;; xa-air-opt-kb-f64-fn over a function list.
+(def xa-air-opt-kb-f64-st-fns (fns acc)
+  (if (null fns) (reverse acc) (xa-air-opt-kb-f64-st-fns (cdr fns) (cons (xa-air-opt-kb-f64-fn (car fns)) acc))))
