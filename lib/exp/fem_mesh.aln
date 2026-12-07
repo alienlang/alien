@@ -78,14 +78,14 @@
 
   ;; Enforces positive orientation, valid indices and representable affine gradients.
   (def- check-tris ((x f64-vec) (y f64-vec) (tris i32-vec) (s i64) (n i64) (end i64)) -> bool
-    (if (fx= s end) t
+    (if (fx>= s end) t
       (let* ((a (i32-vec-ref tris s)) (b (i32-vec-ref tris (fx+ s 1))) (c (i32-vec-ref tris (fx+ s 2))))
-        (and (fixnump a) (fixnump b) (fixnump c)
-             (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n) (fx>= c 0) (fx< c n)
-             (let* ((xx (f64- (f64-vec-ref x b) (f64-vec-ref x a)))
-                    (xy (f64- (f64-vec-ref y b) (f64-vec-ref y a)))
-                    (yx (f64- (f64-vec-ref x c) (f64-vec-ref x a)))
-                    (yy (f64- (f64-vec-ref y c) (f64-vec-ref y a)))
+        (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n) (fx>= c 0) (fx< c n)
+             (let* ((xa (f64-vec-ref x a)) (ya (f64-vec-ref y a))
+                    (xx (f64- (f64-vec-ref x b) xa))
+                    (xy (f64- (f64-vec-ref y b) ya))
+                    (yx (f64- (f64-vec-ref x c) xa))
+                    (yy (f64- (f64-vec-ref y c) ya))
                     (det (f64- (f64* xx yy) (f64* xy yx))))
                (and (f64> det 0.0) (fem-finite-p det)
                     (fem-finite-p (f64/ xx det)) (fem-finite-p (f64/ xy det))
@@ -93,96 +93,114 @@
                     (fem-finite-p (f64/ (f64- xy yy) det)) (fem-finite-p (f64/ (f64- yx xx) det))
                     (check-tris x y tris (fx+ s 3) n end)))))))
 
-  ;; Buckets halfedges by their smaller vertex, without comparison sorting or hashing.
-  (def- bucket-edges ((tris i32-vec) (s i64) (head !i32-vec) (links !i32-vec)) -> (pair i32-vec i32-vec)
-    (if (fx= s (i32-vec-len tris)) (cons head links)
-      (let* ((a (i32-vec-ref tris s)) (b (i32-vec-ref tris (next-corner s)))
-             (lo (if (fx< a b) a b)) (prev (i32-vec-ref head lo)))
-        (bucket-edges tris (fx+ s 1) (i32-vec-set head lo s) (i32-vec-set links s prev)))))
+  ;; Buckets all three halfedges of each triangle by smaller vertex in one BCE pass with zero modulo divisions.
+  (def- bucket-edges ((tris i32-vec) (s i64) (slots i64) (head !i32-vec) (links !i32-vec)) -> (pair i32-vec i32-vec)
+    (if (fx>= s slots) (cons head links)
+      (let* ((a (i32-vec-ref tris s)) (b (i32-vec-ref tris (fx+ s 1))) (c (i32-vec-ref tris (fx+ s 2)))
+             (lo0 (if (fx< a b) a b)) (p0 (i32-vec-ref head lo0))
+             ((h1 !i32-vec) (i32-vec-set head lo0 s))
+             ((l1 !i32-vec) (i32-vec-set links s p0))
+             (lo1 (if (fx< b c) b c)) (p1 (i32-vec-ref h1 lo1))
+             ((h2 !i32-vec) (i32-vec-set h1 lo1 (fx+ s 1)))
+             ((l2 !i32-vec) (i32-vec-set l1 (fx+ s 1) p1))
+             (lo2 (if (fx< c a) c a)) (p2 (i32-vec-ref h2 lo2)))
+        (bucket-edges tris (fx+ s 3) slots (i32-vec-set h2 lo2 (fx+ s 2)) (i32-vec-set l2 (fx+ s 2) p2)))))
 
   ;; Joins reverse halfedges in O(nodes + triangles). The mark lives for one bucket;
   ;; a repeated orientation or third incidence rejects a duplicate/nonmanifold edge.
-  (def- pair-edges ((tris i32-vec) (head i32-vec) (links i32-vec)
+  (def- pair-edges ((tris i32-vec) (head i32-vec) (links i32-vec) (nh i64)
                     (lo i64) (s i64) (seen !i32-vec) (stamp !i32-vec) (mates !i32-vec)) -> (r/Result i32-vec str)
     (cond
-      ((fx= lo (i32-vec-len head)) (r/Ok mates))
+      ((fx>= lo nh) (r/Ok mates))
       ((fx< s 0)
        (let ((j (fx+ lo 1)))
-         (pair-edges tris head links j (if (fx< j (i32-vec-len head)) (i32-vec-ref head j) -1) seen stamp mates)))
+         (pair-edges tris head links nh j (if (fx< j nh) (i32-vec-ref head j) -1) seen stamp mates)))
       (t
        (let* ((a (i32-vec-ref tris s)) (b (i32-vec-ref tris (next-corner s)))
               (hi (if (fx= lo a) b a)) (next (i32-vec-ref links s)))
          (if (not (fx= lo (i32-vec-ref stamp hi)))
-           (pair-edges tris head links lo next (i32-vec-set seen hi s) (i32-vec-set stamp hi lo) mates)
+           (pair-edges tris head links nh lo next (i32-vec-set seen hi s) (i32-vec-set stamp hi lo) mates)
            (let ((prev (i32-vec-ref seen hi)))
              (if (or (fx>= (i32-vec-ref mates prev) 0) (fx= a (i32-vec-ref tris prev)))
                (r/Err "fem: inconsistent or nonmanifold edge")
-               (pair-edges tris head links lo next seen stamp (i32-vec-set (i32-vec-set mates s prev) prev s)))))))))
+               (pair-edges tris head links nh lo next seen stamp (i32-vec-set (i32-vec-set mates s prev) prev s)))))))))
 
   ;; Labels edge-connected components with a bounded DFS stack and marks cells on push.
   ;; A drained stack resumes the linear scan for the next component seed.
-  (def- cell-components ((mates i32-vec) (scan i64) (root i64) (s i64) (j i64) (top i64)
+  (def- cell-components ((mates i32-vec) (nt i64) (scan i64) (root i64) (s i64) (j i64) (top i64)
                         (stack !i32-vec) (labels !i32-vec)) -> i32-vec
     (cond
       ((fx< root 0)
        (cond
-         ((fx= scan (i32-vec-len labels)) labels)
+         ((fx>= scan nt) labels)
          ((fx>= (i32-vec-ref labels scan) 0)
-          (cell-components mates (fx+ scan 1) -1 0 0 0 stack labels))
-         (t (cell-components mates (fx+ scan 1) scan (fx* 3 scan) 0 0 stack (i32-vec-set labels scan scan)))))
+          (cell-components mates nt (fx+ scan 1) -1 0 0 0 stack labels))
+         (t (cell-components mates nt (fx+ scan 1) scan (fx* 3 scan) 0 0 stack (i32-vec-set labels scan scan)))))
       ((fx= j 3)
-       (if (fx= top 0) (cell-components mates scan -1 0 0 0 stack labels)
-         (cell-components mates scan root (fx* 3 (i32-vec-ref stack (fx- top 1))) 0 (fx- top 1) stack labels)))
+       (if (fx= top 0) (cell-components mates nt scan -1 0 0 0 stack labels)
+         (cell-components mates nt scan root (fx* 3 (i32-vec-ref stack (fx- top 1))) 0 (fx- top 1) stack labels)))
       (t
        (let* ((adj (i32-vec-ref mates (fx+ s j))) (e (if (fx< adj 0) -1 (fx/ adj 3))))
          (if (or (fx< e 0) (fx>= (i32-vec-ref labels e) 0))
-           (cell-components mates scan root s (fx+ j 1) top stack labels)
-           (cell-components mates scan root s (fx+ j 1) (fx+ top 1) (i32-vec-set stack top e) (i32-vec-set labels e root)))))))
+           (cell-components mates nt scan root s (fx+ j 1) top stack labels)
+           (cell-components mates nt scan root s (fx+ j 1) (fx+ top 1) (i32-vec-set stack top e) (i32-vec-set labels e root)))))))
 
-  ;; Rejects vertex-only hinges between edge components and nodes unused by every cell.
-  (def- node-components ((tris i32-vec) (labels i32-vec) (out !i32-vec) (s i64) (used i64)) -> (r/Result i32-vec str)
-    (if (fx= s (i32-vec-len tris))
+  ;; Rejects vertex-only hinges between edge components and nodes unused by every cell (triangle-strided BCE pass).
+  (def- node-components ((tris i32-vec) (labels i32-vec) (out !i32-vec) (e i64) (nt i64) (used i64)) -> (r/Result i32-vec str)
+    (if (fx>= e nt)
       (if (fx= used (i32-vec-len out)) (r/Ok out) (r/Err "fem: unused mesh node"))
-      (let* ((i (i32-vec-ref tris s)) (root (i32-vec-ref labels (fx/ s 3))) (old (i32-vec-ref out i)))
-        (cond
-          ((fx< old 0) (node-components tris labels (i32-vec-set out i root) (fx+ s 1) (fx+ used 1)))
-          ((fx= old root) (node-components tris labels out (fx+ s 1) used))
-          (t (r/Err "fem: mesh components meet at a vertex only"))))))
+      (let* ((s (fx* e 3)) (root (i32-vec-ref labels e))
+             (i0 (i32-vec-ref tris s)) (o0 (i32-vec-ref out i0)))
+        (if (and (fx>= o0 0) (not (fx= o0 root)))
+          (r/Err "fem: mesh components meet at a vertex only")
+          (let* ((u0 (if (fx< o0 0) (fx+ used 1) used))
+                 ((out0 !i32-vec) (if (fx< o0 0) (i32-vec-set out i0 root) out))
+                 (i1 (i32-vec-ref tris (fx+ s 1))) (o1 (i32-vec-ref out0 i1)))
+            (if (and (fx>= o1 0) (not (fx= o1 root)))
+              (r/Err "fem: mesh components meet at a vertex only")
+              (let* ((u1 (if (fx< o1 0) (fx+ u0 1) u0))
+                     ((out1 !i32-vec) (if (fx< o1 0) (i32-vec-set out0 i1 root) out0))
+                     (i2 (i32-vec-ref tris (fx+ s 2))) (o2 (i32-vec-ref out1 i2)))
+                (if (and (fx>= o2 0) (not (fx= o2 root)))
+                  (r/Err "fem: mesh components meet at a vertex only")
+                  (node-components tris labels
+                    (if (fx< o2 0) (i32-vec-set out1 i2 root) out1)
+                    (fx+ e 1) nt (if (fx< o2 0) (fx+ u1 1) u1))))))))))
 
   ;; Counts exterior slots and requires tags to apply only to exterior halfedges.
-  (def- count-boundary ((mates i32-vec) (tags i32-vec) (tagged bool) (s i64) (n i64)) -> i64
-    (if (fx= s (i32-vec-len mates)) n
+  (def- count-boundary ((mates i32-vec) (tags i32-vec) (tagged bool) (s i64) (slots i64) (n i64)) -> i64
+    (if (fx>= s slots) n
       (let* ((tag (if tagged (i32-vec-ref tags s) 0)) (ext (fx< (i32-vec-ref mates s) 0)))
         (cond
           ((or (fx< tag 0) (and (not ext) (fx> tag 0))) -1)
-          (t (count-boundary mates tags tagged (fx+ s 1) (if ext (fx+ n 1) n)))))))
+          (t (count-boundary mates tags tagged (fx+ s 1) slots (if ext (fx+ n 1) n)))))))
 
   ;; Compacts exterior halfedge slots and their corresponding boundary tags.
-  (def- fill-boundary ((mates i32-vec) (tags i32-vec) (tagged bool) (s i64) (k i64)
+  (def- fill-boundary ((mates i32-vec) (tags i32-vec) (tagged bool) (s i64) (slots i64) (k i64)
                        (edges !i32-vec) (out !i32-vec)) -> (pair i32-vec i32-vec)
     (cond
-      ((fx= s (i32-vec-len mates)) (cons edges out))
-      ((fx>= (i32-vec-ref mates s) 0) (fill-boundary mates tags tagged (fx+ s 1) k edges out))
-      (t (fill-boundary mates tags tagged (fx+ s 1) (fx+ k 1)
+      ((fx>= s slots) (cons edges out))
+      ((fx>= (i32-vec-ref mates s) 0) (fill-boundary mates tags tagged (fx+ s 1) slots k edges out))
+      (t (fill-boundary mates tags tagged (fx+ s 1) slots (fx+ k 1)
            (i32-vec-set edges k s) (i32-vec-set out k (if tagged (i32-vec-ref tags s) 0))))))
 
   ;; Finishes topology validation before exposing an opaque mesh.
   (def- mesh-topology ((x f64-vec) (y f64-vec) (tris i32-vec) (tags i32-vec) (n i64) (nt i64)) -> (r/Result FemMesh str)
     (let* ((slots (i32-vec-len tris))
-           (buckets (bucket-edges tris 0 (i32-vec-make n -1) (i32-vec-make slots -1)))
+           (buckets (bucket-edges tris 0 slots (i32-vec-make n -1) (i32-vec-make slots -1)))
            (head (car buckets))
            (tagged (fx> (i32-vec-len tags) 0)))
-      (match (pair-edges tris head (cdr buckets) 0 (i32-vec-ref head 0)
+      (match (pair-edges tris head (cdr buckets) n 0 (i32-vec-ref head 0)
                (i32-vec-make n 0) (i32-vec-make n -1) (i32-vec-make slots -1))
         ((r/Err why) (r/Err why))
         ((r/Ok mates)
-         (let ((nb (count-boundary mates tags tagged 0 0)))
+         (let ((nb (count-boundary mates tags tagged 0 slots 0)))
            (if (fx< nb 0) (r/Err "fem: invalid exterior edge tag")
-             (match (node-components tris (cell-components mates 0 -1 0 0 0 (i32-vec-make nt 0) (i32-vec-make nt -1))
-                      (i32-vec-make n -1) 0 0)
+             (match (node-components tris (cell-components mates nt 0 -1 0 0 0 (i32-vec-make nt 0) (i32-vec-make nt -1))
+                      (i32-vec-make n -1) 0 nt 0)
                ((r/Err why) (r/Err why))
                ((r/Ok labels)
-                (let ((exterior (fill-boundary mates tags tagged 0 0 (i32-vec-make nb 0) (i32-vec-make nb 0))))
+                (let ((exterior (fill-boundary mates tags tagged 0 slots 0 (i32-vec-make nb 0) (i32-vec-make nb 0))))
                   (r/Ok (make-femmesh x y tris 1 mates labels (car exterior) (cdr exterior))))))))))))
 
   ;; Imports a P1 mesh with CCW connectivity. Optional tags (empty means all zero)
@@ -356,7 +374,7 @@
 
   ;; Copies existing vertices, then appends midpoint slots without sharing the output vectors.
   (def- copy-vertices ((m FemMesh) (n i64) (i i64) (slots i64) (x !f64-vec) (y !f64-vec) (comp !i32-vec)) -> FemMesh
-    (if (fx= i n) (upgrade-edges m 0 slots n x y comp (i32-vec-make (fx* 2 slots) 0))
+    (if (fx>= i n) (upgrade-edges m (femmesh-tris m) (femmesh-mates m) 0 0 0 slots n x y comp (i32-vec-make (fx* 2 slots) 0))
       (copy-vertices m n (fx+ i 1) slots (f64-vec-set x i (f64-vec-ref (femmesh-x m) i))
         (f64-vec-set y i (f64-vec-ref (femmesh-y m) i)) (i32-vec-set comp i (i32-vec-ref (femmesh-component m) i)))))
 
@@ -364,18 +382,18 @@
   (def- midpoint ((a f64) (b f64)) -> f64
     (let ((s (f64+ a b))) (if (fem-finite-p s) (f64* 0.5 s) (f64+ (f64* 0.5 a) (f64* 0.5 b)))))
 
-  ;; Reuses the earlier midpoint of a paired halfedge; emits exactly one per unique edge.
-  (def- upgrade-edges ((m FemMesh) (s i64) (n i64) (nnext i64)
+  ;; Reuses the earlier midpoint of a paired halfedge; emits exactly one per unique edge (tracks e, j without div/mod).
+  (def- upgrade-edges ((m FemMesh) (old-tris i32-vec) (mates i32-vec) (s i64) (e6 i64) (j i64) (n i64) (nnext i64)
                        (x !f64-vec) (y !f64-vec) (comp !i32-vec) (tris !i32-vec)) -> FemMesh
-    (if (fx= n s) (make-femmesh x y tris 2 (femmesh-mates m) comp (femmesh-boundary m) (femmesh-tags m))
-      (let* ((e (fx/ s 3)) (j (fxmod s 3)) (k (fx+ (fx* 6 e) j))
-             (a (i32-vec-ref (femmesh-tris m) s)) (mate (i32-vec-ref (femmesh-mates m) s)))
+    (if (fx>= s n) (make-femmesh x y tris 2 mates comp (femmesh-boundary m) (femmesh-tags m))
+      (let* ((k (fx+ e6 j)) (j1 (if (fx= j 2) 0 (fx+ j 1))) (e61 (if (fx= j 2) (fx+ e6 6) e6))
+             (a (i32-vec-ref old-tris s)) (mate (i32-vec-ref mates s)))
         (if (and (fx>= mate 0) (fx< mate s))
           (let ((mid (i32-vec-ref tris (fx+ (fx* 6 (fx/ mate 3)) (fx+ 3 (fxmod mate 3))))))
-            (upgrade-edges m (fx+ s 1) n nnext x y comp (i32-vec-set (i32-vec-set tris k a) (fx+ k 3) mid)))
-          (let* ((b (i32-vec-ref (femmesh-tris m) (next-corner s)))
+            (upgrade-edges m old-tris mates (fx+ s 1) e61 j1 n nnext x y comp (i32-vec-set (i32-vec-set tris k a) (fx+ k 3) mid)))
+          (let* ((b (i32-vec-ref old-tris (if (fx= j 2) (fx- s 2) (fx+ s 1))))
                  (px (midpoint (f64-vec-ref x a) (f64-vec-ref x b))) (py (midpoint (f64-vec-ref y a) (f64-vec-ref y b))))
-            (upgrade-edges m (fx+ s 1) n (fx+ nnext 1) (f64-vec-set x nnext px) (f64-vec-set y nnext py)
+            (upgrade-edges m old-tris mates (fx+ s 1) e61 j1 n (fx+ nnext 1) (f64-vec-set x nnext px) (f64-vec-set y nnext py)
               (i32-vec-set comp nnext (i32-vec-ref comp a)) (i32-vec-set (i32-vec-set tris k a) (fx+ k 3) nnext)))))))
 
   ;; Upgrades P1 to straight-sided P2 in O(nodes + edges), preserving boundary tags.
@@ -392,7 +410,7 @@
          (r/Err "fem: quadratic mesh exceeds limits"))
         ((fx= (fem-order m) 2) (r/Ok m))
         (t (let ((p (copy-vertices m nv 0 slots (f64-vec-make n 0.0) (f64-vec-make n 0.0) (i32-vec-make n 0))))
-             (if (mids-ok? p (femmesh-tris m) (femmesh-mates m) 0 nv n) (r/Ok p)
+             (if (mids-ok? p (femmesh-tris m) (femmesh-mates m) 0 0 0 slots nv n) (r/Ok p)
                (r/Err "fem: midpoint rounded to an endpoint")))))))
 
   ;; Verifies the boxed nominal header and every field's runtime representation before accessors.
@@ -406,62 +424,67 @@
 
   ;; Compares packed arrays over a prefix (the P2 prefix contains the original nodes).
   (def- same-packed? ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> bool
-    (or (fx= i n)
+    (or (fx>= i n)
         (let ((x (i32-vec-ref a i)) (y (i32-vec-ref b i)))
-          (and (fixnump x) (fixnump y) (fx= x y) (same-packed? a b (fx+ i 1) n)))))
+          (and (fx= x y) (same-packed? a b (fx+ i 1) n)))))
 
   ;; Validates that the compact boundary includes each unpaired halfedge once and in order.
-  (def- boundary-ok? ((m FemMesh) (mates i32-vec) (s i64) (i i64) (nb i64)) -> bool
+  (def- boundary-ok? ((m FemMesh) (mates i32-vec) (s i64) (slots i64) (i i64) (nb i64)) -> bool
     (cond
-      ((fx= s (i32-vec-len mates)) (fx= i nb))
-      ((fx>= (i32-vec-ref mates s) 0) (boundary-ok? m mates (fx+ s 1) i nb))
+      ((fx>= s slots) (fx= i nb))
+      ((fx>= (i32-vec-ref mates s) 0) (boundary-ok? m mates (fx+ s 1) slots i nb))
       (t
        (and (fx< i nb)
             (let ((slot (i32-vec-ref (femmesh-boundary m) i)) (tag (i32-vec-ref (femmesh-tags m) i)))
-              (and (fixnump slot) (fixnump tag) (fx= slot s) (fx>= tag 0)
-                   (boundary-ok? m mates (fx+ s 1) (fx+ i 1) nb)))))))
+              (and (fx= slot s) (fx>= tag 0)
+                   (boundary-ok? m mates (fx+ s 1) slots (fx+ i 1) nb)))))))
 
-  ;; Converts six-node numbering back to the corner-only topology without accepting forged IDs.
-  (def- p2-corners ((tris i32-vec) (s i64) (out !i32-vec)) -> i32-vec
-    (if (fx= s (i32-vec-len out)) out
-      (p2-corners tris (fx+ s 1) (i32-vec-set out s (i32-vec-ref tris (fx+ s (fx* 3 (fx/ s 3))))))))
+  ;; Converts six-node numbering back to the corner-only topology without accepting forged IDs (BCE triangle pass).
+  (def- p2-corners ((tris i32-vec) (e i64) (nt i64) (out !i32-vec)) -> i32-vec
+    (if (fx>= e nt) out
+      (let ((s (fx* e 3)) (k (fx* e 6)))
+        (p2-corners tris (fx+ e 1) nt
+          (i32-vec-set (i32-vec-set (i32-vec-set out s (i32-vec-ref tris k))
+            (fx+ s 1) (i32-vec-ref tris (fx+ k 1))) (fx+ s 2) (i32-vec-ref tris (fx+ k 2)))))))
 
   ;; Verifies the canonical midpoint bijection, shared-edge midpoint IDs, coordinates and components.
-  (def- mids-ok? ((m FemMesh) (corners i32-vec) (mates i32-vec) (s i64) (next i64) (n i64)) -> bool
-    (if (fx= s (i32-vec-len mates)) (fx= next n)
-      (let* ((a (i32-vec-ref corners s)) (b (i32-vec-ref corners (next-corner s)))
+  (def- mids-ok? ((m FemMesh) (corners i32-vec) (mates i32-vec) (s i64) (e6 i64) (j i64) (slots i64) (next i64) (n i64)) -> bool
+    (if (fx>= s slots) (fx= next n)
+      (let* ((a (i32-vec-ref corners s)) (b (i32-vec-ref corners (if (fx= j 2) (fx- s 2) (fx+ s 1))))
              (mate (i32-vec-ref mates s)) (tris (femmesh-tris m))
-             (mid (i32-vec-ref tris (fx+ s (fx* 3 (fx+ 1 (fx/ s 3)))))))
-        (and (fixnump mid)
-             (if (and (fx>= mate 0) (fx< mate s))
-               (and (fx= mid (i32-vec-ref tris (fx+ mate (fx* 3 (fx+ 1 (fx/ mate 3))))))
-                    (mids-ok? m corners mates (fx+ s 1) next n))
-               (and (fx= next mid) (fx< next n)
-                    (let ((x (femmesh-x m)) (y (femmesh-y m)) (c (femmesh-component m)))
-                      (and (f64= (f64-vec-ref x mid) (midpoint (f64-vec-ref x a) (f64-vec-ref x b)))
-                           (f64= (f64-vec-ref y mid) (midpoint (f64-vec-ref y a) (f64-vec-ref y b)))
-                           (not (and (f64= (f64-vec-ref x mid) (f64-vec-ref x a)) (f64= (f64-vec-ref y mid) (f64-vec-ref y a))))
-                           (not (and (f64= (f64-vec-ref x mid) (f64-vec-ref x b)) (f64= (f64-vec-ref y mid) (f64-vec-ref y b))))
-                           (fixnump (i32-vec-ref c mid)) (fx= (i32-vec-ref c mid) (i32-vec-ref c a))
-                           (mids-ok? m corners mates (fx+ s 1) (fx+ next 1) n)))))))))
+             (mid (i32-vec-ref tris (fx+ (fx+ e6 3) j)))
+             (j1 (if (fx= j 2) 0 (fx+ j 1))) (e61 (if (fx= j 2) (fx+ e6 6) e6)))
+        (if (and (fx>= mate 0) (fx< mate s))
+          (and (fx= mid (i32-vec-ref tris (fx+ mate (fx* 3 (fx+ 1 (fx/ mate 3))))))
+               (mids-ok? m corners mates (fx+ s 1) e61 j1 slots next n))
+          (and (fx= next mid) (fx< next n)
+               (let* ((x (femmesh-x m)) (y (femmesh-y m)) (c (femmesh-component m))
+                      (xm (f64-vec-ref x mid)) (ym (f64-vec-ref y mid))
+                      (xa (f64-vec-ref x a)) (ya (f64-vec-ref y a))
+                      (xb (f64-vec-ref x b)) (yb (f64-vec-ref y b)))
+                 (and (f64= xm (midpoint xa xb)) (f64= ym (midpoint ya yb))
+                      (not (and (f64= xm xa) (f64= ym ya)))
+                      (not (and (f64= xm xb) (f64= ym yb)))
+                      (fx= (i32-vec-ref c mid) (i32-vec-ref c a))
+                      (mids-ok? m corners mates (fx+ s 1) e61 j1 slots (fx+ next 1) n))))))))
 
   ;; Reconstructs canonical adjacency and component IDs instead of trusting forged topology.
   (def- topology-ok? ((m FemMesh) (corners i32-vec) (nv i64) (nt i64) (slots i64) (p2 bool)) -> bool
     (and (check-tris (femmesh-x m) (femmesh-y m) corners 0 nv slots)
-         (let* ((buckets (bucket-edges corners 0 (i32-vec-make nv -1) (i32-vec-make slots -1)))
+         (let* ((buckets (bucket-edges corners 0 slots (i32-vec-make nv -1) (i32-vec-make slots -1)))
                 (head (car buckets)))
-           (match (pair-edges corners head (cdr buckets) 0 (i32-vec-ref head 0)
+           (match (pair-edges corners head (cdr buckets) nv 0 (i32-vec-ref head 0)
                     (i32-vec-make nv 0) (i32-vec-make nv -1) (i32-vec-make slots -1))
              ((r/Err _) nil)
              ((r/Ok mates)
-              (and (same-packed? mates (femmesh-mates m) 0 slots) (boundary-ok? m mates 0 0 (fem-boundary-count m))
+              (and (same-packed? mates (femmesh-mates m) 0 slots) (boundary-ok? m mates 0 slots 0 (fem-boundary-count m))
                    (match (node-components corners
-                            (cell-components mates 0 -1 0 0 0 (i32-vec-make nt 0) (i32-vec-make nt -1))
-                            (i32-vec-make nv -1) 0 0)
+                            (cell-components mates nt 0 -1 0 0 0 (i32-vec-make nt 0) (i32-vec-make nt -1))
+                            (i32-vec-make nv -1) 0 nt 0)
                      ((r/Err _) nil)
                      ((r/Ok comp)
                       (and (same-packed? comp (femmesh-component m) 0 nv)
-                           (or (not p2) (mids-ok? m corners mates 0 nv (fem-node-count m))))))))))))
+                           (or (not p2) (mids-ok? m corners mates 0 0 0 slots nv (fem-node-count m))))))))))))
 
   ;; Checks nominal layout and policy extents before any topology reconstruction.
   (def (fem-mesh-fits-p a b) ((raw a) (policy b)) -> bool
@@ -483,7 +506,7 @@
                 (fx= (i32-vec-len (femmesh-mates m)) slots) (fx= (i32-vec-len (femmesh-component m)) n)
                 (fx= (i32-vec-len (femmesh-tags m)) nb)
                 (fem-finite-vector-p (femmesh-x m)) (fem-finite-vector-p (femmesh-y m))
-                (topology-ok? m (if p2 (p2-corners (femmesh-tris m) 0 (i32-vec-make slots 0)) (femmesh-tris m)) nv nt slots p2)))))
+                (topology-ok? m (if p2 (p2-corners (femmesh-tris m) 0 nt (i32-vec-make slots 0)) (femmesh-tris m)) nv nt slots p2)))))
 
   ;; Gets the vertex at the start of a halfedge for either cell order.
   (def- half-node ((m FemMesh) (s i64)) -> i64
@@ -630,20 +653,29 @@
   (def (fem-geometry a) ((raw a) (e int)) -> (r/Option FemGeom)
     (if (and (fixnump e) (mesh-fields? raw)) (geometry-cell (narrow raw) (fx+ e 0)) (r/None)))
 
-  ;; Checks the accessed corners, then computes the Jacobian and gradient lanes.
+  ;; Checks the accessed corners once, then computes the Jacobian and direct 3-lane gradient blocks without list boxing.
   (def- geometry-cell ((m FemMesh) (k i64)) -> (r/Option FemGeom)
     (if (or (fx< k 0) (fx>= k (fem-triangle-count m))) (r/None)
       (let* ((s (fx* k (fem-width m))) (idx (femmesh-tris m)) (xs (femmesh-x m)) (ys (femmesh-y m))
              (n (f64-vec-len xs)))
-        (if (not (and (fx= n (f64-vec-len ys)) (check-tris xs ys idx s n (fx+ s 3)))) (r/None)
-          (let* ((a (i32-vec-ref idx s)) (b (i32-vec-ref idx (fx+ s 1))) (c (i32-vec-ref idx (fx+ s 2)))
-                 (x (f64-vec-ref xs a)) (y (f64-vec-ref ys a))
-                 (xx (f64- (f64-vec-ref xs b) x)) (xy (f64- (f64-vec-ref ys b) y))
-                 (yx (f64- (f64-vec-ref xs c) x)) (yy (f64- (f64-vec-ref ys c) y))
-                 (det (f64- (f64* xx yy) (f64* yx xy))))
-            (r/Some (make-femgeom x y xx xy yx yy det
-              (f64-vec-from-list (list (f64/ (f64- xy yy) det) (f64/ yy det) (f64/ (f64- 0.0 xy) det)))
-              (f64-vec-from-list (list (f64/ (f64- yx xx) det) (f64/ (f64- 0.0 yx) det) (f64/ xx det))))))))))
+        (if (not (fx= n (f64-vec-len ys))) (r/None)
+          (let ((a (i32-vec-ref idx s)) (b (i32-vec-ref idx (fx+ s 1))) (c (i32-vec-ref idx (fx+ s 2))))
+            (if (not (and (fx>= a 0) (fx< a n) (fx>= b 0) (fx< b n) (fx>= c 0) (fx< c n)))
+              (r/None)
+              (let* ((x (f64-vec-ref xs a)) (y (f64-vec-ref ys a))
+                     (xx (f64- (f64-vec-ref xs b) x)) (xy (f64- (f64-vec-ref ys b) y))
+                     (yx (f64- (f64-vec-ref xs c) x)) (yy (f64- (f64-vec-ref ys c) y))
+                     (det (f64- (f64* xx yy) (f64* yx xy))))
+                (if (not (and (f64> det 0.0) (fem-finite-p det)))
+                  (r/None)
+                  (let* ((dx0 (f64/ (f64- xy yy) det)) (dx1 (f64/ yy det)) (dx2 (f64/ (f64- 0.0 xy) det))
+                         (dy0 (f64/ (f64- yx xx) det)) (dy1 (f64/ (f64- 0.0 yx) det)) (dy2 (f64/ xx det)))
+                    (if (and (fem-finite-p dx0) (fem-finite-p dx1) (fem-finite-p dx2)
+                             (fem-finite-p dy0) (fem-finite-p dy1) (fem-finite-p dy2))
+                      (r/Some (make-femgeom x y xx xy yx yy det
+                        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 dx0) 1 dx1) 2 dx2)
+                        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 dy0) 1 dy1) 2 dy2)))
+                      (r/None)))))))))))
 
   ;; Evaluates an affine x-coordinate at reference (r,s).
   (def fem-point-x ((g FemGeom) (u f64) (v f64)) -> f64
@@ -674,27 +706,34 @@
     (vec (cons 0.11270166537925831 0.27777777777777778) (cons 0.5 0.44444444444444444)
       (cons 0.88729833462074169 0.27777777777777778)))
 
-  ;; Fills one lane per basis function, returning (value, physical dx, physical dy) blocks.
-  (def- shape-loop ((g FemGeom) (l f64-vec) (n i64) (i i64) (v !f64-vec) (dx !f64-vec) (dy !f64-vec))
-      -> (tuple f64-vec f64-vec f64-vec)
-    (if (fx= i n) (vec v dx dy)
-      (let* ((a (if (fx< i 3) i (fx- i 3))) (b (fxmod (fx+ a 1) 3)) (la (f64-vec-ref l a))
-             (ax (f64-vec-ref (femgeom-dx g) a)) (ay (f64-vec-ref (femgeom-dy g) a)))
-        (cond
-          ((fx= n 3) (shape-loop g l n (fx+ i 1) (f64-vec-set v i la) (f64-vec-set dx i ax) (f64-vec-set dy i ay)))
-          ((fx< i 3)
-           (let ((scale (f64- (f64* 4.0 la) 1.0)))
-             (shape-loop g l n (fx+ i 1) (f64-vec-set v i (f64* la (f64- (f64* 2.0 la) 1.0)))
-               (f64-vec-set dx i (f64* scale ax)) (f64-vec-set dy i (f64* scale ay)))))
-          (t
-           (let* ((lb (f64-vec-ref l b)) (bx (f64-vec-ref (femgeom-dx g) b)) (by (f64-vec-ref (femgeom-dy g) b)))
-             (shape-loop g l n (fx+ i 1) (f64-vec-set v i (f64* 4.0 (f64* la lb)))
-               (f64-vec-set dx i (f64* 4.0 (f64+ (f64* lb ax) (f64* la bx))))
-               (f64-vec-set dy i (f64* 4.0 (f64+ (f64* lb ay) (f64* la by)))))))))))
+  ;; Fills P2 Lagrange basis values and physical gradients directly in registers without allocating a barycentric vector.
+  (def- shape-p2 ((g FemGeom) (l0 f64) (l1 f64) (l2 f64)) -> (tuple f64-vec f64-vec f64-vec)
+    (let* ((gdx (femgeom-dx g)) (gdy (femgeom-dy g))
+           (gx0 (f64-vec-ref gdx 0)) (gx1 (f64-vec-ref gdx 1)) (gx2 (f64-vec-ref gdx 2))
+           (gy0 (f64-vec-ref gdy 0)) (gy1 (f64-vec-ref gdy 1)) (gy2 (f64-vec-ref gdy 2))
+           (s0 (f64- (f64* 4.0 l0) 1.0)) (s1 (f64- (f64* 4.0 l1) 1.0)) (s2 (f64- (f64* 4.0 l2) 1.0))
+           (v (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 6 0.0)
+                0 (f64* l0 (f64- (f64* 2.0 l0) 1.0)))
+                1 (f64* l1 (f64- (f64* 2.0 l1) 1.0)))
+                2 (f64* l2 (f64- (f64* 2.0 l2) 1.0)))
+                3 (f64* 4.0 (f64* l0 l1)))
+                4 (f64* 4.0 (f64* l1 l2)))
+                5 (f64* 4.0 (f64* l2 l0))))
+           (dx (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 6 0.0)
+                 0 (f64* s0 gx0)) 1 (f64* s1 gx1)) 2 (f64* s2 gx2))
+                 3 (f64* 4.0 (f64+ (f64* l1 gx0) (f64* l0 gx1))))
+                 4 (f64* 4.0 (f64+ (f64* l2 gx1) (f64* l1 gx2))))
+                 5 (f64* 4.0 (f64+ (f64* l0 gx2) (f64* l2 gx0)))))
+           (dy (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 6 0.0)
+                 0 (f64* s0 gy0)) 1 (f64* s1 gy1)) 2 (f64* s2 gy2))
+                 3 (f64* 4.0 (f64+ (f64* l1 gy0) (f64* l0 gy1))))
+                 4 (f64* 4.0 (f64+ (f64* l2 gy1) (f64* l1 gy2))))
+                 5 (f64* 4.0 (f64+ (f64* l0 gy2) (f64* l2 gy0))))))
+      (vec v dx dy)))
 
   ;; Checks raw scalar lanes without coercing an invalid value through a generated accessor.
   (def- (geom-scalars? a) ((v (vec a)) (i i64)) -> bool
-    (or (fx= i 8)
+    (or (fx>= i 8)
         (let ((x (at v i)))
           (and (f64p x) (fem-finite-p (narrow x)) (geom-scalars? v (fx+ i 1))))))
 
@@ -715,10 +754,12 @@
 
   ;; Fills the local shape lanes after the public geometry and reference-point check.
   (def- shape-checked ((g FemGeom) (ord i64) (u f64) (v f64)) -> (tuple f64-vec f64-vec f64-vec)
-    (let ((bary (f64-vec-from-list (list (f64- 1.0 (f64+ u v)) u v))))
+    (let ((l0 (f64- 1.0 (f64+ u v))))
       (cond
-        ((fx= ord 1) (vec bary (femgeom-dx g) (femgeom-dy g)))
-        ((fx= ord 2) (shape-loop g bary 6 0 (f64-vec-make 6 0.0) (f64-vec-make 6 0.0) (f64-vec-make 6 0.0)))
+        ((fx= ord 1)
+         (vec (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 l0) 1 u) 2 v)
+           (femgeom-dx g) (femgeom-dy g)))
+        ((fx= ord 2) (shape-p2 g l0 u v))
         (t (let ((none (f64-vec-make 0 0.0))) (vec none none none))))))
 
   ;; Interpolates a nodal field, checking every callback result before proceeding.
