@@ -179,8 +179,10 @@
            (mn (vec-ref b 0)) (mx (vec-ref b 1)) (seen (vec-ref b 2)) (hn (vec-ref b 3)))
       (if (fx= seen 0)
         (make-dwbitsetjoin nr 0 -1 hn (i64-vec-make 1 0))
-        (let ((span (fx+ (fx- mx mn) 1)))
-          (if (or (fx< span 1) (fx> span 4194304)) nil
+        (if (or (fx< mx mn)
+                (not (if (fx>= mn 0) (fx<= (fx- mx mn) 4194303) (fx<= mx (fx+ mn 4194303)))))
+          nil
+          (let ((span (fx+ (fx- mx mn) 1)))
             (make-dwbitsetjoin nr mn mx hn
                                (fill-bs-stripes sts rk mn 0 (pvec-len sts) (i64-vec-make (bs-words-for span) 0))))))))
 

@@ -29,6 +29,7 @@
 (import dw.storage)
 (import dw.aql)
 (import dw.aql_exec_vec)
+(import dw.aql_exec_ext)
 (import dw.aql_exec_par)
 (import dw.aql_session)
 (import dw.sql_render)
@@ -38,6 +39,8 @@
 (import dw.codec_csv)
 (import dw.codec_arrow)
 (import dw.codec_parquet)
+(import dw.parquet_footer_fast)
+(import parquet_meta :as pqm)
 (import dw.parquet_scan)
 (import dw.htap_delta)
 (import thrift_compact)
@@ -2289,6 +2292,137 @@
            (and meta-ok prune-ok q1-ok sess-ok colfree-ok (w8b-r63-projection-ok) (w8b-r63-hostile-int64-ok)
                 (w8b-r63-dict-claim-ok)))))
 
+;; Wave 10 audit regressions: bitset span bounds & HTAP all-chunks/FixedF32/Dec64/row-sum schema checks.
+(def- w10-audit-bitset-htap-ok () -> bool
+  (let* ((sbbf-t (dw.schema/dw-sbbf-make-table))
+         (i61-max (dw.schema/DW-I61-MAX))
+         (sc-k (match (dw.schema/dw-make-schema "k"
+                        (dw.schema/dw-pvec-from-list
+                          (list (dw.schema/make-dwcoldef "k" (dw.schema/DwI64) nil)))
+                        (pvec-empty))
+                 ((result/Ok s0) s0) ((result/Err _) (error "w10 sc-k"))))
+         ;; 1. Bitset span boundary checks: extreme [-2^60+1, 2^60-1] & [-5000000, 0] rejected; [-100, 100] succeeds.
+         (r-ext (pvec-push (pvec-push (pvec-empty) (pvec-push (pvec-empty) (dw.schema/DwValI64 (fx- 0 i61-max))))
+                           (pvec-push (pvec-empty) (dw.schema/DwValI64 i61-max))))
+         (tb-ext (dw.column/dw-build-table-from-rows sbbf-t sc-k r-ext 0))
+         (bs-ext-nil (null (dw.aql_exec_ext/dw-ext-build-bitset-join tb-ext 0)))
+         (r-neg (pvec-push (pvec-push (pvec-empty) (pvec-push (pvec-empty) (dw.schema/DwValI64 -100)))
+                           (pvec-push (pvec-empty) (dw.schema/DwValI64 100))))
+         (tb-neg (dw.column/dw-build-table-from-rows sbbf-t sc-k r-neg 0))
+         (bs-neg-ok (not (null (dw.aql_exec_ext/dw-ext-build-bitset-join tb-neg 0))))
+         (r-big (pvec-push (pvec-push (pvec-empty) (pvec-push (pvec-empty) (dw.schema/DwValI64 -5000000)))
+                           (pvec-push (pvec-empty) (dw.schema/DwValI64 0))))
+         (tb-big (dw.column/dw-build-table-from-rows sbbf-t sc-k r-big 0))
+         (bs-big-nil (null (dw.aql_exec_ext/dw-ext-build-bitset-join tb-big 0)))
+         ;; 2. HTAP all-chunks schema, row-sum, and column-length checks (each catches a revert!).
+         (dt-k (dw.htap_delta/dw-delta-open (dw.column/dw-table-from-stripes sc-k (pvec-empty)) 0 4))
+         (c-ok (dw.column/make-dwchunk 1 (pvec-push (pvec-empty) (dw.column/ChunkI64 (i64-vec-make 1 7) nil))))
+         (c-bad (dw.column/make-dwchunk 1 (pvec-push (pvec-empty) (dw.column/ChunkI32 (i32-vec-make 1 7) nil))))
+         (c-lenbad (dw.column/make-dwchunk 2 (pvec-push (pvec-empty) (dw.column/ChunkI64 (i64-vec-make 1 7) nil))))
+         (st-2ch (dw.column/make-dwstripe 2 (pvec-push (pvec-push (pvec-empty) c-ok) c-bad) (pvec-empty) (pvec-empty) (pvec-empty)))
+         (htap-ch1-rej (result/err-p (dw.htap_delta/dw-delta-ingest-stripe dt-k 1 st-2ch)))
+         (st-neg (dw.column/make-dwstripe -1 (pvec-empty) (pvec-empty) (pvec-empty) (pvec-empty)))
+         (htap-neg-rej (result/err-p (dw.htap_delta/dw-delta-ingest-stripe dt-k 1 st-neg)))
+         (st-rowsum (dw.column/make-dwstripe 5 (pvec-push (pvec-empty) c-ok) (pvec-empty) (pvec-empty) (pvec-empty)))
+         (htap-rowsum-rej (result/err-p (dw.htap_delta/dw-delta-ingest-stripe dt-k 1 st-rowsum)))
+         (st-collen (dw.column/make-dwstripe 2 (pvec-push (pvec-empty) c-lenbad) (pvec-empty) (pvec-empty) (pvec-empty)))
+         (htap-collen-rej (result/err-p (dw.htap_delta/dw-delta-ingest-stripe dt-k 1 st-collen)))
+         ;; 3. HTAP FixedF32 dim mismatch rejected, matching dim accepted.
+         (sc-f32 (match (dw.schema/dw-make-schema "fv"
+                          (dw.schema/dw-pvec-from-list
+                            (list (dw.schema/make-dwcoldef "emb" (dw.schema/DwFixedF32 4) nil)))
+                          (pvec-empty))
+                   ((result/Ok s0) s0) ((result/Err _) (error "w10 sc-f32"))))
+         (dt-f32 (dw.htap_delta/dw-delta-open (dw.column/dw-table-from-stripes sc-f32 (pvec-empty)) 0 4))
+         (c-dim8 (dw.column/make-dwchunk 1 (pvec-push (pvec-empty) (dw.column/ChunkFixedF32 8 (f32-vec-make 8 0.0) nil))))
+         (c-dim4 (dw.column/make-dwchunk 1 (pvec-push (pvec-empty) (dw.column/ChunkFixedF32 4 (f32-vec-make 4 0.0) nil))))
+         (htap-dim-rej (result/err-p (dw.htap_delta/dw-delta-ingest-stripe dt-f32 1
+                         (dw.column/make-dwstripe 1 (pvec-push (pvec-empty) c-dim8) (pvec-empty) (pvec-empty) (pvec-empty)))))
+         (htap-dim-ok (result/ok-p (dw.htap_delta/dw-delta-ingest-stripe dt-f32 1
+                        (dw.column/make-dwstripe 1 (pvec-push (pvec-empty) c-dim4) (pvec-empty) (pvec-empty) (pvec-empty)))))
+         ;; 4. HTAP Dec64 accepts ChunkI64.
+         (sc-dec (match (dw.schema/dw-make-schema "dc"
+                          (dw.schema/dw-pvec-from-list
+                            (list (dw.schema/make-dwcoldef "amt" (dw.schema/DwDec64 2) nil)))
+                          (pvec-empty))
+                   ((result/Ok s0) s0) ((result/Err _) (error "w10 sc-dec"))))
+         (dt-dec (dw.htap_delta/dw-delta-open (dw.column/dw-table-from-stripes sc-dec (pvec-empty)) 0 4))
+         (htap-dec-ok (result/ok-p (dw.htap_delta/dw-delta-ingest-stripe dt-dec 1
+                        (dw.column/make-dwstripe 1 (pvec-push (pvec-empty) c-ok) (pvec-empty) (pvec-empty) (pvec-empty))))))
+    (and bs-ext-nil bs-neg-ok bs-big-nil htap-ch1-rej htap-neg-rej htap-rowsum-rej htap-collen-rej
+         htap-dim-rej htap-dim-ok htap-dec-ok)))
+
+;; Encode unsigned LEB128 varint for raw Thrift Compact test headers.
+(def- w10-uvarint ((v i64) (acc str)) -> str
+  (let ((lo (fxand v 127)) (hi (fxshr v 7)))
+    (if (fx= hi 0) (cat acc (bytes-byte lo))
+      (w10-uvarint hi (cat acc (bytes-byte (fxor lo 128)))))))
+
+;; Build a valid raw Thrift Compact V1 PLAIN PageHeader (allows 61-bit num_values for wraparound testing).
+(def- w10-mk-ph ((raw i64) (csz i64) (nv i64)) -> str
+  (cat (bytes-byte 21) (w10-uvarint 0 "")
+       (bytes-byte 21) (w10-uvarint (fxshl raw 1) "")
+       (bytes-byte 21) (w10-uvarint (fxshl csz 1) "")
+       (bytes-byte 44)
+       (bytes-byte 21) (w10-uvarint (fxshl nv 1) "")
+       (bytes-byte 21) (w10-uvarint 0 "")
+       (bytes-byte 21) (w10-uvarint 6 "")
+       (bytes-byte 0)
+       (bytes-byte 0)))
+
+;; Wave 10 audit regressions: Parquet rows * elem-sz 61-bit wraparound & hostile header bounds.
+(def- w10-audit-parquet-bounds-ok () -> bool
+  (let* ((i61-max (dw.schema/DW-I61-MAX))
+         (lf-req (pqm/make-leaf (list "x") 0 2 0 0 0 (pqm/NoLogical) -1 -1))
+         (lf-opt (pqm/make-leaf (list "x") 0 2 0 1 0 (pqm/NoLogical) -1 -1))
+         (st0 (pqm/no-stats))
+         (ch-req (pqm/make-chunk lf-req 0 1 4 32 4 -1 8 st0 nil -1))
+         (ch-opt (pqm/make-chunk lf-opt 0 1 4 32 4 -1 12 st0 nil -1))
+         ;; 1. Sanity check: valid benign 1-row V1 PLAIN page built by w10-mk-ph decodes to non-nil ChunkI64.
+         (benign-ok (not (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk
+                                 (dw.schema/DwI64) (cat (w10-mk-ph 8 8 1) "12345678") ch-req 1))))
+         ;; 2. Discriminating 61-bit wraparound trigger: rows = 2^58 + 1 wraps rows * 8 -> 8; old code accepted!
+         (wrap-rows (fx+ (fxshl 1 58) 1))
+         (rows-wrap-rej (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk
+                                (dw.schema/DwI64) (cat (w10-mk-ph 8 8 wrap-rows) "12345678") ch-req wrap-rows)))
+         ;; 3. Valid PageHeader with rows = 2^27 + 1 (134217729) rejected cleanly by rows cap.
+         (rows-cap-rej (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk
+                               (dw.schema/DwI64) (cat (w10-mk-ph 8 8 134217729) "12345678") ch-req 134217729)))
+         ;; 4. Hostile optional PLAIN page with dl = 0xFFFFFFFF rejected cleanly.
+         (ff (bytes-byte 255))
+         (dl-body (cat ff ff ff ff "12345678"))
+         (dl-rej (null (dw.parquet_footer_fast/dw-pq-fast-decode-plain-chunk
+                         (dw.schema/DwI64) (cat (w10-mk-ph 12 12 1) dl-body) ch-opt 1)))
+         ;; 5. Hostile footer ColumnMetaData with total_compressed_size = DW-I61-MAX rejected cleanly.
+         (root-se (thrift_compact/Fields
+                    (map-put (map-put (make-map) 4 (thrift_compact/Binary "r"))
+                             5 (thrift_compact/Number 5 1))))
+         (col-se (thrift_compact/Fields
+                   (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 2))
+                                     3 (thrift_compact/Number 5 0))
+                            4 (thrift_compact/Binary "x"))))
+         (cm (thrift_compact/Fields
+               (map-put (map-put (map-put (map-put (map-put (map-put (make-map)
+                          1 (thrift_compact/Number 5 2))
+                          4 (thrift_compact/Number 5 0))
+                          5 (thrift_compact/Number 6 1))
+                          6 (thrift_compact/Number 6 8))
+                          7 (thrift_compact/Number 6 i61-max))
+                        9 (thrift_compact/Number 6 4))))
+         (cc (thrift_compact/Fields (map-put (make-map) 3 cm)))
+         (rg (thrift_compact/Fields
+               (map-put (map-put (make-map) 1 (thrift_compact/Seq 9 12 (list cc)))
+                        3 (thrift_compact/Number 6 1))))
+         (fmd (match (thrift_compact/encode
+                       (thrift_compact/Fields
+                         (map-put (map-put (map-put (make-map)
+                                    1 (thrift_compact/Number 5 1))
+                                    2 (thrift_compact/Seq 9 12 (list root-se col-se)))
+                                  4 (thrift_compact/Seq 9 12 (list rg)))))
+                ((result/Ok b) b) ((result/Err _) "")))
+         (ft-rej (null (dw.parquet_footer_fast/dw-pq-open-footer-fast fmd 64))))
+    (and benign-ok rows-wrap-rej rows-cap-rej dl-rej ft-rej)))
+
 ;; ---------------------------------------------------------------------------
 ;; Suite 24: Wave 9A-9D Verification (22/22 PTX Kernels, HTAP Delta-Stripe,
 ;;           Multi-File Iceberg Pushdown & Wave 9A Dynamic Engine Fast Paths)
@@ -2368,7 +2502,8 @@
                       (w7-check-aql-parity cfg tabs "(query :from p :select ((as (sum (case (> k 1) v 0.0)) sv) (as (sum (case (= a 1) 1 0)) sc)))")
                       (w7-check-aql-parity cfg tabs "(query :from p :join ((semi q :on (= p.k q.qk))) :select (k v) :order ((desc v)) :limit 2)")
                       (w7-check-aql-parity cfg tabs "(query :from p :join ((anti q :on (= p.k q.qk))) :select ((count *)))"))))
-    (check "w9-htap-delta-iceberg-22ptx-aql" (and ptx-ok htap-ok ice-ok w9a-ok))))
+    (check "w9-htap-delta-iceberg-22ptx-aql"
+           (and ptx-ok htap-ok ice-ok w9a-ok (w10-audit-bitset-htap-ok) (w10-audit-parquet-bounds-ok)))))
 
 ;; W10-1 helpers: exact CountStar / key / row parity (ref == vec == par T=1/4/8) for
 ;; filtered single-key SEMI / ANTI / NULL-AWARE ANTI joins (Q4/Q21 shape).
