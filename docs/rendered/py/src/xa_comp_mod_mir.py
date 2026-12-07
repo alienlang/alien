@@ -107,12 +107,12 @@ def xa_dump_air_lean_core(forms, o2):
     fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
     lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
     hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
-    hfuncs0 = xa_air_mod_funcs(hmod)
-    fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
-    cmod0b = xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0)
     data_map = xa_air_build_data_map_loop(xa_air_mod_data(hmod), {})
     lmod = xa_air_opt_compile_hmod(None, hmod)
-    code = xa_air_lean_concat_rev(xa_air_lean_code_loop(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod0b, None), None)
+    lfuncs = xa_air_mod_funcs(lmod)
+    fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0)
+    cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
+    code = xa_air_lean_concat_rev(xa_air_lean_code_loop(lfuncs, fn_lbl_map, data_map, cmod0b, None), None)
     sets = xa_air_lean_label_sets(code, {}, {})
     seed = xa_air_lean_seed_ext(map_keys(head(sets)), tail(sets), 71303168, None)
     rel = xa_relax_code_chunk(code, xa_elf_code_off(), 4194304, seed)
@@ -925,7 +925,7 @@ def xa_air_split_top_fn(funcs, top_fn, funs, non_acc, top_acc):
     else:
         afn = head(funcs)
         if (al_truthy(xa_air_top_fn_p(xa_air_fn_name(afn), top_fn, funs)) or
-            al_equal(xa_air_fn_bt_owner(afn), top_fn)):
+            al_equal(xa_air_fn_bt_owner(afn, funs), top_fn)):
             return xa_air_split_top_fn(tail(funcs), top_fn, funs, non_acc, cons(afn, top_acc))
         else:
             return xa_air_split_top_fn(tail(funcs), top_fn, funs, cons(afn, non_acc), top_acc)

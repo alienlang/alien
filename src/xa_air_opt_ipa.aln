@@ -694,9 +694,16 @@
                    blk)))
       (xa-air-ipa-drop-dead-clo-blks blocks (fx+ b 1) nb uses (cons nblk acc) (or chg (cdr r))))))
 
-;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function.
+;; True when `fn` is a synthetic one-shot top-level init function (`__air_top_init` or `__air_top_init_<N>`).
+(def xa-air-ipa-top-init-p (fn)
+  (let* ((nm (xa-air-fn-name fn))
+         (n (len nm)))
+    (or (equal nm "__air_top_init")
+        (and (fx> n 15) (string-eq-at nm 0 "__air_top_init_")))))
+
+;; Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
 (def xa-air-ipa-hof-caller (fn st)
-  (if (not (xa-air-ipa-loop-opt-p fn))
+  (if (or (not (xa-air-ipa-loop-opt-p fn)) (xa-air-ipa-top-init-p fn))
     (cons fn st)
     (let* ((blocks (xa-air-fn-blocks fn))
            (nb (vec-len blocks))
