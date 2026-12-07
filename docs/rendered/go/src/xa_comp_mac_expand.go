@@ -628,7 +628,7 @@ func xaMacBndNamesAvl(bnds any, acc any) any {
 	}
 }
 
-// Adds every symbol of a pattern (any of them may be a pattern variable) to an AVL set.
+// Adds every symbol of a pattern (any of them may be a pattern variable, including `:kw` puns) to an AVL set.
 func xaMacPatSymsAvl(stk any, acc any) any {
 	if (stk == nil) {
 		return acc
@@ -637,7 +637,10 @@ func xaMacPatSymsAvl(stk any, acc any) any {
 		if pairp(p) {
 			return xaMacPatSymsAvl(alCons(alHead(p), alCons(alTail(p), alTail(stk))), acc)
 		} else if (symbolp(p) && (!(p == nil))) {
-			return xaMacPatSymsAvl(alTail(stk), xaAvlPut(stringDowncase(alStr(p)), true, acc))
+			s := stringDowncase(alStr(p))
+			acc1 := xaAvlPut(s, true, acc)
+			acc2 := func() any { if ((alLen(s) >= 2) && alEqual(alAt(s, 0), 58)) { return xaAvlPut(alSub(s, 1, alLen(s)), true, acc1) }; return acc1 }()
+			return xaMacPatSymsAvl(alTail(stk), acc2)
 		} else {
 			return xaMacPatSymsAvl(alTail(stk), acc)
 		}
@@ -688,8 +691,16 @@ func xaMacBodyBinders(stk any, acc any) any {
 							func() any { if pairp(alTail(args)) { return nth(1, args) }; return nil }(),
 							xaMacParamNamesAvl([]any{alHead(args)}, acc),
 						)
-					} else if (alEqual(hn, "setq") || alEqual(hn, "defvar")) {
+					} else if (alEqual(hn, "setq") || alEqual(hn, "__xa_setq") || alEqual(hn, "defvar")) {
 						return xaMacParamNamesAvl([]any{alHead(args)}, acc)
+					} else if (alEqual(hn, "if-some") ||
+						alEqual(hn, "when-some") ||
+						alEqual(hn, "if-match") ||
+						alEqual(hn, "when-match") ||
+						alEqual(hn, "for") ||
+						alEqual(hn, "dotimes") ||
+						alEqual(hn, "dolist")) {
+						return xaMacPatSymsAvl([]any{alHead(args)}, acc)
 					} else if alEqual(hn, "match") {
 						return xaMacClsPatSymsAvl(alTail(args), acc)
 					} else if alEqual(hn, "recv-match") {

@@ -5434,7 +5434,7 @@ xa_air_l_bce_params(Ps, Ge0s, Lenks, Groups, Acc) ->
 %% Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 %% and resolve return arities.
 xa_air_l_scan_cmod(Cmod0, TopFn, ExtSigs) ->
-    Cmod = xa_rec_cmod_add_preds(xa_rstl_lower_cmod(Cmod0)),
+    Cmod = xa_bor_cmod_with_ext(xa_rec_cmod_add_preds(xa_rstl_lower_cmod(Cmod0))),
     Tfn = case (TopFn =:= nil orelse TopFn =:= []) of
         true -> "xa_main";
         false -> case (is_list(TopFn) andalso (al_len(TopFn) > 0)) of

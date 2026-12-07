@@ -2923,7 +2923,7 @@ func xaUqBuildTblLoop(ks any, globs any, funs any, utbl any) any {
 		return utbl
 	} else {
 		k := alHead(ks)
-		if ((alLen(k) >= 6) && alEqual(alSub(k, 0, 5), " ?xu ")) {
+		if ((alLen(k) >= 6) && alTruthy(stringEqAt(k, 0, " ?xu "))) {
 			nm := alSub(k, 5, alLen(k))
 			vhit := xaSbGet(k, globs)
 			umask := func() any { if (vhit == nil) { return 0 }; return alTail(vhit) }()

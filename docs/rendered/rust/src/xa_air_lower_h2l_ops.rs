@@ -2992,11 +2992,17 @@ pub fn xa_air_h2l_inst(ins: Val, valtbl: Val, blocks: Val, st: Val) -> Val {
             (!(xa_air_h2l_getor_callee(args, dsts, nth(2, meta), valtbl, blocks, st0)).is_none())) {
             xa_air_h2l_lower_get_or(xa_air_h2l_getor_callee(args, dsts, nth(2, meta), valtbl, blocks, st0), dsts, args, nth(2, meta), st0)
         } else if (al_truthy(&(string_eq_at(op, 0, "l."))) || (op == "call") || (op == "call.clo")) {
+            let a0 = nth(2, meta);
+            let a1 = if ((op == "call") && (!(xa_air_v_get_attr(a0, "bmask")).is_none())) {
+                xa_air_h2l_drop_attr(a0, "bmask")
+            } else {
+                a0
+            };
             xa_air_h2l_emit_inst(
-                if al_eq(args, orig_args) {
+                if (al_eq(args, orig_args) && al_eq(a1, a0)) {
                     ins
                 } else {
-                    xa_air_mk_inst(dsts, op0, args, head(meta), src, nth(2, meta))
+                    xa_air_mk_inst(dsts, op0, args, head(meta), src, a1)
                 },
                 st0
             )

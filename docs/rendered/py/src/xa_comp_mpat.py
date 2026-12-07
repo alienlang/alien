@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 170 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -809,32 +809,291 @@ def xa_mpat_pc_nominal(p, v, sdx, rem, steps, gid, ctx):
         r = xa_mpat_pc_slots(args, 1, v, sdx, rds, sds, None, steps1, tail(gp))
         return [xa_mpat_rev_items(nth(0, r), rem), nth(1, r), nth(2, r)]
 
+# True when `nm` (lowercased) names a declared struct or ADT nominal in `stbl`.
+def xa_mpat_nom_in_stbl_p(nm, stbl):
+    shit = xa_avl_get(nm, stbl)
+    return (
+        pairp(xa_sb_get_val(("__data_type:" + nm), stbl)) or
+        (
+            al_bool((not (shit is None))) and
+            (pairp(tail(shit)) and (symbolp(head(tail(shit))) and numberp(tail(tail(shit)))))
+        )
+    )
+
+# Explicit-stack check: true when every raw type on `stk` has a runtime guard that provably rejects `nil`
+# (excludes `any`, `nil`, `bool`, `sym`, `list`, `?`, enclosing function type parameters and unknown names).
+def xa_mpat_rawt_nonnil_loop(stk, stbl, tps):
+    if (stk is None):
+        return True
+    else:
+        rt = head(stk)
+        rem = tail(stk)
+        if (rt is None):
+            return None
+        elif symbolp(rt):
+            nm = string_downcase(str(rt))
+            if (((tps is None) or (xa_sb_has_p(nm, tps) is None)) and
+                (al_truthy(xa_str_in(
+                        nm,
+                        "i64",
+                        "fixnum",
+                        "int",
+                        "integer",
+                        "num",
+                        "number",
+                        "f64",
+                        "float",
+                        "str",
+                        "string",
+                        "pair",
+                        "vec",
+                        "vector",
+                        "tuple",
+                        "pvec",
+                        "map",
+                        "fn",
+                        "function",
+                        "slice",
+                        "strbuf",
+                        "pid",
+                        "future",
+                        "i64-vec",
+                        "f64-vec",
+                        "f32-vec",
+                        "i32-vec",
+                        "u8-vec"
+                    )) or
+                    al_truthy(xa_mpat_nom_in_stbl_p(nm, stbl)))):
+                return xa_mpat_rawt_nonnil_loop(rem, stbl, tps)
+            else:
+                return None
+        elif (pairp(rt) and
+            al_truthy(xa_proper_list_p(rt)) and
+            symbolp(head(rt)) and
+            (not (head(rt) is None))):
+            hs = string_downcase(str(head(rt)))
+            if ((not (tps is None)) and (not (xa_sb_has_p(hs, tps) is None))):
+                return None
+            elif al_truthy(xa_rec_type_p(rt)):
+                return xa_mpat_rawt_nonnil_loop(rem, stbl, tps)
+            elif al_equal(hs, "__xa_refined"):
+                if pairp(tail(rt)):
+                    return xa_mpat_rawt_nonnil_loop(cons(nth(1, rt), rem), stbl, tps)
+                else:
+                    return None
+            elif al_equal(hs, "struct"):
+                if (pairp(tail(rt)) and symbolp(nth(1, rt))):
+                    return xa_mpat_rawt_nonnil_loop(cons(nth(1, rt), rem), stbl, tps)
+                else:
+                    return None
+            elif al_equal(hs, "or"):
+                if pairp(tail(rt)):
+                    return xa_mpat_rawt_nonnil_loop(xa_append_fast(tail(rt), rem), stbl, tps)
+                else:
+                    return None
+            elif al_truthy(xa_str_in(
+                hs,
+                "vec",
+                "vector",
+                "map",
+                "pvec",
+                "pair",
+                "tuple",
+                "pid",
+                "future",
+                "fn",
+                "function",
+                "i64-vec",
+                "f64-vec",
+                "f32-vec",
+                "i32-vec",
+                "u8-vec",
+                "!vec",
+                "!map",
+                "!i64-vec",
+                "!f64-vec",
+                "!f32-vec",
+                "!i32-vec",
+                "!u8-vec",
+                "&vec",
+                "&map",
+                "&i64-vec",
+                "&f64-vec",
+                "&f32-vec",
+                "&i32-vec",
+                "&u8-vec"
+            )):
+                return xa_mpat_rawt_nonnil_loop(rem, stbl, tps)
+            elif al_truthy(xa_mpat_refine_form_p(rt)):
+                return xa_mpat_rawt_nonnil_loop(cons(head(rt), rem), stbl, tps)
+            elif al_truthy(xa_mpat_nom_in_stbl_p(hs, stbl)):
+                return xa_mpat_rawt_nonnil_loop(rem, stbl, tps)
+            else:
+                return None
+        else:
+            return None
+
+# True when every runtime value passing raw type `rt`'s guard is provably non-`nil`.
+def xa_mpat_rawt_nonnil_p(rt, stbl):
+    return xa_mpat_rawt_nonnil_loop([rt], stbl, xa_sb_get_val("__fn_tparams", stbl))
+
+# True when `or`-free pattern `p` can never match runtime value `nil`, allowing a `"req"` record field to skip its
+# `map-has` presence test without changing absent vs present-`nil` behavior.
+def xa_mpat_rejects_nil_p(p, allow_adt, stbl):
+    if (p is None):
+        return None
+    elif (al_eq(p, True) or stringp(p) or numberp(p) or f64p(p)):
+        return True
+    elif symbolp(p):
+        s = string_downcase(str(p))
+        return (
+            True
+            if al_equal(s, "t")
+            else (
+                (
+                    al_bool((not al_truthy(xa_str_in(s, "nil", "_")))) and
+                    pairp(xa_sb_get_val(("__data_var:" + s), stbl))
+                )
+                if al_truthy(allow_adt)
+                else None
+            )
+        )
+    elif pairp(p):
+        hn = xa_mpat_hn(p)
+        if al_equal(hn, "quote"):
+            return (pairp(tail(p)) and al_bool((not (nth(1, p) is None))))
+        elif (al_equal(hn, "__xa_vec_lit") or al_truthy(xa_str_in(hn, "cons", "vec", "record"))):
+            return True
+        elif al_equal(hn, "list"):
+            return pairp(tail(p))
+        elif al_equal(hn, ":"):
+            if (al_truthy(xa_proper_list_p(p)) and al_equal(xa_list_len(p), 3)):
+                if al_truthy(xa_mpat_rawt_nonnil_p(nth(2, p), stbl)):
+                    return True
+                else:
+                    return xa_mpat_rejects_nil_p(nth(1, p), allow_adt, stbl)
+            else:
+                return None
+        else:
+            return xa_mpat_nom_in_stbl_p(hn, stbl)
+    else:
+        return None
+
+# Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
+# non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
+def xa_mpat_srt_fields_loop(items, acc):
+    if (items is None):
+        return reverse(acc)
+    elif (not pairp(items)):
+        return None
+    elif al_truthy(xa_rec_sym_is_p(head(items), "&open")):
+        if ((tail(items) is None) or ((tail(tail(items)) is None) and symbolp(nth(1, items)))):
+            return reverse(acc)
+        else:
+            return None
+    else:
+        it = head(items)
+        if (pairp(it) and al_truthy(xa_proper_list_p(it))):
+            kstr = xa_rec_kw_name(head(it))
+            n = xa_list_len(it)
+            if (kstr is None):
+                return None
+            elif al_equal(n, 2):
+                return xa_mpat_srt_fields_loop(tail(items), cons([kstr, True, nth(1, it)], acc))
+            elif (al_equal(n, 3) and al_truthy(xa_rec_sym_is_p(nth(1, it), ":opt"))):
+                return xa_mpat_srt_fields_loop(tail(items), cons([kstr, None, nth(2, it)], acc))
+            else:
+                return None
+        else:
+            return None
+
+# Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil.
+def xa_mpat_srt_rec(srt):
+    if (al_truthy(xa_rec_type_p(srt)) and al_truthy(xa_proper_list_p(srt))):
+        fs = xa_mpat_srt_fields_loop(tail(srt), None)
+        if ((not (fs is None)) or
+            (tail(srt) is None) or
+            al_truthy(xa_rec_sym_is_p(head(tail(srt)), "&open"))):
+            return cons(True, fs)
+        else:
+            return None
+    else:
+        return None
+
+# Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
+# `'rk` (`rk` itself is non-nil iff present), `'none` (unneeded), or `'has` (needs `map-has` when `rk` is nil).
+def xa_mpat_field_hkind(f, closed, top, ctx):
+    kstr = head(f)
+    mode = nth(1, f)
+    rinfo = (nth(4, ctx) if al_truthy(top) else None)
+    rf = (xa_rec_field_of(tail(rinfo), kstr) if (pairp(rinfo) and (not (tail(rinfo) is None))) else None)
+    fnn = (xa_mpat_rawt_nonnil_p(nth(2, rf), nth(3, ctx)) if (not (rf is None)) else None)
+    freq = (nth(1, rf) if al_truthy(fnn) else None)
+    if al_equal(mode, "req"):
+        if al_truthy(freq):
+            return sym("always")
+        elif al_truthy(xa_mpat_rejects_nil_p(nth(2, f), nth(2, ctx), nth(3, ctx))):
+            return sym("skip")
+        elif al_truthy(fnn):
+            return sym("rk")
+        else:
+            return sym("has")
+    elif al_equal(mode, "opt"):
+        if (not al_truthy(closed)):
+            return sym("none")
+        elif al_truthy(freq):
+            return sym("always")
+        elif al_truthy(fnn):
+            return sym("rk")
+        else:
+            return sym("has")
+    else:
+        if al_truthy(fnn):
+            return sym("rk")
+        else:
+            return sym("has")
+
 # Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-def xa_mpat_pc_fields(fs, m, msdx, top, closed, items, hks, nreq, gid):
+def xa_mpat_pc_fields(fs, m, msdx, top, closed, ctx, items, hks, nreq, gid):
     if (fs is None):
         return [reverse(items), hks, nreq, gid]
     else:
         f = head(fs)
+        kstr = head(f)
         mode = nth(1, f)
-        g1 = xa_mac_gensym(gid)
-        needh = (closed if al_truthy(closed) else al_bool((not al_equal(mode, "opt"))))
-        g2 = (xa_mac_gensym(tail(g1)) if al_truthy(needh) else cons(None, tail(g1)))
+        fcache = (nth(5, ctx) if al_truthy(top) else None)
+        cached = (None if (fcache is None) else xa_sb_get_val(kstr, fcache))
+        g1 = (xa_mac_gensym(gid) if (cached is None) else cons(cached, gid))
+        rk = head(g1)
+        hkd = xa_mpat_field_hkind(f, closed, top, ctx)
+        g2 = (xa_mac_gensym(tail(g1)) if al_eq(hkd, sym("has")) else cons(None, tail(g1)))
         h = head(g2)
-        return xa_mpat_pc_fields(tail(fs), m, msdx, top, closed, cons([1, f, m, msdx, head(g1), h, top], items), (cons(h, hks) if (al_truthy(h) and (not al_equal(mode, "req"))) else hks), ((nreq + 1) if al_equal(mode, "req") else nreq), tail(g2))
+        defer_p = (al_bool((not al_truthy(closed))) and (al_equal(mode, "dflt") and al_bool((cached is None))))
+        hks1 = (
+            (cons(h, hks) if al_eq(hkd, sym("has")) else (cons(rk, hks) if al_eq(hkd, sym("rk")) else hks))
+            if (al_truthy(closed) and (not al_equal(mode, "req")))
+            else hks
+        )
+        nreq1 = (
+            (nreq + 1)
+            if (al_equal(mode, "req") or (al_truthy(closed) and al_eq(hkd, sym("always"))))
+            else nreq
+        )
+        return xa_mpat_pc_fields(tail(fs), m, msdx, top, closed, ctx, cons([1, f, m, msdx, rk, h, top, cached, hkd, defer_p], items), hks1, nreq1, tail(g2))
 
-# Compiles a record pattern over temporary `v`: `mapp`, then per-field probe items and the closed count test.
-def xa_mpat_pc_record(p, v, sdx, top, rem, steps, gid):
+# Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
+# per-field probe items and the closed count test.
+def xa_mpat_pc_record(p, v, sdx, top, rem, steps, gid, ctx):
     pr = xa_mpat_parse_rec(p)
     closed = al_bool((not al_truthy(nth(1, pr))))
-    fr = xa_mpat_pc_fields(nth(0, pr), v, sdx, top, closed, None, None, 0, gid)
+    sm = (nth(6, ctx) if al_truthy(top) else None)
+    steps1 = (steps if al_eq(sm, True) else (cons([True, sm], steps) if (symbolp(sm) and (not (sm is None))) else cons([True, [sym("__xa_b_mapp"), v]], steps)))
+    fr = xa_mpat_pc_fields(nth(0, pr), v, sdx, top, closed, ctx, None, None, 0, gid)
     tail_2 = (cons([2, v, nth(2, fr), reverse(nth(1, fr))], rem) if al_truthy(closed) else rem)
-    return [
-        xa_mpat_rev_items(reverse(nth(0, fr)), tail_2),
-        cons([True, [sym("__xa_b_mapp"), v]], steps),
-        nth(3, fr)
-    ]
+    return [xa_mpat_rev_items(reverse(nth(0, fr)), tail_2), steps1, nth(3, fr)]
 
-# Compiles one record field probe: one `map-get`, a `map-has` only for a `nil` value, then its sub-pattern.
+# Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
+# defaulted field probes to Phase 2 so failing arms never touch them.
 def xa_mpat_pc_field(it, rem, steps, dflts, gid, ctx):
     f = nth(1, it)
     m = nth(2, it)
@@ -842,34 +1101,77 @@ def xa_mpat_pc_field(it, rem, steps, dflts, gid, ctx):
     rk = nth(4, it)
     hk = nth(5, it)
     pri = (nth(1, ctx) if al_truthy(nth(6, it)) else None)
+    cached = nth(7, it)
+    hkd = nth(8, it)
+    defer_p = nth(9, it)
     kstr = head(f)
     mode = nth(1, f)
     qk = [sym("quote"), string_to_symbol(kstr)]
-    s1 = cons([sym("b"), rk, xa_mpat_many([sym("__xa_b_map-get"), m, qk])], steps)
-    s2 = (
-        s1
-        if (hk is None)
-        else cons([sym("b"), hk, [sym("if"), rk, True, xa_mpat_many([sym("__xa_b_map-has"), m, qk])]], s1)
-    )
-    if al_equal(mode, "req"):
-        return [
-            cons([0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("req"), pri), None], rem),
-            cons([True, hk], s2),
-            dflts,
-            gid
-        ]
-    elif al_equal(mode, "opt"):
-        return [cons([0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("opt"), pri), None], rem), s2, dflts, gid]
-    else:
+    if al_truthy(defer_p):
         return [
             rem,
-            s2,
+            steps,
             cons(
-                [nth(2, f), rk, hk, nth(3, f), xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri), msdx, kstr, pri],
+                [
+                    nth(2, f),
+                    rk,
+                    hk,
+                    nth(3, f),
+                    xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri),
+                    msdx,
+                    kstr,
+                    pri,
+                    m,
+                    qk,
+                    hkd
+                ],
                 dflts
             ),
             gid
         ]
+    else:
+        s1 = (
+            steps
+            if (not (cached is None))
+            else cons([sym("b"), rk, xa_mpat_many([sym("__xa_b_map-get"), m, qk])], steps)
+        )
+        s2 = (
+            cons([sym("b"), hk, [sym("if"), rk, True, xa_mpat_many([sym("__xa_b_map-has"), m, qk])]], s1)
+            if al_eq(hkd, sym("has"))
+            else s1
+        )
+        pres = (hk if al_eq(hkd, sym("has")) else (rk if al_eq(hkd, sym("rk")) else None))
+        if al_equal(mode, "req"):
+            return [
+                cons([0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("req"), pri), None], rem),
+                (s2 if (pres is None) else cons([True, pres], s2)),
+                dflts,
+                gid
+            ]
+        elif al_equal(mode, "opt"):
+            return [cons([0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("opt"), pri), None], rem), s2, dflts, gid]
+        else:
+            return [
+                rem,
+                s2,
+                cons(
+                    [
+                        nth(2, f),
+                        rk,
+                        pres,
+                        nth(3, f),
+                        xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri),
+                        msdx,
+                        kstr,
+                        pri,
+                        None,
+                        None,
+                        None
+                    ],
+                    dflts
+                ),
+                gid
+            ]
 
 # Compiles one pattern item; returns `(stk steps outs gid)`.
 def xa_mpat_pc_pat(it, rem, steps, outs, gid, ctx):
@@ -905,7 +1207,7 @@ def xa_mpat_pc_pat(it, rem, steps, outs, gid, ctx):
         r = xa_mpat_pc_slots(tail(p), 0, v, sdx, xa_mpat_vref_reads(k, 0, v, None), xa_mpat_vref_reads(k, 0, sdx, None), None, cons([True, tst], steps), gid)
         return [xa_mpat_rev_items(nth(0, r), rem), nth(1, r), outs, nth(2, r)]
     elif al_equal(hn, "record"):
-        r = xa_mpat_pc_record(p, v, sdx, top, rem, steps, gid)
+        r = xa_mpat_pc_record(p, v, sdx, top, rem, steps, gid, ctx)
         return [nth(0, r), nth(1, r), outs, nth(2, r)]
     elif al_equal(hn, ":"):
         pt = xa_mpat_parse_ty(p)
@@ -947,19 +1249,31 @@ def xa_mpat_pc_loop(stk, steps, dflts, outs, gid, ctx):
             ]
             return xa_mpat_pc_loop(rem, cons([True, tst], steps), dflts, outs, gid, ctx)
 
-# Phase 2: binds every defaulted field in written order (`(if present value default)`, the default expanded and
-# wrapped for the checker's default-type rule); returns `(binds outs gid)`.
+# Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
+# `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
 def xa_mpat_pc_dflts(ds, binds, outs, gid, stbl):
     if (ds is None):
         return [reverse(binds), outs, gid]
     else:
         d = head(ds)
         x = nth(0, d)
+        rk = nth(1, d)
+        pres0 = nth(2, d)
+        dm = nth(8, d)
+        dqk = nth(9, d)
+        dhkd = nth(10, d)
+        b1 = (binds if (dm is None) else cons([rk, xa_mpat_many([sym("__xa_b_map-get"), dm, dqk])], binds))
+        b2 = (
+            cons([pres0, [sym("if"), rk, True, xa_mpat_many([sym("__xa_b_map-has"), dm, dqk])]], b1)
+            if ((not (dm is None)) and al_eq(dhkd, sym("has")))
+            else b1
+        )
+        ptest = (rk if ((not (dm is None)) and al_eq(dhkd, sym("rk"))) else pres0)
         rw = xa_mac_rw_eval(nth(3, d), None, stbl, gid)
         wrapped = xa_mpat_mark(head(rw), [sym("__xa_mdflt"), nth(5, d), string_to_symbol(nth(6, d)), nth(7, d)])
         gp = xa_mac_gensym(tail(rw))
         tmp = head(gp)
-        return xa_mpat_pc_dflts(tail(ds), cons([tmp, [sym("if"), nth(2, d), nth(1, d), wrapped]], binds), (outs if al_truthy(xa_mpat_wild_p(x)) else cons([x, tmp, nth(4, d)], outs)), tail(gp), stbl)
+        return xa_mpat_pc_dflts(tail(ds), cons([tmp, [sym("if"), ptest, rk, wrapped]], b2), (outs if al_truthy(xa_mpat_wild_p(x)) else cons([x, tmp, nth(4, d)], outs)), tail(gp), stbl)
 
 # Compiles an `or`-free pattern against root `g`; returns `(steps p2binds outs gid)`.
 def xa_mpat_probe(pat, g, ctx, gid):
@@ -967,14 +1281,16 @@ def xa_mpat_probe(pat, g, ctx, gid):
     d = xa_mpat_pc_dflts(reverse(nth(1, r)), None, nth(2, r), nth(3, r), nth(3, ctx))
     return [nth(0, r), nth(0, d), nth(1, d), nth(2, d)]
 
-# Folds newest-first steps around `acc`: temporaries become `let`s, tests `(if e acc fail)`.
+# Folds newest-first steps around `acc`: temporaries become `let`s, tests `(and e acc)` when `fail` is `nil`
+# (avoiding `t`/`nil` materialization in truthiness probes) or `(if e acc fail)` otherwise.
 def xa_mpat_fold(steps, acc, fail):
     if (steps is None):
         return acc
     elif al_eq(head(head(steps)), sym("b")):
         return xa_mpat_fold(tail(steps), [sym("let"), [[nth(1, head(steps)), nth(2, head(steps))]], acc], fail)
     else:
-        return xa_mpat_fold(tail(steps), (acc if al_eq(nth(1, head(steps)), True) else [sym("if"), nth(1, head(steps)), acc, fail]), fail)
+        e = nth(1, head(steps))
+        return xa_mpat_fold(tail(steps), (acc if al_eq(e, True) else (e if ((fail is None) and al_eq(acc, True)) else ([sym("and"), e, acc] if (fail is None) else [sym("if"), e, acc, fail]))), fail)
 
 # `(tmp sdx)` an alternative recorded for binder `x`, matched case-insensitively.
 def xa_mpat_out_of(x, outs):
@@ -1126,7 +1442,73 @@ def xa_mpat_simple_arm(alt, vnames, hasg, guard, body, next, ctx, gid):
         nth(3, pr)
     )
 
-# Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl)`.
+# True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat.
+def xa_mpat_trivial_fail_p(e):
+    return (al_bool((not pairp(e))) or al_equal(e, [sym("__xa_b_error"), "Match failure"]))
+
+# Number of non-trivial `'t` test steps in `steps`.
+def xa_mpat_count_tests(steps, acc):
+    if (steps is None):
+        return acc
+    elif (al_eq(head(head(steps)), True) and (not al_eq(nth(1, head(steps)), True))):
+        return xa_mpat_count_tests(tail(steps), (acc + 1))
+    else:
+        return xa_mpat_count_tests(tail(steps), acc)
+
+# True when AST `e` has at most `lim` cons/atom nodes (explicit-stack bounded counter for avoiding fallback bloat).
+def xa_mpat_small_expr_loop(stk, n, lim):
+    if (n > lim):
+        return None
+    elif (stk is None):
+        return True
+    elif pairp(head(stk)):
+        return xa_mpat_small_expr_loop(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), (n + 1), lim)
+    else:
+        return xa_mpat_small_expr_loop(tail(stk), (n + 1), lim)
+
+# True when `e` fits within `lim` AST nodes.
+def xa_mpat_small_expr_p(e, lim):
+    return xa_mpat_small_expr_loop([e], 0, lim)
+
+# Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
+# defaults and binder bindings without `mv-let` / `values` scaffolding.
+def xa_mpat_direct_rec_arm(alt, vnames, body, next, ctx, gid):
+    pr = xa_mpat_probe(alt, nth(0, ctx), ctx, gid)
+    ts = xa_mpat_outs_for(vnames, nth(2, pr), None, None)
+    if (xa_mpat_count_tests(nth(0, pr), 0) <= 4):
+        sb = xa_mpat_site_binds(vnames, head(ts), [tail(ts)], 0, None)
+        arm_body = xa_mpat_let_star_(xa_append_fast(nth(1, pr), sb), body)
+        return cons(xa_mpat_fold(nth(0, pr), arm_body, next), nth(3, pr))
+    else:
+        nv = xa_list_len(vnames)
+        succ = xa_mpat_succ(nv, head(ts))
+        pbody = (succ if (nth(1, pr) is None) else [sym("let*"), nth(1, pr), succ])
+        code = xa_mpat_fold(nth(0, pr), pbody, xa_mpat_fail(nv))
+        sdxl = [tail(ts)]
+        return xa_mpat_mv_wrap(code, sdxl, vnames, nv, None, None, body, next, nth(3, pr))
+
+# Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression.
+def xa_mpat_mv_wrap(code, sdxl, vnames, nv, hasg, guard, body, next, gid):
+    if al_equal(nv, 0):
+        return cons([sym("if"), ([sym("if"), code, guard, None] if al_truthy(hasg) else code), body, next], gid)
+    elif (nv <= 7):
+        gs = xa_mpat_gensyms((nv + 1), gid, None)
+        ok = head(head(gs))
+        binds = xa_mpat_site_binds(vnames, tail(head(gs)), sdxl, 0, None)
+        return cons(
+            [sym("mv-let"), head(gs), code, xa_mac_or_selected_arm(ok, binds, hasg, guard, body, next)],
+            tail(gs)
+        )
+    else:
+        gp = xa_mac_gensym(gid)
+        pk = head(gp)
+        binds = xa_mpat_site_binds(vnames, xa_mpat_pk_slots(nv, pk, 1, None), sdxl, 0, None)
+        return cons(
+            [sym("let"), [[pk, code]], xa_mac_or_selected_arm(pk, binds, hasg, guard, body, next)],
+            tail(gp)
+        )
+
+# Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`.
 def xa_mpat_rich_arm(pat, hasg, guard, body, next, ctx, gid):
     allow_adt = nth(2, ctx)
     stbl = nth(3, ctx)
@@ -1138,6 +1520,11 @@ def xa_mpat_rich_arm(pat, hasg, guard, body, next, ctx, gid):
         return cons(next, gid)
     elif ((tail(alts) is None) and (xa_mpat_has_rec_p(pat) is None)):
         return xa_mpat_simple_arm(head(alts), vnames, hasg, guard, body, next, ctx, gid)
+    elif ((tail(alts) is None) and
+        (hasg is None) and
+        (nv > 0) and
+        al_truthy(xa_mpat_trivial_fail_p(next))):
+        return xa_mpat_direct_rec_arm(head(alts), vnames, body, next, ctx, gid)
     else:
         return xa_mpat_mv_arm(alts, vnames, nv, hasg, guard, body, next, ctx, gid)
 
@@ -1147,29 +1534,7 @@ def xa_mpat_mv_arm(alts, vnames, nv, hasg, guard, body, next, ctx, gid):
     ac = xa_mpat_alt_codes(alts, vnames, nv, ctx, gid, None, None)
     rc = reverse(nth(0, ac))
     ch = xa_mpat_chain_alts(tail(rc), nv, head(rc), nth(2, ac))
-    code = head(ch)
-    sdxl = nth(1, ac)
-    if al_equal(nv, 0):
-        return cons(
-            [sym("if"), ([sym("if"), code, guard, None] if al_truthy(hasg) else code), body, next],
-            tail(ch)
-        )
-    elif (nv <= 7):
-        gs = xa_mpat_gensyms((nv + 1), tail(ch), None)
-        ok = head(head(gs))
-        binds = xa_mpat_site_binds(vnames, tail(head(gs)), sdxl, 0, None)
-        return cons(
-            [sym("mv-let"), head(gs), code, xa_mac_or_selected_arm(ok, binds, hasg, guard, body, next)],
-            tail(gs)
-        )
-    else:
-        gp = xa_mac_gensym(tail(ch))
-        pk = head(gp)
-        binds = xa_mpat_site_binds(vnames, xa_mpat_pk_slots(nv, pk, 1, None), sdxl, 0, None)
-        return cons(
-            [sym("let"), [[pk, code]], xa_mac_or_selected_arm(pk, binds, hasg, guard, body, next)],
-            tail(gp)
-        )
+    return xa_mpat_mv_wrap(head(ch), nth(1, ac), vnames, nv, hasg, guard, body, next, tail(ch))
 
 # True for an irrefutable sub-pattern: a binder or `_`.
 def xa_mpat_irref_p(p, allow_adt, stbl):
@@ -1443,7 +1808,7 @@ def xa_mpat_desyn_clauses(clauses, acc):
         return xa_mpat_desyn_clauses(tail(clauses), cons(head(clauses), acc))
 
 # Untyped chain over reversed split clauses: rich arms through the probe compiler, others as before.
-def xa_mpat_rich_loop(rscls, g, allow_adt, stbl, gid, acc):
+def xa_mpat_rich_loop(rscls, g, allow_adt, stbl, rinfo, fcache, sm, gid, acc):
     if (rscls is None):
         return cons(acc, gid)
     else:
@@ -1451,30 +1816,30 @@ def xa_mpat_rich_loop(rscls, g, allow_adt, stbl, gid, acc):
         pat = nth(0, scl)
         body = xa_mac_mk_progn(nth(3, scl))
         mr = (
-            xa_mpat_rich_arm(pat, nth(1, scl), nth(2, scl), body, acc, [g, None, allow_adt, stbl], gid)
+            xa_mpat_rich_arm(pat, nth(1, scl), nth(2, scl), body, acc, [g, None, allow_adt, stbl, rinfo, fcache, sm], gid)
             if al_truthy(xa_mpat_rich_p(pat))
             else xa_mac_match_clause_one(pat, nth(1, scl), nth(2, scl), body, g, allow_adt, stbl, gid, acc)
         )
         _chk = xa_mac_sbx_chk(head(mr), stbl)
-        return xa_mpat_rich_loop(tail(rscls), g, allow_adt, stbl, tail(mr), head(mr))
+        return xa_mpat_rich_loop(tail(rscls), g, allow_adt, stbl, rinfo, fcache, sm, tail(mr), head(mr))
 
-# Summaries of the unguarded arms before each arm (priors), per arm in order.
+# Summaries of the unguarded arms before each arm (priors), per arm in order (order-independent shared-tail list).
 def xa_mpat_priors(scls, sums, acc, out):
     if (scls is None):
         return reverse(out)
     else:
-        return xa_mpat_priors(tail(scls), tail(sums), (acc if al_truthy(nth(1, head(scls))) else xa_append_fast(acc, [head(sums)])), cons(acc, out))
+        return xa_mpat_priors(tail(scls), tail(sums), (acc if al_truthy(nth(1, head(scls))) else cons(head(sums), acc)), cons(acc, out))
 
 # One arm of a typed match. Variant arms read their fields from a gensym narrowed to their data type; a final
 # binder arm binds the residual; record and type arms go through the probe compiler.
-def xa_mpat_typed_arm(scl, sum_2, pri, g, allow_adt, stbl, gid, next):
+def xa_mpat_typed_arm(scl, sum_2, pri, g, allow_adt, stbl, rinfo, fcache, sm, gid, next):
     pat = nth(0, scl)
     hasg = nth(1, scl)
     guard = nth(2, scl)
     body = xa_mac_mk_progn(nth(3, scl))
     d = xa_mpat_sum_data(sum_2)
     if al_truthy(xa_mpat_rich_p(pat)):
-        return xa_mpat_rich_arm(pat, hasg, guard, body, next, [g, pri, allow_adt, stbl], gid)
+        return xa_mpat_rich_arm(pat, hasg, guard, body, next, [g, pri, allow_adt, stbl, rinfo, fcache, sm], gid)
     elif (not (d is None)):
         gp = xa_mac_gensym(gid)
         vn = head(gp)
@@ -1501,13 +1866,150 @@ def xa_mpat_typed_arm(scl, sum_2, pri, g, allow_adt, stbl, gid, next):
         return xa_mac_match_clause_one(pat, hasg, guard, body, g, allow_adt, stbl, gid, next)
 
 # Typed chain over reversed clauses with their summaries and priors (all reversed).
-def xa_mpat_typed_loop(rscls, rsums, rpris, g, allow_adt, stbl, gid, acc):
+def xa_mpat_typed_loop(rscls, rsums, rpris, g, allow_adt, stbl, rinfo, fcache, sm, gid, acc):
     if (rscls is None):
         return cons(acc, gid)
     else:
-        mr = xa_mpat_typed_arm(head(rscls), head(rsums), head(rpris), g, allow_adt, stbl, gid, acc)
+        mr = xa_mpat_typed_arm(head(rscls), head(rsums), head(rpris), g, allow_adt, stbl, rinfo, fcache, sm, gid, acc)
         _chk = xa_mac_sbx_chk(head(mr), stbl)
-        return xa_mpat_typed_loop(tail(rscls), tail(rsums), tail(rpris), g, allow_adt, stbl, tail(mr), head(mr))
+        return xa_mpat_typed_loop(tail(rscls), tail(rsums), tail(rpris), g, allow_adt, stbl, rinfo, fcache, sm, tail(mr), head(mr))
+
+# Records the field keys of one record pattern into `(fset cnts order)` for multi-arm hoisting.
+def xa_mpat_count_rec_fields(fs, first_p, fset, cnts, order):
+    if (fs is None):
+        return [fset, cnts, order]
+    else:
+        k = head(head(fs))
+        prev = xa_sb_get_val(k, cnts)
+        nc = (1 if (prev is None) else (prev + 1))
+        norder = (cons(k, order) if (prev is None) else order)
+        nfset = (xa_avl_put(k, True, fset) if al_truthy(first_p) else fset)
+        return xa_mpat_count_rec_fields(tail(fs), first_p, nfset, xa_avl_put(k, nc, cnts), norder)
+
+# Counts top-level field-key occurrences across a consecutive run of `(record ...)` clauses (forward order).
+def xa_mpat_run_key_stats(scls, first_p, fset, cnts, order):
+    if (scls is None):
+        return [fset, cnts, reverse(order)]
+    else:
+        fs = head(xa_mpat_parse_rec(nth(0, head(scls))))
+        st = xa_mpat_count_rec_fields(fs, first_p, fset, cnts, order)
+        return xa_mpat_run_key_stats(tail(scls), None, nth(0, st), nth(1, st), nth(2, st))
+
+# Picks up to `lim` repeated keys to hoist: any key probed in >= 2 arms and in the first arm (or >= 3 arms).
+def xa_mpat_select_hoist(order, fset, cnts, lim, acc):
+    if ((order is None) or (lim <= 0)):
+        return reverse(acc)
+    else:
+        k = head(order)
+        c = xa_sb_get_val(k, cnts)
+        if ((c >= 2) and (al_truthy(xa_sb_has_p(k, fset)) or (c >= 3))):
+            return xa_mpat_select_hoist(tail(order), fset, cnts, (lim - 1), cons(k, acc))
+        else:
+            return xa_mpat_select_hoist(tail(order), fset, cnts, lim, acc)
+
+# Allocates hoisted `map-get` temporaries for `keys`; returns `(fcache binds gid)` with binds in forward order.
+def xa_mpat_alloc_fcache(keys, g, mok, gid, fcache, binds):
+    if (keys is None):
+        return [fcache, reverse(binds), gid]
+    else:
+        k = head(keys)
+        gp = xa_mac_gensym(gid)
+        ck = head(gp)
+        rd = xa_mpat_many([sym("__xa_b_map-get"), g, [sym("quote"), string_to_symbol(k)]])
+        rhs = (rd if (mok is None) else [sym("if"), mok, rd, None])
+        return xa_mpat_alloc_fcache(tail(keys), g, mok, tail(gp), xa_avl_put(k, ck, fcache), cons([ck, rhs], binds))
+
+# Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
+# top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
+def xa_mpat_chunk_arms(scls, sums, pris, r_scls, r_sums, r_pris, acc):
+    if (scls is None):
+        return xa_mpat_flush_run(r_scls, r_sums, r_pris, acc)
+    elif al_truthy(xa_mpat_rec_p(nth(0, head(scls)))):
+        return xa_mpat_chunk_arms(tail(scls), (None if (sums is None) else tail(sums)), (None if (pris is None) else tail(pris)), cons(head(scls), r_scls), (None if (sums is None) else cons(head(sums), r_sums)), (None if (pris is None) else cons(head(pris), r_pris)), acc)
+    else:
+        acc1 = xa_mpat_flush_run(r_scls, r_sums, r_pris, acc)
+        return xa_mpat_chunk_arms(tail(scls), (None if (sums is None) else tail(sums)), (None if (pris is None) else tail(pris)), None, None, None, cons(
+            [
+                sym("one"),
+                head(scls),
+                (None if (sums is None) else head(sums)),
+                (None if (pris is None) else head(pris))
+            ],
+            acc1
+        ))
+
+# Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`).
+def xa_mpat_flush_run(r_scls, r_sums, r_pris, acc):
+    if (r_scls is None):
+        return acc
+    elif (tail(r_scls) is None):
+        return cons(
+            [
+                sym("one"),
+                head(r_scls),
+                (None if (r_sums is None) else head(r_sums)),
+                (None if (r_pris is None) else head(r_pris))
+            ],
+            acc
+        )
+    else:
+        return cons([sym("rec-run"), r_scls, r_sums, r_pris, reverse(r_scls)], acc)
+
+# Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key.
+def xa_mpat_compile_rec_run(ch, g, allow_adt, stbl, rinfo, typed_p, gid, acc):
+    rscls = nth(1, ch)
+    rsums = nth(2, ch)
+    rpris = nth(3, ch)
+    st = xa_mpat_run_key_stats(nth(4, ch), True, None, None, None)
+    hkeys = xa_mpat_select_hoist(nth(2, st), nth(0, st), nth(1, st), 8, None)
+    known_rec = al_bool((not (rinfo is None)))
+    small_acc = (xa_mpat_small_expr_p(acc, 24) if (not al_truthy(known_rec)) else None)
+    mgp = (cons(None, gid) if (al_truthy(known_rec) or al_truthy(small_acc)) else xa_mac_gensym(gid))
+    mok = head(mgp)
+    fc = xa_mpat_alloc_fcache(hkeys, g, mok, tail(mgp), None, None)
+    sm = (True if (mok is None) else mok)
+    inner = (
+        xa_mpat_typed_loop(rscls, rsums, rpris, g, allow_adt, stbl, rinfo, nth(0, fc), sm, nth(2, fc), acc)
+        if al_truthy(typed_p)
+        else xa_mpat_rich_loop(rscls, g, allow_adt, stbl, rinfo, nth(0, fc), sm, nth(2, fc), acc)
+    )
+    wrapped = (xa_mpat_let_star_(nth(1, fc), head(inner)) if al_truthy(known_rec) else ([sym("if"), [sym("__xa_b_mapp"), g], xa_mpat_let_star_(nth(1, fc), head(inner)), acc] if al_truthy(small_acc) else [sym("let*"), cons([mok, [sym("__xa_b_mapp"), g]], nth(1, fc)), head(inner)]))
+    _chk = xa_mac_sbx_chk(wrapped, stbl)
+    return cons(wrapped, tail(inner))
+
+# Compiles reversed arm chunks bottom-up, sharing `mapp` and repeated field probes across consecutive record arms.
+def xa_mpat_compile_chunks(rchunks, g, allow_adt, stbl, rinfo, typed_p, gid, acc):
+    if (rchunks is None):
+        return cons(acc, gid)
+    else:
+        ch = head(rchunks)
+        sm = (True if (not (rinfo is None)) else None)
+        mr = (
+            xa_mpat_compile_rec_run(ch, g, allow_adt, stbl, rinfo, typed_p, gid, acc)
+            if al_eq(head(ch), sym("rec-run"))
+            else (
+                lambda r1:
+                    (lambda _chk: r1)(xa_mac_sbx_chk(head(r1), stbl))
+            )((
+                    xa_mpat_typed_arm(nth(1, ch), nth(2, ch), nth(3, ch), g, allow_adt, stbl, rinfo, None, sm, gid, acc)
+                    if al_truthy(typed_p)
+                    else (
+                        lambda scl:
+                            (
+                                lambda pat:
+                                    (
+                                        lambda body:
+                                            (
+                                                xa_mpat_rich_arm(pat, nth(1, scl), nth(2, scl), body, acc, [g, None, allow_adt, stbl, rinfo, None, sm], gid)
+                                                if al_truthy(xa_mpat_rich_p(pat))
+                                                else xa_mac_match_clause_one(pat, nth(1, scl), nth(2, scl), body, g, allow_adt, stbl, gid, acc)
+                                            )
+                                    )(xa_mac_mk_progn(nth(3, scl)))
+                            )(nth(0, scl))
+                    )(nth(1, ch))
+                ))
+        )
+        return xa_mpat_compile_chunks(tail(rchunks), g, allow_adt, stbl, rinfo, typed_p, tail(mr), head(mr))
 
 # Summaries of every clause.
 def xa_mpat_summaries(scls, allow_adt, stbl, acc):
@@ -1543,14 +2045,17 @@ def xa_mpat_expand_match(scrut, scls0, stbl0, gid0, kind):
     gp = xa_mac_gensym(gid0)
     g = head(gp)
     srt = xa_mac_scrut_rawt(scrut, stbl0)
+    rinfo = xa_mpat_srt_rec(srt)
     stbl = (stbl0 if (srt is None) else xa_avl_put((" ?mvty:" + str(g)), srt, stbl0))
     if al_equal(kind, "rich"):
-        cr = xa_mpat_rich_loop(reverse(scls), g, allow_adt, stbl, tail(gp), None)
+        rchunks = xa_mpat_chunk_arms(scls, None, None, None, None, None, None)
+        cr = xa_mpat_compile_chunks(rchunks, g, allow_adt, stbl, rinfo, None, tail(gp), None)
         return cons([sym("let"), [[g, scrut]], head(cr)], tail(cr))
     else:
         sums = xa_mpat_summaries(scls, allow_adt, stbl, None)
         pris = xa_mpat_priors(scls, sums, None, None)
-        cr = xa_mpat_typed_loop(reverse(scls), reverse(sums), reverse(pris), g, allow_adt, stbl, tail(gp), [sym("__xa_b_error"), "Match failure"])
+        rchunks = xa_mpat_chunk_arms(scls, sums, pris, None, None, None, None)
+        cr = xa_mpat_compile_chunks(rchunks, g, allow_adt, stbl, rinfo, True, tail(gp), [sym("__xa_b_error"), "Match failure"])
         mscls = xa_mpat_view_scls(scls, "mat", None)
         info = xa_mpat_adt_info(xa_mpat_sum_datas(sums, None), mscls, sums, stbl, None)
         spec = [sym("__xa_mexh"), g, xa_mpat_mexh_arms(scls, sums, head(ss), 0, None), info]

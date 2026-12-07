@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 218 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 219 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -247,11 +247,18 @@ def xa_air_h2l_mp_edges_arity_p(edges, np):
     else:
         return None
 
-# Param blocks eligible for edge-based kind inference: (bname params edges) for each non-entry, non-handler block
-# that no instruction operand names and whose recorded edges all pass one argument per param.
+# Convert recorded edge list `((src . args) ...)` into a list of argument vectors for O(1) param indexing.
+def xa_air_h2l_mp_edges_vecs(edges, acc):
+    if (edges is None):
+        return reverse(acc)
+    else:
+        return xa_air_h2l_mp_edges_vecs(tail(edges), cons(xa_air_list_to_vec(tail(head(edges))), acc))
+
+# Param blocks eligible for edge-based kind inference: (bname params edge-vecs) in forward block order for each
+# non-entry, non-handler block that no instruction operand names and whose recorded edges all pass one arg per param.
 def xa_air_h2l_mp_cands(blocks, b, nb, emap, irefs, acc):
     if (b >= nb):
-        return acc
+        return reverse(acc)
     else:
         blk = al_vec_ref(blocks, b)
         bname = xa_air_blk_name(blk)
@@ -274,7 +281,7 @@ def xa_air_h2l_mp_cands(blocks, b, nb, emap, irefs, acc):
             if pairp(ps)
             else None
         )
-        return xa_air_h2l_mp_cands(blocks, al_wrap((b + 1)), nb, emap, irefs, (cons([bname, ps, edges], acc) if al_truthy(ok) else acc))
+        return xa_air_h2l_mp_cands(blocks, al_wrap((b + 1)), nb, emap, irefs, (cons([bname, ps, xa_air_h2l_mp_edges_vecs(edges, None)], acc) if al_truthy(ok) else acc))
 
 # Add the val-typed params of one candidate block that have no kind yet to the candidate set.
 def xa_air_h2l_mp_cset_params(ps, kind_map, acc):
@@ -357,12 +364,14 @@ def xa_air_h2l_mp_arg_kind(a, kind_map, cset, pk):
                 return sym("none")
             else:
                 return ck
-        elif al_truthy(xa_sb_has_p(vn, pk)):
-            return xa_sb_get_val(vn, pk)
-        elif al_truthy(xa_sb_has_p(vn, cset)):
-            return sym("top")
         else:
-            return sym("none")
+            p = xa_sb_get_val(vn, pk)
+            if (not (p is None)):
+                return p
+            elif al_truthy(xa_sb_has_p(vn, cset)):
+                return sym("top")
+            else:
+                return sym("none")
     else:
         return sym("none")
 
@@ -384,15 +393,15 @@ def xa_air_h2l_mp_meet(acc, k):
     else:
         return sym("none")
 
-# Meet of argument j over every edge.
+# Meet of argument j over every edge argument vector.
 def xa_air_h2l_mp_edges_meet(edges, j, kind_map, cset, pk, acc):
     if ((edges is None) or al_eq(acc, sym("none"))):
         return acc
     else:
-        return xa_air_h2l_mp_edges_meet(tail(edges), j, kind_map, cset, pk, xa_air_h2l_mp_meet(acc, xa_air_h2l_mp_arg_kind(nth(j, tail(head(edges))), kind_map, cset, pk)))
+        return xa_air_h2l_mp_edges_meet(tail(edges), j, kind_map, cset, pk, xa_air_h2l_mp_meet(acc, xa_air_h2l_mp_arg_kind(al_vec_ref(head(edges), j), kind_map, cset, pk)))
 
 # Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
-# kind -> none).
+# kind -> none), so params already at `'none` are skipped immediately.
 def xa_air_h2l_mp_update_params(ps, j, edges, kind_map, cset, pk, changed):
     if (ps is None):
         return cons(pk, changed)
@@ -401,12 +410,16 @@ def xa_air_h2l_mp_update_params(ps, j, edges, kind_map, cset, pk, changed):
         if (not al_truthy(xa_sb_has_p(pnm, cset))):
             return xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, pk, changed)
         else:
-            cur = (xa_sb_get_val(pnm, pk) if al_truthy(xa_sb_has_p(pnm, pk)) else sym("top"))
-            nk = xa_air_h2l_mp_edges_meet(edges, j, kind_map, cset, pk, sym("top"))
-            if (al_eq(nk, sym("top")) or al_equal(nk, cur)):
+            cur0 = xa_sb_get_val(pnm, pk)
+            if al_eq(cur0, sym("none")):
                 return xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, pk, changed)
             else:
-                return xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, xa_sb_put(pnm, nk, pk), True)
+                cur = (sym("top") if (cur0 is None) else cur0)
+                nk = xa_air_h2l_mp_edges_meet(edges, j, kind_map, cset, pk, sym("top"))
+                if (al_eq(nk, sym("top")) or al_equal(nk, cur)):
+                    return xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, pk, changed)
+                else:
+                    return xa_air_h2l_mp_update_params(tail(ps), al_wrap((j + 1)), edges, kind_map, cset, xa_sb_put(pnm, nk, pk), True)
 
 # One pass over all candidate blocks; returns (pk . changed).
 def xa_air_h2l_mp_pass(cands, kind_map, cset, pk, changed):

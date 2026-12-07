@@ -333,7 +333,7 @@
       (xa-mac-bnd-names-avl (cdr bnds)
         (if (and (symbolp v) (not (null v))) (xa-avl-put (string-downcase (str v)) t acc) acc)))))
 
-;; Adds every symbol of a pattern (any of them may be a pattern variable) to an AVL set.
+;; Adds every symbol of a pattern (any of them may be a pattern variable, including `:kw` puns) to an AVL set.
 (def xa-mac-pat-syms-avl (stk acc)
   (if (null stk)
     acc
@@ -341,7 +341,12 @@
       (cond
         ((pairp p) (xa-mac-pat-syms-avl (cons (car p) (cons (cdr p) (cdr stk))) acc))
         ((and (symbolp p) (not (null p)))
-         (xa-mac-pat-syms-avl (cdr stk) (xa-avl-put (string-downcase (str p)) t acc)))
+         (let* ((s (string-downcase (str p)))
+                (acc1 (xa-avl-put s t acc))
+                (acc2 (if (and (>= (len s) 2) (equal (at s 0) 58))
+                        (xa-avl-put (sub s 1 (len s)) t acc1)
+                        acc1)))
+           (xa-mac-pat-syms-avl (cdr stk) acc2)))
         (t (xa-mac-pat-syms-avl (cdr stk) acc))))))
 
 ;; Adds the pattern symbols of every `match`/`recv-match` clause to an AVL set.
@@ -376,8 +381,11 @@
                          (equal hn "defmacro"))
                        (xa-mac-param-names-avl (if (pairp (cdr args)) (nth 1 args) nil)
                          (xa-mac-param-names-avl (list (car args)) acc)))
-                      ((or (equal hn "setq") (equal hn "defvar"))
+                      ((or (equal hn "setq") (equal hn "__xa_setq") (equal hn "defvar"))
                        (xa-mac-param-names-avl (list (car args)) acc))
+                      ((or (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match")
+                         (equal hn "for") (equal hn "dotimes") (equal hn "dolist"))
+                       (xa-mac-pat-syms-avl (list (car args)) acc))
                       ((equal hn "match") (xa-mac-cls-pat-syms-avl (cdr args) acc))
                       ((equal hn "recv-match") (xa-mac-cls-pat-syms-avl args acc))
                       (t acc))))

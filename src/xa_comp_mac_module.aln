@@ -2740,8 +2740,10 @@
 ;; The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
 ;; or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
 (def xa-ta-own-metas (forms0 ifm)
-  (xa-ta-mark-refined-metas (xa-ta-own-metas-d (xa-ref-desugar-if forms0 ifm) ifm)
-    (xa-ref-export-marks forms0 ifm) nil))
+  (if (null (xa-ta-has-alias-p forms0 nil))
+    nil
+    (xa-ta-mark-refined-metas (xa-ta-own-metas-d (xa-ref-desugar-if forms0 ifm) ifm)
+      (xa-ref-export-marks forms0 ifm) nil)))
 
 ;; Desugared worker of `xa-ta-own-metas`.
 (def xa-ta-own-metas-d (forms ifm)

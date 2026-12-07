@@ -2230,8 +2230,7 @@ pub fn xa_uq_build_tbl_loop(ks: Val, globs: Val, funs: Val, utbl: Val) -> Val {
         utbl
     } else {
         let k = head(ks);
-        if ((k.len() >= 6) &&
-            ((&k[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == " ?xu ")) {
+        if ((k.len() >= 6) && al_truthy(&(string_eq_at(k, 0, " ?xu ")))) {
             let nm = (&k[5..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
             let vhit = xa_sb_get(k, globs);
             let umask = (if vhit.is_none() { 0 } else { tail(vhit) });
