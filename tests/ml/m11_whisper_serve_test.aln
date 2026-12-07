@@ -289,7 +289,7 @@
          (tmp-dir (sh/path-join "/tmp" (cat "wh_test_" (str (fxand (sys-time-ns) 1073741823)))))
          (_md (sh/exec-in-dir "/" nil (list "/bin/mkdir" "-p" tmp-dir) "")))
     (section-a!)
-    (let ((sr (rt/rt-start "build/alien-ml-rt" "cuda")))
+    (let ((sr (rt/rt-start (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) "")))) "cuda")))
       (if (eq (car sr) 'err)
         (if req-gpu
           (error (cat "CUDA daemon required but failed: " (str (cdr sr))))

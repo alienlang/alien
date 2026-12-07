@@ -41,7 +41,7 @@
   (let ((e (sh/getenv "ALIEN_ML_RT_BIN")))
     (cond
       ((and (stringp e) (fx> (len e) 0) (sh/file-p e)) e)
-      ((sh/file-p "build/alien-ml-rt") "build/alien-ml-rt")
+      ((sh/file-p (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) ""))))) (let ((ev (sh/getenv "ALIEN_ML_RT"))) (if (and (stringp ev) (fx> (len ev) 0)) ev (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) "")))))
       (t (must "build rtbin" (rt/rt-build-daemon "." nil))))))
 
 (def find-kv (toks pfx)

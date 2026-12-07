@@ -1887,10 +1887,40 @@ static bool rt_nccl_split(RtState *st, int parent_id, int new_id, int color, int
     ncclUniqueId uid;
     memcpy(&uid, uids + (size_t)members[0] * sizeof(ncclUniqueId), sizeof(uid));
     free(uids);
+    int32_t ready = 1;
+    char nr_code[32] = {0}, nr_msg[160] = {0};
     static const ncclUniqueId zero_uid;
     if (memcmp(&uid, &zero_uid, sizeof(uid)) == 0) {
-        strcpy(errcode, "ERR_DIST_NCCL");
-        snprintf(errbuf, errsz, "sub-group leader (parent rank %d) failed ncclGetUniqueId", members[0]);
+        ready = 0;
+        strcpy(nr_code, "ERR_DIST_NCCL");
+        snprintf(nr_msg, sizeof(nr_msg), "sub-group leader (parent rank %d) failed ncclGetUniqueId", members[0]);
+    } else if (rt_dist_fault_take(RT_DIST_FAULT_UID_DROP, pr)) {
+        ready = 0;
+        memset(&uid, 0, sizeof(uid));
+        strcpy(nr_code, "ERR_DIST_FAULT_INJECTED");
+        snprintf(nr_msg, sizeof(nr_msg), "fault injected (uid_drop): parent rank %d dropped its sub-group uid", pr);
+    }
+    int32_t readies[RT_DIST_MAX_WORLD];
+    if (!rt_nccl_host_allgather(st, parent, DT_I32, ncclInt32, 1, &ready, readies, errcode, errbuf, errsz)) {
+        return false;
+    }
+    int not_ready = -1;
+    for (int i = 0; i < W; ++i) {
+        if (!readies[i]) { not_ready = i; break; }
+    }
+    if (not_ready >= 0) {
+        if (nr_code[0]) {
+            strcpy(errcode, nr_code);
+            snprintf(errbuf, errsz, "%s", nr_msg);
+        } else {
+            strcpy(errcode, "ERR_DIST_PEER_REJECTED");
+            snprintf(errbuf, errsz, "parent rank %d did not confirm its sub-group uid; DIST_SPLIT aborted cleanly", not_ready);
+        }
+        return false;
+    }
+    if (rt_dist_fault_take(RT_DIST_FAULT_GO_SKIP, pr)) {
+        strcpy(errcode, "ERR_DIST_FAULT_INJECTED");
+        snprintf(errbuf, errsz, "fault injected (go_skip): parent rank %d skipped split ncclCommInitRank", pr);
         return false;
     }
     ncclComm_t comm = NULL;

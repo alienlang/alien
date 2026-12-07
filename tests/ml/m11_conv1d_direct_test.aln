@@ -391,7 +391,7 @@
   (let* ((args (cdr (sys-argv))) (req-gpu (or (arg-has args "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1")))
          (rtbin (let* ((e1 (sh/getenv "ALIEN_ML_RT_BIN"))
                        (e2 (if (and (stringp e1) (fx> (len e1) 0)) e1 (sh/getenv "ALIEN_ML_RT"))))
-                  (if (and (stringp e2) (fx> (len e2) 0)) e2 "build/alien-ml-rt")))
+                  (if (and (stringp e2) (fx> (len e2) 0)) e2 (let ((xb (rt/rt-build-daemon "." nil))) (if (eq (car xb) (quote ok)) (cdr xb) "")))))
          (sr (rt/rt-start rtbin "cuda")))
     (if (eq (car sr) 'err)
       (if req-gpu (error (cat "CUDA daemon required but failed: " (str (cdr sr)))) (print (cat "[SKIP] GPU sections: " (str (cdr sr)))))
