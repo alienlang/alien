@@ -40,7 +40,7 @@
     pschema-ix-loc pschema-ix-count pschema-ix-next pschema-ix-fd pschema-max-pk PS-ERR-SCHEMA PS-ERR-TYPE
     PS-ERR-PK PS-ERR-IO PS-ERR-CORRUPT PS-ERR-IDX PS-ERR-SIZE PS-ERR-PAGER pschema-add-covering-index
     pschema-index-eq-covering pschema-index-range-covering pschema-open-mmap pschema-row-at
-    pschema-ix-hmap pschema-ix-hmlen pschema-open-inline pschema-cur-row pschema-inline-p)
+    pschema-ix-hmap pschema-ix-hmlen pschema-open-inline pschema-cur-row pschema-inline-p pschema-nowal)
 
   (import exp.db.pager :as pg)
   (import exp.db.pager_mmap :as mm)
@@ -613,6 +613,19 @@
       ((fx< (fd-fdatasync (rd st (ux hfd))) 0) (set-err st (PS-ERR-IO)))
       (t (heap-remap (sync-err (mm/pager-mmap-checkpoint (mark-clean st))) t))))
 
+  ;; Switch the pager's no-WAL bulk-ingest mode (pg/pager-nowal) on (on = 1) or off (0): the heap is synced and the
+  ;; marker reset staged first, the pager checkpoints, and the mappings are grown to the files. While on, changes are
+  ;; durable only at the next pschema-checkpoint (heap synced first), switching off or close; a crash recovers the
+  ;; last checkpoint. found = 1 when the mode changed (pools below 512 frames refuse it).
+  (def pschema-nowal ((st !i64-vec) (on i64)) -> !i64-vec (!fs !fs-ro !try)
+    (cond
+      ((errp st) st)
+      ((fx< (fd-fdatasync (rd st (ux hfd))) 0) (set-err st (PS-ERR-IO)))
+      (t
+       (let* (((s1 !i64-vec) (pg/pager-nowal (mark-clean st) on))
+              (ok (rd s1 (pg/pager-ix-found))))
+         (wr (heap-remap (sync-err (mm/pager-mmap-remap s1)) t) (ux found) ok)))))
+
   ;; Checkpoint (heap first) and close every file; returns 0, a PS-ERR-* code, or the pager's error code.
   (def pschema-close ((st !i64-vec)) -> i64 (!fs !fs-ro !try)
     (if (fx= (rd st (ux magic)) 1) (close-open st) (closed-rc st)))
@@ -689,12 +702,40 @@
   ;; 7. Put, get, delete and primary key scans
   ;; ---------------------------------------------------------------------------
 
-  ;; First PS-ERR-* code among rows[i..n), or 0.
+  ;; First PS-ERR-* code among rows[i..n), or 0. The common all-valid batch is confirmed column by column (rows-shape-p,
+  ;; then col-ok-p per column, so each value check sees one column type and predicts well); only a batch with a bad
+  ;; row takes the row-major scan that names the first violation.
   (def- rows-check ((rows (vec dbt/DbRow)) (i i64) (n i64) (ncols i64) (types i64)) -> i64
+    (if (and (rows-shape-p rows i n ncols) (cols-ok-p rows i n 0 ncols types)) 0 (rows-check-slow rows i n ncols types)))
+
+  ;; rows-check row by row.
+  (def- rows-check-slow ((rows (vec dbt/DbRow)) (i i64) (n i64) (ncols i64) (types i64)) -> i64
     (if (fx>= i n)
       0
       (let ((e (row-check (at rows i) ncols types)))
-        (if (fx= e 0) (rows-check rows (fx+ i 1) n ncols types) e))))
+        (if (fx= e 0) (rows-check-slow rows (fx+ i 1) n ncols types) e))))
+
+  ;; True when every row of rows[i..n) has a pk in range and ncols values.
+  (def- rows-shape-p ((rows (vec dbt/DbRow)) (i i64) (n i64) (ncols i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((let ((pk (dbt/dbrow-pk (at rows i)))) (or (fx< pk 0) (fx> pk (pschema-max-pk)))) nil)
+      ((not (fx= (len (dbt/dbrow-vals (at rows i))) ncols)) nil)
+      (t (rows-shape-p rows (fx+ i 1) n ncols))))
+
+  ;; True when columns c .. ncols - 1 of rows[i..n) all match their packed types.
+  (def- cols-ok-p ((rows (vec dbt/DbRow)) (i i64) (n i64) (c i64) (ncols i64) (types i64)) -> bool
+    (cond
+      ((fx>= c ncols) t)
+      ((col-ok-p rows i n c (col-type types c)) (cols-ok-p rows i n (fx+ c 1) ncols types))
+      (t nil)))
+
+  ;; True when column c of rows[i..n) holds values of type code tc (or null).
+  (def- col-ok-p ((rows (vec dbt/DbRow)) (i i64) (n i64) (c i64) (tc i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((val-ok-p (at (dbt/dbrow-vals (at rows i)) c) tc) (col-ok-p rows (fx+ i 1) n c tc))
+      (t nil)))
 
   ;; Payloads of rows[i..n), newest first in acc, or nil when one exceeds 65,519 bytes.
   (def- payloads ((rows (vec dbt/DbRow)) (i i64) (n i64) (acc (list str))) -> (? (list str))
@@ -753,12 +794,14 @@
                 ((s1 !i64-vec) (heap-put s0 ps locs))
                 (rl (vec-to-list rows))
                 ((s2 !i64-vec) (if (and maint (fx> (st-cov s1) 0) (not (errp s1))) (cov-check s1 rl) (wr s1 (ux found) 0))))
-           (if (fx= (rd s2 (ux found)) 1) (cov-batch s2 rl locs) (put-plain s2 rl locs)))))))
+           (if (fx= (rd s2 (ux found)) 1) (cov-batch s2 rl locs) (put-plain s2 rows locs)))))))
 
-  ;; Stage the index entries of every row, then the primary batch; the count register gets the new pk count.
-  (def- put-plain ((st !i64-vec) (rl (list dbt/DbRow)) (locs (list i64))) -> !i64-vec (!fs !fs-ro !try)
-    (let* (((s2 !i64-vec) (if (errp st) st (idx-put-all st rl locs 1)))
-           ((s3 !i64-vec) (if (errp s2) s2 (pg/pager-put-batch s2 (i64-vec-from-list (map-pk rl nil)) (i64-vec-from-list locs))))
+  ;; Stage the index entries of every row (batch order, so the last put of a repeated key wins), then the primary
+  ;; batch, straight from vectors; the count register gets the new pk count.
+  (def- put-plain ((st !i64-vec) (rows (vec dbt/DbRow)) (locs (list i64))) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((lv (i64-vec-from-list locs))
+           ((s2 !i64-vec) (if (errp st) st (idx-fresh st rows lv 1)))
+           ((s3 !i64-vec) (if (errp s2) s2 (pg/pager-put-batch s2 (pk-vec rows (i64-vec-make (len rows) 0) 0 (len rows)) lv)))
            (new (rd s3 (pg/pager-ix-val))))
       (sync-err (wr s3 (ux count) new))))
 
@@ -1201,6 +1244,27 @@
   ;; against what the pk holds (inl-gather). Rows over INL-MAX bytes go to the heap.
   (def- inl-put ((st !i64-vec) (rows (vec dbt/DbRow))) -> !i64-vec (!fs !fs-ro !try)
     (let* ((n (len rows))
+           (ncols (rd st (ux ncols)))
+           (lo (if (fx> n 0) (dbt/dbrow-pk (at rows 0)) 0))
+           (hi (if (and (not (errp st)) (fx> n 0) (fx> ncols 0) (rows-shape-p rows 0 n ncols)) (vec-asc-last rows 1 n lo) -1)))
+      (if (fx>= hi 0) (inl-put-fast st rows lo hi) (inl-put-std st rows))))
+
+  ;; A batch with well-shaped rows and strictly ascending pks lo..hi: when none of those pks is stored, inl-fresh (which
+  ;; checks the value types while encoding), else inl-put-std.
+  (def- inl-put-fast ((st !i64-vec) (rows (vec dbt/DbRow)) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let (((s1 !i64-vec) (inl-probe st lo hi)))
+      (if (fx= (rd s1 (ux found)) 0) (inl-fresh s1 rows) (inl-put-std s1 rows))))
+
+  ;; Last pk of rows[i-1 .. n) when the pks strictly ascend from prev, else -1.
+  (def- vec-asc-last ((rows (vec dbt/DbRow)) (i i64) (n i64) (prev i64)) -> i64
+    (cond
+      ((fx>= i n) prev)
+      ((fx<= (dbt/dbrow-pk (at rows i)) prev) -1)
+      (t (vec-asc-last rows (fx+ i 1) n (dbt/dbrow-pk (at rows i))))))
+
+  ;; inl-put for any batch: every row checked first, then the fresh path or the per-pk plan.
+  (def- inl-put-std ((st !i64-vec) (rows (vec dbt/DbRow))) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((n (len rows))
            (e (if (errp st) 0 (rows-check rows 0 n (rd st (ux ncols)) (rd st (ux types))))))
       (cond
         ((errp st) st)
@@ -1215,6 +1279,109 @@
              (inl-apply s1 rl (fresh-olds rl nil))
              (let ((fin (final-rows rl 0 (last-pos rl 0 (map)) nil)))
                (inl-gather s1 fin fin nil))))))))
+
+  ;; Fresh-load fast path of inl-put (strictly ascending pks, none stored): every row is encoded once, then the pager
+  ;; batch vectors are filled directly (no per-row lists): each pk's k - 1 data words in slots 32 - k .. 30 and its head
+  ;; in slot 31 (inl-entries' plan for a pk that held nothing), and each index slot's (key, head) entries, staged in
+  ;; inl-stage's order (dirty marker, index entries, then data words before heads). The value types are checked while
+  ;; encoding (inl-encode-typed); a type mismatch or a row over INL-MAX hands the batch to inl-put-std.
+  (def- inl-fresh ((st !i64-vec) (rows (vec dbt/DbRow))) -> !i64-vec (!fs !fs-ro !try)
+    (let* ((n (len rows))
+           (encs (enc-vec rows (rd st (ux types)) (vec-make n "") 0 n))
+           (tot (enc-total encs 0 n 0)))
+      (if (fx< tot 0)
+        (inl-put-std st rows)
+        (let* ((heads (fresh-heads encs (i64-vec-make n 0) 0 n))
+               ((s0 !i64-vec) (mark-dirty st))
+               ((s1 !i64-vec) (if (errp s0) s0 (idx-fresh s0 rows heads 1)))
+               (ks (prim-keys rows encs (i64-vec-make tot 0) 0 n 0))
+               (vs (prim-vals encs heads (i64-vec-make tot 0) 0 n 0))
+               ((s2 !i64-vec) (if (errp s1) s1 (pg/pager-put-batch s1 ks vs))))
+          (sync-err (wr s2 (ux count) n))))))
+
+  ;; Type-checked inline encodings of rows[i..n) stored at out[i..) ("" for a row with a value of the wrong type).
+  (def- enc-vec ((rows (vec dbt/DbRow)) (types i64) (out (!vec str)) (i i64) (n i64)) -> (vec str)
+    (if (fx>= i n) out (enc-vec rows types (put out i (il/inl-encode-typed (dbt/dbrow-vals (at rows i)) types)) (fx+ i 1) n)))
+
+  ;; Pager entries the encodings encs[i..n) take (plus acc), or -1 when one is empty (a type mismatch) or exceeds
+  ;; INL-MAX.
+  (def- enc-total ((encs (vec str)) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i n) acc)
+      ((or (fx= (len (at encs i)) 0) (fx> (len (at encs i)) (il/INL-MAX))) -1)
+      (t (enc-total encs (fx+ i 1) n (fx+ acc (il/inl-count (len (at encs i))))))))
+
+  ;; Head words of the fresh inline rows encs[i..n) (k entries, data from slot 32 - k) stored at out[i..).
+  (def- fresh-heads ((encs (vec str)) (out !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n)
+      out
+      (let* ((bs (at encs i)) (k (il/inl-count (len bs))))
+        (fresh-heads encs (i64-vec-set out i (il/inl-head bs k (fx- 32 k))) (fx+ i 1) n))))
+
+  ;; Pager keys of rows[i..n) from out[w]: each pk's data slots 32 - k .. 30, then its head slot 31.
+  (def- prim-keys ((rows (vec dbt/DbRow)) (encs (vec str)) (out !i64-vec) (i i64) (n i64) (w i64)) -> i64-vec
+    (if (fx>= i n)
+      out
+      (let* ((pk (dbt/dbrow-pk (at rows i))) (k (il/inl-count (len (at encs i)))))
+        (prim-keys rows encs (i64-vec-set (slot-keys out w (rkey pk (fx- 32 k)) (fx- k 1)) (fx+ w (fx- k 1)) (rkey pk 31)) (fx+ i 1)
+                   n (fx+ w k)))))
+
+  ;; Store the m consecutive keys k0 .. k0 + m - 1 at out[w..).
+  (def- slot-keys ((out !i64-vec) (w i64) (k0 i64) (m i64)) -> !i64-vec
+    (if (fx<= m 0) out (slot-keys (i64-vec-set out w k0) (fx+ w 1) (fx+ k0 1) (fx- m 1))))
+
+  ;; Pager values matching prim-keys from out[w]: each row's data words 1 .. k - 1, then its head.
+  (def- prim-vals ((encs (vec str)) (heads i64-vec) (out !i64-vec) (i i64) (n i64) (w i64)) -> i64-vec
+    (if (fx>= i n)
+      out
+      (let* ((bs (at encs i)) (k (il/inl-count (len bs))))
+        (prim-vals encs heads (i64-vec-set (data-words out w bs 1 k) (fx+ w (fx- k 1)) (i64-vec-ref heads i)) (fx+ i 1) n
+                   (fx+ w k)))))
+
+  ;; Store data words j .. k - 1 of encoding bs at out[w..).
+  (def- data-words ((out !i64-vec) (w i64) (bs str) (j i64) (k i64)) -> !i64-vec
+    (if (fx>= j k) out (data-words (i64-vec-set out w (il/inl-data bs j)) (fx+ w 1) bs (fx+ j 1) k)))
+
+  ;; Stage the index entries (key of slot s, the value's prefix and the pk; value the row's head or loc in heads) of
+  ;; every used slot from s, in batch order, one pager batch per slot (null values have no entry).
+  (def- idx-fresh ((st !i64-vec) (rows (vec dbt/DbRow)) (heads i64-vec) (s i64)) -> !i64-vec (!fs !fs-ro !try)
+    (let ((c (if (fx> s 7) -1 (slot-col (rd st (ux idx)) s))))
+      (cond
+        ((or (fx> s 7) (errp st)) st)
+        ((fx< c 0) (idx-fresh st rows heads (fx+ s 1)))
+        (t
+         (let* ((n (len rows))
+                (ps (prefixes rows c (i64-vec-make n 0) 0 n))
+                (m (nonneg-count ps 0 n 0))
+                (ks (ikeys rows ps s (i64-vec-make m 0) 0 n 0))
+                (vs (ivals ps heads (i64-vec-make m 0) 0 n 0)))
+           (idx-fresh (pg/pager-put-batch st ks vs) rows heads (fx+ s 1)))))))
+
+  ;; Primary keys of rows[i..n) stored at out[i..).
+  (def- pk-vec ((rows (vec dbt/DbRow)) (out !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) out (pk-vec rows (i64-vec-set out i (dbt/dbrow-pk (at rows i))) (fx+ i 1) n)))
+
+  ;; val-prefix of column c of rows[i..n) stored at out[i..).
+  (def- prefixes ((rows (vec dbt/DbRow)) (c i64) (out !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) out (prefixes rows c (i64-vec-set out i (val-prefix (at (dbt/dbrow-vals (at rows i)) c))) (fx+ i 1) n)))
+
+  ;; Count of non-negative entries of ps[i..n) (plus acc).
+  (def- nonneg-count ((ps i64-vec) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (nonneg-count ps (fx+ i 1) n (if (fx>= (i64-vec-ref ps i) 0) (fx+ acc 1) acc))))
+
+  ;; Index keys of slot s for the rows with a prefix, from out[w].
+  (def- ikeys ((rows (vec dbt/DbRow)) (ps i64-vec) (s i64) (out !i64-vec) (i i64) (n i64) (w i64)) -> i64-vec
+    (cond
+      ((fx>= i n) out)
+      ((fx< (i64-vec-ref ps i) 0) (ikeys rows ps s out (fx+ i 1) n w))
+      (t (ikeys rows ps s (i64-vec-set out w (ikey s (i64-vec-ref ps i) (dbt/dbrow-pk (at rows i)))) (fx+ i 1) n (fx+ w 1)))))
+
+  ;; Index values (row heads) matching ikeys, from out[w].
+  (def- ivals ((ps i64-vec) (heads i64-vec) (out !i64-vec) (i i64) (n i64) (w i64)) -> i64-vec
+    (cond
+      ((fx>= i n) out)
+      ((fx< (i64-vec-ref ps i) 0) (ivals ps heads out (fx+ i 1) n w))
+      (t (ivals ps heads (i64-vec-set out w (i64-vec-ref heads i)) (fx+ i 1) n (fx+ w 1)))))
 
   ;; found = 1 when any pager key of pks lo..hi exists (one range read with limit 1).
   (def- inl-probe ((st !i64-vec) (lo i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
