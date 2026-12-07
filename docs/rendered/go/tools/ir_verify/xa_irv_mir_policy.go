@@ -1130,7 +1130,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_ascii_downcase") ||
 			alEqual(nm, "rt_b_bytes_keccak_f1600") ||
 			alEqual(nm, "rt_b_bytes_sha512") ||
-			alEqual(nm, "rt_b_bytes_sha384")) {
+			alEqual(nm, "rt_b_bytes_sha384") ||
+			alEqual(nm, "rt_b_bytes_keccak_f1600_4x")) {
 			return 1
 		} else if (alEqual(nm, "rt_b_bytes_u32_at") ||
 			alEqual(nm, "rt_b_bytes_u64_at") ||
@@ -1170,7 +1171,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_bytes_aes256_gcm_open") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
 			alEqual(nm, "rt_b_bytes_chacha20_poly1305_open") ||
-			alEqual(nm, "rt_b_bytes_keccak_sponge")) {
+			alEqual(nm, "rt_b_bytes_keccak_sponge") ||
+			alEqual(nm, "rt_b_bytes_keccak_xof4x")) {
 			return 4
 		} else {
 			return -1
@@ -1285,7 +1287,8 @@ func xavAmirRtArityBLo(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_i32_vec_hist") ||
 			alEqual(nm, "rt_b_i64_vec_radix_part8") ||
 			alEqual(nm, "rt_b_i64_vec_hash_sum") ||
-			alEqual(nm, "rt_b_i64_vec_ntt")) {
+			alEqual(nm, "rt_b_i64_vec_ntt") ||
+			alEqual(nm, "rt_b_i64_vec_pqmul")) {
 			return 4
 		} else if (alEqual(nm, "rt_b_i32_vec_mask_range") || alEqual(nm, "rt_b_i32_vec_filter_range")) {
 			return 5

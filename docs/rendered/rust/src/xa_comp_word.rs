@@ -85,6 +85,10 @@ pub fn xa_word_builtin_info(name: Val) -> Val {
         vec![3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"]
     } else if (name == "bytes-keccak-sponge") {
         vec![4, "rt_b_bytes_keccak_sponge", "rt_clo_bytes_keccak_sponge"]
+    } else if (name == "bytes-keccak-f1600-4x") {
+        vec![1, "rt_b_bytes_keccak_f1600_4x", "rt_clo_bytes_keccak_f1600_4x"]
+    } else if (name == "bytes-keccak-xof4x") {
+        vec![4, "rt_b_bytes_keccak_xof4x", "rt_clo_bytes_keccak_xof4x"]
     } else if (name == "f64->bits") {
         vec![1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"]
     } else if (name == "bits->f64") {
@@ -147,14 +151,19 @@ pub fn xa_word_aead4_p(hn: Val) -> Val {
     )
 }
 
-/// The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)` and
-/// `(bytes-keccak-sponge msg rate ds outlen)`, keyed by their exact arity.
+/// The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)`,
+/// `(bytes-keccak-sponge msg rate ds outlen)` and the 4-way `(bytes-keccak-f1600-4x st4)` and
+/// `(bytes-keccak-xof4x msgs rate ds outlen)`, keyed by their exact arity.
 pub fn xa_word_keccak_p(hn: Val, argc: Val) -> Val {
     if (hn == "bytes-keccak-f1600") {
         (argc == 1)
     } else if (hn == "bytes-keccak-absorb") {
         (argc == 3)
     } else if (hn == "bytes-keccak-sponge") {
+        (argc == 4)
+    } else if (hn == "bytes-keccak-f1600-4x") {
+        (argc == 1)
+    } else if (hn == "bytes-keccak-xof4x") {
         (argc == 4)
     } else {
         None
@@ -198,7 +207,7 @@ pub fn xa_word_ret_type(hn: Val, argc: Val) -> Val {
         "str"
     } else if ((argc == 1) && al_truthy(&(xa_word_sha512_p(hn)))) {
         "str"
-    } else if ((argc == 4) && (hn == "i64-vec-ntt")) {
+    } else if ((argc == 4) && al_truthy(&(xa_str_in(hn, "i64-vec-ntt", "i64-vec-pqmul")))) {
         "i64-vec"
     } else {
         0
@@ -252,6 +261,12 @@ pub fn xa_word_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
         } else {
             1
         }
+    } else if ((argc == 4) && (hn == "i64-vec-pqmul")) {
+        if (idx < 3) {
+            "i64-vec"
+        } else {
+            1
+        }
     } else {
         0
     }
@@ -291,7 +306,9 @@ pub fn xa_word_rt_kind(rtn: Val) -> Val {
         "rt_b_bytes_keccak_absorb",
         "rt_b_bytes_keccak_sponge",
         "rt_b_bytes_sha512",
-        "rt_b_bytes_sha384"
+        "rt_b_bytes_sha384",
+        "rt_b_bytes_keccak_f1600_4x",
+        "rt_b_bytes_keccak_xof4x"
     ))) {
         "string"
     } else if al_truthy(&(xa_str_in(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
@@ -379,7 +396,10 @@ pub fn xa_word_rt_arity2_p(rtn: Val) -> Val {
             } else {
                 al_or(
                     xa_word_rt_f64_p(rtn),
-                    || xa_str_in(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block")
+                    || al_or(
+                        xa_str_in(rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block"),
+                        || ((rtn == "rt_keccak4x_hw") || (rtn == "rt_keccak1x_hw"))
+                    )
                 )
             }
         }
@@ -408,15 +428,23 @@ pub fn xa_word_rt_arity1_p(rtn: Val) -> Val {
             "rt_b_bytes_keccak_f1600",
             "rt_b_bytes_sha512",
             "rt_b_bytes_sha384",
-            "rt_sha512_hw_probe"
+            "rt_sha512_hw_probe",
+            "rt_b_bytes_keccak_f1600_4x",
+            "rt_pqc_hw_probe"
         )
     )
 }
 
-/// The `i64-vec-ntt` runtime labels: the copying `rt_b_` form and the in-place `rt_fbip_` form, each returning an
-/// i64-vec or raising.
+/// The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+/// forms, each returning an i64-vec or raising.
 pub fn xa_word_ntt_rt_p(rtn: Val) -> Val {
-    xa_str_in(rtn, "rt_b_i64_vec_ntt", "rt_fbip_i64_vec_ntt")
+    xa_str_in(
+        rtn,
+        "rt_b_i64_vec_ntt",
+        "rt_fbip_i64_vec_ntt",
+        "rt_b_i64_vec_pqmul",
+        "rt_fbip_i64_vec_pqmul"
+    )
 }
 
 /// Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
@@ -441,7 +469,11 @@ pub fn xa_word_rt_arity4_p(rtn: Val) -> Val {
         "rt_b_bytes_keccak_sponge",
         "rt_b_i64_vec_ntt",
         "rt_fbip_i64_vec_ntt",
-        "rt_sha512_blocks_hw"
+        "rt_sha512_blocks_hw",
+        "rt_b_bytes_keccak_xof4x",
+        "rt_ntt_avx2",
+        "rt_b_i64_vec_pqmul",
+        "rt_fbip_i64_vec_pqmul"
     )
 }
 

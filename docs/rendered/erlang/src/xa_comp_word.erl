@@ -71,11 +71,17 @@ xa_word_builtin_info(Name) ->
                                                                                                                                     true -> [3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"];
                                                                                                                                     false -> case (Name =:= "bytes-keccak-sponge") of
                                                                                                                                         true -> [4, "rt_b_bytes_keccak_sponge", "rt_clo_bytes_keccak_sponge"];
-                                                                                                                                        false -> case (Name =:= "f64->bits") of
-                                                                                                                                            true -> [1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
-                                                                                                                                            false -> case (Name =:= "bits->f64") of
-                                                                                                                                                true -> [1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"];
-                                                                                                                                                false -> nil
+                                                                                                                                        false -> case (Name =:= "bytes-keccak-f1600-4x") of
+                                                                                                                                            true -> [1, "rt_b_bytes_keccak_f1600_4x", "rt_clo_bytes_keccak_f1600_4x"];
+                                                                                                                                            false -> case (Name =:= "bytes-keccak-xof4x") of
+                                                                                                                                                true -> [4, "rt_b_bytes_keccak_xof4x", "rt_clo_bytes_keccak_xof4x"];
+                                                                                                                                                false -> case (Name =:= "f64->bits") of
+                                                                                                                                                    true -> [1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
+                                                                                                                                                    false -> case (Name =:= "bits->f64") of
+                                                                                                                                                        true -> [1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"];
+                                                                                                                                                        false -> nil
+                                                                                                                                                    end
+                                                                                                                                                end
                                                                                                                                             end
                                                                                                                                         end
                                                                                                                                     end
@@ -158,8 +164,9 @@ xa_word_aead4_p(Hn) ->
         "bytes-chacha20-poly1305-open"
     ).
 
-%% The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)` and
-%% `(bytes-keccak-sponge msg rate ds outlen)`, keyed by their exact arity.
+%% The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)`,
+%% `(bytes-keccak-sponge msg rate ds outlen)` and the 4-way `(bytes-keccak-f1600-4x st4)` and
+%% `(bytes-keccak-xof4x msgs rate ds outlen)`, keyed by their exact arity.
 xa_word_keccak_p(Hn, Argc) ->
     case (Hn =:= "bytes-keccak-f1600") of
         true -> (Argc =:= 1);
@@ -167,7 +174,13 @@ xa_word_keccak_p(Hn, Argc) ->
             true -> (Argc =:= 3);
             false -> case (Hn =:= "bytes-keccak-sponge") of
                 true -> (Argc =:= 4);
-                false -> nil
+                false -> case (Hn =:= "bytes-keccak-f1600-4x") of
+                    true -> (Argc =:= 1);
+                    false -> case (Hn =:= "bytes-keccak-xof4x") of
+                        true -> (Argc =:= 4);
+                        false -> nil
+                    end
+                end
             end
         end
     end.
@@ -207,7 +220,7 @@ xa_word_ret_type(Hn, Argc) ->
                                             true -> "str";
                                             false -> case ((Argc =:= 1) andalso al_truthy(xa_word_sha512_p(Hn))) of
                                                 true -> "str";
-                                                false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-ntt")) of
+                                                false -> case ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul"))) of
                                                     true -> "i64-vec";
                                                     false -> 0
                                                 end
@@ -266,7 +279,13 @@ xa_word_arg_type(Hn, Argc, Idx) ->
                                                 true -> "i64-vec";
                                                 false -> 1
                                             end;
-                                            false -> 0
+                                            false -> case ((Argc =:= 4) andalso (Hn =:= "i64-vec-pqmul")) of
+                                                true -> case (Idx < 3) of
+                                                    true -> "i64-vec";
+                                                    false -> 1
+                                                end;
+                                                false -> 0
+                                            end
                                         end
                                     end
                                 end
@@ -310,7 +329,9 @@ xa_word_rt_kind(Rtn) ->
                     "rt_b_bytes_keccak_absorb",
                     "rt_b_bytes_keccak_sponge",
                     "rt_b_bytes_sha512",
-                    "rt_b_bytes_sha384"
+                    "rt_b_bytes_sha384",
+                    "rt_b_bytes_keccak_f1600_4x",
+                    "rt_b_bytes_keccak_xof4x"
                 )) of
                     true -> "string";
                     false -> case al_truthy(xa_str_in(Rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")) of
@@ -404,7 +425,11 @@ xa_word_rt_arity2_p(Rtn) ->
                             case xa_word_rt_f64_p(Rtn) of
                                 AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                 _ ->
-                                    xa_str_in(Rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block")
+                                    case xa_str_in(Rtn, "rt_b_f64_vec_make", "rt_b_vec_make", "rt_b_bytes_aes128_ecb_block") of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            ((Rtn =:= "rt_keccak4x_hw") orelse (Rtn =:= "rt_keccak1x_hw"))
+                                    end
                             end
                     end
             end
@@ -433,14 +458,22 @@ xa_word_rt_arity1_p(Rtn) ->
                 "rt_b_bytes_keccak_f1600",
                 "rt_b_bytes_sha512",
                 "rt_b_bytes_sha384",
-                "rt_sha512_hw_probe"
+                "rt_sha512_hw_probe",
+                "rt_b_bytes_keccak_f1600_4x",
+                "rt_pqc_hw_probe"
             )
     end.
 
-%% The `i64-vec-ntt` runtime labels: the copying `rt_b_` form and the in-place `rt_fbip_` form, each returning an
-%% i64-vec or raising.
+%% The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+%% forms, each returning an i64-vec or raising.
 xa_word_ntt_rt_p(Rtn) ->
-    xa_str_in(Rtn, "rt_b_i64_vec_ntt", "rt_fbip_i64_vec_ntt").
+    xa_str_in(
+        Rtn,
+        "rt_b_i64_vec_ntt",
+        "rt_fbip_i64_vec_ntt",
+        "rt_b_i64_vec_pqmul",
+        "rt_fbip_i64_vec_pqmul"
+    ).
 
 %% Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
 xa_word_rt_arity3_p(Rtn) ->
@@ -463,7 +496,11 @@ xa_word_rt_arity4_p(Rtn) ->
         "rt_b_bytes_keccak_sponge",
         "rt_b_i64_vec_ntt",
         "rt_fbip_i64_vec_ntt",
-        "rt_sha512_blocks_hw"
+        "rt_sha512_blocks_hw",
+        "rt_b_bytes_keccak_xof4x",
+        "rt_ntt_avx2",
+        "rt_b_i64_vec_pqmul",
+        "rt_fbip_i64_vec_pqmul"
     ).
 
 %% True when both backend kits give runtime label `rtn` the fixed arity `n`.

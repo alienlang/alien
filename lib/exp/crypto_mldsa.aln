@@ -1,11 +1,15 @@
 ;;; Pure FIPS 204 ML-DSA-44/65/87. Seed-only storage uses xi (32 bytes).
 ;;; Supply fresh CSPRNG bytes to mldsa-sign for hedged signing; deterministic signing is explicit opt-in.
 ;;; Fixed-work secret samplers and a single signing reject mask exclude aborts and outer retries from CT claims.
+;;; mldsa-expand-sk / mldsa-expand-pk cache the NTT-domain key material (A, s1, s2, t0 or t1, tr) for repeated use;
+;;; matrix, secret and mask expansion batch four SHAKE streams per `bytes-keccak-xof4x` pass.
 (module exp.crypto_mldsa
   (import result :as res)
   (import exp.crypto_sha3 :as sha3)
   (import exp.crypto_mldsa_ntt :as n)
   (export KeyPair keypair-pk keypair-sk mldsa-keygen mldsa-sign mldsa-sign-deterministic mldsa-verify
+          SigningKey signingkey-pk mldsa-expand-sk mldsa-sign-expanded mldsa-sign-expanded-deterministic
+          VerifyKey verifykey-pk mldsa-expand-pk mldsa-verify-expanded
           DecodedSignature decode-signature expand-s-poly sample-in-ball)
 
   ;; Public FIPS parameter set, including the widths used by the polynomial codecs.
@@ -96,12 +100,25 @@
         (if (fx= (i64-vec-ref v 256) 0) (res/Ok v) (res/Err "mldsa: ExpandS budget exhausted")))
       (res/Err "mldsa: invalid ExpandS input")))
 
-  ;; Process every secret polynomial before disclosing a single aggregate exhaustion event.
-  (def- expand-s ((v !i64-vec) (seed str) (eta i64) (nonce i64) (count i64)) -> !i64-vec
-    (if (fx= nonce count)
+  ;; Sampler seed seed || le16(nonce) with the nonce clamped to count - 1 (padding streams of a short batch).
+  (def- s-seed ((seed str) (nonce i64) (count i64)) -> str
+    (cat seed (le16 (if (fx< nonce count) nonce (fx- count 1)))))
+
+  ;; Sample ExpandS polynomials t..cnt-1 of a 4-way SHAKE256 result r (512 bytes per stream) at nonce + t.
+  (def- small-x4 ((v !i64-vec) (r str) (eta i64) (nonce i64) (t i64) (cnt i64)) -> !i64-vec
+    (if (fx>= t cnt)
       v
-      (expand-s (small-loop v (fxshl nonce 8) (sha3/shake256 (cat seed (le16 nonce)) 512) eta)
-                seed eta (fx+ nonce 1) count)))
+      (small-x4 (small-loop v (fxshl (fx+ nonce t) 8) (sha3/x4-out r t 512) eta) r eta nonce (fx+ t 1) cnt)))
+
+  ;; Process every secret polynomial before disclosing a single aggregate exhaustion event; four SHAKE256(seed ||
+  ;; nonce, 512) streams per 4-way pass.
+  (def- expand-s ((v !i64-vec) (seed str) (eta i64) (nonce i64) (count i64)) -> !i64-vec
+    (if (fx>= nonce count)
+      v
+      (let ((r (sha3/shake-x4 (s-seed seed nonce count) (s-seed seed (fx+ nonce 1) count) (s-seed seed (fx+ nonce 2) count)
+                              (s-seed seed (fx+ nonce 3) count) 136 512)))
+        (expand-s (small-x4 v r eta nonce 0 (if (fx< (fx- count nonce) 4) (fx- count nonce) 4))
+                  seed eta (fx+ nonce 4) count))))
 
   ;; Pack the 512 SampleInBall candidates (value 8 bits) in FIPS order: a candidate j is accepted when j <= cursor
   ;; while the ball is not full; slot 512 keeps 256 minus the final cursor (0 on success).
@@ -194,18 +211,30 @@
            (matrix-poly (put a (fx+ o cnt) r) o (fx+ cnt 1) x buf next)
            (matrix-poly a o cnt x buf next))))))
 
-  ;; Expand A-hat directly into row-major NTT coefficients, using the public rho || column || row.
-  (def- matrix-loop ((a !i64-vec) (rho str) (k i64) (l i64) (row i64) (col i64)) -> !i64-vec
-    (cond
-      ((fx= row k) a)
-      ((fx= col l) (matrix-loop a rho k l (fx+ row 1) 0))
-      (t
-       (let ((x (sha3/shake128-absorb (cat rho (bytes-byte col) (bytes-byte row)))))
-         (matrix-loop (matrix-poly a (fxshl (fx+ (fx* row l) col) 8) 0 x "" 0) rho k l row (fx+ col 1))))))
+  ;; Public seed rho || column || row of row-major entry idx = row l + col, clamped to the last of kl entries.
+  (def- m-seed ((rho str) (l i64) (kl i64) (idx i64)) -> str
+    (let ((e (if (fx< idx kl) idx (fx- kl 1))))
+      (cat rho (bytes-byte (fxmod e l)) (bytes-byte (fx/ e l)))))
+
+  ;; Sample entries idx + t for t..cnt-1 of a 4-way SHAKE128 result r (five blocks per stream), continuing a stream
+  ;; from its own sponge state if its 840 bytes run out.
+  (def- matrix-x4 ((a !i64-vec) (r str) (idx i64) (t i64) (cnt i64)) -> !i64-vec
+    (if (fx>= t cnt)
+      a
+      (matrix-x4 (matrix-poly a (fxshl (fx+ idx t) 8) 0 (sha3/x4-xof r t 840 168) (sha3/x4-out r t 840) 0) r idx (fx+ t 1)
+                 cnt)))
+
+  ;; Expand A-hat directly into row-major NTT coefficients, four entries per 4-way SHAKE128 pass.
+  (def- matrix-loop ((a !i64-vec) (rho str) (l i64) (kl i64) (idx i64)) -> !i64-vec
+    (if (fx>= idx kl)
+      a
+      (let ((r (sha3/shake-x4 (m-seed rho l kl idx) (m-seed rho l kl (fx+ idx 1)) (m-seed rho l kl (fx+ idx 2))
+                              (m-seed rho l kl (fx+ idx 3)) 168 840)))
+        (matrix-loop (matrix-x4 a r idx 0 (if (fx< (fx- kl idx) 4) (fx- kl idx) 4)) rho l kl (fx+ idx 4)))))
 
   ;; Allocate and expand a public matrix with k rows and l columns.
   (def- matrix ((rho str) (k i64) (l i64)) -> i64-vec
-    (matrix-loop (i64-vec-make (fxshl (fx* k l) 8) 0) rho k l 0 0))
+    (matrix-loop (i64-vec-make (fxshl (fx* k l) 8) 0) rho l (fx* k l) 0))
 
   ;; Apply the chosen transform to the first cnt consecutive polynomials in one runtime call (mode 0 NTT, 1 inverse);
   ;; i is the first polynomial index.
@@ -308,13 +337,24 @@
           ((res/Err msg) (res/Err msg))))
       (res/Err "mldsa: invalid parameter set or seed length")))
 
-  ;; Expand the mask vector y from rho-prime and the public attempt nonce.
-  (def- expand-mask ((v !i64-vec) (rho str) (nonce i64) (i i64) (p Params)) -> !i64-vec
-    (if (fx= i (params-l p))
+  ;; Unpack mask polynomials i + t for t..cnt-1 from a 4-way SHAKE256 result r (32 d bytes per stream).
+  (def- mask-x4 ((v !i64-vec) (r str) (i i64) (t i64) (cnt i64) (p Params)) -> !i64-vec
+    (if (fx>= t cnt)
       v
-      (let* ((d (params-z-bits p))
-             (b (sha3/shake256 (cat rho (le16 (fx+ nonce i))) (fxshl d 5))))
-        (expand-mask (n/unpack b 0 v (fxshl i 8) 256 d -1 (params-gamma1 p)) rho nonce (fx+ i 1) p))))
+      (let ((d (params-z-bits p)))
+        (mask-x4 (n/unpack (sha3/x4-out r t (fxshl d 5)) 0 v (fxshl (fx+ i t) 8) 256 d -1 (params-gamma1 p)) r i (fx+ t 1)
+                 cnt p))))
+
+  ;; Expand the mask vector y from rho-prime and the public attempt nonce, four polynomials per 4-way pass (padding
+  ;; streams reuse the last nonce).
+  (def- expand-mask ((v !i64-vec) (rho str) (nonce i64) (i i64) (p Params)) -> !i64-vec
+    (let ((l (params-l p)))
+      (if (fx>= i l)
+        v
+        (let ((r (sha3/shake-x4 (s-seed rho (fx+ nonce i) (fx+ nonce l)) (s-seed rho (fx+ nonce (fx+ i 1)) (fx+ nonce l))
+                                (s-seed rho (fx+ nonce (fx+ i 2)) (fx+ nonce l))
+                                (s-seed rho (fx+ nonce (fx+ i 3)) (fx+ nonce l)) 136 (fxshl (params-z-bits p) 5))))
+          (expand-mask (mask-x4 v r i 0 (if (fx< (fx- l i) 4) (fx- l i) 4) p) rho nonce (fx+ i 4) p)))))
 
   ;; Multiply a single transformed challenge by each polynomial of a transformed vector.
   (def- times-challenge ((v !i64-vec) (c i64-vec) (s i64-vec) (i i64) (cnt i64)) -> !i64-vec
@@ -384,38 +424,71 @@
             ((res/Ok c) (finish-attempt st nonce y w ch c))
             ((res/Err msg) (res/Err msg)))))))
 
-  ;; Hash the public key and FIPS pure-mode framing into the signing message representative.
-  (def- message-rep ((pk str) (ctx str) (msg str)) -> str
-    (sha3/shake256 (cat (sha3/shake256 pk 64) (bytes-byte 0) (bytes-byte (len ctx)) ctx msg) 64))
+  ;; FIPS 204 pure-mode message representative mu = H(tr || 0 || |ctx| || ctx || msg, 64) for tr = H(pk, 64).
+  (def- message-rep-tr ((tr str) (ctx str) (msg str)) -> str
+    (sha3/shake256 (cat tr (bytes-byte 0) (bytes-byte (len ctx)) ctx msg) 64))
 
-  ;; Prepare the secret NTT data and per-message seed for the signing loop.
-  (def- sign-expanded ((e Expanded) (msg str) (ctx str) (rnd str) (p Params)) -> (res/Result str str)
+  ;; A pre-expanded signing key from mldsa-expand-sk: parameter set, pk, K, tr = H(pk, 64) and the NTT-domain A, s1,
+  ;; s2 and t0. Only this module constructs one, so a SigningKey always matches the seed it came from.
+  (struct SigningKey (id i64) (pk str) (key str) (tr str) (a i64-vec) (s1 i64-vec) (s2 i64-vec) (t0 i64-vec))
+
+  ;; Transform the expanded secrets once into a SigningKey.
+  (def- signing-key ((id i64) (e Expanded) (p Params)) -> SigningKey
     (let* ((k (params-k p))
            (l (params-l p))
            (kn (fxshl k 8))
            (ln (fxshl l 8))
            (s (expanded-s e))
-           (mu (message-rep (expanded-pk e) ctx msg))
-           (rho (sha3/shake256 (cat (expanded-key e) rnd mu) 64))
-           (s1 (transform (copy s 0 ln 0) 0 l nil))
-           (s2 (transform (copy s ln kn 0) 0 k nil))
-           (t0 (transform (copy (expanded-t0 e) 0 kn 0) 0 k nil)))
-      (sign-loop (make-signstate p (expanded-matrix e) s1 s2 t0 mu rho) 0)))
+           (pk (expanded-pk e)))
+      (make-signingkey id pk (expanded-key e) (sha3/shake256 pk 64) (expanded-matrix e)
+                       (transform (copy s 0 ln 0) 0 l nil) (transform (copy s ln kn 0) 0 k nil)
+                       (transform (copy (expanded-t0 e) 0 kn 0) 0 k nil))))
+
+  ;; Sign with a SigningKey: derive mu and rho-prime, then run the rejection loop.
+  (def- sign-with ((sk SigningKey) (msg str) (ctx str) (rnd str)) -> (res/Result str str)
+    (let* ((mu (message-rep-tr (signingkey-tr sk) ctx msg))
+           (rho (sha3/shake256 (cat (signingkey-key sk) rnd mu) 64)))
+      (sign-loop (make-signstate (params (signingkey-id sk)) (signingkey-a sk) (signingkey-s1 sk) (signingkey-s2 sk)
+                                 (signingkey-t0 sk) mu rho)
+                 0)))
+
+  ;; Expand a 32-byte seed for ID 44, 65 or 87 into a reusable SigningKey, doing once the key expansion that every
+  ;; mldsa-sign call repeats.
+  (def mldsa-expand-sk ((id i64) (xi str)) -> (res/Result SigningKey str)
+    (if (and (valid-id id) (fx= (len xi) 32))
+      (let ((p (params id)))
+        (match (expand-key xi p)
+          ((res/Ok e) (res/Ok (signing-key id e p)))
+          ((res/Err msg) (res/Err msg))))
+      (res/Err "mldsa: invalid parameter set or seed length")))
+
+  ;; Hedged signing with a SigningKey (rnd: a fresh 32-byte CSPRNG draw); the same signature as mldsa-sign.
+  (def mldsa-sign-expanded ((sk SigningKey) (msg str) (ctx str) (rnd str)) -> (res/Result str str)
+    (if (and (fx= (len rnd) 32) (fx<= (len ctx) 255))
+      (sign-with sk msg ctx rnd)
+      (res/Err "mldsa: invalid signing inputs")))
+
+  ;; The prescribed all-zero rnd of deterministic signing.
+  (def- zero-rnd () -> str
+    (let* ((z (bytes-byte 0))
+           (z4 (cat z z z z)))
+      (cat z4 z4 z4 z4 z4 z4 z4 z4)))
+
+  ;; Opt into deterministic FIPS signing (rnd = 0^32) with a SigningKey.
+  (def mldsa-sign-expanded-deterministic ((sk SigningKey) (msg str) (ctx str)) -> (res/Result str str)
+    (mldsa-sign-expanded sk msg ctx (zero-rnd)))
 
   ;; Pure hedged signing from xi. The caller must supply a fresh 32-byte CSPRNG draw.
   (def mldsa-sign ((id i64) (xi str) (msg str) (ctx str) (rnd str)) -> (res/Result str str)
     (if (and (valid-id id) (fx= (len xi) 32) (fx= (len rnd) 32) (fx<= (len ctx) 255))
-      (let ((p (params id)))
-        (match (expand-key xi p)
-          ((res/Ok e) (sign-expanded e msg ctx rnd p))
-          ((res/Err msg) (res/Err msg))))
+      (match (mldsa-expand-sk id xi)
+        ((res/Ok sk) (sign-with sk msg ctx rnd))
+        ((res/Err msg) (res/Err msg)))
       (res/Err "mldsa: invalid signing inputs")))
 
   ;; Opt into deterministic FIPS signing with the prescribed all-zero rnd.
   (def mldsa-sign-deterministic ((id i64) (xi str) (msg str) (ctx str)) -> (res/Result str str)
-    (let* ((z (bytes-byte 0))
-           (zeros (cat z z z z)))
-      (mldsa-sign id xi msg ctx (cat zeros zeros zeros zeros zeros zeros zeros zeros))))
+    (mldsa-sign id xi msg ctx (zero-rnd)))
 
   ;; Full-length comparison for the recomputed challenge hash (lengths are guaranteed equal).
   (def- ct-diff ((a str) (b str) (i i64) (end i64) (acc i64)) -> i64
@@ -430,19 +503,31 @@
       (let ((x (n/use-hint (i64-vec-ref h i) (n/freeze (i64-vec-ref v i)) g)))
         (apply-hints (put v i x) h (fx+ i 1) end g))))
 
+  ;; A pre-expanded verification key from mldsa-expand-pk: parameter set, pk, tr = H(pk, 64) and the NTT-domain A
+  ;; and t1 * 2^d.
+  (struct VerifyKey (id i64) (pk str) (tr str) (a i64-vec) (t1 i64-vec))
+
+  ;; Decode and expand a public key for ID 44, 65 or 87 once for repeated verification (exact length required).
+  (def mldsa-expand-pk ((id i64) (pk str)) -> (res/Result VerifyKey str)
+    (let ((p (params id)))
+      (if (and (valid-id id) (fx= (len pk) (fx+ 32 (fx* 320 (params-k p)))))
+        (let* ((k (params-k p))
+               (kn (fxshl k 8))
+               (t1 (n/unpack pk 32 (i64-vec-make kn 0) 0 kn 10 1 0)))
+          (res/Ok (make-verifykey id pk (sha3/shake256 pk 64) (matrix (sub pk 0 32) k (params-l p))
+                                  (transform (copy t1 0 kn 13) 0 k nil))))
+        (res/Err "mldsa: invalid parameter set or public key length"))))
+
   ;; Recompute c_tilde from A*z-c*(2^d)*t1 and the decoded hints.
-  (def- verify-challenge ((pk str) (mu str) (ch str) (z i64-vec) (h i64-vec) (c0 i64-vec) (p Params)) -> bool
+  (def- verify-challenge ((vk VerifyKey) (mu str) (ch str) (z i64-vec) (h i64-vec) (c0 i64-vec) (p Params)) -> bool
     (let* ((k (params-k p))
            (l (params-l p))
            (kn (fxshl k 8))
            (ln (fxshl l 8))
-           (a (matrix (sub pk 0 32) k l))
            ((c i64-vec) (n/ntt-at (copy c0 0 256 0) 0))
            ((z i64-vec) (transform (copy z 0 ln 0) 0 l nil))
-           (t1 (n/unpack pk 32 (i64-vec-make kn 0) 0 kn 10 1 0))
-           ((t1 i64-vec) (transform (copy t1 0 kn 13) 0 k nil))
-           ((ct !i64-vec) (times-challenge (i64-vec-make kn 0) c t1 0 k))
-           ((w !i64-vec) (combine (matvec a z k l) ct 0 0 kn -1 nil))
+           ((ct !i64-vec) (times-challenge (i64-vec-make kn 0) c (verifykey-t1 vk) 0 k))
+           ((w !i64-vec) (combine (matvec (verifykey-a vk) z k l) ct 0 0 kn -1 nil))
            (w1 (apply-hints (transform w 0 k t) h 0 kn (params-gamma2 p)))
            (check (sha3/shake256 (cat mu (n/pack w1 kn (params-w-bits p) 1 0)) (len ch))))
       (fx= (ct-diff ch check 0 (len ch) 0) 0)))
@@ -470,15 +555,23 @@
             (res/Err "mldsa: z out of range")))
         (res/Err "mldsa: invalid signature size or parameter set"))))
 
-  ;; Verify a pure ML-DSA signature with strict lengths, framing and canonical hint encoding.
-  (def mldsa-verify ((id i64) (pk str) (msg str) (ctx str) (sig str)) -> bool
-    (let ((p (params id)))
-      (and (fx<= (len ctx) 255) (fx= (len pk) (fx+ 32 (fx* 320 (params-k p))))
+  ;; Verify a pure ML-DSA signature against a VerifyKey with strict lengths, framing and canonical hint encoding.
+  (def mldsa-verify-expanded ((vk VerifyKey) (msg str) (ctx str) (sig str)) -> bool
+    (let* ((id (verifykey-id vk))
+           (p (params id)))
+      (and (fx<= (len ctx) 255)
            (match (decode-signature id sig)
              ((res/Err _) nil)
              ((res/Ok s)
               (let ((ch (decodedsignature-challenge s)))
                 (match (sample-in-ball-public (sha3/shake256 ch 520) (params-tau p))
                   ((res/Err _) nil)
-                  ((res/Ok c) (verify-challenge pk (message-rep pk ctx msg) ch
-                                                (decodedsignature-z s) (decodedsignature-hints s) c p))))))))))
+                  ((res/Ok c) (verify-challenge vk (message-rep-tr (verifykey-tr vk) ctx msg) ch
+                                                (decodedsignature-z s) (decodedsignature-hints s) c p)))))))))
+
+  ;; Verify a pure ML-DSA signature with strict lengths, framing and canonical hint encoding.
+  (def mldsa-verify ((id i64) (pk str) (msg str) (ctx str) (sig str)) -> bool
+    (and (fx<= (len ctx) 255)
+         (match (mldsa-expand-pk id pk)
+           ((res/Err _) nil)
+           ((res/Ok vk) (mldsa-verify-expanded vk msg ctx sig))))))

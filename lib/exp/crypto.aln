@@ -28,7 +28,8 @@
           chacha20-poly1305-seal chacha20-poly1305-open
           chacha20-poly1305-seal-span chacha20-poly1305-open-span
           x25519 x25519-base
-          ed25519-public-key ed25519-sign ed25519-verify ed25519-point-status)
+          ed25519-public-key ed25519-sign ed25519-verify ed25519-point-status
+          Ed25519Key ed25519key-pub ed25519-expand-key ed25519-sign-expanded)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Constant-time comparison, low-level byte helpers and strict codecs
@@ -1402,19 +1403,37 @@
              (pub (ed-encode-point (ed-scalarmult-base (car exp)))))
         (res/Ok pub))))
 
+  ;; RFC 8032 signature R || S over msg from the clamped scalar a, nonce prefix and encoded public key pub.
+  (def- ed-sign-core ((a str) (prefix str) (pub str) (msg str)) -> str
+    (let* ((r-sc (ed-reduce64 (sha512 (cat prefix msg))))
+           (r-enc (ed-encode-point (ed-scalarmult-base r-sc)))
+           (k-sc (ed-reduce64 (sha512 (cat r-enc pub msg)))))
+      (cat r-enc (ed-scalar-muladd r-sc k-sc a))))
+
   ;; Produce a deterministic 64-byte RFC 8032 Ed25519 signature over msg using a 32-byte seed.
   (def ed25519-sign ((seed str) (msg str)) -> (res/Result str str)
     (if (not (fx= (len seed) 32))
       (res/Err "crypto: ed25519 seed must be 32 bytes")
       (let* ((exp (ed-expand-seed seed))
-             (a (car exp))
-             (prefix (cdr exp))
-             (pub (ed-encode-point (ed-scalarmult-base a)))
-             (r-sc (ed-reduce64 (sha512 (cat prefix msg))))
-             (r-enc (ed-encode-point (ed-scalarmult-base r-sc)))
-             (k-sc (ed-reduce64 (sha512 (cat r-enc pub msg))))
-             (s-sc (ed-scalar-muladd r-sc k-sc a)))
-        (res/Ok (cat r-enc s-sc)))))
+             (a (car exp)))
+        (res/Ok (ed-sign-core a (cdr exp) (ed-encode-point (ed-scalarmult-base a)) msg)))))
+
+  ;; A precomputed Ed25519 signing key from ed25519-expand-key: the clamped scalar a, the nonce prefix and the public
+  ;; key, all derived from one seed here (no constructor is exported), so the key can never pair a seed with a
+  ;; foreign public key.
+  (struct Ed25519Key (a str) (prefix str) (pub str))
+
+  ;; Expand a 32-byte seed once (SHA-512 and the base-point multiplication for the public key) for repeated signing.
+  (def ed25519-expand-key ((seed str)) -> (res/Result Ed25519Key str)
+    (if (not (fx= (len seed) 32))
+      (res/Err "crypto: ed25519 seed must be 32 bytes")
+      (let* ((exp (ed-expand-seed seed))
+             (a (car exp)))
+        (res/Ok (make-ed25519key a (cdr exp) (ed-encode-point (ed-scalarmult-base a)))))))
+
+  ;; Sign msg with a precomputed key: the same signature as ed25519-sign with one base-point multiplication, not two.
+  (def ed25519-sign-expanded ((k Ed25519Key) (msg str)) -> str
+    (ed-sign-core (ed25519key-a k) (ed25519key-prefix k) (ed25519key-pub k) msg))
 
   ;; Strictly verify an RFC 8032 Ed25519 signature, enforcing canonical S < L, canonical R/A, and non-torsion.
   (def ed25519-verify ((public-key str) (msg str) (signature str)) -> bool

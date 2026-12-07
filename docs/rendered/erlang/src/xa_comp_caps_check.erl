@@ -1081,7 +1081,7 @@ xa_uq_ro_upd_idx(Hn, Argc) ->
                     ((Argc =:= 10) andalso (Hn =:= "f32-vec-rng-select")) orelse
                     ((Argc =:= 10) andalso (Hn =:= "f32-beam-step")) orelse
                     ((Argc =:= 10) andalso (Hn =:= "f32-beam-search")) orelse
-                    ((Argc =:= 4) andalso (Hn =:= "i64-vec-ntt"))) of
+                    ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul")))) of
                     true -> 0;
                     false -> -1
                 end

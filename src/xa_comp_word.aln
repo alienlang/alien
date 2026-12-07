@@ -48,6 +48,8 @@
     ((equal name "bytes-sha384") (list 1 "rt_b_bytes_sha384" "rt_clo_bytes_sha384"))
     ((equal name "bytes-keccak-absorb") (list 3 "rt_b_bytes_keccak_absorb" "rt_clo_bytes_keccak_absorb"))
     ((equal name "bytes-keccak-sponge") (list 4 "rt_b_bytes_keccak_sponge" "rt_clo_bytes_keccak_sponge"))
+    ((equal name "bytes-keccak-f1600-4x") (list 1 "rt_b_bytes_keccak_f1600_4x" "rt_clo_bytes_keccak_f1600_4x"))
+    ((equal name "bytes-keccak-xof4x") (list 4 "rt_b_bytes_keccak_xof4x" "rt_clo_bytes_keccak_xof4x"))
     ((equal name "f64->bits") (list 1 "rt_b_f64_to_bits" "rt_clo_f64_to_bits"))
     ((equal name "bits->f64") (list 1 "rt_b_bits_to_f64" "rt_clo_bits_to_f64"))
     (t nil)))
@@ -83,13 +85,16 @@
   (xa-str-in hn "bytes-aes128-gcm-seal" "bytes-aes128-gcm-open" "bytes-aes256-gcm-seal" "bytes-aes256-gcm-open"
                 "bytes-chacha20-poly1305-seal" "bytes-chacha20-poly1305-open"))
 
-;; The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)` and
-;; `(bytes-keccak-sponge msg rate ds outlen)`, keyed by their exact arity.
+;; The Keccak builtins `(bytes-keccak-f1600 st)`, `(bytes-keccak-absorb msg rate ds)`,
+;; `(bytes-keccak-sponge msg rate ds outlen)` and the 4-way `(bytes-keccak-f1600-4x st4)` and
+;; `(bytes-keccak-xof4x msgs rate ds outlen)`, keyed by their exact arity.
 (def xa-word-keccak-p (hn argc)
   (cond
     ((equal hn "bytes-keccak-f1600") (equal argc 1))
     ((equal hn "bytes-keccak-absorb") (equal argc 3))
     ((equal hn "bytes-keccak-sponge") (equal argc 4))
+    ((equal hn "bytes-keccak-f1600-4x") (equal argc 1))
+    ((equal hn "bytes-keccak-xof4x") (equal argc 4))
     (t nil)))
 
 ;; The one-argument SHA-2 builtins `(bytes-sha512 s)` and `(bytes-sha384 s)`.
@@ -114,7 +119,7 @@
     ((and (equal argc 1) (equal hn "bits->f64")) "f64")
     ((xa-word-keccak-p hn argc) "str")
     ((and (equal argc 1) (xa-word-sha512-p hn)) "str")
-    ((and (equal argc 4) (equal hn "i64-vec-ntt")) "i64-vec")
+    ((and (equal argc 4) (xa-str-in hn "i64-vec-ntt" "i64-vec-pqmul")) "i64-vec")
     (t 0)))
 
 ;; Static argument type of a wave-2 or wave-3 builtin call (0 = any): the loads take a string and an integer
@@ -133,6 +138,7 @@
     ((xa-word-keccak-p hn argc) (if (equal idx 0) "str" 1))
     ((and (equal argc 1) (xa-word-sha512-p hn)) "str")
     ((and (equal argc 4) (equal hn "i64-vec-ntt")) (if (equal idx 0) "i64-vec" 1))
+    ((and (equal argc 4) (equal hn "i64-vec-pqmul")) (if (fx< idx 3) "i64-vec" 1))
     (t 0)))
 
 ;; Runtime labels of the float string loads: each returns a boxed f64 that the inline lowering keeps unboxed.
@@ -155,7 +161,8 @@
                     "rt_b_bytes_aes128_ecb_block" "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes256_gcm_seal"
                     "rt_b_bytes_chacha20_poly1305_seal" "rt_b_strbuf_to_str" "rt_fbip_strbuf_to_str"
                     "rt_b_bytes_keccak_f1600" "rt_b_bytes_keccak_absorb" "rt_b_bytes_keccak_sponge"
-                    "rt_b_bytes_sha512" "rt_b_bytes_sha384") "string")
+                    "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_b_bytes_keccak_f1600_4x" "rt_b_bytes_keccak_xof4x")
+     "string")
     ((xa-str-in rtn "rt_b_bytes_xxh32" "rt_b_bytes_xxh64_low") "fix")
     ((xa-word-strbuf-rt-p rtn) "strbuf")
     (t nil)))
@@ -194,7 +201,8 @@
 ;; AES-ECB, all of fixed arity two (backend ABI descriptors).
 (def xa-word-rt-arity2-p (rtn)
   (or (xa-word-rt-fix-p rtn) (fx> (xa-word-push-rt-width rtn) 0) (fx> (xa-word-pushf-rt-width rtn) 0)
-      (xa-word-rt-f64-p rtn) (xa-str-in rtn "rt_b_f64_vec_make" "rt_b_vec_make" "rt_b_bytes_aes128_ecb_block")))
+      (xa-word-rt-f64-p rtn) (xa-str-in rtn "rt_b_f64_vec_make" "rt_b_vec_make" "rt_b_bytes_aes128_ecb_block")
+      (equal rtn "rt_keccak4x_hw") (equal rtn "rt_keccak1x_hw")))
 
 ;; Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
 ;; casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
@@ -204,12 +212,13 @@
       (xa-str-in rtn "rt_b_bytes_ascii_upcase" "rt_b_bytes_ascii_downcase" "rt_b_list_to_vec" "rt_w1d_strbuf_writable"
                  "rt_w1d_vec_writable" "rt_w1d_in_nursery" "rt_aead_hw_probe" "rt_aead_aes128_ecb_hw"
                  "rt_aead_aes128_gcm_hw" "rt_aead_aes256_gcm_hw" "rt_aead_chacha20_avx2" "rt_b_bytes_keccak_f1600"
-                 "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_sha512_hw_probe")))
+                 "rt_b_bytes_sha512" "rt_b_bytes_sha384" "rt_sha512_hw_probe" "rt_b_bytes_keccak_f1600_4x"
+                 "rt_pqc_hw_probe")))
 
-;; The `i64-vec-ntt` runtime labels: the copying `rt_b_` form and the in-place `rt_fbip_` form, each returning an
-;; i64-vec or raising.
+;; The `i64-vec-ntt` and `i64-vec-pqmul` runtime labels: the copying `rt_b_` forms and the in-place `rt_fbip_`
+;; forms, each returning an i64-vec or raising.
 (def xa-word-ntt-rt-p (rtn)
-  (xa-str-in rtn "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt"))
+  (xa-str-in rtn "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul"))
 
 ;; Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
 (def xa-word-rt-arity3-p (rtn)
@@ -222,7 +231,8 @@
              "rt_b_bytes_aes128_gcm_seal" "rt_b_bytes_aes128_gcm_open"
              "rt_b_bytes_aes256_gcm_seal" "rt_b_bytes_aes256_gcm_open"
              "rt_b_bytes_chacha20_poly1305_seal" "rt_b_bytes_chacha20_poly1305_open" "rt_b_bytes_keccak_sponge"
-             "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_sha512_blocks_hw"))
+             "rt_b_i64_vec_ntt" "rt_fbip_i64_vec_ntt" "rt_sha512_blocks_hw" "rt_b_bytes_keccak_xof4x" "rt_ntt_avx2"
+             "rt_b_i64_vec_pqmul" "rt_fbip_i64_vec_pqmul"))
 
 ;; True when both backend kits give runtime label `rtn` the fixed arity `n`.
 (def xa-word-abi-arity-ok-p (rtn n)

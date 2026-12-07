@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 161 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -654,11 +654,15 @@ def xct_rt_kind(name: str):
         return "vmake"
     elif (al_equal(name, "rt_b_i64_vec_ntt") or al_equal(name, "rt_fbip_i64_vec_ntt")):
         return "vntt"
+    elif (al_equal(name, "rt_b_i64_vec_pqmul") or al_equal(name, "rt_fbip_i64_vec_pqmul")):
+        return "vpqmul"
     elif (al_equal(name, "rt_b_bytes_keccak_f1600") or
         al_equal(name, "rt_b_bytes_keccak_absorb") or
         al_equal(name, "rt_b_bytes_keccak_sponge") or
         al_equal(name, "rt_b_bytes_sha512") or
-        al_equal(name, "rt_b_bytes_sha384")):
+        al_equal(name, "rt_b_bytes_sha384") or
+        al_equal(name, "rt_b_bytes_keccak_f1600_4x") or
+        al_equal(name, "rt_b_bytes_keccak_xof4x")):
         return "keccak"
     elif al_equal(name, "rt_b_strbuf_new"):
         return "sbnew"
@@ -734,6 +738,8 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         return (xct_rg_write_loop(c2, xct_base_ids(a0), 16, xct_store_taint(c2, a2), xct_fixnum_p(a2)), a0)
     elif al_equal(kind, "vntt"):
         return xct_rt_ntt(c, name, args, site, where)
+    elif al_equal(kind, "vpqmul"):
+        return xct_rt_pqmul(c, name, args, site, where)
     elif al_equal(kind, "keccak"):
         return xct_rt_keccak(c, name, args, site, where)
     elif al_equal(kind, "vmake"):
@@ -770,7 +776,28 @@ def xct_rt_ntt(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
     else:
         return (xct_rg_put(c3, site, None, s, fx, "i64vec"), xct_ptr_av(site, "i64vec"))
 
-# CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`) and the SHA-2 builtins
+# CT summary of `i64-vec-pqmul` (`rt_b_` copy, `rt_fbip_` in place): the three vector pointers and the spec (mode,
+# term count and polynomial indices) must be public, as must the three vector lengths; the product reads every lane of
+# the addressed operand polynomials with data-independent control flow, so the content taint of the destination and
+# both operands joins into the result, whose untouched lanes keep the destination's fixnum-range status.
+def xct_rt_pqmul(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a2 = xct_arg(args, 2)
+    c1 = xct_need_pub(xct_need_pub(c, a0, ("object pointer passed to " + name), where), a1, ("operand pointer passed to " + name), where)
+    c2 = xct_need_pub(xct_need_pub(c1, a2, ("operand pointer passed to " + name), where), xct_arg(args, 3), ("spec passed to " + name), where)
+    ms, mfx = xct_rg_read_loop(c2, append(xct_base_ids(a0), append(xct_base_ids(a1), xct_base_ids(a2))), 8, None, True)
+    s, fx = xct_rg_read_loop(c2, xct_base_ids(a0), 16, None, True)
+    so, ofx = xct_rg_read_loop(c2, append(xct_base_ids(a1), xct_base_ids(a2)), 16, None, True)
+    c3 = (xct_viol(c2, (where + ": secret vector length passed to " + name)) if al_truthy(ms) else c2)
+    taint = (s if al_truthy(s) else so)
+    if al_equal(name, "rt_fbip_i64_vec_pqmul"):
+        return (xct_rg_write_loop(c3, xct_base_ids(a0), 16, taint, fx), a0)
+    else:
+        return (xct_rg_put(c3, site, None, taint, fx, "i64vec"), xct_ptr_av(site, "i64vec"))
+
+# CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
+# and `bytes-keccak-xof4x`) and the SHA-2 builtins
 # (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
 # (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
 # independent control flow, so the message content taint joins into the content of the fresh result.
@@ -778,7 +805,8 @@ def xct_rt_keccak(c: XaiCfgMap, name: str, args: list[Any], site: str, where: st
     a0 = xct_arg(args, 0)
     na = (1 if (al_equal(name, "rt_b_bytes_keccak_f1600") or
         al_equal(name, "rt_b_bytes_sha512") or
-        al_equal(name, "rt_b_bytes_sha384")) else (3 if al_equal(name, "rt_b_bytes_keccak_absorb") else 4))
+        al_equal(name, "rt_b_bytes_sha384") or
+        al_equal(name, "rt_b_bytes_keccak_f1600_4x")) else (3 if al_equal(name, "rt_b_bytes_keccak_absorb") else 4))
     c1 = xct_need_pub(c, a0, ("string pointer passed to " + name), where)
     c2 = (
         c1

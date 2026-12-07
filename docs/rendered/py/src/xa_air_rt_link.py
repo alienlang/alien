@@ -185,9 +185,14 @@ def xa_air_rt_add_tramp_lbls(m):
     __th_18 = xa_sb_put("rt_aead_chacha20_avx2", ["rt_aead_chacha20_avx2", None, 1], __th_17)
     __th_19 = xa_sb_put("rt_sha512_hw_probe", ["rt_sha512_hw_probe", None, 1], __th_18)
     __th_20 = xa_sb_put("rt_sha512_blocks_hw", ["rt_sha512_blocks_hw", None, 4], __th_19)
-    __th_21 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", None, 1], __th_20)
-    __th_22 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", None, 5], __th_21)
-    return xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", None, 5], __th_22)
+    __th_21 = xa_sb_put("rt_pqc_hw_probe", ["rt_pqc_hw_probe", None, 1], __th_20)
+    __th_22 = xa_sb_put("rt_keccak4x_hw", ["rt_keccak4x_hw", None, 2], __th_21)
+    __th_23 = xa_sb_put("rt_keccak1x_hw", ["rt_keccak1x_hw", None, 2], __th_22)
+    __th_24 = xa_sb_put("rt_pqmul_avx2", ["rt_pqmul_avx2", None, 6], __th_23)
+    __th_25 = xa_sb_put("rt_ntt_avx2", ["rt_ntt_avx2", None, 4], __th_24)
+    __th_26 = xa_sb_put("rt_ffi_bmi2_probe", ["rt_ffi_bmi2_probe", None, 1], __th_25)
+    __th_27 = xa_sb_put("rt_ffi_leb128_dec_bmi2", ["rt_ffi_leb128_dec_bmi2", None, 5], __th_26)
+    return xa_sb_put("rt_ffi_leb128_enc_bmi2", ["rt_ffi_leb128_enc_bmi2", None, 5], __th_27)
 
 # True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
 def xa_air_rt_target_x64_sysv_p(target):
@@ -712,6 +717,9 @@ def xa_air_rt_bclo_table():
         ["bytes_keccak_absorb", 3],
         ["bytes_keccak_sponge", 4],
         ["i64_vec_ntt", 4],
+        ["bytes_keccak_f1600_4x", 1],
+        ["bytes_keccak_xof4x", 4],
+        ["i64_vec_pqmul", 4],
         ["strbuf_push_f64", 2],
         ["strbuf_push_f32", 2],
         ["f64_to_bits", 1],
@@ -1916,6 +1924,11 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_aead_chacha20_avx2",
         "rt_sha512_hw_probe",
         "rt_sha512_blocks_hw",
+        "rt_pqc_hw_probe",
+        "rt_keccak4x_hw",
+        "rt_keccak1x_hw",
+        "rt_ntt_avx2",
+        "rt_pqmul_avx2",
         "rt_cons_slow",
         "rt_f64_xmm0_to_int",
         "rt_bytes_notstr",

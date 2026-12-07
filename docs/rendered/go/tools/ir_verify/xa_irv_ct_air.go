@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1065,11 +1065,15 @@ func xctRtKind(name string) any {
 		return "vmake"
 	} else if (alEqual(name, "rt_b_i64_vec_ntt") || alEqual(name, "rt_fbip_i64_vec_ntt")) {
 		return "vntt"
+	} else if (alEqual(name, "rt_b_i64_vec_pqmul") || alEqual(name, "rt_fbip_i64_vec_pqmul")) {
+		return "vpqmul"
 	} else if (alEqual(name, "rt_b_bytes_keccak_f1600") ||
 		alEqual(name, "rt_b_bytes_keccak_absorb") ||
 		alEqual(name, "rt_b_bytes_keccak_sponge") ||
 		alEqual(name, "rt_b_bytes_sha512") ||
-		alEqual(name, "rt_b_bytes_sha384")) {
+		alEqual(name, "rt_b_bytes_sha384") ||
+		alEqual(name, "rt_b_bytes_keccak_f1600_4x") ||
+		alEqual(name, "rt_b_bytes_keccak_xof4x")) {
 		return "keccak"
 	} else if alEqual(name, "rt_b_strbuf_new") {
 		return "sbnew"
@@ -1172,6 +1176,8 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		return alValues(xctRgWriteLoop(c2, xctBaseIds(a0), 16, xctStoreTaint(c2, a2), xctFixnumP(a2)), a0)
 	} else if alEqual(kind, "vntt") {
 		return xctRtNtt(c, name, args, site, where)
+	} else if alEqual(kind, "vpqmul") {
+		return xctRtPqmul(c, name, args, site, where)
 	} else if alEqual(kind, "keccak") {
 		return xctRtKeccak(c, name, args, site, where)
 	} else if alEqual(kind, "vmake") {
@@ -1242,7 +1248,40 @@ func xctRtNtt(c XaiCfgMap, name string, args []any, site string, where string) (
 	}
 }
 
-// CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`) and the SHA-2 builtins
+// CT summary of `i64-vec-pqmul` (`rt_b_` copy, `rt_fbip_` in place): the three vector pointers and the spec (mode,
+// term count and polynomial indices) must be public, as must the three vector lengths; the product reads every lane of
+// the addressed operand polynomials with data-independent control flow, so the content taint of the destination and
+// both operands joins into the result, whose untouched lanes keep the destination's fixnum-range status.
+func xctRtPqmul(c XaiCfgMap, name string, args []any, site string, where string) (any, any) {
+	a0 := xctArg(args, 0)
+	a1 := xctArg(args, 1)
+	a2 := xctArg(args, 2)
+	c1 := xctNeedPub(
+		xctNeedPub(c, a0, alCat("object pointer passed to ", name), where),
+		a1,
+		alCat("operand pointer passed to ", name),
+		where,
+	)
+	c2 := xctNeedPub(
+		xctNeedPub(c1, a2, alCat("operand pointer passed to ", name), where),
+		xctArg(args, 3),
+		alCat("spec passed to ", name),
+		where,
+	)
+	ms, _ := xctRgReadLoop(c2, append(xctBaseIds(a0), append(xctBaseIds(a1), xctBaseIds(a2))), 8, nil, true)
+	s, fx := xctRgReadLoop(c2, xctBaseIds(a0), 16, nil, true)
+	so, _ := xctRgReadLoop(c2, append(xctBaseIds(a1), xctBaseIds(a2)), 16, nil, true)
+	c3 := func() any { if alTruthy(ms) { return xctViol(c2, alCat(where, ": secret vector length passed to ", name)) }; return c2 }()
+	taint := alOr(s, func() any { return so })
+	if alEqual(name, "rt_fbip_i64_vec_pqmul") {
+		return xctRgWriteLoop(c3, xctBaseIds(a0), 16, taint, fx), a0
+	} else {
+		return xctRgPut(c3, site, nil, taint, fx, "i64vec"), xctPtrAv(site, "i64vec")
+	}
+}
+
+// CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`, the 4-way `bytes-keccak-f1600-4x`
+// and `bytes-keccak-xof4x`) and the SHA-2 builtins
 // (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
 // (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
 // independent control flow, so the message content taint joins into the content of the fresh result.
@@ -1251,7 +1290,8 @@ func xctRtKeccak(c XaiCfgMap, name string, args []any, site string, where string
 	na := func() any {
 		if (alEqual(name, "rt_b_bytes_keccak_f1600") ||
 			alEqual(name, "rt_b_bytes_sha512") ||
-			alEqual(name, "rt_b_bytes_sha384")) {
+			alEqual(name, "rt_b_bytes_sha384") ||
+			alEqual(name, "rt_b_bytes_keccak_f1600_4x")) {
 			return 1
 		} else if alEqual(name, "rt_b_bytes_keccak_absorb") {
 			return 3

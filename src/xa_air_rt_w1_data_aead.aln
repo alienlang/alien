@@ -24,7 +24,8 @@
 ;; Keccak data: the 24 FIPS 202 iota round constants as little-endian 64-bit slots and the parameter error string.
 (def xa-air-rt-w1d-keccak-data ()
   (list (list 'data "rt_d_keccak_rc" "raw" (xa-air-rt-w1d-kk-rc-bytes (xa-air-rt-w1d-kk-rc-halves) nil))
-        '(data "rt_d_keccak_bad" "string" "Keccak: invalid sponge rate, domain byte, output length or state\n")))
+        '(data "rt_d_keccak_bad" "string" "Keccak: invalid sponge rate, domain byte, output length or state\n")
+        '(data "rt_d_pqc_hw_flags" "raw" (0 0 0 0 0 0 0 0))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 2. Portable AES-128 + GHASH fallback routines
@@ -874,10 +875,14 @@
 ;; Keccak sponge helpers: permutation dispatch, absorb with FIPS 202 pad10*1 plus domain byte, and squeeze.
 (def- xa-air-rt-w1d-keccak-sponge-sw ()
   '(
-    ;; Permute the 200-byte state at stp (portable constant-time scalar Keccak-f[1600]).
+    ;; Permute the 200-byte state at stp: the x86-64 scalar leaf `rt_keccak1x_hw` unless ALIEN_NO_HW_PQC=1 (PQC flags
+    ;; bit 2), else the portable constant-time scalar Keccak-f[1600]; both are bit-exact.
     (routine "rt_w1d_keccak_p" ((stp i64)) -> ()
       (attrs noguard)
-      (call-void "rt_w1d_keccak_f1600_sw" stp))
+      (let ((done i64 0))
+        (if (!= (and (call "rt_w1d_pqc_hw_flags") 4) 0)
+          (set! done (call "rt_keccak1x_hw" stp (val->i64 (data "rt_d_keccak_rc")))))
+        (if (== done 0) (call-void "rt_w1d_keccak_f1600_sw" stp))))
 
     ;; Zero the state at stp, absorb the n bytes at mp in rate-byte blocks, then XOR the domain byte ds after the
     ;; tail and 0x80 into byte rate - 1 and permute. Loop bounds depend on public lengths only.
@@ -983,10 +988,177 @@
             (ret out)))))
   ))
 
+;; 4-way Keccak core over four interleaved 200-byte states (lane i of state j at byte 32 i + 8 j): the lazily probed
+;; AVX2 leaf `rt_keccak4x_hw` (x86-64, unless ALIEN_NO_HW_PQC=1), else four portable scalar permutations.
+(def- xa-air-rt-w1d-keccak4-sw ()
+  '(
+    ;; Return the cached PQC HW flags (calling `rt_pqc_hw_probe` once): bit 1 = AVX2 Keccak-4x and NTT leaves, bit 2 =
+    ;; scalar Keccak leaf.
+    (routine "rt_w1d_pqc_hw_flags" () -> (i64)
+      (attrs noguard)
+      (let* ((p ptr (i64->ptr (val->i64 (data "rt_d_pqc_hw_flags"))))
+             (f i64 (load i64 p 0)))
+        (if (!= f 0) (ret f))
+        (let ((v i64 (call "rt_pqc_hw_probe" 0)))
+          (store i64 p 0 v)
+          (ret v))))
+
+    ;; Permute the four interleaved states at stp in place; the portable path gathers each state into a scratch
+    ;; buffer (wiped afterwards), so both paths give four bit-exact Keccak-f[1600] results.
+    (routine "rt_w1d_keccak_p4" ((stp i64)) -> ()
+      (attrs noguard)
+      (let ((tmp ptr (alloca 200))
+            (st ptr (i64->ptr stp))
+            (done i64 0)
+            (j i64 0))
+        (if (!= (and (call "rt_w1d_pqc_hw_flags") 2) 0)
+          (set! done (call "rt_keccak4x_hw" stp (val->i64 (data "rt_d_keccak_rc")))))
+        (if (== done 0)
+          (progn
+            (while (< j 4)
+              (let ((i i64 0)
+                    (k i64 0))
+                (while (< i 25)
+                  (store i64 tmp (shl i 3) (load i64 st (+ (shl i 5) (shl j 3))))
+                  (set! i (+ i 1)))
+                (call-void "rt_w1d_keccak_f1600_sw" (ptr->i64 tmp))
+                (while (< k 25)
+                  (store i64 st (+ (shl k 5) (shl j 3)) (load i64 tmp (shl k 3)))
+                  (set! k (+ k 1))))
+              (set! j (+ j 1)))
+            (memset tmp (trunc i8 0) 200)))))
+
+    ;; Zero the 800-byte interleaved state at stp and absorb four n-byte messages (message j at mp + j n) in
+    ;; rate-byte blocks, then pad each with the domain byte ds and 0x80 and permute. Bounds depend on lengths only.
+    (routine "rt_w1d_keccak_absorb4" ((stp i64) (mp i64) (n i64) (rate i64) (ds i64)) -> ()
+      (attrs noguard)
+      (let ((st ptr (i64->ptr stp))
+            (i i64 0)
+            (pos i64 0)
+            (rem i64 0)
+            (j i64 0))
+        (while (< i 800)
+          (store i64 st i 0)
+          (set! i (+ i 8)))
+        (while (<= (+ pos rate) n)
+          (let ((jb i64 0))
+            (while (< jb 4)
+              (let ((w i64 0)
+                    (src i64 (+ mp (+ (* jb n) pos))))
+                (while (< w rate)
+                  (let ((o i64 (+ (shl w 2) (shl jb 3))))
+                    (store i64 st o (xor (load i64 st o) (load i64 (i64->ptr (+ src w)) 0))))
+                  (set! w (+ w 8))))
+              (set! jb (+ jb 1))))
+          (call-void "rt_w1d_keccak_p4" stp)
+          (set! pos (+ pos rate)))
+        (set! rem (- n pos))
+        (while (< j 4)
+          (let ((k i64 0)
+                (src i64 (+ mp (+ (* j n) pos)))
+                (o1 i64 (+ (+ (shl (shr rem 3) 5) (shl j 3)) (and rem 7)))
+                (o2 i64 (+ (+ (shl (shr (- rate 1) 3) 5) (shl j 3)) 7)))
+            (while (< k rem)
+              (let ((o i64 (+ (+ (shl (shr k 3) 5) (shl j 3)) (and k 7))))
+                (store i8 st o (trunc i8 (xor (zext i64 (load i8 st o)) (zext i64 (load i8 (i64->ptr (+ src k)) 0))))))
+              (set! k (+ k 1)))
+            (store i8 st o1 (trunc i8 (xor (zext i64 (load i8 st o1)) ds)))
+            (store i8 st o2 (trunc i8 (xor (zext i64 (load i8 st o2)) 128))))
+          (set! j (+ j 1)))
+        (call-void "rt_w1d_keccak_p4" stp)))
+
+    ;; Squeeze outlen bytes per stream from the absorbed interleaved state (stream j to op + j outlen), permuting
+    ;; only between rate-byte blocks.
+    (routine "rt_w1d_keccak_squeeze4" ((stp i64) (op i64) (outlen i64) (rate i64)) -> ()
+      (attrs noguard)
+      (let ((st ptr (i64->ptr stp))
+            (pos i64 0))
+        (while (< pos outlen)
+          (let ((k i64 (if (> (- outlen pos) rate) rate (- outlen pos)))
+                (j i64 0))
+            (while (< j 4)
+              (let ((dp i64 (+ op (+ (* j outlen) pos)))
+                    (b i64 0))
+                (while (<= (+ b 8) k)
+                  (store i64 (i64->ptr (+ dp b)) 0 (load i64 st (+ (shl b 2) (shl j 3))))
+                  (set! b (+ b 8)))
+                (while (< b k)
+                  (store i8 (i64->ptr (+ dp b)) 0 (load i8 st (+ (+ (shl (shr b 3) 5) (shl j 3)) (and b 7))))
+                  (set! b (+ b 1))))
+              (set! j (+ j 1)))
+            (set! pos (+ pos k))
+            (if (< pos outlen) (call-void "rt_w1d_keccak_p4" stp))))))
+
+    ;; Copy four consecutive 200-byte states at src into (dir 0) or out of (dir 1) the interleaved layout at il.
+    (routine "rt_w1d_keccak_il4" ((il i64) (src i64) (dir i64)) -> ()
+      (attrs noguard)
+      (let ((ip ptr (i64->ptr il))
+            (sp ptr (i64->ptr src))
+            (j i64 0))
+        (while (< j 4)
+          (let ((l i64 0))
+            (while (< l 25)
+              (if (== dir 0)
+                (store i64 ip (+ (shl l 5) (shl j 3)) (load i64 sp (+ (* j 200) (shl l 3))))
+                (store i64 sp (+ (* j 200) (shl l 3)) (load i64 ip (+ (shl l 5) (shl j 3)))))
+              (set! l (+ l 1))))
+          (set! j (+ j 1)))))
+  ))
+
+;; 4-way Keccak builtin entrypoints: `bytes-keccak-f1600-4x` and `bytes-keccak-xof4x`.
+(def- xa-air-rt-w1d-keccak4-builtins ()
+  '(
+    ;; `bytes-keccak-f1600-4x(states800) -> str(800)`: the four consecutive 200-byte states each permuted, exactly
+    ;; four `bytes-keccak-f1600` results concatenated.
+    (routine "rt_b_bytes_keccak_f1600_4x" ((s val)) -> (val)
+      (let ((ws i64 (val->i64 s)))
+        (if (!= (and ws 7) 2)
+          (progn (call-void "rt_err_not_str") (ret (nil))))
+        (if (!= (load i64 (i64->ptr (- ws 2)) 8) 800)
+          (progn (call-void "rt_fatal_str" (data "rt_d_keccak_bad")) (ret (nil))))
+        (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" 16))
+        (let* ((out val (call "rt_str_alloc" 800))
+               (st ptr (alloca 800)))
+          (call-void "rt_w1d_keccak_il4" (ptr->i64 st) (+ (- (val->i64 s) 2) 16) 0)
+          (call-void "rt_w1d_keccak_p4" (ptr->i64 st))
+          (call-void "rt_w1d_keccak_il4" (ptr->i64 st) (+ (- (val->i64 out) 2) 16) 1)
+          (memset st (trunc i8 0) 800)
+          (ret out))))
+
+    ;; `bytes-keccak-xof4x(msgs, rate, ds, outlen) -> str(4 outlen + 800)`: four FIPS 202 sponges over the four equal
+    ;; quarters of msgs. Stream j fills bytes [j outlen, (j + 1) outlen); the final 200-byte sponge state of stream j
+    ;; follows at 4 outlen + 200 j, so a caller can keep squeezing whole rate blocks from it.
+    (routine "rt_b_bytes_keccak_xof4x" ((msg val) (rate val) (ds val) (outlen val)) -> (val)
+      (let ((wm i64 (val->i64 msg))
+            (wr i64 (val->i64 rate))
+            (wd i64 (val->i64 ds))
+            (wo i64 (val->i64 outlen)))
+        (if (!= (and wm 7) 2)
+          (progn (call-void "rt_err_not_str") (ret (nil))))
+        (if (!= (or (and wr 7) (or (and wd 7) (and wo 7))) 0) (tailcall "rt_w1d_err_not_num_val"))
+        (let ((r i64 (sar wr 3))
+              (d i64 (sar wd 3))
+              (o i64 (sar wo 3))
+              (n4 i64 (load i64 (i64->ptr (- wm 2)) 8)))
+          (if (or (== (call "rt_w1d_keccak_params_ok" r d) 0) (or (u> o 1073741824) (!= (and n4 3) 0)))
+            (progn (call-void "rt_fatal_str" (data "rt_d_keccak_bad")) (ret (nil))))
+          (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" (+ 16 (shr (+ n4 (shl o 2)) 5))))
+          (let* ((out val (call "rt_str_alloc" (+ (shl o 2) 800)))
+                 (st ptr (alloca 800))
+                 (op i64 (+ (- (val->i64 out) 2) 16)))
+            (call-void "rt_w1d_keccak_absorb4" (ptr->i64 st) (+ (- (val->i64 msg) 2) 16) (shr n4 2) r d)
+            (call-void "rt_w1d_keccak_squeeze4" (ptr->i64 st) op o r)
+            (call-void "rt_w1d_keccak_il4" (ptr->i64 st) (+ op (shl o 2)) 1)
+            (memset st (trunc i8 0) 800)
+            (ret out)))))
+  ))
+
 ;; Complete Keccak routine list merged into `xa-air-rt-w1d-aead-routines`.
 (def xa-air-rt-w1d-keccak-routines ()
   (cons (xa-air-rt-w1d-keccak-f1600-routine)
-    (xa-append-fast (xa-air-rt-w1d-keccak-sponge-sw) (xa-air-rt-w1d-keccak-builtins))))
+    (xa-append-fast (xa-air-rt-w1d-keccak-sponge-sw)
+      (xa-append-fast (xa-air-rt-w1d-keccak-builtins)
+        (xa-append-fast (xa-air-rt-w1d-keccak4-sw) (xa-air-rt-w1d-keccak4-builtins))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 6. ML-DSA / ML-KEM number-theoretic transform builtin (`i64-vec-ntt`)
@@ -1032,11 +1204,70 @@
     (xa-air-rt-w1d-pq-i32-bytes (cdr xs)
       (xa-air-rt-w1d-kk-u32-rev (if (< (car xs) 0) (+ (car xs) 4294967296) (car xs)) acc))))
 
-;; NTT data: both twiddle tables as little-endian i32 slots and the argument error string.
+;; The four twiddles (z0, z1, z2, z3) of one AVX2 small-step vector, appended reversed to acc.
+(def xa-air-rt-w1d-pq-aux4 (z0 z1 z2 z3 acc)
+  (cons z3 (cons z2 (cons z1 (cons z0 acc)))))
+
+;; Signed twiddle s * zs[k] of the table zs.
+(def xa-air-rt-w1d-pq-zs (zs k s)
+  (* s (nth k zs)))
+
+;; One 32-vector AVX2 small-step twiddle table (reversed onto acc): kind 0 = step 2 forward ([k k k+1 k+1] with
+;; k = 64 + 2m), 1 = step 1 forward ([k k+2 k+1 k+3], k = 128 + 4m), 2 = step 1 inverse ([k k-2 k-1 k-3], k = 255 - 4m),
+;; 3 = step 2 inverse ([k k k-1 k-1], k = 127 - 2m); s is the sign applied to every twiddle.
+(def xa-air-rt-w1d-pq-aux-tbl (zs kind s m acc)
+  (if (>= m 32)
+    acc
+    (xa-air-rt-w1d-pq-aux-tbl zs kind s (+ m 1)
+      (cond
+        ((= kind 0)
+         (let ((k (+ 64 (* 2 m))))
+           (xa-air-rt-w1d-pq-aux4 (xa-air-rt-w1d-pq-zs zs k s) (xa-air-rt-w1d-pq-zs zs k s)
+             (xa-air-rt-w1d-pq-zs zs (+ k 1) s) (xa-air-rt-w1d-pq-zs zs (+ k 1) s) acc)))
+        ((= kind 1)
+         (let ((k (+ 128 (* 4 m))))
+           (xa-air-rt-w1d-pq-aux4 (xa-air-rt-w1d-pq-zs zs k s) (xa-air-rt-w1d-pq-zs zs (+ k 2) s)
+             (xa-air-rt-w1d-pq-zs zs (+ k 1) s) (xa-air-rt-w1d-pq-zs zs (+ k 3) s) acc)))
+        ((= kind 2)
+         (let ((k (- 255 (* 4 m))))
+           (xa-air-rt-w1d-pq-aux4 (xa-air-rt-w1d-pq-zs zs k s) (xa-air-rt-w1d-pq-zs zs (- k 2) s)
+             (xa-air-rt-w1d-pq-zs zs (- k 1) s) (xa-air-rt-w1d-pq-zs zs (- k 3) s) acc)))
+        (t
+         (let ((k (- 127 (* 2 m))))
+           (xa-air-rt-w1d-pq-aux4 (xa-air-rt-w1d-pq-zs zs k s) (xa-air-rt-w1d-pq-zs zs k s)
+             (xa-air-rt-w1d-pq-zs zs (- k 1) s) (xa-air-rt-w1d-pq-zs zs (- k 1) s) acc)))))))
+
+;; The six 512-byte AVX2 small-step twiddle tables of `rt_ntt_avx2`, as i32 values in order: ML-DSA forward step 2
+;; and step 1, ML-DSA inverse step 1 and step 2 (negated twiddles), ML-KEM forward step 2 and inverse step 2.
+(def xa-air-rt-w1d-pq-aux-vals ()
+  (let* ((d (xa-air-rt-w1d-pq-mldsa-zetas))
+         (k (xa-air-rt-w1d-pq-mlkem-zetas)))
+    (->> nil
+      (xa-air-rt-w1d-pq-aux-tbl d 0 1 0)
+      (xa-air-rt-w1d-pq-aux-tbl d 1 1 0)
+      (xa-air-rt-w1d-pq-aux-tbl d 2 -1 0)
+      (xa-air-rt-w1d-pq-aux-tbl d 3 -1 0)
+      (xa-air-rt-w1d-pq-aux-tbl k 0 1 0)
+      (xa-air-rt-w1d-pq-aux-tbl k 3 1 0)
+      reverse)))
+
+;; The AVX2 ML-KEM BaseCaseMultiply twiddles (reversed onto acc): for each 4-coefficient vector v (pairs 2v, 2v + 1)
+;; the lanes [z 0 -z 0] with z = zetas[64 + v].
+(def xa-air-rt-w1d-pq-mul-zetas (zs v acc)
+  (if (>= v 64)
+    acc
+    (xa-air-rt-w1d-pq-mul-zetas zs (+ v 1)
+      (xa-air-rt-w1d-pq-aux4 (nth (+ 64 v) zs) 0 (- 0 (nth (+ 64 v) zs)) 0 acc))))
+
+;; NTT data: both twiddle tables and the AVX2 small-step tables as little-endian i32 slots, and the error string.
 (def xa-air-rt-w1d-pq-data ()
   (list (list 'data "rt_d_mldsa_zeta" "raw" (xa-air-rt-w1d-pq-i32-bytes (xa-air-rt-w1d-pq-mldsa-zetas) nil))
         (list 'data "rt_d_mlkem_zeta" "raw" (xa-air-rt-w1d-pq-i32-bytes (xa-air-rt-w1d-pq-mlkem-zetas) nil))
-        '(data "rt_d_pq_ntt_bad" "string" "i64-vec-ntt: invalid mode, offset or polynomial count\n")))
+        (list 'data "rt_d_pq_ntt_aux" "raw" (xa-air-rt-w1d-pq-i32-bytes (xa-air-rt-w1d-pq-aux-vals) nil))
+        (list 'data "rt_d_pq_mul_zeta" "raw"
+              (xa-air-rt-w1d-pq-i32-bytes (reverse (xa-air-rt-w1d-pq-mul-zetas (xa-air-rt-w1d-pq-mlkem-zetas) 0 nil)) nil))
+        '(data "rt_d_pq_ntt_bad" "string" "i64-vec-ntt: invalid mode, offset or polynomial count\n")
+        '(data "rt_d_pq_mul_bad" "string" "i64-vec-pqmul: invalid spec or polynomial index\n")))
 
 ;; Portable constant-time transforms over one 256-coefficient polynomial of raw i64 lanes at vp. Every loop bound,
 ;; index and twiddle depends only on public layer counters; the arithmetic is the exact sequence of the matching
@@ -1170,23 +1401,43 @@
             (store i64 p (shl (+ j 128) 3) (sar (- y (* (sext i64 (trunc i16 (* y 62209))) 3329)) 16)))
           (set! j (+ j 1)))))
 
-    ;; Transform n consecutive polynomials starting at raw lane address vp with mode 0..3, then sign-extend every
-    ;; output lane from bit 60 so the content always reads back as a fixnum (the identity on every in-range lane).
+  ))
+
+;; AVX2 NTT dispatch: the leaf's exact 32-bit lane arithmetic matches the scalar routines bit for bit while every input
+;; lane x satisfies -2^b <= x < 2^b (b = 30, 29, 15, 13 for modes 0..3; valid FIPS 203 / 204 operands always do). The
+;; leaf checks that range itself (OR-accumulated over all lanes, one branch on the aggregate) and returns 0 untouched
+;; otherwise; its outputs are sign-extended in-range lanes, so they need no fixnum normalization.
+(def- xa-air-rt-w1d-pq-ntt-hw ()
+  '(
+    ;; Transform n consecutive polynomials starting at raw lane address vp with mode 0..3 (AVX2 leaf when usable, else
+    ;; scalar), sign-extending every scalar output lane from bit 60 so the content always reads back as a fixnum (the
+    ;; identity on every in-range lane).
     (routine "rt_w1d_pq_ntt_run" ((vp i64) (mode i64) (n i64)) -> ()
       (attrs noguard)
       (let ((i i64 0)
-            (p ptr (i64->ptr vp))
-            (j i64 0))
+            (hw i64 (and (call "rt_w1d_pqc_hw_flags") 2)))
         (while (< i n)
-          (let ((q i64 (+ vp (shl i 11))))
-            (if (== mode 0) (call-void "rt_w1d_mldsa_ntt" q))
-            (if (== mode 1) (call-void "rt_w1d_mldsa_invntt" q))
-            (if (== mode 2) (call-void "rt_w1d_mlkem_ntt" q))
-            (if (== mode 3) (call-void "rt_w1d_mlkem_invntt" q)))
-          (set! i (+ i 1)))
-        (while (< j (shl n 8))
-          (store i64 p (shl j 3) (sar (shl (load i64 p (shl j 3)) 3) 3))
-          (set! j (+ j 1)))))
+          (let ((q i64 (+ vp (shl i 11)))
+                (done i64 0))
+            (if (!= hw 0) (set! done (call "rt_w1d_pq_ntt_hw" q mode)))
+            (if (== done 0)
+              (let ((p ptr (i64->ptr q))
+                    (j i64 0))
+                (if (== mode 0) (call-void "rt_w1d_mldsa_ntt" q))
+                (if (== mode 1) (call-void "rt_w1d_mldsa_invntt" q))
+                (if (== mode 2) (call-void "rt_w1d_mlkem_ntt" q))
+                (if (== mode 3) (call-void "rt_w1d_mlkem_invntt" q))
+                (while (< j 256)
+                  (store i64 p (shl j 3) (sar (shl (load i64 p (shl j 3)) 3) 3))
+                  (set! j (+ j 1))))))
+          (set! i (+ i 1)))))
+
+    ;; Transform the polynomial at q with `rt_ntt_avx2` and return 1, or return 0 for the scalar fallback.
+    (routine "rt_w1d_pq_ntt_hw" ((q i64) (mode i64)) -> (i64)
+      (attrs noguard)
+      (ret (call "rt_ntt_avx2" q mode
+             (if (< mode 2) (val->i64 (data "rt_d_mldsa_zeta")) (val->i64 (data "rt_d_mlkem_zeta")))
+             (val->i64 (data "rt_d_pq_ntt_aux")))))
   ))
 
 ;; `i64-vec-ntt` entrypoints: argument checks, the copying `rt_b_` form and the in-place `rt_fbip_` form.
@@ -1240,9 +1491,151 @@
       (ret v))
   ))
 
-;; Complete NTT routine list merged into `xa-air-rt-w1d-aead-routines`.
+;; NTT-domain products (`i64-vec-pqmul`): every i64 product and sum is wrapped to 61 bits (sar (shl x 3) 3) before each
+;; shift, so the results equal the wrapping fixnum arithmetic of exp.crypto_mldsa_ntt/product-at and the deferred
+;; BaseCaseMultiply of exp.crypto_mlkem_ntt/basemul-acc-at bit for bit on every input; loop bounds, offsets and twiddles
+;; are public.
+(def- xa-air-rt-w1d-pqmul-sw ()
+  '(
+    ;; ML-DSA pointwise product of the 256 lanes at ap and bp into dp: montgomery-reduce(a b), or with acc != 0
+    ;; reduce32(montgomery-reduce(a b) + d).
+    (routine "rt_w1d_pqmul_dsa" ((dp i64) (ap i64) (bp i64) (acc i64)) -> ()
+      (attrs noguard)
+      (let ((d ptr (i64->ptr dp))
+            (a ptr (i64->ptr ap))
+            (b ptr (i64->ptr bp))
+            (i i64 0))
+        (while (< i 2048)
+          (let* ((p i64 (* (load i64 a i) (load i64 b i)))
+                 (s i64 (- (xor (and p 4294967295) 2147483648) 2147483648))
+                 (t0 i64 (- (xor (and (* s 58728449) 4294967295) 2147483648) 2147483648))
+                 (m i64 (sar (sar (shl (- p (* t0 8380417)) 3) 3) 32)))
+            (if (== acc 0)
+              (store i64 d i m)
+              (let* ((x i64 (+ m (load i64 d i)))
+                     (q i64 (sar (sar (shl (+ x 4194304) 3) 3) 23)))
+                (store i64 d i (sar (shl (- x (* q 8380417)) 3) 3)))))
+          (set! i (+ i 8)))))
+
+    ;; ML-KEM BaseCaseMultiply accumulated over k terms (a term j at ap + j asb bytes, b term j at bp + 2048 j) into
+    ;; the 256 lanes at dp: per coefficient pair 2p with zeta z = +-zt[64 + p/2], r0 = mont(S00 + mont(S11) z) and
+    ;; r1 = mont(S01) over the raw product sums, as the deferred k = 1, 3, 4 kit paths compute them.
+    (routine "rt_w1d_pqmul_kem" ((dp i64) (ap i64) (bp i64) (k i64) (asb i64) (zt i64)) -> ()
+      (attrs noguard)
+      (let ((d ptr (i64->ptr dp))
+            (z ptr (i64->ptr zt))
+            (p i64 0))
+        (while (< p 128)
+          (let* ((zz i64 (sext i64 (load i32 z (shl (+ 64 (shr p 1)) 2))))
+                 (zv i64 (if (== (and p 1) 0) zz (- 0 zz)))
+                 (off i64 (shl p 4))
+                 (s00 i64 0)
+                 (s11 i64 0)
+                 (s01 i64 0)
+                 (j i64 0))
+            (while (< j k)
+              (let* ((aj ptr (i64->ptr (+ ap (+ (* j asb) off))))
+                     (bj ptr (i64->ptr (+ bp (+ (shl j 11) off))))
+                     (a0 i64 (load i64 aj 0))
+                     (a1 i64 (load i64 aj 8))
+                     (b0 i64 (load i64 bj 0))
+                     (b1 i64 (load i64 bj 8)))
+                (set! s00 (+ s00 (* a0 b0)))
+                (set! s11 (+ s11 (* a1 b1)))
+                (set! s01 (+ s01 (+ (* a0 b1) (* a1 b0)))))
+              (set! j (+ j 1)))
+            (let* ((x1 i64 (sar (shl s01 3) 3))
+                   (t1 i64 (- (xor (and (* x1 62209) 65535) 32768) 32768))
+                   (y i64 (sar (shl s11 3) 3))
+                   (ty i64 (- (xor (and (* y 62209) 65535) 32768) 32768))
+                   (my i64 (sar (sar (shl (- y (* ty 3329)) 3) 3) 16))
+                   (x0 i64 (sar (shl (+ s00 (* my zv)) 3) 3))
+                   (t0 i64 (- (xor (and (* x0 62209) 65535) 32768) 32768)))
+              (store i64 d off (sar (sar (shl (- x0 (* t0 3329)) 3) 3) 16))
+              (store i64 d (+ off 8) (sar (sar (shl (- x1 (* t1 3329)) 3) 3) 16))))
+          (set! p (+ p 1)))))
+
+    ;; Run spec (mode bits 0-1, k bits 2-4, polynomial indices o, ao, as, bo in bits 5, 13, 21, 29, 8 bits each) on
+    ;; the raw lane bases dl, al, bl of the destination and operand vectors.
+    ;; The AVX2 leaf `rt_pqmul_avx2` runs first when the PQC flags allow it; it declines (returns 0, d untouched) when
+    ;; an operand lane is outside its exact range, and the scalar routine runs instead.
+    (routine "rt_w1d_pqmul_run" ((dl i64) (al i64) (bl i64) (spec i64)) -> ()
+      (attrs noguard)
+      (let ((mode i64 (and spec 3))
+            (k i64 (and (shr spec 2) 7))
+            (asb i64 (shl (and (shr spec 21) 255) 11))
+            (dp i64 (+ dl (shl (and (shr spec 5) 255) 11)))
+            (ap i64 (+ al (shl (and (shr spec 13) 255) 11)))
+            (bp i64 (+ bl (shl (and (shr spec 29) 255) 11)))
+            (done i64 0))
+        (if (!= (and (call "rt_w1d_pqc_hw_flags") 2) 0)
+          (set! done (call "rt_pqmul_avx2" dp ap bp (if (< mode 2) mode (or 2 (shl k 2))) asb
+                       (val->i64 (data "rt_d_pq_mul_zeta")))))
+        (if (== done 0)
+          (if (< mode 2)
+            (call-void "rt_w1d_pqmul_dsa" dp ap bp mode)
+            (call-void "rt_w1d_pqmul_kem" dp ap bp k asb (val->i64 (data "rt_d_mlkem_zeta")))))))
+  ))
+
+;; `i64-vec-pqmul` entrypoints: argument checks, the copying `rt_b_` form and the in-place `rt_fbip_` form.
+(def- xa-air-rt-w1d-pqmul-builtins ()
+  '(
+    ;; 1 when d, a, b are i64-vecs, spec a fixnum in [0, 2^37) with mode 0..2 (k 1..7 for mode 2) and every
+    ;; addressed polynomial inside its vector; otherwise raises and returns 0.
+    (routine "rt_w1d_pqmul_chk" ((d val) (a val) (b val) (spec val)) -> (i64)
+      (let ((wd i64 (val->i64 d))
+            (wa i64 (val->i64 a))
+            (wb i64 (val->i64 b))
+            (ws i64 (val->i64 spec)))
+        (if (or (!= (and wd 7) 5) (!= (and (load i64 (i64->ptr wd) -5) 248) 136))
+          (progn (call-void "rt_err_not_i64v" wd) (ret 0)))
+        (if (or (!= (and wa 7) 5) (!= (and (load i64 (i64->ptr wa) -5) 248) 136))
+          (progn (call-void "rt_err_not_i64v" wa) (ret 0)))
+        (if (or (!= (and wb 7) 5) (!= (and (load i64 (i64->ptr wb) -5) 248) 136))
+          (progn (call-void "rt_err_not_i64v" wb) (ret 0)))
+        (if (!= (and ws 7) 0) (progn (call-void "rt_err_not_num") (ret 0)))
+        (let* ((sp i64 (sar ws 3))
+               (mode i64 (and sp 3))
+               (k i64 (if (< mode 2) 1 (and (shr sp 2) 7)))
+               (o i64 (shl (and (shr sp 5) 255) 8))
+               (ao i64 (shl (and (shr sp 13) 255) 8))
+               (as i64 (shl (and (shr sp 21) 255) 8))
+               (bo i64 (shl (and (shr sp 29) 255) 8)))
+          (if (or (u> sp 137438953471) (or (== mode 3) (== k 0)))
+            (progn (call-void "rt_fatal_str" (data "rt_d_pq_mul_bad")) (ret 0)))
+          (if (or (u> (+ o 256) (load i64 (i64->ptr wd) 3))
+                  (or (u> (+ ao (+ (* (- k 1) as) 256)) (load i64 (i64->ptr wa) 3))
+                      (u> (+ bo (shl k 8)) (load i64 (i64->ptr wb) 3))))
+            (progn (call-void "rt_fatal_str" (data "rt_d_pq_mul_bad")) (ret 0)))
+          (ret 1))))
+
+    ;; `(i64-vec-pqmul d a b spec)` -> a copy of d with its addressed polynomial replaced by the NTT-domain product
+    ;; (spec mode 0 ML-DSA pointwise, 1 ML-DSA pointwise accumulate, 2 ML-KEM BaseCaseMultiply over k terms).
+    (routine "rt_b_i64_vec_pqmul" ((d val) (a val) (b val) (spec val)) -> (val)
+      (if (== (call "rt_w1d_pqmul_chk" d a b spec) 0) (ret (nil)))
+      (if (== (tc-load sandbox) 2) (call-void "rt_w1d_sb_charge" 64))
+      (let* ((cnt i64 (load i64 (i64->ptr (val->i64 d)) 3))
+             (totb i64 (+ 16 (shl cnt 3)))
+             (pc i64 (call "rt_alloc" totb)))
+        (memcpy (i64->ptr pc) (i64->ptr (- (val->i64 d) 5)) totb)
+        (store i64 (i64->ptr pc) 0 (and (load i64 (i64->ptr (- (val->i64 d) 5)) 0) -5))
+        (call-void "rt_w1d_pqmul_run" (+ pc 16) (+ (val->i64 a) 11) (+ (val->i64 b) 11) (sar (val->i64 spec) 3))
+        (ret (i64->val (or pc 5)))))
+
+    ;; In-place `i64-vec-pqmul` on a uniquely owned, writable d; otherwise the copying form.
+    (routine "rt_fbip_i64_vec_pqmul" ((d val) (a val) (b val) (spec val)) -> (val)
+      (if (== (call "rt_w1d_i64v_inplace" d) 0) (tailcall "rt_b_i64_vec_pqmul" d a b spec))
+      (if (== (call "rt_w1d_pqmul_chk" d a b spec) 0) (ret (nil)))
+      (call-void "rt_w1d_pqmul_run" (+ (val->i64 d) 11) (+ (val->i64 a) 11) (+ (val->i64 b) 11) (sar (val->i64 spec) 3))
+      (ret d))
+  ))
+
+;; Complete NTT and NTT-domain product routine list merged into `xa-air-rt-w1d-aead-routines`.
 (def xa-air-rt-w1d-pq-ntt-routines ()
-  (xa-append-fast (xa-air-rt-w1d-pq-ntt-sw) (xa-air-rt-w1d-pq-ntt-builtins)))
+  (xa-append-fast (xa-air-rt-w1d-pq-ntt-sw)
+    (xa-append-fast (xa-air-rt-w1d-pq-ntt-hw)
+      (xa-append-fast (xa-air-rt-w1d-pq-ntt-builtins)
+        (xa-append-fast (xa-air-rt-w1d-pqmul-sw) (xa-air-rt-w1d-pqmul-builtins))))))
 
 ;;; ----------------------------------------------------------------------------
 ;;; 6. SHA-512 / SHA-384 builtins (FIPS 180-4)
@@ -1418,7 +1811,7 @@
 (def xa-air-rt-w1d-sha512-routines ()
   (cons (xa-air-rt-w1d-sha512-block-routine) (xa-air-rt-w1d-sha512-drivers)))
 
-;; Portable stubs for the 7 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
+;; Portable stubs for the 12 x86-64 HW leaf labels on targets without hand-written leaves (Apple, WASM, Windows).
 (def xa-air-rt-w1d-aead-nonx64-stubs ()
   '(
     (routine "rt_sha512_hw_probe" ((dummy i64)) -> (i64) (attrs noguard) (ret 1))
@@ -1428,6 +1821,11 @@
     (routine "rt_aead_aes128_gcm_hw" ((ctx i64)) -> (i64) (attrs noguard) (ret 0))
     (routine "rt_aead_aes256_gcm_hw" ((ctx i64)) -> (i64) (attrs noguard) (ret 0))
     (routine "rt_aead_chacha20_avx2" ((ctx i64)) -> (i64) (attrs noguard) (ret 0))
+    (routine "rt_pqc_hw_probe" ((dummy i64)) -> (i64) (attrs noguard) (ret 1))
+    (routine "rt_keccak4x_hw" ((stp i64) (rcp i64)) -> (i64) (attrs noguard) (ret 0))
+    (routine "rt_keccak1x_hw" ((stp i64) (rcp i64)) -> (i64) (attrs noguard) (ret 0))
+    (routine "rt_ntt_avx2" ((vp i64) (mode i64) (zt i64) (aux i64)) -> (i64) (attrs noguard) (ret 0))
+    (routine "rt_pqmul_avx2" ((dp i64) (ap i64) (bp i64) (ctl i64) (asb i64) (zt i64)) -> (i64) (attrs noguard) (ret 0))
   ))
 
 ;; Linux AArch64 HW leaf stubs: the `a64-aead-hw` attribute makes the AArch64 backend replace each body with the
@@ -1444,6 +1842,11 @@
     (routine "rt_aead_aes128_gcm_hw" ((ctx i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 0))
     (routine "rt_aead_aes256_gcm_hw" ((ctx i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 0))
     (routine "rt_aead_chacha20_avx2" ((ctx i64)) -> (i64) (attrs noguard noinline a64-aead-hw) (ret 0))
+    (routine "rt_pqc_hw_probe" ((dummy i64)) -> (i64) (attrs noguard) (ret 1))
+    (routine "rt_keccak4x_hw" ((stp i64) (rcp i64)) -> (i64) (attrs noguard) (ret 0))
+    (routine "rt_keccak1x_hw" ((stp i64) (rcp i64)) -> (i64) (attrs noguard) (ret 0))
+    (routine "rt_ntt_avx2" ((vp i64) (mode i64) (zt i64) (aux i64)) -> (i64) (attrs noguard) (ret 0))
+    (routine "rt_pqmul_avx2" ((dp i64) (ap i64) (bp i64) (ctl i64) (asb i64) (zt i64)) -> (i64) (attrs noguard) (ret 0))
   ))
 
 ;; Complete AEAD routine list merged into `xa-air-rt-w1d-routines`.

@@ -292,9 +292,14 @@ func xaAirRtAddTrampLbls(m any) any {
 	__th_18 := xaSbPut("rt_aead_chacha20_avx2", []any{"rt_aead_chacha20_avx2", nil, 1}, __th_17)
 	__th_19 := xaSbPut("rt_sha512_hw_probe", []any{"rt_sha512_hw_probe", nil, 1}, __th_18)
 	__th_20 := xaSbPut("rt_sha512_blocks_hw", []any{"rt_sha512_blocks_hw", nil, 4}, __th_19)
-	__th_21 := xaSbPut("rt_ffi_bmi2_probe", []any{"rt_ffi_bmi2_probe", nil, 1}, __th_20)
-	__th_22 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"rt_ffi_leb128_dec_bmi2", nil, 5}, __th_21)
-	return xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"rt_ffi_leb128_enc_bmi2", nil, 5}, __th_22)
+	__th_21 := xaSbPut("rt_pqc_hw_probe", []any{"rt_pqc_hw_probe", nil, 1}, __th_20)
+	__th_22 := xaSbPut("rt_keccak4x_hw", []any{"rt_keccak4x_hw", nil, 2}, __th_21)
+	__th_23 := xaSbPut("rt_keccak1x_hw", []any{"rt_keccak1x_hw", nil, 2}, __th_22)
+	__th_24 := xaSbPut("rt_pqmul_avx2", []any{"rt_pqmul_avx2", nil, 6}, __th_23)
+	__th_25 := xaSbPut("rt_ntt_avx2", []any{"rt_ntt_avx2", nil, 4}, __th_24)
+	__th_26 := xaSbPut("rt_ffi_bmi2_probe", []any{"rt_ffi_bmi2_probe", nil, 1}, __th_25)
+	__th_27 := xaSbPut("rt_ffi_leb128_dec_bmi2", []any{"rt_ffi_leb128_dec_bmi2", nil, 5}, __th_26)
+	return xaSbPut("rt_ffi_leb128_enc_bmi2", []any{"rt_ffi_leb128_enc_bmi2", nil, 5}, __th_27)
 }
 
 // True when `target` uses x86-64 SysV ABI (where hand-assembled AEAD HW leaves are linked in `xa_comp_mod_m4b`).
@@ -850,6 +855,9 @@ func xaAirRtBcloTable() any {
 			[]any{"bytes_keccak_absorb", 3},
 			[]any{"bytes_keccak_sponge", 4},
 			[]any{"i64_vec_ntt", 4},
+			[]any{"bytes_keccak_f1600_4x", 1},
+			[]any{"bytes_keccak_xof4x", 4},
+			[]any{"i64_vec_pqmul", 4},
 			[]any{"strbuf_push_f64", 2},
 			[]any{"strbuf_push_f32", 2},
 			[]any{"f64_to_bits", 1},
@@ -2269,6 +2277,11 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_aead_chacha20_avx2",
 		"rt_sha512_hw_probe",
 		"rt_sha512_blocks_hw",
+		"rt_pqc_hw_probe",
+		"rt_keccak4x_hw",
+		"rt_keccak1x_hw",
+		"rt_ntt_avx2",
+		"rt_pqmul_avx2",
 		"rt_cons_slow",
 		"rt_f64_xmm0_to_int",
 		"rt_bytes_notstr",

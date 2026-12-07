@@ -1085,7 +1085,7 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 		((argc == 10) && alEqual(bn, "f32-vec-rng-select")) ||
 		((argc == 10) && alEqual(bn, "f32-beam-step")) ||
 		((argc == 10) && alEqual(bn, "f32-beam-search")) ||
-		((argc == 4) && alEqual(bn, "i64-vec-ntt"))) {
+		((argc == 4) && (alEqual(bn, "i64-vec-ntt") || alEqual(bn, "i64-vec-pqmul")))) {
 		return 0
 	} else {
 		return -1
@@ -1093,11 +1093,11 @@ func xaAirLRoUpdIdx(bn any, argc any) any {
 }
 
 // Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-// `i64-vec-ntt`, else f64-vec.
+// `i64-vec-ntt` and `i64-vec-pqmul`, else f64-vec.
 func xaAirLRoUpdBase(bn any) any {
 	if alEqual(bn, "f32-vec-rng-select") {
 		return "i32-vec"
-	} else if alEqual(bn, "i64-vec-ntt") {
+	} else if (alEqual(bn, "i64-vec-ntt") || alEqual(bn, "i64-vec-pqmul")) {
 		return "i64-vec"
 	} else {
 		return "f64-vec"

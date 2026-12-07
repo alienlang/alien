@@ -569,8 +569,7 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                                                 (Rtn =:= "rt_b_i64_vec_from_list") orelse
                                                                                 (Rtn =:= "rt_b_i64_vec_set") orelse
                                                                                 (Rtn =:= "rt_fbip_i64_vec_set") orelse
-                                                                                (Rtn =:= "rt_b_i64_vec_ntt") orelse
-                                                                                (Rtn =:= "rt_fbip_i64_vec_ntt") orelse
+                                                                                al_truthy(xa_word_ntt_rt_p(Rtn)) orelse
                                                                                 (Rtn =:= "rt_b_fd_mmap_read_i64_vec") orelse
                                                                                 (Rtn =:= "rt_b_bytes_to_i64_vec") orelse
                                                                                 (Rtn =:= "rt_b_i32_vec_hist")) of
