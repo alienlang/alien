@@ -4138,29 +4138,38 @@ xa_air_ra_remat_f64_p(Op, Dsts, Args, Tname) ->
                                                                 true ->
                                                                     case (al_car(al_car(Args)) =:= 'imm-type') of
                                                                         true ->
-                                                                            begin
-                                                                                B = al_nth(1, Args),
-                                                                                case (is_list(B) andalso B =/= []) of
-                                                                                    true ->
-                                                                                        case (al_car(B) =:= 'imm-i') of
-                                                                                            true ->
-                                                                                                case al_pairp(al_cdr(B)) of
+                                                                            case al_pairp(al_cdr(al_car(Args))) of
+                                                                                true ->
+                                                                                    case (al_str(al_nth(1, al_car(Args))) =:= "f64") of
+                                                                                        true ->
+                                                                                            begin
+                                                                                                B = al_nth(1, Args),
+                                                                                                case (is_list(B) andalso B =/= []) of
                                                                                                     true ->
-                                                                                                        begin
-                                                                                                            Bits = al_nth(1, B),
-                                                                                                            ((Bits =:= 0) orelse
-                                                                                                                ((Tname =:= "aarch64") andalso
-                                                                                                                    is_number(Bits) andalso
-                                                                                                                    (not is_float(Bits)) andalso
-                                                                                                                    (Bits >= 0) andalso
-                                                                                                                    (xa_be_a64_fmov_imm8(Bits) >= 0)))
+                                                                                                        case (al_car(B) =:= 'imm-i') of
+                                                                                                            true ->
+                                                                                                                case al_pairp(al_cdr(B)) of
+                                                                                                                    true ->
+                                                                                                                        begin
+                                                                                                                            Bits = al_nth(1, B),
+                                                                                                                            ((Bits =:= 0) orelse
+                                                                                                                                ((Tname =:= "aarch64") andalso
+                                                                                                                                    is_number(Bits) andalso
+                                                                                                                                    (not is_float(Bits)) andalso
+                                                                                                                                    (Bits >= 0) andalso
+                                                                                                                                    (Bits < (4294967296 * 4294967296)) andalso
+                                                                                                                                    (xa_be_a64_fmov_imm8(Bits) >= 0)))
+                                                                                                                        end;
+                                                                                                                    false -> nil
+                                                                                                                end;
+                                                                                                            false -> nil
                                                                                                         end;
                                                                                                     false -> nil
-                                                                                                end;
-                                                                                            false -> nil
-                                                                                        end;
-                                                                                    false -> nil
-                                                                                end
+                                                                                                end
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
                                                                             end;
                                                                         false -> nil
                                                                     end;
@@ -4388,18 +4397,22 @@ xa_air_ra_bs_lc_same_p(Rm, A, B) ->
     (is_list(La) andalso (La =:= maps:get(xa_air_ra_vmap_get(Vmap, B), Lm, nil))).
 
 %% One target's loop-coalescing check of the backend allocation `rm` of a fixture: the post-RA checker accepts it,
-%% the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
+%% the allocator sees the loop, the hot loop blocks need at most `max-movs` register moves and (when `a` is a name) vregs `a` and `b` share a register.
 xa_air_ra_bs_lc_ok_p(Rm, Target, MaxMovs, A, B) ->
     Mfn = al_nth(0, al_nth(1, Rm)),
     Res = al_nth(2, Rm),
     case (not al_null(al_car(xa_air_ra_check_result(Mfn, Target, Res)))) of
         true ->
-            case (al_nth(1, xa_air_ra_loop_stats_res(Mfn, Res, xa_air_ra_ls_fw(Rm, Target))) =< MaxMovs) of
+            case (not al_null(xa_air_ra_loop_depths(xa_air_ra_res_order(Res), al_at(Mfn, 3)))) of
                 true ->
-                    case (A =:= nil orelse A =:= []) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            xa_air_ra_bs_lc_same_p(Rm, A, B)
+                    case (al_nth(1, xa_air_ra_loop_stats_res(Mfn, Res, xa_air_ra_ls_fw(Rm, Target))) =< MaxMovs) of
+                        true ->
+                            case (A =:= nil orelse A =:= []) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    xa_air_ra_bs_lc_same_p(Rm, A, B)
+                            end;
+                        false -> nil
                     end;
                 false -> nil
             end;
@@ -4648,7 +4661,8 @@ xa_air_ra_ls_n_slots(Vregs, I, N, LocMap, Acc) ->
             )
     end.
 
-%% Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`:
+%% Statistics `(edge-movs loop-movs loop-slot-refs slots callee-saves frame-bytes wcost)` of allocation `res` of `mfn`
+%% (MIR-level estimates: an instruction may count both a copy and a constraint move, and an operand per reference):
 %% all edge-copy moves; the register moves inside hot loop blocks (their outgoing edge copies, unmet fixed and tied
 %% constraints and re-typing copies between two registers); the stack-slot operand references there (reloads and spill
 %% stores); the stack-slot vregs; the callee-saved registers saved; the frame size; the weighted cost xa-air-ra-ls-wcost
@@ -4702,36 +4716,29 @@ xa_air_ra_loop_stats_forms(Forms, Tx, Ta, Acc) ->
                 al_cdr(Forms),
                 Tx,
                 Ta,
-                case al_truthy(al_car(Pr)) of
-                    true -> al_cons(xa_air_ra_loop_stats_fn(al_cdr(Pr), Tx, Ta), Acc);
-                    false -> Acc
-                end
+                al_cons(case al_truthy(al_car(Pr)) of
+                    true -> xa_air_ra_loop_stats_fn(al_cdr(Pr), Tx, Ta);
+                    false -> [xa_air_ident_str(al_nth(1, al_car(Forms))), error, al_cdr(Pr)]
+                end, Acc)
             );
             false -> xa_air_ra_loop_stats_forms(al_cdr(Forms), Tx, Ta, Acc)
         end
     end.
 
 %% `--call xa-air-ra-loop-stats --aln-file-arg <air-l>`: per-function loop allocation statistics of an AIR-L module
-%% dump (`alien --emit-air-l`), one `(name (x64 ...) (a64 ...))` entry each (fields as xa-air-ra-loop-stats-res).
+%% dump (`alien --emit-air-l`, or bare `func` forms), one `(name (x64 ...) (a64 ...))` entry each (fields as
+%% xa-air-ra-loop-stats-res), or `(name error msg)` for a function that does not parse.
 xa_air_ra_loop_stats(Forms) ->
-    Mod = case ((is_list(Forms) andalso Forms =/= []) andalso
+    Fs = case ((is_list(Forms) andalso Forms =/= []) andalso
         al_pairp(al_car(Forms)) andalso
         (xa_air_ident_str(al_car(al_car(Forms))) =:= "air-module")) of
-        true -> al_car(Forms);
+        true -> al_cdr(al_car(Forms));
         false -> case (is_list(Forms) andalso Forms =/= []) of
             true -> Forms;
             false -> nil
         end
     end,
-    xa_air_ra_loop_stats_forms(
-        case (Mod =:= nil orelse Mod =:= []) of
-            true -> nil;
-            false -> al_cdr(Mod)
-        end,
-        xa_air_ra_target_x64(),
-        xa_air_ra_target_a64(),
-        nil
-    ).
+    xa_air_ra_loop_stats_forms(Fs, xa_air_ra_target_x64(), xa_air_ra_target_a64(), nil).
 
 %% Alien semantics helpers
 
