@@ -457,6 +457,27 @@
       (let ((line (cat (if (null names) "end" (car names)) " " (str (- addr 4194304)) "\n")))
         (if (null names) (cat acc line) (xa-os-kvm-bound-offsets (cdr names) tbl addr end (cat acc line)))))))
 
+;; Builds the authoritative routine map (`name offset` per routine, emission order) from the assembled labels.
+(def xa-os-kvm-map-text (names tbl acc)
+  (if (null names)
+    acc
+    (xa-os-kvm-map-text (cdr names) tbl
+      (cat acc (car names) " " (str (- (xa-lbl-get-val (cat "xfn_" (car names)) tbl) 4194304)) "\n"))))
+
+;; Emits one `.globl`/`.type`/`.set` stanza per routine, binding each name to its map offset inside the blob.
+(def xa-os-kvm-wrapper-syms (names tbl acc)
+  (if (null names)
+    acc
+    (let ((name (car names)))
+      (xa-os-kvm-wrapper-syms (cdr names) tbl
+        (cat acc ".globl " name "\n.type " name ", @function\n.set " name ", .Lk1_aos_blob + "
+             (str (- (xa-lbl-get-val (cat "xfn_" name) tbl) 4194304)) "\n")))))
+
+;; Assembler wrapper exporting every verified routine as a C-callable symbol over the unmodified aos.elf bytes.
+(def xa-os-kvm-wrapper-text (names tbl)
+  (cat ".section .k1_aos,\"ax\",@progbits\n.p2align 12\n.Lk1_aos_blob:\n.incbin \"aos.elf\"\n"
+       (xa-os-kvm-wrapper-syms names tbl "") ".section .note.GNU-stack,\"\",@progbits\n"))
+
 ;; Writes only a private candidate; the benchmark driver verifies both MIRs and binds bytes before publication.
 (def xa-os-kvm-stage (dir mode) !fs-rw
   (let* ((routines (xa-os-kvm-routines))
@@ -476,6 +497,8 @@
     (xa-os-s-dump-a64-mir m-a64 labels (cat dir "/aos-a64.mir"))
     (xa-write-elf-raw (cat dir "/aos.elf") (cons (nth 1 core) (car core)))
     (write-file (cat dir "/offsets.txt") (xa-os-kvm-offset-text names core))
+    (write-file (cat dir "/aos.elf.map") (xa-os-kvm-map-text names (nth 4 core) ""))
+    (write-file (cat dir "/aos.S") (xa-os-kvm-wrapper-text names (nth 4 core)))
     "ok"))
 
 ;; Reads exactly one verified dump form of the expected architecture.
@@ -521,6 +544,10 @@
       (error "K1 candidate ELF differs from verified x86-64 MIR"))
     (if (not (equal (read-file (cat dir "/offsets.txt")) (xa-os-kvm-offset-text names core)))
       (error "K1 candidate offsets differ from verified x86-64 MIR"))
+    (if (not (equal (read-file (cat dir "/aos.elf.map")) (xa-os-kvm-map-text names (nth 4 core) "")))
+      (error "K1 candidate routine map differs from verified x86-64 MIR"))
+    (if (not (equal (read-file (cat dir "/aos.S")) (xa-os-kvm-wrapper-text names (nth 4 core))))
+      (error "K1 candidate export wrapper differs from verified x86-64 MIR"))
     (if (not (sys-unlink check)) (error "cannot remove K1 re-encoding scratch file"))
     "ok"))
 
