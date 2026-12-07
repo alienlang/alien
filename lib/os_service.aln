@@ -102,15 +102,24 @@
   ;; ABI form of boot over manifest text: `#(svc status response-json)`; identical inputs before any
   ;; accepted request replay the stored response, any other call after boot is `-6`.
   (def os-service-k-boot ((svc (map str any)) (boot-id i64) (flags i64) (man-text str)) -> (vec any)
-    (let ((key (cat (str boot-id) "|" (str flags) "|" man-text)))
-      (cond ((and (os-service-booted-p svc) (equal key (get svc "boot_key")) (fx= (get svc "last_req_id") -1))
-             (vec svc 0 (get svc "boot_resp")))
-            ((os-service-booted-p svc) (vec svc -6 ""))
-            (t (let ((pm (if (equal man-text "") (cons t nil) (json/parse-unique man-text))))
-                 (if (not (car pm)) (vec svc -1 (json/stringify (map "ok" (json/json-false) "error" "ERR_ARG: manifest is not valid JSON")))
-                   (let ((b (os-service-boot boot-id flags (cdr pm))))
-                     (vec (if (os-service-booted-p (at b 0)) (put (at b 0) "boot_key" key) svc)
-                          (if (os-service-booted-p (at b 0)) 0 -1) (at b 1)))))))))
+    ;; 32 MiB covers the 4 MiB VFS quota even at six bytes per JSON-escaped byte, plus paths and topology.
+    (cond ((fx> (len man-text) 33554432)
+           (if (os-service-booted-p svc) (vec svc -6 "") (boot-reject svc "ERR_SIZE" "manifest exceeds 32 MiB")))
+          (t
+           (let ((key (cat (str boot-id) "|" (str flags) "|" man-text)))
+             (cond ((and (os-service-booted-p svc) (equal key (get svc "boot_key")) (fx= (get svc "last_req_id") -1))
+                    (vec svc 0 (get svc "boot_resp")))
+                   ((os-service-booted-p svc) (vec svc -6 ""))
+                   (t (let ((pm (if (equal man-text "") (cons t nil) (json/parse-unique man-text))))
+                        (if (not (car pm)) (boot-reject svc "ERR_ARG" "manifest is not valid JSON")
+                          (let ((b (os-service-boot boot-id flags (cdr pm))))
+                            (if (os-service-booted-p (at b 0))
+                              (vec (put (at b 0) "boot_key" key) 0 (at b 1))
+                              (vec svc -1 (at b 1))))))))))))
+
+  ;; Keep a failed boot retryable and use the normal response envelope for its error.
+  (def- boot-reject ((svc (map str any)) (code str) (detail str)) -> (vec any)
+    (vec svc -1 (json/stringify (map "ok" (json/json-false) "error" (y/os-err code detail)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Request decoding
@@ -123,15 +132,11 @@
         (vec nil)
         (let ((id (get m "req_id")) (pm (get m "principal")) (op (get m "op")) (args (get m "args")))
           (if (and (y/os-ctr-p id) (mapp pm) (fx= (map-len pm) 3) (y/os-ctr-p (get-or pm "boot_id" nil))
-                   (stringp (get-or pm "dom" nil)) (y/os-ctr-p (get-or pm "gen" nil)) (stringp op) (fx<= (len op) 64) (vecp args))
-            (vec t id (y/make-principal (get pm "boot_id") (get pm "dom") (get pm "gen")) op (json-args (y/os-vec-list args) nil))
+                   (stringp (get-or pm "dom" nil)) (fx<= (len (get pm "dom")) 64)
+                   (y/os-ctr-p (get-or pm "gen" nil)) (stringp op) (fx<= (len op) 64) (vecp args))
+            ;; Handlers validate arity and types. Preserve JSON null as distinct from false.
+            (vec t id (y/make-principal (get pm "boot_id") (get pm "dom") (get pm "gen")) op args)
             (vec nil))))))
-
-  ;; Map JSON sentinels in arguments to Alien values (true -> t, false/null -> nil).
-  (def- json-args ((xs (list any)) (acc (list any))) -> (vec any)
-    (if (null xs) (apply vec (reverse acc))
-      (let ((x (car xs)))
-        (json-args (cdr xs) (cons (cond ((json/json-true-p x) t) ((or (json/json-false-p x) (json/json-null-p x)) nil) (t x)) acc)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Service-boundary ops: reboot and snapshot
@@ -240,20 +245,34 @@
                        (map "endpoint" endpoint "ok" ok "json" resp))))
       (put (put svc "responses" resps) "order" (if evict (r/ref-vec-drop-first order) order))))
 
-  ;; Exec one request: `#(svc status)` (status = committed req_id, or a negative pre-commit code).
+  ;; Serialize before publishing kernel state; a reported codec error commits only the ID and error.
+  (def- exec-decoded ((svc (map str any)) (endpoint str) (text str) (d (vec any))) -> (vec any)
+    (let* ((id (at d 1)) (base (put (put svc "last_req_id" id) "last_req_text" text))
+           (r (run-op base (at d 2) (at d 3) (at d 4)))
+           (ok (at r 1)) (resp (json/try-stringify-at-depth
+                                 (map "req_id" id "ok" (if ok (json/json-true) (json/json-false))
+                                      (if ok "output" "error") (payload-json (at d 3) ok (at r 2))
+                                      "effects" (os-service-to-json (at r 3))) 0)))
+      (vec (if (car resp)
+             (store (at r 0) id endpoint ok (cdr resp))
+             (store base id endpoint nil (cat "{\"req_id\":" (str id)
+                                            ",\"ok\":false,\"error\":\"ERR_STATE: response encoding failed\",\"effects\":[]}")))
+           id)))
+
+  ;; Exec one request: `#(svc status)`. Only the latest ID can replay, from its submitting endpoint.
+  ;; Same latest ID with different bytes or endpoint returns -4; older IDs return -2 even after eviction.
+  ;; Wire fs_write requires a JSON boolean for create; JSON null is not false.
   (def os-service-exec ((svc (map str any)) (endpoint str) (text str)) -> (vec any)
-    (cond ((not (os-service-booted-p svc)) (vec svc -5))
-          ((fx> (len text) 524288) (vec svc -3))
-          (t (let ((d (decode text)))
-               (cond ((not (at d 0)) (vec svc -1))
-                     ((and (fx= (at d 1) (get svc "last_req_id")) (equal text (get svc "last_req_text"))) (vec svc (at d 1)))
-                     ((fx= (at d 1) (get svc "last_req_id")) (vec svc -4))
-                     ((fx< (at d 1) (get svc "last_req_id")) (vec svc -2))
-                     (t (let* ((id (at d 1)) (r (run-op (put (put svc "last_req_id" id) "last_req_text" text) (at d 2) (at d 3) (at d 4)))
-                               (resp (json/stringify (map "req_id" id "ok" (if (at r 1) (json/json-true) (json/json-false))
-                                                          (if (at r 1) "output" "error") (payload-json (at d 3) (at r 1) (at r 2))
-                                                          "effects" (os-service-to-json (at r 3))))))
-                          (vec (store (at r 0) id endpoint (at r 1) resp) id))))))))
+    (let ((last (get svc "last_req_id")))
+      (cond ((not (os-service-booted-p svc)) (vec svc -5))
+            ((fx> (len text) 524288) (vec svc -3))
+            ((and (fx>= last 0) (equal text (get svc "last_req_text")))
+             (vec svc (if (endpoint-response svc last endpoint) last -4)))
+            (t (let ((d (decode text)))
+                 (cond ((not (at d 0)) (vec svc -1))
+                       ((fx= (at d 1) last) (vec svc -4))
+                       ((fx< (at d 1) last) (vec svc -2))
+                       (t (exec-decoded svc endpoint text d))))))))
 
   ;; Look up a response only for its submitting endpoint, shared by reads and principal refreshes.
   (def- endpoint-response ((svc (map str any)) (id i64) (endpoint str)) -> (? (map str any))
@@ -272,7 +291,9 @@
   ;; Fold requests.
   (def- svc-run-loop ((svc (map str any)) (reqs (list any)) (acc (list i64))) -> (vec any)
     (if (null reqs) (vec svc (reverse acc))
-      (let ((r (os-service-exec svc (at (car reqs) 0) (at (car reqs) 1))))
+      (let* ((req (car reqs))
+             (r (if (and (vecp req) (fx= (len req) 2) (stringp (at req 0)) (stringp (at req 1)))
+                  (os-service-exec svc (at req 0) (at req 1)) (vec svc -1))))
         (svc-run-loop (at r 0) (cdr reqs) (cons (at r 1) acc)))))
 
   ;; ---------------------------------------------------------------------------
@@ -301,11 +322,20 @@
   (def os-broker-submit ((b (map str any)) (endpoint str) (op str) (args (vec any))) -> (vec any)
     (let ((pm (os-broker-principal b endpoint)) (id (get b "next")))
       (if (or (null pm) (fx< id 0)) (vec b -1 -1)
-        (let* ((args1 (if (equal op "reboot") (vec (fx+ (get (os-service-kst (get b "svc")) "boot_id") 1)) args))
-               (text (json/stringify (map "req_id" id "principal" pm "op" op "args" (os-service-to-json args1))))
-               (r (os-service-exec (get b "svc") endpoint text))
-               (b1 (put (put b "svc" (at r 0)) "next" (y/os-ctr-next id))))
-          (vec (refresh b1 endpoint op args1 (at r 1)) (at r 1) id)))))
+        (let* ((args1 (broker-args b op args))
+               (text (json/try-stringify-at-depth
+                       (map "req_id" id "principal" pm "op" op "args" (os-service-to-json args1)) 0)))
+          (if (not (car text)) (vec b -1 -1)
+            (let* ((r (os-service-exec (get b "svc") endpoint (cdr text)))
+                   (b1 (put (put b "svc" (at r 0)) "next" (y/os-ctr-next id))))
+              (vec (refresh b1 endpoint op args1 (at r 1)) (at r 1) id)))))))
+
+  ;; The broker owns reboot IDs and encodes a native nil create flag without changing the caller's vector.
+  (def- broker-args ((b (map str any)) (op str) (args (vec any))) -> (vec any)
+    (cond ((equal op "reboot") (vec (fx+ (get (os-service-kst (get b "svc")) "boot_id") 1)))
+          ((and (equal op "fs_write") (fx= (len args) 6) (null (at args 5)))
+           (vec (at args 0) (at args 1) (at args 2) (at args 3) (at args 4) (json/json-false)))
+          (t args)))
 
   ;; Refresh principals from kernel state only after a committed, successful lifecycle operation.
   (def- refresh ((b (map str any)) (endpoint str) (op str) (args (vec any)) (id i64)) -> (map str any)
