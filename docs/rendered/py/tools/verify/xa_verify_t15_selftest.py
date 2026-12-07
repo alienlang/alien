@@ -424,9 +424,10 @@ def xan_st_t15_traits_records():
         if al_truthy(head(gr))
         else None
     )
-    return xan_st_report(
+    ok15 = xan_st_report(
         "t15-traits-records",
         ok,
         (("positive suite failed: " + str(tail(gr))) if (not al_truthy(head(gr))) else (("negative suite failed: " + str(tail(br))) if (not al_truthy(head(br))) else (("counted record positive failed: " + str(tail(cnt))) if (not al_truthy(head(cnt))) else (("counted trait positive failed: " + str(tail(cnt2))) if (not al_truthy(head(cnt2))) else ("an unsound literal-get fold was certified as equivalent" if al_truthy(head(eqb)) else ("positive=" + str(tail(gr)) + " rejected=" + str(tail(br)) + "/" + str(tail(br)) + " record_vcs=" + str(al_at(tail(cnt), 3)) + " record_kernel_certs=" + str(al_at(tail(cnt), 4)) + " trait_vcs=" + str(al_at(tail(cnt2), 3)) + " trait_kernel_certs=" + str(al_at(tail(cnt2), 4)) + " equiv_unsound_rejected=1/1"))))))
     )
+    return (xan_st_t18b_eff_traits_dyn() if al_truthy(ok15) else None)
 

@@ -853,13 +853,25 @@ xa_mod_pimpl_tp_set(Ps, Acc) ->
     end.
 
 %% Resolves the trait names constraining each type parameter of a parameterized impl through the module's
-%% scope, leaving a bare or malformed parameter for the trait validator to report.
+%% scope (and the `:where` constraints after a keyword, as in a generic header), leaving a bare or malformed
+%% parameter for the trait validator to report.
 xa_mod_rw_pimpl_tps(Ps, Env, Acc) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> lists:reverse(Acc);
         false -> case (not (is_list(Ps) andalso Ps =/= [])) of
             true -> xa_rev_prepend(Acc, Ps);
-            false -> xa_mod_rw_pimpl_tps(al_cdr(Ps), Env, al_cons(xa_mod_rw_hdr_tcon(al_car(Ps), Env), Acc))
+            false -> case al_truthy(xa_trmp_kw_p(al_car(Ps))) of
+                true -> xa_rev_prepend(
+                    Acc,
+                    al_cons(al_car(Ps), xa_mod_rw_where_cons(
+                        al_cdr(Ps),
+                        xa_mod_pimpl_tp_set(lists:reverse(Acc), xa_nth_safe(11, Env)),
+                        Env,
+                        nil
+                    ))
+                );
+                false -> xa_mod_rw_pimpl_tps(al_cdr(Ps), Env, al_cons(xa_mod_rw_hdr_tcon(al_car(Ps), Env), Acc))
+            end
         end
     end.
 
@@ -2586,7 +2598,10 @@ xa_mod_enforce_loop(Forms, Privmap, Hasauth, Authcounts, ChkTypesP, Acc) ->
                                                     true -> _Ok_8 = xa_mod_chk_priv_loop_ex([F], Privmap, xa_mod_decl_own(F), ChkTypesP),
                                                     xa_mod_enforce_loop(al_cdr(Forms), Privmap, Hasauth, Authcounts, ChkTypesP, al_cons(F, Acc));
                                                     false -> case ((Hn =:= "__xa_struct_meta") orelse (Hn =:= "__xa_data_meta")) of
-                                                        true -> case (al_truthy(Hasauth) andalso al_pairp(al_cdr(F)) andalso is_list(al_nth(1, F))) of
+                                                        true -> case (al_truthy(Hasauth) andalso
+                                                            al_pairp(al_cdr(F)) andalso
+                                                            is_list(al_nth(1, F)) andalso
+                                                            al_null(xa_trdyn_name_p(al_nth(1, F)))) of
                                                             true ->
                                                                 Tname_1 = al_nth(1, F),
                                                                 case (string_find(Tname_1, "/", 0) >= 0) of

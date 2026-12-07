@@ -124,31 +124,34 @@ export function xafT15PimplHdrP(a0: readonly unknown[], a1: readonly unknown[]):
                         ? (
                           (!al_truthy(xafT15KwSymP(h1)))
                             ? al_or(
-                              xafImplConsShapeP(a0),
-                              () => (
-                                al_eq(al_at(a0, 0n), sym("list"))
-                                  ? (
-                                    pairp(al_at(a0, 1n))
-                                      ? (
-                                        pairp(tail(al_at(a0, 1n)))
-                                          ? (() => {
-                                            const vset = xafT15BareTyvarSet(al_at(a0, 1n), new Map());
-                                            return (
-                                              (!(vset === null))
-                                                ? xafAnyP(
-                                                  tail(al_at(a1, 1n)),
-                                                  ((it) => {
-                                                    return xafT15NodeUsesVarP(xafItemNode(it), vset);
-                                                  })
-                                                )
-                                                : null
-                                            );
-                                          })()
-                                          : null
-                                      )
-                                      : null
-                                  )
-                                  : null
+                              xafT18bImplPrefixP(a0),
+                              () => al_or(
+                                xafImplConsShapeP(a0),
+                                () => (
+                                  al_eq(al_at(a0, 0n), sym("list"))
+                                    ? (
+                                      pairp(al_at(a0, 1n))
+                                        ? (
+                                          pairp(tail(al_at(a0, 1n)))
+                                            ? (() => {
+                                              const vset = xafT15BareTyvarSet(al_at(a0, 1n), new Map());
+                                              return (
+                                                (!(vset === null))
+                                                  ? xafAnyP(
+                                                    tail(al_at(a1, 1n)),
+                                                    ((it) => {
+                                                      return xafT15NodeUsesVarP(xafItemNode(it), vset);
+                                                    })
+                                                  )
+                                                  : null
+                                              );
+                                            })()
+                                            : null
+                                        )
+                                        : null
+                                    )
+                                    : null
+                                )
                               )
                             )
                             : null
@@ -284,7 +287,8 @@ export function xafT15XformWhereHdr(hdrNd: unknown, bound: unknown): unknown {
     const [_pre, wIt, ctrs] = xafT15SplitWhere(al_at(hdrNd, 1n), null);
     if (((!(wIt === null)) &&
       pairp(ctrs) &&
-      al_truthy(xafNodeOverColP(hdrNd, (bound.get("__xaf_src__") ?? null), 80n)))) {
+      (al_truthy(xafNodeOverColP(hdrNd, (bound.get("__xaf_src__") ?? null), 80n)) ||
+        al_truthy(xafT18bTraitHdrChangeP(ctrs, bound))))) {
       return [true, xafT15MkWhereHdrNode(al_at(hdrNd, 1n), al_at(hdrNd, 2n))];
     } else {
       return [null, hdrNd];
@@ -346,7 +350,7 @@ function xafT15EmitWhereCtrs(src: unknown, ctrs: unknown, ccol: unknown, acc: un
   } else {
     const it = head(ctrs);
     const tr = xafEmitTriv(xafItemTriv(it), ccol, null);
-    const bs = xafEmitItemBody(src, it, ccol);
+    const bs = xafT18bEmitTraitHdrItem(src, it, ccol);
     return xafT15EmitWhereCtrs(src, tail(ctrs), ccol, cons(("\n" + tr + xafSpaces(ccol) + bs), acc));
   }
 }
@@ -358,8 +362,11 @@ function xafT15EmitWhereCtrs(src: unknown, ctrs: unknown, ccol: unknown, acc: un
 export function xafT15EmitWhereHdr(src: unknown, nd: unknown, col: unknown): unknown {
   const items = al_at(nd, 1n);
   const trail = al_at(nd, 2n);
+  const flat = xafT18bFlatEffectHeader(src, nd, col);
   const inl = ((trail === null) ? xafEmitInlineArgs(src, items, al_wrap((col + 1n)), null) : null);
-  if (((!(inl === null)) && ((col + 1n + al_len(inl)) <= 80n))) {
+  if (((!(flat === null)) && (al_wrap((col + al_len(flat))) <= 80n))) {
+    return flat;
+  } else if (((!(inl === null)) && ((col + 1n + al_len(inl)) <= 80n))) {
     return ("(" + al_sub(inl, 1n, al_len(inl)) + ")");
   } else {
     const [pre, wIt, ctrs] = xafT15SplitWhere(items, null);
@@ -377,7 +384,7 @@ export function xafT15EmitWhereHdr(src: unknown, nd: unknown, col: unknown): unk
         (xafItemTriv(wIt) === null) &&
         (xafItemTriv(c0) === null) &&
         (al_len(xafItemEol(wIt)) === 0n))
-        ? xafEmitItemBody(src, c0, onSameCol)
+        ? xafT18bEmitTraitHdrItem(src, c0, onSameCol)
         : null
     );
     const sameOk = (
@@ -394,7 +401,7 @@ export function xafT15EmitWhereHdr(src: unknown, nd: unknown, col: unknown): unk
       const wcol = al_wrap((col + 2n));
       const wtr = xafEmitTriv(xafItemTriv(wIt), wcol, null);
       const ccol = al_wrap((wcol + al_wrap((al_len(wS) + 1n))));
-      const c0S = xafEmitItemBody(src, c0, ccol);
+      const c0S = xafT18bEmitTraitHdrItem(src, c0, ccol);
       const restS = xafT15EmitWhereCtrs(src, tail(ctrs), ccol, null);
       return xafEmitClose(("(" + preS + "\n" + wtr + xafSpaces(wcol) + wS + " " + c0S + restS), trail, ccol);
     }

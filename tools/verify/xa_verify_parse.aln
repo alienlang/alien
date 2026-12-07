@@ -1339,10 +1339,12 @@
   (cond
     ((symbolp ty)
      (if (or (has tparams ty)
+             (xan-sym-bang-p ty)
              (xan-known-prim-type-p ty)
              (let ((s (string-downcase (str ty))))
                (or (equal s "fn") (equal s "function") (equal s "values") (equal s "struct")
-                   (equal s "?") (equal s "or") (equal s "nil") (equal s "tuple") (equal s "future"))))
+                   (equal s "?") (equal s "or") (equal s "nil") (equal s "tuple") (equal s "future")
+                   (equal s "dyn") (equal s "="))))
        (cons t ty)
        (xan-mod-rewrite-sym ty cur-mod (map) local-typs impenv mods tparams)))
     ((and (pairp ty) (xan-proper-list-p ty))
@@ -1566,6 +1568,10 @@
             (xan-let-ok ((s1 (xan-mod-rw-expr (cadr expr) cur-mod ldefs ltyps impenv mods tparams bnd))
                          (c1 (xan-mod-rw-match-clauses (cddr expr) cur-mod ldefs ltyps impenv mods tparams bnd nil)))
               (cons t (cons 'match (cons s1 c1))))))
+         ((and (eq hd 'pack-dyn) (not (has bnd hd)) (fx= (xan-proper-list-len expr) 3))
+          (xan-let-ok ((sp (xan-mod-rw-type (cadr expr) cur-mod ltyps impenv mods tparams))
+                       (v1 (xan-mod-rw-expr (nth 2 expr) cur-mod ldefs ltyps impenv mods tparams bnd)))
+            (cons t (list 'pack-dyn sp v1))))
          (t
           (let* ((hs (string-downcase (str hd)))
                  (shadow-res (and (xan-reserved-op-p hd)
@@ -1830,11 +1836,15 @@
     (cons nil "Module error: malformed trait method spec")
     (xan-let-ok ((nm (xan-mod-rewrite-sym (car m) cur-mod ldefs (map) impenv mods (map)))
                  (pr (xan-mod-rw-params (cadr m) cur-mod ldefs ltyps impenv mods tps (map) nil)))
-      (let ((bnd (cdr pr)))
+      (let* ((bnd (cdr pr))
+             (tail0 (cdr (cddr (cdr m))))
+             (has-cap (and (pairp tail0) (xan-cap-form-p (car tail0))))
+             (tail1 (if has-cap (cdr tail0) tail0)))
         (xan-let-ok ((rr (xan-mod-rw-ret-spec (nth 3 m) cur-mod ldefs ltyps impenv mods tps bnd))
-                     (cr (xan-mod-rw-clauses-and-body (cdr (cddr (cdr m))) cur-mod ldefs ltyps impenv mods
+                     (cr (xan-mod-rw-clauses-and-body tail1 cur-mod ldefs ltyps impenv mods
                            tps bnd nil)))
-          (cons t (cons nm (cons (car pr) (cons '-> (cons rr cr))))))))))
+          (let ((tail2 (if has-cap (cons (car tail0) cr) cr)))
+            (cons t (cons nm (cons (car pr) (cons '-> (cons rr tail2)))))))))))
 
 ;; Flatten one trait member carrying a body: a Wave-T11 default method `(def m ((x a) ...) -> R body...)`.
 ;; It is rewritten like an ordinary def except that the trait's type variables stay unqualified.
@@ -1852,14 +1862,18 @@
                  (pr (xan-mod-rw-params (nth 2 d) cur-mod ldefs ltyps impenv mods tps (map) nil)))
       (let* ((bnd (cdr pr))
              (rest0 (cdr (cddr d)))
-             (has-ret (and (pairp rest0) (xan-arrow-sym-p (car rest0)) (pairp (cdr rest0)))))
+             (has-ret (and (pairp rest0) (xan-arrow-sym-p (car rest0)) (pairp (cdr rest0))))
+             (rest1 (if has-ret (cddr rest0) rest0))
+             (has-cap (and (pairp rest1) (xan-cap-form-p (car rest1)) (pairp (cdr rest1))))
+             (rest2 (if has-cap (cdr rest1) rest1)))
         (xan-let-ok ((rr (if has-ret
                            (xan-mod-rw-ret-spec (cadr rest0) cur-mod ldefs ltyps impenv mods tps bnd)
                            (cons t nil)))
-                     (br (xan-mod-rw-clauses-and-body (if has-ret (cddr rest0) rest0) cur-mod ldefs ltyps
+                     (br (xan-mod-rw-clauses-and-body rest2 cur-mod ldefs ltyps
                            impenv mods tps bnd nil)))
-          (cons t (cons (car d)
-                        (cons nm (cons (car pr) (if has-ret (cons '-> (cons rr br)) br))))))))))
+          (let ((br2 (if has-cap (cons (car rest1) br) br)))
+            (cons t (cons (car d)
+                          (cons nm (cons (car pr) (if has-ret (cons '-> (cons rr br2)) br2)))))))))))
 
 ;; Flatten every member of a trait declaration in order: `:super` options, bodyless method specs and
 ;; Wave-T11 default methods. An unreadable member fails the module closed rather than passing through.
@@ -1943,16 +1957,28 @@
                   (symbolp (car hdr)) (not (null (car hdr))) (xan-proper-list-p ds)
                   (or (not parm) (xan-proper-list-p cons-ps))))
       (cons nil "Module error: malformed impl header, expected (impl (Trait Type ...) def ...)")
-      (let ((tps (xan-mod-bind-syms (xan-mod-impl-tyvars cons-ps nil) (map))))
+      (let* ((sw (xan-mod-split-impl-where cons-ps nil))
+             (pre-ps (car sw))
+             (wtail (cdr sw))
+             (tps (xan-mod-bind-syms (xan-mod-impl-tyvars pre-ps nil) (map))))
         (xan-let-ok ((trn (xan-mod-rewrite-sym (car hdr) cur-mod (map) ltyps impenv mods (map)))
-                     (cps (xan-mod-rw-hdr-params cons-ps cur-mod ltyps impenv mods nil))
+                     (cps0 (xan-mod-rw-hdr-params pre-ps cur-mod ltyps impenv mods nil))
+                     (wcs (if (null wtail) (cons t nil) (xan-mod-rw-where-cons (cdr wtail) cur-mod ltyps impenv mods tps nil)))
                      (tyr (xan-mod-rw-type-list (cdr hdr) cur-mod ltyps impenv mods tps nil))
                      (dr (xan-mod-rw-impl-defs ds cur-mod ldefs ltyps impenv mods tps
                            (xan-mod-trait-prefix trn (car hdr)) nil)))
-          (cons t (list (cons 'impl
-                              (if parm
-                                (cons cps (cons (cons trn tyr) dr))
-                                (cons (cons trn tyr) dr))))))))))
+          (let ((cps (if (null wtail) cps0 (xan-append-fast cps0 (cons (car wtail) wcs)))))
+            (cons t (list (cons 'impl
+                                (if parm
+                                  (cons cps (cons (cons trn tyr) dr))
+                                  (cons (cons trn tyr) dr)))))))))))
+
+;; Split a parameterized impl parameter list at `:where` into `(cons pre-params where-tail-or-nil)`.
+(def- xan-mod-split-impl-where (ps acc)
+  (cond
+    ((not (pairp ps)) (cons (reverse acc) nil))
+    ((eq (car ps) ':where) (cons (reverse acc) ps))
+    (t (xan-mod-split-impl-where (cdr ps) (cons (car ps) acc)))))
 
 ;; Type variables a parameterized impl's constraint list binds, which its implemented type may mention.
 (def xan-mod-impl-tyvars (ps acc)

@@ -1548,6 +1548,7 @@ func xaGtypApcvGenCheck(hn any, args_orig any, arg_vals any, env any, state any,
 // local
 func xaGtypApcvBi(hn any, args_orig any, arg_vals any, env any, state any, dyn any, argc any) any {
 	hn_2 := xaBiName(hn)
+	_dop := xaTrdynBiOpaque(hn_2, arg_vals, state, dyn)
 	fastBi := xaGtypApcvFastBi(hn_2, argc, arg_vals, state)
 	if (!(alEq(fastBi, alSym("slow")))) {
 		return alCons(fastBi, dyn)
@@ -1632,7 +1633,7 @@ func xaGtypApcvFastBi(hn any, argc any, arg_vals any, state any) any {
 			}
 		case 101:
 			if (alEqual(argc, 2) && (alEqual(hn, "eq") || alEqual(hn, "equal"))) {
-				return "bool"
+				return xaTrdynEqChk(arg_vals, state, "bool")
 			} else {
 				return alSym("slow")
 			}
@@ -2039,7 +2040,8 @@ func xaGtypMfldSpec(args any) any {
 			pairp(nth(1, q)) &&
 			symbolp(alHead(nth(1, q))) &&
 			pairp(alTail(nth(1, q))) &&
-			stringp(nth(1, nth(1, q)))) {
+			stringp(nth(1, nth(1, q))) &&
+			(xaTrdynMspec(args) == nil)) {
 			return nth(1, q)
 		} else {
 			return nil
@@ -2082,6 +2084,8 @@ func xaGtypEvalMfld(rhs any, spec any, env any, kstk any, state any, dyn any) an
 func xaGtypEvalUniq(args any, env any, kstk any, state any, dyn any) any {
 	if alTruthy(xaMtyMarkerSpec(args)) {
 		return xaMtyEval(xaMtyMarkerSpec(args), args, env, kstk, state, dyn)
+	} else if alTruthy(xaTrdynMspec(args)) {
+		return xaTrdynEvalMarker(args, env, kstk, state, dyn)
 	} else if alTruthy(xaGtypMfldSpec(args)) {
 		return xaGtypEvalMfld(nth(1, args), xaGtypMfldSpec(args), env, kstk, state, dyn)
 	} else if (pairp(alTail(args)) && pairp(alTail(alTail(args))) && alTruthy(xaCcCopyTagP(nth(2, args)))) {

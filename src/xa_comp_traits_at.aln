@@ -794,7 +794,8 @@
 
 ;; Validates a `__xa_trait_meta2` record (mirrored by `xal-xif-valid-meta2-p` in the linker).
 (def xa-trmp-valid-trait2-p (m)
-  (and (xa-proper-list-p m) (equal (xa-list-len m) 8) (xa-trmp-meta-name-p (nth 1 m)) (xa-tr-meta-str-p (nth 2 m))
+  (and (xa-proper-list-p m) (xa-str-in (str (xa-list-len m)) "8" "9") (xa-tref-valid-trait-slot-p m)
+    (xa-trmp-meta-name-p (nth 1 m)) (xa-tr-meta-str-p (nth 2 m))
     (pairp (nth 3 m)) (xa-trmp-strs-p (nth 3 m)) (xa-trmp-fresh-p (xa-trmp-lows-of (nth 3 m) nil) nil)
     (pairp (nth 4 m)) (xa-trmp-valid-methods2-p (nth 4 m))
     (xa-trmp-valid-smaps-p (nth 5 m) (xa-list-len (nth 3 m))) (null (xa-trmp-self-super-p (nth 5 m) (nth 1 m)))
@@ -872,8 +873,9 @@
 ;; Validates a `__xa_impl_meta2` record: arity-free patterns that are linear and anchored, method pairs,
 ;; variable constraint lists and binding pairs.
 (def xa-trmp-valid-impl2-p (m)
-  (and (xa-proper-list-p m) (equal (xa-list-len m) 6) (xa-trmp-meta-name-p (nth 1 m)) (pairp (nth 2 m))
-    (xa-proper-list-p (nth 2 m)) (xa-proper-list-p (nth 4 m)) (xa-trmp-valid-ivars-p (nth 4 m))
+  (and (xa-proper-list-p m) (xa-str-in (str (xa-list-len m)) "6" "7") (xa-trmp-meta-name-p (nth 1 m)) (pairp (nth 2 m))
+    (xa-proper-list-p (nth 2 m)) (xa-proper-list-p (nth 4 m)) (xa-trmp-valid-ivars-p (nth 4 m)) (xa-tref-ivars-clean-p (nth 4 m))
+    (xa-tref-valid-impl-slot-p m (xa-trmp-ivar-names (nth 4 m) nil))
     (xa-trmp-valid-pats-p (nth 2 m) (xa-trmp-ivar-names (nth 4 m) nil) nil nil)
     (xa-trmp-ivars-used-p (xa-trmp-ivar-names (nth 4 m) nil) (nth 2 m))
     (xa-proper-list-p (nth 3 m)) (xa-tr-valid-impl-methods-p (nth 3 m))
@@ -906,7 +908,7 @@
     (cond
       ((equal h "__xa_trait_meta2") (xa-trmp-valid-trait2-p m))
       ((equal h "__xa_impl_meta2") (xa-trmp-valid-impl2-p m))
-      ((equal h "__xa_xif_feat") (and (xa-proper-list-p m) (equal (xa-list-len m) 2) (equal (nth 1 m) "t15")))
+      ((equal h "__xa_xif_feat") (and (xa-proper-list-p m) (equal (xa-list-len m) 2) (xa-str-in (nth 1 m) "t15" "t18")))
       (t nil))))
 
 ;; Orders interface records so every trait record (and every other declaration) is seeded before any impl

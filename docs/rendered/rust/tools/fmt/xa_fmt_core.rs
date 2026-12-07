@@ -740,82 +740,85 @@ pub fn xaf_thread_bad_head_p(hn: Val) -> Val {
                                 (
                                     (hn == "cond") ||
                                     (
-                                        (hn == "case") ||
+                                        (hn == "pack-dyn") ||
                                         (
-                                            (hn == "match") ||
+                                            (hn == "case") ||
                                             (
-                                                (hn == "recv-match") ||
+                                                (hn == "match") ||
                                                 (
-                                                    (hn == "if-some") ||
+                                                    (hn == "recv-match") ||
                                                     (
-                                                        (hn == "when-some") ||
+                                                        (hn == "if-some") ||
                                                         (
-                                                            (hn == "if-match") ||
+                                                            (hn == "when-some") ||
                                                             (
-                                                                (hn == "when-match") ||
+                                                                (hn == "if-match") ||
                                                                 (
-                                                                    (hn == "let") ||
+                                                                    (hn == "when-match") ||
                                                                     (
-                                                                        (hn == "let*") ||
+                                                                        (hn == "let") ||
                                                                         (
-                                                                            (hn == "par-let") ||
+                                                                            (hn == "let*") ||
                                                                             (
-                                                                                (hn == "mv-let") ||
+                                                                                (hn == "par-let") ||
                                                                                 (
-                                                                                    (hn == "bind") ||
+                                                                                    (hn == "mv-let") ||
                                                                                     (
-                                                                                        (hn == "lambda") ||
+                                                                                        (hn == "bind") ||
                                                                                         (
-                                                                                            (hn == "progn") ||
+                                                                                            (hn == "lambda") ||
                                                                                             (
-                                                                                                (hn == "and") ||
+                                                                                                (hn == "progn") ||
                                                                                                 (
-                                                                                                    (hn == "or") ||
+                                                                                                    (hn == "and") ||
                                                                                                     (
-                                                                                                        (hn == "def") ||
+                                                                                                        (hn == "or") ||
                                                                                                         (
-                                                                                                            (hn == "defun") ||
+                                                                                                            (hn == "def") ||
                                                                                                             (
-                                                                                                                (hn == "def-") ||
+                                                                                                                (hn == "defun") ||
                                                                                                                 (
-                                                                                                                    (hn == "defun-local") ||
+                                                                                                                    (hn == "def-") ||
                                                                                                                     (
-                                                                                                                        (hn == "struct") ||
+                                                                                                                        (hn == "defun-local") ||
                                                                                                                         (
-                                                                                                                            (hn == "defstruct") ||
+                                                                                                                            (hn == "struct") ||
                                                                                                                             (
-                                                                                                                                (hn == "data") ||
+                                                                                                                                (hn == "defstruct") ||
                                                                                                                                 (
-                                                                                                                                    (hn == "module") ||
+                                                                                                                                    (hn == "data") ||
                                                                                                                                     (
-                                                                                                                                        (hn == "trait") ||
+                                                                                                                                        (hn == "module") ||
                                                                                                                                         (
-                                                                                                                                            (hn == "impl") ||
+                                                                                                                                            (hn == "trait") ||
                                                                                                                                             (
-                                                                                                                                                (hn == "import") ||
+                                                                                                                                                (hn == "impl") ||
                                                                                                                                                 (
-                                                                                                                                                    (hn == "export") ||
+                                                                                                                                                    (hn == "import") ||
                                                                                                                                                     (
-                                                                                                                                                        (hn == "extern-c") ||
+                                                                                                                                                        (hn == "export") ||
                                                                                                                                                         (
-                                                                                                                                                            (hn == "export-c") ||
+                                                                                                                                                            (hn == "extern-c") ||
                                                                                                                                                             (
-                                                                                                                                                                (hn == "ffi-callback") ||
+                                                                                                                                                                (hn == "export-c") ||
                                                                                                                                                                 (
-                                                                                                                                                                    (hn == "c-fn") ||
+                                                                                                                                                                    (hn == "ffi-callback") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (hn == "setq") ||
+                                                                                                                                                                        (hn == "c-fn") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (hn == "defvar") ||
+                                                                                                                                                                            (hn == "setq") ||
                                                                                                                                                                             (
-                                                                                                                                                                                (hn == "while") ||
+                                                                                                                                                                                (hn == "defvar") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                    (hn == "with-arena") ||
+                                                                                                                                                                                    (hn == "while") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                        (hn == "catch-return") ||
+                                                                                                                                                                                        (hn == "with-arena") ||
                                                                                                                                                                                         (
-                                                                                                                                                                                            (hn == "return-val") ||
-                                                                                                                                                                                            ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
+                                                                                                                                                                                            (hn == "catch-return") ||
+                                                                                                                                                                                            (
+                                                                                                                                                                                                (hn == "return-val") ||
+                                                                                                                                                                                                ((hn == "values") || ((hn == "future") || ((hn == "map") || (hn == "->>"))))
+                                                                                                                                                                                            )
                                                                                                                                                                                         )
                                                                                                                                                                                     )
                                                                                                                                                                                 )

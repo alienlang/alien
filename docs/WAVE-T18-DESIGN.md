@@ -1,6 +1,8 @@
 # Wave-T18 Design: Structural and Exhaustive Matching, Effect-Polymorphic Traits with `dyn` Existentials, and Zero-Cost Borrows
 
-Status: **v3**, closing every Round-1 and Round-2 review finding (Section 16 maps each one). The ground truth
+Status: **v3**, closing every Round-1 and Round-2 review finding (Section 16 maps each one). Implementation: Pillar B
+(Sections 3 and 4) is implemented in the compiler modules `src/xa_comp_tref.aln` (the planned `xa_comp_traits_eff.aln`)
+and `src/xa_comp_trdyn.aln` (the planned `xa_comp_traits_dyn.aln`), with tool shards suffixed `_t18b`. The ground truth
 of Section 1 was verified against `main` at `5b491e922` (168 `COMPILER_MODULES`: 148 core + 20 ACR) and re-checked on
 `main` at `bce5cd48b`, the base of this revision (since `0d59b2b88`, the v2 base, four cited files changed:
 `src/xa_comp_mod_macro.aln`, `src/xa_comp_traits_mono.aln`, `src/xa_be_x64_api.aln`, `tools/eval/xa_eval_modules.aln`;

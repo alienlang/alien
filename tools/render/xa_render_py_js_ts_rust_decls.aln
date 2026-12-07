@@ -138,9 +138,14 @@
 ;; Render a Wave-T9C `(trait (Ord a) ...)` declaration as a Python `Protocol`, a JSDoc typedef, a
 ;; TypeScript interface or a Rust trait, carrying Wave-T11 `:super` supertraits and default methods.
 (def xar-render-trait-env (f env stbl lang)
-  (if (xar-t15-trait-p f)
-    (xar-t15-pjtr-trait f env stbl lang)
-    (bind (traw tyvar) (xar-trait-hdr f)
+  (cond
+    ((and (equal lang "rust") (xar-t18b-trait-is-dyn-p f))
+     (xar-t18b-rust-dyn-trait f env stbl))
+    ((xar-t15-trait-p f)
+     (cat (xar-t18b-trait-eff-comment f (if (equal lang "py") "# " "// "))
+       (xar-t15-pjtr-trait f env stbl lang)
+       (if (equal lang "ts") (xar-t18b-ts-dyn-iface f env stbl) "")))
+    (t (bind (traw tyvar) (xar-trait-hdr f)
     (let* ((kw (xar-env-kw env))
            (cm (xar-env-curmod env))
            (tkey (xar-resolve-trait-key-env traw env stbl))
@@ -155,12 +160,12 @@
                (dcomp (xar-trait-defaults-companion f tname env stbl lang kw)))
           (cond
             ((equal lang "py")
-             (cat "# " note "\n"
+             (cat "# " note "\n" (xar-t18b-trait-eff-comment f "# ")
                "class " tname (if (equal tv "") "" (cat "[" tv "]")) "("
                (if (null sups) "" (cat (string-join (xar-map-list sups sup-app) ", ") ", ")) "Protocol):\n"
                (if (fx= (len body) 0) "    pass\n" body) "\n"))
             ((equal lang "js")
-             (cat "/**\n * " note "\n"
+             (cat "/**\n * " note "\n" (xar-t18b-trait-eff-comment f " * ")
                (if (equal tv "") "" (cat " * @template " tv "\n"))
                " * @typedef {Object} " tname "\n"
                (bytes-concat (xar-map-list sups (lambda (s) (cat " * @see " s " supertrait: every " tname " impl also implements " (funcall sup-app s) "\n"))))
@@ -172,19 +177,19 @@
                                  (xar-ts-ext-fwd-decls (xar-trait-method-lows f (xar-trait-impls tkey stbl))
                                    tkey stbl kw nil)
                                  "")))
-               (cat "/** " note " */\n"
+               (cat "/** " note " */\n" (xar-t18b-trait-eff-comment f "// ")
                  "export interface " tname (if (equal tv "") "" (cat "<" tv " = unknown>"))
                  (if (null sups) "" (cat " extends " (string-join (xar-map-list sups sup-app) ", "))) " {\n"
-                 body "}\n\n" dcomp
+                 body "}\n\n" (xar-t18b-ts-dyn-iface f env stbl) dcomp
                  (if (fx= (len ext-decls) 0) "" (cat ext-decls "\n")))))
             (t
              (let* ((recs (xar-trait-impl-recs tkey stbl))
                     (fwd (if (and (not (null recs)) (not (xar-trait-has-impl-in-mod-p cm recs)))
                            (xar-rust-trait-forwarders tkey env stbl)
                            "")))
-               (cat "// " note "\n"
+               (cat "// " note "\n" (xar-t18b-trait-eff-comment f "// ")
                  "pub trait " tname (if (null sups) "" (cat ": " (string-join sups " + "))) " {\n"
-                 body "}\n\n" fwd))))))))))
+                 body "}\n\n" fwd)))))))))))
 
 ;; Identifier-safe label of an impl's concrete type resolved in `env`/`stbl` (`i64`, `m_pt`, `n_pt`),
 ;; keeping impl-record labels distinct across modules that implement one trait for same-named types.
@@ -972,7 +977,7 @@
             "pub fn " nm "<" tv ": " tname (if (xar-str-in-list-p mlow (xar-trait-default-lows tf)) " + Clone" "")
             ">(" (xar-pjtr-m-fmt-fields pn pt "Val" "" "" ", " nil) ") -> "
             (if has-ret (xar-render-type-in ret "rust" kw env stbl-tp) "Val")
-            " {\n    " tv "::" nm "(" (string-join pn ", ") ")\n}\n\n"))))))
+            " {\n    " (xar-t18b-rust-fwd-call tf tv nm pn) "\n}\n\n"))))))
 
 ;; Emit a concrete Rust forwarder for a method whose trait declaration is not in scope: call the
 ;; per-impl free function when the trait was never declared, or `<T as Trait>::m` when it was.
@@ -1019,9 +1024,13 @@
 ;; `impl` block and TypeScript omits the undeclared interface annotation. Parameterized impls become
 ;; constrained generic classes, factories or `impl<...>` blocks.
 (def xar-render-impl-env (f env stbl lang)
-  (if (xar-t15-impl-p f env stbl)
-    (xar-t15-pjtr-impl f env stbl lang)
-    (bind (traw ty) (xar-impl-hdr f)
+  (cond
+    ((and (equal lang "rust")
+          (xar-t18b-tkey-is-dyn-p (xar-resolve-trait-key-env (str (xar-t15-impl-trait f)) env stbl) stbl))
+     (xar-t18b-rust-dyn-impl f env stbl))
+    ((xar-t15-impl-p f env stbl)
+     (xar-t15-pjtr-impl f env stbl lang))
+    (t (bind (traw ty) (xar-impl-hdr f)
     (let* ((kw (xar-env-kw env))
            (cm (xar-env-curmod env))
            (tkey (xar-resolve-trait-key-env traw env stbl))
@@ -1075,7 +1084,7 @@
                (xar-trim-trailing-blank (xar-render-impl-rust-items-of f env stbl)) "}\n\n" fwd))
             (t
              (cat "// " note " (trait " tname " not declared in this unit)\n"
-               (xar-render-impl-bodies renamed env stbl "rust" nil) fwd)))))))))
+               (xar-render-impl-bodies renamed env stbl "rust" nil) fwd))))))))))
 
 ;; Emit `this.field = field;` constructor assignments for a frozen JS struct class.
 (def xar-js-struct-assigns (fs acc)

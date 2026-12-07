@@ -1167,7 +1167,9 @@ func xarGoTraitMethods(ms any, env any, stbl any, kw any, tpset any, acc XarStrl
 // struct its impls embed.
 func xarGoRenderTraitEnv(f any, env any, stbl any) any {
 	if alTruthy(xarT15TraitP(f)) {
-		return xarT15GoRenderTrait(f, env, stbl)
+		return alCat(xarT18bTraitEffComment(f, "// "), xarT15GoRenderTrait(f, env, stbl), xarT18bGoT15DynIface(f, env, stbl))
+	} else if alTruthy(xarT18bTraitIsDynP(f)) {
+		return xarT18bGoDynTrait(f, env, stbl)
 	} else {
 		traw, tyvar := xarTraitHdr(f)
 		kw := xarEnvKw(env)
@@ -1182,7 +1184,7 @@ func xarGoRenderTraitEnv(f any, env any, stbl any) any {
 				return alCat("\t", xarGoTraitNameIn(r, env, stbl, kw), func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, "]") }(), "\n")
 			},
 		)
-		return alCat("// ", xarSanitizeComment(xarTraitNote(tname), nil), "\n", "type ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, " any]") }(), " interface {\n", bytesConcat(sups), body, "}\n\n", xarGoTraitDefaults(f, tname, tv, env, stblTp, kw, tpset))
+		return alCat("// ", xarSanitizeComment(xarTraitNote(tname), nil), "\n", xarT18bTraitEffComment(f, "// "), "type ", tname, func() any { if alEqual(tv, "") { return "" }; return alCat("[", tv, " any]") }(), " interface {\n", bytesConcat(sups), body, "}\n\n", xarGoTraitDefaults(f, tname, tv, env, stblTp, kw, tpset))
 	}
 }
 
@@ -1339,6 +1341,7 @@ func xarGoForwarderClauses(recs any, tkey string, mlow string, fnames XarStrlist
 		vlen := xarTySizedLen(ty)
 		lchk := func() any { if (vlen >= 0) { return alCat(" && len(", vn, ".(", gty, ")) == ", alStr(vlen)) }; return "" }()
 		params, _, _ := xarDefSigParts(d)
+		pclause := xarT18bGoPstructFwdClause(f, d, tkey, mlow, fnames, vn, last, ienv, stbl, kw)
 		call := alCat(fn, "(", xarGoAssertArgs(fnames, params, ienv, stblA, kw, nil), ")")
 		return xarGoForwarderClauses(
 			alTail(recs),
@@ -1349,7 +1352,15 @@ func xarGoForwarderClauses(recs any, tkey string, mlow string, fnames XarStrlist
 			env,
 			stbl,
 			kw,
-			alCons(func() any { if alTruthy(last) { return alCat("\treturn ", call, "\n") }; return alCat("\tif _, ok := ", vn, ".(", gty, "); ok", lchk, " {\n", "\t\treturn ", call, "\n\t}\n") }(), acc),
+			alCons(func() any {
+				if (!(pclause == nil)) {
+					return pclause
+				} else if alTruthy(last) {
+					return alCat("\treturn ", call, "\n")
+				} else {
+					return alCat("\tif _, ok := ", vn, ".(", gty, "); ok", lchk, " {\n", "\t\treturn ", call, "\n\t}\n")
+				}
+			}(), acc),
 		)
 	}
 }
@@ -1509,7 +1520,7 @@ func xarGoImplTyLabel(ty any, env any, stbl any) string {
 // impls of declared traits), and the monomorphic forwarders.
 func xarGoRenderImplEnv(f any, env any, stbl any) any {
 	if alTruthy(xarT15ImplP(f, env, stbl)) {
-		return xarT15GoRenderImpl(f, env, stbl)
+		return alCat(xarT15GoRenderImpl(f, env, stbl), xarT18bGoDynImplExtra(f, env, stbl))
 	} else {
 		traw, ty := xarImplHdr(f)
 		kw := xarEnvKw(env)
@@ -1541,6 +1552,7 @@ func xarGoRenderImplEnv(f any, env any, stbl any) any {
 		)
 		bodies := xarGoRenderImplBodies(xarImplRenamedMembersIn(f, tkey, cm), env, stbl, nil)
 		tf := xarTraitFormOf(tkey, stbl)
+		isDyn := alAnd((!(tf == nil)), func() any { return xarT18bTraitIsDynP(tf) })
 		recs := xarTraitImplRecs(tkey, stbl)
 		gen := func() any {
 			if (tf == nil) {
@@ -1552,7 +1564,9 @@ func xarGoRenderImplEnv(f any, env any, stbl any) any {
 		}()
 		tystr := xarGoRenderType(ty, kw, env, stblIp)
 		embeds := func() any { if (tf == nil) { return nil }; return xarGoImplEmbeds(f, tf, ty, tystr, gen, tpset, env, stbl, kw) }()
-		conf := func() any { if ((tf == nil) || (!(cs == nil))) { return "" }; return alCat("var _ ", tname, func() any { if alTruthy(gen) { return alCat("[", tystr, "]") }; return "" }(), " = ", recv0, "{}\n\n") }()
+		conf := func() any { if ((tf == nil) || (!(cs == nil)) || alTruthy(isDyn)) { return "" }; return alCat("var _ ", tname, func() any { if alTruthy(gen) { return alCat("[", tystr, "]") }; return "" }(), " = ", recv0, "{}\n\n") }()
+		dynExtra := func() any { if alTruthy(isDyn) { return xarT18bGoDynImplExtra(f, env, stbl) }; return "" }()
+		pstructExtra := xarT18bGoPstructMethods(f, tkey, base, tvars, stblIp, env, stbl, kw)
 		fwd := func() any {
 			if alTruthy(xarImplIsLastRecP(f, cm, recs)) {
 				return xarGoTraitForwarders(
@@ -1569,34 +1583,40 @@ func xarGoRenderImplEnv(f any, env any, stbl any) any {
 				return ""
 			}
 		}()
-		return alCat(bodies, "// ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", "type ", recv0, func() any {
-			if (tvars == nil) {
+		return alCat(bodies, pstructExtra, "// ", xarSanitizeComment(alCat("Alien impl (", tname, " ", xarTyExprLabel(ty), ")"), nil), "\n", func() any {
+			if alTruthy(isDyn) {
 				return ""
 			} else {
-				return alCat("[", stringJoin(
-					xarMapList(
-						tvars,
-						func(v any) any {
-							return alCat(v, " any")
-						},
-					),
-					", ",
-				), "]")
+				return alCat("type ", recv0, func() any {
+					if (tvars == nil) {
+						return ""
+					} else {
+						return alCat("[", stringJoin(
+							xarMapList(
+								tvars,
+								func(v any) any {
+									return alCat(v, " any")
+								},
+							),
+							", ",
+						), "]")
+					}
+				}(), func() any {
+					if (embeds == nil) {
+						return " struct{}\n\n"
+					} else {
+						return alCat(" struct {\n", bytesConcat(
+							xarMapList(
+								embeds,
+								func(e any) any {
+									return alCat("\t", e, "\n")
+								},
+							),
+						), "}\n\n")
+					}
+				}(), xarGoImplMethods(ds, recv, base, env, stblIp, kw, nil))
 			}
-		}(), func() any {
-			if (embeds == nil) {
-				return " struct{}\n\n"
-			} else {
-				return alCat(" struct {\n", bytesConcat(
-					xarMapList(
-						embeds,
-						func(e any) any {
-							return alCat("\t", e, "\n")
-						},
-					),
-				), "}\n\n")
-			}
-		}(), xarGoImplMethods(ds, recv, base, env, stblIp, kw, nil), conf, fwd)
+		}(), conf, dynExtra, fwd)
 	}
 }
 

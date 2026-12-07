@@ -1915,7 +1915,8 @@ xaf_t2_bad_tmpl_head_p(Hd) ->
                                                                                                                                                         case xaf_trait_impl_head_p(Hn) of
                                                                                                                                                             AlOr_19 when AlOr_19 =/= nil, AlOr_19 =/= false -> AlOr_19;
                                                                                                                                                             _ ->
-                                                                                                                                                                ((Hn =:= "quote") orelse
+                                                                                                                                                                ((Hn =:= "pack-dyn") orelse
+                                                                                                                                                                    (Hn =:= "quote") orelse
                                                                                                                                                                     (Hn =:= "quasiquote") orelse
                                                                                                                                                                     (Hn =:= "unquote") orelse
                                                                                                                                                                     (Hn =:= "unquote-splicing"))
@@ -4227,7 +4228,16 @@ xaf_xform_trait_impl_form(Nd, Hn, Items, Bound, Flags) ->
         nil,
         nil
     ),
-    xaf_ret_list_if(Chg, al_cons(al_car(Items), xaf_append(Hdr, Ms)), al_at(Nd, 2), Nd).
+    xaf_ret_list_if(
+        case Chg of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                xaf_t18b_trait_hdr_change_p(Hdr, Bound)
+        end,
+        al_cons(al_car(Items), xaf_append(Hdr, Ms)),
+        al_at(Nd, 2),
+        Nd
+    ).
 
 %% Top-level CST node transformer; folds discovered templates in preorder before descending.
 xaf_xform_node(Nd, Bound, Flags) ->
@@ -4511,9 +4521,12 @@ xaf_xform_node_inner(Nd, Bound, Flags) ->
                                             false -> xaf_xform_call_default(Nd, Items, Bound, Flags)
                                         end
                                     end;
-                                    112 -> case ((Hn =:= "par-let") andalso (xaf_list_len(Items) >= 3)) of
-                                        true -> xaf_xform_let_form(Nd, Hn, Bound, Flags);
-                                        false -> xaf_xform_call_default(Nd, Items, Bound, Flags)
+                                    112 -> case (Hn =:= "pack-dyn") of
+                                        true -> xaf_t18b_xform_pack(Nd, Items, Bound, Flags);
+                                        false -> case ((Hn =:= "par-let") andalso (xaf_list_len(Items) >= 3)) of
+                                            true -> xaf_xform_let_form(Nd, Hn, Bound, Flags);
+                                            false -> xaf_xform_call_default(Nd, Items, Bound, Flags)
+                                        end
                                     end;
                                     98 -> case ((Hn =:= "bind") andalso
                                         (xaf_list_len(Items) >= 4) andalso

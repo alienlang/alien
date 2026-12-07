@@ -2121,7 +2121,7 @@ xal_xif_valid_meta_p(M) ->
                                                                                                     false -> nil
                                                                                                 end;
                                                                                                 false -> case (H =:= "__xa_xif_feat") of
-                                                                                                    true -> ((M =:= "(__xa_xif_feat \"t15\")") andalso (xal_list_len(F) =:= 2));
+                                                                                                    true -> case al_truthy(xal_t18_feat_marker_p(M)) of true -> (xal_list_len(F) =:= 2); false -> nil end;
                                                                                                     false -> case (H =:= "__xa_mod_meta") of
                                                                                                         true -> case (xal_list_len(F) =:= 6) of
                                                                                                             true ->
@@ -2191,7 +2191,7 @@ xal_xif_sym_list_p(Xs) ->
         end
     end.
 
-%% Check one def header type-parameter entry: a bare `a`/`!e` symbol or a Wave-T9C `(a Trait ...)` constraint.
+%% Check one def header type-parameter entry: a bare `a`/`!e` symbol, a `(a Trait ...)` constraint, or a constraint with list effect args like `(Store a (!io !fs))`.
 % -spec xal_xif_hdr_tparam_p(any()) -> boolean().
 xal_xif_hdr_tparam_p(X) ->
     case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
@@ -2201,21 +2201,35 @@ xal_xif_hdr_tparam_p(X) ->
                 true ->
                     case al_truthy(xal_xif_proper_list_p(X)) of
                         true ->
-                            case al_pairp(al_cdr(X)) of true -> xal_xif_sym_list_p(X); false -> nil end;
+                            case al_pairp(al_cdr(X)) of
+                                true ->
+                                    case is_atom(al_car(X)) of
+                                        true ->
+                                            case (not al_null(al_car(X))) of true -> xal_t18_hdr_entry_args_p(al_cdr(X)); false -> nil end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
                         false -> nil
                     end;
                 false -> nil
             end
     end.
 
-%% Check a def header's type-parameter list, accepting trait-constrained entries beside plain tparams.
+%% Check a def header's type-parameter list, accepting trait-constrained entries and Wave-T15/T18 `:where` tails beside plain tparams.
 % -spec xal_xif_hdr_tparam_list_p(any()) -> boolean().
 xal_xif_hdr_tparam_list_p(Xs) ->
     case (Xs =:= nil orelse Xs =:= []) of
         true -> true;
-        false -> case ((is_list(Xs) andalso Xs =/= []) andalso al_truthy(xal_xif_hdr_tparam_p(al_car(Xs)))) of
-            true -> xal_xif_hdr_tparam_list_p(al_cdr(Xs));
-            false -> nil
+        false -> case ((is_list(Xs) andalso Xs =/= []) andalso
+            is_atom(al_car(Xs)) andalso
+            (not al_null(al_car(Xs))) andalso
+            (string:lowercase(al_str(al_car(Xs))) =:= ":where")) of
+            true -> xal_t15_where_p(al_cdr(Xs));
+            false -> case ((is_list(Xs) andalso Xs =/= []) andalso al_truthy(xal_xif_hdr_tparam_p(al_car(Xs)))) of
+                true -> xal_xif_hdr_tparam_list_p(al_cdr(Xs));
+                false -> nil
+            end
         end
     end.
 
@@ -2578,7 +2592,14 @@ xal_xif_records_ok_p(Stk, N) ->
                             xal_xif_records_ok_p(xal_xif_rec_push_types(al_cdr(al_car(Stk)), al_cdr(Stk)), al_wrap((N + 1)));
                         false -> nil
                     end;
-                    false -> xal_xif_records_ok_p(xal_xif_push_elems(al_car(Stk), al_cdr(Stk)), al_wrap((N + 1)))
+                    false -> case al_truthy(xal_t18_dyn_head_p(al_car(al_car(Stk)))) of
+                        true -> case al_truthy(xal_t18_dyn_type_p(al_car(Stk))) of
+                            true ->
+                                xal_xif_records_ok_p(xal_t18_dyn_push_types(al_car(Stk), al_cdr(Stk)), al_wrap((N + 1)));
+                            false -> nil
+                        end;
+                        false -> xal_xif_records_ok_p(xal_xif_push_elems(al_car(Stk), al_cdr(Stk)), al_wrap((N + 1)))
+                    end
                 end
             end
         end
@@ -2732,7 +2753,11 @@ xal_xif_parse_sig(Body) ->
 % -spec xal_xif_parse_loop(string(), integer(), integer(), boolean(), xal_strlist(), xal_strlist(), xal_veclist()) -> any().
 xal_xif_parse_loop(Text, Pos, N, SeenT, Trigs, Metas, Sigs) ->
     case (Pos >= N) of
-        true -> {values, al_vec([Trigs, lists:reverse(Metas), lists:reverse(Sigs)]), nil};
+        true ->
+            case al_truthy(xal_t18_iface_meta_ok_p(Metas)) of
+                true -> {values, al_vec([Trigs, lists:reverse(Metas), lists:reverse(Sigs)]), nil};
+                false -> {values, nil, "Malformed interface metadata line"}
+            end;
         false ->
             E = xal_xif_line_end(Text, Pos, N),
             Nxt = al_wrap((E + 1)),

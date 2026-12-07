@@ -1290,6 +1290,8 @@ func xatCompilerModules() any {
 		"xa_comp_traits_mp",
 		"xa_comp_traits_at",
 		"xa_comp_traits_xu",
+		"xa_comp_tref",
+		"xa_comp_trdyn",
 		"xa_comp_types",
 		"xa_comp_types_unify",
 		"xa_comp_types_join",

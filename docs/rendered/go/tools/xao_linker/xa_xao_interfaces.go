@@ -2382,7 +2382,7 @@ func xalXifValidMetaP(m string) bool {
 													},
 												)
 											} else if alEqual(h, "__xa_xif_feat") {
-												return (alEqual(m, "(__xa_xif_feat \"t15\")") && (xalListLen(f) == 2))
+												return alAnd(xalT18FeatMarkerP(m), func() any { return (xalListLen(f) == 2) })
 											} else if alEqual(h, "__xa_mod_meta") {
 												return alAnd(
 													(xalListLen(f) == 6),
@@ -2439,16 +2439,26 @@ func xalXifSymListP(xs any) bool {
 	}
 }
 
-// Check one def header type-parameter entry: a bare `a`/`!e` symbol or a Wave-T9C `(a Trait ...)` constraint.
+// Check one def header type-parameter entry: a bare `a`/`!e` symbol, a `(a Trait ...)` constraint, or a constraint with list effect args like `(Store a (!io !fs))`.
 func xalXifHdrTparamP(x any) bool {
 	return ((symbolp(x) && (!(x == nil))) ||
-		(pairp(x) && alTruthy(xalXifProperListP(x)) && pairp(alTail(x)) && alTruthy(xalXifSymListP(x))))
+		(pairp(x) &&
+			alTruthy(xalXifProperListP(x)) &&
+			pairp(alTail(x)) &&
+			symbolp(alHead(x)) &&
+			(!(alHead(x) == nil)) &&
+			alTruthy(xalT18HdrEntryArgsP(alTail(x)))))
 }
 
-// Check a def header's type-parameter list, accepting trait-constrained entries beside plain tparams.
+// Check a def header's type-parameter list, accepting trait-constrained entries and Wave-T15/T18 `:where` tails beside plain tparams.
 func xalXifHdrTparamListP(xs any) bool {
 	if (xs == nil) {
 		return true
+	} else if (pairp(xs) &&
+		symbolp(alHead(xs)) &&
+		(!(alHead(xs) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(xs))), ":where")) {
+		return xalT15WhereP(alTail(xs))
 	} else if (pairp(xs) && alTruthy(xalXifHdrTparamP(alHead(xs)))) {
 		return xalXifHdrTparamListP(alTail(xs))
 	} else {
@@ -2762,6 +2772,9 @@ func xalXifRecordsOkP(stk any, n int64) bool {
 	} else if alTruthy(xalXifRecHeadP(alHead(alHead(stk)))) {
 		return (alTruthy(xalXifRecItemsOkP(alTail(alHead(stk)), nil)) &&
 			alTruthy(xalXifRecordsOkP(xalXifRecPushTypes(alTail(alHead(stk)), alTail(stk)), alWrap((n + 1)))))
+	} else if alTruthy(xalT18DynHeadP(alHead(alHead(stk)))) {
+		return (alTruthy(xalT18DynTypeP(alHead(stk))) &&
+			alTruthy(xalXifRecordsOkP(xalT18DynPushTypes(alHead(stk), alTail(stk)), alWrap((n + 1)))))
 	} else {
 		return xalXifRecordsOkP(xalXifPushElems(alHead(stk), alTail(stk)), alWrap((n + 1)))
 	}
@@ -2896,7 +2909,11 @@ func xalXifParseSig(body string) any {
 // Parses interface text -> (values (vec trigs metas sigs) err). metas: sexp texts, sigs: (vec name ar stub) in order.
 func xalXifParseLoop(text string, pos int64, n int64, seenT bool, trigs XalStrlist, metas XalStrlist, sigs XalVeclist) (any, any) {
 	if (pos >= n) {
-		return []any{trigs, reverse(metas), reverse(sigs)}, nil
+		if alTruthy(xalT18IfaceMetaOkP(metas)) {
+			return []any{trigs, reverse(metas), reverse(sigs)}, nil
+		} else {
+			return nil, "Malformed interface metadata line"
+		}
 	} else {
 		e := xalXifLineEnd(text, pos, n)
 		nxt := alWrap((e + 1))

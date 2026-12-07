@@ -68,28 +68,32 @@ xaf_t15_pimpl_hdr_p(A0, A1) ->
                                             true ->
                                                 case (not al_truthy(xaf_t15_kw_sym_p(H1))) of
                                                     true ->
-                                                        case xaf_impl_cons_shape_p(A0) of
+                                                        case xaf_t18b_impl_prefix_p(A0) of
                                                             AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                                             _ ->
-                                                                case (al_at(A0, 0) =:= list) of
-                                                                    true ->
-                                                                        case al_pairp(al_at(A0, 1)) of
+                                                                case xaf_impl_cons_shape_p(A0) of
+                                                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                                                    _ ->
+                                                                        case (al_at(A0, 0) =:= list) of
                                                                             true ->
-                                                                                case al_pairp(al_cdr(al_at(A0, 1))) of
+                                                                                case al_pairp(al_at(A0, 1)) of
                                                                                     true ->
-                                                                                        begin
-                                                                                            Vset = xaf_t15_bare_tyvar_set(al_at(A0, 1), #{}),
-                                                                                            case (not (Vset =:= nil orelse Vset =:= [])) of
-                                                                                                true ->
-                                                                                                    xaf_any_p(al_cdr(al_at(A1, 1)), fun(It) -> xaf_t15_node_uses_var_p(xaf_item_node(It), Vset) end);
-                                                                                                false -> nil
-                                                                                            end
+                                                                                        case al_pairp(al_cdr(al_at(A0, 1))) of
+                                                                                            true ->
+                                                                                                begin
+                                                                                                    Vset = xaf_t15_bare_tyvar_set(al_at(A0, 1), #{}),
+                                                                                                    case (not (Vset =:= nil orelse Vset =:= [])) of
+                                                                                                        true ->
+                                                                                                            xaf_any_p(al_cdr(al_at(A1, 1)), fun(It) -> xaf_t15_node_uses_var_p(xaf_item_node(It), Vset) end);
+                                                                                                        false -> nil
+                                                                                                    end
+                                                                                                end;
+                                                                                            false -> nil
                                                                                         end;
                                                                                     false -> nil
                                                                                 end;
                                                                             false -> nil
-                                                                        end;
-                                                                    false -> nil
+                                                                        end
                                                                 end
                                                         end;
                                                     false -> nil
@@ -234,7 +238,8 @@ xaf_t15_xform_where_hdr(HdrNd, Bound) ->
             {values, _Pre, WIt, Ctrs} = xaf_t15_split_where(al_at(HdrNd, 1), nil),
             case ((not (WIt =:= nil orelse WIt =:= [])) andalso
                 (is_list(Ctrs) andalso Ctrs =/= []) andalso
-                al_truthy(xaf_node_over_col_p(HdrNd, maps:get("__xaf_src__", Bound, nil), 80))) of
+                (al_truthy(xaf_node_over_col_p(HdrNd, maps:get("__xaf_src__", Bound, nil), 80)) orelse
+                    al_truthy(xaf_t18b_trait_hdr_change_p(Ctrs, Bound)))) of
                 true -> {values, true, xaf_t15_mk_where_hdr_node(al_at(HdrNd, 1), al_at(HdrNd, 2))};
                 false -> {values, nil, HdrNd}
             end
@@ -293,7 +298,7 @@ xaf_t15_emit_where_ctrs(Src, Ctrs, Ccol, Acc) ->
         false ->
             It = al_car(Ctrs),
             Tr = xaf_emit_triv(xaf_item_triv(It), Ccol, nil),
-            Bs = xaf_emit_item_body(Src, It, Ccol),
+            Bs = xaf_t18b_emit_trait_hdr_item(Src, It, Ccol),
             xaf_t15_emit_where_ctrs(
                 Src,
                 al_cdr(Ctrs),
@@ -307,14 +312,16 @@ xaf_t15_emit_where_ctrs(Src, Ctrs, Ccol, Acc) ->
 xaf_t15_emit_where_hdr(Src, Nd, Col) ->
     Items = al_at(Nd, 1),
     Trail = al_at(Nd, 2),
+    Flat = xaf_t18b_flat_effect_header(Src, Nd, Col),
     Inl = case (Trail =:= nil orelse Trail =:= []) of
         true -> xaf_emit_inline_args(Src, Items, al_wrap((Col + 1)), nil);
         false -> nil
     end,
-    case ((not (Inl =:= nil orelse Inl =:= [])) andalso (((Col + 1) + al_len(Inl)) =< 80)) of
-        true -> ("(" ++ al_sub(Inl, 1, al_len(Inl)) ++ ")");
-        false ->
-            {values, Pre, WIt, Ctrs} = xaf_t15_split_where(Items, nil),
+    case ((not (Flat =:= nil orelse Flat =:= [])) andalso (al_wrap((Col + al_len(Flat))) =< 80)) of
+        true -> Flat;
+        false -> case ((not (Inl =:= nil orelse Inl =:= [])) andalso (((Col + 1) + al_len(Inl)) =< 80)) of
+            true -> ("(" ++ al_sub(Inl, 1, al_len(Inl)) ++ ")");
+            false -> {values, Pre, WIt, Ctrs} = xaf_t15_split_where(Items, nil),
             PreInl = xaf_emit_inline_args(Src, Pre, al_wrap((Col + 1)), nil),
             PreS = case (not (PreInl =:= nil orelse PreInl =:= [])) of
                 true -> al_sub(PreInl, 1, al_len(PreInl));
@@ -327,7 +334,7 @@ xaf_t15_emit_where_hdr(Src, Nd, Col) ->
                 al_null(xaf_item_triv(WIt)) andalso
                 al_null(xaf_item_triv(C0)) andalso
                 (al_len(xaf_item_eol(WIt)) =:= 0)) of
-                true -> xaf_emit_item_body(Src, C0, OnSameCol);
+                true -> xaf_t18b_emit_trait_hdr_item(Src, C0, OnSameCol);
                 false -> nil
             end,
             SameOk = ((not (C0Same =:= nil orelse C0Same =:= [])) andalso
@@ -341,7 +348,7 @@ xaf_t15_emit_where_hdr(Src, Nd, Col) ->
                     Wcol = al_wrap((Col + 2)),
                     Wtr = xaf_emit_triv(xaf_item_triv(WIt), Wcol, nil),
                     Ccol = al_wrap((Wcol + al_wrap((al_len(WS) + 1)))),
-                    C0S = xaf_emit_item_body(Src, C0, Ccol),
+                    C0S = xaf_t18b_emit_trait_hdr_item(Src, C0, Ccol),
                     RestS_1 = xaf_t15_emit_where_ctrs(Src, al_cdr(Ctrs), Ccol, nil),
                     xaf_emit_close(
                         ("(" ++ PreS ++ "\n" ++ Wtr ++ xaf_spaces(Wcol) ++ WS ++ " " ++ C0S ++ RestS_1),
@@ -349,6 +356,7 @@ xaf_t15_emit_where_hdr(Src, Nd, Col) ->
                         Ccol
                     )
             end
+        end
     end.
 
 %% Self-test part 1: multi-parameter traits, N-ary concrete and parameterized impls, `(def- ...)` concrete impl,

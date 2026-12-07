@@ -252,6 +252,8 @@ func xaoT15ImplTargetsOkP(ts any, n int64) bool {
 		return (n >= 1)
 	} else if (!pairp(ts)) {
 		return nil
+	} else if alTruthy(xaoT18bEffArgP(alHead(ts))) {
+		return ((n >= 1) && alTruthy(xaoT18bEffTailP(ts)))
 	} else if alTruthy(xaoT15ImplTargetOkP(alHead(ts))) {
 		return xaoT15ImplTargetsOkP(alTail(ts), alWrap((n + 1)))
 	} else {
@@ -292,7 +294,8 @@ func xaoT15PimplFormP(f any) bool {
 	return (pairp(f) &&
 		alEq(alHead(f), alSym("impl")) &&
 		alTruthy(xaoT15PimplShapeP(f)) &&
-		alTruthy(xaoT15PimplDeclsOkP(alHead(alTail(f)), map[any]any{}, 0)) &&
+		(alTruthy(xaoT15PimplDeclsOkP(alHead(alTail(f)), map[any]any{}, 0)) ||
+			alTruthy(xaoFnHdrValidP(alCons(alSym("impl"), alHead(alTail(f)))))) &&
 		alTruthy(xaoT15ImplHeadOkP(nth(2, f))))
 }
 
@@ -342,7 +345,7 @@ func xaoT15TraitFormP(f any) bool {
 		pairp(alHead(alTail(f))) &&
 		alTruthy(xaoProperListP(alHead(alTail(f)))) &&
 		alTruthy(xaoT15TvarP(alHead(alHead(alTail(f))))) &&
-		alTruthy(xaoT15TvarsOkP(alTail(alHead(alTail(f))), map[any]any{}, 0, 1)) &&
+		alTruthy(xaoT18bTraitParamsOkP(alTail(alHead(alTail(f))), map[any]any{}, nil)) &&
 		alTruthy(xaoT15TraitBodyOkP(alTail(alTail(f)))))
 }
 
@@ -453,7 +456,12 @@ func xaoT15ConstraintOkP(c any) bool {
 					},
 				)
 			} else {
-				return alAnd(xaoT15CheadP(alHead(c)), func() any { return xaoT15CtypesOkP(alTail(c), 0) })
+				return alAnd(
+					xaoT15CheadP(alHead(c)),
+					func() any {
+						return xaoT18bTraitArgsOkP(alTail(c), xaoT15CtypeOkP, nil)
+					},
+				)
 			}
 		}()))
 }
@@ -1149,6 +1157,8 @@ func xaoT15LgExpr(e any, shadow any, intVars any, impureFns any) any {
 		return alCons(e, 0)
 	} else if (!symbolp(alHead(e))) {
 		return xaoT15LgList(e, shadow, intVars, impureFns)
+	} else if alEq(alHead(e), alSym("pack-dyn")) {
+		return xaoT18bLitgetPack(e, shadow, intVars, impureFns)
 	} else if alTruthy(xaoT15LgOpaqueHeadP(alHead(e))) {
 		return alCons(e, 0)
 	} else if alTruthy(member(alHead(e), []any{alSym("let"), alSym("let*"), alSym("par-let")})) {

@@ -820,6 +820,7 @@
            (args (cdr e)))
        (cond
          ((or (equal hn "quote") (equal hn "__xa_vec_lit") (equal hn "quasiquote")) t)
+         ((equal hn "pack-dyn") (if (and (pairp args) (pairp (cdr args))) (xae-t12-walk (cadr args) env noms smap fsigs) t))
          ((or (equal hn "def") (equal hn "def-") (equal hn "defun") (equal hn "defun-local"))
           (xae-t12-walk-def args env noms smap fsigs))
          ((equal hn "lambda") (xae-t12-walk-lambda args env noms smap fsigs))

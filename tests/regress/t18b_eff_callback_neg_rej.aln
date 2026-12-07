@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B1: an !io callback cannot flow through a determined !e bound to !pure (the specialization's callback
+;; parameter is pure).
+(trait (Each s !e) (each ((x s) (f (fn (str) i64 !e))) -> i64 !e))
+(struct Bag (xs (list str)))
+(impl (Each Bag) (def each ((x Bag) (f (fn (str) i64 !pure))) -> i64 (len (Bag-xs x))))
+(def (run a !e :where (Each a !e)) ((b a) (f (fn (str) i64 !e))) -> i64 !e (each b f))
+(def main () -> i64 !io (run (make-Bag (list "a")) (lambda ((s str)) -> i64 !io (progn (print s) 1))))

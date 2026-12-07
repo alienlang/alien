@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 28 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 71 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -103,6 +103,16 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string {
@@ -669,5 +679,689 @@ func xalStT18cXif(comp string) any {
 			)
 		},
 	)
+}
+
+// True for the two exact XIF1 feature markers accepted by the Wave-T18 linker: t15 and t18.
+func xalT18FeatMarkerP(m string) bool {
+	return (alEqual(m, "(__xa_xif_feat \"t15\")") || alEqual(m, "(__xa_xif_feat \"t18\")"))
+}
+
+// Whitelist of valid capability base names, mirroring `xa-cap-name-valid-p` in src/xa_comp_mac_struct.aln.
+func xalT18CapBaseP(low string) bool {
+	return (alEqual(low, "io") ||
+		alEqual(low, "fs-ro") ||
+		alEqual(low, "fs-rw") ||
+		alEqual(low, "fs") ||
+		alEqual(low, "net") ||
+		alEqual(low, "exec") ||
+		alEqual(low, "actors") ||
+		alEqual(low, "jit") ||
+		alEqual(low, "try") ||
+		alEqual(low, "dyn") ||
+		alEqual(low, "ffi"))
+}
+
+// FBIP-capable container base names, mirroring `xa-type-fbip-base-p` in src/xa_comp_mac.aln.
+func xalT18FbipBaseP(low string) bool {
+	return (alEqual(low, "strbuf") ||
+		alEqual(low, "vec") ||
+		alEqual(low, "map") ||
+		alEqual(low, "i64-vec") ||
+		alEqual(low, "f64-vec") ||
+		alEqual(low, "f32-vec") ||
+		alEqual(low, "i32-vec") ||
+		alEqual(low, "u8-vec"))
+}
+
+// True for a lowercase `"!cap"` capability string (excluding `!pure` and effect variables).
+func xalT18CapStrP(x any) bool {
+	return (stringp(x) &&
+		(alLen(x) >= 2) &&
+		(alAt(x, 0) == 33) &&
+		alEqual(x, stringDowncase(x)) &&
+		alTruthy(xalT18CapBaseP(alSub(x, 1, alLen(x)))))
+}
+
+// True for a valid lowercase `"!e"` effect variable string (not pure, unique, a capability, or an FBIP base).
+func xalT18EffVarStrP(x any) bool {
+	return (stringp(x) &&
+		(alLen(x) >= 2) &&
+		(alAt(x, 0) == 33) &&
+		alEqual(x, stringDowncase(x)) &&
+		(stringFind(x, "/", 0) < 0) &&
+		(stringFind(x, " ", 0) < 0) &&
+		alTruthy(func() any {
+			low := alSub(x, 1, alLen(x))
+			return ((!(alEqual(low, "pure"))) &&
+				(!(alEqual(low, "unique"))) &&
+				(!alTruthy(xalT18CapBaseP(low))) &&
+				(!alTruthy(xalT18FbipBaseP(low))))
+		}()))
+}
+
+// True for a proper list of valid effect variable strings.
+func xalT18EffVarsP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else if alTruthy(xalT18EffVarStrP(alHead(xs))) {
+		return xalT18EffVarsP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// True for one valid effect-parameter variance string (`"co"`, `"contra"`, or `"inv"`).
+func xalT18VarianceP(x any) bool {
+	return (stringp(x) && (alEqual(x, "co") || alEqual(x, "contra") || alEqual(x, "inv")))
+}
+
+// True for a proper list of valid variance strings.
+func xalT18VariancesP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else if alTruthy(xalT18VarianceP(alHead(xs))) {
+		return xalT18VariancesP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Byte-order strict less-than comparison helper on two strings starting at index `i`.
+func xalT18StrLtAt(a string, b string, i int64, na int64, nb int64) bool {
+	if ((i >= na) && (i >= nb)) {
+		return nil
+	} else if (i >= na) {
+		return true
+	} else if (i >= nb) {
+		return nil
+	} else if (alAt(a, i) < alAt(b, i)) {
+		return true
+	} else if (alAt(a, i) > alAt(b, i)) {
+		return nil
+	} else {
+		return xalT18StrLtAt(a, b, alWrap((i + 1)), na, nb)
+	}
+}
+
+// Strict byte-value ordering on strings for checking normal-form sorted, deduplicated effect lists.
+func xalT18StrLtP(a string, b string) bool {
+	return xalT18StrLtAt(a, b, 0, alLen(a), alLen(b))
+}
+
+// True for the `:eff` keyword symbol heading a Wave-T18 trait2 or impl2 effect slot.
+func xalT18EffKwP(x any) bool {
+	return (symbolp(x) && (!(x == nil)) && alEqual(stringDowncase(alStr(x)), ":eff"))
+}
+
+// Validates index 8 of `__xa_trait_meta2`: `(:eff ("!e" ...) ("co"|"contra"|"inv" ...))` with equal non-empty lengths.
+func xalT18TraitEffP(slot any) bool {
+	return (pairp(slot) &&
+		alTruthy(xalXifProperListP(slot)) &&
+		(xalListLen(slot) == 3) &&
+		alTruthy(xalT18EffKwP(nth(0, slot))) &&
+		pairp(nth(1, slot)) &&
+		alTruthy(xalT18EffVarsP(nth(1, slot))) &&
+		alTruthy(xalT15DistinctP(nth(1, slot), map[any]any{})) &&
+		alTruthy(xalT18VariancesP(nth(2, slot))) &&
+		(xalListLen(nth(1, slot)) == xalListLen(nth(2, slot))))
+}
+
+// True when one method effect entry is `"!pure"`, a valid capability string, or a declared trait effect parameter.
+func xalT18MethodEffOkP(e any, eparams XalStrlist) bool {
+	return (stringp(e) &&
+		(alEqual(e, "!pure") || alTruthy(xalT18CapStrP(e)) || alTruthy(xalT15MemberP(e, eparams))))
+}
+
+// Validates a `__xa_trait_meta2` method's effect list against the trait's declared effect parameters.
+func xalT18MethodEffsP(es any, eparams XalStrlist) bool {
+	if (es == nil) {
+		return true
+	} else if (!pairp(es)) {
+		return nil
+	} else if alTruthy(xalT18MethodEffOkP(alHead(es), eparams)) {
+		return xalT18MethodEffsP(alTail(es), eparams)
+	} else {
+		return nil
+	}
+}
+
+// Validates one slot-4 variable entry of `__xa_impl_meta2`, rejecting `"!e"` effect params and `":where"` keywords.
+func xalT18IvarEntryP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else if (alTruthy(xalT15StrP(alHead(xs))) &&
+		(!(alAt(alHead(xs), 0) == 33)) &&
+		(!(alAt(alHead(xs), 0) == 58))) {
+		return xalT18IvarEntryP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Validates a normal-form effect list in `impl_meta2` index 6: strictly ascending valid capability or listed param strings, no `"!pure"`.
+func xalT18EffNormListP(xs any, eparams XalStrlist, prev *string) bool {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else {
+		s := alHead(xs)
+		return (stringp(s) &&
+			(alTruthy(xalT18CapStrP(s)) || alTruthy(xalT15MemberP(s, eparams))) &&
+			((prev == nil) || alTruthy(xalT18StrLtP(prev, s))) &&
+			alTruthy(xalT18EffNormListP(alTail(xs), eparams, s)))
+	}
+}
+
+// Validates one effect argument `E` in `impl_meta2` index 6: either a normal-form list or a bare listed `"!e"` string.
+func xalT18EffArgP(e any, eparams XalStrlist) bool {
+	if stringp(e) {
+		return xalT15MemberP(e, eparams)
+	} else if (e == nil) {
+		return true
+	} else if (pairp(e) && alTruthy(xalXifProperListP(e))) {
+		return xalT18EffNormListP(e, eparams, nil)
+	} else {
+		return nil
+	}
+}
+
+// Validates a proper list of effect arguments in `impl_meta2` index 6.
+func xalT18EffArgsP(es any, eparams XalStrlist) bool {
+	if (es == nil) {
+		return true
+	} else if (!pairp(es)) {
+		return nil
+	} else if alTruthy(xalT18EffArgP(alHead(es), eparams)) {
+		return xalT18EffArgsP(alTail(es), eparams)
+	} else {
+		return nil
+	}
+}
+
+// Records any listed effect parameters appearing in a validated effect argument `e` into `det`.
+func xalT18CollectDet(e any, eparams XalStrlist, det XalStrset) XalStrset {
+	if (e == nil) {
+		return det
+	} else if stringp(e) {
+		if alTruthy(xalT15MemberP(e, eparams)) {
+			return alNarrow[XalStrset](alPut(det, e, true))
+		} else {
+			return det
+		}
+	} else if pairp(e) {
+		d1 := func() any { if (stringp(alHead(e)) && alTruthy(xalT15MemberP(alHead(e), eparams))) { return alPut(det, alHead(e), true) }; return det }()
+		return xalT18CollectDet(alTail(e), eparams, d1)
+	} else {
+		return det
+	}
+}
+
+// Validates the effect-argument tail of one `:where` constraint in `impl_meta2` index 6 and tracks determined params.
+func xalT18ConsEffsP(es any, eparams XalStrlist, det XalStrset) any {
+	if (es == nil) {
+		return alCons(true, det)
+	} else if (!pairp(es)) {
+		return nil
+	} else if alTruthy(xalT18EffArgP(alHead(es), eparams)) {
+		return xalT18ConsEffsP(alTail(es), eparams, xalT18CollectDet(alHead(es), eparams, det))
+	} else {
+		return nil
+	}
+}
+
+// Validates the type-argument prefix and effect-argument tail of one `:where` constraint in `impl_meta2` index 6.
+func xalT18ConsArgsP(args any, ivars XalStrlist, eparams XalStrlist, ntys int64, det XalStrset) any {
+	if (args == nil) {
+		if (ntys > 0) {
+			return alCons(true, det)
+		} else {
+			return nil
+		}
+	} else if (!pairp(args)) {
+		return nil
+	} else if (stringp(alHead(args)) && (alLen(alHead(args)) > 0) && (!(alAt(alHead(args), 0) == 33))) {
+		if (alEqual(alHead(args), stringDowncase(alHead(args))) &&
+			(alTruthy(xalT15MemberP(alHead(args), ivars)) || (alAt(alHead(args), 0) == 40))) {
+			return xalT18ConsArgsP(alTail(args), ivars, eparams, alWrap((ntys + 1)), det)
+		} else {
+			return nil
+		}
+	} else if (ntys > 0) {
+		return xalT18ConsEffsP(args, eparams, det)
+	} else {
+		return nil
+	}
+}
+
+// Validates all `:where` constraints in `impl_meta2` index 6, returning `(cons t det-set)` or nil.
+func xalT18ConsListP(cs any, ivars XalStrlist, eparams XalStrlist, det XalStrset) any {
+	if (cs == nil) {
+		return alCons(true, det)
+	} else if (!pairp(cs)) {
+		return nil
+	} else {
+		c := alHead(cs)
+		if (pairp(c) &&
+			alTruthy(xalXifProperListP(c)) &&
+			alTruthy(xalT15NameP(alHead(c))) &&
+			pairp(alTail(c))) {
+			r := xalT18ConsArgsP(alTail(c), ivars, eparams, 0, det)
+			if (r == nil) {
+				return nil
+			} else {
+				return xalT18ConsListP(alTail(cs), ivars, eparams, alTail(r))
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Checks the determination rule: every listed effect parameter appears in `det`.
+func xalT18AllDetP(eparams XalStrlist, det XalStrset) bool {
+	if (eparams == nil) {
+		return true
+	} else if alHas(det, alHead(eparams)) {
+		return xalT18AllDetP(alTail(eparams), det)
+	} else {
+		return nil
+	}
+}
+
+// Validates index 6 of `__xa_impl_meta2`: `(:eff ("!e" ...) (E1 ...) (("<trait>" "<tyarg>" ... E ...) ...))`.
+func xalT18ImplEffP(slot any, ivars XalStrlist) bool {
+	return (pairp(slot) &&
+		alTruthy(xalXifProperListP(slot)) &&
+		(xalListLen(slot) == 4) &&
+		alTruthy(xalT18EffKwP(nth(0, slot))) &&
+		alTruthy(xalT18EffVarsP(nth(1, slot))) &&
+		alTruthy(xalT15DistinctP(nth(1, slot), map[any]any{})) &&
+		(pairp(nth(1, slot)) || pairp(nth(2, slot))) &&
+		alTruthy(xalT18EffArgsP(nth(2, slot), nth(1, slot))) &&
+		alTruthy(func() any {
+			r := xalT18ConsListP(nth(3, slot), ivars, nth(1, slot), map[any]any{})
+			return alAnd((!(r == nil)), func() any { return xalT18AllDetP(nth(1, slot), alTail(r)) })
+		}()))
+}
+
+// True when a parsed XIF1 metadata text is a 9-element `__xa_trait_meta2` or 7-element `__xa_impl_meta2`.
+func xalT18MetaNeedsMarkerP(m string) bool {
+	h := xalT15MetaHead(m)
+	if (!(alEqual(h, "__xa_trait_meta2") || alEqual(h, "__xa_impl_meta2"))) {
+		return nil
+	} else {
+		r := tryParseLisp(m)
+		if (!(alEq(alAt(r, 0), alSym("ok")) && pairp(alAt(r, 1)) && pairp(alHead(alAt(r, 1))))) {
+			return nil
+		} else {
+			n := xalListLen(alHead(alAt(r, 1)))
+			return ((alEqual(h, "__xa_trait_meta2") && (n == 9)) || (alEqual(h, "__xa_impl_meta2") && (n == 7)))
+		}
+	}
+}
+
+// Scans one interface's metadata list to verify whether any record requires the `t18` feature marker.
+func xalT18MetasNeedMarkerP(ms XalStrlist) bool {
+	if (ms == nil) {
+		return nil
+	} else if alTruthy(xalT18MetaNeedsMarkerP(alHead(ms))) {
+		return true
+	} else {
+		return xalT18MetasNeedMarkerP(alTail(ms))
+	}
+}
+
+// Interface-level gate: 9-element `trait2` and 7-element `impl2` records are accepted only with `(__xa_xif_feat "t18")`.
+func xalT18IfaceMetaOkP(metas XalStrlist) bool {
+	if alTruthy(xalT15MemberP("(__xa_xif_feat \"t18\")", metas)) {
+		return true
+	} else {
+		return (!alTruthy(xalT18MetasNeedMarkerP(metas)))
+	}
+}
+
+// True for a `!`-prefixed effect symbol allowed inside a list effect argument (valid cap or effect var, not `!pure`).
+func xalT18EffListSymP(x any) bool {
+	return (symbolp(x) &&
+		(!(x == nil)) &&
+		alTruthy(func() any {
+			raw := alStr(x)
+			return alAnd(
+				(alLen(raw) >= 2),
+				func() any {
+					return alAnd(
+						(alAt(raw, 0) == 33),
+						func() any {
+							return alAnd(
+								(stringFind(raw, "/", 0) < 0),
+								func() any {
+									return func() any {
+										low := stringDowncase(alSub(raw, 1, alLen(raw)))
+										return ((!(alEqual(low, "pure"))) && (!(alEqual(low, "unique"))) && (!alTruthy(xalT18FbipBaseP(low))))
+									}()
+								},
+							)
+						},
+					)
+				},
+			)
+		}()))
+}
+
+// True for a non-empty proper list of effect symbols such as `(!io !fs)` in a stub constraint header.
+func xalT18HdrEffListP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else if alTruthy(xalT18EffListSymP(alHead(xs))) {
+		return xalT18HdrEffListP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// Validates arguments of a parenthesized generic header entry, allowing list effect args like `(!io !fs)`.
+func xalT18HdrEntryArgsP(xs any) bool {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else if ((symbolp(alHead(xs)) && (!(alHead(xs) == nil))) ||
+		(pairp(alHead(xs)) &&
+			alTruthy(xalXifProperListP(alHead(xs))) &&
+			alTruthy(xalT18HdrEffListP(alHead(xs))))) {
+		return xalT18HdrEntryArgsP(alTail(xs))
+	} else {
+		return nil
+	}
+}
+
+// True for the `dyn` type head symbol in an XIF1 signature stub.
+func xalT18DynHeadP(h any) bool {
+	return (symbolp(h) && (!(h == nil)) && alEqual(stringDowncase(alStr(h)), "dyn"))
+}
+
+// True for a plain trait or associated-type name symbol (non-nil, not `t`, no leading `:`, `!`, or space).
+func xalT18TraitSymP(x any) bool {
+	return (symbolp(x) &&
+		(!(x == nil)) &&
+		(!(alEq(x, true))) &&
+		alTruthy(func() any {
+			s := alStr(x)
+			return ((alLen(s) > 0) && (!(alAt(s, 0) == 58)) && (!(alAt(s, 0) == 33)) && (!(alAt(s, 0) == 32)))
+		}()))
+}
+
+// True for one effect symbol inside `(dyn ...)`, rejecting `!dyn`, `!unique`, FBIP bases, and `!pure` in lists.
+func xalT18DynEffSymP(x any, allowPure bool) bool {
+	return (symbolp(x) &&
+		(!(x == nil)) &&
+		alTruthy(func() any {
+			raw := alStr(x)
+			return alAnd(
+				(alLen(raw) >= 2),
+				func() any {
+					return alAnd(
+						(alAt(raw, 0) == 33),
+						func() any {
+							return alAnd(
+								(stringFind(raw, "/", 0) < 0),
+								func() any {
+									return func() any {
+										low := stringDowncase(alSub(raw, 1, alLen(raw)))
+										if alEqual(low, "pure") {
+											return allowPure
+										} else if (alEqual(low, "dyn") || alEqual(low, "unique") || alTruthy(xalT18FbipBaseP(low))) {
+											return nil
+										} else {
+											return true
+										}
+									}()
+								},
+							)
+						},
+					)
+				},
+			)
+		}()))
+}
+
+// True for a non-empty proper list of distinct valid `dyn` effect symbols (e.g. `(!fs)` or `(!fs !io)`).
+func xalT18DynEffListP(xs any, seen XalStrset) bool {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else if alTruthy(xalT18DynEffSymP(alHead(xs), nil)) {
+		k := stringDowncase(alStr(alHead(xs)))
+		if alHas(seen, k) {
+			return nil
+		} else {
+			return xalT18DynEffListP(alTail(xs), alPut(seen, k, true))
+		}
+	} else {
+		return nil
+	}
+}
+
+// True for one effect argument in a `(dyn (<trait> <E> ...))` type: `!pure`, `!cap`/`!e`, or `(!c ...)`.
+func xalT18DynEffArgP(x any) bool {
+	return (alTruthy(xalT18DynEffSymP(x, true)) ||
+		(pairp(x) && alTruthy(xalXifProperListP(x)) && alTruthy(xalT18DynEffListP(x, map[any]any{}))))
+}
+
+// True for an associated-type binding `(= (<Assoc>) T)` inside a `(dyn ...)` spec.
+func xalT18DynAssocP(x any) bool {
+	return (pairp(x) &&
+		alTruthy(xalXifProperListP(x)) &&
+		(xalListLen(x) == 3) &&
+		symbolp(nth(0, x)) &&
+		(!(nth(0, x) == nil)) &&
+		alEqual(alStr(nth(0, x)), "=") &&
+		pairp(nth(1, x)) &&
+		alTruthy(xalXifProperListP(nth(1, x))) &&
+		(xalListLen(nth(1, x)) == 1) &&
+		alTruthy(xalT18TraitSymP(alHead(nth(1, x)))) &&
+		(!(nth(2, x) == nil)))
+}
+
+// Validates the tail `<E> ... (= (<A>) T) ...` of a `(dyn (<trait> ...))` type with no duplicate associated types.
+func xalT18DynItemsP(xs any, inAssocs bool, seen XalStrset) bool {
+	if (xs == nil) {
+		return true
+	} else if (!pairp(xs)) {
+		return nil
+	} else if alTruthy(xalT18DynAssocP(alHead(xs))) {
+		k := stringDowncase(alStr(alHead(nth(1, alHead(xs)))))
+		if alHas(seen, k) {
+			return nil
+		} else {
+			return xalT18DynItemsP(alTail(xs), true, alPut(seen, k, true))
+		}
+	} else if ((!alTruthy(inAssocs)) && alTruthy(xalT18DynEffArgP(alHead(xs)))) {
+		return xalT18DynItemsP(alTail(xs), nil, seen)
+	} else {
+		return nil
+	}
+}
+
+// Validates a `(dyn <trait>)` or `(dyn (<trait> <E> ... (= (<A>) T) ...))` type in an XIF1 signature stub.
+func xalT18DynTypeP(x any) bool {
+	return (pairp(x) &&
+		alTruthy(xalXifProperListP(x)) &&
+		(xalListLen(x) == 2) &&
+		alTruthy(xalT18DynHeadP(alHead(x))) &&
+		alTruthy(func() any {
+			spec := nth(1, x)
+			return alOr(
+				xalT18TraitSymP(spec),
+				func() any {
+					return alAnd(
+						pairp(spec),
+						func() any {
+							return alAnd(
+								xalXifProperListP(spec),
+								func() any {
+									return alAnd(
+										xalT18TraitSymP(alHead(spec)),
+										func() any {
+											return xalT18DynItemsP(alTail(spec), nil, map[any]any{})
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		}()))
+}
+
+// Pushes every associated-type RHS inside a validated `(dyn ...)` form onto `rem` for nested type checking.
+func xalT18DynPushItems(xs any, rem any) any {
+	if (!pairp(xs)) {
+		return rem
+	} else if alTruthy(xalT18DynAssocP(alHead(xs))) {
+		return xalT18DynPushItems(alTail(xs), alCons(nth(2, alHead(xs)), rem))
+	} else {
+		return xalT18DynPushItems(alTail(xs), rem)
+	}
+}
+
+// Collects nested type expressions from a validated `(dyn ...)` type onto `rem`.
+func xalT18DynPushTypes(x any, rem any) any {
+	spec := nth(1, x)
+	if pairp(spec) {
+		return xalT18DynPushItems(alTail(spec), rem)
+	} else {
+		return rem
+	}
+}
+
+// Positive and negative checks for Wave-T18 Pillar B feature markers, 9-element trait2, and 7-element impl2 records.
+func xalT18StMeta() *string {
+	tr8c := "(__xa_trait_meta2 \"logger\" \"Logger\" (\"s\") ((\"log-msg\" ((\"x\" s) (\"m\" str)) i64 (\"!io\") nil)) nil nil nil)"
+	tr9 := "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s) (\"k\" str)) (? str) (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\")))"
+	im6 := "(__xa_impl_meta2 \"store\" (\"mem\") ((\"store-get\" \"__xat_impl_store_mem_storez2dget\")) nil nil)"
+	im7c := "(__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil (:eff nil ((\"!fs\")) nil))"
+	im7p := "(__xa_impl_meta2 \"store\" ((cached s)) ((\"store-get\" \"__xat_bimpl_store_cached_store-get\")) ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"s\" (\"!e\")))))"
+	im7b := "(__xa_impl_meta2 \"store\" ((cached s)) ((\"store-get\" \"__xat_bimpl_store_cached_store-get\")) ((\"s\")) () (:eff (\"!e\") (\"!e\") ((\"store\" \"s\" \"!e\"))))"
+	im7m := "(__xa_impl_meta2 \"store\" ((cached s)) ((\"store-get\" \"__xat_bimpl_store_cached_store-get\")) ((\"s\")) () (:eff (\"!e\") ((\"!e\" \"!io\")) ((\"store\" \"s\" (\"!e\")))))"
+	tgen := "(__xa_tgen_meta \"lookup\" t (defun (lookup a !e :where (store a !e)) ((st a) (k str)) -> str !e (let ((v (store-get st k))) (if v v \"\"))) nil (\"store-get\"))"
+	bad := []any{
+		"(__xa_xif_feat \"t99\")",
+		"(__xa_trait_meta2 \"logger\" \"Logger\" (\"s\") ((\"log-msg\" ((\"x\" s)) i64 (\"!x\") nil)) nil nil nil)",
+		"(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"bogus\")))",
+		"(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!e\" \"!e\") (\"co\" \"inv\")))",
+		"(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!x\") nil)) nil nil nil (:eff (\"!e\") (\"co\")))",
+		"(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!io\") (\"co\")))",
+		"(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!vec\") (\"co\")))",
+		"(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff () ()))",
+		"(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s)) str (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\" \"inv\")))",
+		"(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) nil))",
+		"(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"show\" \"s\"))))",
+		"(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\") (\"!e\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"s\" (\"!e\")))))",
+		"(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\") (\":where\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"s\" (\"!e\")))))",
+		"(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!io\" \"!fs\")) nil))",
+		"(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!fs\" \"!fs\")) nil))",
+		"(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!pure\")) nil))",
+		"(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil ((\"!x\")) nil))",
+		"(__xa_impl_meta2 \"store\" ((cached s)) () ((\"s\")) () (:eff (\"!e\") ((\"!e\")) ((\"store\" \"z\" (\"!e\")))))",
+		"(__xa_impl_meta2 \"store\" (\"disk\") () nil nil (:eff nil nil nil))",
+	}
+	if (!(alTruthy(xalXifValidMetaP("(__xa_xif_feat \"t15\")")) &&
+		alTruthy(xalXifValidMetaP("(__xa_xif_feat \"t18\")")) &&
+		(xalXifMetaDupKey("(__xa_xif_feat \"t18\")") == nil))) {
+		return "Self-test failed: Wave-T18 feature marker validation or dup key"
+	} else if (!(alTruthy(xalXifValidMetaP(tr8c)) &&
+		alTruthy(xalXifValidMetaP(tr9)) &&
+		alTruthy(xalXifValidMetaP(im6)) &&
+		alTruthy(xalXifValidMetaP(im7c)) &&
+		alTruthy(xalXifValidMetaP(im7p)) &&
+		alTruthy(xalXifValidMetaP(im7b)) &&
+		alTruthy(xalXifValidMetaP(im7m)) &&
+		alTruthy(xalXifValidMetaP(tgen)))) {
+		return "Self-test failed: Wave-T18 rejected a well-formed trait2/impl2/tgen record"
+	} else if alTruthy(xalStAnyValidMetaP(bad)) {
+		return "Self-test failed: Wave-T18 accepted a malformed meta2 or feature record"
+	} else if (!(alEqual(xalXifTraitMethodsOf([]any{tr9}, nil), []any{alCons("store-get", "store")}))) {
+		return "Self-test failed: 9-element trait2 members were not collected"
+	} else {
+		return nil
+	}
+}
+
+// Interface-level marker gating, overlap invariance over index 6, `:where` list effect args, and `(dyn ...)` stubs.
+func xalT18StIface() *string {
+	tr9 := "(__xa_trait_meta2 \"store\" \"store\" (\"s\") ((\"store-get\" ((\"x\" s) (\"k\" str)) (? str) (\"!e\") nil)) nil nil nil (:eff (\"!e\") (\"co\")))"
+	im6 := "(__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil)"
+	im7 := "(__xa_impl_meta2 \"store\" (\"disk\") ((\"store-get\" \"__xat_impl_store_disk_storez2dget\")) nil nil (:eff nil ((\"!fs\")) nil))"
+	xifOk := bytesConcat(
+		[]any{
+			"XIF1\nM (__xa_xif_feat \"t15\")\nM (__xa_xif_feat \"t18\")\nM ",
+			tr9,
+			"\nM ",
+			im7,
+			"\nS lookup 2 (def (lookup a !e) ((st a) (k str)) -> str !e nil)\n",
+		},
+	)
+	xifNoT18Tr := bytesConcat([]any{"XIF1\nM (__xa_xif_feat \"t15\")\nM ", tr9, "\n"})
+	xifNoT18Im := bytesConcat([]any{"XIF1\nM (__xa_xif_feat \"t15\")\nM ", im7, "\n"})
+	imap := alPut(alPut(map[any]any{}, 0, []any{nil, []any{im6}}), 1, []any{nil, []any{im7}})
+	paths := []any{"u1.xao", "u2.xao"}
+	if alTruthy(xalErrOf(xalXifParse(xifOk))) {
+		return "Self-test failed: XIF1 rejected a valid Wave-T18 interface with t18 marker"
+	} else if (!(alTruthy(xalErrOf(xalXifParse(xifNoT18Tr))) && alTruthy(xalErrOf(xalXifParse(xifNoT18Im))))) {
+		return "Self-test failed: XIF1 accepted a 9-element trait2 or 7-element impl2 without the t18 marker"
+	} else if (!(alTruthy(xalStHasP(xalT15OverlapCheck(0, 2, imap, paths, nil), "overlapping impls of trait store")))) {
+		return "Self-test failed: overlap pass failed to detect overlap between 6-element and 7-element impl2"
+	} else if (!(alTruthy(xalXifValidStubP(
+			"lookup",
+			"(def (lookup a !e :where (Store a !e)) ((st a) (k str)) -> str !e nil)",
+		)) &&
+		alTruthy(xalXifValidStubP(
+			"lookup",
+			"(def (lookup a :where (Store a (!io !fs))) ((st a) (k str)) -> str (!io !fs) nil)",
+		)) &&
+		alTruthy(xalXifHdrTparamP(alHead(alAt(tryParseLisp("(Store a (!io !fs))"), 1)))))) {
+		return "Self-test failed: XIF1 rejected :where effect args in generic stub header"
+	} else if (!(alTruthy(xalXifValidStubP(
+			"total",
+			"(def total ((xs (list (dyn (source (!fs))))) (k str)) -> i64 !fs nil)",
+		)) &&
+		alTruthy(xalXifValidStubP("mk", "(def mk () -> (dyn (source !pure)) nil)")) &&
+		alTruthy(xalXifValidStubP(
+			"it",
+			"(def (it !e) ((x (dyn (m/iter !e (= (item) (record (:k i64))))))) -> i64 !e nil)",
+		)) &&
+		alTruthy(xalXifValidStubP("bare", "(def bare ((x (dyn show))) -> str nil)")) &&
+		alTruthy(xalXifValidStubP("param-dyn", "(def param-dyn ((dyn i64)) -> i64 nil)")))) {
+		return "Self-test failed: XIF1 rejected a valid (dyn ...) type in a signature stub"
+	} else if (alTruthy(xalXifValidStubP("bad1", "(def bad1 ((x (dyn))) -> i64 nil)")) ||
+		alTruthy(xalXifValidStubP("bad2", "(def bad2 ((x (dyn (source !dyn)))) -> i64 nil)")) ||
+		alTruthy(xalXifValidStubP("bad3", "(def bad3 ((x (dyn (source (!pure))))) -> i64 nil)")) ||
+		alTruthy(xalXifValidStubP("bad4", "(def bad4 ((x (dyn (source (= (item) i64) !fs)))) -> i64 nil)")) ||
+		alTruthy(xalXifValidStubP(
+			"bad5",
+			"(def bad5 ((x (dyn (source (= (item) i64) (= (item) str))))) -> i64 nil)",
+		)) ||
+		alTruthy(xalXifValidStubP("bad6", "(def bad6 ((x (dyn (source (= (item) (record (:k))))))) -> i64 nil)"))) {
+		return "Self-test failed: XIF1 accepted a malformed (dyn ...) type in a signature stub"
+	} else {
+		return nil
+	}
+}
+
+// Runs all Wave-T18 Pillar B linker self-tests, returning the first failure message or nil.
+func xalRunSelfTestT18() *string {
+	return alOr(xalT18StMeta(), func() any { return xalT18StIface() })
 }
 

@@ -447,7 +447,10 @@ def xal_run_self_test_sigs() -> str | None:
                                         xal_run_self_test_t14_tgen(),
                                         lambda: al_or(
                                             xal_run_self_test_t15(),
-                                            lambda: al_or(xal_st_ref_marks(), lambda: xal_run_self_test_xu())
+                                            lambda: al_or(
+                                                xal_st_ref_marks(),
+                                                lambda: al_or(xal_run_self_test_xu(), lambda: xal_run_self_test_t18())
+                                            )
                                         )
                                     )
                                 )
@@ -594,6 +597,8 @@ def xal_run_self_test_t15_records():
         return "Self-test failed: xal-xif-valid-stub-p accepted a malformed nested record"
     elif (not al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t15\")"))):
         return "Self-test failed: xal-xif-valid-meta-p rejected the t15 feature marker"
+    elif (not al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t18\")"))):
+        return "Self-test failed: xal-xif-valid-meta-p rejected the t18 feature marker"
     elif al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t99\")")):
         return "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker"
     elif (not (xal_xif_meta_dup_key("(__xa_xif_feat \"t15\")") is None)):

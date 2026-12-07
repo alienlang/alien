@@ -463,7 +463,7 @@ typedef struct {
     uint32_t sym_match, sym_recv_match, sym_when_kw, sym_after_kw, sym_underscore;
     uint32_t sym_if_some, sym_when_some, sym_if_match, sym_when_match;
     uint32_t sym_record, sym_colon;
-    uint32_t sym_trait, sym_impl, sym_super_kw;
+    uint32_t sym_trait, sym_impl, sym_super_kw, sym_pack_dyn;
 } SpecialSyms;
 
 /* One Wave-T9C `(impl (Trait Type) (def method ...))` method lowered to its global
@@ -3968,19 +3968,66 @@ static uint32_t *s0_parse_fn_params(VM *vm, Val plist, const char *form_name, bo
     return params;
 }
 
+static bool s0_is_cap_name(const char *s, size_t n) {
+    static const char *const caps[] = {
+        "io", "fs", "fs-ro", "fs-rw", "net", "exec", "actors", "jit", "try", "dyn", "ffi"
+    };
+    for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+        if (n == strlen(caps[i]) && memcmp(s, caps[i], n) == 0) return true;
+    }
+    return false;
+}
+
+static bool s0_is_fbip_base(const char *s, size_t n) {
+    static const char *const bases[] = {
+        "strbuf", "vec", "map", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"
+    };
+    for (size_t i = 0; i < sizeof(bases) / sizeof(bases[0]); i++) {
+        if (n == strlen(bases[i]) && memcmp(s, bases[i], n) == 0) return true;
+    }
+    return false;
+}
+
 static bool s0_is_valid_eff_param_name(const SymEntry *se) {
     if (se->len < 2 || se->name[0] != '!') return false;
     if (memchr(se->name, '/', se->len) != NULL) return false;
     const char *suf = se->name + 1;
     size_t suf_len = se->len - 1;
-    static const char *const reserved[] = {
-        "io", "fs", "fs-ro", "fs-rw", "net", "exec", "actors", "jit", "try", "dyn", "ffi", "pure",
-        "vec", "map", "i64-vec", "f64-vec", "f32-vec", "i32-vec", "u8-vec"
-    };
-    for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); i++) {
-        if (suf_len == strlen(reserved[i]) && memcmp(suf, reserved[i], suf_len) == 0) return false;
+    if ((suf_len == 4 && memcmp(suf, "pure", 4) == 0) ||
+        (suf_len == 6 && memcmp(suf, "unique", 6) == 0) ||
+        s0_is_cap_name(suf, suf_len) ||
+        s0_is_fbip_base(suf, suf_len)) {
+        return false;
     }
     return true;
+}
+
+/* True for a `!`-prefixed effect token symbol (capability, `!pure`, or effect variable), excluding FBIP bases and
+   the `!unique` annotation. */
+static bool s0_is_eff_tok_sym(VM *vm, Val x) {
+    if (!is_sym(x) || is_nil(x)) return false;
+    const SymEntry *se = &vm->syms[sym_id(x)];
+    return se->len >= 2 && se->name[0] == '!' && !s0_is_fbip_base(se->name + 1, se->len - 1) &&
+           !(se->len == 7 && memcmp(se->name, "!unique", 7) == 0);
+}
+
+static bool s0_proper_list_p(Val xs);
+
+/* True when an impl header item is a trailing effect argument (`!cap`, `!pure`, `!e`, or a list headed by one). */
+static bool s0_is_impl_eff_arg(VM *vm, Val x) {
+    if (s0_is_eff_tok_sym(vm, x)) return true;
+    if (is_pair(x) && s0_is_eff_tok_sym(vm, as_pair(x)->car)) {
+        if (!s0_proper_list_p(x)) {
+            vm_errorf(vm, "Malformed impl effect argument");
+        }
+        for (Val cur = as_pair(x)->cdr; is_pair(cur); cur = as_pair(cur)->cdr) {
+            if (!s0_is_eff_tok_sym(vm, as_pair(cur)->car)) {
+                vm_errorf(vm, "Malformed impl effect argument");
+            }
+        }
+        return true;
+    }
+    return false;
 }
 
 static bool s0_is_eff_clause(VM *vm, Val c0) {
@@ -4162,7 +4209,7 @@ static bool is_thread_bad_head(const SymEntry *se) {
         "let", "let*", "par-let", "mv-let", "bind", "lambda", "progn", "and", "or",
         "def", "defun", "def-", "defun-local", "struct", "defstruct", "data",
         "module", "import", "export", "setq", "defvar", "while", "with-arena",
-        "catch-return", "return-val", "values", "future", "map", "->>"
+        "catch-return", "return-val", "values", "future", "map", "->>", "pack-dyn"
     };
     for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
         if (se->len == strlen(bad[i]) && memcmp(se->name, bad[i], se->len) == 0) return true;
@@ -4783,6 +4830,12 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                                   t18_pat);
                 return;
             }
+        }
+
+        /* Wave-T18: pack-dyn is never evaluated by Stage-0 */
+        if (hid == ss->sym_pack_dyn) {
+            compile_emit_errf(c, tail, "Stage-0: pack-dyn is not supported (compiler modules may not use Wave-T18 forms)");
+            return;
         }
 
         /* (__xa_vec_lit ...) */
@@ -9181,23 +9234,65 @@ static bool s0_trait_def_head_sym_p(const SpecialSyms *ss, Val h) {
     return id == ss->sym_def || id == ss->sym_defun;
 }
 
-/* Validate one Wave-T11 `(def lt ((x a) ...) -> R body ...)` default method inside a `(trait ...)` body: the
-   trait itself declares no value in Stage-0, so only the definition header and parameter list are checked. */
-static void s0_validate_trait_default(VM *vm, Val m) {
+/* Check one trait method effect symbol against capabilities, `!pure`, and the trait's declared effect parameters. */
+static void s0_check_one_trait_eff(VM *vm, Val ef, const char *mname, const char *tname,
+                                   const uint32_t *eparams, size_t neparams) {
+    uint32_t eid = sym_id(ef);
+    const SymEntry *ese = &vm->syms[eid];
+    if (ese->len >= 2 && ese->name[0] == '!') {
+        const char *suf = ese->name + 1;
+        size_t suf_len = ese->len - 1;
+        if ((suf_len == 4 && memcmp(suf, "pure", 4) == 0) || s0_is_cap_name(suf, suf_len)) {
+            return;
+        }
+        for (size_t i = 0; i < neparams; i++) {
+            if (eparams[i] == eid) return;
+        }
+    }
+    vm_errorf(vm, "Trait error: undeclared effect variable %s in method %s of trait %s",
+              ese->name, mname, tname);
+}
+
+/* Validate a trait method's effect clause (`!e`, `!cap`, `!pure`, or a list of them) against `eparams`. */
+static void s0_validate_trait_method_effs(VM *vm, Val eff_clause, const char *mname, const char *tname,
+                                          const uint32_t *eparams, size_t neparams) {
+    if (is_sym(eff_clause)) {
+        s0_check_one_trait_eff(vm, eff_clause, mname, tname, eparams, neparams);
+        return;
+    }
+    for (Val cur = eff_clause; is_pair(cur); cur = as_pair(cur)->cdr) {
+        s0_check_one_trait_eff(vm, as_pair(cur)->car, mname, tname, eparams, neparams);
+    }
+}
+
+/* Validate one Wave-T11 `(def lt ((x a) ...) -> R [!eff] body ...)` default method inside a `(trait ...)` body: the
+   trait itself declares no value in Stage-0, so only the definition header, parameter list, and effects are checked. */
+static void s0_validate_trait_default(VM *vm, Val m, const char *tname, const uint32_t *eparams, size_t neparams) {
+    SpecialSyms *ss = &vm->sp_syms;
     Val mrest = as_pair(m)->cdr;
     if (!is_pair(mrest) || !is_pair(as_pair(mrest)->cdr)) {
         vm_errorf(vm, "Malformed trait default method: expects (def name (params) body...)");
     }
     Val mhdr = as_pair(mrest)->car;
     Val mname = is_pair(mhdr) ? as_pair(mhdr)->car : mhdr;
-    if (!is_sym(mname) || is_nil(mname) || sym_id(mname) == vm->sp_syms.t) {
+    if (!is_sym(mname) || is_nil(mname) || sym_id(mname) == ss->t) {
         vm_errorf(vm, "Malformed trait default method name");
     }
     if (is_pair(mhdr)) {
         s0_validate_tparams(vm, as_pair(mhdr)->cdr, "trait default method", true);
     }
-    if (!s0_proper_list_p(as_pair(as_pair(mrest)->cdr)->car)) {
+    Val params_cell = as_pair(mrest)->cdr;
+    if (!s0_proper_list_p(as_pair(params_cell)->car)) {
         vm_errorf(vm, "Malformed trait default method parameter list in %s", vm->syms[sym_id(mname)].name);
+    }
+    Val dtail = as_pair(params_cell)->cdr;
+    if (is_pair(dtail) && is_sym(as_pair(dtail)->car) && sym_id(as_pair(dtail)->car) == ss->sym_arrow &&
+        is_pair(as_pair(dtail)->cdr)) {
+        Val after_ret = as_pair(as_pair(dtail)->cdr)->cdr;
+        if (is_pair(after_ret) && is_pair(as_pair(after_ret)->cdr) && s0_is_eff_clause(vm, as_pair(after_ret)->car)) {
+            s0_validate_trait_method_effs(vm, as_pair(after_ret)->car, vm->syms[sym_id(mname)].name,
+                                          tname, eparams, neparams);
+        }
     }
 }
 
@@ -9298,8 +9393,11 @@ static void s0_record_trait(VM *vm, Val args) {
     memset(&tr, 0, sizeof(tr));
     tr.trait_sym = sym_id(as_pair(hdr)->car);
     for (Val p = as_pair(hdr)->cdr; is_pair(p); p = as_pair(p)->cdr) {
-        if (tr.ntps >= S0_MAX_TUPLE || !is_sym(as_pair(p)->car)) return;
-        tr.tps[tr.ntps++] = sym_id(as_pair(p)->car);
+        Val tp = as_pair(p)->car;
+        if (!is_sym(tp)) return;
+        if (s0_is_eff_tok_sym(vm, tp)) continue;
+        if (tr.ntps >= S0_MAX_TUPLE) return;
+        tr.tps[tr.ntps++] = sym_id(tp);
     }
     for (Val ms = as_pair(args)->cdr; is_pair(ms); ms = as_pair(ms)->cdr) {
         Val m = as_pair(ms)->car;
@@ -9334,15 +9432,28 @@ static void s0_validate_trait_decl(VM *vm, Val args) {
         vm_errorf(vm, "Malformed trait declaration: expects a trait header");
     }
     Val hdr = as_pair(args)->car;
+    uint32_t eparams[64];
+    size_t neparams = 0;
+    const char *tdisp = "";
     if (is_pair(hdr)) {
         Val tn = as_pair(hdr)->car;
         if (!is_sym(tn) || is_nil(tn) || sym_id(tn) == ss->t) {
             vm_errorf(vm, "Malformed trait header");
         }
+        tdisp = vm->syms[sym_id(tn)].name;
         s0_reject_kw_tparams(vm, as_pair(hdr)->cdr, "trait");
         s0_validate_tparams(vm, as_pair(hdr)->cdr, "trait", true);
+        for (Val p = as_pair(hdr)->cdr; is_pair(p); p = as_pair(p)->cdr) {
+            Val ep = as_pair(p)->car;
+            if (is_sym(ep) && !is_nil(ep) && vm->syms[sym_id(ep)].len >= 2 &&
+                vm->syms[sym_id(ep)].name[0] == '!' && neparams < 64) {
+                eparams[neparams++] = sym_id(ep);
+            }
+        }
     } else if (!is_sym(hdr) || is_nil(hdr) || sym_id(hdr) == ss->t) {
         vm_errorf(vm, "Malformed trait header");
+    } else {
+        tdisp = vm->syms[sym_id(hdr)].name;
     }
     Val ms = as_pair(args)->cdr;
     while (is_pair(ms)) {
@@ -9377,7 +9488,7 @@ static void s0_validate_trait_decl(VM *vm, Val args) {
             vm_errorf(vm, "Malformed trait method signature");
         }
         if (s0_trait_def_head_sym_p(ss, as_pair(m)->car)) {
-            s0_validate_trait_default(vm, m);
+            s0_validate_trait_default(vm, m, tdisp, eparams, neparams);
             ms = as_pair(ms)->cdr;
             continue;
         }
@@ -9395,6 +9506,15 @@ static void s0_validate_trait_decl(VM *vm, Val args) {
         Val mrest = as_pair(m)->cdr;
         if (!is_pair(mrest) || !s0_proper_list_p(as_pair(mrest)->car)) {
             vm_errorf(vm, "Malformed trait method parameter list in %s", vm->syms[sym_id(mname)].name);
+        }
+        Val mtail = as_pair(mrest)->cdr;
+        if (is_pair(mtail) && is_sym(as_pair(mtail)->car) && sym_id(as_pair(mtail)->car) == ss->sym_arrow &&
+            is_pair(as_pair(mtail)->cdr)) {
+            Val after_ret = as_pair(as_pair(mtail)->cdr)->cdr;
+            if (is_pair(after_ret) && s0_is_eff_clause(vm, as_pair(after_ret)->car)) {
+                s0_validate_trait_method_effs(vm, as_pair(after_ret)->car, vm->syms[sym_id(mname)].name,
+                                              tdisp, eparams, neparams);
+            }
         }
         ms = as_pair(ms)->cdr;
     }
@@ -9808,13 +9928,25 @@ static void s0_eval_impl_decl(VM *vm, Val args) {
     uint32_t tys[S0_MAX_TUPLE];
     uint8_t ntys = 0;
     size_t ntargets = 0;
-    for (Val tl = as_pair(hdr)->cdr; is_pair(tl); tl = as_pair(tl)->cdr, ntargets++) {
+    bool seen_eff = false;
+    for (Val tl = as_pair(hdr)->cdr; is_pair(tl); tl = as_pair(tl)->cdr) {
         Val t0 = as_pair(tl)->car;
+        if (s0_is_impl_eff_arg(vm, t0)) {
+            seen_eff = true;
+            continue;
+        }
+        if (seen_eff) {
+            vm_errorf(vm, "Malformed impl header: type target cannot follow effect argument");
+        }
         Val t1 = is_pair(t0) ? as_pair(t0)->car : t0;
         if (!is_sym(t1) || is_nil(t1) || sym_id(t1) == ss->t || s0_kw_sym_p(vm, t1)) {
             vm_errorf(vm, "Malformed impl header: expects (Trait Type)");
         }
         if (ntys < S0_MAX_TUPLE) tys[ntys++] = sym_id(t1);
+        ntargets++;
+    }
+    if (ntargets == 0) {
+        vm_errorf(vm, "Malformed impl header: expects (Trait Type)");
     }
     if (ntargets > S0_MAX_TUPLE) {
         vm_errorf(vm, "Malformed impl header: more than %d target types", S0_MAX_TUPLE);
@@ -10031,6 +10163,7 @@ static void vm_init(VM *vm, bool gc_stress) {
     ss->sym_trait      = intern_sym(vm, "trait");
     ss->sym_impl       = intern_sym(vm, "impl");
     ss->sym_super_kw   = intern_sym(vm, ":super");
+    ss->sym_pack_dyn   = intern_sym(vm, "pack-dyn");
     vm->globals[ss->t] = make_sym(ss->t);
 
     /* Register all builtins (parity with the native builtins) */
@@ -11013,7 +11146,7 @@ static bool s0_is_reserved_macro_name(VM *vm, uint32_t sid) {
            sid == ss->sym_return_val || sid == ss->sym_xa_vec_lit ||
            sid == ss->sym_rest || sid == ss->sym_match || sid == ss->sym_recv_match ||
            s0_is_t18a_reserved_form(vm, sid) ||
-           sid == ss->sym_xam_mid || sid == ss->sym_s0_mg;
+           sid == ss->sym_xam_mid || sid == ss->sym_s0_mg || sid == ss->sym_pack_dyn;
 }
 
 static inline bool s0_is_bad_macro_param(VM *vm, uint32_t sid) {
@@ -12831,6 +12964,83 @@ static int run_self_test(bool gc_stress) {
                 ok3 = false;
             }
             vm_destroy(&tvm18r);
+        }
+        /* Wave-T18 Pillar B: effect-parameterized traits, impl trailing effect arguments, parameterized impl !e/:where,
+           dyn type annotations, and pack-dyn reservation/rejection. */
+        {
+            static const char *const t18b_src =
+                "(trait (T18Store s !e)\n"
+                "  (t18get ((x s) (k str)) -> (? str) !e)\n"
+                "  (t18put ((x s) (k str) (v str)) -> s (!e !fs))\n"
+                "  (def t18has ((x s) (k str)) -> bool !e (not (null (t18get x k)))))\n"
+                "(impl (T18Store i64)\n"
+                "  (def t18get ((x i64) (k str)) -> (? str) (cat (number-to-string x) k))\n"
+                "  (def t18put ((x i64) (k str) (v str)) -> i64 !fs x))\n"
+                "(impl (T18Store str !fs)\n"
+                "  (def t18get ((x str) (k str)) -> (? str) !fs (cat x k))\n"
+                "  (def t18put ((x str) (k str) (v str)) -> str !fs v))\n"
+                "(impl (T18Store (list str) (!io !fs))\n"
+                "  (def t18get ((x (list str)) (k str)) -> (? str) (!io !fs) k)\n"
+                "  (def t18put ((x (list str)) (k str) (v str)) -> (list str) (!io !fs) x))\n"
+                "(impl (s !e :where (T18Store s !e)) (T18Store (pair s s) !e)\n"
+                "  (def t18get ((x (pair s s)) (k str)) -> (? str) !e (t18get (car x) k))\n"
+                "  (def t18put ((x (pair s s)) (k str) (v str)) -> (pair s s) (!e !fs) x))\n"
+                "(def (t18-lookup a !e :where (T18Store a !e)) ((st a) (k str)) -> str !e (t18get st k))\n"
+                "(def t18-dyn-annot ((xs (list (dyn (T18Store !fs))))) -> (? (dyn T18Store)) nil)\n"
+                "(def t18-pack-wrap (x) (pack-dyn (T18Store !fs) x))\n"
+                "(list (__xat_impl_t18store_str_t18get \"a\" \"b\")\n"
+                "      (t18get 7 \"k\")\n"
+                "      (t18get \"hi\" \"!\")\n"
+                "      (t18-lookup 9 \"z\")\n"
+                "      (t18-dyn-annot nil)\n"
+                "      (at (xa-try (lambda () (t18-pack-wrap 1))) 1))\n";
+            VM tvm7;
+            vm_init(&tvm7, gc_stress);
+            Val r18 = vm_run_source(&tvm7, t18b_src, strlen(t18b_src), NULL);
+            Val f18 = format_sexp_val(&tvm7, r18);
+            const char *want18 =
+                "(\"ab\" \"7k\" \"hi!\" \"9z\" nil \"Stage-0: pack-dyn is not supported (compiler modules may not use Wave-T18 forms)\")";
+            if (strcmp(((ObjStr *)as_obj(f18))->data, want18) != 0) {
+                fprintf(stderr, "[stage0_vm --self-test] T18B trait/impl/dyn block FAILED: %s\n",
+                        ((ObjStr *)as_obj(f18))->data);
+                ok3 = false;
+            }
+            vm_destroy(&tvm7);
+        }
+        static const struct { const char *src; const char *want; } t18b_rej[] = {
+            { "(trait (T18Bad s) (m ((x s)) -> i64 !x))",
+              "Trait error: undeclared effect variable !x in method m of trait t18bad" },
+            { "(trait (T18Bad2 s !e) (m ((x s)) -> i64 (!e !y)))",
+              "Trait error: undeclared effect variable !y in method m of trait t18bad2" },
+            { "(trait (T18Bad3 s !e) (def dm ((x s)) -> i64 !z 1))",
+              "Trait error: undeclared effect variable !z in method dm of trait t18bad3" },
+            { "(defmacro pack-dyn (x) x)",
+              "Cannot define macro with reserved name pack-dyn" },
+            { "(->> 1 (pack-dyn (Source !fs)))",
+              "Invalid ->> step" },
+            { "(pack-dyn (Source !fs) 1)",
+              "Stage-0: pack-dyn is not supported (compiler modules may not use Wave-T18 forms)" },
+            { "(impl (T18Store !fs) (def t18get ((x i64) (k str)) -> (? str) k))",
+              "Malformed impl header" },
+            { "(impl (T18Store !fs str) (def t18get ((x str) (k str)) -> (? str) k))",
+              "Malformed impl header" }
+        };
+        for (volatile size_t ti = 0; ti < sizeof(t18b_rej) / sizeof(t18b_rej[0]); ti++) {
+            VM tvm8;
+            vm_init(&tvm8, gc_stress);
+            TrapFrame ttf8;
+            vm_trap_push(&tvm8, &ttf8);
+            if (setjmp(ttf8.env) == 0) {
+                vm_run_source(&tvm8, t18b_rej[ti].src, strlen(t18b_rej[ti].src), NULL);
+                fprintf(stderr, "[stage0_vm --self-test] T18B expected error for: %s\n", t18b_rej[ti].src);
+                ok3 = false;
+            } else if (!strstr(tvm8.err_msg, t18b_rej[ti].want)) {
+                fprintf(stderr, "[stage0_vm --self-test] T18B msg mismatch for %s: got '%s', want '%s'\n",
+                        t18b_rej[ti].src, tvm8.err_msg, t18b_rej[ti].want);
+                ok3 = false;
+            }
+            vm_trap_pop(&tvm8, &ttf8);
+            vm_destroy(&tvm8);
         }
         /* Wave-T9C: a user macro or def named `trait`/`impl` keeps its own meaning, exactly as for `type`. */
         {

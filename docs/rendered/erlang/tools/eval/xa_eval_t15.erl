@@ -53,7 +53,7 @@ xae_t15_chk_decl_type_name(Raw, Errpfx) ->
     _Sp = xae_t15_chk_no_lead_space(Raw),
     Low = string:lowercase(Raw),
     Base = al_cdr(xae_split_mod_prefix(Low)),
-    case ((Base =:= "record") orelse al_truthy(xae_t15_kw_sym_p(Base))) of
+    case ((Base =:= "record") orelse (Base =:= "dyn") orelse al_truthy(xae_t15_kw_sym_p(Base))) of
         true -> xae_raise((Errpfx ++ ": invalid type name " ++ Raw));
         false -> true
     end.
@@ -155,18 +155,15 @@ xae_t15_merge_unary_wcons(Wcons, Tpset, Cns) ->
         true -> Cns;
         false ->
             W = al_car(Wcons),
-            case ((al_at(W, 0) =:= trait) andalso
-                al_pairp(al_at(W, 2)) andalso
-                al_null(al_cdr(al_at(W, 2))) andalso
-                is_atom(al_car(al_at(W, 2))) andalso
-                (not al_null(al_car(al_at(W, 2)))) andalso
-                maps:is_key(string:lowercase(al_str(al_car(al_at(W, 2)))), Tpset)) of
-                true ->
-                    Tp = string:lowercase(al_str(al_car(al_at(W, 2)))),
-                    Tr = al_at(W, 1),
-                    xae_t15_merge_unary_wcons(al_cdr(Wcons), Tpset, xae_t15_add_cns_trait(Tp, Tr, Cns));
-                false -> xae_t15_merge_unary_wcons(al_cdr(Wcons), Tpset, Cns)
-            end
+            Tp = xae_t18b_unary_wcon_tp(W, Tpset),
+            xae_t15_merge_unary_wcons(
+                al_cdr(Wcons),
+                Tpset,
+                case (Tp =:= nil orelse Tp =:= []) of
+                    true -> Cns;
+                    false -> xae_t15_add_cns_trait(Tp, al_at(W, 1), Cns)
+                end
+            )
     end.
 
 %% Adds trait `tr` to `tp`'s constraint list inside `cns`.
@@ -752,7 +749,7 @@ xae_t15_mod_add_trait_assocs(F, Typmap) ->
         false -> nil
     end,
     Ar = case ((is_list(Hdr) andalso Hdr =/= []) andalso al_truthy(xae_proper_list_p(Hdr))) of
-        true -> al_wrap((xae_proper_list_len_loop(Hdr, 0) - 1));
+        true -> xae_t18b_hdr_tp_count(al_cdr(Hdr));
         false -> 1
     end,
     Items = case al_pairp(al_cdr(F)) of
@@ -1033,7 +1030,7 @@ xae_t15_prescan_assocs(Forms, Smap) ->
                 is_atom(al_car(al_car(al_cdr(F))))) of
                 true ->
                     Tname = string:lowercase(al_str(al_car(al_car(al_cdr(F))))),
-                    Ar = al_wrap((xae_proper_list_len_loop(al_car(al_cdr(F)), 0) - 1)),
+                    Ar = xae_t18b_hdr_tp_count(al_cdr(al_car(al_cdr(F)))),
                     Items = xae_trait_body_items(al_cdr(al_cdr(F))),
                     xae_t15_prescan_assocs(al_cdr(Forms), xae_t15_prescan_trait_assocs(Items, Tname, Ar, Smap));
                 false -> xae_t15_prescan_assocs(al_cdr(Forms), Smap)
@@ -1542,6 +1539,7 @@ xae_t15_parse_trait_method(Item, Tname, Tps, Tpset, Amap, Seen, Smap) ->
                             false -> case al_truthy(xae_params_bind_result_p(Params0)) of
                                 true -> xae_raise(("Trait error: method " ++ Mlow ++ " of trait " ++ Tname ++ " may not name a parameter result"));
                                 false -> _Rn = xae_chk_reserved_name(al_sym(Mlow)),
+                                _Ef = xae_t18b_chk_method_eff(Eff, #{}, Mlow, Tname),
                                 Params = xae_t15_expand_params_assoc(Params0, Amap, Tps, nil),
                                 Ret = xae_t15_expand_bare_assoc(Ret0, Amap, Tps),
                                 _Pc = xae_trait_chk_params(Params, Mlow, Tname, Smap, Tpset),
@@ -2144,7 +2142,8 @@ xae_t15_install_impl_defs(Dfs, Trec, Tname, Key, Btp, Abinds, Genv, Tbl) ->
                                         _ ->
                                             xae_caps_typed_params_p(ParamsRaw)
                                     end,
-                                    ParamsRaw
+                                    ParamsRaw,
+                                    nil
                                 )
                             ),
                             Ng = xae_env_define_global(xae_impl_fn_sym(Tname, Key, Mnm), Clo, Genv),
@@ -2598,7 +2597,7 @@ xae_t15_collect_loop(Forms, Smap, Traits, Impls, Methods, Fsigs) ->
                 al_pairp(al_car(al_cdr(F))) andalso
                 is_atom(al_car(al_car(al_cdr(F))))) of
                 true -> Tnm = string:lowercase(al_str(al_car(al_car(al_cdr(F))))),
-                Tps = xae_t15_syms_low(al_cdr(al_car(al_cdr(F))), nil),
+                Tps = xae_t18b_strip_eff_syms(al_cdr(al_car(al_cdr(F)))),
                 Body = al_cdr(al_cdr(F)),
                 HasSup = case (is_list(Body) andalso Body =/= []) of
                     true ->
@@ -2628,58 +2627,47 @@ xae_t15_collect_loop(Forms, Smap, Traits, Impls, Methods, Fsigs) ->
                 false -> case ((H =:= "impl") andalso al_pairp(al_cdr(F))) of
                     true -> Ni = xae_t15_scan_impl_rec(xae_t15r_chk_rec_targets(al_cdr(F), Smap), Smap, Impls),
                     xae_t15_collect_loop(al_cdr(Forms), Smap, Traits, Ni, Methods, Fsigs);
-                    false -> case (((H =:= "struct") orelse (H =:= "defstruct")) andalso
-                        al_pairp(al_cdr(F)) andalso
-                        is_atom(al_car(al_cdr(F))) andalso
-                        (not al_null(al_car(al_cdr(F))))) of
-                        true -> Sn = string:lowercase(al_str(al_car(al_cdr(F)))),
-                        Mp = xae_split_mod_prefix(Sn),
-                        Mk = (al_car(Mp) ++ "make-" ++ al_cdr(Mp)),
-                        xae_t15_collect_loop(
+                    false -> case (((H =:= "struct") orelse (H =:= "defstruct")) andalso al_pairp(al_cdr(F))) of
+                        true -> xae_t15_collect_loop(
                             al_cdr(Forms),
-                            xae_t15r_reg_struct(F, al_put(Smap, al_sym(("__t15_ctor:" ++ Mk)), al_sym(Sn))),
+                            xae_t15r_reg_struct(F, xae_t18b_reg_struct_ctor(F, Smap)),
                             Traits,
                             Impls,
                             Methods,
                             Fsigs
                         );
-                        false -> case (((H =:= "struct") orelse (H =:= "defstruct")) andalso
+                        false -> case ((H =:= "data") andalso
                             al_pairp(al_cdr(F)) andalso
-                            al_pairp(al_car(al_cdr(F)))) of
-                            true -> xae_t15_collect_loop(al_cdr(Forms), xae_t15r_reg_struct(F, Smap), Traits, Impls, Methods, Fsigs);
-                            false -> case ((H =:= "data") andalso
-                                al_pairp(al_cdr(F)) andalso
-                                is_atom(al_car(al_cdr(F))) andalso
-                                (not al_null(al_car(al_cdr(F))))) of
-                                true -> Dn = string:lowercase(al_str(al_car(al_cdr(F)))),
-                                Smap2 = xae_t15_reg_data_ctors(al_cdr(al_cdr(F)), Dn, Smap),
-                                xae_t15_collect_loop(al_cdr(Forms), Smap2, Traits, Impls, Methods, Fsigs);
-                                false -> case (al_truthy(xae_impl_def_head_p(
-                                        case (is_list(F) andalso F =/= []) of
-                                            true -> al_car(F);
-                                            false -> nil
-                                        end
-                                    )) andalso
-                                    al_pairp(al_cdr(F)) andalso
-                                    al_pairp(al_cdr(al_cdr(F)))) of
-                                    true -> Hinfo = xae_parse_fn_hdr(al_car(al_cdr(F))),
-                                    Fnm = string:lowercase(al_str(al_at(Hinfo, 0))),
-                                    Ptys = xae_t15_param_tys(al_nth(2, F), nil),
-                                    After = al_cdr(al_cdr(al_cdr(F))),
-                                    Rty = case al_truthy(xae_return_arrow_p(After)) of
-                                        true -> al_car(al_cdr(After));
+                            is_atom(al_car(al_cdr(F))) andalso
+                            (not al_null(al_car(al_cdr(F))))) of
+                            true -> Dn = string:lowercase(al_str(al_car(al_cdr(F)))),
+                            Smap2 = xae_t15_reg_data_ctors(al_cdr(al_cdr(F)), Dn, Smap),
+                            xae_t15_collect_loop(al_cdr(Forms), Smap2, Traits, Impls, Methods, Fsigs);
+                            false -> case (al_truthy(xae_impl_def_head_p(
+                                    case (is_list(F) andalso F =/= []) of
+                                        true -> al_car(F);
                                         false -> nil
-                                    end,
-                                    xae_t15_collect_loop(
-                                        al_cdr(Forms),
-                                        Smap,
-                                        Traits,
-                                        Impls,
-                                        Methods,
-                                        al_put(Fsigs, Fnm, al_vec([Fnm, al_at(Hinfo, 1), Ptys, Rty, al_vec_get_or(Hinfo, 6, nil), F, al_at(Hinfo, 5)]))
-                                    );
-                                    false -> xae_t15_collect_loop(al_cdr(Forms), Smap, Traits, Impls, Methods, Fsigs)
-                                end
+                                    end
+                                )) andalso
+                                al_pairp(al_cdr(F)) andalso
+                                al_pairp(al_cdr(al_cdr(F)))) of
+                                true -> Hinfo = xae_parse_fn_hdr(al_car(al_cdr(F))),
+                                Fnm = string:lowercase(al_str(al_at(Hinfo, 0))),
+                                Ptys = xae_t15_param_tys(al_nth(2, F), nil),
+                                After = al_cdr(al_cdr(al_cdr(F))),
+                                Rty = case al_truthy(xae_return_arrow_p(After)) of
+                                    true -> al_car(al_cdr(After));
+                                    false -> nil
+                                end,
+                                xae_t15_collect_loop(
+                                    al_cdr(Forms),
+                                    Smap,
+                                    Traits,
+                                    Impls,
+                                    Methods,
+                                    al_put(Fsigs, Fnm, al_vec([Fnm, al_at(Hinfo, 1), Ptys, Rty, al_vec_get_or(Hinfo, 6, nil), F, al_at(Hinfo, 5)]))
+                                );
+                                false -> xae_t15_collect_loop(al_cdr(Forms), Smap, Traits, Impls, Methods, Fsigs)
                             end
                         end
                     end
@@ -2836,7 +2824,7 @@ xae_t15_scan_impl_rec(Args, Smap, Impls) ->
         true -> Impls;
         false ->
             Tnm = string:lowercase(al_str(al_car(Hdr))),
-            Targs = al_cdr(Hdr),
+            Targs = xae_t18b_strip_eff_args(al_cdr(Hdr)),
             Abinds = xae_t15_scan_assoc_binds(Items, #{}),
             Key = xae_t15_raw_impl_key(Targs, Itpset, nil),
             Old = al_map_get_or(Impls, Tnm, nil),
@@ -3304,7 +3292,12 @@ xae_t15_rec_audit_def(F, Ctx) ->
         true -> al_cdr(al_cdr(After));
         false -> After
     end,
-    Rem = xae_split_defun_cap(After1, al_at(Hinfo, 4)),
+    Rem = case ((is_list(After1) andalso After1 =/= []) andalso
+        al_pairp(al_cdr(After1)) andalso
+        al_truthy(xae_trait_cap_form_p(al_car(After1)))) of
+        true -> al_cdr(After1);
+        false -> After1
+    end,
     Cinfo = xae_split_contracts_loop(Rem, nil, nil, nil),
     Body = al_at(Cinfo, 3),
     begin
@@ -3448,93 +3441,100 @@ xae_t15_rec_expr_ty(E, Env, Want, Ctx) ->
                                 Args = al_cdr(E),
                                 case (H =:= "quote") of
                                     true -> "sym";
-                                    false -> case ((H =:= "quasiquote") orelse (H =:= "__xa_vec_lit")) of
-                                        true -> any;
-                                        false -> case (H =:= "map") of
-                                            true -> Lt = xae_t15_infer_map_lit(Args, Env, Want, Ctx),
-                                            case (al_truthy(xae_t15_rec_ty_p(Want)) andalso al_truthy(xae_t15_rec_ty_p(Lt))) of
-                                                true ->
-                                                    xae_t15_chk_flow(Lt, Want, boundary),
-                                                    Lt;
-                                                false -> Lt
-                                            end;
-                                            false -> case ((H =:= "let") orelse (H =:= "let*") orelse (H =:= "par-let")) of
-                                                true -> case (is_list(Args) andalso Args =/= []) of
+                                    false -> case (H =:= "pack-dyn") of
+                                        true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                            true -> xae_t15_rec_expr_ty(al_car(al_cdr(Args)), Env, nil, Ctx);
+                                            false -> any
+                                        end,
+                                        any;
+                                        false -> case ((H =:= "quasiquote") orelse (H =:= "__xa_vec_lit")) of
+                                            true -> any;
+                                            false -> case (H =:= "map") of
+                                                true -> Lt = xae_t15_infer_map_lit(Args, Env, Want, Ctx),
+                                                case (al_truthy(xae_t15_rec_ty_p(Want)) andalso al_truthy(xae_t15_rec_ty_p(Lt))) of
                                                     true ->
-                                                        Env2 = xae_t15_rec_let_bnds(al_car(Args), Env, Env, (H =:= "let*"), Ctx),
-                                                        xae_t15_rec_seq_ty(al_cdr(Args), Env2, Want, Ctx);
-                                                    false -> any
+                                                        xae_t15_chk_flow(Lt, Want, boundary),
+                                                        Lt;
+                                                    false -> Lt
                                                 end;
-                                                false -> case ((H =:= "bind") orelse (H =:= "mv-let")) of
-                                                    true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                false -> case ((H =:= "let") orelse (H =:= "let*") orelse (H =:= "par-let")) of
+                                                    true -> case (is_list(Args) andalso Args =/= []) of
                                                         true ->
-                                                            Vs = al_car(Args),
-                                                            Prod = al_car(al_cdr(Args)),
-                                                            Ptys = xae_t15_rec_mv_prod_tys(Prod, Env, Ctx),
-                                                            Env2_1 = xae_t15_rec_bind_vars(Vs, Ptys, Env, Ctx),
-                                                            xae_t15_rec_seq_ty(al_cdr(al_cdr(Args)), Env2_1, Want, Ctx);
+                                                            Env2 = xae_t15_rec_let_bnds(al_car(Args), Env, Env, (H =:= "let*"), Ctx),
+                                                            xae_t15_rec_seq_ty(al_cdr(Args), Env2, Want, Ctx);
                                                         false -> any
                                                     end;
-                                                    false -> case (H =:= "setq") of
-                                                        true -> case (xae_proper_list_len_loop(Args, 0) =:= 2) of
+                                                    false -> case ((H =:= "bind") orelse (H =:= "mv-let")) of
+                                                        true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
                                                             true ->
-                                                                Vn = case is_atom(al_car(Args)) of
-                                                                    true -> string:lowercase(al_str(al_car(Args)));
-                                                                    false -> ""
-                                                                end,
-                                                                Vt = al_map_get_or(Env, Vn, any),
-                                                                Rt = xae_t15_rec_expr_ty(al_car(al_cdr(Args)), Env, Vt, Ctx),
-                                                                case al_truthy(xae_t15_rec_ty_p(Vt)) of
-                                                                    true -> xae_t15_chk_flow(Rt, Vt, setq);
-                                                                    false -> true
-                                                                end,
-                                                                Rt;
+                                                                Vs = al_car(Args),
+                                                                Prod = al_car(al_cdr(Args)),
+                                                                Ptys = xae_t15_rec_mv_prod_tys(Prod, Env, Ctx),
+                                                                Env2_1 = xae_t15_rec_bind_vars(Vs, Ptys, Env, Ctx),
+                                                                xae_t15_rec_seq_ty(al_cdr(al_cdr(Args)), Env2_1, Want, Ctx);
                                                             false -> any
                                                         end;
-                                                        false -> case (H =:= "if") of
-                                                            true -> case (xae_proper_list_len_loop(Args, 0) >= 2) of
+                                                        false -> case (H =:= "setq") of
+                                                            true -> case (xae_proper_list_len_loop(Args, 0) =:= 2) of
                                                                 true ->
-                                                                    _C = xae_t15_rec_expr_ty(al_car(Args), Env, nil, Ctx),
-                                                                    Hp = xae_t15_has_cond_pair(al_car(Args), Env),
-                                                                    TTy = xae_t15_rec_expr_ty(al_car(al_cdr(Args)), xae_t15_narrow_has_env(Hp, Env), Want, Ctx),
-                                                                    ETy = case al_pairp(al_cdr(al_cdr(Args))) of
-                                                                        true -> xae_t15_rec_expr_ty(al_nth(2, Args), Env, Want, Ctx);
-                                                                        false -> "bool"
+                                                                    Vn = case is_atom(al_car(Args)) of
+                                                                        true -> string:lowercase(al_str(al_car(Args)));
+                                                                        false -> ""
                                                                     end,
-                                                                    case (TTy =:= ETy) of
-                                                                        true -> TTy;
-                                                                        false -> any
-                                                                    end;
+                                                                    Vt = al_map_get_or(Env, Vn, any),
+                                                                    Rt = xae_t15_rec_expr_ty(al_car(al_cdr(Args)), Env, Vt, Ctx),
+                                                                    case al_truthy(xae_t15_rec_ty_p(Vt)) of
+                                                                        true -> xae_t15_chk_flow(Rt, Vt, setq);
+                                                                        false -> true
+                                                                    end,
+                                                                    Rt;
                                                                 false -> any
                                                             end;
-                                                            false -> case (H =:= "progn") of
-                                                                true -> xae_t15_rec_seq_ty(Args, Env, Want, Ctx);
-                                                                false -> case ((H =:= "get") orelse (H =:= "map-get")) of
-                                                                    true -> xae_t15_rec_op_get(Args, Env, Ctx);
-                                                                    false -> case ((H =:= "get-or") orelse (H =:= "map-get-or")) of
-                                                                        true -> xae_t15_rec_op_get_or(Args, Env, Ctx);
-                                                                        false -> case ((H =:= "put") orelse (H =:= "map-put")) of
-                                                                            true -> xae_t15_rec_op_put(Args, Env, Ctx);
-                                                                            false -> case ((H =:= "del") orelse (H =:= "map-del")) of
-                                                                                true -> xae_t15_rec_op_del(Args, Env, Ctx);
-                                                                                false -> case (H =:= "map-merge") of
-                                                                                    true -> xae_t15_rec_op_merge(Args, Env, Ctx);
-                                                                                    false -> case ((H =:= "has") orelse (H =:= "map-has")) of
-                                                                                        true -> xae_t15_rec_walk_args(Args, Env, Ctx),
-                                                                                        "bool";
-                                                                                        false -> case ((H =:= "len") orelse (H =:= "map-len")) of
+                                                            false -> case (H =:= "if") of
+                                                                true -> case (xae_proper_list_len_loop(Args, 0) >= 2) of
+                                                                    true ->
+                                                                        _C = xae_t15_rec_expr_ty(al_car(Args), Env, nil, Ctx),
+                                                                        Hp = xae_t15_has_cond_pair(al_car(Args), Env),
+                                                                        TTy = xae_t15_rec_expr_ty(al_car(al_cdr(Args)), xae_t15_narrow_has_env(Hp, Env), Want, Ctx),
+                                                                        ETy = case al_pairp(al_cdr(al_cdr(Args))) of
+                                                                            true -> xae_t15_rec_expr_ty(al_nth(2, Args), Env, Want, Ctx);
+                                                                            false -> "bool"
+                                                                        end,
+                                                                        case (TTy =:= ETy) of
+                                                                            true -> TTy;
+                                                                            false -> any
+                                                                        end;
+                                                                    false -> any
+                                                                end;
+                                                                false -> case (H =:= "progn") of
+                                                                    true -> xae_t15_rec_seq_ty(Args, Env, Want, Ctx);
+                                                                    false -> case ((H =:= "get") orelse (H =:= "map-get")) of
+                                                                        true -> xae_t15_rec_op_get(Args, Env, Ctx);
+                                                                        false -> case ((H =:= "get-or") orelse (H =:= "map-get-or")) of
+                                                                            true -> xae_t15_rec_op_get_or(Args, Env, Ctx);
+                                                                            false -> case ((H =:= "put") orelse (H =:= "map-put")) of
+                                                                                true -> xae_t15_rec_op_put(Args, Env, Ctx);
+                                                                                false -> case ((H =:= "del") orelse (H =:= "map-del")) of
+                                                                                    true -> xae_t15_rec_op_del(Args, Env, Ctx);
+                                                                                    false -> case (H =:= "map-merge") of
+                                                                                        true -> xae_t15_rec_op_merge(Args, Env, Ctx);
+                                                                                        false -> case ((H =:= "has") orelse (H =:= "map-has")) of
                                                                                             true -> xae_t15_rec_walk_args(Args, Env, Ctx),
-                                                                                            "i64";
-                                                                                            false -> case (((H =:= "list") orelse (H =:= "vec") orelse (H =:= "pvec")) andalso
-                                                                                                (is_tuple(Want) andalso element(1, Want) =:= al_vec) andalso
-                                                                                                (al_at(Want, 0) =:= cont) andalso
-                                                                                                (al_at(Want, 1) =:= H) andalso
-                                                                                                al_truthy(xae_t15_rec_ty_p(al_at(Want, 2))) andalso
-                                                                                                al_truthy(xae_t15_builtin_head_p(H, Env, Ctx))) of
-                                                                                                true -> xae_t15_rec_cont_lit(Args, Env, Want, Ctx);
-                                                                                                false -> case al_truthy(xae_t15r_static_hook_p(H, Env, Ctx)) of
-                                                                                                    true -> xae_t15r_static_hook(H, Args, Env, Ctx);
-                                                                                                    false -> xae_t15_rec_audit_call(H, Args, Env, Ctx)
+                                                                                            "bool";
+                                                                                            false -> case ((H =:= "len") orelse (H =:= "map-len")) of
+                                                                                                true -> xae_t15_rec_walk_args(Args, Env, Ctx),
+                                                                                                "i64";
+                                                                                                false -> case (((H =:= "list") orelse (H =:= "vec") orelse (H =:= "pvec")) andalso
+                                                                                                    (is_tuple(Want) andalso element(1, Want) =:= al_vec) andalso
+                                                                                                    (al_at(Want, 0) =:= cont) andalso
+                                                                                                    (al_at(Want, 1) =:= H) andalso
+                                                                                                    al_truthy(xae_t15_rec_ty_p(al_at(Want, 2))) andalso
+                                                                                                    al_truthy(xae_t15_builtin_head_p(H, Env, Ctx))) of
+                                                                                                    true -> xae_t15_rec_cont_lit(Args, Env, Want, Ctx);
+                                                                                                    false -> case al_truthy(xae_t15r_static_hook_p(H, Env, Ctx)) of
+                                                                                                        true -> xae_t15r_static_hook(H, Args, Env, Ctx);
+                                                                                                        false -> xae_t15_rec_audit_call(H, Args, Env, Ctx)
+                                                                                                    end
                                                                                                 end
                                                                                             end
                                                                                         end
@@ -4753,7 +4753,7 @@ xae_t15_chk_where_call(Wcons, Binds, Fnm, Ctx) ->
                     end;
                 false ->
                     Tnm = al_at(C, 1),
-                    Cargs_1 = xae_t15_subst_proj_list(al_at(C, 2), Binds, Ctx, 0, nil),
+                    Cargs_1 = xae_t15_subst_proj_list(xae_t18b_strip_eff_args(al_at(C, 2)), Binds, Ctx, 0, nil),
                     Hit = xae_t15_select_impl(Tnm, Cargs_1, Ctx),
                     case (Hit =:= nil orelse Hit =:= []) of
                         true -> xae_raise(("Type error: types " ++ xae_format_sexp(Cargs_1) ++ " do not implement trait " ++ Tnm));
@@ -5158,121 +5158,124 @@ xae_t15_stamp_expr(E, Env, Want, Scope, Ctx) ->
             W = xae_t15_unwrap_opt_want(Want),
             case ((H =:= "quote") orelse (H =:= "quasiquote") orelse (H =:= "__xa_vec_lit")) of
                 true -> E;
-                false -> case ((H =:= "let") orelse (H =:= "let*") orelse (H =:= "par-let")) of
-                    true -> case (is_list(Args) andalso Args =/= []) of
-                        true ->
-                            {values, Nb, Env2} = xae_t15_stamp_let_bnds(al_car(Args), Env, Env, (H =:= "let*"), Scope, Ctx, nil),
-                            [al_car(E) | al_cons(Nb, xae_t15_stamp_seq(al_cdr(Args), Env2, Want, Scope, Ctx, nil))];
-                        false -> E
-                    end;
-                    false -> case ((H =:= "bind") orelse (H =:= "mv-let")) of
-                        true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                false -> case ((H =:= "pack-dyn") andalso (is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                    true -> [al_car(E), al_car(Args), xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, nil, Scope, Ctx)];
+                    false -> case ((H =:= "let") orelse (H =:= "let*") orelse (H =:= "par-let")) of
+                        true -> case (is_list(Args) andalso Args =/= []) of
                             true ->
-                                {values, Pwant, Env2_1} = xae_t15_stamp_bind_vars(al_car(Args), Env, nil),
-                                [al_car(E) | [al_car(Args) | al_cons(xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, Pwant, Scope, Ctx), xae_t15_stamp_seq(al_cdr(al_cdr(Args)), Env2_1, Want, Scope, Ctx, nil))]];
+                                {values, Nb, Env2} = xae_t15_stamp_let_bnds(al_car(Args), Env, Env, (H =:= "let*"), Scope, Ctx, nil),
+                                [al_car(E) | al_cons(Nb, xae_t15_stamp_seq(al_cdr(Args), Env2, Want, Scope, Ctx, nil))];
                             false -> E
                         end;
-                        false -> case (H =:= "if") of
-                            true -> case (xae_proper_list_len_loop(Args, 0) >= 2) of
+                        false -> case ((H =:= "bind") orelse (H =:= "mv-let")) of
+                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
                                 true ->
-                                    C2 = xae_t15_stamp_expr(al_car(Args), Env, nil, Scope, Ctx),
-                                    T2 = xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, Want, Scope, Ctx),
-                                    case al_pairp(al_cdr(al_cdr(Args))) of
-                                        true -> [al_car(E), C2, T2, xae_t15_stamp_expr(al_nth(2, Args), Env, Want, Scope, Ctx)];
-                                        false -> [al_car(E), C2, T2]
-                                    end;
+                                    {values, Pwant, Env2_1} = xae_t15_stamp_bind_vars(al_car(Args), Env, nil),
+                                    [al_car(E) | [al_car(Args) | al_cons(xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, Pwant, Scope, Ctx), xae_t15_stamp_seq(al_cdr(al_cdr(Args)), Env2_1, Want, Scope, Ctx, nil))]];
                                 false -> E
                             end;
-                            false -> case (H =:= "cond") of
-                                true -> al_cons(al_car(E), xae_t15_stamp_cond_cls(Args, Env, Want, Scope, Ctx, nil));
-                                false -> case (H =:= "case") of
-                                    true -> case (is_list(Args) andalso Args =/= []) of
-                                        true -> [al_car(E) | al_cons(xae_t15_stamp_expr(al_car(Args), Env, nil, Scope, Ctx), xae_t15_stamp_case_cls(al_cdr(Args), Env, Want, Scope, Ctx, nil))];
-                                        false -> E
-                                    end;
-                                    false -> case (H =:= "match") of
+                            false -> case (H =:= "if") of
+                                true -> case (xae_proper_list_len_loop(Args, 0) >= 2) of
+                                    true ->
+                                        C2 = xae_t15_stamp_expr(al_car(Args), Env, nil, Scope, Ctx),
+                                        T2 = xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, Want, Scope, Ctx),
+                                        case al_pairp(al_cdr(al_cdr(Args))) of
+                                            true -> [al_car(E), C2, T2, xae_t15_stamp_expr(al_nth(2, Args), Env, Want, Scope, Ctx)];
+                                            false -> [al_car(E), C2, T2]
+                                        end;
+                                    false -> E
+                                end;
+                                false -> case (H =:= "cond") of
+                                    true -> al_cons(al_car(E), xae_t15_stamp_cond_cls(Args, Env, Want, Scope, Ctx, nil));
+                                    false -> case (H =:= "case") of
                                         true -> case (is_list(Args) andalso Args =/= []) of
-                                            true -> [al_car(E) | al_cons(xae_t15_stamp_expr(al_car(Args), Env, nil, Scope, Ctx), xae_t15_stamp_match_cls(al_cdr(Args), Env, Want, Scope, Ctx, nil))];
+                                            true -> [al_car(E) | al_cons(xae_t15_stamp_expr(al_car(Args), Env, nil, Scope, Ctx), xae_t15_stamp_case_cls(al_cdr(Args), Env, Want, Scope, Ctx, nil))];
                                             false -> E
                                         end;
-                                        false -> case (H =:= "recv-match") of
-                                            true -> al_cons(al_car(E), xae_t15_stamp_match_cls(Args, Env, Want, Scope, Ctx, nil));
-                                            false -> case ((H =:= "when") orelse (H =:= "unless")) of
-                                                true -> case (is_list(Args) andalso Args =/= []) of
-                                                    true -> [al_car(E) | al_cons(xae_t15_stamp_expr(al_car(Args), Env, nil, Scope, Ctx), xae_t15_stamp_seq(al_cdr(Args), Env, Want, Scope, Ctx, nil))];
-                                                    false -> E
-                                                end;
-                                                false -> case (H =:= "progn") of
-                                                    true -> al_cons(al_car(E), xae_t15_stamp_seq(Args, Env, Want, Scope, Ctx, nil));
-                                                    false -> case ((H =:= "cons") andalso
-                                                        (xae_proper_list_len_loop(Args, 0) =:= 2) andalso
-                                                        (is_list(W) andalso W =/= []) andalso
-                                                        is_atom(al_car(W))) of
-                                                        true -> Wh = string:lowercase(al_str(al_car(W))),
-                                                        case ((Wh =:= "pair") andalso (xae_proper_list_len_loop(al_cdr(W), 0) =:= 2)) of
-                                                            true -> [
-                                                                al_car(E),
-                                                                xae_t15_stamp_expr(al_car(Args), Env, al_car(al_cdr(W)), Scope, Ctx),
-                                                                xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, al_nth(2, W), Scope, Ctx)
-                                                            ];
-                                                            false -> case ((Wh =:= "list") andalso al_pairp(al_cdr(W))) of
+                                        false -> case (H =:= "match") of
+                                            true -> case (is_list(Args) andalso Args =/= []) of
+                                                true -> [al_car(E) | al_cons(xae_t15_stamp_expr(al_car(Args), Env, nil, Scope, Ctx), xae_t15_stamp_match_cls(al_cdr(Args), Env, Want, Scope, Ctx, nil))];
+                                                false -> E
+                                            end;
+                                            false -> case (H =:= "recv-match") of
+                                                true -> al_cons(al_car(E), xae_t15_stamp_match_cls(Args, Env, Want, Scope, Ctx, nil));
+                                                false -> case ((H =:= "when") orelse (H =:= "unless")) of
+                                                    true -> case (is_list(Args) andalso Args =/= []) of
+                                                        true -> [al_car(E) | al_cons(xae_t15_stamp_expr(al_car(Args), Env, nil, Scope, Ctx), xae_t15_stamp_seq(al_cdr(Args), Env, Want, Scope, Ctx, nil))];
+                                                        false -> E
+                                                    end;
+                                                    false -> case (H =:= "progn") of
+                                                        true -> al_cons(al_car(E), xae_t15_stamp_seq(Args, Env, Want, Scope, Ctx, nil));
+                                                        false -> case ((H =:= "cons") andalso
+                                                            (xae_proper_list_len_loop(Args, 0) =:= 2) andalso
+                                                            (is_list(W) andalso W =/= []) andalso
+                                                            is_atom(al_car(W))) of
+                                                            true -> Wh = string:lowercase(al_str(al_car(W))),
+                                                            case ((Wh =:= "pair") andalso (xae_proper_list_len_loop(al_cdr(W), 0) =:= 2)) of
                                                                 true -> [
                                                                     al_car(E),
                                                                     xae_t15_stamp_expr(al_car(Args), Env, al_car(al_cdr(W)), Scope, Ctx),
-                                                                    xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, W, Scope, Ctx)
+                                                                    xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, al_nth(2, W), Scope, Ctx)
                                                                 ];
-                                                                false -> al_cons(al_car(E), xae_t15_stamp_call_args(Args, nil, Env, Scope, Ctx, nil))
-                                                            end
-                                                        end;
-                                                        false -> case (((H =:= "list") orelse (H =:= "vec")) andalso
-                                                            (is_list(W) andalso W =/= []) andalso
-                                                            is_atom(al_car(W)) andalso
-                                                            ((string:lowercase(al_str(al_car(W))) =:= "list") orelse
-                                                                (string:lowercase(al_str(al_car(W))) =:= "vec")) andalso
-                                                            al_pairp(al_cdr(W))) of
-                                                            true -> al_cons(al_car(E), xae_t15_stamp_all_want(Args, al_car(al_cdr(W)), Env, Scope, Ctx, nil));
-                                                            false -> case ((H =:= "values") andalso
+                                                                false -> case ((Wh =:= "list") andalso al_pairp(al_cdr(W))) of
+                                                                    true -> [
+                                                                        al_car(E),
+                                                                        xae_t15_stamp_expr(al_car(Args), Env, al_car(al_cdr(W)), Scope, Ctx),
+                                                                        xae_t15_stamp_expr(al_car(al_cdr(Args)), Env, W, Scope, Ctx)
+                                                                    ];
+                                                                    false -> al_cons(al_car(E), xae_t15_stamp_call_args(Args, nil, Env, Scope, Ctx, nil))
+                                                                end
+                                                            end;
+                                                            false -> case (((H =:= "list") orelse (H =:= "vec")) andalso
                                                                 (is_list(W) andalso W =/= []) andalso
                                                                 is_atom(al_car(W)) andalso
-                                                                (string:lowercase(al_str(al_car(W))) =:= "values")) of
-                                                                true -> al_cons(al_car(E), xae_t15_stamp_call_args(Args, al_cdr(W), Env, Scope, Ctx, nil));
-                                                                false -> case ((H =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
-                                                                    true -> Ps = al_car(Args),
-                                                                    After = al_cdr(Args),
-                                                                    HasRet = xae_return_arrow_p(After),
-                                                                    Lwant = case al_truthy(HasRet) of
-                                                                        true -> al_car(al_cdr(After));
-                                                                        false -> nil
-                                                                    end,
-                                                                    Body = case al_truthy(HasRet) of
-                                                                        true -> al_cdr(al_cdr(After));
-                                                                        false -> After
-                                                                    end,
-                                                                    Env2_2 = xae_t15_stamp_bind_params(Ps, Env),
-                                                                    Nbody = xae_t15_stamp_seq(Body, Env2_2, Lwant, Scope, Ctx, nil),
-                                                                    [al_car(E) | al_cons(Ps, case al_truthy(HasRet) of
+                                                                ((string:lowercase(al_str(al_car(W))) =:= "list") orelse
+                                                                    (string:lowercase(al_str(al_car(W))) =:= "vec")) andalso
+                                                                al_pairp(al_cdr(W))) of
+                                                                true -> al_cons(al_car(E), xae_t15_stamp_all_want(Args, al_car(al_cdr(W)), Env, Scope, Ctx, nil));
+                                                                false -> case ((H =:= "values") andalso
+                                                                    (is_list(W) andalso W =/= []) andalso
+                                                                    is_atom(al_car(W)) andalso
+                                                                    (string:lowercase(al_str(al_car(W))) =:= "values")) of
+                                                                    true -> al_cons(al_car(E), xae_t15_stamp_call_args(Args, al_cdr(W), Env, Scope, Ctx, nil));
+                                                                    false -> case ((H =:= "lambda") andalso (is_list(Args) andalso Args =/= [])) of
+                                                                        true -> Ps = al_car(Args),
+                                                                        After = al_cdr(Args),
+                                                                        HasRet = xae_return_arrow_p(After),
+                                                                        Lwant = case al_truthy(HasRet) of
+                                                                            true -> al_car(al_cdr(After));
+                                                                            false -> nil
+                                                                        end,
+                                                                        Body = case al_truthy(HasRet) of
+                                                                            true -> al_cdr(al_cdr(After));
+                                                                            false -> After
+                                                                        end,
+                                                                        Env2_2 = xae_t15_stamp_bind_params(Ps, Env),
+                                                                        Nbody = xae_t15_stamp_seq(Body, Env2_2, Lwant, Scope, Ctx, nil),
+                                                                        [al_car(E) | al_cons(Ps, case al_truthy(HasRet) of
     true -> [al_car(After) | al_cons(Lwant, Nbody)];
     false -> Nbody
 end)];
-                                                                    false -> case ((not maps:is_key(H, Env)) andalso
-                                                                        maps:is_key(H, al_at(Ctx, 3)) andalso
-                                                                        al_truthy(begin
-                                                                            Tr = maps:get(al_at(maps:get(H, al_at(Ctx, 3), nil), 0), al_at(Ctx, 1), nil),
-                                                                            ((not (Tr =:= nil orelse Tr =:= [])) andalso al_pairp(al_cdr(al_at(Tr, 1))))
-                                                                        end)) of
-                                                                        true -> xae_t15_stamp_trait_call(H, Args, Env, W, Scope, Ctx);
-                                                                        false -> Sig = case maps:is_key(H, Env) of
-                                                                            true -> nil;
-                                                                            false -> maps:get(H, al_at(Ctx, 4), nil)
-                                                                        end,
-                                                                        case ((not (Sig =:= nil orelse Sig =:= [])) andalso
-                                                                            (al_pairp(al_at(Sig, 4)) orelse al_pairp(al_at(Sig, 6)))) of
-                                                                            true -> xae_t15_stamp_where_call(H, Sig, Args, Env, W, Scope, Ctx);
-                                                                            false -> Ptys = case ((not (Sig =:= nil orelse Sig =:= [])) andalso al_null(al_at(Sig, 1))) of
-                                                                                true -> al_at(Sig, 2);
-                                                                                false -> nil
+                                                                        false -> case ((not maps:is_key(H, Env)) andalso
+                                                                            maps:is_key(H, al_at(Ctx, 3)) andalso
+                                                                            al_truthy(begin
+                                                                                Tr = maps:get(al_at(maps:get(H, al_at(Ctx, 3), nil), 0), al_at(Ctx, 1), nil),
+                                                                                ((not (Tr =:= nil orelse Tr =:= [])) andalso al_pairp(al_cdr(al_at(Tr, 1))))
+                                                                            end)) of
+                                                                            true -> xae_t15_stamp_trait_call(H, Args, Env, W, Scope, Ctx);
+                                                                            false -> Sig = case maps:is_key(H, Env) of
+                                                                                true -> nil;
+                                                                                false -> maps:get(H, al_at(Ctx, 4), nil)
                                                                             end,
-                                                                            al_cons(al_car(E), xae_t15_stamp_call_args(Args, Ptys, Env, Scope, Ctx, nil))
+                                                                            case ((not (Sig =:= nil orelse Sig =:= [])) andalso
+                                                                                (al_pairp(al_at(Sig, 4)) orelse al_pairp(al_at(Sig, 6)))) of
+                                                                                true -> xae_t15_stamp_where_call(H, Sig, Args, Env, W, Scope, Ctx);
+                                                                                false -> Ptys = case ((not (Sig =:= nil orelse Sig =:= [])) andalso al_null(al_at(Sig, 1))) of
+                                                                                    true -> al_at(Sig, 2);
+                                                                                    false -> nil
+                                                                                end,
+                                                                                al_cons(al_car(E), xae_t15_stamp_call_args(Args, Ptys, Env, Scope, Ctx, nil))
+                                                                            end
                                                                         end
                                                                     end
                                                                 end

@@ -1882,7 +1882,7 @@ def xa_numeric_type_name_p(s):
 
 # Recognizes reserved built-in type names so generic declarations reject them as type parameter names.
 def xa_builtin_type_name_p(s):
-    return xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or", "record")
+    return xa_str_in(s, "any", "t", "nil", "_", "i64", "int", "fixnum", "f64", "float", "bool", "boolean", "str", "string", "sym", "symbol", "slice", "strbuf", "f64-vec", "i64-vec", "f32-vec", "i32-vec", "u8-vec", "vec", "vector", "pvec", "map", "pid", "pair", "list", "fn", "function", "values", "struct", "data", "type", "module", "import", "?", "tuple", "future", "or", "record", "dyn")
 
 # True for the two Wave-T11 numeric-tower spellings. They name the `num` primitive in every signature, but a
 # user program may still declare a `Num` struct, ADT, alias or trait that shadows them, so they are kept out

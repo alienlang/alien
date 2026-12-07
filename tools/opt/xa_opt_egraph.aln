@@ -199,6 +199,7 @@
     (par-let t)
     (let* t)
     (->> t)
+    (pack-dyn t)
     (future t)
     (lambda t)
     (mv-let t)

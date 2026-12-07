@@ -832,6 +832,8 @@ pub fn xar_go_render_type_tp(ty0: Val, kw: Val, env: Val, stbl: Val, tpset: Val)
         )
     } else if al_truthy(&(xar_t15_record_p(ty))) {
         xar_t15_render_record(ty, "go", kw, env, stbl, eff_tp)
+    } else if al_truthy(&(xar_t18b_dyn_type_p(ty))) {
+        xar_t18b_render_dyn_type(ty, "go", kw, env, stbl, eff_tp)
     } else if al_truthy(&(xar_t15_projection_trait(ty, stbl))) {
         xar_t15_go_proj_type(ty, kw, env, stbl, eff_tp)
     } else if symbolp(ty) {
@@ -1475,7 +1477,7 @@ pub fn xar_go_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
     let args = tail(expr);
     let hn = hd.to_string();
     let n = xar_proper_list_len(args);
-    xar_cge_m_cond(hn, n, xar_go_m_call(args, env, stbl), (hn == "__xar_t15_call")(xar_t15_go_render_call(args, env, stbl)), (hn == "__xar_t15_generic")(xar_t15_go_render_generic(args, env, stbl)), ((!al_truthy(&(xar_go_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none()))(xar_go_render_user_call(hn, args, env, stbl)), (hn == "quote")((if pairp(args) { xar_go_render_quote(head(args)) } else { "nil" })), (hn == "quasiquote")(
+    xar_cge_m_cond(hn, n, xar_go_m_call(args, env, stbl), (hn == "__xar_t15_call")(xar_t15_go_render_call(args, env, stbl)), (hn == "__xar_t15_generic")(xar_t15_go_render_generic(args, env, stbl)), (hn == "__xar_t18b_dyn_pack")(xar_t18b_go_dyn_pack(args, env, stbl)), (hn == "__xar_t18b_dyn_call")(xar_t18b_go_dyn_call(args, env, stbl)), ((!al_truthy(&(xar_go_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none()))(xar_go_render_user_call(hn, args, env, stbl)), (hn == "quote")((if pairp(args) { xar_go_render_quote(head(args)) } else { "nil" })), (hn == "quasiquote")(
         if pairp(args) {
             concat("alQuasiquote(", xar_go_render_qq(head(args), env, stbl, 1), ")")
         } else {
@@ -1558,7 +1560,19 @@ pub fn xar_go_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
                 concat("alTail(", xar_go_render_expr(head(args), env, stbl), ")")
             }
         }
-    ), "alHead(alTail("("))")(1, "cadr"), "alTail(alTail("("))")(1, "cddr"), ((hn == "list") && (n == 0))("nil"), (xar_str_eq2(hn, "list", "vec"))(xar_fmt_delim("[]any{", "}", xar_go_render_expr_list(args, env, stbl, None), "\t", true, 96)), ((hn == "make-map") && (n == 0))("map[any]any{}"), (hn == "map")(xar_go_render_map_expr(args, env, stbl)), ((hn == "funcall") && (n >= 1))(
+    ), "alHead(alTail("("))")(1, "cadr"), "alTail(alTail("("))")(1, "cddr"), ((hn == "list") && (n == 0))("nil"), (xar_str_eq2(hn, "list", "vec"))(
+        {
+            let de = xar_t18b_go_dyn_list_elem(args, env, stbl);
+            xar_fmt_delim(
+                concat("[]", (if de.is_none() { "any" } else { de }), "{"),
+                "}",
+                xar_go_render_expr_list(args, env, stbl, None),
+                "\t",
+                true,
+                96
+            )
+        }
+    ), ((hn == "make-map") && (n == 0))("map[any]any{}"), (hn == "map")(xar_go_render_map_expr(args, env, stbl)), ((hn == "funcall") && (n >= 1))(
         {
             let f = xar_go_wrap_recv(xar_go_render_expr(head(args), env, stbl));
             let rest_vals = xar_go_render_expr_list(tail(args), env, stbl, None);

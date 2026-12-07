@@ -704,8 +704,9 @@ func xarNumImplsLast(xs any, labelOf any) any {
 // `un` (whether `int` / `num` types appear) and `helpers` (checked helpers called) read off the AST.
 func xarT11Prepare(forms any, lang string) (any, any) {
 	norms := xarUserNorms(forms)
-	ui, un := xarNumTypeUses(forms)
-	out := xarT15Prepare(xarT11NumPass(xarT11Desugar(forms, lang), lang), lang)
+	pre := xarT18bPreparePre(forms, lang)
+	ui, un := xarNumTypeUses(pre)
+	out := xarT15Prepare(xarT18bPrepareDyn(xarT11NumPass(xarT11Desugar(pre, lang), lang), lang), lang)
 	return out, alPut(alPut(alPut(alPut(map[any]any{}, "norms", norms), "ui", ui), "un", un), "helpers", xarT11HelperUses(out, map[any]any{}))
 }
 
@@ -1261,7 +1262,9 @@ func xarIsTypeExprListCtxP(xs any, stbl any, tpset any, modCtx any) any {
 // Validate whether an S-expression is a well-formed Alien type annotation (primitive, generic param,
 // compound, or user type).
 func xarIsTypeExprCtxP(ty any, stbl any, tpset any, modCtx any) any {
-	if (alTruthy(xarT15RecordP(ty)) || alTruthy(xarT15ProjectionTrait(ty, stbl))) {
+	if (alTruthy(xarT15RecordP(ty)) ||
+		alTruthy(xarT15ProjectionTrait(ty, stbl)) ||
+		alTruthy(xarT18bDynTypeP(ty))) {
 		return true
 	} else if alTruthy(xarT12SymLitP(ty)) {
 		return true
@@ -1944,6 +1947,8 @@ func xarRenderTypeIn(ty0 any, lang any, kw any, env any, stbl any) any {
 	ty := xarCanonOrNilTy(ty0)
 	if alTruthy(xarT15RecordP(ty)) {
 		return xarT15RenderRecord(ty, lang, kw, env, stbl, nil)
+	} else if alTruthy(xarT18bDynTypeP(ty)) {
+		return xarT18bRenderDynType(ty, lang, kw, env, stbl, nil)
 	} else if alTruthy(xarT15ProjectionTrait(ty, stbl)) {
 		return xarT15RenderProjection(ty, lang, kw, env, stbl)
 	} else if alTruthy(xarT12SymLitP(ty)) {

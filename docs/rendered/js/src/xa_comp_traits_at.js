@@ -1308,26 +1308,30 @@ function xaTrmpValidTrait2P(m) {
   return (
     al_truthy(xaProperListP(m))
       ? (
-        al_equal(xaListLen(m), 8n)
+        al_truthy(xaStrIn(al_str(xaListLen(m)), "8", "9"))
           ? (
-            al_truthy(xaTrmpMetaNameP(nth(1n, m)))
+            al_truthy(xaTrefValidTraitSlotP(m))
               ? (
-                al_truthy(xaTrMetaStrP(nth(2n, m)))
+                al_truthy(xaTrmpMetaNameP(nth(1n, m)))
                   ? (
-                    pairp(nth(3n, m))
+                    al_truthy(xaTrMetaStrP(nth(2n, m)))
                       ? (
-                        al_truthy(xaTrmpStrsP(nth(3n, m)))
+                        pairp(nth(3n, m))
                           ? (
-                            al_truthy(xaTrmpFreshP(xaTrmpLowsOf(nth(3n, m), null), null))
+                            al_truthy(xaTrmpStrsP(nth(3n, m)))
                               ? (
-                                pairp(nth(4n, m))
+                                al_truthy(xaTrmpFreshP(xaTrmpLowsOf(nth(3n, m), null), null))
                                   ? (
-                                    al_truthy(xaTrmpValidMethods2P(nth(4n, m)))
+                                    pairp(nth(4n, m))
                                       ? (
-                                        al_truthy(xaTrmpValidSmapsP(nth(5n, m), xaListLen(nth(3n, m))))
+                                        al_truthy(xaTrmpValidMethods2P(nth(4n, m)))
                                           ? (
-                                            (xaTrmpSelfSuperP(nth(5n, m), nth(1n, m)) === null)
-                                              ? (al_truthy(xaTrmpValidAssocsP(nth(6n, m))) ? xaTrmpStrsP(nth(7n, m)) : null)
+                                            al_truthy(xaTrmpValidSmapsP(nth(5n, m), xaListLen(nth(3n, m))))
+                                              ? (
+                                                (xaTrmpSelfSuperP(nth(5n, m), nth(1n, m)) === null)
+                                                  ? (al_truthy(xaTrmpValidAssocsP(nth(6n, m))) ? xaTrmpStrsP(nth(7n, m)) : null)
+                                                  : null
+                                              )
                                               : null
                                           )
                                           : null
@@ -1505,7 +1509,7 @@ function xaTrmpValidImpl2P(m) {
   return (
     al_truthy(xaProperListP(m))
       ? (
-        al_equal(xaListLen(m), 6n)
+        al_truthy(xaStrIn(al_str(xaListLen(m)), "6", "7"))
           ? (
             al_truthy(xaTrmpMetaNameP(nth(1n, m)))
               ? (
@@ -1517,12 +1521,20 @@ function xaTrmpValidImpl2P(m) {
                           ? (
                             al_truthy(xaTrmpValidIvarsP(nth(4n, m)))
                               ? (
-                                al_truthy(xaTrmpValidPatsP(nth(2n, m), xaTrmpIvarNames(nth(4n, m), null), null, null))
+                                al_truthy(xaTrefIvarsCleanP(nth(4n, m)))
                                   ? (
-                                    al_truthy(xaTrmpIvarsUsedP(xaTrmpIvarNames(nth(4n, m), null), nth(2n, m)))
+                                    al_truthy(xaTrefValidImplSlotP(m, xaTrmpIvarNames(nth(4n, m), null)))
                                       ? (
-                                        al_truthy(xaProperListP(nth(3n, m)))
-                                          ? (al_truthy(xaTrValidImplMethodsP(nth(3n, m))) ? xaTrmpValidBindsP(nth(5n, m)) : null)
+                                        al_truthy(xaTrmpValidPatsP(nth(2n, m), xaTrmpIvarNames(nth(4n, m), null), null, null))
+                                          ? (
+                                            al_truthy(xaTrmpIvarsUsedP(xaTrmpIvarNames(nth(4n, m), null), nth(2n, m)))
+                                              ? (
+                                                al_truthy(xaProperListP(nth(3n, m)))
+                                                  ? (al_truthy(xaTrValidImplMethodsP(nth(3n, m))) ? xaTrmpValidBindsP(nth(5n, m)) : null)
+                                                  : null
+                                              )
+                                              : null
+                                          )
                                           : null
                                       )
                                       : null
@@ -1592,7 +1604,7 @@ function xaTrmpValidMetaP(m) {
   } else if (al_equal(h, "__xa_xif_feat")) {
     return (
       al_truthy(xaProperListP(m))
-        ? (al_equal(xaListLen(m), 2n) && al_equal(nth(1n, m), "t15"))
+        ? (al_equal(xaListLen(m), 2n) ? xaStrIn(nth(1n, m), "t15", "t18") : null)
         : null
     );
   } else {

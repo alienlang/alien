@@ -2387,6 +2387,7 @@ pub fn xa_gtyp_eval_vecref(hn: Val, args_orig: Val, arg_vals: Val, env: Val, sta
     let arg0 = head(args_orig);
     let idx = nth(1, args_orig);
     let t0 = xa_gtyp_deref(head(arg_vals), head(dyn_));
+    let _dop = xa_trdyn_opaque_chk(hn, t0, state);
     if (t0 == "__err__") {
         cons("__err__", dyn_)
     } else if al_truthy(&(xa_gtyp_is_pvec_type_p(t0))) {
@@ -2660,6 +2661,7 @@ pub fn xa_gtyp_fits_all_slots(ts: Val, tval: Val, dyn_: Val) -> Val {
 /// element, slot, key or value type keeps its bottom slots filled from the stored value (`xa-gtyp-bot-keep`).
 pub fn xa_gtyp_eval_vecset(hn: Val, args_orig: Val, arg_vals: Val, state: Val, dyn_: Val) -> Val {
     let t0 = xa_gtyp_deref(nth(0, arg_vals), head(dyn_));
+    let _dop = xa_trdyn_opaque_chk(hn, t0, state);
     let _useal = xa_ref_vecset_or_seal(hn, t0, state[3]);
     let idx = nth(1, args_orig);
     let t1 = nth(1, arg_vals);

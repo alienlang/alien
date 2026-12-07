@@ -1103,35 +1103,39 @@ def xa_trmp_valid_trait2_p(m):
                                     (
                                         (
                                             (
-                                                (xa_trmp_strs_p(nth(7, m)) if al_truthy(xa_trmp_valid_assocs_p(nth(6, m))) else None)
-                                                if (xa_trmp_self_super_p(nth(5, m), nth(1, m)) is None)
+                                                (
+                                                    (xa_trmp_strs_p(nth(7, m)) if al_truthy(xa_trmp_valid_assocs_p(nth(6, m))) else None)
+                                                    if (xa_trmp_self_super_p(nth(5, m), nth(1, m)) is None)
+                                                    else None
+                                                )
+                                                if al_truthy(xa_trmp_valid_smaps_p(nth(5, m), xa_list_len(nth(3, m))))
                                                 else None
                                             )
-                                            if al_truthy(xa_trmp_valid_smaps_p(nth(5, m), xa_list_len(nth(3, m))))
+                                            if al_truthy(xa_trmp_valid_methods2_p(nth(4, m)))
                                             else None
                                         )
-                                        if al_truthy(xa_trmp_valid_methods2_p(nth(4, m)))
+                                        if pairp(nth(4, m))
                                         else None
                                     )
-                                    if pairp(nth(4, m))
+                                    if al_truthy(xa_trmp_fresh_p(xa_trmp_lows_of(nth(3, m), None), None))
                                     else None
                                 )
-                                if al_truthy(xa_trmp_fresh_p(xa_trmp_lows_of(nth(3, m), None), None))
+                                if al_truthy(xa_trmp_strs_p(nth(3, m)))
                                 else None
                             )
-                            if al_truthy(xa_trmp_strs_p(nth(3, m)))
+                            if pairp(nth(3, m))
                             else None
                         )
-                        if pairp(nth(3, m))
+                        if al_truthy(xa_tr_meta_str_p(nth(2, m)))
                         else None
                     )
-                    if al_truthy(xa_tr_meta_str_p(nth(2, m)))
+                    if al_truthy(xa_trmp_meta_name_p(nth(1, m)))
                     else None
                 )
-                if al_truthy(xa_trmp_meta_name_p(nth(1, m)))
+                if al_truthy(xa_tref_valid_trait_slot_p(m))
                 else None
             )
-            if al_equal(xa_list_len(m), 8)
+            if al_truthy(xa_str_in(str(xa_list_len(m)), "8", "9"))
             else None
         )
         if al_truthy(xa_proper_list_p(m))
@@ -1273,14 +1277,22 @@ def xa_trmp_valid_impl2_p(m):
                                 (
                                     (
                                         (
-                                            (xa_trmp_valid_binds_p(nth(5, m)) if al_truthy(xa_tr_valid_impl_methods_p(nth(3, m))) else None)
-                                            if al_truthy(xa_proper_list_p(nth(3, m)))
+                                            (
+                                                (
+                                                    (xa_trmp_valid_binds_p(nth(5, m)) if al_truthy(xa_tr_valid_impl_methods_p(nth(3, m))) else None)
+                                                    if al_truthy(xa_proper_list_p(nth(3, m)))
+                                                    else None
+                                                )
+                                                if al_truthy(xa_trmp_ivars_used_p(xa_trmp_ivar_names(nth(4, m), None), nth(2, m)))
+                                                else None
+                                            )
+                                            if al_truthy(xa_trmp_valid_pats_p(nth(2, m), xa_trmp_ivar_names(nth(4, m), None), None, None))
                                             else None
                                         )
-                                        if al_truthy(xa_trmp_ivars_used_p(xa_trmp_ivar_names(nth(4, m), None), nth(2, m)))
+                                        if al_truthy(xa_tref_valid_impl_slot_p(m, xa_trmp_ivar_names(nth(4, m), None)))
                                         else None
                                     )
-                                    if al_truthy(xa_trmp_valid_pats_p(nth(2, m), xa_trmp_ivar_names(nth(4, m), None), None, None))
+                                    if al_truthy(xa_tref_ivars_clean_p(nth(4, m)))
                                     else None
                                 )
                                 if al_truthy(xa_trmp_valid_ivars_p(nth(4, m)))
@@ -1298,7 +1310,7 @@ def xa_trmp_valid_impl2_p(m):
                 if al_truthy(xa_trmp_meta_name_p(nth(1, m)))
                 else None
             )
-            if al_equal(xa_list_len(m), 6)
+            if al_truthy(xa_str_in(str(xa_list_len(m)), "6", "7"))
             else None
         )
         if al_truthy(xa_proper_list_p(m))
@@ -1345,7 +1357,7 @@ def xa_trmp_valid_meta_p(m):
         return xa_trmp_valid_impl2_p(m)
     elif al_equal(h, "__xa_xif_feat"):
         return (
-            (al_equal(xa_list_len(m), 2) and al_equal(nth(1, m), "t15"))
+            (xa_str_in(nth(1, m), "t15", "t18") if al_equal(xa_list_len(m), 2) else None)
             if al_truthy(xa_proper_list_p(m))
             else None
         )

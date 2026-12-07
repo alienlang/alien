@@ -143,6 +143,8 @@ def xao_t15_impl_targets_ok_p(ts, n: int) -> bool:
         return al_bool((n >= 1))
     elif (not pairp(ts)):
         return None
+    elif al_truthy(xao_t18b_eff_arg_p(head(ts))):
+        return (xao_t18b_eff_tail_p(ts) if (n >= 1) else None)
     elif al_truthy(xao_t15_impl_target_ok_p(head(ts))):
         return xao_t15_impl_targets_ok_p(tail(ts), al_wrap((n + 1)))
     else:
@@ -184,7 +186,10 @@ def xao_t15_pimpl_form_p(f) -> bool:
             (
                 (
                     xao_t15_impl_head_ok_p(nth(2, f))
-                    if al_truthy(xao_t15_pimpl_decls_ok_p(head(tail(f)), {}, 0))
+                    if al_truthy(al_or(
+                        xao_t15_pimpl_decls_ok_p(head(tail(f)), {}, 0),
+                        lambda: xao_fn_hdr_valid_p(cons(sym("impl"), head(tail(f))))
+                    ))
                     else None
                 )
                 if al_truthy(xao_t15_pimpl_shape_p(f))
@@ -267,7 +272,7 @@ def xao_t15_trait_form_p(f) -> bool:
                             (
                                 (
                                     xao_t15_trait_body_ok_p(tail(tail(f)))
-                                    if al_truthy(xao_t15_tvars_ok_p(tail(head(tail(f))), {}, 0, 1))
+                                    if al_truthy(xao_t18b_trait_params_ok_p(tail(head(tail(f))), {}, None))
                                     else None
                                 )
                                 if al_truthy(xao_t15_tvar_p(head(head(tail(f)))))
@@ -396,7 +401,11 @@ def xao_t15_constraint_ok_p(c) -> bool:
                     else None
                 )
                 if al_truthy(xao_t15_sym_is_p(head(c), "="))
-                else (xao_t15_ctypes_ok_p(tail(c), 0) if al_truthy(xao_t15_chead_p(head(c))) else None)
+                else (
+                    xao_t18b_trait_args_ok_p(tail(c), xao_t15_ctype_ok_p, None)
+                    if al_truthy(xao_t15_chead_p(head(c)))
+                    else None
+                )
             )
             if al_truthy(xao_proper_list_p(c))
             else None
@@ -1002,6 +1011,8 @@ def xao_t15_lg_expr(e, shadow, int_vars, impure_fns):
         return cons(e, 0)
     elif (not symbolp(head(e))):
         return xao_t15_lg_list(e, shadow, int_vars, impure_fns)
+    elif al_eq(head(e), sym("pack-dyn")):
+        return xao_t18b_litget_pack(e, shadow, int_vars, impure_fns)
     elif al_truthy(xao_t15_lg_opaque_head_p(head(e))):
         return cons(e, 0)
     elif al_truthy(member(head(e), [sym("let"), sym("let*"), sym("par-let")])):

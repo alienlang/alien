@@ -1,0 +1,33 @@
+;; regress: modes=o1,noa64
+;; Wave-T18 B2: packing an !fs impl needs no !dyn and SETS the object's EFF_ESCAPE flag; a unit that packs only
+;; pure instances leaves it clear (t18b_dyn_pack_effectful_nodyn_ok / t18b_dyn_pack_pure_noescape_ok).
+
+;; Trait and impls shared by both fixtures.
+(def- ef-base () -> str
+  (cat "(trait (Source s !e) (read-key ((x s) (k str)) -> (? str) !e))\n"
+    (cat "(struct Mem (m (map str str)))\n(struct Disk (dir str))\n"
+      (cat "(impl (Source Mem) (def read-key ((x Mem) (k str)) -> (? str) (get (Mem-m x) k)))\n"
+        "(impl (Source Disk !fs) (def read-key ((x Disk) (k str)) -> (? str) !fs (read-file (cat (Disk-dir x) \"/\" k))))\n"))))
+
+;; Compiles one fixture to an XAO object text, returning it (or the compiler's error text).
+(def- ef-xao ((path str) (ext str) (src str)) -> str (!fs !exec)
+  (progn
+    (write-file path src)
+    (write-file ext "")
+    (let ((r (sys-exec (list "./build/alien-compiler" "--call" "xa-compile-xao-air-x64" "--aln-file-arg" path "--arg" "u0"
+                         "--aln-file-arg" ext) "")))
+      (cat (cadr r) (nth 2 r)))))
+
+;; True when `needle` occurs in `hay`.
+(def- ef-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; Effectful pack (pure helper, no !dyn): flag set; pure-only packs: flag clear; both objects compile.
+(def main () -> (list bool) (!io !fs !exec)
+  (let* ((tag (str (sys-time-ns)))
+         (ext (cat "/tmp/t18b_ef_ext_" (cat tag ".aln")))
+         (fx (ef-xao (cat "/tmp/t18b_ef_fx_" (cat tag ".aln")) ext
+               (cat (ef-base) "(def mk () -> (dyn (Source !fs)) (pack-dyn (Source !fs) (make-Disk \"/tmp\")))\n(def main () -> i64 0)\n")))
+         (px (ef-xao (cat "/tmp/t18b_ef_px_" (cat tag ".aln")) ext
+               (cat (ef-base) "(def mk () -> (dyn (Source !fs)) (pack-dyn (Source !fs) (make-Mem (map))))\n(def main () -> i64 0)\n"))))
+    (list (ef-has fx "XAO1") (ef-has fx "EFF_ESCAPE 1") (ef-has px "XAO1") (null (ef-has px "EFF_ESCAPE 1")))))

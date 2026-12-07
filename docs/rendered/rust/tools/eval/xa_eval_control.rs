@@ -871,7 +871,9 @@ fn xae_apply_desc_other_d(kind: Val, desc: Val, arg_vals: Val, genv: Val, d: i64
         } else {
             let smap = xae_genv_structs(genv);
             let trec = xae_lookup_trait(tr, smap);
-            if ((!trec.is_none()) && al_truthy(&(xae_t15_mp_trait_p(trec)))) {
+            if ((self_ == 0) && pairp(arg_vals) && al_truthy(&(xae_t18b_dyn_val_p(head(arg_vals))))) {
+                xae_t18b_disp_dyn(head(arg_vals), tr, m, arg_vals, smap, genv, d)
+            } else if ((!trec.is_none()) && al_truthy(&(xae_t15_mp_trait_p(trec)))) {
                 xae_t15_disp_mp(trec, tr, m, arg_vals, smap, genv, d)
             } else {
                 let sv = nth(self_, arg_vals);
@@ -1625,7 +1627,10 @@ pub fn xae_known_type_sym_p(sym_2: Val) -> Val {
                                                                                                                                                             (s == "tuple") ||
                                                                                                                                                             (
                                                                                                                                                                 (s == "?") ||
-                                                                                                                                                                ((s == "struct") || ((s == "data") || ((s == "type") || ((s == "module") || (s == "import")))))
+                                                                                                                                                                (
+                                                                                                                                                                    (s == "struct") ||
+                                                                                                                                                                    ((s == "dyn") || ((s == "data") || ((s == "type") || ((s == "module") || (s == "import")))))
+                                                                                                                                                                )
                                                                                                                                                             )
                                                                                                                                                         )
                                                                                                                                                     )
@@ -1950,7 +1955,7 @@ pub fn xae_validate_type_expr_bangs_in(texpr: Val, allow_bang: Val, allow_val: V
             } else {
                 xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
             }
-        } else if ((s == "?") || (s == "tuple")) {
+        } else if ((s == "?") || (s == "tuple") || (s == "dyn")) {
             xae_raise(concat("Type error: invalid type expression ", s))
         } else if (!(al_eq(allow_bang, true))) {
             if ((s == "values") ||
@@ -2065,6 +2070,8 @@ pub fn xae_validate_type_expr_bangs_in(texpr: Val, allow_bang: Val, allow_val: V
                 } else {
                     true
                 }
+            } else if (s == "dyn") {
+                xae_t18b_validate_dyn_bangs(texpr, args)
             } else if ((s == "fn") || (s == "function")) {
                 if (((!(n == 2)) && (!(n == 3))) || (xae_proper_list_len_loop(head(args), 0) < 0)) {
                     xae_raise(concat("Type error: invalid ", s, " type specifier"))
@@ -2117,7 +2124,10 @@ pub fn xae_builtin_type_ctor_p(s: Val) -> Val {
                                     (s == "function") ||
                                     (
                                         (s == "struct") ||
-                                        ((s == "?") || ((s == "tuple") || ((s == "future") || ((s == "pid") || (s == "or")))))
+                                        (
+                                            (s == "dyn") ||
+                                            ((s == "?") || ((s == "tuple") || ((s == "future") || ((s == "pid") || (s == "or")))))
+                                        )
                                     )
                                 )
                             )

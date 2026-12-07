@@ -1063,6 +1063,8 @@ pub fn xa_fncap_eff_tracked_p(e: Val, bnd: Val, stypes: Val, depth: Val) -> Val 
         None
     } else if (!(xa_sb_has_p(head(e).to_string(), bnd)).is_none()) {
         None
+    } else if al_truthy(&(xa_trdyn_dynm_callee_p(e))) {
+        true
     } else if ((head(e).to_string() == "__xa_uniq") && pairp(tail(tail(e)))) {
         let spec = xa_gtyp_mfld_spec(tail(e));
         al_or(
@@ -1133,7 +1135,7 @@ pub fn xa_fncap_ret_ctor_p(hn: Val, bnd: Val) -> Val {
 pub fn xa_fncap_eff_tracked_ctx_p(rhs: Val, bnd: Val, effctx: Val) -> Val {
     let idx = xa_nth_safe(6, effctx);
     if ((!idx.is_none()) && (al_at(idx, 3)).is_none() && (xa_sb_has_p(" ?has_eff_bnd", bnd)).is_none()) {
-        None
+        xa_trdyn_dynm_callee_p(rhs)
     } else {
         xa_fncap_eff_tracked_p(rhs, bnd, nth(0, effctx), 0)
     }
@@ -2593,7 +2595,7 @@ pub fn xa_fncap_push_body(bnd: Val, exprs: Val, effctx: Val) -> Val {
 pub fn xa_fncap_scan_exprs(exprs: Val, bnd0: Val, funs: Val, globs: Val, effctx: Val) -> Val {
     let st0 = xa_fncap_scan_loop(xa_fncap_push_body(bnd0, exprs, effctx), funs, xa_fncap_st_new(0), effctx);
     if ((nth(6, st0)).is_none() && (nth(8, st0)).is_none() && (nth(11, st0)).is_none()) {
-        let prop0 = xa_fncap_union_caps(nth(5, st0), nth(2, st0));
+        let prop0 = xa_fncap_union_caps(xa_trdyn_drop_thunks(nth(5, st0), None), nth(2, st0));
         let own_ind = xa_fncap_ind_join(nth(3, st0), (if al_truthy(&(xa_fncap_has_unknown_ext_p(prop0, funs, globs))) { true } else { None }));
         vec![
             nth(0, st0),
@@ -2618,7 +2620,7 @@ pub fn xa_fncap_scan_exprs(exprs: Val, bnd0: Val, funs: Val, globs: Val, effctx:
         let all_effesc = al_or(nth(4, st0), || nth(5, tr));
         let all_escfns = xa_fncap_union_caps(nth(6, tr), nth(5, st0));
         let all_escbis = xa_fncap_union_caps(nth(7, tr), nth(9, st0));
-        let prop0 = xa_fncap_union_caps(nth(3, er), xa_fncap_union_caps(nth(2, er), xa_fncap_union_caps(all_escfns, nth(2, st0))));
+        let prop0 = xa_fncap_union_caps(xa_trdyn_drop_thunks(nth(3, er), None), xa_fncap_union_caps(nth(2, er), xa_fncap_union_caps(xa_trdyn_drop_thunks(all_escfns, None), nth(2, st0))));
         let own_ind = xa_fncap_ind_join(nth(3, st0), xa_fncap_ind_join(nth(1, er), xa_fncap_ind_join(nth(0, tr), xa_fncap_ind_join(nth(0, pr), (if al_truthy(&(xa_fncap_has_unknown_ext_p(prop0, funs, globs))) { true } else { None })))));
         let caps0 = (xa_fncap_escbis_mask(nth(7, tr), nth(0, effctx), 0) | (nth(0, er) | nth(0, st0)));
         let all_pfns = xa_fncap_union_caps(nth(1, tr), xa_fncap_union_caps(nth(1, pr), xa_fncap_union_caps(nth(4, er), nth(7, st0))));
@@ -2999,7 +3001,7 @@ pub fn xa_fncap_targ_mask_work(stk: Val, info: Val, globs: Val, stypes: Val, acc
             xa_fncap_targ_mask_work(rem, info, globs, stypes, (acc | nth(1, aval)))
         } else if al_eq(kind, sym("lamrec")) {
             let m1 = xa_fncap_merge_deps(nth(3, aval), info, globs, nth(0, aval));
-            let m2 = xa_fncap_merge_deps(nth(4, aval), info, globs, m1);
+            let m2 = xa_fncap_merge_deps(xa_trdyn_drop_thunks(nth(4, aval), None), info, globs, m1);
             let nrem = xa_append_fast(nth(9, aval), rem);
             xa_fncap_targ_mask_work(nrem, info, globs, stypes, (acc | m2))
         } else {
@@ -3412,7 +3414,9 @@ pub fn xa_fncap_targs_has_poly_or_unk_p(stk: Val, funs: Val, info: Val, globs: V
 }
 
 /// Decides whether a lambda record can perform or escape any side effect (directly or via callees,
-/// polymorphic effect vars, nested typed-effect calls, or nested escapes).
+/// polymorphic effect vars, nested typed-effect calls, or nested escapes). A dyn pack's thunks do not make the
+/// lambda effectful (packing is a pure allocation), though an effectful one still marks the module's escape flag
+/// in `xa-fncap-check-elams`.
 pub fn xa_fncap_lam_eff_p(lam: Val, funs: Val, info: Val, globs: Val, fncaps: Val, stypes: Val) -> Val {
     if (!(nth(0, lam) == 0)) {
         true
@@ -3433,7 +3437,7 @@ pub fn xa_fncap_lam_eff_p(lam: Val, funs: Val, info: Val, globs: Val, fncaps: Va
                             || al_or(
                                 xa_fncap_any_dep_eff_p(nth(3, lam), funs, info, globs, true, fncaps),
                                 || al_or(
-                                    xa_fncap_any_dep_eff_p(nth(4, lam), funs, info, globs, true, fncaps),
+                                    xa_fncap_any_dep_eff_p(xa_trdyn_drop_thunks(nth(4, lam), None), funs, info, globs, true, fncaps),
                                     || xa_fncap_any_dep_eff_p(nth(5, lam), funs, info, globs, true, fncaps)
                                 )
                             )
@@ -3489,7 +3493,7 @@ pub fn xa_fncap_check_escfns(fn_: Val, hasdyn: Val, istop: Val, escfns: Val, fun
         let efn = head(escfns);
         if ((!(xa_fncap_fn_mask(efn, info, globs) == 0)) ||
             al_truthy(&(xa_fncap_unknown_ext_p(efn, funs, info, globs)))) {
-            if (istop.is_none() && hasdyn.is_none()) {
+            if (istop.is_none() && hasdyn.is_none() && xa_trdyn_thunk_fn_p(efn).is_none()) {
                 panic!("{}", concat("Capability error in ", concat(fn_, concat(": effectful function ", concat(efn, " cannot escape as first-class value without !dyn")))));
             } else {
                 xa_fncap_check_escfns(fn_, hasdyn, istop, tail(escfns), funs, info, globs, true)
@@ -3511,7 +3515,11 @@ pub fn xa_fncap_check_elams(fn_: Val, hasdyn: Val, istop: Val, elams: Val, funs:
             xa_fncap_check_elams(fn_, hasdyn, istop, tail(elams), funs, info, globs, fncaps, stypes, true)
         }
     } else {
-        xa_fncap_check_elams(fn_, hasdyn, istop, tail(elams), funs, info, globs, fncaps, stypes, has_ee)
+        xa_fncap_check_elams(fn_, hasdyn, istop, tail(elams), funs, info, globs, fncaps, stypes, if al_truthy(&(has_ee)) {
+            has_ee
+        } else {
+            xa_fncap_any_dep_eff_p(xa_trdyn_keep_thunks(nth(4, head(elams)), None), funs, info, globs, true, fncaps)
+        })
     }
 }
 

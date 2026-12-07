@@ -768,12 +768,21 @@ pub fn xa_mod_pimpl_tp_set(ps: Val, acc: Val) -> Val {
 }
 
 /// Resolves the trait names constraining each type parameter of a parameterized impl through the module's
-/// scope, leaving a bare or malformed parameter for the trait validator to report.
+/// scope (and the `:where` constraints after a keyword, as in a generic header), leaving a bare or malformed
+/// parameter for the trait validator to report.
 pub fn xa_mod_rw_pimpl_tps(ps: Val, env: Val, acc: Val) -> Val {
     if ps.is_none() {
         reverse(acc)
     } else if (!pairp(ps)) {
         xa_rev_prepend(acc, ps)
+    } else if al_truthy(&(xa_trmp_kw_p(head(ps)))) {
+        xa_rev_prepend(
+            acc,
+            cons(
+                head(ps),
+                xa_mod_rw_where_cons(tail(ps), xa_mod_pimpl_tp_set(reverse(acc), xa_nth_safe(11, env)), env, None)
+            )
+        )
     } else {
         xa_mod_rw_pimpl_tps(tail(ps), env, cons(xa_mod_rw_hdr_tcon(head(ps), env), acc))
     }
@@ -2310,7 +2319,10 @@ pub fn xa_mod_enforce_loop(forms: Val, privmap: Val, hasauth: Val, authcounts: V
                 let _ok = xa_mod_chk_priv_loop_ex(vec![f], privmap, xa_mod_decl_own(f), chk_types_p);
                 xa_mod_enforce_loop(tail(forms), privmap, hasauth, authcounts, chk_types_p, cons(f, acc))
             } else if ((hn == "__xa_struct_meta") || (hn == "__xa_data_meta")) {
-                if (al_truthy(&(hasauth)) && pairp(tail(f)) && stringp(nth(1, f))) {
+                if (al_truthy(&(hasauth)) &&
+                    pairp(tail(f)) &&
+                    stringp(nth(1, f)) &&
+                    (xa_trdyn_name_p(nth(1, f))).is_none()) {
                     let tname = nth(1, f);
                     if (string_find(tname, "/", 0) >= 0) {
                         let cr = xa_mod_ac_consume(concat("typ:", tname), authcounts);

@@ -453,7 +453,9 @@ def xa_mty_sing_clash_p(as_, bs, subst):
 
 # Predicate inclusion for one member `tm` of a pattern type against atom `(m . cls)`.
 def xa_mty_tm_may_p(tm, m, cls, cx):
-    if (tm is None):
+    if al_truthy(xa_trdyn_mty_opaque_p(tm, m)):
+        return xa_mty_err(cx, ("dyn values are opaque; call a trait method of " + xa_trdyn_mty_trait(m)))
+    elif (tm is None):
         return True
     elif al_equal(cls, "ANY"):
         return True

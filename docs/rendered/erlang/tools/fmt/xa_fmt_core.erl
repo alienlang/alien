@@ -762,6 +762,7 @@ xaf_thread_bad_head_p(Hn) ->
         (Hn =:= "__xa_vec_lit") orelse
         (Hn =:= "if") orelse
         (Hn =:= "cond") orelse
+        (Hn =:= "pack-dyn") orelse
         (Hn =:= "case") orelse
         (Hn =:= "match") orelse
         (Hn =:= "recv-match") orelse

@@ -88,7 +88,7 @@ def xal_t15_idxs_p(xs, n: int) -> bool:
         return None
 
 # Validates the method tuples of a meta2 trait record: name, parameter pairs, return type, effects, contracts.
-def xal_t15_methods_p(ms) -> bool:
+def xal_t15_methods_p(ms, eparams: XalStrlist) -> bool:
     if (ms is None):
         return True
     elif (not pairp(ms)):
@@ -103,11 +103,11 @@ def xal_t15_methods_p(ms) -> bool:
                             (
                                 (
                                     (
-                                        xal_t15_methods_p(tail(ms))
+                                        xal_t15_methods_p(tail(ms), eparams)
                                         if al_truthy((True if (nth(4, m) is None) else xal_xif_trait_ctrs_p(nth(4, m))))
                                         else None
                                     )
-                                    if al_truthy(xal_xif_str_list_p(nth(3, m)))
+                                    if al_truthy(xal_t18_method_effs_p(nth(3, m), eparams))
                                     else None
                                 )
                                 if (not (nth(2, m) is None))
@@ -181,47 +181,55 @@ def xal_t15_assocs_p(as_) -> bool:
             else None
         )
 
-# Validates a parsed `__xa_trait_meta2` record (mirrors `xa-trmp-valid-trait2-p` in the compiler).
+# Validates a parsed `__xa_trait_meta2` record (mirrors `xa-trmp-valid-trait2-p` in the compiler; length 8 or 9).
 def xal_t15_trait2_p(f) -> bool:
+    n = xal_list_len(f)
     return (
         (
             (
-                (
+                lambda eps:
                     (
                         (
                             (
                                 (
                                     (
                                         (
-                                            (xal_t15_strs_p(nth(7, f)) if al_truthy(xal_t15_assocs_p(nth(6, f))) else None)
-                                            if (not al_truthy(xal_t15_self_super_p(nth(5, f), nth(1, f))))
+                                            (
+                                                (
+                                                    (
+                                                        (xal_t15_strs_p(nth(7, f)) if al_truthy(xal_t15_assocs_p(nth(6, f))) else None)
+                                                        if (not al_truthy(xal_t15_self_super_p(nth(5, f), nth(1, f))))
+                                                        else None
+                                                    )
+                                                    if al_truthy(xal_t15_supers_p(nth(5, f), al_wrap((xal_list_len(nth(3, f)) + xal_list_len(eps)))))
+                                                    else None
+                                                )
+                                                if al_truthy(xal_t15_methods_p(nth(4, f), eps))
+                                                else None
+                                            )
+                                            if pairp(nth(4, f))
                                             else None
                                         )
-                                        if al_truthy(xal_t15_supers_p(nth(5, f), xal_list_len(nth(3, f))))
+                                        if al_truthy(xal_t15_distinct_p(nth(3, f), {}))
                                         else None
                                     )
-                                    if al_truthy(xal_t15_methods_p(nth(4, f)))
+                                    if al_truthy(xal_t15_strs_p(nth(3, f)))
                                     else None
                                 )
-                                if pairp(nth(4, f))
+                                if pairp(nth(3, f))
                                 else None
                             )
-                            if al_truthy(xal_t15_distinct_p(nth(3, f), {}))
+                            if al_truthy(xal_t15_str_p(nth(2, f)))
                             else None
                         )
-                        if al_truthy(xal_t15_strs_p(nth(3, f)))
+                        if al_truthy(xal_t15_name_p(nth(1, f)))
                         else None
                     )
-                    if pairp(nth(3, f))
-                    else None
-                )
-                if al_truthy(xal_t15_str_p(nth(2, f)))
-                else None
-            )
-            if al_truthy(xal_t15_name_p(nth(1, f)))
+            )((nth(1, nth(8, f)) if al_num_eq(n, 9) else None))
+            if al_truthy((True if al_num_eq(n, 8) else xal_t18_trait_eff_p(nth(8, f))))
             else None
         )
-        if al_num_eq(xal_list_len(f), 8)
+        if (al_num_eq(n, 8) or al_num_eq(n, 9))
         else None
     )
 
@@ -281,13 +289,13 @@ def xal_t15_ivar_names(es, acc: XalStrlist) -> XalStrlist:
     else:
         return xal_t15_ivar_names(tail(es), cons(string_downcase(head(head(es))), acc))
 
-# Validates the variable slot: each entry a non-empty proper list of strings.
+# Validates the variable slot: each entry a non-empty proper list of non-effect, non-keyword strings.
 def xal_t15_ivars_p(es) -> bool:
     if (es is None):
         return True
     elif (not pairp(es)):
         return None
-    elif (pairp(head(es)) and al_truthy(xal_t15_strs_p(head(es)))):
+    elif (pairp(head(es)) and al_truthy(xal_t18_ivar_entry_p(head(es)))):
         return xal_t15_ivars_p(tail(es))
     else:
         return None
@@ -366,8 +374,9 @@ def xal_t15_binds_p(bs) -> bool:
             else None
         )
 
-# Validates a parsed `__xa_impl_meta2` record (mirrors `xa-trmp-valid-impl2-p` in the compiler).
+# Validates a parsed `__xa_impl_meta2` record (mirrors `xa-trmp-valid-impl2-p` in the compiler; length 6 or 7).
 def xal_t15_impl2_p(f) -> bool:
+    n = xal_list_len(f)
     return (
         (
             (
@@ -375,22 +384,33 @@ def xal_t15_impl2_p(f) -> bool:
                     (
                         (
                             (
-                                (
+                                lambda ivs:
                                     (
                                         (
-                                            (xal_t15_binds_p(nth(5, f)) if al_truthy(xal_xif_proper_list_p(nth(5, f))) else None)
-                                            if al_truthy(xal_xif_impl_methods_p(nth(3, f)))
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (True if al_num_eq(n, 6) else xal_t18_impl_eff_p(nth(6, f), ivs))
+                                                            if al_truthy(xal_t15_binds_p(nth(5, f)))
+                                                            else None
+                                                        )
+                                                        if al_truthy(xal_xif_proper_list_p(nth(5, f)))
+                                                        else None
+                                                    )
+                                                    if al_truthy(xal_xif_impl_methods_p(nth(3, f)))
+                                                    else None
+                                                )
+                                                if al_truthy(xal_xif_proper_list_p(nth(3, f)))
+                                                else None
+                                            )
+                                            if al_truthy(xal_t15_ivars_used_p(ivs, nth(2, f)))
                                             else None
                                         )
-                                        if al_truthy(xal_xif_proper_list_p(nth(3, f)))
+                                        if al_truthy(xal_t15_pats_p(nth(2, f), ivs, {}, None))
                                         else None
                                     )
-                                    if al_truthy(xal_t15_ivars_used_p(xal_t15_ivar_names(nth(4, f), None), nth(2, f)))
-                                    else None
-                                )
-                                if al_truthy(xal_t15_pats_p(nth(2, f), xal_t15_ivar_names(nth(4, f), None), {}, None))
-                                else None
-                            )
+                            )(xal_t15_ivar_names(nth(4, f), None))
                             if al_truthy(xal_t15_ivars_p(nth(4, f)))
                             else None
                         )
@@ -406,25 +426,26 @@ def xal_t15_impl2_p(f) -> bool:
             if al_truthy(xal_t15_name_p(nth(1, f)))
             else None
         )
-        if al_num_eq(xal_list_len(f), 6)
+        if (al_num_eq(n, 6) or al_num_eq(n, 7))
         else None
     )
 
-# `xal-xif-valid-meta-p` arm for the Wave-T15 heads: the two meta2 records and the feature marker.
+# `xal-xif-valid-meta-p` arm for the Wave-T15/T18 heads: the two meta2 records and the feature marker.
 def xal_xif_valid_meta2_p(h: str, m: str, f) -> bool:
     if al_equal(h, "__xa_trait_meta2"):
         return (xal_t15_trait2_p(f) if al_truthy(string_eq_at(m, 0, "(__xa_trait_meta2 ")) else None)
     elif al_equal(h, "__xa_impl_meta2"):
         return (xal_t15_impl2_p(f) if al_truthy(string_eq_at(m, 0, "(__xa_impl_meta2 ")) else None)
     elif al_equal(h, "__xa_xif_feat"):
-        return al_equal(m, "(__xa_xif_feat \"t15\")")
+        return xal_t18_feat_marker_p(m)
     else:
         return None
 
 # Member names (`(name . trait)`) one meta2 trait record declares: its methods and its associated types, which
 # share one program-wide namespace, so a collision across units is caught like a method collision.
 def xal_t15_trait2_members(f, acc: list[Any]) -> list[Any]:
-    if (pairp(f) and al_num_eq(xal_list_len(f), 8) and stringp(nth(1, f))):
+    n = (xal_list_len(f) if pairp(f) else 0)
+    if ((al_num_eq(n, 8) or al_num_eq(n, 9)) and stringp(nth(1, f))):
         return xal_t15_assoc_names(nth(6, f), nth(1, f), xal_xif_trait_meth_names(nth(4, f), nth(1, f), acc))
     else:
         return acc

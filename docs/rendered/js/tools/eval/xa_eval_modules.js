@@ -1667,6 +1667,8 @@ function xaeModRwExpr(expr, lex, env) {
         pairp(tail(args)) &&
         pairp(tail(tail(args))))) {
         return xaeT18ModRwIfmatch(hd, hn, args, lex, env);
+      } else if (al_equal(hn, "pack-dyn")) {
+        return xaeT18bModRwPackDyn(hd, args, lex, env);
       } else if ((al_equal(hn, "if") ||
         al_equal(hn, "and") ||
         al_equal(hn, "or") ||
@@ -1814,6 +1816,8 @@ function xaeModTypeExprP(expr, typs, aliases, modmap, tpset) {
     const n = xaeProperListLenLoop(args, 0n);
     if (al_truthy(xaeT15RecordHeadP(s))) {
       return true;
+    } else if (al_equal(s, "dyn")) {
+      return al_bool((n === 1n));
     } else if ((al_truthy(isBang) && al_equal(s, "vec"))) {
       return ((n === 1n) ? xaeModTypeExprP(head(args), typs, aliases, modmap, tpset) : null);
     } else if ((al_truthy(isBang) && al_equal(s, "map"))) {
@@ -1889,7 +1893,10 @@ function xaeModRwRetSig(rawret, lex, env) {
                   al_equal(ts, "fn") ||
                   (
                     al_equal(ts, "function") ||
-                    (al_equal(ts, "struct") || (al_equal(ts, "?") || al_equal(ts, "tuple")))
+                    (
+                      al_equal(ts, "struct") ||
+                      (al_equal(ts, "dyn") || (al_equal(ts, "?") || al_equal(ts, "tuple")))
+                    )
                   )
                 )
               );
@@ -1912,6 +1919,7 @@ function xaeModRwRetSig(rawret, lex, env) {
         al_equal(ts, "fn") ||
         al_equal(ts, "function") ||
         al_equal(ts, "struct") ||
+        al_equal(ts, "dyn") ||
         al_equal(ts, "?") ||
         al_equal(ts, "tuple"))) {
         return xaeModRwType(rawret, tpset, env);
@@ -2382,6 +2390,10 @@ function xaeModRwImplForm(f, env) {
 /** @param {XaeStrSet} acc @returns {XaeStrSet} */
 function xaeModCsTpSet(cs, acc) {
   if ((!pairp(cs))) {
+    return acc;
+  } else if ((symbolp(head(cs)) &&
+    (!(head(cs) === null)) &&
+    al_equal(stringDowncase(al_str(head(cs))), ":where"))) {
     return acc;
   } else {
     return xaeModCsTpSet(tail(cs), ((symbolp(head(cs)) && (!(head(cs) === null))) ? mapPut(acc, stringDowncase(al_str(head(cs))), true) : ((pairp(head(cs)) && symbolp(head(head(cs))) && (!(head(head(cs)) === null))) ? mapPut(acc, stringDowncase(al_str(head(head(cs)))), true) : acc)));

@@ -237,6 +237,7 @@
            (args (cdr arg)))
        (cond
          ((equal hn "__xar_t15_call") (nth 5 (cadr arg)))
+         ((xar-t18b-dyn-form-p hn) (xar-t18b-marker-ty arg))
          ((and (equal hn "cdr") (pairp args)) (xar-t15-pair-item-type (car args) 1 stbl))
          ((and (or (equal hn "at") (equal hn "vec-ref") (equal hn "pvec-ref")
                    (equal hn "vec-get-or") (equal hn "pvec-get-or")
@@ -760,11 +761,9 @@
          (and (xar-impl-cons-shape-p (cadr f)) (pairp (cdr (nth 2 f))))
          (and (symbolp (car (cadr f))) (pairp (cdr (cadr f)))))))
 
-;; Recognize the Wave-T11 constraint list `((a Ord) (b))` that opens a parameterized impl.
+;; Recognize the Wave-T11 constraint list `((a Ord) (b))` or Wave-T18B `(s !e :where ...)` that opens a parameterized impl.
 (def xar-impl-cons-shape-p (x) -> bool
-  (and (pairp x) (xar-proper-list-p x)
-       (xar-all-p x (lambda (c) (or (and (symbolp c) (not (xar-t15-keyword-p c)))
-                                    (and (pairp c) (symbolp (car c)) (xar-all-syms-p (cdr c))))))))
+  (xar-t18b-impl-cons-shape-p x))
 
 ;; True for a parameterized impl `(impl ((a Ord)) (Ord (list a)) ...)`.
 (def xar-impl-param-p (f) -> bool
@@ -776,7 +775,7 @@
 
 ;; Constraint list `((a Ord) ...)` of a parameterized impl, or `nil` for a concrete one.
 (def xar-impl-cons (f)
-  (xar-t15-impl-params f))
+  (xar-t18b-impl-params f))
 
 ;; Split an impl header into `(values trait-raw type-expr)`.
 (def xar-impl-hdr (f)

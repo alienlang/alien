@@ -559,6 +559,7 @@
     ((or (null (pairp e)) (null (xa-proper-list-p e)) (null (symbolp (car e))) (null (pairp (cdr e))))
      nil)
     ((not (null (xa-sb-has-p (str (car e)) bnd))) nil)
+    ((xa-trdyn-dynm-callee-p e) t)
     ((and (equal (str (car e)) "__xa_uniq") (pairp (cdr (cdr e))))
      (let ((spec (xa-gtyp-mfld-spec (cdr e))))
        (or (and (not (null spec)) (null (xa-sb-has-p (str (car spec)) bnd))
@@ -597,7 +598,7 @@
 (def xa-fncap-eff-tracked-ctx-p (rhs bnd effctx)
   (let ((idx (xa-nth-safe 6 effctx)))
     (if (and (not (null idx)) (null (at idx 3)) (null (xa-sb-has-p " ?has_eff_bnd" bnd)))
-      nil
+      (xa-trdyn-dynm-callee-p rhs)
       (xa-fncap-eff-tracked-p rhs bnd (nth 0 effctx) 0))))
 
 ;; Binding value a `let`/`let*` name takes in the capability scanner: a trusted explicit `(fn ... eff)`
@@ -1692,7 +1693,7 @@
 (def xa-fncap-scan-exprs (exprs bnd0 funs globs effctx)
   (let ((st0 (xa-fncap-scan-loop (xa-fncap-push-body bnd0 exprs effctx) funs (xa-fncap-st-new 0) effctx)))
     (if (and (null (nth 6 st0)) (null (nth 8 st0)) (null (nth 11 st0)))
-      (let* ((prop0 (xa-fncap-union-caps (nth 5 st0) (nth 2 st0)))
+      (let* ((prop0 (xa-fncap-union-caps (xa-trdyn-drop-thunks (nth 5 st0) nil) (nth 2 st0)))
              (own-ind (xa-fncap-ind-join (nth 3 st0)
                         (if (xa-fncap-has-unknown-ext-p prop0 funs globs) t nil))))
         (list (nth 0 st0) own-ind prop0 (nth 4 st0) (nth 5 st0) nil (nth 7 st0) nil (nth 9 st0) (nth 10 st0) nil))
@@ -1705,7 +1706,7 @@
              (all-effesc (or (nth 4 st0) (nth 5 tr)))
              (all-escfns (xa-fncap-union-caps (nth 6 tr) (nth 5 st0)))
              (all-escbis (xa-fncap-union-caps (nth 7 tr) (nth 9 st0)))
-             (prop0 (xa-fncap-union-caps (nth 3 er) (xa-fncap-union-caps (nth 2 er) (xa-fncap-union-caps all-escfns (nth 2 st0)))))
+             (prop0 (xa-fncap-union-caps (xa-trdyn-drop-thunks (nth 3 er) nil) (xa-fncap-union-caps (nth 2 er) (xa-fncap-union-caps (xa-trdyn-drop-thunks all-escfns nil) (nth 2 st0)))))
              (own-ind
                (xa-fncap-ind-join (nth 3 st0)
                  (xa-fncap-ind-join (nth 1 er)
@@ -1963,7 +1964,7 @@
          (xa-fncap-targ-mask-work rem info globs stypes (fxor acc (nth 1 aval))))
         ((eq kind 'lamrec)
          (let* ((m1 (xa-fncap-merge-deps (nth 3 aval) info globs (nth 0 aval)))
-                (m2 (xa-fncap-merge-deps (nth 4 aval) info globs m1))
+                (m2 (xa-fncap-merge-deps (xa-trdyn-drop-thunks (nth 4 aval) nil) info globs m1))
                 (nrem (xa-append-fast (nth 9 aval) rem)))
            (xa-fncap-targ-mask-work nrem info globs stypes (fxor acc m2))))
         (t (xa-fncap-targ-mask-work rem info globs stypes acc))))))
@@ -2239,7 +2240,9 @@
         (t (xa-fncap-targs-has-poly-or-unk-p rem funs info globs))))))
 
 ;; Decides whether a lambda record can perform or escape any side effect (directly or via callees,
-;; polymorphic effect vars, nested typed-effect calls, or nested escapes).
+;; polymorphic effect vars, nested typed-effect calls, or nested escapes). A dyn pack's thunks do not make the
+;; lambda effectful (packing is a pure allocation), though an effectful one still marks the module's escape flag
+;; in `xa-fncap-check-elams`.
 (def xa-fncap-lam-eff-p (lam funs info globs fncaps stypes)
   (or (not (equal (nth 0 lam) 0))
     (nth 2 lam)
@@ -2248,7 +2251,7 @@
     (not (equal (xa-fncap-targ-mask-work (nth 9 lam) info globs stypes 0) 0))
     (xa-fncap-targs-has-poly-or-unk-p (nth 9 lam) funs info globs)
     (xa-fncap-any-dep-eff-p (nth 3 lam) funs info globs t fncaps)
-    (xa-fncap-any-dep-eff-p (nth 4 lam) funs info globs t fncaps)
+    (xa-fncap-any-dep-eff-p (xa-trdyn-drop-thunks (nth 4 lam) nil) funs info globs t fncaps)
     (xa-fncap-any-dep-eff-p (nth 5 lam) funs info globs t fncaps)))
 
 ;; Enforces that every inline parallel-worker lambda is strictly pure.
@@ -2283,7 +2286,7 @@
     has-ee
     (let ((efn (car escfns)))
       (if (or (not (equal (xa-fncap-fn-mask efn info globs) 0)) (xa-fncap-unknown-ext-p efn funs info globs))
-        (if (and (null istop) (null hasdyn))
+        (if (and (null istop) (null hasdyn) (null (xa-trdyn-thunk-fn-p efn)))
           (error (cat "Capability error in " (cat fn (cat ": effectful function " (cat efn " cannot escape as first-class value without !dyn")))))
           (xa-fncap-check-escfns fn hasdyn istop (cdr escfns) funs info globs t))
         (xa-fncap-check-escfns fn hasdyn istop (cdr escfns) funs info globs has-ee)))))
@@ -2297,7 +2300,8 @@
        (error (cat "Capability error in " (cat fn ": effectful closure cannot escape as first-class value without !dyn")))
        (xa-fncap-check-elams fn hasdyn istop (cdr elams) funs info globs fncaps stypes t)))
     (t
-     (xa-fncap-check-elams fn hasdyn istop (cdr elams) funs info globs fncaps stypes has-ee))))
+     (xa-fncap-check-elams fn hasdyn istop (cdr elams) funs info globs fncaps stypes
+       (or has-ee (xa-fncap-any-dep-eff-p (xa-trdyn-keep-thunks (nth 4 (car elams)) nil) funs info globs t fncaps))))))
 
 ;; Checks whether any external `.xao2` dependency carries `!dyn` (bit 256), propagating `has-ee` across
 ;; compilation units.

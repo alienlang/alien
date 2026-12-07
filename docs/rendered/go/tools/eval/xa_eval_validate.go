@@ -1007,6 +1007,9 @@ func xaePvFormB(hn any, args any, istop any) any {
 		return xaePvDeclList(args)
 	} else if (alTruthy(istop) && (alEqual(hn, "trait") || alEqual(hn, "impl"))) {
 		return xaePvTraitForm(hn, args)
+	} else if (alEqual(hn, "pack-dyn") && pairp(args)) {
+		xaePvDecl(alHead(args))
+		return xaePvExprs(alTail(args), nil)
 	} else if (alTruthy(istop) && alEqual(hn, "type")) {
 		n := xaePvPlen(args, 0)
 		if (!(alEqual(n, 2))) {
@@ -1684,6 +1687,7 @@ func xaeMacReservedP(hn any) any {
 		alEqual(hn, "type") ||
 		alEqual(hn, "trait") ||
 		alEqual(hn, "impl") ||
+		alEqual(hn, "pack-dyn") ||
 		alEqual(hn, "module") ||
 		alEqual(hn, "import") ||
 		alEqual(hn, "export") ||

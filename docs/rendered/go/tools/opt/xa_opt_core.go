@@ -1531,6 +1531,7 @@ func xaoThreadBadHeadP(hn string) bool {
 		alEqual(hn, "__xa_vec_lit") ||
 		alEqual(hn, "if") ||
 		alEqual(hn, "cond") ||
+		alEqual(hn, "pack-dyn") ||
 		alEqual(hn, "case") ||
 		alEqual(hn, "match") ||
 		alEqual(hn, "recv-match") ||
@@ -1890,6 +1891,8 @@ func xaoCheckThreadExpr(expr any, macros any) any {
 				} else {
 					return err
 				}
+			} else if (alEqual(hn, "pack-dyn") && alTruthy(xaoListLenEqFast(args, 2))) {
+				return xaoCheckThreadExpr(alHead(alTail(args)), macros)
 			} else if (alEqual(hn, "match") && pairp(args)) {
 				err := xaoCheckThreadExpr(alHead(args), macros)
 				if (err == nil) {
@@ -2056,6 +2059,7 @@ func xaoMacroReservedP(s any) bool {
 		alEqual(hn, "unquote-splicing") ||
 		alEqual(hn, "if") ||
 		alEqual(hn, "cond") ||
+		alEqual(hn, "pack-dyn") ||
 		alEqual(hn, "case") ||
 		alEqual(hn, "match") ||
 		alEqual(hn, "recv-match") ||

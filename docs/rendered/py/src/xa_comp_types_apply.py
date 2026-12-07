@@ -1211,6 +1211,7 @@ def xa_gtyp_apcv_gen_check(hn, args_orig, arg_vals, env, state, dyn, argc, rawps
 # local
 def xa_gtyp_apcv_bi(hn, args_orig, arg_vals, env, state, dyn, argc):
     hn_2 = xa_bi_name(hn)
+    _dop = xa_trdyn_bi_opaque(hn_2, arg_vals, state, dyn)
     fast_bi = xa_gtyp_apcv_fast_bi(hn_2, argc, arg_vals, state)
     if (not al_eq(fast_bi, sym("slow"))):
         return cons(fast_bi, dyn)
@@ -1287,7 +1288,7 @@ def xa_gtyp_apcv_fast_bi(hn, argc, arg_vals, state):
                 return sym("slow")
         elif al_equal(__xar_case_k, 101):
             if (al_equal(argc, 2) and (al_equal(hn, "eq") or al_equal(hn, "equal"))):
-                return "bool"
+                return xa_trdyn_eq_chk(arg_vals, state, "bool")
             else:
                 return sym("slow")
         elif al_equal(__xar_case_k, 102):
@@ -1613,7 +1614,8 @@ def xa_gtyp_mfld_spec(args):
             pairp(nth(1, q)) and
             symbolp(head(nth(1, q))) and
             pairp(tail(nth(1, q))) and
-            stringp(nth(1, nth(1, q)))):
+            stringp(nth(1, nth(1, q))) and
+            (xa_trdyn_mspec(args) is None)):
             return nth(1, q)
         else:
             return None
@@ -1649,6 +1651,8 @@ def xa_gtyp_eval_mfld(rhs, spec, env, kstk, state, dyn):
 def xa_gtyp_eval_uniq(args, env, kstk, state, dyn):
     if al_truthy(xa_mty_marker_spec(args)):
         return xa_mty_eval(xa_mty_marker_spec(args), args, env, kstk, state, dyn)
+    elif al_truthy(xa_trdyn_mspec(args)):
+        return xa_trdyn_eval_marker(args, env, kstk, state, dyn)
     elif al_truthy(xa_gtyp_mfld_spec(args)):
         return xa_gtyp_eval_mfld(nth(1, args), xa_gtyp_mfld_spec(args), env, kstk, state, dyn)
     elif (pairp(tail(args)) and pairp(tail(tail(args))) and al_truthy(xa_cc_copy_tag_p(nth(2, args)))):

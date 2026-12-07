@@ -838,6 +838,8 @@ func xaoCollectSetqVarsLoop(stk any, acc any) any {
 			hd := alHead(e)
 			if (!symbolp(hd)) {
 				return xaoCollectSetqVarsLoop(xaoPushVecOrPair(e, rem), acc)
+			} else if (alEq(hd, alSym("pack-dyn")) && pairp(alTail(e))) {
+				return xaoCollectSetqVarsLoop(xaoPushVecOrPair(alTail(alTail(e)), rem), acc)
 			} else if (alEq(hd, alSym("setq")) && pairp(alTail(e)) && symbolp(alHead(alTail(e)))) {
 				return xaoCollectSetqVarsLoop(xaoPushVecOrPair(alTail(alTail(e)), rem), alCons(alHead(alTail(e)), acc))
 			} else {
@@ -1949,6 +1951,8 @@ func xaoReservedTypeAliasNameP(s string) bool {
 		alEqual(s, "import") ||
 		alEqual(s, "type") ||
 		alEqual(s, "record") ||
+		alEqual(s, "dyn") ||
+		alEqual(s, "pack-dyn") ||
 		alTruthy(xaoT15SpaceNameP(s)))
 }
 
@@ -2125,6 +2129,20 @@ func xaoTypeExprAppStep(expr any, intarg any, subst any, visiting any, depth any
 		} else {
 			return nil
 		}
+	} else if alEqual(s, "dyn") {
+		payload := xaoT18bDynTypes(args)
+		return alAnd(
+			(!(alEq(payload, alSym("bad")))),
+			func() any {
+				return xaoTypeExprLoopEffCtx(
+					xaoPushTargsCtxAl(payload, alSym("field"), subst, visiting, depth, curAl, rem),
+					tpset,
+					epset,
+					allowUser,
+					aliases,
+				)
+			},
+		)
 	} else if alTruthy(xaoT15RecHeadP(hd)) {
 		fts := xaoT15RecAppFields(expr, intarg, tpset)
 		if alEq(fts, alSym("bad")) {

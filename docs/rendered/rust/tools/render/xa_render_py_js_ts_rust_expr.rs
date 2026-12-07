@@ -1955,7 +1955,12 @@ fn xar_render_compound_call(expr: Val, hd: Val, hn: String, args: Val, n: i64, e
         } else {
             vals0
         };
-        let vals = (if (!btv.is_none()) { xar_rust_clone_bound_args_typed(args, vals1, stbl, None) } else { (if ((lang == "rust") &&
+        let vals = (if (!btv.is_none()) { xar_t18b_rust_bound_args(
+            raw_hd,
+            xar_rust_clone_bound_args_typed(args, vals1, stbl, None),
+            env,
+            stbl
+        ) } else { (if ((lang == "rust") &&
             (!stbl.is_none()) &&
             xar_env_rmap(env).get(raw_hd).is_none() &&
             ((stbl.contains_key("__has_traits") &&
@@ -1980,6 +1985,10 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
         concat(xar_render_expr(head(args), env, stbl, lang), ".clone()")
     } else if (hn == "__xar_t15_generic") {
         xar_t15_pjtr_generic(args, env, stbl, lang)
+    } else if (hn == "__xar_t18b_dyn_pack") {
+        xar_t18b_pjtr_dyn_pack(args, env, stbl, lang)
+    } else if (hn == "__xar_t18b_dyn_call") {
+        xar_t18b_pjtr_dyn_call(args, env, stbl, lang)
     } else if ((!al_truthy(&(xar_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none())) {
         let vals0 = xar_render_expr_list(args, env, stbl, lang, None);
         let vals1 = if (lang == "rust") {

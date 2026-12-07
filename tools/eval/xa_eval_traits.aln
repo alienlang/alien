@@ -448,7 +448,7 @@
           (t
            (let* ((_rn (xae-chk-reserved-name (sym mlow)))
                   (_ct (xae-trait-chk-contracts ctrs mlow tname))
-                  (_ef (if (null eff) t (xae-check-cap-spec eff (map))))
+                  (_ef (xae-t18b-chk-method-eff eff (map) mlow tname))
                   (_uq (xae-trait-chk-unique params ret mlow tname))
                   (_pc (xae-trait-chk-params params mlow tname smap tpset))
                   (_rt (xae-validate-and-expand-ret-type
@@ -635,6 +635,7 @@
   (cond
     ((or (not (pairp args)) (not (xae-proper-list-p args)))
      (xae-raise "Trait error: expected (trait (Name a) (method ((x a) ...) -> T) ...)"))
+    ((xae-t18b-trait-has-eff-p args) (xae-t18b-eval-trait args genv))
     ((xae-t15-trait-needs-mp-p args) (xae-t15-eval-trait args genv))
     (t
      (let ((smap (xae-genv-structs genv)))
@@ -919,6 +920,7 @@
     ((not (pairp texpr)) nil)
     ((not (xae-proper-list-p texpr)) (or (xae-type-has-unique-p (car texpr)) (xae-type-has-unique-p (cdr texpr))))
     ((xae-sym-bang-p (car texpr)) t)
+    ((xae-t18b-dyn-form-p texpr) (xae-t18b-dyn-has-unique-p texpr))
     ((and (symbolp (car texpr)) (not (null (car texpr)))
           (let ((h (string-downcase (str (car texpr))))) (or (equal h "fn") (equal h "function"))))
      (or (xae-type-list-has-unique-p (if (pairp (cdr texpr)) (cadr texpr) nil) nil)
@@ -1475,6 +1477,8 @@
 (def xae-eval-impl (args genv)
   (cond
     ((progn (xae-t15r-chk-rec-targets args (xae-genv-structs genv)) nil) nil)
+    ((xae-t18b-impl-needs-p args (xae-genv-structs genv))
+     (xae-t18b-eval-impl args genv))
     ((xae-t15-impl-needs-mp-p args (xae-genv-structs genv))
      (xae-t15-eval-impl args genv))
     ((and (xae-impl-par-form-p args) (not (xae-impl-plain-hdr-p (car args) (xae-genv-structs genv))))
@@ -1917,6 +1921,7 @@
            (rest (cdr f)))
        (cond
          ((equal hn "quote") t)
+         ((equal hn "pack-dyn") (if (and (pairp rest) (pairp (cdr rest))) (xae-tcall-walk-one (cadr rest) pmap smap) t))
          ((equal hn "quasiquote")
           (if (pairp rest) (xae-tcall-walk-qq (car rest) 0 pmap smap) t))
          ((equal hn "match")
@@ -2599,6 +2604,8 @@
            (rest (cdr f)))
        (cond
          ((equal hn "quote") (xae-xat-quote-ty rest))
+         ((equal hn "pack-dyn")
+          (progn (if (and (pairp rest) (pairp (cdr rest))) (xae-xat-audit-form (cadr rest) sh smap chk-impls) "") ""))
          ((or (equal hn "__xa_vec_lit") (equal hn "ffi-callback")) "")
          ((equal hn "quasiquote")
           (progn

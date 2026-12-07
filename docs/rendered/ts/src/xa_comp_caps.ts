@@ -1148,6 +1148,8 @@ export function xaFncapEffTrackedP(e: unknown, bnd: unknown, stypes: unknown, de
     return null;
   } else if ((!(xaSbHasP(al_str(head(e)), bnd) === null))) {
     return null;
+  } else if (al_truthy(xaTrdynDynmCalleeP(e))) {
+    return true;
   } else if ((al_equal(al_str(head(e)), "__xa_uniq") && pairp(tail(tail(e))))) {
     const spec = xaGtypMfldSpec(tail(e));
     return al_or(
@@ -1224,7 +1226,7 @@ export function xaFncapRetCtorP(hn: unknown, bnd: unknown): unknown {
 export function xaFncapEffTrackedCtxP(rhs: unknown, bnd: unknown, effctx: unknown): unknown {
   const idx = xaNthSafe(6n, effctx);
   if (((!(idx === null)) && (al_at(idx, 3n) === null) && (xaSbHasP(" ?has_eff_bnd", bnd) === null))) {
-    return null;
+    return xaTrdynDynmCalleeP(rhs);
   } else {
     return xaFncapEffTrackedP(rhs, bnd, nth(0n, effctx), 0n);
   }
@@ -2777,7 +2779,7 @@ export function xaFncapPushBody(bnd: unknown, exprs: unknown, effctx: unknown): 
 export function xaFncapScanExprs(exprs: unknown, bnd0: unknown, funs: unknown, globs: unknown, effctx: unknown): unknown {
   const st0 = xaFncapScanLoop(xaFncapPushBody(bnd0, exprs, effctx), funs, xaFncapStNew(0n), effctx);
   if (((nth(6n, st0) === null) && (nth(8n, st0) === null) && (nth(11n, st0) === null))) {
-    const prop0 = xaFncapUnionCaps(nth(5n, st0), nth(2n, st0));
+    const prop0 = xaFncapUnionCaps(xaTrdynDropThunks(nth(5n, st0), null), nth(2n, st0));
     const ownInd = xaFncapIndJoin(nth(3n, st0), (al_truthy(xaFncapHasUnknownExtP(prop0, funs, globs)) ? true : null));
     return [
       nth(0n, st0),
@@ -2802,7 +2804,7 @@ export function xaFncapScanExprs(exprs: unknown, bnd0: unknown, funs: unknown, g
     const allEffesc = al_or(nth(4n, st0), () => nth(5n, tr));
     const allEscfns = xaFncapUnionCaps(nth(6n, tr), nth(5n, st0));
     const allEscbis = xaFncapUnionCaps(nth(7n, tr), nth(9n, st0));
-    const prop0 = xaFncapUnionCaps(nth(3n, er), xaFncapUnionCaps(nth(2n, er), xaFncapUnionCaps(allEscfns, nth(2n, st0))));
+    const prop0 = xaFncapUnionCaps(xaTrdynDropThunks(nth(3n, er), null), xaFncapUnionCaps(nth(2n, er), xaFncapUnionCaps(xaTrdynDropThunks(allEscfns, null), nth(2n, st0))));
     const ownInd = xaFncapIndJoin(nth(3n, st0), xaFncapIndJoin(nth(1n, er), xaFncapIndJoin(nth(0n, tr), xaFncapIndJoin(nth(0n, pr), (al_truthy(xaFncapHasUnknownExtP(prop0, funs, globs)) ? true : null)))));
     const caps0 = (xaFncapEscbisMask(nth(7n, tr), nth(0n, effctx), 0n) | (nth(0n, er) | nth(0n, st0)));
     const allPfns = xaFncapUnionCaps(nth(1n, tr), xaFncapUnionCaps(nth(1n, pr), xaFncapUnionCaps(nth(4n, er), nth(7n, st0))));
@@ -3152,7 +3154,7 @@ export function xaFncapTargMaskWork(stk: unknown, info: unknown, globs: unknown,
       return xaFncapTargMaskWork(rem, info, globs, stypes, (acc | nth(1n, aval)));
     } else if (al_eq(kind, sym("lamrec"))) {
       const m1 = xaFncapMergeDeps(nth(3n, aval), info, globs, nth(0n, aval));
-      const m2 = xaFncapMergeDeps(nth(4n, aval), info, globs, m1);
+      const m2 = xaFncapMergeDeps(xaTrdynDropThunks(nth(4n, aval), null), info, globs, m1);
       const nrem = xaAppendFast(nth(9n, aval), rem);
       return xaFncapTargMaskWork(nrem, info, globs, stypes, (acc | m2));
     } else {
@@ -3569,7 +3571,9 @@ export function xaFncapTargsHasPolyOrUnkP(stk: unknown, funs: unknown, info: unk
 
 /**
  * Decides whether a lambda record can perform or escape any side effect (directly or via callees,
- * polymorphic effect vars, nested typed-effect calls, or nested escapes).
+ * polymorphic effect vars, nested typed-effect calls, or nested escapes). A dyn pack's thunks do not make the
+ * lambda effectful (packing is a pure allocation), though an effectful one still marks the module's escape flag
+ * in `xa-fncap-check-elams`.
  */
 export function xaFncapLamEffP(lam: unknown, funs: unknown, info: unknown, globs: unknown, fncaps: unknown, stypes: unknown): unknown {
   return (
@@ -3591,7 +3595,7 @@ export function xaFncapLamEffP(lam: unknown, funs: unknown, info: unknown, globs
                       () => al_or(
                         xaFncapAnyDepEffP(nth(3n, lam), funs, info, globs, true, fncaps),
                         () => al_or(
-                          xaFncapAnyDepEffP(nth(4n, lam), funs, info, globs, true, fncaps),
+                          xaFncapAnyDepEffP(xaTrdynDropThunks(nth(4n, lam), null), funs, info, globs, true, fncaps),
                           () => xaFncapAnyDepEffP(nth(5n, lam), funs, info, globs, true, fncaps)
                         )
                       )
@@ -3652,7 +3656,7 @@ export function xaFncapCheckEscfns(fn: unknown, hasdyn: unknown, istop: unknown,
     const efn = head(escfns);
     if (((!(al_equal(xaFncapFnMask(efn, info, globs), 0n))) ||
       al_truthy(xaFncapUnknownExtP(efn, funs, info, globs)))) {
-      if (((istop === null) && (hasdyn === null))) {
+      if (((istop === null) && (hasdyn === null) && (xaTrdynThunkFnP(efn) === null))) {
         throw new Error(("Capability error in " + (fn + (": effectful function " + (efn + " cannot escape as first-class value without !dyn")))));
       } else {
         return xaFncapCheckEscfns(fn, hasdyn, istop, tail(escfns), funs, info, globs, true);
@@ -3674,7 +3678,11 @@ export function xaFncapCheckElams(fn: unknown, hasdyn: unknown, istop: unknown, 
       return xaFncapCheckElams(fn, hasdyn, istop, tail(elams), funs, info, globs, fncaps, stypes, true);
     }
   } else {
-    return xaFncapCheckElams(fn, hasdyn, istop, tail(elams), funs, info, globs, fncaps, stypes, hasEe);
+    return xaFncapCheckElams(fn, hasdyn, istop, tail(elams), funs, info, globs, fncaps, stypes, (
+      al_truthy(hasEe)
+        ? hasEe
+        : xaFncapAnyDepEffP(xaTrdynKeepThunks(nth(4n, head(elams)), null), funs, info, globs, true, fncaps)
+    ));
   }
 }
 

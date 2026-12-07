@@ -95,7 +95,7 @@ def xae_t15_chk_decl_type_name(raw: str, errpfx: str) -> bool:
     _sp = xae_t15_chk_no_lead_space(raw)
     low = string_downcase(raw)
     base = tail(xae_split_mod_prefix(low))
-    if (al_equal(base, "record") or al_truthy(xae_t15_kw_sym_p(base))):
+    if (al_equal(base, "record") or al_equal(base, "dyn") or al_truthy(xae_t15_kw_sym_p(base))):
         return xae_raise((errpfx + ": invalid type name " + raw))
     else:
         return True
@@ -186,17 +186,8 @@ def xae_t15_merge_unary_wcons(wcons, tpset, cns):
         return cns
     else:
         w = head(wcons)
-        if (al_eq(al_at(w, 0), sym("trait")) and
-            pairp(al_at(w, 2)) and
-            (tail(al_at(w, 2)) is None) and
-            symbolp(head(al_at(w, 2))) and
-            (not (head(al_at(w, 2)) is None)) and
-            (string_downcase(str(head(al_at(w, 2)))) in tpset)):
-            tp = string_downcase(str(head(al_at(w, 2))))
-            tr = al_at(w, 1)
-            return xae_t15_merge_unary_wcons(tail(wcons), tpset, xae_t15_add_cns_trait(tp, tr, cns))
-        else:
-            return xae_t15_merge_unary_wcons(tail(wcons), tpset, cns)
+        tp = xae_t18b_unary_wcon_tp(w, tpset)
+        return xae_t15_merge_unary_wcons(tail(wcons), tpset, (cns if (tp is None) else xae_t15_add_cns_trait(tp, al_at(w, 1), cns)))
 
 # Adds trait `tr` to `tp`'s constraint list inside `cns`.
 # local
@@ -650,11 +641,7 @@ def xae_t15_rec_refine_preds(texpr, smap, tpset, to):
 # qualifies both bare `Elem` and `(Elem c)` projections to `m/Elem` inside and outside the module.
 def xae_t15_mod_add_trait_assocs(f, typmap):
     hdr = (head(tail(f)) if pairp(tail(f)) else None)
-    ar = (
-        al_wrap((xae_proper_list_len_loop(hdr, 0) - 1))
-        if (pairp(hdr) and al_truthy(xae_proper_list_p(hdr)))
-        else 1
-    )
+    ar = (xae_t18b_hdr_tp_count(tail(hdr)) if (pairp(hdr) and al_truthy(xae_proper_list_p(hdr))) else 1)
     items = (xae_trait_body_items(tail(tail(f))) if pairp(tail(f)) else None)
     return xae_t15_mod_add_assocs_loop(items, ar, typmap)
 
@@ -873,7 +860,7 @@ def xae_t15_prescan_assocs(forms, smap):
             pairp(head(tail(f))) and
             symbolp(head(head(tail(f))))):
             tname = string_downcase(str(head(head(tail(f)))))
-            ar = al_wrap((xae_proper_list_len_loop(head(tail(f)), 0) - 1))
+            ar = xae_t18b_hdr_tp_count(tail(head(tail(f))))
             items = xae_trait_body_items(tail(tail(f)))
             return xae_t15_prescan_assocs(tail(forms), xae_t15_prescan_trait_assocs(items, tname, ar, smap))
         else:
@@ -1247,6 +1234,7 @@ def xae_t15_parse_trait_method(item, tname: str, tps, tpset, amap, seen, smap):
             return xae_raise(("Trait error: method " + mlow + " of trait " + tname + " may not name a parameter result"))
         else:
             _rn = xae_chk_reserved_name(string_to_symbol(mlow))
+            _ef = xae_t18b_chk_method_eff(eff, {}, mlow, tname)
             params = xae_t15_expand_params_assoc(params0, amap, tps, None)
             ret = xae_t15_expand_bare_assoc(ret0, amap, tps)
             _pc = xae_trait_chk_params(params, mlow, tname, smap, tpset)
@@ -1701,7 +1689,8 @@ def xae_t15_install_impl_defs(dfs, trec, tname: str, key: str, btp, abinds, genv
                         {},
                         None,
                         (has_ret if al_truthy(has_ret) else xae_caps_typed_params_p(params_raw)),
-                        params_raw
+                        params_raw,
+                        None
                     )
                 )
                 ng = xae_env_define_global(xae_impl_fn_sym(tname, key, mnm), clo, genv)
@@ -2056,7 +2045,7 @@ def xae_t15_collect_loop(forms, smap, traits, impls, methods, fsigs):
             pairp(head(tail(f))) and
             symbolp(head(head(tail(f))))):
             tnm = string_downcase(str(head(head(tail(f)))))
-            tps = xae_t15_syms_low(tail(head(tail(f))), None)
+            tps = xae_t18b_strip_eff_syms(tail(head(tail(f))))
             body = tail(tail(f))
             has_sup = (
                 (pairp(tail(body)) if al_truthy(xae_super_kw_p(head(body))) else None)
@@ -2073,18 +2062,8 @@ def xae_t15_collect_loop(forms, smap, traits, impls, methods, fsigs):
         elif (al_equal(h, "impl") and pairp(tail(f))):
             ni = xae_t15_scan_impl_rec(xae_t15r_chk_rec_targets(tail(f), smap), smap, impls)
             return xae_t15_collect_loop(tail(forms), smap, traits, ni, methods, fsigs)
-        elif ((al_equal(h, "struct") or al_equal(h, "defstruct")) and
-            pairp(tail(f)) and
-            symbolp(head(tail(f))) and
-            (not (head(tail(f)) is None))):
-            sn = string_downcase(str(head(tail(f))))
-            mp = xae_split_mod_prefix(sn)
-            mk = (head(mp) + "make-" + tail(mp))
-            return xae_t15_collect_loop(tail(forms), xae_t15r_reg_struct(f, map_put(smap, string_to_symbol(("__t15_ctor:" + mk)), string_to_symbol(sn))), traits, impls, methods, fsigs)
-        elif ((al_equal(h, "struct") or al_equal(h, "defstruct")) and
-            pairp(tail(f)) and
-            pairp(head(tail(f)))):
-            return xae_t15_collect_loop(tail(forms), xae_t15r_reg_struct(f, smap), traits, impls, methods, fsigs)
+        elif ((al_equal(h, "struct") or al_equal(h, "defstruct")) and pairp(tail(f))):
+            return xae_t15_collect_loop(tail(forms), xae_t15r_reg_struct(f, xae_t18b_reg_struct_ctor(f, smap)), traits, impls, methods, fsigs)
         elif (al_equal(h, "data") and
             pairp(tail(f)) and
             symbolp(head(tail(f))) and
@@ -2211,7 +2190,7 @@ def xae_t15_scan_impl_rec(args, smap, impls):
         return impls
     else:
         tnm = string_downcase(str(head(hdr)))
-        targs = tail(hdr)
+        targs = xae_t18b_strip_eff_args(tail(hdr))
         abinds = xae_t15_scan_assoc_binds(items, {})
         key = xae_t15_raw_impl_key(targs, itpset, None)
         old = al_map_get_or(impls, tnm, None)
@@ -2557,7 +2536,11 @@ def xae_t15_rec_audit_def(f, ctx) -> bool:
     has_ret = xae_return_arrow_p(after)
     want = (xae_t15_static_ty(head(tail(after)), smap, tpset) if al_truthy(has_ret) else None)
     after1 = (tail(tail(after)) if al_truthy(has_ret) else after)
-    rem = xae_split_defun_cap(after1, al_at(hinfo, 4))
+    rem = (
+        tail(after1)
+        if (pairp(after1) and pairp(tail(after1)) and al_truthy(xae_trait_cap_form_p(head(after1))))
+        else after1
+    )
     cinfo = xae_split_contracts_loop(rem, None, None, None)
     body = al_at(cinfo, 3)
     bty = xae_t15_rec_seq_ty(body, env0, want, ctx)
@@ -2661,6 +2644,12 @@ def xae_t15_rec_expr_ty(e, env, want, ctx):
         args = tail(e)
         if al_equal(h, "quote"):
             return "sym"
+        elif al_equal(h, "pack-dyn"):
+            if (pairp(args) and pairp(tail(args))):
+                xae_t15_rec_expr_ty(head(tail(args)), env, None, ctx)
+            else:
+                sym("any")
+            return sym("any")
         elif (al_equal(h, "quasiquote") or al_equal(h, "__xa_vec_lit")):
             return sym("any")
         elif al_equal(h, "map"):
@@ -3629,7 +3618,7 @@ def xae_t15_chk_where_call(wcons, binds, fnm: str, ctx) -> bool:
                 return xae_t15_chk_where_call(tail(wcons), binds, fnm, ctx)
         else:
             tnm = al_at(c, 1)
-            cargs = xae_t15_subst_proj_list(al_at(c, 2), binds, ctx, 0, None)
+            cargs = xae_t15_subst_proj_list(xae_t18b_strip_eff_args(al_at(c, 2)), binds, ctx, 0, None)
             hit = xae_t15_select_impl(tnm, cargs, ctx)
             if (hit is None):
                 return xae_raise(("Type error: types " + xae_format_sexp(cargs) + " do not implement trait " + tnm))
@@ -3941,6 +3930,8 @@ def xae_t15_stamp_expr(e, env, want, scope, ctx):
         w = xae_t15_unwrap_opt_want(want)
         if (al_equal(h, "quote") or al_equal(h, "quasiquote") or al_equal(h, "__xa_vec_lit")):
             return e
+        elif (al_equal(h, "pack-dyn") and pairp(args) and pairp(tail(args))):
+            return [head(e), head(args), xae_t15_stamp_expr(head(tail(args)), env, None, scope, ctx)]
         elif (al_equal(h, "let") or al_equal(h, "let*") or al_equal(h, "par-let")):
             if pairp(args):
                 nb, env2 = xae_t15_stamp_let_bnds(head(args), env, env, al_equal(h, "let*"), scope, ctx, None)

@@ -1727,6 +1727,14 @@ function xarT15Expr(x, want, st) {
   } else if ((al_equal(h, "case") || al_equal(h, "match"))) {
     const [e, _ty] = xarT15Expr(head(tail(x)), null, st);
     return [cons(head(x), cons(e, xarT15WalkClauses(tail(tail(x)), want, st, h, null))), want];
+  } else if (al_truthy(xarT18bDynFormP(h))) {
+    return xarT18bWalkT15Dyn(
+      x,
+      ((e) => {
+        const [e2, _t] = xarT15Expr(e, null, st);
+        return e2;
+      })
+    );
   } else {
     return xarT15OrdinaryExpr(x, want, st);
   }

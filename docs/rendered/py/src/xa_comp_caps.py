@@ -968,6 +968,8 @@ def xa_fncap_eff_tracked_p(e, bnd, stypes, depth):
         return None
     elif (not (xa_sb_has_p(str(head(e)), bnd) is None)):
         return None
+    elif al_truthy(xa_trdyn_dynm_callee_p(e)):
+        return True
     elif (al_equal(str(head(e)), "__xa_uniq") and pairp(tail(tail(e)))):
         spec = xa_gtyp_mfld_spec(tail(e))
         return al_or(
@@ -1034,7 +1036,7 @@ def xa_fncap_eff_tracked_ctx_p(rhs, bnd, effctx):
     if ((not (idx is None)) and
         (al_at(idx, 3) is None) and
         (xa_sb_has_p(" ?has_eff_bnd", bnd) is None)):
-        return None
+        return xa_trdyn_dynm_callee_p(rhs)
     else:
         return xa_fncap_eff_tracked_p(rhs, bnd, nth(0, effctx), 0)
 
@@ -2259,7 +2261,7 @@ def xa_fncap_push_body(bnd, exprs, effctx):
 def xa_fncap_scan_exprs(exprs, bnd0, funs, globs, effctx):
     st0 = xa_fncap_scan_loop(xa_fncap_push_body(bnd0, exprs, effctx), funs, xa_fncap_st_new(0), effctx)
     if ((nth(6, st0) is None) and (nth(8, st0) is None) and (nth(11, st0) is None)):
-        prop0 = xa_fncap_union_caps(nth(5, st0), nth(2, st0))
+        prop0 = xa_fncap_union_caps(xa_trdyn_drop_thunks(nth(5, st0), None), nth(2, st0))
         own_ind = xa_fncap_ind_join(nth(3, st0), (True if al_truthy(xa_fncap_has_unknown_ext_p(prop0, funs, globs)) else None))
         return [
             nth(0, st0),
@@ -2284,7 +2286,7 @@ def xa_fncap_scan_exprs(exprs, bnd0, funs, globs, effctx):
         all_effesc = al_or(nth(4, st0), lambda: nth(5, tr))
         all_escfns = xa_fncap_union_caps(nth(6, tr), nth(5, st0))
         all_escbis = xa_fncap_union_caps(nth(7, tr), nth(9, st0))
-        prop0 = xa_fncap_union_caps(nth(3, er), xa_fncap_union_caps(nth(2, er), xa_fncap_union_caps(all_escfns, nth(2, st0))))
+        prop0 = xa_fncap_union_caps(xa_trdyn_drop_thunks(nth(3, er), None), xa_fncap_union_caps(nth(2, er), xa_fncap_union_caps(xa_trdyn_drop_thunks(all_escfns, None), nth(2, st0))))
         own_ind = xa_fncap_ind_join(nth(3, st0), xa_fncap_ind_join(nth(1, er), xa_fncap_ind_join(nth(0, tr), xa_fncap_ind_join(nth(0, pr), (True if al_truthy(xa_fncap_has_unknown_ext_p(prop0, funs, globs)) else None)))))
         caps0 = (xa_fncap_escbis_mask(nth(7, tr), nth(0, effctx), 0) | (nth(0, er) | nth(0, st0)))
         all_pfns = xa_fncap_union_caps(nth(1, tr), xa_fncap_union_caps(nth(1, pr), xa_fncap_union_caps(nth(4, er), nth(7, st0))))
@@ -2589,7 +2591,7 @@ def xa_fncap_targ_mask_work(stk, info, globs, stypes, acc):
             return xa_fncap_targ_mask_work(rem, info, globs, stypes, (acc | nth(1, aval)))
         elif al_eq(kind, sym("lamrec")):
             m1 = xa_fncap_merge_deps(nth(3, aval), info, globs, nth(0, aval))
-            m2 = xa_fncap_merge_deps(nth(4, aval), info, globs, m1)
+            m2 = xa_fncap_merge_deps(xa_trdyn_drop_thunks(nth(4, aval), None), info, globs, m1)
             nrem = xa_append_fast(nth(9, aval), rem)
             return xa_fncap_targ_mask_work(nrem, info, globs, stypes, (acc | m2))
         else:
@@ -2936,7 +2938,9 @@ def xa_fncap_targs_has_poly_or_unk_p(stk, funs, info, globs):
             return xa_fncap_targs_has_poly_or_unk_p(rem, funs, info, globs)
 
 # Decides whether a lambda record can perform or escape any side effect (directly or via callees,
-# polymorphic effect vars, nested typed-effect calls, or nested escapes).
+# polymorphic effect vars, nested typed-effect calls, or nested escapes). A dyn pack's thunks do not make the
+# lambda effectful (packing is a pure allocation), though an effectful one still marks the module's escape flag
+# in `xa-fncap-check-elams`.
 def xa_fncap_lam_eff_p(lam, funs, info, globs, fncaps, stypes):
     return (
         True
@@ -2957,7 +2961,7 @@ def xa_fncap_lam_eff_p(lam, funs, info, globs, fncaps, stypes):
                             lambda: al_or(
                                 xa_fncap_any_dep_eff_p(nth(3, lam), funs, info, globs, True, fncaps),
                                 lambda: al_or(
-                                    xa_fncap_any_dep_eff_p(nth(4, lam), funs, info, globs, True, fncaps),
+                                    xa_fncap_any_dep_eff_p(xa_trdyn_drop_thunks(nth(4, lam), None), funs, info, globs, True, fncaps),
                                     lambda: xa_fncap_any_dep_eff_p(nth(5, lam), funs, info, globs, True, fncaps)
                                 )
                             )
@@ -3005,7 +3009,7 @@ def xa_fncap_check_escfns(fn, hasdyn, istop, escfns, funs, info, globs, has_ee):
         efn = head(escfns)
         if ((not al_equal(xa_fncap_fn_mask(efn, info, globs), 0)) or
             al_truthy(xa_fncap_unknown_ext_p(efn, funs, info, globs))):
-            if ((istop is None) and (hasdyn is None)):
+            if ((istop is None) and (hasdyn is None) and (xa_trdyn_thunk_fn_p(efn) is None)):
                 raise RuntimeError(("Capability error in " + (fn + (": effectful function " + (efn + " cannot escape as first-class value without !dyn")))))
             else:
                 return xa_fncap_check_escfns(fn, hasdyn, istop, tail(escfns), funs, info, globs, True)
@@ -3022,7 +3026,11 @@ def xa_fncap_check_elams(fn, hasdyn, istop, elams, funs, info, globs, fncaps, st
         else:
             return xa_fncap_check_elams(fn, hasdyn, istop, tail(elams), funs, info, globs, fncaps, stypes, True)
     else:
-        return xa_fncap_check_elams(fn, hasdyn, istop, tail(elams), funs, info, globs, fncaps, stypes, has_ee)
+        return xa_fncap_check_elams(fn, hasdyn, istop, tail(elams), funs, info, globs, fncaps, stypes, (
+            has_ee
+            if al_truthy(has_ee)
+            else xa_fncap_any_dep_eff_p(xa_trdyn_keep_thunks(nth(4, head(elams)), None), funs, info, globs, True, fncaps)
+        ))
 
 # Checks whether any external `.xao2` dependency carries `!dyn` (bit 256), propagating `has-ee` across
 # compilation units.

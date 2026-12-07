@@ -1474,7 +1474,8 @@
                  (cat "export interface " cname tgen-br " {\n" flines "}\n\n")))
               (t
                (let ((flines (xar-pjtr-m-fmt-fields fnames ftypes "Val" "    pub " ",\n" "" nil)))
-                 (cat "pub struct " cname tgen-br " {\n" flines "}\n\n"
+                 (cat (xar-t18b-rust-struct-derive form env stbl)
+                   "pub struct " cname tgen-br " {\n" flines "}\n\n"
                    (xar-rust-struct-ctor sname-raw cname tgen-br fnames ftypes env kw)))))))))))
 
 ;; Emit the Rust `make_*` struct constructor (the counterpart of the Go and Erlang ones) so rendered

@@ -959,12 +959,18 @@ func xaModPimplTpSet(ps any, acc any) any {
 }
 
 // Resolves the trait names constraining each type parameter of a parameterized impl through the module's
-// scope, leaving a bare or malformed parameter for the trait validator to report.
+// scope (and the `:where` constraints after a keyword, as in a generic header), leaving a bare or malformed
+// parameter for the trait validator to report.
 func xaModRwPimplTps(ps any, env any, acc any) any {
 	if (ps == nil) {
 		return reverse(acc)
 	} else if (!pairp(ps)) {
 		return xaRevPrepend(acc, ps)
+	} else if alTruthy(xaTrmpKwP(alHead(ps))) {
+		return xaRevPrepend(
+			acc,
+			alCons(alHead(ps), xaModRwWhereCons(alTail(ps), xaModPimplTpSet(reverse(acc), xaNthSafe(11, env)), env, nil)),
+		)
 	} else {
 		return xaModRwPimplTps(alTail(ps), env, alCons(xaModRwHdrTcon(alHead(ps), env), acc))
 	}
@@ -2619,7 +2625,10 @@ func xaModEnforceLoop(forms any, privmap any, hasauth any, authcounts any, chkTy
 				_ok := xaModChkPrivLoopEx([]any{f}, privmap, xaModDeclOwn(f), chkTypesP)
 				return xaModEnforceLoop(alTail(forms), privmap, hasauth, authcounts, chkTypesP, alCons(f, acc))
 			} else if (alEqual(hn, "__xa_struct_meta") || alEqual(hn, "__xa_data_meta")) {
-				if (alTruthy(hasauth) && pairp(alTail(f)) && stringp(nth(1, f))) {
+				if (alTruthy(hasauth) &&
+					pairp(alTail(f)) &&
+					stringp(nth(1, f)) &&
+					(xaTrdynNameP(nth(1, f)) == nil)) {
 					tname := nth(1, f)
 					if (stringFind(tname, "/", 0) >= 0) {
 						cr := xaModAcConsume(alCat("typ:", tname), authcounts)

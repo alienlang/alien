@@ -438,6 +438,8 @@ pub fn xao_mg_walk(stk: Vec<Val>, macros: Val) -> bool {
         let e = head(stk);
         if (!pairp(e)) {
             xao_mg_walk(tail(stk), macros)
+        } else if (al_eq(head(e), sym("pack-dyn")) && pairp(tail(e))) {
+            xao_mg_walk(xao_mg_push_elems(tail(tail(e)), tail(stk)), macros)
         } else if (symbolp(head(e)) && macros.contains_key(head(e))) {
             true
         } else {

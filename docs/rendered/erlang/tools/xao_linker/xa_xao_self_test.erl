@@ -440,7 +440,11 @@ xal_run_self_test_sigs() ->
                                                                                     case xal_st_ref_marks() of
                                                                                         AlOr_11 when AlOr_11 =/= nil, AlOr_11 =/= false -> AlOr_11;
                                                                                         _ ->
-                                                                                            xal_run_self_test_xu()
+                                                                                            case xal_run_self_test_xu() of
+                                                                                                AlOr_12 when AlOr_12 =/= nil, AlOr_12 =/= false -> AlOr_12;
+                                                                                                _ ->
+                                                                                                    xal_run_self_test_t18()
+                                                                                            end
                                                                                     end
                                                                             end
                                                                     end
@@ -602,11 +606,14 @@ xal_run_self_test_t15_records() ->
                                         true -> "Self-test failed: xal-xif-valid-stub-p accepted a malformed nested record";
                                         false -> case (not al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t15\")"))) of
                                             true -> "Self-test failed: xal-xif-valid-meta-p rejected the t15 feature marker";
-                                            false -> case al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t99\")")) of
-                                                true -> "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker";
-                                                false -> case (not al_null(xal_xif_meta_dup_key("(__xa_xif_feat \"t15\")"))) of
-                                                    true -> "Self-test failed: the t15 feature marker got a duplicate-detection key";
-                                                    false -> nil
+                                            false -> case (not al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t18\")"))) of
+                                                true -> "Self-test failed: xal-xif-valid-meta-p rejected the t18 feature marker";
+                                                false -> case al_truthy(xal_xif_valid_meta_p("(__xa_xif_feat \"t99\")")) of
+                                                    true -> "Self-test failed: xal-xif-valid-meta-p accepted an unknown feature marker";
+                                                    false -> case (not al_null(xal_xif_meta_dup_key("(__xa_xif_feat \"t15\")"))) of
+                                                        true -> "Self-test failed: the t15 feature marker got a duplicate-detection key";
+                                                        false -> nil
+                                                    end
                                                 end
                                             end
                                         end

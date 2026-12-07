@@ -1,0 +1,1 @@
+COMPILE-ERROR: Trait error: undeclared effect variable !e in method shw of trait show

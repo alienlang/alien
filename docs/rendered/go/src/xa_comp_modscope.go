@@ -1323,6 +1323,7 @@ func xaXaoIfaceWithXme(forms0 any, extforms any) any {
 	_shape := func() any { if ((extforms == nil) || (pairp(extforms) && (alTail(extforms) == nil))) { return true }; return func() any { panic("Malformed XAO extforms") }() }()
 	items := func() any { if pairp(extforms) { return alHead(extforms) }; return nil }()
 	_ok := xaXaoChkIfitems(items)
+	_t18 := xaTrefChkItemsT18(items, nil, nil)
 	ifm := xaXifPickItemMetas(items, nil)
 	return xaXaoIfaceCore(forms0, ifm, xaXifPickDbasePins(items, nil), (ifm == nil), true)
 }

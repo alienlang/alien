@@ -1870,7 +1870,14 @@ xar_t15_expr(X, Want, St) ->
                                     false -> case ((H =:= "case") orelse (H =:= "match")) of
                                         true -> {values, E, _Ty} = xar_t15_expr(al_car(al_cdr(X)), nil, St),
                                         {values, [al_car(X) | al_cons(E, xar_t15_walk_clauses(al_cdr(al_cdr(X)), Want, St, H, nil))], Want};
-                                        false -> xar_t15_ordinary_expr(X, Want, St)
+                                        false -> case al_truthy(xar_t18b_dyn_form_p(H)) of
+                                            true -> xar_t18b_walk_t15_dyn(
+                                                X,
+                                                fun(E_1) -> {values, E2, _T} = xar_t15_expr(E_1, nil, St),
+                                                    E2 end
+                                            );
+                                            false -> xar_t15_ordinary_expr(X, Want, St)
+                                        end
                                     end
                                 end
                             end

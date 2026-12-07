@@ -1,0 +1,22 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 B1: lookup at Disk specializes to an !fs lookup__xat_disk, which a pure caller cannot call.
+(trait (Store s !e)
+  (store-get ((x s) (k str)) -> (? str) !e)
+  (store-put ((x s) (k str) (v str)) -> s !e))
+(struct Mem (m (map str str)))
+(struct Disk (dir str))
+(struct (Cached s) (inner s) (hot (map str str)))
+(impl (Store Mem)
+  (def store-get ((x Mem) (k str)) -> (? str) (get (Mem-m x) k))
+  (def store-put ((x Mem) (k str) (v str)) -> Mem (make-Mem (put (Mem-m x) k v))))
+(impl (Store Disk !fs)
+  (def store-get ((x Disk) (k str)) -> (? str) !fs (read-file (cat (Disk-dir x) "/" k)))
+  (def store-put ((x Disk) (k str) (v str)) -> Disk !fs (progn (write-file (cat (Disk-dir x) "/" k) v) x)))
+(impl (s !e :where (Store s !e)) (Store (Cached s) !e)
+  (def store-get ((x (Cached s)) (k str)) -> (? str) !e
+    (let ((h (get (Cached-hot x) k))) (if h h (store-get (Cached-inner x) k))))
+  (def store-put ((x (Cached s)) (k str) (v str)) -> (Cached s) !e
+    (make-Cached (store-put (Cached-inner x) k v) (put (Cached-hot x) k v))))
+(def (lookup a !e :where (Store a !e)) ((st a) (k str)) -> str !e
+  (let ((v (store-get st k))) (if v v "")))
+(def main () -> str (lookup (make-Disk "/tmp") "k"))

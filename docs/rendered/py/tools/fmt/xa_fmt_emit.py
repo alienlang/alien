@@ -299,7 +299,7 @@ def xaf_emit_trait_hdr_rest(src: str, items: list[list[Any]], col: int, cur_col:
         need_nl = (al_bool((cur_col < 0)) or al_bool((not (tr is None))))
         icol = (al_wrap((col + 2)) if al_truthy(need_nl) else al_wrap((cur_col + 1)))
         pfx = (("\n" + xaf_emit_triv(tr, icol, None) + xaf_spaces(icol)) if al_truthy(need_nl) else " ")
-        bs = xaf_emit_item_body(src, it, icol)
+        bs = xaf_t18b_emit_trait_hdr_item(src, it, icol)
         next_col = (-1 if ((al_len(eol) > 0) or al_truthy(xaf_has_nl(bs))) else al_wrap((icol + al_len(bs))))
         return xaf_emit_trait_hdr_rest(src, tail(items), col, next_col, cons((pfx + bs), acc))
 
@@ -321,7 +321,7 @@ def xaf_emit_trait_impl(src, hn, args, hd_s, trail, col):
                                 if ((al_len(xaf_item_eol(a0)) > 0) or al_truthy(xaf_has_nl(a0_s)))
                                 else al_wrap((a0_col + al_len(a0_s)))
                             ))
-                )(xaf_emit_item_body(src, a0, a0_col))
+                )(xaf_t18b_emit_trait_hdr_item(src, a0, a0_col))
         )((col + al_len(hn) + 2))
         if (xaf_item_triv(a0) is None)
         else xaf_emit_trait_hdr_rest(src, hdr, col, -1, None)

@@ -1951,7 +1951,7 @@ pub fn xa_xao_chk_ifitems(xs: Val) -> Val {
                                                                 (if (mh == "__xa_tgen_none") { xa_tgx_valid_none_p(m) } else { None }),
                                                                 || al_or(
                                                                     (if al_truthy(&(xa_trxu_meta_p(m))) { xa_trxu_valid_meta_p(m) } else { None }),
-                                                                    || ((mh == "__xa_xif_feat") && (tail(m) == vec!["t15"]))
+                                                                    || ((mh == "__xa_xif_feat") && ((tail(m) == vec!["t15"]) || (tail(m) == vec!["t18"])))
                                                                 )
                                                             )
                                                         )
@@ -2038,6 +2038,7 @@ pub fn xa_xao_unpack_extforms(extforms: Val) -> Val {
     } else if (pairp(tail(extforms)) && tail(tail(extforms)).is_none()) {
         let _ok1 = xa_xao_chk_extalist(head(extforms));
         let _ok2 = xa_xao_chk_ifitems(head(tail(extforms)));
+        let _t18 = xa_tref_chk_items_t18(head(tail(extforms)), None, None);
         cons(head(extforms), head(tail(extforms)))
     } else {
         panic!("{}", "Malformed XAO extforms: unexpected trailing forms");

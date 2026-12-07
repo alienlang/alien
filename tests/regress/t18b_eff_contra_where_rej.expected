@@ -1,0 +1,1 @@
+COMPILE-ERROR: Type error: impl sink for cnt has effects !pure incompatible with !io required by go (contravariant effect parameter !e)

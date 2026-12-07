@@ -1547,7 +1547,8 @@
   (let* ((st0 (vec-ref state 3))
          (arg0 (car args_orig))
          (idx (nth 1 args_orig))
-         (t0 (xa-gtyp-deref (car arg_vals) (car dyn))))
+         (t0 (xa-gtyp-deref (car arg_vals) (car dyn)))
+         (_dop (xa-trdyn-opaque-chk hn t0 state)))
     (cond
       ((equal t0 "__err__") (cons "__err__" dyn))
       ((xa-gtyp-is-pvec-type-p t0)
@@ -1796,6 +1797,7 @@
 ;; element, slot, key or value type keeps its bottom slots filled from the stored value (`xa-gtyp-bot-keep`).
 (def xa-gtyp-eval-vecset (hn args_orig arg_vals state dyn)
   (let* ((t0 (xa-gtyp-deref (nth 0 arg_vals) (car dyn)))
+         (_dop (xa-trdyn-opaque-chk hn t0 state))
          (_useal (xa-ref-vecset-or-seal hn t0 (vec-ref state 3)))
          (idx (nth 1 args_orig))
          (t1 (nth 1 arg_vals))

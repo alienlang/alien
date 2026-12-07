@@ -1263,6 +1263,8 @@ func xarCppRenderTypeTp(ty0 any, kw any, env any, stbl any, tpset any) any {
 		)
 	} else if alTruthy(xarT15RecordP(ty)) {
 		return xarT15RenderRecord(ty, "cpp", kw, env, stbl, effTp)
+	} else if alTruthy(xarT18bDynTypeP(ty)) {
+		return xarT18bRenderDynType(ty, "cpp", kw, env, stbl, effTp)
 	} else if alTruthy(owner) {
 		return xarCppRenderProjection(ty, owner, kw, env, stbl, effTp)
 	} else if symbolp(ty) {
@@ -1834,7 +1836,7 @@ func xarCppImplProtos(ds any, env any, stbl any, acc XarStrlist) string {
 // plain overloads, so the concept states exactly the call expressions a conforming type must support.
 func xarCppRenderTraitEnv(f any, env any, stbl any) any {
 	if alTruthy(xarT15TraitP(f)) {
-		return xarT15CppRenderTrait(f, env, stbl)
+		return alCat(xarT18bTraitEffComment(f, "// "), xarT15CppRenderTrait(f, env, stbl), xarT18bCppDynCompanion(f, env, stbl))
 	} else {
 		traw, tyvar := xarTraitHdr(f)
 		kw := xarEnvKw(env)
@@ -1856,7 +1858,7 @@ func xarCppRenderTraitEnv(f any, env any, stbl any) any {
 			},
 		)
 		supPfx := func() any { if (sups == nil) { return "" }; return alCat(stringJoin(sups, " && "), func() any { if (alLen(reqs) == 0) { return "" }; return " && " }()) }()
-		return alCat(func() any { if (alLen(protos) == 0) { return "" }; return alCat(protos, "\n") }(), "// ", xarCppSanitizeComment(xarTraitNote(cname), nil), "\n", func() any { if (sups == nil) { return "" }; return alCat("// Supertraits: every ", cname, " type also satisfies ", stringJoin(sups, ", "), ".\n") }(), "template <typename ", tv, ">\n", func() any {
+		return alCat(func() any { if (alLen(protos) == 0) { return "" }; return alCat(protos, "\n") }(), "// ", xarCppSanitizeComment(xarTraitNote(cname), nil), "\n", xarT18bTraitEffComment(f, "// "), func() any { if (sups == nil) { return "" }; return alCat("// Supertraits: every ", cname, " type also satisfies ", stringJoin(sups, ", "), ".\n") }(), "template <typename ", tv, ">\n", func() any {
 			if ((alLen(reqs) == 0) && (sups == nil)) {
 				return alCat("concept ", cname, " = true;\n\n")
 			} else if (alLen(reqs) == 0) {
@@ -1864,7 +1866,7 @@ func xarCppRenderTraitEnv(f any, env any, stbl any) any {
 			} else {
 				return alCat("concept ", cname, " = ", supPfx, "requires", func() any { if (alLen(ps) == 0) { return "" }; return alCat("(", ps, ")") }(), " {\n", reqs, "};\n\n")
 			}
-		}(), func() any { if (xarTraitDefaults(f) == nil) { return "" }; return alCat("// Default methods ", stringJoin(xarTraitDefaultLows(f), ", "), ": an impl omitting one forwards to its shared constrained template.\n\n") }())
+		}(), func() any { if (xarTraitDefaults(f) == nil) { return "" }; return alCat("// Default methods ", stringJoin(xarTraitDefaultLows(f), ", "), ": an impl omitting one forwards to its shared constrained template.\n\n") }(), xarT18bCppDynCompanion(f, env, stbl))
 	}
 }
 
@@ -3761,16 +3763,35 @@ func xarCppRenderCompoundCall(expr any, hn string, args any, n int64, env any, s
 		"al_tail(al_head("("))")(1, "cdar"),
 		"al_head(al_tail(al_tail("(")))")(1, "caddr"),
 		(alEqual(hn, "list") && (n == 0))("nullptr"),
-		(alEqual(hn, "list"))(xarFmtDelim("al_list(", ")", xarCppRenderExprList(args, env, stbl, nil), "  ", nil, 88)),
+		(alEqual(hn, "list"))(
+			func() any {
+				de := xarT18bCppDynListElem(args, env, stbl)
+				if (!(de == nil)) {
+					return xarFmtDelim(
+						alCat("std::vector<", de, ">{"),
+						"}",
+						xarCppRenderExprList(args, env, stbl, nil),
+						"  ",
+						true,
+						88,
+					)
+				} else {
+					return xarFmtDelim("al_list(", ")", xarCppRenderExprList(args, env, stbl, nil), "  ", nil, 88)
+				}
+			}(),
+		),
 		(alEqual(hn, "vec") || alEqual(hn, "pvec"))(
-			xarFmtDelim(
-				"std::vector<AlVal>{",
-				"}",
-				xarCppRenderExprList(args, env, stbl, nil),
-				"  ",
-				true,
-				88,
-			),
+			func() any {
+				de := xarT18bCppDynListElem(args, env, stbl)
+				return xarFmtDelim(
+					alCat("std::vector<", func() any { if (de == nil) { return "AlVal" }; return de }(), ">{"),
+					"}",
+					xarCppRenderExprList(args, env, stbl, nil),
+					"  ",
+					true,
+					88,
+				)
+			}(),
 		),
 		(alEqual(hn, "make-map") && (n == 0))("AlMap{}"),
 		(alEqual(hn, "map"))(xarCppRenderMapExpr(args, env, stbl)),
@@ -3881,6 +3902,8 @@ func xarCppRenderBuiltinExpr(expr any, env any, stbl any) any {
 		n,
 		xarCppMCall(args, env, stbl),
 		(alEqual(hn, "__xar_t15_call"))(xarT15CppRenderCall(args, env, stbl)),
+		(alEqual(hn, "__xar_t18b_dyn_pack"))(xarT18bCppDynPack(args, env, stbl)),
+		(alEqual(hn, "__xar_t18b_dyn_call"))(xarT18bCppDynCall(args, env, stbl)),
 		((!alTruthy(xarCppSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil)))(xarCppRenderUserCall(hn, args, env, stbl)),
 		(alEqual(hn, "quote"))(func() any { if pairp(args) { return xarCppRenderQuote(alHead(args)) }; return "nullptr" }()),
 		(alEqual(hn, "quasiquote"))(func() any { if pairp(args) { return alCat("al_quasiquote(", xarCppRenderQq(alHead(args), env, stbl, 1), ")") }; return "nullptr" }()),

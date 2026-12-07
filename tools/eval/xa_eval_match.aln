@@ -974,6 +974,7 @@
         (let ((hn (string-downcase (str (car e)))))
           (cond
             ((or (equal hn "quote") (equal hn "__xa_vec_lit")) t)
+            ((equal hn "pack-dyn") (if (and (pairp args) (pairp (cdr args))) (xae-smv-walk (cadr args) ctx) t))
             ((or (equal hn "let") (equal hn "let*"))
              (if (pairp args) (progn (xae-smv-walk-bnds (car args) ctx) (xae-smv-walk-list (cdr args) ctx)) t))
             ((equal hn "par-let")
@@ -1616,6 +1617,7 @@
                       (not (null (get smap2 '__xat_any_trait))))
                 (xae-xat-audit-program expanded-t15 smap2)
                 t)
+              (xae-t18b-audit-program expanded-t15 smap2)
               (values v ng))))))))
 
 ;; Builtin handler for xa-jit-call evaluating forms in a fresh isolated env and invoking only a newly defined user closure.

@@ -3791,7 +3791,8 @@ func xarStContainersAndHelpers(td any) any {
 							func() any { if alTruthy(ok) { return "pvec/!vec/!map types, @unique comments, py/js/go/erl container+index guards, gofmt+erlc, compact shadow guards ok" }; return alCat("py=", alStr(pyOk), ":", xarTrim(alHead(alTail(pr))), " ", xarTrim(nth(2, pr)), " js=", alStr(jsOk), ":", xarTrim(alHead(alTail(jr))), " ", xarTrim(nth(2, jr)), " ts=", alStr(tsOk), " rs=", alStr(rsOk), " go=", alStr(goOk), ":", goFmtErr, " erl=", alStr(erlOk), ":", erlcErr, " cmp=", alStr(cmpOk), " sh=", alStr(shOk)) }(),
 						)
 						okT15 := xarT15TestRun(td)
-						return alAnd(okOrig, func() any { return okT15 })
+						okT18b := xarT18bTestRun(td)
+						return alAnd(okOrig, func() any { return alAnd(okT15, func() any { return okT18b }) })
 					}(),
 				)
 			}(),

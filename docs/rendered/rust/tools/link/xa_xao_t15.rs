@@ -70,7 +70,7 @@ pub fn xal_t15_idxs_p(xs: Val, n: i64) -> bool {
 }
 
 /// Validates the method tuples of a meta2 trait record: name, parameter pairs, return type, effects, contracts.
-pub fn xal_t15_methods_p(ms: Val) -> bool {
+pub fn xal_t15_methods_p(ms: Val, eparams: XalStrlist) -> bool {
     if ms.is_none() {
         true
     } else if (!pairp(ms)) {
@@ -83,9 +83,9 @@ pub fn xal_t15_methods_p(ms: Val) -> bool {
                     if al_truthy(&(xal_t15_str_p(nth(0, m)))) {
                         if al_truthy(&(xal_xif_trait_params_p(nth(1, m)))) {
                             if (!(nth(2, m)).is_none()) {
-                                if al_truthy(&(xal_xif_str_list_p(nth(3, m)))) {
+                                if al_truthy(&(xal_t18_method_effs_p(nth(3, m), eparams))) {
                                     if al_truthy(&((if (nth(4, m)).is_none() { true } else { xal_xif_trait_ctrs_p(nth(4, m)) }))) {
-                                        xal_t15_methods_p(tail(ms))
+                                        xal_t15_methods_p(tail(ms), eparams)
                                     } else {
                                         None
                                     }
@@ -169,19 +169,29 @@ pub fn xal_t15_assocs_p(as_: Val) -> bool {
     }
 }
 
-/// Validates a parsed `__xa_trait_meta2` record (mirrors `xa-trmp-valid-trait2-p` in the compiler).
+/// Validates a parsed `__xa_trait_meta2` record (mirrors `xa-trmp-valid-trait2-p` in the compiler; length 8 or 9).
 pub fn xal_t15_trait2_p(f: Val) -> bool {
-    if (xal_list_len(f) == 8) {
-        if al_truthy(&(xal_t15_name_p(nth(1, f)))) {
-            if al_truthy(&(xal_t15_str_p(nth(2, f)))) {
-                if pairp(nth(3, f)) {
-                    if al_truthy(&(xal_t15_strs_p(nth(3, f)))) {
-                        if al_truthy(&(xal_t15_distinct_p(nth(3, f), HashMap::new()))) {
-                            if pairp(nth(4, f)) {
-                                if al_truthy(&(xal_t15_methods_p(nth(4, f)))) {
-                                    if al_truthy(&(xal_t15_supers_p(nth(5, f), xal_list_len(nth(3, f))))) {
-                                        if (!(al_truthy(&(xal_t15_self_super_p(nth(5, f), nth(1, f)))))) {
-                                            (if al_truthy(&(xal_t15_assocs_p(nth(6, f)))) { xal_t15_strs_p(nth(7, f)) } else { None })
+    let n = xal_list_len(f);
+    if ((n == 8) || (n == 9)) {
+        if al_truthy(&((if (n == 8) { true } else { xal_t18_trait_eff_p(nth(8, f)) }))) {
+            {
+                let eps = (if (n == 9) { nth(1, nth(8, f)) } else { None });
+                if al_truthy(&(xal_t15_name_p(nth(1, f)))) {
+                    if al_truthy(&(xal_t15_str_p(nth(2, f)))) {
+                        if pairp(nth(3, f)) {
+                            if al_truthy(&(xal_t15_strs_p(nth(3, f)))) {
+                                if al_truthy(&(xal_t15_distinct_p(nth(3, f), HashMap::new()))) {
+                                    if pairp(nth(4, f)) {
+                                        if al_truthy(&(xal_t15_methods_p(nth(4, f), eps))) {
+                                            if al_truthy(&(xal_t15_supers_p(nth(5, f), al_wrap((xal_list_len(nth(3, f)) + xal_list_len(eps)))))) {
+                                                if (!(al_truthy(&(xal_t15_self_super_p(nth(5, f), nth(1, f)))))) {
+                                                    (if al_truthy(&(xal_t15_assocs_p(nth(6, f)))) { xal_t15_strs_p(nth(7, f)) } else { None })
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }
@@ -203,8 +213,6 @@ pub fn xal_t15_trait2_p(f: Val) -> bool {
                 } else {
                     None
                 }
-            } else {
-                None
             }
         } else {
             None
@@ -282,13 +290,13 @@ pub fn xal_t15_ivar_names(es: Val, acc: XalStrlist) -> XalStrlist {
     }
 }
 
-/// Validates the variable slot: each entry a non-empty proper list of strings.
+/// Validates the variable slot: each entry a non-empty proper list of non-effect, non-keyword strings.
 pub fn xal_t15_ivars_p(es: Val) -> bool {
     if es.is_none() {
         true
     } else if (!pairp(es)) {
         None
-    } else if (pairp(head(es)) && al_truthy(&(xal_t15_strs_p(head(es))))) {
+    } else if (pairp(head(es)) && al_truthy(&(xal_t18_ivar_entry_p(head(es))))) {
         xal_t15_ivars_p(tail(es))
     } else {
         None
@@ -382,19 +390,33 @@ pub fn xal_t15_binds_p(bs: Val) -> bool {
     }
 }
 
-/// Validates a parsed `__xa_impl_meta2` record (mirrors `xa-trmp-valid-impl2-p` in the compiler).
+/// Validates a parsed `__xa_impl_meta2` record (mirrors `xa-trmp-valid-impl2-p` in the compiler; length 6 or 7).
 pub fn xal_t15_impl2_p(f: Val) -> bool {
-    if (xal_list_len(f) == 6) {
+    let n = xal_list_len(f);
+    if ((n == 6) || (n == 7)) {
         if al_truthy(&(xal_t15_name_p(nth(1, f)))) {
             if pairp(nth(2, f)) {
                 if al_truthy(&(xal_xif_proper_list_p(nth(2, f)))) {
                     if al_truthy(&(xal_xif_proper_list_p(nth(4, f)))) {
                         if al_truthy(&(xal_t15_ivars_p(nth(4, f)))) {
-                            if al_truthy(&(xal_t15_pats_p(nth(2, f), xal_t15_ivar_names(nth(4, f), None), HashMap::new(), None))) {
-                                if al_truthy(&(xal_t15_ivars_used_p(xal_t15_ivar_names(nth(4, f), None), nth(2, f)))) {
-                                    if al_truthy(&(xal_xif_proper_list_p(nth(3, f)))) {
-                                        if al_truthy(&(xal_xif_impl_methods_p(nth(3, f)))) {
-                                            (if al_truthy(&(xal_xif_proper_list_p(nth(5, f)))) { xal_t15_binds_p(nth(5, f)) } else { None })
+                            {
+                                let ivs = xal_t15_ivar_names(nth(4, f), None);
+                                if al_truthy(&(xal_t15_pats_p(nth(2, f), ivs, HashMap::new(), None))) {
+                                    if al_truthy(&(xal_t15_ivars_used_p(ivs, nth(2, f)))) {
+                                        if al_truthy(&(xal_xif_proper_list_p(nth(3, f)))) {
+                                            if al_truthy(&(xal_xif_impl_methods_p(nth(3, f)))) {
+                                                if al_truthy(&(xal_xif_proper_list_p(nth(5, f)))) {
+                                                    if al_truthy(&(xal_t15_binds_p(nth(5, f)))) {
+                                                        (if (n == 6) { true } else { xal_t18_impl_eff_p(nth(6, f), ivs) })
+                                                    } else {
+                                                        None
+                                                    }
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                None
+                                            }
                                         } else {
                                             None
                                         }
@@ -404,8 +426,6 @@ pub fn xal_t15_impl2_p(f: Val) -> bool {
                                 } else {
                                     None
                                 }
-                            } else {
-                                None
                             }
                         } else {
                             None
@@ -427,7 +447,7 @@ pub fn xal_t15_impl2_p(f: Val) -> bool {
     }
 }
 
-/// `xal-xif-valid-meta-p` arm for the Wave-T15 heads: the two meta2 records and the feature marker.
+/// `xal-xif-valid-meta-p` arm for the Wave-T15/T18 heads: the two meta2 records and the feature marker.
 pub fn xal_xif_valid_meta2_p(h: String, m: String, f: Val) -> bool {
     if (h == "__xa_trait_meta2") {
         if al_truthy(&(string_eq_at(m, 0, "(__xa_trait_meta2 "))) {
@@ -438,7 +458,7 @@ pub fn xal_xif_valid_meta2_p(h: String, m: String, f: Val) -> bool {
     } else if (h == "__xa_impl_meta2") {
         (if al_truthy(&(string_eq_at(m, 0, "(__xa_impl_meta2 "))) { xal_t15_impl2_p(f) } else { None })
     } else if (h == "__xa_xif_feat") {
-        (m == "(__xa_xif_feat \"t15\")")
+        xal_t18_feat_marker_p(m)
     } else {
         None
     }
@@ -447,7 +467,8 @@ pub fn xal_xif_valid_meta2_p(h: String, m: String, f: Val) -> bool {
 /// Member names (`(name . trait)`) one meta2 trait record declares: its methods and its associated types, which
 /// share one program-wide namespace, so a collision across units is caught like a method collision.
 pub fn xal_t15_trait2_members(f: Val, acc: Vec<Val>) -> Vec<Val> {
-    if (pairp(f) && (xal_list_len(f) == 8) && stringp(nth(1, f))) {
+    let n = (if pairp(f) { xal_list_len(f) } else { 0 });
+    if (((n == 8) || (n == 9)) && stringp(nth(1, f))) {
         xal_t15_assoc_names(nth(6, f), nth(1, f), xal_xif_trait_meth_names(nth(4, f), nth(1, f), acc))
     } else {
         acc
