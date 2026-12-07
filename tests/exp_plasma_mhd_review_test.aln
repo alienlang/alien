@@ -56,6 +56,15 @@
     ((r/Ok v) (and (near? (f64/ (lane v 3) 1.0e20) -1.0 4.0e-16)
                  (near? (f64/ (lane v 4) 1.0e-130) -2.0 8.0e-16)))))
 
+;; Oblique strong-field Vay pushes against a 200-digit evaluation of Vay's map (E = x, u = (1, -0.5, 0.2)).
+;; Its v cross B kick is orthogonal to tau, so u'.tau must not be formed from the kicked momentum: that dot
+;; cancelled ~|tau| digits and returned |u| near 50 at |B| = 1e18 and garbage on the scaled branches.
+(def- strong-vay? ((p o/PlasmaParticle) (bm f64) (ux f64) (uy f64) (uz f64)) -> bool
+  (let ((eb (fv 1.0 0.0 0.0 (f64* 0.3 bm) (f64* 0.5 bm) (f64* 0.8 bm))))
+    (match (o/plasma-vay-push (fv 0.0 0.0 0.0 1.0 -0.5 0.2) eb p 1.0)
+      ((r/Err _) nil)
+      ((r/Ok v) (and (near? (lane v 3) ux 2.0e-15) (near? (lane v 4) uy 2.0e-15) (near? (lane v 5) uz 2.0e-15))))))
+
 ;; The equal-components case rounds to 1 + one ULP in beta squared without the subluminal guard.
 (def- subluminal? ((p o/PlasmaParticle)) -> bool
   (match (o/plasma-vay-velocity (fv 0.0 0.0 0.0 1.0e12 1.0e12 1.0e12) p)
@@ -82,8 +91,11 @@
             (h (large-boris? p)) (i (subluminal? p))
             (j (weak-root? 0.03 1.0013515254970236 -2.7436791069062654e-238 2.0e-10))
             (k (weak-root? 0.026 1.0010148596838282 -4.743016e-318 0.005))
+            (l (and (strong-vay? p 1.0e8 -0.8735531932507983 0.9283141280037975 0.3848861174666759)
+                    (strong-vay? p 1.0e18 -0.8735531727752988 0.9283142178858264 0.3848860536120956)
+                    (strong-vay? p 1.0e75 -0.8735531727752989 0.9283142178858264 0.3848860536120955)))
             (result (cat "tail=" (str a) " ion=" (str b) " neutral=" (str c) " electric=" (str e)
                       " scaled-u=" (str f) " scaled-B=" (str g) " cayley=" (str h) " subluminal=" (str i)
-                      " weak=" (str j) " subnormal=" (str k))))
-       (if (and a b c e f g h i j k) (cat "PLASMA_REVIEW_OK " result " ALL_TESTS_PASSED")
+                      " weak=" (str j) " subnormal=" (str k) " strong-vay=" (str l))))
+       (if (and a b c e f g h i j k l) (cat "PLASMA_REVIEW_OK " result " ALL_TESTS_PASSED")
          (cat "PLASMA_REVIEW_FAIL " result))))))
