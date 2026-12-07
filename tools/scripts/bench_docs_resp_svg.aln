@@ -739,7 +739,7 @@
               "AlienDW: String Filter & Group (Q5)" sub-t1 "1M-row string filter and group-by at 1 thread."
               r5 nil bstack/db-fmt-ms (bstack/db-panel-badge r5)))))))
 
-  ;; Builds both responsive Alien-ML CPU panels (Core Ops & Training, Graph Plan Compile).
+  ;; Builds responsive Alien-ML CPU panel (Core Ops & Training; graph compile speed is summarized in prose).
   (def- build-ml-cpu-panels (bench-dir ml)
     (let* ((al-gemm (get-ml-train-f64 ml "alien" "gemm_f32_256" "median_ms"))
            (pt-gemm (get-ml-train-f64 ml "pytorch" "gemm_f32_256" "median_ms"))
@@ -753,12 +753,6 @@
            (pt-kv (get-ml-train-f64 ml "pytorch" "gpt2_kv_decode" "kv_ms_per_tok"))
            (al-step (get-ml-train-f64 ml "alien" "minigpt_step_small" "median_ms"))
            (pt-step (get-ml-train-f64 ml "pytorch" "minigpt_step_small" "median_ms"))
-           (al-c1 (get-ml-train-f64 ml "alien" "cold_compile_plan" "first_cold_ms"))
-           (pt-c1 (get-ml-train-f64 ml "pytorch" "cold_compile_plan" "first_cold_ms"))
-           (al-cm (get-ml-train-f64 ml "alien" "cold_compile_plan" "median_ms"))
-           (pt-cm (get-ml-train-f64 ml "pytorch" "cold_compile_plan" "median_ms"))
-           (al-fc (get-ml-train-f64 ml "alien" "fused_rmsnorm_gelu_block" "compile_ms"))
-           (pt-fc (get-ml-train-f64 ml "pytorch" "fused_rmsnorm_gelu_block" "compile_ms"))
            (mdot-sep (cat " " (u-mdot) " "))
            (p1-groups (list
                         (vec nil
@@ -772,22 +766,12 @@
                              (list (vec "MiniGPT train (ms/step)" al-step pt-step)))))
            (p1-pairs (list (cons al-gemm pt-gemm) (cons al-gemm-b pt-gemm-b)
                            (cons al-fuse-e pt-fuse-e) (cons al-fuse-f pt-fuse-f)
-                           (cons al-kv pt-kv) (cons al-step pt-step)))
-           (p2-groups (list
-                        (vec nil (list (vec "Cold Plan (1st)" al-c1 pt-c1) (vec "Cold Plan (median)" al-cm pt-cm)))
-                        (vec "Own scale (fused block)" (list (vec "Fused Block Compile" al-fc pt-fc)))))
-           (p2-pairs (list (cons al-c1 pt-c1) (cons al-cm pt-cm) (cons al-fc pt-fc))))
-      (append
-        (ml-panel-pair bench-dir "ml-1"
-          "Alien-ML vs PyTorch: Core Ops"
-          (cat "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
-          "Alien-ML vs PyTorch CPU core ops and MiniGPT training latency."
-          p1-groups (bsvg/build-ml-p1-badge p1-pairs))
-        (ml-panel-pair bench-dir "ml-2"
-          "Alien-ML vs PyTorch: Graph Compile"
-          (cat "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
-          "Alien-ML vs PyTorch CPU graph plan compile latency."
-          p2-groups (bsvg/build-ml-p2-badge p2-pairs)))))
+                           (cons al-kv pt-kv) (cons al-step pt-step))))
+      (ml-panel-pair bench-dir "ml-1"
+        "Alien-ML vs PyTorch: Core Ops"
+        (cat "Teal: Alien-ML" mdot-sep "Amber: PyTorch" mdot-sep "Lower is better")
+        "Alien-ML vs PyTorch CPU core ops and MiniGPT training latency."
+        p1-groups (bsvg/build-ml-p1-badge p1-pairs))))
 
   ;; Builds both responsive NVIDIA A100-80GB Llama-3 inference panels (Decode B=1, Prefill S=512).
   (def- build-ml-a100-panels (bench-dir a100)

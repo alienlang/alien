@@ -2116,6 +2116,7 @@ function xavPolNegV3Cases(): readonly unknown[] {
             [1n, 4n, 5n],
             [19n, 5n],
             [2n, 11n, 7n, 8n],
+            [4n, 10n, 7n],
             [60n, 11n]
           ]
         ]
