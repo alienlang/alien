@@ -52,15 +52,28 @@
 
   ;; Private instances of the exp.geo_ellipsoid kernel templates, bit for bit its exported functions, with unboxed
   ;; arguments and results (an exported f64 function boxes both at every call).
-  (def- atan-poly ((x f64)) -> f64 (g/geo-atan-poly-m x))
-  ;; atan of a nonnegative argument.
-  (def- atan-pos ((x f64)) -> f64 (g/geo-atan-pos-m x atan-poly))
+  (defmacro atan-poly (x) `(g/geo-atan-poly-m ,x))
+  ;; atan of a nonnegative argument, inline (x evaluated once), so every arctangent is a single call.
+  (defmacro atan-pos (x) `(g/geo-atan-pos-m ,x atan-poly))
   ;; Four-quadrant arctangent (geo-atan2).
   (def- atan2-k ((y f64) (x f64)) -> f64 (g/geo-atan2-m y x atan-pos))
   ;; Euclidean norm (geo-hypot).
   (def- hypot-k ((x f64) (y f64)) -> f64 (g/geo-hypot-m x y))
+  ;; hypot(1, v) inline, bit for bit hypot-k with x = 1: the constant leg folds the magnitude ordering (v a plain
+  ;; symbol).
+  (defmacro hypot1 (v) `(g/geo-hypot-m 1.0 ,v))
   ;; One component (sel 0: sine, 1: cosine) of geo-sincosd.
   (def- sincosd-k ((d f64) (sel i64)) -> f64 (g/geo-sincosd-m d sel))
+  ;; Both components of geo-sincosd from one reduction, bound to the two names of outs around body: bit for bit
+  ;; sincosd-k at selectors 0 and 1, which use the same reduced angle (d is a plain symbol).
+  (defmacro with-sincosd (d outs &rest body)
+    `(let* ((ok# (and (le -360.0 ,d) (le ,d 360.0))) (w# (if ok# (wrap ,d) 0.0)) (a# (if (f64< w# 0.0) (f64- 0.0 w#) w#))
+            (q# (cond ((f64< a# 45.0) 0) ((f64< a# 135.0) 1) (t 2)))
+            (r# (f64* (f64- a# (f64* 90.0 (f64 q#))) 0.017453292519943295)) (sr# (m/sin r#)) (cr# (m/cos r#))
+            (ss# (case q# ((0) sr#) ((1) cr#) (else (f64- 0.0 sr#))))
+            (,(nth 0 outs) (if ok# (if (f64< w# 0.0) (f64- 0.0 ss#) ss#) (f64/ 0.0 0.0)))
+            (,(nth 1 outs) (if ok# (case q# ((0) cr#) ((1) (f64- 0.0 sr#)) (else (f64- 0.0 cr#))) (f64/ 0.0 0.0))))
+       ,@body))
   ;; Signed eccentric correction to the isometric latitude (geo-esatanhe).
   (def- esatanhe ((s f64) (e2 f64)) -> f64 (f64* e2 (g/geo-arc-ratio-m s e2)))
 
@@ -70,7 +83,7 @@
       (if (f64= z 0.0) x (f64* (m/log y) (f64/ x z)))))
   ;; Inverse hyperbolic sine, using the stable log1p identity.
   (def- asinh ((x f64)) -> f64
-    (let* ((u (absm x)) (v (log1p (f64+ u (f64* u (f64/ u (f64+ 1.0 (hypot-k 1.0 u))))))))
+    (let* ((u (absm x)) (v (log1p (f64+ u (f64* u (f64/ u (f64+ 1.0 (hypot1 u))))))))
       (if (f64< x 0.0) (f64- 0.0 v) v)))
   ;; Hyperbolic sine without cancellation on small arguments such as conformal corrections. The Taylor weights
   ;; 1/9!, 1/11!, 1/5!, 1/7! and 1/3! are literals that read back as exactly the quotients 1/n!.
@@ -83,12 +96,12 @@
   ;; Conformal tangent from tau and h = hypot(1, tau) without overflowing exp(asinh(tau)) at high latitudes; the
   ;; callers already hold h (tau and h are plain symbols).
   (defmacro conformal (tau h e2)
-    `(let ((sig# (sinh (esatanhe (f64/ ,tau ,h) ,e2)))) (f64- (f64* ,tau (hypot-k 1.0 sig#)) (f64* sig# ,h))))
+    `(let ((sig# (sinh (esatanhe (f64/ ,tau ,h) ,e2)))) (f64- (f64* ,tau (hypot1 sig#)) (f64* sig# ,h))))
   ;; Invert conformal latitude by Newton iterations with the analytic derivative. The conformal tangent's
   ;; hypot(1, t0) also serves the derivative, and iw = 1 / (1 - e2) is computed once by tau-inverse.
   (def- tau-iteration ((to f64) (e2 f64) (iw f64) (t0 f64) (i i64)) -> f64
-    (let* ((h (hypot-k 1.0 t0)) (s (conformal t0 h e2))
-           (d (f64* (f64/ (f64- to s) (hypot-k 1.0 s)) (f64/ (f64+ iw (sq t0)) h)))
+    (let* ((h (hypot1 t0)) (s (conformal t0 h e2))
+           (d (f64* (f64/ (f64- to s) (hypot1 s)) (f64/ (f64+ iw (sq t0)) h)))
            (t1 (f64+ t0 d)))
       (if (or (fx= i 0) (f64= t0 t1) (not (fin? t1))) t0
         (tau-iteration to e2 iw t1 (fx- i 1)))))
@@ -160,7 +173,7 @@
   ;; plain symbols.
   (defmacro krueger (cs xi eta sgn finish)
     `(let* ((u# (f64* 2.0 ,xi)) (v# (f64* 2.0 ,eta)) (s# (m/sin u#)) (c# (m/cos u#)) (sh# (sinh v#))
-            (ch# (hypot-k 1.0 sh#)))
+            (ch# (hypot1 sh#)))
        (ksteps 0 ,cs ,sgn s# c# sh# ch# s# c# sh# ch# 0.0 0.0 0.0 0.0 ,finish)))
   ;; Series lanes xi + dx, eta + dy, 1 + p and q as a fresh vector, for the iterated refinement.
   (defmacro krueger-lanes (xi eta dx dy p q) `(fvec (f64+ ,xi ,dx) (f64+ ,eta ,dy) (f64+ 1.0 ,p) ,q))
@@ -184,14 +197,15 @@
       (if (f64= (absm lat) 90.0)
         (let ((sgn (if (f64< lat 0.0) -1.0 1.0)))
           (projected utm north 0.0 (f64* (f64* sgn 1.5707963267948966) ak) (f64* sgn dl) k0))
-        (let* ((e2 (eccentricity f))
-               (s (sincosd-k lat 0)) (c (sincosd-k lat 1)) (sl (sincosd-k dl 0)) (cl (sincosd-k dl 1))
-               (tau (f64/ s c)) (h1 (hypot-k 1.0 tau)) (tp (conformal tau h1 e2)) (h (hypot-k cl tp))
-               (ga (atan2-k (f64* sl tp) (f64* cl (hypot-k 1.0 tp))))
-               (kk (f64/ (f64* (f64sqrt (f64- 1.0 (f64* e2 (sq s)))) h1) h))
-               (xp (atan2-k tp cl)) (yp (asinh (f64/ sl h))))
-          (with-alpha n (c0 c1 c2 c3 c4 c5)
-            (krueger (c0 c1 c2 c3 c4 c5) xp yp 1.0 (tm-fwd-done ak k kk ga xp yp utm north)))))))
+        (let ((e2 (eccentricity f)))
+          (with-sincosd lat (s c)
+            (with-sincosd dl (sl cl)
+              (let* ((tau (f64/ s c)) (h1 (hypot1 tau)) (tp (conformal tau h1 e2)) (h (hypot-k cl tp))
+                     (ga (atan2-k (f64* sl tp) (f64* cl (hypot1 tp))))
+                     (kk (f64/ (f64* (f64sqrt (f64- 1.0 (f64* e2 (sq s)))) h1) h))
+                     (xp (atan2-k tp cl)) (yp (asinh (f64/ sl h))))
+                (with-alpha n (c0 c1 c2 c3 c4 c5)
+                  (krueger (c0 c1 c2 c3 c4 c5) xp yp 1.0 (tm-fwd-done ak k kk ga xp yp utm north))))))))))
   ;; Shared TM forward after the ellipsoid check: angle and scale validation, the strip test and the projection.
   (def- tm-fwd-at ((a f64) (f f64) (lon0 f64) (k0 f64) (lat f64) (lon f64) (utm bool) (north bool))
       -> (r/Result GeoProjected str)
@@ -222,8 +236,8 @@
   ;; (kr is the rectifying scale times k0).
   (def- tm-reverse-gauss ((x f64) (y f64) (p f64) (q f64) (e2 f64) (lon0 f64) (kr f64)) -> (r/Result GeoUnprojected str)
     (let* ((s (sinh y)) (c0 (m/cos x)) (c (if (f64> c0 0.0) c0 0.0)) (h (hypot-k s c))
-           (sx (m/sin x)) (tau (tau-inverse (f64/ sx h) e2)) (hn (hypot-k 1.0 tau))
-           (ga (f64+ (atan2-k q p) (atan2-k (f64* sx (f64/ s (hypot-k 1.0 s))) c)))
+           (sx (m/sin x)) (tau (tau-inverse (f64/ sx h) e2)) (hn (hypot1 tau))
+           (ga (f64+ (atan2-k q p) (atan2-k (f64* sx (f64/ s (hypot1 s))) c)))
            (rad (f64sqrt (f64+ (f64- 1.0 e2) (f64/ e2 (sq hn)))))
            (k (f64/ (f64* rad (f64* hn h)) (hypot-k p q)))
            (lat (latitude tau 1.0)) (dl (deg (atan2-k s c))) (gamma (deg ga)))
