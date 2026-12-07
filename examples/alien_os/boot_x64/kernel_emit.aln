@@ -318,6 +318,15 @@
         (xa-boot-asm-symbols (cdr names) labels base size
           (cat acc ".globl " name "\n.set " name ", boot_leaves+" (str (- addr base)) "\n"))))))
 
+;; `name offset` lines (in-blob offsets, emission order) of every compiled function, so the build's MIR gate can
+;; bind each exported `.set` alias to the start of the verified function of the same name.
+(def xa-boot-leaf-map (funcs labels base acc)
+  (if (null funcs) acc
+    (let* ((name (xa-air-fn-name (car funcs)))
+           (addr (xa-lbl-get-val name labels)))
+      (if (or (null addr) (< addr base)) (error (cat "Missing or misplaced boot leaf in map: " name))
+        (xa-boot-leaf-map (cdr funcs) labels base (cat acc name " " (str (- addr base)) "\n"))))))
+
 ;; Collects all intra-module leaf names into a lookup set for x86-64 MIR dump namespace tagging.
 (def xa-boot-mir-defs (routines m)
   (if (null routines) m
@@ -395,6 +404,7 @@
     (if (not (or (equal base 4194480) (equal base 4194496))) (error "Unexpected x86-64 text base"))
     (if (not (null (xa-cmod-xcmdata cmod-out))) (error "Boot leaf needs a separate constant pool"))
     (xa-write-elf-raw raw (cons (nth 1 core) (car core)))
+    (write-file (cat raw ".map") (xa-boot-leaf-map (xa-air-mod-funcs lmod) tbl base ""))
     (write-file mir-x64
       (xa-cat3 "(xa-air-mir-dump \"x64-alien-s\" nil nil\n"
         (xa-boot-mir-x64-loop (xa-air-mod-funcs lmod) fn-irs (xa-boot-mir-defs routines (map)) (cons "(\n" nil))

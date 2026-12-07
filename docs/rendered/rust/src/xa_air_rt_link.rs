@@ -1628,7 +1628,8 @@ pub fn xa_air_rt_standalone_jit_alts() -> Val {
 pub fn xa_air_rt_compact_nopar_alts() -> Val {
     vec![
         cons("rt_sb_unlock_locks", "rt_sb_unlock_locks_nopar"),
-        cons("rt_lib_stop_threads", "rt_lib_stop_threads_nopar")
+        cons("rt_lib_stop_threads", "rt_lib_stop_threads_nopar"),
+        cons("rt_lib_actor_detach", "rt_lib_actor_detach_nopar")
     ]
 }
 

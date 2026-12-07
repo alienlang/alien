@@ -947,7 +947,8 @@
 ;; Compact no-par alternatives for `--lib` objects that never spawn actors, nodes, futures or work-steal pool jobs.
 (def xa-air-rt-compact-nopar-alts ()
   '(("rt_sb_unlock_locks" . "rt_sb_unlock_locks_nopar")
-    ("rt_lib_stop_threads" . "rt_lib_stop_threads_nopar")))
+    ("rt_lib_stop_threads" . "rt_lib_stop_threads_nopar")
+    ("rt_lib_actor_detach" . "rt_lib_actor_detach_nopar")))
 
 ;; Combined compact alternative list (JIT + no-par + no-closure-call arity stub) for stub emission in object backends.
 (def xa-air-rt-compact-all-alts ()

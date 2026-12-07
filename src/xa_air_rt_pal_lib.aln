@@ -200,6 +200,11 @@
               (call-void "rt_lib_release_msgs" stash))
             (call-void "rt_lib_release_msgs" (xchg i64 ap 16 1)))
           (ret))))
+
+    ;; Compact no-par actor detach (aliased to rt_lib_actor_detach when a --lib object never spawns actors, nodes, or pool workers).
+    (routine "rt_lib_actor_detach_nopar" ((act i64)) -> ()
+      (attrs noguard no-tc)
+      (ret))
    ))
 
 ;; Allocate, initialize, and destroy library thread contexts.
