@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 60 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 64 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -99,6 +99,12 @@ function xaWordBuiltinInfo(name) {
     return [1n, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
   } else if (al_equal(name, "bits->f64")) {
     return [1n, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"];
+  } else if (al_equal(name, "i64-popcnt")) {
+    return [1n, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
+  } else if (al_equal(name, "i64-ctz")) {
+    return [1n, "rt_b_i64_ctz", "rt_clo_i64_ctz"];
+  } else if (al_equal(name, "i64-clz")) {
+    return [1n, "rt_b_i64_clz", "rt_clo_i64_clz"];
   } else {
     return null;
   }
@@ -293,6 +299,24 @@ function xaWordRtF64P(rtn) {
   return xaStrIn(rtn, "rt_b_bytes_f64_at", "rt_b_bytes_f32_at", "rt_b_bytes_f64be_at");
 }
 
+/** Runtime labels of the 64-bit bit-manipulation builtins (`i64-popcnt`, `i64-ctz`, `i64-clz`). */
+function xaWordRtBitopP(rtn) {
+  return xaStrIn(rtn, "rt_b_i64_popcnt", "rt_b_i64_ctz", "rt_b_i64_clz");
+}
+
+/** AIR-L opcode for a 64-bit bit-manipulation runtime label, or nil. */
+function xaWordBitopLop(rtn) {
+  if (al_equal(rtn, "rt_b_i64_popcnt")) {
+    return "l.popcnt";
+  } else if (al_equal(rtn, "rt_b_i64_ctz")) {
+    return "l.ctz";
+  } else if (al_equal(rtn, "rt_b_i64_clz")) {
+    return "l.clz";
+  } else {
+    return null;
+  }
+}
+
 /** Runtime labels of the IEEE-754 bit casts: `rt_b_f64_to_bits` (an exact integer) and `rt_b_bits_to_f64` (an f64). */
 function xaWordRtBitsP(rtn) {
   return xaStrIn(rtn, "rt_b_f64_to_bits", "rt_b_bits_to_f64");
@@ -329,7 +353,8 @@ function xaWordRtKind(rtn) {
     "rt_b_bytes_keccak_xof4x"
   ))) {
     return "string";
-  } else if (al_truthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low"))) {
+  } else if ((al_truthy(xaWordRtBitopP(rtn)) ||
+    al_truthy(xaStrIn(rtn, "rt_b_bytes_xxh32", "rt_b_bytes_xxh64_low")))) {
     return "fix";
   } else if (al_truthy(xaWordStrbufRtP(rtn))) {
     return "strbuf";
@@ -392,19 +417,26 @@ function xaWordRtFixresP(rtn) {
 
 /**
  * Runtime calls the word lowering emits that never allocate or reach a safepoint: the pure word builtins, the
- * in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
+ * 64-bit bitops, the in-place writability probe of the inline appends, and the hand-assembled AEAD hardware leaves.
  */
 function xaWordRtNogcP(rtn) {
   return al_or(
     xaWordRtFixP(rtn),
-    () => xaStrIn(
-      rtn,
-      "rt_w1d_strbuf_writable",
-      "rt_aead_hw_probe",
-      "rt_aead_aes128_ecb_hw",
-      "rt_aead_aes128_gcm_hw",
-      "rt_aead_aes256_gcm_hw",
-      "rt_aead_chacha20_avx2"
+    () => al_or(
+      xaWordRtBitopP(rtn),
+      () => (
+        al_equal(rtn, "rt_b_i64_bit_raw")
+          ? true
+          : xaStrIn(
+            rtn,
+            "rt_w1d_strbuf_writable",
+            "rt_aead_hw_probe",
+            "rt_aead_aes128_ecb_hw",
+            "rt_aead_aes128_gcm_hw",
+            "rt_aead_aes256_gcm_hw",
+            "rt_aead_chacha20_avx2"
+          )
+      )
     )
   );
 }
@@ -436,31 +468,38 @@ function xaWordRtArity2P(rtn) {
 
 /**
  * Runtime labels taking exactly one argument for the backend ABI descriptors: the ASCII case maps, the IEEE-754 bit
- * casts, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery` and
- * `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
+ * casts, the 64-bit bitops, the inline FBIP ownership probes (AArch64 calls them; x86-64 expands `rt_w1d_in_nursery`
+ * and `rt_w1d_vec_writable` inline), the AEAD hardware leaf entrypoints, the SHA-2 builtins and the SHA-512 HW probe.
  */
 function xaWordRtArity1P(rtn) {
   return al_or(
     xaWordRtBitsP(rtn),
-    () => xaStrIn(
-      rtn,
-      "rt_b_bytes_ascii_upcase",
-      "rt_b_bytes_ascii_downcase",
-      "rt_b_list_to_vec",
-      "rt_w1d_strbuf_writable",
-      "rt_w1d_vec_writable",
-      "rt_w1d_in_nursery",
-      "rt_aead_hw_probe",
-      "rt_aead_aes128_ecb_hw",
-      "rt_aead_aes128_gcm_hw",
-      "rt_aead_aes256_gcm_hw",
-      "rt_aead_chacha20_avx2",
-      "rt_b_bytes_keccak_f1600",
-      "rt_b_bytes_sha512",
-      "rt_b_bytes_sha384",
-      "rt_sha512_hw_probe",
-      "rt_b_bytes_keccak_f1600_4x",
-      "rt_pqc_hw_probe"
+    () => al_or(
+      xaWordRtBitopP(rtn),
+      () => (
+        al_equal(rtn, "rt_b_i64_bit_raw")
+          ? true
+          : xaStrIn(
+            rtn,
+            "rt_b_bytes_ascii_upcase",
+            "rt_b_bytes_ascii_downcase",
+            "rt_b_list_to_vec",
+            "rt_w1d_strbuf_writable",
+            "rt_w1d_vec_writable",
+            "rt_w1d_in_nursery",
+            "rt_aead_hw_probe",
+            "rt_aead_aes128_ecb_hw",
+            "rt_aead_aes128_gcm_hw",
+            "rt_aead_aes256_gcm_hw",
+            "rt_aead_chacha20_avx2",
+            "rt_b_bytes_keccak_f1600",
+            "rt_b_bytes_sha512",
+            "rt_b_bytes_sha384",
+            "rt_sha512_hw_probe",
+            "rt_b_bytes_keccak_f1600_4x",
+            "rt_pqc_hw_probe"
+          )
+      )
     )
   );
 }
@@ -527,7 +566,11 @@ function xaWordAbiSelftest() {
     al_truthy(xaWordAbiArityOkP("rt_b_strbuf_push_f64", 2n)) &&
     al_truthy(xaWordAbiArityOkP("rt_fbip_strbuf_push_f32", 2n)) &&
     al_truthy(xaWordAbiArityOkP("rt_b_f64_to_bits", 1n)) &&
-    al_truthy(xaWordAbiArityOkP("rt_b_bits_to_f64", 1n)))) {
+    al_truthy(xaWordAbiArityOkP("rt_b_bits_to_f64", 1n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_i64_popcnt", 1n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_i64_ctz", 1n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_i64_clz", 1n)) &&
+    al_truthy(xaWordAbiArityOkP("rt_b_i64_bit_raw", 1n)))) {
     return true;
   } else {
     throw new Error("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)");
@@ -1328,5 +1371,50 @@ function xaAirH2lWordEmitB2f(xOp, kf, dst, facts, attrs, st) {
   const fvr = xaAirH2lFreshVal(st5);
   const st6 = xaAirH2lOpenBlk(jblk, [[head(fvr), "f64", null]], null, tail(fvr));
   return tail(xaAirH2lBoxF64To(head(fvr), dst, facts, attrs, st6));
+}
+
+/** Selects the `rt_b_i64_{popcnt,ctz,clz}` sites lowered inline (one tagged argument and a destination). */
+function xaAirH2lWordBitopP(cname, args, valtbl, dst) {
+  return (
+    al_truthy(xaWordRtBitopP(cname))
+      ? (
+        al_bool((xaListLen(args) === 2n)) &&
+        (al_bool((!(dst === null))) && al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))
+      )
+      : null
+  );
+}
+
+/**
+ * Lowers `(i64-popcnt x)` / `(i64-ctz x)` / `(i64-clz x)` inline to native `l.popcnt`/`l.ctz`/`l.clz`.
+ * Proven fixnums emit zero branches and zero calls; unproven values guard tag 0 and delegate BigInt/errors cold.
+ */
+function xaAirH2lWordEmitBitop(cname, xOp, kf, dst, st) {
+  const lop = xaWordBitopLop(cname);
+  if (al_truthy(kf)) {
+    const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [xOp], st);
+    const ur = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wr)], [sym("imm-i"), 3n]], tail(wr));
+    const br = xaAirH2lEmitFresh("i64", lop, [[sym("var"), head(ur)]], tail(ur));
+    const sr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(br)], [sym("imm-i"), 3n]], tail(br));
+    return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(sr)]], [["tag0", true]], tail(sr));
+  } else {
+    const src = xaAirH2lStSrc(st);
+    const brs = xaAirH2lFreshBlk(st);
+    const sblk = head(brs);
+    const brj = xaAirH2lFreshBlk(tail(brs));
+    const jblk = head(brj);
+    const wr = xaAirH2lEmitFresh("i64", "l.val.bits", [xOp], tail(brj));
+    const tg = xaAirH2lEmitFresh("i64", "l.and", [[sym("var"), head(wr)], [sym("imm-i"), 7n]], tail(wr));
+    const st1 = xaAirH2lWordGuard("l.eq", [[sym("var"), head(tg)], [sym("imm-i"), 0n]], sblk, src, tail(tg));
+    const ur = xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(wr)], [sym("imm-i"), 3n]], st1);
+    const br = xaAirH2lEmitFresh("i64", lop, [[sym("var"), head(ur)]], tail(ur));
+    const sr = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(br)], [sym("imm-i"), 3n]], tail(br));
+    const fwr = xaAirH2lEmitFreshAttrs("val", "l.fix.word", [[sym("var"), head(sr)]], [["tag0", true]], tail(sr));
+    const st2 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(fwr)], src), tail(fwr));
+    const st3 = xaAirH2lOpenBlk(sblk, null, ["cold"], st2);
+    const cr = xaAirH2lEmitFresh("val", "call.rt", [[sym("imm-sym"), cname], xOp], st3);
+    const st4 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(jblk, [head(cr)], src), tail(cr));
+    return xaAirH2lOpenBlk(jblk, [[dst, "val", null]], null, st4);
+  }
 }
 

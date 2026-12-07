@@ -354,14 +354,17 @@
     "    0))\n"))
 
 ;; Alien library source exported for Mach-O aarch64-apple-darwin .o header + disassembly checks.
+;; Includes a numeric formatting/parsing export (`d-num`) so the shaken `--lib` runtime exercises `madd`/`msub`/`cneg`.
 (def- p10-darwin-lib-src () -> str
   (cat
     "(def d-madd ((a i64) (b i64) (c i64)) -> i64 (fx+ c (fx* a b)))\n"
     "(def d-msub ((a i64) (b i64) (c i64)) -> i64 (fx- c (fx* a b)))\n"
     "(def d-cneg ((c i64) (x i64)) -> i64 (let ((y (if (fx= c 0) (fx- 0 x) x))) (fx+ y 3)))\n"
+    "(def d-num ((x i64)) -> f64 (f64 (str x)))\n"
     "(export-c \"p10_madd\" d-madd ((a i64) (b i64) (c i64)) -> i64)\n"
     "(export-c \"p10_msub\" d-msub ((a i64) (b i64) (c i64)) -> i64)\n"
-    "(export-c \"p10_cneg\" d-cneg ((c i64) (x i64)) -> i64)\n"))
+    "(export-c \"p10_cneg\" d-cneg ((c i64) (x i64)) -> i64)\n"
+    "(export-c \"p10_num\" d-num ((x i64)) -> f64)\n"))
 
 ;; Alien scalar/struct benchmark source for -O2 vs -O1 AArch64 instruction-count reduction measurement.
 (def- p10-insn-bench-src () -> str

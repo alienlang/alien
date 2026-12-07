@@ -1979,7 +1979,7 @@
                "vec-len" "map-len" "string-find"
                "bytes-skip-ws" "bytes-scan-atom" "bytes-find-byte" "bytes-crc32c"
                "slice-len" "slice-ref" "f64-vec-len"
-               "i64-vec-len" "f32-vec-len"
+               "i64-vec-len" "f32-vec-len" "i64-popcnt" "i64-ctz" "i64-clz"
                "i32-vec-len" "i32-vec-ref" "u8-vec-len" "u8-vec-ref" "u8-vec-sum")))))))))
 
 ;; Identifies runtime-invoked stdlib hook functions excluded from internal fixnum-parameter specialization.

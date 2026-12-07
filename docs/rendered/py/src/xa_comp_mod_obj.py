@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 121 fns, 0 structs | 11 effectful]
+# [Alien pure view (python) | 131 fns, 0 structs | 11 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -154,15 +154,22 @@ def xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_o
     return xa_trace_cache_retcounts(xa_infer_types_mod_opts(mod1t, al_bool((prety is None)), True))
 
 # Build the extra runtime root list required by --out-obj (--lib lifecycle, FFI marshalers, PAL, and main init).
-# BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num) add that root in
-# xa-obj-rt-roots-for; `rt_w2p_alloc_vec_nil` and `rt_rem_slot` build a quoted vector too wide for init-frame staging.
+# BigInt literals and quoted constants (xa_init_program decodes them with rt_cstr_to_num / rt_w2p_alloc_vec_nil)
+# add their roots in xa-obj-rt-roots-for. When `exact-ffi-p` is true (compact `--lib`), FFI marshalers are scanned
+# directly from `exp-ir`/`cb-ir`/`u-irs` instead of rooting all 18 marshalers unconditionally.
 def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
+    return xa_obj_rt_extra_roots_opts(lib_p, has_ffi_p, None, bclo_flbls)
+
+# Option-taking core of `xa-obj-rt-extra-roots`: when `exact-ffi-p` is true, omits the bulk 18-entry FFI marshaler
+# list (the caller supplies exact `rt_*` symbols scanned from emitted trampoline and user IR).
+def xa_obj_rt_extra_roots_opts(lib_p, has_ffi_p, exact_ffi_p, bclo_flbls):
     base = [
         "rt_gc_run",
         "rt_alloc_slow",
         "rt_cons_slow",
         "rt_err_arity",
         "rt_err_notfn",
+        "rt_err_not_vec",
         "rt_sb_stack_err",
         "rt_err_catch_depth",
         "rt_bad_ret",
@@ -170,9 +177,7 @@ def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
         "rt_freeze_const_globals",
         "rt_intern_buf",
         "rt_b_vec",
-        "rt_b_f64",
         "rt_rem_slot",
-        "rt_w2p_alloc_vec_nil",
         "rt_pal_init_fsgsbase",
         "rt_pal_mmap_anon_raw",
         "rt_pal_munmap_raw",
@@ -181,6 +186,7 @@ def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
         "rt_pal_futex_table_destroy",
         "rt_pal_exit"
     ]
+    base1 = (base if al_truthy(exact_ffi_p) else cons("rt_err_arity_clo", base))
     ffi_roots = (
         [
             "rt_ffi_i64_to_val",
@@ -202,7 +208,7 @@ def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
             "rt_ffi_clear_last_err",
             "rt_ffi_set_last_err_val"
         ]
-        if al_truthy(has_ffi_p)
+        if (al_truthy(has_ffi_p) and (not al_truthy(exact_ffi_p)))
         else None
     )
     mode_roots = (
@@ -220,12 +226,19 @@ def xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls):
         if al_truthy(lib_p)
         else ["rt_init_main_tc"]
     )
-    return xa_append_fast(bclo_flbls, xa_append_fast(mode_roots, xa_append_fast(ffi_roots, base)))
+    return xa_append_fast(bclo_flbls, xa_append_fast(mode_roots, xa_append_fast(ffi_roots, base1)))
 
-# Extend the --out-obj runtime roots with the xa_init_program roots of xa-obj-init-rt-roots (rt_cstr_to_num whenever
-# cmod interned BigInt literals or quoted constants).
+# Extend the --out-obj runtime roots with the xa_init_program roots of xa-obj-init-rt-roots.
 def xa_obj_rt_roots_for(cmod, lib_p, has_ffi_p, bclo_flbls):
     return xa_append_fast(xa_obj_init_rt_roots(cmod), xa_obj_rt_extra_roots(lib_p, has_ffi_p, bclo_flbls))
+
+# Option-taking `xa-obj-rt-roots-for` accepting exact scanned IR `rt_*` refs for compact `--lib` shaking.
+# local
+def xa_obj_rt_roots_for_opts(cmod, lib_p, has_ffi_p, exact_ffi_p, ir_refs, bclo_flbls):
+    return xa_append_fast(
+        xa_obj_init_rt_roots(cmod),
+        xa_append_fast(ir_refs, xa_obj_rt_extra_roots_opts(lib_p, has_ffi_p, exact_ffi_p, bclo_flbls))
+    )
 
 # Build the set of legitimate external symbols of a relocatable object: every libc/libSystem symbol the runtime
 # imports (PAL call-ext targets) plus the user's extern-c C symbols.
@@ -324,12 +337,17 @@ def xa_obj_a64_label_set(forms, m):
         return xa_obj_a64_label_set(tail(forms), (map_put(m, nth(1, f), True) if (pairp(f) and al_eq(head(f), sym("lbl"))) else m))
 
 # Runtime roots the generated `xa_init_program` needs beyond the user module: `rt_cstr_to_num` parses BigInt literals
-# (standalone or inside quoted constants), matching the `--out-elf` root rule.
+# (standalone or inside quoted constants), while quoted constants may also invoke `rt_w2p_alloc_vec_nil` and `rt_b_f64`.
 def xa_obj_init_rt_roots(cmod):
-    if ((xa_cmod_xcmbigord(cmod) is None) and (xa_cmod_xcmquos(cmod) is None)):
-        return None
+    r0 = (
+        None
+        if ((xa_cmod_xcmbigord(cmod) is None) and (xa_cmod_xcmquos(cmod) is None))
+        else ["rt_cstr_to_num"]
+    )
+    if (xa_cmod_xcmquos(cmod) is None):
+        return r0
     else:
-        return ["rt_cstr_to_num"]
+        return cons("rt_b_f64", cons("rt_w2p_alloc_vec_nil", r0))
 
 # Resolve an export-c alien-fn symbol to its mangled AIR function label from fn-lbl-map.
 def xa_obj_resolve_fn_lbl(fname, fn_lbl_map):
@@ -655,6 +673,105 @@ def xa_obj_a64_sa_anchor_main(main_ir):
         [sym("adr-str-x"), 17, 16, "rt_sa_main_sp_hi"]
     ], None)
 
+# Collect distinct `rt_*` symbol references from an x86-64 IR list (call/jmp/jcc/rip-rel operands).
+# local
+def xa_obj_x64_ir_rt_refs(insts, seen, acc):
+    if (insts is None):
+        return cons(seen, acc)
+    else:
+        ins = head(insts)
+        op = (head(ins) if pairp(ins) else -1)
+        lbl = (nth(1, ins) if (al_num_eq(op, 7) or al_num_eq(op, 9) or al_num_eq(op, 17)) else (nth(2, ins) if (al_num_eq(op, 5) or al_num_eq(op, 15) or al_num_eq(op, 16)) else None))
+        if (stringp(lbl) and al_truthy(string_eq_at(lbl, 0, "rt_")) and (seen.get(lbl) is None)):
+            return xa_obj_x64_ir_rt_refs(tail(insts), map_put(seen, lbl, True), cons(lbl, acc))
+        else:
+            return xa_obj_x64_ir_rt_refs(tail(insts), seen, acc)
+
+# Collect distinct `rt_*` symbol references across a list of x86-64 IR lists.
+# local
+def xa_obj_x64_irs_rt_refs(irs, seen, acc):
+    if (irs is None):
+        return acc
+    else:
+        r = xa_obj_x64_ir_rt_refs(head(irs), seen, acc)
+        return xa_obj_x64_irs_rt_refs(tail(irs), head(r), tail(r))
+
+# Collect distinct `rt_*` symbol references from an AArch64 IR instruction list (inspecting every string operand).
+# local
+def xa_obj_a64_form_rt_refs(xs, seen, acc):
+    if (xs is None):
+        return cons(seen, acc)
+    else:
+        a = head(xs)
+        if (stringp(a) and al_truthy(string_eq_at(a, 0, "rt_")) and (seen.get(a) is None)):
+            return xa_obj_a64_form_rt_refs(tail(xs), map_put(seen, a, True), cons(a, acc))
+        else:
+            return xa_obj_a64_form_rt_refs(tail(xs), seen, acc)
+
+# Scan one AArch64 IR list for `rt_*` symbol references, skipping `(lbl ...)` definitions.
+# local
+def xa_obj_a64_ir_rt_refs(forms, seen, acc):
+    if (forms is None):
+        return cons(seen, acc)
+    else:
+        f = head(forms)
+        if (pairp(f) and (not al_eq(head(f), sym("lbl")))):
+            r = xa_obj_a64_form_rt_refs(tail(f), seen, acc)
+            return xa_obj_a64_ir_rt_refs(tail(forms), head(r), tail(r))
+        else:
+            return xa_obj_a64_ir_rt_refs(tail(forms), seen, acc)
+
+# Collect distinct `rt_*` symbol references across a list of AArch64 IR lists.
+# local
+def xa_obj_a64_irs_rt_refs(irs, seen, acc):
+    if (irs is None):
+        return acc
+    else:
+        r = xa_obj_a64_ir_rt_refs(head(irs), seen, acc)
+        return xa_obj_a64_irs_rt_refs(tail(irs), head(r), tail(r))
+
+# True when any routine in `fns` references `rt_sha256_blocks_shani` or `rt_crc32c_hw`.
+# local
+def xa_obj_x64_shani_needed_p(lmod, rt_mod):
+    refs = xa_air_rt_shake_scan_mod_fns(
+        xa_air_mod_funcs(rt_mod),
+        xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None)
+    )
+    return (
+        al_bool((not (xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs) is None))) or
+        al_bool((not (xa_air_rt_in_list_p("rt_crc32c_hw", refs) is None)))
+    )
+
+# Emit 1-instruction x86-64 jump stubs mapping canonical ABI names to any retained compact alternatives.
+# local
+def xa_obj_x64_compact_stubs(alts, rt_fns, acc):
+    if (alts is None):
+        return reverse(acc)
+    else:
+        edge = head(alts)
+        next = (
+            xa_asm(acc, label(head(edge)), jmp(tail(edge)))
+            if (al_truthy(xa_obj_a64_has_fn_p(rt_fns, tail(edge))) and
+                (not al_truthy(xa_obj_a64_has_fn_p(rt_fns, head(edge)))))
+            else acc
+        )
+        return xa_obj_x64_compact_stubs(tail(alts), rt_fns, next)
+
+# Emit 1-instruction AArch64 branch stubs mapping canonical ABI names to any retained compact alternatives.
+# local
+def xa_obj_a64_compact_stubs(alts, rt_fns, acc):
+    if (alts is None):
+        return acc
+    else:
+        edge = head(alts)
+        next = (
+            cons([sym("lbl"), head(edge)], cons([sym("b"), tail(edge)], acc))
+            if (al_truthy(xa_obj_a64_has_fn_p(rt_fns, tail(edge))) and
+                (not al_truthy(xa_obj_a64_has_fn_p(rt_fns, head(edge)))))
+            else acc
+        )
+        return xa_obj_a64_compact_stubs(tail(alts), rt_fns, next)
+
 # Emit x86-64 relocatable ELF64 or PE/COFF .obj bytes from prepared cmod, user lmod, and target options.
 def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx, exps, exts, tgt_desc, nursery_bytes):
     tc_r15_p = (xa_tgt_tc_r15_p(tgt_desc) if (not (tgt_desc is None)) else None)
@@ -668,12 +785,33 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         al_bool((not (exps is None))) or
         (al_bool((not (exts is None))) or al_bool((not (cbs is None))))
     )
+    uses_jit_p = xa_air_m4b_mod_uses_jit_p(lmod, bclo_refs0)
     cmod1 = cmod0
     ur = xa_obj_x64_compile_fns_td(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, tgt_desc, None)
     cmod2 = head(ur)
     u_irs = tail(ur)
-    extra_roots = xa_obj_rt_roots_for(cmod2, lib_p, has_ffi, bclo_flbls)
-    rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None)
+    exp_ir = xa_be_x64_emit_export_c_tramps_td(
+        exps,
+        lib_pfx,
+        tgt_desc,
+        fn_lbl_map,
+        lib_p,
+        xa_air_mod_funcs(lmod),
+        u_irs
+    )
+    cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map)
+    link_mode = (
+        None
+        if al_truthy(uses_jit_p)
+        else (sym("compact-lib") if al_truthy(lib_p) else sym("compact"))
+    )
+    ir_refs = (
+        xa_obj_x64_irs_rt_refs(cons(exp_ir, cons(cb_ir, u_irs)), {}, None)
+        if al_eq(link_mode, sym("compact-lib"))
+        else None
+    )
+    extra_roots = xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, al_eq(link_mode, sym("compact-lib")), ir_refs, bclo_flbls)
+    rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod, extra_roots, None, link_mode)
     rt_mod = head(rt_pr)
     rt_lbl_map = tail(rt_pr)
     bclo_refs1 = xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0))
@@ -694,22 +832,22 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
         tc_r15_p,
         (xa_tgt_android_p(tgt_desc) if (not (tgt_desc is None)) else None)
     )
-    tramp_ir0 = xa_append_fast(reverse(xa_air_m4b_tramp_shani_ir(t2)), tail(pswap))
+    t3 = (
+        xa_air_m4b_tramp_shani_ir(t2)
+        if (al_truthy(uses_jit_p) or al_truthy(xa_obj_x64_shani_needed_p(lmod, rt_mod)))
+        else t2
+    )
+    cstubs = (
+        None
+        if (link_mode is None)
+        else xa_obj_x64_compact_stubs(xa_air_rt_compact_all_alts(), xa_air_mod_funcs(rt_mod), None)
+    )
+    tramp_ir0 = xa_append_fast(reverse(t3), xa_append_fast(cstubs, tail(pswap)))
     tramp_ir = (
         xa_append_fast(tramp_ir0, xa_rt_ffi_bmi2_x64_ir())
         if ((not al_truthy(win64_p)) and al_truthy(xa_rt_ffi_bmi2_needed_p_fns(xa_air_mod_funcs(rt_mod))))
         else tramp_ir0
     )
-    exp_ir = xa_be_x64_emit_export_c_tramps_td(
-        exps,
-        lib_pfx,
-        tgt_desc,
-        fn_lbl_map,
-        lib_p,
-        xa_air_mod_funcs(lmod),
-        u_irs
-    )
-    cb_ir = xa_be_x64_emit_callback_tramps(xa_obj_norm_cbs_for_x64_loop(cbs, None), tgt_desc, fn_lbl_map)
     sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
     cb_enter_ir = (
         xa_obj_x64_standalone_cb_enter_ir((tc_r15_p if al_truthy(tc_r15_p) else win64_p))
@@ -845,8 +983,25 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
     ur = xa_obj_a64_compile_fns_nhr(xa_air_mod_funcs(lmod), fn_lbl_map, data_map, cmod1, ra_tgt, xa_be_a64_user_nhr_fns(xa_air_mod_funcs(lmod), cmod1), None)
     cmod2 = head(ur)
     u_irs = tail(ur)
-    extra_roots = xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for(cmod2, lib_p, has_ffi, bclo_flbls)))
-    rt_pr = xa_air_rt_shaken_mod_and_lbl_map_opts(tgt_desc, lmod, extra_roots, None)
+    exp_idx = (
+        xa_be_a64_leaf_index(xa_air_mod_funcs(lmod), u_irs, {})
+        if (al_truthy(lib_p) and pairp(exps))
+        else None
+    )
+    exp_ir = xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, xa_be_a64_use_lse_p(cmod0), None)
+    cb_ir = xa_be_a64_emit_callback_tramps_lse(cbs, lib_p, tgt_desc, fn_lbl_map, xa_be_a64_use_lse_p(cmod0))
+    link_mode = (
+        None
+        if al_truthy(uses_jit_p)
+        else (sym("compact-lib") if al_truthy(lib_p) else sym("compact"))
+    )
+    ir_refs = (
+        xa_obj_a64_irs_rt_refs(cons(exp_ir, cons(cb_ir, u_irs)), {}, None)
+        if al_eq(link_mode, sym("compact-lib"))
+        else None
+    )
+    extra_roots = xa_obj_a64_jit_roots(uses_jit_p, xa_obj_a64_darwin_main_roots(apple_p, lib_p, xa_obj_rt_roots_for_opts(cmod2, lib_p, has_ffi, al_eq(link_mode, sym("compact-lib")), ir_refs, bclo_flbls)))
+    rt_pr = xa_air_rt_shaken_mod_and_lbl_map_mode(tgt_desc, lmod, extra_roots, None, link_mode)
     rt_mod = head(rt_pr)
     rt_lbl_map = tail(rt_pr)
     bclo_refs1 = xa_be_a64_merge_bclos(bclo_refs0, xa_air_rt_collect_bclo_refs(rt_mod, cmod0))
@@ -864,17 +1019,15 @@ def xa_obj_a64_build_ir(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pf
         if al_truthy(uses_jit_p)
         else xa_be_a64_merge_bclos(bclo_refs1, xa_air_rt_collect_bclo_refs(None, modf))
     )
+    cstubs = (
+        None
+        if (link_mode is None)
+        else xa_obj_a64_compact_stubs(xa_air_rt_compact_all_alts(), xa_air_mod_funcs(rt_mod), None)
+    )
     tramp_ir = xa_append_fast(
         xa_obj_a64_rt_tramps((apple_p if al_truthy(apple_p) else xa_tgt_android_p(tgt_desc)), (lib_p if al_truthy(lib_p) else has_ffi)),
-        tail(pswap)
+        xa_append_fast(cstubs, tail(pswap))
     )
-    exp_idx = (
-        xa_be_a64_leaf_index(xa_air_mod_funcs(lmod), u_irs, {})
-        if (al_truthy(lib_p) and pairp(exps))
-        else None
-    )
-    exp_ir = xa_obj_a64_emit_tramps_indexed(exps, lib_pfx, tgt_desc, fn_lbl_map, lib_p, exp_idx, xa_be_a64_use_lse_p(cmod0), None)
-    cb_ir = xa_be_a64_emit_callback_tramps_lse(cbs, lib_p, tgt_desc, fn_lbl_map, xa_be_a64_use_lse_p(cmod0))
     sa_p = xa_obj_sa_anchor_p(lib_p, exps, cbs)
     main_ir0 = (None if al_truthy(lib_p) else (xa_be_a64_emit_darwin_main_sized(xa_obj_pick_entry_lbl(fn_lbl_map), tgt_desc, nursery_bytes) if al_truthy(apple_p) else xa_be_a64_emit_linux_c_main(xa_obj_pick_entry_lbl(fn_lbl_map), nursery_bytes)))
     entry_ir = (xa_be_a64_emit_lib_lifecycle_wrappers(lib_pfx) if al_truthy(lib_p) else (xa_obj_a64_sa_anchor_main(main_ir0) if al_truthy(sa_p) else main_ir0))

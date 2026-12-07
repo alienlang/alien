@@ -1596,18 +1596,6 @@ def xan_pure_builtin_p(op):
         return True
     elif al_equal(__xar_case_k, sym("vec-get-or")):
         return True
-    elif al_equal(__xar_case_k, sym("vec-append")):
-        return True
-    elif al_equal(__xar_case_k, sym("vec-push")):
-        return True
-    elif al_equal(__xar_case_k, sym("vec-sub")):
-        return True
-    elif al_equal(__xar_case_k, sym("vec-take")):
-        return True
-    elif al_equal(__xar_case_k, sym("vec-drop")):
-        return True
-    elif al_equal(__xar_case_k, sym("vec-tail")):
-        return True
     elif al_equal(__xar_case_k, sym("pvec-empty")):
         return True
     elif al_equal(__xar_case_k, sym("pvec-len")):
@@ -1757,7 +1745,7 @@ def xan_reserved_op_p(sym_2):
                     else (
                         True
                         if al_eq(sym_2, sym("u8-vec-copy-str"))
-                        else (lambda __xar_k: (True if al_equal(__xar_k, sym("bytes-u16-at")) or al_equal(__xar_k, sym("bytes-u56-at")) or al_equal(__xar_k, sym("bytes-u16be-at")) or al_equal(__xar_k, sym("bytes-u32be-at")) or al_equal(__xar_k, sym("fxmulhi")) or al_equal(__xar_k, sym("strbuf-push-u16!")) or al_equal(__xar_k, sym("strbuf-push-u32!")) or al_equal(__xar_k, sym("strbuf-push-u56!")) or al_equal(__xar_k, sym("strbuf-push-u64!")) or al_equal(__xar_k, sym("bytes-f64-at")) or al_equal(__xar_k, sym("bytes-f32-at")) or al_equal(__xar_k, sym("bytes-f64be-at")) or al_equal(__xar_k, sym("bytes-ascii-upcase")) or al_equal(__xar_k, sym("bytes-ascii-downcase")) or al_equal(__xar_k, sym("bytes-xxh32")) or al_equal(__xar_k, sym("bytes-xxh64")) or al_equal(__xar_k, sym("bytes-xxh64-low")) or al_equal(__xar_k, sym("strbuf-push-f64!")) or al_equal(__xar_k, sym("strbuf-push-f32!")) or al_equal(__xar_k, sym("vec-make")) or al_equal(__xar_k, sym("f64->bits")) or al_equal(__xar_k, sym("bits->f64")) else None))(sym_2)
+                        else (lambda __xar_k: (True if al_equal(__xar_k, sym("bytes-u16-at")) or al_equal(__xar_k, sym("bytes-u56-at")) or al_equal(__xar_k, sym("bytes-u16be-at")) or al_equal(__xar_k, sym("bytes-u32be-at")) or al_equal(__xar_k, sym("fxmulhi")) or al_equal(__xar_k, sym("strbuf-push-u16!")) or al_equal(__xar_k, sym("strbuf-push-u32!")) or al_equal(__xar_k, sym("strbuf-push-u56!")) or al_equal(__xar_k, sym("strbuf-push-u64!")) or al_equal(__xar_k, sym("bytes-f64-at")) or al_equal(__xar_k, sym("bytes-f32-at")) or al_equal(__xar_k, sym("bytes-f64be-at")) or al_equal(__xar_k, sym("bytes-ascii-upcase")) or al_equal(__xar_k, sym("bytes-ascii-downcase")) or al_equal(__xar_k, sym("bytes-xxh32")) or al_equal(__xar_k, sym("bytes-xxh64")) or al_equal(__xar_k, sym("bytes-xxh64-low")) or al_equal(__xar_k, sym("strbuf-push-f64!")) or al_equal(__xar_k, sym("strbuf-push-f32!")) or al_equal(__xar_k, sym("vec-make")) or al_equal(__xar_k, sym("f64->bits")) or al_equal(__xar_k, sym("bits->f64")) or al_equal(__xar_k, sym("i64-popcnt")) or al_equal(__xar_k, sym("i64-ctz")) or al_equal(__xar_k, sym("i64-clz")) else None))(sym_2)
                     )
                 )
             )

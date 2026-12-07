@@ -131,6 +131,18 @@ func init() {
 	xaeDefB(xaeBBitsToF64, "bits->f64", bitsToF64, any)
 }
 
+func init() {
+	xaeDefB(xaeBI64Popcnt, "i64-popcnt", i64Popcnt, any)
+}
+
+func init() {
+	xaeDefB(xaeBI64Ctz, "i64-ctz", i64Ctz, any)
+}
+
+func init() {
+	xaeDefB(xaeBI64Clz, "i64-clz", i64Clz, any)
+}
+
 // XXH32, exact XXH64 or XXH64 low word (`mode` h32, h64 or low) of bytes start..end-1 of a string. The native
 // builtin checks the string, then the three exact integers, then 0 <= start <= end <= (len s), so it raises the
 // compiled-code errors ("Expected string", "Expected integer", "Index out of bounds") in the compiled order.
@@ -177,6 +189,9 @@ func xaeWordRegBuiltins(m XaeSymMap) XaeSymMap {
 			alSym("strbuf-push-f32!"),
 			alSym("f64->bits"),
 			alSym("bits->f64"),
+			alSym("i64-popcnt"),
+			alSym("i64-ctz"),
+			alSym("i64-clz"),
 		},
 	)
 }
@@ -231,6 +246,12 @@ func xaeDispatchWord(bname any, argVals any, genv any) any {
 		return xaeBF64ToBits(argVals, genv)
 	case alSym("bits->f64"):
 		return xaeBBitsToF64(argVals, genv)
+	case alSym("i64-popcnt"):
+		return xaeBI64Popcnt(argVals, genv)
+	case alSym("i64-ctz"):
+		return xaeBI64Ctz(argVals, genv)
+	case alSym("i64-clz"):
+		return xaeBI64Clz(argVals, genv)
 	default:
 		return xaeRaise(alCat("Unknown builtin: ", alStr(bname)))
 	}

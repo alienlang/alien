@@ -1686,7 +1686,7 @@ function xaBuiltinInfoS(name) {
   }
 }
 
-/** Builtin table partition (`v*`): boxed polymorphic vector primitives and family-polymorphic vector ops. */
+/** Builtin table partition (`v*`): boxed polymorphic vector primitives. */
 function xaBuiltinInfoV(name) {
   if (al_equal(name, "vec")) {
     return [-1n, "rt_b_vec", "rt_clo_vec"];
@@ -1698,18 +1698,6 @@ function xaBuiltinInfoV(name) {
     return [1n, "rt_b_vec_len", "rt_clo_vec_len"];
   } else if (al_equal(name, "vecp")) {
     return [1n, "rt_b_vecp", "rt_clo_vecp"];
-  } else if (al_equal(name, "vec-append")) {
-    return [2n, "rt_b_vecx_append", "rt_clo_vecx_append"];
-  } else if (al_equal(name, "vec-push")) {
-    return [2n, "rt_b_vecx_push", "rt_clo_vecx_push"];
-  } else if (al_equal(name, "vec-sub")) {
-    return [3n, "rt_b_vecx_sub", "rt_clo_vecx_sub"];
-  } else if (al_equal(name, "vec-take")) {
-    return [2n, "rt_b_vecx_take", "rt_clo_vecx_take"];
-  } else if (al_equal(name, "vec-drop")) {
-    return [2n, "rt_b_vecx_drop", "rt_clo_vecx_drop"];
-  } else if (al_equal(name, "vec-tail")) {
-    return [1n, "rt_b_vecx_tail", "rt_clo_vecx_tail"];
   } else {
     return xaWordBuiltinInfo(name);
   }
@@ -1780,6 +1768,12 @@ function xaBuiltinInfoI(name) {
     return [4n, "rt_b_i64_vec_ntt", "rt_clo_i64_vec_ntt"];
   } else if (al_equal(name, "i64-vec-pqmul")) {
     return [4n, "rt_b_i64_vec_pqmul", "rt_clo_i64_vec_pqmul"];
+  } else if (al_equal(name, "i64-popcnt")) {
+    return [1n, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
+  } else if (al_equal(name, "i64-ctz")) {
+    return [1n, "rt_b_i64_ctz", "rt_clo_i64_ctz"];
+  } else if (al_equal(name, "i64-clz")) {
+    return [1n, "rt_b_i64_clz", "rt_clo_i64_clz"];
   } else {
     return xaBuiltinInfoI32(name);
   }
@@ -3264,7 +3258,6 @@ function xaNormTypeValidateApp(expr, intarg, rem, stbl, isstypes, tpset, allow_a
 function xaNormTypeValidateRec(expr, intarg, rem, stbl, isstypes, tpset, allow_alltp, partial, pending) {
   const pr = xaRecParse(expr);
   const rv = xaRecPRow(pr);
-  const _l = xaVlinCheckRecordFields(xaRecRawFieldTypes(expr));
   if (((!(intarg === null)) && al_truthy(xaRecUniqueP(expr)))) {
     throw new Error("Type error: uniqueness annotation ! is only allowed at top level");
   } else if (((!(rv === null)) &&
@@ -3435,7 +3428,6 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
     const pr = xaVecnParse(typ);
     return xaVecnDesc(nth(0n, pr), xaVecnNormLen(pr, typ, stbl, isstypes, tpset, allow_alltp));
   } else if (al_truthy(xaRecTypeP(typ))) {
-    const _l = xaVlinCheckRecordFields(xaRecRawFieldTypes(typ));
     return xaRecCode(typ, [stbl, isstypes, tpset, allow_alltp]);
   } else if (al_truthy(xaTypeIsUniqueP(typ))) {
     return xaTypeUniqueBase(typ);
@@ -3851,7 +3843,7 @@ function xaTypBuiltinRetFix(hname, argc) {
       return 0n;
     }
   } else if (al_equal(argc, 1n)) {
-    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc"))) {
+    if (al_truthy(xaStrIn(hname, "fx-", "string-length", "char-code", "length", "vec-len", "len", "map-len", "pvec-len", "slice-len", "f64-vec-len", "i64-vec-len", "f32-vec-len", "i32-vec-len", "u8-vec-len", "u8-vec-sum", "strbuf-len", "ffi-alloc-buf", "ffi-secret-alloc", "i64-popcnt", "i64-ctz", "i64-clz"))) {
       return 1n;
     } else {
       return 0n;

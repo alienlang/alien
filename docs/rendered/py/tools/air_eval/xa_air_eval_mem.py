@@ -2620,6 +2620,12 @@ def xaire_packed_rt_spec(rname: str):
             return cons(1, f64_to_bits)
         case "rt_b_bits_to_f64":
             return cons(1, bits_to_f64)
+        case "rt_b_i64_popcnt":
+            return cons(1, i64_popcnt)
+        case "rt_b_i64_ctz":
+            return cons(1, i64_ctz)
+        case "rt_b_i64_clz":
+            return cons(1, i64_clz)
         case _:
             return None
 
