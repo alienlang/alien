@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 42 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 43 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -114,6 +114,40 @@ function xaBeA64ParcopyMixedSelftest() {
 /** Peephole a single `and-bm x9, x10, #1; cmp x9, #0` test followed by `tail` (and a `.Lc0` flag-dead exit). */
 function xaBeA64Cmp0TstCase(tail_2) {
   return xaBeA64Peephole(append([[sym("lbl"), "cmp0_fn"], [sym("and-bm"), 9n, 10n, 0n, 0n], [sym("cmp-i"), 9n, 0n]], tail_2));
+}
+
+/**
+ * Regression: the forward pass drops label 34's repeated `cmp x9, x23` (its only edge already set those flags), so
+ * the backward pass must keep `lsl + cmp + b.le 34` unfused: a swapped `cmp-r-lsl` would invert what 34's reader sees.
+ */
+function xaBeA64ShcmpReuseSelftest() {
+  const out = xaBeA64Peephole(
+    [
+      [sym("lbl"), "shcmp_reuse"],
+      [sym("ldur-x"), 4n, 19n, 3n],
+      [sym("ubfm"), 9n, 4n, 61n, 60n],
+      [sym("cmp-r"), 9n, 23n],
+      [sym("bcond"), "le", 34n],
+      [sym("movn"), 0n, 63n, 0n],
+      [sym("b"), 44n],
+      [sym("lbl"), 34n],
+      [sym("cmp-r"), 9n, 23n],
+      [sym("bcond"), "lt", 35n],
+      [sym("movn"), 0n, 31n, 0n],
+      [sym("b"), 44n],
+      [sym("lbl"), 35n],
+      [sym("movz"), 0n, 8n, 0n],
+      [sym("lbl"), 44n],
+      [sym("ret")]
+    ]
+  );
+  if (((!(al_truthy(xaBeA64IrHasOpP(out, sym("cmp-r-lsl"))))) &&
+    al_truthy(xaBeA64IrHasExactOpP(out, [sym("cmp-r"), 9n, 23n])) &&
+    al_truthy(xaBeA64IrHasExactOpP(out, [sym("bcond"), "le", 34n])))) {
+    return true;
+  } else {
+    throw new Error(("a64 shifted-compare flag-reuse selftest failed: " + formatSexp(out)));
+  }
 }
 
 /**
@@ -1653,6 +1687,7 @@ function xaBeA64Selftest() {
     al_truthy(xaBeA64R2CodegenSelftest()) &&
     al_truthy(xaBeA64R3CodegenSelftest()) &&
     al_truthy(xaBeA64Cmp0TstSelftest()) &&
+    al_truthy(xaBeA64ShcmpReuseSelftest()) &&
     al_truthy(xaBeA64R12Selftest()) &&
     (head(badChk) === null) &&
     (head(badBig) === null) &&

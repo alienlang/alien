@@ -297,8 +297,8 @@ function xatCheckP17b(cliBin, comp, td) {
             cliBin("--verify", "--file", lpVok, "--json"),
             "\"ok\":true"(
               "\"stage\":\"verify\"",
-              "\"contracts\":1",
-              "\"theorems\":1",
+              "\"contracts\":1,",
+              "\"theorems\":1,",
               "\"sorry\":0",
               "\"lean_exit\":0"
             ),
