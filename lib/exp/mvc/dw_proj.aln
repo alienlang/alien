@@ -208,22 +208,26 @@
       (let ((pk (dbt/dbrow-pk (car rs))))
         (page-max-pk-dw (cdr rs) (if (fx> pk mx) pk mx)))))
 
-  ;; Paginate raw-snap rows (4096/page) into dst shadow DbSnap.
+  ;; Lowest AlienDB row key: row PKs span the whole 61-bit fixnum domain (negative or above 2^52 - 1 included),
+  ;; so the shadow snapshot sees the same rows the CDC projection (mvc-dw-project-ops) forwards.
+  (def- PK-SCAN-MIN () -> i64 (fx- -1152921504606846975 1))
+  ;; Highest AlienDB row key (2^60 - 1).
+  (def- PK-SCAN-MAX () -> i64 1152921504606846975)
+
+  ;; Paginate raw-snap rows (4096/page, every 61-bit row key) into dst shadow DbSnap.
   (def- project-snap-paged ((raw-snap st/DbSnap) (tid i64) (lo-pk i64) (dst st/DbSnap)
                             (proj DwProjectionSpec) (consent-lookup (fn (i64) i64))
                             (erased-lookup (fn (i64) bool))) -> (res/Result st/DbSnap str)
-    (if (fx> lo-pk (pol/PRIVACY-MAX-ID))
-      (res/Ok dst)
-      (let ((page (st/db-pk-range raw-snap tid lo-pk (pol/PRIVACY-MAX-ID) 4096)))
-        (if (null page)
-          (res/Ok dst)
-          (match (project-snap-rows-loop dst proj page consent-lookup erased-lookup)
-            ((res/Err e) (res/Err e))
-            ((res/Ok dst1)
-             (if (fx< (len page) 4096)
+    (let ((page (st/db-pk-range raw-snap tid lo-pk (PK-SCAN-MAX) 4096)))
+      (if (null page)
+        (res/Ok dst)
+        (match (project-snap-rows-loop dst proj page consent-lookup erased-lookup)
+          ((res/Err e) (res/Err e))
+          ((res/Ok dst1)
+           (let ((mx (page-max-pk-dw page lo-pk)))
+             (if (or (fx< (len page) 4096) (fx>= mx (PK-SCAN-MAX)))
                (res/Ok dst1)
-               (project-snap-paged raw-snap tid (fx+ (page-max-pk-dw page lo-pk) 1)
-                                   dst1 proj consent-lookup erased-lookup))))))))
+               (project-snap-paged raw-snap tid (fx+ mx 1) dst1 proj consent-lookup erased-lookup))))))))
 
   ;; Build a fresh privacy-projected shadow DbSnap containing ONLY admitted columns and eligible rows.
   (def mvc-dw-project-snap ((raw-snap st/DbSnap) (proj DwProjectionSpec)
@@ -237,7 +241,7 @@
            (match (st/db-create-table s0 (dwprojectionspec-projected-schema proj))
              ((res/Err e) (res/Err (dbt/db-err-msg e)))
              ((res/Ok s1)
-              (project-snap-paged raw-snap tid 0 s1 proj consent-lookup erased-lookup))))))))
+              (project-snap-paged raw-snap tid (PK-SCAN-MIN) s1 proj consent-lookup erased-lookup))))))))
 
   ;; Project a list of OLTP TxnOps for table-id, turning erased/non-consented rows into TxnDel.
   (def- project-ops-loop ((ops (list st/TxnOp)) (proj DwProjectionSpec)
