@@ -2391,18 +2391,41 @@ def xa_acr_reactor_tcp_accept_routines():
                         ]
                     ],
                     [
-                        sym("let"),
-                        [[sym("rc"), sym("i64"), [sym("sys"), sym("accept4"), sym("lfd"), 0, 0, 526336]]],
+                        sym("let*"),
+                        [
+                            [
+                                sym("epp"),
+                                sym("i64"),
+                                [sym("if"), [sym("=="), sym("tmo_ms"), 0], 0, [sym("call"), "rt_acr_reactor_fdep_ptr", sym("lfd")]]
+                            ],
+                            [
+                                sym("tok"),
+                                sym("i64"),
+                                [
+                                    sym("if"),
+                                    [sym("u<"), sym("lfd"), 65536],
+                                    [
+                                        sym("+"),
+                                        [
+                                            sym("if"),
+                                            [sym("=="), sym("epp"), 0],
+                                            0,
+                                            [sym("zext"), sym("i64"), [sym("load-acq"), sym("i32"), [sym("i64->ptr"), sym("epp")], 0]]
+                                        ],
+                                        1
+                                    ],
+                                    0
+                                ]
+                            ],
+                            [sym("rc"), sym("i64"), [sym("sys"), sym("accept4"), sym("lfd"), 0, 0, 526336]],
+                            [sym("wdl"), sym("i64"), -1]
+                        ],
                         [sym("if"), [sym("=="), sym("rc"), -4], [sym("continue")]],
                         [
                             sym("if"),
                             [sym("or"), [sym("!="), sym("rc"), -11], [sym("=="), sym("tmo_ms"), 0]],
                             [sym("ret"), sym("rc")]
-                        ]
-                    ],
-                    [
-                        sym("let"),
-                        [[sym("wdl"), sym("i64"), -1]],
+                        ],
                         [
                             sym("if"),
                             [sym(">"), sym("tmo_ms"), 0],
@@ -2421,7 +2444,15 @@ def xa_acr_reactor_tcp_accept_routines():
                                 [sym("and"), [sym(">"), sym("tmo_ms"), 0], [sym("<"), sym("wdl"), 0]],
                                 [
                                     sym("<="),
-                                    [sym("call"), "rt_acr_reactor_wait_fd_dl", sym("lfd"), 1, sym("wdl"), [sym("+"), sym("lh"), 1]],
+                                    [
+                                        sym("call"),
+                                        "rt_acr_reactor_wait_fd_tok",
+                                        sym("lfd"),
+                                        1,
+                                        sym("wdl"),
+                                        [sym("+"), sym("lh"), 1],
+                                        sym("tok")
+                                    ],
                                     0
                                 ]
                             ],

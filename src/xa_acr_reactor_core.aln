@@ -430,7 +430,7 @@
 
     ;; Return the address of fd's 32-bit readiness epoch (+4 of its acr_reactor_fdst record), bumped under the shard lock by every dispatched
     ;; IN/ERR/HUP edge of its edge-triggered registration (0 when out of range or before reactor init).
-    ;; rt_acr_tcp_read pairs it with a drain token to skip the EAGAIN recvfrom of a drained socket.
+    ;; Read uses the epoch to skip recvfrom after a drain; accept uses it to detect an edge raced by a peer.
     (routine "rt_acr_reactor_fdep_ptr" ((fd i64)) -> (i64)
       (attrs noguard)
       (if (or (< fd 0) (>= fd 65536)) (ret 0))
@@ -1277,8 +1277,7 @@
       (if (< fd 0) (ret -9))
       (tailcall "rt_acr_reactor_wait_impl" fd events_mask (if (< dl_ns 0) 0 dl_ns) close_key 0 1))
 
-    ;; rt_acr_reactor_wait_fd_dl carrying a nonzero drain token dtok (see rt_acr_reactor_wait_park): parks only
-    ;; while fd's readiness epoch still equals the one seen before the short read that emptied it.
+    ;; Like wait_fd_dl, but only park if the optional epoch token sampled before a drain or accept still matches.
     (routine "rt_acr_reactor_wait_fd_tok" ((fd i64) (events_mask i64) (dl_ns i64) (close_key i64) (dtok i64)) -> (i64)
       (attrs noguard)
       (if (< fd 0) (ret -9))
