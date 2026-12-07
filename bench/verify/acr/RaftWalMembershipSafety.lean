@@ -27,7 +27,8 @@
      `node-progress` (:1337, self-removal step-down), `node-tick` (:1429), `node-loop` (:1488),
      `drain-stale` (:1780), `await-reply` (:1787).
    - `lib/acr_raft_wire.aln`: `pack-append` (:12), `packed-from` / `-to` / `-term` / `-ok` /
-     `-match` / `-round` (:21-31), `min-election-ticks` (:40).
+     `-match` / `-round` (:21-31), `min-election-ticks` (:40), `min-election-ticks-for` (:43),
+     `election-stagger-for` (:45).
    - `lib/acr_ref.aln`: `acr-make-ref` (:11); `src/xa_acr_runtime.aln`: `acr_next_ref`
      (:215, initial `1`), `rt_acr_make_ref` (:1082, CAS loop saturating at `2^60 - 1`,
      `fix-word (shl next 3)`).
@@ -60,7 +61,8 @@
       (`two_change_split_brain`, `noPending_gate_split_brain`); `config-after-append` equals
       `recompute-config` after every accepted AppendEntries (`config_after_append_correct`); a
       removed leader steps down once its removal commits, a removed node never campaigns, and a
-      `RequestVote` arriving within five ticks of leader contact is dropped
+      `RequestVote` arriving within the lease of leader contact (five ticks in memory, nine for a
+      disk-backed replica) is dropped
       (`removed_leader_steps_down`, `removed_node_never_campaigns`, `disruptive_vote_ignored`).
    3. `PackedWireAndRef`: the packed reply is an exact bijection on its range with both words
       below `2^60` (`pack_roundtrip`), falls back to the full-width RPC exactly out of range
@@ -2649,7 +2651,8 @@ inductive Role where
   | leader
   deriving DecidableEq, Repr
 
-/-- The replica fields (`RaftNodeState` + `RaftNodeRt`) that the membership and election rules read. -/
+/-- The replica fields (`RaftNodeState` + `RaftNodeRt`) that the membership and election rules read;
+`store` records a disk-backed replica (a non-nil `raftnodert-store`), which uses wider election timers. -/
 structure Node where
   nid : Nat
   term : Nat
@@ -2662,10 +2665,19 @@ structure Node where
   lastTerm : Nat
   idle : Nat
   leaderIdle : Nat
+  store : Bool
   deriving DecidableEq, Repr
 
 /-- `min-election-ticks`, `lib/acr_raft_wire.aln:40`. -/
 def minElectionTicks : Nat := 6
+
+/-- `min-election-ticks-for`, `lib/acr_raft_wire.aln:43`: the §4.2.3 lease and the minimum election
+timeout, 10 ticks for a disk-backed replica and `min-election-ticks` in memory. -/
+def minElectionTicksFor (store : Bool) : Nat := if store then 10 else minElectionTicks
+
+/-- `election-stagger-for`, `lib/acr_raft_wire.aln:45`: the per-slot election stagger, 4 ticks for a
+disk-backed replica and 2 in memory. -/
+def electionStaggerFor (store : Bool) : Nat := if store then 4 else 2
 
 /-- The self-removal step of `node-progress` (`lib/acr_raft.aln:1337`): a leader that is no longer a
 voter steps down once its removal entry is committed. -/
@@ -2675,8 +2687,8 @@ def stepDownIfRemoved (nd : Node) : Node :=
   else nd
 
 /-- `election-ticks`, `lib/acr_raft.aln:233`. -/
-def electionTicks (nid term n : Nat) : Nat :=
-  minElectionTicks + 2 * ((nid + 3 * term) % (if 0 < n then n else 1))
+def electionTicks (store : Bool) (nid term n : Nat) : Nat :=
+  minElectionTicksFor store + electionStaggerFor store * ((nid + 3 * term) % (if 0 < n then n else 1))
 
 /-- `start-election`, `lib/acr_raft.aln:962` (state part). -/
 def startElection (nd : Node) : Node :=
@@ -2700,7 +2712,7 @@ def tick (nd : Node) : Node × TickOut :=
         else bumpIdle nd.leaderIdle) }, .heartbeat)
   | _ =>
     if vHas nd.voters nd.nid = false then ({ nd with leaderIdle := bumpIdle nd.leaderIdle }, .quiet)
-    else if electionTicks nd.nid nd.term nd.voters.length ≤ nd.idle + 1 then
+    else if electionTicks nd.store nd.nid nd.term nd.voters.length ≤ nd.idle + 1 then
       (startElection { nd with leaderIdle := bumpIdle nd.leaderIdle }, .election)
     else ({ nd with leaderIdle := bumpIdle nd.leaderIdle, idle := nd.idle + 1 }, .quiet)
 
@@ -2726,9 +2738,9 @@ def requestVote (nd : Node) (cand term lastTerm lastIdx : Nat) : Node × Bool :=
     else (s1, false)
 
 /-- The `RpcVoteReq` arm of `node-handle-rpc` (`lib/acr_raft.aln:1097`): ignored while
-`leader-idle < min-election-ticks`; otherwise evaluated and answered with `RpcVoteResp`. -/
+`leader-idle < min-election-ticks-for store`; otherwise evaluated and answered with `RpcVoteResp`. -/
 def onVoteReq (nd : Node) (frm term lastIdx lastTerm : Nat) : Node × Option (Nat × Bool) :=
-  if nd.leaderIdle < minElectionTicks then (nd, none)
+  if nd.leaderIdle < minElectionTicksFor nd.store then (nd, none)
   else
     ((if (requestVote nd frm term lastTerm lastIdx).2 then
         { (requestVote nd frm term lastTerm lastIdx).1 with idle := 0 }
@@ -2764,30 +2776,32 @@ theorem removed_node_never_campaigns (nd : Node) (hr : nd.role ≠ .leader)
   | follower => simp [tick, h, hrm]
   | candidate => simp [tick, h, hrm]
 
-/-- Election timeouts are at least `min-election-ticks` and at most `6 + 2 (n - 1)` ticks. -/
-theorem election_ticks_bounds (nid term n : Nat) (hn : 0 < n) :
-    minElectionTicks ≤ electionTicks nid term n ∧ electionTicks nid term n ≤ 6 + 2 * (n - 1) := by
+/-- Election timeouts are at least `min-election-ticks-for store` and at most `n - 1` staggers more:
+`[6, 6 + 2 (n - 1)]` ticks in memory and `[10, 10 + 4 (n - 1)]` for a disk-backed replica. -/
+theorem election_ticks_bounds (store : Bool) (nid term n : Nat) (hn : 0 < n) :
+    minElectionTicksFor store ≤ electionTicks store nid term n ∧
+      electionTicks store nid term n ≤ minElectionTicksFor store + electionStaggerFor store * (n - 1) := by
   have := Nat.mod_lt (nid + 3 * term) hn
-  simp only [electionTicks, minElectionTicks, hn, ↓reduceIte]
-  omega
+  cases store <;> simp only [electionTicks, minElectionTicksFor, electionStaggerFor, minElectionTicks, hn,
+    Bool.false_eq_true, ↓reduceIte] <;> omega
 
-/-- **§4.2.3 lease guard.** While `leader-idle < 6`, a `RequestVote` of any term is dropped: no term
-change, no vote, no reply. -/
+/-- **§4.2.3 lease guard.** While `leader-idle < min-election-ticks-for store` (6, or 10 for a
+disk-backed replica), a `RequestVote` of any term is dropped: no term change, no vote, no reply. -/
 theorem lease_guard_rejects (nd : Node) (frm term lastIdx lastTerm : Nat)
-    (h : nd.leaderIdle < minElectionTicks) : onVoteReq nd frm term lastIdx lastTerm = (nd, none) := by
+    (h : nd.leaderIdle < minElectionTicksFor nd.store) : onVoteReq nd frm term lastIdx lastTerm = (nd, none) := by
   simp [onVoteReq, h]
 
 /-- Past the lease the request is evaluated by `raft-request-vote` and answered. -/
 theorem lease_open_evaluates (nd : Node) (frm term lastIdx lastTerm : Nat)
-    (h : minElectionTicks ≤ nd.leaderIdle) :
+    (h : minElectionTicksFor nd.store ≤ nd.leaderIdle) :
     (onVoteReq nd frm term lastIdx lastTerm).2 =
       some ((requestVote nd frm term lastTerm lastIdx).1.term, (requestVote nd frm term lastTerm lastIdx).2) := by
-  have : ¬ nd.leaderIdle < minElectionTicks := by omega
+  have : ¬ nd.leaderIdle < minElectionTicksFor nd.store := by omega
   simp [onVoteReq, this]
 
-/-- A restarted replica (`leader-idle := min-election-ticks`, `node-restart`) can vote at once. -/
+/-- A restarted replica (`leader-idle := min-election-ticks-for store`, `node-restart`) can vote at once. -/
 theorem restarted_can_vote (nd : Node) (frm term lastIdx lastTerm : Nat) :
-    (onVoteReq { nd with leaderIdle := minElectionTicks } frm term lastIdx lastTerm).2 ≠ none := by
+    (onVoteReq { nd with leaderIdle := minElectionTicksFor nd.store } frm term lastIdx lastTerm).2 ≠ none := by
   simp [onVoteReq]
 
 /-- Ticks of a follower or candidate. -/
@@ -2795,26 +2809,31 @@ def ticks : Nat → Node → Node
   | 0, nd => nd
   | k + 1, nd => ticks k (tick nd).1
 
-/-- **Leader contact holds the lease for five ticks.** After an AppendEntries from the current
-leader, a follower or candidate that ticks `k < 6` more times without new contact has
-`leader-idle = k`, starts no election, and keeps its term, vote and role. -/
-theorem ticks_after_contact (nd : Node) (hr : nd.role ≠ .leader) (k : Nat) (hk : k < minElectionTicks) :
+/-- **Leader contact holds the lease** (five ticks in memory, nine for a disk-backed replica). After an
+AppendEntries from the current leader, a follower or candidate that ticks `k < min-election-ticks-for store`
+more times without new contact has `leader-idle = k`, starts no election, and keeps its term, vote, role
+and storage. -/
+theorem ticks_after_contact (nd : Node) (hr : nd.role ≠ .leader) (k : Nat) (hk : k < minElectionTicksFor nd.store) :
     (ticks k (resetLeaderContact nd)).leaderIdle = k ∧
     (ticks k (resetLeaderContact nd)).term = nd.term ∧ (ticks k (resetLeaderContact nd)).vf = nd.vf ∧
-    (ticks k (resetLeaderContact nd)).role = nd.role := by
-  have key : ∀ j (m : Node), m.role ≠ .leader → m.leaderIdle + j < minElectionTicks →
+    (ticks k (resetLeaderContact nd)).role = nd.role ∧ (ticks k (resetLeaderContact nd)).store = nd.store := by
+  have key : ∀ j (m : Node), m.role ≠ .leader → m.leaderIdle + j < minElectionTicksFor m.store →
       m.idle ≤ m.leaderIdle →
       (ticks j m).leaderIdle = m.leaderIdle + j ∧
-      (ticks j m).term = m.term ∧ (ticks j m).vf = m.vf ∧ (ticks j m).role = m.role := by
+      (ticks j m).term = m.term ∧ (ticks j m).vf = m.vf ∧ (ticks j m).role = m.role ∧
+      (ticks j m).store = m.store := by
     intro j
     induction j with
     | zero => intro m _ _ _; simp [ticks]
     | succ j ih =>
       intro m hr hj hi
+      have hmin : minElectionTicksFor m.store ≤ 10 := by
+        unfold minElectionTicksFor minElectionTicks; split <;> omega
+      have hel : minElectionTicksFor m.store ≤ electionTicks m.store m.nid m.term m.voters.length := by
+        simp only [electionTicks]; exact Nat.le_add_right _ _
       have hl : bumpIdle m.leaderIdle = m.leaderIdle + 1 := by
-        simp only [minElectionTicks] at hj; simp only [bumpIdle]; split <;> omega
-      have hne : ¬ electionTicks m.nid m.term m.voters.length ≤ m.idle + 1 := by
-        simp only [electionTicks, minElectionTicks] at hj ⊢; omega
+        simp only [bumpIdle]; split <;> omega
+      have hne : ¬ electionTicks m.store m.nid m.term m.voters.length ≤ m.idle + 1 := by omega
       have ht : ∃ i, i ≤ m.leaderIdle + 1 ∧
           (tick m).1 = { m with leaderIdle := m.leaderIdle + 1, idle := i } := by
         cases hrole : m.role with
@@ -2833,22 +2852,23 @@ theorem ticks_after_contact (nd : Node) (hr : nd.role ≠ .leader) (k : Nat) (hk
       have := ih (tick m).1 (by rw [ht]; exact hr) (by rw [ht]; simp only; omega)
         (by rw [ht]; simp only; omega)
       simp only [ticks]; rw [ht] at this ⊢; simp only at this ⊢
-      obtain ⟨a1, a2, a3, a4⟩ := this
-      exact ⟨by omega, a2, a3, a4⟩
+      obtain ⟨a1, a2, a3, a4, a5⟩ := this
+      exact ⟨by omega, a2, a3, a4, a5⟩
   have := key k (resetLeaderContact nd) (by simp [resetLeaderContact]; exact hr)
     (by simp [resetLeaderContact]; exact hk) (by simp [resetLeaderContact])
   simpa [resetLeaderContact] using this
 
 /-- **Disruption guard.** A removed or partitioned server that times out and sends `RequestVote`
-with any (higher) term to a replica that heard from the leader within the last five ticks changes
-nothing there: the term and vote stay, and no reply is sent. -/
+with any (higher) term to a replica that heard from the leader within its lease (the last five ticks
+in memory, nine for a disk-backed replica) changes nothing there: the term and vote stay, and no reply
+is sent. -/
 theorem disruptive_vote_ignored (nd : Node) (hr : nd.role ≠ .leader) (k : Nat)
-    (hk : k < minElectionTicks) (frm term lastIdx lastTerm : Nat) :
+    (hk : k < minElectionTicksFor nd.store) (frm term lastIdx lastTerm : Nat) :
     (onVoteReq (ticks k (resetLeaderContact nd)) frm term lastIdx lastTerm).2 = none ∧
     (onVoteReq (ticks k (resetLeaderContact nd)) frm term lastIdx lastTerm).1.term = nd.term ∧
     (onVoteReq (ticks k (resetLeaderContact nd)) frm term lastIdx lastTerm).1.vf = nd.vf := by
-  obtain ⟨h1, h2, h3, -⟩ := ticks_after_contact nd hr k hk
-  rw [lease_guard_rejects _ _ _ _ _ (by rw [h1]; exact hk)]
+  obtain ⟨h1, h2, h3, -, h5⟩ := ticks_after_contact nd hr k hk
+  rw [lease_guard_rejects _ _ _ _ _ (by rw [h1, h5]; exact hk)]
   exact ⟨rfl, h2, h3⟩
 
 /-- A granted vote records the candidate and requires a log at least as up to date. -/
@@ -3675,25 +3695,28 @@ theorem wit_config_after_append_parity :
       recomputeConfig [0, 1, 2] st1 = ([1, 2, 3], 3) ∧ recomputeConfig [0, 1, 2] memCfg = ([0, 1, 2, 3], 2) := by
   refine ⟨_, _, rfl, by decide, by decide, by decide⟩
 
-/-- A follower of `{0, 1, 2}` in term 4. -/
-def nd0 : Node := ⟨1, 4, .follower, some 0, [0, 1, 2], 0, 5, 5, 4, 3, 9⟩
+/-- An in-memory follower of `{0, 1, 2}` in term 4. -/
+def nd0 : Node := ⟨1, 4, .follower, some 0, [0, 1, 2], 0, 5, 5, 4, 3, 9, false⟩
 
 /-- **§4.2.3 lease vote rejection trace.** After leader contact and three quiet ticks, a removed
 server's `RequestVote` with term 9 is dropped (term 4 and the vote stay, no reply); after six quiet
-ticks the lease has expired and the request is evaluated and granted at term 9. -/
+ticks the lease has expired and the request is evaluated and granted at term 9. The same replica backed
+by a store still drops it after six quiet ticks and grants it after ten. -/
 theorem wit_lease_vote_rejection :
     (ticks 3 (resetLeaderContact nd0)).leaderIdle = 3 ∧
     onVoteReq (ticks 3 (resetLeaderContact nd0)) 7 9 5 4 = (ticks 3 (resetLeaderContact nd0), none) ∧
     (ticks 6 (resetLeaderContact nd0)).leaderIdle = 6 ∧
-    (onVoteReq (ticks 6 (resetLeaderContact nd0)) 7 9 5 4).2 = some (9, true) := by
+    (onVoteReq (ticks 6 (resetLeaderContact nd0)) 7 9 5 4).2 = some (9, true) ∧
+    (onVoteReq (ticks 6 (resetLeaderContact { nd0 with store := true })) 7 9 5 4).2 = none ∧
+    (onVoteReq (ticks 10 (resetLeaderContact { nd0 with store := true })) 7 9 5 4).2 = some (9, true) := by
   decide
 
 /-- A removed leader of term 4 that committed its own removal steps down; a removed follower never
 campaigns. -/
 theorem wit_self_removal :
-    (stepDownIfRemoved ⟨3, 4, .leader, some 3, [0, 1, 2], 6, 6, 6, 4, 0, 0⟩).role = .follower ∧
-    (stepDownIfRemoved ⟨3, 4, .leader, some 3, [0, 1, 2], 6, 5, 6, 4, 0, 0⟩).role = .leader ∧
-    (ticks 20 ⟨3, 4, .follower, none, [0, 1, 2], 6, 6, 6, 4, 0, 0⟩).term = 4 := by
+    (stepDownIfRemoved ⟨3, 4, .leader, some 3, [0, 1, 2], 6, 6, 6, 4, 0, 0, false⟩).role = .follower ∧
+    (stepDownIfRemoved ⟨3, 4, .leader, some 3, [0, 1, 2], 6, 5, 6, 4, 0, 0, false⟩).role = .leader ∧
+    (ticks 20 ⟨3, 4, .follower, none, [0, 1, 2], 6, 6, 6, 4, 0, 0, true⟩).term = 4 := by
   decide
 
 /-- Single-step intersection on a concrete pair: majorities `{0, 1}` of `{0, 1, 2}` and

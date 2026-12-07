@@ -102,7 +102,15 @@
                         (lc (f64* 0.5 (dot3-m hx hy hz vx vy vz))))
                     (values (f64- 0.0 (f64+ lb lc)) lb lc))))))))))
 
-  ;; Scatters per-face normalized heat-gradient loads directly into rhs with zero values boxing on normal faces.
+  ;; Cold-path continuation for divergence handling extreme edge lengths or subnormal gradients, tail-calling back.
+  (def- divergence-cold ((p f64-vec) (tris i32-vec) (u f64-vec) (h i64) (nt i64) (a i64) (b i64) (c i64)
+                         (bx f64) (by f64) (bz f64) (cx f64) (cy f64) (cz f64) (ub f64) (uc f64)
+                         (rhs !f64-vec)) -> !f64-vec
+    (bind (la lb lc) (face-load-scaled bx by bz cx cy cz ub uc)
+      (let ((va (f64+ (f64-vec-ref rhs a) la)) (vb (f64+ (f64-vec-ref rhs b) lb)) (vc (f64+ (f64-vec-ref rhs c) lc)))
+        (divergence p tris u (fx+ h 3) nt (f64-vec-set (f64-vec-set (f64-vec-set rhs a va) b vb) c vc)))))
+
+  ;; Zero-call leaf scatter of per-face normalized heat-gradient loads into rhs (loop-pwf hoists writable check!).
   (def- divergence ((p f64-vec) (tris i32-vec) (u f64-vec) (h i64) (nt i64) (rhs !f64-vec)) -> !f64-vec
     (if (fx>= h nt) rhs
       (let* ((a (i32-vec-ref tris h)) (b (i32-vec-ref tris (fx+ h 1))) (c (i32-vec-ref tris (fx+ h 2)))
@@ -112,28 +120,26 @@
              (bx (f64- (f64-vec-ref p ib) ax)) (by (f64- (f64-vec-ref p (fx+ ib 1)) ay)) (bz (f64- (f64-vec-ref p (fx+ ib 2)) az))
              (cx (f64- (f64-vec-ref p ic) ax)) (cy (f64- (f64-vec-ref p (fx+ ic 1)) ay)) (cz (f64- (f64-vec-ref p (fx+ ic 2)) az))
              (nx (f64- (f64* by cz) (f64* bz cy))) (ny (f64- (f64* bz cx) (f64* bx cz))) (nz (f64- (f64* bx cy) (f64* by cx)))
-             (ln (norm3-m nx ny nz)))
-        (if (and (f64> ln 1.0e-250) (f64< ln 1.0e250))
-          (let* ((x (f64/ nx ln)) (y (f64/ ny ln)) (z (f64/ nz ln))
+             (ns (f64+ (f64+ (f64* nx nx) (f64* ny ny)) (f64* nz nz))))
+        (if (and (f64> ns 1.0e-300) (f64< ns 1.0e300))
+          (let* ((inv-ln (f64/ 1.0 (f64sqrt ns)))
+                 (x (f64* nx inv-ln)) (y (f64* ny inv-ln)) (z (f64* nz inv-ln))
                  (gx (f64- (f64* cy z) (f64* cz y))) (gy (f64- (f64* cz x) (f64* cx z))) (gz (f64- (f64* cx y) (f64* cy x)))
                  (hx (f64- (f64* y bz) (f64* z by))) (hy (f64- (f64* z bx) (f64* x bz))) (hz (f64- (f64* x by) (f64* y bx)))
                  (dx (f64+ (f64* ub gx) (f64* uc hx))) (dy (f64+ (f64* ub gy) (f64* uc hy))) (dz (f64+ (f64* ub gz) (f64* uc hz)))
-                 (mag (norm3-m dx dy dz)))
+                 (ms (f64+ (f64+ (f64* dx dx) (f64* dy dy)) (f64* dz dz))))
             (cond
-              ((and (f64> mag 1.0e-250) (f64< mag 1.0e250))
-               (let* ((vx (f64/ (f64- 0.0 dx) mag)) (vy (f64/ (f64- 0.0 dy) mag)) (vz (f64/ (f64- 0.0 dz) mag))
-                      (lb (f64* 0.5 (dot3-m gx gy gz vx vy vz)))
-                      (lc (f64* 0.5 (dot3-m hx hy hz vx vy vz)))
+              ((and (f64> ms 1.0e-300) (f64< ms 1.0e300))
+               (let* ((inv-m (f64/ -0.5 (f64sqrt ms)))
+                      (vx (f64* dx inv-m)) (vy (f64* dy inv-m)) (vz (f64* dz inv-m))
+                      (lb (dot3-m gx gy gz vx vy vz))
+                      (lc (dot3-m hx hy hz vx vy vz))
                       (la (f64- 0.0 (f64+ lb lc)))
                       (va (f64+ (f64-vec-ref rhs a) la)) (vb (f64+ (f64-vec-ref rhs b) lb)) (vc (f64+ (f64-vec-ref rhs c) lc)))
                  (divergence p tris u (fx+ h 3) nt (f64-vec-set (f64-vec-set (f64-vec-set rhs a va) b vb) c vc))))
               ((and (f64= ub 0.0) (f64= uc 0.0)) (divergence p tris u (fx+ h 3) nt rhs))
-              (t (bind (la lb lc) (face-load-scaled bx by bz cx cy cz ub uc)
-                   (let ((va (f64+ (f64-vec-ref rhs a) la)) (vb (f64+ (f64-vec-ref rhs b) lb)) (vc (f64+ (f64-vec-ref rhs c) lc)))
-                     (divergence p tris u (fx+ h 3) nt (f64-vec-set (f64-vec-set (f64-vec-set rhs a va) b vb) c vc)))))))
-          (bind (la lb lc) (face-load-scaled bx by bz cx cy cz ub uc)
-            (let ((va (f64+ (f64-vec-ref rhs a) la)) (vb (f64+ (f64-vec-ref rhs b) lb)) (vc (f64+ (f64-vec-ref rhs c) lc)))
-              (divergence p tris u (fx+ h 3) nt (f64-vec-set (f64-vec-set (f64-vec-set rhs a va) b vb) c vc))))))))
+              (t (divergence-cold p tris u h nt a b c bx by bz cx cy cz ub uc rhs))))
+          (divergence-cold p tris u h nt a b c bx by bz cx cy cz ub uc rhs)))))
 
   ;; Validates every boxed source before narrowing it to a packed index.
   (def- sources-valid? ((sources (vec int)) (n i64) (i i64)) -> bool
@@ -225,19 +231,22 @@
          (res/Err "ddg: invalid heat sources"))
         ((not (or auto (and (mesh/f64-finite? time) (f64> time 0.0)))) (res/Err "ddg: invalid heat time"))
         (t
-         (let* ((p (mesh/mesh-positions m)) (np (f64-vec-len p)) (pm (vec-max-abs p 0 np 0.0)))
-           (if (and (lap/ddg-limits-valid? lim) (fx> n 0) (<= n (lap/ddglimits-max-vertices lim))
-                    (fx= np (fx* 3 n)) (f64> pm 0.0) (f64< pm 1.0e-100) (mesh/f64-finite? pm))
-             (let* ((e (pow2-exp pm 0)) (ts (if auto 0.0 (mul-pow2 time (fx* 2 e)))))
-               (if (or auto (and (f64> ts 0.0) (mesh/f64-finite? ts)))
-                 (let ((ms (mesh/make-mesh (scale-vec-pow2 p e 0 np (f64-vec-make np 0.0)) (f64-vec-make 0 0.0)
-                                           (mesh/mesh-uvs m) (mesh/mesh-tris m) (i32-vec-make 0 0)
-                                           (mesh/mesh-tri-uvs m) (mesh/mesh-mats m))))
-                   (match (heat-run ms sources ts auto lim)
-                     ((res/Err err) (res/Err err))
-                     ((res/Ok d) (res/Ok (scale-vec-pow2 d (fx- 0 e) 0 n (f64-vec-make n 0.0))))))
-                 (heat-run m sources time auto lim)))
-             (heat-run m sources time auto lim)))))))
+         (let* ((p (mesh/mesh-positions m)) (np (f64-vec-len p)) (ss (f64-vec-dot p p)))
+           (if (and (f64> ss 1.0e-180) (f64< ss 1.0e180))
+             (heat-run m sources time auto lim)
+             (let ((pm (vec-max-abs p 0 np 0.0)))
+               (if (and (lap/ddg-limits-valid? lim) (fx> n 0) (<= n (lap/ddglimits-max-vertices lim))
+                        (fx= np (fx* 3 n)) (f64> pm 0.0) (f64< pm 1.0e-100) (mesh/f64-finite? pm))
+                 (let* ((e (pow2-exp pm 0)) (ts (if auto 0.0 (mul-pow2 time (fx* 2 e)))))
+                   (if (or auto (and (f64> ts 0.0) (mesh/f64-finite? ts)))
+                     (let ((ms (mesh/make-mesh (scale-vec-pow2 p e 0 np (f64-vec-make np 0.0)) (f64-vec-make 0 0.0)
+                                               (mesh/mesh-uvs m) (mesh/mesh-tris m) (i32-vec-make 0 0)
+                                               (mesh/mesh-tri-uvs m) (mesh/mesh-mats m))))
+                       (match (heat-run ms sources ts auto lim)
+                         ((res/Err err) (res/Err err))
+                         ((res/Ok d) (res/Ok (scale-vec-pow2 d (fx- 0 e) 0 n (f64-vec-make n 0.0))))))
+                     (heat-run m sources time auto lim)))
+                 (heat-run m sources time auto lim)))))))))
 
   ;; Approximates distances from one or more source vertices with t = (mean unique edge length)^2.
   (def ddg-heat-distance ((m mesh/Mesh) (sources (vec int)) (lim lap/DdgLimits)) -> (res/Result f64-vec str)

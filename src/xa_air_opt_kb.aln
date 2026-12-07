@@ -2591,3 +2591,239 @@
 ;; xa-air-opt-kb-f64-fn over a function list.
 (def xa-air-opt-kb-f64-st-fns (fns acc)
   (if (null fns) (reverse acc) (xa-air-opt-kb-f64-st-fns (cdr fns) (cons (xa-air-opt-kb-f64-fn (car fns)) acc))))
+
+;;; ============================================================================
+;;; 12. Lowering-Time Struct Shape Proofs (xa-air-opt-kb-sp-*)
+;;; ============================================================================
+;;; AIR-H lowering (xa_air_lower_expr.aln) keeps per-SSA-value struct shape proofs in the known-struct map so an -O2
+;;; inlined field accessor (xa-air-l-emit-sacc-inline) skips its shape test where a proof covers it. A proof
+;;; `(kind nf tag c f)` says the value is an exact boxed struct (`st`), or nil or such a struct (`ost`), with `nf`
+;;; fields and tag `tag`: everywhere when `c` is `all`, in the blocks block `f` dominates when `c` is nil, and in the
+;;; blocks the CFG edge `c -> f` dominates otherwise. Sources: the point an inlined accessor of the value returns
+;;; (both of its arms imply the accessor's own shape test passed), the `(? S)` return guard of a direct call (`ost`),
+;;; the then block of an `if` testing the synthesized `(or (null p) SHAPE)` or `SHAPE` parameter guard, and the
+;;; non-nil edge of a nil test of a value with a covering `ost` proof. Coverage is a bounded backward walk over the
+;;; finished blocks (a predecessor map cached per block list); it fails on `entry`, a handler, a block without
+;;; predecessors or exhausted fuel, so an unanswered query only keeps the shape test.
+
+;; Key of the struct shape proof list of SSA value `v` in the known-struct map.
+(def xa-air-opt-kb-sp-key (v) (cat v " sp"))
+
+;; Known-struct map (FBIP slot 2) of lowering state `st`, or nil.
+(def xa-air-opt-kb-sp-km (st) (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
+
+;; Store `val` under key `k` of the known-struct map of `st`.
+(def xa-air-opt-kb-sp-put (k val st)
+  (xa-air-l-st-set-fbip-at st 2 (xa-sb-put k val (xa-air-opt-kb-sp-km st))))
+
+;; First `n` elements of list `xs` (prepended to `acc` in reverse, then restored).
+(def xa-air-opt-kb-sp-take (xs (n i64) acc)
+  (if (or (not (pairp xs)) (fx<= n 0)) (reverse acc) (xa-air-opt-kb-sp-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Record proof `(kind nf tag c f)` for SSA value `v`, keeping its 8 newest proofs.
+(def xa-air-opt-kb-sp-add (v kind nf tag c f st)
+  (if (or (not (stringp v)) (not (numberp nf)) (not (stringp tag)))
+    st
+    (let ((old (xa-sb-get-val (xa-air-opt-kb-sp-key v) (xa-air-opt-kb-sp-km st))))
+      (xa-air-opt-kb-sp-put (xa-air-opt-kb-sp-key v) (cons (list kind nf tag c f) (xa-air-opt-kb-sp-take old 7 nil)) st))))
+
+;; True when the string `s` is a member of list `xs`.
+(def xa-air-opt-kb-sp-mem-p (s xs)
+  (cond
+    ((not (pairp xs)) nil)
+    ((equal (car xs) s) t)
+    (t (xa-air-opt-kb-sp-mem-p s (cdr xs)))))
+
+;; Block names the `blk-ref` operands of `args` name, directly or one level down (`sw-arm`), prepended to `acc`.
+(def xa-air-opt-kb-sp-refs (args acc)
+  (if (not (pairp args))
+    acc
+    (let ((a (car args)))
+      (xa-air-opt-kb-sp-refs (cdr args)
+        (cond
+          ((not (pairp a)) acc)
+          ((eq (car a) 'blk-ref) (if (stringp (nth 1 a)) (cons (nth 1 a) acc) acc))
+          (t (xa-air-opt-kb-sp-refs1 a acc)))))))
+
+;; Block names of the `blk-ref` elements of the operand list `xs`, prepended to `acc`.
+(def xa-air-opt-kb-sp-refs1 (xs acc)
+  (cond
+    ((not (pairp xs)) acc)
+    ((and (pairp (car xs)) (eq (car (car xs)) 'blk-ref) (stringp (nth 1 (car xs))))
+     (xa-air-opt-kb-sp-refs1 (cdr xs) (cons (nth 1 (car xs)) acc)))
+    (t (xa-air-opt-kb-sp-refs1 (cdr xs) acc))))
+
+;; Successor names of a finished block `(name params insts term attrs)`: its terminator's and instructions' block refs.
+(def xa-air-opt-kb-sp-succs (fblk)
+  (let ((term (nth 3 fblk)))
+    (xa-air-opt-kb-sp-inst-refs (nth 2 fblk) (if (pairp term) (xa-air-opt-kb-sp-refs (xa-air-term-args term) nil) nil))))
+
+;; Block refs of every instruction operand list in `insts`, prepended to `acc`.
+(def xa-air-opt-kb-sp-inst-refs (insts acc)
+  (if (not (pairp insts))
+    acc
+    (xa-air-opt-kb-sp-inst-refs (cdr insts) (xa-air-opt-kb-sp-refs (xa-air-inst-args (car insts)) acc))))
+
+;; Add block `name` as a predecessor of every name in `ss` in map `pm`.
+(def xa-air-opt-kb-sp-add-preds (ss name pm)
+  (if (not (pairp ss))
+    pm
+    (xa-air-opt-kb-sp-add-preds (cdr ss) name (put pm (car ss) (cons name (get pm (car ss)))))))
+
+;; Fold finished blocks `fbs` into `(pm . hm)`: predecessor map and handler-block set.
+(def xa-air-opt-kb-sp-cfg-add (fbs pm hm)
+  (if (not (pairp fbs))
+    (cons pm hm)
+    (let ((fb (car fbs)))
+      (xa-air-opt-kb-sp-cfg-add (cdr fbs) (xa-air-opt-kb-sp-add-preds (xa-air-opt-kb-sp-succs fb) (car fb) pm)
+        (if (xa-air-opt-kb-sp-mem-p "handler" (nth 4 fb)) (put hm (car fb) t) hm)))))
+
+;; Blocks of the finished-block list `fbs` in front of the cell `head`, and whether `head` was reached: `(hit . new)`.
+(def xa-air-opt-kb-sp-new-blks (fbs head acc)
+  (cond
+    ((eq fbs head) (cons t acc))
+    ((not (pairp fbs)) (cons nil acc))
+    (t (xa-air-opt-kb-sp-new-blks (cdr fbs) head (cons (car fbs) acc)))))
+
+;; CFG summary `(head pm hm)` of the finished blocks of `st`, extended from the cached one: `(cfg . st)`.
+(def xa-air-opt-kb-sp-cfg (st)
+  (let* ((fbs (xa-air-l-st-fblks st))
+         (c (xa-sb-get-val " sp-cfg" (xa-air-opt-kb-sp-km st))))
+    (if (and (pairp c) (eq (car c) fbs))
+      (cons c st)
+      (let* ((nw (xa-air-opt-kb-sp-new-blks fbs (if (pairp c) (car c) nil) nil))
+             (keep (and (pairp c) (car nw)))
+             (r (xa-air-opt-kb-sp-cfg-add (cdr nw) (if keep (nth 1 c) (map)) (if keep (nth 2 c) (map))))
+             (nc (list fbs (car r) (cdr r))))
+        (cons nc (xa-air-opt-kb-sp-put " sp-cfg" nc st))))))
+
+;; Push the names `ps` onto worklist `wl`, skipping `skip`.
+(def xa-air-opt-kb-sp-push (ps skip wl)
+  (cond
+    ((not (pairp ps)) wl)
+    ((equal (car ps) skip) (xa-air-opt-kb-sp-push (cdr ps) skip wl))
+    (t (xa-air-opt-kb-sp-push (cdr ps) skip (cons (car ps) wl)))))
+
+;; Backward walk from worklist `wl`: true when every path from `entry` into it crosses the edge `c -> f` (any edge
+;; into `f` when `c` is nil); fails on `entry`, a handler, a block without predecessors or exhausted fuel.
+(def xa-air-opt-kb-sp-walk (wl vis c f pm hm (fuel i64))
+  (cond
+    ((not (pairp wl)) t)
+    ((fx<= fuel 0) nil)
+    (t
+     (let ((x (car wl)))
+       (cond
+         ((has vis x) (xa-air-opt-kb-sp-walk (cdr wl) vis c f pm hm fuel))
+         ((has hm x) nil)
+         ((equal x f)
+          (xa-air-opt-kb-sp-walk (if (null c) (cdr wl) (xa-air-opt-kb-sp-push (get pm x) c (cdr wl)))
+            (put vis x t) c f pm hm (fx- fuel 1)))
+         ((equal x "entry") nil)
+         ((not (pairp (get pm x))) nil)
+         (t (xa-air-opt-kb-sp-walk (xa-air-opt-kb-sp-push (get pm x) nil (cdr wl)) (put vis x t) c f pm hm
+              (fx- fuel 1))))))))
+
+;; Whether proof scope `c`/`f` covers the open block of `st`: `(bool . st)`.
+(def xa-air-opt-kb-sp-dom-p (c f st)
+  (let ((b (xa-air-l-st-bname st)))
+    (cond
+      ((eq c 'all) (cons t st))
+      ((or (not (stringp b)) (not (stringp f)) (xa-air-opt-kb-sp-mem-p "handler" (xa-air-l-st-battrs st))) (cons nil st))
+      ((and (null c) (equal b f)) (cons t st))
+      (t
+       (let ((cr (xa-air-opt-kb-sp-cfg st)))
+         (cons (xa-air-opt-kb-sp-walk (list b) (map) c f (nth 1 (car cr)) (nth 2 (car cr)) 256) (cdr cr)))))))
+
+;; First proof in `ps` of kind `kind` (and shape `nf`/`tag` unless `nf` is nil) covering the open block: `(p . st)`.
+(def xa-air-opt-kb-sp-find-loop (ps kind nf tag st)
+  (if (not (pairp ps))
+    (cons nil st)
+    (let ((p (car ps)))
+      (if (and (eq (car p) kind) (or (null nf) (and (equal (nth 1 p) nf) (equal (nth 2 p) tag))))
+        (let ((dr (xa-air-opt-kb-sp-dom-p (nth 3 p) (nth 4 p) st)))
+          (if (car dr) (cons p (cdr dr)) (xa-air-opt-kb-sp-find-loop (cdr ps) kind nf tag (cdr dr))))
+        (xa-air-opt-kb-sp-find-loop (cdr ps) kind nf tag st)))))
+
+;; First proof of SSA value `v` of kind `kind` covering the open block, as `(proof-or-nil . st)`.
+(def xa-air-opt-kb-sp-find (v kind nf tag st)
+  (if (stringp v)
+    (xa-air-opt-kb-sp-find-loop (xa-sb-get-val (xa-air-opt-kb-sp-key v) (xa-air-opt-kb-sp-km st)) kind nf tag st)
+    (cons nil st)))
+
+;; `(nf . tag)` of a nullable exact boxed struct guard descriptor `(opt (struct nf tag))`, else nil.
+(def xa-air-opt-kb-sp-opt-struct (gk)
+  (if (and (pairp gk) (eq (car gk) 'opt))
+    (let ((d (xa-air-l-gk-opt-inner gk)))
+      (if (and (pairp d) (eq (car d) 'struct) (numberp (nth 1 d)) (stringp (nth 2 d))) (cons (nth 1 d) (nth 2 d)) nil))
+    nil))
+
+;; `xa-air-l-finish-args` for a planned call: a covering `st` proof proves an -O2 accessor's argument (a temporary
+;; `xa-air-l-sacc-key` entry), and an `sp-call` frame records the proofs the returning call yields.
+(def xa-air-opt-kb-sp-call (ctag cdata vnames env kstk st)
+  (let* ((cf (eq ctag 'call-fn))
+         (sacc (if cf (xa-air-l-nth-or-nil cdata 8) nil))
+         (obj (if (and (pairp sacc) (pairp vnames) (null (cdr vnames)) (stringp (car vnames))) (car vnames) nil))
+         (rgs (if cf (xa-air-l-nth-or-nil cdata 5) nil))
+         (og (if (and (pairp rgs) (null (cdr rgs))) (xa-air-opt-kb-sp-opt-struct (car rgs)) nil)))
+    (if (and (null obj) (null og))
+      (xa-air-l-finish-args ctag cdata vnames env kstk st)
+      (let* ((nf (if (null obj) nil (nth 1 sacc)))
+             (tag (if (null obj) nil (nth 2 sacc)))
+             (pr (if (or (null obj) (xa-air-l-sacc-proven-p obj nf tag st)) (cons nil st) (xa-air-opt-kb-sp-find obj 'st nf tag st)))
+             (tmp (not (null (car pr))))
+             (k (if (null obj) nil (xa-air-l-sacc-key obj)))
+             (prev (if tmp (xa-sb-get-val k (xa-air-opt-kb-sp-km st)) nil))
+             (st1 (if tmp (xa-air-opt-kb-sp-put k (cons nf tag) (cdr pr)) (cdr pr))))
+        (xa-air-l-finish-args ctag cdata vnames env (cons (list 'sp-call obj nf tag tmp og prev) kstk) st1)))))
+
+;; Resume after a call planned by xa-air-opt-kb-sp-call: drop its temporary accessor proof, then record that the
+;; accessor's argument is its struct where the call returned and that a `(? S)` guarded result is nil or an `S`.
+(def xa-air-opt-kb-sp-call-done (vres fr rem st)
+  (let* ((obj (nth 1 fr))
+         (og (nth 5 fr))
+         (st1 (if (nth 4 fr) (xa-air-opt-kb-sp-put (xa-air-l-sacc-key obj) (nth 6 fr) st) st))
+         (b (xa-air-l-st-bname st1))
+         (ok (and (eq (car vres) 'ok) (stringp b)))
+         (st2 (if (and ok (stringp obj)) (xa-air-opt-kb-sp-add obj 'st (nth 2 fr) (nth 3 fr) nil b st1) st1))
+         (st3 (if (and ok (pairp og)) (xa-air-opt-kb-sp-add (nth 1 vres) 'ost (car og) (cdr og) 'all nil st2) st2)))
+    (xa-air-l-cont vres rem st3)))
+
+;; Before the branch on `(h.null? v)` closes the open block: a covering `ost` proof of `v` becomes an `st` proof on
+;; the edge to the non-nil target `nn-b` (none when both targets coincide).
+(def xa-air-opt-kb-sp-narrow (v nn-b nil-b st)
+  (if (or (not (stringp v)) (equal nn-b nil-b) (not (stringp (xa-air-l-st-bname st)))
+          (null (xa-sb-get-val (xa-air-opt-kb-sp-key v) (xa-air-opt-kb-sp-km st))))
+    st
+    (let ((pr (xa-air-opt-kb-sp-find v 'ost nil nil st)))
+      (if (null (car pr))
+        (cdr pr)
+        (xa-air-opt-kb-sp-add v 'st (nth 1 (car pr)) (nth 2 (car pr)) (xa-air-l-st-bname st) nn-b (cdr pr))))))
+
+;; `(nf . tag)` when `e` is the synthesized boxed struct shape test `(and (__xa_plain_vec_p p) (__xa_b_fx=
+;; (__xa_b_vec-len p) K) (__xa_b_eq (__xa_b_vec-ref p 0) (quote TAG)))` of symbol `p` (nf = K - 1), else nil.
+(def xa-air-opt-kb-sp-shape (e p)
+  (if (and (xa-air-proper-list-p e) (fx= (xa-list-len e) 4) (eq (car e) 'and))
+    (let ((a (nth 1 e)) (b (nth 2 e)) (c (nth 3 e)))
+      (if (and (equal a (list '__xa_plain_vec_p p))
+               (xa-air-proper-list-p b) (fx= (xa-list-len b) 3) (eq (car b) '__xa_b_fx=)
+               (equal (nth 1 b) (list '__xa_b_vec-len p)) (numberp (nth 2 b)) (not (f64p (nth 2 b))) (fx>= (nth 2 b) 1)
+               (xa-air-proper-list-p c) (fx= (xa-list-len c) 3) (eq (car c) '__xa_b_eq)
+               (equal (nth 1 c) (list '__xa_b_vec-ref p 0))
+               (xa-air-proper-list-p (nth 2 c)) (fx= (xa-list-len (nth 2 c)) 2) (eq (car (nth 2 c)) 'quote)
+               (symbolp (nth 1 (nth 2 c))) (not (null (nth 1 (nth 2 c)))))
+        (cons (fx- (nth 2 b) 1) (symbol-to-string (nth 1 (nth 2 c))))
+        nil))
+    nil))
+
+;; Record the shape proof an `if` test `tst` gives its then block `thn-b`: `(or (__xa_b_null p) SHAPE)` proves the
+;; value of symbol `p` nil or the struct (`ost`), `SHAPE` alone proves the struct (`st`).
+(def xa-air-opt-kb-sp-guard (tst env thn-b st)
+  (let* ((orp (and (xa-air-proper-list-p tst) (fx= (xa-list-len tst) 3) (eq (car tst) 'or)
+                   (xa-air-proper-list-p (nth 1 tst)) (fx= (xa-list-len (nth 1 tst)) 2) (eq (car (nth 1 tst)) '__xa_b_null)))
+         (p (cond
+              (orp (nth 1 (nth 1 tst)))
+              ((and (xa-air-proper-list-p tst) (fx= (xa-list-len tst) 4) (pairp (nth 1 tst))) (nth 1 (nth 1 tst)))
+              (t nil)))
+         (s (if (and (symbolp p) (not (null p)) (not (eq p t))) (xa-air-opt-kb-sp-shape (if orp (nth 2 tst) tst) p) nil))
+         (v (if (null s) nil (xa-sb-get-val (symbol-to-string p) env))))
+    (if (stringp v) (xa-air-opt-kb-sp-add v (if orp 'ost 'st) (car s) (cdr s) nil thn-b st) st)))

@@ -4887,7 +4887,11 @@ static bool handle_line(RtState *st, int fd, char *line) {
         }
         st->plans[plan_id & (RT_MAX_PLANS - 1)] = NULL;
         st->plan_mmap[plan_id & (RT_MAX_PLANS - 1)].plan_id = 0;
-        rt_plan_free_with_cg(st, pl);
+        /* CR9-W3: a failed join of an async replay quarantines the plan's device memory. */
+        if (!rt_plan_free_with_cg(st, pl)) {
+            send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "session poisoned; plan CUDA Graph storage quarantined");
+            return true;
+        }
         send_ok(fd, req_id, NULL);
         return true;
     }

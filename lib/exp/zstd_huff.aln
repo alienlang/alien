@@ -1,6 +1,6 @@
 ;;; Zstandard literal sections and Huffman trees (RFC 8878, Sections 3.1.1.3.1 and 4.2).
 (module exp.zstd_huff
-  (export Huff no-huff read-huff literals)
+  (export Huff no-huff read-huff literals literals-budget)
   (import exp.compress_bytes :as b)
   (import exp.zstd_fse :as f)
 
@@ -343,8 +343,8 @@
                  (bind ((ok bool) (decoded str)) (quad4-start s a c d e end tab11 depth mask tab k last)
                    (values ok decoded tree2))))))))))
 
-  ;; Returns the tree and byte range of regenerated literals, or a nonempty decoding error.
-  (def literals ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 Huff str i64 i64)
+  ;; Return literals or a nonempty error; a negative position specifically signals a size limit.
+  (def literals-budget ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 Huff str i64 i64)
     (if (fx>= p end)
       (values "zstd: missing literals header" p prev "" 0 0)
       (let* ((x (byte s p))
@@ -368,7 +368,7 @@
                  (n (if raw (fxshr h (if (fx= hs 1) 3 4)) (fxand (fxshr h 4) (fx- (fxshl 1 bits) 1))))
                  (k (if raw (if (fx= kind 0) n 1) (fxshr h (fx+ 4 bits))))
                  (r (fx+ q k)))
-            (cond ((fx> n max) (values msg p prev "" 0 0))
+            (cond ((fx> n max) (values msg -1 prev "" 0 0))
                   ((fx> r end) (values "zstd: truncated literals" p prev "" 0 0))
                   ((fx= kind 0) (values "" r prev s q n))
                   ((fx= kind 1) (values "" r prev (b/repeat-byte (byte s q) n) 0 n))
@@ -377,4 +377,9 @@
                          (bind ((ok bool) (decoded str) (tree2 Huff))
                            (if (fx= fmt 0) (huff-stream s start r tree n) (four-streams s start r tree n))
                            (if ok (values "" r tree2 decoded 0 n)
-                             (values "zstd: invalid Huffman literals" p prev "" 0 0)))))))))))))
+                             (values "zstd: invalid Huffman literals" p prev "" 0 0))))))))))))
+
+  ;; Preserve the legacy error position; only budget-aware callers use the limit sentinel.
+  (def literals ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 Huff str i64 i64)
+    (bind ((err str) (q i64) (tree Huff) (bytes str) (start i64) (n i64)) (literals-budget s p end prev max msg)
+      (values err (if (fx< q 0) p q) tree bytes start n))))

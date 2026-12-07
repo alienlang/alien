@@ -343,6 +343,8 @@ static Com1Result com1_bench_advance(Com1 *u) {
     u->bench_stage = next;
     u->cap_len = 0;
     u->cap_buf[0] = '\0';
+    u->idle_lsr_polls = 0;
+    u->eof_lsr_polls = 0;
     return len == 0 || com1_queue_rx(u, cmd, len) == 0 ? COM1_RES_OK : COM1_RES_IO_ERR;
 }
 
@@ -365,6 +367,8 @@ static Com1Result com1_bench_exchange_advance(Com1 *u) {
     const BenchExchange *next = ++u->bench_exchange;
     u->cap_len = 0;
     u->cap_buf[0] = '\0';
+    u->idle_lsr_polls = 0;
+    u->eof_lsr_polls = 0;
     if (next->cmd == NULL) {
         u->bench_stage = BENCH_STAGE_HALT;
         u->rx_eof = 1;
@@ -413,8 +417,16 @@ static Com1Result com1_handle_io(Com1 *u, uint16_t port, uint8_t direction, uint
             size_t n = (size_t)count * size;
             if (u->mode == COM1_MODE_BENCH) {
                 for (size_t i = 0; i < n; ++i) {
+                    BenchStage prev_stage = u->bench_stage;
+                    const BenchExchange *prev_ex = u->bench_exchange;
                     Com1Result r = com1_bench_tx_byte(u, data[i]);
                     if (r != COM1_RES_OK) return r;
+                    if ((u->bench_stage != prev_stage || u->bench_exchange != prev_ex) && i + 1u < n) {
+                        snprintf(u->bench_err, sizeof u->bench_err,
+                                 "packed COM1 write crossed stage boundary with %zu trailing byte(s)",
+                                 n - i - 1u);
+                        return COM1_RES_BENCH_MISMATCH;
+                    }
                 }
                 return COM1_RES_OK;
             }
@@ -886,7 +898,8 @@ static int vm_run_until(Vm *vm, VmStop stop) {
         switch (vm->run->exit_reason) {
         case KVM_EXIT_IO: {
             uint64_t total_bytes = (uint64_t)vm->run->io.count * (uint64_t)vm->run->io.size;
-            if (vm->run->io.data_offset > vm->vcpu_mmap_size ||
+            if ((vm->run->io.size != 1u && vm->run->io.size != 2u && vm->run->io.size != 4u) ||
+                vm->run->io.data_offset > vm->vcpu_mmap_size ||
                 total_bytes > vm->vcpu_mmap_size - vm->run->io.data_offset) {
                 fprintf(stderr, "kvm_boot: KVM_EXIT_IO data out of kvm_run bounds\n");
                 return 1;
@@ -1150,7 +1163,7 @@ int main(int argc, char **argv) {
             }
             warm_fault = selected;
         } else if (strcmp(arg, "--test-stall-after-fs-replay") == 0) {
-            quirks.blk_stall = 16 + 1; /* Permit 16 replay reads, then stall the first append. */
+            quirks.blk_stall = 8 + 1; /* Permit 8 batched 8 KiB replay reads, then stall the first append. */
             quirky = 1;
 #endif
         } else if (strcmp(arg, "--bench-user") == 0 || strcmp(arg, "--bench-user-fallback") == 0) {

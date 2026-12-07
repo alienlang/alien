@@ -82,9 +82,14 @@
       ((f64< 0.0 (f64-vec-ref d i)) (collect-dangling d (fx+ i 1) n k out))
       (t (collect-dangling d (fx+ i 1) n (fx+ k 1) (i32-vec-set out k i)))))
 
+  ;; Checks once before PageRank iteration whether every vertex has exact out-degree 8 (off[u] == 8*u).
+  (def- all-deg8? ((off i32-vec) (u i64) (n i64)) -> bool
+    (if (fx> u n) t
+      (and (fx= (i32-vec-ref off u) (fxshl u 3)) (all-deg8? off (fx+ u 1) n))))
+
   ;; Shared precomputed CSR state for zero-allocation bit-exact PageRank iterations.
   (struct RankCtx (off i32-vec) (adj i32-vec) (w f64-vec) (d f64-vec) (pref f64-vec)
-    (dang i32-vec) (alpha f64) (inv-n f64) (tol f64) (steps i64) (uniform bool) (unit bool))
+    (dang i32-vec) (alpha f64) (inv-n f64) (tol f64) (steps i64) (uniform bool) (unit bool) (reg8 bool))
 
   ;; Scatters a unit-weight row in a 5-arg BCE- and writable-versioning-eligible loop.
   (def- rank-unit-row ((x f64) (adj i32-vec) (p i64) (end i64) (out !f64-vec)) -> !f64-vec
@@ -106,25 +111,53 @@
   (defmacro scatter-at (out adj k x)
     `(let ((_v (i32-vec-ref ,adj ,k))) (f64-vec-set ,out _v (f64+ (f64-vec-ref ,out _v) ,x))))
 
-  ;; Outer scatter over unit-weight CSR with zero-call sequential 8-edge fast path (zero spills, 100% bit-exact).
+  ;; 5-GP-param call-free zero-spill scatter for 8-regular unit graphs (full #505 BCE on adj[8u..8u+7] and cur[u]).
+  ;; scale = alpha * 0.125 is exact power-of-two scaling (bit-exact with (alpha * cur[u]) / 8.0 for normal doubles).
+  (def- rank-deg8-fast ((scale f64) (adj i32-vec) (cur &f64-vec) (u i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= u n) out
+      (let* ((base (fxshl u 3)) (x (f64* scale (f64-vec-ref cur u)))
+             ((o1 !f64-vec) (scatter-at out adj base x))
+             ((o2 !f64-vec) (scatter-at o1 adj (fx+ base 1) x))
+             ((o3 !f64-vec) (scatter-at o2 adj (fx+ base 2) x))
+             ((o4 !f64-vec) (scatter-at o3 adj (fx+ base 3) x))
+             ((o5 !f64-vec) (scatter-at o4 adj (fx+ base 4) x))
+             ((o6 !f64-vec) (scatter-at o5 adj (fx+ base 5) x))
+             ((o7 !f64-vec) (scatter-at o6 adj (fx+ base 6) x)))
+        (rank-deg8-fast scale adj cur (fx+ u 1) n (scatter-at o7 adj (fx+ base 7) x)))))
+
+  ;; Call-free single-latch scatter over consecutive degree-8 vertices starting at (u0, lo0).
+  ;; Caller bounds limit <= (len(adj) - lo0) >> 3 so #505 BCE proves all 8 adj[lo0 + 8*k + 0..7] loads in bounds.
+  (def- rank-unit-deg8 ((alpha f64) (off i32-vec) (adj i32-vec) (u0 i64) (lo0 i64) (k i64) (limit i64)
+                        (n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (out !f64-vec)) -> (r/Result Ranking str)
+    (if (fx>= k limit)
+      (rank-unit-all alpha off adj (fx+ u0 k) n (fx+ lo0 (fxshl k 3)) ctx iter cur out)
+      (let* ((u (fx+ u0 k)) (base (fx+ lo0 (fxshl k 3))) (hi (i32-vec-ref off (fx+ u 1))))
+        (if (fx= hi (fx+ base 8))
+          (let* ((x (f64* (f64* alpha (f64-vec-ref cur u)) 0.125))
+                 ((o1 !f64-vec) (scatter-at out adj base x))
+                 ((o2 !f64-vec) (scatter-at o1 adj (fx+ base 1) x))
+                 ((o3 !f64-vec) (scatter-at o2 adj (fx+ base 2) x))
+                 ((o4 !f64-vec) (scatter-at o3 adj (fx+ base 3) x))
+                 ((o5 !f64-vec) (scatter-at o4 adj (fx+ base 4) x))
+                 ((o6 !f64-vec) (scatter-at o5 adj (fx+ base 5) x))
+                 ((o7 !f64-vec) (scatter-at o6 adj (fx+ base 6) x))
+                 ((o8 !f64-vec) (scatter-at o7 adj (fx+ base 7) x)))
+            (rank-unit-deg8 alpha off adj u0 lo0 (fx+ k 1) limit n ctx iter cur o8))
+          (rank-unit-all alpha off adj u n base ctx iter cur out)))))
+
+  ;; Outer scatter over unit-weight CSR, dispatching consecutive degree-8 runs to the call-free BCE fast path.
   (def- rank-unit-all ((alpha f64) (off i32-vec) (adj i32-vec) (u i64) (n i64) (lo i64)
                        (ctx RankCtx) (iter i64) (cur !f64-vec) (out !f64-vec)) -> (r/Result Ranking str)
     (if (fx>= u n) (rank-mass 0.0 0.0 0 (fxand n -2) n ctx iter cur out)
       (let* ((hi (i32-vec-ref off (fx+ u 1))) (deg (fx- hi lo)))
-        (if (fx= deg 8)
-          (let* ((x (f64* (f64* alpha (f64-vec-ref cur u)) 0.125))
-                 ((o1 !f64-vec) (scatter-at out adj lo x))
-                 ((o2 !f64-vec) (scatter-at o1 adj (fx+ lo 1) x))
-                 ((o3 !f64-vec) (scatter-at o2 adj (fx+ lo 2) x))
-                 ((o4 !f64-vec) (scatter-at o3 adj (fx+ lo 3) x))
-                 ((o5 !f64-vec) (scatter-at o4 adj (fx+ lo 4) x))
-                 ((o6 !f64-vec) (scatter-at o5 adj (fx+ lo 5) x))
-                 ((o7 !f64-vec) (scatter-at o6 adj (fx+ lo 6) x))
-                 ((o8 !f64-vec) (scatter-at o7 adj (fx+ lo 7) x)))
-            (rank-unit-all alpha off adj (fx+ u 1) n hi ctx iter cur o8))
-          (let (((out2 !f64-vec) (if (fx= deg 0) out
-                                   (rank-unit-row (div-deg (f64* alpha (f64-vec-ref cur u)) deg) adj lo hi out))))
-            (rank-unit-all alpha off adj (fx+ u 1) n hi ctx iter cur out2))))))
+        (cond
+          ((fx= deg 8)
+           (let* ((rem-u (fx- n u)) (rem-e (fxshr (fx- (len adj) lo) 3))
+                  (lim (if (fx< rem-u rem-e) rem-u rem-e)))
+             (rank-unit-deg8 alpha off adj u lo 0 lim n ctx iter cur out)))
+          ((fx= deg 0) (rank-unit-all alpha off adj (fx+ u 1) n hi ctx iter cur out))
+          (t (let (((out2 !f64-vec) (rank-unit-row (div-deg (f64* alpha (f64-vec-ref cur u)) deg) adj lo hi out)))
+               (rank-unit-all alpha off adj (fx+ u 1) n hi ctx iter cur out2)))))))
 
   ;; Fused weighted push scatter preserving exact CSR addition order.
   (def- rank-w-all ((scale f64) (alpha f64) (off i32-vec) (adj i32-vec) (w f64-vec) (d f64-vec) (u i64) (n i64)
@@ -141,33 +174,82 @@
              (rank-w-all (f64/ (f64* alpha (f64-vec-ref cur u)) (f64-vec-ref d u))
                alpha off adj w d (fx+ u 1) n end hi ctx iter cur out))))))
 
-  ;; Single-latch 2x-unrolled exact Kahan mass sum on unique nxt with BCE-eligible (fx>= i n2) guard.
+  ;; 3-GP-param 4x-unrolled bit-exact Kahan sum over borrowed &f64-vec (zero spills, full #505 BCE).
+  (def- rank-mass-4x ((sum f64) (carry f64) (nxt &f64-vec) (i i64) (n4 i64)) -> (values f64 f64)
+    (if (fx>= i n4) (values sum carry)
+      (let* ((y0 (f64- (f64-vec-ref nxt i) carry)) (s0 (f64+ sum y0)) (c0 (f64- (f64- s0 sum) y0))
+             (y1 (f64- (f64-vec-ref nxt (fx+ i 1)) c0)) (s1 (f64+ s0 y1)) (c1 (f64- (f64- s1 s0) y1))
+             (y2 (f64- (f64-vec-ref nxt (fx+ i 2)) c1)) (s2 (f64+ s1 y2)) (c2 (f64- (f64- s2 s1) y2))
+             (y3 (f64- (f64-vec-ref nxt (fx+ i 3)) c2)) (s3 (f64+ s2 y3)) (c3 (f64- (f64- s3 s2) y3)))
+        (rank-mass-4x s3 c3 nxt (fx+ i 4) n4))))
+
+  ;; Scalar tail for bit-exact Kahan sum over remaining 0..3 elements.
+  (def- rank-mass-tail ((sum f64) (carry f64) (nxt &f64-vec) (i i64) (n i64)) -> f64
+    (if (fx>= i n) sum
+      (let* ((y (f64- (f64-vec-ref nxt i) carry)) (s (f64+ sum y)))
+        (rank-mass-tail s (f64- (f64- s sum) y) nxt (fx+ i 1) n))))
+
+  ;; 4-GP-param 4x-unrolled bit-exact Kahan L1 residual over borrowed &f64-vecs (used when tot == 1.0 or 0.0).
+  (def- rank-l1-4x ((sum f64) (err f64) (cur &f64-vec) (nxt &f64-vec) (i i64) (n4 i64)) -> (values f64 f64)
+    (if (fx>= i n4) (values sum err)
+      (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
+             (y0 (f64- (fabsv (f64- (f64-vec-ref cur i) (f64-vec-ref nxt i))) err))
+             (s0 (f64+ sum y0)) (e0 (f64- (f64- s0 sum) y0))
+             (y1 (f64- (fabsv (f64- (f64-vec-ref cur i1) (f64-vec-ref nxt i1))) e0))
+             (s1 (f64+ s0 y1)) (e1 (f64- (f64- s1 s0) y1))
+             (y2 (f64- (fabsv (f64- (f64-vec-ref cur i2) (f64-vec-ref nxt i2))) e1))
+             (s2 (f64+ s1 y2)) (e2 (f64- (f64- s2 s1) y2))
+             (y3 (f64- (fabsv (f64- (f64-vec-ref cur i3) (f64-vec-ref nxt i3))) e2))
+             (s3 (f64+ s2 y3)) (e3 (f64- (f64- s3 s2) y3)))
+        (rank-l1-4x s3 e3 cur nxt (fx+ i 4) n4))))
+
+  ;; Scalar tail for bit-exact Kahan L1 over remaining 0..3 elements.
+  (def- rank-l1-tail ((sum f64) (err f64) (cur &f64-vec) (nxt &f64-vec) (i i64) (n i64)) -> f64
+    (if (fx>= i n) sum
+      (let* ((y (f64- (fabsv (f64- (f64-vec-ref cur i) (f64-vec-ref nxt i))) err)) (s (f64+ sum y)))
+        (rank-l1-tail s (f64- (f64- s sum) y) cur nxt (fx+ i 1) n))))
+
+  ;; Computes exact Kahan mass sum on unique nxt via zero-spill borrow and dispatches normalize + L1.
   (def- rank-mass ((sum f64) (carry f64) (i i64) (n2 i64) (n i64) (ctx RankCtx) (iter i64)
                    (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
-    (if (fx>= i n2)
-      (let ((tot (if (fx< n2 n) (f64+ sum (f64- (f64-vec-ref nxt n2) carry)) sum)))
-        (if (f64< 0.0 tot) (rank-div-l1 tot 0.0 0.0 0 n2 n ctx iter cur nxt)
-          (rank-l1-only 0.0 0.0 0 n ctx iter cur nxt)))
-      (let* ((y0 (f64- (f64-vec-ref nxt i) carry)) (s0 (f64+ sum y0)) (c0 (f64- (f64- s0 sum) y0))
-             (y1 (f64- (f64-vec-ref nxt (fx+ i 1)) c0)) (s1 (f64+ s0 y1)) (c1 (f64- (f64- s1 s0) y1)))
-        (rank-mass s1 c1 (fx+ i 2) n2 n ctx iter cur nxt))))
+    (let* ((n4 (fxand n -4))
+           (tot (bind ((s f64) (c f64)) (rank-mass-4x sum carry nxt i n4)
+                  (rank-mass-tail s c nxt n4 n))))
+      (cond
+        ((or (f64= tot 1.0) (not (f64< 0.0 tot)))
+         (let ((diff (bind ((s f64) (e f64)) (rank-l1-4x 0.0 0.0 cur nxt 0 n4)
+                       (rank-l1-tail s e cur nxt n4 n))))
+           (rank-after-step diff ctx n iter cur nxt)))
+        (t (rank-div-l1 tot 0.0 0.0 0 n4 n ctx iter cur nxt)))))
 
-  ;; Single-latch 2x-unrolled fused in-place division + bit-exact Kahan L1 with BCE-eligible (fx>= i n2) guard.
-  (def- rank-div-l1 ((c f64) (sum f64) (err f64) (i i64) (n2 i64) (n i64) (ctx RankCtx) (iter i64)
+  ;; Scalar tail for fused in-place division + bit-exact Kahan L1 over remaining 0..3 elements.
+  (def- rank-div-l1-tail ((c f64) (sum f64) (err f64) (i i64) (n i64) (ctx RankCtx) (iter i64)
+                          (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
+    (if (fx>= i n) (rank-after-step sum ctx n iter cur nxt)
+      (let* ((v0 (f64/ (f64-vec-ref nxt i) c))
+             (y0 (f64- (fabsv (f64- (f64-vec-ref cur i) v0)) err))
+             (s0 (f64+ sum y0)) (e0 (f64- (f64- s0 sum) y0)))
+        (rank-div-l1-tail c s0 e0 (fx+ i 1) n ctx iter cur (f64-vec-set nxt i v0)))))
+
+  ;; Single-latch 4x-unrolled fused in-place division + bit-exact Kahan L1 overlapping 4 divides per iter.
+  (def- rank-div-l1 ((c f64) (sum f64) (err f64) (i i64) (n4 i64) (n i64) (ctx RankCtx) (iter i64)
                      (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
-    (if (fx>= i n2)
-      (if (fx< n2 n)
-        (let* ((v0 (f64/ (f64-vec-ref nxt n2) c))
-               (y0 (f64- (fabsv (f64- (f64-vec-ref cur n2) v0)) err)))
-          (rank-after-step (f64+ sum y0) ctx n iter cur (f64-vec-set nxt n2 v0)))
-        (rank-after-step sum ctx n iter cur nxt))
-      (let* ((i1 (fx+ i 1))
+    (if (fx>= i n4)
+      (rank-div-l1-tail c sum err n4 n ctx iter cur nxt)
+      (let* ((i1 (fx+ i 1)) (i2 (fx+ i 2)) (i3 (fx+ i 3))
              (v0 (f64/ (f64-vec-ref nxt i) c)) (v1 (f64/ (f64-vec-ref nxt i1) c))
+             (v2 (f64/ (f64-vec-ref nxt i2) c)) (v3 (f64/ (f64-vec-ref nxt i3) c))
              (y0 (f64- (fabsv (f64- (f64-vec-ref cur i) v0)) err))
              (s0 (f64+ sum y0)) (e0 (f64- (f64- s0 sum) y0))
              (y1 (f64- (fabsv (f64- (f64-vec-ref cur i1) v1)) e0))
-             (s1 (f64+ s0 y1)) (e1 (f64- (f64- s1 s0) y1)))
-        (rank-div-l1 c s1 e1 (fx+ i 2) n2 n ctx iter cur (f64-vec-set (f64-vec-set nxt i v0) i1 v1)))))
+             (s1 (f64+ s0 y1)) (e1 (f64- (f64- s1 s0) y1))
+             (y2 (f64- (fabsv (f64- (f64-vec-ref cur i2) v2)) e1))
+             (s2 (f64+ s1 y2)) (e2 (f64- (f64- s2 s1) y2))
+             (y3 (f64- (fabsv (f64- (f64-vec-ref cur i3) v3)) e2))
+             (s3 (f64+ s2 y3)) (e3 (f64- (f64- s3 s2) y3))
+             ((n1 !f64-vec) (f64-vec-set (f64-vec-set nxt i v0) i1 v1))
+             ((n2 !f64-vec) (f64-vec-set (f64-vec-set n1 i2 v2) i3 v3)))
+        (rank-div-l1 c s3 e3 (fx+ i 4) n4 n ctx iter cur n2))))
 
   ;; Fallback bit-exact Kahan L1 when mass is zero.
   (def- rank-l1-only ((sum f64) (err f64) (i i64) (n i64) (ctx RankCtx) (iter i64)
@@ -245,9 +327,13 @@
       (let* ((alpha (rankctx-alpha ctx)) (base (f64+ (f64- 1.0 alpha) (f64* alpha sum)))
              ((seed !f64-vec) (if (rankctx-uniform ctx) (fill-const (f64* base (rankctx-inv-n ctx)) 0 n nxt)
                                 (scaled base (rankctx-pref ctx) 0 n nxt))))
-        (if (rankctx-unit ctx)
-          (rank-unit-all alpha (rankctx-off ctx) (rankctx-adj ctx) 0 n 0 ctx iter cur seed)
-          (rank-w-all 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx) (rankctx-w ctx) (rankctx-d ctx) 0 n 0 0 ctx iter cur seed)))
+        (cond
+          ((rankctx-reg8 ctx)
+           (let (((out1 !f64-vec) (rank-deg8-fast (f64* alpha 0.125) (rankctx-adj ctx) cur 0 n seed)))
+             (rank-mass 0.0 0.0 0 (fxand n -2) n ctx iter cur out1)))
+          ((rankctx-unit ctx)
+           (rank-unit-all alpha (rankctx-off ctx) (rankctx-adj ctx) 0 n 0 ctx iter cur seed))
+          (t (rank-w-all 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx) (rankctx-w ctx) (rankctx-d ctx) 0 n 0 0 ctx iter cur seed))))
       (let* ((y (f64- (f64-vec-ref cur (i32-vec-ref ids i)) err)) (next (f64+ sum y)))
         (rank-dangling next (f64- (f64- next sum) y) ids (fx+ i 1) m n ctx iter cur nxt))))
 
@@ -271,7 +357,10 @@
                           (inv-n (f64/ 1.0 (f64 n)))
                           (p (if uniform (f64-vec-make 0 0.0) (divide s 0 n (scaled 1.0 preferences 0 n (f64-vec-make n 0.0)))))
                           ((cur !f64-vec) (if uniform (f64-vec-make n inv-n) (scaled 1.0 p 0 n (f64-vec-make n 0.0))))
-                          (ctx (make-rankctx off (g/graph-neighbors g) w d p dang damping inv-n tol budget uniform (fx= (len w) 0))))
+                          (adj (g/graph-neighbors g))
+                          (unit (fx= (len w) 0))
+                          (reg8 (and unit (fx= (len adj) (fxshl n 3)) (all-deg8? off 0 n)))
+                          (ctx (make-rankctx off adj w d p dang damping inv-n tol budget uniform unit reg8)))
                      (rank-dangling 0.0 0.0 dang 0 nd n ctx 1 cur (f64-vec-make n 0.0)))
                    (r/Err "graph: preferences have zero mass")))))))
 
@@ -487,58 +576,61 @@
   ;; Packs outer-loop Brandes state to eliminate TLS parameter spills across BFS and backprop.
   (struct BtState (off i32-vec) (adj i32-vec) (n i64) (stop i64) (stride i64))
 
-  ;; Fused unweighted BFS for betweenness: zero per-vertex calls, integer dist, short-circuiting already-visited arcs.
+  ;; Fused unweighted BFS for betweenness: zero per-vertex calls, unvis = n + 1 so 1 test (dv < nd) skips 62%+ of edges.
   (def- bfs-bt-all ((su f64) (off i32-vec) (adj i32-vec) (p i64) (end i64) (nd i64) (head i64) (tail i64)
                     (st BtState) (s i64) (base i64) (io !i32-vec) (work !f64-vec) (out !f64-vec))
     -> (r/Result f64-vec str)
     (cond
       ((fx< p end)
        (let* ((v (i32-vec-ref adj p)) (dv (i32-vec-ref io v)))
-         (cond ((fx< dv 0)
-                (bfs-bt-all su off adj (fx+ p 1) end nd head (fx+ tail 1) st s base
-                  (i32-vec-set (i32-vec-set io v nd) tail v) (f64-vec-set work v su) out))
-               ((fx= dv nd)
-                (let ((m (f64+ su (f64-vec-ref work v))))
-                  (if (f64< m 1e300)
-                    (bfs-bt-all su off adj (fx+ p 1) end nd head tail st s base io (f64-vec-set work v m) out)
-                    (r/Err "graph: shortest-path multiplicity exceeds numeric range"))))
-               (t (bfs-bt-all su off adj (fx+ p 1) end nd head tail st s base io work out)))))
+         (cond
+           ((fx< dv nd) (bfs-bt-all su off adj (fx+ p 1) end nd head tail st s base io work out))
+           ((fx= dv nd)
+            (let ((m (f64+ su (f64-vec-ref work v))))
+              (if (f64< m 1e300)
+                (bfs-bt-all su off adj (fx+ p 1) end nd head tail st s base io (f64-vec-set work v m) out)
+                (r/Err "graph: shortest-path multiplicity exceeds numeric range"))))
+           (t (bfs-bt-all su off adj (fx+ p 1) end nd head (fx+ tail 1) st s base
+                (i32-vec-set (i32-vec-set io v nd) tail v) (f64-vec-set work v su) out)))))
       ((fx< head tail)
        (let ((u (i32-vec-ref io head)))
          (bfs-bt-all (f64-vec-ref work u) off adj (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1))
            (fx+ (i32-vec-ref io u) 1) (fx+ head 1) tail st s base io work out)))
-      (t (let ((n (btstate-n st)))
-           (dep-bt-all 0.0 1.0 off adj 0 0 0 n -1 tail tail st s base io work out)))))
-
-  ;; Fused bit-exact reverse dependency sweep: zero per-vertex calls, precomputes 1+delta, skips exact su==sv divisions.
-  (def- dep-bt-all ((sum f64) (su f64) (off i32-vec) (adj i32-vec) (p i64) (end i64) (target i64) (n i64)
-                    (u i64) (i i64) (tail i64) (st BtState) (s i64) (base i64)
-                    (io !i32-vec) (work !f64-vec) (out !f64-vec)) -> (r/Result f64-vec str)
-    (cond
-      ((fx< p end)
-       (let ((v (i32-vec-ref adj p)))
-         (if (fx= (i32-vec-ref io v) target)
-           (let* ((sv (f64-vec-ref work v)) (opd (f64-vec-ref work (fx+ n v)))
-                  (term (if (f64= su sv) opd (f64* (if (f64= sv 1.0) su (f64/ su sv)) opd))))
-             (dep-bt-all (f64+ sum term) su off adj (fx+ p 1) end target n u i tail st s base io work out))
-           (dep-bt-all sum su off adj (fx+ p 1) end target n u i tail st s base io work out))))
-      (t (let* (((work2 !f64-vec) (if (fx>= u 0) (f64-vec-set work (fx+ n u) (f64+ 1.0 sum)) work))
-                ((out2 !f64-vec) (if (fx>= u 0)
-                                   (let ((pos (fx+ base u))) (f64-vec-set out pos (f64+ (f64-vec-ref out pos) sum)))
-                                   out))
-                (i1 (fx- i 1)))
+      (t (let* ((n (btstate-n st)) (i1 (fx- tail 1)))
            (if (fx<= i1 n)
-             (reset-bt-dist st adj s base n tail io work2 out2)
-             (let ((u2 (i32-vec-ref io i1)))
-               (dep-bt-all 0.0 (f64-vec-ref work2 u2) off adj (i32-vec-ref off u2) (i32-vec-ref off (fx+ u2 1))
-                 (fx+ (i32-vec-ref io u2) 1) n u2 i1 tail st s base io work2 out2)))))))
+             (reset-bt-dist st adj s base n tail (fx+ n 1) io work out)
+             (let ((u0 (i32-vec-ref io i1)))
+               (dep-bt-all 0.0 (f64-vec-ref work u0) off adj (i32-vec-ref off u0) (i32-vec-ref off (fx+ u0 1))
+                 (fx+ (i32-vec-ref io u0) 1) n i1 st base
+                 (i32-vec-set (i32-vec-set io (fx* 2 n) tail) (fx+ (fx* 2 n) 1) s) work out)))))))
 
-  ;; Resets only the visited entries of dist back to -1 in a single-latch BCE-eligible loop.
-  (def- reset-bt-dist ((st BtState) (adj i32-vec) (s i64) (base i64) (i i64) (tail i64)
+  ;; Fused bit-exact reverse dependency sweep: zero per-vertex calls, branchless exact su/sv, reduced live params.
+  (def- dep-bt-all ((sum f64) (su f64) (off i32-vec) (adj i32-vec) (p i64) (end i64) (target i64) (n i64)
+                    (i i64) (st BtState) (base i64) (io !i32-vec) (work !f64-vec) (out !f64-vec))
+    -> (r/Result f64-vec str)
+    (if (fx< p end)
+      (let ((v (i32-vec-ref adj p)))
+        (if (fx= (i32-vec-ref io v) target)
+          (let ((term (f64* (f64/ su (f64-vec-ref work v)) (f64-vec-ref work (fx+ n v)))))
+            (dep-bt-all (f64+ sum term) su off adj (fx+ p 1) end target n i st base io work out))
+          (dep-bt-all sum su off adj (fx+ p 1) end target n i st base io work out)))
+      (let* ((u (i32-vec-ref io i)) (pos (fx+ base u))
+             ((work2 !f64-vec) (f64-vec-set work (fx+ n u) (f64+ 1.0 sum)))
+             ((out2 !f64-vec) (f64-vec-set out pos (f64+ (f64-vec-ref out pos) sum)))
+             (i1 (fx- i 1)))
+        (if (fx<= i1 n)
+          (reset-bt-dist st adj (i32-vec-ref io (fx+ (fx* 2 n) 1)) base n
+            (i32-vec-ref io (fx* 2 n)) (fx+ n 1) io work2 out2)
+          (let ((u2 (i32-vec-ref io i1)))
+            (dep-bt-all 0.0 (f64-vec-ref work2 u2) off adj (i32-vec-ref off u2) (i32-vec-ref off (fx+ u2 1))
+              (fx+ (i32-vec-ref io u2) 1) n i1 st base io work2 out2))))))
+
+  ;; Resets only the visited entries of dist back to unvis = n + 1 in a single-latch BCE-eligible loop.
+  (def- reset-bt-dist ((st BtState) (adj i32-vec) (s i64) (base i64) (i i64) (tail i64) (unvis i64)
                        (io !i32-vec) (work !f64-vec) (out !f64-vec)) -> (r/Result f64-vec str)
     (if (fx>= i tail)
       (bt-unweighted-range st adj (fx+ s 1) (fx+ base (btstate-stride st)) io work out)
-      (reset-bt-dist st adj s base (fx+ i 1) tail (i32-vec-set io (i32-vec-ref io i) -1) work out)))
+      (reset-bt-dist st adj s base (fx+ i 1) tail unvis (i32-vec-set io (i32-vec-ref io i) unvis) work out)))
 
   ;; Processes unweighted betweenness for sources [s, stop) reusing packed io and work arrays.
   (def- bt-unweighted-range ((st BtState) (adj i32-vec) (s i64) (base i64)
@@ -640,7 +732,7 @@
                     (lambda ((jb (pair i64 i64))) -> (r/Result f64-vec str)
                       (let ((a (car jb)) (b (cdr jb)))
                         (bt-unweighted-range (make-btstate off adj n b n) adj a 0
-                          (i32-vec-make (fx* 2 n) -1) (f64-vec-make (fx* 2 n) 0.0)
+                          (i32-vec-make (fx+ (fx* 2 n) 2) (fx+ n 1)) (f64-vec-make (fx* 2 n) 0.0)
                           (f64-vec-make (fx* (fx- b a) n) 0.0))))
                     js)))
         (join-bt-wave off adj n s workers chunk js res 0 out))))
@@ -728,7 +820,7 @@
             (with-weights (sources-w off adj ws n 0 counts w (f64-vec-make length 0.0)))
             ((and counts (fx= w 1))
              (bt-unweighted-range (make-btstate off adj n n 0) adj 0 0
-               (i32-vec-make (fx* 2 n) -1) (f64-vec-make (fx* 2 n) 0.0) (f64-vec-make n 0.0)))
+               (i32-vec-make (fx+ (fx* 2 n) 2) (fx+ n 1)) (f64-vec-make (fx* 2 n) 0.0) (f64-vec-make n 0.0)))
             (counts
              (let ((chunk (chunk-size n w per-source (if (fixnump max-cells) max-cells 0))))
                (bt-unweighted-par off adj n 0 w chunk (f64-vec-make n 0.0))))

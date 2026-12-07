@@ -964,8 +964,8 @@
                         (fx= (at r4m 0) 1) (s/contains (at r4m 2) a100diag))
                 "update-bench-docs rejects missing and non-regular explicit A100 ML files" f4f))
          (r5 (sh/exec-env env-base (append bench (list "--check")) "")))
-    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "130 benchmark output files"))
-         "update-bench-docs counts 12 combined SVGs, 114 responsive Light/Dark SVGs, plus 4 Markdown files (130 outputs)" f4g)))
+    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "132 benchmark output files"))
+         "update-bench-docs counts 12 combined SVGs, 116 responsive Light/Dark SVGs, plus 4 Markdown files (132 outputs)" f4g)))
 
 ;; Counts non-overlapping occurrences of needle in txt from byte offset pos.
 (def count-occurrences (txt needle pos acc)
@@ -978,7 +978,7 @@
 (def mk-bench-docs-root (dir) (!io !exec)
   (let ((r (sh/exec-cmd
              (list "/bin/sh" "-c"
-                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets/bench\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\" \"$d/bench/db\" \"$d/bench/web/techempower\" \"$d/bench/web/mvc\" \"$d/bench/dw\" \"$d/bench/alien_os\"; "
+                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets/bench\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\" \"$d/bench/db\" \"$d/bench/web/techempower\" \"$d/bench/web/mvc\" \"$d/bench/dw\" \"$d/bench/alien_os\" \"$d/bench/crypto\"; "
                         "cp README.md \"$d/\"; cp docs/benchmarks.md docs/concurrency-guide.md docs/ML-GUIDE.md \"$d/docs/\"; "
                         "cp docs/assets/bench-*.svg \"$d/docs/assets/\"; "
                         "if [ -d docs/assets/bench ]; then cp docs/assets/bench/*.svg \"$d/docs/assets/bench/\"; fi; "
@@ -993,7 +993,8 @@
                         "if [ -f bench/dw/results.json ]; then cp bench/dw/results.json \"$d/bench/dw/\"; fi; "
                         "if [ -f bench/alien_os/results.json ]; then cp bench/alien_os/results.json \"$d/bench/alien_os/\"; fi; "
                         "if [ -f bench/alien_os/kvm_md_results.json ]; then cp bench/alien_os/kvm_md_results.json \"$d/bench/alien_os/\"; fi; "
-                        "if [ -f bench/alien_os/density_results.json ]; then cp bench/alien_os/density_results.json \"$d/bench/alien_os/\"; fi")
+                        "if [ -f bench/alien_os/density_results.json ]; then cp bench/alien_os/density_results.json \"$d/bench/alien_os/\"; fi; "
+                        "if [ -f bench/crypto/results.json ]; then cp bench/crypto/results.json \"$d/bench/crypto/\"; fi")
                    "sh" dir)
              "")))
     (fx= (at r 0) 0)))

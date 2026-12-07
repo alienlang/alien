@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 96 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 105 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1212,6 +1212,116 @@ func xaObjElfFilterLocals(defs any, gseen any, acc any) any {
 	}
 }
 
+// True for a `func` symbol in .text that names a code entry (not a `.L*` block or private label).
+func xaObjElfEntryFuncP(d any) any {
+	nm := xaObjSymName(d)
+	return ((xaObjElfSymType(xaObjSymKind(d)) == 2) &&
+		(xaObjElfSecShndx(xaObjSymSec(d)) == 1) &&
+		stringp(nm) &&
+		(!((alLen(nm) >= 1) && (alAt(nm, 0) == 46))))
+}
+
+// Offsets of the code-entry `func` symbols of `defs`, prepended to `acc`.
+func xaObjElfFuncOffs(defs any, acc any) any {
+	if (defs == nil) {
+		return acc
+	} else if alTruthy(xaObjElfEntryFuncP(alHead(defs))) {
+		return xaObjElfFuncOffs(alTail(defs), alCons(xaObjSymOff(alHead(defs)), acc))
+	} else {
+		return xaObjElfFuncOffs(alTail(defs), acc)
+	}
+}
+
+// Merge two ascending integer lists, dropping duplicates.
+func xaObjElfMergeInts(a any, b any, acc any) any {
+	if (a == nil) {
+		return xaRevPrepend(acc, b)
+	} else if (b == nil) {
+		return xaRevPrepend(acc, a)
+	} else if (alHead(a) < alHead(b)) {
+		return xaObjElfMergeInts(alTail(a), b, alCons(alHead(a), acc))
+	} else if (alHead(a) > alHead(b)) {
+		return xaObjElfMergeInts(a, alTail(b), alCons(alHead(b), acc))
+	} else {
+		return xaObjElfMergeInts(alTail(a), alTail(b), alCons(alHead(a), acc))
+	}
+}
+
+// One pairwise merge pass over a list of ascending runs.
+func xaObjElfMergeRuns(runs any, acc any) any {
+	if (runs == nil) {
+		return reverse(acc)
+	} else if (alTail(runs) == nil) {
+		return reverse(alCons(alHead(runs), acc))
+	} else {
+		return xaObjElfMergeRuns(
+			alTail(alTail(runs)),
+			alCons(xaObjElfMergeInts(alHead(runs), alHead(alTail(runs)), nil), acc),
+		)
+	}
+}
+
+// Bottom-up merge sort of a run list down to one ascending run.
+func xaObjElfSortRuns(runs any) any {
+	if (runs == nil) {
+		return nil
+	} else if (alTail(runs) == nil) {
+		return alHead(runs)
+	} else {
+		return xaObjElfSortRuns(xaObjElfMergeRuns(runs, nil))
+	}
+}
+
+// Ascending, duplicate-free copy of the integer list `xs` (singleton runs merged bottom-up).
+func xaObjElfSortInts(xs any) any {
+	return xaObjElfSortRuns(xaObjElfSingletons(xs, nil))
+}
+
+// The singleton runs `((x) ...)` of list `xs`.
+func xaObjElfSingletons(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaObjElfSingletons(alTail(xs), alCons([]any{alHead(xs)}, acc))
+	}
+}
+
+// Map each offset of ascending list `starts` to the next one, the last to `end`.
+func xaObjElfNextMap(starts any, end any, m any) any {
+	if (starts == nil) {
+		return m
+	} else if (alTail(starts) == nil) {
+		return alPut(m, alHead(starts), end)
+	} else {
+		return xaObjElfNextMap(alTail(starts), end, alPut(m, alHead(starts), alHead(alTail(starts))))
+	}
+}
+
+// `defs` with every zero-size code-entry `func` symbol sized up to the next code entry (or the end of .text), the
+// extent its DWARF `DW_AT_high_pc` covers; sized symbols, objects and block labels are kept as they are.
+func xaObjElfSizeFuncs(defs any, nxt any, acc any) any {
+	if (defs == nil) {
+		return reverse(acc)
+	} else {
+		d := alHead(defs)
+		nx := func() any { if (alEqual(xaObjSymSize(d), 0) && alTruthy(xaObjElfEntryFuncP(d))) { return alGet(nxt, xaObjSymOff(d)) }; return nil }()
+		return xaObjElfSizeFuncs(
+			alTail(defs),
+			nxt,
+			alCons(func() any {
+				if (numberp(nx) && (nx > xaObjSymOff(d))) {
+					return xaAppendFast(
+						[]any{nth(0, d), nth(1, d), nth(2, d), (nx - xaObjSymOff(d)), nth(4, d)},
+						alTail(alTail(alTail(alTail(alTail(d))))),
+					)
+				} else {
+					return d
+				}
+			}(), acc),
+		)
+	}
+}
+
 // Emit a standard ELF64 relocatable object (ET_REL) as one flat byte string from an ObjBundle (x86-64 or AArch64).
 // Sections, relocations, symbols, and strings stream into bounded string blocks to avoid per-byte cons OOM on large objects.
 func xaObjElfEmit(bundle any) any {
@@ -1244,7 +1354,12 @@ func xaObjElfEmit(bundle any) any {
 	localM := xaObjElfIndexLocals(localDefs, textSz, dataSz, bssSz, map[any]any{})
 	gseen := xaObjElfCheckGlobals(globalDefs, textSz, dataSz, bssSz, map[any]any{})
 	_ = xaObjElfCheckExts(extSyms, gseen)
-	emitLocals := xaObjElfFilterLocals(localDefs, gseen, nil)
+	nxt := xaObjElfNextMap(
+		xaObjElfSortInts(xaObjElfFuncOffs(localDefs, xaObjElfFuncOffs(globalDefs, nil))),
+		textSz,
+		map[any]any{},
+	)
+	emitLocals := xaObjElfSizeFuncs(xaObjElfFilterLocals(localDefs, gseen, nil), nxt, nil)
 	strSt0 := []any{map[any]any{}, 1, []any{bytesByte(0)}, 1, nil}
 	sym0 := func() any {
 		__th_1 := []any{nil, 0, nil}
@@ -1255,7 +1370,7 @@ func xaObjElfEmit(bundle any) any {
 	}()
 	locR := xaObjElfEmitDefSymsBlk(emitLocals, 0, sym0, strSt0)
 	firstGlobal := alWrap((4 + xaListLen(emitLocals)))
-	globR := xaObjElfEmitDefSymsBlk(globalDefs, 1, alHead(locR), alTail(locR))
+	globR := xaObjElfEmitDefSymsBlk(xaObjElfSizeFuncs(globalDefs, nxt, nil), 1, alHead(locR), alTail(locR))
 	extStart := alWrap((firstGlobal + xaListLen(globalDefs)))
 	extR := xaObjElfEmitExtSymsBlk(extSyms, extStart, map[any]any{}, alHead(globR), alTail(globR))
 	extIdxM := nth(0, extR)
