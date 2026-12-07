@@ -29,6 +29,16 @@
   (defmacro present? (dense defs i mx)
     `(or ,dense (fx= (i64-vec-ref ,defs ,i) ,mx)))
 
+  ;; Dense prefix offsets for PLAIN byte arrays (6 register args, zero spills, #505 loop-BCE on out).
+  (def- plain-offsets-dense ((s str) (p i64) (end4 i64) (i i64) (n i64) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx>= i n) out)
+      ((fx> p end4) (i64-vec-set out 0 -1))
+      (t
+       (let ((q (fx+ (fx+ p 4) (bytes-u32-at s p))))
+         (if (fx> q (fx+ end4 4)) (i64-vec-set out 0 -1)
+           (plain-offsets-dense s q end4 (fx+ i 1) n (i64-vec-set out (fx+ i 1) q)))))))
+
   ;; Spaced prefix offsets for PLAIN values: each present entry advances past its 4-byte length and payload, a null
   ;; repeats the offset. Every length is checked against the extent; on failure offsets[0] becomes -1.
   (def- plain-offsets ((s str) (p i64) (end i64) (defs i64-vec) (mx i64) (dense bool) (base i64) (i i64) (n i64)
@@ -43,16 +53,27 @@
 
   ;; Borrows a PLAIN BYTE_ARRAY page as a prefixed segment after checking every length.
   (def plain-seg ((s str) (p i64) (end i64) (base i64) (n i64) (defs i64-vec) (mx i64) (dense bool)) -> (r/Result Seg str)
-    (let ((off (plain-offsets s p end defs mx dense base 0 n (i64-vec-set (i64-vec-make (fx+ n 1) 0) 0 p))))
+    (let* (((init !i64-vec) (i64-vec-set (i64-vec-make (fx+ n 1) 0) 0 p))
+           (off (if dense (plain-offsets-dense s p (fx- end 4) 0 n init)
+                  (plain-offsets s p end defs mx nil base 0 n init))))
       (if (fx< (i64-vec-ref off 0) 0) (r/Err "parquet: truncated PLAIN byte array")
         (r/Ok (make-seg base n s off t)))))
+
+  ;; Dense offsets for back-to-back fixed-width values (5 args, #505 loop-BCE on out).
+  (def- fixed-offsets-dense ((wd i64) (i i64) (n i64) (acc i64) (out !i64-vec)) -> !i64-vec
+    (if (fx>= i n) out
+      (let ((a (fx+ acc wd)))
+        (fixed-offsets-dense wd (fx+ i 1) n a (i64-vec-set out (fx+ i 1) a)))))
 
   ;; Spaced offsets for fixed-width values laid out back to back from start.
   (def- fixed-offsets ((defs i64-vec) (mx i64) (dense bool) (base i64) (wd i64) (i i64) (n i64) (acc i64)
                        (out !i64-vec)) -> !i64-vec
-    (if (fx= i n) out
-      (let ((a (if (present? dense defs (fx+ base i) mx) (fx+ acc wd) acc)))
-        (fixed-offsets defs mx dense base wd (fx+ i 1) n a (i64-vec-set out (fx+ i 1) a)))))
+    (cond
+      (dense (fixed-offsets-dense wd i n acc out))
+      ((fx= i n) out)
+      (t
+       (let ((a (if (fx= (i64-vec-ref defs (fx+ base i)) mx) (fx+ acc wd) acc)))
+         (fixed-offsets defs mx nil base wd (fx+ i 1) n a (i64-vec-set out (fx+ i 1) a))))))
 
   ;; Borrows the page buffer for back-to-back fixed-width values (PLAIN FLBA and INT96).
   (def fixed-seg ((s str) (p i64) (wd i64) (base i64) (n i64) (defs i64-vec) (mx i64) (dense bool)) -> Seg

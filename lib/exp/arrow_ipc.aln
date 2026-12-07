@@ -403,9 +403,8 @@
         (case w
           ((2) (let ((x (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))))
                  (float-of (fx>= x 32768) (fxand (fxshr x 10) 31) (fxand x 1023) 31 10 15)))
-          ((4) (let ((x (bytes-u32-at s p))) (float-of (fx>= x 2147483648) (fxand (fxshr x 23) 255) (fxand x 8388607) 255 23 127)))
-          (else (let ((lo (bytes-u32-at s p)) (hi (bytes-u32-at s (fx+ p 4))))
-                  (float-of (fx>= hi 2147483648) (fxand (fxshr hi 20) 2047) (fxor (fxshl (fxand hi 1048575) 32) lo) 2047 52 1023)))))))
+          ((4) (let ((x (bytes-f32-at s p))) (if (f64= x x) x (column-nan s (fx+ p 3)))))
+          (else (let ((x (bytes-f64-at s p))) (if (f64= x x) x (column-nan s (fx+ p 7)))))))))
 
   ;; Every entry of a float array as an f64-vec, with nulls read as zero and NaNs normalized as in float-at.
   ;; Arrays of other types, dictionary-encoded arrays and arrays past the vector cap give an empty vector.
