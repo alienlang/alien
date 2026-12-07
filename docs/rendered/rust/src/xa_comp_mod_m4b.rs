@@ -808,7 +808,7 @@ fn xa_air_m4b_par_fused_lower_loop(hfuncs: Val, data_kinds: Val, bclo_tbl: Val, 
     if hfuncs.is_none() {
         vec![reverse(acc), jit_p, bclo_seen, bclo_acc, rt_acc]
     } else {
-        let afn1 = xa_air_opt_h_fn(head(hfuncs));
+        let afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds);
         let afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds);
         let afn3 = xa_air_opt_l_fn(afn2);
         let afn4 = (if pctx.is_none() { afn3 } else { xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)) });
@@ -881,7 +881,7 @@ fn xa_air_m4b_par_fused_stream_loop(hfuncs: Val, data_kinds: Val, fn_lbl_map: Va
     if hfuncs.is_none() {
         vec![mod_, sst, sdefs, jit_p, bclo_seen, bclo_acc, rt_acc]
     } else {
-        let afn1 = xa_air_opt_h_fn(head(hfuncs));
+        let afn1 = xa_air_opt_h_fn_dk(head(hfuncs), data_kinds);
         let afn2 = xa_air_h2l_fn_with_data(afn1, data_kinds);
         let afn3 = xa_air_opt_l_fn(afn2);
         let afn4 = (if pctx.is_none() { afn3 } else { xa_air_attach_prof_fid_one(afn3, head(pctx), tail(pctx)) });
