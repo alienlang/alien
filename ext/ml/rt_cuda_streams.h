@@ -1906,4 +1906,45 @@ static inline bool rt_streams_is_comm(const RtCudaStreamsState *ss, CUstream s) 
     return ss && s && s == ss->comm_stream;
 }
 
+/* rt_dist.h hook: true iff neither the comm stream nor any per-group comm lane has queued work, so the one-shot
+ * arena (owned by the compute stream) is never reused while a lane collective may still run (fail closed: a
+ * query error counts as busy). */
+static bool rt_streams_comm_idle(RtState *st) {
+    if (!st || !st->streams_state || !st->is_cuda || !st->cu.loaded) return true;
+    RtCudaStreamsState *ss = (RtCudaStreamsState *)st->streams_state;
+    if (!g_nccl_p2p.cuStreamQuery) return false;
+    if (ss->comm_stream && g_nccl_p2p.cuStreamQuery(ss->comm_stream) != CUDA_SUCCESS) return false;
+    for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
+        if (ss->lanes[i].stream && g_nccl_p2p.cuStreamQuery(ss->lanes[i].stream) != CUDA_SUCCESS) return false;
+    }
+    return true;
+}
+/* No wedge tracking in this tree: a failed replay takes the synchronous bounded drain (rt_dg_abort_async below),
+ * which poisons the session instead of leaving comm kernels running. */
+static bool rt_streams_comm_wedged(void) { return false; }
+
+static void rt_dg_streams_ensure(RtState *st) {
+    char ec[64] = {0}, eb[256] = {0};
+    (void)rt_streams_ensure(st, ec, eb, sizeof(eb));
+}
+static void rt_dg_abort_mask(RtState *st, uint32_t mask) {
+    (void)st;
+    for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
+        if ((mask & (1u << i)) && g_dist_groups[i].active) rt_nccl_abort_comm(&g_dist_groups[i]);
+    }
+}
+/* This tree has no background drain helper (C4 B3), so report "not started": the caller then runs the synchronous
+ * C3 abort with its bounded stream drain and poisoning, instead of returning while the session stream may still run
+ * the aborted replay with no drain gate in front of later RPCs. */
+static bool rt_dg_abort_async(RtState *st, uint32_t mask, int gid) {
+    (void)st; (void)mask; (void)gid;
+    return false;
+}
+/* Nothing ever drains in the background here: 1 = drained (DIST_GRAPH_DRAIN reports draining=0, not forever 1). */
+static int rt_dg_drain_wait(RtState *st, int64_t wait_ms) {
+    (void)st; (void)wait_ms;
+    return 1;
+}
+static inline bool rt_dg_drain_active(void) { return false; }
+
 #endif /* ALIEN_ML_RT_CUDA_STREAMS_H */

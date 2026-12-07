@@ -35,7 +35,7 @@
           l3ropescaling-high-freq l3ropescaling-orig-max-pos l3-rope-scaling-31
           l3-config-8b l3-config-scaled l3-parse-config-json l3-param-names l3-param-count
           L3Sampling make-l3sampling l3-greedy
-          l3-x! l3-call! l3-alloc! l3-free-all!
+          l3-x! l3-call! l3-alloc! l3-free-all! l3-set-ctx!
           l3-make-random-checkpoint!
           L3Model l3model-cfg l3model-rope-scaling l3model-handles l3model-load-ms l3model-weight-bytes
           l3-load! l3-load-with-rope! l3-load-dir! l3-model-free!
@@ -807,6 +807,10 @@
   ;; Overwrites the next decode step's input token ids in place (e.g. teacher-forced evaluation).
   (def l3-set-tokens! ((sess rt/RtSession) (e L3Engine) (toks (list i64))) -> bool (!io !fs !net !try)
     (update-i32! sess (l3engine-tok e) toks))
+
+  ;; Overwrites the per-slot context lengths in place so a speculative draft can roll back rejected tokens.
+  (def l3-set-ctx! ((sess rt/RtSession) (e L3Engine) (ctxs (list i64))) -> bool (!io !fs !net !try)
+    (update-i32! sess (l3engine-ctx e) ctxs))
 
   ;; One eager (uncaptured) decode step regardless of the engine graph (parity checks).
   (def l3-decode-eager! ((sess rt/RtSession) (e L3Engine)) -> (list i64) (!io !fs-ro !net !try)
