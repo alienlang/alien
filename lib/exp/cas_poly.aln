@@ -17,7 +17,12 @@
   (export Poly poly-coeffs poly-from-list poly-to-list poly-deg poly-zero-p poly-lead poly-add poly-sub poly-neg
           poly-scale poly-mul poly-pow poly-divmod poly-div poly-rem poly-gcd poly-monic poly-deriv poly-eval
           poly-equal poly-square-free poly-roots-rational poly-sturm poly-count-roots poly-count-real-roots
-          poly-from-expr poly-to-expr poly-x poly-const)
+          poly-from-expr poly-to-expr poly-x poly-const
+          Rat CasLimits cas-limits cas-default-limits cas-limits-view
+          rat-make rat-valid? rat-add rat-sub rat-mul rat-div rat-cmp rat-pow
+          cas-poly-make cas-poly-from-ints cas-poly-coefficients cas-poly-add cas-poly-sub cas-poly-mul
+          cas-poly-divmod cas-poly-eval cas-poly-deriv cas-poly-gcd cas-poly-xgcd cas-poly-sqfree
+          cas-poly-resultant cas-poly-rational-roots cas-poly-sturm-chain cas-poly-sign-at)
 
   ;; A polynomial: coefficients c0, c1, ... with a nonzero last coefficient.
   (struct Poly (coeffs (vec q/Rat)))
@@ -224,8 +229,9 @@
   ;; a^n; Err past the degree or digit limits or the work budget. A constant goes through rat-pow under the
   ;; digit limit; otherwise every coefficient of a^n is at most (sum |a_i|)^n over l^n, which bounds the digits,
   ;; and the final squaring, which dominates, bounds the arithmetic.
-  (def poly-pow ((lim x/CasLimits) (a Poly) (n i64)) -> (r/Result Poly str)
-    (cond ((fx< n 0) (r/Err "cas: negative polynomial power"))
+  (def poly-pow ((lim x/CasLimits) (a Poly) (n int)) -> (r/Result Poly str)
+    (cond ((not (fixnump n)) (r/Err "cas: polynomial power out of range"))
+          ((fx< n 0) (r/Err "cas: negative polynomial power"))
           ((fx= n 0) (r/Ok (poly-const (q/rat-one))))
           ((poly-zero-p a) (r/Ok (pzero)))
           ((fx= (poly-deg a) 0)
@@ -536,4 +542,626 @@
     (if (fx> k (poly-deg p)) acc
       (to-terms lim p v (fx+ k 1)
         (if (q/rat-zero-p (coef p k)) acc
-          (cons (x/mk-mul2 lim (x/e-num (coef p k)) (x/mk-pow lim (x/e-var v) (x/e-int k))) acc))))))
+          (cons (x/mk-mul2 lim (x/e-num (coef p k)) (x/mk-pow lim (x/e-var v) (x/e-int k))) acc)))))
+
+  ;; Bounded arithmetic for exact polynomial systems. The legacy symbolic-expression
+  ;; API above keeps its own limits and source compatibility.
+  (type Rat q/Rat)
+  (type Bounds (tuple int int int))
+  (type Policy (tuple i64 i64 i64 i64 i64 Bounds))
+
+  ;; Stores only public budget knobs; derived bounds are built after validation.
+  (struct CasLimits (degree int) (terms int) (variables int) (steps int) (bits int))
+
+  ;; Rejects invalid dimensions before any fixnum indexing or exponentiation.
+  (def cas-limits ((degree int) (terms int) (variables int) (steps int) (bits int)) -> (r/Result CasLimits str)
+    (if (policy-fields? degree terms variables steps bits)
+      (r/Ok (make-caslimits degree terms variables steps bits))
+      (r/Err "cas: invalid limits")))
+
+  ;; Fits moderate exact systems and high-precision real root isolation.
+  (def cas-default-limits () -> CasLimits (make-caslimits 64 128 8 4096 4096))
+
+  ;; Narrows raw values only after their complete representation is validated.
+  (def- (checked a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
+
+  ;; Recovers the checked polynomial handle without trusting an unvalidated tag.
+  (def- (as-poly a) ((x a)) -> Poly (checked x))
+
+  ;; Recovers a rational only after the raw canonical-form check.
+  (def- (as-rat a) ((x a)) -> Rat (checked x))
+
+  ;; Tests a raw lane before interpreting it as an index.
+  (def- (range-fix? a) ((n a) (lo i64) (hi i64)) -> bool
+    (and (fixnump n) (let (((v i64) (checked n))) (and (fx>= v lo) (fx<= v hi)))))
+
+  ;; Caps coefficient limbs, intermediate collection sizes and iteration counts.
+  (def- (policy-fields? a b c d e) ((deg a) (terms b) (vars c) (steps d) (bits e)) -> bool
+    (and (range-fix? deg 0 128) (range-fix? terms 1 256) (range-fix? vars 1 12)
+         (range-fix? steps 1 16384) (range-fix? bits 1 8192)))
+
+  ;; Computes a small, already-bounded power without linear recursion.
+  (def- pow2-b ((k i64)) -> int
+    (if (fx= k 0) 1
+      (let ((h (pow2-b (fxshr k 1))))
+        (if (fx= (fxand k 1) 0) (* h h) (* 2 (* h h))))))
+
+  ;; Embeds the default bounds as exact constants, keeping validation cheap inside sparse reductions.
+  (defmacro default-bounds ()
+    (let* ((pow (lambda (self n) (if (= n 0) 1
+                   (let ((h (self self (/ n 2)))) (if (= (mod n 2) 0) (* h h) (* 2 (* h h)))))))
+           (half (pow pow 2048)) (full (- (* half half) 1)))
+      (list (quote vec) full (- 0 full) (- half 1))))
+
+  ;; Builds custom bounds only after the policy has proved a small, nonnegative bit count.
+  (def- limits-bounds ((bits i64)) -> Bounds
+    (if (fx= bits 4096) (default-bounds)
+      (let* ((half (pow2-b (fxshr bits 1)))
+             (value (if (fx= (fxand bits 1) 0) (* half half) (* 2 (* half half))))
+             (full (- value 1)))
+        (vec full (- 0 full) (- half 1)))))
+
+  ;; Validates even reader-forged tags and fields before computing derived caps.
+  (def (cas-limits-view a) ((lim a)) -> (r/Result Policy str)
+    (if (and (vecp lim) (fx= (len lim) 6) (equal (vec-ref lim 0) '__struct_exp.cas_poly/caslimits)
+             (policy-fields? (vec-ref lim 1) (vec-ref lim 2) (vec-ref lim 3) (vec-ref lim 4) (vec-ref lim 5)))
+      (let ((bits (fixi (vec-ref lim 5))))
+        (r/Ok (vec (fixi (vec-ref lim 1)) (fixi (vec-ref lim 2)) (fixi (vec-ref lim 3)) (fixi (vec-ref lim 4)) bits
+                   (limits-bounds bits))))
+      (r/Err "cas: invalid limits")))
+
+  ;; Checks magnitude without copying, negating or rendering an untrusted integer.
+  (def- (fits? a) ((n a) (b Bounds)) -> bool
+    (and (integerp n) (let (((v int) (checked n)))
+      (if (>= v 0) (<= v (vec-ref b 0)) (>= v (vec-ref b 1))))))
+
+  ;; Rejects rather than allocating an over-budget integer product.
+  (def- bounded-times ((a int) (b int) (caps Bounds)) -> (? int)
+    (cond ((or (= a 0) (= b 0)) 0)
+          ((= a 1) (if (fits? b caps) b nil)) ((= b 1) (if (fits? a caps) a nil))
+          (t (let ((aa (q/iabs-int a)) (bb (q/iabs-int b)))
+               (if (or (and (<= aa (vec-ref caps 2)) (<= bb (vec-ref caps 2))) (<= aa (/ (vec-ref caps 0) bb))) (* a b) nil)))))
+
+  ;; Opposite signs cannot increase magnitude; same signs must fit before addition.
+  (def- bounded-plus ((a int) (b int) (caps Bounds)) -> (? int)
+    (cond
+      ((or (and (>= a 0) (<= b 0)) (and (<= a 0) (>= b 0))
+           (and (<= (q/iabs-int a) (vec-ref caps 2)) (<= (q/iabs-int b) (vec-ref caps 2))))
+       (+ a b))
+      ((<= (q/iabs-int a) (- (vec-ref caps 0) (q/iabs-int b))) (+ a b))
+      (t nil)))
+
+  ;; Lifts checked integer arithmetic into a Result without conflating zero and failure.
+  (defmacro bit-let (name expr body)
+    (list 'let (list (list name expr))
+      (list 'if (list 'integerp name) body (list 'r/Err "cas: coefficient bit limit"))))
+
+  ;; Recognizes only canonical rational values, with shape and magnitude checked before gcd.
+  (def- (rat-valid-b? a) ((value a) (b Bounds)) -> bool
+    (and (vecp value) (fx= (len value) 3) (equal (vec-ref value 0) '__struct_exp.rational/rat)
+         (fits? (vec-ref value 1) b) (fits? (vec-ref value 2) b) (> (vec-ref value 2) 0)
+         (or (= (vec-ref value 2) 1) (= (q/igcd (vec-ref value 1) (vec-ref value 2)) 1))))
+
+  ;; Tests raw rational records without trusting nominal runtime tags.
+  (def (rat-valid? a b) ((lim a) (value b)) -> bool
+    (match (cas-limits-view lim) ((r/Ok policy) (rat-valid-b? value (vec-ref policy 5))) ((r/Err _) nil)))
+
+  ;; Constructs a canonical rational under the supplied bit ceiling.
+  (def (rat-make a) ((lim a) (n int) (d int)) -> (r/Result Rat str)
+    (ok-let ((policy (cas-limits-view lim)))
+      (if (and (fits? n (vec-ref policy 5)) (fits? d (vec-ref policy 5))) (q/rat-make n d)
+        (r/Err "cas: coefficient bit limit"))))
+
+  ;; Adds with the shared denominator gcd removed before multiplying.
+  (def- rat-sum-b ((a Rat) (b Rat) (caps Bounds)) -> (r/Result Rat str)
+    (let* ((d1 (q/rat-den a)) (d2 (q/rat-den b)) (g (q/igcd d1 d2)) (u (/ d1 g)) (v (/ d2 g)))
+      (bit-let x (bounded-times (q/rat-num a) v caps)
+        (bit-let y (bounded-times (q/rat-num b) u caps)
+          (bit-let n (bounded-plus x y caps)
+            (let ((h (q/igcd n g)))
+              (bit-let d (bounded-times u (/ d2 h) caps) (q/rat-make (/ n h) d))))))))
+
+  ;; Multiplies with cross-cancellation, checking each remaining product in advance.
+  (def- rat-times-b ((a Rat) (b Rat) (caps Bounds)) -> (r/Result Rat str)
+    (let ((n1 (q/rat-num a)) (n2 (q/rat-num b)) (d1 (q/rat-den a)) (d2 (q/rat-den b)))
+      (if (or (= n1 0) (= n2 0)) (r/Ok (q/rat-zero))
+        (let ((g (q/igcd n1 d2)) (h (q/igcd n2 d1)))
+          (bit-let n (bounded-times (/ n1 g) (/ n2 h) caps)
+            (bit-let d (bounded-times (/ d1 h) (/ d2 g) caps) (q/rat-make n d)))))))
+
+  ;; Divides only after establishing a nonzero divisor.
+  (def- rat-quot-b ((a Rat) (b Rat) (caps Bounds)) -> (r/Result Rat str)
+    (ok-let ((inv (q/rat-inv b))) (rat-times-b a inv caps)))
+
+  ;; Checks both raw operands once before selecting a rational operation.
+  (def- (rat-op a b c) ((lim a) (x b) (y c) (op i64)) -> (r/Result Rat str)
+    (ok-let ((l (cas-limits-view lim)))
+      (let ((caps (vec-ref l 5)))
+        (if (and (rat-valid-b? x caps) (rat-valid-b? y caps))
+          (case op (0 (rat-sum-b (as-rat x) (as-rat y) caps)) (1 (rat-sum-b (as-rat x) (q/rat-neg (as-rat y)) caps))
+            (2 (rat-times-b (as-rat x) (as-rat y) caps)) (else (rat-quot-b (as-rat x) (as-rat y) caps)))
+          (r/Err "cas: invalid rational")))))
+
+  ;; Adds two bounded canonical rationals.
+  (def (rat-add a b c) ((lim a) (x b) (y c)) -> (r/Result Rat str) (rat-op lim x y 0))
+
+  ;; Subtracts two bounded canonical rationals.
+  (def (rat-sub a b c) ((lim a) (x b) (y c)) -> (r/Result Rat str) (rat-op lim x y 1))
+
+  ;; Multiplies two bounded canonical rationals.
+  (def (rat-mul a b c) ((lim a) (x b) (y c)) -> (r/Result Rat str) (rat-op lim x y 2))
+
+  ;; Divides two bounded canonical rationals; zero divisors are errors.
+  (def (rat-div a b c) ((lim a) (x b) (y c)) -> (r/Result Rat str) (rat-op lim x y 3))
+
+  ;; Orders rationals exactly. The two comparison-only products have a fixed 2B-bit bound.
+  (def (rat-cmp a b c) ((lim a) (x b) (y c)) -> (r/Result i64 str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (and (rat-valid-b? x (vec-ref l 5)) (rat-valid-b? y (vec-ref l 5))) (r/Ok (q/rat-cmp (as-rat x) (as-rat y)))
+        (r/Err "cas: invalid rational"))))
+
+  ;; Squares only powers that are actually needed by the exponent.
+  (def- rat-power-b ((x Rat) (k i64) (b Bounds)) -> (r/Result Rat str)
+    (cond ((fx= k 0) (r/Ok (q/rat-one))) ((fx= k 1) (r/Ok x))
+          (t (ok-let ((h (rat-power-b x (fxshr k 1) b)) (s (rat-times-b h h b)))
+               (if (fx= (fxand k 1) 0) (r/Ok s) (rat-times-b s x b))))))
+
+  ;; Rejects negative or over-budget exponents before indexing or squaring.
+  (def (rat-pow a b) ((lim a) (x b) (k int)) -> (r/Result Rat str)
+    (ok-let ((l (cas-limits-view lim)))
+      (cond ((not (and (fixnump k) (fx>= k 0) (fx<= k (vec-ref l 3)))) (r/Err "cas: invalid exponent"))
+            ((not (rat-valid-b? x (vec-ref l 5))) (r/Err "cas: invalid rational"))
+            (t (rat-power-b (as-rat x) k (vec-ref l 5))))))
+
+  ;; Scans a raw coefficient vector only after checking its length against both budgets.
+  (def- (coeff-valid? a) ((v a) (l Policy) (i i64) (integers bool)) -> bool
+    (and (vecp v) (fx<= (len v) (vec-ref l 1)) (fx<= (len v) (fx+ (vec-ref l 0) 1))
+         (or (fx= i (len v))
+             (and (if integers (fits? (vec-ref v i) (vec-ref l 5)) (rat-valid-b? (vec-ref v i) (vec-ref l 5)))
+                  (coeff-valid? v l (fx+ i 1) integers)))))
+
+  ;; Verifies Poly shape, canonical coefficients and the absence of trailing zeros.
+  (def- (poly-valid-b? a) ((p a) (l Policy)) -> bool
+    (and (vecp p) (fx= (len p) 2) (equal (vec-ref p 0) '__struct_exp.cas_poly/poly)
+         (coeff-valid? (vec-ref p 1) l 0 nil)
+         (let ((v (vec-ref p 1))) (or (fx= (len v) 0) (not (q/rat-zero-p (vec-ref v -1)))))))
+
+  ;; Drops leading zeroes from an integer vector while converting it to rationals.
+  (def- bounded-int-coeffs ((xs (vec int)) (i i64) (acc (list Rat))) -> Poly
+    (if (fx< i 0) (make-poly (apply vec acc))
+      (let ((v (vec-ref xs i)))
+        (bounded-int-coeffs (checked xs) (fx- i 1) (if (and (null acc) (= v 0)) nil (cons (q/rat-from-int v) acc))))))
+
+  ;; Constructs a normalized dense polynomial from an integer coefficient vector, low degree first.
+  (def (cas-poly-from-ints a b) ((lim a) (xs b)) -> (r/Result Poly str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (coeff-valid? xs l 0 t) (r/Ok (bounded-int-coeffs (checked xs) (fx- (len xs) 1) nil))
+        (r/Err "cas: invalid integer coefficients or polynomial limit"))))
+
+  ;; Constructs a normalized polynomial from a vector of canonical rationals, low degree first.
+  (def (cas-poly-make a b) ((lim a) (xs b)) -> (r/Result Poly str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (coeff-valid? xs l 0 nil) (r/Ok (poly-from-list (vec-list (checked xs) (fx- (len xs) 1) nil)))
+        (r/Err "cas: invalid rational coefficients or polynomial limit"))))
+
+  ;; Returns checked coefficients without exposing the raw polynomial constructor.
+  (def (cas-poly-coefficients a b) ((lim a) (p b)) -> (r/Result (vec Rat) str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (poly-valid-b? p l) (r/Ok (poly-coeffs (as-poly p))) (r/Err "cas: invalid polynomial"))))
+
+  ;; Builds a coefficientwise sum from high degree down.
+  (def- add-b ((a Poly) (b Poly) (l Policy) (i i64) (acc (list Rat)) (sub bool)) -> (r/Result Poly str)
+    (if (fx< i 0) (r/Ok (make-poly (apply vec acc)))
+      (ok-let ((c (rat-sum-b (coef a i) (if sub (q/rat-neg (coef b i)) (coef b i)) (vec-ref l 5))))
+        (add-b a b l (fx- i 1) (if (and (null acc) (q/rat-zero-p c)) nil (cons c acc)) sub))))
+
+  ;; Adds validated dense polynomials without creating a temporary dense copy.
+  (def (cas-poly-add a b c) ((lim a) (x b) (y c)) -> (r/Result Poly str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (and (poly-valid-b? x l) (poly-valid-b? y l)) (add-b (as-poly x) (as-poly y) l (maxdeg (as-poly x) (as-poly y)) nil nil)
+        (r/Err "cas: invalid polynomial"))))
+
+  ;; Subtracts validated dense polynomials and trims the canceled leading terms.
+  (def (cas-poly-sub a b c) ((lim a) (x b) (y c)) -> (r/Result Poly str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (and (poly-valid-b? x l) (poly-valid-b? y l)) (add-b (as-poly x) (as-poly y) l (maxdeg (as-poly x) (as-poly y)) nil t)
+        (r/Err "cas: invalid polynomial"))))
+
+  ;; Accumulates one coefficient of the schoolbook convolution.
+  (def- conv-b ((a Poly) (b Poly) (l Policy) (k i64) (i i64) (hi i64) (acc Rat)) -> (r/Result Rat str)
+    (if (fx> i hi) (r/Ok acc)
+      (ok-let ((p (rat-times-b (coef a i) (coef b (fx- k i)) (vec-ref l 5))) (s (rat-sum-b acc p (vec-ref l 5))))
+        (conv-b a b l k (fx+ i 1) hi s))))
+
+  ;; Emits a dense product for a previously checked output degree.
+  (def- mul-coeff-b ((a Poly) (b Poly) (l Policy) (k i64) (acc (list Rat))) -> (r/Result Poly str)
+    (if (fx< k 0) (r/Ok (make-poly (apply vec acc)))
+      (let ((lo (if (fx> k (poly-deg b)) (fx- k (poly-deg b)) 0)) (hi (if (fx< k (poly-deg a)) k (poly-deg a))))
+        (ok-let ((c (conv-b a b l k lo hi (q/rat-zero)))) (mul-coeff-b a b l (fx- k 1) (cons c acc))))))
+
+  ;; Rejects degree and dense slot growth before allocating any product coefficients.
+  (def- mul-b ((a Poly) (b Poly) (l Policy)) -> (r/Result Poly str)
+    (if (or (poly-zero-p a) (poly-zero-p b)) (r/Ok (pzero))
+      (let ((k (fx+ (poly-deg a) (poly-deg b))))
+        (if (or (fx> k (vec-ref l 0)) (fx>= k (vec-ref l 1))) (r/Err "cas: product degree limit")
+          (mul-coeff-b a b l k nil)))))
+
+  ;; Multiplies validated dense polynomials with checked coefficient convolutions.
+  (def (cas-poly-mul a b c) ((lim a) (x b) (y c)) -> (r/Result Poly str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (and (poly-valid-b? x l) (poly-valid-b? y l)) (mul-b (as-poly x) (as-poly y) l)
+        (r/Err "cas: invalid polynomial"))))
+
+  ;; Cancels one leading term, sharing the untouched low-degree remainder tail.
+  (def- divide-head-b ((xs (list Rat)) (ys (list Rat)) (c Rat) (b Bounds) (acc (list Rat))) -> (r/Result (list Rat) str)
+    (if (null ys) (r/Ok (rev-onto acc xs))
+      (ok-let ((p (rat-times-b c (car ys) b)) (s (rat-sum-b (car xs) (q/rat-neg p) b)))
+        (divide-head-b (cdr xs) (cdr ys) c b (cons s acc)))))
+
+  ;; Runs exactly the number of dense quotient slots implied by the two degrees.
+  (def- divide-loop-b ((xs (list Rat)) (ys (list Rat)) (k i64) (b Bounds) (qs (list Rat))) -> (r/Result (pair Poly Poly) str)
+    (if (fx<= k 0) (r/Ok (cons (poly-from-list qs) (poly-from-list (reverse xs))))
+      (ok-let ((c (rat-quot-b (car xs) (car ys) b))
+               (tail (if (q/rat-zero-p c) (r/Ok (cdr xs)) (divide-head-b (cdr xs) (cdr ys) c b nil))))
+        (divide-loop-b tail ys (fx- k 1) b (cons c qs)))))
+
+  ;; Handles the zero divisor before starting dense long division.
+  (def- div-b ((a Poly) (b Poly) (l Policy)) -> (r/Result (pair Poly Poly) str)
+    (cond ((poly-zero-p b) (r/Err "cas: polynomial division by zero"))
+          ((fx< (poly-deg a) (poly-deg b)) (r/Ok (cons (pzero) a)))
+          (t (divide-loop-b (high-list a) (high-list b) (fx+ (fx- (poly-deg a) (poly-deg b)) 1) (vec-ref l 5) nil))))
+
+  ;; Computes a checked exact quotient and remainder over Q[x].
+  (def (cas-poly-divmod a b c) ((lim a) (x b) (y c)) -> (r/Result (pair Poly Poly) str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (and (poly-valid-b? x l) (poly-valid-b? y l)) (div-b (as-poly x) (as-poly y) l) (r/Err "cas: invalid polynomial"))))
+
+  ;; Uses Horner's rule with a checked update for each coefficient.
+  (def- eval-b ((xs (list Rat)) (at-x Rat) (b Bounds) (acc Rat)) -> (r/Result Rat str)
+    (if (null xs) (r/Ok acc)
+      (ok-let ((m (rat-times-b acc at-x b)) (a (rat-sum-b m (car xs) b))) (eval-b (cdr xs) at-x b a))))
+
+  ;; Evaluates a validated dense polynomial at a canonical rational point.
+  (def (cas-poly-eval a b c) ((lim a) (p b) (at-x c)) -> (r/Result Rat str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (and (poly-valid-b? p l) (rat-valid-b? at-x (vec-ref l 5))) (eval-b (high-list (as-poly p)) (as-rat at-x) (vec-ref l 5) (q/rat-zero))
+        (r/Err "cas: invalid polynomial or point"))))
+
+  ;; Differentiates only after cross-canceling the index with the coefficient denominator.
+  (def- deriv-b ((p Poly) (l Policy) (i i64) (acc (list Rat))) -> (r/Result Poly str)
+    (if (fx<= i 0) (r/Ok (make-poly (apply vec acc)))
+      (ok-let ((c (rat-times-b (q/rat-from-int i) (coef p i) (vec-ref l 5))))
+        (deriv-b p l (fx- i 1) (cons c acc)))))
+
+  ;; Returns the formal derivative within the coefficient ceiling.
+  (def (cas-poly-deriv a b) ((lim a) (p b)) -> (r/Result Poly str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (poly-valid-b? p l) (deriv-b (as-poly p) l (poly-deg (as-poly p)) nil) (r/Err "cas: invalid polynomial"))))
+
+  ;; Integralizes rational coefficients against their least common denominator.
+  (def- den-lcm-b ((xs (list Rat)) (cur int) (b Bounds)) -> (r/Result int str)
+    (if (null xs) (r/Ok cur)
+      (let ((d (q/rat-den (car xs))))
+        (bit-let next (bounded-times (/ cur (q/igcd cur d)) d b)
+          (den-lcm-b (cdr xs) next b)))))
+
+  ;; Emits integer coefficients in reverse, which is high-to-low for a low-first input.
+  (def- clear-b ((xs (list Rat)) (lcm int) (b Bounds) (acc (list int))) -> (r/Result (list int) str)
+    (if (null xs) (r/Ok acc)
+      (bit-let n (bounded-times (q/rat-num (car xs)) (/ lcm (q/rat-den (car xs))) b)
+        (clear-b (cdr xs) lcm b (cons n acc)))))
+
+  ;; Preserves the positive scale needed to recover the rational resultant.
+  (def- integral-b ((p Poly) (b Bounds)) -> (r/Result (pair int (list int)) str)
+    (let ((xs (poly-to-list p)))
+      (ok-let ((d (den-lcm-b xs 1 b)) (ys (clear-b xs d b nil))) (r/Ok (cons d ys)))))
+
+  ;; Computes positive content, so primitive parts preserve signs at every real point.
+  (def- content-b ((xs (list int)) (g int)) -> int
+    (if (or (null xs) (= g 1)) g (content-b (cdr xs) (q/igcd g (car xs)))))
+
+  ;; Divides every integer coefficient by nonzero, exact content or PRS scale.
+  (def- scale-down-b ((xs (list int)) (g int) (acc (list int))) -> (list int)
+    (if (null xs) (reverse acc) (scale-down-b (cdr xs) g (cons (/ (car xs) g) acc))))
+
+  ;; Small integer representatives keep fraction-free remainder coefficients under control.
+  (def- primitive-b ((xs (list int))) -> (list int)
+    (let ((g (content-b xs 0))) (if (<= g 1) xs (scale-down-b xs g nil))))
+
+  ;; Drops canceled high coefficients without changing low-degree positions.
+  (def- strip-ints ((xs (list int))) -> (list int)
+    (if (and (pairp xs) (= (car xs) 0)) (strip-ints (cdr xs)) xs))
+
+  ;; Emits the unnormalized integer pseudo-division update, aligning the divisor at the head.
+  (def- prem-head-b ((xs (list int)) (ys (list int)) (u int) (v int) (b Bounds) (acc (list int))) -> (r/Result (list int) str)
+    (if (null xs) (r/Ok (strip-ints (reverse acc)))
+      (bit-let p (bounded-times u (car xs) b)
+        (bit-let q (if (null ys) 0 (bounded-times v (car ys) b))
+          (bit-let h (bounded-plus p (- 0 q) b)
+            (prem-head-b (cdr xs) (if (null ys) nil (cdr ys)) u v b (cons h acc)))))))
+
+  ;; The pseudo-remainder, with positive scaling and content canceled at each elimination.
+  (def- primitive-rem-b ((xs (list int)) (ys (list int)) (ny i64) (b Bounds)) -> (r/Result (list int) str)
+    (if (fx< (length xs) ny) (r/Ok xs)
+      (let* ((x (car xs)) (y (car ys)) (g (q/igcd x y))
+             (u (/ (q/iabs-int y) g)) (v (if (< y 0) (/ (- 0 x) g) (/ x g))))
+        (ok-let ((s (prem-head-b (cdr xs) (cdr ys) u v b nil)))
+          (primitive-rem-b (primitive-b s) ys ny b)))))
+
+  ;; The primitive representative of a rational polynomial, keeping its sign.
+  (def- primitive-ints-b ((p Poly) (b Bounds)) -> (r/Result (list int) str)
+    (ok-let ((x (integral-b p b))) (r/Ok (primitive-b (cdr x)))))
+
+  ;; Computes the primitive PRS. Each member is a scalar multiple of the corresponding subresultant.
+  (def- primitive-gcd-b ((xs (list int)) (ys (list int)) (b Bounds)) -> (r/Result (list int) str)
+    (if (null ys) (r/Ok xs)
+      (ok-let ((s (primitive-rem-b xs ys (length ys) b))) (primitive-gcd-b ys s b))))
+
+  ;; Powers for Brown's PRS scaling are checked before each integer multiplication.
+  (def- int-power-b ((x int) (n i64) (b Bounds)) -> (r/Result int str)
+    (cond ((fx= n 0) (r/Ok 1)) ((fx= n 1) (r/Ok x))
+          (t (ok-let ((h (int-power-b x (fxshr n 1) b)))
+               (bit-let s (bounded-times h h b)
+                 (if (fx= (fxand n 1) 0) (r/Ok s) (bit-let y (bounded-times s x b) (r/Ok y))))))))
+
+  ;; Multiplies an integer PRS row by a checked ground scale.
+  (def- scale-up-b ((xs (list int)) (scale int) (b Bounds) (acc (list int))) -> (r/Result (list int) str)
+    (if (null xs) (r/Ok (reverse acc))
+      (bit-let z (bounded-times (car xs) scale b) (scale-up-b (cdr xs) scale b (cons z acc)))))
+
+  ;; The classical pseudo-remainder includes extra leading powers after abnormal degree drops.
+  (def- full-prem-b ((xs (list int)) (ys (list int)) (ny i64) (power i64) (b Bounds)) -> (r/Result (list int) str)
+    (cond ((null xs) (r/Ok nil))
+          ((fx< (length xs) ny)
+           (ok-let ((f (int-power-b (car ys) power b))) (scale-up-b xs f b nil)))
+          (t (ok-let ((next (prem-head-b (cdr xs) (cdr ys) (car ys) (car xs) b nil)))
+               (full-prem-b next ys ny (fx- power 1) b)))))
+
+  ;; Advances one Brown subresultant, using its exact beta and abnormal-drop correction.
+  (def- subres-step-b ((f (list int)) (g (list int)) (lc-prev int) (psi int) (b Bounds)) -> (r/Result (list int) str)
+    (cond ((null g) (r/Ok (primitive-b f)))
+          ((null (cdr g)) (r/Ok '(1)))
+          (t (let* ((n (length g)) (jump (fx- (length f) n)) (neg (- 0 (car g))))
+               (ok-let ((s (int-power-b psi jump b)) (rem (full-prem-b f g n (fx+ jump 1) b)))
+                 (if (null rem) (r/Ok (primitive-b g))
+                   (bit-let beta (bounded-times (- 0 lc-prev) s b)
+                     (ok-let ((num (int-power-b neg jump b)) (den (int-power-b psi (fx- jump 1) b)))
+                       (subres-step-b g (scale-down-b rem beta nil) (car g) (/ num den) b)))))))))
+
+  ;; Runs the subresultant PRS on primitive inputs, avoiding naive rational Euclidean swell.
+  (def- subres-gcd-b ((x (list int)) (y (list int)) (b Bounds)) -> (r/Result (list int) str)
+    (cond ((null y) (r/Ok x))
+          ((fx< (length x) (length y)) (subres-gcd-b y x b))
+          ((null (cdr y)) (r/Ok '(1)))
+          (t (let* ((n (length y)) (jump (fx- (length x) n)))
+               (ok-let ((rem (full-prem-b x y n (fx+ jump 1) b)) (scale (int-power-b (car y) jump b)))
+                 (subres-step-b y (if (fx= (fxand jump 1) 0) (negate-ints-b rem nil) rem) (car y) (- 0 scale) b))))))
+
+  ;; Falls back to a content-normalized PRS when a raw subresultant would exceed the cap.
+  (def- bounded-subres-gcd ((xs (list int)) (ys (list int)) (b Bounds)) -> (r/Result (list int) str)
+    (match (subres-gcd-b xs ys b)
+      ((r/Ok g) (r/Ok g))
+      ((r/Err _) (primitive-gcd-b xs ys b))))
+
+  ;; Reduces an integer representative back to monic Q[x].
+  (def- ints-monic-b ((xs (list int)) (lead int) (acc (list Rat))) -> (r/Result Poly str)
+    (if (null xs) (r/Ok (make-poly (apply vec acc)))
+      (ok-let ((a (q/rat-make (car xs) lead))) (ints-monic-b (cdr xs) lead (cons a acc)))))
+
+  ;; The monic gcd including gcd(0, 0) = 0.
+  (def- gcd-checked-b ((a Poly) (b Poly) (l Policy)) -> (r/Result Poly str)
+    (let ((cap (vec-ref l 5)))
+      (ok-let ((xs (primitive-ints-b a cap)) (ys (primitive-ints-b b cap)) (g (bounded-subres-gcd xs ys cap)))
+        (if (null g) (r/Ok (pzero)) (ints-monic-b g (car g) nil)))))
+
+  ;; Computes the monic gcd using bounded fraction-free subresultants.
+  (def (cas-poly-gcd a b c) ((lim a) (x b) (y c)) -> (r/Result Poly str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (and (poly-valid-b? x l) (poly-valid-b? y l)) (gcd-checked-b (as-poly x) (as-poly y) l) (r/Err "cas: invalid polynomial"))))
+
+  ;; Scales a polynomial by a bounded rational while preserving dense canonical form.
+  (def- scalar-b ((p Poly) (c Rat) (l Policy) (i i64) (acc (list Rat))) -> (r/Result Poly str)
+    (if (or (q/rat-zero-p c) (fx< i 0)) (r/Ok (make-poly (apply vec acc)))
+      (ok-let ((z (rat-times-b c (coef p i) (vec-ref l 5)))) (scalar-b p c l (fx- i 1) (cons z acc)))))
+
+  ;; Normalizes the entire Bézout row together, so intermediate Euclidean quotients stay small.
+  (def- bezout-final-b ((a Poly) (s Poly) (t0 Poly) (l Policy)) -> (r/Result (vec Poly) str)
+    (cond ((poly-zero-p a) (r/Ok (vec (pzero) (pzero) (pzero))))
+          ((q/rat-eq (poly-lead a) (q/rat-one)) (r/Ok (vec a s t0)))
+          (t (ok-let ((c (q/rat-inv (poly-lead a))) (g (scalar-b a c l (poly-deg a) nil))
+                      (s1 (scalar-b s c l (poly-deg s) nil)) (t1 (scalar-b t0 c l (poly-deg t0) nil)))
+               (r/Ok (vec g s1 t1))))))
+
+  ;; Maintains the Bézout invariants on both Euclidean rows.
+  (def- bezout-b ((a Poly) (b Poly) (s Poly) (u Poly) (t0 Poly) (v Poly) (l Policy)) -> (r/Result (vec Poly) str)
+    (if (poly-zero-p b) (bezout-final-b a s t0 l)
+      (ok-let ((qr (div-b a b l)))
+        (if (poly-zero-p (cdr qr)) (bezout-final-b b u v l)
+          (ok-let ((qu (mul-b (car qr) u l)) (qv (mul-b (car qr) v l))
+                   (s1 (add-b s qu l (maxdeg s qu) nil t)) (t1 (add-b t0 qv l (maxdeg t0 qv) nil t))
+                   (row (bezout-final-b (cdr qr) s1 t1 l)))
+            (bezout-b b (vec-ref row 0) u (vec-ref row 1) v (vec-ref row 2) l))))))
+
+  ;; Returns #(g s t) with a*s + b*t = g. The gcd is monic unless both inputs vanish.
+  (def (cas-poly-xgcd a b c) ((lim a) (x b) (y c)) -> (r/Result (vec Poly) str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (and (poly-valid-b? x l) (poly-valid-b? y l))
+        (let ((one (poly-const (q/rat-one))) (zero (pzero))) (bezout-b (as-poly x) (as-poly y) one zero zero one l))
+        (r/Err "cas: invalid polynomial"))))
+
+  ;; Obtains the quotient of an exactly divisible pair in Yun's algorithm.
+  (def- exact-quot-b ((a Poly) (b Poly) (l Policy)) -> (r/Result Poly str)
+    (ok-let ((qr (div-b a b l)))
+      (if (poly-zero-p (cdr qr)) (r/Ok (car qr)) (r/Err "cas: nonexact polynomial quotient"))))
+
+  ;; Peels independent square-free multiplicity strata in increasing order.
+  (def- yun-b ((w Poly) (c Poly) (i int) (l Policy) (acc (list (pair Poly int)))) -> (r/Result (list (pair Poly int)) str)
+    (if (fx<= (poly-deg w) 0) (r/Ok (reverse acc))
+      (ok-let ((y (gcd-checked-b w c l)) (factor (exact-quot-b w y l)) (c1 (exact-quot-b c y l)))
+        (yun-b y c1 (+ i 1) l (if (fx> (poly-deg factor) 0) (cons (cons factor i) acc) acc)))))
+
+  ;; Returns (unit . factors), with monic factors paired with their multiplicities.
+  (def (cas-poly-sqfree a b) ((lim a) (raw b)) -> (r/Result (pair Rat (list (pair Poly int))) str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (not (poly-valid-b? raw l)) (r/Err "cas: invalid polynomial")
+        (let ((p (as-poly raw)))
+          (cond
+            ((poly-zero-p p) (r/Err "cas: zero has no square-free factorization"))
+            ((fx= (poly-deg p) 0) (r/Ok (cons (poly-lead p) nil)))
+            (t (ok-let ((iv (q/rat-inv (poly-lead p))) (monic (scalar-b p iv l (poly-deg p) nil))
+                        (d (deriv-b monic l (poly-deg monic) nil)) (c (gcd-checked-b monic d l))
+                        (w (exact-quot-b monic c l)) (fs (yun-b w c 1 l nil)))
+                 (r/Ok (cons (poly-lead p) fs)))))))))
+
+  ;; Inserts one shifted coefficient row into a Sylvester matrix.
+  (def- syl-row-b ((v (vec int)) (offset i64) (j i64) (acc (list int))) -> (vec int)
+    (if (fx< j 0) (apply vec acc)
+      (syl-row-b v offset (fx- j 1) (cons (if (and (fx>= j offset) (fx< (fx- j offset) (len v)))
+                                            (vec-ref v (fx- j offset)) 0) acc))))
+
+  ;; The first n rows contain shifts of a, the next m contain shifts of b.
+  (def- syl-matrix-b ((a (vec int)) (b (vec int)) (n i64) (k i64) (i i64) (acc (list (vec int)))) -> (list (vec int))
+    (if (fx< i 0) acc
+      (syl-matrix-b a b n k (fx- i 1) (cons (if (fx< i n) (syl-row-b a i k nil)
+                                            (syl-row-b b (fx- i n) k nil)) acc))))
+
+  ;; Selects a nonzero pivot by a transposition, tracking its determinant sign.
+  (def- pivot-b ((rows (list (vec int))) (front (vec int)) (i i64) (acc (list (vec int)))) -> (? (pair (vec int) (list (vec int))))
+    (cond ((null rows) nil)
+          ((not (= (vec-ref (car rows) i) 0)) (cons (car rows) (rev-onto-rows acc (cons front (cdr rows)))))
+          (t (pivot-b (cdr rows) front i (cons (car rows) acc)))))
+
+  ;; Restores rows preceding the selected pivot.
+  (def- rev-onto-rows ((xs (list (vec int))) (ys (list (vec int)))) -> (list (vec int))
+    (if (null xs) ys (rev-onto-rows (cdr xs) (cons (car xs) ys))))
+
+  ;; Computes one Bareiss row, dropping the eliminated column from the active matrix.
+  (def- bareiss-row-b ((row (vec int)) (piv (vec int)) (prev int) (j i64) (b Bounds) (acc (list int))) -> (r/Result (vec int) str)
+    (if (fx<= j 0) (r/Ok (apply vec acc))
+      (bit-let p (bounded-times (vec-ref piv 0) (vec-ref row j) b)
+        (bit-let q (bounded-times (vec-ref row 0) (vec-ref piv j) b)
+          (bit-let z (bounded-plus p (- 0 q) b)
+            (bareiss-row-b row piv prev (fx- j 1) b (cons (/ z prev) acc)))))))
+
+  ;; Rebuilds the active matrix once per pivot, not once per entry.
+  (def- bareiss-rows-b ((rows (list (vec int))) (piv (vec int)) (prev int) (b Bounds) (acc (list (vec int)))) -> (r/Result (list (vec int)) str)
+    (if (null rows) (r/Ok (reverse acc))
+      (ok-let ((row (bareiss-row-b (car rows) piv prev (fx- (len piv) 1) b nil)))
+        (bareiss-rows-b (cdr rows) piv prev b (cons row acc)))))
+
+  ;; Fraction-free elimination with the preceding nonzero pivot as exact divisor.
+  (def- bareiss-b ((rows (list (vec int))) (prev int) (negative bool) (b Bounds)) -> (r/Result int str)
+    (cond ((null rows) (r/Ok 1))
+          ((null (cdr rows)) (r/Ok (if negative (- 0 (vec-ref (car rows) 0)) (vec-ref (car rows) 0))))
+          (t (let* ((first (car rows)) (swap? (= (vec-ref first 0) 0))
+                    (p (if swap? (pivot-b (cdr rows) first 0 nil) (cons first (cdr rows)))))
+               (if (null p) (r/Ok 0)
+                 (ok-let ((rest (bareiss-rows-b (cdr p) (car p) prev b nil)))
+                   (bareiss-b rest (vec-ref (car p) 0) (if swap? (not negative) negative) b)))))))
+
+  ;; Corrects the determinant for the positive denominator clearing of each input.
+  (def- resultant-b ((a Poly) (b Poly) (l Policy)) -> (r/Result Rat str)
+    (let ((m (poly-deg a)) (n (poly-deg b)) (cap (vec-ref l 5)))
+      (cond ((or (fx< m 0) (fx< n 0)) (r/Ok (q/rat-zero)))
+            ((fx> (fx+ m n) 96) (r/Err "cas: Sylvester matrix work limit"))
+            (t (ok-let ((aa (integral-b a cap)) (bb (integral-b b cap))
+                        (d (bareiss-b (syl-matrix-b (apply vec (cdr aa)) (apply vec (cdr bb)) n (fx- (fx+ m n) 1)
+                                        (fx- (fx+ m n) 1) nil) 1 nil cap)))
+                 (if (= d 0) (r/Ok (q/rat-zero))
+                   (ok-let ((da (rat-power-b (q/rat-from-int (car aa)) n cap))
+                            (db (rat-power-b (q/rat-from-int (car bb)) m cap))
+                            (dd (rat-times-b da db cap)))
+                     (q/rat-make d (q/rat-num dd)))))))))
+
+  ;; Exact Sylvester determinant over Q[x], via fraction-free Bareiss elimination.
+  (def (cas-poly-resultant a b c) ((lim a) (x b) (y c)) -> (r/Result Rat str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (and (poly-valid-b? x l) (poly-valid-b? y l)) (resultant-b (as-poly x) (as-poly y) l) (r/Err "cas: invalid polynomial"))))
+
+  ;; Runs homogeneous Horner with a cap on the integer accumulator and denominator power.
+  (def- sign-horner-b ((xs (list int)) (n int) (d int) (pow int) (h int) (b Bounds)) -> (r/Result i64 str)
+    (if (null xs) (r/Ok (cond ((< h 0) -1) ((> h 0) 1) (t 0)))
+      (bit-let x (bounded-times h n b)
+        (bit-let y (bounded-times (car xs) pow b)
+          (bit-let h1 (bounded-plus x y b)
+            (bit-let d1 (if (null (cdr xs)) pow (bounded-times pow d b))
+              (sign-horner-b (cdr xs) n d d1 h1 b)))))))
+
+  ;; Evaluates the sign without constructing and reducing a large rational fraction.
+  (def- ints-sign-b ((xs (list int)) (n int) (d int) (b Bounds)) -> (r/Result i64 str)
+    (if (null xs) (r/Ok 0) (sign-horner-b (cdr xs) n d d (car xs) b)))
+
+  ;; Exposes exact checked homogeneous sign evaluation for Sturm polynomials.
+  (def (cas-poly-sign-at a b c) ((lim a) (p b) (z c)) -> (r/Result i64 str)
+    (ok-let ((l (cas-limits-view lim)))
+      (let ((b (vec-ref l 5)))
+        (if (and (poly-valid-b? p l) (rat-valid-b? z b))
+          (ok-let ((xs (integral-b (as-poly p) b))) (ints-sign-b (cdr xs) (q/rat-num (as-rat z)) (q/rat-den (as-rat z)) b))
+          (r/Err "cas: invalid polynomial or point")))))
+
+  ;; Tries both signs of a coprime rational-root candidate.
+  (def- root-candidates-b ((xs (list int)) (p int) (qs (list int)) (b Bounds) (acc (list Rat))) -> (r/Result (list Rat) str)
+    (cond ((null qs) (r/Ok acc))
+          ((not (= (q/igcd p (car qs)) 1)) (root-candidates-b xs p (cdr qs) b acc))
+          (t (let ((q0 (car qs)))
+               (ok-let ((s1 (ints-sign-b xs p q0 b)) (s2 (ints-sign-b xs (- 0 p) q0 b))
+                        (z1 (q/rat-make p q0)) (z2 (q/rat-make (- 0 p) q0)))
+                 (root-candidates-b xs p (cdr qs) b
+                   (if (fx= s1 0) (cons z1 (if (fx= s2 0) (cons z2 acc) acc))
+                     (if (fx= s2 0) (cons z2 acc) acc))))))))
+
+  ;; Applies the rational root theorem to the already bounded candidate product.
+  (def- root-numerators-b ((xs (list int)) (ps (list int)) (qs (list int)) (b Bounds) (acc (list Rat))) -> (r/Result (list Rat) str)
+    (if (null ps) (r/Ok (sort-rats acc))
+      (ok-let ((next (root-candidates-b xs (car ps) qs b acc))) (root-numerators-b xs (cdr ps) qs b next))))
+
+  ;; Removes x factors first so the rational root theorem uses a nonzero constant term.
+  (def- roots-b ((p Poly) (l Policy)) -> (r/Result (list Rat) str)
+    (if (poly-zero-p p) (r/Err "cas: zero polynomial has infinitely many roots")
+      (ok-let ((xs (primitive-ints-b p (vec-ref l 5))))
+        (let* ((rev (reverse xs)) (nonzero (strip-ints rev)) (signs (reverse nonzero))
+               (zeroes (if (equal nonzero rev) nil (list (q/rat-zero)))) (steps (vec-ref l 3)))
+          (cond ((null (cdr nonzero)) (r/Ok zeroes))
+                ((null (cddr nonzero))
+                 (ok-let ((root (q/rat-make (- 0 (car nonzero)) (car signs)))) (r/Ok (sort-rats (cons root zeroes)))))
+                (t (let ((a (q/iabs-int (car nonzero))) (z (q/iabs-int (car signs))) (maxval (fx* steps steps)))
+                     (if (or (> a maxval) (> z maxval)) (r/Err "cas: rational divisor search limit")
+                       (let ((ps (divisors a 1 nil nil)) (qs (divisors z 1 nil nil)))
+                         (if (fx> (fx* 2 (fx* (length ps) (length qs))) steps)
+                           (r/Err "cas: rational root candidate limit")
+                           (root-numerators-b signs ps qs (vec-ref l 5) zeroes)))))))))))
+
+  ;; Finds all distinct rational roots or rejects before an unbounded integer factor search.
+  (def (cas-poly-rational-roots a b) ((lim a) (p b)) -> (r/Result (list Rat) str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (poly-valid-b? p l) (roots-b (as-poly p) l) (r/Err "cas: invalid polynomial"))))
+
+  ;; Converts a signed primitive integer representative without renormalizing its lead.
+  (def- int-list-poly-b ((xs (list int)) (acc (list Rat))) -> Poly
+    (if (null xs) (make-poly (apply vec acc))
+      (int-list-poly-b (cdr xs) (cons (q/rat-from-int (car xs)) acc))))
+
+  ;; Negates a PRS member to preserve the Sturm sign condition at zeros.
+  (def- negate-ints-b ((xs (list int)) (acc (list int))) -> (list int)
+    (if (null xs) (reverse acc) (negate-ints-b (cdr xs) (cons (- 0 (car xs)) acc))))
+
+  ;; Continues the signed primitive remainder sequence on the square-free part.
+  (def- sturm-prs-b ((xs (list int)) (ys (list int)) (b Bounds) (acc (list Poly))) -> (r/Result (list Poly) str)
+    (if (null ys) (r/Ok (reverse acc))
+      (ok-let ((s (primitive-rem-b xs ys (length ys) b)))
+        (sturm-prs-b ys (negate-ints-b s nil) b (cons (int-list-poly-b ys nil) acc)))))
+
+  ;; Strips repeated factors, then builds a signed, fraction-free Sturm sequence.
+  (def- sturm-chain-b ((p Poly) (l Policy)) -> (r/Result (list Poly) str)
+    (let ((b (vec-ref l 5)))
+      (cond ((poly-zero-p p) (r/Err "cas: zero polynomial has infinitely many roots"))
+            ((fx= (poly-deg p) 0) (r/Ok (list p)))
+            (t (ok-let ((d (deriv-b p l (poly-deg p) nil)) (g (gcd-checked-b p d l)) (sq (exact-quot-b p g l))
+                        (xs (primitive-ints-b sq b))
+                        (ds (deriv-b (int-list-poly-b xs nil) l (poly-deg sq) nil)) (ys (primitive-ints-b ds b)))
+                 (sturm-prs-b xs ys b (list (int-list-poly-b xs nil))))))))
+
+  ;; Builds a checked signed primitive Sturm chain whose first member is square-free.
+  (def (cas-poly-sturm-chain a b) ((lim a) (p b)) -> (r/Result (list Poly) str)
+    (ok-let ((l (cas-limits-view lim)))
+      (if (poly-valid-b? p l) (sturm-chain-b (as-poly p) l) (r/Err "cas: invalid polynomial")))))
