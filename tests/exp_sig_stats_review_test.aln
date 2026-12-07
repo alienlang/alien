@@ -1,7 +1,10 @@
-;;; FastICA review regressions: offset rank, mixed scale, and full-width orthogonality.
+;;; FastICA review regressions (offset rank, mixed scale, full-width orthogonality) and R68 scale regressions
+;;; (per-segment Welch/coherence normalization, exactly prescaled Hilbert transforms).
 (import result :as r)
 (import exp.ica :as ic)
 (import exp.sig_ar :as ar)
+(import exp.sig_spectral :as sp)
+(import exp.fft :as fft)
 (import exp.stats_num :as num)
 (import exp.ml.math_pure :as math)
 
@@ -81,8 +84,88 @@
          (f64< (num/abs (f64- (f64/ (dot z 1 1 2 100 0.0) 100.0) 1.0)) 1e-12)
          (f64< (num/abs (f64/ (dot z 0 1 2 100 0.0) 100.0)) 1e-12))))
 
+;; Unwraps a vector result or fails with its message.
+(def- okv ((x (r/Result f64-vec str))) -> f64-vec (match x ((r/Ok v) v) ((r/Err e) (error e))))
+
+;; One loud DC segment (lanes [0, 64)) then a quiet exact-bin-5 tone (lanes [64, 128)); scaled by sc.
+(def- loud-quiet ((i i64) (big f64) (small f64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 128) out
+    (loud-quiet (fx+ i 1) big small
+      (f64-vec-set out i (if (fx< i 64) big
+                           (f64* small (math/cos (f64/ (f64* 6.283185307179586 (f64* 5.0 (f64 (fx- i 64)))) 64.0))))))))
+
+;; Relative closeness for positive references.
+(def- rel? ((a f64) (b f64) (tol f64)) -> bool (f64< (num/abs (f64- a b)) (f64* tol (num/abs b))))
+
+;; R68-1: one shared max-abs normalization flushed every quiet segment to zero (bin 5 PSD 0, true 1.6e-199);
+;; per-segment exact power-of-two scaling keeps it, stays exactly scale-covariant, and averages segments additively.
+(def- r68-welch () -> bool
+  (let* ((l (ar/sig-default-limits)) (x (loud-quiet 0 1e150 1e-100 (f64-vec-make 128 0.0)))
+         (p (okv (sp/sig-welch-psd x 64 0 1.0 'boxcar 'constant l)))
+         (q (okv (sp/sig-welch-psd (f64-vec-scale x 7.888609052210118e-31) 64 0 1.0 'boxcar 'constant l)))
+         (b (okv (sp/sig-welch-psd (f64-vec-from-list (f64-vec-to-list-tail x 64)) 64 0 1.0 'boxcar 'constant l))))
+    (and (rel? (f64-vec-ref p 5) 1.6e-199 1e-12)
+         (f64= (f64-vec-ref q 5) (f64* (f64-vec-ref p 5) 6.223015277861142e-61))
+         (rel? (f64-vec-ref p 5) (f64* 0.5 (f64-vec-ref b 5)) 1e-13))))
+
+;; A 1e150 spike on the Hann zero of segment 0 before a quiet bin-4 tone; zero there when tone-only.
+(def- spike-tone ((i i64) (spike f64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 128) out
+    (spike-tone (fx+ i 1) spike
+      (f64-vec-set out i (if (fx= i 0) spike (f64* 1e-100 (math/cos (f64/ (f64* 6.283185307179586 (f64* 4.0 (f64 i))) 64.0))))))))
+
+;; R68-1b: a segment scaled by its raw maximum still flushed the rest when that maximum sat on a window zero
+;; (bin 4 lost segment 0's third); each built block is now renormalized by its own maximum.
+(def- r68-window-zero () -> bool
+  (let* ((l (ar/sig-default-limits))
+         (p (okv (sp/sig-welch-psd (spike-tone 0 1e150 (f64-vec-make 128 0.0)) 64 32 1.0 'hann 'none l)))
+         (q (okv (sp/sig-welch-psd (spike-tone 0 0.0 (f64-vec-make 128 0.0)) 64 32 1.0 'hann 'none l))))
+    (rel? (f64-vec-ref p 4) (f64-vec-ref q 4) 1e-13)))
+
+;; Lanes [i, len) as a list, to rebuild the quiet half alone.
+(def- f64-vec-to-list-tail ((v f64-vec) (i i64)) -> (list f64)
+  (if (fx= i (len v)) (list) (cons (f64-vec-ref v i) (f64-vec-to-list-tail v (fx+ i 1)))))
+
+;; R68-2: the same flush reported zero coherence (and zero cross density) for a signal against itself or a
+;; 2^-200 copy; the extended per-segment sums give unit coherence and the exact cross density.
+(def- r68-coherence () -> bool
+  (let* ((l (ar/sig-default-limits)) (x (loud-quiet 0 1e150 1e-100 (f64-vec-make 128 0.0)))
+         (y (f64-vec-scale x 6.223015277861142e-61))
+         (d (match (sp/sig-cross-data (match (sp/sig-coherence x y 64 0 1.0 'boxcar 'constant l)
+                                        ((r/Ok c) c) ((r/Err e) (error e))))
+              ((r/Ok d) d) ((r/Err e) (error e))))
+         (d2 (match (sp/sig-cross-data (match (sp/sig-coherence x x 64 0 1.0 'hann 'linear l)
+                                         ((r/Ok c) c) ((r/Err e) (error e))))
+               ((r/Ok d) d) ((r/Err e) (error e)))))
+    (and (rel? (f64-vec-ref (at d 2) 5) 1.0 1e-12) (rel? (f64-vec-ref (at d2 2) 5) 1.0 1e-12)
+         (rel? (f64-vec-ref (at d 0) 5) (f64* 1.6e-199 6.223015277861142e-61) 1e-12))))
+
+;; Exact power-of-two multiple of every lane.
+(def- pow2-scaled ((a f64-vec) (b f64-vec) (k f64) (i i64)) -> bool
+  (or (fx= i (len a)) (and (f64= (f64-vec-ref a i) (f64* k (f64-vec-ref b i))) (pow2-scaled a b k (fx+ i 1)))))
+
+;; R68-3: a 200-sample record near 1e307 overflowed the unscaled forward FFT (Err for a representable analytic
+;; signal), and subnormal records flushed analytic samples to zero (inst-freq Err); an exact 2^k prescale fixes both.
+(def- r68-hilbert () -> bool
+  (let* ((l (ar/sig-default-limits)) (x (fixture 'mixed 0 (f64-vec-make 200 0.0)))
+         (big (f64-vec-scale x 1.1235582092889474e+307)) (tiny (f64-vec-scale x 1.0e-320))
+         (z (match (sp/sig-hilbert x l) ((r/Ok z) z) ((r/Err e) (error e))))
+         (zb (match (sp/sig-hilbert big l) ((r/Ok z) z) ((r/Err e) (error e))))
+         (eb (okv (sp/sig-envelope big l)))
+         (ft (okv (sp/sig-inst-freq tiny 1.0 l)))
+         (fq (okv (sp/sig-inst-freq (f64-vec-scale tiny 1.2676506002282294e+30) 1.0 l))))
+    (and (pow2-scaled (fft/complexvec-re zb) (fft/complexvec-re z) 1.1235582092889474e+307 0)
+         (pow2-scaled (fft/complexvec-im zb) (fft/complexvec-im z) 1.1235582092889474e+307 0)
+         (num/finite-vector? eb) (equal ft fq))))
+
 ;; The package gate runs this oracle across both optimizer levels, GC64K and AArch64.
 (def main () -> str
-  (if (and (equal (h1a) "ICA_RANK_OK") (equal (h1b) "ICA_RANK_OK") (equal (h2) "ICA_GRAM_OK")
-           (mixed-scale? 'pca) (mixed-scale? 'zca)) "SIG_STATS_REVIEW_OK ALL_TESTS_PASSED"
-    (error "mixed-scale whitening lost a genuine source")))
+  (cond
+    ((not (and (equal (h1a) "ICA_RANK_OK") (equal (h1b) "ICA_RANK_OK") (equal (h2) "ICA_GRAM_OK")
+               (mixed-scale? 'pca) (mixed-scale? 'zca)))
+     (error "mixed-scale whitening lost a genuine source"))
+    ((not (r68-welch)) (error "R68-1: Welch PSD flushed a quiet segment"))
+    ((not (r68-window-zero)) (error "R68-1b: a peak on a window zero flushed its segment"))
+    ((not (r68-coherence)) (error "R68-2: coherence flushed a quiet segment"))
+    ((not (r68-hilbert)) (error "R68-3: Hilbert transform is not scale-covariant"))
+    (t "SIG_STATS_REVIEW_OK ALL_TESTS_PASSED")))
