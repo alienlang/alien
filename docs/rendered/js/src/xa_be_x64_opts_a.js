@@ -305,6 +305,7 @@ function xaBeX64LvStep(ins, live, lblToBid, liveInM, callArityM, retMask) {
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 141n:
     {
       return (live | al_wrap((1n << (head(tail(ins)) & 63n))));
@@ -732,6 +733,7 @@ function xaBeX64LvBodyUd(revBody, u, k, callArityM) {
       case 137n:
       case 183n:
       case 138n:
+      case 207n:
       {
         return xaBeX64LvBodyUd(rem, (u | al_wrap((1n << (head(tail(ins)) & 63n)))), k, callArityM);
       }
@@ -1193,6 +1195,7 @@ function xaBeX64LvDeadDefP(ins, live) {
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 163n:
     {
       const d = nth(1n, ins);
@@ -2088,6 +2091,7 @@ function xaBeX64LvStraightRwMask(ins) {
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 141n:
     case 142n:
     case 151n:
@@ -4974,6 +4978,7 @@ function xaBeX64FcsWriteCsMask(ins) {
     case 135n:
     case 137n:
     case 138n:
+    case 207n:
     case 139n:
     case 141n:
     case 143n:
@@ -5399,6 +5404,7 @@ function xaBeX64FcsSubstIns(ins, dupM) {
     case 66n:
     case 67n:
     case 138n:
+    case 207n:
     case 141n:
     {
       return cons(true, [op, xaBeX64FcsSubstReg(nth(1n, ins), dupM)]);
@@ -5761,6 +5767,7 @@ function xaBeX64CrfRw11(ins, cs, saveOff) {
       case 67n:
       case 137n:
       case 138n:
+      case 207n:
       case 141n:
       case 183n:
       {
@@ -6386,6 +6393,7 @@ function xaBeX64PpOwWork(a, work, ltM, singleRetP) {
             (op === 62n) ||
             (op === 137n) ||
             (op === 138n) ||
+            (op === 207n) ||
             (op === 141n) ||
             (op === 142n) ||
             (op === 183n)) &&

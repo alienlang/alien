@@ -5361,7 +5361,16 @@ func xaAirOptLFn(fn0 any) any {
 	f0 := xaAirOptLFminmaxFn(xaAirOptLUnswitchFn(xaAirOptLicmSinkFn(xaAirOptLFnCore(fn0))))
 	f1 := xaAirOptLicmFn(f0)
 	caps1 := xaAirFnCaps(f1)
-	f2 := func() any { if ((!(alEq(f1, f0))) && numberp(caps1) && (!((caps1 & 512) == 0))) { return xaAirOptLFnCore(f1) }; return f1 }()
+	f2 := func() any {
+		if ((!(alEq(f1, f0))) &&
+			numberp(caps1) &&
+			(!((caps1 & 512) == 0)) &&
+			(!(alLen(xaAirFnBlocks(f1)) == alLen(xaAirFnBlocks(f0))))) {
+			return xaAirOptLFnCore(f1)
+		} else {
+			return f1
+		}
+	}()
 	return xaAirOptPwfFn(xaAirOptLCseImm64Fn(xaAirOptLoopFn(f2)))
 }
 

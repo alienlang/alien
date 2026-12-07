@@ -1836,6 +1836,12 @@ def xa_op_required_cap(hname0):
                 al_equal(nm, "ffi-write-i32") or
                 al_equal(nm, "ffi-read-f64") or
                 al_equal(nm, "ffi-write-f64") or
+                al_equal(nm, "ffi-read-f32") or
+                al_equal(nm, "ffi-write-f32") or
+                al_equal(nm, "ffi-read-u32-be") or
+                al_equal(nm, "ffi-write-u32-be") or
+                al_equal(nm, "ffi-read-u64-be") or
+                al_equal(nm, "ffi-write-u64-be") or
                 al_equal(nm, "ffi-alloc-buf") or
                 al_equal(nm, "ffi-free-buf") or
                 al_equal(nm, "ffi-read-u8") or

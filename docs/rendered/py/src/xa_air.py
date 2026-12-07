@@ -3215,26 +3215,41 @@ def xa_air_ffi_nogc_p(nm):
                                                             (
                                                                 al_equal(nm, "rt_ffi_write_f64") or
                                                                 (
-                                                                    al_equal(nm, "rt_ffi_scan_copy_json_str") or
+                                                                    al_equal(nm, "rt_ffi_write_f32") or
                                                                     (
-                                                                        al_equal(nm, "rt_ffi_parse_i64_to") or
+                                                                        al_equal(nm, "rt_ffi_read_u32_be") or
                                                                         (
-                                                                            al_equal(nm, "rt_ffi_parse_f64_to") or
+                                                                            al_equal(nm, "rt_ffi_write_u32_be") or
                                                                             (
-                                                                                al_equal(nm, "rt_ffi_read_leb128_to") or
+                                                                                al_equal(nm, "rt_ffi_write_u64_be") or
                                                                                 (
-                                                                                    al_equal(nm, "rt_ffi_read_zigzag_to") or
+                                                                                    al_equal(nm, "rt_ffi_f64_dot_ptr_u") or
                                                                                     (
-                                                                                        al_equal(nm, "rt_ffi_read_zigzag_array") or
+                                                                                        al_equal(nm, "rt_ffi_scan_copy_json_str") or
                                                                                         (
-                                                                                            al_equal(nm, "rt_ffi_write_leb128") or
+                                                                                            al_equal(nm, "rt_ffi_parse_i64_to") or
                                                                                             (
-                                                                                                al_equal(nm, "rt_ffi_write_zigzag") or
+                                                                                                al_equal(nm, "rt_ffi_parse_f64_to") or
                                                                                                 (
-                                                                                                    al_equal(nm, "rt_ffi_write_zigzag_from") or
+                                                                                                    al_equal(nm, "rt_ffi_read_leb128_to") or
                                                                                                     (
-                                                                                                        al_equal(nm, "rt_ffi_write_zigzag_array") or
-                                                                                                        (al_equal(nm, "rt_ffi_write_bytes") or al_equal(nm, "rt_ffi_write_i64_dec"))
+                                                                                                        al_equal(nm, "rt_ffi_read_zigzag_to") or
+                                                                                                        (
+                                                                                                            al_equal(nm, "rt_ffi_read_zigzag_array") or
+                                                                                                            (
+                                                                                                                al_equal(nm, "rt_ffi_write_leb128") or
+                                                                                                                (
+                                                                                                                    al_equal(nm, "rt_ffi_write_zigzag") or
+                                                                                                                    (
+                                                                                                                        al_equal(nm, "rt_ffi_write_zigzag_from") or
+                                                                                                                        (
+                                                                                                                            al_equal(nm, "rt_ffi_write_zigzag_array") or
+                                                                                                                            (al_equal(nm, "rt_ffi_write_bytes") or al_equal(nm, "rt_ffi_write_i64_dec"))
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
                                                                                                     )
                                                                                                 )
                                                                                             )

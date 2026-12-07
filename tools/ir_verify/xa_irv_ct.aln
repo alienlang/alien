@@ -499,7 +499,7 @@
          (a (xcb-reg st (nth 1 ins)))
          (st1 (xcb-set st (nth 1 ins) (xct-mk (xct-s a) 0 0 nil t nil nil))))
     (cond
-      ((or (fx= op 138) (fx= (fxand (nth 2 ins) 31) 0)) (values c st1 0 nil))
+      ((or (fx= op 138) (fx= op 207) (fx= (fxand (nth 2 ins) 31) 0)) (values c st1 0 nil))
       (t (values c (xcb-set-flags st1 (or (at (xcb-flags st) 0) (xct-s a)) nil) 0 nil)))))
 
 ;; Memory load/store forms (64/32/16/8-bit, indexed, XMM/YMM) and push/pop.
@@ -926,7 +926,7 @@
       ((or (fx= op 10) (fx= op 22) (fx= op 13) (fx= op 28)) (xcb-step-cmp c st ins idx))
       ((or (fx= op 29) (fx= op 30) (fx= op 76) (fx= op 140)) (xcb-step-flag-use c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 1 4 14 56 141 145 148 163)) (xcb-step-mov c st ins idx))
-      ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 52 61 62 63 64 65 66 69 77 78 189 137 138 139)) (xcb-step-unary c st ins idx))
+      ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 52 61 62 63 64 65 66 69 77 78 189 137 138 207 139)) (xcb-step-unary c st ins idx))
       ((xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
                        (list 2 3 18 19 20 38 39 40 41 42 43 44 187 45 188 190 196 197 81 95 96 97 98 106 107 111 114 115 120 121 122 126 127 128 134 135 136 142 143 144 151 171))
        (xcb-step-mem c st ins idx))

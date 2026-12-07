@@ -86,7 +86,7 @@
              ((and (symbolp b) (not (null b))) (xa-bi-name (symbol-to-string b)))
              (t nil))))
     (and (stringp h)
-         (or (fx> (xa-air-l-rcc-f64-op-class h nil) 0) (equal h "f64-vec-set") (equal h "f32-vec-set")))))
+         (or (fx> (xa-air-l-rcc-f64-op-class h nil) 0) (equal h "f64-vec-set") (equal h "f32-vec-set") (equal h "ffi-write-f64") (equal h "ffi-write-f32")))))
 
 ;; True when a form of the worklist `stk` binds an f64 builtin name (xa-air-l-dual-shadow-p).
 (def xa-air-l-dual-shadow-scan (stk)
@@ -511,7 +511,8 @@
        (or (equal bn "f64+") (equal bn "f64-") (equal bn "f64*") (equal bn "f64/") (equal bn "f64sqrt")
            (equal bn "f64-vec-ref") (equal bn "f32-vec-ref") (equal bn "f64-vec-dot") (equal bn "f32-vec-dot")
            (equal bn "f32-vec-dot-at") (equal bn "f64-vec-sum") (equal bn "f32-vec-sum")
-           (equal bn "__xa_raw_f64_ref") (equal bn "bits->f64") (equal bn "bytes-f64-at") (equal bn "error"))))
+           (equal bn "__xa_raw_f64_ref") (equal bn "bits->f64") (equal bn "bytes-f64-at")
+           (equal bn "ffi-read-f64") (equal bn "ffi-read-f32") (equal bn "ffi-f64-dot-ptr") (equal bn "error"))))
 
 ;; True when `x` is never a float (so `(f64 x)` boxes a new one rather than returning `x`): an integer literal, a
 ;; parameter guarded as an integer, or a fixnum builtin call (no local or user definition `dn` of that name).

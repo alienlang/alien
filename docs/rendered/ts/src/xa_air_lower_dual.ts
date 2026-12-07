@@ -179,7 +179,10 @@ export function xaAirLDualOpNameP(b: unknown): unknown {
     stringp(h) &&
     (
       al_bool((xaAirLRccF64OpClass(h, null) > 0n)) ||
-      (al_equal(h, "f64-vec-set") || al_equal(h, "f32-vec-set"))
+      (
+        al_equal(h, "f64-vec-set") ||
+        (al_equal(h, "f32-vec-set") || (al_equal(h, "ffi-write-f64") || al_equal(h, "ffi-write-f32")))
+      )
     )
   );
 }
@@ -878,7 +881,16 @@ export function xaAirLDualFreshOpP(bn: unknown): unknown {
                             al_equal(bn, "f32-vec-sum") ||
                             (
                               al_equal(bn, "__xa_raw_f64_ref") ||
-                              (al_equal(bn, "bits->f64") || (al_equal(bn, "bytes-f64-at") || al_equal(bn, "error")))
+                              (
+                                al_equal(bn, "bits->f64") ||
+                                (
+                                  al_equal(bn, "bytes-f64-at") ||
+                                  (
+                                    al_equal(bn, "ffi-read-f64") ||
+                                    (al_equal(bn, "ffi-read-f32") || (al_equal(bn, "ffi-f64-dot-ptr") || al_equal(bn, "error")))
+                                  )
+                                )
+                              )
                             )
                           )
                         )

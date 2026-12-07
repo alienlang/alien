@@ -2392,29 +2392,107 @@ xa_be_x64_emit_memcpy_imm_bytes(Off, Rem, St) ->
             )
     end.
 
-%% Emit a fully unrolled 8B/4B/1B copy sequence for constant l.memcpy lengths <= 64 bytes.
+%% Emit a load-all-before-store copy for constant l.memcpy <= 32B (using only rdi/rsi/rdx/rcx/r11 already
+%% clobbered by l.memcpy for overlap consistency), and unrolled 8B/4B/1B chunks for 33..64B.
 xa_be_x64_emit_memcpy_imm(Off, Rem, St) ->
-    Qr = xa_be_x64_emit_memcpy_imm_qwords(Off, Rem, St),
-    Off1 = al_car(Qr),
-    St1 = al_cdr(Qr),
-    Rem1 = (Rem band 7),
-    Has4 = (Rem1 >= 4),
-    St2 = case al_truthy(Has4) of
-        true ->
-            _Th1 = St1,
-            _Th2 = xa_be_x64_emit([135, 11, 6, Off1], _Th1),
-            xa_be_x64_emit([136, 7, Off1, 11], _Th2);
-        false -> St1
-    end,
-    Off2 = case al_truthy(Has4) of
-        true -> al_wrap((Off1 + 4));
-        false -> Off1
-    end,
-    Rem2 = case al_truthy(Has4) of
-        true -> al_wrap((Rem1 - 4));
-        false -> Rem1
-    end,
-    xa_be_x64_emit_memcpy_imm_bytes(Off2, Rem2, St2).
+    case (Rem =< 0) of
+        true -> St;
+        false -> case (Rem =:= 1) of
+            true -> _Th1 = St,
+            _Th2 = xa_be_x64_emit([38, 11, 6, Off], _Th1),
+            xa_be_x64_emit([39, 7, Off, 11], _Th2);
+            false -> case (Rem =< 3) of
+                true -> S1 = begin
+                    _Th1_1 = St,
+                    _Th2_1 = xa_be_x64_emit([38, 11, 6, Off], _Th1_1),
+                    xa_be_x64_emit([38, 1, 6, al_wrap((Off + 1))], _Th2_1)
+                end,
+                case (Rem =:= 2) of
+                    true ->
+                        _Th1_2 = S1,
+                        _Th2_2 = xa_be_x64_emit([39, 7, Off, 11], _Th1_2),
+                        xa_be_x64_emit([39, 7, al_wrap((Off + 1)), 1], _Th2_2);
+                    false ->
+                        _Th1_3 = S1,
+                        _Th2_3 = xa_be_x64_emit([38, 2, 6, al_wrap((Off + 2))], _Th1_3),
+                        _Th3 = xa_be_x64_emit([39, 7, Off, 11], _Th2_3),
+                        _Th4 = xa_be_x64_emit([39, 7, al_wrap((Off + 1)), 1], _Th3),
+                        xa_be_x64_emit([39, 7, al_wrap((Off + 2)), 2], _Th4)
+                end;
+                false -> case (Rem =:= 4) of
+                    true -> _Th1_4 = St,
+                    _Th2_4 = xa_be_x64_emit([135, 11, 6, Off], _Th1_4),
+                    xa_be_x64_emit([136, 7, Off, 11], _Th2_4);
+                    false -> case (Rem =< 7) of
+                        true -> T4 = al_wrap((Off + al_wrap((Rem - 4)))),
+                        _Th1_5 = St,
+                        _Th2_5 = xa_be_x64_emit([135, 11, 6, Off], _Th1_5),
+                        _Th3_1 = xa_be_x64_emit([135, 1, 6, T4], _Th2_5),
+                        _Th4_1 = xa_be_x64_emit([136, 7, Off, 11], _Th3_1),
+                        xa_be_x64_emit([136, 7, T4, 1], _Th4_1);
+                        false -> case (Rem =:= 8) of
+                            true -> _Th1_6 = St,
+                            _Th2_6 = xa_be_x64_emit([2, 11, 6, Off], _Th1_6),
+                            xa_be_x64_emit([3, 7, Off, 11], _Th2_6);
+                            false -> case (Rem =< 16) of
+                                true -> T8 = al_wrap((Off + al_wrap((Rem - 8)))),
+                                _Th1_7 = St,
+                                _Th2_7 = xa_be_x64_emit([2, 11, 6, Off], _Th1_7),
+                                _Th3_2 = xa_be_x64_emit([2, 1, 6, T8], _Th2_7),
+                                _Th4_2 = xa_be_x64_emit([3, 7, Off, 11], _Th3_2),
+                                xa_be_x64_emit([3, 7, T8, 1], _Th4_2);
+                                false -> case (Rem =< 24) of
+                                    true -> T8_1 = al_wrap((Off + al_wrap((Rem - 8)))),
+                                    _Th1_8 = St,
+                                    _Th2_8 = xa_be_x64_emit([2, 11, 6, Off], _Th1_8),
+                                    _Th3_3 = xa_be_x64_emit([2, 1, 6, al_wrap((Off + 8))], _Th2_8),
+                                    _Th4_3 = xa_be_x64_emit([2, 2, 6, T8_1], _Th3_3),
+                                    _Th5 = xa_be_x64_emit([3, 7, Off, 11], _Th4_3),
+                                    _Th6 = xa_be_x64_emit([3, 7, al_wrap((Off + 8)), 1], _Th5),
+                                    xa_be_x64_emit([3, 7, T8_1, 2], _Th6);
+                                    false -> case (Rem =< 32) of
+                                        true -> T8_2 = al_wrap((Off + al_wrap((Rem - 8)))),
+                                        _Th1_9 = St,
+                                        _Th2_9 = xa_be_x64_emit([2, 11, 6, Off], _Th1_9),
+                                        _Th3_4 = xa_be_x64_emit([2, 1, 6, al_wrap((Off + 8))], _Th2_9),
+                                        _Th4_4 = xa_be_x64_emit([2, 2, 6, al_wrap((Off + 16))], _Th3_4),
+                                        _Th5_1 = xa_be_x64_emit([2, 6, 6, T8_2], _Th4_4),
+                                        _Th6_1 = xa_be_x64_emit([3, 7, Off, 11], _Th5_1),
+                                        _Th7 = xa_be_x64_emit([3, 7, al_wrap((Off + 8)), 1], _Th6_1),
+                                        _Th8 = xa_be_x64_emit([3, 7, al_wrap((Off + 16)), 2], _Th7),
+                                        xa_be_x64_emit([3, 7, T8_2, 6], _Th8);
+                                        false -> Qr = xa_be_x64_emit_memcpy_imm_qwords(Off, Rem, St),
+                                        Off1 = al_car(Qr),
+                                        St1 = al_cdr(Qr),
+                                        Rem1 = (Rem band 7),
+                                        Has4 = (Rem1 >= 4),
+                                        St2 = case al_truthy(Has4) of
+                                            true ->
+                                                _Th1_10 = St1,
+                                                _Th2_10 = xa_be_x64_emit([135, 11, 6, Off1], _Th1_10),
+                                                xa_be_x64_emit([136, 7, Off1, 11], _Th2_10);
+                                            false -> St1
+                                        end,
+                                        xa_be_x64_emit_memcpy_imm_bytes(
+                                            case al_truthy(Has4) of
+                                                true -> al_wrap((Off1 + 4));
+                                                false -> Off1
+                                            end,
+                                            case al_truthy(Has4) of
+                                                true -> al_wrap((Rem1 - 4));
+                                                false -> Rem1
+                                            end,
+                                            St2
+                                        )
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
 
 %% XMM register id of a vector var operand, or -1 (a spilled vreg or a constant).
 xa_be_x64_v_op_xid(Op, LocMap, Vmap, Fr) ->
@@ -4166,8 +4244,6 @@ xa_be_x64_lower_inst_op_lb(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
                 true -> xa_be_x64_op_gpr_id(D0Xloc);
                 false -> 11
             end,
-            T0 = xa_be_x64_pick_gpr_temp([RD]),
-            Tmp0_1 = xa_be_x64_fr_tmp0(Fr),
             Dty_1 = al_str(D0Ty),
             case (Dty_1 =:= "i8") of
                 true -> _Th1_2 = St,
@@ -4187,30 +4263,10 @@ xa_be_x64_lower_inst_op_lb(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2, Args, Dsts,
                         _Th3_3 = xa_be_x64_emit([138, RD], _Th2_4),
                         _Th4_1 = xa_be_x64_wrap_reg_width(RD, "i32", true, _Th3_3),
                         xa_be_x64_store_gpr(D0Xloc, RD, _Th4_1);
-                        false -> case (not (RD =:= 11)) of
-                            true ->
-                                _Th1_5 = St,
-                                _Th2_5 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th1_5),
-                                _Th3_4 = xa_be_x64_emit([1, 11, RD], _Th2_5),
-                                _Th4_2 = xa_be_x64_emit([138, 11], _Th3_4),
-                                _Th5_1 = xa_be_x64_emit([34, 11, 32], _Th4_2),
-                                _Th6 = xa_be_x64_emit([35, RD, 32], _Th5_1),
-                                _Th7 = xa_be_x64_emit([138, RD], _Th6),
-                                _Th8 = xa_be_x64_emit([25, RD, 11], _Th7),
-                                xa_be_x64_store_gpr(D0Xloc, RD, _Th8);
-                            false ->
-                                _Th1_6 = St,
-                                _Th2_6 = xa_be_x64_emit([3, 5, Tmp0_1, T0], _Th1_6),
-                                _Th3_5 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th2_6),
-                                _Th4_3 = xa_be_x64_emit([1, T0, RD], _Th3_5),
-                                _Th5_2 = xa_be_x64_emit([138, T0], _Th4_3),
-                                _Th6_1 = xa_be_x64_emit([34, T0, 32], _Th5_2),
-                                _Th7_1 = xa_be_x64_emit([35, RD, 32], _Th6_1),
-                                _Th8_1 = xa_be_x64_emit([138, RD], _Th7_1),
-                                _Th9 = xa_be_x64_emit([25, RD, T0], _Th8_1),
-                                _Th10 = xa_be_x64_emit([2, T0, 5, Tmp0_1], _Th9),
-                                xa_be_x64_store_gpr(D0Xloc, RD, _Th10)
-                        end
+                        false -> _Th1_5 = St,
+                        _Th2_5 = xa_be_x64_load_op_gpr(al_car(Args), RD, LocMap, Vmap, Fr, nil, DataMap, _Th1_5),
+                        _Th3_4 = xa_be_x64_emit([207, RD], _Th2_5),
+                        xa_be_x64_store_gpr(D0Xloc, RD, _Th3_4)
                     end
                 end
             end;

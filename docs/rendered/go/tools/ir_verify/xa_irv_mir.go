@@ -722,12 +722,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 206) ||
+			(op > 207) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
 			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..206: ", alStr(op))
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..207: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
@@ -964,6 +964,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 					return nil
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid tzcnt-rr operands")
+				}
+			case 207:
+				if ((alen == 2) && alTruthy(xavRegOkP(xavI1(ins)))) {
+					return nil
+				} else {
+					return alCat(fnName, "@", alStr(idx), ": invalid bswap64 operand")
 				}
 			default:
 				return xavCheckInstBounds(ins, fnName, idx, localLbls, fnEntries)
