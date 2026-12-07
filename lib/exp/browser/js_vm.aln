@@ -61,10 +61,96 @@
                     (effs (list JsEffect)) (fuel i64) (heap i64) (muts i64) (ls (map str (list str)))) -> JsRealm
     (make-jsrealm vars dom logs effs fuel heap muts ls))
 
+  ;; True when x is finite with magnitude below 2^53, so `(int x)` (truncating toward zero) is exact and cannot raise:
+  ;; f64->int refuses NaN, infinities and values past the 64-bit range, which a 20-digit literal or 1e300 * 10 reach.
+  (def- js-small? ((x f64)) -> bool
+    (and (f64< x 9007199254740992.0) (f64> x -9007199254740992.0)))
+
+  ;; True when x is an integer of magnitude below 2^53.
+  (def- js-safe-int? ((x f64)) -> bool
+    (and (js-small? x) (f64= x (f64 (int x)))))
+
+  ;; Count of leading "0" bytes of s from i.
+  (def- lead-zeros ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 48)) (lead-zeros s (fx+ i 1) n) i))
+
+  ;; Length of s without its trailing "0" bytes.
+  (def- trim-zeros-end ((s str) (n i64)) -> i64
+    (if (and (fx> n 1) (fx= (byte s (fx- n 1)) 48)) (trim-zeros-end s (fx- n 1)) n))
+
+  ;; k "0" bytes.
+  (def- js-zeros ((k i64) (sb !strbuf)) -> str
+    (if (fx<= k 0) (strbuf-to-str sb) (js-zeros (fx- k 1) (strbuf-push-byte! sb 48))))
+
+  ;; ES Number::toString layout of the shortest digit string ds (k digits, value 0.ds * 10^p, k >= 1).
+  (def- js-layout-digits ((ds str) (k i64) (p i64)) -> str
+    (cond
+      ((and (fx<= k p) (fx<= p 21)) (cat ds (js-zeros (fx- p k) (strbuf-new 8))))
+      ((and (fx< 0 p) (fx<= p 21)) (cat (sub ds 0 p) "." (sub ds p k)))
+      ((and (fx< -6 p) (fx<= p 0)) (cat "0." (js-zeros (fx- 0 p) (strbuf-new 8)) ds))
+      (t (let ((e (fx- p 1)))
+           (cat (sub ds 0 1) (if (fx= k 1) "" (cat "." (sub ds 1 k))) "e" (if (fx< e 0) "-" "+")
+                (str (if (fx< e 0) (fx- 0 e) e)))))))
+
+  ;; ES Number::toString of a finite x > 0, from the shortest round-trip digits Alien prints (`123.456`, `1.0e-7`).
+  (def- js-pos-num-to-str ((x f64)) -> str
+    (let* ((s (str x))
+           (n (len s))
+           (e (find-byte-pos s 0 n 101))
+           (mant (if (fx< e 0) s (sub s 0 e)))
+           (ex-s (if (fx< e 0) "0" (sub s (fx+ e 1) n)))
+           (ex (int (if (and (fx> (len ex-s) 0) (fx= (byte ex-s 0) 43)) (sub ex-s 1 (len ex-s)) ex-s)))
+           (dot (find-byte-pos mant 0 (len mant) 46))
+           (ip (if (fx< dot 0) mant (sub mant 0 dot)))
+           (raw (if (fx< dot 0) mant (cat ip (sub mant (fx+ dot 1) (len mant)))))
+           (lz (lead-zeros raw 0 (len raw)))
+           (body (sub raw lz (len raw)))
+           (k (trim-zeros-end body (len body))))
+      (if (fx= (len body) 0)
+        "0"
+        (js-layout-digits (sub body 0 k) k (+ (fx- (len ip) lz) ex)))))
+
+  ;; ES Number::toString subset: NaN, Infinity and -Infinity by name, -0 as "0", decimal notation for magnitudes in
+  ;; [1e-6, 1e21) and exponent notation (`1e+21`, `1.5e-7`) outside it.
+  (def- js-num-to-str ((x f64)) -> str
+    (cond
+      ((not (f64= x x)) "NaN")
+      ((f64> x 1.7976931348623157e308) "Infinity")
+      ((f64< x -1.7976931348623157e308) "-Infinity")
+      ((f64= x 0.0) "0")
+      ((js-safe-int? x) (str (int x)))
+      ((f64< x 0.0) (cat "-" (js-pos-num-to-str (f64- 0.0 x))))
+      (t (js-pos-num-to-str x))))
+
+  ;; ES `%` on numbers: the remainder takes the dividend's sign (-7 % 3 is -1); NaN when the dividend is infinite or
+  ;; an operand is NaN, the dividend when the divisor is infinite, and 0 for a zero divisor (as `/` does here).
+  (def- js-rem ((a f64) (b f64)) -> f64
+    (cond
+      ((f64= b 0.0) 0.0)
+      ((or (not (f64= a a)) (not (f64= b b)) (f64> a 1.7976931348623157e308) (f64< a -1.7976931348623157e308))
+       (f64/ 0.0 0.0))
+      ((or (f64> b 1.7976931348623157e308) (f64< b -1.7976931348623157e308)) a)
+      ((and (js-safe-int? a) (js-safe-int? b))
+       (let* ((ia (int a))
+              (ib (int b))
+              (m (mod (if (< ia 0) (- 0 ia) ia) (if (< ib 0) (- 0 ib) ib))))
+         (if (< ia 0) (f64 (- 0 m)) (f64 m))))
+      (t
+       ;; a - b * trunc(a / b); a quotient past 2^53 is already integral (approximate there, never raising).
+       (let* ((q (f64/ a b))
+              (tq (cond ((js-small? q) (f64 (int q)))
+                        ((f64< (f64- q q) 1.0) q)
+                        (t 0.0))))
+         (f64- a (f64* b tq))))))
+
+  ;; Index of an array element named by the number x, or -1 unless x is an integer in [0, n).
+  (def- js-array-index ((x f64) (n i64)) -> i64
+    (if (and (js-safe-int? x) (not (f64< x 0.0)) (f64< x (f64 n))) (int x) -1))
+
   ;; Convert JsVal to display string.
   (def js-val-to-str ((v JsVal)) -> str
     (match v
-      ((JNum x) (if (f64= x (f64 (int x))) (str (int x)) (str x)))
+      ((JNum x) (js-num-to-str x))
       ((JStr s) s)
       ((JBool b) (if b "true" "false"))
       ((JNull) "null")
@@ -372,7 +458,7 @@
               (StepFatal "SyntaxError: expected ']' after index")
               (match val
                 ((JArr xs)
-                 (let ((idx (match idx-v ((JNum x) (int x)) (_ -1))))
+                 (let ((idx (match idx-v ((JNum x) (js-array-index x (len xs))) (_ -1))))
                    (eval-postfix toks (if (and (>= idx 0) (< idx (len xs))) (at xs idx) (JUndef)) (+ p1 1) r1 lims depth)))
                 ((JObj m)
                  (let ((k (js-val-to-str idx-v)))
@@ -660,7 +746,7 @@
                   (b (match rhs ((JNum x) x) (_ 0.0)))
                   (res-v (cond ((equal op "*") (JNum (f64* a b)))
                                ((equal op "/") (JNum (if (f64= b 0.0) 0.0 (f64/ a b))))
-                               (t (JNum (if (= (int b) 0) 0.0 (f64 (mod (int a) (int b)))))))))
+                               (t (JNum (js-rem a b))))))
              (eval-mul-tail toks res-v p1 r1 lims depth)))
           (other other)))))
 
@@ -833,7 +919,13 @@
                             (jsrealm-dom-mutations r1) (jsrealm-listeners r1))))
                  (match (exec-block toks catch-body r2 lims (+ depth 1))
                    ((StepFatal err) (StepFatal err))
-                   ((StepThrow m2 r3) (StepThrow m2 r3))
+                   ;; A throw out of catch still runs finally (whose own throw, if any, wins), as in ES.
+                   ((StepThrow m2 r3)
+                    (if has-fin
+                      (match (exec-block toks fin-body r3 lims (+ depth 1))
+                        ((StepOk _ _ r4) (StepThrow m2 r4))
+                        (other other))
+                      (StepThrow m2 r3)))
                    ((StepOk v _ r3)
                     (if has-fin
                       (match (exec-block toks fin-body r3 lims (+ depth 1))

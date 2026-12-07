@@ -1516,6 +1516,9 @@
 
 ;; Check user defs the reachability shake dropped (`-O1` name/arity checks, static types, `--strict-types`) like
 ;; `--no-shake` and `--jit-aln`; an explicit `(export ...)` list drops unexported defs in every mode, so it is skipped.
+;; The type pass also covers every function the dropped defs reach (in source order), so their callees' inferred
+;; results and body-proven bottom slots (`" ?bot:<fn>"`) match the whole-module pass: without them `(Ok "x")` left
+;; its error slot `any`, which no effect-annotated function type admits.
 (def xa-air-check-dropped-user-fns (mod1u mod1s)
   (let ((names (xa-cmod-xcmfunord mod1u))
         (kept (xa-cmod-xcmfunord mod1s)))
@@ -1526,9 +1529,12 @@
              (dead (xa-air-dropped-user-fns names kept (xa-cmod-xcmlocals mod1u) st nil)))
         (if (null dead)
           t
-          (let* ((_pre (xa-o2-pre-check-defuns-with dead (xa-cmod-xcmfuns mod1u) (xa-cmod-xcmglobs mod1u) nil (map)))
+          (let* ((funs (xa-cmod-xcmfuns mod1u))
+                 (_pre (xa-o2-pre-check-defuns-with dead funs (xa-cmod-xcmglobs mod1u) nil (map)))
+                 (seed (xa-shake-seed-names dead funs nil nil))
+                 (reach (xa-shake-filter-ord names (xa-shake-bfs-loop (cdr seed) funs (car seed)) nil))
                  (v (cdr (cdr (cdr mod1u))))
-                 (_ty (xa-infer-types-mod-opts (xa-cmod-with-v mod1u (put (put v 1 dead) 4 nil)) t nil)))
+                 (_ty (xa-infer-types-mod-opts (xa-cmod-with-v mod1u (put (put v 1 reach) 4 nil)) t nil)))
             t))))))
 
 ;; Typecheck mode from process argv: `nil`, `t` (`--no-typecheck`) or `'strict` (`--strict-types`), rejecting both.
