@@ -87,7 +87,19 @@ function xaAirH2lF64SiteP(op, args) {
                             ? true
                             : al_or(
                               stringEqAt(callee, 0n, "rt_b_f64"),
-                              () => (al_equal(callee, "rt_b_bits_to_f64") ? true : xaWordRtF64P(callee))
+                              () => (
+                                al_equal(callee, "rt_b_bits_to_f64")
+                                  ? true
+                                  : (
+                                    al_equal(callee, "rt_ffi_read_f64")
+                                      ? true
+                                      : (
+                                        al_equal(callee, "rt_ffi_read_f32")
+                                          ? true
+                                          : (al_equal(callee, "rt_ffi_f64_dot_ptr") ? true : xaWordRtF64P(callee))
+                                      )
+                                  )
+                              )
                             )
                         )
                     );
@@ -560,11 +572,21 @@ function xaAirH2lIsF64ConsumerOpP(op, args, dsts, attrs, valtbl) {
       const d0ty = xaAirVDstType(head(dsts));
       return (al_bool((d0ty === null)) || al_equal(d0ty, "val"));
     })()) &&
-    (xaAirVGetAttr(attrs, "cap") === null) &&
     pairp(args) &&
     al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-sym")))) {
     const cname = al_str(xaAirVOpArg1(nth(0n, args)));
-    if ((al_equal(cname, "rt_b_f64_sqrt") &&
+    const ca = xaAirVGetAttr(attrs, "cap");
+    if ((((ca === null) || al_equal(al_str(tail(ca)), "ffi")) &&
+      (al_equal(cname, "rt_ffi_write_f64") || al_equal(cname, "rt_ffi_write_f32")) &&
+      (xaListLen(args) === 4n) &&
+      (!(nth(0n, head(dsts)) === null)) &&
+      al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
+      al_equal(xaAirVOpType(nth(2n, args), valtbl), "val") &&
+      al_equal(xaAirVOpType(nth(3n, args), valtbl), "val"))) {
+      return sym("f64-set");
+    } else if ((!(ca === null))) {
+      return null;
+    } else if ((al_equal(cname, "rt_b_f64_sqrt") &&
       (xaListLen(args) === 2n) &&
       al_equal(xaAirVOpType(nth(1n, args), valtbl), "val"))) {
       return sym("sqrt");
@@ -616,11 +638,17 @@ function xaAirH2lIsF64BoxCandP(op, args, origArgs, dsts, attrs, valtbl, blocks, 
       return true;
     } else if ((al_equal(op, "call.rt") &&
       ((d0ty === null) || al_equal(d0ty, "val")) &&
-      (xaAirVGetAttr(attrs, "cap") === null) &&
       pairp(args) &&
       al_eq(xaAirVOpTag(nth(0n, args)), sym("imm-sym")))) {
       const cname = al_str(xaAirVOpArg1(nth(0n, args)));
-      if (((!(xaAirH2lF64BinLop(cname) === null)) &&
+      const ca = xaAirVGetAttr(attrs, "cap");
+      if ((((ca === null) || al_equal(al_str(tail(ca)), "ffi")) &&
+        (al_truthy(xaAirH2lFfiF64ReadP(cname, args, valtbl)) ||
+          al_truthy(xaAirH2lFfiF64DotP(cname, args, nth(0n, head(dsts)), valtbl))))) {
+        return true;
+      } else if ((!(ca === null))) {
+        return null;
+      } else if (((!(xaAirH2lF64BinLop(cname) === null)) &&
         (xaListLen(args) === 3n) &&
         al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
         al_equal(xaAirVOpType(nth(2n, args), valtbl), "val"))) {

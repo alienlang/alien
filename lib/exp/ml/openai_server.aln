@@ -858,7 +858,8 @@
                (gp (gpool-new! sess v max-seqs rmax gcap))
                (eopts (map 'max-seqs max-seqs 'max-ctx max-ctx 'tmax tmax 'rmax rmax
                            'nblocks nblocks 'kv-dtype kv-dtype 'stochastic t
-                           'graphs graphs 'grammar (get gp 'gopt)))
+                           'graphs graphs 'grammar (get gp 'gopt) 'dense (opt opts 'dense-prefill nil)
+                           'dense-min (opt opts 'dense-min 96)))
                (er (sv/sv-engine-new! sess md eopts)))
           (if (eq (car er) 'err)
             (progn
@@ -868,7 +869,8 @@
               (send parent (list 'boot-err (str (cdr er))))
               'err)
             (let* ((sched (sv/sched-new (cdr er) (map 'budget tmax 'chunk chunk 'prefix-cache prefix-on
-                                                      'stop (l3t/l3tok-eos-ids tok) 'check nil)))
+                                                      'stop (l3t/l3tok-eos-ids tok) 'check nil
+                                                      'prefill-first (opt opts 'prefill-first 0))))
                    (init-st (map 'sess sess 'own-sess own-sess 'model md 'own-model own-model
                                  'sched sched 'gpool gp 'tok tok 'sd-vocab sd-vocab
                                  'max-ctx max-ctx 'model-id model-id 'next-id 1
@@ -957,12 +959,14 @@
                (gp (gpool-new! sess v max-seqs rmax gcap))
                (eopts (map 'max-seqs max-seqs 'max-ctx max-ctx 'tmax tmax 'rmax rmax
                            'nblocks nblocks 'kv-dtype kv-dtype 'stochastic t
-                           'graphs graphs 'grammar (get gp 'gopt)))
+                           'graphs graphs 'grammar (get gp 'gopt) 'dense (opt opts 'dense-prefill nil)
+                           'dense-min (opt opts 'dense-min 96)))
                (er (sv/sv-engine-new! sess md eopts)))
           (if (eq (car er) 'err)
             (progn (gpool-free! sess gp) (sv/sv-model-free! sess md) (rt/rt-stop sess) er)
             (let* ((sched (sv/sched-new (cdr er) (map 'budget tmax 'chunk chunk 'prefix-cache prefix-on
-                                                      'stop (l3t/l3tok-eos-ids tok) 'check nil)))
+                                                      'stop (l3t/l3tok-eos-ids tok) 'check nil
+                                                      'prefill-first (opt opts 'prefill-first 0))))
                    (eng-pid (self))
                    (created (now-unix-sec))
                    (port-req (opt opts 'port 8080))

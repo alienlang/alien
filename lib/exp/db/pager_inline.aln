@@ -19,7 +19,7 @@
 (module exp.db.pager_inline
   (export
     inl-encode inl-count inl-head inl-data inl-head-count inl-head-base inl-head-ok-p inl-decode inl-decode-bytes
-    inl-push-head inl-push-word inl-word-ok-p INL-MAX)
+    inl-push-head inl-push-word inl-word-ok-p INL-MAX inl-encode-typed)
 
   (import exp.db.types :as dbt)
 
@@ -89,6 +89,31 @@
     (let ((n (len vs)))
       (strbuf-to-str (enc-vals (push-le (strbuf-new 64) (bitmap vs 0 n 0) (fxshr (fx+ n 3) 2)) vs 0 n))))
 
+  ;; inl-encode that also checks every value against its column type in the bitmap pass (packed 3-bit codes: 1 i64,
+  ;; 2 finite f64, 3 str, 4 bool, 5 jsonb; null fits any column), returning "" at the first mismatch.
+  (def inl-encode-typed ((vs (vec dbt/DbVal)) (types i64)) -> str
+    (let* ((n (len vs))
+           (bm (bitmap-typed vs types 0 n 0)))
+      (if (fx< bm 0) "" (strbuf-to-str (enc-vals (push-le (strbuf-new 64) bm (fxshr (fx+ n 3) 2)) vs 0 n)))))
+
+  ;; bitmap of vs[i..n), or -1 when a value does not fit its column's type code.
+  (def- bitmap-typed ((vs (vec dbt/DbVal)) (types i64) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let* ((tc (col-type types i))
+             (c (match (at vs i)
+                  (dbt/DbNull 0)
+                  ((dbt/DbBool b) (cond ((not (fx= tc 4)) -1) (b 3) (t 2)))
+                  ((dbt/DbReal r)
+                   (cond
+                     ((not (and (fx= tc 2) (f64= r r) (f64= (f64- r r) 0.0))) -1)
+                     ((fx= (half-int r) -1152921504606846976) 1)
+                     (t 2)))
+                  ((dbt/DbInt _) (if (fx= tc 1) 1 -1))
+                  ((dbt/DbText _) (if (fx= tc 3) 1 -1))
+                  ((dbt/DbBytes _) (if (fx= tc 5) 1 -1)))))
+        (if (fx< c 0) -1 (bitmap-typed vs types (fx+ i 1) n (fxor acc (fxshl c (fx* i 2))))))))
+
   ;; Entries an encoding of ln bytes takes: the head (6 bytes) plus 7 bytes per data word.
   (def inl-count ((ln i64)) -> i64
     (if (fx<= ln 6) 1 (fx+ 1 (fx/ (fx+ (fx- ln 6) 6) 7))))
@@ -100,13 +125,15 @@
   (def- le-at ((s str) (o i64) (nb i64) (acc i64)) -> i64
     (if (fx<= nb 0) acc (le-at s o (fx- nb 1) (fxor (fxshl acc 8) (byte0 s (fx+ o (fx- nb 1)))))))
 
-  ;; Head word of encoding s with k entries whose data words start at slot base.
+  ;; Head word of encoding s with k entries whose data words start at slot base (two word loads when s has 6 bytes).
   (def inl-head ((s str) (k i64) (base i64)) -> i64
-    (fx+ (HM60) (fx+ (le-at s 0 6 0) (fx+ (fxshl k 48) (fxshl base 52)))))
+    (let ((d (if (fx>= (len s) 6) (fx+ (bytes-u32-at s 0) (fxshl (bytes-u16-at s 4) 32)) (le-at s 0 6 0))))
+      (fx+ (HM60) (fx+ d (fx+ (fxshl k 48) (fxshl base 52))))))
 
-  ;; Data word j (1 .. k-1) of encoding s.
+  ;; Data word j (1 .. k-1) of encoding s (one 7-byte load when the bytes are all inside s).
   (def inl-data ((s str) (j i64)) -> i64
-    (le-at s (fx+ 6 (fx* 7 (fx- j 1))) 7 0))
+    (let ((o (fx+ 6 (fx* 7 (fx- j 1)))))
+      (if (fx<= (fx+ o 7) (len s)) (bytes-u56-at s o) (le-at s o 7 0))))
 
   ;; Entry count of head word h.
   (def inl-head-count ((h i64)) -> i64

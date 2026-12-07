@@ -1196,6 +1196,7 @@ export function xaBeX64PeepSingleGprDefP(op: unknown): unknown {
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 139n:
     case 141n:
     case 143n:
@@ -2552,6 +2553,7 @@ export function xaBeX64PeepRunExTailB(ins: unknown, op: unknown, r1: unknown, re
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 139n:
     case 163n:
     {
@@ -3720,6 +3722,7 @@ function xaBeX64ExtDefMask(ins: unknown): unknown {
     case 135n:
     case 137n:
     case 138n:
+    case 207n:
     case 139n:
     case 141n:
     case 143n:
@@ -4313,6 +4316,7 @@ function xaBeX64SpMentionsRegP(ins: unknown, r: unknown): unknown {
     (op === 70n) ||
     (op === 137n) ||
     (op === 138n) ||
+    (op === 207n) ||
     (op === 141n) ||
     (op === 142n) ||
     (op === 183n))) {

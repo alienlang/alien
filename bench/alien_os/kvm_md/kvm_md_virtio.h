@@ -79,9 +79,12 @@ typedef struct {
     uint8_t disk[VIO_DISK_SECTORS * VIO_SECTOR_SIZE];
 } Virtio;
 static Virtio vio;
-/* Device-model refusals (fail-closed transitions, rejected feature sets, a driver-set FAILED) since the
- * VMM last cleared it. Timed runs require zero; the hostile-driver probes count exactly one per case. */
+_Static_assert(offsetof(Virtio, requests) < offsetof(Virtio, disk),
+               "vio_reset must clear vio.requests before each guest run");
+/* Device-model refusals (fail-closed transitions, rejected feature sets, a driver-set FAILED) and total
+ * completed requests since the VMM last prepared a guest run (not cleared by guest-initiated device resets). */
 static uint64_t vio_faults;
+static uint64_t vio_run_requests;
 
 /* ---- Isolated validation helpers (pure / side-effect free) ---- */
 
@@ -231,7 +234,8 @@ static inline int vio_can_negotiate_features(void) {
 }
 
 static inline int vio_can_config_queue(void) {
-    return !vio_is_faulted() && vio.qsel == 0u && (vio.status & VIO_STATUS_FEATURES_OK) != 0u &&
+    return !vio_is_faulted() && vio.qsel == 0u &&
+           (vio.status & (VIO_STATUS_FEATURES_OK | VIO_STATUS_DRIVER_OK)) == VIO_STATUS_FEATURES_OK &&
            vio.ready == 0u && vio.q_frozen == 0u;
 }
 
@@ -296,7 +300,7 @@ static void vio_write_status(uint32_t v) {
         }
         break;
     case VIO_STATUS_LIVE_MASK:
-        if (vio.status == (VIO_STATUS_ACK | VIO_STATUS_DRIVER | VIO_STATUS_FEATURES_OK)) {
+        if (vio.status == (VIO_STATUS_ACK | VIO_STATUS_DRIVER | VIO_STATUS_FEATURES_OK) && vio.ready && vio.q_frozen) {
             vio.status = v;
             return;
         }
@@ -399,6 +403,7 @@ static void vio_notify(uint32_t qidx) {
         ++vio.last_avail;
         vio.isr |= 1u;
         ++vio.requests;
+        ++vio_run_requests;
     }
 }
 
@@ -711,6 +716,15 @@ static int vio_sc_status_and_freeze(void) {
     if (vio_sc_rd(0x44) != 0u || (vio_sc_rd(0x70) & VIO_STATUS_NEEDS_RESET) == 0u) return -58;
     vio_sc_wr(0x70, 0u);
 
+    /* DRIVER_OK requires a ready queue in this single-queue device. */
+    vio_sc_wr(0x70, VIO_STATUS_ACK | VIO_STATUS_DRIVER);
+    vio_sc_wr(0x24, 1u);
+    vio_sc_wr(0x20, 1u);
+    vio_sc_wr(0x70, VIO_STATUS_ACK | VIO_STATUS_DRIVER | VIO_STATUS_FEATURES_OK);
+    vio_sc_wr(0x70, VIO_STATUS_LIVE_MASK);
+    if ((vio_sc_rd(0x70) & (VIO_STATUS_NEEDS_RESET | VIO_STATUS_DRIVER_OK)) != VIO_STATUS_NEEDS_RESET) return -59;
+    vio_sc_wr(0x70, 0u);
+
     /* Non-existent queue selection returns 0 max/ready and leaves queue 0 untouched. */
     if (vio_sc_init_stock() != 0) return -49;
     vio_sc_wr(0x30, 1u);
@@ -840,6 +854,7 @@ static __attribute__((unused)) int vio_selfcheck(void) {
     free(saved_vq);
     vio_reset();
     vio_faults = 0;
+    vio_run_requests = 0;
     return rc;
 }
 

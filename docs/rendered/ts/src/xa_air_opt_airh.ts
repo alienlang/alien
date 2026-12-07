@@ -357,7 +357,9 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_b_f32_vec_dot") ||
     al_equal(rtn, "rt_b_f64_vec_sum") ||
     al_equal(rtn, "rt_b_f64_vec_dot") ||
-    al_equal(rtn, "rt_ffi_read_f64"))) {
+    al_equal(rtn, "rt_ffi_read_f64") ||
+    al_equal(rtn, "rt_ffi_read_f32") ||
+    al_equal(rtn, "rt_ffi_f64_dot_ptr"))) {
     return ["kind", "f64"];
   } else if ((al_equal(rtn, "rt_b_f64_to_str") ||
     al_equal(rtn, "rt_b_number_to_string") ||
@@ -409,6 +411,7 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
     al_equal(rtn, "rt_ffi_read_i64_fx") ||
     al_equal(rtn, "rt_ffi_read_i32") ||
     al_equal(rtn, "rt_ffi_read_u32") ||
+    al_equal(rtn, "rt_ffi_read_u32_be") ||
     al_equal(rtn, "rt_ffi_memcpy") ||
     al_equal(rtn, "rt_ffi_memset") ||
     al_equal(rtn, "rt_ffi_find_json_special") ||
@@ -430,7 +433,10 @@ export function xaAirOptHRtProvenFact(rtn: unknown): unknown {
   } else if ((al_equal(rtn, "rt_ffi_write_i64") ||
     al_equal(rtn, "rt_ffi_write_i32") ||
     al_equal(rtn, "rt_ffi_write_u8") ||
-    al_equal(rtn, "rt_ffi_write_f64"))) {
+    al_equal(rtn, "rt_ffi_write_f64") ||
+    al_equal(rtn, "rt_ffi_write_f32") ||
+    al_equal(rtn, "rt_ffi_write_u32_be") ||
+    al_equal(rtn, "rt_ffi_write_u64_be"))) {
     return ["tag", 7n];
   } else if ((al_equal(rtn, "rt_ffi_read_i64_vec") ||
     al_equal(rtn, "rt_b_i64_vec_make") ||
@@ -2254,30 +2260,54 @@ export function xaAirOptHInlineLeafRtP(rtName: unknown): unknown {
                             (
                               al_equal(rtName, "rt_ffi_write_i32") ||
                               (
-                                al_equal(rtName, "rt_ffi_write_i64") ||
+                                al_equal(rtName, "rt_ffi_read_u32_be") ||
                                 (
-                                  al_equal(rtName, "rt_ffi_write_f64") ||
+                                  al_equal(rtName, "rt_ffi_write_u32_be") ||
                                   (
-                                    al_equal(rtName, "rt_ffi_scan_copy_json_str") ||
+                                    al_equal(rtName, "rt_ffi_read_u64_be") ||
                                     (
-                                      al_equal(rtName, "rt_ffi_parse_i64_to") ||
+                                      al_equal(rtName, "rt_ffi_write_u64_be") ||
                                       (
-                                        al_equal(rtName, "rt_ffi_read_leb128_to") ||
+                                        al_equal(rtName, "rt_ffi_write_i64") ||
                                         (
-                                          al_equal(rtName, "rt_ffi_read_zigzag_to") ||
+                                          al_equal(rtName, "rt_ffi_read_f64") ||
                                           (
-                                            al_equal(rtName, "rt_ffi_read_zigzag_array") ||
+                                            al_equal(rtName, "rt_ffi_write_f64") ||
                                             (
-                                              al_equal(rtName, "rt_ffi_parse_f64_to") ||
+                                              al_equal(rtName, "rt_ffi_read_f32") ||
                                               (
-                                                al_equal(rtName, "rt_ffi_write_leb128") ||
+                                                al_equal(rtName, "rt_ffi_write_f32") ||
                                                 (
-                                                  al_equal(rtName, "rt_ffi_write_zigzag") ||
+                                                  al_equal(rtName, "rt_ffi_f64_dot_ptr") ||
                                                   (
-                                                    al_equal(rtName, "rt_ffi_write_zigzag_from") ||
+                                                    al_equal(rtName, "rt_ffi_scan_copy_json_str") ||
                                                     (
-                                                      al_equal(rtName, "rt_ffi_write_zigzag_array") ||
-                                                      (al_equal(rtName, "rt_ffi_write_bytes") || al_equal(rtName, "rt_ffi_write_i64_dec"))
+                                                      al_equal(rtName, "rt_ffi_parse_i64_to") ||
+                                                      (
+                                                        al_equal(rtName, "rt_ffi_read_leb128_to") ||
+                                                        (
+                                                          al_equal(rtName, "rt_ffi_read_zigzag_to") ||
+                                                          (
+                                                            al_equal(rtName, "rt_ffi_read_zigzag_array") ||
+                                                            (
+                                                              al_equal(rtName, "rt_ffi_parse_f64_to") ||
+                                                              (
+                                                                al_equal(rtName, "rt_ffi_write_leb128") ||
+                                                                (
+                                                                  al_equal(rtName, "rt_ffi_write_zigzag") ||
+                                                                  (
+                                                                    al_equal(rtName, "rt_ffi_write_zigzag_from") ||
+                                                                    (
+                                                                      al_equal(rtName, "rt_ffi_write_zigzag_array") ||
+                                                                      (al_equal(rtName, "rt_ffi_write_bytes") || al_equal(rtName, "rt_ffi_write_i64_dec"))
+                                                                    )
+                                                                  )
+                                                                )
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
                                                     )
                                                   )
                                                 )
@@ -3617,7 +3647,7 @@ export function xaAirOptHInlineInsts(insts: unknown, i: unknown, n: unknown, cal
           : xaAirOptHInlineCountInstsBlks(cblocks, 0n, cnb, 0n)
       );
       const estMax = al_wrap((totCni + al_wrap((xaListLen(cargs) + al_wrap((xaListLen(dsts) + cnb))))));
-      const callerBudget = ((calleeCaps === 0n) ? 360n : 200n);
+      const callerBudget = ((calleeCaps === 0n) ? 360n : 300n);
       const canInline = (
         al_truthy(xaAirCapAllowedP(calleeCaps, callerCaps))
           ? (
@@ -3868,13 +3898,23 @@ export function xaAirOptHFnLeafOnlyP(fn: unknown): unknown {
  * acyclicity and `<= 320` insts (within the 360-inst pure caller budget). Callsite additionally
  * requires `(null attrs)` to preserve `ret-guard`.
  */
-export function xaAirOptHTcDevirtOkP(callee: unknown): unknown {
+export function xaAirOptHTcDevirtOkP(callee: unknown, callerCaps: unknown): unknown {
   return (
     (!(callee === null))
       ? (
         (!al_truthy(xaAirOptHInlineFnForbiddenAttrP(callee)))
           ? (
-            al_equal(xaAirFnCaps(callee), 0n)
+            al_truthy((() => {
+              const cc = (() => {
+                const c = xaAirFnCaps(callee);
+                if (numberp(c)) {
+                  return c;
+                } else {
+                  return 0n;
+                }
+              })();
+              return (((cc === 0n) || (cc === 512n)) ? xaAirCapAllowedP(cc, callerCaps) : null);
+            })())
               ? ((xaListLen(xaAirFnRets(callee)) === 1n) ? xaAirOptHFnLeafOnlyP(callee) : null)
               : null
           )
@@ -3889,7 +3929,7 @@ export function xaAirOptHTcDevirtOkP(callee: unknown): unknown {
  * trailing `(= tcd_N val (call (sym <leaf>) args...))` instruction and a `(ret (var tcd_N))` terminator.
  * Returns `(blk used-names cnt)`; unchanged when no eligible tailcall.
  */
-export function xaAirOptHTcDevirtBlk(blk: unknown, callerName: unknown, callerRets: unknown, candMap: unknown, usedNames: unknown, cnt: unknown): unknown {
+export function xaAirOptHTcDevirtBlk(blk: unknown, callerName: unknown, callerCaps: unknown, callerRets: unknown, candMap: unknown, usedNames: unknown, cnt: unknown): unknown {
   const term = xaAirBlkTerm(blk);
   if ((term === null)) {
     return [blk, usedNames, cnt];
@@ -3909,7 +3949,7 @@ export function xaAirOptHTcDevirtBlk(blk: unknown, callerName: unknown, callerRe
         ? (
           (xaAirTermAttrs(term) === null)
             ? (
-              al_truthy(xaAirOptHTcDevirtOkP(callee))
+              al_truthy(xaAirOptHTcDevirtOkP(callee, callerCaps))
                 ? (al_equal(xaListLen(callerRets), 1n) && al_equal(head(callerRets), head(xaAirFnRets(callee))))
                 : null
             )
@@ -3946,16 +3986,16 @@ export function xaAirOptHTcDevirtBlk(blk: unknown, callerName: unknown, callerRe
 }
 
 /** Walk every block of `fn` running `xa-air-opt-h-tc-devirt-blk`; if any changed, rebuild the function. */
-export function xaAirOptHTcDevirtFnLoop(blocks: unknown, i: unknown, n: unknown, callerName: unknown, callerRets: unknown, candMap: unknown, usedNames: unknown, cnt: unknown, acc: unknown, chg: unknown): unknown {
+export function xaAirOptHTcDevirtFnLoop(blocks: unknown, i: unknown, n: unknown, callerName: unknown, callerCaps: unknown, callerRets: unknown, candMap: unknown, usedNames: unknown, cnt: unknown, acc: unknown, chg: unknown): unknown {
   if ((i >= n)) {
     return [xaAirListToVec(reverse(acc)), chg];
   } else {
     const blk = al_vec_ref(blocks, i);
-    const dr = xaAirOptHTcDevirtBlk(blk, callerName, callerRets, candMap, usedNames, cnt);
+    const dr = xaAirOptHTcDevirtBlk(blk, callerName, callerCaps, callerRets, candMap, usedNames, cnt);
     const nb = nth(0n, dr);
     const nused = nth(1n, dr);
     const ncnt = nth(2n, dr);
-    return xaAirOptHTcDevirtFnLoop(blocks, al_wrap((i + 1n)), n, callerName, callerRets, candMap, nused, ncnt, cons(nb, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nb, blk))))));
+    return xaAirOptHTcDevirtFnLoop(blocks, al_wrap((i + 1n)), n, callerName, callerCaps, callerRets, candMap, nused, ncnt, cons(nb, acc), (al_truthy(chg) ? chg : al_bool((!(al_eq(nb, blk))))));
   }
 }
 
@@ -3963,6 +4003,14 @@ export function xaAirOptHTcDevirtFnLoop(blocks: unknown, i: unknown, n: unknown,
 export function xaAirOptHTcDevirtFn(fn: unknown, candMap: unknown): unknown {
   const blocks = xaAirFnBlocks(fn);
   const nb = al_len(blocks);
+  const cc = (() => {
+    const c = xaAirFnCaps(fn);
+    if (numberp(c)) {
+      return c;
+    } else {
+      return 0n;
+    }
+  })();
   const used = (() => {
     const v = xaAirFnValtbl(fn);
     if (mapp(v)) {
@@ -3971,7 +4019,7 @@ export function xaAirOptHTcDevirtFn(fn: unknown, candMap: unknown): unknown {
       return new Map();
     }
   })();
-  const dr = xaAirOptHTcDevirtFnLoop(blocks, 0n, nb, xaAirFnName(fn), xaAirFnRets(fn), candMap, used, 0n, null, null);
+  const dr = xaAirOptHTcDevirtFnLoop(blocks, 0n, nb, xaAirFnName(fn), cc, xaAirFnRets(fn), candMap, used, 0n, null, null);
   if ((nth(1n, dr) === null)) {
     return fn;
   } else {

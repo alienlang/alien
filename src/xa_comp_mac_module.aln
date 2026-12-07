@@ -2902,10 +2902,11 @@
         (cons (car pr)
           (xa-cmod-with-v mod2 (put v 22 (xa-sb-put key (cons (cons payload (car pr)) (xa-sb-get-val key tbl)) tbl))))))))
 
-;; Pre-registers the quote of one `vec` data entry (both backends normalize data identically); other kinds and labels
-;; already registered leave `mod` unchanged.
+;; Pre-registers the quote of one `vec` or finite `f64` data entry so inlined and parallel references share one object.
 (def xa-cmod-prereg-quote (lbl kind payload mod)
-  (if (and (equal kind "vec") (null (xa-cmod-quote-lbl-get lbl payload mod)))
+  (if (and (or (equal kind "vec")
+               (and (equal kind "f64") (f64p payload) (null (xa-be-x64-float-special-bits (f64->str payload)))))
+           (null (xa-cmod-quote-lbl-get lbl payload mod)))
     (cdr (xa-cmod-add-quote-lbl lbl payload (xa-be-x64-norm-qval payload) mod))
     mod))
 

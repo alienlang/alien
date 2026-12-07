@@ -12,11 +12,13 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// List of AIR identifiers, names, tokens, or verifier diagnostic messages.
@@ -3665,26 +3667,41 @@ pub fn xa_air_ffi_nogc_p(nm: Val) -> Val {
                                                             (
                                                                 (nm == "rt_ffi_write_f64") ||
                                                                 (
-                                                                    (nm == "rt_ffi_scan_copy_json_str") ||
+                                                                    (nm == "rt_ffi_write_f32") ||
                                                                     (
-                                                                        (nm == "rt_ffi_parse_i64_to") ||
+                                                                        (nm == "rt_ffi_read_u32_be") ||
                                                                         (
-                                                                            (nm == "rt_ffi_parse_f64_to") ||
+                                                                            (nm == "rt_ffi_write_u32_be") ||
                                                                             (
-                                                                                (nm == "rt_ffi_read_leb128_to") ||
+                                                                                (nm == "rt_ffi_write_u64_be") ||
                                                                                 (
-                                                                                    (nm == "rt_ffi_read_zigzag_to") ||
+                                                                                    (nm == "rt_ffi_f64_dot_ptr_u") ||
                                                                                     (
-                                                                                        (nm == "rt_ffi_read_zigzag_array") ||
+                                                                                        (nm == "rt_ffi_scan_copy_json_str") ||
                                                                                         (
-                                                                                            (nm == "rt_ffi_write_leb128") ||
+                                                                                            (nm == "rt_ffi_parse_i64_to") ||
                                                                                             (
-                                                                                                (nm == "rt_ffi_write_zigzag") ||
+                                                                                                (nm == "rt_ffi_parse_f64_to") ||
                                                                                                 (
-                                                                                                    (nm == "rt_ffi_write_zigzag_from") ||
+                                                                                                    (nm == "rt_ffi_read_leb128_to") ||
                                                                                                     (
-                                                                                                        (nm == "rt_ffi_write_zigzag_array") ||
-                                                                                                        ((nm == "rt_ffi_write_bytes") || (nm == "rt_ffi_write_i64_dec"))
+                                                                                                        (nm == "rt_ffi_read_zigzag_to") ||
+                                                                                                        (
+                                                                                                            (nm == "rt_ffi_read_zigzag_array") ||
+                                                                                                            (
+                                                                                                                (nm == "rt_ffi_write_leb128") ||
+                                                                                                                (
+                                                                                                                    (nm == "rt_ffi_write_zigzag") ||
+                                                                                                                    (
+                                                                                                                        (nm == "rt_ffi_write_zigzag_from") ||
+                                                                                                                        (
+                                                                                                                            (nm == "rt_ffi_write_zigzag_array") ||
+                                                                                                                            ((nm == "rt_ffi_write_bytes") || (nm == "rt_ffi_write_i64_dec"))
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
                                                                                                     )
                                                                                                 )
                                                                                             )

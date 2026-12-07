@@ -2778,19 +2778,14 @@ xar_strip_bang(S) ->
         end
     end.
 
-%% True for an exact Wave-T18 borrow head name (`&vec`, `&strbuf` ...), never a prefix (`&rest` is not a borrow).
+%% True for any `&`-prefixed borrow head (`&vec`, `&strbuf`, `&Buf`, ...), excluding `&rest` and `&open`.
 % -spec xar_t18c_bor_head_p(any()) -> boolean().
 xar_t18c_bor_head_p(S) ->
     (is_list(S) andalso
-        ((S =:= "&vec") orelse
-            (S =:= "&map") orelse
-            (S =:= "&record") orelse
-            (S =:= "&strbuf") orelse
-            (S =:= "&i64-vec") orelse
-            (S =:= "&f64-vec") orelse
-            (S =:= "&f32-vec") orelse
-            (S =:= "&i32-vec") orelse
-            (S =:= "&u8-vec"))).
+        (al_len(S) > 1) andalso
+        (al_at(S, 0) =:= 38) andalso
+        (not (S =:= "&rest")) andalso
+        (not (S =:= "&open"))).
 
 %% Alien semantics helpers
 
