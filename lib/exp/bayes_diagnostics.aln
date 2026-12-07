@@ -30,6 +30,11 @@
              (x (f64-vec-ref (at xs (fx/ i n)) k)))
         (pool! xs n draws (fx+ i 1) size (f64-vec-set out i x)))))
 
+  ;; Copies every draw, including an odd middle draw, because the reference tail quantiles use all draws.
+  (def- flatten! ((xs (vec f64-vec)) (n i64) (i i64) (size i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i size) out
+      (flatten! xs n (fx+ i 1) size (f64-vec-set out i (f64-vec-ref (at xs (fx/ i n)) (fxmod i n))))))
+
   ;; Counts tied observations without assigning arbitrary ordering within a tie.
   (def- ties ((xs (list Ranked)) (x f64) (cnt i64)) -> (pair i64 (list Ranked))
     (if (and (not (null xs)) (f64= (car (car xs)) x))
@@ -84,6 +89,11 @@
             ((b/le? z 0.0) (f64- z (f64* (f64- 1.0 w) (f64- z a))))
             (t (f64+ (f64* (f64- 1.0 w) a) (f64* w z))))))))
 
+  ;; Treats an indicator that is constant over the split draws (a boundary quantile, e.g. ties at the maximum)
+  ;; as having no autocorrelation to estimate and, like ArviZ, reports the split draw count instead of an Err.
+  (def- tail ((x f64-vec) (n i64) (k i64) (q f64) (lo f64) (hi f64) (l p/ProbLimits)) -> (r/Result f64 str)
+    (if (or (b/le? hi q) (not (b/le? lo q))) (r/Ok (f64 (fx* k n))) (ess x n k t q l)))
+
   ;; Uses the empirical 5% and 95% indicator chains for the two tail time scales.
   (def- diagnostics ((xs (vec f64-vec)) (draws i64) (k i64) (l b/BayesLimits)) -> (r/Result BayesDiagnostics str)
     (let* ((n (fx* 2 (fx/ draws 2))) (size (fx* k n))
@@ -93,14 +103,16 @@
         ((r/Ok rh)
          (if (not (b/finite? rh)) (r/Err "bayes: split chains have no within-chain variance")
            (let* ((x (pool! xs n draws 0 size (f64-vec-make size 0.0))) (sorted (sample/sorted-sample x))
-                  (z (normal-scores! sorted 1 size (f64-vec-make size 0.0))))
+                  (z (normal-scores! sorted 1 size (f64-vec-make size 0.0))) (total (fx* k draws))
+                  (all (if (fx= n draws) sorted (sample/sorted-sample (flatten! xs draws 0 total (f64-vec-make total 0.0)))))
+                  (low (ranked-at sorted 0)) (high (ranked-at sorted (fx- size 1))))
              (match (ess z n k nil 0.0 lim)
                ((r/Err msg) (r/Err msg))
                ((r/Ok bulk)
-                (match (ess x n k t (cut sorted size 5) lim)
+                (match (tail x n k (cut all total 5) low high lim)
                   ((r/Err msg) (r/Err msg))
                   ((r/Ok lo)
-                   (match (ess x n k t (cut sorted size 95) lim)
+                   (match (tail x n k (cut all total 95) low high lim)
                      ((r/Err msg) (r/Err msg))
                      ((r/Ok hi)
                       (let (((out BayesDiagnostics) (vec rh bulk (if (f64< lo hi) lo hi))))
