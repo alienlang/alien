@@ -46,13 +46,15 @@ static void CK(put16)(uint8_t *p, size_t off, uint64_t v) {
 }
 
 CK_LEAF int64_t CK(phys_alloc_frame)(uint8_t *bm, int64_t len) {
-    for (int64_t off = 0; off >= 0 && off <= len - 8; off += 8) {
+    if (len < 8) return -1;
+    for (int64_t off = 0; off <= len - 8; off = (int64_t)((uint64_t)off + 8)) {
         uint64_t w = CK(get64)(bm, CK(checked)(len, off, 8));
         if (w != UINT64_MAX) {
             unsigned bit = (unsigned)__builtin_ctzll(~w);
             CK(put64)(bm, (size_t)off, w | (UINT64_C(1) << bit));
             return off * 8 + bit;
         }
+        if (off > INT64_MAX - 8) break;
     }
     return -1;
 }
@@ -79,9 +81,38 @@ CK_LEAF int64_t CK(pte_check)(uint64_t pte, int64_t need_exec) {
 }
 
 CK_LEAF int64_t CK(obj_get_epoch)(const uint8_t *objs, int64_t len, int64_t id) {
-    int64_t off = (int64_t)((uint64_t)id * 16);
-    if (id < 0 || len < 16 || off > len - 16) return -1;
+    if (id < 0 || len < 16 || id >= (len >> 4)) return -1;
+    int64_t off = id * 16;
     return (int64_t)CK(get64)(objs, CK(checked)(len, off, 8));
+}
+
+CK_LEAF int64_t CK(obj_init)(uint8_t *objs, int64_t len, int64_t id, uint64_t owner, uint64_t kind) {
+    if (id < 0 || len < 16 || id >= (len >> 4)) return -1;
+    size_t o = CK(checked)(len, id * 16, 16);
+    int64_t old_ep = (int64_t)CK(get64)(objs, o);
+    if (old_ep < 0 || old_ep == INT64_MAX) {
+        CK(put64)(objs, o, UINT64_MAX);
+        CK(put16)(objs, o + 14, 0);
+        return -2;
+    }
+    CK(put64)(objs, o, (uint64_t)old_ep + 1);
+    CK(put32)(objs, o + 8, owner);
+    CK(put16)(objs, o + 12, kind);
+    CK(put16)(objs, o + 14, 1);
+    return 0;
+}
+
+CK_LEAF int64_t CK(obj_revoke_all)(uint8_t *objs, int64_t len, int64_t id) {
+    if (id < 0 || len < 16 || id >= (len >> 4)) return -1;
+    size_t o = CK(checked)(len, id * 16, 16);
+    int64_t ep = (int64_t)CK(get64)(objs, o);
+    if (ep <= 0 || ep == INT64_MAX) {
+        CK(put64)(objs, o, UINT64_MAX);
+        CK(put16)(objs, o + 14, 0);
+        return -2;
+    }
+    CK(put64)(objs, o, (uint64_t)ep + 1);
+    return ep + 1;
 }
 
 CK_LEAF int64_t CK(cap_mint)(uint8_t *caps, int64_t len, const uint8_t *objs, int64_t olen,
@@ -90,7 +121,7 @@ CK_LEAF int64_t CK(cap_mint)(uint8_t *caps, int64_t len, const uint8_t *objs, in
     int64_t obj = (int64_t)(both >> 32);
     int64_t off = slot * 32;
     int64_t ep = CK(obj_get_epoch)(objs, olen, obj);
-    if (ep < 0 || len < 32 || off > len - 32) return -1;
+    if (ep <= 0 || len < 32 || off > len - 32) return -1;
     size_t o = CK(checked)(len, off, 32);
     CK(put64)(caps, o, (uint64_t)obj);
     CK(put64)(caps, o + 8, (uint64_t)ep);
@@ -103,13 +134,14 @@ CK_LEAF int64_t CK(cap_mint)(uint8_t *caps, int64_t len, const uint8_t *objs, in
 
 CK_LEAF int64_t CK(cap_check)(const uint8_t *caps, int64_t len, const uint8_t *objs, int64_t olen,
                               int64_t slot, uint64_t req) {
-    int64_t off = (int64_t)((uint64_t)slot * 32);
-    if (slot < 0 || len < 32 || off > len - 32) return 0;
+    if (slot < 0 || len < 32 || slot >= (len >> 5)) return 0;
+    int64_t off = slot * 32;
     size_t o = CK(checked)(len, off, 32);
     if (CK(get16)(caps, o + 26) == 0) return 0;
     int64_t id = (int64_t)CK(get64)(caps, o);
-    uint64_t epoch = CK(get64)(caps, o + 8);
-    uint64_t cur = (uint64_t)CK(obj_get_epoch)(objs, olen, id);
+    int64_t epoch = (int64_t)CK(get64)(caps, o + 8);
+    if (epoch <= 0) return 0;
+    int64_t cur = CK(obj_get_epoch)(objs, olen, id);
     uint64_t rights = CK(get32)(caps, o + 16);
     if (epoch != cur) return 0;
     if ((rights & req) != req) return 0;
@@ -117,8 +149,8 @@ CK_LEAF int64_t CK(cap_check)(const uint8_t *caps, int64_t len, const uint8_t *o
 }
 
 CK_LEAF int64_t CK(cap_revoke_slot)(uint8_t *caps, int64_t len, int64_t slot) {
-    int64_t off = (int64_t)((uint64_t)slot * 32);
-    if (slot < 0 || len < 32 || off > len - 32) return -1;
+    if (slot < 0 || len < 32 || slot >= (len >> 5)) return -1;
+    int64_t off = slot * 32;
     size_t o = CK(checked)(len, off, 32);
     uint32_t se = CK(get32)(caps, o + 20);
     CK(put16)(caps, o + 26, 0);
@@ -129,29 +161,31 @@ CK_LEAF int64_t CK(cap_revoke_slot)(uint8_t *caps, int64_t len, int64_t slot) {
 CK_LEAF int64_t CK(ipc_ring_push)(uint8_t *ring, int64_t len, int64_t frame, uint64_t src,
                                   uint64_t dst, uint64_t bytes) {
     if (len < 16) return -1;
-    int64_t head = CK(get32)(ring, 0), tail = CK(get32)(ring, 4), mask = CK(get32)(ring, 8);
-    if (tail - head >= mask + 1) return -2;
-    int64_t off = 16 + (tail & mask) * 24;
-    if (len < 24 || off > len - 24) return -3;
+    uint32_t head = CK(get32)(ring, 0), tail = CK(get32)(ring, 4), mask = CK(get32)(ring, 8);
+    uint64_t used = (uint32_t)(tail - head);
+    if (used > (uint64_t)mask) return -2;
+    int64_t off = 16 + (int64_t)(tail & mask) * 24;
+    if (off > len - 24) return -3;
     size_t o = CK(checked)(len, off, 24);
     CK(put64)(ring, o, (uint64_t)frame);
     CK(put32)(ring, o + 8, src);
     CK(put32)(ring, o + 12, dst);
     CK(put32)(ring, o + 16, 0);
     CK(put32)(ring, o + 20, bytes);
-    CK(put32)(ring, 4, (uint64_t)tail + 1);
+    CK(put32)(ring, 4, (uint32_t)(tail + 1));
     return 0;
 }
 
 CK_LEAF int64_t CK(ipc_ring_pop)(uint8_t *ring, int64_t len) {
     if (len < 16) return -1;
-    int64_t head = CK(get32)(ring, 0), tail = CK(get32)(ring, 4), mask = CK(get32)(ring, 8);
-    if (head == tail) return -1;
-    int64_t off = 16 + (head & mask) * 24;
-    if (len < 24 || off > len - 24) return -3;
+    uint32_t head = CK(get32)(ring, 0), tail = CK(get32)(ring, 4), mask = CK(get32)(ring, 8);
+    uint64_t used = (uint32_t)(tail - head);
+    if (used == 0 || used > (uint64_t)mask + 1) return -1;
+    int64_t off = 16 + (int64_t)(head & mask) * 24;
+    if (off > len - 24) return -3;
     size_t o = CK(checked)(len, off, 24);
     int64_t frame = (int64_t)CK(get64)(ring, o);
-    CK(put32)(ring, 0, (uint64_t)head + 1);
+    CK(put32)(ring, 0, (uint32_t)(head + 1));
     return frame;
 }
 

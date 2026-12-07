@@ -134,12 +134,16 @@
 (def xa-os-il-find-call (insts i n fmap caller max-insts)
   (if (>= i n)
     -1
-    (let ((ins (vec-ref insts i)))
+    (let* ((ins (vec-ref insts i))
+           (args (xa-air-inst-args ins))
+           (a0 (if (pairp args) (car args) nil))
+           (cname (if (and (pairp a0) (eq (car a0) 'imm-sym)) (nth 1 a0) nil)))
       (if (and (equal (xa-air-inst-op ins) "call.rt")
                (= (length (xa-air-inst-dsts ins)) 1)
-               (xa-os-il-candidate fmap (nth 1 (car (xa-air-inst-args ins))) caller max-insts)
-               (= (length (cdr (xa-air-inst-args ins)))
-                  (length (xa-air-fn-params (get fmap (nth 1 (car (xa-air-inst-args ins))))))))
+               cname
+               (xa-os-il-candidate fmap cname caller max-insts)
+               (= (length (cdr args))
+                  (length (xa-air-fn-params (get fmap cname)))))
         i
         (xa-os-il-find-call insts (+ i 1) n fmap caller max-insts)))))
 
