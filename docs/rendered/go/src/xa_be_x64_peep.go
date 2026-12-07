@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 79 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 83 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2180,12 +2180,37 @@ func xaBeX64PeepDeadAfterP(d any, xs any, fuel int64) any {
 			} else {
 				return xaBeX64PeepDeadAfterP(d, alTail(xs), alWrap((fuel - 1)))
 			}
-		} else if ((op == 1) && (alHead(alTail(ins)) == d) && (!(nth(2, ins) == d))) {
-			return true
-		} else if ((op == 14) && (alHead(alTail(ins)) == d) && (!(nth(2, ins) == d))) {
-			return true
-		} else if ((op == 148) && (alHead(alTail(ins)) == d) && (!(nth(2, ins) == d)) && (!(nth(3, ins) == d))) {
-			return true
+		} else if ((op == 1) || (op == 2) || (op == 14) || (op == 38) || (op == 135) || (op == 143)) {
+			if ((alHead(alTail(ins)) == d) && (!(nth(2, ins) == d))) {
+				return true
+			} else if (nth(2, ins) == d) {
+				return nil
+			} else {
+				return xaBeX64PeepDeadAfterP(d, alTail(xs), alWrap((fuel - 1)))
+			}
+		} else if ((op == 40) || (op == 42) || (op == 44) || (op == 148) || (op == 187)) {
+			if ((alHead(alTail(ins)) == d) && (!(nth(2, ins) == d)) && (!(nth(3, ins) == d))) {
+				return true
+			} else if ((nth(2, ins) == d) || (nth(3, ins) == d)) {
+				return nil
+			} else {
+				return xaBeX64PeepDeadAfterP(d, alTail(xs), alWrap((fuel - 1)))
+			}
+		} else if ((op == 10) ||
+			(op == 11) ||
+			(op == 12) ||
+			(op == 13) ||
+			(op == 31) ||
+			(op == 32) ||
+			(op == 33) ||
+			(op == 34) ||
+			(op == 35) ||
+			(op == 36)) {
+			if ((alHead(alTail(ins)) == d) || (!(numberp(nth(2, ins))))) {
+				return nil
+			} else {
+				return xaBeX64PeepDeadAfterP(d, alTail(xs), alWrap((fuel - 1)))
+			}
 		} else if ((op == 39) || (op == 136) || (op == 144) || (op == 3)) {
 			if ((alHead(alTail(ins)) == d) || (nth(3, ins) == d)) {
 				return nil
@@ -2431,6 +2456,217 @@ func xaBeX64PeepArm189(ins any, r1 any, refM any, safeSlotMin any, hasJtblP any,
 			alCons([]any{189, r, s}, acc1),
 		)
 	} else {
+		cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
+		am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()
+		sm1 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotReg(d, slotM, nil) }()
+		km1 := func() any { if (constM == nil) { return nil }; return xaBeX64PeepAlDelConst(d, constM, nil) }()
+		return xaBeX64PeepRunEx(
+			r1,
+			refM,
+			safeSlotMin,
+			hasJtblP,
+			cm1,
+			am1,
+			sm1,
+			km1,
+			nil,
+			backM,
+			edgeCm,
+			alCons(ins, acc),
+		)
+	}
+}
+
+// Fold `(34 d k)` (`shl d, k`, k in 1..3) + optional `(11 d imm)` / `(14 t d imm)` + optional independent
+// stack reload `(2 tmp 5 off)` + `(148 dst b idx 0 disp2)` into one scaled `lea-sib` `(148 dst b d k disp)`
+// when `d` (and `t`) and flags are dead after the `lea-sib`. Returns `(cons emitted-list rest)` or nil.
+// local
+func xaBeX64PeepFoldShlLeasib(ins any, r1 any, refM any) any {
+	d := alHead(alTail(ins))
+	k := nth(2, ins)
+	if ((r1 == nil) || (!numberp(k)) || (k < 1) || (k > 3) || (d == 4) || (d == 5)) {
+		return nil
+	} else {
+		ins1 := alHead(r1)
+		op1 := alHead(ins1)
+		if ((op1 == 148) && (nth(4, ins1) == 0)) {
+			dst := nth(1, ins1)
+			b := nth(2, ins1)
+			i := nth(3, ins1)
+			disp := nth(5, ins1)
+			other := func() any {
+				if ((i == d) && (!(b == d))) {
+					return b
+				} else if ((b == d) && (!(i == d))) {
+					return i
+				} else {
+					return -1
+				}
+			}()
+			r2 := alTail(r1)
+			if ((other >= 0) &&
+				(!((other == 5) && (disp < 0))) &&
+				((dst == d) || alTruthy(xaBeX64PeepDeadAfterP(d, r2, 8))) &&
+				alTruthy(xaBeX64PeepFlagsDeadNextP(r2, alTail(refM), 16))) {
+				return alCons([]any{[]any{148, dst, other, d, k, disp}}, r2)
+			} else {
+				return nil
+			}
+		} else if (pairp(alTail(r1)) &&
+			(((op1 == 11) && (alHead(alTail(ins1)) == d)) ||
+				((op1 == 14) &&
+					(nth(2, ins1) == d) &&
+					(!(alHead(alTail(ins1)) == 4)) &&
+					(!(alHead(alTail(ins1)) == 5))))) {
+			treg := alHead(alTail(ins1))
+			imm := func() any { if (op1 == 11) { return nth(2, ins1) }; return nth(3, ins1) }()
+			m1 := alHead(alTail(r1))
+			skipLd := ((alHead(m1) == 2) &&
+				(nth(2, m1) == 5) &&
+				(!(alHead(alTail(m1)) == d)) &&
+				(!(alHead(alTail(m1)) == treg)) &&
+				pairp(alTail(alTail(r1))) &&
+				(alHead(alHead(alTail(alTail(r1)))) == 148))
+			ins2 := func() any { if alTruthy(skipLd) { return alHead(alTail(alTail(r1))) }; return m1 }()
+			r3 := func() any { if alTruthy(skipLd) { return alTail(alTail(alTail(r1))) }; return alTail(alTail(r1)) }()
+			if (!((alHead(ins2) == 148) && (nth(4, ins2) == 0))) {
+				return nil
+			} else {
+				dst := nth(1, ins2)
+				b := nth(2, ins2)
+				i := nth(3, ins2)
+				sum := (imm + nth(5, ins2))
+				other := func() any {
+					if ((i == treg) && (!(b == treg)) && (!(b == d))) {
+						return b
+					} else if ((b == treg) && (!(i == treg)) && (!(i == d))) {
+						return i
+					} else {
+						return -1
+					}
+				}()
+				if ((other >= 0) &&
+					alTruthy(xaBeX64I32Fits(sum)) &&
+					(!((other == 5) && (sum < 0))) &&
+					((!alTruthy(skipLd)) || ((!(alHead(alTail(m1)) == other)) && (!(alHead(alTail(m1)) == dst)))) &&
+					((dst == d) || alTruthy(xaBeX64PeepDeadAfterP(d, r3, 8))) &&
+					((treg == d) || (dst == treg) || alTruthy(xaBeX64PeepDeadAfterP(treg, r3, 8))) &&
+					alTruthy(xaBeX64PeepFlagsDeadNextP(r3, alTail(refM), 16))) {
+					return alCons(func() any { if alTruthy(skipLd) { return []any{m1, []any{148, dst, other, d, k, sum}} }; return []any{[]any{148, dst, other, d, k, sum}} }(), r3)
+				} else {
+					return nil
+				}
+			}
+		} else {
+			return nil
+		}
+	}
+}
+
+// True when `(31 d 65535)` immediately after `(143 d base disp)` is dead because `d` only feeds a 16-bit/8-bit
+// store `(144/39 sb sd d)` (with `sb != d`) across up to 2 pure address instructions, then `d` and flags are dead.
+// local
+func xaBeX64PeepU16StoreDeadMaskP(d any, xs any, refM any, fuel int64) any {
+	if ((xs == nil) || (fuel <= 0)) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := alHead(ins)
+		if (((op == 144) || (op == 39)) && (nth(3, ins) == d) && (!(nth(1, ins) == d))) {
+			return alAnd(
+				xaBeX64PeepDeadAfterP(d, alTail(xs), 10),
+				func() any {
+					return xaBeX64PeepFlagsDeadNextP(alTail(xs), alTail(refM), 32)
+				},
+			)
+		} else if (((op == 14) || (op == 148)) &&
+			(!(nth(1, ins) == d)) &&
+			(!(nth(2, ins) == d)) &&
+			((op == 14) || (!(nth(3, ins) == d)))) {
+			return xaBeX64PeepU16StoreDeadMaskP(d, alTail(xs), refM, alWrap((fuel - 1)))
+		} else {
+			return nil
+		}
+	}
+}
+
+// `(143 d base disp)` arm: drop dead `(31 d 65535)` mask when `d` only feeds a 16-bit/8-bit store.
+// local
+func xaBeX64PeepArm143(ins any, r1 any, refM any, safeSlotMin any, hasJtblP any, copyM any, andM any, slotM any, constM any, lastFlags any, backM any, edgeCm any, acc any) any {
+	d := alHead(alTail(ins))
+	dropMask := alAnd(
+		(!(d == 4)),
+		func() any {
+			return alAnd(
+				(!(d == 5)),
+				func() any {
+					return alAnd(
+						pairp(r1),
+						func() any {
+							return alAnd(
+								(alHead(alHead(r1)) == 31),
+								func() any {
+									return alAnd(
+										(alHead(alTail(alHead(r1))) == d),
+										func() any {
+											return alAnd(
+												alEqual(nth(2, alHead(r1)), 65535),
+												func() any {
+													return xaBeX64PeepU16StoreDeadMaskP(d, alTail(r1), refM, 3)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
+	am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()
+	sm1 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotReg(d, slotM, nil) }()
+	km1 := func() any { if (constM == nil) { return nil }; return xaBeX64PeepAlDelConst(d, constM, nil) }()
+	lf1 := xaBeX64PeepFlagsOnDef(lastFlags, d)
+	return xaBeX64PeepRunEx(
+		func() any { if alTruthy(dropMask) { return alTail(r1) }; return r1 }(),
+		refM,
+		safeSlotMin,
+		hasJtblP,
+		cm1,
+		am1,
+		sm1,
+		km1,
+		lf1,
+		backM,
+		edgeCm,
+		alCons(ins, acc),
+	)
+}
+
+// `(34 d k)` arm: fold shift + optional add/lea + optional stack reload + scale-0 `lea-sib` into one scaled `lea-sib`.
+// local
+func xaBeX64PeepArm34(ins any, r1 any, refM any, safeSlotMin any, hasJtblP any, copyM any, andM any, slotM any, constM any, lastFlags any, backM any, edgeCm any, acc any) any {
+	fl := xaBeX64PeepFoldShlLeasib(ins, r1, refM)
+	if (!(fl == nil)) {
+		return xaBeX64PeepRunEx(
+			xaAppendFast(alHead(fl), alTail(fl)),
+			refM,
+			safeSlotMin,
+			hasJtblP,
+			copyM,
+			andM,
+			slotM,
+			constM,
+			lastFlags,
+			backM,
+			edgeCm,
+			acc,
+		)
+	} else {
+		d := alHead(alTail(ins))
 		cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
 		am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()
 		sm1 := func() any { if (slotM == nil) { return nil }; return xaBeX64PeepAlDelSlotReg(d, slotM, nil) }()
@@ -2828,7 +3064,23 @@ func xaBeX64PeepRunExTailB(ins any, op any, r1 any, refM any, safeSlotMin any, h
 			edgeCm,
 			acc,
 		)
-	case 16, 38, 40, 42, 44, 187, 56, 70, 80, 84, 93, 120, 132, 135, 141, 143:
+	case 143:
+		return xaBeX64PeepArm143(
+			ins,
+			r1,
+			refM,
+			safeSlotMin,
+			hasJtblP,
+			copyM,
+			andM,
+			slotM,
+			constM,
+			lastFlags,
+			backM,
+			edgeCm,
+			acc,
+		)
+	case 16, 38, 40, 42, 44, 187, 56, 70, 80, 84, 93, 120, 132, 135, 141:
 		d := alHead(alTail(ins))
 		cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
 		am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()
@@ -2916,7 +3168,23 @@ func xaBeX64PeepRunExTailB(ins any, op any, r1 any, refM any, safeSlotMin any, h
 			edgeCm,
 			acc,
 		)
-	case 23, 24, 29, 30, 34, 35, 36, 37, 57, 58, 61, 62, 67, 69, 78, 137, 183, 138, 139, 163:
+	case 34:
+		return xaBeX64PeepArm34(
+			ins,
+			r1,
+			refM,
+			safeSlotMin,
+			hasJtblP,
+			copyM,
+			andM,
+			slotM,
+			constM,
+			lastFlags,
+			backM,
+			edgeCm,
+			acc,
+		)
+	case 23, 24, 29, 30, 35, 36, 37, 57, 58, 61, 62, 67, 69, 78, 137, 183, 138, 139, 163:
 		d := alHead(alTail(ins))
 		cm1 := func() any { if (copyM == nil) { return nil }; return xaBeX64PeepAlDelCopy(d, copyM, nil) }()
 		am1 := func() any { if (andM == nil) { return nil }; return xaBeX64PeepAlDelAnd(d, andM, nil) }()
@@ -3131,6 +3399,58 @@ func xaBeX64PeepArm1(ins any, r1 any, refM any, safeSlotMin any, hasJtblP any, c
 	} else if (!(fcl == nil)) {
 		return xaBeX64PeepRunEx(
 			alCons(fcl, alTail(r1)),
+			refM,
+			safeSlotMin,
+			hasJtblP,
+			copyM,
+			andM,
+			slotM,
+			constM,
+			lastFlags,
+			backM,
+			edgeCm,
+			acc,
+		)
+	} else if ((!(d == 4)) &&
+		(!(d == 5)) &&
+		(!(d == 11)) &&
+		(!(s == 4)) &&
+		(!(s == 5)) &&
+		(!(s == 11)) &&
+		(!(d == s)) &&
+		pairp(r1) &&
+		(alHead(alHead(r1)) == 2) &&
+		(alHead(alTail(alHead(r1))) == 11) &&
+		(nth(2, alHead(r1)) == 5) &&
+		pairp(alTail(r1)) &&
+		alTruthy(func() any {
+			i2 := alHead(alTail(r1))
+			return alAnd(
+				((alHead(i2) == 23) ||
+					(alHead(i2) == 25) ||
+					(alHead(i2) == 26) ||
+					(alHead(i2) == 27) ||
+					(alHead(i2) == 37)),
+				func() any {
+					return alAnd(
+						(alHead(alTail(i2)) == d),
+						func() any {
+							return alAnd(
+								(nth(2, i2) == 11),
+								func() any {
+									return xaBeX64PeepDeadAfterP(11, alTail(alTail(r1)), 10)
+								},
+							)
+						},
+					)
+				},
+			)
+		}())) {
+		ld := alHead(r1)
+		alu := alHead(alTail(r1))
+		r3 := alTail(alTail(r1))
+		return xaBeX64PeepRunEx(
+			alCons([]any{2, d, 5, nth(3, ld)}, alCons([]any{alHead(alu), d, s}, r3)),
 			refM,
 			safeSlotMin,
 			hasJtblP,
