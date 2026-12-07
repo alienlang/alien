@@ -31,8 +31,8 @@ Each workload is a fixed-count deterministic loop. Inputs are the shared pattern
 | `x25519` | 1,000 | `exp.crypto/x25519` | RFC 7748 section 5.2 iteration `(k, u) <- (X25519(k, u), k)` |
 | `ed25519_sign` | 1,000 | `exp.crypto/ed25519-sign` | RFC 8032 sign, next message = signature |
 | `ed25519_verify` | 1,000 | `exp.crypto/ed25519-verify` | verify one fixed signature |
-| `p256_sign` | 1,000 | `exp.x509_crypto/p256-sign` | RFC 6979 ECDSA P-256/SHA-256, next message = `r \|\| s` |
-| `p256_verify` | 1,000 | `exp.x509_crypto/p256-verify` | hash + verify one fixed signature |
+| `p256_sign` | 1,000 | `exp.x509_crypto/p256-sign` (`exp.crypto_p256` core) | RFC 6979 ECDSA P-256/SHA-256, next message = `r \|\| s` |
+| `p256_verify` | 1,000 | `exp.x509_crypto/p256-verify` (`exp.crypto_p256` core) | hash + verify one fixed signature |
 | `mlkem768_keygen` | 1,000 | `exp.crypto_mlkem/mlkem768-keygen-internal` | FIPS 203 keygen from `d \|\| z`, next `d` = first 32 bytes of `ek` |
 | `mlkem768_encaps` | 1,000 | `exp.crypto_mlkem/mlkem768-encaps-internal` | derandomized encaps, next `m` = shared secret |
 | `mlkem768_decaps` | 1,000 | `exp.crypto_mlkem/mlkem768-decaps` | decaps one fixed ciphertext, check shared secret |
@@ -83,20 +83,31 @@ Measured with `./bench/crypto/run.aln <dir> 0 3` (one pinned core, `taskset -c 0
 | mldsa65_sign | ops/s | 90 | 459 | 5.1x | 0.46x | 0.34x |
 | mldsa65_verify | ops/s | 783 | 3,898 | 5.0x | 0.73x | 0.35x |
 
+### P-256 comb and safegcd: before vs after
+
+Measured with `./bench/crypto/run.aln <dir> 7 5` (one pinned core, `taskset -c 7`, 5 interleaved rounds) on the same host, before and after moving P-256 into [`lib/exp/crypto_p256.aln`](../../lib/exp/crypto_p256.aln): allocation-free 5x52-bit Montgomery limbs on unboxed `(values ...)` with an unrolled radix-2^26 product, a precomputed 16 x 8 odd-multiple fixed-base comb for `[k]G` (masked full-table scans, no per-call table build or 256-doubling ladder), constant-time safegcd inversions mod `p` and `n` in place of Fermat chains, and wNAF-7 (G) / wNAF-5 (Q) interleaved verification in place of the BigInt `mod-inv` and Shamir ladder. Every output stayed bit-identical (14/14 OpenSSL digests, 13/14 Go); signing stays constant time.
+
+| Workload | Unit | Before | After | Speedup | After / OpenSSL | After / Go |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| p256_sign | ops/s | 1,606 | 16,707 | 10.4x | 0.38x | 0.43x |
+| p256_verify | ops/s | 2,913 | 5,732 | 1.97x | 0.34x | 0.39x |
+
+Verification remains bound by its 256 variable-base doublings (8 field products each); the pure-Alien field product costs about 40 ns versus about 10 ns for OpenSSL's assembly.
+
 ### Gaps (targets for follow-up optimization)
 
-Ordered by how far Alien trails the fastest baseline (PQC and SHA-3 rows from the after run above, the others from the table above):
+Ordered by how far Alien trails the fastest baseline (PQC and SHA-3 rows from the after run above, P-256 rows from the P-256 run above, the others from the table above):
 
 | Workload | Fastest baseline | Gap | Notes |
 | --- | --- | ---: | --- |
-| `p256_sign` | OpenSSL | 27.4x | constant-time 4-bit window ladder (256 complete-formula doublings) whose 16-entry table is rebuilt on every call; no precomputed fixed-base comb |
 | `aes128gcm_16k` | OpenSSL | 12.9x | HW builtin runs far below AES-NI/VAES peak; includes one 16 KiB copy per chain step |
-| `p256_verify` | OpenSSL | 5.8x | BigInt `mod-inv` and scalar products + Shamir ladder |
 | `ed25519_sign` | Go | 5.3x | `ed25519-sign` recomputes the public key from the seed on every call (an extra base-point multiply) |
 | `chacha20poly1305_16k` | OpenSSL | 4.9x | AVX2 4-block keystream; OpenSSL selects wider SIMD paths on this CPU |
 | `ed25519_verify` | Go | 4.1x | variable-time `[k]A` and base multiply |
 | `mldsa65_sign` | Go | 3.0x | re-expands the key (matrix `A`, `s1`, `s2`, `t0`) from `xi` on every call; fixed-work oblivious `ExpandS` / `SampleInBall` compaction and scalar `i64-vec-ntt` |
+| `p256_verify` | OpenSSL | 3.0x | 256 variable-base Jacobian doublings on the pure-Alien 5x52-bit field product (no assembly multiplier) |
 | `mldsa65_verify` | Go | 2.8x | SHAKE128 matrix expansion plus scalar NTT and pointwise products |
+| `p256_sign` | OpenSSL | 2.6x | 60 comb mixed additions plus two safegcd inversions on the pure-Alien field product |
 | `mlkem768_encaps` | OpenSSL | 2.1x | scalar runtime Keccak and NTT versus OpenSSL assembly Keccak |
 | `x25519` | OpenSSL | 2.1x | 5x51-bit ladder; baselines use tuned 64-bit or assembly field multiplies |
 | `mlkem768_decaps` | OpenSSL | 1.8x | re-encrypt + FO comparison, Keccak + NTT bound |
