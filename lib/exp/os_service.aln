@@ -151,57 +151,62 @@
                      (vec (put (put svc "kst" (at d 0)) "latched" latched) t
                           (map "boot_id" nb "principals" (principals-json (at d 0))) fx))))))))
 
-  ;; Snapshot rows of one table (metadata only, never payloads), sorted by id.
-  (def- table-rows ((kst (map str any)) (table str) (p y/Principal)) -> (? (list any))
-    (cond ((equal table "domains") (rows-of (get kst "doms") (lambda ((d (map str any))) -> any (map "name" (get d "name") "state" (get d "state") "gen" (get d "gen") "restarts" (get d "restarts") "sup" (get d "sup"))) "name"))
-          ((equal table "objects") (rows-of (get kst "objs") (lambda ((o (map str any))) -> any (map "id" (get o "id") "kind" (get o "kind") "name" (get o "name") "epoch" (get o "epoch") "active" (eq (get o "active") t))) "id"))
-          ((equal table "caps") (filter-caps (rows-of (get kst "caps") (lambda ((c (map str any))) -> any (map "id" (get c "id") "obj" (get c "obj") "owner" (get c "owner") "rights" (get c "rights") "prefix" (get c "prefix") "flags" (get c "flags") "valid" (r/ref-slot-valid-p kst c))) "id") p nil))
-          ((equal table "frames") (rows-of (get kst "frames") (lambda ((f (map str any))) -> any (map "id" (get f "id") "owner" (get f "owner") "state" (get f "state") "moves" (get f "moves") "size" (len (get f "data")))) "id"))
-          ((equal table "vfs") (vfs-rows (get (get kst "vfs") "files")))
-          ((equal table "audit") (audit-rows (y/os-vec-list (get kst "audit")) 1 nil))
+  ;; Project one domain row without exposing private state.
+  (def- domain-row ((id str) (d any)) -> any
+    (map "name" id "state" (get d "state") "gen" (get d "gen") "restarts" (get d "restarts") "sup" (get d "sup")))
+
+  ;; Keep object metadata separate from handles and private state.
+  (def- object-row ((id str) (o any)) -> any
+    (map "id" id "kind" (get o "kind") "name" (get o "name") "epoch" (get o "epoch") "active" (eq (get o "active") t)))
+
+  ;; Reveal slots only to their owner or an operator, before resolving slot liveness.
+  (def- cap-row ((kst (map str any)) (p y/Principal) (id str) (c (map str any))) -> any
+    (if (or (r/ref-operator-p p) (equal (get c "owner") (y/principal-dom p)))
+      (map "id" id "obj" (get c "obj") "owner" (get c "owner") "rights" (get c "rights")
+           "prefix" (get c "prefix") "flags" (get c "flags") "valid" (r/ref-slot-valid-p kst c))
+      nil))
+
+  ;; Report the size of a frame without copying its payload or label.
+  (def- frame-row ((id str) (f any)) -> any
+    (map "id" id "owner" (get f "owner") "state" (get f "state") "moves" (get f "moves") "size" (len (get f "data"))))
+
+  ;; Report file metadata without copying file contents.
+  (def- vfs-row ((path str) (f any)) -> any
+    (map "path" path "rev" (get f "rev") "size" (len (get f "data"))))
+
+  ;; Give the bounded audit ring zero-padded keys so its bytewise order is chronological.
+  (def- audit-table ((xs (list any)) (i i64) (acc (map str any))) -> (map str any)
+    (if (null xs) acc
+      (audit-table (cdr xs) (fx+ i 1) (put acc (s/pad-left (str i) 4 "0") (car xs)))))
+
+  ;; Project rows only after the cursor and stop at the page boundary; a nil projection hides the row.
+  ;; Reserve 256 bytes for the response envelope in addition to the serialized rows and next cursor.
+  (def- page ((ks (list str)) (tbl (map str any)) (row (fn (str any) any)) (after str)
+              (acc (list any)) (last str) (bytes i64)) -> (vec any)
+    (if (null ks) (vec (reverse acc) nil)
+      (let ((k (car ks)) (rest (cdr ks)))
+        (if (and (not (equal after "")) (not (str-lt after k))) (page rest tbl row after acc last bytes)
+          (let ((r (funcall row k (get tbl k))))
+            (if (null r) (page rest tbl row "" acc last bytes)
+              (let ((n (fx+ (len (json/stringify (os-service-to-json r))) 1))
+                    (cursor (len (json/stringify k))))
+                (if (and (not (null acc)) (fx>= (fx+ (fx+ bytes n) (fx+ cursor 256)) 8192)) (vec (reverse acc) last)
+                  (page rest tbl row "" (cons r acc) k (fx+ bytes n))))))))))
+
+  ;; `map-keys` already orders string IDs bytewise, so no second sort is needed.
+  (def- page-table ((tbl (map str any)) (row (fn (str any) any)) (after str)) -> (vec any)
+    (page (map-keys tbl) tbl row after nil "" 0))
+
+  ;; Route only known snapshot tables to their metadata projections.
+  (def- table-page ((kst (map str any)) (table str) (p y/Principal) (after str)) -> (? (vec any))
+    (cond ((equal table "domains") (page-table (get kst "doms") domain-row after))
+          ((equal table "objects") (page-table (get kst "objs") object-row after))
+          ((equal table "caps") (page-table (get kst "caps") (lambda ((id str) (c any)) -> any (cap-row kst p id c)) after))
+          ((equal table "frames") (page-table (get kst "frames") frame-row after))
+          ((equal table "vfs") (page-table (get (get kst "vfs") "files") vfs-row after))
+          ((equal table "audit") (page-table (audit-table (y/os-vec-list (get kst "audit")) 1 (map))
+                                             (lambda ((id str) (line any)) -> any (map "seq" id "line" line)) after))
           (t nil)))
-
-  ;; Map every record of a table through `f`, sorted by its id key.
-  (def- rows-of ((tbl (map str any)) (f (fn ((map str any)) any)) (idk str)) -> (list any)
-    (rows-loop (s/sort-strings (map-keys tbl)) tbl f nil))
-
-  ;; Fold sorted keys.
-  (def- rows-loop ((ks (list str)) (tbl (map str any)) (f (fn ((map str any)) any)) (acc (list any))) -> (list any)
-    (if (null ks) (reverse acc) (rows-loop (cdr ks) tbl f (cons (funcall f (get tbl (car ks))) acc))))
-
-  ;; Non-operators see only their own slots.
-  (def- filter-caps ((rows (list any)) (p y/Principal) (acc (list any))) -> (list any)
-    (cond ((null rows) (reverse acc))
-          ((or (r/ref-operator-p p) (equal (get (car rows) "owner") (y/principal-dom p))) (filter-caps (cdr rows) p (cons (car rows) acc)))
-          (t (filter-caps (cdr rows) p acc))))
-
-  ;; VFS metadata rows `{path, rev, size}`.
-  (def- vfs-rows ((files (map str any))) -> (list any)
-    (vr-loop (s/sort-strings (map-keys files)) files nil))
-
-  ;; Fold sorted paths.
-  (def- vr-loop ((ks (list str)) (files (map str any)) (acc (list any))) -> (list any)
-    (if (null ks) (reverse acc)
-      (let ((f (get files (car ks))))
-        (vr-loop (cdr ks) files (cons (map "path" (car ks) "rev" (get f "rev") "size" (len (get f "data"))) acc)))))
-
-  ;; Audit rows `{seq, line}` with zero-padded ids so string order is numeric order.
-  (def- audit-rows ((xs (list any)) (i i64) (acc (list any))) -> (list any)
-    (if (null xs) (reverse acc) (audit-rows (cdr xs) (fx+ i 1) (cons (map "seq" (s/pad-left (str i) 4 "0") "line" (car xs)) acc))))
-
-  ;; Row id used for cursors.
-  (def- row-id ((row (map str any))) -> str
-    (cond ((has row "id") (get row "id")) ((has row "name") (get row "name")) ((has row "path") (get row "path")) (t (get row "seq"))))
-
-  ;; Take rows after the cursor while the complete response stays under 8 KiB: rows, the `next` cursor and a
-  ;; 256-byte envelope reserve (`{"effects":[],"ok":true,"output":{"next":..,"rows":[..]},"req_id":N}`): `#(rows next)`.
-  (def- page ((rows (list any)) (after str) (acc (list any)) (bytes i64)) -> (vec any)
-    (cond ((null rows) (vec (reverse acc) nil))
-          ((and (not (equal after "")) (not (str-lt after (row-id (car rows))))) (page (cdr rows) after acc bytes))
-          (t (let* ((n (fx+ (len (json/stringify (os-service-to-json (car rows)))) 1))
-                    (cursor (len (json/stringify (row-id (car rows))))))
-               (if (and (not (null acc)) (fx>= (fx+ (fx+ bytes n) (fx+ cursor 256)) 8192)) (vec (reverse acc) (row-id (car acc)))
-                 (page (cdr rows) "" (cons (car rows) acc) (fx+ bytes n)))))))
 
   ;; snapshot [slot table after]: sysinfo R, metadata rows, cursor pages.
   (def- op-snapshot ((svc (map str any)) (p y/Principal) (args (vec any))) -> (vec any)
@@ -211,11 +216,10 @@
                    (r/ref-kind-gate kst p (at args 0) 1 "sysinfo")
                    (vec nil (y/os-err "ERR_ARG" "snapshot slot table after")))))
           (if (not (at g 0)) (vec svc nil (at g 1) (vec))
-            (let ((rows (table-rows kst (r/ref-arg-str args 1) p)))
-              (if (and (null rows) (not (member (r/ref-arg-str args 1) '("domains" "objects" "caps" "frames" "vfs" "audit"))))
+            (let ((pg (table-page kst (at args 1) p (at args 2))))
+              (if (null pg)
                 (vec svc nil (y/os-err "ERR_ARG" "unknown snapshot table") (vec))
-                (let ((pg (page rows (r/ref-arg-str args 2) nil 0)))
-                  (vec svc t (map "rows" (apply vec (at pg 0)) "next" (at pg 1)) (vec))))))))))
+                (vec svc t (map "rows" (apply vec (at pg 0)) "next" (at pg 1)) (vec)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Exec, read, compartment
@@ -228,11 +232,12 @@
           (t (let* ((tr (l/ref-trap (get svc "kst") p op args)) (d (l/ref-drain (at tr 0))))
                (vec (put (put svc "kst" (at d 0)) "latched" (or (get svc "latched") (get (at d 0) "ro"))) (at tr 1) (at tr 2) (at d 1))))))
 
-  ;; Store a response in the bounded ring (64 entries) with its endpoint.
-  (def- store ((svc (map str any)) (id i64) (endpoint str) (resp str)) -> (map str any)
+  ;; Store a response with its endpoint and trusted result in the bounded ring (64 entries).
+  (def- store ((svc (map str any)) (id i64) (endpoint str) (ok bool) (resp str)) -> (map str any)
     (let* ((order (y/os-vec-push (get svc "order") id))
            (evict (fx> (len order) 64))
-           (resps (put (if evict (del (get svc "responses") (str (at order 0))) (get svc "responses")) (str id) (map "endpoint" endpoint "json" resp))))
+           (resps (put (if evict (del (get svc "responses") (str (at order 0))) (get svc "responses")) (str id)
+                       (map "endpoint" endpoint "ok" ok "json" resp))))
       (put (put svc "responses" resps) "order" (if evict (r/ref-vec-drop-first order) order))))
 
   ;; Exec one request: `#(svc status)` (status = committed req_id, or a negative pre-commit code).
@@ -248,12 +253,17 @@
                                (resp (json/stringify (map "req_id" id "ok" (if (at r 1) (json/json-true) (json/json-false))
                                                           (if (at r 1) "output" "error") (payload-json (at d 3) (at r 1) (at r 2))
                                                           "effects" (os-service-to-json (at r 3))))))
-                          (vec (store (at r 0) id endpoint resp) id))))))))
+                          (vec (store (at r 0) id endpoint (at r 1) resp) id))))))))
+
+  ;; Look up a response only for its submitting endpoint, shared by reads and principal refreshes.
+  (def- endpoint-response ((svc (map str any)) (id i64) (endpoint str)) -> (? (map str any))
+    (let ((e (get-or (get svc "responses") (str id) nil)))
+      (if (and (mapp e) (equal (get e "endpoint") endpoint)) e nil)))
 
   ;; Read a stored response for the endpoint that submitted it: `#(status json)` (`-2` unknown, evicted or foreign).
   (def os-service-read ((svc (map str any)) (id i64) (endpoint str)) -> (vec any)
-    (let ((e (get-or (get svc "responses") (str id) nil)))
-      (if (and (mapp e) (equal (get e "endpoint") endpoint)) (vec 0 (get e "json")) (vec -2 ""))))
+    (let ((e (endpoint-response svc id endpoint)))
+      (if (null e) (vec -2 "") (vec 0 (get e "json")))))
 
   ;; Pure reference compartment: exec `#(endpoint request-json)` pairs in order, returning `#(svc statuses)`.
   (def os-service-run ((svc (map str any)) (reqs (list any))) -> (vec any)
@@ -297,18 +307,14 @@
                (b1 (put (put b "svc" (at r 0)) "next" (y/os-ctr-next id))))
           (vec (refresh b1 endpoint op args1 (at r 1)) (at r 1) id)))))
 
-  ;; True when the stored response of a committed request reports success.
-  (def- committed-ok-p ((b (map str any)) (endpoint str) (id i64)) -> bool
-    (let ((rd (os-service-read (get b "svc") id endpoint)))
-      (and (fx= (at rd 0) 0) (s/contains (at rd 1) "\"ok\":true"))))
-
-  ;; Refresh endpoint principals only after a successful reboot (all endpoints) or a successful respawn
-  ;; (only endpoints bound to the respawned domain), from kernel state.
+  ;; Refresh principals from kernel state only after a committed, successful lifecycle operation.
   (def- refresh ((b (map str any)) (endpoint str) (op str) (args (vec any)) (id i64)) -> (map str any)
-    (cond ((or (fx< id 0) (not (committed-ok-p b endpoint id))) b)
-          ((equal op "reboot") (refresh-loop (map-keys (get b "eps")) b ""))
-          ((and (equal op "domain_finish_respawn") (fx= (len args) 1) (stringp (at args 0))) (refresh-loop (map-keys (get b "eps")) b (at args 0)))
-          (t b)))
+    (let ((reboot (equal op "reboot")))
+      (if (and (fx>= id 0) (or reboot (and (equal op "domain_finish_respawn") (fx= (len args) 1) (stringp (at args 0)))))
+        (let ((e (endpoint-response (get b "svc") id endpoint)))
+          (if (and (not (null e)) (eq (get e "ok") t))
+            (refresh-loop (map-keys (get b "eps")) b (if reboot "" (at args 0))) b))
+        b)))
 
   ;; Rebind endpoints (all when `only` is "", else those bound to `only`) to their domain's current principal.
   (def- refresh-loop ((ks (list str)) (b (map str any)) (only str)) -> (map str any)

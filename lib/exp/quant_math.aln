@@ -10,15 +10,38 @@
 (module exp.quant_math
   (export finite? abs-f min-f max-f clamp-f inf nan scale2 exp log log1p veltkamp-hi trunc-int)
 
-  ;; Body-only inline fdlibm degree-5 Remez kernel keeping parameter occurrences in direct f64 builtin contexts.
+  ;; Packs f64 literals into a read-only little-endian byte table at expansion time so constants load via 1-insn movsd.
+  (defmacro pack-f64 (&rest ws)
+    (let ((go (lambda (self xs acc)
+                (if (null xs) (bytes-concat (reverse acc))
+                  (self self (cdr xs) (cons (bytes-u64 (f64->bits (car xs))) acc))))))
+      (go go ws nil)))
+
+  ;; In-place Horner evaluation: acc = c_n; acc = acc*x + c_{n-1}; ... (commutative bit-exact, 0 movdqa swaps).
+  (defmacro horner-ip (x seed &rest cs)
+    (let ((go (lambda (self xs rev)
+                (if (null xs) (reverse rev)
+                  (self self (cdr xs) (cons `(hp# (f64+ (f64* hp# ,x) ,(car xs))) rev))))))
+      `(let* ,(go go cs (list `(hp# ,seed))) hp#)))
+
+  ;; Read-only constant table for fdlibm exp/log kernels: [0..4] exp P1..P5, [5..8] log L1,L3,L5,L7, [9..11] L2,L4,L6.
+  (defmacro qm-tab ()
+    `(pack-f64 1.66666666666666019037e-01 -2.77777777770155933842e-03 6.61375632143793436117e-05
+               -1.65339022054652515390e-06 4.13813679705723846039e-08
+               6.666666666666735130e-01 2.857142874366239149e-01 1.818357216161805012e-01 1.479819860511658591e-01
+               3.999999999940941908e-01 2.222219843214978396e-01 1.531383769920937332e-01))
+
+  ;; Body-only inline fdlibm degree-5 Remez kernel using in-place Horner and 1-insn table constant loads.
   (defmacro exp-kern-m (hi lo)
-    `(let* ((ek-r (f64- ,hi ,lo)) (ek-t2 (f64* ek-r ek-r))
-            (ek-p (f64+ 1.66666666666666019037e-01
-                    (f64* ek-t2 (f64+ -2.77777777770155933842e-03
-                      (f64* ek-t2 (f64+ 6.61375632143793436117e-05
-                        (f64* ek-t2 (f64+ -1.65339022054652515390e-06 (f64* ek-t2 4.13813679705723846039e-08)))))))))
+    `(let* ((ek-t (qm-tab)) (ek-r (f64- ,hi ,lo)) (ek-t2 (f64* ek-r ek-r))
+            (ek-p (horner-ip ek-t2 (bytes-f64-at ek-t 32)
+                    (bytes-f64-at ek-t 24) (bytes-f64-at ek-t 16) (bytes-f64-at ek-t 8) (bytes-f64-at ek-t 0)))
             (ek-c (f64- ek-r (f64* ek-t2 ek-p))))
        (f64- 1.0 (f64- (f64- ,lo (f64/ (f64* ek-r ek-c) (f64- 2.0 ek-c))) ,hi))))
+
+  ;; Exact 2^k for |k| <= 127 using the fixnum window of bits->f64 (zero division, zero loops, bit-exact).
+  (defmacro pow2-win-m (k)
+    `(f64* (bits->f64 (fxshl (fx+ ,k 128) 52)) 2.6414726556783262e+269))
 
   ;; Body-only inline |x| keeping NaN and keeping parameter x in direct f64 builtin context.
   (defmacro abs-m (x) `(if (f64< ,x 0.0) (f64- 0.0 ,x) (f64+ ,x 0.0)))
@@ -26,10 +49,9 @@
   ;; acc * 2^n for -1022 <= n <= 1023 and acc = 1: every partial product is an exact normal power of two.
   (def- qk-pow2 ((n i64) (acc f64)) -> f64
     (cond
-      ((fx> n 59) (qk-pow2 (fx- n 59) (f64* acc 5.764607523034235e+17)))
-      ((fx< n -59) (qk-pow2 (fx+ n 59) (f64* acc 1.734723475976807e-18)))
-      ((fx>= n 0) (f64* acc (f64 (fxshl 1 n))))
-      (t (f64/ acc (f64 (fxshl 1 (fx- 0 n)))))))
+      ((and (fx>= n -127) (fx<= n 127)) (f64* acc (pow2-win-m n)))
+      ((fx> n 127) (qk-pow2 (fx- n 127) (f64* acc 1.7014118346046923e+38)))
+      (t (qk-pow2 (fx+ n 127) (f64* acc 5.8774717541114375e-39)))))
 
   ;; Folds an out-of-range exponent with at most two exact pre-scalings (2^1023 up, 2^-969 down, as in musl scalbn)
   ;; and finishes with one multiplication by an exact power of two, so only that last product rounds.
@@ -43,7 +65,10 @@
 
   ;; y * 2^k rounded once (C ldexp semantics) for any i64 k in bounded time; 0, infinities and NaN return y.
   (def- qk-scale2 ((y f64) (k i64)) -> f64
-    (if (or (f64= y 0.0) (not (f64= (f64- y y) 0.0))) y (qk-scale2-steps y k 2)))
+    (cond
+      ((or (f64= y 0.0) (not (f64= (f64- y y) 0.0))) y)
+      ((and (fx>= k -127) (fx<= k 127)) (f64* y (pow2-win-m k)))
+      (t (qk-scale2-steps y k 2))))
 
   ;; Reduces |x| >= 0.3465 by the nearest multiple k of ln2 (two exact parts) and rescales by 2^k.
   (def- qk-exp-reduced ((x f64)) -> f64
@@ -52,23 +77,23 @@
       ((f64> x 7.09782712893383973096e+02) (f64/ 1.0 0.0))
       ((f64< x -7.45133219101941108420e+02) 0.0)
       (t (let* ((u (f64* x 1.4426950408889634))
-                (k (if (f64< x 0.0) (f64->int (f64- u 0.5)) (f64->int (f64+ u 0.5))))
+                (k0 (f64->int (f64+ u (if (f64< x 0.0) -0.5 0.5))))
+                (k (if (fixnump k0) (fx+ k0 0) 0))
                 (dk (f64 k))
                 (hi (f64- x (f64* dk 6.93147180369123816490e-01)))
-                (lo (f64* dk 1.90821492927058770002e-10)))
-           (qk-scale2 (exp-kern-m hi lo) k)))))
+                (lo (f64* dk 1.90821492927058770002e-10))
+                (y (exp-kern-m hi lo)))
+           (cond
+             ((and (fx>= k -127) (fx<= k 127)) (f64* y (pow2-win-m k)))
+             (t (qk-scale2 y k)))))))
 
   ;; fdlibm log(1+f) kernel for m in [sqrt(2)/2, sqrt(2)) plus dk * ln2 in two exact parts.
   (def- qk-log-poly ((m f64) (dk f64)) -> f64
-    (let* ((f (f64- m 1.0))
-           (s (f64/ f (f64+ 2.0 f)))
-           (s2 (f64* s s))
-           (s4 (f64* s2 s2))
-           (t1 (f64* s2 (f64+ 6.666666666666735130e-01
-                          (f64* s4 (f64+ 2.857142874366239149e-01
-                                     (f64* s4 (f64+ 1.818357216161805012e-01 (f64* s4 1.479819860511658591e-01))))))))
-           (t2 (f64* s4 (f64+ 3.999999999940941908e-01
-                          (f64* s4 (f64+ 2.222219843214978396e-01 (f64* s4 1.531383769920937332e-01))))))
+    (let* ((tab (qm-tab)) (f (f64- m 1.0)) (s (f64/ f (f64+ 2.0 f))) (s2 (f64* s s)) (s4 (f64* s2 s2))
+           (t1 (f64* s2 (horner-ip s4 (bytes-f64-at tab 64)
+                          (bytes-f64-at tab 56) (bytes-f64-at tab 48) (bytes-f64-at tab 40))))
+           (t2 (f64* s4 (horner-ip s4 (bytes-f64-at tab 88)
+                          (bytes-f64-at tab 80) (bytes-f64-at tab 72))))
            (hfsq (f64* (f64* 0.5 f) f)))
       (f64- (f64* dk 6.93147180369123816490e-01)
             (f64- (f64- hfsq (f64+ (f64* s (f64+ hfsq (f64+ t1 t2))) (f64* dk 1.90821492927058770002e-10))) f))))
@@ -85,13 +110,25 @@
       ((not (f64< m 1.4142135623730951)) (qk-log-poly (f64* m 0.5) (f64+ dk 1.0)))
       (t (qk-log-poly m dk))))
 
+  ;; O(1) bit-exact exponent/mantissa extraction for normal x in (2^-127, 2^127), falling back to qk-log-scale outside.
+  (def- qk-log-fast ((x f64)) -> f64
+    (if (and (f64> x 5.8774717541114375e-39) (f64< x 1.7014118346046923e+38))
+      (let* ((b0 (f64->bits (f64* x 3.785766995733679e-270)))
+             (b (if (fixnump b0) (fx+ b0 0) 0))
+             (e (fx- (fxshr b 52) 128))
+             (m (f64* (bits->f64 (fxor (fxand b 4503599627370495) 576460752303423488)) 2.6414726556783262e+269)))
+        (if (not (f64< m 1.4142135623730951))
+          (qk-log-poly (f64* m 0.5) (f64 (fx+ e 1)))
+          (qk-log-poly m (f64 e))))
+      (qk-log-scale x 0.0)))
+
   ;; Natural logarithm to below one ulp: NaN or negative gives NaN, 0 gives -inf, +inf gives +inf.
   (def- qk-log ((x f64)) -> f64
     (cond
       ((not (f64> x 0.0)) (if (f64= x 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0)))
       ((f64> x 1.7976931348623157e+308) x)
       ((f64= x 1.0) 0.0)
-      (t (qk-log-scale x 0.0))))
+      (t (qk-log-fast x))))
 
   ;; Rejects NaN and both infinities with one subtraction (x - x is 0 only for finite x).
   (def finite? ((x f64)) -> bool
@@ -125,8 +162,7 @@
   (def scale2 ((y f64) (k i64)) -> f64
     (cond
       ((or (f64= y 0.0) (not (f64= (f64- y y) 0.0))) y)
-      ((and (fx>= k -59) (fx<= k 59))
-       (if (fx>= k 0) (f64* y (f64 (fxshl 1 k))) (f64/ y (f64 (fxshl 1 (fx- 0 k))))))
+      ((and (fx>= k -127) (fx<= k 127)) (f64* y (pow2-win-m k)))
       (t (qk-scale2-steps y k 2))))
 
   ;; e^x to below one ulp (0 below -745.13, +inf above 709.78, NaN propagates); fast path |x| < 0.3465 runs inline.
@@ -143,7 +179,7 @@
       ((not (f64> x 0.0)) (if (f64= x 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0)))
       ((f64> x 1.7976931348623157e+308) x)
       ((f64= x 1.0) 0.0)
-      (t (let ((r (qk-log-scale x 0.0))) r))))
+      (t (let ((r (qk-log-fast x))) r))))
 
   ;; Computes log(1 + x) keeping the relative accuracy of a small x via the rounded-argument correction.
   (def log1p ((x f64)) -> f64
