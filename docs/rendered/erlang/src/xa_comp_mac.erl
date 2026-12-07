@@ -4207,7 +4207,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                 true -> case (al_truthy(xa_word_pure2_p(Hname)) orelse
                     al_truthy(xa_str_in(
                         Hname,
-                        ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u64-be", "ffi-read-u8", "ffi-zeroize!"]
+                        ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!"]
                     ))) of
                     true -> 1;
                     false -> 0
@@ -4314,98 +4314,101 @@ xa_typ_builtin_ret(Hname, Argc) ->
                     Sr = xa_typ_builtin_ret_str(Hname, Argc),
                     case (not (Sr =:= 0)) of
                         true -> Sr;
-                        false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hname, ["strbuf-new", "strbuf-clear!"]))) orelse
-                            al_truthy(xa_strbuf_update_p(Hname, Argc))) of
-                            true -> "strbuf";
-                            false -> case (((Argc =:= 1) andalso
-                                    al_truthy(xa_str_in(Hname, ["f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"]))) orelse
-                                ((Argc =:= 2) andalso
-                                    al_truthy(xa_str_in(
-                                        Hname,
-                                        ["f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64", "ffi-read-f32"]
-                                    ))) orelse
-                                ((Argc =:= 3) andalso al_truthy(xa_str_in(Hname, ["ffi-f64-dot-ptr", "f64-vec-dot-sel"]))) orelse
-                                ((Argc =:= 4) andalso (Hname =:= "f64-vec-mask-dot")) orelse
-                                ((Argc =:= 5) andalso (Hname =:= "f32-vec-dot-at"))) of
-                                true -> "f64";
-                                false -> case (((Argc =:= 1) andalso (Hname =:= "f64-vec-from-list")) orelse
+                        false -> case ((Argc =:= 2) andalso (Hname =:= "ffi-read-u64-be")) of
+                            true -> "int";
+                            false -> case (((Argc =:= 1) andalso al_truthy(xa_str_in(Hname, ["strbuf-new", "strbuf-clear!"]))) orelse
+                                al_truthy(xa_strbuf_update_p(Hname, Argc))) of
+                                true -> "strbuf";
+                                false -> case (((Argc =:= 1) andalso
+                                        al_truthy(xa_str_in(Hname, ["f64", "f64sqrt", "f64-vec-sum", "f32-vec-sum"]))) orelse
                                     ((Argc =:= 2) andalso
-                                        al_truthy(xa_str_in(Hname, ["f64-vec-add", "f64-vec-mul", "f64-vec-scale"]))) orelse
-                                    ((Argc =:= 2) andalso (Hname =:= "ffi-read-f64-vec")) orelse
-                                    ((Argc =:= 3) andalso
                                         al_truthy(xa_str_in(
                                             Hname,
-                                            ["f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec"]
+                                            ["f64+", "f64-", "f64*", "f64/", "f64-vec-ref", "f64-vec-dot", "f32-vec-ref", "f32-vec-dot", "ffi-read-f64", "ffi-read-f32"]
                                         ))) orelse
-                                    ((Argc =:= 5) andalso (Hname =:= "f64-vec-scatter-add")) orelse
-                                    ((Argc =:= 8) andalso (Hname =:= "f32-vec-dot-batch")) orelse
-                                    ((Argc =:= 7) andalso al_truthy(xa_str_in(Hname, ["f32-vec-dot-rows", "f64-beam-merge"]))) orelse
-                                    ((Argc =:= 10) andalso al_truthy(xa_str_in(Hname, ["f32-beam-step", "f32-beam-search"]))) orelse
-                                    ((Argc =:= 6) andalso al_truthy(xa_str_in(Hname, ["u8-vec-hamming-rows", "u8-vec-adc-rows"]))) orelse
-                                    ((Argc =:= 4) andalso (Hname =:= "f64-beam-reset")) orelse
-                                    ((Argc =:= 2) andalso (Hname =:= "f64-beam-pop")) orelse
-                                    ((Argc =:= 3) andalso (Hname =:= "f64-beam-sort"))) of
-                                    true -> "f64-vec";
-                                    false -> case (((Argc =:= 1) andalso (Hname =:= "f32-vec-from-list")) orelse
+                                    ((Argc =:= 3) andalso al_truthy(xa_str_in(Hname, ["ffi-f64-dot-ptr", "f64-vec-dot-sel"]))) orelse
+                                    ((Argc =:= 4) andalso (Hname =:= "f64-vec-mask-dot")) orelse
+                                    ((Argc =:= 5) andalso (Hname =:= "f32-vec-dot-at"))) of
+                                    true -> "f64";
+                                    false -> case (((Argc =:= 1) andalso (Hname =:= "f64-vec-from-list")) orelse
                                         ((Argc =:= 2) andalso
-                                            al_truthy(xa_str_in(Hname, ["f32-vec-make", "f32-vec-add", "f32-vec-scale"]))) orelse
+                                            al_truthy(xa_str_in(Hname, ["f64-vec-add", "f64-vec-mul", "f64-vec-scale"]))) orelse
+                                        ((Argc =:= 2) andalso (Hname =:= "ffi-read-f64-vec")) orelse
                                         ((Argc =:= 3) andalso
-                                            al_truthy(xa_str_in(Hname, ["f32-vec-set", "fd-mmap-read-f32-vec", "bytes-to-f32-vec"])))) of
-                                        true -> "f32-vec";
-                                        false -> case (((Argc =:= 2) andalso (Hname =:= "i64-vec-make")) orelse
-                                            ((Argc =:= 1) andalso (Hname =:= "i64-vec-from-list")) orelse
-                                            ((Argc =:= 2) andalso (Hname =:= "ffi-read-i64-vec")) orelse
+                                            al_truthy(xa_str_in(
+                                                Hname,
+                                                ["f64-vec-axpy", "f64-vec-set", "f64-vec-mul-add1", "ffi-read-f64-vec-into!", "fd-mmap-read-f64-vec", "bytes-to-f64-vec"]
+                                            ))) orelse
+                                        ((Argc =:= 5) andalso (Hname =:= "f64-vec-scatter-add")) orelse
+                                        ((Argc =:= 8) andalso (Hname =:= "f32-vec-dot-batch")) orelse
+                                        ((Argc =:= 7) andalso al_truthy(xa_str_in(Hname, ["f32-vec-dot-rows", "f64-beam-merge"]))) orelse
+                                        ((Argc =:= 10) andalso al_truthy(xa_str_in(Hname, ["f32-beam-step", "f32-beam-search"]))) orelse
+                                        ((Argc =:= 6) andalso al_truthy(xa_str_in(Hname, ["u8-vec-hamming-rows", "u8-vec-adc-rows"]))) orelse
+                                        ((Argc =:= 4) andalso (Hname =:= "f64-beam-reset")) orelse
+                                        ((Argc =:= 2) andalso (Hname =:= "f64-beam-pop")) orelse
+                                        ((Argc =:= 3) andalso (Hname =:= "f64-beam-sort"))) of
+                                        true -> "f64-vec";
+                                        false -> case (((Argc =:= 1) andalso (Hname =:= "f32-vec-from-list")) orelse
+                                            ((Argc =:= 2) andalso
+                                                al_truthy(xa_str_in(Hname, ["f32-vec-make", "f32-vec-add", "f32-vec-scale"]))) orelse
                                             ((Argc =:= 3) andalso
-                                                al_truthy(xa_str_in(Hname, ["i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"]))) orelse
-                                            ((Argc =:= 4) andalso
-                                                al_truthy(xa_str_in(Hname, ["i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul"])))) of
-                                            true -> "i64-vec";
-                                            false -> case (((Argc =:= 1) andalso (Hname =:= "i32-vec-from-list")) orelse
-                                                ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["i32-vec-make", "i32-vec-add"]))) orelse
+                                                al_truthy(xa_str_in(Hname, ["f32-vec-set", "fd-mmap-read-f32-vec", "bytes-to-f32-vec"])))) of
+                                            true -> "f32-vec";
+                                            false -> case (((Argc =:= 2) andalso (Hname =:= "i64-vec-make")) orelse
+                                                ((Argc =:= 1) andalso (Hname =:= "i64-vec-from-list")) orelse
+                                                ((Argc =:= 2) andalso (Hname =:= "ffi-read-i64-vec")) orelse
                                                 ((Argc =:= 3) andalso
-                                                    al_truthy(xa_str_in(Hname, ["i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"]))) orelse
-                                                ((Argc =:= 4) andalso (Hname =:= "i32-vec-filter-sel")) orelse
-                                                ((Argc =:= 5) andalso
-                                                    al_truthy(xa_str_in(Hname, ["i32-vec-filter-range", "f64-vec-filter-sel"]))) orelse
-                                                ((Argc =:= 7) andalso (Hname =:= "i32-vec-pack-cond")) orelse
-                                                ((Argc =:= 10) andalso (Hname =:= "f32-vec-rng-select"))) of
-                                                true -> "i32-vec";
-                                                false -> case (((Argc =:= 1) andalso (Hname =:= "u8-vec-from-list")) orelse
-                                                    ((Argc =:= 2) andalso
-                                                        al_truthy(xa_str_in(Hname, ["u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"]))) orelse
-                                                    ((Argc =:= 3) andalso al_truthy(xa_str_in(Hname, ["u8-vec-set", "fd-mmap-read-u8"]))) orelse
-                                                    ((Argc =:= 5) andalso (Hname =:= "i32-vec-mask-range")) orelse
-                                                    ((Argc =:= 6) andalso (Hname =:= "f64-vec-mask-filter"))) of
-                                                    true -> "u8-vec";
-                                                    false -> case ((Argc =:= 2) andalso (Hname =:= "ffi-read-cstr")) of
-                                                        true -> "opt:str";
-                                                        false -> case ((Argc =:= 1) andalso
-                                                            al_truthy(xa_str_in(Hname, ["string-to-symbol", "slice-to-symbol", "sym"]))) of
-                                                            true -> "sym";
-                                                            false -> case ((Argc =:= 3) andalso (Hname =:= "slice")) of
-                                                                true -> "slice";
-                                                                false -> case (((Argc =:= 0) andalso (Hname =:= "make-map")) orelse
-                                                                    ((Argc =:= 1) andalso (Hname =:= "map-from-pairs")) orelse
-                                                                    ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["map-del", "del", "map-merge"]))) orelse
-                                                                    ((Argc =:= 3) andalso (Hname =:= "map-put"))) of
-                                                                    true -> "map";
-                                                                    false -> case (((Argc =:= 0) andalso (Hname =:= "pvec-empty")) orelse
-                                                                        ((Argc =:= 2) andalso (Hname =:= "pvec-push")) orelse
-                                                                        ((Argc =:= 3) andalso (Hname =:= "pvec-set"))) of
-                                                                        true -> "pvec";
-                                                                        false -> case (al_truthy(xa_str_in(
-                                                                                Hname,
-                                                                                ["vec", "__xa_par_vec", "xa-jit-sandbox", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated"]
-                                                                            )) orelse
-                                                                            ((Argc =:= 1) andalso (Hname =:= "try-parse-lisp")) orelse
-                                                                            ((Argc =:= 2) andalso (Hname =:= "pmap-vec")) orelse
-                                                                            ((Argc =:= 1) andalso (Hname =:= "__xa_par_run")) orelse
-                                                                            ((Argc =:= 3) andalso (Hname =:= "vec-set"))) of
-                                                                            true -> "vec";
-                                                                            false -> case (((Argc =:= 0) andalso (Hname =:= "self")) orelse
-                                                                                ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["spawn", "make-pid"])))) of
-                                                                                true -> "pid";
-                                                                                false -> xa_word_ret_type(Hname, Argc)
+                                                    al_truthy(xa_str_in(Hname, ["i64-vec-set", "fd-mmap-read-i64-vec", "bytes-to-i64-vec"]))) orelse
+                                                ((Argc =:= 4) andalso
+                                                    al_truthy(xa_str_in(Hname, ["i32-vec-hist", "i64-vec-ntt", "i64-vec-pqmul"])))) of
+                                                true -> "i64-vec";
+                                                false -> case (((Argc =:= 1) andalso (Hname =:= "i32-vec-from-list")) orelse
+                                                    ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["i32-vec-make", "i32-vec-add"]))) orelse
+                                                    ((Argc =:= 3) andalso
+                                                        al_truthy(xa_str_in(Hname, ["i32-vec-set", "fd-mmap-read-i32-vec", "bytes-to-i32-vec"]))) orelse
+                                                    ((Argc =:= 4) andalso (Hname =:= "i32-vec-filter-sel")) orelse
+                                                    ((Argc =:= 5) andalso
+                                                        al_truthy(xa_str_in(Hname, ["i32-vec-filter-range", "f64-vec-filter-sel"]))) orelse
+                                                    ((Argc =:= 7) andalso (Hname =:= "i32-vec-pack-cond")) orelse
+                                                    ((Argc =:= 10) andalso (Hname =:= "f32-vec-rng-select"))) of
+                                                    true -> "i32-vec";
+                                                    false -> case (((Argc =:= 1) andalso (Hname =:= "u8-vec-from-list")) orelse
+                                                        ((Argc =:= 2) andalso
+                                                            al_truthy(xa_str_in(Hname, ["u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"]))) orelse
+                                                        ((Argc =:= 3) andalso al_truthy(xa_str_in(Hname, ["u8-vec-set", "fd-mmap-read-u8"]))) orelse
+                                                        ((Argc =:= 5) andalso (Hname =:= "i32-vec-mask-range")) orelse
+                                                        ((Argc =:= 6) andalso (Hname =:= "f64-vec-mask-filter"))) of
+                                                        true -> "u8-vec";
+                                                        false -> case ((Argc =:= 2) andalso (Hname =:= "ffi-read-cstr")) of
+                                                            true -> "opt:str";
+                                                            false -> case ((Argc =:= 1) andalso
+                                                                al_truthy(xa_str_in(Hname, ["string-to-symbol", "slice-to-symbol", "sym"]))) of
+                                                                true -> "sym";
+                                                                false -> case ((Argc =:= 3) andalso (Hname =:= "slice")) of
+                                                                    true -> "slice";
+                                                                    false -> case (((Argc =:= 0) andalso (Hname =:= "make-map")) orelse
+                                                                        ((Argc =:= 1) andalso (Hname =:= "map-from-pairs")) orelse
+                                                                        ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["map-del", "del", "map-merge"]))) orelse
+                                                                        ((Argc =:= 3) andalso (Hname =:= "map-put"))) of
+                                                                        true -> "map";
+                                                                        false -> case (((Argc =:= 0) andalso (Hname =:= "pvec-empty")) orelse
+                                                                            ((Argc =:= 2) andalso (Hname =:= "pvec-push")) orelse
+                                                                            ((Argc =:= 3) andalso (Hname =:= "pvec-set"))) of
+                                                                            true -> "pvec";
+                                                                            false -> case (al_truthy(xa_str_in(
+                                                                                    Hname,
+                                                                                    ["vec", "__xa_par_vec", "xa-jit-sandbox", "xa-jit-sandbox-stats", "xa-jit-sandbox-isolated"]
+                                                                                )) orelse
+                                                                                ((Argc =:= 1) andalso (Hname =:= "try-parse-lisp")) orelse
+                                                                                ((Argc =:= 2) andalso (Hname =:= "pmap-vec")) orelse
+                                                                                ((Argc =:= 1) andalso (Hname =:= "__xa_par_run")) orelse
+                                                                                ((Argc =:= 3) andalso (Hname =:= "vec-set"))) of
+                                                                                true -> "vec";
+                                                                                false -> case (((Argc =:= 0) andalso (Hname =:= "self")) orelse
+                                                                                    ((Argc =:= 2) andalso al_truthy(xa_str_in(Hname, ["spawn", "make-pid"])))) of
+                                                                                    true -> "pid";
+                                                                                    false -> xa_word_ret_type(Hname, Argc)
+                                                                                end
                                                                             end
                                                                         end
                                                                     end

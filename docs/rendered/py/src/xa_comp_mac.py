@@ -3285,7 +3285,7 @@ def xa_typ_builtin_ret_fix(hname, argc):
             return 0
     elif al_equal(argc, 2):
         if (al_truthy(xa_word_pure2_p(hname)) or
-            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u64-be", "ffi-read-u8", "ffi-zeroize!"))):
+            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!"))):
             return 1
         else:
             return 0
@@ -3361,6 +3361,8 @@ def xa_typ_builtin_ret(hname, argc):
             sr = xa_typ_builtin_ret_str(hname, argc)
             if (not al_equal(sr, 0)):
                 return sr
+            elif (al_equal(argc, 2) and al_equal(hname, "ffi-read-u64-be")):
+                return "int"
             elif ((al_equal(argc, 1) and al_truthy(xa_str_in(hname, "strbuf-new", "strbuf-clear!"))) or
                 al_truthy(xa_strbuf_update_p(hname, argc))):
                 return "strbuf"
