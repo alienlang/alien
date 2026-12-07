@@ -2453,7 +2453,7 @@ xa_be_a64_peep_run_r6_g4(Cfg, SafeSlotMin, FpdEnv, CopyM, AndM, ExtM, Kt, CmpSig
                                 EdgeM,
                                 Acc
                             );
-                            false -> case ((Op =:= ubfm) andalso
+                            false -> case (((Op =:= ubfm) orelse (Op =:= sbfm)) andalso
                                 (Imms =:= 63) andalso
                                 (D_1 < 31) andalso
                                 (Rn_1 < 31) andalso

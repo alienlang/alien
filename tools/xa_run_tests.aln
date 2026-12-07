@@ -1799,6 +1799,7 @@
 ;; Static test source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-test-files ()
   (list "tests/exp_prox_opt_test.aln" "tests/exp_prox_opt_edge_test.aln"
+        "tests/multi_target/p10_a64_codegen_w2_test.aln"
         "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"

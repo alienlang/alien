@@ -897,23 +897,8 @@ function xaBeA64PeepBwdFuse2G2(ins: unknown, ins1: unknown, dDead1: unknown, res
   switch (op) {
     case sym("neg-r"):
     {
-      const s = nth(2n, ins);
-      if ((al_eq(op1, sym("csel")) &&
-        (!(al_equal(d, s))) &&
-        (s < 31n) &&
-        (xaBeA64CcCode(nth(4n, ins1)) < 14n) &&
-        (al_truthy(dDead1) || al_equal(nth(1n, ins1), d)))) {
-        const dst = nth(1n, ins1);
-        const a = nth(2n, ins1);
-        const b = nth(3n, ins1);
-        const cc = nth(4n, ins1);
-        if ((al_equal(a, d) && al_equal(b, s))) {
-          return [sym("csneg"), dst, s, s, xaBeA64InvertCc(cc)];
-        } else if ((al_equal(a, s) && al_equal(b, d))) {
-          return [sym("csneg"), dst, s, s, cc];
-        } else {
-          return null;
-        }
+      if ((al_eq(op1, sym("csel")) && (al_truthy(dDead1) || al_equal(nth(1n, ins1), d)))) {
+        return xaBeA64PeepFoldCselOp(ins, ins1);
       } else {
         return null;
       }
@@ -932,22 +917,8 @@ function xaBeA64PeepBwdFuse2G2(ins: unknown, ins1: unknown, dDead1: unknown, res
         } else {
           return null;
         }
-      } else if ((al_eq(op1, sym("csel")) &&
-        (!(al_equal(d, s))) &&
-        (s < 31n) &&
-        (xaBeA64CcCode(nth(4n, ins1)) < 14n) &&
-        (al_truthy(dDead1) || al_equal(nth(1n, ins1), d)))) {
-        const dst = nth(1n, ins1);
-        const a = nth(2n, ins1);
-        const b = nth(3n, ins1);
-        const cc = nth(4n, ins1);
-        if ((al_equal(a, d) && al_equal(b, s))) {
-          return [sym("csinv"), dst, s, s, xaBeA64InvertCc(cc)];
-        } else if ((al_equal(a, s) && al_equal(b, d))) {
-          return [sym("csinv"), dst, s, s, cc];
-        } else {
-          return null;
-        }
+      } else if ((al_eq(op1, sym("csel")) && (al_truthy(dDead1) || al_equal(nth(1n, ins1), d)))) {
+        return xaBeA64PeepFoldCselOp(ins, ins1);
       } else {
         return null;
       }
@@ -955,25 +926,15 @@ function xaBeA64PeepBwdFuse2G2(ins: unknown, ins1: unknown, dDead1: unknown, res
     case sym("add-i"):
     case sym("sub-i"):
     {
-      if ((al_eq(op, sym("add-i")) &&
-        al_equal(nth(3n, ins), 1n) &&
-        al_eq(op1, sym("csel")) &&
-        (!(al_equal(d, nth(2n, ins)))) &&
-        (nth(2n, ins) < 31n) &&
-        (xaBeA64CcCode(nth(4n, ins1)) < 14n) &&
-        (al_truthy(dDead1) || al_equal(nth(1n, ins1), d)))) {
-        const dst = nth(1n, ins1);
-        const s = nth(2n, ins);
-        const a = nth(2n, ins1);
-        const b = nth(3n, ins1);
-        const cc = nth(4n, ins1);
-        if ((al_equal(a, d) && al_equal(b, s))) {
-          return [sym("csinc"), dst, s, s, xaBeA64InvertCc(cc)];
-        } else if ((al_equal(a, s) && al_equal(b, d))) {
-          return [sym("csinc"), dst, s, s, cc];
-        } else {
-          return xaBeA64PeepBwdFoldAddMem(ins, ins1, dDead1);
-        }
+      const cf = (
+        (al_eq(op, sym("add-i")) &&
+          al_eq(op1, sym("csel")) &&
+          (al_truthy(dDead1) || al_equal(nth(1n, ins1), d)))
+          ? xaBeA64PeepFoldCselOp(ins, ins1)
+          : null
+      );
+      if ((!(cf === null))) {
+        return cf;
       } else {
         return xaBeA64PeepBwdFoldAddMem(ins, ins1, dDead1);
       }
@@ -1086,7 +1047,7 @@ function xaBeA64PeepBwdFuse2G2(ins: unknown, ins1: unknown, dDead1: unknown, res
       const rn = nth(2n, ins);
       if (((sk === null) || (!(rn < 31n)))) {
         return null;
-      } else if ((al_eq(head(sk), sym("lsr")) &&
+      } else if (((al_eq(head(sk), sym("lsr")) || al_eq(head(sk), sym("asr"))) &&
         al_eq(op1, sym("and-bm")) &&
         al_equal(nth(2n, ins1), d) &&
         al_equal(nth(3n, ins1), 0n) &&
