@@ -43,29 +43,29 @@ All six implementations build and run with **zero external packages** (language 
 | `http_ka` | `64` clients x `200` keep-alive reqs = `12,800` reqs | `39129600` | `req/sec`, `p50_us`, `p99_us` |
 | `http_ka_varied` | as `http_ka`, each request with a unique `X-Request-Id` | `39129600` | `req/sec`, `p50_us`, `p99_us` |
 
-## Wave 12F results (median of 5, `W=4`, `d8a53c549`)
+## Current results (median of 5, `W=4`, `7061532c1`)
 
-Linux x86-64, AMD EPYC Genoa, 166 logical CPUs. The runner used normal system scheduling without fixed CPU affinity, with four Alien server workers and `GOMAXPROCS=8` for the shared HTTP client. Node.js ran directly via its resolved `process.execPath` binary. All **180 samples** across **36 cells** matched their expected checksums with zero failures or skips. [Results JSON](results.json) retains the elapsed-time median sample for each cell.
+Linux x86-64, AMD EPYC Genoa, 192 logical CPUs (quiet window, load ~19/192). The runner used normal system scheduling without fixed CPU affinity, with four Alien server workers and `GOMAXPROCS=8` for the shared HTTP client. Node.js ran directly via its resolved `process.execPath` binary. All **180 samples** across **36 cells** matched their expected checksums with zero failures or skips. [Results JSON](results.json) retains the elapsed-time median sample for each cell.
 
-- **Actors:** Alien led the primary metric on all four workloads at matched actor counts. For `ring`, Alien led on ns/hop, while Go had a lower `total_ms` on the selected median samples (**19.47 ms** vs **22.24 ms**), including setup and readiness.
-- **Fan-out memory:** Alien used **0.88 KiB/actor** at 50,000 actors, down from **1.59 KiB/actor** in Wave 11. C and Rust ran the configured 1,000-thread workload and are not ranked against the 50,000-actor arms.
-- **HTTP/1.1:** Alien led repeated-request `http_ka` at **499,207.7 req/s**. With a unique request ID, Alien beat C `epoll` (**464,270.3** vs **446,051.6 req/s**) but trailed Rust (**506,197.5 req/s**). Overall Alien led **5/6** workloads by the primary metric.
+- **Actors:** Alien leads the primary metric on all four workloads at matched actor counts (`pingpong` **71.10 ns/hop**, `ring` **119.36 ns/hop** and `total_ms` **20.70 ms** vs Go `21.08 ms`, `fanout` **78.87 ms**, `churn` **0.44 µs/actor**).
+- **Fan-out memory:** Alien uses **0.89 KiB/actor** at 50,000 actors (vs Go `2.80`, Node.js `3.58`, Erlang `4.06 KiB/actor`). C and Rust run the configured 1,000-thread workload and are not ranked against the 50,000-actor arms.
+- **HTTP/1.1:** Alien leads repeated-request `http_ka` at **603,146.7 req/s** (beating C `epoll` `596,101.8` and Rust `447,095.8`). With a unique request ID (`http_ka_varied`), Alien hits **642,358.9 req/s** (**1.40x** Rust `459,836.2`, **2.95x-5.57x** Erlang/Go/Node) and trails only C `epoll` (**668,526.9 req/s**) by 3.9%. Overall Alien leads **5/6** workloads by the primary metric.
 
 <details>
-<summary>Six-language medians</summary>
+<summary>Six-language medians (`7061532c1`, 192-CPU Genoa)</summary>
 
 | Workload | Metric | Alien ACR | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `pingpong` | ns/hop (wall ms) | **61.91** (12.38) | 153.19 (30.64) | 216.67 (43.33) | 193.24 (38.65) | 7,953.56 (1,590.71) | 9,004.95 (1,800.99) |
-| `ring` | ns/hop (wall ms) | **126.24** (12.62) | 177.49 (17.75) | 331.08 (33.11) | 333.94 (33.39) | 19,467.60 (1,946.76) | 19,628.11 (1,962.81) |
-| `fanout` | wall ms / VmHWM KiB (KiB/actor) | **87.66** / 43,824 (0.88) | 107.79 / 139,588 (2.79) | 267.70 / 196,808 (3.94) | 122.80 / 182,656 (3.65) | 41.59 / 5,316 (5.32), N=1k | 54.51 / 5,352 (5.35), N=1k |
-| `churn` | µs/actor (wall ms) | **0.47** (4.71) | 1.05 (10.53) | 3.52 (35.24) | 0.66 (6.56) | 22.69 (226.86) | 32.73 (327.34) |
-| `http_ka` | req/s (p50 / p99 µs) | **499,207.7** (118.9 / 253.2) | 174,008.7 (278.2 / 1,377.3) | 196,395.6 (218.8 / 603.6) | 101,169.6 (389.8 / 2,245.6) | 446,475.1 (110.0 / 289.9) | 471,167.5 (79.5 / 236.4) |
-| `http_ka_varied` | req/s (p50 / p99 µs) | 464,270.3 (124.1 / 281.4) | 175,628.7 (284.2 / 1,304.0) | 171,895.9 (351.1 / 552.9) | 97,760.4 (398.8 / 2,304.8) | 446,051.6 (112.2 / 277.8) | **506,197.5** (84.3 / 284.2) |
+| `pingpong` | ns/hop (wall ms) | **71.10** (14.22) | 162.33 (32.47) | 371.44 (74.29) | 154.88 (30.98) | 6,482.27 (1,296.45) | 6,767.74 (1,353.55) |
+| `ring` | ns/hop (wall ms) | **119.36** (11.93) | 196.88 (19.69) | 575.39 (57.54) | 278.57 (27.86) | 13,873.08 (1,387.31) | 13,919.76 (1,391.98) |
+| `fanout` | wall ms / VmHWM KiB (KiB/actor) | **78.87** / 44,544 (0.89) | 102.10 / 139,868 (2.80) | 241.76 / 202,884 (4.06) | 99.50 / 178,828 (3.58) | 40.48 / 3,072 (3.07), N=1k | 52.61 / 4,648 (4.65), N=1k |
+| `churn` | µs/actor (wall ms) | **0.44** (4.49) | 0.90 (8.97) | 3.48 (34.83) | 0.55 (5.50) | 21.49 (214.94) | 23.11 (231.06) |
+| `http_ka` | req/s (p50 / p99 µs) | **603,146.7** (92.1 / 202.0) | 214,518.4 (222.5 / 1,070.8) | 233,504.6 (220.5 / 485.1) | 126,737.4 (317.6 / 2,056.8) | 596,101.8 (81.3 / 209.5) | 447,095.8 (65.0 / 251.5) |
+| `http_ka_varied` | req/s (p50 / p99 µs) | 642,358.9 (84.1 / 231.3) | 203,268.3 (240.4 / 1,185.6) | 217,657.3 (257.1 / 453.3) | 115,332.1 (330.4 / 2,087.5) | **668,526.9** (72.9 / 215.7) | 459,836.2 (60.3 / 256.4) |
 
 </details>
 
-### Before and after: Alien medians
+### Historical same-host comparison: Wave 11 vs Wave 12F (166-CPU Genoa)
 
 The baseline is the [published Wave 11 `b429e9642` scorecard](https://github.com/yariv/alien/blob/1c997c01c/bench/acr/conc_bench/results.json), also on 166-logical-CPU Genoa (superseding the intermediate 192-CPU Wave 12B snapshot, which ran on a different host class and is not directly comparable). These are separate runs, not isolated effects of a single change. Percentages use elapsed time or RSS before rounding, and the recorded `req_per_sec` for HTTP.
 

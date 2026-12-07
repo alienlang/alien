@@ -463,7 +463,40 @@
                               (r13-contains m24-err "[OSS-IP] bench/sub/timings.json:1: forbidden internal token 'corp.local'")
                               (r13-contains m24-err "[SYMLINK] bench/sub/link.json:"))
                "sync-doc-hygiene M4 scans all bench JSONs and M2 fails closed on JSON symlinks"
-               (cat (nth 1 r-m24) m24-err))))
+               (cat (nth 1 r-m24) m24-err)))
+         (_rm1 (sys-unlink (cat repo "/bench/sub/timings.json")))
+         (_rm2 (sys-unlink (cat repo "/bench/sub/link.json")))
+         ;; [BENCH-MARKER] guard: paired blocks, inline backticks, and fenced examples pass; malformed/unmatched/nested/unclosed fail.
+         (_wbm-ok (write-file (cat repo "/docs/indexed.md")
+                    (cat "# Intro\n\n"
+                         "Mention `<!-- BENCH:FOO:START -->` in inline code.\n"
+                         "<!-- BENCH:DEMO:START -->\n- ok\n<!-- BENCH:DEMO:END -->\n"
+                         "<!-- BENCH:INLINE:START -->ok<!-- BENCH:INLINE:END -->\n"
+                         "```markdown\n<!-- BENCH:FENCED:START -->\n```\n")))
+         (r-bm-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_5 (r13-assert (fx= (nth 0 r-bm-ok) 0)
+               "sync-doc-hygiene accepts paired BENCH markers, same-line pairs, inline code mentions, and fenced examples"
+               (cat (nth 1 r-bm-ok) (nth 2 r-bm-ok))))
+         (_wbm-bad (write-file (cat repo "/docs/indexed.md")
+                     (cat "# Intro\n\n"
+                          "<!-- BENCH:ORPHAN:END -->\n"
+                          "<!-- BENCH:A:START -->\n"
+                          "<!-- BENCH:B:START -->\n"
+                          "<!-- BENCH:WRONG:END -->\n"
+                          "<!-- BENCH:BAD NAME:START -->\n"
+                          "<!-- BENCH:NO_CLOSE:START\n"
+                          "unclosed ` backtick <!-- BENCH:UNCLOSED:START -->\n")))
+         (r-bm-bad (r13-exec (list runner script "--root" repo "--check")))
+         (bm-err (nth 2 r-bm-bad))
+         (_6 (r13-assert (and (fx= (nth 0 r-bm-bad) 1)
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:3: unmatched BENCH:END 'ORPHAN'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:5: nested BENCH:START 'B'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:6: mismatched BENCH:END 'WRONG'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:7: malformed BENCH marker 'BAD NAME:START'")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:8: malformed BENCH marker (missing closing '-->')")
+                              (r13-contains bm-err "[BENCH-MARKER] docs/indexed.md:9: unclosed BENCH:START 'UNCLOSED'"))
+               "sync-doc-hygiene rejects unmatched, nested, mismatched, malformed, unclosed-comment, and unclosed BENCH markers"
+               (cat (nth 1 r-bm-bad) bm-err))))
     t))
 
 ;; Verify bench_docs_xml/validate-svg enforces H1 (/home/ precision), generic internal domains, and M3 (entity-decoded non-text nodes).
