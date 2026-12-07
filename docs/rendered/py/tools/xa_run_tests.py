@@ -1461,6 +1461,7 @@ def xrt_compiler_modules():
         "src/xa_air_opt.aln",
         "src/xa_air_opt_airh.aln",
         "src/xa_air_opt_sroa.aln",
+        "src/xa_air_opt_ipa.aln",
         "src/xa_air_opt_airl_a.aln",
         "src/xa_air_opt_licm.aln",
         "src/xa_air_opt_loop.aln",
@@ -1523,6 +1524,7 @@ def xrt_compiler_modules():
         "src/xa_comp_types_bipoly.aln",
         "src/xa_comp_types_apply.aln",
         "src/xa_comp_types_chk.aln",
+        "src/xa_comp_types_strict.aln",
         "src/xa_comp_o2.aln",
         "src/xa_comp_o2_rewrite.aln",
         "src/xa_comp_o2_fbip.aln",
@@ -2319,8 +2321,14 @@ def xrt_tool_shard_files(repo_root):
 # local
 def xrt_fmt_check_bench_files():
     return [
+        "bench/pcloud/alien_arm.aln",
+        "bench/pcloud/run.aln",
         "bench/pgm/alien_arm.aln",
         "bench/pgm/run.aln",
+        "bench/interp_rbf/alien_arm.aln",
+        "bench/interp_rbf/run.aln",
+        "bench/tsa/alien_arm.aln",
+        "bench/tsa/run.aln",
         "bench/ssm/alien_arm.aln",
         "bench/ssm/run.aln",
         "bench/ecc/alien_arm.aln",
@@ -2402,6 +2410,8 @@ def xrt_fmt_check_bench_files():
         "bench/multigrid/alien_arm.aln",
         "bench/stiff_ode/run.aln",
         "bench/stiff_ode/alien_arm.aln",
+        "bench/nlp_opt/run.aln",
+        "bench/nlp_opt/alien_arm.aln",
         "bench/fem/run.aln",
         "bench/fem/alien.aln",
         "bench/cfd/run.aln",
@@ -2456,6 +2466,8 @@ def xrt_fmt_check_bench_files():
         "bench/ann/run.aln",
         "bench/cone/alien_arm.aln",
         "bench/cone/run.aln",
+        "bench/sdp/alien_arm.aln",
+        "bench/sdp/run.aln",
         "bench/ddg/alien_arm.aln",
         "bench/ddg/run.aln",
         "bench/slam/alien_arm.aln",
@@ -2469,15 +2481,28 @@ def xrt_fmt_check_bench_files():
         "bench/stoch/alien_arm.aln",
         "bench/stoch/run.aln",
         "bench/quantum/alien_arm.aln",
-        "bench/quantum/run.aln"
+        "bench/quantum/run.aln",
+        "bench/netflow/alien_arm.aln",
+        "bench/netflow/run.aln",
+        "bench/textidx/alien_arm.aln",
+        "bench/textidx/run.aln"
     ]
 
 # Static test source paths checked by alien-fmt --check.
 # local
 def xrt_fmt_check_test_files():
     return [
+        "tests/exp_pcloud_icp_test.aln",
+        "tests/exp_pcloud_icp_edge_test.aln",
+        "tests/exp_pcloud_scaling_test.aln",
         "tests/exp_pgm_hmm_crf_test.aln",
         "tests/exp_pgm_hmm_crf_edge_test.aln",
+        "tests/exp_interp_rbf_test.aln",
+        "tests/exp_interp_rbf_edge_test.aln",
+        "tests/exp_interp_rbf_scale_test.aln",
+        "tests/exp_tsa_arima_garch_test.aln",
+        "tests/exp_tsa_arima_garch_edge_test.aln",
+        "tests/exp_tsa_scaling_test.aln",
         "tests/exp_ssm_kalman_test.aln",
         "tests/exp_ssm_kalman_edge_test.aln",
         "tests/exp_ssm_kalman_review_test.aln",
@@ -2492,9 +2517,11 @@ def xrt_fmt_check_test_files():
         "tests/exp_prox_opt_test.aln",
         "tests/exp_prox_opt_edge_test.aln",
         "tests/compiler/p10_phi_clo_sroa_test.aln",
+        "tests/compiler/p11_ipa_ret_sroa_test.aln",
         "tests/compiler/p11_autovec_v4_wasm_simd_test.aln",
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/multi_target/p10_mt_apple_android_ml_test.aln",
+        "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -2524,6 +2551,8 @@ def xrt_fmt_check_test_files():
         "tests/exp_cone_test.aln",
         "tests/exp_cone_edge_test.aln",
         "tests/exp_cone_review_test.aln",
+        "tests/exp_sdp_solver_test.aln",
+        "tests/exp_sdp_solver_edge_test.aln",
         "tests/exp_smt_test.aln",
         "tests/exp_smt_edge_test.aln",
         "tests/exp_cfd_test.aln",
@@ -2546,6 +2575,9 @@ def xrt_fmt_check_test_files():
         "tests/exp_stiff_dae_test.aln",
         "tests/exp_stiff_dae_edge_test.aln",
         "tests/exp_stiff_dae_review_test.aln",
+        "tests/exp_nlp_opt_test.aln",
+        "tests/exp_nlp_opt_edge_test.aln",
+        "tests/exp_nlp_opt_review_test.aln",
         "tests/exp_bzip2_xz_test.aln",
         "tests/exp_bzip2_xz_edge_test.aln",
         "tests/run_exp_bzip2_xz_oracle.aln",
@@ -2709,8 +2741,9 @@ def xrt_fmt_check_test_files():
         "tests/exp_geom3d_edge_test.aln",
         "tests/exp_geom3d_review_test.aln",
         "tests/exp_delaunay_test.aln",
-        "tests/exp_delaunay_edge_test.aln",
         "tests/exp_delaunay_review_test.aln",
+        "tests/exp_delaunay_voronoi_test.aln",
+        "tests/exp_delaunay_voronoi_edge_test.aln",
         "tests/exp_spatial_test.aln",
         "tests/exp_spatial_edge_test.aln",
         "tests/exp_spatial_review_test.aln",
@@ -2821,7 +2854,11 @@ def xrt_fmt_check_test_files():
         "tests/exp_ecc_coding_edge_test.aln",
         "tests/exp_nurbs_test.aln",
         "tests/exp_nurbs_edge_test.aln",
-        "tests/exp_nurbs_review_test.aln"
+        "tests/exp_nurbs_review_test.aln",
+        "tests/exp_netflow_test.aln",
+        "tests/exp_netflow_edge_test.aln",
+        "tests/exp_textidx_test.aln",
+        "tests/exp_textidx_edge_test.aln"
     ]
 
 # Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
@@ -2861,12 +2898,15 @@ def xrt_compression_jobs(cfg):
         xrt_cmd_job("exp-lz4-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["lz4"]), env, wd, None)
     ]
 
-# Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite.
+# Adds the P10-MT1 and P11-MT1 multi-target ML suites (Android ELF, Apple Mach-O, WebAssembly, 15-kernel Vulkan).
 def xrt_mt_ml_jobs(cfg):
     repo = cfg.get("repo")
     wd = (repo if al_truthy(cfg.get("need-cd")) else None)
     env = [cons("PATH", cfg.get("script-path"))]
-    return [xrt_cmd_job("p10-mt-apple-android-ml", "", xrt_aln_script(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", None), env, wd, 300)]
+    return [
+        xrt_cmd_job("p10-mt-apple-android-ml", "", xrt_aln_script(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", None), env, wd, 300),
+        xrt_cmd_job("p11-mt-gpu-fp16-wasm", "", xrt_aln_script(repo, "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln", None), env, wd, 300)
+    ]
 
 # Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 # local
@@ -2933,6 +2973,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             need_cd,
             "p10pcs",
             xrt_aln_script(repo, "tests/compiler/p10_phi_clo_sroa_test.aln", None),
+            env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "p11-ipa-ret-sroa", "", [
+            repo,
+            need_cd,
+            "p11ipa",
+            xrt_aln_script(repo, "tests/compiler/p11_ipa_ret_sroa_test.aln", None),
             env_s
         ]),
         xrt_mk_job(sym("temp-cmd"), "p11-autovec-v4-wasm-simd", "", [
@@ -3003,6 +3050,8 @@ def xrt_wave1_exp_jobs_a(repo, env_s, wd):
 # local
 def xrt_wave1_exp_jobs_b(repo, env_s, wd):
     return [
+        xrt_cmd_job("exp-interp-rbf-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["interp_rbf"]), env_s, wd, None),
+        xrt_cmd_job("exp-tsa-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["tsa"]), env_s, wd, None),
         xrt_cmd_job("exp-ssm-kalman-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ssm"]), env_s, wd, None),
         xrt_cmd_job("exp-ecc-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ecc"]), env_s, wd, None),
         xrt_cmd_job("exp-geodesy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["geodesy"]), env_s, wd, None),
@@ -3028,11 +3077,13 @@ def xrt_wave1_exp_jobs_b(repo, env_s, wd):
         xrt_cmd_job("exp-autodiff-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["autodiff"]), env_s, wd, None),
         xrt_cmd_job("exp-geom3d-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["geom3d"]), env_s, wd, None),
         xrt_cmd_job("exp-delaunay-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["delaunay"]), env_s, wd, None),
+        xrt_cmd_job("exp-pcloud-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["pcloud"]), env_s, wd, None),
         xrt_cmd_job("exp-orbital-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["orbital"]), env_s, wd, None),
         xrt_cmd_job("exp-pgm-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["pgm"]), env_s, wd, None),
         xrt_cmd_job("exp-spatial-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["spatial"]), env_s, wd, None),
         xrt_cmd_job("exp-nbody-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["nbody"]), env_s, wd, None),
         xrt_cmd_job("exp-cone-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["cone"]), env_s, wd, None),
+        xrt_cmd_job("exp-sdp-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sdp"]), env_s, wd, None),
         xrt_cmd_job("exp-ann-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ann"]), env_s, wd, None),
         xrt_cmd_job("exp-ddg-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ddg"]), env_s, wd, None),
         xrt_cmd_job("exp-binfmt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["binfmt"]), env_s, wd, None),
@@ -3063,6 +3114,7 @@ def xrt_wave1_exp_jobs_b(repo, env_s, wd):
         xrt_cmd_job("exp-sparse-direct-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["sparse_direct"]), env_s, wd, None),
         xrt_cmd_job("exp-multigrid-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["multigrid"]), env_s, wd, None),
         xrt_cmd_job("exp-stiff-dae-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["stiff_dae"]), env_s, wd, None),
+        xrt_cmd_job("exp-nlp-opt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["nlp_opt"]), env_s, wd, None),
         xrt_cmd_job("exp-fem-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["fem"]), env_s, wd, None),
         xrt_cmd_job("exp-raytrace-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["raytrace"]), env_s, wd, None),
         xrt_cmd_job("exp-vision-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["vision"]), env_s, wd, None),
@@ -3081,7 +3133,9 @@ def xrt_wave1_exp_jobs_b(repo, env_s, wd):
         xrt_cmd_job("exp-control-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["control"]), env_s, wd, None),
         xrt_cmd_job("exp-wavelet-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["wavelet"]), env_s, wd, None),
         xrt_cmd_job("exp-stoch-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["stoch"]), env_s, wd, None),
-        xrt_cmd_job("exp-quantum-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["quantum"]), env_s, wd, None)
+        xrt_cmd_job("exp-quantum-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["quantum"]), env_s, wd, None),
+        xrt_cmd_job("exp-netflow-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["netflow"]), env_s, wd, None),
+        xrt_cmd_job("exp-textidx-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["textidx"]), env_s, wd, None)
     ]
 
 # Build Wave 1 jobs for the exp-* package, scripting, and library suites in deterministic order.
