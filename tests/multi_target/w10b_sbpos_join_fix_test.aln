@@ -4,8 +4,8 @@
 ;;;   and verifies soundness on mixed fixnum/boxed joins and loops.
 ;;;   Checks objdump disassembly, alien-ir-verify, x86-64 (O1, O2, GC64K), and AArch64 QEMU.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Count non-overlapping occurrences of `needle` in `hay`.
 (def- w10b-count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64

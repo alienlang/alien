@@ -13,17 +13,17 @@
 ;;;              hidden / codebook-0 logits / code-predictor codebook 1..15 logits, Code2Wav waveform SNR on identical
 ;;;              codes, and real-model CUDA Graph == eager.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.qwen3_tts_serve :as tts)
-(import exp.sjson :as sj)
-(import exp.ml.qwen3_omni_enc :as oe)
-(import exp.ml.qwen3_omni_serve :as om)
-(import exp.ml.qwen3_omni_talker :as ot)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.math_pure :as mp)
+(import ml.qwen3_tts_serve :as tts)
+(import sjson :as sj)
+(import ml.qwen3_omni_enc :as oe)
+(import ml.qwen3_omni_serve :as om)
+(import ml.qwen3_omni_talker :as ot)
 
 ;; Asserts cond-ok, printing PASS or raising on failure.
 (def check! ((name str) (cond-ok bool)) -> bool !io

@@ -87,7 +87,7 @@ static bool g_ffi_ctx_swapped = false;
 /* Set when the current call could not bind the session context (only destroy and stats continue then). */
 static bool g_ffi_bind_failed = false;
 /* Session ids stop at 2^59 - 1, so an id and its handle token (a salt below 2^47 XOR id << 1) both stay below
- * 2^60 and fit an Alien fixnum (lib/exp/ml/runtime_ffi.aln holds them as i64), and ids never wrap to 0. */
+ * 2^60 and fit an Alien fixnum (lib/ml/runtime_ffi.aln holds them as i64), and ids never wrap to 0. */
 #define FFI_SESSION_ID_MAX ((UINT64_C(1) << 59) - 1)
 /* Process-wide count of DLPack descriptors whose deleter has not run yet. */
 static _Atomic int64_t g_ffi_dl_live = 0;

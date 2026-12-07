@@ -1,4 +1,4 @@
-;;; tests/db/pager_chaos_test.aln -- exp.db.pager crash-recovery, corruption and eviction torture suite
+;;; tests/db/pager_chaos_test.aln -- db.pager crash-recovery, corruption and eviction torture suite
 ;;; Run with: build/alien --lib-dir lib [-O1|-O2|--gc-size 65536] --file tests/db/pager_chaos_test.aln --run main
 ;;; 1. Torn page writes: every leaf page of pager.db has its second half overwritten after a crash; WAL page images
 ;;;    (full-page-write after the checkpoint) repair them all. A torn page with no WAL image fails closed (PG-ERR-CRC).
@@ -23,7 +23,7 @@
 ;;;    out-of-range meta fields are PG-ERR-CORRUPT.
 ;;; Every disk path lives in a mktemp -d scratch directory that is removed afterwards (in-storage-scratch).
 
-(import exp.db.pager :as pg)
+(import db.pager :as pg)
 
 ;; Write one line to stdout.
 (def- say ((s str)) -> bool !io
@@ -742,7 +742,7 @@
 
 ;; Run all chaos suites; raises on any failure.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((_h (say "exp.db.pager chaos: torn pages, bit flips, WAL damage, 8-frame torture, meta fallback"))
+  (let* ((_h (say "db.pager chaos: torn pages, bit flips, WAL damage, 8-frame torture, meta fallback"))
          (a (in-storage-scratch "torn" torn-page-suite))
          (b (in-storage-scratch "flip" bitflip-suite))
          (c (in-storage-scratch "wal" wal-suite))

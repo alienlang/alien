@@ -1,4 +1,4 @@
-// bench/scicomp/baseline.go -- Go baseline for the exp.sparse / exp.ode / exp.interp benchmark.
+// bench/scicomp/baseline.go -- Go baseline for the sparse / ode / interp benchmark.
 // Build: go build -o baseline_go baseline.go
 // Usage: ./baseline_go <workload> <reps>
 // Mirrors bench/scicomp/baseline.c and bench_scicomp.aln (same inputs, algorithms and checksums).

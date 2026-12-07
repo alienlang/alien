@@ -1,6 +1,6 @@
 ;; regress: modes=o1,o2,gc64k,eval
 ;; sys-exec and proc-spawn with more than 256 argv entries (Opus-Rev1 R85). The runtime copied argv into a fixed
-;; 257-slot stack array and raised "Index out of bounds" from the 257th entry on, so a program (and exp.sh exec-cmd or
+;; 257-slot stack array and raised "Index out of bounds" from the 257th entry on, so a program (and sh exec-cmd or
 ;; exec-env, whose env pairs become /usr/bin/env arguments) could pass at most 255 arguments. Any argv of up to 1048576
 ;; entries now reaches execve (a kernel E2BIG still exits 127 with the usual stderr text), more raise a clean error,
 ;; and NUL, non-string and improper-tail errors past entry 256 match the short-list ones.

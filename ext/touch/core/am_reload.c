@@ -1,6 +1,6 @@
 /*
  * ext/touch/core/am_reload.c -- Dev-only mutual HMAC-SHA256 hot-reload
- * handshake and transactional code + State migration (EXP-TOUCH 5.3).
+ * handshake and transactional code + State migration (TOUCH 5.3).
  *
  * Compiled out completely with -DALIEN_TOUCH_RELEASE (zero reload symbols).
  *

@@ -4,19 +4,19 @@
 ;;; Run from repo root:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m13_spec_decode_perf_r16_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.sampling :as samp)
-(import exp.ml.hf_llama :as llama)
-(import exp.ml.hf_gpt2 :as gpt2)
-(import exp.ml.kv_pager :as kp)
-(import exp.ml.infer_model :as mdl)
-(import exp.ml.infer_engine :as eng)
-(import exp.ml.static_plan :as sp)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.sampling :as samp)
+(import ml.hf_llama :as llama)
+(import ml.hf_gpt2 :as gpt2)
+(import ml.kv_pager :as kp)
+(import ml.infer_model :as mdl)
+(import ml.infer_engine :as eng)
+(import ml.static_plan :as sp)
 
 ;; Unwraps (ok . val) or raises with label.
 (def- assert-ok ((label str) (r any)) -> any

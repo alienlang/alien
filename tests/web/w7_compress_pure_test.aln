@@ -1,13 +1,13 @@
 ;;; Native pure conformance for response compression policies and representation selection.
 (import result :as res)
-(import exp.compress_bytes :as b)
-(import exp.web.types :as wt)
-(import exp.web.router :as wr)
-(import exp.web.mw :as mw)
-(import exp.web.http_cond :as hc)
-(import exp.web.compress_core :as cc)
-(import exp.web.conditional :as cnd)
-(import exp.web.compress :as cmp)
+(import compress_bytes :as b)
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.mw :as mw)
+(import web.http_cond :as hc)
+(import web.compress_core :as cc)
+(import web.conditional :as cnd)
+(import web.compress :as cmp)
 
 ;; Fail with a useful label without granting the test IO capabilities.
 (def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))

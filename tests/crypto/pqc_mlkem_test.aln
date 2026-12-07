@@ -1,5 +1,5 @@
-;;; tests/crypto/pqc_mlkem_test.aln -- Pure regression suite for exp.crypto_sha3, exp.crypto_mlkem_ntt and
-;;; exp.crypto_mlkem (FIPS 202, FIPS 203, X25519MLKEM768 and mlkem768x25519-sha256).
+;;; tests/crypto/pqc_mlkem_test.aln -- Pure regression suite for crypto_sha3, crypto_mlkem_ntt and
+;;; crypto_mlkem (FIPS 202, FIPS 203, X25519MLKEM768 and mlkem768x25519-sha256).
 ;;;
 ;;; Runs with `--strict-types --caps none` at -O1, -O2, GC64K and on aarch64-linux (qemu-aarch64):
 ;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/crypto/pqc_mlkem_test.aln --run main
@@ -9,10 +9,10 @@
 ;;; rejection, input validation and the hybrid combiners. `rpc` is the pure request handler that
 ;;; tests/crypto/diff_pqc_openssl.py drives for live differential runs against OpenSSL.
 
-(import exp.crypto :as c)
-(import exp.crypto_sha3 :as s3)
-(import exp.crypto_mlkem_ntt :as n)
-(import exp.crypto_mlkem :as k)
+(import crypto :as c)
+(import crypto_sha3 :as s3)
+(import crypto_mlkem_ntt :as n)
+(import crypto_mlkem :as k)
 (import result :as res)
 
 ;; ---------------------------------------------------------------------------

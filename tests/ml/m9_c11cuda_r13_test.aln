@@ -24,19 +24,19 @@
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m9_c11cuda_r13_test.aln --run main
 ;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/m9_c11cuda_r13_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.runtime :as rt)
-(import exp.ml.runtime_build :as rb)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.cuda_ops :as cops)
-(import exp.ml.ptx_emit :as ptx)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
+(import ml.exec_rt :as xrt)
+(import ml.gpu_ir :as ir)
+(import ml.cuda_ops :as cops)
+(import ml.ptx_emit :as ptx)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, packing, and transfer helpers

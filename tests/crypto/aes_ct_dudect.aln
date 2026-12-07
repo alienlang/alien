@@ -1,12 +1,12 @@
-;;; tests/crypto/aes_ct_dudect.aln -- dudect-style Welch t-test timing sanity for exp.crypto_aes_ct
+;;; tests/crypto/aes_ct_dudect.aln -- dudect-style Welch t-test timing sanity for crypto_aes_ct
 ;;;
 ;;;   build/alien --strict-types --lib-dir lib -O2 --file tests/crypto/aes_ct_dudect.aln --run dudect
 ;;;
 ;;; Split out of tests/crypto/aes_ct_test.aln so that suite stays pure (--caps none); this harness needs !io
 ;;; for sys-time-ns. It prints DUDECT_AES_OK, DUDECT_AES_LEAK_SUSPECTED or DUDECT_AES_INCONCLUSIVE.
 
-(import exp.crypto_aes_ct :as aes)
-(import exp.crypto :as c)
+(import crypto_aes_ct :as aes)
+(import crypto :as c)
 (import result :as res)
 
 ;; Decode a hex fixture, aborting only on malformed test input.

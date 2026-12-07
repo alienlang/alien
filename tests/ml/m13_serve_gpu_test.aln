@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/m13_serve_gpu_test.aln -- GPU RecSys Serving v3 (lib/exp/ml/serve_gpu.aln) gates.
+;;; tests/ml/m13_serve_gpu_test.aln -- GPU RecSys Serving v3 (lib/ml/serve_gpu.aln) gates.
 ;;;
 ;;;   0. Pure: bucket routing, fused-CSR packing (wire == parsed bytes, shifted offsets, empty padded bags),
 ;;;      HSTU jagged packing, plan legalization (CONCAT2 / REDUCE_AXIS / row broadcast / TBE_QUANT_FWD),
-;;;      bf16 rounding vs exp.ml.bin_codec, PLAN_INFO parsing and zero `!dyn` in serve_gpu.aln.
+;;;      bf16 rounding vs ml.bin_codec, PLAN_INFO parsing and zero `!dyn` in serve_gpu.aln.
 ;;;   1. CPU daemon: DLRM / DCNv2 / MMoE engines match the offline pure-Alien references; every bucket and the
 ;;;      unaligned batches B = 3, 17, 50 match the single-item runs (padding never leaks into real rows); tables
 ;;;      uploaded in daemon-assembled chunks (the > 128 MiB path, every table engine incl. INT4) serve bit-identical
@@ -29,18 +29,18 @@
 ;;; SKIP; the physical gate is skipped only without a visible device (or with --no-gpu) and --require-gpu makes the
 ;;; absence a FAIL too.
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.tensor :as ten)
-(import exp.ml.recsys :as rec)
-(import exp.ml.recsys_models :as rm)
-(import exp.ml.data :as mdata)
-(import exp.ml.ckpt :as ckpt)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.serve_gpu :as sg)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.tensor :as ten)
+(import ml.recsys :as rec)
+(import ml.recsys_models :as rm)
+(import ml.data :as mdata)
+(import ml.ckpt :as ckpt)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.recsys_serve :as rs)
+(import ml.serve_gpu :as sg)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions
@@ -414,7 +414,7 @@
          (bf (sg/f32-raw-to-bf16 raw)))
     (check "bf16 matches bin_codec RNE" (bf16-match-p xs bf 0))
     (check "plan info" (equal (sg/parse-plan-info "ops=9 cgraph=1 replays=12 captures=1 arena_bytes=0") (cons 1 12)))
-    (check "zero !dyn in serve_gpu.aln code" (no-dyn-p (strx/split-lines (read-file "lib/exp/ml/serve_gpu.aln"))))
+    (check "zero !dyn in serve_gpu.aln code" (no-dyn-p (strx/split-lines (read-file "lib/ml/serve_gpu.aln"))))
     (print "  [PASS] bf16 RNE, PLAN_INFO parsing, zero !dyn")
     t))
 
@@ -854,7 +854,7 @@
 (def- build-server! ((dir str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join dir "sg_main.aln"))
          (bin (sh/path-join dir "sg_srv"))
-         (_w (write-file src (cat "(import exp.ml.serve_gpu :as sg)\n;; Server entry.\n"
+         (_w (write-file src (cat "(import ml.serve_gpu :as sg)\n;; Server entry.\n"
                                   "(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try) (sg/sg-cli-main (sys-argv)))\n")))
          (r (sh/exec-cmd (list "build/alien" "--acr" "-O1" "--lib-dir" "lib" "--file" src "--bin" bin) "")))
     (check (cat "build --acr server: " (strx/trunc (cat (at r 1) (at r 2)) 2000 "...")) (fx= 0 (at r 0)))

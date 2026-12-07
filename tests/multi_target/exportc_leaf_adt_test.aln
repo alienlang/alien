@@ -13,8 +13,8 @@
 ;;; Usage: build/alien-run --lib-dir lib tests/multi_target/exportc_leaf_adt_test.aln
 ;;; (or [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/exportc_leaf_adt_test.aln).
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Report a passing check or fail on the first distinct invariant.
 (def- adt-check ((name str) (ok bool)) -> bool !io

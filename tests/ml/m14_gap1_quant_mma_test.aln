@@ -11,12 +11,12 @@
 ;;; Without a CUDA device it prints [SKIP] and exits 0. Run from the repository root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m14_gap1_quant_mma_test.aln --run main
 
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_quant :as qnt)
-(import exp.ml.cuda_quant_w4_turbo :as w4t)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_quant :as qnt)
+(import ml.cuda_quant_w4_turbo :as w4t)
 
 ;; Unwraps an (ok . v) RPC result or fails the test with context.
 (def- must ((ctx str) (r (pair sym any))) -> any

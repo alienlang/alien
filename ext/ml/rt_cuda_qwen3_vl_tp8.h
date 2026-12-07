@@ -2,7 +2,7 @@
 #define ALIEN_ML_RT_CUDA_QWEN3_VL_TP8_H
 
 /* -------------------------------------------------------------------------
- * Wave 6: fused-expert W4 loader for the Qwen3-VL-MoE TP x EP engine (lib/exp/ml/qwen3_vl_235b_tp8.aln).
+ * Wave 6: fused-expert W4 loader for the Qwen3-VL-MoE TP x EP engine (lib/ml/qwen3_vl_235b_tp8.aln).
  *
  * Qwen3-VL-MoE checkpoints store each layer's experts as two fused, input-major 3-D tensors:
  *   ...mlp.experts.gate_up_proj [E_all, D, 2 * I_full]   (columns [0, I_full) gate, [I_full, 2 * I_full) up)

@@ -18,11 +18,11 @@
 ;;; Run from repo root:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m14_qdecode_hardening_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.gguf :as gg)
-(import exp.ml.plan_opt_rt :as pr)
+(import str :as strx)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.gguf :as gg)
+(import ml.plan_opt_rt :as pr)
 
 ;; Raises unless c holds.
 (def- check ((name str) (c bool)) -> bool

@@ -1,0 +1,532 @@
+;;; lib/dw/gpu_multi.aln -- Wave 6B Multi-GPU Sharded OLAP Engine (4-8x A100, 600M-1B+ rows)
+;;; Coordinates 1..8 independent `DwGpuCtx` device sessions using 2-phase Async CUDA Fan-Out -> Sync/Collect:
+;;;   - Phase 1: Launches verified PTX kernels asynchronously across GPUs 0..G-1 (overlapping all GPUs at 100% HBM BW)
+;;;   - Phase 2: Synchronizes and reduces partials in deterministic ascending 0..G-1 order
+;;;   - Fail-closed rollback if any GPU fails to open, allocate, or launch (frees all temp VRAM handles on all paths)
+;;;   - Supports Multi-GPU Q6, Q1, 100K-group f32 atomic GROUP BY, Open-Addressing Broadcast Hash-Join,
+;;;     and Exact 4-Pass Multi-GPU Radix Histogram + Threshold Top-K over 1,000,000,000+ rows
+
+(module dw.gpu_multi
+  (export
+    DwMultiGpuCluster dwmultigpucluster-ngpus dwmultigpucluster-ctxs
+    DwMultiGpuShard dwmultigpushard-dev-id dwmultigpushard-row-offset dwmultigpushard-nrows
+    dwmultigpushard-sd dwmultigpushard-qty dwmultigpushard-rf dwmultigpushard-ls
+    dwmultigpushard-fk dwmultigpushard-gkey dwmultigpushard-ep dwmultigpushard-disc dwmultigpushard-fv
+    dw-mgpu-open dw-mgpu-close
+    dw-mgpu-synth-one-shard dw-mgpu-synth-shards dw-mgpu-free-shards
+    dw-mgpu-q6-exec dw-mgpu-q1-exec dw-mgpu-group-sum-f32-exec
+    dw-mgpu-hash-join-agg-exec dw-mgpu-radix-topn-i32-exec)
+
+  (import result :as res)
+  (import dw.schema :as s)
+  (import dw.gpu_exec :as ge)
+
+  ;; Handle to a live multi-GPU OLAP cluster holding `ngpus` independent per-device contexts.
+  (struct DwMultiGpuCluster
+    (ngpus i64)
+    (ctxs (pvec ge/DwGpuCtx)))
+
+  ;; Per-GPU VRAM shard holding `nrows` rows starting at global `row-offset`.
+  (struct DwMultiGpuShard
+    (ctx ge/DwGpuCtx)
+    (dev-id i64)
+    (row-offset i64)
+    (nrows i64)
+    (sd ge/DwGpuCol)
+    (qty ge/DwGpuCol)
+    (rf ge/DwGpuCol)
+    (ls ge/DwGpuCol)
+    (fk ge/DwGpuCol)
+    (gkey ge/DwGpuCol)
+    (ep ge/DwGpuCol)
+    (disc ge/DwGpuCol)
+    (fv ge/DwGpuCol))
+
+  ;; Close all GPU contexts in ctxs[i..n), recording the first error if any.
+  (def- close-ctxs-lp ((ctxs (pvec ge/DwGpuCtx)) (i i64) (n i64) (err (? s/DwErr)))
+                      -> (res/Result bool s/DwErr) (!io !net !exec !try)
+    (if (fx>= i n)
+      (if (null err) (res/Ok t) (res/Err err))
+      (match (ge/dw-gpu-close (pvec-ref ctxs i))
+        ((res/Ok _) (close-ctxs-lp ctxs (fx+ i 1) n err))
+        ((res/Err e) (close-ctxs-lp ctxs (fx+ i 1) n (if (null err) e err))))))
+
+  ;; Sequentially open devices dev-ids[i..n), rolling back all previously opened GPUs on error.
+  (def- open-ctxs-lp ((rt-bin str) (backend str) (dev-ids (pvec i64)) (grid-blocks i64)
+                      (i i64) (n i64) (acc (pvec ge/DwGpuCtx)))
+                     -> (res/Result (pvec ge/DwGpuCtx) s/DwErr) (!io !fs !fs-ro !net !exec !try)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((did (pvec-ref dev-ids i)))
+        (match (ge/dw-gpu-open rt-bin backend did grid-blocks)
+          ((res/Err e)
+           (let ((_rb (close-ctxs-lp acc 0 (pvec-len acc) nil)))
+             (res/Err e)))
+          ((res/Ok ctx) (open-ctxs-lp rt-bin backend dev-ids grid-blocks (fx+ i 1) n (pvec-push acc ctx)))))))
+
+  ;; Open a multi-GPU cluster across `dev-ids` (1..8 devices) with fail-closed rollback on failure.
+  (def dw-mgpu-open ((rt-bin str) (backend str) (dev-ids (pvec i64)) (grid-blocks i64))
+                    -> (res/Result DwMultiGpuCluster s/DwErr) (!io !fs !fs-ro !net !exec !try)
+    (let ((ng (pvec-len dev-ids)))
+      (if (or (fx<= ng 0) (fx> ng 8))
+        (res/Err (s/DwErrInvalidArg "dw-mgpu-open: device count must be in 1..8"))
+        (match (open-ctxs-lp rt-bin backend dev-ids grid-blocks 0 ng (pvec-empty))
+          ((res/Err e) (res/Err e))
+          ((res/Ok ctxs) (res/Ok (make-dwmultigpucluster ng ctxs)))))))
+
+  ;; Close all GPU device contexts in the cluster, propagating any teardown error.
+  (def dw-mgpu-close ((cl DwMultiGpuCluster)) -> (res/Result bool s/DwErr) (!io !net !exec !try)
+    (let ((ctxs (dwmultigpucluster-ctxs cl)))
+      (close-ctxs-lp ctxs 0 (pvec-len ctxs) nil)))
+
+  ;; Allocate 9 VRAM columns and launch async shard synthesizer on one GPU.
+  (def- alloc-launch-shard ((ctx ge/DwGpuCtx) (row-offset i64) (nrows i64))
+                           -> (res/Result DwMultiGpuShard s/DwErr) (!io !fs !net !try)
+    (match (ge/dw-gpu-alloc-i32 ctx nrows)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sd)
+       (match (ge/dw-gpu-alloc-i32 ctx nrows)
+         ((res/Err e) (progn (ge/dw-gpu-free ctx sd) (res/Err e)))
+         ((res/Ok qty)
+          (match (ge/dw-gpu-alloc-i32 ctx nrows)
+            ((res/Err e) (progn (ge/dw-gpu-free ctx sd) (ge/dw-gpu-free ctx qty) (res/Err e)))
+            ((res/Ok rf)
+             (match (ge/dw-gpu-alloc-i32 ctx nrows)
+               ((res/Err e) (progn (ge/dw-gpu-free ctx sd) (ge/dw-gpu-free ctx qty) (ge/dw-gpu-free ctx rf) (res/Err e)))
+               ((res/Ok ls)
+                (match (ge/dw-gpu-alloc-i32 ctx nrows)
+                  ((res/Err e)
+                   (progn (ge/dw-gpu-free ctx sd) (ge/dw-gpu-free ctx qty) (ge/dw-gpu-free ctx rf)
+                          (ge/dw-gpu-free ctx ls) (res/Err e)))
+                  ((res/Ok fk)
+                   (match (ge/dw-gpu-alloc-i32 ctx nrows)
+                     ((res/Err e)
+                      (progn (ge/dw-gpu-free ctx sd) (ge/dw-gpu-free ctx qty) (ge/dw-gpu-free ctx rf)
+                             (ge/dw-gpu-free ctx ls) (ge/dw-gpu-free ctx fk) (res/Err e)))
+                     ((res/Ok gkey)
+                      (match (ge/dw-gpu-alloc-f64 ctx nrows)
+                        ((res/Err e)
+                         (progn (ge/dw-gpu-free ctx sd) (ge/dw-gpu-free ctx qty) (ge/dw-gpu-free ctx rf)
+                                (ge/dw-gpu-free ctx ls) (ge/dw-gpu-free ctx fk) (ge/dw-gpu-free ctx gkey) (res/Err e)))
+                        ((res/Ok ep)
+                         (match (ge/dw-gpu-alloc-f64 ctx nrows)
+                           ((res/Err e)
+                            (progn (ge/dw-gpu-free ctx sd) (ge/dw-gpu-free ctx qty) (ge/dw-gpu-free ctx rf)
+                                   (ge/dw-gpu-free ctx ls) (ge/dw-gpu-free ctx fk) (ge/dw-gpu-free ctx gkey)
+                                   (ge/dw-gpu-free ctx ep) (res/Err e)))
+                           ((res/Ok disc)
+                            (match (ge/dw-gpu-alloc-f32 ctx nrows)
+                              ((res/Err e)
+                               (progn (ge/dw-gpu-free ctx sd) (ge/dw-gpu-free ctx qty) (ge/dw-gpu-free ctx rf)
+                                      (ge/dw-gpu-free ctx ls) (ge/dw-gpu-free ctx fk) (ge/dw-gpu-free ctx gkey)
+                                      (ge/dw-gpu-free ctx ep) (ge/dw-gpu-free ctx disc) (res/Err e)))
+                              ((res/Ok fv)
+                               (let ((sh (make-dwmultigpushard ctx (ge/dwgpuctx-dev-id ctx) row-offset nrows
+                                                               sd qty rf ls fk gkey ep disc fv)))
+                                 (match (ge/dw-gpu-synth-shard-launch ctx sd qty rf ls fk gkey ep disc fv nrows row-offset)
+                                   ((res/Err e) (progn (free-one-shard sh) (res/Err e)))
+                                   ((res/Ok _) (res/Ok sh)))))))))))))))))))))))
+
+  ;; Free all 9 VRAM column buffers owned by one shard.
+  (def- free-one-shard ((sh DwMultiGpuShard)) -> bool (!io !net !try)
+    (let ((ctx (dwmultigpushard-ctx sh)))
+      (ge/dw-gpu-free ctx (dwmultigpushard-sd sh))
+      (ge/dw-gpu-free ctx (dwmultigpushard-qty sh))
+      (ge/dw-gpu-free ctx (dwmultigpushard-rf sh))
+      (ge/dw-gpu-free ctx (dwmultigpushard-ls sh))
+      (ge/dw-gpu-free ctx (dwmultigpushard-fk sh))
+      (ge/dw-gpu-free ctx (dwmultigpushard-gkey sh))
+      (ge/dw-gpu-free ctx (dwmultigpushard-ep sh))
+      (ge/dw-gpu-free ctx (dwmultigpushard-disc sh))
+      (ge/dw-gpu-free ctx (dwmultigpushard-fv sh))
+      t))
+
+  ;; Loop allocating and asynchronously launching shard synthesis on GPUs [g..ng).
+  (def- synth-launch-lp ((ctxs (pvec ge/DwGpuCtx)) (g i64) (ng i64) (base i64) (rem i64)
+                         (acc (pvec DwMultiGpuShard)))
+                        -> (res/Result (pvec DwMultiGpuShard) s/DwErr) (!io !fs !net !try)
+    (if (fx>= g ng)
+      (res/Ok acc)
+      (let* ((off (fx+ (fx* g base) (if (fx< g rem) g rem)))
+             (nr (fx+ base (if (fx< g rem) 1 0))))
+        (match (alloc-launch-shard (pvec-ref ctxs g) off nr)
+          ((res/Err e) (progn (dw-mgpu-free-shards acc) (res/Err e)))
+          ((res/Ok sh) (synth-launch-lp ctxs (fx+ g 1) ng base rem (pvec-push acc sh)))))))
+
+  ;; Synchronize all GPUs after async shard synthesis.
+  (def- sync-shards-lp ((shards (pvec DwMultiGpuShard)) (i i64) (n i64)) -> (res/Result bool s/DwErr) (!io !net !try)
+    (if (fx>= i n)
+      (res/Ok t)
+      (match (ge/dw-gpu-sync (dwmultigpushard-ctx (pvec-ref shards i)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (sync-shards-lp shards (fx+ i 1) n)))))
+
+  ;; Allocate, synthesize, and sync one GPU shard [row-offset .. row-offset + nrows) in VRAM.
+  (def dw-mgpu-synth-one-shard ((ctx ge/DwGpuCtx) (row-offset i64) (nrows i64))
+                               -> (res/Result DwMultiGpuShard s/DwErr) (!io !fs !net !try)
+    (match (alloc-launch-shard ctx row-offset nrows)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sh)
+       (match (ge/dw-gpu-sync ctx)
+         ((res/Err e) (progn (free-one-shard sh) (res/Err e)))
+         ((res/Ok _) (res/Ok sh))))))
+
+  ;; Synthesize `total-rows` evenly sharded across all GPUs in hardware-overlapped VRAM parallel.
+  (def dw-mgpu-synth-shards ((cl DwMultiGpuCluster) (total-rows i64))
+                            -> (res/Result (pvec DwMultiGpuShard) s/DwErr) (!io !fs !net !try)
+    (let ((ng (dwmultigpucluster-ngpus cl)))
+      (if (or (fx<= total-rows 0) (fx> (fx/ (fx+ total-rows (fx- ng 1)) ng) 250000000))
+        (res/Err (s/DwErrInvalidArg "dw-mgpu-synth-shards: per-GPU shard size must be in 1..250000000"))
+        (let ((base (fx/ total-rows ng))
+              (rem (fxmod total-rows ng)))
+          (match (synth-launch-lp (dwmultigpucluster-ctxs cl) 0 ng base rem (pvec-empty))
+            ((res/Err e) (res/Err e))
+            ((res/Ok shs)
+             (match (sync-shards-lp shs 0 ng)
+               ((res/Err e) (progn (dw-mgpu-free-shards shs) (res/Err e)))
+               ((res/Ok _) (res/Ok shs)))))))))
+
+  ;; Free all VRAM buffers across every shard in the multi-GPU table.
+  (def dw-mgpu-free-shards ((shards (pvec DwMultiGpuShard))) -> bool (!io !net !try)
+    (free-shards-lp shards 0 (pvec-len shards)))
+
+  ;; Loop freeing shards[i..n) after best-effort synchronizing each GPU context (prevents in-flight use-after-free).
+  (def- free-shards-lp ((shards (pvec DwMultiGpuShard)) (i i64) (n i64)) -> bool (!io !net !try)
+    (if (fx>= i n)
+      t
+      (let ((sh (pvec-ref shards i)))
+        (ge/dw-gpu-sync (dwmultigpushard-ctx sh))
+        (free-one-shard sh)
+        (free-shards-lp shards (fx+ i 1) n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Multi-GPU Async Fan-Out Q6, Q1, 100K-Group GROUP BY, and Open-Addressing Hash-Join
+  ;; ---------------------------------------------------------------------------
+
+  ;; Fan-out launch Q6 on shards[i..n), draining already-launched GPUs on partial failure.
+  (def- q6-launch-lp ((shards (pvec DwMultiGpuShard)) (i i64) (n i64)
+                      (sd-lo i64) (sd-hi i64) (qty-hi i64) (d-lo f64) (d-hi f64)
+                      (flags (pvec bool))) -> (res/Result (pvec bool) s/DwErr) (!io !fs-ro !net !try)
+    (if (fx>= i n)
+      (res/Ok flags)
+      (let ((sh (pvec-ref shards i)))
+        (match (ge/dw-gpu-q6-launch (dwmultigpushard-ctx sh) (dwmultigpushard-sd sh)
+                 (dwmultigpushard-qty sh) (dwmultigpushard-ep sh) (dwmultigpushard-disc sh)
+                 (dwmultigpushard-nrows sh) sd-lo sd-hi qty-hi d-lo d-hi)
+          ((res/Err e)
+           (let ((_dr (q6-collect-lp shards flags 0 (pvec-len flags) 0.0 nil)))
+             (res/Err e)))
+          ((res/Ok fl) (q6-launch-lp shards (fx+ i 1) n sd-lo sd-hi qty-hi d-lo d-hi (pvec-push flags fl)))))))
+
+  ;; Collect & sum Q6/hash-join results in ascending order 0..n-1, draining ALL GPUs even on error.
+  (def- q6-collect-lp ((shards (pvec DwMultiGpuShard)) (flags (pvec bool)) (i i64) (n i64)
+                       (acc f64) (err (? s/DwErr))) -> (res/Result f64 s/DwErr) (!io !fs-ro !net !try)
+    (if (fx>= i n)
+      (if (null err) (res/Ok acc) (res/Err err))
+      (match (ge/dw-gpu-q6-collect (dwmultigpushard-ctx (pvec-ref shards i)) (pvec-ref flags i))
+        ((res/Err e) (q6-collect-lp shards flags (fx+ i 1) n acc (if (null err) e err)))
+        ((res/Ok v) (q6-collect-lp shards flags (fx+ i 1) n (f64+ acc v) err)))))
+
+  ;; Execute multi-GPU fused TPC-H Q6 overlapping all GPUs simultaneously (deterministic ascending sum).
+  (def dw-mgpu-q6-exec ((shards (pvec DwMultiGpuShard)) (sd-lo i64) (sd-hi i64) (qty-hi i64)
+                        (d-lo f64) (d-hi f64)) -> (res/Result f64 s/DwErr) (!io !fs-ro !net !try)
+    (let ((ng (pvec-len shards)))
+      (match (q6-launch-lp shards 0 ng sd-lo sd-hi qty-hi d-lo d-hi (pvec-empty))
+        ((res/Err e) (res/Err e))
+        ((res/Ok flags) (q6-collect-lp shards flags 0 ng 0.0 nil)))))
+
+  ;; Fan-out launch Q1 on shards[i..n), draining already-launched GPUs on partial failure.
+  (def- q1-launch-lp ((shards (pvec DwMultiGpuShard)) (i i64) (n i64) (sd-hi i64) (flags (pvec bool)))
+                     -> (res/Result (pvec bool) s/DwErr) (!io !fs-ro !net !try)
+    (if (fx>= i n)
+      (res/Ok flags)
+      (let ((sh (pvec-ref shards i)))
+        (match (ge/dw-gpu-q1-launch (dwmultigpushard-ctx sh) (dwmultigpushard-sd sh)
+                 (dwmultigpushard-rf sh) (dwmultigpushard-ls sh) (dwmultigpushard-ep sh)
+                 (dwmultigpushard-disc sh) (dwmultigpushard-nrows sh) sd-hi)
+          ((res/Err e)
+           (let ((_dr (q1-collect-lp shards flags 0 (pvec-len flags) (i64-vec-make 6 0) (f64-vec-make 6 0.0) nil)))
+             (res/Err e)))
+          ((res/Ok fl) (q1-launch-lp shards (fx+ i 1) n sd-hi (pvec-push flags fl)))))))
+
+  ;; Collect & merge Q1 6-bucket partials in ascending order 0..n-1, draining ALL GPUs even on error.
+  (def- q1-collect-lp ((shards (pvec DwMultiGpuShard)) (flags (pvec bool)) (i i64) (n i64)
+                       (oc !i64-vec) (orv !f64-vec) (err (? s/DwErr)))
+                      -> (res/Result (pair i64-vec f64-vec) s/DwErr) (!io !fs-ro !net !try)
+    (if (fx>= i n)
+      (if (null err) (res/Ok (cons oc orv)) (res/Err err))
+      (match (ge/dw-gpu-q1-collect (dwmultigpushard-ctx (pvec-ref shards i)) (pvec-ref flags i))
+        ((res/Err e) (q1-collect-lp shards flags (fx+ i 1) n oc orv (if (null err) e err)))
+        ((res/Ok pr)
+         (let* ((c (car pr)) (r (cdr pr))
+                (c0 (fx+ (i64-vec-ref oc 0) (i64-vec-ref c 0)))
+                (c1 (fx+ (i64-vec-ref oc 1) (i64-vec-ref c 1)))
+                (c2 (fx+ (i64-vec-ref oc 2) (i64-vec-ref c 2)))
+                (c3 (fx+ (i64-vec-ref oc 3) (i64-vec-ref c 3)))
+                (c4 (fx+ (i64-vec-ref oc 4) (i64-vec-ref c 4)))
+                (c5 (fx+ (i64-vec-ref oc 5) (i64-vec-ref c 5)))
+                (r0 (f64+ (f64-vec-ref orv 0) (f64-vec-ref r 0)))
+                (r1 (f64+ (f64-vec-ref orv 1) (f64-vec-ref r 1)))
+                (r2 (f64+ (f64-vec-ref orv 2) (f64-vec-ref r 2)))
+                (r3 (f64+ (f64-vec-ref orv 3) (f64-vec-ref r 3)))
+                (r4 (f64+ (f64-vec-ref orv 4) (f64-vec-ref r 4)))
+                (r5 (f64+ (f64-vec-ref orv 5) (f64-vec-ref r 5))))
+           (q1-collect-lp shards flags (fx+ i 1) n
+             (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set oc 0 c0) 1 c1) 2 c2) 3 c3) 4 c4) 5 c5)
+             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set orv 0 r0) 1 r1) 2 r2) 3 r3) 4 r4) 5 r5)
+             err))))))
+
+  ;; Execute multi-GPU fused TPC-H Q1 6-bucket GROUP BY overlapping all GPUs simultaneously.
+  (def dw-mgpu-q1-exec ((shards (pvec DwMultiGpuShard)) (sd-hi i64))
+                       -> (res/Result (pair i64-vec f64-vec) s/DwErr) (!io !fs-ro !net !try)
+    (let ((ng (pvec-len shards)))
+      (match (q1-launch-lp shards 0 ng sd-hi (pvec-empty))
+        ((res/Err e) (res/Err e))
+        ((res/Ok flags) (q1-collect-lp shards flags 0 ng (i64-vec-make 6 0) (f64-vec-make 6 0.0) nil)))))
+
+  ;; Add f32-vec src[i..n) into mutable f64-vec dst[i..n).
+  (def- add-f32-into-f64 ((src f32-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (add-f32-into-f64 src (fx+ i 1) n (f64-vec-set dst i (f64+ (f64-vec-ref dst i) (f32-vec-ref src i))))))
+
+  ;; Fan-out launch 100K-group f32 atomic GROUP BY across shards[i..n), draining handles on failure.
+  (def- grp-launch-lp ((shards (pvec DwMultiGpuShard)) (i i64) (n i64) (n-groups i64) (hs (pvec i64)))
+                      -> (res/Result (pvec i64) s/DwErr) (!io !fs-ro !net !try)
+    (if (fx>= i n)
+      (res/Ok hs)
+      (let ((sh (pvec-ref shards i)))
+        (match (ge/dw-gpu-group-sum-f32-launch (dwmultigpushard-ctx sh)
+                 (dwmultigpushard-gkey sh) (dwmultigpushard-fv sh) (dwmultigpushard-nrows sh) n-groups)
+          ((res/Err e)
+           (let ((_dr (grp-collect-lp shards hs 0 (pvec-len hs) n-groups (f64-vec-make n-groups 0.0) nil)))
+             (res/Err e)))
+          ((res/Ok h) (grp-launch-lp shards (fx+ i 1) n n-groups (pvec-push hs h)))))))
+
+  ;; Collect, merge, and free ALL temp group buffers from shards[i..n), propagating the first error.
+  (def- grp-collect-lp ((shards (pvec DwMultiGpuShard)) (hs (pvec i64)) (i i64) (n i64) (n-groups i64)
+                        (acc !f64-vec) (err (? s/DwErr))) -> (res/Result f64-vec s/DwErr) (!io !fs-ro !net !try)
+    (if (fx>= i n)
+      (if (null err) (res/Ok acc) (res/Err err))
+      (match (ge/dw-gpu-group-sum-f32-collect (dwmultigpushard-ctx (pvec-ref shards i)) (pvec-ref hs i) n-groups)
+        ((res/Err e) (grp-collect-lp shards hs (fx+ i 1) n n-groups acc (if (null err) e err)))
+        ((res/Ok fv)
+         (if (fx< (f32-vec-len fv) n-groups)
+           (grp-collect-lp shards hs (fx+ i 1) n n-groups acc
+                           (if (null err) (s/DwErrIo "dw-mgpu-group-sum-f32: short download") err))
+           (grp-collect-lp shards hs (fx+ i 1) n n-groups (add-f32-into-f64 fv 0 n-groups acc) err))))))
+
+  ;; Execute multi-GPU high-cardinality GROUP BY gkey SUM(fv) overlapping all GPUs simultaneously.
+  (def dw-mgpu-group-sum-f32-exec ((shards (pvec DwMultiGpuShard)) (n-groups i64))
+                                  -> (res/Result f64-vec s/DwErr) (!io !fs-ro !net !try)
+    (if (or (fx<= n-groups 0) (fx> n-groups 16777216))
+      (res/Err (s/DwErrInvalidArg "dw-mgpu-group-sum-f32-exec: n-groups must be in 1..16777216"))
+      (let ((ng (pvec-len shards)))
+        (match (grp-launch-lp shards 0 ng n-groups (pvec-empty))
+          ((res/Err e) (res/Err e))
+          ((res/Ok hs) (grp-collect-lp shards hs 0 ng n-groups (f64-vec-make n-groups 0.0) nil))))))
+
+  ;; Fan-out launch open-addressing hash-join probe across shards[i..n), draining on partial failure.
+  (def- hjoin-launch-lp ((shards (pvec DwMultiGpuShard)) (hks (pvec ge/DwGpuCol)) (hms (pvec ge/DwGpuCol))
+                         (i i64) (n i64) (flags (pvec bool)))
+                        -> (res/Result (pvec bool) s/DwErr) (!io !fs-ro !net !try)
+    (if (fx>= i n)
+      (res/Ok flags)
+      (let ((sh (pvec-ref shards i)))
+        (match (ge/dw-gpu-hash-join-launch (dwmultigpushard-ctx sh) (dwmultigpushard-fk sh)
+                 (dwmultigpushard-ep sh) (dwmultigpushard-disc sh)
+                 (pvec-ref hks i) (pvec-ref hms i) (dwmultigpushard-nrows sh))
+          ((res/Err e)
+           (let ((_dr (q6-collect-lp shards flags 0 (pvec-len flags) 0.0 nil)))
+             (res/Err e)))
+          ((res/Ok fl) (hjoin-launch-lp shards hks hms (fx+ i 1) n (pvec-push flags fl)))))))
+
+  ;; Execute multi-GPU broadcast open-addressing hash-join probe + f64 revenue agg overlapping all GPUs.
+  (def dw-mgpu-hash-join-agg-exec ((shards (pvec DwMultiGpuShard))
+                                   (ht-keys-v (pvec ge/DwGpuCol)) (ht-mult-v (pvec ge/DwGpuCol)))
+                                  -> (res/Result f64 s/DwErr) (!io !fs-ro !net !try)
+    (let ((ng (pvec-len shards)))
+      (if (or (not (fx= ng (pvec-len ht-keys-v))) (not (fx= ng (pvec-len ht-mult-v))))
+        (res/Err (s/DwErrInvalidArg "dw-mgpu-hash-join-agg-exec: hash-table broadcast count mismatch"))
+        (match (hjoin-launch-lp shards ht-keys-v ht-mult-v 0 ng (pvec-empty))
+          ((res/Err e) (res/Err e))
+          ((res/Ok flags) (q6-collect-lp shards flags 0 ng 0.0 nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Exact 4-Pass Multi-GPU Radix Histogram + Threshold Top-K over 1B+ Rows
+  ;; ---------------------------------------------------------------------------
+
+  ;; Add 256-bin i32 histogram into mutable i64-vec totals (avoids 32-bit overflow across 1B rows).
+  (def- add-hist-256 ((h i32-vec) (b i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= b 256)
+      dst
+      (add-hist-256 h (fx+ b 1) (i64-vec-set dst b (fx+ (i64-vec-ref dst b) (i32-vec-ref h b))))))
+
+  ;; Fan-out launch 256-bin radix histogram across shards[i..n).
+  (def- rhist-launch-lp ((shards (pvec DwMultiGpuShard)) (i i64) (n i64)
+                         (shift i64) (lo i64) (hi i64) (hs (pvec i64)))
+                        -> (res/Result (pvec i64) s/DwErr) (!io !fs-ro !net !try)
+    (if (fx>= i n)
+      (res/Ok hs)
+      (let ((sh (pvec-ref shards i)))
+        (match (ge/dw-gpu-radix-hist-launch (dwmultigpushard-ctx sh) (dwmultigpushard-fk sh)
+                 (dwmultigpushard-nrows sh) shift lo hi)
+          ((res/Err e)
+           (let ((_dr (rhist-collect-lp shards hs 0 (pvec-len hs) (i64-vec-make 256 0) nil)))
+             (res/Err e)))
+          ((res/Ok h) (rhist-launch-lp shards (fx+ i 1) n shift lo hi (pvec-push hs h)))))))
+
+  ;; Collect, sum, and free ALL temp histogram buffers across shards[i..n).
+  (def- rhist-collect-lp ((shards (pvec DwMultiGpuShard)) (hs (pvec i64)) (i i64) (n i64)
+                          (dst !i64-vec) (err (? s/DwErr))) -> (res/Result i64-vec s/DwErr) (!io !fs-ro !net !try)
+    (if (fx>= i n)
+      (if (null err) (res/Ok dst) (res/Err err))
+      (match (ge/dw-gpu-radix-hist-collect (dwmultigpushard-ctx (pvec-ref shards i)) (pvec-ref hs i))
+        ((res/Err e) (rhist-collect-lp shards hs (fx+ i 1) n dst (if (null err) e err)))
+        ((res/Ok h)
+         (if (fx< (i32-vec-len h) 256)
+           (rhist-collect-lp shards hs (fx+ i 1) n dst (if (null err) (s/DwErrIo "short radix hist") err))
+           (rhist-collect-lp shards hs (fx+ i 1) n (add-hist-256 h 0 dst) err))))))
+
+  ;; Scan histogram descending 255..0 to find highest bucket b* where cumulative count >= rem-k.
+  (def- find-top-bucket ((hist i64-vec) (b i64) (rem-k i64) (above i64)) -> (pair i64 i64)
+    (if (fx< b 0)
+      (cons 0 above)
+      (let* ((c (i64-vec-ref hist b))
+             (next-ab (fx+ above c)))
+        (if (fx>= next-ab rem-k)
+          (cons b above)
+          (find-top-bucket hist (fx- b 1) rem-k next-ab)))))
+
+  ;; Sum all 256 histogram bins into total eligible count.
+  (def- sum-hist-256 ((hist i64-vec) (b i64) (acc i64)) -> i64
+    (if (fx>= b 256) acc (sum-hist-256 hist (fx+ b 1) (fx+ acc (i64-vec-ref hist b)))))
+
+  ;; Exact threshold result from 4-pass multi-GPU radix histogram.
+  (struct RadixThresh
+    (thresh i64)
+    (c-gt i64)
+    (eff-k i64))
+
+  ;; Narrow exact K-th largest non-negative i32 threshold across 4 byte passes (shift = 24, 16, 8, 0).
+  ;; On pass 0 (shift=24), clamps effective k to total eligible non-negative rows (never fabricating rows).
+  (def- radix-find-thresh-lp ((shards (pvec DwMultiGpuShard)) (shift i64) (lo i64) (hi i64)
+                              (rem-k i64) (above-tot i64) (eff-k i64))
+                             -> (res/Result RadixThresh s/DwErr) (!io !fs-ro !net !try)
+    (if (fx< shift 0)
+      (res/Ok (make-radixthresh lo above-tot eff-k))
+      (let ((ng (pvec-len shards)))
+        (match (rhist-launch-lp shards 0 ng shift lo hi (pvec-empty))
+          ((res/Err e) (res/Err e))
+          ((res/Ok hs)
+           (match (rhist-collect-lp shards hs 0 ng (i64-vec-make 256 0) nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok hist)
+              (let* ((tot0 (if (fx= shift 24) (sum-hist-256 hist 0 0) -1))
+                     (ek (if (fx= shift 24) (if (fx< tot0 rem-k) tot0 rem-k) eff-k))
+                     (rk (if (fx= shift 24) ek rem-k)))
+                (if (fx<= ek 0)
+                  (res/Ok (make-radixthresh 0 0 0))
+                  (let* ((bpr (find-top-bucket hist 255 rk 0))
+                         (b (car bpr))
+                         (ab (cdr bpr))
+                         (step (fxshl 1 shift))
+                         (nlo (fx+ lo (fx* b step)))
+                         (nhi (fx+ nlo (fx- step 1)))
+                         (nhi2 (if (fx> nhi hi) hi nhi)))
+                    (radix-find-thresh-lp shards (fx- shift 8) nlo nhi2 (fx- rk ab) (fx+ above-tot ab) ek)))))))))))
+
+  ;; Insert (val, idx) descending by val (tie-break ascending idx) into sorted Top-K list.
+  (def- insert-pair-desc ((p (pair i64 i64)) (xs (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (cond
+      ((null xs) (list p))
+      ((or (fx> (car p) (car (car xs)))
+           (and (fx= (car p) (car (car xs))) (fx< (cdr p) (cdr (car xs)))))
+       (cons p xs))
+      (t (cons (car xs) (insert-pair-desc p (cdr xs))))))
+
+  ;; Collect pairs from one GPU's filtered candidate buffer into sorted list.
+  (def- add-cands-lp ((vals i32-vec) (idxs i64-vec) (i i64) (cnt i64) (acc (list (pair i64 i64))))
+                     -> (list (pair i64 i64))
+    (if (fx>= i cnt)
+      acc
+      (add-cands-lp vals idxs (fx+ i 1) cnt (insert-pair-desc (cons (i32-vec-ref vals i) (i64-vec-ref idxs i)) acc))))
+
+  ;; Take at most k pairs from list.
+  (def- take-pairs-lp ((xs (list (pair i64 i64))) (k i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (null xs) (fx<= k 0)) (reverse acc) (take-pairs-lp (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Fan-out launch bounded-range Top-N filter (`lo-val <= v <= hi-val`) across shards[i..n).
+  (def- topn-launch-lp ((shards (pvec DwMultiGpuShard)) (i i64) (n i64) (lo-val i64) (hi-val i64)
+                        (max-out i64) (hs (pvec ge/DwGpuTopnHandles)))
+                       -> (res/Result (pvec ge/DwGpuTopnHandles) s/DwErr) (!io !fs-ro !net !try)
+    (if (fx>= i n)
+      (res/Ok hs)
+      (let ((sh (pvec-ref shards i)))
+        (match (ge/dw-gpu-topn-filter-launch (dwmultigpushard-ctx sh) (dwmultigpushard-fk sh)
+                 (dwmultigpushard-nrows sh) (dwmultigpushard-row-offset sh) lo-val hi-val max-out)
+          ((res/Err e)
+           (let ((_dr (topn-collect-lp shards hs 0 (pvec-len hs) max-out nil nil nil)))
+             (res/Err e)))
+          ((res/Ok h3) (topn-launch-lp shards (fx+ i 1) n lo-val hi-val max-out (pvec-push hs h3)))))))
+
+  ;; Collect, merge, and free ALL Top-N temp buffers across shards[i..n).
+  ;; When `strict-ovf` is true, fails closed if `tot > max-out`; when false (tie sampling), takes `min(tot, max-out)`.
+  (def- topn-collect-lp ((shards (pvec DwMultiGpuShard)) (hs (pvec ge/DwGpuTopnHandles))
+                         (i i64) (n i64) (max-out i64) (strict-ovf bool)
+                         (acc (list (pair i64 i64))) (err (? s/DwErr)))
+                        -> (res/Result (list (pair i64 i64)) s/DwErr) (!io !fs-ro !net !try)
+    (if (fx>= i n)
+      (if (null err) (res/Ok acc) (res/Err err))
+      (match (ge/dw-gpu-topn-filter-collect (dwmultigpushard-ctx (pvec-ref shards i)) (pvec-ref hs i))
+        ((res/Err e) (topn-collect-lp shards hs (fx+ i 1) n max-out strict-ovf acc (if (null err) e err)))
+        ((res/Ok t3)
+         (let ((tot (ge/dwgputopnout-total t3)))
+           (if (and strict-ovf (fx> tot max-out))
+             (topn-collect-lp shards hs (fx+ i 1) n max-out strict-ovf acc
+               (if (null err) (s/DwErrOverflow "dw-mgpu-radix-topn: strictly-greater candidate overflow") err))
+             (let ((kept (if (fx> tot max-out) max-out tot)))
+               (topn-collect-lp shards hs (fx+ i 1) n max-out strict-ovf
+                 (add-cands-lp (ge/dwgputopnout-vals t3) (ge/dwgputopnout-idxs t3) 0 kept acc) err))))))))
+
+  ;; Execute exact 4-pass Multi-GPU Radix Histogram + Real-Index Top-K over `fk` across 1B+ rows.
+  ;; Collects ALL strictly-greater rows (v > thresh) plus real tie rows (v == thresh) up to min(k, eligible);
+  ;; never fabricates rows or synthetic `-1` indices.
+  (def dw-mgpu-radix-topn-i32-exec ((shards (pvec DwMultiGpuShard)) (k i64))
+                                   -> (res/Result (pair i64 (list (pair i64 i64))) s/DwErr)
+                                   (!io !fs-ro !net !try)
+    (cond
+      ((or (fx<= k 0) (fx> k 1024))
+       (res/Err (s/DwErrInvalidArg "dw-mgpu-radix-topn-i32-exec: k must be in 1..1024")))
+      ((fx= (pvec-len shards) 0) (res/Ok (cons 0 nil)))
+      (t
+       (match (radix-find-thresh-lp shards 24 0 2147483647 k 0 k)
+         ((res/Err e) (res/Err e))
+         ((res/Ok t3)
+          (let* ((thresh (radixthresh-thresh t3))
+                 (c-gt (radixthresh-c-gt t3))
+                 (eff-k (radixthresh-eff-k t3))
+                 (ng (pvec-len shards)))
+            (if (fx<= eff-k 0)
+              (res/Ok (cons 0 nil))
+              (let* ((max-out (fx+ eff-k 64))
+                     (gt-res (if (or (fx= c-gt 0) (fx= thresh 2147483647))
+                               (res/Ok nil)
+                               (match (topn-launch-lp shards 0 ng (fx+ thresh 1) 2147483647 max-out (pvec-empty))
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok hs) (topn-collect-lp shards hs 0 ng max-out t nil nil))))))
+                (match gt-res
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok gt-list)
+                   (let* ((top-gt (take-pairs-lp gt-list eff-k nil))
+                          (need (fx- eff-k (len top-gt))))
+                     (if (fx<= need 0)
+                       (res/Ok (cons thresh top-gt))
+                       ;; Real GPU tie-collection pass (`v == thresh`) collecting real global row indices!
+                       (match (topn-launch-lp shards 0 ng thresh thresh need (pvec-empty))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok ths)
+                          (match (topn-collect-lp shards ths 0 ng need nil nil nil)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok eq-list)
+                             (res/Ok (cons thresh (append top-gt (take-pairs-lp eq-list need nil)))))))))))))))))))))

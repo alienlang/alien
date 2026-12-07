@@ -16,8 +16,8 @@
 ;;; Missing tools print "[SKIP] <check>: <tool> not found" and are listed in the summary, and a case the
 ;;; harness skips (CPU_WPACK f32 needs an AVX-512F build and CPU) is reported as [SKIP], never as [PASS].
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool

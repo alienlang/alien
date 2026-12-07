@@ -12,14 +12,14 @@
 
 (import result :as res)
 (import acr_h2 :as h2)
-(import exp.browser.verify_sec :as vs)
-(import exp.browser.limits :as lim)
-(import exp.browser.sec_url :as u)
-(import exp.browser.aml_parse :as ap)
-(import exp.browser.aml_bin :as ab)
-(import exp.browser.sec_validate :as sv)
-(import exp.browser.net_cache :as nc)
-(import exp.browser.net_live :as nl)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.aml_parse :as ap)
+(import browser.aml_bin :as ab)
+(import browser.sec_validate :as sv)
+(import browser.net_cache :as nc)
+(import browser.net_live :as nl)
 
 (def- sample-h2-aml () -> str
   "(aml 1 (head (title \"AlienBrowser H2 Pool E2E\") (caps none) (theme (style root (bg #0e1116) (fg #e6edf3) (pad 16px))))

@@ -3,12 +3,12 @@
 ;;; and report raw ns samples only after the timed interval.
 (import acr_net :as net)
 (import acr_tls :as tls)
-(import exp.crypto :as crypto)
-(import exp.db.acr_mtls :as mtls)
-(import exp.db.acr_alnr_srv :as rpc)
-(import exp.db.storage :as disk)
-(import exp.db.store :as st)
-(import exp.db.types :as dbt)
+(import crypto :as crypto)
+(import db.acr_mtls :as mtls)
+(import db.acr_alnr_srv :as rpc)
+(import db.storage :as disk)
+(import db.store :as st)
+(import db.types :as dbt)
 (import result :as res)
 
 ;; Propagate the embedded storage diagnostic to the benchmark harness.

@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
-;;; Pinned, interleaved process benchmark for the pure exp.wasm interpreter and Wasm engines.
-(import exp.bench :as bench)
-(import exp.sh :as sh)
-(import exp.str :as s)
+;;; Pinned, interleaved process benchmark for the pure wasm interpreter and Wasm engines.
+(import bench :as bench)
+(import sh :as sh)
+(import str :as s)
 
 ;; One exported kernel, its binary fixture, and the common invocation parameters.
 (struct Work (label str) (name str) (fixture str) (n i64) (calls i64))
@@ -88,7 +88,7 @@
     (checked "Alien worker build" (append compile (list "--caps" "io,fs-ro" "--file" (cat src "/driver.aln") "--bin" driver)))
     (checked "fixture generator build" (append compile (list "--caps" "fs" "--file" (cat src "/fixtures.aln") "--bin" fixture)))
     (checked "fixture generation" (list fixture "--call" "emit" "--args" (format-sexp (list dir))))
-    (checked "wait4 build" (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-o" (cat dir "/timer") (cat root "/bench/exp_xlang/timer.c")))
+    (checked "wait4 build" (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-o" (cat dir "/timer") (cat root "/bench/xlang/timer.c")))
     (checked "native build" (list cc "-O3" "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-o" (cat dir "/native") (cat src "/baseline.c")))
     (make-arm "alien-after" (list driver) t)))
 

@@ -9,16 +9,16 @@
 ;;; physical CUDA suite when an sm_80+ NVIDIA GPU is present and prints [SKIP] otherwise
 ;;; (unless --require-gpu or ALIEN_ML_REQUIRE_GPU=1 is set).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_streams :as cs)
-(import exp.ml.cuda_cublaslt :as lt)
-(import exp.ml.cuda_flash_attn :as cfa)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_streams :as cs)
+(import ml.cuda_cublaslt :as lt)
+(import ml.cuda_flash_attn :as cfa)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, CLI parsing, and daemon helpers

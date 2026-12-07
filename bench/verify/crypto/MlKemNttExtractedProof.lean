@@ -1,6 +1,6 @@
 /-
   MlKemNttExtractedProof: [Extracted Source Bridge] for the scalar reductions and the division-free
-  `Compress_d` / `Decompress_d` of `lib/exp/crypto_mlkem_ntt.aln` (FIPS 203 ML-KEM, `q = 3329`).
+  `Compress_d` / `Decompress_d` of `lib/crypto_mlkem_ntt.aln` (FIPS 203 ML-KEM, `q = 3329`).
 
   `MlKemNttExtracted` is NOT hand-written: `alien --expand-macros` followed by `alien-lean --roots
   montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d` produces it byte for byte, and both
@@ -125,31 +125,31 @@ theorem shlInt_eq (x n : Int) (hn : 0 ≤ n ∧ n < 64) : aFxShlInt x n = fxShl 
 
 /-! ## Line-for-line bridges: extracted `_typed` definitions equal the hand fixnum models -/
 
-theorem montgomery_reduce_eq (a : Int) : exp_crypto_mlkem_ntt_montgomery_reduce_typed a = fxMontRed a := by
-  simp only [exp_crypto_mlkem_ntt_montgomery_reduce_typed, subInt_eq, xorInt_eq, andInt_eq, mulInt_eq]
+theorem montgomery_reduce_eq (a : Int) : crypto_mlkem_ntt_montgomery_reduce_typed a = fxMontRed a := by
+  simp only [crypto_mlkem_ntt_montgomery_reduce_typed, subInt_eq, xorInt_eq, andInt_eq, mulInt_eq]
   rw [shrInt_eq _ _ (fxSub_range _ _) (by decide)]
   rfl
 
-theorem fqmul_eq (a b : Int) : exp_crypto_mlkem_ntt_fqmul_typed a b = fxFqmul a b := by
-  simp only [exp_crypto_mlkem_ntt_fqmul_typed, subInt_eq, xorInt_eq, andInt_eq, mulInt_eq]
+theorem fqmul_eq (a b : Int) : crypto_mlkem_ntt_fqmul_typed a b = fxFqmul a b := by
+  simp only [crypto_mlkem_ntt_fqmul_typed, subInt_eq, xorInt_eq, andInt_eq, mulInt_eq]
   rw [shrInt_eq _ _ (fxSub_range _ _) (by decide)]
   rfl
 
-theorem barrett_reduce_eq (a : Int) : exp_crypto_mlkem_ntt_barrett_reduce_typed a = fxBarrettRed a := by
-  simp only [exp_crypto_mlkem_ntt_barrett_reduce_typed, subInt_eq, addInt_eq, mulInt_eq]
+theorem barrett_reduce_eq (a : Int) : crypto_mlkem_ntt_barrett_reduce_typed a = fxBarrettRed a := by
+  simp only [crypto_mlkem_ntt_barrett_reduce_typed, subInt_eq, addInt_eq, mulInt_eq]
   rw [shrInt_eq _ _ (fxAdd_range _ _) (by decide)]
   rfl
 
 theorem compress_d_eq (x : Int) (d : Nat) (hd : d < 64) :
-    exp_crypto_mlkem_ntt_compress_d_typed x d = fxCompressD x d := by
-  simp only [exp_crypto_mlkem_ntt_compress_d_typed, subInt_eq, addInt_eq, mulInt_eq, andInt_eq]
+    crypto_mlkem_ntt_compress_d_typed x d = fxCompressD x d := by
+  simp only [crypto_mlkem_ntt_compress_d_typed, subInt_eq, addInt_eq, mulInt_eq, andInt_eq]
   rw [shlInt_eq _ _ (by omega), shlInt_eq _ _ (by omega), Int.toNat_natCast,
     shrInt_eq _ _ (fxMul_range _ _) (by decide)]
   rfl
 
 theorem decompress_d_eq (y : Int) (d : Nat) (hd1 : 1 ≤ d) (hd : d < 64) :
-    exp_crypto_mlkem_ntt_decompress_d_typed y d = fxDecompressD y d := by
-  simp only [exp_crypto_mlkem_ntt_decompress_d_typed, subInt_eq, addInt_eq, mulInt_eq]
+    crypto_mlkem_ntt_decompress_d_typed y d = fxDecompressD y d := by
+  simp only [crypto_mlkem_ntt_decompress_d_typed, subInt_eq, addInt_eq, mulInt_eq]
   have hs : fxSub (d : Int) 1 = ((d - 1 : Nat) : Int) := by
     rw [MlKemProofs.fxSub_eq _ _ (by omega) (by omega)]; omega
   rw [hs, shlInt_eq _ _ (by omega), Int.toNat_natCast, shrInt_eq _ _ (fxAdd_range _ _) (by omega),
@@ -160,24 +160,24 @@ theorem decompress_d_eq (y : Int) (d : Nat) (hd1 : 1 ≤ d) (hd : d < 64) :
 
 /-- Extracted `montgomery-reduce`: output in `(-q, q)` and `r * 2^16 = a (mod q)` for `|a| < q * 2^15`. -/
 theorem extracted_montgomery_reduce (a : Int) (hlo : -(Q * 32768) < a) (hhi : a < Q * 32768) :
-    -Q < exp_crypto_mlkem_ntt_montgomery_reduce_typed a ∧ exp_crypto_mlkem_ntt_montgomery_reduce_typed a < Q ∧
-    (exp_crypto_mlkem_ntt_montgomery_reduce_typed a * 65536) % Q = a % Q := by
+    -Q < crypto_mlkem_ntt_montgomery_reduce_typed a ∧ crypto_mlkem_ntt_montgomery_reduce_typed a < Q ∧
+    (crypto_mlkem_ntt_montgomery_reduce_typed a * 65536) % Q = a % Q := by
   rw [montgomery_reduce_eq]; exact fxMontRed_spec a hlo hhi
 
 /-- Extracted `montgomery-reduce` is the exact (non-wrapping) Montgomery quotient on its input range. -/
 theorem extracted_montgomery_exact (a : Int) (hlo : -(Q * 32768) < a) (hhi : a < Q * 32768) :
-    exp_crypto_mlkem_ntt_montgomery_reduce_typed a = montRed a := by
+    crypto_mlkem_ntt_montgomery_reduce_typed a = montRed a := by
   rw [montgomery_reduce_eq, fxMontRed_eq a hlo hhi]
 
 /-- Extracted `fqmul`: the Montgomery product `a * b * 2^-16 mod q`, in `(-q, q)`. -/
 theorem extracted_fqmul (a b : Int) (hlo : -(Q * 32768) < a * b) (hhi : a * b < Q * 32768) :
-    -Q < exp_crypto_mlkem_ntt_fqmul_typed a b ∧ exp_crypto_mlkem_ntt_fqmul_typed a b < Q ∧
-    (exp_crypto_mlkem_ntt_fqmul_typed a b * 65536) % Q = (a * b) % Q := by
+    -Q < crypto_mlkem_ntt_fqmul_typed a b ∧ crypto_mlkem_ntt_fqmul_typed a b < Q ∧
+    (crypto_mlkem_ntt_fqmul_typed a b * 65536) % Q = (a * b) % Q := by
   rw [fqmul_eq]; exact fxFqmul_spec a b hlo hhi
 
 /-- Extracted `fqmul` equals `montRed (a * b)` with no fixnum wrap. -/
 theorem extracted_fqmul_exact (a b : Int) (hlo : -(Q * 32768) < a * b) (hhi : a * b < Q * 32768) :
-    exp_crypto_mlkem_ntt_fqmul_typed a b = montRed (a * b) := by
+    crypto_mlkem_ntt_fqmul_typed a b = montRed (a * b) := by
   rw [fqmul_eq]
   unfold fxFqmul
   rw [MlKemProofs.fxMul_eq a b (by unfold Q at hlo; omega) (by unfold Q at hhi; omega),
@@ -185,31 +185,31 @@ theorem extracted_fqmul_exact (a b : Int) (hlo : -(Q * 32768) < a * b) (hhi : a 
 
 /-- Extracted `barrett-reduce`: centered output in `[-1664, 1664]`, congruent mod `q`, for `|a| < 2^15`. -/
 theorem extracted_barrett_reduce (a : Int) (hlo : -32768 < a) (hhi : a < 32768) :
-    -1664 ≤ exp_crypto_mlkem_ntt_barrett_reduce_typed a ∧ exp_crypto_mlkem_ntt_barrett_reduce_typed a ≤ 1664 ∧
-    exp_crypto_mlkem_ntt_barrett_reduce_typed a % Q = a % Q := by
+    -1664 ≤ crypto_mlkem_ntt_barrett_reduce_typed a ∧ crypto_mlkem_ntt_barrett_reduce_typed a ≤ 1664 ∧
+    crypto_mlkem_ntt_barrett_reduce_typed a % Q = a % Q := by
   rw [barrett_reduce_eq]; exact fxBarrettRed_spec a hlo hhi
 
 theorem extracted_barrett_exact (a : Int) (hlo : -32768 < a) (hhi : a < 32768) :
-    exp_crypto_mlkem_ntt_barrett_reduce_typed a = barrettRed a := by
+    crypto_mlkem_ntt_barrett_reduce_typed a = barrettRed a := by
   rw [barrett_reduce_eq, MlKemProofs.fxBarrettRed_eq a hlo hhi]
 
 /-! ## Division-free `Compress_d` / `Decompress_d` (anti-KyberSlash) -/
 
 /-- Extracted multiply-shift `compress-d` equals FIPS 203 `Compress_d` for `x < q`, `1 <= d <= 11`. -/
 theorem extracted_compress_fips (x d : Nat) (hx : x < 3329) (hd1 : 1 ≤ d) (hd2 : d ≤ 11) :
-    exp_crypto_mlkem_ntt_compress_d_typed x d = (compressD x d : Int) := by
+    crypto_mlkem_ntt_compress_d_typed x d = (compressD x d : Int) := by
   rw [compress_d_eq _ _ (by omega), fxCompressD_eq_fips x d hx hd1 hd2]
 
 /-- Extracted `decompress-d` equals FIPS 203 `Decompress_d` and is canonical, for `y < 2^d`, `1 <= d <= 11`. -/
 theorem extracted_decompress_fips (y d : Nat) (hy : y < 2 ^ d) (hd1 : 1 ≤ d) (hd2 : d ≤ 11) :
-    exp_crypto_mlkem_ntt_decompress_d_typed y d = (decompressD y d : Int) ∧ decompressD y d < 3329 := by
+    crypto_mlkem_ntt_decompress_d_typed y d = (decompressD y d : Int) ∧ decompressD y d < 3329 := by
   rw [decompress_d_eq _ _ hd1 (by omega)]; exact fxDecompressD_eq_fips y d hy hd1 hd2
 
 /-- Round trip of the extracted functions: `Decompress_d (Compress_d x)` is within circular distance
     `round(q / 2^(d+1))` of `x` for every canonical `x` and every ML-KEM `d in {1, 4, 5, 10, 11}`. -/
 theorem extracted_compress_roundtrip (x d : Nat) (hx : x < 3329)
     (hd : d = 1 ∨ d = 4 ∨ d = 5 ∨ d = 10 ∨ d = 11) :
-    exp_crypto_mlkem_ntt_decompress_d_typed (exp_crypto_mlkem_ntt_compress_d_typed x d) d =
+    crypto_mlkem_ntt_decompress_d_typed (crypto_mlkem_ntt_compress_d_typed x d) d =
       (decompressD (compressD x d) d : Int) ∧
     distQ (decompressD (compressD x d) d) x ≤ roundQDivPow d := by
   have hd1 : 1 ≤ d := by omega
@@ -223,10 +223,10 @@ theorem extracted_compress_roundtrip (x d : Nat) (hx : x < 3329)
 /-- The forward Cooley-Tukey butterfly of `ntt-at` (`t = fqmul z b`, `(a + t, a - t)`) built from the
     extracted `fqmul` is the hand model `ctButterfly`, and satisfies `t * 2^16 = z * b (mod q)`. -/
 theorem extracted_ct_butterfly (a b z : Int) (hlo : -(Q * 32768) < z * b) (hhi : z * b < Q * 32768) :
-    (a + exp_crypto_mlkem_ntt_fqmul_typed z b, a - exp_crypto_mlkem_ntt_fqmul_typed z b) = ctButterfly a b z ∧
-    -Q < exp_crypto_mlkem_ntt_fqmul_typed z b ∧ exp_crypto_mlkem_ntt_fqmul_typed z b < Q ∧
-    ((a + exp_crypto_mlkem_ntt_fqmul_typed z b) * 65536) % Q = (a * 65536 + z * b) % Q ∧
-    ((a - exp_crypto_mlkem_ntt_fqmul_typed z b) * 65536) % Q = (a * 65536 - z * b) % Q := by
+    (a + crypto_mlkem_ntt_fqmul_typed z b, a - crypto_mlkem_ntt_fqmul_typed z b) = ctButterfly a b z ∧
+    -Q < crypto_mlkem_ntt_fqmul_typed z b ∧ crypto_mlkem_ntt_fqmul_typed z b < Q ∧
+    ((a + crypto_mlkem_ntt_fqmul_typed z b) * 65536) % Q = (a * 65536 + z * b) % Q ∧
+    ((a - crypto_mlkem_ntt_fqmul_typed z b) * 65536) % Q = (a * 65536 - z * b) % Q := by
   have he := extracted_fqmul_exact z b hlo hhi
   have hs := extracted_fqmul z b hlo hhi
   rw [he] at hs ⊢
@@ -238,7 +238,7 @@ theorem extracted_ct_butterfly (a b z : Int) (hlo : -(Q * 32768) < z * b) (hhi :
     `fqmul` equals the hand model `gsButterfly` on its operand ranges. -/
 theorem extracted_gs_butterfly (u v z : Int) (hs1 : -32768 < u + v) (hs2 : u + v < 32768)
     (hlo : -(Q * 32768) < z * (v - u)) (hhi : z * (v - u) < Q * 32768) :
-    (exp_crypto_mlkem_ntt_barrett_reduce_typed (u + v), exp_crypto_mlkem_ntt_fqmul_typed z (v - u)) =
+    (crypto_mlkem_ntt_barrett_reduce_typed (u + v), crypto_mlkem_ntt_fqmul_typed z (v - u)) =
       gsButterfly u v z := by
   rw [extracted_barrett_exact _ hs1 hs2, extracted_fqmul_exact _ _ hlo hhi]
   rfl
@@ -249,16 +249,16 @@ theorem extracted_butterfly_cancel (a b zf zi : Int)
     (hpair : (zf * zi) % Q = (-(65536 * 65536)) % Q)
     (h1 : -(Q * 32768) < zf * b) (h2 : zf * b < Q * 32768)
     (h3 : -32768 < 2 * a) (h4 : 2 * a < 32768)
-    (h5 : -(Q * 32768) < zi * (-(2 * exp_crypto_mlkem_ntt_fqmul_typed zf b)))
-    (h6 : zi * (-(2 * exp_crypto_mlkem_ntt_fqmul_typed zf b)) < Q * 32768) :
-    exp_crypto_mlkem_ntt_barrett_reduce_typed ((a + exp_crypto_mlkem_ntt_fqmul_typed zf b) +
-        (a - exp_crypto_mlkem_ntt_fqmul_typed zf b)) % Q = (2 * a) % Q ∧
-    exp_crypto_mlkem_ntt_fqmul_typed zi ((a - exp_crypto_mlkem_ntt_fqmul_typed zf b) -
-        (a + exp_crypto_mlkem_ntt_fqmul_typed zf b)) % Q = (2 * b) % Q := by
-  have hsum : (a + exp_crypto_mlkem_ntt_fqmul_typed zf b) + (a - exp_crypto_mlkem_ntt_fqmul_typed zf b) = 2 * a := by
+    (h5 : -(Q * 32768) < zi * (-(2 * crypto_mlkem_ntt_fqmul_typed zf b)))
+    (h6 : zi * (-(2 * crypto_mlkem_ntt_fqmul_typed zf b)) < Q * 32768) :
+    crypto_mlkem_ntt_barrett_reduce_typed ((a + crypto_mlkem_ntt_fqmul_typed zf b) +
+        (a - crypto_mlkem_ntt_fqmul_typed zf b)) % Q = (2 * a) % Q ∧
+    crypto_mlkem_ntt_fqmul_typed zi ((a - crypto_mlkem_ntt_fqmul_typed zf b) -
+        (a + crypto_mlkem_ntt_fqmul_typed zf b)) % Q = (2 * b) % Q := by
+  have hsum : (a + crypto_mlkem_ntt_fqmul_typed zf b) + (a - crypto_mlkem_ntt_fqmul_typed zf b) = 2 * a := by
     omega
-  have hdif : (a - exp_crypto_mlkem_ntt_fqmul_typed zf b) - (a + exp_crypto_mlkem_ntt_fqmul_typed zf b) =
-      -(2 * exp_crypto_mlkem_ntt_fqmul_typed zf b) := by omega
+  have hdif : (a - crypto_mlkem_ntt_fqmul_typed zf b) - (a + crypto_mlkem_ntt_fqmul_typed zf b) =
+      -(2 * crypto_mlkem_ntt_fqmul_typed zf b) := by omega
   have hc := ct_gs_butterfly_cancel a b zf zi hpair
   dsimp only [ctButterfly, gsButterfly] at hc
   rw [← extracted_fqmul_exact zf b h1 h2] at hc
@@ -274,19 +274,19 @@ def BasemulOut (r expected : Int) : Prop := -Q < r ∧ r < Q ∧ (r * 65536) % Q
     scaled by `2^-16`, when `z = gamma * 2^16 (mod q)`. -/
 theorem extracted_basemul_pair (a0 a1 b0 b1 gamma z : Int) (hz : z % Q = (gamma * 65536) % Q)
     (h1 : -(Q * 32768) < a1 * b1) (h2 : a1 * b1 < Q * 32768)
-    (h3 : -(Q * 32768) < a0 * b0 + exp_crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * z)
-    (h4 : a0 * b0 + exp_crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * z < Q * 32768)
+    (h3 : -(Q * 32768) < a0 * b0 + crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * z)
+    (h4 : a0 * b0 + crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * z < Q * 32768)
     (h5 : -(Q * 32768) < a0 * b1 + a1 * b0) (h6 : a0 * b1 + a1 * b0 < Q * 32768) :
-    BasemulOut (exp_crypto_mlkem_ntt_montgomery_reduce_typed
-        (a0 * b0 + exp_crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * z)) (a0 * b0 + a1 * b1 * gamma) ∧
-    BasemulOut (exp_crypto_mlkem_ntt_montgomery_reduce_typed (a0 * b1 + a1 * b0)) (a0 * b1 + a1 * b0) := by
+    BasemulOut (crypto_mlkem_ntt_montgomery_reduce_typed
+        (a0 * b0 + crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * z)) (a0 * b0 + a1 * b1 * gamma) ∧
+    BasemulOut (crypto_mlkem_ntt_montgomery_reduce_typed (a0 * b1 + a1 * b0)) (a0 * b1 + a1 * b0) := by
   have hm := extracted_montgomery_reduce (a1 * b1) h1 h2
   have h0 := extracted_montgomery_reduce _ h3 h4
   have hr1 := extracted_montgomery_reduce _ h5 h6
   unfold BasemulOut
   refine ⟨⟨h0.1, h0.2.1, ?_⟩, hr1⟩
   rw [h0.2.2]
-  have hmz : (exp_crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * z) % Q = (a1 * b1 * gamma) % Q := by
+  have hmz : (crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * z) % Q = (a1 * b1 * gamma) % Q := by
     rw [Int.mul_emod, hz, ← Int.mul_emod, Int.mul_comm gamma, ← Int.mul_assoc, Int.mul_emod, hm.2.2,
       ← Int.mul_emod]
   rw [Int.add_emod, hmz, ← Int.add_emod]
@@ -295,13 +295,13 @@ theorem extracted_basemul_pair (a0 a1 b0 b1 gamma z : Int) (hz : z % Q = (gamma 
     computes the product modulo `X^2 - 17^(2 BitRev7(p) + 1)`. -/
 theorem extracted_basemul_at (p : Nat) (hp : p < 128) (a0 a1 b0 b1 : Int)
     (h1 : -(Q * 32768) < a1 * b1) (h2 : a1 * b1 < Q * 32768)
-    (h3 : -(Q * 32768) < a0 * b0 + exp_crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * basemulZeta p)
-    (h4 : a0 * b0 + exp_crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * basemulZeta p < Q * 32768)
+    (h3 : -(Q * 32768) < a0 * b0 + crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * basemulZeta p)
+    (h4 : a0 * b0 + crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * basemulZeta p < Q * 32768)
     (h5 : -(Q * 32768) < a0 * b1 + a1 * b0) (h6 : a0 * b1 + a1 * b0 < Q * 32768) :
-    BasemulOut (exp_crypto_mlkem_ntt_montgomery_reduce_typed
-        (a0 * b0 + exp_crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * basemulZeta p))
+    BasemulOut (crypto_mlkem_ntt_montgomery_reduce_typed
+        (a0 * b0 + crypto_mlkem_ntt_montgomery_reduce_typed (a1 * b1) * basemulZeta p))
         (a0 * b0 + a1 * b1 * (powMod 17 (2 * bitRev7 p + 1) Q_NAT : Int)) ∧
-    BasemulOut (exp_crypto_mlkem_ntt_montgomery_reduce_typed (a0 * b1 + a1 * b0)) (a0 * b1 + a1 * b0) :=
+    BasemulOut (crypto_mlkem_ntt_montgomery_reduce_typed (a0 * b1 + a1 * b0)) (a0 * b1 + a1 * b0) :=
   extracted_basemul_pair a0 a1 b0 b1 _ _ (basemulZeta_spec p hp).1 h1 h2 h3 h4 h5 h6
 
 /-! ## AOT-faithful `AVal` definitions agree with the `_typed` companions on fixnum arguments -/
@@ -326,41 +326,41 @@ theorem fix_shlInt (a b : Int) : aIsFix (aFxShlInt a b) = true := fix_wrap _
 theorem lit_fix (n : Int) (h : -(2 ^ 60 : Int) ≤ n ∧ n < 2 ^ 60) : aIsFix n = true := (fix_iff n).2 h
 
 theorem aval_montgomery_reduce (a : Int) (ha : aIn61 (AVal.int a) = true) :
-    exp_crypto_mlkem_ntt_montgomery_reduce (AVal.int a) =
-      AVal.int (exp_crypto_mlkem_ntt_montgomery_reduce_typed a) := by
-  simp only [exp_crypto_mlkem_ntt_montgomery_reduce, exp_crypto_mlkem_ntt_montgomery_reduce_typed, aGuard, aRet61,
+    crypto_mlkem_ntt_montgomery_reduce (AVal.int a) =
+      AVal.int (crypto_mlkem_ntt_montgomery_reduce_typed a) := by
+  simp only [crypto_mlkem_ntt_montgomery_reduce, crypto_mlkem_ntt_montgomery_reduce_typed, aGuard, aRet61,
     ha, fix_of_in61 a ha, aFxMul, aFxSub, aFxXor, aFxAnd, aFxShr, fix_subInt, fix_mulInt, fix_andInt, fix_xorInt,
     in61_of_fix _ (fix_shrInt _ _), Bool.and_self, Bool.true_and, ite_true, lit_fix 62209 (by decide),
     lit_fix 65535 (by decide), lit_fix 32768 (by decide), lit_fix 3329 (by decide), lit_fix 16 (by decide)]
 
 theorem aval_fqmul (a b : Int) (ha : aIn61 (AVal.int a) = true) (hb : aIn61 (AVal.int b) = true) :
-    exp_crypto_mlkem_ntt_fqmul (AVal.int a) (AVal.int b) = AVal.int (exp_crypto_mlkem_ntt_fqmul_typed a b) := by
-  simp only [exp_crypto_mlkem_ntt_fqmul, exp_crypto_mlkem_ntt_fqmul_typed, aGuard, aRet61, ha, hb,
+    crypto_mlkem_ntt_fqmul (AVal.int a) (AVal.int b) = AVal.int (crypto_mlkem_ntt_fqmul_typed a b) := by
+  simp only [crypto_mlkem_ntt_fqmul, crypto_mlkem_ntt_fqmul_typed, aGuard, aRet61, ha, hb,
     fix_of_in61 a ha, fix_of_in61 b hb, aFxMul, aFxSub, aFxXor, aFxAnd, aFxShr, fix_subInt, fix_mulInt,
     fix_andInt, fix_xorInt, in61_of_fix _ (fix_shrInt _ _), Bool.and_self, Bool.true_and, ite_true,
     lit_fix 62209 (by decide), lit_fix 65535 (by decide), lit_fix 32768 (by decide), lit_fix 3329 (by decide),
     lit_fix 16 (by decide)]
 
 theorem aval_barrett_reduce (a : Int) (ha : aIn61 (AVal.int a) = true) :
-    exp_crypto_mlkem_ntt_barrett_reduce (AVal.int a) = AVal.int (exp_crypto_mlkem_ntt_barrett_reduce_typed a) := by
-  simp only [exp_crypto_mlkem_ntt_barrett_reduce, exp_crypto_mlkem_ntt_barrett_reduce_typed, aGuard, aRet61, ha,
+    crypto_mlkem_ntt_barrett_reduce (AVal.int a) = AVal.int (crypto_mlkem_ntt_barrett_reduce_typed a) := by
+  simp only [crypto_mlkem_ntt_barrett_reduce, crypto_mlkem_ntt_barrett_reduce_typed, aGuard, aRet61, ha,
     fix_of_in61 a ha, aFxMul, aFxSub, aFxAdd, aFxShr, fix_addInt, fix_mulInt, fix_shrInt,
     in61_of_fix _ (fix_subInt _ _), Bool.and_self, Bool.true_and, Bool.and_true, ite_true,
     lit_fix 20159 (by decide), lit_fix 33554432 (by decide), lit_fix 26 (by decide), lit_fix 3329 (by decide)]
 
 theorem aval_compress_d (x d : Int) (hx : aIn61 (AVal.int x) = true) (hd : aIn61 (AVal.int d) = true) :
-    exp_crypto_mlkem_ntt_compress_d (AVal.int x) (AVal.int d) =
-      AVal.int (exp_crypto_mlkem_ntt_compress_d_typed x d) := by
-  simp only [exp_crypto_mlkem_ntt_compress_d, exp_crypto_mlkem_ntt_compress_d_typed, aGuard, aRet61, hx, hd,
+    crypto_mlkem_ntt_compress_d (AVal.int x) (AVal.int d) =
+      AVal.int (crypto_mlkem_ntt_compress_d_typed x d) := by
+  simp only [crypto_mlkem_ntt_compress_d, crypto_mlkem_ntt_compress_d_typed, aGuard, aRet61, hx, hd,
     fix_of_in61 x hx, fix_of_in61 d hd, aFxMul, aFxSub, aFxAdd, aFxShr, aFxShl, aFxAnd, fix_addInt, fix_mulInt,
     fix_shrInt, fix_shlInt, fix_subInt, in61_of_fix _ (fix_andInt _ _), Bool.and_self, Bool.true_and,
     Bool.and_true, ite_true, lit_fix 1664 (by decide), lit_fix 330282857 (by decide), lit_fix 40 (by decide),
     lit_fix 1 (by decide)]
 
 theorem aval_decompress_d (y d : Int) (hy : aIn61 (AVal.int y) = true) (hd : aIn61 (AVal.int d) = true) :
-    exp_crypto_mlkem_ntt_decompress_d (AVal.int y) (AVal.int d) =
-      AVal.int (exp_crypto_mlkem_ntt_decompress_d_typed y d) := by
-  simp only [exp_crypto_mlkem_ntt_decompress_d, exp_crypto_mlkem_ntt_decompress_d_typed, aGuard, aRet61, hy, hd,
+    crypto_mlkem_ntt_decompress_d (AVal.int y) (AVal.int d) =
+      AVal.int (crypto_mlkem_ntt_decompress_d_typed y d) := by
+  simp only [crypto_mlkem_ntt_decompress_d, crypto_mlkem_ntt_decompress_d_typed, aGuard, aRet61, hy, hd,
     fix_of_in61 y hy, fix_of_in61 d hd, aFxMul, aFxSub, aFxAdd, aFxShr, aFxShl, fix_addInt, fix_mulInt,
     fix_shlInt, fix_subInt, in61_of_fix _ (fix_shrInt _ _), Bool.and_self, Bool.true_and, Bool.and_true, ite_true,
     lit_fix 3329 (by decide), lit_fix 1 (by decide)]
@@ -368,7 +368,7 @@ theorem aval_decompress_d (y d : Int) (hy : aIn61 (AVal.int y) = true) (hd : aIn
 /-- End to end over the AOT-faithful definitions: `decompress-d (compress-d x d) d` is the FIPS 203 round trip
     and lands within circular distance `round(q / 2^(d+1))` of `x`. -/
 theorem aval_compress_roundtrip (x d : Nat) (hx : x < 3329) (hd : d = 1 ∨ d = 4 ∨ d = 5 ∨ d = 10 ∨ d = 11) :
-    exp_crypto_mlkem_ntt_decompress_d (exp_crypto_mlkem_ntt_compress_d (AVal.int x) (AVal.int d)) (AVal.int d) =
+    crypto_mlkem_ntt_decompress_d (crypto_mlkem_ntt_compress_d (AVal.int x) (AVal.int d)) (AVal.int d) =
       AVal.int (decompressD (compressD x d) d) ∧
     distQ (decompressD (compressD x d) d) x ≤ roundQDivPow d := by
   have hd11 : d ≤ 11 := by omega
@@ -386,7 +386,7 @@ theorem aval_compress_roundtrip (x d : Nat) (hx : x < 3329) (hd : d = 1 ∨ d = 
     Montgomery product in `(-q, q)`. -/
 theorem aval_fqmul_spec (a b : Int) (hlo : -(Q * 32768) < a * b) (hhi : a * b < Q * 32768)
     (ha : aIn61 (AVal.int a) = true) (hb : aIn61 (AVal.int b) = true) :
-    exp_crypto_mlkem_ntt_fqmul (AVal.int a) (AVal.int b) = AVal.int (montRed (a * b)) ∧
+    crypto_mlkem_ntt_fqmul (AVal.int a) (AVal.int b) = AVal.int (montRed (a * b)) ∧
     -Q < montRed (a * b) ∧ montRed (a * b) < Q ∧ (montRed (a * b) * 65536) % Q = (a * b) % Q := by
   rw [aval_fqmul a b ha hb, extracted_fqmul_exact a b hlo hhi]
   have h := extracted_fqmul a b hlo hhi
@@ -395,7 +395,7 @@ theorem aval_fqmul_spec (a b : Int) (hlo : -(Q * 32768) < a * b) (hhi : a * b < 
 
 /-- `barrett-reduce` over the AOT-faithful definition. -/
 theorem aval_barrett_spec (a : Int) (hlo : -32768 < a) (hhi : a < 32768) :
-    exp_crypto_mlkem_ntt_barrett_reduce (AVal.int a) = AVal.int (barrettRed a) ∧
+    crypto_mlkem_ntt_barrett_reduce (AVal.int a) = AVal.int (barrettRed a) ∧
     -1664 ≤ barrettRed a ∧ barrettRed a ≤ 1664 ∧ barrettRed a % Q = a % Q := by
   rw [aval_barrett_reduce a (by rw [in61_iff]; omega), extracted_barrett_exact a hlo hhi]
   have h := extracted_barrett_reduce a hlo hhi

@@ -765,7 +765,7 @@
               (list "std_xfn_3" 0 80 t (list (list 0 "std_xfn_3") (list 4 0 7) (list 21)))
               (list "o12ab_2_xfn:r" 0 80 t (list (list 0 "o12ab_2_xfn:r") (list 4 0 7) (list 21)))
               (list "xfn:q" 0 80 t (list (list 0 "xfn:q") (list 4 0 7) (list 21))))))
-    ;; R86 exp.ml.ops/t-embedding-bag -O2 shape: the cold `(car nil)` path spills nil and re-runs the fixnum guard, whose
+    ;; R86 ml.ops/t-embedding-bag -O2 shape: the cold `(car nil)` path spills nil and re-runs the fixnum guard, whose
     ;; (never taken) `je` edge joins the hot path; that guard proves the spill slot, so its reload stays a fixnum through
     ;; `sub 8` into a GC root (negatives 1014..1017)
     (xav-amir-pos "air-mir-pos-r86-fx-guard-spill-je" "xfn_r86p1" 2 t
@@ -2519,12 +2519,12 @@
       ((and (fx> (len p2) 0) (xav-file-exists-p p2)) p2)
       (t "build/alien"))))
 
-;; Flatten `tests/exp_graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
+;; Flatten `tests/graphql_test.aln` with `--expand-macros` into `td/reg_gql.aln` for the MED-1 regress job.
 (def- xav-write-gql-reg ((comp str) (td str)) -> str (!fs-ro !exec)
   (let* ((out-p (cat td "/reg_gql.aln"))
          (cli (xav-find-alien-cli comp)))
     (bind (_ok _out)
-      (xav-run-cmd (list cli "--compiler" comp "--lib-dir" "lib" "--file" "tests/exp_graphql_test.aln"
+      (xav-run-cmd (list cli "--compiler" comp "--lib-dir" "lib" "--file" "tests/graphql_test.aln"
                          "--expand-macros" "--out" out-p)
         "reg_gql")
       out-p)))
@@ -2721,7 +2721,7 @@
                      (vec 'air "air:reg_gql:air" gql-lp "reg_gql_air" nil)
                      (vec 'air "air:reg_gql:m4b" gql-lp "reg_gql_m4b" t)
                      ;; reg_gql at -O2 is skipped while upstream -O2 helper inlining exposes non-exact MV nil fallback
-                     ;; flowing into `(fix)` loop header `exp.graphql/p-enum-vals` (`reg_cr_loop`/`reg_arena_hnd` cover -O2).
+                     ;; flowing into `(fix)` loop header `graphql/p-enum-vals` (`reg_cr_loop`/`reg_arena_hnd` cover -O2).
                      (vec 'enc "enc")
                      (vec 'air "air:hello_pure:air" "examples/hello_pure.aln" "hello_pure_air" nil)
                      (vec 'air "air:multicore_actors:air" "examples/multicore_actors.aln" "multicore_actors_air" nil)

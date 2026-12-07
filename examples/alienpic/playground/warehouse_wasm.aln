@@ -1,21 +1,21 @@
 ;;; examples/alienpic/playground/warehouse_wasm.aln -- Browser wasm32-web AlienDW Wave 7 AlienQL Engine
 ;;; Runs real pure AlienDW (ALNDW1 DEFLATE stripes under TrustUntrusted, pre-optimization AlienQL join
 ;;; policy, pre-execution DwPlan cardinality/projection/sort/GROUP BY byte guards, Wave 7 vectorized
-;;; aql_exec_vec execution, render-only exp.dw.sql_render SQL export, direct DwColChunk summaries &
+;;; aql_exec_vec execution, render-only dw.sql_render SQL export, direct DwColChunk summaries &
 ;;; leak-free ML feature extraction, and incremental 512 KiB JSON result serialization).
 ;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --file ... --out-obj alienpic_warehouse.wasm
 
 (import result :as res)
-(import exp.crypto :as crypto)
-(import exp.json :as json)
-(import exp.dw.schema :as dws)
-(import exp.dw.column :as dwc)
-(import exp.dw.format :as dwf)
-(import exp.dw.plan :as dwp)
-(import exp.dw.aql :as aql)
-(import exp.dw.aql_exec_vec :as av)
-(import exp.dw.sql_render :as dwsr)
-(import exp.ml.math_pure :as mp)
+(import crypto :as crypto)
+(import json :as json)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import dw.format :as dwf)
+(import dw.plan :as dwp)
+(import dw.aql :as aql)
+(import dw.aql_exec_vec :as av)
+(import dw.sql_render :as dwsr)
+(import ml.math_pure :as mp)
 (import wh_schema :as whs)
 (import wh_guard :as whg)
 

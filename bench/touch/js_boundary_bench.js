@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /*
  * bench/touch/js_boundary_bench.js -- Arm 4 & 5 driver (JS + Native C11
- * Boundary Proxy), docs/EXP-TOUCH.md section 7.1.
+ * Boundary Proxy), docs/TOUCH.md section 7.1.
  *
  * TRUE RN-Fabric-style boundary proxy (ZERO am_vm bytecode execution!):
  *   1. JS runs update() and view() (and renderRow() for LazyList workloads),

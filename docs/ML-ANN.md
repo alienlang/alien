@@ -1,10 +1,10 @@
-# CPU ANN Retrieval Engine (`ANN_*` verbs, `exp.ml.ann`, `exp.ml.ann_rt`)
+# CPU ANN Retrieval Engine (`ANN_*` verbs, `ml.ann`, `ml.ann_rt`)
 
 The `alien-ml-rt` daemon ships a CPU approximate nearest neighbor engine for the retrieval
 stage of recommendation pipelines. It mirrors the open-source FAISS index family
 (`IndexFlat`, `IndexIVFFlat`, `IndexIVFPQ`, `IndexHNSWFlat`) and hnswlib, and is driven
-from Alien through [`lib/exp/ml/ann_rt.aln`](../lib/exp/ml/ann_rt.aln). Pure references
-live in [`lib/exp/ml/ann.aln`](../lib/exp/ml/ann.aln) (`--caps none`), the engine in
+from Alien through [`lib/ml/ann_rt.aln`](../lib/ml/ann_rt.aln). Pure references
+live in [`lib/ml/ann.aln`](../lib/ml/ann.aln) (`--caps none`), the engine in
 [`ext/ml/rt_ann_ops.h`](../ext/ml/rt_ann_ops.h), the tests in
 [`tests/ml/m11_ann_test.aln`](../tests/ml/m11_ann_test.aln), and a full retrieve-then-rank
 demo in [`examples/ml/two_stage_retrieval.aln`](../examples/ml/two_stage_retrieval.aln).
@@ -102,13 +102,13 @@ rewritten after load cannot cause out-of-bounds access. Truncating a mapped file
 daemon still raises `SIGBUS` (the same caveat as FAISS mmap indexes); use `mmap=0` for files
 that may change.
 
-## Client API (`exp.ml.ann_rt`)
+## Client API (`ml.ann_rt`)
 
 `ann-rt-create`, `ann-rt-train`, `ann-rt-add`, `ann-rt-search`, `ann-rt-save`, `ann-rt-load`,
 `ann-rt-free`, `ann-rt-info`, `ann-rt-export`, plus host-vector helpers `ann-rt-train-vecs`,
 `ann-rt-add-vecs`, `ann-rt-search-vecs`, `ann-rt-upload-bitmap`, and
 `ann-rt-download-labels` (signed labels, `-1` padding). Specs and search parameters come from
-`exp.ml.ann` (`ann-flat-spec`, `ann-ivf-flat-spec`, `ann-ivf-pq-spec`, `ann-hnsw-spec`,
+`ml.ann` (`ann-flat-spec`, `ann-ivf-flat-spec`, `ann-ivf-pq-spec`, `ann-hnsw-spec`,
 `ann-search-params`), which also provides `ann-exact-topk`, `ann-ivf-topk`, `ann-kmeans`,
 `ann-pq-train`, `ann-pq-encode`, `ann-ivfpq-topk`, `ann-recall-at-k` (k-recall@k),
 `ann-hit-rate-at-k` (1-recall@k) and `ann-mrr`.

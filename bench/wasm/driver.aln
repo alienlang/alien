@@ -1,5 +1,5 @@
 ;;; Native Alien benchmark worker. The only effects are file input, the clock and the one result line.
-(import exp.wasm :as w)
+(import wasm :as w)
 (import result :as r)
 
 ;; Runs the requested number of calls on the same validated module, retaining each updated instance.

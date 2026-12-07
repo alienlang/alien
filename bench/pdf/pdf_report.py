@@ -1,4 +1,4 @@
-"""Python baseline for the exp.pdf benchmark: writes the same deterministic 200-page report as bench/pdf/pdf_report.aln
+"""Python baseline for the pdf benchmark: writes the same deterministic 200-page report as bench/pdf/pdf_report.aln
 with fpdf2 (heading with bookmark, two wrapped paragraphs, a bordered zebra-striped four-column table and a bar or
 line chart per page, FlateDecode content) and extracts the text of any PDF with pypdf.
 
@@ -140,7 +140,7 @@ def write(path, pages):
     pdf.set_margins(72, 72, 72)
     pdf.set_auto_page_break(True, margin=72)
     pdf.set_title('Benchmark report')
-    pdf.set_author('exp.pdf bench')
+    pdf.set_author('pdf bench')
     x = 12345
     for i in range(pages):
         title, x = words_n(x, 3)

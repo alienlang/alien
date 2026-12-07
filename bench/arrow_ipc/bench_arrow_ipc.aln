@@ -1,15 +1,15 @@
 #!/usr/bin/env alien-run
-;;; bench/arrow_ipc/bench_arrow_ipc.aln -- exp.arrow_ipc side of the Arrow IPC head-to-head with pyarrow
+;;; bench/arrow_ipc/bench_arrow_ipc.aln -- arrow_ipc side of the Arrow IPC head-to-head with pyarrow
 ;;; (bench/arrow_ipc/bench_arrow_ipc.py). Modes: read-file (load the file with mmap-file, then read every batch),
 ;;; read-bytes (read every batch from bytes already in memory), write and write-lz4 (write the table loaded from
 ;;; the file to an in-memory IPC file, UNCOMPRESSED or LZ4_FRAME). Prints one RESULT line: median and minimum wall
 ;;; time per iteration, CPU time per iteration (from /proc/self/stat) and the peak RSS (VmHWM).
 ;;; Usage: build/alien-run bench/arrow_ipc/bench_arrow_ipc.aln <mode> <file.arrow> [iterations]
 
-(import exp.arrow_ipc :as a)
-(import exp.arrow_ipc_meta :as m)
-(import exp.arrow_ipc_write :as w)
-(import exp.str :as s)
+(import arrow_ipc :as a)
+(import arrow_ipc_meta :as m)
+(import arrow_ipc_write :as w)
+(import str :as s)
 (import result :as r)
 
 ;; Total rows of a table, so the work cannot be skipped.

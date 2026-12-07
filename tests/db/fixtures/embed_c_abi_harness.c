@@ -1,4 +1,4 @@
-/* tests/db/fixtures/embed_c_abi_harness.c -- C-ABI contract checks for lib/exp/db/embed_c.aln
+/* tests/db/fixtures/embed_c_abi_harness.c -- C-ABI contract checks for lib/db/embed_c.aln
  *
  * Built by tests/db/embed_c_abi_test.aln against the --lib object and its --emit-header header (alndb.h):
  *   - size validation (R61-1): row / node counts above 33,554,432 return 0 at once with no error (unchecked, the

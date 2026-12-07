@@ -6,4 +6,4 @@ These are synthetic inputs and output from the reference CLIs, not samples of th
 - `zstd-trained.dict` was produced by `zstd --train-fastcover=k=50,d=8,f=15,steps=1,accel=1 --maxdict=4096 --dictID=465301 -T1` on 120 synthetic JSON-lines logs. `zstd-dict.zst` compresses another synthetic log with that trained dictionary at level 2. `zstd-raw-dict.zst` uses the three synthetic logs concatenated in `zstd-raw.dict` as raw dictionary bytes at level 3. The `.expected` files are the full uncompressed inputs.
 - `lz4-checked.lz4` was produced with `lz4 -BD -B4 -BX --content-size -c`; the `.expected` file contains repeated runs of a NUL-terminated text prefix followed by the bytes from 0 through 79. The frame has header, block, and content checksums. A separate handwritten fixture requires a back-reference that crosses a block boundary.
 
-`tests/run_exp_pkg_test.aln` passes these byte strings to the test functions as file arguments so the codecs and their unit tests can run with `--caps none`.
+`tests/run_pkg_test.aln` passes these byte strings to the test functions as file arguments so the codecs and their unit tests can run with `--caps none`.

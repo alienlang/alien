@@ -1,0 +1,318 @@
+;;; Transactional email outbox, verified SMTP/HTTP delivery, and private development previews.
+;;; Delivery is at least once. A crash after acceptance but before lease completion can resend a message.
+(module mvc.mail
+  (import result :as res)
+  (import mvc.mail_core :as mc)
+  (import mvc.model :as mdl)
+  (import mvc.job :as job)
+  (import mvc.core :as core)
+  (import mvc.service_net :as wire)
+  (import web.types :as wt)
+  (import web.html :as html)
+  (import webauth :as url)
+  (import crypto :as crypto)
+  (import acr_net :as net)
+  (export MailTransport SmtpTransport HttpApiTransport MemoryPreviewTransport
+    SmtpCfg make-smtpcfg SmtpTlsMode SmtpTlsImplicit SmtpTlsStartTls SmtpTlsPlainLoopback
+    SmtpAuth SmtpAuthNone SmtpAuthPlain SmtpAuthLogin HttpApiCfg make-httpapicfg
+    mail-enqueue-outbox-op mail-render-with-clock mail-send! mail-start-outbox
+    mail-preview-start mail-preview-stop mail-preview-page)
+
+  (data SmtpTlsMode (SmtpTlsImplicit (ca-pem-or-path str)) (SmtpTlsStartTls (ca-pem-or-path str))
+    (SmtpTlsPlainLoopback (allow-plain-auth bool)))
+  (data SmtpAuth (SmtpAuthNone) (SmtpAuthPlain (username str) (password str)) (SmtpAuthLogin (username str) (password str)))
+  (struct SmtpCfg (host str) (port i64) (ehlo-domain str) (tls-mode SmtpTlsMode) (auth SmtpAuth) (timeout-ms i64))
+  (struct HttpApiCfg (url str) (authorization str) (headers (list (pair str str))) (ca-pem-or-path str) (timeout-ms i64))
+  (data PreviewReply (PreviewAck (ref i64)) (PreviewRows (ref i64) (rows (list str))))
+  (data PreviewCmd (PreviewPut (ref i64) (source str) (reply (pid PreviewReply)))
+    (PreviewGet (ref i64) (reply (pid PreviewReply))) (PreviewStop))
+  (data MailTransport (SmtpTransport (cfg SmtpCfg)) (HttpApiTransport (cfg HttpApiCfg))
+    (MemoryPreviewTransport (preview (pid PreviewCmd))))
+  (struct SmtpReply (conn wire/ServiceConn) (code i64))
+
+  ;; Return an operation to include with domain writes in the same transaction, not a separate enqueue RPC.
+  (def mail-enqueue-outbox-op ((p mc/MailJobPayload)) -> (res/Result mdl/RepoWriteOp core/RepoErr)
+    (if (not (mc/mail-http-authorization-p (mc/mailjobpayload-idempotency-key p)))
+      (res/Err (core/RepoErrValidation "invalid mail idempotency key"))
+      (match (job/make-job-insert (mc/mailjobpayload-queue p) (mc/mailjobpayload-job-name p)
+               (mc/mailjobpayload-payload-json p) (mc/mailjobpayload-idempotency-key p)
+               (mc/mailjobpayload-max-attempts p) (mc/mailjobpayload-run-at-unix-ms p))
+        ((res/Err e) (res/Err e)) ((res/Ok j) (res/Ok (mdl/OpInsertOutboxJob j))))))
+
+  ;; Mint stable headers before enqueue from validated UTC time and kernel entropy.
+  (def mail-render-with-clock ((msg mc/ValidatedEmail) (unix-seconds i64) (id-domain str))
+      -> (res/Result (vec str) mc/MailErr) !fs-ro
+    (match (mc/mail-date-utc unix-seconds)
+      ((res/Err e) (res/Err e))
+      ((res/Ok date)
+       (let ((id (cat "<" (crypto/hex-encode (sys-random-bytes 16)) "@" id-domain ">")))
+         (match (mc/mail-render-rfc5322 msg date id)
+           ((res/Err e) (res/Err e)) ((res/Ok bytes) (res/Ok (vec date id bytes))))))))
+
+  ;; Validate all authentication input before any connection or SASL framing.
+  (def- auth-ok ((auth SmtpAuth) (allowed bool)) -> bool
+    (match auth
+      ((SmtpAuthNone) t)
+      ((SmtpAuthPlain u p) (and allowed (mc/mail-sasl-credential-p u) (mc/mail-sasl-credential-p p)))
+      ((SmtpAuthLogin u p) (and allowed (mc/mail-sasl-credential-p u) (mc/mail-sasl-credential-p p)))))
+
+  ;; Compute an upper-bounded full jitter interval without trusting an unbounded attempt count.
+  (def- retry-delay ((attempt i64)) -> i64 !fs-ro
+    (let* ((power (cond ((fx< attempt 0) 0) ((fx> attempt 10) 10) (t attempt)))
+           (n (fx* 500 (fxshl 1 power))) (limit (if (fx> n 300000) 300000 n))
+           (r (sys-random-bytes 4)))
+      (if (fx= (len r) 4) (fxmod (bytes-u32-at r 0) (fx+ limit 1)) limit)))
+
+  ;; Emit sanitized retry metadata with no provider diagnostics, message text or credentials.
+  (def- retry ((attempt i64) (after (? i64)) (why str)) -> job/JobExecOutcome !fs-ro
+    (let ((j (retry-delay attempt))) (job/JobExecRetryIn (if (and after (fx> after j)) after j) why)))
+
+  ;; Check one SMTP reply code before accepting it as a response to the current command.
+  (def- reply-code ((s str) (end i64)) -> i64
+    (if (fx< end 3) -1
+      (let ((a (byte s 0)) (b (byte s 1)) (c (byte s 2)))
+        (if (and (fx>= a 50) (fx<= a 53) (fx>= b 48) (fx<= b 57) (fx>= c 48) (fx<= c 57))
+          (fx+ (fx* 100 (fx- a 48)) (fx+ (fx* 10 (fx- b 48)) (fx- c 48))) -1))))
+
+  ;; Use one deadline for the entire exchange; bound lines, line count and total bytes independently.
+  (def- smtp-read ((c wire/ServiceConn) (buf str) (dl i64) (expected i64) (lines i64) (size i64)) -> (? SmtpReply) !io
+    (let ((p (string-find buf "\r\n" 0)))
+      (cond
+        ((or (fx>= lines 64) (fx> (fx+ size (len buf)) 16384)
+             (fx> (if (fx< p 0) (len buf) p) 2048)) (wire/service-close c) nil)
+        ((fx< p 0)
+         (let ((r (wire/service-read c 2048 dl)))
+           (if (null r) nil (smtp-read (car r) (cat buf (cdr r)) dl expected lines size))))
+        (t
+         (let* ((code (reply-code buf p)) (sep (if (fx<= p 3) 32 (byte buf 3)))
+                (end (fx+ p 2)) (remaining (sub buf end (len buf))))
+           (cond
+             ((or (fx< code 0) (and (fx>= expected 0) (not (fx= code expected)))
+                  (not (or (fx= sep 32) (fx= sep 45)))
+                  (and (fx> p 3) (not (wt/valid-header-val-p (sub buf 4 p))))) (wire/service-close c) nil)
+             ((fx= sep 45) (smtp-read c remaining dl code (fx+ lines 1) (fx+ size end)))
+             ((not (equal remaining "")) (wire/service-close c) nil)
+             (t (make-smtpreply c code))))))))
+
+  ;; Send a command with CRLF and read its complete reply. I/O failure consumes the connection.
+  (def- command ((c wire/ServiceConn) (s str) (dl i64)) -> (? SmtpReply) !io
+    (let ((next (wire/service-write c (cat s "\r\n") dl)))
+      (if (null next) nil (smtp-read next "" dl -1 0 0))))
+
+  ;; Turn any non-expected reply into an outcome without reflecting the server's reply text.
+  (def- smtp-failure ((r (? SmtpReply)) (attempt i64)) -> job/JobExecOutcome (!io !fs-ro)
+    (if (null r) (retry attempt nil "SMTP I/O or reply failure")
+      (let ((code (smtpreply-code r)))
+        (wire/service-close (smtpreply-conn r))
+        (if (fx>= code 500) (job/JobExecDeadLetter (cat "SMTP rejected with " (str code)))
+          (retry attempt nil (cat "SMTP incomplete delivery: " (str code)))))))
+
+  ;; LOGIN proceeds only on two 334 challenges, then leaves the final 235 for the caller.
+  (def- smtp-login ((c wire/ServiceConn) (u str) (p str) (dl i64)) -> (? SmtpReply) !io
+    (let ((r (command c "AUTH LOGIN" dl)))
+      (if (and r (fx= (smtpreply-code r) 334))
+        (let ((r2 (command (smtpreply-conn r) (crypto/base64-encode u) dl)))
+          (if (and r2 (fx= (smtpreply-code r2) 334)) (command (smtpreply-conn r2) (crypto/base64-encode p) dl) r2)) r)))
+
+  ;; Do not send a DATA terminator until transparency encoding and final-line normalization are complete.
+  (def- smtp-data ((c wire/ServiceConn) (s str) (dl i64) (attempt i64)) -> job/JobExecOutcome (!io !fs-ro)
+    (let ((r (command c "DATA" dl)))
+      (if (and r (fx= (smtpreply-code r) 354))
+        (let* ((body (mc/mail-smtp-dot-stuff s))
+               (sep (if (and (fx>= (len body) 2) (string-eq-at body (fx- (len body) 2) "\r\n")) "" "\r\n"))
+               (final (command (smtpreply-conn r) (cat body sep ".") dl)))
+          (if (and final (fx= (smtpreply-code final) 250))
+            (progn (wire/service-close (smtpreply-conn final)) (job/JobExecOk))
+            (smtp-failure final attempt)))
+        (smtp-failure r attempt))))
+
+  ;; Require every recipient before DATA, so a rejected RCPT never triggers partial envelope delivery.
+  (def- smtp-recipients ((c wire/ServiceConn) (rcpts (list str)) (bytes str) (dl i64) (attempt i64))
+      -> job/JobExecOutcome (!io !fs-ro)
+    (if (null rcpts) (smtp-data c bytes dl attempt)
+      (let ((r (command c (cat "RCPT TO:<" (car rcpts) ">") dl)))
+        (if (and r (member (smtpreply-code r) (list 250 251 252)))
+          (smtp-recipients (smtpreply-conn r) (cdr rcpts) bytes dl attempt)
+          (smtp-failure r attempt)))))
+
+  ;; Envelope addresses came from the validated draft, not from the rendered headers.
+  (def- smtp-envelope ((c wire/ServiceConn) (email mc/ValidatedEmail) (bytes str) (dl i64) (attempt i64))
+      -> job/JobExecOutcome (!io !fs-ro)
+    (let ((r (command c (cat "MAIL FROM:<" (mc/mail-from email) ">") dl)))
+      (if (and r (fx= (smtpreply-code r) 250))
+        (smtp-recipients (smtpreply-conn r) (mc/mail-recipients email) bytes dl attempt)
+        (smtp-failure r attempt))))
+
+  ;; Authenticate only after EHLO, on an implicitly verified connection or explicit loopback opt-in.
+  (def- smtp-auth ((c wire/ServiceConn) (auth SmtpAuth) (msg mc/ValidatedEmail) (bytes str) (dl i64) (attempt i64))
+      -> job/JobExecOutcome (!io !fs-ro)
+    (let ((r (match auth
+               ((SmtpAuthNone) (make-smtpreply c 235))
+               ((SmtpAuthPlain u p) (command c (cat "AUTH PLAIN " (crypto/base64-encode (cat (bytes-byte 0) u (bytes-byte 0) p))) dl))
+               ((SmtpAuthLogin u p) (smtp-login c u p dl)))))
+      (if (and r (fx= (smtpreply-code r) 235))
+        (smtp-envelope (smtpreply-conn r) msg bytes dl attempt) (smtp-failure r attempt))))
+
+  ;; Start an SMTP transaction from a complete greeting and successful EHLO response.
+  (def- smtp-exchange ((conn (? wire/ServiceConn)) (cfg SmtpCfg) (msg mc/ValidatedEmail) (bytes str) (dl i64) (attempt i64))
+      -> job/JobExecOutcome (!io !fs-ro)
+    (let ((greeting (if (null conn) nil (smtp-read conn "" dl -1 0 0))))
+      (if (and greeting (fx= (smtpreply-code greeting) 220))
+        (let ((ehlo (command (smtpreply-conn greeting) (cat "EHLO " (smtpcfg-ehlo-domain cfg)) dl)))
+          (if (and ehlo (fx= (smtpreply-code ehlo) 250))
+            (smtp-auth (smtpreply-conn ehlo) (smtpcfg-auth cfg) msg bytes dl attempt) (smtp-failure ehlo attempt)))
+        (smtp-failure greeting attempt))))
+
+  ;; Dialable hosts are DNS names or IPv4 literals, not SMTP bracketed addresses.
+  (def- endpoint-host-p ((host str)) -> bool
+    (and (mc/mail-ehlo-domain-p host) (fx< (bytes-find-byte host 0 91) 0)))
+
+  ;; Report only sanitized, permanent SMTP configuration failures.
+  (def- smtp-config-error ((cfg SmtpCfg)) -> (? str)
+    (let* ((host (smtpcfg-host cfg)) (port (smtpcfg-port cfg)) (auth (smtpcfg-auth cfg))
+           (valid (and (fx>= port 1) (fx<= port 65535) (endpoint-host-p host)
+                       (mc/mail-ehlo-domain-p (smtpcfg-ehlo-domain cfg)))))
+      (match (smtpcfg-tls-mode cfg)
+        ((SmtpTlsStartTls _) "MailErrStartTlsUnavailable")
+        ((SmtpTlsImplicit _) (if (and valid (auth-ok auth t)) nil "invalid SMTP configuration"))
+        ((SmtpTlsPlainLoopback allow)
+         (if (and valid (wire/service-loopback-p host) (auth-ok auth allow)) nil "invalid plain loopback SMTP configuration")))))
+
+  ;; Reject invalid settings before opening a connection, including for direct callers outside the outbox.
+  (def- smtp-send ((cfg SmtpCfg) (msg mc/ValidatedEmail) (bytes str) (attempt i64)) -> job/JobExecOutcome (!io !fs-ro !try)
+    (let ((why (smtp-config-error cfg)))
+      (if why (job/JobExecDeadLetter why)
+        (let ((host (smtpcfg-host cfg)) (port (smtpcfg-port cfg)) (dl (wire/service-deadline (smtpcfg-timeout-ms cfg))))
+          (match (smtpcfg-tls-mode cfg)
+            ((SmtpTlsImplicit ca) (smtp-exchange (wire/service-open-tls host port ca dl) cfg msg bytes dl attempt))
+            ((SmtpTlsPlainLoopback _) (smtp-exchange (wire/service-open-loopback host port dl) cfg msg bytes dl attempt))
+            ((SmtpTlsStartTls _) (job/JobExecDeadLetter "MailErrStartTlsUnavailable")))))))
+
+  ;; HTTP acceptance is decided at a valid final head. Retry only transient status classes and I/O failure.
+  (def- http-outcome ((r (? wire/ServiceHttpReply)) (attempt i64) (now i64)) -> job/JobExecOutcome !fs-ro
+    (if (null r) (retry attempt nil "HTTP mail I/O or response failure")
+      (let* ((status (wire/servicehttpreply-status r)) (why (cat "HTTP mail status " (str status)))
+             (v (get (wire/servicehttpreply-headers r) "retry-after"))
+             (after (if (stringp v) (mc/mail-retry-after-ms v now) nil)))
+        (cond ((and (fx>= status 200) (fx< status 300)) (job/JobExecOk))
+              ((or (fx>= status 500) (member status (list 408 425 429))) (retry attempt after why))
+              (t (job/JobExecDeadLetter why))))))
+
+  ;; Parse and validate the fixed endpoint without connecting or exposing credentials in errors.
+  (def- http-endpoint ((cfg HttpApiCfg)) -> (res/Result url/Url str)
+    (if (not (and (mc/mail-http-authorization-p (httpapicfg-authorization cfg)) (mc/mail-http-headers-p (httpapicfg-headers cfg))))
+      (res/Err "invalid HTTP mail authorization or headers")
+      (match (url/url-parse (httpapicfg-url cfg))
+        ((res/Err _) (res/Err "invalid HTTP mail endpoint"))
+        ((res/Ok u)
+         (let ((host (url/url-host u)) (p (or (url/url-port u) 443)))
+           (if (and host (endpoint-host-p host)
+                    (or (equal (url/url-scheme u) "https") (and (equal (url/url-scheme u) "http") (wire/service-loopback-p host)))
+                    (null (url/url-userinfo u)) (null (url/url-fragment u)) (fx>= p 1) (fx<= p 65535))
+             (res/Ok u) (res/Err "invalid HTTP mail endpoint")))))))
+
+  ;; Send the provider request to a validated endpoint without redirects.
+  (def- http-url-send ((cfg HttpApiCfg) (u url/Url) (body str) (idem str) (attempt i64) (now i64))
+      -> job/JobExecOutcome (!io !fs-ro !try)
+    (let* ((host (or (url/url-host u) "")) (tls-p (equal (url/url-scheme u) "https"))
+           (default (if tls-p 443 80)) (p (or (url/url-port u) default))
+           (dl (wire/service-deadline (httpapicfg-timeout-ms cfg)))
+           (c (if tls-p (wire/service-open-tls host p (httpapicfg-ca-pem-or-path cfg) dl) (wire/service-open-loopback host p dl)))
+           (path (url/url-path u)) (query (url/url-query u))
+           (target (cat (if (equal path "") "/" path) (if query (cat "?" query) "")))
+           (hs (append (list (cons "Host" (if (fx= default p) host (cat host ":" (str p))))
+                       (cons "Content-Type" "application/json") (cons "Authorization" (httpapicfg-authorization cfg))
+                       (cons "Idempotency-Key" idem)) (httpapicfg-headers cfg))))
+      (http-outcome (if c (wire/service-http-request c "POST" target hs body -1 dl) nil) attempt now)))
+
+  ;; Validate before rendering a payload or opening a provider connection.
+  (def- http-send ((cfg HttpApiCfg) (d mc/MailDelivery) (idem str) (attempt i64) (now i64))
+      -> job/JobExecOutcome (!io !fs-ro !try)
+    (match (http-endpoint cfg)
+      ((res/Err why) (job/JobExecDeadLetter why))
+      ((res/Ok u)
+       (match (mc/mail-render-provider-json (mc/maildelivery-email d) (mc/maildelivery-date d) (mc/maildelivery-msg-id d))
+         ((res/Err _) (job/JobExecDeadLetter "invalid provider mail payload"))
+         ((res/Ok body) (http-url-send cfg u body idem attempt now))))))
+
+  ;; Keep only the newest preview entries, with fixed entry and per-entry byte bounds.
+  (def- keep-preview ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx<= n 0)) (reverse acc) (keep-preview (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Truncate at a UTF-8 boundary before escaping for the preview page.
+  (def- preview-cut ((s str) (i i64)) -> i64
+    (if (fx= (fxand (byte s i) 192) 128) (preview-cut s (fx- i 1)) i))
+
+  ;; A data-only preview actor stores rendered source (never Bcc envelope fields).
+  (def- preview-loop ((cap i64) (rows (list str))) -> bool !actors
+    (recv-match
+      ((PreviewPut ref source reply)
+       (let ((s (if (fx> (len source) 8192) (sub source 0 (preview-cut source 8192)) source)))
+         (send reply (PreviewAck ref))
+         (preview-loop cap (cons s (keep-preview rows (fx- cap 1) nil)))))
+      ((PreviewGet ref reply) (send reply (PreviewRows ref rows)) (preview-loop cap rows))
+      ((PreviewStop) t)))
+
+  ;; Create a development-only preview transport. Mount the UI only behind the hardened dev gate.
+  (def mail-preview-start ((entries i64)) -> MailTransport !actors
+    (let ((cap (cond ((fx<= entries 0) 1) ((fx> entries 100) 100) (t entries))))
+      (MemoryPreviewTransport (spawn (lambda () -> bool (preview-loop cap nil)) nil))))
+
+  ;; Stop a preview actor and discard its in-memory messages.
+  (def mail-preview-stop ((transport MailTransport)) -> bool !actors
+    (match transport ((MemoryPreviewTransport p) (send p (PreviewStop)) t) (_ nil)))
+
+  ;; Escape source as text, not markup, when mounted at /mvc/_dev/mailbox.
+  (def- preview-doc ((rows (list str)) (b html/SafeHtmlBuilder)) -> html/SafeHtml
+    (if (null rows) (html/html-sb-finish b) (preview-doc (cdr rows) (html/html-sb-leaf b 'pre (car rows)))))
+
+  ;; Read an actor snapshot and produce escaped output for a caller that already checked dev authorization.
+  (def mail-preview-page ((transport MailTransport)) -> (? html/SafeHtml) (!actors !io)
+    (match transport
+      ((MemoryPreviewTransport p)
+       (let ((ref (net/acr-monotonic-ns)) ((me (pid PreviewReply)) (self)))
+         (send p (PreviewGet ref me))
+         (recv-match ((PreviewRows r rows) :when (fx= ref r) (preview-doc rows (html/html-builder-new)))
+           ((:after 2000) nil))))
+      (_ nil)))
+
+  ;; Deliver once, returning the exact extended job outcome; unknown results remain retryable.
+  (def mail-send! ((transport MailTransport) (d mc/MailDelivery) (idem str) (attempt i64) (now i64))
+      -> job/JobExecOutcome (!io !fs-ro !try !actors)
+    (if (not (mc/mail-http-authorization-p idem)) (job/JobExecDeadLetter "invalid mail idempotency key")
+      (match transport
+        ((HttpApiTransport cfg) (http-send cfg d idem attempt now))
+        (_ (match (mc/mail-render-rfc5322 (mc/maildelivery-email d) (mc/maildelivery-date d) (mc/maildelivery-msg-id d))
+             ((res/Err _) (job/JobExecDeadLetter "invalid mail payload"))
+             ((res/Ok bytes)
+              (match transport
+                ((SmtpTransport cfg) (smtp-send cfg (mc/maildelivery-email d) bytes attempt))
+                ((MemoryPreviewTransport p)
+                 (let ((ref (net/acr-monotonic-ns)) ((me (pid PreviewReply)) (self)))
+                   (send p (PreviewPut ref bytes me))
+                   (recv-match ((PreviewAck r) :when (fx= ref r) (job/JobExecOk))
+                     ((:after 2000) (retry attempt nil "mail preview unavailable")))))
+                (_ (job/JobExecDeadLetter "invalid mail transport")))))))))
+
+  ;; Detect configuration errors before a worker is allowed to claim durable jobs.
+  (def- transport-config-error ((transport MailTransport)) -> (? str)
+    (match transport
+      ((SmtpTransport cfg) (smtp-config-error cfg))
+      ((HttpApiTransport cfg) (match (http-endpoint cfg) ((res/Err why) why) ((res/Ok _) nil)))
+      ((MemoryPreviewTransport _) nil)))
+
+  ;; Reserve this queue for the specified mail job. Invalid transport configuration starts no workers.
+  (def mail-start-outbox ((repo mdl/MvcRepo) (queue str) (name str) (transport MailTransport)
+                          (workers i64) (lease-ms i64) (poll-ms i64) (max-restarts i64))
+      -> (res/Result job/JobPool mc/MailErr) (!io !fs-ro !actors !try)
+    (let ((why (transport-config-error transport)))
+      (if why (res/Err (mc/MailErrInvalid why))
+        (res/Ok (job/job-pool-start-ex repo queue workers lease-ms poll-ms 500 max-restarts
+          (lambda ((j job/MvcJob)) -> job/JobExecOutcome
+            (if (not (equal name (job/mvcjob-job-name j))) (job/JobExecDeadLetter "unknown mail job name")
+              (match (mc/mail-decode-job-payload (job/mvcjob-payload j))
+                ((res/Err _) (job/JobExecDeadLetter "invalid outbox mail payload"))
+                ((res/Ok d)
+                 (match (mdl/repo-now-ms repo)
+                   ((res/Err _) (retry (job/mvcjob-attempts j) nil "mail clock unavailable"))
+                   ((res/Ok now) (mail-send! transport d (or (job/mvcjob-idempotency-key j) "") (job/mvcjob-attempts j) (fx/ now 1000))))))))))))))

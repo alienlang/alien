@@ -2,11 +2,11 @@
 ;;; Compile and preflight a portable FX graph against a live PLAN_RUN daemon.
 ;;; From repo root: PATH="$PWD/build:$PATH" ./tools/scripts/alien-fx-import.aln --help
 
-(import exp.cli :as cli)
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.fx_import :as fx)
-(import exp.ml.runtime :as rt)
+(import cli :as cli)
+(import str :as s)
+(import sh :as sh)
+(import ml.fx_import :as fx)
+(import ml.runtime :as rt)
 
 ;; Documents opt-in verification and keeps the default compile independent of Python.
 (def- specs () -> (list any)

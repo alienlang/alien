@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/xlsx/run.aln -- Head-to-head interleaved benchmark: exp.xlsx (-O2) vs Python openpyxl (default & read_only/write_only)
+;;; bench/xlsx/run.aln -- Head-to-head interleaved benchmark: xlsx (-O2) vs Python openpyxl (default & read_only/write_only)
 ;;; Workloads on a realistic 50,000-row x 12-column financial/analytics workbook (600,018 cells, 100,006 formulas):
 ;;;   1. Write 50k x 12 workbook: Alien -O2 (level 1 & level 6) vs openpyxl default vs openpyxl write_only=True
 ;;;   2. Read 50k x 12 workbook: Alien -O2 vs openpyxl default vs openpyxl read_only=True (on BOTH Alien-written & openpyxl-written files)
@@ -7,8 +7,8 @@
 ;;; Usage: ./bench/xlsx/run.aln [data-dir [rounds [rows [cores]]]]
 ;;;        (defaults: /tmp/alien_xlsx_bench, 7 rounds, 50000 rows, cores 8-15)
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Extract value of key=... from a RESULT line, or "".
 (def- field-of ((line str) (key str)) -> str

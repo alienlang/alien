@@ -2,10 +2,10 @@
 ;;; tests/act2_oom_check.aln -- Verify an OOM actor dies alone and its monitor receives (down pid error)
 ;;; Usage: [TARGET=x86-64|aarch64] ./tests/act2_oom_check.aln [--target x86-64|aarch64] [work-dir]
 
-(import exp.str :as s)
-(import exp.cli :as cli)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import cli :as cli)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty (name fallback) !exec

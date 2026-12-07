@@ -1,0 +1,240 @@
+;;; Shared local derivative rules and allocation limits for pure autodiff.
+(module autodiff_rules
+  (export AdLimits make-adlimits adlimits-max-vars adlimits-max-outputs adlimits-max-elems
+          adlimits-max-nodes ad-limits ad-limits-valid? ad-shape? ad-finite? ad-finite-vec?
+          abs-f64 product bad-f64 Rule rule-v rule-x rule-y rule-xx rule-xy rule-yy unary binary)
+  (import ml.math_pure :as math)
+  (import raster_math :as rm)
+
+  ;; Bounds checked independently for seeds, outputs, flat dense matrices, and tape slots.
+  (struct AdLimits (max-vars i64) (max-outputs i64) (max-elems i64) (max-nodes i64))
+
+  ;; Defaults permit moderately sized dense problems without eagerly allocating the limits.
+  (def ad-limits () -> AdLimits (make-adlimits 4096 4096 1048576 1048576))
+
+  ;; All user limits must fit the runtime vector ABI, including those not used by a given driver.
+  (def ad-limits-valid? ((l AdLimits)) -> bool
+    (and (fx> (adlimits-max-vars l) 0) (fx<= (adlimits-max-vars l) 33554432)
+         (fx> (adlimits-max-outputs l) 0) (fx<= (adlimits-max-outputs l) 33554432)
+         (fx> (adlimits-max-elems l) 0) (fx<= (adlimits-max-elems l) 33554432)
+         (fx> (adlimits-max-nodes l) 0) (fx<= (adlimits-max-nodes l) 33554432)))
+
+  ;; A dense derivative shape must fit before multiplication is used as an allocation length.
+  (def ad-shape? ((l AdLimits) (n i64) (m i64)) -> bool
+    (and (ad-limits-valid? l) (fx> n 0) (fx> m 0) (fx<= n (adlimits-max-vars l))
+         (fx<= m (adlimits-max-outputs l)) (fx<= (fx* n m) (adlimits-max-elems l))))
+
+  ;; The invalid-value sentinel has a fixed quiet NaN representation and uses no division.
+  (def bad-f64 () -> f64 (bits->f64 9221120237041090560))
+
+  ;; Private unboxed finiteness check for internal rules.
+  (def- finite-i ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Rejects both infinities and all NaNs without narrowing finite subnormals.
+  (def ad-finite? ((x f64)) -> bool (finite-i x))
+
+  ;; Packed callback results are scanned once before they are consumed.
+  (def- finite-loop ((v f64-vec) (i i64) (n i64)) -> bool
+    (if (fx= i n) t
+      (and (finite-i (f64-vec-ref v i)) (finite-loop v (fx+ i 1) n))))
+
+  ;; Checks every packed lane before starting a derivative or solver pass.
+  (def ad-finite-vec? ((v f64-vec)) -> bool (finite-loop v 0 (f64-vec-len v)))
+
+  ;; Private unboxed absolute value preserving positive zero.
+  (def- abs-i ((x f64)) -> f64 (if (f64> x 0.0) x (f64- 0.0 x)))
+
+  ;; Finite absolute value also maps both signed zeros to positive zero.
+  (def abs-f64 ((x f64)) -> f64 (abs-i x))
+
+  ;; Private unboxed zero-seed-safe product.
+  (def- prod-i ((coefficient f64) (seed f64)) -> f64
+    (if (f64= seed 0.0) 0.0 (f64* coefficient seed)))
+
+  ;; An inactive seed has no contribution, even if a local derivative overflowed.
+  (def product ((coefficient f64) (seed f64)) -> f64 (prod-i coefficient seed))
+
+  ;; First and second local partials, reused by dual arithmetic and tape recording.
+  (struct Rule (v f64) (x f64) (y f64) (xx f64) (xy f64) (yy f64))
+
+  ;; Domain failures are sticky via the nonfinite primal, rather than raised.
+  (def- invalid () -> Rule (make-rule (bits->f64 9221120237041090560) 0.0 0.0 0.0 0.0 0.0))
+
+  ;; Packs a unary rule without needing a separate rule representation.
+  (def- one ((v f64) (x f64) (xx f64)) -> Rule (make-rule v x 0.0 xx 0.0 0.0))
+
+  ;; Log1p of a positive number no greater than one, with the rounding of 1+x corrected.
+  (def- log1p-small ((x f64)) -> f64
+    (let* ((u (f64+ 1.0 x)) (delta (f64- u 1.0)))
+      (if (f64= delta 0.0) x (f64* (math/log u) (f64/ x delta)))))
+
+  ;; Computes sigmoid and softplus without cancellation even in the tails.
+  (def- logistic ((op sym) (x f64)) -> Rule
+    (let* ((e (math/exp (f64- 0.0 (abs-i x)))) (den (f64+ 1.0 e))
+           (s (if (f64< x 0.0) (f64/ e den) (f64/ 1.0 den)))
+           (d (f64/ (f64/ e den) den)))
+      (if (eq op 'sigmoid)
+        (one s d (f64* d (f64- 1.0 (f64* 2.0 s))))
+        (one (f64+ (if (f64> x 0.0) x 0.0) (log1p-small e)) s d))))
+
+  ;; Uses a stable sech squared expression instead of 1-tanh(x)^2.
+  (def- tanh-rule ((x f64)) -> Rule
+    (let* ((v (math/tanh x)) (e (math/exp (f64* -2.0 (abs-i x))))
+           (q (f64+ 1.0 e)) (d (f64/ (f64/ (f64* 4.0 e) q) q)))
+      (one v d (f64* (f64* -2.0 v) d))))
+
+  ;; Horner evaluation of the alternating atan series on |x| <= tan(pi/8).
+  (def- atan-series ((x2 f64) (k i64) (p f64)) -> f64
+    (if (fx< k 1) p
+      (atan-series x2 (fx- k 1) (f64- (f64/ 1.0 (f64 (fx- (fx* 2 k) 1))) (f64* x2 p)))))
+
+  ;; Reduces the positive unit interval to a polynomial with a sub-ULP truncation error.
+  (def- atan-unit ((x f64)) -> f64
+    (if (f64> x 0.41421356237309503)
+      (let ((z (f64/ (f64- x 1.0) (f64+ x 1.0))))
+        (f64+ 0.7853981633974483 (f64* z (atan-series (f64* z z) 24 0.0))))
+      (f64* x (atan-series (f64* x x) 24 0.0))))
+
+  ;; Pure atan with explicit large-argument reduction and no unsafe conversions.
+  (def- atan-value ((x f64)) -> f64
+    (let* ((z (abs-i x)) (v (if (f64> z 1.0) (f64- 1.5707963267948966 (atan-unit (f64/ 1.0 z)))
+                               (atan-unit z))))
+      (if (f64< x 0.0) (f64- 0.0 v) v)))
+
+  ;; Selects a bounded ratio and resolves the negative-axis cut, including signed zero.
+  (def- atan2-value ((y f64) (x f64)) -> f64
+    (cond
+      ((f64> (abs-i y) (abs-i x))
+       (f64- (if (f64> y 0.0) 1.5707963267948966 -1.5707963267948966) (atan-value (f64/ x y))))
+      ((f64> x 0.0) (atan-value (f64/ y x)))
+      (t (f64+ (atan-value (f64/ y x))
+           (if (or (f64< y 0.0) (and (f64= y 0.0) (= (f64->bits y) 9223372036854775808)))
+             -3.141592653589793 3.141592653589793)))))
+
+  ;; The large-argument branch avoids squaring an unscaled input to atan.
+  (def- atan-rule ((x f64)) -> Rule
+    (let ((v (atan-value x)))
+      (if (f64> (abs-i x) 1.0)
+        (let* ((r (f64/ 1.0 x)) (q (f64+ 1.0 (f64* r r))) (z (f64/ r q)) (d (f64* r z)))
+          (one v d (f64* -2.0 (f64* d z))))
+        (let* ((q (f64+ 1.0 (f64* x x))) (d (f64/ 1.0 q)))
+          (one v d (f64* (f64* -2.0 x) (f64* d d)))))))
+
+  ;; Supplies the chosen zero subgradient at sqrt(0), but rejects negative inputs.
+  (def- sqrt-rule ((x f64)) -> Rule
+    (cond ((f64< x 0.0) (invalid)) ((f64= x 0.0) (one 0.0 0.0 0.0))
+          (t (let* ((v (f64sqrt x)) (d (f64/ 0.5 v))) (one v d (f64/ (f64* -0.5 d) x))))))
+
+  ;; Angle reduction accuracy is inherited from the zero-alloc pure math library.
+  (def- trig ((op sym) (x f64)) -> Rule
+    (let ((s (math/sin x)) (c (math/cos x)))
+      (case op
+        ((sin) (one s c (f64- 0.0 s)))
+        ((cos) (one c (f64- 0.0 s) (f64- 0.0 c)))
+        (else (if (f64= c 0.0) (invalid)
+                (let* ((v (f64/ s c)) (d (f64+ 1.0 (f64* v v))))
+                  (one v d (f64* (f64* 2.0 v) d))))))))
+
+  ;; Private unboxed unary elementary rule evaluator.
+  (def- unary-i ((op sym) (x f64)) -> Rule
+    (if (not (finite-i x)) (invalid)
+      (case op
+        ((neg) (one (f64- 0.0 x) -1.0 0.0))
+        ((exp) (let ((v (math/exp x))) (one v v v)))
+        ((log) (if (f64> x 0.0)
+                 (let ((d (f64/ 1.0 x))) (one (math/log x) d (f64* (f64- 0.0 d) d))) (invalid)))
+        ((sqrt) (sqrt-rule x))
+        ((sin cos tan) (trig op x))
+        ((tanh) (tanh-rule x))
+        ((sigmoid softplus) (logistic op x))
+        ((atan) (atan-rule x))
+        ((abs) (one (abs-i x) (cond ((f64< x 0.0) -1.0) ((f64> x 0.0) 1.0) (t 0.0)) 0.0))
+        (else (invalid)))))
+
+  ;; Evaluates unary elementary rules and validates their real-valued domains.
+  (def unary ((op sym) (x f64)) -> Rule (unary-i op x))
+
+  ;; A variable exponent needs a strictly positive base for real partial derivatives. When dx = y x^(y-1) is subnormal
+  ;; or zero, dxx is formed directly as y ((y-1) x^(y-2)), which can still be a normal number (that order keeps an
+  ;; overflowing y (y-1) from meeting an underflowed power).
+  (def- power ((x f64) (y f64)) -> Rule
+    (if (not (f64> x 0.0)) (invalid)
+      (let* ((v (math/pow x y)) (lx (math/log x)) (dy (f64* v lx))
+             (dx (prod-i (math/pow x (f64- y 1.0)) y))
+             (dxx (cond ((or (f64= y 0.0) (f64= y 1.0)) 0.0)
+                        ((and (f64< dx 2.2250738585072014e-308) (f64> dx -2.2250738585072014e-308))
+                         (f64* y (f64* (f64- y 1.0) (math/pow x (f64- y 2.0)))))
+                        (t (f64/ (f64* dx (f64- y 1.0)) x))))
+             (dxy (f64+ (math/pow x (f64- y 1.0)) (f64* dx lx))))
+        (make-rule v dx dy dxx dxy (f64* dy lx)))))
+
+  ;; A fixed exponent permits integer powers on negative bases and finite derivatives at zero. The second partial scales
+  ;; x^(y-2) by y (y-1), which is exact for the usual integer and half-integer exponents; once that product overflows
+  ;; (|y| > 1.3e154, so x^(y-2) is 0, 1 or infinite) it is formed as y ((y-1) x^(y-2)), the order power uses, so an
+  ;; underflowed power gives 0 instead of inf * 0 = NaN.
+  (def- power-fixed ((x f64) (y f64)) -> Rule
+    (cond
+      ((f64= y 0.0) (one 1.0 0.0 0.0))
+      ((f64= y 1.0) (one x 1.0 0.0))
+      ((f64= y 2.0) (one (f64* x x) (f64* 2.0 x) 2.0))
+      ((f64= x 0.0)
+       (cond ((f64> y 2.0) (one 0.0 0.0 0.0))
+             ((f64> y 1.0) (one 0.0 0.0 (bits->f64 9218868437227405312)))
+             (t (invalid))))
+      (t (let* ((d (f64* y (math/pow x (f64- y 1.0)))) (v (math/pow x y)) (p (math/pow x (f64- y 2.0))) (c (f64* y (f64- y 1.0))))
+           (one v d (if (finite-i c) (f64* c p) (f64* y (f64* (f64- y 1.0) p))))))))
+
+  ;; Scaled angle partials avoid overflow from x*x+y*y. Arguments are (y,x).
+  (def- angle ((y f64) (x f64)) -> Rule
+    (let ((s (rm/f64-max (abs-i x) (abs-i y))))
+      (if (f64= s 0.0) (one 0.0 0.0 0.0)
+        (let* ((u (f64/ y s)) (v (f64/ x s)) (q (f64+ (f64* u u) (f64* v v)))
+               (a (f64/ v q)) (b (f64/ u q))
+               (uu (f64/ (f64/ (f64* -2.0 (f64* a b)) s) s))
+               (uv (f64/ (f64/ (f64- (f64* b b) (f64* a a)) s) s)))
+          (make-rule (atan2-value y x) (f64/ a s) (f64/ (f64- 0.0 b) s)
+            uu uv (f64- 0.0 uu))))))
+
+  ;; The norm gradient is a unit vector, including for extremely scaled inputs. A subnormal norm is formed from the pair
+  ;; scaled by 2^54 first, since x / v and y / v of a rounded subnormal norm are not unit (1 and 1 at (5e-324, 5e-324)),
+  ;; and b^2 / v becomes (b / v) b when b^2 leaves the normal range, so a representable second partial never underflows.
+  (def- norm2 ((x f64) (y f64)) -> Rule
+    (let ((v (rm/f64-hypot x y)))
+      (cond
+        ((f64= v 0.0) (one 0.0 0.0 0.0))
+        ((f64< v 2.2250738585072014e-308) (norm2-tiny x y v))
+        (t (let* ((a (f64/ x v)) (b (f64/ y v)) (aa (f64* a a)) (bb (f64* b b)))
+             (make-rule v a b (if (f64< bb 2.2250738585072014e-308) (f64* (f64/ b v) b) (f64/ bb v)) (f64/ (f64* (f64- 0.0 a) b) v)
+               (if (f64< aa 2.2250738585072014e-308) (f64* (f64/ a v) a) (f64/ aa v))))))))
+
+  ;; Partials of a subnormal pair from the exactly scaled pair (2^54 x, 2^54 y), whose norm w is normal; second partials
+  ;; scale back by 2^54 exactly unless they overflow. v is the unscaled norm. Both direction cosines are at least 2^-52
+  ;; or zero here, so their squares stay normal.
+  (def- norm2-tiny ((x f64) (y f64) (v f64)) -> Rule
+    (let* ((k 18014398509481984.0) (xs (f64* x k)) (ys (f64* y k)) (w (rm/f64-hypot xs ys)) (a (f64/ xs w)) (b (f64/ ys w)))
+      (make-rule v a b (f64* (f64/ (f64* b b) w) k) (f64* (f64/ (f64* (f64- 0.0 a) b) w) k) (f64* (f64/ (f64* a a) w) k))))
+
+  ;; Uses the left branch at ties, giving a consistent subgradient in all modes.
+  (def- extreme ((op sym) (x f64) (y f64)) -> Rule
+    (if (if (eq op 'max) (f64< x y) (f64> x y))
+      (make-rule y 0.0 1.0 0.0 0.0 0.0) (one x 1.0 0.0)))
+
+  ;; Private unboxed binary rule evaluator.
+  (def- binary-i ((op sym) (x f64) (y f64)) -> Rule
+    (if (not (and (finite-i x) (finite-i y))) (invalid)
+      (case op
+        ((add) (make-rule (f64+ x y) 1.0 1.0 0.0 0.0 0.0))
+        ((sub) (make-rule (f64- x y) 1.0 -1.0 0.0 0.0 0.0))
+        ((mul) (make-rule (f64* x y) y x 0.0 1.0 0.0))
+        ((div) (if (f64= y 0.0) (invalid)
+                 (let* ((v (f64/ x y)) (a (f64/ 1.0 y)) (b (f64/ (f64- 0.0 v) y)))
+                   (make-rule v a b 0.0 (f64/ (f64- 0.0 a) y) (f64* -2.0 (f64/ b y))))))
+        ((pow) (power x y))
+        ((pow-const) (power-fixed x y))
+        ((atan2) (angle x y))
+        ((hypot) (norm2 x y))
+        ((min max) (extreme op x y))
+        (else (invalid)))))
+
+  ;; Evaluates local partials, guarding zero denominators before IEEE arithmetic.
+  (def binary ((op sym) (x f64) (y f64)) -> Rule (binary-i op x y)))

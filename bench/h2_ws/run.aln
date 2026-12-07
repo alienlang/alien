@@ -5,11 +5,11 @@
 ;;; Generates the fixtures, builds every arm, checks each arm's full output against a pinned SHA-256 (plus one
 ;;; ASan+UBSan run of the C arm per workload), then times REPS interleaved rounds pinned to CPU, rotating the arm
 ;;; order each round. Each sample records the arm's in-process codec time (the "ns=" it prints) and the process wall
-;;; time, CPU time and peak RSS from the bench/exp_xlang wait4 adapter. Writes SCRATCH/h2ws.*/results.json.
-(import exp.bench :as b)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.sjson :as json)
+;;; time, CPU time and peak RSS from the bench/xlang wait4 adapter. Writes SCRATCH/h2ws.*/results.json.
+(import bench :as b)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as json)
 
 ;; One benchmarked implementation: display name, the argv that runs it, and its toolchain version string.
 (struct Arm (name str) (args (list str)) (version str))
@@ -211,7 +211,7 @@
            (dir (stdout (checked (list (need "mktemp") "-d" (cat (sh/abs-path base) "/h2ws.XXXXXXXX")) "scratch directory")))
            (timer (cat dir "/timer")) (cc (need "cc")) (uptime (need "uptime")))
       (checked (list (nth 2 tools) "-c" cpu (need "true")) "CPU affinity")
-      (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../exp_xlang/timer.c")) "wait4 adapter")
+      (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../xlang/timer.c")) "wait4 adapter")
       (checked (list runner "--strict-types" "--caps" "fs,io" (cat src "/fixtures.aln") dir) "fixture generation")
       (let* ((as (arms root src dir)) (san (sanitizers src dir cpu)) (start (stdout (checked (list uptime) "uptime")))
              (body (suite (workloads) as dir timer cpu n)) (end (stdout (checked (list uptime) "uptime")))

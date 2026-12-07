@@ -14,9 +14,9 @@
 (import acr_net :as net)
 (import acr_quic :as q)
 (import acr_h3 :as h3)
-(import exp.web.router :as wr)
-(import exp.web.types :as wt)
-(import exp.web.h3_server :as h3s)
+(import web.router :as wr)
+(import web.types :as wt)
+(import web.h3_server :as h3s)
 
 ;; ---------------------------------------------------------------------------
 ;; Server

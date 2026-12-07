@@ -1,0 +1,553 @@
+;;; tests/ann_test.aln -- Exact oracles, HNSW/PQ/IVF-PQ recall, filtering, tombstones, serialization & SHA-256 parity.
+(import result :as res)
+(import ann :as ann)
+
+;; Deterministic 60-bit PRNG step for reproducible synthetic datasets.
+(def- rng-step ((s i64)) -> (pair i64 i64)
+  (let* ((s1 (fxand (fx+ s 704602925438635313) 1152921504606846975))
+         (z1 (fxand (fx* (fxxor s1 (fxshr s1 30)) 692096980949156205) 1152921504606846975))
+         (z2 (fxand (fx* (fxxor z1 (fxshr z1 27)) 965449036638838211) 1152921504606846975)))
+    (cons s1 (fxand (fxxor z2 (fxshr z2 31)) 1152921504606846975))))
+
+;; Uniform f64 in (0, 1] derived from rng-step.
+(def- rng-unit ((s i64)) -> (pair i64 f64)
+  (let ((st (rng-step s)))
+    (cons (car st) (f64/ (f64+ (f64 (fxand (cdr st) 4503599627370495)) 1.0) 4503599627370496.0))))
+
+;; Approximate standard normal via Irwin-Hall sum of 6 uniforms.
+(def- rand-gauss ((s i64) (rem i64) (acc f64)) -> (pair i64 f64)
+  (if (fx<= rem 0)
+    (cons s (f64* (f64- acc 3.0) 1.4142135623730951))
+    (let ((st (rng-unit s)))
+      (rand-gauss (car st) (fx- rem 1) (f64+ acc (cdr st))))))
+
+;; Fills n * dim Gaussian f32 lanes in place.
+(def- fill-gauss! ((i i64) (tot i64) (s i64) (out !f32-vec)) -> (pair i64 f32-vec)
+  (if (fx>= i tot)
+    (cons s out)
+    (let ((g (rand-gauss s 6 0.0)))
+      (fill-gauss! (fx+ i 1) tot (car g) (f32-vec-set out i (cdr g))))))
+
+;; Fills n * dim clustered Gaussian vectors around nc centers with noise sigma.
+(def- fill-clustered! ((cents f32-vec) (nc i64) (i i64) (n i64) (j i64) (dim i64)
+                       (sig f64) (s i64) (ci i64) (out !f32-vec)) -> (pair i64 f32-vec)
+  (cond
+    ((fx>= i n) (cons s out))
+    ((fx>= j dim)
+     (let ((st (rng-step s)))
+       (fill-clustered! cents nc (fx+ i 1) n 0 dim sig (car st) (fxmod (cdr st) nc) out)))
+    (t
+     (let* ((g (rand-gauss s 6 0.0))
+            (c (f32-vec-ref cents (fx+ (fx* ci dim) j)))
+            (v (f64+ c (f64* sig (cdr g)))))
+       (fill-clustered! cents nc i n (fx+ j 1) dim sig (car g) ci
+         (f32-vec-set out (fx+ (fx* i dim) j) v))))))
+
+;; Generates nc cluster centers and returns (next-seed . centers).
+(def- gen-centers ((nc i64) (dim i64) (seed i64)) -> (pair i64 f32-vec)
+  (fill-gauss! 0 (fx* nc dim) seed (f32-vec-make (fx* nc dim) 0.0)))
+
+;; Generates n clustered vectors around centers.
+(def- gen-clustered ((cents f32-vec) (nc i64) (n i64) (dim i64) (sig f64) (seed i64)) -> (pair i64 f32-vec)
+  (let ((st (rng-step seed)))
+    (fill-clustered! cents nc 0 n 0 dim sig (car st) (fxmod (cdr st) nc) (f32-vec-make (fx* n dim) 0.0))))
+
+;; Unwraps an Ok result or aborts the test with context.
+(def- (must-ok a) ((tag str) (r (res/Result a str))) -> a
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat tag ": unexpected Err: " e)))))
+
+;; Asserts condition ok or aborts with msg.
+(def- check! ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "ASSERT FAILED: " msg))))
+
+;; Absolute difference of two doubles.
+(def- f64-abs-diff ((a f64) (b f64)) -> f64
+  (let ((d (f64- a b))) (if (f64< d 0.0) (f64- 0.0 d) d)))
+
+;; Independent naive f64 distance oracle between query q[0..dim) and data row r.
+(def- naive-dist-loop ((mc i64) (q f32-vec) (data f32-vec) (ro i64) (j i64) (dim i64)
+                       (a f64) (b f64) (c f64)) -> f64
+  (if (fx>= j dim)
+    (cond
+      ((fx= mc 0) a)
+      ((fx= mc 1)
+       (if (or (not (f64> b 0.0)) (not (f64> c 0.0)))
+         1.0
+         (let* ((cs (f64/ a (f64* (f64sqrt b) (f64sqrt c))))
+                (cl (cond ((f64> cs 1.0) 1.0) ((f64< cs -1.0) -1.0) (t cs))))
+           (f64- 1.0 cl))))
+      (t (f64- 0.0 a)))
+    (let ((qx (f32-vec-ref q j))
+          (vx (f32-vec-ref data (fx+ ro j))))
+      (if (fx= mc 0)
+        (let ((df (f64- qx vx)))
+          (naive-dist-loop mc q data ro (fx+ j 1) dim (f64+ a (f64* df df)) b c))
+        (naive-dist-loop mc q data ro (fx+ j 1) dim (f64+ a (f64* qx vx))
+          (f64+ b (f64* qx qx)) (f64+ c (f64* vx vx)))))))
+
+;; Inserts (id . d) into canonical ascending list for naive oracle.
+(def- naive-insert ((id i64) (d f64) (xs (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (cond
+    ((null xs) (list (cons id d)))
+    ((or (f64< d (cdr (car xs))) (and (f64= d (cdr (car xs))) (fx< id (car (car xs)))))
+     (cons (cons id d) xs))
+    (t (cons (car xs) (naive-insert id d (cdr xs))))))
+
+;; Naive exact sorted list of all n distances.
+(def- naive-all ((mc i64) (q f32-vec) (data f32-vec) (i i64) (n i64) (dim i64)
+                 (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+  (if (fx>= i n)
+    acc
+    (naive-all mc q data (fx+ i 1) n dim
+      (naive-insert i (naive-dist-loop mc q data (fx* i dim) 0 dim 0.0 0.0 0.0) acc))))
+
+;; Compares ann-exact-topk hits against naive oracle within tol.
+(def- hits-match-naive? ((hits (vec ann/AnnHit)) (naive (list (pair i64 f64))) (i i64) (k i64)) -> bool
+  (cond
+    ((fx>= i k) t)
+    ((null naive) nil)
+    (t
+     (let ((h (vec-ref hits i))
+           (pr (car naive)))
+       (and (= (ann/annhit-id h) (car pr))
+            (f64< (f64-abs-diff (ann/annhit-dist h) (cdr pr)) 1.0e-11)
+            (hits-match-naive? hits (cdr naive) (fx+ i 1) k))))))
+
+;; Checks bit-exact equality of two AnnHit vectors (ids and exact f64->bits distances).
+(def- hits-bit-eq? ((a (vec ann/AnnHit)) (b (vec ann/AnnHit)) (i i64)) -> bool
+  (cond
+    ((not (fx= (len a) (len b))) nil)
+    ((fx>= i (len a)) t)
+    (t
+     (let ((ha (vec-ref a i))
+           (hb (vec-ref b i)))
+       (and (= (ann/annhit-id ha) (ann/annhit-id hb))
+            (= (f64->bits (ann/annhit-dist ha)) (f64->bits (ann/annhit-dist hb)))
+            (hits-bit-eq? a b (fx+ i 1)))))))
+
+;; Checks bit-exact equality of two batch hit vectors.
+(def- batch-bit-eq? ((a (vec (vec ann/AnnHit))) (b (vec (vec ann/AnnHit))) (i i64)) -> bool
+  (cond
+    ((not (fx= (len a) (len b))) nil)
+    ((fx>= i (len a)) t)
+    (t (and (hits-bit-eq? (vec-ref a i) (vec-ref b i) 0) (batch-bit-eq? a b (fx+ i 1))))))
+
+;; 60-bit FNV-1a mixer for deterministic transcript hashing.
+(def- mix ((h i64) (x int)) -> i64
+  (let ((lo (if (fixnump x) (fxand x 4294967295) (mod x 4294967296))))
+    (fxand (fx* (fxxor h (if (fixnump lo) lo 0)) 1099511628211) 1152921504606846975)))
+
+;; Hashes hit ids and exact f64->bits distances of one hit vector.
+(def- hash-hits ((hs (vec ann/AnnHit)) (i i64) (h i64)) -> i64
+  (if (fx>= i (len hs))
+    h
+    (let* ((x (vec-ref hs i))
+           (bits (f64->bits (ann/annhit-dist x)))
+           (h1 (mix (mix h (ann/annhit-id x)) bits))
+           (h2 (mix h1 (/ bits 4294967296))))
+      (hash-hits hs (fx+ i 1) h2))))
+
+;; Hashes an entire batch of hit vectors.
+(def- hash-batch ((bs (vec (vec ann/AnnHit))) (i i64) (h i64)) -> i64
+  (if (fx>= i (len bs)) h (hash-batch bs (fx+ i 1) (hash-hits (vec-ref bs i) 0 h))))
+
+;; Verifies exact brute-force top-k for one (dim, metric) pair against naive oracle.
+(def- test-exact-one ((dim i64) (met ann/AnnMetric) (mc i64) (seed i64)) -> i64
+  (let* ((lim (ann/default-ann-limits))
+         (n 40)
+         (p1 (fill-gauss! 0 (fx* n dim) seed (f32-vec-make (fx* n dim) 0.0)))
+         (p2 (fill-gauss! 0 dim (car p1) (f32-vec-make dim 0.0)))
+         (data (cdr p1))
+         (q (cdr p2))
+         (hits (must-ok "exact-one" (ann/ann-exact-topk data dim q 7 met lim)))
+         (nv (naive-all mc q data 0 n dim nil))
+         (_1 (check! (fx= (len hits) 7) "exact len"))
+         (_2 (check! (hits-match-naive? hits nv 0 7) "exact vs naive"))
+         (hk (must-ok "exact-k>n" (ann/ann-exact-topk data dim q 100 met lim)))
+         (_3 (check! (fx= (len hk) n) "exact k>n len"))
+         (_4 (check! (hits-match-naive? hk nv 0 n) "exact k>n naive")))
+    (hash-hits hits 0 146959810393466560)))
+
+;; Tests exact brute-force top-k across dims 1,4,16,64,128, all 3 metrics, ties, empty, zero cosine, extreme f32, and 1c==8c.
+(def- test-exact-suite () -> i64
+  (let* ((lim (ann/default-ann-limits))
+         (h0 (fx+ (test-exact-one 1 'l2 0 101)
+                  (fx+ (test-exact-one 4 'cosine 1 102)
+                       (fx+ (test-exact-one 16 'dot 2 103)
+                            (fx+ (test-exact-one 64 'l2 0 104)
+                                 (fx+ (test-exact-one 128 'cosine 1 105)
+                                      (test-exact-one 128 'dot 2 106)))))))
+         ;; Duplicate distances and canonical tie-breaking (id asc): 5 identical rows [1, 2, 3, 4].
+         (dup (f32-vec-from-list (list 1.0 2.0 3.0 4.0  1.0 2.0 3.0 4.0  1.0 2.0 3.0 4.0
+                                       5.0 6.0 7.0 8.0  1.0 2.0 3.0 4.0)))
+         (q4 (f32-vec-from-list (list 1.0 2.0 3.0 4.0)))
+         (dh (must-ok "dup-l2" (ann/ann-exact-topk dup 4 q4 3 'l2 lim)))
+         (_1 (check! (and (= (ann/annhit-id (vec-ref dh 0)) 0)
+                          (= (ann/annhit-id (vec-ref dh 1)) 1)
+                          (= (ann/annhit-id (vec-ref dh 2)) 2)
+                          (f64= (ann/annhit-dist (vec-ref dh 0)) 0.0)) "dup tie-break"))
+         ;; Empty dataset n = 0.
+         (eh (must-ok "empty-exact" (ann/ann-exact-topk (f32-vec-make 0 0.0) 4 q4 5 'l2 lim)))
+         (_2 (check! (fx= (len eh) 0) "empty exact"))
+         ;; Zero vectors in cosine: zero corpus row & zero query -> clean 1.0 (no NaN).
+         (zdata (f32-vec-from-list (list 0.0 0.0 0.0 0.0  1.0 0.0 0.0 0.0  0.0 1.0 0.0 0.0)))
+         (zcos1 (must-ok "zcos1" (ann/ann-exact-topk zdata 4 (f32-vec-from-list (list 0.0 0.0 0.0 0.0)) 3 'cosine lim)))
+         (_3 (check! (and (f64= (ann/annhit-dist (vec-ref zcos1 0)) 1.0)
+                          (f64= (ann/annhit-dist (vec-ref zcos1 1)) 1.0)
+                          (f64= (ann/annhit-dist (vec-ref zcos1 2)) 1.0)) "zero query cosine"))
+         (zcos2 (must-ok "zcos2" (ann/ann-exact-topk zdata 4 (f32-vec-from-list (list 1.0 0.0 0.0 0.0)) 3 'cosine lim)))
+         (_4 (check! (and (= (ann/annhit-id (vec-ref zcos2 0)) 1)
+                          (f64< (ann/annhit-dist (vec-ref zcos2 0)) 1.0e-12)
+                          (f64= (ann/annhit-dist (vec-ref zcos2 1)) 1.0)
+                          (f64= (ann/annhit-dist (vec-ref zcos2 2)) 1.0)) "zero row cosine"))
+         ;; Extreme finite f32 magnitudes (fallback to exact f64 without overflow).
+         (big (f32-vec-from-list (list 1.0e20 0.0  2.0e20 0.0  1.5e20 0.0)))
+         (bh (must-ok "big-f32" (ann/ann-exact-topk big 2 (f32-vec-from-list (list 1.0e20 0.0)) 2 'l2 lim)))
+         (_5 (check! (and (= (ann/annhit-id (vec-ref bh 0)) 0)
+                          (f64= (ann/annhit-dist (vec-ref bh 0)) 0.0)
+                          (= (ann/annhit-id (vec-ref bh 1)) 2)) "extreme f32 exact"))
+         ;; Batch 1c == 8c bit-exact over n = 200 (AVX2 slab path!).
+         (p1 (fill-gauss! 0 (fx* 200 32) 777 (f32-vec-make (fx* 200 32) 0.0)))
+         (p2 (fill-gauss! 0 (fx* 24 32) (car p1) (f32-vec-make (fx* 24 32) 0.0)))
+         (b1 (must-ok "ex-b1" (ann/ann-exact-topk-batch (cdr p1) 32 (cdr p2) 10 'l2 lim)))
+         (b8 (must-ok "ex-b8" (ann/ann-exact-topk-batch-par (cdr p1) 32 (cdr p2) 10 'l2 lim 8)))
+         (_6 (check! (batch-bit-eq? b1 b8 0) "exact 1c == 8c")))
+    (mix h0 (hash-batch b1 0 17))))
+
+;; Deletes every id matching (mod id 5 == 0) plus the entry-point id.
+(def- delete-many ((idx ann/HnswIndex) (i i64) (n i64) (ep int)) -> ann/HnswIndex
+  (cond
+    ((fx>= i n) idx)
+    ((or (fx= (fxmod i 5) 0) (= i ep))
+     (delete-many (must-ok "del" (ann/hnsw-delete idx i)) (fx+ i 1) n ep))
+    (t (delete-many idx (fx+ i 1) n ep))))
+
+;; Verifies every hit in hs is live (not deleted) and satisfies pred.
+(def- hits-satisfy? ((idx ann/HnswIndex) (hs (vec ann/AnnHit)) (pred (fn (int) bool)) (i i64)) -> bool
+  (if (fx>= i (len hs))
+    t
+    (let ((id (ann/annhit-id (vec-ref hs i))))
+      (and (not (must-ok "del?" (ann/hnsw-deleted? idx id)))
+           (funcall pred id)
+           (hits-satisfy? idx hs pred (fx+ i 1))))))
+
+;; Verifies HNSW hits across a batch contain zero deleted ids.
+(def- batch-no-deleted? ((idx ann/HnswIndex) (bs (vec (vec ann/AnnHit))) (i i64)) -> bool
+  (if (fx>= i (len bs))
+    t
+    (and (hits-satisfy? idx (vec-ref bs i) (lambda ((_x int)) -> bool t) 0)
+         (batch-no-deleted? idx bs (fx+ i 1)))))
+
+;; Extracts query vector j (length dim) from flat queries slab.
+(def- slice-f32 ((src f32-vec) (off i64) (j i64) (dim i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= j dim) out (slice-f32 src off (fx+ j 1) dim (f32-vec-set out j (f32-vec-ref src (fx+ off j))))))
+
+;; Tests HNSW incremental build via hnsw-build-empty + hnsw-insert.
+(def- insert-all ((idx ann/HnswIndex) (data f32-vec) (i i64) (n i64) (dim i64)) -> ann/HnswIndex
+  (if (fx>= i n)
+    idx
+    (let ((v (slice-f32 data (fx* i dim) 0 dim (f32-vec-make dim 0.0))))
+      (insert-all (must-ok "ins" (ann/hnsw-insert idx v)) data (fx+ i 1) n dim))))
+
+;; Tests HNSW on 5,000 x 64-dim Gaussian + multi-cluster datasets (L2/Cosine/Dot), deletions, filtering, encode/decode, 1c==8c.
+(def- test-hnsw-suite () -> (tuple i64 f64 f64)
+  (let* ((lim (ann/default-ann-limits))
+         ;; 1. 5,000 x 64-dim Gaussian (L2 + Cosine + Dot), 64 queries, recall@10 >= 0.97!
+         (gp1 (fill-gauss! 0 (fx* 5000 64) 202601 (f32-vec-make (fx* 5000 64) 0.0)))
+         (gp2 (fill-gauss! 0 (fx* 64 64) (car gp1) (f32-vec-make (fx* 64 64) 0.0)))
+         (gdata (cdr gp1))
+         (gqs (cdr gp2))
+         (gcfg (ann/hnsw-config 'l2 24 200 128 42))
+         (gidx (must-ok "hnsw-g-l2" (ann/hnsw-build gdata 64 gcfg)))
+         (gtruth (must-ok "ex-g-l2" (ann/ann-exact-topk-batch-par gdata 64 gqs 10 'l2 lim 8)))
+         (gres1 (must-ok "hnsw-g-b1" (ann/hnsw-search-batch gidx gqs 10 128)))
+         (gres8 (must-ok "hnsw-g-b8" (ann/hnsw-search-batch-par gidx gqs 10 128 8)))
+         (_1 (check! (batch-bit-eq? gres1 gres8 0) "hnsw gaussian 1c == 8c"))
+         (rec-g (must-ok "rec-g" (ann/ann-recall-at-k gres1 gtruth 10)))
+         (_2 (check! (not (f64< rec-g 0.97)) (cat "gaussian L2 recall@10 < 0.97: " (f64->str rec-g))))
+         ;; 2. 5,000 x 64-dim Multi-Cluster (16 clusters, Cosine + L2 + Dot), 64 queries, recall@10 >= 0.97!
+         (cp0 (gen-centers 16 64 30303))
+         (cp1 (gen-clustered (cdr cp0) 16 5000 64 0.65 (car cp0)))
+         (cp2 (gen-clustered (cdr cp0) 16 64 64 0.70 (car cp1)))
+         (cdata (cdr cp1))
+         (cqs (cdr cp2))
+         (ccfg (ann/hnsw-config 'cosine 16 160 96 -777))
+         (cidx (must-ok "hnsw-c-cos" (ann/hnsw-build cdata 64 ccfg)))
+         (ctruth (must-ok "ex-c-cos" (ann/ann-exact-topk-batch-par cdata 64 cqs 10 'cosine lim 8)))
+         (cres1 (must-ok "hnsw-c-b1" (ann/hnsw-search-batch cidx cqs 10 96)))
+         (cres8 (must-ok "hnsw-c-b8" (ann/hnsw-search-batch-par cidx cqs 10 96 8)))
+         (_3 (check! (batch-bit-eq? cres1 cres8 0) "hnsw clustered 1c == 8c"))
+         (rec-c (must-ok "rec-c" (ann/ann-recall-at-k cres1 ctruth 10)))
+         (_4 (check! (not (f64< rec-c 0.97)) (cat "clustered cosine recall@10 < 0.97: " (f64->str rec-c))))
+         ;; Dot metric check on clustered subset (1,000 x 64-dim).
+         (dp0 (gen-clustered (cdr cp0) 16 1000 64 0.65 9911))
+         (dq0 (gen-clustered (cdr cp0) 16 32 64 0.65 (car dp0)))
+         (didx (must-ok "hnsw-dot" (ann/hnsw-build (cdr dp0) 64 (ann/hnsw-config 'dot 16 160 96 55))))
+         (dtr (must-ok "ex-dot" (ann/ann-exact-topk-batch (cdr dp0) 64 (cdr dq0) 10 'dot lim)))
+         (dres (must-ok "hnsw-dot-s" (ann/hnsw-search-batch didx (cdr dq0) 10 96)))
+         (rec-d (must-ok "rec-d" (ann/ann-recall-at-k dres dtr 10)))
+         (_5 (check! (not (f64< rec-d 0.97)) (cat "dot recall@10 < 0.97: " (f64->str rec-d))))
+         ;; 3. Tombstone deletions (including entry-point!), idempotency, filtered search, encode/decode bit-identity!
+         (ep (ann/hnswindex-entry-point cidx))
+         (del-idx (delete-many cidx 0 5000 ep))
+         (del-idem (must-ok "del-idem" (ann/hnsw-delete del-idx ep)))
+         (_6 (check! (= (ann/hnswindex-live-count del-idx) (ann/hnswindex-live-count del-idem)) "delete idempotent"))
+         (_7 (check! (must-ok "ep-del?" (ann/hnsw-deleted? del-idx ep)) "ep deleted"))
+         (dres-b1 (must-ok "del-b1" (ann/hnsw-search-batch del-idx cqs 10 96)))
+         (dres-b8 (must-ok "del-b8" (ann/hnsw-search-batch-par del-idx cqs 10 96 8)))
+         (_8 (check! (batch-bit-eq? dres-b1 dres-b8 0) "deleted 1c == 8c"))
+         (_9 (check! (batch-no-deleted? del-idx dres-b1 0) "no deleted ids returned"))
+         ;; Metadata-filtered search on tombstoned index (pred: id mod 10 == 3).
+         (q0 (slice-f32 cqs 0 0 64 (f32-vec-make 64 0.0)))
+         (pred (lambda ((id int)) -> bool (= (mod id 10) 3)))
+         (fh (must-ok "where" (ann/hnsw-search-where del-idx q0 10 96 pred)))
+         (_10 (check! (and (fx= (len fh) 10) (hits-satisfy? del-idx fh pred 0)) "filtered search pred+live"))
+         (fnone (must-ok "where-none" (ann/hnsw-search-where del-idx q0 10 64 (lambda ((_id int)) -> bool nil))))
+         (_11 (check! (fx= (len fnone) 0) "filtered none"))
+         ;; Binary encode/decode round-trip (negative seed + tombstones) -> BIT-IDENTICAL search results!
+         (blob (must-ok "encode" (ann/hnsw-encode del-idx)))
+         (dec (must-ok "decode" (ann/hnsw-decode blob lim)))
+         (_12 (check! (= (ann/hnswindex-seed dec) -777) "negative seed round-trip"))
+         (dec-res (must-ok "dec-s" (ann/hnsw-search-batch dec cqs 10 96)))
+         (_13 (check! (batch-bit-eq? dres-b1 dec-res 0) "encode/decode bit-identical search"))
+         ;; Incremental build via hnsw-build-empty + hnsw-insert.
+         (sp0 (fill-gauss! 0 (fx* 60 16) 808 (f32-vec-make (fx* 60 16) 0.0)))
+         (e0 (must-ok "empty-h" (ann/hnsw-build-empty 16 (ann/hnsw-config 'l2 8 64 32 7))))
+         (inc (insert-all e0 (cdr sp0) 0 60 16))
+         (sq (slice-f32 (cdr sp0) 0 0 16 (f32-vec-make 16 0.0)))
+         (ih (must-ok "inc-s" (ann/hnsw-search inc sq 5)))
+         (_14 (check! (and (fx= (len ih) 5) (= (ann/annhit-id (vec-ref ih 0)) 0)
+                           (f64< (ann/annhit-dist (vec-ref ih 0)) 1.0e-12)) "incremental insert self-match"))
+         (h1 (hash-batch gres1 0 146959810393466560))
+         (h2 (hash-batch cres1 0 h1))
+         (h3 (hash-batch dres-b1 0 h2))
+         (h4 (hash-hits fh 0 h3)))
+    (vec h4 rec-g rec-c)))
+
+;; Exact f64 squared L2 between f32 query q[0..dim) and f64 reconstructed vector r[0..dim).
+(def- recon-l2 ((q f32-vec) (r f64-vec) (j i64) (dim i64) (acc f64)) -> f64
+  (if (fx>= j dim)
+    acc
+    (let ((d (f64- (f32-vec-ref q j) (f64-vec-ref r j))))
+      (recon-l2 q r (fx+ j 1) dim (f64+ acc (f64* d d))))))
+
+;; Verifies every PQ hit's ADC distance equals reconstructed-centroid distance to < 1e-11.
+(def- verify-pq-adc-exact ((idx ann/PqIndex) (q f32-vec) (lut f64-vec)
+                           (hs (vec ann/AnnHit)) (dim i64) (i i64)) -> bool
+  (if (fx>= i (len hs))
+    t
+    (let* ((h (vec-ref hs i))
+           (id (ann/annhit-id h))
+           (d-search (ann/annhit-dist h))
+           (d-lut (must-ok "adc-dist" (ann/pq-adc-dist idx lut id)))
+           (rec (must-ok "pq-recon" (ann/pq-reconstruct idx id)))
+           (d-rec (recon-l2 q rec 0 dim 0.0)))
+      (and (f64< (f64-abs-diff d-search d-rec) 1.0e-11)
+           (f64< (f64-abs-diff d-lut d-rec) 1.0e-11)
+           (verify-pq-adc-exact idx q lut hs dim (fx+ i 1))))))
+
+;; Verifies every IVF-PQ hit's ADC distance equals reconstructed-centroid distance to < 1e-11.
+(def- verify-ivfpq-adc-exact ((idx ann/IvfPqIndex) (q f32-vec)
+                              (hs (vec ann/AnnHit)) (dim i64) (i i64)) -> bool
+  (if (fx>= i (len hs))
+    t
+    (let* ((h (vec-ref hs i))
+           (id (ann/annhit-id h))
+           (d-search (ann/annhit-dist h))
+           (rec (must-ok "ivf-recon" (ann/ivfpq-reconstruct idx id)))
+           (d-rec (recon-l2 q rec 0 dim 0.0)))
+      (and (f64< (f64-abs-diff d-search d-rec) 1.0e-11)
+           (verify-ivfpq-adc-exact idx q hs dim (fx+ i 1))))))
+
+;; Tests PQ and IVF-PQ compression, exact ADC-vs-reconstructed (< 1e-11), and >= 0.90 recall@10 with rerank.
+(def- test-pq-suite () -> (tuple i64 f64 f64)
+  (let* ((lim (ann/default-ann-limits))
+         (cp0 (gen-centers 16 64 55501))
+         (cp1 (gen-clustered (cdr cp0) 16 2000 64 0.55 (car cp0)))
+         (cp2 (gen-clustered (cdr cp0) 16 64 64 0.60 (car cp1)))
+         (data (cdr cp1))
+         (qs (cdr cp2))
+         (q0 (slice-f32 qs 0 0 64 (f32-vec-make 64 0.0)))
+         (truth (must-ok "pq-truth" (ann/ann-exact-topk-batch-par data 64 qs 10 'l2 lim 8)))
+         ;; PQ-16 (K=64, 16 bytes/vector vs 256 B f32 = 16x compression).
+         (pq-idx (must-ok "pq-build" (ann/pq-build data 64 (ann/pq-config 16 64 12 42))))
+         (cbytes (must-ok "pq-bytes" (ann/pq-code-bytes pq-idx)))
+         (_1 (check! (= cbytes (fx* 2000 16)) "pq compact bytes"))
+         (lut0 (must-ok "pq-lut" (ann/pq-build-lut pq-idx q0)))
+         (adc0 (must-ok "pq-adc0" (ann/pq-search pq-idx q0 20 0)))
+         (_2 (check! (verify-pq-adc-exact pq-idx q0 lut0 adc0 64 0) "PQ ADC == reconstructed < 1e-11"))
+         (pq-rr (must-ok "pq-rr" (ann/pq-search-batch pq-idx qs 10 80)))
+         (rec-pq (must-ok "rec-pq" (ann/ann-recall-at-k pq-rr truth 10)))
+         (_3 (check! (not (f64< rec-pq 0.90)) (cat "PQ+rerank recall@10 < 0.90: " (f64->str rec-pq))))
+         ;; IVF-PQ (nlist=16, M=16, K=64, residual PQ).
+         (ivf-idx (must-ok "ivf-build" (ann/ivfpq-build data 64 (ann/ivfpq-config 16 16 64 10 10 42))))
+         (ibytes (must-ok "ivf-bytes" (ann/ivfpq-code-bytes ivf-idx)))
+         (_4 (check! (= ibytes (fx* 2000 16)) "ivfpq compact bytes"))
+         (iadc0 (must-ok "ivf-adc0" (ann/ivfpq-search ivf-idx q0 20 16 0)))
+         (_5 (check! (verify-ivfpq-adc-exact ivf-idx q0 iadc0 64 0) "IVF-PQ ADC == reconstructed < 1e-11"))
+         (ivf-rr (must-ok "ivf-rr" (ann/ivfpq-search-batch ivf-idx qs 10 8 80)))
+         (rec-ivf (must-ok "rec-ivf" (ann/ann-recall-at-k ivf-rr truth 10)))
+         (_6 (check! (not (f64< rec-ivf 0.90)) (cat "IVF-PQ+rerank recall@10 < 0.90: " (f64->str rec-ivf))))
+         (h1 (hash-batch pq-rr 0 (hash-hits adc0 0 146959810393466560)))
+         (h2 (hash-batch ivf-rr 0 (hash-hits iadc0 0 h1))))
+    (vec h2 rec-pq rec-ivf)))
+
+;; Formats a ratio in [0, 1] with 4 decimal places.
+(def- fmt4 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* x 10000.0) 0.5)))
+         (ip (fx/ sc 10000))
+         (fp (fxmod sc 10000))
+         (pad (cond ((fx< fp 10) "000") ((fx< fp 100) "00") ((fx< fp 1000) "0") (t ""))))
+    (cat (str ip) "." pad (str fp))))
+
+;; Fills tot Gaussian values shifted by off and scaled by sig (offset-dominated and tiny-scale datasets).
+(def- fill-affine! ((i i64) (tot i64) (s i64) (off f64) (sig f64) (out !f32-vec)) -> (pair i64 f32-vec)
+  (if (fx>= i tot)
+    (cons s out)
+    (let ((g (rand-gauss s 6 0.0)))
+      (fill-affine! (fx+ i 1) tot (car g) off sig (f32-vec-set out i (f64+ off (f64* sig (cdr g))))))))
+
+;; Fills bimodal dataset: first half near 0, second half near 10000 (defeats single-mean heuristics).
+(def- fill-bimodal! ((i i64) (n i64) (j i64) (d i64) (s i64) (out !f32-vec)) -> (pair i64 f32-vec)
+  (cond
+    ((fx>= i n) (cons s out))
+    ((fx>= j d) (fill-bimodal! (fx+ i 1) n 0 d s out))
+    (t
+     (let* ((g (rand-gauss s 6 0.0))
+            (off (if (fx< i (fx/ n 2)) 0.0 10000.0)))
+       (fill-bimodal! i n (fx+ j 1) d (car g)
+         (f32-vec-set out (fx+ (fx* i d) j) (f64+ off (f64* 0.01 (cdr g)))))))))
+
+;; Verifies exact batch hits match naive f64 oracle across all nq queries (200/200 exact IDs).
+(def- verify-batch-exact-oracle ((mc i64) (got (vec (vec ann/AnnHit))) (data f32-vec) (qs f32-vec)
+                                 (n i64) (d i64) (nq i64) (k i64) (i i64)) -> bool
+  (if (fx>= i nq)
+    t
+    (let* ((q (slice-f32 qs (fx* i d) 0 d (f32-vec-make d 0.0)))
+           (exp (naive-all mc q data 0 n d nil))
+           (act (vec-ref got i)))
+      (and (hits-match-naive? act exp 0 k)
+           (verify-batch-exact-oracle mc got data qs n d nq k (fx+ i 1))))))
+
+;; Checks max relative distance error between HNSW top-10 hits and exact top-10 truth when IDs match.
+(def- cosine-dist-accurate? ((approx (vec (vec ann/AnnHit))) (truth (vec (vec ann/AnnHit)))
+                             (i i64) (nq i64)) -> bool
+  (if (fx>= i nq)
+    t
+    (let* ((a0 (vec-ref (vec-ref approx i) 0))
+           (t0 (vec-ref (vec-ref truth i) 0))
+           (td (ann/annhit-dist t0))
+           (ad (ann/annhit-dist a0))
+           (ok (or (not (= (ann/annhit-id a0) (ann/annhit-id t0)))
+                   (not (f64> td 1.0e-12))
+                   (f64< (f64/ (f64-abs-diff ad td) td) 0.05))))
+      (and ok (cosine-dist-accurate? approx truth (fx+ i 1) nq)))))
+
+;; Exact f64 subspace L2 distance between data[doff..doff+dsub) and centroid cents[coff..coff+dsub).
+(def- sub-l2-f64 ((data f32-vec) (doff i64) (cents f64-vec) (coff i64) (j i64) (dsub i64) (acc f64)) -> f64
+  (if (fx>= j dsub)
+    acc
+    (let ((df (f64- (f32-vec-ref data (fx+ doff j)) (f64-vec-ref cents (fx+ coff j)))))
+      (sub-l2-f64 data doff cents coff (fx+ j 1) dsub (f64+ acc (f64* df df))))))
+
+;; Exact f64 nearest centroid id for one subspace vector.
+(def- exact-sub-code ((data f32-vec) (doff i64) (cents f64-vec) (s i64) (ksub i64) (dsub i64)
+                      (c i64) (bi i64) (bd f64)) -> i64
+  (if (fx>= c ksub)
+    bi
+    (let ((d2 (sub-l2-f64 data doff cents (fx* (fx+ (fx* s ksub) c) dsub) 0 dsub 0.0)))
+      (if (f64< d2 bd)
+        (exact-sub-code data doff cents s ksub dsub (fx+ c 1) c d2)
+        (exact-sub-code data doff cents s ksub dsub (fx+ c 1) bi bd)))))
+
+;; Counts PQ code assignments differing from exact f64 nearest centroid across all n*m subspaces.
+(def- count-pq-wrong-codes ((data f32-vec) (pqi ann/PqIndex) (n i64) (d i64) (m i64)
+                            (ks i64) (ds i64) (i i64) (s i64) (bad i64)) -> i64
+  (cond
+    ((fx>= i n) bad)
+    ((fx>= s m) (count-pq-wrong-codes data pqi n d m ks ds (fx+ i 1) 0 bad))
+    (t
+     (let* ((got (u8-vec-ref (ann/pqindex-codes pqi) (fx+ (fx* i m) s)))
+            (want (exact-sub-code data (fx+ (fx* i d) (fx* s ds)) (ann/pqindex-centroids pqi) s ks ds 0 0 1.0e308)))
+       (count-pq-wrong-codes data pqi n d m ks ds i (fx+ s 1) (if (fx= got want) bad (fx+ bad 1)))))))
+
+;; Regressions for offset-dominated (100, 1000), tiny-scale (1e-25), and bimodal (0/10000) conditioning (H3 & M4).
+(def- test-conditioning-suite () -> i64
+  (let* ((lim (ann/default-ann-limits))
+         (p100 (fill-affine! 0 (fx* 500 8) 101 100.0 0.05 (f32-vec-make (fx* 500 8) 0.0)))
+         (q100 (fill-affine! 0 (fx* 20 8) (car p100) 100.0 0.05 (f32-vec-make (fx* 20 8) 0.0)))
+         (p1k (fill-affine! 0 (fx* 500 8) 123 1000.0 0.05 (f32-vec-make (fx* 500 8) 0.0)))
+         (q1k (fill-affine! 0 (fx* 20 8) (car p1k) 1000.0 0.05 (f32-vec-make (fx* 20 8) 0.0)))
+         (pt (fill-affine! 0 (fx* 500 8) 456 0.0 1.0e-25 (f32-vec-make (fx* 500 8) 0.0)))
+         (qt (fill-affine! 0 (fx* 20 8) (car pt) 0.0 1.0e-25 (f32-vec-make (fx* 20 8) 0.0)))
+         (pb (fill-bimodal! 0 500 0 8 789 (f32-vec-make (fx* 500 8) 0.0)))
+         (qb (fill-affine! 0 (fx* 20 8) (car pb) 10000.0 0.01 (f32-vec-make (fx* 20 8) 0.0)))
+         ;; H3: Exact top-k must match naive f64 oracle 200/200 on all 6 extreme conditioning cases.
+         (ex100 (must-ok "ex100" (ann/ann-exact-topk-batch (cdr p100) 8 (cdr q100) 10 'l2 lim)))
+         (ex1k-l2 (must-ok "ex1k-l2" (ann/ann-exact-topk-batch (cdr p1k) 8 (cdr q1k) 10 'l2 lim)))
+         (ex1k-cos (must-ok "ex1k-cos" (ann/ann-exact-topk-batch (cdr p1k) 8 (cdr q1k) 10 'cosine lim)))
+         (ext-l2 (must-ok "ext-l2" (ann/ann-exact-topk-batch (cdr pt) 8 (cdr qt) 10 'l2 lim)))
+         (ext-cos (must-ok "ext-cos" (ann/ann-exact-topk-batch (cdr pt) 8 (cdr qt) 10 'cosine lim)))
+         (exb-l2 (must-ok "exb-l2" (ann/ann-exact-topk-batch (cdr pb) 8 (cdr qb) 10 'l2 lim)))
+         (_1 (check! (verify-batch-exact-oracle 0 ex100 (cdr p100) (cdr q100) 500 8 20 10 0) "exact offset=100 L2"))
+         (_2 (check! (verify-batch-exact-oracle 0 ex1k-l2 (cdr p1k) (cdr q1k) 500 8 20 10 0) "exact offset=1000 L2"))
+         (_3 (check! (verify-batch-exact-oracle 1 ex1k-cos (cdr p1k) (cdr q1k) 500 8 20 10 0) "exact offset=1000 Cosine"))
+         (_4 (check! (verify-batch-exact-oracle 0 ext-l2 (cdr pt) (cdr qt) 500 8 20 10 0) "exact scale=1e-25 L2"))
+         (_5 (check! (verify-batch-exact-oracle 1 ext-cos (cdr pt) (cdr qt) 500 8 20 10 0) "exact scale=1e-25 Cosine"))
+         (_6 (check! (verify-batch-exact-oracle 0 exb-l2 (cdr pb) (cdr qb) 500 8 20 10 0) "exact bimodal 0/10000 L2"))
+         ;; M4: HNSW L2 & Cosine at offset=1000 and scale=1e-25 + bit-identical encode/decode round-trip.
+         (h1k-l2 (must-ok "h1k-l2" (ann/hnsw-build (cdr p1k) 8 (ann/hnsw-config 'l2 16 128 64 42))))
+         (hr1k-l2 (must-ok "hr1k-l2" (ann/hnsw-search-batch h1k-l2 (cdr q1k) 10 64)))
+         (h1k-l2-d (must-ok "h1k-l2-d" (ann/hnsw-decode (must-ok "h1k-l2-e" (ann/hnsw-encode h1k-l2)) lim)))
+         (hr1k-l2-d (must-ok "hr1k-l2-ds" (ann/hnsw-search-batch h1k-l2-d (cdr q1k) 10 64)))
+         (_7 (check! (and (not (f64< (must-ok "r1" (ann/ann-recall-at-k hr1k-l2 ex1k-l2 10)) 0.99))
+                          (batch-bit-eq? hr1k-l2 hr1k-l2-d 0)) "HNSW offset=1000 L2 recall & round-trip"))
+         (h1k-cos (must-ok "h1k-cos" (ann/hnsw-build (cdr p1k) 8 (ann/hnsw-config 'cosine 16 128 64 42))))
+         (hr1k-cos (must-ok "hr1k-cos" (ann/hnsw-search-batch h1k-cos (cdr q1k) 10 64)))
+         (h1k-cos-d (must-ok "h1k-cos-d" (ann/hnsw-decode (must-ok "h1k-cos-e" (ann/hnsw-encode h1k-cos)) lim)))
+         (hr1k-cos-d (must-ok "hr1k-cos-ds" (ann/hnsw-search-batch h1k-cos-d (cdr q1k) 10 64)))
+         (_8 (check! (and (not (f64< (must-ok "r2" (ann/ann-recall-at-k hr1k-cos ex1k-cos 10)) 0.99))
+                          (cosine-dist-accurate? hr1k-cos ex1k-cos 0 20)
+                          (batch-bit-eq? hr1k-cos hr1k-cos-d 0)) "HNSW offset=1000 Cosine recall, dist & round-trip"))
+         (ht-l2 (must-ok "ht-l2" (ann/hnsw-build (cdr pt) 8 (ann/hnsw-config 'l2 16 128 64 42))))
+         (hrt-l2 (must-ok "hrt-l2" (ann/hnsw-search-batch ht-l2 (cdr qt) 10 64)))
+         (ht-l2-d (must-ok "ht-l2-d" (ann/hnsw-decode (must-ok "ht-l2-e" (ann/hnsw-encode ht-l2)) lim)))
+         (hrt-l2-d (must-ok "hrt-l2-ds" (ann/hnsw-search-batch ht-l2-d (cdr qt) 10 64)))
+         (_9 (check! (and (not (f64< (must-ok "r3" (ann/ann-recall-at-k hrt-l2 ext-l2 10)) 0.99))
+                          (batch-bit-eq? hrt-l2 hrt-l2-d 0)) "HNSW scale=1e-25 L2 recall & round-trip"))
+         (ht-cos (must-ok "ht-cos" (ann/hnsw-build (cdr pt) 8 (ann/hnsw-config 'cosine 16 128 64 42))))
+         (hrt-cos (must-ok "hrt-cos" (ann/hnsw-search-batch ht-cos (cdr qt) 10 64)))
+         (_10 (check! (not (f64< (must-ok "r4" (ann/ann-recall-at-k hrt-cos ext-cos 10)) 0.99))
+                "HNSW scale=1e-25 Cosine recall"))
+         ;; M4: PQ zero wrong codes & IVF-PQ recall on offset=100, offset=1000, scale=1e-25.
+         (pq100 (must-ok "pq100" (ann/pq-build (cdr p100) 8 (ann/pq-config 4 16 8 42))))
+         (pq1k (must-ok "pq1k" (ann/pq-build (cdr p1k) 8 (ann/pq-config 4 16 8 42))))
+         (pqt (must-ok "pqt" (ann/pq-build (cdr pt) 8 (ann/pq-config 4 16 8 42))))
+         (_11 (check! (and (fx= (count-pq-wrong-codes (cdr p100) pq100 500 8 4 16 2 0 0 0) 0)
+                           (fx= (count-pq-wrong-codes (cdr p1k) pq1k 500 8 4 16 2 0 0 0) 0)
+                           (fx= (count-pq-wrong-codes (cdr pt) pqt 500 8 4 16 2 0 0 0) 0))
+                "PQ 0 wrong codes at offset=100, offset=1000, scale=1e-25"))
+         (ivf1k (must-ok "ivf1k" (ann/ivfpq-build (cdr p1k) 8 (ann/ivfpq-config 8 4 16 8 8 42))))
+         (ivf1k-r (must-ok "ivf1k-r" (ann/ivfpq-search-batch ivf1k (cdr q1k) 10 8 60)))
+         (ivft (must-ok "ivft" (ann/ivfpq-build (cdr pt) 8 (ann/ivfpq-config 8 4 16 8 8 42))))
+         (ivft-r (must-ok "ivft-r" (ann/ivfpq-search-batch ivft (cdr qt) 10 8 60)))
+         (_12 (check! (and (not (f64< (must-ok "r5" (ann/ann-recall-at-k ivf1k-r ex1k-l2 10)) 0.95))
+                           (not (f64< (must-ok "r6" (ann/ann-recall-at-k ivft-r ext-l2 10)) 0.95)))
+                "IVF-PQ offset=1000 & scale=1e-25 rerank recall >= 0.95")))
+    (hash-batch hr1k-cos 0 (hash-batch ex1k-l2 0 (hash-batch ext-l2 0 146959810393466560)))))
+
+;; Runs all exact, HNSW, PQ, IVF-PQ, and extreme-conditioning oracle suites and emits a deterministic parity digest.
+(def main () -> str
+  (let* ((he (test-exact-suite))
+         (hr (test-hnsw-suite))
+         (pr (test-pq-suite))
+         (hc (test-conditioning-suite))
+         (dig (mix (mix (mix he (at hr 0)) (at pr 0)) hc)))
+    (cat "ANN_ORACLES_OK digest=" (str dig)
+         " hnsw_gauss=" (fmt4 (at hr 1))
+         " hnsw_clust=" (fmt4 (at hr 2))
+         " pq_rerank=" (fmt4 (at pr 1))
+         " ivfpq_rerank=" (fmt4 (at pr 2))
+         " ALL_TESTS_PASSED")))

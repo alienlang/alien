@@ -1,0 +1,441 @@
+;; Markdown backtick indexing, 4-byte LUT inline scanning, SWAR rfind, and zero-pvec bit-packed delimiter matching.
+(module markdown_inline
+  (import markdown_text :only (count-byte-run ascii-punct-p ws-p fail-sb sb-push-escaped
+    sb-push-escaped-range try-decode-entity))
+  (import markdown_links :only (try-parse-autolink))
+  (export BacktickMap build-bt-map build-bt-map-from drop-bt-before match-backtick-span rfind-byte normalize-code-span
+    inline-special-p scan-plain-inline count-trailing-spaces repeat-byte-loop d-base match-delims-loop
+    has-inline-syntax-p flat-inline-ok? all-space-p render-flat-inline)
+
+  ;; Broadcasts an 8-bit byte constant across all four lanes of a 32-bit SWAR mask at compile time.
+  (defmacro swar4 (b)
+    (* b 16843009))
+
+  ;; Generates a 256-byte RO-data lookup table marking inline syntax bytes (\n ! & * < [ \ ] _ ` ~) as 1.
+  (defmacro make-inline-lut ()
+    (let ((go (lambda (self i acc)
+                (if (= i 256)
+                  (bytes-concat (reverse acc))
+                  (let ((v (if (or (= i 10) (= i 33) (= i 38) (= i 42) (= i 60)
+                                   (= i 91) (= i 92) (= i 93) (= i 95) (= i 96) (= i 126))
+                             1
+                             0)))
+                    (self self (+ i 1) (cons (bytes-byte v) acc)))))))
+      (go go 0 nil)))
+
+  ;; Static 256-byte inline-special byte table.
+  (def- inline-lut () -> str (make-inline-lut))
+
+  ;; Map from backtick run length to ascending list of (start . end) byte spans.
+  (type BacktickMap (map i64 (list (pair i64 i64))))
+
+  ;; Collects all backtick runs in s starting from first-pos into a reversed list of (len, start, end) triples in O(N).
+  (def- collect-bt-runs ((s str) (p i64) (n i64) (acc (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+    (if (fx< p 0)
+      acc
+      (let* ((k (count-byte-run s p n 96))
+             (nxt (fx+ p k)))
+        (collect-bt-runs s (if (fx< nxt n) (bytes-find-byte-in s nxt n 96) -1) n (cons (vec k p nxt) acc)))))
+
+  ;; Folds reversed backtick runs into a BacktickMap so each length bucket is in ascending offset order.
+  (def- build-bt-map-loop ((runs (list (tuple i64 i64 i64))) (m BacktickMap)) -> BacktickMap
+    (if (null runs)
+      m
+      (let* ((r (car runs))
+             (k (at r 0))
+             (span (cons (at r 1) (at r 2)))
+             (cur (get-or m k nil)))
+        (build-bt-map-loop (cdr runs) (put m k (cons span cur))))))
+
+  ;; Pre-indexes backtick runs in O(N) starting from known first backtick index bt0 (-1 when absent).
+  (def- build-bt-map-from ((s str) (bt0 i64) (n i64)) -> BacktickMap
+    (if (fx< bt0 0)
+      (map)
+      (build-bt-map-loop (collect-bt-runs s bt0 n nil) (map))))
+
+  ;; Pre-indexes backtick runs in O(N) only when the inline string contains at least one backtick.
+  (def- build-bt-map ((s str) (n i64)) -> BacktickMap
+    (build-bt-map-from s (bytes-find-byte-in s 0 n 96) n))
+
+  ;; Drops backtick runs from bucket whose start is strictly before min-pos, returning the remaining bucket.
+  (def- drop-bt-before ((bucket (list (pair i64 i64))) (min-pos i64)) -> (list (pair i64 i64))
+    (if (and (pairp bucket) (fx< (car (car bucket)) min-pos))
+      (drop-bt-before (cdr bucket) min-pos)
+      bucket))
+
+  ;; Resolves a backtick opener of length k ending at run-end with lazy on-demand BacktickMap construction.
+  ;; Returns (values matched? code-or-empty next-pos next-bt-map).
+  (def- match-backtick-span ((s str) (run-end i64) (n i64) (k i64) (bt-map (? BacktickMap)))
+    -> (values bool str i64 (? BacktickMap))
+    (if (null bt-map)
+      (let ((q (if (fx< run-end n) (bytes-find-byte-in s run-end n 96) -1)))
+        (cond
+          ((fx< q 0) (values nil "" run-end (map)))
+          ((fx= (count-byte-run s q n 96) k)
+           (values t (normalize-code-span (sub s run-end q)) (fx+ q k) nil))
+          (t
+           (let* ((bm0 (build-bt-map-from s q n))
+                  (bucket (drop-bt-before (get-or bm0 k nil) run-end)))
+             (if (pairp bucket)
+               (let ((close-span (car bucket)))
+                 (values t (normalize-code-span (sub s run-end (car close-span))) (cdr close-span)
+                         (put bm0 k (cdr bucket))))
+               (values nil "" run-end (if (has bm0 k) (put bm0 k nil) bm0)))))))
+      (let ((bucket (drop-bt-before (get-or bt-map k nil) run-end)))
+        (if (pairp bucket)
+          (let ((close-span (car bucket)))
+            (values t (normalize-code-span (sub s run-end (car close-span))) (cdr close-span)
+                    (put bt-map k (cdr bucket))))
+          (values nil "" run-end (if (has bt-map k) (put bt-map k nil) bt-map))))))
+
+  ;; Scalar tail for backward byte search down to lo (inclusive).
+  (def- rfind-byte1 ((s str) (i i64) (lo i64) (ch i64)) -> i64
+    (cond
+      ((fx< i lo) -1)
+      ((fx= (byte s i) ch) i)
+      (t (rfind-byte1 s (fx- i 1) lo ch))))
+
+  ;; SWAR 4-byte backward search for byte ch down to lo (inclusive).
+  (def- rfind-byte-swar ((s str) (i i64) (lo i64) (ch i64) (mask i64)) -> i64
+    (if (fx>= (fx- i 3) lo)
+      (let* ((p (fx- i 3))
+             (x (fxxor (bytes-u32-at s p) mask)))
+        (if (fx= (fxand (fxand (fx- x (swar4 1)) (fxxor x -1)) (swar4 128)) 0)
+          (rfind-byte-swar s (fx- i 4) lo ch mask)
+          (rfind-byte1 s i p ch)))
+      (rfind-byte1 s i lo ch)))
+
+  ;; Finds the rightmost occurrence of byte ch in s[0..i], or -1 if absent, using 4-byte SWAR.
+  (def- rfind-byte ((s str) (i i64) (ch i64)) -> i64
+    (if (fx< i 0)
+      -1
+      (rfind-byte-swar s i 0 ch (fx* ch 16843009))))
+
+  ;; Normalizes a matched code span per CommonMark: LF -> space, strip one outer space pair when non-blank.
+  (def- normalize-code-span ((raw str)) -> str
+    (let* ((n (len raw))
+           (s (if (fx< (bytes-find-byte-in raw 0 n 10) 0)
+                raw
+                (replace-lf-with-space raw 0 n (strbuf-new n)))))
+      (if (and (fx>= n 2) (fx= (byte s 0) 32) (fx= (byte s (fx- n 1)) 32) (not (all-space-p s 0 n)))
+        (sub s 1 (fx- n 1))
+        s)))
+
+  ;; Replaces LF bytes in s with ASCII space.
+  (def- replace-lf-with-space ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (replace-lf-with-space s (fx+ i 1) n (strbuf-push-byte! sb (if (fx= c 10) 32 c))))))
+
+  ;; True when every byte in s[i..n) is ASCII space (0x20).
+  (def- all-space-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (byte s i) 32) (all-space-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; True when byte c ends a bulk plain-text run during Stage A inline tokenization.
+  (def- inline-special-p ((c i64)) -> bool
+    (not (fx= (byte (inline-lut) c) 0)))
+
+  ;; Scalar tail for 4-byte LUT plain-inline scan.
+  (def- scan-plain-inline1 ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (and (fx< i n) (fx= (byte lut (byte s i)) 0))
+      (scan-plain-inline1 s (fx+ i 1) n lut)
+      i))
+
+  ;; Scans forward in s from i four bytes per iteration using inline-lut until hitting an inline syntax byte or n.
+  (def- scan-plain-inline4 ((s str) (i i64) (n i64) (lut str)) -> i64
+    (if (fx<= (fx+ i 4) n)
+      (if (fx= (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
+                     (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))) 0)
+        (scan-plain-inline4 s (fx+ i 4) n lut)
+        (scan-plain-inline1 s i n lut))
+      (scan-plain-inline1 s i n lut)))
+
+  ;; Scans forward in s from i until hitting an inline syntax byte or n.
+  (def- scan-plain-inline ((s str) (i i64) (n i64)) -> i64
+    (scan-plain-inline4 s i n (inline-lut)))
+
+  ;; Counts trailing ASCII spaces at the end of string s.
+  (def- count-trailing-spaces ((s str) (i i64) (acc i64)) -> i64
+    (if (and (fx> i 0) (fx= (byte s (fx- i 1)) 32))
+      (count-trailing-spaces s (fx- i 1) (fx+ acc 1))
+      acc))
+
+  ;; Builds a string repeating byte ch count times.
+  (def- repeat-byte-loop ((sb !strbuf) (ch i64) (k i64)) -> str
+    (if (fx<= k 0)
+      (strbuf-to-str sb)
+      (repeat-byte-loop (strbuf-push-byte! sb ch) ch (fx- k 1))))
+
+  ;; Maps delimiter byte ('*', '_', '~') to bucket group 0, 1, or 2.
+  (def- delim-group ((ch i64)) -> i64
+    (cond ((fx= ch 42) 0) ((fx= ch 95) 1) (t 2)))
+
+  ;; Packed delimiter arena: 8 words per delimiter
+  ;; (+0 ch, +1 orig, +2 rem, +3 flags, +4 prev, +5 next, +6 open-word, +7 open-cnt/close-cnt packed:
+  ;;  open-cnt = (fxand w 268435455), close-cnt = (fxshr w 28)), preceded by 18 openers_bottom slots and scratch slot 18.
+  (def- d-base ((d i64)) -> i64
+    (fx+ 19 (fx* d 8)))
+
+  ;; Unlinks delimiter d from the doubly-linked list inside arena a.
+  (def- unlink-delim ((a !i64-vec) (d i64)) -> !i64-vec
+    (let* ((b (d-base d))
+           (p (at a (fx+ b 4)))
+           (nx (at a (fx+ b 5)))
+           ((a !i64-vec) (if (fx>= p 0) (put a (fx+ (d-base p) 5) nx) a))
+           ((a !i64-vec) (if (fx>= nx 0) (put a (fx+ (d-base nx) 4) p) a)))
+      a))
+
+  ;; Searches backward from opener for a CommonMark-compatible match for closer above bottom, writing result to slot 18.
+  (def- find-opener ((a !i64-vec) (opener i64) (bottom i64) (c-ch i64) (c-orig i64) (c-can-open bool)) -> !i64-vec
+    (if (or (fx< opener 0) (fx<= opener bottom))
+      (put a 18 -1)
+      (let* ((b (d-base opener))
+             (o-ch (at a b))
+             (o-orig (at a (fx+ b 1)))
+             (o-rem (at a (fx+ b 2)))
+             (o-fl (at a (fx+ b 3)))
+             (o-can-open (not (fx= (fxand o-fl 1) 0)))
+             (o-can-close (not (fx= (fxand o-fl 2) 0))))
+        (if (and (fx= o-ch c-ch) o-can-open (fx> o-rem 0)
+                 (or (and (not c-can-open) (not o-can-close))
+                     (not (fx= (fxmod (fx+ o-orig c-orig) 3) 0))
+                     (and (fx= (fxmod o-orig 3) 0) (fx= (fxmod c-orig 3) 0))))
+          (put a 18 opener)
+          (let ((prv (at a (fx+ b 4))))
+            (find-opener a prv bottom c-ch c-orig c-can-open))))))
+
+  ;; Runs the CommonMark O(N) openers_bottom delimiter matcher in-place on arena a with zero pvec/map allocations.
+  ;; Up to 28 open tags per delimiter pack into 2-bit open-word; larger runs spill lazily to ov-open (nil when unused).
+  ;; Enforces remaining depth budget rem-depth early so open counts never overflow and huge star runs fail in O(max-depth).
+  (def- match-delims-loop ((a !i64-vec) (closer i64) (ov-open (? (map i64 (list i64)))) (rem-depth i64))
+    -> (tuple i64-vec (? (map i64 (list i64))) bool)
+    (if (fx< closer 0)
+      (vec a ov-open nil)
+      (let* ((cb (d-base closer))
+             (c-ch (at a cb))
+             (c-orig (at a (fx+ cb 1)))
+             (c-rem (at a (fx+ cb 2)))
+             (c-fl (at a (fx+ cb 3)))
+             (c-can-open (not (fx= (fxand c-fl 1) 0)))
+             (c-can-close (not (fx= (fxand c-fl 2) 0)))
+             (c-prev (at a (fx+ cb 4)))
+             (c-next (at a (fx+ cb 5))))
+        (if (or (not c-can-close) (fx<= c-rem 0))
+          (match-delims-loop a c-next ov-open rem-depth)
+          (let* ((bucket (fx+ (fx* (delim-group c-ch) 6)
+                              (fx+ (fx* (fxmod c-orig 3) 2) (if (and c-can-open (not (fx= c-ch 126))) 1 0))))
+                 (bottom (at a bucket))
+                 ((a !i64-vec) (find-opener a c-prev bottom c-ch c-orig c-can-open))
+                 (opener (at a 18)))
+            (if (fx>= opener 0)
+              (let* ((ob (d-base opener))
+                     (o-rem (at a (fx+ ob 2))))
+                (if (and (fx= c-ch 126) (not (fx= o-rem c-rem)))
+                  (let* ((o-prev (at a (fx+ ob 4)))
+                         ((a !i64-vec) (if (fx>= o-prev 0) (put a (fx+ (d-base o-prev) 5) c-next) a))
+                         ((a !i64-vec) (if (fx>= c-next 0) (put a (fx+ (d-base c-next) 4) o-prev) a)))
+                    (match-delims-loop a c-next ov-open rem-depth))
+                  (let* ((o-cnts (at a (fx+ ob 7)))
+                         (o-cnt (fxand o-cnts 268435455)))
+                    (if (fx>= o-cnt rem-depth)
+                      (vec a ov-open t)
+                      (let* ((use-n (cond ((fx= c-ch 126) c-rem) ((and (fx>= o-rem 2) (fx>= c-rem 2)) 2) (t 1)))
+                             (kind (cond ((fx= c-ch 126) 3) ((fx= use-n 2) 2) (t 1)))
+                             ((a !i64-vec)
+                              (if (fx< o-cnt 28)
+                                (put (put a (fx+ ob 6) (fxor (fxshl (at a (fx+ ob 6)) 2) kind))
+                                     (fx+ ob 7) (fx+ o-cnts 1))
+                                (put a (fx+ ob 7) (fx+ o-cnts 1))))
+                             (ovo2 (if (fx< o-cnt 28)
+                                     ov-open
+                                     (let ((m0 (if (null ov-open) (map) ov-open)))
+                                       (put m0 opener (cons kind (get-or m0 opener nil))))))
+                             ((a !i64-vec) (put a (fx+ cb 7) (fx+ (at a (fx+ cb 7)) 268435456)))
+                             ((a !i64-vec) (put a (fx+ ob 5) closer))
+                             ((a !i64-vec) (put a (fx+ cb 4) opener))
+                             (new-o-rem (fx- o-rem use-n))
+                             (new-c-rem (fx- c-rem use-n))
+                             ((a !i64-vec) (put a (fx+ ob 2) new-o-rem))
+                             ((a !i64-vec) (put a (fx+ cb 2) new-c-rem))
+                             ((a !i64-vec) (if (fx= new-o-rem 0) (unlink-delim a opener) a)))
+                        (if (fx= new-c-rem 0)
+                          (let* ((nx (at a (fx+ cb 5)))
+                                 ((a !i64-vec) (unlink-delim a closer)))
+                            (match-delims-loop a nx ovo2 rem-depth))
+                          (match-delims-loop a closer ovo2 rem-depth)))))))
+              (let* (((a !i64-vec) (put a bucket (if (fx= c-ch 126) (fx- closer 1) c-prev)))
+                     ((a !i64-vec) (if (not c-can-open) (unlink-delim a closer) a)))
+                (match-delims-loop a c-next ov-open rem-depth))))))))
+
+  ;; Generates a 256-byte RO-data LUT for flat inline verification:
+  ;; 1 = complex (\n ! [ ] _ ~), 2 = backtick `, 3 = *, 4 = \, 5 = <, 0 = plain/entity.
+  (defmacro make-flat-check-lut ()
+    (let ((go (lambda (self i acc)
+                (if (= i 256)
+                  (bytes-concat (reverse acc))
+                  (let ((v (cond
+                             ((or (= i 10) (= i 33) (= i 91) (= i 93) (= i 95) (= i 126)) 1)
+                             ((= i 96) 2)
+                             ((= i 42) 3)
+                             ((= i 92) 4)
+                             ((= i 60) 5)
+                             (t 0))))
+                    (self self (+ i 1) (cons (bytes-byte v) acc)))))))
+      (go go 0 nil)))
+
+  ;; Static 256-byte LUT classifying bytes for direct zero-alloc flat HTML inline rendering.
+  (def- flat-check-lut () -> str (make-flat-check-lut))
+
+  ;; Checks CommonMark left-flanking and right-flanking flags for a '*' run s[pos..run-end).
+  (def- star-flank-flags ((s str) (pos i64) (run-end i64) (n i64)) -> (values bool bool)
+    (let* ((bc (if (fx> pos 0) (byte s (fx- pos 1)) 32))
+           (ac (if (fx< run-end n) (byte s run-end) 32))
+           (b-ws (ws-p bc))
+           (a-ws (ws-p ac))
+           (b-p (ascii-punct-p bc))
+           (a-p (ascii-punct-p ac)))
+      (values (and (not a-ws) (or (not a-p) b-ws b-p))
+              (and (not b-ws) (or (not b-p) a-ws a-p)))))
+
+  ;; True when every byte in s[i..end) has class 0 in lut (only plain text and '&' entities).
+  (def- all-flat-class0? ((s str) (i i64) (end i64) (lut str)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((fx= (byte lut (byte s i)) 0) (all-flat-class0? s (fx+ i 1) end lut))
+      (t nil)))
+
+  ;; Verifies that a '*' run at pos opens a clean, non-nested *x* or **x** span whose body has only class-0 bytes,
+  ;; returning end offset (q + k) on success or -1 otherwise.
+  (def- verify-flat-star-pair ((s str) (pos i64) (n i64) (lut str)) -> i64
+    (let* ((k (count-byte-run s pos n 42))
+           (r1 (fx+ pos k)))
+      (if (fx> k 2)
+        -1
+        (bind (lf1 rf1) (star-flank-flags s pos r1 n)
+          (if (or (not lf1) rf1)
+            -1
+            (let ((q (if (fx< r1 n) (bytes-find-byte-in s r1 n 42) -1)))
+              (if (or (fx<= q r1) (not (fx= (count-byte-run s q n 42) k)))
+                -1
+                (bind (lf2 rf2) (star-flank-flags s q (fx+ q k) n)
+                  (if (or (not rf2) lf2 (not (all-flat-class0? s r1 q lut)))
+                    -1
+                    (fx+ q k))))))))))
+
+  ;; Bounded window check over [i, lim) for flat-inline-ok4, advancing past escapes, single-backtick spans, and */**
+  ;; while enforcing the 500,000-delimiter cap (bailing out to scan-inline-toks when exceeded).
+  (def- flat-inline-ok-win ((s str) (i i64) (lim i64) (n i64) (lut str) (seen-lt bool) (dcnt i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx>= i lim) (flat-inline-ok4 s i n lut seen-lt dcnt))
+      (t
+       (let ((v (byte lut (byte s i))))
+         (cond
+           ((fx= v 0) (flat-inline-ok-win s (fx+ i 1) lim n lut seen-lt dcnt))
+           ((fx= v 1) nil)
+           ((fx= v 2)
+            (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 96))
+              nil
+              (let ((q (if (fx< (fx+ i 1) n) (bytes-find-byte-in s (fx+ i 1) n 96) -1)))
+                (cond
+                  ((fx< q 0) (flat-inline-ok-win s (fx+ i 1) lim n lut seen-lt dcnt))
+                  ((or (not (fx= (count-byte-run s q n 96) 1))
+                       (fx>= (bytes-find-byte-in s (fx+ i 1) q 10) 0))
+                   nil)
+                  (t (flat-inline-ok4 s (fx+ q 1) n lut seen-lt dcnt))))))
+           ((fx= v 3)
+            (if (or seen-lt (fx> (fx+ dcnt 2) 500000))
+              nil
+              (let ((nxt (verify-flat-star-pair s i n lut)))
+                (if (fx< nxt 0) nil (flat-inline-ok4 s nxt n lut nil (fx+ dcnt 2))))))
+           ((fx= v 4)
+            (if (and (fx< (fx+ i 1) n) (ascii-punct-p (byte s (fx+ i 1))))
+              (flat-inline-ok4 s (fx+ i 2) n lut seen-lt dcnt)
+              (flat-inline-ok-win s (fx+ i 1) lim n lut seen-lt dcnt)))
+           (t (flat-inline-ok-win s (fx+ i 1) lim n lut t dcnt)))))))
+
+  ;; 4-byte unrolled LUT scan checking whether s[i..n) supports zero-alloc flat HTML streaming.
+  (def- flat-inline-ok4 ((s str) (i i64) (n i64) (lut str) (seen-lt bool) (dcnt i64)) -> bool
+    (if (fx<= (fx+ i 4) n)
+      (if (fx= (fxor (fxor (byte lut (byte s i)) (byte lut (byte s (fx+ i 1))))
+                     (fxor (byte lut (byte s (fx+ i 2))) (byte lut (byte s (fx+ i 3))))) 0)
+        (flat-inline-ok4 s (fx+ i 4) n lut seen-lt dcnt)
+        (flat-inline-ok-win s i (fx+ i 4) n lut seen-lt dcnt))
+      (flat-inline-ok-win s i n n lut seen-lt dcnt)))
+
+  ;; True when s[i..n) has only plain text, single backticks, escapes, entities, '<', and <= 250k clean */** pairs.
+  (def- flat-inline-ok? ((s str) (i i64) (n i64)) -> bool
+    (flat-inline-ok4 s i n (flat-check-lut) nil 0))
+
+  ;; True when s[i..n) contains any inline syntax byte other than LF (10), using 4-byte LUT skipping.
+  (def- has-inline-syntax-p ((s str) (i i64) (n i64)) -> bool
+    (let ((j (scan-plain-inline s i n)))
+      (cond
+        ((fx>= j n) nil)
+        ((fx= (byte s j) 10) (has-inline-syntax-p s (fx+ j 1) n))
+        (t t))))
+
+  ;; Inline bounded byte append avoiding cross-module calls in render-flat-inline.
+  (defmacro push-b-cap (sb b cap)
+    `(if (fx> (fx+ (strbuf-len ,sb) 1) ,cap) (fail-sb "output exceeds max-output-bytes") (strbuf-push-byte! ,sb ,b)))
+
+  ;; Inline bounded literal string append avoiding cross-module calls in render-flat-inline.
+  (defmacro push-lit-cap (sb lit cap)
+    (let ((ln (length lit)))
+      `(if (fx> (fx+ (strbuf-len ,sb) ,ln) ,cap) (fail-sb "output exceeds max-output-bytes") (strbuf-push-str! ,sb ,lit))))
+
+  ;; Zero-allocation streaming HTML renderer for flat inline strings (plain text, single backticks, clean */**,
+  ;; punctuation escapes, HTML entities, and '<'). Caller must have verified flat-inline-ok? and depth < max-depth.
+  (def- render-flat-inline ((s str) (pos i64) (n i64) (last-gt i64) (sb !strbuf) (cap i64)) -> !strbuf
+    (if (fx>= pos n)
+      sb
+      (let ((c (byte s pos)))
+        (cond
+          ((not (inline-special-p c))
+           (let ((j (scan-plain-inline s pos n)))
+             (render-flat-inline s j n last-gt (sb-push-escaped-range sb s pos j cap) cap)))
+          ((fx= c 42)
+           (let* ((k (count-byte-run s pos n 42))
+                  (r1 (fx+ pos k))
+                  (q (bytes-find-byte-in s r1 n 42))
+                  ((sb1 !strbuf) (if (fx= k 2) (push-lit-cap sb "<strong>" cap) (push-lit-cap sb "<em>" cap)))
+                  ((sb2 !strbuf) (render-flat-inline s r1 q last-gt sb1 cap))
+                  ((sb3 !strbuf) (if (fx= k 2) (push-lit-cap sb2 "</strong>" cap) (push-lit-cap sb2 "</em>" cap))))
+             (render-flat-inline s (fx+ q k) n last-gt sb3 cap)))
+          ((fx= c 96)
+           (let ((q (if (fx< (fx+ pos 1) n) (bytes-find-byte-in s (fx+ pos 1) n 96) -1)))
+             (if (fx< q 0)
+               (render-flat-inline s (fx+ pos 1) n last-gt (push-b-cap sb 96 cap) cap)
+               (let* ((c0 (fx+ pos 1))
+                      (trim? (and (fx>= (fx- q c0) 2) (fx= (byte s c0) 32) (fx= (byte s (fx- q 1)) 32)
+                                  (not (all-space-p s c0 q))))
+                      (lo (if trim? (fx+ c0 1) c0))
+                      (hi (if trim? (fx- q 1) q))
+                      ((sb1 !strbuf) (push-lit-cap sb "<code>" cap))
+                      ((sb2 !strbuf) (sb-push-escaped-range sb1 s lo hi cap))
+                      ((sb3 !strbuf) (push-lit-cap sb2 "</code>" cap)))
+                 (render-flat-inline s (fx+ q 1) n last-gt sb3 cap)))))
+          ((fx= c 38)
+           (let ((ent (try-decode-entity s pos n)))
+             (if (not (null ent))
+               (render-flat-inline s (at ent 1) n last-gt (sb-push-escaped sb (at ent 0) cap) cap)
+               (render-flat-inline s (fx+ pos 1) n last-gt (push-lit-cap sb "&amp;" cap) cap))))
+          ((fx= c 92)
+           (if (and (fx< (fx+ pos 1) n) (ascii-punct-p (byte s (fx+ pos 1))))
+             (render-flat-inline s (fx+ pos 2) n last-gt (sb-push-escaped-range sb s (fx+ pos 1) (fx+ pos 2) cap) cap)
+             (render-flat-inline s (fx+ pos 1) n last-gt (push-b-cap sb 92 cap) cap)))
+          ((fx= c 60)
+           (let ((al (try-parse-autolink s pos n last-gt)))
+             (if (not (null al))
+               (let* (((sb1 !strbuf) (push-lit-cap sb "<a href=\"" cap))
+                      ((sb2 !strbuf) (sb-push-escaped sb1 (at al 0) cap))
+                      ((sb3 !strbuf) (push-lit-cap sb2 "\">" cap))
+                      ((sb4 !strbuf) (sb-push-escaped sb3 (at al 1) cap))
+                      ((sb5 !strbuf) (push-lit-cap sb4 "</a>" cap)))
+                 (render-flat-inline s (at al 2) n last-gt sb5 cap))
+               (render-flat-inline s (fx+ pos 1) n last-gt (push-lit-cap sb "&lt;" cap) cap))))
+          (t (render-flat-inline s (fx+ pos 1) n last-gt (sb-push-escaped-range sb s pos (fx+ pos 1) cap) cap)))))))

@@ -2,8 +2,8 @@
 ;;; bench/touch/native_bench.aln -- 100% pure-Alien native bench driver.
 ;;;
 ;;; Hand-ports the 5 bench workloads (W1-W5) into native Alien using the
-;;; `exp.touch.app` + `exp.touch.ui` + `exp.touch.layout` +
-;;; `exp.touch.reconcile` + `exp.touch.codec` libraries, drives each
+;;; `touch.app` + `touch.ui` + `touch.layout` +
+;;; `touch.reconcile` + `touch.codec` libraries, drives each
 ;;; workload through `app/app-init` / `app/app-step` / `app/app-commit` for
 ;;; warm + samples turns x runs, FNV-1a hashes the exact AMBP patch bytes
 ;;; (byte-identical to the C11 engine's hash for all 5 workloads), and
@@ -24,14 +24,14 @@
 ;;;                                      ;; apply path is covered by the
 ;;;                                      ;; alien-c11-engine-end-to-end arm).
 
-(import exp.touch.proto_ids :as p)
-(import exp.touch.ui :as ui)
-(import exp.touch.codec :as cod)
-(import exp.touch.layout :as lay)
-(import exp.touch.app :as app)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.codec :as cod)
+(import touch.layout :as lay)
+(import touch.app :as app)
 (import result :as res)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; ---------------------------------------------------------------------------
 ;; Default style constant (matches ui/default-style in every workload).
@@ -43,7 +43,7 @@
 
 ;; make-style wrapper matching Touch Pure Profile's (make-style ...) order:
 ;; (w h min_w max_w min_h max_h pad_t pad_r pad_b pad_l gap grow shr basis
-;;  align justify self). We build it using the lib/exp/touch/ui helpers.
+;;  align justify self). We build it using the lib/touch/ui helpers.
 (def- mks ((w i64) (h i64) (min-w i64) (max-w i64) (min-h i64) (max-h i64)
            (pad-t i64) (pad-r i64) (pad-b i64) (pad-l i64) (gap i64)
            (grow i64) (shr i64) (basis i64) (align i64) (just i64) (self i64))
@@ -84,7 +84,7 @@
   -> (res/Result (pair BenchState (list ui/Effect)) i64)
   (let ((_ ev)) (res/Ok (cons st nil))))
 
-;; Shared text measurer: matches lib/exp/touch/layout.aln callback order
+;; Shared text measurer: matches lib/touch/layout.aln callback order
 ;; (text font-id font-weight font-size-q4 max-w-q4) and bench_engine.c's formula.
 (def- bench-measure ((text str) (font-id i64) (font-weight i64)
                      (font-size-q4 i64) (max-w-q4 i64)) -> (pair i64 i64)

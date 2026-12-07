@@ -1,21 +1,21 @@
 ;;; tests/touch/test_touch_mvc_sync.aln -- Full-stack real-time AlienPic sync
-;;; test unifying exp.mvc Phase 2A (MvcRepo delta-replicated DiskDb + defmodel
-;;; + StreamBroker SSE actor) with pure exp.touch.mvc SSE/delta sync across 3
+;;; test unifying mvc Phase 2A (MvcRepo delta-replicated DiskDb + defmodel
+;;; + StreamBroker SSE actor) with pure touch.mvc SSE/delta sync across 3
 ;;; concurrent clients (iOS 26, Android 15, Web/Wasm PWA).
 ;;;
 ;;; Run with:
 ;;;   ./build/alien --acr --strict-types --lib-dir lib --file tests/touch/test_touch_mvc_sync.aln --run main
 
 (import result :as res)
-(import exp.db.store :as db)
-(import exp.db.types :as dbt)
-(import exp.web.html :as wh)
-(import exp.mvc.core :as mvcc)
-(import exp.mvc.migrate :as mig)
-(import exp.mvc.model :as mdl)
-(import exp.mvc.types :as mt)
-(import exp.mvc.stream :as ms)
-(import exp.touch.mvc :as mmvc)
+(import db.store :as db)
+(import db.types :as dbt)
+(import web.html :as wh)
+(import mvc.core :as mvcc)
+(import mvc.migrate :as mig)
+(import mvc.model :as mdl)
+(import mvc.types :as mt)
+(import mvc.stream :as ms)
+(import touch.mvc :as mmvc)
 
 (def- chk ((label str) (ok bool)) -> bool
   (if ok t (error (cat "FAIL: " label))))
@@ -45,7 +45,7 @@
       ((res/Ok f) f)
       ((res/Err e) (error (cat "frag: " e))))))
 
-;; Build a validated exp.mvc.types/StreamOp for AlienPic channel "alienpic:feed".
+;; Build a validated mvc.types/StreamOp for AlienPic channel "alienpic:feed".
 (def- make-delta-op ((seq i64) (d mmvc/AlienPicDelta)) -> mt/StreamOp
   (let ((tgt (cat "u-photo-" (str (mmvc/alienpicdelta-photo-id d)))))
     (match (mt/stream-op-make "alienpic:feed" seq (mt/StreamUpdate) tgt (delta->frag d))

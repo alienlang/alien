@@ -3,15 +3,15 @@
 ;;; Each check reproduces a bug found by the cycle-1 adversarial hunt and fails on the
 ;;; pre-fix code. ALIEN_M12_RT_BIN overrides the alien-ml-rt daemon (e.g. a sanitizer build).
 
-(import exp.sh :as sh)
-(import exp.str :as strx)
-(import exp.ml.ann :as ann)
-(import exp.ml.featprep :as fp)
-(import exp.ml.featprep_rt :as prep)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.recsys :as rec)
+(import sh :as sh)
+(import str :as strx)
+(import ml.ann :as ann)
+(import ml.featprep :as fp)
+(import ml.featprep_rt :as prep)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.recsys :as rec)
 
 ;; Fails with both sides when a regression value differs from the fixed behavior.
 (def- same ((where str) (expected any) (actual any)) -> bool

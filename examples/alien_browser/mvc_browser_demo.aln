@@ -10,18 +10,18 @@
 
 (import result :as res)
 (import acr_http :as http)
-(import exp.web.types :as wt)
-(import exp.web.html :as html)
-(import exp.web.aml :as waml)
-(import exp.browser.verify_sec :as vs)
-(import exp.browser.limits :as lim)
-(import exp.browser.sec_url :as u)
-(import exp.browser.aml_ast :as ast)
-(import exp.browser.aml_bin :as ab)
-(import exp.browser.aml_vm :as vm)
-(import exp.browser.sec_validate :as sv)
-(import exp.browser.net_cache :as nc)
-(import exp.browser.net_live :as nl)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.aml :as waml)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.aml_ast :as ast)
+(import browser.aml_bin :as ab)
+(import browser.aml_vm :as vm)
+(import browser.sec_validate :as sv)
+(import browser.net_cache :as nc)
+(import browser.net_live :as nl)
 
 ;; Build interactive AlienMVC-rendered AML dashboard page (zero ambient authority, Tier-1 AMLV1 button).
 (def- mvc-aml-page () -> str
@@ -41,7 +41,7 @@
          (b2 (html/html-sb-leaf b1 (quote p) "Open tasks: 3")))
     (html/html-sb-finish b2)))
 
-;; Extract raw body string from exp.web.types RespBody ADT.
+;; Extract raw body string from web.types RespBody ADT.
 (def- respbody-str ((b wt/RespBody)) -> str
   (match b
     ((wt/RespBytes s) s)

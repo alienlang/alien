@@ -4,8 +4,8 @@
 ;;; both a multi-file static site (`index.html`, `alien_os.wasm`, `os_demo.{mjs,css}`) and a
 ;;; portable single-file HTML (`alien_os_standalone.html`) with inlined base64 Wasm.
 
-(import exp.sh :as sh)
-(import exp.crypto :as crypto)
+(import sh :as sh)
+(import crypto :as crypto)
 
 ;; Abort build with diagnostic message if condition `ok` is false.
 (def- need ((ok bool) (msg str)) -> bool

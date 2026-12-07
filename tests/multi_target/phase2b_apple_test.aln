@@ -12,8 +12,8 @@
 ;;; plus the inward 16 KiB page rounding of the ACR pooled-TC cold-page drop (R28 HIGH-1).
 ;;; Every optional tool is preflighted; a missing one prints [SKIP] and never counts as a pass.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Record one check into the (pass fail skip) counters and print PASS or FAIL.
 (def p2b-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io

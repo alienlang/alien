@@ -24,17 +24,17 @@
 ;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr9_bf16_fullmodel_test.aln --bin /tmp/t
 ;;; then /tmp/t --call main (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one).
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.graph :as gr)
-(import exp.ml.autograd :as ag)
-(import exp.ml.recsys :as rec)
-(import exp.ml.exec_rt :as xr)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.bf16_lower :as bl)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.graph :as gr)
+(import ml.autograd :as ag)
+(import ml.recsys :as rec)
+(import ml.exec_rt :as xr)
+(import ml.fuse_rt :as frt)
+(import ml.bf16_lower :as bl)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the gate with its assertion label.
 (def- check ((label str) (pass bool)) -> bool

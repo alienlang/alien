@@ -1,6 +1,6 @@
 ;;; tests/web/dst_stress_20seed_test.aln -- 20-seed deterministic fault-injection stress for AlienWeb dev/RPC actors
-;;; Drives the ALNR v1 loopback server and client (exp.web.rpc_net + exp.web.aln_rpc), the alien-dev-v1 hot-reload
-;;; server (exp.web.dev_reload), the static/Wasm dev host (exp.web.dev_host) and SSE streaming (exp.web.sse) with
+;;; Drives the ALNR v1 loopback server and client (web.rpc_net + web.aln_rpc), the alien-dev-v1 hot-reload
+;;; server (web.dev_reload), the static/Wasm dev host (web.dev_host) and SSE streaming (web.sse) with
 ;;; half-closed sockets, slowloris partial-byte writes, client bursts past the max-clients / max-conns caps,
 ;;; abrupt disconnects during writes, and garbage frames. Every workload seed must finish with zero panics, zero
 ;;; leaked FDs, zero hangs, and an outcome digest that equals the seed's predicted digest.
@@ -12,14 +12,14 @@
 
 (import result :as res)
 (import acr_net :as net)
-(import exp.web.types :as wt)
-(import exp.web.ws :as ws)
-(import exp.web.sse :as sse)
-(import exp.web.aln_rpc :as alnr)
-(import exp.web.rpc_dsl :as rpc)
-(import exp.web.rpc_net :as rnet)
-(import exp.web.dev_reload :as dr)
-(import exp.web.dev_host :as dh)
+(import web.types :as wt)
+(import web.ws :as ws)
+(import web.sse :as sse)
+(import web.aln_rpc :as alnr)
+(import web.rpc_dsl :as rpc)
+(import web.rpc_net :as rnet)
+(import web.dev_reload :as dr)
+(import web.dev_host :as dh)
 
 ;; Fail loudly with the violated invariant label.
 (def- chk ((label str) (ok bool)) -> bool
@@ -208,7 +208,7 @@
          want)))))
 
 ;; ---------------------------------------------------------------------------
-;; 2. alien-dev-v1 hot-reload server chaos (exp.web.dev_reload)
+;; 2. alien-dev-v1 hot-reload server chaos (web.dev_reload)
 ;; ---------------------------------------------------------------------------
 
 ;; Raw alien-dev-v1 upgrade request for port.
@@ -406,7 +406,7 @@
       (spawn-dr-nuisances jp port (fx+ i 1) n s1))))
 
 ;; ---------------------------------------------------------------------------
-;; 3. Dev host WebSocket + max-conns burst + SSE streaming (exp.web.dev_host, exp.web.sse)
+;; 3. Dev host WebSocket + max-conns burst + SSE streaming (web.dev_host, web.sse)
 ;; ---------------------------------------------------------------------------
 
 ;; Raw dev-host upgrade request for port.

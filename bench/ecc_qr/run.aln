@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Usage: ./bench/ecc_qr/run.aln <scratch-parent> <C-source-dir> <cpu> [rounds] [RS-blocks]
 ;;; Optional dependencies and pinned versions are in README.md. Run from the repo root.
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Associates an external executable with its fixed command prefix.
 (struct Arm (name str) (argv (list str)))

@@ -1,11 +1,11 @@
 /-
-  ChaChaGhashAesProofs: mathematical foundations of Alien's symmetric AEADs, ChaCha20 (lib/exp/crypto.aln,
+  ChaChaGhashAesProofs: mathematical foundations of Alien's symmetric AEADs, ChaCha20 (lib/crypto.aln,
   RFC 8439), AES-128 and AES-128-GCM (lib/acr_tls.aln, FIPS 197 and NIST SP 800-38D). Init-only Lean 4
   (no Mathlib, no Lake); every finite check is a kernel-checked `decide +kernel`.
 
   What is proved:
   1. ChaCha20. The quarter-round `qr` on `UInt32^4` has the explicit inverse `invQr` (`invQr_qr`,
-     `qr_invQr`), so it is a bijection. The Alien fixnum model `qrN` (`u32`, `rotl32` of lib/exp/crypto.aln)
+     `qr_invQr`), so it is a bijection. The Alien fixnum model `qrN` (`u32`, `rotl32` of lib/crypto.aln)
      equals `qr` word for word (`qrN_toNat`), every intermediate stays below 2^48 < 2^60
      (`add_no_overflow`, `rotl_no_overflow`), and the double round and the 20-round core stay in
      `[0, 2^32)` (`chacha_core_nat`, `chacha_core_bounds_nat`). RFC 8439 2.1.1 (quarter round) and 2.3.2
@@ -137,7 +137,7 @@ theorem qr_rfc8439_2_1_1 : qr (0x11111111, 0x01020304, 0x9b8d6f43, 0x01234567) =
 
 /-- Alien `u32`: mask to the low 32 bits. -/
 def u32 (x : Nat) : Nat := x &&& 4294967295
-/-- Alien `rotl32` from `lib/exp/crypto.aln`. -/
+/-- Alien `rotl32` from `lib/crypto.aln`. -/
 def rotlN (x n : Nat) : Nat := ((x <<< n) ||| (x >>> (32 - n))) &&& 4294967295
 
 def qrN : Q Nat → Q Nat
@@ -318,7 +318,7 @@ theorem chacha_rfc8439_2_3_2 : chachaBlock rfcKey 1 rfcNonce =
 
 def nBlocks64 (n : Nat) : Nat := (n + 63) / 64
 
-/-- `chacha20-check-inputs` (lib/exp/crypto.aln): key/nonce sizes, u32 counter range, no 32-bit wrap. -/
+/-- `chacha20-check-inputs` (lib/crypto.aln): key/nonce sizes, u32 counter range, no 32-bit wrap. -/
 def chachaCheck (keyLen nonceLen : Nat) (ctr : Int) (dataLen : Nat) : Bool :=
   if keyLen ≠ 32 then false
   else if nonceLen ≠ 12 then false

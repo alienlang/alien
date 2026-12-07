@@ -5,10 +5,10 @@
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln [options]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.cli :as cli)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import cli :as cli)
+(import testkit :as tk)
 
 (type StrList (list str))
 (type Tally (vec i64))
@@ -835,14 +835,14 @@
                       (record-skip t122 "t_m4_tls_hardening [aarch64]: build/alien CLI not found")))
               ;; --acr -g DWARF 4 / CFI / .symtab, the --caps matrix and --check-contracts under qemu-aarch64.
               (t124 (run-a64-dwarf-caps t123 acr-comp alien-cli qemu))
-              ;; exp.dw.lakehouse: S3 reply framing, and Raft catalog commits whose CAS reply is lost settle to the outcome.
+              ;; dw.lakehouse: S3 reply framing, and Raft catalog commits whose CAS reply is lost settle to the outcome.
               (t125 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t124 acr-comp alien-cli qemu "t_r105_dw_lakehouse_cas_http" "4" 240 verbose)
                       (record-skip t124 "t_r105_dw_lakehouse_cas_http [aarch64]: build/alien CLI not found")))
               (t126 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t125 acr-comp alien-cli qemu "t_r105_dw_lakehouse_cas_http" "1" 240 verbose)
                       (record-skip t125 "t_r105_dw_lakehouse_cas_http W=1 [aarch64]: build/alien CLI not found")))
-              ;; exp.dw.lakehouse: per-attempt nonces keep concurrent identical commits apart; strict S3 field lines.
+              ;; dw.lakehouse: per-attempt nonces keep concurrent identical commits apart; strict S3 field lines.
               (t127 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t126 acr-comp alien-cli qemu "t_r107_dw_lakehouse_nonce_http" "4" 240 verbose)
                       (record-skip t126 "t_r107_dw_lakehouse_nonce_http [aarch64]: build/alien CLI not found")))
@@ -911,7 +911,7 @@
               (t142 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case t141 acr-comp alien-cli qemu "t_perf_acr_http_home_rr" "4" 120 verbose)
                       (record-skip t141 "t_perf_acr_http_home_rr [aarch64]: build/alien CLI not found")))
-              ;; The exp.cron, exp.protobuf and exp.dwarf_line switches whose x86-64 dispatch restores a temp between
+              ;; The cron, protobuf and dwarf_line switches whose x86-64 dispatch restores a temp between
               ;; the table load and `jmp r11`, compiled and run under the AArch64 CFG verifier.
               (t143 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case-flags t142 acr-comp alien-cli qemu "t_r98_acr_jtbl_restore" "4" 240 verbose

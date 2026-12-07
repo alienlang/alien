@@ -32,7 +32,7 @@ fn sosfilt(sos: &[f64], x: &[f64]) -> Vec<f64> {
     y
 }
 
-// sum h[k] * x[j - k] for k in [k0, k1) with four accumulators (exp.dsp's summation order).
+// sum h[k] * x[j - k] for k in [k0, k1) with four accumulators (dsp's summation order).
 #[inline]
 fn dot4(h: &[f64], x: &[f64], j: i64, k0: i64, k1: i64) -> f64 {
     let cnt = k1 - k0;

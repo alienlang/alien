@@ -7,11 +7,11 @@
 ;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_recsys_cpu_suite.aln --bin /tmp/bench_recsys_cpu_suite && \
 ;;;   /tmp/bench_recsys_cpu_suite -- --threads 8 --python /path/to/python3 --json /tmp/recsys_suite.json [--quick]
 
-(import exp.str :as strx)
-(import exp.sjson :as sjson)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
+(import str :as strx)
+(import sjson :as sjson)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
 
 ;; ---------------------------------------------------------------------------
 ;; Small helpers: assertions, strings, formatting, CLI options

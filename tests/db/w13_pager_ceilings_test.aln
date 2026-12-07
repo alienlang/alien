@@ -1,18 +1,18 @@
-;;; tests/db/w13_pager_ceilings_test.aln -- W13 pager ceilings: the bounded write buffer of exp.db.pager
+;;; tests/db/w13_pager_ceilings_test.aln -- W13 pager ceilings: the bounded write buffer of db.pager
 ;;; (pager-open-wb: blind single-row puts and batches WAL-logged at once, applied through the sorted batch path, reads
 ;;; answered from the buffer) under interleaved puts, overwrites, deletes, point reads and range scans against an
 ;;; in-memory model, its bounded memory (the buffer borrows pool frames, the state never grows), crash and reopen with
 ;;; WAL replay of buffered puts, flush markers, a torn WAL tail and an overwrite stream that bypasses the buffer; and the
 ;;; streaming sorted-run leaf builder (append runs streamed into leaf tails, append splits) in WAL-logged and no-WAL
 ;;; bulk mode (pager-nowal: a crash recovers the last checkpoint, and a crash inside a checkpoint, injected with strace,
-;;; replays its WAL group whole), with pager_mmap reopen checksum parity, exp.db.pager_schema inline rows at the 63 / 64
+;;; replays its WAL group whole), with pager_mmap reopen checksum parity, db.pager_schema inline rows at the 63 / 64
 ;;; / 65 byte inline-overflow boundary and the type-checked fresh-batch fast path.
 ;;; Run: build/alien -O2 --strict-types --lib-dir lib --file tests/db/w13_pager_ceilings_test.aln --run main
 
-(import exp.db.pager :as pg)
-(import exp.db.pager_mmap :as mm)
-(import exp.db.pager_schema :as ps)
-(import exp.db.types :as dbt)
+(import db.pager :as pg)
+(import db.pager_mmap :as mm)
+(import db.pager_schema :as ps)
+(import db.types :as dbt)
 
 ;; Print a failure line for name when ok is false; returns ok.
 (def- chk ((name str) (ok bool)) -> bool !io

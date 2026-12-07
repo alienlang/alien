@@ -2,7 +2,7 @@
 ;;; RecSys E2E Pipeline verification test.
 ;;;
 ;;; Verifies:
-;;;   1. Pure --caps none --no-shake probe on lib/exp/ml/soak_chaos.aln
+;;;   1. Pure --caps none --no-shake probe on lib/ml/soak_chaos.aln
 ;;;   2. Closed-loop RecSys E2E pipeline: synthetic Parquet/ALNDATA1 ingest -> DLRM/TBE/HSTU
 ;;;      training steps -> .safetensors checkpoint export + SHA-256 verification + bit-exact
 ;;;      weights resume -> Serving v2 hot-reload and inference parity
@@ -16,11 +16,11 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_cr4_soak_e2e_test.aln --run main
 ;;;   ALIEN_ML_RT_BIN=/path/to/rt_asan build/alien -O1 --lib-dir lib --file tests/ml/m13_cr4_soak_e2e_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.soak_chaos :as sc)
-(import exp.ml.soak_chaos_rt :as scrt)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.soak_chaos :as sc)
+(import ml.soak_chaos_rt :as scrt)
 
 ;; Fails the gate with a descriptive message if cond-val is false.
 (def- assert-true ((label str) (cond-val bool)) -> bool
@@ -43,12 +43,12 @@
                    (sc/chaosoutcome-passed c))
       (assert-all-chaos-passed (cdr xs)))))
 
-;; Compiles and executes a --caps none --no-shake probe importing exp.ml.soak_chaos.
+;; Compiles and executes a --caps none --no-shake probe importing ml.soak_chaos.
 (def- verify-pure-caps-none! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((probe-src (sh/path-join tmpdir "soak_pure_probe.aln"))
          (probe-bin (sh/path-join tmpdir "soak_pure_probe_bin"))
          (code (string-join
-                 (list "(import exp.ml.soak_chaos :as sc)"
+                 (list "(import ml.soak_chaos :as sc)"
                        "(def xa-cli-main () -> i64"
                        "  (if (and (sc/synthetic-parquet-envelope-ok-p)"
                        "           (eq (car (sc/verify-pid-parsing-unit-tests)) 'ok)) 0 1))")
@@ -61,7 +61,7 @@
     (assert-true (cat "caps-none compile failed: " (at cr 2)) (fx= (at cr 0) 0))
     (let ((rr (sh/exec-timeout 15 nil (list probe-bin) "")))
       (assert-true (cat "caps-none run failed: " (at rr 2)) (fx= (at rr 0) 0))
-      (print "  [PASS] pure --caps none --no-shake probe on lib/exp/ml/soak_chaos.aln")
+      (print "  [PASS] pure --caps none --no-shake probe on lib/ml/soak_chaos.aln")
       t)))
 
 ;; Runs all CR4-W3 gates inside a guaranteed temp-dir and daemon-reap boundary.

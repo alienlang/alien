@@ -14,12 +14,12 @@
 ;;;   7. Optional live --ckpt-dir check for real Qwen3-8B or Qwen3-30B-A3B checkpoints
 ;;; Prints M11_QWEN3_MOE_SERVE_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.qwen3_serve :as q3)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.qwen3_serve :as q3)
 
 ;; Unwraps an (ok . v) pair or raises with a clear label.
 (def must (name res)

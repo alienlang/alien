@@ -1,4 +1,4 @@
-// bench/scicomp/baseline.rs -- Rust -O baseline for the exp.sparse / exp.ode / exp.interp benchmark.
+// bench/scicomp/baseline.rs -- Rust -O baseline for the sparse / ode / interp benchmark.
 // Build: rustc --edition=2021 -O -C target-cpu=native baseline.rs -o baseline_rs
 // Usage: ./baseline_rs <workload> <reps>
 // Mirrors bench/scicomp/baseline.c and bench_scicomp.aln (same inputs, algorithms and checksums).
@@ -429,7 +429,7 @@ fn gk15<F: Fn(f64) -> f64>(f: &F, a: f64, b: f64) -> (f64, f64) {
     (resk * h, e1)
 }
 
-// Max-error heap of [a, b, value, error] records with running totals (mirrors lib/exp/interp_quad.aln).
+// Max-error heap of [a, b, value, error] records with running totals (mirrors lib/interp_quad.aln).
 fn quad<F: Fn(f64) -> f64>(f: &F, a: f64, b: f64, eps: f64, limit: usize) -> f64 {
     let mut h: Vec<[f64; 4]> = Vec::with_capacity(limit + 1);
     let (v0, e0) = gk15(f, a, b);

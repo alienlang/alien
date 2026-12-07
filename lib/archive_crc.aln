@@ -1,0 +1,42 @@
+;; Internal ZIP CRC-32 fast path. Slicing rows are generated at macro expansion and emitted as read-only bytes.
+(module archive_crc
+  (export crc32)
+
+  ;; Generate the eight IEEE 802.3 slices, each a byte followed by the row's number of zero octets.
+  (defmacro zip-crc-table ()
+    (let* ((bits (lambda (self c n)
+                   (if (= n 0) c
+                     (self self (fxxor (fxshr c 1) (if (= (fxand c 1) 0) 0 3988292384)) (- n 1)))))
+           (rows (lambda (self i acc)
+                   (if (= i 2048) (bytes-concat (reverse acc))
+                     (self self (+ i 1)
+                           (cons (bytes-u32 (bits bits (fxand i 255) (* 8 (+ 1 (fxshr i 8))))) acc))))))
+      (rows rows 0 nil)))
+
+  ;; Inline each read-only table lookup so the eight independent loads can overlap.
+  (defmacro crc-entry (tbl row octet)
+    `(bytes-u32-at ,tbl (fx+ ,row (fxshl ,octet 2))))
+
+  ;; Process the exact byte tail after slicing by eight.
+  (def- crc-tail ((tbl str) (s str) (i i64) (end i64) (c i64)) -> i64
+    (if (fx>= i end) (fxxor c 4294967295)
+      (crc-tail tbl s (fx+ i 1) end
+                (fxxor (crc-entry tbl 0 (fxand (fxxor c (byte s i)) 255)) (fxshr c 8)))))
+
+  ;; Generate four lookups with constant row offsets, low byte against the highest row.
+  (defmacro crc-four (tbl word row)
+    `(let ((x# ,word))
+       (fxxor (fxxor (crc-entry ,tbl ,(+ row 3072) (fxand x# 255))
+                     (crc-entry ,tbl ,(+ row 2048) (fxand (fxshr x# 8) 255)))
+              (fxxor (crc-entry ,tbl ,(+ row 1024) (fxand (fxshr x# 16) 255))
+                     (crc-entry ,tbl ,row (fxshr x# 24))))))
+
+  ;; Two unaligned loads feed eight independent lookups per step.
+  (def- crc-loop ((tbl str) (s str) (i i64) (end i64) (c i64)) -> i64
+    (if (fx> (fx+ i 8) end) (crc-tail tbl s i end c)
+      (let ((a (fxxor c (bytes-u32-at s i))) (b (bytes-u32-at s (fx+ i 4))))
+        (crc-loop tbl s (fx+ i 8) end (fxxor (crc-four tbl a 4096) (crc-four tbl b 0))))))
+
+  ;; Return the IEEE CRC-32 of a byte string, with ZIP's initial and final complement.
+  (def crc32 ((s str)) -> i64
+    (crc-loop (zip-crc-table) s 0 (len s) 4294967295)))

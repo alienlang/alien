@@ -262,9 +262,9 @@ const lb = await engine.request({ method: "GET", path: "/api/leaderboard" });
 assert.equal(lb.status, 200);
 assert.equal(JSON.parse(lb.body).mode, "auth-enforced");
 
-// Conflicting route in backend.aln must be rejected by exp.web.router
+// Conflicting route in backend.aln must be rejected by web.router
 const chkBad = engine.checkBackend('(route "GET" "/api/feed" (json-obj "x" 1))');
-assert.equal(chkBad.ok, false, "Duplicate route must fail closed via exp.web.router");
+assert.equal(chkBad.ok, false, "Duplicate route must fail closed via web.router");
 console.log("[PASS] 5. Live backend.aln hot-editing (:like-step, sort, prefix, JWT+CSRF, custom routes, conflict check)");
 
 // 6. Test real binary RFC 7578 multipart photo upload (including bytes 0x80..0xFF) + SafeHtml XSS SSR!
@@ -327,7 +327,7 @@ assert.equal(selAfterReload.ok, true);
 assert.equal(selAfterReload.rows.length, 1);
 assert.equal(selAfterReload.rows[0][1], "Europa");
 assert.equal(selAfterReload.rows[0][2], "7777", "ADBM+ADBC+ADBW WAL replay must survive simulated browser reload");
-assert(selAfterReload.rendered_sql && selAfterReload.rendered_sql.includes("SELECT"), "AlienDB AQL must attach export-only rendered_sql via exp.db.sql_render");
+assert(selAfterReload.rendered_sql && selAfterReload.rendered_sql.includes("SELECT"), "AlienDB AQL must attach export-only rendered_sql via db.sql_render");
 
 // Verify grouped AlienQL aggregation + explicit (render-sql :postgres ...) + (render-ddl :sqlite ...)
 const grpRes = JSON.parse((await engine2.request({
@@ -343,14 +343,14 @@ const rendRes = JSON.parse((await engine2.request({
   body: JSON.stringify({ aql: "(render-sql :postgres (query :from posts :select (id world) :where (= world \"Europa\") :limit 5))" }),
 })).body);
 assert.equal(rendRes.ok, true);
-assert(rendRes.rendered_sql.includes("$1"), "exp.db.sql_render must emit parameterized PostgreSQL SQL");
+assert(rendRes.rendered_sql.includes("$1"), "db.sql_render must emit parameterized PostgreSQL SQL");
 const ddlRes = JSON.parse((await engine2.request({
   method: "POST",
   path: "/api/aql",
   body: JSON.stringify({ aql: "(render-ddl :sqlite posts)" }),
 })).body);
 assert.equal(ddlRes.ok, true);
-assert(ddlRes.rendered_sql.includes("CREATE TABLE"), "render-ddl must render CREATE TABLE DDL via exp.db.sql_render");
+assert(ddlRes.rendered_sql.includes("CREATE TABLE"), "render-ddl must render CREATE TABLE DDL via db.sql_render");
 
 const delRes = JSON.parse((await engine2.request({
   method: "POST",
@@ -569,7 +569,7 @@ const qFunnel = whCall("wh_query_aql", TE2.encode(JSON.stringify({
 })));
 assert.equal(qFunnel.ok, true);
 assert.equal(qFunnel.rows.length, 6);
-assert(qFunnel.rendered_sql && qFunnel.rendered_sql.includes("SELECT"), "AlienDW AQL must return export-only rendered_sql via exp.dw.sql_render");
+assert(qFunnel.rendered_sql && qFunnel.rendered_sql.includes("SELECT"), "AlienDW AQL must return export-only rendered_sql via dw.sql_render");
 
 const qJoin = whCall("wh_query_aql", TE2.encode(JSON.stringify({
   users_dim_b64: uB64, account_events_b64: a500B64, engagement_events_b64: e1500B64,
@@ -591,7 +591,7 @@ const qRenderSql = whCall("wh_query_aql", TE2.encode(JSON.stringify({
   aql: "(render-sql :postgres (query :from engagement_events :where (= creator_world \"Europa\") :select (event_id post_id) :limit 5))",
 })));
 assert.equal(qRenderSql.ok, true);
-assert(qRenderSql.rendered_sql.includes("$1"), "exp.dw.sql_render must render parameterized PostgreSQL export SQL");
+assert(qRenderSql.rendered_sql.includes("$1"), "dw.sql_render must render parameterized PostgreSQL export SQL");
 
 // Adversarial pre-execution AQL join policy guards (must reject even under :where false!)
 const qFactFact = whCall("wh_query_aql", TE2.encode(JSON.stringify({

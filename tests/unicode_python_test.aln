@@ -1,0 +1,219 @@
+;;; Cross-check of unicode (UCD 16.0.0) against Python's unicodedata and str case methods (C-implemented).
+;;; Python dumps, for every assigned code point of its database (private use excluded), General_Category,
+;;; Canonical_Combining_Class, East_Asian_Width, the four normalization forms and full lower, upper, title and
+;;; casefold mappings, then 20,000 seeded random strings of combining marks, jamo, precomposed letters, Greek sigma
+;;; contexts and compatibility characters, and 150 strings of a starter, 250 to 1,000 combining marks and a starter
+;;; that is not a normalization boundary (around the 256-entry partial flush), with their normal forms and case
+;;; mappings. Only properties both versions
+;;; agree on are compared: for unicodedata 13.0.0 to 15.1.0 the code points whose property changed by 16.0.0 are
+;;; skipped (General_Category of U+1734 (13.0 only) and U+1171E, East_Asian_Width of U+2630..U+2637, U+268A..U+268F,
+;;; U+4DC0..U+4DFF, U+1D300..U+1D356 and U+1D360..U+1D376, uppercase and titlecase of U+019B and U+0264);
+;;; normalization, combining classes, lowercase and case folding of those code points did not change. Any other
+;;; unicodedata version prints [SKIP]. One implementation difference is also skipped: unicode evaluates
+;;; Final_Sigma by the literal Table 3-17 expressions, where a code point that is both Cased and Case_Ignorable (in
+;;; the pool only U+0345) can be the cased letter, while CPython (like ICU) always skips it as ignorable; so the
+;;; lowercase of a random string holding both U+03A3 and U+0345 is not compared. The interpreter is $ALIEN_UNICODE_PYTHON, else /usr/bin/python3, else python3
+;;; on PATH; without one the check prints [SKIP].
+;;; Run: alien -O2 --strict-types --caps io,fs-ro,exec --lib-dir lib --file tests/unicode_python_test.aln --call main
+(import unicode :as uc)
+(import sh :as sh)
+(import result :as res)
+
+;; The Python program: one line per assigned code point, then the random string cases (no backslashes or double
+;; quotes, so it embeds as plain text).
+(def- py-script () -> str
+  (string-join
+    (list "import sys, random, unicodedata as u"
+          "NL = chr(10)"
+          "def h(s): return ' '.join('%X' % ord(c) for c in s)"
+          "o = ['V;' + u.unidata_version]"
+          "F = ('NFC', 'NFD', 'NFKC', 'NFKD')"
+          "for c in range(1114112):"
+          "    if 55296 <= c < 57344: continue"
+          "    ch = chr(c)"
+          "    g = u.category(ch)"
+          "    if g == 'Cn' or g == 'Co': continue"
+          "    r = [u.normalize(f, ch) for f in F] + [ch.lower(), ch.upper(), ch.title(), ch.casefold()]"
+          "    o.append('%X;%s;%d;%s;%s' % (c, g, u.combining(ch), u.east_asian_width(ch), ';'.join('' if x == ch else h(x) for x in r)))"
+          "pool = (list(range(65, 91)) + list(range(97, 123)) + list(range(192, 256)) + list(range(768, 880))"
+          "        + list(range(902, 975)) + list(range(4352, 4371)) + list(range(4449, 4470)) + list(range(4520, 4547))"
+          "        + list(range(44032, 44100)) + list(range(7840, 7930)) + list(range(2325, 2382)) + list(range(63744, 63760))"
+          "        + list(range(65313, 65339)) + list(range(8544, 8560)) + list(range(3953, 3970))"
+          "        + list(range(119134, 119141)) + list(range(12352, 12448))"
+          "        + [931, 963, 962, 304, 305, 775, 837, 836, 223, 7838, 64257, 329, 8205, 65039, 128512, 32, 46, 39,"
+          "           173, 912, 944, 8486, 8490, 8491])"
+          "rnd = random.Random(16)"
+          "for k in range(20000):"
+          "    s = ''.join(chr(rnd.choice(pool)) for _ in range(rnd.randint(1, 12)))"
+          "    r = [u.normalize(f, s) for f in F] + [s.lower(), s.upper(), s.casefold()]"
+          "    o.append('S;' + h(s) + ';' + ';'.join(h(x) for x in r))"
+          "for n in (250, 255, 256, 257, 258, 300, 511, 512, 513, 1000):"
+          "    for tail in (8491, 64257, 4449, 44032, 2878):"
+          "        b = 'b' + chr(769) * n + chr(tail)"
+          "        for s in (b, chr(8491) + b, b + b):"
+          "            r = [u.normalize(f, s) for f in F] + [s.lower(), s.upper(), s.casefold()]"
+          "            o.append('S;' + h(s) + ';' + ';'.join(h(x) for x in r))"
+          "sys.stdout.write(NL.join(o) + NL)"
+          "")
+    "\n"))
+
+;; True for a unicodedata version whose deltas to 16.0.0 are recorded above (16.0.0 itself has none).
+(def- known-version? ((v str)) -> bool
+  (member v (list "13.0.0" "14.0.0" "15.0.0" "15.1.0" "16.0.0")))
+
+;; The interpreter to use: $ALIEN_UNICODE_PYTHON, /usr/bin/python3 or python3 on PATH; nil when there is none.
+(def- find-python () -> (? str) (!fs-ro !exec)
+  (let ((env (sh/getenv "ALIEN_UNICODE_PYTHON")))
+    (cond
+      ((and (stringp env) (sh/exec-p env)) env)
+      ((sh/exec-p "/usr/bin/python3") "/usr/bin/python3")
+      (t (sh/which "python3")))))
+
+;; Splits s on byte b from i, keeping empty fields.
+(def- split-on ((s str) (b i64) (i i64) (acc (list str))) -> (list str)
+  (let ((j (bytes-find-byte s i b)))
+    (if (fx< j 0) (reverse (cons (sub s i (len s)) acc)) (split-on s b (fx+ j 1) (cons (sub s i j) acc)))))
+
+;; Code points of a space-separated hex list.
+(def- hex-cps ((s str)) -> (list i64)
+  (hex-each (split-on s 32 0 nil) nil))
+
+;; The values of the non-empty hex fields xs, in order.
+(def- hex-each ((xs (list str)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= (len (car xs)) 0) (hex-each (cdr xs) acc))
+    (t (hex-each (cdr xs) (cons (parse-hex (car xs)) acc)))))
+
+;; Value of a hexadecimal digit string (0 for an empty or malformed one, which never occurs in Python's output).
+(def- parse-hex ((h str)) -> i64
+  (hex-loop h 0 0))
+
+;; Accumulates hex digits of h from i.
+(def- hex-loop ((h str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len h))
+    acc
+    (let* ((c (byte h i)) (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 65) (fx<= c 70)) (fx- c 55)) (t 0))))
+      (hex-loop h (fx+ i 1) (fx+ (fx* acc 16) d)))))
+
+;; UTF-8 of the code points cps.
+(def- enc ((cps (list i64))) -> str
+  (match (uc/utf8-from-code-points cps)
+    ((res/Ok s) s)
+    (_ "")))
+
+;; The expected string of a mapping field: the input itself when empty.
+(def- want ((field str) (input str)) -> str
+  (if (fx= (len field) 0) input (enc (hex-cps field))))
+
+;; The Ok string of r, or a marker that never equals a Python result.
+(def- okv ((r (res/Result str str))) -> str
+  (match r
+    ((res/Ok s) s)
+    ((res/Err e) (cat "<Err " e ">"))))
+
+;; True when the code point belongs to a recorded delta range of property kind (0 category, 1 width, 2 upper/title).
+(def- delta? ((kind i64) (cp i64) (v str)) -> bool
+  (and (not (equal v "16.0.0"))
+       (case kind
+         (0 (or (fx= cp 71454) (and (fx= cp 5940) (equal v "13.0.0"))))
+         (1 (or (and (fx>= cp 9776) (fx<= cp 9783)) (and (fx>= cp 9866) (fx<= cp 9871)) (and (fx>= cp 19904) (fx<= cp 19967))
+                (and (fx>= cp 119552) (fx<= cp 119638)) (and (fx>= cp 119648) (fx<= cp 119670))))
+         (else (or (fx= cp 411) (fx= cp 612))))))
+
+;; Comparison tally: (checks . mismatches) plus the first few mismatch descriptions.
+(struct Tally (checks i64) (bad i64) (notes (list str)))
+
+;; Records one comparison of got against exp, labelled by what and the code point text.
+(def- check ((t0 Tally) (what str) (at-cp str) (got str) (exp str)) -> Tally
+  (if (equal got exp)
+    (make-tally (fx+ (tally-checks t0) 1) (tally-bad t0) (tally-notes t0))
+    (make-tally (fx+ (tally-checks t0) 1) (fx+ (tally-bad t0) 1)
+                (if (fx< (length (tally-notes t0)) 12)
+                  (cons (cat what " of " at-cp ": got " (hex-of got) " want " (hex-of exp)) (tally-notes t0))
+                  (tally-notes t0)))))
+
+;; Space-separated hex code points of s (for mismatch reports).
+(def- hex-of ((s str)) -> str
+  (match (uc/utf8-code-points s)
+    ((res/Ok cps) (string-join (hex-strs cps nil) " "))
+    (_ s)))
+
+;; Upper-case hex texts of the code points cps, in order.
+(def- hex-strs ((cps (list i64)) (acc (list str))) -> (list str)
+  (if (null cps) (reverse acc) (hex-strs (cdr cps) (cons (hex-str (car cps) "") acc))))
+
+;; Upper-case hex text of n >= 0.
+(def- hex-str ((n i64) (acc str)) -> str
+  (let* ((d (fxand n 15)) (c (sub "0123456789ABCDEF" d (fx+ d 1))) (r (fxshr n 4)))
+    (if (fx= r 0) (cat c acc) (hex-str r (cat c acc)))))
+
+;; Compares one code point line: cp;gc;ccc;eaw;nfc;nfd;nfkc;nfkd;lower;upper;title;casefold.
+(def- check-cp ((t0 Tally) (f (list str)) (v str)) -> Tally
+  (let* ((cp (parse-hex (nth 0 f)))
+         (ch (enc (list cp)))
+         (lab (nth 0 f))
+         (t1 (if (delta? 0 cp v) t0 (check t0 "category" lab (uc/general-category cp) (nth 1 f))))
+         (t2 (check t1 "combining" lab (str (uc/combining-class cp)) (nth 2 f)))
+         (t3 (if (delta? 1 cp v) t2 (check t2 "east_asian_width" lab (uc/east-asian-width cp) (nth 3 f))))
+         (t4 (check t3 "NFC" lab (okv (uc/nfc ch)) (want (nth 4 f) ch)))
+         (t5 (check t4 "NFD" lab (okv (uc/nfd ch)) (want (nth 5 f) ch)))
+         (t6 (check t5 "NFKC" lab (okv (uc/nfkc ch)) (want (nth 6 f) ch)))
+         (t7 (check t6 "NFKD" lab (okv (uc/nfkd ch)) (want (nth 7 f) ch)))
+         (t8 (check t7 "lower" lab (okv (uc/to-lower ch)) (want (nth 8 f) ch)))
+         (t9 (if (delta? 2 cp v) t8 (check t8 "upper" lab (okv (uc/to-upper ch)) (want (nth 9 f) ch))))
+         (t10 (if (delta? 2 cp v) t9 (check t9 "title" lab (okv (uc/to-title ch)) (want (nth 10 f) ch)))))
+    (check t10 "casefold" lab (okv (uc/case-fold ch)) (want (nth 11 f) ch))))
+
+;; Compares one random string line: S;input;nfc;nfd;nfkc;nfkd;lower;upper;casefold.
+(def- check-str ((t0 Tally) (f (list str))) -> Tally
+  (let* ((s (enc (hex-cps (nth 1 f))))
+         (lab (cat "string " (nth 1 f)))
+         (t1 (check t0 "NFC" lab (okv (uc/nfc s)) (enc (hex-cps (nth 2 f)))))
+         (t2 (check t1 "NFD" lab (okv (uc/nfd s)) (enc (hex-cps (nth 3 f)))))
+         (t3 (check t2 "NFKC" lab (okv (uc/nfkc s)) (enc (hex-cps (nth 4 f)))))
+         (t4 (check t3 "NFKD" lab (okv (uc/nfkd s)) (enc (hex-cps (nth 5 f)))))
+         (sigma-0345 (and (fx>= (string-find s (enc (list 931)) 0) 0) (fx>= (string-find s (enc (list 837)) 0) 0)))
+         (t5 (if sigma-0345 t4 (check t4 "lower" lab (okv (uc/to-lower s)) (enc (hex-cps (nth 6 f))))))
+         (t6 (check t5 "upper" lab (okv (uc/to-upper s)) (enc (hex-cps (nth 7 f))))))
+    (check t6 "casefold" lab (okv (uc/case-fold s)) (enc (hex-cps (nth 8 f))))))
+
+;; Folds the output lines into a tally (cps counts code point lines, strs random string lines).
+(def- check-lines ((ls (list str)) (v str) (t0 Tally) (cps i64) (strs i64)) -> (tuple Tally i64 i64)
+  (if (null ls)
+    (vec t0 cps strs)
+    (let ((f (split-on (car ls) 59 0 nil)))
+      (cond
+        ((and (fx= (len f) 12) (not (equal (nth 0 f) "S"))) (check-lines (cdr ls) v (check-cp t0 f v) (fx+ cps 1) strs))
+        ((and (fx= (len f) 9) (equal (nth 0 f) "S")) (check-lines (cdr ls) v (check-str t0 f) cps (fx+ strs 1)))
+        (t (check-lines (cdr ls) v t0 cps strs))))))
+
+;; Prints the mismatch notes, oldest first.
+(def- print-notes ((ns (list str))) -> bool !io
+  (if (null ns) t (progn (print-notes (cdr ns)) (print (cat "  MISMATCH " (car ns))) t)))
+
+;; Runs the dump under a 300 s timeout and compares; returns the verdict marker.
+(def- cross-check ((py str)) -> str (!io !fs-ro !exec)
+  (let* ((r (sh/exec-timeout 300 nil (list py "-") (py-script)))
+         (out (at r 1))
+         (ls (split-on out 10 0 nil))
+         (v (if (and (pairp ls) (fx> (len (car ls)) 2) (equal (sub (car ls) 0 2) "V;")) (sub (car ls) 2 (len (car ls))) "")))
+    (cond
+      ((not (fx= (at r 0) 0)) (progn (print (cat "FAIL python exited " (str (at r 0)) ": " (at r 2))) "FAIL python"))
+      ((not (known-version? v))
+       (progn (print (cat "[SKIP] unicode Python cross-check: unicodedata " v " has no recorded delta list")) "UNICODE_PYTHON_SKIP"))
+      (t (let* ((res3 (check-lines (cdr ls) v (make-tally 0 0 nil) 0 0)) (tl (at res3 0)))
+           (progn
+             (print (cat "Python " py ": unicodedata " v ", " (str (at res3 1)) " code points and " (str (at res3 2))
+                         " random strings, " (str (tally-checks tl)) " comparisons, " (str (tally-bad tl)) " mismatches"))
+             (print-notes (tally-notes tl))
+             (if (and (fx= (tally-bad tl) 0) (fx> (at res3 1) 100000) (fx= (at res3 2) 20150))
+               "UNICODE_PYTHON_OK"
+               "FAIL unicode Python cross-check")))))))
+
+;; Entry: [SKIP] without an interpreter, else the cross-check verdict.
+(def main () -> str (!io !fs-ro !exec)
+  (let ((py (find-python)))
+    (if (null py)
+      (progn (print "[SKIP] unicode Python cross-check: python3 not found") "UNICODE_PYTHON_SKIP")
+      (cross-check py))))

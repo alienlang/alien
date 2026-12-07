@@ -31,17 +31,17 @@
 ;;;   PYTHON3=/path/to/python-with-numpy /tmp/m11_l4 --call main -- [--ckpt-dir DIR]
 ;;; Prints M11_LLAMA4_MAVERICK_PASSED (or M11_LLAMA4_MAVERICK_SKIPPED without a CUDA device).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.ml.runtime :as rt)
-(import exp.ml.dist_4gpu :as d4)
-(import exp.ml.safetensors :as st)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.cuda_paged_attn :as pa)
-(import exp.ml.cuda_quant_w4_turbo :as w4t)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.llama4_maverick_tp8 :as l4)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.safetensors :as st)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_paged_attn :as pa)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.llama3_serve :as l3)
+(import ml.llama4_maverick_tp8 :as l4)
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers

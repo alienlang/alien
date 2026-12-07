@@ -1,4 +1,4 @@
-;;; examples/alienpic/mvc/alienpic_store.aln -- Shared AlienDB (exp.db.store) repository, migrations,
+;;; examples/alienpic/mvc/alienpic_store.aln -- Shared AlienDB (db.store) repository, migrations,
 ;;; single checked mutation path (auth + idempotency + Changeset + FK + uniqueness + row-ver CAS),
 ;;; authoritative set-state SyncDelta emission/apply, and compact versioned JSON snapshot/hydrate.
 ;;; Shared verbatim across Web SSR/API, AlienTouch/Wasm, Native Desktop (DiskDb), and AlienOS (FileCap VFS).
@@ -15,12 +15,12 @@
     ap-apply-sync-delta ap-export-snapshot-json ap-import-snapshot-json)
 
   (import result :as res)
-  (import exp.json :as json)
-  (import exp.db.types :as dbt)
-  (import exp.db.store :as st)
-  (import exp.mvc.core :as core)
-  (import exp.mvc.changeset :as chg)
-  (import exp.mvc.sync :as sy)
+  (import json :as json)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import mvc.core :as core)
+  (import mvc.changeset :as chg)
+  (import mvc.sync :as sy)
   (import alienpic_schema :as aps)
 
   (def AP-SEED-PHOTO-COUNT () -> i64 24)

@@ -5,8 +5,8 @@
           emit-stack-panel db-collect-rows db-fmt-ms db-panel-badge
           web-collect-rows-key web-fmt-rate web-panel-badge
           a100-collect-rows a100-row-pairs a100-panel-badge)
-  (import exp.str :as s)
-  (import exp.sjson :as j)
+  (import str :as s)
+  (import sjson :as j)
   (import bench_docs_common)
   (import bench_docs_svg :as bsvg)
 

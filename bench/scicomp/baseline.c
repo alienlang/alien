@@ -1,4 +1,4 @@
-/* bench/scicomp/baseline.c -- C -O3 baseline for the exp.sparse / exp.ode / exp.interp benchmark.
+/* bench/scicomp/baseline.c -- C -O3 baseline for the sparse / ode / interp benchmark.
  * Build: gcc -O3 -march=native -std=c11 -fopenmp baseline.c -o baseline -lm
  * Usage: ./baseline <workload> <reps>
  * Mirrors bench/scicomp/bench_scicomp.aln: same inputs, algorithms, step controllers and checksums. */
@@ -182,7 +182,7 @@ static double min_step(double t) {
   return 10.0 * (u > 4.9406564584124654e-324 ? u : 4.9406564584124654e-324);
 }
 
-/* ---------------- RODAS3 (mirrors lib/exp/ode_stiff.aln) ---------------- */
+/* ---------------- RODAS3 (mirrors lib/ode_stiff.aln) ---------------- */
 static double cbrt_newton(double x) {
   double g = 1.0;
   for (;;) {
@@ -298,7 +298,7 @@ static void run_vdp(int reps) {
   emit("vdp_rodas3", t1 - t0, reps, o.y0 + 1e-6 * (double)o.naccept, 0.0);
 }
 
-/* ---------------- Dormand-Prince RK45, scipy controller (mirrors lib/exp/ode_rk.aln, beta = 0) ---------------- */
+/* ---------------- Dormand-Prince RK45, scipy controller (mirrors lib/ode_rk.aln, beta = 0) ---------------- */
 static void lorenz(double t, const double *y, double *f) {
   (void)t;
   f[0] = 10.0 * (y[1] - y[0]);
@@ -386,7 +386,7 @@ static void run_lorenz(int reps) {
   emit("lorenz_rk45", t1 - t0, reps, ck + 1e-6 * (double)steps, 0.0);
 }
 
-/* ---------------- not-a-knot cubic spline (mirrors lib/exp/interp_spline.aln) ---------------- */
+/* ---------------- not-a-knot cubic spline (mirrors lib/interp_spline.aln) ---------------- */
 static void spline_build(const double *x, const double *y, int n, double *c) {
   int m = n - 1;
   double *dx = malloc(sizeof(double) * m), *sl = malloc(sizeof(double) * m), *sub = malloc(sizeof(double) * n),
@@ -461,7 +461,7 @@ static void run_spline(int reps) {
   free(x); free(y); free(q); free(c); free(out);
 }
 
-/* ---------------- adaptive GK15 (mirrors lib/exp/interp_quad.aln) ---------------- */
+/* ---------------- adaptive GK15 (mirrors lib/interp_quad.aln) ---------------- */
 static const double XGK[8] = {0.991455371120812639206854697526329, 0.949107912342758524526189684047851,
                               0.864864423359769072789712788640926, 0.741531185599394439863864773280788,
                               0.586087235467691130294144845693013, 0.405845151377397166906606412076961,
@@ -500,7 +500,7 @@ static void gk15(double a, double b, double *val, double *err) {
   *err = e1;
 }
 
-/* Max-error heap of {a, b, value, error} records with running totals (mirrors lib/exp/interp_quad.aln). */
+/* Max-error heap of {a, b, value, error} records with running totals (mirrors lib/interp_quad.aln). */
 typedef struct { double a, b, v, e; } Seg;
 
 static void seg_swap(Seg *h, int i, int j) { Seg t = h[i]; h[i] = h[j]; h[j] = t; }

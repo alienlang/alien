@@ -16,9 +16,9 @@
 ;;; Usage:
 ;;;   build/alien-run --lib-dir lib tests/ml/m15_cpu_avx512_v2_test.aln
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
 
 ;; Formats h as "h:<n>" for daemon op strings.
 (def- href ((h i64)) -> str

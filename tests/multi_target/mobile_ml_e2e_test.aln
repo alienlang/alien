@@ -4,8 +4,8 @@
 ;;; PT_LOAD alignment + arm64 SDOT emission + QEMU AArch64 execution (when ANDROID_NDK_HOME is set), and Apple
 ;;; XCFramework + SwiftPM packaging (with live Darwin arm64 execution on macOS).
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Record one check into (pass fail skip) counters and print PASS or FAIL.
 (def ml-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io

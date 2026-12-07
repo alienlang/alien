@@ -436,7 +436,7 @@ async function main() {
   process.on('SIGTERM', () => { void handleSignal('SIGTERM'); });
 
   // Preflight: every required program and input must exist before any work.
-  for (const rel of ['build/alien', 'tests/web/wasm_rpc_srv.aln', 'lib/exp/web/wasm_rpc.aln', 'lib/exp/web/wasm_bridge.mjs']) {
+  for (const rel of ['build/alien', 'tests/web/wasm_rpc_srv.aln', 'lib/web/wasm_rpc.aln', 'lib/web/wasm_bridge.mjs']) {
     if (!existsSync(path.join(root, rel))) { console.error(`[FAIL] preflight: ${rel} not found`); process.exit(1); }
   }
   try { await access(NODE_BIN, fsConstants.X_OK); await access(path.join(root, 'build/alien'), fsConstants.X_OK); } catch {
@@ -457,10 +457,10 @@ async function main() {
     compile(alienBin, ['--acr', '--strict-types', '-O2', '--lib-dir', 'lib',
       '--file', 'tests/web/wasm_rpc_srv.aln', '--out-elf', srvBin], 'native Alien server');
     compile(alienBin, ['--target', 'wasm32-web', '--lib-dir', 'lib',
-      '--file', 'lib/exp/web/wasm_rpc.aln', '--out-obj', wasmPath], 'wasm32-web client');
+      '--file', 'lib/web/wasm_rpc.aln', '--out-obj', wasmPath], 'wasm32-web client');
     const wasmBytes = readFileSync(wasmPath);
     if (!WebAssembly.validate(wasmBytes)) throw new Error('[FAIL] compiled .wasm failed WebAssembly.validate');
-    const { createAlienRpcWasmClient } = await import(pathToFileURL(path.join(root, 'lib/exp/web/wasm_bridge.mjs')).href);
+    const { createAlienRpcWasmClient } = await import(pathToFileURL(path.join(root, 'lib/web/wasm_bridge.mjs')).href);
     const ctx = { srvBin, wasmClient: await createAlienRpcWasmClient(wasmBytes) };
     try {
 
@@ -504,9 +504,9 @@ async function main() {
       '### W7: wasm32-web Browser RPC (ALNR BigInt) vs Node JSON', '',
       `Live end-to-end triple RPCs with 16 concurrent calls and one server request worker per arm. ${TOTAL} requests per run, median of ${runs} runs. Every answer verified exactly against input * 3 as a decimal string. Inputs are 61-bit BigInts with |input| <= 384307168202282325 so every triple stays in the signed 61-bit range.`, '',
       '#### Sizes', '', '| Artifact | Bytes |', '| --- | ---: |',
-      `| wasm32-web client .wasm (\`lib/exp/web/wasm_rpc.aln\`) | ${wasmBytes.length} |`,
+      `| wasm32-web client .wasm (\`lib/web/wasm_rpc.aln\`) | ${wasmBytes.length} |`,
       `| wasm32-web client .wasm.gz | ${gzipSync(wasmBytes).length} |`,
-      `| wasm bridge (\`lib/exp/web/wasm_bridge.mjs\`) | ${statSync(path.join(root, 'lib/exp/web/wasm_bridge.mjs')).size} |`,
+      `| wasm bridge (\`lib/web/wasm_bridge.mjs\`) | ${statSync(path.join(root, 'lib/web/wasm_bridge.mjs')).size} |`,
       `| Native ACR server ELF (\`tests/web/wasm_rpc_srv.aln\`, --acr -O2) | ${statSync(srvBin).size} |`, '',
       '#### Results (median)', '', '| Arm | Throughput (req/s) | p50 (us) | p99 (us) | Server peak VmHWM (KiB) | Verified |', '| --- | ---: | ---: | ---: | ---: | ---: |',
       `| Wasm ALNR bridge (HTTP/1.1 keep-alive) + Alien ACR server | ${fmt(wasmMed.throughput, 1)} | ${fmt(wasmMed.p50, 0)} | ${fmt(wasmMed.p99, 0)} | ${fmt(wasmMed.hwmKiB, 0)} | ${verified} |`,

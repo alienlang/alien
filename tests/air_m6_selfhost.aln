@@ -11,9 +11,9 @@
 ;;; works, a memory cap (ALIEN_SELFHOST_MEM_MAX, default 12G).
 ;;; Usage: PATH="$PWD/build:$PATH" ./tests/air_m6_selfhost.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Reads an environment variable, falling back when unset or empty.
 (def- env-or (name fallback) !exec

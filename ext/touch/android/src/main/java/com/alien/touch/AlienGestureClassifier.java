@@ -3,7 +3,7 @@ package com.alien.touch;
 /**
  * Pure Wave 3 gesture classifier for LONG_PRESS (3), SWIPE (11), and
  * REFRESH (12) implementing the exact thresholds, precedence, and wire
- * validation rules from docs/EXP-TOUCH-WAVE3.md sections A.4 and A.5.2.
+ * validation rules from docs/TOUCH-WAVE3.md sections A.4 and A.5.2.
  *
  * <ul>
  *   <li>LONG_PRESS: single pointer held >= 500 ms with max(|dx|,|dy|) <= 128 q4
@@ -222,7 +222,7 @@ public final class AlienGestureClassifier {
     }
 
     /**
-     * Validate a Wave 3 SWIPE AMEV record per docs/EXP-TOUCH-WAVE3.md section A.4.
+     * Validate a Wave 3 SWIPE AMEV record per docs/TOUCH-WAVE3.md section A.4.
      */
     public static boolean isSwipeRecordValid(long dxQ4, long dyQ4, int direction, long elapsedMs) {
         if (direction < 1 || direction > 4) return false;

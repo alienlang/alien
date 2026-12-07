@@ -1,4 +1,4 @@
-;;; tests/dw/dw_r78_gpu_plan_cpu_test.aln -- BugSwarm Sol-1 R78: exp.dw.gpu_plan kernel drivers on the CPU backend.
+;;; tests/dw/dw_r78_gpu_plan_cpu_test.aln -- BugSwarm Sol-1 R78: dw.gpu_plan kernel drivers on the CPU backend.
 ;;; The "cpu" daemon backend lowers the same verified GirKernels to C11, so the Wave 8C/9C drivers run without a GPU.
 ;;; Regressions (origin/main 12a31addc, after its compile break is repaired):
 ;;;   1. The Wave 8C drivers (win-prefix, HLL, top-k, dict histogram) never compared `n` with the column row counts
@@ -13,11 +13,11 @@
 ;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/dw/dw_r78_gpu_plan_cpu_test.aln --run main
 
 (import result :as res)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.dw.schema :as s)
-(import exp.dw.gpu_exec :as ge)
-(import exp.dw.gpu_plan :as gp)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import dw.schema :as s)
+(import dw.gpu_exec :as ge)
+(import dw.gpu_plan :as gp)
 
 ;; Daemon binary: $ALIEN_ML_RT_BIN, else the cached repo build.
 (def- daemon-bin () -> str (!fs !fs-ro !exec)

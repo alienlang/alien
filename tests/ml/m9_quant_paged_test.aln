@@ -4,7 +4,7 @@
 ;;; Verifies:
 ;;;   1. All 7 C11 daemon builds compile with 0 warnings (-Wall -Wextra -Werror):
 ;;;      GCC native, baseline, AVX2, AVX-512F-only, AVX-512 VNNI without DQ, clang ASan+UBSan and TSan
-;;;      (each sanitizer build and its checks report [SKIP] when exp.ml.runtime_build san-cc-for finds no
+;;;      (each sanitizer build and its checks report [SKIP] when ml.runtime_build san-cc-for finds no
 ;;;      compiler whose sanitizer runtime works; set ALIEN_ML_SAN_CC).
 ;;;   2. Cross-SIMD parity (ALIEN_ML_QGEMM_IMPL=scalar|avx2|avx512) for q8_0, q8_vnni
 ;;;      (bit-exact across tiers + multi-chunk K > 16384 + < 2.5e-2 rel L2 vs FP32),
@@ -24,20 +24,20 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_quant_paged_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.ptx_emit :as pe)
-(import exp.ml.ptx_interp :as pi)
-(import exp.ml.cpu_emit :as ce)
-(import exp.ml.runtime :as rt)
-(import exp.ml.quant :as qnt)
-(import exp.ml.triton :as tr)
-(import exp.ml.triton_autotune :as ta)
-(import exp.ml.runtime_build :as rb)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+(import ml.simt_sim :as sim)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_interp :as pi)
+(import ml.cpu_emit :as ce)
+(import ml.runtime :as rt)
+(import ml.quant :as qnt)
+(import ml.triton :as tr)
+(import ml.triton_autotune :as ta)
+(import ml.runtime_build :as rb)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and pure numeric helpers

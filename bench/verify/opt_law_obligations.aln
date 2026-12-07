@@ -2,7 +2,7 @@
 ;;; Pure module (--caps none) using Alien's builtin parse-lisp directly on `alien-opt --list-builtin-law-definitions`.
 
 (module opt_law_obligations
-  (import exp.str :as s)
+  (import str :as s)
   (export emit-law-obligations)
 
   ;; ---- Operator & guard lookup tables ----

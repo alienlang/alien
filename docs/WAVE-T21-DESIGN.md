@@ -109,7 +109,7 @@ file family this wave must not edit.
   "zero-overhead"; it is not.
 - Every use in the repository (exhaustive `grep` over `.aln`):
   - `examples/macros_demo.aln:40` `(newtype Score i64)`, used once as `(score-val (make-score 42))`.
-  - `tests/run_exp_pkg_test.aln:653-660`: rejects `(newtype or i64)` (`newtype: invalid type name`) and
+  - `tests/run_pkg_test.aln:653-660`: rejects `(newtype or i64)` (`newtype: invalid type name`) and
     `(newtype (Box tuple) (list tuple))` (`newtype: invalid type parameter`).
   - `tools/self_test/xa_st_phases16_17.aln:1587-1599`: `(newtype Bad !nil)` and `(newtype Bad !123)` are rejected
     (`newtype: invalid base type`); `(newtype Good !vec)` must `--macroexpand` to text containing `!vec`.
@@ -347,7 +347,7 @@ field        ::= any binder symbol except p and _ ; default val
    (`tools/bootstrap/stage0_vm.c`). The removal and the reservation land in one commit (workstream R0).
 5. **Programs that import macros.** `(import macros)` followed by `(newtype ...)` keeps working. `(macros/newtype ...)`
    and `(m/newtype ...)`, with `m` bound by `(import macros :as m)` in the same scope, are rewritten like the bare form.
-6. **Byte-identical diagnostics.** Messages 1 to 8 are identical to the macro's, so `tests/run_exp_pkg_test.aln`,
+6. **Byte-identical diagnostics.** Messages 1 to 8 are identical to the macro's, so `tests/run_pkg_test.aln`,
    `tools/self_test/xa_st_phases16_17.aln` and `tools/self_test/xa_st_phases18plus.aln` pass unchanged; the name check
    rejects the macro's set plus `xa-chk-user-type-name`'s (a superset; the compatibility sweep finds no user of the
    difference). `--macroexpand` of `(newtype Good !vec)` prints `(struct good (val (__xa_ntbase !vec)))`.
@@ -1690,8 +1690,8 @@ Value cases run `o1,o2,gc64k,eval,notc` (AArch64 automatic, `[SKIP]` without `qe
 Per the type-change follow-through rule, Wave-T22 ports the codebase in small verified diffs, one module family per
 diff, with Before / After compile-time and runtime numbers. Porting rules (O-M10):
 
-- **No collision with owned workstreams.** Cryptography (`lib/exp/crypto*`, `lib/acr_tls*`) and the HTTP stack
-  (`lib/acr_http*`, `lib/exp/web/*`) are excluded. Every other target is announced to its owning workstream before the
+- **No collision with owned workstreams.** Cryptography (`lib/crypto*`, `lib/acr_tls*`) and the HTTP stack
+  (`lib/acr_http*`, `lib/web/*`) are excluded. Every other target is announced to its owning workstream before the
   diff and lands on its own topic branch.
 - **Signatures.** A port keeps every exported signature on base types (newtypes only in private `def-` helpers and
   internal structs) unless the same diff ports every caller in the repository, which the compat sweep confirms.
@@ -1700,13 +1700,13 @@ diff, with Before / After compile-time and runtime numbers. Porting rules (O-M10
 | Target | Today (annotations at `cba736c63`) | Port |
 |---|---|---|
 | `lib/acr_raft.aln`, `lib/acr_raft_store.aln` | 27 `(term i64)`, 22 `(node-id i64)`, 11 `(idx i64)`, 5 `(last-index i64)` | private `Term`, `NodeId`, `LogIndex` newtypes inside the modules; exported API unchanged |
-| `lib/acr_h2.aln`, `lib/acr_quic.aln`, `lib/acr_grpc.aln`, `lib/exp/http2.aln` | 42, 34, 51 and 45 id parameters | private `StreamId` / `ConnId` newtypes |
-| `lib/exp/db/store.aln`, `lib/exp/db/acr_shard.aln`, `lib/exp/db/acr_dist_aql.aln` | 38, 48 and 45 id parameters | private `PageId`, `TxnId`, `ShardId`; `(Id a)` where one helper serves several tables |
-| `lib/exp/mvc/model.aln` | 70 id parameters | `(newtype (RowId a) i64)` for internal helpers |
-| `lib/exp/os*.aln` | 24 `(slot str)` capability-slot parameters | private `CapSlot` newtypes |
-| `lib/exp/nlp_ipm.aln` (93 borrow annotations), `lib/exp/nlp_qp.aln` (80), `lib/exp/sdp_core.aln` (70), `lib/exp/sdp_ipm.aln` (64), `lib/exp/fdtd_acoustic.aln` (52), `lib/exp/fdtd_maxwell2d.aln` (50) | independent read-only reductions run sequentially | `par-let` over independent reductions reading shared vectors in place |
-| `lib/exp/robo_dyn.aln` (41 length-indexed annotations), `lib/exp/robo_spatial.aln` (36), `lib/exp/robo_ik.aln` (22) | stacking and splitting through unindexed copies | `vec-append` / `vec-sub` with linear lengths |
-| `lib/exp/ml/*.aln` (5 `(f64-vec N)`, 5 `(f32-vec N)`) | cache concatenation through untyped vectors | `vec-append` with `(+ T 1)`-style lengths; `par-let` reads of shared weights |
+| `lib/acr_h2.aln`, `lib/acr_quic.aln`, `lib/acr_grpc.aln`, `lib/http2.aln` | 42, 34, 51 and 45 id parameters | private `StreamId` / `ConnId` newtypes |
+| `lib/db/store.aln`, `lib/db/acr_shard.aln`, `lib/db/acr_dist_aql.aln` | 38, 48 and 45 id parameters | private `PageId`, `TxnId`, `ShardId`; `(Id a)` where one helper serves several tables |
+| `lib/mvc/model.aln` | 70 id parameters | `(newtype (RowId a) i64)` for internal helpers |
+| `lib/os*.aln` | 24 `(slot str)` capability-slot parameters | private `CapSlot` newtypes |
+| `lib/nlp_ipm.aln` (93 borrow annotations), `lib/nlp_qp.aln` (80), `lib/sdp_core.aln` (70), `lib/sdp_ipm.aln` (64), `lib/fdtd_acoustic.aln` (52), `lib/fdtd_maxwell2d.aln` (50) | independent read-only reductions run sequentially | `par-let` over independent reductions reading shared vectors in place |
+| `lib/robo_dyn.aln` (41 length-indexed annotations), `lib/robo_spatial.aln` (36), `lib/robo_ik.aln` (22) | stacking and splitting through unindexed copies | `vec-append` / `vec-sub` with linear lengths |
+| `lib/ml/*.aln` (5 `(f64-vec N)`, 5 `(f32-vec N)`) | cache concatenation through untyped vectors | `vec-append` with `(+ T 1)`-style lengths; `par-let` reads of shared weights |
 | `examples/macros_demo.aln`, `examples/traits_demo.aln`, `examples/traits_fs_demo.aln`, new `examples/newtype_demo.aln`, `examples/vec_len_demo.aln` | `newtype` via `(import macros)`; unproved `dyn` | newtype without import, newtype `impl` and `pack-dyn`, a linear-length section, a closed-world `dyn` section verified with `--verify`, wired into `make examples` |
 | untyped `append` on vectors (Section 4.6) | returns its last argument | a runtime type error, with `vec-append` as the replacement |
 
@@ -1815,7 +1815,7 @@ This wave edits none of the following (S-L13):
 - The ACR runtime (`src/xa_acr_*.aln`) except the one-line B4 checks in `src/xa_acr_pass.aln`,
   `src/xa_acr_compile.aln` and `src/xa_acr_driver.aln`.
 - Generated files (`src/xa_compiler_all.aln`, the template shards, `docs/rendered/**`), which are regenerated only.
-- `lib/exp/crypto*`, `lib/acr_tls*`, `lib/acr_http*`, `lib/exp/web/*` (Section 11).
+- `lib/crypto*`, `lib/acr_tls*`, `lib/acr_http*`, `lib/web/*` (Section 11).
 - `tools/size_ratchet.sexp`.
 
 ## 16. Review Findings Map

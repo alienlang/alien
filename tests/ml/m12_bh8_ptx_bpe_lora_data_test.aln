@@ -14,18 +14,18 @@
 ;;;   7. triton_autotune leaked one scratch directory (kernel.ptx + kernel.cubin) per measured candidate.
 ;;; plus a byte-level BPE train/encode/decode differential fuzz against a naive reference.
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.ptx_emit :as pe)
-(import exp.ml.ptx_interp :as pi)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.graph :as gr)
-(import exp.ml.bpe :as bpe)
+(import str :as strx)
+(import sh :as sh)
+(import ml.bin_codec :as bc)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_interp :as pi)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.graph :as gr)
+(import ml.bpe :as bpe)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -358,9 +358,9 @@
 
 ;; Child program that autotunes two candidates into a scratch dir and prints how many entries remain.
 (def- autotune-probe-src ((scratch str)) -> str
-  (cat "(import exp.sh :as sh)\n"
-       "(import exp.ml.triton :as tr)\n"
-       "(import exp.ml.triton_autotune :as ta)\n"
+  (cat "(import sh :as sh)\n"
+       "(import ml.triton :as tr)\n"
+       "(import ml.triton_autotune :as ta)\n"
        ";; Autotunes two configs with the inherited ALIEN_ML_PTXAS and reports leftover scratch entries.\n"
        "(def xa-cli-main () (!io !fs !fs-ro !exec)\n"
        "  (let* ((grid (list (cons \"a\" (tr/make-tileoptconfig 16 16 16 2 2 1 nil t 1))\n"

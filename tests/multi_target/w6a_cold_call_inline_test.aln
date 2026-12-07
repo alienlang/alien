@@ -10,8 +10,8 @@
 ;;;   4. `alien-ir-verify --file` passes 100% on the resulting AIR.
 ;;; Usage: ./tests/multi_target/w6a_cold_call_inline_test.aln
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Alien program exercising the fast-path / cold-tailcall-slow-path multi-value inlining pattern.
 (def- w6a-source () -> str

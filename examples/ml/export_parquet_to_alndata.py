@@ -3,7 +3,7 @@
 
 Converts standard tabular + variable-length list (jagged CSR) datasets from Apache Parquet
 (via pyarrow) or NumPy arrays into zero-copy ALNDATA1 binary shards readable by
-`exp.ml.data/alndata-open`.
+`ml.data/alndata-open`.
 
 Usage:
   python3 examples/ml/export_parquet_to_alndata.py --parquet input.parquet --out shard.alndata \

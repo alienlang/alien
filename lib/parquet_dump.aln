@@ -1,0 +1,67 @@
+;;; parquet_dump: canonical text of decoded Parquet data, one line per level entry, for diffing readers and
+;;; debugging files. Each column starts with "G <group> L <leaf> <dotted.path> N <entries>"; each entry line is
+;;; "<rep> <def> <value>" with "." for a null, decimal integers, IEEE bit patterns as hex (8 digits for FLOAT, 16 for
+;;; DOUBLE), INT96 as "t" plus nanoseconds wrapped to 64 bits, and byte arrays as "x" plus hex.
+(module parquet_dump
+  (import parquet :as pq)
+  (import parquet_meta :as m)
+  (export hex dump column-lines)
+
+  ;; Lowercase hexadecimal digit.
+  (def- hex-digit ((d i64)) -> str (sub "0123456789abcdef" d (fx+ d 1)))
+
+  ;; Hex-encodes into a builder.
+  (def- hex-loop ((s str) (i i64) (b !strbuf)) -> !strbuf
+    (if (fx= i (len s)) b
+      (hex-loop s (fx+ i 1) (strbuf-push-str! (strbuf-push-str! b (hex-digit (fxshr (byte s i) 4))) (hex-digit (fxand (byte s i) 15))))))
+
+  ;; Lowercase hex of a byte string.
+  (def hex ((s str)) -> str (strbuf-to-str (hex-loop s 0 (strbuf-new (fx* 2 (len s))))))
+
+  ;; Fixed-width hex of a nonnegative integer.
+  (def- hex-int ((x int) (digits i64) (acc str)) -> str
+    (if (fx= digits 0) acc (hex-int (/ x 16) (fx- digits 1) (cat (hex-digit (mod x 16)) acc))))
+
+  ;; Two's-complement wrap of an exact integer to 64 bits (INT96 conversions wrap like other 64-bit readers).
+  (def- wrap64 ((x int)) -> int
+    (let ((v (mod x 18446744073709551616))) (if (>= v 9223372036854775808) (- v 18446744073709551616) v)))
+
+  ;; Canonical text of one entry's value.
+  (def- value-text ((c pq/Column) (i i64)) -> str
+    (if (not (pq/column-valid? c i)) "."
+      (case (pq/column-type c)
+        ((0 1 2) (str (pq/column-int c i)))
+        ((4) (hex-int (pq/column-float-bits c i) 8 ""))
+        ((5) (hex-int (pq/column-float-bits c i) 16 ""))
+        ((3) (cat "t" (str (wrap64 (pq/int96-nanos (pq/column-bytes c i))))))
+        (else (cat "x" (hex (pq/column-bytes c i)))))))
+
+  ;; A level, or its implicit value when the vector is empty.
+  (def- level ((lv i64-vec) (i i64) (dflt i64)) -> i64 (if (fx= (len lv) 0) dflt (i64-vec-ref lv i)))
+
+  ;; Prepends the entry lines of a column, back to front, onto acc.
+  (def- entries ((c pq/Column) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc
+      (entries c (fx- i 1)
+               (cons (cat (str (level (pq/column-reps c) i 0)) " "
+                          (str (level (pq/column-defs c) i (m/leaf-def (pq/column-leaf c)))) " " (value-text c i)) acc))))
+
+  ;; The header and entry lines of one column, prepended onto acc.
+  (def column-lines ((g i64) (c pq/Column) (acc (list str))) -> (list str)
+    (let ((leaf (pq/column-leaf c)))
+      (cons (cat "G " (str g) " L " (str (m/leaf-index leaf)) " " (string-join (m/leaf-path leaf) ".") " N " (str (pq/column-count c)))
+            (entries c (fx- (pq/column-count c) 1) acc))))
+
+  ;; Prepends the lines of a batch's columns, back to front.
+  (def- batch-lines ((g i64) (cs (vec pq/Column)) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (batch-lines g cs (fx- i 1) (column-lines g (at cs i) acc))))
+
+  ;; Folds batches back to front.
+  (def- all-lines ((bs (list pq/Batch)) (acc (list str))) -> (list str)
+    (if (null bs) acc
+      (all-lines (cdr bs) (batch-lines (pq/batch-group (car bs)) (pq/batch-columns (car bs))
+                                       (fx- (len (pq/batch-columns (car bs))) 1) acc))))
+
+  ;; The canonical dump of decoded batches, newline terminated.
+  (def dump ((bs (list pq/Batch))) -> str
+    (cat (string-join (all-lines (reverse bs) nil) "\n") "\n")))

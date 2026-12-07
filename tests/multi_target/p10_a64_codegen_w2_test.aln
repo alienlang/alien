@@ -5,7 +5,7 @@
 ;;; elision, full user backtrace preservation, ELF + Mach-O encoding, edge-case QEMU execution, and -O2 vs -O1
 ;;; instruction-count reductions.
 
-(import exp.str :as s)
+(import str :as s)
 
 ;; Record a PASS/FAIL/SKIP check into state tuple (pass fail skip); converts SKIP to FAIL when `no-skip` is true.
 (def- p10-record ((st any) (tag str) (label str) (no-skip bool)) -> any !io

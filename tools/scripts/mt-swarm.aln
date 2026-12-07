@@ -6,9 +6,9 @@
 ;;; The root must be a real directory (no symlink) owned by the caller with mode 0700, or every command aborts.
 ;;; The LLM analyst is off unless --analyst is given; it is NOT read-sandboxed (see design doc section 8).
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.sjson :as sj)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as sj)
 
 ;; Seconds a child job may run before its scope (or timeout process group) is killed (MT_SWARM_JOB_TIMEOUT may lower it).
 (def job-timeout-sec () -> i64 !exec
@@ -772,7 +772,7 @@
                (sh/exec-cmd (list "ln" "-s" "--" (cat repo "/build/alien-run") (cat fake "/build/alien-run")) "")
                (sh/exec-cmd (list "ln" "-s" "--" (cat repo "/tools/scripts/mt-swarm.aln") (cat fake "/tools/scripts/mt-swarm.aln")) "")
                (write-file (cat fake "/tests/multi_target/mt_perf_bench.aln")
-                 (cat "(import exp.sh :as sh)\n;; Hung job for the mt-swarm selftest.\n"
+                 (cat "(import sh :as sh)\n;; Hung job for the mt-swarm selftest.\n"
                       "(def xa-cli-main () -> i64 (!io !exec) (sh/exec-cmd (list \"sleep\" \"3146\") \"\") 0)\n"))
                (sh/cp-file (cat fake "/tests/multi_target/mt_perf_bench.aln") (cat fake "/tests/multi_target/mt_fuzz_oracle.aln"))))
          (_r (ensure-state-dirs root uid))

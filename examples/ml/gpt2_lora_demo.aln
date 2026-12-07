@@ -4,17 +4,17 @@
 ;;; Render the Python review view to stdout:
 ;;;   build/alien-render --lang py --file examples/ml/gpt2_lora_demo.aln
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.autograd :as ag)
-(import exp.ml.optim :as opt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.bpe :as bpe)
-(import exp.ml.hf_gpt2 :as gpt2)
-(import exp.ml.lora :as lora)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.autograd :as ag)
+(import ml.optim :as opt)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.bpe :as bpe)
+(import ml.hf_gpt2 :as gpt2)
+(import ml.lora :as lora)
 
 ;; Asserts that res is (ok . val) and returns val, raising an error otherwise.
 (def assert-ok (name res)

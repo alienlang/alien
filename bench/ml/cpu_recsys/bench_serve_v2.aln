@@ -6,7 +6,7 @@
 ;;;      (TBE_FWD + GEMM_EPI + INTERACT_DOT_FWD) vs BF16 (BF16 TBE + AVX-512_BF16 GEMM) vs INT8 / INT4
 ;;;      (TBE_QUANT_FWD + QGEMM precompiled PLAN_RUN) vs PyTorch eager FP32 / BF16 autocast / TorchScript /
 ;;;      ONNX Runtime CPU on the same exported weights, with max |logit diff| parity verified in the same run.
-;;;      All Alien engines run through exp.ml.serve_quant, the executor the live server uses, so Alien timings
+;;;      All Alien engines run through ml.serve_quant, the executor the live server uses, so Alien timings
 ;;;      include per-batch request coalescing, CSR packing, upload, PLAN_RUN and download; the Python engines
 ;;;      run on pre-built tensors (compute only).
 ;;;   2. Live in-server RPC latency (SHM vs AF_UNIX) interleaved across 9 reps x 500 PINGs.
@@ -20,12 +20,12 @@
 ;;;   systemd-run --user --scope --quiet -p MemoryMax=32G -- \
 ;;;     build/alien -O2 --lib-dir lib --file bench/ml/cpu_recsys/bench_serve_v2.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.serve_quant :as sq)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.runtime :as rt)
+(import ml.recsys_serve :as rs)
+(import ml.serve_quant :as sq)
 
 ;; ---------------------------------------------------------------------------
 ;; Statistics, Formatting & Assertion Helpers
@@ -199,7 +199,7 @@
       ((strx/starts-with resp (cat "ERR " id " ")) (cons 'err (cat "rts-rpc: " resp)))
       (t (cons 'err (cat "rts-link: unexpected daemon reply: " resp))))))
 
-;; Wraps an exp.ml.runtime session (SHM ring when available) as the shared exp.ml.serve_quant link, so the
+;; Wraps an ml.runtime session (SHM ring when available) as the shared ml.serve_quant link, so the
 ;; benchmark times the exact loader, plan cache and executor the live server runs.
 (def- bench-link ((sess rt/RtSession)) -> (sq/RtLink (!io !fs !fs-ro !net !try)) (!io !fs !fs-ro !net !try !dyn)
   (sq/make-rtlink
@@ -415,7 +415,7 @@
   (bytes-concat
     (list
       "(import acr_http :as http)\n"
-      "(import exp.str :as strx)\n"
+      "(import str :as strx)\n"
       "(def xa-cli-main () -> i64 (!io !actors)\n"
       "  (let* ((args (cdr (sys-argv)))\n"
       "         (port (strx/parse-int-strict (nth 0 args)))\n"

@@ -3,13 +3,13 @@
 ;;; Run with: build/alien --acr -O2 --lib-dir lib --file tests/db/fuzz_wave5_test.aln --run main
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.tier25 :as t25)
-(import exp.dw.schema :as dws)
-(import exp.dw.column :as dwc)
-(import exp.db.dw_bridge :as br)
-(import exp.db.acr_2pc :as tpc)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.tier25 :as t25)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import db.dw_bridge :as br)
+(import db.acr_2pc :as tpc)
 
 ;; Write one line to stdout.
 (def- say ((s str)) -> bool !io

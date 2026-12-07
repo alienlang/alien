@@ -1,7 +1,7 @@
 ;;; AlienOS Layer-1: ACR mailbox and one-for-one supervision workloads.
 
 (import acr_supervisor :as sup)
-(import exp.str :as s)
+(import str :as s)
 (export xa-cli-main)
 
 ;; Reject mismatched protocol messages rather than timing an incomplete run.

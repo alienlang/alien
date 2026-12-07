@@ -15,15 +15,15 @@
 ;;;   build/alien --acr -O1 --lib-dir lib --file tests/ml/m11_w7_bugswarm_r64_test.aln --run main
 ;;; Prints M11_W7_BUGSWARM_R64_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as j)
-(import exp.ml.structured_decode :as sd)
-(import exp.ml.llama3_tokenizer :as l3t)
-(import exp.ml.openai_server :as oai)
-(import exp.ml.whisper_serve :as wh)
-(import exp.ml.elastic_ft_8gpu :as eft)
-(import exp.ml.qwen3_tts_serve :as tts)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import ml.structured_decode :as sd)
+(import ml.llama3_tokenizer :as l3t)
+(import ml.openai_server :as oai)
+(import ml.whisper_serve :as wh)
+(import ml.elastic_ft_8gpu :as eft)
+(import ml.qwen3_tts_serve :as tts)
 
 ;; Asserts cond-p is truthy and prints a PASS line, otherwise raises with label.
 (def- check! ((label str) (cond-p bool)) -> bool !io

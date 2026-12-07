@@ -1,0 +1,216 @@
+;;; lib/ml/cuda_jagged_attn.aln -- jagged (cu_seqlens) FlashAttention-2 + HSTU client
+;;;
+;;; Client wrappers for the built-in zero-padding jagged attention engine (ext/ml/rt_cuda_jagged_attn.h):
+;;;   FLASH_ATTN_VARLEN_FWD/BWD  FlashAttention-2 over packed [total, H, D] sequences (f32/bf16, D 64|128,
+;;;                              causal (bottom-right) or full, GQA), O(N) HBM, deterministic backward
+;;;   HSTU_ATTN_FWD/BWD          HSTU pointwise SiLU attention with relative position / log time-bucket
+;;;                              bias and the fused LayerNorm * SiLU(u) output gate
+;;;   JAGGED_LAYERNORM_FWD/BWD   row LayerNorm (+ optional SiLU gate) over packed tokens
+;;;   JAGGED_TO_PADDED / PADDED_TO_JAGGED  coalesced layout conversion
+;;; plus pure helpers for cu_seqlens offsets, HSTU defaults and deterministic Zipfian length batches.
+;;; Options for the HSTU / LayerNorm verbs are (key . value) pairs rendered as key=value tokens.
+
+(module ml.cuda_jagged_attn
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (import ml.math_pure :as mp)
+  (export ja-prepare! ja-prepare-dt! ja-info!
+          ja-varlen-fwd! ja-varlen-bwd! ja-hstu-fwd! ja-hstu-bwd!
+          ja-layernorm-fwd! ja-layernorm-bwd! ja-to-padded! ja-to-jagged!
+          ja-call! ja-upload-cu! ja-update-cu!
+          ja-cu-seqlens ja-total ja-max-len ja-hstu-alpha ja-hstu-inv-n ja-opts->toks
+          ja-zipf-lens ja-skewed-lens)
+
+  (def- next-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  ;; Sends one V1 request and checks the echoed id: (ok . payload) or (err . message).
+  (def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((rid (str (next-id)))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (cdr rr)))
+          (cond
+            ((s/starts-with resp "OK ")
+             (let* ((rest (sub resp 3 (len resp)))
+                    (sp (s/index-of rest " "))
+                    (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
+                    (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
+               (if (not (equal resp-id rid))
+                 (cons 'err (cat "jagged-attn rpc id mismatch: " rid " vs " resp-id))
+                 (cons 'ok payload))))
+            (t (cons 'err resp)))))))
+
+  (def- tok ((x any)) -> str
+    (cond ((stringp x) x)
+          ((f64p x) (str x))
+          (t (str x))))
+
+  (def- toks ((xs (list any))) -> (list str)
+    (if (null xs) nil (cons (tok (car xs)) (toks (cdr xs)))))
+
+  ;; Renders ((key . value) ...) option pairs as "key=value" tokens.
+  (def ja-opts->toks ((opts (list any))) -> (list str)
+    (if (null opts)
+      nil
+      (cons (cat (tok (car (car opts))) "=" (tok (cdr (car opts)))) (ja-opts->toks (cdr opts)))))
+
+  ;; Untyped call (validation probes): VERB followed by the rendered argument tokens.
+  (def ja-call! ((sess rt/RtSession) (verb str) (args (list any))) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (cons verb (toks args)) " ")))
+
+  (def- b01 ((b bool)) -> i64 (if b 1 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RPC wrappers (stream-ordered; CUDA-Graph-capturable after JAGGED_ATTN_PREPARE + one eager call)
+  ;; ---------------------------------------------------------------------------
+
+  ;; JITs every jagged module group (call before CGRAPH_BEGIN).
+  (def ja-prepare! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (rpc! sess "JAGGED_ATTN_PREPARE"))
+
+  ;; JITs only the forward + backward groups of one dtype ("f32" | "bf16") and head dim (64 | 128).
+  (def ja-prepare-dt! ((sess rt/RtSession) (dt str) (d i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "JAGGED_ATTN_PREPARE " dt " " (str d))))
+
+  ;; Engine state summary: "groups=.. ws_bytes=.. retired=.. optin_smem=..".
+  (def ja-info! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (rpc! sess "JAGGED_ATTN_INFO"))
+
+  ;; FlashAttention-2 varlen forward: out [total_q, hq, d]; lse f32 [hq, total_q] (0 = skip, inference).
+  (def ja-varlen-fwd! ((sess rt/RtSession) (q i64) (k i64) (v i64) (cu-q i64) (cu-k i64) (out i64) (lse i64)
+                       (hq i64) (hkv i64) (d i64) (scale f64) (causal bool)) -> (pair sym any) (!io !net !try)
+    (ja-call! sess "FLASH_ATTN_VARLEN_FWD" (list q k v cu-q cu-k out lse hq hkv d scale (b01 causal))))
+
+  ;; FlashAttention-2 varlen backward: dq/dk/dv in the input dtype (deterministic, no atomics).
+  (def ja-varlen-bwd! ((sess rt/RtSession) (q i64) (k i64) (v i64) (out i64) (dout i64) (lse i64)
+                       (cu-q i64) (cu-k i64) (dq i64) (dk i64) (dv i64)
+                       (hq i64) (hkv i64) (d i64) (scale f64) (causal bool)) -> (pair sym any) (!io !net !try)
+    (ja-call! sess "FLASH_ATTN_VARLEN_BWD"
+              (list q k v out dout lse cu-q cu-k dq dk dv hq hkv d scale (b01 causal))))
+
+  ;; HSTU attention forward (+ optional rab / fused LayerNorm * SiLU(u) gate via opts).
+  (def ja-hstu-fwd! ((sess rt/RtSession) (q i64) (k i64) (v i64) (cu i64) (out i64) (h i64) (d i64)
+                     (alpha f64) (inv-n f64) (causal bool) (opts (list any))) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (append (cons "HSTU_ATTN_FWD" (toks (list q k v cu out h d alpha inv-n (b01 causal))))
+                                    (ja-opts->toks opts)) " ")))
+
+  ;; HSTU attention backward; with (dy . h) in opts the LayerNorm/gate backward first writes d(attn) into dout.
+  (def ja-hstu-bwd! ((sess rt/RtSession) (q i64) (k i64) (v i64) (cu i64) (dout i64) (dq i64) (dk i64) (dv i64)
+                     (h i64) (d i64) (alpha f64) (inv-n f64) (causal bool) (opts (list any)))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (append (cons "HSTU_ATTN_BWD"
+                                          (toks (list q k v cu dout dq dk dv h d alpha inv-n (b01 causal))))
+                                    (ja-opts->toks opts)) " ")))
+
+  ;; Row LayerNorm forward over N features (opts: gamma beta mean rstd u).
+  (def ja-layernorm-fwd! ((sess rt/RtSession) (x i64) (y i64) (n i64) (eps f64) (opts (list any)))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (append (cons "JAGGED_LAYERNORM_FWD" (toks (list x y n eps))) (ja-opts->toks opts)) " ")))
+
+  ;; Row LayerNorm backward (opts: gamma beta dgamma dbeta u du); dgamma/dbeta are overwritten.
+  (def ja-layernorm-bwd! ((sess rt/RtSession) (x i64) (dy i64) (dx i64) (n i64) (mean i64) (rstd i64)
+                          (opts (list any))) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (append (cons "JAGGED_LAYERNORM_BWD" (toks (list x dy dx n mean rstd)))
+                                    (ja-opts->toks opts)) " ")))
+
+  ;; values [total, f] -> padded [B, max_len, f] (rows past each length = pad, longer rows truncated).
+  (def ja-to-padded! ((sess rt/RtSession) (values i64) (cu i64) (padded i64) (max-len i64) (f i64) (pad f64))
+    -> (pair sym any) (!io !net !try)
+    (ja-call! sess "JAGGED_TO_PADDED" (list values cu padded max-len f (cat "pad=" (str pad)))))
+
+  ;; padded [B, max_len, f] -> values [total, f] (only the first min(len, max_len) rows of each sequence).
+  (def ja-to-jagged! ((sess rt/RtSession) (padded i64) (cu i64) (values i64) (max-len i64) (f i64))
+    -> (pair sym any) (!io !net !try)
+    (ja-call! sess "PADDED_TO_JAGGED" (list padded cu values max-len f)))
+
+  (def- fill-i32 ((xs (list i64)) (v !i32-vec) (i i64)) -> !i32-vec
+    (if (null xs) v (let (((v1 !i32-vec) (put v i (car xs)))) (fill-i32 (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Uploads cu_seqlens (i32 [B+1]) for a list of sequence lengths.
+  (def ja-upload-cu! ((sess rt/RtSession) (lens (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (let* ((cu (ja-cu-seqlens lens))
+           ((v !i32-vec) (i32-vec-make (length cu) 0)))
+      (rt/rt-upload-i32 sess (fill-i32 cu v 0))))
+
+  ;; Rewrites cu_seqlens in place (stream-ordered copy) so captured CUDA Graphs replay new lengths.
+  (def ja-update-cu! ((sess rt/RtSession) (dst i64) (lens (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (let ((up (ja-upload-cu! sess lens)))
+      (if (eq (car up) 'err)
+        up
+        (let ((cp (rpc! sess (cat "COPY_INTO " (str (cdr up)) " " (str dst)))))
+          (rt/rt-free sess (cdr up))
+          cp))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure helpers
+  ;; ---------------------------------------------------------------------------
+
+  (def- cu-go ((lens (list i64)) (acc i64) (out (list i64))) -> (list i64)
+    (if (null lens) (reverse (cons acc out)) (cu-go (cdr lens) (fx+ acc (car lens)) (cons acc out))))
+
+  ;; Prefix offsets [0, l0, l0+l1, ...] (length B+1).
+  (def ja-cu-seqlens ((lens (list i64))) -> (list i64)
+    (cu-go lens 0 nil))
+
+  ;; Total number of packed tokens.
+  (def ja-total ((lens (list i64))) -> i64
+    (if (null lens) 0 (fx+ (car lens) (ja-total (cdr lens)))))
+
+  ;; Longest sequence (0 for an empty batch).
+  (def ja-max-len ((lens (list i64))) -> i64
+    (if (null lens) 0 (let ((m (ja-max-len (cdr lens)))) (if (fx> (car lens) m) (car lens) m))))
+
+  ;; HSTU default score scale 1/sqrt(d).
+  (def ja-hstu-alpha ((d i64)) -> f64
+    (f64/ 1.0 (f64sqrt (f64 d))))
+
+  ;; HSTU default output normalizer 1/max_seq_len (generative-recommenders convention).
+  (def ja-hstu-inv-n ((max-len i64)) -> f64
+    (f64/ 1.0 (f64 (if (fx< max-len 1) 1 max-len))))
+
+  ;; 31-bit LCG step (deterministic, platform independent).
+  (def- lcg ((x i64)) -> i64
+    (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+  ;; Zipf-like length for uniform u in (0, 1]: round(scale * u^(-1/a)) clamped to [1, max-len].
+  (def- zipf-len ((u f64) (scale f64) (a f64) (max-len i64)) -> i64
+    (let* ((x (f64* scale (mp/exp (f64/ (f64- 0.0 (mp/log u)) a))))
+           (r (if (f64> x (f64 max-len)) max-len (f64->int x))))
+      (if (fx< r 1) 1 r)))
+
+  (def- zipf-go ((n i64) (seed i64) (scale f64) (a f64) (max-len i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0)
+      acc
+      (let* ((s1 (lcg seed))
+             (u (f64/ (f64 (fx+ s1 1)) 2147483648.0)))
+        (zipf-go (fx- n 1) s1 scale a max-len (cons (zipf-len u scale a max-len) acc)))))
+
+  (def- mean-len ((lens (list i64))) -> f64
+    (if (null lens) 0.0 (f64/ (f64 (ja-total lens)) (f64 (length lens)))))
+
+  (def- set-first ((lens (list i64)) (v i64)) -> (list i64)
+    (if (null lens) nil (cons v (cdr lens))))
+
+  ;; Bisects the Zipf scale so the batch mean is close to avg (exponent a, max clamp, first = max-len).
+  (def- zipf-fit ((b i64) (seed i64) (a f64) (avg f64) (max-len i64) (lo f64) (hi f64) (it i64)) -> (list i64)
+    (let* ((mid (f64* 0.5 (f64+ lo hi)))
+           (lens (set-first (zipf-go b seed mid a max-len nil) max-len)))
+      (cond
+        ((fx<= it 0) lens)
+        ((f64< (mean-len lens) avg)
+         (zipf-fit b seed a avg max-len mid hi (fx- it 1)))
+        (t (zipf-fit b seed a avg max-len lo mid (fx- it 1))))))
+
+  ;; Deterministic Zipfian user-history lengths: B values in [1, max-len] with mean ~avg; the first
+  ;; sequence is pinned to max-len so every batch exercises the longest tile chain.
+  (def ja-zipf-lens ((b i64) (avg i64) (max-len i64) (seed i64)) -> (list i64)
+    (zipf-fit b (fx+ seed 1) 1.1 (f64 avg) max-len 0.01 (f64 max-len) 40))
+
+  ;; Heavily skewed batch: one max-len sequence, the rest of length 1 (min=1, max=max-len).
+  (def ja-skewed-lens ((b i64) (max-len i64)) -> (list i64)
+    (if (fx<= b 0) nil (cons max-len (repeat-len (fx- b 1) nil))))
+
+  (def- repeat-len ((n i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (repeat-len (fx- n 1) (cons 1 acc)))))

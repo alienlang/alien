@@ -1,4 +1,4 @@
-/* C baseline for bench/tsdb: the exp.tsdb_gorilla chunk format (LSB-first Gorilla delta-of-delta timestamps and
+/* C baseline for bench/tsdb: the tsdb_gorilla chunk format (LSB-first Gorilla delta-of-delta timestamps and
  * XOR values), its decoder with a range aggregate, and the multi-series label query + rate + 1-minute rollup.
  * Usage: tsdb_c <workload> <dir> <reps> [verify-out]
  *   compress   reads <dir>/samples.bin, writes the chunk (verify) or prints ratio/kernel stats

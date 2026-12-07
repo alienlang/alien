@@ -17,8 +17,8 @@
     default-backend-cfg parse-backend-prog eval-route-expr eval-val-to-body)
 
   (import result :as res)
-  (import exp.json :as json)
-  (import exp.web.html :as wh)
+  (import json :as json)
+  (import web.html :as wh)
 
   ;; Editable AlienWeb + AlienDB runtime configuration parsed from (config :key val) forms.
   (struct BackendCfg

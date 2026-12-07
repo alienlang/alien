@@ -11,13 +11,13 @@
 ;;;   6. Full 3-Stage E2E Pipeline parity vs PyTorch + CUDA Graph single-graph capture/replay
 ;;;   7. Hostile bounds, aliasing, dtype, NaN, and OOB probes (ASan/UBSan clean)
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as j)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_cublaslt :as lt)
-(import exp.ml.multimodal_hstu_recsys :as mm)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_cublaslt :as lt)
+(import ml.multimodal_hstu_recsys :as mm)
 
 ;; Float >= and <= helpers.
 (def- fge ((a f64) (b f64)) -> bool (not (f64< a b)))

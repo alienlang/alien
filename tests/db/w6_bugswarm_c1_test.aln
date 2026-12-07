@@ -14,13 +14,13 @@
 ;;;      it; stale replies extended the wait without bound.
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.storage :as stor)
-(import exp.db.tier25 :as t25)
-(import exp.db.acr_2pc :as tpc)
-(import exp.db.acr_shard :as sh)
-(import exp.testkit :as tk)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as stor)
+(import db.tier25 :as t25)
+(import db.acr_2pc :as tpc)
+(import db.acr_shard :as sh)
+(import testkit :as tk)
 
 ;; Prints a PASS or FAIL line for name and returns ok.
 (def- chk ((name str) (ok bool)) -> bool !io

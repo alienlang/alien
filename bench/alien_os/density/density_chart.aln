@@ -1,7 +1,7 @@
 ;;; Render the pinned medians and keep sweep topology visible beside latency.
 (module density.density_chart
   (export svg)
-  (import exp.str :as s)
+  (import str :as s)
 
   ;; The standalone chart follows the active theme and defaults to light colors.
   (def- style () -> str

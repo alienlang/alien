@@ -1,13 +1,13 @@
-;;; bench/textfmt/driver.aln -- Alien benchmark driver for exp.yaml, exp.toml, exp.xml, and exp.markdown
+;;; bench/textfmt/driver.aln -- Alien benchmark driver for yaml, toml, xml, and markdown
 ;;; Build with: build/alien -O2 --lib-dir lib --file bench/textfmt/driver.aln --bin /tmp/driver
 ;;; Run with:   /tmp/driver [--gc-stats] [--profile] --call bench-run -- WORKLOAD INPUT [VERIFY_OUT]
 
 (import result :as res)
-(import exp.str :as s)
-(import exp.yaml :as yaml)
-(import exp.toml :as toml)
-(import exp.xml :as xml)
-(import exp.markdown :as md)
+(import str :as s)
+(import yaml :as yaml)
+(import toml :as toml)
+(import xml :as xml)
+(import markdown :as md)
 
 ;; Appends 64 evenly spaced bytes of text plus its decimal length as a fast timed signature.
 (def- text-sample ((text str)) -> str

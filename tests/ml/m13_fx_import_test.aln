@@ -11,12 +11,12 @@
 ;;; Run from the repo root:
 ;;;   build/alien --lib-dir lib --file tests/ml/m13_fx_import_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sjson :as j)
-(import exp.sh :as sh)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.fx_import :as fx)
+(import str :as strx)
+(import sjson :as j)
+(import sh :as sh)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.fx_import :as fx)
 
 ;; Asserts cond-val is truthy, raising a descriptive error otherwise.
 (def- assert-true ((name str) (cond-val bool)) -> bool

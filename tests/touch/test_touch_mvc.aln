@@ -1,19 +1,19 @@
 ;;; tests/touch/test_touch_mvc.aln -- Verification of AlienMVC for Mobile
-;;; unified directly onto shared exp.mvc.{core,changeset,schema}:
-;;;   1. Shared exp.mvc.schema/defschema AlienPicComment (permit, validate, expose JSON, anti-mass-assignment)
-;;;   2. Pure exp.mvc.core/Changeset + exp.mvc.changeset validators & RFC 8259 cs-errors->json
-;;;   3. Shared exp.mvc.core/BeforeOutcome(ctx, resp) fail-closed guard pipeline
+;;; unified directly onto shared mvc.{core,changeset,schema}:
+;;;   1. Shared mvc.schema/defschema AlienPicComment (permit, validate, expose JSON, anti-mass-assignment)
+;;;   2. Pure mvc.core/Changeset + mvc.changeset validators & RFC 8259 cs-errors->json
+;;;   3. Shared mvc.core/BeforeOutcome(ctx, resp) fail-closed guard pipeline
 ;;;   4. Canonical AM_EV_DEEP_LINK route matching (/photo/:id:i64, /profile/:uid:i64)
 ;;;   5. Compile-time flat :keyword mvc-node / deftouch-view macro lowering -> valid VNode/AMBP
 
-(import exp.touch.proto_ids :as p)
-(import exp.touch.ui :as ui)
-(import exp.touch.dsl :as dsl)
-(import exp.touch.layout :as lay)
-(import exp.touch.mvc :as mvc)
-(import exp.mvc.core :as mvcc)
-(import exp.mvc.changeset :as mvcs)
-(import exp.mvc.schema :as schema)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.dsl :as dsl)
+(import touch.layout :as lay)
+(import touch.mvc :as mvc)
+(import mvc.core :as mvcc)
+(import mvc.changeset :as mvcs)
+(import mvc.schema :as schema)
 (import result :as res)
 
 ;; Shared AlienMVC schema usable verbatim on Alien Web AND AlienTouch (--caps none --strict-types).
@@ -46,7 +46,7 @@
 (def- check ((ok bool) (msg str)) -> i64 !io
   (if ok 0 (progn (print-err (cat "[FAIL] " msg)) 1)))
 
-;; Verify shared exp.mvc.schema/defschema + strong-params + canonical RFC 8259 errors JSON.
+;; Verify shared mvc.schema/defschema + strong-params + canonical RFC 8259 errors JSON.
 (def- test-shared-schema-and-changeset () -> i64 !io
   (let* ((raw (list (cons "body" "Greetings from Mars!")
                     (cons "is_admin" "true")
@@ -84,7 +84,7 @@
                                "cs-errors->json emits canonical RFC 8259 {\"errors\":{...}}")))))))))
     (+ f1 (+ f2 (+ f3 f4)))))
 
-;; Verify shared exp.mvc.core/BeforeOutcome(ctx, resp) fail-closed controller pipeline.
+;; Verify shared mvc.core/BeforeOutcome(ctx, resp) fail-closed controller pipeline.
 (def- test-before-actions () -> i64 !io
   (let* ((require-auth
            (lambda ((c ActionCtx)) -> (mvcc/BeforeOutcome ActionCtx str)
@@ -179,7 +179,7 @@
 (def- rep-str ((s str) (n i64) (acc (list str))) -> str
   (if (= n 0) (bytes-concat acc) (rep-str s (- n 1) (cons s acc))))
 
-;; R104: exp.mvc.stream emits mvc-op frames for SafeHtml fragments up to 256 KiB (about 1.5 MiB once JSON-escaped),
+;; R104: mvc.stream emits mvc-op frames for SafeHtml fragments up to 256 KiB (about 1.5 MiB once JSON-escaped),
 ;; so frames above the old 64 KiB cap must parse while a 2 MiB frame is still refused.
 (def- test-sse-large-frames () -> i64 !io
   (let ((big (rep-str "abcdefghij" 10000 nil)) (ctl (rep-str "\\u0001" 200000 nil)))
@@ -194,5 +194,5 @@
                  (+ (test-before-actions)
                    (+ (test-routes) (+ (test-view-macro) (+ (test-sse-json-escapes) (test-sse-large-frames))))))))
     (if (= fails 0)
-      (progn (print "[PASS] test_touch_mvc: unified exp.mvc.{core,changeset,schema} + routes + view DSL verified") 0)
+      (progn (print "[PASS] test_touch_mvc: unified mvc.{core,changeset,schema} + routes + view DSL verified") 0)
       (error (cat "[FAIL] test_touch_mvc: " (cat (str fails) " failure(s)"))))))

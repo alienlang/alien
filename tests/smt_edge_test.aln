@@ -1,0 +1,108 @@
+;;; Deterministic hostile input and exact-integer boundaries. No exception capability is enabled.
+(import smt :as s)
+(import smt_euf :as e)
+(import smt_lra :as l)
+(import rational :as q)
+(import result :as r)
+
+;; The test avoids compiler/runtime PRNGs to pin the same corpus on every target.
+(def- step ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Expands controlled nesting and token-limit fixtures in linear space.
+(def- repeat-text ((n i64) (s str) (out (list str))) -> str
+  (if (fx= n 0) (string-join out "") (repeat-text (fx- n 1) s (cons s out))))
+
+;; Some cutoffs are valid syntax prefixes; each family retains a known invalidity.
+(def- invalid-text ((x i64)) -> str
+  (let ((id (str x)))
+    (case (fxmod (fxshr x 12) 12)
+      ((0) (cat "(assert true);" id "\n("))
+      ((1) (cat "(assert (not true false));" id))
+      ((2) (cat "(assert missing" id ")"))
+      ((3) (cat "(declare-fun f" id " (Real) Bool)(assert f" id ")"))
+      ((4) (cat "(declare-const a" id " Real)(assert a" id ")"))
+      ((5) (cat "(declare-const x Real)(assert (= x (/ " id " 0)))"))
+      ((6) (cat "(declare-const x Real)(assert (< (* x x) " id "))"))
+      ((7) (cat "(assert (ite true true));" id))
+      ((8) (cat "(declare-const |no-end-" id " Bool)"))
+      ((9) (cat "(set-logic QF_LRA)(declare-sort U " id ")"))
+      ((10) (cat "(declare-const a Real)(assert (= a 01" id "))"))
+      (else (cat "(assert " (repeat-text (fx+ 65 (fxmod x 17)) "(not " nil) "true)")))))
+
+;; Both syntax/type errors and rejected arithmetic are typed errors, not solver outcomes.
+(def- rejects? ((text str)) -> bool
+  (match (s/smt-parse (s/smt-default-limits) text)
+    ((r/Err why) t)
+    ((r/Ok p) (match (s/smt-solve p) ((r/Err why) t) (_ nil)))))
+
+;; Reports which seeded input breaks fail-closed parsing and validation, if any.
+(def- fuzz ((n i64) (x i64)) -> str
+  (if (fx= n 0) "SMT_EDGE_OK trials=50000"
+    (let* ((j (step x)) (s (invalid-text j)))
+      (if (rejects? s) (fuzz (fx- n 1) j) (cat "SMT_EDGE_FAIL " (str j) " " s)))))
+
+;; Rejects every widened budget field even on empty input and before creating any arenas.
+(def- bad-limits? ((x int)) -> bool
+  (and (match (s/smt-parse (s/make-smtlimits x 5 5 5 5) "") ((r/Err msg) t) (_ nil))
+    (match (s/smt-parse (s/make-smtlimits 5 x 5 5 5) "") ((r/Err msg) t) (_ nil))
+    (match (s/smt-parse (s/make-smtlimits 5 5 x 5 5) "") ((r/Err msg) t) (_ nil))
+    (match (s/smt-parse (s/make-smtlimits 5 5 5 x 5) "") ((r/Err msg) t) (_ nil))
+    (match (s/smt-parse (s/make-smtlimits 5 5 5 5 x) "") ((r/Err msg) t) (_ nil))))
+
+;; Exercises public EUF IDs, labels and app coordinates at the wide boundary.
+(def- bad-euf? ((x int)) -> bool
+  (and (match (e/euf-new x) ((r/Err msg) t) (_ nil))
+    (match (e/euf-new 3)
+      ((r/Ok u)
+       (match (e/euf-const u "x")
+         ((r/Ok a)
+          (and (match (e/euf-assert-eq a x 0 1) ((r/Err why) t) (_ nil))
+            (match (e/euf-assert-neq a 0 x 1) ((r/Err why) t) (_ nil))
+            (match (e/euf-assert-eq a 0 0 x) ((r/Err why) t) (_ nil))
+            (match (e/euf-app a "f" (list x)) ((r/Err why) t) (_ nil))))
+         (_ nil)))
+      (_ nil))))
+
+;; Exercises public LRA dimensions, indexed coefficients, labels, and pivot budgets.
+(def- bad-lra? ((x int)) -> bool
+  (and (match (l/lra-new x 1) ((r/Err msg) t) (_ nil))
+    (match (l/lra-new 1 x) ((r/Err msg) t) (_ nil))
+    (match (l/lra-new 1 1)
+      ((r/Ok p)
+       (and (match (l/lra-check p x) ((r/Err why) t) (_ nil))
+         (match (l/lra-add-bound p nil (q/rat-zero) t x) ((r/Err why) t) (_ nil))
+         (match (l/lra-add-bound p (list (l/make-coeff x (q/rat-one))) (q/rat-zero) t 1)
+           ((r/Err why) t) (_ nil))))
+      (_ nil))))
+
+;; The checker must not cast arbitrary model indices to a packed index.
+(def- bad-model? ((x int)) -> bool
+  (match (s/smt-model-value (vec (s/BoolValue t)) x) ((r/Err why) t) (_ nil)))
+
+;; Covers both signed machine-wide values and a multi-limb integer.
+(def- wides? ((xs (list int))) -> bool
+  (or (null xs) (let ((x (car xs)))
+    (and (bad-limits? x) (bad-euf? x) (bad-lra? x) (bad-model? x) (wides? (cdr xs))))))
+
+;; Resource exhaustion is an Unknown reply, not a crash, an error in the script, or UNSAT.
+(def- unknown? ((l s/SmtLimits) (text str)) -> bool
+  (match (s/smt-run-script l text)
+    ((r/Ok replies)
+     (and (fx= (len replies) 1)
+       (match (car replies)
+         ((s/Checked x) (match x ((s/SmtUnknown why) t) (_ nil))) (_ nil))))
+    (_ nil)))
+
+;; Token count, symbol length, raw byte cap, and zero-round/pivot exhaustion are checked separately.
+(def- cutoff? () -> bool
+  (and (rejects? (cat "(assert " (repeat-text 257 "a" nil) ")"))
+    (match (s/smt-parse (s/make-smtlimits 5 5 5 5 1) (repeat-text 128 "(check-sat)" nil)) ((r/Err why) t) (_ nil))
+    (unknown? (s/make-smtlimits 16 32 16 0 32) "(check-sat)")
+    (unknown? (s/make-smtlimits 16 32 0 16 32) "(declare-const x Real)(assert (> x 0))(check-sat)")
+    (rejects? (repeat-text 2049 (repeat-text 1024 " " nil) nil))))
+
+;; Runs the exact same corpus under default and 64 KiB GC settings.
+(def main () -> str
+  (if (and (wides? '(1152921504606846976 4611686018427387904 -9223372036854775808 1267650600228229401496703205376))
+        (cutoff?))
+    (fuzz 50000 719) "SMT_EDGE_FAIL limits"))

@@ -1,13 +1,13 @@
-;;; tests/db/w11_pager_mmap_test.aln -- W11 pager floors: exp.db.pager_schema covering indexes (duplicate pks, updates,
-;;; deletes, reopen, crash-time rebuild), the opt-in read-only mmap read path of exp.db.pager_mmap (served reads,
+;;; tests/db/w11_pager_mmap_test.aln -- W11 pager floors: db.pager_schema covering indexes (duplicate pks, updates,
+;;; deletes, reopen, crash-time rebuild), the opt-in read-only mmap read path of db.pager_mmap (served reads,
 ;;; fallback, remap after writes, eviction write-back, CRC-swept attach) and the single-put leaf / parent cursor hints
 ;;; over random, sequential and reverse inserts. Every check compares against an in-memory model.
 ;;; Run: build/alien -O2 --strict-types --lib-dir lib --file tests/db/w11_pager_mmap_test.aln --run main
 
-(import exp.db.pager :as pg)
-(import exp.db.pager_mmap :as mm)
-(import exp.db.pager_schema :as ps)
-(import exp.db.types :as dbt)
+(import db.pager :as pg)
+(import db.pager_mmap :as mm)
+(import db.pager_schema :as ps)
+(import db.types :as dbt)
 
 ;; Print a failure line for name when ok is false; returns ok.
 (def- chk ((name str) (ok bool)) -> bool !io

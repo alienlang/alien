@@ -2,11 +2,11 @@
 ;;; Run with: build/alien --acr --lib-dir lib --file tests/db/acr_db_test.aln --run main
 
 (import result :as res)
-(import exp.testkit :as tk)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.storage :as stor)
-(import exp.db.acr_shard :as sh)
+(import testkit :as tk)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as stor)
+(import db.acr_shard :as sh)
 
 ;; Spawned CDC subscriber actor counting received change rows and gap notices.
 (def cdc-collector ((reply-to (pid (tuple i64 i64)))) -> bool !actors

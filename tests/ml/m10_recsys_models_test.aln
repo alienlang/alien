@@ -3,16 +3,16 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_recsys_models_test.aln --run main
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m10_recsys_models_test.aln --run main
 
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.philox :as ph)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.recsys_models :as rm)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.fuse_rt :as frt)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.recsys_models :as rm)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
 
 ;; ---------------------------------------------------------------------------
 ;; Test assertion helpers
@@ -101,13 +101,13 @@
 ;; 1. --caps none purity probe
 ;; ---------------------------------------------------------------------------
 
-;; Compiles a pure consumer of exp.ml.recsys_models with --caps none and verifies exit code 0.
+;; Compiles a pure consumer of ml.recsys_models with --caps none and verifies exit code 0.
 (def test-caps-none-purity! () -> bool (!io !fs !fs-ro !exec !try)
   (let* ((tmp (sh/mktemp-dir "m10_caps"))
          (_chk-tmp (assert-true "mktemp" (stringp tmp)))
          (probe-src (sh/path-join tmp "probe.aln"))
          (probe-bin (sh/path-join tmp "probe_bin"))
-         (code (cat "(import exp.ml.recsys_models :as rm)\n"
+         (code (cat "(import ml.recsys_models :as rm)\n"
                     "(def main () -> i64\n"
                     "  (let ((auc (rm/roc-auc '(0.9 0.4 0.8 0.1) '(1.0 0.0 1.0 0.0))))\n"
                     "    (if (f64> auc 0.99) 0 1)))\n"))

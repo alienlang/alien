@@ -4,24 +4,24 @@
 ;;;   Gate 1: Out-of-core mmap-backed TBE tables (f32/bf16/f16/u8, writable/RO guards,
 ;;;           S_IFREG/O_NOFOLLOW/size/overflow validation, 1 GiB multi-GB low-RSS lookup)
 ;;;   Gate 2: Collisionless dynamic hash-table embeddings (DYN_EMB_* vs pure --caps none
-;;;           exp.ml.dyn_emb reference: f32/bf16, LRU/LFU eviction, sparse RowWiseAdagrad,
+;;;           ml.dyn_emb reference: f32/bf16, LRU/LFU eviction, sparse RowWiseAdagrad,
 ;;;           export/import, backward-shift delete stress, FREE/EPOCH lifecycle)
 ;;;   Gate 3: Quantized AllToAllv (QComms: bf16/f16/int8) over multi-process TCP (W=2 & W=4)
 ;;;           plus sharded-embedding-bag-fwd-bwd-quant! (table-wise, row-wise, column-wise)
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.tensor :as ten)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.dist :as dist)
-(import exp.ml.tbe_rt :as tbert)
-(import exp.ml.tbe :as tbe)
-(import exp.ml.dyn_emb :as de)
-(import exp.ml.dyn_emb_rt :as dert)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.tensor :as ten)
+(import ml.gpu_fe :as fe)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.dist :as dist)
+(import ml.tbe_rt :as tbert)
+(import ml.tbe :as tbe)
+(import ml.dyn_emb :as de)
+(import ml.dyn_emb_rt :as dert)
 
 ;; Asserts res is (ok . val) and returns val, raising an error otherwise.
 (def assert-ok (name res)
@@ -585,7 +585,7 @@
 ;; Gate 2: Collisionless Dynamic Hash-Table Embeddings (DYN_EMB_*)
 ;; ===========================================================================
 
-;; Runs one (dtype, policy, mode) end-to-end parity check against pure exp.ml.dyn_emb reference.
+;; Runs one (dtype, policy, mode) end-to-end parity check against pure ml.dyn_emb reference.
 (def verify-dyn-emb-case! (sess dtype policy mode) (!io !fs !net !try)
   (let* ((cfg (de/dyn-emb-config 6 16 dtype policy 0.25 1337))
          (ref0 (de/dyn-emb-ref-create cfg))

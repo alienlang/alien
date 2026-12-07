@@ -3,10 +3,10 @@
 ;;; Actions: verify | argon2_p1 | argon2_p4 | noise_hs | noise_tr | age_enc | age_dec
 
 (import result :as res)
-(import exp.crypto :as c)
-(import exp.argon2 :as a2)
-(import exp.noise :as ns)
-(import exp.age :as age)
+(import crypto :as c)
+(import argon2 :as a2)
+(import noise :as ns)
+(import age :as age)
 
 ;; Unwrap a Result or abort on unexpected benchmark error.
 (def- (ok! a) ((r (res/Result a str))) -> a

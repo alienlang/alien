@@ -4,8 +4,8 @@
 ;;;   Checks disassembly (single sandbox load & zero fixnum tag checks), alien-ir-verify,
 ;;;   x86-64 (O1, O2, GC64K), and AArch64 (O2 via qemu-aarch64).
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Count non-overlapping occurrences of `needle` in `hay`.
 (def- w9a-count-sub ((hay str) (needle str) (pos i64) (acc i64)) -> i64

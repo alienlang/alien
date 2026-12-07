@@ -2,7 +2,7 @@
 ;;; Changeset validators, strong params, canonical UniversalRoute table, authoritative set-state
 ;;; SyncDelta codecs, and shared defui-view screens for Universal AlienPic.
 ;;; Consumed verbatim by Web SSR/API, AlienTouch/Wasm, Native Desktop, and AlienOS apps.
-;;; 100% pure (--caps none --strict-types), zero exp.web.*/acr_* imports, zero !dyn.
+;;; 100% pure (--caps none --strict-types), zero web.*/acr_* imports, zero !dyn.
 
 (module alienpic_schema
   (export
@@ -29,16 +29,16 @@
     ap-feed-view ap-photo-detail-view ap-creator-view)
 
   (import result :as res)
-  (import exp.json :as json)
-  (import exp.db.types :as dbt)
-  (import exp.mvc.core :as core)
-  (import exp.mvc.changeset :as chg)
-  (import exp.mvc.schema :as sch)
-  (import exp.mvc.universal :as u)
-  (import exp.mvc.sync :as sy)
-  (import exp.touch.proto_ids :as p)
-  (import exp.touch.ui :as ui)
-  (import exp.touch.dsl :as dsl)
+  (import json :as json)
+  (import db.types :as dbt)
+  (import mvc.core :as core)
+  (import mvc.changeset :as chg)
+  (import mvc.schema :as sch)
+  (import mvc.universal :as u)
+  (import mvc.sync :as sy)
+  (import touch.proto_ids :as p)
+  (import touch.ui :as ui)
+  (import touch.dsl :as dsl)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Disjoint Table IDs (10..14; Desktop reserves 65500) & Catalog Constants

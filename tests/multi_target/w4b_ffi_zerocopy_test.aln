@@ -10,8 +10,8 @@
 ;;;   * x86-64 Linux live run under gcc + AArch64 Linux cross-compile.
 ;;; Usage: [ALIEN_MT_TMPDIR=dir] ./tests/multi_target/w4b_ffi_zerocopy_test.aln
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Record one check into a (pass . fail) counter pair and print PASS/FAIL.
 (def wz-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io

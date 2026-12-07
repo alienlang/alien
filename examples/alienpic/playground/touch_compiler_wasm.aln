@@ -3,9 +3,9 @@
 ;;; schema hashes inside the browser for instant zero-server hot-reload in the AlienPic Playground.
 ;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --file ... --out-obj alien_touch_compiler.wasm
 
-(import exp.json :as json)
-(import exp.touch.bc_emit :as bc)
-(import exp.touch.fe :as fe)
+(import json :as json)
+(import touch.bc_emit :as bc)
+(import touch.fe :as fe)
 
 ;; Maximum source input accepted from browser editor (256 KiB).
 (def- max-src-bytes () -> i64 262144)

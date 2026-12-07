@@ -6,9 +6,9 @@
 ;;; 12-arg spill and 1/2/16-arg ffi-callback once FFI v2 is detected). Scratch: a private mktemp dir under
 ;;; $MT_PERF_SCRATCH or ${TMPDIR:-/tmp}, deleted on success.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.sjson :as sj)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as sj)
 
 ;; Return the canonical list of all 10 multi-target triples.
 (def all-10-targets () -> (list str)

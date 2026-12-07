@@ -12,12 +12,12 @@
 ;;;   build/alien --lib-dir lib --file bench/ml/bench_8gpu_4d_parallel.aln --bin /tmp/bench_8gpu_4d
 ;;;   /tmp/bench_8gpu_4d --call main -- [--rt build/alien-ml-rt --port 26800 --dir /tmp/bench_8gpu_4d_run]
 
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llm_pretrain_4gpu :as pt)
-(import exp.ml.fsdp2_8gpu :as f2)
-(import exp.ml.pp_1f1b_8gpu :as pp)
-(import exp.ml.cp_train_8gpu :as cp)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.llm_pretrain_4gpu :as pt)
+(import ml.fsdp2_8gpu :as f2)
+(import ml.pp_1f1b_8gpu :as pp)
+(import ml.cp_train_8gpu :as cp)
 
 ;; Unwraps an (ok . v) result or aborts with context.
 (def must ((r (pair sym any)) (ctx str)) -> any !io

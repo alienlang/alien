@@ -4,9 +4,9 @@
 ;;; The fixture compiles these same functions with export-c in /tmp, then checks
 ;;; import-free instantiation and every group on Node 24 and Bun 1.3.11.
 ;;; Each group returns 0 on success, 1 on failure, for host diagnostics.
-(import exp.db.embed_wasm_wal :as w)
-(import exp.db.store :as st)
-(import exp.db.types :as d)
+(import db.embed_wasm_wal :as w)
+(import db.store :as st)
+(import db.types :as d)
 (import result :as r)
 
 ;; Fail setup loudly while keeping the tested API itself Result-only.

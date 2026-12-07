@@ -1,6 +1,6 @@
 /-
   DwOptProofs.lean
-  Kernel-checked Init-only Lean 4.36.0 proofs for AlienDW (lib/exp/dw/).
+  Kernel-checked Init-only Lean 4.36.0 proofs for AlienDW (lib/dw/).
 
   Zero Mathlib, zero sorry, zero sorryAx, zero native_decide, standard kernel axioms only
   (propext, Quot.sound, Classical.choice). Implements all 42 named model-level theorems

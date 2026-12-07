@@ -8,12 +8,12 @@
 ;;;   Section C: live real Whisper-Large-v3 checkpoint (--ckpt-dir <dir>) with real audio
 ;;;              transcription, Encoder/Decoder parity vs PyTorch 2.17, and verbatim transcript match.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.whisper_serve :as wh)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.whisper_serve :as wh)
 
 ;; Asserts cond-ok, printing PASS or raising an error on failure.
 (def check! ((name str) (cond-ok bool)) -> bool !io

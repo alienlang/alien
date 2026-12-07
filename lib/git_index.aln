@@ -1,0 +1,182 @@
+;;; lib/git_index.aln -- Pure Git Index v2 and v3 (DIRC) parser
+;;;
+;;; 100% pure (--caps none --strict-types). Validates DIRC magic, version 2/3, entry count caps,
+;;; extended v3 flags, NUL padding alignment, extension framing, and the trailing SHA-1 checksum.
+
+(module git_index
+  (import result :as res)
+  (import crypto_hash :as ch)
+  (import git_obj :as obj)
+  (export GitIndexEntry make-gitindexentry
+          gitindexentry-ctime-sec gitindexentry-ctime-nsec gitindexentry-mtime-sec gitindexentry-mtime-nsec
+          gitindexentry-dev gitindexentry-ino gitindexentry-mode gitindexentry-mode-str
+          gitindexentry-uid gitindexentry-gid gitindexentry-file-size gitindexentry-oid
+          gitindexentry-flags gitindexentry-stage gitindexentry-assume-valid
+          gitindexentry-skip-worktree gitindexentry-intent-to-add gitindexentry-name
+          GitIndex make-gitindex gitindex-version gitindex-entries gitindex-entry-count
+          gitindex-extensions gitindex-checksum
+          index-parse-with index-parse index-find-entry)
+
+  ;; Single staged file entry in a Git index (DIRC v2 or v3).
+  (struct GitIndexEntry
+    (ctime-sec i64)
+    (ctime-nsec i64)
+    (mtime-sec i64)
+    (mtime-nsec i64)
+    (dev i64)
+    (ino i64)
+    (mode i64)
+    (mode-str str)
+    (uid i64)
+    (gid i64)
+    (file-size i64)
+    (oid str)
+    (flags i64)
+    (stage i64)
+    (assume-valid bool)
+    (skip-worktree bool)
+    (intent-to-add bool)
+    (name str))
+
+  ;; Parsed Git index file containing version, staged entries, extension directory, and 20-byte SHA-1 trailer.
+  (struct GitIndex
+    (version i64)
+    (entries (list GitIndexEntry))
+    (entry-count i64)
+    (extensions (list (pair str i64)))
+    (checksum str))
+
+  ;; Verify that every padding byte in raw[i..end) is zero.
+  (def- check-nul-pad ((raw str) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((not (fx= (byte raw i) 0)) nil)
+      (t (check-nul-pad raw (fx+ i 1) end))))
+
+  ;; Check whether all four bytes of an index extension signature at raw[pos..pos+4) are printable ASCII.
+  (def- valid-ext-sig? ((raw str) (pos i64)) -> bool
+    (let ((b0 (byte raw pos))
+          (b1 (byte raw (fx+ pos 1)))
+          (b2 (byte raw (fx+ pos 2)))
+          (b3 (byte raw (fx+ pos 3))))
+      (and (fx>= b0 32) (fx<= b0 126)
+           (fx>= b1 32) (fx<= b1 126)
+           (fx>= b2 32) (fx<= b2 126)
+           (fx>= b3 32) (fx<= b3 126))))
+
+  ;; Parse optional index extension sections between the final entry and the 20-byte trailer.
+  (def- parse-extensions ((raw str) (pos i64) (data-end i64) (cnt i64)
+                          (acc (list (pair str i64)))) -> (res/Result (list (pair str i64)) str)
+    (cond
+      ((fx= pos data-end) (res/Ok (reverse acc)))
+      ((fx>= cnt 64) (res/Err "git: too many index extensions"))
+      ((fx> pos (fx- data-end 8)) (res/Err "git: truncated index extension header"))
+      ((not (valid-ext-sig? raw pos)) (res/Err "git: invalid index extension signature"))
+      (t
+       (let* ((sig (sub raw pos (fx+ pos 4)))
+              (esz (obj/be32-at raw (fx+ pos 4)))
+              (body-start (fx+ pos 8)))
+         (if (fx> esz (fx- data-end body-start))
+           (res/Err "git: truncated index extension payload")
+           (parse-extensions raw (fx+ body-start esz) data-end (fx+ cnt 1) (cons (cons sig esz) acc)))))))
+
+  ;; Decode one DIRC v2/v3 entry starting at pos, returning (entry . next-pos).
+  (def- parse-one-entry ((raw str) (version i64) (pos i64) (data-end i64)) -> (res/Result (pair GitIndexEntry i64) str)
+    (if (fx> pos (fx- data-end 62))
+      (res/Err "git: truncated index entry")
+      (let* ((flags (obj/be16-at raw (fx+ pos 60)))
+             (assume-valid (not (fx= (fxand flags 32768) 0)))
+             (extended (not (fx= (fxand flags 16384) 0)))
+             (stage (fxand (fxshr flags 12) 3))
+             (nlen-flag (fxand flags 4095)))
+        (cond
+          ((and extended (fx= version 2)) (res/Err "git: extended flag set in index v2"))
+          ((and extended (fx> pos (fx- data-end 64))) (res/Err "git: truncated index v3 extended flags"))
+          (t
+           (let* ((ext-flags (if extended (obj/be16-at raw (fx+ pos 62)) 0))
+                  (skip-wt (not (fx= (fxand ext-flags 16384) 0)))
+                  (intent-add (not (fx= (fxand ext-flags 8192) 0)))
+                  (name-start (if extended (fx+ pos 64) (fx+ pos 62)))
+                  (nul (bytes-find-byte-in raw name-start data-end 0)))
+             (if (fx< nul 0)
+               (res/Err "git: unterminated index entry pathname")
+               (let* ((actual-len (fx- nul name-start))
+                      (len-ok (if (fx< nlen-flag 4095)
+                                (fx= actual-len nlen-flag)
+                                (fx>= actual-len 4095)))
+                      (padded-len (fxand (fx+ (fx- nul pos) 8) -8))
+                      (next-pos (fx+ pos padded-len)))
+                 (cond
+                   ((not len-ok) (res/Err "git: index entry name length mismatch"))
+                   ((fx> next-pos data-end) (res/Err "git: truncated index entry padding"))
+                   ((not (check-nul-pad raw (fx+ nul 1) next-pos))
+                    (res/Err "git: non-zero index entry padding byte"))
+                   (t
+                    (let* ((mode (obj/be32-at raw (fx+ pos 24)))
+                           (ent (make-gitindexentry
+                                  (obj/be32-at raw pos)
+                                  (obj/be32-at raw (fx+ pos 4))
+                                  (obj/be32-at raw (fx+ pos 8))
+                                  (obj/be32-at raw (fx+ pos 12))
+                                  (obj/be32-at raw (fx+ pos 16))
+                                  (obj/be32-at raw (fx+ pos 20))
+                                  mode
+                                  (obj/tree-mode-format mode)
+                                  (obj/be32-at raw (fx+ pos 28))
+                                  (obj/be32-at raw (fx+ pos 32))
+                                  (obj/be32-at raw (fx+ pos 36))
+                                  (sub raw (fx+ pos 40) (fx+ pos 60))
+                                  flags stage assume-valid skip-wt intent-add
+                                  (sub raw name-start nul))))
+                      (res/Ok (cons ent next-pos)))))))))))))
+
+  ;; Parse left index entries sequentially from pos, returning (entries . post-entries-offset).
+  (def- parse-entries ((raw str) (version i64) (pos i64) (data-end i64) (left i64)
+                       (acc (list GitIndexEntry))) -> (res/Result (pair (list GitIndexEntry) i64) str)
+    (if (fx= left 0)
+      (res/Ok (cons (reverse acc) pos))
+      (match (parse-one-entry raw version pos data-end)
+        ((res/Err m) (res/Err m))
+        ((res/Ok pr) (parse-entries raw version (cdr pr) data-end (fx- left 1) (cons (car pr) acc))))))
+
+  ;; Parse a Git DIRC index v2 or v3 binary buffer under lim, verifying its trailing SHA-1 when enabled.
+  (def index-parse-with ((raw str) (lim obj/GitLimits)) -> (res/Result GitIndex str)
+    (let ((n (len raw))
+          (cl (obj/clamp-limits lim)))
+      (cond
+        ((fx< n 32) (res/Err "git: truncated index file"))
+        ((not (bytes-span-eq raw 0 "DIRC")) (res/Err "git: bad index magic"))
+        (t
+         (let ((ver (obj/be32-at raw 4))
+               (cnt (obj/be32-at raw 8))
+               (data-end (fx- n 20))
+               (sha (sub raw (fx- n 20) n)))
+           (cond
+             ((and (not (fx= ver 2)) (not (fx= ver 3))) (res/Err "git: unsupported index version"))
+             ((fx> cnt (obj/gitlimits-max-index-entries cl)) (res/Err "git: index exceeds max-index-entries"))
+             ((fx> cnt (fxshr (fx- data-end 12) 6)) (res/Err "git: index entry count exceeds file size"))
+             ((and (obj/gitlimits-verify-checksums cl)
+                   (not (equal (ch/sha1-span raw 0 data-end) sha)))
+              (res/Err "git: index sha1 checksum mismatch"))
+             (t
+              (match (parse-entries raw ver 12 data-end cnt nil)
+                ((res/Err m) (res/Err m))
+                ((res/Ok ep)
+                 (match (parse-extensions raw (cdr ep) data-end 0 nil)
+                   ((res/Err m) (res/Err m))
+                   ((res/Ok exts) (res/Ok (make-gitindex ver (car ep) cnt exts sha)))))))))))))
+
+  ;; Parse a Git DIRC index v2 or v3 binary buffer using default-limits.
+  (def index-parse ((raw str)) -> (res/Result GitIndex str)
+    (index-parse-with raw (obj/default-limits)))
+
+  ;; Scan entry list for an entry matching pathname path.
+  (def- find-entry-loop ((ents (list GitIndexEntry)) (path str)) -> (? GitIndexEntry)
+    (cond
+      ((null ents) nil)
+      ((equal (gitindexentry-name (car ents)) path) (car ents))
+      (t (find-entry-loop (cdr ents) path))))
+
+  ;; Look up a staged entry by exact pathname inside idx, returning nil if absent.
+  (def index-find-entry ((idx GitIndex) (path str)) -> (? GitIndexEntry)
+    (find-entry-loop (gitindex-entries idx) path)))

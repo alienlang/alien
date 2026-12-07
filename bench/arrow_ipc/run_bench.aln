@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/arrow_ipc/run_bench.aln -- interleaved Arrow IPC head-to-head: exp.arrow_ipc vs pyarrow (Arrow C++).
+;;; bench/arrow_ipc/run_bench.aln -- interleaved Arrow IPC head-to-head: arrow_ipc vs pyarrow (Arrow C++).
 ;;; Generates the ~100 MB benchmark files with pyarrow when missing, then alternates one Alien process and one
 ;;; pyarrow process per round for every case (read-file, read-bytes, pyarrow read-osfile and read-bytes-validate on UNCOMPRESSED,
 ;;; LZ4_FRAME and ZSTD files; write and write-lz4), all pinned to the same cores with taskset, and prints a Markdown
@@ -8,8 +8,8 @@
 ;;; Usage: build/alien-run bench/arrow_ipc/run_bench.aln [data-dir [rounds [iterations [cores]]]]
 ;;;        (defaults: /tmp/alien_arrow_ipc_bench, 3 rounds, 5 iterations, cores 8-15)
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; The value of key=... in a RESULT line, or "".
 (def- field-of ((line str) (key str)) -> str

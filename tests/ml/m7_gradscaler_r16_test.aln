@@ -4,10 +4,10 @@
 ;;;   while preserving pure-f64 scalers initialized outside binary32 range.
 ;;; Run: build/alien -O1 --lib-dir lib --file tests/ml/m7_gradscaler_r16_test.aln --run main
 
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.mixed_precision :as mp)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.mixed_precision :as mp)
 
 ;; Raise a descriptive error if cond-val is falsy.
 (def assert-true ((msg str) (cond-val any)) -> bool

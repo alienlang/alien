@@ -8,8 +8,8 @@
 ;;; alien-air-eval, and an -O1 vs -O2 microbenchmark prints the speedup.
 ;;; Usage: [COMPILER=...] [ALIEN=...] [EVAL=...] [IRV=...] [AIREVAL=...] ./tests/compiler/p13_slp_divsqrt_test.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Non-empty environment variable value or the fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec

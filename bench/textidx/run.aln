@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Single-core, interleaved benchmark for six implementations of the same text-index kernels.
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.bench :as bench)
-(import exp.sjson :as j)
+(import sh :as sh)
+(import str :as s)
+(import bench :as bench)
+(import sjson :as j)
 
 ;; Store the executable prefix and runtime invocation convention for each language.
 (struct Arm (name str) (argv (list str)) (alien bool))

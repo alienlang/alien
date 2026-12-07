@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Regenerate or compare the alien-lean extraction ChaChaGhashExtracted.lean of the live ChaCha20 quarter round
-;;; (lib/exp/crypto.aln) and the GHASH GF(2^128) carry-less multiply and GCM reduction (lib/exp/crypto_hpke.aln).
-(import exp.sh :as sh)
-(import exp.str :as s)
+;;; (lib/crypto.aln) and the GHASH GF(2^128) carry-less multiply and GCM reduction (lib/crypto_hpke.aln).
+(import sh :as sh)
+(import str :as s)
 
 ;; Destination shared with the verifier's crypto module registry.
 (def- lean-path () -> str "bench/verify/crypto/ChaChaGhashExtracted.lean")
@@ -16,7 +16,7 @@
        "ghash-reduce-word,ghash-mul-word"))
 
 ;; Sources sliced in order (neither module as a whole is inside the extractor's subset).
-(def- sources () -> (list str) (list "lib/exp/crypto.aln" "lib/exp/crypto_hpke.aln"))
+(def- sources () -> (list str) (list "lib/crypto.aln" "lib/crypto_hpke.aln"))
 
 ;; Declaration heads to slice: the shared macros and their scalar word roots.
 (def- heads () -> (list str)
@@ -59,7 +59,7 @@
          (expanded (sh/path-join dir "ChaChaGhash.expanded.aln"))
          (output (sh/path-join dir "ChaChaGhash.lean")))
     (if (not (and (fx> (len slice) 0) (sh/write-atomic input slice 384)))
-      (progn (print-err "[FAIL] cannot slice lib/exp/crypto.aln and lib/exp/crypto_hpke.aln") 1)
+      (progn (print-err "[FAIL] cannot slice lib/crypto.aln and lib/crypto_hpke.aln") 1)
       (let ((r1 (sh/exec-cmd (list alien "--expand-macros" "--file" input "--lib-dir" "lib" "--out" expanded) "")))
         (if (not (fx= (at r1 0) 0))
           (progn (print-err (cat "[FAIL] alien --expand-macros: " (at r1 1) (at r1 2))) 1)

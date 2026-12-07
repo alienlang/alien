@@ -13,8 +13,8 @@
           bin-arm-label native-bin-subtitle
           conc-collect-rows conc-wl-lower-badge conc-http-badge emit-conc-panel
           emit-ml-panel3-decode emit-ml-panel4-inf)
-  (import exp.str :as s)
-  (import exp.sjson :as j)
+  (import str :as s)
+  (import sjson :as j)
   (import bench_docs_common)
 
   ;; ===========================================================================

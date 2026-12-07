@@ -1,5 +1,5 @@
 ;; regress: modes=o1,o2,gc64k,eval,a64
-;; A module macro whose template is built from quoted lists (the exp.flac_frame shape) generates top-level functions
+;; A module macro whose template is built from quoted lists (the flac_frame shape) generates top-level functions
 ;; that call the module's hand-written `-> !i64-vec` helper. The expansion site resolves those free names to the
 ;; module's own functions, so the helper keeps its unique result (in-place updates, 1024 bumps of one 64-slot vector)
 ;; instead of an unbound name the uniqueness pass reported as "return must be unique". Binders and quoted data keep

@@ -6,14 +6,14 @@
 ;;; Run: build/alien --lib-dir lib --file tests/db/w7_bugswarm_c3_test.aln --run main -O2 --caps all
 
 (import result :as res)
-(import exp.sh :as sh)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.ssi :as ssi)
-(import exp.db.fts :as fts)
-(import exp.db.jsonb :as jb)
-(import exp.db.jsonb_gin :as jg)
-(import exp.db.acr_mtls :as mtls)
+(import sh :as sh)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.ssi :as ssi)
+(import db.fts :as fts)
+(import db.jsonb :as jb)
+(import db.jsonb_gin :as jg)
+(import db.acr_mtls :as mtls)
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Assertion, PRNG & Scratch-Dir Helpers
@@ -354,8 +354,8 @@
   (cat
     "(import result :as res)\n"
     "(import acr_raft :as raft)\n"
-    "(import exp.db.acr_elastic :as el)\n"
-    "(import exp.db.acr_cdc_durable :as cdc)\n"
+    "(import db.acr_elastic :as el)\n"
+    "(import db.acr_cdc_durable :as cdc)\n"
     "(def- assert! ((c bool) (msg str)) -> bool !io (if c t (error (cat \"FAIL: \" msg))))\n"
     "(def- wait-idle ((cl el/ElasticCluster) (tries i64)) -> bool !actors\n"
     "  (if (fx<= tries 0) nil\n"
@@ -435,7 +435,7 @@
 ;; Generate standalone Alien driver for embed_reactive (requires --link-exe due to export-c).
 (def- reactive-driver-src () -> str
   (cat
-    "(import exp.db.embed_reactive :as react)\n"
+    "(import db.embed_reactive :as react)\n"
     "(def- assert! ((c bool) (msg str)) -> bool !io (if c t (error (cat \"FAIL: \" msg))))\n"
     "(def- prng-next ((seed i64)) -> i64\n"
     "  (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))\n"

@@ -24,8 +24,8 @@
           ml-fmt-ms-num ml-fmt-ms ml-fmt-mib ml-fmt-kib ml-fmt-x ml-fmt-x2 ml-fmt-tps
           ml-pairs-ratios ml-fmt-pct-range ml-fmt-ratio-range ml-fmt-ratio-range-2
           ml-p2-tally-loop)
-  (import exp.str :as s)
-  (import exp.sjson :as j)
+  (import str :as s)
+  (import sjson :as j)
 
   ;; ===========================================================================
   ;; Palette, Typography & Unicode Constants

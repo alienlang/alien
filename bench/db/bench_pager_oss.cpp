@@ -1,6 +1,6 @@
 /*
  * bench/db/bench_pager_oss.cpp
- * Larger-than-pool OLTP baselines for bench/db/bench_pager_alndb.aln (exp.db.pager, 16 MiB buffer pool).
+ * Larger-than-pool OLTP baselines for bench/db/bench_pager_alndb.aln (db.pager, 16 MiB buffer pool).
  *
  * The same 1,000,000 (i64 key, i64 value) rows, load order, probe keys and checksums as the Alien benchmark:
  *   load    1,000,000 inserts in a scattered key order, one commit per 10,000
@@ -12,7 +12,7 @@
  *   SQLite3   rowid B-tree (k INTEGER PRIMARY KEY), 4 KiB pages, cache_size = 16 MiB, WAL, synchronous=OFF
  *   LMDB      mmap B+tree, MDB_NOSYNC | MDB_NOMETASYNC (no private pool: the OS page cache holds the whole map)
  *   RocksDB   LSM, 16 MiB LRU block cache, 16 MiB memtable, no compression, WAL with sync=false
- * None of them fsyncs a commit, matching exp.db.pager opened with sync 0 (every commit is one OS write).
+ * None of them fsyncs a commit, matching db.pager opened with sync 0 (every commit is one OS write).
  *
  * Build (enable available engines via -DHAVE_*):
  *   g++ -O3 -std=c++17 -pthread -DHAVE_SQLITE3 -DHAVE_LMDB -DHAVE_ROCKSDB \

@@ -1,12 +1,12 @@
 # Parquet and Snappy fixtures
 
-Small files used by `tests/exp_parquet_test.aln`, `tests/exp_snappy_test.aln` and the mutation harness
-`tests/exp_parquet_fuzz_test.aln` (as seeds). Every `.parquet` file was written by pyarrow 21.0.0 from
+Small files used by `tests/parquet_test.aln`, `tests/snappy_test.aln` and the mutation harness
+`tests/parquet_fuzz_test.aln` (as seeds). Every `.parquet` file was written by pyarrow 21.0.0 from
 deterministic synthetic data (the table builders of the reference program embedded in
-`tests/exp_parquet_oracle_test.aln`, 48 rows, random null pattern where columns are optional). Each `.expected`
+`tests/parquet_oracle_test.aln`, 48 rows, random null pattern where columns are optional). Each `.expected`
 file is the canonical dump of its `.parquet` file produced by that program's `dump` mode from pyarrow's decoding:
 one `G <group> L <leaf> <path> N <entries>` header per column chunk, then one `<rep> <def> <value>` line per level
-entry (the format of `exp.parquet_dump`).
+entry (the format of `parquet_dump`).
 
 | File | Content | Writer options |
 | --- | --- | --- |

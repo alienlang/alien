@@ -3,7 +3,7 @@
 ;;;        <bin> --call main -- <mode: 1c|8c> <workload: all|gauss|canny|lanczos|cc_harris> <reps>
 
 (import result :as res)
-(import exp.vision :as vis)
+(import vision :as vis)
 
 ;; Unwraps Ok GrayImg or raises.
 (def- ok-gray ((r (res/Result vis/GrayImg str))) -> vis/GrayImg

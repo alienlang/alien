@@ -1,12 +1,12 @@
 ;;; tests/dw/dw_w6d_r58_spill_test.aln -- Wave 6D Round-58 spill codec regressions: ALNSP1 files whose CRC-valid u64
 ;;; row count lies outside the 61-bit fixnum range (bytes-u64-at returns a BigInt there, and both decoders' fx
 ;;; comparison raised instead of failing closed) and a direct dw-spill-encode-kv past the 4,194,302-row cap (raised on
-;;; the 64 MiB string cap instead of returning DwErr). Default capabilities (exp.dw.exec_spill also writes files);
+;;; the 64 MiB string cap instead of returning DwErr). Default capabilities (dw.exec_spill also writes files);
 ;;; main returns its marker.
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.format :as fmt)
-(import exp.dw.exec_spill :as sp)
+(import dw.schema :as s)
+(import dw.format :as fmt)
+(import dw.exec_spill :as sp)
 
 ;; ---------------------------------------------------------------------------
 ;; Spill codec row counts

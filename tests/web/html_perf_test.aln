@@ -1,4 +1,4 @@
-;;; tests/web/html_perf_test.aln -- Bit-exact equivalence suite for the fast exp.web.html escapers, URL gate,
+;;; tests/web/html_perf_test.aln -- Bit-exact equivalence suite for the fast web.html escapers, URL gate,
 ;;; streaming SafeHtmlBuilder, direct-streaming table page renderer and part-by-part SafeHtml streaming
 ;;; Run with:
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/html_perf_test.aln --run main
@@ -7,7 +7,7 @@
 ;;; Every fast path is compared against byte-at-a-time reference escapers defined here, against the HtmlNode tree
 ;;; renderer, and against the unchanged html-safe-url allowlist. main returns 42 when every check passes.
 
-(import exp.web.html :as wh)
+(import web.html :as wh)
 
 ;; Fail loudly with a descriptive message if ok is nil.
 (def- chk ((label str) (ok bool)) -> bool

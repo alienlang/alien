@@ -1,0 +1,418 @@
+;;; parquet_write: a minimal, pure Parquet writer for flat schemas. Each column is REQUIRED or OPTIONAL with
+;;; PLAIN values, RLE definition levels and one V1 data page per column chunk, UNCOMPRESSED, SNAPPY, LZ4 (Hadoop
+;;; framing) or LZ4_RAW, with min/max/null-count statistics and TYPE_ORDER column orders. The output is a complete
+;;; file string; writing it to disk is the caller's job.
+(module parquet_write
+  (import result :as r)
+  (import thrift_compact :as tc)
+  (import columnar_wire :as w)
+  (import parquet_bits :as b)
+  (import parquet_meta :as m)
+  (import parquet :as pq)
+  (import snappy :as snappy)
+  (import lz4 :as lz4)
+  (export WColumn ColData Bools Int32s Int64s Floats Doubles Strings Fixed
+          bool-column int32-column int64-column float-column double-column string-column binary-column fixed-column
+          write)
+
+  ;; Column values in physical form; Strings carries a UTF-8 flag that adds the STRING annotation.
+  (data ColData
+    (Bools (items (vec bool)))
+    (Int32s (items i64-vec))
+    (Int64s (items i64-vec))
+    (Floats (items f64-vec))
+    (Doubles (items f64-vec))
+    (Strings (items (vec str)) (utf8 bool))
+    (Fixed (width i64) (items (vec str))))
+
+  ;; A named column; validity nil means REQUIRED, otherwise one flag per row (nil marks a null) and OPTIONAL.
+  ;; Values are given for every row; the value at a null row is ignored.
+  (struct WColumn (name str) (data ColData) (valid (? (vec bool))))
+
+  ;; Converts an optional validity list to a vector for constant-time row access.
+  (def- valid-vec ((v (? (list bool)))) -> (? (vec bool)) (if (null v) nil (apply vec v)))
+
+  ;; A BOOLEAN column.
+  (def bool-column ((name str) (xs (list bool)) (valid (? (list bool)))) -> WColumn
+    (make-wcolumn name (Bools (apply vec xs)) (valid-vec valid)))
+
+  ;; An INT32 column (values must fit in 32 bits).
+  (def int32-column ((name str) (xs i64-vec) (valid (? (list bool)))) -> WColumn
+    (make-wcolumn name (Int32s xs) (valid-vec valid)))
+
+  ;; An INT64 column.
+  (def int64-column ((name str) (xs i64-vec) (valid (? (list bool)))) -> WColumn
+    (make-wcolumn name (Int64s xs) (valid-vec valid)))
+
+  ;; A FLOAT column; each double is rounded to the nearest single (ties to even), as a C float cast does.
+  (def float-column ((name str) (xs f64-vec) (valid (? (list bool)))) -> WColumn
+    (make-wcolumn name (Floats xs) (valid-vec valid)))
+
+  ;; A DOUBLE column.
+  (def double-column ((name str) (xs f64-vec) (valid (? (list bool)))) -> WColumn
+    (make-wcolumn name (Doubles xs) (valid-vec valid)))
+
+  ;; A UTF-8 string column (BYTE_ARRAY with the STRING logical type).
+  (def string-column ((name str) (xs (list str)) (valid (? (list bool)))) -> WColumn
+    (make-wcolumn name (Strings (apply vec xs) t) (valid-vec valid)))
+
+  ;; An opaque BYTE_ARRAY column.
+  (def binary-column ((name str) (xs (list str)) (valid (? (list bool)))) -> WColumn
+    (make-wcolumn name (Strings (apply vec xs) nil) (valid-vec valid)))
+
+  ;; A FIXED_LEN_BYTE_ARRAY column; every value must have exactly width bytes.
+  (def fixed-column ((name str) (width i64) (xs (list str)) (valid (? (list bool)))) -> WColumn
+    (make-wcolumn name (Fixed width (apply vec xs)) (valid-vec valid)))
+
+  ;; Physical type code of a column.
+  (def- physical ((d ColData)) -> i64
+    (match d ((Bools _x) 0) ((Int32s _x) 1) ((Int64s _x) 2) ((Floats _x) 4) ((Doubles _x) 5) ((Strings _x _u) 6) ((Fixed _w _x) 7)))
+
+  ;; Number of rows a column holds.
+  (def- rows-of ((d ColData)) -> i64
+    (match d ((Bools x) (len x)) ((Int32s x) (len x)) ((Int64s x) (len x)) ((Floats x) (len x)) ((Doubles x) (len x))
+      ((Strings x _u) (len x)) ((Fixed _w x) (len x))))
+
+  ;; True when row i is present.
+  (def- valid? ((v (? (vec bool))) (i i64)) -> bool (or (null v) (at v i)))
+
+  ;; Rounds a nonnegative integer below 2^53 right by k bits, ties to even (any shift past 53 bits rounds to 0, and
+  ;; staying below 61 keeps 2^k a positive fixnum).
+  (def- round-shift ((m int) (k i64)) -> int
+    (if (fx> k 53) 0
+      (let* ((d (fxshl 1 k)) (q (/ m d)) (r (- m (* q d))) (half (/ d 2)))
+        (if (or (> r half) (and (= r half) (= (mod q 2) 1))) (+ q 1) q))))
+
+  ;; IEEE single bits of the double nearest-even to x: NaN becomes the canonical quiet NaN, magnitudes past the
+  ;; single range become infinities and tiny values become subnormals or signed zero, as a C float cast does.
+  (def- f32-bits ((x f64) (tab f64-vec)) -> int
+    (if (not (f64= x x)) 2143289344
+      (let* ((b (pq/double-bits x tab)) (u (if (< b 0) (+ b 18446744073709551616) b)) (sign (if (< b 0) 2147483648 0))
+             (e (mod (/ u 4503599627370496) 2048)) (m (+ (mod u 4503599627370496) 4503599627370496)))
+        (cond
+          ((= e 2047) (+ sign 2139095040))
+          ((= e 0) sign)
+          (t (let ((bits (if (> e 896) (+ (* (- e 897) 8388608) (round-shift m 29)) (round-shift m (- 926 e)))))
+               (+ sign (if (> bits 2139095040) 2139095040 bits))))))))
+
+  ;; PLAIN bytes of row i (only called for present rows of non-boolean columns).
+  (def- plain-value ((d ColData) (i i64) (tab f64-vec)) -> str
+    (match d
+      ((Int32s x) (bytes-u32 (i64-vec-ref x i)))
+      ((Int64s x) (bytes-u64 (i64-vec-ref x i)))
+      ((Floats x) (bytes-u32 (f32-bits (f64-vec-ref x i) tab)))
+      ((Doubles x) (bytes-u64 (pq/double-bits (f64-vec-ref x i) tab)))
+      ((Strings x _u) (let ((v (at x i))) (cat (bytes-u32 (len v)) v)))
+      ((Fixed _w x) (at x i))
+      (_ "")))
+
+  ;; Appends PLAIN INT32 values for rows [i, stop) directly into !strbuf (zero per-row string allocation).
+  (def- write-i32s ((xs i64-vec) (v (? (vec bool))) (i i64) (stop i64) (b !strbuf)) -> !strbuf
+    (cond ((fx>= i stop) b)
+          ((valid? v i) (write-i32s xs v (fx+ i 1) stop (strbuf-push-u32! b (i64-vec-ref xs i))))
+          (t (write-i32s xs v (fx+ i 1) stop b))))
+
+  ;; Appends PLAIN INT64 values for rows [i, stop) directly into !strbuf.
+  (def- write-i64s ((xs i64-vec) (v (? (vec bool))) (i i64) (stop i64) (b !strbuf)) -> !strbuf
+    (cond ((fx>= i stop) b)
+          ((valid? v i) (write-i64s xs v (fx+ i 1) stop (strbuf-push-u64! b (i64-vec-ref xs i))))
+          (t (write-i64s xs v (fx+ i 1) stop b))))
+
+  ;; Appends PLAIN FLOAT values for rows [i, stop) directly into !strbuf (canonical NaN, round-to-nearest-even).
+  (def- write-f32s ((xs f64-vec) (v (? (vec bool))) (i i64) (stop i64) (b !strbuf)) -> !strbuf
+    (cond ((fx>= i stop) b)
+          ((valid? v i)
+           (let ((x (f64-vec-ref xs i)))
+             (write-f32s xs v (fx+ i 1) stop (if (f64= x x) (strbuf-push-f32! b x) (strbuf-push-u32! b 2143289344)))))
+          (t (write-f32s xs v (fx+ i 1) stop b))))
+
+  ;; Appends PLAIN DOUBLE values for rows [i, stop) directly into !strbuf (canonical NaN).
+  (def- write-f64s ((xs f64-vec) (v (? (vec bool))) (i i64) (stop i64) (b !strbuf)) -> !strbuf
+    (cond ((fx>= i stop) b)
+          ((valid? v i)
+           (let ((x (f64-vec-ref xs i)))
+             (write-f64s xs v (fx+ i 1) stop (if (f64= x x) (strbuf-push-f64! b x) (strbuf-push-u64! b 9221120237041090560)))))
+          (t (write-f64s xs v (fx+ i 1) stop b))))
+
+  ;; Appends PLAIN BYTE_ARRAY values (u32 length + bytes) for rows [i, stop) directly into !strbuf.
+  (def- write-strs ((xs (vec str)) (v (? (vec bool))) (i i64) (stop i64) (b !strbuf)) -> !strbuf
+    (cond ((fx>= i stop) b)
+          ((valid? v i)
+           (let ((s (at xs i)))
+             (write-strs xs v (fx+ i 1) stop (strbuf-push-str! (strbuf-push-u32! b (len s)) s))))
+          (t (write-strs xs v (fx+ i 1) stop b))))
+
+  ;; Appends PLAIN FIXED_LEN_BYTE_ARRAY values for rows [i, stop) directly into !strbuf.
+  (def- write-fixed ((xs (vec str)) (v (? (vec bool))) (i i64) (stop i64) (b !strbuf)) -> !strbuf
+    (cond ((fx>= i stop) b)
+          ((valid? v i) (write-fixed xs v (fx+ i 1) stop (strbuf-push-str! b (at xs i))))
+          (t (write-fixed xs v (fx+ i 1) stop b))))
+
+  ;; Packs present booleans LSB first directly into !strbuf.
+  (def- pack-bools ((xs (vec bool)) (v (? (vec bool))) (i i64) (stop i64) (k i64) (cur i64) (b !strbuf)) -> !strbuf
+    (cond ((fx>= i stop) (if (fx= (fxand k 7) 0) b (strbuf-push-byte! b cur)))
+          ((not (valid? v i)) (pack-bools xs v (fx+ i 1) stop k cur b))
+          (t (let ((c2 (if (at xs i) (fxor cur (fxshl 1 (fxand k 7))) cur)))
+               (if (fx= (fxand k 7) 7) (pack-bools xs v (fx+ i 1) stop (fx+ k 1) 0 (strbuf-push-byte! b c2))
+                 (pack-bools xs v (fx+ i 1) stop (fx+ k 1) c2 b))))))
+
+  ;; Appends PLAIN column values for rows [lo, hi) into pre-sized !strbuf b.
+  (def- write-plain ((d ColData) (v (? (vec bool))) (lo i64) (hi i64) (b !strbuf)) -> !strbuf
+    (match d
+      ((Bools xs) (pack-bools xs v lo hi 0 0 b))
+      ((Int32s xs) (write-i32s xs v lo hi b))
+      ((Int64s xs) (write-i64s xs v lo hi b))
+      ((Floats xs) (write-f32s xs v lo hi b))
+      ((Doubles xs) (write-f64s xs v lo hi b))
+      ((Strings xs _u) (write-strs xs v lo hi b))
+      ((Fixed _w xs) (write-fixed xs v lo hi b))))
+
+  ;; Definition levels for rows [i, stop): 1 for present, 0 for null.
+  (def- def-levels ((v (vec bool)) (i i64) (stop i64) (out !i64-vec)) -> !i64-vec
+    (if (fx= i stop) out (def-levels v (fx+ i 1) stop (i64-vec-set out (fx- i (fx- stop (len out))) (if (at v i) 1 0)))))
+
+  ;; Compares two present values of a column in the order Parquet statistics use (signed integers, IEEE floats
+  ;; without NaN, unsigned bytes).
+  (def- less? ((d ColData) (a i64) (c i64)) -> bool
+    (match d
+      ((Bools x) (and (not (at x a)) (at x c)))
+      ((Int32s x) (< (i64-vec-ref x a) (i64-vec-ref x c)))
+      ((Int64s x) (< (i64-vec-ref x a) (i64-vec-ref x c)))
+      ((Floats x) (f64< (f64-vec-ref x a) (f64-vec-ref x c)))
+      ((Doubles x) (f64< (f64-vec-ref x a) (f64-vec-ref x c)))
+      ((Strings x _u) (bytes-less? (at x a) (at x c) 0))
+      ((Fixed _w x) (bytes-less? (at x a) (at x c) 0))))
+
+  ;; Unsigned lexicographic byte comparison.
+  (def- bytes-less? ((a str) (c str) (i i64)) -> bool
+    (cond ((fx= i (len a)) (fx< i (len c))) ((fx= i (len c)) nil)
+          ((fx< (byte a i) (byte c i)) t) ((fx> (byte a i) (byte c i)) nil)
+          (t (bytes-less? a c (fx+ i 1)))))
+
+  ;; True when row i is a NaN float, which statistics skip.
+  (def- nan-row? ((d ColData) (i i64)) -> bool
+    (match d ((Floats x) (not (f64= (f64-vec-ref x i) (f64-vec-ref x i))))
+      ((Doubles x) (not (f64= (f64-vec-ref x i) (f64-vec-ref x i)))) (_ nil)))
+
+  ;; Finds the indices of the minimum and maximum present values in [i, stop), or (-1 . -1).
+  (def- min-max ((d ColData) (v (? (vec bool))) (i i64) (stop i64) (lo i64) (hi i64)) -> (pair i64 i64)
+    (cond ((fx= i stop) (cons lo hi))
+          ((or (not (valid? v i)) (nan-row? d i)) (min-max d v (fx+ i 1) stop lo hi))
+          (t (min-max d v (fx+ i 1) stop (if (or (fx< lo 0) (less? d i lo)) i lo) (if (or (fx< hi 0) (less? d hi i)) i hi)))))
+
+  ;; PLAIN statistics bytes of a single row (booleans as one byte, byte arrays without length prefix). A zero float
+  ;; bound is written as -0.0 for a minimum and +0.0 for a maximum (after FLOAT rounding), as the Parquet
+  ;; specification requires, since IEEE order does not distinguish the two zeros.
+  (def- stat-bytes ((d ColData) (i i64) (tab f64-vec) (is-min bool)) -> str
+    (match d
+      ((Bools x) (bytes-byte (if (at x i) 1 0)))
+      ((Strings x _u) (at x i))
+      ((Floats x) (let ((b (f32-bits (f64-vec-ref x i) tab)))
+                    (bytes-u32 (if (or (= b 0) (= b 2147483648)) (if is-min 2147483648 0) b))))
+      ((Doubles x) (if (f64= (f64-vec-ref x i) 0.0) (bytes-u64 (if is-min -9223372036854775808 0)) (plain-value d i tab)))
+      (_ (plain-value d i tab))))
+
+  ;; Counts nulls in [i, stop).
+  (def- null-count ((v (? (vec bool))) (i i64) (stop i64) (acc i64)) -> i64
+    (if (or (null v) (fx= i stop)) acc (null-count v (fx+ i 1) stop (if (at v i) acc (fx+ acc 1)))))
+
+  ;; A Thrift i32 value.
+  (def- i32f ((x int)) -> tc/Compact (tc/Number 5 x))
+
+  ;; A Thrift i64 value.
+  (def- i64f ((x int)) -> tc/Compact (tc/Number 6 x))
+
+  ;; Builds a Thrift struct from (id . value) pairs.
+  (def- fields ((xs (list (pair i64 tc/Compact))) (acc (map i64 tc/Compact))) -> tc/Compact
+    (if (null xs) (tc/Fields acc) (fields (cdr xs) (put acc (car (car xs)) (cdr (car xs))))))
+
+  ;; PLAIN size of present rows in [i, stop), stopping early once it passes the string limit.
+  (def- values-size ((d ColData) (v (? (vec bool))) (i i64) (stop i64) (k i64) (acc i64)) -> i64
+    (cond
+      ((fx> acc (w/string-limit)) acc)
+      ((fx= i stop) (match d ((Bools _x) (fxshr (fx+ k 7) 3)) (_ acc)))
+      ((not (valid? v i)) (values-size d v (fx+ i 1) stop k acc))
+      (t (values-size d v (fx+ i 1) stop (fx+ k 1)
+                      (fx+ acc (match d ((Int32s _x) 4) ((Floats _x) 4) ((Int64s _x) 8) ((Doubles _x) 8)
+                                 ((Strings x _u) (fx+ 4 (len (at x i)))) ((Fixed wd _x) wd) (_ 0)))))))
+
+  ;; Precomputes per-column NaN-free flag once via AVX2 f64-vec-sum so multi-row-group DOUBLE writes stay O(N).
+  (def- col-nan-free ((cs (list WColumn)) (acc (list bool))) -> (list bool)
+    (if (null cs) (reverse acc)
+      (let* ((c (car cs))
+             (nf (and (null (wcolumn-valid c))
+                      (match (wcolumn-data c) ((Doubles xs) (let ((s (f64-vec-sum xs))) (f64= s s))) (_ nil)))))
+        (col-nan-free (cdr cs) (cons nf acc)))))
+
+  ;; Prepends elements of xs in reverse order onto acc (O(|xs|), paired with final reverse to avoid O(groups^2) append).
+  (def- rev-prepend ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (rev-prepend (cdr xs) (cons (car xs) acc))))
+
+  ;; Encodes the page body of rows [lo, hi): optional definition levels (4-byte length + hybrid), then values. The
+  ;; exact size is checked against the string limit before any value bytes are built; nf marks NaN-free required Doubles.
+  (def- page-body ((c WColumn) (nf bool) (lo i64) (hi i64) (tab f64-vec)) -> (r/Result str str)
+    (let* ((d (wcolumn-data c)) (v (wcolumn-valid c)) (cnt (fx- hi lo))
+           (rle (if (null v) "" (b/hybrid-encode (def-levels v lo hi (i64-vec-make cnt 0)) 1)))
+           (llen (if (null v) 0 (fx+ 4 (len rle))))
+           (vsz (if (null v)
+                  (match d
+                    ((Bools _x) (fxshr (fx+ cnt 7) 3)) ((Int32s _x) (fxshl cnt 2)) ((Floats _x) (fxshl cnt 2))
+                    ((Int64s _x) (fxshl cnt 3)) ((Doubles _x) (fxshl cnt 3))
+                    ((Fixed wd _x) (if (and (fx> cnt 0) (fx> wd (fx/ (w/string-limit) cnt))) (fx+ (w/string-limit) 1) (fx* cnt wd)))
+                    (_ (values-size d v lo hi 0 0)))
+                  (values-size d v lo hi 0 0)))
+           (tot (fx+ llen vsz)))
+      (cond
+        ((fx> tot (w/string-limit)) (r/Err (w/string-limit-error)))
+        ((and (null v) (match d ((Int64s _xs) t) (_ nil)))
+         (match d ((Int64s xs) (r/Ok (bytes-from-tvec xs lo cnt))) (_ (r/Ok ""))))
+        ((and nf (match d ((Doubles _xs) t) (_ nil)))
+         (match d ((Doubles xs) (r/Ok (bytes-from-tvec xs lo cnt))) (_ (r/Ok ""))))
+        (t (let* (((b0 !strbuf) (strbuf-new tot))
+                  ((b1 !strbuf) (if (null v) b0 (strbuf-push-str! (strbuf-push-u32! b0 (len rle)) rle))))
+             (r/Ok (strbuf-to-str (write-plain d v lo hi b1))))))))
+
+  ;; Column chunk statistics for rows [lo, hi).
+  (def- chunk-stats ((c WColumn) (lo i64) (hi i64) (tab f64-vec)) -> tc/Compact
+    (let* ((d (wcolumn-data c)) (mm (min-max d (wcolumn-valid c) lo hi -1 -1))
+           (nc (list (cons 3 (i64f (null-count (wcolumn-valid c) lo hi 0))))))
+      (fields (if (fx< (car mm) 0) nc
+                (cons (cons 6 (tc/Binary (stat-bytes d (car mm) tab t))) (cons (cons 5 (tc/Binary (stat-bytes d (cdr mm) tab nil))) nc)))
+              (map))))
+
+  ;; Big-endian u32 bytes (the Hadoop LZ4 frame header fields).
+  (def- be32 ((x i64)) -> str
+    (cat (bytes-byte (fxand (fxshr x 24) 255)) (bytes-byte (fxand (fxshr x 16) 255)) (bytes-byte (fxand (fxshr x 8) 255))
+         (bytes-byte (fxand x 255))))
+
+  ;; Compresses a page body: 0 stores it, 1 is raw Snappy, 5 is LZ4 in Hadoop framing (one block behind big-endian
+  ;; uncompressed and compressed sizes, as Arrow writes the LZ4 codec), 7 is one raw LZ4 block (LZ4_RAW).
+  (def- pack ((body str) (codec i64)) -> (r/Result str str)
+    (case codec
+      ((1) (snappy/compress body))
+      ((5) (match (lz4/block-compress body)
+             ((r/Ok z) (if (fx> (fx+ 8 (len z)) (w/string-limit)) (r/Err (w/string-limit-error))
+                         (r/Ok (cat (be32 (len body)) (be32 (len z)) z))))
+             ((r/Err e) (r/Err e))))
+      ((7) (lz4/block-compress body))
+      (else (r/Ok body))))
+
+  ;; One encoded column chunk: its bytes, ColumnChunk metadata and uncompressed size (header plus page body).
+  (struct Encoded (bytes str) (meta tc/Compact) (raw i64))
+
+  ;; Encodes one column chunk at file offset off.
+  (def- chunk ((c WColumn) (nf bool) (lo i64) (hi i64) (codec i64) (off i64) (tab f64-vec)) -> (r/Result Encoded str)
+    (match (page-body c nf lo hi tab)
+      ((r/Err e) (r/Err e))
+      ((r/Ok body) (chunk-of-body c lo hi codec off tab body))))
+
+  ;; Compresses a page body and wraps it in its page header and ColumnChunk metadata.
+  (def- chunk-of-body ((c WColumn) (lo i64) (hi i64) (codec i64) (off i64) (tab f64-vec) (body str)) -> (r/Result Encoded str)
+    (let ((packed (pack body codec)))
+      (match packed
+        ((r/Err e) (r/Err e))
+        ((r/Ok z)
+         (let* ((dph (fields (list (cons 1 (i32f (fx- hi lo))) (cons 2 (i32f 0)) (cons 3 (i32f 3)) (cons 4 (i32f 3))) (map)))
+                (ph (tc/encode (fields (list (cons 1 (i32f 0)) (cons 2 (i32f (len body))) (cons 3 (i32f (len z))) (cons 5 dph)) (map)))))
+           (match ph
+             ((r/Err e) (r/Err e))
+             ((r/Ok h)
+              (if (fx> (fx+ (len h) (len z)) (w/string-limit)) (r/Err (w/string-limit-error))
+                (let* ((bytes (cat h z)) (d (wcolumn-data c))
+                       (meta (fields (list (cons 1 (i32f (physical d)))
+                                           (cons 2 (tc/Seq 9 5 (list (i32f 0) (i32f 3))))
+                                           (cons 3 (tc/Seq 9 8 (list (tc/Binary (wcolumn-name c)))))
+                                           (cons 4 (i32f codec)) (cons 5 (i64f (fx- hi lo)))
+                                           (cons 6 (i64f (fx+ (len h) (len body)))) (cons 7 (i64f (len bytes)))
+                                           (cons 9 (i64f off)) (cons 12 (chunk-stats c lo hi tab)))
+                                     (map))))
+                  (r/Ok (make-encoded bytes (fields (list (cons 2 (i64f off)) (cons 3 meta)) (map)) (fx+ (len h) (len body)))))))))))))
+
+  ;; The chunks of one row group: their bytes and metadata in order and their total uncompressed size.
+  (struct GroupOut (parts (list str)) (metas (list tc/Compact)) (raw i64))
+
+  ;; Encodes the chunks of one row group starting at file offset off.
+  (def- group-chunks ((cs (list WColumn)) (nfs (list bool)) (lo i64) (hi i64) (codec i64) (off i64) (tab f64-vec)
+                      (parts (list str)) (metas (list tc/Compact)) (raw i64)) -> (r/Result GroupOut str)
+    (if (null cs) (r/Ok (make-groupout (reverse parts) (reverse metas) raw))
+      (match (chunk (car cs) (car nfs) lo hi codec off tab)
+        ((r/Err e) (r/Err e))
+        ((r/Ok x) (group-chunks (cdr cs) (cdr nfs) lo hi codec (fx+ off (len (encoded-bytes x))) tab
+                                (cons (encoded-bytes x) parts) (cons (encoded-meta x) metas) (fx+ raw (encoded-raw x)))))))
+
+  ;; Sums the byte lengths of a list of strings.
+  (def- total-len ((xs (list str)) (acc i64)) -> i64 (if (null xs) acc (total-len (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Encodes all row groups of at most per rows each.
+  (def- groups ((cs (list WColumn)) (nfs (list bool)) (lo i64) (n i64) (per i64) (codec i64) (off i64) (tab f64-vec)
+                (parts (list str)) (gs (list tc/Compact))) -> (r/Result (pair (list str) (list tc/Compact)) str)
+    (if (and (fx>= lo n) (or (fx> n 0) (not (null gs)))) (r/Ok (cons (reverse parts) (reverse gs)))
+      (let ((hi (if (fx> (fx+ lo per) n) n (fx+ lo per))))
+        (match (group-chunks cs nfs lo hi codec off tab nil nil 0)
+          ((r/Err e) (r/Err e))
+          ((r/Ok x) (let ((size (total-len (groupout-parts x) 0)))
+                      (groups cs nfs hi n per codec (fx+ off size) tab (rev-prepend (groupout-parts x) parts)
+                              (cons (fields (list (cons 1 (tc/Seq 9 12 (groupout-metas x))) (cons 2 (i64f (groupout-raw x)))
+                                                  (cons 3 (i64f (fx- hi lo))) (cons 5 (i64f off)) (cons 6 (i64f size)))
+                                            (map))
+                                    gs))))))))
+
+  ;; One leaf schema element.
+  (def- element ((c WColumn)) -> tc/Compact
+    (let* ((d (wcolumn-data c))
+           (base (list (cons 1 (i32f (physical d))) (cons 3 (i32f (if (null (wcolumn-valid c)) 0 1)))
+                       (cons 4 (tc/Binary (wcolumn-name c)))))
+           (extra (match d
+                    ((Strings _x u) (if u (list (cons 6 (i32f 0)) (cons 10 (fields (list (cons 1 (fields nil (map)))) (map)))) nil))
+                    ((Fixed wd _x) (list (cons 2 (i32f wd))))
+                    (_ nil))))
+      (fields (append base extra) (map))))
+
+  ;; Checks names, row counts, validity lengths and fixed widths before encoding anything.
+  (def- columns-ok? ((cs (list WColumn)) (n i64) (names (map str bool))) -> bool
+    (or (null cs)
+        (let* ((c (car cs)) (d (wcolumn-data c)) (v (wcolumn-valid c)))
+          (and (fx> (len (wcolumn-name c)) 0) (fx<= (len (wcolumn-name c)) 65536) (not (has names (wcolumn-name c))) (fx= (rows-of d) n)
+               (or (null v) (fx= (len v) n))
+               (match d ((Fixed wd xs) (and (fx> wd 0) (fx<= wd (w/string-limit)) (widths-ok? xs v wd 0))) ((Int32s xs) (int32s-ok? xs v 0)) (_ t))
+               (columns-ok? (cdr cs) n (put names (wcolumn-name c) t))))))
+
+  ;; Every present fixed-width value has the declared width (placeholders at null rows are ignored).
+  (def- widths-ok? ((xs (vec str)) (v (? (vec bool))) (wd i64) (i i64)) -> bool
+    (or (fx= i (len xs)) (and (or (not (valid? v i)) (fx= (len (at xs i)) wd)) (widths-ok? xs v wd (fx+ i 1)))))
+
+  ;; Every present INT32 value fits in 32 bits (placeholders at null rows are ignored).
+  (def- int32s-ok? ((xs i64-vec) (v (? (vec bool))) (i i64)) -> bool
+    (or (fx= i (len xs))
+        (and (or (not (valid? v i)) (and (>= (i64-vec-ref xs i) -2147483648) (<= (i64-vec-ref xs i) 2147483647)))
+             (int32s-ok? xs v (fx+ i 1)))))
+
+  ;; Writes a file: codec 0 (UNCOMPRESSED), 1 (SNAPPY), 5 (LZ4, Hadoop framing) or 7 (LZ4_RAW), at most per rows per
+  ;; row group (per > 0).
+  (def write ((cs (list WColumn)) (codec i64) (per i64)) -> (r/Result str str)
+    (let ((n (if (null cs) 0 (rows-of (wcolumn-data (car cs))))) (tab (m/pow2-table)))
+      (cond
+        ((or (null cs) (fx<= per 0) (not (member codec (list 0 1 5 7)))) (r/Err "parquet write: invalid arguments"))
+        ((not (columns-ok? cs n (map))) (r/Err "parquet write: invalid column (name, length, width or range)"))
+        (t (match (groups cs (col-nan-free cs nil) 0 n per codec 4 tab nil nil)
+             ((r/Err e) (r/Err e))
+             ((r/Ok x)
+              (let* ((root (fields (list (cons 4 (tc/Binary "schema")) (cons 5 (i32f (len cs)))) (map)))
+                     (fmd (fields (list (cons 1 (i32f 1)) (cons 2 (tc/Seq 9 12 (cons root (map-elements cs nil))))
+                                        (cons 3 (i64f n)) (cons 4 (tc/Seq 9 12 (cdr x))) (cons 6 (tc/Binary "alien parquet"))
+                                        (cons 7 (tc/Seq 9 12 (type-orders (len cs) nil))))
+                                  (map))))
+                (match (tc/encode fmd)
+                  ((r/Err e) (r/Err e))
+                  ((r/Ok footer)
+                   (let ((total (fx+ (fx+ 12 (len footer)) (total-len (car x) 0))))
+                     (if (fx> total (w/string-limit)) (r/Err (w/string-limit-error))
+                       (r/Ok (bytes-concat (append (cons "PAR1" (car x)) (list footer (bytes-u32 (len footer)) "PAR1")))))))))))))))
+
+  ;; One TYPE_ORDER ColumnOrder per column, which tells readers the min/max statistics use the type's order.
+  (def- type-orders ((n i64) (acc (list tc/Compact))) -> (list tc/Compact)
+    (if (fx= n 0) acc (type-orders (fx- n 1) (cons (fields (list (cons 1 (fields nil (map)))) (map)) acc))))
+
+  ;; Schema elements of all columns in order.
+  (def- map-elements ((cs (list WColumn)) (acc (list tc/Compact))) -> (list tc/Compact)
+    (if (null cs) (reverse acc) (map-elements (cdr cs) (cons (element (car cs)) acc)))))

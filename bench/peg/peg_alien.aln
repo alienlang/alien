@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
-;;; bench/peg/peg_alien.aln -- Alien -O2 benchmark driver for exp.peg (2 MiB JSON + 500 KB LR Arith).
+;;; bench/peg/peg_alien.aln -- Alien -O2 benchmark driver for peg (2 MiB JSON + 500 KB LR Arith).
 ;;;
-;;; Runs the real exp.peg compiler + Packrat/LR bytecode VM end to end.
+;;; Runs the real peg compiler + Packrat/LR bytecode VM end to end.
 ;;; Usage: <bin> --call xa-cli-main -- <workload:json|arith> <fx-dir> <reps> [verify-out-path]
 
 (import result :as r)
-(import exp.peg :as peg)
+(import peg :as peg)
 
 ;; Multi-statement left-recursive arithmetic grammar (matches bench/peg/fixtures.aln).
 (def- bench-arith-src () -> str

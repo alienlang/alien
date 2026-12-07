@@ -13,8 +13,8 @@
 ;;; The pure core below has zero effect tags (`--caps none`); only `xa-cli-main` reads or writes files.
 ;;; Usage: build/alien-run --lib-dir lib tools/os_lean_extract.aln [--check] [--stdout] [--src P] [--out P]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;;; --- Fixed inputs and outputs ---
 

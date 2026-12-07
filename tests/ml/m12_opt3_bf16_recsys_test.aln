@@ -6,14 +6,14 @@
 ;;;   ALIEN_ML_RT_BIN        : native AVX-512/BF16 daemon binary
 ;;;   ALIEN_OPT3_SCALAR_BIN  : optional -mno-avx512f scalar daemon for SIMD vs scalar parity
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.featprep :as fp)
-(import exp.ml.featprep_rt :as prep)
-(import exp.ml.tbe_rt :as tbrt)
-(import exp.ml.runtime :as rt)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.featprep :as fp)
+(import ml.featprep_rt :as prep)
+(import ml.tbe_rt :as tbrt)
+(import ml.runtime :as rt)
 
 ;; Unwraps (ok . val) or aborts with a clear diagnostic.
 (def- ok! ((where str) (r (pair sym any))) -> any

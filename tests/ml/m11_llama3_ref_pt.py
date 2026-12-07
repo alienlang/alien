@@ -3,7 +3,7 @@
 
 Modes:
   1. 8B W4A16 parity (--model M --w4 W4 --engine E --config L,D,H,KV,HD,F,V,THETA,EPS --cases N):
-     Re-implements the W4A16 Llama-3 forward pass of exp.ml.llama3_serve from the same checkpoint and
+     Re-implements the W4A16 Llama-3 forward pass of ml.llama3_serve from the same checkpoint and
      quantized weights, teacher-forces the engine's token stream, checks GPU quantizer bit-identity,
      and prints one line: PARITY_JSON {...}.
   2. Scaled TP=1 fixture oracle (--reference OUT.tsv):
@@ -156,7 +156,7 @@ def attention(q, k, v, causal_offset):
 
 
 class Ref:
-    """Reference W4A16 Llama-3 forward engine matching exp.ml.llama3_serve numerics."""
+    """Reference W4A16 Llama-3 forward engine matching ml.llama3_serve numerics."""
 
     def __init__(self, model, w4, cfg, dev):
         """Unpack quantized layer weights and build RoPE tables on device."""

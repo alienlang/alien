@@ -1,6 +1,6 @@
 /*
  * bench/touch/bench_reload_iter.c -- Timing shim for the Alien dev hot
- * reload path (docs/EXP-TOUCH.md section 7.2 C3 row `alien-dev-hot-reload`).
+ * reload path (docs/TOUCH.md section 7.2 C3 row `alien-dev-hot-reload`).
  *
  * Boots a persistent AmApp and persistent AmIosHost ONCE from the AMBC at
  * argv[1], applies the initial viewport patch through the host (committed),

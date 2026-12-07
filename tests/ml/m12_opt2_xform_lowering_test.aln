@@ -12,17 +12,17 @@
 ;;; (bit-identical to the GEMM -> add -> add chain on every shape tried), the GPT-2 KV decode op
 ;;; count and MiniGPT residual plans, all with zero leaked runtime handles.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.nn :as nn)
-(import exp.ml.hf_gpt2 :as gpt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+(import sh :as sh)
+(import str :as s)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.hf_gpt2 :as gpt)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and deterministic data

@@ -11,14 +11,14 @@
 ;;;   5. Optional live --ckpt-dir smoke on real 64-layer Qwen3-32B-AWQ (BF16 & FP8 KV, CUDA Graph == eager, 0 leaks)
 ;;; Prints M11_AWQ_GPTQ_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_quant_w4_turbo :as w4t)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.awq_gptq_serve :as awq)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.llama3_serve :as l3)
+(import ml.awq_gptq_serve :as awq)
 
 ;; Unwraps an (ok . v) pair or raises with a clear label.
 (def must (name res)

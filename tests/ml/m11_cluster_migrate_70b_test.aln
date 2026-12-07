@@ -11,12 +11,12 @@
 ;;;
 ;;; Prints M11_CLUSTER_MIGRATE_70B_PASS on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_70b_tp4 :as l3)
-(import exp.ml.pd_disagg_70b :as pd)
-(import exp.ml.cluster_migrate_70b :as cm)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_70b_tp4 :as l3)
+(import ml.pd_disagg_70b :as pd)
+(import ml.cluster_migrate_70b :as cm)
 
 ;; Unwraps (ok . v) or raises with context label.
 (def- must ((what str) (r (pair sym any))) -> any !try

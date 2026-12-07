@@ -2,15 +2,15 @@
 ;;; tests/t2_cli_flags.aln -- Regression checks for CLI/tool flag handling and security guards
 ;;; Usage: [BUILD=build] ./tests/t2_cli_flags.aln
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty (name fallback) !exec
   (let ((v (sh/getenv name)))
     (if (and (stringp v) (fx> (len v) 0)) v fallback)))
 
-;; Combine stdout and stderr from an exp.sh command result vector.
+;; Combine stdout and stderr from an sh command result vector.
 (def combined-out (res)
   (cat (at res 1) (at res 2)))
 
@@ -889,7 +889,7 @@
          (rel-tmp "-t=eq")
          (_mk (sh/mkdir-p tmp))
          (_mr (sh/mkdir-p (sh/path-join tdir rel-tmp)))
-         (_w (write-file src (cat "(import exp.sh :as child)\n"
+         (_w (write-file src (cat "(import sh :as child)\n"
                                 "(def xa-cli-main () (!io !exec)\n"
                                 "  (let ((e (child/getenv-many (list \"ALIEN_SCRIPT_PATH\" \"SHELLOPTS\" \"BASHOPTS\"))))\n"
                                 "    (write-stdout (format-sexp (vec (get e \"ALIEN_SCRIPT_PATH\") (get e \"SHELLOPTS\") (get e \"BASHOPTS\"))))\n"

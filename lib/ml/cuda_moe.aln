@@ -1,0 +1,122 @@
+;;; CUDA MoE over runtime tensor handles.
+;;; Returned handles belong to the caller. Routing uses descending logits with
+;;; lower expert IDs first at ties. Weights and full probabilities use f32.
+;;; Use the router's token-to-expert-row permutation for scatter and combine.
+;;; Calls complete their CUDA work before returning.
+
+(module ml.cuda_moe
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (export router-topk! permute-fwd! permute-bwd! unpermute-combine! unpermute-bwd! router-bwd!
+          grouped-gemm! grouped-gemm-bwd! forward! ep-forward!)
+
+  ;; Reject a truncated response or invalid handle before giving ownership to the caller.
+  (def- parse-handles ((fields (list str)) (remaining i64) (handles (list i64))) -> (pair sym any)
+    (if (null fields)
+      (if (fx= remaining 0)
+        (cons 'ok (reverse handles))
+        (cons 'err "cuda_moe: missing handles in RPC response"))
+      (let ((h (s/parse-int-strict (car fields))))
+        (if (or (null h) (fx<= h 0) (fx<= remaining 0))
+          (cons 'err "cuda_moe: malformed handle response")
+          (parse-handles (cdr fields) (fx- remaining 1) (cons h handles))))))
+
+  ;; Use the runtime's short-frame transport, including fast IPC when enabled.
+  (def- handles! ((sess rt/RtSession) (fields (list str)) (count i64))
+    -> (pair sym any) (!io !net !try)
+    (let* ((rid (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+           (r (rt/rt-fast-raw-rpc! sess (cat "V1 " rid " " (string-join fields " ")))))
+      (if (eq (car r) 'err)
+        r
+        (let ((prefix (cat "OK " rid " "))
+              (resp (cdr r)))
+          (if (s/starts-with resp prefix)
+            (parse-handles (s/split-ws (sub resp (len prefix) (len resp))) count nil)
+            (cons 'err resp))))))
+
+  ;; Unwrap the result of a verb that returns one owned device handle.
+  (def- handle! ((sess rt/RtSession) (fields (list str))) -> (pair sym any) (!io !net !try)
+    (let ((r (handles! sess fields 1)))
+      (if (eq (car r) 'err) r (cons 'ok (car (cdr r))))))
+
+  ;; Accept the conventional runtime dtype symbol and the equivalent wire spelling.
+  (def- dtype-wire ((dtype any)) -> str
+    (if (symbolp dtype) (symbol-to-string dtype) (str dtype)))
+
+  ;; Returns ids, top-k weights, softmax probabilities, counts, E+1 offsets,
+  ;; a token-slot-to-sorted-row permutation, and the scalar load-balancing loss.
+  (def router-topk! ((sess rt/RtSession) (logits i64) (tokens i64) (experts i64) (k i64))
+    -> (pair sym any) (!io !net !try)
+    (handles! sess (list "MOE_ROUTER_TOPK" (str logits) (str tokens) (str experts) (str k)) 7))
+
+  ;; Duplicates each token into its k expert rows in the contiguous sorted buffer.
+  (def permute-fwd! ((sess rt/RtSession) (x i64) (mapping i64) (tokens i64) (k i64) (dim i64))
+    -> (pair sym any) (!io !net !try)
+    (handle! sess (list "MOE_PERMUTE_FWD" (str x) (str mapping) (str tokens) (str k) (str dim))))
+
+  ;; Sums the input gradients from a token's expert replicas.
+  (def permute-bwd! ((sess rt/RtSession) (sorted-dx i64) (mapping i64) (tokens i64) (k i64) (dim i64))
+    -> (pair sym any) (!io !net !try)
+    (handle! sess (list "MOE_PERMUTE_BWD" (str sorted-dx) (str mapping) (str tokens) (str k) (str dim))))
+
+  ;; Reduces the weighted expert predictions in original token order.
+  (def unpermute-combine! ((sess rt/RtSession) (sorted i64) (mapping i64) (weights i64)
+                           (tokens i64) (k i64) (dim i64)) -> (pair sym any) (!io !net !try)
+    (handle! sess (list "MOE_UNPERMUTE_COMBINE" (str sorted) (str mapping) (str weights)
+                        (str tokens) (str k) (str dim))))
+
+  ;; Returns the expert output gradient and the f32 selected routing weight gradient.
+  (def unpermute-bwd! ((sess rt/RtSession) (dy i64) (sorted i64) (mapping i64) (weights i64)
+                       (tokens i64) (k i64) (dim i64)) -> (pair sym any) (!io !net !try)
+    (handles! sess (list "MOE_UNPERMUTE_BWD" (str dy) (str sorted) (str mapping) (str weights)
+                         (str tokens) (str k) (str dim)) 2))
+
+  ;; Differentiates the selected softmax weights and auxiliary loss for fixed selected IDs.
+  (def router-bwd! ((sess rt/RtSession) (probs i64) (ids i64) (weights i64) (counts i64)
+                    (dweights i64) (tokens i64) (experts i64) (k i64) (aux-grad f64))
+    -> (pair sym any) (!io !net !try)
+    (handle! sess (list "MOE_ROUTER_BWD" (str probs) (str ids) (str weights) (str counts)
+                        (str dweights) (str tokens) (str experts) (str k) (str aux-grad))))
+
+  ;; Runs the experts over sorted rows. Gate/up stores [E,2F,D] with gate first,
+  ;; and down stores [E,D,F]. All storage is contiguous in row-major order.
+  (def grouped-gemm! ((sess rt/RtSession) (dtype any) (sorted i64) (offsets i64) (gate-up i64) (down i64)
+                       (rows i64) (experts i64) (dim i64) (hidden i64)) -> (pair sym any) (!io !net !try)
+    (let ((dt (dtype-wire dtype)))
+      (cond
+        ((equal dt "f32")
+         (handle! sess (list "MOE_GROUPED_GEMM_F32" (str sorted) (str offsets) (str gate-up) (str down)
+                             (str rows) (str experts) (str dim) (str hidden))))
+        ((equal dt "bf16")
+         (handle! sess (list "MOE_GROUPED_GEMM_BF16" (str sorted) (str offsets) (str gate-up) (str down)
+                             (str rows) (str experts) (str dim) (str hidden))))
+        (t (cons 'err "cuda_moe: grouped GEMM requires f32 or bf16")))))
+
+  ;; Returns gradients of sorted input, packed gate/up, and down weights.
+  (def grouped-gemm-bwd! ((sess rt/RtSession) (dtype any) (sorted-x i64) (sorted-dy i64) (offsets i64)
+                           (gate-up i64) (down i64) (rows i64) (experts i64) (dim i64) (hidden i64))
+    -> (pair sym any) (!io !net !try)
+    (let* ((dt (dtype-wire dtype))
+           (verb (cond ((equal dt "f32") "MOE_GROUPED_GEMM_BWD_F32")
+                       ((equal dt "bf16") "MOE_GROUPED_GEMM_BWD_BF16")
+                       (t nil))))
+      (if (null verb)
+        (cons 'err "cuda_moe: grouped GEMM backward requires f32 or bf16")
+        (handles! sess (list verb (str sorted-x) (str sorted-dy) (str offsets) (str gate-up) (str down)
+                             (str rows) (str experts) (str dim) (str hidden)) 3))))
+
+  ;; Runs routing, the expert MLPs, and the weighted combine in one RPC.
+  (def forward! ((sess rt/RtSession) (dtype any) (x i64) (logits i64) (gate-up i64) (down i64)
+                  (tokens i64) (experts i64) (k i64) (dim i64) (hidden i64))
+    -> (pair sym any) (!io !net !try)
+    (handle! sess (list "MOE_FORWARD" (dtype-wire dtype) (str x) (str logits) (str gate-up) (str down)
+                        (str tokens) (str experts) (str k) (str dim) (str hidden))))
+
+  ;; Runs a four-rank NCCL layer with contiguous E/4 weight shards and any local
+  ;; token count, including zero. Use the default session stream and the same
+  ;; seq on all ranks, reserving four sequence IDs.
+  (def ep-forward! ((sess rt/RtSession) (pg i64) (seq i64) (x i64) (logits i64) (gate-up i64) (down i64)
+                     (tokens i64) (experts i64) (k i64) (dim i64) (hidden i64))
+    -> (pair sym any) (!io !net !try)
+    (handle! sess (list "MOE_EP_FORWARD" (str pg) (str seq) (str x) (str logits) (str gate-up) (str down)
+                        (str tokens) (str experts) (str k) (str dim) (str hidden)))))

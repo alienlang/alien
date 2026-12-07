@@ -8,7 +8,7 @@
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/cdc_perf_test.aln --run main
 ;;;   ALIEN_ACR_SIM_SEED=12345 build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/cdc_perf_test.aln --run main
 
-(import exp.web.live_acr :as lacr)
+(import web.live_acr :as lacr)
 
 ;; Observation forwarded by a probe subscriber to the test driver for every CDC event it receives.
 (data Obs

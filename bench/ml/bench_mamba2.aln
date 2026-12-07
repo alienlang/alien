@@ -5,14 +5,14 @@
 ;;;   --mode generate     Serve all prompts (Coding, Math, Factual, Deductive, 8K/32K/64K Needles) live.
 ;;;   --mode bench        Benchmark Prefill (512..32768) and Decode (B=1,8,32,64 x S=512..131072).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_paged_attn :as pa)
-(import exp.ml.mamba2_serve :as m2)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_paged_attn :as pa)
+(import ml.mamba2_serve :as m2)
 
 ;; Unwraps (ok . v) or raises with context.
 (def must (name res)
@@ -60,7 +60,7 @@
   (m2/m2-call! sess "SYNC")
   t)
 
-;; Encodes an f32-vec into raw little-endian bytes via exp.ml.bin_codec.
+;; Encodes an f32-vec into raw little-endian bytes via ml.bin_codec.
 (def f32-vec-bytes (fv)
   (bc/pack-f32-vec-le fv))
 

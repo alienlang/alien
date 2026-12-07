@@ -48,7 +48,7 @@ const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'alndb-w13-wal-'));
 try {
   const flags = ['--strict-types', '--caps', 'none', '-O2', '--lib-dir', 'lib'];
   const source = 'tests/db/w13_wasm_wal_test.aln';
-  const moduleSource = 'lib/exp/db/embed_wasm_wal.aln';
+  const moduleSource = 'lib/db/embed_wasm_wal.aln';
   const native = path.join(dir, 'native');
   run(compiler, [...flags, '--file', source, '--out-elf', native]);
   assert.equal(run(native, ['--call', 'w13-tests']).trim(), '0');

@@ -3,7 +3,7 @@
 ;;; Compiles `examples/alien_os/os_wasm.aln` via `--target wasm32-web -O2`, preflights `node`
 ;;; (printing `[SKIP]` if absent), and verifies all kernel/shell/idempotency invariants inside live Wasm.
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Find a usable `node` executable on PATH or standard directories, or return nil.
 (def- find-node () -> (? str) !exec
@@ -205,7 +205,7 @@
     "  assert(step('read-frame shell f2').out.includes('TRAP ERR_MOVED'));\n"
     "  assert(step('read-frame ramfs f2').out.includes('TRAP ERR_MOVED'));\n"
     (node-wire-cases)
-    "  // 7. SDK apps written only against exp.os, run inside the compiled Wasm over the AlienOS driver\n"
+    "  // 7. SDK apps written only against os, run inside the compiled Wasm over the AlienOS driver\n"
     "  assert(step('run app-cat').out.includes('LAUNCH DENIED: ERR_STALE'), 'revoke-obj o1 earlier must deny the launch');\n"
     "  step('reset');\n"
     "  const ap = step('apps').out;\n"

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; examples/alien_os/test_os_native.aln -- Native E2E test for pure --caps none AlienOS microkernel + shell
 
-(import exp.json :as json)
+(import json :as json)
 (import os_kernel :as k)
 (import os_shell :as sh)
 (import os_snapshot :as wire)

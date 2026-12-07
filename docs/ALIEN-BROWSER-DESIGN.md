@@ -10,14 +10,14 @@
 
 - **Status**: Approved v3.2 (Unanimous APPROVE across three independent adversarial reviewers after five review rounds)
 - **Scope**:
-  - Multi-domain capability-isolated browser architecture on top of **AlienOS** ([`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md), [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md), `lib/exp/os*.aln`).
+  - Multi-domain capability-isolated browser architecture on top of **AlienOS** ([`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md), [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md), `lib/os*.aln`).
   - **Tier 1 (Flagship): Alien Markup Language (AML)**: pure S-expression document + reactive app format (`.aml`, `application/vnd.alien.aml+sexp`) and byte-exact canonical binary slab wire format (`.amlb`, `application/vnd.alien.aml+bin`), with zero-interning parsing, O(1) lexical styling, deterministic Q4 Flow/Flex/Grid/LazyList layout, and pure typed stack-bytecode reactivity aligned with Alien-UI ([`docs/ALIEN-UI-DESIGN.md`](ALIEN-UI-DESIGN.md)).
   - **Layered Security Validation & Runtime Enforcement**: fail-closed 4-gate pipeline (transport/URL/SSRF/Origin/TLS, overflow-safe hierarchical resource budgets, zero-cap `validator` static security auditor `aml-sec-audit` + authoritative runtime policy checks in `net`/`storage`/`compositor`, and build-time `--verify-native` + Lean 4.36.0 `0 sorry` proofs of core decision kernels).
-  - **Phase 2: AlienWeb Dual-Serve Integration**: additive RFC 9110 `Accept` negotiation (`application/vnd.alien.aml+bin` / `+sexp`) with `Vary: Accept` in `lib/exp/web/aml.aln` and `SafeHtml` fallback.
-  - **Phase 3 (Tier 2 Bounded Compatibility): Legacy Web Subset**: pure `--caps none` WHATWG HTML5 + CSS Cascade/Layout subset consuming `exp.html5` and `exp.css_selector` directly once available on `main`, plus a fuel/heap-bounded ES subset bytecode VM, mediated core DOM, and Safe Reader Mode.
+  - **Phase 2: AlienWeb Dual-Serve Integration**: additive RFC 9110 `Accept` negotiation (`application/vnd.alien.aml+bin` / `+sexp`) with `Vary: Accept` in `lib/web/aml.aln` and `SafeHtml` fallback.
+  - **Phase 3 (Tier 2 Bounded Compatibility): Legacy Web Subset**: pure `--caps none` WHATWG HTML5 + CSS Cascade/Layout subset consuming `html5` and `css_selector` directly once available on `main`, plus a fuel/heap-bounded ES subset bytecode VM, mediated core DOM, and Safe Reader Mode.
 - **Hard Invariants**:
-  - Zero edits to core compiler (`src/`), frozen AlienOS API (`lib/exp/os*.aln`), frozen `AM_PROFILE_LEGACY_V1` / `AM_PROFILE_WAVE3_V1` / `AM_PROFILE_UI_V1` wire contracts, or cryptography/TLS modules (`acr_tls`, `acr_quic`, `exp.crypto`, `exp.x509` are consumed strictly read-only).
-  - All pure browser core modules (`lib/exp/browser/*.aln`, excluding boundary transport/host adapters) compile under `--caps none --strict-types` (zero `!dyn`, zero uncaught exceptions on hostile input).
+  - Zero edits to core compiler (`src/`), frozen AlienOS API (`lib/os*.aln`), frozen `AM_PROFILE_LEGACY_V1` / `AM_PROFILE_WAVE3_V1` / `AM_PROFILE_UI_V1` wire contracts, or cryptography/TLS modules (`acr_tls`, `acr_quic`, `crypto`, `x509` are consumed strictly read-only).
+  - All pure browser core modules (`lib/browser/*.aln`, excluding boundary transport/host adapters) compile under `--caps none --strict-types` (zero `!dyn`, zero uncaught exceptions on hostile input).
   - Strict Wave R0 caps (`lib/**/*.aln <= 2,000 LOC`, every function `<= 150 LOC`, `max-waivers 0`, `alien-fmt --check`, `sync-doc-links.aln --check`).
   - General-purpose open-source content only, zero external runtime dependencies.
 
@@ -30,15 +30,15 @@
 Conventional web browsers layer three historical formats together: forgiving HTML tag soup with quirks mode, global mutable CSS cascading requiring selector matching and multi-pass reflows, and ambient-authority imperative JavaScript mutating a shared DOM. Security is retrofitted via CSP headers, iframe sandbox flags, CORS preflights, sanitizers, and large JIT sandboxes.
 
 Alien already provides pure, zero-dependency implementations of almost the entire lower half of a browser:
-- **Microkernel & Capabilities**: `exp.os`, `exp.os_sys`, `exp.os_vfs`, `exp.os_ref*`, `exp.os_service`.
-- **Networking & TLS**: `acr_net`, `acr_tls` (TLS 1.3), `exp.x509`, `acr_quic`, `acr_http` (public API), `acr_h2`, `acr_h3`, `acr_ws`, `exp.dns`, `exp.uri`, `exp.deflate` (`crc32`, `gzip-decompress-limit`, `zlib-decompress-limit`, `deflate-decompress-limit`), `exp.zstd` (`decompress-limits`).
-- **Media, Vector, Fonts & Text**: `exp.png`, `exp.jpeg`, `exp.gif`, `exp.webp_lossless`, `exp.bmp`, `exp.svg`, `exp.ttf` (SFNT/glyf/`kern`), `exp.raster` (AA scanline rasterizer), `exp.unicode` (UTF-8, normalization, grapheme/word segmentation, `script`/`script-name`), `exp.wav`, `exp.flac`.
-- **UI & Storage**: `exp.touch` (Q4 Flexbox/LazyList layout, reconciler), `lib/exp/db/store.aln` / `storage.aln` / `exp.sqlite`.
+- **Microkernel & Capabilities**: `os`, `os_sys`, `os_vfs`, `os_ref*`, `os_service`.
+- **Networking & TLS**: `acr_net`, `acr_tls` (TLS 1.3), `x509`, `acr_quic`, `acr_http` (public API), `acr_h2`, `acr_h3`, `acr_ws`, `dns`, `uri`, `deflate` (`crc32`, `gzip-decompress-limit`, `zlib-decompress-limit`, `deflate-decompress-limit`), `zstd` (`decompress-limits`).
+- **Media, Vector, Fonts & Text**: `png`, `jpeg`, `gif`, `webp_lossless`, `bmp`, `svg`, `ttf` (SFNT/glyf/`kern`), `raster` (AA scanline rasterizer), `unicode` (UTF-8, normalization, grapheme/word segmentation, `script`/`script-name`), `wav`, `flac`.
+- **UI & Storage**: `touch` (Q4 Flexbox/LazyList layout, reconciler), `lib/db/store.aln` / `storage.aln` / `sqlite`.
 
 **AlienBrowser** builds on this stack with three principles:
 1. **Pure S-expressions everywhere (Tier-1 AML)**: One unambiguous S-expression syntax (`.aml`) and a canonical, O(N)-validated flat binary slab (`.amlb`) replace HTML + CSS + inline JS with zero global symbol interning, O(1) lexical style resolution, typed reactive bytecode, and mandatory upfront `(caps ...)` declarations.
 2. **Defense-in-depth validation + authoritative runtime enforcement**: Hostile parsing and static auditing run inside a dedicated zero-capability, crashable `validator` domain. `net` (not `validator`) supplies the authenticated final URL/origin to `chrome`; `chrome` verifies only the fixed-schema `CapRequest` against `net`'s navigation record and registers immutable `TabPolicy` state enforced on **every** runtime operation by `net`, `storage`, `decode`, and `compositor`.
-3. **Bounded Tier-2 Legacy Compatibility**: Real static, SSR, documentation, AlienWeb, and light interactive HTML/CSS/JS pages run inside untrusted tab domains using `exp.html5` + `exp.css_selector` + shared layout/paint + a fuel-bounded ES bytecode VM, without chasing Chromium's 1,000+ Web APIs.
+3. **Bounded Tier-2 Legacy Compatibility**: Real static, SSR, documentation, AlienWeb, and light interactive HTML/CSS/JS pages run inside untrusted tab domains using `html5` + `css_selector` + shared layout/paint + a fuel-bounded ES bytecode VM, without chasing Chromium's 1,000+ Web APIs.
 
 ### 1.2 Honest Isolation Model Across Execution Hosts & TCB
 
@@ -46,7 +46,7 @@ AlienBrowser states explicitly what isolation holds on each execution host:
 
 | Execution Host | Domain Isolation Mechanism | TCB Includes | What Is Contained |
 |---|---|---|---|
-| **Single-Process Pure Model (`exp.os_ref`)** | Deterministic kernel authorization, dedicated per-slot channels, trusted boundary ledger & per-principal frame quotas, isolated handle bags (`os-run` never mixes trusted & untrusted roles in one bag, blocking `os-switch-role` escalation) | Alien compiler/runtime, `exp.os_ref`, trusted boundary adapter, `chrome`, `net`, `compositor`, `storage` | Authorization, capability attenuation, zero ambient I/O (`--caps none`), synchronous drain & state scrubbing across tab recycling. Does **not** provide hardware memory isolation or preempt an infinite native loop/OOM without process separation. |
+| **Single-Process Pure Model (`os_ref`)** | Deterministic kernel authorization, dedicated per-slot channels, trusted boundary ledger & per-principal frame quotas, isolated handle bags (`os-run` never mixes trusted & untrusted roles in one bag, blocking `os-switch-role` escalation) | Alien compiler/runtime, `os_ref`, trusted boundary adapter, `chrome`, `net`, `compositor`, `storage` | Authorization, capability attenuation, zero ambient I/O (`--caps none`), synchronous drain & state scrubbing across tab recycling. Does **not** provide hardware memory isolation or preempt an infinite native loop/OOM without process separation. |
 | **Wasm32 Browser Playground** | `alien_os.wasm` stateful kernel + main-thread `chrome`/`compositor` + dedicated Web Workers (`validator`, `decode`, `tab-*`) with `worker.terminate()` preemption and staged Transferable `ArrayBuffer` detachment (`byteLength == 0`), per [`docs/ALIEN-OS-PLAYGROUND-DESIGN.md`](ALIEN-OS-PLAYGROUND-DESIGN.md) §1.2 | Host browser JS engine, `alien_os.wasm`, `chrome` broker, static Worker bootstrap scripts, optional host HTTP bridge (browser Wasm has no raw TCP/CA store) | Preemptive Worker CPU/heap isolation, zero-copy staged transfer detachment, full kernel-mediated authorization. |
 | **Native Multi-Process / Future Layer-0 AlienOS** | Separate OS processes (Linux/macOS host) or Layer-0 hardware MMU+IOMMU domains ([`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md)) | Host OS or Layer-0 microkernel, Alien compiler/runtime, `chrome`, `net`, `compositor`, `storage` | Hardware memory isolation, process-level OOM containment, true preemptive tab crash survival. |
 
@@ -68,25 +68,25 @@ AlienBrowser states explicitly what isolation holds on each execution host:
 
 - Full Chromium/WebKit/Gecko parity: Shadow DOM, `contenteditable`, WebRTC, WebGL/WebGPU, Service Workers, complex CSS2.1 float/table quirks, or running arbitrary SPA frameworks (Gmail, Figma, Google Docs).
 - Video codecs (H.264/VP9/AV1) or lossy WebP/AVIF in v1.
-- Complex script OpenType shaping (`GSUB`/`GPOS` ligature positioning) and full UAX #9 BiDi in v1; Phase 1 uses `exp.ttf` (`cmap` Format 4/12 + `kern` Format 0) and `exp.unicode` (`graphemes`, `words`, `script`), with explicit hooks for v2.
+- Complex script OpenType shaping (`GSUB`/`GPOS` ligature positioning) and full UAX #9 BiDi in v1; Phase 1 uses `ttf` (`cmap` Format 4/12 + `kern` Format 0) and `unicode` (`graphemes`, `words`, `script`), with explicit hooks for v2.
 - Optional Wasm module attachment inside `.aml`/`.amlb` is explicitly deferred to v2 so v1 has no unverified Wasm host-import ABI surface.
-- Modifying `acr_tls`, `acr_quic`, `exp.crypto`, or `exp.x509`.
+- Modifying `acr_tls`, `acr_quic`, `crypto`, or `x509`.
 - Bare-metal Layer-0 display/NIC drivers as a v1 blocker.
 
 ---
 
 ## 2. Multi-Domain AlienOS Browser Architecture
 
-AlienBrowser runs strictly within the delivered **unmodified** `exp.os` / `exp.os_ref` / `exp.os_service` kernel limits ([`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md), `lib/exp/os_ref.aln`, `lib/exp/os_ref_ipc.aln`):
+AlienBrowser runs strictly within the delivered **unmodified** `os` / `os_ref` / `os_service` kernel limits ([`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md), `lib/os_ref.aln`, `lib/os_ref_ipc.aln`):
 - Domain names strictly match `[A-Za-z0-9._-]{1,64}` (no colons).
 - Domain count `<= 64`, manifest objects `<= 64`, cap table `<= 512`, live frames `<= 256`, channel queue `<= 64`, frame payload `<= 4,096` bytes.
-- `exp.os_vfs` global ceilings (`quota_file <= 65,536 B`, `quota_total <= 4,194,304 B`, `max_files <= 256`).
+- `os_vfs` global ceilings (`quota_file <= 65,536 B`, `quota_total <= 4,194,304 B`, `max_files <= 256`).
 - **Explicit Kernel Behavior Accounted For**:
   1. `ipc_recv` returns only a frame handle (`"fN@k"`), NOT a sender `Principal`.
   2. `ipc-crash-cleanup` reclaims frames owned by or queued *to* a crashing domain, NOT outbound frames already queued *toward* `net`/`storage`/`compositor`.
-  3. `os-alloc-frame` enforces only the global 256-frame ceiling and does NOT enforce per-domain quotas inside `exp.os_ref_ipc`.
+  3. `os-alloc-frame` enforces only the global 256-frame ceiling and does NOT enforce per-domain quotas inside `os_ref_ipc`.
 
-AlienBrowser addresses all three explicitly in §2.1, §2.2, and §2.3 without modifying frozen `exp.os_ref*`.
+AlienBrowser addresses all three explicitly in §2.1, §2.2, and §2.3 without modifying frozen `os_ref*`.
 
 ### 2.1 Pre-Provisioned Domain Pool & Manifest Topology (20 Domains, 47 Objects)
 
@@ -134,10 +134,10 @@ Because AlienOS manifest objects are fixed at boot (`<= 64`) and domain names ar
 | `init` | `supervisor` | `kernel` | No | Boot manifest operator & respawn broker (`domain_begin_recovery` / `domain_finish_respawn`) |
 | `chrome` | `supervisor` | `init` | No | Trusted Tier-2 browser UI, policy broker, gesture token minter; zero untrusted parsing |
 | `validator` | `service` | `chrome` | Yes | Zero-cap parser & `aml-sec-audit` sandbox; emits fixed-schema `CapRequest` + canonical `.amlb` |
-| `decode` | `service` | `chrome` | Yes | Zero-cap sandbox running `exp.png`/`jpeg`/`gif`/`webp_lossless`/`bmp`/`svg`/`ttf` -> raw RGBA/alpha glyph bitmaps |
+| `decode` | `service` | `chrome` | Yes | Zero-cap sandbox running `png`/`jpeg`/`gif`/`webp_lossless`/`bmp`/`svg`/`ttf` -> raw RGBA/alpha glyph bitmaps |
 | `net` | `service` | `chrome` | Yes | Network transport (`acr_http`/`acr_h2`/`acr_h3`/`acr_tls`); enforces `NavigationPolicy`, `TabPolicy`, SSRF, HTTPS, redirects |
 | `compositor` | `service` | `chrome` | Yes | Validates `DisplayList` + outer clip + `HitIndex`; blits pre-decoded bitmaps/glyphs only (zero codec parsers); `DisplaySink` output |
-| `storage` | `service` | `chrome` | Yes | Per-origin quota & prefix isolation (`/origins/<sha256>/`) over `exp.os_vfs` (small) or `lib/exp/db/store.aln` (native host) |
+| `storage` | `service` | `chrome` | Yes | Per-origin quota & prefix isolation (`/origins/<sha256>/`) over `os_vfs` (small) or `lib/db/store.aln` (native host) |
 | `tab-0`..`tab-7` | `untrusted` | `chrome` | Yes (recycled) | 8 origin-locked tab slots; zero ambient caps; never launched in a shared `os-run` bag with trusted roles |
 | `embed-0`..`embed-3` | `untrusted` | `chrome` | Yes (recycled) | 4 child-embed slots directly supervised by `chrome` (tabs never get `supervisor` role) |
 
@@ -163,7 +163,7 @@ Because AlienOS manifest objects are fixed at boot (`<= 64`) and domain names ar
 
 ### 2.2 Flow-Controlled Chunked IPC (`BIPC v1`), Per-Principal Quotas & Staged Worker Transfers
 
-To respect AlienOS's `4,096 B` frame limit and `256`-frame global table cap without modifying `exp.os_ref*`, all multi-KiB transfers use **`BIPC v1`**:
+To respect AlienOS's `4,096 B` frame limit and `256`-frame global table cap without modifying `os_ref*`, all multi-KiB transfers use **`BIPC v1`**:
 
 ```text
 Offset  Size  Field (40-byte little-endian header inside <= 4,096 B FrameCap payload)
@@ -185,7 +185,7 @@ Offset  Size  Field (40-byte little-endian header inside <= 4,096 B FrameCap pay
 
 - **Full SHA-256 Stream Verification (Before Publication)**: Every non-`END` chunk carries `0..4,056` application data bytes. The final `END` chunk (`seq == total_chunks - 1`, `flags == 1`) MUST have `chunk_len >= 32`, carrying `chunk_len - 32` data bytes followed by the **32-byte full `stream_sha256` trailer** computed over all concatenated application data bytes (a 0-byte payload sends 1 `END` chunk with `chunk_len == 32` carrying `sha256("")`). Before publishing the reassembled payload, the receiver verifies `sha256(reassembled_data) == trailer_sha256` AND `u64_le(trailer_sha256[0..8]) == sha256_prefix`; on admission streams (`net -> validator`, `validator -> tab`), the receiver ALSO verifies `trailer_sha256 == expected_out_of_band_sha256` (`NavResult.raw_sha256` / `CapRequest.canonical_sha256`). Any mismatch discards the buffer fail-closed.
 - **Trusted Adapter Per-Principal Frame Quota (Enforced BEFORE `os-alloc-frame`)**:
-  - Because `exp.os_ref_ipc` checks only the global 256-frame table limit, the trusted host/domain boundary adapter tracks `inflight_frames[principal]` across ALL owned, queued, and staged frames across all streams for each untrusted principal and rejects allocation with `ERR_QUOTA` **before** invoking `os-alloc-frame` whenever `inflight_frames[principal] >= 8`.
+  - Because `os_ref_ipc` checks only the global 256-frame table limit, the trusted host/domain boundary adapter tracks `inflight_frames[principal]` across ALL owned, queued, and staged frames across all streams for each untrusted principal and rejects allocation with `ERR_QUOTA` **before** invoking `os-alloc-frame` whenever `inflight_frames[principal] >= 8`.
   - This guarantees at most `12 * 8 = 96` frames can ever be held by all 12 untrusted slots combined, reserving `>= 160` frames for trusted services and `CREDIT_ACK` traffic even under a malicious tab ignoring `BIPC` backpressure.
   - Counters reconcile atomically on `os-release-frame`, staged abort/commit/quarantine cleanup, and `DRAIN_SLOT(u)`.
 - **Authenticated Boundary Ledger & `DRAIN_SLOT(u)` Retirement Barrier (Closes Stale-IPC Cross-Origin Replay)**:
@@ -196,8 +196,8 @@ Offset  Size  Field (40-byte little-endian header inside <= 4,096 B FrameCap pay
     3. `init` runs `domain_begin_recovery(u) -> domain_finish_respawn(u)` (or if `u` enters `FAILED`, `chrome` permanently retires `u` after step 2).
     4. `chrome` mints a fresh CSPRNG `nav_token: u64`, registers the new `TabPolicy(boot_id, u, new_gen, nav_token)`, and delivers `nav_token` to `u` ONLY after step 3 completes.
 - **Direct Move vs. Staged External Worker Transfers**:
-  - In the single-process pure reference model (`exp.os_ref`), `BIPC v1` chunks transfer via direct `os-send-move` (`ERR_MOVED` on reuse).
-  - In the Wasm32 Browser Playground across Web Workers, `BIPC v1` uses the frozen AlienOS **staged transfer contract** ([`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) §6.2 & §6.4, `lib/exp/os_ref_ipc.aln`):
+  - In the single-process pure reference model (`os_ref`), `BIPC v1` chunks transfer via direct `os-send-move` (`ERR_MOVED` on reuse).
+  - In the Wasm32 Browser Playground across Web Workers, `BIPC v1` uses the frozen AlienOS **staged transfer contract** ([`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) §6.2 & §6.4, `lib/os_ref_ipc.aln`):
     1. Sender calls `ipc_reserve_move` to reserve transfer handle `xfer`.
     2. The broker invokes `postMessage(..., [buf])`. Handling every possible runtime outcome fail-closed:
        - If `postMessage` throws before detachment (`buf.byteLength > 0`), the broker calls `ipc_abort_move(xfer)` cleanly to restore sender ownership (matching [`docs/ALIEN-OS-PLAYGROUND-DESIGN.md`](ALIEN-OS-PLAYGROUND-DESIGN.md) §1.2).
@@ -231,7 +231,7 @@ Offset  Size  Field (40-byte little-endian header inside <= 4,096 B FrameCap pay
 | `0x0010` | `CAP_EMBED` | `ch-u-svc` (`S`) | `TabPolicy.embed_origins`, depth `< 4` | Brokered by `chrome` into `embed-*` |
 | `0x0020` | `CAP_CLIPBOARD_W` | `chrome`-brokered one-shot grant over `ch-u-svc` | Single write `<= 64 KiB` bound to `(boot_id,dom,gen,origin,op,arg_hash,gesture_id)` | `chrome` (consumed on first use) |
 | `0x0040` | `CAP_CLIPBOARD_R` | `chrome`-brokered one-shot grant over `ch-u-svc` | Single read bound to `(boot_id,dom,gen,origin,op,gesture_id)` | `chrome` (consumed on first use) |
-| `0x0080` | `CAP_FILE_OPEN` | Kernel `CAP_FLAG_ONESHOT` (`rights & ~96`, strips `G` & `K`) on `vfs-root` | Single user-chosen canonical path argument | Kernel `exp.os_ref` + `chrome` picker |
+| `0x0080` | `CAP_FILE_OPEN` | Kernel `CAP_FLAG_ONESHOT` (`rights & ~96`, strips `G` & `K`) on `vfs-root` | Single user-chosen canonical path argument | Kernel `os_ref` + `chrome` picker |
 | `0x0100` | `CAP_EXTERNAL_NAV` | `chrome`-brokered gesture-verified navigation | Top-level navigation only after user click | `chrome` (never auto-triggered) |
 
 3. **Trusted Path & Anti-Clickjacking Invariants (`chrome` + `compositor`)**:
@@ -247,7 +247,7 @@ Offset  Size  Field (40-byte little-endian header inside <= 4,096 B FrameCap pay
 
 ### 3.1 Pure Zero-Interning `.aml` Surface Reader & Grammar (v1)
 
-Alien's `try-parse-lisp` permanently interns every unique symbol into the global symbol table and lowercases identifiers. To eliminate unbounded symbol-table memory growth on hostile documents, `lib/exp/browser/aml_parse.aln` implements a **dedicated, pure `--caps none` zero-interning S-expression lexer/parser** over UTF-8 byte slices with explicit pre-allocation budgets (`AmlLimits`):
+Alien's `try-parse-lisp` permanently interns every unique symbol into the global symbol table and lowercases identifiers. To eliminate unbounded symbol-table memory growth on hostile documents, `lib/browser/aml_parse.aln` implements a **dedicated, pure `--caps none` zero-interning S-expression lexer/parser** over UTF-8 byte slices with explicit pre-allocation budgets (`AmlLimits`):
 - **Case sensitivity**: Tag/style/token/field names are case-sensitive ASCII `[a-z][a-z0-9_-]{0,63}`; action constructors allow `[A-Za-z][A-Za-z0-9_-]{0,63}`.
 - **Typed literals**: UTF-8 `"..."` strings (zero NULs, standard escapes), signed decimal integers (59-bit safe), `#RGB`/`#RRGGBB`/`#RRGGBBAA` colors (parsed directly to packed `u32` RGBA), units (`16px`, `50%`, `1fr`, `2rem`, `1MiB`, `64KiB`), `@token` lexical refs, and closed `:keyword` enums (unknown keywords fail closed `ERR_UNKNOWN_KEY`).
 
@@ -290,7 +290,7 @@ Alien's `try-parse-lisp` permanently interns every unique symbol into the global
 - **Closed Node Vocabulary (51 kinds, IDs `0..50`)**:
   - Document flow (`0..34`, 35 kinds): `0=page`, `1=section`, `2=header`, `3=footer`, `4=nav`, `5=article`, `6=aside`, `7=h1`, `8=h2`, `9=h3`, `10=h4`, `11=h5`, `12=h6`, `13=p`, `14=span`, `15=strong`, `16=em`, `17=code`, `18=pre`, `19=blockquote`, `20=ul`, `21=ol`, `22=li`, `23=table`, `24=thead`, `25=tbody`, `26=tr`, `27=th`, `28=td`, `29=hr`, `30=br`, `31=link`, `32=img`, `33=svg`, `34=text`.
   - Layout & App (`35..50`, 16 kinds): `35=flow`, `36=vstack`, `37=hstack`, `38=zstack`, `39=grid`, `40=box`, `41=scroll`, `42=lazy-list`, `43=btn`, `44=input`, `45=toggle`, `46=select`, `47=embed`, `48=bind-text`, `49=if-view`, `50=for-each`.
-- **Inline SVG Rule**: `(svg :w <px> :h <px> "<svg ...>")` is decoded inside `decode` using `exp.svg` with `SvgLimits` clamped to `BrowserLimits`. **Normative Security Rule**: external `href`/`xlink:href`/`@import`/`url(...)` references inside SVG are unconditionally rejected (only internal `#id` references permitted).
+- **Inline SVG Rule**: `(svg :w <px> :h <px> "<svg ...>")` is decoded inside `decode` using `svg` with `SvgLimits` clamped to `BrowserLimits`. **Normative Security Rule**: external `href`/`xlink:href`/`@import`/`url(...)` references inside SVG are unconditionally rejected (only internal `#id` references permitted).
 - **URL Slot Literal Discipline**: In Tier 0 (`PURE_STATIC`) and Tier 1 (`PURE_INTERACTIVE`), ALL URL slots (`link :to`, `img :src`, `embed :src`) MUST be static compile-time string literals. In Tier 2, dynamic URLs are allowed only on declared `net` effects and `img`/`link` nodes and re-validated via `sec-url-parse` + `TabPolicy`.
 
 ### 3.2 O(1) Lexical Styling (Zero CSS Cascade)
@@ -299,7 +299,7 @@ Alien's `try-parse-lisp` permanently interns every unique symbol into the global
 - `(style <name> [(:extends <parent>)] <prop>...)`: single inheritance up to depth `8`; flattened at parse time into a fixed 64-byte `ComputedStyle` record (§3.4).
 - Inline node overrides merge in O(1) directly into the node's `ComputedStyle`. Deterministic `(media (:min-w <px>) ...)`, `(media (:max-w <px>) ...)`, `(media (:prefers-dark) ...)` predicates evaluate once from `(viewport_w_q4, viewport_h_q4, dark_mode)`.
 
-### 3.3 Typed Reactive Bytecode VM (`AMLV1`, `lib/exp/browser/aml_vm.aln`)
+### 3.3 Typed Reactive Bytecode VM (`AMLV1`, `lib/browser/aml_vm.aln`)
 
 - **State Schema**: Fixed table of `<= 64` typed fields: `type_tag` in `{0=i64 (59-bit safe), 1=bool, 2=str (<=64 KiB each, <=512 KiB total state), 3=list<i64> (<=1024), 4=list<str> (<=1024)}`.
 - **Typed Event Payloads**: `:on-tap (Act)` -> 0 args; `:on-input (Act $val)` -> `str` (`<= 4,096 B`); `:on-toggle (Act $b)` -> `bool`; `:on-select (Act $i)` -> `i64`; `:on-submit (Act)` -> 0 args.
@@ -323,7 +323,7 @@ Header (24 bytes, all little-endian):
   12..14  section_count (u16; MUST be 5 if has_reactive==0, 6 if has_reactive==1)
   14      declared_risk_tier (u8: 0..3; MUST be >=1 if has_reactive==1; MUST match recomputed audit tier)
   15      reserved (u8; MUST be 0)
-  16..20  crc32 (u32: IEEE CRC-32 via exp.deflate/crc32 over bytes [0..16) || [20..total_bytes))
+  16..20  crc32 (u32: IEEE CRC-32 via deflate/crc32 over bytes [0..16) || [20..total_bytes))
   20..24  reserved2 (u32; MUST be 0)
 
 Section Directory (12 * section_count bytes at offset 24):
@@ -382,7 +382,7 @@ Section Directory (12 * section_count bytes at offset 24):
 - **Canonical URL Algorithm (`sec-url-parse`)**:
   - Shared across navigation, `fetch`, `img`, `embed`, redirects, and storage keying.
   - Rejects ASCII control bytes (`0x00..0x1F`, `0x7F`), backslashes `\`, spaces in scheme/authority, userinfo (`@`), empty hierarchical hosts, ports outside `1..65535`, percent-encoded authority delimiters (`%2f`, `%5c`, `%40` in host), and root-escaping `..` segments.
-  - **Explicit Host & IDNA/Punycode Policy**: ASCII DNS labels obey RFC 1123 (`1..63` bytes/label, `<= 253` bytes total, lowercase, trailing root dot stripped for origin comparison). `xn--` A-labels are decoded with RFC 3492 Punycode validation (malformed `xn--` labels fail closed `ERR_INVALID_HOST`), checked via `exp.unicode/script` for mixed-script confusables (emitting `WarnHomograph` and always displaying ASCII A-label in `chrome`). Raw non-ASCII hostnames containing disallowed, control, BiDi-override, or unassigned codepoints fail closed `ERR_INVALID_HOST` (and until full UTS #46 IDNA mapping lands in v2, unsupported raw Unicode hosts fail closed rather than passing through unnormalized).
+  - **Explicit Host & IDNA/Punycode Policy**: ASCII DNS labels obey RFC 1123 (`1..63` bytes/label, `<= 253` bytes total, lowercase, trailing root dot stripped for origin comparison). `xn--` A-labels are decoded with RFC 3492 Punycode validation (malformed `xn--` labels fail closed `ERR_INVALID_HOST`), checked via `unicode/script` for mixed-script confusables (emitting `WarnHomograph` and always displaying ASCII A-label in `chrome`). Raw non-ASCII hostnames containing disallowed, control, BiDi-override, or unassigned codepoints fail closed `ERR_INVALID_HOST` (and until full UTS #46 IDNA mapping lands in v2, unsupported raw Unicode hosts fail closed rather than passing through unnormalized).
 - **Closed Scheme Allowlist**:
   - `https:` (default), `aml:` (internal AlienOS/AlienBrowser pages; remote `https:`/`http:` origins are unconditionally forbidden from navigating to, redirecting to, fetching, or embedding `aml:` -> `ERR_SCHEME_DENIED`), `http:` (ONLY via `chrome`/operator `allow_insecure_http` flag, NEVER from `https:` top-level -> `ERR_MIXED_CONTENT`), bounded passive `data:image/{png,jpeg,gif,webp};base64,...` (`<= max_data_image_bytes`, opaque unique origin, decoded inside `decode` only when `allow_data_images` enabled). Unconditionally rejected: `javascript:`, `vbscript:`, `file:`, `blob:`, unknown schemes.
 - **SSRF, Private-Network & DNS-Rebinding Protection (`net.aln`)**:
@@ -391,10 +391,10 @@ Section Directory (12 * section_count bytes at offset 24):
 - **TLS, Redirects, Decompression & Credentials (`net.aln`, effects `!io !fs-ro`)**:
   - Uses public `lib/acr_http.aln`, `lib/acr_h2.aln`, `lib/acr_h3.aln`, and `lib/acr_tls.aln` with system/configured CA bundle and strict hostname verification (**never** `-insecure`, fail-closed on cert errors with zero click-through).
   - Supports at most `5` redirect hops (`hops` in `0..4`, `hops >= 5` fails with `ERR_TOO_MANY_REDIRECTS`). Every hop re-runs `sec-url-parse`, SSRF/IP check, HTTPS->HTTP downgrade block (`ERR_TLS_DOWNGRADE`), AND active policy check (`NavigationPolicy` for top-level nav; `TabPolicy` for subresources/effects) BEFORE connecting.
-  - **Bounded Whole-Buffer Decompression**: Caps compressed wire size BEFORE invoking `exp.deflate/gzip-decompress-limit`, `zlib-decompress-limit` (RFC 9110 `Content-Encoding: deflate`), `deflate-decompress-limit`, or `exp.zstd/decompress-limits` with `effective_max_out = min(max_response_bytes, max(65536, compressed_len * max_decompress_ratio))`.
+  - **Bounded Whole-Buffer Decompression**: Caps compressed wire size BEFORE invoking `deflate/gzip-decompress-limit`, `zlib-decompress-limit` (RFC 9110 `Content-Encoding: deflate`), `deflate-decompress-limit`, or `zstd/decompress-limits` with `effective_max_out = min(max_response_bytes, max(65536, compressed_len * max_decompress_ratio))`.
   - Default `Referrer-Policy: no-referrer`; origin-partitioned `SameSite=Lax` cookies stored in `storage` (stripped on cross-origin subresources & redirects); cross-origin `fetch` enforces CORS preflight & `Access-Control-Allow-Origin` response headers independently of request permission.
 
-### 4.2 Gate 2: Hierarchical Overflow-Safe Resource Budgets (`lib/exp/browser/limits.aln`)
+### 4.2 Gate 2: Hierarchical Overflow-Safe Resource Budgets (`lib/browser/limits.aln`)
 
 All checks verify nonnegative bounds (`0 <= used <= limit`, `need <= limit - used`) within 61-bit fixnum and runtime ceilings (`< 64 MiB` strings, `< 33,554,432` typed vec elements):
 
@@ -422,9 +422,9 @@ All checks verify nonnegative bounds (`0 <= used <= limit`, `need <= limit - use
 | `max_embeds` / `max_embed_depth` | 4 / 4 | 4 / 4 | Matches `embed-0..embed-3` pool |
 | `max_browser_total_reassembly_bytes` | 64 MiB | 128 MiB | Global concurrent BIPC reassembly ceiling |
 
-`exp.svg` (`SvgLimits`) and `exp.ttf` (`TtfLimits`) are always clamped to `BrowserLimits` before invocation.
+`svg` (`SvgLimits`) and `ttf` (`TtfLimits`) are always clamped to `BrowserLimits` before invocation.
 
-### 4.3 Gate 3: Static Security Auditor (`lib/exp/browser/sec_validate.aln`)
+### 4.3 Gate 3: Static Security Auditor (`lib/browser/sec_validate.aln`)
 
 `aml-sec-audit(doc, final_origin, policy)` runs inside `validator`, producing `SecReport`:
 - **Tier 0 (`PURE_STATIC`, `no_auto_fetch = t`)**: `(caps none)`, zero reactive state/bytecode, **zero automatic subresource fetches of ANY kind** (forbids both cross-origin AND same-origin `img`/`font`/`embed` URL fetches; only inline safe SVG without external refs or bounded inline data images if policy allows), zero effects. Static `link :to` hyperlinks are passive user-clicked navigation only.
@@ -441,7 +441,7 @@ All checks verify nonnegative bounds (`0 <= used <= limit`, `need <= limit - use
 
 Gate 4 is a **build/CI merge acceptance gate** with explicit separation between linear scalar contracts and bitwise/nonlinear/relational Lean 4 theorems:
 
-1. **`lib/exp/browser/verify_sec.aln` (checked by BOTH `build/alien --verify-native` AND `build/alien --verify` Lean 4 extraction, `0 sorry`)**:
+1. **`lib/browser/verify_sec.aln` (checked by BOTH `build/alien --verify-native` AND `build/alien --verify` Lean 4 extraction, `0 sorry`)**:
    - Every function carries explicit nonnegative & 61-bit range preconditions (`0 <= x <= 2^50`):
      - `sec-tier-classify(cap_mask, has_code, has_any_subres, has_priv)`: proves tier in `0..3`, monotonicity, and **Tier-0 Classification Soundness** (`tier == 0 => cap_mask == 0 && has_code == 0 && has_any_subres == 0 && has_priv == 0`).
      - `sec-mixed-content-ok?(top_scheme, sub_scheme, allow_http)`: HTTPS top-level never admits HTTP; remote origins never admit `aml:`; non-allowlisted schemes return `0`.
@@ -450,7 +450,7 @@ Gate 4 is a **build/CI merge acceptance gate** with explicit separation between 
      - `sec-frame-step(state, owner_gen, caller_gen, op)`: **7-state** scalar transition model covering both direct moves AND Wasm staged transfers (`0=FREE, 1=TAB_OWNED, 2=QUEUED, 3=COMP_OWNED, 4=RECLAIMED, 5=STAGED, 6=QUARANTINED` -- where state `6` models the frozen API's `reclaimed` + `ipc_quarantine` outcome on failed `ipc_commit_detach` re-validation), proving stale generation rejection, tab write/send legal ONLY in state `1`, pre-detach abort (`5 -> 1`) forbidden once external transfer begins, post-move/post-stage tab access returns `ERR_MOVED`, quarantine (`5 -> 6`) is terminal/unpublishable, and `COMP_RECV` transitions `2 -> 3`.
      - `sec-clip-depth-step(depth, op, max_depth)`: `PopClip` never drops `depth` below `1` (root compositor viewport clip unpoppable); `PushClip` never exceeds `max_depth`.
      - `sec-embed-quota-split(parent_rem, child_req, depth, max_depth)`: sibling quota deduction preserves `0 <= new_rem <= parent_rem` and `child_depth = depth + 1 <= max_depth`.
-2. **`lib/exp/browser/verify_sec_theorems.lean` (checked by `bench/verify/run_verify.aln --verify-acr-file` + `lean -DwarningAsError=true` + `#print axioms` restricted to `{propext, Classical.choice, Quot.sound}`)**:
+2. **`lib/browser/verify_sec_theorems.lean` (checked by `bench/verify/run_verify.aln --verify-acr-file` + `lean -DwarningAsError=true` + `#print axioms` restricted to `{propext, Classical.choice, Quot.sound}`)**:
    - Bitwise capability attenuation & lattice laws: `sec_cap_attenuate_subset` (`(child &&& ~~~parent) = 0`), idempotency, monotonicity, one-shot stripping of **both `G` (32) and `K` (64)** (`rights &&& ~~~96`), and `sec_cap_allows_zero_mask` (`doc_mask = 0 -> allows = 0` for all active capability bits).
    - Nonlinear pixel-budget safety (`w > 0 -> h > 0 -> w <= max_px / h -> w * h <= max_px`) and `BIPC` cumulative checked-addition stream bound (`0 <= acc <= max_stream_bytes -> 0 <= chunk_data_len <= 4056 -> chunk_data_len <= max_stream_bytes - acc -> acc + chunk_data_len <= max_stream_bytes`, covering partial final chunks and exact 32-byte `END` trailer subtraction).
 
@@ -460,17 +460,17 @@ Gate 4 is a **build/CI merge acceptance gate** with explicit separation between 
 
 ## 5. Unified Layout, Text, Paint & Compositor Pipeline
 
-### 5.1 Deterministic Q4 Geometry & Layout (`lib/exp/browser/layout*.aln`)
+### 5.1 Deterministic Q4 Geometry & Layout (`lib/browser/layout*.aln`)
 
-- **Q4 Coordinate Envelope**: All coordinates use Q4 fixed-point units (`1 px = 16 Q4`) clamped to `[-536870912, 536870911]` (`[-2^29, 2^29 - 1]`, matching `lib/exp/touch/verify_touch.aln`) with saturating arithmetic.
-- **Deterministic `f64 -> Q4` Text Measurement**: `q4-from-f64(x)` maps nonfinite or `<= 0.0` to `0`, else `floor(x * 16.0 + 0.5)` clamped to `[0, 536870911]`. Kerning uses `exp.ttf` (`kern` Format 0 only in v1); wrapping uses `exp.unicode/words` + `graphemes` with deterministic character fallback.
+- **Q4 Coordinate Envelope**: All coordinates use Q4 fixed-point units (`1 px = 16 Q4`) clamped to `[-536870912, 536870911]` (`[-2^29, 2^29 - 1]`, matching `lib/touch/verify_touch.aln`) with saturating arithmetic.
+- **Deterministic `f64 -> Q4` Text Measurement**: `q4-from-f64(x)` maps nonfinite or `<= 0.0` to `0`, else `floor(x * 16.0 + 0.5)` clamped to `[0, 536870911]`. Kerning uses `ttf` (`kern` Format 0 only in v1); wrapping uses `unicode/words` + `graphemes` with deterministic character fallback.
 - **Layout Modes**:
   1. **Block & Inline Flow (`layout_flow.aln`)**: block stacking (explicit `gap` in AML; margin collapsing in Legacy mode), inline span wrapping, tables (capped at `64` cols).
   2. **Flexbox (`layout.aln`)**: row/column, grow/shrink, wrap, alignment, gap, deterministic integer remainder distribution.
   3. **Grid (`layout_grid.aln`)**: fixed px, `fr` tracks (deterministic remainder allocation), `auto`, `(auto-fit <min-px>)`, row/col gaps.
   4. **Scroll & Virtualized `lazy-list`**: O(visible rows + overscan) windowing with scroll offsets clamped to `[0, max_scroll_q4]`.
 
-### 5.2 Validated DisplayList, Committed HitIndex & Tiled Paint (`lib/exp/browser/paint.aln`)
+### 5.2 Validated DisplayList, Committed HitIndex & Tiled Paint (`lib/browser/paint.aln`)
 
 - **DisplayList Command Set**: `FillRect`, `FillRoundedRect`, `StrokeRect`, `BlitGlyphRun`, `BlitBitmap`, `PushClip`, `PopClip`, and **`HitRegion(rect_q4, node_id, hit_kind, target_idx)`** (`hit_kind`: `0=Action(action_id)`, `1=Link(literal_url_idx)`, `2=Input(field_id)`, `3=Scroll(box_id)`).
 - **Compositor Validation Before Commit**:
@@ -479,16 +479,16 @@ Gate 4 is a **build/CI merge acceptance gate** with explicit separation between 
 - **Glyph Cache & `256×256` Tiled Rasterizer**:
   - Bounded FIFO glyph cache (`4,096` entries / `8 MiB`) keyed by **`(owner_dom, owner_gen, full_font_sha256, codepoint, size_q4)`** (full 32-byte SHA-256 + owner namespace prevents cross-origin cache collisions and probes).
   - Viewport divided into `256×256` RGBA tiles with per-tile command hashes for dirty-tile incremental repaints.
-  - **Pluggable `DisplaySink`s**: (1) Headless RGBA/PNG (`exp.png`), (2) `wasm32-web` `<canvas>` + Security HUD + AlienOS Inspector, (3) native host window / future Layer-0 framebuffer.
+  - **Pluggable `DisplaySink`s**: (1) Headless RGBA/PNG (`png`), (2) `wasm32-web` `<canvas>` + Security HUD + AlienOS Inspector, (3) native host window / future Layer-0 framebuffer.
 
 ---
 
-## 6. Phase 2: AlienWeb Dual-Serve Integration (`lib/exp/web/aml.aln`)
+## 6. Phase 2: AlienWeb Dual-Serve Integration (`lib/web/aml.aln`)
 
-Additive module over `exp.web.types` and `exp.web.html` (acyclic import `exp.web.aml -> exp.browser.{aml_ast,aml_bin,sec_validate}, exp.web.{types,html}`):
+Additive module over `web.types` and `web.html` (acyclic import `web.aml -> browser.{aml_ast,aml_bin,sec_validate}, web.{types,html}`):
 
 - **Opaque `SafeAml`**: Private constructor minted ONLY after `aml-sec-audit` passes; seals immutable canonical `.aml` text, `.amlb` binary, `risk_tier`, and `doc_sha256`. Server-side `SafeAml` is advisory serialization safety; receiving browsers ALWAYS re-audit independently.
-- **Response Helpers (Matching `exp.web.types` Convention)**:
+- **Response Helpers (Matching `web.types` Convention)**:
   - `resp-aml-text(status, headers, safe-aml)`: sets `Content-Type: application/vnd.alien.aml+sexp; charset=utf-8` and `X-Content-Type-Options: nosniff`.
   - `resp-aml-bin(status, headers, safe-aml)`: sets `Content-Type: application/vnd.alien.aml+bin` and `X-Content-Type-Options: nosniff`.
 - **RFC 9110 §12.5.1 Content Negotiation (`web-negotiate-aml`)**:
@@ -500,9 +500,9 @@ Additive module over `exp.web.types` and `exp.web.html` (acyclic import `exp.web
 
 ## 7. Phase 3: Tier-2 Bounded Legacy Web Engine
 
-### 7.1 Zero-Duplication Reuse of `exp.html5` & `exp.css_selector`
+### 7.1 Zero-Duplication Reuse of `html5` & `css_selector`
 
-- Directly imports `exp.html5`, `exp.html5_sanitize`, and `exp.css_selector` once available on `origin/main`. Phase 1 and Phase 2 have zero dependency on them.
+- Directly imports `html5`, `html5_sanitize`, and `css_selector` once available on `origin/main`. Phase 1 and Phase 2 have zero dependency on them.
 
 ### 7.2 CSS Stylesheet Parser & Cascade (`css_parse.aln`, `css_cascade.aln`)
 
@@ -510,7 +510,7 @@ Additive module over `exp.web.types` and `exp.web.html` (acyclic import `exp.web
 
 ### 7.3 Legacy Security Boundary, ES Subset VM & Mediated DOM (`js_parse.aln`, `js_vm.aln`, `js_dom.aln`)
 
-- **Classification**: Every legacy HTML page is admitted as **Tier 2 (`SCOPED_ORIGIN`, same-origin default)**, or **Tier 0 (`PURE_STATIC`)** ONLY in **Safe Reader Mode**, which cancels pending timers/fetches, revokes grants, runs `exp.html5_sanitize` fixpoint sanitization, disables JS completely, blocks ALL automatic subresource fetches, and re-admits before displaying the Tier-0 badge.
+- **Classification**: Every legacy HTML page is admitted as **Tier 2 (`SCOPED_ORIGIN`, same-origin default)**, or **Tier 0 (`PURE_STATIC`)** ONLY in **Safe Reader Mode**, which cancels pending timers/fetches, revokes grants, runs `html5_sanitize` fixpoint sanitization, disables JS completely, blocks ALL automatic subresource fetches, and re-admits before displaying the Tier-0 badge.
 - **Complete URL & Active-Sink Mediation Table**:
 
 | Legacy Construct | Policy Enforcement |
@@ -537,15 +537,15 @@ Additive module over `exp.web.types` and `exp.web.html` (acyclic import `exp.web
 ### 8.1 Planned Module Layout (Wave R0: every `lib/**/*.aln <= 2,000 LOC`, every fn `<= 150 LOC`, `max-waivers 0`)
 
 - **Phase 1 (Pure Core, `--caps none --strict-types`)**:
-  - `lib/exp/browser/{limits,sec_url,verify_sec,aml_ast,aml_parse,aml_bin,sec_validate,aml_vm,layout,layout_flow,layout_grid,paint,os_browser,browser}.aln`
-  - `lib/exp/browser/verify_sec_theorems.lean`
+  - `lib/browser/{limits,sec_url,verify_sec,aml_ast,aml_parse,aml_bin,sec_validate,aml_vm,layout,layout_flow,layout_grid,paint,os_browser,browser}.aln`
+  - `lib/browser/verify_sec_theorems.lean`
 - **Phase 1 (Adapters & Demos)**:
-  - `lib/exp/browser/net.aln` (`!io !fs-ro` native HTTP/1.1/2/3 + TLS 1.3 transport via `acr_http`/`acr_h2`/`acr_h3`/`acr_tls`)
+  - `lib/browser/net.aln` (`!io !fs-ro` native HTTP/1.1/2/3 + TLS 1.3 transport via `acr_http`/`acr_h2`/`acr_h3`/`acr_tls`)
   - `examples/alien_browser/{browser_cli,browser_wasm,build_browser_wasm}.aln` + `examples/alien_browser/web/` (zero-server interactive `wasm32-web` browser + Security HUD + AlienOS Inspector; uses bundled fixtures or an explicitly TCB-scoped host bridge)
 - **Phase 2 (AlienWeb Dual-Serve)**:
-  - `lib/exp/web/aml.aln` (`--caps none --strict-types`) + `examples/alien_browser/dual_serve.aln`
+  - `lib/web/aml.aln` (`--caps none --strict-types`) + `examples/alien_browser/dual_serve.aln`
 - **Phase 3 (Tier-2 Legacy Engine)**:
-  - `lib/exp/browser/{css_parse,css_cascade,legacy_bridge,js_parse,js_vm,js_dom}.aln` (`--caps none --strict-types`)
+  - `lib/browser/{css_parse,css_cascade,legacy_bridge,js_parse,js_vm,js_dom}.aln` (`--caps none --strict-types`)
 - **Tests & Benchmarks**:
   - `tests/browser/{run_browser_tests,test_browser_core,test_browser_security,test_browser_fuzz,test_browser_layout_paint,test_browser_os,test_browser_legacy,test_browser_wasm}.aln`
   - `bench/browser/{run_browser_bench,aml_vs_html_bench,layout_bench,paint_bench,js_vm_bench}.aln`
@@ -555,9 +555,9 @@ Additive module over `exp.web.types` and `exp.web.html` (acyclic import `exp.web
 Every phase MUST pass all repository hygiene and verification gates before merge:
 1. **Static, Format & Doc Gates**: `./build/alien-test --only 0` (Wave R0 zero new waivers), `build/alien-fmt --check`, `build/alien-run tools/scripts/sync-doc-links.aln --check`, `--caps none --strict-types` check on all pure modules, and `0` private/internal references.
 2. **Formal Verification Gate (Merge-Mandatory on Lean-Equipped Host)**:
-   - `build/alien --verify-native --lib-dir lib lib/exp/browser/verify_sec.aln` (100% pass).
-   - `build/alien --verify --lib-dir lib lib/exp/browser/verify_sec.aln` (Lean 4 extraction + kernel check of the scalar implementation, `0 sorry`).
-   - `build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/exp/browser/verify_sec_theorems.lean` (`lean -DwarningAsError=true`, `0 sorry`, `#print axioms` restricted to `{propext, Classical.choice, Quot.sound}`).
+   - `build/alien --verify-native --lib-dir lib lib/browser/verify_sec.aln` (100% pass).
+   - `build/alien --verify --lib-dir lib lib/browser/verify_sec.aln` (Lean 4 extraction + kernel check of the scalar implementation, `0 sorry`).
+   - `build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean` (`lean -DwarningAsError=true`, `0 sorry`, `#print axioms` restricted to `{propext, Classical.choice, Quot.sound}`).
    - Local hosts without `lean` on PATH may emit `[SKIP]` for Lean checks, but skipped runs are incomplete and do NOT satisfy merge acceptance.
 3. **Adversarial Security Suite (`test_browser_security.aln`)**:
    - URL/scheme/IDNA smuggling (`javascript:`, `JaVaScRiPt:`, `java\tscript:`, `\\evil.com`, `https://good.com@evil.com`, `file:///etc/passwd`, `data:text/html,...`, NULs, encoded authority delimiters, malformed `xn--`, mixed-script IDN homographs, remote->`aml:` block).
@@ -568,12 +568,12 @@ Every phase MUST pass all repository hygiene and verification gates before merge
    - VM & Legacy Tier-2 security tests: `AMLV1` transactional rollback of BOTH state and staged effects on fault; uncatchable JS fuel/heap exhaustion bypassing `catch`/`finally`; `eval`/`new Function`/`innerHTML`/`document.write`/`<meta refresh>`/`<a ping>` rejected; Safe Reader Mode cancels pending effects, revokes caps, sanitizes fixpoint, and blocks all auto-fetches.
 4. **Deterministic 50,000-Trial Fuzz Gate (`test_browser_fuzz.aln`)**:
    - Fixed PRNG seed (`--seed <u64>`, default printed in output) running 50,000 hostile mutations across `.aml`, `.amlb` (including shared-child DAGs, property-slice overlaps, trailing bytes, section overlaps, CRC mismatches, declared-tier spoofing, canonical round-trip `encode(decode(b)) == b`, alternative-encoding rejection, and text/binary rejection equivalence), URL parser, CSS, and JS VM under explicit memory/fuel caps (`--gc-size` bounded, zero uncaught raises, zero OOM).
-   - Wired into `tests/browser/run_browser_tests.aln` and registered in `tests/run_exp_pkg_test.aln` (plus live Wasm Node.js E2E test in `test_browser_wasm.aln`).
+   - Wired into `tests/browser/run_browser_tests.aln` and registered in `tests/run_pkg_test.aln` (plus live Wasm Node.js E2E test in `test_browser_wasm.aln`).
 
 ### 8.3 Competitive Benchmarks & Optional Comparators (`bench/browser/`)
 
 Reproducible quiet-window benchmarks comparing:
-- **W1 (Parse + Validate + Style)**: `.aml` & `.amlb` vs HTML5 + CSS (`exp.html5` + `exp.css_selector` required in-repo baseline; optional external comparators C `lexbor`, Rust `html5ever`, Node/V8 emit `[SKIP]` if absent). Target: `.amlb` cold parse+style **>= 20x faster** and **>= 3x smaller** on the wire than equivalent HTML5+CSS on the pinned corpus.
+- **W1 (Parse + Validate + Style)**: `.aml` & `.amlb` vs HTML5 + CSS (`html5` + `css_selector` required in-repo baseline; optional external comparators C `lexbor`, Rust `html5ever`, Node/V8 emit `[SKIP]` if absent). Target: `.amlb` cold parse+style **>= 20x faster** and **>= 3x smaller** on the wire than equivalent HTML5+CSS on the pinned corpus.
 - **W2 (Layout)**: 1,000-node flow, 200-card responsive Grid, 10,000-row virtualized `lazy-list` (vs optional Rust `taffy` / Go / Node).
 - **W3 (Tiled RGBA Paint)**: 1280×720 full paint `<= 16 ms`; incremental single-tile dirty repaint `<= 2 ms`.
 - **W4 (AlienOS Multi-Domain Browser)**: Recycled tab admission, `BIPC v1` `DisplayList` handoff, and crash recovery latency.
@@ -587,9 +587,9 @@ Reproducible quiet-window benchmarks comparing:
 2. **Phase 1 (Security Core + AML + Layout/Paint + AlienOS Browser + Wasm Demo)**:
    - Implement pure core modules, `verify_sec` + Lean 4 (`0 sorry`), `net.aln`, headless PNG CLI, and zero-server `wasm32-web` interactive demo; pass all Phase 1 acceptance gates (§8.2) and land on `origin/main`.
 3. **Phase 2 (AlienWeb Dual-Serve)**:
-   - Coordinate with `exp.web` owners, implement `lib/exp/web/aml.aln` (`SafeAml`, RFC 9110 `Accept` negotiation, `Vary: Accept`) and live dual-serve demo; pass gates and land.
+   - Coordinate with `web` owners, implement `lib/web/aml.aln` (`SafeAml`, RFC 9110 `Accept` negotiation, `Vary: Accept`) and live dual-serve demo; pass gates and land.
 4. **Phase 3 (Tier-2 Legacy Engine & Competitive Benchmarks)**:
-   - Implement CSS parser/cascade, `legacy_bridge` over `exp.html5` + `exp.css_selector`, fuel-bounded ES VM + mediated DOM, Safe Reader Mode, and `bench/browser/`; profile and optimize until #1 or measured architectural ceiling; pass all gates and land.
+   - Implement CSS parser/cascade, `legacy_bridge` over `html5` + `css_selector`, fuel-bounded ES VM + mediated DOM, Safe Reader Mode, and `bench/browser/`; profile and optimize until #1 or measured architectural ceiling; pass all gates and land.
 
 ## Runnable Implementation & Verification
 
@@ -600,9 +600,9 @@ Reproducible quiet-window benchmarks comparing:
 
 ## Using Universal AlienMVC with AlienBrowser & the Compositor
 
-**[Universal AlienMVC](ALIEN-MVC-GUIDE.md)** integrates with AlienBrowser at two clean boundaries without modifying `lib/exp/browser/*`:
+**[Universal AlienMVC](ALIEN-MVC-GUIDE.md)** integrates with AlienBrowser at two clean boundaries without modifying `lib/browser/*`:
 
-1. **Web dual-serve**: AlienMVC web controllers can pair `defview` `SafeHtml` responses with explicit `exp.web.aml/safe-aml-seal` + `web-negotiate-aml` for native `.aml`/`.amlb` clients.
-2. **Compositor `DisplayList` presentation**: [`lib/exp/mvc/display.aln`](../lib/exp/mvc/display.aln) lowers `defui-view` `VNode` trees into `exp.browser.paint/DisplayCmd` frames validated through `compositor-validate-display-list` (`HIT-ACTION` bounds-checked for every hit region), powering both Native Desktop apps ([`exp.mvc.desktop`](../lib/exp/mvc/desktop.aln)) and 2-domain AlienOS GUI apps ([`exp.mvc.os`](../lib/exp/mvc/os.aln)).
+1. **Web dual-serve**: AlienMVC web controllers can pair `defview` `SafeHtml` responses with explicit `web.aml/safe-aml-seal` + `web-negotiate-aml` for native `.aml`/`.amlb` clients.
+2. **Compositor `DisplayList` presentation**: [`lib/mvc/display.aln`](../lib/mvc/display.aln) lowers `defui-view` `VNode` trees into `browser.paint/DisplayCmd` frames validated through `compositor-validate-display-list` (`HIT-ACTION` bounds-checked for every hit region), powering both Native Desktop apps ([`mvc.desktop`](../lib/mvc/desktop.aln)) and 2-domain AlienOS GUI apps ([`mvc.os`](../lib/mvc/os.aln)).
 
 See the **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, and **[Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md)**.

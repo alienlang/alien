@@ -20,9 +20,9 @@
 ;;;      ALIEN_BENCH_ITERS (graph replays per measurement, default 20), ALIEN_BENCH_SHAPES (comma list of
 ;;;      flagship, ranker, wide, short; default all), ALIEN_BENCH_OUT (optional JSON results path).
 
-(import exp.ml.runtime :as rt)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the benchmark with a label.
 (def- check ((label str) (ok bool)) -> bool

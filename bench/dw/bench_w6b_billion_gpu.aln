@@ -10,11 +10,11 @@
 ;;;       5. W6B_MGPU8_RADIX_TOPN_1B : 1B rows exact 4-pass 64-way bank-striped Radix Histogram + Top-100
 
 (import result :as res)
-(import exp.str :as estr)
-(import exp.sh :as sh)
-(import exp.dw.schema :as s)
-(import exp.dw.gpu_exec :as ge)
-(import exp.dw.gpu_multi :as gm)
+(import str :as estr)
+(import sh :as sh)
+(import dw.schema :as s)
+(import dw.gpu_exec :as ge)
+(import dw.gpu_multi :as gm)
 
 ;; Insert f64 into sorted ascending list for exact median computation.
 (def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)

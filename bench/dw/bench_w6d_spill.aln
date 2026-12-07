@@ -4,8 +4,8 @@
 ;;;   2. W6D_SPILL_MERGE_SORT_2M : 2,000,000 unsorted i64 keys across 16 CRC32C sorted disk runs
 
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.exec_spill :as sp)
+(import dw.schema :as s)
+(import dw.exec_spill :as sp)
 
 ;; Fill synthetic deterministic join keys & values.
 (def- fill-l-lp ((i i64) (n i64) (ks !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)

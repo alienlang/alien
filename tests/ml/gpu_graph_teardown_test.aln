@@ -6,10 +6,10 @@
 ;;;   build/alien --file tests/ml/gpu_graph_teardown_test.aln --lib-dir lib --bin /tmp/gtt -O2
 ;;;   /tmp/gtt --call main [-- --rt build/alien-ml-rt]
 
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_streams :as cs)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_streams :as cs)
 
 ;; Unwraps an ok result or fails with the operation name.
 (def- must ((what str) (r (pair sym any))) -> any !try

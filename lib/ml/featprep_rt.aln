@@ -1,0 +1,554 @@
+;;; CPU feature preprocessing RPCs and FeatureSpec execution.
+(module ml.featprep_rt
+  (import ml.featprep :as fp)
+  (import ml.runtime :as rt)
+  (import ml.exec_rt :as ex)
+  (import ml.tensor :as ten)
+  (import ml.recsys :as rec)
+  (import ml.data :as data)
+  (import ml.bin_codec :as bc)
+  (import str :as s)
+  (export hash-ids! hash-bytes! hash-bucket! hashed-cross!
+          vocab-build! vocab-remap! dense-transform! dense-stats! quantile-boundaries! list-slice!
+          FeatureBatch featurebatch-dense featurebatch-sparse featurebatch-handles
+          featprep-cpu-thread-budget featprep-run! featprep-run-shard!)
+
+  ;; Owns the listed daemon handles once; singleton sparse bags share offsets.
+  ;; Free with rt-free or let the enclosing epoch reclaim the batch.
+  (struct FeatureBatch
+    (dense ten/Tensor)
+    (sparse (list rec/CsrBag))
+    (handles (list i64)))
+
+  ;; Frames one synchronous request and checks its reply before exposing the payload.
+  (def- feature-rpc ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((id (str (fx+ 1 (fxand (sys-time-ns) 1073741823))))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " id " " cmd)))
+           (prefix (cat "OK " id " ")))
+      (if (eq (car rr) 'err) rr
+        (let ((resp (cdr rr)))
+          (cond
+            ((s/starts-with resp "ERR ") (cons 'err resp))
+            ((s/starts-with resp prefix) (cons 'ok (sub resp (len prefix) (len resp))))
+            (t (cons 'err (cat "feature RPC: unexpected response: " resp))))))))
+
+  ;; Accepts only positive, fixnum-sized handle IDs from the daemon.
+  (def- parse-handle ((token str)) -> (? i64)
+    (let ((h (s/parse-int-strict token)))
+      (if (and (numberp h) (> h 0) (<= h 1152921504606846975)) h nil)))
+
+  ;; Executes a standalone feature verb returning one handle.
+  (def- handle-rpc ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let ((r (feature-rpc sess cmd)))
+      (if (eq (car r) 'err) r
+        (let ((h (parse-handle (cdr r))))
+          (if (null h) (cons 'err (cat "feature RPC: invalid handle: " (cdr r))) (cons 'ok h))))))
+
+  ;; Renders the full unsigned seed, even beyond the fixnum range.
+  (def- seed-text ((seed fp/U64)) -> str
+    (str (+ (car seed) (* (cdr seed) 4294967296))))
+
+  ;; Validates hash names before interpolating them into the wire command.
+  (def- hash-rpc ((sess rt/RtSession) (op str) (alg sym) (seed fp/U64) (args str)) -> (pair sym any) (!io !net !try)
+    (if (fp/hash-seed-valid-p alg seed)
+      (handle-rpc sess (cat op " " (str alg) " " (seed-text seed) " " args))
+      (cons 'err "feature hash: invalid algorithm or seed")))
+
+  ;; Hashes i64 IDs and returns a u64 handle; download bytes for all 64 bits.
+  (def hash-ids! ((sess rt/RtSession) (alg sym) (seed fp/U64) (ids i64)) -> (pair sym any) (!io !net !try)
+    (hash-rpc sess "HASH_IDS" alg seed (str ids)))
+
+  ;; Hashes each byte string from paired i64 offsets and u8 data handles.
+  (def hash-bytes! ((sess rt/RtSession) (alg sym) (seed fp/U64) (offsets i64) (bytes i64)) -> (pair sym any) (!io !net !try)
+    (hash-rpc sess "HASH_BYTES" alg seed (cat (str offsets) " " (str bytes))))
+
+  ;; Emits i64 bucket IDs via unsigned modulo. When bytes is nil, input is IDs.
+  (def hash-bucket! ((sess rt/RtSession) (alg sym) (seed fp/U64) (buckets i64)
+                      (input i64) (bytes (? i64))) -> (pair sym any) (!io !net !try)
+    (hash-rpc sess "HASH_BUCKET" alg seed (cat (str buckets) " " (str input)
+                                            (if (null bytes) "" (cat " " (str bytes))))))
+
+  ;; Collects decimal handle tokens in wire order.
+  (def- handle-tokens ((hs (list i64)) (acc (list str))) -> (list str)
+    (if (null hs) (reverse acc) (handle-tokens (cdr hs) (cons (str (car hs)) acc))))
+
+  ;; Formats handle operands without passing arbitrary tokens to the daemon.
+  (def- handle-args ((hs (list i64))) -> str
+    (s/join-nonempty (handle-tokens hs nil) " "))
+
+  ;; Hashes ordered concatenated little-endian IDs into categorical buckets.
+  (def hashed-cross! ((sess rt/RtSession) (seed fp/U64) (buckets i64) (columns (list i64))) -> (pair sym any) (!io !net !try)
+    (if (fp/hash-seed-valid-p 'xxh64 seed)
+      (handle-rpc sess (cat "HASHED_CROSS " (seed-text seed) " " (str buckets) " " (handle-args columns)))
+      (cons 'err "hashed cross: invalid seed")))
+
+  ;; Builds a tensor-backed vocab handle. Missing counts default to one per ID.
+  (def vocab-build! ((sess rt/RtSession) (ids i64) (counts (? i64)) (min-count i64)) -> (pair sym any) (!io !net !try)
+    (handle-rpc sess (cat "VOCAB_BUILD " (str ids) " " (if (null counts) "none" (str counts)) " " (str min-count))))
+
+  ;; Categorifies i64 IDs, appending seeded xxHash64 buckets after known IDs.
+  (def vocab-remap! ((sess rt/RtSession) (ids i64) (table i64) (num-oov i64) (seed fp/U64)) -> (pair sym any) (!io !net !try)
+    (if (fp/hash-seed-valid-p 'xxh64 seed)
+      (handle-rpc sess (cat "VOCAB_REMAP " (str ids) " " (str table) " " (str num-oov) " " (seed-text seed)))
+      (cons 'err "vocab remap: invalid seed")))
+
+  ;; Applies f64 config rows to equal-length f32 columns into a row-major f32 handle.
+  (def dense-transform! ((sess rt/RtSession) (params i64) (columns (list i64))) -> (pair sym any) (!io !net !try)
+    (handle-rpc sess (cat "DENSE_TRANSFORM " (str params) " " (handle-args columns))))
+
+  ;; Fits finite values, returning an f64 handle [count, mean, M2, min, max].
+  (def dense-stats! ((sess rt/RtSession) (column i64)) -> (pair sym any) (!io !net !try)
+    (handle-rpc sess (cat "DENSE_STATS " (str column))))
+
+  ;; Fits sorted, distinct f32 edges from a finite sample for rt-bucketize.
+  (def quantile-boundaries! ((sess rt/RtSession) (sample i64) (num-buckets i64)) -> (pair sym any) (!io !net !try)
+    (handle-rpc sess (cat "QUANTILE_BOUNDARIES " (str sample) " " (str num-buckets))))
+
+  ;; Slices each CSR row then optionally deduplicates; returns packed [offsets, values].
+  (def list-slice! ((sess rt/RtSession) (values i64) (offsets i64) (n i64) (last bool) (unique bool)) -> (pair sym any) (!io !net !try)
+    (handle-rpc sess (cat "LIST_SLICE " (str values) " " (str offsets) " " (str n)
+                         (if last " 1" " 0") (if unique " 1" " 0"))))
+
+  ;; Reads the daemon's configured CPU pool width after environment clamping.
+  ;; Individual kernels may use fewer threads for small or serial operations.
+  (def featprep-cpu-thread-budget ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt/rt-info sess)))
+      (if (eq (car r) 'err) r
+        (let* ((info (cdr r))
+               (n (s/parse-int-strict (map-get-or info "cpu_threads" ""))))
+          (if (and (equal (map-get-or info "backend" "") "cpu") (numberp n) (> n 0) (<= n 2147483647))
+            (cons 'ok n)
+            (cons 'err "feature preprocessing: invalid CPU thread budget in daemon INFO"))))))
+
+  ;; Unwraps inside an epoch transaction, where the fault boundary reclaims temporaries.
+  (def- must ((r (pair sym any))) -> any
+    (if (eq (car r) 'ok) (cdr r) (error (cdr r))))
+
+  ;; Borrows a whole runtime buffer: a contiguous zero-offset view (e.g. a row-prefix t-slice)
+  ;; can still cover only part of its parent allocation, which the feature verbs would read in full.
+  (def- full-rt-handle-p ((x ten/Tensor)) -> bool
+    (and (ten/tensor-is-rt-p x) (ten/tensor-contiguous-p x) (fx= (ten/tensor-offset x) 0)
+         (equal (ten/tensor-node x) '(const))))
+
+  ;; Borrows a whole daemon buffer, uploads realized host data, or runs any other daemon view or lazy
+  ;; tensor (e.g. t-contiguous of an offset slice) into a fresh n-element buffer (an epoch temporary).
+  (def- tensor-handle! ((sess rt/RtSession) (x ten/Tensor) (dtype sym) (n i64)) -> i64 (!io !fs !net !try)
+    (cond
+      ((not (and (eq (ten/tensor-dtype x) dtype) (fx= (ten/tensor-numel x) n)))
+       (error "feature input: unexpected tensor dtype, size or view"))
+      ((full-rt-handle-p x) (ten/tensor-rt-handle x))
+      ((ten/tensor-is-pure-p x) (ten/tensor-rt-handle (must (ex/ml-upload-tensor! sess x))))
+      (t (ten/tensor-rt-handle (car (must (ex/ml-run! sess (list (ten/t-contiguous x)) nil)))))))
+
+  ;; Resolves one scalar column from its packed vector or Tensor representation.
+  (def- column-handle! ((sess rt/RtSession) (cols (map str any)) (name str) (dtype sym) (rows i64)) -> i64 (!io !fs !net !try)
+    (let ((x (map-get-or cols name nil)))
+      (cond
+        ((and (eq dtype 'f32) (f32-vecp x) (fx= (len x) rows)) (must (rt/rt-upload-f32 sess x)))
+        ((and (eq dtype 'i64) (i64-vecp x) (fx= (len x) rows)) (must (rt/rt-upload-i64 sess x)))
+        ((and (ten/tensor-p x) (or (equal (ten/tensor-shape x) (list rows))
+                                  (equal (ten/tensor-shape x) (list rows 1))))
+         (tensor-handle! sess x dtype rows))
+        (t (error (cat "feature input: missing or invalid scalar column " name))))))
+
+  ;; Flattens dense config rows into the wire ordering with one packed allocation.
+  (def- dense-params ((xs (list fp/DenseFeature)) (i i64) (acc (list f64))) -> (list f64)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= i 8) (dense-params (cdr xs) 0 acc))
+      (t (dense-params xs (fx+ i 1) (cons (at (fp/densefeature-params (car xs)) i) acc)))))
+
+  ;; Uploads the named dense inputs in feature order.
+  (def- dense-inputs! ((sess rt/RtSession) (xs (list fp/DenseFeature)) (cols (map str any))
+                       (rows i64) (acc (list i64))) -> (list i64) (!io !fs !net !try)
+    (if (null xs) (reverse acc)
+      (dense-inputs! sess (cdr xs) cols rows
+                     (cons (column-handle! sess cols (fp/densefeature-source (car xs)) 'f32 rows) acc))))
+
+  ;; Uploads dense columns and groups their configs into one fused transform.
+  (def- run-dense! ((sess rt/RtSession) (xs (list fp/DenseFeature)) (cols (map str any)) (rows i64)) -> i64 (!io !fs !net !try)
+    (if (null xs) (must (rt/rt-fill sess 'f32 0 0.0))
+      (let* ((params (f64-vec-from-list (dense-params xs 0 nil)))
+             (cfg (must (rt/rt-upload-f64 sess params)))
+             (hs (dense-inputs! sess xs cols rows nil)))
+        (must (dense-transform! sess cfg hs)))))
+
+  ;; Extracts a contiguous span into a new daemon buffer, including empty spans.
+  (def- slice-handle! ((sess rt/RtSession) (h i64) (off i64) (n i64)) -> i64 (!io !net !try)
+    (must (rt/rt-copy-strided sess h off (list n) (list 1) n 0 (list 1))))
+
+  ;; Splits packed slice output into CsrBag's two handles without downloading values.
+  (def- run-list! ((sess rt/RtSession) (x any) (f fp/SparseFeature) (rows i64)) -> rec/CsrBag (!io !fs !fs-ro !net !try)
+    (if (not (and (rec/csrbag-p x) (fx= (rec/csrbag-batch-size x) rows) (null (rec/csrbag-weights x))))
+      (error "feature input: expected unweighted CsrBag with matching batch size")
+      (let* ((v (rec/csrbag-values x))
+             (n (ten/tensor-numel v))
+             (vh (tensor-handle! sess v 'i64 n))
+             (oh (tensor-handle! sess (rec/csrbag-offsets x) 'i64 (fx+ rows 1)))
+             (packed (must (list-slice! sess vh oh (fp/sparsefeature-limit f)
+                                       (fp/sparsefeature-last f) (fp/sparsefeature-unique f))))
+             (tail (slice-handle! sess packed rows 1))
+             (nnz (i64-vec-ref (must (rt/rt-download-i64 sess tail)) 0))
+             (out-off (slice-handle! sess packed 0 (fx+ rows 1)))
+             (out-val (slice-handle! sess packed (fx+ rows 1) nnz)))
+        (rec/make-csrbag rows (ten/tensor-from-rt-handle out-val 'i64 (list nnz))
+                         (ten/tensor-from-rt-handle out-off 'i64 (list (fx+ rows 1))) nil))))
+
+  ;; Uploads the two or three ordered cross operands.
+  (def- cross-inputs! ((sess rt/RtSession) (names (list str)) (cols (map str any)) (rows i64)
+                       (acc (list i64))) -> (list i64) (!io !fs !net !try)
+    (if (null names) (reverse acc)
+      (cross-inputs! sess (cdr names) cols rows (cons (column-handle! sess cols (car names) 'i64 rows) acc))))
+
+  ;; Dispatches a categorical transform that emits one value per row.
+  (def- run-categorical! ((sess rt/RtSession) (f fp/SparseFeature) (cols (map str any)) (rows i64)) -> i64 (!io !fs !net !try)
+    (let* ((kind (fp/sparsefeature-kind f))
+           (names (fp/sparsefeature-sources f))
+           (name (car names))
+           (alg (fp/sparsefeature-alg f))
+           (seed (fp/sparsefeature-seed f))
+           (buckets (fp/sparsefeature-buckets f)))
+      (cond
+        ((eq kind 'bytes)
+         (let ((x (map-get-or cols name nil)))
+           (if (and (fp/bytecolumn-p x) (fx= (len (fp/bytecolumn-offsets x)) (fx+ rows 1)))
+             (let* ((off (must (rt/rt-upload-i64 sess (fp/bytecolumn-offsets x))))
+                    (raw (fp/bytecolumn-bytes x))
+                    (bv (must (rt/rt-upload-bytes sess 'u8 (len raw) raw))))
+               (must (hash-bucket! sess alg seed buckets off bv)))
+             (error (cat "feature input: missing or invalid byte column " name)))))
+        ((eq kind 'cross)
+         (must (hashed-cross! sess seed buckets (cross-inputs! sess names cols rows nil))))
+        (t (let ((h (column-handle! sess cols name 'i64 rows)))
+             (if (eq kind 'vocab)
+               (must (vocab-remap! sess h (fp/sparsefeature-table f) buckets seed))
+               (must (hash-bucket! sess alg seed buckets h nil))))))))
+
+  ;; Executes the sparse plan, sharing one identity offset tensor across scalar outputs.
+  (def- run-sparse! ((sess rt/RtSession) (xs (list fp/SparseFeature)) (cols (map str any)) (lists (map str any))
+                     (rows i64) (shared (? ten/Tensor)) (acc (list rec/CsrBag)) (keep (list i64)))
+    -> (pair (list rec/CsrBag) (list i64))
+    (!io !fs !fs-ro !net !try)
+    (if (null xs) (cons (reverse acc) keep)
+      (let* ((f (car xs))
+             (kind (fp/sparsefeature-kind f)))
+        (if (eq kind 'list)
+          (let* ((x (map-get-or lists (car (fp/sparsefeature-sources f)) nil))
+                 (bag (run-list! sess x f rows)))
+            (run-sparse! sess (cdr xs) cols lists rows shared (cons bag acc)
+                         (cons (ten/tensor-rt-handle (rec/csrbag-offsets bag))
+                               (cons (ten/tensor-rt-handle (rec/csrbag-values bag)) keep))))
+          (let* ((v (run-categorical! sess f cols rows))
+                 (o (if (null shared)
+                      (ten/tensor-from-rt-handle (must (rt/rt-arange sess 'i64 (fx+ rows 1))) 'i64 (list (fx+ rows 1)))
+                      shared))
+                 (bag (rec/make-csrbag rows (ten/tensor-from-rt-handle v 'i64 (list rows)) o nil)))
+            (run-sparse! sess (cdr xs) cols lists rows o (cons bag acc)
+                         (cons v (if (null shared) (cons (ten/tensor-rt-handle o) keep) keep))))))))
+
+  ;; Executes a validated spec in an epoch, retaining only output handles on success.
+  (def- run-columns! ((sess rt/RtSession) (spec fp/FeatureSpec) (cols (map str any)) (lists (map str any)) (rows i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (rt/with-ml-epoch sess
+      (lambda ()
+        (let* ((ds (fp/featurespec-dense spec))
+               (dh (run-dense! sess ds cols rows))
+               (csr (run-sparse! sess (fp/featurespec-sparse spec) cols lists rows nil nil (list dh))))
+          (make-featurebatch (ten/tensor-from-rt-handle dh 'f32 (list rows (len ds))) (car csr) (cdr csr))))
+      featurebatch-handles))
+
+  ;; Tracks consecutive registers while assembling a read-only batch in reverse order.
+  (struct FeatureOps
+    (count i64)
+    (lines (list str)))
+
+  ;; Adds one op; its output is the register at the old count.
+  (def- add-op ((ops FeatureOps) (line str)) -> FeatureOps
+    (make-featureops (fx+ (featureops-count ops) 1) (cons line (featureops-lines ops))))
+
+  ;; References the next batch result, not an externally owned handle.
+  (def- next-reg ((ops FeatureOps)) -> str
+    (cat "r:" (str (featureops-count ops))))
+
+  ;; Spreads two bytes into four ASCII hex digits in wire byte order.
+  (def- hex-pair ((word i64)) -> str
+    (let* ((hi (fxand (fxshr word 4) 3855))
+           (lo (fxand word 3855))
+           (d (fxor (fxand hi 15) (fxor (fxshl (fxand lo 15) 8)
+                      (fxor (fxshl (fxand hi 3840) 8) (fxshl (fxand lo 3840) 16)))))
+           ;; Adding 6 raises bit 4 in each lane exactly for digits a..f.
+           (a (fxand (fxshr (fx+ d 101058054) 4) 16843009)))
+      (bytes-u32 (fx+ (fx+ d 808464432) (fx* a 39)))))
+
+  ;; Renders a little-endian 32-bit limb as eight hex digits.
+  (def- hex-word ((word i64)) -> str
+    (cat (hex-pair word) (hex-pair (fxshr word 16))))
+
+  ;; Encodes dense config bits directly, without a packed vector or upload RPC.
+  (def- config-hex ((xs (list fp/DenseFeature)) (i i64) (acc (list str))) -> str
+    (cond
+      ((null xs) (bytes-concat (reverse acc)))
+      ((fx= i 8) (config-hex (cdr xs) 0 acc))
+      (t (let ((b (bc/f64-to-bits (at (fp/densefeature-params (car xs)) i))))
+           (config-hex xs (fx+ i 1) (cons (hex-word (cdr b)) (cons (hex-word (car b)) acc)))))))
+
+  ;; Encodes signed IDs without decimal conversion or truncation to f64.
+  (def- ids-hex ((x i64-vec) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (let ((v (at x i)))
+        (ids-hex x (fx- i 1) (cons (hex-word (fxand v 4294967295))
+                              (cons (hex-word (fxand (fxshr v 32) 4294967295)) acc))))))
+
+  ;; Uses the packed vector's already-rounded f32 bits, like rt-upload-f32.
+  (def- f32-hex ((x f32-vec) (i i64) (acc (list str))) -> str
+    (if (fx< i 0) (bytes-concat acc)
+      (f32-hex x (fx- i 1) (cons (hex-word (bc/f32-rounded-to-bits (at x i))) acc))))
+
+  ;; Adds a bounded host payload as a temporary batch register.
+  (def- add-load ((ops FeatureOps) (dtype str) (n i64) (hex str)) -> (pair str FeatureOps)
+    (cons (next-reg ops) (add-op ops (cat "LOAD_FEATURE " dtype " " (str n)
+                                       (if (fx= n 0) "" (cat " " hex))))))
+
+  ;; Packs a realized f32 tensor exactly as ml-upload-tensor! does.
+  (def- f32-list-hex ((xs (list any)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc))
+      (f32-list-hex (cdr xs) (cons (hex-word (bc/f32-to-bits (car xs))) acc))))
+
+  ;; Resolves packed or realized host columns and entire resident buffers.
+  (def- inline-col ((x any) (dt sym) (n i64) (ops FeatureOps)) -> (? (pair str FeatureOps))
+    (cond
+      ((and (eq dt 'f32) (f32-vecp x) (fx= (len x) n))
+       (add-load ops "f32" n (f32-hex x (fx- n 1) nil)))
+      ((and (eq dt 'i64) (i64-vecp x) (fx= (len x) n))
+       (add-load ops "i64" n (ids-hex x (fx- n 1) nil)))
+      ((and (ten/tensor-p x) (eq (ten/tensor-dtype x) dt)
+            (or (equal (ten/tensor-shape x) (list n)) (equal (ten/tensor-shape x) (list n 1))))
+       (cond
+         ((full-rt-handle-p x) (cons (cat "h:" (str (ten/tensor-rt-handle x))) ops))
+         ((not (ten/tensor-is-pure-p x)) nil)
+         ((eq dt 'f32) (add-load ops "f32" n (f32-list-hex (ten/tensor-to-list x) nil)))
+         (t (inline-col (i64-vec-from-list (ten/tensor-to-list x)) dt n ops))))
+      (t nil)))
+
+  ;; Collects dense column references after the config register.
+  (def- inline-dense ((xs (list fp/DenseFeature)) (cols (map str any)) (rows i64)
+                      (ops FeatureOps) (refs (list str))) -> (? FeatureOps)
+    (if (null xs) (add-op ops (string-join (cons "DENSE_TRANSFORM" (reverse refs)) " "))
+      (let ((p (inline-col (map-get-or cols (fp/densefeature-source (car xs)) nil) 'f32 rows ops)))
+        (if (null p) nil (inline-dense (cdr xs) cols rows (cdr p) (cons (car p) refs))))))
+
+  ;; Resolves ordered categorical sources, including all operands of a cross.
+  (def- inline-ids ((xs (list str)) (cols (map str any)) (rows i64) (ops FeatureOps)
+                    (refs (list str))) -> (? (pair (list str) FeatureOps))
+    (if (null xs) (cons (reverse refs) ops)
+      (let ((p (inline-col (map-get-or cols (car xs) nil) 'i64 rows ops)))
+        (if (null p) nil (inline-ids (cdr xs) cols rows (cdr p) (cons (car p) refs))))))
+
+  ;; Emits a scalar categorical op only when its complete operands are available inline.
+  (def- inline-cat ((f fp/SparseFeature) (cols (map str any)) (rows i64) (ops FeatureOps))
+    -> (? (pair i64 FeatureOps))
+    (let* ((k (fp/sparsefeature-kind f)) (names (fp/sparsefeature-sources f))
+           (seed (seed-text (fp/sparsefeature-seed f))) (buckets (str (fp/sparsefeature-buckets f)))
+           (p (cond
+                ((eq k 'list) nil)
+                ((eq k 'bytes)
+                 (let ((x (map-get-or cols (car names) nil)))
+                   (if (and (fp/bytecolumn-p x) (fx= (len (fp/bytecolumn-offsets x)) (fx+ rows 1))
+                            (fx<= (len (fp/bytecolumn-bytes x)) 4096))
+                     (let* ((off (add-load ops "i64" (fx+ rows 1) (ids-hex (fp/bytecolumn-offsets x) rows nil)))
+                            (raw (fp/bytecolumn-bytes x))
+                            (v (add-load (cdr off) "u8" (len raw) (s/bytes-to-hex raw))))
+                       (cons (list (car off) (car v)) (cdr v))) nil)))
+                (t (inline-ids names cols rows ops nil)))))
+      (if (null p) nil
+        (let* ((refs (car p)) (next (cdr p))
+               (line (cond
+                       ((eq k 'cross) (cat "HASHED_CROSS " seed " " buckets " " (string-join refs " ")))
+                       ((eq k 'vocab) (cat "VOCAB_REMAP " (car refs) " h:" (str (fp/sparsefeature-table f))
+                                           " " buckets " " seed))
+                       (t (cat "HASH_BUCKET " (str (fp/sparsefeature-alg f)) " " seed " " buckets " "
+                               (string-join refs " "))))))
+          (cons (featureops-count next) (add-op next line))))))
+
+  ;; Describes a sparse output's registers and shape; scalar bags share offsets.
+  (struct SparseOutput
+    (values i64)
+    (offsets (? i64))
+    (nnz i64))
+
+  ;; Reads one bounded host CSR row for exact deduplicated shape prediction.
+  (def- row-ids ((v i64-vec) (i i64) (start i64) (acc (list i64))) -> (list i64)
+    (if (fx< i start) acc (row-ids v (fx- i 1) start (cons (at v i) acc))))
+
+  ;; Predicts the packed result length without a metadata RPC. The daemon still
+  ;; validates the offsets and computes LIST_SLICE using its normal kernel.
+  (def- list-nnz ((f fp/SparseFeature) (v i64-vec) (o i64-vec) (i i64) (start i64) (nnz i64)) -> (? i64)
+    (if (fx= i (len o)) (if (fx= start (len v)) nnz nil)
+      (let ((end (at o i)))
+        (if (or (fx< end start) (fx> end (len v))) nil
+          (let* ((limit (fp/sparsefeature-limit f)) (width (fx- end start))
+                 (n (cond ((fp/sparsefeature-unique f)
+                           (len (fp/list-slice-ref (row-ids v (fx- end 1) start nil) limit (fp/sparsefeature-last f) t)))
+                          ((fx< width limit) width)
+                          (t limit))))
+            (list-nnz f v o (fx+ i 1) end (fx+ nnz n)))))))
+
+  ;; Copies a known span out of the daemon's packed LIST_SLICE result.
+  (def- copy-op ((packed str) (off i64) (n i64)) -> str
+    (cat "COPY_STRIDED " packed " 1 " (str off) " " (str n) " 1 " (str n) " 0 1"))
+
+  ;; Bounded host bags have enough information to split packed outputs in the same batch.
+  (def- inline-list ((x any) (f fp/SparseFeature) (rows i64) (ops FeatureOps)) -> (? (pair SparseOutput FeatureOps))
+    (if (not (and (rec/csrbag-p x) (fx= (rec/csrbag-batch-size x) rows) (null (rec/csrbag-weights x)))) nil
+      (let* ((v (rec/csrbag-values x)) (o (rec/csrbag-offsets x)) (n (ten/tensor-numel v)) (no (fx+ rows 1)))
+        (if (not (and (fx<= n 128) (fx= (ten/tensor-numel o) no)
+                      (eq (ten/tensor-dtype v) 'i64) (eq (ten/tensor-dtype o) 'i64)
+                      (ten/tensor-is-pure-p v) (ten/tensor-is-pure-p o))) nil
+          (let* ((vs (i64-vec-from-list (ten/tensor-to-list v)))
+                 (os (i64-vec-from-list (ten/tensor-to-list o)))
+                 (nnz (if (fx= (at os 0) 0) (list-nnz f vs os 1 0 0) nil)))
+            (if (null nnz) nil
+              (let* ((pv (add-load ops "i64" n (ids-hex vs (fx- n 1) nil)))
+                     (po (add-load (cdr pv) "i64" no (ids-hex os rows nil)))
+                     (packed (next-reg (cdr po)))
+                     (slice (add-op (cdr po) (cat "LIST_SLICE " (car pv) " " (car po) " " (str (fp/sparsefeature-limit f))
+                                             (if (fp/sparsefeature-last f) " 1" " 0")
+                                             (if (fp/sparsefeature-unique f) " 1" " 0"))))
+                     (val (add-op slice (copy-op packed no nnz)))
+                     (off (add-op val (copy-op packed 0 no))))
+                (cons (make-sparseoutput (featureops-count slice) (featureops-count val) nnz) off))))))))
+
+  ;; Returns ordered sparse outputs and their batch or declines before any RPC.
+  (def- inline-sparse ((xs (list fp/SparseFeature)) (cols (map str any)) (rows i64)
+                       (ops FeatureOps) (acc (list SparseOutput))) -> (? (pair (list SparseOutput) FeatureOps))
+    (if (null xs) (cons (reverse acc) ops)
+      (let* ((f (car xs))
+             (p (if (eq (fp/sparsefeature-kind f) 'list)
+                  (inline-list (map-get-or cols (car (fp/sparsefeature-sources f)) nil) f rows ops)
+                  (let ((q (inline-cat f cols rows ops)))
+                    (if (null q) nil (cons (make-sparseoutput (car q) nil rows) (cdr q)))))))
+        (if (null p) nil (inline-sparse (cdr xs) cols rows (cdr p) (cons (car p) acc))))))
+
+  ;; Identifies whether at least one sparse output needs the shared identity offsets.
+  (def- shared-offsets-p ((xs (list SparseOutput))) -> bool
+    (and (not (null xs)) (or (null (sparseoutput-offsets (car xs))) (shared-offsets-p (cdr xs)))))
+
+  ;; Returns ordered values and private list offset registers.
+  (def- sparse-regs ((xs (list SparseOutput)) (acc (list i64))) -> (list i64)
+    (if (null xs) (reverse acc)
+      (let* ((x (car xs)) (o (sparseoutput-offsets x)) (next (cons (sparseoutput-values x) acc)))
+        (sparse-regs (cdr xs) (if (null o) next (cons o next))))))
+
+  ;; Wraps decoded handles, reusing one identity-offset tensor for scalar bags.
+  (def- inline-bags ((xs (list SparseOutput)) (hs (list i64)) (rows i64) (shared (? ten/Tensor))
+                     (acc (list rec/CsrBag))) -> (list rec/CsrBag)
+    (if (null xs) (reverse acc)
+      (let* ((x (car xs)) (private (not (null (sparseoutput-offsets x))))
+             (v (ten/tensor-from-rt-handle (car hs) 'i64 (list (sparseoutput-nnz x))))
+             (o (cond (private (ten/tensor-from-rt-handle (cadr hs) 'i64 (list (fx+ rows 1))))
+                      ((null shared) (error "feature batch: missing identity offsets"))
+                      (t shared))))
+        (inline-bags (cdr xs) (if private (cddr hs) (cdr hs)) rows shared
+                     (cons (rec/make-csrbag rows v o nil) acc)))))
+
+  ;; Checks both the reply's handle syntax and its exact output arity.
+  (def- batch-handles ((tokens (list str)) (n i64) (acc (list i64))) -> (? (list i64))
+    (cond
+      ((null tokens) (if (fx= n 0) (reverse acc) nil))
+      ((fx= n 0) nil)
+      (t (let ((h (parse-handle (car tokens))))
+           (if (null h) nil (batch-handles (cdr tokens) (fx- n 1) (cons h acc)))))))
+
+  ;; All op tokens are fixed keywords, decimal integers or hex bytes. The row,
+  ;; feature and payload caps keep the frame below the socket and SHM limits.
+  (def- call-inline! ((sess rt/RtSession) (regs (list i64)) (ops FeatureOps)) -> (pair sym any) (!io !net !try)
+    (let* ((n (len regs))
+           (wire (cat "BATCH_INLINE DONATE 0;OUTPUTS " (str n) " " (handle-args regs)
+                      ";NOPS " (str (featureops-count ops)) ";" (string-join (reverse (featureops-lines ops)) ";")))
+           (r (feature-rpc sess wire)))
+      (if (eq (car r) 'err) r
+        (let ((hs (batch-handles (s/split-ws (cdr r)) n nil)))
+          (if (null hs) (cons 'err "feature RPC: invalid batch outputs") (cons 'ok hs))))))
+
+  ;; The batch executor owns rollback and last-use cleanup; no extra epoch RPCs are needed.
+  ;; Resident lists with unknown nnz and lazy views still use run-columns!.
+  (def- run-inline! ((sess rt/RtSession) (ds (list fp/DenseFeature)) (ss (list fp/SparseFeature))
+                     (cols (map str any)) (rows i64)) -> (? (pair sym any)) (!io !net !try)
+    (let* ((empty (make-featureops 0 nil))
+           (dense (if (null ds) (add-op empty "FILL f32 0 0")
+                    (let ((cfg (add-load empty "f64" (fx* 8 (len ds)) (config-hex ds 0 nil))))
+                      (inline-dense ds cols rows (cdr cfg) (list (car cfg)))))))
+      (if (null dense) nil
+        (let* ((d (fx- (featureops-count dense) 1))
+               (sparse (inline-sparse ss cols rows dense nil)))
+          (if (null sparse) nil
+            (let* ((ops (cdr sparse)) (shapes (car sparse)) (shared (shared-offsets-p shapes))
+                   (out (cons d (sparse-regs shapes nil)))
+                   (wire (if shared (add-op ops (cat "ARANGE i64 " (str (fx+ rows 1)))) ops))
+                   (regs (if shared (cons (featureops-count ops) out) out))
+                   (r (call-inline! sess regs wire)))
+              (if (eq (car r) 'err)
+                ;; Older daemons reject LOAD_FEATURE during prevalidation, before executing any op.
+                (if (s/ends-with (cdr r) " ERR_PARSE unknown batch op verb") nil r)
+                (let* ((hs (cdr r)) (dh (if shared (cadr hs) (car hs)))
+                       (o (if shared (ten/tensor-from-rt-handle (car hs) 'i64 (list (fx+ rows 1))) nil))
+                       (bags (inline-bags shapes (if shared (cddr hs) (cdr hs)) rows o nil)))
+                  (cons 'ok (make-featurebatch (ten/tensor-from-rt-handle dh 'f32 (list rows (len ds))) bags hs))))))))))
+
+  ;; Contains host tensor realization failures just like the epoch path.
+  (def- try-inline! ((sess rt/RtSession) (spec fp/FeatureSpec) (cols (map str any)) (rows i64))
+    -> (? (pair sym any)) (!io !net !try)
+    (let ((r (xa-try (lambda () (run-inline! sess (fp/featurespec-dense spec) (fp/featurespec-sparse spec) cols rows)))))
+      (if (eq (at r 0) 'ok) (at r 1) (cons 'err (at r 1)))))
+
+  ;; Runs a single in-memory column namespace, returning daemon-backed dense and CSR outputs.
+  (def featprep-run! ((sess rt/RtSession) (spec fp/FeatureSpec) (cols (map str any)) (rows i64)) -> (pair sym any)
+    (!io !fs !fs-ro !net !try)
+    (if (or (fx< rows 0) (fx> rows 8589934591) (not (fp/feature-spec-valid-p spec)))
+      (cons 'err "feature spec: invalid parameters or row count")
+      (let ((r (if (and (fx<= rows 32) (equal (rt/rtsession-backend sess) "cpu")
+                         (fx<= (len (fp/featurespec-sparse spec)) 48))
+                 (try-inline! sess spec cols rows) nil)))
+        (if (null r) (run-columns! sess spec cols cols rows) r))))
+
+  ;; Loads one numeric or jagged source from a shard, reusing repeated sources.
+  (def- shard-columns ((shard data/AlnDataShard) (names (list str)) (start i64) (end i64)
+                       (jagged bool) (cols (map str any))) -> (map str any)
+    (if (null names) cols
+      (let* ((name (car names))
+             (next (if (has cols name) cols
+                     (put cols name (must (if jagged (data/alndata-read-jagged-batch shard name start end)
+                                           (data/alndata-read-dense-batch shard name start end)))))))
+        (shard-columns shard (cdr names) start end jagged next))))
+
+  ;; Keeps scalar and jagged sources in their separate ALNDATA1 namespaces.
+  (def- shard-sparse ((shard data/AlnDataShard) (xs (list fp/SparseFeature)) (start i64) (end i64)
+                      (cols (map str any)) (lists (map str any))) -> (pair (map str any) (map str any))
+    (if (null xs) (cons cols lists)
+      (let* ((f (car xs))
+             (kind (fp/sparsefeature-kind f))
+             (names (fp/sparsefeature-sources f)))
+        (cond
+          ((eq kind 'bytes) (error "ALNDATA1 does not store byte strings; use a ByteColumn in featprep-run!"))
+          ((eq kind 'list)
+           (shard-sparse shard (cdr xs) start end cols (shard-columns shard names start end t lists)))
+          (t (shard-sparse shard (cdr xs) start end (shard-columns shard names start end nil cols) lists))))))
+
+  ;; Extracts dense source names for the shard loader.
+  (def- dense-sources ((xs (list fp/DenseFeature)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (dense-sources (cdr xs) (cons (fp/densefeature-source (car xs)) acc))))
+
+  ;; Reads a nonempty numeric/jagged row interval from an open ALNDATA1 shard.
+  (def featprep-run-shard! ((sess rt/RtSession) (spec fp/FeatureSpec) (shard data/AlnDataShard) (start i64) (end i64))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (if (or (fx< start 0) (fx<= end start) (fx> end (data/alndatashard-num-rows shard))
+            (fx> (fx- end start) 8589934591) (not (fp/feature-spec-valid-p spec)))
+      (cons 'err "feature shard: invalid range or spec")
+      (let* ((r (xa-try (lambda ()
+                         (shard-sparse shard (fp/featurespec-sparse spec) start end
+                           (shard-columns shard (dense-sources (fp/featurespec-dense spec) nil) start end nil (map))
+                           (map)))))
+             (payload (at r 1)))
+        (if (eq (at r 0) 'ok)
+          (run-columns! sess spec (car payload) (cdr payload) (fx- end start))
+          (cons 'err payload))))))

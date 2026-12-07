@@ -11,13 +11,13 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m14_gap5_a100_train_parity_test.aln --bin build/m14-gap5
 ;;;   build/m14-gap5 --call main [-- [--rt <daemon>] [--device 0] [--require-gpu]]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+(import ml.num :as num)
+(import ml.runtime :as rt)
 
 ;; Raises a labelled failure when cond is false.
 (def- check! ((label str) (ok bool)) -> bool

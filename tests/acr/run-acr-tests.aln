@@ -4,10 +4,10 @@
 ;;;   ./tests/acr/run-acr-tests.aln [options]
 ;;;   build/alien-run --lib-dir lib tests/acr/run-acr-tests.aln --help
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.cli :as cli)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import cli :as cli)
+(import testkit :as tk)
 
 (type StrList (list str))
 (type Tally (vec i64))

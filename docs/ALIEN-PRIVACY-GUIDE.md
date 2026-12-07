@@ -1,4 +1,4 @@
-# Alien Verified Privacy Guide (`exp.privacy`, `exp.mvc.privacy`)
+# Alien Verified Privacy Guide (`privacy`, `mvc.privacy`)
 
 **Alien Verified Privacy** provides practical, low-ceremony privacy enforcement across **UI views, live sync, AlienDW analytics, Alien-ML features, and AI prompts**, where **machine-checked Lean 4 proofs come free as a byproduct of writing your runtime privacy checks**.
 
@@ -12,10 +12,10 @@ It is designed as a direct, practical improvement over mainstream frameworks (Ra
 
 In most frameworks, privacy rules are scattered across serializers, controller guards, ETL scripts, feature pipelines, and prompt templates, so private fields quietly leak whenever one code path forgets a filter.
 
-In Alien, you declare **one `PrivacyPolicy` per table** in `lib/exp/privacy/policy.aln` (`--caps none --strict-types`, `wasm32-web` clean):
+In Alien, you declare **one `PrivacyPolicy` per table** in `lib/privacy/policy.aln` (`--caps none --strict-types`, `wasm32-web` clean):
 
 ```lisp
-(import exp.privacy.policy :as pol)
+(import privacy.policy :as pol)
 
 (def photo-policy () -> pol/PrivacyPolicy
   (match (pol/privacy-policy-new "alienpic_photo" 10 "creator-id"
@@ -33,7 +33,7 @@ That single declaration automatically powers **four layers**:
 1. **Runtime projection (`mvc-privacy-project-row`)**: Derives `owner-id` authoritatively from the DB row (`creator-id`, never from client input) and strips undeclared or unauthorized fields (deny-by-default).
 2. **Sync, Warehouse, ML & AI gates**: `mvc-privacy-guard-sync-delta`, `mvc-dw-derive-schema` / `mvc-dw-project-snap`, `mvc-ml-validate-feature-spec`, and `mvc-ai-build-chat-prompt` all call the exact same extracted decision kernel.
 3. **Startup sink audits (`mvc-privacy-audit-sink`)**: Rejects view/CDC/ML/AI field lists that reference disallowed fields before serving traffic.
-4. **Free Lean 4 proofs (`privacy-emit-lean-cert` + `make verify-mvc`)**: `build/alien-lean` mechanically extracts the real executable checker from `lib/exp/privacy/policy.aln` into `bench/verify/privacy/PrivacyPolicyExtracted.lean`. `bench/verify/privacy/PrivacySafety.lean` proves universal theorems (`P1`-`P10`) directly over that extracted Alien code, and `privacy-emit-lean-cert` emits concrete, named Lean 4 theorems for your app's own fields with **zero Lean written by you** (see [`bench/verify/privacy/AlienPicPrivacyCert.lean`](../bench/verify/privacy/AlienPicPrivacyCert.lean)).
+4. **Free Lean 4 proofs (`privacy-emit-lean-cert` + `make verify-mvc`)**: `build/alien-lean` mechanically extracts the real executable checker from `lib/privacy/policy.aln` into `bench/verify/privacy/PrivacyPolicyExtracted.lean`. `bench/verify/privacy/PrivacySafety.lean` proves universal theorems (`P1`-`P10`) directly over that extracted Alien code, and `privacy-emit-lean-cert` emits concrete, named Lean 4 theorems for your app's own fields with **zero Lean written by you** (see [`bench/verify/privacy/AlienPicPrivacyCert.lean`](../bench/verify/privacy/AlienPicPrivacyCert.lean)).
 
 ---
 
@@ -65,13 +65,13 @@ All masks are range-checked unconditionally inside the extracted kernel (`0 <= p
 
 ---
 
-## 3. Durable Erasure & Consent Withdrawal (`exp.privacy.erasure`)
+## 3. Durable Erasure & Consent Withdrawal (`privacy.erasure`)
 
 Level 2 stays completely decoupled from AlienDW and Alien-ML by persisting two reserved AlienDB tables:
 - **Table `65510` (`_privacy_erased_subjects`)**: Restart-durable logical deny fence checked immediately by every read path across OLTP, Sync, AlienDW, and Alien-ML.
 - **Table `65511` (`_privacy_cleanup_journal`)**: Persists target `(table_id, pk)` rows, `revoked_purpose_bit`, `required_sinks_mask` (`SINK-SYNC=1 | SINK-DW=2 | SINK-ML=4`), and `acked_sinks_mask`.
 
-1. **Atomic OLTP Phase (`privacy-begin-erasure-disk`)**: Inside one `exp.db.storage/disk-db-exec-txn-checked` transaction, writes `_privacy_erased_subjects[uid]`, persists the cleanup intent, and deletes OLTP rows. Even if the process crashes immediately before draining downstream sinks, reopening `DiskDb` preserves the deny fence and pending worklist.
+1. **Atomic OLTP Phase (`privacy-begin-erasure-disk`)**: Inside one `db.storage/disk-db-exec-txn-checked` transaction, writes `_privacy_erased_subjects[uid]`, persists the cleanup intent, and deletes OLTP rows. Even if the process crashes immediately before draining downstream sinks, reopening `DiskDb` preserves the deny fence and pending worklist.
 2. **Idempotent Sink Drain**: Registered Sync, WH (`mvc-dw-view-apply-cleanup-intent`), and ML (`mvc-ml-evict-candidates-for-intent`) adapters drain targets and acknowledge their bit via `privacy-ack-cleanup-sink-disk`. Durable WH aggregates fail closed with `"dw-drain-pending"` until `SINK-DW` completes.
 3. **Per-Purpose Consent Withdrawal**: Revoking `PURP-ANALYTICS`, `PURP-ML-RANKING`, or `PURP-ML-TRAINING` records `revoked_purpose_bit`. Draining checks live `(fxand live_consent_mask revoked_purpose_bit) == 0`, so consecutive revokes of two different purposes both run, while a re-granted purpose cleanly skips deletion and acknowledges its bit.
 4. **Integrity Receipt (`privacy-issue-receipt`)**: Fails closed until `(fxand acked required) == required`, then emits a deterministic 64-char hex SHA-256 integrity digest.

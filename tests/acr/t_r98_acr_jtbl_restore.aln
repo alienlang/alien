@@ -2,22 +2,22 @@
 ;;; Built by run-acr-tests.aln with --acr --strict-types (O1/O2, W=1/W=4) and by run-acr-a64-tests.aln for AArch64.
 ;;; A dense switch that rebases its scrutinee saves a scratch temp and restores it between the table load and the
 ;;; indirect jump; peephole slot forwarding rewrites that reload into a register copy, which the post-RA CFG
-;;; verifier once rejected ("unclaimed jump-table target"), so importing exp.cron, exp.protobuf or exp.dwarf_line
+;;; verifier once rejected ("unclaimed jump-table target"), so importing cron, protobuf or dwarf_line
 ;;; failed to compile under --acr. Where the restored value is a known constant, constant forwarding goes on to
 ;;; rewrite the restore into `mov reg, imm` or a self-zeroing `xor reg, reg`, which the verifier also rejected (the
 ;;; b2 switches). Each switch below runs every arm and checks its exact result.
 
-(import exp.cron :as c)
-(import exp.protobuf :as pb)
-(import exp.dwarf_line :as dw)
-(import exp.binfmt_wire :as w)
+(import cron :as c)
+(import protobuf :as pb)
+(import dwarf_line :as dw)
+(import binfmt_wire :as w)
 (import result :as res)
 
 ;; Abort with label unless ok holds.
 (def- check ((label str) (ok bool)) -> bool
   (if ok t (error (cat "t_r98_acr_jtbl_restore FAIL: " label))))
 
-;; The nested dense switches of exp.cron err-text: an outer table at keys 20..29 and an inner one at 0..10.
+;; The nested dense switches of cron err-text: an outer table at keys 20..29 and an inner one at 0..10.
 (def- nest-sw ((code i64)) -> str
   (case code
     (20 "unknown rule part") (21 "duplicate rule part") (22 "malformed rule part") (23 "unsupported rule part")
@@ -131,8 +131,8 @@
     ((equal (rr-err (car (car cs))) (cdr (car cs))) (rr-ok-count (cdr cs) (fx+ n 1)))
     (t (error (cat "t_r98_acr_jtbl_restore FAIL: rrule " (car (car cs)) " -> " (rr-err (car (car cs))))))))
 
-;; Entry point: every arm of the nested switches and the b2 switches, the exp.cron error tables, the exp.protobuf
-;; scalar decoder and the exp.dwarf_line extended opcodes, under the ACR runtime.
+;; Entry point: every arm of the nested switches and the b2 switches, the cron error tables, the protobuf
+;; scalar decoder and the dwarf_line extended opcodes, under the ACR runtime.
 (def xa-cli-main () -> i64 !io
   (let* ((tot (nest-total -1 0))
          (b2r (b2-row 19 ""))

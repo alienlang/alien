@@ -23,9 +23,9 @@
 ;;;     --llama-cpp /scratch/llama.cpp --llama-lib /scratch/cuda/lib64 --aln-lib /opt/cuda/lib \
 ;;;     --gpu 1 --lock /tmp/gpu1.lock --out-json bench/ml/results_a100_oss_frameworks.json
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
 
 ;; Orchestrator settings parsed from the command line.
 (struct OssCfg

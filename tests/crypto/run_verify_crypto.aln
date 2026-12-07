@@ -8,8 +8,8 @@
 ;;;      `#print axioms` per public theorem, 0 sorry), with fresh extractions, negative provenance checks on
 ;;;      hand-edited Field25519, ML-DSA, P-256 and ChaCha20/GHASH artifacts, and the five extraction drift checks
 ;;;      (`check-{mldsa,p256,crypto,aes-poly,chacha-ghash}-extraction.aln --check`). Fails closed without `lean`.
-;;;   2. `tests/run_exp_pkg_test.aln crypto`: 16 zero-capability module compiles, exp.crypto, codec memory/scale
-;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, P-256, exp.crypto_safe, Wycheproof/ACVP, the
+;;;   2. `tests/run_pkg_test.aln crypto`: 16 zero-capability module compiles, crypto, codec memory/scale
+;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, P-256, crypto_safe, Wycheproof/ACVP, the
 ;;;      Wycheproof-derived classical corpus, the ACVP-style PQC KAT suite, the P-256 fast path, SHA-256 and
 ;;;      SHA-512/384 HW parity and linked dudect smoke across -O1, -O2, GC64K and AArch64 (qemu-aarch64).
 ;;;   3. Remaining tests/crypto/*_test.aln suites (`aes_ct_test.aln` across -O1/-O2/GC64K, `csprng_secret_test.aln`
@@ -34,8 +34,8 @@
 ;;; Every [SKIP] line is collected; --strict (or VERIFY_CRYPTO_STRICT=1 via make) turns any skip into a failure.
 ;;; --lean-only runs step 1 only (zero python3; used by `make verify` / `make verify-crypto-lean`).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Running gate state: passed and failed steps, distinct skip lines (newest first), proof files and theorems.
 (struct Gate (pass i64) (fail i64) (skips (list str)) (files i64) (thms i64))
@@ -75,7 +75,7 @@
   (list "diff_gcm_siv_openssl.py" "diff_hpke_xwing.py" "diff_mldsa_openssl.py" "diff_openssl_fuzz.py"
         "diff_pqc_openssl.py" "diff_slhdsa_openssl.py" "diff_webauth_jwks_openssl.py"))
 
-;; Suites already run by `tests/run_exp_pkg_test.aln crypto` or step 6, excluded from the step 3 sweep.
+;; Suites already run by `tests/run_pkg_test.aln crypto` or step 6, excluded from the step 3 sweep.
 (def- covered-suites () -> (list str)
   (list "scalar25519_test.aln" "pqc_mlkem_test.aln" "pqc_mldsa_test.aln" "pqc_slhdsa_hpke_test.aln"
         "webauth_jwks_test.aln" "wycheproof_acvp_test.aln" "wycheproof_corpus_test.aln" "acvp_pqc_kat_test.aln"
@@ -426,8 +426,8 @@
         (if lean-only
           (finish g1 strict)
           (->> g1
-            (step-into "tests/run_exp_pkg_test.aln crypto"
-              (list runner "--lib-dir" "lib" "tests/run_exp_pkg_test.aln" "crypto")
+            (step-into "tests/run_pkg_test.aln crypto"
+              (list runner "--lib-dir" "lib" "tests/run_pkg_test.aln" "crypto")
               "PASSED")
             (step-extra-into runner alien (dir-files "tests/crypto" "_test.aln" ""))
             (step-dudect-into alien)

@@ -1,0 +1,174 @@
+;;; lib/ml/cuda_recsys_v2.aln -- Mixed-Precision (bf16/f16) GPU RecSys v2 Client
+;;;
+;;; Provides stream-ordered, CUDA-Graph-capturable wrappers for 64-bit vectorized
+;;; bf16/f16 Table-Batched EmbeddingBag forward/backward, bf16 DLRM dot-interaction,
+;;; fused bf16 MLP bias+ReLU, Tensor Core cublasGemmEx GEMM_INTO_BF16, mixed-precision
+;;; BCE/AdamW, and 2-GPU NCCL sharded embedding unpacking.
+
+(module ml.cuda_recsys_v2
+  (import str :as s)
+  (import ml.runtime :as rt)
+  (export r2-tbe-fwd-bf16! r2-tbe-fwd-f16!
+          r2-tbe-bwd-adagrad-bf16! r2-tbe-bwd-adagrad-f16!
+          r2-dlrm-interact-fwd-bf16! r2-dlrm-interact-bwd-bf16!
+          r2-bias-relu-bf16! r2-bias-relu-fwd-bf16! r2-relu-bias-bwd-bf16!
+          r2-gemm-into-bf16!
+          r2-bce-fwd-bwd-bf16! r2-adam-step-bf16!
+          r2-copy-2d-to-3d-bf16! r2-copy-3d-to-2d-bf16!
+          r2-copy-2d-slice-bf16! r2-unpack-sharded-bf16!)
+
+  ;; Generates a positive per-RPC request ID from the monotonic nanosecond clock.
+  (def- next-id () -> i64 !io
+    (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
+
+  ;; Sends a V1 ASCII RPC command to alien-ml-rt and verifies matching response ID.
+  (def- rpc! ((sess rt/RtSession) (cmd str)) -> (pair sym any) (!io !net !try)
+    (let* ((rid (str (next-id)))
+           (rr (rt/rt-raw-rpc sess (cat "V1 " rid " " cmd))))
+      (if (eq (car rr) 'err)
+        rr
+        (let ((resp (cdr rr)))
+          (cond
+            ((s/starts-with resp "OK ")
+             (let* ((rest (sub resp 3 (len resp)))
+                    (sp (s/index-of rest " "))
+                    (resp-id (if (fx< sp 0) rest (sub rest 0 sp)))
+                    (payload (if (fx< sp 0) "" (sub rest (fx+ sp 1) (len rest)))))
+               (if (not (equal resp-id rid))
+                 (cons 'err (cat "r2 rpc id mismatch: " rid " vs " resp-id))
+                 (cons 'ok payload))))
+            (t (cons 'err resp)))))))
+
+  ;; Encodes a boolean flag as the wire integer token "1" or "0".
+  (def- bool-s ((b bool)) -> str
+    (if b "1" "0"))
+
+  ;; Launches vectorized 64-bit-addressed BF16 Table-Batched EmbeddingBag forward.
+  (def r2-tbe-fwd-bf16! ((sess rt/RtSession) (tables i64) (row-offs i64) (indices i64)
+                         (offsets i64) (out i64)
+                         (b i64) (t-cnt i64) (d i64) (out-f i64) (out-f-off i64) (mean-p bool))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "TBE_FWD_BF16" (str tables) (str row-offs) (str indices)
+                                  (str offsets) (str out) (str b) (str t-cnt) (str d)
+                                  (str out-f) (str out-f-off) (bool-s mean-p)) " ")))
+
+  ;; Launches vectorized 64-bit-addressed FP16 Table-Batched EmbeddingBag forward.
+  (def r2-tbe-fwd-f16! ((sess rt/RtSession) (tables i64) (row-offs i64) (indices i64)
+                        (offsets i64) (out i64)
+                        (b i64) (t-cnt i64) (d i64) (out-f i64) (out-f-off i64) (mean-p bool))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "TBE_FWD_F16" (str tables) (str row-offs) (str indices)
+                                  (str offsets) (str out) (str b) (str t-cnt) (str d)
+                                  (str out-f) (str out-f-off) (bool-s mean-p)) " ")))
+
+  ;; Runs sparse active-row-only BF16 TBE backward with exact FP32 RowWiseAdagrad update.
+  (def r2-tbe-bwd-adagrad-bf16! ((sess rt/RtSession) (tables i64) (row-acc i64)
+                                 (row-offs i64) (indices i64) (offsets i64) (dout i64)
+                                 (ht-keys i64) (ht-slots i64) (active-rows i64)
+                                 (active-cnt i64) (nnz-slot i64) (active-grads i64)
+                                 (b i64) (t-cnt i64) (d i64) (out-f i64) (out-f-off i64)
+                                 (mean-p bool) (ht-cap i64) (max-active i64)
+                                 (lr f64) (eps f64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "TBE_BWD_ADAGRAD_BF16"
+                                  (str tables) (str row-acc) (str row-offs)
+                                  (str indices) (str offsets) (str dout)
+                                  (str ht-keys) (str ht-slots) (str active-rows)
+                                  (str active-cnt) (str nnz-slot) (str active-grads)
+                                  (str b) (str t-cnt) (str d) (str out-f) (str out-f-off)
+                                  (bool-s mean-p) (str ht-cap) (str max-active)
+                                  (str lr) (str eps)) " ")))
+
+  ;; Runs sparse active-row-only FP16 TBE backward with exact FP32 RowWiseAdagrad update.
+  (def r2-tbe-bwd-adagrad-f16! ((sess rt/RtSession) (tables i64) (row-acc i64)
+                                (row-offs i64) (indices i64) (offsets i64) (dout i64)
+                                (ht-keys i64) (ht-slots i64) (active-rows i64)
+                                (active-cnt i64) (nnz-slot i64) (active-grads i64)
+                                (b i64) (t-cnt i64) (d i64) (out-f i64) (out-f-off i64)
+                                (mean-p bool) (ht-cap i64) (max-active i64)
+                                (lr f64) (eps f64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "TBE_BWD_ADAGRAD_F16"
+                                  (str tables) (str row-acc) (str row-offs)
+                                  (str indices) (str offsets) (str dout)
+                                  (str ht-keys) (str ht-slots) (str active-rows)
+                                  (str active-cnt) (str nnz-slot) (str active-grads)
+                                  (str b) (str t-cnt) (str d) (str out-f) (str out-f-off)
+                                  (bool-s mean-p) (str ht-cap) (str max-active)
+                                  (str lr) (str eps)) " ")))
+
+  ;; Computes fused BF16 DLRM upper-triangular dot interaction with shared-memory caching.
+  (def r2-dlrm-interact-fwd-bf16! ((sess rt/RtSession) (all-f i64) (pair-i i64) (pair-j i64) (out i64)
+                                   (b i64) (f-cnt i64) (d i64) (p-cnt i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "DLRM_INTERACT_FWD_BF16" (str all-f) (str pair-i) (str pair-j)
+                                  (str out) (str b) (str f-cnt) (str d) (str p-cnt)) " ")))
+
+  ;; Computes fused BF16 DLRM dot-interaction backward with FP32 accumulation.
+  (def r2-dlrm-interact-bwd-bf16! ((sess rt/RtSession) (all-f i64) (dout i64) (d-all-f i64)
+                                   (b i64) (f-cnt i64) (d i64) (p-cnt i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "DLRM_INTERACT_BWD_BF16" (str all-f) (str dout) (str d-all-f)
+                                  (str b) (str f-cnt) (str d) (str p-cnt)) " ")))
+
+  ;; Applies fused BF16 bias addition and optional ReLU activation.
+  (def r2-bias-relu-bf16! ((sess rt/RtSession) (x i64) (bias i64) (out i64)
+                           (b i64) (c i64) (do-relu bool)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "BIAS_RELU_BF16" (str x) (str bias) (str out)
+                                  (str b) (str c) (bool-s do-relu)) " ")))
+
+  ;; Alias for r2-bias-relu-bf16! matching the v1 forward naming convention.
+  (def r2-bias-relu-fwd-bf16! ((sess rt/RtSession) (x i64) (bias i64) (out i64)
+                               (b i64) (c i64) (do-relu bool)) -> (pair sym any) (!io !net !try)
+    (r2-bias-relu-bf16! sess x bias out b c do-relu))
+
+  ;; Computes fused BF16 ReLU backward mask and FP32-accumulated bias gradient reduction.
+  (def r2-relu-bias-bwd-bf16! ((sess rt/RtSession) (y i64) (dy i64) (dx i64) (dbias i64)
+                               (b i64) (c i64) (do-relu bool)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "RELU_BIAS_BWD_BF16" (str y) (str dy) (str dx) (str dbias)
+                                  (str b) (str c) (bool-s do-relu)) " ")))
+
+  ;; Executes Tensor Core BF16/FP16 GEMM into pre-allocated slot C via cublasGemmEx.
+  (def r2-gemm-into-bf16! ((sess rt/RtSession) (a i64) (b i64) (c i64)
+                           (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "GEMM_INTO_BF16" (str a) (str b) (str c)
+                                  (str m) (str n) (str k) (bool-s ta) (bool-s tb)) " ")))
+
+  ;; Computes fused weighted BCEWithLogits forward and backward on BF16 logits in FP32.
+  (def r2-bce-fwd-bwd-bf16! ((sess rt/RtSession) (logits i64) (labels i64) (dlogits i64) (loss-out i64)
+                             (b i64) (pos-weight f64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "BCE_FWD_BWD_BF16" (str logits) (str labels) (str dlogits) (str loss-out)
+                                  (str b) (str pos-weight)) " ")))
+
+  ;; Runs fused mixed-precision Adam/AdamW updating FP32 master weights and BF16 mirror in place.
+  (def r2-adam-step-bf16! ((sess rt/RtSession) (param-f32 i64) (param-bf16 i64) (grad i64)
+                           (m i64) (v i64) (step-buf i64)
+                           (lr f64) (beta1 f64) (beta2 f64) (eps f64) (wd f64) (coupled bool))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "ADAM_STEP_BF16" (str param-f32) (str param-bf16) (str grad)
+                                  (str m) (str v) (str step-buf)
+                                  (str lr) (str beta1) (str beta2) (str eps) (str wd) (bool-s coupled)) " ")))
+
+  ;; Copies a [B, D] BF16 tensor into slice fidx of a [B, F, D] BF16 feature tensor.
+  (def r2-copy-2d-to-3d-bf16! ((sess rt/RtSession) (src i64) (dst i64) (b i64) (f-cnt i64) (d i64) (fidx i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "COPY_2D_TO_3D_BF16" (str src) (str dst)
+                                  (str b) (str f-cnt) (str d) (str fidx)) " ")))
+
+  ;; Extracts slice fidx from a [B, F, D] BF16 feature tensor into a [B, D] BF16 tensor.
+  (def r2-copy-3d-to-2d-bf16! ((sess rt/RtSession) (src i64) (dst i64) (b i64) (f-cnt i64) (d i64) (fidx i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "COPY_3D_TO_2D_BF16" (str src) (str dst)
+                                  (str b) (str f-cnt) (str d) (str fidx)) " ")))
+
+  ;; Copies a 2D BF16 column slice between arbitrary row strides and column offsets.
+  (def r2-copy-2d-slice-bf16! ((sess rt/RtSession) (src i64) (dst i64)
+                               (b i64) (ss i64) (soff i64) (ds i64) (doff i64) (w i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "COPY_2D_SLICE_BF16" (str src) (str dst) (str b)
+                                  (str ss) (str soff) (str ds) (str doff) (str w)) " ")))
+
+  ;; Unpacks NCCL AllGather [W, B, Tloc, D] BF16 embeddings into [B, Ftot, D] at feature offset foff.
+  (def r2-unpack-sharded-bf16! ((sess rt/RtSession) (gathered i64) (all-f i64)
+                                (w i64) (b i64) (t-loc i64) (d i64) (f-tot i64) (f-off i64))
+    -> (pair sym any) (!io !net !try)
+    (rpc! sess (string-join (list "UNPACK_SHARDED_BF16" (str gathered) (str all-f)
+                                  (str w) (str b) (str t-loc) (str d) (str f-tot) (str f-off)) " "))))

@@ -1,0 +1,205 @@
+;;; Numerical CAD regressions: ill-scaled spans, closed seams, straight lines and cusps.
+(import result :as result)
+(import nurbs_basis :as b)
+(import nurbs_curve :as c)
+(import nurbs_surface :as s)
+(import mesh_core :as m)
+
+(type Report (pair bool str))
+
+;; Include the numerical failure or rejected operation in the cross-target transcript.
+(defmacro checked (label form name body)
+  `(match ,form ((result/Err e#) (cons nil (cat ,label ": " e# "\n"))) ((result/Ok ,name) ,body)))
+
+;; Keep all case outcomes even when one reproducer fails.
+(def- join ((a Report) (b0 Report)) -> Report (cons (and (car a) (car b0)) (cat (cdr a) (cdr b0))))
+
+;; Use absolute error without reassociating operations between backends.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Combine nonnegative error bounds.
+(def- maxf ((a f64) (b0 f64)) -> f64 (if (f64> a b0) a b0))
+
+;; Reject nonfinite errors as well as values above the analytical tolerance.
+(def- check ((name str) (err f64) (tol f64)) -> Report
+  (cons (and (m/f64-finite? err) (f64< err tol)) (cat name ": " (str err) " (limit " (str tol) ")\n")))
+
+;; The last nonzero support term on the tiny span is 1e12*u^3.
+(def- mixed-controls () -> f64-vec
+  (f64-vec-from-list (list 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 1.0 0.0 0.0 1.0 1.0 0.0 0.0 1.0)))
+
+;; Lift the mixed-span fixture along a linear v axis so S_uu,x has the same closed form.
+(def- mixed-surface ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 10) out
+    (let ((j (fx* i 4)) (x (if (fx>= i 6) 1.0 0.0)) (v (f64 (fxmod i 2))))
+      (mixed-surface (fx+ i 1) (put (put (put out j x) (fx+ j 1) v) (fx+ j 3) 1.0)))))
+
+;; Small basis coefficients must not inherit the residual of much larger coefficients.
+(def- basis-mixed ((axis b/NurbsAxis)) -> Report
+  (checked "mixed basis" (b/nurbs-ders-basis-funs axis 0.0 3) row
+    (let ((v (b/nurbsbasis-values row)))
+      (join (check "H1 mixed N3''(0)" (absf (at v 11)) 1e-14)
+        (check "H1 mixed N3'''(0) relative error" (absf (f64- (f64/ (at v 15) 6.0e12) 1.0)) 1e-14)))))
+
+;; Test both endpoints and the interior, including the rational quotient with constant weights.
+(def- curve-mixed ((axis b/NurbsAxis)) -> Report
+  (checked "mixed curve" (c/nurbs-curve axis (mixed-controls)) curve
+    (checked "mixed curve endpoint" (c/nurbs-curve-ders curve 0.0 3) a
+      (checked "mixed curve interior" (c/nurbs-curve-ders curve 5e-13 2) d
+        (join (check "H1 curve C''(0)" (absf (at a 6)) 1e-14)
+          (join (check "H1 curve C'''(0) relative error" (absf (f64- (f64/ (at a 9) 6.0e12) 1.0)) 1e-14)
+            (check "H1 curve C''(5e-13)" (absf (f64- (at d 6) 3.0)) 1e-13)))))))
+
+;; Independently exercise the tensor contraction on the same ill-scaled u span.
+(def- surface-mixed ((axis b/NurbsAxis) (lim b/NurbsLimits)) -> Report
+  (checked "mixed v axis" (b/nurbs-axis 1 2 (f64-vec-from-list (list 0.0 0.0 1.0 1.0)) lim) v
+    (checked "mixed surface" (s/nurbs-surface axis v (mixed-surface 0 (f64-vec-make 40 0.0))) surf
+      (checked "mixed surface endpoint" (s/nurbs-surface-ders surf 0.0 0.5) a
+        (checked "mixed surface interior" (s/nurbs-surface-ders surf 5e-13 0.5) d
+          (join (check "H1 surface S_uu(0)" (absf (at a 9)) 1e-14)
+            (check "H1 surface S_uu(5e-13)" (absf (f64- (at d 9) 3.0)) 1e-13)))))))
+
+;; Uniformly tiny knots stress absolute precision at the repeated left endpoint.
+(def h1 () -> Report
+  (let ((lim (b/nurbs-default-limits)))
+    (checked "tiny axis" (b/nurbs-axis 3 6 (f64-vec-from-list (list 0.0 0.0 0.0 0.0 3e-13 7e-13 1e-12 1e-12 1e-12 1e-12)) lim) a
+      (checked "tiny endpoint basis" (b/nurbs-ders-basis-funs a 0.0 2) small
+        (checked "mixed axis" (b/nurbs-axis 3 5 (f64-vec-from-list (list 0.0 0.0 0.0 0.0 1e-12 1.0 1.0 1.0 1.0)) lim) ax
+          (join (check "H1 tiny N3''(0)" (absf (at (b/nurbsbasis-values small) 11)) 1e-14)
+            (join (basis-mixed ax) (join (curve-mixed ax) (surface-mixed ax lim)))))))))
+
+;; Compare projected XYZ directly against an analytic foot, not just the objective value.
+(def- foot-check ((label str) (surf s/NurbsSurface) (q f64-vec) (x f64) (y f64) (z f64)) -> Report
+  (checked label (s/nurbs-surface-closest-point surf q) foot
+    (let ((out (s/nurbssurfacefoot-point foot)))
+      (check label (m/norm3 (f64- (at out 0) x) (f64- (at out 1) y) (f64- (at out 2) z)) 1e-10))))
+
+;; Analytic radial foot for targets on either side of a spherical pole.
+(def- sphere-foot ((surf s/NurbsSurface) (x f64) (y f64) (z f64)) -> Report
+  (let ((r (f64/ 2.0 (m/norm3 x y z))))
+    (foot-check (if (f64> z 0.0) "H2 north pole" "H2 south pole") surf (f64-vec-from-list (list x y z))
+      (f64* x r) (f64* y r) (f64* z r))))
+
+;; The torus has one azimuthal seam and one meridian seam; the target crosses both.
+(def- torus-foot ((surf s/NurbsSurface)) -> Report
+  (let* ((x 3.99) (y -0.05) (z -0.05) (rho (m/norm3 x y 0.0)) (r (f64- rho 3.0))
+         (d (m/norm3 r z 0.0)) (k (f64/ (f64+ 3.0 (f64/ r d)) rho)))
+    (foot-check "H2 torus double seam" surf (f64-vec-from-list (list x y z)) (f64* k x) (f64* k y) (f64/ z d))))
+
+;; Three independent closed surfaces check that equal coarse samples do not mask a better basin.
+(def h2 () -> Report
+  (let* ((lim (b/nurbs-default-limits)) (x 2.5) (y -0.05) (k (f64/ 2.0 (m/norm3 x y 0.0))))
+    (checked "sphere" (s/nurbs-sphere 2.0 lim) sphere
+      (checked "torus" (s/nurbs-torus 3.0 1.0 lim) torus
+        (checked "cylinder" (s/nurbs-cylinder 2.0 3.0 lim) cyl
+          (join (sphere-foot sphere -0.01 -0.01 2.0)
+            (join (sphere-foot sphere -0.5 -0.5 -2.0)
+              (join (torus-foot torus)
+                (foot-check "H2 cylinder seam" cyl (f64-vec-from-list (list x y 1.5)) (f64* k x) (f64* k y) 1.5)))))))))
+
+;; Build a Bézier curve without hiding the projective representation from the fixtures.
+(def- cubic ((h f64-vec)) -> (result/Result c/NurbsCurve str)
+  (let ((lim (b/nurbs-default-limits)))
+    (match (b/nurbs-clamped-knots 3 lim)
+      ((result/Err e) (result/Err e))
+      ((result/Ok k) (match (b/nurbs-axis 3 4 k lim)
+                       ((result/Err e) (result/Err e)) ((result/Ok a) (c/nurbs-curve a h)))))))
+
+;; Write weighted controls for a line that is oblique to all three coordinate axes.
+(def- straight-fill ((i i64) (weights f64-vec) (out !f64-vec)) -> f64-vec
+  (if (fx= i 4) out
+    (let ((j (fx* i 4)) (w (at weights i)) (f (f64 i)))
+      (straight-fill (fx+ i 1) weights
+        (put (put (put (put out j (f64* w (f64* f 0.3))) (fx+ j 1) (f64* w (f64* f 0.7)))
+          (fx+ j 2) (f64* w (f64* f 1.1))) (fx+ j 3) w)))))
+
+;; Torsion on a rational line must be zero even when speed and longitudinal acceleration vary.
+(def- line-sites ((curve c/NurbsCurve) (i i64) (k f64) (tau f64)) -> Report
+  (if (fx> i 32) (join (check "H3 line curvature" k 1e-13) (check "H3 line torsion" tau 1e-30))
+    (checked "line forms" (c/nurbs-curve-diffgeom curve (f64/ (f64 i) 32.0)) f
+      (line-sites curve (fx+ i 1) (maxf k (absf (at f 3))) (maxf tau (absf (at f 4)))))))
+
+;; Nonuniform positive weights ensure this line is not an affine parameterization.
+(def h3 () -> Report
+  (checked "rational line" (cubic (straight-fill 0 (f64-vec-from-list (list 1.0 1.3 0.7 1.13)) (f64-vec-make 16 0.0))) curve
+    (line-sites curve 0 0.0 0.0)))
+
+;; The integral over x = 3t-1 splits exactly at its nondyadic cusp.
+(def- cusp () -> Report
+  (checked "cusp curve" (cubic (f64-vec-from-list (list 1.0 -1.0 0.0 1.0 -1.0 2.0 0.0 1.0 0.0 -4.0 0.0 1.0 4.0 8.0 0.0 1.0))) curve
+    (let ((exact (f64/ (f64- (f64+ (f64* 13.0 (f64sqrt 13.0)) (f64* 40.0 (f64sqrt 40.0))) 16.0) 27.0)))
+      (checked "M4 nondyadic cusp length" (c/nurbs-curve-length curve 0.0 1.0) l
+        (check "M4 nondyadic cusp length" (absf (f64- l exact)) 1e-13)))))
+
+;; Uniform scaling must preserve relative quadrature accuracy at 1e-20.
+(def- tiny-length () -> Report
+  (let ((h (f64-vec-from-list (list 0.0 0.0 0.0 1.0 1e-19 1e-18 0.0 1.0 -1e-19 -1e-18 0.0 1.0 1e-20 0.0 0.0 1.0))))
+    (checked "tiny curve" (cubic h) curve
+      (checked "M4 tiny length" (c/nurbs-curve-length curve 0.0 1.0) l
+        (check "M4 tiny length relative error" (absf (f64- (f64/ l 1.1607027568232635e-18) 1.0)) 1e-13)))))
+
+;; Report both quadrature failures independently.
+(def m4 () -> Report (join (tiny-length) (cusp)))
+
+;; Compare position lanes on both sides of a cluster of tiny interior knot spans.
+(def- elevation-sites ((a c/NurbsCurve) (b0 c/NurbsCurve) (i i64) (worst f64)) -> Report
+  (if (fx= i 64) (check "L6 clustered-knot elevation error" worst 1e-12)
+    (let ((u (f64/ (f64 i) 64.0)))
+      (checked "clustered original" (c/nurbs-curve-eval a u) x
+        (checked "clustered elevated" (c/nurbs-curve-eval b0 u) y
+          (elevation-sites a b0 (fx+ i 1) (maxf worst
+            (m/norm3 (f64- (at x 0) (at y 0)) (f64- (at x 1) (at y 1)) (f64- (at x 2) (at y 2))))))))))
+
+;; Noncollinear controls decouple position errors from mere reparameterization of a line.
+(def- clustered-controls ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 9) out
+    (let* ((k (fx* 4 i)) (x (f64* 0.125 (f64 i))) (y (f64* 0.125 (f64 (fxmod i 3))))
+           (z (f64* 0.125 (f64 (fxmod i 2)))) (w (f64+ 1.0 (f64* 0.125 (f64 (fxmod i 3))))))
+      (clustered-controls (fx+ i 1)
+        (put (put (put (put out k (f64* w x)) (fx+ k 1) (f64* w y)) (fx+ k 2) (f64* w z)) (fx+ k 3) w)))))
+
+;; The short/long span ratios trigger the well-conditioned basis change instead of A5.9 knot rejoining.
+(def- l6 () -> Report
+  (let ((k (f64-vec-from-list (list 0.0 0.0 0.0 0.0 0.0 1e-12 0.5 0.500000000001 0.999999999999 1.0 1.0 1.0 1.0 1.0))))
+    (checked "clustered axis" (b/nurbs-axis 4 9 k (b/nurbs-default-limits)) ax
+      (checked "clustered curve" (c/nurbs-curve ax (clustered-controls 0 (f64-vec-make 36 0.0))) cv
+        (checked "clustered degree elevation" (c/nurbs-curve-elevate-degree cv) rv
+          (elevation-sites cv rv 0 0.0))))))
+
+;; Builds a bicubic control net with unit weights and DBL_MAX x on inactive row 3.
+(def- m2-dblmax-controls ((i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 16) out
+    (let* ((o (fx* i 4))
+           ((h1 !f64-vec) (f64-vec-set out (fx+ o 3) 1.0))
+           ((h2 !f64-vec) (if (fx>= i 12) (f64-vec-set h1 o 1.7976931348623157e308) h1)))
+      (m2-dblmax-controls (fx+ i 1) h2))))
+
+;; Zero basis weights on inactive u-rows must skip DBL_MAX controls rather than forming 0 * Inf = NaN.
+(def- m2-zero-weight () -> Report
+  (checked "m2 patch" (s/nurbs-bicubic-patch (m2-dblmax-controls 0 (f64-vec-make 64 0.0)) (b/nurbs-default-limits)) surf
+    (checked "m2 eval 0.061" (s/nurbs-surface-eval surf 0.0 0.061) p1
+      (checked "m2 eval 0.063" (s/nurbs-surface-eval surf 0.0 0.063) p2
+        (checked "m2 eval 0.065" (s/nurbs-surface-eval surf 0.0 0.065) p3
+          (let ((e (maxf (m/norm3 (at p1 0) (at p1 1) (at p1 2))
+                     (maxf (m/norm3 (at p2 0) (at p2 1) (at p2 2))
+                       (m/norm3 (at p3 0) (at p3 1) (at p3 2))))))
+            (check "m2 bicubic zero-weight guard" e 1e-15)))))))
+
+;; Extreme-scale curve interpolation parameters must match mesh_core/norm3 bit for bit.
+(def- m4-norm3-parity () -> Report
+  (let* ((pts (f64-vec-from-list (list 0.0 0.0 0.0 1.3e160 2.7e160 3.1e160
+                                       4.9e160 -1.1e160 5.2e160 7.3e160 2.4e160 -3.8e160)))
+         (d0 (m/norm3 1.3e160 2.7e160 3.1e160))
+         (d1 (m/norm3 (f64- 4.9e160 1.3e160) (f64- -1.1e160 2.7e160) (f64- 5.2e160 3.1e160)))
+         (d2 (m/norm3 (f64- 7.3e160 4.9e160) (f64- 2.4e160 -1.1e160) (f64- -3.8e160 5.2e160)))
+         (tot (f64+ (f64+ d0 d1) d2))
+         (w1 (f64/ d0 tot)) (w2 (f64/ (f64+ d0 d1) tot)))
+    (checked "m4 interp" (c/nurbs-curve-interpolate pts 'chord (b/nurbs-default-limits)) res
+      (let* ((p (c/nurbsinterpolation-parameters res))
+             (ok (and (= (f64->bits (at p 1)) (f64->bits w1)) (= (f64->bits (at p 2)) (f64->bits w2)))))
+        (check "m4 extreme norm3 parity" (if ok 0.0 1.0) 0.5)))))
+
+;; The runner hashes the complete transcript and rejects missing success markers.
+(def main () -> str
+  (let ((r (join (h1) (join (h2) (join (h3) (join (m4) (join (l6) (join (m2-zero-weight) (m4-norm3-parity)))))))))
+    (cat (cdr r) (if (car r) "NURBS_REVIEW_ALL_TESTS_PASSED" "NURBS_REVIEW_FAILED"))))

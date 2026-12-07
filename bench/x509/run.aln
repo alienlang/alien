@@ -2,13 +2,13 @@
 ;;; bench/x509/run.aln -- Head-to-head X.509 CA-bundle parse & 1,000-chain verify benchmark
 ;;;
 ;;; Usage: ./bench/x509/run.aln <scratch-dir> [cpu-id]
-;;; Compares pure Alien -O2 (exp.x509) against Go crypto/x509, Node.js X509Certificate,
+;;; Compares pure Alien -O2 (x509) against Go crypto/x509, Node.js X509Certificate,
 ;;; and C OpenSSL libcrypto (-O3), pinned to one CPU via taskset, interleaved across
 ;;; 5 rounds with rotating arm order, SHA-256 verified across every arm, and uptime logged.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.bench :as stat)
+(import sh :as sh)
+(import str :as s)
+(import bench :as stat)
 
 ;; Locate a required or optional host tool from env override, preferred path, or PATH.
 (def- lookup ((env str) (abs-pref str) (name str)) -> (? str) (!fs-ro !exec)

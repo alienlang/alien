@@ -1,0 +1,257 @@
+;;; Aho-Corasick over raw bytes. Positive-width patterns retain their original IDs, including duplicates.
+(module aho_corasick
+  (export AcIndex AcMatch ac-compile ac-compile-with-limits ac-find-all ac-find-leftmost-longest ac-count ac-replace-all
+    acmatch-start acmatch-end acmatch-pat-id)
+  (import result :as res)
+  (import automata_limits :as lim)
+  (import automata_trie :as tr)
+
+  ;; Half-open byte offsets make a match directly usable as a substring range.
+  (struct AcMatch (start i64) (end i64) (pat-id i64))
+
+  ;; A small active alphabet gets dense completed transitions. Larger tries retain compact sparse arcs.
+  (struct Machine (trie tr/Trie) (links i32-vec) (root i32-vec) (code i32-vec) (width i64) (dfa i32-vec)
+    (entries (vec (pair str (list i64)))))
+
+  ;; The reverse machine selects leftmost-longest without enumerating overlapping matches.
+  (struct AcIndex (forward Machine) (backward Machine) (n i64) (limits lim/AutomataLimits))
+
+  ;; Validate the original list before allocating any per-pattern state, including ignored empties.
+  (def- validate ((xs (list str)) (n i64) (bytes i64) (l lim/AutomataLimits)) -> i64
+    (if (null xs) n
+      (let ((k (len (car xs))))
+        (if (or (fx= n (lim/automatalimits-lanes l)) (fx> k (lim/automatalimits-text l))
+                (fx> k (fx- (lim/automatalimits-bytes l) bytes))) -1
+          (validate (cdr xs) (fx+ n 1) (fx+ bytes k) l)))))
+
+  ;; Groups duplicate raw literals while preserving their source IDs for deterministic tie breaks.
+  (def- group ((xs (list str)) (i i64) (out (map str (list i64)))) -> (map str (list i64))
+    (if (null xs) out
+      (let ((key (car xs)))
+        (group (cdr xs) (fx+ i 1) (if (fx= (len key) 0) out (put out key (cons i (get-or out key nil))))))))
+
+  ;; Reverses a key byte for byte. The original length was checked during validation.
+  (def- reverse-key ((key str) (i i64) (out !strbuf)) -> str
+    (if (fx< i 0) (strbuf-to-str out)
+      (reverse-key key (fx- i 1) (strbuf-push-byte! out (byte key i)))))
+
+  ;; Writes the ordered forward groups into a pre-sized vector instead of a variadic apply.
+  (def- forward-groups ((ks (list str)) (m (map str (list i64))) (i i64) (out (!vec (pair str (list i64)))))
+                           -> (vec (pair str (list i64)))
+    (if (null ks) out
+      (let ((k (car ks))) (forward-groups (cdr ks) m (fx+ i 1) (put out i (cons k (reverse (get-or m k nil))))))))
+
+  ;; Reversal is injective on distinct keys; the IDs can be shared with the original terminal groups.
+  (def- reverse-map ((xs (vec (pair str (list i64)))) (i i64) (out (map str (list i64)))) -> (map str (list i64))
+    (if (fx= i (len xs)) out
+      (let* ((entry (at xs i)) (key (car entry)) (n (len key)))
+        (reverse-map xs (fx+ i 1) (put out (reverse-key key (fx- n 1) (strbuf-new n)) (cdr entry))))))
+
+  ;; Converts ordered reverse keys to a capped vector without copying duplicate IDs again.
+  (def- backward-groups ((ks (list str)) (m (map str (list i64))) (i i64) (out (!vec (pair str (list i64)))))
+                            -> (vec (pair str (list i64)))
+    (if (null ks) out
+      (let ((k (car ks))) (backward-groups (cdr ks) m (fx+ i 1) (put out i (cons k (get-or m k nil)))))))
+
+  ;; The root's byte table keeps the common sparse no-prefix path constant and cheap.
+  (def- roots ((tree tr/Trie) (i i64) (end i64) (out !i32-vec)) -> i32-vec
+    (if (fx= i end) out
+      (roots tree (fx+ i 1) end (i32-vec-set out (tr/label tree i) i))))
+
+  ;; Each link triplet stores failure, longest terminal suffix (not self), and total output multiplicity.
+  (def- sparse-step ((tree tr/Trie) (links i32-vec) (root i32-vec) (node i64) (b i64)) -> i64
+    (if (fx= node 0) (i32-vec-ref root b)
+      (let ((next (tr/child tree node b)))
+        (if (fx> next 0) next (sparse-step tree links root (i32-vec-ref links (fx* node 3)) b)))))
+
+  ;; Records a resolved link and inherits its dictionary suffix and output count.
+  (def- record-link ((tree tr/Trie) (xs (vec (pair str (list i64)))) (root i32-vec) (node i64) (n i64)
+                       (fail i64) (links !i32-vec)) -> i32-vec
+    (let* ((f (fx* fail 3)) (slot (fx* node 3)) (id (tr/terminal tree node))
+           (suffix (if (fx>= (tr/terminal tree fail) 0) fail (i32-vec-ref links (fx+ f 1))))
+           (count (fx+ (i32-vec-ref links (fx+ f 2)) (if (fx< id 0) 0 (len (cdr (at xs id))))))
+           ((a !i32-vec) (i32-vec-set links slot fail))
+           ((b !i32-vec) (i32-vec-set a (fx+ slot 1) suffix)))
+      (link-all tree xs root (fx+ node 1) n (i32-vec-set b (fx+ slot 2) count))))
+
+  ;; Fallback searches retain the affine links for the next build step.
+  (def- find-fail ((tree tr/Trie) (xs (vec (pair str (list i64)))) (root i32-vec) (node i64) (n i64)
+                     (state i64) (b i64) (links !i32-vec)) -> i32-vec
+    (if (fx= state 0) (record-link tree xs root node n (i32-vec-ref root b) links)
+      (let ((next (tr/child tree state b)))
+        (if (fx> next 0) (record-link tree xs root node n next links)
+          (find-fail tree xs root node n (i32-vec-ref links (fx* state 3)) b links)))))
+
+  ;; BFS visits each failure target earlier than its referencing state and never stores self-links.
+  (def- link-all ((tree tr/Trie) (xs (vec (pair str (list i64)))) (root i32-vec) (node i64) (n i64)
+                    (links !i32-vec)) -> i32-vec
+    (if (fx= node n) links
+      (let ((p (tr/parent tree node)))
+        (if (fx= p 0) (record-link tree xs root node n 0 links)
+          (find-fail tree xs root node n (i32-vec-ref links (fx* p 3)) (tr/label tree node) links)))))
+
+  ;; Assigns dense codes to all and only the bytes present on an edge.
+  (def- alphabet ((tree tr/Trie) (i i64) (n i64) (w i64) (out !i32-vec)) -> i32-vec
+    (if (fx= i n) (i32-vec-set out 256 w)
+      (let ((b (tr/label tree i)))
+        (if (fx>= (i32-vec-ref out b) 0) (alphabet tree (fx+ i 1) n w out)
+          (alphabet tree (fx+ i 1) n (fx+ w 1) (i32-vec-set out b w))))))
+
+  ;; Initializes each dense row from its already completed failure row.
+  (def- inherit ((dfa !i32-vec) (base i64) (src i64) (i i64) (w i64)) -> !i32-vec
+    (if (fx= i w) dfa
+      (inherit (i32-vec-set dfa (fx+ base i) (i32-vec-ref dfa (fx+ src i))) base src (fx+ i 1) w)))
+
+  ;; Direct trie arcs override inherited transitions. A complemented ID marks a state with outputs.
+  (def- overlay ((tree tr/Trie) (code i32-vec) (links i32-vec) (i i64) (end i64) (base i64) (dfa !i32-vec)) -> !i32-vec
+    (if (fx= i end) dfa
+      (let ((target (if (fx= (i32-vec-ref links (fx+ (fx* i 3) 2)) 0) i (fx- -1 i))))
+        (overlay tree code links (fx+ i 1) end base
+          (i32-vec-set dfa (fx+ base (i32-vec-ref code (tr/label tree i))) target)))))
+
+  ;; Completes rows in BFS order, avoiding a failure-link walk per dense cell.
+  (def- complete ((tree tr/Trie) (code i32-vec) (links i32-vec) (w i64) (node i64) (n i64) (out !i32-vec)) -> i32-vec
+    (if (fx= node n) out
+      (let* ((base (fx* node w))
+             ((a !i32-vec) (if (fx= node 0) out (inherit out base (fx* (i32-vec-ref links (fx* node 3)) w) 0 w))))
+        (complete tree code links w (fx+ node 1) n
+          (overlay tree code links (tr/first-child tree node) (tr/end-child tree node) base a)))))
+
+  ;; Uses a dense table only when it fits both the caller's cap and the fixed space heuristic.
+  (def- compile-machine ((xs (vec (pair str (list i64)))) (l lim/AutomataLimits)) -> (res/Result Machine str)
+    (match (tr/build xs l)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tree)
+       (let* ((n (tr/node-count tree)) (root (roots tree (tr/first-child tree 0) (tr/end-child tree 0) (i32-vec-make 256 0)))
+              (links (link-all tree xs root 1 n (i32-vec-make (fx* n 3) 0)))
+              (code (alphabet tree 1 n 0 (i32-vec-make 257 -1))) (w (i32-vec-ref code 256)) (cells (fx* n w))
+              (dfa (if (and (fx> w 0) (fx<= cells 2097152) (fx<= cells (lim/automatalimits-lanes l)))
+                     (complete tree code links w 0 n (i32-vec-make cells 0)) (i32-vec-make 0 0))))
+         (res/Ok (make-machine tree links root code w dfa xs))))))
+
+  ;; Empty patterns are ignored, but retain a slot in the caller's pattern-ID space.
+  (def ac-compile-with-limits ((patterns (list str)) (l lim/AutomataLimits)) -> (res/Result AcIndex str)
+    (let ((n (validate patterns 0 0 l)))
+      (if (fx< n 0) (res/Err "ac: pattern limit")
+        (let* ((m (group patterns 0 (map))) (xs (forward-groups (map-keys m) m 0 (vec-make (len m) (cons "" nil)))))
+          (match (compile-machine xs l)
+            ((res/Err e) (res/Err e))
+            ((res/Ok f)
+             (let* ((r (reverse-map xs 0 (map))) (ys (backward-groups (map-keys r) r 0 (vec-make (len r) (cons "" nil)))))
+               (match (compile-machine ys l)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok b) (res/Ok (make-acindex f b n l)))))))))))
+
+  ;; Compiles both traversal directions with the default resource policy.
+  (def ac-compile ((patterns (list str))) -> (res/Result AcIndex str)
+    (ac-compile-with-limits patterns (lim/default-automata-limits)))
+
+  ;; A high-bit marker carries output presence across inherited transitions without another table load.
+  (def- dense-step ((dfa i32-vec) (code i32-vec) (w i64) (node i64) (b i64)) -> i64
+    (let ((c (i32-vec-ref code b)))
+      (if (fx< c 0) 0 (i32-vec-ref dfa (fx+ (fx* node w) c)))))
+
+  ;; Sparse fallback consumes at least one byte of depth per failure.
+  (def- step ((m Machine) (node i64) (b i64)) -> i64
+    (let ((dfa (machine-dfa m)))
+      (if (fx= (len dfa) 0) (sparse-step (machine-trie m) (machine-links m) (machine-root m) node b)
+        (let ((x (dense-step dfa (machine-code m) (machine-width m) node b)))
+          (if (fx< x 0) (fx- -1 x) x)))))
+
+  ;; Counts all duplicates and suffix matches without materializing any occurrence.
+  (def- count-scan ((m Machine) (s str) (i i64) (node i64) (acc i64)) -> i64
+    (if (fx= i (len s)) acc
+      (let ((next (step m node (byte s i))))
+        (count-scan m s (fx+ i 1) next (fx+ acc (i32-vec-ref (machine-links m) (fx+ (fx* next 3) 2)))))))
+
+  ;; The exact scalar count can exceed the materialized result limit.
+  (def ac-count ((idx AcIndex) (text str)) -> (res/Result i64 str)
+    (if (fx> (len text) (lim/automatalimits-text (acindex-limits idx))) (res/Err "ac: text limit")
+      (res/Ok (count-scan (acindex-forward idx) text 0 0 0))))
+
+  ;; Starts a state-output walk with the longest terminal, which can be the current state.
+  (def- first-terminal ((m Machine) (node i64)) -> i64
+    (if (fx>= (tr/terminal (machine-trie m) node) 0) node (i32-vec-ref (machine-links m) (fx+ (fx* node 3) 1))))
+
+  ;; Emits a duplicate group before following the next shorter dictionary suffix.
+  (def- emit ((m Machine) (s str) (i i64) (state i64) (suffix i64) (ids (list i64)) (start i64) (left i64)
+                (out (list AcMatch))) -> (res/Result (list AcMatch) str)
+    (cond ((null ids) (emit-state m s i state suffix left out))
+          ((fx= left 0) (res/Err "ac: result limit"))
+          (t (emit m s i state suffix (cdr ids) start (fx- left 1) (cons (make-acmatch start i (car ids)) out)))))
+
+  ;; Dictionary links skip nonterminals, so this output walk costs only the emitted hits.
+  (def- emit-state ((m Machine) (s str) (i i64) (state i64) (node i64) (left i64) (out (list AcMatch)))
+                       -> (res/Result (list AcMatch) str)
+    (if (fx= node 0) (scan m s i state left out)
+      (let* ((entry (at (machine-entries m) (tr/terminal (machine-trie m) node)))
+             (suffix (i32-vec-ref (machine-links m) (fx+ (fx* node 3) 1))))
+        (emit m s i state suffix (cdr entry) (fx- i (len (car entry))) left out))))
+
+  ;; The dense hot loop stays local until an output needs the shared dictionary-link emitter.
+  (def- scan-dense ((m Machine) (dfa i32-vec) (code i32-vec) (w i64) (s str) (end i64) (i i64) (state i64)
+                    (left i64) (out (list AcMatch))) -> (res/Result (list AcMatch) str)
+    (if (fx= i end) (res/Ok (reverse out))
+      (let* ((c (i32-vec-ref code (byte s i))) (next (if (fx< c 0) 0 (i32-vec-ref dfa (fx+ (fx* state w) c))))
+             (j (fx+ i 1)))
+        (if (fx>= next 0) (scan-dense m dfa code w s end j next left out)
+          (let ((node (fx- -1 next))) (emit-state m s j node (first-terminal m node) left out))))))
+
+  ;; Dispatches once per output run, not per byte, without changing sparse or output order semantics.
+  (def- scan ((m Machine) (s str) (i i64) (state i64) (left i64) (out (list AcMatch))) -> (res/Result (list AcMatch) str)
+    (let ((dfa (machine-dfa m)))
+      (cond ((fx= i (len s)) (res/Ok (reverse out)))
+            ((fx> (len dfa) 0) (scan-dense m dfa (machine-code m) (machine-width m) s (len s) i state left out))
+            (t (let ((next (sparse-step (machine-trie m) (machine-links m) (machine-root m) state (byte s i))))
+                 (emit-state m s (fx+ i 1) next (first-terminal m next) left out))))))
+
+  ;; All overlaps, ordered by end ascending, length descending, then original pattern ID ascending.
+  (def ac-find-all ((idx AcIndex) (text str)) -> (res/Result (list AcMatch) str)
+    (let ((l (acindex-limits idx)))
+      (if (fx> (len text) (lim/automatalimits-text l)) (res/Err "ac: text limit")
+        (scan (acindex-forward idx) text 0 0 (lim/automatalimits-results l) nil))))
+
+  ;; Reading bytes backward turns the longest terminal suffix into the longest hit at this start.
+  (def- best-starts ((m Machine) (s str) (i i64) (state i64) (out !i32-vec)) -> i32-vec
+    (if (fx< i 0) out
+      (let* ((next (step m state (byte s i))) (best (first-terminal m next)))
+        (best-starts m s (fx- i 1) next (i32-vec-set out i best)))))
+
+  ;; Greedy selection jumps over accepted spans and chooses the earliest original ID on ties.
+  (def- select ((m Machine) (starts i32-vec) (i i64) (left i64) (out (list AcMatch))) -> (res/Result (list AcMatch) str)
+    (cond ((fx= i (len starts)) (res/Ok (reverse out)))
+          ((fx= (i32-vec-ref starts i) 0) (select m starts (fx+ i 1) left out))
+          ((fx= left 0) (res/Err "ac: result limit"))
+          (t (let* ((key (tr/terminal (machine-trie m) (i32-vec-ref starts i)))
+                    (entry (at (machine-entries m) key)) (end (fx+ i (len (car entry)))))
+               (select m starts end (fx- left 1) (cons (make-acmatch i end (car (cdr entry))) out))))))
+
+  ;; Leftmost-longest runs in linear time even when the overlapping result would be enormous.
+  (def ac-find-leftmost-longest ((idx AcIndex) (text str)) -> (res/Result (list AcMatch) str)
+    (let* ((l (acindex-limits idx)) (n (len text)) (m (acindex-backward idx)))
+      (if (or (fx> n (lim/automatalimits-text l)) (fx> n (lim/automatalimits-lanes l))) (res/Err "ac: text limit")
+        (select m (best-starts m text (fx- n 1) 0 (i32-vec-make n 0)) 0 (lim/automatalimits-results l) nil))))
+
+  ;; Measures disjoint unchanged spans plus replacements, enforcing the byte cap before building the output.
+  (def- replacement-size ((xs (list AcMatch)) (rs (vec str)) (n i64) (prev i64) (left i64)) -> i64
+    (if (null xs) (fx- left (fx- n prev))
+      (let* ((hit (car xs)) (k (fx+ (fx- (acmatch-start hit) prev) (len (at rs (acmatch-pat-id hit))))))
+        (if (fx> k left) -1 (replacement-size (cdr xs) rs n (acmatch-end hit) (fx- left k))))))
+
+  ;; Splices exactly the premeasured spans into one affine builder.
+  (def- splice ((s str) (xs (list AcMatch)) (rs (vec str)) (prev i64) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str (strbuf-push-str! out (sub s prev (len s))))
+      (let* ((hit (car xs)) ((a !strbuf) (strbuf-push-str! out (sub s prev (acmatch-start hit)))))
+        (splice s (cdr xs) rs (acmatch-end hit) (strbuf-push-str! a (at rs (acmatch-pat-id hit)))))))
+
+  ;; Replacements do not cascade. One entry is required per original pattern, even for ignored empties.
+  (def ac-replace-all ((idx AcIndex) (text str) (replacements (vec str))) -> (res/Result str str)
+    (if (not (fx= (len replacements) (acindex-n idx))) (res/Err "ac: wrong replacement count")
+      (match (ac-find-leftmost-longest idx text)
+        ((res/Err e) (res/Err e))
+        ((res/Ok hits)
+         (let* ((cap (lim/automatalimits-bytes (acindex-limits idx)))
+                (room (replacement-size hits replacements (len text) 0 cap)))
+           (cond ((fx< room 0) (res/Err "ac: output byte limit"))
+                 ((null hits) (res/Ok text))
+                 (t (res/Ok (splice text hits replacements 0 (strbuf-new (fx- cap room))))))))))))

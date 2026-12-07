@@ -9,9 +9,9 @@
 ;;; Run:
 ;;;   build/alien-serve --call main -- --ckpt-dir /path/to/Llama-3.1-8B-Instruct --port 8080
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.openai_server :as oai)
+(import str :as s)
+(import sh :as sh)
+(import ml.openai_server :as oai)
 
 ;; Looks up the value following flag in CLI args, returning fb when absent.
 (def- arg-or ((args (list str)) (flag str) (fb str)) -> str

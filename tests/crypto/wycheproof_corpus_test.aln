@@ -4,10 +4,10 @@
 ;;; deliberately stricter than OpenSSL (non-96-bit GCM IVs, compressed P-256 points) are labeled as policy.
 ;;; The test classes follow the upstream Wycheproof taxonomy; the vectors are generated locally, not copied
 ;;; from the upstream JSON corpus. Pure (--strict-types --caps none); `main` returns ALL_TESTS_PASSED.
-(import exp.crypto :as c)
-(import exp.crypto_hpke :as hpke)
-(import exp.crypto_aes_ct :as aesct)
-(import exp.x509_crypto :as xc)
+(import crypto :as c)
+(import crypto_hpke :as hpke)
+(import crypto_aes_ct :as aesct)
+(import x509_crypto :as xc)
 (import acr_tls_crypto :as tc)
 (import result :as r)
 
@@ -146,7 +146,7 @@
   (make-kat label key iv aad pt want))
 
 ;; Seal under one of the four AEAD implementations: 'gcm-hw / 'cc-hw are the runtime builtins (AES-NI/PCLMUL,
-;; AESE/PMULL or their portable fallback), 'gcm-sw / 'cc-sw the pure Alien exp.crypto_hpke / exp.crypto code.
+;; AESE/PMULL or their portable fallback), 'gcm-sw / 'cc-sw the pure Alien crypto_hpke / crypto code.
 (def- aead-seal ((impl sym) (k str) (iv str) (aad str) (pt str)) -> (r/Result str str)
   (cond
     ((eq impl 'gcm-hw)
@@ -589,7 +589,7 @@
         (make-dcase "raw r||s" "efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
         (make-dcase "empty sig" "")))
 
-;; The TLS (acr_tls_crypto) and X.509 (exp.x509_crypto) verifiers must agree on rejection; the latter rejects either
+;; The TLS (acr_tls_crypto) and X.509 (x509_crypto) verifiers must agree on rejection; the latter rejects either
 ;; while decoding DER or in the scalar range / group equation check.
 (def- xc-verify-der ((pk str) (msg str) (sig str)) -> bool
   (match (xc/ecdsa-sig-decode-der sig)

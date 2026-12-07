@@ -2,7 +2,7 @@
 
 (module bench_docs_xml
   (export validate-svg)
-  (import exp.str :as s)
+  (import str :as s)
   (import bench_docs_common)
 
   ;; ===========================================================================

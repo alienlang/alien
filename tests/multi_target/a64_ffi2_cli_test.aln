@@ -5,15 +5,15 @@
 ;;; Usage: [BUILD=build] [LLD=/abs/ld.lld] ./tests/multi_target/a64_ffi2_cli_test.aln
 ;;; Optional tools (each missing tool prints [SKIP]): clang, ld.lld, qemu-aarch64, llvm-objdump, llvm-nm, llvm-objcopy.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty (name fallback) !exec
   (let ((v (sh/getenv name)))
     (if (and (stringp v) (fx> (len v) 0)) v fallback)))
 
-;; Combine stdout and stderr from an exp.sh command result vector.
+;; Combine stdout and stderr from an sh command result vector.
 (def combined-out (res)
   (cat (at res 1) (at res 2)))
 

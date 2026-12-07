@@ -1,6 +1,6 @@
 ;;; examples/alien_browser/os_shell_browser_demo.aln -- Live AlienOS Tier-1 `app-browser` Execution Demo
 ;;; Runs `examples/alien_browser/os_app_browser.aln` (`--caps none` Tier-1 user-space browser app) inside
-;;; the scoped AlienOS host adapter (`exp.os_host/os-host-run`) with explicit capability rights (35 = READ|STAT|GRANT),
+;;; the scoped AlienOS host adapter (`os_host/os-host-run`) with explicit capability rights (35 = READ|STAT|GRANT),
 ;;; verifying:
 ;;;   1. Attenuated read-only DirCap opens and audits a local `.aml` page -> canonical `.amlb` v1 encoding.
 ;;;   2. Tampering write via RO DirCap is trapped with `ERR_RIGHTS`.
@@ -10,9 +10,9 @@
 ;;;   build/alien --lib-dir lib -O2 --file examples/alien_browser/os_shell_browser_demo.aln --bin /tmp/ab_os && /tmp/ab_os --call main
 
 (import result :as res)
-(import exp.sh :as sh)
-(import exp.os_host :as h)
-(import exp.browser.os_browser :as ob)
+(import sh :as sh)
+(import os_host :as h)
+(import browser.os_browser :as ob)
 (import os_app_browser :as bapp)
 
 (def main () -> i64 (!io !exec !fs-ro !fs !try)

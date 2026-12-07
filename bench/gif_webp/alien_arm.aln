@@ -1,10 +1,10 @@
 ;;; Alien -O2 benchmark arm and shared fixture generator for GIF, VP8L WebP, and BMP codecs.
 (import result :as res)
-(import exp.image :as img)
-(import exp.image_codec :as c)
-(import exp.gif :as gif)
-(import exp.webp_lossless :as webp)
-(import exp.bmp :as bmp)
+(import image :as img)
+(import image_codec :as c)
+(import gif :as gif)
+(import webp_lossless :as webp)
+(import bmp :as bmp)
 
 ;; Unwraps a benchmark fixture Result, aborting immediately on unexpected codec error.
 (def- (ok a) ((r (res/Result a str))) -> a

@@ -1,12 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; CUDA GEMV and fused transformer inference regression, with a CPU-only skip.
 
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.num :as num)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.num :as num)
 
 ;; Unwraps a runtime response without hiding errors from a live GPU.
 (def- must ((r (pair sym any))) -> any

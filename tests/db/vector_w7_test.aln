@@ -10,10 +10,10 @@
 ;;;    fail-closed rejection of crafted/truncated/CRC-corrupted/bad-header/non-monotone-offset blobs.
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.vector :as vec)
-(import exp.db.vector_acr :as va)
-(import exp.db.vector_quant :as vq)
+(import db.types :as dbt)
+(import db.vector :as vec)
+(import db.vector_acr :as va)
+(import db.vector_quant :as vq)
 
 ;; Fail immediately with a descriptive message if cond is false.
 (def- assert-true ((cond bool) (msg str)) -> i64

@@ -14,12 +14,12 @@
 ;;; Run from repo root:
 ;;;   build/alien -O3 --lib-dir lib --file tests/ml/m14_vit_parity_test.aln --run main -- [--rt PATH]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as j)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
 
 ;; Fails the test with a labelled message unless ok holds.
 (def- check ((label str) (ok bool)) -> bool

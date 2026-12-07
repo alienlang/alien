@@ -11,26 +11,26 @@
 ;;;                         keep-alive mTLS pool + FD stability) + embed_lite_wasm / embed_wasm staging atomicity.
 
 (import result :as r)
-(import exp.db.types :as dt)
-(import exp.db.store :as st)
-(import exp.db.branch :as br)
-(import exp.db.wal :as wal)
-(import exp.db.storage :as disk)
-(import exp.db.wal_fast :as wf)
-(import exp.db.jsonb :as jb)
-(import exp.db.jsonb_gin :as gin)
-(import exp.db.ai_memory :as aim)
-(import exp.db.dw_live_bridge :as live)
-(import exp.dw.schema :as dws)
-(import exp.dw.column :as dwc)
-(import exp.dw.db_bridge :as dwb)
-(import exp.dw.aql :as dwa)
-(import exp.db.acr_dist_alnr :as da)
-(import exp.db.acr_dist_alnr_node :as dn)
-(import exp.db.acr_alnr_srv :as rpc)
-(import exp.db.acr_alnr_client :as cli)
+(import db.types :as dt)
+(import db.store :as st)
+(import db.branch :as br)
+(import db.wal :as wal)
+(import db.storage :as disk)
+(import db.wal_fast :as wf)
+(import db.jsonb :as jb)
+(import db.jsonb_gin :as gin)
+(import db.ai_memory :as aim)
+(import db.dw_live_bridge :as live)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import dw.db_bridge :as dwb)
+(import dw.aql :as dwa)
+(import db.acr_dist_alnr :as da)
+(import db.acr_dist_alnr_node :as dn)
+(import db.acr_alnr_srv :as rpc)
+(import db.acr_alnr_client :as cli)
 (import acr_tls :as tls)
-(import exp.ml.math_pure :as math)
+(import ml.math_pure :as math)
 
 ;; ---------------------------------------------------------------------------
 ;; Shared Deterministic PRNG & Reporting Helpers
@@ -720,10 +720,10 @@
 (def- wasm-probe-src () -> str
   (cat
     "(import result :as r)\n"
-    "(import exp.db.types :as dt)\n"
-    "(import exp.db.store :as st)\n"
-    "(import exp.db.embed_wasm_accounts :as acct)\n"
-    "(import exp.db.embed_lite_wasm :as lw)\n"
+    "(import db.types :as dt)\n"
+    "(import db.store :as st)\n"
+    "(import db.embed_wasm_accounts :as acct)\n"
+    "(import db.embed_lite_wasm :as lw)\n"
     "(def- rng-next ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 1073741823))\n"
     "(def- rng-mod ((s i64) (m i64)) -> i64 (fxmod (fxshr s 4) m))\n"
     "(def- (ok-or a e) ((res (r/Result a e)) (msg str)) -> a\n"

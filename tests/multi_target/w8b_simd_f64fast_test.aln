@@ -3,8 +3,8 @@
 ;;; rt_ffi_scan_copy_json_str, and frameless common-case rt_ffi_parse_f64_to fast path.
 ;;; Covers disassembly invariants + cross-target parity (x86-64 -O1/-O2/GC64K, AArch64 QEMU).
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Print compilable fixture definitions, one per line.
 (def- fixture-source ((forms (list any))) -> str

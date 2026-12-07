@@ -2,9 +2,9 @@
 
 (module bench_docs_extra_svg
   (export build-extra-responsive-svgs)
-  (import exp.str :as s)
-  (import exp.sjson :as j)
-  (import exp.sh :as sh)
+  (import str :as s)
+  (import sjson :as j)
+  (import sh :as sh)
   (import bench_docs_common)
   (import bench_docs_svg :as bsvg)
   (import bench_docs_resp_svg :as bresp)

@@ -2,10 +2,10 @@
 ;;;
 ;;; Checked with `--strict-types`. lib/acr_quic.aln keeps its `!ffi`-free API; this adapter adds:
 ;;;   1. ML-DSA-44/65/87 (FIPS 204, 0x0904..0x0906) server identities: a self-signed ML-DSA certificate
-;;;      (lib/acr_quic_crypto.aln over lib/exp/x509_pqc.aln) packed into a QuicConfig whose public key is the
+;;;      (lib/acr_quic_crypto.aln over lib/x509_pqc.aln) packed into a QuicConfig whose public key is the
 ;;;      FIPS 204 key a client pins with quic-client-config. Handshakes then sign CertificateVerify with hedged pure
 ;;;      ML-DSA and clients verify it through lib/acr_tls_pqc.aln, under any negotiated suite and key exchange.
-;;;   2. SecretBuf vaults (exp.crypto_secret) for RFC 9001 Section 6 1-RTT traffic secrets of either hash (32-byte
+;;;   2. SecretBuf vaults (crypto_secret) for RFC 9001 Section 6 1-RTT traffic secrets of either hash (32-byte
 ;;;      SHA-256 or 48-byte TLS_AES_256_GCM_SHA384): quic-ku-vault-next! derives the next key phase into a fresh
 ;;;      best-effort mlock'ed buffer and wipes, audits and unmaps the previous phase, and quic-vault-scrub-all!
 ;;;      wipes every vault at connection teardown.
@@ -16,7 +16,7 @@
 (module acr_quic_pqc
   (import acr_quic :as q)
   (import acr_quic_crypto :as qc)
-  (import exp.crypto_secret :as cs)
+  (import crypto_secret :as cs)
   (export quic-mldsa-server-config quic-new-mldsa-server-config quic-secret-vault quic-ku-vault-next!
           quic-vault-packet-keys quic-vault-scrub-all!)
 

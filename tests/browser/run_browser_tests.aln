@@ -1,8 +1,8 @@
 ;;; tests/browser/run_browser_tests.aln -- Unified test & verification runner for AlienBrowser
 ;;; Runs:
-;;;   1. Native verifier (`build/alien --verify-native --file lib/exp/browser/verify_sec.aln`)
-;;;   2. Lean 4 extraction (`build/alien --verify --file lib/exp/browser/verify_sec.aln`, 12 theorems, 0 sorry)
-;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/exp/browser/verify_sec_theorems.lean`, 155 theorems, 0 sorry -> 167 total)
+;;;   1. Native verifier (`build/alien --verify-native --file lib/browser/verify_sec.aln`)
+;;;   2. Lean 4 extraction (`build/alien --verify --file lib/browser/verify_sec.aln`, 12 theorems, 0 sorry)
+;;;   3. Lean 4 theorem audit (`bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean`, 155 theorems, 0 sorry -> 167 total)
 ;;;   4. 240+ adversarial security & V6 regressions (`tests/browser/test_browser_security.aln`), plus the cascade, CSS URL,
 ;;;      compositor, session-history, JS-number and decode-budget guards (`tests/browser/test_browser_regress.aln`) and the
 ;;;      a11y rect/focus, Find-in-Page highlight and thick-stroke guards (`tests/browser/test_browser_r106.aln`)
@@ -18,7 +18,7 @@
 ;;;  14. Live Multi-Tab BrowserShell + AlienOS DRAIN_SLOT + VFS Partitioned Storage E2E (`examples/alien_browser/multi_tab_shell_demo.aln`)
 ;;; Run: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 (def- run-cmd ((label str) (cmd str)) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd (list "/bin/sh" "-c" cmd) "")))
@@ -34,14 +34,14 @@
   (let* ((tmp "/tmp/alien_browser_test_run")
          (_ (sh/exec-cmd (list "/bin/sh" "-c" (cat "mkdir -p " tmp)) ""))
          (f0 (run-cmd "1. verify-native (verify_sec.aln, 12 contracts)"
-               "./build/alien --verify-native --lib-dir lib --file lib/exp/browser/verify_sec.aln"))
+               "./build/alien --verify-native --lib-dir lib --file lib/browser/verify_sec.aln"))
          (f1 (if (has-bin? "lean")
                (run-cmd "2. Lean 4 --verify (verify_sec.aln, 12 theorems, 0 sorry)"
-                 "PATH=\"$HOME/.local/bin:$PATH\" ./build/alien --verify --lib-dir lib --file lib/exp/browser/verify_sec.aln")
+                 "PATH=\"$HOME/.local/bin:$PATH\" ./build/alien --verify --lib-dir lib --file lib/browser/verify_sec.aln")
                (progn (print "[SKIP] 2. Lean 4 --verify (lean not on PATH)\n") 0)))
          (f2 (if (has-bin? "lean")
                (run-cmd "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 155 theorems, 0 sorry -> 167 total)"
-                 "PATH=\"$HOME/.local/bin:$PATH\" ./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/exp/browser/verify_sec_theorems.lean")
+                 "PATH=\"$HOME/.local/bin:$PATH\" ./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean")
                (progn (print "[SKIP] 3. Lean 4 --verify-acr-file (lean not on PATH)\n") 0)))
          (f3 (run-cmd "4. Adversarial security & V6 suite + regression guards (test_browser_security/regress/r106.aln)"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security.aln --bin " tmp "/tsec && "

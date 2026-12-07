@@ -18,17 +18,17 @@
 ;;; updates in F32. Duplicate ids count once per batch for cache telemetry.
 ;;; RAM tables are zero initialized.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.dist :as dist)
-(import exp.ml.cuda_streams :as cs)
-(import exp.ml.gpu_fe :as gpu)
-(import exp.ml.hybrid_tbe :as ht)
-(import exp.ml.hybrid_tbe_rt :as hrt)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.dist :as dist)
+(import ml.cuda_streams :as cs)
+(import ml.gpu_fe :as gpu)
+(import ml.hybrid_tbe :as ht)
+(import ml.hybrid_tbe_rt :as hrt)
 
 ;; Asserts res is (ok . val) and returns val, raising an error otherwise.
 (def assert-ok (name res)

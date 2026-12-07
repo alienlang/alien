@@ -4,8 +4,8 @@
 ;;; readelf, addr2line, gdb and cc checks run when those tools exist and print [SKIP] otherwise.
 ;;; Usage: [CLI=build/alien] ./tests/dwarf_debuginfo_test.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; ---------------------------------------------------------------------------
 ;; Test program

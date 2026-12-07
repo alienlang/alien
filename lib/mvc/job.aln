@@ -1,0 +1,601 @@
+;;; lib/mvc/job.aln -- AlienMVC expiry-fenced durable background jobs, atomic cron &
+;;; supervised worker pool with the acr_supervisor stop protocol.
+;;; Effects: !io !actors !try (all persistence flows through data-only MvcRepo transactions;
+;;; ZERO closures ever cross ACR send).
+
+(module mvc.job
+  (export
+    MVC-JOB-MAX-PAYLOAD-BYTES MVC-JOB-MAX-BACKOFF-MS
+    MvcJob make-mvcjob mvcjob-p mvcjob-id mvcjob-queue mvcjob-job-name mvcjob-payload
+    mvcjob-idempotency-key mvcjob-attempts mvcjob-max-attempts mvcjob-lease-epoch
+    mvcjob-run-at-unix-ms mvcjob-lease-until-unix-ms mvcjob-status mvcjob-last-err
+    MvcDlqJob make-mvcdlqjob mvcdlqjob-p mvcdlqjob-id mvcdlqjob-queue mvcdlqjob-job-name
+    mvcdlqjob-payload mvcdlqjob-attempts mvcdlqjob-failed-at-unix-ms mvcdlqjob-last-err
+    dbrow->mvcjob dbrow->mvcdlqjob
+    make-job-insert enqueue-job!
+    job-claim-next! job-claim-next-detailed! job-renew-lease! job-complete! job-fail-or-retry!
+    job-get job-list-dlq
+    CronExpr cronexpr-p cron-parse cron-matches-p cron-next cron-prev
+    CronSchedule cronschedule-p cronschedule-name cronschedule-expr
+    cron-schedule-make cron-tick-schedule!
+    JobPool jobpool-p jobpool-sup jobpool-worker-count
+    job-pool-start job-pool-start-ex job-pool-stop
+    job-dead-letter! job-retry-at! JobExecOutcome JobExecOk JobExecRetryIn JobExecDeadLetter)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_supervisor :as sup)
+  (import db.types :as dbt)
+  (import mvc.core :as core)
+  (import mvc.migrate :as mig)
+  (import mvc.model :as mdl)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Job & DLQ Structs, Constants & Row Decoders
+  ;; ---------------------------------------------------------------------------
+
+  (def MVC-JOB-MAX-PAYLOAD-BYTES () -> i64 65536)
+  (def MVC-JOB-MAX-BACKOFF-MS () -> i64 300000)
+
+  (struct MvcJob
+    (id i64) (queue str) (job-name str) (payload str) (idempotency-key str)
+    (attempts i64) (max-attempts i64) (lease-epoch i64)
+    (run-at-unix-ms i64) (lease-until-unix-ms i64) (status str) (last-err str))
+
+  (struct MvcDlqJob
+    (id i64) (queue str) (job-name str) (payload str)
+    (attempts i64) (failed-at-unix-ms i64) (last-err str))
+
+  (def- vi64 ((v dbt/DbVal)) -> i64 (match v ((dbt/DbInt n) n) (_ 0)))
+  (def- vstr ((v dbt/DbVal)) -> str (match v ((dbt/DbText s) s) (_ "")))
+
+  (def dbrow->mvcjob ((r dbt/DbRow)) -> (res/Result MvcJob str)
+    (let ((vs (dbt/dbrow-vals r)))
+      (if (not (fx= (len vs) 14))
+        (res/Err "mvc-job: bad column count")
+        (res/Ok (make-mvcjob (vi64 (at vs 0)) (vstr (at vs 1)) (vstr (at vs 2)) (vstr (at vs 3))
+                  (vstr (at vs 4)) (vi64 (at vs 5)) (vi64 (at vs 6)) (vi64 (at vs 7))
+                  (vi64 (at vs 8)) (vi64 (at vs 9)) (vstr (at vs 10)) (vstr (at vs 11)))))))
+
+  (def dbrow->mvcdlqjob ((r dbt/DbRow)) -> (res/Result MvcDlqJob str)
+    (let ((vs (dbt/dbrow-vals r)))
+      (if (not (fx= (len vs) 7))
+        (res/Err "mvc-job-dlq: bad column count")
+        (res/Ok (make-mvcdlqjob (vi64 (at vs 0)) (vstr (at vs 1)) (vstr (at vs 2)) (vstr (at vs 3))
+                  (vi64 (at vs 4)) (vi64 (at vs 5)) (vstr (at vs 6)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Data-Only Queue Operations (Outbox, Claim, Renew, Complete, Fail/DLQ)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Construct a validated data-only JobInsert (usable standalone or inside RepoWriteBatch outbox).
+  ;; A run-at-unix-ms before the Writer clock (0 means immediately) makes the job due at its insertion time.
+  (def make-job-insert ((queue str) (job-name str) (payload str) (idempotency-key str)
+                        (max-attempts i64) (run-at-unix-ms i64)) -> (res/Result mdl/JobInsert core/RepoErr)
+    (cond
+      ((fx= (len queue) 0) (res/Err (core/RepoErrValidation "job queue must be non-empty")))
+      ((fx>= (bytes-find-byte queue 0 124) 0) (res/Err (core/RepoErrValidation "job queue must not contain '|'")))
+      ((fx= (len job-name) 0) (res/Err (core/RepoErrValidation "job name must be non-empty")))
+      ((fx> (len payload) (MVC-JOB-MAX-PAYLOAD-BYTES))
+       (res/Err (core/RepoErrValidation "job payload exceeds 65536 bytes")))
+      ((fx< max-attempts 1) (res/Err (core/RepoErrValidation "max-attempts must be >= 1")))
+      (t (res/Ok (mdl/make-jobinsert queue job-name payload idempotency-key max-attempts run-at-unix-ms)))))
+
+  ;; Enqueue one durable job through MvcRepo, returning its allocated job ID.
+  (def enqueue-job! ((repo mdl/MvcRepo) (job mdl/JobInsert)) -> (res/Result i64 core/RepoErr) (!io !actors)
+    (cond
+      ((fx> (len (mdl/jobinsert-payload job)) (MVC-JOB-MAX-PAYLOAD-BYTES))
+       (res/Err (core/RepoErrValidation "job payload exceeds 65536 bytes")))
+      ((fx< (mdl/jobinsert-max-attempts job) 1)
+       (res/Err (core/RepoErrValidation "max-attempts must be >= 1")))
+      (t
+       (res/result-map (mdl/repo-write-batch repo nil (list (mdl/OpInsertOutboxJob job)))
+         (lambda ((w mdl/WriteBatchResult)) -> i64
+           (let ((ids (mdl/writebatchresult-allocated-ids w))) (if (null ids) 0 (car ids))))))))
+
+  ;; Claim next due pending or expired running job using the Writer's authoritative clock;
+  ;; returns (claimed-job-or-nil . dlq-moved-count) with zero WAL writes when idle.
+  (def job-claim-next-detailed! ((repo mdl/MvcRepo) (queue str) (lease-ms i64))
+      -> (res/Result (pair (? MvcJob) i64) core/RepoErr) (!io !actors)
+    (res/result-and-then (mdl/repo-write-batch repo nil (list (mdl/OpJobClaimNext queue lease-ms)))
+      (lambda ((w mdl/WriteBatchResult)) -> (res/Result (pair (? MvcJob) i64) core/RepoErr)
+        (let ((raw (mdl/writebatchresult-claimed-job w))
+              (dlq (mdl/writebatchresult-dlq-moved w)))
+          (if (null raw)
+            (res/Ok (cons nil dlq))
+            (match (dbrow->mvcjob raw)
+              ((res/Err m) (res/Err (core/RepoErrDecode m)))
+              ((res/Ok j) (res/Ok (cons j dlq)))))))))
+
+  ;; Claim next due pending or expired running job (nil when queue has no claimable job).
+  (def job-claim-next! ((repo mdl/MvcRepo) (queue str) (lease-ms i64))
+      -> (res/Result (? MvcJob) core/RepoErr) (!io !actors)
+    (res/result-map (job-claim-next-detailed! repo queue lease-ms)
+      (lambda ((pr (pair (? MvcJob) i64))) -> (? MvcJob) (car pr))))
+
+  ;; Renew running lease asserting status==running && lease-epoch==expected && writer-now<=lease-until.
+  (def job-renew-lease! ((repo mdl/MvcRepo) (job-id i64) (expected-epoch i64) (lease-ms i64))
+      -> (res/Result bool core/RepoErr) (!io !actors)
+    (res/result-map (mdl/repo-write-batch repo nil (list (mdl/OpJobRenewLease job-id expected-epoch lease-ms)))
+      (lambda ((_ mdl/WriteBatchResult)) -> bool t)))
+
+  ;; Complete and remove running job from _mvc_jobs asserting status==running && lease-epoch==expected && writer-now<=lease-until.
+  (def job-complete! ((repo mdl/MvcRepo) (job-id i64) (expected-epoch i64))
+      -> (res/Result bool core/RepoErr) (!io !actors)
+    (res/result-map (mdl/repo-write-batch repo nil (list (mdl/OpJobComplete job-id expected-epoch)))
+      (lambda ((_ mdl/WriteBatchResult)) -> bool t)))
+
+  ;; Fail running job (retry with capped backoff or move to DLQ if attempts >= max-attempts),
+  ;; asserting status==running && lease-epoch==expected && writer-now<=lease-until.
+  (def job-fail-or-retry! ((repo mdl/MvcRepo) (job-id i64) (expected-epoch i64)
+                           (err-msg str) (base-backoff-ms i64)) -> (res/Result bool core/RepoErr) (!io !actors)
+    (res/result-map
+      (mdl/repo-write-batch repo nil (list (mdl/OpJobFailOrRetry job-id expected-epoch err-msg base-backoff-ms)))
+      (lambda ((_ mdl/WriteBatchResult)) -> bool t)))
+
+  ;; Immediately dead-letter a job if its lease still belongs to the caller.
+  (def job-dead-letter! ((repo mdl/MvcRepo) (jid i64) (epoch i64) (msg str))
+      -> (res/Result bool core/RepoErr) (!io !actors)
+    (res/result-map (mdl/repo-write-batch repo nil (list (mdl/OpJobMoveToDlq jid epoch msg)))
+      (lambda ((_ mdl/WriteBatchResult)) -> bool t)))
+
+  ;; Schedule relative to the clock at the fenced write, so even zero delay has no clock-read race.
+  (def job-retry-at! ((repo mdl/MvcRepo) (jid i64) (epoch i64) (msg str) (delay-ms i64))
+      -> (res/Result bool core/RepoErr) (!io !actors)
+    (res/result-map (mdl/repo-write-batch repo nil (list (mdl/OpJobRetryAfter jid epoch msg delay-ms)))
+      (lambda ((_ mdl/WriteBatchResult)) -> bool t)))
+
+  ;; Explicit delivery result for dispatchers that distinguish temporary and permanent failure.
+  (data JobExecOutcome (JobExecOk) (JobExecRetryIn (delay-ms i64) (msg str)) (JobExecDeadLetter (msg str)))
+
+  ;; Fetch one job by ID from _mvc_jobs (nil if absent or moved to DLQ).
+  (def job-get ((repo mdl/MvcRepo) (job-id i64)) -> (res/Result (? MvcJob) core/RepoErr) (!io !actors)
+    (res/result-and-then (mdl/repo-get repo (mig/MVC-TBL-JOBS) job-id)
+      (lambda ((opt (? dbt/DbRow))) -> (res/Result (? MvcJob) core/RepoErr)
+        (if (null opt)
+          (res/Ok nil)
+          (match (dbrow->mvcjob opt)
+            ((res/Err m) (res/Err (core/RepoErrDecode m)))
+            ((res/Ok j) (res/Ok j)))))))
+
+  (def- decode-dlq-loop ((rows (list dbt/DbRow)) (acc (list MvcDlqJob))) -> (res/Result (list MvcDlqJob) core/RepoErr)
+    (if (null rows)
+      (res/Ok (reverse acc))
+      (match (dbrow->mvcdlqjob (car rows))
+        ((res/Err m) (res/Err (core/RepoErrDecode m)))
+        ((res/Ok d) (decode-dlq-loop (cdr rows) (cons d acc))))))
+
+  ;; List DLQ entries for queue (bounded limit 1..200).
+  (def job-list-dlq ((repo mdl/MvcRepo) (queue str) (limit i64)) -> (res/Result (list MvcDlqJob) core/RepoErr) (!io !actors)
+    (res/result-and-then
+      (mdl/repo-index-range-asc repo (mig/MVC-TBL-JOB-DLQ) "_mvc_job_dlq_queue"
+        (dbt/DbText queue) (dbt/DbText queue) limit)
+      (lambda ((rows (list dbt/DbRow))) -> (res/Result (list MvcDlqJob) core/RepoErr) (decode-dlq-loop rows nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Pure 5-Field Vixie Cron Engine & Atomic _mvc_cron_state Scheduler
+  ;; ---------------------------------------------------------------------------
+
+  (struct CronExpr
+    (min-mask i64) (hr-mask i64) (dom-mask i64) (mon-mask i64) (dow-mask i64) (vixie-or bool))
+
+  (def- cbit ((i i64)) -> i64 (if (and (fx>= i 0) (fx< i 60)) (fxshl 1 i) 0))
+  (def- cbit-p ((m i64) (i i64)) -> bool (and (fx>= i 0) (fx< i 60) (not (fx= (fxand (fxshr m i) 1) 0))))
+  (def- pmod ((a i64) (b i64)) -> i64 (let ((r (fxmod a b))) (if (fx< r 0) (fx+ r b) r)))
+
+  (def- skip-sp ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-sp s (fx+ i 1) n) i))
+
+  (def- split-ws ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((j (skip-sp s i n)))
+      (if (fx>= j n)
+        (reverse acc)
+        (let ((e (find-ws s j n)))
+          (split-ws s e n (cons (sub s j e) acc))))))
+
+  (def- find-ws ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx= (byte s i) 32) (fx= (byte s i) 9)) i (find-ws s (fx+ i 1) n)))
+
+  (def- parse-uint ((s str) (i i64) (e i64) (acc i64)) -> i64
+    (cond
+      ((fx>= i e) acc)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+       (parse-uint s (fx+ i 1) e (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+      (t -1)))
+
+  (def- parse-num-strict ((s str)) -> i64
+    (if (or (fx= (len s) 0) (fx> (len s) 4)) -1 (parse-uint s 0 (len s) 0)))
+
+  (def- set-range-bits ((cur i64) (hi i64) (step i64) (is-dow bool) (mask i64)) -> i64
+    (if (fx> cur hi)
+      mask
+      (let ((b (if (and is-dow (fx= cur 7)) 0 cur)))
+        (set-range-bits (fx+ cur step) hi step is-dow (fxor mask (cbit b))))))
+
+  (def- parse-cron-item ((tok str) (lo i64) (hi i64) (is-dow bool)) -> (res/Result i64 str)
+    (let* ((sl (bytes-find-byte tok 0 47))
+           (base (if (fx< sl 0) tok (sub tok 0 sl)))
+           (step (if (fx< sl 0) 1 (parse-num-strict (sub tok (fx+ sl 1) (len tok))))))
+      (cond
+        ((or (fx<= step 0) (fx= (len base) 0)) (res/Err (cat "cron: invalid step/token " tok)))
+        ((equal base "*") (res/Ok (set-range-bits lo hi step is-dow 0)))
+        (t
+         (let ((dh (bytes-find-byte base 0 45)))
+           (if (fx< dh 0)
+             (let ((v (parse-num-strict base)))
+               (cond
+                 ((or (fx< v lo) (fx> v hi))
+                  (res/Err (cat "cron: value out of range " tok)))
+                 ((fx< sl 0) (res/Ok (cbit (if (and is-dow (fx= v 7)) 0 v))))
+                 (t (res/Ok (set-range-bits v hi step is-dow 0)))))
+             (let ((a (parse-num-strict (sub base 0 dh)))
+                   (b (parse-num-strict (sub base (fx+ dh 1) (len base)))))
+               (if (or (fx< a lo) (fx> b hi) (fx> a b))
+                 (res/Err (cat "cron: range out of bounds " tok))
+                 (res/Ok (set-range-bits a b step is-dow 0))))))))))
+
+  (def- parse-cron-field ((s str) (i i64) (lo i64) (hi i64) (is-dow bool) (acc i64)) -> (res/Result i64 str)
+    (let* ((n (len s))
+           (c (bytes-find-byte s i 44))
+           (e (if (fx< c 0) n c)))
+      (if (fx= i e)
+        (res/Err "cron: empty list item")
+        (res/result-and-then (parse-cron-item (sub s i e) lo hi is-dow)
+          (lambda ((m i64)) -> (res/Result i64 str)
+            (let ((acc1 (fxor acc m)))
+              (if (fx< c 0) (res/Ok acc1)
+                (if (fx>= (fx+ c 1) n) (res/Err "cron: trailing comma")
+                  (parse-cron-field s (fx+ c 1) lo hi is-dow acc1)))))))))
+
+  (def- expand-cron-macro ((s str)) -> str
+    (let ((d (string-downcase s)))
+      (cond
+        ((or (equal d "@yearly") (equal d "@annually")) "0 0 1 1 *")
+        ((equal d "@monthly") "0 0 1 * *")
+        ((equal d "@weekly") "0 0 * * 0")
+        ((or (equal d "@daily") (equal d "@midnight")) "0 0 * * *")
+        ((equal d "@hourly") "0 * * * *")
+        (t s))))
+
+  ;; True iff a DOM or DOW cron field is restricted (does not start with '*', per standard Vixie cron).
+  (def- cron-field-restricted-p ((f str)) -> bool
+    (and (fx> (len f) 0) (not (fx= (byte f 0) 42))))
+
+  ;; Parse a 5-field Vixie cron expression or macro fail-closed.
+  (def cron-parse ((expr str)) -> (res/Result CronExpr str)
+    (let* ((s (expand-cron-macro expr))
+           (fs (split-ws s 0 (len s) nil)))
+      (if (not (fx= (len fs) 5))
+        (res/Err "cron: expected 5 fields (min hr dom mon dow)")
+        (let ((f0 (nth 0 fs)) (f1 (nth 1 fs)) (f2 (nth 2 fs)) (f3 (nth 3 fs)) (f4 (nth 4 fs)))
+          (res/result-and-then (parse-cron-field f0 0 0 59 nil 0)
+            (lambda ((mm i64)) -> (res/Result CronExpr str)
+              (res/result-and-then (parse-cron-field f1 0 0 23 nil 0)
+                (lambda ((hm i64)) -> (res/Result CronExpr str)
+                  (res/result-and-then (parse-cron-field f2 0 1 31 nil 0)
+                    (lambda ((dm i64)) -> (res/Result CronExpr str)
+                      (res/result-and-then (parse-cron-field f3 0 1 12 nil 0)
+                        (lambda ((mo i64)) -> (res/Result CronExpr str)
+                          (res/result-map (parse-cron-field f4 0 0 7 t 0)
+                            (lambda ((dw i64)) -> CronExpr
+                              (let ((vor (and (cron-field-restricted-p f2) (cron-field-restricted-p f4))))
+                                (make-cronexpr mm hm dm mo dw vor))))))))))))))))
+
+  ;; Hinnant civil-from-days packed as y*512 + m*32 + d.
+  (def- civil-from-days ((days i64)) -> i64
+    (let* ((z (fx+ days 719468)) (era (fx/ z 146097)) (doe (fx- z (fx* era 146097)))
+           (yoe (fx/ (fx- (fx+ (fx- doe (fx/ doe 1460)) (fx/ doe 36524)) (fx/ doe 146096)) 365))
+           (doy (fx- doe (fx+ (fx* 365 yoe) (fx- (fx/ yoe 4) (fx/ yoe 100)))))
+           (mp (fx/ (fx+ (fx* 5 doy) 2) 153)) (d (fx+ (fx- doy (fx/ (fx+ (fx* 153 mp) 2) 5)) 1))
+           (m (if (fx< mp 10) (fx+ mp 3) (fx- mp 9))) (y (fx+ yoe (fx* era 400))))
+      (fx+ (fx* (if (fx<= m 2) (fx+ y 1) y) 512) (fx+ (fx* m 32) d))))
+
+  ;; True iff unix-s (at second == 0) matches CronExpr c in UTC.
+  (def cron-matches-p ((c CronExpr) (unix-s i64)) -> bool
+    (if (or (fx< unix-s 0) (not (fx= (fxmod unix-s 60) 0)))
+      nil
+      (let* ((days (fx/ unix-s 86400)) (sod (fxmod unix-s 86400))
+             (hr (fx/ sod 3600)) (mn (fx/ (fxmod sod 3600) 60))
+             (p (civil-from-days days)) (mon (fxand (fxshr p 5) 15)) (dom (fxand p 31))
+             (dow (pmod (fx+ days 4) 7))
+             (dm-ok (cbit-p (cronexpr-dom-mask c) dom))
+             (dw-ok (cbit-p (cronexpr-dow-mask c) dow))
+             (day-ok (if (cronexpr-vixie-or c) (or dm-ok dw-ok) (and dm-ok dw-ok))))
+        (and (cbit-p (cronexpr-mon-mask c) mon) day-ok
+             (cbit-p (cronexpr-hr-mask c) hr) (cbit-p (cronexpr-min-mask c) mn)))))
+
+  ;; Step cursor by day/hour/minute in direction dir (+1 or -1) within bounded budget.
+  (def- cron-scan-loop ((c CronExpr) (cur i64) (dir i64) (budget i64)) -> (res/Result i64 str)
+    (cond
+      ((or (fx< cur 0) (fx<= budget 0)) (res/Err "cron: no occurrence in search window"))
+      ((cron-matches-p c cur) (res/Ok cur))
+      (t
+       (let* ((days (fx/ cur 86400)) (sod (fxmod cur 86400))
+              (hr (fx/ sod 3600)) (p (civil-from-days days))
+              (mon (fxand (fxshr p 5) 15)) (dom (fxand p 31)) (dow (pmod (fx+ days 4) 7))
+              (day-ok (and (cbit-p (cronexpr-mon-mask c) mon)
+                           (if (cronexpr-vixie-or c)
+                             (or (cbit-p (cronexpr-dom-mask c) dom) (cbit-p (cronexpr-dow-mask c) dow))
+                             (and (cbit-p (cronexpr-dom-mask c) dom) (cbit-p (cronexpr-dow-mask c) dow)))))
+              (nxt (cond
+                     ((not day-ok)
+                      (if (fx> dir 0) (fx* (fx+ days 1) 86400) (fx- (fx* days 86400) 60)))
+                     ((not (cbit-p (cronexpr-hr-mask c) hr))
+                      (if (fx> dir 0) (fx+ (fx* days 86400) (fx* (fx+ hr 1) 3600))
+                        (fx- (fx+ (fx* days 86400) (fx* hr 3600)) 60)))
+                     (t (fx+ cur (fx* dir 60))))))
+         (cron-scan-loop c nxt dir (fx- budget 1))))))
+
+  ;; Earliest fire time strictly after after-unix (UTC Unix seconds).
+  (def cron-next ((c CronExpr) (after-unix i64)) -> (res/Result i64 str)
+    (if (fx< after-unix 0)
+      (res/Err "cron: time out of range")
+      (let* ((start (fx* (fx+ (fx/ after-unix 60) 1) 60)))
+        (cron-scan-loop c start 1 200000))))
+
+  ;; Latest fire time strictly before before-unix (UTC Unix seconds).
+  (def cron-prev ((c CronExpr) (before-unix i64)) -> (res/Result i64 str)
+    (if (fx<= before-unix 0)
+      (res/Err "cron: time out of range")
+      (let* ((start (fx* (fx/ (fx- before-unix 1) 60) 60)))
+        (cron-scan-loop c start -1 200000))))
+
+  (struct CronSchedule
+    (name str) (expr str) (parsed CronExpr) (queue str) (job-name str) (payload str) (max-attempts i64))
+
+  ;; Construct a validated CronSchedule (fails closed on invalid cron expr or job parameters).
+  (def cron-schedule-make ((name str) (expr str) (queue str) (job-name str) (payload str) (max-attempts i64))
+      -> (res/Result CronSchedule str)
+    (cond
+      ((fx= (len name) 0) (res/Err "cron-schedule: name must be non-empty"))
+      (t
+       (res/result-and-then (cron-parse expr)
+         (lambda ((ce CronExpr)) -> (res/Result CronSchedule str)
+           (match (make-job-insert queue job-name payload "" max-attempts 0)
+             ((res/Err e) (res/Err (core/repo-err-msg e)))
+             ((res/Ok _) (res/Ok (make-cronschedule name expr ce queue job-name payload max-attempts)))))))))
+
+  ;; Tick one cron schedule at now-unix: enforces max-catchup = 1 and atomically updates
+  ;; _mvc_cron_state in the SAME MvcRepo txn as job enqueue. Returns Ok(t) if enqueued, Ok(nil) if not due.
+  (def cron-tick-schedule! ((repo mdl/MvcRepo) (sched CronSchedule) (now-unix i64))
+      -> (res/Result bool core/RepoErr) (!io !actors)
+    (res/result-and-then
+      (mdl/repo-index-eq repo (mig/MVC-TBL-CRON-STATE) "_mvc_cron_state_name"
+        (dbt/DbText (cronschedule-name sched)) 1)
+      (lambda ((hits (list dbt/DbRow))) -> (res/Result bool core/RepoErr)
+        (let* ((has-last (not (null hits)))
+               (last-ts (if has-last (vi64 (at (dbt/dbrow-vals (car hits)) 1)) -1))
+               (due-r (if has-last
+                        (match (cron-next (cronschedule-parsed sched) last-ts)
+                          ((res/Err m) (res/Err (core/RepoErrValidation m)))
+                          ((res/Ok nf) (res/Ok (fx<= nf now-unix))))
+                        (res/Ok t))))
+          (res/result-and-then due-r
+            (lambda ((is-due bool)) -> (res/Result bool core/RepoErr)
+              (if (not is-due)
+                (res/Ok nil)
+                (match (cron-prev (cronschedule-parsed sched) (fx+ now-unix 1))
+                  ((res/Err m) (res/Err (core/RepoErrValidation m)))
+                  ((res/Ok fire-unix)
+                   (if (and has-last (fx<= fire-unix last-ts))
+                     (res/Ok nil)
+                     (let* ((idem (cat "cron:" (cronschedule-name sched) ":" (str fire-unix)))
+                            (ji (mdl/make-jobinsert (cronschedule-queue sched) (cronschedule-job-name sched)
+                                  (cronschedule-payload sched) idem (cronschedule-max-attempts sched)
+                                  (fx* fire-unix 1000))))
+                       (res/result-map
+                         (mdl/repo-write-batch repo nil (list (mdl/OpCronTick (cronschedule-name sched) fire-unix ji)))
+                         (lambda ((w mdl/WriteBatchResult)) -> bool (fx> (mdl/writebatchresult-affected w) 0))))))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Supervised Worker Pool (linked workers + xa-try + heartbeat)
+  ;; ---------------------------------------------------------------------------
+
+  (struct JobPool
+    (sup (pid sup/SupCtl))
+    (worker-count i64))
+
+  (data HbAck (HbStopped (ref i64)))
+  (data HbCmd (HbStop (ref i64) (reply-to (pid HbAck))))
+
+  ;; Renew while the worker lives. Forced pool stop must not leave a heartbeat extending its lease.
+  (def- heartbeat-loop ((repo mdl/MvcRepo) (jid i64) (ep i64) (lease-ms i64) (tick-ms i64) (worker (pid sym))) -> bool (!io !actors)
+    (recv-match
+      ((list 'down who _) :when (equal who worker) t)
+      ((HbStop href rto)
+       (send rto (HbStopped href))
+       t)
+      ((:after tick-ms)
+       (match (job-renew-lease! repo jid ep lease-ms)
+         ((res/Ok _) (heartbeat-loop repo jid ep lease-ms tick-ms worker))
+         ((res/Err _)
+          (recv-match
+            ((list 'down who _) :when (equal who worker) t)
+            ((HbStop href rto) (send rto (HbStopped href)) t)
+            ((:after 60000) t)))))))
+
+  ;; Await matching HbStopped ack while draining any stale mismatched heartbeat acks.
+  (def- await-hb-stop ((href i64) (dl-ms i64)) -> bool (!io !actors)
+    (let ((left (fx- dl-ms (fx/ (net/acr-monotonic-ns) 1000000))))
+      (if (fx<= left 0)
+        nil
+        (recv-match
+          ((HbStopped r) (if (fx= r href) t (await-hb-stop href dl-ms)))
+          ((:after left) nil)))))
+
+  ;; Stop the heartbeat actor and wait for its tagged ack so no late renew races completion.
+  (def- stop-heartbeat ((hb (pid HbCmd))) -> bool (!io !actors)
+    (if (not (__acr_rt_pid_alive hb)) t
+      (let ((href (net/acr-monotonic-ns)) ((ack (pid HbAck)) (self)))
+        (send hb (HbStop href ack))
+        (await-hb-stop href (fx+ (fx/ href 1000000) 2000)))))
+
+  ;; Run one claimed job under xa-try isolation with an active lease-renewal heartbeat actor.
+  (def- (exec-one-job !e) ((repo mdl/MvcRepo) (job MvcJob) (lease-ms i64) (base-backoff-ms i64)
+                           (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e)))
+      -> bool (!io !actors !try !e)
+    (let* ((jid (mvcjob-id job))
+           (ep (mvcjob-lease-epoch job))
+           (t0 (fx/ lease-ms 3))
+           (tick-ms (if (fx< t0 20) 20 t0))
+           ((worker (pid sym)) (self))
+           (hb (spawn (lambda () -> bool
+                  (monitor worker)
+                  (and (__acr_rt_pid_alive worker) (heartbeat-loop repo jid ep lease-ms tick-ms worker))) nil))
+           (outcome (res/from-try (xa-try (lambda () -> (res/Result JobExecOutcome str) (funcall dispatch job)))))
+           (_hb-done (stop-heartbeat hb)))
+      (match outcome
+        ((res/Err crash)
+         (let ((_ (job-fail-or-retry! repo jid ep (cat "handler crashed: " crash) base-backoff-ms))) t))
+        ((res/Ok inner)
+         (match inner
+           ((res/Ok result)
+            (match result
+              ((JobExecOk) (job-complete! repo jid ep) t)
+              ((JobExecRetryIn delay msg) (job-retry-at! repo jid ep msg (if (fx< delay 0) 0 delay)) t)
+              ((JobExecDeadLetter msg) (job-dead-letter! repo jid ep msg) t)))
+           ((res/Err msg) (job-fail-or-retry! repo jid ep msg base-backoff-ms) t))))))
+
+  ;; Tail-recursive worker loop claiming due jobs and sleeping poll-ms when idle.
+  (def- (worker-loop !e) ((repo mdl/MvcRepo) (queue str) (lease-ms i64) (poll-ms i64) (base-backoff-ms i64)
+                          (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e)))
+      -> bool (!io !actors !try !e)
+    (match (job-claim-next! repo queue lease-ms)
+      ((res/Ok job)
+       (if (not (null job))
+         (progn
+           (exec-one-job repo job lease-ms base-backoff-ms dispatch)
+           (worker-loop repo queue lease-ms poll-ms base-backoff-ms dispatch))
+         (progn
+           (recv-match ((:after poll-ms) nil))
+           (worker-loop repo queue lease-ms poll-ms base-backoff-ms dispatch))))
+      ((res/Err _)
+       (recv-match ((:after poll-ms) nil))
+       (worker-loop repo queue lease-ms poll-ms base-backoff-ms dispatch))))
+
+  ;; One typed dispatcher stays in the supervisor's scope, never in a container of child closures.
+  (struct PoolSettings (repo mdl/MvcRepo) (queue str) (lease-ms i64) (poll-ms i64) (backoff-ms i64) (max-restarts i64))
+
+  ;; Link before releasing the start gate so abnormal supervisor exit also stops every worker.
+  (def- (start-worker !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e)))
+      -> sup/SupPid (!io !actors !try !e)
+    (let (((p sup/SupPid) (spawn (lambda () -> bool
+             (recv-match ('start (worker-loop (poolsettings-repo s) (poolsettings-queue s)
+                                    (poolsettings-lease-ms s) (poolsettings-poll-ms s) (poolsettings-backoff-ms s) dispatch)))) nil)))
+      (sup/link p)
+      (send p 'start)
+      p))
+
+  ;; Start uniform children and retain data-only ids for one-for-one restarts.
+  (def- (start-workers !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e))
+      (left i64) (ps (map sup/SupPid sym))) -> (map sup/SupPid sym) (!io !actors !try !e)
+    (if (fx= left 0) ps
+      (start-workers s dispatch (fx- left 1) (put ps (start-worker s dispatch) (sym (cat "mvc-job-worker-" (str left)))))))
+
+  ;; ACR liveness lets shutdown wait for actual exit, without consuming another child's notice.
+  (def- (__acr_rt_pid_alive a) ((p (pid a))) -> bool !actors (if (eq p (self)) t (pidp p)))
+
+  ;; Kill every child before waiting on any of them.
+  (def- kill-workers ((ps (list sup/SupPid))) -> bool !actors
+    (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (kill-workers (cdr ps)))))
+
+  ;; Join killed workers before acknowledging supervisor stop.
+  (def- join-workers ((ps (list sup/SupPid))) -> bool !actors
+    (cond ((null ps) t)
+          ((not (__acr_rt_pid_alive (car ps))) (join-workers (cdr ps)))
+          (t (recv-match ((:after 5) nil)) (join-workers ps))))
+
+  ;; Collect the same child summary shape as acr_supervisor's control protocol.
+  (def- worker-summary ((ps (map sup/SupPid sym)) (keys (list sup/SupPid)) (acc (list (pair sym (list sup/SupPid)))))
+      -> (list (pair sym (list sup/SupPid)))
+    (if (null keys) acc
+      (let ((p (car keys))) (worker-summary ps (cdr keys) (cons (cons (get-or ps p 'unknown) (list p)) acc)))))
+
+  ;; Drop old restarts from the oldest-first history before applying the sliding minute budget.
+  (def- recent-restarts ((ts (list i64)) (now i64)) -> (list i64)
+    (if (or (null ts) (fx< (fx- now (car ts)) 60000000000)) ts (recent-restarts (cdr ts) now)))
+
+  ;; Stop all children before notifying the requester; a forced manager kill propagates through the links.
+  (def- stop-workers ((ps (map sup/SupPid sym))) -> bool !actors
+    (let ((pids (map-keys ps))) (kill-workers pids) (join-workers pids)))
+
+  ;; Use the standard control messages while restarting only the failed worker.
+  (def- (pool-loop !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e)) (parent (pid sup/SupNotice))
+      (ps (map sup/SupPid sym)) (ts (list i64))) -> bool (!io !actors !try !e)
+    (recv-match
+      ('stop (stop-workers ps) (send parent (cons 'sup-stopped (cons (self) nil))) t)
+      ((list 'stop reply) (stop-workers ps) (if (pidp reply) (send reply (cons 'sup-stopped (cons (self) nil))) nil) t)
+      ((list 'which-children reply)
+       (if (pidp reply) (send reply (cons 'children (cons (worker-summary ps (map-keys ps) nil) nil))) nil)
+       (pool-loop s dispatch parent ps ts))
+      ((list 'exit p why)
+       (let ((id (get ps p)))
+         (cond ((null id) (pool-loop s dispatch parent ps ts))
+               ((eq why 'normal) (send parent (cons 'child-done (cons id (cons p nil)))) (pool-loop s dispatch parent (del ps p) ts))
+               (t (let* ((now (net/acr-monotonic-ns)) (past (recent-restarts ts now)) (n (len past)))
+                    (if (fx>= n (poolsettings-max-restarts s))
+                      (progn (stop-workers (del ps p)) (send parent (cons 'sup-max-restarts (cons id (cons p (cons n nil))))) nil)
+                      (let ((next (start-worker s dispatch)))
+                        (send parent (cons 'child-restarted (cons id (cons p (cons next (cons (fx+ n 1) nil))))))
+                        (pool-loop s dispatch parent (put (del ps p) next id) (append past (list now))))))))))))
+
+  ;; Own the links independently of the creator so the app handle can transfer to another actor.
+  (def- (pool-entry !e) ((s PoolSettings) (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e))
+      (parent (pid sup/SupNotice)) (n i64)) -> bool (!io !actors !try !e)
+    (sup/trap-exit t)
+    (let ((ps (start-workers s dispatch n (map))))
+      (send parent (cons 'sup-ready (cons (self) (cons (worker-summary ps (map-keys ps) nil) nil))))
+      (pool-loop s dispatch parent ps nil)))
+
+  ;; Reason a pool could never claim (an empty or '|' queue, or a lease outside 1..MVC-JOB-MAX-LEASE-MS), or nil.
+  ;; Without this check its workers would retry failing or empty claims every poll-ms forever.
+  (def- pool-settings-error ((queue str) (lease-ms i64)) -> (? str)
+    (cond
+      ((or (fx= (len queue) 0) (fx>= (bytes-find-byte queue 0 124) 0)) "mvc: job pool queue must be non-empty without '|'")
+      ((or (fx< lease-ms 1) (fx> lease-ms (mdl/MVC-JOB-MAX-LEASE-MS))) "mvc: job pool lease-ms must be in 1..1099511627776")
+      (t nil)))
+
+  ;; Start a supervised one-for-one pool without putting effectful callables in child-spec values.
+  ;; Invalid queue or lease settings raise before any actor is spawned.
+  (def- (start-pool !e) ((repo mdl/MvcRepo) (queue str) (num-workers i64) (lease-ms i64) (poll-ms i64)
+                        (base-backoff-ms i64) (max-restarts i64)
+                        (dispatch (fn (MvcJob) (res/Result JobExecOutcome str) !e)))
+      -> JobPool (!io !actors !try !e)
+    (let ((bad (pool-settings-error queue lease-ms)))
+      (if (not (null bad))
+        (error bad)
+        (let* ((nw (if (fx< num-workers 1) 1 num-workers))
+               (s (make-poolsettings repo queue lease-ms (if (fx< poll-ms 5) 5 poll-ms) base-backoff-ms
+                    (if (fx< max-restarts 0) 0 max-restarts)))
+               ((me (pid sup/SupNotice)) (self))
+               ((spid (pid sup/SupCtl)) (spawn (lambda () -> bool (pool-entry s dispatch me nw)) nil)))
+          (recv-match
+            ((list 'sup-ready p _) :when (equal p spid) (make-jobpool spid nw))
+            ((:after 5000)
+             (sup/exit-actor spid 'kill)
+             (error "mvc: job supervisor startup timed out")))))))
+
+  ;; Preserve legacy Result dispatch and its deterministic retry policy (including Ok(nil)).
+  (def (job-pool-start !e) ((repo mdl/MvcRepo) (queue str) (workers i64) (lease-ms i64) (poll-ms i64)
+                            (backoff-ms i64) (max-restarts i64) (dispatch (fn (MvcJob) (res/Result bool str) !e)))
+      -> JobPool (!io !actors !try !e)
+    (start-pool repo queue workers lease-ms poll-ms backoff-ms max-restarts
+      (lambda ((j MvcJob)) -> (res/Result JobExecOutcome str)
+        (match (funcall dispatch j) ((res/Ok _) (res/Ok (JobExecOk))) ((res/Err e) (res/Err e))))))
+
+  ;; Start the same supervisor with explicit completion outcomes. Crashes use the legacy backoff.
+  (def (job-pool-start-ex !e) ((repo mdl/MvcRepo) (queue str) (workers i64) (lease-ms i64) (poll-ms i64)
+                               (backoff-ms i64) (max-restarts i64) (dispatch (fn (MvcJob) JobExecOutcome !e)))
+      -> JobPool (!io !actors !try !e)
+    (start-pool repo queue workers lease-ms poll-ms backoff-ms max-restarts
+      (lambda ((j MvcJob)) -> (res/Result JobExecOutcome str) (res/Ok (funcall dispatch j)))))
+
+  ;; Stop the supervised worker pool cleanly, waiting until every worker exits (zero leaked actors).
+  (def job-pool-stop ((pool JobPool)) -> bool !actors
+    (let ((spid (jobpool-sup pool))
+          ((me (pid sup/SupNotice)) (self)))
+      (if (not (__acr_rt_pid_alive spid)) t
+        (progn (send spid (list 'stop me))
+          (recv-match
+            ((list 'sup-stopped from) :when (equal from spid) t)
+            ((:after 5000) nil)))))))

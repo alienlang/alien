@@ -14,15 +14,15 @@
 ;;; Run from the repo root (CPU daemon, no GPU needed):
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_serve_gpu_r68_test.aln --run xa-cli-main [-- --rt <alien-ml-rt>]
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.tensor :as ten)
-(import exp.ml.recsys :as rec)
-(import exp.ml.data :as mdata)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.serve_gpu :as sg)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.tensor :as ten)
+(import ml.recsys :as rec)
+(import ml.data :as mdata)
+(import ml.runtime :as rt)
+(import ml.recsys_serve :as rs)
+(import ml.serve_gpu :as sg)
 
 ;; Raises a tagged error unless ok.
 (def- check ((label str) (ok bool)) -> bool !io

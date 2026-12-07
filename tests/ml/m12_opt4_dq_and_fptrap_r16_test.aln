@@ -22,12 +22,12 @@
 ;;; Run from the repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m12_opt4_dq_and_fptrap_r16_test.aln --run main
 
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.ann :as ann)
-(import exp.ml.ann_rt :as art)
+(import sh :as sh)
+(import testkit :as tk)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and small helpers

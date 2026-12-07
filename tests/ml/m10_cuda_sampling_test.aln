@@ -1,4 +1,4 @@
-;;; tests/ml/m10_cuda_sampling_test.aln -- Live-GPU test of exp.ml.cuda_sampling (on-GPU sampling engine)
+;;; tests/ml/m10_cuda_sampling_test.aln -- Live-GPU test of ml.cuda_sampling (on-GPU sampling engine)
 ;;;
 ;;; Compile and run on a CUDA host:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_cuda_sampling_test.aln --out-elf /tmp/m10 && \
@@ -8,13 +8,13 @@
 ;;; backward, and a captured CUDA Graph decode step (penalty + sampling) replaying with fresh randomness.
 ;;; Without a GPU it prints a skip notice unless --require-gpu (or ALIEN_ML_REQUIRE_GPU=1) is given.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_sampling :as cs)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.num :as num)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_sampling :as cs)
+(import ml.math_pure :as mp)
+(import ml.num :as num)
 
 ;; Unwraps an (ok . v) result or raises a labelled failure.
 (def must (name res)

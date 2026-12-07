@@ -11,9 +11,9 @@
 ;;;
 ;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr5_tbe_fast_cache_test.aln --run main
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
 
 ;; Fails the gate with its assertion label.
 (def- check ((label str) (ok bool)) -> bool

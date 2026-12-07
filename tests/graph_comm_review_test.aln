@@ -1,0 +1,145 @@
+;;; Regression fixtures for spectral ordering, weighted sweeps, CSR validation and iteration budgets.
+(import result :as r)
+(import graph_comm :as g)
+(import graph_cent :as c)
+(import graph_spectral :as s)
+
+;; Keeps assertion failures separate from the library's Result surface.
+(def- (ok a) ((p (r/Result a str))) -> a
+  (match p ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Verifies that an invalid input returns a value-level error.
+(def- (reject a) ((p (r/Result a str))) -> bool (match p ((r/Err _) t) ((r/Ok _) nil)))
+
+;; Reports the fixture responsible for the first failed check.
+(def- check ((p bool) (what str)) -> bool (if p t (error what)))
+
+;; Compares a finite binary64 output against an independent reference.
+(def- close ((a f64) (b f64) (tol f64)) -> bool
+  (and (f64< (f64- b tol) a) (f64< a (f64+ b tol))))
+
+;; Creates the listed graph with caller-selected strengths.
+(def- weighted ((n i64) (u (list i64)) (v (list i64)) (w (list f64)) (both bool)) -> g/AnalyticsGraph
+  (ok (g/graph-build n (i32-vec-from-list u) (i32-vec-from-list v) (f64-vec-from-list w) both (g/graph-default-limits))))
+
+;; Enumerates the canonical undirected edge list for fixture predicates.
+(def- gen ((n i64) (kind sym) (u i64) (v i64) (us (list i64)) (vs (list i64))) -> g/AnalyticsGraph
+  (cond ((fx= u n) (weighted n (reverse us) (reverse vs) nil t))
+        ((fx>= v n) (gen n kind (fx+ u 1) (fx+ u 2) us vs))
+        (t (let* ((d (fx- v u)) (bits (fxxor u v))
+                  (on (case kind
+                        (clique t)
+                        (star (fx= u 0))
+                        (bipartite (and (fx< u (fx/ n 2)) (fx>= v (fx/ n 2))))
+                        (grid (or (fx= d 4) (and (fx= d 1) (fx= (fx/ u 4) (fx/ v 4)))))
+                        (else (fx= (fxand bits (fx- bits 1)) 0)))))
+             (gen n kind u (fx+ v 1) (if on (cons u us) us) (if on (cons v vs) vs))))))
+
+;; Checks residual certificates and monotonically ordered Ritz values.
+(def- sorted-certificate ((a f64-vec) (e f64-vec) (i i64) (last f64)) -> bool
+  (or (fx= i (len a))
+      (let ((lam (f64-vec-ref a i)))
+        (and (not (f64< lam last)) (f64< (f64-vec-ref e i) 1e-11)
+             (sorted-certificate a e (fx+ i 1) lam)))))
+
+;; Repeated modes must not lose rank; the highest mode in a clique is n/(n-1).
+(def- clique-cases ((n i64)) -> bool
+  (or (fx= n 17)
+      (let* ((x (ok (s/graph-spectral-cluster (gen n 'clique 0 1 nil nil) n 1e-11 20000 7))) (a (s/spectral-eigenvalues x)))
+        (and (check (and (sorted-certificate a (s/spectral-residuals x) 0 0.0)
+                         (close (f64-vec-ref a (fx- n 1)) (f64/ (f64 n) (f64 (fx- n 1))) 1e-12)) "clique spectrum")
+             (clique-cases (fx+ n 1))))))
+
+;; The top requested nontrivial mode is 1, not the final bipartite mode at 2.
+(def- no-bipartite-outlier ((n i64) (kind sym)) -> bool
+  (let* ((x (ok (s/graph-spectral-cluster (gen n kind 0 1 nil nil) (fx- n 1) 1e-11 20000 7))) (a (s/spectral-eigenvalues x)))
+    (check (and (sorted-certificate a (s/spectral-residuals x) 0 0.0) (close (f64-vec-ref a (fx- n 2)) 1.0 1e-12))
+      "bipartite mode order")))
+
+;; Separately runnable on the pre-fix commit to prove that the regression is live.
+(def main-h1 () -> bool
+  (and (no-bipartite-outlier 8 'bipartite) (no-bipartite-outlier 10 'bipartite)
+       (no-bipartite-outlier 8 'star) (clique-cases 7)))
+
+;; Tests Rayleigh-Ritz residual checks on repeated and close eigenvalues.
+(def- spectral-case ((g g/AnalyticsGraph) (k i64) (last f64)) -> bool
+  (let* ((x (ok (s/graph-spectral-cluster g k 1e-11 20000 7))) (a (s/spectral-eigenvalues x)))
+    (check (and (sorted-certificate a (s/spectral-residuals x) 0 0.0) (close (f64-vec-ref a (fx- k 1)) last 1e-10))
+      "cluster spectrum/residual")))
+
+;; The grid, Petersen graph and hypercube exercise three different eigenspace multiplicities.
+(def main-h2 () -> bool
+  (and (spectral-case (gen 16 'grid 0 1 nil nil) 4 0.5)
+       (spectral-case (weighted 10 '(0 1 2 3 4 0 1 2 3 4 5 6 7 8 9) '(1 2 3 4 0 5 6 7 8 9 7 8 9 5 6) nil t)
+         7 (f64/ 5.0 3.0))
+       (spectral-case (gen 16 'cube 0 1 nil nil) 8 1.0)))
+
+;; Weighted cuts must preserve light edges while subtracting internal edges 22 orders larger.
+(def main-h3 () -> bool
+  (let* ((a (weighted 6 '(0 0 2 4 5 1) '(2 4 4 5 1 3) '(1e17 1.0 1.0 1.0 1e-5 1.0) t))
+         (b (weighted 8 '(0 0 2 3 4 5 6 6) '(1 2 3 4 5 6 7 5) '(1e17 1.0 1.0 1e-5 1.0 1.0 1e17 1.0) t))
+         (x (ok (s/graph-sweep-cut a 1e-10 50000))) (y (ok (s/graph-sweep-cut b 1e-10 50000))))
+    (and (check (close (s/cut-conductance x) (f64/ 1e-5 2.00001) 1e-16) "weighted Cheeger cut")
+         (check (close (s/cut-conductance y) 5e-23 1e-32) "exact sweep winner"))))
+
+;; The typed graph name permits shape-correct records in both revisions of the regression.
+(def- (tagged-graph a) ((raw a)) -> g/AnalyticsGraph (let ((k 1)) (vec-ref (vec 0 raw) k)))
+
+;; Rejects truncated graphs independently of the policy-cap check.
+(def main-h4-shape () -> bool
+  (let* ((a (car (parse-lisp "#(__struct_graph_comm/analyticsgraph 1)")))
+         (z (i32-vec-make 0 0)) (w (f64-vec-make 0 0.0)) (p (g/graph-default-limits)))
+    (and (check (reject (g/graph-triangles a)) "truncated graph accepted by triangle count")
+         (check (reject (g/graph-kcore a)) "truncated graph accepted by cores")
+         (check (reject (g/graph-clustering a)) "truncated graph accepted by clustering")
+         (check (reject (g/graph-modularity a z)) "truncated graph accepted by modularity")
+         (check (reject (g/graph-leiden-refine a z)) "truncated graph accepted by connectivity refinement")
+         (check (reject (g/graph-louvain a 10 10 t)) "truncated graph accepted by Louvain")
+         (check (reject (c/graph-pagerank a 0.85 1e-10 100)) "truncated graph accepted by PageRank")
+         (check (reject (c/graph-ppr a w 0.85 1e-10 100)) "truncated graph accepted by PPR")
+         (check (reject (c/graph-hits a 1e-10 100)) "truncated graph accepted by HITS")
+         (check (reject (c/graph-closeness a t 8)) "truncated graph accepted by closeness")
+         (check (reject (c/graph-betweenness a t 8)) "truncated graph accepted by Brandes")
+         (check (reject (s/graph-fiedler a 1e-10 100)) "truncated graph accepted by eigensolver")
+         (check (reject (s/graph-sweep-cut a 1e-10 100)) "truncated graph accepted by sweep")
+         (check (reject (s/graph-spectral-cluster a 1 1e-10 100 0)) "truncated graph accepted by spectral clustering")
+         (check (reject (c/graph-pagerank (tagged-graph (vec '__struct_graph_comm/analyticsgraph
+                          1 (i32-vec-from-list '(0 9)) z w nil t p z)) 0.85 1e-10 100)) "row boundary outside arc storage")
+         (check (reject (c/graph-pagerank (tagged-graph (vec '__struct_graph_comm/analyticsgraph
+                          1 (i32-vec-from-list '(0 1)) (i32-vec-make 1 1) w nil t p z)) 0.85 1e-10 100)) "destination outside graph")
+         (check (reject (g/graph-triangles (tagged-graph (vec '__struct_graph_comm/analyticsgraph
+                          1 (i32-vec-from-list '(0 1)) (i32-vec-make 1 0) w t t p (i32-vec-make 1 0))))) "invalid reverse-arc witness"))))
+
+;; Small malformed serialized policies must be rejected before allocation or indexing.
+(def main-h4 () -> bool
+  (let* ((p (car (parse-lisp "#(__struct_graph_comm/graphanalyticslimits 33554432 0 0)")))
+         (short (car (parse-lisp "#(__struct_graph_comm/graphanalyticslimits 1)"))) (z (i32-vec-make 0 0)))
+    (and (check (reject (g/graph-build 1 z z (f64-vec-make 0 0.0) t p)) "invalid declared cap accepted")
+         (check (reject (g/graph-build 1 z z (f64-vec-make 0 0.0) t short)) "truncated policy accepted")
+         (main-h4-shape))))
+
+;; A positive tiny self-loop cannot participate in a shortest path.
+(def main-m1 () -> bool
+  (let* ((a (weighted 3 '(0 1 1) '(1 1 2) '(1.0 1e-30 1.0) nil))
+         (b (ok (c/graph-betweenness a t 1))) (d (c/closeness-harmonic (ok (c/graph-closeness a t 1)))))
+    (check (and (f64= 1.0 (f64-vec-ref b 1)) (f64= 1.5 (f64-vec-ref d 0))) "weighted loop altered paths")))
+
+;; One cluster is trivial even when only one Lloyd update is allowed.
+(def main-m2 () -> bool
+  (let* ((a (gen 5 'clique 0 1 nil nil)) (x (ok (s/graph-spectral-cluster a 1 1e-11 1 7)))
+         (b (weighted 6 '(0 1 3 4) '(1 2 4 5) nil t)) (y (ok (s/graph-spectral-cluster b 2 1e-11 1 7))))
+    (check (and (equal (s/spectral-labels x) (i32-vec-make 5 0))
+                (not (fx= (i32-vec-ref (s/spectral-labels y) 0) (i32-vec-ref (s/spectral-labels y) 3)))) "initial k-means assignment")))
+
+;; M1: Louvain must stay within the 33,554,432 vector cap on graphs with n > 16,777,216 vertices.
+(def main-m3-large-louvain () -> bool
+  (let* ((lim (ok (g/graph-analytics-limits 20000000 8388608 16777216)))
+         (gr (ok (g/graph-build 16777217 (i32-vec-from-list '(0)) (i32-vec-from-list '(1)) (f64-vec-make 0 0.0) t lim)))
+         (cm (ok (g/graph-louvain gr 1 1 nil))))
+    (check (= (g/community-count cm) 16777216) "large-graph Louvain split workspace")))
+
+;; The package gate checks every review regression together.
+(def main () -> str
+  (if (and (main-h1) (main-h2) (main-h3) (main-h4) (main-m1) (main-m2) (main-m3-large-louvain))
+    "GRAPH_REVIEW_OK"
+    (error "graph review failed")))

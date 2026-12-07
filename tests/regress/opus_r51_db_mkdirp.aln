@@ -1,5 +1,5 @@
 ;; regress: modes=o1,noa64
-;;; Opus-2 round 51 regression for lib/exp/db/storage.aln disk-db-create: a database directory whose parent
+;;; Opus-2 round 51 regression for lib/db/storage.aln disk-db-create: a database directory whose parent
 ;;; directories do not exist yet must be created (mkdir -p) for both Tier 1 (DurableWalBuffered) and Tier 2
 ;;; (DurableTier2Sync) instead of failing with an opaque "lock open failed: <dir>: errno=2", and a path that already
 ;;; exists as a regular file must fail closed with a directory diagnostic. Before the fix, ensure-dir called sys-mkdir
@@ -27,8 +27,8 @@
 ;; handle it gets, and prints one result line per case.
 (def- r51-probe-src ((root str)) -> str
   (cat "(import result :as res)\n"
-       "(import exp.db.types :as dbt)\n"
-       "(import exp.db.storage :as stor)\n"
+       "(import db.types :as dbt)\n"
+       "(import db.storage :as stor)\n"
        "(def- r51-line ((label str) (r (res/Result stor/DiskDb dbt/DbErr))) -> i64 (!io !fs !try)\n"
        "  (match r\n"
        "    ((res/Ok d) (let ((_cl (stor/disk-db-close d))) (print (cat label \" OK\"))))\n"
@@ -52,7 +52,7 @@
        "    (r51-line \"empty\" (r51-make \"\" t1))\n"
        "    \"PROBE_DONE\"))\n"))
 
-;; Runs the probe under the repository build/alien with the experimental library path.
+;; Runs the probe under the repository build/alien with the library path.
 (def- r51-run ((root str) (work str)) -> (list any) !exec
   (sys-exec (list "/usr/bin/timeout" "-k" "5" "600" (cat root "/build/alien") "-O1"
                   "--caps" "io,fs,fs-ro,try" "--lib-dir" (cat root "/lib")

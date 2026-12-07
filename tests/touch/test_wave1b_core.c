@@ -1,6 +1,6 @@
 /*
  * tests/touch/test_wave1b_core.c -- Phase 1B C11 core engine test suite
- * (EXP-TOUCH 3, 4, 5.3) for ext/touch/core/am_{codec,vm,layout,reconcile,
+ * (TOUCH 3, 4, 5.3) for ext/touch/core/am_{codec,vm,layout,reconcile,
  * reload,runtime}.c.
  *
  * Contains a tiny in-test AMBC v1 assembler so every app under test is real

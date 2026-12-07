@@ -1,9 +1,9 @@
 ;;; W2: loopback TLS 1.3 + HTTP/2 dynamic JSON benchmark.
 (import result :as res)
 (import acr_tls :as tls)
-(import exp.web.router :as wr)
-(import exp.web.tls_split :as ts)
-(import exp.web.types :as wt)
+(import web.router :as wr)
+(import web.tls_split :as ts)
+(import web.types :as wt)
 
 ;; Compile the typed route shared with the Go baseline.
 (def- items-router () -> wr/Router

@@ -5,7 +5,7 @@
 ;;;      rt_write_file_all / rt_cuda_streams_* forward declarations used to trip "declared static but
 ;;;      never defined", and the unused rt_pool_run "defined but not used". A harness that includes
 ;;;      rt_common.h first and then alien_ml_rt.c must still see the declarations (nested include).
-;;;   2. lib/exp/ml/recsys_sharded_4gpu.aln: sharded-dlrm-init! must reject a bottom MLP whose last
+;;;   2. lib/ml/recsys_sharded_4gpu.aln: sharded-dlrm-init! must reject a bottom MLP whose last
 ;;;      width differs from emb-dim, a top MLP with more than one logit, and a non-positive
 ;;;      emb-dim / num-dense / pool up front, before any RPC (CR8-W4 dropped these C5-3 checks, so
 ;;;      init failed late with "ERR_NO_CUDA CUDA not initialized" on a CPU session).
@@ -16,11 +16,11 @@
 ;;; Run from the repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_bp_bug21_recsys_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys_sharded_4gpu :as rs4)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+(import ml.recsys_sharded_4gpu :as rs4)
 
 ;; Reports a failing assertion and aborts the test run.
 (def- check ((label str) (ok bool)) -> bool

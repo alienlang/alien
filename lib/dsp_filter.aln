@@ -1,0 +1,1077 @@
+;;; lib/dsp_filter.aln -- Pure IIR/FIR filtering: RBJ biquads, TDF-II SOS cascades, zero-phase filtfilt,
+;;; Butterworth design, windowed-sinc FIR design and filtering, polyphase rational resampling
+;;; Usage:
+;;;   (import dsp_filter :as df)
+;;;   (df/dsp-butter-sos 8 1000.0 48000.0 'lowpass)       ; -> (res/Result Sos str), scipy.signal.butter(output='sos')
+;;;   (df/dsp-sos-filter sos x)                           ; -> (res/Result f64-vec str), scipy.signal.sosfilt
+;;;   (df/dsp-sos-filtfilt sos x)                         ; -> zero-phase, scipy.signal.sosfiltfilt (odd padding)
+;;;   (df/dsp-firwin 129 (list 4000.0) 48000.0 'hamming 0.0 t)  ; -> scipy.signal.firwin taps
+;;;   (df/dsp-resample-poly x 160 147)                    ; -> 44.1 kHz -> 48 kHz, Kaiser(14), > 140 dB sine SNR
+;;;   Compile with: build/alien --lib-dir lib --caps none --strict-types --file app.aln ...
+;;;
+;;; 100% pure (`--caps none --strict-types`). Every entry point validates rates, frequencies (strictly inside
+;;; (0, fs/2)), orders, tap counts, factors and the multiply-add budget against DspLimits before it allocates,
+;;; and returns (res/Err "dsp: ...") instead of raising, including when an unstable filter overflows to Inf.
+;;; Second-order sections use scipy's layout [b0 b1 b2 a0 a1 a2] (a0 normalized to 1) and the same transposed
+;;; direct form II arithmetic, so outputs match scipy.signal to the last bits.
+
+(module dsp_filter
+  (export Sos sos-p sos-sections sos-coefs
+          dsp-sos-new dsp-biquad-coeffs dsp-biquad-filter dsp-sos-filter dsp-sos-filter-zi dsp-sos-zi
+          dsp-sos-filtfilt dsp-sos-filtfilt-pad dsp-sos-stable-p dsp-sos-gain-at
+          dsp-butter-sos dsp-butter-sos-lim
+          dsp-window dsp-firwin dsp-firwin-lim dsp-firwin-kaiser dsp-kaiserord
+          dsp-fir-filter dsp-fir-filter-lim
+          dsp-resample-poly dsp-resample-poly-scipy dsp-resample-poly-kaiser dsp-resample-poly-lim dsp-resample-poly-par)
+
+  (import result :as res)
+  (import ml.math_pure :as mp)
+  (import dsp_core :as dc)
+
+  ;; A cascade of `sections` second-order sections, coefs row-major [sections x 6] as [b0 b1 b2 1 a1 a2].
+  (struct Sos (sections i64) (coefs f64-vec))
+
+  ;; Most sections a cascade may hold.
+  (def- max-sections () -> i64 256)
+
+  ;; Wraps an error string as a failed f64-vec result.
+  (def- err-v ((e str)) -> (res/Result f64-vec str) (res/Err e))
+
+  ;; Ok v when every lane is finite, else the overflow error (an unstable filter or huge input diverged).
+  (def- finite-or-err ((v f64-vec)) -> (res/Result f64-vec str)
+    (if (dc/dsp-all-finite-p v) (res/Ok v) (res/Err "dsp: numerical overflow (unstable filter or huge input)")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Second-order section containers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Divides section s of c (6 lanes per section) by its a0 into dst.
+  (def- normalize-sections ((c f64-vec) (dst !f64-vec) (s i64) (n i64)) -> !f64-vec
+    (if (fx>= s n)
+      dst
+      (let* ((o (fx* s 6)) (a0 (f64-vec-ref c (fx+ o 3))))
+        (normalize-sections c
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
+            o (f64/ (f64-vec-ref c o) a0))
+            (fx+ o 1) (f64/ (f64-vec-ref c (fx+ o 1)) a0))
+            (fx+ o 2) (f64/ (f64-vec-ref c (fx+ o 2)) a0))
+            (fx+ o 3) 1.0)
+            (fx+ o 4) (f64/ (f64-vec-ref c (fx+ o 4)) a0))
+            (fx+ o 5) (f64/ (f64-vec-ref c (fx+ o 5)) a0))
+          (fx+ s 1) n))))
+
+  ;; t iff some section of c has a zero a0.
+  (def- zero-a0-p ((c f64-vec) (s i64) (n i64)) -> bool
+    (cond ((fx>= s n) nil) ((f64= (f64-vec-ref c (fx+ (fx* s 6) 3)) 0.0) t) (t (zero-a0-p c (fx+ s 1) n))))
+
+  ;; Validates a [sections x 6] coefficient vector (finite, 1..256 sections, a0 != 0) and normalizes a0 to 1.
+  (def dsp-sos-new ((coefs f64-vec)) -> (res/Result Sos str)
+    (let* ((len (f64-vec-len coefs)) (n (fx/ len 6)))
+      (cond
+        ((or (fx= len 0) (not (fx= (fxmod len 6) 0))) (res/Err "dsp: sos needs 6 coefficients per section"))
+        ((fx> n (max-sections)) (res/Err "dsp: too many sos sections"))
+        ((not (dc/dsp-all-finite-p coefs)) (res/Err "dsp: sos coefficients must be finite"))
+        ((zero-a0-p coefs 0 n) (res/Err "dsp: sos section has a0 = 0"))
+        (t (let ((norm (normalize-sections coefs (f64-vec-make len 0.0) 0 n)))
+             (if (dc/dsp-all-finite-p norm) (res/Ok (make-sos n norm)) (res/Err "dsp: sos normalization overflow")))))))
+
+  ;; "" when s is a well-formed cascade (guards hand-built Sos records), else a message.
+  (def- sos-check ((s Sos)) -> str
+    (let ((n (sos-sections s)) (c (sos-coefs s)))
+      (cond
+        ((or (fx< n 1) (fx> n (max-sections))) "dsp: invalid sos section count")
+        ((not (fx= (f64-vec-len c) (fx* n 6))) "dsp: sos coefficient length mismatch")
+        ((not (dc/dsp-all-finite-p c)) "dsp: sos coefficients must be finite")
+        (t ""))))
+
+  ;; t iff every section has both poles strictly inside the unit circle (|a2| < 1 and |a1| < 1 + a2).
+  (def dsp-sos-stable-p ((s Sos)) -> bool
+    (and (fx= (len (sos-check s)) 0) (stable-loop (sos-coefs s) 0 (sos-sections s))))
+
+  ;; Stability triangle test over sections s..n.
+  (def- stable-loop ((c f64-vec) (s i64) (n i64)) -> bool
+    (if (fx>= s n)
+      t
+      (let* ((o (fx* s 6))
+             (a1 (f64/ (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 3))))
+             (a2 (f64/ (f64-vec-ref c (fx+ o 5)) (f64-vec-ref c (fx+ o 3)))))
+        (and (f64< (dc/dsp-fabs a2) 1.0) (f64< (dc/dsp-fabs a1) (f64+ 1.0 a2)) (stable-loop c (fx+ s 1) n)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RBJ Audio EQ Cookbook biquads
+  ;; ---------------------------------------------------------------------------
+
+  ;; "" when kind names one of the eight cookbook responses.
+  (def- biquad-kind-check ((kind sym)) -> str
+    (if (or (eq kind 'lowpass) (eq kind 'highpass) (eq kind 'bandpass) (eq kind 'notch) (eq kind 'allpass)
+            (eq kind 'peaking) (eq kind 'lowshelf) (eq kind 'highshelf))
+      ""
+      "dsp: biquad kind must be lowpass, highpass, bandpass, notch, allpass, peaking, lowshelf or highshelf"))
+
+  ;; "" when the biquad parameters are usable (Q in [1e-6, 1e6], |gain| <= 200 dB).
+  (def- biquad-param-check ((kind sym) (fs f64) (f0 f64) (q f64) (gain-db f64)) -> str
+    (let ((ek (biquad-kind-check kind)) (er (dc/dsp-check-rate fs)))
+      (cond
+        ((fx> (len ek) 0) ek)
+        ((fx> (len er) 0) er)
+        ((fx> (len (dc/dsp-check-band f0 fs)) 0) (dc/dsp-check-band f0 fs))
+        ((not (and (dc/dsp-finite-p q) (not (f64< q 1.0e-6)) (not (f64> q 1.0e6)))) "dsp: Q must be in [1e-6, 1e6]")
+        ((not (and (dc/dsp-finite-p gain-db) (not (f64> (dc/dsp-fabs gain-db) 200.0)))) "dsp: gain must be within +-200 dB")
+        (t ""))))
+
+  ;; Six raw cookbook coefficients [b0 b1 b2 a0 a1 a2] for the shelving responses.
+  (def- shelf-raw ((low-p bool) (a f64) (cw f64) (alpha f64)) -> f64-vec
+    (let* ((sa (f64* 2.0 (f64* (f64sqrt a) alpha)))
+           (ap (f64+ a 1.0)) (am (f64- a 1.0))
+           (sg (if low-p 1.0 -1.0))
+           (pm (f64* am cw)) (pp (f64* ap cw)))
+      (f64-vec-from-list
+        (list (f64* a (f64+ (f64- ap (f64* sg pm)) sa))
+              (f64* (f64* sg (f64* 2.0 a)) (f64- am (f64* sg pp)))
+              (f64* a (f64- (f64- ap (f64* sg pm)) sa))
+              (f64+ (f64+ ap (f64* sg pm)) sa)
+              (f64* (f64* sg -2.0) (f64+ am (f64* sg pp)))
+              (f64- (f64+ ap (f64* sg pm)) sa)))))
+
+  ;; Six raw cookbook coefficients for every non-shelving response.
+  (def- biquad-raw ((kind sym) (a f64) (cw f64) (alpha f64)) -> f64-vec
+    (let ((a0 (f64+ 1.0 alpha)) (a1 (f64* -2.0 cw)) (a2 (f64- 1.0 alpha)))
+      (cond
+        ((eq kind 'lowpass)
+         (let ((h (f64* 0.5 (f64- 1.0 cw)))) (f64-vec-from-list (list h (f64- 1.0 cw) h a0 a1 a2))))
+        ((eq kind 'highpass)
+         (let ((h (f64* 0.5 (f64+ 1.0 cw)))) (f64-vec-from-list (list h (f64- 0.0 (f64+ 1.0 cw)) h a0 a1 a2))))
+        ((eq kind 'bandpass) (f64-vec-from-list (list alpha 0.0 (f64- 0.0 alpha) a0 a1 a2)))
+        ((eq kind 'notch) (f64-vec-from-list (list 1.0 a1 1.0 a0 a1 a2)))
+        ((eq kind 'allpass) (f64-vec-from-list (list a2 a1 a0 a0 a1 a2)))
+        ((eq kind 'peaking)
+         (f64-vec-from-list (list (f64+ 1.0 (f64* alpha a)) a1 (f64- 1.0 (f64* alpha a))
+                                  (f64+ 1.0 (f64/ alpha a)) a1 (f64- 1.0 (f64/ alpha a)))))
+        ((eq kind 'lowshelf) (shelf-raw t a cw alpha))
+        (t (shelf-raw nil a cw alpha)))))
+
+  ;; RBJ cookbook biquad [b0 b1 b2 1 a1 a2] for kind at center/corner f0 Hz, quality q and gain-db (peaking and
+  ;; shelves; ignored otherwise), with w0 = 2 pi f0/fs, alpha = sin(w0)/(2Q) and A = 10^(gain/40).
+  (def dsp-biquad-coeffs ((kind sym) (fs f64) (f0 f64) (q f64) (gain-db f64)) -> (res/Result f64-vec str)
+    (let ((e (biquad-param-check kind fs f0 q gain-db)))
+      (if (fx> (len e) 0)
+        (res/Err e)
+        (let* ((w0 (f64/ (f64* (dc/dsp-two-pi) f0) fs))
+               (alpha (f64/ (mp/sin w0) (f64* 2.0 q)))
+               (a (dc/dsp-pow10 (f64/ gain-db 40.0)))
+               (raw (biquad-raw kind a (mp/cos w0) alpha))
+               (a0 (f64-vec-ref raw 3)))
+          (if (or (f64= a0 0.0) (not (dc/dsp-all-finite-p raw)))
+            (res/Err "dsp: degenerate biquad")
+            (let ((c (normalize-sections raw (f64-vec-make 6 0.0) 0 1)))
+              (if (and (dc/dsp-all-finite-p c) (stable-loop c 0 1))
+                (res/Ok c)
+                (res/Err "dsp: biquad coefficients are numerically unstable"))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Transposed direct form II filtering
+  ;; ---------------------------------------------------------------------------
+
+  ;; One TDF-II section over y[i..n) in place from state (z1, z2), scipy's exact expression order.
+  (def- tdf2-fwd ((y !f64-vec) (i i64) (n i64) (b0 f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64) (z1 f64) (z2 f64))
+      -> !f64-vec
+    (if (fx>= i n)
+      y
+      (let* ((xi (f64-vec-ref y i))
+             (yi (f64+ (f64* b0 xi) z1))
+             (n1 (f64+ (f64- (f64* b1 xi) (f64* a1 yi)) z2))
+             (n2 (f64- (f64* b2 xi) (f64* a2 yi))))
+        (tdf2-fwd (f64-vec-set y i yi) (fx+ i 1) n b0 b1 b2 a1 a2 n1 n2))))
+
+  ;; Two cascaded TDF-II sections per sample in place (half the stores of two single passes, same arithmetic).
+  (def- tdf2-fwd2 ((y !f64-vec) (i i64) (n i64) (c f64-vec) (o i64) (z1 f64) (z2 f64) (w1 f64) (w2 f64))
+      -> !f64-vec
+    (if (fx>= i n)
+      y
+      (let* ((xi (f64-vec-ref y i))
+             (u (f64+ (f64* (f64-vec-ref c o) xi) z1))
+             (n1 (f64+ (f64- (f64* (f64-vec-ref c (fx+ o 1)) xi) (f64* (f64-vec-ref c (fx+ o 4)) u)) z2))
+             (n2 (f64- (f64* (f64-vec-ref c (fx+ o 2)) xi) (f64* (f64-vec-ref c (fx+ o 5)) u)))
+             (v (f64+ (f64* (f64-vec-ref c (fx+ o 6)) u) w1))
+             (m1 (f64+ (f64- (f64* (f64-vec-ref c (fx+ o 7)) u) (f64* (f64-vec-ref c (fx+ o 10)) v)) w2))
+             (m2 (f64- (f64* (f64-vec-ref c (fx+ o 8)) u) (f64* (f64-vec-ref c (fx+ o 11)) v))))
+        (tdf2-fwd2 (f64-vec-set y i v) (fx+ i 1) n c o n1 n2 m1 m2))))
+
+  ;; One TDF-II section on input x with states (z1, z2), its coefficients [b0 b1 b2 a1 a2] at constant lanes
+  ;; o..o+4 of cf: binds the output y and the next states (n1, n2) in scipy's exact expression order.
+  (defmacro tdf2-step (cf o x z1 z2 y n1 n2 body)
+    `(let* ((x# ,x)
+            (,y (f64+ (f64* (f64-vec-ref ,cf ,o) x#) ,z1))
+            (,n1 (f64+ (f64- (f64* (f64-vec-ref ,cf ,(+ o 1)) x#) (f64* (f64-vec-ref ,cf ,(+ o 3)) ,y)) ,z2))
+            (,n2 (f64- (f64* (f64-vec-ref ,cf ,(+ o 2)) x#) (f64* (f64-vec-ref ,cf ,(+ o 4)) ,y))))
+       ,body))
+
+  ;; Four cascaded TDF-II sections per sample in place, their 20 coefficients packed in cf: each section's
+  ;; recurrence is that of tdf2-fwd, but the four serial state chains overlap in one pass instead of four.
+  (def- tdf2-fwd4 ((y !f64-vec) (i i64) (n i64) (cf f64-vec) (a1 f64) (a2 f64) (b1 f64) (b2 f64)
+                   (c1 f64) (c2 f64) (d1 f64) (d2 f64)) -> !f64-vec
+    (if (fx>= i n)
+      y
+      (tdf2-step cf 0 (f64-vec-ref y i) a1 a2 u na1 na2
+        (tdf2-step cf 5 u b1 b2 v nb1 nb2
+          (tdf2-step cf 10 v c1 c2 p nc1 nc2
+            (tdf2-step cf 15 p d1 d2 q nd1 nd2
+              (tdf2-fwd4 (f64-vec-set y i q) (fx+ i 1) n cf na1 na2 nb1 nb2 nc1 nc2 nd1 nd2)))))))
+
+  ;; Packs [b0 b1 b2 a1 a2] of sections s..s+3 of c (6 lanes each, a0 skipped) into 20 lanes from lane j.
+  (def- pack4 ((c f64-vec) (o i64) (j i64) (dst !f64-vec)) -> f64-vec
+    (if (fx= j 20) dst
+      (let ((k (fx+ o (fx+ (fx* 6 (fx/ j 5)) (case (fxmod j 5) ((0) 0) ((1) 1) ((2) 2) ((3) 4) (t 5))))))
+        (pack4 c o (fx+ j 1) (f64-vec-set dst j (f64-vec-ref c k))))))
+
+  ;; One TDF-II section over y[i], y[i-1], .., y[0] in place (filtering the time-reversed signal).
+  (def- tdf2-bwd ((y !f64-vec) (i i64) (b0 f64) (b1 f64) (b2 f64) (a1 f64) (a2 f64) (z1 f64) (z2 f64)) -> !f64-vec
+    (if (fx< i 0)
+      y
+      (let* ((xi (f64-vec-ref y i))
+             (yi (f64+ (f64* b0 xi) z1))
+             (n1 (f64+ (f64- (f64* b1 xi) (f64* a1 yi)) z2))
+             (n2 (f64- (f64* b2 xi) (f64* a2 yi))))
+        (tdf2-bwd (f64-vec-set y i yi) (fx- i 1) b0 b1 b2 a1 a2 n1 n2))))
+
+  ;; Initial state lane k of the cascade: zi[k] * x0, or 0.0 for an empty zi (zero state).
+  (defmacro zi0 (zi k x0) `(if (fx> (f64-vec-len ,zi) 0) (f64* (f64-vec-ref ,zi ,k) ,x0) 0.0))
+
+  ;; Runs sections s..ns of c over y in place, initial states zi[s] * x0 (zi empty: zero state); four at a time,
+  ;; then two, then one.
+  (def- cascade-fwd ((y !f64-vec) (n i64) (c f64-vec) (zi f64-vec) (x0 f64) (s i64) (ns i64)) -> !f64-vec
+    (if (fx>= s ns)
+      y
+      (let* ((o (fx* s 6))
+             (has-zi (fx> (f64-vec-len zi) 0))
+             (z1 (if has-zi (f64* (f64-vec-ref zi (fx* s 2)) x0) 0.0))
+             (z2 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 1)) x0) 0.0)))
+        (if (fx< (fx+ s 3) ns)
+          (let ((k (fx* s 2)))
+            (cascade-fwd (tdf2-fwd4 y 0 n (pack4 c o 0 (f64-vec-make 20 0.0)) z1 z2 (zi0 zi (fx+ k 2) x0) (zi0 zi (fx+ k 3) x0) (zi0 zi (fx+ k 4) x0)
+                           (zi0 zi (fx+ k 5) x0) (zi0 zi (fx+ k 6) x0) (zi0 zi (fx+ k 7) x0))
+              n c zi x0 (fx+ s 4) ns))
+          (cascade-two y n c zi x0 s ns o z1 z2)))))
+
+  ;; The two-section and one-section steps of cascade-fwd for the sections left after the groups of four.
+  (def- cascade-two ((y !f64-vec) (n i64) (c f64-vec) (zi f64-vec) (x0 f64) (s i64) (ns i64) (o i64) (z1 f64) (z2 f64))
+      -> !f64-vec
+    (let ((has-zi (fx> (f64-vec-len zi) 0)))
+      (if (fx< (fx+ s 1) ns)
+        (let ((w1 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 2)) x0) 0.0))
+              (w2 (if has-zi (f64* (f64-vec-ref zi (fx+ (fx* s 2) 3)) x0) 0.0)))
+          (cascade-fwd (tdf2-fwd2 y 0 n c o z1 z2 w1 w2) n c zi x0 (fx+ s 2) ns))
+        (cascade-fwd (tdf2-fwd y 0 n (f64-vec-ref c o) (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 2))
+                               (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 5)) z1 z2)
+                     n c zi x0 (fx+ s 1) ns))))
+
+  ;; The backward form of tdf2-fwd4: four cascaded sections over y[i], y[i-1], .., y[0] in place.
+  (def- tdf2-bwd4 ((y !f64-vec) (i i64) (cf f64-vec) (a1 f64) (a2 f64) (b1 f64) (b2 f64) (c1 f64) (c2 f64) (d1 f64)
+                   (d2 f64)) -> !f64-vec
+    (if (fx< i 0)
+      y
+      (tdf2-step cf 0 (f64-vec-ref y i) a1 a2 u na1 na2
+        (tdf2-step cf 5 u b1 b2 v nb1 nb2
+          (tdf2-step cf 10 v c1 c2 p nc1 nc2
+            (tdf2-step cf 15 p d1 d2 q nd1 nd2
+              (tdf2-bwd4 (f64-vec-set y i q) (fx- i 1) cf na1 na2 nb1 nb2 nc1 nc2 nd1 nd2)))))))
+
+  ;; Runs sections s..ns of c backwards over y in place from states zi[s] * x0, four sections per pass while at
+  ;; least four remain.
+  (def- cascade-bwd ((y !f64-vec) (n i64) (c f64-vec) (zi f64-vec) (x0 f64) (s i64) (ns i64)) -> !f64-vec
+    (if (fx>= s ns)
+      y
+      (let ((o (fx* s 6)) (k (fx* s 2)))
+        (if (fx< (fx+ s 3) ns)
+          (cascade-bwd (tdf2-bwd4 y (fx- n 1) (pack4 c o 0 (f64-vec-make 20 0.0)) (f64* (f64-vec-ref zi k) x0)
+                         (f64* (f64-vec-ref zi (fx+ k 1)) x0) (f64* (f64-vec-ref zi (fx+ k 2)) x0)
+                         (f64* (f64-vec-ref zi (fx+ k 3)) x0) (f64* (f64-vec-ref zi (fx+ k 4)) x0)
+                         (f64* (f64-vec-ref zi (fx+ k 5)) x0) (f64* (f64-vec-ref zi (fx+ k 6)) x0)
+                         (f64* (f64-vec-ref zi (fx+ k 7)) x0))
+            n c zi x0 (fx+ s 4) ns)
+          (cascade-bwd1 y n c zi x0 s ns o)))))
+
+  ;; One backward section of cascade-bwd, for the sections left after the groups of four.
+  (def- cascade-bwd1 ((y !f64-vec) (n i64) (c f64-vec) (zi f64-vec) (x0 f64) (s i64) (ns i64) (o i64)) -> !f64-vec
+    (cascade-bwd (tdf2-bwd y (fx- n 1) (f64-vec-ref c o) (f64-vec-ref c (fx+ o 1)) (f64-vec-ref c (fx+ o 2))
+                           (f64-vec-ref c (fx+ o 4)) (f64-vec-ref c (fx+ o 5))
+                           (f64* (f64-vec-ref zi (fx* s 2)) x0) (f64* (f64-vec-ref zi (fx+ (fx* s 2) 1)) x0))
+                 n c zi x0 (fx+ s 1) ns))
+
+  ;; "" when sos and x can be filtered within lim (signal checks plus sections x samples work).
+  (def- filter-check ((s Sos) (x f64-vec) (lim dc/DspLimits)) -> str
+    (let ((es (sos-check s)) (ex (dc/dsp-check-signal x lim)))
+      (cond
+        ((fx> (len es) 0) es)
+        ((fx> (len ex) 0) ex)
+        (t (dc/dsp-check-work (f64-vec-len x) (fx* 16 (sos-sections s)) lim)))))
+
+  ;; Filters x through the cascade from zero initial state (scipy.signal.sosfilt).
+  (def dsp-sos-filter ((s Sos) (x f64-vec)) -> (res/Result f64-vec str)
+    (let ((e (filter-check s x (dc/dsp-default-limits))))
+      (if (fx> (len e) 0)
+        (err-v e)
+        (finite-or-err (cascade-fwd (dc/dsp-copy x) (f64-vec-len x) (sos-coefs s) (f64-vec-make 0 0.0) 0.0
+                                    0 (sos-sections s))))))
+
+  ;; Filters x from initial states zi ([sections x 2], scipy's zi layout, used as given).
+  (def dsp-sos-filter-zi ((s Sos) (x f64-vec) (zi f64-vec)) -> (res/Result f64-vec str)
+    (let ((e (filter-check s x (dc/dsp-default-limits))))
+      (cond
+        ((fx> (len e) 0) (err-v e))
+        ((not (fx= (f64-vec-len zi) (fx* 2 (sos-sections s)))) (err-v "dsp: zi must hold 2 states per section"))
+        ((not (dc/dsp-all-finite-p zi)) (err-v "dsp: zi must be finite"))
+        (t (finite-or-err (cascade-fwd (dc/dsp-copy x) (f64-vec-len x) (sos-coefs s) zi 1.0 0 (sos-sections s)))))))
+
+  ;; Biquad filtering of x by one 6-coefficient section c.
+  (def dsp-biquad-filter ((c f64-vec) (x f64-vec)) -> (res/Result f64-vec str)
+    (if (not (fx= (f64-vec-len c) 6))
+      (err-v "dsp: a biquad has 6 coefficients")
+      (match (dsp-sos-new c)
+        ((res/Err e) (err-v e))
+        ((res/Ok s) (dsp-sos-filter s x)))))
+
+  ;; Fills zi with scipy.signal.sosfilt_zi: per-section lfilter_zi steady states scaled by the DC gain so far.
+  (def- zi-loop ((c f64-vec) (zi !f64-vec) (s i64) (n i64) (scale f64)) -> !f64-vec
+    (if (fx>= s n)
+      zi
+      (let* ((o (fx* s 6))
+             (b0 (f64-vec-ref c o)) (b1 (f64-vec-ref c (fx+ o 1))) (b2 (f64-vec-ref c (fx+ o 2)))
+             (a1 (f64-vec-ref c (fx+ o 4))) (a2 (f64-vec-ref c (fx+ o 5)))
+             (bb0 (f64- b1 (f64* a1 b0)))
+             (bb1 (f64- b2 (f64* a2 b0)))
+             (z0 (f64/ (f64+ bb0 bb1) (f64+ (f64+ 1.0 a1) a2)))
+             (z1 (f64- bb1 (f64* a2 z0)))
+             (gain (f64/ (f64+ (f64+ b0 b1) b2) (f64+ (f64+ 1.0 a1) a2))))
+        (zi-loop c (f64-vec-set (f64-vec-set zi (fx* 2 s) (f64* scale z0)) (fx+ (fx* 2 s) 1) (f64* scale z1))
+                 (fx+ s 1) n (f64* scale gain)))))
+
+  ;; Step-response steady states [sections x 2] (scipy.signal.sosfilt_zi); non-finite when a section has a pole at 1.
+  (def dsp-sos-zi ((s Sos)) -> f64-vec
+    (if (fx> (len (sos-check s)) 0)
+      (f64-vec-make 0 0.0)
+      (zi-loop (sos-coefs s) (f64-vec-make (fx* 2 (sos-sections s)) 0.0) 0 (sos-sections s) 1.0)))
+
+  ;; Counts sections whose lane k (2: b2, 5: a2) is exactly zero.
+  (def- count-zero ((c f64-vec) (k i64) (s i64) (n i64) (acc i64)) -> i64
+    (if (fx>= s n) acc (count-zero c k (fx+ s 1) n (if (f64= (f64-vec-ref c (fx+ (fx* s 6) k)) 0.0) (fx+ acc 1) acc))))
+
+  ;; scipy's default sosfiltfilt pad length: 3 * (2 * sections + 1 - min(#b2 == 0, #a2 == 0)).
+  (def- default-padlen ((s Sos)) -> i64
+    (let* ((n (sos-sections s)) (c (sos-coefs s))
+           (zb (count-zero c 2 0 n 0)) (za (count-zero c 5 0 n 0)))
+      (fx* 3 (fx- (fx+ (fx* 2 n) 1) (if (fx< zb za) zb za)))))
+
+  ;; Writes the odd extension 2*x[0] - x[edge - i] (left) and 2*x[n-1] - x[n-2-j] (right) around x into ext.
+  (def- odd-ext-loop ((x f64-vec) (ext !f64-vec) (i i64) (edge i64) (n i64)) -> !f64-vec
+    (if (fx>= i edge)
+      ext
+      (let ((l (f64- (f64* 2.0 (f64-vec-ref x 0)) (f64-vec-ref x (fx- edge i))))
+            (r (f64- (f64* 2.0 (f64-vec-ref x (fx- n 1))) (f64-vec-ref x (fx- (fx- n 2) i)))))
+        (odd-ext-loop x (f64-vec-set (f64-vec-set ext i l) (fx+ (fx+ edge n) i) r) (fx+ i 1) edge n))))
+
+  ;; Zero-phase forward-backward filtering with odd extension of padlen samples per side (0 <= padlen < len x).
+  (def dsp-sos-filtfilt-pad ((s Sos) (x f64-vec) (padlen i64)) -> (res/Result f64-vec str)
+    (let* ((lim (dc/dsp-default-limits)) (e (filter-check s x lim)) (n (f64-vec-len x)))
+      (cond
+        ((fx> (len e) 0) (err-v e))
+        ((or (fx< padlen 0) (fx>= padlen n)) (err-v "dsp: filtfilt needs 0 <= padlen < signal length"))
+        ((fx> (fx+ n (fx* 2 padlen)) (dc/dsp-cap-samples lim)) (err-v "dsp: padded signal exceeds limit"))
+        (t (filtfilt-run s x padlen n)))))
+
+  ;; Forward pass from zi * ext[0], backward pass from zi * y[last], then the padding is cut off.
+  (def- filtfilt-run ((s Sos) (x f64-vec) (edge i64) (n i64)) -> (res/Result f64-vec str)
+    (let ((zi (dsp-sos-zi s)))
+      (if (not (dc/dsp-all-finite-p zi))
+        (err-v "dsp: filtfilt needs sections without a pole at z = 1")
+        (let* ((m (fx+ n (fx* 2 edge)))
+               ((ext !f64-vec) (odd-ext-loop x (dc/dsp-copy-into x 0 (f64-vec-make m 0.0) edge 0 n) 0 edge n))
+               (c (sos-coefs s)) (ns (sos-sections s))
+               (x0 (f64-vec-ref ext 0))
+               ((fwd !f64-vec) (cascade-fwd ext m c zi x0 0 ns))
+               (y0 (f64-vec-ref fwd (fx- m 1)))
+               ((bwd !f64-vec) (cascade-bwd fwd m c zi y0 0 ns)))
+          (finite-or-err (dc/dsp-copy-range bwd edge n))))))
+
+  ;; Zero-phase filtering with scipy.signal.sosfiltfilt defaults (odd padding of 3 * ntaps samples per side).
+  (def dsp-sos-filtfilt ((s Sos) (x f64-vec)) -> (res/Result f64-vec str)
+    (let ((es (sos-check s)))
+      (cond
+        ((fx> (len es) 0) (err-v es))
+        ((not (fx> (f64-vec-len x) (default-padlen s)))
+         (err-v "dsp: signal must be longer than the filtfilt padding (3 * ntaps)"))
+        (t (dsp-sos-filtfilt-pad s x (default-padlen s))))))
+
+  ;; |H(e^{jw})| of section s..n multiplied into acc at w (radians per sample).
+  (def- gain-loop ((c f64-vec) (s i64) (n i64) (cw f64) (sw f64) (c2 f64) (s2 f64) (acc f64)) -> f64
+    (if (fx>= s n)
+      acc
+      (let* ((o (fx* s 6))
+             (nr (f64+ (f64+ (f64-vec-ref c o) (f64* (f64-vec-ref c (fx+ o 1)) cw)) (f64* (f64-vec-ref c (fx+ o 2)) c2)))
+             (ni (f64- 0.0 (f64+ (f64* (f64-vec-ref c (fx+ o 1)) sw) (f64* (f64-vec-ref c (fx+ o 2)) s2))))
+             (dr (f64+ (f64+ (f64-vec-ref c (fx+ o 3)) (f64* (f64-vec-ref c (fx+ o 4)) cw)) (f64* (f64-vec-ref c (fx+ o 5)) c2)))
+             (di (f64- 0.0 (f64+ (f64* (f64-vec-ref c (fx+ o 4)) sw) (f64* (f64-vec-ref c (fx+ o 5)) s2)))))
+        (gain-loop c (fx+ s 1) n cw sw c2 s2
+                   (f64* acc (f64sqrt (f64/ (f64+ (f64* nr nr) (f64* ni ni)) (f64+ (f64* dr dr) (f64* di di)))))))))
+
+  ;; Magnitude response |H| of the cascade at f Hz for sample rate fs (NaN when f or fs is invalid).
+  (def dsp-sos-gain-at ((s Sos) (f f64) (fs f64)) -> f64
+    (if (or (fx> (len (sos-check s)) 0) (fx> (len (dc/dsp-check-rate fs)) 0) (not (dc/dsp-finite-p f)))
+      (dc/dsp-nan)
+      (let ((w (f64/ (f64* (dc/dsp-two-pi) f) fs)))
+        (gain-loop (sos-coefs s) 0 (sos-sections s) (mp/cos w) (mp/sin w) (mp/cos (f64* 2.0 w)) (mp/sin (f64* 2.0 w)) 1.0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Butterworth design (buttap, lp2lp/lp2hp, bilinear, zpk2sos 'nearest' exactly as scipy.signal)
+  ;; ---------------------------------------------------------------------------
+
+  ;; A complex number for filter design.
+  (struct Cx (re f64) (im f64))
+
+  ;; Complex product.
+  (def- cx-mul ((a Cx) (b Cx)) -> Cx
+    (make-cx (f64- (f64* (cx-re a) (cx-re b)) (f64* (cx-im a) (cx-im b)))
+             (f64+ (f64* (cx-re a) (cx-im b)) (f64* (cx-im a) (cx-re b)))))
+
+  ;; Complex quotient by Smith's algorithm, the formula numpy's complex division uses.
+  (def- cx-div ((a Cx) (b Cx)) -> Cx
+    (let* ((ar (cx-re a)) (ai (cx-im a)) (br (cx-re b)) (bi (cx-im b))
+           (abr (dc/dsp-fabs br)) (abi (dc/dsp-fabs bi)))
+      (cond
+        ((not (f64< abr abi))
+         (if (and (f64= abr 0.0) (f64= abi 0.0))
+           (make-cx (f64/ ar abr) (f64/ ai abr))
+           (let* ((rat (f64/ bi br)) (scl (f64/ 1.0 (f64+ br (f64* bi rat)))))
+             (make-cx (f64* (f64+ ar (f64* ai rat)) scl) (f64* (f64- ai (f64* ar rat)) scl)))))
+        (t (let* ((rat (f64/ br bi)) (scl (f64/ 1.0 (f64+ bi (f64* br rat)))))
+             (make-cx (f64* (f64+ (f64* ar rat) ai) scl) (f64* (f64- (f64* ai rat) ar) scl)))))))
+
+  ;; |z| without intermediate overflow for design-sized values.
+  (def- cx-abs ((z Cx)) -> f64
+    (let* ((a (dc/dsp-fabs (cx-re z))) (b (dc/dsp-fabs (cx-im z))) (m (dc/dsp-fmax a b)))
+      (if (f64= m 0.0) 0.0 (let ((x (f64/ a m)) (y (f64/ b m))) (f64* m (f64sqrt (f64+ (f64* x x) (f64* y y))))))))
+
+  ;; Analog prototype pole for offset m: -exp(i theta), theta = (pi m) * (1/(2N)) evaluated as numpy does.
+  (def- proto-pole ((m i64) (n i64)) -> Cx
+    (let ((th (f64* (f64* (dc/dsp-pi) (f64 m)) (f64/ 1.0 (f64 (fx* 2 n))))))
+      (make-cx (f64- 0.0 (mp/cos th)) (f64- 0.0 (mp/sin th)))))
+
+  ;; Analog prototype poles for offsets m, m + 2, .., n - 1 (numpy order), consed onto acc reversed.
+  (def- proto-poles ((m i64) (n i64) (acc (list Cx))) -> (list Cx)
+    (if (fx> m (fx- n 1)) (reverse acc) (proto-poles (fx+ m 2) n (cons (proto-pole m n) acc))))
+
+  ;; Sequential complex product of (c - p) over ps (numpy.prod order), c real.
+  (def- prod-shift ((c f64) (ps (list Cx)) (acc Cx)) -> Cx
+    (if (null ps)
+      acc
+      (prod-shift c (cdr ps) (cx-mul acc (make-cx (f64- c (cx-re (car ps))) (f64- 0.0 (cx-im (car ps))))))))
+
+  ;; Digital poles (4 + p)/(4 - p) of the bilinear transform at fs = 2, in order.
+  (def- bilinear-poles ((ps (list Cx))) -> (list Cx)
+    (if (null ps)
+      nil
+      (let ((p (car ps)))
+        (cons (cx-div (make-cx (f64+ 4.0 (cx-re p)) (cx-im p)) (make-cx (f64- 4.0 (cx-re p)) (f64- 0.0 (cx-im p))))
+              (bilinear-poles (cdr ps))))))
+
+  ;; Each pole scaled (wo p, lowpass) or inverted (wo / p, highpass), in order.
+  (def- warp-poles ((ps (list Cx)) (wo f64) (high-p bool)) -> (list Cx)
+    (if (null ps)
+      nil
+      (let ((p (car ps)))
+        (cons (if high-p (cx-div (make-cx wo 0.0) p) (make-cx (f64* wo (cx-re p)) (f64* wo (cx-im p))))
+              (warp-poles (cdr ps) wo high-p)))))
+
+  ;; Sequential product of -p over ps (numpy.prod(-p)).
+  (def- prod-neg ((ps (list Cx)) (acc Cx)) -> Cx
+    (if (null ps) acc (prod-neg (cdr ps) (cx-mul acc (make-cx (f64- 0.0 (cx-re (car ps))) (f64- 0.0 (cx-im (car ps))))))))
+
+  ;; Repeated product of (4, 0) n times (exact powers of four).
+  (def- pow4 ((n i64) (acc Cx)) -> Cx
+    (if (fx<= n 0) acc (pow4 (fx- n 1) (cx-mul acc (make-cx 4.0 0.0)))))
+
+  ;; (gain . digital poles) of an order-n lowpass or highpass Butterworth with prewarped analog corner wo.
+  (def- butter-zpk ((n i64) (wo f64) (high-p bool)) -> (pair f64 (list Cx))
+    (let* ((proto (proto-poles (fx- 1 n) n nil))
+           (ap (warp-poles proto wo high-p))
+           (one (make-cx 1.0 0.0))
+           (kz (if high-p
+                 (f64* (cx-re (cx-div one (prod-neg proto one)))
+                       (cx-re (cx-div (pow4 n one) (prod-shift 4.0 ap one))))
+                 (f64* (mp/pow wo (f64 n)) (cx-re (cx-div one (prod-shift 4.0 ap one)))))))
+      (cons kz (bilinear-poles ap))))
+
+  ;; Distance |1 - |p|| of a digital pole from the unit circle (zpk2sos 'worst' key).
+  (def- worst-key ((p Cx)) -> f64
+    (dc/dsp-fabs (f64- 1.0 (cx-abs p))))
+
+  ;; Index of the first pole with the smallest worst-key (np.argmin), restricted to real poles when real-only.
+  (def- argmin-worst ((ps (list Cx)) (i i64) (best i64) (bk f64) (real-only bool)) -> i64
+    (if (null ps)
+      best
+      (let ((k (worst-key (car ps))) (ok (or (not real-only) (f64= (cx-im (car ps)) 0.0))))
+        (if (and ok (or (fx< best 0) (f64< k bk)))
+          (argmin-worst (cdr ps) (fx+ i 1) i k real-only)
+          (argmin-worst (cdr ps) (fx+ i 1) best bk real-only)))))
+
+  ;; Index of the first real zero nearest to p (np.argsort order, stable for these small arrays).
+  (def- argmin-near ((zs (list f64)) (p Cx) (i i64) (best i64) (bd f64)) -> i64
+    (if (null zs)
+      best
+      (let ((d (cx-abs (make-cx (f64- (car zs) (cx-re p)) (f64- 0.0 (cx-im p))))))
+        (if (or (fx< best 0) (f64< d bd))
+          (argmin-near (cdr zs) p (fx+ i 1) i d)
+          (argmin-near (cdr zs) p (fx+ i 1) best bd)))))
+
+  ;; xs without its element at index i.
+  (def- drop-at ((xs (list Cx)) (i i64)) -> (list Cx)
+    (if (fx= i 0) (cdr xs) (cons (car xs) (drop-at (cdr xs) (fx- i 1)))))
+
+  ;; zs without its element at index i.
+  (def- drop-at-f ((zs (list f64)) (i i64)) -> (list f64)
+    (if (fx= i 0) (cdr zs) (cons (car zs) (drop-at-f (cdr zs) (fx- i 1)))))
+
+  ;; True when no pole in ps is real.
+  (def- no-real-p ((ps (list Cx))) -> bool
+    (cond ((null ps) t) ((f64= (cx-im (car ps)) 0.0) nil) (t (no-real-p (cdr ps)))))
+
+  ;; One section row [b0 b1 b2 1 a1 a2] from two real zeros and a pole pair (complex conjugate or two reals).
+  (def- section-row ((z1 f64) (z2 f64) (p1 Cx) (p2 Cx)) -> (list f64)
+    (let ((a1 (if (f64= (cx-im p1) 0.0)
+                (f64+ (f64- 0.0 (cx-re p2)) (f64- 0.0 (cx-re p1)))
+                (f64+ (f64- 0.0 (cx-re p1)) (f64- 0.0 (cx-re p1)))))
+          (a2 (if (f64= (cx-im p1) 0.0)
+                (f64* (cx-re p1) (cx-re p2))
+                (f64+ (f64* (cx-re p1) (cx-re p1)) (f64* (cx-im p1) (cx-im p1))))))
+      (list 1.0 (f64+ (f64- 0.0 z2) (f64- 0.0 z1)) (f64* z1 z2) 1.0 a1 a2)))
+
+  ;; zpk2sos(pairing='nearest') for real zeros zs and poles ps (one representative per conjugate pair, then reals):
+  ;; repeatedly pairs the pole nearest the unit circle with its nearest zeros, filling sections from the last.
+  (def- zpk2sos-loop ((zs (list f64)) (ps (list Cx)) (acc (list (list f64)))) -> (list (list f64))
+    (if (null ps)
+      acc
+      (let* ((i1 (argmin-worst ps 0 -1 0.0 nil)) (p1 (nth i1 ps)) (rest (drop-at ps i1)))
+        (if (and (f64= (cx-im p1) 0.0) (no-real-p rest))
+          (let* ((j (argmin-near zs p1 0 -1 0.0)))
+            (zpk2sos-loop (drop-at-f zs j) rest (cons (section-row (nth j zs) 0.0 p1 (make-cx 0.0 0.0)) acc)))
+          (let* ((i2 (if (f64= (cx-im p1) 0.0) (argmin-worst rest 0 -1 0.0 t) -1))
+                 (p2 (if (fx< i2 0) (make-cx (cx-re p1) (f64- 0.0 (cx-im p1))) (nth i2 rest)))
+                 (rest2 (if (fx< i2 0) rest (drop-at rest i2)))
+                 (j1 (argmin-near zs p1 0 -1 0.0))
+                 (z1 (nth j1 zs))
+                 (zs1 (drop-at-f zs j1))
+                 (j2 (argmin-near zs1 p1 0 -1 0.0)))
+            (zpk2sos-loop (drop-at-f zs1 j2) rest2 (cons (section-row z1 (nth j2 zs1) p1 p2) acc)))))))
+
+  ;; Inserts p into ps kept ascending by real part (stable: after equal keys).
+  (def- insert-cx ((p Cx) (ps (list Cx))) -> (list Cx)
+    (cond ((null ps) (list p))
+          ((f64< (cx-re p) (cx-re (car ps))) (cons p ps))
+          (t (cons (car ps) (insert-cx p (cdr ps))))))
+
+  ;; Poles of ps with imag > 0 (want-real nil) or imag = 0 (want-real t), ascending by real part.
+  (def- select-sorted ((ps (list Cx)) (want-real bool) (acc (list Cx))) -> (list Cx)
+    (if (null ps)
+      acc
+      (let ((p (car ps)))
+        (select-sorted (cdr ps) want-real
+                       (if (if want-real (f64= (cx-im p) 0.0) (f64> (cx-im p) 0.0)) (insert-cx p acc) acc)))))
+
+  ;; Splits digital poles into one representative per conjugate pair (imag > 0, by real part) followed by the
+  ;; real poles in ascending order, as scipy's _cplxreal does.
+  (def- cplxreal ((ps (list Cx))) -> (list Cx)
+    (append (select-sorted ps nil nil) (select-sorted ps t nil)))
+
+  ;; Inserts v into ascending zs.
+  (def- insert-f ((v f64) (zs (list f64))) -> (list f64)
+    (cond ((null zs) (list v)) ((f64< v (car zs)) (cons v zs)) (t (cons (car zs) (insert-f v (cdr zs))))))
+
+  ;; zs sorted ascending.
+  (def- sort-f ((zs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null zs) acc (sort-f (cdr zs) (insert-f (car zs) acc))))
+
+  ;; n copies of v consed onto acc.
+  (def- repeat-f ((v f64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (repeat-f v (fx- n 1) (cons v acc))))
+
+  ;; Flattens section rows into a coefficient vector, scaling the first row's numerator by k.
+  (def- rows-to-coefs ((rows (list (list f64))) (k f64)) -> f64-vec
+    (let* ((first (car rows))
+           (scaled (cons (f64* k (nth 0 first)) (cons (f64* k (nth 1 first)) (cons (f64* k (nth 2 first)) (cdr (cdr (cdr first))))))))
+      (f64-vec-from-list (append scaled (apply append (cdr rows))))))
+
+  ;; "" when a Butterworth request is valid under lim.
+  (def- butter-check ((order i64) (cutoff f64) (fs f64) (kind sym) (lim dc/DspLimits)) -> str
+    (let ((er (dc/dsp-check-rate fs)))
+      (cond
+        ((or (fx< order 1) (fx> order (dc/dsp-cap-order lim))) "dsp: butterworth order out of range")
+        ((fx> (len er) 0) er)
+        ((fx> (len (dc/dsp-check-band cutoff fs)) 0) (dc/dsp-check-band cutoff fs))
+        ((not (or (eq kind 'lowpass) (eq kind 'highpass))) "dsp: butterworth kind must be lowpass or highpass")
+        (t ""))))
+
+  ;; Order-n Butterworth lowpass/highpass at cutoff Hz as second-order sections, under lim; Err when double
+  ;; rounding puts a pole on the unit circle (cutoffs within about 1e-10 fs of 0 or Nyquist), as scipy would too.
+  (def dsp-butter-sos-lim ((order i64) (cutoff f64) (fs f64) (kind sym) (lim dc/DspLimits)) -> (res/Result Sos str)
+    (let ((e (butter-check order cutoff fs kind lim)))
+      (if (fx> (len e) 0)
+        (res/Err e)
+        (let* ((wn (f64/ (f64* 2.0 cutoff) fs))
+               (wo (f64* 4.0 (dc/dsp-tan (f64/ (f64* (dc/dsp-pi) wn) 2.0))))
+               (zpk (butter-zpk order wo (eq kind 'highpass)))
+               (odd (fx= (fxand order 1) 1))
+               (zval (if (eq kind 'highpass) 1.0 -1.0))
+               (zs (sort-f (repeat-f zval order (if odd (list 0.0) nil)) nil))
+               (ps (cplxreal (if odd (append (cdr zpk) (list (make-cx 0.0 0.0))) (cdr zpk))))
+               (coefs (rows-to-coefs (zpk2sos-loop zs ps nil) (car zpk))))
+          (cond
+            ((not (dc/dsp-all-finite-p coefs)) (res/Err "dsp: butterworth design overflow"))
+            ((not (dsp-sos-stable-p (make-sos (fx/ (f64-vec-len coefs) 6) coefs)))
+             (res/Err "dsp: butterworth poles collapsed onto the unit circle (cutoff too close to 0 or Nyquist)"))
+            (t (res/Ok (make-sos (fx/ (f64-vec-len coefs) 6) coefs))))))))
+
+  ;; Order-n Butterworth lowpass/highpass at cutoff Hz (scipy.signal.butter(n, cutoff, kind, fs=fs, output='sos')).
+  (def dsp-butter-sos ((order i64) (cutoff f64) (fs f64) (kind sym)) -> (res/Result Sos str)
+    (dsp-butter-sos-lim order cutoff fs kind (dc/dsp-default-limits)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Windows and windowed-sinc FIR design (scipy.signal.firwin)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Symmetric cosine-sum window lanes: a0 + a1 cos(f) + a2 cos(2f) with f = linspace(-pi, pi, n) (scipy order).
+  (def- cos-window ((dst !f64-vec) (i i64) (n i64) (step f64) (a0 f64) (a1 f64) (a2 f64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((f (if (fx= i (fx- n 1)) (dc/dsp-pi) (f64- (f64* (f64 i) step) (dc/dsp-pi))))
+             (w (f64+ (f64+ (f64+ 0.0 a0) (f64* a1 (mp/cos f))) (if (f64= a2 0.0) 0.0 (f64* a2 (mp/cos (f64* 2.0 f)))))))
+        (cos-window (f64-vec-set dst i w) (fx+ i 1) n step a0 a1 a2))))
+
+  ;; Symmetric Kaiser window lanes I0(beta sqrt(1 - ((i - alpha)/alpha)^2)) / I0(beta) (scaled beyond beta 700);
+  ;; den is the loop-invariant denominator, I0(beta) (i0e(beta) beyond 700), evaluated once by the caller.
+  (def- kaiser-window ((dst !f64-vec) (i i64) (n i64) (alpha f64) (beta f64) (den f64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (let* ((r (f64/ (f64- (f64 i) alpha) alpha))
+             (sq (f64- 1.0 (f64* r r)))
+             (arg (f64* beta (f64sqrt (if (f64> sq 0.0) sq 0.0))))
+             (w (if (f64> beta 700.0)
+                  (f64* (mp/exp (f64- arg beta)) (f64/ (dc/dsp-bessel-i0e arg) den))
+                  (f64/ (dc/dsp-bessel-i0 arg) den))))
+        (kaiser-window (f64-vec-set dst i w) (fx+ i 1) n alpha beta den))))
+
+  ;; Kaiser window of n lanes for shape |beta| <= 1e4 (the I0 denominator evaluated once).
+  (def- kaiser-window-n ((n i64) (beta f64)) -> f64-vec
+    (kaiser-window (f64-vec-make n 0.0) 0 n (f64* 0.5 (f64 (fx- n 1))) beta
+                   (if (f64> beta 700.0) (dc/dsp-bessel-i0e beta) (dc/dsp-bessel-i0 beta))))
+
+  ;; Symmetric window of n lanes: 'hann, 'hamming, 'blackman, 'boxcar or 'kaiser (shape beta, |beta| <= 1e4),
+  ;; matching scipy.signal.get_window(..., fftbins=False).
+  (def dsp-window ((kind sym) (n i64) (beta f64)) -> (res/Result f64-vec str)
+    (cond
+      ((or (fx< n 1) (fx> n (dc/dsp-max-lanes))) (err-v "dsp: window length out of range"))
+      ((not (or (eq kind 'hann) (eq kind 'hamming) (eq kind 'blackman) (eq kind 'boxcar) (eq kind 'kaiser)))
+       (err-v "dsp: window must be hann, hamming, blackman, boxcar or kaiser"))
+      ((and (eq kind 'kaiser) (not (and (dc/dsp-finite-p beta) (not (f64> (dc/dsp-fabs beta) 10000.0)))))
+       (err-v "dsp: kaiser beta must be finite and at most 1e4"))
+      ((fx= n 1) (res/Ok (f64-vec-make 1 1.0)))
+      ((eq kind 'boxcar) (res/Ok (f64-vec-make n 1.0)))
+      ((eq kind 'kaiser) (res/Ok (kaiser-window-n n (dc/dsp-fabs beta))))
+      (t (let ((step (f64/ (f64* 2.0 (dc/dsp-pi)) (f64 (fx- n 1)))))
+           (cond
+             ((eq kind 'hann) (res/Ok (cos-window (f64-vec-make n 0.0) 0 n step 0.5 0.5 0.0)))
+             ((eq kind 'hamming) (res/Ok (cos-window (f64-vec-make n 0.0) 0 n step 0.54 (f64- 1.0 0.54) 0.0)))
+             (t (res/Ok (cos-window (f64-vec-make n 0.0) 0 n step 0.42 0.5 0.08))))))))
+
+  ;; Cutoffs in Hz divided by the Nyquist frequency fs/2, in order.
+  (def- norm-cutoffs ((cs (list f64)) (fs f64)) -> (list f64)
+    (if (null cs) nil (cons (f64/ (car cs) (f64* 0.5 fs)) (norm-cutoffs (cdr cs) fs))))
+
+  ;; "" when cutoffs (normalized to Nyquist = 1) are strictly increasing inside (0, 1).
+  (def- cutoffs-check ((cs (list f64)) (prev f64)) -> str
+    (cond
+      ((null cs) "")
+      ((not (dc/dsp-finite-p (car cs))) "dsp: cutoff must be finite")
+      ((not (and (f64> (car cs) 0.0) (f64< (car cs) 1.0))) "dsp: cutoff must be strictly inside (0, fs/2)")
+      ((not (f64> (car cs) prev)) "dsp: cutoffs must be strictly increasing")
+      (t (cutoffs-check (cdr cs) (car cs)))))
+
+  ;; Adds r sinc(r m) - l sinc(l m) for band (l, r) into h at every lane (scipy's h += ...; h -= ... order).
+  (def- band-loop ((h !f64-vec) (i i64) (n i64) (alpha f64) (l f64) (r f64)) -> !f64-vec
+    (if (fx>= i n)
+      h
+      (let* ((m (f64- (f64 i) alpha))
+             (v (f64- (f64+ (f64-vec-ref h i) (f64* r (dc/dsp-sinc (f64* r m)))) (f64* l (dc/dsp-sinc (f64* l m))))))
+        (band-loop (f64-vec-set h i v) (fx+ i 1) n alpha l r))))
+
+  ;; Accumulates every (left, right) passband of edges into h.
+  (def- bands-loop ((h !f64-vec) (edges (list f64)) (n i64) (alpha f64)) -> !f64-vec
+    (if (or (null edges) (null (cdr edges)))
+      h
+      (bands-loop (band-loop h 0 n alpha (car edges) (car (cdr edges))) (cdr (cdr edges)) n alpha)))
+
+  ;; Sum of h[i] cos(pi (i - alpha) f) (the response at the scaling frequency f).
+  (def- scale-sum ((h f64-vec) (i i64) (n i64) (alpha f64) (f f64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (scale-sum h (fx+ i 1) n alpha f
+                 (f64+ acc (f64* (f64-vec-ref h i) (mp/cos (f64* (f64* (dc/dsp-pi) (f64- (f64 i) alpha)) f)))))))
+
+  ;; "" when a firwin request is valid (scipy's numtaps parity rule included).
+  (def- firwin-check ((numtaps i64) (cs (list f64)) (fs f64) (pass-zero bool) (lim dc/DspLimits)) -> str
+    (let* ((er (dc/dsp-check-rate fs))
+           (pass-nyq (not (eq (fx= (fxand (len cs) 1) 1) pass-zero))))
+      (cond
+        ((or (fx< numtaps 1) (fx> numtaps (dc/dsp-cap-taps lim))) "dsp: numtaps out of range")
+        ((fx> (len er) 0) er)
+        ((null cs) "dsp: at least one cutoff is required")
+        ((fx> (len cs) 64) "dsp: at most 64 cutoffs")
+        ((fx> (len (cutoffs-check (norm-cutoffs cs fs) 0.0)) 0)
+         (cutoffs-check (norm-cutoffs cs fs) 0.0))
+        ((and pass-nyq (fx= (fxand numtaps 1) 0)) "dsp: an even numtaps needs zero response at Nyquist")
+        (t ""))))
+
+  ;; Windowed-sinc linear-phase FIR (scipy.signal.firwin) under lim: cutoffs in Hz, window kind (+ Kaiser beta),
+  ;; pass-zero selects a DC passband; taps are scaled to unit gain at the first passband's reference frequency.
+  (def dsp-firwin-lim ((numtaps i64) (cutoffs (list f64)) (fs f64) (window sym) (beta f64) (pass-zero bool)
+                       (lim dc/DspLimits)) -> (res/Result f64-vec str)
+    (let ((e (firwin-check numtaps cutoffs fs pass-zero lim)))
+      (if (fx> (len e) 0)
+        (err-v e)
+        (match (dsp-window window numtaps beta)
+          ((res/Err we) (err-v we))
+          ((res/Ok win) (firwin-build numtaps cutoffs fs win pass-zero))))))
+
+  ;; Builds the scaled taps once validated.
+  (def- firwin-build ((numtaps i64) (cutoffs (list f64)) (fs f64) (win f64-vec) (pass-zero bool)) -> (res/Result f64-vec str)
+    (let* ((cs (norm-cutoffs cutoffs fs))
+           (pass-nyq (not (eq (fx= (fxand (len cs) 1) 1) pass-zero)))
+           (edges (append (if pass-zero (list 0.0) nil) (append cs (if pass-nyq (list 1.0) nil))))
+           (alpha (f64* 0.5 (f64 (fx- numtaps 1))))
+           (h (f64-vec-mul (bands-loop (f64-vec-make numtaps 0.0) edges numtaps alpha) win))
+           (l0 (car edges)) (r0 (car (cdr edges)))
+           (sf (cond ((f64= l0 0.0) 0.0) ((f64= r0 1.0) 1.0) (t (f64* 0.5 (f64+ l0 r0)))))
+           (s (scale-sum h 0 numtaps alpha sf 0.0)))
+      (if (or (f64= s 0.0) (not (dc/dsp-finite-p s)))
+        (err-v "dsp: firwin passband gain is zero")
+        (finite-or-err (f64-vec-scale h (f64/ 1.0 s))))))
+
+  ;; Windowed-sinc FIR design under the default limits.
+  (def dsp-firwin ((numtaps i64) (cutoffs (list f64)) (fs f64) (window sym) (beta f64) (pass-zero bool))
+      -> (res/Result f64-vec str)
+    (dsp-firwin-lim numtaps cutoffs fs window beta pass-zero (dc/dsp-default-limits)))
+
+  ;; Kaiser-window FIR whose beta follows from the transition width (Hz) like firwin(..., width=w).
+  (def dsp-firwin-kaiser ((numtaps i64) (cutoffs (list f64)) (fs f64) (width f64) (pass-zero bool)) -> (res/Result f64-vec str)
+    (if (or (fx> (len (dc/dsp-check-rate fs)) 0) (not (dc/dsp-finite-p width)) (not (f64> width 0.0)))
+      (err-v "dsp: kaiser width and rate must be positive and finite")
+      (let ((beta (dc/dsp-kaiser-beta (dc/dsp-kaiser-atten numtaps (f64/ width (f64* 0.5 fs))))))
+        (dsp-firwin numtaps cutoffs fs 'kaiser beta pass-zero))))
+
+  ;; (numtaps . beta) meeting ripple-db stopband attenuation with transition width Hz (scipy.signal.kaiserord).
+  (def dsp-kaiserord ((ripple-db f64) (width f64) (fs f64)) -> (res/Result (pair i64 f64) str)
+    (let* ((a (dc/dsp-fabs ripple-db)))
+      (cond
+        ((fx> (len (dc/dsp-check-rate fs)) 0) (res/Err (dc/dsp-check-rate fs)))
+        ((or (not (dc/dsp-finite-p a)) (f64< a 8.0) (f64> a 1000.0)) (res/Err "dsp: ripple must be in [8, 1000] dB"))
+        ((or (not (dc/dsp-finite-p width)) (not (f64> width 0.0))) (res/Err "dsp: width must be positive"))
+        (t (let ((nt (f64+ (f64/ (f64/ (f64- a 7.95) 2.285) (f64* (dc/dsp-pi) (f64/ width (f64* 0.5 fs)))) 1.0)))
+             (if (f64> nt 1048576.0)
+               (res/Err "dsp: kaiserord needs more than 2^20 taps")
+               (let ((ni (f64->int (dc/dsp-floor nt))))
+                 (res/Ok (cons (if (f64> nt (f64 ni)) (fx+ ni 1) ni) (dc/dsp-kaiser-beta a))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Direct time-domain FIR filtering (scipy.signal.lfilter(h, 1, x))
+  ;; ---------------------------------------------------------------------------
+
+  ;; Dot product h[k..nt) . x[j-k] with four independent accumulators over taps (k ascending).
+  (def- fir-dot4 ((x f64-vec) (h f64-vec) (j i64) (k i64) (nt4 i64) (nt i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> f64
+    (cond
+      ((fx< k nt4)
+       (let ((jk (fx- j k)))
+         (fir-dot4 x h j (fx+ k 4) nt4 nt
+                   (f64+ s0 (f64* (f64-vec-ref h k) (f64-vec-ref x jk)))
+                   (f64+ s1 (f64* (f64-vec-ref h (fx+ k 1)) (f64-vec-ref x (fx- jk 1))))
+                   (f64+ s2 (f64* (f64-vec-ref h (fx+ k 2)) (f64-vec-ref x (fx- jk 2))))
+                   (f64+ s3 (f64* (f64-vec-ref h (fx+ k 3)) (f64-vec-ref x (fx- jk 3)))))))
+      ((fx< k nt) (fir-dot4 x h j (fx+ k 1) nt4 nt (f64+ s0 (f64* (f64-vec-ref h k) (f64-vec-ref x (fx- j k)))) s1 s2 s3))
+      (t (f64+ (f64+ s0 s1) (f64+ s2 s3)))))
+
+  ;; y[j] = sum over valid taps of h[k] x[j - k] for j in [j0, n): the edge outputs (j < nt - 1) and a lone last
+  ;; output take fir-dot4, every other pair of interior outputs one fir-dot4x2 pass (bit-identical to fir-dot4).
+  (def- fir-loop ((x f64-vec) (h f64-vec) (y !f64-vec) (j i64) (n i64) (nt i64)) -> !f64-vec
+    (cond
+      ((fx>= j n) y)
+      ((or (fx< j (fx- nt 1)) (fx>= (fx+ j 1) n))
+       (let* ((kk (if (fx< j (fx- nt 1)) (fx+ j 1) nt)))
+         (fir-loop x h (f64-vec-set y j (fir-dot4 x h j 0 (fx- kk (fxand kk 3)) kk 0.0 0.0 0.0 0.0)) (fx+ j 1) n nt)))
+      (t (fir-loop x h (fir-dot4x2 x h y j 0 (fx- (fx- nt (fxand nt 3)) 3) nt 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                   (fx+ j 2) n nt))))
+
+  ;; Interior outputs j and j + 1 (all nt taps valid) in one pass over taps [k, nt4 + 3) in steps of four: s0..s3
+  ;; and t0..t3 receive exactly the products of fir-dot4 for j and j + 1 in the same order, each tap and sample load
+  ;; feeds both outputs, and every product's first operand is on its last use (no register copies). The bound nt4m3
+  ;; (nt4 - 3) lets the loop optimizer prove k + 3 < len h; fir-rem2 adds the remaining taps and stores both outputs.
+  (def- fir-dot4x2 ((x f64-vec) (h f64-vec) (y !f64-vec) (j i64) (k i64) (nt4m3 i64) (nt i64)
+                    (s0 f64) (s1 f64) (s2 f64) (s3 f64) (t0 f64) (t1 f64) (t2 f64) (t3 f64)) -> !f64-vec
+    (if (fx< k nt4m3)
+      (let* ((jk (fx- j k))
+             (h0 (f64-vec-ref h k))
+             (u0 (f64+ t0 (f64* (f64-vec-ref x (fx+ jk 1)) h0)))
+             (x0 (f64-vec-ref x jk))
+             (r0 (f64+ s0 (f64* h0 x0)))
+             (h1 (f64-vec-ref h (fx+ k 1)))
+             (u1 (f64+ t1 (f64* x0 h1)))
+             (x1 (f64-vec-ref x (fx- jk 1)))
+             (r1 (f64+ s1 (f64* h1 x1)))
+             (h2 (f64-vec-ref h (fx+ k 2)))
+             (u2 (f64+ t2 (f64* x1 h2)))
+             (x2 (f64-vec-ref x (fx- jk 2)))
+             (r2 (f64+ s2 (f64* h2 x2)))
+             (h3 (f64-vec-ref h (fx+ k 3)))
+             (u3 (f64+ t3 (f64* x2 h3)))
+             (r3 (f64+ s3 (f64* h3 (f64-vec-ref x (fx- jk 3))))))
+        (fir-dot4x2 x h y j (fx+ k 4) nt4m3 nt r0 r1 r2 r3 u0 u1 u2 u3))
+      (fir-rem2 x h y j k nt s0 s1 (f64+ s2 s3) t0 t1 (f64+ t2 t3))))
+
+  ;; Remainder taps [k, nt) of fir-dot4x2 into s0 and t0, then y[j] = (s0 + s1) + s23 and y[j + 1] = (t0 + t1) + t23.
+  (def- fir-rem2 ((x f64-vec) (h f64-vec) (y !f64-vec) (j i64) (k i64) (nt i64) (s0 f64) (s1 f64) (s23 f64)
+                  (t0 f64) (t1 f64) (t23 f64)) -> !f64-vec
+    (if (fx< k nt)
+      (let ((hk (f64-vec-ref h k)) (jk (fx- j k)))
+        (fir-rem2 x h y j (fx+ k 1) nt (f64+ s0 (f64* hk (f64-vec-ref x jk))) s1 s23
+                  (f64+ t0 (f64* hk (f64-vec-ref x (fx+ jk 1)))) t1 t23))
+      (f64-vec-set (f64-vec-set y j (f64+ (f64+ s0 s1) s23)) (fx+ j 1) (f64+ (f64+ t0 t1) t23))))
+
+  ;; Causal FIR filtering of x by taps h from zero state (output length = len x) under lim.
+  (def dsp-fir-filter-lim ((h f64-vec) (x f64-vec) (lim dc/DspLimits)) -> (res/Result f64-vec str)
+    (let* ((nt (f64-vec-len h)) (ex (dc/dsp-check-signal x lim)))
+      (cond
+        ((or (fx< nt 1) (fx> nt (dc/dsp-cap-taps lim))) (err-v "dsp: tap count out of range"))
+        ((not (dc/dsp-all-finite-p h)) (err-v "dsp: taps must be finite"))
+        ((fx> (len ex) 0) (err-v ex))
+        ((fx> (len (dc/dsp-check-work nt (f64-vec-len x) lim)) 0) (err-v "dsp: work exceeds limit"))
+        (t (let ((n (f64-vec-len x)))
+             (finite-or-err (fir-loop x h (f64-vec-make n 0.0) 0 n nt)))))))
+
+  ;; Causal FIR filtering under the default limits.
+  (def dsp-fir-filter ((h f64-vec) (x f64-vec)) -> (res/Result f64-vec str)
+    (dsp-fir-filter-lim h x (dc/dsp-default-limits)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Polyphase rational resampling (scipy.signal.resample_poly)
+  ;; ---------------------------------------------------------------------------
+
+  ;; A prepared resampler: factors, per-phase sub-filters and successors, input length, output count and the
+  ;; index of the first kept upfirdn output.
+  (struct Poly (up i64) (down i64) (phases (vec f64-vec)) (steps i64-vec) (n-in i64) (n-out i64) (pre i64))
+
+  ;; upfirdn output length for an h of len-h taps (scipy's _output_len).
+  (def- out-len ((len-h i64) (n-in i64) (up i64) (down i64)) -> i64
+    (let* ((padded (fx+ len-h (fxmod (fx- 0 len-h) up)))
+           (nt (fx* (fx- (fx+ n-in (fx/ padded up)) 1) up)))
+      (fx+ (fx/ nt down) (if (fx= (fxmod nt down) 0) 0 1))))
+
+  ;; Smallest post-padding p >= 0 with out-len(len-h + pre-pad + p) >= need.
+  (def- post-pad ((len-h i64) (pre-pad i64) (p i64) (n-in i64) (up i64) (down i64) (need i64)) -> i64
+    (if (or (fx>= (out-len (fx+ (fx+ len-h pre-pad) p) n-in up down) need) (fx> p (fx* 4 up)))
+      p
+      (post-pad len-h pre-pad (fx+ p 1) n-in up down need)))
+
+  ;; Sub-filter of phase p: taps hp[p], hp[p + up], .. of the padded filter.
+  (def- phase-taps ((hp f64-vec) (p i64) (up i64)) -> f64-vec
+    (let* ((m (f64-vec-len hp)) (cnt (if (fx>= p m) 0 (fx+ (fx/ (fx- (fx- m 1) p) up) 1))))
+      (phase-fill hp (f64-vec-make cnt 0.0) 0 cnt p up)))
+
+  ;; Fills dst[t] = hp[p + t up].
+  (def- phase-fill ((hp f64-vec) (dst !f64-vec) (t i64) (cnt i64) (p i64) (up i64)) -> !f64-vec
+    (if (fx>= t cnt) dst (phase-fill hp (f64-vec-set dst t (f64-vec-ref hp (fx+ p (fx* t up)))) (fx+ t 1) cnt p up)))
+
+  ;; Builds phases 0..up-1 as a list.
+  (def- phase-list ((hp f64-vec) (p i64) (up i64) (acc (list f64-vec))) -> (list f64-vec)
+    (if (fx< p 0) acc (phase-list hp (fx- p 1) up (cons (phase-taps hp p up) acc))))
+
+  ;; Prepares the polyphase resampler for a designed filter h (already multiplied by up) and half length.
+  (def- poly-prepare ((h f64-vec) (half i64) (n-in i64) (up i64) (down i64)) -> Poly
+    (let* ((nup (fx* n-in up))
+           (n-out (fx+ (fx/ nup down) (if (fx= (fxmod nup down) 0) 0 1)))
+           (pre-pad (fx- down (fxmod half down)))
+           (pre (fx/ (fx+ half pre-pad) down))
+           (post (post-pad (f64-vec-len h) pre-pad 0 n-in up down (fx+ n-out pre)))
+           (hp (dc/dsp-copy-into h 0 (f64-vec-make (fx+ (fx+ pre-pad (f64-vec-len h)) post) 0.0) pre-pad 0 (f64-vec-len h))))
+      (make-poly up down (apply vec (phase-list hp (fx- up 1) up nil))
+                 (step-table (i64-vec-make up 0) 0 up down) n-in n-out pre)))
+
+  ;; Packs the successor phase (low 16 bits) and input advance into one load per output.
+  ;; Both reduced factors are at most 65536, so the phase fits even at the maximum permitted up factor.
+  (def- step-table ((step !i64-vec) (p i64) (up i64) (down i64)) -> i64-vec
+    (if (fx>= p up)
+      step
+      (let* ((q (fx+ p down)) (advance (fx/ q up)) (next (fx- q (fx* advance up))))
+        (step-table (i64-vec-set step p (fxor (fxshl advance 16) next)) (fx+ p 1) up down))))
+
+  ;; Writes outputs o in [o, cnt), stepping from phase p and newest input ip via the packed successor table. A
+  ;; block of 2 up outputs whose windows all lie inside x (ip at least the longest phase less one, ip + 2 dn below
+  ;; n-in, dn = down being the input advance of one phase cycle) goes to poly-block, which pairs outputs one cycle
+  ;; apart; the rest take fir-dot4 one at a time.
+  (def- poly-run ((phases (vec f64-vec)) (x f64-vec) (y !f64-vec) (o i64) (cnt i64) (p i64) (ip i64) (n-in i64)
+                  (steps i64-vec) (dn i64)) -> !f64-vec
+    (cond
+      ((fx>= o cnt) y)
+      ((and (fx<= (fx+ o (fxshl (vec-len phases) 1)) cnt) (fx>= (fx+ ip 1) (f64-vec-len (vec-ref phases 0)))
+            (fx< (fx+ ip (fxshl dn 1)) n-in))
+       (poly-run phases x (poly-block phases x y o 0 (vec-len phases) p ip dn steps) (fx+ o (fxshl (vec-len phases) 1))
+                 cnt p (fx+ ip (fxshl dn 1)) n-in steps dn))
+      (t (let* ((ph (vec-ref phases p))
+                (nt (f64-vec-len ph))
+                (t0 (if (fx>= ip n-in) (fx+ (fx- ip n-in) 1) 0))
+                (tn (if (fx< nt (fx+ ip 1)) nt (fx+ ip 1)))
+                (v (fir-dot4 x ph ip t0 (fx- tn (fxand (fx- tn t0) 3)) tn 0.0 0.0 0.0 0.0))
+                (step (i64-vec-ref steps p)))
+           (poly-run phases x (f64-vec-set y o v) (fx+ o 1) cnt (fxand step 65535) (fx+ ip (fxshr step 16)) n-in steps
+                     dn)))))
+
+  ;; Outputs o + i and o + i + up for i in [i, up) of an interior block: both use phase p, with windows ending at ip
+  ;; and ip + dn (dn = the input advance of one phase cycle), so one poly-dot4x2 pass per phase serves both.
+  (def- poly-block ((phases (vec f64-vec)) (x f64-vec) (y !f64-vec) (o i64) (i i64) (up i64) (p i64) (ip i64)
+                    (dn i64) (steps i64-vec)) -> !f64-vec
+    (if (fx>= i up)
+      y
+      (let* ((ph (vec-ref phases p))
+             (nt (f64-vec-len ph))
+             (step (i64-vec-ref steps p)))
+        (poly-block phases x
+                    (poly-dot4x2 x ph y ip (fx+ ip dn) 0 (fx- (fx- nt (fxand nt 3)) 3) (fx+ o i) up
+                                 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+                    o (fx+ i 1) up (fxand step 65535) (fx+ ip (fxshr step 16)) dn steps))))
+
+  ;; Interior outputs y[o] (window ending at x[ja]) and y[o + up] (ending at x[jb]) of one phase h in one pass over
+  ;; taps [k, nt4m3 + 3) in steps of four: s0..s3 and t0..t3 receive exactly fir-dot4's products for each output in
+  ;; its order, every tap load feeds both, and each product's first operand is on its last use.
+  (def- poly-dot4x2 ((x f64-vec) (h f64-vec) (y !f64-vec) (ja i64) (jb i64) (k i64) (nt4m3 i64) (o i64) (up i64)
+                     (s0 f64) (s1 f64) (s2 f64) (s3 f64) (t0 f64) (t1 f64) (t2 f64) (t3 f64)) -> !f64-vec
+    (if (fx< k nt4m3)
+      (let* ((ka (fx- ja k))
+             (kb (fx- jb k))
+             (h0 (f64-vec-ref h k))
+             (r0 (f64+ s0 (f64* (f64-vec-ref x ka) h0)))
+             (u0 (f64+ t0 (f64* h0 (f64-vec-ref x kb))))
+             (h1 (f64-vec-ref h (fx+ k 1)))
+             (r1 (f64+ s1 (f64* (f64-vec-ref x (fx- ka 1)) h1)))
+             (u1 (f64+ t1 (f64* h1 (f64-vec-ref x (fx- kb 1)))))
+             (h2 (f64-vec-ref h (fx+ k 2)))
+             (r2 (f64+ s2 (f64* (f64-vec-ref x (fx- ka 2)) h2)))
+             (u2 (f64+ t2 (f64* h2 (f64-vec-ref x (fx- kb 2)))))
+             (h3 (f64-vec-ref h (fx+ k 3)))
+             (r3 (f64+ s3 (f64* (f64-vec-ref x (fx- ka 3)) h3)))
+             (u3 (f64+ t3 (f64* h3 (f64-vec-ref x (fx- kb 3))))))
+        (poly-dot4x2 x h y ja jb (fx+ k 4) nt4m3 o up r0 r1 r2 r3 u0 u1 u2 u3))
+      (poly-rem2 x h y ja jb k o up s0 s1 (f64+ s2 s3) t0 t1 (f64+ t2 t3))))
+
+  ;; Remainder taps [k, len h) of poly-dot4x2 into s0 and t0, then y[o] = (s0 + s1) + s23 and y[o + up] likewise.
+  (def- poly-rem2 ((x f64-vec) (h f64-vec) (y !f64-vec) (ja i64) (jb i64) (k i64) (o i64) (up i64)
+                   (s0 f64) (s1 f64) (s23 f64) (t0 f64) (t1 f64) (t23 f64)) -> !f64-vec
+    (if (fx< k (f64-vec-len h))
+      (let ((hk (f64-vec-ref h k)))
+        (poly-rem2 x h y ja jb (fx+ k 1) o up (f64+ s0 (f64* hk (f64-vec-ref x (fx- ja k)))) s1 s23
+                   (f64+ t0 (f64* hk (f64-vec-ref x (fx- jb k)))) t1 t23))
+      (f64-vec-set (f64-vec-set y o (f64+ (f64+ s0 s1) s23)) (fx+ o up) (f64+ (f64+ t0 t1) t23))))
+
+  ;; Outputs [k0, k0 + cnt) of a prepared resampler (kept output k is upfirdn output k + pre).
+  (def- poly-chunk ((pl Poly) (x f64-vec) (k0 i64) (cnt i64)) -> f64-vec
+    (let* ((up (poly-up pl)) (down (poly-down pl)) (q (fx* (fx+ k0 (poly-pre pl)) down))
+           (start (fx/ q up)))
+      (poly-run (poly-phases pl) x (f64-vec-make cnt 0.0) 0 cnt (fx- q (fx* start up)) start (poly-n-in pl) (poly-steps pl)
+                down)))
+
+  ;; "" when x can be resampled by up/down (already reduced) with a filter of taps taps under lim.
+  (def- resample-check ((x f64-vec) (up i64) (down i64) (taps i64) (lim dc/DspLimits)) -> str
+    (let ((ex (dc/dsp-check-signal x lim)))
+      (cond
+        ((fx> (len ex) 0) ex)
+        ((or (fx> up (dc/dsp-cap-ratio lim)) (fx> down (dc/dsp-cap-ratio lim))) "dsp: resampling factor exceeds limit")
+        ((fx> taps (dc/dsp-cap-taps lim)) "dsp: resampling filter exceeds the tap limit")
+        ((fx> (fx/ (fx- (fx+ (fx* (f64-vec-len x) up) down) 1) down) (dc/dsp-cap-samples lim))
+         "dsp: resampled length exceeds limit")
+        (t (dc/dsp-check-work (fx/ (fx- (fx+ (fx* (f64-vec-len x) up) down) 1) down) (fx+ (fx/ taps up) 8) lim)))))
+
+  ;; Prepared resampler for x by up/down with a Kaiser(beta) prototype of half length half-mult * max(up, down),
+  ;; or the validation error; up = down = 1 after reduction yields (Err "") so callers copy x.
+  (def- resample-setup ((x f64-vec) (up0 i64) (down0 i64) (half-mult i64) (beta f64) (lim dc/DspLimits))
+      -> (res/Result Poly str)
+    (cond
+      ((or (fx< up0 1) (fx< down0 1)) (res/Err "dsp: up and down must be >= 1"))
+      ((or (fx> up0 1073741824) (fx> down0 1073741824)) (res/Err "dsp: resampling factor exceeds limit"))
+      ((or (fx< half-mult 1) (fx> half-mult 64)) (res/Err "dsp: half-length multiplier must be in [1, 64]"))
+      (t (let* ((g (dc/dsp-gcd up0 down0)) (up (fx/ up0 g)) (down (fx/ down0 g))
+                (mr (if (fx> up down) up down)) (half (fx* half-mult mr)) (taps (fx+ (fx* 2 half) 1))
+                (e (if (and (fx= up 1) (fx= down 1)) (dc/dsp-check-signal x lim) (resample-check x up down taps lim))))
+           (cond
+             ((fx> (len e) 0) (res/Err e))
+             ((and (fx= up 1) (fx= down 1)) (res/Err ""))
+             (t (match (dsp-firwin-lim taps (list (f64/ 1.0 (f64 mr))) 2.0 'kaiser beta t
+                                       (dc/make-dsplimits 1 (fx+ taps 1) 1 1 1))
+                  ((res/Err fe) (res/Err fe))
+                  ((res/Ok h) (res/Ok (poly-prepare (f64-vec-scale h (f64 up)) half (f64-vec-len x) up down))))))))))
+
+  ;; Shared single-thread driver for the resample entry points.
+  (def- resample-run ((x f64-vec) (up i64) (down i64) (half-mult i64) (beta f64) (lim dc/DspLimits))
+      -> (res/Result f64-vec str)
+    (match (resample-setup x up down half-mult beta lim)
+      ((res/Err e) (if (fx= (len e) 0) (res/Ok (dc/dsp-copy x)) (err-v e)))
+      ((res/Ok pl) (finite-or-err (poly-chunk pl x 0 (poly-n-out pl))))))
+
+  ;; Half length (in multiples of max(up, down)) and Kaiser beta of the default high-quality prototype: image and
+  ;; alias rejection keeps a 44.1 kHz -> 48 kHz sine above 140 dB SNR (scipy's defaults reach about 64 dB).
+  (def- hq-half () -> i64 32)
+
+  ;; Kaiser shape of the default high-quality prototype.
+  (def- hq-beta () -> f64 14.0)
+
+  ;; High-quality polyphase resampling of x by up/down under lim: Kaiser(14) windowed-sinc prototype with
+  ;; 32 * max(up, down) taps per side after gcd reduction, cutoff at the lower Nyquist, zero padding at the edges.
+  (def dsp-resample-poly-lim ((x f64-vec) (up i64) (down i64) (lim dc/DspLimits)) -> (res/Result f64-vec str)
+    (resample-run x up down (hq-half) (hq-beta) lim))
+
+  ;; High-quality polyphase resampling under the default limits (e.g. 160/147 for 44.1 kHz -> 48 kHz, 3/1 for
+  ;; 16 kHz -> 48 kHz); equals scipy.signal.resample_poly with the same Kaiser(14) prototype as window.
+  (def dsp-resample-poly ((x f64-vec) (up i64) (down i64)) -> (res/Result f64-vec str)
+    (resample-run x up down (hq-half) (hq-beta) (dc/dsp-default-limits)))
+
+  ;; Resampling exactly like scipy.signal.resample_poly(x, up, down) with its defaults (Kaiser beta 5, half length
+  ;; 10 * max(up, down), zero padding).
+  (def dsp-resample-poly-scipy ((x f64-vec) (up i64) (down i64)) -> (res/Result f64-vec str)
+    (resample-run x up down 10 5.0 (dc/dsp-default-limits)))
+
+  ;; Polyphase resampling with a custom Kaiser prototype (half length half-mult * max factor, shape beta in [0, 100]).
+  (def dsp-resample-poly-kaiser ((x f64-vec) (up i64) (down i64) (half-mult i64) (beta f64)) -> (res/Result f64-vec str)
+    (if (and (dc/dsp-finite-p beta) (not (f64< beta 0.0)) (not (f64> beta 100.0)))
+      (resample-run x up down half-mult beta (dc/dsp-default-limits))
+      (err-v "dsp: kaiser beta must be in [0, 100]")))
+
+  ;; Copies chunk outputs into dst at their offsets.
+  (def- concat-chunks ((parts (vec f64-vec)) (i i64) (n i64) (dst !f64-vec) (off i64)) -> !f64-vec
+    (if (fx>= i n)
+      dst
+      (let ((p (vec-ref parts i)))
+        (concat-chunks parts (fx+ i 1) n (dc/dsp-copy-into p 0 dst off 0 (f64-vec-len p)) (fx+ off (f64-vec-len p))))))
+
+  ;; (start . count) ranges splitting total outputs into k nearly equal chunks.
+  (def- chunk-ranges ((i i64) (k i64) (total i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= i k)
+      (apply vec (reverse acc))
+      (let ((s0 (fx/ (fx* i total) k)) (s1 (fx/ (fx* (fx+ i 1) total) k)))
+        (chunk-ranges (fx+ i 1) k total (cons (cons s0 (fx- s1 s0)) acc)))))
+
+  ;; High-quality resampling on up to threads cores (1..256) via pmap-vec; bit-identical to dsp-resample-poly.
+  (def dsp-resample-poly-par ((x f64-vec) (up i64) (down i64) (threads i64)) -> (res/Result f64-vec str)
+    (match (resample-setup x up down (hq-half) (hq-beta) (dc/dsp-default-limits))
+      ((res/Err e) (if (fx= (len e) 0) (res/Ok (dc/dsp-copy x)) (err-v e)))
+      ((res/Ok pl)
+       (let* ((n (poly-n-out pl))
+              (k (cond ((fx< threads 1) 1) ((fx> threads 256) 256) ((fx< n (fx* 4096 threads)) (if (fx< n 4096) 1 (fx/ n 4096))) (t threads))))
+         (if (fx<= k 1)
+           (finite-or-err (poly-chunk pl x 0 n))
+           (let ((parts (pmap-vec (lambda ((rg (pair i64 i64))) -> f64-vec (poly-chunk pl x (car rg) (cdr rg)))
+                                  (chunk-ranges 0 k n nil))))
+             (finite-or-err (concat-chunks parts 0 k (f64-vec-make n 0.0) 0)))))))))

@@ -5,7 +5,7 @@ import PrivacyPolicyExtracted
   (Init-only Lean 4.36.0, 0 sorry, 0 admit, 0 native_decide, 0 custom axioms).
 
   Theorems P1-P9 are proved directly over the actual executable Alien functions in
-  `lib/exp/privacy/policy.aln`, mechanically extracted by `build/alien-lean` into
+  `lib/privacy/policy.aln`, mechanically extracted by `build/alien-lean` into
   `bench/verify/privacy/PrivacyPolicyExtracted.lean`:
     - P1: Owner-only (`vis = 2`) requires `viewer_id = owner_id` and `1 <= viewer_id <= 2^52 - 1`.
     - P2: Owner-only unconditionally blocks unauthenticated / guest viewers (`viewer_id <= 0`).
@@ -64,51 +64,51 @@ private theorem wrapRoleMax : aFxWrap 1073741823 = 1073741823 := rfl
 private theorem wrapIdMax : aFxWrap 4503599627370495 = 4503599627370495 := rfl
 
 /-- Convenience alias for the extracted typed per-field read decision. -/
-abbrev fieldAllowed := exp_privacy_policy_privacy_field_allowed_core_typed
+abbrev fieldAllowed := privacy_policy_privacy_field_allowed_core_typed
 /-- Convenience alias for the extracted typed public-sink gate. -/
-abbrev publicSinkAllowed := exp_privacy_policy_privacy_public_sink_allowed_core_typed
+abbrev publicSinkAllowed := privacy_policy_privacy_public_sink_allowed_core_typed
 /-- Convenience alias for the extracted typed shared-export gate. -/
-abbrev sharedExportAllowed := exp_privacy_policy_privacy_shared_export_allowed_core_typed
+abbrev sharedExportAllowed := privacy_policy_privacy_shared_export_allowed_core_typed
 
 /-- Helper: `valid_id_p_typed` on fix61 implies `1 <= id <= 4503599627370495`. -/
 private theorem valid_id_bounds {id : Int} (hf : inFix61 id)
-    (h : exp_privacy_policy_privacy_valid_id_p_typed id = true) :
+    (h : privacy_policy_privacy_valid_id_p_typed id = true) :
     1 ≤ id ∧ id ≤ 4503599627370495 := by
-  simp only [exp_privacy_policy_privacy_valid_id_p_typed, aFxWrap_eq_self hf, wrap1, wrapIdMax,
+  simp only [privacy_policy_privacy_valid_id_p_typed, aFxWrap_eq_self hf, wrap1, wrapIdMax,
     Bool.and_eq_true, decide_eq_true_eq] at h
   omega
 
 /-- Helper: `valid_purp_mask_p_typed` on fix61 implies `0 <= m <= 63`. -/
 private theorem valid_purp_bounds {m : Int} (hf : inFix61 m)
-    (h : exp_privacy_policy_privacy_valid_purp_mask_p_typed m = true) :
+    (h : privacy_policy_privacy_valid_purp_mask_p_typed m = true) :
     0 ≤ m ∧ m ≤ 63 := by
-  simp only [exp_privacy_policy_privacy_valid_purp_mask_p_typed, aFxWrap_eq_self hf, wrap0, wrap63,
+  simp only [privacy_policy_privacy_valid_purp_mask_p_typed, aFxWrap_eq_self hf, wrap0, wrap63,
     Bool.and_eq_true, decide_eq_true_eq] at h
   omega
 
 /-- Helper: `valid_role_mask_p_typed` on fix61 implies `0 <= m <= 1073741823`. -/
 private theorem valid_role_bounds {m : Int} (hf : inFix61 m)
-    (h : exp_privacy_policy_privacy_valid_role_mask_p_typed m = true) :
+    (h : privacy_policy_privacy_valid_role_mask_p_typed m = true) :
     0 ≤ m ∧ m ≤ 1073741823 := by
-  simp only [exp_privacy_policy_privacy_valid_role_mask_p_typed, aFxWrap_eq_self hf, wrap0, wrapRoleMax,
+  simp only [privacy_policy_privacy_valid_role_mask_p_typed, aFxWrap_eq_self hf, wrap0, wrapRoleMax,
     Bool.and_eq_true, decide_eq_true_eq] at h
   omega
 
 /-- Helper: `single_purpose_p_typed` on fix61 implies `p ∈ {1, 2, 4, 8, 16, 32}`. -/
 private theorem single_purpose_vals {p : Int} (hf : inFix61 p)
-    (h : exp_privacy_policy_privacy_single_purpose_p_typed p = true) :
+    (h : privacy_policy_privacy_single_purpose_p_typed p = true) :
     p = 1 ∨ p = 2 ∨ p = 4 ∨ p = 8 ∨ p = 16 ∨ p = 32 := by
-  simp only [exp_privacy_policy_privacy_single_purpose_p_typed, aFxWrap_eq_self hf,
+  simp only [privacy_policy_privacy_single_purpose_p_typed, aFxWrap_eq_self hf,
     wrap1, wrap2, wrap4, wrap8, wrap16, wrap32, Bool.or_eq_true, decide_eq_true_eq] at h
   omega
 
 /-- Helper: `fieldAllowed = true` unpacks all three sub-checks. -/
 private theorem fieldAllowed_split {vis ap rr rc vid oid vroles purp cm : Int}
     (h : fieldAllowed vis ap rr rc vid oid vroles purp cm = true) :
-    exp_privacy_policy_privacy_vis_code_ok_typed vis vid oid vroles rr = true ∧
-    exp_privacy_policy_privacy_purpose_ok_typed ap purp = true ∧
-    exp_privacy_policy_privacy_consent_ok_typed rc cm purp = true := by
-  unfold fieldAllowed exp_privacy_policy_privacy_field_allowed_core_typed at h
+    privacy_policy_privacy_vis_code_ok_typed vis vid oid vroles rr = true ∧
+    privacy_policy_privacy_purpose_ok_typed ap purp = true ∧
+    privacy_policy_privacy_consent_ok_typed rc cm purp = true := by
+  unfold fieldAllowed privacy_policy_privacy_field_allowed_core_typed at h
   split at h
   · split at h
     · exact ⟨by assumption, by assumption, h⟩
@@ -117,16 +117,16 @@ private theorem fieldAllowed_split {vis ap rr rc vid oid vroles purp cm : Int}
 
 /-- Helper: `vis_code_ok_typed = true` implies both role-mask checks passed. -/
 private theorem vis_roles_bools {vis vid oid vroles rr : Int}
-    (h : exp_privacy_policy_privacy_vis_code_ok_typed vis vid oid vroles rr = true) :
-    exp_privacy_policy_privacy_valid_role_mask_p_typed vroles = true ∧
-    exp_privacy_policy_privacy_valid_role_mask_p_typed rr = true := by
-  unfold exp_privacy_policy_privacy_vis_code_ok_typed at h
-  cases h1 : exp_privacy_policy_privacy_valid_role_mask_p_typed vroles with
+    (h : privacy_policy_privacy_vis_code_ok_typed vis vid oid vroles rr = true) :
+    privacy_policy_privacy_valid_role_mask_p_typed vroles = true ∧
+    privacy_policy_privacy_valid_role_mask_p_typed rr = true := by
+  unfold privacy_policy_privacy_vis_code_ok_typed at h
+  cases h1 : privacy_policy_privacy_valid_role_mask_p_typed vroles with
   | false =>
     rw [h1] at h
     simp only [Bool.false_eq_true, ↓reduceDIte, Bool.not_false] at h
   | true =>
-    cases h2 : exp_privacy_policy_privacy_valid_role_mask_p_typed rr with
+    cases h2 : privacy_policy_privacy_valid_role_mask_p_typed rr with
     | false =>
       rw [h1, h2] at h
       simp only [↓reduceDIte, Bool.not_false] at h
@@ -135,17 +135,17 @@ private theorem vis_roles_bools {vis vid oid vroles rr : Int}
 
 /-- Helper: `consent_ok_typed = true` unpacks valid `purp`, valid `cm`, and `rc ∈ {0, 1}`. -/
 private theorem consent_pre_bools {rc cm purp : Int}
-    (h : exp_privacy_policy_privacy_consent_ok_typed rc cm purp = true) :
-    exp_privacy_policy_privacy_single_purpose_p_typed purp = true ∧
-    exp_privacy_policy_privacy_valid_purp_mask_p_typed cm = true ∧
+    (h : privacy_policy_privacy_consent_ok_typed rc cm purp = true) :
+    privacy_policy_privacy_single_purpose_p_typed purp = true ∧
+    privacy_policy_privacy_valid_purp_mask_p_typed cm = true ∧
     (decide (aFxWrap rc = aFxWrap 0) || decide (aFxWrap rc = aFxWrap 1)) = true := by
-  unfold exp_privacy_policy_privacy_consent_ok_typed at h
-  cases hsp : exp_privacy_policy_privacy_single_purpose_p_typed purp with
+  unfold privacy_policy_privacy_consent_ok_typed at h
+  cases hsp : privacy_policy_privacy_single_purpose_p_typed purp with
   | false =>
     rw [hsp] at h
     simp only [Bool.false_eq_true, ↓reduceDIte, Bool.not_false] at h
   | true =>
-    cases hcm0 : exp_privacy_policy_privacy_valid_purp_mask_p_typed cm with
+    cases hcm0 : privacy_policy_privacy_valid_purp_mask_p_typed cm with
     | false =>
       rw [hsp, hcm0] at h
       simp only [Bool.false_eq_true, ↓reduceDIte, Bool.not_false] at h
@@ -160,7 +160,7 @@ private theorem consent_pre_bools {rc cm purp : Int}
 /-- Helper: `consent_ok_typed = true` on fix61 yields numeric bounds. -/
 private theorem consent_pre_ok {rc cm purp : Int}
     (hrc : inFix61 rc) (hcm : inFix61 cm) (hpurp : inFix61 purp)
-    (h : exp_privacy_policy_privacy_consent_ok_typed rc cm purp = true) :
+    (h : privacy_policy_privacy_consent_ok_typed rc cm purp = true) :
     (purp = 1 ∨ purp = 2 ∨ purp = 4 ∨ purp = 8 ∨ purp = 16 ∨ purp = 32) ∧
     (0 ≤ cm ∧ cm ≤ 63) ∧ (rc = 0 ∨ rc = 1) := by
   have ⟨hsp, hcm0, hrc0⟩ := consent_pre_bools h
@@ -170,7 +170,7 @@ private theorem consent_pre_ok {rc cm purp : Int}
 /-- Helper: `vis_code_ok_typed = true` on fix61 yields role mask bounds. -/
 private theorem vis_roles_pre_ok {vis vid oid vroles rr : Int}
     (hvr : inFix61 vroles) (hrr : inFix61 rr)
-    (h : exp_privacy_policy_privacy_vis_code_ok_typed vis vid oid vroles rr = true) :
+    (h : privacy_policy_privacy_vis_code_ok_typed vis vid oid vroles rr = true) :
     (0 ≤ vroles ∧ vroles ≤ 1073741823) ∧ (0 ≤ rr ∧ rr ≤ 1073741823) := by
   have ⟨h1, h2⟩ := vis_roles_bools h
   exact ⟨valid_role_bounds hvr h1, valid_role_bounds hrr h2⟩
@@ -189,14 +189,14 @@ theorem P1_owner_only_requires_owner
     vid = oid ∧ 1 ≤ vid ∧ vid ≤ 4503599627370495 := by
   have hvis := (fieldAllowed_split h).1
   have ⟨hr1, hr2⟩ := vis_roles_bools hvis
-  unfold exp_privacy_policy_privacy_vis_code_ok_typed at hvis
+  unfold privacy_policy_privacy_vis_code_ok_typed at hvis
   rw [hr1, hr2] at hvis
   simp only [↓reduceDIte, Bool.not_true, Bool.false_eq_true, wrap2, wrap0, wrap1,
     show ¬((2 : Int) = 0) by decide, show ¬((2 : Int) = 1) by decide] at hvis
-  cases hv1 : exp_privacy_policy_privacy_valid_id_p_typed vid with
+  cases hv1 : privacy_policy_privacy_valid_id_p_typed vid with
   | false => rw [hv1] at hvis; simp only [Bool.false_eq_true, ↓reduceDIte] at hvis
   | true =>
-    cases ho1 : exp_privacy_policy_privacy_valid_id_p_typed oid with
+    cases ho1 : privacy_policy_privacy_valid_id_p_typed oid with
     | false => rw [hv1, ho1] at hvis; simp only [Bool.false_eq_true, ↓reduceDIte] at hvis
     | true =>
       rw [hv1, ho1] at hvis
@@ -217,11 +217,11 @@ theorem P2_owner_only_blocks_guest
   | true =>
     have hvis := (fieldAllowed_split h).1
     have ⟨hr1, hr2⟩ := vis_roles_bools hvis
-    unfold exp_privacy_policy_privacy_vis_code_ok_typed at hvis
+    unfold privacy_policy_privacy_vis_code_ok_typed at hvis
     rw [hr1, hr2] at hvis
     simp only [↓reduceDIte, Bool.not_true, Bool.false_eq_true, wrap2, wrap0, wrap1,
       show ¬((2 : Int) = 0) by decide, show ¬((2 : Int) = 1) by decide] at hvis
-    cases hv1 : exp_privacy_policy_privacy_valid_id_p_typed vid with
+    cases hv1 : privacy_policy_privacy_valid_id_p_typed vid with
     | false => rw [hv1] at hvis; simp only [Bool.false_eq_true, ↓reduceDIte] at hvis
     | true =>
       have hbv := valid_id_bounds hvid hv1
@@ -250,7 +250,7 @@ theorem P3_owner_only_blocks_non_owner
 /-- P4a: Owner-only (`vis = 2`) NEVER passes `publicSinkAllowed` (public views, public Sync). -/
 theorem P4_owner_only_never_public_sink (ap rc purp cm : Int) :
     publicSinkAllowed 2 ap rc purp cm = false := by
-  unfold publicSinkAllowed exp_privacy_policy_privacy_public_sink_allowed_core_typed
+  unfold publicSinkAllowed privacy_policy_privacy_public_sink_allowed_core_typed
   simp only [wrap2, wrap0, show ¬((2 : Int) = 0) by decide, ↓reduceDIte]
 
 #print axioms P4_owner_only_never_public_sink
@@ -259,7 +259,7 @@ theorem P4_owner_only_never_public_sink (ap rc purp cm : Int) :
 theorem P4_restricted_vis_never_shared_export
     (vis ap rc purp cm : Int) (hvis : inFix61 vis) (hge : vis ≥ 2) :
     sharedExportAllowed vis ap rc purp cm = false := by
-  unfold sharedExportAllowed exp_privacy_policy_privacy_shared_export_allowed_core_typed
+  unfold sharedExportAllowed privacy_policy_privacy_shared_export_allowed_core_typed
   split
   · rename_i hc
     simp only [aFxWrap_eq_self hvis, wrap0, wrap1, Bool.or_eq_true, decide_eq_true_eq] at hc
@@ -289,7 +289,7 @@ theorem P5_purpose_soundness
     (0 ≤ ap ∧ ap ≤ 63) ∧
     aFxAndInt ap purp = purp := by
   have hp := (fieldAllowed_split h).2.1
-  unfold exp_privacy_policy_privacy_purpose_ok_typed at hp
+  unfold privacy_policy_privacy_purpose_ok_typed at hp
   split at hp
   · split at hp
     · rename_i hmask hsp
@@ -311,7 +311,7 @@ theorem P6_consent_soundness
   have hc := (fieldAllowed_split h).2.2
   have ⟨hsp, hcm0, hrc0⟩ := consent_pre_bools hc
   have hcmb := valid_purp_bounds hcm hcm0
-  unfold exp_privacy_policy_privacy_consent_ok_typed at hc
+  unfold privacy_policy_privacy_consent_ok_typed at hc
   rw [hsp, hcm0, hrc0] at hc
   simp only [↓reduceDIte, Bool.not_true, Bool.false_eq_true] at hc
   split at hc
@@ -338,7 +338,7 @@ theorem P7a_field_invalid_vis
   | true =>
     have hv := (fieldAllowed_split h).1
     have ⟨hr1, hr2⟩ := vis_roles_bools hv
-    unfold exp_privacy_policy_privacy_vis_code_ok_typed at hv
+    unfold privacy_policy_privacy_vis_code_ok_typed at hv
     rw [hr1, hr2] at hv
     simp only [↓reduceDIte, Bool.not_true, Bool.false_eq_true] at hv
     rw [aFxWrap_eq_self hvis, wrap0, wrap1, wrap2, wrap3, wrap4] at hv
@@ -384,13 +384,13 @@ theorem P7c_public_sink_invalid
   cases h : publicSinkAllowed vis ap rc purp cm with
   | false => rfl
   | true =>
-    unfold publicSinkAllowed exp_privacy_policy_privacy_public_sink_allowed_core_typed at h
+    unfold publicSinkAllowed privacy_policy_privacy_public_sink_allowed_core_typed at h
     rw [aFxWrap_eq_self hvis, wrap0] at h
     split at h
     · rename_i hv0
       split at h
       · rename_i hp
-        unfold exp_privacy_policy_privacy_purpose_ok_typed at hp
+        unfold privacy_policy_privacy_purpose_ok_typed at hp
         split at hp
         · split at hp
           · rename_i hmask hsp
@@ -415,14 +415,14 @@ theorem P7d_shared_export_invalid
   cases h : sharedExportAllowed vis ap rc purp cm with
   | false => rfl
   | true =>
-    unfold sharedExportAllowed exp_privacy_policy_privacy_shared_export_allowed_core_typed at h
+    unfold sharedExportAllowed privacy_policy_privacy_shared_export_allowed_core_typed at h
     rw [aFxWrap_eq_self hvis, wrap0, wrap1] at h
     split at h
     · rename_i hv01
       simp only [Bool.or_eq_true, decide_eq_true_eq] at hv01
       split at h
       · rename_i hp
-        unfold exp_privacy_policy_privacy_purpose_ok_typed at hp
+        unfold privacy_policy_privacy_purpose_ok_typed at hp
         split at hp
         · split at hp
           · rename_i hmask hsp
@@ -455,7 +455,7 @@ theorem P8_role_strictness
   have ⟨hr1, hr2⟩ := vis_roles_bools hv
   have hrb1 := valid_role_bounds hvr hr1
   have hrb2 := valid_role_bounds hrr hr2
-  unfold exp_privacy_policy_privacy_vis_code_ok_typed at hv
+  unfold privacy_policy_privacy_vis_code_ok_typed at hv
   rw [hr1, hr2] at hv
   simp only [↓reduceDIte, Bool.not_true, Bool.false_eq_true, wrap4, wrap0, wrap1, wrap2, wrap3,
     show ¬((4 : Int) = 0) by decide, show ¬((4 : Int) = 1) by decide,
@@ -474,9 +474,9 @@ theorem P8_role_strictness
     `fieldAllowed` is `false` for all viewers/owners/roles/consents. -/
 theorem cert_purpose_absent_read
     (vis ap rr rc vid oid vroles purp cm : Int)
-    (hno : exp_privacy_policy_privacy_purpose_ok_typed ap purp = false) :
+    (hno : privacy_policy_privacy_purpose_ok_typed ap purp = false) :
     fieldAllowed vis ap rr rc vid oid vroles purp cm = false := by
-  unfold fieldAllowed exp_privacy_policy_privacy_field_allowed_core_typed
+  unfold fieldAllowed privacy_policy_privacy_field_allowed_core_typed
   rw [hno]
   split <;> rfl
 
@@ -486,9 +486,9 @@ theorem cert_purpose_absent_read
     `sharedExportAllowed` is `false` for all consent masks. -/
 theorem cert_purpose_absent_shared
     (vis ap rc purp cm : Int)
-    (hno : exp_privacy_policy_privacy_purpose_ok_typed ap purp = false) :
+    (hno : privacy_policy_privacy_purpose_ok_typed ap purp = false) :
     sharedExportAllowed vis ap rc purp cm = false := by
-  unfold sharedExportAllowed exp_privacy_policy_privacy_shared_export_allowed_core_typed
+  unfold sharedExportAllowed privacy_policy_privacy_shared_export_allowed_core_typed
   rw [hno]
   split <;> rfl
 
@@ -516,17 +516,17 @@ private theorem aProperList_isList {v : AVal} (h : aProperList v) : aIsList v = 
   | pair _ _ => rfl
   | _ => cases h
 
-/-- Helper: `exp_privacy_policy_privacy_filter_field_pairs` always returns a shallow list on proper lists. -/
+/-- Helper: `privacy_policy_privacy_filter_field_pairs` always returns a shallow list on proper lists. -/
 private theorem filter_pairs_isList [AValModel]
     (fuel : Nat) (rules pairs vid oid vroles purp cm : AVal)
     (hr : aIsList rules = true) (hp : aProperList pairs)
     (h1 : aIn61 vid = true) (h2 : aIn61 oid = true) (h3 : aIn61 vroles = true)
     (h4 : aIn61 purp = true) (h5 : aIn61 cm = true) :
-    aIsList (exp_privacy_policy_privacy_filter_field_pairs fuel rules pairs vid oid vroles purp cm) = true := by
+    aIsList (privacy_policy_privacy_filter_field_pairs fuel rules pairs vid oid vroles purp cm) = true := by
   induction fuel generalizing pairs with
   | zero => rfl
   | succ f ih =>
-    unfold exp_privacy_policy_privacy_filter_field_pairs
+    unfold privacy_policy_privacy_filter_field_pairs
     have hpl : aIsList pairs = true := aProperList_isList hp
     simp only [hr, hpl, h1, h2, h3, h4, h5, aGuardTy, aGuard, ↓reduceIte]
     cases pairs with
@@ -540,7 +540,7 @@ private theorem filter_pairs_isList [AValModel]
       have hcar : aCar (hd.pair tl) = hd := rfl
       have hcdr : aCdr (hd.pair tl) = tl := rfl
       rw [hcar, hcdr]
-      by_cases hallow : aTruth (exp_privacy_policy_rule_enc_allows_key f rules (aCar hd) vid oid vroles purp cm) = true
+      by_cases hallow : aTruth (privacy_policy_rule_enc_allows_key f rules (aCar hd) vid oid vroles purp cm) = true
       · simp only [hallow, ↓reduceIte, aCons, aIsList]
       · simp only [hallow, Bool.false_eq_true, ↓reduceIte, hrest]
     | _ => cases hp
@@ -553,13 +553,13 @@ theorem P9_projection_soundness [AValModel]
     (hr : aIsList rules = true) (hp : aProperList pairs)
     (h1 : aIn61 vid = true) (h2 : aIn61 oid = true) (h3 : aIn61 vroles = true)
     (h4 : aIn61 purp = true) (h5 : aIn61 cm = true)
-    (hmem : aListMem x (exp_privacy_policy_privacy_filter_field_pairs fuel rules pairs vid oid vroles purp cm)) :
-    ∃ f', aTruth (exp_privacy_policy_rule_enc_allows_key f' rules (aCar x) vid oid vroles purp cm) = true := by
+    (hmem : aListMem x (privacy_policy_privacy_filter_field_pairs fuel rules pairs vid oid vroles purp cm)) :
+    ∃ f', aTruth (privacy_policy_rule_enc_allows_key f' rules (aCar x) vid oid vroles purp cm) = true := by
   induction fuel generalizing pairs with
   | zero =>
-    simp only [exp_privacy_policy_privacy_filter_field_pairs, aListMem] at hmem
+    simp only [privacy_policy_privacy_filter_field_pairs, aListMem] at hmem
   | succ f ih =>
-    unfold exp_privacy_policy_privacy_filter_field_pairs at hmem
+    unfold privacy_policy_privacy_filter_field_pairs at hmem
     have hpl : aIsList pairs = true := aProperList_isList hp
     simp only [hr, hpl, h1, h2, h3, h4, h5, aGuardTy, aGuard, ↓reduceIte] at hmem
     cases pairs with
@@ -573,7 +573,7 @@ theorem P9_projection_soundness [AValModel]
       have hcar : aCar (hd.pair tl) = hd := rfl
       have hcdr : aCdr (hd.pair tl) = tl := rfl
       rw [hcar, hcdr] at hmem
-      by_cases hallow : aTruth (exp_privacy_policy_rule_enc_allows_key f rules (aCar hd) vid oid vroles purp cm) = true
+      by_cases hallow : aTruth (privacy_policy_rule_enc_allows_key f rules (aCar hd) vid oid vroles purp cm) = true
       · simp only [hallow, ↓reduceIte, aCons, aIsList, aListMem] at hmem
         cases hmem with
         | inl hx =>
@@ -600,7 +600,7 @@ private theorem inFix61_aIsFix {x : Int} (h : inFix61 x) : aIsFix x = true := by
 
 /-- P9b (End-to-End AVal Bridge to Owner-Only Isolation): For any encoded owner-only rule
     `(k . (2 . (ap . (rr . rc))))` at the head of `rules`, if the mechanically extracted
-    `exp_privacy_policy_rule_enc_allows_key` returns truthy on fix61 integer `AVal.int` inputs,
+    `privacy_policy_rule_enc_allows_key` returns truthy on fix61 integer `AVal.int` inputs,
     then `vid = oid` AND `1 <= vid <= 2^52 - 1`. Combined with `P9_projection_soundness`, this
     bridges the extracted list-projection filter directly to `P1_owner_only_requires_owner`. -/
 theorem P9b_rule_enc_owner_only_requires_owner [AValModel]
@@ -608,7 +608,7 @@ theorem P9b_rule_enc_owner_only_requires_owner [AValModel]
     (hap : inFix61 ap) (hrr : inFix61 rr) (hrc : inFix61 rc)
     (hvid : inFix61 vid) (hoid : inFix61 oid) (hvr : inFix61 vroles)
     (hpurp : inFix61 purp) (hcm : inFix61 cm)
-    (h : aTruth (exp_privacy_policy_rule_enc_allows_key (fuel + 1)
+    (h : aTruth (privacy_policy_rule_enc_allows_key (fuel + 1)
           (AVal.pair (AVal.pair (AVal.str k)
             (AVal.pair (AVal.int 2) (AVal.pair (AVal.int ap) (AVal.pair (AVal.int rr) (AVal.int rc))))) rest)
           (AVal.str k) (AVal.int vid) (AVal.int oid) (AVal.int vroles) (AVal.int purp) (AVal.int cm)) = true) :
@@ -627,16 +627,16 @@ theorem P9b_rule_enc_owner_only_requires_owner [AValModel]
     intro c t ht; cases c with | false => simp [aTruth] at ht | true => exact ⟨rfl, by simpa using ht⟩
   have hIfNilL : ∀ {c : Bool} {e : AVal}, aTruth (if c = true then AVal.nil else e) = true → c = false ∧ aTruth e = true := by
     intro c e ht; cases c with | true => simp [aTruth] at ht | false => exact ⟨rfl, by simpa using ht⟩
-  unfold exp_privacy_policy_rule_enc_allows_key at h
+  unfold privacy_policy_rule_enc_allows_key at h
   have hnull_f : aTruth AVal.nil = false := rfl
   have heq_k : aTruth (aEqual (AVal.str k) (AVal.str k)) = true := by
     simp [aEqual, aValEq, aTruth, aTrue]
   simp only [aIsList, aIsStr, hi_vid, hi_oid, hi_vr, hi_purp, hi_cm, aGuardTy, aGuard,
     aNull, aCar, aCdr, hnull_f, heq_k, Bool.false_eq_true, ↓reduceIte] at h
-  unfold exp_privacy_policy_privacy_field_allowed_core at h
+  unfold privacy_policy_privacy_field_allowed_core at h
   simp only [hi2, hi_ap, hi_rr, hi_rc, hi_vid, hi_oid, hi_vr, hi_purp, hi_cm, aGuard, ↓reduceIte] at h
   have hvis_t := (hIfNil h).1
-  unfold exp_privacy_policy_privacy_vis_code_ok at hvis_t
+  unfold privacy_policy_privacy_vis_code_ok at hvis_t
   have h20 : aTruth (aFxEq (AVal.int 2) (AVal.int 0)) = false := by decide
   have h21 : aTruth (aFxEq (AVal.int 2) (AVal.int 1)) = false := by decide
   have h22 : aTruth (aFxEq (AVal.int 2) (AVal.int 2)) = true := by decide
@@ -644,7 +644,7 @@ theorem P9b_rule_enc_owner_only_requires_owner [AValModel]
   have hstep1 := (hIfNilL hvis_t).2
   have ⟨hv, hstep2⟩ := hIfNil hstep1
   have ⟨_, heq_vo⟩ := hIfNil hstep2
-  unfold exp_privacy_policy_privacy_valid_id_p at hv
+  unfold privacy_policy_privacy_valid_id_p at hv
   simp only [hi_vid, aGuard, ↓reduceIte] at hv
   have ⟨hge1, hleM⟩ := hIfNil hv
   have hfx_v := inFix61_aIsFix hvid

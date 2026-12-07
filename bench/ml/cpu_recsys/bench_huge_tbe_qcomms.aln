@@ -7,14 +7,14 @@
 ;;;   (c) 4-worker TCP QComms AllToAllv (f32 vs bf16 vs f16 vs row-wise int8): exact wire byte
 ;;;       reduction, latency speedup, and numerical accuracy (max abs err & cosine similarity)
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.runtime :as rt)
-(import exp.ml.dist :as dist)
-(import exp.ml.dyn_emb :as de)
-(import exp.ml.dyn_emb_rt :as dert)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.runtime :as rt)
+(import ml.dist :as dist)
+(import ml.dyn_emb :as de)
+(import ml.dyn_emb_rt :as dert)
 
 ;; Unwraps (ok . v) or aborts with a descriptive error.
 (def must-ok (name res)

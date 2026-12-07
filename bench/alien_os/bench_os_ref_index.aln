@@ -1,14 +1,14 @@
 #!/usr/bin/env alien-run
-;;; bench/alien_os/bench_os_ref_index.aln -- Pinned before/after benchmark for exp.os_ref W6-B index
+;;; bench/alien_os/bench_os_ref_index.aln -- Pinned before/after benchmark for os_ref W6-B index
 ;;; Extracts pre-index baseline from git history into a temp staging dir (zero duplicated baseline in
 ;;; git), builds separate -O2 native binaries for base and candidate, runs interleaved pinned rounds
 ;;; with checksum verification, and reports median ns/op and speedup across all five workloads.
 ;;; Default base 12edc5a6a is the pre-index kernel; candidate defaults to the current lib tree.
 
-(import exp.bench :as b)
-(import exp.sh :as sh)
-(import exp.sjson :as json)
-(import exp.str :as s)
+(import bench :as b)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as s)
 (export xa-cli-main)
 
 ;; Run a bounded external command and return stdout, aborting on failure.
@@ -33,7 +33,7 @@
     (progn (copy-file (cat src-exp "/" (car names)) (cat dst-exp "/" (car names)))
            (copy-fixed src-exp dst-exp (cdr names)))))
 
-;; Copy all candidate `os_ref*.aln` modules into `dst-exp`.
+;; Copy all candidate `os_ref*.aln` modules into `dst-lib`.
 (def- copy-os-ref ((paths (list str)) (dst-exp str)) -> nil (!fs-ro !fs)
   (if (null paths) nil
     (let* ((p (s/trim (car paths))) (bn (base-name p)))
@@ -41,11 +41,19 @@
         (copy-file p (cat dst-exp "/" bn)))
       (copy-os-ref (cdr paths) dst-exp))))
 
-;; Load a baseline file from `--base-lib` or `git show <base-rev>:lib/exp/<name>`.
+;; Strip legacy `exp.` module/import prefixes from historical git revisions before the lib/ flatten.
+(def- strip-legacy-exp ((src str)) -> str
+  (s/replace-all (s/replace-all src "(module exp." "(module ") "(import exp." "(import "))
+
+;; Load a baseline file from `--base-lib` or `git show <base-rev>:lib/<name>` (falling back to historical `lib/exp/`).
 (def- load-base-src ((base-rev str) (base-lib str) (name str)) -> str (!fs-ro !exec)
-  (if (not (equal base-lib ""))
-    (read-file (cat base-lib "/exp/" name))
-    (run 30 (list "git" "show" (cat base-rev ":lib/exp/" name)))))
+  (strip-legacy-exp
+    (if (not (equal base-lib ""))
+      (let ((p (cat base-lib "/" name)))
+        (read-file (if (sh/file-p p) p (cat base-lib "/exp/" name))))
+      (let ((r (sh/exec-timeout 30 nil (list "git" "show" (cat base-rev ":lib/" name)) nil)))
+        (if (fx= (at r 0) 0) (at r 1)
+          (run 30 (list "git" "show" (cat base-rev ":lib/exp/" name))))))))
 
 ;; Emit the tiny main wrapper calling `bench_os_ref_index_core/run-bench-cli`.
 (def- bench-main-src ((is-base bool)) -> str
@@ -56,18 +64,17 @@
 
 ;; Build one isolated `-O2` benchmark binary in `arm-dir` (`is-base` selects git/base-lib vs cand-lib).
 (def- build-arm ((arm-dir str) (is-base bool) (opts (map str any))) -> str (!fs-ro !fs !exec !io)
-  (let* ((lib-dir (cat arm-dir "/lib")) (exp-dir (cat lib-dir "/exp"))
-         (cand-exp (cat (get opts "cand_lib") "/exp"))
+  (let* ((lib-dir (cat arm-dir "/lib")) (cand-lib (get opts "cand_lib"))
          (main-src (cat arm-dir "/bench_main.aln")) (out-bin (cat arm-dir "/bench_bin")))
-    (if (not (sh/mkdir-p exp-dir)) (error (cat "failed to create " exp-dir)))
-    (copy-fixed cand-exp exp-dir '("str.aln" "json.aln" "json_scan.aln" "os_sys.aln" "os_vfs.aln"))
+    (if (not (sh/mkdir-p lib-dir)) (error (cat "failed to create " lib-dir)))
+    (copy-fixed cand-lib lib-dir '("str.aln" "json.aln" "json_scan.aln" "os_sys.aln" "os_vfs.aln"))
     (if is-base
       (let ((rev (get opts "base_rev")) (blib (get opts "base_lib")))
-        (write-file (cat exp-dir "/os_ref.aln") (load-base-src rev blib "os_ref.aln"))
-        (write-file (cat exp-dir "/os_ref_ipc.aln") (load-base-src rev blib "os_ref_ipc.aln"))
-        (write-file (cat exp-dir "/os_ref_life.aln") (load-base-src rev blib "os_ref_life.aln")))
-      (let ((found (s/split-lines (run 15 (list "find" cand-exp "-maxdepth" "1" "-type" "f" "-name" "os_ref*.aln")))))
-        (copy-os-ref found exp-dir)))
+        (write-file (cat lib-dir "/os_ref.aln") (load-base-src rev blib "os_ref.aln"))
+        (write-file (cat lib-dir "/os_ref_ipc.aln") (load-base-src rev blib "os_ref_ipc.aln"))
+        (write-file (cat lib-dir "/os_ref_life.aln") (load-base-src rev blib "os_ref_life.aln")))
+      (let ((found (s/split-lines (run 15 (list "find" cand-lib "-maxdepth" "1" "-type" "f" "-name" "os_ref*.aln")))))
+        (copy-os-ref found lib-dir)))
     (copy-file "bench/alien_os/bench_os_ref_index_core.aln" (cat lib-dir "/bench_os_ref_index_core.aln"))
     (write-file main-src (bench-main-src is-base))
     (let ((clog (run 180 (list "./build/alien" "-O2" "--lib-dir" lib-dir "--file" main-src "--out-elf" out-bin))))
@@ -141,7 +148,7 @@
              (wls (list (cons "steady_derive" 50) (cons "steady_send" 100)
                         (cons "staged_commit" 100) (cons "staged_send_commit" 80)
                         (cons "full_table_mint" 50))))
-        (print (cat "=== exp.os_ref W6-B Index Benchmark (pin=" pin " allowed=" mask " rounds=" (str rounds) ") ==="))
+        (print (cat "=== os_ref W6-B Index Benchmark (pin=" pin " allowed=" mask " rounds=" (str rounds) ") ==="))
         (let* ((rows (measure-suite wls taskset pin b-bin c-bin rounds nil))
                (out-json (get opts "out_json")))
           (if (not (equal out-json ""))

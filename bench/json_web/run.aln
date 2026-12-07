@@ -2,10 +2,10 @@
 ;;; Usage: ./bench/json_web/run.aln CPU SCRATCH [ALIEN_BEFORE|-] [REPS] [WORK,...]
 ;;; Cross-language JSON / JSONL / JSON-RPC / SSE / JWT / SemVer / glob benchmark: every arm is verified against the
 ;;; pinned full SHA-256 of its output before timing, then all arms run interleaved, pinned to one CPU.
-(import exp.bench :as b)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.sjson :as json)
+(import bench :as b)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as json)
 
 (struct Arm (name str) (args (list str)) (version str) (alien bool) (works (list str)))
 (struct Work (name str) (fixture str) (in-hash str) (out-hash str) (sig str))
@@ -203,7 +203,7 @@
            (gold (if (eq (car decoded) 'ok) (cdr decoded) (error "goldens.json is not valid JSON")))
            (ws (load-works gold (if (equal only "") (all-works) (s/split-char only 44)))))
       (checked (append (list (nth 2 tools) "-c" cpu) (list (need "true"))) "CPU affinity")
-      (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../exp_xlang/timer.c")) "wait4 adapter")
+      (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../xlang/timer.c")) "wait4 adapter")
       (checked (list runner "-O2" (cat src "/fixtures.aln") dir) "fixture generation")
       (let* ((as (arms root src dir before)) (start (stdout (checked (list uptime) "uptime")))
              (body (suite ws as dir timer cpu n)) (end (stdout (checked (list uptime) "uptime")))

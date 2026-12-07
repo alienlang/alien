@@ -1,6 +1,6 @@
 #ifndef ALIEN_ML_RT_QDECODE_LOOP_H
 #define ALIEN_ML_RT_QDECODE_LOOP_H
-/* In-daemon greedy decoding over a captured static decode plan (exp.ml.static_plan).
+/* In-daemon greedy decoding over a captured static decode plan (ml.static_plan).
  *
  *   V1 <id> PLAN_DECODE_GREEDY <plan_id> <n_steps> <block_size> <meta_h> <n_kv> <kv_h...> <n_stop> [<stop_id>...]
  *

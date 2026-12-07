@@ -1,6 +1,6 @@
 /*
  * bench/touch/compile/PulseFeedBench.java -- Matched Java pulse_feed
- * implementation for docs/EXP-TOUCH.md §7.2 compile & iteration suite.
+ * implementation for docs/TOUCH.md §7.2 compile & iteration suite.
  * The companion pulse_feed_bench_jni.c compiled with clang -shared -fPIC -O2
  * provides the JNI boundary mirrored across all comparable baselines.
  *

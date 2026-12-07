@@ -3,8 +3,8 @@
 
 /* -------------------------------------------------------------------------
  * FP8-E4M3 compressed latent MLA KV cache, materialized-KV MLA prefill attention, tiled graph all-reduces and
- * tensor-core grouped W4A16 MoE kernels (Wave 6 frontier turbo). lib/exp/ml/deepseek_r1_tp8.aln (DeepSeek-V3 / R1 and
- * Kimi-K2) and lib/exp/ml/llama4_maverick_tp8.aln drive them as opt-in engine modes.
+ * tensor-core grouped W4A16 MoE kernels (Wave 6 frontier turbo). lib/ml/deepseek_r1_tp8.aln (DeepSeek-V3 / R1 and
+ * Kimi-K2) and lib/ml/llama4_maverick_tp8.aln drive them as opt-in engine modes.
  *
  * FP8 latent cache. The MLA cache row [RMSNorm(c_kv) (512) | RoPE(k_pe) (64)] is 1,152 bytes in bf16. The FP8 cache
  * stores the 512 c_kv values as E4M3 codes (OCP "fn": bias 7, subnormals, max 448) with one f32 per-token scale and

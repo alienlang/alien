@@ -1,0 +1,55 @@
+;;; tests/str_mem_test.aln -- Bounds the peak live heap of the str hex codec and replace-all
+;;;
+;;; Each exported case runs one str builder over 8-16 MB: bytes-to-hex of 8 MB (16 MB of hex), hex-to-bytes of
+;;; 16 MB of hex, and replace-all with 8M one-byte hits and with 4M two-byte hits. A case returns STR_MEM_OK when its
+;;; result is exact. tests/run_pkg_test.aln builds this file once per mode and runs every case in its own process
+;;; with --gc-stats, requiring PEAK_LIVE <= 96 MiB: the builders kept a list cell (and for hex a fresh one-byte
+;;; string) per output piece, so the cases peaked at 185-776 MB live (16-48 MB writing into one buffer). main runs
+;;; all cases in one process as a plain functional check. Compile with `--caps none`.
+
+(import str :as s)
+
+;; Repeats string x k times by doubling.
+(def- rep ((x str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) x)
+    ((fx= (fxand k 1) 0) (rep (cat x x) (fxshr k 1)))
+    (t (cat x (rep (cat x x) (fxshr k 1))))))
+
+;; STR_MEM_OK when ok holds, else a failure naming the case.
+(def- verdict ((ok bool) (label str)) -> str
+  (if ok "STR_MEM_OK" (cat "FAIL: " label)))
+
+;; True when x is exactly k copies of the unit u, checked at both ends and its length.
+(def- reps? ((x (? str)) (u str) (k i64)) -> bool
+  (and (stringp x)
+       (let ((n (len u)))
+         (and (fx= (len x) (fx* n k)) (fx> k 0) (string-eq-at x 0 u) (string-eq-at x (fx- (len x) n) u)))))
+
+;; bytes-to-hex encodes 8M bytes "a\xff" pairs as 16 MB of hex.
+(def str-bytes-to-hex () -> str
+  (verdict (reps? (s/bytes-to-hex (rep (cat "a" (bytes-byte 255)) 4000000)) "61ff" 4000000) "bytes-to-hex 8 MB"))
+
+;; hex-to-bytes decodes 16 MB of mixed-case hex back to 8M bytes.
+(def str-hex-to-bytes () -> str
+  (verdict (reps? (s/hex-to-bytes (rep "61Ff" 4000000)) (cat "a" (bytes-byte 255)) 4000000) "hex-to-bytes 16 MB"))
+
+;; replace-all rewrites 8M one-byte hits.
+(def str-replace-bytes () -> str
+  (verdict (reps? (s/replace-all (rep "a" 8000000) "a" "bc") "bc" 8000000) "replace-all 8M one-byte hits"))
+
+;; replace-all rewrites 4M two-byte hits separated by single bytes.
+(def str-replace-words () -> str
+  (verdict (reps? (s/replace-all (rep "xab" 4000000) "ab" "YZ!") "xYZ!" 4000000) "replace-all 4M two-byte hits"))
+
+;; The first failing case's message, or STR_MEM_OK when every case passes.
+(def- run-all ((cases (list (fn () str)))) -> str
+  (if (null cases)
+    "STR_MEM_OK"
+    (let ((res (funcall (car cases))))
+      (if (equal res "STR_MEM_OK") (run-all (cdr cases)) res))))
+
+;; Runs every case in one process (heap bounds are checked per case by tests/run_pkg_test.aln).
+(def main () -> str
+  (run-all (list str-bytes-to-hex str-hex-to-bytes str-replace-bytes str-replace-words)))

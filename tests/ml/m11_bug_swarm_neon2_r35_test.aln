@@ -12,19 +12,19 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_bug_swarm_neon2_r35_test.aln --run main
 ;;;   ALIEN_ML_RT_BIN=/path/to/rt_asan build/alien -O1 --lib-dir lib --file tests/ml/m11_bug_swarm_neon2_r35_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.mixed_precision :as mp)
-(import exp.ml.ann :as ann)
-(import exp.ml.ann_rt :as art)
-(import exp.ml.plan_opt_rt :as popt)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
+(import ml.mixed_precision :as mp)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
+(import ml.plan_opt_rt :as popt)
 
 ;; Unwraps an (ok . v) result or raises a descriptive test failure.
 (def- assert-ok ((label str) (res (pair sym any))) -> any

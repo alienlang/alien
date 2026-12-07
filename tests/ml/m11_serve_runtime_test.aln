@@ -1,4 +1,4 @@
-;;; tests/ml/m11_serve_runtime_test.aln -- Production serving runtime tests (exp.ml.llama3_scheduler)
+;;; tests/ml/m11_serve_runtime_test.aln -- Production serving runtime tests (ml.llama3_scheduler)
 ;;;
 ;;; Run on a CUDA host (sm_80+):
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_serve_runtime_test.aln --run main -- [--require-gpu]
@@ -16,15 +16,15 @@
 ;;;    distribution (chi-squared); no leaked handles or graphs.
 ;;; Prints M11_SERVE_RUNTIME_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_sampling :as cs)
-(import exp.ml.cuda_streams :as streams)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.llama3_scheduler :as sv)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_sampling :as cs)
+(import ml.cuda_streams :as streams)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.llama3_scheduler :as sv)
 
 ;; Unwraps an (ok . v) result or raises a labelled failure.
 (def must (name res)

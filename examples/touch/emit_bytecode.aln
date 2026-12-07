@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-(import exp.touch.bc_emit :as bc)
+(import touch.bc_emit :as bc)
 
 ;; Compile a checked app and write AMBC only after successful validation.
 (def xa-cli-main () -> i64 (!fs !io)

@@ -1,6 +1,6 @@
 # Spatial Pathfinding and Road-Network Routing Benchmark
 
-Pinned, interleaved five-language benchmark comparing Alien (`exp.pathfind`, `-O2`) against C (`gcc -std=c11 -O3 -march=native`), Go (`go build`, `GOMAXPROCS=1`), Node.js (V8), and CPython 3.
+Pinned, interleaved five-language benchmark comparing Alien (`pathfind`, `-O2`) against C (`gcc -std=c11 -O3 -march=native`), Go (`go build`, `GOMAXPROCS=1`), Node.js (V8), and CPython 3.
 
 ## Running
 
@@ -19,7 +19,7 @@ Pass `--cpu N` for an idle logical CPU and an odd `--rounds` between 3 and 11 (d
 | `road_bidir` | 50,000-node (250x200), 199,100-edge directed arterial+local road grid, 200 queries | Bidirectional Dijkstra (`mu <= top_f + top_b`) with full path reconstruction |
 | `road_ch` | Exact same 50,000-node / 199,100-edge road grid and preprocessed CH, 2,000 queries | Bidirectional upward CH query with Stall-on-Demand and iterative shortcut unpacking |
 
-All five arms load identical binary fixtures (`grid.bin`, `road.bin`, `ch.bin`) outside the timed region and reuse generation-stamped search buffers across batch queries. Input I/O and offline CH preprocessing (`exp.pathfind/ch-build`) run outside the query timing window.
+All five arms load identical binary fixtures (`grid.bin`, `road.bin`, `ch.bin`) outside the timed region and reuse generation-stamped search buffers across batch queries. Input I/O and offline CH preprocessing (`pathfind/ch-build`) run outside the query timing window.
 
 ## Reference Results (5 Interleaved Rounds, Pinned Core)
 

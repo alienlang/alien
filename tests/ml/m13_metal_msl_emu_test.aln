@@ -5,8 +5,8 @@
 ;;; denormals and with flush-to-zero (which MSL allows GPUs to use), on hosts without an Apple GPU. When the
 ;;; compiler links trapping UBSan, undefined behavior or a float division by zero also fails the run.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Runs a command under timeout and fails with stdout/stderr diagnostics on nonzero exit.
 (def- checked! ((timer str) (seconds str) (args (list str))) -> str !exec

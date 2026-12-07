@@ -6,28 +6,28 @@
 ;;; Build: build/alien --target wasm32-web -O2 --lib-dir lib --file ... --out-obj alienpic_backend.wasm
 
 (import result :as res)
-(import exp.crypto :as crypto)
-(import exp.json :as json)
-(import exp.db.types :as dbt)
-(import exp.db.store :as dbs)
-(import exp.db.graph :as dbg)
-(import exp.db.wal :as wal)
-(import exp.web.types :as wt)
-(import exp.web.router :as wr)
-(import exp.web.html :as wh)
-(import exp.web.auth :as wa)
-(import exp.web.upload :as wu)
-(import exp.web.sse :as wsse)
+(import crypto :as crypto)
+(import json :as json)
+(import db.types :as dbt)
+(import db.store :as dbs)
+(import db.graph :as dbg)
+(import db.wal :as wal)
+(import web.types :as wt)
+(import web.router :as wr)
+(import web.html :as wh)
+(import web.auth :as wa)
+(import web.upload :as wu)
+(import web.sse :as wsse)
 (import backend_eval :as bev)
 (import backend_aql :as baql)
 
 ;; Fixed 16-byte AlienDB database UUID for the browser playground instance.
 (def- db-uuid () -> str "alienpic-play-01")
 
-;; Demo HS256 JWT signing secret (>= 32 bytes as required by exp.web.auth).
+;; Demo HS256 JWT signing secret (>= 32 bytes as required by web.auth).
 (def- demo-jwt-secret () -> str "alienpic-wasm-playground-hs256-secret-key-v1")
 
-;; Demo HMAC CSRF signing secret (>= 32 bytes as required by exp.web.auth).
+;; Demo HMAC CSRF signing secret (>= 32 bytes as required by web.auth).
 (def- demo-csrf-secret () -> str "alienpic-wasm-playground-csrf-secret-key-v1!")
 
 ;; Maximum incoming request envelope size accepted from the browser host (4 MiB).
@@ -565,7 +565,7 @@
 ;; 5. Individual Route Handlers (Real AlienWeb + AlienDB Operations)
 ;; ---------------------------------------------------------------------------
 
-;; POST /api/auth/session: mint HS256 JWT + HMAC-bound CSRF token via exp.web.auth.
+;; POST /api/auth/session: mint HS256 JWT + HMAC-bound CSRF token via web.auth.
 (def- handle-auth-session ((snap dbs/DbSnap) (g dbg/GraphStore) (cfg bev/BackendCfg)
                            (routes (list bev/UserRoute)) (now-u i64)) -> str
   (let* ((exp-u (fx+ (if (fx> now-u 0) now-u 1796535000) 86400))
@@ -633,7 +633,7 @@
     ((equal (wu/multipartpart-name (car parts)) want) (car parts))
     (t (find-mp-part (cdr parts) want))))
 
-;; POST /api/posts: create a new post via RFC 7578 multipart/form-data (exp.web.upload) or JSON.
+;; POST /api/posts: create a new post via RFC 7578 multipart/form-data (web.upload) or JSON.
 (def- handle-create-post ((eng dbs/DbEngine) (cfg bev/BackendCfg) (routes (list bev/UserRoute))
                           (ct-hdr str) (body-raw str) (user str) (now-u i64)) -> str
   (let* ((snap0 (dbs/dbengine-snap eng))
@@ -825,7 +825,7 @@
                        (wh/h-text (row-str r 3))))))
       (render-comment-lis (cdr xs) (cons li acc)))))
 
-;; GET /p/:id: render XSS-safe SafeHtml SSR permalink page via exp.web.html.
+;; GET /p/:id: render XSS-safe SafeHtml SSR permalink page via web.html.
 (def- handle-ssr-post ((snap dbs/DbSnap) (g dbg/GraphStore) (cfg bev/BackendCfg)
                        (routes (list bev/UserRoute)) (pid-str str)) -> str
   (let* ((pid0 (wt/parse-nonneg-i64-strict pid-str))
@@ -921,7 +921,7 @@
                         ",\"stats\":" (stats-to-json snap g (bev/default-backend-cfg) nil) "}")))
          (write-out out out-buf out-cap))))))
 
-;; Parse and validate edited backend.aln source including exp.web.router route conflict detection.
+;; Parse and validate edited backend.aln source including web.router route conflict detection.
 (def backend-check ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 0) (fx> in-len 65536) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1

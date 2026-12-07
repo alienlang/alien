@@ -68,7 +68,7 @@ override export ALIEN_NO_MACRO_CACHE := 1
 endif
 TMPL_SHARDS := $(addprefix src/xa_air_rt_x64_tmpl_,core.aln num.aln data.aln sys.aln sb.aln par.aln pal.aln)
 TMPL_GEN_SRCS := tests/run_air_m4b_gen_templates.aln tests/air_m4b_gen_templates.aln \
-	lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
+	lib/str.aln lib/cli.aln lib/sh.aln lib/testkit.aln
 COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln ir_asm_enc.aln obj_elf.aln obj_macho.aln obj_coff.aln obj_wasm.aln stdlib.aln stdlib_embed.aln air.aln air_fmt.aln air_verify.aln air_selftest.aln air_lower.aln air_lower_plan.aln air_lower_expr.aln air_lower_mod.aln air_lower_dual.aln air_lower_h2l.aln air_lower_h2l_ops.aln air_lower_h2l_flow.aln air_lower_tvec.aln ffi_abi.aln air_rt.aln air_rt_expand.aln air_rt_core.aln air_rt_core_str.aln air_rt_link.aln air_rt_pal.aln air_rt_pal_ffi.aln air_rt_pal_lib.aln air_rt_pal_win.aln air_rt_w1_num.aln air_rt_w1_num_big.aln air_rt_w1_data.aln air_rt_w1_data_hamt_a.aln air_rt_w1_data_hamt_b.aln air_rt_w1_data_str.aln air_rt_w1_data_pvec.aln air_rt_w1_data_bytes.aln air_rt_w1_data_poly.aln air_rt_w1_data_aead.aln air_rt_w1_sys.aln air_rt_w1_sys_gc.aln air_rt_w1_sys_gc_b.aln air_rt_w1_sys_io.aln air_rt_w1_fd.aln air_rt_w1_uring.aln air_rt_w2_sb.aln air_rt_w2_sb_iso.aln air_rt_w2_par.aln air_rt_w2_par_lock.aln air_rt_w2_par_pool.aln air_rt_w2_par_tcp.aln air_rt_x64_tmpl.aln air_rt_x64_tmpl_core.aln air_rt_x64_tmpl_num.aln air_rt_x64_tmpl_data.aln air_rt_x64_tmpl_sys.aln air_rt_x64_tmpl_sb.aln air_rt_x64_tmpl_par.aln air_rt_x64_tmpl_pal.aln air_opt.aln air_opt_airh.aln air_opt_sroa.aln air_opt_ipa.aln air_opt_airl_a.aln air_opt_licm.aln air_opt_loop.aln air_opt_loop_vec.aln air_opt_loop_slp.aln air_opt_kb.aln air_opt_airl_b.aln air_opt_pwf.aln air_opt_selftest.aln air_ra.aln air_ra_live.aln air_ra_alloc.aln air_ra_emit.aln be_x64.aln be_x64_isel_a.aln be_x64_isel_b.aln be_x64_term.aln be_x64_peep.aln be_x64_opts_a.aln be_x64_opts_b.aln be_x64_api.aln be_x64_selftest_a.aln be_x64_selftest_b.aln be_x64_leaf.aln be_a64.aln be_a64_asm_a.aln be_a64_asm_b.aln be_a64_elf.aln be_a64_abi.aln be_a64_isel_a.aln be_a64_isel_b.aln be_a64_term.aln be_a64_api_a.aln be_a64_api_b.aln be_a64_peep.aln be_a64_prog_a.aln be_a64_prog_b.aln be_a64_selftest_a.aln be_a64_selftest_b.aln be_wasm.aln be_wasm_isel.aln comp_mac.aln comp_mac_struct.aln comp_mac_match.aln comp_mpat.aln comp_mac_expand.aln comp_mac_hygiene.aln comp_mac_module.aln comp_traits.aln comp_traits_mono.aln comp_traits_prepass.aln comp_traits_mp.aln comp_traits_at.aln comp_traits_xu.aln comp_tref.aln comp_trdyn.aln comp_types.aln comp_types_unify.aln comp_types_join.aln comp_types_bipoly.aln comp_types_apply.aln comp_types_chk.aln comp_types_strict.aln comp_o2.aln comp_o2_rewrite.aln comp_o2_fbip.aln comp_o2_noalloc.aln comp_caps.aln comp_caps_check.aln comp_borrow.aln comp_effclaim.aln comp_sym.aln comp_vecn.aln comp_vecn_lin.aln comp_vecn_unify.aln comp_refine.aln comp_refine_ctr.aln comp_rec.aln comp_rec_ty.aln comp_mty.aln comp_mod.aln comp_mod_xao.aln comp_mod_iface.aln comp_mod_macro.aln comp_mod_mprelude.aln comp_mod_mir.aln comp_mod_tramp.aln comp_mod_m4b.aln comp_mod_obj.aln comp_modscope.aln comp_word.aln comp_aead_x64.aln comp_aead_a64.aln dwarf_cfi.aln dwarf.aln dwarf_obj.aln dwarf_stmt.aln dwarf_a64.aln dwarf_loc.aln acr_driver.aln acr_x64_switch.aln acr_a64_switch.aln acr_links.aln acr_runtime.aln acr_runtime_core.aln acr_runtime_sched.aln acr_dirty_io.aln acr_dirty_io_pool.aln acr_reactor.aln acr_reactor_uring.aln acr_reactor_core.aln acr_reactor_net.aln acr_reactor_node.aln acr_reactor_tcp.aln acr_uring_pbuf.aln acr_par.aln acr_pass.aln acr_compile.aln acr_compile_a64.aln)
 TMPL_NON_SHARD_MODULES := $(filter-out $(TMPL_SHARDS),$(COMPILER_MODULES))
 # alien-render source shards, in concatenation order: shared core, shared Python/JS/TS/Rust renderer,
@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-exp test-web test-mvc test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-web test-mvc test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps setup-deps setup-git-merge clean clean-cache
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -657,17 +657,17 @@ build/alien-run: build/xa_run_all.aln $(compiler-prereq) | build
 	@$(call compile-native-tool,xa-compile-air-m4b-elf-packed)
 
 # The CLI resolves the sibling manifest import for both native and direct script runs.
-RUNNER_SRCS := tools/xa_run_tests.aln tools/xa_run_tests_exp.aln \
-	lib/exp/str.aln lib/exp/cli.aln lib/exp/sh.aln lib/exp/testkit.aln
+RUNNER_SRCS := tools/xa_run_tests.aln tools/xa_run_tests_lib.aln \
+	lib/str.aln lib/cli.aln lib/sh.aln lib/testkit.aln
 build/alien-runner: $(RUNNER_SRCS) build/alien $(compiler-prereq) | build
 	@$(call cached-tool,alien-runner,$(RUNNER_SRCS) build/alien,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" --file tools/xa_run_tests.aln --bin "$$staging/tool")
 
 # Use the normal import resolver and include the CLI's transitive library inputs in the cache key.
-MVC_CLI_SRCS := tools/mvc/alien_mvc.aln lib/result.aln lib/exp/sh.aln lib/exp/str.aln \
-	lib/exp/mvc/schema.aln lib/exp/mvc/core.aln lib/exp/mvc/changeset.aln lib/exp/db/types.aln \
-	lib/exp/json.aln lib/exp/json_scan.aln lib/exp/regex.aln lib/exp/regex_syntax.aln lib/exp/regex_dfa.aln \
-	lib/exp/touch/fe_builtins.aln lib/exp/touch/fe_sexpr.aln lib/exp/touch/codec.aln lib/exp/touch/proto_ids.aln
+MVC_CLI_SRCS := tools/mvc/alien_mvc.aln lib/result.aln lib/sh.aln lib/str.aln \
+	lib/mvc/schema.aln lib/mvc/core.aln lib/mvc/changeset.aln lib/db/types.aln \
+	lib/json.aln lib/json_scan.aln lib/regex.aln lib/regex_syntax.aln lib/regex_dfa.aln \
+	lib/touch/fe_builtins.aln lib/touch/fe_sexpr.aln lib/touch/codec.aln lib/touch/proto_ids.aln
 build/alien-mvc: $(MVC_CLI_SRCS) build/alien $(compiler-prereq) Makefile | build
 	@$(call cached-tool,alien-mvc,$(MVC_CLI_SRCS) build/alien Makefile,\
 		CC="$(if $(DARWIN_HOST),$(DARWIN_CC),$(CC))" build/alien --lib-dir lib --compiler "$(COMPILER)" -O2 --file "$<" --bin "$$staging/tool")
@@ -841,7 +841,7 @@ endif
 ml-runtime: $(ML_RT_BUILD)/alien-ml-rt $(ML_RT_BUILD)/libalien_ml_rt.so
 
 alien-serve: build/alien-serve
-build/alien-serve: tools/ml/alien_serve.aln lib/exp/ml/openai_server.aln build/alien
+build/alien-serve: tools/ml/alien_serve.aln lib/ml/openai_server.aln build/alien
 	build/alien --acr -O2 --lib-dir lib --file tools/ml/alien_serve.aln --out-elf $@
 
 # Optional CUDA gate. Check shipped PTX images even when a generator is unavailable or drifts.
@@ -863,10 +863,10 @@ $(ML_RT_BUILD)/libalien_ml_rt.so: $(ML_RT_DIR)/alien_ml_rt_lib.c $(ML_RT_DIR)/al
 	mkdir -p $(ML_RT_BUILD)
 	$(CC) $(ML_RT_FLAGS) -fPIC $(ML_RT_SHARED) -fvisibility=hidden $< $(ML_VULKAN_SRCS) $(ML_RT_METAL) -o $@ $(ML_RT_LIBS)
 
-# Run only the lib/exp suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
-# str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of exp.path
-test-exp: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_exp_pkg_test.aln all
+# Run only the lib suites (also part of `make test` via alien-runner): json/path/jsonl/sse/jsonrpc, fs_safe,
+# str/sjson/cli (+ raising paths) and sh/bench/testkit across -O1/-O2/GC64K/air-m4b, plus Lean extraction of path
+test-lib: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-air-eval
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/run_pkg_test.aln all
 
 # Run AlienWeb regressions. Use WEB_TEST_ARGS='--full -j 4' to include the long fuzz and DST suites.
 test-web: build/alien-compiler build/alien build/alien-run
@@ -909,8 +909,8 @@ verify-mvc: build/alien-compiler build/alien build/alien-lean build/alien-run
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/mvc/AlienMvcSafety.lean; \
 	PV_TMP=$$(mktemp -d); trap 'rm -rf "$$PV_TMP" examples/alienpic/mvc/.verify_emit_cert.aln' EXIT; \
-	PV_ROOTS="exp.privacy.policy/privacy-single-purpose-p,exp.privacy.policy/privacy-valid-id-p,exp.privacy.policy/privacy-valid-purp-mask-p,exp.privacy.policy/privacy-valid-role-mask-p,exp.privacy.policy/privacy-vis-code-ok,exp.privacy.policy/privacy-purpose-ok,exp.privacy.policy/privacy-consent-ok,exp.privacy.policy/privacy-field-allowed-core,exp.privacy.policy/privacy-public-sink-allowed-core,exp.privacy.policy/privacy-shared-export-allowed-core,exp.privacy.policy/privacy-filter-field-pairs"; \
-	./build/alien --expand-macros --file lib/exp/privacy/policy.aln --lib-dir lib --out "$$PV_TMP/policy.expanded.aln"; \
+	PV_ROOTS="privacy.policy/privacy-single-purpose-p,privacy.policy/privacy-valid-id-p,privacy.policy/privacy-valid-purp-mask-p,privacy.policy/privacy-valid-role-mask-p,privacy.policy/privacy-vis-code-ok,privacy.policy/privacy-purpose-ok,privacy.policy/privacy-consent-ok,privacy.policy/privacy-field-allowed-core,privacy.policy/privacy-public-sink-allowed-core,privacy.policy/privacy-shared-export-allowed-core,privacy.policy/privacy-filter-field-pairs"; \
+	./build/alien --expand-macros --file lib/privacy/policy.aln --lib-dir lib --out "$$PV_TMP/policy.expanded.aln"; \
 	./build/alien-lean --file "$$PV_TMP/policy.expanded.aln" --module PrivacyPolicyExtracted --roots "$$PV_ROOTS" --out "$$PV_TMP/PrivacyPolicyExtracted.lean"; \
 	cmp -s "$$PV_TMP/PrivacyPolicyExtracted.lean" bench/verify/privacy/PrivacyPolicyExtracted.lean || { echo "ERROR: bench/verify/privacy/PrivacyPolicyExtracted.lean is stale" >&2; exit 1; }; \
 	printf '(import result :as res)\n(import alienpic_privacy :as apriv)\n(def main () -> i64 (!io !fs)\n  (match (apriv/ap-emit-privacy-lean-cert) ((res/Err e) (progn (print-err e) 1)) ((res/Ok s) (progn (write-file "%s/AlienPicPrivacyCert.lean" s) 0))))\n' "$$PV_TMP" > examples/alienpic/mvc/.verify_emit_cert.aln; \
@@ -966,7 +966,7 @@ verify-os-extract: build/alien-compiler build/alien build/alien-run
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	build/alien-run --lib-dir lib tests/run_os_extract_lean_test.aln --require-lean
 
-# Regenerate the checked-in extracted crypto bridge modules (bench/verify/crypto/*Extracted.lean) from their lib/exp
+# Regenerate the checked-in extracted crypto bridge modules (bench/verify/crypto/*Extracted.lean) from their lib
 # sources with alien --expand-macros + alien-lean --roots (the module/source/roots table lives in run_verify.aln).
 crypto-extract: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); export PATH="$(TOOL_PATH)"; \
@@ -986,7 +986,7 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 #      + hand-edited Field25519, ML-DSA, P-256 and ChaCha20/GHASH provenance negatives and the five live
 #      extraction drift checks (check-{mldsa,p256,crypto,aes-poly,chacha-ghash}-extraction.aln --check)
 #      (FAILS without lean).
-#   2. `tests/run_exp_pkg_test.aln crypto` (16 zero-cap compiles + exp.crypto, scalar25519, ML-KEM, ML-DSA,
+#   2. `tests/run_pkg_test.aln crypto` (16 zero-cap compiles + crypto, scalar25519, ML-KEM, ML-DSA,
 #      SLH-DSA/HPKE, JWKS, P-256 fast path, crypto_safe, Wycheproof/ACVP, Wycheproof corpus, ACVP PQC KATs, SHA-256 and
 #      SHA-512 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
 #   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf, HW AEAD v2 via its driver with

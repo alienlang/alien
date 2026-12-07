@@ -1,19 +1,19 @@
-;;; Matched Multi-User Board MVC Benchmark -- Raw AlienWeb arm (ZERO exp.mvc.* imports).
-;;; Measures exact feature-parity abstraction tax against mvc_alien.aln using exp.web.{server,router,html,mw,auth} + exp.db.store.
+;;; Matched Multi-User Board MVC Benchmark -- Raw AlienWeb arm (ZERO mvc.* imports).
+;;; Measures exact feature-parity abstraction tax against mvc_alien.aln using web.{server,router,html,mw,auth} + db.store.
 ;;; Compile: ./build/alien --acr --strict-types -O2 --lib-dir lib --file bench/web/mvc/mvc_raw_alienweb.aln --out-elf <bin>
 (import result :as res)
 (import acr_net :as net)
-(import exp.crypto :as crypto)
-(import exp.db.store :as db)
-(import exp.db.types :as dbt)
-(import exp.json :as json)
-(import exp.uri :as uri)
-(import exp.web.auth :as auth)
-(import exp.web.html :as html)
-(import exp.web.mw :as mw)
-(import exp.web.router :as wr)
-(import exp.web.server :as srv)
-(import exp.web.types :as wt)
+(import crypto :as crypto)
+(import db.store :as db)
+(import db.types :as dbt)
+(import json :as json)
+(import uri :as uri)
+(import web.auth :as auth)
+(import web.html :as html)
+(import web.mw :as mw)
+(import web.router :as wr)
+(import web.server :as srv)
+(import web.types :as wt)
 
 ;; Domain structs matching Post and Comment in mvc_alien.aln.
 (struct RawPost (id i64) (title str) (body str) (author-id i64) (internal-note str) (created-at i64))

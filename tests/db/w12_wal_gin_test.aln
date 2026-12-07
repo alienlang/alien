@@ -1,8 +1,8 @@
 ;;; Build with --strict-types -O2 --lib-dir lib and run main.
 (import result :as res)
-(import exp.db.wal_fast :as w)
-(import exp.db.jsonb :as jb)
-(import exp.db.jsonb_gin :as gin)
+(import db.wal_fast :as w)
+(import db.jsonb :as jb)
+(import db.jsonb_gin :as gin)
 
 ;; Turn a failing invariant into a nonzero process exit.
 (def- check ((ok bool) (msg str)) -> i64

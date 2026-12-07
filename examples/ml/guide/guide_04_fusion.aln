@@ -1,13 +1,13 @@
 ;;; examples/ml/guide/guide_04_fusion.aln -- Auto-fusion into verified Alien-S-GPU kernels + PTX
 
-(import exp.str :as strx)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as F)
-(import exp.ml.fuse :as fuse)
-(import exp.ml.fuse_rt :as fuse_rt)
-(import exp.ml.ptx_emit :as ptx)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+(import str :as strx)
+(import ml.tensor :as ten)
+(import ml.ops :as F)
+(import ml.fuse :as fuse)
+(import ml.fuse_rt :as fuse_rt)
+(import ml.ptx_emit :as ptx)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 
 ;; Unwraps an (ok . val) pair or fails with a contextual error.
 (def unwrap (label res)

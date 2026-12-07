@@ -4,9 +4,9 @@
 ;;; alien-eval, alien-ir-verify, disassembly checks, NaN/-0.0 edge cases, and -O1 vs -O2 speedup benchmark.
 ;;; Usage: [COMPILER=...] [ALIEN=...] [EVAL=...] [IRV=...] ./tests/compiler/p10_autovec_v3_test.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Returns a non-empty environment variable value or the fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec

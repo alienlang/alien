@@ -13,12 +13,12 @@
 ;;; MMDiT velocity parity, VAE parity on identical latents, free-running image parity (every mode) and the
 ;;; PyTorch-vs-PyTorch floor. --pt runs bench/ml/bench_flux_pt.py bench (PyTorch eager + torch.compile, $PYTHON3).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.flux_serve :as fx)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.flux_serve :as fx)
 
 ;; Unwraps (ok . v) or raises.
 (def must (name res)

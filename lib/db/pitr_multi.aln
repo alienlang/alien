@@ -1,0 +1,80 @@
+;;; lib/db/pitr_multi.aln -- Strictly opt-in HNSW vector & FTS tombstone vacuum helpers
+;;; 100% pure (--caps none --strict-types). Decouples db.vector and db.fts from core db.pitr.
+
+(module db.pitr_multi
+  (export
+    VectorVacuumOut make-vectorvacuumout vectorvacuumout-index vectorvacuumout-live-ids
+    vectorvacuumout-report
+    FtsVacuumOut make-ftsvacuumout ftsvacuumout-index ftsvacuumout-report
+    pitr-vacuum-vector
+    pitr-vacuum-fts)
+
+  (import db.pitr :as pitr)
+  (import db.vector :as vec)
+  (import db.fts :as fts)
+
+  ;; Output of HNSW vector tombstone vacuum: compacted index, live-id remap, and report.
+  (struct VectorVacuumOut
+    (index vec/HnswIndex)
+    (live-ids i64-vec)
+    (report pitr/VacuumReport))
+
+  ;; Output of FTS index compaction: compacted index and vacuum report.
+  (struct FtsVacuumOut
+    (index fts/FtsIndex)
+    (report pitr/VacuumReport))
+
+  ;; Maximum of two i64 values.
+  (def- imax ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Extract dim vector lanes for each unique, in-bounds, non-deleted slot id in live-ids from idx's flat slab.
+  (def- extract-live-vecs ((idx vec/HnswIndex) (fl f32-vec) (dim i64) (rw i64) (n i64)
+                           (ids (list i64)) (seen (map i64 bool))
+                           (acc-v (list f32-vec)) (acc-id (list i64)))
+      -> (pair (list f32-vec) (list i64))
+    (if (null ids)
+      (cons (reverse acc-v) (reverse acc-id))
+      (let ((id (car ids)))
+        (if (or (fx< id 0) (fx>= id n) (vec/hnsw-deleted-p idx id) (has seen id))
+          (extract-live-vecs idx fl dim rw n (cdr ids) seen acc-v acc-id)
+          (let ((v (bytes-to-f32-vec (bytes-from-tvec fl (fx* id rw) dim) 0 dim)))
+            (extract-live-vecs idx fl dim rw n (cdr ids) (put seen id t)
+                               (cons v acc-v) (cons id acc-id)))))))
+
+  ;; Compact dead tombstones out of an HnswIndex by rebuilding over deduplicated non-deleted live-ids in [0, n).
+  (def pitr-vacuum-vector ((idx vec/HnswIndex) (metric vec/VecDist) (m-param i64) (ef-con i64)
+                           (live-ids (list i64))) -> VectorVacuumOut
+    (let* ((dim (vec/hnsw-dim idx))
+           (rw (fxand (fx+ dim 8) -8))
+           (fl (vec/hnsw-flat idx))
+           (gr (vec/hnsw-graph idx))
+           (n-before (vec/hnsw-slot-count idx))
+           (bytes-before (fx+ (fx* 4 (f32-vec-len fl)) (fx* 4 (i32-vec-len gr))))
+           (pr (extract-live-vecs idx fl dim rw n-before live-ids (map) nil nil))
+           (live-vs (car pr))
+           (valid-ids (cdr pr))
+           (n-live (len valid-ids))
+           (new-idx (if (fx= n-live 0)
+                      (vec/hnsw-new metric dim m-param ef-con)
+                      (vec/hnsw-build-batch metric dim m-param ef-con (apply vec live-vs))))
+           (bytes-after (fx+ (fx* 4 (f32-vec-len (vec/hnsw-flat new-idx)))
+                             (fx* 4 (i32-vec-len (vec/hnsw-graph new-idx)))))
+           (reclaimed-ents (imax 0 (fx- n-before n-live)))
+           (reclaimed-bytes (imax 0 (fx- bytes-before bytes-after)))
+           (rep (pitr/make-vacuumreport "vector" n-before n-live reclaimed-ents
+                                        bytes-before bytes-after reclaimed-bytes)))
+      (make-vectorvacuumout new-idx (i64-vec-from-list valid-ids) rep)))
+
+  ;; Compact an FtsIndex via fts-compact, reclaiming dead postings and delta overlay overhead.
+  (def pitr-vacuum-fts ((idx fts/FtsIndex)) -> FtsVacuumOut
+    (let* ((docs-before (fts/fts-doc-count idx))
+           (live-before (fts/fts-live-count idx))
+           (bytes-before (u8-vec-len (fts/fts-encode idx)))
+           (idx2 (fts/fts-compact idx))
+           (bytes-after (u8-vec-len (fts/fts-encode idx2)))
+           (tombstones (imax 0 (fx- docs-before live-before)))
+           (reclaimed-bytes (imax 0 (fx- bytes-before bytes-after)))
+           (rep (pitr/make-vacuumreport "fts" docs-before live-before tombstones
+                                        bytes-before bytes-after reclaimed-bytes)))
+      (make-ftsvacuumout idx2 rep))))

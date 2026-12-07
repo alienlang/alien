@@ -11,8 +11,8 @@
 ;;;   4. compute-sanitizer memcheck / racecheck / synccheck over the hostile probes (when available).
 ;;; Prints M11_ETBE_ADVERSARIAL_PASSED, or a [SKIP-SUITE] line without a CUDA GPU.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Reports a failed check and exits non-zero.
 (def- check! ((label str) (ok bool)) -> bool

@@ -4,16 +4,16 @@
 ;;;       vs AFTER (1-Graph in-plan TOPK_F32 + 3 frees)
 ;;;   (2) Dual-TBE training step: BEFORE (2-RPC single-TBE + extra TBE RPC) vs AFTER (1-RPC multi-TBE graph)
 
-(import exp.ml.autograd :as ag)
-(import exp.ml.cuda_fuse_recsys :as cr)
-(import exp.ml.fuse :as fu)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.graph :as gr)
-(import exp.ml.ops :as ops)
-(import exp.ml.plan_opt_rt :as popt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.sh :as sh)
+(import ml.autograd :as ag)
+(import ml.cuda_fuse_recsys :as cr)
+(import ml.fuse :as fu)
+(import ml.fuse_rt :as frt)
+(import ml.graph :as gr)
+(import ml.ops :as ops)
+(import ml.plan_opt_rt :as popt)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
 
 ;; Unwraps a tagged (ok . v) result or raises an error.
 (def- ok! ((label str) (r (pair sym any))) -> any

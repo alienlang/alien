@@ -1,4 +1,4 @@
-;;; Run through exp.touch's checked frontend, not the general Alien CLI.
+;;; Run through touch's checked frontend, not the general Alien CLI.
 (struct State (count i64))
 
 ;; Start the counter at zero on a fresh app instance.

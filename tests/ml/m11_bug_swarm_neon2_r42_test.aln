@@ -15,11 +15,11 @@
 ;;; Run:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_bug_swarm_neon2_r42_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.plan_opt_rt :as popt)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.plan_opt_rt :as popt)
 
 ;; Unwraps an (ok . v) result or raises a descriptive failure.
 (def- assert-ok ((label str) (res (pair sym any))) -> any

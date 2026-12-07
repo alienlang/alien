@@ -10,11 +10,11 @@
 ;;; The Python helper generates and independently checks binary fixtures. Every Alien
 ;;; value is produced through the public MoE client on the real CUDA runtime.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_moe :as moe)
-(import exp.ml.dist_4gpu :as d4)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_moe :as moe)
+(import ml.dist_4gpu :as d4)
 
 ;; Carries the fixture dimensions and owner rank through the Alien test.
 (struct MoeFixture

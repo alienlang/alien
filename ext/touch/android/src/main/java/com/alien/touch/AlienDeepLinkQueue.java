@@ -8,7 +8,7 @@ import java.util.Set;
 
 /**
  * Host-owned Wave 3 deep-link ingress FIFO described in
- * docs/EXP-TOUCH-WAVE3.md section A.5.4:
+ * docs/TOUCH-WAVE3.md section A.5.4:
  *
  * <ul>
  *   <li>Bounded 16 entries; overflow drops the newest incoming entry with a

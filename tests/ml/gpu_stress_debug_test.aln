@@ -21,10 +21,10 @@
 ;;   [N] 2-GPU NCCL: non-aligned sizes (1, 3, 17, 1023, 16777217), bf16/f16 special values,
 ;;;       repeated communicator init/teardown.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.ml.runtime :as rt)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
 
 ;; ---------------------------------------------------------------------------
 ;; Generic helpers

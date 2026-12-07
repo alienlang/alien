@@ -4,9 +4,9 @@
 ;;; + Mini-GPT Agentic Assistant + Content-Hashed SHA-256 Binary Packs).
 ;;; Output: dist/alienpic-playground/ (static files, GitHub Pages ready, zero backend server).
 
-(import exp.sh :as sh)
-(import exp.crypto :as crypto)
-(import exp.touch.bc_emit :as bc)
+(import sh :as sh)
+(import crypto :as crypto)
+(import touch.bc_emit :as bc)
 
 ;; Abort build with diagnostic message if an invariant fails.
 (def- need ((ok bool) (msg str)) -> bool

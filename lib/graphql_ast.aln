@@ -1,0 +1,216 @@
+;;; lib/graphql_ast.aln -- Internal AST types and structural equality for graphql. Every definition here is
+;;; a private AST node shared by the parser, printer, validator and analyzer; nothing in this module is reachable
+;;; from user code because the root graphql module never re-exports these names.
+
+(module graphql_ast
+  (import result :as res)
+  (export
+    ;; Type names.
+    GArg GVal GDir GType GSel GVarDef GDesc GInputVal GFieldDef GEnumVal GOpType GDef
+    ;; Struct constructors and accessors.
+    make-garg garg-name garg-value
+    make-gdir gdir-name gdir-args
+    make-gvardef gvardef-name gvardef-type gvardef-default gvardef-dirs
+    make-ginputval ginputval-desc ginputval-name ginputval-type ginputval-default ginputval-dirs
+    make-gfielddef gfielddef-desc gfielddef-name gfielddef-args gfielddef-type gfielddef-dirs
+    make-genumval genumval-desc genumval-name genumval-dirs
+    make-goptype goptype-op goptype-type
+    ;; Data constructors (Value, Directive, Type, Selection, Description, Definition).
+    VVar VInt VFloat VStr VBool VNull VEnum VList VObj
+    TNamed TList TNonNull
+    SField SSpread SInline
+    NoDesc Desc
+    DOp DFrag DSchema DScalar DObject DUnion DEnum DInput DDirective
+    ;; Structural equality entry point (gql-equal? delegates here).
+    eq-defs)
+
+  ;; A named argument or input-object field.
+  (struct GArg (name str) (value GVal))
+
+  ;; Input values; Int and Float keep their exact source spelling, strings their decoded value.
+  (data GVal
+    (VVar (name str)) (VInt (raw str)) (VFloat (raw str)) (VStr (val str) (block bool))
+    (VBool (val bool)) (VNull) (VEnum (name str)) (VList (items (list GVal))) (VObj (fields (list GArg))))
+
+  ;; A directive application.
+  (struct GDir (name str) (args (list GArg)))
+
+  ;; Type references.
+  (data GType (TNamed (name str)) (TList (of GType)) (TNonNull (of GType)))
+
+  ;; Selections; an empty alias or type condition is absent and an empty sub-selection means a leaf field.
+  (data GSel
+    (SField (alias str) (name str) (args (list GArg)) (dirs (list GDir)) (sel (list GSel)))
+    (SSpread (name str) (dirs (list GDir)))
+    (SInline (on str) (dirs (list GDir)) (sel (list GSel))))
+
+  ;; An operation variable definition.
+  (struct GVarDef (name str) (type GType) (default (res/Option GVal)) (dirs (list GDir)))
+
+  ;; Optional description of a type system element.
+  (data GDesc (NoDesc) (Desc (val str) (block bool)))
+
+  ;; An argument or input field definition.
+  (struct GInputVal (desc GDesc) (name str) (type GType) (default (res/Option GVal)) (dirs (list GDir)))
+
+  ;; A field definition of an object or interface type.
+  (struct GFieldDef (desc GDesc) (name str) (args (list GInputVal)) (type GType) (dirs (list GDir)))
+
+  ;; An enum value definition.
+  (struct GEnumVal (desc GDesc) (name str) (dirs (list GDir)))
+
+  ;; A root operation type (0 query, 1 mutation, 2 subscription).
+  (struct GOpType (op i64) (type str))
+
+  ;; Definitions. Operation kinds are 0 query, 1 mutation, 2 subscription; ext marks an `extend` form.
+  (data GDef
+    (DOp (kind i64) (name str) (vars (list GVarDef)) (dirs (list GDir)) (sel (list GSel)))
+    (DFrag (name str) (on str) (dirs (list GDir)) (sel (list GSel)))
+    (DSchema (ext bool) (desc GDesc) (dirs (list GDir)) (ops (list GOpType)))
+    (DScalar (ext bool) (desc GDesc) (name str) (dirs (list GDir)))
+    (DObject (ext bool) (iface bool) (desc GDesc) (name str) (ifaces (list str)) (dirs (list GDir))
+      (fields (list GFieldDef)))
+    (DUnion (ext bool) (desc GDesc) (name str) (dirs (list GDir)) (types (list str)))
+    (DEnum (ext bool) (desc GDesc) (name str) (dirs (list GDir)) (vals (list GEnumVal)))
+    (DInput (ext bool) (desc GDesc) (name str) (dirs (list GDir)) (fields (list GInputVal)))
+    (DDirective (desc GDesc) (name str) (args (list GInputVal)) (repeatable bool) (locs (list str))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Structural equality: names, values and flags; layout-free. Recursion follows value nesting only (bounded by
+  ;; max-depth), never sibling list length.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Equality of two values.
+  (def- eq-val ((a GVal) (b GVal)) -> bool
+    (match a
+      ((VVar x) (match b ((VVar y) (equal x y)) (_ nil)))
+      ((VInt x) (match b ((VInt y) (equal x y)) (_ nil)))
+      ((VFloat x) (match b ((VFloat y) (equal x y)) (_ nil)))
+      ((VStr x bx) (match b ((VStr y by) (and (eq bx by) (equal x y))) (_ nil)))
+      ((VBool x) (match b ((VBool y) (eq x y)) (_ nil)))
+      ((VNull) (match b ((VNull) t) (_ nil)))
+      ((VEnum x) (match b ((VEnum y) (equal x y)) (_ nil)))
+      ((VList xs) (match b ((VList ys) (eq-vals xs ys)) (_ nil)))
+      ((VObj xs) (match b ((VObj ys) (eq-args xs ys)) (_ nil)))))
+
+  ;; Pairwise equality of value lists.
+  (def- eq-vals ((a (list GVal)) (b (list GVal))) -> bool
+    (cond ((null a) (null b)) ((null b) nil) ((eq-val (car a) (car b)) (eq-vals (cdr a) (cdr b))) (t nil)))
+
+  ;; Pairwise equality of named items.
+  (def- eq-args ((a (list GArg)) (b (list GArg))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      ((and (equal (garg-name (car a)) (garg-name (car b))) (eq-val (garg-value (car a)) (garg-value (car b))))
+       (eq-args (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Pairwise equality of directive lists.
+  (def- eq-dirs ((a (list GDir)) (b (list GDir))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      ((and (equal (gdir-name (car a)) (gdir-name (car b))) (eq-args (gdir-args (car a)) (gdir-args (car b))))
+       (eq-dirs (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Equality of type references.
+  (def- eq-type ((a GType) (b GType)) -> bool
+    (match a
+      ((TNamed x) (match b ((TNamed y) (equal x y)) (_ nil)))
+      ((TList x) (match b ((TList y) (eq-type x y)) (_ nil)))
+      ((TNonNull x) (match b ((TNonNull y) (eq-type x y)) (_ nil)))))
+
+  ;; Equality of optional default values.
+  (def- eq-default ((a (res/Option GVal)) (b (res/Option GVal))) -> bool
+    (match a ((res/Some x) (match b ((res/Some y) (eq-val x y)) (_ nil))) ((res/None) (match b ((res/None) t) (_ nil)))))
+
+  ;; Equality of one selection.
+  (def- eq-sel ((a GSel) (b GSel)) -> bool
+    (match a
+      ((SField al n as ds ss)
+       (match b
+         ((SField bl m bs es ts) (and (equal al bl) (equal n m) (eq-args as bs) (eq-dirs ds es) (eq-sels ss ts)))
+         (_ nil)))
+      ((SSpread n ds) (match b ((SSpread m es) (and (equal n m) (eq-dirs ds es))) (_ nil)))
+      ((SInline on ds ss) (match b ((SInline om es ts) (and (equal on om) (eq-dirs ds es) (eq-sels ss ts))) (_ nil)))))
+
+  ;; Pairwise equality of selections.
+  (def- eq-sels ((a (list GSel)) (b (list GSel))) -> bool
+    (cond ((null a) (null b)) ((null b) nil) ((eq-sel (car a) (car b)) (eq-sels (cdr a) (cdr b))) (t nil)))
+
+  ;; Pairwise equality of variable definitions.
+  (def- eq-vardefs ((a (list GVarDef)) (b (list GVarDef))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      ((let ((x (car a)) (y (car b)))
+         (and (equal (gvardef-name x) (gvardef-name y)) (eq-type (gvardef-type x) (gvardef-type y))
+           (eq-default (gvardef-default x) (gvardef-default y)) (eq-dirs (gvardef-dirs x) (gvardef-dirs y))))
+       (eq-vardefs (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Pairwise equality of input value definitions.
+  (def- eq-inputs ((a (list GInputVal)) (b (list GInputVal))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      ((let ((x (car a)) (y (car b)))
+         (and (equal (ginputval-desc x) (ginputval-desc y)) (equal (ginputval-name x) (ginputval-name y))
+           (eq-type (ginputval-type x) (ginputval-type y)) (eq-default (ginputval-default x) (ginputval-default y))
+           (eq-dirs (ginputval-dirs x) (ginputval-dirs y))))
+       (eq-inputs (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Pairwise equality of field definitions.
+  (def- eq-fielddefs ((a (list GFieldDef)) (b (list GFieldDef))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      ((let ((x (car a)) (y (car b)))
+         (and (equal (gfielddef-desc x) (gfielddef-desc y)) (equal (gfielddef-name x) (gfielddef-name y))
+           (eq-inputs (gfielddef-args x) (gfielddef-args y)) (eq-type (gfielddef-type x) (gfielddef-type y))
+           (eq-dirs (gfielddef-dirs x) (gfielddef-dirs y))))
+       (eq-fielddefs (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Pairwise equality of enum value definitions.
+  (def- eq-enumvals ((a (list GEnumVal)) (b (list GEnumVal))) -> bool
+    (cond
+      ((null a) (null b))
+      ((null b) nil)
+      ((let ((x (car a)) (y (car b)))
+         (and (equal (genumval-desc x) (genumval-desc y)) (equal (genumval-name x) (genumval-name y))
+           (eq-dirs (genumval-dirs x) (genumval-dirs y))))
+       (eq-enumvals (cdr a) (cdr b)))
+      (t nil)))
+
+  ;; Equality of one definition; flat parts (names, descriptions, name lists) use equal.
+  (def- eq-def ((a GDef) (b GDef)) -> bool
+    (match a
+      ((DOp k n vs ds ss)
+       (match b ((DOp k2 n2 vs2 ds2 ss2) (and (fx= k k2) (equal n n2) (eq-vardefs vs vs2) (eq-dirs ds ds2) (eq-sels ss ss2))) (_ nil)))
+      ((DFrag n on ds ss)
+       (match b ((DFrag n2 on2 ds2 ss2) (and (equal n n2) (equal on on2) (eq-dirs ds ds2) (eq-sels ss ss2))) (_ nil)))
+      ((DSchema x d ds os)
+       (match b ((DSchema x2 d2 ds2 os2) (and (eq x x2) (equal d d2) (eq-dirs ds ds2) (equal os os2))) (_ nil)))
+      ((DScalar x d n ds)
+       (match b ((DScalar x2 d2 n2 ds2) (and (eq x x2) (equal d d2) (equal n n2) (eq-dirs ds ds2))) (_ nil)))
+      ((DObject x i d n is ds fs)
+       (match b
+         ((DObject x2 i2 d2 n2 is2 ds2 fs2)
+          (and (eq x x2) (eq i i2) (equal d d2) (equal n n2) (equal is is2) (eq-dirs ds ds2) (eq-fielddefs fs fs2)))
+         (_ nil)))
+      ((DUnion x d n ds ts)
+       (match b ((DUnion x2 d2 n2 ds2 ts2) (and (eq x x2) (equal d d2) (equal n n2) (eq-dirs ds ds2) (equal ts ts2))) (_ nil)))
+      ((DEnum x d n ds vs)
+       (match b ((DEnum x2 d2 n2 ds2 vs2) (and (eq x x2) (equal d d2) (equal n n2) (eq-dirs ds ds2) (eq-enumvals vs vs2))) (_ nil)))
+      ((DInput x d n ds fs)
+       (match b ((DInput x2 d2 n2 ds2 fs2) (and (eq x x2) (equal d d2) (equal n n2) (eq-dirs ds ds2) (eq-inputs fs fs2))) (_ nil)))
+      ((DDirective d n as r ls)
+       (match b ((DDirective d2 n2 as2 r2 ls2) (and (equal d d2) (equal n n2) (eq-inputs as as2) (eq r r2) (equal ls ls2))) (_ nil)))))
+
+  ;; Pairwise equality of definition lists; the entry point of gql-equal?.
+  (def- eq-defs ((a (list GDef)) (b (list GDef))) -> bool
+    (cond ((null a) (null b)) ((null b) nil) ((eq-def (car a) (car b)) (eq-defs (cdr a) (cdr b))) (t nil))))

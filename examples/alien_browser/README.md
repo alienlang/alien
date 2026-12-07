@@ -35,7 +35,7 @@ python3 -m http.server 8088 --directory examples/alien_browser/web
 
 ## 3. Live Dual-Serve HTTP/1.1 + DNS-Rebind IP-Pinned Transport (`dual_serve_demo.aln`)
 
-Boots a loopback `acr_http` + `exp.web.aml` server serving both `.amlb` v1 and legacy `SafeHtml` over `Vary: Accept`, verifying 302 redirect validation, IP pinning, and hardened loopback SSRF blocking:
+Boots a loopback `acr_http` + `web.aml` server serving both `.amlb` v1 and legacy `SafeHtml` over `Vary: Accept`, verifying 302 redirect validation, IP pinning, and hardened loopback SSRF blocking:
 
 ```sh
 build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/dual_serve_demo.aln --bin /tmp/ab_dual
@@ -53,7 +53,7 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
 
 ## 5. Tier-1 AlienOS User-Space App (`os_app_browser.aln`)
 
-100% pure (`--caps none`) AlienOS browser app written strictly against `exp.os` and compatible with Alien Touch (`exp.touch`) layout conventions, proving attenuated read-only `DirCap` auditing, `.amlb` encoding, and write/`../` traversal denial on `exp.os_host`:
+100% pure (`--caps none`) AlienOS browser app written strictly against `os` and compatible with Alien Touch (`touch`) layout conventions, proving attenuated read-only `DirCap` auditing, `.amlb` encoding, and write/`../` traversal denial on `os_host`:
 
 ```sh
 build/alien --lib-dir lib --caps none --strict-types --file examples/alien_browser/os_app_browser.aln --bin /tmp/ab_os_app

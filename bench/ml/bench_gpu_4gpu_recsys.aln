@@ -1,6 +1,6 @@
 ;;; bench/ml/bench_gpu_4gpu_recsys.aln -- 1 vs 2 vs 4 GPU sharded RecSys DLRM scaling over real NCCL.
 ;;;
-;;; Hybrid parallel DLRM (exp.ml.recsys_sharded_4gpu): model-parallel sharded TBE tables (T / W tables per
+;;; Hybrid parallel DLRM (ml.recsys_sharded_4gpu): model-parallel sharded TBE tables (T / W tables per
 ;;; GPU, fused TBE_FWD + sparse TBE_BWD_ADAGRAD), data-parallel dense bottom / interaction / over MLP
 ;;; (B_global / W rows per GPU, NCCL ALLREDUCE + fused Adam), pooled embeddings exchanged with NCCL
 ;;; AllGather / ReduceScatter (or AllToAll with --comm alltoall), every compute region a CUDA Graph.
@@ -20,10 +20,10 @@
 ;;;                             [--comm agrs|alltoall] [--cfg prod|mega] [--rt <alien-ml-rt>] [--out <json>]
 ;;; Prints BENCH_GPU_4GPU_RECSYS_DONE on success; [SKIP]s world sizes beyond the visible GPU count.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys_sharded_4gpu :as rs4)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.recsys_sharded_4gpu :as rs4)
 
 ;; Unwraps (ok . v) or raises with context.
 (def- must ((r (pair sym any)) (ctx str)) -> any !io

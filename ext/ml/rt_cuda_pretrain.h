@@ -2,7 +2,7 @@
 #define ALIEN_ML_RT_CUDA_PRETRAIN_H
 
 /* -------------------------------------------------------------------------
- * 4-GPU LLM pretraining support verbs (Wave 3 stream B2, lib/exp/ml/llm_pretrain_4gpu.aln)
+ * 4-GPU LLM pretraining support verbs (Wave 3 stream B2, lib/ml/llm_pretrain_4gpu.aln)
  *
  * Every verb is stream ordered and CUDA-Graph capturable once warmed up eagerly:
  *

@@ -1,0 +1,1297 @@
+;;; tests/protobuf_test.aln -- Pure Protocol Buffers v3 wire, schema, codec and text-format suite
+;;;
+;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K and aarch64-linux (qemu-aarch64). Covers
+;;; 1..10-byte varints and 11-byte rejection, 64-bit and ZigZag boundaries, bit-exact IEEE-754 round trips,
+;;; packed and unpacked repeated fields, proto3 merging, maps, oneofs, unknown fields, groups, malformed input,
+;;; depth/field/byte caps, BigInt-safe option clamping, the schema parser and the text format.
+
+(import protobuf :as pb)
+(import result :as res)
+
+;; ---------------------------------------------------------------------------
+;; Tally, hex and fixture helpers
+;; ---------------------------------------------------------------------------
+
+;; Executed check count and reversed failure labels.
+(struct Tally (n i64) (fails (list str)))
+
+;; Records one boolean assertion.
+(def- ck ((label str) (ok bool) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons label (tally-fails tl)))))
+
+;; Value of one hex digit.
+(def- hexv ((b i64)) -> i64
+  (cond ((fx<= b 57) (fx- b 48)) ((fx<= b 70) (fx- b 55)) (t (fx- b 87))))
+
+;; Bytes of a hex string (spaces ignored).
+(def- unhex ((h str)) -> str
+  (unhex-loop h 0 nil))
+
+;; Accumulates decoded hex bytes.
+(def- unhex-loop ((h str) (i i64) (acc (list str))) -> str
+  (cond
+    ((fx>= i (len h)) (bytes-concat (reverse acc)))
+    ((fx= (byte h i) 32) (unhex-loop h (fx+ i 1) acc))
+    (t (unhex-loop h (fx+ i 2) (cons (bytes-byte (fx+ (fx* 16 (hexv (byte h i))) (hexv (byte h (fx+ i 1))))) acc)))))
+
+;; Lowercase hex of bytes.
+(def- hex ((s str)) -> str
+  (hex-loop s 0 nil))
+
+;; Accumulates hex digit pairs.
+(def- hex-loop ((s str) (i i64) (acc (list str))) -> str
+  (if (fx>= i (len s))
+    (string-join (reverse acc) "")
+    (let ((b (byte s i)))
+      (hex-loop s (fx+ i 1) (cons (cat (sub "0123456789abcdef" (fxshr b 4) (fx+ (fxshr b 4) 1))
+                                       (sub "0123456789abcdef" (fxand b 15) (fx+ (fxand b 15) 1))) acc)))))
+
+;; s repeated k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; The test schema: every scalar kind, repeated (packed and not), maps, oneof, optional, enums and recursion.
+(def- schema-text () -> str
+  "// protobuf test schema
+syntax = \"proto3\";
+package t;
+/* every proto3 field shape */
+message All {
+  int32 i32 = 1; int64 i64 = 2; uint32 u32 = 3; uint64 u64 = 4; sint32 s32 = 5; sint64 s64 = 6;
+  bool b = 7; fixed32 f32 = 8; fixed64 f64 = 9; sfixed32 sf32 = 10; sfixed64 sf64 = 11;
+  float fl = 12; double db = 13; string s = 14; bytes by = 15; E e = 16; Sub sub = 17;
+  repeated int32 ri32 = 18; repeated sint64 rs64 = 19 [packed = false]; repeated double rdb = 20;
+  repeated string rs = 21; repeated Sub rsub = 22; map<int32, string> mis = 23; map<string, Sub> msub = 24;
+  map<bool, int32> mb = 25; map<sint64, fixed32> ms64 = 26; map<uint64, bool> mu64 = 27;
+  optional int32 oi = 28;
+  oneof o { string os = 29; Sub osub = 30; int64 oi64 = 31; }
+  repeated fixed32 rf32 = 32; repeated E re = 33; repeated bool rb = 34; map<string, E> me = 35;
+  reserved 40 to 45, 50; reserved \"gone\";
+}
+message Sub { int32 a = 1; repeated int32 r = 2; Sub next = 3; string name = 4; }
+enum E { E0 = 0; E1 = 1; ENEG = -1; }
+message Node { Node child = 1; int32 v = 2; map<int32, Node> kids = 3; }
+message Outer { message Mid { message In { int32 x = 1; } In in = 1; } Mid mid = 1; Mid.In direct = 2; .t.E e = 3; }
+")
+
+;; Decodes hex as type tn under opts.
+(def- dec-o ((s pb/PbSchema) (tn str) (h str) (o pb/PbOpts)) -> (res/Result pb/PbMsg str)
+  (pb/pb-decode-msg-opts s tn (unhex h) o))
+
+;; Decodes hex as t.All.
+(def- dec ((s pb/PbSchema) (h str)) -> (res/Result pb/PbMsg str)
+  (pb/pb-decode-msg s "t.All" (unhex h)))
+
+;; Hex of the deterministic re-encoding of a decode result, or "ERR".
+(def- rt ((s pb/PbSchema) (r (res/Result pb/PbMsg str))) -> str
+  (match r
+    ((res/Ok m) (match (pb/pb-encode-deterministic s m)
+                  ((res/Ok b) (hex b))
+                  ((res/Err e) (cat "ENCERR " e))))
+    ((res/Err _) "ERR")))
+
+;; Hex of the insertion-order encoding of a decode result, or "ERR".
+(def- rt-reg ((s pb/PbSchema) (r (res/Result pb/PbMsg str))) -> str
+  (match r
+    ((res/Ok m) (match (pb/pb-encode-msg s m)
+                  ((res/Ok b) (hex b))
+                  ((res/Err e) (cat "ENCERR " e))))
+    ((res/Err _) "ERR")))
+
+;; Text format of a decode result, or "ERR".
+(def- txt ((s pb/PbSchema) (r (res/Result pb/PbMsg str))) -> str
+  (match r
+    ((res/Ok m) (match (pb/pb-to-text s m)
+                  ((res/Ok x) x)
+                  ((res/Err e) (cat "TXTERR " e))))
+    ((res/Err _) "ERR")))
+
+;; True when the result is an Err with the "protobuf: " prefix.
+(def- (err? a) ((r (res/Result a str))) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err e) (string-eq-at e 0 "protobuf: "))))
+
+;; Field value of a decode result (PbBool nil on any error).
+(def- fv ((s pb/PbSchema) (r (res/Result pb/PbMsg str)) (name str)) -> pb/PbVal
+  (match r
+    ((res/Ok m) (res/result-unwrap-or (pb/pb-get s m name) (pb/PbBool nil)))
+    ((res/Err _) (pb/PbBool nil))))
+
+;; Signed decimal of a 64-bit value or the decimal of a 32-bit value.
+(def- vdec ((v pb/PbVal)) -> str
+  (match v
+    ((pb/PbInt n) (str n))
+    ((pb/PbLong u) (pb/pb-u64-to-sdec u))
+    (_ "?")))
+
+;; Unsigned decimal of a 64-bit value.
+(def- vudec ((v pb/PbVal)) -> str
+  (match v
+    ((pb/PbLong u) (pb/pb-u64-to-udec u))
+    ((pb/PbInt n) (str n))
+    (_ "?")))
+
+;; Hex of an encoding result, or "ERR".
+(def- rhex ((r (res/Result str str))) -> str
+  (match r
+    ((res/Ok b) (hex b))
+    ((res/Err _) "ERR")))
+
+;; Applies (name . value) sets in order, stopping at the first error.
+(def- sets ((s pb/PbSchema) (m pb/PbMsg) (kvs (list (pair str pb/PbVal)))) -> (res/Result pb/PbMsg str)
+  (if (null kvs)
+    (res/Ok m)
+    (match (pb/pb-set s m (car (car kvs)) (cdr (car kvs)))
+      ((res/Ok m2) (sets s m2 (cdr kvs)))
+      ((res/Err e) (res/Err (cat (car (car kvs)) ": " e))))))
+
+;; Message of type tn after sets (Err when the type is unknown or a set fails).
+(def- build ((s pb/PbSchema) (tn str) (kvs (list (pair str pb/PbVal)))) -> (res/Result pb/PbMsg str)
+  (match (pb/pb-msg-new s tn)
+    ((res/Ok m) (sets s m kvs))
+    ((res/Err e) (res/Err e))))
+
+;; Validated raw record (raises when pb-field rejects it, which fails the suite).
+(def- fld ((n i64) (w pb/PbWire)) -> pb/PbField
+  (match (pb/pb-field n w)
+    ((res/Ok f) f)
+    ((res/Err e) (error e))))
+
+;; 64-bit value from an exact integer literal (BigInts allowed); zero on failure.
+(def- (u64 a) ((v a)) -> pb/PbU64
+  (match (pb/pb-u64-from-int v)
+    ((res/Ok u) u)
+    ((res/Err _) (pb/pb-u64 0 0))))
+
+;; ---------------------------------------------------------------------------
+;; Varints, tags and raw records
+;; ---------------------------------------------------------------------------
+
+;; Hex of the varint of an exact integer.
+(def- (vhex a) ((v a)) -> str
+  (hex (pb/pb-encode-varint (u64 v))))
+
+;; Decodes the varint of hex h at 0 into "value/next" (unsigned decimal), or "ERR".
+(def- vdecode ((h str)) -> str
+  (match (pb/pb-decode-varint (unhex h) 0)
+    ((res/Ok pr) (cat (pb/pb-u64-to-udec (car pr)) "/" (str (cdr pr))))
+    ((res/Err _) "ERR")))
+
+;; Raw records of hex h as "num:wt:value" items (LEN payloads as hex, 64-bit values unsigned), or "ERR".
+(def- raw ((h str) (o pb/PbOpts)) -> str
+  (match (pb/pb-parse-fields-opts (unhex h) o)
+    ((res/Ok fs) (string-join (raw-items fs nil) " "))
+    ((res/Err _) "ERR")))
+
+;; Renders raw records.
+(def- raw-items ((fs (list pb/PbField)) (acc (list str))) -> (list str)
+  (if (null fs)
+    (reverse acc)
+    (let* ((f (car fs))
+           (w (pb/pbfield-wire f))
+           (v (match w
+                ((pb/WVarint u) (pb/pb-u64-to-udec u))
+                ((pb/WFixed64 u) (pb/pb-u64-to-udec u))
+                ((pb/WLen b) (hex b))
+                ((pb/WFixed32 x) (str x)))))
+      (raw-items (cdr fs) (cons (cat (str (pb/pbfield-num f)) ":" (str (pb/pb-wire-type w)) ":" v) acc)))))
+
+;; Varint sizes 1..10, canonical encodings, overlong acceptance and 11-byte / 2^64 rejection.
+(def- t-varints ((tl Tally)) -> Tally
+  (let ((d (pb/pb-default-opts))
+        (g (pb/pbopts-with-skip-groups (pb/pb-default-opts) t)))
+    (->> tl
+      (ck "varint 0" (equal (vhex 0) "00"))
+      (ck "varint 127 (1 byte)" (equal (vhex 127) "7f"))
+      (ck "varint 128 (2 bytes)" (equal (vhex 128) "8001"))
+      (ck "varint 16384 (3 bytes)" (equal (vhex 16384) "808001"))
+      (ck "varint 2^21 (4 bytes)" (equal (vhex 2097152) "80808001"))
+      (ck "varint 2^28 (5 bytes)" (equal (vhex 268435456) "8080808001"))
+      (ck "varint 2^35 (6 bytes)" (equal (vhex 34359738368) "808080808001"))
+      (ck "varint 2^42 (7 bytes)" (equal (vhex 4398046511104) "80808080808001"))
+      (ck "varint 2^49 (8 bytes)" (equal (vhex 562949953421312) "8080808080808001"))
+      (ck "varint 2^56 (9 bytes)" (equal (vhex 72057594037927936) "808080808080808001"))
+      (ck "varint 2^63 (10 bytes)" (equal (vhex 9223372036854775808) "80808080808080808001"))
+      (ck "varint UINT64_MAX" (equal (vhex 18446744073709551615) "ffffffffffffffffff01"))
+      (ck "varint -1 two's complement" (equal (vhex -1) "ffffffffffffffffff01"))
+      (ck "varint INT64_MIN" (equal (vhex -9223372036854775808) "80808080808080808001"))
+      (ck "varint INT64_MAX" (equal (vhex 9223372036854775807) "ffffffffffffffff7f"))
+      (ck "varint sizes 1..10"
+          (equal (list (pb/pb-varint-size (u64 0)) (pb/pb-varint-size (u64 128)) (pb/pb-varint-size (u64 16384))
+                       (pb/pb-varint-size (u64 2097152)) (pb/pb-varint-size (u64 268435456))
+                       (pb/pb-varint-size (u64 34359738368)) (pb/pb-varint-size (u64 4398046511104))
+                       (pb/pb-varint-size (u64 562949953421312)) (pb/pb-varint-size (u64 72057594037927936))
+                       (pb/pb-varint-size (u64 9223372036854775808)))
+                 (list 1 2 3 4 5 6 7 8 9 10)))
+      (ck "decode 1 byte" (equal (vdecode "7f") "127/1"))
+      (ck "decode at the two-byte boundaries" (and (equal (vdecode "8001") "128/2") (equal (vdecode "ff7f") "16383/2")))
+      (ck "two-byte fast path cannot borrow bytes past a packed field"
+          (equal (pb/pb-unpack-varints (unhex "0180")) (res/Err "protobuf: truncated input")))
+      (ck "decode 5 bytes" (equal (vdecode "ffffffff0f") "4294967295/5"))
+      (ck "decode 9 bytes" (equal (vdecode "ffffffffffffffff7f") "9223372036854775807/9"))
+      (ck "decode 10 bytes UINT64_MAX" (equal (vdecode "ffffffffffffffffff01") "18446744073709551615/10"))
+      (ck "decode overlong zero (2 bytes)" (equal (vdecode "8000") "0/2"))
+      (ck "decode overlong zero (10 bytes)" (equal (vdecode "80808080808080808000") "0/10"))
+      (ck "reject 11-byte varint" (equal (vdecode "8080808080808080808001") "ERR"))
+      (ck "reject 10th byte 0x02 (past 2^64)" (equal (vdecode "ffffffffffffffffff02") "ERR"))
+      (ck "reject 10th byte 0x7f" (equal (vdecode "ffffffffffffffffff7f") "ERR"))
+      (ck "reject truncated varint" (equal (vdecode "8080") "ERR"))
+      (ck "reject empty varint" (equal (vdecode "") "ERR"))
+      (ck "decode offset out of range" (err? (pb/pb-decode-varint "x" 2)))
+      (ck "tag 1/0" (equal (rhex (pb/pb-encode-tag 1 0)) "08"))
+      (ck "tag max field/5" (equal (rhex (pb/pb-encode-tag 536870911 5)) "fdffffff0f"))
+      (ck "tag field 0 rejected" (err? (pb/pb-encode-tag 0 0)))
+      (ck "tag field 2^29 rejected" (err? (pb/pb-encode-tag 536870912 0)))
+      (ck "tag wire type 3 rejected" (err? (pb/pb-encode-tag 1 3)))
+      (ck "raw varint" (equal (raw "089601" d) "1:0:150"))
+      (ck "raw all four wire types"
+          (equal (raw "0a03616263 0d01020304 090102030405060708 10ffffffffffffffffff01" d)
+                 "1:2:616263 1:5:67305985 1:1:578437695752307201 2:0:18446744073709551615"))
+      (ck "raw max field number" (equal (raw "f8ffffff0f00" d) "536870911:0:0"))
+      (ck "raw overlong tag accepted" (equal (raw "880000" d) "1:0:0"))
+      (ck "raw 5-byte tag accepted" (equal (raw "888080800000" d) "1:0:0"))
+      (ck "raw 6-byte tag rejected" (equal (raw "88808080800000" d) "ERR"))
+      (ck "raw 5-byte tag above 2^32 rejected" (equal (raw "f8ffffff1f00" d) "ERR"))
+      (ck "raw field number 0 rejected" (equal (raw "0001" d) "ERR"))
+      (ck "raw tag above 2^32 rejected" (equal (raw "f8ffffff1f00" d) "ERR"))
+      (ck "raw wire type 3 rejected" (equal (raw "0b0c" d) "ERR"))
+      (ck "raw wire type 4 rejected" (equal (raw "0c" d) "ERR"))
+      (ck "raw wire type 6 rejected" (equal (raw "0e00" d) "ERR"))
+      (ck "raw wire type 7 rejected" (equal (raw "0f00" d) "ERR"))
+      (ck "raw truncated fixed64" (equal (raw "090102" d) "ERR"))
+      (ck "raw truncated fixed32" (equal (raw "0d0102" d) "ERR"))
+      (ck "raw length past end" (equal (raw "0a0561" d) "ERR"))
+      (ck "raw length 0xffffffff" (equal (raw "0affffffff0f" d) "ERR"))
+      (ck "raw length 2^64 - 1" (equal (raw "0affffffffffffffffff01" d) "ERR"))
+      (ck "raw truncated tag" (equal (raw "80" d) "ERR"))
+      (ck "raw empty input" (equal (raw "" d) ""))
+      (ck "skip-groups skips a group" (equal (raw "0b0801 0c 1002" g) "2:0:2"))
+      (ck "skip-groups skips nested groups" (equal (raw "0b 13 0801 14 0c 1801" g) "3:0:1"))
+      (ck "skip-groups mismatched end-group" (equal (raw "0b14" g) "ERR"))
+      (ck "skip-groups unterminated group" (equal (raw "0b0801" g) "ERR"))
+      (ck "skip-groups stray end-group" (equal (raw "0c" g) "ERR"))
+      (ck "skip-groups depth cap"
+          (equal (raw (cat (rep "0b" 101) (rep "0c" 101)) g) "ERR"))
+      (ck "skip-groups depth 100 ok"
+          (equal (raw (cat (rep "0b" 100) (rep "0c" 100)) g) ""))
+      (ck "encode-fields canonicalizes"
+          (equal (match (pb/pb-parse-fields (unhex "8800000a0161"))
+                   ((res/Ok fs) (rhex (pb/pb-encode-fields fs)))
+                   ((res/Err _) "ERR"))
+                 "08000a0161"))
+      (ck "encode-fields rejects field 0"
+          (err? (pb/pb-field 0 (pb/WVarint (u64 1)))))
+      (ck "encode-fields rejects fixed32 -1"
+          (err? (pb/pb-field 1 (pb/WFixed32 -1))))
+      (ck "encode-fields fixed64 little-endian"
+          (equal (rhex (pb/pb-encode-fields (list (fld 2 (pb/WFixed64 (u64 18446744073709551615)))))) "11ffffffffffffffff")))))
+
+;; ---------------------------------------------------------------------------
+;; Integer kinds and ZigZag
+;; ---------------------------------------------------------------------------
+
+;; 64-bit, 32-bit truncation, ZigZag and bool decoding plus canonical re-encoding.
+(def- t-ints ((s pb/PbSchema) (tl Tally)) -> Tally
+  (->> tl
+    (ck "int64 max" (equal (vdec (fv s (dec s "10ffffffffffffffff7f") "i64")) "9223372036854775807"))
+    (ck "int64 min" (equal (vdec (fv s (dec s "1080808080808080808001") "i64")) "-9223372036854775808"))
+    (ck "uint64 max" (equal (vudec (fv s (dec s "20ffffffffffffffffff01") "u64")) "18446744073709551615"))
+    (ck "sint64 min" (equal (vdec (fv s (dec s "30ffffffffffffffffff01") "s64")) "-9223372036854775808"))
+    (ck "sint64 max" (equal (vdec (fv s (dec s "30feffffffffffffffff01") "s64")) "9223372036854775807"))
+    (ck "sint64 -1" (equal (vdec (fv s (dec s "3001") "s64")) "-1"))
+    (ck "fixed64 max" (equal (vudec (fv s (dec s "49ffffffffffffffff") "f64")) "18446744073709551615"))
+    (ck "sfixed64 min" (equal (vdec (fv s (dec s "590000000000000080") "sf64")) "-9223372036854775808"))
+    (ck "int32 -1 (10 bytes)" (equal (vdec (fv s (dec s "08ffffffffffffffffff01") "i32")) "-1"))
+    (ck "int32 -1 (5 bytes)" (equal (vdec (fv s (dec s "08ffffffff0f") "i32")) "-1"))
+    (ck "int32 min" (equal (vdec (fv s (dec s "088080808008") "i32")) "-2147483648"))
+    (ck "int32 max" (equal (vdec (fv s (dec s "08ffffffff07") "i32")) "2147483647"))
+    (ck "int32 truncates bit 32" (equal (vdec (fv s (dec s "088180808010") "i32")) "1"))
+    (ck "uint32 max" (equal (vdec (fv s (dec s "18ffffffff0f") "u32")) "4294967295"))
+    (ck "uint32 truncates 64-bit" (equal (vdec (fv s (dec s "18ffffffffffffffffff01") "u32")) "4294967295"))
+    (ck "sint32 min" (equal (vdec (fv s (dec s "28ffffffff0f") "s32")) "-2147483648"))
+    (ck "sint32 max" (equal (vdec (fv s (dec s "28feffffff0f") "s32")) "2147483647"))
+    (ck "sint32 -1/1" (and (equal (vdec (fv s (dec s "2801") "s32")) "-1") (equal (vdec (fv s (dec s "2802") "s32")) "1")))
+    (ck "bool true from 2" (equal (fv s (dec s "3802") "b") (pb/PbBool t)))
+    (ck "bool true from bit 63 only" (equal (fv s (dec s "3880808080808080808001") "b") (pb/PbBool t)))
+    (ck "bool false from overlong zero" (equal (fv s (dec s "388000") "b") (pb/PbBool nil)))
+    (ck "fixed32 max" (equal (vdec (fv s (dec s "45ffffffff") "f32")) "4294967295"))
+    (ck "sfixed32 -1" (equal (vdec (fv s (dec s "55ffffffff") "sf32")) "-1"))
+    (ck "sfixed32 min" (equal (vdec (fv s (dec s "5500000080") "sf32")) "-2147483648"))
+    (ck "enum -1" (equal (vdec (fv s (dec s "8001ffffffffffffffffff01") "e")) "-1"))
+    (ck "int32 re-encodes negatives as 10 bytes" (equal (rt s (dec s "08ffffffff0f")) "08ffffffffffffffffff01"))
+    (ck "uint32 re-encode" (equal (rt s (dec s "18ffffffffffffffffff01")) "18ffffffff0f"))
+    (ck "sint32 re-encode" (equal (rt s (dec s "28ffffffff0f")) "28ffffffff0f"))
+    (ck "bool canonical" (equal (rt s (dec s "3880808080808080808001")) "3801"))
+    (ck "int64 min re-encode" (equal (rt s (dec s "1080808080808080808001")) "1080808080808080808001"))
+    (ck "zigzag32 encode"
+        (equal (list (pb/pb-zigzag32-encode 0) (pb/pb-zigzag32-encode -1) (pb/pb-zigzag32-encode 1)
+                     (pb/pb-zigzag32-encode -2) (pb/pb-zigzag32-encode 2147483647) (pb/pb-zigzag32-encode -2147483648))
+               (list 0 1 2 3 4294967294 4294967295)))
+    (ck "zigzag32 decode"
+        (equal (list (pb/pb-zigzag32-decode 0) (pb/pb-zigzag32-decode 1) (pb/pb-zigzag32-decode 2)
+                     (pb/pb-zigzag32-decode 4294967294) (pb/pb-zigzag32-decode 4294967295))
+               (list 0 -1 1 2147483647 -2147483648)))
+    (ck "zigzag64 encode boundaries"
+        (equal (list (pb/pb-u64-to-udec (pb/pb-zigzag64-encode (u64 -1)))
+                     (pb/pb-u64-to-udec (pb/pb-zigzag64-encode (u64 -9223372036854775808)))
+                     (pb/pb-u64-to-udec (pb/pb-zigzag64-encode (u64 9223372036854775807)))
+                     (pb/pb-u64-to-udec (pb/pb-zigzag64-encode (u64 1))))
+               (list "1" "18446744073709551615" "18446744073709551614" "2")))
+    (ck "zigzag64 decode boundaries"
+        (equal (list (pb/pb-u64-to-sdec (pb/pb-zigzag64-decode (u64 18446744073709551615)))
+                     (pb/pb-u64-to-sdec (pb/pb-zigzag64-decode (u64 18446744073709551614)))
+                     (pb/pb-u64-to-sdec (pb/pb-zigzag64-decode (u64 3))))
+               (list "-9223372036854775808" "9223372036854775807" "-2")))
+    (ck "u64-from-int range"
+        (and (not (err? (pb/pb-u64-from-int 18446744073709551615))) (err? (pb/pb-u64-from-int 18446744073709551616))
+             (not (err? (pb/pb-u64-from-int -9223372036854775808))) (err? (pb/pb-u64-from-int -9223372036854775809))))
+    (ck "u64-from-int non-integers"
+        (and (err? (pb/pb-u64-from-int "7")) (err? (pb/pb-u64-from-int 1.5))
+             (err? (pb/pb-u64-from-int (* 10000000000 10000000000 10000000000 10000000000 10000000000 10000000000)))))
+    (ck "u64-to-i64 fits"
+        (and (equal (pb/pb-u64-to-i64 (u64 1152921504606846975)) (res/Some 1152921504606846975))
+             (equal (pb/pb-u64-to-i64 (u64 -1152921504606846976)) (res/Some -1152921504606846976))
+             (equal (pb/pb-u64-to-i64 (u64 -7)) (res/Some -7))))
+    (ck "u64-to-i64 overflow"
+        (and (equal (pb/pb-u64-to-i64 (u64 1152921504606846976)) (res/None))
+             (equal (pb/pb-u64-to-i64 (u64 -1152921504606846977)) (res/None))))))
+
+;; ---------------------------------------------------------------------------
+;; IEEE-754
+;; ---------------------------------------------------------------------------
+
+;; "hi:lo" hex of f64 bits.
+(def- f64h ((x f64)) -> str
+  (let ((u (pb/pb-f64-bits x)))
+    (cat (str (pb/pbu64-hi u)) ":" (str (pb/pbu64-lo u)))))
+
+;; True when x and y are the same f64 including the sign of zero (NaN equals NaN).
+(def- same-f64? ((x f64) (y f64)) -> bool
+  (cond
+    ((not (f64= x x)) (not (f64= y y)))
+    ((f64= x 0.0) (and (f64= y 0.0) (equal (f64< (f64/ 1.0 x) 0.0) (f64< (f64/ 1.0 y) 0.0))))
+    (t (f64= x y))))
+
+;; True when f64 x survives f64 -> bits -> f64 and f32 bits b map back to f32 bits b.
+(def- f64-rt? ((x f64)) -> bool
+  (same-f64? x (pb/pb-f64-from-bits (pb/pb-f64-bits x))))
+
+;; True when binary32 bits b survive bits -> f64 -> bits.
+(def- f32-rt? ((b i64)) -> bool
+  (fx= (pb/pb-f32-bits (pb/pb-f32-from-bits b)) b))
+
+;; Bit patterns, special values, rounding, NaN payload preservation and float text.
+(def- t-floats ((s pb/PbSchema) (tl Tally)) -> Tally
+  (let ((inf (f64/ 1.0 0.0)))
+    (->> tl
+      (ck "f64 bits 1.0" (equal (f64h 1.0) "1072693248:0"))
+      (ck "f64 bits -0.0" (equal (f64h -0.0) "2147483648:0"))
+      (ck "f64 bits +inf" (equal (f64h inf) "2146435072:0"))
+      (ck "f64 bits -inf" (equal (f64h (f64* inf -1.0)) "4293918720:0"))
+      (ck "f64 bits NaN canonical" (equal (f64h (f64- inf inf)) "2146959360:0"))
+      (ck "f64 bits min subnormal" (equal (f64h 5e-324) "0:1"))
+      (ck "f64 bits max subnormal" (equal (f64h 2.225073858507201e-308) "1048575:4294967295"))
+      (ck "f64 bits min normal" (equal (f64h 2.2250738585072014e-308) "1048576:0"))
+      (ck "f64 bits max" (equal (f64h 1.7976931348623157e+308) "2146435071:4294967295"))
+      (ck "f64 bits 0.1" (equal (f64h 0.1) "1069128089:2576980378"))
+      (ck "f64 round trips"
+          (and (f64-rt? 1.0) (f64-rt? -0.0) (f64-rt? 0.0) (f64-rt? inf) (f64-rt? (f64* inf -1.0)) (f64-rt? 5e-324)
+               (f64-rt? -5e-324) (f64-rt? 2.225073858507201e-308) (f64-rt? 1.7976931348623157e+308) (f64-rt? 0.1)
+               (f64-rt? 123456789.123) (f64-rt? -1e-300) (f64-rt? 4.9406564584124654e-324) (f64-rt? (f64- inf inf))))
+      (ck "f32 bits 1.0" (fx= (pb/pb-f32-bits 1.0) 1065353216))
+      (ck "f32 bits -0.0" (fx= (pb/pb-f32-bits -0.0) 2147483648))
+      (ck "f32 bits min subnormal" (fx= (pb/pb-f32-bits 1.401298464324817e-45) 1))
+      (ck "f32 bits max" (fx= (pb/pb-f32-bits 3.4028234663852886e+38) 2139095039))
+      (ck "f32 bits min normal" (fx= (pb/pb-f32-bits 1.1754943508222875e-38) 8388608))
+      (ck "f32 bits 0.1 rounds" (fx= (pb/pb-f32-bits 0.1) 1036831949))
+      (ck "f32 ties to even (2^24 + 1)" (fx= (pb/pb-f32-bits 16777217.0) 1266679808))
+      (ck "f32 overflow to inf" (fx= (pb/pb-f32-bits 1e39) 2139095040))
+      (ck "f32 -overflow to -inf" (fx= (pb/pb-f32-bits -1e39) 4286578688))
+      (ck "f32 half min subnormal ties to zero" (fx= (pb/pb-f32-bits 7.006492321624085e-46) 0))
+      (ck "f32 above half min subnormal rounds up" (fx= (pb/pb-f32-bits 7.1e-46) 1))
+      (ck "f32 subnormal rounding" (fx= (pb/pb-f32-bits 1.5e-45) 1))
+      (ck "f32 underflow" (fx= (pb/pb-f32-bits 1e-50) 0))
+      (ck "f32 NaN canonical" (fx= (pb/pb-f32-bits (f64- inf inf)) 2143289344))
+      (ck "f32 bit round trips"
+          (and (f32-rt? 0) (f32-rt? 1) (f32-rt? 8388607) (f32-rt? 8388608) (f32-rt? 2139095039) (f32-rt? 2139095040)
+               (f32-rt? 4286578688) (f32-rt? 2147483648) (f32-rt? 1036831949) (f32-rt? 3212836864)))
+      (ck "f32 from bits" (and (f64= (pb/pb-f32-from-bits 1036831949) 0.10000000149011612)
+                               (f64= (pb/pb-f32-from-bits 1) 1.401298464324817e-45)
+                               (f64= (pb/pb-f32-from-bits 2139095039) 3.4028234663852886e+38)))
+      (ck "float NaN payload kept bit-exact" (equal (rt s (dec s "650100807f")) "650100807f"))
+      (ck "float quiet NaN kept" (equal (rt s (dec s "650000c0ff")) "650000c0ff"))
+      (ck "double NaN payload kept bit-exact" (equal (rt s (dec s "69010000000000f07f")) "69010000000000f07f"))
+      (ck "float -0.0 is not a default" (equal (rt s (dec s "6500000080")) "6500000080"))
+      (ck "double -0.0 is not a default" (equal (rt s (dec s "690000000000000080")) "690000000000000080"))
+      (ck "float +0.0 is a default" (equal (rt s (dec s "6500000000")) ""))
+      (ck "float text" (equal (txt s (dec s "65cdcccc3d 690000000000000080"))
+                              "fl: 0.1\ndb: -0.0\n"))
+      (ck "float text specials" (equal (txt s (dec s "650000c07f")) "fl: nan\n"))
+      (ck "float text shortest f32"
+          (equal (map-list-txt s (list "65ffff7f7f" "6501000000" "6500008000" "650000804b" "65f9021550" "650000c0ff"
+                                       "650000807f" "650000803f" "6500000080"))
+                 (list "fl: 3.4028235e+38\n" "fl: 1.4013e-45\n" "fl: 1.1754944e-38\n" "fl: 16777216.0\n"
+                       "fl: 10000000000.0\n" "fl: nan\n" "fl: inf\n" "fl: 1.0\n" "fl: -0.0\n")))
+      (ck "double text repr layout"
+          (equal (map-list-txt s (list "699a9999999999b93f" "690000000000004043" "6900a0d885573476c3" "690100000000000000"
+                                       "69f168e388b5f8e43e" "692d431cebe2361a3f" "6977be9f1a2fdd5e40" "69000000000000f0ff"))
+                 (list "db: 0.1\n" "db: 9007199254740992.0\n" "db: -1e+17\n" "db: 5e-324\n" "db: 1e-05\n"
+                       "db: 0.0001\n" "db: 123.456\n" "db: -inf\n"))))))
+
+;; Text format of each decoded hex input.
+(def- map-list-txt ((s pb/PbSchema) (hs (list str))) -> (list str)
+  (if (null hs) nil (cons (txt s (dec s (car hs))) (map-list-txt s (cdr hs)))))
+
+;; ---------------------------------------------------------------------------
+;; Repeated fields and packed helpers
+;; ---------------------------------------------------------------------------
+
+;; Hex of a packed-helper result.
+(def- ph ((r (res/Result str str))) -> str
+  (rhex r))
+
+;; Packed and unpacked decoding of the same field, canonical packing, and the packed helpers.
+(def- t-repeated ((s pb/PbSchema) (tl Tally)) -> Tally
+  (->> tl
+    (ck "packed int32" (equal (rt s (dec s "920103010203")) "920103010203"))
+    (ck "unpacked int32 re-packed" (equal (rt s (dec s "900101900102")) "9201020102"))
+    (ck "mixed packed and unpacked concatenate" (equal (rt s (dec s "920102010290010392010104")) "92010401020304"))
+    (ck "packed=false field stays unpacked" (equal (rt s (dec s "980103")) "980103"))
+    (ck "packed payload accepted for packed=false" (equal (rt s (dec s "9a01020304")) "980103980104"))
+    (ck "packed doubles" (equal (rt s (dec s "a20110000000000000f03f0000000000000080"))
+                                "a20110000000000000f03f0000000000000080"))
+    (ck "unpacked double re-packed" (equal (rt s (dec s "a101000000000000f03f")) "a20108000000000000f03f"))
+    (ck "packed truncated element" (err? (dec s "9201020180")))
+    (ck "packed fixed32 partial word" (err? (dec s "8202050102030405")))
+    (ck "packed length past end" (err? (dec s "92010501")))
+    (ck "repeated strings keep empty items" (equal (rt s (dec s "aa010161aa0100")) "aa010161aa0100"))
+    (ck "repeated messages keep empty items" (equal (rt s (dec s "b201020801b20100")) "b201020801b20100"))
+    (ck "empty packed payload" (equal (rt s (dec s "920100")) ""))
+    (ck "packed enums with negatives" (equal (txt s (dec s "8a020b01ffffffffffffffffff01")) "re: E1\nre: ENEG\n"))
+    (ck "packed bools canonical" (equal (rt s (dec s "9202030100 02")) "920203010001"))
+    (ck "items accessor" (equal (pb/pb-list-items (fv s (dec s "920103010203") "ri32"))
+                                (list (pb/PbInt 1) (pb/PbInt 2) (pb/PbInt 3))))
+    (ck "pack varints" (equal (ph (pb/pb-pack-varints (list (u64 1) (u64 18446744073709551615)))) "01ffffffffffffffffff01"))
+    (ck "unpack varints" (equal (match (pb/pb-unpack-varints (unhex "01ffffffffffffffffff01"))
+                                  ((res/Ok us) (list (pb/pb-u64-to-udec (car us)) (pb/pb-u64-to-udec (car (cdr us)))))
+                                  ((res/Err _) nil))
+                                (list "1" "18446744073709551615")))
+    (ck "pack sint32 boundaries" (equal (ph (pb/pb-pack-sint32 (list 0 -1 1 -2147483648 2147483647)))
+                                        "000102ffffffff0ffeffffff0f"))
+    (ck "pack sint32 range" (err? (pb/pb-pack-sint32 (list 2147483648))))
+    (ck "pack sint32 BigInt element fails cleanly" (err? (pb/pb-pack-sint32 (list 1 (* 4611686018427387904 4)))))
+    (ck "pack fixed32 BigInt element fails cleanly" (err? (pb/pb-pack-fixed32 (list (* 4611686018427387904 -4)))))
+    (ck "unpack sint32" (equal (pb/pb-unpack-sint32 (unhex "000102ffffffff0ffeffffff0f"))
+                               (res/Ok (list 0 -1 1 -2147483648 2147483647))))
+    (ck "pack sint64" (equal (ph (pb/pb-pack-sint64 (list (u64 -1) (u64 9223372036854775807)))) "01feffffffffffffffff01"))
+    (ck "unpack sint64" (equal (match (pb/pb-unpack-sint64 (unhex "01feffffffffffffffff01"))
+                                 ((res/Ok us) (list (pb/pb-u64-to-sdec (car us)) (pb/pb-u64-to-sdec (car (cdr us)))))
+                                 ((res/Err _) nil))
+                               (list "-1" "9223372036854775807")))
+    (ck "pack fixed32" (equal (ph (pb/pb-pack-fixed32 (list 1 -1 4294967295))) "01000000ffffffffffffffff"))
+    (ck "pack fixed32 range" (err? (pb/pb-pack-fixed32 (list 4294967296))))
+    (ck "unpack fixed32" (equal (pb/pb-unpack-fixed32 (unhex "01000000ffffffff")) (res/Ok (list 1 4294967295))))
+    (ck "unpack fixed32 partial" (err? (pb/pb-unpack-fixed32 (unhex "0100000002"))))
+    (ck "pack fixed64" (equal (ph (pb/pb-pack-fixed64 (list (u64 1) (u64 -1)))) "0100000000000000ffffffffffffffff"))
+    (ck "unpack fixed64 partial" (err? (pb/pb-unpack-fixed64 (unhex "01000000000000"))))
+    (ck "pack float" (equal (ph (pb/pb-pack-float (list 1.0 -0.0 0.1))) "0000803f00000080cdcccc3d"))
+    (ck "unpack float" (equal (pb/pb-unpack-float (unhex "0000803fcdcccc3d")) (res/Ok (list 1.0 0.10000000149011612))))
+    (ck "pack double" (equal (ph (pb/pb-pack-double (list 1.0 5e-324))) "000000000000f03f0100000000000000"))
+    (ck "unpack double" (equal (pb/pb-unpack-double (unhex "000000000000f03f0100000000000000")) (res/Ok (list 1.0 5e-324))))
+    (ck "unpack varints truncated" (err? (pb/pb-unpack-varints (unhex "0180"))))
+    (ck "unpack empty payload" (equal (pb/pb-unpack-varints "") (res/Ok nil)))
+    (ck "unpack fixed32 element cap"
+        (err? (pb/pb-unpack-fixed32 (rep (unhex "00000000") 500001))))
+    (ck "unpack varint element cap" (err? (pb/pb-unpack-varints (rep (unhex "00") 500001))))
+    (ck "unpack at element cap" (match (pb/pb-unpack-varints (rep (unhex "00") 500000))
+                                  ((res/Ok us) (fx= (length us) 500000))
+                                  ((res/Err _) nil)))))
+
+;; ---------------------------------------------------------------------------
+;; Proto3 merging and presence
+;; ---------------------------------------------------------------------------
+
+;; Last-value-wins scalars, recursive message merges, oneof switching and explicit presence.
+(def- t-merge ((s pb/PbSchema) (tl Tally)) -> Tally
+  (->> tl
+    (ck "scalar last value wins" (equal (rt s (dec s "08010802")) "0802"))
+    (ck "explicit zero on the wire wins" (equal (rt s (dec s "08050800")) ""))
+    (ck "string last value wins" (equal (rt s (dec s "720161720162")) "720162"))
+    (ck "submessage merge" (equal (rt s (dec s "8a010208018a01021005")) "8a01050801120105"))
+    (ck "two-level submessage merge" (equal (rt s (dec s "8a01041a0208018a01051a03220178")) "8a01071a050801220178"))
+    (ck "submessage scalar override" (equal (rt s (dec s "8a010208018a01020802")) "8a01020802"))
+    (ck "oneof switch to message" (equal (rt s (dec s "ea010161f201020801")) "f201020801"))
+    (ck "oneof switch to string" (equal (rt s (dec s "f201020801ea010161")) "ea010161"))
+    (ck "oneof member keeps an explicit empty string" (equal (rt s (dec s "f80105ea0100")) "ea0100"))
+    (ck "oneof same member merges" (equal (rt s (dec s "f201020801f201021002")) "f201050801120102"))
+    (ck "optional zero is present" (equal (rt s (dec s "e00100")) "e00100"))
+    (ck "optional presence" (match (dec s "e00100")
+                              ((res/Ok m) (and (pb/pb-has s m "oi") (not (pb/pb-has s m "i32"))))
+                              ((res/Err _) nil)))
+    (ck "implicit zero is absent" (match (dec s "0800")
+                                    ((res/Ok m) (not (pb/pb-has s m "i32")))
+                                    ((res/Err _) nil)))
+    (ck "merge-from-bytes" (equal (match (dec s "0801")
+                                    ((res/Ok m) (rt s (pb/pb-merge-from-bytes s m (unhex "100592010107"))))
+                                    ((res/Err _) "ERR"))
+                                  "0801100592010107"))
+    (ck "merge-from-bytes appends lists" (equal (match (dec s "92010101")
+                                                  ((res/Ok m) (rt s (pb/pb-merge-from-bytes s m (unhex "92010102"))))
+                                                  ((res/Err _) "ERR"))
+                                                "9201020102"))))
+
+;; ---------------------------------------------------------------------------
+;; Maps
+;; ---------------------------------------------------------------------------
+
+;; Duplicate keys, defaults, message values, key ordering for every key kind and unknown entry fields.
+(def- t-maps ((s pb/PbSchema) (tl Tally)) -> Tally
+  (let ((rj (pb/pbopts-with-reject-unknown (pb/pb-default-opts) t)))
+    (->> tl
+      (ck "duplicate key last wins" (equal (rt s (dec s "ba0105080112 0161ba01050802120162ba01050801120163"))
+                                          "ba01050801120163ba01050802120162"))
+      (ck "regular encoding keeps insertion order" (equal (rt-reg s (dec s "ba01050802120162ba01050801120161"))
+                                                          "ba01050802120162ba01050801120161"))
+      (ck "deterministic encoding sorts keys" (equal (rt s (dec s "ba01050802120162ba01050801120161"))
+                                                     "ba01050801120161ba01050802120162"))
+      (ck "negative int32 keys first" (equal (rt s (dec s "ba01050801120161ba010e08ffffffffffffffffff01120162"))
+                                             "ba010e08ffffffffffffffffff01120162ba01050801120161"))
+      (ck "missing key defaults" (equal (rt s (dec s "ba0103120161")) "ba01050800120161"))
+      (ck "missing value defaults" (equal (rt s (dec s "ba01020805")) "ba010408051200"))
+      (ck "message value" (equal (rt s (dec s "c201070a016b12020801")) "c201070a016b12020801"))
+      (ck "missing message value is empty" (equal (rt s (dec s "c201030a016b")) "c201050a016b1200"))
+      (ck "message value merges within an entry" (equal (rt s (dec s "c2010b0a016b1202080112021002"))
+                                                        "c2010a0a016b12050801120102"))
+      (ck "duplicate key replaces a message value" (equal (rt s (dec s "c201070a016b12020801c201070a016b12021002"))
+                                                          "c201080a016b1203120102"))
+      (ck "bool keys false first" (equal (rt s (dec s "ca010408011005ca010408001006"))
+                                         "ca010408001006ca010408011005"))
+      (ck "sint64 keys signed order" (equal (rt s (dec s "d2010708001502000000d20107080115010000 00"))
+                                            "d2010708011501000000d2010708001502000000"))
+      (ck "uint64 keys unsigned order" (equal (rt s (dec s "da010d08ffffffffffffffffff011001da0104080110 01"))
+                                              "da010408011001da010d08ffffffffffffffffff011001"))
+      (ck "enum map values print names" (equal (txt s (dec s "9a020e0a017810ffffffffffffffffff01"))
+                                               "me {\n  key: \"x\"\n  value: ENEG\n}\n"))
+      (ck "unknown entry fields are dropped" (equal (rt s (dec s "ba010708011201611801")) "ba01050801120161"))
+      (ck "unknown entry fields rejected on request" (err? (dec-o s "t.All" "ba010708011201611801" rj)))
+      (ck "entry key wire mismatch skipped" (equal (rt s (dec s "ba01050a01781200")) "ba010408001200"))
+      (ck "map text sorted" (equal (txt s (dec s "ba01050802120162ba01050801120163"))
+                                   "mis {\n  key: 1\n  value: \"c\"\n}\nmis {\n  key: 2\n  value: \"b\"\n}\n"))
+      (ck "map lookup" (match (dec s "ba01050802120162")
+                         ((res/Ok m) (and (equal (pb/pb-map-get s m "mis" (pb/PbInt 2)) (res/Some (pb/PbStr "b")))
+                                          (equal (pb/pb-map-get s m "mis" (pb/PbInt 3)) (res/None))))
+                         ((res/Err _) nil)))
+      (ck "map entries accessor" (equal (pb/pb-map-entries (fv s (dec s "ba01050802120162") "mis"))
+                                        (list (cons (pb/PbInt 2) (pb/PbStr "b")))))
+      (ck "invalid UTF-8 map key" (err? (dec s "c201050a02c0801200")))
+      (ck "map entry truncated" (err? (dec s "ba01050801")))
+      (ck "map entry inner truncation" (err? (dec s "ba01020801ba01021280"))))))
+
+;; ---------------------------------------------------------------------------
+;; Malformed input, unknown fields and groups
+;; ---------------------------------------------------------------------------
+
+;; UTF-8 validation, invalid wire types and tags, truncation, unknown-field preservation and groups.
+(def- t-errors ((s pb/PbSchema) (tl Tally)) -> Tally
+  (let ((rj (pb/pbopts-with-reject-unknown (pb/pb-default-opts) t))
+        (g (pb/pbopts-with-skip-groups (pb/pb-default-opts) t)))
+    (->> tl
+      (ck "overlong 2-byte UTF-8" (err? (dec s "7202c080")))
+      (ck "overlong 3-byte UTF-8" (err? (dec s "7203e08080")))
+      (ck "overlong 4-byte UTF-8" (err? (dec s "7204f0808080")))
+      (ck "UTF-16 surrogate" (err? (dec s "7203eda080")))
+      (ck "code point above U+10FFFF" (err? (dec s "7204f4908080")))
+      (ck "truncated UTF-8" (err? (dec s "7201c3")))
+      (ck "invalid UTF-8 byte 0xff" (err? (dec s "7201ff")))
+      (ck "stray continuation byte" (err? (dec s "720480616263")))
+      (ck "valid 4-byte UTF-8" (equal (rt s (dec s "7204f09f9880")) "7204f09f9880"))
+      (ck "valid U+FFFF and U+10FFFF" (equal (rt s (dec s "7207efbfbff48fbfbf")) "7207efbfbff48fbfbf"))
+      (ck "bytes accept any byte" (equal (rt s (dec s "7a02c080")) "7a02c080"))
+      (ck "repeated string UTF-8 checked" (err? (dec s "aa0102c080")))
+      (ck "valid-utf8? helper" (and (pb/pb-valid-utf8? "plain ascii text") (pb/pb-valid-utf8? (unhex "c3a9e282acf09f9880"))
+                                    (not (pb/pb-valid-utf8? (unhex "eda080"))) (not (pb/pb-valid-utf8? (unhex "f5808080")))))
+      (ck "wire type 3 rejected" (err? (dec s "0b0c")))
+      (ck "wire type 4 rejected" (err? (dec s "0c")))
+      (ck "wire type 6 rejected" (err? (dec s "0e00")))
+      (ck "wire type 7 rejected" (err? (dec s "0f00")))
+      (ck "field number 0 rejected" (err? (dec s "0001")))
+      (ck "tag above 2^32 rejected" (err? (dec s "f8ffffff1f00")))
+      (ck "6-byte tag rejected" (err? (dec s "88808080800001")))
+      (ck "5-byte tag accepted" (equal (rt s (dec s "888080800001")) "0801"))
+      (ck "truncated fixed64" (err? (dec s "490102")))
+      (ck "truncated string" (err? (dec s "720561")))
+      (ck "truncated tag" (err? (dec s "80")))
+      (ck "submessage length past end" (err? (dec s "8a01050801")))
+      (ck "truncated varint inside submessage" (err? (dec s "8a01020880")))
+      (ck "11-byte varint value" (err? (dec s "088080808080808080808001")))
+      (ck "wire mismatch kept as unknown" (equal (rt s (dec s "0a0178")) "0a0178"))
+      (ck "wire mismatch leaves the field unset" (equal (fv s (dec s "0a0178") "i32") (pb/PbInt 0)))
+      (ck "wire mismatch rejected on request" (err? (dec-o s "t.All" "0a0178" rj)))
+      (ck "unknown fields after known fields" (equal (rt s (dec s "a806010801")) "0801a80601"))
+      (ck "unknown fields kept by regular encoding" (equal (rt-reg s (dec s "a806010801")) "0801a80601"))
+      (ck "unknown field accessor" (match (dec s "a80601")
+                                     ((res/Ok m) (equal (length (pb/pb-msg-unknown m)) 1))
+                                     ((res/Err _) nil)))
+      (ck "unknown fields rejected on request" (err? (dec-o s "t.All" "a80601" rj)))
+      (ck "unknown fields in text" (equal (txt s (dec s "a80601ad0601000000a9060100000000000000aa06026100"))
+                                          "101: 1\n101: 0x00000001\n101: 0x0000000000000001\n101: \"a\\000\"\n"))
+      (ck "unknown fields in nested messages" (equal (rt s (dec s "8a0103a80601")) "8a0103a80601"))
+      (ck "unknown type name" (err? (pb/pb-decode-msg s "t.Missing" "")))
+      (ck "leading dot type name" (not (err? (pb/pb-decode-msg s ".t.All" (unhex "0801")))))
+      (ck "groups rejected by default" (err? (dec s "0b0801 0c")))
+      (ck "groups skipped on request" (equal (rt s (dec-o s "t.All" "0b08010c0801" g)) "0801"))
+      (ck "group inside a submessage skipped" (equal (rt s (dec-o s "t.All" "8a01040b0c0802" g)) "8a01020802"))
+      (ck "unterminated group" (err? (dec-o s "t.All" "0b0801" g))))))
+
+;; ---------------------------------------------------------------------------
+;; Depth, field and byte limits
+;; ---------------------------------------------------------------------------
+
+;; k nested Node.child levels as bytes (the innermost Node is empty).
+(def- nest ((k i64) (acc str)) -> str
+  (if (fx<= k 0)
+    acc
+    (nest (fx- k 1) (cat (unhex "0a") (pb/pb-encode-varint (pb/pb-u64 0 (len acc))) acc))))
+
+;; Wraps m in k more Node.child levels through pb-set.
+(def- deep-node ((s pb/PbSchema) (k i64) (m pb/PbMsg)) -> pb/PbMsg
+  (if (fx<= k 0)
+    m
+    (match (build s "t.Node" (list (cons "child" (pb/PbMsgV m))))
+      ((res/Ok o) (deep-node s (fx- k 1) o))
+      ((res/Err _) m))))
+
+;; Depth 100 vs 101 (decoder, encoder and text), max-fields boundaries, max-bytes and exact output caps.
+(def- t-limits ((s pb/PbSchema) (leaf pb/PbMsg) (tl Tally)) -> Tally
+  (let* ((d (pb/pb-default-opts))
+         (d5 (pb/pbopts-with-max-depth d 5))
+         (d2 (pb/pbopts-with-max-depth d 2))
+         (d1 (pb/pbopts-with-max-depth d 1))
+         (f10 (pb/pbopts-with-max-fields d 10))
+         (b3 (pb/pbopts-with-max-bytes d 3))
+         (c1000 (pb/pbopts-with-max-bytes d 1000))
+         (n100 (deep-node s 100 leaf))
+         (n101 (deep-node s 1 n100)))
+    (->> tl
+      (ck "decode depth 100" (not (err? (pb/pb-decode-msg s "t.Node" (nest 100 "")))))
+      (ck "decode depth 101 rejected" (err? (pb/pb-decode-msg s "t.Node" (nest 101 ""))))
+      (ck "decode depth 1000 rejected" (err? (pb/pb-decode-msg s "t.Node" (nest 1000 ""))))
+      (ck "max-depth 5 accepts 5" (not (err? (pb/pb-decode-msg-opts s "t.Node" (nest 5 "") d5))))
+      (ck "max-depth 5 rejects 6" (err? (pb/pb-decode-msg-opts s "t.Node" (nest 6 "") d5)))
+      (ck "map entry and value count as levels"
+          (and (not (err? (pb/pb-decode-msg-opts s "t.Node" (unhex "1a0408011200") d2)))
+               (err? (pb/pb-decode-msg-opts s "t.Node" (unhex "1a0408011200") d1))
+               (not (err? (pb/pb-decode-msg-opts s "t.Node" (unhex "1a020801") d1)))))
+      (ck "encode depth 100" (not (err? (pb/pb-encode-deterministic s n100))))
+      (ck "encode depth 101 rejected" (err? (pb/pb-encode-deterministic s n101)))
+      (ck "regular encode depth 101 rejected" (err? (pb/pb-encode-msg s n101)))
+      (ck "text depth 101 rejected" (err? (pb/pb-to-text s n101)))
+      (ck "depth-100 round trip" (equal (rhex (pb/pb-encode-deterministic s n100)) (hex (nest 100 ""))))
+      (ck "max-fields 10 records" (not (err? (dec-o s "t.All" (rep "0801" 10) f10))))
+      (ck "max-fields 11 records rejected" (err? (dec-o s "t.All" (rep "0801" 11) f10)))
+      (ck "max-fields counts packed elements" (not (err? (dec-o s "t.All" "920109010101010101010101" f10))))
+      (ck "max-fields packed overflow" (err? (dec-o s "t.All" "92010a01010101010101010101" f10)))
+      (ck "max-fields counts nested records" (err? (dec-o s "t.All" (cat (rep "0801" 8) "8a0104080110 01") f10)))
+      (ck "max-fields default 500,000" (not (err? (dec s (rep "0801" 1000)))))
+      (ck "max-bytes 3 accepts 3 bytes" (not (err? (dec-o s "t.All" "089601" b3))))
+      (ck "max-bytes 3 rejects 4 bytes" (err? (dec-o s "t.All" "08011001" b3)))
+      (ck "raw parse honors max-fields" (err? (pb/pb-parse-fields-opts (unhex (rep "0801" 11)) f10)))
+      (ck "raw parse honors max-bytes" (err? (pb/pb-parse-fields-opts (unhex "08011001") b3)))
+      (ck "length prefix 0xffffffff" (err? (dec s "7affffffff0f")))
+      (ck "packed length bomb" (err? (dec s "9201ffffff7f")))
+      (ck "exact output cap accepted"
+          (match (build s "t.All" (list (cons "by" (pb/PbBytes (rep "x" 997)))))
+            ((res/Ok m) (match (pb/pb-encode-deterministic-opts s m c1000)
+                          ((res/Ok b) (fx= (len b) 1000))
+                          ((res/Err _) nil)))
+            ((res/Err _) nil)))
+      (ck "output cap + 1 rejected before allocation"
+          (match (build s "t.All" (list (cons "by" (pb/PbBytes (rep "x" 998)))))
+            ((res/Ok m) (and (err? (pb/pb-encode-deterministic-opts s m c1000)) (err? (pb/pb-encode-msg-opts s m c1000))))
+            ((res/Err _) nil)))
+      (ck "text output cap" (match (build s "t.All" (list (cons "by" (pb/PbBytes (rep "x" 997)))))
+                              ((res/Ok m) (err? (pb/pb-to-text-opts s m c1000)))
+                              ((res/Err _) nil))))))
+
+;; ---------------------------------------------------------------------------
+;; Options
+;; ---------------------------------------------------------------------------
+
+;; Option fields as a list.
+(def- opts-list ((o pb/PbOpts)) -> (list i64)
+  (list (pb/pbopts-max-bytes o) (pb/pbopts-max-depth o) (pb/pbopts-max-fields o)))
+
+;; Defaults and BigInt-safe clamping of every numeric setter (2^62, 10^100, negatives, non-integers).
+(def- t-opts ((tl Tally)) -> Tally
+  (let* ((d (pb/pb-default-opts))
+         (p62 (* 4611686018427387904 1))
+         (big (* 10000000000 10000000000 10000000000 10000000000 10000000000 10000000000 10000000000 10000000000
+                 10000000000 10000000000)))
+    (->> tl
+      (ck "defaults" (and (equal (opts-list d) (list 67108864 100 500000)) (not (pb/pbopts-reject-unknown d))
+                          (not (pb/pbopts-skip-groups d))))
+      (ck "max-bytes 2^62 clamps" (fx= (pb/pbopts-max-bytes (pb/pbopts-with-max-bytes d p62)) 67108864))
+      (ck "max-bytes -2^62 clamps" (fx= (pb/pbopts-max-bytes (pb/pbopts-with-max-bytes d (- 0 p62))) 0))
+      (ck "max-bytes 10^100 clamps" (fx= (pb/pbopts-max-bytes (pb/pbopts-with-max-bytes d big)) 67108864))
+      (ck "max-bytes -10^100 clamps" (fx= (pb/pbopts-max-bytes (pb/pbopts-with-max-bytes d (- 0 big))) 0))
+      (ck "max-bytes string is 0" (fx= (pb/pbopts-max-bytes (pb/pbopts-with-max-bytes d "123")) 0))
+      (ck "max-bytes float is 0" (fx= (pb/pbopts-max-bytes (pb/pbopts-with-max-bytes d 1.5)) 0))
+      (ck "max-bytes nil is 0" (fx= (pb/pbopts-max-bytes (pb/pbopts-with-max-bytes d nil)) 0))
+      (ck "max-bytes in range" (fx= (pb/pbopts-max-bytes (pb/pbopts-with-max-bytes d 4096)) 4096))
+      (ck "max-depth clamps" (equal (list (pb/pbopts-max-depth (pb/pbopts-with-max-depth d p62))
+                                          (pb/pbopts-max-depth (pb/pbopts-with-max-depth d -1))
+                                          (pb/pbopts-max-depth (pb/pbopts-with-max-depth d big))
+                                          (pb/pbopts-max-depth (pb/pbopts-with-max-depth d 50))
+                                          (pb/pbopts-max-depth (pb/pbopts-with-max-depth d 'x)))
+                                    (list 100 0 100 50 0)))
+      (ck "max-fields clamps" (equal (list (pb/pbopts-max-fields (pb/pbopts-with-max-fields d big))
+                                           (pb/pbopts-max-fields (pb/pbopts-with-max-fields d (- 0 p62)))
+                                           (pb/pbopts-max-fields (pb/pbopts-with-max-fields d 7))
+                                           (pb/pbopts-max-fields (pb/pbopts-with-max-fields d 500001)))
+                                     (list 500000 0 7 500000)))
+      (ck "policy setters" (and (pb/pbopts-reject-unknown (pb/pbopts-with-reject-unknown d 1))
+                                (not (pb/pbopts-reject-unknown (pb/pbopts-with-reject-unknown d nil)))
+                                (pb/pbopts-skip-groups (pb/pbopts-with-skip-groups d t))))
+      (ck "max-bytes 0 accepts only empty input"
+          (equal (list (pb/pb-parse-fields-opts "" (pb/pbopts-with-max-bytes d 0))
+                       (match (pb/pb-parse-fields-opts (unhex "0801") (pb/pbopts-with-max-bytes d 0)) ((res/Ok _) "ok") ((res/Err _) "err")))
+                 (list (res/Ok nil) "err"))))))
+
+;; ---------------------------------------------------------------------------
+;; Schema parser
+;; ---------------------------------------------------------------------------
+
+;; True when schema text fails to parse with a schema error.
+(def- bad-schema? ((text str)) -> bool
+  (match (pb/pb-schema-parse text)
+    ((res/Ok _) nil)
+    ((res/Err e) (string-eq-at e 0 "protobuf: schema"))))
+
+;; True when schema text parses.
+(def- good-schema? ((text str)) -> bool
+  (match (pb/pb-schema-parse text)
+    ((res/Ok _) t)
+    ((res/Err _) nil)))
+
+;; Field definition by name.
+(def- fdef ((s pb/PbSchema) (tn str) (name str)) -> (res/Option pb/PbFieldDef)
+  (fdef-loop (pb/pb-schema-fields s tn) name))
+
+;; Finds a field definition by name.
+(def- fdef-loop ((fs (list pb/PbFieldDef)) (name str)) -> (res/Option pb/PbFieldDef)
+  (cond
+    ((null fs) (res/None))
+    ((equal (pb/pbfielddef-name (car fs)) name) (res/Some (car fs)))
+    (t (fdef-loop (cdr fs) name))))
+
+;; "kind/label/packed/type/key/oneof" summary of a field.
+(def- fsum ((s pb/PbSchema) (tn str) (name str)) -> str
+  (match (fdef s tn name)
+    ((res/Some f) (cat (str (pb/pbfielddef-kind f)) "/" (str (pb/pbfielddef-label f)) "/" (if (pb/pbfielddef-packed f) "p" "-")
+                       "/" (pb/pbfielddef-type-name f) "/" (str (pb/pbfielddef-key-kind f)) "/" (str (pb/pbfielddef-oneof f))))
+    ((res/None) "none")))
+
+;; Names, kinds, labels, scoping and every rejected construct.
+(def- t-schema ((s pb/PbSchema) (tl Tally)) -> Tally
+  (->> tl
+    (ck "message names" (equal (pb/pb-schema-message-names s)
+                               (list "t.All" "t.Node" "t.Outer" "t.Outer.Mid" "t.Outer.Mid.In" "t.Sub")))
+    (ck "enum names" (equal (pb/pb-schema-enum-names s) (list "t.E")))
+    (ck "field count" (fx= (length (pb/pb-schema-fields s "t.All")) 35))
+    (ck "implicit scalar" (equal (fsum s "t.All" "i32") "5/0/-//0/-1"))
+    (ck "message field has presence" (equal (fsum s "t.All" "sub") "11/1/-/t.Sub/0/-1"))
+    (ck "packed by default" (equal (fsum s "t.All" "ri32") "5/2/p//0/-1"))
+    (ck "packed=false" (equal (fsum s "t.All" "rs64") "18/2/-//0/-1"))
+    (ck "strings never packed" (equal (fsum s "t.All" "rs") "9/2/-//0/-1"))
+    (ck "map field" (equal (fsum s "t.All" "mis") "9/3/-//5/-1"))
+    (ck "map message value" (equal (fsum s "t.All" "msub") "11/3/-/t.Sub/9/-1"))
+    (ck "optional field" (equal (fsum s "t.All" "oi") "5/1/-//0/-1"))
+    (ck "oneof members" (and (equal (fsum s "t.All" "os") "9/1/-//0/0") (equal (fsum s "t.All" "oi64") "3/1/-//0/0")))
+    (ck "enum field" (equal (fsum s "t.All" "e") "14/0/-/t.E/0/-1"))
+    (ck "nested scoping" (equal (fsum s "t.Outer" "direct") "11/1/-/t.Outer.Mid.In/0/-1"))
+    (ck "inner scope first" (equal (fsum s "t.Outer.Mid" "in") "11/1/-/t.Outer.Mid.In/0/-1"))
+    (ck "fully qualified reference" (equal (fsum s "t.Outer" "e") "14/0/-/t.E/0/-1"))
+    (ck "enum lookups" (and (equal (pb/pb-enum-name s "t.E" -1) (res/Some "ENEG")) (equal (pb/pb-enum-name s "t.E" 9) (res/None))
+                            (equal (pb/pb-enum-value s "t.E" "E1") (res/Some 1))))
+    (ck "kind names" (equal (list (pb/pb-kind-name 17) (pb/pb-kind-name 11) (pb/pb-kind-name 99)) (list "sint32" "message" "unknown")))
+    (ck "minimal schema" (good-schema? "message A {}"))
+    (ck "allow_alias" (good-schema? "enum E { option allow_alias = true; A = 0; B = 0; }"))
+    (ck "options and json_name ignored" (good-schema? "option java_package = \"x\"; message A { int32 a = 1 [json_name = \"b\", deprecated = true]; }"))
+    (ck "hex and octal field numbers" (equal (match (pb/pb-schema-parse "message A { int32 a = 0x10; int32 b = 010; }")
+                                               ((res/Ok s2) (map-list-num (pb/pb-schema-fields s2 "A")))
+                                               ((res/Err _) nil))
+                                             (list 8 16)))
+    (ck "duplicate field number" (bad-schema? "message A { int32 a = 1; int32 b = 1; }"))
+    (ck "duplicate field name" (bad-schema? "message A { int32 a = 1; int64 a = 2; }"))
+    (ck "field number 0" (bad-schema? "message A { int32 a = 0; }"))
+    (ck "field number 2^29" (bad-schema? "message A { int32 a = 536870912; }"))
+    (ck "field numbers 19000..19999" (bad-schema? "message A { int32 a = 19500; }"))
+    (ck "reserved number" (bad-schema? "message A { reserved 2 to 4; int32 a = 3; }"))
+    (ck "reserved max" (bad-schema? "message A { reserved 10 to max; int32 a = 99; }"))
+    (ck "reserved name" (bad-schema? "message A { reserved \"a\"; int32 a = 1; }"))
+    (ck "overlapping reserved ranges" (bad-schema? "message A { reserved 10 to 20, 2 to 30; int32 a = 25; }"))
+    (ck "nested reserved ranges" (bad-schema? "message A { reserved 1 to 100, 50 to 60; int32 a = 70; }"))
+    (ck "field between reserved ranges" (good-schema? "message A { reserved 5, 1 to 3; int32 a = 4; int32 b = 6; }"))
+    (ck "unknown type" (bad-schema? "message A { Missing m = 1; }"))
+    (ck "map float key" (bad-schema? "message A { map<float, int32> m = 1; }"))
+    (ck "map bytes key" (bad-schema? "message A { map<bytes, int32> m = 1; }"))
+    (ck "map enum key" (bad-schema? "enum E { Z = 0; } message A { map<E, int32> m = 1; }"))
+    (ck "repeated map" (bad-schema? "message A { repeated map<int32, int32> m = 1; }"))
+    (ck "packed string" (bad-schema? "message A { repeated string s = 1 [packed = true]; }"))
+    (ck "packed singular" (bad-schema? "message A { int32 s = 1 [packed = true]; }"))
+    (ck "required" (bad-schema? "message A { required int32 a = 1; }"))
+    (ck "default value" (bad-schema? "message A { int32 a = 1 [default = 5]; }"))
+    (ck "proto2 syntax" (bad-schema? "syntax = \"proto2\"; message A {}"))
+    (ck "late syntax" (bad-schema? "message A {} syntax = \"proto3\";"))
+    (ck "import" (bad-schema? "import \"other.proto\"; message A {}"))
+    (ck "service" (bad-schema? "service S {}"))
+    (ck "enum must start at zero" (bad-schema? "enum E { A = 1; }"))
+    (ck "enum duplicate value" (bad-schema? "enum E { A = 0; B = 0; }"))
+    (ck "enum duplicate name" (bad-schema? "enum E { A = 0; A = 1; }"))
+    (ck "enum value range" (bad-schema? "enum E { A = 0; B = 2147483648; }"))
+    (ck "duplicate message" (bad-schema? "message A {} message A {}"))
+    (ck "message and enum clash" (bad-schema? "message A {} enum A { Z = 0; }"))
+    (ck "group syntax" (bad-schema? "message A { group G = 1 {} }"))
+    (ck "oneof repeated member" (bad-schema? "message A { oneof o { repeated int32 a = 1; } }"))
+    (ck "unterminated message" (bad-schema? "message A { int32 a = 1;"))
+    (ck "unterminated comment" (bad-schema? "message A {} /* never closed"))
+    (ck "unterminated string" (bad-schema? "syntax = \"proto3"))
+    (ck "bad character" (bad-schema? "message A { int32 a = 1; } $"))
+    (ck "missing semicolon" (bad-schema? "message A { int32 a = 1 }"))
+    (ck "extensions" (bad-schema? "message A { extensions 100 to 200; }"))
+    (ck "declaration nesting 100" (good-schema? (cat (rep "message A { " 100) (rep "} " 100))))
+    (ck "declaration nesting 101 rejected" (bad-schema? (cat (rep "message A { " 101) (rep "} " 101))))
+    (ck "declaration nesting bomb rejected" (bad-schema? (rep "message A { " 100000)))
+    (ck "package prefix resolution" (good-schema? "package a.b; message X { a.b.Y y = 1; .a.b.Y z = 2; } message Y {}"))
+    (ck "scope stops at first match" (bad-schema? "message A { message B {} } message C { message A {} A.B x = 1; }"))))
+
+;; Field numbers of (number . value) pairs, in order.
+(def- map-list-car ((ps (list (pair i64 pb/PbVal)))) -> (list i64)
+  (if (null ps) nil (cons (car (car ps)) (map-list-car (cdr ps)))))
+
+;; Field numbers of definitions, in order.
+(def- map-list-num ((fs (list pb/PbFieldDef))) -> (list i64)
+  (if (null fs) nil (cons (pb/pbfielddef-num (car fs)) (map-list-num (cdr fs)))))
+
+;; ---------------------------------------------------------------------------
+;; Message API and text format
+;; ---------------------------------------------------------------------------
+
+;; Type checks and normalization in pb-set, defaults, presence, clearing, list and map helpers, orders and equality.
+(def- t-api ((s pb/PbSchema) (all pb/PbMsg) (tl Tally)) -> Tally
+  (->> tl
+    (ck "int32 rejects strings" (err? (pb/pb-set s all "i32" (pb/PbStr "1"))))
+    (ck "int32 range" (and (err? (pb/pb-set s all "i32" (pb/PbInt 2147483648))) (not (err? (pb/pb-set s all "i32" (pb/PbInt -2147483648))))))
+    (ck "uint32 rejects negatives" (err? (pb/pb-set s all "u32" (pb/PbInt -1))))
+    (ck "uint32 accepts 2^32 - 1" (not (err? (pb/pb-set s all "u32" (pb/PbInt 4294967295)))))
+    (ck "uint64 rejects negative fixnums" (err? (pb/pb-set s all "u64" (pb/PbInt -1))))
+    (ck "int64 sign-extends fixnums" (equal (match (pb/pb-set s all "i64" (pb/PbInt -1))
+                                              ((res/Ok m) (rhex (pb/pb-encode-deterministic s m)))
+                                              ((res/Err _) "ERR"))
+                                            "10ffffffffffffffffff01"))
+    (ck "string rejects invalid UTF-8" (err? (pb/pb-set s all "s" (pb/PbStr (unhex "c080")))))
+    (ck "string accepts valid bytes" (equal (match (pb/pb-set s all "s" (pb/PbBytes "ok"))
+                                              ((res/Ok m) (res/result-unwrap-or (pb/pb-get s m "s") (pb/PbBool nil)))
+                                              ((res/Err _) (pb/PbBool nil)))
+                                            (pb/PbStr "ok")))
+    (ck "bytes accepts strings" (equal (match (pb/pb-set s all "by" (pb/PbStr "ok"))
+                                         ((res/Ok m) (res/result-unwrap-or (pb/pb-get s m "by") (pb/PbBool nil)))
+                                         ((res/Err _) (pb/PbBool nil)))
+                                       (pb/PbBytes "ok")))
+    (ck "message type checked" (err? (pb/pb-set s all "sub" (pb/PbMsgV all))))
+    (ck "repeated needs a list" (err? (pb/pb-set s all "ri32" (pb/PbInt 1))))
+    (ck "list elements checked" (err? (pb/pb-set s all "ri32" (pb/pb-list (list (pb/PbInt 1) (pb/PbStr "x"))))))
+    (ck "float bits range" (err? (pb/pb-set s all "fl" (pb/PbFloat 4294967296))))
+    (ck "unknown field name" (err? (pb/pb-set s all "nope" (pb/PbInt 1))))
+    (ck "add to repeated" (equal (match (pb/pb-add s all "ri32" (pb/PbInt 7))
+                                   ((res/Ok m) (match (pb/pb-add s m "ri32" (pb/PbInt 8))
+                                                 ((res/Ok m2) (rhex (pb/pb-encode-deterministic s m2)))
+                                                 ((res/Err _) "ERR")))
+                                   ((res/Err _) "ERR"))
+                                 "9201020708"))
+    (ck "add to singular rejected" (err? (pb/pb-add s all "i32" (pb/PbInt 1))))
+    (ck "map put type checked" (err? (pb/pb-map-put s all "mis" (pb/PbStr "k") (pb/PbStr "v"))))
+    (ck "map put on non-map rejected" (err? (pb/pb-map-put s all "i32" (pb/PbInt 1) (pb/PbInt 1))))
+    (ck "defaults for unset fields"
+        (equal (list (res/result-unwrap-or (pb/pb-get s all "i32") (pb/PbBool t))
+                     (res/result-unwrap-or (pb/pb-get s all "s") (pb/PbBool t))
+                     (res/result-unwrap-or (pb/pb-get s all "u64") (pb/PbBool t))
+                     (res/result-unwrap-or (pb/pb-get s all "fl") (pb/PbBool t)))
+               (list (pb/PbInt 0) (pb/PbStr "") (pb/pb-int64 0) (pb/PbFloat 0))))
+    (ck "default submessage type" (equal (match (pb/pb-get s all "sub")
+                                           ((res/Ok (pb/PbMsgV m)) (pb/pb-msg-type m))
+                                           ((res/Ok _) "?")
+                                           ((res/Err _) "ERR"))
+                                         "t.Sub"))
+    (ck "pb-get unknown field" (err? (pb/pb-get s all "nope")))
+    (ck "clear" (equal (match (build s "t.All" (list (cons "i32" (pb/PbInt 3)) (cons "s" (pb/PbStr "x"))))
+                         ((res/Ok m) (match (pb/pb-clear s m "i32")
+                                       ((res/Ok m2) (rhex (pb/pb-encode-deterministic s m2)))
+                                       ((res/Err _) "ERR")))
+                         ((res/Err _) "ERR"))
+                       "720178"))
+    (ck "oneof set clears siblings" (equal (match (build s "t.All" (list (cons "os" (pb/PbStr "a")) (cons "oi64" (pb/pb-int64 2))))
+                                             ((res/Ok m) (rhex (pb/pb-encode-deterministic s m)))
+                                             ((res/Err _) "ERR"))
+                                           "f80102"))
+    (ck "insertion order vs canonical order"
+        (match (build s "t.All" (list (cons "s" (pb/PbStr "x")) (cons "i32" (pb/PbInt 1))))
+          ((res/Ok m) (and (equal (rhex (pb/pb-encode-msg s m)) "7201780801")
+                           (equal (rhex (pb/pb-encode-deterministic s m)) "0801720178")
+                           (equal (pb/pb-msg-fields m) (list (cons 14 (pb/PbStr "x")) (cons 1 (pb/PbInt 1))))))
+          ((res/Err _) nil)))
+    (ck "map insertion order vs sorted"
+        (match (pb/pb-map-put s all "mis" (pb/PbInt 9) (pb/PbStr "a"))
+          ((res/Ok m) (match (pb/pb-map-put s m "mis" (pb/PbInt -9) (pb/PbStr "b"))
+                        ((res/Ok m2) (and (equal (rhex (pb/pb-encode-msg s m2)) "ba01050809120161ba010e08f7ffffffffffffffff01120162")
+                                          (equal (rhex (pb/pb-encode-deterministic s m2)) "ba010e08f7ffffffffffffffff01120162ba01050809120161")))
+                        ((res/Err _) nil)))
+          ((res/Err _) nil)))
+    (ck "equality ignores insertion order"
+        (match (build s "t.All" (list (cons "s" (pb/PbStr "x")) (cons "i32" (pb/PbInt 1))))
+          ((res/Ok m1) (match (build s "t.All" (list (cons "i32" (pb/PbInt 1)) (cons "s" (pb/PbStr "x"))))
+                         ((res/Ok m2) (and (pb/pb-msg-equal? s m1 m2) (not (pb/pb-msg-equal? s m1 all))))
+                         ((res/Err _) nil)))
+          ((res/Err _) nil)))
+    (ck "unknown message type" (err? (pb/pb-msg-new s "t.Nope")))
+    (ck "re-set after clear moves the field last"
+        (match (build s "t.All" (list (cons "s" (pb/PbStr "x")) (cons "i32" (pb/PbInt 1)) (cons "os" (pb/PbStr "a"))
+                                      (cons "oi64" (pb/pb-int64 2)) (cons "os" (pb/PbStr "b"))))
+          ((res/Ok m) (and (equal (map-list-car (pb/pb-msg-fields m)) (list 14 1 29))
+                           (equal (rhex (pb/pb-encode-msg s m)) "7201780801ea010162")
+                           (match (pb/pb-clear s m "s")
+                             ((res/Ok m2) (and (equal (map-list-car (pb/pb-msg-fields m2)) (list 1 29))
+                                               (match (pb/pb-set s m2 "s" (pb/PbStr "y"))
+                                                 ((res/Ok m3) (equal (rhex (pb/pb-encode-msg s m3)) "0801ea010162720179"))
+                                                 ((res/Err _) nil))))
+                             ((res/Err _) nil))))
+          ((res/Err _) nil)))
+    (ck "float and double helpers" (and (f64= (pb/pb-val-f64 (pb/pb-float 0.5)) 0.5) (f64= (pb/pb-val-f64 (pb/pb-double 0.1)) 0.1)))))
+
+;; Complete text-format rendering of a message using every field shape.
+(def- t-text ((s pb/PbSchema) (tl Tally)) -> Tally
+  (let ((r (dec s (cat "08ffffffffffffffffff01" "20ffffffffffffffffff01" "3801" "45ffffffff" "65000080bf"
+                       "72 0a 22 0a 09 5c 27 7f c3 a9 7a 41" "7a 02 00 ff" "8001 01" "8a01 06 0801 1a 02 0802"
+                       "9201 02 01 02" "b201 00" "c201 05 0a 01 6b 12 00" "e001 00" "ea01 01 7a" "a806 05"))))
+    (->> tl
+      (ck "full text format"
+          (equal (txt s r)
+                 (cat "i32: -1\n" "u64: 18446744073709551615\n" "b: true\n" "f32: 4294967295\n" "fl: -1.0\n"
+                      "s: \"\\\"\\n\\t\\\\\\'\\177\\303\\251zA\"\n" "by: \"\\000\\377\"\n" "e: E1\n"
+                      "sub {\n  a: 1\n  next {\n    a: 2\n  }\n}\n" "ri32: 1\nri32: 2\n" "rsub {\n}\n"
+                      "msub {\n  key: \"k\"\n  value {\n  }\n}\n" "oi: 0\n" "os: \"z\"\n" "101: 5\n")))
+      (ck "text round trip of the same message" (equal (rt s r) (rt s (dec s (rt s r)))))
+      (ck "empty message text" (equal (txt s (dec s "")) "")))))
+
+;; ---------------------------------------------------------------------------
+;; Review round 1 regressions (2 CRITICAL, 4 HIGH, 3 MEDIUM)
+;; ---------------------------------------------------------------------------
+
+;; Node DAG of depth k: every level holds child = L and kids = {1: L, 2: L} for the level below (3^k occurrences).
+(def- node-dag ((s pb/PbSchema) (k i64) (m pb/PbMsg)) -> pb/PbMsg
+  (if (fx<= k 0)
+    m
+    (match (build s "t.Node" (list (cons "child" (pb/PbMsgV m))))
+      ((res/Ok n1) (match (pb/pb-map-put s n1 "kids" (pb/PbInt 1) (pb/PbMsgV m))
+                     ((res/Ok n2) (match (pb/pb-map-put s n2 "kids" (pb/PbInt 2) (pb/PbMsgV m))
+                                    ((res/Ok n3) (node-dag s (fx- k 1) n3))
+                                    ((res/Err e) (error e))))
+                     ((res/Err e) (error e))))
+      ((res/Err e) (error e)))))
+
+;; Node leaf with v = 7.
+(def- node-leaf ((s pb/PbSchema)) -> pb/PbMsg
+  (match (build s "t.Node" (list (cons "v" (pb/PbInt 7))))
+    ((res/Ok m) m)
+    ((res/Err e) (error e))))
+
+;; True when pb-msg-size equals the length of both encodings of the decoded hex input.
+(def- size-agrees? ((s pb/PbSchema) (tn str) (h str)) -> bool
+  (match (pb/pb-decode-msg s tn (unhex h))
+    ((res/Ok m) (match (pb/pb-encode-msg s m)
+                  ((res/Ok a) (match (pb/pb-encode-deterministic s m)
+                                ((res/Ok b) (and (fx= (pb/pb-msg-size m) (len a)) (fx= (len a) (len b))))
+                                ((res/Err _) nil)))
+                  ((res/Err _) nil)))
+    ((res/Err _) nil)))
+
+;; True when every hex input decodes as t.All with pb-msg-size equal to its encoded length.
+(def- sizes-agree? ((s pb/PbSchema) (hs (list str))) -> bool
+  (or (null hs) (and (size-agrees? s "t.All" (car hs)) (sizes-agree? s (cdr hs)))))
+
+;; Error text length of a Result (0 for Ok).
+(def- (err-len a) ((r (res/Result a str))) -> i64
+  (match r
+    ((res/Ok _) 0)
+    ((res/Err e) (len e))))
+
+;; Map-key text cap, DAG size caching, error clipping, schema bounds, oneof switching, BigInt and improper-list
+;; inputs, scalar-map depth, typed equality, group rejection and dotted enum lookups.
+(def- t-review ((s pb/PbSchema) (all pb/PbMsg) (leaf pb/PbMsg) (tl Tally)) -> Tally
+  (let* ((d (pb/pb-default-opts))
+         (c100 (pb/pbopts-with-max-bytes d 100))
+         (nl (node-leaf s))
+         (sub0 (match (pb/pb-msg-new s "t.Sub") ((res/Ok m) m) ((res/Err e) (error e))))
+         (dag5 (node-dag s 5 nl))
+         (dag30 (node-dag s 30 nl))
+         (dag60 (node-dag s 60 nl))
+         (big (rep "n" 1048576))
+         (p62 (* 4611686018427387904 1))
+         (e100 (* 10000000000 10000000000 10000000000 10000000000 10000000000 10000000000 10000000000 10000000000
+                  10000000000 10000000000))
+         (rj (pb/pbopts-with-skip-groups (pb/pbopts-with-reject-unknown d t) t)))
+    (->> tl
+      (ck "C1: string map key escaped past the cap is an Err"
+          (match (pb/pb-map-put s all "msub" (pb/PbStr (rep (bytes-byte 1) 40)) (pb/PbMsgV sub0))
+            ((res/Ok m) (err? (pb/pb-to-text-opts s m c100)))
+            ((res/Err _) nil)))
+      (ck "C1: string map key within the cap prints" (equal (txt s (dec s "c201050a016b1200")) "msub {\n  key: \"k\"\n  value {\n  }\n}\n"))
+      (ck "C2: DAG depth 5 size is exact" (match (pb/pb-encode-deterministic s dag5)
+                                            ((res/Ok b) (and (fx= (len b) (pb/pb-msg-size dag5)) (fx= (len b) 2200)))
+                                            ((res/Err _) nil)))
+      (ck "C2: DAG depth 30 rejected by both encoders"
+          (and (err? (pb/pb-encode-deterministic s dag30)) (err? (pb/pb-encode-msg s dag30)) (err? (pb/pb-to-text s dag30))))
+      (ck "C2: DAG depth 60 size saturates" (fx= (pb/pb-msg-size dag60) 72057594037927936))
+      (ck "C2: replacing a saturated child restores the exact size"
+          (match (build s "t.Node" (list (cons "child" (pb/PbMsgV dag60)) (cons "v" (pb/PbInt 3))))
+            ((res/Ok m) (match (pb/pb-set s m "child" (pb/PbMsgV nl))
+                          ((res/Ok m2) (and (fx= (pb/pb-msg-size m) 72057594037927936)
+                                            (equal (rhex (pb/pb-encode-deterministic s m2)) "0a0210071003")
+                                            (fx= (pb/pb-msg-size m2) 6)))
+                          ((res/Err _) nil)))
+            ((res/Err _) nil)))
+      (ck "C2: clearing a saturated child restores the exact size"
+          (match (build s "t.Node" (list (cons "v" (pb/PbInt 3)) (cons "child" (pb/PbMsgV dag60))))
+            ((res/Ok m) (match (pb/pb-clear s m "child")
+                          ((res/Ok m2) (fx= (pb/pb-msg-size m2) 2))
+                          ((res/Err _) nil)))
+            ((res/Err _) nil)))
+      (ck "C2: cached sizes match encodings"
+          (sizes-agree? s (list "" "08ffffffffffffffffff01" "920103010203" "980103980104" "ba01050802120162ba01050801120163"
+                                "c2010b0a016b1202080112021002" "8a01041a0208018a01051a03220178" "a806010801aa0603616263"
+                                "e00100" "f201020801ea010161" "9a020e0a017810ffffffffffffffffff01" "a20110000000000000f03f0000000000000080"
+                                "ca010408011005ca010408001006" "d2010708001502000000d2010708011501000000")))
+      (ck "C2: cached size after pb-add, pb-map-put and pb-clear"
+          (match (pb/pb-add s all "rsub" (pb/PbMsgV sub0))
+            ((res/Ok m1) (match (pb/pb-map-put s m1 "mis" (pb/PbInt -1) (pb/PbStr "x"))
+                           ((res/Ok m2) (match (pb/pb-map-put s m2 "mis" (pb/PbInt -1) (pb/PbStr "longer"))
+                                          ((res/Ok m3) (match (pb/pb-encode-msg s m3)
+                                                         ((res/Ok b) (and (fx= (len b) (pb/pb-msg-size m3))
+                                                                          (match (pb/pb-clear s m3 "mis")
+                                                                            ((res/Ok m4) (fx= (pb/pb-msg-size m4) 3))
+                                                                            ((res/Err _) nil))))
+                                                         ((res/Err _) nil)))
+                                          ((res/Err _) nil)))
+                           ((res/Err _) nil)))
+            ((res/Err _) nil)))
+      (ck "H3: huge type name error is clipped" (fx< (err-len (pb/pb-msg-new s big)) 200))
+      (ck "H3: huge type name in decode, merge and encode" (and (fx< (err-len (pb/pb-decode-msg s big "")) 200)
+                                                                 (err? (pb/pb-decode-msg s big ""))))
+      (ck "H3: huge field name error is clipped" (and (fx< (err-len (pb/pb-get s all big)) 250) (fx< (err-len (pb/pb-set s all big (pb/PbInt 1))) 250)
+                                                      (fx< (err-len (pb/pb-add s all big (pb/PbInt 1))) 250)
+                                                      (fx< (err-len (pb/pb-map-put s all big (pb/PbInt 1) (pb/PbInt 1))) 250)))
+      (ck "H3: pb-has and pb-map-get on a huge name" (and (not (pb/pb-has s all big)) (equal (pb/pb-map-get s all big (pb/PbInt 1)) (res/None))))
+      (ck "H3: huge schema names in errors are clipped"
+          (and (fx< (err-len (pb/pb-schema-parse (cat "message A { " big " x = 1; }"))) 300)
+               (fx< (err-len (pb/pb-schema-parse (cat "message A {} " big))) 300)))
+      (ck "H4: 256 dotted segments accepted" (good-schema? (cat "package " (rep "a." 255) "z; message M {}")))
+      (ck "H4: 257 dotted segments rejected" (bad-schema? (cat "package " (rep "a." 256) "z; message M {}")))
+      (ck "H4: 32k-dot package rejected" (bad-schema? (cat "package " (rep "a." 32000) "z; message M {}")))
+      (ck "H4: dotted type name over 4096 bytes rejected" (bad-schema? (cat "message M { " (rep "abcdefgh." 460) "Z x = 1; }")))
+      (ck "H4: full name over 4096 bytes rejected" (bad-schema? (cat "package " (rep "a" 4000) "; message " (rep "b" 100) " {}")))
+      (ck "H4: many oneofs" (match (pb/pb-schema-parse (cat "syntax = \"proto3\"; message M { " (oneof-decls 1 2000 nil) " }"))
+                              ((res/Ok s2) (and (fx= (length (pb/pb-schema-fields s2 "M")) 2000)
+                                                (fx= (pb/pbfielddef-oneof (car (pb/pb-schema-fields s2 "M"))) 0)))
+                              ((res/Err _) nil)))
+      (ck "H5: oneof switching keeps one member"
+          (match (build s "t.All" (list (cons "os" (pb/PbStr "a")) (cons "osub" (pb/PbMsgV sub0)) (cons "oi64" (pb/pb-int64 5))
+                                        (cons "os" (pb/PbStr "b"))))
+            ((res/Ok m) (and (equal (rhex (pb/pb-encode-msg s m)) "ea010162") (not (pb/pb-has s m "oi64"))
+                             (fx= (pb/pb-msg-size m) 4)))
+            ((res/Err _) nil)))
+      (ck "H5: decoded oneof switches" (equal (rt s (dec s "ea010161f80105f201020801ea010162f80106")) "f80106"))
+      (ck "H6: pb-int64 BigInt and non-integer inputs"
+          (equal (list (vdec (pb/pb-int64 9223372036854775807)) (vdec (pb/pb-int64 -9223372036854775808)) (vdec (pb/pb-int64 p62))
+                       (vdec (pb/pb-int64 (- 0 p62))) (vdec (pb/pb-int64 e100)) (vdec (pb/pb-int64 "bad")) (vdec (pb/pb-int64 1.5))
+                       (vdec (pb/pb-int64 18446744073709551615)))
+                 (list "9223372036854775807" "-9223372036854775808" "4611686018427387904" "-4611686018427387904"
+                       (pb/pb-u64-to-sdec (u64 (- e100 (* (/ e100 18446744073709551616) 18446744073709551616)))) "0" "0" "-1")))
+      (ck "H6: pb-u64 and pb-u64-from-i64 BigInts"
+          (and (equal (pb/pb-u64-to-udec (pb/pb-u64 e100 -1)) (pb/pb-u64-to-udec (pb/pb-u64 (mod e100 4294967296) 4294967295)))
+               (equal (pb/pb-u64-to-udec (pb/pb-u64-from-i64 (- 0 e100))) (pb/pb-u64-to-udec (u64 (- 18446744073709551616 (mod e100 18446744073709551616)))))
+               (equal (pb/pb-u64-to-udec (pb/pb-u64 "x" 1.5)) "0")))
+      (ck "H6: zigzag32 and f32-from-bits on BigInts and non-integers"
+          (and (fx= (pb/pb-zigzag32-encode (+ 4294967296 -1)) 1) (fx= (pb/pb-zigzag32-encode e100) (pb/pb-zigzag32-encode (mod e100 4294967296)))
+               (fx= (pb/pb-zigzag32-encode "x") 0) (fx= (pb/pb-zigzag32-decode p62) 0) (fx= (pb/pb-zigzag32-decode 1.5) 0)
+               (f64= (pb/pb-f32-from-bits (+ 4294967296 1065353216)) 1.0) (f64= (pb/pb-f32-from-bits "x") 0.0)))
+      (ck "H6: kind names and enum names on BigInts"
+          (and (equal (pb/pb-kind-name e100) "unknown") (equal (pb/pb-kind-name "x") "unknown") (equal (pb/pb-kind-name 17) "sint32")
+               (equal (pb/pb-enum-name s "t.E" e100) (res/None)) (equal (pb/pb-enum-name s "t.E" "x") (res/None))
+               (equal (pb/pb-enum-name s "t.E" -1) (res/Some "ENEG"))))
+      (ck "H6: varint offsets and tags on BigInts"
+          (and (err? (pb/pb-decode-varint "x" p62)) (err? (pb/pb-decode-varint "x" "0")) (err? (pb/pb-encode-tag e100 0))
+               (err? (pb/pb-encode-tag 1 e100)) (err? (pb/pb-encode-tag 1.5 0)) (err? (pb/pb-field p62 (pb/WVarint (u64 1))))
+               (err? (pb/pb-field "x" (pb/WVarint (u64 1)))) (equal (rhex (pb/pb-encode-tag 1 2)) "0a")))
+      (ck "H6: packers reject BigInt elements, non-lists and improper lists"
+          (and (err? (pb/pb-pack-sint32 (list 1 e100))) (err? (pb/pb-pack-fixed32 (list p62))) (err? (pb/pb-pack-sint32 (cons 1 2)))
+               (err? (pb/pb-pack-varints "x")) (err? (pb/pb-pack-varints (list 1))) (err? (pb/pb-pack-sint64 (cons (u64 1) (u64 2))))
+               (err? (pb/pb-pack-fixed64 (list "x"))) (err? (pb/pb-pack-float (list 1.0 "x"))) (err? (pb/pb-pack-double (cons 1.0 2.0)))
+               (equal (rhex (pb/pb-pack-double (list 1 2.0))) "000000000000f03f0000000000000040")
+               (equal (rhex (pb/pb-pack-sint32 (list 1 -1))) "0201")))
+      (ck "H6: pb-encode-fields rejects non-lists and improper lists"
+          (and (err? (pb/pb-encode-fields "x")) (err? (pb/pb-encode-fields (cons (fld 1 (pb/WVarint (u64 1))) 2)))
+               (err? (pb/pb-encode-fields (list 1 2)))))
+      (ck "H6: pb-list marks improper lists and stray items for pb-set"
+          (and (err? (pb/pb-set s all "ri32" (pb/pb-list (cons (pb/PbInt 1) 2))))
+               (err? (pb/pb-set s all "ri32" (pb/pb-list (list (pb/PbInt 1) 5))))
+               (err? (pb/pb-set s all "ri32" (pb/pb-list "x")))
+               (not (err? (pb/pb-set s all "ri32" (pb/pb-list (list (pb/PbInt 1) (pb/PbInt 2))))))))
+      (ck "H6: float builders accept integers and ignore other values"
+          (and (equal (pb/pb-float 1) (pb/pb-float 1.0)) (equal (pb/pb-double e100) (pb/pb-double 1e100)) (equal (pb/pb-double "x") (pb/pb-double 0.0))))
+      (ck "H6: NaN and -10^100 never raise"
+          (let ((nan (pb/pb-f64-from-bits (pb/pb-u64 2146959360 0))))
+            (and (equal (vdec (pb/pb-int64 nan)) "0") (equal (pb/pb-u64-to-udec (pb/pb-u64 nan nan)) "0")
+                 (equal (pb/pb-u64-to-udec (pb/pb-u64-from-i64 nan)) "0") (fx= (pb/pb-zigzag32-encode nan) 0)
+                 (fx= (pb/pb-zigzag32-decode nan) 0) (f64= (pb/pb-f32-from-bits nan) 0.0) (equal (pb/pb-kind-name nan) "unknown")
+                 (equal (pb/pb-enum-name s "t.E" nan) (res/None)) (err? (pb/pb-encode-tag nan 0)) (err? (pb/pb-encode-tag 1 nan))
+                 (err? (pb/pb-decode-varint "x" nan)) (err? (pb/pb-field nan (pb/WVarint (u64 1))))
+                 (err? (pb/pb-pack-sint32 (list nan))) (err? (pb/pb-pack-fixed32 (list 1 nan)))
+                 (err? (pb/pb-set s all "ri32" (pb/pb-list (list (pb/PbInt 1) nan))))
+                 (equal (vdec (pb/pb-int64 (- 0 e100))) (pb/pb-u64-to-sdec (u64 (mod (- 0 e100) 18446744073709551616))))
+                 (equal (pb/pb-kind-name (- 0 e100)) "unknown") (err? (pb/pb-encode-tag (- 0 e100) 0))
+                 (err? (pb/pb-decode-varint "x" (- 0 e100))) (err? (pb/pb-pack-sint32 (list (- 0 e100)))))))
+      (ck "M7: scalar map entries count as a level when encoding"
+          (match (pb/pb-map-put s nl "kids" (pb/PbInt 1) (pb/PbMsgV nl))
+            ((res/Ok _) (match (pb/pb-map-put s all "mis" (pb/PbInt 1) (pb/PbStr "x"))
+                          ((res/Ok m) (and (err? (pb/pb-encode-msg-opts s m (pb/pbopts-with-max-depth d 0)))
+                                           (not (err? (pb/pb-encode-msg-opts s m (pb/pbopts-with-max-depth d 1))))
+                                           (not (err? (pb/pb-encode-msg-opts s all (pb/pbopts-with-max-depth d 0))))))
+                          ((res/Err _) nil)))
+            ((res/Err _) nil)))
+      (ck "M8: equality requires the same type" (and (not (pb/pb-msg-equal? s all leaf)) (pb/pb-msg-equal? s all all)))
+      (ck "M9: skip-groups with reject-unknown rejects groups" (and (err? (dec-o s "t.All" "0b08010c" rj))
+                                                                    (err? (dec-o s "t.All" "ba01040b0c0801" rj))))
+      (ck "M9: dotted enum lookups" (and (equal (pb/pb-enum-name s ".t.E" 1) (res/Some "E1"))
+                                         (equal (pb/pb-enum-value s ".t.E" "ENEG") (res/Some -1))))
+      (ck "R63: pb-encode-fields and all 7 packers accept empty list nil"
+          (and (equal (pb/pb-encode-fields nil) (res/Ok ""))
+               (match (pb/pb-parse-fields "") ((res/Ok fs) (equal (pb/pb-encode-fields fs) (res/Ok ""))) ((res/Err _) nil))
+               (equal (pb/pb-pack-varints nil) (res/Ok ""))
+               (equal (pb/pb-pack-sint32 nil) (res/Ok ""))
+               (equal (pb/pb-pack-sint64 nil) (res/Ok ""))
+               (equal (pb/pb-pack-fixed32 nil) (res/Ok ""))
+               (equal (pb/pb-pack-fixed64 nil) (res/Ok ""))
+               (equal (pb/pb-pack-float nil) (res/Ok ""))
+               (equal (pb/pb-pack-double nil) (res/Ok ""))))
+      (ck "R63: clip preserves UTF-8 boundaries in error messages"
+          (let* ((u2 (cat (bytes-byte 195) (bytes-byte 169)))
+                 (u3 (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)))
+                 (u4 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+                 (e2 (pb/pb-msg-new s (cat "a" (rep u2 80))))
+                 (e3 (pb/pb-msg-new s (rep u3 50)))
+                 (e4 (pb/pb-msg-new s (cat "a" (rep u4 40)))))
+            (and (match e2 ((res/Err m) (and (pb/pb-valid-utf8? m) (fx< (len m) 200))) ((res/Ok _) nil))
+                 (match e3 ((res/Err m) (and (pb/pb-valid-utf8? m) (fx< (len m) 200))) ((res/Ok _) nil))
+                 (match e4 ((res/Err m) (and (pb/pb-valid-utf8? m) (fx< (len m) 200))) ((res/Ok _) nil))))))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Sub message with a = n and, when deep, next = another Sub.
+(def- sub-msg ((s pb/PbSchema) (n i64) (deep bool)) -> pb/PbMsg
+  (match (build s "t.Sub" (if deep
+                            (list (cons "a" (pb/PbInt n)) (cons "next" (pb/PbMsgV (sub-msg s (fx+ n 1) nil))))
+                            (list (cons "a" (pb/PbInt n)) (cons "name" (pb/PbStr (rep "z" (fxmod n 200)))))))
+    ((res/Ok m) m)
+    ((res/Err e) (error e))))
+
+;; Applies one pseudo-random API operation chosen by x to m.
+(def- rand-op ((s pb/PbSchema) (m pb/PbMsg) (x i64)) -> (res/Result pb/PbMsg str)
+  (let ((n (fx- (fxand (fxshr x 4) 65535) 32768))
+        (op (fxmod x 14)))
+    (case op
+      (0 (pb/pb-set s m "i32" (pb/PbInt n)))
+      (1 (pb/pb-set s m "s" (pb/PbStr (rep "q" (fxand n 300)))))
+      (2 (pb/pb-add s m "ri32" (pb/PbInt (fx* n 65536))))
+      (3 (pb/pb-add s m "rs64" (pb/pb-int64 (fx* n 1000000000000))))
+      (4 (pb/pb-add s m "rsub" (pb/PbMsgV (sub-msg s n (fx= (fxand n 1) 0)))))
+      (5 (pb/pb-map-put s m "mis" (pb/PbInt (fxmod n 7)) (pb/PbStr (rep "v" (fxand n 150)))))
+      (6 (pb/pb-map-put s m "msub" (pb/PbStr (str (fxmod n 5))) (pb/PbMsgV (sub-msg s n (fx< n 0)))))
+      (7 (pb/pb-clear s m (case (fxmod (fxand n 255) 6) (0 "i32") (1 "s") (2 "ri32") (3 "mis") (4 "rsub") (else "os"))))
+      (8 (pb/pb-set s m "os" (pb/PbStr (str n))))
+      (9 (pb/pb-set s m "osub" (pb/PbMsgV (sub-msg s n t))))
+      (10 (pb/pb-set s m "ri32" (pb/pb-list (list (pb/PbInt n) (pb/PbInt (fx- 0 n)) (pb/PbInt 300)))))
+      (11 (pb/pb-set s m "sub" (pb/PbMsgV (sub-msg s n t))))
+      (12 (pb/pb-add s m "rdb" (pb/pb-double (f64 n))))
+      (else (pb/pb-map-put s m "ms64" (pb/pb-int64 (fx* n 3)) (pb/PbInt (fxand n 65535)))))))
+
+;; Runs k random operations from seed x, requiring pb-msg-size to equal both encodings after each; returns failures.
+(def- size-walk ((s pb/PbSchema) (m pb/PbMsg) (x i64) (k i64) (bad i64)) -> i64
+  (if (fx<= k 0)
+    bad
+    (match (rand-op s m x)
+      ((res/Err _) (size-walk s m (lcg x) (fx- k 1) (fx+ bad 1)))
+      ((res/Ok m2) (let ((ok (match (pb/pb-encode-msg s m2)
+                               ((res/Ok a) (match (pb/pb-encode-deterministic s m2)
+                                             ((res/Ok b) (and (fx= (len a) (pb/pb-msg-size m2)) (fx= (len b) (len a))))
+                                             ((res/Err _) nil)))
+                               ((res/Err _) nil))))
+                     (size-walk s m2 (lcg x) (fx- k 1) (if ok bad (fx+ bad 1))))))))
+
+;; Cached sizes stay exact over thousands of mixed API updates.
+(def- t-size-walk ((s pb/PbSchema) (all pb/PbMsg) (tl Tally)) -> Tally
+  (->> tl
+    (ck "size walk seed 1 (1500 ops)" (fx= (size-walk s all 1 1500 0) 0))
+    (ck "size walk seed 77 (1500 ops)" (fx= (size-walk s all 77 1500 0) 0))
+    (ck "size walk seed 4242 (1500 ops)" (fx= (size-walk s all 4242 1500 0) 0))))
+
+;; Declarations of one-member oneofs i..n.
+(def- oneof-decls ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx> i n)
+    (string-join (reverse acc) " ")
+    (oneof-decls (fx+ i 1) n (cons (cat "oneof o" (str i) " { int32 f" (str i) " = " (str i) "; }") acc))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Joins failure labels with newlines.
+(def- join-fails ((xs (list str))) -> str
+  (string-join xs "\n"))
+
+;; Runs the suite and returns ALL_TESTS_PASSED or raises with the failing checks.
+(def main () -> str
+  (match (pb/pb-schema-parse (schema-text))
+    ((res/Err e) (error (cat "protobuf_test: schema failed to parse: " e)))
+    ((res/Ok s)
+     (match (pb/pb-msg-new s "t.All")
+       ((res/Err e) (error e))
+       ((res/Ok all)
+        (match (pb/pb-msg-new s "t.Node")
+          ((res/Err e) (error e))
+          ((res/Ok leaf)
+           (let ((tl (->> (make-tally 0 nil)
+                       (t-varints)
+                       (t-ints s)
+                       (t-floats s)
+                       (t-repeated s)
+                       (t-merge s)
+                       (t-maps s)
+                       (t-errors s)
+                       (t-limits s leaf)
+                       (t-opts)
+                       (t-schema s)
+                       (t-api s all)
+                       (t-text s)
+                       (t-review s all leaf)
+                       (t-size-walk s all))))
+             (if (null (tally-fails tl))
+               (cat "ALL_TESTS_PASSED (" (str (tally-n tl)) " checks)")
+               (error (cat "protobuf_test failed (" (str (length (tally-fails tl))) "/" (str (tally-n tl)) "):\n"
+                           (join-fails (reverse (tally-fails tl))))))))))))))

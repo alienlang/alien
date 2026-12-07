@@ -20,7 +20,7 @@
 (import acr_grpc_tls :as gt)
 (import acr_http_pool :as hpool)
 (import acr_http_client :as hc)
-(import exp.pem :as pem)
+(import pem :as pem)
 (import result :as r)
 
 ;; Fail loudly with a diagnostic message when ok is nil.

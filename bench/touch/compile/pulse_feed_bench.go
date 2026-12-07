@@ -1,5 +1,5 @@
 // bench/touch/compile/pulse_feed_bench.go -- Matched Go pulse_feed
-// implementation used by docs/EXP-TOUCH.md §7.2 compile & iteration suite.
+// implementation used by docs/TOUCH.md §7.2 compile & iteration suite.
 //
 // Semantically equivalent to the Alien/C11/C++/ObjC/Java matched baselines.
 //

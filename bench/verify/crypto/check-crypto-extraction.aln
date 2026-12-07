@@ -1,12 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; Regenerate or compare the full alien-lean extractions of the Ed25519 scalar and ML-KEM NTT production modules.
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Each checked-in extraction as (lean module, checked-in path, production source, extractor roots).
 (def- targets () -> (list (list str))
-  (list (list "Scalar25519Extracted" "bench/verify/crypto/Scalar25519Extracted.lean" "lib/exp/crypto_scalar25519.aln"
+  (list (list "Scalar25519Extracted" "bench/verify/crypto/Scalar25519Extracted.lean" "lib/crypto_scalar25519.aln"
               "cond-add-l,sub-l-borrow,muladd-inner")
-        (list "MlKemNttExtracted" "bench/verify/crypto/MlKemNttExtracted.lean" "lib/exp/crypto_mlkem_ntt.aln"
+        (list "MlKemNttExtracted" "bench/verify/crypto/MlKemNttExtracted.lean" "lib/crypto_mlkem_ntt.aln"
               "montgomery-reduce,barrett-reduce,fqmul,compress-d,decompress-d")))
 
 ;; Compare one fresh extraction with the checked-in file, rewriting it only under --update.

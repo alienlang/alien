@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/touch/test_aot_arm64_minimal.aln -- Milestone 1 verification of
-;;; the direct ARM64 AOT emitter in lib/exp/touch/aot_arm64.aln:
+;;; the direct ARM64 AOT emitter in lib/touch/aot_arm64.aln:
 ;;;
 ;;;   1. Build a trivial empty-body MirMod directly.
 ;;;   2. Emit relocatable objects for both the Mach-O (iOS arm64) and ELF64
@@ -18,9 +18,9 @@
 ;;; Usage:
 ;;;   build/alien-run --no-cache tests/touch/test_aot_arm64_minimal.aln SCRATCH_DIR
 
-(import exp.touch.aot_arm64 :as aa)
-(import exp.touch.fe :as fe)
-(import exp.touch.proto_ids :as p)
+(import touch.aot_arm64 :as aa)
+(import touch.fe :as fe)
+(import touch.proto_ids :as p)
 
 ;; Build a synthetic trivial empty-body MirMod with init/update/view that
 ;; are each a single MENil body. No user types, no capability bits, no

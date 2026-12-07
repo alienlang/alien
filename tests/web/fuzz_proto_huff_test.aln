@@ -1,6 +1,6 @@
 ;;; tests/web/fuzz_proto_huff_test.aln -- Pure property-based & mutation fuzzer for AlienWeb codecs and middleware
 ;;; Covers the RFC 7541 Huffman codec (lib/acr_huff.aln), auth/cookie/CORS/CSRF/BREACH/gzip middleware
-;;; (lib/exp/web/mw.aln), RPC projections (rpc_dsl), header/MIME/asset validation (types), and live DOM patches
+;;; (lib/web/mw.aln), RPC projections (rpc_dsl), header/MIME/asset validation (types), and live DOM patches
 ;;; (live). Deterministic xorshift32 PRNG: every run is reproducible. (proto.aln needs !actors: see dst_chaos_test.)
 ;;; Run with:
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/fuzz_proto_huff_test.aln --run main
@@ -10,16 +10,16 @@
 (import result :as res)
 (import acr_huff :as huff)
 (import acr_proto :as pb)
-(import exp.crypto :as crypto)
-(import exp.json :as json)
-(import exp.webauth :as webauth)
-(import exp.deflate :as deflate)
-(import exp.graphql :as gql)
-(import exp.web.types :as wt)
-(import exp.web.html :as wh)
-(import exp.web.mw :as mw)
-(import exp.web.rpc_dsl :as rpc)
-(import exp.web.live :as live)
+(import crypto :as crypto)
+(import json :as json)
+(import webauth :as webauth)
+(import deflate :as deflate)
+(import graphql :as gql)
+(import web.types :as wt)
+(import web.html :as wh)
+(import web.mw :as mw)
+(import web.rpc_dsl :as rpc)
+(import web.live :as live)
 
 ;; ---------------------------------------------------------------------------
 ;; 0. Shared helpers: assertion, deterministic PRNG, byte-string builders
@@ -781,7 +781,7 @@
          (chk "gql-garbage" (not (fx= (gql-code "\x00\xff}{") 0))))))
 
 ;; ---------------------------------------------------------------------------
-;; 6. Header / MIME / asset / numeric validation fuzzers (exp.web.types)
+;; 6. Header / MIME / asset / numeric validation fuzzers (web.types)
 ;; ---------------------------------------------------------------------------
 
 ;; Independent reference: RFC 9110 tchar membership.
@@ -933,7 +933,7 @@
          (chk "query-first-wins" (equal (funcall q "b=1&b=2" "b") "1")))))
 
 ;; ---------------------------------------------------------------------------
-;; 7. Live DOM patch, attach-grant, and event fuzzers (exp.web.live)
+;; 7. Live DOM patch, attach-grant, and event fuzzers (web.live)
 ;; ---------------------------------------------------------------------------
 
 ;; True iff a single PatchSetAttr op is accepted by live-patch-op-safe-p.

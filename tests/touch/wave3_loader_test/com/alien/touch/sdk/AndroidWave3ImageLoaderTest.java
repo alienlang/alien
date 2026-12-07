@@ -17,7 +17,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Deterministic multi-threaded JVM regression suite for AndroidWave3ImageLoader
- * (docs/EXP-TOUCH-WAVE3.md section A.5.1):
+ * (docs/TOUCH-WAVE3.md section A.5.1):
  *   1. MED-1: un-cancelling an in-flight job when a new waiter attaches before completion.
  *   2. MED-1: double-cancel (cancel -> re-request -> cancel again) drops cleanly without leaking.
  *   3. Shared live in-flight waiters both publish from a single decode.

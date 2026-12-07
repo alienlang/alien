@@ -2,13 +2,13 @@
 ;;; bench/ml/run_bench.aln -- Pure Alien runner for Alien-ML vs PyTorch benchmarks
 ;;;
 ;;; Builds bench/ml/bench_ml.aln (-O2), runs the Alien-ML JSON benchmark, optionally
-;;; runs bench/ml/bench_pytorch.py, parses both JSON artifacts with exp.sjson, and
+;;; runs bench/ml/bench_pytorch.py, parses both JSON artifacts with sjson, and
 ;;; prints the side-by-side Markdown comparison and Peak Memory & Handle Hygiene tables.
 
-(import exp.str :as s)
-(import exp.cli :as cli)
-(import exp.sjson :as j)
-(import exp.sh :as sh)
+(import str :as s)
+(import cli :as cli)
+(import sjson :as j)
+(import sh :as sh)
 
 ;; ---------------------------------------------------------------------------
 ;; Repository and binary discovery helpers
@@ -550,7 +550,7 @@
 ;; CLI specification and benchmark orchestration
 ;; ---------------------------------------------------------------------------
 
-;; Returns the declarative exp.cli option specification list for run_bench.aln.
+;; Returns the declarative cli option specification list for run_bench.aln.
 (def- bench-cli-specs () -> (list any)
   (list
     (list "backend" 'str nil "cpu" "Execution backend: cpu|cuda|auto")

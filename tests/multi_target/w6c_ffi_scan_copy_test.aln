@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Exercise the native FFI streaming parsers without needing a C host.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Print compilable fixture definitions, one per line.
 (def- fixture-source ((forms (list any))) -> str

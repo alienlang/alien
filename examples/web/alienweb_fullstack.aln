@@ -6,25 +6,25 @@
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file examples/web/alienweb_fullstack.aln --bin /tmp/fullstack
 ;;; Run:
 ;;;   /tmp/fullstack --self-test
-;;;   /tmp/fullstack --serve --port 0 --wasm-path /tmp/wasm_rpc.wasm --bridge-path lib/exp/web/wasm_bridge.mjs
+;;;   /tmp/fullstack --serve --port 0 --wasm-path /tmp/wasm_rpc.wasm --bridge-path lib/web/wasm_bridge.mjs
 
 (import result :as res)
 (import acr_net :as net)
 (import acr_supervisor :as sup)
-(import exp.json :as json)
-(import exp.web.types :as wt)
-(import exp.web.html :as wh)
-(import exp.web.mw :as mw)
-(import exp.web.router :as wr)
-(import exp.web.server :as srv)
-(import exp.web.aln_rpc :as alnr)
-(import exp.web.rpc_dsl :as rpc)
-(import exp.web.data :as wdata)
-(import exp.web.live_acr :as lacr)
-(import exp.web.ws :as ws)
-(import exp.web.sse :as sse)
-(import exp.web.static_bundle :as sb)
-(import exp.web.dev_host :as dhost)
+(import json :as json)
+(import web.types :as wt)
+(import web.html :as wh)
+(import web.mw :as mw)
+(import web.router :as wr)
+(import web.server :as srv)
+(import web.aln_rpc :as alnr)
+(import web.rpc_dsl :as rpc)
+(import web.data :as wdata)
+(import web.live_acr :as lacr)
+(import web.ws :as ws)
+(import web.sse :as sse)
+(import web.static_bundle :as sb)
+(import web.dev_host :as dhost)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. CLI Argument Parsing & Safe File Reading

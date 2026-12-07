@@ -1849,8 +1849,8 @@
 ;; Complements xa-acr-st-jtbl-move-cases: a poll-free cycle through a target of a dispatch whose temp restore was
 ;; forwarded into a copy is still caught (its edges stay the exact table), any other instruction in the load-to-jump
 ;; window (an ALU op, a lea, a store, a call) drops the dispatch, constant-forwarded restores keep it
-;; (xa-acr-st-jt-const-restore-cases), and the nested switches of exp.cron err-text, whose restore slot forwarding
-;; rewrites into a copy (as in exp.protobuf dec-scalar and exp.dwarf_line exec-ext), verify.
+;; (xa-acr-st-jt-const-restore-cases), and the nested switches of cron err-text, whose restore slot forwarding
+;; rewrites into a copy (as in protobuf dec-scalar and dwarf_line exec-ext), verify.
 (def- xa-acr-st-jt-restore-cases () (!jit !io !try)
   (let ((jm (xa-sb-put "xjtbl_jr" (list "xjta_b_jr0" "xjta_b_jr1") (map))))
     (xa-acr-st-expect-cfg-msg "jr_cycle" (xa-acr-st-jr-cycle-ir (list (list 1 0 3))) jm "poll-free cycle")

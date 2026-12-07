@@ -1,0 +1,362 @@
+;;; Shared score covariance and checked compression of categorical labels.
+(module econ_cov
+  (import result :as r)
+  (import econ_core :as e)
+  (import linalg_core :as m)
+  (export econ-labels econ-cov-inputs? econ-covariance econ-covariance-cols econ-sandwich econ-covariance-map)
+
+  ;; Wide lanes must be rejected before any indexing or fixnum arithmetic.
+  (def- labels-ok? ((v i64-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (fixnump (i64-vec-ref v i)) (labels-ok? v (fx+ i 1) n))))
+
+  ;; Consecutive indices avoid allocating in proportion to the largest raw label.
+  (def- code-loop ((a i64-vec) (b i64-vec) (both bool) (n i64) (i i64) (g i64)
+                  (codes (!map (pair int int) i64)) (out !i64-vec)) -> (pair i64-vec int)
+    (if (fx= i n) (cons out g)
+      (let* ((x (i64-vec-ref a i)) (y (if both (i64-vec-ref b i) 0))
+             ((key (pair int int)) (cons x y)) (seen (get-or codes key -1)))
+        (if (fx< seen 0)
+          (code-loop a b both n (fx+ i 1) (fx+ g 1) (put codes key g) (put out i g))
+          (code-loop a b both n (fx+ i 1) g codes (put out i seen))))))
+
+  ;; When raw IDs fit [0,n), direct indexing avoids hash entries and boxed pair keys.
+  (def- dense-upper ((v i64-vec) (i i64) (n i64) (mx i64)) -> i64
+    (if (fx= i n) mx
+      (let ((x (i64-vec-ref v i)))
+        (if (or (not (fixnump x)) (fx< x 0) (fx>= x n)) -1
+          (dense-upper v (fx+ i 1) n (if (fx> x mx) x mx))))))
+
+  ;; Preserve first-occurrence ordering even when compact labels have gaps.
+  (def- direct-codes ((ids i64-vec) (i i64) (n i64) (g i64) (table !i64-vec) (out !i64-vec)) -> (pair i64-vec int)
+    (if (fx= i n) (cons out g)
+      (let* ((x (i64-vec-ref ids i)) (v (i64-vec-ref table x)))
+        (if (fx< v 0)
+          (direct-codes ids (fx+ i 1) n (fx+ g 1) (put table x g) (put out i g))
+          (direct-codes ids (fx+ i 1) n g table (put out i v))))))
+
+  ;; Build contiguous group codes for one dimension or for an intersection.
+  (def (econ-labels a) ((ids i64-vec) (other i64-vec) (lim a)) -> (r/Result (pair i64-vec int) str)
+    (let ((n (len ids)) (q (len other)))
+      (cond
+        ((not (and (e/econ-fits? n 1 0 lim) (or (fx= q 0) (fx= q n)))) (r/Err "econ: invalid group-label shape"))
+        (t (let ((mx (if (fx= q 0) (dense-upper ids 0 n 0) -1)))
+             (cond
+               ((fx>= mx 0) (r/Ok (direct-codes ids 0 n 0 (i64-vec-make (fx+ mx 1) -1) (i64-vec-make n 0))))
+               ((not (and (labels-ok? ids 0 n) (labels-ok? other 0 q))) (r/Err "econ: wide group labels"))
+               (t (let (((empty (!map (pair int int) i64)) (map)))
+                    (r/Ok (code-loop ids other (fx> q 0) n 0 0 empty (i64-vec-make n 0)))))))))))
+
+  ;; Multiply each influence or instrument column by the residuals (SIMD lane products, as row-major scores).
+  (def- score-cols ((x (vec f64-vec)) (u f64-vec) (j i64) (out (list f64-vec))) -> (vec f64-vec)
+    (if (fx= j (len x)) (apply vec (reverse out))
+      (score-cols x u (fx+ j 1) (cons (f64-vec-mul (at x j) u) out))))
+
+  ;; Copy dense group codes into the 32-bit lanes of the scatter-add builtin.
+  (def- codes32 ((g i64-vec) (i i64) (out !i32-vec)) -> i32-vec
+    (if (fx= i (len g)) out (codes32 g (fx+ i 1) (i32-vec-set out i (i64-vec-ref g i)))))
+
+  ;; Sequential group sums of one score column, for group counts beyond the scatter-add builtin's bin limit.
+  (def- group-col ((v f64-vec) (codes i64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len v)) out
+      (let ((g (i64-vec-ref codes i)))
+        (group-col v codes (fx+ i 1) (f64-vec-set out g (f64+ (f64-vec-ref out g) (f64-vec-ref v i)))))))
+
+  ;; Group sums of v[i..n) with the open run's bin held in a register: every bin receives exactly the additions
+  ;; bin + v[i] of group-col in the same order, but a run of equal codes reads and writes its bin only at the run's
+  ;; ends, so clusters stored contiguously do not chain a store-to-load round trip through every observation. On
+  ;; entry cur = codes[i] and acc holds bin cur.
+  (def- run-col ((v f64-vec) (codes i64-vec) (i i64) (n i64) (cur i64) (acc f64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) (f64-vec-set out cur acc)
+      (let ((c (i64-vec-ref codes i)) (x (f64-vec-ref v i)))
+        (if (fx= c cur) (run-col v codes (fx+ i 1) n cur (f64+ acc x) out)
+          (let (((o !f64-vec) (f64-vec-set out cur acc)))
+            (run-col v codes (fx+ i 1) n c (f64+ (f64-vec-ref o c) x) o))))))
+
+  ;; Number of maximal runs of equal codes in codes[i..), counting from the code prev before i.
+  (def- code-runs ((codes i64-vec) (i i64) (prev i64) (runs i64)) -> i64
+    (if (fx>= i (len codes)) runs
+      (let ((c (i64-vec-ref codes i))) (code-runs codes (fx+ i 1) c (if (fx= c prev) runs (fx+ runs 1))))))
+
+  ;; Sum each score column within groups. Per group the additions follow observation order, as a sequential
+  ;; group loop: codes in runs averaging four or more observations take run-col, others up to 2^20 groups the
+  ;; scatter-add builtin on 32-bit codes; all give the same sums bit for bit.
+  (def- group-cols ((s (vec f64-vec)) (codes i64-vec) (c32 i32-vec) (g i64) (runs i64) (j i64) (out (list f64-vec)))
+    -> (vec f64-vec)
+    (if (fx= j (len s)) (apply vec (reverse out))
+      (let* ((v (at s j)) (n (len v)))
+        (group-cols s codes c32 g runs (fx+ j 1)
+          (cons (cond ((and (fx> n 0) (fx= (len codes) n) (fx<= (fxshl runs 2) n))
+                       (run-col v codes 0 n (i64-vec-ref codes 0) 0.0 (f64-vec-make g 0.0)))
+                      ((fx<= g 1048576) (f64-vec-scatter-add c32 v 0 (len c32) g))
+                      (t (group-col v codes 0 (f64-vec-make g 0.0))))
+            out)))))
+
+  ;; True when every column is finite.
+  (def- cols-finite? ((x (vec f64-vec)) (j i64)) -> bool
+    (or (fx= j (len x)) (and (m/f64-vec-all-finite-p (at x j)) (cols-finite? x (fx+ j 1)))))
+
+  ;; Symmetric cross product of k equal-length columns; nonfinite inputs or products are reported as before. Each
+  ;; lane enters its column's diagonal dot, which a NaN or infinite lane makes non-finite, so a finite product proves
+  ;; the columns finite and they are scanned only to pick the error.
+  (def- gram ((x (vec f64-vec)) (k i64)) -> (r/Result f64-vec str)
+    (let ((v (gram-cols x k 0 0 (f64-vec-make (fx* k k) 0.0))))
+      (cond ((m/f64-vec-all-finite-p v) (r/Ok v))
+            ((cols-finite? x 0) (r/Err "econ: score cross product overflow"))
+            (t (r/Err "econ: nonfinite grouped or weighted scores")))))
+
+  ;; Symmetry halves dot-product work and makes both output triangles bit-identical.
+  (def- gram-cols ((x (vec f64-vec)) (k i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i k) out)
+      ((fx= j k) (gram-cols x k (fx+ i 1) (fx+ i 1) out))
+      (t (let* ((v (f64-vec-dot (at x i) (at x j)))
+                ((u !f64-vec) (put out (fx+ (fx* i k) j) v)))
+           (gram-cols x k i (fx+ j 1) (if (fx= i j) u (put u (fx+ (fx* j k) i) v)))))))
+
+  ;; Apply the conventional CR1 correction separately to each cluster component.
+  (def- (cluster a) ((s (vec f64-vec)) (n i64) (k i64) (df i64) (ids i64-vec) (other i64-vec) (lim a))
+    -> (r/Result f64-vec str)
+    (match (econ-labels ids other lim)
+      ((r/Err err) (r/Err err))
+      ((r/Ok enc)
+       (let ((g (cdr enc)))
+         (if (or (not (fixnump g)) (fx< g 2)) (r/Err "econ: cluster covariance needs at least two groups")
+           (let ((a (group-cols s (car enc)
+                      (if (fx<= g 1048576) (codes32 (car enc) 0 (i32-vec-make n 0)) (i32-vec-make 0 0)) g
+                      (code-runs (car enc) 0 -1 0) 0 nil))
+                 (scale (f64* (f64/ (f64 g) (f64 (fx- g 1))) (f64/ (f64 (fx- n 1)) (f64 df)))))
+             (match (gram a k)
+               ((r/Err err) (r/Err err))
+               ((r/Ok v) (r/Ok (f64-vec-scale v scale))))))))))
+
+  ;; Cameron-Gelbach-Miller inclusion-exclusion over the two cluster partitions.
+  (def- (cluster2 a) ((s (vec f64-vec)) (n i64) (k i64) (df i64) (a i64-vec) (b i64-vec) (lim a))
+    -> (r/Result f64-vec str)
+    (let ((z (i64-vec-make 0 0)))
+      (match (cluster s n k df a z lim)
+        ((r/Err err) (r/Err err))
+        ((r/Ok aa)
+         (match (cluster s n k df b z lim)
+           ((r/Err err) (r/Err err))
+           ((r/Ok bb)
+            (match (cluster s n k df a b lim)
+              ((r/Err err) (r/Err err))
+              ((r/Ok ab) (r/Ok (f64-vec-axpy -1.0 ab (f64-vec-axpy 1.0 aa bb)))))))))))
+
+  ;; One Bartlett-lag contribution for a covariance entry, in observation order.
+  (def- lag-dot ((sa f64-vec) (sb f64-vec) (n i64) (lag i64) (i i64) (sum f64)) -> f64
+    (if (fx= i n) sum
+      (let* ((q (fx- i lag))
+             (atb (f64* (f64-vec-ref sa i) (f64-vec-ref sb q)))
+             (bta (f64* (f64-vec-ref sb i) (f64-vec-ref sa q))))
+        (lag-dot sa sb n lag (fx+ i 1) (f64+ sum (f64+ atb bta))))))
+
+  ;; Accumulate the weighted lag terms around the zero-lag score cross product.
+  (def- hac-cell ((sa f64-vec) (sb f64-vec) (n i64) (lag i64) (hi i64) (sum f64)) -> f64
+    (if (fx> lag hi) sum
+      (let ((weight (f64/ (f64 (fx- (fx+ hi 1) lag)) (f64 (fx+ hi 1)))))
+        (hac-cell sa sb n (fx+ lag 1) hi (f64+ sum (f64* weight (lag-dot sa sb n lag lag 0.0)))))))
+
+  ;; Preserve symmetry by computing the upper triangle once.
+  (def- hac-loop ((s (vec f64-vec)) (n i64) (k i64) (lag i64) (a i64) (b i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= a k) out)
+      ((fx= b k) (hac-loop s n k lag (fx+ a 1) (fx+ a 1) out))
+      (t (let* ((p (fx+ (fx* a k) b)) (q (fx+ (fx* b k) a))
+                (v (hac-cell (at s a) (at s b) n 1 lag (f64-vec-ref out p)))
+                ((w !f64-vec) (put out p v)))
+           (hac-loop s n k lag a (fx+ b 1) (if (fx= p q) w (put w q v)))))))
+
+  ;; Select the meat estimator after all requested workspaces and labels are checked. Each column holds one
+  ;; influence or instrument direction over the n observations.
+  (def- (cov-checked a) ((x (vec f64-vec)) (u f64-vec) (n i64) (k i64) (df i64) (mode sym) (lag i64)
+                         (a i64-vec) (b i64-vec) (lim a)) -> (r/Result f64-vec str)
+    (if (eq mode 'iid)
+      (match (gram x k)
+        ((r/Err err) (r/Err err))
+        ((r/Ok g) (r/Ok (f64-vec-scale g (f64/ (f64-vec-dot u u) (f64 df))))))
+      (let ((s (score-cols x u 0 nil)))
+        (cond
+          ((eq mode 'cluster) (cluster s n k df a (i64-vec-make 0 0) lim))
+          ((eq mode 'cluster2) (cluster2 s n k df a b lim))
+          (t (match (gram s k)
+               ((r/Err err) (r/Err err))
+               ((r/Ok g)
+                (r/Ok (cond
+                        ((eq mode 'hc1) (f64-vec-scale g (f64/ (f64 n) (f64 df))))
+                        ((and (eq mode 'hac) (fx> lag 0)) (hac-loop s n k lag 0 0 (f64-vec-scale g 1.0)))
+                        (t g))))))))))
+
+  ;; Check dimensions, mode and labels before allocating scores or factoring a design.
+  (def (econ-cov-inputs? a) ((n int) (k int) (mode sym) (lag int) (clusters i64-vec) (other i64-vec) (lim a)) -> bool
+    (and (fixnump n) (fixnump k) (fixnump lag) (e/econ-fits? n k lag lim) (e/econ-fits? k k 0 lim)
+         (fx< lag n)
+         (if (eq mode 'hac) (fx<= (fx* lag (fx* n (fx* k k))) 536870912) (fx= lag 0))
+         (or (eq mode 'iid) (eq mode 'hc0) (eq mode 'hc1) (eq mode 'hac)
+             (and (eq mode 'cluster) (fx= (len clusters) n) (labels-ok? clusters 0 n))
+             (and (eq mode 'cluster2) (fx= (len clusters) n) (fx= (len other) n)
+                  (labels-ok? clusters 0 n) (labels-ok? other 0 n)))))
+
+  ;; Compute a covariance from packed, row-aligned influence directions and residuals (finiteness of the inputs is
+  ;; decided after the estimator, as in econ-covariance-cols).
+  (def (econ-covariance a) ((x f64-vec) (u f64-vec) (k int) (df int) (mode sym) (lag int)
+                            (clusters i64-vec) (other i64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let ((n (len u)))
+      (if (and (fixnump k) (fixnump df) (fixnump lag) (fx> df 0) (fx<= df n)
+               (econ-cov-inputs? n k mode lag clusters other lim) (fx= (len x) (fx* n k)))
+        (match (checked-result (cov-checked (e/econ-cols x n k) u n k df mode lag clusters other lim))
+          ((r/Ok v) (r/Ok v))
+          ((r/Err err) (if (and (m/f64-vec-all-finite-p x) (m/f64-vec-all-finite-p u)) (r/Err err)
+                         (r/Err "econ: invalid covariance inputs"))))
+        (r/Err "econ: invalid covariance inputs"))))
+
+  ;; Reject a nonfinite covariance after any estimator.
+  (def- checked-result ((v (r/Result f64-vec str))) -> (r/Result f64-vec str)
+    (match v
+      ((r/Err err) (r/Err err))
+      ((r/Ok c) (if (m/f64-vec-all-finite-p c) (r/Ok c) (r/Err "econ: nonfinite covariance")))))
+
+  ;; econ-covariance with the k influence directions given as columns of n lanes (same values and errors as
+  ;; the row-major form, without its transpose). Every estimator turns a NaN or infinite score into an error
+  ;; (non-finite scores, group sums or products, or a non-finite iid scale), so the inputs are scanned only when it
+  ;; fails, to report invalid inputs ahead of the estimator's own error.
+  (def (econ-covariance-cols a) ((x (vec f64-vec)) (u f64-vec) (k int) (df int) (mode sym) (lag int)
+                                 (clusters i64-vec) (other i64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let ((n (len u)))
+      (if (and (fixnump k) (fixnump df) (fixnump lag) (fx> df 0) (fx<= df n)
+               (econ-cov-inputs? n k mode lag clusters other lim) (fx= (len x) k) (cols-len? x n 0))
+        (match (checked-result (cov-checked x u n k df mode lag clusters other lim))
+          ((r/Ok v) (r/Ok v))
+          ((r/Err err) (if (and (cols-finite? x 0) (m/f64-vec-all-finite-p u)) (r/Err err)
+                         (r/Err "econ: invalid covariance inputs"))))
+        (r/Err "econ: invalid covariance inputs"))))
+
+  ;; True when every column has n lanes.
+  (def- cols-len? ((x (vec f64-vec)) (n i64) (j i64)) -> bool
+    (or (fx= j (len x)) (and (fx= (len (at x j)) n) (cols-len? x n (fx+ j 1)))))
+
+  ;; Entry (s, b) of V M for a p-by-p V and a p-by-k M, summed over t in ascending order.
+  (def- vm-cell ((v f64-vec) (mm f64-vec) (p i64) (k i64) (s i64) (b i64) (t0 i64) (acc f64)) -> f64
+    (if (fx= t0 p) acc
+      (vm-cell v mm p k s b (fx+ t0 1)
+        (f64+ acc (f64* (f64-vec-ref v (fx+ (fx* s p) t0)) (f64-vec-ref mm (fx+ (fx* t0 k) b)))))))
+
+  ;; Fill W = V M (p by k).
+  (def- vm-fill ((v f64-vec) (mm f64-vec) (p i64) (k i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (fx* p k)) out
+      (vm-fill v mm p k (fx+ i 1) (f64-vec-set out i (vm-cell v mm p k (fx/ i k) (fxmod i k) 0 0.0)))))
+
+  ;; Entry (a, b) of M^T W, summed over s in ascending order.
+  (def- mw-cell ((mm f64-vec) (w f64-vec) (p i64) (k i64) (a i64) (b i64) (s i64) (acc f64)) -> f64
+    (if (fx= s p) acc
+      (mw-cell mm w p k a b (fx+ s 1)
+        (f64+ acc (f64* (f64-vec-ref mm (fx+ (fx* s k) a)) (f64-vec-ref w (fx+ (fx* s k) b)))))))
+
+  ;; Upper triangle of M^T W mirrored into the lower one.
+  (def- mw-fill ((mm f64-vec) (w f64-vec) (p i64) (k i64) (a i64) (b i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= a k) out)
+      ((fx= b k) (mw-fill mm w p k (fx+ a 1) (fx+ a 1) out))
+      (t (let* ((x (mw-cell mm w p k a b 0 0.0)) ((o1 !f64-vec) (f64-vec-set out (fx+ (fx* a k) b) x)))
+           (mw-fill mm w p k a (fx+ b 1) (if (fx= a b) o1 (f64-vec-set o1 (fx+ (fx* b k) a) x)))))))
+
+  ;; M^T V M for a p-by-p meat V and a p-by-k map M (row-major): the covariance of influence rows B M from the
+  ;; meat of the basis B, exactly symmetric. With B orthonormal (QR or instrument columns) this replaces the
+  ;; n-by-k influence product by k-by-k work.
+  (def econ-sandwich ((v f64-vec) (p int) (mm f64-vec) (k int)) -> f64-vec
+    (if (and (fixnump p) (fixnump k) (fx> p 0) (fx> k 0) (fx<= p 4096) (fx<= k 4096)
+             (fx= (len v) (fx* p p)) (fx= (len mm) (fx* p k)))
+      (mw-fill mm (vm-fill v mm p k 0 (f64-vec-make (fx* p k) 0.0)) p k 0 0 (f64-vec-make (fx* k k) 0.0))
+      (f64-vec-make 0 0.0)))
+
+  ;; Columns C_j = sum_s B_s M[s, j] of B M for a p-by-k row-major map M, accumulated in ascending s with SIMD axpy.
+  (def- map-cols ((b (vec f64-vec)) (mm f64-vec) (p i64) (k i64) (j i64) (out (list f64-vec))) -> (vec f64-vec)
+    (if (fx= j k) (apply vec (reverse out))
+      (map-cols b mm p k (fx+ j 1) (cons (map-col b mm p k j 1 (f64-vec-scale (at b 0) (f64-vec-ref mm j))) out))))
+
+  ;; Tail loop of map-cols for one output column.
+  (def- map-col ((b (vec f64-vec)) (mm f64-vec) (p i64) (k i64) (j i64) (s i64) (acc !f64-vec)) -> f64-vec
+    (if (fx= s p) acc (map-col b mm p k j (fx+ s 1) (f64-vec-axpy (f64-vec-ref mm (fx+ (fx* s k) j)) (at b s) acc))))
+
+  ;; Covariance of the influence columns B M formed observation by observation (PSD by construction, scale safe).
+  (def- (direct-map a) ((b (vec f64-vec)) (u f64-vec) (mm f64-vec) (k i64) (df i64) (mode sym) (lag i64)
+                        (ids i64-vec) (other i64-vec) (lim a)) -> (r/Result f64-vec str)
+    (econ-covariance-cols (map-cols b mm (len b) k 0 nil) u k df mode lag ids other lim))
+
+  ;; Clustered covariance of B M from the group sums of the basis scores: the group sums are linear, so mapping them
+  ;; by M before squaring gives the clustered sums of the influence scores (no basis-space sandwich).
+  (def- (cluster-map a) ((s (vec f64-vec)) (mm f64-vec) (n i64) (k i64) (df i64) (ids i64-vec) (other i64-vec) (lim a))
+    -> (r/Result f64-vec str)
+    (match (econ-labels ids other lim)
+      ((r/Err err) (r/Err err))
+      ((r/Ok enc)
+       (let ((g (cdr enc)))
+         (if (or (not (fixnump g)) (fx< g 2)) (r/Err "econ: cluster covariance needs at least two groups")
+           (let ((h (map-cols (group-cols s (car enc)
+                                (if (fx<= g 1048576) (codes32 (car enc) 0 (i32-vec-make n 0)) (i32-vec-make 0 0)) g
+                                (code-runs (car enc) 0 -1 0) 0 nil)
+                      mm (len s) k 0 nil))
+                 (scale (f64* (f64/ (f64 g) (f64 (fx- g 1))) (f64/ (f64 (fx- n 1)) (f64 df)))))
+             (match (gram h k)
+               ((r/Err err) (r/Err err))
+               ((r/Ok v) (r/Ok (f64-vec-scale v scale))))))))))
+
+  ;; One- or two-way clustered covariance of B M from the basis scores. A NaN or infinite basis lane or residual
+  ;; makes its group's sum, every mapped column and so the cross product non-finite, an error; the caller scans the
+  ;; inputs only then, to report them as invalid first.
+  (def- (cluster-map-mode a) ((b (vec f64-vec)) (u f64-vec) (mm f64-vec) (n i64) (k i64) (df i64) (mode sym)
+                              (ids i64-vec) (other i64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let ((s (score-cols b u 0 nil)) (z (i64-vec-make 0 0)))
+      (checked-result
+        (if (eq mode 'cluster) (cluster-map s mm n k df ids z lim)
+          (match (cluster-map s mm n k df ids z lim)
+            ((r/Err err) (r/Err err))
+            ((r/Ok aa) (match (cluster-map s mm n k df other z lim)
+                         ((r/Err err) (r/Err err))
+                         ((r/Ok bb) (match (cluster-map s mm n k df ids other lim)
+                                      ((r/Err err) (r/Err err))
+                                      ((r/Ok ab) (r/Ok (f64-vec-axpy -1.0 ab (f64-vec-axpy 1.0 aa bb)))))))))))))
+
+  ;; Accept the basis-space sandwich vc = M^T V M only where its rounding bound is small: every meat diagonal lies in
+  ;; [2^-800, 2^800] (so the squared scores neither underflow nor overflow), and for every coefficient j the variance
+  ;; is positive with (sum_s |M[s, j]| sqrt(V[s, s]))^2 <= 64 vc[j, j]. Errors in V are at most (n+2p) u sqrt(V_ss V_tt),
+  ;; so the accepted variances keep relative error within 64 (n+2p) u; cancellation-prone designs fail the test.
+  (def- sandwich-ok? ((v f64-vec) (mm f64-vec) (vc f64-vec) (p i64) (k i64) (j i64)) -> bool
+    (or (fx= j k)
+        (let ((d (f64-vec-ref vc (fx+ (fx* j k) j))) (a (bound-col v mm p k j 0 0.0)))
+          (and (f64> d 0.0) (f64= (f64- d d) 0.0) (let ((lim (f64* 64.0 d)) (a2 (f64* a a))) (or (f64< a2 lim) (f64= a2 lim)))
+               (sandwich-ok? v mm vc p k (fx+ j 1))))))
+
+  ;; sum_s |M[s, j]| sqrt(V[s, s]); NaN when a meat diagonal is outside the safe range.
+  (def- bound-col ((v f64-vec) (mm f64-vec) (p i64) (k i64) (j i64) (s i64) (acc f64)) -> f64
+    (if (fx= s p) acc
+      (let* ((d (f64-vec-ref v (fx+ (fx* s p) s))) (m (f64-vec-ref mm (fx+ (fx* s k) j)))
+             (am (let ((x (f64* m 1.0)) (y (f64- 0.0 m))) (if (f64> x y) x y))))
+        (if (and (f64> d 1.4996968138956309e-241) (f64< d 6.668014432879854e+240))
+          (bound-col v mm p k j (fx+ s 1) (f64+ acc (f64* am (f64sqrt d))))
+          (f64/ 0.0 0.0)))))
+
+  ;; Covariance of the influence directions B M (B as p columns over the observations, M row-major p-by-k) with
+  ;; residuals u, without forming B M when that is exact enough: clustered modes map their group sums, heteroskedastic
+  ;; and iid modes use the meat of B with the checked sandwich M^T V M, and HAC or any rejected sandwich forms the
+  ;; influence columns directly. Values and errors are those of econ-covariance-cols on B M.
+  (def (econ-covariance-map a) ((b (vec f64-vec)) (u f64-vec) (mm f64-vec) (k int) (df int) (mode sym) (lag int)
+                                (ids i64-vec) (other i64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let* ((p (len b)) (n (len u)))
+      (cond
+        ((not (and (fixnump k) (fixnump df) (fixnump lag) (fx> p 0) (fx> k 0) (fx<= p 4096) (fx<= k 4096)
+                   (fx= (len mm) (fx* p k)) (cols-len? b n 0) (m/f64-vec-all-finite-p mm)))
+         (r/Err "econ: invalid covariance inputs"))
+        ((or (eq mode 'cluster) (eq mode 'cluster2))
+         (if (and (fx> df 0) (fx<= df n) (econ-cov-inputs? n p mode lag ids other lim))
+           (match (cluster-map-mode b u mm n k df mode ids other lim)
+             ((r/Ok v) (r/Ok v))
+             ((r/Err err) (if (and (cols-finite? b 0) (m/f64-vec-all-finite-p u)) (r/Err err)
+                            (r/Err "econ: invalid covariance inputs"))))
+           (r/Err "econ: invalid covariance inputs")))
+        ((eq mode 'hac) (direct-map b u mm k df mode lag ids other lim))
+        (t (match (econ-covariance-cols b u p df mode lag ids other lim)
+             ((r/Err _) (direct-map b u mm k df mode lag ids other lim))
+             ((r/Ok v) (let ((vc (econ-sandwich v p mm k)))
+                         (if (and (fx= (len vc) (fx* k k)) (m/f64-vec-all-finite-p vc) (sandwich-ok? v mm vc p k 0)) (r/Ok vc)
+                           (direct-map b u mm k df mode lag ids other lim))))))))))

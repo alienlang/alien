@@ -10,15 +10,15 @@
 ;;;      routing, fallback paths (f32, ta=1, odd N, gridDim.y > 65535), bit-identical CUDA Graph replay,
 ;;;      and zero handle leaks.
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_ln_warp :as lw)
-(import exp.ml.cuda_fuse_recsys :as cr)
-(import exp.ml.fuse_rt_util :as fru)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.ptx_emit :as pe)
-(import exp.ml.math_pure :as mp)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.cuda_ln_warp :as lw)
+(import ml.cuda_fuse_recsys :as cr)
+(import ml.fuse_rt_util :as fru)
+(import ml.gpu_ir :as ir)
+(import ml.ptx_emit :as pe)
+(import ml.math_pure :as mp)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
