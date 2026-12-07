@@ -164,7 +164,7 @@ async function main() {
   console.log(`[PASS] Manifest & media integrity: gen=${gen}, ${Object.keys(manifest.files).length} core SHA-256 files + 240 photos + 12 avatars at ${assetsRel}`);
 
   // 2. Boot real built Direct-Wasm32-AOT core + app Wasm + AlienPicHost!
-  const { createAlienPicHost, installDeviceShell, instantiateAlienPicAot } = await import(pathToFileURL(path.join(vDir, "alienpic_web.mjs")).href);
+  const { createAlienPicHost, installDeviceShell, instantiateAlienPicAot, createOfflineStore } = await import(pathToFileURL(path.join(vDir, "alienpic_web.mjs")).href);
   const { TextMeasurer } = await import(pathToFileURL(path.join(vDir, "am_web_measure.mjs")).href);
   // Grapheme segmenter stand-in avoids small-ICU Node crashes while preserving ZWJ clusters.
   const fakeSeg = { segment: (s) => Array.from(s.matchAll(/\P{M}\p{M}*(?:\u200D\P{M}\p{M}*)*/gu), (m) => ({ segment: m[0] })) };
@@ -524,9 +524,27 @@ async function main() {
   host.enqueue({ kind: 7, target: 0, handler: 0, arg3: host.epoch() });
   await flushAll();
 
-  assert.equal(faults.length, 0, "Zero host faults across all 17 flows");
+  // ---- Flow 18: Offline-first AlienPic outbox durability, idempotent retry, cold reload & fail-closed cursor ----
+  const memStore = new Map();
+  const fakeLS = { getItem: (k) => memStore.get(k) ?? null, setItem: (k, v) => memStore.set(k, String(v)) };
+  const s1 = createOfflineStore(fakeLS);
+  assert.equal(s1.enqueue("op-like-1", { k: "like", p: 1 }), true);
+  assert.equal(s1.enqueue("op-like-1", { k: "like", p: 1 }), false, "duplicate op_id idempotent");
+  assert.equal(s1.enqueue("op-save-1", { k: "save", p: 1 }), true);
+  // Simulate full browser cold reload from localStorage
+  const s2 = createOfflineStore(fakeLS);
+  assert.equal(s2.state().outbox.length, 2, "cold reload hydrated 2 pending offline ops");
+  const applied = [];
+  assert.equal(s2.replay((x) => { applied.push(x.id); return true; }), 0, "reconnect replay drained outbox");
+  assert.deepEqual(applied, ["op-like-1", "op-save-1"]);
+  assert.equal(s2.state().cursor, 2, "monotonic cursor advanced to 2");
+  assert.equal(s2.ack("op-gap", 5), false, "fail-closed cursor gap latches resync=true");
+  assert.equal(s2.state().resync, true);
+  console.log("[PASS] Offline-first AlienPic outbox persistence, idempotency, cold reload & fail-closed cursor");
+
+  assert.equal(faults.length, 0, "Zero host faults across all 18 flows");
   host.destroy();
-  console.log("[PASS] ALL 17 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
+  console.log("[PASS] ALL 18 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });
