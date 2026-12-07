@@ -658,8 +658,8 @@
       "non-user-callable runtime routine: rt_gc_run")
     ;; tail branch leaving the x29/x30 frame active
     (list "a64-neg-b4-tail-framed" nil
-      (xav-a64-dump "xfn_b4n36" '((lbl "xfn_b4n36") (stp-pre 29 30 31 -2) (mov-rr 29 31) (b "xfn_other")))
-      "tail branch to xfn_other with unbalanced x29/x30 frame still active")
+      (xav-a64-dump "xfn_b4n36" '((lbl "xfn_b4n36") (stp-pre 29 30 31 -2) (mov-rr 29 31) (b "xfn:other")))
+      "tail branch to xfn:other with unbalanced x29/x30 frame still active")
     ;; second canonical frame push inside an active frame
     (list "a64-neg-b4-nested-frame" nil
       (xav-a64-dump "xfn_b4n37" '((lbl "xfn_b4n37") (stp-pre 29 30 31 -2) (mov-rr 29 31) (stp-pre 29 30 31 -2) (ret)))
@@ -1035,12 +1035,12 @@
           (stur-x 0 29 -32) (ldur-q 8 29 -32) (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
       "unrestored callee-saved register(s) mask=128")
     ;; tail branch with d8 still clobbered
-    (list "a64-neg-w6-a6-tail-dirty" nil (xav-a64-dump "xfn_w6c16" '((lbl "xfn_w6c16") (fmov-dd 8 0) (b "xfn_other")))
-      "tail branch to xfn_other with unrestored callee-saved register(s) mask=128")
+    (list "a64-neg-w6-a6-tail-dirty" nil (xav-a64-dump "xfn_w6c16" '((lbl "xfn_w6c16") (fmov-dd 8 0) (b "xfn:other")))
+      "tail branch to xfn:other with unrestored callee-saved register(s) mask=128")
     ;; conditional tail branch with d14 clobbered
     (list "a64-neg-w6-a6-cond-tail-dirty" nil
-      (xav-a64-dump "xfn_w6c17" '((lbl "xfn_w6c17") (fsqrt-d 14 0) (cbz 0 "xfn_other") (fmov-dd 14 0) (ret)))
-      "conditional tail branch to xfn_other with unrestored callee-saved register(s) mask=8192")))
+      (xav-a64-dump "xfn_w6c17" '((lbl "xfn_w6c17") (fsqrt-d 14 0) (cbz 0 "xfn:other") (fmov-dd 14 0) (ret)))
+      "conditional tail branch to xfn:other with unrestored callee-saved register(s) mask=8192")))
 
 ;; Negative W6 fixtures (A8 fused unwind tail, bonus red team): the fused `ldp-off 29 16 9 1` tail needs a verified
 ;; catch top, runtime cells and code labels are not loadable by `adr-ldr-x`, and nothing may be stored through a static
@@ -1177,8 +1177,8 @@
       (xav-a64-w6-install-then "xfn_w6e9" '((mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
       "ret with own catch record still installed")
     (list "a64-neg-w6-tail-record-installed" nil
-      (xav-a64-w6-install-then "xfn_w6e10" '((mov-rr 31 29) (ldp-post 29 30 31 2) (b "xfn_other")))
-      "tail branch to xfn_other with own catch record still installed")
+      (xav-a64-w6-install-then "xfn_w6e10" '((mov-rr 31 29) (ldp-post 29 30 31 2) (b "xfn:other")))
+      "tail branch to xfn:other with own catch record still installed")
     ;; inline unwind tail while the own record is installed
     (list "a64-neg-w6-unwind-tail-record-installed" t
       (xav-a64-w6-install-then "xfn_w6e11"
@@ -1911,24 +1911,87 @@
                 '((lbl "xfn:r85g1") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0) (b "xfn:r85e1")
                   (lbl ".Lx") (ret)))
               (xav-a64-w87-reader "xfn:r85e1")))
-      "xfn:r85e1: root entrypoint reads x9 as its closure environment on entry")
+      "xfn:r85e1: externally callable entry reads x9 as its closure environment on entry; another unit can enter it without a verified environment")
     (list "a64-neg-r85-ext-objpfx-reader" nil
       (list 'xa-air-a64-mir-dump "a64-test" nil nil
         (list (list "o5a1_xfn_r85g2" 0 32 t
                 '((lbl "o5a1_xfn_r85g2") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0)
                   (b "o5a1_xfn_r85e2") (lbl ".Lx") (ret)))
               (xav-a64-w87-reader "o5a1_xfn_r85e2")))
-      "o5a1_xfn_r85e2: root entrypoint reads x9 as its closure environment on entry")
+      "o5a1_xfn_r85e2: externally callable entry reads x9 as its closure environment on entry; another unit can enter it without a verified environment")
     (list "a64-neg-r85-ext-alien-reader" nil
       (list 'xa-air-a64-mir-dump "a64-test" nil nil
         (list (list "xfn_r85g3" 0 32 t
                 '((lbl "xfn_r85g3") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0) (b "alien_r85e3")
                   (lbl ".Lx") (ret)))
               (xav-a64-w87-reader "alien_r85e3")))
-      "alien_r85e3: root entrypoint reads x9 as its closure environment on entry")
+      "forbidden AArch64 MIR function label outside the user code namespaces: alien_r85e3")
     (list "a64-neg-r85-cross-unit-xfn-colon-tier-b" t
       (xav-a64-dump "xfn_r85a4" '((lbl "xfn_r85a4") (adr-lbl 0 "xfn:r85ext") (ret)))
       "xfn_r85a4@1: forbidden cross-unit code address under --strict-unpriv: xfn:r85ext")))
+
+;; Negative R85b fixtures (HIGH-1, MED-1, LOW-1): caller-side cross-unit non-exported targets (`b`/`adr-lbl`/
+;; `rt_tail_guard`), AArch64 function-label namespace checks, non-canonical `<pfx>xclo_lam_*` unit-private records,
+;; and `adr-ldr-x` namespace-aware rejections.
+(def- xav-a64-neg-r85b-cases () -> list
+  (list
+    (list "a64-neg-r85b-b-plain-evil" nil
+      (xav-a64-dump "xfn_r85b1" '((lbl "xfn_r85b1") (movz 9 42 0) (b "evil")))
+      "xfn_r85b1@2: forbidden cross-unit call/jump to non-exported label: evil")
+    (list "a64-neg-r85b-b-pfxlam" nil
+      (xav-a64-dump "xfn_r85b2" '((lbl "xfn_r85b2") (movz 9 42 0) (b "o5a1_xfn_lam_0")))
+      "xfn_r85b2@2: forbidden cross-unit call/jump to non-exported label: o5a1_xfn_lam_0")
+    (list "a64-neg-r85b-b-bare-xfn" nil
+      (xav-a64-dump "xfn_r85b3" '((lbl "xfn_r85b3") (movz 9 42 0) (b "xfn_evil")))
+      "xfn_r85b3@2: forbidden cross-unit call/jump to non-exported label: xfn_evil")
+    (list "a64-neg-r85b-b-deadlam" nil
+      (xav-a64-dump "xfn_r85b4" '((lbl "xfn_r85b4") (movz 9 42 0) (b "xfn_lam_78")))
+      "xfn_r85b4@2: forbidden cross-unit call/jump to non-exported label: xfn_lam_78")
+    (list "a64-neg-r85b-tg-plain-evil" nil
+      (xav-a64-dump "xfn_r85b5" '((lbl "xfn_r85b5") (adr-lbl 10 "evil") (movz 9 42 0) (b "rt_tail_guard")))
+      "xfn_r85b5@3: rt_tail_guard target x10 is not a verified closure code word or function entry")
+    (list "a64-neg-r85b-adr-pfxlam" nil
+      (xav-a64-dump "xfn_r85b6" '((lbl "xfn_r85b6") (adr-lbl 10 "o5a1_xfn_lam_0") (movz 9 42 0) (b "rt_tail_guard")))
+      "xfn_r85b6@1: forbidden cross-unit adr-lbl of non-exported code label: o5a1_xfn_lam_0")
+    (list "a64-neg-r85b-fn-lbl-plain" nil
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "ground" 0 32 t
+                '((lbl "ground") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0) (b "evil")
+                  (lbl ".Lx") (ret)))
+              (xav-a64-w87-reader "evil")))
+      "forbidden AArch64 MIR function label outside the user code namespaces: ground")
+    (list "a64-neg-r85b-fn-lbl-dash" nil
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "o-5_xfn:g" 0 32 t
+                '((lbl "o-5_xfn:g") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0) (b "o-5_xfn:evil")
+                  (lbl ".Lx") (ret)))
+              (xav-a64-w87-reader "o-5_xfn:evil")))
+      "forbidden AArch64 MIR function label outside the user code namespaces: o-5_xfn:g")
+    (list "a64-neg-r85b-ext-pfx-colon-reader" nil
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "o5a1_xfn:r85g3" 0 32 t
+                '((lbl "o5a1_xfn:r85g3") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0)
+                  (b "o5a1_xfn:r85e3") (lbl ".Lx") (ret)))
+              (xav-a64-w87-reader "o5a1_xfn:r85e3")))
+      "o5a1_xfn:r85e3: externally callable entry reads x9 as its closure environment on entry; another unit can enter it without a verified environment")
+    (list "a64-neg-r85b-sclo-pfxlam-noncanon" nil
+      (xav-a64-dump "xfn_r85b10"
+        '((lbl "xfn_r85b10") (stp-pre 29 30 31 -2) (mov-rr 29 31) (adr-lbl-add 0 "o5a1_xclo_lam_foo" 4)
+          (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0) (ldur-x 16 0 4) (blr 16)
+          (lbl ".Lx") (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))
+      "xfn_r85b10: static closure record o5a1_xclo_lam_foo of a function this dump does not define")
+    (list "a64-neg-r85b-adr-ldr-xfn-colon" nil
+      (xav-a64-dump "xfn_r85b11" '((lbl "xfn_r85b11") (adr-ldr-x 0 "xfn:foo") (ret)))
+      "xfn_r85b11@1: forbidden adr-ldr-x of code or jump-table label: xfn:foo")
+    (list "a64-neg-r85b-adr-ldr-pfx-xfn" nil
+      (xav-a64-dump "xfn_r85b12" '((lbl "xfn_r85b12") (adr-ldr-x 0 "o5a1_xfn_foo") (ret)))
+      "xfn_r85b12@1: forbidden adr-ldr-x of code or jump-table label: o5a1_xfn_foo")
+    (list "a64-neg-r85b-adr-ldr-pfx-jtbl" nil
+      (xav-a64-dump "xfn_r85b13" '((lbl "xfn_r85b13") (adr-ldr-x 0 "o5a1_xjtbl_3") (ret)))
+      "xfn_r85b13@1: forbidden adr-ldr-x of code or jump-table label: o5a1_xjtbl_3")
+    (list "a64-neg-r85b-adr-ldr-alien" nil
+      (xav-a64-dump "xfn_r85b14" '((lbl "xfn_r85b14") (adr-ldr-x 0 "alien_foo") (ret)))
+      "xfn_r85b14@1: forbidden adr-ldr-x of code or jump-table label: alien_foo")))
 
 ;; Positive W8-7 fixtures: static closure records of functions that never read x9 (called through their code word,
 ;; handed to rt_call_clo), a capturing lambda reached only through its heap closure, and (Tier A only) the exported
@@ -2111,7 +2174,7 @@
                                           (append (xav-a64-neg-w7-fuel-cases)
                                             (append (xav-a64-neg-w7-env-cases)
                                               (append (xav-a64-neg-w8-cases)
-                                                (append (xav-a64-neg-w8r2-cases) (xav-a64-neg-w87-cases)))))))))))))))))))))
+                                                (append (xav-a64-neg-w8r2-cases) (append (xav-a64-neg-w87-cases) (xav-a64-neg-r85b-cases))))))))))))))))))))))
         (poss (xav-a64-acr-pos (xav-pol-acr-public)
                 (append (xav-a64-pos-cases)
                   (append (xav-a64-b4-pos-cases)
