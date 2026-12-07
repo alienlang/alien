@@ -49,6 +49,13 @@ function al_map_get_or(m, k, d) { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
 }
+function al_map_fold(fn, init, m) { // unordered fold calling fn(acc, k, v) for each entry
+  if (typeof fn !== "function") throw new TypeError("map-fold: expected function");
+  if (!(m instanceof Map)) throw new TypeError("map-fold: expected map");
+  let acc = init;
+  for (const [k, v] of m.entries()) acc = fn(acc, k, v);
+  return acc;
+}
 function al_list_head_or(xs, d) { // head of list or default
   if (xs === null || xs === undefined) return d;
   if (!Array.isArray(xs)) throw new TypeError("list-head-or: expected list");
@@ -787,15 +794,20 @@ function xavAirAddPreds(sids, fromB, predsM) {
   }
 }
 
-/** Remove keys absent from the other dominator set, reusing unchanged trie nodes. */
-/** @param {XaiIntList} ks @param {XaiIntSet} b @param {XaiIntSet} acc @returns {XaiIntSet} */
-function xavAirInterKeys(ks, b, acc) {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    const key = head(ks);
-    return xavAirInterKeys(tail(ks), b, (b.has(key) ? acc : mapDel(acc, key)));
-  }
+/**
+ * `small` minus the keys absent from the other dominator set `big`, reusing unchanged trie nodes: an unordered
+ * zero-allocation traversal (map-fold), since a set intersection does not depend on the visiting order.
+ */
+// local
+/** @param {XaiIntSet} small @param {XaiIntSet} big @returns {XaiIntSet} */
+function xavAirInterSet(small, big) {
+  return al_map_fold(((acc, k, _v) => {
+    if (big.has(k)) {
+      return acc;
+    } else {
+      return mapDel(acc, k);
+    }
+  }), small, small);
 }
 
 /** Intersect the smaller dominator set with the larger one without rebuilding it. */
@@ -804,9 +816,9 @@ function xavAirMapInter(a, b) {
   if (al_eq(a, b)) {
     return a;
   } else if ((al_len(a) <= al_len(b))) {
-    return xavAirInterKeys(mapKeys(a), b, a);
+    return xavAirInterSet(a, b);
   } else {
-    return xavAirInterKeys(mapKeys(b), a, b);
+    return xavAirInterSet(b, a);
   }
 }
 
@@ -1416,16 +1428,19 @@ function xavAirIndexBlksM(blks, m) {
 }
 
 /**
- * Count the SSA values declared `ptr`. The P1 merge only unions the live, poisoned and untagged sets (all ptr
- * names), so each block's in-state grows at most 3x this many times: the worklist budget scales with it.
+ * Count the SSA values declared `ptr` (an unordered map-fold: a count needs no sorted key list). The P1 merge only
+ * unions the live, poisoned and untagged sets (all ptr names), so each block's in-state grows at most 3x this many
+ * times: the worklist budget scales with it.
  */
-/** @param {XaiStrList} ks @param {XaiStrStrMap} valTy @param {bigint} acc @returns {bigint} */
-function xavAirCountPtrVals(ks, valTy, acc) {
-  if ((ks === null)) {
-    return acc;
-  } else {
-    return xavAirCountPtrVals(tail(ks), valTy, (al_equal(al_map_get_or(valTy, head(ks), null), "ptr") ? al_wrap((acc + 1n)) : acc));
-  }
+/** @param {XaiStrStrMap} valTy @returns {bigint} */
+function xavAirCountPtrVals(valTy) {
+  return al_map_fold(((acc, _k, v) => {
+    if (al_equal(v, "ptr")) {
+      return al_wrap((acc + 1n));
+    } else {
+      return acc;
+    }
+  }), 0n, valTy);
 }
 
 /**
@@ -4277,7 +4292,7 @@ function xavAirVerifyFnForm(fform, fnEffMap, menv) {
                   const blkM = xavAirIndexBlksM(blks, new Map());
                   const eDefd = xavAirP1AddParamPtrs(fparams, new Map());
                   const in0 = mapPut(new Map(), 0n, [eDefd, new Map(), new Map()]);
-                  const p1Steps = xavAirP1StepBound(xavListLen(blks), xavAirCountPtrVals(mapKeys(valTy), valTy, 0n));
+                  const p1Steps = xavAirP1StepBound(xavListLen(blks), xavAirCountPtrVals(valTy));
                   const p1Err = xavAirP1WlLoop([0n], blkM, b2i, fnEffMap, in0, fnName, p1Steps);
                   if ((!(p1Err === null))) {
                     return [null, p1Err];

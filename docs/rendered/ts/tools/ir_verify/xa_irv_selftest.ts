@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 72 fns, 0 structs | 23 effectful]
+// [Alien pure view (ts) | 78 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -474,7 +474,8 @@ function xavAirMirPosGroup02(): readonly unknown[] {
               [142n, 5n, -48n, 7n],
               [7n, 2237n]
             ]
-          ]
+          ],
+          ["xfn_lam_0", 0n, 80n, true, [[0n, "xfn_lam_0"], [4n, 0n, 7n], [21n]]]
         ]
       ]
     ),
@@ -687,12 +688,12 @@ function xavAirMirPosGroup04(): readonly unknown[] {
     xavAmirPos("air-mir-pos-r65-m07-nil-andrr-fx", "xfn_n3r65_pos_5", 2n, true, [0n, "xfn_n3r65_pos_5"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [2n, 0n, 5n, -24n], [4n, 1n, -8n], [26n, 0n, 1n], [1n, 3n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-r65-c01-cvt-imm", "xfn_n3r65_pos_6", 2n, true, [0n, "xfn_n3r65_pos_6"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 12345n], [92n, 0n, 0n], [93n, 0n, 0n], [35n, 0n, 3n], [34n, 0n, 3n], [1n, 3n, 0n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-r65-g03-xpc-incr", "xfn_n3r65_pos_7", 2n, true, [0n, "xfn_n3r65_pos_7"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [16n, 0n, "xpc_0"], [11n, 0n, 1n], [17n, "xpc_0", 0n], [16n, 1n, "xpc_0"], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirPos("air-mir-pos-r65-t08-gs328-imm", "xfn_n3r65_pos_8", 2n, true, [0n, "xfn_n3r65_pos_8"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [4n, 0n, 1000n], [71n, 328n, 0n], [70n, 1n, 328n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirPos("air-mir-pos-r65-t12-tcb-imm", "xfn_n3r65_pos_9", 2n, true, [0n, "xfn_n3r65_pos_9"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [4n, 0n, 1000n], [3n, 2n, 328n, 0n], [2n, 1n, 2n, 328n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirPos("air-mir-pos-r67-tcb-clean-xchg73", "xfn_n3r67_pos_1", 2n, true, [0n, "xfn_n3r67_pos_1"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [4n, 1n, 1000n], [73n, 2n, 328n, 1n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r65-t08-gs328-imm", "xfn_n3r65_pos_8", 2n, true, [0n, "xfn_n3r65_pos_8"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 0n, 328n], [12n, 0n, 1000n], [71n, 328n, 0n], [5n, "l", ".Lr65t08"], [70n, 1n, 328n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n], [0n, ".Lr65t08"], [9n, "rt_sandbox_fuel_err"], [75n]),
+    xavAmirPos("air-mir-pos-r65-t12-tcb-imm", "xfn_n3r65_pos_9", 2n, true, [0n, "xfn_n3r65_pos_9"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [4n, 0n, 1000n], [3n, 2n, 216n, 0n], [2n, 1n, 2n, 216n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r67-tcb-clean-xchg73", "xfn_n3r67_pos_1", 2n, true, [0n, "xfn_n3r67_pos_1"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [4n, 1n, 1000n], [73n, 2n, 216n, 1n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-r67-tcb-clean-xmm95", "xfn_n3r67_pos_2", 2n, true, [0n, "xfn_n3r67_pos_2"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [95n, 0n, 2n, 328n], [80n, 1n, 0n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirPos("air-mir-pos-r67-tcb-clean-xmmst96", "xfn_n3r67_pos_3", 2n, true, [0n, "xfn_n3r67_pos_3"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [4n, 0n, 1000n], [79n, 0n, 0n], [96n, 2n, 328n, 0n], [70n, 1n, 328n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
-    xavAmirPos("air-mir-pos-r67-tcb-other-slot-xmm95", "xfn_n3r67_pos_4", 2n, true, [0n, "xfn_n3r67_pos_4"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 0n, 5n, 8n], [71n, 328n, 0n], [95n, 0n, 2n, 32n], [80n, 1n, 0n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r67-tcb-clean-xmmst96", "xfn_n3r67_pos_3", 2n, true, [0n, "xfn_n3r67_pos_3"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [4n, 0n, 1000n], [79n, 0n, 0n], [96n, 2n, 216n, 0n], [70n, 1n, 216n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
+    xavAmirPos("air-mir-pos-r67-tcb-other-slot-xmm95", "xfn_n3r67_pos_4", 2n, true, [0n, "xfn_n3r67_pos_4"], [18n, 5n], [1n, 5n, 4n], [20n, 2n], [18n, 3n], [20n, 7n], [12n, 4n, 64n], [70n, 2n, 0n], [2n, 0n, 5n, 8n], [3n, 2n, 216n, 0n], [95n, 0n, 2n, 32n], [80n, 1n, 0n], [35n, 1n, 3n], [34n, 1n, 3n], [1n, 3n, 1n], [9n, "rt_b_cons"], [0n, 9n], [2n, 3n, 5n, -16n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-r69-nhr-r12r13-arith-and-call", "xfn_n3r69_pos_1", 0n, true, [0n, "xfn_n3r69_pos_1"], [18n, 5n], [1n, 5n, 4n], [20n, 1515870755n], [12n, 4n, 32n], [3n, 5n, -16n, 12n], [3n, 5n, -24n, 13n], [4n, 12n, 40n], [34n, 12n, 3n], [77n, 12n, 12n, 8n], [31n, 12n, -8n], [4n, 13n, 16n], [148n, 0n, 13n, 12n, 3n, 0n], [3n, 5n, -32n, 12n], [4n, 7n, 8n], [4n, 6n, 16n], [9n, "rt_b_fxand"], [34n, 12n, 3n], [2n, 1n, 5n, -32n], [34n, 1n, 3n], [2n, 12n, 5n, -16n], [2n, 13n, 5n, -24n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-r69-nhr-r12-deliver-after-overwrite", "xfn_n3r69_pos_2", 0n, true, [0n, "xfn_n3r69_pos_2"], [18n, 5n], [1n, 5n, 4n], [20n, 1515870752n], [12n, 4n, 24n], [3n, 5n, -16n, 12n], [4n, 12n, 40n], [35n, 12n, 3n], [34n, 12n, 3n], [1n, 7n, 12n], [7n, "rt_unwind_return"]),
     xavAmirPos("air-mir-pos-r69-nhr-r13-deliver-after-overwrite", "xfn_n3r69_pos_3", 0n, true, [0n, "xfn_n3r69_pos_3"], [18n, 5n], [1n, 5n, 4n], [20n, 1515870722n], [12n, 4n, 24n], [3n, 5n, -16n, 13n], [4n, 13n, 40n], [35n, 13n, 3n], [34n, 13n, 3n], [1n, 7n, 13n], [7n, "rt_unwind_return"]),
@@ -757,9 +758,12 @@ function xavAirMirPosGroup05(): readonly unknown[] {
   ];
 }
 
-/** Positive group 04 (W7-4): the compiler sandbox fuel ticks and the closure call shapes the x86-64 closure CFI admits. */
+/**
+ * Positive group 08 (W7-4; once a second definition of group 04, which silently replaced the R65..R73 group above): the
+ * compiler sandbox fuel ticks and the closure call shapes the x86-64 closure CFI admits.
+ */
 // local
-function xavAirMirPosGroup04(): readonly unknown[] {
+function xavAirMirPosGroup08(): readonly unknown[] {
   return [
     xavAmirPos("air-mir-pos-w7-fuel-entry-tick", "xfn_w7p_1", 0n, true, [0n, "xfn_w7p_1"], [70n, 11n, 328n], [12n, 11n, 1n], [71n, 328n, 11n], [5n, "l", "rt_sandbox_fuel_err"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [1n, 4n, 5n], [19n, 5n], [21n]),
     xavAmirPos("air-mir-pos-w7-fuel-loop-tick", "xfn_w7p_2", 0n, true, [0n, "xfn_w7p_2"], [18n, 5n], [1n, 5n, 4n], [20n, 0n], [4n, 1n, 0n], [0n, ".Lw7l"], [70n, 11n, 328n], [12n, 11n, 1n], [71n, 328n, 11n], [5n, "l", ".Lsbf_w7"], [11n, 1n, 8n], [10n, 1n, 80n], [5n, "l", ".Lw7l"], [1n, 4n, 5n], [19n, 5n], [21n], [0n, ".Lsbf_w7"], [9n, "rt_sandbox_fuel_err"], [75n]),
@@ -1046,6 +1050,178 @@ function xavAirMirPosGroup07(): readonly unknown[] {
 }
 
 /**
+ * Positive group 09 (W8-7): static closure records of functions that never read r10 (called through their code word,
+ * handed to a dispatcher or another function, a lambda that calls another closure), a capturing lambda reached only
+ * through its heap closure, and the exported record of another unit (Tier A trusts that unit's own verification).
+ */
+// local
+function xavAirMirPosGroup09(): readonly unknown[] {
+  return [
+    cons(
+      "air-mir-pos-w87-sclo-codeword-call",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_w87p_1",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87p_1"],
+              [15n, 7n, "xclo_lam_t_8721"],
+              [11n, 7n, 4n],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [1n, 10n, 7n],
+              [2n, 11n, 10n, 4n],
+              [60n, 11n],
+              [0n, ".Lw87x"],
+              [21n]
+            ]
+          ],
+          ["xfn_lam_8721", 0n, 80n, true, [[0n, "xfn_lam_8721"], [1n, 0n, 7n], [21n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-pos-w87-sclo-callclo",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_w87p_2",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87p_2"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [15n, 7n, "xclo_lam_f9_8722"],
+              [11n, 7n, 4n],
+              [4n, 6n, 0n],
+              [4n, 2n, 0n],
+              [9n, "rt_call_clo"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          ["xfn_lam_8722", 0n, 80n, true, [[0n, "xfn_lam_8722"], [4n, 0n, 8n], [21n]]]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-pos-w87-sclo-lambda-calls-closure",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_w87p_3",
+            0n,
+            80n,
+            true,
+            [[0n, "xfn_w87p_3"], [15n, 7n, "xclo_lam_t_8724"], [11n, 7n, 4n], [7n, "xfn_w87p_3b"]]
+          ],
+          [
+            "xfn_w87p_3b",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87p_3b"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [1n, 10n, 7n],
+              [2n, 11n, 10n, 4n],
+              [60n, 11n],
+              [0n, ".Lw87x"],
+              [21n]
+            ]
+          ],
+          [
+            "xfn_lam_8724",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_lam_8724"],
+              [14n, 11n, 7n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87y"],
+              [1n, 10n, 7n],
+              [2n, 11n, 10n, 4n],
+              [60n, 11n],
+              [0n, ".Lw87y"],
+              [21n]
+            ]
+          ]
+        ]
+      ]
+    ),
+    cons(
+      "air-mir-pos-w87-sclo-heap-capturing-sibling",
+      [
+        sym("xa-air-mir-dump"),
+        "pos",
+        null,
+        null,
+        [
+          [
+            "xfn_w87p_4",
+            0n,
+            80n,
+            true,
+            [
+              [0n, "xfn_w87p_4"],
+              [18n, 5n],
+              [1n, 5n, 4n],
+              [20n, 0n],
+              [12n, 4n, 8n],
+              [15n, 7n, "xfn_lam_8725"],
+              [4n, 6n, 8n],
+              [4n, 2n, 8n],
+              [4n, 1n, 7n],
+              [9n, "rt_alloc_clo"],
+              [14n, 11n, 0n, -4n],
+              [13n, 11n, 7n],
+              [5n, "ne", ".Lw87x"],
+              [1n, 10n, 0n],
+              [4n, 7n, 8n],
+              [2n, 11n, 10n, 4n],
+              [59n, 11n],
+              [15n, 7n, "xclo_lam_t_8726"],
+              [11n, 7n, 4n],
+              [0n, ".Lw87x"],
+              [1n, 4n, 5n],
+              [19n, 5n],
+              [21n]
+            ]
+          ],
+          ["xfn_lam_8725", 0n, 80n, true, [[0n, "xfn_lam_8725"], [2n, 0n, 10n, 36n], [21n]]],
+          ["xfn_lam_8726", 0n, 80n, true, [[0n, "xfn_lam_8726"], [1n, 0n, 7n], [21n]]]
+        ]
+      ]
+    ),
+    xavAmirPos("air-mir-pos-w87-sclo-cross-unit-export", "xfn_w87p_5", 0n, true, [0n, "xfn_w87p_5"], [15n, 0n, "xclo:w87ext"], [11n, 0n, 4n], [21n])
+  ];
+}
+
+/**
  * Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
  * --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
  */
@@ -1058,7 +1234,9 @@ export function xavAirMirPositiveTests(): unknown {
       xavAirMirPosGroup04(),
       xavAirMirPosGroup05(),
       xavAirMirPosGroup06(),
-      xavAirMirPosGroup07()
+      xavAirMirPosGroup07(),
+      xavAirMirPosGroup08(),
+      xavAirMirPosGroup09()
     ],
     null
   );
@@ -4545,6 +4723,96 @@ function xavAirNegExpectedGroup13(): XaiStrPairList {
 }
 
 /**
+ * Expected rejection reasons of the W8-7 negative group 46 (static closure records never reach a closure body that
+ * reads captured slots) and of the mv-count twins of the R65/R67 thread-context round trips (xa_ir_verify_r2_03.aln).
+ */
+// local
+function xavAirNegExpectedGroup14(): XaiStrPairList {
+  return [
+    cons(
+      "air-mir-neg-w87-sclo-codeword-call",
+      "xfn_w87c_1@1: static closure record xclo_lam_t_8701 materialized for xfn_lam_8701, which reads r10 as its closure environment (its captured slots lie past the 0-capture static record)"
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-callclo",
+      "xfn_w87c_2@5: static closure record xclo_lam_f3_8702 materialized for xfn_lam_8702, which reads r10 as its closure environment (its captured slots lie past the 0-capture static record)"
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-pass-value",
+      "xfn_w87c_3@1: static closure record xclo_lam_t_8703 materialized for xfn_lam_8703, which reads r10 as its closure environment (its captured slots lie past the 0-capture static record)"
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-direct-env",
+      "xfn_w87c_4@6: function xfn_lam_8704 reads r10 as its closure environment but is entered with a static closure record in r10 (no captured slots)"
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-back-edge",
+      "xfn_lam_8705@9: jump back to the entry of a function that reads r10 as its closure environment with an r10 that is not a guarded closure (or is a static closure record)"
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-tailguard-entry",
+      "xfn_w87c_6@8: function xfn_lam_8706 reads r10 as its closure environment but is entered with a static closure record in r10 (no captured slots)"
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-spill-env",
+      "xfn_w87c_7@12: function xfn_lam_8707 reads r10 as its closure environment but is entered with a static closure record in r10 (no captured slots)"
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-cmov-env",
+      "xfn_w87c_8@9: function xfn_lam_8708 reads r10 as its closure environment but is entered with a static closure record in r10 (no captured slots)"
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-undefined",
+      "xfn_w87c_9@1: static closure record xclo_lam_t_8709 of a function this dump does not define"
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-toplevel-reader",
+      "xfn_w87c_10@1: static closure record xclo_w87c_10r materialized for xfn_w87c_10r, which reads r10 as its closure environment (its captured slots lie past the 0-capture static record)"
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-objpfx-lambda",
+      "xfn_w87c_11@1: static closure record o5a1_xclo_lam_f2_8711 of a function this dump does not define"
+    ),
+    cons(
+      "air-mir-neg-w87-sclo-forwarding-reader",
+      "xfn_w87c_12@1: static closure record xclo_lam_t_8712 materialized for xfn_lam_8712, which reads r10 as its closure environment (its captured slots lie past the 0-capture static record)"
+    ),
+    cons(
+      "air-mir-neg-w87-tcb-mvcnt-store-reload",
+      "xfn_w87t_975@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+    ),
+    cons(
+      "air-mir-neg-w87-gs-mvcnt-store-tcb-reload",
+      "xfn_w87t_976@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+    ),
+    cons(
+      "air-mir-neg-w87-tcb-mvcnt-xadd72-gs-reload",
+      "xfn_w87t_977@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+    ),
+    cons(
+      "air-mir-neg-w87-tcb-mvcnt-xchg73-gs-reload",
+      "xfn_w87t_978@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+    ),
+    cons(
+      "air-mir-neg-w87-tcb-mvcnt-cmpxchg74-gs-reload",
+      "xfn_w87t_979@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+    ),
+    cons(
+      "air-mir-neg-w87-xmm-st96-tcb-mvcnt-reload",
+      "xfn_w87t_980@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+    ),
+    cons(
+      "air-mir-neg-w87-xmm-st115-tcb-mvcnt-reload",
+      "xfn_w87t_981@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+    ),
+    cons(
+      "air-mir-neg-w87-tcb-mvcnt-xmm95-movq",
+      "xfn_w87t_982@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+    )
+  ];
+}
+
+/**
  * Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
  * case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
  */
@@ -4563,7 +4831,8 @@ export function xavAirNegExpected(): XaiStrPairList {
       xavAirNegExpectedGroup10(),
       xavAirNegExpectedGroup11(),
       xavAirNegExpectedGroup12(),
-      xavAirNegExpectedGroup13()
+      xavAirNegExpectedGroup13(),
+      xavAirNegExpectedGroup14()
     ],
     null
   );
@@ -4790,6 +5059,100 @@ function xavStShapeErrors(rtTbls: readonly unknown[]): string | null {
 }
 
 /**
+ * Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
+ * defined twice under one name silently runs only its later definition, which this count (and the expected-reason
+ * check of xav-st-suite-integrity-err) turns into a self-test failure.
+ */
+// local
+function xavAirMirPosCount(): bigint {
+  return 108n;
+}
+
+/** First string of `xs` already in `seen` (a repeated fixture name), or nil. */
+// local
+function xavStFirstDup(xs: readonly unknown[], seen: XaiStrSet): string | null {
+  if ((xs === null)) {
+    return null;
+  } else if (seen.has(head(xs))) {
+    return head(xs);
+  } else {
+    return xavStFirstDup(tail(xs), mapPut(seen, head(xs), true));
+  }
+}
+
+/** First expected rejection reason of `exp` whose case name is not in `names`, or nil. */
+// local
+function xavStFirstOrphan(exp: XaiStrPairList, names: XaiStrSet): string | null {
+  if ((exp === null)) {
+    return null;
+  } else if (names.has(head(head(exp)))) {
+    return xavStFirstOrphan(tail(exp), names);
+  } else {
+    return head(head(exp));
+  }
+}
+
+/**
+ * Fixture-suite integrity of the x86-64 MIR self-test, "" when intact: negative (`negs`, `extras`) and positive
+ * (`poss`) case names are unique, every expected rejection reason (xav-air-neg-expected) is recorded once and names a
+ * negative case, and the positive suite holds exactly xav-air-mir-pos-count cases (a shadowed or dropped group fails).
+ */
+// local
+function xavStSuiteIntegrityErr(negs: readonly unknown[], extras: readonly unknown[], poss: readonly unknown[]): string {
+  const nnames = xavListFold(
+    ((acc: readonly unknown[], c: any): readonly unknown[] => {
+      return cons(head(c), acc);
+    }),
+    xavListFold(
+      ((acc: readonly unknown[], r: any): readonly unknown[] => {
+        return cons(nth(0n, r), acc);
+      }),
+      null,
+      extras
+    ),
+    negs
+  );
+  const pnames = xavListFold(
+    ((acc: readonly unknown[], c: any): readonly unknown[] => {
+      return cons(head(c), acc);
+    }),
+    null,
+    poss
+  );
+  const exp = xavAirNegExpected();
+  const nd = xavStFirstDup(nnames, new Map());
+  const pd = xavStFirstDup(pnames, new Map());
+  const ed = xavStFirstDup(xavListFold(
+    ((acc: readonly unknown[], e: any): readonly unknown[] => {
+      return cons(head(e), acc);
+    }),
+    null,
+    exp
+  ), new Map());
+  const orphan = xavStFirstOrphan(exp, xavListFold(
+    ((acc: XaiStrSet, n: any): XaiStrSet => {
+      return mapPut(acc, n, true);
+    }),
+    new Map(),
+    nnames
+  ));
+  const np = xavListLen(poss);
+  if ((!(nd === null))) {
+    return ("self-test suite integrity: negative case name defined twice: " + nd);
+  } else if ((!(pd === null))) {
+    return ("self-test suite integrity: positive case name defined twice: " + pd);
+  } else if ((!(ed === null))) {
+    return ("self-test suite integrity: expected rejection reason recorded twice: " + ed);
+  } else if ((!(orphan === null))) {
+    return ("self-test suite integrity: expected rejection reason for a negative case that never runs: " + orphan + " (a shadowed or dropped fixture group?)");
+  } else if ((!(np === xavAirMirPosCount()))) {
+    return ("self-test suite integrity: " + al_str(np) + " positive MIR fixtures run, xav-air-mir-pos-count expects " + al_str(xavAirMirPosCount()) + " (a shadowed or dropped fixture group?)");
+  } else {
+    return "";
+  }
+}
+
+/**
  * Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
  * injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
  */
@@ -4841,10 +5204,13 @@ export function xavStRunOneRaw(job: unknown, comp: string, td: string, rtTbls: r
         return [null, ncnt2, total, logs2, err2];
       } else {
         const shapeError = xavStShapeErrors(rtTbls);
+        const poss = xavAirMirPositiveTests();
         if ((!(shapeError === null))) {
           return [null, ncnt2, total, logs2, shapeError];
+        } else if ((!(al_equal(xavStSuiteIntegrityErr(negs, extras, poss), "")))) {
+          return [null, ncnt2, total, logs2, xavStSuiteIntegrityErr(negs, extras, poss)];
         } else {
-          const [pok, plogs, perr] = xavRunAirPosRtLoop(xavAirMirPositiveTests(), rtTbls, verbose, null);
+          const [pok, plogs, perr] = xavRunAirPosRtLoop(poss, rtTbls, verbose, null);
           return [pok, ncnt2, total, xavAppendFast(logs2, plogs), perr];
         }
       }

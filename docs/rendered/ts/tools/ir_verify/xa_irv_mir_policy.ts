@@ -3955,14 +3955,17 @@ function xavAmirLripSrc(imap: XaiInstVec, i: bigint, r: bigint, rem: bigint): un
 /**
  * Closure-environment check of transfer `ins` at `idx` in state `st`: a user function that reads r10 on entry
  * (xav-amir-env-reader-p) takes its captured values from the closure in r10, so r10 must be a guarded closure there
- * (an entry's own r10 counts, xav-amir-entry-st). A direct call or jump names its callee; an indirect transfer through
- * an exact entry address (E) is resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
+ * (an entry's own r10 counts, xav-amir-entry-st) and no static closure record (S: its 40 bytes hold no captured slot,
+ * xav-sclo-err). A direct call or jump names its callee; an indirect transfer through an exact entry address (E) is
+ * resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
  */
 export function xavAmirCfiEnvErr(ins: readonly unknown[], st: XaiAmirSt, imap: XaiInstVec, rtTbls: readonly unknown[], idx: bigint): string {
   const op = head(ins);
+  const g = xavCfiHasP(al_at(st, 15n), 0n, 10n);
+  const s = xavCfiHasP(al_at(st, 14n), 16n, 10n);
   const tgt = (((op === 7n) || (op === 8n) || (op === 9n)) ? xavI1(ins) : (((op === 5n) || (op === 6n)) ? xavI2(ins) : null));
   const ireg = (((op === 59n) || (op === 60n)) ? xavI1(ins) : (al_equal(tgt, "rt_tail_guard") ? 11n : -1n));
-  const lbl = (al_truthy(xavCfiHasP(al_at(st, 15n), 0n, 10n)) ? null : ((stringp(tgt) && (!(al_truthy(stringEqAt(tgt, 0n, "rt_"))))) ? tgt : ((al_truthy(fixnump(ireg)) && (ireg >= 0n) && al_truthy(xavCfiHasP(al_at(st, 14n), 32n, ireg))) ? (() => {
+  const lbl = ((al_truthy(g) && (!al_truthy(s))) ? null : ((stringp(tgt) && (!(al_truthy(stringEqAt(tgt, 0n, "rt_"))))) ? tgt : ((al_truthy(fixnump(ireg)) && (ireg >= 0n) && al_truthy(xavCfiHasP(al_at(st, 14n), 32n, ireg))) ? (() => {
     const l = xavAmirLripSrc(imap, al_wrap((idx - 1n)), ireg, 24n);
     if ((l === null)) {
       return sym("unknown");
@@ -3970,10 +3973,12 @@ export function xavAmirCfiEnvErr(ins: readonly unknown[], st: XaiAmirSt, imap: X
       return l;
     }
   })() : null)));
-  if ((al_eq(lbl, sym("unknown")) || (stringp(lbl) && al_truthy(xavAmirEnvReaderP(lbl, rtTbls))))) {
+  if ((!(al_eq(lbl, sym("unknown")) || (stringp(lbl) && al_truthy(xavAmirEnvReaderP(lbl, rtTbls)))))) {
+    return "";
+  } else if ((!al_truthy(g))) {
     return ("function " + (stringp(lbl) ? lbl : "<indirect entry>") + " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure");
   } else {
-    return "";
+    return ("function " + (stringp(lbl) ? lbl : "<indirect entry>") + " reads r10 as its closure environment but is entered with a static closure record in r10" + " (no captured slots)");
   }
 }
 
@@ -4040,15 +4045,17 @@ export function xavAmirFuelTickErr(ins: readonly unknown[], imap: XaiInstVec, id
 }
 
 /**
- * True when every edge of `edges` into the entry block 0 carries a guarded closure in r10: a jump back to the entry of
- * a function that reads r10 on entry re-enters its body with that environment (`need` bit 2, xav-amir-verify-fn).
+ * True when every edge of `edges` into the entry block 0 carries a guarded closure in r10 that is no static closure
+ * record (xav-amir-cfi-env-err): a jump back to the entry of a function that reads r10 on entry re-enters its body
+ * with that environment (`need` bit 2, xav-amir-verify-fn).
  */
 // local
 function xavAmirEntryEdgesOkP(edges: XaiEdgeList): boolean {
   if ((edges === null)) {
     return true;
   } else if (((head(head(edges)) === 0n) &&
-    (!(al_truthy(xavCfiHasP(al_at(tail(head(edges)), 15n), 0n, 10n)))))) {
+    ((!(al_truthy(xavCfiHasP(al_at(tail(head(edges)), 15n), 0n, 10n)))) ||
+      al_truthy(xavCfiHasP(al_at(tail(head(edges)), 14n), 16n, 10n))))) {
     return null;
   } else {
     return xavAmirEntryEdgesOkP(tail(edges));

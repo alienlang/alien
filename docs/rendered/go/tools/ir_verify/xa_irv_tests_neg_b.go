@@ -11203,6 +11203,8 @@ func xavAirNegativeTests() any {
 			xavAirNegGroup43(),
 			xavAirNegGroup44(),
 			xavAirNegGroup45(),
+			xavAirNegGroup46(),
+			xavAirNegativeTestsR67Tc216(),
 		},
 		nil,
 	)

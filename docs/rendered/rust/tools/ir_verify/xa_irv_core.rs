@@ -2424,9 +2424,10 @@ fn xav_inst_needs_cfi_p(ins: Vec<Val>, op: i64) -> bool {
 
 /// Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, packed
 /// need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`, bit 2 = the static CFI sink flag `need-cfi`,
-/// xav-inst-needs-cfi-p) and the user function entries whose exact address a lea-rip takes (`erefs`), without
-/// intermediate `bstarts`/`l2i`/`i2b` sorting.
-pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, cur_start: i64, nb: i64, prev_term: bool, bacc: Vec<Val>, l2b: XaiStrIntMap, llist: Vec<Val>, nf_bits: i64, erefs: Vec<Val>) -> Vec<Val> {
+/// xav-inst-needs-cfi-p), the user function entries whose exact address a lea-rip takes (`erefs`) and the
+/// `(idx . lbl)` static closure records it takes (`crefs`, xav-sclo-roots), without intermediate
+/// `bstarts`/`l2i`/`i2b` sorting.
+pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, cur_start: i64, nb: i64, prev_term: bool, bacc: Vec<Val>, l2b: XaiStrIntMap, llist: Vec<Val>, nf_bits: i64, erefs: Vec<Val>, crefs: Vec<Val>) -> Vec<Val> {
     if insts.is_none() {
         let has_tail = (cur_start < idx);
         let bacc2 = (if al_truthy(&(has_tail)) { cons(cons(cur_start, idx), bacc) } else { bacc });
@@ -2440,7 +2441,8 @@ pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, cur_start: i64, nb: i64, pre
             (!((nf_bits & 1) == 0)),
             (!((nf_bits & 2) == 0)),
             (!((nf_bits & 4) == 0)),
-            erefs
+            erefs,
+            crefs
         ]
     } else {
         let ins = head(insts);
@@ -2468,10 +2470,8 @@ pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, cur_start: i64, nb: i64, pre
         } else {
             nf2
         };
-        let er1 = if ((op == 15) &&
-                pairp(tail(ins)) &&
-                pairp(tail(tail(ins))) &&
-                stringp(xav_i2(ins)) &&
+        let lrip = ((op == 15) && (pairp(tail(ins)) && (pairp(tail(tail(ins))) && stringp(xav_i2(ins)))));
+        let er1 = if (al_truthy(&(lrip)) &&
                 (string_find(xav_i2(ins), "xfn", 0) >= 0) &&
                 (al_truthy(&(xav_amir_user_ns_p(xav_i2(ins), "xfn_"))) ||
                     al_truthy(&(xav_amir_user_ns_p(xav_i2(ins), "xfn:"))))) {
@@ -2479,15 +2479,22 @@ pub fn xav_index_fn_loop(insts: Vec<Val>, idx: i64, cur_start: i64, nb: i64, pre
         } else {
             erefs
         };
-        xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), cs1, nb1, term_p, bacc1, l2b1, llist1, nf3, er1)
+        let cr1 = if (al_truthy(&(lrip)) &&
+                (string_find(xav_i2(ins), "xclo", 0) >= 0) &&
+                al_truthy(&(xav_sclo_lbl_p(xav_i2(ins))))) {
+            cons(cons(idx, xav_i2(ins)), crefs)
+        } else {
+            crefs
+        };
+        xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), cs1, nb1, term_p, bacc1, l2b1, llist1, nf3, er1, cr1)
     }
 }
 
 /// Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, `need-ubnd`, `need-ptr60`, the
-/// static CFI sink flag and the lea-rip user entry references (xav-index-fn-loop) in one pass:
-/// (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs).
+/// static CFI sink flag, the lea-rip user entry references and the lea-rip static closure records (xav-index-fn-loop)
+/// in one pass: (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs crefs).
 pub fn xav_index_fn(insts: Vec<Val>) -> Vec<Val> {
-    let res = xav_index_fn_loop(insts, 0, 0, 0, None, None, HashMap::new(), None, 0, None);
+    let res = xav_index_fn_loop(insts, 0, 0, 0, None, None, HashMap::new(), None, 0, None, None);
     vec![
         nth(0, res),
         apply(vec, insts),
@@ -2498,7 +2505,8 @@ pub fn xav_index_fn(insts: Vec<Val>) -> Vec<Val> {
         nth(5, res),
         nth(6, res),
         nth(7, res),
-        nth(8, res)
+        nth(8, res),
+        nth(9, res)
     ]
 }
 

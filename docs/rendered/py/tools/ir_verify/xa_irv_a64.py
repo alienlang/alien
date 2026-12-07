@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 154 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3195,16 +3195,31 @@ def xav_a64_clo_disp_ok_p(k: int, st: list[Any]) -> bool:
             )
         )
 
+# True when x9 of `st` is a guarded closure that is no static closure record: no static-label-address taint (sa-m),
+# which every `adr-lbl` / `adr-lbl-add` result carries, so a 40-byte record without captured slots never becomes the
+# environment of a function that reads x9 (xav-sclo-err).
+# local
+def xav_a64_env_x9_ok_p(st: list[Any]) -> bool:
+    return (
+        al_bool((not al_num_eq((al_at(st, 11) & 512), 0))) and
+        al_bool(al_num_eq((al_at(st, 25) & 512), 0))
+    )
+
 # Check a direct call or tail branch to a runtime routine that transfers to a register-supplied closure or code address
 # (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
-# rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry.
+# rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry; a
+# function that reads x9 on entry needs a guarded closure in x9 that is no static closure record.
 # local
 def xav_a64_sink_err(tgt, st: list[Any], fn_entries: XaiStrSet, fn_name: str, idx: int) -> str:
     consts = al_at(st, 13)
     if (not stringp(tgt)):
         return ""
-    elif (al_truthy(xav_a64_env_fn_p(tgt, fn_entries)) and al_num_eq((al_at(st, 11) & xav_bit(9)), 0)):
-        return (fn_name + "@" + str(idx) + ": function " + tgt + " reads x9 as its closure environment but is entered with an x9 that is not a guarded closure")
+    elif ((not al_truthy(xav_a64_env_x9_ok_p(st))) and al_truthy(xav_a64_env_fn_p(tgt, fn_entries))):
+        return (fn_name + "@" + str(idx) + ": function " + tgt + " reads x9 as its closure environment but is entered with " + (
+            "an x9 that is not a guarded closure"
+            if al_num_eq((al_at(st, 11) & xav_bit(9)), 0)
+            else "a static closure record in x9 (no captured slots)"
+        ))
     elif (xav_a64_clo_disp_kind(tgt) > 0):
         if al_truthy(xav_a64_clo_disp_ok_p(xav_a64_clo_disp_kind(tgt), st)):
             return ""
@@ -3228,7 +3243,7 @@ def xav_a64_sink_err(tgt, st: list[Any], fn_entries: XaiStrSet, fn_name: str, id
                 (not al_num_eq((al_at(st, 11) & xav_bit(9)), 0)) and
                 al_truthy(xav_a64_env_wr_p(st, 10))) or
             al_num_eq(m10, xav_a64_fn_entry_mark()) or
-            (al_num_eq(m10, xav_a64_env_entry_mark()) and (not al_num_eq((al_at(st, 11) & xav_bit(9)), 0))) or
+            (al_num_eq(m10, xav_a64_env_entry_mark()) and al_truthy(xav_a64_env_x9_ok_p(st))) or
             (al_num_eq(m10, xav_a64_disp_mark(1)) and al_truthy(xav_a64_clo_disp_ok_p(1, st))) or
             (al_num_eq(m10, xav_a64_disp_mark(2)) and al_truthy(xav_a64_clo_disp_ok_p(2, st)))):
             return ""
@@ -4092,12 +4107,13 @@ def xav_a64_push_edges(edges: list[Any], in_map: dict[int, list[Any]], wl: list[
             else:
                 return xav_a64_push_edges(tail(edges), map_put(in_map, dst, mst), cons(dst, wl), fn_name)
 
-# True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9.
+# True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9 that is no
+# static closure record (xav-a64-env-x9-ok-p).
 # local
 def xav_a64_entry_edges_bad_p(edges: list[Any]) -> bool:
     if (edges is None):
         return None
-    elif (al_num_eq(head(head(edges)), 0) and al_num_eq((al_at(tail(head(edges)), 11) & xav_bit(9)), 0)):
+    elif (al_num_eq(head(head(edges)), 0) and (not al_truthy(xav_a64_env_x9_ok_p(tail(head(edges)))))):
         return True
     else:
         return xav_a64_entry_edges_bad_p(tail(edges))
@@ -4109,7 +4125,7 @@ def xav_a64_entry_edges_bad_p(edges: list[Any]) -> bool:
 def xav_a64_push_edges_env(edges: list[Any], in_map: dict[int, list[Any]], wl: list[Any], fn_name: str, fn_entries: XaiStrSet, i: int) -> tuple[bool, dict[int, list[Any]], list[Any], str]:
     if (al_truthy(xav_a64_entry_edges_bad_p(edges)) and
         al_truthy(xav_a64_env_fn_p(fn_name, fn_entries))):
-        return (None, in_map, None, (fn_name + "@" + str(i) + ": branch back to the entry of a function that reads x9 as its closure" + " environment with an x9 that is not a guarded closure"))
+        return (None, in_map, None, (fn_name + "@" + str(i) + ": branch back to the entry of a function that reads x9 as its closure" + " environment with an x9 that is not a guarded closure (or is a static closure record)"))
     else:
         return xav_a64_push_edges(edges, in_map, wl, fn_name)
 
@@ -4258,10 +4274,11 @@ def xav_a64_verify_fn_cfg(fent: list[Any], fn_entries: XaiStrSet, strict_p: bool
                     return (ok, msg, n)
 
 # Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count; a root entrypoint
-# that reads x9 on entry (`roots`, xav-a64-env-roots) is rejected once its body verifies. `cfgm` maps each function
-# to its liveness CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
+# that reads x9 on entry (`roots` value t, xav-a64-env-roots) or a function materializing a refused static closure
+# record (`roots` value its diagnostic) is rejected once its body verifies. `cfgm` maps each function to its liveness
+# CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
 # local
-def xav_a64_verify_fns_loop(fents, fn_entries: XaiStrSet, strict_p: bool, roots: XaiStrSet, cfgm: dict[Any, Any], nf: int, ni: int) -> tuple[bool, str, int, int]:
+def xav_a64_verify_fns_loop(fents, fn_entries: XaiStrSet, strict_p: bool, roots: dict[Any, Any], cfgm: dict[Any, Any], nf: int, ni: int) -> tuple[bool, str, int, int]:
     if (fents is None):
         return (True, "OK", nf, ni)
     else:
@@ -4272,6 +4289,8 @@ def xav_a64_verify_fns_loop(fents, fn_entries: XaiStrSet, strict_p: bool, roots:
 ))
         if (not al_truthy(ok)):
             return (None, msg, nf, ni)
+        elif ((al_len(roots) > 0) and stringp(al_map_get_or(roots, nth(0, head(fents)), None))):
+            return (None, (nth(0, head(fents)) + roots.get(nth(0, head(fents)))), nf, ni)
         elif ((al_len(roots) > 0) and (nth(0, head(fents)) in roots)):
             return (None, (nth(0, head(fents)) + ": root entrypoint reads x9 as its closure environment on entry, but no" + " verified caller in this dump passes it one (no function that does not read x9 itself reaches it" + " through direct transfers or entry addresses)"), nf, ni)
         else:
@@ -4318,7 +4337,7 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
                 else:
                     cfgs, env1, added = xav_a64_env_cfgs(mir_fns, xav_a64_collect_entries(mir_fns, {}))
                     entries = (env1 if al_num_eq(al_len(added), 0) else xav_a64_env_fix_rounds(cfgs, env1, added, 63))
-                    roots = xav_a64_env_roots(cfgs, entries)
+                    roots = xav_a64_env_roots(cfgs, entries, strict_p)
                     ok_m, msg_m, mf, mi = xav_a64_verify_fns_loop(mir_fns, entries, strict_p, roots, xav_list_fold(
     (lambda acc, c: (map_put(acc, head(c), tail(c)) if pairp(tail(c)) else acc)),
     {},

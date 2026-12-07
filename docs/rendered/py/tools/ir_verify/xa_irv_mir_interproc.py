@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 69 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 78 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -10,6 +10,7 @@ def sym(s): return _al_syms.setdefault(s, _AlSym(s))
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
+def al_or(a, b): return a if al_truthy(a) else b()  # Alien `or`: first non-nil operand
 def al_eq(a, b):  # eq: identity (integers by value; bool != int, int != float); returns True or None
     if a is b: return True
     if (a is None or a is False) and (b is None or b is False): return True
@@ -33,6 +34,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
@@ -528,8 +532,8 @@ def xav_amir_cs_tgts(cs: list[Any], acc) -> list[Any]:
 
 # Per-function pre-pass: index one well-formed MIR function entry (kept in `icache` for xav-amir-verify-fn) and fold
 # its argument-liveness block summaries, local live-in mask and MV-count scan into `(masks cfgs mvmap edges)`, and
-# its references to other user functions (direct transfers, lea-rip entry addresses) into `xrefs` as
-# `(fn callees erefs)` (xav-amir-env-callers, xav-env-ungrounded).
+# its references to other user functions (direct transfers, lea-rip entry addresses) and static closure records into
+# `xrefs` as `(fn callees erefs crefs)` (xav-amir-env-callers, xav-env-ungrounded, xav-sclo-roots).
 # local
 def xav_amir_interproc_fn(fe, masks: XaiStrIntMap, cfgs: list[Any], mvmap: XaiStrIntMap, edges: list[Any], icache: dict[Any, Any], xrefs: list[Any]):
     fn_name = str(nth(0, fe))
@@ -554,11 +558,16 @@ def xav_amir_interproc_fn(fe, masks: XaiStrIntMap, cfgs: list[Any], mvmap: XaiSt
     m0 = (xav_amir_fn_live_in(nb, bsum, masks, acyc) if al_truthy(ok_s) else 53199)
     init_k = (1 if (mk <= 1) else ((1 if (tcs is None) else 4) if (mk > 4) else mk))
     er = nth(9, idx_res)
+    cr = nth(10, idx_res)
     return (map_put(masks, fn_name, m0), (
         cons([fn_name, nb, bsum, acyc], cfgs)
         if (al_truthy(ok_s) and al_truthy(xav_amir_fn_has_callees_p(0, nb, bsum)))
         else cfgs
-    ), (map_put(mvmap, fn_name, init_k) if (init_k > 1) else mvmap), (cons(cons(fn_name, tcs), edges) if ((init_k > 1) and (not (tcs is None))) else edges), map_put(icache, fn_name, idx_res), (xrefs if ((cl is None) and (er is None)) else cons([fn_name, cl, er], xrefs)))
+    ), (map_put(mvmap, fn_name, init_k) if (init_k > 1) else mvmap), (cons(cons(fn_name, tcs), edges) if ((init_k > 1) and (not (tcs is None))) else edges), map_put(icache, fn_name, idx_res), (
+        xrefs
+        if ((cl is None) and (er is None) and (cr is None))
+        else cons([fn_name, cl, er, cr], xrefs)
+    ))
 
 # Run the Analysis 1 bounds check (xav-amir-fn-bounds-err with the local labels of `llmaps`, rt context `bx` =
 # `(fn-entries code-lbls strict-p)`) and then xav-amir-interproc-fn over every function entry in order, so each
@@ -836,12 +845,145 @@ def xav_env_ungrounded(adjl: list[Any], readers: XaiStrSet) -> XaiStrSet:
         adjl
     )
 
+# True when `lbl` names a static closure record of the user namespace (`xclo_*` / `xclo:*`, bare or behind an object
+# prefix, xav-amir-user-ns-p).
+def xav_sclo_lbl_p(lbl) -> bool:
+    return (
+        al_or(xav_amir_user_ns_p(lbl, "xclo_"), lambda: xav_amir_user_ns_p(lbl, "xclo:"))
+        if stringp(lbl)
+        else None
+    )
+
+# Index `k` of the `<digits>` that end `lbl` at `n` when its rest from `i` is `lam_t_<digits>` or
+# `lam_f<digits>_<digits>` (a lifted-lambda record), else -1.
+# local
+def xav_sclo_lam_idx(lbl: str, i: int, n: int) -> int:
+    if (not ((al_wrap((i + 5)) < n) and al_truthy(string_eq_at(lbl, i, "lam_")))):
+        return -1
+    elif al_truthy(string_eq_at(lbl, al_wrap((i + 4)), "t_")):
+        k = al_wrap((i + 6))
+        if ((k < n) and al_num_eq(xav_amir_digit_end(lbl, k, n), n)):
+            return k
+        else:
+            return -1
+    elif al_truthy(string_eq_at(lbl, al_wrap((i + 4)), "f")):
+        e = xav_amir_digit_end(lbl, al_wrap((i + 5)), n)
+        if ((e > al_wrap((i + 5))) and
+            (al_wrap((e + 1)) < n) and
+            al_num_eq(al_at(lbl, e), 95) and
+            al_num_eq(xav_amir_digit_end(lbl, al_wrap((e + 1)), n), n)):
+            return al_wrap((e + 1))
+        else:
+            return -1
+    else:
+        return -1
+
+# Function labels static closure record `lbl` may hold under the compiler's naming (the lambda body and, for an
+# `xclo_lam_*` record, also the plain `xfn_lam_*` reading, so either spelling is checked), or nil when `lbl` is no
+# static closure record (xav-sclo-lbl-p).
+def xav_sclo_code_lbls(lbl) -> list[Any]:
+    if (not al_truthy(xav_sclo_lbl_p(lbl))):
+        return None
+    else:
+        p = xav_amir_objpfx_len(lbl)
+        n = al_len(lbl)
+        pf = al_sub(lbl, 0, p)
+        rest = al_sub(lbl, al_wrap((p + 5)), n)
+        if al_truthy(string_eq_at(lbl, p, "xclo:")):
+            return [(pf + "xfn:" + rest)]
+        else:
+            k = xav_sclo_lam_idx(lbl, al_wrap((p + 5)), n)
+            direct = (pf + "xfn_" + rest)
+            if (k < 0):
+                return [direct]
+            else:
+                return [(pf + "xfn_lam_" + al_sub(lbl, k, n)), direct]
+
+# First label of `ls` in `m`, or nil.
+# local
+def xav_sclo_first_in(ls, m):
+    if (ls is None):
+        return None
+    elif (head(ls) in m):
+        return head(ls)
+    else:
+        return xav_sclo_first_in(tail(ls), m)
+
+# True when static closure record `lbl` must hold a function of the dump itself: a lifted-lambda record (lambdas are
+# private to their unit, behind any object prefix) or an unprefixed `xclo_*` record. Only the top-level function
+# records of another unit (an object prefix, or the exported `xclo:` namespace) may name code outside the dump.
+# local
+def xav_sclo_same_unit_p(lbl: str) -> bool:
+    p = xav_amir_objpfx_len(lbl)
+    return (
+        (
+            al_bool(al_num_eq(p, 0)) or
+            al_bool((xav_sclo_lam_idx(lbl, al_wrap((p + 5)), al_len(lbl)) >= 0))
+        )
+        if al_truthy(string_eq_at(lbl, p, "xclo_"))
+        else None
+    )
+
+# Why the dump may not materialize static closure record `lbl`, or nil: its function (xav-sclo-code-lbls) reads the
+# closure environment register `env` on entry (`readers`), or it is none of the dump's functions `fns` while the record
+# is a same-unit one (xav-sclo-same-unit-p) or Tier B (`strict-p`) is on. In Tier A a top-level record of another unit
+# is that unit's to check (its functions never read the environment unless a verified caller passes one).
+def xav_sclo_err(lbl, fns, readers: XaiStrSet, env: str, strict_p: bool) -> str | None:
+    cs = xav_sclo_code_lbls(lbl)
+    rd = xav_sclo_first_in(cs, readers)
+    if (cs is None):
+        return None
+    elif (not (rd is None)):
+        return ("static closure record " + lbl + " materialized for " + rd + ", which reads " + env + " as its closure environment (its captured slots lie past the 0-capture static record)")
+    elif ((xav_sclo_first_in(cs, fns) is None) and
+        (al_truthy(strict_p) or al_truthy(xav_sclo_same_unit_p(lbl)))):
+        return ("static closure record " + lbl + " of a function this dump does not define")
+    else:
+        return None
+
+# First refusal (xav-sclo-err) among the static closure labels `ls` (a function's lea-rip `(idx . lbl)` records when
+# `pairs`, else its AArch64 transfer and `adr-lbl` targets, of which only static closure records count), or nil.
+# local
+def xav_sclo_first_err(ls: list[Any], pairs: bool, fns, readers: XaiStrSet, env: str, strict_p: bool) -> str | None:
+    if (ls is None):
+        return None
+    else:
+        l = (tail(head(ls)) if al_truthy(pairs) else head(ls))
+        e = (
+            xav_sclo_err(l, fns, readers, env, strict_p)
+            if (stringp(l) and (string_find(l, "xclo", 0) >= 0))
+            else None
+        )
+        if (e is None):
+            return xav_sclo_first_err(tail(ls), pairs, fns, readers, env, strict_p)
+        elif al_truthy(pairs):
+            return ("@" + str(head(head(ls))) + ": " + e)
+        else:
+            return (": " + e)
+
+# Environment roots `roots` (xav-env-ungrounded) plus every function of `refs` (`(fn . labels)` pairs, see
+# xav-sclo-first-err) that materializes a refused static closure record, mapped to its diagnostic suffix; a function
+# already rejected as a root keeps that diagnostic (xav-amir-verify-fn, xav-a64-verify-fns-loop report both after
+# the function's own body verifies).
+def xav_sclo_roots(refs: list[Any], pairs: bool, fns, readers: XaiStrSet, env: str, strict_p: bool, roots) -> dict[Any, Any]:
+    if (refs is None):
+        return roots
+    else:
+        fn = head(head(refs))
+        e = (
+            None
+            if (fn in roots)
+            else xav_sclo_first_err(tail(head(refs)), pairs, fns, readers, env, strict_p)
+        )
+        return xav_sclo_roots(tail(refs), pairs, fns, readers, env, strict_p, (roots if (e is None) else map_put(roots, fn, e)))
+
 # Module-wide Analysis 1 bounds check fused with the inter-procedural summaries of a dump whose shape and labels
 # passed (xav-amir-dump-pre; `llmaps` its local label maps, `bx` = `(fn-entries code-lbls strict-p)`): (values berr
 # fn-amasks fn-mv-min icache env-callers env-roots), berr nil or the first bounds error (then no summary is used),
 # `icache` each function's xav-index-fn result, reused by xav-amir-verify-fn instead of indexing the function twice,
-# `env-callers` (xav-amir-env-callers) and `env-roots` the r10 readers with no verified producer (xav-env-ungrounded).
-def xav_amir_compute_interproc(fents: list[Any], llmaps: list[Any], bx: list[Any]) -> tuple[str | None, XaiStrIntMap, XaiStrIntMap, dict[Any, Any], XaiStrSet, XaiStrSet]:
+# `env-callers` (xav-amir-env-callers) and `env-roots` the r10 readers with no verified producer (xav-env-ungrounded,
+# value t) plus the functions materializing a refused static closure record (xav-sclo-roots, value its diagnostic).
+def xav_amir_compute_interproc(fents: list[Any], llmaps: list[Any], bx: list[Any]) -> tuple[str | None, XaiStrIntMap, XaiStrIntMap, dict[Any, Any], XaiStrSet, dict[Any, Any]]:
     berr, masks0, cfgs, mvmap, edges, icache, xrefs = xav_amir_interproc_init(fents, llmaps, bx, xav_amir_arg_masks_seed(fents, {}), None, {}, None, {}, None)
     if (not (berr is None)):
         return (berr, {}, {}, {}, {}, {})
@@ -852,11 +994,21 @@ def xav_amir_compute_interproc(fents: list[Any], llmaps: list[Any], bx: list[Any
             if (cfgs is None)
             else xav_amir_arg_masks_fix(cfgs, masks0, al_wrap((2 + al_wrap((16 * nf)))))
         )
+        readers = xav_amir_r10_readers(fents, masks, {})
         return (None, masks, (
             mvmap
             if (edges is None)
             else xav_amir_mv_min_fix(edges, mvmap, al_wrap((2 + al_wrap((3 * nf)))))
-        ), icache, xav_amir_env_callers(xrefs, masks, {}), xav_env_ungrounded(xav_amir_env_adjl(fents, xav_amir_xrefs_map(xrefs, {}), None), xav_amir_r10_readers(fents, masks, {})))
+        ), icache, xav_amir_env_callers(xrefs, masks, {}), xav_sclo_roots(xav_amir_sclo_refs(xrefs, None), True, masks, readers, "r10", nth(2, bx), xav_env_ungrounded(xav_amir_env_adjl(fents, xav_amir_xrefs_map(xrefs, {}), None), readers)))
+
+# `(fn . crefs)` pairs of the functions of `xrefs` (`(fn callees erefs crefs)`) that materialize static closure records.
+# local
+def xav_amir_sclo_refs(xrefs: list[Any], acc: list[Any]) -> list[Any]:
+    if (xrefs is None):
+        return acc
+    else:
+        x = head(xrefs)
+        return xav_amir_sclo_refs(tail(xrefs), (acc if (nth(3, x) is None) else cons(cons(nth(0, x), reverse(nth(3, x))), acc)))
 
 # True when transfer target `lbl` is a function of the dump that reads x9 on entry: fn-entries holds the key
 # newline + `lbl` (xav-a64-env-cfgs; no function label starts with a newline, and a stray key could only add checks).
@@ -1122,9 +1274,10 @@ def xav_a64_x9_live_in_p(cfg: list[Any], env: XaiStrSet, live: XaiIntSet, k: int
     else:
         return True
 
-# Liveness CFG `(imap bmap nb l2b addr jt tgts llbls)` of the function entry `fe`, or nil when it is malformed or
+# Liveness CFG `(imap bmap nb l2b addr jt tgts llbls scl)` of the function entry `fe`, or nil when it is malformed or
 # fails the operand pre-check (xav-a64-verify-fn rejects it then); `tgts` the labels its transfers and `adr-lbl`s name
-# (xav-a64-fn-tgts), and the whole CFG is reused by xav-a64-verify-fn instead of indexing the function twice.
+# and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
+# xav-a64-verify-fn instead of indexing the function twice.
 # local
 def xav_a64_x9_cfg(fe) -> list[Any]:
     if (not (pairp(fe) and (xav_list_len(fe) >= 5) and stringp(nth(0, fe)) and pairp(nth(4, fe)))):
@@ -1139,7 +1292,7 @@ def xav_a64_x9_cfg(fe) -> list[Any]:
             ix = xav_a64_index_loop(insts, 0, 0, 0, None, None, {}, {})
             bmap = vec(*(nth(0, ix)))
             l2b = nth(1, ix)
-            addr, tgts = xav_a64_addr_tgts(imap, 0, n, l2b, nth(0, fe), None, None)
+            addr, tgts, scl = xav_a64_addr_tgts(imap, 0, n, l2b, nth(0, fe), None, None, None)
             return [
                 imap,
                 bmap,
@@ -1148,27 +1301,25 @@ def xav_a64_x9_cfg(fe) -> list[Any]:
                 addr,
                 xav_a64_jt_blks((nth(5, fe) if (xav_list_len(fe) >= 6) else None), l2b, None),
                 tgts,
-                nth(2, ix)
+                nth(2, ix),
+                reverse(scl)
             ]
 
-# One walk over `imap[i..n)` (function `fn`): (values addr tgts), `addr` the blocks of the local labels that `adr-lbl` /
-# `adr-lbl-add` take the address of (catch handlers, xav-a64-x9-succs) and `tgts` the labels other than `fn` that the
-# transfers (b, bl, b.cond, cbz/cbnz, tbz/tbnz) and `adr-lbl`s name: the functions whose x9 summary can change this
-# function's (its callees and rt_tail_guard targets), and the references that give a function a verified caller
-# (xav-a64-env-roots).
+# One walk over `imap[i..n)` (function `fn`): (values addr tgts scl), `addr` the blocks of the local labels that
+# `adr-lbl` / `adr-lbl-add` take the address of (catch handlers, xav-a64-x9-succs), `tgts` the labels other than `fn`
+# that the transfers (b, bl, b.cond, cbz/cbnz, tbz/tbnz) and `adr-lbl`s name: the functions whose x9 summary can change
+# this function's (its callees and rt_tail_guard targets), and the references that give a function a verified caller
+# (xav-a64-env-roots), and `scl` the static closure records (`xclo_*` / `xclo:*`) the `adr-lbl`s name (xav-sclo-roots).
 # local
-def xav_a64_addr_tgts(imap: list[Any], i: int, n: int, l2b: XaiStrIntMap, fn: str, addr: list[Any], tgts: list[Any]):
+def xav_a64_addr_tgts(imap: list[Any], i: int, n: int, l2b: XaiStrIntMap, fn: str, addr: list[Any], tgts: list[Any], scl: list[Any]):
     if (i >= n):
-        return (addr, tgts)
+        return (addr, tgts, scl)
     else:
         ins = al_at(imap, i)
         op = head(ins)
         l = (lambda __xar_k: (xav_i1(ins) if al_equal(__xar_k, sym("b")) or al_equal(__xar_k, sym("bl")) else (xav_i2(ins) if al_equal(__xar_k, sym("bcond")) or al_equal(__xar_k, sym("cbz")) or al_equal(__xar_k, sym("cbnz")) or al_equal(__xar_k, sym("adr-lbl")) or al_equal(__xar_k, sym("adr-lbl-add")) else (xav_i3(ins) if al_equal(__xar_k, sym("tbz")) or al_equal(__xar_k, sym("tbnz")) else None))))(op)
-        return xav_a64_addr_tgts(imap, al_wrap((i + 1)), n, l2b, fn, (
-            cons(l2b.get(xav_lbl_key(l)), addr)
-            if ((al_eq(op, sym("adr-lbl")) or al_eq(op, sym("adr-lbl-add"))) and (xav_lbl_key(l) in l2b))
-            else addr
-        ), (cons(l, tgts) if (stringp(l) and (not al_equal(l, fn))) else tgts))
+        adr = (al_eq(op, sym("adr-lbl")) or al_eq(op, sym("adr-lbl-add")))
+        return xav_a64_addr_tgts(imap, al_wrap((i + 1)), n, l2b, fn, (cons(l2b.get(xav_lbl_key(l)), addr) if (al_truthy(adr) and (xav_lbl_key(l) in l2b)) else addr), (cons(l, tgts) if (stringp(l) and (not al_equal(l, fn))) else tgts), (cons(l, scl) if (al_truthy(adr) and stringp(l) and (string_find(l, "xclo", 0) >= 0)) else scl))
 
 # True when some label of `ts` is in `fresh` (the functions the previous round marked).
 # local
@@ -1225,17 +1376,29 @@ def xav_a64_env_cfgs_loop(fents: list[Any], cfgs: list[Any], env: XaiStrSet, add
 
 # Environment readers of an AArch64 dump with no verified producer (xav-env-ungrounded over the liveness CFGs `cfgs`,
 # whose targets are the labels each function transfers to or takes the address of; `env` the x9 readers of
-# xav-a64-env-fix-rounds), as on x86-64.
-def xav_a64_env_roots(cfgs: list[Any], env: XaiStrSet) -> XaiStrSet:
-    return xav_env_ungrounded(xav_list_fold(
+# xav-a64-env-fix-rounds), value t, plus the functions whose `adr-lbl` / `adr-lbl-add` name a refused static closure
+# record (xav-sclo-roots over each CFG's `scl`, value its diagnostic), as on x86-64.
+def xav_a64_env_roots(cfgs: list[Any], env: XaiStrSet, strict_p: bool) -> dict[Any, Any]:
+    adjl = xav_list_fold(
         (lambda acc, c: cons(cons(head(c), (nth(6, tail(c)) if pairp(tail(c)) else None)), acc)),
         None,
         cfgs
-    ), xav_list_fold(
+    )
+    refs = xav_list_fold(
+        (lambda acc, c: (
+            cons(cons(head(c), nth(8, tail(c))), acc)
+            if (pairp(tail(c)) and pairp(nth(8, tail(c))))
+            else acc
+        )),
+        None,
+        cfgs
+    )
+    readers = xav_list_fold(
         (lambda acc, c: (map_put(acc, head(c), True) if al_truthy(xav_a64_env_fn_p(head(c), env)) else acc)),
         {},
         cfgs
-    ))
+    )
+    return xav_sclo_roots(refs, None, env, readers, "x9", strict_p, xav_env_ungrounded(adjl, readers))
 
 # Function entries `env` marked (xav-a64-env-fn-p) for each function of `cfgs` that reads x9 (its closure
 # environment) on entry, a least fixed point over direct and tail transfers: after the first round (xav-a64-env-cfgs),

@@ -2174,3 +2174,104 @@
       (list 0 "xfn_frame_chain_imm")
       (list 18 5) (list 1 5 4) (list 20 2) (list 20 7) (list 20 7)
       (list 150 208 64) (list 1 4 5) (list 19 5) (list 21))))
+
+;; Negative MIR tests 966..977 (W8-7): a static closure record (`xclo_*`, 40 bytes, no captured slot) never reaches a
+;; closure body that reads its captured values from r10: not through its own code word, a closure dispatcher or another
+;; function, not as the environment of a direct, rt_tail_guard or back-edge transfer (spilled to the frame or merged by
+;; cmov included), and a same-unit static record names a function the dump defines (xav-sclo-err).
+(def- xav-air-neg-group-46 () -> list
+  (list
+    ;; 966. the static record of a capturing lambda called through its own code word (the lambda is otherwise dead)
+    (cons "air-mir-neg-w87-sclo-codeword-call"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_w87c_1" 0 80 t
+                (list (list 0 "xfn_w87c_1") (list 15 7 "xclo_lam_t_8701") (list 11 7 4) (list 14 11 7 -4) (list 13 11 7)
+                      (list 5 "ne" ".Lw87x") (list 1 10 7) (list 2 11 10 4) (list 60 11) (list 0 ".Lw87x") (list 21)))
+              (list "xfn_lam_8701" 0 80 t (list (list 0 "xfn_lam_8701") (list 2 0 10 36) (list 21))))))
+    ;; 967. ... handed to the closure dispatcher rt_call_clo (owner-qualified `xclo_lam_f<f>_<k>` spelling)
+    (cons "air-mir-neg-w87-sclo-callclo"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_w87c_2" 0 80 t
+                (list (list 0 "xfn_w87c_2") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 8) (list 15 7 "xclo_lam_f3_8702")
+                      (list 11 7 4) (list 4 6 0) (list 4 2 0) (list 9 "rt_call_clo") (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_lam_8702" 0 80 t (list (list 0 "xfn_lam_8702") (list 2 0 10 36) (list 21))))))
+    ;; 968. ... passed as a plain value to another function, which guards it and calls it through its code word
+    (cons "air-mir-neg-w87-sclo-pass-value"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_w87c_3" 0 80 t
+                (list (list 0 "xfn_w87c_3") (list 15 7 "xclo_lam_t_8703") (list 11 7 4) (list 7 "xfn_w87c_3b")))
+              (list "xfn_w87c_3b" 0 80 t
+                (list (list 0 "xfn_w87c_3b") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw87x") (list 1 10 7)
+                      (list 2 11 10 4) (list 60 11) (list 0 ".Lw87x") (list 21)))
+              (list "xfn_lam_8703" 0 80 t (list (list 0 "xfn_lam_8703") (list 2 0 10 36) (list 21))))))
+    ;; 969. a guarded static record of a non-reader passed as the environment of a direct jump into a reader
+    (cons "air-mir-neg-w87-sclo-direct-env"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_w87c_4" 0 80 t
+                (list (list 0 "xfn_w87c_4") (list 15 10 "xclo_w87c_4") (list 11 10 4) (list 14 11 10 -4) (list 13 11 7)
+                      (list 5 "ne" ".Lw87x") (list 7 "xfn_lam_8704") (list 0 ".Lw87x") (list 21)))
+              (list "xfn_lam_8704" 0 80 t (list (list 0 "xfn_lam_8704") (list 2 0 10 36) (list 21))))))
+    ;; 970. a reader that jumps back to its own entry with a static record in r10
+    (cons "air-mir-neg-w87-sclo-back-edge"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_w87c_5" 0 80 t
+                (list (list 0 "xfn_w87c_5") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw87x") (list 1 10 7)
+                      (list 7 "xfn_lam_8705") (list 0 ".Lw87x") (list 21)))
+              (list "xfn_lam_8705" 0 80 t
+                (list (list 0 "xfn_lam_8705") (list 2 0 10 36) (list 10 0 0) (list 5 "e" ".Lw87q") (list 15 10 "xclo_w87c_5")
+                      (list 11 10 4) (list 14 11 10 -4) (list 13 11 7) (list 5 "ne" ".Lw87q") (list 7 "xfn_lam_8705")
+                      (list 0 ".Lw87q") (list 21))))))
+    ;; 971. rt_tail_guard to the exact entry of a reader with a static record in r10
+    (cons "air-mir-neg-w87-sclo-tailguard-entry"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_w87c_6" 0 80 t
+                (list (list 0 "xfn_w87c_6") (list 15 10 "xclo_w87c_6") (list 11 10 4) (list 14 11 10 -4) (list 13 11 7)
+                      (list 5 "ne" ".Lw87x") (list 15 11 "xfn_lam_8706") (list 4 0 1) (list 7 "rt_tail_guard")
+                      (list 0 ".Lw87x") (list 21)))
+              (list "xfn_lam_8706" 0 80 t (list (list 0 "xfn_lam_8706") (list 2 0 10 36) (list 21))))))
+    ;; 972. the static record spilled to a frame slot and reloaded into r10 keeps its static mark
+    (cons "air-mir-neg-w87-sclo-spill-env"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_w87c_7" 1 80 t
+                (list (list 0 "xfn_w87c_7") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 15 7 "xclo_w87c_7")
+                      (list 11 7 4) (list 3 5 -16 7) (list 2 10 5 -16) (list 14 11 10 -4) (list 13 11 7) (list 5 "ne" ".Lw87x")
+                      (list 9 "xfn_lam_8707") (list 0 ".Lw87x") (list 142 5 -16 7) (list 1 4 5) (list 19 5) (list 21)))
+              (list "xfn_lam_8707" 0 80 t (list (list 0 "xfn_lam_8707") (list 2 0 10 36) (list 21))))))
+    ;; 973. a cmov merging a guarded parameter closure with a static record is static on one path
+    (cons "air-mir-neg-w87-sclo-cmov-env"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_w87c_8" 0 80 t
+                (list (list 0 "xfn_w87c_8") (list 15 6 "xclo_w87c_8") (list 11 6 4) (list 10 1 0) (list 76 "e" 7 6)
+                      (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw87x") (list 1 10 7) (list 7 "xfn_lam_8708")
+                      (list 0 ".Lw87x") (list 21)))
+              (list "xfn_lam_8708" 0 80 t (list (list 0 "xfn_lam_8708") (list 2 0 10 36) (list 21))))))
+    ;; 974. a same-unit lambda record whose lambda body the dump does not define
+    (xav-amir-neg "air-mir-neg-w87-sclo-undefined" "xfn_w87c_9" 0 t
+      (list 0 "xfn_w87c_9") (list 15 7 "xclo_lam_t_8709") (list 11 7 4) (list 14 11 7 -4) (list 13 11 7)
+      (list 5 "ne" ".Lw87x") (list 1 10 7) (list 2 11 10 4) (list 60 11) (list 0 ".Lw87x") (list 21))
+    ;; 975. the static record of a top-level function that reads r10 (grounded by a guarded producer)
+    (cons "air-mir-neg-w87-sclo-toplevel-reader"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_w87c_10" 0 80 t
+                (list (list 0 "xfn_w87c_10") (list 15 7 "xclo_w87c_10r") (list 11 7 4) (list 14 11 7 -4) (list 13 11 7)
+                      (list 5 "ne" ".Lw87x") (list 1 10 7) (list 2 11 10 4) (list 60 11) (list 0 ".Lw87x") (list 21)))
+              (list "xfn_w87c_10r" 0 80 t (list (list 0 "xfn_w87c_10r") (list 2 0 10 36) (list 21)))
+              (list "xfn_w87c_10p" 0 80 t
+                (list (list 0 "xfn_w87c_10p") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw87y") (list 1 10 7)
+                      (list 7 "xfn_w87c_10r") (list 0 ".Lw87y") (list 21))))))
+    ;; 976. an object-prefixed lambda record (lambdas are private to their unit, so it is never another unit's)
+    (cons "air-mir-neg-w87-sclo-objpfx-lambda"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_w87c_11" 0 80 t
+                (list (list 0 "xfn_w87c_11") (list 15 7 "o5a1_xclo_lam_f2_8711") (list 11 7 4) (list 7 "xfn_w87c_3b")))
+              (list "xfn_w87c_3b" 0 80 t
+                (list (list 0 "xfn_w87c_3b") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lw87x") (list 1 10 7)
+                      (list 2 11 10 4) (list 60 11) (list 0 ".Lw87x") (list 21))))))
+    ;; 977. a capturing body that forwards its entry r10 to a reader is a reader too (transitive live-in)
+    (cons "air-mir-neg-w87-sclo-forwarding-reader"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_w87c_12" 0 80 t
+                (list (list 0 "xfn_w87c_12") (list 15 7 "xclo_lam_t_8712") (list 11 7 4) (list 14 11 7 -4) (list 13 11 7)
+                      (list 5 "ne" ".Lw87x") (list 1 10 7) (list 2 11 10 4) (list 60 11) (list 0 ".Lw87x") (list 21)))
+              (list "xfn_lam_8712" 0 80 t (list (list 0 "xfn_lam_8712") (list 7 "xfn_lam_8713")))
+              (list "xfn_lam_8713" 0 80 t (list (list 0 "xfn_lam_8713") (list 2 0 10 36) (list 21))))))))

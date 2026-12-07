@@ -1,4 +1,3 @@
-
 ;;; ============================================================================
 ;;; Section 9c: Phase V2 Inter-Procedural MIR Summaries (Argument Liveness & MV Return Counts)
 ;;; ============================================================================
@@ -332,8 +331,8 @@
 
 ;; Per-function pre-pass: index one well-formed MIR function entry (kept in `icache` for xav-amir-verify-fn) and fold
 ;; its argument-liveness block summaries, local live-in mask and MV-count scan into `(masks cfgs mvmap edges)`, and
-;; its references to other user functions (direct transfers, lea-rip entry addresses) into `xrefs` as
-;; `(fn callees erefs)` (xav-amir-env-callers, xav-env-ungrounded).
+;; its references to other user functions (direct transfers, lea-rip entry addresses) and static closure records into
+;; `xrefs` as `(fn callees erefs crefs)` (xav-amir-env-callers, xav-env-ungrounded, xav-sclo-roots).
 (def- xav-amir-interproc-fn (fe (masks xai-str-int-map) (cfgs list) (mvmap xai-str-int-map) (edges list) (icache map)
                              (xrefs list))
   (let* ((fn-name (str (nth 0 fe)))
@@ -352,13 +351,14 @@
       (bind (mk tcs) (xav-amir-fn-mv-scan imap 0 n l2b 5 nil)
         (let* ((m0 (if ok-s (xav-amir-fn-live-in nb bsum masks acyc) 53199))
                (init-k (cond ((fx<= mk 1) 1) ((fx> mk 4) (if (null tcs) 1 4)) (t mk)))
-               (er (nth 9 idx-res)))
+               (er (nth 9 idx-res))
+               (cr (nth 10 idx-res)))
           (values (put masks fn-name m0)
                   (if (and ok-s (xav-amir-fn-has-callees-p 0 nb bsum)) (cons (list fn-name nb bsum acyc) cfgs) cfgs)
                   (if (fx> init-k 1) (put mvmap fn-name init-k) mvmap)
                   (if (and (fx> init-k 1) (not (null tcs))) (cons (cons fn-name tcs) edges) edges)
                   (put icache fn-name idx-res)
-                  (if (and (null cl) (null er)) xrefs (cons (list fn-name cl er) xrefs))))))))
+                  (if (and (null cl) (null er) (null cr)) xrefs (cons (list fn-name cl er cr) xrefs))))))))
 
 ;; Run the Analysis 1 bounds check (xav-amir-fn-bounds-err with the local labels of `llmaps`, rt context `bx` =
 ;; `(fn-entries code-lbls strict-p)`) and then xav-amir-interproc-fn over every function entry in order, so each
@@ -553,24 +553,129 @@
                          acc)))
       (map) adjl)))
 
+;;; ---- Static closure records (both architectures): a static record is a closure with no captured slot ----
+;;; The compiler gives every lifted lambda and every top-level function a static 40-byte closure record in `.data`
+;;; (header, code word, arity, nenv 0, self nil; xa-rt-data-bclo), named after the function it holds:
+;;; `<pfx>xclo_lam_t_<k>` / `<pfx>xclo_lam_f<f>_<k>` hold `<pfx>xfn_lam_<k>`, `<pfx>xclo_<x>` holds `<pfx>xfn_<x>` and
+;;; `<pfx>xclo:<n>` holds `<pfx>xfn:<n>`. A closure body that reads its environment (r10 / x9) takes its captured
+;;; values from the words past offset 40 of the closure it is entered with, so a static record handed to it (through
+;;; its own code word, a closure dispatcher or a direct transfer) would make it read past the record into unrelated
+;;; data. Materializing the static record of an environment reader is therefore refused, and so is a same-unit
+;;; static record (a lambda record, or an unprefixed `xclo_*` one) whose function the dump does not define; a direct
+;;; transfer into a reader with a static record as its environment is refused at the transfer.
+
+;; True when `lbl` names a static closure record of the user namespace (`xclo_*` / `xclo:*`, bare or behind an object
+;; prefix, xav-amir-user-ns-p).
+(def xav-sclo-lbl-p (lbl) -> bool
+  (and (stringp lbl) (or (xav-amir-user-ns-p lbl "xclo_") (xav-amir-user-ns-p lbl "xclo:"))))
+
+;; Index `k` of the `<digits>` that end `lbl` at `n` when its rest from `i` is `lam_t_<digits>` or
+;; `lam_f<digits>_<digits>` (a lifted-lambda record), else -1.
+(def- xav-sclo-lam-idx ((lbl str) (i i64) (n i64)) -> i64
+  (cond
+    ((not (and (fx< (fx+ i 5) n) (string-eq-at lbl i "lam_"))) -1)
+    ((string-eq-at lbl (fx+ i 4) "t_")
+     (let ((k (fx+ i 6))) (if (and (fx< k n) (fx= (xav-amir-digit-end lbl k n) n)) k -1)))
+    ((string-eq-at lbl (fx+ i 4) "f")
+     (let ((e (xav-amir-digit-end lbl (fx+ i 5) n)))
+       (if (and (fx> e (fx+ i 5)) (fx< (fx+ e 1) n) (fx= (at lbl e) 95) (fx= (xav-amir-digit-end lbl (fx+ e 1) n) n))
+         (fx+ e 1)
+         -1)))
+    (t -1)))
+
+;; Function labels static closure record `lbl` may hold under the compiler's naming (the lambda body and, for an
+;; `xclo_lam_*` record, also the plain `xfn_lam_*` reading, so either spelling is checked), or nil when `lbl` is no
+;; static closure record (xav-sclo-lbl-p).
+(def xav-sclo-code-lbls (lbl) -> list
+  (if (not (xav-sclo-lbl-p lbl))
+    nil
+    (let* ((p (xav-amir-objpfx-len lbl))
+           (n (len lbl))
+           (pf (sub lbl 0 p))
+           (rest (sub lbl (fx+ p 5) n)))
+      (if (string-eq-at lbl p "xclo:")
+        (list (cat pf "xfn:" rest))
+        (let ((k (xav-sclo-lam-idx lbl (fx+ p 5) n))
+              (direct (cat pf "xfn_" rest)))
+          (if (fx< k 0) (list direct) (list (cat pf "xfn_lam_" (sub lbl k n)) direct)))))))
+
+;; First label of `ls` in `m`, or nil.
+(def- xav-sclo-first-in (ls m)
+  (cond ((null ls) nil) ((has m (car ls)) (car ls)) (t (xav-sclo-first-in (cdr ls) m))))
+
+;; True when static closure record `lbl` must hold a function of the dump itself: a lifted-lambda record (lambdas are
+;; private to their unit, behind any object prefix) or an unprefixed `xclo_*` record. Only the top-level function
+;; records of another unit (an object prefix, or the exported `xclo:` namespace) may name code outside the dump.
+(def- xav-sclo-same-unit-p ((lbl str)) -> bool
+  (let ((p (xav-amir-objpfx-len lbl)))
+    (and (string-eq-at lbl p "xclo_") (or (fx= p 0) (fx>= (xav-sclo-lam-idx lbl (fx+ p 5) (len lbl)) 0)))))
+
+;; Why the dump may not materialize static closure record `lbl`, or nil: its function (xav-sclo-code-lbls) reads the
+;; closure environment register `env` on entry (`readers`), or it is none of the dump's functions `fns` while the record
+;; is a same-unit one (xav-sclo-same-unit-p) or Tier B (`strict-p`) is on. In Tier A a top-level record of another unit
+;; is that unit's to check (its functions never read the environment unless a verified caller passes one).
+(def xav-sclo-err (lbl fns (readers xai-str-set) (env str) (strict-p bool)) -> (? str)
+  (let* ((cs (xav-sclo-code-lbls lbl))
+         (rd (xav-sclo-first-in cs readers)))
+    (cond
+      ((null cs) nil)
+      ((not (null rd))
+       (cat "static closure record " lbl " materialized for " rd ", which reads " env
+            " as its closure environment (its captured slots lie past the 0-capture static record)"))
+      ((and (null (xav-sclo-first-in cs fns)) (or strict-p (xav-sclo-same-unit-p lbl)))
+       (cat "static closure record " lbl " of a function this dump does not define"))
+      (t nil))))
+
+;; First refusal (xav-sclo-err) among the static closure labels `ls` (a function's lea-rip `(idx . lbl)` records when
+;; `pairs`, else its AArch64 transfer and `adr-lbl` targets, of which only static closure records count), or nil.
+(def- xav-sclo-first-err ((ls list) (pairs bool) fns (readers xai-str-set) (env str) (strict-p bool)) -> (? str)
+  (if (null ls)
+    nil
+    (let* ((l (if pairs (cdr (car ls)) (car ls)))
+           (e (if (and (stringp l) (fx>= (string-find l "xclo" 0) 0)) (xav-sclo-err l fns readers env strict-p) nil)))
+      (cond
+        ((null e)
+         (xav-sclo-first-err (cdr ls) pairs fns readers env strict-p))
+        (pairs (cat "@" (str (car (car ls))) ": " e))
+        (t (cat ": " e))))))
+
+;; Environment roots `roots` (xav-env-ungrounded) plus every function of `refs` (`(fn . labels)` pairs, see
+;; xav-sclo-first-err) that materializes a refused static closure record, mapped to its diagnostic suffix; a function
+;; already rejected as a root keeps that diagnostic (xav-amir-verify-fn, xav-a64-verify-fns-loop report both after
+;; the function's own body verifies).
+(def xav-sclo-roots ((refs list) (pairs bool) fns (readers xai-str-set) (env str) (strict-p bool) roots) -> map
+  (if (null refs)
+    roots
+    (let* ((fn (car (car refs)))
+           (e (if (has roots fn) nil (xav-sclo-first-err (cdr (car refs)) pairs fns readers env strict-p))))
+      (xav-sclo-roots (cdr refs) pairs fns readers env strict-p (if (null e) roots (put roots fn e))))))
+
 ;; Module-wide Analysis 1 bounds check fused with the inter-procedural summaries of a dump whose shape and labels
 ;; passed (xav-amir-dump-pre; `llmaps` its local label maps, `bx` = `(fn-entries code-lbls strict-p)`): (values berr
 ;; fn-amasks fn-mv-min icache env-callers env-roots), berr nil or the first bounds error (then no summary is used),
 ;; `icache` each function's xav-index-fn result, reused by xav-amir-verify-fn instead of indexing the function twice,
-;; `env-callers` (xav-amir-env-callers) and `env-roots` the r10 readers with no verified producer (xav-env-ungrounded).
-(def xav-amir-compute-interproc ((fents list) (llmaps list) (bx list))
-  -> (values (? str) xai-str-int-map xai-str-int-map map xai-str-set xai-str-set)
+;; `env-callers` (xav-amir-env-callers) and `env-roots` the r10 readers with no verified producer (xav-env-ungrounded,
+;; value t) plus the functions materializing a refused static closure record (xav-sclo-roots, value its diagnostic).
+(def xav-amir-compute-interproc ((fents list) (llmaps list) (bx list)) -> (values (? str) xai-str-int-map xai-str-int-map map xai-str-set map)
   (bind (berr masks0 cfgs mvmap edges icache xrefs)
     (xav-amir-interproc-init fents llmaps bx (xav-amir-arg-masks-seed fents (map)) nil (map) nil (map) nil)
     (if (not (null berr))
       (values berr (map) (map) (map) (map) (map))
       (let* ((nf (xav-list-len fents))
-             (masks (if (null cfgs) masks0 (xav-amir-arg-masks-fix cfgs masks0 (fx+ 2 (fx* 16 nf))))))
+             (masks (if (null cfgs) masks0 (xav-amir-arg-masks-fix cfgs masks0 (fx+ 2 (fx* 16 nf)))))
+             (readers (xav-amir-r10-readers fents masks (map))))
         (values nil masks
                 (if (null edges) mvmap (xav-amir-mv-min-fix edges mvmap (fx+ 2 (fx* 3 nf))))
                 icache (xav-amir-env-callers xrefs masks (map))
-                (xav-env-ungrounded (xav-amir-env-adjl fents (xav-amir-xrefs-map xrefs (map)) nil)
-                  (xav-amir-r10-readers fents masks (map))))))))
+                (xav-sclo-roots (xav-amir-sclo-refs xrefs nil) t masks readers "r10" (nth 2 bx)
+                  (xav-env-ungrounded (xav-amir-env-adjl fents (xav-amir-xrefs-map xrefs (map)) nil) readers)))))))
+
+;; `(fn . crefs)` pairs of the functions of `xrefs` (`(fn callees erefs crefs)`) that materialize static closure records.
+(def- xav-amir-sclo-refs ((xrefs list) (acc list)) -> list
+  (if (null xrefs)
+    acc
+    (let ((x (car xrefs)))
+      (xav-amir-sclo-refs (cdr xrefs) (if (null (nth 3 x)) acc (cons (cons (nth 0 x) (reverse (nth 3 x))) acc))))))
 
 ;;; ---- Section 9c (AArch64): closure-environment summary (x9 live on entry, W7-4) ----
 ;;; Computed once per AArch64 dump before any function is verified (xav-a64-verify-form-rt): a function that may read
@@ -770,9 +875,10 @@
       ((fx> k 0) (xav-a64-x9-live-in-p cfg env nlive (fx- k 1)))
       (t t))))
 
-;; Liveness CFG `(imap bmap nb l2b addr jt tgts llbls)` of the function entry `fe`, or nil when it is malformed or
+;; Liveness CFG `(imap bmap nb l2b addr jt tgts llbls scl)` of the function entry `fe`, or nil when it is malformed or
 ;; fails the operand pre-check (xav-a64-verify-fn rejects it then); `tgts` the labels its transfers and `adr-lbl`s name
-;; (xav-a64-fn-tgts), and the whole CFG is reused by xav-a64-verify-fn instead of indexing the function twice.
+;; and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
+;; xav-a64-verify-fn instead of indexing the function twice.
 (def- xav-a64-x9-cfg (fe) -> list
   (if (not (and (pairp fe) (fx>= (xav-list-len fe) 5) (stringp (nth 0 fe)) (pairp (nth 4 fe))))
     nil
@@ -784,28 +890,30 @@
         (let* ((ix (xav-a64-index-loop insts 0 0 0 nil nil (map) (map)))
                (bmap (apply vec (nth 0 ix)))
                (l2b (nth 1 ix)))
-          (bind (addr tgts) (xav-a64-addr-tgts imap 0 n l2b (nth 0 fe) nil nil)
+          (bind (addr tgts scl) (xav-a64-addr-tgts imap 0 n l2b (nth 0 fe) nil nil nil)
             (list imap bmap (vec-len bmap) l2b addr (xav-a64-jt-blks (if (fx>= (xav-list-len fe) 6) (nth 5 fe) nil) l2b nil)
-                  tgts (nth 2 ix))))))))
+                  tgts (nth 2 ix) (reverse scl))))))))
 
-;; One walk over `imap[i..n)` (function `fn`): (values addr tgts), `addr` the blocks of the local labels that `adr-lbl` /
-;; `adr-lbl-add` take the address of (catch handlers, xav-a64-x9-succs) and `tgts` the labels other than `fn` that the
-;; transfers (b, bl, b.cond, cbz/cbnz, tbz/tbnz) and `adr-lbl`s name: the functions whose x9 summary can change this
-;; function's (its callees and rt_tail_guard targets), and the references that give a function a verified caller
-;; (xav-a64-env-roots).
-(def- xav-a64-addr-tgts ((imap vec) (i i64) (n i64) (l2b xai-str-int-map) (fn str) (addr list) (tgts list))
+;; One walk over `imap[i..n)` (function `fn`): (values addr tgts scl), `addr` the blocks of the local labels that
+;; `adr-lbl` / `adr-lbl-add` take the address of (catch handlers, xav-a64-x9-succs), `tgts` the labels other than `fn`
+;; that the transfers (b, bl, b.cond, cbz/cbnz, tbz/tbnz) and `adr-lbl`s name: the functions whose x9 summary can change
+;; this function's (its callees and rt_tail_guard targets), and the references that give a function a verified caller
+;; (xav-a64-env-roots), and `scl` the static closure records (`xclo_*` / `xclo:*`) the `adr-lbl`s name (xav-sclo-roots).
+(def- xav-a64-addr-tgts ((imap vec) (i i64) (n i64) (l2b xai-str-int-map) (fn str) (addr list) (tgts list) (scl list))
   (if (fx>= i n)
-    (values addr tgts)
+    (values addr tgts scl)
     (let* ((ins (at imap i))
            (op (car ins))
            (l (case op
                 ((b bl) (xav-i1 ins))
                 ((bcond cbz cbnz adr-lbl adr-lbl-add) (xav-i2 ins))
                 ((tbz tbnz) (xav-i3 ins))
-                (else nil))))
+                (else nil)))
+           (adr (or (eq op 'adr-lbl) (eq op 'adr-lbl-add))))
       (xav-a64-addr-tgts imap (fx+ i 1) n l2b fn
-        (if (and (or (eq op 'adr-lbl) (eq op 'adr-lbl-add)) (has l2b (xav-lbl-key l))) (cons (get l2b (xav-lbl-key l)) addr) addr)
-        (if (and (stringp l) (not (equal l fn))) (cons l tgts) tgts)))))
+        (if (and adr (has l2b (xav-lbl-key l))) (cons (get l2b (xav-lbl-key l)) addr) addr)
+        (if (and (stringp l) (not (equal l fn))) (cons l tgts) tgts)
+        (if (and adr (stringp l) (fx>= (string-find l "xclo" 0) 0)) (cons l scl) scl)))))
 
 ;; True when some label of `ts` is in `fresh` (the functions the previous round marked).
 (def- xav-a64-any-fresh-p ((ts list) (fresh xai-str-set)) -> bool
@@ -846,15 +954,20 @@
         (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) (put env (cat "\n" nm) t) (put added nm t))
         (xav-a64-env-cfgs-loop (cdr fents) (cons (cons nm cfg) cfgs) env added)))))
 
-
 ;; Environment readers of an AArch64 dump with no verified producer (xav-env-ungrounded over the liveness CFGs `cfgs`,
 ;; whose targets are the labels each function transfers to or takes the address of; `env` the x9 readers of
-;; xav-a64-env-fix-rounds), as on x86-64.
-(def xav-a64-env-roots ((cfgs list) (env xai-str-set)) -> xai-str-set
-  (xav-env-ungrounded
-    (xav-list-fold (lambda ((acc list) c) -> list (cons (cons (car c) (if (pairp (cdr c)) (nth 6 (cdr c)) nil)) acc)) nil cfgs)
-    (xav-list-fold (lambda ((acc xai-str-set) c) -> xai-str-set (if (xav-a64-env-fn-p (car c) env) (put acc (car c) t) acc))
-      (map) cfgs)))
+;; xav-a64-env-fix-rounds), value t, plus the functions whose `adr-lbl` / `adr-lbl-add` name a refused static closure
+;; record (xav-sclo-roots over each CFG's `scl`, value its diagnostic), as on x86-64.
+(def xav-a64-env-roots ((cfgs list) (env xai-str-set) (strict-p bool)) -> map
+  (let ((adjl (xav-list-fold (lambda ((acc list) c) -> list (cons (cons (car c) (if (pairp (cdr c)) (nth 6 (cdr c)) nil)) acc))
+                nil cfgs))
+        (refs (xav-list-fold (lambda ((acc list) c) -> list
+                               (if (and (pairp (cdr c)) (pairp (nth 8 (cdr c)))) (cons (cons (car c) (nth 8 (cdr c))) acc) acc))
+                nil cfgs))
+        (readers (xav-list-fold (lambda ((acc xai-str-set) c) -> xai-str-set
+                                  (if (xav-a64-env-fn-p (car c) env) (put acc (car c) t) acc))
+                   (map) cfgs)))
+    (xav-sclo-roots refs nil env readers "x9" strict-p (xav-env-ungrounded adjl readers))))
 
 ;; Function entries `env` marked (xav-a64-env-fn-p) for each function of `cfgs` that reads x9 (its closure
 ;; environment) on entry, a least fixed point over direct and tail transfers: after the first round (xav-a64-env-cfgs),

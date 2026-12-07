@@ -167,6 +167,13 @@ func alMapGetOr(m any, k any, d any) any {
 	}
 	return d
 }
+func alMapFold[A any, K comparable, V any](fn func(A, K, V) A, init A, m map[K]V) A {
+	acc := init
+	for k, v := range m {
+		acc = fn(acc, k, v)
+	}
+	return acc
+}
 func alPut(m any, k, v any) any {
 	if mp, ok := m.(map[any]any); ok {
 		out := make(map[any]any, len(mp)+1)
@@ -904,18 +911,17 @@ func xavAirAddPreds(sids XaiIntList, fromB int64, predsM XaiIntListMap) XaiIntLi
 	}
 }
 
-// Remove keys absent from the other dominator set, reusing unchanged trie nodes.
-func xavAirInterKeys(ks XaiIntList, b XaiIntSet, acc XaiIntSet) XaiIntSet {
-	if (ks == nil) {
-		return acc
-	} else {
-		key := alHead(ks)
-		return xavAirInterKeys(
-			alTail(ks),
-			b,
-			func() any { if alHas(b, key) { return acc }; return alDel(acc, key) }(),
-		)
-	}
+// `small` minus the keys absent from the other dominator set `big`, reusing unchanged trie nodes: an unordered
+// zero-allocation traversal (map-fold), since a set intersection does not depend on the visiting order.
+// local
+func xavAirInterSet(small XaiIntSet, big XaiIntSet) XaiIntSet {
+	return alMapFold(func(acc XaiIntSet, k int64, _v any) XaiIntSet {
+		if alHas(big, k) {
+			return acc
+		} else {
+			return alNarrow[XaiIntSet](alDel(acc, k))
+		}
+	}, small, small)
 }
 
 // Intersect the smaller dominator set with the larger one without rebuilding it.
@@ -923,9 +929,9 @@ func xavAirMapInter(a XaiIntSet, b XaiIntSet) XaiIntSet {
 	if alEq(a, b) {
 		return a
 	} else if (alLen(a) <= alLen(b)) {
-		return xavAirInterKeys(mapKeys(a), b, a)
+		return xavAirInterSet(a, b)
 	} else {
-		return xavAirInterKeys(mapKeys(b), a, b)
+		return xavAirInterSet(b, a)
 	}
 }
 
@@ -1500,18 +1506,17 @@ func xavAirIndexBlksM(blks []any, m XaiInstMap) XaiInstMap {
 	}
 }
 
-// Count the SSA values declared `ptr`. The P1 merge only unions the live, poisoned and untagged sets (all ptr
-// names), so each block's in-state grows at most 3x this many times: the worklist budget scales with it.
-func xavAirCountPtrVals(ks XaiStrList, valTy XaiStrStrMap, acc int64) int64 {
-	if (ks == nil) {
-		return acc
-	} else {
-		return xavAirCountPtrVals(
-			alTail(ks),
-			valTy,
-			func() any { if alEqual(alMapGetOr(valTy, alHead(ks), nil), "ptr") { return alWrap((acc + 1)) }; return acc }(),
-		)
-	}
+// Count the SSA values declared `ptr` (an unordered map-fold: a count needs no sorted key list). The P1 merge only
+// unions the live, poisoned and untagged sets (all ptr names), so each block's in-state grows at most 3x this many
+// times: the worklist budget scales with it.
+func xavAirCountPtrVals(valTy XaiStrStrMap) int64 {
+	return alMapFold(func(acc int64, _k any, v any) int64 {
+		if alEqual(v, "ptr") {
+			return alWrap((acc + 1))
+		} else {
+			return acc
+		}
+	}, 0, valTy)
 }
 
 // AIR op table mirrored from xa-air-op-info (src/xa_air.aln): (name min-args max-args privileged-p); max -1 = unbounded.
@@ -4245,7 +4250,7 @@ func xavAirVerifyFnForm(fform any, fnEffMap XaiStrSet, menv []any) (any, any) {
 									blkM := xavAirIndexBlksM(blks, map[any]any{})
 									eDefd := xavAirP1AddParamPtrs(fparams, map[any]any{})
 									in0 := alPut(map[any]any{}, 0, []any{eDefd, map[any]any{}, map[any]any{}})
-									p1Steps := xavAirP1StepBound(xavListLen(blks), xavAirCountPtrVals(mapKeys(valTy), valTy, 0))
+									p1Steps := xavAirP1StepBound(xavListLen(blks), xavAirCountPtrVals(valTy))
 									p1Err := xavAirP1WlLoop([]any{0}, blkM, b2i, fnEffMap, in0, fnName, p1Steps)
 									if (!(p1Err == nil)) {
 										return nil, p1Err
