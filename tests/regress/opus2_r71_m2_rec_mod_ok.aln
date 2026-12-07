@@ -1,0 +1,18 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R71 (R70 MED-2): module rewriting reads record field specs under the scope their checks see and a one-field
+;; `(record (:a Foo))` return as a type: a parameter `lim` stays the local beside a private `lim`, a parameter `Foo`
+;; leaves the field type `m/Foo`, and a spec binder `p` stays the binder beside a private `p`.
+(module m
+  (export f mk1 mk2 mk3 Foo make-Foo Foo-v pos-p)
+  (def- lim ((x i64)) -> bool (= x 999))
+  (def- p ((x i64)) -> i64 x)
+  (def pos-p ((x i64)) -> bool (> x 0))
+  (struct Foo (v i64))
+  (def f ((lim (fn (i64) bool)) (r (record (:port (i64 p (funcall lim p)))))) -> i64 (get r ':port))
+  (def mk1 ((Foo i64)) -> (record (:a Foo)) (map ':a (make-Foo Foo)))
+  (def mk2 ((Foo i64)) -> (!record (:a Foo)) (map ':a (make-Foo Foo)))
+  (def mk3 ((x i64)) -> (record (:port (i64 p (pos-p p)))) (map ':port x)))
+(import m :as ma)
+(def main () -> i64
+  (+ (ma/f (lambda ((n i64)) -> bool (> n 0)) (map ':port 5)) (ma/Foo-v (get (ma/mk1 1) ':a))
+     (ma/Foo-v (get (ma/mk2 2) ':a)) (get (ma/mk3 3) ':port)))

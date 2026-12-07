@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R59 (Neon R58 LOW-1 follow-up): an `impl` method typed with a refined alias (`(x Port)`, `-> Port`) desugars
+;; to the alias's base type plus a contract in every compiled build, but alien-eval compared the expanded refinement
+;; with the trait's `i64` and rejected it ("must have type i64, got port"). Its signature check now strips refinements.
+(type Port (i64 p (> p 0)))
+(trait (C a) (mk ((x a)) -> i64) (mk2 ((x a)) -> i64))
+(impl (C i64)
+  (def mk ((x Port)) -> i64 x)
+  (def mk2 ((x i64)) -> Port x))
+(def main () -> (list i64) (list (mk -5) (mk2 -6)))

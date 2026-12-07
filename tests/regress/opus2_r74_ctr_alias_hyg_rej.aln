@@ -1,0 +1,8 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R74 (Wave-T18D x Wave-T12): a container alias expands its element checks at the use site, so a parameter
+;; `even-p` beside a binder typed `Evens` is rejected in both tools.
+(def even-p ((n i64)) -> bool (fx= (fxmod n 2) 0))
+(type Even (i64 p (even-p p)))
+(type Evens (list Even))
+(def f ((even-p (fn (i64) bool)) (v Evens)) -> i64 (len v))
+(def main () -> i64 (f (lambda ((n i64)) -> bool t) (list 1 3)))
