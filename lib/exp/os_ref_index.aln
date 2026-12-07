@@ -5,7 +5,7 @@
 
 (module exp.os_ref_index
   (export start current live owned-count recv-count chan-count oldest insert-slot evict-slot evict-lazy
-          deactivate-slot revoke-object set-domain add-xfer drop-xfer)
+          deactivate-slot revoke-object set-domain add-xfer drop-xfer slot-valid-p)
 
   ;; Witnesses bind the derived data to these exact persistent maps, not merely their sizes.
   ;; `data` is nil while in lazy-witness mode and holds the 7-table index map once materialized.
@@ -77,8 +77,13 @@
       nil
       (let ((par (get c "parent")))
         (cond ((equal par "") t)
-              ((or (fx<= budget 0) (not (has (get st "caps") par))) nil)
-              (t (slot-chain-valid-p st (get (get st "caps") par) (fx- budget 1)))))))
+              ((fx<= budget 0) nil)
+              (t (let ((parent (get-or (get st "caps") par nil)))
+                   (and (not (null parent)) (slot-chain-valid-p st parent (fx- budget 1)))))))))
+
+  ;; Check authoritative slot and ancestor liveness without constructing failure messages.
+  (def slot-valid-p ((st (map str any)) (c (map str any))) -> bool
+    (slot-chain-valid-p st c 9))
 
   ;; Populate pin and channel-reservation counts from `xfers`.
   (def- mat-xfers ((idx (map str any)) (xfers (map str any)) (ks (list str))) -> (map str any)
@@ -90,7 +95,7 @@
   (def- mat-caps ((idx (map str any)) (st (map str any)) (caps (map str any)) (ks (list str))) -> (map str any)
     (if (null ks) idx
       (let* ((id (car ks)) (c (get caps id))
-             (next (cond ((slot-chain-valid-p st c 9) (mark-live idx c t))
+             (next (cond ((slot-valid-p st c) (mark-live idx c t))
                          ((fx= (pin-count idx id) 0) (queue-slot idx id t))
                          (t idx))))
         (mat-caps next st caps (cdr ks)))))
@@ -227,7 +232,7 @@
 
   ;; Publish a newly issued slot. An out-of-order parent supplied by a low-level caller
   ;; disables the index: minting that future id could otherwise revive earlier descendants.
-  (def insert-slot ((st (map str any)) (c (map str any)) (n i64) (valid bool)) -> (map str any)
+  (def insert-slot ((st (map str any)) (c (map str any)) (n i64)) -> (map str any)
     (let* ((caps (get st "caps")) (id (get c "id")) (parent (get c "parent"))
            (cc (cache-of st)) (next (put (put st "caps" (put caps id c)) "next_cap" n)))
       (if (or (null cc) (and (not (equal parent "")) (not (has caps parent))))
@@ -237,7 +242,7 @@
                  (if (fx>= (map-len (get next "caps")) (materialize-threshold))
                    (stamp next (materialize next))
                    (stamp-lazy next)))
-                (valid (stamp next (mark-live idx c t)))
+                ((slot-valid-p st c) (stamp next (mark-live idx c t)))
                 (t (stamp next (queue-slot idx id t))))))))
 
   ;; Collect only valid slots affected by this change, including grants to other domains.
