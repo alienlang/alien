@@ -3452,6 +3452,8 @@ func xaAirLRtBuiltinLo(hn any) any {
 		return []any{4, 4, "rt_ffi_write_leb128", "ffi"}
 	} else if alEqual(hn, "ffi-write-zigzag") {
 		return []any{4, 4, "rt_ffi_write_zigzag", "ffi"}
+	} else if alEqual(hn, "ffi-write-i64-dec") {
+		return []any{4, 4, "rt_ffi_write_i64_dec", "ffi"}
 	} else if alEqual(hn, "ffi-write-zigzag-from") {
 		return []any{5, 5, "rt_ffi_write_zigzag_from", "ffi"}
 	} else if alEqual(hn, "ffi-write-zigzag-array") {

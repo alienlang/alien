@@ -251,6 +251,7 @@ function xaeDispatchPureTail(bname: unknown, argVals: unknown, genv: unknown): u
     case sym("ffi-write-zigzag"):
     case sym("ffi-write-zigzag-from"):
     case sym("ffi-write-zigzag-array"):
+    case sym("ffi-write-i64-dec"):
     case sym("ffi-read-f64-vec"):
     case sym("ffi-read-f64-vec-into!"):
     case sym("ffi-write-f64-vec"):
@@ -1651,6 +1652,7 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("ffi-write-zigzag"),
     sym("ffi-write-zigzag-from"),
     sym("ffi-write-zigzag-array"),
+    sym("ffi-write-i64-dec"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),
@@ -1775,6 +1777,7 @@ export function xaeMakePureEnv(): readonly unknown[] {
     sym("ffi-write-zigzag"),
     sym("ffi-write-zigzag-from"),
     sym("ffi-write-zigzag-array"),
+    sym("ffi-write-i64-dec"),
     sym("ffi-read-u8"),
     sym("ffi-write-u8"),
     sym("ffi-memcpy"),

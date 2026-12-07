@@ -200,11 +200,13 @@
      (error "t22: timed out waiting for flaky-up"))))
 
 ;; Phase 3 entrypoint exercising acr_supervisor link/unlink/trap-exit and one-for-one restart.
-(def- run-phase3-supervisor () -> i64 (!io !actors !dyn)
+(def- run-phase3-supervisor () -> i64 (!io !actors)
   (let* ((me (self))
          (prev-trap (sup/trap-exit nil))
          (_chk-trap (assert-ok "p3-trap-default-false" (null prev-trap)))
-         (sup-pid (sup/start-supervisor-opts 'one-for-one (list (list 'flaky sup-flaky-worker (list me))) 3 10))
+         (sup-pid (sup/start-supervisor-typed-opts 'one-for-one
+                    (list (sup/acr-child-spec 'flaky (lambda () (sup-flaky-worker me))))
+                    3 10))
          (ready-ok (recv-match
                      ((list 'sup-ready p _) :when (equal p sup-pid) t)
                      ((:after 5000) nil)))
@@ -353,7 +355,7 @@
 ;; ============================================================================
 
 ;; Run all four ACR x Wave-T7 strict-types phases and print PASS summary.
-(def xa-cli-main () -> i64 (!io !fs-ro !try !actors !dyn)
+(def xa-cli-main () -> i64 (!io !fs-ro !try !actors)
   (let* ((add1 (lambda ((x i64)) -> i64 (fx+ x 1)))
          (_ep (assert-ok "main-typed-lambda" (fx= (add1 41) 42)))
          (p1 (run-phase1-actors))

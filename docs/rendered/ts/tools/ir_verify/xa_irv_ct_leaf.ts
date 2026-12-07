@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 126 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 128 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2192,38 +2192,120 @@ export function xclVexBuild(n: bigint, f: bigint, mr: unknown, o: bigint, l: big
 }
 
 /**
- * EVEX (62 at q): only the register-form VL <= 256 unmasked immediate shift / rotate group 0F 72 (vprold, vprord,
- * vpsrld, vpsrad, vpslld) is modeled; everything else fails closed.
+ * EVEX (62 at q): unmasked, no broadcast / rounding, L'L <= 2 (xmm, ymm, zmm) and registers 0..31; the high key of a
+ * vector register covers all of its bits above 127. Only the opcodes of `xcl-evex-form` are modeled (fail closed).
  */
 export function xclX86Evex(code: string, p0: bigint, q: bigint, end: bigint): unknown {
-  if ((al_wrap((q + 6n)) >= end)) {
+  if ((al_wrap((q + 5n)) >= end)) {
     return xclBad(0n, "truncated");
   } else {
     const e0 = al_at(code, al_wrap((q + 1n)));
     const e1 = al_at(code, al_wrap((q + 2n)));
     const e2 = al_at(code, al_wrap((q + 3n)));
-    const o = al_at(code, al_wrap((q + 4n)));
-    const m = al_at(code, al_wrap((q + 5n)));
+    const w = (e1 >> 7n);
     const ll = ((e2 >> 5n) & 3n);
-    const ext = ((m >> 3n) & 7n);
-    const dst = ((((e1 >> 3n) & 15n) ^ 15n) | (((e2 & 8n) === 0n) ? 16n : 0n));
-    const src = ((m & 7n) | ((((e0 & 32n) === 0n) ? 8n : 0n) | (((e0 & 64n) === 0n) ? 16n : 0n)));
-    const l = ((ll === 1n) ? 1n : 0n);
-    const n = al_wrap((al_wrap((q - p0)) + 7n));
-    if ((((e0 & 15n) === 1n) &&
-      ((e1 & 7n) === 5n) &&
-      ((e2 & 151n) === 0n) &&
-      (ll <= 1n) &&
-      (o === 114n) &&
-      ((m >> 6n) === 3n) &&
-      al_truthy(member(ext, [0n, 1n, 2n, 4n, 6n])))) {
-      return vecSet(
-        xclIns(n, 0n, xclVk(dst, l), xclVk(src, l), null, -1n, "evex shift/rotate"),
-        8n,
-        ((l === 1n) ? null : [al_wrap((48n + dst))])
-      );
+    const v = ((((e1 >> 3n) & 15n) ^ 15n) | (((e2 & 8n) === 0n) ? 16n : 0n));
+    const rx = (320n | (al_wrap((w << 3n)) | ((((e0 & 128n) === 0n) ? 4n : 0n) | ((((e0 & 64n) === 0n) ? 2n : 0n) | (((e0 & 32n) === 0n) ? 1n : 0n)))));
+    if (((!((e0 & 12n) === 0n)) || ((e1 & 4n) === 0n) || (!((e2 & 151n) === 0n)) || (ll > 2n))) {
+      return xclBad(al_wrap((al_wrap((q - p0)) + 5n)), "unmodeled EVEX instruction (masking, broadcast, rounding or reserved bits)");
     } else {
-      return xclBad(al_wrap((al_wrap((q - p0)) + 5n)), "unmodeled EVEX instruction");
+      return xclEvexOp(code, p0, al_wrap((q + 4n)), end, rx, (e0 & 3n), (e1 & 3n), ll, v, e0);
+    }
+  }
+}
+
+/**
+ * EVEX operand form of (map, pp, opcode) as in `xcl-vex-form` (1 rvm, 2 rm, 3 vmi shift, 4 mr) and the memory operand
+ * size for vector length ll: (pair form size), form 0 = unmodeled. Full-vector operands have size 16 << ll; the
+ * 128 / 256-bit broadcast, insert and extract forms have their fixed tuple size.
+ */
+export function xclEvexForm(mm: bigint, pp: bigint, o: bigint, ll: bigint): [bigint, bigint] {
+  const fv = al_wrap((16n << (ll & 63n)));
+  if (((mm === 1n) && (pp === 1n))) {
+    if (al_truthy(member(o, [239n, 254n, 212n, 219n, 235n, 223n, 108n, 109n, 98n, 106n, 244n, 250n, 251n]))) {
+      return cons(1n, fv);
+    } else if (((o === 111n) || (o === 112n))) {
+      return cons(2n, fv);
+    } else if (al_truthy(member(o, [113n, 114n, 115n]))) {
+      return cons(3n, fv);
+    } else if ((o === 127n)) {
+      return cons(4n, fv);
+    } else {
+      return cons(0n, 0n);
+    }
+  } else if (((mm === 1n) && (pp === 2n))) {
+    if ((o === 111n)) {
+      return cons(2n, fv);
+    } else if ((o === 127n)) {
+      return cons(4n, fv);
+    } else {
+      return cons(0n, 0n);
+    }
+  } else if (((mm === 2n) && (pp === 1n))) {
+    if (al_truthy(member(o, [0n, 220n, 221n, 222n, 223n, 64n]))) {
+      return cons(1n, fv);
+    } else if (((o === 90n) && (ll > 0n))) {
+      return cons(2n, 16n);
+    } else {
+      return cons(0n, 0n);
+    }
+  } else if (((mm === 3n) && (pp === 1n))) {
+    if (al_truthy(member(o, [68n, 37n, 67n, 3n, 15n]))) {
+      return cons(1n, fv);
+    } else if ((o === 56n)) {
+      return cons(1n, 16n);
+    } else if ((o === 58n)) {
+      return cons(1n, 32n);
+    } else if ((o === 57n)) {
+      return cons(4n, 16n);
+    } else if ((o === 59n)) {
+      return cons(4n, 32n);
+    } else {
+      return cons(0n, 0n);
+    }
+  } else {
+    return cons(0n, 0n);
+  }
+}
+
+/**
+ * EVEX instruction at opcode byte q: extend ModRM.reg by EVEX.R' and a register rm by EVEX.X, scale a disp8 by the
+ * memory operand size, build through `xcl-vex-build`, then set the exact memory width; vpternlog also reads its
+ * destination.
+ */
+export function xclEvexOp(code: string, p0: bigint, q: bigint, end: bigint, rx: bigint, mm: bigint, pp: bigint, ll: bigint, v: bigint, e0: bigint): unknown {
+  const o = al_at(code, q);
+  const n1 = al_wrap((al_wrap((q - p0)) + 1n));
+  const fs = xclEvexForm(mm, pp, o, ll);
+  const f = fs[0];
+  const nm = fs[1];
+  const mr0 = xclModrm(code, al_wrap((q + 1n)), end, rx);
+  if (((f === 0n) || (mr0 === null) || ((mm === 2n) && (o === 90n) && (al_at(mr0, 1n) === 3n)))) {
+    return xclBad(n1, ("unmodeled EVEX opcode map " + al_str(mm) + " 0x" + xclHex(o)));
+  } else {
+    const r3 = al_bool((al_at(mr0, 1n) === 3n));
+    const m0 = al_at(mr0, 4n);
+    const l = ((ll > 0n) ? 1n : 0n);
+    const g = (al_at(mr0, 2n) | (((e0 & 16n) === 0n) ? 16n : 0n));
+    const e = (al_truthy(r3) ? (al_at(mr0, 3n) | (((e0 & 64n) === 0n) ? 16n : 0n)) : al_at(mr0, 3n));
+    const mem = (
+      ((!al_truthy(r3)) && (al_at(mr0, 1n) === 1n))
+        ? vecSet(m0, 2n, al_wrap((al_at(m0, 2n) * nm)))
+        : m0
+    );
+    const isz = (((mm === 3n) || ((mm === 1n) && (o >= 112n) && (o <= 115n))) ? 1n : 0n);
+    const n = al_wrap((n1 + al_wrap((al_at(mr0, 0n) + isz))));
+    if ((al_wrap((p0 + n)) > end)) {
+      return xclBad(0n, "truncated");
+    } else {
+      const ins = xclVexBuild(n, f, [al_at(mr0, 0n), al_at(mr0, 1n), g, e, mem], o, l, v, 4n, (al_bool((f === 1n)) && (al_bool((mm === 1n)) && al_bool((o === 239n)))));
+      const im = al_at(ins, 4n);
+      const ins1 = ((im === null) ? ins : vecSet(ins, 4n, xclMemw(im, nm, al_at(im, 4n))));
+      if (((mm === 3n) && (o === 37n))) {
+        return vecSet(ins1, 3n, xavAppendFast(xclVk(g, l), al_at(ins1, 3n)));
+      } else {
+        return ins1;
+      }
     }
   }
 }
