@@ -179,6 +179,57 @@
     (check (cat "256 x 8 KiB queue costs " (str r10) "/10 x 64 x 8 KiB (limit 10x)") (fx<= r10 100))
     r10))
 
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))
+
+;; Tree of packets numbered pns (send time = number, size 1).
+(def- sn-build ((pns (list i64)) (st (w/SentTree i64))) -> (w/SentTree i64)
+  (if (null pns) st (sn-build (cdr pns) (w/sn-put st (w/make-qsent (car pns) (car pns) 1 nil)))))
+
+;; n pseudo-random packet numbers in [-500, 4500) from seed x, plus both fixnum extremes and their neighbours.
+(def- pn-keys ((x i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) (append (list -1152921504606846976 -1152921504606846975 1152921504606846974 1152921504606846975) acc)
+    (pn-keys (lcg x) (fx- n 1) (cons (fx- (fxmod x 5000) 500) acc))))
+
+;; n pseudo-random (hi . lo) ranges (some malformed lo > hi) from seed x, plus by x mod 3 one range reaching a fixnum
+;; extreme but stopping one short of the other.
+(def- pn-ranges ((x i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (fx= n 0)
+    (case (fxmod x 3)
+      (0 (cons (cons 1152921504606846974 -1152921504606846976) acc))
+      (1 (cons (cons 1152921504606846975 -1152921504606846975) acc))
+      (t acc))
+    (let ((y (lcg x))) (pn-ranges (lcg y) (fx- n 1) (cons (cons (fx- (fxmod x 5200) 600) (fx- (fxmod y 5200) 700)) acc)))))
+
+;; True when pn lies in some (hi . lo) range of rs.
+(def- in-any ((rs (list (pair i64 i64))) (pn i64)) -> bool
+  (and (not (null rs)) (or (and (fx<= (cdr (car rs)) pn) (fx<= pn (car (car rs)))) (in-any (cdr rs) pn))))
+
+;; Packet numbers of ps not covered by rs, in order.
+(def- survivors ((ps (list (w/QSent i64))) (rs (list (pair i64 i64))) (acc (list i64))) -> (list i64)
+  (if (null ps) (reverse acc)
+    (survivors (cdr ps) rs (if (in-any rs (w/qsent-pn (car ps))) acc (cons (w/qsent-pn (car ps)) acc)))))
+
+;; Packet numbers of ps, in order.
+(def- pns-of ((ps (list (w/QSent i64))) (acc (list i64))) -> (list i64)
+  (if (null ps) (reverse acc) (pns-of (cdr ps) (cons (w/qsent-pn (car ps)) acc))))
+
+;; ACK range cuts against a membership model: k random trees and range sets, each cut leaving exactly the uncovered
+;; packets with the cached count and latest send time intact, and acked-packets agreeing on what was removed.
+(def- sent-checks ((x i64) (k i64) (acc i64)) -> i64
+  (if (fx= k 0) acc
+    (let* ((st (sn-build (pn-keys x 300 nil) (w/SnTip)))
+           (rs (pn-ranges (lcg (fx+ x 7)) (fx+ 1 (fxmod x 9)) nil))
+           (cut (w/sn-del-acked st rs))
+           (left (pns-of (w/sn-all cut nil) nil))
+           (want (survivors (w/sn-all st nil) rs nil)))
+      (check (cat "SentTree range cut " (str k) " leaves exactly the unacknowledged packets") (equal left want))
+      (check "SentTree cached count after the cut" (fx= (w/sn-count cut) (len want)))
+      (check "acked-packets matches the cut" (fx= (len (w/acked-packets st rs)) (fx- (w/sn-count st) (len want))))
+      (check "SentTree cached latest send time after the cut"
+        (fx= (w/sn-tmax cut) (if (null left) -1 (w/imax -1 (car left)))))
+      (sent-checks (lcg (lcg x)) (fx- k 1) (fx+ acc (len want))))))
+
 ;; ---------------------------------------------------------------------------
 ;; 2. Live QUIC and HTTP/3 transfers
 ;; ---------------------------------------------------------------------------
@@ -231,22 +282,25 @@
     (print (cat "  " label ": " (str (len want)) " B in " (str ms) " ms"))
     ms))
 
-;; Live QUIC: 256 KiB, then 2 MiB as 256 x 8 KiB (FIN-only trailing write) and 1 MiB as 1,000 x 1 KiB (FIN on the
-;; last chunk); 8x the data must take well under the 64x a quadratic send queue would. Returns total ms.
+;; Live QUIC: 256 KiB, then 2 MiB as 256 x 8 KiB twice (FIN-only trailing write) and 1 MiB as 1,000 x 1 KiB (FIN on
+;; the last chunk); 8x the data must take well under the 64x a quadratic send queue would (the old flat buffer took
+;; about 40x). The best of the two 2 MiB runs is used so one scheduling pause cannot fail it. Returns total ms.
 (def- quic-checks ((id q/QuicIdentity) (src str)) -> i64 (!io !actors !fs-ro)
   (let* ((l (need "listener" (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "w14b"))))
          (me (self))
-         (_s (spawn (lambda () (sink l 3 me)) nil))
+         (_s (spawn (lambda () (sink l 4 me)) nil))
          (c (need "connect" (q/quic-connect "127.0.0.1" (q/quic-listener-port l) (q/quic-client-config (q/quicidentity-pub id) "w14b") 20000)))
          (small (live-stream c "QUIC 32 x 8 KiB" (chunks src 100 32 8192) nil))
-         (big (live-stream c "QUIC 256 x 8 KiB" (chunks src 200 256 8192) nil))
+         (big1 (live-stream c "QUIC 256 x 8 KiB" (chunks src 200 256 8192) nil))
+         (big2 (live-stream c "QUIC 256 x 8 KiB again" (chunks src 300 256 8192) nil))
+         (big (w/imin big1 big2))
          (kib (live-stream c "QUIC 1000 x 1 KiB" (chunks src 500 1000 1024) t)))
-    (check (cat "2 MiB took " (str big) " ms vs " (str small) " ms for 256 KiB (limit 32x)") (fx<= big (fx* 32 (w/imax small 20))))
+    (check (cat "2 MiB took " (str big) " ms vs " (str small) " ms for 256 KiB (limit 24x)") (fx<= big (fx* 24 (w/imax small 5))))
     (q/quic-close c 0 "done")
     (q/quic-listener-close l)
     (fx+ (fx+ small big) kib)))
 
-;; HTTP/3 handler: POST /echo returns the body; GET /big/N returns the first N bytes of 256 x 8 KiB chunks.
+;; HTTP/3 handler: POST /echo returns the body; GET /big returns 2 MiB made of 256 x 8 KiB chunks.
 (def- handler ((r h3/H3Request)) -> h3/H3Response
   (let ((p (h3/h3request-path r)))
     (cond
@@ -280,9 +334,10 @@
          (edge (edge-checks src))
          (ab (abort-checks))
          (sc (scaling-check src))
+         (sn (sent-checks 11 60 0))
          (id (q/quic-new-identity))
          (qm (quic-checks id src))
          (hm (h3-checks id src)))
     (print (cat "PASS t_w14b_quic_tx_chunked frames=" (str rooms) "," (str big-rooms) " edge=" (str edge) " abort=" (str ab)
-                " scale-x10=" (str sc) " quic-ms=" (str qm) " h3-ms=" (str hm)))
+                 " scale-x10=" (str sc) " sent=" (str sn) " quic-ms=" (str qm) " h3-ms=" (str hm)))
     0))

@@ -555,9 +555,8 @@ function AcrQuicWire__SnTip() { return { tag: "AcrQuicWire__SnTip" }; }
 function AcrQuicWire__SnNode(l, p, r, h, n, tmax) { return { tag: "AcrQuicWire__SnNode", l, p, r, h, n, tmax }; }
 
 /**
- * One stream: chunked send queue (head chunk, read position in it, forward and reversed tail chunk lists,
- * unsent byte total), send offset/FIN/peer limit/reset, and receive reassembly, readable queue (reversed),
- * final size, highest offset, advertised limit, bytes read and reset code.
+ * One stream: chunked send queue (head chunk and read position, forward and reversed tail chunks, unsent bytes), send
+ * offset/FIN/limit/reset, and receive reassembly, ready queue (reversed), final size, high offset, limit, read, reset.
  */
 class AcrQuicWire__QStream {
   constructor(id, txHead, txPos, txQ, txRq, txUnsent, txOff, txFin, txFinSent, txMax, txReset, rxChunks, rxOff, rxReady, rxReadyLen, rxFin, rxHigh, rxMax, rxRead, rxReset, finDelivered) {
@@ -1655,37 +1654,38 @@ function acr_quic_wire__snJoin2(l, r) {
 }
 
 /**
- * Tree without the packets numbered in [lo, hi]; every packet of st is numbered in (bl, bh), so a subtree
- * whose bounds lie inside the range is dropped whole. O(log n) node rebuilds per range, independent of the
- * number of packets removed, and st itself (eq) when nothing in range is in flight.
+ * Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the
+ * range drops whole, so a range costs O(log n) rebuilds however many packets it removes (st itself when none).
  */
 // local
-/** @template F @param {AcrQuicWire__SentTree<F>} st @param {bigint} lo @param {bigint} hi @param {bigint} bl @param {bigint} bh @returns {AcrQuicWire__SentTree<F>} */
-function acr_quic_wire__snCut(st, lo, hi, bl, bh) {
+/** @template F @param {AcrQuicWire__SentTree<F>} st @param {bigint} lo @param {bigint} hi @param {bigint} a @param {bigint} b @returns {AcrQuicWire__SentTree<F>} */
+function acr_quic_wire__snCut(st, lo, hi, a, b) {
   const __xar_m = st;
   if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m.tag === "AcrQuicWire__SnNode")) {
     const l = __xar_m.l;
     const q = __xar_m.p;
     const r = __xar_m.r;
     const k = acr_quic_wire__qsentPn(q);
-    if (((al_wrap((bl + 1n)) >= lo) && (al_wrap((bh - 1n)) <= hi))) {
+    const lb = ((k > a) ? al_wrap((k - 1n)) : k);
+    const rb = ((k < b) ? al_wrap((k + 1n)) : k);
+    if (((a >= lo) && (b <= hi))) {
       return AcrQuicWire__SnTip();
     } else if ((k < lo)) {
-      const r2 = acr_quic_wire__snCut(r, lo, hi, k, bh);
+      const r2 = acr_quic_wire__snCut(r, lo, hi, rb, b);
       if (al_eq(r2, r)) {
         return st;
       } else {
         return acr_quic_wire__snJoin3(l, q, r2);
       }
     } else if ((k > hi)) {
-      const l2 = acr_quic_wire__snCut(l, lo, hi, bl, k);
+      const l2 = acr_quic_wire__snCut(l, lo, hi, a, lb);
       if (al_eq(l2, l)) {
         return st;
       } else {
         return acr_quic_wire__snJoin3(l2, q, r);
       }
     } else {
-      return acr_quic_wire__snJoin2(acr_quic_wire__snCut(l, lo, hi, bl, k), acr_quic_wire__snCut(r, lo, hi, k, bh));
+      return acr_quic_wire__snJoin2(acr_quic_wire__snCut(l, lo, hi, a, lb), acr_quic_wire__snCut(r, lo, hi, rb, b));
     }
   }
   return st;

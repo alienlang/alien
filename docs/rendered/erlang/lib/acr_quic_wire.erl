@@ -5,9 +5,8 @@
 %% One sent ack-eliciting packet awaiting acknowledgement.
 -record(qsent, {pn, time, size, frames}).
 
-%% One stream: chunked send queue (head chunk, read position in it, forward and reversed tail chunk lists,
-%% unsent byte total), send offset/FIN/peer limit/reset, and receive reassembly, readable queue (reversed),
-%% final size, highest offset, advertised limit, bytes read and reset code.
+%% One stream: chunked send queue (head chunk and read position, forward and reversed tail chunks, unsent bytes), send
+%% offset/FIN/limit/reset, and receive reassembly, ready queue (reversed), final size, high offset, limit, read, reset.
 -record(qstream, {id, tx_head, tx_pos, tx_q, tx_rq, tx_unsent, tx_off, tx_fin, tx_fin_sent, tx_max, tx_reset, rx_chunks, rx_off, rx_ready, rx_ready_len, rx_fin, rx_high, rx_max, rx_read, rx_reset, fin_delivered}).
 
 %% RFC 9002 / RFC 9438 CUBIC congestion, HyStart++ and RTT state (nanoseconds).
@@ -1415,29 +1414,36 @@ sn_join2(L, R) ->
         false -> sn_join3(L, M, sn_drop_min(R))
     end.
 
-%% Tree without the packets numbered in [lo, hi]; every packet of st is numbered in (bl, bh), so a subtree
-%% whose bounds lie inside the range is dropped whole. O(log n) node rebuilds per range, independent of the
-%% number of packets removed, and st itself (eq) when nothing in range is in flight.
+%% Tree without packets numbered in [lo, hi], where every packet of st is numbered in [a, b]: a subtree inside the
+%% range drops whole, so a range costs O(log n) rebuilds however many packets it removes (st itself when none).
 % local
 % -spec sn_cut(senttree(F), integer(), integer(), integer(), integer()) -> senttree(F).
-sn_cut(St, Lo, Hi, Bl, Bh) ->
+sn_cut(St, Lo, Hi, A, B) ->
     case St of
         {snnode, L, Q, R, _, _, _} -> K = qsent_pn(Q),
-        case ((al_wrap((Bl + 1)) >= Lo) andalso (al_wrap((Bh - 1)) =< Hi)) of
+        Lb = case (K > A) of
+            true -> al_wrap((K - 1));
+            false -> K
+        end,
+        Rb = case (K < B) of
+            true -> al_wrap((K + 1));
+            false -> K
+        end,
+        case ((A >= Lo) andalso (B =< Hi)) of
             true -> {sntip};
             false -> case (K < Lo) of
-                true -> R2 = sn_cut(R, Lo, Hi, K, Bh),
+                true -> R2 = sn_cut(R, Lo, Hi, Rb, B),
                 case (R2 =:= R) of
                     true -> St;
                     false -> sn_join3(L, Q, R2)
                 end;
                 false -> case (K > Hi) of
-                    true -> L2 = sn_cut(L, Lo, Hi, Bl, K),
+                    true -> L2 = sn_cut(L, Lo, Hi, A, Lb),
                     case (L2 =:= L) of
                         true -> St;
                         false -> sn_join3(L2, Q, R)
                     end;
-                    false -> sn_join2(sn_cut(L, Lo, Hi, Bl, K), sn_cut(R, Lo, Hi, K, Bh))
+                    false -> sn_join2(sn_cut(L, Lo, Hi, A, Lb), sn_cut(R, Lo, Hi, Rb, B))
                 end
             end
         end;

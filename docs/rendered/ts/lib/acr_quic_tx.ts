@@ -799,9 +799,8 @@ export namespace acr_quic_tx {
   }
 
   /**
-   * Take n > 0 bytes from position pos of head onwards, continuing into q and then into the reversed tail rq
-   * (reversed once per refill, so amortized O(1) per chunk); pieces holds earlier parts, newest first. A whole
-   * unread head chunk is passed through without a copy; an emptied queue leaves head "" and pos 0.
+   * Take n > 0 bytes from pos of head on, then from q, then from rq reversed once per refill (amortized O(1) per chunk);
+   * pieces holds earlier parts newest first. A whole unread head passes through uncopied; an emptied queue leaves "".
    */
   // local
   function txqTake(head_2: string, pos: bigint, q: readonly string[], rq: readonly string[], n: bigint, pieces: readonly string[]): TxTake {
