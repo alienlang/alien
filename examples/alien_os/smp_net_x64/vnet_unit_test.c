@@ -55,9 +55,9 @@ static void post_avail(uint8_t *ram, uint64_t avail, uint16_t slot, uint16_t hea
     memcpy(ram + avail + 4 + 2ull * (slot % QNUM), &head, 2);
     __atomic_store_n((uint16_t *)(ram + avail + 2), idx, __ATOMIC_RELEASE);
 }
-static void setup_live(Vnet *v, uint8_t *ram, int fd) {
+static void setup_live_at(Vnet *v, uint8_t *ram, uint32_t base, int fd) {
     memset(ram, 0, RAM_SZ);
-    vnet_init_dev(v, ram, RAM_SZ, fd, 0);
+    vnet_init_dev(v, ram, base, RAM_SZ, fd, 0);
     CHECK(wr(v, VM_STATUS, VNET_S_ACK) == 0, "status ACK");
     CHECK(wr(v, VM_STATUS, VNET_S_ACK | VNET_S_DRIVER) == 0, "status DRIVER");
     CHECK(wr(v, VM_DRV_FEAT_SEL, 0) == 0 && wr(v, VM_DRV_FEAT, 32) == 0, "feat lo");
@@ -65,20 +65,21 @@ static void setup_live(Vnet *v, uint8_t *ram, int fd) {
     CHECK(wr(v, VM_STATUS, VNET_S_FEAT_READY) == 0, "status FEATURES_OK");
     CHECK(rd(v, VM_STATUS) == VNET_S_FEAT_READY, "FEATURES_OK accepted");
     CHECK(wr(v, VM_QUEUE_SEL, 0) == 0 && wr(v, VM_QUEUE_NUM, QNUM) == 0, "q0 num");
-    CHECK(wr(v, VM_QUEUE_DESC, RX_DESC) == 0 && wr(v, VM_QUEUE_DRIVER, RX_AVAIL) == 0 &&
-              wr(v, VM_QUEUE_DEVICE, RX_USED) == 0 && wr(v, VM_QUEUE_READY, 1) == 0,
+    CHECK(wr(v, VM_QUEUE_DESC, base + RX_DESC) == 0 && wr(v, VM_QUEUE_DRIVER, base + RX_AVAIL) == 0 &&
+              wr(v, VM_QUEUE_DEVICE, base + RX_USED) == 0 && wr(v, VM_QUEUE_READY, 1) == 0,
           "q0 ready");
     CHECK(wr(v, VM_QUEUE_SEL, 1) == 0 && wr(v, VM_QUEUE_NUM, QNUM) == 0, "q1 num");
-    CHECK(wr(v, VM_QUEUE_DESC, TX_DESC) == 0 && wr(v, VM_QUEUE_DRIVER, TX_AVAIL) == 0 &&
-              wr(v, VM_QUEUE_DEVICE, TX_USED) == 0 && wr(v, VM_QUEUE_READY, 1) == 0,
+    CHECK(wr(v, VM_QUEUE_DESC, base + TX_DESC) == 0 && wr(v, VM_QUEUE_DRIVER, base + TX_AVAIL) == 0 &&
+              wr(v, VM_QUEUE_DEVICE, base + TX_USED) == 0 && wr(v, VM_QUEUE_READY, 1) == 0,
           "q1 ready");
     CHECK(wr(v, VM_STATUS, VNET_S_LIVE) == 0, "status DRIVER_OK");
 }
+static void setup_live(Vnet *v, uint8_t *ram, int fd) { setup_live_at(v, ram, 0, fd); }
 
 static void test_status_and_queues(uint8_t *ram, int fd) {
     Vnet v;
     memset(ram, 0, RAM_SZ);
-    vnet_init_dev(&v, ram, RAM_SZ, fd, 0);
+    vnet_init_dev(&v, ram, 0, RAM_SZ, fd, 0);
     /* Status protocol rejections. */
     CHECK(wr(&v, VM_STATUS, VNET_S_DRIVER) < 0, "DRIVER without ACK rejected");
     CHECK(wr(&v, VM_STATUS, VNET_S_DRIVER_OK) < 0, "DRIVER_OK without FEATURES_OK rejected");
@@ -95,8 +96,17 @@ static void test_status_and_queues(uint8_t *ram, int fd) {
               wr(&v, VM_QUEUE_DEVICE, RX_USED) == 0 && wr(&v, VM_QUEUE_READY, 1) < 0,
           "q0 ready before FEATURES_OK rejected");
     /* Negotiate VERSION_1 and test ring overlap / invalid QueueReady values / register locking / cursor reset. */
+    CHECK(wr(&v, VM_DRV_FEAT_SEL, 1) == 0 && wr(&v, VM_DRV_FEAT, 3) == 0, "stage proposed features");
+    CHECK(wr(&v, VM_STATUS, VNET_S_FEAT_READY) == 0 && rd(&v, VM_STATUS) == (VNET_S_ACK | VNET_S_DRIVER),
+          "unoffered features clear FEATURES_OK");
+    CHECK(wr(&v, VM_STATUS, 0) == 0 && wr(&v, VM_STATUS, VNET_S_ACK | VNET_S_DRIVER) == 0,
+          "reset after feature refusal");
     CHECK(wr(&v, VM_DRV_FEAT_SEL, 1) == 0 && wr(&v, VM_DRV_FEAT, 1) == 0, "set VERSION_1");
+    CHECK(wr(&v, VM_STATUS, VNET_S_LIVE) < 0, "FEATURES_OK and DRIVER_OK cannot be combined");
     CHECK(wr(&v, VM_STATUS, VNET_S_FEAT_READY) == 0 && rd(&v, VM_STATUS) == VNET_S_FEAT_READY, "FEATURES_OK ok");
+    CHECK(wr(&v, VM_STATUS, VNET_S_LIVE) < 0, "DRIVER_OK before queues rejected");
+    CHECK(wr(&v, VM_QUEUE_NUM, QNUM) == 0 && wr(&v, VM_QUEUE_DESC, RX_DESC) == 0 &&
+              wr(&v, VM_QUEUE_DEVICE, RX_USED) == 0, "q0 addresses after reset");
     CHECK(wr(&v, VM_DRV_FEAT_SEL, 0) == 0 && wr(&v, VM_DRV_FEAT, 32) < 0, "VM_DRV_FEAT rejected after FEATURES_OK");
     CHECK(wr(&v, VM_QUEUE_READY, 2) < 0 && wr(&v, VM_QUEUE_READY, 3) < 0, "invalid QueueReady values rejected");
     /* Overlapping desc/avail on q0 rejected. */
@@ -122,6 +132,7 @@ static void test_status_and_queues(uint8_t *ram, int fd) {
     v.q[1].used_idx = 3;
     CHECK(wr(&v, VM_QUEUE_READY, 1) == 0 && v.q[1].last_avail == 0 && v.q[1].used_idx == 0, "QueueReady=1 resets cursors");
     CHECK(wr(&v, VM_QUEUE_NOTIFY, 2) < 0, "invalid QueueNotify queue rejected");
+    pthread_mutex_destroy(&v.lock);
 }
 
 static void test_tx_backpressure(uint8_t *ram) {
@@ -162,6 +173,7 @@ static void test_tx_backpressure(uint8_t *ram) {
     atomic_store(&v.tx_pending, 1);
     CHECK(wr(&v, VM_QUEUE_SEL, 1) == 0 && wr(&v, VM_QUEUE_READY, 0) == 0 && atomic_load(&v.tx_pending) == 0,
           "QueueReady=0 on q1 clears tx_pending");
+    pthread_mutex_destroy(&v.lock);
     close(bp[0]);
     close(bp[1]);
 }
@@ -178,6 +190,7 @@ static void test_tx_descriptors(uint8_t *ram, int dev_fd, int peer_fd) {
     CHECK(wr(&v, VM_QUEUE_NOTIFY, 1) == 0 && !atomic_load(&v.broken) && v.tx_frames == 1, "valid chained TX succeeds");
     uint8_t got[128];
     CHECK(recv(peer_fd, got, sizeof got, MSG_DONTWAIT) == 60 && got[0] == 0xab && got[59] == 0xab, "chained TX bytes match");
+    pthread_mutex_destroy(&v.lock);
 
     /* Zero-length TX descriptor rejected. */
     setup_live(&v, ram, dev_fd);
@@ -185,6 +198,7 @@ static void test_tx_descriptors(uint8_t *ram, int dev_fd, int peer_fd) {
     post_avail(ram, TX_AVAIL, 0, 0, 1);
     wr(&v, VM_QUEUE_NOTIFY, 1);
     CHECK(atomic_load(&v.broken), "zero-len TX descriptor rejected");
+    pthread_mutex_destroy(&v.lock);
 
     /* Oversized TX descriptor (> 1526) rejected. */
     setup_live(&v, ram, dev_fd);
@@ -192,6 +206,7 @@ static void test_tx_descriptors(uint8_t *ram, int dev_fd, int peer_fd) {
     post_avail(ram, TX_AVAIL, 0, 0, 1);
     wr(&v, VM_QUEUE_NOTIFY, 1);
     CHECK(atomic_load(&v.broken), "oversized TX descriptor rejected");
+    pthread_mutex_destroy(&v.lock);
 
     /* Oversized chained TX (> 1526 total) rejected. */
     setup_live(&v, ram, dev_fd);
@@ -200,6 +215,7 @@ static void test_tx_descriptors(uint8_t *ram, int dev_fd, int peer_fd) {
     post_avail(ram, TX_AVAIL, 0, 0, 1);
     wr(&v, VM_QUEUE_NOTIFY, 1);
     CHECK(atomic_load(&v.broken), "oversized chained TX rejected");
+    pthread_mutex_destroy(&v.lock);
 
     /* Cyclic TX descriptor chain (self-loop and 2-node cycle) rejected. */
     setup_live(&v, ram, dev_fd);
@@ -207,6 +223,7 @@ static void test_tx_descriptors(uint8_t *ram, int dev_fd, int peer_fd) {
     post_avail(ram, TX_AVAIL, 0, 0, 1);
     wr(&v, VM_QUEUE_NOTIFY, 1);
     CHECK(atomic_load(&v.broken), "self-loop TX chain rejected");
+    pthread_mutex_destroy(&v.lock);
 
     setup_live(&v, ram, dev_fd);
     put_desc(ram, TX_DESC, 0, TX_BUF, 16, VNET_DESC_NEXT, 1);
@@ -214,6 +231,7 @@ static void test_tx_descriptors(uint8_t *ram, int dev_fd, int peer_fd) {
     post_avail(ram, TX_AVAIL, 0, 0, 1);
     wr(&v, VM_QUEUE_NOTIFY, 1);
     CHECK(atomic_load(&v.broken), "2-node cyclic TX chain rejected");
+    pthread_mutex_destroy(&v.lock);
 
     /* Invalid TX flags (WRITE, INDIRECT, reserved) rejected. */
     static const uint16_t bad_flags[] = {VNET_DESC_WRITE, 4u, 0x80u};
@@ -223,6 +241,7 @@ static void test_tx_descriptors(uint8_t *ram, int dev_fd, int peer_fd) {
         post_avail(ram, TX_AVAIL, 0, 0, 1);
         wr(&v, VM_QUEUE_NOTIFY, 1);
         CHECK(atomic_load(&v.broken), "invalid TX descriptor flags rejected");
+        pthread_mutex_destroy(&v.lock);
     }
 
     /* TX descriptor GPA out of RAM and overlapping rings rejected. */
@@ -231,12 +250,14 @@ static void test_tx_descriptors(uint8_t *ram, int dev_fd, int peer_fd) {
     post_avail(ram, TX_AVAIL, 0, 0, 1);
     wr(&v, VM_QUEUE_NOTIFY, 1);
     CHECK(atomic_load(&v.broken), "OOB TX GPA rejected");
+    pthread_mutex_destroy(&v.lock);
 
     setup_live(&v, ram, dev_fd);
     put_desc(ram, TX_DESC, 0, TX_DESC, 64, 0, 0);
     post_avail(ram, TX_AVAIL, 0, 0, 1);
     wr(&v, VM_QUEUE_NOTIFY, 1);
     CHECK(atomic_load(&v.broken), "TX overlapping ring rejected");
+    pthread_mutex_destroy(&v.lock);
 
     /* TX runt frame (< 26 bytes), non-zero virtio_net_hdr flags, and runaway avail idx rejected. */
     setup_live(&v, ram, dev_fd);
@@ -244,6 +265,7 @@ static void test_tx_descriptors(uint8_t *ram, int dev_fd, int peer_fd) {
     post_avail(ram, TX_AVAIL, 0, 0, 1);
     wr(&v, VM_QUEUE_NOTIFY, 1);
     CHECK(atomic_load(&v.broken), "runt TX frame rejected");
+    pthread_mutex_destroy(&v.lock);
 
     setup_live(&v, ram, dev_fd);
     ram[TX_BUF] = 1; /* VIRTIO_NET_HDR_F_NEEDS_CSUM unnegotiated */
@@ -251,11 +273,13 @@ static void test_tx_descriptors(uint8_t *ram, int dev_fd, int peer_fd) {
     post_avail(ram, TX_AVAIL, 0, 0, 1);
     wr(&v, VM_QUEUE_NOTIFY, 1);
     CHECK(atomic_load(&v.broken), "unnegotiated virtio_net_hdr flags rejected");
+    pthread_mutex_destroy(&v.lock);
 
     setup_live(&v, ram, dev_fd);
     post_avail(ram, TX_AVAIL, 0, 0, QNUM + 1);
     wr(&v, VM_QUEUE_NOTIFY, 1);
     CHECK(atomic_load(&v.broken), "runaway TX avail index rejected");
+    pthread_mutex_destroy(&v.lock);
 }
 
 static void test_rx_descriptors(uint8_t *ram, int dev_fd) {
@@ -268,6 +292,7 @@ static void test_rx_descriptors(uint8_t *ram, int dev_fd) {
     put_desc(ram, RX_DESC, 0, RX_BUF, 2048, VNET_DESC_WRITE, 0);
     post_avail(ram, RX_AVAIL, 0, 0, 1);
     CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 1 && !atomic_load(&v.broken), "valid RX succeeds");
+    pthread_mutex_destroy(&v.lock);
 
     /* Empty (n == 0) and oversize (> VNET_FRAME_MAX) RX frames drop explicitly (-1) without breaking or wedging. */
     uint8_t big[VNET_FRAME_MAX + 8];
@@ -283,6 +308,7 @@ static void test_rx_descriptors(uint8_t *ram, int dev_fd) {
           "oversize RX frame drops cleanly (-1)");
     CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 1 && !atomic_load(&v.broken) && v.rx_frames == 1,
           "valid RX succeeds after dropped invalid frames");
+    pthread_mutex_destroy(&v.lock);
 
     /* RX bad flags: missing WRITE, chained NEXT|WRITE, INDIRECT|WRITE, reserved bit. */
     static const uint16_t bad_rx_flags[] = {0u, VNET_DESC_WRITE | VNET_DESC_NEXT, VNET_DESC_WRITE | 4u, 0x82u};
@@ -291,6 +317,7 @@ static void test_rx_descriptors(uint8_t *ram, int dev_fd) {
         put_desc(ram, RX_DESC, 0, RX_BUF, 2048, bad_rx_flags[i], 0);
         post_avail(ram, RX_AVAIL, 0, 0, 1);
         CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 0 && atomic_load(&v.broken), "bad RX flags rejected");
+        pthread_mutex_destroy(&v.lock);
     }
 
     /* RX buffer too small, zero-len, OOB GPA, overlapping rings, bad head idx, runaway avail idx. */
@@ -298,29 +325,57 @@ static void test_rx_descriptors(uint8_t *ram, int dev_fd) {
     put_desc(ram, RX_DESC, 0, RX_BUF, VIRTIO_NET_HDR_SIZE + sizeof frame - 1, VNET_DESC_WRITE, 0);
     post_avail(ram, RX_AVAIL, 0, 0, 1);
     CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 0 && atomic_load(&v.broken), "undersized RX buffer rejected");
+    pthread_mutex_destroy(&v.lock);
 
     setup_live(&v, ram, dev_fd);
     put_desc(ram, RX_DESC, 0, RX_BUF, 0, VNET_DESC_WRITE, 0);
     post_avail(ram, RX_AVAIL, 0, 0, 1);
     CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 0 && atomic_load(&v.broken), "zero-len RX buffer rejected");
+    pthread_mutex_destroy(&v.lock);
 
     setup_live(&v, ram, dev_fd);
     put_desc(ram, RX_DESC, 0, RAM_SZ - 16, 2048, VNET_DESC_WRITE, 0);
     post_avail(ram, RX_AVAIL, 0, 0, 1);
     CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 0 && atomic_load(&v.broken), "OOB RX buffer rejected");
+    pthread_mutex_destroy(&v.lock);
 
     setup_live(&v, ram, dev_fd);
     put_desc(ram, RX_DESC, 0, RX_USED, 2048, VNET_DESC_WRITE, 0);
     post_avail(ram, RX_AVAIL, 0, 0, 1);
     CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 0 && atomic_load(&v.broken), "RX overlapping ring rejected");
+    pthread_mutex_destroy(&v.lock);
 
     setup_live(&v, ram, dev_fd);
     post_avail(ram, RX_AVAIL, 0, QNUM, 1);
     CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 0 && atomic_load(&v.broken), "RX bad head index rejected");
+    pthread_mutex_destroy(&v.lock);
 
     setup_live(&v, ram, dev_fd);
     post_avail(ram, RX_AVAIL, 0, 0, QNUM + 1);
     CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 0 && atomic_load(&v.broken), "RX runaway avail index rejected");
+    pthread_mutex_destroy(&v.lock);
+}
+
+/* Check the dedicated aperture in physical coordinates and the modulo-16-bit cursor handoff. */
+static void test_aperture_and_wrap(uint8_t *ram, int dev_fd) {
+    Vnet v;
+    setup_live_at(&v, ram, G_NET, dev_fd);
+    CHECK(vnet_gpa(&v, G_NET, RAM_SZ) == ram, "full DMA aperture");
+    CHECK(vnet_gpa(&v, G_NET + RAM_SZ - 1, 1) == ram + RAM_SZ - 1, "last DMA byte");
+    CHECK(!vnet_gpa(&v, G_NET - 1, 1) && !vnet_gpa(&v, G_NET + RAM_SZ, 1) &&
+              !vnet_gpa(&v, UINT64_MAX, 1) && !vnet_gpa(&v, G_NET + 1, UINT64_MAX),
+          "reject DMA spans outside aperture");
+    v.q[0].last_avail = v.q[0].used_idx = UINT16_MAX;
+    __atomic_store_n((uint16_t *)(ram + RX_USED + 2), UINT16_MAX, __ATOMIC_RELEASE);
+    uint8_t frame[60] = {0x55};
+    put_desc(ram, RX_DESC, 0, G_NET + RX_BUF, 2048, VNET_DESC_WRITE, 0);
+    post_avail(ram, RX_AVAIL, UINT16_MAX, 0, 0);
+    CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 1 && v.q[0].last_avail == 0 && v.q[0].used_idx == 0 &&
+              __atomic_load_n((uint16_t *)(ram + RX_USED + 2), __ATOMIC_ACQUIRE) == 0 &&
+              !memcmp(ram + RX_BUF + VIRTIO_NET_HDR_SIZE, frame, sizeof frame),
+          "RX completion crosses 16-bit wrap once");
+    CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 0, "RX wrap does not replay the descriptor");
+    pthread_mutex_destroy(&v.lock);
 }
 
 int main(void) {
@@ -331,6 +386,7 @@ int main(void) {
     test_tx_backpressure(ram);
     test_tx_descriptors(ram, sv[0], sv[1]);
     test_rx_descriptors(ram, sv[0]);
+    test_aperture_and_wrap(ram, sv[0]);
     close(sv[0]);
     close(sv[1]);
     free(ram);

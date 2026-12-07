@@ -200,6 +200,11 @@ static void w_phase_udp(Wire *w) {
     w_be16(f + 24, (uint16_t)~w_fold(w_sum(f + 14, 20, 0)));
     w_expect_drop(w, f, fn, "IPv4 non-zero fragment offset");
     fn = w_udp_frame(f, 40000, 7, pl, 16, 0);
+    w_be16(f + 20, 0x8000); /* RFC 791 reserved flag must be zero. */
+    w_be16(f + 24, 0);
+    w_be16(f + 24, (uint16_t)~w_fold(w_sum(f + 14, 20, 0)));
+    w_expect_drop(w, f, fn, "IPv4 reserved flag");
+    fn = w_udp_frame(f, 40000, 7, pl, 16, 0);
     f[23] = 6; /* TCP protocol */
     w_be16(f + 24, 0);
     w_be16(f + 24, (uint16_t)~w_fold(w_sum(f + 14, 20, 0)));
