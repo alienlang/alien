@@ -69,6 +69,15 @@ GENERATORS = {
     "rt_cuda_ann": "nvcc",
     "rt_cuda_grammar": "nvcc",
     "rt_cuda_vision_vit": "nvcc",
+    "rt_dist_twoshot_ptx": "nvcc",
+    "rt_cuda_deltanet": "nvcc",
+    "rt_cuda_mamba2": "nvcc",
+    "rt_cuda_qwen3_tp8": "nvcc",
+    "rt_cuda_deepseek_mla": "nvcc",
+    "rt_cuda_llama4": "nvcc",
+    "rt_cuda_kimi_fp8": "nvcc",
+    "rt_cuda_mla_fp8": "nvcc",
+    "rt_cuda_moe_w4_tc": "nvcc",
 }
 
 

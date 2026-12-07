@@ -745,6 +745,12 @@ typedef struct {
     /* Vision Foundation ViT kernels (rt_cuda_vision_vit.h) */
     CUmodule vitf_mod;
     CUfunction vitf_fn[32];
+    /* Gated DeltaNet & Qwen3-Next hybrid serving kernels (rt_cuda_deltanet.h) */
+    CUmodule dn_mod;
+    CUfunction dn_fn[32];
+    /* Mamba-2 SSD serving kernels (rt_cuda_mamba2.h) */
+    CUmodule m2_mod;
+    CUfunction m2_fn[16];
     /* Serving PTX modules have the same lifetime as the session's CUDA graphs. */
     CUmodule l3_mod, sv_mod;
     CUfunction l3_fn[16], sv_fn[13];
@@ -768,7 +774,7 @@ typedef struct {
     CUdeviceptr dev_ptr;
 } CudaPoolEntry;
 
-#define RT_MAX_CGRAPHS 64
+#define RT_MAX_CGRAPHS 258
 
 typedef struct {
     uint64_t first, last;
@@ -777,6 +783,8 @@ typedef struct {
 typedef struct {
     bool in_use;
     bool failed_capture;
+    bool engine_owned;
+    uint64_t last_run;
     CUstream sampling_stream; /* Captured sampling nodes use stream-local scratch. */
     int id; /* monotonic session-local graph id = serial * RT_MAX_CGRAPHS + slot */
     CUgraphExec exec;
@@ -1029,6 +1037,7 @@ typedef struct {
     struct RtCudaProfile *profile;
     bool prof_enabled;
     void *mxfp4_state; /* RtMxfp4State* (rt_cuda_mxfp4.h): native MXFP4 + sink-attn + MoE module */
+    uint64_t cgraph_clock;
     int ext_multi_depth;
     /* POSIX shared-memory SPSC RPC ring state */
     void *shm_base;

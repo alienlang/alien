@@ -228,6 +228,57 @@ static const char rt_llama3_tp4_ptx[] =
     "    st.global.u32 [%slots], %tmp;\n"
     "    ret;\n"
     "}\n"
+    /*
+     * W5 speculative verify metadata: bc = the broadcast f32 record {p, t_0 .. t_{rows-1}} (rank 0's values, exact
+     * integers). Row j is position p + j of ONE sequence (every row of the block table names the same pages):
+     * tokens[j] = t_j (clamped to the vocabulary), ctx[j] = p + j + 1, slots[j] = p + j; the scalar RoPE base pos = p.
+     * p is clamped to [0, capacity - rows], so a bad record can never write outside the paged cache. One CTA.
+     */
+    ".visible .entry alien_llama3_spec_unpack(\n"
+    "    .param .u64 bc, .param .u64 tokens, .param .u64 pos, .param .u64 ctx, .param .u64 slots,\n"
+    "    .param .u32 rows, .param .u32 capacity, .param .u32 vocab\n"
+    ") .maxntid 256, 1, 1 {\n"
+    "    .reg .u32 %b, %tmp, %rows, %capacity, %vocab, %tok;\n"
+    "    .reg .s32 %p, %hi, %st;\n"
+    "    .reg .f32 %f;\n"
+    "    .reg .u64 %bc, %tokens, %pos, %ctx, %slots, %off;\n"
+    "    .reg .pred %outside, %first;\n"
+    "    mov.u32 %b, %tid.x;\n"
+    "    ld.param.u64 %bc, [bc];\n"
+    "    ld.param.u32 %rows, [rows];\n"
+    "    ld.param.u32 %capacity, [capacity];\n"
+    "    ld.param.u32 %vocab, [vocab];\n"
+    "    ld.global.f32 %f, [%bc];\n"
+    "    cvt.rzi.s32.f32 %p, %f;\n"
+    "    sub.u32 %tmp, %capacity, %rows;\n"
+    "    mov.b32 %hi, %tmp;\n"
+    "    min.s32 %p, %p, %hi;\n"
+    "    max.s32 %p, %p, 0;\n"
+    "    setp.eq.u32 %first, %b, 0;\n"
+    "    ld.param.u64 %pos, [pos];\n"
+    "    @%first st.global.s32 [%pos], %p;\n"
+    "    setp.ge.u32 %outside, %b, %rows;\n"
+    "    @%outside ret;\n"
+    "    mul.wide.u32 %off, %b, 4;\n"
+    "    add.u64 %bc, %bc, %off;\n"
+    "    ld.global.f32 %f, [%bc+4];\n"
+    "    cvt.rzi.u32.f32 %tok, %f;\n"
+    "    sub.u32 %tmp, %vocab, 1;\n"
+    "    min.u32 %tok, %tok, %tmp;\n"
+    "    ld.param.u64 %tokens, [tokens];\n"
+    "    ld.param.u64 %ctx, [ctx];\n"
+    "    ld.param.u64 %slots, [slots];\n"
+    "    add.u64 %tokens, %tokens, %off;\n"
+    "    add.u64 %ctx, %ctx, %off;\n"
+    "    add.u64 %slots, %slots, %off;\n"
+    "    st.global.u32 [%tokens], %tok;\n"
+    "    mov.b32 %st, %b;\n"
+    "    add.s32 %st, %st, %p;\n"
+    "    st.global.s32 [%slots], %st;\n"
+    "    add.s32 %st, %st, 1;\n"
+    "    st.global.s32 [%ctx], %st;\n"
+    "    ret;\n"
+    "}\n"
     /* persist-dist C6: alien_llama3_add_rmsnorm (fused residual add + RMSNorm, one 16-byte chunk per thread) and
      * alien_llama3_qkv_split, generated from the CUDA C source in the #if 0 block below
      * (nvcc 12.8 -arch=sm_80 -ptx -O3, ".version" pinned to 7.0; ptxas sm_80 / sm_90: 0 B stack, 0 spills). */
@@ -621,54 +672,6 @@ static const char rt_llama3_tp4_ptx[] =
     "    cvt.rn.bf16.f32 %o16, %wf;\n"
     "    st.global.u16 [%pmat], %o16;\n"
     "    ret;\n"
-    "}\n"
-    /* Deterministic rank-ordered FP32 sum of [4, width] gathered BF16 slices -> [width] BF16. */
-    ".visible .entry alien_llama3_sum4_bf16(\n"
-    "    .param .u64 output, .param .u64 input, .param .u32 width\n"
-    ") .maxntid 256, 1, 1 {\n"
-    "    .reg .pred %outside;\n"
-    "    .reg .b16 %h0, %h1, %h2, %h3, %ho;\n"
-    "    .reg .b32 %col, %n, %u0, %u1, %u2, %u3;\n"
-    "    .reg .f32 %f0, %f1, %f2, %f3;\n"
-    "    .reg .b64 %src, %dst, %stride, %coff;\n"
-    "    mov.u32 %col, %ctaid.x;\n"
-    "    mov.u32 %n, %tid.x;\n"
-    "    shl.b32 %col, %col, 8;\n"
-    "    add.u32 %col, %col, %n;\n"
-    "    ld.param.u32 %n, [width];\n"
-    "    setp.ge.u32 %outside, %col, %n;\n"
-    "    @%outside ret;\n"
-    "    mul.wide.u32 %stride, %n, 2;\n"
-    "    mul.wide.u32 %coff, %col, 2;\n"
-    "    ld.param.u64 %src, [input];\n"
-    "    add.u64 %src, %src, %coff;\n"
-    "    ld.global.nc.u16 %h0, [%src];\n"
-    "    add.u64 %src, %src, %stride;\n"
-    "    ld.global.nc.u16 %h1, [%src];\n"
-    "    add.u64 %src, %src, %stride;\n"
-    "    ld.global.nc.u16 %h2, [%src];\n"
-    "    add.u64 %src, %src, %stride;\n"
-    "    ld.global.nc.u16 %h3, [%src];\n"
-    "    cvt.u32.u16 %u0, %h0;\n"
-    "    shl.b32 %u0, %u0, 16;\n"
-    "    mov.b32 %f0, %u0;\n"
-    "    cvt.u32.u16 %u1, %h1;\n"
-    "    shl.b32 %u1, %u1, 16;\n"
-    "    mov.b32 %f1, %u1;\n"
-    "    cvt.u32.u16 %u2, %h2;\n"
-    "    shl.b32 %u2, %u2, 16;\n"
-    "    mov.b32 %f2, %u2;\n"
-    "    cvt.u32.u16 %u3, %h3;\n"
-    "    shl.b32 %u3, %u3, 16;\n"
-    "    mov.b32 %f3, %u3;\n"
-    "    add.rn.f32 %f0, %f0, %f1;\n"
-    "    add.rn.f32 %f0, %f0, %f2;\n"
-    "    add.rn.f32 %f0, %f0, %f3;\n"
-    "    cvt.rn.bf16.f32 %ho, %f0;\n"
-    "    ld.param.u64 %dst, [output];\n"
-    "    add.u64 %dst, %dst, %coff;\n"
-    "    st.global.u16 [%dst], %ho;\n"
-    "    ret;\n"
     "}\n";
 
 #if 0 /* CUDA C reference source of the C6 entries above */
@@ -771,7 +774,7 @@ extern "C" __global__ void __launch_bounds__(256) alien_llama3_qkv_split(
 
 typedef struct {
     CUmodule mod;
-    CUfunction fill, embed, transpose, metadata, metadata_dev, add_rmsnorm, qkv_split, fold_gain_bf16, sum4_bf16;
+    CUfunction fill, embed, transpose, metadata, metadata_dev, add_rmsnorm, qkv_split, fold_gain_bf16, spec_unpack;
 } RtLlama3Kernels;
 
 static bool rt_llama3_kernel_error(CUresult result, const char *op, char *errcode, char *errbuf, size_t errsz) {
@@ -795,10 +798,10 @@ static bool rt_llama3_kernels_init(RtState *st, RtLlama3Kernels *ops, char *errc
     const char *const names[] = {
         "alien_llama3_fill_words", "alien_llama3_embed", "alien_llama3_transpose_logits",
         "alien_llama3_metadata", "alien_llama3_metadata_dev", "alien_llama3_add_rmsnorm", "alien_llama3_qkv_split",
-        "alien_llama3_fold_gain_bf16", "alien_llama3_sum4_bf16"
+        "alien_llama3_fold_gain_bf16", "alien_llama3_spec_unpack"
     };
     CUfunction *const functions[] = {&ops->fill, &ops->embed, &ops->transpose, &ops->metadata, &ops->metadata_dev,
-                                     &ops->add_rmsnorm, &ops->qkv_split, &ops->fold_gain_bf16, &ops->sum4_bf16};
+                                     &ops->add_rmsnorm, &ops->qkv_split, &ops->fold_gain_bf16, &ops->spec_unpack};
     for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i) {
         result = st->cu.cuModuleGetFunction(functions[i], ops->mod, names[i]);
         if (result != CUDA_SUCCESS) {
@@ -865,6 +868,22 @@ static bool rt_llama3_metadata(RtState *st, RtLlama3Kernels *ops, CUdeviceptr po
                                   errcode, errbuf, errsz);
 }
 
+/* C5 whole-step graph: the step is read from (and advanced in) the device word at step_ptr. */
+static bool rt_llama3_metadata_dev(RtState *st, RtLlama3Kernels *ops, CUdeviceptr pos,
+                                   CUdeviceptr ctx, CUdeviceptr slots, CUdeviceptr step_ptr,
+                                   unsigned batch, unsigned capacity_rounded,
+                                   char *errcode, char *errbuf, size_t errsz) {
+    if (!batch || batch > 256u || !capacity_rounded ||
+        (uint64_t)batch * capacity_rounded > INT32_MAX) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "LLAMA3 device metadata exceeds one CTA or I32 slot limits");
+        return false;
+    }
+    void *args[] = {&pos, &ctx, &slots, &step_ptr, &batch, &capacity_rounded};
+    return rt_llama3_launch_helper(st, ops->metadata_dev, "alien_llama3_metadata_dev", batch, 1u, 1u, args,
+                                  errcode, errbuf, errsz);
+}
+
 /* C6: y = RMSNorm(x (+ r)) * w with xsum = x + r (r, xsum optional), bf16, one CTA per row. Requires D % 256 == 0 and
  * D <= 8192 (one 16-byte chunk per thread, whole warps) and 16-byte aligned rows. */
 static bool rt_llama3_add_rmsnorm(RtState *st, RtLlama3Kernels *ops, CUdeviceptr x, CUdeviceptr r, CUdeviceptr w,
@@ -909,12 +928,18 @@ static bool rt_llama3_fold_gain_bf16(RtState *st, RtLlama3Kernels *ops, CUdevice
                                    errcode, errbuf, errsz);
 }
 
-/* Rank-ordered FP32 sum of [4, width] gathered BF16 rank slices into [width] BF16 (one final round). */
-static bool rt_llama3_sum4_bf16(RtState *st, RtLlama3Kernels *ops, CUdeviceptr out, CUdeviceptr in,
-                                unsigned width, char *errcode, char *errbuf, size_t errsz) {
-    void *args[] = {&out, &in, &width};
-    return rt_llama3_launch_helper(st, ops->sum4_bf16, "alien_llama3_sum4_bf16", width, 1u, 1u, args,
-                                   errcode, errbuf, errsz);
+/* W5: speculative verify metadata from the broadcast record bc = {p, t_0 .. t_{rows-1}} (see the PTX comment). */
+static bool rt_llama3_spec_unpack(RtState *st, RtLlama3Kernels *ops, CUdeviceptr bc, CUdeviceptr tokens, CUdeviceptr pos,
+                                  CUdeviceptr ctx, CUdeviceptr slots, unsigned rows, unsigned capacity, unsigned vocab,
+                                  char *errcode, char *errbuf, size_t errsz) {
+    if (!rows || rows > 256u || rows > capacity || capacity > INT32_MAX || !vocab) {
+        strcpy(errcode, "ERR_INVALID_ARG");
+        snprintf(errbuf, errsz, "LLAMA3 speculative metadata exceeds one CTA or the cache");
+        return false;
+    }
+    void *args[] = {&bc, &tokens, &pos, &ctx, &slots, &rows, &capacity, &vocab};
+    return rt_llama3_launch_helper(st, ops->spec_unpack, "alien_llama3_spec_unpack", rows, 1u, 1u, args,
+                                  errcode, errbuf, errsz);
 }
 
 #endif /* ALIEN_ML_RT_CUDA_LLAMA3_TP4_KERNELS_H */

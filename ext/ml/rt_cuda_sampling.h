@@ -2945,7 +2945,7 @@ static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, CU
                               char *errcode, char *errbuf, size_t errsz) {
     size_t need = SMP_WS_DYN + dyn;
     int gid = st->cu.capturing_gid;
-    if (st->cu.is_capturing && (gid <= 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].cap_seq))
+    if (st->cu.is_capturing && gid != 0 && (gid < 0 || gid >= RT_MAX_CGRAPHS || !st->cgraphs[gid].cap_seq))
         return rt_smp_fail(errcode, "ERR_INVALID_ARG", errbuf, errsz, "sampling requires a managed CUDA Graph capture");
     /* Free retired buffers only after their last graph and all queued eager uses have finished. */
     if (!st->cu.is_capturing) {
@@ -2978,10 +2978,12 @@ static bool rt_smp_ws_reserve(RtState *st, RtCudaSamplingCtx *cx, size_t dyn, CU
     if (w && w->ws_bytes >= need) {
         if (st->cu.is_capturing) {
             w->captured = true; /* the graph now bakes in w->ws */
-            RtCudaGraph *cg = &st->cgraphs[gid];
-            cg->sampling_stream = st->cu.stream;
-            if (!w->uses.first) w->uses.first = cg->cap_seq;
-            w->uses.last = cg->cap_seq;
+            if (gid > 0 && gid < RT_MAX_CGRAPHS) {
+                RtCudaGraph *cg = &st->cgraphs[gid];
+                cg->sampling_stream = st->cu.stream;
+                if (!w->uses.first) w->uses.first = cg->cap_seq;
+                w->uses.last = cg->cap_seq;
+            }
         }
         *ws_out = w->ws;
         return true;

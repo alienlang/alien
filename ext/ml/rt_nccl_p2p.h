@@ -74,6 +74,7 @@ typedef struct {
     ncclResult_t (*ncclGetVersion)(int *);
     bool cu_tried;
     CUresult (*cuStreamQuery)(CUstream);
+    CUresult (*cuEventQuery)(CUevent);
     CUresult (*cuStreamWaitEvent)(CUstream, CUevent, unsigned int);
     CUresult (*cuDeviceCanAccessPeer)(int *, CUdevice, CUdevice);
     CUresult (*cuDeviceGetP2PAttribute)(int *, int, CUdevice, CUdevice);
@@ -1152,6 +1153,8 @@ static void rt_nccl_p2p_resolve(RtState *st) {
         g_nccl_p2p.cu_tried = true;
         void *sym = dlsym(st->cu.dl_handle, "cuStreamQuery");
         if (sym) memcpy(&g_nccl_p2p.cuStreamQuery, &sym, sizeof(sym));
+        sym = dlsym(st->cu.dl_handle, "cuEventQuery");
+        if (sym) memcpy(&g_nccl_p2p.cuEventQuery, &sym, sizeof(sym));
         sym = dlsym(st->cu.dl_handle, "cuStreamWaitEvent");
         if (sym) memcpy(&g_nccl_p2p.cuStreamWaitEvent, &sym, sizeof(sym));
         sym = dlsym(st->cu.dl_handle, "cuDeviceCanAccessPeer");
@@ -2958,6 +2961,18 @@ static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, char **toks, 
         snprintf(payload, payload_sz, "0");
         return 1;
     }
+    if (strcmp(verb, "DIST_FAULT") == 0) {
+        int kind = RT_DIST_FAULT_NONE, frank = -1;
+        if (ntoks != 4 || !rt_dist_fault_parse(toks[3], &kind, &frank)) {
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "DIST_FAULT expects valid fault spec");
+            return -1;
+        }
+        g_dist_fault.armed_kind = kind;
+        g_dist_fault.armed_rank = frank;
+        snprintf(payload, payload_sz, "armed=%s", toks[3]);
+        return 1;
+    }
     if (strcmp(verb, "DIST_PG_INFO") == 0) {
         if (ntoks != 4 || !rt_parse_int(toks[3], &pg_id)) {
             strcpy(errcode, "ERR_PARSE");
@@ -2973,9 +2988,11 @@ static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, char **toks, 
         rt_nccl_p2p_resolve(st);
         int live = 0;
         for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) live += g_dist_groups[i].active ? 1 : 0;
-        snprintf(payload, payload_sz, "rank=%d world=%d backend=%s aborted=%d nccl_version=%d p2p=%d live_groups=%d",
-                 pg->rank, pg->world_size, pg->is_nccl ? "nccl" : "tcp", pg->aborted ? 1 : 0,
-                 g_nccl_p2p.version, g_nccl_p2p.p2p_ok ? 1 : 0, live);
+        char osb[256] = {0};
+        rt_os_pg_info(st, pg, osb, sizeof(osb));
+        snprintf(payload, payload_sz, "rank=%d world=%d backend=%s aborted=%d nccl_version=%d p2p=%d live_groups=%d"
+                 " graph_ok=%u%s", pg->rank, pg->world_size, pg->is_nccl ? "nccl" : "tcp", pg->aborted ? 1 : 0,
+                 g_nccl_p2p.version, g_nccl_p2p.p2p_ok ? 1 : 0, live, pg->fx_graph_ok, osb);
         return 1;
     }
     return 0;
