@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 72 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 78 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 package alien
 
@@ -167,6 +167,33 @@ func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alNarrow[T any](x any) T {
+	var zero T
+	if x == nil { return zero }
+	if v, ok := x.(T); ok { return v }
+	switch any(zero).(type) {
+	case int64:
+		if n, ok := x.(int); ok { return any(int64(n)).(T) }
+		if p, ok := x.(*int64); ok && p != nil { return any(*p).(T) }
+	case *int64:
+		switch n := x.(type) {
+		case int64: return any(&n).(T)
+		case int: v := int64(n); return any(&v).(T)
+		}
+	case *string:
+		if s, ok := x.(string); ok { return any(&s).(T) }
+	case *bool:
+		if b, ok := x.(bool); ok { return any(&b).(T) }
+	case *float64:
+		if f, ok := x.(float64); ok { return any(&f).(T) }
+	}
+	return x.(T)
+}
+func alSliceHeadOpt[T any](xs []T) *T {
+	if len(xs) == 0 { return nil }
+	v := xs[0]
+	return &v
+}
 
 // Two dump forms in one file: the first verifies, the second (never checked before) violates Rule P1.
 func xavAirTrailingFormCase() []any {
@@ -1218,6 +1245,7 @@ func xavAirMirPosGroup02() []any {
 						[]any{7, 2237},
 					},
 				},
+				[]any{"xfn_lam_0", 0, 80, true, []any{[]any{0, "xfn_lam_0"}, []any{4, 0, 7}, []any{21}}},
 			},
 		}),
 		xavAmirPos(
@@ -2070,8 +2098,10 @@ func xavAirMirPosGroup04() []any {
 			[]any{18, 3},
 			[]any{20, 7},
 			[]any{12, 4, 64},
-			[]any{4, 0, 1000},
+			[]any{70, 0, 328},
+			[]any{12, 0, 1000},
 			[]any{71, 328, 0},
+			[]any{5, "l", ".Lr65t08"},
 			[]any{70, 1, 328},
 			[]any{35, 1, 3},
 			[]any{34, 1, 3},
@@ -2082,6 +2112,9 @@ func xavAirMirPosGroup04() []any {
 			[]any{1, 4, 5},
 			[]any{19, 5},
 			[]any{21},
+			[]any{0, ".Lr65t08"},
+			[]any{9, "rt_sandbox_fuel_err"},
+			[]any{75},
 		),
 		xavAmirPos(
 			"air-mir-pos-r65-t12-tcb-imm",
@@ -2097,8 +2130,8 @@ func xavAirMirPosGroup04() []any {
 			[]any{12, 4, 64},
 			[]any{70, 2, 0},
 			[]any{4, 0, 1000},
-			[]any{3, 2, 328, 0},
-			[]any{2, 1, 2, 328},
+			[]any{3, 2, 216, 0},
+			[]any{2, 1, 2, 216},
 			[]any{35, 1, 3},
 			[]any{34, 1, 3},
 			[]any{1, 3, 1},
@@ -2123,7 +2156,7 @@ func xavAirMirPosGroup04() []any {
 			[]any{12, 4, 64},
 			[]any{70, 2, 0},
 			[]any{4, 1, 1000},
-			[]any{73, 2, 328, 1},
+			[]any{73, 2, 216, 1},
 			[]any{35, 1, 3},
 			[]any{34, 1, 3},
 			[]any{1, 3, 1},
@@ -2174,8 +2207,8 @@ func xavAirMirPosGroup04() []any {
 			[]any{70, 2, 0},
 			[]any{4, 0, 1000},
 			[]any{79, 0, 0},
-			[]any{96, 2, 328, 0},
-			[]any{70, 1, 328},
+			[]any{96, 2, 216, 0},
+			[]any{70, 1, 216},
 			[]any{35, 1, 3},
 			[]any{34, 1, 3},
 			[]any{1, 3, 1},
@@ -2200,7 +2233,7 @@ func xavAirMirPosGroup04() []any {
 			[]any{12, 4, 64},
 			[]any{70, 2, 0},
 			[]any{2, 0, 5, 8},
-			[]any{71, 328, 0},
+			[]any{3, 2, 216, 0},
 			[]any{95, 0, 2, 32},
 			[]any{80, 1, 0},
 			[]any{35, 1, 3},
@@ -2532,9 +2565,10 @@ func xavAirMirPosGroup05() []any {
 	}
 }
 
-// Positive group 04 (W7-4): the compiler sandbox fuel ticks and the closure call shapes the x86-64 closure CFI admits.
+// Positive group 08 (W7-4; once a second definition of group 04, which silently replaced the R65..R73 group above): the
+// compiler sandbox fuel ticks and the closure call shapes the x86-64 closure CFI admits.
 // local
-func xavAirMirPosGroup04() []any {
+func xavAirMirPosGroup08() []any {
 	return []any{
 		xavAmirPos(
 			"air-mir-pos-w7-fuel-entry-tick",
@@ -3113,6 +3147,184 @@ func xavAirMirPosGroup07() []any {
 	}
 }
 
+// Positive group 09 (W8-7): static closure records of functions that never read r10 (called through their code word,
+// handed to a dispatcher or another function, a lambda that calls another closure), a capturing lambda reached only
+// through its heap closure, and the exported record of another unit (Tier A trusts that unit's own verification).
+// local
+func xavAirMirPosGroup09() []any {
+	return []any{
+		alCons("air-mir-pos-w87-sclo-codeword-call", []any{
+			alSym("xa-air-mir-dump"),
+			"pos",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn_w87p_1",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_w87p_1"},
+						[]any{15, 7, "xclo_lam_t_8721"},
+						[]any{11, 7, 4},
+						[]any{14, 11, 7, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lw87x"},
+						[]any{1, 10, 7},
+						[]any{2, 11, 10, 4},
+						[]any{60, 11},
+						[]any{0, ".Lw87x"},
+						[]any{21},
+					},
+				},
+				[]any{"xfn_lam_8721", 0, 80, true, []any{[]any{0, "xfn_lam_8721"}, []any{1, 0, 7}, []any{21}}},
+			},
+		}),
+		alCons("air-mir-pos-w87-sclo-callclo", []any{
+			alSym("xa-air-mir-dump"),
+			"pos",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn_w87p_2",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_w87p_2"},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 8},
+						[]any{15, 7, "xclo_lam_f9_8722"},
+						[]any{11, 7, 4},
+						[]any{4, 6, 0},
+						[]any{4, 2, 0},
+						[]any{9, "rt_call_clo"},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				},
+				[]any{"xfn_lam_8722", 0, 80, true, []any{[]any{0, "xfn_lam_8722"}, []any{4, 0, 8}, []any{21}}},
+			},
+		}),
+		alCons("air-mir-pos-w87-sclo-lambda-calls-closure", []any{
+			alSym("xa-air-mir-dump"),
+			"pos",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn_w87p_3",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_w87p_3"},
+						[]any{15, 7, "xclo_lam_t_8724"},
+						[]any{11, 7, 4},
+						[]any{7, "xfn_w87p_3b"},
+					},
+				},
+				[]any{
+					"xfn_w87p_3b",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_w87p_3b"},
+						[]any{14, 11, 7, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lw87x"},
+						[]any{1, 10, 7},
+						[]any{2, 11, 10, 4},
+						[]any{60, 11},
+						[]any{0, ".Lw87x"},
+						[]any{21},
+					},
+				},
+				[]any{
+					"xfn_lam_8724",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_lam_8724"},
+						[]any{14, 11, 7, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lw87y"},
+						[]any{1, 10, 7},
+						[]any{2, 11, 10, 4},
+						[]any{60, 11},
+						[]any{0, ".Lw87y"},
+						[]any{21},
+					},
+				},
+			},
+		}),
+		alCons("air-mir-pos-w87-sclo-heap-capturing-sibling", []any{
+			alSym("xa-air-mir-dump"),
+			"pos",
+			nil,
+			nil,
+			[]any{
+				[]any{
+					"xfn_w87p_4",
+					0,
+					80,
+					true,
+					[]any{
+						[]any{0, "xfn_w87p_4"},
+						[]any{18, 5},
+						[]any{1, 5, 4},
+						[]any{20, 0},
+						[]any{12, 4, 8},
+						[]any{15, 7, "xfn_lam_8725"},
+						[]any{4, 6, 8},
+						[]any{4, 2, 8},
+						[]any{4, 1, 7},
+						[]any{9, "rt_alloc_clo"},
+						[]any{14, 11, 0, -4},
+						[]any{13, 11, 7},
+						[]any{5, "ne", ".Lw87x"},
+						[]any{1, 10, 0},
+						[]any{4, 7, 8},
+						[]any{2, 11, 10, 4},
+						[]any{59, 11},
+						[]any{15, 7, "xclo_lam_t_8726"},
+						[]any{11, 7, 4},
+						[]any{0, ".Lw87x"},
+						[]any{1, 4, 5},
+						[]any{19, 5},
+						[]any{21},
+					},
+				},
+				[]any{
+					"xfn_lam_8725",
+					0,
+					80,
+					true,
+					[]any{[]any{0, "xfn_lam_8725"}, []any{2, 0, 10, 36}, []any{21}},
+				},
+				[]any{"xfn_lam_8726", 0, 80, true, []any{[]any{0, "xfn_lam_8726"}, []any{1, 0, 7}, []any{21}}},
+			},
+		}),
+		xavAmirPos(
+			"air-mir-pos-w87-sclo-cross-unit-export",
+			"xfn_w87p_5",
+			0,
+			true,
+			[]any{0, "xfn_w87p_5"},
+			[]any{15, 0, "xclo:w87ext"},
+			[]any{11, 0, 4},
+			[]any{21},
+		),
+	}
+}
+
 // Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
 // --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
 func xavAirMirPositiveTests() any {
@@ -3125,6 +3337,8 @@ func xavAirMirPositiveTests() any {
 			xavAirMirPosGroup05(),
 			xavAirMirPosGroup06(),
 			xavAirMirPosGroup07(),
+			xavAirMirPosGroup08(),
+			xavAirMirPosGroup09(),
 		},
 		nil,
 	)
@@ -4208,6 +4422,34 @@ func xavAirNegExpectedGroup13() XaiStrPairList {
 	}
 }
 
+// Expected rejection reasons of the W8-7 negative group 46 (static closure records never reach a closure body that
+// reads captured slots) and of the mv-count twins of the R65/R67 thread-context round trips (xa_ir_verify_r2_03.aln).
+// local
+func xavAirNegExpectedGroup14() XaiStrPairList {
+	return []any{
+		alCons("air-mir-neg-w87-sclo-codeword-call", "xfn_w87c_1@1: static closure record xclo_lam_t_8701 materialized for xfn_lam_8701, which reads r10 as its closure environment (its captured slots lie past the 0-capture static record)"),
+		alCons("air-mir-neg-w87-sclo-callclo", "xfn_w87c_2@5: static closure record xclo_lam_f3_8702 materialized for xfn_lam_8702, which reads r10 as its closure environment (its captured slots lie past the 0-capture static record)"),
+		alCons("air-mir-neg-w87-sclo-pass-value", "xfn_w87c_3@1: static closure record xclo_lam_t_8703 materialized for xfn_lam_8703, which reads r10 as its closure environment (its captured slots lie past the 0-capture static record)"),
+		alCons("air-mir-neg-w87-sclo-direct-env", "xfn_w87c_4@6: function xfn_lam_8704 reads r10 as its closure environment but is entered with a static closure record in r10 (no captured slots)"),
+		alCons("air-mir-neg-w87-sclo-back-edge", "xfn_lam_8705@9: jump back to the entry of a function that reads r10 as its closure environment with an r10 that is not a guarded closure (or is a static closure record)"),
+		alCons("air-mir-neg-w87-sclo-tailguard-entry", "xfn_w87c_6@8: function xfn_lam_8706 reads r10 as its closure environment but is entered with a static closure record in r10 (no captured slots)"),
+		alCons("air-mir-neg-w87-sclo-spill-env", "xfn_w87c_7@12: function xfn_lam_8707 reads r10 as its closure environment but is entered with a static closure record in r10 (no captured slots)"),
+		alCons("air-mir-neg-w87-sclo-cmov-env", "xfn_w87c_8@9: function xfn_lam_8708 reads r10 as its closure environment but is entered with a static closure record in r10 (no captured slots)"),
+		alCons("air-mir-neg-w87-sclo-undefined", "xfn_w87c_9@1: static closure record xclo_lam_t_8709 of a function this dump does not define"),
+		alCons("air-mir-neg-w87-sclo-toplevel-reader", "xfn_w87c_10@1: static closure record xclo_w87c_10r materialized for xfn_w87c_10r, which reads r10 as its closure environment (its captured slots lie past the 0-capture static record)"),
+		alCons("air-mir-neg-w87-sclo-objpfx-lambda", "xfn_w87c_11@1: static closure record o5a1_xclo_lam_f2_8711 of a function this dump does not define"),
+		alCons("air-mir-neg-w87-sclo-forwarding-reader", "xfn_w87c_12@1: static closure record xclo_lam_t_8712 materialized for xfn_lam_8712, which reads r10 as its closure environment (its captured slots lie past the 0-capture static record)"),
+		alCons("air-mir-neg-w87-tcb-mvcnt-store-reload", "xfn_w87t_975@14: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-w87-gs-mvcnt-store-tcb-reload", "xfn_w87t_976@14: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-w87-tcb-mvcnt-xadd72-gs-reload", "xfn_w87t_977@14: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-w87-tcb-mvcnt-xchg73-gs-reload", "xfn_w87t_978@14: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-w87-tcb-mvcnt-cmpxchg74-gs-reload", "xfn_w87t_979@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-w87-xmm-st96-tcb-mvcnt-reload", "xfn_w87t_980@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-w87-xmm-st115-tcb-mvcnt-reload", "xfn_w87t_981@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
+		alCons("air-mir-neg-w87-tcb-mvcnt-xmm95-movq", "xfn_w87t_982@15: R1 violation: raw unboxed value in callee-saved GC root reg"),
+	}
+}
+
 // Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 // case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 func xavAirNegExpected() XaiStrPairList {
@@ -4226,6 +4468,7 @@ func xavAirNegExpected() XaiStrPairList {
 			xavAirNegExpectedGroup11(),
 			xavAirNegExpectedGroup12(),
 			xavAirNegExpectedGroup13(),
+			xavAirNegExpectedGroup14(),
 		},
 		nil,
 	)
@@ -4438,6 +4681,102 @@ func xavStShapeErrors(rtTbls []any) *string {
 	}
 }
 
+// Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
+// defined twice under one name silently runs only its later definition, which this count (and the expected-reason
+// check of xav-st-suite-integrity-err) turns into a self-test failure.
+// local
+func xavAirMirPosCount() int64 {
+	return 108
+}
+
+// First string of `xs` already in `seen` (a repeated fixture name), or nil.
+// local
+func xavStFirstDup(xs []any, seen XaiStrSet) *string {
+	if (xs == nil) {
+		return nil
+	} else if alHas(seen, alHead(xs)) {
+		return alSliceHeadOpt(xs)
+	} else {
+		return xavStFirstDup(alTail(xs), alPut(seen, alHead(xs), true))
+	}
+}
+
+// First expected rejection reason of `exp` whose case name is not in `names`, or nil.
+// local
+func xavStFirstOrphan(exp XaiStrPairList, names XaiStrSet) *string {
+	if (exp == nil) {
+		return nil
+	} else if alHas(names, alHead(alHead(exp))) {
+		return xavStFirstOrphan(alTail(exp), names)
+	} else {
+		return alHead(alHead(exp))
+	}
+}
+
+// Fixture-suite integrity of the x86-64 MIR self-test, "" when intact: negative (`negs`, `extras`) and positive
+// (`poss`) case names are unique, every expected rejection reason (xav-air-neg-expected) is recorded once and names a
+// negative case, and the positive suite holds exactly xav-air-mir-pos-count cases (a shadowed or dropped group fails).
+// local
+func xavStSuiteIntegrityErr(negs []any, extras []any, poss []any) string {
+	nnames := xavListFold(
+		func(acc []any, c any) []any {
+			return alCons(alHead(c), acc)
+		},
+		xavListFold(
+			func(acc []any, r any) []any {
+				return alCons(nth(0, r), acc)
+			},
+			nil,
+			extras,
+		),
+		negs,
+	)
+	pnames := xavListFold(
+		func(acc []any, c any) []any {
+			return alCons(alHead(c), acc)
+		},
+		nil,
+		poss,
+	)
+	exp := xavAirNegExpected()
+	nd := xavStFirstDup(nnames, map[any]any{})
+	pd := xavStFirstDup(pnames, map[any]any{})
+	ed := xavStFirstDup(
+		xavListFold(
+			func(acc []any, e any) []any {
+				return alCons(alHead(e), acc)
+			},
+			nil,
+			exp,
+		),
+		map[any]any{},
+	)
+	orphan := xavStFirstOrphan(
+		exp,
+		xavListFold(
+			func(acc XaiStrSet, n any) XaiStrSet {
+				return alNarrow[XaiStrSet](alPut(acc, n, true))
+			},
+			map[any]any{},
+			nnames,
+		),
+	)
+	np := xavListLen(poss)
+	if (!(nd == nil)) {
+		return alCat("self-test suite integrity: negative case name defined twice: ", nd)
+	} else if (!(pd == nil)) {
+		return alCat("self-test suite integrity: positive case name defined twice: ", pd)
+	} else if (!(ed == nil)) {
+		return alCat("self-test suite integrity: expected rejection reason recorded twice: ", ed)
+	} else if (!(orphan == nil)) {
+		return alCat("self-test suite integrity: expected rejection reason for a negative case that never runs: ", orphan, " (a shadowed or dropped fixture group?)")
+	} else if (!(np == xavAirMirPosCount())) {
+		return alCat("self-test suite integrity: ", alStr(np), " positive MIR fixtures run, xav-air-mir-pos-count expects ", alStr(xavAirMirPosCount()), " (a shadowed or dropped fixture group?)")
+	} else {
+		return ""
+	}
+}
+
 // Execute one parallel self-test work unit (`'air`, `'air-o2`, `'gcd`, `'sh`, `'enc`, or `'neg-air`: the fault
 // injections, then the positive MIR fixtures and module-shape checks) using shared runtime tables.
 // !caps: (!fs !exec !try)
@@ -4488,10 +4827,13 @@ func xavStRunOneRaw(job any, comp string, td string, rtTbls []any, verbose any) 
 				return []any{nil, ncnt2, total, logs2, err2}
 			} else {
 				shapeError := xavStShapeErrors(rtTbls)
+				poss := xavAirMirPositiveTests()
 				if (!(shapeError == nil)) {
 					return []any{nil, ncnt2, total, logs2, shapeError}
+				} else if (!(alEqual(xavStSuiteIntegrityErr(negs, extras, poss), ""))) {
+					return []any{nil, ncnt2, total, logs2, xavStSuiteIntegrityErr(negs, extras, poss)}
 				} else {
-					pok, plogs, perr := xavRunAirPosRtLoop(xavAirMirPositiveTests(), rtTbls, verbose, nil)
+					pok, plogs, perr := xavRunAirPosRtLoop(poss, rtTbls, verbose, nil)
 					return []any{pok, ncnt2, total, xavAppendFast(logs2, plogs), perr}
 				}
 			}

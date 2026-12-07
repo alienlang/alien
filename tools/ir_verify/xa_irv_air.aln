@@ -495,19 +495,17 @@
            (cur (get-or preds-m sb nil)))
       (xav-air-add-preds (cdr sids) from-b (put preds-m sb (cons from-b cur))))))
 
-;; Remove keys absent from the other dominator set, reusing unchanged trie nodes.
-(def xav-air-inter-keys ((ks xai-int-list) (b xai-int-set) (acc xai-int-set)) -> xai-int-set
-  (if (null ks)
-    acc
-    (let ((key (car ks)))
-      (xav-air-inter-keys (cdr ks) b (if (has b key) acc (del acc key))))))
+;; `small` minus the keys absent from the other dominator set `big`, reusing unchanged trie nodes: an unordered
+;; zero-allocation traversal (map-fold), since a set intersection does not depend on the visiting order.
+(def- xav-air-inter-set ((small xai-int-set) (big xai-int-set)) -> xai-int-set
+  (map-fold (lambda ((acc xai-int-set) (k i64) _v) -> xai-int-set (if (has big k) acc (del acc k))) small small))
 
 ;; Intersect the smaller dominator set with the larger one without rebuilding it.
 (def xav-air-map-inter ((a xai-int-set) (b xai-int-set)) -> xai-int-set
   (cond
     ((eq a b) a)
-    ((fx<= (map-len a) (map-len b)) (xav-air-inter-keys (map-keys a) b a))
-    (t (xav-air-inter-keys (map-keys b) a b))))
+    ((fx<= (map-len a) (map-len b)) (xav-air-inter-set a b))
+    (t (xav-air-inter-set b a))))
 
 ;; Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks.
 (def xav-air-init-dom-loop ((rblks xai-int-list) (all-reach xai-int-set) (dom-m xai-dom-map)) -> xai-dom-map
@@ -880,12 +878,11 @@
 (def xav-air-index-blks-m ((blks list) (m xai-inst-map)) -> xai-inst-map
   (if (null blks) m (xav-air-index-blks-m (cdr blks) (put m (nth 0 (car blks)) (car blks)))))
 
-;; Count the SSA values declared `ptr`. The P1 merge only unions the live, poisoned and untagged sets (all ptr
-;; names), so each block's in-state grows at most 3x this many times: the worklist budget scales with it.
-(def xav-air-count-ptr-vals ((ks xai-str-list) (val-ty xai-str-str-map) (acc i64)) -> i64
-  (if (null ks)
-    acc
-    (xav-air-count-ptr-vals (cdr ks) val-ty (if (equal (get-or val-ty (car ks) nil) "ptr") (fx+ acc 1) acc))))
+;; Count the SSA values declared `ptr` (an unordered map-fold: a count needs no sorted key list). The P1 merge only
+;; unions the live, poisoned and untagged sets (all ptr names), so each block's in-state grows at most 3x this many
+;; times: the worklist budget scales with it.
+(def xav-air-count-ptr-vals ((val-ty xai-str-str-map)) -> i64
+  (map-fold (lambda ((acc i64) _k v) -> i64 (if (equal v "ptr") (fx+ acc 1) acc)) 0 val-ty))
 
 ;;; ---- AIR type discipline behind Rule P1 ----
 ;;; The P1 dataflow trusts every SSA value's declared type, so this independent pass mirrors the per-op typing of
@@ -2106,7 +2103,7 @@
                                                   (e-defd (xav-air-p1-add-param-ptrs fparams (map)))
                                                   (in0 (put (map) 0 (list e-defd (map) (map))))
                                                   (p1-steps (xav-air-p1-step-bound (xav-list-len blks)
-                                                              (xav-air-count-ptr-vals (map-keys val-ty) val-ty 0)))
+                                                              (xav-air-count-ptr-vals val-ty)))
                                                   (p1-err (xav-air-p1-wl-loop (list 0) blk-m b2i fn-eff-map in0 fn-name p1-steps)))
                                              (if (not (null p1-err))
                                                (values nil p1-err)

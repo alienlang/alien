@@ -10646,7 +10646,9 @@ xav_air_negative_tests() ->
             xav_air_negative_tests_r75_low2(),
             xav_air_neg_group_43(),
             xav_air_neg_group_44(),
-            xav_air_neg_group_45()
+            xav_air_neg_group_45(),
+            xav_air_neg_group_46(),
+            xav_air_negative_tests_r67_tc216()
         ],
         nil
     ).

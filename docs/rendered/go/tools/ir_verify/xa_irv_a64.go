@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 153 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 154 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3488,16 +3488,25 @@ func xavA64CloDispOkP(k int64, st []any) bool {
 	}
 }
 
+// True when x9 of `st` is a guarded closure that is no static closure record: no static-label-address taint (sa-m),
+// which every `adr-lbl` / `adr-lbl-add` result carries, so a 40-byte record without captured slots never becomes the
+// environment of a function that reads x9 (xav-sclo-err).
+// local
+func xavA64EnvX9OkP(st []any) bool {
+	return ((!((alAt(st, 11) & 512) == 0)) && ((alAt(st, 25) & 512) == 0))
+}
+
 // Check a direct call or tail branch to a runtime routine that transfers to a register-supplied closure or code address
 // (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
-// rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry.
+// rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry; a
+// function that reads x9 on entry needs a guarded closure in x9 that is no static closure record.
 // local
 func xavA64SinkErr(tgt any, st []any, fnEntries XaiStrSet, fnName string, idx int64) string {
 	consts := alAt(st, 13)
 	if (!stringp(tgt)) {
 		return ""
-	} else if (alTruthy(xavA64EnvFnP(tgt, fnEntries)) && ((alAt(st, 11) & xavBit(9)) == 0)) {
-		return alCat(fnName, "@", alStr(idx), ": function ", tgt, " reads x9 as its closure environment but is entered with an x9 that is not a guarded closure")
+	} else if ((!alTruthy(xavA64EnvX9OkP(st))) && alTruthy(xavA64EnvFnP(tgt, fnEntries))) {
+		return alCat(fnName, "@", alStr(idx), ": function ", tgt, " reads x9 as its closure environment but is entered with ", func() any { if ((alAt(st, 11) & xavBit(9)) == 0) { return "an x9 that is not a guarded closure" }; return "a static closure record in x9 (no captured slots)" }())
 	} else if (xavA64CloDispKind(tgt) > 0) {
 		if alTruthy(xavA64CloDispOkP(xavA64CloDispKind(tgt), st)) {
 			return ""
@@ -3522,7 +3531,7 @@ func xavA64SinkErr(tgt any, st []any, fnEntries XaiStrSet, fnName string, idx in
 				(!((alAt(st, 11) & xavBit(9)) == 0)) &&
 				alTruthy(xavA64EnvWrP(st, 10))) ||
 			(m10 == xavA64FnEntryMark()) ||
-			((m10 == xavA64EnvEntryMark()) && (!((alAt(st, 11) & xavBit(9)) == 0))) ||
+			((m10 == xavA64EnvEntryMark()) && alTruthy(xavA64EnvX9OkP(st))) ||
 			((m10 == xavA64DispMark(1)) && alTruthy(xavA64CloDispOkP(1, st))) ||
 			((m10 == xavA64DispMark(2)) && alTruthy(xavA64CloDispOkP(2, st)))) {
 			return ""
@@ -4524,12 +4533,13 @@ func xavA64PushEdges(edges []any, inMap map[int64][]any, wl []any, fnName string
 	}
 }
 
-// True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9.
+// True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9 that is no
+// static closure record (xav-a64-env-x9-ok-p).
 // local
 func xavA64EntryEdgesBadP(edges []any) bool {
 	if (edges == nil) {
 		return nil
-	} else if ((alHead(alHead(edges)) == 0) && ((alAt(alTail(alHead(edges)), 11) & xavBit(9)) == 0)) {
+	} else if ((alHead(alHead(edges)) == 0) && (!alTruthy(xavA64EnvX9OkP(alTail(alHead(edges)))))) {
 		return true
 	} else {
 		return xavA64EntryEdgesBadP(alTail(edges))
@@ -4542,7 +4552,7 @@ func xavA64EntryEdgesBadP(edges []any) bool {
 // local
 func xavA64PushEdgesEnv(edges []any, inMap map[int64][]any, wl []any, fnName string, fnEntries XaiStrSet, i int64) (bool, map[int64][]any, []any, string) {
 	if (alTruthy(xavA64EntryEdgesBadP(edges)) && alTruthy(xavA64EnvFnP(fnName, fnEntries))) {
-		return nil, inMap, nil, alCat(fnName, "@", alStr(i), ": branch back to the entry of a function that reads x9 as its closure", " environment with an x9 that is not a guarded closure")
+		return nil, inMap, nil, alCat(fnName, "@", alStr(i), ": branch back to the entry of a function that reads x9 as its closure", " environment with an x9 that is not a guarded closure (or is a static closure record)")
 	} else {
 		return xavA64PushEdges(edges, inMap, wl, fnName)
 	}
@@ -4773,10 +4783,11 @@ func xavA64VerifyFnCfg(fent []any, fnEntries XaiStrSet, strictP bool, cfg any) (
 }
 
 // Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count; a root entrypoint
-// that reads x9 on entry (`roots`, xav-a64-env-roots) is rejected once its body verifies. `cfgm` maps each function
-// to its liveness CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
+// that reads x9 on entry (`roots` value t, xav-a64-env-roots) or a function materializing a refused static closure
+// record (`roots` value its diagnostic) is rejected once its body verifies. `cfgm` maps each function to its liveness
+// CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
 // local
-func xavA64VerifyFnsLoop(fents any, fnEntries XaiStrSet, strictP bool, roots XaiStrSet, cfgm map[any]any, nf int64, ni int64) (bool, string, int64, int64) {
+func xavA64VerifyFnsLoop(fents any, fnEntries XaiStrSet, strictP bool, roots map[any]any, cfgm map[any]any, nf int64, ni int64) (bool, string, int64, int64) {
 	if (fents == nil) {
 		return true, "OK", nf, ni
 	} else {
@@ -4788,6 +4799,8 @@ func xavA64VerifyFnsLoop(fents any, fnEntries XaiStrSet, strictP bool, roots Xai
 )
 		if (!alTruthy(ok)) {
 			return nil, msg, nf, ni
+		} else if ((alLen(roots) > 0) && stringp(alMapGetOr(roots, nth(0, alHead(fents)), nil))) {
+			return nil, alCat(nth(0, alHead(fents)), alGet(roots, nth(0, alHead(fents)))), nf, ni
 		} else if ((alLen(roots) > 0) && alHas(roots, nth(0, alHead(fents)))) {
 			return nil, alCat(nth(0, alHead(fents)), ": root entrypoint reads x9 as its closure environment on entry, but no", " verified caller in this dump passes it one (no function that does not read x9 itself reaches it", " through direct transfers or entry addresses)"), nf, ni
 		} else {
@@ -4837,7 +4850,7 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 				} else {
 					cfgs, env1, added := xavA64EnvCfgs(mirFns, xavA64CollectEntries(mirFns, map[any]any{}))
 					entries := func() any { if (alLen(added) == 0) { return env1 }; return xavA64EnvFixRounds(cfgs, env1, added, 63) }()
-					roots := xavA64EnvRoots(cfgs, entries)
+					roots := xavA64EnvRoots(cfgs, entries, strictP)
 					okM, msgM, mf, mi := xavA64VerifyFnsLoop(
 	mirFns,
 	entries,
