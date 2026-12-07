@@ -1309,8 +1309,9 @@
             (fnm (string-downcase (str fsym))))
        (xae-mod-add-data-var-defs vname (cdr fspecs) (put defmap (cat vname "-" fnm) t))))))
 
-;; Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl (an
-;; improper variant list or field list is left to the expanded `data` validator, matching the compiler).
+;; Registers ADT variant constructors, predicates, accessors, and nullary/ctor tags for a module's data decl, rejecting a
+;; `/` in a variant or field name (an improper variant list or field list is left to the expanded `data` validator,
+;; matching the compiler).
 (def xae-mod-add-data-vars ((tname str) (vars any) (defmap xae-str-set) (adtset (map str sym))) -> (pair xae-str-set (map str sym))
   (cond
     ((not (pairp vars)) (cons defmap adtset))
@@ -1323,6 +1324,7 @@
                 (t nil)))
             (vn (xae-mod-check-no-slash-sym vsym (cat "variant of " tname)))
             (fspecs (if (symbolp v) nil (cdr v)))
+            (_fchk (xae-mod-chk-no-slash-names fspecs))
             (d1 (put (put defmap vn t) (cat vn "-p") t))
             (d2 (xae-mod-add-data-var-defs vn fspecs d1))
             (a1 (put adtset vn (if (null fspecs) 'nullary 'ctor))))
@@ -1496,7 +1498,8 @@
            (xae-mod-prescan-types (cdr forms) (put acc (at hinfo 0) (at hinfo 1)))))
         (t (xae-mod-prescan-types (cdr forms) acc))))))
 
-;; Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested modules/defvar.
+;; Scans a module body to collect exports, local definitions, type arities, and ADT constructors, rejecting nested
+;; modules/defvar and a `/` in a definition, type, variant or field name.
 (def xae-mod-scan-body (field-types mod-exptyps body mname exps defmap typmap adtset)
   (if (null body)
     (vec (reverse exps) defmap typmap adtset)
@@ -1555,6 +1558,7 @@
                       (_pchk (if (xae-proper-list-p f) t (xae-raise "Struct error: malformed struct form")))
                       (tpset (xae-tparam-set (at hinfo 2) (map)))
                       (fields (xae-mod-raw-struct-fields (cddr f) tpset (map-merge field-types typmap)))
+                      (_fchk (xae-mod-chk-no-slash-names fields))
                       (d0 (put (put (put defmap sname t) (cat "make-" sname) t) (cat sname "-p") t))
                       (d1 (xae-mod-add-struct-defs sname fields d0)))
                  (xae-mod-scan-body field-types mod-exptyps (cdr body) mname exps d1 (put typmap sname ntparams) adtset))))
