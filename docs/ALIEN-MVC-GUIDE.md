@@ -620,7 +620,32 @@ Before deploying an AlienMVC binary to production, verify every item below:
 
 ---
 
-## 12. Benchmarks & Performance Profile
+## 12. Wave 6.5 Production Wiring & SaaS Showcase
+
+Wave 6.5 connects kernel-verified TCP peer addresses (`acr_net/acr-tcp-peer-addr`) and cooperative OS signal handling (`acr_net/acr-signal-arm` / `acr-signal-wait`) across the live AlienWeb and AlienMVC stack, and adds declarative production composition in [`lib/exp/mvc/prod.aln`](../lib/exp/mvc/prod.aln):
+
+- **Real kernel `WebReq.peer-addr` on live TCP & TLS**: [`exp.web.server`](../lib/exp/web/server.aln) (H1) and [`exp.web.tls_split`](../lib/exp/web/tls_split.aln) (TLS 1.3 ALPN H1 and H2) query `acr-tcp-peer-addr` once per accepted socket with zero per-request syscall overhead, unlocking real live `proxy-extract-client` trusted CIDR chains, `MetricsAuthLoopbackOnly` / `MetricsAuthCidrs` on `/metrics`, and kernel-verified loopback checks on `/mvc/_dev`. (`exp.web.h3_server` keeps `peer-addr = ""` fail-closed until `acr_h3` exposes QUIC peer addresses.)
+- **Cooperative `SIGTERM` / `SIGINT` graceful drain**: [`exp.mvc.app_unified`](../lib/exp/mvc/app_unified.aln) (`mvc-serve-unified-signals`, `mvc-unified-await-stop`) and [`exp.mvc.prod`](../lib/exp/mvc/prod.aln) (`enable-os-signals = t` by default) arm process-wide `SIGINT`/`SIGTERM` handlers, coexist cleanly with `ShutdownFlagFile`, trigger single-owner two-phase drain on signal delivery, and preserve the exact terminal `ShutdownOutcome` (`ShutdownGraceful` vs `ShutdownDeadlineExpired`) for all concurrent and late callers.
+- **One-config production composition (`exp.mvc.prod`)**: `MvcProdCfg` and `mvc-serve-prod` / `mvc-serve-prod-ext` wire unified TLS 1.3 (ALPN `h2` + `http/1.1`), OS signal drain, `/metrics`, `/mvc/_dev`, W3C `traceparent` tracing, verified blob storage (`exp.mvc.storage`), transactional outbox mail (`exp.mvc.mail`), and signed outbound webhook breaker pools (`exp.web.webhook`) without bloating minimal `exp.mvc.app`.
+- **Production project scaffolder (`alien-mvc new <name> --prod`)**: generates a self-contained Wave 6.5 production project pre-wired with `exp.mvc.prod`, TLS 1.3, loopback `/metrics`, storage, mail preview, webhook breaker pool, OS signal drain, and a built-in `--self-test`.
+- **Flagship multi-tenant SaaS showcase**: [`examples/mvc/alienmvc_saas.aln`](../examples/mvc/alienmvc_saas.aln) exercises `Workspace`, `Doc`, and `Attachment` models on `DurableTier2Sync`, auto-escaped SSR + live SSE `/mvc/stream`, sessions + CSRF + Bearer JWT, real kernel `peer-addr`, verified multipart blob upload and download, transactional outbox email, signed webhooks, loopback `/metrics`, and live `SIGTERM` graceful shutdown:
+
+```bash
+# Scaffold and run a Wave 6.5 production project:
+./build/alien-mvc new myprod --prod --dir /tmp
+./build/alien --acr --strict-types -O2 --lib-dir lib --file /tmp/myprod/app.aln --out-elf /tmp/myprod/app
+/tmp/myprod/app -- --self-test
+
+# Compile and run the flagship multi-tenant SaaS showcase self-test:
+./build/alien --acr --strict-types -O2 --lib-dir lib \
+  --file examples/mvc/alienmvc_saas.aln --out-elf /tmp/alienmvc-saas
+/tmp/alienmvc-saas -- --self-test
+# alienmvc_saas self-test: PASS
+```
+
+---
+
+## 13. Benchmarks & Performance Profile
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/mvc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/mvc-1-light.svg"><img src="assets/bench/mvc-1-light.svg" alt="AlienMVC M1: SSR Index (req/s)" width="390"></picture>
