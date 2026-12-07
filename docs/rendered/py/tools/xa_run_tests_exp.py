@@ -11,6 +11,8 @@ type XaRunTestsExp__XrtExpJobSpec = tuple[str, str, list[str]]
 # Formatter manifest for benchmark sources, in the runner's original order.
 def xa_run_tests_exp__xrt_fmt_check_bench_files() -> list[str]:
     return [
+        "bench/turbo_cycle/alien_arm.aln",
+        "bench/turbo_cycle/run.aln",
         "bench/flight_dyn/alien_arm.aln",
         "bench/flight_dyn/run.aln",
         "bench/mat_constit/alien_arm.aln",
@@ -266,6 +268,9 @@ def xa_run_tests_exp__xrt_fmt_check_bench_files() -> list[str]:
 # local
 def xa_run_tests_exp__xrt_fmt_check_test_files_a() -> list[Any]:
     return [
+        "tests/exp_turbo_cycle_test.aln",
+        "tests/exp_turbo_cycle_edge_test.aln",
+        "tests/exp_turbo_cycle_review_test.aln",
         "tests/exp_flight_dyn_test.aln",
         "tests/exp_flight_dyn_edge_test.aln",
         "tests/exp_flight_dyn_review_test.aln",
@@ -819,6 +824,7 @@ def xa_run_tests_exp__xrt_wave1_exp_jobs_a() -> list[XaRunTestsExp__XrtExpJobSpe
 # local
 def xa_run_tests_exp__xrt_wave1_exp_jobs_b() -> list[XaRunTestsExp__XrtExpJobSpec]:
     return [
+        xa_run_tests_exp__pkg_job("exp-turbo-cycle-test", ["turbo_cycle"]),
         xa_run_tests_exp__pkg_job("exp-flight-dyn-test", ["flight_dyn"]),
         xa_run_tests_exp__pkg_job("exp-vib-rotor-test", ["vib_rotor"]),
         xa_run_tests_exp__pkg_job("exp-heat-transfer-test", ["heat_transfer"]),
