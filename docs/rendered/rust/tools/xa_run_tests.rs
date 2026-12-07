@@ -2634,6 +2634,8 @@ fn xrt_fmt_check_bench_files() -> Val {
     vec![
         "bench/ssm/alien_arm.aln",
         "bench/ssm/run.aln",
+        "bench/ecc/alien_arm.aln",
+        "bench/ecc/run.aln",
         "bench/orbital/alien_arm.aln",
         "bench/orbital/run.aln",
         "bench/cas_poly/alien_arm.aln",
@@ -3120,6 +3122,8 @@ fn xrt_fmt_check_test_files() -> Val {
         "tests/exp_wavelet_edge_test.aln",
         "tests/exp_quantum_test.aln",
         "tests/exp_quantum_edge_test.aln",
+        "tests/exp_ecc_coding_test.aln",
+        "tests/exp_ecc_coding_edge_test.aln",
         "tests/exp_nurbs_test.aln",
         "tests/exp_nurbs_edge_test.aln",
         "tests/exp_nurbs_review_test.aln"
@@ -3310,6 +3314,7 @@ fn xrt_wave1_exp_jobs_a(repo: Val, env_s: Val, wd: Val) -> Val {
 fn xrt_wave1_exp_jobs_b(repo: Val, env_s: Val, wd: Val) -> Val {
     vec![
         xrt_cmd_job("exp-ssm-kalman-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ssm"]), env_s, wd, None),
+        xrt_cmd_job("exp-ecc-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["ecc"]), env_s, wd, None),
         xrt_cmd_job("exp-geodesy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["geodesy"]), env_s, wd, None),
         xrt_cmd_job("exp-prox-opt-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["prox_opt"]), env_s, wd, None),
         xrt_cmd_job("exp-survival-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", vec!["survival"]), env_s, wd, None),

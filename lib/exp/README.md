@@ -1,6 +1,6 @@
 # Alien Opt-In Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in package tier** (169 documented package entries: 162 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in package tier** (172 documented package entries: 165 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
 
 ## Core Invariants
 
@@ -20,6 +20,29 @@ Pure, strict, zero-capability astrodynamics with no C dependencies. Use consiste
 - [Perturbed dynamics](orbit_prop.aln): `orbit-body mu radius j2 j3 j4 j5 j6 drag height` sets an axisymmetric field around inertial +z. `drag` is the nonnegative reference coefficient `C_D A rho_ref / (2m)` in inverse length units, and `height` is the atmospheric scale height. The exponential atmosphere is stationary, not co-rotating. `orbit-potential` excludes dissipation; `orbit-acceleration` includes configured drag. `orbit-prop-dop853 state body dt rtol atol max-step limits` uses embedded adaptive error control. `orbit-prop-symplectic state body dt steps limits` uses equal signed steps of Yoshida's eighth-order composition and requires zero drag.
 
 `orbit-limits max-lanes max-iterations max-steps` and `orbit-default-limits` provide a shared resource policy; batch extents are checked before allocation against the policy and Alien's packed-vector ceiling. Run `./tests/run_exp_pkg_test.aln orbital` for cross-target parity, numerical oracles and the malformed-input corpus.
+
+### `exp.ecc_rs`
+
+[Systematic Reed-Solomon and stripe erasure coding](ecc_rs.aln), pure under `--caps none --strict-types`.
+
+- `ecc-rs-encode poly n k first step message limits` returns a high-coefficient-first byte string with the `k` information bytes followed by parity. The `n-k` roots are `x^(first+i*step)`, with `step` coprime to 255. `285, 0, 1` selects the QR-style field and root sequence (the QR framing/interleaver is not included). CCSDS RS(255,223) can use `391, 212, 11` for conventional-basis codewords; CCSDS wire framing and dual-basis conversion are separate. DVB-S outer RS(204,188) uses a shortened RS code; DVB-S2 instead uses BCH and LDPC.
+- `ecc-rs-decode poly n k first step received erasures limits` takes a packed `i64-vec` of unique zero-based erasure indices and returns the systematic message. The guarantee is exact for `2*errors + erasures <= n-k`. The decoder checks its candidate's radius and re-evaluates every syndrome. Beyond the guarantee, some corruptions lead to a different valid codeword within the decoding radius. Use an independent integrity check when undetected corruption matters.
+- `ecc-erasure-encode poly k m width layout data limits` and `ecc-erasure-reconstruct poly k m width layout stripes lost limits` take contiguous, fixed-width data and parity shards. Use `'cauchy` with `k + m <= 256` or `'vandermonde` with `k + m <= 255`. Reconstruction ignores the declared lost slots and returns the full systematic stripe set. Surviving shards must be correct.
+
+`ecc-limits lanes work` creates a policy; `ecc-default-limits` uses 33,554,432 for each cap. All ECC modules check their policy, input shape and packed-buffer extents before allocating work buffers. Limits do not make decoding guarantees stronger.
+
+### `exp.ecc_ldpc`
+
+[Sparse binary parity-check decoder](ecc_ldpc.aln). `ecc-ldpc-syndrome n offsets columns bits limits` returns one packed bit per row after checking the CSR offsets, bounds and uniqueness of each row's columns. Columns can be unsorted. `ecc-ldpc-decode-spa offsets columns llrs iterations limits` uses log-domain sum-product. `ecc-ldpc-decode-nms offsets columns llrs iterations alpha beta limits` applies normalized min-sum with optional offset (`alpha * max(0, magnitude - beta)`). Both saturate channel and edge LLRs at +/-50, where positive favors zero. The result includes hard bits, whether they satisfy the syndrome, the number of rounds used, and the finite posterior LLRs. A zero syndrome does not identify the transmitted codeword on an ambiguous channel.
+
+### `exp.ecc_viterbi`
+
+[Convolutional Viterbi and Arikan Polar coding](ecc_viterbi.aln).
+
+- `ecc-conv-encode k generators mode bits limits` accepts binary `u8-vec` data, a packed `i64-vec` of polynomial masks (current input in the low bit), and `'terminated` or `'tail-biting`. `ecc-viterbi-decode` takes BPSK LLRs and `ecc-viterbi-decode-hard` takes binary observations. For NASA rate 1/2 use constraint length 7 and masks `(121 91)` in decimal. Decoding maximizes correlation, equivalent to minimum squared Euclidean distance on BPSK. Tail biting searches every possible circular start state, subject to the work budget.
+- `ecc-polar-encode frozen payload crc-width limits` applies the natural-order Arikan transform with no bit reversal. The packed binary mask uses `1` for a frozen-zero bit. `ecc-polar-decode-scl frozen llrs list-size crc-width limits` supports `L=1` (SC) through `L=32` with log-domain path metrics. CRC width can be `0`, `8` (CRC-8/SMBUS), or `16` (CRC-16/XMODEM). If enabled, CRC bits follow the payload in information-bit order; the decoder rejects if no survivor passes. Soft convolutional and Polar decoders reject NaN, infinity and absolute inputs above `1e290` to keep metric arithmetic finite.
+
+Run `./tests/run_exp_pkg_test.aln ecc` for exact algebraic and likelihood checks, deterministic SHA-256 parity across native optimization levels, GC64K and AArch64, and the bounded malformed-input corpus. The [ECC benchmark](../../bench/ecc/README.md) compares three workloads against C, Rust, Go, Node and Python/NumPy.
 
 ### `exp.quantum_sv`, `exp.quantum_dm`, and `exp.quantum_stab`
 
