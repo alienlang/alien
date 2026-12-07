@@ -3,12 +3,10 @@
 ;;;
 ;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln [--strict] [--lean-only]
 ;;; Steps, in order:
-;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all 18 required files) through
+;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all required files) through
 ;;;      `bench/verify/run_verify.aln --verify-acr-file` (static gate, `lean -DwarningAsError=true`, one audited
-;;;      `#print axioms` per public theorem, 0 sorry), negative provenance check on a hand-edited copy of
-;;;      `Field25519Extracted.lean`, `bench/verify/crypto/check-mldsa-extraction.aln`,
-;;;      `bench/verify/crypto/check-crypto-extraction.aln --check`, and
-;;;      `bench/verify/crypto/check-aes-poly-extraction.aln --check`. Fails closed without `lean`.
+;;;      `#print axioms` per public theorem, 0 sorry), with fresh extractions and negative provenance checks on
+;;;      hand-edited Field25519, ML-DSA and P-256 artifacts. Fails closed without `lean`.
 ;;;   2. `tests/run_exp_pkg_test.aln crypto`: 15 zero-capability module compiles, exp.crypto, codec memory/scale
 ;;;      bounds, scalar25519, ML-KEM, ML-DSA, SLH-DSA/HPKE, webauth JWKS, P-256, Wycheproof/ACVP, the
 ;;;      Wycheproof-derived classical corpus, the ACVP-style PQC KAT suite, SHA-256 HW parity and linked dudect
@@ -39,7 +37,7 @@
 ;; Result of one streamed child run: normalized exit code and its stdout lines in order.
 (struct Run (rc i64) (lines (list str)))
 
-;; All 18 required Lean 4 proof and extraction files under bench/verify/crypto/.
+;; Required Lean 4 proof and extraction files under bench/verify/crypto/.
 (def- required-lean-files () -> (list str)
   (list "bench/verify/crypto/AesCtExtracted.lean"
         "bench/verify/crypto/AesCtExtractedProof.lean"
@@ -49,10 +47,13 @@
         "bench/verify/crypto/Field25519ExtractedProof.lean"
         "bench/verify/crypto/Field25519Proofs.lean"
         "bench/verify/crypto/MlDsaNttExtracted.lean"
+        "bench/verify/crypto/MlDsaNttExtractedProof.lean"
         "bench/verify/crypto/MlDsaProofs.lean"
         "bench/verify/crypto/MlKemNttExtracted.lean"
         "bench/verify/crypto/MlKemNttExtractedProof.lean"
         "bench/verify/crypto/MlKemProofs.lean"
+        "bench/verify/crypto/P256Extracted.lean"
+        "bench/verify/crypto/P256ExtractedProof.lean"
         "bench/verify/crypto/Poly1305Extracted.lean"
         "bench/verify/crypto/Poly1305ExtractedProof.lean"
         "bench/verify/crypto/Poly1305Proofs.lean"
@@ -171,23 +172,23 @@
                               (cat f ": rejected by the proof gate (exit " (str (run-rc r)) ")")))
         runner (cdr files)))))
 
-;; Negative provenance check: mutate one literal in a scratch copy of Field25519Extracted.lean and confirm rejection.
-(def- step-field-provenance-neg ((g Gate) (runner str)) -> Gate (!io !fs !exec !try)
-  (let* ((_ (print "[verify-crypto] negative provenance check (mutated Field25519Extracted.lean)"))
+;; Negative provenance check: mutate one literal in a scratch copy and require the drift diagnostic.
+(def- step-provenance-neg ((g Gate) (runner str) (name str) (literal str) (replacement str)) -> Gate (!io !fs !exec !try)
+  (let* ((_ (print (cat "[verify-crypto] negative provenance check (mutated " name ")")))
          (wd (sh/mktemp-dir "verify-crypto-prov")))
     (if (null wd)
       (verdict g nil "negative provenance check: mktemp-dir failed")
-      (let* ((orig (sh/read-file-or "bench/verify/crypto/Field25519Extracted.lean" ""))
-             (pos (s/index-of orig "2251799813685247"))
-             (mut (if (fx< pos 0) orig (cat (sub orig 0 pos) "2251799813685246" (sub orig (fx+ pos 16) (len orig)))))
-             (tmp-f (sh/path-join wd "Field25519Extracted.lean"))
+      (let* ((orig (sh/read-file-or (cat "bench/verify/crypto/" name) ""))
+             (pos (s/index-of orig literal))
+             (mut (if (fx< pos 0) orig (cat (sub orig 0 pos) replacement (sub orig (fx+ pos (len literal)) (len orig)))))
+             (tmp-f (sh/path-join wd name))
              (_w (write-file tmp-f mut))
              (r (sys-exec (list runner "bench/verify/run_verify.aln" "--verify-acr-file" tmp-f) ""))
              (_c (sh/rm-rf wd))
              (rc (car r))
              (out (cat (car (cdr r)) (car (cdr (cdr r)))))
              (ok (and (not (equal orig mut)) (not (fx= rc 0)) (s/contains out "stale or hand-edited"))))
-        (verdict g ok "hand-edited Field25519Extracted.lean rejected by provenance check")))))
+        (verdict g ok (cat "hand-edited " name " rejected by provenance check"))))))
 
 ;; The names of names that end in suffix and contain needle, prefixed with pre, in order.
 (def- pick ((names (list str)) (suffix str) (needle str) (pre str)) -> (list str)
@@ -203,7 +204,7 @@
     nil
     (s/sort-strings (pick (sys-readdir dir) suffix needle ""))))
 
-;; Step 1: Lean 4 proof gate over all bench/verify/crypto/*.lean plus the three extraction provenance checks.
+;; Step 1: Lean 4 proof gate over all bench/verify/crypto/*.lean plus the extraction provenance checks.
 (def- step-proofs ((g Gate) (runner str)) -> Gate (!io !fs !exec !try)
   (let* ((files (pick (dir-files "bench/verify/crypto" ".lean" "") ".lean" "" "bench/verify/crypto/"))
          (miss (missing-from (required-lean-files) files)))
@@ -212,11 +213,16 @@
       ((not (null miss)) (verdict g nil (cat "Lean 4 crypto proofs: required file missing: " miss)))
       (t
        (let* ((g1 (prove-files g runner files))
-              (g2 (step-field-provenance-neg g1 runner)))
-         (->> g2
-           (step-into "ML-DSA extraction provenance (check-mldsa-extraction.aln)"
-             (list runner "bench/verify/crypto/check-mldsa-extraction.aln")
-             "[PASS] ML-DSA extracted Lean definitions are current")
+              (g2 (step-provenance-neg g1 runner "Field25519Extracted.lean" "2251799813685247" "2251799813685246"))
+              (g3 (step-provenance-neg g2 runner "MlDsaNttExtracted.lean" "8380417" "8380416"))
+              (g4 (step-provenance-neg g3 runner "P256Extracted.lean" "2756213597218129" "2756213597218128")))
+         (->> g4
+           (step-into "ML-DSA extraction provenance (check-mldsa-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-mldsa-extraction.aln" "--check")
+             "[PASS] MlDsaNttExtracted is byte-identical to a fresh alien-lean extraction")
+           (step-into "P-256 extraction provenance (check-p256-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-p256-extraction.aln" "--check")
+             "[PASS] P256Extracted is byte-identical to a fresh alien-lean extraction")
            (step-into "Scalar25519 / ML-KEM extraction provenance (check-crypto-extraction.aln --check)"
              (list runner "bench/verify/crypto/check-crypto-extraction.aln" "--check")
              "[PASS] MlKemNttExtracted is byte-identical to a fresh alien-lean extraction")
