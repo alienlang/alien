@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -440,10 +440,13 @@ func xaAirOptBwPeel(vn any, cx any, d int64) any {
 	}
 }
 
-// Length root of block parameter `vn` (xa-air-opt-bw-lroot): the root all its incoming values share, else `vn`.
+// Length root of block parameter `vn` (xa-air-opt-bw-lroot): the root all its incoming values share, else `vn`. A
+// parameter of the entry block is its own root: the function's arguments reach it too, along no edge, and a self
+// tail call can make the entry block a loop header whose only edges are back edges (functions with handler blocks,
+// also entered along no edge, never reach this pass).
 func xaAirOptBwPlroot(vn any, cx any, d int64, stk any) any {
 	b := xaAirOptLoopDblk(vn, cx)
-	blk := func() any { if numberp(b) { return xaAirOptBwBlk(b, cx) }; return nil }()
+	blk := func() any { if (numberp(b) && (!(b == 0))) { return xaAirOptBwBlk(b, cx) }; return nil }()
 	j := func() any { if (blk == nil) { return nil }; return xaAirOptBwPidx(xaAirBlkParams(blk), vn, 0) }()
 	args := func() any { if (j == nil) { return nil }; return xaAirOptBwInArgs(alGet(alVecRef(cx, 3), b), xaAirBlkName(blk), j, cx, nil) }()
 	ns := func() any { if (args == nil) { return nil }; return xaAirOptBwPeelAll(args, cx, nil) }()
@@ -2753,6 +2756,13 @@ func xaAirOptBwStFhd(name any, ps any) any {
 	return alCat("  (func ", name, " (", ps, ") -> (f64)\n    (attrs (effects read trap noreturn) loop-opt)\n    (block entry (", ps, ")\n")
 }
 
+// Fixture `bw_ent` (Opus R113): the entry block is the header of a self-tail loop whose back edge passes `v` for `u`,
+// so `u` holds the caller's vector on the first trip. Lanes b and b+1 of `v` and lane b+2 of `u` must not form one
+// window, whose guard would test b+2 against `v`'s count and drop `u`'s own check.
+func xaAirOptBwStSrc3() any {
+	return alCat("  (func bw_ent ((v val ((kind f64-vec))) (u val ((kind f64-vec))) (b val (fix))) -> (f64)\n", "    (attrs (effects read trap div noreturn) loop-opt)\n", "    (block entry ((v val ((kind f64-vec))) (u val ((kind f64-vec))) (b val (fix)))\n", "      (= (w i64) (l.val.bits b))\n      (= (n i64) (l.load (type i64) v (i 3)))\n      (= (l i64) (l.shl n (i 3)))\n", xaAirOptBwStRd("entry", "w", "c0", "ld0", "p0", "x0", "      (= (w1 i64) (l.add w (i 8)))\n"), xaAirOptBwStRd("ld0", "w1", "c1", "ld1", "p1", "x1", "      (= (w2 i64) (l.add w (i 16)))\n"), "      (= (m i64) (l.load (type i64) u (i 3)))\n      (= (k i64) (l.shl m (i 3)))\n", "      (= (c2 b1) (l.ult w2 k))\n      (br c2 (ld2 w2) urb))\n", "    (block urb () (attrs cold)\n      (= (urbr i64) (l.sar w2 (i 3)))\n      (= (urbs i64) (l.add urbr m))\n", "      (= (urbk b1) (l.ult urbs m))\n      (= (urbo i64) (l.shl urbs (i 3)))\n      (br urbk (ld2 urbo) oob))\n", "    (block ld2 ((p2 i64))\n      (= (x2 f64) (l.loadx (type f64) u p2 (i 1) (i 11)))\n", "      (= (t0 f64) (l.fadd x1 x2))\n      (= (t1 f64) (l.fadd x0 t0))\n      (= (c3 b1) (l.lt w (i 0)))\n", "      (br c3 back done))\n    (block back ()\n      (jump entry v v b))\n    (block done ()\n      (ret t1))\n", "    (block oob () (attrs cold)\n      (trap (sym bounds))))\n")
+}
+
 // Blocks reading lane words `w0`, `w`+8 and `w`+16 of `v` from the entry block on and returning their sum.
 func xaAirOptBwStLanes(w0 any, w any) any {
 	return alCat(xaAirOptBwStRd(
@@ -2863,9 +2873,10 @@ func xaAirOptBwStFns(fns any, acc any) any {
 // Window self-test (part of xa-air-opt-lv-selftest): the fixtures verify before and after the pass, three reads keep
 // two hot checks (the head's and one guard), two reads stay as they were, a descending window adds a sign test, a
 // window whose slow arm joins later still verifies, the soundness fixtures (xa-air-opt-bw-st-src2) keep all three
-// checks but `bw_ft0`, and the unit checks hold (xa-air-opt-bw-st-units). Returns the failing check names.
+// checks but `bw_ft0`, `bw_ent` keeps all three (xa-air-opt-bw-st-src3), and the unit checks hold
+// (xa-air-opt-bw-st-units). Returns the failing check names.
 func xaAirOptBwSelftest() any {
-	pr := xaAirParseStr(alCat("(air-module bw_st (attrs privileged)\n", xaAirOptBwStSrc(), xaAirOptBwStSrc2(), ")\n"))
+	pr := xaAirParseStr(alCat("(air-module bw_st (attrs privileged)\n", xaAirOptBwStSrc(), xaAirOptBwStSrc2(), xaAirOptBwStSrc3(), ")\n"))
 	if alTruthy(xaAirErrP(pr)) {
 		return []any{alCat("bw-parse: ", alStr(alTail(pr)))}
 	} else {
@@ -2888,6 +2899,7 @@ func xaAirOptBwSelftest() any {
 				xaAirOptLicmStCheck((xaAirOptBwStHot(m, "bw_ft", "l.ult") == 3), "bw-ft-untagged-kept"),
 				xaAirOptLicmStCheck((xaAirOptBwStHot(m, "bw_ft0", "l.ult") == 2), "bw-ft0-tag0-versioned"),
 				xaAirOptLicmStCheck((xaAirOptBwStHot(m, "bw_pb", "l.ult") == 3), "bw-pb-pointer-bits-kept"),
+				xaAirOptLicmStCheck((xaAirOptBwStHot(m, "bw_ent", "l.ult") == 3), "bw-ent-entry-param-own-root"),
 			},
 			xaAirOptLicmStFails(xaAirOptBwStUnits(), nil),
 		)
