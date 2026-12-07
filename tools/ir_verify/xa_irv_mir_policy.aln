@@ -302,7 +302,7 @@
                "rt_ffi_val_to_f32") (equal lbl "rt_ffi_val_to_f64") (equal lbl "rt_ffi_val_to_i32") (equal lbl
                "rt_ffi_val_to_i64") (equal lbl "rt_ffi_val_to_u32") (equal lbl "rt_ffi_val_to_u64")))
       (119 (or (equal lbl "rt_ffi_write_bytes") (equal lbl "rt_ffi_write_f64") (equal lbl "rt_ffi_write_f64_vec")
-               (equal lbl "rt_ffi_write_i32") (equal lbl "rt_ffi_write_i64") (equal lbl "rt_ffi_write_i64_vec")
+               (equal lbl "rt_ffi_write_i32") (equal lbl "rt_ffi_write_i64") (equal lbl "rt_ffi_write_i64_dec") (equal lbl "rt_ffi_write_i64_vec")
                (equal lbl "rt_ffi_write_leb128") (equal lbl "rt_ffi_write_u8") (equal lbl "rt_ffi_write_zigzag")
                (equal lbl "rt_ffi_write_zigzag_array") (equal lbl "rt_ffi_write_zigzag_from")))
       (122 (equal lbl "rt_ffi_zeroize"))
@@ -771,7 +771,7 @@
              ((or (equal nm "rt_ffi_write_bytes") (equal nm "rt_ffi_write_f64") (equal nm "rt_ffi_write_f64_vec")
                   (equal nm "rt_ffi_write_i32") (equal nm "rt_ffi_write_i64") (equal nm "rt_ffi_write_i64_vec")
                   (equal nm "rt_ffi_write_u8")) 3)
-             ((or (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")) 4)
+             ((or (equal nm "rt_ffi_write_i64_dec") (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")) 4)
              ((or (equal nm "rt_ffi_write_zigzag_array") (equal nm "rt_ffi_write_zigzag_from")) 5)
              (t -1)))
       (122 (if (equal nm "rt_ffi_zeroize") 2 -1))

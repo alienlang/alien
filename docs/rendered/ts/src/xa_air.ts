@@ -3718,7 +3718,13 @@ export function xaAirFfiNogcP(nm: unknown): unknown {
                                               al_equal(nm, "rt_ffi_write_leb128") ||
                                               (
                                                 al_equal(nm, "rt_ffi_write_zigzag") ||
-                                                (al_equal(nm, "rt_ffi_write_zigzag_from") || al_equal(nm, "rt_ffi_write_zigzag_array"))
+                                                (
+                                                  al_equal(nm, "rt_ffi_write_zigzag_from") ||
+                                                  (
+                                                    al_equal(nm, "rt_ffi_write_zigzag_array") ||
+                                                    (al_equal(nm, "rt_ffi_write_bytes") || al_equal(nm, "rt_ffi_write_i64_dec"))
+                                                  )
+                                                )
                                               )
                                             )
                                           )

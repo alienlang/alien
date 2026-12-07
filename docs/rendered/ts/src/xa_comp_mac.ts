@@ -1229,6 +1229,8 @@ export function xaBuiltinInfoFfi(name: unknown): unknown {
     return [4n, "rt_ffi_write_leb128", "rt_clo_ffi_write_leb128"];
   } else if (al_equal(name, "ffi-write-zigzag")) {
     return [4n, "rt_ffi_write_zigzag", "rt_clo_ffi_write_zigzag"];
+  } else if (al_equal(name, "ffi-write-i64-dec")) {
+    return [4n, "rt_ffi_write_i64_dec", "rt_clo_ffi_write_i64_dec"];
   } else if (al_equal(name, "ffi-write-zigzag-from")) {
     return [5n, "rt_ffi_write_zigzag_from", "rt_clo_ffi_write_zigzag_from"];
   } else if (al_equal(name, "ffi-write-zigzag-array")) {
@@ -3838,7 +3840,7 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
       return 0n;
     }
   } else if (al_equal(argc, 4n)) {
-    if (al_truthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag"))) {
+    if (al_truthy(xaStrIn(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"))) {
       return 1n;
     } else {
       return 0n;

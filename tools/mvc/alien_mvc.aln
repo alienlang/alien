@@ -665,7 +665,7 @@
     "ffi-read-i64-fx" "ffi-read-i64-vec" "ffi-read-leb128-to" "ffi-read-str" "ffi-read-u32" "ffi-read-u8"
     "ffi-read-zigzag-array" "ffi-read-zigzag-to" "ffi-scan-copy-json-str" "ffi-secret-alloc" "ffi-skip-json-ws"
     "ffi-span-eq" "ffi-state-get" "ffi-state-set" "ffi-write-bytes" "ffi-write-f64" "ffi-write-f64-vec"
-    "ffi-write-i32" "ffi-write-i64" "ffi-write-i64-vec" "ffi-write-leb128" "ffi-write-u8" "ffi-write-zigzag"
+    "ffi-write-i32" "ffi-write-i64" "ffi-write-i64-dec" "ffi-write-i64-vec" "ffi-write-leb128" "ffi-write-u8" "ffi-write-zigzag"
     "ffi-write-zigzag-array" "ffi-write-zigzag-from" "fixnump" "force" "format-program" "format-sexp" "funcall"
     "functionp" "futurep" "fx-" "fxand" "fxmod" "fxmulhi" "fxor" "fxshl" "fxshr" "fxxor" "get" "has" "hmac-sha256"
     "i32-vec-add" "i32-vec-dot" "i32-vec-filter-range" "i32-vec-filter-sel" "i32-vec-from-list" "i32-vec-hist"
