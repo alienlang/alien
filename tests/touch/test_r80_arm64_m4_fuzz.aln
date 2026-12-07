@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/test_r80_arm64_m4_fuzz.aln -- Milestone 4 adversarial fuzz
+;;; tests/touch/test_r80_arm64_m4_fuzz.aln -- Milestone 4 and 5 adversarial fuzz
 ;;; and audit suite for the Direct Native ARM64 AOT emitter paths in
 ;;; lib/exp/touch/aot_arm64_{mir,opt,enc}.aln:
 ;;;
@@ -14,6 +14,7 @@
 ;;;     and position-aware leaf depth elision).
 ;;;   * XZR / VarReg STP packing and 4-entry x12..x15 ADT repeat-literal cache
 ;;;     across max/min 59-bit fixnums, negative ints, bools, reset & saturation.
+;;;   * M5 allocation, arena provenance, sticky traps and long-function fallback.
 ;;;
 ;;; Usage:
 ;;;   build/alien-run --no-cache tests/touch/test_r80_arm64_m4_fuzz.aln SCRATCH_DIR
@@ -21,8 +22,12 @@
 (import exp.touch.aot_arm64 :as aa)
 (import exp.touch.aot_arm64_opt :as ao)
 (import exp.touch.aot_arm64_enc :as enc)
+(import exp.touch.aot_arm64_mir :as mir)
+(import exp.touch.aot_c11 :as c11)
 (import exp.touch.fe :as fe)
 (import exp.touch.proto_ids :as p)
+(import exp.sh :as sh)
+(import result :as res)
 
 ;; ---------------------------------------------------------------------------
 ;; Synthetic MIR-Mob builders
@@ -523,6 +528,235 @@
         512))))
 
 ;; ---------------------------------------------------------------------------
+;; M5 stub differential: emitted AArch64 ELF vs C11 from the same MIR
+;; ---------------------------------------------------------------------------
+
+;; Pair with distinguishable fields, used both as a constructor and as long-body padding.
+(def- m5-pair () -> fe/MirExpr
+  (fe/MEPrim "cons" (list (fe/MEVar "x") (fe/MEInt -7))))
+
+;; Repeat a MIR node without incurring non-tail recursion in the fixture builder.
+(def- repeat-expr ((n i64) (e fe/MirExpr) (acc (list fe/MirExpr))) -> (list fe/MirExpr)
+  (if (= n 0) acc (repeat-expr (- n 1) e (cons e acc))))
+
+;; An early allocation must branch to the error epilogue past >8192 words of cold-in-test code.
+(def- long-m5-body ((n i64)) -> fe/MirExpr
+  (fe/MEProgn (list (m5-pair)
+               (fe/MEIf (fe/MEVar "x") (fe/MEProgn (repeat-expr n (m5-pair) nil)) (fe/MEInt 7)))))
+
+;; Count TBZ on aligned instruction boundaries, independently of its displacement.
+(def- count-tbz ((text str) (off i64) (n i64)) -> i64
+  (if (>= off (len text)) n
+    (count-tbz text (+ off 4) (+ n (if (= (fxand (at text (+ off 3)) 127) 54) 1 0)))))
+
+;; Check both sides of the TBZ reach policy, without relying on an optional emulator.
+(def- check-tbz-reach ((n i64) (long bool)) -> i64 (!io)
+  (match (mir/compile-mir-to-arm64 (wrap-mir (i59-view-fn (long-m5-body n))))
+    ((res/Err e) (progn (print (cat "[FAIL] TBZ reach: " (cdr e))) 1))
+    ((res/Ok m)
+     (let* ((text (mir/compiledmodule-text m))
+            (tbz (count-tbz text 0 0)))
+       (if (if long
+             (and (> (len text) (* 8192 4)) (= tbz 0) (contains-insn? text (enc/ins-ldr-w 9 20 0)))
+             (> tbz 0))
+         0
+         (progn (print (cat "[FAIL] TBZ reach: text bytes=" (str (len text)) " tbz=" (str tbz))) 1))))))
+
+;; Dispatch with unmetered integer comparisons to isolate the tested operation's work.
+(def- m5-dispatch ((ops (list fe/MirExpr)) (i i64)) -> fe/MirExpr
+  (if (null ops) (fe/MENil)
+    (fe/MEIf (fe/MEBinOp "<=" (fe/MEVar "y") (fe/MEInt i))
+      (car ops) (m5-dispatch (cdr ops) (+ i 1)))))
+
+;; Build the oracle's dispatch module, including 4095/4096-element vecs with distinct ends.
+(def- m5-module () -> fe/MirMod
+  (let* ((x (fe/MEVar "x"))
+         (big (repeat-expr 4093 (fe/MEInt 17) (list (fe/MEInt -3))))
+         (ops (list (m5-pair)
+                    (fe/MEPrim "vec" nil)
+                    (fe/MEPrim "vec" (cons (fe/MEInt 8) big))
+                    (fe/MEPrim "vec" (cons (fe/MEInt 8) (cons (fe/MEBool t) big)))
+                    (fe/MEPrim "car" (list x))
+                    (fe/MEPrim "cdr" (list x))
+                    (fe/MEPrim "vec-len" (list x))
+                    (fe/MEPrim "vec-get" (list x (fe/MEInt 0)))
+                    (fe/MEPrim "vec-get" (list x (fe/MEInt -1)))
+                    (fe/MEPrim "vec-get" (list x (fe/MEBool t)))
+                    (fe/MEStructGet x 0 0)
+                    (fe/MEBinOp "/" x (fe/MEInt 0))
+                    (fe/MECall "long" 3 (list x) nil nil)
+                    (fe/MEPrim "vec-get" (list x (fe/MEInt 1)))
+                    (fe/METrap (p/AM-ERR-FUEL))))
+         (ps (list (fe/make-mirparam "y" (fe/MTI59)) (fe/make-mirparam "x" (fe/MTI59))))
+         (update (fe/make-mirfn "update" 1 nil ps (fe/MTI59)
+                   (m5-dispatch ops 0)))
+         (long (fe/make-mirfn "long" 3 nil (cdr ps) (fe/MTI59) (long-m5-body 3000))))
+    (fe/make-mirmod 0 nil (fe/MTNil) "" "12345678"
+      (list (fe/make-mirfn "init" 0 nil nil (fe/MTI59) (fe/MEInt 0))
+            update (i59-view-fn (fe/MENil)) long)
+      0 1 2 65535 65535)))
+
+;; Syscall-only native fixture. Compare real return code, sticky trap, meters, output
+;; and every written byte with C11 AOT; both runs reuse the same arena addresses.
+(def- m5-native-source () -> str
+  "#include \"am_runtime.h\"
+extern const AmAotVTable *r80_arm_get_vtable(void);
+extern const AmAotVTable *r80_c11_get_vtable(void);
+static _Alignas(8) uint8_t memory[33000], expected[33000], input[64], other[32];
+static AmArena alloc, obj, shadow, unrelated, no_base;
+static AmExecCtx reset(size_t cap, int64_t work, int trap, unsigned depth, int64_t fuel) {
+    am_arena_init(&alloc, memory, cap, 213);
+    for (size_t j = 0; j < sizeof(memory); ++j) memory[j] = 0xa5;
+    return (AmExecCtx){.arena = &alloc, .spaces = {NULL, &no_base, &unrelated, &alloc,
+                       NULL, NULL, &shadow, &obj}, .nspaces = 8, .depth = depth,
+                       .fuel = fuel, .work = work, .trap = trap};
+}
+static int compare(int op, AmVal v, size_t cap, int64_t work, int trap, unsigned depth, int64_t fuel) {
+    AmExecCtx want = reset(cap, work, trap, depth, fuel);
+    AmVal wr = AM_TRUE, gr = AM_TRUE;
+    int rc = r80_c11_get_vtable()->fn_update(&want, am_val_from_i59(op), v, &wr);
+    size_t used = alloc.used;
+    for (size_t j = 0; j < sizeof(memory); ++j) expected[j] = memory[j];
+    AmExecCtx got = reset(cap, work, trap, depth, fuel);
+    int gc = r80_arm_get_vtable()->fn_update(&got, am_val_from_i59(op), v, &gr);
+    if (gc != rc || got.trap != want.trap || got.work != want.work || got.fuel != want.fuel ||
+        got.depth != want.depth || gr != wr || alloc.used != used) return 1;
+    for (size_t j = 0; j < sizeof(memory); ++j) if (memory[j] != expected[j]) return 1;
+    return 0;
+}
+static int allocations(void) {
+    const int ops[] = {0, 1, 2, 3, 12};
+    const size_t sizes[] = {24, 8, 32768, 32776, 24};
+    const int units[] = {1, 1, 4096, 4097, 1};
+    for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+        for (int d = -1; d <= 1; ++d) {
+            if (compare(ops[i], AM_FALSE, sizes[i], units[i] + d, 0, 0, 10)) return 10 + (int)i;
+            if (compare(ops[i], AM_FALSE, sizes[i] + d, units[i], AM_ERR_UTF8, 0, 10)) return 20 + (int)i;
+        }
+    }
+    return 0;
+}
+static int accessors(void) {
+    const uint8_t tags[] = {AM_TAG_PAIR, AM_TAG_PAIR, AM_TAG_VEC, AM_TAG_VEC, AM_TAG_VEC,
+                            AM_TAG_VEC, AM_TAG_STRUCT, AM_TAG_VEC};
+    am_arena_init(&unrelated, other, sizeof(other), 1);
+    unrelated.used = sizeof(other);
+    for (unsigned i = 0; i < sizeof(tags); ++i) {
+        for (int variant = 0; variant < 18; ++variant) {
+            size_t pos = variant == 1 ? 0 : 8;
+            uint32_t len = tags[i] == AM_TAG_VEC && variant != 15 ? 8 : 16;
+            am_arena_init(&obj, input + pos, sizeof(input) - pos, 241);
+            am_arena_init(&shadow, obj.base, obj.cap, obj.arena_id);
+            AmObjHdr *hdr = am_arena_alloc_obj(&obj, tags[i], len);
+            if (tags[i] == AM_TAG_STRUCT) {
+                AmStructObj *s = (AmStructObj *)hdr;
+                s->type_tag = 3;
+                s->field_count = variant == 17 ? 2 : 1;
+                am_struct_fields(s)[0] = variant == 16 ? AM_NIL : am_val_from_i59(11);
+            } else {
+                AmVal *elems = am_vec_elems(hdr);
+                elems[0] = variant == 16 ? AM_NIL : am_val_from_i59(-9);
+                if (len == 16) elems[1] = variant == 16 ? AM_NIL : am_val_from_i59(11);
+            }
+            AmVal v = am_val_make_ptr(hdr, tags[i]);
+            switch (variant) {
+            case 2: v = am_val_make_ptr(input, tags[i]); break;  /* below obj.base */
+            case 3: obj.used = 0; break;                         /* exactly at used */
+            case 4: obj.used = 7; break;
+            case 5: obj.used--; break;
+            case 6: hdr->kind_tag = AM_TAG_STR; break;
+            case 7: hdr->payload_len = len - 1; break;
+            case 8: hdr->payload_len = UINT32_MAX; break;
+            case 9: hdr->arena_id ^= 1U; break;
+            case 10: shadow.used = 7; break;                      /* too short even for header: continue */
+            case 11: shadow.used = 8; break;                      /* header hit: do not try later space */
+            case 12: shadow.used = obj.used; shadow.arena_id ^= 1U; break;
+            case 13: v = AM_FALSE; break;
+            case 14: if (tags[i] == AM_TAG_VEC) { hdr->payload_len = 0; obj.used = 8; } break;
+            }
+            int op = i == 7 ? 13 : 4 + (int)i;
+            if (compare(op, v, 0, 0, 0, 0, 10)) return 30 + (int)i;
+            if (compare(op, v, 0, 0, AM_ERR_UTF8, 0, 10)) return 40 + (int)i;
+        }
+    }
+    return 0;
+}
+static int test(void) {
+    int rc = allocations();
+    if (rc != 0) return rc;
+    rc = accessors();
+    if (rc != 0) return rc;
+    if (compare(11, am_val_from_i59(3), 0, 0, 0, 0, 10)) return 50;
+    if (compare(11, am_val_from_i59(3), 0, 0, AM_ERR_UTF8, 0, 10)) return 51;
+    if (compare(12, AM_FALSE, 24, 1, 0, 0, 2)) return 52;
+    if (compare(12, AM_FALSE, 24, 1, 0, 255, 10)) return 53;
+    if (compare(14, AM_FALSE, 0, 0, 0, 0, 10)) return 54;
+    if (compare(14, AM_FALSE, 0, 0, AM_ERR_UTF8, 0, 10)) return 55;
+    return 0;
+}
+__attribute__((noreturn)) void _start(void) {
+    register long status __asm__(\"x0\") = test();
+    register long nr __asm__(\"x8\") = 93;
+    __asm__ volatile (\"svc 0\" : : \"r\"(status), \"r\"(nr) : \"memory\");
+    __builtin_unreachable();
+}
+")
+
+;; Run a preflighted build or emulator and surface diagnostics with the failing phase.
+(def- m5-run ((label str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0)))
+    (if (= rc 0) t
+      (progn (print (cat "[FAIL] M5 " label " rc=" (str rc) ": " (at r 1) (at r 2))) nil))))
+
+;; Generate both lowerings in scratch and link against the real freestanding runtime.
+(def- m5-native ((dir str) (cc str) (ld str) (qemu str) (limit str)) -> i64 (!io !fs !exec)
+  (let* ((m (m5-module))
+         (arm (aa/aot-arm64-emit-obj m "r80_arm" (aa/TgtAndroidArm64) 0))
+         (ref (c11/aot-emit-c11 m "r80_c11"))
+         (asm-obj (cat dir "/m5-arm.o"))
+         (c-src (cat dir "/m5-c11.c"))
+         (fixture (cat dir "/m5-fixture.c"))
+         (bin (cat dir "/m5-run")))
+    (cond
+      ((aa/aot-arm64-err? arm) (progn (print (aa/aot-arm64-err-msg arm)) 1))
+      ((c11/aot-err? ref) (progn (print (c11/aot-err-msg ref)) 1))
+      ((not (sh/mkdir-p dir)) (progn (print "[FAIL] M5 cannot create scratch directory") 1))
+      (t
+       (write-file asm-obj (aa/aot-arm64-ok-bytes arm))
+       (write-file c-src (c11/aot-ok-c ref))
+       (write-file fixture (m5-native-source))
+       (if (and (m5-run "link" (list limit "90" cc "--target=aarch64-linux-gnu" (cat "--ld-path=" ld)
+                                    "-ffreestanding" "-nostdlib" "-static" "-Wl,--gc-sections" "-O2"
+                                    "-ffunction-sections" "-fdata-sections" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                    "-Iext/touch/core" asm-obj c-src fixture "ext/touch/core/am_vm.c" "-o" bin))
+                (m5-run "native/C11 parity" (list limit "30" qemu bin)))
+         (progn (print "[PASS] M5 native/C11 allocation, provenance, trap and metering parity") 0)
+         1)))))
+
+;; Resolve optional cross-toolchain programs before starting any subprocesses.
+(def- m5-tools ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "clang")) (ld (sh/which "ld.lld"))
+        (qemu (sh/which "qemu-aarch64")) (limit (sh/which "timeout")))
+    (cond
+      ((or (null cc) (null ld) (null qemu) (null limit))
+       (print (cat "[SKIP] M5 native/C11 parity: "
+                   (cond ((null cc) "clang") ((null ld) "ld.lld") ((null qemu) "qemu-aarch64") (t "timeout"))
+                   " not found"))
+       0)
+      (t (m5-native dir cc ld qemu limit)))))
+
+;; Enforce the wave3 three-screen app budget on the complete Mach-O, not just __text.
+(def- check-alienpic-size () -> i64 (!io !fs-ro)
+  (let* ((src (read-file "examples/alienpic/alienpic.aln"))
+         (obj (aa/aot-arm64-compile-src src "am_aot" (aa/TgtIosArm64) (aa/AM-ARM64-PROFILE-WAVE3-V1)))
+         (n (len (aa/aot-arm64-ok-bytes obj))))
+    (cond
+      ((aa/aot-arm64-err? obj) (progn (print (cat "[FAIL] AlienPic Mach-O: " (aa/aot-arm64-err-msg obj))) 1))
+      ((>= n 65000) (progn (print (cat "[FAIL] AlienPic Mach-O size: " (str n))) 1))
+      (t (progn (print (cat "[PASS] AlienPic Mach-O size: " (str n) " bytes")) 0)))))
+
+;; ---------------------------------------------------------------------------
 ;; Range loops & top-level driver
 ;; ---------------------------------------------------------------------------
 
@@ -570,13 +804,14 @@
           (run-boundary-ints)
           (check-combos-and-stubs))))
 
-;; Entry point: accepts optional SCRATCH_DIR (ignored; pure in-memory test).
-(def xa-cli-main () -> i64 (!io)
-  (let ((fails (run-all)))
-    (cond
-      ((= fails 0)
-       (progn (print "[PASS] test_r80_arm64_m4_fuzz: all M4 fuzz cases passed") 0))
-      (t
-       (progn (print (cat "[FAIL] test_r80_arm64_m4_fuzz: " (str fails)
-                          " failing M4 fuzz case(s)"))
-              1)))))
+;; Run in-memory checks unconditionally and use the supplied scratch directory for native parity.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cdr (sys-argv)))
+         (native (if (null args)
+                   (progn (print "[SKIP] M5 native/C11 parity: no scratch directory supplied") 0)
+                   (m5-tools (car args))))
+         (fails (sum-fails (list (run-all) (check-tbz-reach 1 nil)
+                                 (check-tbz-reach 3000 t) (check-alienpic-size) native))))
+    (if (= fails 0)
+      (progn (print "[PASS] test_r80_arm64_m4_fuzz: M4/M5 in-memory checks passed") 0)
+      (progn (print (cat "[FAIL] test_r80_arm64_m4_fuzz: " (str fails) " failing case(s)")) 1))))
