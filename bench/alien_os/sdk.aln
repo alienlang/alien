@@ -31,23 +31,60 @@
     (progn (write-file (cat dst-dir "/" (car names)) (read-file (cat src-dir "/" (car names))))
            (copy-names src-dir dst-dir (cdr names)))))
 
-;; Write each baseline kernel module from `git show REV:lib/<name>`.
-(def- git-names ((rev str) (dst-dir str) (names (list str))) -> nil (!fs-ro !fs !exec)
+;; Locate the historical kernel directory without assuming a historical repository layout.
+(def- unique-ref-dir ((paths (list str)) (found (? str))) -> str
+  (cond ((null paths) (if (not (null found)) found (error "baseline has no os_ref.aln")))
+        ((not (equal (sh/basename (car paths)) "os_ref.aln")) (unique-ref-dir (cdr paths) found))
+        ((not (null found)) (error "ambiguous baseline: multiple os_ref.aln files"))
+        (t (unique-ref-dir (cdr paths) (sh/dirname (car paths))))))
+
+;; Prefer modules at the flat library root; otherwise require one unambiguous historical tree.
+(def- baseline-dir ((rev str) (lib str)) -> str (!fs-ro !exec)
+  (cond
+    ((equal lib "")
+     (let ((paths (s/split-lines (run 30 (list "git" "ls-tree" "-r" "--name-only" rev "--" "lib")))))
+       (if (member "lib/os_ref.aln" paths) "lib" (unique-ref-dir paths nil))))
+    ((sh/file-p (cat lib "/os_ref.aln")) lib)
+    (t
+     (unique-ref-dir (s/split-lines (run 30 (list "find" lib "-maxdepth" "2" "-type" "f" "-name" "os_ref.aln"))) nil))))
+
+;; Load one baseline module from git or a local directory.
+(def- load-base-src ((rev str) (src-lib str) (from-git bool) (name str)) -> str (!fs-ro !exec)
+  (let ((path (sh/path-join src-lib name)))
+    (if from-git (cat (run 30 (list "git" "show" (cat rev ":" path))) "\n") (read-file path))))
+
+;; Derive any historical qualifier from the module declaration, not from its directory name.
+(def- base-module-prefix ((src str)) -> str
+  (let* ((decl (car (parse-lisp src))) (name (if (eq (car decl) 'module) (str (cadr decl)) "")))
+    (cond ((equal name "os_ref") "")
+          ((s/ends-with name ".os_ref") (sub name 0 (fx- (len name) 6)))
+          (t (error "baseline os_ref.aln has an unexpected module declaration")))))
+
+;; Stage each baseline kernel module into flat `dst-dir`, stripping any historical module prefix.
+(def- stage-base-modules ((rev str) (src-lib str) (from-git bool) (dst-dir str) (prefix str)
+                          (names (list str))) -> nil (!fs-ro !fs !exec)
   (if (null names) nil
-    (progn (write-file (cat dst-dir "/" (car names))
-                       (cat (run 30 (list "git" "show" (cat rev ":lib/" (car names)))) "\n"))
-           (git-names rev dst-dir (cdr names)))))
+    (let* ((name (car names))
+           (raw (load-base-src rev src-lib from-git name))
+           (norm (if (equal prefix "") raw
+                   (s/replace-all (s/replace-all raw (cat "(module " prefix) "(module ")
+                                  (cat "(import " prefix) "(import "))))
+      (write-file (cat dst-dir "/" name) norm)
+      (stage-base-modules rev src-lib from-git dst-dir prefix (cdr names)))))
 
 ;; Stage and build one arm: `#(native-elf wasm-module)`, the wasm module only when `node` is available.
 (def- build-arm ((dir str) (base bool) (opts (map str any)) (node (? str))) -> (vec any) (!fs-ro !fs !exec !io)
-  (let* ((exp-dir (cat dir "/lib")) (cand-exp (cat (get opts "cand_lib") "/exp")))
-    (if (not (sh/mkdir-p exp-dir)) (error (cat "failed to create " exp-dir)))
-    (copy-names cand-exp exp-dir (support-modules))
-    (cond ((not base) (copy-names cand-exp exp-dir (os-modules)))
-          ((not (equal (get opts "base_lib") "")) (copy-names (cat (get opts "base_lib") "/exp") exp-dir (os-modules)))
-          (t (git-names (get opts "base_rev") exp-dir (os-modules))))
+  (let* ((lib (cat dir "/lib")) (cand-lib (get opts "cand_lib")) (base-lib (get opts "base_lib")))
+    (if (not (sh/mkdir-p lib)) (error (cat "failed to create " lib)))
+    (copy-names cand-lib lib (support-modules))
+    (if (not base)
+      (copy-names cand-lib lib (os-modules))
+      (let* ((rev (get opts "base_rev")) (from-git (equal base-lib ""))
+             (src-lib (baseline-dir rev base-lib))
+             (prefix (base-module-prefix (load-base-src rev src-lib from-git "os_ref.aln"))))
+        (stage-base-modules rev src-lib from-git lib prefix (os-modules))))
     (copy-names "bench/alien_os" dir '("ref_workload.aln" "reference.aln" "reference_wasm.aln"))
-    (let* ((lib (cat dir "/lib")) (elf (cat dir "/sdk")) (wasm (cat dir "/sdk.wasm"))
+    (let* ((elf (cat dir "/sdk")) (wasm (cat dir "/sdk.wasm"))
            (l1 (run 300 (list "./build/alien" "-O2" "--lib-dir" lib "--file" (cat dir "/reference.aln") "--out-elf" elf)))
            (l2 (if node (run 300 (list "./build/alien" "-O2" "--target" "wasm32-web" "--lib-dir" lib
                                        "--file" (cat dir "/reference_wasm.aln") "--out-obj" wasm)) "")))
