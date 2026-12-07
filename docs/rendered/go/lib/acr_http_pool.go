@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 76 fns, 13 structs | 47 effectful]
+// [Alien pure view (go) | 83 fns, 14 structs | 50 effectful]
 // effects: spawn=3
 package acr_http_pool
 
@@ -203,7 +203,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_http_pool
 
-// export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-stats, http-pool-close
+// export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, httppooldial, make-httppooldial, httppooldial-dial-ip, httppooldial-authority, httppooldial-partition-key, httppooldial-tls-opts, httppooldial-max-response-bytes, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-dial, http-pool-dial-error, http-pool-request-pinned, http-pool-stats, http-pool-close
 
 // import acr_net as net
 
@@ -249,6 +249,21 @@ type HttpPoolResp struct {
 
 func makeHttppoolresp(status int64, headers map[string]string, body string, reused bool, resumed bool, protocol string) HttpPoolResp {
 	return HttpPoolResp{Status: status, Headers: headers, Body: body, Reused: reused, Resumed: resumed, Protocol: protocol}
+}
+
+// Opt-in pinned dial target: dial-ip (IPv4 literal) is dialed verbatim, authority ("host[:port]") is sent as
+// Host / :authority with its host as TLS SNI, partition-key isolates per top-level site, tls-opts overlays the
+// pool TLS options, and max-response-bytes > 0 caps the returned body (0 keeps the 16 MiB reader bound).
+type HttpPoolDial struct {
+	DialIp string
+	Authority string
+	PartitionKey string
+	TlsOpts map[AlSym]string
+	MaxResponseBytes int64
+}
+
+func makeHttppooldial(dialIp string, authority string, partitionKey string, tlsOpts map[AlSym]string, maxResponseBytes int64) HttpPoolDial {
+	return HttpPoolDial{DialIp: dialIp, Authority: authority, PartitionKey: partitionKey, TlsOpts: tlsOpts, MaxResponseBytes: maxResponseBytes}
 }
 
 // Aggregate runtime statistics snapshot returned by http-pool-stats.
@@ -461,6 +476,62 @@ func originKeyFor(scheme string, host string, port int64, topts map[AlSym]string
 	} else {
 		return alCat(scheme, "://", host, ":", alStr(port))
 	}
+}
+
+// True when s[i, n) holds no control byte, space or DEL (partition keys are opaque visible strings).
+// local
+func visibleP(s string, i int64, n int64) bool {
+	if (i >= n) {
+		return true
+	} else if ((alAt(s, i) <= 32) || (alAt(s, i) == 127)) {
+		return nil
+	} else {
+		return visibleP(s, alWrap((i + 1)), n)
+	}
+}
+
+// Drop every caller header whose OWS-trimmed name is "host" (any case) so only the pinned authority is sent.
+// local
+func stripHostHeaders(hdrs map[string]string, ks []string, acc map[string]string) map[string]string {
+	if (ks == nil) {
+		return acc
+	} else {
+		k := alHead(ks)
+		return stripHostHeaders(
+			hdrs,
+			alTail(ks),
+			func() any { if alEqual(hp.httpAsciiLower(hp.httpTrimOws(k)), "host") { return acc }; return alPut(acc, k, hdrs[k]) }(),
+		)
+	}
+}
+
+// Pool key binding partition-key, scheme, dial-ip, port, authority, body cap (an H2 connection's max-body) and,
+// for TLS, the full TLS scope digest; the "dial:" prefix keeps it disjoint from every legacy origin key.
+// local
+func dialOriginKey(scheme string, ip string, port int64, auth string, part string, topts map[AlSym]string, cap_2 int64) string {
+	tlsD := func() any {
+		if alEqual(scheme, "https") {
+			return tlsScopeDigest("https", ip, port, topts, "http/1.1")
+		} else if alEqual(scheme, "h2") {
+			return tlsScopeDigest("h2", ip, port, topts, "h2")
+		} else {
+			return ""
+		}
+	}()
+	return alCat("dial:", scheme, "://", ip, ":", alStr(port), "#", sha256(
+		bytesConcat(
+			[]any{
+				"alien-http-pool-dial-v1",
+				sha256(scheme),
+				sha256(ip),
+				sha256(alStr(port)),
+				sha256(auth),
+				sha256(part),
+				sha256(tlsD),
+				sha256(alStr(cap_2)),
+			},
+		),
+	))
 }
 
 // One idle HTTP/1.1 or HTTPS connection awaiting reuse before its expiry deadline.
@@ -1844,7 +1915,7 @@ func sendReleaseH1(coord AlPid[PoolCmd], origin string, conn *IdleConn, connecte
 // Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
 // local
 // !caps: !io
-func exchangeHttp(fd int64, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, reused bool) []any {
+func exchangeHttp(fd int64, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, cap_2 int64, reused bool) []any {
 	wMs := msLeft(deadlineNs)
 	if (wMs <= 0) {
 		return []any{nil, nil, nil}
@@ -1865,12 +1936,13 @@ func exchangeHttp(fd int64, host string, port int64, method string, path string,
 					return []any{nil, nil, alAnd(reused, func() any { return (msLeft(deadlineNs) > 5) })}
 				} else {
 					rem2 := msLeft(deadlineNs)
-					res := hc.readHttpResponseLoop(
+					res := hc.readHttpResponseCap(
 						fd,
 						first,
 						method,
 						func() any { if (rem2 > 0) { return rem2 }; return 1 }(),
 						16,
+						cap_2,
 					)
 					rm := alHead(res)
 					if (rm == nil) {
@@ -1887,7 +1959,7 @@ func exchangeHttp(fd int64, host string, port int64, method string, path string,
 // Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
 // local
 // !caps: !io
-func exchangeHttps(conn tls.Tlsconnection, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, reused bool, resumed bool) []any {
+func exchangeHttps(conn tls.Tlsconnection, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, cap_2 int64, reused bool, resumed bool) []any {
 	if (msLeft(deadlineNs) <= 0) {
 		return []any{nil, nil, conn, "", nil}
 	} else {
@@ -1909,12 +1981,13 @@ func exchangeHttps(conn tls.Tlsconnection, host string, port int64, method strin
 					return []any{nil, nil, alHead(rd), tls.acrTlsTakeTicket(alHead(rd)), nil}
 				} else {
 					rem2 := msLeft(deadlineNs)
-					rr := hc.tlsReadHttpResponseLoop(
+					rr := hc.tlsReadHttpResponseCap(
 						alHead(rd),
 						alTail(rd),
 						method,
 						func() any { if (rem2 > 0) { return rem2 }; return 1 }(),
 						16,
+						cap_2,
 					)
 					c3 := alAt(rr, 3)
 					rm := alAt(rr, 1)
@@ -1934,14 +2007,14 @@ func exchangeHttps(conn tls.Tlsconnection, host string, port int64, method strin
 // Perform one fresh HTTP/1.1 connect + exchange under deadline-ns and release back to pool.
 // local
 // !caps: (!io !actors !try)
-func runFreshHttp(coord AlPid[PoolCmd], origin string, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, idleNs int64, staleRetry bool, me AlPid[PoolReply], tok int64) *HttpPoolResp {
+func runFreshHttp(coord AlPid[PoolCmd], origin string, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, cap_2 int64, idleNs int64, staleRetry bool, me AlPid[PoolReply], tok int64) *HttpPoolResp {
 	cMs := msLeft(deadlineNs)
 	fd := func() any { if (cMs > 0) { return net.acrTcpConnectOpt(host, port, cMs) }; return nil }()
 	if (fd == nil) {
 		sendReleaseH1(coord, origin, nil, nil, nil, staleRetry, "", me, tok)
 		return nil
 	} else {
-		ex := exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, nil)
+		ex := exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, cap_2, nil)
 		resp := alAt(ex, 0)
 		ka := alAt(ex, 1)
 		retConn := func() any { if ((!(resp == nil)) && alTruthy(ka)) { return IdleTcp{Fd: fd, ExpiresNs: alWrap((net.acrMonotonicNs() + idleNs))} }; return nil }()
@@ -1956,18 +2029,18 @@ func runFreshHttp(coord AlPid[PoolCmd], origin string, host string, port int64, 
 // Perform one fresh HTTPS (TLS 1.3 + optional PSK ticket) connect + exchange under deadline-ns and release.
 // local
 // !caps: (!io !fs-ro !actors !try)
-func runFreshHttps(coord AlPid[PoolCmd], origin string, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, idleNs int64, topts map[AlSym]string, ticket string, staleRetry bool, me AlPid[PoolReply], tok int64) *HttpPoolResp {
+func runFreshHttps(coord AlPid[PoolCmd], origin string, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, cap_2 int64, idleNs int64, topts map[AlSym]string, ticket string, staleRetry bool, me AlPid[PoolReply], tok int64) *HttpPoolResp {
 	cMs := msLeft(deadlineNs)
 	sni := alMapGetOr(topts, alSym("sni"), host)
 	copts0 := buildTlsOpts(topts, nil, ticket, "http/1.1")
 	copts := alPut(copts0, alSym("timeout-ms"), alStr(func() any { if (cMs > 0) { return cMs }; return 1 }()))
-	conn := func() any { if (cMs > 0) { return tls.acrTlsConnectOpts(host, port, sni, copts) }; return nil }()
+	conn := func() any { if (cMs > 0) { return hc.tlsConnectSafe(host, port, sni, copts) }; return nil }()
 	if (conn == nil) {
 		sendReleaseH1(coord, origin, nil, nil, nil, staleRetry, "", me, tok)
 		return nil
 	} else {
 		resumed := tls.acrTlsResumed(conn)
-		ex := exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, nil, resumed)
+		ex := exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, cap_2, nil, resumed)
 		resp := alAt(ex, 0)
 		ka := alAt(ex, 1)
 		c3 := alAt(ex, 2)
@@ -2065,7 +2138,7 @@ func drainCancelH1(coord AlPid[PoolCmd], origin string, idleNs int64, me AlPid[P
 // Execute an HTTP/1.1 or HTTPS request under deadline-ns, retrying strictly on 0-byte stale keep-alive EOF/reset.
 // local
 // !caps: (!io !fs-ro !actors !try)
-func execH1(pool HttpPool, origin string, httpsP bool, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, topts map[AlSym]string) *HttpPoolResp {
+func execH1(pool HttpPool, origin string, httpsP bool, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, cap_2 int64, topts map[AlSym]string) *HttpPoolResp {
 	coord := httppoolCoord(pool)
 	idleNs := alWrap((httppooloptsMaxIdleMs(httppoolOpts(pool)) * 1000000))
 	tok := nextTok(pool)
@@ -2140,6 +2213,7 @@ func execH1(pool HttpPool, origin string, httpsP bool, host string, port int64, 
 					headers,
 					body,
 					deadlineNs,
+					cap_2,
 					idleNs,
 					topts,
 					tkt,
@@ -2158,6 +2232,7 @@ func execH1(pool HttpPool, origin string, httpsP bool, host string, port int64, 
 					headers,
 					body,
 					deadlineNs,
+					cap_2,
 					idleNs,
 					nil,
 					me,
@@ -2168,7 +2243,7 @@ func execH1(pool HttpPool, origin string, httpsP bool, host string, port int64, 
 		if __xar_v, ok := __xar_m.(CheckoutTcp); ok {
 			fd := __xar_v.Fd
 			_ = fd
-			ex := exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, true)
+			ex := exchangeHttp(fd, host, port, method, path, headers, body, deadlineNs, cap_2, true)
 			resp := alAt(ex, 0)
 			ka := alAt(ex, 1)
 			stale := alAt(ex, 2)
@@ -2191,6 +2266,7 @@ func execH1(pool HttpPool, origin string, httpsP bool, host string, port int64, 
 					headers,
 					body,
 					deadlineNs,
+					cap_2,
 					idleNs,
 					true,
 					me,
@@ -2207,7 +2283,7 @@ func execH1(pool HttpPool, origin string, httpsP bool, host string, port int64, 
 			_ = conn
 			cachedTkt := __xar_v.Ticket
 			_ = cachedTkt
-			ex := exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, true, nil)
+			ex := exchangeHttps(conn, host, port, method, path, headers, body, deadlineNs, cap_2, true, nil)
 			resp := alAt(ex, 0)
 			ka := alAt(ex, 1)
 			c3 := alAt(ex, 2)
@@ -2241,6 +2317,7 @@ func execH1(pool HttpPool, origin string, httpsP bool, host string, port int64, 
 					headers,
 					body,
 					deadlineNs,
+					cap_2,
 					idleNs,
 					topts,
 					bestTkt,
@@ -2262,10 +2339,11 @@ func execH1(pool HttpPool, origin string, httpsP bool, host string, port int64, 
 	}
 }
 
-// Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns.
+// Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns; a non-empty auth is the
+// RFC 9113 :authority (else host:port for h2c, sni:port for h2).
 // local
 // !caps: (!io !fs-ro !actors !try)
-func connectH2One(tlsP bool, host string, port int64, topts map[AlSym]string, ticket string, deadlineNs int64) []any {
+func connectH2One(tlsP bool, host string, auth string, port int64, topts map[AlSym]string, ticket string, deadlineNs int64, cap_2 int64) []any {
 	cMs := msLeft(deadlineNs)
 	if (cMs <= 0) {
 		return []any{nil, nil, ""}
@@ -2277,9 +2355,9 @@ func connectH2One(tlsP bool, host string, port int64, topts map[AlSym]string, ti
 			return []any{
 				h2.acrH2ConnectTransportOpts(
 					h2.acrH2TcpTransport(fd),
-					alCat(host, ":", alStr(port)),
+					func() any { if (alLen(auth) > 0) { return auth }; return alCat(host, ":", alStr(port)) }(),
 					"http",
-					16777216,
+					cap_2,
 				),
 				nil,
 				"",
@@ -2289,21 +2367,30 @@ func connectH2One(tlsP bool, host string, port int64, topts map[AlSym]string, ti
 		sni := alMapGetOr(topts, alSym("sni"), host)
 		copts0 := buildTlsOpts(topts, nil, ticket, "h2")
 		copts := alPut(copts0, alSym("timeout-ms"), alStr(cMs))
-		conn := tls.acrTlsConnectOpts(host, port, sni, copts)
+		conn := hc.tlsConnectSafe(host, port, sni, copts)
 		if (conn == nil) {
 			return []any{nil, nil, ""}
 		} else if (!(alEqual(tls.acrTlsAlpn(conn), "h2"))) {
-			tls.acrTlsClose(conn)
+			xaTry(
+				func() bool {
+					return tls.acrTlsClose(conn)
+				},
+			)
 			return []any{nil, nil, ""}
 		} else {
 			resumed := tls.acrTlsResumed(conn)
 			tkt := tls.acrTlsTakeTicket(conn)
 			sp := gt.tlsSplit(conn)
 			if (sp == nil) {
+				xaTry(
+					func() bool {
+						return tls.acrTlsClose(conn)
+					},
+				)
 				return []any{nil, resumed, tkt}
 			} else {
-				auth := alCat(func() any { if (alLen(sni) > 0) { return sni }; return host }(), ":", alStr(port))
-				cli := h2.acrH2ConnectTransportOpts(alHead(sp), auth, "https", 16777216)
+				a1 := func() any { if (alLen(auth) > 0) { return auth }; return alCat(func() any { if (alLen(sni) > 0) { return sni }; return host }(), ":", alStr(port)) }()
+				cli := h2.acrH2ConnectTransportOpts(alHead(sp), a1, "https", cap_2)
 				return []any{cli, resumed, tkt}
 			}
 		}
@@ -2364,7 +2451,7 @@ func drainCancelH2(coord AlPid[PoolCmd], origin string, me AlPid[PoolReply], tok
 // Execute an HTTP/2 request under one overall deadline-ns, with stream-isolated timeouts and GOAWAY drain.
 // local
 // !caps: (!io !fs-ro !actors !try)
-func execH2(pool HttpPool, origin string, tlsP bool, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, topts map[AlSym]string, canRetry bool) *HttpPoolResp {
+func execH2(pool HttpPool, origin string, tlsP bool, host string, auth string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, cap_2 int64, topts map[AlSym]string, canRetry bool) *HttpPoolResp {
 	coord := httppoolCoord(pool)
 	tok := nextTok(pool)
 	wMs := msLeft(deadlineNs)
@@ -2420,7 +2507,7 @@ func execH2(pool HttpPool, origin string, tlsP bool, host string, port int64, me
 		if __xar_v, ok := __xar_m.(CheckoutH2Connect); ok {
 			tkt := __xar_v.Ticket
 			_ = tkt
-			cr := connectH2One(tlsP, host, port, topts, tkt, deadlineNs)
+			cr := connectH2One(tlsP, host, auth, port, topts, tkt, deadlineNs, cap_2)
 			cli := alAt(cr, 0)
 			resumed := alAt(cr, 1)
 			tkt1 := alAt(cr, 2)
@@ -2480,12 +2567,14 @@ func execH2(pool HttpPool, origin string, tlsP bool, host string, port int64, me
 						origin,
 						tlsP,
 						host,
+						auth,
 						port,
 						method,
 						path,
 						headers,
 						body,
 						deadlineNs,
+						cap_2,
 						topts,
 						sid,
 						c0,
@@ -2511,12 +2600,14 @@ func execH2(pool HttpPool, origin string, tlsP bool, host string, port int64, me
 				origin,
 				tlsP,
 				host,
+				auth,
 				port,
 				method,
 				path,
 				headers,
 				body,
 				deadlineNs,
+				cap_2,
 				topts,
 				sid,
 				cli,
@@ -2564,7 +2655,7 @@ func h2RequestUntil(cli h2.H2client, method string, path string, headers map[str
 //   - fatal transport/protocol errors evict & close immediately ('dead)
 // local
 // !caps: (!io !fs-ro !actors !try)
-func runH2OnSlot(pool HttpPool, origin string, tlsP bool, host string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, topts map[AlSym]string, slotId int64, cli h2.H2client, reused bool, resumed bool, canRetry bool, me AlPid[PoolReply], tok int64) *HttpPoolResp {
+func runH2OnSlot(pool HttpPool, origin string, tlsP bool, host string, auth string, port int64, method string, path string, headers map[string]string, body string, deadlineNs int64, cap_2 int64, topts map[AlSym]string, slotId int64, cli h2.H2client, reused bool, resumed bool, canRetry bool, me AlPid[PoolReply], tok int64) *HttpPoolResp {
 	coord := httppoolCoord(pool)
 	res := h2RequestUntil(cli, method, path, headers, body, deadlineNs)
 	_ = res
@@ -2599,13 +2690,28 @@ func runH2OnSlot(pool HttpPool, origin string, tlsP bool, host string, port int6
 			PoolH2Done{Origin: origin, SlotId: slotId, Health: alSym("drain"), StaleRetry: retry, Holder: me, Tok: tok},
 		)
 		if alTruthy(retry) {
-			return execH2(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, nil)
+			return execH2(
+				pool,
+				origin,
+				tlsP,
+				host,
+				auth,
+				port,
+				method,
+				path,
+				headers,
+				body,
+				deadlineNs,
+				cap_2,
+				topts,
+				nil,
+			)
 		} else {
 			panic("non-exhaustive")
 		}
 	}
 	if false {
-		if alEqual(detail, "request timeout") {
+		if (alEqual(detail, "request timeout") || alEqual(detail, "response body exceeds max-body")) {
 			safeSend(
 				coord,
 				PoolH2Done{Origin: origin, SlotId: slotId, Health: alSym("ok"), StaleRetry: nil, Holder: me, Tok: tok},
@@ -2618,7 +2724,22 @@ func runH2OnSlot(pool HttpPool, origin string, tlsP bool, host string, port int6
 				PoolH2Done{Origin: origin, SlotId: slotId, Health: alSym("drain"), StaleRetry: retry, Holder: me, Tok: tok},
 			)
 			if alTruthy(retry) {
-				return execH2(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, nil)
+				return execH2(
+					pool,
+					origin,
+					tlsP,
+					host,
+					auth,
+					port,
+					method,
+					path,
+					headers,
+					body,
+					deadlineNs,
+					cap_2,
+					topts,
+					nil,
+				)
 			} else {
 				panic("non-exhaustive")
 			}
@@ -2639,7 +2760,22 @@ func runH2OnSlot(pool HttpPool, origin string, tlsP bool, host string, port int6
 				PoolH2Done{Origin: origin, SlotId: slotId, Health: alSym("dead"), StaleRetry: retry, Holder: me, Tok: tok},
 			)
 			if alTruthy(retry) {
-				return execH2(pool, origin, tlsP, host, port, method, path, headers, body, deadlineNs, topts, nil)
+				return execH2(
+					pool,
+					origin,
+					tlsP,
+					host,
+					auth,
+					port,
+					method,
+					path,
+					headers,
+					body,
+					deadlineNs,
+					cap_2,
+					topts,
+					nil,
+				)
 			} else {
 				panic("non-exhaustive")
 			}
@@ -2664,31 +2800,165 @@ func httpPoolNew(opts HttpPoolOpts) HttpPool {
 	return makeHttppool(coord, tgen, o)
 }
 
-// Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
-// Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+// Validate the request line target and route one pooled request to the HTTP/1.1, HTTPS, h2c or h2 executor;
+// host is the socket dial target, a non-empty auth overrides the HTTP/2 :authority, and cap bounds the body read.
+// local
 // !caps: (!io !fs-ro !actors !try)
-func httpPoolRequestOpts(pool HttpPool, scheme string, host string, port int64, method string, path string, headers map[string]string, body string, timeoutMs int64, tlsOverride *map[AlSym]string) *HttpPoolResp {
+func poolDispatch(pool HttpPool, scheme string, origin string, host string, auth string, port int64, method string, path string, headers map[string]string, body string, timeoutMs int64, topts map[AlSym]string, cap_2 int64) *HttpPoolResp {
 	reqPath := func() any { if (alLen(path) > 0) { return path }; return "/" }()
-	o := httppoolOpts(pool)
-	tmo := func() any { if (timeoutMs > 0) { return timeoutMs }; return httppooloptsRequestTimeoutMs(o) }()
+	tmo := func() any { if (timeoutMs > 0) { return timeoutMs }; return httppooloptsRequestTimeoutMs(httppoolOpts(pool)) }()
 	deadlineNs := alWrap((net.acrMonotonicNs() + alWrap((tmo * 1000000))))
-	topts := buildTlsOpts(httppooloptsTlsOpts(o), tlsOverride, "", "")
-	origin := originKeyFor(scheme, host, port, topts)
 	if (!(alTruthy(hp.httpTokenRangeP(method, 0, alLen(method))) &&
 		alTruthy(hp.wireAtomP(reqPath)) &&
 		alTruthy(hp.wireAtomP(host)) &&
 		(port > 0))) {
 		return nil
 	} else if alEqual(scheme, "http") {
-		return execH1(pool, origin, nil, host, port, method, reqPath, headers, body, deadlineNs, topts)
+		return execH1(pool, origin, nil, host, port, method, reqPath, headers, body, deadlineNs, cap_2, topts)
 	} else if alEqual(scheme, "https") {
-		return execH1(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, topts)
+		return execH1(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, cap_2, topts)
 	} else if alEqual(scheme, "h2c") {
-		return execH2(pool, origin, nil, host, port, method, reqPath, headers, body, deadlineNs, topts, true)
+		return execH2(
+			pool,
+			origin,
+			nil,
+			host,
+			auth,
+			port,
+			method,
+			reqPath,
+			headers,
+			body,
+			deadlineNs,
+			cap_2,
+			topts,
+			true,
+		)
 	} else if alEqual(scheme, "h2") {
-		return execH2(pool, origin, true, host, port, method, reqPath, headers, body, deadlineNs, topts, true)
+		return execH2(
+			pool,
+			origin,
+			true,
+			host,
+			auth,
+			port,
+			method,
+			reqPath,
+			headers,
+			body,
+			deadlineNs,
+			cap_2,
+			topts,
+			true,
+		)
 	} else {
 		return nil
+	}
+}
+
+// Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
+// Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+// !caps: (!io !fs-ro !actors !try)
+func httpPoolRequestOpts(pool HttpPool, scheme string, host string, port int64, method string, path string, headers map[string]string, body string, timeoutMs int64, tlsOverride *map[AlSym]string) *HttpPoolResp {
+	topts := buildTlsOpts(httppooloptsTlsOpts(httppoolOpts(pool)), tlsOverride, "", "")
+	return poolDispatch(
+		pool,
+		scheme,
+		originKeyFor(scheme, host, port, topts),
+		host,
+		"",
+		port,
+		method,
+		path,
+		headers,
+		body,
+		timeoutMs,
+		topts,
+		16777216,
+	)
+}
+
+// Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics).
+func httpPoolDial(dialIp string, authority string, partitionKey string, tlsOpts map[AlSym]string) HttpPoolDial {
+	return makeHttppooldial(dialIp, authority, partitionKey, tlsOpts, 0)
+}
+
+// Fail-closed check of a pinned request: "" when valid, else the first defect as a stable ERR_POOL_* code. An
+// authority port must equal port. TLS schemes need a DNS-name or IPv4 authority (no bracketed IPv6 SNI), a 32-byte
+// 'pin or a 'ca-pem after merging pool defaults (CA contents are verified at connect), never
+// 'insecure-skip-verify, and any explicit 'sni must equal the authority host.
+// !caps: !io
+func httpPoolDialError(pool HttpPool, scheme string, d HttpPoolDial, port int64) string {
+	ip := httppooldialDialIp(d)
+	asp := hc.httpAuthoritySplit(httppooldialAuthority(d))
+	ah := alHead(asp)
+	pk := httppooldialPartitionKey(d)
+	to_2 := buildTlsOpts(httppooloptsTlsOpts(httppoolOpts(pool)), httppooldialTlsOpts(d), "", "")
+	pin := alMapGetOr(to_2, alSym("pin"), "")
+	if (!(alEqual(scheme, "http") ||
+		alEqual(scheme, "https") ||
+		alEqual(scheme, "h2c") ||
+		alEqual(scheme, "h2"))) {
+		return "ERR_POOL_SCHEME"
+	} else if (!((port > 0) && (port <= 65535))) {
+		return "ERR_POOL_PORT"
+	} else if (!alTruthy(hc.httpIpv4LiteralP(ip))) {
+		return "ERR_POOL_DIAL_IP"
+	} else if (alEqual(ah, "") || (!((alTail(asp) == 0) || (alTail(asp) == port)))) {
+		return "ERR_POOL_AUTHORITY"
+	} else if (!((alLen(pk) <= 2048) && alTruthy(visibleP(pk, 0, alLen(pk))))) {
+		return "ERR_POOL_PARTITION"
+	} else if (httppooldialMaxResponseBytes(d) < 0) {
+		return "ERR_POOL_LIMIT"
+	} else if (alEqual(scheme, "http") || alEqual(scheme, "h2c")) {
+		return ""
+	} else if ((alAt(httppooldialAuthority(d), 0) == 91) ||
+		(!(alEqual(alMapGetOr(to_2, alSym("sni"), ah), ah)))) {
+		return "ERR_POOL_SNI"
+	} else if (!(alEqual(alMapGetOr(to_2, alSym("insecure-skip-verify"), "false"), "false"))) {
+		return "ERR_POOL_TLS_INSECURE"
+	} else if (!((alLen(pin) == 32) || (alEqual(pin, "") && (alLen(alMapGetOr(to_2, alSym("ca-pem"), "")) > 0)))) {
+		return "ERR_POOL_TLS_TRUST"
+	} else {
+		return ""
+	}
+}
+
+// DNS-rebind-safe pooled request: dials the validated dial-ip verbatim while sending the authority as the only
+// HTTP/1.1 Host (caller host headers are dropped) or as HTTP/2 :authority, and its host as TLS SNI. Connections,
+// H2 streams and PSK tickets are keyed by (partition-key, scheme, dial-ip, port, authority, cap, TLS scope), so
+// distinct sites, vhosts or pins never share one (a caller or pool-default 'session-ticket is dropped). Returns nil
+// on invalid input (before any I/O), on an unloadable 'ca-pem or client identity, on failure, or once a body exceeds
+// max-response-bytes (the read stops there and that HTTP/1.1 connection is not pooled).
+// !caps: (!io !fs-ro !actors !try)
+func httpPoolRequestPinned(pool HttpPool, scheme string, d HttpPoolDial, port int64, method string, path string, headers map[string]string, body string, timeoutMs int64) *HttpPoolResp {
+	if (!(alEqual(httpPoolDialError(pool, scheme, d, port), ""))) {
+		return nil
+	} else {
+		auth := httppooldialAuthority(d)
+		ip := httppooldialDialIp(d)
+		to_2 := alDel(buildTlsOpts(httppooloptsTlsOpts(httppoolOpts(pool)), httppooldialTlsOpts(d), "", ""), alSym("session-ticket"))
+		topts := alPut(to_2, alSym("sni"), alHead(hc.httpAuthoritySplit(auth)))
+		h1P := (alEqual(scheme, "http") || alEqual(scheme, "https"))
+		hdrs0 := stripHostHeaders(headers, mapKeys(headers), map[any]any{})
+		cap0 := httppooldialMaxResponseBytes(d)
+		cap_2 := func() any { if ((cap0 > 0) && (cap0 < 16777216)) { return cap0 }; return 16777216 }()
+		origin := dialOriginKey(scheme, ip, port, auth, httppooldialPartitionKey(d), topts, cap_2)
+		return poolDispatch(
+			pool,
+			scheme,
+			origin,
+			ip,
+			func() any { if alTruthy(h1P) { return "" }; return auth }(),
+			port,
+			method,
+			path,
+			func() any { if alTruthy(h1P) { return alPut(hdrs0, "Host", auth) }; return hdrs0 }(),
+			body,
+			timeoutMs,
+			topts,
+			cap_2,
+		)
 	}
 }
 

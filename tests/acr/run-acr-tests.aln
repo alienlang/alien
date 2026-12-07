@@ -1020,6 +1020,7 @@
                                     "t_r12_acr_net_sup_cluster"
                                     "t_w11e_grpc_bidi_health"
                                     "t_w11e_http_pool_psk"
+                                    "t_w13e_browser_pool"
                                     "t_w12e_grpc_h3_psk"
                                     "t_w11e_raft_wal_membership"
                                     "t_w12c_raft_perf"

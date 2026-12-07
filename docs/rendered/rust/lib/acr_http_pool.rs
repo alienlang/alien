@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 76 fns, 13 structs | 47 effectful]
+// [Alien pure view (rust) | 83 fns, 14 structs | 50 effectful]
 // effects: spawn=3
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -17,7 +17,7 @@ fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_pool {
-    // export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-stats, http-pool-close
+    // export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, httppooldial, make-httppooldial, httppooldial-dial-ip, httppooldial-authority, httppooldial-partition-key, httppooldial-tls-opts, httppooldial-max-response-bytes, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-dial, http-pool-dial-error, http-pool-request-pinned, http-pool-stats, http-pool-close
 
     use acr_net as net;
 
@@ -63,6 +63,21 @@ pub mod acr_http_pool {
 
     pub fn make_httppoolresp(status: i64, headers: HashMap<String, String>, body: String, reused: bool, resumed: bool, protocol: String) -> HttpPoolResp {
         HttpPoolResp { status, headers, body, reused, resumed, protocol }
+    }
+
+    /// Opt-in pinned dial target: dial-ip (IPv4 literal) is dialed verbatim, authority ("host[:port]") is sent as
+    /// Host / :authority with its host as TLS SNI, partition-key isolates per top-level site, tls-opts overlays the
+    /// pool TLS options, and max-response-bytes > 0 caps the returned body (0 keeps the 16 MiB reader bound).
+    pub struct HttpPoolDial {
+        pub dial_ip: String,
+        pub authority: String,
+        pub partition_key: String,
+        pub tls_opts: HashMap<Symbol, String>,
+        pub max_response_bytes: i64,
+    }
+
+    pub fn make_httppooldial(dial_ip: String, authority: String, partition_key: String, tls_opts: HashMap<Symbol, String>, max_response_bytes: i64) -> HttpPoolDial {
+        HttpPoolDial { dial_ip, authority, partition_key, tls_opts, max_response_bytes }
     }
 
     /// Aggregate runtime statistics snapshot returned by http-pool-stats.
@@ -260,6 +275,54 @@ pub mod acr_http_pool {
         } else {
             concat(scheme, "://", host, ":", port.to_string())
         }
+    }
+
+    /// True when s[i, n) holds no control byte, space or DEL (partition keys are opaque visible strings).
+    // local
+    fn visible_p(s: String, i: i64, n: i64) -> bool {
+        if (i >= n) {
+            true
+        } else if ((al_at(s, i) <= 32) || (al_at(s, i) == 127)) {
+            None
+        } else {
+            visible_p(s, al_wrap((i + 1)), n)
+        }
+    }
+
+    /// Drop every caller header whose OWS-trimmed name is "host" (any case) so only the pinned authority is sent.
+    // local
+    fn strip_host_headers(hdrs: HashMap<String, String>, ks: Vec<String>, acc: HashMap<String, String>) -> HashMap<String, String> {
+        if ks.is_none() {
+            acc
+        } else {
+            let k = head(ks);
+            strip_host_headers(hdrs, tail(ks), if (hp::http_ascii_lower(hp::http_trim_ows(k)) == "host") {
+                acc
+            } else {
+                map_put(acc, k, hdrs.get(k))
+            })
+        }
+    }
+
+    /// Pool key binding partition-key, scheme, dial-ip, port, authority, body cap (an H2 connection's max-body) and,
+    /// for TLS, the full TLS scope digest; the "dial:" prefix keeps it disjoint from every legacy origin key.
+    // local
+    fn dial_origin_key(scheme: String, ip: String, port: i64, auth: String, part: String, topts: HashMap<Symbol, String>, cap: i64) -> String {
+        let tls_d = (if (scheme == "https") { tls_scope_digest("https", ip, port, topts, "http/1.1") } else { (if (scheme == "h2") { tls_scope_digest("h2", ip, port, topts, "h2") } else { "" }) });
+        concat("dial:", scheme, "://", ip, ":", port.to_string(), "#", sha256(
+            bytes_concat(
+                vec![
+                    "alien-http-pool-dial-v1",
+                    sha256(scheme),
+                    sha256(ip),
+                    sha256(port.to_string()),
+                    sha256(auth),
+                    sha256(part),
+                    sha256(tls_d),
+                    sha256(cap.to_string())
+                ]
+            )
+        ))
     }
 
     /// One idle HTTP/1.1 or HTTPS connection awaiting reuse before its expiry deadline.
@@ -1410,7 +1473,7 @@ pub mod acr_http_pool {
     /// Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
     // local
     // !caps: !io
-    fn exchange_http(fd: i64, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, reused: bool) -> (Option<HttpPoolResp>, bool, bool) {
+    fn exchange_http(fd: i64, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, cap: i64, reused: bool) -> (Option<HttpPoolResp>, bool, bool) {
         let w_ms = ms_left(deadline_ns);
         if (w_ms <= 0) {
             vec![None, None, None]
@@ -1431,7 +1494,7 @@ pub mod acr_http_pool {
                         vec![None, None, (if al_truthy(&(reused)) { (ms_left(deadline_ns) > 5) } else { None })]
                     } else {
                         let rem2 = ms_left(deadline_ns);
-                        let res = hc::read_http_response_loop(fd, first, method, (if (rem2 > 0) { rem2 } else { 1 }), 16);
+                        let res = hc::read_http_response_cap(fd, first, method, (if (rem2 > 0) { rem2 } else { 1 }), 16, cap);
                         let rm = head(res);
                         if rm.is_none() {
                             vec![None, None, None]
@@ -1447,7 +1510,7 @@ pub mod acr_http_pool {
     /// Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
     // local
     // !caps: !io
-    fn exchange_https(conn: tls::Tlsconnection, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, reused: bool, resumed: bool) -> (Option<HttpPoolResp>, bool, tls::Tlsconnection, String, bool) {
+    fn exchange_https(conn: tls::Tlsconnection, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, cap: i64, reused: bool, resumed: bool) -> (Option<HttpPoolResp>, bool, tls::Tlsconnection, String, bool) {
         if (ms_left(deadline_ns) <= 0) {
             vec![None, None, conn, "", None]
         } else {
@@ -1469,7 +1532,14 @@ pub mod acr_http_pool {
                         vec![None, None, head(rd), tls::acr_tls_take_ticket(head(rd)), None]
                     } else {
                         let rem2 = ms_left(deadline_ns);
-                        let rr = hc::tls_read_http_response_loop(head(rd), tail(rd), method, (if (rem2 > 0) { rem2 } else { 1 }), 16);
+                        let rr = hc::tls_read_http_response_cap(
+                            head(rd),
+                            tail(rd),
+                            method,
+                            (if (rem2 > 0) { rem2 } else { 1 }),
+                            16,
+                            cap
+                        );
                         let c3 = al_at(rr, 3);
                         let rm = al_at(rr, 1);
                         let tkt = tls::acr_tls_take_ticket(c3);
@@ -1488,14 +1558,14 @@ pub mod acr_http_pool {
     /// Perform one fresh HTTP/1.1 connect + exchange under deadline-ns and release back to pool.
     // local
     // !caps: (!io !actors !try)
-    fn run_fresh_http(coord: Pid<PoolCmd>, origin: String, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, idle_ns: i64, stale_retry: bool, me: Pid<PoolReply>, tok: i64) -> Option<HttpPoolResp> {
+    fn run_fresh_http(coord: Pid<PoolCmd>, origin: String, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, cap: i64, idle_ns: i64, stale_retry: bool, me: Pid<PoolReply>, tok: i64) -> Option<HttpPoolResp> {
         let c_ms = ms_left(deadline_ns);
         let fd = (if (c_ms > 0) { net::acr_tcp_connect_opt(host, port, c_ms) } else { None });
         if fd.is_none() {
             send_release_h1(coord, origin, None, None, None, stale_retry, "", me, tok);
             None
         } else {
-            let ex = exchange_http(fd, host, port, method, path, headers, body, deadline_ns, None);
+            let ex = exchange_http(fd, host, port, method, path, headers, body, deadline_ns, cap, None);
             let resp = al_at(ex, 0);
             let ka = al_at(ex, 1);
             let ret_conn = if ((!resp.is_none()) && al_truthy(&(ka))) {
@@ -1514,18 +1584,18 @@ pub mod acr_http_pool {
     /// Perform one fresh HTTPS (TLS 1.3 + optional PSK ticket) connect + exchange under deadline-ns and release.
     // local
     // !caps: (!io !fs-ro !actors !try)
-    fn run_fresh_https(coord: Pid<PoolCmd>, origin: String, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, idle_ns: i64, topts: HashMap<Symbol, String>, ticket: String, stale_retry: bool, me: Pid<PoolReply>, tok: i64) -> Option<HttpPoolResp> {
+    fn run_fresh_https(coord: Pid<PoolCmd>, origin: String, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, cap: i64, idle_ns: i64, topts: HashMap<Symbol, String>, ticket: String, stale_retry: bool, me: Pid<PoolReply>, tok: i64) -> Option<HttpPoolResp> {
         let c_ms = ms_left(deadline_ns);
         let sni = al_map_get_or(topts, sym("sni"), host);
         let copts0 = build_tls_opts(topts, None, ticket, "http/1.1");
         let copts = map_put(copts0, sym("timeout-ms"), (if (c_ms > 0) { c_ms } else { 1 }).to_string());
-        let conn = (if (c_ms > 0) { tls::acr_tls_connect_opts(host, port, sni, copts) } else { None });
+        let conn = (if (c_ms > 0) { hc::tls_connect_safe(host, port, sni, copts) } else { None });
         if conn.is_none() {
             send_release_h1(coord, origin, None, None, None, stale_retry, "", me, tok);
             None
         } else {
             let resumed = tls::acr_tls_resumed(conn);
-            let ex = exchange_https(conn, host, port, method, path, headers, body, deadline_ns, None, resumed);
+            let ex = exchange_https(conn, host, port, method, path, headers, body, deadline_ns, cap, None, resumed);
             let resp = al_at(ex, 0);
             let ka = al_at(ex, 1);
             let c3 = al_at(ex, 2);
@@ -1585,7 +1655,7 @@ pub mod acr_http_pool {
     /// Execute an HTTP/1.1 or HTTPS request under deadline-ns, retrying strictly on 0-byte stale keep-alive EOF/reset.
     // local
     // !caps: (!io !fs-ro !actors !try)
-    fn exec_h1(pool: HttpPool, origin: String, https_p: bool, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, topts: HashMap<Symbol, String>) -> Option<HttpPoolResp> {
+    fn exec_h1(pool: HttpPool, origin: String, https_p: bool, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, cap: i64, topts: HashMap<Symbol, String>) -> Option<HttpPoolResp> {
         let coord = httppool_coord(pool);
         let idle_ns = al_wrap((httppoolopts_max_idle_ms(httppool_opts(pool)) * 1000000));
         let tok = next_tok(pool);
@@ -1626,13 +1696,13 @@ pub mod acr_http_pool {
             match co {
                 acr_http_pool::PoolReply::CheckoutFresh(_, tkt) => {
                     if al_truthy(&(https_p)) {
-                        run_fresh_https(coord, origin, host, port, method, path, headers, body, deadline_ns, idle_ns, topts, tkt, None, me, tok)
+                        run_fresh_https(coord, origin, host, port, method, path, headers, body, deadline_ns, cap, idle_ns, topts, tkt, None, me, tok)
                     } else {
-                        run_fresh_http(coord, origin, host, port, method, path, headers, body, deadline_ns, idle_ns, None, me, tok)
+                        run_fresh_http(coord, origin, host, port, method, path, headers, body, deadline_ns, cap, idle_ns, None, me, tok)
                     }
                 }
                 acr_http_pool::PoolReply::CheckoutTcp(_, fd) => {
-                    let ex = exchange_http(fd, host, port, method, path, headers, body, deadline_ns, true);
+                    let ex = exchange_http(fd, host, port, method, path, headers, body, deadline_ns, cap, true);
                     let resp = al_at(ex, 0);
                     let ka = al_at(ex, 1);
                     let stale = al_at(ex, 2);
@@ -1649,7 +1719,7 @@ pub mod acr_http_pool {
                         resp
                     } else if (al_truthy(&(stale)) && al_truthy(&(idempotent_method_p(method))) && (ms_left(deadline_ns) > 0)) {
                         net::acr_tcp_close(fd);
-                        run_fresh_http(coord, origin, host, port, method, path, headers, body, deadline_ns, idle_ns, true, me, tok)
+                        run_fresh_http(coord, origin, host, port, method, path, headers, body, deadline_ns, cap, idle_ns, true, me, tok)
                     } else {
                         net::acr_tcp_close(fd);
                         send_release_h1(coord, origin, None, None, None, None, "", me, tok);
@@ -1657,7 +1727,7 @@ pub mod acr_http_pool {
                     }
                 }
                 acr_http_pool::PoolReply::CheckoutTls(_, conn, cached_tkt) => {
-                    let ex = exchange_https(conn, host, port, method, path, headers, body, deadline_ns, true, None);
+                    let ex = exchange_https(conn, host, port, method, path, headers, body, deadline_ns, cap, true, None);
                     let resp = al_at(ex, 0);
                     let ka = al_at(ex, 1);
                     let c3 = al_at(ex, 2);
@@ -1685,7 +1755,7 @@ pub mod acr_http_pool {
                                 tls::acr_tls_close(c3)
                             })
                         );
-                        run_fresh_https(coord, origin, host, port, method, path, headers, body, deadline_ns, idle_ns, topts, best_tkt, true, me, tok)
+                        run_fresh_https(coord, origin, host, port, method, path, headers, body, deadline_ns, cap, idle_ns, topts, best_tkt, true, me, tok)
                     } else {
                         xa_try(
                             (|| -> bool {
@@ -1703,10 +1773,11 @@ pub mod acr_http_pool {
         }
     }
 
-    /// Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns.
+    /// Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns; a non-empty auth is the
+    /// RFC 9113 :authority (else host:port for h2c, sni:port for h2).
     // local
     // !caps: (!io !fs-ro !actors !try)
-    fn connect_h2_one(tls_p: bool, host: String, port: i64, topts: HashMap<Symbol, String>, ticket: String, deadline_ns: i64) -> (Option<h2::H2client>, bool, String) {
+    fn connect_h2_one(tls_p: bool, host: String, auth: String, port: i64, topts: HashMap<Symbol, String>, ticket: String, deadline_ns: i64, cap: i64) -> (Option<h2::H2client>, bool, String) {
         let c_ms = ms_left(deadline_ns);
         if (c_ms <= 0) {
             vec![None, None, ""]
@@ -1718,9 +1789,9 @@ pub mod acr_http_pool {
                 vec![
                     h2::acr_h2_connect_transport_opts(
                         h2::acr_h2_tcp_transport(fd),
-                        concat(host, ":", port.to_string()),
+                        (if (auth.len() > 0) { auth } else { concat(host, ":", port.to_string()) }),
                         "http",
-                        16777216
+                        cap
                     ),
                     None,
                     ""
@@ -1730,21 +1801,34 @@ pub mod acr_http_pool {
             let sni = al_map_get_or(topts, sym("sni"), host);
             let copts0 = build_tls_opts(topts, None, ticket, "h2");
             let copts = map_put(copts0, sym("timeout-ms"), c_ms.to_string());
-            let conn = tls::acr_tls_connect_opts(host, port, sni, copts);
+            let conn = hc::tls_connect_safe(host, port, sni, copts);
             if conn.is_none() {
                 vec![None, None, ""]
             } else if (!(tls::acr_tls_alpn(conn) == "h2")) {
-                tls::acr_tls_close(conn);
+                xa_try(
+                    (|| -> bool {
+                        tls::acr_tls_close(conn)
+                    })
+                );
                 vec![None, None, ""]
             } else {
                 let resumed = tls::acr_tls_resumed(conn);
                 let tkt = tls::acr_tls_take_ticket(conn);
                 let sp = gt::tls_split(conn);
                 if sp.is_none() {
+                    xa_try(
+                        (|| -> bool {
+                            tls::acr_tls_close(conn)
+                        })
+                    );
                     vec![None, resumed, tkt]
                 } else {
-                    let auth = concat((if (sni.len() > 0) { sni } else { host }), ":", port.to_string());
-                    let cli = h2::acr_h2_connect_transport_opts(head(sp), auth, "https", 16777216);
+                    let a1 = if (auth.len() > 0) {
+                        auth
+                    } else {
+                        concat((if (sni.len() > 0) { sni } else { host }), ":", port.to_string())
+                    };
+                    let cli = h2::acr_h2_connect_transport_opts(head(sp), a1, "https", cap);
                     vec![cli, resumed, tkt]
                 }
             }
@@ -1785,7 +1869,7 @@ pub mod acr_http_pool {
     /// Execute an HTTP/2 request under one overall deadline-ns, with stream-isolated timeouts and GOAWAY drain.
     // local
     // !caps: (!io !fs-ro !actors !try)
-    fn exec_h2(pool: HttpPool, origin: String, tls_p: bool, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, topts: HashMap<Symbol, String>, can_retry: bool) -> Option<HttpPoolResp> {
+    fn exec_h2(pool: HttpPool, origin: String, tls_p: bool, host: String, auth: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, cap: i64, topts: HashMap<Symbol, String>, can_retry: bool) -> Option<HttpPoolResp> {
         let coord = httppool_coord(pool);
         let tok = next_tok(pool);
         let w_ms = ms_left(deadline_ns);
@@ -1821,7 +1905,7 @@ pub mod acr_http_pool {
             };
             match co {
                 acr_http_pool::PoolReply::CheckoutH2Connect(_, tkt) => {
-                    let cr = connect_h2_one(tls_p, host, port, topts, tkt, deadline_ns);
+                    let cr = connect_h2_one(tls_p, host, auth, port, topts, tkt, deadline_ns, cap);
                     let cli = al_at(cr, 0);
                     let resumed = al_at(cr, 1);
                     let tkt1 = al_at(cr, 2);
@@ -1855,7 +1939,7 @@ pub mod acr_http_pool {
                         };
                         match reg {
                             acr_http_pool::PoolReply::CheckoutH2Use(_, sid, c0, reused) => {
-                                run_h2_on_slot(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, sid, c0, reused, resumed, can_retry, me, tok2)
+                                run_h2_on_slot(pool, origin, tls_p, host, auth, port, method, path, headers, body, deadline_ns, cap, topts, sid, c0, reused, resumed, can_retry, me, tok2)
                             }
                             _ => {
                                 None
@@ -1864,7 +1948,7 @@ pub mod acr_http_pool {
                     }
                 }
                 acr_http_pool::PoolReply::CheckoutH2Use(_, sid, cli, reused) => {
-                    run_h2_on_slot(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, sid, cli, reused, None, can_retry, me, tok)
+                    run_h2_on_slot(pool, origin, tls_p, host, auth, port, method, path, headers, body, deadline_ns, cap, topts, sid, cli, reused, None, can_retry, me, tok)
                 }
                 _ => {
                     None
@@ -1907,7 +1991,7 @@ pub mod acr_http_pool {
     ///   - fatal transport/protocol errors evict & close immediately ('dead)
     // local
     // !caps: (!io !fs-ro !actors !try)
-    fn run_h2_on_slot(pool: HttpPool, origin: String, tls_p: bool, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, topts: HashMap<Symbol, String>, slot_id: i64, cli: h2::H2client, reused: bool, resumed: bool, can_retry: bool, me: Pid<PoolReply>, tok: i64) -> Option<HttpPoolResp> {
+    fn run_h2_on_slot(pool: HttpPool, origin: String, tls_p: bool, host: String, auth: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, cap: i64, topts: HashMap<Symbol, String>, slot_id: i64, cli: h2::H2client, reused: bool, resumed: bool, can_retry: bool, me: Pid<PoolReply>, tok: i64) -> Option<HttpPoolResp> {
         let coord = httppool_coord(pool);
         let res = h2_request_until(cli, method, path, headers, body, deadline_ns);
         let __xar_m = res;
@@ -1929,19 +2013,19 @@ pub mod acr_http_pool {
             };
             safe_send(coord, acr_http_pool::PoolCmd::PoolH2Done(origin, slot_id, sym("drain"), retry, me, tok));
             if al_truthy(&(retry)) {
-                exec_h2(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, None)
+                exec_h2(pool, origin, tls_p, host, auth, port, method, path, headers, body, deadline_ns, cap, topts, None)
             } else {
                 None
             }
         } else if false {
-            if (detail == "request timeout") {
+            if ((detail == "request timeout") || (detail == "response body exceeds max-body")) {
                 safe_send(coord, acr_http_pool::PoolCmd::PoolH2Done(origin, slot_id, sym("ok"), None, me, tok));
                 None
             } else if (detail == "stream failed to start") {
                 let retry = (if al_truthy(&(can_retry)) { (ms_left(deadline_ns) > 0) } else { None });
                 safe_send(coord, acr_http_pool::PoolCmd::PoolH2Done(origin, slot_id, sym("drain"), retry, me, tok));
                 if al_truthy(&(retry)) {
-                    exec_h2(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, None)
+                    exec_h2(pool, origin, tls_p, host, auth, port, method, path, headers, body, deadline_ns, cap, topts, None)
                 } else {
                     None
                 }
@@ -1957,7 +2041,7 @@ pub mod acr_http_pool {
                 };
                 safe_send(coord, acr_http_pool::PoolCmd::PoolH2Done(origin, slot_id, sym("dead"), retry, me, tok));
                 if al_truthy(&(retry)) {
-                    exec_h2(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, None)
+                    exec_h2(pool, origin, tls_p, host, auth, port, method, path, headers, body, deadline_ns, cap, topts, None)
                 } else {
                     None
                 }
@@ -1999,31 +2083,107 @@ pub mod acr_http_pool {
         make_httppool(coord, tgen, o)
     }
 
-    /// Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
-    /// Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+    /// Validate the request line target and route one pooled request to the HTTP/1.1, HTTPS, h2c or h2 executor;
+    /// host is the socket dial target, a non-empty auth overrides the HTTP/2 :authority, and cap bounds the body read.
+    // local
     // !caps: (!io !fs-ro !actors !try)
-    pub fn http_pool_request_opts(pool: HttpPool, scheme: String, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, timeout_ms: i64, tls_override: Option<HashMap<Symbol, String>>) -> Option<HttpPoolResp> {
+    fn pool_dispatch(pool: HttpPool, scheme: String, origin: String, host: String, auth: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, timeout_ms: i64, topts: HashMap<Symbol, String>, cap: i64) -> Option<HttpPoolResp> {
         let req_path = (if (path.len() > 0) { path } else { "/" });
-        let o = httppool_opts(pool);
-        let tmo = (if (timeout_ms > 0) { timeout_ms } else { httppoolopts_request_timeout_ms(o) });
+        let tmo = if (timeout_ms > 0) {
+            timeout_ms
+        } else {
+            httppoolopts_request_timeout_ms(httppool_opts(pool))
+        };
         let deadline_ns = al_wrap((net::acr_monotonic_ns() + al_wrap((tmo * 1000000))));
-        let topts = build_tls_opts(httppoolopts_tls_opts(o), tls_override, "", "");
-        let origin = origin_key_for(scheme, host, port, topts);
         if (!(al_truthy(&(hp::http_token_range_p(method, 0, method.len()))) &&
             al_truthy(&(hp::wire_atom_p(req_path))) &&
             al_truthy(&(hp::wire_atom_p(host))) &&
             (port > 0))) {
             None
         } else if (scheme == "http") {
-            exec_h1(pool, origin, None, host, port, method, req_path, headers, body, deadline_ns, topts)
+            exec_h1(pool, origin, None, host, port, method, req_path, headers, body, deadline_ns, cap, topts)
         } else if (scheme == "https") {
-            exec_h1(pool, origin, true, host, port, method, req_path, headers, body, deadline_ns, topts)
+            exec_h1(pool, origin, true, host, port, method, req_path, headers, body, deadline_ns, cap, topts)
         } else if (scheme == "h2c") {
-            exec_h2(pool, origin, None, host, port, method, req_path, headers, body, deadline_ns, topts, true)
+            exec_h2(pool, origin, None, host, auth, port, method, req_path, headers, body, deadline_ns, cap, topts, true)
         } else if (scheme == "h2") {
-            exec_h2(pool, origin, true, host, port, method, req_path, headers, body, deadline_ns, topts, true)
+            exec_h2(pool, origin, true, host, auth, port, method, req_path, headers, body, deadline_ns, cap, topts, true)
         } else {
             None
+        }
+    }
+
+    /// Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
+    /// Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+    // !caps: (!io !fs-ro !actors !try)
+    pub fn http_pool_request_opts(pool: HttpPool, scheme: String, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, timeout_ms: i64, tls_override: Option<HashMap<Symbol, String>>) -> Option<HttpPoolResp> {
+        let topts = build_tls_opts(httppoolopts_tls_opts(httppool_opts(pool)), tls_override, "", "");
+        pool_dispatch(pool, scheme, origin_key_for(scheme, host, port, topts), host, "", port, method, path, headers, body, timeout_ms, topts, 16777216)
+    }
+
+    /// Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics).
+    pub fn http_pool_dial(dial_ip: String, authority: String, partition_key: String, tls_opts: HashMap<Symbol, String>) -> HttpPoolDial {
+        make_httppooldial(dial_ip, authority, partition_key, tls_opts, 0)
+    }
+
+    /// Fail-closed check of a pinned request: "" when valid, else the first defect as a stable ERR_POOL_* code. An
+    /// authority port must equal port. TLS schemes need a DNS-name or IPv4 authority (no bracketed IPv6 SNI), a 32-byte
+    /// 'pin or a 'ca-pem after merging pool defaults (CA contents are verified at connect), never
+    /// 'insecure-skip-verify, and any explicit 'sni must equal the authority host.
+    // !caps: !io
+    pub fn http_pool_dial_error(pool: HttpPool, scheme: String, d: HttpPoolDial, port: i64) -> String {
+        let ip = httppooldial_dial_ip(d);
+        let asp = hc::http_authority_split(httppooldial_authority(d));
+        let ah = head(asp);
+        let pk = httppooldial_partition_key(d);
+        let to = build_tls_opts(httppoolopts_tls_opts(httppool_opts(pool)), httppooldial_tls_opts(d), "", "");
+        let pin = al_map_get_or(to, sym("pin"), "");
+        if (!((scheme == "http") || (scheme == "https") || (scheme == "h2c") || (scheme == "h2"))) {
+            "ERR_POOL_SCHEME"
+        } else if (!((port > 0) && (port <= 65535))) {
+            "ERR_POOL_PORT"
+        } else if (!al_truthy(&(hc::http_ipv4_literal_p(ip)))) {
+            "ERR_POOL_DIAL_IP"
+        } else if ((ah == "") || (!((tail(asp) == 0) || (tail(asp) == port)))) {
+            "ERR_POOL_AUTHORITY"
+        } else if (!((pk.len() <= 2048) && al_truthy(&(visible_p(pk, 0, pk.len()))))) {
+            "ERR_POOL_PARTITION"
+        } else if (httppooldial_max_response_bytes(d) < 0) {
+            "ERR_POOL_LIMIT"
+        } else if ((scheme == "http") || (scheme == "h2c")) {
+            ""
+        } else if ((al_at(httppooldial_authority(d), 0) == 91) || (!(al_map_get_or(to, sym("sni"), ah) == ah))) {
+            "ERR_POOL_SNI"
+        } else if (!(al_map_get_or(to, sym("insecure-skip-verify"), "false") == "false")) {
+            "ERR_POOL_TLS_INSECURE"
+        } else if (!((pin.len() == 32) || ((pin == "") && ((al_map_get_or(to, sym("ca-pem"), "")).len() > 0)))) {
+            "ERR_POOL_TLS_TRUST"
+        } else {
+            ""
+        }
+    }
+
+    /// DNS-rebind-safe pooled request: dials the validated dial-ip verbatim while sending the authority as the only
+    /// HTTP/1.1 Host (caller host headers are dropped) or as HTTP/2 :authority, and its host as TLS SNI. Connections,
+    /// H2 streams and PSK tickets are keyed by (partition-key, scheme, dial-ip, port, authority, cap, TLS scope), so
+    /// distinct sites, vhosts or pins never share one (a caller or pool-default 'session-ticket is dropped). Returns nil
+    /// on invalid input (before any I/O), on an unloadable 'ca-pem or client identity, on failure, or once a body exceeds
+    /// max-response-bytes (the read stops there and that HTTP/1.1 connection is not pooled).
+    // !caps: (!io !fs-ro !actors !try)
+    pub fn http_pool_request_pinned(pool: HttpPool, scheme: String, d: HttpPoolDial, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, timeout_ms: i64) -> Option<HttpPoolResp> {
+        if (!(http_pool_dial_error(pool, scheme, d, port) == "")) {
+            None
+        } else {
+            let auth = httppooldial_authority(d);
+            let ip = httppooldial_dial_ip(d);
+            let to = map_del(build_tls_opts(httppoolopts_tls_opts(httppool_opts(pool)), httppooldial_tls_opts(d), "", ""), sym("session-ticket"));
+            let topts = map_put(to, sym("sni"), head(hc::http_authority_split(auth)));
+            let h1_p = ((scheme == "http") || (scheme == "https"));
+            let hdrs0 = strip_host_headers(headers, map_keys(headers), HashMap::new());
+            let cap0 = httppooldial_max_response_bytes(d);
+            let cap = (if ((cap0 > 0) && (cap0 < 16777216)) { cap0 } else { 16777216 });
+            let origin = dial_origin_key(scheme, ip, port, auth, httppooldial_partition_key(d), topts, cap);
+            pool_dispatch(pool, scheme, origin, ip, (if al_truthy(&(h1_p)) { "" } else { auth }), port, method, path, (if al_truthy(&(h1_p)) { map_put(hdrs0, "Host", auth) } else { hdrs0 }), body, timeout_ms, topts, cap)
         }
     }
 
