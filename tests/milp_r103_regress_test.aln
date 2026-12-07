@@ -1,0 +1,308 @@
+;;; BugSwarm R103/R103b milp huge-coefficient (~2^52..1e20) feasibility tolerance, large-RHS availability,
+;;; decimal pure-integer row sum, and warm Farkas regressions. Pure (--caps none --strict-types).
+(import result :as r)
+(import milp :as m)
+(import milp_simplex :as lp)
+(import combopt_limits :as cl)
+(import stats_num :as n)
+
+;; Keeps fixture construction separate from solver failures under test.
+(def- (require-ok a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; True when milp-solve-model returns Optimal within eps of v with a certified primal point and valid bound.
+(def- mip-opt-eps? ((p m/MilpModel) (v f64) (eps f64)) -> bool
+  (match (m/milp-solve-model p (m/default-milp-limits))
+    ((r/Err _) nil)
+    ((r/Ok sr)
+     (match sr
+       ((m/Optimal obj x lb _ _)
+        (and (not (f64> (n/abs (f64- obj v)) eps)) (lp/primal-feasible? p x t) (not (f64> lb obj))))
+       (_ nil)))))
+
+;; True when milp-solve-model returns Optimal within 1e-9 of v with a certified primal point and valid bound.
+(def- mip-opt? ((p m/MilpModel) (v f64)) -> bool
+  (mip-opt-eps? p v 1e-9))
+
+;; True when lp-solve returns LpOptimal within eps of v with a certified primal point and valid bound.
+(def- lp-opt-eps? ((p m/MilpModel) (v f64) (eps f64)) -> bool
+  (match (lp/lp-solve p (m/default-milp-limits))
+    ((r/Err _) nil)
+    ((r/Ok sr)
+     (match sr
+       ((lp/LpOptimal x obj _ _ lb _)
+        (and (not (f64> (n/abs (f64- obj v)) eps)) (lp/primal-feasible? p x nil) (not (f64> lb obj))))
+       (_ nil)))))
+
+;; True when legacy milp-solve returns MilpOptimal within eps of v.
+(def- leg-opt-eps? ((a f64-vec) (b f64-vec) (c f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+                    (ig u8-vec) (v f64) (eps f64)) -> bool
+  (match (m/milp-solve a b c lo hi ig (cl/opt-limits))
+    ((m/MilpOptimal obj _) (not (f64> (n/abs (f64- obj v)) eps)))
+    (_ nil)))
+
+;; True when milp-solve-model either certifies the exact optimum v or fails closed (never a wrong Optimal).
+(def- mip-opt-or-err? ((p m/MilpModel) (v f64)) -> bool
+  (match (m/milp-solve-model p (m/default-milp-limits))
+    ((r/Err _) t)
+    ((r/Ok sr)
+     (match sr
+       ((m/Optimal obj x lb _ _)
+        (and (f64< (n/abs (f64- obj v)) 1e-9) (lp/primal-feasible? p x t) (not (f64> lb obj))))
+       (_ nil)))))
+
+;; True when milp-solve-model certifies Infeasible or fails closed (never Optimal or Unbounded).
+(def- mip-infeas-or-err? ((p m/MilpModel)) -> bool
+  (match (m/milp-solve-model p (m/default-milp-limits))
+    ((r/Err _) t)
+    ((r/Ok sr) (match sr ((m/Infeasible _) t) (_ nil)))))
+
+;; True when lp-solve certifies LpInfeasible or fails closed (never LpOptimal or LpUnbounded).
+(def- lp-infeas-or-err? ((p m/MilpModel)) -> bool
+  (match (lp/lp-solve p (m/default-milp-limits))
+    ((r/Err _) t)
+    ((r/Ok v) (match v ((lp/LpInfeasible) t) (_ nil)))))
+
+;; True when legacy milp-solve certifies MilpInfeasible or MilpInvalid (never MilpOptimal or MilpUnbounded).
+(def- leg-infeas-or-inv? ((a f64-vec) (b f64-vec) (c f64-vec) (lo (vec (? f64))) (hi (vec (? f64)))
+                          (ig u8-vec)) -> bool
+  (match (m/milp-solve a b c lo hi ig (cl/opt-limits))
+    ((m/MilpInfeasible) t)
+    ((m/MilpInvalid _) t)
+    (_ nil)))
+
+;; Big-M cancellation row: 2^52*x0 - 2^52*x1 + x2 <= 0, x0 >= x1, x2 in [0, 18], min -x2 (exact opt = 0).
+(def r103-p1-mixed () -> bool
+  (let* ((big 4503599627370496.0)
+         (p (require-ok (m/milp-model (f64-vec-from-list (list big (f64- 0.0 big) 1.0 -1.0 1.0 0.0))
+                          (f64-vec-from-list (list 0.0 0.0)) (f64-vec-from-list (list 0.0 0.0 -1.0))
+                          (i32-vec-from-list (list -1 -1)) (vec 0.0 0.0 0.0) (vec 1.0 1.0 18.0)
+                          (u8-vec-from-list (list 1 1 0))))))
+    (and (not (lp/primal-feasible? p (f64-vec-from-list (list 0.0 0.0 18.0)) t))
+         (not (lp/primal-feasible? p (f64-vec-from-list (list 1.0 1.0 18.0)) t))
+         (not (lp/primal-feasible? p (f64-vec-from-list (list 1.0 1.0 18.0)) nil))
+         (mip-opt-or-err? p 0.0))))
+
+;; Strictly infeasible version of p1 (adding x2 >= 18): must never certify Optimal.
+(def r103-p1-infeas () -> bool
+  (let* ((big 4503599627370496.0)
+         (p (require-ok (m/milp-model (f64-vec-from-list (list big (f64- 0.0 big) 1.0 -1.0 1.0 0.0 0.0 0.0 -1.0))
+                          (f64-vec-from-list (list 0.0 0.0 -18.0)) (f64-vec-from-list (list 0.0 0.0 -1.0))
+                          (i32-vec-from-list (list -1 -1 -1)) (vec 0.0 0.0 0.0) (vec 1.0 1.0 18.0)
+                          (u8-vec-from-list (list 1 1 0))))))
+    (and (mip-infeas-or-err? p) (lp-infeas-or-err? p))))
+
+;; Uniformly scaled 2^52 row: 2^52*x0 + 2^52*x1 <= 2^52 - 18, x0 in {0,1}, x1 in [0,1], min -x0 (exact opt = 0.0).
+(def r103-big-rhs-18 () -> bool
+  (let* ((big 4503599627370496.0)
+         (p (require-ok (m/milp-model (f64-vec-from-list (list big big))
+                          (f64-vec-from-list (list (f64- big 18.0))) (f64-vec-from-list (list -1.0 0.0))
+                          (i32-vec-from-list (list -1)) (vec 0.0 0.0) (vec 1.0 1.0)
+                          (u8-vec-from-list (list 1 0))))))
+    (and (not (lp/primal-feasible? p (f64-vec-from-list (list 1.0 0.0)) t))
+         (not (lp/primal-feasible? p (f64-vec-from-list (list 1.0 0.0)) nil))
+         (mip-opt? p 0.0))))
+
+;; Mixed-scale 2^52 row with RHS 2^52 - 18 and violation 36: exact optimum is -18.0, not false Optimal -118.0.
+(def r103-big-rhs-36 () -> bool
+  (let* ((big 4503599627370496.0)
+         (p (require-ok (m/milp-model (f64-vec-from-list (list big 1.0))
+                          (f64-vec-from-list (list (f64- big 18.0))) (f64-vec-from-list (list -100.0 -1.0))
+                          (i32-vec-from-list (list -1)) (vec 0.0 0.0) (vec 1.0 18.0)
+                          (u8-vec-from-list (list 1 0))))))
+    (and (not (lp/primal-feasible? p (f64-vec-from-list (list 1.0 18.0)) t))
+         (mip-opt? p -18.0))))
+
+;; Uniformly scaled 2^52 row with RHS 2^52 - 200: exact optimum is 0.0, not false Optimal -1.0.
+(def r103-big-rhs-200 () -> bool
+  (let* ((big 4503599627370496.0)
+         (p (require-ok (m/milp-model (f64-vec-from-list (list big big))
+                          (f64-vec-from-list (list (f64- big 200.0))) (f64-vec-from-list (list -1.0 0.0))
+                          (i32-vec-from-list (list -1)) (vec 0.0 0.0) (vec 1.0 1.0)
+                          (u8-vec-from-list (list 1 0))))))
+    (mip-opt? p 0.0)))
+
+;; Pure integer row with 2^52 and 0.5: rejects x=(0,0,7) and x=(1,1,7) (violation 3.5).
+(def r103-int-half () -> bool
+  (let* ((big 4503599627370496.0)
+         (p (require-ok (m/milp-model (f64-vec-from-list (list big (f64- 0.0 big) 0.5 -1.0 1.0 0.0))
+                          (f64-vec-from-list (list 0.0 0.0)) (f64-vec-from-list (list 0.0 0.0 -1.0))
+                          (i32-vec-from-list (list -1 -1)) (vec 0.0 0.0 0.0) (vec 1.0 1.0 7.0)
+                          (u8-vec-from-list (list 1 1 1))))))
+    (and (not (lp/primal-feasible? p (f64-vec-from-list (list 0.0 0.0 7.0)) t))
+         (not (lp/primal-feasible? p (f64-vec-from-list (list 1.0 1.0 7.0)) t))
+         (mip-opt-or-err? p 0.0))))
+
+;; All-continuous 2^52 row with RHS = 2^52: all three APIs reject false Optimal -18.0.
+(def r103-all-cont-all-apis () -> bool
+  (let* ((big 4503599627370496.0)
+         (a (f64-vec-from-list (list big (f64- 0.0 big) 1.0 -1.0 1.0 0.0)))
+         (b (f64-vec-from-list (list big -1.0)))
+         (c (f64-vec-from-list (list 0.0 0.0 -1.0)))
+         (lo (vec 0.0 0.0 0.0))
+         (hi (vec 2.0 1.0 18.0))
+         (ig (u8-vec-from-list (list 0 0 0)))
+         (p (require-ok (m/milp-model a b c (i32-vec-from-list (list -1 -1)) lo hi ig))))
+    (and (mip-opt-or-err? p 0.0)
+         (match (lp/lp-solve p (m/default-milp-limits))
+           ((r/Err _) t)
+           ((r/Ok v) (match v ((lp/LpOptimal _ obj _ _ _ _) (f64< (n/abs obj) 1e-9)) (_ nil))))
+         (match (m/milp-solve a b c lo hi ig (cl/opt-limits))
+           ((m/MilpInvalid _) t)
+           ((m/MilpOptimal obj _) (f64< (n/abs obj) 1e-9))
+           (_ nil)))))
+
+;; R103b HIGH-1: min -x, 3x <= 300000001, x in [0, 3e8] must certify Optimal (never Err) without presolve slack leak.
+(def r103b-large-rhs-3e8 () -> bool
+  (let* ((a (f64-vec-from-list (list 3.0)))
+         (b (f64-vec-from-list (list 300000001.0)))
+         (c (f64-vec-from-list (list -1.0)))
+         (lo (vec 0.0))
+         (hi (vec 3e8))
+         (ig (u8-vec-from-list (list 0)))
+         (p (require-ok (m/milp-model a b c (i32-vec-from-list (list -1)) lo hi ig)))
+         (want (f64- 0.0 (f64/ 300000001.0 3.0))))
+    (and (mip-opt-eps? p want 1e-6)
+         (lp-opt-eps? p want 1e-6)
+         (leg-opt-eps? a b c lo hi ig want 1e-6))))
+
+;; R103b HIGH-1: 20-column min -x0 + sum x1..x19, 3x0 + sum x1..x19 <= 50000001 must certify exact Optimal -16666667.0.
+(def r103b-large-rhs-w20 () -> bool
+  (let* ((a (put (f64-vec-make 20 1.0) 0 3.0))
+         (c (put (f64-vec-make 20 1.0) 0 -1.0))
+         (p (require-ok (m/milp-model a (f64-vec-make 1 50000001.0) c (i32-vec-make 1 -1)
+                          (vec-make 20 0.0) (vec-make 20 50000001.0) (u8-vec-make 20 0)))))
+    (and (mip-opt? p -16666667.0)
+         (lp-opt-eps? p -16666667.0 1e-6))))
+
+;; R103b HIGH-1: min -x, 3x <= 1e12 + 1 must certify Optimal (never Err) across all three APIs.
+(def r103b-large-rhs-1e12 () -> bool
+  (let* ((a (f64-vec-from-list (list 3.0)))
+         (b (f64-vec-from-list (list 1000000000001.0)))
+         (c (f64-vec-from-list (list -1.0)))
+         (lo (vec 0.0))
+         (hi (vec 1e12))
+         (ig (u8-vec-from-list (list 0)))
+         (p (require-ok (m/milp-model a b c (i32-vec-from-list (list -1)) lo hi ig)))
+         (want (f64- 0.0 (f64/ 1000000000001.0 3.0))))
+    (and (mip-opt-eps? p want 1e-3)
+         (lp-opt-eps? p want 1e-3)
+         (leg-opt-eps? a b c lo hi ig want 1e-3))))
+
+;; R103b HIGH-1: 100*h3-scale (1e12 x0 + 3e12 x1 = 2e12, x0 binary, min -x0) must certify Optimal -1.0 on MIP and LP.
+(def r103b-h3-scale-100x () -> bool
+  (let ((p (require-ok (m/milp-model (f64-vec-from-list (list 1e12 3e12)) (f64-vec-from-list (list 2e12))
+                         (f64-vec-from-list (list -1.0 0.0)) (i32-vec-from-list (list 0))
+                         (vec 0.0 0.0) (vec 1.0 10.0) (u8-vec-from-list (list 1 0))))))
+    (and (mip-opt? p -1.0)
+         (lp-opt-eps? p -1.0 1e-9))))
+
+;; R103b MED-2: 20-binary 0.1*sum(x) <= 2 and 40-binary 0.05*sum(x) <= 2 must certify Optimal -20 and -40.
+(def r103b-decimal-sum () -> bool
+  (let ((p20 (require-ok (m/milp-model (f64-vec-make 20 0.1) (f64-vec-make 1 2.0) (f64-vec-make 20 -1.0)
+                           (i32-vec-make 1 -1) (vec-make 20 0.0) (vec-make 20 1.0) (u8-vec-make 20 1))))
+        (p40 (require-ok (m/milp-model (f64-vec-make 40 0.05) (f64-vec-make 1 2.0) (f64-vec-make 40 -1.0)
+                           (i32-vec-make 1 -1) (vec-make 40 0.0) (vec-make 40 1.0) (u8-vec-make 40 1)))))
+    (and (lp/primal-feasible? p20 (f64-vec-make 20 1.0) t)
+         (lp/primal-feasible? p40 (f64-vec-make 40 1.0) t)
+         (mip-opt? p20 -20.0)
+         (mip-opt? p40 -40.0))))
+
+;; R103b HIGH-1 + MED-3: 1e20 fractional-box infeasible LPs never certify Optimal, and multi-var equality 2^52 child certifies exact Optimal.
+(def r103b-huge-1e20-and-tinyinf () -> bool
+  (let* ((a1 (f64-vec-from-list (list 1e20 -1e20 1.0 -1.0 1.0 0.0 0.0 0.0 -1.0)))
+         (b1 (f64-vec-from-list (list 1e20 -1.0 -18.0)))
+         (c1 (f64-vec-from-list (list 0.0 0.0 -1.0)))
+         (lo1 (vec 1.5 0.5 0.0))
+         (hi1 (vec 2.5 1.5 18.0))
+         (ig1 (u8-vec-from-list (list 0 0 0)))
+         (p1 (require-ok (m/milp-model a1 b1 c1 (i32-vec-from-list (list -1 -1 -1)) lo1 hi1 ig1)))
+         (big 4503599627370496.0)
+         (p2 (require-ok (m/milp-model (f64-vec-from-list (list big big 0.0 0.0 1.0 1.0))
+                           (f64-vec-from-list (list (f64- big 18.0) 0.5))
+                           (f64-vec-from-list (list -100.0 -1.0 0.0))
+                           (i32-vec-from-list (list -1 0))
+                           (vec 0.0 0.0 0.0) (vec 1.0 1.0 1.0) (u8-vec-from-list (list 1 0 0))))))
+    (and (mip-infeas-or-err? p1)
+         (lp-infeas-or-err? p1)
+         (leg-infeas-or-inv? a1 b1 c1 lo1 hi1 ig1)
+         (mip-opt? p2 -0.5))))
+
+;; R103c HIGH-1: rescaled-variable twins of 1e20 (unit coeff + 1e10-split) must never certify Optimal on any API.
+(def r103c-rescaled-1e20 () -> bool
+  (let* ((a1 (f64-vec-from-list (list 1.0 -1.0 1.0 -1.0 1.0 0.0 0.0 0.0 -1.0)))
+         (b1 (f64-vec-from-list (list 1e20 -1e20 -18.0)))
+         (c1 (f64-vec-from-list (list 0.0 0.0 -1.0)))
+         (lo1 (vec 1.5e20 5e19 0.0))
+         (hi1 (vec 2.5e20 1.5e20 18.0))
+         (ig1 (u8-vec-from-list (list 0 0 0)))
+         (p1 (require-ok (m/milp-model a1 b1 c1 (i32-vec-from-list (list -1 -1 -1)) lo1 hi1 ig1)))
+         (a2 (f64-vec-from-list (list 1e10 -1e10 1.0 -1.0 1.0 0.0 0.0 0.0 -1.0)))
+         (b2 (f64-vec-from-list (list 1e20 -1e10 -18.0)))
+         (lo2 (vec 1.5e10 5e9 0.0))
+         (hi2 (vec 2.5e10 1.5e10 18.0))
+         (p2 (require-ok (m/milp-model a2 b2 c1 (i32-vec-from-list (list -1 -1 -1)) lo2 hi2 ig1))))
+    (and (not (lp/primal-feasible? p1 (f64-vec-from-list (list 1.5e20 5e19 18.0)) nil))
+         (mip-infeas-or-err? p1)
+         (lp-infeas-or-err? p1)
+         (leg-infeas-or-inv? a1 b1 c1 lo1 hi1 ig1)
+         (mip-infeas-or-err? p2)
+         (lp-infeas-or-err? p2)
+         (leg-infeas-or-inv? a2 b2 c1 lo2 hi2 ig1))))
+
+;; R103c MED-1: infeasible big-M and shifted-box models must preserve main's certified Infeasible on milp-solve-model.
+(def r103c-presolve-bigm-infeas () -> bool
+  (let* ((a (f64-vec-from-list (list 1e12 -1e12 1.0 -1.0 1.0 0.0)))
+         (b (f64-vec-from-list (list 1e12 -1.0)))
+         (c (f64-vec-from-list (list 0.0 0.0 -1.0)))
+         (lo (vec 1.75 0.5 1e-4))
+         (hi (vec 2.5 0.75 18.0))
+         (ig (u8-vec-from-list (list 0 0 0)))
+         (p1 (require-ok (m/milp-model a b c (i32-vec-from-list (list -1 -1)) lo hi ig)))
+         (p2 (require-ok (m/milp-model a b c (i32-vec-from-list (list -1 -1))
+                           (vec 100000001.0 99999999.0 200.0) (vec 100000002.0 100000000.0 200.0) ig))))
+    (and (match (m/milp-solve-model p1 (m/default-milp-limits))
+           ((r/Ok sr) (match sr ((m/Infeasible _) t) (_ nil)))
+           (_ nil))
+         (match (m/milp-solve-model p2 (m/default-milp-limits))
+           ((r/Ok sr) (match sr ((m/Infeasible _) t) (_ nil)))
+           (_ nil)))))
+
+;; R103c MED-2: well-conditioned scaled feasible models with |a_ij| > 5e12 (167x and 1e6x h3-scale) certify Optimal -1.0 on all APIs.
+(def r103c-h3-scale-high () -> bool
+  (let* ((a1 (f64-vec-from-list (list 1.67e12 5.01e12)))
+         (b1 (f64-vec-from-list (list 3.34e12)))
+         (c (f64-vec-from-list (list -1.0 0.0)))
+         (lo (vec 0.0 0.0))
+         (hi (vec 1.0 10.0))
+         (ig (u8-vec-from-list (list 1 0)))
+         (p1 (require-ok (m/milp-model a1 b1 c (i32-vec-from-list (list 0)) lo hi ig)))
+         (a1-leg (f64-vec-from-list (list 1.67e12 5.01e12 -1.67e12 -5.01e12)))
+         (b1-leg (f64-vec-from-list (list 3.34e12 -3.34e12)))
+         (a2 (f64-vec-from-list (list 1e16 3e16)))
+         (b2 (f64-vec-from-list (list 2e16)))
+         (p2 (require-ok (m/milp-model a2 b2 c (i32-vec-from-list (list 0)) lo hi ig)))
+         (a2-leg (f64-vec-from-list (list 1e16 3e16 -1e16 -3e16)))
+         (b2-leg (f64-vec-from-list (list 2e16 -2e16))))
+    (and (mip-opt? p1 -1.0)
+         (lp-opt-eps? p1 -1.0 1e-9)
+         (leg-opt-eps? a1-leg b1-leg c lo hi ig -1.0 1e-9)
+         (mip-opt? p2 -1.0)
+         (lp-opt-eps? p2 -1.0 1e-9)
+         (leg-opt-eps? a2-leg b2-leg c lo hi ig -1.0 1e-9))))
+
+;; Verifies every boolean in xs is true.
+(def- all-true? ((xs (list bool))) -> bool
+  (or (null xs) (and (car xs) (all-true? (cdr xs)))))
+
+;; Prints each check verdict so any failure names its case.
+(def main () -> str
+  (let ((v (list (r103-p1-mixed) (r103-p1-infeas) (r103-big-rhs-18) (r103-big-rhs-36)
+                 (r103-big-rhs-200) (r103-int-half) (r103-all-cont-all-apis)
+                 (r103b-large-rhs-3e8) (r103b-large-rhs-w20) (r103b-large-rhs-1e12)
+                 (r103b-h3-scale-100x) (r103b-decimal-sum) (r103b-huge-1e20-and-tinyinf)
+                 (r103c-rescaled-1e20) (r103c-presolve-bigm-infeas) (r103c-h3-scale-high))))
+    (cat (if (all-true? v)
+           "MILP_R103_OK checks=16 ALL_TESTS_PASSED"
+           "MILP_R103_FAILED")
+      " " (str v))))
