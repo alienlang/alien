@@ -154,7 +154,7 @@
     (f64-vec-fill n 0.0))
 
   ;; Copies the first copy-n lanes from src into dst (4x unrolled).
-  (def- copy-i32-loop ((dst !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec
+  (def- copy-i32-loop ((dst !i32-vec) (src &i32-vec) (i i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= (fx+ i 4) n)
        (let* (((d1 !i32-vec) (i32-vec-set dst i (i32-vec-ref src i)))
@@ -174,12 +174,12 @@
       (min-i64 cand hard-max)))
 
   ;; Allocates a new !i32-vec of size new-len (filled with fill) and copies the first copy-n lanes of src.
-  (def grow-i32-vec ((src i32-vec) (copy-n i64) (new-len i64) (fill i64)) -> !i32-vec
+  (def grow-i32-vec ((src &i32-vec) (copy-n i64) (new-len i64) (fill i64)) -> !i32-vec
     (let ((n (min-i64 copy-n (min-i64 (i32-vec-len src) new-len))))
       (copy-i32-loop (i32-vec-make new-len fill) src 0 n)))
 
   ;; Copies the first copy-n bytes from src into dst (4x unrolled).
-  (def- copy-u8-loop ((dst !u8-vec) (src u8-vec) (i i64) (n i64)) -> !u8-vec
+  (def- copy-u8-loop ((dst !u8-vec) (src &u8-vec) (i i64) (n i64)) -> !u8-vec
     (cond
       ((fx<= (fx+ i 4) n)
        (let* (((d1 !u8-vec) (u8-vec-set dst i (u8-vec-ref src i)))
@@ -193,12 +193,12 @@
       (t dst)))
 
   ;; Allocates a new !u8-vec of size new-len (filled with fill) and copies the first copy-n bytes of src.
-  (def grow-u8-vec ((src u8-vec) (copy-n i64) (new-len i64) (fill i64)) -> !u8-vec
+  (def grow-u8-vec ((src &u8-vec) (copy-n i64) (new-len i64) (fill i64)) -> !u8-vec
     (let ((n (min-i64 copy-n (min-i64 (u8-vec-len src) new-len))))
       (copy-u8-loop (u8-vec-make new-len fill) src 0 n)))
 
   ;; Copies the first copy-n lanes from src into dst (4x unrolled).
-  (def- copy-f64-loop ((dst !f64-vec) (src f64-vec) (i i64) (n i64)) -> !f64-vec
+  (def- copy-f64-loop ((dst !f64-vec) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 4) n)
        (let* (((d1 !f64-vec) (f64-vec-set dst i (f64-vec-ref src i)))
@@ -212,7 +212,7 @@
       (t dst)))
 
   ;; Allocates a new !f64-vec of size new-len (filled with fill) and copies the first copy-n lanes of src.
-  (def grow-f64-vec ((src f64-vec) (copy-n i64) (new-len i64) (fill f64)) -> !f64-vec
+  (def grow-f64-vec ((src &f64-vec) (copy-n i64) (new-len i64) (fill f64)) -> !f64-vec
     (let ((n (min-i64 copy-n (min-i64 (f64-vec-len src) new-len))))
       (copy-f64-loop (f64-vec-fill new-len fill) src 0 n)))
 

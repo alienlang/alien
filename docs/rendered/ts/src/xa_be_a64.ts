@@ -1906,6 +1906,14 @@ function xaBeA64InstWordG2(pcVaddr: unknown, lbls: unknown, op: unknown, a1: unk
     {
       return xaBeA64Dproc2Word((237016064n | xaBeA64VArrBits(a1, null)), a2, a3, a4);
     }
+    case sym("v-smin"):
+    {
+      return xaBeA64Dproc2Word((237005824n | xaBeA64VArrBits(a1, null)), a2, a3, a4);
+    }
+    case sym("v-smax"):
+    {
+      return xaBeA64Dproc2Word((237003776n | xaBeA64VArrBits(a1, null)), a2, a3, a4);
+    }
     case sym("v-cmeq"):
     {
       return xaBeA64Dproc2Word((773884928n | xaBeA64VArrBits(a1, true)), a2, a3, a4);
@@ -1986,6 +1994,25 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
           default:
           {
             throw new Error("Invalid AArch64 NEON and arrangement");
+          }
+        }
+      })()), a2, a3, a4);
+    }
+    case sym("v-bsl"):
+    {
+      return xaBeA64Dproc2Word((778050560n | (() => {
+        switch (a1) {
+          case sym("b8"):
+          {
+            return 0n;
+          }
+          case sym("b16"):
+          {
+            return 1073741824n;
+          }
+          default:
+          {
+            throw new Error("Invalid AArch64 NEON bsl arrangement");
           }
         }
       })()), a2, a3, a4);
@@ -2258,6 +2285,58 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     case sym("v-ins-s"):
     {
       return xaBeA64VCopyWord(1308630016n, 32n, a1, a2, a3);
+    }
+    case sym("v-sha512h"):
+    {
+      return xaBeA64Dproc2Word(3462430720n, a1, a2, a3);
+    }
+    case sym("v-sha512h2"):
+    {
+      return xaBeA64Dproc2Word(3462431744n, a1, a2, a3);
+    }
+    case sym("v-sha512su1"):
+    {
+      return xaBeA64Dproc2Word(3462432768n, a1, a2, a3);
+    }
+    case sym("v-sha512su0"):
+    {
+      return xaBeA64Dproc2Word(3468722176n, a1, a2, 0n);
+    }
+    case sym("v-rev64"):
+    {
+      return xaBeA64Dproc2Word(1310722048n, a1, a2, 0n);
+    }
+    case sym("v-rev32-h"):
+    {
+      return xaBeA64Dproc2Word(1851787264n, a1, a2, 0n);
+    }
+    case sym("v-shl-s4"):
+    {
+      return xaBeA64Dproc2Word((1325421568n | al_wrap(((32n + xaBeA64ChkU(a3, 31n, "shl imm")) << 16n))), a1, a2, 0n);
+    }
+    case sym("v-sri-s4"):
+    {
+      return xaBeA64Dproc2Word((1862288384n | al_wrap(((64n - xaBeA64ChkU(a3, 32n, "sri imm")) << 16n))), a1, a2, 0n);
+    }
+    case sym("v-zip1-s4"):
+    {
+      return xaBeA64Dproc2Word(1317025792n, a1, a2, a3);
+    }
+    case sym("v-zip2-s4"):
+    {
+      return xaBeA64Dproc2Word(1317042176n, a1, a2, a3);
+    }
+    case sym("v-zip2-d"):
+    {
+      return xaBeA64Dproc2Word(1321236480n, a1, a2, a3);
+    }
+    case sym("adcs"):
+    {
+      return xaBeA64Dproc2Word(3120562176n, a1, a2, a3);
+    }
+    case sym("adc"):
+    {
+      return xaBeA64Dproc2Word(2583691264n, a1, a2, a3);
     }
     default:
     {

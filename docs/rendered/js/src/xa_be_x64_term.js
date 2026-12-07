@@ -140,7 +140,7 @@ function xaBeX64BrefEdgeMovs(bref, airFn, ctx) {
           return [[sym("mov"), d, s]];
         }
       } else {
-        const movs = xaAirRaResolveParcopy(pairs, "r11");
+        const movs = xaBeX64ResolveParcopyFr(pairs, fr);
         if ((pairp(movs) && al_eq(head(movs), sym("err")))) {
           throw new Error(("Edge parcopy error: " + nth(1n, movs)));
         } else {
@@ -3654,8 +3654,8 @@ function xaBeX64ChkOneInst(ins, idx, errs) {
     const op = head(ins);
     if ((!numberp(op))) {
       return cons(("non-integer opcode at #" + al_str(idx)), errs);
-    } else if (((op < 0n) || (op > 197n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
-      return cons(("opcode out of range 0..197 at #" + al_str(idx)), errs);
+    } else if (((op < 0n) || (op > 206n) || (op === 146n) || (op === 147n) || (op === 149n) || (op === 182n))) {
+      return cons(("opcode out of range 0..206 at #" + al_str(idx)), errs);
     } else if ((op === 191n)) {
       if (((tail(ins) === null) ||
         ((tail(tail(ins)) === null) &&
@@ -3866,7 +3866,8 @@ function xaBeX64ChkOneInstExt(ins, op, idx, errs) {
     (op === 192n) ||
     (op === 193n) ||
     (op === 194n) ||
-    (op === 195n))) {
+    (op === 195n) ||
+    ((op >= 198n) && (op <= 206n)))) {
     if ((al_truthy(xaBeX64ChkRegP(nth(1n, ins))) && al_truthy(xaBeX64ChkRegP(nth(2n, ins))))) {
       return errs;
     } else {

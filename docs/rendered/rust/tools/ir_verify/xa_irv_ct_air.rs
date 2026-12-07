@@ -770,7 +770,9 @@ pub fn xct_rt_kind(name: String) -> Val {
         "vntt"
     } else if ((name == "rt_b_bytes_keccak_f1600") ||
         (name == "rt_b_bytes_keccak_absorb") ||
-        (name == "rt_b_bytes_keccak_sponge")) {
+        (name == "rt_b_bytes_keccak_sponge") ||
+        (name == "rt_b_bytes_sha512") ||
+        (name == "rt_b_bytes_sha384")) {
         "keccak"
     } else if (name == "rt_b_strbuf_new") {
         "sbnew"
@@ -908,12 +910,15 @@ pub fn xct_rt_ntt(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, wher
     }
 }
 
-/// CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`): the string pointer, its length,
-/// rate, domain byte and output length must be public (they fix every loop bound, block count and allocation); the
-/// permutation reads every message byte, so the message content taint joins into the content of the fresh result.
+/// CT summary of the Keccak builtins (`bytes-keccak-f1600`, `-absorb`, `-sponge`) and the SHA-2 builtins
+/// (`bytes-sha512`, `bytes-sha384`): the string pointer, its length, rate, domain byte and output length must be public
+/// (they fix every loop bound, block count and allocation); the compression reads every message byte with data-
+/// independent control flow, so the message content taint joins into the content of the fresh result.
 pub fn xct_rt_keccak(c: XaiCfgMap, name: String, args: Vec<Val>, site: String, where_: String) -> Val {
     let a0 = xct_arg(args, 0);
-    let na = (if (name == "rt_b_bytes_keccak_f1600") { 1 } else { (if (name == "rt_b_bytes_keccak_absorb") { 3 } else { 4 }) });
+    let na = (if ((name == "rt_b_bytes_keccak_f1600") ||
+        (name == "rt_b_bytes_sha512") ||
+        (name == "rt_b_bytes_sha384")) { 1 } else { (if (name == "rt_b_bytes_keccak_absorb") { 3 } else { 4 }) });
     let c1 = xct_need_pub(c, a0, concat("string pointer passed to ", name), where_);
     let c2 = if (na < 3) {
         c1

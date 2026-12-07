@@ -44,14 +44,14 @@ static void put(Out *o, const unsigned char *p, size_t n) {
   o->n = n;
 }
 
-static EVP_MD *g_sha256, *g_sha3;
+static EVP_MD *g_sha256, *g_sha512, *g_sha3;
 
 static void digest(EVP_MD_CTX *c, const EVP_MD *md, const unsigned char *p, size_t n, unsigned char *out) {
   unsigned int len = 0;
   must(EVP_DigestInit_ex2(c, md, NULL) && EVP_DigestUpdate(c, p, n) && EVP_DigestFinal_ex(c, out, &len), "digest");
 }
 
-/* AEAD chain shared by AES-128-GCM and ChaCha20-Poly1305: seal pt, open it back, next pt = ciphertext. */
+/* AEAD chain shared by AES-128/256-GCM and ChaCha20-Poly1305: seal pt, open it back, next pt = ciphertext. */
 static void aead_loop(const char *alg, int n, const unsigned char *key, const unsigned char *nonce, Out *o) {
   enum { PT = 16384 };
   static unsigned char pt[PT], ct[PT + 16], back[PT];
@@ -89,6 +89,13 @@ static void w_aes(int n, Out *o) {
   aead_loop("AES-128-GCM", n, k, iv, o);
 }
 
+static void w_aes256(int n, Out *o) {
+  unsigned char k[32], iv[12];
+  gen(k, 32, 37, 13);
+  gen(iv, 12, 37, 14);
+  aead_loop("AES-256-GCM", n, k, iv, o);
+}
+
 static void w_chacha(int n, Out *o) {
   unsigned char k[32], iv[12];
   gen(k, 32, 37, 4);
@@ -97,17 +104,19 @@ static void w_chacha(int n, Out *o) {
 }
 
 static void hash_loop(const EVP_MD *md, size_t size, int n, Out *o) {
-  unsigned char *buf = malloc(size), d[32];
+  unsigned char *buf = malloc(size), d[64];
   EVP_MD_CTX *c = EVP_MD_CTX_new();
-  must(buf && c, "alloc");
+  int dlen = EVP_MD_get_size(md);
+  must(buf && c && dlen > 0 && dlen <= 64, "alloc");
   gen(buf, size, 131, 17);
   for (int i = 0; i < n; i++) digest(c, md, buf, size, d);
-  put(o, d, 32);
+  put(o, d, (size_t)dlen);
   EVP_MD_CTX_free(c);
   free(buf);
 }
 
 static void w_sha256(int n, Out *o) { hash_loop(g_sha256, 65536, n, o); }
+static void w_sha512(int n, Out *o) { hash_loop(g_sha512, 65536, n, o); }
 static void w_sha3(int n, Out *o) { hash_loop(g_sha3, 16384, n, o); }
 
 /* RFC 7748 section 5.2 iteration (k, u) <- (X25519(k, u), k) through the EVP derive API. */
@@ -411,8 +420,10 @@ typedef struct {
 
 /* Ordered workload table; iteration counts match bench/crypto/alien_arm.aln `iters`. */
 static const Workload W[] = {
-    {"aes128gcm_16k", 20000, w_aes},     {"chacha20poly1305_16k", 10000, w_chacha},
-    {"sha256_64k", 10000, w_sha256},     {"sha3_256_16k", 2000, w_sha3},
+    {"aes128gcm_16k", 20000, w_aes},     {"aes256gcm_16k", 20000, w_aes256},
+    {"chacha20poly1305_16k", 10000, w_chacha},
+    {"sha256_64k", 10000, w_sha256},     {"sha512_64k", 10000, w_sha512},
+    {"sha3_256_16k", 2000, w_sha3},
     {"x25519", 1000, w_x25519},          {"ed25519_sign", 1000, w_ed_sign},
     {"ed25519_verify", 1000, w_ed_verify}, {"p256_sign", 1000, w_p256_sign},
     {"p256_verify", 1000, w_p256_verify}, {"mlkem768_keygen", 1000, w_kem_keygen},
@@ -434,8 +445,9 @@ int main(int argc, char **argv) {
     return 2;
   }
   g_sha256 = EVP_MD_fetch(NULL, "SHA2-256", NULL);
+  g_sha512 = EVP_MD_fetch(NULL, "SHA2-512", NULL);
   g_sha3 = EVP_MD_fetch(NULL, "SHA3-256", NULL);
-  must(g_sha256 && g_sha3, "md fetch");
+  must(g_sha256 && g_sha512 && g_sha3, "md fetch");
   if (!strcmp(argv[1], "version")) {
     printf("%s\n", OpenSSL_version(OPENSSL_VERSION));
     return 0;

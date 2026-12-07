@@ -1771,6 +1771,7 @@ xac_print_help() ->
     print("                            with kernel32.lib ws2_32.lib bcrypt.lib; wasm32 has no link step (.wasm is final)"),
     print("  --link-staticlib <path>   Emit temp .o (--lib) and archive static library (.a/.lib) via host ar"),
     print("                            Apple: llvm-ar rcsD --format=darwin ($LLVM_AR or PATH; host ar only on macOS)"),
+    print("  --soname <name>           ELF DT_SONAME for --link-shared (Android: default output name, -z noexecstack -z text)"),
     print("  --link-lib <name>         Repeatable library name (-l<name>) for --link-exe/--link-shared"),
     print("  --link-dir <dir>          Repeatable library search dir (-L<dir>) for --link-exe/--link-shared"),
     print("  --check-contracts         Enable runtime requires/ensures contract checks"),
@@ -2554,35 +2555,38 @@ xac_str_flag_key(A) ->
                                                             true -> "link-shared";
                                                             false -> case (A =:= "--link-staticlib") of
                                                                 true -> "link-staticlib";
-                                                                false -> case ((A =:= "--native-compiler") orelse (A =:= "--compiler")) of
-                                                                    true -> "compiler";
-                                                                    false -> case (A =:= "--xao-cache") of
-                                                                        true -> "xao-cache";
-                                                                        false -> case (A =:= "--lib-dir") of
-                                                                            true -> "lib-dir";
-                                                                            false -> case (A =:= "--xao-linker") of
-                                                                                true -> "xao-linker";
-                                                                                false -> case ((A =:= "--run") orelse (A =:= "--call")) of
-                                                                                    true -> "run";
-                                                                                    false -> case (A =:= "--args") of
-                                                                                        true -> "args";
-                                                                                        false -> case (A =:= "--file-arg") of
-                                                                                            true -> "file-arg";
-                                                                                            false -> case (A =:= "--aln-file-arg") of
-                                                                                                true -> "aln-file-arg";
-                                                                                                false -> case (A =:= "--opt-laws") of
-                                                                                                    true -> "opt-laws";
-                                                                                                    false -> case (A =:= "--opt-bin") of
-                                                                                                        true -> "opt-bin";
-                                                                                                        false -> case ((A =:= "--lean-module") orelse (A =:= "--module")) of
-                                                                                                            true -> "lean-module";
-                                                                                                            false -> case (A =:= "--lean-bin") of
-                                                                                                                true -> "lean-bin";
-                                                                                                                false -> case (A =:= "--render-bin") of
-                                                                                                                    true -> "render-bin";
-                                                                                                                    false -> case (A =:= "--fmt-bin") of
-                                                                                                                        true -> "fmt-bin";
-                                                                                                                        false -> nil
+                                                                false -> case (A =:= "--soname") of
+                                                                    true -> "soname";
+                                                                    false -> case ((A =:= "--native-compiler") orelse (A =:= "--compiler")) of
+                                                                        true -> "compiler";
+                                                                        false -> case (A =:= "--xao-cache") of
+                                                                            true -> "xao-cache";
+                                                                            false -> case (A =:= "--lib-dir") of
+                                                                                true -> "lib-dir";
+                                                                                false -> case (A =:= "--xao-linker") of
+                                                                                    true -> "xao-linker";
+                                                                                    false -> case ((A =:= "--run") orelse (A =:= "--call")) of
+                                                                                        true -> "run";
+                                                                                        false -> case (A =:= "--args") of
+                                                                                            true -> "args";
+                                                                                            false -> case (A =:= "--file-arg") of
+                                                                                                true -> "file-arg";
+                                                                                                false -> case (A =:= "--aln-file-arg") of
+                                                                                                    true -> "aln-file-arg";
+                                                                                                    false -> case (A =:= "--opt-laws") of
+                                                                                                        true -> "opt-laws";
+                                                                                                        false -> case (A =:= "--opt-bin") of
+                                                                                                            true -> "opt-bin";
+                                                                                                            false -> case ((A =:= "--lean-module") orelse (A =:= "--module")) of
+                                                                                                                true -> "lean-module";
+                                                                                                                false -> case (A =:= "--lean-bin") of
+                                                                                                                    true -> "lean-bin";
+                                                                                                                    false -> case (A =:= "--render-bin") of
+                                                                                                                        true -> "render-bin";
+                                                                                                                        false -> case (A =:= "--fmt-bin") of
+                                                                                                                            true -> "fmt-bin";
+                                                                                                                            false -> nil
+                                                                                                                        end
                                                                                                                     end
                                                                                                                 end
                                                                                                             end

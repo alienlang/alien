@@ -2,7 +2,7 @@
 ;;;
 ;;; 100% pure (`--caps none --strict-types`), zero external dependencies.
 ;;; Provides constant-time byte comparison, strict canonical hex/Base64/Base64url codecs (RFC 4648),
-;;; SHA-256 and SHA-512 (FIPS 180-4 / RFC 6234), HMAC-SHA256/SHA512 (RFC 2104 / RFC 4231),
+;;; SHA-256, SHA-512 and SHA-384 (FIPS 180-4 / RFC 6234), HMAC-SHA256/SHA512 (RFC 2104 / RFC 4231),
 ;;; HKDF-SHA256 (RFC 5869), PBKDF2-HMAC-SHA256 (RFC 2898 / RFC 6070), ChaCha20, Poly1305 and
 ;;; ChaCha20-Poly1305 AEAD (RFC 8439), X25519 (RFC 7748), and Ed25519 (RFC 8032).
 
@@ -17,7 +17,7 @@
           base64url-encode base64url-decode
           base64url-nopad-encode base64url-nopad-decode
           sha256 sha256-hex sha256-chunks
-          sha512 sha512-hex
+          sha512 sha512-hex sha384 sha384-hex
           hmac-sha256 hmac-sha256-hex
           hmac-sha512 hmac-sha512-hex
           hkdf-extract hkdf-expand hkdf-sha256
@@ -661,185 +661,25 @@
     (hex-encode (sha256 msg)))
 
   ;; ---------------------------------------------------------------------------
-  ;; 3. FIPS 180-4 SHA-512 (exact split 32+32-bit unsigned 64-bit arithmetic)
+  ;; 3. FIPS 180-4 SHA-512 and SHA-384 (runtime builtins)
   ;; ---------------------------------------------------------------------------
 
-  ;; High 32-bit halves of the 80 FIPS 180-4 SHA-512 round constants.
-  (def- sha512-k-hi () -> i64-vec
-    (i64-vec-from-list
-      (list 1116352408 1899447441 3049323471 3921009573 961987163 1508970993 2453635748 2870763221
-            3624381080 310598401 607225278 1426881987 1925078388 2162078206 2614888103 3248222580
-            3835390401 4022224774 264347078 604807628 770255983 1249150122 1555081692 1996064986
-            2554220882 2821834349 2952996808 3210313671 3336571891 3584528711 113926993 338241895
-            666307205 773529912 1294757372 1396182291 1695183700 1986661051 2177026350 2456956037
-            2730485921 2820302411 3259730800 3345764771 3516065817 3600352804 4094571909 275423344
-            430227734 506948616 659060556 883997877 958139571 1322822218 1537002063 1747873779
-            1955562222 2024104815 2227730452 2361852424 2428436474 2756734187 3204031479 3329325298
-            3391569614 3515267271 3940187606 4118630271 116418474 174292421 289380356 460393269
-            685471733 852142971 1017036298 1126000580 1288033470 1501505948 1607167915 1816402316)))
-
-  ;; Low 32-bit halves of the 80 FIPS 180-4 SHA-512 round constants.
-  (def- sha512-k-lo () -> i64-vec
-    (i64-vec-from-list
-      (list 3609767458 602891725 3964484399 2173295548 4081628472 3053834265 2937671579 3664609560
-            2734883394 1164996542 1323610764 3590304994 4068182383 991336113 633803317 3479774868
-            2666613458 944711139 2341262773 2007800933 1495990901 1856431235 3175218132 2198950837
-            3999719339 766784016 2566594879 3203337956 1034457026 2466948901 3758326383 168717936
-            1188179964 1546045734 1522805485 2643833823 2343527390 1014477480 1206759142 344077627
-            1290863460 3158454273 3505952657 106217008 3606008344 1432725776 1467031594 851169720
-            3100823752 1363258195 3750685593 3785050280 3318307427 3812723403 2003034995 3602036899
-            1575990012 1125592928 2716904306 442776044 593698344 3733110249 2999351573 3815920427
-            3928383900 566280711 3454069534 4000239992 1914138554 2731055270 3203993006 320620315
-            587496836 1086792851 365543100 2618297676 3409855158 4234509866 987167468 1246189591)))
-
-  ;; Initialize the 176-word SHA-512 context (0..7 h_hi, 8..15 h_lo, 16..95 w_hi, 96..175 w_lo) to IV.
-  (def- sha512-ctx-init ((ctx !i64-vec)) -> !i64-vec
-    (vec-put-seq ctx 0
-      1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225
-      4089235720 2227873595 4271175723 1595750129 2917565137 725511199 4215389547 327033209))
-
-  ;; Emit split 32+32-bit fold-in of 8 SHA-512 working pairs (ah,al)..(hh,hl) into ctx[0..15] in place.
-  (defmacro sha512-fold-state (ctx &rest pairs)
-    (let* ((lsym (lambda (pfx i) (sym (cat pfx (str i)))))
-           (sums (lambda (self i ps acc)
-                   (if (null ps)
-                     (reverse acc)
-                     (let* ((hi (car ps))
-                            (lo (car (cdr ps)))
-                            (sl (lsym "s" i))
-                            (sh (lsym "sh" i))
-                            (b1 (list sl (list 'fx+ (list 'at ctx (+ i 8)) lo)))
-                            (b2 (list sh (list 'u32 (list 'fx+ (list 'fx+ (list 'at ctx i) hi) (list 'fxshr sl 32))))))
-                       (self self (+ i 1) (cdr (cdr ps)) (cons b2 (cons b1 acc)))))))
-           (puts (lambda (self i acc)
-                   (if (= i 7)
-                     (reverse (cons (list (list ctx '!i64-vec) (list 'put ctx 7 (lsym "sh" 7))) acc))
-                     (let ((p1 (list (list ctx '!i64-vec) (list 'put ctx i (lsym "sh" i))))
-                           (p2 (list (list ctx '!i64-vec) (list 'put ctx (+ i 8) (list 'u32 (lsym "s" i))))))
-                       (self self (+ i 1) (cons p2 (cons p1 acc))))))))
-      (list 'let* (append (sums sums 0 pairs nil) (puts puts 0 nil))
-            (list 'put ctx 15 (list 'u32 (lsym "s" 7))))))
-
-  ;; Rotate 64-bit word (hi, lo) right by n < 32 bits, returning the high 32-bit lane.
-  (def- r64-lo-hi ((hi i64) (lo i64) (n i64)) -> i64
-    (u32 (fxor (fxshr hi n) (fxshl lo (fx- 32 n)))))
-
-  ;; Rotate 64-bit word (hi, lo) right by n < 32 bits, returning the low 32-bit lane.
-  (def- r64-lo-lo ((hi i64) (lo i64) (n i64)) -> i64
-    (u32 (fxor (fxshr lo n) (fxshl hi (fx- 32 n)))))
-
-  ;; Expand SHA-512 schedule words 16..79 in place at ctx[16..95] (hi) and ctx[96..175] (lo).
-  (def- sha512-expand-w ((ctx !i64-vec) (i i64)) -> !i64-vec
-    (if (fx= i 80)
-      ctx
-      (let* ((a-h (at ctx (fx+ i 1)))
-             (a-l (at ctx (fx+ i 81)))
-             (b-h (at ctx (fx+ i 14)))
-             (b-l (at ctx (fx+ i 94)))
-             (s0-h (fxxor (fxxor (r64-lo-hi a-h a-l 1) (r64-lo-hi a-h a-l 8)) (fxshr a-h 7)))
-             (s0-l (fxxor (fxxor (r64-lo-lo a-h a-l 1) (r64-lo-lo a-h a-l 8)) (r64-lo-lo a-h a-l 7)))
-             (s1-h (fxxor (fxxor (r64-lo-hi b-h b-l 19) (r64-lo-lo b-h b-l 29)) (fxshr b-h 6)))
-             (s1-l (fxxor (fxxor (r64-lo-lo b-h b-l 19) (r64-lo-hi b-h b-l 29)) (r64-lo-lo b-h b-l 6)))
-             (lo-sum (fx+ (fx+ (at ctx (fx+ i 80)) s0-l) (fx+ (at ctx (fx+ i 89)) s1-l)))
-             (hi-sum (fx+ (fx+ (fx+ (at ctx i) s0-h) (fx+ (at ctx (fx+ i 9)) s1-h)) (fxshr lo-sum 32)))
-             ((ctx !i64-vec) (put ctx (fx+ i 16) (u32 hi-sum)))
-             ((ctx !i64-vec) (put ctx (fx+ i 96) (u32 lo-sum))))
-        (sha512-expand-w ctx (fx+ i 1)))))
-
-  ;; Load 16 big-endian 64-bit words from msg[off..off+128) into ctx and expand to 80 words.
-  (def- sha512-load-w ((msg str) (off i64) (ctx !i64-vec) (i i64)) -> !i64-vec
-    (if (fx= i 16)
-      (sha512-expand-w ctx 16)
-      (let* ((p (fx+ off (fxshl i 3)))
-             ((ctx !i64-vec) (put ctx (fx+ i 16) (u32-be-at msg p)))
-             ((ctx !i64-vec) (put ctx (fx+ i 96) (u32-be-at msg (fx+ p 4)))))
-        (sha512-load-w msg off ctx (fx+ i 1)))))
-
-  ;; Execute 80 SHA-512 compression rounds using split 32-bit unsigned lanes and fold into ctx[0..15].
-  (def- sha512-rounds ((kh i64-vec) (kl i64-vec) (ctx !i64-vec) (i i64)
-                       (ah i64) (al i64) (bh i64) (bl i64) (ch i64) (cl i64) (dh i64) (dl i64)
-                       (eh i64) (el i64) (fh i64) (fl i64) (gh i64) (gl i64) (hh i64) (hl i64)) -> !i64-vec
-    (if (fx= i 80)
-      (sha512-fold-state ctx ah al bh bl ch cl dh dl eh el fh fl gh gl hh hl)
-      (let* ((s1h (fxxor (fxxor (r64-lo-hi eh el 14) (r64-lo-hi eh el 18)) (r64-lo-lo eh el 9)))
-             (s1l (fxxor (fxxor (r64-lo-lo eh el 14) (r64-lo-lo eh el 18)) (r64-lo-hi eh el 9)))
-             (chh (fxxor gh (fxand eh (fxxor fh gh))))
-             (chl (fxxor gl (fxand el (fxxor fl gl))))
-             (t1l-raw (fx+ (fx+ (fx+ hl s1l) chl) (fx+ (at kl i) (at ctx (fx+ i 96)))))
-             (t1h (u32 (fx+ (fx+ (fx+ (fx+ hh s1h) chh) (fx+ (at kh i) (at ctx (fx+ i 16)))) (fxshr t1l-raw 32))))
-             (t1l (u32 t1l-raw))
-             (s0h (fxxor (fxxor (r64-lo-hi ah al 28) (r64-lo-lo ah al 2)) (r64-lo-lo ah al 7)))
-             (s0l (fxxor (fxxor (r64-lo-lo ah al 28) (r64-lo-hi ah al 2)) (r64-lo-hi ah al 7)))
-             (majh (fxor (fxand ah bh) (fxand (fxor ah bh) ch)))
-             (majl (fxor (fxand al bl) (fxand (fxor al bl) cl)))
-             (t2l-raw (fx+ s0l majl))
-             (t2h (u32 (fx+ (fx+ s0h majh) (fxshr t2l-raw 32))))
-             (t2l (u32 t2l-raw))
-             (nal-raw (fx+ t1l t2l))
-             (nah (u32 (fx+ (fx+ t1h t2h) (fxshr nal-raw 32))))
-             (nal (u32 nal-raw))
-             (nel-raw (fx+ dl t1l))
-             (neh (u32 (fx+ (fx+ dh t1h) (fxshr nel-raw 32))))
-             (nel (u32 nel-raw)))
-        (sha512-rounds kh kl ctx (fx+ i 1)
-          nah nal ah al bh bl ch cl neh nel eh el fh fl gh gl))))
-
-  ;; Compress one 128-byte block at msg[off..off+128) into SHA-512 context ctx in place.
-  (def- sha512-compress-block ((msg str) (off i64) (kh i64-vec) (kl i64-vec) (ctx !i64-vec)) -> !i64-vec
-    (let* (((ctx !i64-vec) (sha512-load-w msg off ctx 0))
-           (h0h (at ctx 0)) (h0l (at ctx 8)) (h1h (at ctx 1)) (h1l (at ctx 9))
-           (h2h (at ctx 2)) (h2l (at ctx 10)) (h3h (at ctx 3)) (h3l (at ctx 11))
-           (h4h (at ctx 4)) (h4l (at ctx 12)) (h5h (at ctx 5)) (h5l (at ctx 13))
-           (h6h (at ctx 6)) (h6l (at ctx 14)) (h7h (at ctx 7)) (h7l (at ctx 15)))
-      (sha512-rounds kh kl ctx 0 h0h h0l h1h h1l h2h h2l h3h h3l h4h h4l h5h h5l h6h h6l h7h h7l)))
-
-  ;; Compress all complete 128-byte blocks in msg[off..limit) into SHA-512 context ctx in place.
-  (def- sha512-compress-blocks ((msg str) (off i64) (limit i64) (kh i64-vec) (kl i64-vec) (ctx !i64-vec)) -> !i64-vec
-    (if (fx>= off limit)
-      ctx
-      (let (((ctx !i64-vec) (sha512-compress-block msg off kh kl ctx)))
-        (sha512-compress-blocks msg (fx+ off 128) limit kh kl ctx))))
-
-  ;; Build the 128- or 256-byte FIPS 180-4 SHA-512 final padded block(s) for msg[full-end..ml).
-  (def- sha512-final-pad ((msg str) (full-end i64) (ml i64) (total-bytes i64)) -> str
-    (let* ((rem (fx- ml full-end))
-           (zeros (if (fx< rem 112) (fx- 111 rem) (fx- 239 rem)))
-           (bits-hi (fxand (fxshr total-bytes 29) 4294967295))
-           (bits-lo (fxand (fxshl (fxand total-bytes 536870911) 3) 4294967295)))
-      (cat (sub msg full-end ml) (bytes-byte 128) (zero-bytes zeros)
-           (bytes-u64 0) (bytes-u32-be bits-hi) (bytes-u32-be bits-lo))))
-
-  ;; Serialize slots 0..15 of a SHA-512 context to its 64-byte big-endian digest.
-  (def- sha512-ctx-to-bytes ((ctx i64-vec)) -> str
-    (cat (bytes-u32-be (at ctx 0)) (bytes-u32-be (at ctx 8))
-         (bytes-u32-be (at ctx 1)) (bytes-u32-be (at ctx 9))
-         (bytes-u32-be (at ctx 2)) (bytes-u32-be (at ctx 10))
-         (bytes-u32-be (at ctx 3)) (bytes-u32-be (at ctx 11))
-         (bytes-u32-be (at ctx 4)) (bytes-u32-be (at ctx 12))
-         (bytes-u32-be (at ctx 5)) (bytes-u32-be (at ctx 13))
-         (bytes-u32-be (at ctx 6)) (bytes-u32-be (at ctx 14))
-         (bytes-u32-be (at ctx 7)) (bytes-u32-be (at ctx 15))))
-
-  ;; Stream msg and its FIPS 180-4 padding into an already-seeded SHA-512 context ctx.
-  (def- sha512-stream-msg ((prefix-len i64) (msg str) (kh i64-vec) (kl i64-vec) (ctx !i64-vec)) -> !i64-vec
-    (let* ((ml (len msg))
-           (rem (fxand ml 127))
-           (full-end (fx- ml rem))
-           (tail (sha512-final-pad msg full-end ml (fx+ prefix-len ml)))
-           ((ctx !i64-vec) (sha512-compress-blocks msg 0 full-end kh kl ctx)))
-      (sha512-compress-blocks tail 0 (len tail) kh kl ctx)))
-
-  ;; Compute the FIPS 180-4 64-byte raw SHA-512 digest of msg.
+  ;; Compute the FIPS 180-4 64-byte raw SHA-512 digest of msg (`bytes-sha512`: hardware SHA512H on AArch64, BMI2 + AVX
+  ;; on x86-64, else the portable runtime compressor).
   (def sha512 ((msg str)) -> str
-    (let* ((kh (sha512-k-hi))
-           (kl (sha512-k-lo))
-           ((ctx !i64-vec) (sha512-ctx-init (i64-vec-make 176 0)))
-           ((ctx !i64-vec) (sha512-stream-msg 0 msg kh kl ctx)))
-      (sha512-ctx-to-bytes ctx)))
+    (bytes-sha512 msg))
 
   ;; Compute the lowercase 128-character hexadecimal SHA-512 digest of msg.
   (def sha512-hex ((msg str)) -> str
     (hex-encode (sha512 msg)))
+
+  ;; Compute the FIPS 180-4 48-byte raw SHA-384 digest of msg (`bytes-sha384`).
+  (def sha384 ((msg str)) -> str
+    (bytes-sha384 msg))
+
+  ;; Compute the lowercase 96-character hexadecimal SHA-384 digest of msg.
+  (def sha384-hex ((msg str)) -> str
+    (hex-encode (sha384 msg)))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. HMAC-SHA256, HMAC-SHA512, HKDF-SHA256 and PBKDF2-HMAC-SHA256
@@ -886,20 +726,11 @@
 
   ;; Compute the RFC 2104 / RFC 4231 64-byte raw HMAC-SHA-512 MAC of msg under key.
   (def hmac-sha512 ((key str) (msg str)) -> str
-    (let* ((kh (sha512-k-hi))
-           (kl (sha512-k-lo))
-           (k-raw (if (fx> (len key) 128) (sha512 key) key))
+    (let* ((k-raw (if (fx> (len key) 128) (sha512 key) key))
            (k-blk (cat k-raw (zero-bytes (fx- 128 (len k-raw)))))
            (ipad (xor-const-loop k-blk 54 127 nil))
-           (opad (xor-const-loop k-blk 92 127 nil))
-           ((ctx !i64-vec) (sha512-ctx-init (i64-vec-make 176 0)))
-           ((ctx !i64-vec) (sha512-compress-block ipad 0 kh kl ctx))
-           ((ctx !i64-vec) (sha512-stream-msg 128 msg kh kl ctx))
-           (inner-bytes (sha512-ctx-to-bytes ctx))
-           ((ctx2 !i64-vec) (sha512-ctx-init (i64-vec-make 176 0)))
-           ((ctx2 !i64-vec) (sha512-compress-block opad 0 kh kl ctx2))
-           ((ctx2 !i64-vec) (sha512-stream-msg 128 inner-bytes kh kl ctx2)))
-      (sha512-ctx-to-bytes ctx2)))
+           (opad (xor-const-loop k-blk 92 127 nil)))
+      (sha512 (cat opad (sha512 (cat ipad msg))))))
 
   ;; Compute the lowercase 128-character hexadecimal HMAC-SHA-512 MAC.
   (def hmac-sha512-hex ((key str) (msg str)) -> str
@@ -1017,34 +848,42 @@
                        (cons (list (list buf '!strbuf) (list 'strbuf-push-u32! buf word)) acc)))))))
       (go go 0 init-words nil)))
 
-  ;; Emit one ChaCha20 double-round (4 column + 4 diagonal quarter-rounds) with single-eval XOR before each rotate.
+  ;; Rebind the word variables a b c d to one RFC 8439 2.1 quarter round (single-eval XOR before each rotate),
+  ;; then evaluate body; shared by the double round and the chacha20-qr-word Lean extraction root.
+  (defmacro chacha20-qr (a b c d body)
+    (let ((rot (lambda (v r)
+                 (list 'fxand (list 'fxor (list 'fxshl v r) (list 'fxshr v (- 32 r))) 4294967295))))
+      (list 'let*
+        (list
+          (list a (list 'fxand (list 'fx+ a b) 4294967295))
+          (list 'qrx (list 'fxxor d a))
+          (list d (rot 'qrx 16))
+          (list c (list 'fxand (list 'fx+ c d) 4294967295))
+          (list 'qrx (list 'fxxor b c))
+          (list b (rot 'qrx 12))
+          (list a (list 'fxand (list 'fx+ a b) 4294967295))
+          (list 'qrx (list 'fxxor d a))
+          (list d (rot 'qrx 8))
+          (list c (list 'fxand (list 'fx+ c d) 4294967295))
+          (list 'qrx (list 'fxxor b c))
+          (list b (rot 'qrx 7)))
+        body)))
+
+  ;; Emit one ChaCha20 double-round (4 column + 4 diagonal chacha20-qr quarter-rounds) around body.
   (defmacro chacha20-double-round (body)
     (let* ((xsym (lambda (i) (sym (cat "x" (str i)))))
-           (rot (lambda (v r)
-                  (list 'fxand (list 'fxor (list 'fxshl v r) (list 'fxshr v (- 32 r))) 4294967295)))
-           (qr (lambda (a b c d)
-                 (let ((xa (xsym a)) (xb (xsym b)) (xc (xsym c)) (xd (xsym d)))
-                   (list
-                     (list xa (list 'fxand (list 'fx+ xa xb) 4294967295))
-                     (list 'qrx (list 'fxxor xd xa))
-                     (list xd (rot 'qrx 16))
-                     (list xc (list 'fxand (list 'fx+ xc xd) 4294967295))
-                     (list 'qrx (list 'fxxor xb xc))
-                     (list xb (rot 'qrx 12))
-                     (list xa (list 'fxand (list 'fx+ xa xb) 4294967295))
-                     (list 'qrx (list 'fxxor xd xa))
-                     (list xd (rot 'qrx 8))
-                     (list xc (list 'fxand (list 'fx+ xc xd) 4294967295))
-                     (list 'qrx (list 'fxxor xb xc))
-                     (list xb (rot 'qrx 7))))))
            (quads '((0 4 8 12) (1 5 9 13) (2 6 10 14) (3 7 11 15)
                     (0 5 10 15) (1 6 11 12) (2 7 8 13) (3 4 9 14)))
-           (gather (lambda (self qs acc)
-                     (if (null qs) acc
-                       (let ((q (car qs)))
-                         (self self (cdr qs)
-                           (append acc (qr (car q) (nth 1 q) (nth 2 q) (nth 3 q)))))))))
-      (list 'let* (gather gather quads nil) body)))
+           (nest (lambda (self qs)
+                   (if (null qs) body
+                     (let ((q (car qs)))
+                       (list 'chacha20-qr (xsym (car q)) (xsym (nth 1 q)) (xsym (nth 2 q)) (xsym (nth 3 q))
+                         (self self (cdr qs))))))))
+      (nest nest quads)))
+
+  ;; Word i (0..3 for a, b, c, d) of one quarter round on u32 words: the Lean extraction root pinning chacha20-qr.
+  (def- chacha20-qr-word ((i i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+    (chacha20-qr a b c d (cond ((fx= i 0) a) ((fx= i 1) b) ((fx= i 2) c) (t d))))
 
   ;; Single self-tail-recursive ChaCha20 streaming loop: runs all full 64-byte blocks and 20 rounds in one frame
   ;; with zero per-block calls, zero TLS overflow traffic, and L1i-resident single double-round body.

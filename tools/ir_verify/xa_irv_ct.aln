@@ -630,6 +630,7 @@
 (def xcb-simd-float-p ((op i64)) -> bool
   (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
                   (list 86 87 88 89 90 91 92 93 99 100 108 109 110 116 117 118 119 123 124 125 161 162 167 169 170 175 176
+                        198 200 201 202 203
                         184 185)))
 
 ;; Fused multiply-add forms, which also read their destination.
@@ -644,7 +645,7 @@
 (def xcb-simd-op-p ((op i64)) -> bool
   (or (xcb-simd-float-p op) (xcb-simd-three-p op)
       (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
-                      (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181 192 193 194 195))))
+                      (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181 192 193 194 195 199 204 205 206))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Calls, control transfers and the per-instruction dispatcher

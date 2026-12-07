@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 116 fns, 7 structs | 83 effectful]
+# [Alien pure view (python) | 117 fns, 7 structs | 85 effectful]
 # effects: spawn=6
 from __future__ import annotations
 from dataclasses import dataclass
@@ -13,6 +13,8 @@ class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare sy
     def __repr__(self): return self.name
 _al_syms = {}
 def sym(s): return _al_syms.setdefault(s, _AlSym(s))
+class AlienError(RuntimeError): pass
+def raise_err(message): raise AlienError(message)
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
 def al_bool(x): return True if x else None  # Alien predicates return True or None (nil)
 def al_num_eq(a, b): return type(a) is type(b) and type(a) in (int, float) and a == b  # =: strict numeric equality (bool != int, int != float)
@@ -263,14 +265,6 @@ def acr_http__tls_conn_fd(conn: tls.Tlsconnection) -> int:
     else:
         return None
 
-# Extracts an integer option from opts (or default-val when absent or nil).
-# local
-def acr_http__opt_i64(val: int | None, default_val: int) -> int:
-    if (val is None):
-        return default_val
-    else:
-        return val
-
 # Builds an HTTP response record with :status, :headers, and :body fields.
 def acr_http__acr_http_response(status: int, headers: AcrHttp__HttpRespHeaders | None, body: str) -> AcrHttp__HttpResp:
     return {
@@ -374,8 +368,14 @@ def acr_http__format_http_response_parts(status: int, hdrs: AcrHttp__HttpRespHea
         return acr_http__format_simple_response(status_line, "", conn_hdr, body, al_len(body0), no_body)
     elif (al_num_eq(hlen, 1) and ("content-type" in hdrs)):
         ct = hdrs.get("content-type")
-        line = acr_http__canonical_content_type_line(ct)
-        return acr_http__format_simple_response(status_line, (("content-type: " + sanitize_hdr_str(str(ct)) + "\r\n") if (line is None) else line), conn_hdr, body, al_len(body0), no_body)
+        return acr_http__format_simple_response(status_line, (
+            lambda __xar_t18_tmp644:
+                (
+                    ("content-type: " + sanitize_hdr_str(str(ct)) + "\r\n")
+                    if (__xar_t18_tmp644 is None)
+                    else (lambda line: line)(__xar_t18_tmp644)
+                )
+        )(acr_http__canonical_content_type_line(ct)), conn_hdr, body, al_len(body0), no_body)
     else:
         keep_cl = al_or(
             (al_bool((not al_truthy(no_body))) if al_truthy(head_p) else None),
@@ -413,8 +413,12 @@ def acr_http__format_http_response_parts(status: int, hdrs: AcrHttp__HttpRespHea
 # local
 # !caps: !io
 def acr_http__write_http_wire(fd: int, wire: str, timeout_ms: int) -> bool:
-    nw = net.acr_tcp_write_opt(fd, wire, timeout_ms)
-    return (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(wire))))
+    __xar_t18_tmp644 = net.acr_tcp_write_opt(fd, wire, timeout_ms)
+    if (__xar_t18_tmp644 is None):
+        return None
+    else:
+        nw = __xar_t18_tmp644
+        return al_bool(al_num_eq(nw, al_len(wire)))
 
 # Serializes and writes a complete non-chunked HTTP/1.1 response from pre-extracted fields.
 # local
@@ -426,7 +430,35 @@ def acr_http__write_http_response_parts(fd: int, status: int, hdrs: AcrHttp__Htt
 # local
 # !caps: !io
 def acr_http__write_http_response(fd: int, resp: AcrHttp__HttpResp, keep_alive: bool, timeout_ms: int, head_p: bool) -> bool:
-    return acr_http__write_http_response_parts(fd, resp.get(sym(":status")), resp.get(sym(":headers")), resp.get(sym(":body")), keep_alive, timeout_ms, head_p)
+    __xar_t18_tmp644 = resp
+    __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+    __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":status")) if al_truthy(__xar_t18_tmp645) else None)
+    __xar_t18_tmp647 = (
+        ((sym(":status") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+        if al_truthy(__xar_t18_tmp645)
+        else None
+    )
+    __xar_t18_tmp648 = (__xar_t18_tmp647 if al_truthy(__xar_t18_tmp645) else None)
+    __xar_t18_tmp649 = ((__xar_t18_tmp644).get(sym(":headers")) if al_truthy(__xar_t18_tmp648) else None)
+    __xar_t18_tmp650 = (
+        ((sym(":headers") in __xar_t18_tmp644) if (__xar_t18_tmp649 is None) else True)
+        if al_truthy(__xar_t18_tmp648)
+        else None
+    )
+    __xar_t18_tmp651 = (__xar_t18_tmp650 if al_truthy(__xar_t18_tmp648) else None)
+    __xar_t18_tmp652 = ((__xar_t18_tmp644).get(sym(":body")) if al_truthy(__xar_t18_tmp651) else None)
+    __xar_t18_tmp653 = (
+        ((sym(":body") in __xar_t18_tmp644) if (__xar_t18_tmp652 is None) else True)
+        if al_truthy(__xar_t18_tmp651)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp651) and al_truthy(__xar_t18_tmp653)):
+        status = __xar_t18_tmp646
+        hdrs = __xar_t18_tmp649
+        body = __xar_t18_tmp652
+        return acr_http__write_http_response_parts(fd, status, hdrs, body, keep_alive, timeout_ms, head_p)
+    else:
+        return raise_err("Match failure")
 
 # Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3 from pre-extracted fields.
 # local
@@ -439,7 +471,35 @@ def acr_http__tls_write_http_response_parts(conn: tls.Tlsconnection, status: int
 # local
 # !caps: !io
 def acr_http__tls_write_http_response(conn: tls.Tlsconnection, resp: AcrHttp__HttpResp, keep_alive: bool, head_p: bool) -> tls.Tlsconnection | None:
-    return acr_http__tls_write_http_response_parts(conn, resp.get(sym(":status")), resp.get(sym(":headers")), resp.get(sym(":body")), keep_alive, head_p)
+    __xar_t18_tmp644 = resp
+    __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+    __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":status")) if al_truthy(__xar_t18_tmp645) else None)
+    __xar_t18_tmp647 = (
+        ((sym(":status") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+        if al_truthy(__xar_t18_tmp645)
+        else None
+    )
+    __xar_t18_tmp648 = (__xar_t18_tmp647 if al_truthy(__xar_t18_tmp645) else None)
+    __xar_t18_tmp649 = ((__xar_t18_tmp644).get(sym(":headers")) if al_truthy(__xar_t18_tmp648) else None)
+    __xar_t18_tmp650 = (
+        ((sym(":headers") in __xar_t18_tmp644) if (__xar_t18_tmp649 is None) else True)
+        if al_truthy(__xar_t18_tmp648)
+        else None
+    )
+    __xar_t18_tmp651 = (__xar_t18_tmp650 if al_truthy(__xar_t18_tmp648) else None)
+    __xar_t18_tmp652 = ((__xar_t18_tmp644).get(sym(":body")) if al_truthy(__xar_t18_tmp651) else None)
+    __xar_t18_tmp653 = (
+        ((sym(":body") in __xar_t18_tmp644) if (__xar_t18_tmp652 is None) else True)
+        if al_truthy(__xar_t18_tmp651)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp651) and al_truthy(__xar_t18_tmp653)):
+        status = __xar_t18_tmp646
+        hdrs = __xar_t18_tmp649
+        body = __xar_t18_tmp652
+        return acr_http__tls_write_http_response_parts(conn, status, hdrs, body, keep_alive, head_p)
+    else:
+        return raise_err("Match failure")
 
 # Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
 # local pid names a live actor, with no monitor, spawn or allocation. Calls (self) so stock -O2 leaf inlining
@@ -613,12 +673,43 @@ def acr_http__tls_gate_request(gate: Pid[AcrHttp__TlsGateCmd], cmd: AcrHttp__Tls
 # local
 # !caps: (!io !actors)
 def acr_http__tls_gate_call(st: AcrHttp__HttpStreamHandle, wire: str, finish: bool) -> bool:
-    if ((sym(":tls-gate") in st) and (sym(":tls-sid") in st) and (sym(":tls-fd") in st)):
+    __xar_t18_tmp644 = st
+    __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+    __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":tls-gate")) if al_truthy(__xar_t18_tmp645) else None)
+    __xar_t18_tmp647 = (
+        ((sym(":tls-gate") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+        if al_truthy(__xar_t18_tmp645)
+        else None
+    )
+    __xar_t18_tmp648 = (__xar_t18_tmp647 if al_truthy(__xar_t18_tmp645) else None)
+    __xar_t18_tmp649 = ((__xar_t18_tmp644).get(sym(":tls-sid")) if al_truthy(__xar_t18_tmp648) else None)
+    __xar_t18_tmp650 = (
+        ((sym(":tls-sid") in __xar_t18_tmp644) if (__xar_t18_tmp649 is None) else True)
+        if al_truthy(__xar_t18_tmp648)
+        else None
+    )
+    __xar_t18_tmp651 = (__xar_t18_tmp650 if al_truthy(__xar_t18_tmp648) else None)
+    __xar_t18_tmp652 = ((__xar_t18_tmp644).get(sym(":tls-fd")) if al_truthy(__xar_t18_tmp651) else None)
+    __xar_t18_tmp653 = (
+        ((sym(":tls-fd") in __xar_t18_tmp644) if (__xar_t18_tmp652 is None) else True)
+        if al_truthy(__xar_t18_tmp651)
+        else None
+    )
+    __xar_t18_tmp654 = (__xar_t18_tmp653 if al_truthy(__xar_t18_tmp651) else None)
+    __xar_t18_tmp655 = ((__xar_t18_tmp644).get(sym(":timeout-ms")) if al_truthy(__xar_t18_tmp654) else None)
+    __xar_t18_tmp656 = (
+        ((sym(":timeout-ms") in __xar_t18_tmp644) if (__xar_t18_tmp655 is None) else True)
+        if al_truthy(__xar_t18_tmp654)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp654) and al_truthy(__xar_t18_tmp656)):
+        gate = __xar_t18_tmp646
+        sid = __xar_t18_tmp649
+        raw_fd = __xar_t18_tmp652
+        tmo = __xar_t18_tmp655
         me: Pid[AcrHttp__TlsGateAns] = self()
-        sid = st.get(sym(":tls-sid"))
-        tmo = st.get(sym(":timeout-ms"))
         nonce = sys_time_ns()
-        res = acr_http__tls_gate_request(st.get(sym(":tls-gate")), AcrHttp__TlsGateWrite(me, sid, nonce, wire, finish), sid, nonce, (tmo if (tmo > 0) else 15000), st.get(sym(":tls-fd")))
+        res = acr_http__tls_gate_request(gate, AcrHttp__TlsGateWrite(me, sid, nonce, wire, finish), sid, nonce, (tmo if (tmo > 0) else 15000), raw_fd)
         return al_eq(al_at(res, 0), sym("ok"))
     else:
         return None
@@ -657,111 +748,320 @@ def acr_http__stream_head_wire[K, U](status: int, hdrs: dict[K, U], no_body: boo
 # connection closes to delimit it (:raw), while HTTP/1.1 keeps chunked framing.
 # !caps: (!io !actors)
 def acr_http__acr_http_stream_start[K, U](rq: AcrHttp__HttpStreamReq, status: int, headers: dict[K, U] | None) -> AcrHttp__HttpStreamHandle:
-    fd = rq.get(sym(":fd"))
-    no_body = al_or(acr_http__status_no_body_p(status), lambda: al_equal(rq.get(sym(":method")), "HEAD"))
-    raw = (al_bool((not al_truthy(no_body))) and al_equal(rq.get(sym(":version")), "HTTP/1.0"))
-    ka = (None if al_truthy(acr_http__status_interim_p(status)) else rq.get(sym(":keep-alive")))
-    tmo = rq.get(sym(":write-timeout-ms"))
-    hdrs = ({} if (headers is None) else headers)
-    ka_eff = (
-        (
-            al_bool((not al_truthy(raw))) and
-            al_bool((not al_truthy(acr_http__headers_closes_conn_p(hdrs))))
-        )
-        if al_truthy(ka)
+    __xar_t18_tmp644 = rq
+    __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+    __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":fd")) if al_truthy(__xar_t18_tmp645) else None)
+    __xar_t18_tmp647 = (
+        ((sym(":fd") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+        if al_truthy(__xar_t18_tmp645)
         else None
     )
-    wire = acr_http__stream_head_wire(status, hdrs, no_body, raw, ka_eff)
-    if (sym(":tls-conn") in rq):
-        me: Pid[AcrHttp__TlsGateAns] = self()
-        if ((sym(":tls-owner") in rq) and
-            al_equal(me, rq.get(sym(":tls-owner"))) and
-            (sym(":tls-gate") in rq) and
-            (sym(":tls-epoch") in rq)):
-            gate = rq.get(sym(":tls-gate"))
-            epoch = rq.get(sym(":tls-epoch"))
-            tls_conn = rq.get(sym(":tls-conn"))
-            raw_fd = acr_http__tls_conn_fd(tls_conn)
-            nonce = sys_time_ns()
-            res = acr_http__tls_gate_request(gate, AcrHttp__TlsGateClaim(me, epoch, nonce, tls_conn, wire, ka_eff), epoch, nonce, (tmo if (tmo > 0) else 15000), raw_fd)
-            return {
-                sym(":fd"): fd,
-                sym(":keep-alive"): ka_eff,
-                sym(":timeout-ms"): tmo,
-                sym(":ok"): al_eq(al_at(res, 0), sym("ok")),
-                sym(":no-body"): no_body,
-                sym(":raw"): raw,
-                sym(":tls-gate"): gate,
-                sym(":tls-sid"): epoch,
-                sym(":tls-fd"): raw_fd,
-                sym(":tls-starter"): me
-            }
+    __xar_t18_tmp648 = (__xar_t18_tmp647 if al_truthy(__xar_t18_tmp645) else None)
+    __xar_t18_tmp649 = ((__xar_t18_tmp644).get(sym(":method")) if al_truthy(__xar_t18_tmp648) else None)
+    __xar_t18_tmp650 = (
+        ((sym(":method") in __xar_t18_tmp644) if (__xar_t18_tmp649 is None) else True)
+        if al_truthy(__xar_t18_tmp648)
+        else None
+    )
+    __xar_t18_tmp651 = (__xar_t18_tmp650 if al_truthy(__xar_t18_tmp648) else None)
+    __xar_t18_tmp652 = ((__xar_t18_tmp644).get(sym(":version")) if al_truthy(__xar_t18_tmp651) else None)
+    __xar_t18_tmp653 = (
+        ((sym(":version") in __xar_t18_tmp644) if (__xar_t18_tmp652 is None) else True)
+        if al_truthy(__xar_t18_tmp651)
+        else None
+    )
+    __xar_t18_tmp654 = (__xar_t18_tmp653 if al_truthy(__xar_t18_tmp651) else None)
+    __xar_t18_tmp655 = ((__xar_t18_tmp644).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp654) else None)
+    __xar_t18_tmp656 = (
+        ((sym(":keep-alive") in __xar_t18_tmp644) if (__xar_t18_tmp655 is None) else True)
+        if al_truthy(__xar_t18_tmp654)
+        else None
+    )
+    __xar_t18_tmp657 = (__xar_t18_tmp656 if al_truthy(__xar_t18_tmp654) else None)
+    __xar_t18_tmp658 = ((__xar_t18_tmp644).get(sym(":write-timeout-ms")) if al_truthy(__xar_t18_tmp657) else None)
+    __xar_t18_tmp659 = (
+        ((sym(":write-timeout-ms") in __xar_t18_tmp644) if (__xar_t18_tmp658 is None) else True)
+        if al_truthy(__xar_t18_tmp657)
+        else None
+    )
+    if (al_truthy(__xar_t18_tmp657) and al_truthy(__xar_t18_tmp659)):
+        fd = __xar_t18_tmp646
+        method = __xar_t18_tmp649
+        version = __xar_t18_tmp652
+        req_ka = __xar_t18_tmp655
+        tmo = __xar_t18_tmp658
+        no_body = al_or(acr_http__status_no_body_p(status), lambda: al_equal(method, "HEAD"))
+        raw = (al_bool((not al_truthy(no_body))) and al_equal(version, "HTTP/1.0"))
+        ka = (None if al_truthy(acr_http__status_interim_p(status)) else req_ka)
+        hdrs = ({} if (headers is None) else headers)
+        ka_eff = (
+            (
+                al_bool((not al_truthy(raw))) and
+                al_bool((not al_truthy(acr_http__headers_closes_conn_p(hdrs))))
+            )
+            if al_truthy(ka)
+            else None
+        )
+        wire = acr_http__stream_head_wire(status, hdrs, no_body, raw, ka_eff)
+        __xar_t18_tmp644_2 = rq
+        __xar_t18_tmp645_2 = (isinstance(__xar_t18_tmp644_2, dict))
+        __xar_t18_tmp646_2 = ((__xar_t18_tmp644_2).get(sym(":tls-conn")) if al_truthy(__xar_t18_tmp645_2) else None)
+        __xar_t18_tmp647_2 = (
+            ((sym(":tls-conn") in __xar_t18_tmp644_2) if (__xar_t18_tmp646_2 is None) else True)
+            if al_truthy(__xar_t18_tmp645_2)
+            else None
+        )
+        __xar_t18_tmp648_2 = (__xar_t18_tmp647_2 if al_truthy(__xar_t18_tmp645_2) else None)
+        __xar_t18_tmp649_2 = ((__xar_t18_tmp644_2).get(sym(":tls-owner")) if al_truthy(__xar_t18_tmp648_2) else None)
+        __xar_t18_tmp650_2 = (
+            ((sym(":tls-owner") in __xar_t18_tmp644_2) if (__xar_t18_tmp649_2 is None) else True)
+            if al_truthy(__xar_t18_tmp648_2)
+            else None
+        )
+        __xar_t18_tmp651_2 = (__xar_t18_tmp650_2 if al_truthy(__xar_t18_tmp648_2) else None)
+        __xar_t18_tmp652_2 = ((__xar_t18_tmp644_2).get(sym(":tls-gate")) if al_truthy(__xar_t18_tmp651_2) else None)
+        __xar_t18_tmp653_2 = (
+            ((sym(":tls-gate") in __xar_t18_tmp644_2) if (__xar_t18_tmp652_2 is None) else True)
+            if al_truthy(__xar_t18_tmp651_2)
+            else None
+        )
+        __xar_t18_tmp654_2 = (__xar_t18_tmp653_2 if al_truthy(__xar_t18_tmp651_2) else None)
+        __xar_t18_tmp655_2 = ((__xar_t18_tmp644_2).get(sym(":tls-epoch")) if al_truthy(__xar_t18_tmp654_2) else None)
+        __xar_t18_tmp656_2 = (
+            ((sym(":tls-epoch") in __xar_t18_tmp644_2) if (__xar_t18_tmp655_2 is None) else True)
+            if al_truthy(__xar_t18_tmp654_2)
+            else None
+        )
+        if (al_truthy(__xar_t18_tmp654_2) and al_truthy(__xar_t18_tmp656_2)):
+            tls_conn = __xar_t18_tmp646_2
+            owner = __xar_t18_tmp649_2
+            gate = __xar_t18_tmp652_2
+            epoch = __xar_t18_tmp655_2
+            me: Pid[AcrHttp__TlsGateAns] = self()
+            if al_equal(me, owner):
+                raw_fd = acr_http__tls_conn_fd(tls_conn)
+                nonce = sys_time_ns()
+                res = acr_http__tls_gate_request(gate, AcrHttp__TlsGateClaim(me, epoch, nonce, tls_conn, wire, ka_eff), epoch, nonce, (tmo if (tmo > 0) else 15000), raw_fd)
+                return {
+                    sym(":fd"): fd,
+                    sym(":keep-alive"): ka_eff,
+                    sym(":timeout-ms"): tmo,
+                    sym(":ok"): al_eq(al_at(res, 0), sym("ok")),
+                    sym(":no-body"): no_body,
+                    sym(":raw"): raw,
+                    sym(":tls-gate"): gate,
+                    sym(":tls-sid"): epoch,
+                    sym(":tls-fd"): raw_fd,
+                    sym(":tls-starter"): me
+                }
+            else:
+                return {
+                    sym(":fd"): fd,
+                    sym(":keep-alive"): None,
+                    sym(":timeout-ms"): tmo,
+                    sym(":ok"): None,
+                    sym(":no-body"): no_body,
+                    sym(":raw"): None
+                }
         else:
-            return {
-                sym(":fd"): fd,
-                sym(":keep-alive"): None,
-                sym(":timeout-ms"): tmo,
-                sym(":ok"): None,
-                sym(":no-body"): no_body,
-                sym(":raw"): None
-            }
+            __xar_t18_tmp645_3 = (isinstance(__xar_t18_tmp644_2, dict))
+            __xar_t18_tmp646_3 = ((__xar_t18_tmp644_2).get(sym(":tls-conn")) if al_truthy(__xar_t18_tmp645_3) else None)
+            __xar_t18_tmp647_3 = (
+                ((sym(":tls-conn") in __xar_t18_tmp644_2) if (__xar_t18_tmp646_3 is None) else True)
+                if al_truthy(__xar_t18_tmp645_3)
+                else None
+            )
+            if (al_truthy(__xar_t18_tmp645_3) and al_truthy(__xar_t18_tmp647_3)):
+                return {
+                    sym(":fd"): fd,
+                    sym(":keep-alive"): None,
+                    sym(":timeout-ms"): tmo,
+                    sym(":ok"): None,
+                    sym(":no-body"): no_body,
+                    sym(":raw"): None
+                }
+            else:
+                ok = (
+                    lambda __xar_t18_tmp644_3:
+                        (
+                            None
+                            if (__xar_t18_tmp644_3 is None)
+                            else (lambda nw: al_bool(al_num_eq(nw, al_len(wire))))(__xar_t18_tmp644_3)
+                        )
+                )(net.acr_tcp_write_opt(fd, wire, tmo))
+                return {
+                    sym(":fd"): fd,
+                    sym(":keep-alive"): ka_eff,
+                    sym(":timeout-ms"): tmo,
+                    sym(":ok"): ok,
+                    sym(":no-body"): no_body,
+                    sym(":raw"): raw
+                }
     else:
-        nw = net.acr_tcp_write_opt(fd, wire, tmo)
-        ok = (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(wire))))
-        return {
-            sym(":fd"): fd,
-            sym(":keep-alive"): ka_eff,
-            sym(":timeout-ms"): tmo,
-            sym(":ok"): ok,
-            sym(":no-body"): no_body,
-            sym(":raw"): raw
-        }
+        return raise_err("Match failure")
 
 # Writes one HTTP/1.1 chunked transfer-encoding frame (raw bytes for an HTTP/1.0 :raw stream) to stream
 # handle st (HTTP or HTTPS), returning t on success.
 # !caps: (!io !actors)
 def acr_http__acr_http_stream_chunk(st: AcrHttp__HttpStreamHandle, data: str) -> bool:
-    if (not al_truthy(st.get(sym(":ok")))):
-        return None
-    else:
-        n = al_len(data)
-        if (al_truthy(st.get(sym(":no-body"))) or al_num_eq(n, 0)):
+    __xar_t18_tmp644 = st
+    __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+    __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":ok")) if al_truthy(__xar_t18_tmp645) else None)
+    __xar_t18_tmp647 = (
+        ((sym(":ok") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+        if al_truthy(__xar_t18_tmp645)
+        else None
+    )
+    __xar_t18_tmp648 = (__xar_t18_tmp647 if al_truthy(__xar_t18_tmp645) else None)
+    __xar_t18_tmp649 = ((__xar_t18_tmp644).get(sym(":no-body")) if al_truthy(__xar_t18_tmp648) else None)
+    __xar_t18_tmp650 = (
+        ((sym(":no-body") in __xar_t18_tmp644) if (__xar_t18_tmp649 is None) else True)
+        if al_truthy(__xar_t18_tmp648)
+        else None
+    )
+    __xar_t18_tmp651 = (__xar_t18_tmp650 if al_truthy(__xar_t18_tmp648) else None)
+    __xar_t18_tmp652 = ((__xar_t18_tmp644).get(sym(":fd")) if al_truthy(__xar_t18_tmp651) else None)
+    __xar_t18_tmp653 = (
+        ((sym(":fd") in __xar_t18_tmp644) if (__xar_t18_tmp652 is None) else True)
+        if al_truthy(__xar_t18_tmp651)
+        else None
+    )
+    __xar_t18_tmp654 = (__xar_t18_tmp653 if al_truthy(__xar_t18_tmp651) else None)
+    __xar_t18_tmp655 = ((__xar_t18_tmp644).get(sym(":timeout-ms")) if al_truthy(__xar_t18_tmp654) else None)
+    __xar_t18_tmp656 = (
+        ((sym(":timeout-ms") in __xar_t18_tmp644) if (__xar_t18_tmp655 is None) else True)
+        if al_truthy(__xar_t18_tmp654)
+        else None
+    )
+    __xar_t18_tmp657 = (__xar_t18_tmp656 if al_truthy(__xar_t18_tmp654) else None)
+    __xar_t18_tmp658 = ((__xar_t18_tmp644).get(sym(":raw")) if al_truthy(__xar_t18_tmp657) else None)
+    __xar_t18_tmp659 = (
+        ((sym(":raw") in __xar_t18_tmp644) if (__xar_t18_tmp658 is None) else True)
+        if al_truthy(__xar_t18_tmp657)
+        else None
+    )
+    __xar_t18_tmp660 = (__xar_t18_tmp659 if al_truthy(__xar_t18_tmp657) else None)
+    __xar_t18_tmp661 = ((__xar_t18_tmp644).get(sym(":tls-gate")) if al_truthy(__xar_t18_tmp660) else None)
+    __xar_t18_tmp662 = (
+        ((sym(":tls-gate") in __xar_t18_tmp644) if (__xar_t18_tmp661 is None) else True)
+        if al_truthy(__xar_t18_tmp660)
+        else None
+    )
+    if al_truthy(__xar_t18_tmp660):
+        ok = __xar_t18_tmp646
+        no_body = __xar_t18_tmp649
+        fd = __xar_t18_tmp652
+        tmo = __xar_t18_tmp655
+        raw = __xar_t18_tmp658
+        gate = __xar_t18_tmp661
+        if (not al_truthy(ok)):
+            return None
+        elif (al_truthy(no_body) or al_num_eq(al_len(data), 0)):
             return True
         else:
-            tmo = st.get(sym(":timeout-ms"))
-            frame = (data if al_truthy(st.get(sym(":raw"))) else (int_to_hex(n) + "\r\n" + data + "\r\n"))
-            if (sym(":tls-gate") in st):
-                return acr_http__tls_gate_call(st, frame, None)
+            frame = (data if al_truthy(raw) else (int_to_hex(al_len(data)) + "\r\n" + data + "\r\n"))
+            __xar_t18_tmp644_2 = gate
+            if (__xar_t18_tmp644_2 is None):
+                __xar_t18_tmp644_3 = net.acr_tcp_write_opt(fd, frame, tmo)
+                if (__xar_t18_tmp644_3 is None):
+                    return None
+                else:
+                    nw = __xar_t18_tmp644_3
+                    return al_bool(al_num_eq(nw, al_len(frame)))
             else:
-                fd = st.get(sym(":fd"))
-                nw = net.acr_tcp_write_opt(fd, frame, tmo)
-                return (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_len(frame))))
+                return acr_http__tls_gate_call(st, frame, None)
+    else:
+        return raise_err("Match failure")
 
 # Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the body),
 # returning a streamed completion marker record handlers can return directly; HTTPS final state stays at the gate.
 # !caps: (!io !actors)
 def acr_http__acr_http_stream_end(st: AcrHttp__HttpStreamHandle) -> AcrHttp__HttpStreamDone:
-    if (not al_truthy(st.get(sym(":ok")))):
-        return {sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None}
-    elif (sym(":tls-gate") in st):
-        ok = acr_http__tls_gate_call(st, ("" if (al_truthy(st.get(sym(":no-body"))) or al_truthy(st.get(sym(":raw")))) else "0\r\n\r\n"), True)
-        return {
-            sym(":streamed"): True,
-            sym(":keep-alive"): (st.get(sym(":keep-alive")) if al_truthy(ok) else None),
-            sym(":ok"): ok
-        }
-    elif (al_truthy(st.get(sym(":no-body"))) or al_truthy(st.get(sym(":raw")))):
-        return {sym(":streamed"): True, sym(":keep-alive"): st.get(sym(":keep-alive")), sym(":ok"): True}
+    __xar_t18_tmp644 = st
+    __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+    __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":ok")) if al_truthy(__xar_t18_tmp645) else None)
+    __xar_t18_tmp647 = (
+        ((sym(":ok") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+        if al_truthy(__xar_t18_tmp645)
+        else None
+    )
+    __xar_t18_tmp648 = (__xar_t18_tmp647 if al_truthy(__xar_t18_tmp645) else None)
+    __xar_t18_tmp649 = ((__xar_t18_tmp644).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp648) else None)
+    __xar_t18_tmp650 = (
+        ((sym(":keep-alive") in __xar_t18_tmp644) if (__xar_t18_tmp649 is None) else True)
+        if al_truthy(__xar_t18_tmp648)
+        else None
+    )
+    __xar_t18_tmp651 = (__xar_t18_tmp650 if al_truthy(__xar_t18_tmp648) else None)
+    __xar_t18_tmp652 = ((__xar_t18_tmp644).get(sym(":no-body")) if al_truthy(__xar_t18_tmp651) else None)
+    __xar_t18_tmp653 = (
+        ((sym(":no-body") in __xar_t18_tmp644) if (__xar_t18_tmp652 is None) else True)
+        if al_truthy(__xar_t18_tmp651)
+        else None
+    )
+    __xar_t18_tmp654 = (__xar_t18_tmp653 if al_truthy(__xar_t18_tmp651) else None)
+    __xar_t18_tmp655 = ((__xar_t18_tmp644).get(sym(":raw")) if al_truthy(__xar_t18_tmp654) else None)
+    __xar_t18_tmp656 = (
+        ((sym(":raw") in __xar_t18_tmp644) if (__xar_t18_tmp655 is None) else True)
+        if al_truthy(__xar_t18_tmp654)
+        else None
+    )
+    __xar_t18_tmp657 = (__xar_t18_tmp656 if al_truthy(__xar_t18_tmp654) else None)
+    __xar_t18_tmp658 = ((__xar_t18_tmp644).get(sym(":fd")) if al_truthy(__xar_t18_tmp657) else None)
+    __xar_t18_tmp659 = (
+        ((sym(":fd") in __xar_t18_tmp644) if (__xar_t18_tmp658 is None) else True)
+        if al_truthy(__xar_t18_tmp657)
+        else None
+    )
+    __xar_t18_tmp660 = (__xar_t18_tmp659 if al_truthy(__xar_t18_tmp657) else None)
+    __xar_t18_tmp661 = ((__xar_t18_tmp644).get(sym(":timeout-ms")) if al_truthy(__xar_t18_tmp660) else None)
+    __xar_t18_tmp662 = (
+        ((sym(":timeout-ms") in __xar_t18_tmp644) if (__xar_t18_tmp661 is None) else True)
+        if al_truthy(__xar_t18_tmp660)
+        else None
+    )
+    __xar_t18_tmp663 = (__xar_t18_tmp662 if al_truthy(__xar_t18_tmp660) else None)
+    __xar_t18_tmp664 = ((__xar_t18_tmp644).get(sym(":tls-gate")) if al_truthy(__xar_t18_tmp663) else None)
+    __xar_t18_tmp665 = (
+        ((sym(":tls-gate") in __xar_t18_tmp644) if (__xar_t18_tmp664 is None) else True)
+        if al_truthy(__xar_t18_tmp663)
+        else None
+    )
+    if al_truthy(__xar_t18_tmp663):
+        ok = __xar_t18_tmp646
+        ka = __xar_t18_tmp649
+        no_body = __xar_t18_tmp652
+        raw = __xar_t18_tmp655
+        fd = __xar_t18_tmp658
+        tmo = __xar_t18_tmp661
+        gate = __xar_t18_tmp664
+        if (not al_truthy(ok)):
+            return {sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None}
+        elif (not (gate is None)):
+            wrote_ok = acr_http__tls_gate_call(st, ("" if (al_truthy(no_body) or al_truthy(raw)) else "0\r\n\r\n"), True)
+            return {
+                sym(":streamed"): True,
+                sym(":keep-alive"): (ka if al_truthy(wrote_ok) else None),
+                sym(":ok"): wrote_ok
+            }
+        elif (al_truthy(no_body) or al_truthy(raw)):
+            return {sym(":streamed"): True, sym(":keep-alive"): ka, sym(":ok"): True}
+        else:
+            wrote_ok = (
+                lambda __xar_t18_tmp644_2:
+                    (
+                        None
+                        if (__xar_t18_tmp644_2 is None)
+                        else (lambda nw: al_bool(al_num_eq(nw, 5)))(__xar_t18_tmp644_2)
+                    )
+            )(net.acr_tcp_write_opt(fd, "0\r\n\r\n", tmo))
+            return {
+                sym(":streamed"): True,
+                sym(":keep-alive"): (ka if al_truthy(wrote_ok) else None),
+                sym(":ok"): wrote_ok
+            }
     else:
-        fd = st.get(sym(":fd"))
-        tmo = st.get(sym(":timeout-ms"))
-        nw = net.acr_tcp_write_opt(fd, "0\r\n\r\n", tmo)
-        ok = (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, 5)))
-        return {
-            sym(":streamed"): True,
-            sym(":keep-alive"): (st.get(sym(":keep-alive")) if al_truthy(ok) else None),
-            sym(":ok"): ok
-        }
+        return raise_err("Match failure")
 
 # Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers
 # hdrs, so a send-file response emits one canonical Connection value across plain TCP and HTTPS.
@@ -791,6 +1091,62 @@ def acr_http__copy_str_headers[K, U](hdrs: dict[K, U], keys: list[K], acc: dict[
         k0 = head(keys)
         return acr_http__copy_str_headers(hdrs, tail(keys), map_put(acc, str(k0), str(hdrs.get(k0))))
 
+# Read path into a buffered HTTP response for HTTPS or fd-less requests, turning any read failure into 404.
+# local
+# !caps: (!fs-ro !try)
+def acr_http__send_file_read_fallback[K, U](status: int, hdrs: dict[K, U], closes: bool, path: str) -> AcrHttp__HttpHandlerOut:
+    rd = xa_try((lambda : read_file(path)))
+    hdrs_tls = acr_http__copy_str_headers(hdrs, map_keys(hdrs), ({"connection": "close"} if al_truthy(closes) else {}))
+    if (vecp(rd) and al_eq(al_at(rd, 0), sym("ok")) and stringp(al_at(rd, 1))):
+        return acr_http__acr_http_response(status, hdrs_tls, al_at(rd, 1))
+    else:
+        return acr_http__acr_http_text(404, "Not Found")
+
+# Zero-copy send-file path for plain TCP: writes headers and file bytes directly to fd.
+# local
+# !caps: (!io !fs-ro !actors)
+def acr_http__send_file_zero_copy[K, U](fd: int, method: str, req_ka: bool, tmo: int, status: int, hdrs: dict[K, U], closes: bool, path: str, size: int) -> AcrHttp__HttpHandlerOut:
+    bodyless = al_or(acr_http__status_no_body_p(status), lambda: al_equal(method, "HEAD"))
+    ka = (None if al_truthy(acr_http__status_interim_p(status)) else req_ka)
+    ka_eff = (al_bool((not al_truthy(closes))) if al_truthy(ka) else None)
+    ft = format_headers_tracked(
+        hdrs,
+        map_keys(hdrs),
+        [format_status_line(status)],
+        None,
+        None,
+        None,
+        None,
+        True,
+        True
+    )
+    h1 = al_at(ft, 0)
+    h2 = (
+        h1
+        if al_truthy(acr_http__status_no_body_p(status))
+        else cons(("content-length: " + str(size) + "\r\n"), h1)
+    )
+    h3 = cons(("connection: keep-alive\r\n" if al_truthy(ka_eff) else "connection: close\r\n"), h2)
+    wire = bytes_concat(reverse(cons("\r\n", h3)))
+    body_cnt = (0 if al_truthy(bodyless) else size)
+    if ((body_cnt + al_len(wire)) > 1152921504606846975):
+        return acr_http__acr_http_text(500, "Internal Server Error")
+    else:
+        __xar_t18_tmp644 = net.acr_net_sendfile_status(fd, wire, path, 0, body_cnt, tmo)
+        if (__xar_t18_tmp644 is None):
+            return {sym(":streamed"): True, sym(":keep-alive"): None, sym(":ok"): None}
+        else:
+            nw = __xar_t18_tmp644
+            if (nw < 0):
+                return acr_http__acr_http_text(404, "Not Found")
+            else:
+                ok = al_bool(al_num_eq(nw, al_wrap((al_len(wire) + body_cnt))))
+                return {
+                    sym(":streamed"): True,
+                    sym(":keep-alive"): (ka_eff if al_truthy(ok) else None),
+                    sym(":ok"): ok
+                }
+
 # Serves regular file path as a complete response from inside a handler. Handler Content-Length,
 # Transfer-Encoding and Connection entries are normalized (one canonical Connection: close is emitted
 # if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
@@ -807,57 +1163,55 @@ def acr_http__acr_http_send_file[K, U](rq: AcrHttp__HttpSendFileReq, status: int
         return acr_http__acr_http_text(404, "Not Found")
     elif (head(st) > 1152921504606846975):
         return acr_http__acr_http_text(500, "Internal Server Error")
-    elif ((sym(":tls-conn") in rq) or (not (sym(":fd") in rq))):
-        rd = xa_try((lambda : read_file(path)))
-        hdrs_tls = acr_http__copy_str_headers(hdrs, map_keys(hdrs), ({"connection": "close"} if al_truthy(closes) else {}))
-        if (vecp(rd) and al_eq(al_at(rd, 0), sym("ok")) and stringp(al_at(rd, 1))):
-            return acr_http__acr_http_response(status, hdrs_tls, al_at(rd, 1))
-        else:
-            return acr_http__acr_http_text(404, "Not Found")
     else:
-        size = head(st)
-        fd = rq.get(sym(":fd"))
-        bodyless = al_or(acr_http__status_no_body_p(status), lambda: al_equal(rq.get(sym(":method")), "HEAD"))
-        ka = (
-            rq.get(sym(":keep-alive"))
-            if ((sym(":keep-alive") in rq) and (not al_truthy(acr_http__status_interim_p(status))))
+        __xar_t18_tmp644 = rq
+        __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+        __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":tls-conn")) if al_truthy(__xar_t18_tmp645) else None)
+        __xar_t18_tmp647 = (
+            ((sym(":tls-conn") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+            if al_truthy(__xar_t18_tmp645)
             else None
         )
-        tmo = (rq.get(sym(":write-timeout-ms")) if (sym(":write-timeout-ms") in rq) else 15000)
-        ka_eff = (al_bool((not al_truthy(closes))) if al_truthy(ka) else None)
-        ft = format_headers_tracked(
-            hdrs,
-            map_keys(hdrs),
-            [format_status_line(status)],
-            None,
-            None,
-            None,
-            None,
-            True,
-            True
-        )
-        h1 = al_at(ft, 0)
-        h2 = (
-            h1
-            if al_truthy(acr_http__status_no_body_p(status))
-            else cons(("content-length: " + str(size) + "\r\n"), h1)
-        )
-        h3 = cons(("connection: keep-alive\r\n" if al_truthy(ka_eff) else "connection: close\r\n"), h2)
-        wire = bytes_concat(reverse(cons("\r\n", h3)))
-        body_cnt = (0 if al_truthy(bodyless) else size)
-        if ((body_cnt + al_len(wire)) > 1152921504606846975):
-            return acr_http__acr_http_text(500, "Internal Server Error")
+        if (al_truthy(__xar_t18_tmp645) and al_truthy(__xar_t18_tmp647)):
+            return acr_http__send_file_read_fallback(status, hdrs, closes, path)
         else:
-            nw = net.acr_net_sendfile_status(fd, wire, path, 0, body_cnt, tmo)
-            if ((not (nw is None)) and (nw < 0)):
-                return acr_http__acr_http_text(404, "Not Found")
+            __xar_t18_tmp645_2 = (isinstance(__xar_t18_tmp644, dict))
+            __xar_t18_tmp646_2 = ((__xar_t18_tmp644).get(sym(":fd")) if al_truthy(__xar_t18_tmp645_2) else None)
+            __xar_t18_tmp647_2 = (
+                ((sym(":fd") in __xar_t18_tmp644) if (__xar_t18_tmp646_2 is None) else True)
+                if al_truthy(__xar_t18_tmp645_2)
+                else None
+            )
+            __xar_t18_tmp648 = (__xar_t18_tmp647_2 if al_truthy(__xar_t18_tmp645_2) else None)
+            __xar_t18_tmp649 = ((__xar_t18_tmp644).get(sym(":method")) if al_truthy(__xar_t18_tmp648) else None)
+            __xar_t18_tmp650 = (
+                ((sym(":method") in __xar_t18_tmp644) if (__xar_t18_tmp649 is None) else True)
+                if al_truthy(__xar_t18_tmp648)
+                else None
+            )
+            __xar_t18_tmp651 = (__xar_t18_tmp650 if al_truthy(__xar_t18_tmp648) else None)
+            __xar_t18_tmp652 = ((__xar_t18_tmp644).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp651) else None)
+            __xar_t18_tmp653 = (
+                ((sym(":keep-alive") in __xar_t18_tmp644) if (__xar_t18_tmp652 is None) else True)
+                if al_truthy(__xar_t18_tmp651)
+                else None
+            )
+            __xar_t18_tmp654 = ((__xar_t18_tmp644).get(sym(":write-timeout-ms")) if al_truthy(__xar_t18_tmp651) else None)
+            __xar_t18_tmp655 = (
+                ((sym(":write-timeout-ms") in __xar_t18_tmp644) if (__xar_t18_tmp654 is None) else True)
+                if al_truthy(__xar_t18_tmp651)
+                else None
+            )
+            if al_truthy(__xar_t18_tmp651):
+                __xar_t18_tmp656 = (__xar_t18_tmp652 if al_truthy(__xar_t18_tmp653) else None)
+                __xar_t18_tmp657 = (__xar_t18_tmp654 if al_truthy(__xar_t18_tmp655) else 15000)
+                fd = __xar_t18_tmp646_2
+                method = __xar_t18_tmp649
+                req_ka = __xar_t18_tmp656
+                tmo = __xar_t18_tmp657
+                return acr_http__send_file_zero_copy(fd, method, req_ka, tmo, status, hdrs, closes, path, head(st))
             else:
-                ok = (al_bool((not (nw is None))) and al_bool(al_num_eq(nw, al_wrap((al_len(wire) + body_cnt)))))
-                return {
-                    sym(":streamed"): True,
-                    sym(":keep-alive"): (ka_eff if al_truthy(ok) else None),
-                    sym(":ok"): ok
-                }
+                return acr_http__send_file_read_fallback(status, hdrs, closes, path)
 
 # Checks whether route method matches request method ("*" matches any method).
 # local
@@ -900,8 +1254,10 @@ def acr_http__index_routes(routes: list[AcrHttp__Route], rank: int, exact: AcrHt
         if (al_truthy(acr_http__route_prefix(r)) or al_equal(method, "*")):
             return acr_http__index_routes(tail(routes), al_wrap((rank + 1)), exact, cons(rank, dynamic))
         else:
-            old = exact.get(method)
-            paths = ({} if (old is None) else old)
+            paths = (
+                lambda __xar_t18_tmp644:
+                    ({} if (__xar_t18_tmp644 is None) else (lambda old: old)(__xar_t18_tmp644))
+            )(exact.get(method))
             return acr_http__index_routes(tail(routes), al_wrap((rank + 1)), (exact if (path in paths) else map_put(exact, method, map_put(paths, path, rank))), dynamic)
 
 # Only prefix or wildcard routes declared before an exact match can override it.
@@ -937,29 +1293,98 @@ def acr_http__acr_http_router_typed(routes: list[AcrHttp__Route]) -> Callable[[A
         action = acr_http__route_handler(r)
         any_method = al_equal(method, "*")
         return (lambda req: (
-            action(req)
-            if ((al_truthy(any_method) or al_equal(method, req.get(sym(":method")))) and
-                al_equal(path, req.get(sym(":path"))))
-            else acr_http__acr_http_text(404, "Not Found")
-        ))
+            lambda __xar_t18_tmp644:
+                (
+                    lambda __xar_t18_tmp645:
+                        (
+                            lambda __xar_t18_tmp646:
+                                (
+                                    lambda __xar_t18_tmp647:
+                                        (
+                                            lambda __xar_t18_tmp648:
+                                                (
+                                                    lambda __xar_t18_tmp649:
+                                                        (
+                                                            lambda __xar_t18_tmp650:
+                                                                (
+                                                                    (
+                                                                        lambda m, p:
+                                                                            (
+                                                                                action(req)
+                                                                                if ((al_truthy(any_method) or al_equal(method, m)) and al_equal(path, p))
+                                                                                else acr_http__acr_http_text(404, "Not Found")
+                                                                            )
+                                                                    )(__xar_t18_tmp646, __xar_t18_tmp649)
+                                                                    if (al_truthy(__xar_t18_tmp648) and al_truthy(__xar_t18_tmp650))
+                                                                    else raise_err("Match failure")
+                                                                )
+                                                        )((
+                                                                ((sym(":path") in __xar_t18_tmp644) if (__xar_t18_tmp649 is None) else True)
+                                                                if al_truthy(__xar_t18_tmp648)
+                                                                else None
+                                                            ))
+                                                )(((__xar_t18_tmp644).get(sym(":path")) if al_truthy(__xar_t18_tmp648) else None))
+                                        )((__xar_t18_tmp647 if al_truthy(__xar_t18_tmp645) else None))
+                                )((
+                                        ((sym(":method") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+                                        if al_truthy(__xar_t18_tmp645)
+                                        else None
+                                    ))
+                        )(((__xar_t18_tmp644).get(sym(":method")) if al_truthy(__xar_t18_tmp645) else None))
+                )((isinstance(__xar_t18_tmp644, dict)))
+        )(req))
     else:
         table = acr_http__index_routes(routes, 0, {}, None)
         exact = head(table)
         dynamic = tail(table)
         entries: list[AcrHttp__Route] = vec(*routes)
         return (lambda req: (
-            lambda method:
+            lambda __xar_t18_tmp644:
                 (
-                    lambda path:
+                    lambda __xar_t18_tmp645:
                         (
-                            lambda by_path:
+                            lambda __xar_t18_tmp646:
                                 (
-                                    lambda hit:
-                                        acr_http__route_dispatch_loop(entries, dynamic, req, method, path, hit)
-                                )((None if (by_path is None) else by_path.get(path)))
-                        )(exact.get(method))
-                )(req.get(sym(":path")))
-        )(req.get(sym(":method"))))
+                                    lambda __xar_t18_tmp647:
+                                        (
+                                            lambda __xar_t18_tmp648:
+                                                (
+                                                    lambda __xar_t18_tmp649:
+                                                        (
+                                                            lambda __xar_t18_tmp650:
+                                                                (
+                                                                    (
+                                                                        lambda method, path:
+                                                                            (
+                                                                                lambda hit:
+                                                                                    acr_http__route_dispatch_loop(entries, dynamic, req, method, path, hit)
+                                                                            )((
+                                                                                    lambda __xar_t18_tmp644_2:
+                                                                                        (
+                                                                                            None
+                                                                                            if (__xar_t18_tmp644_2 is None)
+                                                                                            else (lambda by_path: by_path.get(path))(__xar_t18_tmp644_2)
+                                                                                        )
+                                                                                )(exact.get(method)))
+                                                                    )(__xar_t18_tmp646, __xar_t18_tmp649)
+                                                                    if (al_truthy(__xar_t18_tmp648) and al_truthy(__xar_t18_tmp650))
+                                                                    else raise_err("Match failure")
+                                                                )
+                                                        )((
+                                                                ((sym(":path") in __xar_t18_tmp644) if (__xar_t18_tmp649 is None) else True)
+                                                                if al_truthy(__xar_t18_tmp648)
+                                                                else None
+                                                            ))
+                                                )(((__xar_t18_tmp644).get(sym(":path")) if al_truthy(__xar_t18_tmp648) else None))
+                                        )((__xar_t18_tmp647 if al_truthy(__xar_t18_tmp645) else None))
+                                )((
+                                        ((sym(":method") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+                                        if al_truthy(__xar_t18_tmp645)
+                                        else None
+                                    ))
+                        )(((__xar_t18_tmp644).get(sym(":method")) if al_truthy(__xar_t18_tmp645) else None))
+                )((isinstance(__xar_t18_tmp644, dict)))
+        )(req))
 
 # Route table built from a legacy untyped route list: its handlers publish no effects, so the
 # table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
@@ -1227,10 +1652,11 @@ def acr_http__conn_serve_repeated[V](fd: int, handler: Callable[[AcrHttp__HttpRe
     elif al_num_eq(al_len(chunk), 0):
         return sym("eof")
     elif ((rem_reqs > 1) and (not (req is None)) and al_equal(chunk, wire)):
-        next = acr_http__serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache)
-        if (next is None):
+        __xar_t18_tmp644 = acr_http__serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache)
+        if (__xar_t18_tmp644 is None):
             return sym("done")
         else:
+            next = __xar_t18_tmp644
             return acr_http__conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), wire, rr, head_p, want, rd_tmo, wr_tmo, next)
     else:
         return acr_http__conn_serve_loop(fd, chunk, 0, handler, cfg, rem_reqs, cache, rr)
@@ -1243,49 +1669,95 @@ def acr_http__conn_serve_loop[V](fd: int, buf: str, start: int, handler: Callabl
     if (rem_reqs <= 0):
         return sym("max-requests")
     else:
-        rr = read_http_request_from(
-            fd,
-            buf,
-            start,
-            cfg.get(sym(":read-timeout-ms")),
-            cfg.get(sym(":max-header-bytes")),
-            cfg.get(sym(":max-body-bytes")),
-            cfg.get(sym(":write-timeout-ms")),
-            prev
+        __xar_t18_tmp644 = cfg
+        __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+        __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":read-timeout-ms")) if al_truthy(__xar_t18_tmp645) else None)
+        __xar_t18_tmp647 = (
+            ((sym(":read-timeout-ms") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+            if al_truthy(__xar_t18_tmp645)
+            else None
         )
-        req0 = al_at(rr, 2)
-        if ((not al_eq(al_at(rr, 0), sym("ok"))) or (req0 is None)):
-            tag = al_at(rr, 0)
-            wr_tmo = cfg.get(sym(":write-timeout-ms"))
-            if al_eq(tag, sym("too-large")):
-                acr_http__write_http_response(fd, acr_http__acr_http_text(431, "Request Header Fields Too Large"), None, wr_tmo, None)
-            elif al_eq(tag, sym("body-too-large")):
-                acr_http__write_http_response(fd, acr_http__acr_http_text(413, "Content Too Large"), None, wr_tmo, None)
-            elif al_eq(tag, sym("bad-request")):
-                acr_http__write_http_response(fd, acr_http__acr_http_text(400, "Bad Request"), None, wr_tmo, None)
-            else:
-                None
-            return tag
-        else:
-            next_buf = al_at(rr, 3)
-            next_start = al_at(rr, 4)
-            req_ka = req0.get(sym(":keep-alive"))
-            ka = (al_bool((rem_reqs > 1)) if al_truthy(req_ka) else None)
-            req = (req0 if al_eq(req_ka, ka) else map_put(req0, sym(":keep-alive"), ka))
-            wr_tmo = cfg.get(sym(":write-timeout-ms"))
-            head_p = al_equal(req.get(sym(":method")), "HEAD")
-            if (not al_truthy(ka)):
-                acr_http__serve_tcp_request(fd, handler, req, None, head_p, wr_tmo)
-                return sym("done")
-            else:
-                next = acr_http__serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache)
-                if (next is None):
-                    return sym("done")
-                elif al_truthy(al_at(rr, 5)):
-                    lim = al_wrap((cfg.get(sym(":max-header-bytes")) + 4))
-                    return acr_http__conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, rr, head_p, (lim if (lim < 4096) else 4096), cfg.get(sym(":read-timeout-ms")), wr_tmo, next)
+        __xar_t18_tmp648 = (__xar_t18_tmp647 if al_truthy(__xar_t18_tmp645) else None)
+        __xar_t18_tmp649 = ((__xar_t18_tmp644).get(sym(":write-timeout-ms")) if al_truthy(__xar_t18_tmp648) else None)
+        __xar_t18_tmp650 = (
+            ((sym(":write-timeout-ms") in __xar_t18_tmp644) if (__xar_t18_tmp649 is None) else True)
+            if al_truthy(__xar_t18_tmp648)
+            else None
+        )
+        __xar_t18_tmp651 = (__xar_t18_tmp650 if al_truthy(__xar_t18_tmp648) else None)
+        __xar_t18_tmp652 = ((__xar_t18_tmp644).get(sym(":max-header-bytes")) if al_truthy(__xar_t18_tmp651) else None)
+        __xar_t18_tmp653 = (
+            ((sym(":max-header-bytes") in __xar_t18_tmp644) if (__xar_t18_tmp652 is None) else True)
+            if al_truthy(__xar_t18_tmp651)
+            else None
+        )
+        __xar_t18_tmp654 = (__xar_t18_tmp653 if al_truthy(__xar_t18_tmp651) else None)
+        __xar_t18_tmp655 = ((__xar_t18_tmp644).get(sym(":max-body-bytes")) if al_truthy(__xar_t18_tmp654) else None)
+        __xar_t18_tmp656 = (
+            ((sym(":max-body-bytes") in __xar_t18_tmp644) if (__xar_t18_tmp655 is None) else True)
+            if al_truthy(__xar_t18_tmp654)
+            else None
+        )
+        if (al_truthy(__xar_t18_tmp654) and al_truthy(__xar_t18_tmp656)):
+            rd_tmo = __xar_t18_tmp646
+            wr_tmo = __xar_t18_tmp649
+            max_hdr = __xar_t18_tmp652
+            max_body = __xar_t18_tmp655
+            rr = read_http_request_from(fd, buf, start, rd_tmo, max_hdr, max_body, wr_tmo, prev)
+            req0 = al_at(rr, 2)
+            if ((not al_eq(al_at(rr, 0), sym("ok"))) or (req0 is None)):
+                tag = al_at(rr, 0)
+                if al_eq(tag, sym("too-large")):
+                    acr_http__write_http_response(fd, acr_http__acr_http_text(431, "Request Header Fields Too Large"), None, wr_tmo, None)
+                elif al_eq(tag, sym("body-too-large")):
+                    acr_http__write_http_response(fd, acr_http__acr_http_text(413, "Content Too Large"), None, wr_tmo, None)
+                elif al_eq(tag, sym("bad-request")):
+                    acr_http__write_http_response(fd, acr_http__acr_http_text(400, "Bad Request"), None, wr_tmo, None)
                 else:
-                    return acr_http__conn_serve_loop(fd, next_buf, next_start, handler, cfg, al_wrap((rem_reqs - 1)), next, rr)
+                    None
+                return tag
+            else:
+                __xar_t18_tmp644_2 = req0
+                __xar_t18_tmp645_2 = (isinstance(__xar_t18_tmp644_2, dict))
+                __xar_t18_tmp646_2 = ((__xar_t18_tmp644_2).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp645_2) else None)
+                __xar_t18_tmp647_2 = (
+                    ((sym(":keep-alive") in __xar_t18_tmp644_2) if (__xar_t18_tmp646_2 is None) else True)
+                    if al_truthy(__xar_t18_tmp645_2)
+                    else None
+                )
+                __xar_t18_tmp648_2 = (__xar_t18_tmp647_2 if al_truthy(__xar_t18_tmp645_2) else None)
+                __xar_t18_tmp649_2 = ((__xar_t18_tmp644_2).get(sym(":method")) if al_truthy(__xar_t18_tmp648_2) else None)
+                __xar_t18_tmp650_2 = (
+                    ((sym(":method") in __xar_t18_tmp644_2) if (__xar_t18_tmp649_2 is None) else True)
+                    if al_truthy(__xar_t18_tmp648_2)
+                    else None
+                )
+                if (al_truthy(__xar_t18_tmp648_2) and al_truthy(__xar_t18_tmp650_2)):
+                    req_ka = __xar_t18_tmp646_2
+                    method = __xar_t18_tmp649_2
+                    next_buf = al_at(rr, 3)
+                    next_start = al_at(rr, 4)
+                    ka = (al_bool((rem_reqs > 1)) if al_truthy(req_ka) else None)
+                    req = (req0 if al_eq(req_ka, ka) else map_put(req0, sym(":keep-alive"), ka))
+                    head_p = al_equal(method, "HEAD")
+                    if (not al_truthy(ka)):
+                        acr_http__serve_tcp_request(fd, handler, req, None, head_p, wr_tmo)
+                        return sym("done")
+                    else:
+                        __xar_t18_tmp644_3 = acr_http__serve_keep_alive(fd, handler, req, head_p, wr_tmo, cache)
+                        if (__xar_t18_tmp644_3 is None):
+                            return sym("done")
+                        else:
+                            next = __xar_t18_tmp644_3
+                            if al_truthy(al_at(rr, 5)):
+                                lim = al_wrap((max_hdr + 4))
+                                return acr_http__conn_serve_repeated(fd, handler, cfg, al_wrap((rem_reqs - 1)), next_buf, rr, head_p, (lim if (lim < 4096) else 4096), rd_tmo, wr_tmo, next)
+                            else:
+                                return acr_http__conn_serve_loop(fd, next_buf, next_start, handler, cfg, al_wrap((rem_reqs - 1)), next, rr)
+                else:
+                    return raise_err("Match failure")
+        else:
+            return raise_err("Match failure")
 
 # RFC 9112 9.6: closing a socket that still holds unread input makes the kernel reset the connection, which drops
 # response bytes still queued for the client. Wait up to first-ms for input (0 only takes what is pending); once
@@ -1353,10 +1825,11 @@ def acr_http__reaper_await_downs(active: dict[Pid[AcrHttp__HttpConnMsg], int], d
         if (rem_ms <= 0):
             return None
         else:
-            got = recv_timeout(rem_ms)
-            if (got is None):
+            __xar_t18_tmp644 = recv_timeout(rem_ms)
+            if (__xar_t18_tmp644 is None):
                 return None
             else:
+                got = __xar_t18_tmp644
                 msg = tail(got)
                 if (pairp(msg) and al_eq(head(msg), sym("down"))):
                     cpid = nth(1, msg)
@@ -1499,14 +1972,16 @@ def acr_http__acceptor_park() -> str:
 # local
 # !caps: (!io !actors)
 def acr_http__accept_loop_actor(lfd: int, reaper: Pid[AcrHttp__HttpReaperMsg], poll_ms: int) -> str:
-    cfd = net.acr_tcp_accept_opt(lfd, poll_ms)
-    if (not (cfd is None)):
-        send(reaper, cfd)
-        return acr_http__accept_loop_actor(lfd, reaper, poll_ms)
-    elif al_truthy(acr_http__listener_closed_p(lfd)):
-        send(reaper, cons(sym("drained"), cons(self(), None)))
-        return acr_http__acceptor_park()
+    __xar_t18_tmp644 = net.acr_tcp_accept_opt(lfd, poll_ms)
+    if (__xar_t18_tmp644 is None):
+        if al_truthy(acr_http__listener_closed_p(lfd)):
+            send(reaper, cons(sym("drained"), cons(self(), None)))
+            return acr_http__acceptor_park()
+        else:
+            return acr_http__accept_loop_actor(lfd, reaper, poll_ms)
     else:
+        cfd = __xar_t18_tmp644
+        send(reaper, cfd)
         return acr_http__accept_loop_actor(lfd, reaper, poll_ms)
 
 # Closes every listener acquired by this server, including partial groups on bind failure.
@@ -1526,11 +2001,12 @@ def acr_http__bind_http_listeners(port: int, remaining: int, listeners: list[int
     if (remaining <= 0):
         return reverse(listeners)
     else:
-        lp = net.acr_tcp_listen_reuseport_opt(port)
-        if (lp is None):
+        __xar_t18_tmp644 = net.acr_tcp_listen_reuseport_opt(port)
+        if (__xar_t18_tmp644 is None):
             acr_http__close_http_listeners(listeners)
             return None
         else:
+            lp = __xar_t18_tmp644
             return acr_http__bind_http_listeners(port, al_wrap((remaining - 1)), cons(head(lp), listeners))
 
 # Repeats a shared listener for concurrent accept actors without binding the port again.
@@ -1563,7 +2039,8 @@ def acr_http__http_listener_specs(listeners: list[int], reaper: Pid[AcrHttp__Htt
 # Build an HttpCfg record from optional startup options.
 # local
 def acr_http__build_http_cfg(opts: AcrHttp__HttpStartOpts | None) -> Httpcfg:
-    if (opts is None):
+    __xar_t18_tmp644 = opts
+    if (__xar_t18_tmp644 is None):
         return {
             sym(":read-timeout-ms"): 15000,
             sym(":write-timeout-ms"): 15000,
@@ -1572,26 +2049,75 @@ def acr_http__build_http_cfg(opts: AcrHttp__HttpStartOpts | None) -> Httpcfg:
             sym(":max-keep-alive-requests"): 1000
         }
     else:
-        return {
-            sym(":read-timeout-ms"): acr_http__opt_i64(opts.get(sym(":read-timeout-ms")), 15000),
-            sym(":write-timeout-ms"): acr_http__opt_i64(opts.get(sym(":write-timeout-ms")), 15000),
-            sym(":max-header-bytes"): acr_http__opt_i64(opts.get(sym(":max-header-bytes")), 65536),
-            sym(":max-body-bytes"): acr_http__opt_i64(opts.get(sym(":max-body-bytes")), 16777216),
-            sym(":max-keep-alive-requests"): acr_http__opt_i64(opts.get(sym(":max-keep-alive-requests")), 1000)
-        }
+        __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+        __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":read-timeout-ms")) if al_truthy(__xar_t18_tmp645) else None)
+        __xar_t18_tmp647 = (
+            ((sym(":read-timeout-ms") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+            if al_truthy(__xar_t18_tmp645)
+            else None
+        )
+        __xar_t18_tmp648 = ((__xar_t18_tmp644).get(sym(":write-timeout-ms")) if al_truthy(__xar_t18_tmp645) else None)
+        __xar_t18_tmp649 = (
+            ((sym(":write-timeout-ms") in __xar_t18_tmp644) if (__xar_t18_tmp648 is None) else True)
+            if al_truthy(__xar_t18_tmp645)
+            else None
+        )
+        __xar_t18_tmp650 = ((__xar_t18_tmp644).get(sym(":max-header-bytes")) if al_truthy(__xar_t18_tmp645) else None)
+        __xar_t18_tmp651 = (
+            ((sym(":max-header-bytes") in __xar_t18_tmp644) if (__xar_t18_tmp650 is None) else True)
+            if al_truthy(__xar_t18_tmp645)
+            else None
+        )
+        __xar_t18_tmp652 = ((__xar_t18_tmp644).get(sym(":max-body-bytes")) if al_truthy(__xar_t18_tmp645) else None)
+        __xar_t18_tmp653 = (
+            ((sym(":max-body-bytes") in __xar_t18_tmp644) if (__xar_t18_tmp652 is None) else True)
+            if al_truthy(__xar_t18_tmp645)
+            else None
+        )
+        __xar_t18_tmp654 = (
+            (__xar_t18_tmp644).get(sym(":max-keep-alive-requests"))
+            if al_truthy(__xar_t18_tmp645)
+            else None
+        )
+        __xar_t18_tmp655 = (
+            ((sym(":max-keep-alive-requests") in __xar_t18_tmp644) if (__xar_t18_tmp654 is None) else True)
+            if al_truthy(__xar_t18_tmp645)
+            else None
+        )
+        if al_truthy(__xar_t18_tmp645):
+            __xar_t18_tmp656 = (__xar_t18_tmp646 if al_truthy(__xar_t18_tmp647) else 15000)
+            __xar_t18_tmp657 = (__xar_t18_tmp648 if al_truthy(__xar_t18_tmp649) else 15000)
+            __xar_t18_tmp658 = (__xar_t18_tmp650 if al_truthy(__xar_t18_tmp651) else 65536)
+            __xar_t18_tmp659 = (__xar_t18_tmp652 if al_truthy(__xar_t18_tmp653) else 16777216)
+            __xar_t18_tmp660 = (__xar_t18_tmp654 if al_truthy(__xar_t18_tmp655) else 1000)
+            rd = __xar_t18_tmp656
+            wr = __xar_t18_tmp657
+            mh = __xar_t18_tmp658
+            mb = __xar_t18_tmp659
+            mk = __xar_t18_tmp660
+            return {
+                sym(":read-timeout-ms"): rd,
+                sym(":write-timeout-ms"): wr,
+                sym(":max-header-bytes"): mh,
+                sym(":max-body-bytes"): mb,
+                sym(":max-keep-alive-requests"): mk
+            }
+        else:
+            return raise_err("Match failure")
 
 # Acquires all listeners before starting actors, returning nil if any bind fails.
 # local
 # !caps: (!io !actors !e)
 def acr_http__http_start_impl[V](port: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], opts: AcrHttp__HttpStartOpts | None, n: int, reuseport: bool) -> AcrHttp__HttpServerHandle | None:
-    lp = (
+    __xar_t18_tmp644 = (
         net.acr_tcp_listen_reuseport_opt(port)
         if al_truthy(reuseport)
         else net.acr_tcp_listen_opt(port)
     )
-    if (lp is None):
+    if (__xar_t18_tmp644 is None):
         return None
     else:
+        lp = __xar_t18_tmp644
         lfd = head(lp)
         bound_port = tail(lp)
         listeners = (
@@ -1604,7 +2130,30 @@ def acr_http__http_start_impl[V](port: int, handler: Callable[[AcrHttp__HttpReq]
             return None
         else:
             cfg = acr_http__build_http_cfg(opts)
-            poll_ms = (200 if (opts is None) else acr_http__opt_i64(opts.get(sym(":accept-poll-ms")), 200))
+            poll_ms = (
+                lambda __xar_t18_tmp644_2:
+                    (
+                        lambda __xar_t18_tmp645:
+                            (
+                                lambda __xar_t18_tmp646:
+                                    (
+                                        lambda __xar_t18_tmp647:
+                                            (
+                                                (
+                                                    lambda __xar_t18_tmp648:
+                                                        (lambda p: p)(__xar_t18_tmp648)
+                                                )((__xar_t18_tmp646 if al_truthy(__xar_t18_tmp647) else 200))
+                                                if al_truthy(__xar_t18_tmp645)
+                                                else 200
+                                            )
+                                    )((
+                                            ((sym(":accept-poll-ms") in __xar_t18_tmp644_2) if (__xar_t18_tmp646 is None) else True)
+                                            if al_truthy(__xar_t18_tmp645)
+                                            else None
+                                        ))
+                            )(((__xar_t18_tmp644_2).get(sym(":accept-poll-ms")) if al_truthy(__xar_t18_tmp645) else None))
+                    )((isinstance(__xar_t18_tmp644_2, dict)))
+            )(opts)
             reaper: Pid[AcrHttp__HttpReaperMsg] = spawn((lambda : acr_http__conn_reaper_loop(handler, cfg, self(), {}, None)), None)
             specs = acr_http__http_listener_specs(accept_listeners, reaper, poll_ms, 0)
             sup_pid = sup.start_supervisor_typed_opts(sym("one-for-one"), specs, 100, 60)
@@ -1631,13 +2180,31 @@ def acr_http__http_start_impl[V](port: int, handler: Callable[[AcrHttp__HttpReq]
 # !caps: (!io !actors !e)
 def acr_http__acr_http_start[V](port: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], opts: AcrHttp__HttpStartOpts | None) -> AcrHttp__HttpServerHandle | None:
     def_n = (1 if (port < 0) else 4)
-    n = (def_n if (opts is None) else acr_http__opt_i64(opts.get(sym(":acceptors")), def_n))
-    reuseport = (
-        (opts.get(sym(":reuseport")) if (sym(":reuseport") in opts) else None)
-        if (not (opts is None))
-        else None
-    )
-    return acr_http__http_start_impl(port, handler, opts, (1 if (n < 1) else (16 if (n > 16) else n)), reuseport)
+    __xar_t18_tmp644 = opts
+    if (__xar_t18_tmp644 is None):
+        return acr_http__http_start_impl(port, handler, opts, def_n, None)
+    else:
+        __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+        __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":acceptors")) if al_truthy(__xar_t18_tmp645) else None)
+        __xar_t18_tmp647 = (
+            ((sym(":acceptors") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+            if al_truthy(__xar_t18_tmp645)
+            else None
+        )
+        __xar_t18_tmp648 = ((__xar_t18_tmp644).get(sym(":reuseport")) if al_truthy(__xar_t18_tmp645) else None)
+        __xar_t18_tmp649 = (
+            ((sym(":reuseport") in __xar_t18_tmp644) if (__xar_t18_tmp648 is None) else True)
+            if al_truthy(__xar_t18_tmp645)
+            else None
+        )
+        if al_truthy(__xar_t18_tmp645):
+            __xar_t18_tmp650 = (__xar_t18_tmp646 if al_truthy(__xar_t18_tmp647) else def_n)
+            __xar_t18_tmp651 = (__xar_t18_tmp648 if al_truthy(__xar_t18_tmp649) else None)
+            n = __xar_t18_tmp650
+            reuseport = __xar_t18_tmp651
+            return acr_http__http_start_impl(port, handler, opts, (1 if (n < 1) else (16 if (n > 16) else n)), reuseport)
+        else:
+            return raise_err("Match failure")
 
 # Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle record.
 # !caps: (!io !actors !e)
@@ -1651,10 +2218,22 @@ def acr_http__acr_http_serve[V](port: int, handler: Callable[[AcrHttp__HttpReq],
 
 # Returns the bound TCP port number of a running HTTP server handle.
 def acr_http__acr_http_port(handle: AcrHttp__HttpServerHandle | None) -> int:
-    if (handle is None):
+    __xar_t18_tmp644 = handle
+    if (__xar_t18_tmp644 is None):
         raise RuntimeError("acr-http-port: nil server handle")
     else:
-        return handle.get(sym(":port"))
+        __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+        __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":port")) if al_truthy(__xar_t18_tmp645) else None)
+        __xar_t18_tmp647 = (
+            ((sym(":port") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+            if al_truthy(__xar_t18_tmp645)
+            else None
+        )
+        if (al_truthy(__xar_t18_tmp645) and al_truthy(__xar_t18_tmp647)):
+            port = __xar_t18_tmp646
+            return port
+        else:
+            return raise_err("Match failure")
 
 # Consumes one queued (tag from) acknowledgement if present so stop leaves no stale replies in the caller mailbox.
 # local
@@ -1685,56 +2264,93 @@ def acr_http__stop_await_down[P](child: P) -> bool:
 # Drain accepts before shutdown, then monitor both children so concurrent or repeated stops do not wait on timeouts.
 # !caps: (!io !actors)
 def acr_http__acr_http_stop(handle: AcrHttp__HttpServerHandle | None) -> bool:
-    if (handle is None):
+    __xar_t18_tmp644 = handle
+    if (__xar_t18_tmp644 is None):
         return None
     else:
-        sup_pid = handle.get(sym(":sup"))
-        lfd = handle.get(sym(":lfd"))
-        reaper = handle.get(sym(":reaper"))
-        me: Pid[sup.Supnotice] = self()
-        monitor(reaper)
-        send(
-            reaper,
-            cons(
-                sym("drain"),
-                cons((handle.get(sym(":acceptors")) if (sym(":acceptors") in handle) else 1), cons(me, None))
-            )
+        __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+        __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":sup")) if al_truthy(__xar_t18_tmp645) else None)
+        __xar_t18_tmp647 = (
+            ((sym(":sup") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+            if al_truthy(__xar_t18_tmp645)
+            else None
         )
-        if (sym(":listeners") in handle):
-            acr_http__close_http_listeners(handle.get(sym(":listeners")))
-        else:
-            net.acr_tcp_close(lfd)
-        reaper_dead = (
-            lambda __xar_msg:
-                (
-                    None
-                    if (__xar_msg is None)
-                    else (
-                        lambda __xar_m:
-                            (
-                                (lambda p: None)(head(tail(__xar_m)))
-                                if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("reaper-drained")) and (is_pair(tail(__xar_m)) and True and (tail(tail(__xar_m)) is None))) and (lambda p: al_equal(p, reaper))(head(tail(__xar_m))))
-                                else (
-                                    (lambda p: True)(head(tail(__xar_m)))
-                                    if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: al_equal(p, reaper))(head(tail(__xar_m))))
-                                    else None
+        __xar_t18_tmp648 = (__xar_t18_tmp647 if al_truthy(__xar_t18_tmp645) else None)
+        __xar_t18_tmp649 = ((__xar_t18_tmp644).get(sym(":lfd")) if al_truthy(__xar_t18_tmp648) else None)
+        __xar_t18_tmp650 = (
+            ((sym(":lfd") in __xar_t18_tmp644) if (__xar_t18_tmp649 is None) else True)
+            if al_truthy(__xar_t18_tmp648)
+            else None
+        )
+        __xar_t18_tmp651 = (__xar_t18_tmp650 if al_truthy(__xar_t18_tmp648) else None)
+        __xar_t18_tmp652 = ((__xar_t18_tmp644).get(sym(":reaper")) if al_truthy(__xar_t18_tmp651) else None)
+        __xar_t18_tmp653 = (
+            ((sym(":reaper") in __xar_t18_tmp644) if (__xar_t18_tmp652 is None) else True)
+            if al_truthy(__xar_t18_tmp651)
+            else None
+        )
+        __xar_t18_tmp654 = (__xar_t18_tmp653 if al_truthy(__xar_t18_tmp651) else None)
+        __xar_t18_tmp655 = ((__xar_t18_tmp644).get(sym(":acceptors")) if al_truthy(__xar_t18_tmp654) else None)
+        __xar_t18_tmp656 = (
+            ((sym(":acceptors") in __xar_t18_tmp644) if (__xar_t18_tmp655 is None) else True)
+            if al_truthy(__xar_t18_tmp654)
+            else None
+        )
+        if al_truthy(__xar_t18_tmp654):
+            __xar_t18_tmp657 = (__xar_t18_tmp655 if al_truthy(__xar_t18_tmp656) else 1)
+            sup_pid = __xar_t18_tmp646
+            lfd = __xar_t18_tmp649
+            reaper = __xar_t18_tmp652
+            acceptors = __xar_t18_tmp657
+            me: Pid[sup.Supnotice] = self()
+            monitor(reaper)
+            send(reaper, cons(sym("drain"), cons(acceptors, cons(me, None))))
+            __xar_t18_tmp644_2 = handle
+            __xar_t18_tmp645_2 = (isinstance(__xar_t18_tmp644_2, dict))
+            __xar_t18_tmp646_2 = ((__xar_t18_tmp644_2).get(sym(":listeners")) if al_truthy(__xar_t18_tmp645_2) else None)
+            __xar_t18_tmp647_2 = (
+                ((sym(":listeners") in __xar_t18_tmp644_2) if (__xar_t18_tmp646_2 is None) else True)
+                if al_truthy(__xar_t18_tmp645_2)
+                else None
+            )
+            if (al_truthy(__xar_t18_tmp645_2) and al_truthy(__xar_t18_tmp647_2)):
+                ls = __xar_t18_tmp646_2
+                acr_http__close_http_listeners(ls)
+            else:
+                net.acr_tcp_close(lfd)
+            reaper_dead = (
+                lambda __xar_msg:
+                    (
+                        None
+                        if (__xar_msg is None)
+                        else (
+                            lambda __xar_m:
+                                (
+                                    (lambda p: None)(head(tail(__xar_m)))
+                                    if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("reaper-drained")) and (is_pair(tail(__xar_m)) and True and (tail(tail(__xar_m)) is None))) and (lambda p: al_equal(p, reaper))(head(tail(__xar_m))))
+                                    else (
+                                        (lambda p: True)(head(tail(__xar_m)))
+                                        if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: al_equal(p, reaper))(head(tail(__xar_m))))
+                                        else None
+                                    )
                                 )
-                            )
-                    )(__xar_msg[1])
-                )
-        )(recv_timeout(5000))
-        monitor(sup_pid)
-        send(sup_pid, cons(sym("stop"), cons(me, None)))
-        acr_http__stop_await_down(sup_pid)
-        acr_http__stop_drain_reply(sym("sup-stopped"), sup_pid)
-        if al_truthy(reaper_dead):
-            None
+                        )(__xar_msg[1])
+                    )
+            )(recv_timeout(5000))
+            monitor(sup_pid)
+            send(sup_pid, cons(sym("stop"), cons(me, None)))
+            acr_http__stop_await_down(sup_pid)
+            acr_http__stop_drain_reply(sym("sup-stopped"), sup_pid)
+            if al_truthy(reaper_dead):
+                None
+            else:
+                send(reaper, cons(sym("stop"), cons(me, None)))
+                acr_http__stop_await_down(reaper)
+                acr_http__stop_drain_reply(sym("reaper-stopped"), reaper)
+            acr_http__stop_drain_reply(sym("reaper-drained"), reaper)
+            return True
         else:
-            send(reaper, cons(sym("stop"), cons(me, None)))
-            acr_http__stop_await_down(reaper)
-            acr_http__stop_drain_reply(sym("reaper-stopped"), reaper)
-        acr_http__stop_drain_reply(sym("reaper-drained"), reaper)
-        return True
+            return raise_err("Match failure")
 
 # Upgrade a parsed HTTPS request into HttpReq with its effective keep-alive flag and TLS gate binding.
 # local
@@ -1765,59 +2381,90 @@ def acr_http__https_conn_serve_loop[V](conn: tls.Tlsconnection, buf: str, handle
             else:
                 return c1
         else:
-            me: Pid[AcrHttp__TlsGateAns] = self()
-            gate = (acr_http__tls_gate_spawn(me) if (gate0 is None) else gate0)
-            next_buf = al_at(rr, 3)
-            ka = (al_bool((rem_reqs > 1)) if al_truthy(req0.get(sym(":keep-alive"))) else None)
-            req = acr_http__https_bind_req(req0, ka, me, gate, epoch)
-            head_p = al_equal(req.get(sym(":method")), "HEAD")
-            resp = handler(req)
-            tmo = cfg.get(sym(":write-timeout-ms"))
-            nonce = sys_time_ns()
-            closed = acr_http__tls_gate_request(gate, AcrHttp__TlsGateClose(me, epoch, nonce), epoch, nonce, (tmo if (tmo > 0) else 15000), acr_http__tls_conn_fd(c1))
-            outcome = al_at(closed, 0)
-            if al_eq(outcome, sym("done")):
-                cf = al_at(closed, 1)
-                if (cf is None):
+            __xar_t18_tmp644 = req0
+            __xar_t18_tmp645 = (isinstance(__xar_t18_tmp644, dict))
+            __xar_t18_tmp646 = ((__xar_t18_tmp644).get(sym(":keep-alive")) if al_truthy(__xar_t18_tmp645) else None)
+            __xar_t18_tmp647 = (
+                ((sym(":keep-alive") in __xar_t18_tmp644) if (__xar_t18_tmp646 is None) else True)
+                if al_truthy(__xar_t18_tmp645)
+                else None
+            )
+            __xar_t18_tmp648 = (__xar_t18_tmp647 if al_truthy(__xar_t18_tmp645) else None)
+            __xar_t18_tmp649 = ((__xar_t18_tmp644).get(sym(":method")) if al_truthy(__xar_t18_tmp648) else None)
+            __xar_t18_tmp650 = (
+                ((sym(":method") in __xar_t18_tmp644) if (__xar_t18_tmp649 is None) else True)
+                if al_truthy(__xar_t18_tmp648)
+                else None
+            )
+            if (al_truthy(__xar_t18_tmp648) and al_truthy(__xar_t18_tmp650)):
+                req_ka = __xar_t18_tmp646
+                method = __xar_t18_tmp649
+                me: Pid[AcrHttp__TlsGateAns] = self()
+                gate = (
+                    lambda __xar_t18_tmp644_2:
+                        (
+                            acr_http__tls_gate_spawn(me)
+                            if (__xar_t18_tmp644_2 is None)
+                            else (lambda g: g)(__xar_t18_tmp644_2)
+                        )
+                )(gate0)
+                next_buf = al_at(rr, 3)
+                ka = (al_bool((rem_reqs > 1)) if al_truthy(req_ka) else None)
+                req = acr_http__https_bind_req(req0, ka, me, gate, epoch)
+                head_p = al_equal(method, "HEAD")
+                resp = handler(req)
+                tmo = cfg.get(sym(":write-timeout-ms"))
+                nonce = sys_time_ns()
+                closed = acr_http__tls_gate_request(gate, AcrHttp__TlsGateClose(me, epoch, nonce), epoch, nonce, (tmo if (tmo > 0) else 15000), acr_http__tls_conn_fd(c1))
+                outcome = al_at(closed, 0)
+                if al_eq(outcome, sym("done")):
+                    __xar_t18_tmp644_2 = al_at(closed, 1)
+                    if (__xar_t18_tmp644_2 is None):
+                        return None
+                    else:
+                        cf = __xar_t18_tmp644_2
+                        if (al_truthy(ka) and
+                            al_truthy(al_at(closed, 2)) and
+                            mapp(resp) and
+                            (sym(":streamed") in resp) and
+                            (not (resp.get(sym(":streamed")) is None)) and
+                            (sym(":keep-alive") in resp) and
+                            (not (resp.get(sym(":keep-alive")) is None))):
+                            return acr_http__https_conn_serve_loop(cf, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, al_wrap((epoch + 1)))
+                        else:
+                            return cf
+                elif (not al_eq(outcome, sym("free"))):
                     return None
-                elif (al_truthy(ka) and
-                    al_truthy(al_at(closed, 2)) and
-                    mapp(resp) and
-                    (sym(":streamed") in resp) and
-                    (not (resp.get(sym(":streamed")) is None)) and
-                    (sym(":keep-alive") in resp) and
-                    (not (resp.get(sym(":keep-alive")) is None))):
-                    return acr_http__https_conn_serve_loop(cf, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, al_wrap((epoch + 1)))
+                elif (not mapp(resp)):
+                    return acr_http__tls_write_http_response(c1, acr_http__acr_http_text(500, "Invalid Handler Response"), None, None)
+                elif ((sym(":streamed") in resp) and (not (resp.get(sym(":streamed")) is None))):
+                    return None
                 else:
-                    return cf
-            elif (not al_eq(outcome, sym("free"))):
-                return None
-            elif (not mapp(resp)):
-                return acr_http__tls_write_http_response(c1, acr_http__acr_http_text(500, "Invalid Handler Response"), None, None)
-            elif ((sym(":streamed") in resp) and (not (resp.get(sym(":streamed")) is None))):
-                return None
-            else:
-                s0 = (resp.get(sym(":status")) if (sym(":status") in resp) else 200)
-                status = (al_int(s0) if (numberp(s0) and (not f64p(s0))) else 200)
-                h0 = (resp.get(sym(":headers")) if (sym(":headers") in resp) else None)
-                hdrs = (acr_http__coerce_resp_hdrs(h0) if mapp(h0) else {})
-                b0 = (resp.get(sym(":body")) if (sym(":body") in resp) else "")
-                body = (b0 if stringp(b0) else "")
-                ka2 = (
-                    (
-                        al_bool((not al_truthy(acr_http__status_interim_p(status)))) and
-                        al_bool((not al_truthy(acr_http__hdrs_closes_conn_p(hdrs))))
+                    s0 = (resp.get(sym(":status")) if (sym(":status") in resp) else 200)
+                    status = (al_int(s0) if (numberp(s0) and (not f64p(s0))) else 200)
+                    h0 = (resp.get(sym(":headers")) if (sym(":headers") in resp) else None)
+                    hdrs = (acr_http__coerce_resp_hdrs(h0) if mapp(h0) else {})
+                    b0 = (resp.get(sym(":body")) if (sym(":body") in resp) else "")
+                    body = (b0 if stringp(b0) else "")
+                    ka2 = (
+                        (
+                            al_bool((not al_truthy(acr_http__status_interim_p(status)))) and
+                            al_bool((not al_truthy(acr_http__hdrs_closes_conn_p(hdrs))))
+                        )
+                        if al_truthy(ka)
+                        else None
                     )
-                    if al_truthy(ka)
-                    else None
-                )
-                c2 = acr_http__tls_write_http_response_parts(c1, status, hdrs, body, ka2, head_p)
-                if (c2 is None):
-                    return None
-                elif al_truthy(ka2):
-                    return acr_http__https_conn_serve_loop(c2, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, al_wrap((epoch + 1)))
-                else:
-                    return c2
+                    __xar_t18_tmp644_2 = acr_http__tls_write_http_response_parts(c1, status, hdrs, body, ka2, head_p)
+                    if (__xar_t18_tmp644_2 is None):
+                        return None
+                    else:
+                        c2 = __xar_t18_tmp644_2
+                        if al_truthy(ka2):
+                            return acr_http__https_conn_serve_loop(c2, next_buf, handler, cfg, al_wrap((rem_reqs - 1)), gate, al_wrap((epoch + 1)))
+                        else:
+                            return c2
+            else:
+                return raise_err("Match failure")
 
 # Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
 # already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
@@ -1825,14 +2472,25 @@ def acr_http__https_conn_serve_loop[V](conn: tls.Tlsconnection, buf: str, handle
 # local
 # !caps: (!io !fs-ro !actors !e)
 def acr_http__https_conn_actor[V](cfd: int, tcfg: tls.Tlsservercfg | None, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], cfg: Httpcfg, hs_tmo: int, reaper: Pid[AcrHttp__HttpsReaperMsg]) -> str:
-    conn = (None if (tcfg is None) else tls.acr_tls_accept_fd_opts(cfd, tcfg, hs_tmo))
-    if (conn is None):
+    __xar_t18_tmp644 = (
+        lambda __xar_t18_tmp644:
+            (
+                None
+                if (__xar_t18_tmp644 is None)
+                else (lambda tc: tls.acr_tls_accept_fd_opts(cfd, tc, hs_tmo))(__xar_t18_tmp644)
+            )
+    )(tcfg)
+    if (__xar_t18_tmp644 is None):
         net.acr_tcp_close(cfd)
         send(reaper, cons(sym("closed"), cons(self(), None)))
         return sym("bad-handshake")
     else:
-        final_conn = acr_http__https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), None, 1)
-        if (not (final_conn is None)):
+        conn = __xar_t18_tmp644
+        __xar_t18_tmp644_2 = acr_http__https_conn_serve_loop(conn, "", handler, cfg, cfg.get(sym(":max-keep-alive-requests")), None, 1)
+        if (__xar_t18_tmp644_2 is None):
+            None
+        else:
+            final_conn = __xar_t18_tmp644_2
             tls.acr_tls_close_notify(final_conn)
             acr_http__linger_drain(cfd, 20)
         net.acr_tcp_close(cfd)
@@ -1850,10 +2508,11 @@ def acr_http__https_reaper_await_downs(active: dict[Pid[AcrHttp__HttpConnMsg], i
         if (rem_ms <= 0):
             return None
         else:
-            got = recv_timeout(rem_ms)
-            if (got is None):
+            __xar_t18_tmp644 = recv_timeout(rem_ms)
+            if (__xar_t18_tmp644 is None):
                 return None
             else:
+                got = __xar_t18_tmp644
                 msg = tail(got)
                 if (pairp(msg) and al_eq(head(msg), sym("down"))):
                     cpid = nth(1, msg)
@@ -1910,34 +2569,83 @@ def acr_http__https_reaper_loop[V](tcfg: tls.Tlsservercfg | None, handler: Calla
 # local
 # !caps: (!io !actors)
 def acr_http__https_accept_loop_actor(lfd: int, reaper: Pid[AcrHttp__HttpsReaperMsg], poll_ms: int) -> str:
-    cfd = net.acr_tcp_accept_opt(lfd, poll_ms)
-    if (not (cfd is None)):
-        send(reaper, cons(sym("accept-fd"), cons(cfd, None)))
-        return acr_http__https_accept_loop_actor(lfd, reaper, poll_ms)
-    elif al_truthy(acr_http__listener_closed_p(lfd)):
-        send(reaper, cons(sym("drained"), cons(self(), None)))
-        return acr_http__acceptor_park()
+    __xar_t18_tmp644 = net.acr_tcp_accept_opt(lfd, poll_ms)
+    if (__xar_t18_tmp644 is None):
+        if al_truthy(acr_http__listener_closed_p(lfd)):
+            send(reaper, cons(sym("drained"), cons(self(), None)))
+            return acr_http__acceptor_park()
+        else:
+            return acr_http__https_accept_loop_actor(lfd, reaper, poll_ms)
     else:
+        cfd = __xar_t18_tmp644
+        send(reaper, cons(sym("accept-fd"), cons(cfd, None)))
         return acr_http__https_accept_loop_actor(lfd, reaper, poll_ms)
 
 # Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle record or nil.
 # local
 # !caps: (!io !fs-ro !actors !e)
 def acr_http__https_start_impl[V](port: int, handler: Callable[[AcrHttp__HttpReq], dict[str, V]], cert_der: str, priv_seed: str, opts: AcrHttp__HttpStartOpts | None) -> AcrHttp__HttpServerHandle | None:
-    lp = net.acr_tcp_listen_opt(port)
-    if (lp is None):
+    __xar_t18_tmp644 = net.acr_tcp_listen_opt(port)
+    if (__xar_t18_tmp644 is None):
         return None
     else:
+        lp = __xar_t18_tmp644
         lfd = head(lp)
         bound_port = tail(lp)
         cfg = acr_http__build_http_cfg(opts)
         rd_tmo = cfg.get(sym(":read-timeout-ms"))
         hs_tmo = (
-            rd_tmo
-            if (opts is None)
-            else acr_http__opt_i64(opts.get(sym(":handshake-timeout-ms")), rd_tmo)
-        )
-        poll_ms = (200 if (opts is None) else acr_http__opt_i64(opts.get(sym(":accept-poll-ms")), 200))
+            lambda __xar_t18_tmp644_2:
+                (
+                    lambda __xar_t18_tmp645:
+                        (
+                            lambda __xar_t18_tmp646:
+                                (
+                                    lambda __xar_t18_tmp647:
+                                        (
+                                            (
+                                                lambda __xar_t18_tmp648:
+                                                    (lambda h: h)(__xar_t18_tmp648)
+                                            )((__xar_t18_tmp646 if al_truthy(__xar_t18_tmp647) else rd_tmo))
+                                            if al_truthy(__xar_t18_tmp645)
+                                            else rd_tmo
+                                        )
+                                )((
+                                        ((sym(":handshake-timeout-ms") in __xar_t18_tmp644_2) if (__xar_t18_tmp646 is None) else True)
+                                        if al_truthy(__xar_t18_tmp645)
+                                        else None
+                                    ))
+                        )((
+                                (__xar_t18_tmp644_2).get(sym(":handshake-timeout-ms"))
+                                if al_truthy(__xar_t18_tmp645)
+                                else None
+                            ))
+                )((isinstance(__xar_t18_tmp644_2, dict)))
+        )(opts)
+        poll_ms = (
+            lambda __xar_t18_tmp644_2:
+                (
+                    lambda __xar_t18_tmp645:
+                        (
+                            lambda __xar_t18_tmp646:
+                                (
+                                    lambda __xar_t18_tmp647:
+                                        (
+                                            (
+                                                lambda __xar_t18_tmp648:
+                                                    (lambda p: p)(__xar_t18_tmp648)
+                                            )((__xar_t18_tmp646 if al_truthy(__xar_t18_tmp647) else 200))
+                                            if al_truthy(__xar_t18_tmp645)
+                                            else 200
+                                        )
+                                )((
+                                        ((sym(":accept-poll-ms") in __xar_t18_tmp644_2) if (__xar_t18_tmp646 is None) else True)
+                                        if al_truthy(__xar_t18_tmp645)
+                                        else None
+                                    ))
+                        )(((__xar_t18_tmp644_2).get(sym(":accept-poll-ms")) if al_truthy(__xar_t18_tmp645) else None))
+                )((isinstance(__xar_t18_tmp644_2, dict)))
+        )(opts)
         tcfg = tls.acr_tls_server_cfg_opts(cert_der, priv_seed, {})
         reaper: Pid[AcrHttp__HttpsReaperMsg] = spawn((lambda : acr_http__https_reaper_loop(tcfg, handler, cfg, hs_tmo, self(), {}, None)), None)
         specs = [
@@ -2021,10 +2729,11 @@ def acr_http__acr_https_connect_pinned(host: str, port: int, expected_pub: str, 
     if (not (al_truthy(wire_atom_p(host)) and al_num_eq(al_len(expected_pub), 32))):
         return None
     else:
-        conn = tls.acr_tls_connect_pinned(host, port, expected_pub, timeout_ms)
-        if (conn is None):
+        __xar_t18_tmp644 = tls.acr_tls_connect_pinned(host, port, expected_pub, timeout_ms)
+        if (__xar_t18_tmp644 is None):
             return None
         else:
+            conn = __xar_t18_tmp644
             return acr_http__make_httpssession(conn, host, port, "")
 
 # Internal implementation of acr-https-session-request returning (? (pair HttpsSession HttpClientResp)).
@@ -2044,10 +2753,11 @@ def acr_http__https_session_request_impl[K, U](sess: AcrHttp__HttpsSession, meth
         port = acr_http__httpssession_port(sess)
         buf = acr_http__httpssession_buf(sess)
         wire = hc.format_http_request_wire(host, port, method, req_path, headers, body, True)
-        c2 = tls.acr_tls_write(conn, wire)
-        if (c2 is None):
+        __xar_t18_tmp644 = tls.acr_tls_write(conn, wire)
+        if (__xar_t18_tmp644 is None):
             return None
         else:
+            c2 = __xar_t18_tmp644
             rr = hc.tls_read_http_response_loop(c2, buf, method, timeout_ms, 16)
             resp = al_at(rr, 1)
             if (al_eq(al_at(rr, 0), sym("ok")) and (not (resp is None))):
@@ -2129,12 +2839,16 @@ def acr_http__pool_expire_idle(idle: AcrHttp__HttpPoolIdle, keys: list[str], now
 # local
 # !caps: !io
 def acr_http__pool_exchange(fd: int, wire: str, method: str, timeout_ms: int) -> tuple[AcrHttp__HttpClientResp | None, bool, bool]:
-    nw = net.acr_tcp_write_opt(fd, wire, timeout_ms)
-    if ((not (nw is None)) and al_num_eq(nw, al_len(wire))):
-        result = hc.read_http_response_loop(fd, "", method, timeout_ms, 16)
-        return [head(result), tail(result), True]
-    else:
+    __xar_t18_tmp644 = net.acr_tcp_write_opt(fd, wire, timeout_ms)
+    if (__xar_t18_tmp644 is None):
         return [None, None, None]
+    else:
+        nw = __xar_t18_tmp644
+        if al_num_eq(nw, al_len(wire)):
+            result = hc.read_http_response_loop(fd, "", method, timeout_ms, 16)
+            return [head(result), tail(result), True]
+        else:
+            return [None, None, None]
 
 # Pops the first non-expired idle socket for an origin, closing any expired entries found.
 # local

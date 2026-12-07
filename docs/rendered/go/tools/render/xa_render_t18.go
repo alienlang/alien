@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 130 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 131 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2815,6 +2815,36 @@ func xarT18StRsKindConcrete(cls []any, ty0 any, ty any, nm string, v string, env
 	}
 }
 
+// Emit a Rust view-mode kind predicate on a universal value (matching `xa_render_py_js_ts_rust_expr` predicates).
+// local
+func xarT18StRsKindDyn(nm string, v string) string {
+	if alEqual(nm, "nil") {
+		return alCat("(", v, ").is_none()")
+	} else if alEqual(nm, "map") {
+		return alCat("mapp(", v, ")")
+	} else if alTruthy(xarStrEq2(nm, "i64", "fixnum")) {
+		return alCat("fixnump(", v, ")")
+	} else if alEqual(nm, "int") {
+		return alCat("intp(", v, ")")
+	} else if alTruthy(xarStrEq2(nm, "f64", "float")) {
+		return alCat("f64p(", v, ")")
+	} else if alTruthy(xarStrEq2(nm, "num", "number")) {
+		return alCat("numberp(", v, ")")
+	} else if alTruthy(xarStrEq2(nm, "bool", "boolean")) {
+		return alCat("boolp(", v, ")")
+	} else if (alEqual(nm, "str") || alEqual(nm, "string") || alEqual(nm, "slice")) {
+		return alCat("stringp(", v, ")")
+	} else if alTruthy(xarStrEq2(nm, "sym", "symbol")) {
+		return alCat("symbolp(", v, ")")
+	} else if alEqual(nm, "vec") {
+		return alCat("vecp(", v, ")")
+	} else if alEqual(nm, "list") {
+		return alCat("listp(", v, ")")
+	} else {
+		return alCat("al_is_", xarSanitizeIdent(nm, "rust", map[any]any{}), "(", v, ")")
+	}
+}
+
 // Emit a Rust kind test on `Option<Inner>`, preserving fix61, strict bool, and `Some(false)` nil.
 // local
 func xarT18StRsKindOpt(innerTy any, ty0 any, ty any, nm string, v string, env any, stbl any) string {
@@ -2827,7 +2857,7 @@ func xarT18StRsKindOpt(innerTy any, ty0 any, ty any, nm string, v string, env an
 		if alEqual(nm, "nil") {
 			return alCat("(", v, ").is_none()")
 		} else {
-			return xarT18Unsupported(alCat("type pattern ", formatSexp(ty0), " on universal value"), "rust")
+			return alCat("(", v, ").as_ref().map_or(false, |__v| ", xarT18StRsKindDyn(nm, "__v"), ")")
 		}
 	} else if (!(alTruthy(xarT18StRsKnownKindP(nm, ty, env, stbl)))) {
 		return xarT18Unsupported(alCat("type pattern ", formatSexp(ty0)), "rust")
@@ -2969,7 +2999,7 @@ func xarT18StRsAs(ty0 any, opExpr any, v string, env any, stbl any) string {
 	if alEq(tag, alSym("opt")) {
 		return xarT18StRsAsOpt(det, ty0, ty, nm, v, env, stbl)
 	} else if alEq(tag, alSym("dyn")) {
-		return xarT18Unsupported(alCat("type narrow ", formatSexp(ty0), " on universal value"), "rust")
+		return alCat("((", v, ").clone())")
 	} else if (alEq(tag, alSym("i64")) && alTruthy(xarStrEq2(nm, "i64", "fixnum"))) {
 		return v
 	} else if (alEq(tag, alSym("i64")) && alEqual(nm, "int")) {
@@ -3018,7 +3048,7 @@ func xarT18StRsExpr(expr any, env any, stbl any) string {
 		if alEq(alAt(cls, 0), alSym("opt")) {
 			return xarT18StRsKindOpt(alAt(cls, 1), ty0, ty, nm, v, env, stbl)
 		} else if alEq(alAt(cls, 0), alSym("dyn")) {
-			return xarT18Unsupported(alCat("type pattern ", formatSexp(ty0), " on universal value"), "rust")
+			return xarT18StRsKindDyn(nm, v)
 		} else {
 			return xarT18StRsKindConcrete(cls, ty0, ty, nm, v, env, stbl)
 		}
@@ -3039,9 +3069,20 @@ func xarT18StRsExpr(expr any, env any, stbl any) string {
 		mc := xarT18StRsClassify(xarT18StRsInferOp(mOp, env, stbl), env, stbl)
 		tag := alAt(mc, 0)
 		inner := func() any { if alEq(tag, alSym("opt")) { return xarT18StRsClassify(alAt(mc, 1), env, stbl) }; return mc }()
-		optHmap := (alEq(tag, alSym("opt")) && alEq(alAt(inner, 0), alSym("hmap")))
-		valOpt := xarTyOptP(xarCanonOrNilTy(alAt(inner, 1)))
-		if (!(alEq(tag, alSym("hmap")) || alTruthy(optHmap))) {
+		optHmap := (alEq(tag, alSym("opt")) &&
+			(alEq(alAt(inner, 0), alSym("hmap")) ||
+				alEq(alAt(inner, 0), alSym("umap")) ||
+				alEq(alAt(inner, 0), alSym("dyn"))))
+		valOpt := alAnd(
+			alEq(alAt(inner, 0), alSym("hmap")),
+			func() any {
+				return xarTyOptP(xarCanonOrNilTy(alAt(inner, 1)))
+			},
+		)
+		if (!(alEq(tag, alSym("hmap")) ||
+			alEq(tag, alSym("umap")) ||
+			alEq(tag, alSym("dyn")) ||
+			alTruthy(optHmap))) {
 			return xarT18Unsupported("record pattern on universal map", "rust")
 		} else if alEq(h, alSym("__xar_t18_map_size")) {
 			if alTruthy(optHmap) {

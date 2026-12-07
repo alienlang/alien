@@ -312,7 +312,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 al_wrap((3 + tl))
             }
         }
-        152 | 153 | 154 | 158 | 159 | 160 | 179 | 181 | 184 | 185 | 192 | 193 | 194 | 195 => {
+        152 | 153 | 154 | 158 | 159 | 160 | 179 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 199 | 201 | 203 | 204 | 205 | 206 => {
             if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
                 5
             } else {
@@ -336,7 +336,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 4
             }
         }
-        169 | 170 => {
+        169 | 170 | 198 | 200 | 202 => {
             if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
                 4
             } else {
@@ -1128,6 +1128,33 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         }
         195 => {
             xa_enc_xx_raw(102, 219, nth(1, ins), nth(2, ins), acc)
+        }
+        198 => {
+            xa_enc_0f_xx_raw(92, nth(1, ins), nth(2, ins), acc)
+        }
+        199 => {
+            xa_enc_xx_raw(102, 250, nth(1, ins), nth(2, ins), acc)
+        }
+        200 => {
+            xa_enc_0f_xx_raw(93, nth(1, ins), nth(2, ins), acc)
+        }
+        201 => {
+            xa_enc_xx_raw(102, 93, nth(1, ins), nth(2, ins), acc)
+        }
+        202 => {
+            xa_enc_0f_xx_raw(95, nth(1, ins), nth(2, ins), acc)
+        }
+        203 => {
+            xa_enc_xx_raw(102, 95, nth(1, ins), nth(2, ins), acc)
+        }
+        204 => {
+            xa_enc_xx_raw(102, 102, nth(1, ins), nth(2, ins), acc)
+        }
+        205 => {
+            xa_enc_xx_raw(102, 244, nth(1, ins), nth(2, ins), acc)
+        }
+        206 => {
+            xa_enc_xx_raw(102, 98, nth(1, ins), nth(2, ins), acc)
         }
         186 => {
             xa_enc_fence_raw(nth(1, ins), acc)
