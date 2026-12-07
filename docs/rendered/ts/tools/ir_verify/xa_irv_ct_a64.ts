@@ -519,11 +519,11 @@ export function xcaUbfx(a: unknown, w: bigint): unknown {
 
 /**
  * Signed bitfield extract: sxtb/sxth/sxtw (immr = 0) keep the low imms+1 known bits; the result of a field no wider
- * than 60 bits is a fixnum.
+ * than 61 bits is a fixnum (a signed 61-bit field spans exactly the fixnum range).
  */
 export function xcaSext(a: unknown, immr: bigint, imms: bigint): unknown {
   const w = al_wrap((al_wrap((imms - immr)) + 1n));
-  const fx_2 = (al_bool((imms >= immr)) && al_bool((w <= 60n)));
+  const fx_2 = (al_bool((imms >= immr)) && al_bool((w <= 61n)));
   if ((immr === 0n)) {
     const m = ((w >= 16n) ? 65535n : al_wrap((al_wrap((1n << (w & 63n))) - 1n)));
     return xcaKeepRs(xctMk(xctS(a), (xctKz(a) & m), (xctKo(a) & m), null, fx_2, null, null), a);
@@ -612,6 +612,9 @@ export function xcaStepMov(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
   const s = nth(2n, ins);
   if ((d === 31n)) {
     return [c, xcbSet(st, 31n, xcbReg(st, s)), 0n, null];
+  } else if (((s === 27n) && al_truthy(xctHpRegP(xcbReg(st, 27n))))) {
+    const [c2, av] = xctHpCopy(c, idx);
+    return [c2, xcbSetVn(st, d, av, xcbFresh(idx)), 0n, null];
   } else {
     return [c, xcbSetVn(st, d, xcbReg(st, s), xcbVn(st, s)), 0n, null];
   }

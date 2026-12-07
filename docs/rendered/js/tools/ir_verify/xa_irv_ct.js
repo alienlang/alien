@@ -448,9 +448,10 @@ function xcbLoad(c, st, b, ix, disp, w, signedP, idx) {
     return [c1, xctTop()];
   } else {
     const orel = xctOrelW(xctObjrel(base, disp, al_bool((ix >= 0n)), xcbIdxNnP(st, ix)), w);
-    const [s, fx_2] = xctRgReadLoop(c1, xctBaseIds(base), orel, null, true);
+    const [s, fx_2] = xctRgReadWord(c1, xctBaseIds(base), orel, ((ix < 0n) ? w : 0n));
     const v = xcbLoadedAv(s, fx_2, w, signedP, xcbRawRegionsP(c1, base));
-    return [c1, (((ix < 0n) && al_truthy(xctMetaLoadP(c1, base, orel))) ? xctMetaAv(v, orel) : v)];
+    const fv = ((ix < 0n) ? xctFldLoad(c1, xctBaseIds(base), orel, w) : null);
+    return [c1, ((!(fv === null)) ? fv : (((ix < 0n) && al_truthy(xctMetaLoadP(c1, base, orel))) ? xctWithNn(v) : v))];
   }
 }
 
@@ -551,10 +552,12 @@ function xcbStore(c, st, b, ix, disp, w, v, idx) {
       }),
       ids
     );
-    const c2 = xctRgWriteLoop(
+    const c2 = xctHeapStore(
       c1,
       ids,
       xctOrelW(xctObjrel(base, disp, al_bool((ix >= 0n)), xcbIdxNnP(st, ix)), w),
+      ((ix < 0n) ? w : 0n),
+      v,
       xctStoreTaint(c1, v),
       ((w === 8n) ? xctFx(v) : null)
     );
@@ -828,7 +831,10 @@ function xcbStepFlagUse(c, st, ins, idx) {
 /** @param {XaiCfgMap} c @param {bigint} idx */
 function xcbStepMov(c, st, ins, idx) {
   const op = nth(0n, ins);
-  if ((op === 1n)) {
+  if (((op === 1n) && (nth(2n, ins) === 12n) && al_truthy(xctHpRegP(xcbReg(st, 12n))))) {
+    const [c2, av] = xctHpCopy(c, idx);
+    return [c2, xcbSetVn(st, nth(1n, ins), av, xcbFresh(idx)), 0n, null];
+  } else if ((op === 1n)) {
     return [c, xcbSetVn(st, nth(1n, ins), xcbReg(st, nth(2n, ins)), xcbVn(st, nth(2n, ins))), 0n, null];
   } else if ((op === 4n)) {
     return [c, xcbSetVn(st, nth(1n, ins), xctConst(nth(2n, ins)), xcbFresh(idx)), 0n, null];
@@ -2051,7 +2057,7 @@ function xcbRounds(c, lbl, st, n) {
   if (((!(al_truthy((c2.get("mchg") ?? null)))) &&
     (sv === al_map_get_or(c2, "sver", 0n)) &&
     al_equal(gs0, xcbSerMap((c2.get("gs") ?? null))))) {
-    return c2;
+    return xctNoretCheck(c2, ("[B] " + lbl), ex);
   } else if ((n > 40n)) {
     return mapPut(c2, "viol", cons(
       ("[B] " + lbl + ": interprocedural taint rounds did not converge (fail closed)"),
