@@ -2864,6 +2864,8 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/pcloud/alien_arm.aln",
+		"bench/pcloud/run.aln",
 		"bench/pgm/alien_arm.aln",
 		"bench/pgm/run.aln",
 		"bench/ssm/alien_arm.aln",
@@ -3024,6 +3026,9 @@ func xrtFmtCheckBenchFiles() any {
 // local
 func xrtFmtCheckTestFiles() any {
 	return []any{
+		"tests/exp_pcloud_icp_test.aln",
+		"tests/exp_pcloud_icp_edge_test.aln",
+		"tests/exp_pcloud_scaling_test.aln",
 		"tests/exp_pgm_hmm_crf_test.aln",
 		"tests/exp_pgm_hmm_crf_edge_test.aln",
 		"tests/exp_ssm_kalman_test.aln",
@@ -4259,6 +4264,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			"exp-delaunay-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"delaunay"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-pcloud-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"pcloud"}),
 			envS,
 			wd,
 			nil,
