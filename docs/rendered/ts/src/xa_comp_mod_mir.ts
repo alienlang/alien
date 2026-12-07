@@ -144,12 +144,12 @@ export function xaDumpAirLeanCore(forms: unknown, o2: unknown): unknown {
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
   const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-  const hfuncs0 = xaAirModFuncs(hmod);
-  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
-  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
   const dataMap = xaAirBuildDataMapLoop(xaAirModData(hmod), new Map());
   const lmod = xaAirOptCompileHmod(null, hmod);
-  const code = xaAirLeanConcatRev(xaAirLeanCodeLoop(xaAirModFuncs(lmod), fnLblMap, dataMap, cmod0b, null), null);
+  const lfuncs = xaAirModFuncs(lmod);
+  const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0);
+  const code = xaAirLeanConcatRev(xaAirLeanCodeLoop(lfuncs, fnLblMap, dataMap, cmod0b, null), null);
   const sets = xaAirLeanLabelSets(code, new Map(), new Map());
   const seed = xaAirLeanSeedExt(mapKeys(head(sets)), tail(sets), 71303168n, null);
   const rel = xaRelaxCodeChunk(code, xaElfCodeOff(), 4194304n, seed);
@@ -1051,7 +1051,8 @@ export function xaAirSplitTopFn(funcs: unknown, topFn: unknown, funs: unknown, n
     return cons(reverse(nonAcc), reverse(topAcc));
   } else {
     const afn = head(funcs);
-    if ((al_truthy(xaAirTopFnP(xaAirFnName(afn), topFn, funs)) || al_equal(xaAirFnBtOwner(afn), topFn))) {
+    if ((al_truthy(xaAirTopFnP(xaAirFnName(afn), topFn, funs)) ||
+      al_equal(xaAirFnBtOwner(afn, funs), topFn))) {
       return xaAirSplitTopFn(tail(funcs), topFn, funs, nonAcc, cons(afn, topAcc));
     } else {
       return xaAirSplitTopFn(tail(funcs), topFn, funs, cons(afn, nonAcc), topAcc);

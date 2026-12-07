@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 78 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1122,9 +1122,20 @@ pub fn xa_air_ipa_drop_dead_clo_blks(blocks: Val, b: i64, nb: i64, uses: Val, ac
     }
 }
 
-/// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function.
+/// True when `fn` is a synthetic one-shot top-level init function (`__air_top_init` or `__air_top_init_<N>`).
+pub fn xa_air_ipa_top_init_p(fn_: Val) -> Val {
+    let nm = xa_air_fn_name(fn_);
+    let n = nm.len();
+    if (nm == "__air_top_init") {
+        true
+    } else {
+        (if (n > 15) { string_eq_at(nm, 0, "__air_top_init_") } else { None })
+    }
+}
+
+/// Specializes HOF call sites inside one `-O2` (`loop-opt`) caller function, skipping one-shot `__air_top_init`.
 pub fn xa_air_ipa_hof_caller(fn_: Val, st: Val) -> Val {
-    if (!al_truthy(&(xa_air_ipa_loop_opt_p(fn_)))) {
+    if ((!al_truthy(&(xa_air_ipa_loop_opt_p(fn_)))) || al_truthy(&(xa_air_ipa_top_init_p(fn_)))) {
         cons(fn_, st)
     } else {
         let blocks = xa_air_fn_blocks(fn_);
