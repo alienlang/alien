@@ -263852,7 +263852,7 @@ mF U2 ^ !mF0 xA8w
        (cond
          ((> nn 95) nil)
          ((symbolp expr)
-          (if (equal (str expr) fname)
+          (if (and fname (equal (str expr) fname))
             nil
             (xa-o2-inline-ast-loop rem fname funs nn selfcnt ucnt)))
          ((null (pairp expr))
@@ -263864,7 +263864,7 @@ mF U2 ^ !mF0 xA8w
               (xa-o2-inline-ast-loop (xa-rev-prepend expr rem) fname funs nn selfcnt ucnt)
               (let ((hname (str hd)))
                 (cond
-                  ((equal hname fname)
+                  ((and fname (equal hname fname))
                    (xa-o2-inline-ast-loop (xa-rev-prepend args rem) fname funs nn (+ selfcnt 1) ucnt))
                   ((equal hname "__xa_vec_lit") nil)
                   ((equal hname "quote")
@@ -263892,17 +263892,17 @@ mF U2 ^ !mF0 xA8w
 (def xa-o2-inline-shadow-idx (bnds fname (i i64))
   (cond
     ((not (pairp bnds)) -1)
-    ((and (pairp (car bnds)) (symbolp (xa-mac-bnd-var (car bnds))) (equal (str (xa-mac-bnd-var (car bnds))) fname)) i)
+    ((and fname (pairp (car bnds)) (symbolp (xa-mac-bnd-var (car bnds))) (equal (str (xa-mac-bnd-var (car bnds))) fname)) i)
     (t (xa-o2-inline-shadow-idx (cdr bnds) fname (fx+ i 1)))))
 
 ;; xa-o2-inline-ast-loop step for a `let` (`seq` nil) or `let*` binding `fname` at xa-o2-inline-shadow-idx `k`: the
 ;; initializers outside the shadow's scope (all of a `let`'s, a `let*`'s up to its shadowing binding) are scanned
 ;; against `fname` with the rest of the stack, while the body and the later `let*` initializers are scanned first
-;; with a name no symbol matches, keeping the node, self-call and user-call budgets exact.
+;; with a nil name (matching no symbol, not even `||`), keeping the node, self-call and user-call budgets exact.
 (def xa-o2-inline-ast-shadow (seq args rem fname funs nn selfcnt ucnt)
   (let* ((bnds (car args))
          (sp (if seq (xa-take-drop bnds (fx+ (xa-o2-inline-shadow-idx bnds fname 0) 1) nil) (cons bnds nil)))
-         (r (xa-o2-inline-ast-loop (xa-push-mc-rhss (cdr sp) (cdr args)) "" funs nn selfcnt ucnt)))
+         (r (xa-o2-inline-ast-loop (xa-push-mc-rhss (cdr sp) (cdr args)) nil funs nn selfcnt ucnt)))
     (if (null r)
       nil
       (xa-o2-inline-ast-loop (xa-push-mc-rhss (car sp) rem) fname funs (nth 0 r) (nth 1 r) (nth 2 r)))))
