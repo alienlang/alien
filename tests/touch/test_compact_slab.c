@@ -611,8 +611,8 @@ static size_t run_alienpic_trace(const char *ambc_path, const AmSlabConfig *cfg,
     void *slab = NULL;
     need(posix_memalign(&slab, 64, slab_bytes) == 0, "posix_memalign (alienpic)");
     memset(slab, 0, slab_bytes);
-    AmApp *app = am_app_init_with_config(0U, slab, slab_bytes, cfg);
-    need(app != NULL, "init_with_config (alienpic)");
+    AmApp *app = am_app_init_with_config_profile(AM_PROFILE_UI_V1, 0U, slab, slab_bytes, cfg);
+    need(app != NULL, "init_with_config_profile UI_V1 (alienpic)");
     need(am_app_load_bytecode(app, bc, nbc) == AM_OK, "alienpic load");
 
     uint8_t *patch = (uint8_t *)malloc(cfg->patch_buf_bytes);
@@ -661,33 +661,68 @@ static size_t run_alienpic_trace(const char *ambc_path, const AmSlabConfig *cfg,
         trace_append(trace, patch, patch_len);
     }
 
-    /* Act 2: Pinch-to-zoom (100->240), pan (-56..+56), and double-tap heart burst */
-    static const int32_t zooms[5] = {135, 180, 240, 240, 240};
-    static const int32_t pans[5]  = {500, 500, 444, 556, 500};
+    /* Act 2: Pinch-to-zoom (1.0x->2.4x Q8 = 256->614), pan (Q4), double-tap like & heart burst */
+    static const int32_t scales_q8[5] = {346, 461, 614, 614, 614};
+    static const int32_t pan_x_q4[5]  = {0, 0, -544, 544, 544};
+    static const int32_t pan_y_q4[5]  = {0, 0, 160, 160, 160};
+    bool seen_scale_614 = false;
     for (int i = 0; i < 5; ++i) {
         memset(&r, 0, sizeof(r));
-        r.kind = AM_EV_LONG_PRESS;
+        r.kind = AM_EV_PINCH;
         r.target_node_id = 1;
         r.handler_id = 2;
-        r.arg0 = zooms[i];
-        r.arg1 = pans[i];
-        r.arg1_u = (uint32_t)pans[i];
-        r.arg2 = 0;
+        r.arg0 = scales_q8[i];
+        r.arg1 = pan_x_q4[i];
+        r.arg1_u = (uint32_t)pan_x_q4[i];
+        r.arg2 = pan_y_q4[i];
         r.arg3 = (int32_t)app->committed_view_epoch;
         r.arg3_u = app->committed_view_epoch;
-        r.arg4 = 0;
+        r.arg4 = (i == 0) ? 0 : ((i == 4) ? 2 : 1);
+        r.arg4_u = (uint32_t)r.arg4;
+        r.aux_seq = 0U;
         alen = encode_single_event(amev, sizeof(amev), 0U, app->committed_view_epoch,
                                    app->committed_frame_seq, &r);
         pump_turn(app, amev, alen, patch, &patch_len);
         trace_append(trace, patch, patch_len);
+        if (scales_q8[i] == 614) {
+            uint16_t bflags = 0;
+            uint32_t bve = 0, bseq = 0, bop_count = 0;
+            need(am_ambp_parse_header(patch, patch_len, &bflags, &bve, &bseq, &bop_count) == AM_OK,
+                 "alienpic pinch hdr");
+            size_t bpos = AM_AMBP_HDR_SIZE;
+            for (uint32_t oi = 0; oi < bop_count; ++oi) {
+                AmBpOp op;
+                need(am_ambp_next_op_profile(AM_PROFILE_UI_V1, patch, patch_len, &bpos, &op) == AM_OK,
+                     "alienpic pinch op");
+                if (op.op == AM_BP_SET_PROP_I32 && op.prop_id == AM_PROP_SCALE_Q8 && op.i32 == 614) {
+                    seen_scale_614 = true;
+                }
+            }
+        }
     }
+    need(seen_scale_614, "alienpic pinch emits AM_PROP_SCALE_Q8=614");
     memset(&r, 0, sizeof(r));
     r.kind = AM_EV_TAP;
     r.target_node_id = 1;
     r.handler_id = 1;
+    r.arg0 = 1;
+    r.arg3 = (int32_t)app->committed_view_epoch;
+    r.arg3_u = app->committed_view_epoch;
+    r.aux_seq = 0U;
+    alen = encode_single_event(amev, sizeof(amev), 0U, app->committed_view_epoch,
+                               app->committed_frame_seq, &r);
+    pump_turn(app, amev, alen, patch, &patch_len);
+    trace_append(trace, patch, patch_len);
+    memset(&r, 0, sizeof(r));
+    r.kind = AM_EV_PAN;
+    r.target_node_id = 1;
+    r.handler_id = 3;
     r.arg0 = 255;
     r.arg3 = (int32_t)app->committed_view_epoch;
     r.arg3_u = app->committed_view_epoch;
+    r.arg4 = 1;
+    r.arg4_u = 1U;
+    r.aux_seq = 0U;
     alen = encode_single_event(amev, sizeof(amev), 0U, app->committed_view_epoch,
                                app->committed_frame_seq, &r);
     pump_turn(app, amev, alen, patch, &patch_len);
