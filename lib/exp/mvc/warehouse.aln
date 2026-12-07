@@ -90,24 +90,34 @@
       -> (res/Result dwc/DwTable str)
     (dwpj/mvc-dw-filter-table-rows policy proj dw-tbl filter-owner-id consent-lookup erased-lookup))
 
-  ;; Structural AST check on bound DwPlan: strictly rejects joins, set-ops, CTEs,
-  ;; and any PlanScan referencing a table other than expected-table.
-  (def mvc-dw-plan-single-table-p ((pl dwp/DwPlan) (expected-table str)) -> bool
+  ;; True iff tname is one of the scan names currently in scope (the expected table or an enclosing CTE).
+  (def- scan-name-in-scope-p ((tname str) (scope (list str))) -> bool
+    (and (not (null scope)) (or (equal (car scope) tname) (scan-name-in-scope-p tname (cdr scope)))))
+
+  ;; Exhaustive DwPlan walk behind mvc-dw-plan-single-table-p: joins fail closed, every scan must name an
+  ;; in-scope table, and a PlanWith CTE name enters scope only for its own body (its CTE is checked first).
+  (def- plan-scans-in-scope-p ((pl dwp/DwPlan) (scope (list str))) -> bool
     (match pl
-      ((dwp/PlanScan tname _ _) (equal tname expected-table))
-      ((dwp/PlanFilter inp _) (mvc-dw-plan-single-table-p inp expected-table))
-      ((dwp/PlanProject inp _ _) (mvc-dw-plan-single-table-p inp expected-table))
-      ((dwp/PlanHashAgg inp _ _) (mvc-dw-plan-single-table-p inp expected-table))
-      ((dwp/PlanTopN inp _ _ _) (mvc-dw-plan-single-table-p inp expected-table))
-      ((dwp/PlanSort inp _) (mvc-dw-plan-single-table-p inp expected-table))
-      ((dwp/PlanLimit inp _ _) (mvc-dw-plan-single-table-p inp expected-table))
-      ((dwp/PlanDistinct inp) (mvc-dw-plan-single-table-p inp expected-table))
-      ((dwp/PlanWindow inp _) (mvc-dw-plan-single-table-p inp expected-table))
+      ((dwp/PlanScan tname _ _) (scan-name-in-scope-p tname scope))
+      ((dwp/PlanFilter inp _) (plan-scans-in-scope-p inp scope))
+      ((dwp/PlanProject inp _ _) (plan-scans-in-scope-p inp scope))
+      ((dwp/PlanHashAgg inp _ _) (plan-scans-in-scope-p inp scope))
+      ((dwp/PlanTopN inp _ _ _) (plan-scans-in-scope-p inp scope))
+      ((dwp/PlanSort inp _) (plan-scans-in-scope-p inp scope))
+      ((dwp/PlanLimit inp _ _) (plan-scans-in-scope-p inp scope))
+      ((dwp/PlanDistinct inp) (plan-scans-in-scope-p inp scope))
+      ((dwp/PlanWindow inp _) (plan-scans-in-scope-p inp scope))
+      ((dwp/PlanSetOp _ l r) (and (plan-scans-in-scope-p l scope) (plan-scans-in-scope-p r scope)))
+      ((dwp/PlanWith nm _ cte body)
+       (and (plan-scans-in-scope-p cte scope) (plan-scans-in-scope-p body (cons nm scope))))
       ((dwp/PlanEmpty _) t)
       ((dwp/PlanHashJoin _ _ _ _ _ _ _) nil)
-      ((dwp/PlanAsofJoin _ _ _ _ _ _ _ _ _ _ _ _) nil)
-      ((dwp/PlanSetOp _ _ _) nil)
-      ((dwp/PlanWith _ _ _ _) nil)))
+      ((dwp/PlanAsofJoin _ _ _ _ _ _ _ _ _ _ _ _) nil)))
+
+  ;; Structural AST check on bound DwPlan: strictly rejects PlanHashJoin, PlanAsofJoin,
+  ;; and any PlanScan referencing a table other than expected-table (or a CTE derived from it).
+  (def mvc-dw-plan-single-table-p ((pl dwp/DwPlan) (expected-table str)) -> bool
+    (plan-scans-in-scope-p pl (list expected-table)))
 
   ;; Open an in-memory privacy-filtered MvcWhView from a raw OLTP DbSnap.
   (def mvc-dw-view-open ((raw-snap st/DbSnap) (proj dwpj/DwProjectionSpec)
