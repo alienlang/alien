@@ -1713,6 +1713,22 @@
      (xan-t18b-param-env (cdr ps) (put env (car (car ps)) (cadr (car ps)))))
     (t (xan-t18b-param-env (cdr ps) env))))
 
+;; Expected tail type of a declared return: an inline refined scalar return `(T pred)` over a builtin scalar
+;; contributes its base `T`, since the predicate is a contract and never part of the type a trait method's
+;; declared result must match (a scalar name takes no type arguments, so no applied type is unwrapped here).
+(def- xan-t18b-want-ret (rt)
+  (if (and (pairp rt) (xan-proper-list-p rt) (fx= (xan-proper-list-len rt) 2)
+           (symbolp (car rt)) (not (null (car rt))) (pairp (cadr rt))
+           (xan-t18b-scalar-ty-p (string-downcase (str (car rt)))))
+    (car rt)
+    rt))
+
+;; Builtin scalar type names, the only ones an inline refined return may wrap.
+(def- xan-t18b-scalar-ty-p ((s str)) -> bool
+  (or (equal s "i64") (equal s "int") (equal s "integer") (equal s "fixnum") (equal s "num") (equal s "number")
+      (equal s "f64") (equal s "float") (equal s "bool") (equal s "boolean") (equal s "str") (equal s "string")
+      (equal s "sym") (equal s "symbol")))
+
 ;; Rewrite one `def` form under its parameter types.
 (def- xan-t18b-tw-def (d st)
   (if (not (and (xan-proper-list-p d) (fx>= (xan-proper-list-len d) 4) (xan-proper-list-p (nth 2 d))))
@@ -1723,7 +1739,7 @@
            (rest1 (if has-ret (cddr rest0) rest0))
            (has-cap (and (pairp rest1) (xan-cap-form-p (car rest1)) (pairp (cdr rest1))))
            (body (if has-cap (cdr rest1) rest1))
-           (r (xan-t18b-tw-tails body (xan-t18b-param-env (nth 2 d) (map)) rt st nil nil)))
+           (r (xan-t18b-tw-tails body (xan-t18b-param-env (nth 2 d) (map)) (xan-t18b-want-ret rt) st nil nil)))
       (if (null (at r 0)) r
         (let* ((t1 (if has-cap (cons (car rest1) (at r 1)) (at r 1)))
                (t2 (if has-ret (cons (car rest0) (cons rt t1)) t1)))
