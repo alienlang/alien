@@ -1,8 +1,13 @@
 # Alien Benchmarks & Performance
 
-Head-to-head benchmark charts and auto-updated tables comparing **7 languages** (**Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Node.js**, **Erlang/OTP (BEAM)**, and **Python (CPython)**) across the 4-workload **Mini-Alien** core, **6-Language ACR Concurrency & HTTP/1.1**, **Alien-ML (CPU, NVIDIA A100-80GB, 4xA100 Multi-GPU & Quantized Inference)**, stack suites for **AlienDB**, **AlienWeb** (including TechEmpower-style HTTP+DB), **AlienDW**, and **AlienTouch**, **Workload 5: Lean 4 Formal Verifiability**, and **Agent Token Efficiency & Code Compactness**.
+Head-to-head benchmark charts and auto-updated tables comparing **7 languages**: **Alien (`-O1` / `-O2`)**, **C11 (`gcc -O0` / `-O2`)**, **Rust (`rustc -O0` / `-O`)**, **Go**, **Node.js**, **Erlang/OTP (BEAM)**, and **Python (CPython)**.
 
-> **Related docs:** [README](../README.md) · [Docs Index](README.md) · [Language Guide](language-guide.md) · [Alien-ML Guide](ML-GUIDE.md) · [Concurrency Guide](concurrency-guide.md) · [ACR Runtime](ACR.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmark Methodology](../bench/BENCHMARK.md)
+Covers the 4-workload **Mini-Alien** core, **6-Language ACR Concurrency & HTTP/1.1**, and **Alien-ML** (CPU, NVIDIA A100-80GB, 4xA100 Multi-GPU & Quantized Inference).
+
+Also includes stack suites (**AlienDB**, **AlienWeb** + TechEmpower HTTP+DB, **AlienDW**, **AlienTouch**), **Workload 5: Lean 4 Verifiability**, and **Token Efficiency & Footprint**.
+
+> **Related docs:** [README](../README.md) · [Docs Index](README.md) · [Language Guide](language-guide.md) · [Alien-ML Guide](ML-GUIDE.md) · [Concurrency Guide](concurrency-guide.md)
+> [ACR Runtime](ACR.md) · [API Reference](api-reference.md) · [CLI & Tooling](cli-and-tooling.md) · [Verification & Security](verification-and-security.md) · [Internals & Known Issues](internals.md) · [Benchmark Methodology](../bench/BENCHMARK.md)
 
 ## Table of Contents
 
@@ -28,10 +33,26 @@ Head-to-head benchmark charts and auto-updated tables comparing **7 languages** 
 
 > **Note:** Alien's compiler, optimizer, and runtime are undergoing active, ongoing optimization, so the numbers on this page are a point-in-time snapshot and may continue to improve as optimizations land.
 
-All combined and responsive Light/Dark charts plus all auto-generated tables in Sections 2–7 (including stack charts for AlienDB, AlienWeb, TechEmpower, AlienMVC, AlienDW, AlienOS, and Alien-ML A100 GPU) are generated automatically from all 13 benchmark JSONs ([`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json), [`bench/db/results.json`](../bench/db/results.json), [`bench/web/results.json`](../bench/web/results.json), [`bench/web/techempower/results.json`](../bench/web/techempower/results.json), [`bench/web/mvc/results.json`](../bench/web/mvc/results.json), [`bench/dw/results.json`](../bench/dw/results.json), [`bench/alien_os/results.json`](../bench/alien_os/results.json), [`bench/alien_os/kvm_md_results.json`](../bench/alien_os/kvm_md_results.json), [`bench/alien_os/density_results.json`](../bench/alien_os/density_results.json), and [`bench/verify/verif_results.json`](../bench/verify/verif_results.json)) by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln) (pure Alien, zero Python; 130 managed outputs: 12 combined SVGs, 114 responsive Light/Dark per-panel SVGs, plus 4 Markdown files).
+All combined and responsive Light/Dark charts plus auto-generated tables in Sections 2–7 (including AlienDB, AlienWeb, TechEmpower, AlienMVC, AlienDW, AlienOS, and Alien-ML A100 GPU) are built by [`tools/scripts/update-bench-docs.aln`](../tools/scripts/update-bench-docs.aln).
 
-- **Bit-for-bit output parity**: Every execution arm (`Alien -O1`, `Alien -O2`, `C -O0`, `C -O2`, `Rust -O0`, `Rust -O`, `Go`, `Node.js`, `Erlang`, `Python`) implements the exact same Mini-Alien parser, static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and dynamic codegen workload, asserted to emit **100% identical stdout**.
-- **No artificial handicaps**: C uses chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`; Rust uses `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`; Go uses native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`; Node.js uses a persistent 32-way HAMT, `node:worker_threads`, and `new Function`; Erlang uses BEAM OTP persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`; Python uses iterative regex parsing, `ProcessPoolExecutor`, and `exec`; Alien uses 1-token defaults with gradual type hints, 32-way HAMT, [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), scoped [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena), and static zero-libc ELF64 emission.
+Pure Alien (zero Python) managing 130 outputs: 12 combined SVGs, 114 responsive Light/Dark per-panel SVGs, and 4 Markdown files:
+
+- **13 source benchmark JSONs**:
+  - Core, concurrency & ML: [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json).
+  - Stack suites: [`bench/db/results.json`](../bench/db/results.json), [`bench/web/results.json`](../bench/web/results.json), [`bench/web/techempower/results.json`](../bench/web/techempower/results.json), [`bench/web/mvc/results.json`](../bench/web/mvc/results.json), [`bench/dw/results.json`](../bench/dw/results.json).
+  - AlienOS: [`bench/alien_os/results.json`](../bench/alien_os/results.json), [`bench/alien_os/kvm_md_results.json`](../bench/alien_os/kvm_md_results.json), [`bench/alien_os/density_results.json`](../bench/alien_os/density_results.json).
+  - Formal verification: [`bench/verify/verif_results.json`](../bench/verify/verif_results.json).
+- **Bit-for-bit output parity**:
+  - Every execution arm (`Alien -O1`, `Alien -O2`, `C -O0`, `C -O2`, `Rust -O0`, `Rust -O`, `Go`, `Node.js`, `Erlang`, `Python`) implements the exact same Mini-Alien parser, static auditor, TCO symbolic evaluator with closures and persistent maps, 4-core parallel batch parser, and dynamic codegen workload.
+  - All 10 arms are asserted to emit **100% identical stdout**.
+- **No artificial handicaps**:
+  - **C**: chunked bump arenas, FNV-1a interning, persistent 32-way HAMT, `pthreads`, and `dlopen`.
+  - **Rust**: `SymInterner`, rerootable persistent `HashMap`, `std::thread::scope`, and `cdylib` + `dlopen`.
+  - **Go**: native slices, `sync.WaitGroup` + `GOMAXPROCS=4`, and `go build -buildmode=plugin`.
+  - **Node.js**: persistent 32-way HAMT, `node:worker_threads`, and `new Function`.
+  - **Erlang**: BEAM OTP persistent maps, `spawn_link` with `+S 4:4`, and `compile:forms` + `code:load_binary`.
+  - **Python**: iterative regex parsing, `ProcessPoolExecutor`, and `exec`.
+  - **Alien**: 1-token defaults with gradual type hints, 32-way HAMT, [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes), scoped [`with-arena`](language-guide.md#scoped-pure-bump-arenas-with-arena), and static zero-libc ELF64 emission.
 - **Full methodology**: See [`bench/BENCHMARK.md`](../bench/BENCHMARK.md) for the measurement protocol and an honest trade-off analysis, and [`bench/SPEC.md`](../bench/SPEC.md) for the exact workload specification.
 
 ---
@@ -40,7 +61,8 @@ All combined and responsive Light/Dark charts plus all auto-generated tables in 
 
 Cold build latency across all 7 languages for the full macro-free Mini-Alien core (see [Section 7](#7-token-efficiency-code--binary-footprint) for per-language LOC and token counts). Alien emits static, zero-libc x86-64 ELF64 binaries directly with no external assembler or linker.
 
-> **Macros:** compile times are measured after macro expansion, which Alien caches by content hash, so the benchmark never rewards hand-unrolled or bloated code; no Mini-Alien implementation defines macros (Alien and every baseline; C keeps only the standard `_POSIX_C_SOURCE` feature-test define and Rust calls only standard-library macros such as `println!`).
+> **Macros:** compile times are measured after macro expansion, which Alien caches by content hash, so the benchmark never rewards hand-unrolled or bloated code.
+> No Mini-Alien implementation defines macros (Alien and every baseline; C keeps only `_POSIX_C_SOURCE` and Rust calls only standard-library macros such as `println!`).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-compile-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-compile-light.svg"><img src="assets/bench/lang-compile-light.svg" alt="Compile Time (ms)" width="390"></picture>
@@ -58,6 +80,13 @@ Steady-state runtime across all 7 languages on the Mini-Alien workloads. The tab
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang-parallel-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang-parallel-light.svg"><img src="assets/bench/lang-parallel-light.svg" alt="Runtime: parallel-batch (ms)" width="390"></picture>
 </p>
 
+<!-- BENCH:STEADY_SUMMARY:START -->
+In runtime comparison on the `2.28M`-node corpus, Alien `-O2` beats `rustc -O` by **2.45x** on `parse-audit` (`133.0` vs `325.8 ms`) and **6.39x** on `parallel-batch` (`26.4` vs `168.3 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.33x** on `eval-symbolic` (`9.3` vs `21.7 ms`), beats Node.js by **2.2x–9.9x**, Erlang/BEAM by **6.5x–17.7x**, and Python by **18.7x–47.1x**, and beats `gcc -O2` (`158.3` / `74.6 ms`), while compiling **11.5x–67.3x faster** than C `-O2` / Rust `-O`, **1.9x** faster than Go (`-O1`), and **11.9x–23.7x** faster than Erlang `erlc`.
+<!-- BENCH:STEADY_SUMMARY:END -->
+
+<details>
+<summary>Full 7-language steady-state runtime table</summary>
+
 <!-- BENCH:STEADY_TABLE:START -->
 | Workload | **Alien `-O2`** | **Alien `-O1`** | C `-O2` | Go (`go1.27.3`) | Rust `-O` | Node.js (v24) | Erlang (BEAM OTP 26) | Python (CPython 3.12) | C `-O0` / Rust `-O0` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -73,17 +102,20 @@ Verified bit-for-bit identical stdout across all 10 execution arms (7 languages)
 - `live-codegen`: `CODEGEN n=20 checksum=13525010`
 <!-- BENCH:STEADY_TABLE:END -->
 
-<!-- BENCH:STEADY_SUMMARY:START -->
-In runtime comparison on the `2.28M`-node corpus, Alien `-O2` beats `rustc -O` by **2.45x** on `parse-audit` (`133.0` vs `325.8 ms`) and **6.39x** on `parallel-batch` (`26.4` vs `168.3 ms`, zero-copy `pmap` + `with-arena`), beats Go by **2.33x** on `eval-symbolic` (`9.3` vs `21.7 ms`), beats Node.js by **2.2x–9.9x**, Erlang/BEAM by **6.5x–17.7x**, and Python by **18.7x–47.1x**, and beats `gcc -O2` (`158.3` / `74.6 ms`), while compiling **11.5x–67.3x faster** than C `-O2` / Rust `-O`, **1.9x** faster than Go (`-O1`), and **11.9x–23.7x** faster than Erlang `erlc`.
-<!-- BENCH:STEADY_SUMMARY:END -->
+</details>
 
-<sup>1</sup> *`live-codegen` methodology note: `live-codegen` is not a like-for-like compiler comparison. Alien runs an in-process W^X JIT (host binary compile time excluded from steady-state; `1-shot` is the single `--jit-aln` invocation), Erlang compiles forms in-VM (`compile:forms` + `code:load_binary`), Node.js uses `new Function`, Python uses `exec`, and C, Rust, and Go fork `cc`/`rustc`/`go build -buildmode=plugin` + `dlopen` to compile the 20 generated functions. The ratio measures dynamic-codegen latency rather than general compiler throughput. Node.js and Python have no separate ahead-of-time compile step (`n/a`).*
+<sup>1</sup> *`live-codegen` methodology note: `live-codegen` measures dynamic-codegen latency rather than general compiler throughput (Node.js and Python have no separate AOT step, `n/a`).*
+
+- *Dynamic arms*: Alien runs an in-process W^X JIT (host compile time excluded from steady-state; `1-shot` is `--jit-aln`); Erlang compiles in-VM (`compile:forms` + `code:load_binary`); Node.js uses `new Function`; Python uses `exec`.
+- *AOT arms*: C, Rust, and Go fork `cc`/`rustc`/`go build -buildmode=plugin` + `dlopen` for the 20 generated functions.
 
 ---
 
 ### Fork/join result handoff
 
-[`pmap_handoff.aln`](../bench/pmap_handoff.aln) times result construction and transfer, excluding validation and process startup. Its arguments are `(kind bytes-per-task batches tasks)`: `0` is a scalar, `1` is a string, `2`–`6` are `i64`, `f64`, `u8`, `i32`, and `f32` packed vectors, and `7` is a nested result. Use a fixed CPU affinity and alternate baseline and candidate runs.
+[`pmap_handoff.aln`](../bench/pmap_handoff.aln) times result construction and transfer, excluding validation and process startup. Use a fixed CPU affinity and alternate baseline and candidate runs.
+
+- **Arguments `(kind bytes-per-task batches tasks)`**: `0` is a scalar, `1` is a string, `2`–`6` are `i64`, `f64`, `u8`, `i32`, and `f32` packed vectors, and `7` is a nested result.
 
 ```sh
 build/alien -O2 --file bench/pmap_handoff.aln --bin /tmp/pmap-handoff
@@ -97,7 +129,11 @@ taskset -c 0-7 /tmp/pmap-retained --call main --args '(131072 400 64)'
 
 The retained join keeps 25,600 results (3.125 GiB of payload) live. The `wire` case keeps the same number of distinct 8 KiB shared binaries live, isolating the hold table from the join's 1 MiB snapshot threshold.
 
-[`pmap_alloc_scaling.aln`](../bench/pmap_alloc_scaling.aln) separates the cost of allocating inside a task from the cost of returning what it allocated. Its arguments are `(mode items lanes rounds)`: mode `0` is pure arithmetic, `1` fills a fresh `lanes`-lane `f64-vec` (2048 lanes is 16 KiB) and returns only its sum, `2` returns the vector itself, and `3` and `4` do the same after a chain of 8 whole-vector ops. It prints the best and total round times in microseconds. Compare one core with eight:
+[`pmap_alloc_scaling.aln`](../bench/pmap_alloc_scaling.aln) separates the cost of allocating inside a task from returning what it allocated, printing best and total round times in microseconds.
+
+- **Arguments `(mode items lanes rounds)`**: `0` is pure arithmetic; `1` fills a `lanes`-lane `f64-vec` (2048 lanes = 16 KiB) and returns only its sum; `2` returns the vector itself; `3` and `4` do the same after a chain of 8 whole-vector ops.
+
+Compare one core with eight:
 
 ```sh
 build/alien -O2 --file bench/pmap_alloc_scaling.aln --bin /tmp/pmap-scale
@@ -106,7 +142,11 @@ for cpus in 0 0-7; do
 done
 ```
 
-Task results are packed into per-worker output arenas and the caller copies a large batch of them back in parallel ([Zero-Copy Borrowed Fork-Join Parallelism](internals.md#zero-copy-borrowed-fork-join-parallelism)), so in steady state returning a medium vector makes no system call and retained results scale close to transient ones. Best round time (median of 5 runs) on a 192-vCPU AMD EPYC (Genoa) KVM guest:
+Task results are packed into per-worker output arenas and the caller copies large batches back in parallel ([Zero-Copy Borrowed Fork-Join Parallelism](internals.md#zero-copy-borrowed-fork-join-parallelism)).
+
+In steady state, returning a medium vector makes no system call and retained results scale close to transient ones.
+
+Best round time (median of 5 runs) on a 192-vCPU AMD EPYC (Genoa) KVM guest:
 
 | Workload (`mode items lanes`) | 1 core | 8 cores | Speedup |
 |---|---|---|---|
@@ -119,7 +159,9 @@ Task results are packed into per-worker output arenas and the caller copies a la
 
 ## 4. Concurrency Comparison (`--acr`, 6 Languages)
 
-Head-to-head comparison of Alien's opt-in [`--acr`](ACR.md) M:N green-actor runtime (`-O2`, 4 workers) against **Go**, **Erlang/BEAM**, **Node.js**, **C (`pthreads`/`epoll`)**, and **Rust (`std`)**, using standard libraries only with zero external packages and bit-for-bit verified checksums. See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.md), [methodology](../bench/acr/conc_bench/README.md), and [raw JSON results](../bench/acr/conc_bench/results.json).
+Head-to-head comparison of Alien's opt-in [`--acr`](ACR.md) M:N green-actor runtime (`-O2`, 4 workers) against **Go**, **Erlang/BEAM**, **Node.js**, **C (`pthreads`/`epoll`)**, and **Rust (`std`)**, using standard libraries only with zero external packages and bit-for-bit verified checksums.
+
+See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.md), [methodology](../bench/acr/conc_bench/README.md), and [raw JSON results](../bench/acr/conc_bench/results.json).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-1-light.svg"><img src="assets/bench/conc-1-light.svg" alt="Actor Ping-Pong (ns/hop)" width="390"></picture>
@@ -127,6 +169,13 @@ Head-to-head comparison of Alien's opt-in [`--acr`](ACR.md) M:N green-actor runt
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-3-light.svg"><img src="assets/bench/conc-3-light.svg" alt="1,000-Actor Ring (ns/hop)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/conc-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/conc-4-light.svg"><img src="assets/bench/conc-4-light.svg" alt="Actor Churn (us/actor)" width="390"></picture>
 </p>
+
+<!-- BENCH:CONCURRENCY_SUMMARY:START -->
+On `W=4` workers (median of 5 runs, zero external packages, verified identical checksums), Alien ACR (`--acr -O2`) leads `pingpong` at **61.4 ns/hop** (**2.51x** faster than Go, **3.20x** faster than Node.js, **3.62x** faster than Erlang, **139x** faster than C pthreads, and **146x** faster than Rust `std`, at `1.35 MB` VmHWM), delivers **469.6k req/s** on HTTP/1.1 keep-alive (**5.29x** Node.js, **2.75x** Go `net/http`, and **2.47x** Erlang with full actor-per-connection isolation), beats Erlang on both `ring` (`130.9` vs `351.6 ns/hop`, **2.55x** faster than Node.js, **1.39x** faster than Go) and `churn` (`0.51` vs `3.32 us/actor`, **45.9x–74.2x** faster than C/Rust), and scales to `50,000` simultaneously live actors on 4 workers (where C/Rust hit OS-thread limits at `1,000`, while Go, Node.js, and Erlang use `2.79`, `3.65`, and `3.91 KB/actor` vs Alien's `1.59 KB/actor` guarded stacks).
+<!-- BENCH:CONCURRENCY_SUMMARY:END -->
+
+<details>
+<summary>Full 6-language ACR concurrency table</summary>
 
 <!-- BENCH:CONCURRENCY_TABLE:START -->
 | Workload | Metric | **Alien ACR** | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
@@ -141,17 +190,18 @@ Head-to-head comparison of Alien's opt-in [`--acr`](ACR.md) M:N green-actor runt
 Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `b429e9642`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
-> Note: In the median-of-5 `http_ka_varied` sample, Rust's median included a **109,635.3 µs** maximum request latency outlier (see [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md)); Alien led `http_ka` by 2.3% over Rust (`469.6k` vs `459.2k` req/s).
+</details>
 
-<!-- BENCH:CONCURRENCY_SUMMARY:START -->
-On `W=4` workers (median of 5 runs, zero external packages, verified identical checksums), Alien ACR (`--acr -O2`) leads `pingpong` at **61.4 ns/hop** (**2.51x** faster than Go, **3.20x** faster than Node.js, **3.62x** faster than Erlang, **139x** faster than C pthreads, and **146x** faster than Rust `std`, at `1.35 MB` VmHWM), delivers **469.6k req/s** on HTTP/1.1 keep-alive (**5.29x** Node.js, **2.75x** Go `net/http`, and **2.47x** Erlang with full actor-per-connection isolation), beats Erlang on both `ring` (`130.9` vs `351.6 ns/hop`, **2.55x** faster than Node.js, **1.39x** faster than Go) and `churn` (`0.51` vs `3.32 us/actor`, **45.9x–74.2x** faster than C/Rust), and scales to `50,000` simultaneously live actors on 4 workers (where C/Rust hit OS-thread limits at `1,000`, while Go, Node.js, and Erlang use `2.79`, `3.65`, and `3.91 KB/actor` vs Alien's `1.59 KB/actor` guarded stacks).
-<!-- BENCH:CONCURRENCY_SUMMARY:END -->
+> Note: In the median-of-5 `http_ka_varied` sample, Rust's median included a **109,635.3 µs** maximum request latency outlier (see [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md)); Alien led `http_ka` by 2.3% over Rust (`469.6k` vs `459.2k` req/s).
 
 ---
 
 ## 5. Alien-ML Benchmarks (vs. PyTorch & Quantized Inference)
 
-Measured CPU training, fused kernel, and quantized LLM inference benchmarks for Alien-ML (`exp.ml`) compared against PyTorch MKL and across `FP32`/`Q8_0`/`Q8_VNNI`/`Q4_G32` decode modes. Memory figures report two different metrics: Alien-ML `peak_bytes` is the daemon tensor-pool peak, whereas PyTorch reports full-process RSS. See the [Alien-ML User Guide](ML-GUIDE.md), raw results in [`bench/ml/results.json`](../bench/ml/results.json), and runners [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln) and [`bench/ml/bench_infer.aln`](../bench/ml/bench_infer.aln).
+Measured CPU training, fused kernel, and quantized LLM inference benchmarks for Alien-ML (`exp.ml`) compared against PyTorch MKL and across `FP32`/`Q8_0`/`Q8_VNNI`/`Q4_G32` decode modes.
+
+- **Memory metric note**: Alien-ML `peak_bytes` is the daemon tensor-pool peak, whereas PyTorch reports full-process RSS.
+- **Docs & runners**: [Alien-ML User Guide](ML-GUIDE.md), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and [`bench/ml/bench_infer.aln`](../bench/ml/bench_infer.aln).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-1-light.svg"><img src="assets/bench/ml-1-light.svg" alt="Alien-ML vs PyTorch CPU: Core Ops and Training (ms)" width="390"></picture>
@@ -161,6 +211,9 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
 On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked handles), Alien-ML compiles graph plans **2,128x–33,579x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.098 ms` vs `57.0`–`2,938 ms`), runs the MiniGPT training step **2.64x faster** (`1.84` vs `4.85 ms`), runs fused RMSNorm+GELU **1.98x faster** (`0.016` vs `0.032 ms`), and runs `256x256` single GEMM **2.56x faster** (`982` vs `384 GF/s`).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
+
+<details>
+<summary>Full Alien-ML CPU & quantized inference tables</summary>
 
 <!-- BENCH:ML_BENCH_TABLE:START -->
 #### Alien-ML vs. PyTorch (`2.15.0+cpu`) (CPU Training, Fusion & Graph Compilation)
@@ -194,6 +247,8 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, `0` leaked hand
 *Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `a7fe4640b`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
 <!-- BENCH:ML_BENCH_TABLE:END -->
 
+</details>
+
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-inf-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-inf-1-light.svg"><img src="assets/bench/ml-inf-1-light.svg" alt="Alien-ML Quantized Decode by Mode" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml-inf-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml-inf-2-light.svg"><img src="assets/bench/ml-inf-2-light.svg" alt="Alien-ML Quantized Weights, Prefix Cache and CoW Fork" width="390"></picture>
@@ -205,12 +260,17 @@ On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` l
 
 ### 5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard
 
-Measured on `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per arm, median with `[min, max]` interval overlap / `<3%` tie rule; raw JSON: [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json), commit `0b7d1a09`) against PyTorch `2.17.0a0` `gpt-fast` (`torch.compile` + explicit CUDA Graphs + Triton `3.8.0` + FlashAttn-2 + cuBLAS `13.5.1`).
+Measured on `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent processes per arm, median with `[min, max]` interval overlap / `<3%` tie rule; raw JSON: [`bench/ml/results_a100_infer.json`](../bench/ml/results_a100_infer.json), commit `0b7d1a09`).
+
+Baseline: PyTorch `2.17.0a0` `gpt-fast` (`torch.compile` + explicit CUDA Graphs + Triton `3.8.0` + FlashAttn-2 + cuBLAS `13.5.1`).
 
 - **Overall 60-cell scorecard**: **53 Alien wins / 7 ties / 0 PyTorch wins** (flipped from pre-campaign `17 / 14 / 29`).
 - **By phase**: Decode **35 / 1 / 0**, Prefill **18 / 6 / 0**.
 - **By precision**: `W8A16` **15 / 0 / 0** (clean sweep), `W4A16` **15 / 0 / 0** (clean sweep), `BF16` **13 / 2 / 0**, strict IEEE `FP32` **10 / 5 / 0**.
 - **Correctness & memory**: **7/7** numerical parity cases PASS (`f32`/`bf16`/`w8a16`/`w4a16` on `1B`, `f32`/`bf16` on `3B`, `bf16` on `8B`, all non-tie top-1 exact, `active_handles == 0` across all 3 runs).
+
+<details>
+<summary>Full 60-cell NVIDIA A100-80GB Llama-3 inference table</summary>
 
 | Model & Precision | Prefill `S=128` (ms) | Prefill `S=512` (ms) | Decode `B=1` (ms/tok) | Decode `B=8` (ms/step) | Decode `B=32` (ms/step) |
 |---|---:|---:|---:|---:|---:|
@@ -227,7 +287,12 @@ Measured on `NVIDIA A100-SXM4-80GB` (`sm_80`, TF32 disabled, 3 independent proce
 | **Llama-3 8B `W4A16`** | **24.66** vs 99.94 (**4.05x**) | **93.22** vs 389.82 (**4.18x**) | **4.88** vs 6.02 (**1.24x**) | **7.05** vs 10.16 (**1.44x**) | **10.60** vs 27.63 (**2.61x**) |
 | **Llama-3 8B `FP32`** | 111.61 vs 110.92 (0.99x tie) | 420.89 vs 417.41 (0.99x tie) | **19.92** vs 20.67 (**1.04x**) | **32.67** vs 35.29 (**1.08x**) | **37.07** vs 45.75 (**1.23x**) |
 
-*All 7 inference ties (`1B BF16 S=128`, `1B FP32 S=128`, `3B FP32 S=128/S=512`, `8B BF16 B=8`, `8B FP32 S=128/S=512`) fall within the 3% / overlapping-interval tie band. On single-GPU NVIDIA A100-SXM4 LLM pre-training ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json)), `gpt-f32` (1/8) is a parity-verified win (`128.56 ms`, `1.007x` vs PyTorch 2.17, `1.057x` vs JAX 0.12.1), while all 7 BF16 cells (`gpt-bf16`, `350m-b4`, `350m-b8`, `1b-v32k`, `1b-v128k`, `8b-block`, `8b-4layer`) currently record `parity_failed` on strict 5-step gradient parity (timing-only ratios of `1.080x-1.281x` vs PyTorch / `1.070x-1.184x` vs JAX; BF16 parity remains in progress and no BF16 training wins are claimed here).*
+</details>
+
+- **Tie band**: All 7 inference ties (`1B BF16 S=128`, `1B FP32 S=128`, `3B FP32 S=128/S=512`, `8B BF16 B=8`, `8B FP32 S=128/S=512`) fall within the 3% / overlapping-interval tie band.
+- **Single-GPU A100 LLM pre-training** ([`bench/ml/results_a100_train.json`](../bench/ml/results_a100_train.json)):
+  - `gpt-f32` (1/8) is a parity-verified win (`128.56 ms`, `1.007x` vs PyTorch 2.17, `1.057x` vs JAX 0.12.1).
+  - All 7 BF16 cells (`gpt-bf16`, `350m-b4`, `350m-b8`, `1b-v32k`, `1b-v128k`, `8b-block`, `8b-4layer`) currently record `parity_failed` on strict 5-step gradient parity (timing-only `1.080x-1.281x` vs PyTorch / `1.070x-1.184x` vs JAX; BF16 parity is in progress and no BF16 training wins are claimed here).
 
 ### 5.2 192-vCPU AMD EPYC-Genoa Scale LLM Inference Scorecard
 
@@ -236,6 +301,9 @@ Measured on a 192-vCPU AMD EPYC-Genoa CPU host across Llama-3.2 `1B` and `3B` at
 - **Overall 144-cell same-precision scorecard**: **140 / 144 Alien wins (`97.2%`)** against PyTorch oneDNN and `torch.compile`.
 - **100% clean sweeps**: All `BF16` cells (`40/40`), all `Q8_VNNI` cells (`24/24`), all `Q4_G32` cells (`16/16`), and all `B=4` continuous-batching cells (`32/32`).
 
+<details>
+<summary>Full 192-vCPU AMD EPYC-Genoa scale LLM inference table</summary>
+
 | Preset | `BF16` B=1 TTFT / TPOT (Alien vs strongest PT arm) | `Q8_VNNI` B=1 TTFT / TPOT (Alien vs PT `int8_onednn_head`) | `Q4_G32` B=1 TTFT / TPOT | `B=4` Continuous Batch `BF16` / `INT8` (tok/s, Alien vs PT best) |
 |---|---|---|---|---|
 | **1B 8T** | **36.24 / 20.05 ms** vs 66.45 oneDNN (**1.83x**) / 22.58 oneDNN (**1.13x**) | **32.31 / 21.27 ms** vs 48.20 / 24.04 ms | **31.04 / 16.88 ms** (59.2 tok/s) | **179.1** vs 92.8 (**1.93x**) / **181.4** vs 136.9 (**1.33x**) |
@@ -243,11 +311,25 @@ Measured on a 192-vCPU AMD EPYC-Genoa CPU host across Llama-3.2 `1B` and `3B` at
 | **3B 8T** | **89.84 / 38.18 ms** vs 165.22 compile (**1.84x**) / 55.29 oneDNN (**1.45x**) | **64.28 / 30.60 ms** vs 100.60 / 43.33 ms | **67.98 / 33.12 ms** (30.2 tok/s) | **71.1** vs 38.9 (**1.83x**) / **110.6** vs 77.3 (**1.43x**) |
 | **3B 16T** | **58.62 / 35.89 ms** vs 98.67 compile (**1.68x**) / 41.96 eager (**1.17x**) | **48.23 / 29.65 ms** vs 78.77 / 36.82 ms | **42.44 / 22.43 ms** (44.6 tok/s) | **97.6** vs 56.2 (**1.74x**) / **125.5** vs 97.9 (**1.28x**) |
 
-*Honest accounting of the 4 remaining losses out of 144 cells: (1) `3B 8T B=1 q8_0` (FP32-activation) TTFT (`167.48` vs `139.94 ms` PyTorch `int8`, `+19.7%`), where Alien `q8_vnni` runs `64.28 ms` (**2.18x** faster than PyTorch `int8` and **1.57x** faster than `int8_onednn_head`); (2) `3B 16T B=1 fp32` TPOT (`83.46` vs `81.39 ms` `fp32_onednn`, `+2.5%`); (3) `3B 16T` continuous-batch `B=1 fp32` step (`76.36` vs `72.17 ms`, `+5.8%`); and (4) `1B 16T` continuous-batch `B=1 fp32` step (`32.57` vs `28.87 ms`, `+12.8%` step latency / `-11.3%` throughput). Note: `q8_0` is scored against same-precision PyTorch `int8`.*
+</details>
+
+*Honest accounting of the 4 remaining losses out of 144 cells (`q8_0` is scored against same-precision PyTorch `int8`):*
+
+- **`3B 8T B=1 q8_0` (FP32-activation) TTFT**: `167.48` vs `139.94 ms` PyTorch `int8` (`+19.7%`); Alien `q8_vnni` runs `64.28 ms` (**2.18x** faster than PyTorch `int8` and **1.57x** faster than `int8_onednn_head`).
+- **`3B 16T B=1 fp32` TPOT**: `83.46` vs `81.39 ms` `fp32_onednn` (`+2.5%`).
+- **`3B 16T` continuous-batch `B=1 fp32` step**: `76.36` vs `72.17 ms` (`+5.8%`).
+- **`1B 16T` continuous-batch `B=1 fp32` step**: `32.57` vs `28.87 ms` (`+12.8%` step latency / `-11.3%` throughput).
 
 ### 5.3 Multi-GPU (4xA100-40GB PCIe) Collectives, TP2/TP4, DP4 FSDP & Zero-Copy DLPack Offload
 
 Measured on `4x NVIDIA A100-SXM4-40GB` over PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs, PyTorch `2.17.0a0` with CUDA Graphs + `symm_mem` `one_shot_all_reduce` + matched `NCCL_P2P_LEVEL`, `active_handles == 0`; raw JSON: [`bench/ml/results_a100_multigpu.json`](../bench/ml/results_a100_multigpu.json)).
+
+- **Small-message `BF16` AllReduce (`<= 512 KB`)**: P2P IPC (`W=2`) runs **1.16x–1.36x** faster than PyTorch `symm_mem` (up to **3.71x** vs NCCL); Host-SHM DDIO (`W=4`) runs **1.15x–3.19x** faster than `symm_mem` and **2.94x–8.59x** faster than NCCL.
+- **Tensor Parallel & Overlapped `DP4` FSDP**: Llama-3 8B `TP2` wins all 5 cells (**1.07x–1.21x**); `TP4` wins all 5 cells (**1.05x–3.70x**); 16L 1B `DP4` FSDP runs `1,081.08` vs `1,086.01 ms` (**1.005x**, full-math parity).
+- **Zero-Copy DLPack CPU Offload (`8` threads, 0 copies)**: Reward scoring `1.66x`/`8.23x`, batched TBE `1.07x`–`1.18x`, ANN Top-K `1.52x` Flat / `4.02x` HNSW, fused RMSNorm+SwiGLU `2.16x` compile / `3.01x` eager.
+
+<details>
+<summary>Full 4xA100-40GB multi-GPU collectives, TP/FSDP & DLPack offload table</summary>
 
 | Workload | Configuration | **Alien-ML** | PyTorch (`2.17.0a0`) | Speedup | Notes |
 |---|---|---:|---:|---:|---|
@@ -263,7 +345,11 @@ Measured on `4x NVIDIA A100-SXM4-40GB` over PCIe Gen4 x16 (`PHB`, `BF16`, 3 runs
 | **DLPack CPU: ANN Top-K** | `N=50000, D=128, Q=32, K=10` | **1.778 ms** (Flat) / **0.672 ms** (HNSW) | 2.702 ms (PyTorch exact) | **1.52x** / **4.02x** | `0.0` score diff (Flat), `0.9875` recall@10 (HNSW) |
 | **DLPack CPU: RMSNorm+SwiGLU** | `[256,2048]` fused `BATCH_INLINE` | **0.215 ms** | 0.464 ms (`compile`) / 0.649 ms (eager) | **2.16x** / **3.01x** | `2e-6` max abs diff, `0` leaked handles |
 
-*Honest note on large NCCL buffers (`> 512 KB`, i.e., `1 MB`, `16 MB`, `64 MB`): both Alien and PyTorch dispatch to NCCL and track closely (`0.963x-1.064x`; Alien leads 5, ties 2, PyTorch leads 11 out of 18 cells), with PyTorch holding a `<4%` edge on several large NCCL sizes (`11/18` cells; largest delta: `W=4` `1 MB` ReduceScatter at `606.93` vs `584.49 us`, `0.963x`, and `W=4` `1 MB`/`16 MB`/`64 MB` AllReduce at `0.978x-0.984x`).*
+</details>
+
+*Honest note on large NCCL buffers (`> 512 KB`: `1 MB`, `16 MB`, `64 MB`):* both Alien and PyTorch dispatch to NCCL and track closely (`0.963x-1.064x`; Alien leads 5, ties 2, PyTorch leads 11 out of 18 cells).
+
+- PyTorch holds a `<4%` edge on several large NCCL sizes (`11/18` cells; largest delta: `W=4` `1 MB` ReduceScatter at `606.93` vs `584.49 us`, `0.963x`, and `W=4` `1 MB`/`16 MB`/`64 MB` AllReduce at `0.978x-0.984x`).
 
 ### Stack Charts: NVIDIA A100 GPU, AlienDB, AlienWeb & AlienDW
 
@@ -303,9 +389,22 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-4-light.svg"><img src="assets/bench/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
 </p>
 
-- **AlienTouch Live iOS 26.2 & Android 15 Iteration Suite**: 60 FPS live captures comparing 1-line hot reload (`25.9 ms` iOS / `25.6 ms` Android vs `2.79 s` `swiftc` / `5.98 s` Android SDK), 10K scroll, and touch-to-frame latency in [`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json), the [combined side-by-side capture GIF](assets/touch-iteration-combined.gif), and [AlienTouch §10](EXP-TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
-- **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite**: `/json`, `/db`, `/queries?queries=20`, `/fortunes`, and `/updates?queries=20` across AlienWeb + AlienDB, Go, Bun, Node.js, and Python + SQLite in [`bench/web/techempower/README.md`](../bench/web/techempower/README.md) and [`docs/assets/alienweb-benchmarks.svg`](assets/alienweb-benchmarks.svg).
-- **AlienOS (IPC, Layer-0, Bare-Metal `/dev/kvm` Ring-0 & Multi-Domain MMU, K4 1,000-Domain Density & KVM Cold Boot)**: Pinned IPC (`142.0 ns` vs Go `373.3 ns`, `2.63x`), 4-CPU fan-out (`10.10M` vs `6.81M` req/s, `1.48x`), supervised recovery (`3.65 us`), Layer-0 controls beating GCC `-O3` (`ring` `-9.1%`, `frame` `-4.6%`), hardware `/dev/kvm` Ring-3 -> Ring-0 `SYSCALL`/`SYSRET` benchmarks (matches/beats bare-metal C `-O3` on 5/5 functional syscalls: `pte_map` 11% faster, `ipc_send_recv` 4% faster, `frame_alloc_free` & `cap_mint_check_revoke` beat C), K3 multi-domain hardware-MMU `/dev/kvm` microkernel (`353.6 cyc` CR3+PCID IPC = `0.99x` C / `10.1x` Linux `pipe2`, `#PF` demand paging `4.8x` Linux / `1.00x` C, fault+respawn `106x` Linux, polled SMP IPC `4.3%` faster than C `-O3`), K4 1,000-domain density (`1.18 ms` L2 = `118x` Linux, `2.34 MiB` PSS), 4-stage closed-loop RPC (`2.66M` L2 / `262.9K` L1 KVM vs `32.0K` req/s Linux), 100-fault recovery storm (`1.14 ms` L2 / `1.97 ms` L1 KVM vs `30.8 ms` Linux), and `865 us` warm / `2.57 ms` cold KVM boot in [`bench/alien_os/README.md`](../bench/alien_os/README.md) ([`results.json`](../bench/alien_os/results.json)), [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md) ([`kvm_results.json`](../bench/alien_os/kvm_results.json)), [`bench/alien_os/kvm_md/README.md`](../bench/alien_os/kvm_md/README.md) ([`kvm_md_results.json`](../bench/alien_os/kvm_md_results.json)), [`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md) ([`density_results.json`](../bench/alien_os/density_results.json)), and [`docs/ALIEN-OS-BOOT.md`](ALIEN-OS-BOOT.md) ([`boot_results.json`](../examples/alien_os/boot_x64/boot_results.json)):
+- **AlienTouch Live iOS 26.2 & Android 15 Iteration Suite**:
+  - 60 FPS live captures comparing 1-line hot reload (`25.9 ms` iOS / `25.6 ms` Android vs `2.79 s` `swiftc` / `5.98 s` Android SDK), 10K scroll, and touch-to-frame latency.
+  - Raw timings: [`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json).
+  - Visuals & docs: [combined side-by-side capture GIF](assets/touch-iteration-combined.gif), [AlienTouch §10](EXP-TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
+- **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite**:
+  - `/json`, `/db`, `/queries?queries=20`, `/fortunes`, and `/updates?queries=20` across AlienWeb + AlienDB, Go, Bun, Node.js, and Python + SQLite.
+  - See [`bench/web/techempower/README.md`](../bench/web/techempower/README.md) and [`docs/assets/alienweb-benchmarks.svg`](assets/alienweb-benchmarks.svg).
+- **AlienOS (IPC, Layer-0, Bare-Metal `/dev/kvm` Ring-0 & Multi-Domain MMU, K4 1,000-Domain Density & KVM Cold Boot)**:
+  - **IPC & Layer-0**: Pinned IPC (`142.0 ns` vs Go `373.3 ns`, `2.63x`), 4-CPU fan-out (`10.10M` vs `6.81M` req/s, `1.48x`), supervised recovery (`3.65 us`), Layer-0 controls beating GCC `-O3` (`ring` `-9.1%`, `frame` `-4.6%`).
+  - **Bare-metal `/dev/kvm` Ring-3 -> Ring-0 `SYSCALL`/`SYSRET`**: matches/beats bare-metal C `-O3` on 5/5 functional syscalls (`pte_map` 11% faster, `ipc_send_recv` 4% faster, `frame_alloc_free` & `cap_mint_check_revoke` beat C).
+  - **K3 multi-domain hardware-MMU `/dev/kvm` microkernel**: `353.6 cyc` CR3+PCID IPC (`0.99x` C / `10.1x` Linux `pipe2`), `#PF` demand paging (`4.8x` Linux / `1.00x` C), fault+respawn (`106x` Linux), polled SMP IPC (`4.3%` faster than C `-O3`).
+  - **K4 1,000-domain density & KVM boot**: `1.18 ms` L2 (`118x` Linux, `2.34 MiB` PSS), 4-stage closed-loop RPC (`2.66M` L2 / `262.9K` L1 KVM vs `32.0K` req/s Linux), 100-fault recovery storm (`1.14 ms` L2 / `1.97 ms` L1 KVM vs `30.8 ms` Linux), `865 us` warm / `2.57 ms` cold KVM boot.
+  - **IPC & KVM reports**: [`bench/alien_os/README.md`](../bench/alien_os/README.md) ([`results.json`](../bench/alien_os/results.json)), [`bench/alien_os/kvm/README.md`](../bench/alien_os/kvm/README.md) ([`kvm_results.json`](../bench/alien_os/kvm_results.json)).
+  - **Multi-domain report**: [`bench/alien_os/kvm_md/README.md`](../bench/alien_os/kvm_md/README.md) ([`kvm_md_results.json`](../bench/alien_os/kvm_md_results.json)).
+  - **Density report**: [`bench/alien_os/density/README.md`](../bench/alien_os/density/README.md) ([`density_results.json`](../bench/alien_os/density_results.json)).
+  - **KVM boot report**: [`docs/ALIEN-OS-BOOT.md`](ALIEN-OS-BOOT.md) ([`boot_results.json`](../examples/alien_os/boot_x64/boot_results.json)).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/os-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/os-1-light.svg"><img src="assets/bench/os-1-light.svg" alt="AlienOS: Scheduled IPC Ping-Pong" width="390"></picture>
@@ -332,15 +431,27 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 
 ## 6. Workload 5: Lean 4 Formal Verifiability
 
-**Why measure formal verifiability?** Unit tests only verify sampled inputs; formal verification in a proof assistant like **Lean 4** mathematically proves that invariants (bounds safety, algebraic laws, security rules, termination) hold across **every possible input**, catching subtle corner cases that tests miss and giving AI-generated code an unforgeable correctness gate. This benchmark measures how much friction each language adds when trying to prove real code correct.
+**Why measure formal verifiability?** Unit tests only verify sampled inputs; formal verification in **Lean 4** mathematically proves invariants (bounds safety, algebraic laws, security rules, termination) across **every possible input**.
 
-Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` blocks, no signed-overflow UB, plus managed GC) let [`build/alien-lean`](../tools/xa_lean.aln) mechanically extract unmodified Alien source directly into kernel-checked **Lean 4** (`0 sorry`, `0 sorryAx`), eliminating the manual heap, aliasing, framing, and `int64_t` overflow hypotheses required to verify C11 code and avoiding the static mutation/pointer/unsafe/FFI hazards found in Erlang, Node.js, Python, Rust, Go, and C11. Browse concrete extracted proofs in [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean) (13 auto-proved "freebie" theorems with zero handwritten Lean) and [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) (8 universal theorems over [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean)), or see [Why Formal Verification & Example Workflows](verification-and-security.md#why-formal-verification-and-why-lean-4).
+This benchmark measures how much friction each language adds when proving real code correct.
+
+Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` blocks, no signed-overflow UB, plus managed GC) let [`build/alien-lean`](../tools/xa_lean.aln) mechanically extract unmodified Alien source directly into kernel-checked **Lean 4** (`0 sorry`, `0 sorryAx`):
+
+- Eliminates the manual heap, aliasing, framing, and `int64_t` overflow hypotheses required to verify C11, and avoids static mutation/pointer/unsafe/FFI hazards found in Erlang, Node.js, Python, Rust, Go, and C11.
+- Concrete proofs: [`bench/verify/contracts_demo.lean`](../bench/verify/contracts_demo.lean) (13 auto-proved "freebie" theorems) and [`bench/verify/alien_proofs.lean`](../bench/verify/alien_proofs.lean) (8 universal theorems over [`bench/verify/alien_extracted.lean`](../bench/verify/alien_extracted.lean)).
+- Guide: [Why Formal Verification & Example Workflows](verification-and-security.md#why-formal-verification-and-why-lean-4).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/verif-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/verif-1-light.svg"><img src="assets/bench/verif-1-light.svg" alt="Formal Verifiability: Handwritten Lean 4 Proof LOC" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/verif-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/verif-2-light.svg"><img src="assets/bench/verif-2-light.svg" alt="Formal Verifiability: Manual Proof Hypotheses" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/verif-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/verif-3-light.svg"><img src="assets/bench/verif-3-light.svg" alt="Formal Verifiability: Static Verification Hazards" width="390"></picture>
 </p>
+
+- **Static audit**: **0** counted hazards in Alien vs `2` (Erlang), `106` (Python), `146` (Rust), `342` (Go), `526` (Node.js), and `968` (C11).
+- **Lean 4.36.0 proof effort**: **103** vs `514` handwritten Lean LOC (**4.99x** less), **1** vs `53` manual hypotheses (**53.0x** fewer), plus **512** kernel-checked theorems in `make verify` (`0 sorry`).
+
+<details>
+<summary>Full 7-language verification-surface & Lean 4 proof tables</summary>
 
 <!-- BENCH:VERIF_TABLE:START -->
 #### Static Verification-Surface Audit (`bench/mini_alien.*`, All 7 Languages)
@@ -374,18 +485,23 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 In addition to the 7 benchmark theorems, `make verify` kernel-checks **512 formal theorems** across 6 compiler/security/GC/actor/macro suites (including **53/53** certified E-graph optimizer laws) with **0 `sorry`** and **0 `sorryAx`**.
 <!-- BENCH:VERIF_TABLE:END -->
 
+</details>
+
 ---
 
 ## 7. Token Efficiency, Code & Binary Footprint
 
 ### 7.1 Agent Token Efficiency & Code Compactness
 
-Pure S-expressions, 1-token polymorphic defaults, GC (eliminating ownership/lifetime boilerplate), and hygienic macros give Alien the lowest estimated LLM token cost, non-comment LOC, code byte size, and gzip entropy across all 7 implementations of `bench/mini_alien.*` ([`bench/mini_alien.aln`](../bench/mini_alien.aln)).
+Pure S-expressions, 1-token polymorphic defaults, GC (eliminating ownership/lifetime boilerplate), and hygienic macros give Alien the lowest estimated LLM token cost, non-comment LOC, code byte size, and gzip entropy across all 7 implementations ([`bench/mini_alien.aln`](../bench/mini_alien.aln)).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/tokens-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/tokens-1-light.svg"><img src="assets/bench/tokens-1-light.svg" alt="Agent Token Efficiency: Est. LLM Tokens" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/tokens-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/tokens-2-light.svg"><img src="assets/bench/tokens-2-light.svg" alt="Agent Token Efficiency: Non-Comment Code LOC" width="390"></picture>
 </p>
+
+<details>
+<summary>Full 7-language token efficiency & code compactness table</summary>
 
 <!-- BENCH:TOKEN_TABLE:START -->
 | Language | Code LOC | Code Bytes | Est. LLM Tokens (`chars/4`) | Lex Tokens | Gzip Entropy | Ratio vs Alien |
@@ -401,6 +517,8 @@ Pure S-expressions, 1-token polymorphic defaults, GC (eliminating ownership/life
 *Comments are stripped before measuring `Code LOC`, `Code Bytes`, `Est. LLM Tokens`, `Lex Tokens`, and `Gzip Entropy`. Note that S-expression parentheses are counted individually in `Lex Tokens` (where Python (`mini_alien.py`) is lowest) while Alien has the fewest non-comment LOC, code bytes, estimated LLM tokens, and compressed gzip entropy across all 7 languages.*
 <!-- BENCH:TOKEN_TABLE:END -->
 
+</details>
+
 ### 7.2 Code & Compiled Binary Footprint
 
 Total source size and compiled binary/bytecode footprint across all 7 languages. Alien emits standalone, fully static zero-libc ELF64 executables that need only the Linux kernel.
@@ -409,6 +527,9 @@ Total source size and compiled binary/bytecode footprint across all 7 languages.
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/code-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/code-1-light.svg"><img src="assets/bench/code-1-light.svg" alt="Source Size: Total LOC and Est. Tokens" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/code-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/code-2-light.svg"><img src="assets/bench/code-2-light.svg" alt="Compiled Binary / Bytecode Footprint" width="390"></picture>
 </p>
+
+<details>
+<summary>Full 7-language compile time, source & binary footprint table</summary>
 
 <!-- BENCH:CODE_TABLE:START -->
 | Arm | Compile (med) | Compile (min) | Binary / Bytecode | Deps / Runtime | Source LOC | Source Bytes | Est. LLM Tokens |
@@ -425,27 +546,45 @@ Total source size and compiled binary/bytecode footprint across all 7 languages.
 | Python (CPython 3.12.16) | n/a | n/a | n/a | CPython 3.12.16 | 1,641 | 52.8 KB | ~13,197 |
 <!-- BENCH:CODE_TABLE:END -->
 
+</details>
+
 ---
 
 ## 8. Additional A/B Harnesses
 
 Interleaved harnesses compare two compiler builds, or Alien against other languages, on focused workloads; each benchmark prints a checksum, digest prefix or certified answer so the results can be compared:
 
-| Harness | Measures | Usage |
-|---|---|---|
-| [`bench/f64_bench_run.aln`](../bench/f64_bench_run.aln) | Ryu `f64` printing, Eisel-Lemire parsing, and shortest round-trips ([`bench/f64_bench.aln`](../bench/f64_bench.aln)) | `bench/f64_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]` |
-| [`bench/hmac_bench_run.aln`](../bench/hmac_bench_run.aln) | SHA-256/HMAC-SHA256 on 64 MiB bulk data and 300,000 small messages ([`bench/hmac_bench.aln`](../bench/hmac_bench.aln)) | `bench/hmac_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]` |
-| [`bench/map_key_prepare.aln`](../bench/map_key_prepare.aln) | One `map-keys` call over keys that share an `n`-node graph | compile it, then run `--call bench-deep --args '(8192)'` |
-| [`bench/sat/run.aln`](../bench/sat/run.aln) | Pure CDCL SAT ([`exp.sat`](../lib/exp/README.md#expsat-sataln)) against C `-O3`, Go, Node.js and Python implementations of the same search (identical conflict, decision and propagation counts) on 21 generated instances (random 3-SAT, pigeonhole, Tseitin, mutilated chessboard, Ramsey, Sudoku, N-Queens, coloring, multiplier miters); every answer is certified before timing ([`bench/sat/README.md`](../bench/sat/README.md)) | `bench/sat/run.aln [--reps N] [--pin CPU] [--quick] [--baseline-rev REV]` |
-| [`bench/sat/differential.aln`](../bench/sat/differential.aln) | `exp.sat` soundness: 1,013 instances at `-O1`, `-O2`, GC64K and AArch64 against the C comparator (optionally ASan+UBSan), the legacy API and a baseline revision, plus hostile DIMACS/DRAT fuzzing | `bench/sat/differential.aln [--count N] [--sanitize] [--baseline-rev REV] [--fuzz N]` |
-| [`bench/strbuf_hoist_bench_run.aln`](../bench/strbuf_hoist_bench_run.aln) | `strbuf-push-byte!` and `strbuf-push-u56!` masking loops into fresh builders and a bulk append, each over 64 MiB of output from 64 KiB or 1 MiB payloads, ending in the consumed-builder `strbuf-to-str` ([`bench/strbuf_hoist_bench.aln`](../bench/strbuf_hoist_bench.aln)); kernel time, `--gc-stats` `ALLOC_BYTES` and (with `perf`) user-mode instructions per arm, checksums cross-checked | `PIN=4 bench/strbuf_hoist_bench_run.aln [--reps N] [--compiler PATH] [--against PATH]` |
-| [`bench/word_bench_run.aln`](../bench/word_bench_run.aln) | One build, not two: a `bytes-u56-at` word scan, a `strbuf-push-u56!` word append and an `fxmulhi` multiply chain against their former idioms and a `gcc -O2` baseline ([`bench/word_bench.aln`](../bench/word_bench.aln), [`bench/word_bench.c`](../bench/word_bench.c)); kernel time only, checksums cross-checked | `PIN=4 bench/word_bench_run.aln [--reps N] [--compiler PATH]` |
+- **[`bench/f64_bench_run.aln`](../bench/f64_bench_run.aln)**:
+  - *Measures*: Ryu `f64` printing, Eisel-Lemire parsing, and shortest round-trips ([`bench/f64_bench.aln`](../bench/f64_bench.aln)).
+  - *Usage*: `bench/f64_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]`
+- **[`bench/hmac_bench_run.aln`](../bench/hmac_bench_run.aln)**:
+  - *Measures*: SHA-256/HMAC-SHA256 on 64 MiB bulk data and 300,000 small messages ([`bench/hmac_bench.aln`](../bench/hmac_bench.aln)).
+  - *Usage*: `bench/hmac_bench_run.aln OLD_COMPILER NEW_COMPILER [RUNS=9]`
+- **[`bench/map_key_prepare.aln`](../bench/map_key_prepare.aln)**:
+  - *Measures*: One `map-keys` call over keys that share an `n`-node graph.
+  - *Usage*: compile it, then run `--call bench-deep --args '(8192)'`
+- **[`bench/sat/run.aln`](../bench/sat/run.aln)**:
+  - *Measures*: Pure CDCL SAT ([`exp.sat`](../lib/exp/README.md#expsat-sataln)) vs C `-O3`, Go, Node.js and Python implementations of the same search (identical conflict, decision and propagation counts) on 21 instances (3-SAT, pigeonhole, Tseitin, chessboard, Ramsey, Sudoku, N-Queens, coloring, multiplier miters).
+  - Every answer is certified before timing ([`bench/sat/README.md`](../bench/sat/README.md)).
+  - *Usage*: `bench/sat/run.aln [--reps N] [--pin CPU] [--quick] [--baseline-rev REV]`
+- **[`bench/sat/differential.aln`](../bench/sat/differential.aln)**:
+  - *Measures*: `exp.sat` soundness across 1,013 instances at `-O1`, `-O2`, GC64K and AArch64 against the C comparator (optionally ASan+UBSan), the legacy API and a baseline revision, plus hostile DIMACS/DRAT fuzzing.
+  - *Usage*: `bench/sat/differential.aln [--count N] [--sanitize] [--baseline-rev REV] [--fuzz N]`
+- **[`bench/strbuf_hoist_bench_run.aln`](../bench/strbuf_hoist_bench_run.aln)**:
+  - *Measures*: `strbuf-push-byte!` and `strbuf-push-u56!` masking loops into fresh builders and a bulk append, each over 64 MiB of output from 64 KiB or 1 MiB payloads, ending in the consumed-builder `strbuf-to-str` ([`bench/strbuf_hoist_bench.aln`](../bench/strbuf_hoist_bench.aln)).
+  - Reports kernel time, `--gc-stats` `ALLOC_BYTES`, and (with `perf`) user-mode instructions per arm; checksums cross-checked.
+  - *Usage*: `PIN=4 bench/strbuf_hoist_bench_run.aln [--reps N] [--compiler PATH] [--against PATH]`
+- **[`bench/word_bench_run.aln`](../bench/word_bench_run.aln)**:
+  - *Measures*: One build comparing `bytes-u56-at` word scan, `strbuf-push-u56!` word append, and `fxmulhi` multiply chain against former idioms and `gcc -O2` ([`bench/word_bench.aln`](../bench/word_bench.aln), [`bench/word_bench.c`](../bench/word_bench.c)); kernel time only, checksums cross-checked.
+  - *Usage*: `PIN=4 bench/word_bench_run.aln [--reps N] [--compiler PATH]`
 
 ---
 
 ## 9. Reproducing & Auto-Updating
 
-Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 130 managed outputs (12 combined SVGs, 114 responsive Light/Dark SVGs, and 4 Markdown files) whenever full results are written (unless `UPDATE_BENCH_DOCS=0`). For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
+Running `make bench`, `./bench/acr/conc_bench/run_conc_bench.sh`, or `make verify` automatically refreshes all 130 managed outputs (12 combined SVGs, 114 responsive Light/Dark SVGs, and 4 Markdown files) whenever full results are written (unless `UPDATE_BENCH_DOCS=0`).
+
+For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
 
 ```bash
 make all                                                               # Build self-hosted compiler + all 15 native tools
@@ -462,4 +601,5 @@ Check whether committed charts and tables match the latest JSON data (pure Alien
 PATH="$PWD/build:$PATH" ./tools/scripts/update-bench-docs.aln --check
 ```
 
-To run [`./bench/run_bench.aln`](../bench/run_bench.aln), [`./bench/acr/conc_bench/run_conc_bench.sh`](../bench/acr/conc_bench/run_conc_bench.sh), [`./bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), or [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) without modifying documentation files, pass `UPDATE_BENCH_DOCS=0`.
+Pass `UPDATE_BENCH_DOCS=0` to run benchmark scripts without modifying docs:
+[`./bench/run_bench.aln`](../bench/run_bench.aln), [`./bench/acr/conc_bench/run_conc_bench.sh`](../bench/acr/conc_bench/run_conc_bench.sh), [`./bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), or [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln).
