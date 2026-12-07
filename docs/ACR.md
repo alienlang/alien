@@ -248,7 +248,7 @@ A separate `strace -f -c` sample of `udp_mshot 16 160 5` counted 11,425 `recvmms
 
 ### Six-language concurrency and HTTP/1.1 benchmark
 
-The [Wave 11 concurrency scorecard](../bench/acr/conc_bench/README.md) on `b429e9642` used `W=4` and normal CPU scheduling. All **180 samples** matched their expected checksums with no failures or skips. At matched actor counts, Alien led ping-pong (**61.42 ns/hop**), ring (**130.91 ns/hop**), 50,000-actor fan-out (**84.06 ms**, **1.59 KiB/actor**), and churn (**0.51 µs/actor**). Alien led repeated-request HTTP/1.1 throughput at **469,619.2 req/s** and reached **427,213.5 req/s** with unique request IDs, behind C `epoll`.
+The [Wave 12B concurrency scorecard](../bench/acr/conc_bench/README.md) on `8a54bab3f` used `W=4` and normal CPU scheduling. All **180 samples** matched their expected checksums with no failures or skips. Alien led all six workloads at matched actor counts: ping-pong (**73.65 ns/hop**), ring (**125.51 ns/hop**, `12,288 KiB` VmHWM), 50,000-actor fan-out (**88.76 ms**, **1.60 KiB/actor**), churn (**0.44 µs/actor**), repeated-request HTTP/1.1 (**671,230.0 req/s**), and unique-request-ID HTTP/1.1 (**580,001.0 req/s**, within ~1% over Rust `574,382.2` and +9.7% over C `epoll` `528,603.4 req/s`).
 
 ### Protocol and actor scale benchmark
 

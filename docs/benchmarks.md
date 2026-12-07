@@ -82,9 +82,9 @@ Steady-state runtime across all 7 languages on the Mini-Alien workloads. The tab
 </p>
 
 <!-- BENCH:STEADY_SUMMARY:START -->
-- **Compiled rivals (`2.28M`-node corpus):** Alien `-O2` beats `rustc -O` by **2.0x–6.4x** (`26.4` vs `168.3 ms` on `parallel-batch`), `gcc -O2` by **1.2x–2.8x**, and Go by **1.1x–3.1x**.
-- **Managed & dynamic rivals:** Beats Node.js by **2.2x–9.9x**, Erlang/BEAM by **6.5x–17.7x**, and Python by **18.7x–47.1x** across steady-state workloads.
-- **Cold compile speed:** Compiles **11.5x–67.3x faster** than C `-O2` / Rust `-O`, **1.9x** faster than Go (`-O1`), and **11.9x–23.7x** faster than Erlang `erlc`.
+- **Compiled rivals (`2.43M`-node corpus):** Alien `-O2` beats `rustc -O` by **2.0x–5.7x** (`25.4` vs `145.5 ms` on `parallel-batch`), `gcc -O2` by **1.2x–2.8x**, and Go by **1.2x–3.2x**.
+- **Managed & dynamic rivals:** Beats Node.js by **2.2x–9.6x**, Erlang/BEAM by **6.5x–17.1x**, and Python by **19.4x–47.6x** across steady-state workloads.
+- **Cold compile speed:** Compiles **8.8x–56.4x faster** than C `-O2` / Rust `-O`, **1.6x** faster than Go (`-O1`), and **9.5x–19.5x** faster than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
 <details>
@@ -93,13 +93,13 @@ Steady-state runtime across all 7 languages on the Mini-Alien workloads. The tab
 <!-- BENCH:STEADY_TABLE:START -->
 | Workload | **Alien `-O2`** | **Alien `-O1`** | C `-O2` | Go (`go1.27.3`) | Rust `-O` | Node.js (v24) | Erlang (BEAM OTP 26) | Python (CPython 3.12) | C `-O0` / Rust `-O0` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `parse-audit` (`2,282,925` nodes) | **132.99 ms** | 208.61 ms | 158.32 ms | 148.99 ms | 325.82 ms | 292.27 ms | 867.89 ms | 2,491.61 ms | 365.5 / 1,152.1 ms |
-| `eval-symbolic` (`50k` TCO + HAMT) | **9.31 ms** | 10.15 ms | 12.63 ms | 21.73 ms | 18.62 ms | 92.55 ms | 164.47 ms | 382.53 ms | 21.8 / 72.8 ms |
-| `parallel-batch` (`72` files, `6,126,716` nodes, 4c) | **26.36 ms** | 32.83 ms | 74.64 ms | 82.85 ms | 168.33 ms | 246.93 ms | 413.52 ms | 1,242.00 ms | 215.9 / 524.2 ms |
-| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | — | **21.67 ms** *(1-shot 34.76)* | 652.43 ms | 6,534.54 ms | 3,153.58 ms | 49.34 ms | 284.40 ms | 132.36 ms | 646.8 / 3,069.7 ms |
+| `parse-audit` (`2,431,450` nodes) | **132.91 ms** | 221.97 ms | 163.61 ms | 159.25 ms | 337.88 ms | 295.81 ms | 869.48 ms | 2,572.27 ms | 374.2 / 1,222.0 ms |
+| `eval-symbolic` (`50k` TCO + HAMT) | **9.36 ms** | 9.97 ms | 12.38 ms | 20.79 ms | 18.46 ms | 90.12 ms | 160.47 ms | 374.72 ms | 22.7 / 73.4 ms |
+| `parallel-batch` (`72` files, `6,126,716` nodes, 4c) | **25.40 ms** | 30.05 ms | 71.06 ms | 81.51 ms | 145.52 ms | 240.22 ms | 408.11 ms | 1,209.46 ms | 201.1 / 492.7 ms |
+| `live-codegen` (`20` fns x `50k`)<sup>1</sup> | — | **22.27 ms** *(1-shot 34.51)* | 660.82 ms | 6,421.55 ms | 3,125.21 ms | 45.71 ms | 278.31 ms | 134.65 ms | 654.3 / 3,009.3 ms |
 
 Verified bit-for-bit identical stdout across all 10 execution arms (7 languages):
-- `parse-audit`: `AUDIT defuns=16257 forms=16360 nodes=2282925 issues=21564`
+- `parse-audit`: `AUDIT defuns=17875 forms=17978 nodes=2431450 issues=22896`
 - `eval-symbolic`: `EVAL (420999161 1700250 (1500 31497000) 156500)`
 - `parallel-batch`: `PAR files=72 defuns=47828 forms=48888 nodes=6126716`
 - `live-codegen`: `CODEGEN n=20 checksum=13525010`
@@ -178,10 +178,10 @@ See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.m
 </p>
 
 <!-- BENCH:CONCURRENCY_SUMMARY:START -->
-- **Ping-pong (`W=4` workers, median of 5 runs, verified checksums):** Leads at **61.4 ns/hop** (**2.51x** Go, **3.20x** Node.js, **3.62x** Erlang, **139x–146x** C/Rust; `1.35 MB` VmHWM).
-- **Ring & actor churn:** `ring` at **130.9 ns/hop** (**1.39x** Go, **2.55x** Node.js, **2.69x** Erlang); `churn` at **0.51 us/actor** (**6.51x** Erlang, **45.9x–74.2x** C/Rust).
-- **HTTP/1.1 keep-alive:** Delivers **469.6k req/s** (**2.75x** Go `net/http`, **2.47x** Erlang, **5.29x** Node.js) with actor-per-connection isolation.
-- **Fanout scale-up:** Scales to `50,000` live actors on 4 workers at `1.59 KB/actor` (vs Go `2.79`, Node.js `3.65`, Erlang `3.91 KB/actor`; C/Rust hit OS-thread limits at `1,000`).
+- **Ping-pong (`W=4` workers, median of 5 runs, verified checksums):** Leads at **73.7 ns/hop** (**2.28x** Go, **2.11x** Node.js, **5.22x** Erlang, **85x–88x** C/Rust; `1.54 MB` VmHWM).
+- **Ring & actor churn:** `ring` at **125.5 ns/hop** (**1.70x** Go, **2.44x** Node.js, **4.65x** Erlang); `churn` at **0.44 us/actor** (**7.73x** Erlang, **50.6x–59.5x** C/Rust).
+- **HTTP/1.1 keep-alive:** Delivers **671.2k req/s** (**3.36x** Go `net/http`, **2.87x** Erlang, **5.35x** Node.js) with actor-per-connection isolation.
+- **Fanout scale-up:** Scales to `50,000` live actors on 4 workers at `1.60 KB/actor` (vs Go `2.80`, Node.js `3.61`, Erlang `4.03 KB/actor`; C/Rust hit OS-thread limits at `1,000`).
 <!-- BENCH:CONCURRENCY_SUMMARY:END -->
 
 <details>
@@ -190,19 +190,19 @@ See the [Concurrency Guide](concurrency-guide.md), [ACR Runtime Reference](ACR.m
 <!-- BENCH:CONCURRENCY_TABLE:START -->
 | Workload | Metric | **Alien ACR** | Go (`go1.27.3`) | Erlang (`OTP-26`) | Node.js (`v24.19.0`) | C (`pthreads`/`epoll`) | Rust (`std`) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| `pingpong` (`100k` rounds / `200k` hops) | ns/hop (wall ms) | **61.42** (12.28 ms) | 154.11 (30.82 ms) | 222.35 (44.47 ms) | 196.56 (39.31 ms) | 8,539.55 (1,707.91 ms) | 8,995.69 (1,799.14 ms) |
-| `ring` (`N=1,000`, `M=100` / `100k` hops) | ns/hop (wall ms) | **130.91** (13.09 ms) | 182.38 (18.24 ms) | 351.60 (35.16 ms) | 333.53 (33.35 ms) | 16,780.43 (1,678.04 ms) | 15,886.08 (1,588.61 ms) |
-| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | **84.06 ms / 79,680 KB** (1.59 KB/act, N=50k) | 103.77 ms / 139,580 KB (2.79 KB/act, N=50k) | 266.26 ms / 195,428 KB (3.91 KB/act, N=50k) | 111.30 ms / 182,648 KB (3.65 KB/act, N=50k) | 51.83 ms / 5,312 KB (5.31 KB/act, N=1k OS-limit) | 61.79 ms / 8,020 KB (8.02 KB/act, N=1k OS-limit) |
-| `churn` (`N=10,000`, `batch=64`) | us/actor (wall ms) | **0.51** (5.10 ms) | 1.10 (10.99 ms) | 3.32 (33.16 ms) | 0.65 (6.53 ms) | 23.42 (234.21 ms) | 37.83 (378.32 ms) |
-| `http_ka` (`64x200` = `12,800` reqs) | req/s (`p50` / `p99` us, server VmHWM) | **469,619.2** (116.6 / 261.6 us, 3,948 KB) | 170,647.8 (286.5 / 1,426.8 us, 14,476 KB) | 189,979.3 (217.8 / 555.8 us, 68,676 KB) | 88,701.2 (440.1 / 2,899.2 us, 354,104 KB) | 351,644.0 (121.2 / 339.0 us, 2,208 KB) | 459,244.8 (81.8 / 252.3 us, 3,476 KB) |
-| `http_ka_varied` (`64x200` = `12,800` reqs, unique `X-Request-Id`) | req/s (`p50` / `p99` us, server VmHWM) | 427,213.5 (139.0 / 285.1 us, 4,488 KB) | 173,363.5 (282.8 / 1,380.4 us, 14,920 KB) | 166,520.3 (296.8 / 587.8 us, 69,652 KB) | 96,252.7 (417.3 / 2,731.5 us, 352,400 KB) | **451,741.5** (110.1 / 311.1 us, 2,236 KB) | 108,615.2 (102.8 / 388.1 us, 3,476 KB) |
+| `pingpong` (`100k` rounds / `200k` hops) | ns/hop (wall ms) | **73.65** (14.73 ms) | 168.22 (33.64 ms) | 384.24 (76.85 ms) | 155.14 (31.03 ms) | 6,266.56 (1,253.31 ms) | 6,446.12 (1,289.22 ms) |
+| `ring` (`N=1,000`, `M=100` / `100k` hops) | ns/hop (wall ms) | **125.51** (12.55 ms) | 213.46 (21.35 ms) | 583.79 (58.38 ms) | 306.55 (30.65 ms) | 13,284.69 (1,328.47 ms) | 14,099.61 (1,409.96 ms) |
+| `fanout` (live barrier + sum `1..N`) | wall ms / VmHWM (`KB/actor`) | **88.76 ms / 79,872 KB** (1.60 KB/act, N=50k) | 104.17 ms / 139,852 KB (2.80 KB/act, N=50k) | 253.31 ms / 201,372 KB (4.03 KB/act, N=50k) | 98.15 ms / 180,336 KB (3.61 KB/act, N=50k) | 40.91 ms / 3,072 KB (3.07 KB/act, N=1k OS-limit) | 55.17 ms / 4,624 KB (4.62 KB/act, N=1k OS-limit) |
+| `churn` (`N=10,000`, `batch=64`) | us/actor (wall ms) | **0.44** (4.43 ms) | 1.02 (10.16 ms) | 3.40 (34.03 ms) | 0.59 (5.89 ms) | 22.25 (222.55 ms) | 26.18 (261.77 ms) |
+| `http_ka` (`64x200` = `12,800` reqs) | req/s (`p50` / `p99` us, server VmHWM) | **671,230.0** (82.6 / 197.8 us, 3,948 KB) | 199,946.2 (239.4 / 1,216.8 us, 14,384 KB) | 233,954.9 (246.6 / 434.8 us, 72,180 KB) | 125,534.4 (310.0 / 1,595.8 us, 349,744 KB) | 597,289.9 (78.3 / 229.2 us, 2,176 KB) | 425,568.1 (65.0 / 240.0 us, 3,392 KB) |
+| `http_ka_varied` (`64x200` = `12,800` reqs, unique `X-Request-Id`) | req/s (`p50` / `p99` us, server VmHWM) | **580,001.0** (86.0 / 209.2 us, 4,040 KB) | 196,708.1 (243.2 / 1,151.2 us, 13,584 KB) | 205,787.7 (252.0 / 509.3 us, 72,832 KB) | 119,387.2 (337.4 / 2,446.1 us, 352,380 KB) | 528,603.4 (76.5 / 232.1 us, 2,152 KB) | 574,382.2 (67.1 / 283.4 us, 3,416 KB) |
 
-Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `b429e9642`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
+Verified bit-for-bit identical checksums across all 6 languages (`W=4` workers, median of 5 runs, stdlib-only with zero external packages, commit `8a54bab3f`): `pingpong=100000`, `ring=100000`, `fanout=1250025000` (`N=50,000`) / `500500` (`N=1,000` OS-limit), `churn=150055000`, `http_ka=39129600`.
 <!-- BENCH:CONCURRENCY_TABLE:END -->
 
 </details>
 
-> Note: In the median-of-5 `http_ka_varied` sample, Rust's median included a **109,635.3 µs** maximum request latency outlier (see [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md)); Alien led `http_ka` by 2.3% over Rust (`469.6k` vs `459.2k` req/s).
+> Note: In the median-of-5 `8a54bab3f` sweep, Alien ACR leads all 6/6 workloads across all 6 languages, including `http_ka` (`671.2k` vs C `597.3k` req/s) and unique-request-ID `http_ka_varied` (`580.0k`, within ~1% over Rust `574.4k` and +9.7% over C `528.6k` req/s; see [`bench/acr/conc_bench/README.md`](../bench/acr/conc_bench/README.md)).
 
 ---
 
@@ -219,9 +219,9 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 </p>
 
 <!-- BENCH:ML_BENCH_SUMMARY:START -->
-- **Graph compile (`AMD EPYC-Genoa Processor`, `8` threads, `0` leaked handles):** Compiles graph plans **2,128x–33,579x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.098 ms` vs `57.0`–`2,938 ms`).
-- **GEMM & fused blocks:** Runs `256x256` GEMM **2.56x faster** (`982` vs `384 GF/s`) and fused RMSNorm+GELU **1.98x faster** (`0.016` vs `0.032 ms`).
-- **Training & KV decode:** Runs MiniGPT training step **2.64x faster** (`1.84` vs `4.85 ms`) and GPT-2 KV decode **2.52x faster** (`0.106` vs `0.266 ms/tok`).
+- **Graph compile (`AMD EPYC-Genoa Processor`, `8` threads, `0` leaked handles):** Compiles graph plans **651x–17,485x faster** than PyTorch `2.15.0+cpu` (`0.027`–`0.093 ms` vs `56.0`–`1,620 ms`).
+- **GEMM & fused blocks:** Runs `256x256` GEMM **2.53x faster** (`1041` vs `411 GF/s`) and fused RMSNorm+GELU **2.36x faster** (`0.014` vs `0.033 ms`).
+- **Training & KV decode:** Runs MiniGPT training step **2.89x faster** (`1.52` vs `4.39 ms`) and GPT-2 KV decode **2.68x faster** (`0.104` vs `0.278 ms/tok`).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
 <details>
@@ -232,15 +232,15 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 
 | Workload | **Alien-ML** | PyTorch (`2.15.0+cpu`) | Comparison | Alien-ML tensor-pool peak | PyTorch process RSS |
 |---|---:|---:|---:|---:|---:|
-| `gemm_f32_256` (single) | **0.034 ms (982 GF/s)** | 0.087 ms (384 GF/s) | **2.56x faster single** | 6.00 MiB | 232.1 MiB |
-| `gemm_f32_256` (batch-8) | **0.204 ms (1319 GF/s)** | 0.504 ms (532 GF/s) | **2.48x faster batch-8** | 6.00 MiB | 232.1 MiB |
-| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.077 ms** | 0.121 ms | **1.57x faster eager** | 0.44 MiB | 411.2 MiB |
-| `fused_rmsnorm_gelu_block` (fused) | **0.016 ms** (29 -> 1 launches) | 0.032 ms | **1.98x faster fused** | 0.44 MiB | 411.2 MiB |
-| `fused_rmsnorm_gelu_block` (graph compile) | **0.087 ms** | 2,938 ms | **33,579x faster** | 0.44 MiB | 411.2 MiB |
-| `cold_compile_plan` (1st) | **0.098 ms** | 867.7 ms | **8,847x faster** | 0 B | 419.3 MiB |
-| `cold_compile_plan` (median) | **0.027 ms** | 57.0 ms | **2,128x faster** | 0 B | 419.3 MiB |
-| `gpt2_kv_decode` (16 tok) | **0.106 ms/tok (9,466 tok/s)** | 0.266 ms/tok (3,757 tok/s) | **2.52x faster** (1.57x vs recompute) | 0.51 MiB | 411.2 MiB |
-| `minigpt_step_small` (64 tok/step) | **1.84 ms (34,865 tok/s)** | 4.85 ms (13,209 tok/s) | **2.64x faster** | 2.63 MiB | 310.7 MiB |
+| `gemm_f32_256` (single) | **0.032 ms (1041 GF/s)** | 0.082 ms (411 GF/s) | **2.53x faster single** | 6.00 MiB | 232.2 MiB |
+| `gemm_f32_256` (batch-8) | **0.210 ms (1279 GF/s)** | 0.456 ms (588 GF/s) | **2.18x faster batch-8** | 6.00 MiB | 232.2 MiB |
+| `fused_rmsnorm_gelu_block` (eager, unfused) | **0.053 ms** | 0.104 ms | **1.96x faster eager** | 0.44 MiB | 399.3 MiB |
+| `fused_rmsnorm_gelu_block` (fused) | **0.014 ms** (29 -> 1 launches) | 0.033 ms | **2.36x faster fused** | 0.44 MiB | 399.3 MiB |
+| `fused_rmsnorm_gelu_block` (graph compile) | **0.093 ms** | 1,620 ms | **17,485x faster** | 0.44 MiB | 399.3 MiB |
+| `cold_compile_plan` (1st) | **0.091 ms** | 59.6 ms | **651x faster** | 0 B | 404.6 MiB |
+| `cold_compile_plan` (median) | **0.027 ms** | 56.0 ms | **2,094x faster** | 0 B | 404.6 MiB |
+| `gpt2_kv_decode` (16 tok) | **0.104 ms/tok (9,646 tok/s)** | 0.278 ms/tok (3,599 tok/s) | **2.68x faster** (1.55x vs recompute) | 0.51 MiB | 399.3 MiB |
+| `minigpt_step_small` (64 tok/step) | **1.52 ms (42,129 tok/s)** | 4.39 ms (14,594 tok/s) | **2.89x faster** | 2.63 MiB | 310.8 MiB |
 
 *Memory note: `Alien-ML tensor-pool peak` measures the daemon tensor-pool allocator peak, while `PyTorch process RSS` measures full-process `ru_maxrss`; they measure different quantities and are not a like-for-like comparison.*
 
@@ -248,15 +248,15 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 
 | Inference Mode / Feature | Metric | Storage / Speedup | Notes |
 |---|---|---:|---|
-| FP32 | 0.15 ms TTFT / 0.04 ms TPOT (27,750 tok/s) | 1,152 KiB (1.00x) | Baseline weights |
-| Q8_0 | 0.14 ms TTFT / 0.03 ms TPOT (35,391 tok/s) | 296 KiB (3.89x) | 74% smaller linear weights |
-| Q8_VNNI | 0.12 ms TTFT / 0.02 ms TPOT (**42,547 tok/s**) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
-| **Q4_G32** | 0.15 ms TTFT / 0.03 ms TPOT (33,332 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
-| **Radix Prefix Cache** (32-tok prefix) | 0.64 ms cold -> **0.08 ms** warm TTFT | **7.58x faster** | 87% lower warm TTFT |
-| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 1.98 ms indep -> **1.18 ms** fork | **1.68x faster** | Copy-on-write KV sharing |
-| Speculative Decode (Q4 draft `k=4` -> FP32) | 1.29 ms vs **0.82 ms** FP32 ref (12 tok) | 0.64x | Exact speculative-decode parity verified |
+| FP32 | 0.15 ms TTFT / 0.04 ms TPOT (27,371 tok/s) | 1,152 KiB (1.00x) | Baseline weights |
+| Q8_0 | 0.15 ms TTFT / 0.03 ms TPOT (34,080 tok/s) | 296 KiB (3.89x) | 74% smaller linear weights |
+| Q8_VNNI | 0.12 ms TTFT / 0.02 ms TPOT (**44,369 tok/s**) | 296 KiB (3.89x) | AVX-512 VNNI int8 path |
+| **Q4_G32** | 0.15 ms TTFT / 0.03 ms TPOT (34,057 tok/s) | **180 KiB (6.40x)** | 84% smaller linear weights |
+| **Radix Prefix Cache** (32-tok prefix) | 0.58 ms cold -> **0.07 ms** warm TTFT | **7.81x faster** | 87% lower warm TTFT |
+| **CoW Fork Rollouts** (4x8 tok, 23 shared) | 1.45 ms indep -> **1.07 ms** fork | **1.36x faster** | Copy-on-write KV sharing |
+| Speculative Decode (Q4 draft `k=4` -> FP32) | 1.28 ms vs **0.74 ms** FP32 ref (12 tok) | 0.58x | Exact speculative-decode parity verified |
 
-*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `a7fe4640b`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
+*Host: `AMD EPYC-Genoa Processor` (`8` threads, median of `20` runs, commit `8a54bab3f`); peak inference tensor pool: `6.94 MiB`; active handles after all benchmarks: `0` (0 leaks).*
 <!-- BENCH:ML_BENCH_TABLE:END -->
 
 </details>
@@ -267,7 +267,7 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 </p>
 
 <!-- BENCH:ML_INFER_SUMMARY:START -->
-On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **7.58x** with radix prefix caching (`0.08` vs `0.64 ms`), and speeds up CoW fork rollouts by **1.68x** (`1.18` vs `1.98 ms`).
+On `AMD EPYC-Genoa Processor` (`8` threads, median of `5` trials per mode, `0` leaked handles), in quantized inference (Alien-only settings), Alien-ML shrinks linear weights by **6.4x** with `Q4_G32` (`180 KiB` vs `1,152 KiB`), accelerates warm TTFT by **7.81x** with radix prefix caching (`0.07` vs `0.58 ms`), and speeds up CoW fork rollouts by **1.36x** (`1.07` vs `1.45 ms`).
 <!-- BENCH:ML_INFER_SUMMARY:END -->
 
 ### 5.1 NVIDIA A100-80GB 60-Cell Llama-3 Inference Scorecard
@@ -482,7 +482,7 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 | **Total counted hazards** | **0** | 2 | 106 | 146 | 342 | 526 | 968 |
 | GC managed | **YES** | YES | YES | no | YES | YES | no |
 | Compiler pure enforcement | **YES** | no | no | no | no | no | no |
-| Direct 1-to-1 Lean 4 extraction | **YES (`3.42 ms`)** | no | no | no *(Charon/Aeneas)* | no | no | no *(CompCert/VST)* |
+| Direct 1-to-1 Lean 4 extraction | **YES (`3.59 ms`)** | no | no | no *(Charon/Aeneas)* | no | no | no *(CompCert/VST)* |
 
 *\*C11 has no safe/unsafe boundary; raw pointers and undefined behavior apply throughout.*
 
@@ -490,9 +490,9 @@ Pure-by-default semantics (no mutable globals, no pointer aliasing, no `unsafe` 
 
 | Lean 4.36.0 Metric | **Alien** | C11 Machine Model | Ratio (C11 / Alien) |
 |---|---:|---:|---:|
-| Mechanical AST -> Lean 4 extraction | **3.42 ms** *(1,381 LOC auto)* | manual | automated |
+| Mechanical AST -> Lean 4 extraction | **3.59 ms** *(1,992 LOC auto)* | manual | automated |
 | Handwritten Lean 4 proof/model LOC | **103 LOC** *(77 code LOC)* | 514 LOC *(423 code LOC)* | **4.99x** *(5.49x code)* |
-| Total Lean LOC (auto + handwritten) | 1,484 LOC | 514 LOC | 0.35x |
+| Total Lean LOC (auto + handwritten) | 2,095 LOC | 514 LOC | 0.25x |
 | Side-condition hypotheses (7 thms) | **1** *(`k1 != k2` only)* | 53 *(ptr/alias/frame/UB)* | **53.0x** |
 | Kernel result (`#print axioms`) | **7/7 PASS (+1 cor.) (`0 sorry`)** | 7/7 PASS (`0 sorry`) | exact parity |
 
@@ -548,14 +548,14 @@ Total source size and compiled binary/bytecode footprint across all 7 languages.
 <!-- BENCH:CODE_TABLE:START -->
 | Arm | Compile (med) | Compile (min) | Binary / Bytecode | Deps / Runtime | Source LOC | Source Bytes | Est. LLM Tokens |
 |---|---:|---:|---:|---|---:|---:|---:|
-| **Alien (`-O1`)** | **35.55 ms** | 34.71 ms | **354.7 KB** | **static (0 libc)** | **1,318** | **51.9 KB** | **~12,968** |
-| **Alien (`-O2`)** | **70.76 ms** | 66.27 ms | **384.5 KB** | **static (0 libc)** | **1,318** | **51.9 KB** | **~12,968** |
-| Go (`go1.27.3`) | 69.23 ms | 61.09 ms | 5.65 MB | dynamic (1 libs) | 3,182 | 76.1 KB | ~19,025 |
-| Erlang (`erlc`, BEAM OTP 26) | 844.27 ms | 837.86 ms | 38.0 KB | BEAM OTP 26 | 1,642 | 65.3 KB | ~16,336 |
-| C11 (`gcc -O0`) | 158.21 ms | 157.29 ms | 71.9 KB | dynamic (1 libs) | 2,839 | 94.2 KB | ~23,562 |
-| C11 (`gcc -O2`) | 816.09 ms | 788.32 ms | 65.7 KB | dynamic (1 libs) | 2,839 | 94.2 KB | ~23,562 |
-| Rust (`rustc -O0`) | 528.48 ms | 523.10 ms | 11.22 MB | dynamic (2 libs) | 2,458 | 90.3 KB | ~22,587 |
-| Rust (`rustc -O`) | 2,392.62 ms | 2,384.57 ms | 10.78 MB | dynamic (2 libs) | 2,458 | 90.3 KB | ~22,587 |
+| **Alien (`-O1`)** | **42.94 ms** | 40.32 ms | **354.7 KB** | **static (0 libc)** | **1,318** | **51.9 KB** | **~12,968** |
+| **Alien (`-O2`)** | **87.64 ms** | 84.56 ms | **384.5 KB** | **static (0 libc)** | **1,318** | **51.9 KB** | **~12,968** |
+| Go (`go1.27.3`) | 69.17 ms | 61.22 ms | 5.65 MB | dynamic (1 libs) | 3,182 | 76.1 KB | ~19,025 |
+| Erlang (`erlc`, BEAM OTP 26) | 835.87 ms | 779.81 ms | 38.0 KB | BEAM OTP 26 | 1,642 | 65.3 KB | ~16,336 |
+| C11 (`gcc -O0`) | 166.24 ms | 162.75 ms | 71.9 KB | dynamic (1 libs) | 2,839 | 94.2 KB | ~23,562 |
+| C11 (`gcc -O2`) | 775.31 ms | 755.51 ms | 65.7 KB | dynamic (1 libs) | 2,839 | 94.2 KB | ~23,562 |
+| Rust (`rustc -O0`) | 515.88 ms | 507.86 ms | 11.22 MB | dynamic (2 libs) | 2,458 | 90.3 KB | ~22,587 |
+| Rust (`rustc -O`) | 2,421.28 ms | 2,359.00 ms | 10.78 MB | dynamic (2 libs) | 2,458 | 90.3 KB | ~22,587 |
 | Node.js (v24.19.0) | n/a | n/a | n/a | Node.js v24.19.0 | 1,899 | 72.7 KB | ~18,167 |
 | Python (CPython 3.12.16) | n/a | n/a | n/a | CPython 3.12.16 | 1,641 | 52.8 KB | ~13,197 |
 <!-- BENCH:CODE_TABLE:END -->
@@ -625,7 +625,7 @@ For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`,
 make all                                                               # Build self-hosted compiler + all 15 native tools
 make bench                                                             # Workloads 1-4 across 7 languages (writes bench/results.json + updates charts/docs)
 ./bench/acr/conc_bench/run_conc_bench.sh                               # 6-language ACR concurrency suite (writes bench/acr/conc_bench/results.json + updates charts/docs)
-./bench/ml/run_bench.aln --out-json bench/ml/results.json --with-infer # Alien-ML CPU + quantized inference (writes bench/ml/results.json; updates docs if path resolves to <repo>/bench/ml/results.json)
+./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer # Alien-ML CPU + quantized inference (matched 8-thread CPU run; updates docs if path resolves to <repo>/bench/ml/results.json)
 make verify                                                            # Workload 5 Lean 4 proofs (writes verif_results.json + updates charts/docs)
 make update-bench-docs                                                 # Regenerate all 130 managed outputs (12 combined SVGs + 114 responsive Light/Dark SVGs + 4 Markdown docs)
 ```

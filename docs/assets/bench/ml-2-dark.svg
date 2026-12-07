@@ -6,14 +6,14 @@
   <text x="16.0" y="24.0" font-size="12.5" font-weight="700" fill="#f0f6fc">Alien-ML vs PyTorch: Graph Compile</text>
   <text x="16.0" y="39.0" font-size="10" fill="#94a3b8">Gaps too large to show on a linear chart · Lower is better</text>
   <text x="16.0" y="70.0" font-size="10.2" font-weight="600" fill="#f0f6fc">Cold Plan (1st)</text>
-  <text x="370.0" y="70.0" text-anchor="end" font-size="9.8" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">0.098 ms</tspan> vs <tspan font-weight="500" fill="#fbbf24">867.7 ms</tspan></text>
-  <text x="16.0" y="86.0" font-size="9.0" font-style="italic" fill="#8b949e">Alien-ML 8,847x faster · gap too large to show on a linear chart</text>
+  <text x="370.0" y="70.0" text-anchor="end" font-size="9.8" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">0.091 ms</tspan> vs <tspan font-weight="500" fill="#fbbf24">59.6 ms</tspan></text>
+  <text x="16.0" y="86.0" font-size="9.0" font-style="italic" fill="#8b949e">Alien-ML 651x faster · gap too large to show on a linear chart</text>
   <text x="16.0" y="132.0" font-size="10.2" font-weight="600" fill="#f0f6fc">Cold Plan (median)</text>
-  <text x="370.0" y="132.0" text-anchor="end" font-size="9.8" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">0.027 ms</tspan> vs <tspan font-weight="500" fill="#fbbf24">57.0 ms</tspan></text>
-  <text x="16.0" y="148.0" font-size="9.0" font-style="italic" fill="#8b949e">Alien-ML 2,128x faster · gap too large to show on a linear chart</text>
+  <text x="370.0" y="132.0" text-anchor="end" font-size="9.8" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">0.027 ms</tspan> vs <tspan font-weight="500" fill="#fbbf24">56.0 ms</tspan></text>
+  <text x="16.0" y="148.0" font-size="9.0" font-style="italic" fill="#8b949e">Alien-ML 2,094x faster · gap too large to show on a linear chart</text>
   <text x="16.0" y="194.0" font-size="10.2" font-weight="600" fill="#f0f6fc">Fused Block Compile</text>
-  <text x="370.0" y="194.0" text-anchor="end" font-size="9.8" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">0.087 ms</tspan> vs <tspan font-weight="500" fill="#fbbf24">2,938 ms</tspan></text>
-  <text x="16.0" y="210.0" font-size="9.0" font-style="italic" fill="#8b949e">Alien-ML 33,579x faster · gap too large to show on a linear chart</text>
+  <text x="370.0" y="194.0" text-anchor="end" font-size="9.8" font-weight="500" fill="#94a3b8"><tspan font-weight="700" fill="#2dd4bf">0.093 ms</tspan> vs <tspan font-weight="500" fill="#fbbf24">1,620 ms</tspan></text>
+  <text x="16.0" y="210.0" font-size="9.0" font-style="italic" fill="#8b949e">Alien-ML 17,485x faster · gap too large to show on a linear chart</text>
   <rect x="16.0" y="268.0" width="354.0" height="21" rx="4" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.8"/>
-  <text x="193.0" y="282.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">2,128x–33,579x faster plan compile</text>
+  <text x="193.0" y="282.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#2dd4bf">651x–17,485x faster plan compile</text>
 </svg>
