@@ -454,6 +454,13 @@
     ((< n 1) 1)
     (t n)))
 
+;; Clamp a parallel worker count to the 1..64 range accepted by alien-test --jobs.
+(def xrt-cap64 (n)
+  (cond
+    ((> n 64) 64)
+    ((< n 1) 1)
+    (t n)))
+
 ;; Recognize a supported subcommand before probing the toolchain.
 (def xrt-valid-cmd-p (cmd)
   (or (equal cmd "deps")
@@ -1894,7 +1901,7 @@
   (let* ((repo (get cfg "repo"))
          (wd (if (get cfg "need-cd") repo nil))
          (script-path (get cfg "script-path"))
-         (tj-str (str (xrt-cap16 test-jobs)))
+         (tj-str (str (xrt-cap64 test-jobs)))
          (lj-str (str (xrt-cap16 lean-jobs)))
          (fj-str (str (xrt-cap16 fuzz-jobs)))
          (env-s (list (cons "PATH" script-path)))
