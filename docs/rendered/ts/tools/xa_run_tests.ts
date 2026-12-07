@@ -2682,6 +2682,8 @@ function xrtFmtCheckBenchFiles(): unknown {
   return [
     "bench/ssm/alien_arm.aln",
     "bench/ssm/run.aln",
+    "bench/ecc/alien_arm.aln",
+    "bench/ecc/run.aln",
     "bench/orbital/alien_arm.aln",
     "bench/orbital/run.aln",
     "bench/cas_poly/alien_arm.aln",
@@ -3168,6 +3170,8 @@ function xrtFmtCheckTestFiles(): unknown {
     "tests/exp_wavelet_edge_test.aln",
     "tests/exp_quantum_test.aln",
     "tests/exp_quantum_edge_test.aln",
+    "tests/exp_ecc_coding_test.aln",
+    "tests/exp_ecc_coding_edge_test.aln",
     "tests/exp_nurbs_test.aln",
     "tests/exp_nurbs_edge_test.aln",
     "tests/exp_nurbs_review_test.aln"
@@ -3331,6 +3335,7 @@ function xrtWave1ExpJobsA(repo: unknown, envS: unknown, wd: unknown): unknown {
 function xrtWave1ExpJobsB(repo: unknown, envS: unknown, wd: unknown): unknown {
   return [
     xrtCmdJob("exp-ssm-kalman-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ssm"]), envS, wd, null),
+    xrtCmdJob("exp-ecc-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["ecc"]), envS, wd, null),
     xrtCmdJob("exp-geodesy-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["geodesy"]), envS, wd, null),
     xrtCmdJob("exp-prox-opt-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["prox_opt"]), envS, wd, null),
     xrtCmdJob("exp-survival-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["survival"]), envS, wd, null),
