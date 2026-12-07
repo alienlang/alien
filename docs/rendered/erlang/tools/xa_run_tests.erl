@@ -2909,6 +2909,7 @@ xrt_fmt_check_test_files() ->
         "tests/compiler/p10_phi_clo_sroa_test.aln",
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/multi_target/p10_mt_apple_android_ml_test.aln",
+        "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
@@ -3293,6 +3294,14 @@ xrt_mt_ml_jobs(Cfg) ->
             "p10-mt-apple-android-ml",
             "",
             xrt_aln_script(Repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", nil),
+            Env,
+            Wd,
+            300
+        ),
+        xrt_cmd_job(
+            "p11-mt-gpu-fp16-wasm",
+            "",
+            xrt_aln_script(Repo, "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln", nil),
             Env,
             Wd,
             300
