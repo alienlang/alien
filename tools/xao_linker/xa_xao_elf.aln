@@ -1,4 +1,3 @@
-
 ;;; ============================================================================
 ;;; 5. Native Single-Pass Lisp Signature Scanner + Packed Binary Sig Cache (_sigs_v8.bin)
 ;;; ============================================================================
@@ -135,11 +134,13 @@
 
 ;; Record a parsed defun signature either at file scope or inside the active (module ...) accumulator.
 (def xal-rec-form-def ((kind i64) (name str) (pc i64) (umask i64) (cmask i64) (mst vec) (defuns xal-IntMap) (ldefuns xal-IntMap) (top-ord (list xal-StrIntPair)))
-  (let ((cur-mod (at mst 0))
-        (mst0 (put (put (put mst 7 0) 8 0) 10 0)))
+  (let* ((cur-mod (at mst 0))
+         (bmask (at mst 14))
+         (mst0 (put (put (put (put mst 7 0) 8 0) 10 0) 14 0)))
     (if (fx= (len cur-mod) 0)
-      (xal-rec-defun (vec kind name pc) umask cmask defuns ldefuns top-ord mst0)
-      (let ((nm2 (put (put mst0 2 (cons (vec kind name pc umask cmask) (at mst0 2)))
+      (xal-rec-defun (vec kind name pc) umask cmask defuns ldefuns top-ord
+        (if (fx= kind 1) (put mst0 15 (xal-put-nonzero-mask (at mst0 15) name bmask)) mst0))
+      (let ((nm2 (put (put mst0 2 (cons (vec kind name pc umask cmask bmask) (at mst0 2)))
                       3 (put (at mst0 3) name t))))
         (values defuns ldefuns top-ord nm2)))))
 
@@ -166,8 +167,11 @@
   (let* ((ukeys (map-keys u2))
          (drev1 (if (null ukeys) (at mst 6) (xal-push-mask-decls-loop "!u:" (xal-sort-str-list ukeys) u2 (at mst 6))))
          (ckeys (map-keys c2))
-         (drev2 (if (null ckeys) drev1 (xal-push-mask-decls-loop "!c:" (xal-sort-str-list ckeys) c2 drev1))))
-    (if (null drev2) "" (xal-hash16 (bytes-concat (reverse drev2))))))
+         (drev2 (if (null ckeys) drev1 (xal-push-mask-decls-loop "!c:" (xal-sort-str-list ckeys) c2 drev1)))
+         (b2 (at mst 15))
+         (bkeys (map-keys b2))
+         (drev3 (if (null bkeys) drev2 (xal-push-mask-decls-loop "!b:" (xal-sort-str-list bkeys) b2 drev2))))
+    (if (null drev3) "" (xal-hash16 (bytes-concat (reverse drev3))))))
 
 ;; Check whether the signature scanner state is currently inspecting a defun's return-type or capability header.
 (def xal-scan-in-hdr-p ((hst i64)) -> bool
@@ -301,10 +305,14 @@
     ((fx= depth 0)
      (xal-scan-loop s (fx+ i 1) n 0 nil 0 0 "" 0 defuns ldefuns top-ord refs mst))
     ((and (fx= depth 1) in-mod)
-     (bind (d2 ld2 to2 u2 c2) (xal-finalize-mod-defs-loop cur-mod (at mst 1) (reverse (at mst 2)) defuns ldefuns top-ord (at mst 9) (at mst 11))
-       (let* ((tr2 (xal-flush-mod-refs mst))
-              (nmst (put (put (put (put (put (put (put (put (put (put mst 0 "") 1 (map)) 2 nil) 7 0) 8 0) 9 u2) 10 0) 11 c2) 12 tr2) 13 (map))))
-         (xal-scan-loop s (fx+ i 1) n 0 nil 0 0 "" 0 d2 ld2 to2 refs nmst))))
+     (bind (d2 ld2 to2 u2 c2)
+       (xal-finalize-mod-defs-loop cur-mod (at mst 1) (reverse (at mst 2)) defuns ldefuns top-ord (at mst 9) (at mst 11))
+       (let ((tr2 (xal-flush-mod-refs mst)))
+         (->> (xal-t18c-mod-bor cur-mod (at mst 1) (at mst 2) (at mst 15))
+           (put
+             (put (put (put (put (put (put (put (put (put (put mst 0 "") 1 (map)) 2 nil) 7 0) 8 0) 9 u2) 10 0) 11 c2) 12 tr2) 13 (map))
+             15)
+           (xal-scan-loop s (fx+ i 1) n 0 nil 0 0 "" 0 d2 ld2 to2 refs)))))
     ((and (fx= depth (fx+ bdepth 2)) (fx= hst 16))
      (xal-scan-loop s (fx+ i 1) n (fx- depth 1) nil 3 hkind hname 0 defuns ldefuns top-ord refs (put (put (put mst 7 0) 8 0) 10 0)))
     ((and (fx= depth (fx+ bdepth 3)) (fx= hst 18))
@@ -415,7 +423,7 @@
     ((fx= hst 2)
      (if is-int
        (xal-scan-loop s e n depth nil 0 0 "" 0 defuns ldefuns top-ord nrefs mst-tr)
-       (xal-scan-loop s e n depth nil 3 hkind tok 0 defuns ldefuns top-ord nrefs (put (put (put mst-tr 7 0) 8 0) 10 0))))
+       (xal-scan-loop s e n depth nil 3 hkind tok 0 defuns ldefuns top-ord nrefs (put (put (put (put mst-tr 7 0) 8 0) 10 0) 14 0))))
     ((fx= hst 3)
      (if (and (not (fx= c 124)) (equal tok "nil"))
        (xal-scan-loop s e n depth nil 9 hkind hname 0 defuns ldefuns top-ord nrefs (put (put (put mst-tr 7 0) 8 0) 10 0))
@@ -449,7 +457,8 @@
                                 um0)))
                     (put mst-tr 7 um1)))
                  (t mst-tr))))
-         (xal-scan-loop s e n depth nil 4 hkind hname pc defuns ldefuns top-ord nrefs nmst))))
+         (xal-scan-loop s e n depth nil 4 hkind hname pc defuns ldefuns top-ord nrefs
+           (put nmst 14 (xal-t18c-scan-bor-bit mst-tr (fx- depth bdepth) pc is-sym tok))))))
     ((fx= hst 5)
      (if (and is-sym (not (equal tok "nil")) (not (equal tok "t")))
        (let ((nmst (put (put (put (put (put mst-tr 0 tok) 1 (map)) 2 nil) 5 (put (at mst-tr 5) tok t)) 13 (map))))
@@ -505,13 +514,14 @@
     (if (fx>= i n)
       (if in-mod
         (bind (d2 ld2 to2 u2 c2) (xal-finalize-mod-defs-loop cur-mod (at mst 1) (reverse (at mst 2)) defuns ldefuns top-ord (at mst 9) (at mst 11))
-          (let ((dh16 (xal-finish-scan-decls u2 c2 mst))
-                (tr2 (xal-flush-mod-refs mst)))
-            (vec d2 ld2 (reverse to2) refs (at mst 4) (at mst 5) (at mst 3) dh16 u2 c2 tr2)))
+          (let* ((mstb (put mst 15 (xal-t18c-mod-bor cur-mod (at mst 1) (at mst 2) (at mst 15))))
+                 (dh16 (xal-finish-scan-decls u2 c2 mstb))
+                 (tr2 (xal-flush-mod-refs mst)))
+            (vec d2 ld2 (reverse to2) refs (at mst 4) (at mst 5) (at mst 3) dh16 u2 c2 tr2 (at mstb 15))))
         (let* ((u2 (at mst 9))
                (c2 (at mst 11))
                (dh16 (xal-finish-scan-decls u2 c2 mst)))
-          (vec defuns ldefuns (reverse top-ord) refs (at mst 4) (at mst 5) (at mst 3) dh16 u2 c2 (at mst 12))))
+          (vec defuns ldefuns (reverse top-ord) refs (at mst 4) (at mst 5) (at mst 3) dh16 u2 c2 (at mst 12) (at mst 15))))
       (let ((c (at s i)))
         (cond
           ((or (fx= c 32) (fx= c 10) (fx= c 9) (fx= c 13))
@@ -544,7 +554,7 @@
   (let ((n (len src)))
     (xal-scan-loop
       src (xal-skip-shebang src n) n 0 nil 0 0 "" 0 (map) (map) nil (map)
-      (vec "" (map) nil (map) (map) (map) nil 0 0 (map) 0 (map) (map) (map)))))
+      (vec "" (map) nil (map) (map) (map) nil 0 0 (map) 0 (map) (map) (map) 0 (map)))))
 
 ;; Pack ordered (name . arity) public definitions into binary [u32 slen, name, u32 arity] records.
 (def xal-pack-top-ord-loop ((xs (list xal-StrIntPair)) (acc xal-StrList)) -> str
@@ -584,16 +594,17 @@
         (xal-pack-imports-loop (cdr keys) self-mods acc)
         (xal-pack-imports-loop (cdr keys) self-mods (cons k (cons (bytes-u32 (len k)) acc)))))))
 
-;;; Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
+;;; Compact cached signature summary vec (12 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs, bor-bin):
 ;;; 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+;;; 11:bor-bin (Wave-T18 exported `&` borrow masks)
 ;; Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
-(def xal-sig-scanner-ver () -> str "xsg8-scan-v7")
+(def xal-sig-scanner-ver () -> str "xsg8-scan-v8")
 
 ;; Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries.
 (def xal-sig-entry-hash ((src-hash16 str)) -> str
   (xal-hash16-multi (list (xal-sig-scanner-ver) src-hash16)))
 
-;; Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector.
+;; Scan a source file inside a temporary arena and pack its 12-slot XSG8 cached signature summary vector.
 (def xal-scan-summary ((src str) (sz any) (mt any) (hash16 str)) -> vec
   (with-arena
     (let* ((sig (xal-scan-sigs src))
@@ -613,7 +624,7 @@
            (cbin (xal-pack-ext-cands-loop ref-keys defuns ldefuns mod-raw (at sig 10) nil))
            (pbin (xal-pack-pruned-refs-loop ref-keys defuns ldefuns mod-raw (at sig 10) nil))
            (ibin (xal-pack-imports-loop (xal-sort-str-list (map-keys imports)) self-mods nil)))
-      (vec sz mt (xal-sig-entry-hash hash16) has-std tbin cbin ibin dbin ubin cbin-caps pbin))))
+      (vec sz mt (xal-sig-entry-hash hash16) has-std tbin cbin ibin dbin ubin cbin-caps pbin (xal-pack-u64-map (at sig 11))))))
 
 ;;; Binary Sig Cache (_sigs_v8.bin, magic "XSG8": zero-decode-loop O(1) entry slicing!)
 ;; Serialize sorted signature cache map entries into the XSG8 binary blob.
@@ -633,6 +644,7 @@
            (ubin (at ent 8))
            (cpbin (at ent 9))
            (pbin (at ent 10))
+           (bbin (xal-t18c-sum-bor ent))
            (a1 (cons p (cons (bytes-u32 (len p)) acc))))
       (->> (cons (bytes-u32 hstd) (cons h16 (cons (bytes-u64 mt) (cons (bytes-u64 sz) a1))))
         (cons (bytes-u32 (len tbin)))
@@ -649,6 +661,8 @@
         (cons cpbin)
         (cons (bytes-u32 (len pbin)))
         (cons pbin)
+        (cons (bytes-u32 (len bbin)))
+        (cons bbin)
         (xal-enc-sig-entries (cdr keys) cmap)))))
 
 ;; Atomically write and HMAC-sign the _sigs_v8.bin (XSG8) signature cache file.
@@ -699,10 +713,14 @@
               (pl (xal-read-u32-at buf cp1))
               (p0 (fx+ cp1 4))
               (pbin (xal-read-slice-at buf p0 pl "XSG8 pruned-refs"))
-              (p2 (fx+ p0 pl)))
+              (p2 (fx+ p0 pl))
+              (bl (xal-read-u32-at buf p2))
+              (b0 (fx+ p2 4))
+              (bbin (xal-read-slice-at buf b0 bl "XSG8 borrows"))
+              (b1 (fx+ b0 bl)))
          (xal-dec-sig-entries
-           buf p2 n (fx- rem 1)
-           (put cmap p (vec sz mt h16 hstd tbin cbin ibin dbin ubin cpbin pbin))))))))
+           buf b1 n (fx- rem 1)
+           (put cmap p (vec sz mt h16 hstd tbin cbin ibin dbin ubin cpbin pbin bbin))))))))
 
 ;; Authenticate via HMAC-SHA256 and decode the XSG8 signature cache, returning an empty map on miss.
 (def xal-load-sig-cache ((key str) (cache-path str)) -> xal-VecMap (!fs-ro !try)
@@ -716,7 +734,10 @@
        (let ((cnt (xal-read-u32-at buf 4)))
          (if (or (fx< cnt 0) (fx> cnt 1000000))
            (error "Invalid XSG8 sig cache entry count")
-           (xal-dec-sig-entries buf 8 (len buf) cnt (map))))))))
+           ;; An authentic cache written by an older scanner layout (before the Wave-T18 borrow field) no longer
+           ;; frames: ignore it and rescan, exactly as for a stale entry hash.
+           (let ((r (xa-try (lambda () (xal-dec-sig-entries buf 8 (len buf) cnt (map))))))
+             (if (eq (at r 0) 'ok) (at r 1) (map)))))))))
 
 ;;; Format externs alist
 ;; Format extern signature alist entries (arity plus optional uniqueness and capability masks) as safely quoted S-expression strings.
@@ -729,9 +750,14 @@
            (item (if (pairp v)
                    (let ((ar (car v))
                          (rest (cdr v)))
-                     (if (pairp rest)
-                       (bytes-concat (list "(" nm " " (str ar) " " (str (car rest)) " . " (str (cdr rest)) ")"))
-                       (bytes-concat (list "(" nm " " (str ar) " . " (str rest) ")"))))
+                     (cond
+                       ((and (pairp rest) (pairp (cdr rest)))
+                        (bytes-concat (list "(" nm " " (str ar) " " (str (car rest)) " " (str (car (cdr rest)))
+                                            " . " (str (cdr (cdr rest))) ")")))
+                       ((pairp rest)
+                        (bytes-concat (list "(" nm " " (str ar) " " (str (car rest)) " . " (str (cdr rest)) ")")))
+                       (t
+                        (bytes-concat (list "(" nm " " (str ar) " . " (str rest) ")")))))
                    (bytes-concat (list "(" nm " . " (str v) ")")))))
       (xal-fmt-extern-items (cdr xs) (cons item acc)))))
 
@@ -2438,7 +2464,7 @@
      (xal-let-chain (values nil)
          ((bind-ok (is-a64 arch-err) (xal-detect-arch objs))
           (iobjs (xal-idx-list objs 0 nil))
-          (fail-if (or (xal-check-dup-syms iobjs) (xal-verify-uniq-links iobjs) (xal-verify-cap-links iobjs)))
+          (fail-if (or (xal-check-dup-syms iobjs) (xal-verify-uniq-links iobjs) (xal-verify-borrow-links iobjs) (xal-verify-cap-links iobjs)))
           ;; Pass 1: Layout .text and .data, build compact global sym_va HAMT
           (tlay (xal-p1-layout-text iobjs is-a64 veneer-thresh))
           (fail-if (at tlay 12))

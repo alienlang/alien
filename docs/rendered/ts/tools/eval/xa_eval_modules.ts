@@ -1658,6 +1658,13 @@ export function xaeModRwExpr(expr: unknown, lex: unknown, env: unknown): unknown
         );
       } else if ((al_equal(hn, "recv-match") && al_truthy(xaeModAllProperPairsP(args)))) {
         return cons(hd, xaeModRwMatchCls(args, true, lex, env, null));
+      } else if (((al_equal(hn, "if-some") || al_equal(hn, "when-some")) && pairp(args) && pairp(tail(args)))) {
+        return xaeT18ModRwSome(hd, hn, args, lex, env);
+      } else if (((al_equal(hn, "if-match") || al_equal(hn, "when-match")) &&
+        pairp(args) &&
+        pairp(tail(args)) &&
+        pairp(tail(tail(args))))) {
+        return xaeT18ModRwIfmatch(hd, hn, args, lex, env);
       } else if ((al_equal(hn, "if") ||
         al_equal(hn, "and") ||
         al_equal(hn, "or") ||
@@ -1677,7 +1684,11 @@ export function xaeModRwExpr(expr: unknown, lex: unknown, env: unknown): unknown
         al_equal(hn, "case") ||
         al_equal(hn, "cond") ||
         al_equal(hn, "match") ||
-        al_equal(hn, "recv-match"))) {
+        al_equal(hn, "recv-match") ||
+        al_equal(hn, "if-some") ||
+        al_equal(hn, "when-some") ||
+        al_equal(hn, "if-match") ||
+        al_equal(hn, "when-match"))) {
         return cons(hd, xaeModRwExprs(args, lex, env));
       } else if ((al_equal(hn, "setq") || al_equal(hn, "defvar") || al_equal(hn, "while"))) {
         return xaeRaise(("Pure error: Alien is strictly pure; " + hn + " is not supported"));

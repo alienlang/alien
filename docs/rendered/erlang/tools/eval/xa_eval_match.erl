@@ -8,7 +8,11 @@
 %% variants #(name nfields field-types) in declaration order, " tp" -> every generic struct/data tparam, and for the
 %% alias pass "n:<name>" -> struct/data tparam count, "t:<alias>" -> #(tparams target), " al" -> t when aliases exist.
 xae_smv_table(Forms, Smap) ->
-    xae_smv_table_loop(Forms, Smap, xae_smv_decl_loop(Forms, al_put(#{}, " tp", #{}))).
+    xae_smv_table_loop(
+        Forms,
+        Smap,
+        xae_smv_decl_loop(Forms, al_put(al_put(#{}, " tp", #{}), " smap", Smap))
+    ).
 
 %% Pass 1: records struct/data tparam counts and generic tparams, and top-level type aliases (xa-ta-collect-sd-loop,
 %% xa-ta-collect-aliases); malformed declarations are skipped, their own validation reports them.
@@ -343,26 +347,38 @@ xae_smv_dup_loop(Stk, Seen, Alts, AllowAdt, Tbl, Brcnt, Orsteps, Steps) ->
                             );
                             false -> case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                                 true -> xae_smv_dup_loop(Rem, Seen, Alts, AllowAdt, Tbl, Brcnt, Orsteps, Nsteps);
-                                false -> case (Hn =:= "or") of
-                                    true -> Nos = al_wrap((Orsteps + 1)),
-                                    case (Nos > 512) of
-                                        true -> xae_raise("Match error: pattern or-expansion limit exceeded");
-                                        false -> case al_null(al_cdr(P)) of
-                                            true -> xae_smv_dup_loop(Rem, Seen, Alts, AllowAdt, Tbl, Brcnt, Nos, Nsteps);
-                                            false -> Pr = xae_smv_dup_push_or(al_cdr(al_cdr(P)), Rem, Seen, Alts, Brcnt),
-                                            xae_smv_dup_loop(
-                                                al_cons(al_car(al_cdr(P)), Rem),
-                                                Seen,
-                                                al_car(Pr),
-                                                AllowAdt,
-                                                Tbl,
-                                                al_cdr(Pr),
-                                                Nos,
-                                                Nsteps
-                                            )
+                                false -> case (Hn =:= ":") of
+                                    true -> Sub = case al_pairp(al_cdr(P)) of
+                                        true -> al_cons(al_car(al_cdr(P)), Rem);
+                                        false -> Rem
+                                    end,
+                                    xae_smv_dup_loop(Sub, Seen, Alts, AllowAdt, Tbl, Brcnt, Orsteps, Nsteps);
+                                    false -> case (Hn =:= "record") of
+                                        true -> It = xae_t18_rec_extract_items(al_cdr(P), nil, nil),
+                                        Ns = xae_t18_smv_add_binders_dup(al_car(It), Seen),
+                                        xae_smv_dup_loop(xae_rev_onto(al_cdr(It), Rem), Ns, Alts, AllowAdt, Tbl, Brcnt, Orsteps, Nsteps);
+                                        false -> case (Hn =:= "or") of
+                                            true -> Nos = al_wrap((Orsteps + 1)),
+                                            case (Nos > 512) of
+                                                true -> xae_raise("Match error: pattern or-expansion limit exceeded");
+                                                false -> case al_null(al_cdr(P)) of
+                                                    true -> xae_smv_dup_loop(Rem, Seen, Alts, AllowAdt, Tbl, Brcnt, Nos, Nsteps);
+                                                    false -> Pr = xae_smv_dup_push_or(al_cdr(al_cdr(P)), Rem, Seen, Alts, Brcnt),
+                                                    xae_smv_dup_loop(
+                                                        al_cons(al_car(al_cdr(P)), Rem),
+                                                        Seen,
+                                                        al_car(Pr),
+                                                        AllowAdt,
+                                                        Tbl,
+                                                        al_cdr(Pr),
+                                                        Nos,
+                                                        Nsteps
+                                                    )
+                                                end
+                                            end;
+                                            false -> xae_smv_dup_loop(xae_rev_onto(al_cdr(P), Rem), Seen, Alts, AllowAdt, Tbl, Brcnt, Orsteps, Nsteps)
                                         end
-                                    end;
-                                    false -> xae_smv_dup_loop(xae_rev_onto(al_cdr(P), Rem), Seen, Alts, AllowAdt, Tbl, Brcnt, Orsteps, Nsteps)
+                                    end
                                 end
                             end
                         end
@@ -408,7 +424,7 @@ xae_smv_flat_vars(Stk, AllowAdt, Tbl, Vset) ->
                 Hn = string:lowercase(al_str(al_car(P))),
                 case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                     true -> xae_smv_flat_vars(al_cdr(Stk), AllowAdt, Tbl, Vset);
-                    false -> case (Hn =:= "or") of
+                    false -> case (Hn =:= ":") of
                         true -> xae_smv_flat_vars(
                             case al_pairp(al_cdr(P)) of
                                 true -> al_cons(al_car(al_cdr(P)), al_cdr(Stk));
@@ -418,7 +434,27 @@ xae_smv_flat_vars(Stk, AllowAdt, Tbl, Vset) ->
                             Tbl,
                             Vset
                         );
-                        false -> xae_smv_flat_vars(xae_rev_onto(al_cdr(P), al_cdr(Stk)), AllowAdt, Tbl, Vset)
+                        false -> case (Hn =:= "record") of
+                            true -> It = xae_t18_rec_extract_items(al_cdr(P), nil, nil),
+                            xae_smv_flat_vars(
+                                xae_rev_onto(al_cdr(It), al_cdr(Stk)),
+                                AllowAdt,
+                                Tbl,
+                                xae_t18_add_binders_set(al_car(It), Vset)
+                            );
+                            false -> case (Hn =:= "or") of
+                                true -> xae_smv_flat_vars(
+                                    case al_pairp(al_cdr(P)) of
+                                        true -> al_cons(al_car(al_cdr(P)), al_cdr(Stk));
+                                        false -> al_cdr(Stk)
+                                    end,
+                                    AllowAdt,
+                                    Tbl,
+                                    Vset
+                                );
+                                false -> xae_smv_flat_vars(xae_rev_onto(al_cdr(P), al_cdr(Stk)), AllowAdt, Tbl, Vset)
+                            end
+                        end
                     end
                 end
             end
@@ -435,14 +471,26 @@ xae_smv_collect_ors(Stk, Acc) ->
             Hn = string:lowercase(al_str(al_car(P))),
             case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                 true -> xae_smv_collect_ors(al_cdr(Stk), Acc);
-                false ->
-                    xae_smv_collect_ors(
-                        xae_rev_onto(al_cdr(P), al_cdr(Stk)),
-                        case (Hn =:= "or") of
-                            true -> al_cons(al_cdr(P), Acc);
-                            false -> Acc
-                        end
-                    )
+                false -> case (Hn =:= ":") of
+                    true -> xae_smv_collect_ors(
+                        case al_pairp(al_cdr(P)) of
+                            true -> al_cons(al_car(al_cdr(P)), al_cdr(Stk));
+                            false -> al_cdr(Stk)
+                        end,
+                        Acc
+                    );
+                    false -> case (Hn =:= "record") of
+                        true -> It = xae_t18_rec_extract_items(al_cdr(P), nil, nil),
+                        xae_smv_collect_ors(xae_rev_onto(al_cdr(It), al_cdr(Stk)), Acc);
+                        false -> xae_smv_collect_ors(
+                            xae_rev_onto(al_cdr(P), al_cdr(Stk)),
+                            case (Hn =:= "or") of
+                                true -> al_cons(al_cdr(P), Acc);
+                                false -> Acc
+                            end
+                        )
+                    end
+                end
             end
         end
     end.
@@ -569,15 +617,28 @@ xae_smv_any_adt_pat(Stk, Tbl) ->
             Hn = string:lowercase(al_str(al_car(Pat))),
             case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                 true -> xae_smv_any_adt_pat(al_cdr(Stk), Tbl);
-                false -> case (not al_null(xae_smv_var(Tbl, Hn))) of
-                    true -> true;
-                    false -> xae_smv_any_adt_pat(
-                        (case al_truthy(xae_proper_list_p(al_cdr(Pat))) of
-                            true -> al_cdr(Pat);
-                            false -> nil
-                        end ++ al_cdr(Stk)),
+                false -> case (Hn =:= ":") of
+                    true -> xae_smv_any_adt_pat(
+                        case al_pairp(al_cdr(Pat)) of
+                            true -> al_cons(al_car(al_cdr(Pat)), al_cdr(Stk));
+                            false -> al_cdr(Stk)
+                        end,
                         Tbl
-                    )
+                    );
+                    false -> case (Hn =:= "record") of
+                        true -> It = xae_t18_rec_extract_items(al_cdr(Pat), nil, nil),
+                        xae_smv_any_adt_pat((al_cdr(It) ++ al_cdr(Stk)), Tbl);
+                        false -> case (not al_null(xae_smv_var(Tbl, Hn))) of
+                            true -> true;
+                            false -> xae_smv_any_adt_pat(
+                                (case al_truthy(xae_proper_list_p(al_cdr(Pat))) of
+                                    true -> al_cdr(Pat);
+                                    false -> nil
+                                end ++ al_cdr(Stk)),
+                                Tbl
+                            )
+                        end
+                    end
                 end
             end;
             false -> case is_atom(al_car(Stk)) of
@@ -1256,24 +1317,33 @@ xae_smv_pt_chk(Pat, AllowAdt, Tbl) ->
                     Args = al_cdr(Pat),
                     case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                         true -> true;
-                        false -> case ((Hn =:= "list") orelse (Hn =:= "vec") orelse (Hn =:= "or")) of
-                            true -> xae_smv_pt_chk_list(Args, AllowAdt, Tbl);
-                            false -> case (Hn =:= "cons") of
-                                true -> case (xae_proper_list_len_loop(Args, 0) =:= 2) of
+                        false -> case (Hn =:= "record") of
+                            true -> xae_t18_smv_pt_chk_rec(Pat, AllowAdt, Tbl, nil);
+                            false -> case (Hn =:= ":") of
+                                true -> xae_t18_smv_pt_chk_ty(Pat, AllowAdt, Tbl, nil);
+                                false -> case ((Hn =:= "list") orelse (Hn =:= "vec")) of
                                     true -> xae_smv_pt_chk_list(Args, AllowAdt, Tbl);
-                                    false -> xae_raise("match: cons pattern expects 2 args")
-                                end;
-                                false -> case (not al_null(maps:get(("s:" ++ Hn), Tbl, nil))) of
-                                    true -> case (xae_proper_list_len_loop(Args, 0) =:= maps:get(("s:" ++ Hn), Tbl, nil)) of
-                                        true -> xae_smv_pt_chk_list(Args, AllowAdt, Tbl);
-                                        false -> xae_raise(("match: wrong arity for struct " ++ Hn))
-                                    end;
-                                    false -> V_1 = xae_smv_var(Tbl, Hn),
-                                    case (V_1 =:= nil orelse V_1 =:= []) of
-                                        true -> xae_raise(("match: unknown pattern head: " ++ Hn));
-                                        false ->
-                                            xae_smv_chk_arity(Hn, V_1, xae_proper_list_len_loop(Args, 0)),
-                                            xae_smv_pt_chk_list(Args, AllowAdt, Tbl)
+                                    false -> case (Hn =:= "or") of
+                                        true -> xae_t18_smv_pt_chk_or_list(Args, AllowAdt, Tbl, true);
+                                        false -> case (Hn =:= "cons") of
+                                            true -> case (xae_proper_list_len_loop(Args, 0) =:= 2) of
+                                                true -> xae_smv_pt_chk_list(Args, AllowAdt, Tbl);
+                                                false -> xae_raise("match: cons pattern expects 2 args")
+                                            end;
+                                            false -> case (not al_null(maps:get(("s:" ++ Hn), Tbl, nil))) of
+                                                true -> case (xae_proper_list_len_loop(Args, 0) =:= maps:get(("s:" ++ Hn), Tbl, nil)) of
+                                                    true -> xae_smv_pt_chk_list(Args, AllowAdt, Tbl);
+                                                    false -> xae_raise(("match: wrong arity for struct " ++ Hn))
+                                                end;
+                                                false -> V_1 = xae_smv_var(Tbl, Hn),
+                                                case (V_1 =:= nil orelse V_1 =:= []) of
+                                                    true -> xae_raise(("match: unknown pattern head: " ++ Hn));
+                                                    false ->
+                                                        xae_smv_chk_arity(Hn, V_1, xae_proper_list_len_loop(Args, 0)),
+                                                        xae_smv_pt_chk_list(Args, AllowAdt, Tbl)
+                                                end
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -1303,12 +1373,26 @@ xae_smv_has_or_vars(Stk, AllowAdt, Tbl) ->
             Hn = string:lowercase(al_str(al_car(P))),
             case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
                 true -> xae_smv_has_or_vars(al_cdr(Stk), AllowAdt, Tbl);
-                false -> case (Hn =:= "or") of
-                    true -> case (al_len(xae_smv_flat_vars([P], AllowAdt, Tbl, #{})) > 0) of
-                        true -> true;
-                        false -> xae_smv_has_or_vars(al_cdr(Stk), AllowAdt, Tbl)
-                    end;
-                    false -> xae_smv_has_or_vars(xae_rev_onto(al_cdr(P), al_cdr(Stk)), AllowAdt, Tbl)
+                false -> case (Hn =:= ":") of
+                    true -> xae_smv_has_or_vars(
+                        case al_pairp(al_cdr(P)) of
+                            true -> al_cons(al_car(al_cdr(P)), al_cdr(Stk));
+                            false -> al_cdr(Stk)
+                        end,
+                        AllowAdt,
+                        Tbl
+                    );
+                    false -> case (Hn =:= "record") of
+                        true -> It = xae_t18_rec_extract_items(al_cdr(P), nil, nil),
+                        xae_smv_has_or_vars(xae_rev_onto(al_cdr(It), al_cdr(Stk)), AllowAdt, Tbl);
+                        false -> case (Hn =:= "or") of
+                            true -> case (al_len(xae_smv_flat_vars([P], AllowAdt, Tbl, #{})) > 0) of
+                                true -> true;
+                                false -> xae_smv_has_or_vars(al_cdr(Stk), AllowAdt, Tbl)
+                            end;
+                            false -> xae_smv_has_or_vars(xae_rev_onto(al_cdr(P), al_cdr(Stk)), AllowAdt, Tbl)
+                        end
+                    end
                 end
             end
         end
@@ -1322,9 +1406,15 @@ xae_smv_find_or(Cur, Ctx) ->
             case (is_atom(Hd) andalso
                 ((string:lowercase(al_str(Hd)) =:= "quote") orelse (al_str(Hd) =:= "__xa_vec_lit"))) of
                 true -> xae_smv_find_or_cont(Cur, Ctx);
-                false -> case (is_atom(Hd) andalso (string:lowercase(al_str(Hd)) =:= "or")) of
-                    true -> xae_smv_plug_alts(al_cdr(Cur), Ctx, nil);
-                    false -> xae_smv_find_or(al_car(Cur), al_cons(al_cons(nil, al_cdr(Cur)), Ctx))
+                false -> case (is_atom(Hd) andalso (string:lowercase(al_str(Hd)) =:= ":")) of
+                    true -> xae_t18_smv_find_or_ty(Cur, Ctx);
+                    false -> case (is_atom(Hd) andalso (string:lowercase(al_str(Hd)) =:= "record")) of
+                        true -> xae_t18_smv_find_or_rec(Cur, Ctx);
+                        false -> case (is_atom(Hd) andalso (string:lowercase(al_str(Hd)) =:= "or")) of
+                            true -> xae_smv_plug_alts(al_cdr(Cur), Ctx, nil);
+                            false -> xae_smv_find_or(al_car(Cur), al_cons(al_cons(nil, al_cdr(Cur)), Ctx))
+                        end
+                    end
                 end
             end;
         false -> xae_smv_find_or_cont(Cur, Ctx)
@@ -1378,6 +1468,7 @@ xae_smv_dist_ors(Todo, Done, Cnt) ->
 %% Mirrors one arm's lowering (xa-mac-match-clause-one): an arm whose `or` subpatterns bind variables is distributed
 %% into disjuncts lowered last-first, any other pattern is lowered as is.
 xae_smv_arm_chk(Pat, AllowAdt, Tbl) ->
+    xae_t18_chk_no_dflt_in_or(Pat, nil),
     case al_truthy(xae_smv_has_or_vars([Pat], AllowAdt, Tbl)) of
         true -> xae_smv_pt_chk_list(lists:reverse(xae_smv_dist_ors([Pat], nil, 0)), AllowAdt, Tbl);
         false -> xae_smv_pt_chk(Pat, AllowAdt, Tbl)
@@ -1477,9 +1568,13 @@ xae_smv_adt_arms_chk(Rscls, Tbl) ->
 %% Mirrors the checks of xa-mac-expand-match for one `match` (ctx #(table fn-tparams scoped-typed-params)): clause
 %% shapes, binder rules, ADT arm validation and exhaustiveness (when no unguarded wildcard arm), then pattern lowering.
 xae_smv_match(Scrut, Cls, Ctx) ->
-    Tbl = al_at(Ctx, 0),
+    Tbl = al_put(al_at(Ctx, 0), " fntps", al_at(Ctx, 1)),
     Scls0 = xae_smv_split_all(Cls, nil),
-    Drec = xae_smv_detect(Cls, Tbl),
+    IsTyped = xae_t18_smv_typed_match_p(Scls0, Tbl),
+    Drec = case al_truthy(IsTyped) of
+        true -> nil;
+        false -> xae_smv_detect(Cls, Tbl)
+    end,
     AllowAdt = case (not (Drec =:= nil orelse Drec =:= [])) of
         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
         _ ->
@@ -1664,24 +1759,33 @@ xae_smv_walk(E, Ctx) ->
                                                         true -> case (is_list(Args) andalso Args =/= []) of
                                                             true ->
                                                                 xae_smv_walk(al_car(Args), Ctx),
+                                                                xae_t18_walk_cls_dflts(al_cdr(Args), fun(X) -> xae_smv_walk(X, Ctx) end),
                                                                 xae_smv_walk_bodies(al_cdr(Args), Ctx),
                                                                 xae_smv_match(al_car(Args), al_cdr(Args), Ctx);
                                                             false -> true
                                                         end;
                                                         false -> case (Hn =:= "recv-match") of
                                                             true -> Pr = xae_smv_parse_recv(Args, nil, nil, nil),
+                                                            Rtbl = al_put(al_at(Ctx, 0), " fntps", al_at(Ctx, 1)),
+                                                            xae_t18_walk_cls_dflts(Args, fun(X_1) -> xae_smv_walk(X_1, Ctx) end),
                                                             xae_smv_walk_recv_bodies(al_at(Pr, 0), Ctx),
                                                             xae_smv_walk_list(al_at(Pr, 2), Ctx),
                                                             xae_smv_recv_loop(
                                                                 lists:reverse(al_at(Pr, 0)),
-                                                                case (not al_null(xae_smv_detect_recv(al_at(Pr, 0), al_at(Ctx, 0)))) of
+                                                                case (not al_null(xae_smv_detect_recv(al_at(Pr, 0), Rtbl))) of
                                                                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                                                     _ ->
-                                                                        xae_smv_any_adt_recv(al_at(Pr, 0), al_at(Ctx, 0))
+                                                                        xae_smv_any_adt_recv(al_at(Pr, 0), Rtbl)
                                                                 end,
-                                                                al_at(Ctx, 0)
+                                                                Rtbl
                                                             );
-                                                            false -> xae_smv_walk_list(Args, Ctx)
+                                                            false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
+                                                                true -> xae_t18_smv_walk_some(Hn, Args, Ctx);
+                                                                false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
+                                                                    true -> xae_t18_smv_walk_ifmatch(Hn, Args, Ctx);
+                                                                    false -> xae_smv_walk_list(Args, Ctx)
+                                                                end
+                                                            end
                                                         end
                                                     end
                                                 end
@@ -1868,7 +1972,13 @@ xae_smv_binders(Stk, Acc) ->
                                                 true -> xae_smv_cls_pat_syms(al_cdr(Args), Acc);
                                                 false -> case (Hn =:= "recv-match") of
                                                     true -> xae_smv_cls_pat_syms(Args, Acc);
-                                                    false -> Acc
+                                                    false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
+                                                        true -> xae_t18_smv_some_binders(Args, Acc);
+                                                        false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
+                                                            true -> xae_smv_pat_syms([al_car(Args)], Acc);
+                                                            false -> Acc
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -1946,12 +2056,26 @@ xae_smv_cls_pat_syms(Cls, Acc) ->
         end
     end.
 
-%% Adds every symbol of a pattern tree to a set.
+%% Adds every binder symbol of a pattern tree to a set (skipping types in `(: p T)` and keys/defaults in `(record ...)`).
 xae_smv_pat_syms(Stk, Acc) ->
     case (Stk =:= nil orelse Stk =:= []) of
         true -> Acc;
         false -> case al_pairp(al_car(Stk)) of
-            true -> xae_smv_pat_syms([al_car(al_car(Stk)) | al_cons(al_cdr(al_car(Stk)), al_cdr(Stk))], Acc);
+            true -> P = al_car(Stk),
+            case al_truthy(xae_t18_ty_pat_p(P)) of
+                true -> xae_smv_pat_syms(
+                    case al_pairp(al_cdr(P)) of
+                        true -> al_cons(al_car(al_cdr(P)), al_cdr(Stk));
+                        false -> al_cdr(Stk)
+                    end,
+                    Acc
+                );
+                false -> case al_truthy(xae_t18_rec_pat_p(P)) of
+                    true -> It = xae_t18_rec_extract_items(al_cdr(P), nil, nil),
+                    xae_smv_pat_syms(xae_rev_onto(al_cdr(It), al_cdr(Stk)), xae_t18_add_binders_set(al_car(It), Acc));
+                    false -> xae_smv_pat_syms([al_car(P) | al_cons(al_cdr(P), al_cdr(Stk))], Acc)
+                end
+            end;
             false -> case (is_atom(al_car(Stk)) andalso (not al_null(al_car(Stk)))) of
                 true -> xae_smv_pat_syms(al_cdr(Stk), al_put(Acc, string:lowercase(al_str(al_car(Stk))), true));
                 false -> xae_smv_pat_syms(al_cdr(Stk), Acc)
@@ -2634,7 +2758,7 @@ xae_sym_set_loop(Stk, Acc) ->
 %% compiler's static macro-pass checks (match/recv-match/typed binders, dead code included), and eval.
 % !caps: (!io !fs !net !exec !actors !jit !try)
 xae_eval_program(Forms0, Genv) ->
-    Forms = xae_norm_f64_lits(Forms0),
+    Forms = xae_t18c_erase_forms(xae_norm_f64_lits(Forms0), nil),
     _Pgdm = xae_mac_chk_progn_defmacro(xae_mac_tag_forms(Forms, nil, nil)),
     _Nxam = case al_truthy(xae_has_defmacro_p(Forms)) of
         true -> xae_mac_chk_no_xam(Forms);

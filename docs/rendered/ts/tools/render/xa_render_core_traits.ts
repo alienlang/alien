@@ -595,7 +595,7 @@ export function xarStblLetstarTysLoop(bnds: unknown, stbl: unknown): unknown {
 export function xarStblLetTys(stbl: unknown, bnds: unknown, isStar: boolean, lang: string): unknown {
   if ((al_equal(lang, "rust") &&
     (!(stbl === null)) &&
-    (stbl.has("__cur_bounds") || stbl.has("__has_traits")))) {
+    (stbl.has("__cur_bounds") || stbl.has("__has_traits") || stbl.has("__xar_t18_rust_scope")))) {
     if (al_truthy(isStar)) {
       return xarStblLetstarTysLoop(bnds, stbl);
     } else {

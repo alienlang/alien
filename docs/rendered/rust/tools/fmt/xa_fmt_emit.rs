@@ -616,6 +616,10 @@ fn xaf_emit_list_node(src: Val, nd: Val, col: Val) -> Val {
             xaf_t15_emit_record(src, nd, hd_s, args, trail, col)
         } else if al_eq(al_vec_get_or(nd, 6, None), sym("t15-where-hdr")) {
             xaf_t15_emit_where_hdr(src, nd, col)
+        } else if al_eq(al_vec_get_or(nd, 6, None), sym("t18-ty-pat")) {
+            xaf_t18_emit_ty_pat(src, nd, hd_s, args, trail, col)
+        } else if al_eq(al_vec_get_or(nd, 6, None), sym("t18-bind-form")) {
+            xaf_t18_emit_bind_form(src, nd, hd_s, hn, args, trail, col)
         } else {
             xaf_emit_list_default(src, nd, hd_s, args, trail, col)
         }

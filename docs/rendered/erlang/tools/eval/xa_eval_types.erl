@@ -978,8 +978,10 @@ xae_validate_match_types(Cls, Isrecv, Smap, Tpset, Effset) ->
                             is_atom(al_car(Rem)) andalso
                             (string:lowercase(al_str(al_car(Rem))) =:= ":when") andalso
                             al_pairp(al_cdr(Rem))) of
-                            true -> xae_validate_exprs_types(al_cdr(Rem), Smap, Tpset, Effset);
-                            false -> xae_validate_exprs_types(Rem, Smap, Tpset, Effset)
+                            true -> xae_t18_walk_pat_dflts(Pat, fun(E) -> xae_validate_expr_types(E, Smap, Tpset, Effset) end),
+                            xae_validate_exprs_types(al_cdr(Rem), Smap, Tpset, Effset);
+                            false -> xae_t18_walk_pat_dflts(Pat, fun(E_1) -> xae_validate_expr_types(E_1, Smap, Tpset, Effset) end),
+                            xae_validate_exprs_types(Rem, Smap, Tpset, Effset)
                         end
                     end;
                 false -> true
@@ -1072,18 +1074,24 @@ xae_validate_expr_types(Expr, Smap, Tpset, Effset) ->
                                                         end;
                                                         false -> case (Hn =:= "recv-match") of
                                                             true -> xae_validate_match_types(Args, true, Smap, Tpset, Effset);
-                                                            false -> case ((Hn =:= "def") orelse
-                                                                (Hn =:= "def-") orelse
-                                                                (Hn =:= "defun") orelse
-                                                                (Hn =:= "defun-local") orelse
-                                                                (Hn =:= "struct") orelse
-                                                                (Hn =:= "defstruct") orelse
-                                                                (Hn =:= "data") orelse
-                                                                (Hn =:= "trait") orelse
-                                                                (Hn =:= "impl") orelse
-                                                                (Hn =:= "export")) of
-                                                                true -> true;
-                                                                false -> xae_validate_exprs_types(Args, Smap, Tpset, Effset)
+                                                            false -> case ((Hn =:= "if-some") orelse (Hn =:= "when-some")) of
+                                                                true -> xae_t18_validate_some_types(Hn, Args, Smap, Tpset, Effset);
+                                                                false -> case ((Hn =:= "if-match") orelse (Hn =:= "when-match")) of
+                                                                    true -> xae_t18_validate_ifmatch_types(Hn, Args, Smap, Tpset, Effset);
+                                                                    false -> case ((Hn =:= "def") orelse
+                                                                        (Hn =:= "def-") orelse
+                                                                        (Hn =:= "defun") orelse
+                                                                        (Hn =:= "defun-local") orelse
+                                                                        (Hn =:= "struct") orelse
+                                                                        (Hn =:= "defstruct") orelse
+                                                                        (Hn =:= "data") orelse
+                                                                        (Hn =:= "trait") orelse
+                                                                        (Hn =:= "impl") orelse
+                                                                        (Hn =:= "export")) of
+                                                                        true -> true;
+                                                                        false -> xae_validate_exprs_types(Args, Smap, Tpset, Effset)
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -3388,7 +3396,11 @@ xae_data_precheck_loop(Tstr, Variants, K) ->
     true -> V;
     false -> al_car(V)
 end)),
-                        case ((Vlow =:= "nil") orelse (Vlow =:= "t") orelse (Vlow =:= "_")) of
+                        case ((Vlow =:= "nil") orelse
+                            (Vlow =:= "t") orelse
+                            (Vlow =:= "_") orelse
+                            (Vlow =:= "record") orelse
+                            (Vlow =:= ":")) of
                             true -> xae_raise(("Data error: reserved variant name " ++ Vlow));
                             false ->
                                 xae_validate_fields(
@@ -3471,7 +3483,7 @@ xae_data_commit_loop(Vspecs, BaseTag, K, Genv, AritiesRev, Tpt) ->
             _Rp = xae_chk_reserved_name(Vpredsym),
             G1 = xae_genv_with_structs(
                 Genv,
-                al_put(xae_genv_structs(Genv), al_sym(("__dvar:" ++ Vlow)), al_cons(Vtag, Nf))
+                al_put(al_put(xae_genv_structs(Genv), al_sym(("__dvar:" ++ Vlow)), al_cons(Vtag, Nf)), al_sym(("__dvar_dt:" ++ Vlow)), al_car(Tpt))
             ),
             CtorBody = case (Nf =:= 0) of
                 true -> al_vec([Vtag]);

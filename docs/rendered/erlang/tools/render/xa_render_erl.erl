@@ -391,7 +391,7 @@ xar_erl_cap_atom(S, MaxLen) ->
 %% Render an Alien symbol as a bare Erlang atom when valid, or a single-quoted Erlang atom otherwise,
 %% capping BEAM UTF-8 atom length safely below BEAM's 255-byte limit.
 xar_erl_atom_lit(Raw, Kw) ->
-    R = xar_erl_cap_atom(Raw, 240),
+    R = xar_erl_cap_atom(xar_t18_erl_symbol_spelling(Raw), 240),
     case al_truthy(xar_erl_bare_atom_p(R, Kw)) of
         true -> R;
         false -> xar_erl_escape_atom_q(R)
@@ -1920,20 +1920,23 @@ xar_erl_cond(Expr, Env, Stbl) ->
         false -> nil
     end,
     N = xar_proper_list_len(Args),
-    case ((not al_truthy(Local)) andalso (Hn =:= "not") andalso (N =:= 1)) of
-        true -> {values, S, U1} = xar_erl_cond(al_car(Args), Env, Stbl),
-        {values, ("(not " ++ S ++ ")"), U1};
-        false -> case ((not al_truthy(Local)) andalso al_truthy(xar_str_eq2(Hn, "and", "or")) andalso (N >= 2)) of
-            true -> {values, Parts, U1_1} = xar_erl_cond_list(Args, Env, Stbl, nil),
-            Op = case (Hn =:= "and") of
-                true -> "andalso";
-                false -> "orelse"
-            end,
-            {values, xar_fmt_bin_chain(Parts, Op, "    ", 96), U1_1};
-            false -> {values, S_1, U1_2} = xar_erl_expr(Expr, Env, Stbl, nil, 0),
-            case al_truthy(xar_erl_static_bool_p(Expr, Env)) of
-                true -> {values, S_1, U1_2};
-                false -> {values, ("al_truthy(" ++ S_1 ++ ")"), U1_2}
+    case al_truthy(xar_t18_predicate_p(Expr)) of
+        true -> xar_erl_expr(Expr, Env, Stbl, nil, 0);
+        false -> case ((not al_truthy(Local)) andalso (Hn =:= "not") andalso (N =:= 1)) of
+            true -> {values, S, U1} = xar_erl_cond(al_car(Args), Env, Stbl),
+            {values, ("(not " ++ S ++ ")"), U1};
+            false -> case ((not al_truthy(Local)) andalso al_truthy(xar_str_eq2(Hn, "and", "or")) andalso (N >= 2)) of
+                true -> {values, Parts, U1_1} = xar_erl_cond_list(Args, Env, Stbl, nil),
+                Op = case (Hn =:= "and") of
+                    true -> "andalso";
+                    false -> "orelse"
+                end,
+                {values, xar_fmt_bin_chain(Parts, Op, "    ", 96), U1_1};
+                false -> {values, S_1, U1_2} = xar_erl_expr(Expr, Env, Stbl, nil, 0),
+                case al_truthy(xar_erl_static_bool_p(Expr, Env)) of
+                    true -> {values, S_1, U1_2};
+                    false -> {values, ("al_truthy(" ++ S_1 ++ ")"), U1_2}
+                end
             end
         end
     end.
@@ -2957,47 +2960,50 @@ xar_erl_render_spawn(Args, Env, Stbl) ->
 xar_erl_expr(Expr, Env, Stbl, InSeq, Lvl) ->
     Kw = xar_erl_env_kw(Env),
     U = xar_erl_env_used(Env),
-    case (Expr =:= nil orelse Expr =:= []) of
-        true -> {values, "nil", U};
-        false -> case ((Expr =:= true) andalso al_null(maps:get("t", xar_erl_env_rmap(Env), nil))) of
-            true -> {values, "true", U};
-            false -> case is_number(Expr) of
-                true -> {values, al_str(Expr), U};
-                false -> case is_float(Expr) of
-                    true -> {values, xar_erl_f64_lit(Expr), U};
-                    false -> case is_list(Expr) of
-                        true -> {values, xar_erl_escape_str(Expr), U};
-                        false -> case is_atom(Expr) of
-                            true -> Raw = al_str(Expr),
-                            Lhit = maps:get(Raw, xar_erl_env_rmap(Env), nil),
-                            case (not (Lhit =:= nil orelse Lhit =:= [])) of
-                                true -> {values, Lhit, U};
-                                false -> case (Raw =:= "nil") of
-                                    true -> {values, "nil", U};
-                                    false -> case (Raw =:= "t") of
-                                        true -> {values, "true", U};
-                                        false -> case al_truthy(xar_adt_zero_field_in_p(Expr, Env, Stbl)) of
-                                            true -> {values, _Ak, _Bk, Vmem, _Tm} = xar_resolve_adt_var(Raw, Env, Stbl),
-                                            {values, ("{" ++ xar_erl_adt_tag(Vmem, Kw) ++ "}"), U};
-                                            false -> case (not al_null(xar_erl_lookup_var_def(Raw, Env))) of
-                                                true -> {values, (xar_erl_lookup_var_def(Raw, Env) ++ "()"), U};
-                                                false -> case (not al_null(xar_erl_lookup_fun_entry(Raw, Env, Stbl))) of
-                                                    true -> Fe = xar_erl_lookup_fun_entry(Raw, Env, Stbl),
-                                                    {values, ("fun " ++ al_car(Fe) ++ "/" ++ al_str(al_cdr(Fe))), U};
-                                                    false -> {values, xar_erl_atom_lit(Raw, Kw), U}
+    case al_truthy(xar_t18_marker_p(Expr)) of
+        true -> {values, xar_t18_expr(Expr, Env, Stbl, "erl"), U};
+        false -> case (Expr =:= nil orelse Expr =:= []) of
+            true -> {values, "nil", U};
+            false -> case ((Expr =:= true) andalso al_null(maps:get("t", xar_erl_env_rmap(Env), nil))) of
+                true -> {values, "true", U};
+                false -> case is_number(Expr) of
+                    true -> {values, al_str(Expr), U};
+                    false -> case is_float(Expr) of
+                        true -> {values, xar_erl_f64_lit(Expr), U};
+                        false -> case is_list(Expr) of
+                            true -> {values, xar_erl_escape_str(Expr), U};
+                            false -> case is_atom(Expr) of
+                                true -> Raw = al_str(Expr),
+                                Lhit = maps:get(Raw, xar_erl_env_rmap(Env), nil),
+                                case (not (Lhit =:= nil orelse Lhit =:= [])) of
+                                    true -> {values, Lhit, U};
+                                    false -> case (Raw =:= "nil") of
+                                        true -> {values, "nil", U};
+                                        false -> case (Raw =:= "t") of
+                                            true -> {values, "true", U};
+                                            false -> case al_truthy(xar_adt_zero_field_in_p(Expr, Env, Stbl)) of
+                                                true -> {values, _Ak, _Bk, Vmem, _Tm} = xar_resolve_adt_var(Raw, Env, Stbl),
+                                                {values, ("{" ++ xar_erl_adt_tag(Vmem, Kw) ++ "}"), U};
+                                                false -> case (not al_null(xar_erl_lookup_var_def(Raw, Env))) of
+                                                    true -> {values, (xar_erl_lookup_var_def(Raw, Env) ++ "()"), U};
+                                                    false -> case (not al_null(xar_erl_lookup_fun_entry(Raw, Env, Stbl))) of
+                                                        true -> Fe = xar_erl_lookup_fun_entry(Raw, Env, Stbl),
+                                                        {values, ("fun " ++ al_car(Fe) ++ "/" ++ al_str(al_cdr(Fe))), U};
+                                                        false -> {values, xar_erl_atom_lit(Raw, Kw), U}
+                                                    end
                                                 end
                                             end
                                         end
                                     end
-                                end
-                            end;
-                            false -> case (not (is_list(Expr) andalso Expr =/= [])) of
-                                true -> {values, xar_erl_escape_str(format_sexp(Expr)), U};
-                                false -> case (not is_atom(al_car(Expr))) of
-                                    true -> {values, Fs, U1} = xar_erl_expr(al_car(Expr), Env, Stbl, nil, 0),
-                                    {values, Avals, U2} = xar_erl_expr_list(al_cdr(Expr), xar_erl_env_with_used(Env, U1), Stbl, nil),
-                                    {values, ("(" ++ Fs ++ ")(" ++ string_join(Avals, ", ") ++ ")"), U2};
-                                    false -> xar_erl_call_expr(Expr, Env, Stbl, InSeq, Lvl)
+                                end;
+                                false -> case (not (is_list(Expr) andalso Expr =/= [])) of
+                                    true -> {values, xar_erl_escape_str(format_sexp(Expr)), U};
+                                    false -> case (not is_atom(al_car(Expr))) of
+                                        true -> {values, Fs, U1} = xar_erl_expr(al_car(Expr), Env, Stbl, nil, 0),
+                                        {values, Avals, U2} = xar_erl_expr_list(al_cdr(Expr), xar_erl_env_with_used(Env, U1), Stbl, nil),
+                                        {values, ("(" ++ Fs ++ ")(" ++ string_join(Avals, ", ") ++ ")"), U2};
+                                        false -> xar_erl_call_expr(Expr, Env, Stbl, InSeq, Lvl)
+                                    end
                                 end
                             end
                         end

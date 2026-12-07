@@ -2554,7 +2554,7 @@ xar_py_needs_future_ann_p(Body, Stbl) ->
 xar_render_program_with_cases(Forms0, Lang, Annotate, Cases, Docmap) ->
     Forms = case (Lang =:= "compact") of
         true -> Forms0;
-        false -> xar_mnorm_forms(xar_ffi_cb_norm_forms(Forms0), Lang)
+        false -> xar_mnorm_forms(xar_ffi_cb_norm_forms(xar_t18_forms(Forms0, Lang)), Lang)
     end,
     xar_render_program_dispatch(Forms, Lang, Annotate, Cases, Docmap).
 

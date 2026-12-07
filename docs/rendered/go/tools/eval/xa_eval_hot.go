@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 79 fns, 0 structs | 39 effectful]
+// [Alien pure view (go) | 86 fns, 0 structs | 40 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -683,18 +683,19 @@ func xaeRecvMatchFirstArmD(pcls any, msg any, menv any, lenv any, genv any, isAd
 		if (res == nil) {
 			return xaeRecvMatchFirstArmD(alTail(pcls), msg, menv, lenv, genv, isAdt, skRev, q, q0ok, d)
 		} else {
-			mg := func() any { if ((xaeGenvHotRedef(genv) == 0) && alTruthy(xaeLenvHasHotBiP(alTail(res), lenv))) { return alPut(genv, 16, 1) }; return genv }()
+			alenv, ng0 := xaeT18FinishArmD(alTail(res), lenv, genv, d)
+			mg := func() any { if ((xaeGenvHotRedef(ng0) == 0) && alTruthy(xaeLenvHasHotBiP(alenv, lenv))) { return alPut(ng0, 16, 1) }; return ng0 }()
 			if (!alTruthy(hasg)) {
-				return alCons(alTail(res), body), mg, skRev, q, nil, q0ok
+				return alCons(alenv, body), mg, skRev, q, nil, q0ok
 			} else {
 				saved := xaeRevAppend(skRev, alCons(menv, q))
 				__xa_recv_stash_put(saved)
-				gv, ng := xaeEvalNtD(guard, alTail(res), mg, d)
+				gv, ng := xaeEvalNtD(guard, alenv, mg, d)
 				post := __xa_recv_stash_take()
 				nq0ok := func() any { if alEq(post, saved) { return q0ok }; return nil }()
 				nsk, nq, stolen := xaeRecvReconcile(post, saved, menv, skRev, q)
 				if alTruthy(gv) {
-					return alCons(alTail(res), body), ng, nsk, nq, stolen, nq0ok
+					return alCons(alenv, body), ng, nsk, nq, stolen, nq0ok
 				} else if alTruthy(stolen) {
 					return nil, ng, nsk, nq, true, nq0ok
 				} else {
@@ -1473,9 +1474,10 @@ func xaeEvalMatchD(args any, lenv any, genv any, d int64) any {
 	} else {
 		scrut, ng1 := xaeEvalNtD(alHead(args), lenv, genv, d)
 		cls := alTail(args)
-		isAdt := xaeIsAdtMatchP(cls, xaeGenvStructs(ng1))
-		xaeValidateMatchClauses(cls, ng1, isAdt)
-		return xaeEvalMatchClausesD(scrut, cls, lenv, ng1, isAdt, d)
+		smap := xaeGenvStructs(ng1)
+		mode := func() any { if alTruthy(xaeT18TypedMatchP(cls, smap)) { return alSym("typed") }; return xaeIsAdtMatchP(cls, smap) }()
+		xaeValidateMatchClauses(cls, ng1, mode, xaeT18LenvTpset(lenv))
+		return xaeEvalMatchClausesD(scrut, cls, lenv, ng1, mode, d)
 	}
 }
 
@@ -1668,6 +1670,10 @@ func xaeEvalSpecialD(hd any, args any, lenv any, genv any, d int64) any {
 		return xaeEvalMatchD(args, lenv, genv, d)
 	case alSym("recv-match"):
 		return xaeEvalRecvMatchD(args, lenv, genv, d)
+	case alSym("if-some"), alSym("when-some"):
+		return xaeT18EvalSomeD(stringDowncase(alStr(hd)), args, lenv, genv, d)
+	case alSym("if-match"), alSym("when-match"):
+		return xaeT18EvalIfmatchD(stringDowncase(alStr(hd)), args, lenv, genv, d)
 	case alSym("module"):
 		return xaeRaise("Module error: module must be at top level")
 	case alSym("import"):
@@ -1928,6 +1934,10 @@ func xaeThreadBadHeadP(hn any) any {
 		alEqual(hn, "case") ||
 		alEqual(hn, "match") ||
 		alEqual(hn, "recv-match") ||
+		alEqual(hn, "if-some") ||
+		alEqual(hn, "when-some") ||
+		alEqual(hn, "if-match") ||
+		alEqual(hn, "when-match") ||
 		alEqual(hn, "let") ||
 		alEqual(hn, "let*") ||
 		alEqual(hn, "par-let") ||
@@ -2073,5 +2083,93 @@ func xaeEval(expr any, genv any) any {
 		}
 		return xaeEvalNt(expr, nil, genv)
 	}
+}
+
+// True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+func xaeT18cBorHeadP(s string) bool {
+	return (alEqual(s, "&vec") ||
+		alEqual(s, "&map") ||
+		alEqual(s, "&record") ||
+		alEqual(s, "&strbuf") ||
+		alEqual(s, "&i64-vec") ||
+		alEqual(s, "&f64-vec") ||
+		alEqual(s, "&f32-vec") ||
+		alEqual(s, "&i32-vec") ||
+		alEqual(s, "&u8-vec"))
+}
+
+// The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+func xaeT18cEraseType(ty any) any {
+	if (symbolp(ty) && (!(ty == nil)) && alTruthy(xaeT18cBorHeadP(stringDowncase(alStr(ty))))) {
+		return alSym(alSub(alStr(ty), 1, alLen(alStr(ty))))
+	} else if (pairp(ty) &&
+		symbolp(alHead(ty)) &&
+		(!(alHead(ty) == nil)) &&
+		alTruthy(xaeT18cBorHeadP(stringDowncase(alStr(alHead(ty)))))) {
+		return alCons(alSym(alSub(alStr(alHead(ty)), 1, alLen(alStr(alHead(ty))))), alTail(ty))
+	} else {
+		return ty
+	}
+}
+
+// A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+func xaeT18cEraseParams(ps any, acc any) any {
+	if (!pairp(ps)) {
+		return xaeRevAppendTail(acc, ps)
+	} else {
+		p := alHead(ps)
+		return xaeT18cEraseParams(
+			alTail(ps),
+			alCons(func() any { if (pairp(p) && pairp(alTail(p))) { return alCons(alHead(p), alCons(xaeT18cEraseType(alHead(alTail(p))), alTail(alTail(p)))) }; return p }(), acc),
+		)
+	}
+}
+
+// Reverses `acc` in front of an (improper) tail.
+func xaeRevAppendTail(acc any, tail any) any {
+	if (acc == nil) {
+		return tail
+	} else {
+		return xaeRevAppendTail(alTail(acc), alCons(alHead(acc), tail))
+	}
+}
+
+// One top-level form with borrow parameter types erased: a `def` / `def-` (or long-form alias) has its parameter list
+// rewritten, a `(module ...)` has its body rewritten, anything else is unchanged.
+func xaeT18cEraseForm(f any) any {
+	if (!(pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil)) && pairp(alTail(f)))) {
+		return f
+	} else {
+		h := stringDowncase(alStr(alHead(f)))
+		if ((alEqual(h, "def") || alEqual(h, "def-") || alEqual(h, "defun") || alEqual(h, "defun-local")) &&
+			pairp(alTail(alTail(f)))) {
+			return alCons(alHead(f), alCons(alHead(alTail(f)), alCons(xaeT18cEraseParams(alHead(alTail(alTail(f))), nil), alTail(alTail(alTail(f))))))
+		} else if alEqual(h, "module") {
+			return alCons(alHead(f), alCons(alHead(alTail(f)), xaeT18cEraseForms(alTail(alTail(f)), nil)))
+		} else {
+			return f
+		}
+	}
+}
+
+// Every top-level form with borrow parameter types erased (`xae-eval-program` runs it first).
+func xaeT18cEraseForms(forms any, acc any) any {
+	if (!pairp(forms)) {
+		return xaeRevAppendTail(acc, forms)
+	} else {
+		return xaeT18cEraseForms(alTail(forms), alCons(xaeT18cEraseForm(alHead(forms)), acc))
+	}
+}
+
+// Wave-T18 evaluator suite ("t18c"): `&` borrow parameters (top level, `def-`, inside a module, `&record`) are
+// validated, erased and evaluated with value semantics, including a lent value read after an update of its owner.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeTestT18c() any {
+	return xaeAssertRun(
+		"t18c-borrow-params",
+		"(def rd ((v (&vec i64)) (s &strbuf) (m (&map str i64)) (p &i64-vec)) -> i64\n         (+ (len v) (+ (strbuf-len s) (+ (map-get-or m \"k\" 0) (i64-vec-ref p 0)))))\n       (def- two ((a (&vec i64)) (b (&vec i64))) -> i64 (+ (len a) (len b)))\n       (module mb (export run) (def run ((r (&record (:a i64)))) -> i64 (get r ':a)))\n       (import mb :as m)\n       (let* ((v (vec 1 2 3)) (n (rd v (strbuf-push-str! (strbuf-new 4) \"ab\") (map \"k\" 5) (i64-vec-make 2 7)))\n              (w (vec-set v 0 9)))\n         (list n (two v w) (at v 0) (at w 0) (m/run (map ':a 4))))",
+		[]any{17, 6, 1, 9, 4},
+		xaeMakeEnv(),
+	)
 }
 

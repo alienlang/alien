@@ -728,16 +728,16 @@
         (list ft)
         (xa-cmod-set-typtbl mod)))))
 
-;; Extracts per-parameter `!T` uniqueness base types from a `defun` parameter list for affine ownership checking.
+;; Extracts per-parameter uniqueness slots from a `defun` parameter list for affine ownership checking: a base string
+;; for `!T`, `(bor . base)` for a `&T` borrow (Wave-T18), else nil.
 (def xa-parse-param-uniques (ps uacc hasu)
   (if (null ps)
     (cons (reverse uacc) hasu)
     (let ((p (car ps)))
       (if (and (pairp p) (pairp (cdr p)))
-        (let ((rawt (nth 1 p)))
-          (if (xa-type-is-unique-p rawt)
-            (xa-parse-param-uniques (cdr ps) (cons (xa-type-unique-base rawt) uacc) t)
-            (xa-parse-param-uniques (cdr ps) (cons nil uacc) hasu)))
+        (let* ((rawt (nth 1 p))
+               (slot (xa-bor-param-slot rawt)))
+          (xa-parse-param-uniques (cdr ps) (cons slot uacc) (or hasu (not (null slot)))))
         (xa-parse-param-uniques (cdr ps) (cons nil uacc) hasu)))))
 
 ;; Records a function's uniqueness signature in `utbl` (marking `?has_uniq` when used) and its capability
@@ -998,6 +998,7 @@
                    (xa-validate-fn-type-effs (if (car sig) (cons rawret rawptypes) rawptypes) fneffset)
                    t))
          (runiq (if (and (car sig) (xa-type-is-unique-p rawret)) (xa-type-unique-base rawret) nil))
+         (_bret (if (car sig) (xa-bor-chk-not-here rawret) t))
          (cres (if (nth 2 sig) (xa-parse-fn-cap-spec-in (nth 3 sig) fneffset) nil))
          (cspec (if (null cres) nil (nth 0 cres)))
          (fneffdecl (if (null cres) nil (nth 1 cres)))

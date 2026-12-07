@@ -610,7 +610,7 @@ function xarStblLetstarTysLoop(bnds, stbl) {
 function xarStblLetTys(stbl, bnds, isStar, lang) {
   if ((al_equal(lang, "rust") &&
     (!(stbl === null)) &&
-    (stbl.has("__cur_bounds") || stbl.has("__has_traits")))) {
+    (stbl.has("__cur_bounds") || stbl.has("__has_traits") || stbl.has("__xar_t18_rust_scope")))) {
     if (al_truthy(isStar)) {
       return xarStblLetstarTysLoop(bnds, stbl);
     } else {

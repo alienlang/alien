@@ -266,11 +266,12 @@ export function xalFlushModRefs(mst: readonly unknown[]): XalStrset {
 /** Record a parsed defun signature either at file scope or inside the active (module ...) accumulator. */
 export function xalRecFormDef(kind: bigint, name: string, pc: bigint, umask: bigint, cmask: bigint, mst: readonly unknown[], defuns: XalIntmap, ldefuns: XalIntmap, topOrd: readonly XalStrintpair[]): unknown {
   const curMod = al_at(mst, 0n);
-  const mst0 = mapPut(mapPut(mapPut(mst, 7n, 0n), 8n, 0n), 10n, 0n);
+  const bmask = al_at(mst, 14n);
+  const mst0 = mapPut(mapPut(mapPut(mapPut(mst, 7n, 0n), 8n, 0n), 10n, 0n), 14n, 0n);
   if ((al_len(curMod) === 0n)) {
-    return xalRecDefun([kind, name, pc], umask, cmask, defuns, ldefuns, topOrd, mst0);
+    return xalRecDefun([kind, name, pc], umask, cmask, defuns, ldefuns, topOrd, ((kind === 1n) ? mapPut(mst0, 15n, xalPutNonzeroMask(al_at(mst0, 15n), name, bmask)) : mst0));
   } else {
-    const nm2 = mapPut(mapPut(mst0, 2n, cons([kind, name, pc, umask, cmask], al_at(mst0, 2n))), 3n, mapPut(al_at(mst0, 3n), name, true));
+    const nm2 = mapPut(mapPut(mst0, 2n, cons([kind, name, pc, umask, cmask, bmask], al_at(mst0, 2n))), 3n, mapPut(al_at(mst0, 3n), name, true));
     return [defuns, ldefuns, topOrd, nm2];
   }
 }
@@ -308,10 +309,13 @@ export function xalFinishScanDecls(u2: XalIntmap, c2: XalIntmap, mst: readonly u
   );
   const ckeys = mapKeys(c2);
   const drev2 = ((ckeys === null) ? drev1 : xalPushMaskDeclsLoop("!c:", xalSortStrList(ckeys), c2, drev1));
-  if ((drev2 === null)) {
+  const b2 = al_at(mst, 15n);
+  const bkeys = mapKeys(b2);
+  const drev3 = ((bkeys === null) ? drev2 : xalPushMaskDeclsLoop("!b:", xalSortStrList(bkeys), b2, drev2));
+  if ((drev3 === null)) {
     return "";
   } else {
-    return xalHash16(bytesConcat(reverse(drev2)));
+    return xalHash16(bytesConcat(reverse(drev3)));
   }
 }
 
@@ -468,8 +472,9 @@ function xalScanClose(s: string, i: bigint, n: bigint, depth: bigint, hst: bigin
   } else if (((depth === 1n) && al_truthy(inMod))) {
     const [d2, ld2, to2, u2, c2] = xalFinalizeModDefsLoop(curMod, al_at(mst, 1n), reverse(al_at(mst, 2n)), defuns, ldefuns, topOrd, al_at(mst, 9n), al_at(mst, 11n));
     const tr2 = xalFlushModRefs(mst);
-    const nmst = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mst, 0n, ""), 1n, new Map()), 2n, null), 7n, 0n), 8n, 0n), 9n, u2), 10n, 0n), 11n, c2), 12n, tr2), 13n, new Map());
-    return xalScanLoop(s, al_wrap((i + 1n)), n, 0n, null, 0n, 0n, "", 0n, d2, ld2, to2, refs, nmst);
+    const __th_1 = xalT18cModBor(curMod, al_at(mst, 1n), al_at(mst, 2n), al_at(mst, 15n));
+    const __th_2 = mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(mst, 0n, ""), 1n, new Map()), 2n, null), 7n, 0n), 8n, 0n), 9n, u2), 10n, 0n), 11n, c2), 12n, tr2), 13n, new Map()), 15n, __th_1);
+    return xalScanLoop(s, al_wrap((i + 1n)), n, 0n, null, 0n, 0n, "", 0n, d2, ld2, to2, refs, __th_2);
   } else if (((depth === al_wrap((bdepth + 2n))) && (hst === 16n))) {
     return xalScanLoop(s, al_wrap((i + 1n)), n, al_wrap((depth - 1n)), null, 3n, hkind, hname, 0n, defuns, ldefuns, topOrd, refs, mapPut(mapPut(mapPut(mst, 7n, 0n), 8n, 0n), 10n, 0n));
   } else if (((depth === al_wrap((bdepth + 3n))) && (hst === 18n))) {
@@ -598,7 +603,7 @@ function xalScanAtomHead(s: string, e: bigint, n: bigint, depth: bigint, hst: bi
     if (al_truthy(isInt)) {
       return xalScanLoop(s, e, n, depth, null, 0n, 0n, "", 0n, defuns, ldefuns, topOrd, nrefs, mstTr);
     } else {
-      return xalScanLoop(s, e, n, depth, null, 3n, hkind, tok, 0n, defuns, ldefuns, topOrd, nrefs, mapPut(mapPut(mapPut(mstTr, 7n, 0n), 8n, 0n), 10n, 0n));
+      return xalScanLoop(s, e, n, depth, null, 3n, hkind, tok, 0n, defuns, ldefuns, topOrd, nrefs, mapPut(mapPut(mapPut(mapPut(mstTr, 7n, 0n), 8n, 0n), 10n, 0n), 14n, 0n));
     }
   } else if ((hst === 3n)) {
     if (((!(c === 124n)) && al_equal(tok, "nil"))) {
@@ -653,7 +658,7 @@ function xalScanAtomHead(s: string, e: bigint, n: bigint, depth: bigint, hst: bi
         );
         return mapPut(mstTr, 7n, um1);
       })() : mstTr));
-      return xalScanLoop(s, e, n, depth, null, 4n, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, nmst);
+      return xalScanLoop(s, e, n, depth, null, 4n, hkind, hname, pc, defuns, ldefuns, topOrd, nrefs, mapPut(nmst, 14n, xalT18cScanBorBit(mstTr, al_wrap((depth - bdepth)), pc, isSym, tok)));
     }
   } else if ((hst === 5n)) {
     if ((al_truthy(isSym) && (!(al_equal(tok, "nil"))) && (!(al_equal(tok, "t"))))) {
@@ -745,9 +750,23 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
   if ((i >= n)) {
     if (al_truthy(inMod)) {
       const [d2, ld2, to2, u2, c2] = xalFinalizeModDefsLoop(curMod, al_at(mst, 1n), reverse(al_at(mst, 2n)), defuns, ldefuns, topOrd, al_at(mst, 9n), al_at(mst, 11n));
-      const dh16 = xalFinishScanDecls(u2, c2, mst);
+      const mstb = mapPut(mst, 15n, xalT18cModBor(curMod, al_at(mst, 1n), al_at(mst, 2n), al_at(mst, 15n)));
+      const dh16 = xalFinishScanDecls(u2, c2, mstb);
       const tr2 = xalFlushModRefs(mst);
-      return [d2, ld2, reverse(to2), refs, al_at(mst, 4n), al_at(mst, 5n), al_at(mst, 3n), dh16, u2, c2, tr2];
+      return [
+        d2,
+        ld2,
+        reverse(to2),
+        refs,
+        al_at(mst, 4n),
+        al_at(mst, 5n),
+        al_at(mst, 3n),
+        dh16,
+        u2,
+        c2,
+        tr2,
+        al_at(mstb, 15n)
+      ];
     } else {
       const u2 = al_at(mst, 9n);
       const c2 = al_at(mst, 11n);
@@ -763,7 +782,8 @@ export function xalScanLoop(s: string, i: bigint, n: bigint, depth: bigint, tq: 
         dh16,
         u2,
         c2,
-        al_at(mst, 12n)
+        al_at(mst, 12n),
+        al_at(mst, 15n)
       ];
     }
   } else {
@@ -821,6 +841,8 @@ export function xalScanSigs(src: string): readonly unknown[] {
     0n,
     new Map(),
     new Map(),
+    new Map(),
+    0n,
     new Map()
   ]);
 }
@@ -896,12 +918,13 @@ export function xalPackImportsLoop(keys: XalStrlist, selfMods: XalStrset, acc: X
 }
 
 /**
- * Compact cached signature summary vec (11 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs):
+ * Compact cached signature summary vec (12 slots: top-ord, ext-cands, imports, decls-h16, uniq-bin, cap-bin, pruned-refs, bor-bin):
  * 0:size 1:mtime 2:sig-entry-hash 3:has-std-parse 4:top-ord-bin 5:ext-cands-bin 6:imports-bin 7:decls-h16 8:uniq-bin 9:cap-bin 10:pruned-refs-bin
+ * 11:bor-bin (Wave-T18 exported `&` borrow masks)
  * Scanner-semantics version mixed into XSG8 entry hashes and XPL2 plan keys; bump whenever xal-scan-sigs changes.
  */
 export function xalSigScannerVer(): string {
-  return "xsg8-scan-v7";
+  return "xsg8-scan-v8";
 }
 
 /** Mix the active signature scanner version with a source file's SHA-256 so scanner upgrades invalidate stale _sigs_v8.bin entries. */
@@ -909,7 +932,7 @@ export function xalSigEntryHash(srcHash16: string): string {
   return xalHash16Multi([xalSigScannerVer(), srcHash16]);
 }
 
-/** Scan a source file inside a temporary arena and pack its 11-slot XSG8 cached signature summary vector. */
+/** Scan a source file inside a temporary arena and pack its 12-slot XSG8 cached signature summary vector. */
 export function xalScanSummary(src: string, sz: unknown, mt: unknown, hash16: string): readonly unknown[] {
   {
     // with-arena
@@ -930,7 +953,20 @@ export function xalScanSummary(src: string, sz: unknown, mt: unknown, hash16: st
     const cbin = xalPackExtCandsLoop(refKeys, defuns, ldefuns, modRaw, al_at(sig, 10n), null);
     const pbin = xalPackPrunedRefsLoop(refKeys, defuns, ldefuns, modRaw, al_at(sig, 10n), null);
     const ibin = xalPackImportsLoop(xalSortStrList(mapKeys(imports)), selfMods, null);
-    return [sz, mt, xalSigEntryHash(hash16), hasStd, tbin, cbin, ibin, dbin, ubin, cbinCaps, pbin];
+    return [
+      sz,
+      mt,
+      xalSigEntryHash(hash16),
+      hasStd,
+      tbin,
+      cbin,
+      ibin,
+      dbin,
+      ubin,
+      cbinCaps,
+      pbin,
+      xalPackU64Map(al_at(sig, 11n))
+    ];
   }
 }
 
@@ -955,6 +991,7 @@ export function xalEncSigEntries(keys: XalStrlist, cmap: XalVecmap, acc: XalStrl
     const ubin = al_at(ent, 8n);
     const cpbin = al_at(ent, 9n);
     const pbin = al_at(ent, 10n);
+    const bbin = xalT18cSumBor(ent);
     const a1 = cons(p, cons(bytesU32(al_len(p)), acc));
     const __th_1 = cons(bytesU32(hstd), cons(h16, cons(bytesU64(mt), cons(bytesU64(sz), a1))));
     const __th_2 = cons(bytesU32(al_len(tbin)), __th_1);
@@ -971,7 +1008,9 @@ export function xalEncSigEntries(keys: XalStrlist, cmap: XalVecmap, acc: XalStrl
     const __th_13 = cons(cpbin, __th_12);
     const __th_14 = cons(bytesU32(al_len(pbin)), __th_13);
     const __th_15 = cons(pbin, __th_14);
-    return xalEncSigEntries(tail(keys), cmap, __th_15);
+    const __th_16 = cons(bytesU32(al_len(bbin)), __th_15);
+    const __th_17 = cons(bbin, __th_16);
+    return xalEncSigEntries(tail(keys), cmap, __th_17);
   }
 }
 
@@ -1028,7 +1067,11 @@ export function xalDecSigEntries(buf: string, pos: bigint, n: bigint, rem: bigin
     const p0 = al_wrap((cp1 + 4n));
     const pbin = xalReadSliceAt(buf, p0, pl, "XSG8 pruned-refs");
     const p2 = al_wrap((p0 + pl));
-    return xalDecSigEntries(buf, p2, n, al_wrap((rem - 1n)), mapPut(cmap, p, [sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin, pbin]));
+    const bl = xalReadU32At(buf, p2);
+    const b0 = al_wrap((p2 + 4n));
+    const bbin = xalReadSliceAt(buf, b0, bl, "XSG8 borrows");
+    const b1 = al_wrap((b0 + bl));
+    return xalDecSigEntries(buf, b1, n, al_wrap((rem - 1n)), mapPut(cmap, p, [sz, mt, h16, hstd, tbin, cbin, ibin, dbin, ubin, cpbin, pbin, bbin]));
   }
 }
 
@@ -1047,7 +1090,16 @@ export function xalLoadSigCache(key: string, cachePath: string): XalVecmap {
     if (((cnt < 0n) || (cnt > 1000000n))) {
       throw new Error("Invalid XSG8 sig cache entry count");
     } else {
-      return xalDecSigEntries(buf, 8n, al_len(buf), cnt, new Map());
+      const r = xaTry(
+        (() => {
+          return xalDecSigEntries(buf, 8n, al_len(buf), cnt, new Map());
+        })
+      );
+      if (al_eq(al_at(r, 0n), sym("ok"))) {
+        return al_at(r, 1n);
+      } else {
+        return new Map();
+      }
     }
   }
 }
@@ -1068,7 +1120,23 @@ export function xalFmtExternItems(xs: readonly XalStranypair[], acc: XalStrlist)
         ? (() => {
           const ar = head(v);
           const rest = tail(v);
-          if (pairp(rest)) {
+          if ((pairp(rest) && pairp(tail(rest)))) {
+            return bytesConcat(
+              [
+                "(",
+                nm,
+                " ",
+                al_str(ar),
+                " ",
+                al_str(head(rest)),
+                " ",
+                al_str(head(tail(rest))),
+                " . ",
+                al_str(tail(tail(rest))),
+                ")"
+              ]
+            );
+          } else if (pairp(rest)) {
             return bytesConcat(["(", nm, " ", al_str(ar), " ", al_str(head(rest)), " . ", al_str(tail(rest)), ")"]);
           } else {
             return bytesConcat(["(", nm, " ", al_str(ar), " . ", al_str(rest), ")"]);
@@ -3521,7 +3589,10 @@ export function xalLinkXaoObjectsWithThreshStaged(objs: XalVeclist, outElf: stri
         failIf(
           al_or(
             xalCheckDupSyms(iobjs),
-            () => al_or(xalVerifyUniqLinks(iobjs), () => xalVerifyCapLinks(iobjs))
+            () => al_or(
+              xalVerifyUniqLinks(iobjs),
+              () => al_or(xalVerifyBorrowLinks(iobjs), () => xalVerifyCapLinks(iobjs))
+            )
           )
         ),
         tlay(xalP1LayoutText(iobjs, isA64, veneerThresh)),

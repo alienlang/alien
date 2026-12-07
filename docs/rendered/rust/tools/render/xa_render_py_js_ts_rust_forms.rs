@@ -1638,11 +1638,7 @@ pub fn xar_render_defun_env_ex(form: Val, is_local: Val, is_macro: Val, env0: Va
     } else {
         stbl_tp0
     };
-    let stbl_tp2 = if ((lang == "rust") && al_truthy(&(has_all_bounds))) {
-        xar_stbl_with_param_tys(stbl_tp1, params)
-    } else {
-        stbl_tp1
-    };
+    let stbl_tp2 = xar_t18_rust_fn_types(lang, rest, has_all_bounds, stbl_tp1, params);
     let tgen_py0 = xar_py_tgen(tvars, bounds, env0, stbl, kw, None);
     let tgen_ts0 = xar_br_tgen(tvars, bounds, env0, stbl, kw, "ts", None);
     let tgen_rs = xar_br_tgen(tvars, bounds, env0, stbl, kw, "rust", None);

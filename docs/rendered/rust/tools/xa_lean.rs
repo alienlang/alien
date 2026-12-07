@@ -52,10 +52,14 @@ pub fn xal_run_self_test_in(opts: HashMap<String, Val>, tmp_dir: String) -> i64 
     let njobs = xal_min2(cpus, xal_min2(cap, al_map_get_or(opts, "jobs", 12)));
     let threads = xal_min2(3, al_wrap(al_div(xal_min2(24, cpus), njobs)));
     let all_ok = if al_truthy(&(xal_st_prelude_opaque())) {
-        if (lean_bin.is_none() || (njobs <= 1)) {
-            xal_run_self_test_serial(lean_bin, tmp_dir)
+        if al_truthy(&(xal_st_t18c_lean_erasure())) {
+            if (lean_bin.is_none() || (njobs <= 1)) {
+                xal_run_self_test_serial(lean_bin, tmp_dir)
+            } else {
+                xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads)
+            }
         } else {
-            xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads)
+            None
         }
     } else {
         None
@@ -273,7 +277,7 @@ pub fn xal_run_extract_file(opts: HashMap<String, Val>) -> i64 {
             let mod_name = al_map_get_or(opts, "module", "AlienExtracted");
             let out_path = al_map_get_or(opts, "out", None);
             let want_stats = al_map_get_or(opts, "stats", None);
-            let (ok, res, dcnt, lcnt) = xal_translate_program_roots(tail(pres), mod_name, None, roots);
+            let (ok, res, dcnt, lcnt) = xal_translate_program_roots(xal_t18c_lean_erase_forms(tail(pres), None), mod_name, None, roots);
             if ok.is_none() {
                 xal_err(res)
             } else {

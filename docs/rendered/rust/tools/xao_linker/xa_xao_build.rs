@@ -2924,13 +2924,17 @@ pub fn xal_dup_sym_fn(sym_2: String) -> String {
     string_downcase((&sym_2[(if al_truthy(&(string_eq_at(sym_2, 0, "xfn:"))) { 4 } else { 5 })..sym_2.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
 }
 
-/// Two definers of one COMDAT symbol must export the same capability and uniqueness masks for it.
+/// Two definers of one COMDAT symbol must export the same capability, uniqueness and (Wave-T18) borrow masks for it.
 pub fn xal_comdat_agree_p(sym_2: String, a: Vec<Val>, b: Vec<Val>) -> bool {
     let fn_ = xal_dup_sym_fn(sym_2);
-    (
-        ((xal_unpack_u64_map(al_at(a, 18))).get(fn_) == (xal_unpack_u64_map(al_at(b, 18))).get(fn_)) &&
-        ((xal_unpack_u64_map(al_at(a, 16))).get(fn_) == (xal_unpack_u64_map(al_at(b, 16))).get(fn_))
-    )
+    if al_truthy(&(xal_t18c_comdat_bor_agree_p(fn_, a, b))) {
+        (
+            ((xal_unpack_u64_map(al_at(a, 18))).get(fn_) == (xal_unpack_u64_map(al_at(b, 18))).get(fn_)) &&
+            ((xal_unpack_u64_map(al_at(a, 16))).get(fn_) == (xal_unpack_u64_map(al_at(b, 16))).get(fn_))
+        )
+    } else {
+        None
+    }
 }
 
 /// Wave-T15 (Section 3.6): two definers of one COMDAT symbol fold only when both record a generated-body identity

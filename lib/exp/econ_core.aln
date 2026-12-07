@@ -1,0 +1,86 @@
+;;; Shared resource policy and checked QR for the experimental econometrics suite.
+(module exp.econ_core
+  (import result :as r)
+  (import exp.linalg_core :as m)
+  (import exp.linalg_decomp :as d)
+  (export EconLimits econ-limits econ-default-limits econ-fits? econ-qr econ-gemv)
+
+  ;; Cap individual packed allocations, model width, and iterative solver steps.
+  (struct EconLimits (cells int) (width int) (steps int))
+
+  ;; Check all three dimensions before doing any fixnum arithmetic.
+  (def- capacity? ((cells int) (width int) (steps int)) -> bool
+    (and (fixnump cells) (fixnump width) (fixnump steps)
+         (fx>= cells 1) (fx<= cells 33554432)
+         (fx>= width 1) (fx<= width 512)
+         (fx>= steps 1) (fx<= steps 10000)))
+
+  ;; Construct a checked allocation and iteration policy.
+  (def econ-limits ((cells int) (width int) (steps int)) -> (r/Result EconLimits str)
+    (if (capacity? cells width steps) (r/Ok (make-econlimits cells width steps))
+      (r/Err "econ: invalid resource limits")))
+
+  ;; Default policy supports medium-sized dense statistical designs.
+  (def econ-default-limits () -> EconLimits (make-econlimits 16777216 128 2000))
+
+  ;; Restore a static type only after a caller checks the underlying representation.
+  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+
+  ;; Validate untrusted shape, iteration count and policy together before allocating.
+  (def (econ-fits? a) ((rows int) (cols int) (steps int) (lim a)) -> bool
+    (and (fixnump rows) (fixnump cols) (fixnump steps)
+         (econlimits-p lim)
+         (let (((p (vec a)) (narrow lim)))
+           (and (fx= (len p) 4) (fixnump (at p 1)) (fixnump (at p 2)) (fixnump (at p 3))
+                (let ((cells (narrow (at p 1))) (width (narrow (at p 2))) (iters (narrow (at p 3))))
+                  (and (capacity? cells width iters) (fx>= cols 1) (fx<= cols width)
+                       (fx>= rows 1) (fx<= rows (fx/ cells cols)) (fx<= rows (fx/ 16777216 cols))
+                       (fx>= steps 0) (fx<= steps iters)))))))
+
+  ;; A column-relative rank test keeps units of measurement out of the decision.
+  (def- rank-ok? ((data f64-vec) (k i64) (j i64)) -> bool
+    (or (fx= j k)
+        (let ((diag (m/f64-abs (f64-vec-ref data (fx+ (fx* j k) j)))))
+          (and (f64> diag (f64* 2.0e-14 (rcol-max data k j 0 0.0)))
+               (rank-ok? data k (fx+ j 1))))))
+
+  ;; R is triangular, so only entries at or above the diagonal enter the scale.
+  (def- rcol-max ((data f64-vec) (k i64) (j i64) (i i64) (acc f64)) -> f64
+    (if (fx> i j) acc
+      (let ((x (m/f64-abs (f64-vec-ref data (fx+ (fx* i k) j)))))
+        (rcol-max data k j (fx+ i 1) (if (f64> x acc) x acc)))))
+
+  ;; Reuse thin Householder QR, rejecting designs with a numerically singular R.
+  (def (econ-qr a) ((data f64-vec) (n int) (k int) (lim a)) -> (r/Result d/QrFactor str)
+    (if (and (fixnump n) (fixnump k))
+      (qr-checked data n k lim)
+      (r/Err "econ: wide QR shape")))
+
+  ;; The shape gate also bounds every workspace allocated by the dense backend.
+  (def- (qr-checked a) ((data f64-vec) (n i64) (k i64) (lim a)) -> (r/Result d/QrFactor str)
+    (if (not (and (econ-fits? n k 0 lim) (fx>= n k) (fx= (f64-vec-len data) (fx* n k))))
+      (r/Err "econ: invalid QR shape")
+      (match (d/qr (m/make-matrix n k data))
+        ((r/Err e) (r/Err e))
+        ((r/Ok q)
+         (if (rank-ok? (m/matrix-data (d/qrfactor-r q)) k 0) (r/Ok q)
+           (r/Err "econ: rank-deficient design"))))))
+
+  ;; One contiguous dot product without boxing a separate vector object for each row.
+  (def- row-dot ((x f64-vec) (b f64-vec) (base i64) (j i64) (k i64) (sum f64)) -> f64
+    (if (fx= j k) sum
+      (row-dot x b base (fx+ j 1) k (f64+ sum (f64* (f64-vec-ref x (fx+ base j)) (f64-vec-ref b j))))))
+
+  ;; Apply identical row-major traversal regardless of allocation or collector settings.
+  (def- gemv-rows ((x f64-vec) (b f64-vec) (i i64) (base i64) (n i64) (k i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (gemv-rows x b (fx+ i 1) (fx+ base k) n k (put out i (row-dot x b base 0 k 0.0)))))
+
+  ;; Checked tall-and-narrow matrix-vector multiply without row materialization.
+  (def (econ-gemv a) ((x f64-vec) (b f64-vec) (lim a)) -> (r/Result f64-vec str)
+    (let ((k (len b)) (cells (len x)))
+      (if (and (fx> k 0) (fx= (fxmod cells k) 0) (econ-fits? (fx/ cells k) k 0 lim)
+               (m/f64-vec-all-finite-p x) (m/f64-vec-all-finite-p b))
+        (let* ((n (fx/ cells k)) (out (gemv-rows x b 0 0 n k (f64-vec-make n 0.0))))
+          (if (m/f64-vec-all-finite-p out) (r/Ok out) (r/Err "econ: predictor overflow")))
+        (r/Err "econ: invalid predictor data or shape")))))

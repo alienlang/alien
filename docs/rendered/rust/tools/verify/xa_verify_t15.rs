@@ -1026,6 +1026,10 @@ fn xan_t15_rw_scoped(e: Val, wenv: Val, want: Val) -> Val {
         let sr = xan_t15_rw_expr(head(tail(e)), wenv, None);
         if (al_at(sr, 0)).is_none() {
             sr
+        } else if (al_eq(head(e), sym("match")) &&
+            stringp(al_at(sr, 2)) &&
+            al_truthy(&(xan_t18a_t15_arms_p(tail(tail(e)))))) {
+            xan_t18a_t15_match(e, sr, wenv, want)
         } else if al_truthy(&(xan_t15_reck_p(al_at(sr, 2)))) {
             xan_t15_bad("Unmodelled record operation: record value as a match or case scrutinee")
         } else {

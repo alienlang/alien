@@ -461,6 +461,8 @@ typedef struct {
     uint32_t sym_dot, sym_list, sym_ok, sym_err;
     uint32_t sym_rest, sym_xam_mid, sym_s0_mg;
     uint32_t sym_match, sym_recv_match, sym_when_kw, sym_after_kw, sym_underscore;
+    uint32_t sym_if_some, sym_when_some, sym_if_match, sym_when_match;
+    uint32_t sym_record, sym_colon;
     uint32_t sym_trait, sym_impl, sym_super_kw;
 } SpecialSyms;
 
@@ -3735,6 +3737,16 @@ static int comp_resolve_upval(Compiler *c, uint32_t sym) {
     return -1;
 }
 
+/* Read-only lexical lookup (local or enclosing closure) without mutating upvalue tables. */
+static bool comp_has_lex_binding(const Compiler *c, uint32_t sym) {
+    for (const Compiler *cur = c; cur != NULL; cur = cur->parent) {
+        for (uint32_t i = cur->nlocals; i > 0; i--) {
+            if (cur->locals[i - 1].sym == sym) return true;
+        }
+    }
+    return false;
+}
+
 static void compile_emit_errf(Compiler *c, bool tail, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 static void compile_emit_errf(Compiler *c, bool tail, const char *fmt, ...) {
     char msg[512];
@@ -4146,6 +4158,7 @@ static void s0_validate_type_decl(VM *vm, Val args) {
 static bool is_thread_bad_head(const SymEntry *se) {
     static const char *const bad[] = {
         "quote", "__xa_vec_lit", "if", "cond", "case", "match", "recv-match",
+        "if-some", "when-some", "if-match", "when-match",
         "let", "let*", "par-let", "mv-let", "bind", "lambda", "progn", "and", "or",
         "def", "defun", "def-", "defun-local", "struct", "defstruct", "data",
         "module", "import", "export", "setq", "defvar", "while", "with-arena",
@@ -4155,6 +4168,85 @@ static bool is_thread_bad_head(const SymEntry *se) {
         if (se->len == strlen(bad[i]) && memcmp(se->name, bad[i], se->len) == 0) return true;
     }
     return false;
+}
+
+static inline bool s0_is_t18a_reserved_form(const VM *vm, uint32_t sid) {
+    const SpecialSyms *ss = &vm->sp_syms;
+    return sid == ss->sym_if_some || sid == ss->sym_when_some ||
+           sid == ss->sym_if_match || sid == ss->sym_when_match;
+}
+
+/* Return "record pattern" or "type pattern" when `pat` reaches a Wave-T18A `(record ...)` or `(: ...)` pattern
+   anywhere in pattern position (skipping `quote` and `__xa_vec_lit` literal patterns), or NULL otherwise. */
+static const char *s0_pat_find_t18a(VM *vm, Val pat) {
+    SpecialSyms *ss = &vm->sp_syms;
+    Val sbuf[64];
+    Val *stk = sbuf;
+    size_t top = 0, cap = 64;
+    const char *found = NULL;
+
+    #define T18P_PUSH(v_in) do { \
+        if (top == cap) { \
+            size_t nc = cap * 2u; \
+            Val *ns = xmalloc(nc * sizeof(Val)); \
+            memcpy(ns, stk, top * sizeof(Val)); \
+            if (stk != sbuf) free(stk); \
+            stk = ns; cap = nc; \
+        } \
+        stk[top++] = (v_in); \
+    } while (0)
+
+    T18P_PUSH(pat);
+    while (top > 0) {
+        Val p = stk[--top];
+        if (!is_pair(p)) continue;
+        Val hd = as_pair(p)->car;
+        if (!is_sym(hd)) continue;
+        uint32_t hid = sym_id(hd);
+        if (hid == ss->quote || hid == ss->sym_xa_vec_lit) continue;
+        if (hid == ss->sym_record) {
+            found = "record pattern";
+            break;
+        }
+        if (hid == ss->sym_colon) {
+            found = "type pattern";
+            break;
+        }
+        size_t mark = top;
+        Val cur = as_pair(p)->cdr;
+        while (is_pair(cur)) {
+            T18P_PUSH(as_pair(cur)->car);
+            cur = as_pair(cur)->cdr;
+        }
+        if (!is_nil(cur)) T18P_PUSH(cur);
+        for (size_t lo = mark, hi = top; lo + 1u < hi; lo++, hi--) {
+            Val tmp = stk[lo];
+            stk[lo] = stk[hi - 1u];
+            stk[hi - 1u] = tmp;
+        }
+    }
+    #undef T18P_PUSH
+    if (stk != sbuf) free(stk);
+    return found;
+}
+
+/* Scan all clauses of a `match` (`args = (scrutinee clause...)`) or `recv-match` (`args = (clause...)`) for a
+   Wave-T18A record or type pattern in pattern position, skipping `recv-match` `(:after ...)` timeout arms. */
+static const char *s0_match_find_t18a(VM *vm, Val args, bool is_recv) {
+    SpecialSyms *ss = &vm->sp_syms;
+    Val cls = is_recv ? args : (is_pair(args) ? as_pair(args)->cdr : VAL_NIL);
+    for (Val cur = cls; is_pair(cur); cur = as_pair(cur)->cdr) {
+        Val cl = as_pair(cur)->car;
+        if (!is_pair(cl)) continue;
+        Val pat = as_pair(cl)->car;
+        if (is_recv && is_pair(pat) && is_sym(as_pair(pat)->car) &&
+            sym_id(as_pair(pat)->car) == ss->sym_after_kw) {
+            continue;
+        }
+        const char *hit = s0_pat_find_t18a(vm, pat);
+        if (hit) return hit;
+    }
+    return NULL;
 }
 
 static void validate_thread_step(VM *vm, Val step) {
@@ -4670,6 +4762,27 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
         if (hid == ss->sym_defmacro) {
             compile_emit_errf(c, tail, "defmacro is only allowed at top level");
             return;
+        }
+
+        /* Wave-T18A optional binding forms: not evaluated by Stage-0 */
+        if (s0_is_t18a_reserved_form(vm, hid)) {
+            compile_emit_errf(c, tail,
+                              "Stage-0: %s is not supported (compiler modules may not use Wave-T18 forms)",
+                              vm->syms[hid].name);
+            return;
+        }
+
+        /* Wave-T18A record/type patterns in match/recv-match pattern position: not evaluated by Stage-0.
+           Preserve ordinary call precedence when `match`/`recv-match` is bound locally or globally. */
+        if ((hid == ss->sym_match || hid == ss->sym_recv_match) &&
+            !comp_has_lex_binding(c, hid) && vm->globals[hid] == VAL_UNDEF) {
+            const char *t18_pat = s0_match_find_t18a(vm, args, hid == ss->sym_recv_match);
+            if (t18_pat) {
+                compile_emit_errf(c, tail,
+                                  "Stage-0: %s is not supported (compiler modules may not use Wave-T18 forms)",
+                                  t18_pat);
+                return;
+            }
         }
 
         /* (__xa_vec_lit ...) */
@@ -5483,6 +5596,9 @@ static void compile_expr_inner(Compiler *c, Val expr, bool tail) {
                 fn_sym = sym_id(as_pair(fn_hdr)->car);
             } else {
                 vm_errorf(vm, "%s requires name, params, and body", vm->syms[hid].name);
+            }
+            if (s0_is_t18a_reserved_form(vm, fn_sym)) {
+                vm_errorf(vm, "Cannot define function with reserved name %s", vm->syms[fn_sym].name);
             }
             Val plist = as_pair(as_pair(args)->cdr)->car;
             Val body = as_pair(as_pair(args)->cdr)->cdr;
@@ -9906,6 +10022,12 @@ static void vm_init(VM *vm, bool gc_stress) {
     ss->sym_when_kw    = intern_sym(vm, ":when");
     ss->sym_after_kw   = intern_sym(vm, ":after");
     ss->sym_underscore = intern_sym(vm, "_");
+    ss->sym_if_some    = intern_sym(vm, "if-some");
+    ss->sym_when_some  = intern_sym(vm, "when-some");
+    ss->sym_if_match   = intern_sym(vm, "if-match");
+    ss->sym_when_match = intern_sym(vm, "when-match");
+    ss->sym_record     = intern_sym(vm, "record");
+    ss->sym_colon      = intern_sym(vm, ":");
     ss->sym_trait      = intern_sym(vm, "trait");
     ss->sym_impl       = intern_sym(vm, "impl");
     ss->sym_super_kw   = intern_sym(vm, ":super");
@@ -10762,7 +10884,12 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                 return res;
             }
 
-            if (hid == ss->sym_match && is_pair(args)) {
+            if (hid == ss->sym_match && is_pair(args) &&
+                !s0_lex_has(vm, hid) && vm->globals[hid] == VAL_UNDEF) {
+                if (s0_match_find_t18a(vm, args, false)) {
+                    vm->root_top = rsave;
+                    return expr;
+                }
                 Val scr = s0_expand_expr(vm, as_pair(args)->car, 0);
                 root_push(vm, scr);
                 Val ncls = s0_expand_match_cls(vm, as_pair(args)->cdr, false);
@@ -10771,11 +10898,21 @@ static Val s0_expand_expr_inner(VM *vm, Val expr, int step) {
                 return res;
             }
 
-            if (hid == ss->sym_recv_match) {
+            if (hid == ss->sym_recv_match &&
+                !s0_lex_has(vm, hid) && vm->globals[hid] == VAL_UNDEF) {
+                if (s0_match_find_t18a(vm, args, true)) {
+                    vm->root_top = rsave;
+                    return expr;
+                }
                 Val ncls = s0_expand_match_cls(vm, args, true);
                 Val res = alloc_pair(vm, hd, ncls);
                 vm->root_top = rsave;
                 return res;
+            }
+
+            if (s0_is_t18a_reserved_form(vm, hid)) {
+                vm->root_top = rsave;
+                return expr;
             }
 
             if (hid == ss->sym_thread_last && is_pair(args)) {
@@ -10875,6 +11012,7 @@ static bool s0_is_reserved_macro_name(VM *vm, uint32_t sid) {
            sid == ss->sym_progn || sid == ss->sym_catch_return ||
            sid == ss->sym_return_val || sid == ss->sym_xa_vec_lit ||
            sid == ss->sym_rest || sid == ss->sym_match || sid == ss->sym_recv_match ||
+           s0_is_t18a_reserved_form(vm, sid) ||
            sid == ss->sym_xam_mid || sid == ss->sym_s0_mg;
 }
 
@@ -12563,6 +12701,136 @@ static int run_self_test(bool gc_stress) {
             }
             vm_trap_pop(&tvm6, &ttf6);
             vm_destroy(&tvm6);
+        }
+        /* Wave-T18A: reserved names (`if-some`, `when-some`, `if-match`, `when-match`), `->>` bad heads, and
+           Stage-0 rejection of reached binding forms and record/type patterns in pattern position. */
+        {
+            static const char *const t18a_ok_src =
+                "(type T18Req (record (:method str) (:path str) (:timeout :opt i64)))\n"
+                "(def t18-host ((r T18Req)) -> i64 (len (get r ':path)))\n"
+                "(def record (x) (+ x 1))\n"
+                "(defmacro t18-boom (x) '(error \"BOOM\"))\n"
+                "(defmacro t18-emit-is () '(if-some (x 1) x 0))\n"
+                "(list (t18-host (map ':method \"GET\" ':path \"/ab\"))\n"
+                "      (record 41)\n"
+                "      (if nil (if-some (x 1) x 0) 1)\n"
+                "      (if nil (when-some (x 1) x) 2)\n"
+                "      (if nil (if-match (record (:a x)) (map) x 0) 3)\n"
+                "      (if nil (when-match (: n i64) 7 n) 4)\n"
+                "      (if nil (match (map) ((record (:a x)) x)) 5)\n"
+                "      (if nil (match 7 ((: n i64) n)) 6)\n"
+                "      (if nil (recv-match ((record (:a x)) x) ((:after 1) 0)) 7)\n"
+                "      (if nil (if-some (t18-boom 1) t18-boom) 8)\n"
+                "      (car '(if-some (x 1) x))\n"
+                "      (car '(record (:a x)))\n"
+                "      (car '(: n i64))\n"
+                "      (equal (xa-try (lambda () (t18-emit-is)))\n"
+                "             #(err \"Stage-0: if-some is not supported (compiler modules may not use Wave-T18 forms)\"))\n"
+                "      (equal (xa-try (lambda () (match 1 ('(record (:a x)) 1) ('(: n i64) 2) (#((record (:b y))) 3))))\n"
+                "             #(err \"Unbound symbol: match\")))\n";
+            VM tvm18;
+            vm_init(&tvm18, gc_stress);
+            Val r18 = vm_run_source(&tvm18, t18a_ok_src, strlen(t18a_ok_src), NULL);
+            Val f18 = format_sexp_val(&tvm18, r18);
+            if (strcmp(((ObjStr *)as_obj(f18))->data,
+                       "(3 42 1 2 3 4 5 6 7 8 if-some record : t t)") != 0) {
+                fprintf(stderr, "[stage0_vm --self-test] T18A positive/unreached block FAILED: %s\n",
+                        ((ObjStr *)as_obj(f18))->data);
+                ok3 = false;
+            }
+            vm_destroy(&tvm18);
+        }
+        {
+            static const char t18a_nul_src[] =
+                "(def |if-some\0x| (x) (+ x 1)) (->> 5 |if-some\0x|)\n";
+            VM tvm18n;
+            vm_init(&tvm18n, gc_stress);
+            Val r18n = vm_run_source(&tvm18n, t18a_nul_src, sizeof(t18a_nul_src) - 1u, NULL);
+            if (!(is_fix(r18n) && unbox_fix(r18n) == 6)) {
+                fprintf(stderr, "[stage0_vm --self-test] T18A embedded-NUL symbol block FAILED\n");
+                ok3 = false;
+            }
+            vm_destroy(&tvm18n);
+        }
+        /* Regression: ordinary global/lexical functions named `match`/`recv-match` keep call precedence
+           (both with and without active user macros) and are not misread as Wave-T18A patterns. */
+        {
+            static const char *const t18a_shadow_src =
+                "(defmacro t18-m42 () 42)\n"
+                "(def record (x) (lambda () x))\n"
+                "(def : (a b) (lambda () (+ a b)))\n"
+                "(def match (v cl) (list v cl))\n"
+                "(def recv-match (cl) cl)\n"
+                "(def call-gmatch () (match 7 ((record (t18-m42)))))\n"
+                "(def call-grecv () (list (recv-match ((record (t18-m42)))) (recv-match ((: 40 2)))))\n"
+                "(def call-lex ()\n"
+                "  (let ((match (lambda (v cl) (list 'loc v cl)))\n"
+                "        (recv-match (lambda (cl) (list 'rloc cl))))\n"
+                "    (list (match 7 ((record (t18-m42))))\n"
+                "          ((lambda () (match 8 ((: 40 2)))))\n"
+                "          (recv-match ((record 9))))))\n"
+                "(list (call-gmatch) (call-grecv) (call-lex))\n";
+            VM tvm18s;
+            vm_init(&tvm18s, gc_stress);
+            Val r18s = vm_run_source(&tvm18s, t18a_shadow_src, strlen(t18a_shadow_src), NULL);
+            Val f18s = format_sexp_val(&tvm18s, r18s);
+            if (strcmp(((ObjStr *)as_obj(f18s))->data,
+                       "((7 42) (42 42) ((loc 7 42) (loc 8 42) (rloc 9)))") != 0) {
+                fprintf(stderr, "[stage0_vm --self-test] T18A match/recv-match call precedence FAILED: %s\n",
+                        ((ObjStr *)as_obj(f18s))->data);
+                ok3 = false;
+            }
+            vm_destroy(&tvm18s);
+        }
+        static const struct { const char *src; const char *want; } t18a_rej[] = {
+            { "(defmacro if-some (x) x)", "Cannot define macro with reserved name if-some" },
+            { "(defmacro when-some (x) x)", "Cannot define macro with reserved name when-some" },
+            { "(defmacro if-match (x) x)", "Cannot define macro with reserved name if-match" },
+            { "(defmacro when-match (x) x)", "Cannot define macro with reserved name when-match" },
+            { "(def if-some (x) x)", "Cannot define function with reserved name if-some" },
+            { "(defun when-some (x) x)", "Cannot define function with reserved name when-some" },
+            { "(def- if-match (x) x)", "Cannot define function with reserved name if-match" },
+            { "(defun-local when-match (x) x)", "Cannot define function with reserved name when-match" },
+            { "(def (if-some a) ((x a)) x)", "Cannot define function with reserved name if-some" },
+            { "(->> 1 if-some)", "Invalid ->> step: if-some" },
+            { "(->> 1 (when-some (x 2) x))", "Invalid ->> step: (when-some (x 2) x)" },
+            { "(->> 1 if-match)", "Invalid ->> step: if-match" },
+            { "(->> 1 (when-match _ 2))", "Invalid ->> step: (when-match _ 2)" },
+            { "(if-some (x 1) x 0)",
+              "Stage-0: if-some is not supported (compiler modules may not use Wave-T18 forms)" },
+            { "(if-some ((x 1) ((y i64) (+ x 2))) (list x y) 'none)",
+              "Stage-0: if-some is not supported (compiler modules may not use Wave-T18 forms)" },
+            { "(when-some (x 1) x)",
+              "Stage-0: when-some is not supported (compiler modules may not use Wave-T18 forms)" },
+            { "(if-match (record (:a x)) (map ':a 1) x -1)",
+              "Stage-0: if-match is not supported (compiler modules may not use Wave-T18 forms)" },
+            { "(when-match (: n i64) 7 n)",
+              "Stage-0: when-match is not supported (compiler modules may not use Wave-T18 forms)" },
+            { "(match (map ':a 1) ((record (:a x)) x))",
+              "Stage-0: record pattern is not supported (compiler modules may not use Wave-T18 forms)" },
+            { "(match (cons (map ':a 1) nil) ((cons (record (:a x) &open) _) x))",
+              "Stage-0: record pattern is not supported (compiler modules may not use Wave-T18 forms)" },
+            { "(match 7 (nil 0) ((: n i64) n))",
+              "Stage-0: type pattern is not supported (compiler modules may not use Wave-T18 forms)" },
+            { "(match #(7 8) ((vec (: n i64) _) n))",
+              "Stage-0: type pattern is not supported (compiler modules may not use Wave-T18 forms)" },
+            { "(recv-match ((:after 1) 0) ((record (:k v)) v))",
+              "Stage-0: record pattern is not supported (compiler modules may not use Wave-T18 forms)" },
+            { "(recv-match ((:after 1) 0) ((or (: n i64) (: n str)) n))",
+              "Stage-0: type pattern is not supported (compiler modules may not use Wave-T18 forms)" }
+        };
+        for (volatile size_t ti = 0; ti < sizeof(t18a_rej) / sizeof(t18a_rej[0]); ti++) {
+            VM tvm18r;
+            vm_init(&tvm18r, gc_stress);
+            if (!s0_selftest_source_raises(&tvm18r, t18a_rej[ti].src)) {
+                fprintf(stderr, "[stage0_vm --self-test] T18A expected error for: %s\n", t18a_rej[ti].src);
+                ok3 = false;
+            } else if (strcmp(tvm18r.err_msg, t18a_rej[ti].want) != 0) {
+                fprintf(stderr, "[stage0_vm --self-test] T18A msg mismatch for %s: got '%s', want '%s'\n",
+                        t18a_rej[ti].src, tvm18r.err_msg, t18a_rej[ti].want);
+                ok3 = false;
+            }
+            vm_destroy(&tvm18r);
         }
         /* Wave-T9C: a user macro or def named `trait`/`impl` keeps its own meaning, exactly as for `type`. */
         {

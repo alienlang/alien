@@ -1030,13 +1030,14 @@ func xaAirLUniqSymBase(e any, env any, st any) any {
 	}
 }
 
-// Builtins always allocating a fresh container, mapped to its kind, else nil.
+// Builtins always allocating a fresh container (any even-arity `map` literal, as xa-uq-fresh-prod-type), mapped to its
+// kind, else nil.
 func xaAirLUniqFreshBase(bn any, argc any) any {
 	if ((argc == 1) && alEqual(bn, "strbuf-new")) {
 		return "strbuf"
 	} else if (alEqual(bn, "vec") || ((argc == 2) && alEqual(bn, "vec-make"))) {
 		return "vec"
-	} else if ((alEqual(bn, "make-map") || alEqual(bn, "map")) && (argc == 0)) {
+	} else if ((alEqual(bn, "make-map") && (argc == 0)) || (alEqual(bn, "map") && (alMod(argc, 2) == 0))) {
 		return "map"
 	} else if (((argc == 2) && (alEqual(bn, "i64-vec-make") || alEqual(bn, "ffi-read-i64-vec"))) ||
 		((argc == 1) && alEqual(bn, "i64-vec-from-list"))) {
@@ -1130,8 +1131,8 @@ func xaAirLUniqUpdIdx(bn any, argc any) any {
 
 // Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
 // fresh-container builtin, a direct call of a `!T`-returning module function, an update chain on one, or an
-// `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every value arm yields that kind (the uniqueness checker's
-// `ufresh` join, where each arm consumes its owner, so no live binding can observe the joined value); else nil.
+// `if`/`cond`/`case`/`progn`/`let`/`let*`/`mv-let` join (an ADT `match` expansion included) whose every value arm
+// yields that kind (the uniqueness checker's `ufresh` join, where each arm consumes its owner); else nil.
 func xaAirLUniqExprBase(e any, env any, st any) any {
 	return xaAirLUniqWalk([]any{alCons(e, nil)}, nil, env, st)
 }

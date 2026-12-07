@@ -2580,6 +2580,7 @@ function xalCheckPureRegularCall(hd, expr, bnd, rem, ctx, allowed, effects, vmap
   } else if ((al_truthy(xalPureSpecialP(hd)) ||
     al_truthy(xalPureBuiltinP(hd)) ||
     al_truthy(xalT18ContractHeadP(hd)) ||
+    al_truthy(xalT18aExprHeadP(hd)) ||
     ((!(allowed === null)) && allowed.has(hd)))) {
     if (al_truthy(xalProperListP(tail(expr)))) {
       return xalCheckExprPureLoop(xalPurePush(reverse(tail(expr)), bnd, rem), ctx, allowed, effects, vmap, tmap, epset);

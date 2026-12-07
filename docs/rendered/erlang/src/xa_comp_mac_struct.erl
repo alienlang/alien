@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 101 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 102 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_str_has_upper_p/3, xa_mac_used_sym/2, xa_mac_used_list/3, xa_mac_used_names/2, xa_mac_gensym_pfx/2, xa_mac_gensym/1, xa_mac_bnds_typed_p/1, xa_mac_bnd_var/1, xa_mac_even_len_p/1, xa_rev_prepend_safe/2, xa_mac_build_map_put/2, xa_mac_has_match_str/3, xa_mac_has_match_loop/1, xa_defun_has_ret_p/1, xa_parse_lambda_hdr/1, xa_sym_bang_p/1, xa_defun_split_cap/1, xa_split_defun_sig/1, xa_ret_pred_head_sym_p/1, xa_ret_user_type_head_p/2, xa_ret_or_union_shape_p/1, xa_ret_or_type_args_loop/2, xa_ret_or_type_union_p/2, xa_ret_pred_head_ctx_p/2, xa_ret_pred_head_p/1, xa_split_ret_refinement_tp/4, xa_split_ret_refinement_in/3, xa_cap_name_valid_p/1, xa_fmt_cap_list_loop/2, xa_parse_one_cap_in/2, xa_parse_cap_list_in/4, xa_parse_fn_cap_spec_in/2, xa_split_defun_contracts/4, xa_wrap_ensures_loop/3, xa_wrap_requires_loop/3, xa_wrap_decreases_loop/3, xa_contract_result_names/3, xa_cc_copy_vec/2, xa_cc_copy_map/1, xa_cc_copy_tag_p/1, xa_cc_borrow_read_p/1, xa_cc_str_mem_p/2, xa_cc_pset_union/2, xa_cc_mut_mark/2, xa_cc_mut_init_env/3, xa_cc_mut_shadow_syms/2, xa_cc_mut_mark_call/3, xa_cc_mut_seq/5, xa_cc_mut_eval_let/7, xa_cc_mut_eval_letstar/6, xa_cc_mut_eval_cond/6, xa_cc_mut_eval_case/6, xa_cc_mut_eval_or/6, xa_cc_mut_finish_call/6, xa_cc_mut_eval/5, xa_cc_mut_cont/4, xa_cc_any_consumed_free_p/5, xa_cc_copy_bind/3, xa_cc_shared_binds/2, xa_cc_copy_binds_loop/8, xa_cc_copy_binds/7, xa_cc_any_free_p/3, xa_wrap_contracts_mv_uq/8, xa_mac_params_need_p/1, xa_mac_ret_needs_p/2, xa_mac_top_needs_p/1, xa_mac_field_name/1, xa_mac_field_type_in/3, xa_chk_not_values_type/1, xa_mac_field_texpr_p_in/3, xa_mac_struct_fields_in_with/3, xa_data_str_hash/4, xa_data_alloc_base_loop/3, xa_data_alloc_base_tag/2, xa_mac_struct_ftypes_in/4, xa_mac_struct_rawftypes/2, xa_mac_validate_fields/4, xa_mac_data_build_vmeta_in/8, xa_mac_data_put_vars/5, xa_chk_user_type_name/2, xa_mac_shad_bi_p/1, xa_mac_mark_shad_bi/2, xa_mac_mark_field_shad/4, xa_mac_mark_data_shad/2, xa_mac_bi_sym/2, xa_mac_collect_hdrs/3, xa_mac_collect_bodies/2, xa_mac_collect_structs/2, xa_mac_struct_fnames/2, xa_mac_struct_mk_params/2, xa_mac_struct_update_fields/5, xa_mac_gen_hdr/2, xa_mac_gen_eff_syms/2, xa_mac_gen_caps/1, xa_mac_gen_defun/5, xa_mac_gen_defun_pure/5, xa_mac_struct_field_fns/10, xa_mac_expand_defstruct/3, xa_mac_data_field_fns/10, xa_mac_data_expand_vars/8, xa_mac_expand_data/3]).
+-export([xa_str_has_upper_p/3, xa_mac_used_sym/2, xa_mac_used_list/3, xa_mac_used_names/2, xa_mac_gensym_pfx/2, xa_mac_gensym/1, xa_mac_bnds_typed_p/1, xa_mac_bnd_var/1, xa_mac_even_len_p/1, xa_rev_prepend_safe/2, xa_mac_build_map_put/2, xa_mac_has_match_str/3, xa_mac_has_match_loop/1, xa_defun_has_ret_p/1, xa_parse_lambda_hdr/1, xa_sym_bang_p/1, xa_defun_split_cap/1, xa_split_defun_sig/1, xa_ret_pred_head_sym_p/1, xa_ret_user_type_head_p/2, xa_ret_or_union_shape_p/1, xa_ret_or_type_args_loop/2, xa_ret_or_type_union_p/2, xa_ret_pred_head_ctx_p/2, xa_ret_pred_head_p/1, xa_split_ret_refinement_tp/4, xa_split_ret_refinement_in/3, xa_cap_name_valid_p/1, xa_fmt_cap_list_loop/2, xa_parse_one_cap_in/2, xa_parse_cap_list_in/4, xa_parse_fn_cap_spec_in/2, xa_split_defun_contracts/4, xa_wrap_ensures_loop/3, xa_wrap_requires_loop/3, xa_wrap_decreases_loop/3, xa_contract_result_names/3, xa_cc_copy_vec/2, xa_cc_copy_map/1, xa_cc_copy_tag_p/1, xa_cc_borrow_read_p/1, xa_cc_str_mem_p/2, xa_cc_pset_union/2, xa_cc_mut_mark/2, xa_cc_mut_init_env/3, xa_cc_mut_shadow_syms/2, xa_cc_mut_mark_call/3, xa_cc_mut_seq/5, xa_cc_mut_eval_let/7, xa_cc_mut_eval_letstar/6, xa_cc_mut_eval_cond/6, xa_cc_mut_eval_case/6, xa_cc_mut_eval_or/6, xa_cc_mut_finish_call/6, xa_cc_mut_eval/5, xa_cc_mut_cont/4, xa_cc_any_consumed_free_p/5, xa_cc_copy_bind/3, xa_cc_shared_binds/2, xa_cc_copy_binds_loop/8, xa_cc_copy_binds/7, xa_cc_copy_binds_u/7, xa_cc_any_free_p/3, xa_wrap_contracts_mv_uq/8, xa_mac_params_need_p/1, xa_mac_ret_needs_p/2, xa_mac_top_needs_p/1, xa_mac_field_name/1, xa_mac_field_type_in/3, xa_chk_not_values_type/1, xa_mac_field_texpr_p_in/3, xa_mac_struct_fields_in_with/3, xa_data_str_hash/4, xa_data_alloc_base_loop/3, xa_data_alloc_base_tag/2, xa_mac_struct_ftypes_in/4, xa_mac_struct_rawftypes/2, xa_mac_validate_fields/4, xa_mac_data_build_vmeta_in/8, xa_mac_data_put_vars/5, xa_chk_user_type_name/2, xa_mac_shad_bi_p/1, xa_mac_mark_shad_bi/2, xa_mac_mark_field_shad/4, xa_mac_mark_data_shad/2, xa_mac_bi_sym/2, xa_mac_collect_hdrs/3, xa_mac_collect_bodies/2, xa_mac_collect_structs/2, xa_mac_struct_fnames/2, xa_mac_struct_mk_params/2, xa_mac_struct_update_fields/5, xa_mac_gen_hdr/2, xa_mac_gen_eff_syms/2, xa_mac_gen_caps/1, xa_mac_gen_defun/5, xa_mac_gen_defun_pure/5, xa_mac_struct_field_fns/10, xa_mac_expand_defstruct/3, xa_mac_data_field_fns/10, xa_mac_data_expand_vars/8, xa_mac_expand_data/3]).
 
 %% Scans a string slice for any ASCII uppercase byte (`A`–`Z`) so frontend and macro scanners can skip
 %% `string-downcase` on already-lowercase identifiers.
@@ -227,8 +227,9 @@ xa_mac_has_match_loop(Stk) ->
                     Args = al_cdr(Expr),
                     case al_null(is_atom(Hd)) of
                         true -> xa_mac_has_match_loop(xa_rev_prepend_safe(Expr, Rem));
-                        false ->
-                            case Hd of
+                        false -> case al_truthy(xa_str_in(al_str(Hd), "if-some", "when-some", "if-match", "when-match")) of
+                            true -> true;
+                            false -> case Hd of
                                 AlCase_1 when AlCase_1 =:= match; AlCase_1 =:= bind; AlCase_1 =:= 'recv-match'; AlCase_1 =:= 'par-let'; AlCase_1 =:= future; AlCase_1 =:= '->>'; AlCase_1 =:= quasiquote; AlCase_1 =:= unquote; AlCase_1 =:= 'unquote-splicing' -> true;
                                 quote -> xa_mac_has_match_loop(Rem);
                                 map -> case al_truthy(xa_mac_even_len_p(Args)) of
@@ -270,6 +271,7 @@ xa_mac_has_match_loop(Stk) ->
                                         end
                                 end
                             end
+                        end
                     end
             end
     end.
@@ -866,7 +868,7 @@ xa_cc_mut_mark_call(Pvals, Pu, Mut) ->
     case ((Pvals =:= nil orelse Pvals =:= []) orelse (Pu =:= nil orelse Pu =:= [])) of
         true -> Mut;
         false ->
-            Mut1 = case al_truthy(al_car(Pu)) of
+            Mut1 = case is_list(al_car(Pu)) of
                 true -> xa_cc_mut_mark(al_car(Pvals), Mut);
                 false -> Mut
             end,
@@ -1315,7 +1317,13 @@ xa_cc_copy_binds_loop(Params, Pu, Dead, Val, Free, Mut, Uid, Acc) ->
 
 %% Reuse the affine checker (including lexical shadowing and callee ownership) to detect moves and
 %% potential in-place mutations in the body.
-xa_cc_copy_binds(Fname, Params, Pu, Enss, Body, Results, State) ->
+xa_cc_copy_binds(Fname, Params, Pu0, Enss, Body, Results, State) ->
+    Pu = xa_bor_uniq_only(Pu0),
+    xa_cc_copy_binds_u(Fname, Params, Pu, Enss, Body, Results, State).
+
+%% Worker of `xa-cc-copy-binds` over the owned (`!T`) slots only: a `&` borrow parameter is never mutated by its
+%% callee, so a postcondition reading it needs no pre-state copy.
+xa_cc_copy_binds_u(Fname, Params, Pu, Enss, Body, Results, State) ->
     case (Pu =:= nil orelse Pu =:= []) of
         true -> nil;
         false ->
@@ -1648,6 +1656,10 @@ xa_mac_validate_fields(Fields, Pfx, Ctx, Seen) ->
     true -> al_car(Sp);
     false -> Sp
 end)),
+                    _B = case (is_list(Sp) andalso Sp =/= []) of
+                        true -> xa_bor_chk_not_here(al_nth(1, Sp));
+                        false -> true
+                    end,
                     case (not al_null(xa_sb_has_p(Fnm, Seen))) of
                         true -> error((Pfx ++ (": duplicate field name " ++ (Fnm ++ (" in " ++ Ctx)))));
                         false -> xa_mac_validate_fields(al_cdr(Fields), Pfx, Ctx, xa_sb_put(Fnm, true, Seen))
@@ -1675,7 +1687,7 @@ xa_mac_data_build_vmeta_in(Tname, Vars, Base, Idx, Acc, Racc, Stbl, Tpset) ->
                             true -> string:lowercase(al_str(V));
                             false -> string:lowercase(al_str(al_car(V)))
                         end,
-                        case ((Vname =:= "nil") orelse (Vname =:= "t") orelse (Vname =:= "_")) of
+                        case al_truthy(xa_str_in(Vname, "nil", "t", "_", "record", ":")) of
                             true -> error(("Data error: reserved variant name " ++ Vname));
                             false ->
                                 Fspecs = case (is_list(V) andalso V =/= []) of
@@ -1727,7 +1739,8 @@ xa_mac_data_put_vars(Vmeta, Tname, Base, Allv, Stbl) ->
 xa_chk_user_type_name(Nm, Pfx) ->
     case ((al_len(Nm) =:= 0) orelse (al_at(Nm, 0) =:= 33) orelse al_truthy(xa_builtin_type_name_p(Nm))) of
         true -> error((Pfx ++ (": cannot redefine builtin type " ++ Nm)));
-        false -> xa_rec_chk_decl_name(Nm)
+        false -> _B = xa_bor_chk_type_name(Nm),
+        xa_rec_chk_decl_name(Nm)
     end.
 
 %% Recognizes builtin names used in compiler-generated struct/ADT helpers that must switch to `__xa_b_*` if shadowed.

@@ -1,0 +1,1 @@
+COMPILE-ERROR: Match error: record pattern default for :a needs a binder or _

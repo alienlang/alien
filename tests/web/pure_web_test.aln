@@ -11,6 +11,8 @@
 (import exp.deflate :as deflate)
 (import exp.graphql :as gql)
 (import acr_proto :as pb)
+(import exp.db.store :as db)
+(import exp.db.types :as dt)
 (import exp.web.types :as wt)
 (import exp.web.router :as wr)
 (import exp.web.html :as wh)
@@ -366,8 +368,70 @@
 (def- make-zeros ((n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (make-zeros (fx- n 1) (strbuf-push-byte! sb 0))))
 
+;; Unwrap fixture setup, where any store error is a test failure.
+(def- (db-ok a) ((r (res/Result a dt/DbErr))) -> a
+  (match r ((res/Ok v) v) ((res/Err _) (error "unexpected database error"))))
+
+;; Construct one existing-row replacement for the fixture table.
+(def- batch-row ((id i64) (v i64)) -> dt/DbRow
+  (dt/make-dbrow id (vec (dt/DbInt id) (dt/DbInt v))))
+
+;; Prepare the same World-like table with or without a synchronous secondary index.
+(def- batch-fixture ((indexed bool)) -> db/DbEngine
+  (let* ((schema (dt/make-tableschema 1 "items" 1 "id"
+                   (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef "value" 'i64 nil ""))
+                   (if indexed (list (dt/make-indexdef "value_idx" "value" nil)) nil) 'off))
+         (snap (db-ok (db/db-create-table (db/db-empty-snap "batch-fixture-db") schema)))
+         (seeded (db-ok (db/db-snap-put snap 1 (batch-row 1 10)))))
+    (db/make-dbengine (db-ok (db/db-ensure-col-segment seeded 1 1)) nil 0 (map) 1 nil 1)))
+
+;; Stage a batch through the ordinary serial transaction entry point.
+(def- commit-batch ((eng db/DbEngine) (rows (list dt/DbRow))) -> (res/Result (tuple db/DbEngine bool (list db/TxnOp)) dt/DbErr)
+  (db/db-exec-txn eng
+    (lambda ((tx db/DbTxn)) -> (res/Result (pair db/DbTxn bool) dt/DbErr)
+      (match (db/db-txn-overwrite-batch tx 1 rows)
+        ((res/Err e) (res/Err e))
+        ((res/Ok staged) (res/Ok (cons staged t)))))))
+
+;; Replacements publish once, preserve prior roots and discard stale column projections.
+(def- test-batch-overwrites ((indexed bool)) -> bool
+  (let* ((eng (batch-fixture indexed)) (old (db/dbengine-snap eng))
+         (a (batch-row 1 20)) (b (batch-row 1 30))
+         (next (db/dbengine-snap (at (db-ok (commit-batch eng (list a b))) 0)))
+         (td (db-ok (db/db-table-by-id next 1))))
+    (and (chk "batch-one-commit" (and (fx= (db/dbsnap-tx-id next) 1) (fx= (db/dbsnap-lsn next) 4)))
+         (chk "batch-snapshot-isolation" (equal (db-ok (db/db-snap-get old 1 1)) (batch-row 1 10)))
+         (chk "batch-last-wins" (equal (db-ok (db/db-snap-get next 1 1)) b))
+         (chk "batch-pk-order-and-clear-projections"
+           (and (equal (db/db-pk-range next 1 1 1 1) (list b)) (fx= (len (db/tabledata-col-segs td)) 0)))
+         (chk "batch-reject-missing"
+           (match (commit-batch eng (list a (batch-row 2 20)))
+             ((res/Err (dt/DbErrNotFound _)) t) (_ nil)))
+         (chk "batch-reject-arity"
+           (match (commit-batch eng (list a (dt/make-dbrow 1 #())))
+             ((res/Err (dt/DbErrConstraint _)) t) (_ nil)))
+         (chk "batch-index-updated"
+           (or (not indexed) (and (null (db/db-index-eq next 1 "value_idx" (dt/DbInt 10)))
+                                  (null (db/db-index-eq next 1 "value_idx" (dt/DbInt 20)))
+                                  (equal (db/db-index-eq next 1 "value_idx" (dt/DbInt 30)) (list b))))))))
+
+;; A serial batch must emit chronological WAL operations and fence an overlapping SI writer.
+(def- test-batch-bookkeeping () -> bool
+  (let* ((lease (db/db-begin-si (batch-fixture nil) 0 5000))
+         (a (batch-row 1 20)) (b (batch-row 1 30))
+         (out (db-ok (commit-batch (car lease) (list a b))))
+         (stale (db-ok (db/db-txn-overwrite-batch (cdr lease) 1 (list a)))))
+    (and (chk "batch-wal-chronology" (equal (at out 2) (list (db/TxnPut 1 1 a) (db/TxnPut 1 1 b))))
+         (chk "batch-records-si-conflict"
+           (match (db/db-commit-si (at out 0) stale 1)
+             ((res/Err (dt/DbErrConflict _)) t) (_ nil))))))
+
+;; Run pure web primitives and immutable batch transaction regressions.
 (def main () -> i64
-  (if (and (test-huffman)
+  (if (and (test-batch-overwrites nil)
+           (test-batch-overwrites t)
+           (test-batch-bookkeeping)
+           (test-huffman)
            (test-router)
            (test-html-xss)
            (test-middleware)

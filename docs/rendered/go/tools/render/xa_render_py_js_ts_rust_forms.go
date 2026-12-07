@@ -1858,7 +1858,7 @@ func xarRenderDefunEnvEx(form any, isLocal any, isMacro any, env0 any, stbl any,
 	bnote := func() any { if alTruthy(hasBounds) { return xarBoundsNoteIn(tvars, bounds, env0, stbl, kw, lang, nil) }; return "" }()
 	stblTp0 := xarStblWithEvset(xarStblWithTpset(stblIn, tpset), evset)
 	stblTp1 := func() any { if alTruthy(hasAllBounds) { return xarStblWithBoundsIn(stblTp0, env0, allTps, allBounds, tpset) }; return stblTp0 }()
-	stblTp2 := func() any { if (alEqual(lang, "rust") && alTruthy(hasAllBounds)) { return xarStblWithParamTys(stblTp1, params) }; return stblTp1 }()
+	stblTp2 := xarT18RustFnTypes(lang, rest, hasAllBounds, stblTp1, params)
 	tgenPy0 := xarPyTgen(tvars, bounds, env0, stbl, kw, nil)
 	tgenTs0 := xarBrTgen(tvars, bounds, env0, stbl, kw, "ts", nil)
 	tgenRs := xarBrTgen(tvars, bounds, env0, stbl, kw, "rust", nil)

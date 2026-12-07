@@ -34,7 +34,7 @@
     <img class="pg-lockup pg-img-light" src="./assets/brand/alien-lockup-light.svg" alt="Alien" height="24">
     <span class="pg-brand-sep" aria-hidden="true">/</span>
     <span class="pg-title">AlienPic Full-Stack Playground</span>
-    <span class="pg-badge" id="pg-badge-stack">AlienOS · UI · Web · DB · Warehouse · ML</span>
+    <span class="pg-badge" id="pg-badge-stack">AlienOS · Touch · Web · DB (AQL) · DW (AQL) · ML</span>
   </div>
   <div class="pg-os-strip" aria-label="AlienOS Microkernel Status">
     <img class="pg-pillar-icon pg-img-dark" src="./assets/brand/alien-os-icon-dark.svg" alt="" width="15" height="15">
@@ -55,8 +55,8 @@
         <option value="cyberpunk">Web UI: Neon Cyberpunk Theme</option>
         <option value="superlikes">Web Backend: +10 Likes &amp; Top-Likes</option>
         <option value="auth_route">Web Backend: JWT+CSRF &amp; Custom Route</option>
-        <option value="sql_boost">DB OLTP: Insert Live Expedition</option>
-        <option value="wh_join">Warehouse: Star-Schema Join Query</option>
+        <option value="aql_boost">DB OLTP: Insert Live Expedition (AQL)</option>
+        <option value="wh_join">Warehouse: Star-Schema Join (AQL)</option>
         <option value="ml_virality">ML Online: Virality Feed Re-Ranking</option>
         <option value="ml_linear">ML Model: Switch DCNv2 -> Linear</option>
       </select>
@@ -106,13 +106,13 @@
         <button type="button" class="pg-subtab" data-tab="backend">backend.aln</button>
       </div>
       <div class="pg-subtabs pg-hidden" id="pg-db-subtabs">
-        <span class="pg-file-pill">console.sql</span>
+        <span class="pg-file-pill">console.aql</span>
         <button type="button" class="pg-btn pg-btn-sm" data-db-preset="summary">Summary</button>
         <button type="button" class="pg-btn pg-btn-sm" data-db-preset="top_posts">Top Posts</button>
         <button type="button" class="pg-btn pg-btn-sm" data-db-preset="recent_comments">Comments</button>
       </div>
       <div class="pg-subtabs pg-hidden" id="pg-wh-subtabs">
-        <span class="pg-file-pill">warehouse.sql</span>
+        <span class="pg-file-pill">warehouse.aql</span>
         <button type="button" class="pg-btn pg-btn-sm" data-wh-preset="funnel">Funnel</button>
         <button type="button" class="pg-btn pg-btn-sm" data-wh-preset="events">Events</button>
         <button type="button" class="pg-btn pg-btn-sm" data-wh-preset="devices">Devices</button>
@@ -200,7 +200,7 @@
 
         <div class="pg-insp-panel pg-hidden" id="pg-insp-db">
           <div class="pg-db-cards" id="pg-db-cards"></div>
-          <div class="pg-sql-out" id="pg-sql-out">Run SQL in DB tab or interact with AlienPic to inspect AlienDB MVCC tables and ADBW WAL growth.</div>
+          <div class="pg-sql-out" id="pg-sql-out">Run AlienQL (AQL) in the DB tab or interact with AlienPic to inspect AlienDB MVCC tables and ADBW WAL growth.</div>
         </div>
 
         <div class="pg-insp-panel pg-hidden" id="pg-insp-ssr">
@@ -228,7 +228,7 @@
           </div>
           <div class="pg-wh-split">
             <div class="pg-wh-chart" id="pg-wh-chart"></div>
-            <div class="pg-sql-out" id="pg-wh-out">Run SQL-99 in the Warehouse tab (e.g. Funnel or Join Top Users).</div>
+            <div class="pg-sql-out" id="pg-wh-out">Run AlienQL (AQL) in the Warehouse tab (e.g. Funnel or Join Top Users). SQL is export-only via sql_render.</div>
           </div>
         </div>
 

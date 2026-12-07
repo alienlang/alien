@@ -995,7 +995,9 @@ export function xarSwRenderCond(expr: unknown, env: unknown, stbl: unknown): str
   const local = al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)));
   const args = (pairp(expr) ? tail(expr) : null);
   const n = xarProperListLen(args);
-  if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
+  if (al_truthy(xarT18PredicateP(expr))) {
+    return xarT18Expr(expr, env, stbl, "swift");
+  } else if (((!al_truthy(local)) && al_equal(hn, "not") && (n === 1n))) {
     const inner = head(args);
     if ((pairp(inner) &&
       symbolp(head(inner)) &&
@@ -1623,7 +1625,9 @@ function xarSwRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unknown): str
 
 /** Render any Alien expression in value position to an idiomatic Swift expression string. */
 export function xarSwRenderExpr(expr: unknown, env: unknown, stbl: unknown): string {
-  if ((expr === null)) {
+  if (al_truthy(xarT18MarkerP(expr))) {
+    return xarT18Expr(expr, env, stbl, "swift");
+  } else if ((expr === null)) {
     return "nil";
   } else if ((al_eq(expr, true) && ((xarEnvRmap(env).get("t") ?? null) === null))) {
     return "true";

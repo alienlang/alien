@@ -1750,14 +1750,17 @@ func xaXifRecordXu(name any, pu any, mod any) any {
 // Check whether any raw type expression in worklist `stk` uses a parameterized container or generic type.
 // A Wave-T9B length-indexed vector (`(f64-vec 16)` .. `(u8-vec 16)`, and their `!`-unique spellings) counts:
 // its fixed length is part of the signature a sibling unit must see, so the raw form has to be recorded.
-// `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head.
+// `(vec T N)` needs no entry of its own, as `vec` is already a parameterized head. A Wave-T18 `&` borrow type counts
+// too, so an importer learns the borrow slot from the raw signature.
 func xaXifRawHasParamP(stk any, stypes any) any {
 	if (stk == nil) {
 		return nil
 	} else {
 		x := alHead(stk)
 		rem := alTail(stk)
-		if (pairp(x) && symbolp(alHead(x)) && pairp(alTail(x))) {
+		if alTruthy(xaBorTypeP(x)) {
+			return true
+		} else if (pairp(x) && symbolp(alHead(x)) && pairp(alTail(x))) {
 			hs := stringDowncase(alStr(alHead(x)))
 			if (alEqual(hs, "vec") ||
 				alEqual(hs, "!vec") ||
@@ -1878,7 +1881,8 @@ func xaXifApplySigIf(name any, stub0 any, ifm any, mod any) any {
 	fntpset := func() any { if (fntps == nil) { return nil }; return xaStrListToAvl(fntps, nil) }()
 	effset := func() any { if (fneff == nil) { return nil }; return xaStrListToAvl(fneff, nil) }()
 	rawparams := nth(2, stub)
-	pu := xaParseParamUniques(rawparams, nil, nil)
+	pu0 := xaParseParamUniques(rawparams, nil, nil)
+	pu := alCons(xaBorCap60(alHead(pu0), 0, nil), alTail(pu0))
 	params := xaXifSanitizeParams(rawparams, stypes, fntpset, name, nil)
 	pr := xaParseTypedParamsTp(params, stypes, fntpset, nil, nil, nil, nil, nil)
 	sig := xaSplitDefunSig(alTail(alTail(alTail(stub))))
@@ -1932,10 +1936,14 @@ func xaXifApplySigIf(name any, stub0 any, ifm any, mod any) any {
 			)
 		},
 	)
-	mod1 := xaXifRecordXu(
+	mod1 := xaBorRecordXb(
 		name,
 		alHead(pu),
-		xaScanRecordFnmeta(sname, alCons(alTail(pu), alHead(pu)), runiq, nil, mod),
+		xaXifRecordXu(
+			name,
+			alHead(pu),
+			xaScanRecordFnmeta(sname, alCons(alTail(pu), alHead(pu)), runiq, nil, mod),
+		),
 	)
 	mod2 := xaXifPutExtft(name, nth(1, pr), rtype, nth(2, pr), mod1)
 	mod3 := func() any { if alEqual(sname, name) { return mod2 }; return xaXifPutExtft(sname, nth(1, pr), rtype, nth(2, pr), mod2) }()

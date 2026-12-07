@@ -1705,6 +1705,7 @@ xal_check_pure_regular_call(Hd, Expr, Bnd, Rem, Ctx, Allowed, Effects, Vmap, Tma
                     false -> case (al_truthy(xal_pure_special_p(Hd)) orelse
                         al_truthy(xal_pure_builtin_p(Hd)) orelse
                         al_truthy(xal_t18_contract_head_p(Hd)) orelse
+                        al_truthy(xal_t18a_expr_head_p(Hd)) orelse
                         ((not (Allowed =:= nil orelse Allowed =:= [])) andalso maps:is_key(Hd, Allowed))) of
                         true -> case al_truthy(xal_proper_list_p(al_cdr(Expr))) of
                             true ->

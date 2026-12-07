@@ -1262,6 +1262,10 @@ pub fn xae_match_pat(pat: Val, val: Val, lenv: Val, genv: Val) -> Val {
             }
         } else if al_eq(hd, sym("or")) {
             xae_match_or_pats(pargs, val, lenv, genv)
+        } else if al_truthy(&(xae_t18_rec_pat_p(pat))) {
+            xae_t18_match_record(pat, val, lenv, genv)
+        } else if al_truthy(&(xae_t18_ty_pat_p(pat))) {
+            xae_t18_match_type(pat, val, lenv, genv)
         } else {
             xae_match_constructor(hd, pargs, val, lenv, genv)
         }
@@ -1323,6 +1327,10 @@ pub fn xae_pat_check_dups(pat: Val, genv: Val, seen: Val) -> Val {
             }
         } else if al_eq(hd, sym("or")) {
             xae_pat_check_dups_or(pargs, genv, seen, seen)
+        } else if al_truthy(&(xae_t18_rec_pat_p(pat))) {
+            xae_t18_pat_dups_rec(pat, genv, seen)
+        } else if al_truthy(&(xae_t18_ty_pat_p(pat))) {
+            xae_pat_check_dups(head(xae_t18_parse_ty_pat(pat)), genv, seen)
         } else {
             xae_pat_check_dups_list(pargs, genv, seen)
         }
@@ -1349,6 +1357,14 @@ pub fn xae_pat_or_vars(pat: Val, genv: Val, acc: Val) -> Val {
         acc
     } else if (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit"))) {
         acc
+    } else if al_truthy(&(xae_t18_rec_pat_p(pat))) {
+        xae_t18_pat_or_vars_rec(pat, genv, acc)
+    } else if al_truthy(&(xae_t18_ty_pat_p(pat))) {
+        if pairp(tail(pat)) {
+            xae_pat_or_vars(head(tail(pat)), genv, acc)
+        } else {
+            acc
+        }
     } else if al_eq(head(pat), sym("or")) {
         if pairp(tail(pat)) {
             xae_pat_or_vars(head(tail(pat)), genv, acc)
@@ -1401,6 +1417,14 @@ pub fn xae_pat_check_ors(pat: Val, genv: Val) -> Val {
         true
     } else if (al_eq(head(pat), sym("quote")) || al_eq(head(pat), sym("__xa_vec_lit"))) {
         true
+    } else if al_truthy(&(xae_t18_ty_pat_p(pat))) {
+        if pairp(tail(pat)) {
+            xae_pat_check_ors(head(tail(pat)), genv)
+        } else {
+            true
+        }
+    } else if al_truthy(&(xae_t18_rec_pat_p(pat))) {
+        xae_pat_check_ors_list(tail(xae_t18_rec_extract_items(tail(pat), None, None)), genv)
     } else {
         if al_eq(head(pat), sym("or")) {
             if (tail(pat).is_none() || (xae_proper_list_len_loop(tail(pat), 0) < 0)) {
@@ -1446,8 +1470,8 @@ pub fn xae_split_match_clause(cl: Val) -> Val {
     }
 }
 
-/// Validates all match arms up front for syntax, duplicate binders, and unreachable arms after ADT wildcards.
-pub fn xae_validate_match_clauses(cls: Val, genv: Val, is_adt: Val) -> Val {
+/// Validates all match arms up front for syntax, duplicate binders, T18 patterns, and unreachable arms after ADT wildcards.
+pub fn xae_validate_match_clauses(cls: Val, genv: Val, is_adt: Val, tpset: Val) -> Val {
     if cls.is_none() {
         true
     } else if (!pairp(cls)) {
@@ -1455,16 +1479,17 @@ pub fn xae_validate_match_clauses(cls: Val, genv: Val, is_adt: Val) -> Val {
     } else {
         let sc = xae_split_match_clause(head(cls));
         let pat = al_at(sc, 0);
-        let npat = xae_norm_top_pat(pat, is_adt);
+        let npat = xae_norm_top_pat(pat, al_eq(is_adt, true));
         xae_pat_check_dups(npat, genv, HashMap::new());
         xae_pat_check_ors(npat, genv);
-        if (al_truthy(&(is_adt)) &&
+        xae_t18_validate_pat_rt(npat, xae_genv_structs(genv), tpset, None);
+        if (al_eq(is_adt, true) &&
             (!(al_truthy(&(al_at(sc, 1))))) &&
             al_eq(npat, sym("_")) &&
             pairp(tail(cls))) {
             xae_raise("Match error: unreachable arm after wildcard")
         } else {
-            xae_validate_match_clauses(tail(cls), genv, is_adt)
+            xae_validate_match_clauses(tail(cls), genv, is_adt, tpset)
         }
     }
 }
@@ -1486,28 +1511,29 @@ pub fn xae_eval_match_clauses_d(scrut: Val, cls: Val, lenv: Val, genv: Val, is_a
         let hasg = al_at(sc, 1);
         let guard = al_at(sc, 2);
         let body = al_at(sc, 3);
-        let res = xae_match_pat(xae_norm_top_pat(pat, is_adt), scrut, lenv, genv);
+        let res = xae_match_pat(xae_norm_top_pat(pat, al_eq(is_adt, true)), scrut, lenv, genv);
         if res.is_none() {
             xae_eval_match_clauses_d(scrut, tail(cls), lenv, genv, is_adt, d)
         } else {
-            let mg = if ((xae_genv_hot_redef(genv) == 0) && al_truthy(&(xae_lenv_has_hot_bi_p(tail(res), lenv)))) {
-                map_put(genv, 16, 1)
+            let (alenv, ng0) = xae_t18_finish_arm_d(tail(res), lenv, genv, d);
+            let mg = if ((xae_genv_hot_redef(ng0) == 0) && al_truthy(&(xae_lenv_has_hot_bi_p(alenv, lenv)))) {
+                map_put(ng0, 16, 1)
             } else {
-                genv
+                ng0
             };
             if (!al_truthy(&(hasg))) {
                 if body.is_none() {
                     (None, mg)
                 } else {
-                    xae_eval_seq_d(body, tail(res), mg, d)
+                    xae_eval_seq_d(body, alenv, mg, d)
                 }
             } else {
-                let (gv, ng) = xae_eval_nt_d(guard, tail(res), mg, d);
+                let (gv, ng) = xae_eval_nt_d(guard, alenv, mg, d);
                 if al_truthy(&(gv)) {
                     if body.is_none() {
                         (None, ng)
                     } else {
-                        xae_eval_seq_d(body, tail(res), ng, d)
+                        xae_eval_seq_d(body, alenv, ng, d)
                     }
                 } else {
                     xae_eval_match_clauses_d(scrut, tail(cls), lenv, ng, is_adt, d)

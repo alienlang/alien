@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 108 fns, 0 structs | 11 effectful]
+// [Alien pure view (ts) | 121 fns, 0 structs | 13 effectful]
 // effects: sys-exec=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1676,6 +1676,143 @@ export function xatPhase0ModlistSync(root: unknown): unknown {
   }
 }
 
+/**
+ * Wave-T18 Stage-0 source guard: compiler modules may not use record or type patterns, the four optional binding
+ * forms, `pack-dyn` or a borrow type (exact symbols, so `&rest` / `&open` never trip it). Returns nil or a message.
+ */
+/** @caps !fs-ro */
+export function xatPhase0T18Selfcheck(root: unknown): unknown {
+  if ((!(al_truthy(xatStatExists(xatPathJoin(root, "Makefile")))))) {
+    return null;
+  } else {
+    return xatT18ModsLoop(root, xatCompilerModules());
+  }
+}
+
+/** Scans each compiler module in turn for a Wave-T18 form. */
+// local
+/** @caps !fs-ro */
+function xatT18ModsLoop(root: unknown, mods: unknown): unknown {
+  if ((mods === null)) {
+    return null;
+  } else {
+    const rel = ("src/" + head(mods) + ".aln");
+    const hit = xatT18Scan(xaStdParseLisp(readFile(xatPathJoin(root, rel))), 0n);
+    if ((hit === null)) {
+      return xatT18ModsLoop(root, tail(mods));
+    } else {
+      return (rel + ": " + hit);
+    }
+  }
+}
+
+/** True for a symbol spelling one of the Wave-T18 forms or borrow types a compiler module may not use. */
+// local
+function xatT18BadSymP(s: string): boolean {
+  return xatMemberStrP(s, [
+    "if-some",
+    "when-some",
+    "if-match",
+    "when-match",
+    "pack-dyn",
+    "&vec",
+    "&map",
+    "&record",
+    "&strbuf",
+    "&i64-vec",
+    "&f64-vec",
+    "&f32-vec",
+    "&i32-vec",
+    "&u8-vec"
+  ]);
+}
+
+/** True when `s` is `equal` to an element of `xs`. */
+// local
+function xatMemberStrP(s: string, xs: readonly string[]): boolean {
+  if ((xs === null)) {
+    return null;
+  } else if (al_equal(s, head(xs))) {
+    return true;
+  } else {
+    return xatMemberStrP(s, tail(xs));
+  }
+}
+
+/** Lowercased head name of a list form, or "". */
+// local
+function xatT18Head(x: unknown): unknown {
+  if ((pairp(x) && symbolp(head(x)) && (!(head(x) === null)))) {
+    return stringDowncase(al_str(head(x)));
+  } else {
+    return "";
+  }
+}
+
+/** True when a `match` clause list holds a record or type pattern at any depth of a clause pattern. */
+// local
+function xatT18ClsRichP(cls: unknown): unknown {
+  if ((pairp(cls) === null)) {
+    return null;
+  } else if ((pairp(head(cls)) && al_truthy(xatT18PatRichP([head(head(cls))])))) {
+    return true;
+  } else {
+    return xatT18ClsRichP(tail(cls));
+  }
+}
+
+/** Explicit-stack scan of patterns for a `record` or `:` head (quoted data skipped). */
+// local
+function xatT18PatRichP(stk: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else if ((pairp(head(stk)) === null)) {
+    return xatT18PatRichP(tail(stk));
+  } else if (al_truthy(xatMemberStrP(xatT18Head(head(stk)), ["record", ":"]))) {
+    return true;
+  } else if (al_truthy(xatMemberStrP(xatT18Head(head(stk)), ["quote", "__xa_vec_lit"]))) {
+    return xatT18PatRichP(tail(stk));
+  } else {
+    return xatT18PatRichP(xatT18Push(tail(head(stk)), tail(stk)));
+  }
+}
+
+/** Pushes the elements of a (possibly dotted) list. */
+// local
+function xatT18Push(xs: unknown, stk: unknown): unknown {
+  if (pairp(xs)) {
+    return xatT18Push(tail(xs), cons(head(xs), stk));
+  } else if ((xs === null)) {
+    return stk;
+  } else {
+    return cons(xs, stk);
+  }
+}
+
+/** Explicit-stack scan of forms: a banned symbol anywhere outside quoted data, or a rich `match` clause pattern. */
+// local
+function xatT18Scan(stk: unknown, n: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else if (symbolp(head(stk))) {
+    if (((!(head(stk) === null)) && al_truthy(xatT18BadSymP(stringDowncase(al_str(head(stk))))))) {
+      return ("Wave-T18 form " + al_str(head(stk)) + " is not allowed in a Stage-0 compiler module");
+    } else {
+      return xatT18Scan(tail(stk), n);
+    }
+  } else if ((pairp(head(stk)) === null)) {
+    return xatT18Scan(tail(stk), n);
+  } else if (al_truthy(xatMemberStrP(xatT18Head(head(stk)), ["quote", "__xa_vec_lit"]))) {
+    return xatT18Scan(tail(stk), n);
+  } else if ((al_equal(xatT18Head(head(stk)), "match") &&
+    pairp(tail(head(stk))) &&
+    al_truthy(xatT18ClsRichP(tail(tail(head(stk))))))) {
+    return "a record or type pattern is not allowed in a Stage-0 compiler module";
+  } else {
+    return xatT18Scan(xatT18Push(head(stk), tail(stk)), (n + 1n));
+  }
+}
+
 /** Build size-ratchet text with the fixed caps, a waiver budget, and raw `(files ...)` / `(funcs ...)` entry text. */
 // local
 function xatSlRt(maxw: unknown, files: unknown, funcs: unknown): unknown {
@@ -2009,7 +2146,10 @@ export function xatRunPhase0(cfg: unknown): unknown {
         const issues = xatStaticAudit(forms, arities);
         const badTr = xatAuditTailRec(forms);
         const badNs = xatAppendList(xatCheckNsLoop(names, null), xatCheckTypeNsLoop(tnames, null));
-        if ((!(dupDefs === null))) {
+        const borG = al_or(xatPhase0T18cGuardSelfcheck(), () => xatPhase0T18cBorrowGuard(rawForms));
+        if ((!(borG === null))) {
+          return ("Phase 0 Wave-T18 borrow source guard: " + borG);
+        } else if ((!(dupDefs === null))) {
           return ("Phase 0 duplicate def: " + head(dupDefs));
         } else if ((!(dupTypes === null))) {
           return ("Phase 0 duplicate type alias: " + head(dupTypes));
@@ -2088,7 +2228,7 @@ export function xatRunPhase0(cfg: unknown): unknown {
               ? null
               : xatPhase0ModlistSync(root)
           );
-          const sizeErr = (
+          const t18Err = (
             (al_truthy(dups) ||
               al_truthy(w12Sc) ||
               al_truthy(t7Sc) ||
@@ -2101,6 +2241,23 @@ export function xatRunPhase0(cfg: unknown): unknown {
               al_truthy(embedErr) ||
               al_truthy(rgErr) ||
               al_truthy(mlErr))
+              ? null
+              : xatPhase0T18Selfcheck(root)
+          );
+          const sizeErr = (
+            (al_truthy(dups) ||
+              al_truthy(w12Sc) ||
+              al_truthy(t7Sc) ||
+              al_truthy(t9aSc) ||
+              al_truthy(t9bSc) ||
+              al_truthy(t9cSc) ||
+              al_truthy(t11Sc) ||
+              al_truthy(slSc) ||
+              al_truthy(objErr) ||
+              al_truthy(embedErr) ||
+              al_truthy(rgErr) ||
+              al_truthy(mlErr) ||
+              al_truthy(t18Err))
               ? null
               : xatPhase0SizeLint(root)
           );
@@ -2118,6 +2275,7 @@ export function xatRunPhase0(cfg: unknown): unknown {
               al_truthy(embedErr) ||
               al_truthy(rgErr) ||
               al_truthy(mlErr) ||
+              al_truthy(t18Err) ||
               al_truthy(sizeErr))
               ? null
               : xatPhase0InitPrefix(comp)
@@ -2147,6 +2305,8 @@ export function xatRunPhase0(cfg: unknown): unknown {
             return ("Phase 0 regress corpus lint: " + rgErr);
           } else if (al_truthy(mlErr)) {
             return ("Phase 0 compiler module-list parity: " + mlErr);
+          } else if (al_truthy(t18Err)) {
+            return ("Phase 0 Wave-T18 Stage-0 source guard: " + t18Err);
           } else if (al_truthy(sizeErr)) {
             return ("Phase 0 size ratchet (docs/REFACTORING-PLAN.md section 2): " + sizeErr);
           } else if (stringp(ip)) {
@@ -2326,5 +2486,64 @@ export function xatIrTestArgsStr(): unknown {
       256n
     ]
   );
+}
+
+/** True for an exact Wave-T18 borrow head name (lowercased): never a prefix match, so `&rest` and `&open` are not. */
+export function xatT18cBorHeadP(s: string): boolean {
+  return (
+    al_equal(s, "&vec") ||
+    (
+      al_equal(s, "&map") ||
+      (
+        al_equal(s, "&record") ||
+        (
+          al_equal(s, "&strbuf") ||
+          (
+            al_equal(s, "&i64-vec") ||
+            (
+              al_equal(s, "&f64-vec") ||
+              (al_equal(s, "&f32-vec") || (al_equal(s, "&i32-vec") || al_equal(s, "&u8-vec")))
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Wave-T18 Stage-0 source guard (docs/WAVE-T18-DESIGN.md Section 11.5, borrow part): no compiler module may use a
+ * `&` borrow type, so the cold bootstrap never needs to understand one. String literals naming the heads (the
+ * compiler's own tables) are not symbols and pass. Returns an error string or nil.
+ */
+export function xatPhase0T18cBorrowGuard(forms: unknown): unknown {
+  return xatT18cGuardLoop([forms]);
+}
+
+/** Explicit-stack worker of `xat-phase0-t18c-borrow-guard`: a message naming the offending symbol, or nil. */
+export function xatT18cGuardLoop(stk: unknown): unknown {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const x = head(stk);
+    if (pairp(x)) {
+      return xatT18cGuardLoop(cons(head(x), cons(tail(x), tail(stk))));
+    } else if ((symbolp(x) && (!(x === null)) && al_truthy(xatT18cBorHeadP(stringDowncase(al_str(x)))))) {
+      return ("borrow type " + (al_str(x) + " used in a compiler module"));
+    } else {
+      return xatT18cGuardLoop(tail(stk));
+    }
+  }
+}
+
+/** Self-check of the borrow guard: a `(&vec i64)` parameter is caught, while `&rest`, `&open` and a string are not. */
+export function xatPhase0T18cGuardSelfcheck(): unknown {
+  if ((xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-f ((v (&vec i64))) 0)")) === null)) {
+    return "auditor self-check: a (&vec i64) parameter was not caught";
+  } else if (al_truthy(xatPhase0T18cBorrowGuard(xaStdParseLisp("(def xa-g (a &rest r) (list a \"&vec\" (quote &open)))")))) {
+    return "auditor self-check: &rest, &open or a string literal was taken for a borrow type";
+  } else {
+    return null;
+  }
 }
 

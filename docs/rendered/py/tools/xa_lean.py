@@ -87,9 +87,13 @@ def xal_run_self_test_in(opts: dict[str, Any], tmp_dir: str) -> int:
     threads = xal_min2(3, al_wrap((xal_min2(24, cpus) // njobs)))
     all_ok = (
         (
-            xal_run_self_test_serial(lean_bin, tmp_dir)
-            if ((lean_bin is None) or (njobs <= 1))
-            else xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads)
+            (
+                xal_run_self_test_serial(lean_bin, tmp_dir)
+                if ((lean_bin is None) or (njobs <= 1))
+                else xal_run_self_test_parallel(lean_bin, tmp_dir, njobs, threads)
+            )
+            if al_truthy(xal_st_t18c_lean_erasure())
+            else None
         )
         if al_truthy(xal_st_prelude_opaque())
         else None
@@ -266,7 +270,7 @@ def xal_run_extract_file(opts: dict[str, Any]) -> int:
             mod_name = al_map_get_or(opts, "module", "AlienExtracted")
             out_path = al_map_get_or(opts, "out", None)
             want_stats = al_map_get_or(opts, "stats", None)
-            ok, res, dcnt, lcnt = xal_translate_program_roots(tail(pres), mod_name, None, roots)
+            ok, res, dcnt, lcnt = xal_translate_program_roots(xal_t18c_lean_erase_forms(tail(pres), None), mod_name, None, roots)
             if (ok is None):
                 return xal_err(res)
             else:

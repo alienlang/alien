@@ -583,6 +583,7 @@
          (args (if (pairp expr) (cdr expr) nil))
          (n (xar-proper-list-len args)))
     (cond
+      ((xar-t18-predicate-p expr) (xar-t18-expr expr env stbl "kotlin"))
       ((and (not local) (equal hn "not") (fx= n 1))
        (let ((inner (car args)))
          (if (and (pairp inner) (symbolp (car inner)) (equal (str (car inner)) "null")
@@ -957,6 +958,7 @@
 ;; Render any Alien expression in value position to an idiomatic Kotlin expression string.
 (def xar-kt-render-expr (expr env stbl) -> str
   (cond
+    ((xar-t18-marker-p expr) (xar-t18-expr expr env stbl "kotlin"))
     ((null expr) "null")
     ((and (eq expr t) (null (get (xar-env-rmap env) "t"))) "true")
     ((numberp expr) (xar-kt-int-lit expr))

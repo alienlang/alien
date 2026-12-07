@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2004,9 +2004,19 @@ def xa_mac_subst_sym_cont(val, target, rep, kstk):
         else:
             return xa_mac_subst_sym_cont(cons(nth(1, fr), val), target, rep, rem)
 
-# Main `match` macro expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
+# Main `match` macro expander: typed matches and arms with record or type patterns go to `xa-mpat-expand-match`;
+# every other match expands exactly as before through `xa-mac-expand-match-base`.
+def xa_mac_expand_match(scrut, clauses, stbl, gid):
+    scls = xa_mac_split_all_clauses(clauses, None)
+    kind = xa_mpat_match_kind(scls, stbl)
+    if (kind is None):
+        return xa_mac_expand_match_base(scrut, xa_mpat_desyn_clauses(clauses, None), stbl, gid)
+    else:
+        return xa_mpat_expand_match(scrut, scls, stbl, gid, kind)
+
+# Untyped `match` expander: validates patterns, checks ADT exhaustiveness, and emits a tag `case` table
 # or `if` chain.
-def xa_mac_expand_match(scrut, clauses, stbl0, gid0):
+def xa_mac_expand_match_base(scrut, clauses, stbl0, gid0):
     scls0 = xa_mac_split_all_clauses(clauses, None)
     adt = xa_mac_adt_detect(clauses, stbl0)
     allow_adt = (True if (not (adt is None)) else xa_mac_has_any_adt_p(clauses, stbl0))
@@ -2144,6 +2154,7 @@ def xa_mac_rw_bnd_type_in(b, stbl):
                 else (lambda h: (None if (h is None) else tail(h)))(xa_avl_get("__fn_tparams", stbl))
             )
             _chk = xa_norm_type_val_in(rawt, stbl, None, fntp, True)
+            _bchk = xa_bor_chk_not_here(rawt)
             utyp = (xa_type_unique_base(rawt) if al_truthy(xa_type_is_unique_p(rawt)) else None)
             return cons(utyp, rawt)
     else:
@@ -2826,7 +2837,11 @@ def xa_mac_thread_bad_head_p(hn):
         "quasiquote",
         "unquote",
         "unquote-splicing",
-        "defmacro"
+        "defmacro",
+        "if-some",
+        "when-some",
+        "if-match",
+        "when-match"
     )
 
 # Validates every `->>` pipeline step is a callable symbol or proper list with a non-special-form head.

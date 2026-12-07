@@ -57,8 +57,13 @@
     (check (at (r/ref-boot 1 0 nil) 0) "default boot")
     (check (not (at (r/ref-boot 0 0 nil) 0)) "boot id 0 rejected")
     (check (not (at (r/ref-boot 1 0 (put m "bogus" 1)) 0)) "unknown manifest key rejected")
+    (check (not (at (r/ref-boot 1 0 (put m "framed_ro" 0)) 0)) "non-boolean framed_ro rejected")
+    (check (get (at (r/ref-boot 1 0 (put m "framed_ro" (json/json-true))) 1) "ro") "JSON true enables framed_ro")
+    (check (not (get (at (r/ref-boot 1 0 (put m "framed_ro" nil)) 1) "ro")) "native false is accepted")
     (check (not (at (r/ref-boot 1 0 (put m "initial_vfs" (map "/a" (s/repeat "x" 70000)))) 0)) "initial file over quota rejected")
     (check (not (at (r/ref-boot 1 0 (put m "initial_vfs" (map "/a" "x" "/a/b" "y"))) 0)) "file/dir shape conflict rejected")
+    (check (not (at (r/ref-boot 1 0 (put m "initial_vfs" (map "/a/b/c" "x" "/a" "y"))) 0)) "deep shape conflict rejected regardless of order")
+    (check (at (r/ref-boot 1 0 (put m "initial_vfs" (map "/a" "x" "/ab/c" "y"))) 0) "adjacent prefixes do not conflict")
     (check (not (at (r/ref-boot 1 0 (put m "domains" (vec (map "name" "kernel" "sup" "" "role" "k") (map "name" "init" "sup" "x" "role" "s")
                                                          (map "name" "x" "sup" "init" "role" "s")))) 0)) "supervision cycle rejected")
     (expect (l/ref-trap st (y/make-principal 12 "shell" 1) "clock_ns" (vec)) "ERR_PRINCIPAL" "wrong boot id")
@@ -121,6 +126,10 @@
     (check (and (v/os-vfs-canon-p "/a/b") (not (v/os-vfs-canon-p "/a/../b")) (not (v/os-vfs-canon-p "/a//b"))
                 (not (v/os-vfs-canon-p "/a/")) (not (v/os-vfs-canon-p "/a/./b")) (not (v/os-vfs-canon-p "/a\\b"))
                 (not (v/os-vfs-canon-p "/a\tb")) (not (v/os-vfs-canon-p "rel"))) "canonicalizer rejects")
+    (let* ((pr (json/parse-unique "\"/a\\u0000b\"")) (seg (s/repeat "a" 255)))
+      (check (and (car pr) (not (v/os-vfs-canon-p (cdr pr)))) "NUL path rejected")
+      (check (and (v/os-vfs-canon-p (cat "/" seg)) (not (v/os-vfs-canon-p (cat "/" seg "a")))) "exact segment length boundary")
+      (check (not (v/os-vfs-canon-p (cat "/" seg "/" seg "/" seg "/" seg "x"))) "overlong path rejected"))
     (check (and (equal (v/os-vfs-join "/etc" "../x") "") (not (v/os-vfs-under-p "/etcx" "/etc")) (v/os-vfs-under-p "/etc/a" "/etc")) "join and containment")
     (expect (tr st "shell" "fs_read" (vec "c1" "/docs/../etc/motd")) "ERR_PATH" "traversal")
     (expect (tr st "sandbox" "fs_write" (vec "c2" "/data/x" "y" 11 0 t)) "ERR_RIGHTS" "RO write")
@@ -133,6 +142,7 @@
       (expect (tr (at w1 0) "shell" "fs_write" (vec "c1" "/data/x" "two" 11 (fx+ rev 5) nil)) "ERR_CAS" "stale rev")
       (expect (tr (at w1 0) "shell" "fs_write" (vec "c1" "/data/x" "two" 99 rev nil)) "ERR_CAS" "wrong boot id")
       (expect (tr (at w1 0) "shell" "fs_write" (vec "c1" "/data/x/y" "two" 11 0 t)) "ERR_EXIST" "file used as directory")
+      (expect (tr (at w1 0) "shell" "fs_write" (vec "c1" "/data" "two" 11 0 t)) "ERR_EXIST" "implicit directory used as file")
       (expect (tr (at w1 0) "shell" "fs_write" (vec "c1" "/data/big" (s/repeat "z" 65537) 11 0 t)) "ERR_QUOTA" "per-file quota")
       (expect (tr (at w1 0) "shell" "fs_write" (vec "c1" "/data/x" "two" 11 rev nil)) "OK" "CAS update"))))
 
@@ -392,6 +402,15 @@
     (check (has-p (at (sv/os-service-read (at e5 0) 14 "e") 1) "ERR_RO") "latch sticky across reboot")
     (test-snapshot)))
 
+;; Malformed cursors must fail as arguments rather than restarting a valid listing.
+(def- test-snapshot-cursor-type () -> any
+  (let* ((svc (at (sv/os-service-k-boot (sv/os-service-new) 3 0 "") 0))
+         (st (sv/os-service-kst svc))
+         (bad (sv/os-service-exec svc "e" (req 1 st "shell" "snapshot" (vec "c10" "vfs" 0))))
+         (good (sv/os-service-exec (at bad 0) "e" (req 2 st "shell" "snapshot" (vec "c10" "vfs" "")))))
+    (check (has-p (at (sv/os-service-read (at bad 0) 1 "e") 1) "ERR_ARG") "numeric snapshot cursor rejected")
+    (check (has-p (at (sv/os-service-read (at good 0) 2 "e") 1) "\"ok\":true") "empty string snapshot cursor accepted")))
+
 ;; Snapshot authorization, metadata-only rows, caps filtering and the 8 KiB page bound.
 (def- test-snapshot () -> any
   (let* ((st0 (boot)) (st (fill-files st0 0 40)) (svc (put (put (sv/os-service-new) "booted" t) "kst" st))
@@ -420,6 +439,17 @@
     (check (has-p (at (sv/os-broker-read (at s2 0) "w-sb" 2) 1) "ERR_PERM") "sandbox cannot use shell slot")
     (check (fx= (at (sv/os-broker-read (at s2 0) "w-sb" 1) 0) -2) "sandbox cannot read shell response")
     (check (fx= (at s3 1) -1) "unbound endpoint rejected")))
+
+;; A replacement broker continues the service's numbering and stops at the wire limit.
+(def- test-broker-resume () -> any
+  (let* ((svc (at (sv/os-service-k-boot (sv/os-service-new) 3 0 "") 0))
+         (st (sv/os-service-kst svc)) (last (fx- (y/os-ctr-max) 1))
+         (e (sv/os-service-exec svc "shell" (req last st "shell" "clock_ns" (vec))))
+         (b (sv/os-broker-bind (sv/os-broker-new (at e 0)) "shell" "shell"))
+         (final (sv/os-broker-submit b "shell" "clock_ns" (vec)))
+         (overflow (sv/os-broker-submit (at final 0) "shell" "clock_ns" (vec))))
+    (check (and (fx= (at final 1) (y/os-ctr-max)) (fx= (at final 2) (y/os-ctr-max))) "replacement broker commits the last legal ID")
+    (check (and (fx= (at overflow 1) -1) (fx= (at overflow 2) -1) (equal (at overflow 0) (at final 0))) "wire counter exhaustion does not advance or submit")))
 
 ;; ---------------------------------------------------------------------------
 ;; Host adapter
@@ -455,6 +485,19 @@
         (sh/rm-rf outside)
         (check (fx= (at ro 0) 1) "RO grant cannot create")
         esc))))
+
+;; Paths must fit the mounted namespace even when valid relative to the host root.
+(def- test-host-mount-depth () -> any (!fs-ro !fs !try !exec)
+  (let* ((dir (sh/mktemp-dir "alien-os-host-depth"))
+         (parent (cat (s/repeat "d/" 30) "d"))
+         (fits (cat (s/repeat "d/" 30) "f")) (too-deep (cat parent "/f")))
+    (check (sh/mkdir-p (cat dir "/" parent)) "create deep host tree")
+    (write-file (cat dir "/" fits) "ok")
+    (write-file (cat dir "/" too-deep) "outside the VFS path budget")
+    (let* ((ld (h/os-host-load dir)) (files (at ld 2)))
+      (sh/rm-rf dir)
+      (check (and (at ld 0) (has files (cat "/host/" fits)) (not (has files (cat "/host/" too-deep)))) "host loader accounts for the /host segment")
+      (check (at (r/ref-boot 1 0 (h/os-host-manifest files)) 0) "loaded host tree can boot"))))
 
 ;; A parent directory symlinked outside the root makes the commit fail closed for that path.
 (def- test-host-escape ((spec os/AppSpec) (outside str)) -> any (!fs-ro !fs !try !exec)
@@ -693,8 +736,8 @@
     (test-ipc-direct) (test-ipc-receive-index) (test-ipc-limits) (test-ipc-staged) (test-cap-eviction-index)
     (test-lifecycle) (test-latch) (test-scheduler)
     (test-service) (test-broker) (test-host)
-    (test-evict-quota) (test-counters) (test-json-shapes) (test-broker-refresh) (test-snapshot-bound)
-    (test-service-snapshot-index-boundary)
+    (test-evict-quota) (test-counters) (test-json-shapes) (test-broker-refresh) (test-broker-resume) (test-snapshot-bound)
+    (test-snapshot-cursor-type) (test-service-snapshot-index-boundary) (test-host-mount-depth)
     (test-scheduler-regress) (test-host-clobber)
     (test-caps-none root) (test-demo-child root)
     (print "[PASS] AlienOS App API: reference driver, scheduler, service/broker, host adapter, --caps none, demo driver")

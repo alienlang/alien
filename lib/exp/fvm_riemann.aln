@@ -1,0 +1,379 @@
+;;; Ideal-gas Euler Riemann solvers and allocation guards shared by the FVM engines.
+
+(module exp.fvm_riemann
+  (export FvmLimits fvm-limits fvm-default-limits fvm-shape? fvm-steps?
+          FvmStar fvmstar-pressure fvmstar-velocity fvmstar-vacuum
+          FvmSample fvmsample-density fvmsample-velocity fvmsample-pressure
+          FvmFlux fvmflux-mass fvmflux-momentum fvmflux-energy
+          fvm-riemann-exact fvm-riemann-sample fvm-flux-hll fvm-flux-hllc fvm-flux-roe
+          fvm-normal-flux fvm-gas? fvm-gamma? fvm-abs fvm-min fvm-max fvm-le fvm-ge fvm-finite? fvm-boundary? fvm-limit?)
+  (import result :as r)
+  (import exp.ml.math_pure :as m)
+
+  ;; Cap each contiguous allocation and the number of time integration steps.
+  (struct FvmLimits (lanes int) (steps int))
+
+  ;; Pressure and contact velocity in the star region; vacuum velocity is the midpoint of its two edges.
+  (struct FvmStar (pressure f64) (velocity f64) (vacuum bool))
+
+  ;; Primitive variables at a similarity ray. A vacuum sample has zero density and pressure.
+  (struct FvmSample (density f64) (velocity f64) (pressure f64))
+
+  ;; Conservative mass, normal momentum and total-energy flux through a stationary face.
+  (struct FvmFlux (mass f64) (momentum f64) (energy f64))
+
+  ;; Erase the static type only after callers verify the physical representation.
+  (def- (cast a b) ((x a)) -> b (vec-ref (vec 0 x) 1))
+
+  ;; Narrow a checked value without coercing a forged noninteger field.
+  (def- (bounded a) ((x a)) -> i64
+    (if (fixnump x)
+      (let (((n i64) (cast x))) (if (and (fx> n 0) (fx<= n 33554432)) n 0)) 0))
+
+  ;; Offer a custom policy without exposing the unchecked constructor.
+  (def fvm-limits ((lanes int) (steps int)) -> (r/Result FvmLimits str)
+    (if (and (fx> (bounded lanes) 0) (fx> (bounded steps) 0)) (r/Ok (make-fvmlimits lanes steps))
+      (r/Err "fvm: invalid lane or step limit")))
+
+  ;; Choose conservative defaults; explicit overrides still cannot exceed the runtime hard cap.
+  (def fvm-default-limits () -> FvmLimits (make-fvmlimits 4194304 100000))
+
+  ;; Read both boxed fields only after the tag and exact arity check, not via typed accessors.
+  (def- (budgets pol) ((lim pol)) -> (values i64 i64)
+    (if (fvmlimits-p lim)
+      (let (((v (vec pol)) (cast lim))) (values (bounded (vec-ref v 1)) (bounded (vec-ref v 2))))
+      (values 0 0)))
+
+  ;; Divide before multiplying; require room for the largest packed work array.
+  (def (fvm-shape? pol) ((nx int) (ny int) (lanes int) (lim pol)) -> bool
+    (bind (budget steps) (budgets lim)
+      (and (fx> steps 0) (fixnump nx) (fixnump ny) (fixnump lanes)
+           (fx>= nx 4) (fx<= nx 33554432) (fx> ny 0) (fx<= ny 33554432)
+           (fx> lanes 0) (fx<= lanes 33554432) (fx<= ny (fx/ (fx/ budget lanes) nx)))))
+
+  ;; Bound the loop even when a forged record or a boxed integer is supplied by the reader.
+  (def (fvm-steps? pol) ((n int) (lim pol)) -> bool
+    (bind (lanes budget) (budgets lim)
+      (and (fx> lanes 0) (fx> budget 0) (fixnump n) (fx>= n 0) (fx<= n budget))))
+
+  ;; Absolute value including for nonfinite input; ordered tests reject NaN.
+  (def fvm-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Select an ordered lower wave bound.
+  (def fvm-min ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+  ;; Select an ordered upper wave bound.
+  (def fvm-max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Ordered comparisons must reject NaN instead of treating it as equal or in range.
+  (def fvm-le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+
+  ;; Pair the opposite ordered comparison with the same equality rule.
+  (def fvm-ge ((a f64) (b f64)) -> bool (or (f64> a b) (f64= a b)))
+
+  ;; A finite value differs from itself by zero; infinities and NaNs fail this test.
+  (def fvm-finite? ((a f64)) -> bool (f64= (f64- a a) 0.0))
+
+  ;; Boundary choices are checked before reconstructing any ghost cell.
+  (def fvm-boundary? ((b sym)) -> bool
+    (or (eq b 'periodic) (eq b 'reflective) (eq b 'outflow)))
+
+  ;; Reject misspelled limiter names rather than silently switching methods.
+  (def fvm-limit? ((s sym)) -> bool
+    (or (eq s 'minmod) (eq s 'van-leer) (eq s 'mc) (eq s 'superbee)))
+
+  ;; Bound the EOS away from singular exponents and overflow while retaining physical heat ratios.
+  (def fvm-gamma? ((g f64)) -> bool (and (fvm-ge g 1.00000001) (fvm-le g 100.0)))
+
+  ;; Ordered, finite bounds leave headroom for enthalpy, sound speed and strong shocks.
+  (def fvm-gas? ((d f64) (u f64) (v f64) (p f64)) -> bool
+    (and (fvm-ge d 1e-101) (fvm-le d 1e101) (fvm-ge p 1e-101) (fvm-le p 1e101)
+         (fvm-le (fvm-abs u) 1e101) (fvm-le (fvm-abs v) 1e101)))
+
+  ;; Exact-solver side data: use scalars at hot boundaries, and precompute the sound speed once.
+  (struct Side (d f64) (u f64) (p f64) (c f64))
+
+  ;; exp(x)-1 near zero via its Taylor polynomial, evaluated without subtracting two near-ones.
+  (defmacro expm1-small (x)
+    (let ((horner (lambda (self cs acc)
+                    (if (null cs) acc (self self (cdr cs) `(f64+ ,(car cs) (f64* ,x ,acc)))))))
+      `(f64* ,x ,(horner horner '(7.647163731819816e-13 1.1470745597729725e-11 1.6059043836821613e-10
+                                    2.08767569878681e-9 2.505210838544172e-8 2.7557319223985893e-7
+                                    2.755731922398589e-6 2.48015873015873e-5 0.0001984126984126984
+                                    0.001388888888888889 0.008333333333333333 0.041666666666666664
+                                    0.16666666666666666 0.5 1.0) 4.779477332387385e-14))))
+
+  ;; Shock and rarefaction curves, including their pressure derivatives (Toro, ch. 4).
+  (def- curve ((p f64) (q Side) (g f64)) -> (values f64 f64)
+    (let* ((p0 (side-p q)) (c (side-c q)) (gm (f64- g 1.0)) (gp (f64+ g 1.0)))
+      (if (f64> p p0)
+        (let* ((b (f64* (f64/ gm gp) p0)) (den (f64+ p b))
+               (w (f64sqrt (f64/ (f64/ 2.0 (f64* gp (side-d q))) den)))
+               (jump (f64- p p0)))
+          (values (f64* jump w) (f64* w (f64- 1.0 (f64* 0.5 (f64/ jump den))))))
+        (let* ((a (f64/ gm (f64* 2.0 g))) (ratio (f64/ p p0))
+               (x (f64* a (m/log ratio))) (z (m/exp x))
+               (dz (if (f64> x -0.5) (expm1-small x) (f64- z 1.0)))
+               (wave (f64* (f64/ (f64* 2.0 c) gm) dz)))
+          (values wave (f64/ (f64* c z) (f64* g p)))))))
+
+  ;; Evaluate the monotone pressure residual and both wave contributions together.
+  (def- residual ((p f64) (l Side) (r0 Side) (g f64) (du f64)) -> (values f64 f64 f64 f64)
+    (bind (fl dl) (curve p l g)
+      (bind (fr dr) (curve p r0 g)
+        (values (f64+ (f64+ fl fr) du) (f64+ dl dr) fl fr))))
+
+  ;; A sign-changing bracket is guaranteed for a non-vacuum state in representable arithmetic.
+  (def- bracket ((p f64) (l Side) (r0 Side) (g f64) (du f64) (left i64)) -> f64
+    (if (or (fx= left 0) (not (fvm-finite? p))) 0.0
+      (bind (f df fl fr) (residual p l r0 g du)
+        (if (fvm-ge f 0.0) p (bracket (f64* 2.0 p) l r0 g du (fx- left 1))))))
+
+  ;; Form velocity from either wave, centering the ul/ur sum to avoid an unnecessary overflow.
+  (def- star ((p f64) (l Side) (r0 Side) (fl f64) (fr f64)) -> (r/Result FvmStar str)
+    (let ((u (f64* 0.5 (f64+ (f64+ (side-u l) (side-u r0)) (f64- fr fl)))))
+      (if (and (f64> p 0.0) (fvm-finite? p) (fvm-finite? u))
+        (r/Ok (make-fvmstar p u nil)) (r/Err "fvm: unrepresentable star state"))))
+
+  ;; Keep Newton inside a valid bracket; bisect if the update exits it or stagnates.
+  (def- solve ((p f64) (lo f64) (hi f64) (l Side) (r0 Side) (g f64) (du f64) (left i64)) -> (r/Result FvmStar str)
+    (bind (f df fl fr) (residual p l r0 g du)
+      (cond ((not (fvm-finite? f)) (r/Err "fvm: nonfinite pressure residual"))
+        ((or (f64= f 0.0) (fvm-le (f64- hi lo) (f64* 1e-15 p))) (star p l r0 fl fr))
+        ((fx= left 0) (r/Err "fvm: exact pressure iteration exhausted"))
+        (t (let* ((a (if (f64< f 0.0) p lo)) (b (if (f64> f 0.0) p hi))
+                  (n (f64- p (f64/ f df))) (mid (f64+ a (f64* 0.5 (f64- b a)))))
+             (if (or (f64= mid a) (f64= mid b)) (star p l r0 fl fr)
+               (solve (if (and (f64> n a) (f64< n b)) n mid) a b l r0 g du (fx- left 1))))))))
+
+  ;; Solve two rarefactions analytically in units of the lower initial pressure.
+  (def- rare-star ((l Side) (r0 Side) (g f64) (gap f64)) -> f64
+    (let* ((gm (f64- g 1.0)) (a (f64/ gm (f64* 2.0 g)))
+           (p0 (fvm-min (side-p l) (side-p r0)))
+           (den (f64+ (f64* (side-c l) (m/pow (f64/ p0 (side-p l)) a))
+                      (f64* (side-c r0) (m/pow (f64/ p0 (side-p r0)) a)))))
+      (f64* p0 (m/pow (f64/ (f64* (f64* 0.5 gm) gap) den) (f64/ 1.0 a)))))
+
+  ;; Classify the wave pattern using the monotone residual, not the two-rarefaction estimate.
+  ;; As gamma approaches one, rounding in that estimate is amplified by the large power exponent.
+  (def- material-star ((l Side) (r0 Side) (g f64) (gap f64) (du f64)) -> (r/Result FvmStar str)
+    (let ((lo (fvm-min (side-p l) (side-p r0))) (hi0 (fvm-max (side-p l) (side-p r0))))
+      (bind (f df fl fr) (residual lo l r0 g du)
+        (cond ((not (fvm-finite? f)) (r/Err "fvm: nonfinite pressure residual"))
+          ((f64= f 0.0) (star lo l r0 fl fr))
+          ((f64> f 0.0)
+           (let* ((guess (rare-star l r0 g gap)) (p (if (f64> guess 0.0) (fvm-min guess lo) (f64* 0.5 lo))))
+             (solve p 0.0 lo l r0 g du 128)))
+          (t (let ((hi (bracket hi0 l r0 g du 1024)))
+               (if (f64> hi 0.0)
+                 (let ((p (fvm-max lo (fvm-min (rare-star l r0 g gap) hi))))
+                   (solve p lo hi l r0 g du 128))
+                 (r/Err "fvm: could not bracket star pressure"))))))))
+
+  ;; Compare the two vacuum tails before invoking any positive-pressure iteration.
+  (def- exact ((l Side) (r0 Side) (g f64)) -> (r/Result FvmStar str)
+    (let* ((a (f64/ 2.0 (f64- g 1.0)))
+           (du (f64- (side-u r0) (side-u l)))
+           (threshold (f64* a (f64+ (side-c l) (side-c r0))))
+           (gap (f64- threshold du)))
+      (cond ((and (f64= du 0.0) (f64= (side-p l) (side-p r0)))
+             (r/Ok (make-fvmstar (side-p l) (side-u l) nil)))
+        ((fvm-le gap 0.0)
+         (r/Ok (make-fvmstar 0.0 (f64* 0.5 (f64+ (f64+ (side-u l) (f64* a (side-c l)))
+                                         (f64- (side-u r0) (f64* a (side-c r0))))) t)))
+        (t (material-star l r0 g gap du)))))
+
+  ;; Validate both input gas states and return the exact ideal-gas star state (including a vacuum flag).
+  (def fvm-riemann-exact ((dl f64) (ul f64) (pl f64) (dr f64) (ur f64) (pr f64) (g f64)) -> (r/Result FvmStar str)
+    (if (and (fvm-gamma? g) (fvm-gas? dl ul 0.0 pl) (fvm-gas? dr ur 0.0 pr))
+      (exact (make-side dl ul pl (f64sqrt (f64* g (f64/ pl dl))))
+             (make-side dr ur pr (f64sqrt (f64* g (f64/ pr dr)))) g)
+      (r/Err "fvm: invalid ideal-gas state or gamma")))
+
+  ;; Similarity solution within a left fan; sign mirrors normal velocity for the right fan.
+  (def- fan ((q Side) (ray f64) (g f64) (sgn f64)) -> FvmSample
+    (let* ((u (f64* sgn (side-u q))) (c (side-c q)) (gm (f64- g 1.0))
+           (a (f64/ 2.0 (f64+ g 1.0)))
+           (v (f64* a (f64+ c (f64+ (f64* (f64* 0.5 gm) u) ray))))
+           (z (fvm-max 0.0 (f64* a (f64+ 1.0 (f64* (f64* 0.5 gm) (f64/ (f64- u ray) c)))))))
+      (make-fvmsample (f64* (side-d q) (m/pow z (f64/ 2.0 gm))) (f64* sgn v)
+        (f64* (side-p q) (m/pow z (f64/ (f64* 2.0 g) gm))))))
+
+  ;; Sample the initial state on the far side of a shock or rarefaction head.
+  (def- initial ((q Side)) -> FvmSample (make-fvmsample (side-d q) (side-u q) (side-p q)))
+
+  ;; Mirroring reduces left/right wave sampling to one orientation.
+  (def- sample-side ((q Side) (p f64) (us f64) (ray0 f64) (g f64) (sgn f64)) -> FvmSample
+    (let* ((ray (f64* sgn ray0)) (u (f64* sgn (side-u q))) (c (side-c q))
+           (p0 (side-p q)) (ratio (f64/ p p0)) (gm (f64- g 1.0)) (gp (f64+ g 1.0)))
+      (if (f64> p p0)
+        (let* ((b (f64/ gm gp)) (speed (f64- u (f64* c (f64sqrt (f64/ (f64+ (f64* gp ratio) gm) (f64* 2.0 g)))))))
+          (if (fvm-le ray speed) (initial q)
+            (make-fvmsample (f64* (side-d q) (f64/ (f64+ ratio b) (f64+ (f64* b ratio) 1.0))) us p)))
+        (let* ((z (m/pow ratio (f64/ gm (f64* 2.0 g))))
+               (tail (if (f64= p 0.0) (f64+ u (f64/ (f64* 2.0 c) gm))
+                       (f64- (f64* sgn us) (f64* c z)))))
+          (cond ((fvm-le ray (f64- u c)) (initial q))
+            ((f64< ray tail) (fan q ray g sgn))
+            ((f64= p 0.0) (make-fvmsample 0.0 ray0 0.0))
+            (t (make-fvmsample (f64* (side-d q) (m/pow ratio (f64/ 1.0 g))) us p)))))))
+
+  ;; Solve and sample any finite similarity ray, using ray velocity by convention inside a vacuum.
+  (def fvm-riemann-sample ((dl f64) (ul f64) (pl f64) (dr f64) (ur f64) (pr f64) (g f64) (ray f64)) -> (r/Result FvmSample str)
+    (cond ((not (fvm-finite? ray)) (r/Err "fvm: nonfinite similarity ray"))
+      ((not (and (fvm-gamma? g) (fvm-gas? dl ul 0.0 pl) (fvm-gas? dr ur 0.0 pr)))
+       (r/Err "fvm: invalid ideal-gas state or gamma"))
+      (t (let ((l (make-side dl ul pl (f64sqrt (f64* g (f64/ pl dl)))))
+               (r0 (make-side dr ur pr (f64sqrt (f64* g (f64/ pr dr))))))
+           (match (exact l r0 g)
+             ((r/Err e) (r/Err e))
+             ((r/Ok s) (let* ((p (fvmstar-pressure s)) (u (fvmstar-velocity s))
+                              (q (if (fvm-le ray u) (sample-side l p u ray g 1.0) (sample-side r0 p u ray g -1.0))))
+                         (if (and (fvm-finite? (fvmsample-density q)) (fvm-finite? (fvmsample-velocity q))
+                                  (or (fvmstar-vacuum s) (f64> (fvmsample-density q) 0.0))
+                                  (fvm-finite? (fvmsample-pressure q))) (r/Ok q)
+                           (r/Err "fvm: unrepresentable similarity sample")))))))))
+
+  ;; Convert the primitive variables to total energy without dividing by density.
+  (def- energy ((d f64) (u f64) (v f64) (p f64) (g f64)) -> f64
+    (f64+ (f64/ p (f64- g 1.0)) (f64* (f64* 0.5 d) (f64+ (f64* u u) (f64* v v)))))
+
+  ;; The two acoustic bounds include the endpoint and Roe-averaged speeds (Davis/Einfeldt).
+  (def- speeds ((dl f64) (ul f64) (vl f64) (pl f64) (dr f64) (ur f64) (vr f64) (pr f64) (g f64)) -> (values f64 f64 f64 f64)
+    (let* ((a (f64sqrt dl)) (b (f64sqrt dr)) (w (f64/ a (f64+ a b))) (z (f64/ b (f64+ a b)))
+           (du (f64- ur ul)) (dv (f64- vr vl)) (u (f64+ (f64* w ul) (f64* z ur)))
+           (cl2 (f64* g (f64/ pl dl))) (cr2 (f64* g (f64/ pr dr)))
+           (c (f64sqrt (f64+ (f64+ (f64* w cl2) (f64* z cr2))
+                    (f64* (f64* (f64* 0.5 (f64- g 1.0)) (f64* w z)) (f64+ (f64* du du) (f64* dv dv))))))
+           (cl (f64sqrt cl2)) (cr (f64sqrt cr2)))
+      (values (fvm-min (fvm-min (f64- ul cl) (f64- ur cr)) (f64- u c))
+              (fvm-max (fvm-max (f64+ ul cl) (f64+ ur cr)) (f64+ u c)) u c)))
+
+  ;; Physical flux in coordinates aligned with the face normal.
+  (def- physical ((d f64) (u f64) (v f64) (p f64) (e f64)) -> (values f64 f64 f64 f64)
+    (let ((j (f64* d u))) (values j (f64+ (f64* j u) p) (f64* j v) (f64* u (f64+ e p)))))
+
+  ;; HLL weights are computed before multiplication so no sL*sR intermediate is needed.
+  (def- hll-lane ((a f64) (b f64) (j f64) (ql f64) (qr f64) (fl f64) (fr f64)) -> f64
+    (f64+ (f64+ (f64* a fl) (f64* b fr)) (f64* j (f64- qr ql))))
+
+  ;; Apply the two-wave HLL flux if the contact star state is inadmissible.
+  (def- hll ((dl f64) (ul f64) (vl f64) (pl f64) (el f64) (dr f64) (ur f64) (vr f64) (pr f64) (er f64)
+             (sl f64) (sr f64)) -> (values f64 f64 f64 f64)
+    (cond ((fvm-ge sl 0.0) (physical dl ul vl pl el)) ((fvm-le sr 0.0) (physical dr ur vr pr er))
+      (t (let* ((a (f64/ sr (f64- sr sl))) (b (f64/ (f64- 0.0 sl) (f64- sr sl))) (j (f64* a sl)))
+           (bind (lm ln lt le) (physical dl ul vl pl el)
+             (bind (rm rn rt re) (physical dr ur vr pr er)
+               (values (hll-lane a b j dl dr lm rm) (hll-lane a b j lm rm ln rn)
+                       (hll-lane a b j (f64* dl vl) (f64* dr vr) lt rt) (hll-lane a b j el er le re))))))))
+
+  ;; The Rankine-Hugoniot star energy is stable without a division by S-u.
+  (def- star-energy ((u f64) (p f64) (e f64) (s f64) (sm f64) (ps f64)) -> f64
+    (f64/ (f64+ (f64* (f64- s u) e) (f64- (f64* ps sm) (f64* p u))) (f64- s sm)))
+
+  ;; Verify each intermediate conservative state, not just the upwind one used by the flux.
+  (def- admissible? ((d f64) (u f64) (v f64) (e f64)) -> bool
+    (and (f64> d 0.0) (fvm-finite? d) (fvm-finite? e)
+         (f64> e (f64* (f64* 0.5 d) (f64+ (f64* u u) (f64* v v))))))
+
+  ;; Conservative jump correction for a contact-resolving wave.
+  (def- contact-flux ((d f64) (u f64) (v f64) (p f64) (e f64) (s f64) (sm f64) (ds f64) (es f64)) -> (values f64 f64 f64 f64)
+    (bind (fm fn ft fe) (physical d u v p e)
+      (let ((dm (f64* s (f64- ds d))))
+        (values (f64+ fm dm) (f64+ fn (f64* s (f64- (f64* ds sm) fm)))
+          (f64+ ft (f64* dm v)) (f64+ fe (f64* s (f64- es e)))))))
+
+  ;; Restore the middle wave only if its speed and both star states are physical.
+  (def- hllc ((dl f64) (ul f64) (vl f64) (pl f64) (el f64) (dr f64) (ur f64) (vr f64) (pr f64) (er f64)
+              (sl f64) (sr f64)) -> (values f64 f64 f64 f64)
+    (cond ((fvm-ge sl 0.0) (physical dl ul vl pl el)) ((fvm-le sr 0.0) (physical dr ur vr pr er))
+      (t (let* ((a (f64* dl (f64- sl ul))) (b (f64* dr (f64- sr ur)))
+                (sm (f64/ (f64+ (f64- pr pl) (f64- (f64* a ul) (f64* b ur))) (f64- a b)))
+                (ps (f64+ pl (f64* a (f64- sm ul)))))
+           (if (and (f64> sm sl) (f64< sm sr))
+             (let* ((dsl (f64/ a (f64- sl sm))) (dsr (f64/ b (f64- sr sm)))
+                    (esl (star-energy ul pl el sl sm ps)) (esr (star-energy ur pr er sr sm ps)))
+               (if (and (admissible? dsl sm vl esl) (admissible? dsr sm vr esr))
+                 (if (fvm-ge sm 0.0) (contact-flux dl ul vl pl el sl sm dsl esl)
+                   (contact-flux dr ur vr pr er sr sm dsr esr))
+                 (hll dl ul vl pl el dr ur vr pr er sl sr)))
+             (hll dl ul vl pl el dr ur vr pr er sl sr))))))
+
+  ;; Evaluate an oriented HLL or HLLC flux on validated primitive states. The caller must check finiteness of the result.
+  (def- normal ((dl f64) (ul f64) (vl f64) (pl f64) (dr f64) (ur f64) (vr f64) (pr f64) (g f64) (contact bool))
+      -> (values f64 f64 f64 f64)
+    (let ((el (energy dl ul vl pl g)) (er (energy dr ur vr pr g)))
+      (if (and contact (f64= ul ur) (f64= pl pr))
+        (if (fvm-ge ul 0.0) (physical dl ul vl pl el) (physical dr ur vr pr er))
+        (bind (sl sr u c) (speeds dl ul vl pl dr ur vr pr g)
+          (if contact (hllc dl ul vl pl el dr ur vr pr er sl sr)
+            (hll dl ul vl pl el dr ur vr pr er sl sr))))))
+
+  ;; A checked multidimensional flux shares exactly the same contact treatment as the 1D solver.
+  (def fvm-normal-flux ((dl f64) (ul f64) (vl f64) (pl f64) (dr f64) (ur f64) (vr f64) (pr f64) (g f64))
+      -> (values bool f64 f64 f64 f64)
+    (if (and (fvm-gamma? g) (fvm-gas? dl ul vl pl) (fvm-gas? dr ur vr pr))
+      (bind (a b c d) (normal dl ul vl pl dr ur vr pr g t)
+        (if (and (fvm-finite? a) (fvm-finite? b) (fvm-finite? c) (fvm-finite? d)) (values t a b c d)
+          (values nil 0.0 0.0 0.0 0.0)))
+      (values nil 0.0 0.0 0.0 0.0)))
+
+  ;; Package a finite 1D flux, including the shared approximate solver's failure cases.
+  (def- flux-result ((m0 f64) (j f64) (e f64)) -> (r/Result FvmFlux str)
+    (if (and (fvm-finite? m0) (fvm-finite? j) (fvm-finite? e))
+      (r/Ok (make-fvmflux m0 j e)) (r/Err "fvm: unrepresentable flux")))
+
+  ;; Validate scalar input once before invoking HLL or HLLC.
+  (def- flux ((dl f64) (ul f64) (pl f64) (dr f64) (ur f64) (pr f64) (g f64) (contact bool)) -> (r/Result FvmFlux str)
+    (if (and (fvm-gamma? g) (fvm-gas? dl ul 0.0 pl) (fvm-gas? dr ur 0.0 pr))
+      (bind (m0 j _ e) (normal dl ul 0.0 pl dr ur 0.0 pr g contact) (flux-result m0 j e))
+      (r/Err "fvm: invalid ideal-gas state or gamma")))
+
+  ;; Compute a robust two-wave conservative approximate flux.
+  (def fvm-flux-hll ((dl f64) (ul f64) (pl f64) (dr f64) (ur f64) (pr f64) (g f64)) -> (r/Result FvmFlux str)
+    (flux dl ul pl dr ur pr g nil))
+
+  ;; Resolve isolated contacts exactly; fall back to HLL when a star state fails positivity.
+  (def fvm-flux-hllc ((dl f64) (ul f64) (pl f64) (dr f64) (ur f64) (pr f64) (g f64)) -> (r/Result FvmFlux str)
+    (flux dl ul pl dr ur pr g t))
+
+  ;; Split only when both wave edges straddle zero and bracket the Roe speed.
+  (def- split-minus ((eig f64) (l f64) (r0 f64)) -> f64
+    (if (and (f64< l 0.0) (f64> r0 0.0) (f64> eig l) (f64< eig r0))
+      (f64* l (f64/ (f64- r0 eig) (f64- r0 l))) (fvm-min 0.0 eig)))
+
+  ;; Sound speed of an intermediate conservative state; zero denotes loss of positivity.
+  (def- intermediate-c ((d f64) (j f64) (e f64) (g f64)) -> f64
+    (if (f64> d 0.0)
+      (let* ((u (f64/ j d)) (p (f64* (f64- g 1.0) (f64- e (f64* (f64* 0.5 u) j)))))
+        (if (f64> p 0.0) (f64sqrt (f64* g (f64/ p d))) 0.0)) 0.0))
+
+  ;; Roe-Pike decomposition with acoustic eigenvalues evaluated on physically reconstructed wave edges.
+  (def- roe ((dl f64) (ul f64) (pl f64) (dr f64) (ur f64) (pr f64) (g f64)) -> (r/Result FvmFlux str)
+    (let* ((el (energy dl ul 0.0 pl g)) (er (energy dr ur 0.0 pr g))
+           (diffp (f64- pr pl)) (diffu (f64- ur ul)) (rlr (f64* (f64sqrt dl) (f64sqrt dr))))
+      (bind (sl sr u c) (speeds dl ul 0.0 pl dr ur 0.0 pr g)
+        (let* ((c2 (f64* c c)) (h (f64+ (f64/ c2 (f64- g 1.0)) (f64* 0.5 (f64* u u))))
+               (wm (f64- u c)) (wp (f64+ u c)) (uc (f64* u c))
+               (a (f64/ (f64- diffp (f64* (f64* rlr c) diffu)) (f64* 2.0 c2)))
+               (b (f64- (f64- dr dl) (f64/ diffp c2)))
+               (d (f64/ (f64+ diffp (f64* (f64* rlr c) diffu)) (f64* 2.0 c2)))
+               (jl (f64* dl ul)) (jr (f64* dr ur))
+               (d1 (f64+ dl a)) (j1 (f64+ jl (f64* a wm))) (e1 (f64+ el (f64* a (f64- h uc))))
+               (d2 (f64- dr d)) (j2 (f64- jr (f64* d wp))) (e2 (f64- er (f64* d (f64+ h uc))))
+               (c1 (intermediate-c d1 j1 e1 g)) (c2r (intermediate-c d2 j2 e2 g)))
+          (if (and (f64> c1 0.0) (fvm-finite? c1) (f64> c2r 0.0) (fvm-finite? c2r))
+            (let* ((am (f64* a (split-minus wm (f64- ul (f64sqrt (f64* g (f64/ pl dl)))) (f64- (f64/ j1 d1) c1))))
+                   (bm (f64* b (fvm-min u 0.0)))
+                   (dm (f64* d (split-minus wp (f64+ (f64/ j2 d2) c2r) (f64+ ur (f64sqrt (f64* g (f64/ pr dr))))))))
+              (bind (fm fn _ fe) (physical dl ul 0.0 pl el)
+                (flux-result (f64+ fm (f64+ (f64+ am bm) dm))
+                  (f64+ fn (f64+ (f64+ (f64* am wm) (f64* bm u)) (f64* dm wp)))
+                  (f64+ fe (f64+ (f64+ (f64* am (f64- h uc)) (f64* bm (f64* 0.5 (f64* u u)))) (f64* dm (f64+ h uc)))))))
+            (bind (fm fn _ fe) (hll dl ul 0.0 pl el dr ur 0.0 pr er sl sr) (flux-result fm fn fe)))))))
+
+  ;; Suppress expansion shocks without smearing isolated material contacts.
+  (def fvm-flux-roe ((dl f64) (ul f64) (pl f64) (dr f64) (ur f64) (pr f64) (g f64)) -> (r/Result FvmFlux str)
+    (if (and (fvm-gamma? g) (fvm-gas? dl ul 0.0 pl) (fvm-gas? dr ur 0.0 pr))
+      (if (and (f64= ul ur) (f64= pl pr)) (flux dl ul pl dr ur pr g t)
+        (roe dl ul pl dr ur pr g)) (r/Err "fvm: invalid ideal-gas state or gamma"))))

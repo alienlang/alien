@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 63 fns, 0 structs | 17 effectful]
+# [Alien pure view (python) | 70 fns, 0 structs | 18 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -583,8 +583,8 @@ def xan_verify_opt_equiv(orig_src: str, opt_src: str) -> XanRespair:
     return xan_let_ok(
         pr1(xan_parse_lisp(orig_src))(
             pr2(xan_parse_lisp(opt_src)),
-            p1r(xan_prepare_forms(pr1)),
-            p2r(xan_prepare_forms(pr2))
+            p1r(xan_prepare_forms(xan_t18c_erase_forms(pr1, None))),
+            p2r(xan_prepare_forms(xan_t18c_erase_forms(pr2, None)))
         ),
         (
             lambda p1:
@@ -1941,4 +1941,122 @@ def xan_st_t7_types():
     eq_m1 = xan_verify_opt_equiv("(def opt-inc ((x (? i64))) -> i64 (requires (not (null x)) (>= x 0) (< x 100)) (fx* x 2))", "(def opt-inc ((x (? i64))) -> i64 (requires (not (null x)) (>= x 0) (< x 100)) (fxshl x 1))")
     ok = ((head(eq_m1) if al_truthy(head(bad_r)) else None) if al_truthy(head(ok_r)) else None)
     return xan_st_report("t7-types-values-nullable-tuple-lambda-eff", ok, ((xan_st_vstats(tail(ok_r)) + " " + xan_st_rej_count(bad_r, bad_srcs) + " equiv_m1=ok") if al_truthy(ok) else (("positive suite failed: " + tail(ok_r)) if (head(ok_r) is None) else (("M1 equiv failed: " + tail(eq_m1)) if (head(eq_m1) is None) else tail(bad_r)))))
+
+# True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+def xan_t18c_bor_head_p(s) -> bool:
+    return (
+        stringp(s) and
+        (
+            al_equal(s, "&vec") or
+            (
+                al_equal(s, "&map") or
+                (
+                    al_equal(s, "&record") or
+                    (
+                        al_equal(s, "&strbuf") or
+                        (
+                            al_equal(s, "&i64-vec") or
+                            (
+                                al_equal(s, "&f64-vec") or
+                                (al_equal(s, "&f32-vec") or (al_equal(s, "&i32-vec") or al_equal(s, "&u8-vec")))
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+def xan_t18c_erase_type(ty):
+    if (symbolp(ty) and
+        (not (ty is None)) and
+        al_truthy(xan_t18c_bor_head_p(string_downcase(str(ty))))):
+        return string_to_symbol(al_sub(str(ty), 1, al_len(str(ty))))
+    elif (pairp(ty) and
+        symbolp(head(ty)) and
+        (not (head(ty) is None)) and
+        al_truthy(xan_t18c_bor_head_p(string_downcase(str(head(ty)))))):
+        return cons(string_to_symbol(al_sub(str(head(ty)), 1, al_len(str(head(ty))))), tail(ty))
+    else:
+        return ty
+
+# Reverses `acc` in front of an (improper) tail.
+def xan_t18c_rev_tail(acc, tail_2):
+    if (acc is None):
+        return tail_2
+    else:
+        return xan_t18c_rev_tail(tail(acc), cons(head(acc), tail_2))
+
+# A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+def xan_t18c_erase_params(ps, acc):
+    if (not pairp(ps)):
+        return xan_t18c_rev_tail(acc, ps)
+    else:
+        p = head(ps)
+        return xan_t18c_erase_params(tail(ps), cons(
+            (
+                cons(head(p), cons(xan_t18c_erase_type(head(tail(p))), tail(tail(p))))
+                if (pairp(p) and pairp(tail(p)))
+                else p
+            ),
+            acc
+        ))
+
+# One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies).
+def xan_t18c_erase_form(f):
+    if (not (pairp(f) and symbolp(head(f)) and (not (head(f) is None)) and pairp(tail(f)))):
+        return f
+    else:
+        h = string_downcase(str(head(f)))
+        if ((al_equal(h, "def") or
+                al_equal(h, "def-") or
+                al_equal(h, "defun") or
+                al_equal(h, "defun-local")) and
+            pairp(tail(tail(f)))):
+            return cons(
+                head(f),
+                cons(head(tail(f)), cons(xan_t18c_erase_params(head(tail(tail(f))), None), tail(tail(tail(f)))))
+            )
+        elif al_equal(h, "module"):
+            return cons(head(f), cons(head(tail(f)), xan_t18c_erase_forms(tail(tail(f)), None)))
+        else:
+            return f
+
+# Every top-level form with borrow parameter types erased.
+def xan_t18c_erase_forms(forms, acc):
+    if (not pairp(forms)):
+        return xan_t18c_rev_tail(acc, forms)
+    else:
+        return xan_t18c_erase_forms(tail(forms), cons(xan_t18c_erase_form(head(forms)), acc))
+
+# Wave-T18 suite: a contract over `&` borrow parameters verifies with the same VC and certificate counts as its
+# base-type twin, the two are certified equivalent, and a borrow type outside a parameter fails closed.
+# !caps: (!io !try)
+def xan_st_t18c_borrows():
+    sb = "(def f ((v (&vec i64)) (m (&map str i64))) -> i64 (ensures (>= result 0)) (len v))"
+    sp = "(def f ((v (vec i64)) (m (map str i64))) -> i64 (ensures (>= result 0)) (len v))"
+    rb = xan_verify_source(sb)
+    rp = xan_verify_source(sp)
+    eq = xan_verify_opt_equiv(sb, sp)
+    rf = xan_verify_source("(struct S (a (&vec i64)))\n(def g ((s S)) -> i64 1)")
+    rl = xan_verify_source("(def h ((v (list (&vec i64)))) -> i64 1)")
+    ok = (
+        (
+            (
+                (
+                    ((al_bool((head(rf) is None)) and al_bool((head(rl) is None))) if al_truthy(head(eq)) else None)
+                    if al_equal(al_at(tail(rb), 4), al_at(tail(rp), 4))
+                    else None
+                )
+                if al_equal(al_at(tail(rb), 3), al_at(tail(rp), 3))
+                else None
+            )
+            if al_truthy(head(rp))
+            else None
+        )
+        if al_truthy(head(rb))
+        else None
+    )
+    return xan_st_report("t18c-borrows", ok, (("borrow positive failed: " + str(tail(rb))) if (not al_truthy(head(rb))) else (("base twin failed: " + str(tail(rp))) if (not al_truthy(head(rp))) else (("borrow erasure not certified equivalent: " + str(tail(eq))) if (not al_truthy(head(eq))) else ("a borrow struct field was accepted" if al_truthy(head(rf)) else ("a nested borrow type was accepted" if al_truthy(head(rl)) else ("VC or certificate counts differ from the base-type twin" if (not al_truthy(ok)) else ("vcs=" + str(al_at(tail(rb), 3)) + " kernel_certs=" + str(al_at(tail(rb), 4)) + " equiv=1/1 rejected=2/2"))))))))
 
