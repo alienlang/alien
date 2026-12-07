@@ -176,11 +176,13 @@
 ;;; Known-bits transfer functions (shared by both levels)
 ;;; ---------------------------------------------------------------------------
 
-;; Bitwise and: a bit is known zero when either side is, known one when both are.
+;; Bitwise and: a bit is known zero when either side is, known one when both are. Masking with a value known to be
+;; a non-negative fixnum m gives a result in [0, m], so it is a non-negative fixnum whatever the other operand.
 (def xct-and (a b)
   (let* ((hz (or (xct-hz a) (xct-hz b)))
+         (nfx (or (and (xct-nn a) (xct-fx a)) (and (xct-nn b) (xct-fx b))))
          (r (xct-mk (or (xct-s a) (xct-s b)) (fxor (xct-kz a) (xct-kz b)) (fxand (xct-ko a) (xct-ko b)) hz
-                    (or hz (and (xct-fx a) (xct-fx b))) (xct-rs-union (xct-rs a) (xct-rs b)) nil)))
+                    (or hz nfx (and (xct-fx a) (xct-fx b))) (xct-rs-union (xct-rs a) (xct-rs b)) nil)))
     (if (or (xct-nn a) (xct-nn b)) (xct-with-nn r) r)))
 
 ;; Bitwise or.
@@ -428,6 +430,47 @@
     (let ((r (xct-rg-get c (car ids))))
       (xct-rg-write-all (xct-rg-put c (car ids) s s fx (at r 3)) (cdr ids) s fx))))
 
+;; True when a store of v to the exact thread-context byte offset off is a GC-scanned value slot write that carries
+;; no secret type information: off is one of the four x86-64 multi-value roots gs:[232..264) or an aligned word of the
+;; extra-argument area [512..8704), and v is statically a tagged fixnum word (low 3 bits known zero; the region set of
+;; a raw address it may carry travels with it through the "gs" map).
+;; The root scanner's type dispatch on such a word is public, as for a secret fixnum in a GC frame slot or an
+;; xct-need-fixnum heap store; every other secret TC store stays a sink, and the slot keeps v's taint for reloads.
+(def xct-tc-fix-slot-p ((off i64) v) -> bool
+  (and (xct-tc-val-slot-p off) (xct-fixnum-p v)))
+
+;; True for the exact GC-scanned value-slot words of xct-tc-fix-slot-p (multi-value roots and extra arguments).
+(def xct-tc-val-slot-p ((off i64)) -> bool
+  (and (fx= (fxand off 7) 0) (or (and (fx>= off 232) (fx< off 264)) (and (fx>= off 512) (fx< off 8704)))))
+
+;; Abstract load of thread-context word off from the "gs" map: (values c av). A value slot no analyzed code has
+;; written (and the entry function did not receive) reads as a public tagged fixnum so a caller's later store does not
+;; join stale unknown bits into it while the rounds converge, and records a violation: in the final round the map
+;; holds every store of the converged analysis, so such a read is a genuinely unwritten slot (fail closed).
+(def xct-tc-load ((c xai-cfg-map) (off i64) (where str))
+  (let ((v (get (get c "gs") off)))
+    (cond
+      ((not (null v)) (values c v))
+      ((xct-tc-val-slot-p off)
+       (values (xct-viol c (cat where ": read of thread-context value slot " (str off) " that no analyzed code writes (fail closed)"))
+               (xct-mk nil 7 0 nil t nil nil)))
+      (t (values c (xct-pub))))))
+
+;; True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
+;; interned symbol (xsym_*) or a BigInt literal (xbig_*). The value it holds points into constant data, which no
+;; code writes (the Level B counterpart of a Level A h.const of quoted data).
+(def xct-const-cell-p (lbl) -> bool
+  (and (stringp lbl)
+       (or (xav-str-starts-with-p lbl "xq_") (xav-str-starts-with-p lbl "xsym_") (xav-str-starts-with-p lbl "xbig_"))))
+
+;; Abstract value loaded from the value cell lbl: the cell's own taint, and for an immutable constant cell a
+;; pointer into the public "const" region (any other cell may hold a pointer anywhere: unattributed).
+(def xct-cell-load-av ((c xai-cfg-map) lbl)
+  (bind (s fx) (xct-rg-read-loop c (list (cat "g:" (str lbl))) nil nil t)
+    (if (and (null s) (xct-const-cell-p lbl))
+      (xct-ptr-av "const" "obj")
+      (xct-mk s 0 0 nil fx (xct-unk-rs) nil))))
+
 ;; True when the value or anything it may point to is secret (fail closed for unattributed pointers).
 (def xct-reach-secret-p ((c xai-cfg-map) v) -> bool
   (cond
@@ -452,6 +495,13 @@
       (xct-with-po (xct-mk nil 0 0 nil nil (put (map) id t) nil) (if (equal kind "obj") nil 0))
       (xct-with-po (xct-mk nil (fxxor tg 7) tg nil nil (put (map) id t) nil) tg))))
 
+;; The pinned heap pointer (x86-64 r12, AArch64 x27): a public pointer into the "hp" region, which holds every object
+;; allocated inline by bumping it (its content taint is the join of all their stores; object positions are unknown).
+(def xct-hp-av () (xct-ptr-av "hp" "obj"))
+
+;; Register the "hp" region as initially public (an unknown region would read as fully secret).
+(def xct-hp-init ((c xai-cfg-map)) -> xai-cfg-map (xct-rg-put c "hp" nil nil t "obj"))
+
 ;; Public tagged fixnum result with taint s (low 3 bits known zero).
 (def xct-fixnum-av (s) (xct-mk s 7 0 nil nil nil nil))
 
@@ -469,12 +519,14 @@
          (equal name "rt_b_bytes_u16be_at") (equal name "rt_b_bytes_u32be_at") (equal name "rt_b_char_code_at")) "bytes")
     ((or (equal name "rt_b_put") (equal name "rt_fbip_i64_vec_set") (equal name "rt_b_i64_vec_set")) "vset")
     ((equal name "rt_b_i64_vec_make") "vmake")
+    ((equal name "rt_b_i64_vec_from_list") "vlist")
     ((or (equal name "rt_b_i64_vec_ntt") (equal name "rt_fbip_i64_vec_ntt")) "vntt")
     ((or (equal name "rt_b_i64_vec_pqmul") (equal name "rt_fbip_i64_vec_pqmul")) "vpqmul")
     ((or (equal name "rt_b_bytes_keccak_f1600") (equal name "rt_b_bytes_keccak_absorb")
          (equal name "rt_b_bytes_keccak_sponge") (equal name "rt_b_bytes_sha512") (equal name "rt_b_bytes_sha384")
          (equal name "rt_b_bytes_keccak_f1600_4x") (equal name "rt_b_bytes_keccak_xof4x")) "keccak")
     ((equal name "rt_b_strbuf_new") "sbnew")
+    ((equal name "rt_alloc") "alloc")
     ((or (equal name "rt_fbip_strbuf_push_u56") (equal name "rt_fbip_strbuf_push_u32") (equal name "rt_fbip_strbuf_push_u16")
          (equal name "rt_fbip_strbuf_push_byte")) "sbpush")
     ((or (equal name "rt_b_strbuf_to_str") (equal name "rt_fbip_strbuf_to_str")) "sbstr")
@@ -535,6 +587,16 @@
       ((equal kind "sbnew")
        (values (xct-rg-put (xct-need-pub c a0 (cat "capacity passed to " name) where) site nil nil nil "sbuf")
                (xct-ptr-av site "sbuf")))
+      ((equal kind "vlist")
+       (let* ((c0 (xct-need-pub c a0 (cat "list pointer passed to " name) where))
+              (c1 (if (xct-reach-secret-p c0 a0)
+                    (xct-viol c0 (cat where ": secret list content passed to " name
+                                      " (secret-dependent spine walk, allocation length and element tag dispatch)"))
+                    c0)))
+         (values (xct-rg-put c1 site nil nil nil "i64vec") (xct-ptr-av site "i64vec"))))
+      ((equal kind "alloc")
+       (values (xct-rg-put (xct-need-pub c a0 (cat "allocation length passed to " name) where) site nil nil nil "obj")
+               (xct-ptr-av site "obj")))
       ((equal kind "sbpush")
        (let ((c1 (xct-need-fixnum (xct-need-pub c a0 (cat "buffer pointer passed to " name) where) a1 name where)))
          (values (xct-rg-write-loop c1 (xct-base-ids a0) 24 (xct-s a1) nil) a0)))
@@ -800,11 +862,18 @@
 ;; Abstract value of an operand in the current block: SSA names read the value map (nil = not yet computed).
 (def xct-opnd ((c xai-cfg-map) x)
   (cond
-    ((symbolp x) (if (or (null x) (eq x t)) (xct-ptr-av "const" "obj") (get (get c "vals") (str x))))
+    ((symbolp x) (if (or (null x) (eq x t)) (xct-ptr-av "const" "obj") (xct-tag0-refine c (str x) (get (get c "vals") (str x)))))
     ((and (pairp x) (equal (xav-air-id (car x)) "i") (pairp (cdr x))) (xct-const (nth 1 x)))
     ((and (pairp x) (equal (xav-air-id (car x)) "f")) (xct-pub))
     ((numberp x) (xct-const x))
     (t (xct-pub))))
+
+;; Value of SSA name n refined by a "t0:n" branch fact (the true edge of (x & 7) == 0): its low 3 bits are zero.
+(def xct-tag0-refine ((c xai-cfg-map) (n str) v)
+  (if (and (not (null v)) (has (get c "facts") (cat "t0:" n)))
+    (let ((r (xct-mk (xct-s v) (fxor (xct-kz v) 7) (fxand (xct-ko v) 65528) (xct-hz v) (xct-fx v) (xct-rs v) (xct-so v))))
+      (xct-with-po (if (xct-nn v) (xct-with-nn r) r) (xct-po v)))
+    v))
 
 ;; Identity of an operand within the current block: aliases recorded by xct-loc-alias, else its own name.
 (def xct-vn ((c xai-cfg-map) x)
@@ -976,7 +1045,11 @@
       ((or (equal op "l.add") (equal op "l.ptr.add")) (xct-def c dst (xct-add-nn c (nth 0 args) a (nth 1 args) b)))
       ((equal op "l.sub") (xct-def c dst (xct-addsub a b t)))
       ((equal op "l.mul") (xct-def c dst (xct-mul a b)))
-      ((equal op "l.and") (xct-def c dst (xct-and a b)))
+      ((equal op "l.and")
+       (xct-def (if (and (symbolp (nth 0 args)) (not (null (nth 0 args))) (xct-known-p b) (fx= (xct-ko b) 7))
+                  (put c "cdefs" (put (get c "cdefs") (cat "t7:" dst) (str (nth 0 args))))
+                  c)
+                dst (xct-and a b)))
       ((equal op "l.or") (xct-def c dst (xct-or a b)))
       ((equal op "l.xor") (xct-def c dst (xct-xor a b)))
       ((and (equal op "l.rotr32") (null (xct-imm (nth 1 args))) (xct-s b))
@@ -1090,10 +1163,19 @@
       (equal op "l.rotr32") (equal op "l.ptr.add") (equal op "l.add.ovf") (equal op "l.sub.ovf") (equal op "l.mul.ovf")
       (equal op "l.add.c") (equal op "l.sub.c")))
 
-;; h.const transfer: integers are known constants, data/symbols/t/nil are public pointers into constant data.
+;; h.const transfer: a fixnum literal n is the public tagged word 8n (a public tagged fixnum with unknown high bits
+;; when 8n leaves the 61-bit range), a BigInt literal is a public pointer of unknown tag, and data/symbols/t/nil are
+;; public pointers into constant data.
 (def xct-eval-hconst ((c xai-cfg-map) (dst str) (args list))
   (let ((x (car args)))
-    (xct-def c dst (if (and (pairp x) (equal (xav-air-id (car x)) "i")) (xct-opnd c x) (xct-ptr-av "const" "obj")))))
+    (xct-def c dst (if (and (pairp x) (equal (xav-air-id (car x)) "i")) (xct-hconst-int (nth 1 x)) (xct-ptr-av "const" "obj")))))
+
+;; Abstract value of the h.const integer literal n (the tagged word 8n of a fixnum, else a BigInt pointer).
+(def xct-hconst-int (n)
+  (cond
+    ((not (xct-fix-p n)) (xct-ptr-av "const" "obj"))
+    ((xct-fix-p (* n 8)) (xct-const (* n 8)))
+    (t (xct-mk nil 7 0 nil nil nil nil))))
 
 ;; Evaluate one parsed AIR-L instruction (list dsts op args clauses); unmodeled ops fail closed.
 (def xct-eval-inst ((c xai-cfg-map) ins) -> xai-cfg-map
@@ -1251,11 +1333,14 @@
 
 ;; Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
 ;; non-negative on the edge where the comparison holds; a signed x < K or x <= K (or the failing edge of x >= K or
-;; x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`.
+;; x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`; the true edge
+;; of a tag test t == 0 with t = (l.and x (i 7)) in the same block records "t0:x" (x is a tagged fixnum word there).
 (def xct-br-facts ((c xai-cfg-map) cond-x) -> (pair list list)
   (let ((d (if (and (symbolp cond-x) (not (null cond-x)) (has (get c "bdefs") (str cond-x))) (get (get c "cdefs") (str cond-x)) nil)))
     (cond
       ((null d) (cons nil nil))
+      ((and (equal (car d) "eq") (xct-known-p (nth 2 d)) (fx= (xct-ko (nth 2 d)) 0) (has (get c "cdefs") (cat "t7:" (nth 1 d))))
+       (cons (list (cat "t0:" (get (get c "cdefs") (cat "t7:" (nth 1 d))))) nil))
       ((not (xct-nn (nth 2 d))) (cons nil nil))
       ((or (equal (car d) "ult") (equal (car d) "ule")) (cons (list (nth 1 d)) nil))
       ((or (equal (car d) "uge") (equal (car d) "ugt")) (cons nil (list (nth 1 d))))
@@ -1312,7 +1397,10 @@
                               (map) (at b 2)))
          (inf (get-or (get c "bfacts") (at b 0) (map)))
          (facts (xav-list-fold (lambda ((acc xct-amap) (k str)) -> xct-amap
-                                 (if (or (has defs k) (and (xav-str-starts-with-p k "ub:") (has defs (sub k 3 (len k))))) acc (put acc k t)))
+                                 (if (or (has defs k) (and (or (xav-str-starts-with-p k "ub:") (xav-str-starts-with-p k "t0:"))
+                                                           (has defs (sub k 3 (len k)))))
+                                   acc
+                                   (put acc k t)))
                                (map) (map-keys inf)))
          (c1 (put (put (put (put (put c "blk" (at b 0)) "loc" (map)) "bdefs" defs) "facts" facts) "cdefs" (map))))
     (xct-eval-term (xav-list-fold (lambda ((acc xai-cfg-map) ins) -> xai-cfg-map (xct-eval-inst acc ins)) c1 (at b 2))

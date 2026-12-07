@@ -692,7 +692,7 @@ pub fn xa_tr_call_ty(hn0: Val, tys: Val, args: Val, tps: Val, ctx: Val) -> Val {
     } else if (al_truthy(&(xa_str_in(hn, "get-or", "map-get-or"))) && (xa_list_len(args) == 3)) {
         xa_tr_rec_read_ty(true, tys, args, tps, ctx)
     } else {
-        xa_tr_builtin_ty(hn, tys)
+        xa_trxu_xf_ty(hn0, hn, tys, ctx)
     }
 }
 
@@ -1306,7 +1306,7 @@ pub fn xa_tr_rw_method_1(hn: Val, args: Val, tys: Val, tps: Val, ctx: Val, st: V
     } else if (!impl_.is_none()) {
         vec![cons(string_to_symbol(tail(impl_)), args), rty, st]
     } else {
-        xa_tr_rw_bmethod(hn, args, tps, ctx, st, tlow, tdisp, tp, mrec, dty, rty)
+        xa_tr_rw_bmethod(hn, args, tps, ctx, st, tlow, tdisp, tp, mrec, xa_trdyn_disp_ty(dty, tlow, tps, ctx), rty)
     }
 }
 
@@ -1460,7 +1460,7 @@ pub fn xa_tr_rw_call(hn: Val, e: Val, env: Val, tps: Val, ctx: Val, st: Val) -> 
     if al_truthy(&(xa_tr_env_has_p(hn, env))) {
         vec![cons(head(e), nth(0, r)), None, nth(2, r)]
     } else if al_truthy(&(xa_sb_has_p(concat("f:", hn), ctx))) {
-        vec![cons(head(e), nth(0, r)), xa_tr_call_ty(hn, nth(1, r), nth(0, r), tps, ctx), nth(2, r)]
+        xa_trdyn_null_wrap(hn, r, e, env, tps, ctx)
     } else if al_truthy(&(xa_sb_has_p(concat("m:", hn), ctx))) {
         xa_tr_rw_method(hn, nth(0, r), nth(1, r), tps, ctx, nth(2, r))
     } else if al_truthy(&(xa_sb_has_p(concat("g:", hn), ctx))) {
@@ -1468,7 +1468,7 @@ pub fn xa_tr_rw_call(hn: Val, e: Val, env: Val, tps: Val, ctx: Val, st: Val) -> 
     } else if (string_find(hn, "__xat__chk", 0) >= 0) {
         panic!("{}", concat("Trait error: forbidden internal compiler name ", concat(hn, ": a template check copy is never callable")));
     } else {
-        vec![cons(head(e), nth(0, r)), xa_tr_call_ty(hn, nth(1, r), nth(0, r), tps, ctx), nth(2, r)]
+        xa_trdyn_null_wrap(hn, r, e, env, tps, ctx)
     }
 }
 
@@ -2150,8 +2150,19 @@ pub fn xa_tr_make_spec(it: Val, ctx: Val, st: Val) -> Val {
     let g = tail(xa_avl_get(concat("g:", fnlow), ctx));
     let cps = nth(8, g);
     let benv = xa_nth_safe(4, it);
-    let tyenv = xa_trmp_spec_env((if benv.is_none() { xa_tr_bind_cps(cps, nth(2, it), None) } else { benv }), ctx);
-    let rest = (if benv.is_none() { xa_tr_free_tps(nth(10, g), cps, None) } else { None });
+    let tyenv = xa_trmp_spec_env(
+        if benv.is_none() {
+            xa_tr_bind_cps(cps, nth(2, it), None)
+        } else {
+            xa_trdyn_unmark_env(nth(10, g), benv)
+        },
+        ctx
+    );
+    let rest = if benv.is_none() {
+        xa_tr_free_tps(nth(10, g), cps, None)
+    } else {
+        xa_trdyn_marked_vars(nth(10, g), benv, None)
+    };
     let effenv = xa_tref_spec_effenv(xa_nth_safe(14, g), xa_tref_bang_names(nth(11, g), None), tyenv, fnlow, ctx);
     let gp = xa_tref_spec_parts(g, effenv);
     let hps = xa_append_fast(
@@ -2628,13 +2639,14 @@ pub fn xa_mac_seed_metas(ms: Val, stbl: Val, alltp: Val) -> Val {
 /// Runs macro expansion seeded with sibling-module `__xa_struct_meta`/`__xa_data_meta`/`__xa_type_meta` interfaces for
 /// incremental `.xao` builds.
 pub fn xa_expand_macros_seeded(forms0: Val, ifm: Val) -> Val {
-    head(xa_expand_macros_seeded_x(forms0, ifm, None, None, None))
+    head(xa_expand_macros_seeded_x(forms0, ifm, None, None, None, None))
 }
 
 /// Seeded expansion returning `(forms . linked)`. With `plan-p` it also plans the unit's Wave-T14 templates
 /// (`xa-tgx-plan`) and returns the private functions they call, which the unit must compile as linkable symbols;
-/// the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`).
-pub fn xa_expand_macros_seeded_x(forms0: Val, ifm: Val, tgen: Val, privmap: Val, plan_p: Val) -> Val {
+/// the sibling templates `tgen` (`__xa_tgen_meta` records, never part of `ifm`) join Pass B (`xa-tgx-inject`), and the
+/// `xif-sig` items of `sigs` give Pass B the result types of sibling functions (`xa-trxu-seed-sigs`).
+pub fn xa_expand_macros_seeded_x(forms0: Val, ifm: Val, tgen: Val, privmap: Val, plan_p: Val, sigs: Val) -> Val {
     if (ifm.is_none() && tgen.is_none()) {
         xa_tgx_expand_plain(forms0, privmap, plan_p)
     } else if (xa_mac_top_needs_p(forms0).is_none() &&
@@ -2655,7 +2667,11 @@ pub fn xa_expand_macros_seeded_x(forms0: Val, ifm: Val, tgen: Val, privmap: Val,
         let imp = (if pa.is_none() { None } else { xa_tgx_inject(res0, ifm, tgen) });
         cons(
             xa_mod_enforce_privs_opts(
-                (if pa.is_none() { res0 } else { xa_tr_pass_b_x(res0, imp, xa_trxu_seed_b(tgen, tail(pa))) }),
+                if pa.is_none() {
+                    res0
+                } else {
+                    xa_tr_pass_b_x(res0, imp, xa_trxu_seed_sigs(sigs, ifm, xa_trxu_seed_b(tgen, tail(pa))))
+                },
                 None
             ),
             lk

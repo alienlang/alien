@@ -12,8 +12,8 @@
 (def- check ((label str) (ok bool)) -> bool !io
   (if ok (let ((_ (print (cat "[PASS] " label)))) t) (error (cat "[FAIL] " label))))
 
-;; Sleep the calling actor.
-(def- nap ((ms i64)) -> bool !actors (let ((_ (recv-timeout ms))) t))
+;; Sleep the calling actor without consuming queued client reports.
+(def- nap ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
 
 ;; Park-Miller minimal standard generator step (stays far below the fixnum range).
 (def- rng ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))

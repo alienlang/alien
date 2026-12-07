@@ -516,18 +516,15 @@
               (xa-be-x64-emit (list 148 dg add-base add-idx 0 0))
               (xa-be-x64-wrap-reg-width dg dty t)))
            ((and comm-p (fx= bg dg) (not (fx= ag dg)))
-            ;; Keep b in its allocated destination and operate on it directly.
             (let ((st1 (if (fx>= ag 0) st (xa-be-x64-load-op-gpr op-a 11 loc-map vmap fr nil data-map st))))
-              (->> st1
-                (xa-be-x64-emit (list rr-op dg (if (fx>= ag 0) ag 11)))
-                (xa-be-x64-wrap-reg-width dg dty t))))
+              (->> st1 (xa-be-x64-emit (list rr-op dg (if (fx>= ag 0) ag 11))) (xa-be-x64-wrap-reg-width dg dty t))))
+           ((and comm-p (fx>= ag 0) (fx< bg 0) (not (fx= ag dg)))
+            (->> st (xa-be-x64-load-op-gpr op-b dg loc-map vmap fr nil data-map)
+              (xa-be-x64-emit (list rr-op dg ag)) (xa-be-x64-wrap-reg-width dg dty t)))
            ((and (fx= bg dg) (not (equal a-xloc b-xloc)))
-            ;; dst aliases b (and a != b): save b to r11 first
-            (->> st
-              (xa-be-x64-emit (list 1 11 bg))
+            (->> st (xa-be-x64-emit (list 1 11 bg))
               (xa-be-x64-load-op-gpr op-a dg loc-map vmap fr nil data-map)
-              (xa-be-x64-emit (list rr-op dg 11))
-              (xa-be-x64-wrap-reg-width dg dty t)))
+              (xa-be-x64-emit (list rr-op dg 11)) (xa-be-x64-wrap-reg-width dg dty t)))
            (t
             (let ((st1 (xa-be-x64-load-op-gpr op-a dg loc-map vmap fr nil data-map st)))
               (if (fx>= bg 0)
@@ -897,6 +894,10 @@
             (->> st
               (xa-be-x64-load-op-gpr op-base addr-reg loc-map vmap fr nil data-map)
               (xa-be-x64-emit (list 23 addr-reg og))))
+           ((and b-var-p (fx>= bg 0) (not (fx= bg addr-reg)))
+            (->> st
+              (xa-be-x64-load-op-gpr op-off addr-reg loc-map vmap fr nil data-map)
+              (xa-be-x64-emit (list 23 addr-reg bg))))
            (t
             (let ((t0 (xa-be-x64-pick-gpr-temp (if (fx>= bg 0) (list addr-reg bg) (list addr-reg))))
                   (tmp2 (xa-be-x64-fr-tmp2 fr)))

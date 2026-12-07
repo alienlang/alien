@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 72 fns, 15 structs | 25 effectful]
+// [Alien pure view (go) | 74 fns, 16 structs | 26 effectful]
 package acr_h2_conn
 
 // Alien semantics helpers used below
@@ -115,6 +115,31 @@ func alSub(s any, i, j int64) any {
 		return nil
 	}
 }
+func alStr(x any) string {
+	switch v := x.(type) {
+	case string:
+		return v
+	case int64:
+		if v == 0 { return "0" }
+		neg := v < 0
+		var u uint64
+		if neg { u = uint64(-v) } else { u = uint64(v) }
+		var buf [20]byte
+		i := len(buf)
+		for u > 0 { i--; buf[i] = byte('0' + u%10); u /= 10 }
+		if neg { i--; buf[i] = '-' }
+		return string(buf[i:])
+	case int:
+		return alStr(int64(v))
+	case bool:
+		if v { return "t" }
+		return "nil"
+	case nil:
+		return "nil"
+	default:
+		return ""
+	}
+}
 func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
@@ -174,11 +199,23 @@ func alNarrow[T any](x any) T {
 
 // module acr_h2_conn
 
-// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, writer-ack-close, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2wdone, h2wcloseresult, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit
+// export: h2pendingdata, make-h2pendingdata, h2pendingdata-sid, h2pendingdata-data, h2pendingdata-off, h2pendingdata-end-stream, h2writercmd, h2wsendraw, h2wsendctl, h2wopenstream, h2wsendreq, h2wsendresp, h2wwindowupdate, h2wpeersettings, h2wcancelstream, h2wcancelandreset, h2wresetifopen, h2wgoaway, h2wgoawayandclose, h2wstop, h2srvstream, make-h2srvstream, h2srvstream-method, h2srvstream-path, h2srvstream-scheme, h2srvstream-authority, h2srvstream-headers, h2srvstream-body-chunks, h2srvstream-recv-bytes, h2srvstream-clen, h2srvstream-recv-win, h2srvstream-recv-consumed, h2srvcoordmsg, h2srvinframe, h2srvinerr, h2srvineof, h2srvwriterev, h2srvwriterevs, h2srvctlack, h2srvworkerdone, h2srvworkeridleexit, h2srvstopconn, h2readermsg, h2rdcredit, h2rdstop, h2srvstate, make-h2srvstate, h2srvstate-writer, h2srvstate-hpack, h2srvstate-streams, h2srvstate-active, h2srvstate-cont-sid, h2srvstate-cont-chunks, h2srvstate-cont-es, h2srvstate-conn-win, h2srvstate-conn-consumed, h2srvstate-last-sid, h2srvstate-got-settings, h2srvstate-max-body, h2srvstate-max-streams, h2srvstate-buffered, h2srvstate-buf-max, h2srvstate-ctl-pending, h2srvstate-with-hpack, h2srvstate-with-streams, h2srvstate-with-active, h2srvstate-with-cont-sid, h2srvstate-with-cont-chunks, h2srvstate-with-cont-es, h2srvstate-with-conn-win, h2srvstate-with-conn-consumed, h2srvstate-with-last-sid, h2srvstate-with-buffered, h2srvstate-with-ctl-pending, h2srvstate-workers, h2srvstate-idle, h2srvstate-wsid, h2workermsg, h2wkrun, h2wkpooled, h2wkstop, h2srvmgrmsg, h2mgraccept, h2mgraccepterdone, h2mgrconndone, h2mgrstop, h2mgrstopped, h2acceptmsg, h2acceptstop, h2exactres, h2exactok, h2exacteof, h2parsedheaders, h2parsedheaders-err, h2parsedheaders-method, h2parsedheaders-path, h2parsedheaders-scheme, h2parsedheaders-authority, h2parsedheaders-status, h2parsedheaders-headers, h2parsedheaders-clen, readframeres, make-readframeres, readframeres-tag, readframeres-frame, readframeres-err-code, readframeres-err-detail, readframeres-rest, reader-refill, parse-header-block, map-to-header-pairs, drop-pending-stream, adjust-stream-wins, stream-wins-overflow-p, writer-ack, writer-ack-close, reader-await-credit, header-block-too-big, active-set, active-clear, srv-idle-p, srv-wake-reader, srv-goaway, srv-drop-stream, srv-send-ctl, srv-grant-credit, srv-reset-stream, srv-apply-writer-ev, srv-apply-writer-evs, srv-await-slot, srv-clear-cont, srv-on-settings, stop-all-srv-conns, h2-srv-mgr-drain, h2-accept-loop, h2writerack, h2wdone, h2wcloseresult, srv-pool-cap, srv-worker-take, srv-worker-assign, srv-worker-cancel, srv-worker-done, srv-worker-down, srv-worker-idle-exit, srv-stop-workers, srv-worker-verdict, srv-small-job-p, h2srvmgrreply, h2outbuf, h2outbuf-bytes, h2outbuf-evs, outbuf-new, outbuf-push, outbuf-defer, outbuf-drop-bytes, outbuf-wire, outbuf-fits-p, outbuf-full-p, outbuf-idle-p, outbuf-data-limit, h2resphpcache, resp-hpack-encode
 
 // import acr_net as net
 
 // import acr_h2_hpack
+
+// Cached HPACK response header block when a response's headers are already indexed without mutating HpackCtx.
+type H2RespHpCache struct {
+	St int64
+	Hdrs map[string]string
+	Hp Hpackctx
+	Blk string
+}
+
+func makeH2resphpcache(st int64, hdrs map[string]string, hp Hpackctx, blk string) H2RespHpCache {
+	return H2RespHpCache{St: st, Hdrs: hdrs, Hp: hp, Blk: blk}
+}
 
 // Pending outbound DATA buffer for one stream awaiting connection or stream flow-control window.
 type H2PendingData struct {
@@ -400,6 +437,12 @@ type H2SrvWriterEv struct {
 }
 
 func (H2SrvWriterEv) isH2SrvCoordMsg() {}
+
+type H2SrvWriterEvs struct {
+	Evs []int64
+}
+
+func (H2SrvWriterEvs) isH2SrvCoordMsg() {}
 
 type H2SrvCtlAck struct{}
 
@@ -1219,6 +1262,24 @@ func srvApplyWriterEv(ss H2SrvState, sid int64, kind int64) H2SrvState {
 	}
 }
 
+// Apply a batch of deferred writer events (control acks and stream completions/resets) in wire order.
+// !caps: !actors
+func srvApplyWriterEvs(ss H2SrvState, evs []int64) H2SrvState {
+	if (evs == nil) {
+		return ss
+	} else {
+		ev := alHead(evs)
+		if (ev < 0) {
+			return srvApplyWriterEvs(
+				h2srvstateWithCtlPending(ss, fxMax(0, alWrap((h2srvstateCtlPending(ss) - 1)))),
+				alTail(evs),
+			)
+		} else {
+			return srvApplyWriterEvs(srvApplyWriterEv(ss, alWrap(alDiv(ev, 2)), (ev & 1)), alTail(evs))
+		}
+	}
+}
+
 // At the concurrency limit, absorb already-sent writer/handler completion events for up to ms so
 // a stream whose END_STREAM was just written is not miscounted (the peer may legally reuse its slot).
 // !caps: !actors
@@ -1237,6 +1298,11 @@ func srvAwaitSlot(ss H2SrvState, ms int64) H2SrvState {
 				kind := __xar_v.Kind
 				_ = kind
 				return srvAwaitSlot(srvApplyWriterEv(ss, sid, kind), ms)
+			}
+			if __xar_v, ok := __xar_m.(H2SrvWriterEvs); ok {
+				evs := __xar_v.Evs
+				_ = evs
+				return srvAwaitSlot(srvApplyWriterEvs(ss, evs), ms)
 			}
 			if __xar_v, ok := __xar_m.(H2SrvWorkerDone); ok {
 				sid := __xar_v.Sid
@@ -1510,8 +1576,8 @@ func srvWorkerIdleExit(ss H2SrvState, w AlPid[H2WorkerMsg]) H2SrvState {
 // After reporting a finished job, wait for the coordinator's verdict: t once pooled, nil to exit (told to
 // stop, coordinator gone, or no verdict by deadline-ns because the coordinator loop ended while the handler
 // swallowed its stop). Stray messages, such as a handler's leftovers, are dropped so no job inherits them.
-// rem-ms is the wait left until deadline-ns, which the caller derives from the same clock read, so only a
-// stray message costs another clock read.
+// rem-ms is the wait left until deadline-ns, which the caller derives on entry, so stray messages never
+// extend the deadline.
 // !caps: (!io !actors)
 func srvWorkerVerdict(coord AlPid[H2SrvCoordMsg], deadlineNs int64, remMs int64) bool {
 	if (remMs <= 0) {
@@ -1560,5 +1626,27 @@ func stopWorkerList(ws []AlPid[H2WorkerMsg]) bool {
 // !caps: !actors
 func srvStopWorkers(ss H2SrvState) bool {
 	return stopWorkerList(mapKeys(h2srvstateWorkers(ss)))
+}
+
+// Encode response status + headers with a single-slot HPACK cache (reused when status, headers and HpackCtx match).
+// Returns #(hblock new-hpack new-rcache).
+func respHpackEncode(hp Hpackctx, rc *H2RespHpCache, st int64, headers map[string]string) []any {
+	if ((!(rc == nil)) &&
+		(h2resphpcacheSt(rc) == st) &&
+		alEq(h2resphpcacheHp(rc), hp) &&
+		(alLen(headers) == alLen(h2resphpcacheHdrs(rc))) &&
+		alEqual(h2resphpcacheHdrs(rc), headers)) {
+		return []any{h2resphpcacheBlk(rc), hp, rc}
+	} else {
+		sts := func() any { if (st == 200) { return "200" }; return alStr(st) }()
+		reg := mapToHeaderPairs(headers, mapKeys(headers), nil)
+		enc := acrH2HpackEncode(hp, alCons(alCons(":status", sts), reg), true)
+		hp1 := alTail(enc)
+		return []any{
+			alHead(enc),
+			hp1,
+			func() any { if alEq(hp1, hp) { return makeH2resphpcache(st, headers, hp1, alHead(enc)) }; return rc }(),
+		}
+	}
 }
 

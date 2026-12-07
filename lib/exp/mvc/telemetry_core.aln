@@ -64,7 +64,7 @@
     mvc-origin-is-loopback-http-p mvc-has-forwarding-headers-p
     telemetry-single-auth-header telemetry-metrics-auth-ok-p telemetry-metrics-host-ok-p
     telemetry-extract-trace telemetry-decorate-resp
-    telemetry-dev-allowed-p telemetry-dev-origin-ok-p telemetry-dev-cookie-extract
+    telemetry-dev-allowed-p telemetry-dev-host-ok-p telemetry-dev-origin-ok-p telemetry-dev-cookie-extract
     telemetry-dev-token-valid-p telemetry-dev-auth-cookie-header telemetry-dev-security-headers
     telemetry-render-dev-page telemetry-render-dev-mailbox telemetry-dev-resp)
 
@@ -308,11 +308,15 @@
            (if (fx<= rb 1)
              nil
              (let ((inner (sub peer 1 rb)))
-               (cond
-                 ((not (cidr-ip-valid-p inner)) nil)
-                 ((fx= (fx+ rb 1) n) inner)
-                 ((and (fx= (byte peer (fx+ rb 1)) 58) (valid-port-slice-p peer (fx+ rb 2) n)) inner)
-                 (t nil))))))
+               (match (cidr/ip-parse inner)
+                 ((res/Err _) nil)
+                 ((res/Ok ip)
+                  (if (and (fx= (cidr/ipaddr-width ip) 128)
+                           (or (fx= (fx+ rb 1) n)
+                               (and (fx= (byte peer (fx+ rb 1)) 58)
+                                    (valid-port-slice-p peer (fx+ rb 2) n))))
+                    inner
+                    nil)))))))
         ((cidr-ip-valid-p peer) peer)
         (t
          (let ((col (bytes-find-byte peer 0 58)))
@@ -346,7 +350,28 @@
        (visible-nospace-loop s (fx+ i 1) n))
       (t nil)))
 
-  ;; True iff origin is a strict cleartext http:// loopback origin (127.0.0.1, localhost, or [::1]) with optional port.
+  ;; True iff inner parses as a canonical RFC 5952 IPv6 loopback address (::1 or ::ffff:127.0.0.0/104).
+  (def- canonical-v6-loopback-p ((inner str)) -> bool
+    (and (equal (wt/ascii-lower inner) inner)
+         (match (cidr/ip-parse inner)
+           ((res/Ok ip)
+            (and (fx= (cidr/ipaddr-width ip) 128)
+                 (equal inner (cidr/ip-format ip))
+                 (cidr/ip-is-loopback? ip)))
+           ((res/Err _) nil))))
+
+  ;; True iff host is canonical lowercase "localhost" or a canonical IPv4 loopback literal (127.0.0.0/8).
+  (def- canonical-v4-or-localhost-loopback-p ((host str)) -> bool
+    (if (equal host "localhost")
+      t
+      (match (cidr/ip-parse host)
+        ((res/Ok ip)
+         (and (fx= (cidr/ipaddr-width ip) 32)
+              (equal host (cidr/ip-format ip))
+              (cidr/ip-is-loopback? ip)))
+        ((res/Err _) nil))))
+
+  ;; True iff origin is a strict canonical lowercase http:// loopback origin (127.0.0.0/8, localhost, or canonical [ipv6]).
   (def mvc-origin-is-loopback-http-p ((origin str)) -> bool
     (let ((n (len origin)))
       (if (or (fx< n 12) (fx> n 64) (not (string-eq-at origin 0 "http://"))
@@ -363,15 +388,15 @@
              (let ((rb (bytes-find-byte auth 1 93))
                    (an (len auth)))
                (and (fx> rb 1)
-                    (equal (sub auth 1 rb) "::1")
+                    (canonical-v6-loopback-p (sub auth 1 rb))
                     (or (fx= (fx+ rb 1) an)
                         (and (fx= (byte auth (fx+ rb 1)) 58)
                              (valid-port-slice-p auth (fx+ rb 2) an))))))
             (t
              (let* ((an (len auth))
                     (col (bytes-find-byte auth 0 58))
-                    (host (wt/ascii-lower (if (fx< col 0) auth (sub auth 0 col)))))
-               (and (or (equal host "127.0.0.1") (equal host "localhost"))
+                    (host (if (fx< col 0) auth (sub auth 0 col))))
+               (and (canonical-v4-or-localhost-loopback-p host)
                     (or (fx< col 0)
                         (and (fx< (bytes-find-byte auth (fx+ col 1) 58) 0)
                              (valid-port-slice-p auth (fx+ col 1) an)))))))))))
@@ -1141,6 +1166,22 @@
          (not (mvc-has-forwarding-headers-p req))
          (or (fx= (len (wt/webreq-peer-addr req)) 0)
              (mvc-peer-is-loopback-p req))))
+
+  ;; Layer 2 Host/authority anti-rebinding check for /mvc/_dev*: requires exact match with runtime-host only.
+  (def telemetry-dev-host-ok-p ((runtime-host str) (req wt/WebReq)) -> bool
+    (let ((hs (wt/req-headers-all req "host"))
+          (auth (wt/webreq-authority req))
+          (r-lo (wt/ascii-lower (wt/trim-ows runtime-host))))
+      (if (or (fx= (len r-lo) 0) (and (not (null hs)) (not (null (cdr hs)))))
+        nil
+        (let* ((has-h (not (null hs)))
+               (has-a (fx> (len auth) 0))
+               (h-lo (if has-h (wt/ascii-lower (wt/trim-ows (car hs))) ""))
+               (a-lo (if has-a (wt/ascii-lower (wt/trim-ows auth)) "")))
+          (and (or has-h has-a)
+               (or (not has-h) (equal h-lo r-lo))
+               (or (not has-a) (equal a-lo r-lo))
+               (or (not has-h) (not has-a) (equal h-lo a-lo)))))))
 
   ;; CSRF origin check for POST /mvc/_dev/auth matching exp.mvc.session/session-origin-ok-p.
   (def telemetry-dev-origin-ok-p ((req wt/WebReq) (canonical-origin str)) -> bool

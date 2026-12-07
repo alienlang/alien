@@ -144,9 +144,87 @@
 ;; The affinity check invokes only this oracle, including the eight-strip path on one CPU.
 (def bh-core-transcript () -> str (gravity (bh/nbody-default-limits)))
 
+;; Builds a tight cluster shifted from the origin to test subnormal-mass COM accuracy.
+(def- fill-cluster ((i i64) (n i64) (x0 f64) (dx f64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out
+    (let ((o (fx* i 3)))
+      (fill-cluster (fx+ i 1) n x0 dx
+        (f64-vec-set (f64-vec-set (f64-vec-set out o (f64+ x0 (f64* (f64 i) dx)))
+          (fx+ o 1) (f64* (f64 (fxmod i 5)) dx)) (fx+ o 2) 0.0)))))
+
+;; Builds a uniform 2D grid at arbitrary coordinate scale for tiny-domain FMM checks.
+(def- fill-grid2d ((i i64) (n i64) (side i64) (scale f64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out
+    (let ((o (fx* i 2)))
+      (fill-grid2d (fx+ i 1) n side scale
+        (f64-vec-set (f64-vec-set out o (f64* scale (f64+ (f64 (fxmod i side)) 0.1)))
+          (fx+ o 1) (f64* scale (f64+ (f64 (fx/ i side)) 0.1)))))))
+
+;; Verifies symmetric potential energy under asymmetric tiny masses and odd-subnormal kinetic energy.
+(def- diagnostic-extremes ((lim bh/NbodyLimits)) -> bool
+  (let* ((p3 (f64-vec-from-list (list 0.0 0.0 0.0 3.0 0.0 0.0)))
+         (p5 (f64-vec-from-list (list 0.0 0.0 0.0 1.0e5 0.0 0.0)))
+         (z6 (f64-vec-make 6 0.0))
+         (pe-a (ok (nb/nbody-potential-energy (nb/make-nbodystate p3 z6 (f64-vec-from-list (list 1.0e15 1.0e-320))) 1.0e-50 lim)))
+         (pe-b (ok (nb/nbody-potential-energy (nb/make-nbodystate p3 z6 (f64-vec-from-list (list 1.0e-320 1.0e15))) 1.0e-50 lim)))
+         (pe-c (ok (nb/nbody-potential-energy (nb/make-nbodystate p5 z6 (f64-vec-from-list (list 1.0e15 1.0e-320))) 1.0e-50 lim)))
+         (pe-d (ok (nb/nbody-potential-energy (nb/make-nbodystate p3 z6 (f64-vec-from-list (list 1.0e5 5.0e-324))) 1.0e-50 lim)))
+         (ke-sub (ok (nb/nbody-kinetic-energy
+                       (nb/make-nbodystate (f64-vec-make 3 0.0) (f64-vec-from-list (list 1.0e40 0.0 0.0))
+                                           (f64-vec-make 1 5.0e-324)) lim)))
+         (want-a (f64- 0.0 (f64/ (f64* 1.0e15 1.0e-320) 3.0)))
+         (want-c (f64- 0.0 (f64/ (f64* 1.0e15 1.0e-320) 1.0e5)))
+         (want-d (f64- 0.0 (f64* 5.0e-324 (f64/ 1.0e5 3.0))))
+         (want-ke (f64* (f64* 5.0e-324 1.0e80) 0.5)))
+    (and (= (f64->bits pe-a) (f64->bits pe-b))
+         (f64< (absf (f64- (f64/ pe-a want-a) 1.0)) 1.0e-12)
+         (f64< (absf (f64- (f64/ pe-c want-c) 1.0)) 1.0e-12)
+         (f64< (absf (f64- (f64/ pe-d want-d) 1.0)) 1.0e-12)
+         (f64< (absf (f64- (f64/ ke-sub want-ke) 1.0)) 1.0e-12))))
+
+;; Verifies subnormal-mass COM, large-separation underflow, tiny-domain FMM, and extreme diagnostics.
+(def- scale-extremes ((lim bh/NbodyLimits)) -> str
+  (let* ((tight (bh/make-nbodylimits 1000 100 32 2))
+         (p1 (f64-vec-set (fill-cluster 0 19 1.0e-5 1.0e-12 (f64-vec-make 60 0.0)) 57 1.0e-4))
+         (m1 (f64-vec-make 20 1.0e-320))
+         (d1 (ok (bh/nbody-direct-forces p1 m1 1.0e-50 lim)))
+         (b1 (ok (bh/nbody-bh-forces p1 m1 1.0e-50 0.5 tight)))
+         (ea1 (f64/ (absf (f64- (f64-vec-ref b1 76) (f64-vec-ref d1 76))) (absf (f64-vec-ref d1 76))))
+         (ep1 (f64/ (absf (f64- (f64-vec-ref b1 79) (f64-vec-ref d1 79))) (absf (f64-vec-ref d1 79))))
+         (p2 (f64-vec-from-list (list 0.0 0.0 0.0 1.0e50 0.0 0.0)))
+         (m2 (f64-vec-from-list (list 1.0e-200 1.0e-200)))
+         (d2 (ok (bh/nbody-direct-forces p2 m2 1.0e-50 lim)))
+         (b2 (ok (bh/nbody-bh-forces p2 m2 1.0e-50 0.5 (bh/make-nbodylimits 100 100 32 1))))
+         (xy3 (f64-vec-from-list (list 0.0 0.0 1.0e50 0.0)))
+         (q3 (f64-vec-from-list (list 1.0e-250 1.0e-250)))
+         (f3 (ok (fmm/nbody-fmm-direct xy3 q3 lim)))
+         (xy4 (fill-grid2d 0 300 20 1.0e-200 (f64-vec-make 600 0.0)))
+         (q4 (f64-vec-make 300 1.0e-200))
+         (ref4 (ok (fmm/nbody-fmm-direct xy4 q4 lim)))
+         (got4 (ok (fmm/nbody-fmm xy4 q4 10 lim)))
+         (sn1 (nb/make-nbodystate (f64-vec-make 6 0.0) (f64-vec-make 6 0.0) (f64-vec-make 2 1.0e-170)))
+         (pe1 (ok (nb/nbody-potential-energy sn1 1.0e-50 lim)))
+         (sn2 (nb/make-nbodystate (f64-vec-from-list (list 1.0e-170 0.0 0.0))
+                (f64-vec-from-list (list 0.0 1.0e-170 0.0)) (f64-vec-make 1 1.0e50)))
+         (ke2 (ok (nb/nbody-kinetic-energy sn2 lim)))
+         (l2 (ok (nb/nbody-angular-momentum sn2 lim))))
+    (bind ((e4 f64) (u4 f64)) (field-error ref4 got4 0 0.0 0.0)
+      (require (and (f64< ea1 1.0e-12) (f64< ep1 1.0e-12)
+                    (f64< (absf (f64- (f64/ (f64-vec-ref d2 0) 1.0e-300) 1.0)) 1.0e-12)
+                    (f64< (absf (f64- (f64/ (f64-vec-ref b2 0) 1.0e-300) 1.0)) 1.0e-12)
+                    (f64< (absf (f64+ (f64/ (f64-vec-ref f3 0) 1.0e-300) 1.0)) 1.0e-12)
+                    (f64< e4 1.0e-7) (f64< u4 1.0e-7)
+                    (f64< (absf (f64+ (f64/ pe1 1.0e-290) 1.0)) 1.0e-12)
+                    (f64< (absf (f64- (f64/ ke2 5.0e-291) 1.0)) 1.0e-12)
+                    (f64< (absf (f64- (f64/ (f64-vec-ref l2 2) 1.0e-290) 1.0)) 1.0e-12)
+                    (diagnostic-extremes lim))
+               "nbody scale extremes regression")
+      (cat "Extremes bh-subnormal=" (digest b1) " fmm-tiny=" (digest got4) "\n"))))
+
 ;; Emit all measured values so SHA-256 pins the result, not just the fact tests ran.
 (def main () -> str
   (let* ((lim (bh/nbody-default-limits)) (_ (analytic lim)))
     (cat (gravity lim) (charges 512 lim) (charges 2048 lim)
          (conservation (nb/nbody-kepler-2body) 6.283185307179586 lim "Kepler")
-         (conservation (nb/nbody-figure8-3body) 6.32591398 lim "Figure-8") "ALL_TESTS_PASSED")))
+         (conservation (nb/nbody-figure8-3body) 6.32591398 lim "Figure-8")
+         (scale-extremes lim) "ALL_TESTS_PASSED")))

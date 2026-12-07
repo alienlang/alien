@@ -883,18 +883,20 @@
              (h (to-i64 (maxwell3d-ny s)))
              (d (to-i64 (maxwell3d-nz s)))
              (n (fx* (fx* w h) d))
-             (ns (len sources)))
+             (ns (len sources))
+             (st0 (to-i64 (maxwell3d-step-count s))))
         (bind (mc ms) (m2/fdtd-limits-budgets (maxwell3d-limits s))
           (cond
             ((not (and (fx>= nsteps 0) (fx<= nsteps ms) (fx>= nw-req 1) (fx<= nw-req 8)
+                       (fx<= (fx+ st0 nsteps) 1000000000000)
+                       (m2/fdtd-nonneg? (f64* (f64 (fx+ st0 nsteps)) (maxwell3d-dt s)))
                        (srcs3d-ok? sources w h d 0 ns)))
-             (r/Err "maxwell3d: step budget, worker count, or source bounds invalid"))
+             (r/Err "maxwell3d: step budget, time range, worker count, or source bounds invalid"))
             ((fx= nsteps 0) (r/Ok s))
             (t
              (let* ((c (make-ctx3d-from s))
                     ((sv-ok (vec FdtdSource3D)) (cast sources))
                     (nw (if (fx< nw-req d) nw-req d))
-                    (st0 (to-i64 (maxwell3d-step-count s)))
                     (res
                       (if (fx<= nw 1)
                         (run-serial-3d (clone-vec (maxwell3d-ex s)) (clone-vec (maxwell3d-ey s))

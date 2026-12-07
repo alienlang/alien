@@ -1,8 +1,5 @@
 ;;; lib/acr_quic.aln -- Pure-Alien RFC 9000/9001/9002/9438 QUIC transport on ACR green actors
-;;; Zero external dependencies: RFC 9001 AES-128/256-GCM (SHA-256/384 schedules) + ChaCha20-Poly1305,
-;;; RFC 8446 TLS 1.3 CRYPTO-frame handshake (X25519/X25519MLKEM768), Ed25519/ML-DSA certs, RFC 9000 Section 18 transport
-;;; parameters, RFC 9438 CUBIC + HyStart++ congestion control, RFC 9000 Section 9 active connection
-;;; migration (PATH_CHALLENGE/PATH_RESPONSE + 3x anti-amplification), and batched recvmmsg/sendmmsg UDP.
+;;; TLS 1.3 CRYPTO handshake, CUBIC/HyStart++, active migration, and batched UDP; zero external dependencies.
 ;;; Helpers live in lib/acr_quic_wire.aln, lib/acr_quic_crypto.aln, and lib/acr_quic_cc.aln.
 ;;; Usage: (import acr_quic :as q)  --  alien --acr --lib-dir lib --file app.aln ...
 
@@ -858,9 +855,7 @@
   (def- frames-loop ((c QConn) (i i64) (fs (list QFrame)) (now i64)) -> QConn
     (if (or (null fs) (conn-done c)) c (frames-loop (on-frame c i (car fs) now) i (cdr fs) now)))
 
-  ;; ==========================================================================
   ;; 12. Receive path
-  ;; ==========================================================================
 
   ;; Record an authenticated packet and process its frames; a server treats an authenticated Handshake
   ;; packet as client address validation (RFC 9000 Section 8.1). Set reserved bits are PROTOCOL_VIOLATION
@@ -1081,9 +1076,7 @@
   (def- debug-ptos ((c QConn) (k i64)) -> QConn
     (if (fx<= k 0) c (debug-ptos (on-pto c) (fx- k 1))))
 
-  ;; Test hook: an established connection with application keys whose application space has packets 0,
-  ;; step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
-  ;; the payload of one packet at time now, then runs ptos PTO expiries.
+  ;; Test hook: feed an ACK into an established connection with n/step packets in flight, then run PTOs.
   (def quic-debug-acks ((cfg QuicConfig) (n i64) (step i64) (fs (list QFrame)) (now i64) (ptos i64)) -> (list i64)
     (let* ((k (quic-derive-keys (sha256 "acr_quic debug acks")))
            (c0 (install-keys (qconn-with-state (debug-conn nil "" 0 cfg (sha256 "acr_quic debug")) 1) 2 k k))
@@ -1102,8 +1095,7 @@
   (def- debug-mig-loop ((c QConn) (ds (list (pair str (pair str i64)))) (now i64)) -> QConn
     (if (null ds) c (let ((x (car ds))) (debug-mig-loop (on-dgram c (car x) (car (cdr x)) (cdr (cdr x)) now) (cdr ds) (fx+ now 1000)))))
 
-  ;; Test hook: run 1-RTT migration datagrams against an established connection seeded with seed
-  ;; (peer 10.0.0.1:4433, cwnd=60000, srtt=20ms) and return (ip port cwnd srtt challenge probe-len).
+  ;; Test hook: run 1-RTT migration on a seeded path; return (ip port cwnd srtt challenge probe-len).
   (def quic-debug-mig ((cfg QuicConfig) (seed str) (ds (list (pair str (pair str i64))))) -> (list str)
     (let* ((k (quic-derive-keys (sha256 "acr_quic debug mig")))
            (cc0 (qcong-with-srtt (qcong-with-cwnd (qcc/cubic-new-cong) 60000) 20000000))
@@ -1134,9 +1126,7 @@
       (list (qconn-err-code (car res)) (qtx/qkeyup-rx-phase ku) (qtx/qkeyup-tx-phase ku) (qtx/qkeyup-updates ku)
             (qtx/qkeyup-rx-fails ku) (qtx/qkeyup-tx-pkts ku) (qspace-next-pn (qconn-sp2 (car res))) (len (cdr res)))))
 
-  ;; ==========================================================================
   ;; 13. Send path
-  ;; ==========================================================================
 
   ;; ACK frame for the received ranges of a space.
   (def- make-ack ((sp QSpace)) -> QFrame (FAck 0 (take-ranges (qspace-rx-ranges sp) 16 nil)))
@@ -1147,8 +1137,7 @@
       (let ((n (len (quic-encode-frame (car fs)))))
         (if (fx> n room) (cons acc fs) (take-pending (cdr fs) (fx- room n) (cons (car fs) acc))))))
 
-  ;; Fill room bytes with STREAM frames round-robin across streams, honouring stream and connection
-  ;; credit; flow-blocked streams leave the queue until a MAX_DATA or MAX_STREAM_DATA arrives.
+  ;; Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
   (def- fill-streams ((c QConn) (room i64) (acc (list QFrame)) (tries i64)) -> (pair QConn (list QFrame))
     (let ((q (qconn-sendq c)))
       (if (or (null q) (fx< room 48) (fx> tries 64)) (cons c acc)
@@ -1297,9 +1286,7 @@
            (_s (if sendable (acr_net/acr-udp-send-to-opt (qconn-fd c) (qconn-ip c) (qconn-port c) pkt 0) nil)))
       (add-tx (qconn-with-local-code (qconn-with-close-dgram (qconn-with-state c 2) pkt) code) (if sendable (len pkt) 0))))
 
-  ;; ==========================================================================
   ;; 14. API servicing
-  ;; ==========================================================================
 
   ;; Result of a read attempt: status 0 nothing yet, 1 data/FIN delivered, 2 error.
   (struct RdRes (c QConn) (status i64) (data str) (fin bool))
@@ -1418,9 +1405,7 @@
         (if (or (qstream-tx-fin st) (qstream-tx-reset st) (and (uni-sid sid) (not (local-sid c sid)))) (cons c nil)
           (cons (enqueue-send (put-stream c (qtx/stream-append-tx st data fin)) sid) t)))))
 
-  ;; ==========================================================================
   ;; 15. Connection actor
-  ;; ==========================================================================
 
   ;; Earliest pending-call deadline.
   (def- pend-deadline ((ps (list QPend)) (best i64)) -> i64
@@ -1525,15 +1510,20 @@
         (if (and (qconn-client c) (not (null rd))) (qtx/close-after-reader-generic rd (qconn-fd c)) nil))
       'closed))
 
-  ;; After any event: close handling, endpoint CID sync, transmission, call servicing, then wait.
-  (def- conn-step ((c QConn)) -> sym (!io !actors)
+  ;; Advance transmission and timers before handling a message already dequeued by the send batcher.
+  (def- conn-step-next ((c QConn) (next (? QMsg))) -> sym (!io !actors)
     (let* ((now (sys-time-ns))
            (c1 (sync-ep-cids (check-close c now)))
            (c2 (announce (flush c1 now)))
            (c3 (service c2 now)))
-      (if (and (fx>= (qconn-state c3) 2) (fx> (qconn-linger c3) 0) (fx>= now (qconn-linger c3)))
-        (conn-exit c3)
-        (conn-loop c3))))
+      (cond
+        ((and (fx>= (qconn-state c3) 2) (fx> (qconn-linger c3) 0) (fx>= now (qconn-linger c3)))
+         (conn-exit c3))
+        ((null next) (conn-loop c3))
+        (t (conn-on-msg c3 next)))))
+
+  ;; Run the normal connection progress step when no message has yet been dequeued.
+  (def- conn-step ((c QConn)) -> sym (!io !actors) (conn-step-next c nil))
 
   ;; Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok).
   (def- api-key-update ((c QConn)) -> (pair QConn bool)
@@ -1556,32 +1546,53 @@
         (t (conn-loop (qconn-with-reads c (append (qconn-reads c)
                         (list (make-qpend reply tag sid (deadline-after (sys-time-ns) tmo) nil)))))))))
 
-  ;; Open a bidi stream (unless app-goaway is set), buffer data, and optionally park a QRRpc waiter.
-  (def- handle-open-rpc ((c QConn) (reply (pid QReply)) (tag i64) (data str) (tmo i64)) -> sym (!io !actors)
-    (if (fx>= (qconn-app-goaway c) 0)
-      (progn (send reply (QRRpc tag -1 "" nil nil)) (conn-loop c))
-      (let ((ro (api-open c t)))
-        (if (fx< (cdr ro) 0)
-          (progn (send reply (QRRpc tag -1 "" nil nil)) (conn-loop (car ro)))
-          (let ((rs (api-send (car ro) (cdr ro) data t)))
-            (if (not (cdr rs))
-              (progn (send reply (QRRpc tag -1 "" nil nil)) (conn-loop (car rs)))
-              (conn-step (qconn-with-reads (car rs)
-                           (append (qconn-reads (car rs))
-                             (list (make-qpend reply tag (cdr ro) (deadline-after (sys-time-ns) tmo) t)))))))))))
+  ;; Queue an RPC's final write and park its reader, or report that the stream cannot send.
+  (def- queue-rpc ((c QConn) (reply (pid QReply)) (tag i64) (sid i64) (data str) (tmo i64)) -> QConn (!io !actors)
+    (let* ((r (if (fx< sid 0) (cons c nil) (api-send c sid data t))) (c1 (car r)))
+      (if (cdr r)
+        (qconn-with-reads c1 (append (qconn-reads c1) (list (make-qpend reply tag sid (deadline-after (sys-time-ns) tmo) t))))
+        (progn (send reply (QRRpc tag sid "" nil nil)) c1))))
 
-  ;; Connection actor event loop (tail-recursive recv-match); now only sizes the wait, and every arm
-  ;; reads the clock again after waking so receive times, RTT samples and call deadlines stay live.
-  (def- conn-loop ((c QConn)) -> sym (!io !actors)
-    (let* ((now (sys-time-ns))
-           (dl (next-deadline c))
-           (ms (if (fx< dl 0) 60000 (imax 0 (imin 60000 (fx/ (fx+ (fx- dl now) 999999) 1000000))))))
+  ;; Finish the burst immediately after a larger direct command rather than accumulating large copies.
+  (def- send-burst-left ((data str) (left i64)) -> i64 (if (fx> (len data) 3600) 0 (fx- left 1)))
+
+  ;; Gather at most 16 slab-sized writes without waiting. Process received datagrams before servicing
+  ;; readers, so DATA already dequeued can satisfy a read whose deadline fell during the burst.
+  (def- conn-send-burst ((c QConn) (left i64)) -> sym (!io !actors)
+    (if (fx<= left 0) (conn-step c)
       (recv-match
+        ((QSendAsync sid data fin) (conn-send-burst (car (api-send c sid data fin)) (send-burst-left data left)))
+        ((QSendPart sid data) (conn-send-burst (car (api-send c sid data nil)) (send-burst-left data left)))
+        ((QOpenSendRecv reply tag data tmo) (conn-send-burst (open-rpc c reply tag data tmo) (send-burst-left data left)))
+        ((QSendRecv reply tag sid data tmo) (conn-send-burst (queue-rpc c reply tag sid data tmo) (send-burst-left data left)))
+        ((QDgram d ip port) (conn-step (drain-dgrams (on-dgram c d ip port (sys-time-ns)) 0)))
+        ((QDgrams ds) (conn-step (drain-dgrams (on-dgrams c ds (sys-time-ns)) 0)))
+        ((list 'down _ _) (conn-step c))
+        (next (conn-step-next c next))
+        ((:after 0) (conn-step c)))))
+
+  ;; Allocate a new bidirectional stream for a multiplexed RPC unless GOAWAY has frozen opens.
+  (def- open-rpc ((c QConn) (reply (pid QReply)) (tag i64) (data str) (tmo i64)) -> QConn (!io !actors)
+    (let ((r (if (fx>= (qconn-app-goaway c) 0) (cons c -1) (api-open c t))))
+      (queue-rpc (car r) reply tag (cdr r) data tmo)))
+
+  ;; Wait for the first message or timer before starting another connection turn.
+  (def- conn-loop ((c QConn)) -> sym (!io !actors)
+    (let* ((dl (next-deadline c))
+           (ms (if (fx< dl 0) 60000 (imax 0 (imin 60000 (fx/ (fx+ (fx- dl (sys-time-ns)) 999999) 1000000))))))
+      (recv-match
+        ((list 'down _ _) (conn-loop c))
+        (msg (conn-on-msg c msg))
+        ((:after ms) (conn-step (on-timer c (sys-time-ns)))))))
+
+  ;; Dispatch one connection command or network datagram, preserving the per-stream send order.
+  (def- conn-on-msg ((c QConn) (msg QMsg)) -> sym (!io !actors)
+    (match msg
         ((QDgram d ip port) (conn-step (drain-dgrams (on-dgram c d ip port (sys-time-ns)) 0)))
         ((QDgrams ds) (conn-step (drain-dgrams (on-dgrams c ds (sys-time-ns)) 0)))
         ((QOpen reply tag bidi) (let ((r (api-open c bidi))) (send reply (QRInt tag (cdr r))) (conn-loop (car r))))
         ((QSend reply tag sid data fin) (let ((r (api-send c sid data fin))) (send reply (QRBool tag (cdr r))) (conn-step (car r))))
-        ((QSendAsync sid data fin) (conn-step (car (api-send c sid data fin))))
+        ((QSendAsync sid data fin) (conn-send-burst (car (api-send c sid data fin)) (send-burst-left data 16)))
         ((QSendPart sid data) (conn-loop (car (api-send c sid data nil))))
         ((QOpenSend reply tag bidi data fin)
          (let ((ro (api-open c bidi)))
@@ -1594,12 +1605,8 @@
              (if (fx< (cdr ro) 0) (progn (send reply (QRInt tag -1)) (conn-loop (car ro)))
                (let ((rs (api-send (car ro) (cdr ro) data nil)))
                  (send reply (QRInt tag (if (cdr rs) (cdr ro) -1))) (conn-loop (car rs)))))))
-        ((QSendRecv reply tag sid data tmo)
-         (let ((rs (api-send c sid data t)))
-           (if (not (cdr rs)) (progn (send reply (QRRpc tag sid "" nil nil)) (conn-loop (car rs)))
-             (conn-step (qconn-with-reads (car rs)
-                          (append (qconn-reads (car rs)) (list (make-qpend reply tag sid (deadline-after (sys-time-ns) tmo) t))))))))
-        ((QOpenSendRecv reply tag data tmo) (handle-open-rpc c reply tag data tmo))
+        ((QSendRecv reply tag sid data tmo) (conn-send-burst (queue-rpc c reply tag sid data tmo) (send-burst-left data 16)))
+        ((QOpenSendRecv reply tag data tmo) (conn-send-burst (open-rpc c reply tag data tmo) (send-burst-left data 16)))
         ((QSetGoaway reply tag id) (send reply (QRBool tag t)) (conn-loop (qconn-with-app-goaway c id)))
         ((QRecv reply tag sid tmo) (handle-recv c reply tag sid tmo))
         ((QReset reply tag sid code)
@@ -1630,8 +1637,7 @@
         ((QGsoInfo reply tag)
          (let ((g (qconn-gso c))) (send reply (QRPair tag (qtx/qgso-bursts g) (qtx/qgso-pkts g))) (conn-loop c)))
         ((QInfo reply tag) (send reply (QRInfo tag (stats-of c))) (conn-loop c))
-        (_ (conn-loop c))
-        ((:after ms) (conn-step (on-timer c (sys-time-ns)))))))
+        (_ (conn-loop c))))
 
   ;; Send pre-chunked datagram sublists to target as QDgram / QDgrams messages.
   (def- send-chunk-list ((target (pid QMsg)) (cs (list (list (pair str (pair str (list i64))))))) -> bool !actors
@@ -1667,9 +1673,7 @@
                       (seed str) (ep (pid QMsg)) (cipher-pref i64) (no-mig bool)) -> sym (!io !actors)
     (conn-loop (new-conn nil fd ip port peer-scid scid odcid cfg seed (sys-time-ns) ep cipher-pref no-mig nil)))
 
-  ;; ==========================================================================
   ;; 16. Endpoint (listener) actor
-  ;; ==========================================================================
 
   ;; Listener state: socket, routing table DCID -> connection, monitored live server connection actors,
   ;; accept queue, waiters, optional TLS 1.3 cipher preference and disable_active_migration flag.
@@ -1810,9 +1814,7 @@
       (monitor rd)
       (ep-loop (make-qep fd port cfg (map) (map) nil nil nil 0 cipher-pref no-mig) rd)))
 
-  ;; ==========================================================================
   ;; 17. Public API
-  ;; ==========================================================================
 
   ;; Bind a UDP socket on host:port and start a QUIC listener with optional cipher preference and disable_active_migration.
   (def- listen-opts ((host str) (port i64) (cfg QuicConfig) (cipher-pref i64) (no-mig bool)) -> (? QuicListener) (!io !actors !fs-ro)

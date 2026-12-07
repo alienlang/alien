@@ -523,7 +523,18 @@
       (cond
         (dead (xa-be-x64-leaf-emit-insts (cdr xs) lm conv t (if (or (equal ins (list 51)) (equal ins (list 191))) (cons ins acc) acc)))
         ((not (xa-be-x64-leaf-mins-ok-p ins lm)) 'fail)
-        ((equal op 21) (xa-be-x64-leaf-emit-insts (cdr xs) lm conv t (cons ins (xa-rev-prepend conv acc))))
+        ((equal op 21)
+         (let ((acc1
+                 (if (and (equal conv '((36 0 3))) (pairp acc))
+                   (let ((prev (car acc)))
+                     (cond
+                       ((or (equal prev '(27 0 0)) (equal prev '(163 0 0))) acc)
+                       ((and (pairp prev) (equal (car prev) 4) (equal (nth 1 prev) 0)
+                             (numberp (nth 2 prev)) (fx= (fxand (nth 2 prev) 7) 0))
+                        (cons (list 4 0 (/ (nth 2 prev) 8)) (cdr acc)))
+                       (t (xa-rev-prepend conv acc))))
+                   (xa-rev-prepend conv acc))))
+           (xa-be-x64-leaf-emit-insts (cdr xs) lm conv t (cons ins acc1))))
         ((or (equal op 7) (equal op 8))
          (xa-be-x64-leaf-emit-insts (cdr xs) lm conv t (cons (list 7 (get lm (nth 1 ins))) acc)))
         ((or (equal op 5) (equal op 6))
