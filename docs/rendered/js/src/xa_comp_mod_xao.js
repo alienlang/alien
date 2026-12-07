@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 127 fns, 0 structs | 7 effectful]
+// [Alien pure view (js) | 130 fns, 0 structs | 7 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -610,6 +610,46 @@ function xaXaoFormat(objid, initsym, tres, gres, mres, cres, expnames, mod, user
   const __th_8 = xaXaoFmtGlobFlag(mod, " ?xi ", "PURE_IND_CALL 1\n", __th_7);
   const __th_9 = cons("END\n", __th_8);
   return xaJoinRev(__th_9);
+}
+
+/**
+ * Embedded-stdlib functions that compiler-generated code calls although the unit's source need not name them, so
+ * `alien-link`'s reference scan cannot list them as externs, as `(name . arity)` for a unit whose function table is
+ * `funs`: the variadic `apply` proper-list guard, and, when the unit defines the refined-container `pvec` loop, the
+ * private `pvec` readers that loop calls (`xa-ref-ctr-helper`).
+ */
+function xaXaoGenStdRefs(funs) {
+  const plp = [cons("xa-std-proper-list-p", 1n)];
+  if ((xaSbGet("__xa_ref_all_pvec_l", funs) === null)) {
+    return plp;
+  } else {
+    return cons(cons("xa-pvec-len", 1n), cons(cons("xa-pvec-ref", 2n), plp));
+  }
+}
+
+/**
+ * Seeds each generated stdlib callee of `refs` (`xa-xao-gen-std-refs`) that the module neither defines nor already
+ * imports as an extern.
+ */
+function xaXaoSeedGenRefs(refs, mod) {
+  if ((refs === null)) {
+    return mod;
+  } else if ((!(xaSbGet(head(head(refs)), xaCmodXcmfuns(mod)) === null))) {
+    return xaXaoSeedGenRefs(tail(refs), mod);
+  } else {
+    return xaXaoSeedGenRefs(tail(refs), xaXaoSeedExterns([head(refs)], mod));
+  }
+}
+
+/** `extalist` with each generated stdlib callee of `refs` that `local-set` does not define added in front. */
+function xaXaoGenRefExterns(refs, localSet, extalist) {
+  if ((refs === null)) {
+    return extalist;
+  } else if ((!(xaSbGet(head(head(refs)), localSet) === null))) {
+    return xaXaoGenRefExterns(tail(refs), localSet, extalist);
+  } else {
+    return xaXaoGenRefExterns(tail(refs), localSet, cons(head(refs), extalist));
+  }
 }
 
 /**
@@ -2266,13 +2306,8 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
   const mod0 = xaCmodUpd(mod0b, _objpfx, objid);
   const mod0e = xaXaoSeedExterns(extalist, mod0);
   const mod1a = xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e);
-  const mod1 = xaRstlLowerCmod(
-    (
-      (!(xaSbGet("xa-std-proper-list-p", xaCmodXcmfuns(mod1a)) === null))
-        ? mod1a
-        : xaXaoSeedExterns([cons("xa-std-proper-list-p", 1n)], mod1a)
-    )
-  );
+  const genRefs = xaXaoGenStdRefs(xaCmodXcmfuns(mod1a));
+  const mod1 = xaRstlLowerCmod(xaXaoSeedGenRefs(genRefs, mod1a));
   const mod1u = xaCheckUniqueMod(xaCheckFnCapsMod(mod1, null));
   const mod1s0 = xaShakeMod(xaTrmKeepImpls(mod1u), null);
   const mod1s = (
@@ -2283,11 +2318,7 @@ function xaCompileXaoA64CoreFmt(forms0, objid, extalist, forcehooks, ifitems, xa
   const mod1f = xaInferFixparams(mod1s);
   const mod1ty = xaXaoEtaWrapEffpolyMod(xaInferTypesMod(mod1f));
   const localSet = xaBuildNameSet(xaCmodXcmfunord(mod1ty), null);
-  const extalist1 = (
-    (!(xaSbGet("xa-std-proper-list-p", localSet) === null))
-      ? extalist
-      : cons(cons("xa-std-proper-list-p", 1n), extalist)
-  );
+  const extalist1 = xaXaoGenRefExterns(genRefs, localSet, extalist);
   const aliasMetas = xaAppendFast(ifm, xaTaOwnMetas(mforms, ifm));
   const mvRetMap = xaXaoA64MvRetMap(xaTgxExtItems(ifitems), aliasMetas, new Map());
   const extSigs = xaXaoA64ExtSigsLoop(extalist1, localSet, mvRetMap, new Map());

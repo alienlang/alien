@@ -21,23 +21,31 @@
   ;; Select the larger magnitude during homogeneous normalization.
   (def- max2 ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
 
+  ;; The largest of five magnitudes, expanded inline with the same comparisons as nested mag and max2 calls.
+  (defmacro peak5 (a b c d e)
+    (let ((mg (lambda (x) `(let ((x# ,x)) (if (f64< x# 0.0) (f64* -1.0 x#) x#))))
+          (mx (lambda (x y) `(let ((x# ,x) (y# ,y)) (if (f64> x# y#) x# y#)))))
+      (mx (mx (mx (mg a) (mg b)) (mx (mg c) (mg d))) (mg e))))
+
   ;; Avoid loss of the sign of q² near a body-wave critical speed.
   (def- q2 ((c f64) (v f64)) -> f64
     (f64* (f64/ (f64- v c) v) (f64+ 1.0 (f64/ c v))))
 
   ;; Scale each exp block by exp(-max(0, Re(q)*kh)), never forming a positive exponential.
-  ;; The off-diagonal has the upgoing sign; its companion is q² times this lane.
-  (def- up-block ((w f64) (kh f64)) -> (values f64 f64 f64)
-    (cond ((f64= w 0.0) (values 1.0 (f64* -1.0 kh) 1.0))
-          ((f64< w 0.0)
-           (let* ((q (f64sqrt (f64* -1.0 w))) (u (f64* q kh)))
-             (values (math/cos u) (f64/ (f64* -1.0 (math/sin u)) q) 1.0)))
-          (t (let* ((q (f64sqrt w)) (u (f64* q kh)) (e (math/exp (f64* -1.0 u)))
-                    (e2 (sq e))
-                    (g (if (f64< u 1e-4)
-                         (f64* kh (f64+ 1.0 (f64* u (f64+ -1.0 (f64* u (f64+ 0.6666666666666666 (f64* u -0.3333333333333333)))))))
-                         (f64/ (f64* 0.5 (f64- 1.0 e2)) q))))
-               (values (f64* 0.5 (f64+ 1.0 e2)) (f64* -1.0 g) e)))))
+  ;; The off-diagonal has the upgoing sign; its companion is q² times this lane. Expanded inline under a
+  ;; bind, so the three lanes stay in registers instead of being boxed as returned values.
+  (defmacro up-block (w kh)
+    `(let ((w# ,w) (kh# ,kh))
+       (cond ((f64= w# 0.0) (values 1.0 (f64* -1.0 kh#) 1.0))
+             ((f64< w# 0.0)
+              (let* ((q# (f64sqrt (f64* -1.0 w#))) (u# (f64* q# kh#)))
+                (values (math/cos u#) (f64/ (f64* -1.0 (math/sin u#)) q#) 1.0)))
+             (t (let* ((q# (f64sqrt w#)) (u# (f64* q# kh#)) (e# (math/exp (f64* -1.0 u#)))
+                       (e2# (sq e#))
+                       (g# (if (f64< u# 1e-4)
+                             (f64* kh# (f64+ 1.0 (f64* u# (f64+ -1.0 (f64* u# (f64+ 0.6666666666666666 (f64* u# -0.3333333333333333)))))))
+                             (f64/ (f64* 0.5 (f64- 1.0 e2#)) q#))))
+                  (values (f64* 0.5 (f64+ 1.0 e2#)) (f64* -1.0 g#) e#))))))
 
   ;; Walk the normalized 2x2 SH displacement/traction block upward to the free surface.
   (def- love-up ((m f64-vec) (i i64) (c f64) (k f64) (u f64) (tr f64)) -> f64
@@ -60,21 +68,22 @@
   ;; Change between the physical and modal exterior coordinates, and propagate their 2x2 cross block.
   ;; For state (ux/i, uz, traction-x/i/k, traction-z/k), reciprocity gives m13=-m02.
   ;; In modal order (P0,P1,S0,S1) it instead gives m23=-m01, leaving five independent minors.
+  ;; Both exp blocks are formed first, so few values stay live across their calls.
   (def- rayleigh-up ((m f64-vec) (i i64) (c f64) (k f64)
                       (x f64) (y f64) (z f64) (v f64) (w f64)) -> f64
     (if (fx< i 0) w
-      (let* ((vp (at m (fx+ i 1))) (vs (at m (fx+ i 2))) (rho (at m (fx+ i 3)))
-             (q (f64* rho (sq c))) (a (f64* 2.0 (f64* rho (sq vs)))) (b (f64- a q))
-             (ab (f64* a b)) (a2 (sq a)) (b2 (sq b)) (apb (f64+ a b))
-             (wp (q2 c vp)) (ws (q2 c vs)) (kh (f64* k (at m i)))
-             ;; Compound of the numerator of the inverse modal basis. q² is a common scale.
-             (pp (f64+ (f64- (f64* apb y) (f64* ab x)) w))
-             (ps00 (f64- (f64- (f64* a2 x) (f64* (f64* 2.0 a) y)) w))
-             (ps01 (f64* q z)) (ps10 (f64* -1.0 (f64* q v)))
-             (ps11 (f64+ (f64- (f64* (f64* 2.0 b) y) (f64* b2 x)) w)))
+      (let* ((vs (at m (fx+ i 2))) (wp (q2 c (at m (fx+ i 1)))) (ws (q2 c vs)) (kh (f64* k (at m i))))
         (bind ((cp f64) (sp f64) (ep f64)) (up-block wp kh)
           (bind ((cs f64) (ss f64) (es f64)) (up-block ws kh)
-            (let* ((sp1 (f64* wp sp)) (ss1 (f64* ws ss))
+            (let* ((rho (at m (fx+ i 3)))
+                   (q (f64* rho (sq c))) (a (f64* 2.0 (f64* rho (sq vs)))) (b (f64- a q))
+                   (ab (f64* a b)) (a2 (sq a)) (b2 (sq b)) (apb (f64+ a b))
+                   ;; Compound of the numerator of the inverse modal basis. q² is a common scale.
+                   (pp (f64+ (f64- (f64* apb y) (f64* ab x)) w))
+                   (ps00 (f64- (f64- (f64* a2 x) (f64* (f64* 2.0 a) y)) w))
+                   (ps01 (f64* q z)) (ps10 (f64* -1.0 (f64* q v)))
+                   (ps11 (f64+ (f64- (f64* (f64* 2.0 b) y) (f64* b2 x)) w))
+                   (sp1 (f64* wp sp)) (ss1 (f64* ws ss))
                    (u00 (dot2 cp ps00 sp ps10)) (u01 (dot2 cp ps01 sp ps11))
                    (u10 (dot2 sp1 ps00 cp ps10)) (u11 (dot2 sp1 ps01 cp ps11))
                    ;; The same-mode wedges have scaled determinant ep² and es². Use the
@@ -87,7 +96,7 @@
                    (yy (f64+ (f64* apb p0) (f64- (f64* b p1) (f64* a p4))))
                    (zz (f64* q p2)) (vv (f64* -1.0 (f64* q p3)))
                    (ww (f64- (f64* a2 p4) (f64+ (f64* (f64* 2.0 ab) p0) (f64* b2 p1))))
-                   (s (max2 (max2 (max2 (mag xx) (mag yy)) (max2 (mag zz) (mag vv))) (mag ww))))
+                   (s (peak5 xx yy zz vv ww)))
               (if (f64> s 0.0)
                 (rayleigh-up m (fx- i 4) c k (f64/ xx s) (f64/ yy s) (f64/ zz s) (f64/ vv s) (f64/ ww s))
                 (f64/ 0.0 0.0))))))))

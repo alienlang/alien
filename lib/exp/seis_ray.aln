@@ -61,16 +61,20 @@
                 (if (null xs) out (self self (cdr xs) (fx+ i 1) `(f64-vec-set ,out ,i ,(car xs)))))))
       (go go xs 0 `(f64-vec-make ,(len xs) 0.0))))
 
+  ;; The isotropic-solid predicate, expanded inline in the per-call model and interface checks.
+  (defmacro material (vp vs rho)
+    `(let ((vp# ,vp) (vs# ,vs) (rho# ,rho))
+       (and (between vp# 1e-8 1e8) (between vs# 1e-8 1e8) (between rho# 1e-8 1e8)
+            (f64> vp# (f64* vs# 1.1547005383792515)))))
+
   ;; Require positive density, shear modulus and bulk modulus for an isotropic solid.
-  (def seis-material? ((vp f64) (vs f64) (rho f64)) -> bool
-    (and (between vp 1e-8 1e8) (between vs 1e-8 1e8) (between rho 1e-8 1e8)
-         (f64> vp (f64* vs 1.1547005383792515))))
+  (def seis-material? ((vp f64) (vs f64) (rho f64)) -> bool (material vp vs rho))
 
   ;; Check all rows before entering a numerical kernel, including the half-space representative thickness.
   (def- model-rows? ((m f64-vec) (i i64) (n i64)) -> bool
     (or (fx= i n)
         (and (between (at m i) 1e-8 1e12)
-             (seis-material? (at m (fx+ i 1)) (at m (fx+ i 2)) (at m (fx+ i 3)))
+             (material (at m (fx+ i 1)) (at m (fx+ i 2)) (at m (fx+ i 3)))
              (model-rows? m (fx+ i 4) n))))
 
   ;; Return zero for malformed models, otherwise the number of [thickness, vp, vs, density] rows.
@@ -79,9 +83,9 @@
       (if (and (fx= (fx* n 4) size) (allowed? l n 1 8388608) (model-rows? m 0 size)) n 0)))
 
   ;; Compute the length of a leg inside a layer, including zero-length pieces at discontinuities.
-  (def- overlap ((a f64) (b f64) (lo f64) (hi f64)) -> f64
-    (let ((x (if (f64> a lo) a lo)) (y (if (f64< b hi) b hi)))
-      (if (f64< x y) (f64- y x) 0.0)))
+  (defmacro overlap (a b lo hi)
+    `(let* ((a# ,a) (b# ,b) (lo# ,lo) (hi# ,hi) (x# (if (f64> a# lo#) a# lo#)) (y# (if (f64< b# hi#) b# hi#)))
+       (if (f64< x# y#) (f64- y# x#) 0.0)))
 
   ;; Return an interface depth by summing only the finite layers above it.
   (def- interface ((m f64-vec) (i i64) (end i64) (z f64)) -> f64
@@ -91,72 +95,75 @@
   (struct Path (m f64-vec) (s i64) (a f64) (b f64) (z f64))
 
   ;; Sum two overlapping legs for reflection and refraction, or one for a direct ray.
-  (def- thickness ((g Path) (lo f64) (hi f64)) -> f64
-    (f64+ (overlap (path-a g) (path-b g) lo hi) (overlap (path-z g) (path-b g) lo hi)))
+  (defmacro thickness (g lo hi)
+    `(let ((g# ,g) (lo1# ,lo) (hi1# ,hi))
+       (f64+ (overlap (path-a g#) (path-b g#) lo1# hi1#) (overlap (path-z g#) (path-b g#) lo1# hi1#))))
 
-  ;; Keep the thickness in the fastest layer for a finite, guaranteed shooting bracket.
-  (def- fastest ((g Path) (i i64) (lo f64) (vmax f64) (hmax f64)) -> (values f64 f64)
+  ;; Per-layer leg lanes [h, v, (1-s)(1+s), h*s] of one path, h = 0 where the path does not enter a layer.
+  ;; Fixed four-lane slots keep every sweep in layer order. The same sweep keeps the thickness in the fastest
+  ;; layer, for a finite, guaranteed shooting bracket; vmax and hmax follow in the last two lanes.
+  (def- legs ((g Path) (i i64) (lo f64) (vmax f64) (hmax f64) (out !f64-vec)) -> !f64-vec
     (let ((m (path-m g)))
-      (if (fx= i (len m)) (values vmax hmax)
+      (if (fx= i (len m)) (put (put out i vmax) (fx+ i 1) hmax)
         (let* ((hi (if (fx= (fx+ i 4) (len m)) (path-b g) (f64+ lo (at m i))))
-               (h (thickness g lo hi)) (v (at m (fx+ i (path-s g)))))
-          (cond ((f64= h 0.0) (fastest g (fx+ i 4) hi vmax hmax))
-                ((f64> v vmax) (fastest g (fx+ i 4) hi v h))
-                ((f64= v vmax) (fastest g (fx+ i 4) hi vmax (f64+ hmax h)))
-                (t (fastest g (fx+ i 4) hi vmax hmax)))))))
+               (h (thickness g lo hi)) (v (at m (fx+ i (path-s g))))
+               ((o !f64-vec) (put (put out i h) (fx+ i 1) v)))
+          (cond ((f64= h 0.0) (legs g (fx+ i 4) hi vmax hmax o))
+                ((f64> v vmax) (legs g (fx+ i 4) hi v h o))
+                ((f64= v vmax) (legs g (fx+ i 4) hi vmax (f64+ hmax h) o))
+                (t (legs g (fx+ i 4) hi vmax hmax o)))))))
 
-  ;; Integrate either X or intercept time in the tangent of the fastest-layer angle.
+  ;; Fills each entered leg's (1-s)(1+s) and h*s lanes for s = v/vmax, shared by every Newton sweep.
+  (def- slow-lanes ((lay !f64-vec) (i i64) (nl i64) (vmax f64)) -> !f64-vec
+    (if (fx>= i nl) lay
+      (let ((h (at lay i)))
+        (if (f64= h 0.0) (slow-lanes lay (fx+ i 4) nl vmax)
+          (let ((s (f64/ (at lay (fx+ i 1)) vmax)))
+            (slow-lanes (put (put lay (fx+ i 2) (f64* (f64- 1.0 s) (f64+ 1.0 s))) (fx+ i 3) (f64* h s)) (fx+ i 4) nl vmax))))))
+
+  ;; Integrate the intercept time in the tangent of the fastest-layer angle.
   ;; The tangent parameter retains resolution when p itself rounds to critical slowness.
-  (def- integrate ((g Path) (vmax f64) (u f64) (den f64) (tau bool)
-                   (i i64) (lo f64) (acc f64)) -> f64
-    (let ((m (path-m g)))
-      (if (fx= i (len m)) acc
-        (let* ((hi (if (fx= (fx+ i 4) (len m)) (path-b g) (f64+ lo (at m i))))
-               (h (thickness g lo hi)))
-          (if (f64= h 0.0) (integrate g vmax u den tau (fx+ i 4) hi acc)
-            (let* ((v (at m (fx+ i (path-s g)))) (s (f64/ v vmax))
-                   (w (f64sqrt (f64+ 1.0 (f64* (f64* u u) (f64* (f64- 1.0 s) (f64+ 1.0 s))))))
-                   (q (if tau (f64/ (f64* h (f64/ w den)) v) (f64/ (f64* h (f64* u s)) w))))
-              (integrate g vmax u den tau (fx+ i 4) hi (f64+ acc q))))))))
-
-  ;; Accumulate X and its nonnegative derivative in one layer traversal for a Newton step.
-  (def- range-slope ((g Path) (vmax f64) (u f64) (i i64) (lo f64) (x f64) (dx f64)) -> (values f64 f64)
-    (let ((m (path-m g)))
-      (if (or (fx= i (len m)) (le (path-b g) lo)) (values x dx)
-        (let* ((hi (if (fx= (fx+ i 4) (len m)) (path-b g) (f64+ lo (at m i))))
-               (h (thickness g lo hi)))
-          (if (f64= h 0.0) (range-slope g vmax u (fx+ i 4) hi x dx)
-            (let* ((s (f64/ (at m (fx+ i (path-s g))) vmax))
-                   (w2 (f64+ 1.0 (f64* (f64* u u) (f64* (f64- 1.0 s) (f64+ 1.0 s)))))
-                   (w (f64sqrt w2)) (v (f64/ (f64* h s) w)))
-              (range-slope g vmax u (fx+ i 4) hi (f64+ x (f64* u v)) (f64+ dx (f64/ v w2)))))))))
+  (def- integrate ((lay &f64-vec) (nl i64) (u f64) (den f64) (i i64) (acc f64)) -> f64
+    (if (fx>= i nl) acc
+      (let ((h (at lay i)))
+        (if (f64= h 0.0) (integrate lay nl u den (fx+ i 4) acc)
+          (let* ((w (f64sqrt (f64+ 1.0 (f64* (f64* u u) (at lay (fx+ i 2))))))
+                 (q (f64/ (f64* h (f64/ w den)) (at lay (fx+ i 1)))))
+            (integrate lay nl u den (fx+ i 4) (f64+ acc q)))))))
 
   ;; Solve monotone X(u)=x by Newton iteration, with original slowness brackets kept for bisection.
-  (def- shoot ((g Path) (vmax f64) (x f64) (a f64) (b f64) (u f64) (n i64)) -> f64
-    (if (or (fx= n 0) (f64= x 0.0)) u
-      (bind ((xx f64) (slope f64)) (range-slope g vmax u 0 0.0 0.0 0.0)
-        (let* ((e (f64- x xx)) (tol (f64* 2e-16 x)))
-          (if (or (f64= e 0.0) (and (f64< e tol) (f64> e (f64* -1.0 tol)))) u
-            (let* ((lo (if (f64> e 0.0) u a)) (hi (if (f64> e 0.0) b u))
-                   (raw (f64+ u (f64/ e slope)))
-                   (k (if (and (f64< lo raw) (f64< raw hi)) raw (f64* 0.5 (f64+ lo hi)))))
-              (if (or (f64= raw u) (f64= k lo) (f64= k hi)) u
-                (shoot g vmax x lo hi k (fx- n 1)))))))))
+  ;; Each sweep accumulates X and its nonnegative derivative over the entered legs, then steps in place.
+  (def- shoot ((lay &f64-vec) (nl i64) (i i64) (x f64) (a f64) (b f64) (u f64) (n i64) (xx f64) (dx f64)) -> f64
+    (if (fx< i nl)
+      (let ((h (at lay i)))
+        (if (f64= h 0.0) (shoot lay nl (fx+ i 4) x a b u n xx dx)
+          (let* ((w2 (f64+ 1.0 (f64* (f64* u u) (at lay (fx+ i 2))))) (w (f64sqrt w2)) (v (f64/ (at lay (fx+ i 3)) w)))
+            (shoot lay nl (fx+ i 4) x a b u n (f64+ xx (f64* u v)) (f64+ dx (f64/ v w2))))))
+      (let* ((e (f64- x xx)) (tol (f64* 2e-16 x)))
+        (if (or (f64= e 0.0) (and (f64< e tol) (f64> e (f64* -1.0 tol)))) u
+          (let* ((lo (if (f64> e 0.0) u a)) (hi (if (f64> e 0.0) b u))
+                 (raw (f64+ u (f64/ e dx)))
+                 (k (if (and (f64< lo raw) (f64< raw hi)) raw (f64* 0.5 (f64+ lo hi)))))
+            (cond ((or (f64= raw u) (f64= k lo) (f64= k hi)) u)
+                  ((fx= n 1) k)
+                  (t (shoot lay nl 0 x lo hi k (fx- n 1) 0.0 0.0))))))))
 
   ;; Return T, horizontal slowness and the source-depth derivative from Hamilton's endpoint relation.
   (def- ordinary ((g Path) (x f64) (vsrc f64) (down bool)) -> f64-vec
-    (bind ((vmax f64) (hmax f64)) (fastest g 0 0.0 0.0 0.0)
+    (let* ((nl (len (path-m g))) ((lay !f64-vec) (legs g 0 0.0 0.0 0.0 (f64-vec-make (fx+ nl 2) 0.0)))
+           (vmax (at lay nl)) (hmax (at lay (fx+ nl 1))))
       (if (f64= hmax 0.0) (packed (f64/ x vsrc) (if (f64= x 0.0) 0.0 (f64/ 1.0 vsrc)) 0.0)
         (let* ((upper (f64/ x hmax)) (hi (if (f64< upper 1e60) upper 1e60))
                (h (f64+ (f64- (path-b g) (path-a g)) (f64- (path-b g) (path-z g))))
-               (start (f64/ x h))
-               (u (if (or (f64= h hmax) (f64> start hi)) hi (shoot g vmax x 0.0 hi start 256)))
+               (start (f64/ x h)) (lanes (slow-lanes lay 0 nl vmax))
+               (u (cond ((or (f64= h hmax) (f64> start hi)) hi) ((f64= x 0.0) start)
+                        (t (shoot lanes nl 0 x 0.0 hi start 256 0.0 0.0))))
                (den (f64sqrt (f64+ 1.0 (f64* u u))))
                (p (f64/ (f64/ u den) vmax))
                (s (f64/ vsrc vmax))
                (q (if (f64> s 1.0) 0.0
                     (f64/ (f64/ (f64sqrt (f64+ 1.0 (f64* (f64* u u) (f64* (f64- 1.0 s) (f64+ 1.0 s))))) den) vsrc)))
-               (time (f64+ (f64* p x) (integrate g vmax u den t 0 0.0 0.0))))
+               (time (f64+ (f64* p x) (integrate lanes nl u den 0 0.0))))
           (packed time p (if down (f64* -1.0 q) q))))))
 
   ;; At critical slowness, each propagating leg contributes both intercept time and minimum range.
@@ -270,7 +277,7 @@
           (let* ((scale (f64/ r0 mid)) (hf (f64* r0 (log1p-positive (f64/ h bot))))
                  (vp (f64* scale (at m (fx+ i 1)))) (vs (f64* scale (at m (fx+ i 2))))
                  (rho (at m (fx+ i 3))))
-            (if (and (between hf 1e-8 1e12) (seis-material? vp vs rho))
+            (if (and (between hf 1e-8 1e12) (material vp vs rho))
               (flatten m r0 bot (fx+ i 4) (put (put (put (put out i hf) (fx+ i 1) vp) (fx+ i 2) vs) (fx+ i 3) rho))
               (r/Err "seis: flattened material outside representable range")))))))
 
@@ -394,14 +401,19 @@
   (def- abs2 ((z Z)) -> f64 (f64+ (f64* (z-re z) (z-re z)) (f64* (z-im z) (z-im z))))
 
   ;; Form signed q² in cosine units, retaining the sign at both exact and near criticality.
-  (def- vertical2 ((p f64) (v f64)) -> f64
-    (f64* (f64* v (f64- (f64/ 1.0 v) p)) (f64+ 1.0 (f64* p v))))
+  (defmacro vertical2 (p v)
+    `(let ((p# ,p) (v# ,v)) (f64* (f64* v# (f64- (f64/ 1.0 v#) p#)) (f64+ 1.0 (f64* p# v#)))))
 
   ;; Choose +i times positive magnitude for a transmitted evanescent wave (exp(i*k*z)).
   (def- q-z ((p f64) (v f64)) -> Z
     (let ((d (vertical2 p v)))
       (if (f64< d 0.0) (make-z 0.0 (f64/ (f64sqrt (f64* -1.0 d)) v))
         (make-z (f64/ (f64sqrt d) v) 0.0))))
+
+  ;; Check all twelve scattering outputs in registers, with the same per-lane test as finite-rows?.
+  (defmacro finite12? (&rest xs)
+    (let ((go (lambda (self xs) (if (null xs) 't `(and (f64= (f64- ,(car xs) ,(car xs)) 0.0) ,(self self (cdr xs)))))))
+      (go go xs)))
 
   ;; Check numerical outputs before exposing a packed result.
   (def- finite-rows? ((x f64-vec) (i i64)) -> bool
@@ -459,10 +471,11 @@
                  (tp0 (cre ir ii (f64* tr fr) (f64* tr fi))) (tp1 (cim ir ii (f64* tr fr) (f64* tr fi)))
                  (ts0 (cre ir ii (f64* u hr) (f64* u hi))) (ts1 (cim ir ii (f64* u hr) (f64* u hi)))
                  (den (f64* (f64* (f64* r1 v1) v1) q))
-                 (out (packed rp0 rp1 rs0 rs1 tp0 tp1 ts0 ts1 (mod2 rp0 rp1)
-                              (fraction rs0 rs1 s1r w1 r1 den) (fraction tp0 tp1 p2r v2 r2 den)
-                              (fraction ts0 ts1 s2r w2 r2 den))))
-            (if (finite-rows? out 0) (r/Ok out) (r/Err "seis: nonfinite scattering solution")))))))
+                 (e0 (mod2 rp0 rp1)) (e1 (fraction rs0 rs1 s1r w1 r1 den))
+                 (e2 (fraction tp0 tp1 p2r v2 r2 den)) (e3 (fraction ts0 ts1 s2r w2 r2 den)))
+            (if (finite12? rp0 rp1 rs0 rs1 tp0 tp1 ts0 ts1 e0 e1 e2 e3)
+              (r/Ok (packed rp0 rp1 rs0 rs1 tp0 tp1 ts0 ts1 e0 e1 e2 e3))
+              (r/Err "seis: nonfinite scattering solution")))))))
 
   ;; Store one complex entry in a four-row augmented [boundary matrix | incident columns] system.
   (def- zput ((a !f64-vec) (row i64) (col i64) (z Z)) -> !f64-vec
@@ -540,7 +553,7 @@
   ;; Each entry has real then imaginary lanes. Evanescent incident columns are analytic continuations.
   (def seis-zoeppritz-matrix ((v1 f64) (w1 f64) (r1 f64) (v2 f64) (w2 f64) (r2 f64) (p f64)) -> (r/Result f64-vec str)
     (cond
-      ((not (and (seis-material? v1 w1 r1) (seis-material? v2 w2 r2) (between p 0.0 1e8)))
+      ((not (and (material v1 w1 r1) (material v2 w2 r2) (between p 0.0 1e8)))
        (r/Err "seis: invalid elastic interface or slowness"))
       ((and (f64= v1 v2) (f64= w1 w2) (f64= r1 r2))
        (r/Ok (put (put (put (put (f64-vec-make 32 0.0) 4 1.0) 14 1.0) 16 1.0) 26 1.0)))
@@ -552,13 +565,13 @@
 
   ;; Solve at a sub-grazing horizontal slowness, including exact transmitted critical points.
   (def seis-zoeppritz-p ((vp1 f64) (vs1 f64) (rho1 f64) (vp2 f64) (vs2 f64) (rho2 f64) (p f64)) -> (r/Result f64-vec str)
-    (if (and (seis-material? vp1 vs1 rho1) (seis-material? vp2 vs2 rho2) (le 0.0 p) (f64< p (f64/ 1.0 vp1)))
-      (scatter vp1 vs1 rho1 vp2 vs2 rho2 p (z-re (q-z p vp1)))
+    (if (and (material vp1 vs1 rho1) (material vp2 vs2 rho2) (le 0.0 p) (f64< p (f64/ 1.0 vp1)))
+      (scatter vp1 vs1 rho1 vp2 vs2 rho2 p (let ((d (vertical2 p vp1))) (q-part vp1 d nil)))
       (r/Err "seis: invalid elastic interface or slowness")))
 
   ;; Solve for incidence measured from the downward normal, in radians in [0, pi/2).
   ;; Layout: Re/Im pairs Rpp, Rps, Tpp, Tps, then the four corresponding flux fractions.
   (def seis-zoeppritz ((vp1 f64) (vs1 f64) (rho1 f64) (vp2 f64) (vs2 f64) (rho2 f64) (angle f64)) -> (r/Result f64-vec str)
-    (if (and (seis-material? vp1 vs1 rho1) (seis-material? vp2 vs2 rho2) (le 0.0 angle) (f64< angle 1.5707963267948966))
+    (if (and (material vp1 vs1 rho1) (material vp2 vs2 rho2) (le 0.0 angle) (f64< angle 1.5707963267948966))
       (scatter vp1 vs1 rho1 vp2 vs2 rho2 (f64/ (math/sin angle) vp1) (f64/ (math/cos angle) vp1))
       (r/Err "seis: invalid elastic interface or incidence"))))
