@@ -23,7 +23,7 @@
 
 (module exp.ml.serve_gpu
   (import acr_http :as http)
-  (import exp.crypto :as crypto)
+  (import exp.ct :as ct)
   (import exp.str :as strx)
   (import exp.sh :as sh)
   (import exp.sjson :as sjson)
@@ -1639,7 +1639,7 @@
     (cond
       ((fx= (len token) 0) (vec 404 "application/json" (rs/format-error-response "not found")))
       ((not (equal method "POST")) (vec 405 "application/json" (rs/format-error-response "use POST")))
-      ((not (crypto/ct-eq given token)) (vec 403 "application/json" (rs/format-error-response "forbidden")))
+      ((not (ct/ct-eq given token)) (vec 403 "application/json" (rs/format-error-response "forbidden")))
       (t (vec 200 "application/json" "{\"status\":\"stopping\"}"))))
 
   ;; Handles POST /v1/predict: admission (400 on malformed / over-capacity), engine round trip, wire reply.

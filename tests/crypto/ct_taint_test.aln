@@ -95,9 +95,11 @@
 ;; Source of the positive fixture: real library CT functions plus a driver that calls each of them.
 (def- real-fixture ((repo str)) -> str (!fs-ro)
   (let ((tls (read-file (cat repo "/lib/acr_tls_crypto.aln")))
+        (ct (read-file (cat repo "/lib/exp/ct.aln")))
         (kem (read-file (cat repo "/lib/exp/crypto_mlkem.aln")))
         (sc (read-file (cat repo "/lib/exp/crypto_scalar25519.aln"))))
     (cat (extract-defs tls (list "bytes-ct-eq-loop" "bytes-ct-eq"))
+         (extract-defs ct (list "ct-eq-loop" "ct-eq"))
          (extract-defs kem (list "diff-loop" "ct-diff-mask" "select-loop" "ct-select-bytes"))
          sc "\n"
          ";; Branch-free mask select (mask = -1 picks a, mask = 0 picks b).\n"
@@ -106,7 +108,8 @@
          "(def xa-cli-main () !io\n"
          "  (let ((h \"0123456789012345678901234567890123456789012345678901234567890123\")\n"
          "        (k \"01234567890123456789012345678901\"))\n"
-         "    (progn (print (bytes-ct-eq k k)) (print (ct-diff-mask k k)) (print (ct-select-bytes -1 k k))\n"
+         "    (progn (print (bytes-ct-eq k k)) (print (ct-eq k k))\n"
+         "           (print (ct-diff-mask k k)) (print (ct-select-bytes -1 k k))\n"
          "           (print (ct-select -1 1 2)) (print (sc/ed-reduce64-ct h)) (print (sc/ed-scalar-muladd-ct k k k))\n"
          "           (print (sc/ed-scalar-lt-l-ct k)) 0)))\n")))
 
@@ -668,10 +671,10 @@
 (def- check-real ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs !exec)
   (let* ((path (cat dir "/ct_real.aln"))
          (_w (write-file path (real-fixture repo)))
-         (specs (list "bytes-ct-eq:0s,1s" "ed-reduce64-ct:0s" "ed-scalar-muladd-ct:0s,1s,2s" "ed-scalar-lt-l-ct:0s"
+         (specs (list "bytes-ct-eq:0s,1s" "ct-eq:0s,1s" "ed-reduce64-ct:0s" "ed-scalar-muladd-ct:0s,1s,2s" "ed-scalar-lt-l-ct:0s"
                       "ct-diff-mask:0s,1s" "ct-select-bytes:0x,1s,2s" "ct-select:0,1,2"))
          (args (ct-args specs (arch-args a64-p (list "--compiler" comp "--file" path "--ct-declassify" "bytes-ct-eq-loop"
-                                                      "--ct-declassify" "ed-scalar-lt-l-ct"))))
+                                                      "--ct-declassify" "ct-eq-loop" "--ct-declassify" "ed-scalar-lt-l-ct"))))
          (r (run-verify ivf args))
          (out (car r))
          (tg (arch-tags a64-p))
