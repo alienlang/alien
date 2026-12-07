@@ -3,19 +3,19 @@
   "note": "All numbers measured live on Apple Silicon M1 iOS Simulator (iPhone 17 Pro, iOS 26.2), Android 15 Emulator (SDK 35, Material 3), Wasm32 freestanding, and Linux x86-64 engine harness.",
   "live_device_ios_26": {
     "device": "Apple Silicon M1 iOS Simulator (iPhone 17 Pro / iOS 26.2)",
-    "alien_scroll_p50_us": 286.3,
-    "alien_scroll_max_us": 4331.6,
-    "alien_touch_p50_us": 175.2,
-    "alien_touch_max_us": 1310.9,
-    "alien_hot_reload_ms": 17.37,
+    "alien_scroll_p50_us": 232.2,
+    "alien_scroll_max_us": 3892.0,
+    "alien_touch_p50_us": 118.0,
+    "alien_touch_max_us": 694.0,
+    "alien_hot_reload_ms": 13.32,
     "alien_ambc_bytes": 10672,
     "alien_state_preserved": true,
-    "swiftui_warm_rebuild_ms": 1487.6,
-    "swiftui_install_ms": 339.4,
-    "swiftui_cold_launch_ms": 961.9,
-    "swiftui_total_ms": 2653.0,
+    "swiftui_warm_rebuild_ms": 1561.7,
+    "swiftui_install_ms": 379.0,
+    "swiftui_cold_launch_ms": 1055.1,
+    "swiftui_total_ms": 2995.8,
     "swiftui_state_preserved": false,
-    "reload_speedup_vs_swiftui": 152.7,
+    "reload_speedup_vs_swiftui": 224.9,
     "iphoneos_arm64_release_text_bytes": {
       "core_aot_only": 77240,
       "core_with_vm": 104444,
@@ -23,8 +23,9 @@
       "total_release_runtime_and_host": 207506
     },
     "alien_warm_compile_ms": 1.38,
-    "alien_diff_reload_patch_bytes": 728,
-    "alien_diff_reload_patch_ops": 61
+    "alien_diff_reload_patch_bytes": 735,
+    "alien_diff_reload_patch_ops": 61,
+    "alien_core_diff_reload_ms": 0.166
   },
   "live_device_android_15": {
     "device": "Android 15 Emulator (SDK 35, 720x1600 @ 320dpi, Material 3)",
@@ -115,6 +116,46 @@
           "arm64_m3": 17.03
         }
       }
+    },
+    "milestone_4_regabi_inline": {
+      "alienpic_3screen_ios_obj_bytes": 87653,
+      "alienpic_3screen_android_obj_bytes": 110808,
+      "ios_release_dylib_bytes": 240640,
+      "apple_silicon_m1_live_parity_6_of_6": true,
+      "apple_silicon_m1_5run_median_us": {
+        "counter": {
+          "vm": 0.6,
+          "c11_o2": 0.48,
+          "arm64_m4": 0.49
+        },
+        "w1_flex500": {
+          "vm": 146.25,
+          "c11_o2": 88.0,
+          "arm64_m4": 87.1
+        },
+        "w2_diff1k": {
+          "vm": 148.06,
+          "c11_o2": 91.62,
+          "arm64_m4": 91.59
+        },
+        "w4_bump10k": {
+          "vm": 4.8,
+          "c11_o2": 3.88,
+          "arm64_m4": 3.87
+        },
+        "w5_chat60": {
+          "vm": 0.81,
+          "c11_o2": 0.59,
+          "arm64_m4": 0.59
+        },
+        "alienpic_3screen": {
+          "vm": 24.85,
+          "c11_o2": 17.16,
+          "arm64_m4": 17.73
+        }
+      },
+      "wins_or_ties_vs_c11_o2_on_w1_to_w5": "4/4 (w1, w2, w4, w5)",
+      "android_direct_arm64_script": "examples/alienpic/android/build_android_bundle.sh"
     }
   },
   "memory_slab_tiers_release_bytes": {
@@ -126,7 +167,7 @@
   "engine_workloads_w1_to_w5": {
     "w1": {
       "alien-dev-vm": {
-        "p50_us": 269.1,
+        "p50_us": 295.1,
         "p95_us": 289.2,
         "p99_us": 341.8,
         "trace_fnv1a": "a5c6aec6c2113e74"
@@ -138,13 +179,13 @@
         "trace_fnv1a": "a5c6aec6c2113e74"
       },
       "alien-aot-release": {
-        "p50_us": 232.0,
+        "p50_us": 193.4,
         "p95_us": 263.7,
         "p99_us": 280.8,
         "trace_fnv1a": "a5c6aec6c2113e74"
       },
       "alien-aot-release-e2e": {
-        "p50_us": 175.4,
+        "p50_us": 239.6,
         "p95_us": 191.7,
         "p99_us": 197.0,
         "trace_fnv1a": "a5c6aec6c2113e74"
@@ -194,7 +235,7 @@
     },
     "w2": {
       "alien-dev-vm": {
-        "p50_us": 290.5,
+        "p50_us": 513.4,
         "p95_us": 470.3,
         "p99_us": 478.2,
         "trace_fnv1a": "598df23bbe304bf9"
@@ -206,13 +247,13 @@
         "trace_fnv1a": "598df23bbe304bf9"
       },
       "alien-aot-release": {
-        "p50_us": 178.8,
+        "p50_us": 216.7,
         "p95_us": 193.0,
         "p99_us": 198.2,
         "trace_fnv1a": "598df23bbe304bf9"
       },
       "alien-aot-release-e2e": {
-        "p50_us": 228.4,
+        "p50_us": 250.7,
         "p95_us": 247.7,
         "p99_us": 250.2,
         "trace_fnv1a": "598df23bbe304bf9"
@@ -262,7 +303,7 @@
     },
     "w3": {
       "alien-dev-vm": {
-        "p50_us": 23.4,
+        "p50_us": 13.7,
         "p95_us": 31.8,
         "p99_us": 38.9,
         "trace_fnv1a": "ae776656418661bb"
@@ -274,13 +315,13 @@
         "trace_fnv1a": "ae776656418661bb"
       },
       "alien-aot-release": {
-        "p50_us": 12.0,
+        "p50_us": 12.8,
         "p95_us": 13.0,
         "p99_us": 21.7,
         "trace_fnv1a": "ae776656418661bb"
       },
       "alien-aot-release-e2e": {
-        "p50_us": 17.6,
+        "p50_us": 26.0,
         "p95_us": 25.0,
         "p99_us": 33.7,
         "trace_fnv1a": "ae776656418661bb"
@@ -330,7 +371,7 @@
     },
     "w4": {
       "alien-dev-vm": {
-        "p50_us": 4.8,
+        "p50_us": 7.27,
         "p95_us": 4.9,
         "p99_us": 5.1,
         "trace_fnv1a": "a9ac1e2152c7b2bd"
@@ -342,13 +383,13 @@
         "trace_fnv1a": "a9ac1e2152c7b2bd"
       },
       "alien-aot-release": {
-        "p50_us": 6.2,
+        "p50_us": 4.72,
         "p95_us": 6.6,
         "p99_us": 6.9,
         "trace_fnv1a": "a9ac1e2152c7b2bd"
       },
       "alien-aot-release-e2e": {
-        "p50_us": 6.3,
+        "p50_us": 4.49,
         "p95_us": 6.8,
         "p99_us": 9.7,
         "trace_fnv1a": "a9ac1e2152c7b2bd"
@@ -398,7 +439,7 @@
     },
     "w5": {
       "alien-dev-vm": {
-        "p50_us": 58.8,
+        "p50_us": 42.1,
         "p95_us": 79.2,
         "p99_us": 1543.6,
         "trace_fnv1a": "70160b3c48368bdb"
@@ -410,13 +451,13 @@
         "trace_fnv1a": "70160b3c48368bdb"
       },
       "alien-aot-release": {
-        "p50_us": 29.8,
+        "p50_us": 32.5,
         "p95_us": 45.7,
         "p99_us": 48.8,
         "trace_fnv1a": "70160b3c48368bdb"
       },
       "alien-aot-release-e2e": {
-        "p50_us": 28.0,
+        "p50_us": 36.4,
         "p95_us": 39.1,
         "p99_us": 47.7,
         "trace_fnv1a": "70160b3c48368bdb"
