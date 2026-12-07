@@ -481,12 +481,17 @@ RT_QD_DEF_TILE(1)
 RT_QD_DEF_TILE(2)
 RT_QD_DEF_TILE(3)
 RT_QD_DEF_TILE(4)
+RT_QD_DEF_TILE(5)
+RT_QD_DEF_TILE(6)
+RT_QD_DEF_TILE(7)
+RT_QD_DEF_TILE(8)
 #undef RT_QD_DEF_TILE
-#define RT_QD_MR 4
+#define RT_QD_MR 8
 typedef void (*RtQdTileFn)(RtQdFmt, const int8_t *, int64_t, const float *, const int32_t *, const uint8_t *,
                            const uint16_t *, int64_t, float *);
 static const RtQdTileFn rt_qd_tiles_vnni[RT_QD_MR + 1] = {
-    NULL, rt_qd_tile_vnni_1, rt_qd_tile_vnni_2, rt_qd_tile_vnni_3, rt_qd_tile_vnni_4
+    NULL, rt_qd_tile_vnni_1, rt_qd_tile_vnni_2, rt_qd_tile_vnni_3, rt_qd_tile_vnni_4,
+    rt_qd_tile_vnni_5, rt_qd_tile_vnni_6, rt_qd_tile_vnni_7, rt_qd_tile_vnni_8
 };
 #endif
 
