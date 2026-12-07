@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 123 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 128 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -593,7 +593,7 @@ func xcbLoad(c XaiCfgMap, st any, b int64, ix int64, disp int64, w int64, signed
 			if (!(fv == nil)) {
 				return fv
 			} else if ((ix < 0) && alTruthy(xctMetaLoadP(c1, base, orel))) {
-				return xctWithNn(v)
+				return xctMetaAv(v, orel)
 			} else {
 				return v
 			}
@@ -806,19 +806,90 @@ func xcbStepAlu(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 		return c, xcbSetFlags(xcbSetVn(st, d, xctConst(0), xcbFresh(idx)), nil, []any{"eq"}), 0, nil
 	} else {
 		r0, src := xcbAlu(op, a, b)
-		r := func() any {
+		k := func() any {
 			if (op == 11) {
-				return xcbSoImm(r0, a, nth(2, ins))
+				return nth(2, ins)
 			} else if (op == 12) {
-				return xcbSoImm(r0, a, alWrap((0 - nth(2, ins))))
+				return alWrap((0 - nth(2, ins)))
 			} else {
-				return r0
+				return nil
 			}
 		}()
+		r := func() any { if (k == nil) { return r0 }; return xcbSoImm(xcbImmAdd(a, k), a, k) }()
 		fs := func() any { if (op == 37) { return alOr(alAt(xcbFlags(st), 0), func() any { return alOr(xctS(a), func() any { return xctS(b) }) }) }; return alOr(xctS(a), func() any { return xctS(b) }) }()
-		st2 := xcbSetFlags(xcbSetVn(st, d, r, xcbFresh(idx)), fs, src)
+		st2 := xcbSetFlags(xcbOffVn(xcbSetVn(st, d, r, xcbFresh(idx)), xcbVn(st, d), k, idx), fs, src)
 		return c, st2, 0, nil
 	}
+}
+
+// a + k for a constant k (subtracting -k when k is negative, so `xct-lb-sub` applies).
+func xcbImmAdd(a any, k int64) any {
+	if (k < 0) {
+		return xctAddsub(a, xctConst(alWrap((0 - k))), true)
+	} else {
+		return xctAddsub(a, xctConst(k), nil)
+	}
+}
+
+// Record that the value number defined at instruction idx is src + k (block-local, for `xcb-sgn-refine`).
+func xcbOffVn(st any, src any, k any, idx int64) any {
+	if ((src == nil) || (k == nil)) {
+		return st
+	} else {
+		return []any{
+			alAt(st, 0),
+			alAt(st, 1),
+			alAt(st, 2),
+			alPut(alAt(st, 3), alCat("o", xcbFresh(idx)), alCons(src, k)),
+		}
+	}
+}
+
+// Refinement of an edge on which the value with number vn is non-negative (sign bit clear): every scalar register
+// holding it becomes non-negative, and when vn = x - k (k > 0) every register holding x that is a non-negative fixnum
+// gets lower bound k (x < 2^60, so x - k cannot wrap and x - k >= 0 means x >= k).
+func xcbSgnRefine(st any, vn any) any {
+	o := alGet(alAt(st, 3), alCat("o", alStr(vn)))
+	st1 := xcbVnMap(
+		st,
+		vn,
+		func(v any) any {
+			return xctWithNn(v)
+		},
+	)
+	if (pairp(o) && (alTail(o) < 0)) {
+		return xcbVnMap(
+			st1,
+			alHead(o),
+			func(v any) any {
+				if (alTruthy(xctNn(v)) &&
+					alTruthy(xctFx(v)) &&
+					((xctLb(v) == nil) || (xctLb(v) < alWrap((0 - alTail(o)))))) {
+					return alPut(v, 11, alWrap((0 - alTail(o))))
+				} else {
+					return v
+				}
+			},
+		)
+	} else {
+		return st1
+	}
+}
+
+// Apply f to the value of every scalar register holding value number vn.
+func xcbVnMap(st any, vn any, f any) any {
+	return xavListFold(
+		func(acc any, r any) any {
+			v := func() any { if (numberp(r) && alEqual(alGet(alAt(acc, 3), r), vn)) { return xcbReg(acc, r) }; return nil }()
+			if ((v == nil) || (!(xctRs(v) == nil)) || (!(xctSo(v) == nil))) {
+				return acc
+			} else {
+				return xcbSetVn(acc, r, f(v), vn)
+			}
+		},
+		st,
+		mapKeys(alAt(st, 3)),
+	)
 }
 
 // Constant shifts (shl/shr/sar ri) with the block-local (sar (shl x 3) 3) == x identity.
@@ -863,7 +934,7 @@ func xcbStepShiftCl(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any
 }
 
 // cmp/test (rr and ri): flags only.
-func xcbStepCmp(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
+func xcbStepCmp(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := nth(0, ins)
 	ri := ((op == 10) || (op == 13))
 	cmpP := ((op == 10) || (op == 22))
@@ -876,13 +947,15 @@ func xcbStepCmp(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 	va := func() any { if (alTruthy(cmpP) && (va0 == nil)) { return xcbFresh(idx) }; return va0 }()
 	st1 := func() any { if (alTruthy(cmpP) && (va0 == nil)) { return xcbSetVn(st, nth(1, ins), a, va) }; return st }()
 	if alTruthy(cmpP) {
-		return c, xcbSetFlagsXk(st1, s, xcbCmpSrc(a, b, same), alCons(va, xctNn(b)), xcbSmallK(b)), 0, nil
+		return alValues(c, xcbSetFlagsXk(st1, s, xcbCmpSrc(a, b, same), alCons(va, xcbBnd(b)), xcbSmallK(b)), 0, nil)
+	} else if ((op == 28) && (nth(1, ins) == nth(2, ins)) && (!(va0 == nil))) {
+		return alValues(c, xcbSetFlagsX(st, s, xcbLogicSrc(a), alCons(va0, "sgn")), 0, nil)
 	} else {
-		return c, xcbSetFlags(
+		return alValues(c, xcbSetFlags(
 			st,
 			s,
 			xcbLogicSrc(func() any { if alTruthy(same) { return a }; return xctAnd(a, b) }()),
-		), 0, nil
+		), 0, nil)
 	}
 }
 
@@ -979,11 +1052,11 @@ func xcbStepMov(c XaiCfgMap, st any, ins any, idx int64) any {
 		), 0, nil)
 	} else if (op == 14) {
 		a := xcbReg(st, nth(2, ins))
-		return alValues(c, xcbSetVn(
-			st,
-			nth(1, ins),
-			xcbSoImm(xctAddsub(a, xctConst(nth(3, ins)), nil), a, nth(3, ins)),
-			xcbFresh(idx),
+		return alValues(c, xcbOffVn(
+			xcbSetVn(st, nth(1, ins), xcbSoImm(xcbImmAdd(a, nth(3, ins)), a, nth(3, ins)), xcbFresh(idx)),
+			xcbVn(st, nth(2, ins)),
+			nth(3, ins),
+			idx,
 		), 0, nil)
 	} else if (op == 148) {
 		ixv0 := xctShlK(xcbReg(st, nth(3, ins)), nth(4, ins))
@@ -1813,16 +1886,56 @@ func xcbStepJcc(c XaiCfgMap, st any, ins any, idx int64) any {
 }
 
 // (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
-// fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
+// edge where x <u n or x <=u n holds plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
 func xcbEdgeStates(st any, cc string, fl any) any {
-	return alCons(xcbUbRefine(xcbFallFacts(st, cc, fl), fl, (alEqual(cc, "ge") || alEqual(cc, "g"))), xcbUbRefine(st, fl, (alEqual(cc, "l") || alEqual(cc, "le"))))
+	sg := (pairp(alAt(fl, 2)) && alEqual(alTail(alAt(fl, 2)), "sgn"))
+	return alCons(xcbUbRefine(
+		xcbFallFacts(
+			func() any { if (alTruthy(sg) && alEqual(cc, "s")) { return xcbSgnRefine(st, alHead(alAt(fl, 2))) }; return st }(),
+			(alEqual(cc, "ae") || alEqual(cc, "a")),
+			fl,
+		),
+		fl,
+		(alEqual(cc, "ge") || alEqual(cc, "g")),
+	), xcbUbRefine(
+		xcbFallFacts(
+			func() any { if (alTruthy(sg) && alEqual(cc, "ns")) { return xcbSgnRefine(st, alHead(alAt(fl, 2))) }; return st }(),
+			(alEqual(cc, "b") || alEqual(cc, "be")),
+			fl,
+		),
+		fl,
+		(alEqual(cc, "l") || alEqual(cc, "le")),
+	))
 }
 
-// Fallthrough refinement of jae/jnb (x >=u n not taken: x <u n) and ja (x <=u n): x is non-negative when n is.
-func xcbFallFacts(st any, cc string, fl any) any {
+// Compare right-operand bound recorded in the flags: 2 for a non-negative fixnum scalar, t for non-negative, else nil.
+func xcbBnd(b any) any {
+	if (alTruthy(xctNn(b)) && alTruthy(xctFx(b)) && (xctRs(b) == nil) && (xctSo(b) == nil)) {
+		return 2
+	} else if alTruthy(xctNn(b)) {
+		return true
+	} else {
+		return nil
+	}
+}
+
+// Refinement of an edge on which the last compare x <u n or x <=u n holds (holds-p): x is non-negative when n is,
+// and when n is a non-negative fixnum every scalar register holding x's value number is one too (persisting past labels).
+func xcbFallFacts(st any, holdsP bool, fl any) any {
 	x := alAt(fl, 2)
-	if (pairp(x) && alTruthy(alTail(x)) && (alEqual(cc, "ae") || alEqual(cc, "a"))) {
-		return []any{alAt(st, 0), alAt(st, 1), alAt(st, 2), alPut(alAt(st, 3), alCat("nn", alHead(x)), true)}
+	if (pairp(x) && (alEq(alTail(x), true) || alEqual(alTail(x), 2)) && alTruthy(holdsP)) {
+		st1 := []any{alAt(st, 0), alAt(st, 1), alAt(st, 2), alPut(alAt(st, 3), alCat("nn", alHead(x)), true)}
+		if alEqual(alTail(x), 2) {
+			return xcbVnMap(
+				st1,
+				alHead(x),
+				func(v any) any {
+					return xctWithNn(alPut(v, 4, true))
+				},
+			)
+		} else {
+			return st1
+		}
 	} else {
 		return st
 	}

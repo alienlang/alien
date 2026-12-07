@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 201 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 210 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -35,6 +35,8 @@ pub fn xct_mk(s: Val, kz: i64, ko: i64, hz: Val, fx: Val, rs: Val, so: Val) -> V
         rs,
         so,
         hz,
+        None,
+        None,
         None,
         None
     ]
@@ -92,6 +94,17 @@ pub fn xct_ln(v: Val) -> Val {
     } else {
         None
     }
+}
+
+/// True for an object length/capacity word: it counts elements of an allocated object, so it is below 2^57 (no
+/// virtual address space holds 2^57 bytes) and shifting it left by at most 3 stays a non-negative fixnum.
+pub fn xct_sm(v: Val) -> Val {
+    al_at(v, 10)
+}
+
+/// Known signed lower bound of a non-negative fixnum scalar (Level B `xcb-sgn-refine`), or nil.
+pub fn xct_lb(v: Val) -> Val {
+    al_at(v, 11)
 }
 
 /// Copy v with length set ln.
@@ -253,7 +266,11 @@ pub fn xct_join(a: Val, b: Val) -> Val {
             rs
         };
         let r = xct_mk(al_or(xct_s(a), || xct_s(b)), (xct_kz(a) & xct_kz(b)), (xct_ko(a) & xct_ko(b)), (if al_truthy(&(xct_hz(a))) { xct_hz(b) } else { None }), (if al_truthy(&(xct_fx(a))) { xct_fx(b) } else { None }), rs2, (if al_truthy(&(so_eq)) { so_a } else { None }));
-        xct_with_ln(xct_with_po((if (al_truthy(&(xct_nn(a))) && al_truthy(&(xct_nn(b)))) { xct_with_nn(r) } else { r }), xct_po_join(xct_po(a), xct_po(b))), xct_ln_join(xct_ln(a), xct_ln(b)))
+        map_put(map_put(xct_with_ln(xct_with_po((if (al_truthy(&(xct_nn(a))) && al_truthy(&(xct_nn(b)))) { xct_with_nn(r) } else { r }), xct_po_join(xct_po(a), xct_po(b))), xct_ln_join(xct_ln(a), xct_ln(b))), 10, (if al_truthy(&(xct_sm(a))) { xct_sm(b) } else { None })), 11, if (numberp(xct_lb(a)) && numberp(xct_lb(b))) {
+            (if (xct_lb(a) < xct_lb(b)) { xct_lb(a) } else { xct_lb(b) })
+        } else {
+            None
+        })
     }
 }
 
@@ -330,7 +347,7 @@ pub fn xct_ser(v: Val) -> String {
     if v.is_none() {
         "_"
     } else {
-        concat((if al_truthy(&(xct_s(v))) { "S" } else { "P" }), xct_kz(v).to_string(), "/", xct_ko(v).to_string(), (if al_truthy(&(xct_hz(v))) { "h" } else { "" }), (if al_truthy(&(xct_fx(v))) { "f" } else { "" }), xct_rs_ser(xct_rs(v)), (if xct_so(v).is_none() { "" } else { concat("@", xct_so(v).to_string()) }), (if al_truthy(&(xct_nn(v))) { "n" } else { "" }), (if xct_po(v).is_none() { "" } else { concat("p", xct_po(v).to_string()) }), (if xct_ln(v).is_none() { "" } else { concat("l", map_keys(xct_ln(v)).to_string()) }))
+        concat((if al_truthy(&(xct_s(v))) { "S" } else { "P" }), xct_kz(v).to_string(), "/", xct_ko(v).to_string(), (if al_truthy(&(xct_hz(v))) { "h" } else { "" }), (if al_truthy(&(xct_fx(v))) { "f" } else { "" }), xct_rs_ser(xct_rs(v)), (if xct_so(v).is_none() { "" } else { concat("@", xct_so(v).to_string()) }), (if al_truthy(&(xct_nn(v))) { "n" } else { "" }), (if xct_po(v).is_none() { "" } else { concat("p", xct_po(v).to_string()) }), (if xct_ln(v).is_none() { "" } else { concat("l", map_keys(xct_ln(v)).to_string()) }), (if al_truthy(&(xct_sm(v))) { "q" } else { "" }), (if xct_lb(v).is_none() { "" } else { concat("b", xct_lb(v).to_string()) }))
     }
 }
 
@@ -392,7 +409,7 @@ pub fn xct_addsub(a: Val, b: Val, sub_p: bool) -> Val {
     } else {
         rs
     };
-    xct_with_po((if (al_truthy(&(xct_known_p(a))) && al_truthy(&(xct_known_p(b)))) { xct_with_rs(xct_const((if al_truthy(&(sub_p)) { (xct_ko(a) - xct_ko(b)) } else { (xct_ko(a) + xct_ko(b)) })), rs2, so) } else { (if (al_truthy(&(xct_known_p(b))) &&
+    xct_lb_sub(a, b, sub_p, xct_with_po((if (al_truthy(&(xct_known_p(a))) && al_truthy(&(xct_known_p(b)))) { xct_with_rs(xct_const((if al_truthy(&(sub_p)) { (xct_ko(a) - xct_ko(b)) } else { (xct_ko(a) + xct_ko(b)) })), rs2, so) } else { (if (al_truthy(&(xct_known_p(b))) &&
         (xct_ko(b) == 0) &&
         (!al_truthy(&(xct_s(b)))) &&
         xct_rs(b).is_none() &&
@@ -401,7 +418,44 @@ pub fn xct_addsub(a: Val, b: Val, sub_p: bool) -> Val {
         (xct_ko(a) == 0) &&
         (!al_truthy(&(xct_s(a)))) &&
         xct_rs(a).is_none() &&
-        xct_so(a).is_none()) { b } else { (if ((!al_truthy(&(sub_p))) && al_truthy(&(xct_hz(a))) && al_truthy(&(xct_hz(b)))) { xct_with_nn(xct_mk(al_or(xct_s(a), || xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so)) } else { xct_mk(al_or(xct_s(a), || xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so) }) }) }) }), xct_po_addsub(a, b, sub_p))
+        xct_so(a).is_none()) { b } else { (if ((!al_truthy(&(sub_p))) &&
+        ((al_truthy(&(xct_hz(a))) && al_truthy(&(xct_hz(b)))) ||
+            al_truthy(&(xct_nfx_k_p(a, b))) ||
+            al_truthy(&(xct_nfx_k_p(b, a))))) { xct_with_nn(xct_mk(al_or(xct_s(a), || xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so)) } else { xct_mk(al_or(xct_s(a), || xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so) }) }) }) }), xct_po_addsub(a, b, sub_p)))
+}
+
+/// a - k for a non-negative fixnum a with lower bound lb >= k (k a known constant): the result r is a non-negative
+/// fixnum with lower bound lb - k.
+pub fn xct_lb_sub(a: Val, b: Val, sub_p: bool, r: Val) -> Val {
+    if (al_truthy(&(sub_p)) &&
+        al_truthy(&(xct_nfx_k_p(a, b))) &&
+        numberp(xct_lb(a)) &&
+        (xct_lb(a) >= xct_ko(b))) {
+        map_put(xct_with_nn(map_put(r, 4, true)), 11, al_wrap((xct_lb(a) - xct_ko(b))))
+    } else {
+        r
+    }
+}
+
+/// True when a is a non-negative fixnum scalar and b a known constant in [0, 2^16): a + b < 2^61 stays non-negative.
+pub fn xct_nfx_k_p(a: Val, b: Val) -> bool {
+    if al_truthy(&(xct_nn(a))) {
+        if al_truthy(&(xct_fx(a))) {
+            if xct_rs(a).is_none() {
+                if xct_so(a).is_none() {
+                    (if al_truthy(&(xct_known_p(b))) { (xct_rs(b).is_none() && xct_so(b).is_none()) } else { None })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
 }
 
 /// Multiplication: trailing known-zero bits add up.
@@ -428,8 +482,8 @@ pub fn xct_tz(v: Val, i: i64) -> i64 {
     }
 }
 
-/// Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum; a
-/// non-negative fixnum-range value, below 2^60, shifted by k <= 3 stays below 2^63, so non-negative).
+/// Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum;
+/// 0 <= a < 2^60 shifted by k <= 3 stays in [0, 2^63), non-negative, and a length word below 2^57 stays a fixnum).
 pub fn xct_shl_k(a: Val, k: i64) -> Val {
     if (k <= 0) {
         a
@@ -439,16 +493,16 @@ pub fn xct_shl_k(a: Val, k: i64) -> Val {
         xct_mk(xct_s(a), 65535, 0, None, None, xct_rs(a), None)
     } else {
         let hz_nn = (if al_truthy(&(xct_hz(a))) { (xct_rs(a).is_none() && xct_so(a).is_none()) } else { None });
-        let fx_nn = if al_truthy(&(xct_nn(a))) {
-            if al_truthy(&(xct_fx(a))) {
-                ((k <= 3) && (xct_rs(a).is_none() && xct_so(a).is_none()))
+        let fx_nn = if (k <= 3) {
+            if al_truthy(&(xct_nn(a))) {
+                (if al_truthy(&(xct_fx(a))) { (xct_rs(a).is_none() && xct_so(a).is_none()) } else { None })
             } else {
                 None
             }
         } else {
             None
         };
-        let r = xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, hz_nn, xct_rs(a), None);
+        let r = xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, (if al_truthy(&(hz_nn)) { hz_nn } else { (if al_truthy(&(fx_nn)) { xct_sm(a) } else { None }) }), xct_rs(a), None);
         if (al_truthy(&(hz_nn)) || al_truthy(&(fx_nn))) {
             xct_with_nn(r)
         } else {
@@ -721,6 +775,12 @@ pub fn xct_meta_load_p(c: XaiCfgMap, base: Val, objrel: Val) -> bool {
     } else {
         None
     }
+}
+
+/// Tag a metadata load as non-negative, and as a fixnum length word (`xct-sm`) when reading a length/capacity word
+/// (objrel >= 8).
+pub fn xct_meta_av(v: Val, objrel: Val) -> Val {
+    xct_with_nn((if (numberp(objrel) && (objrel >= 8)) { map_put(map_put(v, 4, true), 10, true) } else { v }))
 }
 
 /// Region ids of a base value; a non-pointer base is unattributed.
@@ -2134,7 +2194,7 @@ pub fn xct_eval_load(c: XaiCfgMap, op: String, dsts: Vec<Val>, args: Vec<Val>) -
         } else {
             xct_fld_load(c2, xct_base_ids(base), orel, 8)
         };
-        xct_def_dsts(c2, dsts, (if (!fv.is_none()) { fv } else { (if ((!al_truthy(&(indexed))) && al_truthy(&(xct_meta_load_p(c2, base, orel)))) { xct_with_nn(v) } else { v }) }))
+        xct_def_dsts(c2, dsts, (if (!fv.is_none()) { fv } else { (if ((!al_truthy(&(indexed))) && al_truthy(&(xct_meta_load_p(c2, base, orel)))) { xct_meta_av(v, orel) } else { v }) }))
     }
 }
 
@@ -2148,10 +2208,15 @@ pub fn xct_idx_nn_p(c: XaiCfgMap, x: Val, idx: Val) -> bool {
     let vn = xct_vn(c, x);
     al_or(
         xct_nn(idx),
-        || (
-            (symbolp(x) && ((!x.is_none()) && c.get("facts").contains_key(x.to_string()))) ||
-            ((!vn.is_none()) && c.get("facts").contains_key(vn))
-        )
+        || if (symbolp(x) && (!x.is_none()) && c.get("facts").contains_key(x.to_string())) {
+            true
+        } else {
+            if (!vn.is_none()) {
+                (if c.get("facts").contains_key(vn) { true } else { xct_off_nn_p(c, vn) })
+            } else {
+                None
+            }
+        }
     )
 }
 
@@ -2242,6 +2307,53 @@ pub fn xct_add_nn(c: XaiCfgMap, xa: Val, a: Val, xb: Val, b: Val) -> Val {
     }
 }
 
+/// Record dst = x + k (k negated for sub, offsets of offsets folded) for a constant k as the identity "root@+k", with
+/// "o:root@+k" -> (root . k), so recomputed offsets of one SSA value share facts (both sides wrap identically).
+pub fn xct_off_alias(c: XaiCfgMap, dst: String, x: Val, y: Val, sub_p: bool) -> XaiCfgMap {
+    let k = xct_imm(y);
+    let vn = xct_vn(c, x);
+    let o = (if vn.is_none() { None } else { c.get("loc").get(concat("o:", vn)) });
+    let k2 = if k.is_none() {
+        0
+    } else {
+        al_wrap(((if o.is_none() { 0 } else { tail(o) }) + (if al_truthy(&(sub_p)) { al_wrap((0 - k)) } else { k })))
+    };
+    if (k.is_none() || vn.is_none() || (k2 > 4294967296) || (k2 < -4294967296)) {
+        c
+    } else if (k2 == 0) {
+        xct_loc_alias(c, dst, (if o.is_none() { vn } else { head(o) }))
+    } else {
+        let root = (if o.is_none() { vn } else { head(o) });
+        let nv = concat(root, "@+", k2.to_string());
+        let c1 = xct_loc_alias(c, dst, nv);
+        map_put(c1, "loc", map_put(c1.get("loc"), concat("o:", nv), cons(root, k2)))
+    }
+}
+
+/// True when identity vn = root + k lies between two offsets of root proven non-negative, root + lo and root + hi with
+/// lo <= k <= hi: a = root + lo and a + (hi - lo) are both in [0, 2^63) with hi - lo < 2^33, so a + (k - lo) is too.
+pub fn xct_off_nn_p(c: XaiCfgMap, vn: String) -> bool {
+    let loc = c.get("loc");
+    let o = loc.get(concat("o:", vn));
+    let root = (if o.is_none() { vn } else { head(o) });
+    let k = (if o.is_none() { 0 } else { tail(o) });
+    let lh = xav_list_fold(
+        (|acc: Vec<Val>, fk: String| -> Vec<Val> {
+            let fv = al_map_get_or(loc, fk, fk);
+            let fo = loc.get(concat("o:", fv));
+            let kk = (if (!fo.is_none()) { (if (head(fo) == root) { tail(fo) } else { None }) } else { (if (fv == root) { 0 } else { None }) });
+            if kk.is_none() {
+                acc
+            } else {
+                vec![al_or(head(acc), || (kk <= k)), al_or(nth(1, acc), || (kk >= k))]
+            }
+        }),
+        vec![None, None],
+        map_keys(c.get("facts"))
+    );
+    (if al_truthy(&(head(lh))) { nth(1, lh) } else { None })
+}
+
 /// Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
 pub fn xct_eval_binop(c: XaiCfgMap, op: String, dst: String, args: Vec<Val>) -> Val {
     let a = xct_opnd(c, nth(0, args));
@@ -2249,9 +2361,9 @@ pub fn xct_eval_binop(c: XaiCfgMap, op: String, dst: String, args: Vec<Val>) -> 
     if (!(al_truthy(&(xct_all_p(vec![a, b]))))) {
         c
     } else if ((op == "l.add") || (op == "l.ptr.add")) {
-        xct_def(c, dst, xct_add_nn(c, nth(0, args), a, nth(1, args), b))
+        xct_def(xct_off_alias(c, dst, nth(0, args), nth(1, args), None), dst, xct_add_nn(c, nth(0, args), a, nth(1, args), b))
     } else if (op == "l.sub") {
-        xct_def(c, dst, xct_addsub(a, b, true))
+        xct_def(xct_off_alias(c, dst, nth(0, args), nth(1, args), true), dst, xct_addsub(a, b, true))
     } else if (op == "l.mul") {
         xct_def(c, dst, xct_mul(a, b))
     } else if (op == "l.and") {
@@ -2782,7 +2894,22 @@ pub fn xct_edge(c: XaiCfgMap, bname: String, argforms: Vec<Val>, extra: Vec<Val>
     } else if (!(xav_list_len(avs) == xav_list_len(al_at(b, 1)))) {
         xct_viol(c, concat(xct_where(c), ": block argument count mismatch for ", bname))
     } else {
-        let c1 = xct_bind_params(xct_edge_facts(c, bname, extra), al_at(b, 1), avs);
+        let ps = xav_list_fold(
+            (|acc: XctAmap, p| -> XctAmap {
+                map_put(acc, p, true)
+            }),
+            HashMap::new(),
+            al_at(b, 1)
+        );
+        let cx = map_put(c, "facts", xav_list_fold(
+            (|acc: XctAmap, n| -> XctAmap {
+                map_put(acc, n, true)
+            }),
+            c.get("facts"),
+            extra
+        ));
+        let nn = xct_param_nn(cx, al_at(b, 1), argforms, avs, None);
+        let c1 = xct_bind_params(xct_edge_facts(c, bname, append(extra, nn), ps), al_at(b, 1), avs);
         let reach = c1.get("reach");
         if reach.contains_key(bname) {
             c1
@@ -2792,14 +2919,35 @@ pub fn xct_edge(c: XaiCfgMap, bname: String, argforms: Vec<Val>, extra: Vec<Val>
     }
 }
 
-/// Flow the current block's non-negativity facts plus the edge's extra facts into target bname: the target's entry
-/// facts are the intersection over all incoming edges (absent = not yet reached).
-pub fn xct_edge_facts(c: XaiCfgMap, bname: String, extra: Vec<Val>) -> XaiCfgMap {
+/// Target parameters whose edge argument is proven non-negative (by value, fact or bracketing offsets).
+pub fn xct_param_nn(c: XaiCfgMap, ps: Vec<Val>, args: Vec<Val>, avs: Vec<Val>, acc: Vec<Val>) -> Vec<Val> {
+    if (ps.is_none() || args.is_none()) {
+        acc
+    } else {
+        xct_param_nn(c, tail(ps), tail(args), tail(avs), (if al_truthy(&(xct_idx_nn_p(c, head(args), head(avs)))) { cons(head(ps), acc) } else { acc }))
+    }
+}
+
+/// Flow the current block's non-negativity facts, minus facts about the target's parameters ps (they are rebound), plus
+/// the edge's extra facts into target bname: the target's entry facts are the intersection over all incoming edges
+/// (absent = not yet reached).
+pub fn xct_edge_facts(c: XaiCfgMap, bname: String, extra: Vec<Val>, ps: XctAmap) -> XaiCfgMap {
+    let kept = xav_list_fold(
+        (|acc: XctAmap, k: String| -> XctAmap {
+            if al_truthy(&(xct_fact_redef_p(ps, k))) {
+                acc
+            } else {
+                map_put(acc, k, true)
+            }
+        }),
+        HashMap::new(),
+        map_keys(c.get("facts"))
+    );
     let out = xav_list_fold(
         (|acc: XctAmap, n| -> XctAmap {
             map_put(acc, n, true)
         }),
-        c.get("facts"),
+        kept,
         extra
     );
     let old = c.get("bfacts").get(bname);
@@ -2905,7 +3053,8 @@ pub fn xct_eval_br(c: XaiCfgMap, args: Vec<Val>) -> XaiCfgMap {
 
 /// Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
 /// non-negative on the edge where the comparison holds; a signed x < K or x <= K (or the failing edge of x >= K or
-/// x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`; the true edge
+/// x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`, and the other
+/// edge (x >= K or x > K with K >= 0) proves x non-negative; the true edge
 /// of a tag test t == 0 with t = (l.and x (i 7)) in the same block records "t0:x" (x is a tagged fixnum word there).
 pub fn xct_br_facts(c: XaiCfgMap, cond_x: Val) -> (Vec<Val>, Vec<Val>) {
     let d = if (symbolp(cond_x) && (!cond_x.is_none()) && c.get("bdefs").contains_key(cond_x.to_string())) {
@@ -2941,9 +3090,9 @@ pub fn xct_br_facts(c: XaiCfgMap, cond_x: Val) -> (Vec<Val>, Vec<Val>) {
             (xct_rs(nth(2, d))).is_none())) {
             cons(None, None)
         } else if ((head(d) == "lt") || (head(d) == "le")) {
-            cons(both("ub:"), None)
+            cons(both("ub:"), both(""))
         } else if ((head(d) == "ge") || (head(d) == "gt")) {
-            cons(None, both("ub:"))
+            cons(both(""), both("ub:"))
         } else {
             cons(None, None)
         }
@@ -3036,8 +3185,28 @@ pub fn xct_eval_term(c: XaiCfgMap, term: Val) -> XaiCfgMap {
     }
 }
 
-/// Evaluate one block: instructions in order with a fresh block-local identity map and the entry facts minus facts
-/// about values the block redefines, then the terminator.
+/// True when fact key k ("x", "ub:x", "t0:x", optionally with an "@+k" offset) is about a value defs redefines.
+pub fn xct_fact_redef_p(defs: XctAmap, k: String) -> bool {
+    let k1 = if (al_truthy(&(xav_str_starts_with_p(k, "ub:"))) || al_truthy(&(xav_str_starts_with_p(k, "t0:")))) {
+        (&k[3..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        k
+    };
+    let at_i = string_find(k1, "@+", 0);
+    (
+        defs.contains_key(k) ||
+        (
+            defs.contains_key(k1) ||
+            (
+                (at_i >= 0) &&
+                defs.contains_key((&k1[0..at_i] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+            )
+        )
+    )
+}
+
+/// Evaluate one block: instructions in order with the entry facts minus facts about values the block redefines
+/// (including "x@+k" offsets of them), then the terminator. Identities are SSA facts, so they persist across blocks.
 pub fn xct_run_block(c: XaiCfgMap, b: Val) -> XaiCfgMap {
     let defs = xav_list_fold(
         (|acc: XctAmap, ins| -> XctAmap {
@@ -3055,9 +3224,7 @@ pub fn xct_run_block(c: XaiCfgMap, b: Val) -> XaiCfgMap {
     let inf = al_map_get_or(c.get("bfacts"), al_at(b, 0), HashMap::new());
     let facts = xav_list_fold(
         (|acc: XctAmap, k: String| -> XctAmap {
-            if (defs.contains_key(k) ||
-                ((al_truthy(&(xav_str_starts_with_p(k, "ub:"))) || al_truthy(&(xav_str_starts_with_p(k, "t0:")))) &&
-                    defs.contains_key((&k[3..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))) {
+            if al_truthy(&(xct_fact_redef_p(defs, k))) {
                 acc
             } else {
                 map_put(acc, k, true)
@@ -3066,7 +3233,7 @@ pub fn xct_run_block(c: XaiCfgMap, b: Val) -> XaiCfgMap {
         HashMap::new(),
         map_keys(inf)
     );
-    let c1 = map_put(map_put(map_put(map_put(map_put(c, "blk", al_at(b, 0)), "loc", HashMap::new()), "bdefs", defs), "facts", facts), "cdefs", HashMap::new());
+    let c1 = map_put(map_put(map_put(map_put(c, "blk", al_at(b, 0)), "bdefs", defs), "facts", facts), "cdefs", HashMap::new());
     xct_eval_term(xav_list_fold(
         (|acc: XaiCfgMap, ins| -> XaiCfgMap {
             xct_eval_inst(acc, ins)

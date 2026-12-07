@@ -18,7 +18,7 @@
 ;; Build a normalized abstract value: a fully known value is always public.
 (def xct-mk (s (kz i64) (ko i64) hz fx rs so)
   (let ((full (and hz (fx= (fxor kz ko) 65535))))
-    (vec (if full nil s) kz ko hz (if full t fx) rs so hz nil nil)))
+    (vec (if full nil s) kz ko hz (if full t fx) rs so hz nil nil nil nil)))
 
 ;; Secret flag of an abstract value.
 (def xct-s (v) (at v 0))
@@ -49,6 +49,13 @@
 
 ;; Possible exact byte lengths of the string v points to, when v is a tagged string pointer (object position 2).
 (def xct-ln (v) (if (equal (xct-po v) 2) (at v 9) nil))
+
+;; True for an object length/capacity word: it counts elements of an allocated object, so it is below 2^57 (no
+;; virtual address space holds 2^57 bytes) and shifting it left by at most 3 stays a non-negative fixnum.
+(def xct-sm (v) (at v 10))
+
+;; Known signed lower bound of a non-negative fixnum scalar (Level B `xcb-sgn-refine`), or nil.
+(def xct-lb (v) (at v 11))
 
 ;; Copy v with length set ln.
 (def xct-with-ln (v ln) (put v 9 ln))
@@ -142,8 +149,10 @@
             (rs2 (if (and (not so-eq) (or (not (null so-a)) (not (null so-b)))) (xct-rs-add-unk rs) rs))
             (r (xct-mk (or (xct-s a) (xct-s b)) (fxand (xct-kz a) (xct-kz b)) (fxand (xct-ko a) (xct-ko b))
                        (and (xct-hz a) (xct-hz b)) (and (xct-fx a) (xct-fx b)) rs2 (if so-eq so-a nil))))
-       (xct-with-ln (xct-with-po (if (and (xct-nn a) (xct-nn b)) (xct-with-nn r) r) (xct-po-join (xct-po a) (xct-po b)))
-                    (xct-ln-join (xct-ln a) (xct-ln b)))))))
+       (put (put (xct-with-ln (xct-with-po (if (and (xct-nn a) (xct-nn b)) (xct-with-nn r) r) (xct-po-join (xct-po a) (xct-po b)))
+                              (xct-ln-join (xct-ln a) (xct-ln b)))
+                 10 (and (xct-sm a) (xct-sm b)))
+            11 (if (and (numberp (xct-lb a)) (numberp (xct-lb b))) (if (fx< (xct-lb a) (xct-lb b)) (xct-lb a) (xct-lb b)) nil))))))
 
 ;; Lower bound of an object position (nil when unknown).
 (def xct-po-lb (p) (cond ((null p) nil) ((pairp p) (car p)) (t p)))
@@ -181,7 +190,8 @@
     "_"
     (cat (if (xct-s v) "S" "P") (str (xct-kz v)) "/" (str (xct-ko v)) (if (xct-hz v) "h" "") (if (xct-fx v) "f" "")
          (xct-rs-ser (xct-rs v)) (if (null (xct-so v)) "" (cat "@" (str (xct-so v)))) (if (xct-nn v) "n" "")
-         (if (null (xct-po v)) "" (cat "p" (str (xct-po v)))) (if (null (xct-ln v)) "" (cat "l" (str (map-keys (xct-ln v))))))))
+         (if (null (xct-po v)) "" (cat "p" (str (xct-po v)))) (if (null (xct-ln v)) "" (cat "l" (str (map-keys (xct-ln v)))))
+         (if (xct-sm v) "q" "") (if (null (xct-lb v)) "" (cat "b" (str (xct-lb v)))))))
 
 ;; True when two abstract values are identical.
 (def xct-same-p (a b) -> bool (equal (xct-ser a) (xct-ser b)))
@@ -223,15 +233,28 @@
                (t nil)))
          (rs (xct-rs-union (xct-rs a) (xct-rs b)))
          (rs2 (if (and (null so) (or (not (null (xct-so a))) (not (null (xct-so b))))) (xct-rs-add-unk rs) rs)))
-    (xct-with-po
+    (xct-lb-sub a b sub-p
+     (xct-with-po
       (cond
         ((and (xct-known-p a) (xct-known-p b))
          (xct-with-rs (xct-const (if sub-p (- (xct-ko a) (xct-ko b)) (+ (xct-ko a) (xct-ko b)))) rs2 so))
         ((and (xct-known-p b) (fx= (xct-ko b) 0) (not (xct-s b)) (null (xct-rs b)) (null (xct-so b))) a)
         ((and (not sub-p) (xct-known-p a) (fx= (xct-ko a) 0) (not (xct-s a)) (null (xct-rs a)) (null (xct-so a))) b)
-        ((and (not sub-p) (xct-hz a) (xct-hz b)) (xct-with-nn (xct-mk (or (xct-s a) (xct-s b)) (fxand (fxxor r m) m) r nil nil rs2 so)))
+        ((and (not sub-p) (or (and (xct-hz a) (xct-hz b)) (xct-nfx-k-p a b) (xct-nfx-k-p b a)))
+         (xct-with-nn (xct-mk (or (xct-s a) (xct-s b)) (fxand (fxxor r m) m) r nil nil rs2 so)))
         (t (xct-mk (or (xct-s a) (xct-s b)) (fxand (fxxor r m) m) r nil nil rs2 so)))
-      (xct-po-addsub a b sub-p))))
+      (xct-po-addsub a b sub-p)))))
+
+;; a - k for a non-negative fixnum a with lower bound lb >= k (k a known constant): the result r is a non-negative
+;; fixnum with lower bound lb - k.
+(def xct-lb-sub (a b (sub-p bool) r)
+  (if (and sub-p (xct-nfx-k-p a b) (numberp (xct-lb a)) (fx>= (xct-lb a) (xct-ko b)))
+    (put (xct-with-nn (put r 4 t)) 11 (fx- (xct-lb a) (xct-ko b)))
+    r))
+
+;; True when a is a non-negative fixnum scalar and b a known constant in [0, 2^16): a + b < 2^61 stays non-negative.
+(def xct-nfx-k-p (a b) -> bool
+  (and (xct-nn a) (xct-fx a) (null (xct-rs a)) (null (xct-so a)) (xct-known-p b) (null (xct-rs b)) (null (xct-so b))))
 
 ;; Multiplication: trailing known-zero bits add up.
 (def xct-mul (a b)
@@ -251,7 +274,7 @@
     (t (xct-tz v (fx+ i 1)))))
 
 ;; Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum;
-;; 0 <= a < 2^60 shifted by k <= 3 stays in [0, 2^63), non-negative).
+;; 0 <= a < 2^60 shifted by k <= 3 stays in [0, 2^63), non-negative, and a length word below 2^57 stays a fixnum).
 (def xct-shl-k (a (k i64))
   (cond
     ((fx<= k 0) a)
@@ -261,7 +284,7 @@
      (let* ((hz-nn (and (xct-hz a) (null (xct-rs a)) (null (xct-so a))))
             (fx-nn (and (fx<= k 3) (xct-nn a) (xct-fx a) (null (xct-rs a)) (null (xct-so a))))
             (r (xct-mk (xct-s a) (fxand (fxor (fxshl (xct-kz a) k) (xct-lomask k)) 65535)
-                       (fxand (fxshl (xct-ko a) k) 65535) nil hz-nn (xct-rs a) nil)))
+                       (fxand (fxshl (xct-ko a) k) 65535) nil (or hz-nn (and fx-nn (xct-sm a))) (xct-rs a) nil)))
        (if (or hz-nn fx-nn) (xct-with-nn r) r)))))
 
 ;; Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
@@ -416,9 +439,10 @@
                          (let ((k (at (xct-rg-get c id) 3))) (and (xct-meta-kind-p k) (fx< objrel (xct-meta-end k)))))
                        (map-keys (xct-rs base)))))
 
-;; Tag a metadata load as non-negative, and as a fixnum when reading a length/capacity word (objrel >= 8).
+;; Tag a metadata load as non-negative, and as a fixnum length word (`xct-sm`) when reading a length/capacity word
+;; (objrel >= 8).
 (def xct-meta-av (v objrel)
-  (xct-with-nn (if (and (numberp objrel) (fx>= objrel 8)) (put v 4 t) v)))
+  (xct-with-nn (if (and (numberp objrel) (fx>= objrel 8)) (put (put v 4 t) 10 t) v)))
 
 ;; Region ids of a base value; a non-pointer base is unattributed.
 (def xct-base-ids (base) -> xai-str-list
@@ -1252,7 +1276,7 @@
   (let ((vn (xct-vn c x)))
     (or (xct-nn idx)
         (and (symbolp x) (not (null x)) (has (get c "facts") (str x)))
-        (and (not (null vn)) (has (get c "facts") vn)))))
+        (and (not (null vn)) (or (has (get c "facts") vn) (xct-off-nn-p c vn))))))
 
 ;; Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants.
 (def xct-eval-store ((c xai-cfg-map) (op str) (args list))
@@ -1310,14 +1334,45 @@
       (xct-with-nn r)
       r)))
 
+;; Record dst = x + k (k negated for sub, offsets of offsets folded) for a constant k as the identity "root@+k", with
+;; "o:root@+k" -> (root . k), so recomputed offsets of one SSA value share facts (both sides wrap identically).
+(def xct-off-alias ((c xai-cfg-map) (dst str) x y (sub-p bool)) -> xai-cfg-map
+  (let* ((k (xct-imm y))
+         (vn (xct-vn c x))
+         (o (if (null vn) nil (get (get c "loc") (cat "o:" vn))))
+         (k2 (if (null k) 0 (fx+ (if (null o) 0 (cdr o)) (if sub-p (fx- 0 k) k)))))
+    (cond
+      ((or (null k) (null vn) (fx> k2 4294967296) (fx< k2 -4294967296)) c)
+      ((fx= k2 0) (xct-loc-alias c dst (if (null o) vn (car o))))
+      (t (let* ((root (if (null o) vn (car o)))
+                (nv (cat root "@+" (str k2)))
+                (c1 (xct-loc-alias c dst nv)))
+           (put c1 "loc" (put (get c1 "loc") (cat "o:" nv) (cons root k2))))))))
+
+;; True when identity vn = root + k lies between two offsets of root proven non-negative, root + lo and root + hi with
+;; lo <= k <= hi: a = root + lo and a + (hi - lo) are both in [0, 2^63) with hi - lo < 2^33, so a + (k - lo) is too.
+(def xct-off-nn-p ((c xai-cfg-map) (vn str)) -> bool
+  (let* ((loc (get c "loc"))
+         (o (get loc (cat "o:" vn)))
+         (root (if (null o) vn (car o)))
+         (k (if (null o) 0 (cdr o)))
+         (lh (xav-list-fold (lambda ((acc list) (fk str)) -> list
+                              (let* ((fv (get-or loc fk fk))
+                                     (fo (get loc (cat "o:" fv)))
+                                     (kk (cond ((not (null fo)) (if (equal (car fo) root) (cdr fo) nil)) ((equal fv root) 0) (t nil))))
+                                (if (null kk) acc (list (or (car acc) (fx<= kk k)) (or (nth 1 acc) (fx>= kk k))))))
+                            (list nil nil) (map-keys (get c "facts")))))
+    (and (car lh) (nth 1 lh))))
+
 ;; Binary arithmetic/logic transfer (add, sub, mul, and, or, xor; divisions and dynamic rotr32 counts are sinks on secrets).
 (def xct-eval-binop ((c xai-cfg-map) (op str) (dst str) (args list))
   (let ((a (xct-opnd c (nth 0 args)))
         (b (xct-opnd c (nth 1 args))))
     (cond
       ((not (xct-all-p (list a b))) c)
-      ((or (equal op "l.add") (equal op "l.ptr.add")) (xct-def c dst (xct-add-nn c (nth 0 args) a (nth 1 args) b)))
-      ((equal op "l.sub") (xct-def c dst (xct-addsub a b t)))
+      ((or (equal op "l.add") (equal op "l.ptr.add"))
+       (xct-def (xct-off-alias c dst (nth 0 args) (nth 1 args) nil) dst (xct-add-nn c (nth 0 args) a (nth 1 args) b)))
+      ((equal op "l.sub") (xct-def (xct-off-alias c dst (nth 0 args) (nth 1 args) t) dst (xct-addsub a b t)))
       ((equal op "l.mul") (xct-def c dst (xct-mul a b)))
       ((equal op "l.and")
        (xct-def (if (and (symbolp (nth 0 args)) (not (null (nth 0 args))) (xct-known-p b) (fx= (xct-ko b) 7))
@@ -1560,14 +1615,26 @@
       ((not (fx= (xav-list-len avs) (xav-list-len (at b 1))))
        (xct-viol c (cat (xct-where c) ": block argument count mismatch for " bname)))
       (t
-       (let* ((c1 (xct-bind-params (xct-edge-facts c bname extra) (at b 1) avs))
+       (let* ((ps (xav-list-fold (lambda ((acc xct-amap) p) -> xct-amap (put acc p t)) (map) (at b 1)))
+              (cx (put c "facts" (xav-list-fold (lambda ((acc xct-amap) n) -> xct-amap (put acc n t)) (get c "facts") extra)))
+              (nn (xct-param-nn cx (at b 1) argforms avs nil))
+              (c1 (xct-bind-params (xct-edge-facts c bname (append extra nn) ps) (at b 1) avs))
               (reach (get c1 "reach")))
          (if (has reach bname) c1 (put (put c1 "reach" (put reach bname t)) "chg" t)))))))
 
-;; Flow the current block's non-negativity facts plus the edge's extra facts into target bname: the target's entry
-;; facts are the intersection over all incoming edges (absent = not yet reached).
-(def xct-edge-facts ((c xai-cfg-map) (bname str) (extra list)) -> xai-cfg-map
-  (let* ((out (xav-list-fold (lambda ((acc xct-amap) n) -> xct-amap (put acc n t)) (get c "facts") extra))
+;; Target parameters whose edge argument is proven non-negative (by value, fact or bracketing offsets).
+(def xct-param-nn ((c xai-cfg-map) (ps list) (args list) (avs list) (acc list)) -> list
+  (if (or (null ps) (null args))
+    acc
+    (xct-param-nn c (cdr ps) (cdr args) (cdr avs) (if (xct-idx-nn-p c (car args) (car avs)) (cons (car ps) acc) acc))))
+
+;; Flow the current block's non-negativity facts, minus facts about the target's parameters ps (they are rebound), plus
+;; the edge's extra facts into target bname: the target's entry facts are the intersection over all incoming edges
+;; (absent = not yet reached).
+(def xct-edge-facts ((c xai-cfg-map) (bname str) (extra list) (ps xct-amap)) -> xai-cfg-map
+  (let* ((kept (xav-list-fold (lambda ((acc xct-amap) (k str)) -> xct-amap (if (xct-fact-redef-p ps k) acc (put acc k t)))
+                              (map) (map-keys (get c "facts"))))
+         (out (xav-list-fold (lambda ((acc xct-amap) n) -> xct-amap (put acc n t)) kept extra))
          (old (get (get c "bfacts") bname))
          (nf (if (null old) out (xav-list-fold (lambda ((acc xct-amap) k) -> xct-amap (if (has out k) (put acc k t) acc)) (map) (map-keys old)))))
     (if (and (not (null old)) (fx= (xav-list-len (map-keys old)) (xav-list-len (map-keys nf))))
@@ -1612,7 +1679,8 @@
 
 ;; Facts a br on a compare establishes: (then-names . else-names). x <u n or x <=u n with n non-negative proves x
 ;; non-negative on the edge where the comparison holds; a signed x < K or x <= K (or the failing edge of x >= K or
-;; x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`; the true edge
+;; x > K) against a known constant K below 2^16 records "ub:x", an upper bound used by `xct-add-nn`, and the other
+;; edge (x >= K or x > K with K >= 0) proves x non-negative; the true edge
 ;; of a tag test t == 0 with t = (l.and x (i 7)) in the same block records "t0:x" (x is a tagged fixnum word there).
 (def xct-br-facts ((c xai-cfg-map) cond-x) -> (pair list list)
   (let ((d (if (and (symbolp cond-x) (not (null cond-x)) (has (get c "bdefs") (str cond-x))) (get (get c "cdefs") (str cond-x)) nil)))
@@ -1632,8 +1700,8 @@
           ((or (equal (car d) "uge") (equal (car d) "ugt")) (cons nil (funcall both "")))
           ((not (and (or (xct-known-p (nth 2 d)) (xct-hz (nth 2 d))) (not (xct-s (nth 2 d))) (null (xct-rs (nth 2 d)))))
            (cons nil nil))
-          ((or (equal (car d) "lt") (equal (car d) "le")) (cons (funcall both "ub:") nil))
-          ((or (equal (car d) "ge") (equal (car d) "gt")) (cons nil (funcall both "ub:")))
+          ((or (equal (car d) "lt") (equal (car d) "le")) (cons (funcall both "ub:") (funcall both "")))
+          ((or (equal (car d) "ge") (equal (car d) "gt")) (cons (funcall both "") (funcall both "ub:")))
           (t (cons nil nil)))))))
 
 ;; switch terminator: a secret scrutinee is a sink (jump table index); every arm is reachable.
@@ -1676,20 +1744,25 @@
       ((equal op "unreachable") c)
       (t (xct-viol c (cat (xct-where c) ": unmodeled terminator " op " (fail closed)"))))))
 
-;; Evaluate one block: instructions in order with a fresh block-local identity map and the entry facts minus facts
-;; about values the block redefines, then the terminator.
+;; True when fact key k ("x", "ub:x", "t0:x", optionally with an "@+k" offset) is about a value defs redefines.
+(def xct-fact-redef-p ((defs xct-amap) (k str)) -> bool
+  (let* ((k1 (if (or (xav-str-starts-with-p k "ub:") (xav-str-starts-with-p k "t0:")) (sub k 3 (len k)) k))
+         (at-i (string-find k1 "@+" 0)))
+    (or (has defs k) (has defs k1) (and (fx>= at-i 0) (has defs (sub k1 0 at-i))))))
+
+;; Evaluate one block: instructions in order with the entry facts minus facts about values the block redefines
+;; (including "x@+k" offsets of them), then the terminator. Identities are SSA facts, so they persist across blocks.
 (def xct-run-block ((c xai-cfg-map) b) -> xai-cfg-map
   (let* ((defs (xav-list-fold (lambda ((acc xct-amap) ins) -> xct-amap
                                 (xav-list-fold (lambda ((a2 xct-amap) d) -> xct-amap (put a2 (car d) t)) acc (nth 0 ins)))
                               (map) (at b 2)))
          (inf (get-or (get c "bfacts") (at b 0) (map)))
          (facts (xav-list-fold (lambda ((acc xct-amap) (k str)) -> xct-amap
-                                 (if (or (has defs k) (and (or (xav-str-starts-with-p k "ub:") (xav-str-starts-with-p k "t0:"))
-                                                           (has defs (sub k 3 (len k)))))
+                                 (if (xct-fact-redef-p defs k)
                                    acc
                                    (put acc k t)))
                                (map) (map-keys inf)))
-         (c1 (put (put (put (put (put c "blk" (at b 0)) "loc" (map)) "bdefs" defs) "facts" facts) "cdefs" (map))))
+         (c1 (put (put (put (put c "blk" (at b 0)) "bdefs" defs) "facts" facts) "cdefs" (map))))
     (xct-eval-term (xav-list-fold (lambda ((acc xai-cfg-map) ins) -> xai-cfg-map (xct-eval-inst acc ins)) c1 (at b 2))
                    (at b 3))))
 

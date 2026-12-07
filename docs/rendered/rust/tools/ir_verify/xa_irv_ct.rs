@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 123 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 128 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -403,7 +403,7 @@ pub fn xcb_load(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, signe
         let (s, fx) = xct_rg_read_word(c1, xct_base_ids(base), orel, (if (ix < 0) { w } else { 0 }));
         let v = xcb_loaded_av(s, fx, w, signed_p, xcb_raw_regions_p(c1, base));
         let fv = (if (ix < 0) { xct_fld_load(c1, xct_base_ids(base), orel, w) } else { None });
-        (c1, (if (!fv.is_none()) { fv } else { (if ((ix < 0) && al_truthy(&(xct_meta_load_p(c1, base, orel)))) { xct_with_nn(v) } else { v }) }))
+        (c1, (if (!fv.is_none()) { fv } else { (if ((ix < 0) && al_truthy(&(xct_meta_load_p(c1, base, orel)))) { xct_meta_av(v, orel) } else { v }) }))
     }
 }
 
@@ -624,15 +624,78 @@ pub fn xcb_step_alu(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (c, xcb_set_flags(xcb_set_vn(st, d, xct_const(0), xcb_fresh(idx)), None, vec!["eq"]), 0, None)
     } else {
         let (r0, src) = xcb_alu(op, a, b);
-        let r = (if (op == 11) { xcb_so_imm(r0, a, nth(2, ins)) } else { (if (op == 12) { xcb_so_imm(r0, a, al_wrap((0 - nth(2, ins)))) } else { r0 }) });
+        let k = (if (op == 11) { nth(2, ins) } else { (if (op == 12) { al_wrap((0 - nth(2, ins))) } else { None }) });
+        let r = (if k.is_none() { r0 } else { xcb_so_imm(xcb_imm_add(a, k), a, k) });
         let fs = if (op == 37) {
             al_or(al_at(xcb_flags(st), 0), || al_or(xct_s(a), || xct_s(b)))
         } else {
             al_or(xct_s(a), || xct_s(b))
         };
-        let st2 = xcb_set_flags(xcb_set_vn(st, d, r, xcb_fresh(idx)), fs, src);
+        let st2 = xcb_set_flags(xcb_off_vn(xcb_set_vn(st, d, r, xcb_fresh(idx)), xcb_vn(st, d), k, idx), fs, src);
         (c, st2, 0, None)
     }
+}
+
+/// a + k for a constant k (subtracting -k when k is negative, so `xct-lb-sub` applies).
+pub fn xcb_imm_add(a: Val, k: i64) -> Val {
+    if (k < 0) {
+        xct_addsub(a, xct_const(al_wrap((0 - k))), true)
+    } else {
+        xct_addsub(a, xct_const(k), None)
+    }
+}
+
+/// Record that the value number defined at instruction idx is src + k (block-local, for `xcb-sgn-refine`).
+pub fn xcb_off_vn(st: Val, src: Val, k: Val, idx: i64) -> Val {
+    if (src.is_none() || k.is_none()) {
+        st
+    } else {
+        vec![
+            al_at(st, 0),
+            al_at(st, 1),
+            al_at(st, 2),
+            map_put(al_at(st, 3), concat("o", xcb_fresh(idx)), cons(src, k))
+        ]
+    }
+}
+
+/// Refinement of an edge on which the value with number vn is non-negative (sign bit clear): every scalar register
+/// holding it becomes non-negative, and when vn = x - k (k > 0) every register holding x that is a non-negative fixnum
+/// gets lower bound k (x < 2^60, so x - k cannot wrap and x - k >= 0 means x >= k).
+pub fn xcb_sgn_refine(st: Val, vn: Val) -> Val {
+    let o = (al_at(st, 3)).get(concat("o", vn.to_string()));
+    let st1 = xcb_vn_map(st, vn, (|v| {
+        xct_with_nn(v)
+    }));
+    if (pairp(o) && (tail(o) < 0)) {
+        xcb_vn_map(st1, head(o), (|v| {
+            if (al_truthy(&(xct_nn(v))) &&
+                al_truthy(&(xct_fx(v))) &&
+                (xct_lb(v).is_none() || (xct_lb(v) < al_wrap((0 - tail(o)))))) {
+                map_put(v, 11, al_wrap((0 - tail(o))))
+            } else {
+                v
+            }
+        }))
+    } else {
+        st1
+    }
+}
+
+/// Apply f to the value of every scalar register holding value number vn.
+pub fn xcb_vn_map(st: Val, vn: Val, f: Val) -> Val {
+    xav_list_fold(
+        (|acc, r| -> Val {
+            let v = (if (numberp(r) && ((al_at(acc, 3)).get(r) == vn)) { xcb_reg(acc, r) } else { None });
+            if (v.is_none() || (!xct_rs(v).is_none()) || (!xct_so(v).is_none())) {
+                acc
+            } else {
+                xcb_set_vn(acc, r, f(v), vn)
+            }
+        }),
+        st,
+        map_keys(al_at(st, 3))
+    )
 }
 
 /// Constant shifts (shl/shr/sar ri) with the block-local (sar (shl x 3) 3) == x identity.
@@ -686,7 +749,9 @@ pub fn xcb_step_cmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let va = (if (al_truthy(&(cmp_p)) && va0.is_none()) { xcb_fresh(idx) } else { va0 });
     let st1 = (if (al_truthy(&(cmp_p)) && va0.is_none()) { xcb_set_vn(st, nth(1, ins), a, va) } else { st });
     if al_truthy(&(cmp_p)) {
-        (c, xcb_set_flags_xk(st1, s, xcb_cmp_src(a, b, same), cons(va, xct_nn(b)), xcb_small_k(b)), 0, None)
+        (c, xcb_set_flags_xk(st1, s, xcb_cmp_src(a, b, same), cons(va, xcb_bnd(b)), xcb_small_k(b)), 0, None)
+    } else if ((op == 28) && (nth(1, ins) == nth(2, ins)) && (!va0.is_none())) {
+        (c, xcb_set_flags_x(st, s, xcb_logic_src(a), cons(va0, "sgn")), 0, None)
     } else {
         (c, xcb_set_flags(st, s, xcb_logic_src((if al_truthy(&(same)) { a } else { xct_and(a, b) }))), 0, None)
     }
@@ -767,7 +832,7 @@ pub fn xcb_step_mov(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         }, None), 0, None)
     } else if (op == 14) {
         let a = xcb_reg(st, nth(2, ins));
-        (c, xcb_set_vn(st, nth(1, ins), xcb_so_imm(xct_addsub(a, xct_const(nth(3, ins)), None), a, nth(3, ins)), xcb_fresh(idx)), 0, None)
+        (c, xcb_off_vn(xcb_set_vn(st, nth(1, ins), xcb_so_imm(xcb_imm_add(a, nth(3, ins)), a, nth(3, ins)), xcb_fresh(idx)), xcb_vn(st, nth(2, ins)), nth(3, ins), idx), 0, None)
     } else if (op == 148) {
         let ixv0 = xct_shl_k(xcb_reg(st, nth(3, ins)), nth(4, ins));
         let ixv = (if al_truthy(&(xcb_idx_nn_p(st, nth(3, ins)))) { xct_with_nn(ixv0) } else { ixv0 });
@@ -1496,19 +1561,42 @@ pub fn xcb_step_jcc(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
 }
 
 /// (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
-/// fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
+/// edge where x <u n or x <=u n holds plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
 pub fn xcb_edge_states(st: Val, cc: String, fl: Val) -> Val {
+    let sg = (pairp(al_at(fl, 2)) && (tail(al_at(fl, 2)) == "sgn"));
     cons(
-        xcb_ub_refine(xcb_fall_facts(st, cc, fl), fl, ((cc == "ge") || (cc == "g"))),
-        xcb_ub_refine(st, fl, ((cc == "l") || (cc == "le")))
+        xcb_ub_refine(xcb_fall_facts((if (al_truthy(&(sg)) && (cc == "s")) { xcb_sgn_refine(st, head(al_at(fl, 2))) } else { st }), ((cc == "ae") || (cc == "a")), fl), fl, ((cc == "ge") || (cc == "g"))),
+        xcb_ub_refine(xcb_fall_facts((if (al_truthy(&(sg)) && (cc == "ns")) { xcb_sgn_refine(st, head(al_at(fl, 2))) } else { st }), ((cc == "b") || (cc == "be")), fl), fl, ((cc == "l") || (cc == "le")))
     )
 }
 
-/// Fallthrough refinement of jae/jnb (x >=u n not taken: x <u n) and ja (x <=u n): x is non-negative when n is.
-pub fn xcb_fall_facts(st: Val, cc: String, fl: Val) -> Val {
+/// Compare right-operand bound recorded in the flags: 2 for a non-negative fixnum scalar, t for non-negative, else nil.
+pub fn xcb_bnd(b: Val) -> Val {
+    if (al_truthy(&(xct_nn(b))) &&
+        al_truthy(&(xct_fx(b))) &&
+        xct_rs(b).is_none() &&
+        xct_so(b).is_none()) {
+        2
+    } else if al_truthy(&(xct_nn(b))) {
+        true
+    } else {
+        None
+    }
+}
+
+/// Refinement of an edge on which the last compare x <u n or x <=u n holds (holds-p): x is non-negative when n is,
+/// and when n is a non-negative fixnum every scalar register holding x's value number is one too (persisting past labels).
+pub fn xcb_fall_facts(st: Val, holds_p: bool, fl: Val) -> Val {
     let x = al_at(fl, 2);
-    if (pairp(x) && al_truthy(&(tail(x))) && ((cc == "ae") || (cc == "a"))) {
-        vec![al_at(st, 0), al_at(st, 1), al_at(st, 2), map_put(al_at(st, 3), concat("nn", head(x)), true)]
+    if (pairp(x) && (al_eq(tail(x), true) || (tail(x) == 2)) && al_truthy(&(holds_p))) {
+        let st1 = vec![al_at(st, 0), al_at(st, 1), al_at(st, 2), map_put(al_at(st, 3), concat("nn", head(x)), true)];
+        if (tail(x) == 2) {
+            xcb_vn_map(st1, head(x), (|v| {
+                xct_with_nn(map_put(v, 4, true))
+            }))
+        } else {
+            st1
+        }
     } else {
         st
     }

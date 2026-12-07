@@ -341,13 +341,41 @@
     (if (and same (or (fx= op 27) (fx= op 24)))
       (values c (xcb-set-flags (xcb-set-vn st d (xct-const 0) (xcb-fresh idx)) nil (list "eq")) 0 nil)
       (bind (r0 src) (xcb-alu op a b)
-        (let* ((r (cond ((fx= op 11) (xcb-so-imm r0 a (nth 2 ins))) ((fx= op 12) (xcb-so-imm r0 a (fx- 0 (nth 2 ins)))) (t r0)))
+        (let* ((k (cond ((fx= op 11) (nth 2 ins)) ((fx= op 12) (fx- 0 (nth 2 ins))) (t nil)))
+               (r (if (null k) r0 (xcb-so-imm (xcb-imm-add a k) a k)))
                (fs
                  (if (fx= op 37)
                    (or (at (xcb-flags st) 0) (xct-s a) (xct-s b))
                    (or (xct-s a) (xct-s b))))
-               (st2 (xcb-set-flags (xcb-set-vn st d r (xcb-fresh idx)) fs src)))
+               (st2 (xcb-set-flags (xcb-off-vn (xcb-set-vn st d r (xcb-fresh idx)) (xcb-vn st d) k idx) fs src)))
           (values c st2 0 nil))))))
+
+;; a + k for a constant k (subtracting -k when k is negative, so `xct-lb-sub` applies).
+(def xcb-imm-add (a (k i64))
+  (if (fx< k 0) (xct-addsub a (xct-const (fx- 0 k)) t) (xct-addsub a (xct-const k) nil)))
+
+;; Record that the value number defined at instruction idx is src + k (block-local, for `xcb-sgn-refine`).
+(def xcb-off-vn (st src k (idx i64))
+  (if (or (null src) (null k)) st (vec (at st 0) (at st 1) (at st 2) (put (at st 3) (cat "o" (xcb-fresh idx)) (cons src k)))))
+
+;; Refinement of an edge on which the value with number vn is non-negative (sign bit clear): every scalar register
+;; holding it becomes non-negative, and when vn = x - k (k > 0) every register holding x that is a non-negative fixnum
+;; gets lower bound k (x < 2^60, so x - k cannot wrap and x - k >= 0 means x >= k).
+(def xcb-sgn-refine (st vn)
+  (let* ((o (get (at st 3) (cat "o" (str vn))))
+         (st1 (xcb-vn-map st vn (lambda (v) (xct-with-nn v)))))
+    (if (and (pairp o) (fx< (cdr o) 0))
+      (xcb-vn-map st1 (car o) (lambda (v) (if (and (xct-nn v) (xct-fx v) (or (null (xct-lb v)) (fx< (xct-lb v) (fx- 0 (cdr o)))))
+                                             (put v 11 (fx- 0 (cdr o)))
+                                             v)))
+      st1)))
+
+;; Apply f to the value of every scalar register holding value number vn.
+(def xcb-vn-map (st vn f)
+  (xav-list-fold (lambda (acc r) -> any
+                   (let ((v (if (and (numberp r) (equal (get (at acc 3) r) vn)) (xcb-reg acc r) nil)))
+                     (if (or (null v) (not (null (xct-rs v))) (not (null (xct-so v)))) acc (xcb-set-vn acc r (funcall f v) vn))))
+                 st (map-keys (at st 3))))
 
 ;; Constant shifts (shl/shr/sar ri) with the block-local (sar (shl x 3) 3) == x identity.
 (def xcb-step-shift-k ((c xai-cfg-map) st ins (idx i64))
@@ -388,9 +416,11 @@
          (s (or (xct-s a) (xct-s b)))
          (va (if (and cmp-p (null va0)) (xcb-fresh idx) va0))
          (st1 (if (and cmp-p (null va0)) (xcb-set-vn st (nth 1 ins) a va) st)))
-    (if cmp-p
-      (values c (xcb-set-flags-xk st1 s (xcb-cmp-src a b same) (cons va (xct-nn b)) (xcb-small-k b)) 0 nil)
-      (values c (xcb-set-flags st s (xcb-logic-src (if same a (xct-and a b)))) 0 nil))))
+    (cond
+      (cmp-p (values c (xcb-set-flags-xk st1 s (xcb-cmp-src a b same) (cons va (xcb-bnd b)) (xcb-small-k b)) 0 nil))
+      ((and (fx= op 28) (fx= (nth 1 ins) (nth 2 ins)) (not (null va0)))
+       (values c (xcb-set-flags-x st s (xcb-logic-src a) (cons va0 "sgn")) 0 nil))
+      (t (values c (xcb-set-flags st s (xcb-logic-src (if same a (xct-and a b)))) 0 nil)))))
 
 ;; Flag consumers that are constant time: adc/sbb (carry into dst), cmovcc (select), setcc (byte from flags).
 (def xcb-step-flag-use ((c xai-cfg-map) st ins (idx i64))
@@ -438,7 +468,9 @@
                0 nil))
       ((fx= op 14)
        (let ((a (xcb-reg st (nth 2 ins))))
-         (values c (xcb-set-vn st (nth 1 ins) (xcb-so-imm (xct-addsub a (xct-const (nth 3 ins)) nil) a (nth 3 ins)) (xcb-fresh idx)) 0 nil)))
+         (values c (xcb-off-vn (xcb-set-vn st (nth 1 ins) (xcb-so-imm (xcb-imm-add a (nth 3 ins)) a (nth 3 ins)) (xcb-fresh idx))
+                               (xcb-vn st (nth 2 ins)) (nth 3 ins) idx)
+                 0 nil)))
       ((fx= op 148)
        (let* ((ixv0 (xct-shl-k (xcb-reg st (nth 3 ins)) (nth 4 ins)))
               (ixv (if (xcb-idx-nn-p st (nth 3 ins)) (xct-with-nn ixv0) ixv0))
@@ -844,16 +876,27 @@
     (xcb-jcc-out c c1 (xcb-edge-states st cc fl) ins idx dec tgt local)))
 
 ;; (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
-;; fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
+;; edge where x <u n or x <=u n holds plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
 (def xcb-edge-states (st (cc str) fl)
-  (cons (xcb-ub-refine (xcb-fall-facts st cc fl) fl (or (equal cc "ge") (equal cc "g")))
-        (xcb-ub-refine st fl (or (equal cc "l") (equal cc "le")))))
+  (let ((sg (and (pairp (at fl 2)) (equal (cdr (at fl 2)) "sgn"))))
+    (cons (xcb-ub-refine (xcb-fall-facts (if (and sg (equal cc "s")) (xcb-sgn-refine st (car (at fl 2))) st)
+                                         (or (equal cc "ae") (equal cc "a")) fl)
+                         fl (or (equal cc "ge") (equal cc "g")))
+          (xcb-ub-refine (xcb-fall-facts (if (and sg (equal cc "ns")) (xcb-sgn-refine st (car (at fl 2))) st)
+                                         (or (equal cc "b") (equal cc "be")) fl)
+                         fl (or (equal cc "l") (equal cc "le"))))))
 
-;; Fallthrough refinement of jae/jnb (x >=u n not taken: x <u n) and ja (x <=u n): x is non-negative when n is.
-(def xcb-fall-facts (st (cc str) fl)
+;; Compare right-operand bound recorded in the flags: 2 for a non-negative fixnum scalar, t for non-negative, else nil.
+(def xcb-bnd (b)
+  (cond ((and (xct-nn b) (xct-fx b) (null (xct-rs b)) (null (xct-so b))) 2) ((xct-nn b) t) (t nil)))
+
+;; Refinement of an edge on which the last compare x <u n or x <=u n holds (holds-p): x is non-negative when n is,
+;; and when n is a non-negative fixnum every scalar register holding x's value number is one too (persisting past labels).
+(def xcb-fall-facts (st (holds-p bool) fl)
   (let ((x (at fl 2)))
-    (if (and (pairp x) (cdr x) (or (equal cc "ae") (equal cc "a")))
-      (vec (at st 0) (at st 1) (at st 2) (put (at st 3) (cat "nn" (car x)) t))
+    (if (and (pairp x) (or (eq (cdr x) t) (equal (cdr x) 2)) holds-p)
+      (let ((st1 (vec (at st 0) (at st 1) (at st 2) (put (at st 3) (cat "nn" (car x)) t))))
+        (if (equal (cdr x) 2) (xcb-vn-map st1 (car x) (lambda (v) (xct-with-nn (put v 4 t)))) st1))
       st)))
 
 ;; Control result of a conditional jump given its decision and its (fallthrough . taken) edge states.

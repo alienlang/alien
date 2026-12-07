@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 123 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 128 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -359,7 +359,7 @@ def xcb_load(c: XaiCfgMap, st, b: int, ix: int, disp: int, w: int, signed_p: boo
         s, fx = xct_rg_read_word(c1, xct_base_ids(base), orel, (w if (ix < 0) else 0))
         v = xcb_loaded_av(s, fx, w, signed_p, xcb_raw_regions_p(c1, base))
         fv = (xct_fld_load(c1, xct_base_ids(base), orel, w) if (ix < 0) else None)
-        return (c1, (fv if (not (fv is None)) else (xct_with_nn(v) if ((ix < 0) and al_truthy(xct_meta_load_p(c1, base, orel))) else v)))
+        return (c1, (fv if (not (fv is None)) else (xct_meta_av(v, orel) if ((ix < 0) and al_truthy(xct_meta_load_p(c1, base, orel))) else v)))
 
 # The 8-byte aligned stack slot offsets overlapping [off, off + w), in increasing order.
 def xcb_span(off: int, w: int) -> list[Any]:
@@ -542,14 +542,66 @@ def xcb_step_alu(c: XaiCfgMap, st, ins, idx: int):
         return (c, xcb_set_flags(xcb_set_vn(st, d, xct_const(0), xcb_fresh(idx)), None, ["eq"]), 0, None)
     else:
         r0, src = xcb_alu(op, a, b)
-        r = (xcb_so_imm(r0, a, nth(2, ins)) if al_num_eq(op, 11) else (xcb_so_imm(r0, a, al_wrap((0 - nth(2, ins)))) if al_num_eq(op, 12) else r0))
+        k = (nth(2, ins) if al_num_eq(op, 11) else (al_wrap((0 - nth(2, ins))) if al_num_eq(op, 12) else None))
+        r = (r0 if (k is None) else xcb_so_imm(xcb_imm_add(a, k), a, k))
         fs = (
             al_or(al_at(xcb_flags(st), 0), lambda: al_or(xct_s(a), lambda: xct_s(b)))
             if al_num_eq(op, 37)
             else al_or(xct_s(a), lambda: xct_s(b))
         )
-        st2 = xcb_set_flags(xcb_set_vn(st, d, r, xcb_fresh(idx)), fs, src)
+        st2 = xcb_set_flags(xcb_off_vn(xcb_set_vn(st, d, r, xcb_fresh(idx)), xcb_vn(st, d), k, idx), fs, src)
         return (c, st2, 0, None)
+
+# a + k for a constant k (subtracting -k when k is negative, so `xct-lb-sub` applies).
+def xcb_imm_add(a, k: int):
+    if (k < 0):
+        return xct_addsub(a, xct_const(al_wrap((0 - k))), True)
+    else:
+        return xct_addsub(a, xct_const(k), None)
+
+# Record that the value number defined at instruction idx is src + k (block-local, for `xcb-sgn-refine`).
+def xcb_off_vn(st, src, k, idx: int):
+    if ((src is None) or (k is None)):
+        return st
+    else:
+        return [
+            al_at(st, 0),
+            al_at(st, 1),
+            al_at(st, 2),
+            map_put(al_at(st, 3), ("o" + xcb_fresh(idx)), cons(src, k))
+        ]
+
+# Refinement of an edge on which the value with number vn is non-negative (sign bit clear): every scalar register
+# holding it becomes non-negative, and when vn = x - k (k > 0) every register holding x that is a non-negative fixnum
+# gets lower bound k (x < 2^60, so x - k cannot wrap and x - k >= 0 means x >= k).
+def xcb_sgn_refine(st, vn):
+    o = (al_at(st, 3)).get(("o" + str(vn)))
+    st1 = xcb_vn_map(st, vn, (lambda v: xct_with_nn(v)))
+    if (pairp(o) and (tail(o) < 0)):
+        return xcb_vn_map(st1, head(o), (lambda v: (
+            map_put(v, 11, al_wrap((0 - tail(o))))
+            if (al_truthy(xct_nn(v)) and
+                al_truthy(xct_fx(v)) and
+                ((xct_lb(v) is None) or (xct_lb(v) < al_wrap((0 - tail(o))))))
+            else v
+        )))
+    else:
+        return st1
+
+# Apply f to the value of every scalar register holding value number vn.
+def xcb_vn_map(st, vn, f):
+    return xav_list_fold(
+        (lambda acc, r: (
+            lambda v:
+                (
+                    acc
+                    if ((v is None) or (not (xct_rs(v) is None)) or (not (xct_so(v) is None)))
+                    else xcb_set_vn(acc, r, f(v), vn)
+                )
+        )((xcb_reg(acc, r) if (numberp(r) and al_equal((al_at(acc, 3)).get(r), vn)) else None))),
+        st,
+        map_keys(al_at(st, 3))
+    )
 
 # Constant shifts (shl/shr/sar ri) with the block-local (sar (shl x 3) 3) == x identity.
 def xcb_step_shift_k(c: XaiCfgMap, st, ins, idx: int):
@@ -603,7 +655,9 @@ def xcb_step_cmp(c: XaiCfgMap, st, ins, idx: int):
     va = (xcb_fresh(idx) if (al_truthy(cmp_p) and (va0 is None)) else va0)
     st1 = (xcb_set_vn(st, nth(1, ins), a, va) if (al_truthy(cmp_p) and (va0 is None)) else st)
     if al_truthy(cmp_p):
-        return (c, xcb_set_flags_xk(st1, s, xcb_cmp_src(a, b, same), cons(va, xct_nn(b)), xcb_small_k(b)), 0, None)
+        return (c, xcb_set_flags_xk(st1, s, xcb_cmp_src(a, b, same), cons(va, xcb_bnd(b)), xcb_small_k(b)), 0, None)
+    elif (al_num_eq(op, 28) and al_num_eq(nth(1, ins), nth(2, ins)) and (not (va0 is None))):
+        return (c, xcb_set_flags_x(st, s, xcb_logic_src(a), cons(va0, "sgn")), 0, None)
     else:
         return (c, xcb_set_flags(st, s, xcb_logic_src((a if al_truthy(same) else xct_and(a, b)))), 0, None)
 
@@ -677,7 +731,7 @@ def xcb_step_mov(c: XaiCfgMap, st, ins, idx: int):
         ), None), 0, None)
     elif al_num_eq(op, 14):
         a = xcb_reg(st, nth(2, ins))
-        return (c, xcb_set_vn(st, nth(1, ins), xcb_so_imm(xct_addsub(a, xct_const(nth(3, ins)), None), a, nth(3, ins)), xcb_fresh(idx)), 0, None)
+        return (c, xcb_off_vn(xcb_set_vn(st, nth(1, ins), xcb_so_imm(xcb_imm_add(a, nth(3, ins)), a, nth(3, ins)), xcb_fresh(idx)), xcb_vn(st, nth(2, ins)), nth(3, ins), idx), 0, None)
     elif al_num_eq(op, 148):
         ixv0 = xct_shl_k(xcb_reg(st, nth(3, ins)), nth(4, ins))
         ixv = (xct_with_nn(ixv0) if al_truthy(xcb_idx_nn_p(st, nth(3, ins))) else ixv0)
@@ -1307,18 +1361,33 @@ def xcb_step_jcc(c: XaiCfgMap, st, ins, idx: int):
     return xcb_jcc_out(c, c1, xcb_edge_states(st, cc, fl), ins, idx, dec, tgt, local)
 
 # (fallthrough-state . taken-state) of a conditional branch on canonical cc: unsigned non-negativity facts on the
-# fallthrough edge plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
+# edge where x <u n or x <=u n holds plus signed upper bounds (`xcb-ub-refine`) on the edge where x < K or x <= K holds.
 def xcb_edge_states(st, cc: str, fl):
+    sg = (pairp(al_at(fl, 2)) and al_equal(tail(al_at(fl, 2)), "sgn"))
     return cons(
-        xcb_ub_refine(xcb_fall_facts(st, cc, fl), fl, (al_equal(cc, "ge") or al_equal(cc, "g"))),
-        xcb_ub_refine(st, fl, (al_equal(cc, "l") or al_equal(cc, "le")))
+        xcb_ub_refine(xcb_fall_facts((xcb_sgn_refine(st, head(al_at(fl, 2))) if (al_truthy(sg) and al_equal(cc, "s")) else st), (al_equal(cc, "ae") or al_equal(cc, "a")), fl), fl, (al_equal(cc, "ge") or al_equal(cc, "g"))),
+        xcb_ub_refine(xcb_fall_facts((xcb_sgn_refine(st, head(al_at(fl, 2))) if (al_truthy(sg) and al_equal(cc, "ns")) else st), (al_equal(cc, "b") or al_equal(cc, "be")), fl), fl, (al_equal(cc, "l") or al_equal(cc, "le")))
     )
 
-# Fallthrough refinement of jae/jnb (x >=u n not taken: x <u n) and ja (x <=u n): x is non-negative when n is.
-def xcb_fall_facts(st, cc: str, fl):
+# Compare right-operand bound recorded in the flags: 2 for a non-negative fixnum scalar, t for non-negative, else nil.
+def xcb_bnd(b):
+    if (al_truthy(xct_nn(b)) and al_truthy(xct_fx(b)) and (xct_rs(b) is None) and (xct_so(b) is None)):
+        return 2
+    elif al_truthy(xct_nn(b)):
+        return True
+    else:
+        return None
+
+# Refinement of an edge on which the last compare x <u n or x <=u n holds (holds-p): x is non-negative when n is,
+# and when n is a non-negative fixnum every scalar register holding x's value number is one too (persisting past labels).
+def xcb_fall_facts(st, holds_p: bool, fl):
     x = al_at(fl, 2)
-    if (pairp(x) and al_truthy(tail(x)) and (al_equal(cc, "ae") or al_equal(cc, "a"))):
-        return [al_at(st, 0), al_at(st, 1), al_at(st, 2), map_put(al_at(st, 3), ("nn" + head(x)), True)]
+    if (pairp(x) and (al_eq(tail(x), True) or al_equal(tail(x), 2)) and al_truthy(holds_p)):
+        st1 = [al_at(st, 0), al_at(st, 1), al_at(st, 2), map_put(al_at(st, 3), ("nn" + head(x)), True)]
+        if al_equal(tail(x), 2):
+            return xcb_vn_map(st1, head(x), (lambda v: xct_with_nn(map_put(v, 4, True))))
+        else:
+            return st1
     else:
         return st
 
