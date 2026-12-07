@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 269" width="390" height="269" role="img" aria-label="AlienOS: Crash &amp; Replacement">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 295" width="390" height="295" role="img" aria-label="AlienOS: Crash &amp; Replacement">
   <title>AlienOS: Crash &amp; Replacement</title>
   <desc>Actor recovery, process replacement and isolate replacement have different isolation semantics. SDK timings are separate in-process simulator cycles.</desc>
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
-  <rect x="2.0" y="2.0" width="382.0" height="265.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <rect x="2.0" y="2.0" width="382.0" height="291.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">AlienOS: Crash &amp; Replacement</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">us/restart, lower is better</text>
   <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Isolation differs</text>
@@ -17,9 +17,10 @@
   <text x="16.0" y="165.0" font-size="14.5" font-weight="600" fill="#94a3b8">Node Worker</text>
   <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">35.85 ms</text>
   <text x="16.0" y="183.0" font-size="13.0" font-style="italic" fill="#8b949e">412.4x the Linux fork time</text>
-  <text x="16" y="206.0" font-size="16.5" font-weight="700" fill="#94a3b8">SDK in-process simulator (us/cycle)</text>
-  <text x="16" y="227.0" font-size="14.5" fill="#f0f6fc">Alien SDK native (sim)</text>
-  <text x="370" y="227.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">15.22</text>
-  <text x="16" y="248.0" font-size="14.5" fill="#f0f6fc">Alien SDK Wasm32 (sim)</text>
-  <text x="370" y="248.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">305.31</text>
+  <line x1="16" x2="370" y1="206.0" y2="206.0" stroke="#30363d"/>
+  <text x="16" y="231.0" font-size="16.5" font-weight="700" fill="#f0f6fc">SDK simulator (us/cycle)</text>
+  <text x="16" y="253.0" font-size="14.5" fill="#f0f6fc">Alien SDK native (sim)</text>
+  <text x="370" y="253.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">15.22</text>
+  <text x="16" y="274.0" font-size="14.5" fill="#f0f6fc">Alien SDK Wasm32 (sim)</text>
+  <text x="370" y="274.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">305.31</text>
 </svg>

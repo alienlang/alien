@@ -2,6 +2,7 @@
 (module os_chart
   (export os-svg)
   (import exp.bench :as b)
+  (import exp.sjson :as json)
   (import exp.str :as s)
 
   ;; Escape data-derived labels before they become XML text.
@@ -18,20 +19,33 @@
     (cat "  <text class=\"" kind "\" x=\"" (str x) "\" y=\"" (str y) "\""
          (if right " text-anchor=\"end\"" "") ">" (xml value) "</text>\n"))
 
+  ;; Reject invalid measured values before formatting or computing bar widths.
+  (def- positive-metric ((raw any) (field str)) -> f64
+    (let ((value (if (or (numberp raw) (f64p raw)) (f64 raw) 0.0)))
+      (if (and (f64> value 0.0) (f64= (f64- value value) 0.0)) value
+        (error (cat "missing or invalid benchmark " field)))))
+
+  ;; Absent or null medians are skipped, never treated as zero-time measurements.
+  (def- row-metric ((raw any) (kind str) (n f64)) -> (? f64)
+    (if (or (null raw) (json/json-null-p raw)) nil
+      (let* ((ns (positive-metric raw "median_ns"))
+             (metric (cond ((equal kind "fanout") (f64/ (f64* 1000.0 n) ns))
+                           ((equal kind "us") (f64/ ns (f64* n 1000.0)))
+                           (t (f64/ ns n)))))
+        (positive-metric metric "chart metric"))))
+
   ;; Pair each included arm with its metric in the units shown by the panel.
   (def- rows-loop ((arms (vec map)) (prefix str) (kind str) (n f64) (i i64) (acc (list map))) -> (list map)
     (if (fx< i 0) acc
-      (let* ((arm (at arms i)) (name (get arm "label")) (ns (get-or arm "median_ns" nil))
-             (metric (if ns (cond ((equal kind "fanout") (f64/ (f64* 1000.0 n) (f64 ns)))
-                                  ((equal kind "us") (f64/ (f64 ns) (f64* n 1000.0)))
-                                  (t (f64/ (f64 ns) n))) nil)))
+      (let* ((arm (at arms i)) (name (get arm "label"))
+             (metric (row-metric (get-or arm "median_ns" nil) kind n)))
         (rows-loop arms prefix kind n (fx- i 1)
                    (cons (map "label" (cat prefix name) "alien" (s/starts-with name "Alien") "metric" metric) acc)))))
 
-  ;; Compute comparable row values from a single workload's median nanoseconds.
+  ;; Compute comparable row values from a workload with a positive iteration count.
   (def- rows ((work map) (prefix str) (kind str)) -> (list map)
-    (let ((arms (get work "arms")))
-      (rows-loop arms prefix kind (f64 (get work "iterations")) (fx- (len arms) 1) nil)))
+    (let ((arms (get work "arms")) (n (positive-metric (get-or work "iterations" nil) "iterations")))
+      (rows-loop arms prefix kind n (fx- (len arms) 1) nil)))
 
   ;; Select a workload by stable ID, independently of measurement order.
   (def- find-workload ((xs (vec map)) (id str) (i i64)) -> map
@@ -50,6 +64,9 @@
              (width (int (f64* 346.0 (if sqrt (f64sqrt ratio) ratio)))))
         (if (fx> width 1) width 1))))
 
+  ;; Leave clearance between the bottom of one bar and the next label.
+  (def- row-step () -> i64 30)
+
   ;; Paint each raw median next to its label, with an explicit skip where applicable.
   (def- draw-rows ((xs (list map)) (x i64) (y i64) (scale str) (maxval f64)) -> str
     (if (null xs) ""
@@ -59,7 +76,7 @@
              (if (and m (not (equal scale "none")))
                (cat (rect "track" x (fx+ y 5) 346 8 3)
                     (rect (if alien "alien" "other") x (fx+ y 5) (bar-width m maxval (equal scale "sqrt")) 8 3)) "")
-             (draw-rows (cdr xs) x (fx+ y 26) scale maxval)))))
+             (draw-rows (cdr xs) x (fx+ y (row-step)) scale maxval)))))
 
   ;; Find the largest measured row, ignoring optional arms that were skipped.
   (def- max-metric ((xs (list map)) (best f64)) -> f64
@@ -70,7 +87,7 @@
   ;; One card has independent units and declares whether shorter or longer is better.
   (def- panel ((y i64) (title str) (subtitle str) (scale str) (xs (list map))) -> (pair i64 str)
     (let* ((maxval (max-metric xs 0.0))
-           (height (fx+ 56 (fx* 26 (len xs)))))
+           (height (fx+ 56 (fx* (row-step) (len xs)))))
       (cons (fx+ y (fx+ height 12))
             (cat (rect "card" 6 y 374 height 8)
                  (label "heading" 20 (fx+ y 23) nil title)
@@ -97,7 +114,7 @@
 
   ;; Render the native chart; the raw companion data also contains the emulator runs.
   (def os-svg ((data map)) -> str
-    (let* ((raw-rounds (get data "rounds"))
+    (let* ((raw-rounds (get-or data "rounds" nil))
            (rounds (if (and (fixnump raw-rounds) (fx> raw-rounds 0)) raw-rounds
                      (error "missing or invalid benchmark rounds")))
            (p (panel 65 "Scheduled IPC ping-pong" "ns/round-trip | lower is better | sqrt bars" "sqrt" (rows (workload data "ping") "" "ns")))
