@@ -5910,7 +5910,12 @@ xan_t15_some_inst_of(Pi, Is) ->
 % -spec xan_t15_rounds(any(), any(), integer()) -> any().
 xan_t15_rounds(Forms, Gt, N) ->
     xan_let_ok(
-        (a__o(xan_t15_chk_overlap(maps:keys(al_at(Gt, 0)), Gt)))(a__i(xan_t15_chk_all_insts(maps:keys(al_at(Gt, 2)), Gt)), gens(xan_t15_collect_gens(Forms, Gt, #{}))),
+        (a__o(xan_t15_chk_overlap(maps:keys(al_at(Gt, 0)), Gt)))(a__i(xan_t15_chk_all_insts(maps:keys(al_at(Gt, 2)), Gt)), gens(xan_t15_collect_gens(Forms, Gt, #{})), a__a(
+            case (N =:= 0) of
+                true -> xat9_audit_t15_gens(Forms, gens);
+                false -> [true]
+            end
+        )),
         begin
             Gt2 = xan_t15_gt(
                 al_at(Gt, 0),

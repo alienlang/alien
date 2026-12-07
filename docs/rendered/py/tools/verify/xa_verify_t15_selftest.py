@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 12 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 14 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 def al_truthy(x): return x is not None and x is not False  # only nil is false (0, "", [] are true)
@@ -320,12 +320,91 @@ def xan_st_t15_all_good(srcs, n: int):
         else:
             return cons(None, (tail(r) + " in: " + head(srcs)))
 
+# T9C abstract-body soundness positives for Wave-T15 generics and binderless refined caller-TV returns.
+# local
+def xan_st_t15_t9c_good():
+    cv = "(trait (Convert a b) (convert ((x a)) -> b)) (impl (Convert i64 i64) (def convert ((x i64)) -> i64 x))"
+    sq = "(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-at ((xs c) (i i64)) -> (Elem c))) (struct Box (v i64)) (impl (Seq Box) (:type Elem i64) (def seq-len ((b Box)) -> i64 1) (def seq-at ((b Box) (i i64)) -> i64 7))"
+    ord = "(trait (Ord a) (cmp ((x a) (y a)) -> i64)) (impl (Ord i64) (def cmp ((x i64) (y i64)) -> i64 (if (< x y) -1 (if (> x y) 1 0))))"
+    return [
+        (cv + " (def (ok a :where (Convert a i64)) ((x a)) -> i64 (convert x)) (def f () -> i64 (ok 7))"),
+        (sq + " (def (ok1 c :where (Seq c)) ((xs c)) -> (Elem c) (seq-at xs 0)) (def f ((b Box)) -> i64 (ok1 b))"),
+        (sq + " (def (ok2 c :where (Seq c) (= (Elem c) i64)) ((xs c)) -> i64 (fx+ (seq-at xs 0) 1)) (def f ((b Box)) -> i64 (ok2 b))"),
+        (ord + " (def (k (a Ord)) ((x a) (y a)) -> (a (>= 0 0)) y) (def f () -> i64 (k 1 2))"),
+        (ord + " (def (k (a Ord)) ((x a) (y a)) -> (a (>= (cmp result x) 0)) x) (def f () -> i64 (k 1 2))"),
+        (sq + " (def (ok3 c :where (Seq c)) ((xs c) (m (map sym str))) -> (Elem c) (match m ((record (:path (: p str)) &open) (seq-at xs (len p))) (_ (seq-at xs 0)))) (def main () -> i64 0)"),
+        (sq + " (def (ok4 c :where (Seq c)) ((xs c) (v any)) -> (Elem c) (match v ((: s str) (seq-at xs (len s))) (_ (seq-at xs 0)))) (def main () -> i64 0)"),
+        (sq + " (def (ok5 c :where (Seq c)) ((xs c) (m (map sym i64))) -> (Elem c) (if-match (record (:a x) &open) m (seq-at xs x) (seq-at xs 0))) (def main () -> i64 0)"),
+        (sq + " (type R (record (:a i64) (:b i64))) (def (ok6 c :where (Seq c)) ((xs c) (r R)) -> (Elem c) (match r ((record (:a x) (:b y)) (seq-at xs x)))) (def main () -> i64 0)")
+    ]
+
+# T9C abstract-body soundness negatives for multi-parameter and associated-type Wave-T15 generics.
+# local
+def xan_st_t15_t9c_bad():
+    cv = "(trait (Convert a b) (convert ((x a)) -> b)) (impl (Convert i64 i64) (def convert ((x i64)) -> i64 x))"
+    sq = "(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-at ((xs c) (i i64)) -> (Elem c))) (struct Box (v i64)) (impl (Seq Box) (:type Elem i64) (def seq-len ((b Box)) -> i64 1) (def seq-at ((b Box) (i i64)) -> i64 (Box-v b)))"
+    sq7 = "(trait (Seq c) (:type Elem) (seq-len ((xs c)) -> i64) (seq-at ((xs c) (i i64)) -> (Elem c))) (struct Box (v i64)) (impl (Seq Box) (:type Elem i64) (def seq-len ((b Box)) -> i64 1) (def seq-at ((b Box) (i i64)) -> i64 7))"
+    return [
+        cons(
+            (cv + " (def (bad a :where (Convert a i64)) ((x a)) -> i64 x) (def f () -> i64 (bad 7))"),
+            "Trait error: return in constrained generic bad expected i64, got a"
+        ),
+        cons(
+            (cv + " (def (bad a b :where (Convert a b)) ((x a) (y b)) -> i64 (convert x)) (def f () -> i64 (bad 7 8))"),
+            "Trait error: return in constrained generic bad expected i64, got b"
+        ),
+        cons(
+            (cv + " (def (bad a b :where (Convert a b)) ((x a) (y b)) -> b x) (def f () -> i64 (bad 1 2))"),
+            "Trait error: return in constrained generic bad expected b, got a"
+        ),
+        cons(
+            (cv + " (def (bad a :where (Convert a i64)) ((x a)) -> (i64 (>= result 0)) x) (def f () -> i64 (bad 7))"),
+            "Trait error: return in constrained generic bad expected i64, got a"
+        ),
+        cons(
+            (sq + " (def (bad c :where (Seq c)) ((xs c)) -> i64 (seq-at xs 0)) (def f () -> i64 (bad (make-Box 7)))"),
+            "Trait error: return in constrained generic bad expected i64, got __xat_at_elem_c"
+        ),
+        cons(
+            (sq + " (def (bad c :where (Seq c)) ((xs c)) -> i64 (fx+ (seq-at xs 0) 1)) (def f () -> i64 (bad (make-Box 7)))"),
+            "Trait error: call argument in constrained generic bad expected i64, got __xat_at_elem_c"
+        ),
+        cons(
+            (sq + " (def (bad c :where (Seq c)) ((xs c)) -> (Elem c) (seq-len xs)) (def f () -> i64 (bad (make-Box 7)))"),
+            "Trait error: return in constrained generic bad expected __xat_at_elem_c, got i64"
+        ),
+        cons(
+            (sq + " (def (h c :where (Seq c)) ((xs c)) -> (Elem c) (seq-at xs 0)) (def (bad c :where (Seq c)) ((xs c)) -> i64 (h xs)) (def f () -> i64 (bad (make-Box 7)))"),
+            "Trait error: return in constrained generic bad expected i64, got __xat_at_elem_c"
+        ),
+        cons(
+            (sq + " (def (bad c d :where (Seq c) (Seq d)) ((xs c) (ys d)) -> (Elem d) (seq-at xs 0)) (def f () -> i64 (bad (make-Box 7) (make-Box 8)))"),
+            "Trait error: return in constrained generic bad expected __xat_at_elem_d, got __xat_at_elem_c"
+        ),
+        cons(
+            ("(trait (Eq2 a b) (eqv ((x a) (y b)) -> i64)) (trait (R a b) :super (Eq2 b a) (rf ((x a) (y b)) -> i64))" + " (impl (Eq2 i64 i64) (def eqv ((x i64) (y i64)) -> i64 1)) (impl (R i64 i64) (def rf ((x i64) (y i64)) -> i64 1))" + " (def (bad a b :where (R a b)) ((x a) (y b)) -> i64 (eqv x y)) (def f () -> i64 (bad 1 2))"),
+            "Trait error: call argument in constrained generic bad expected b, got a"
+        ),
+        cons(
+            (sq7 + " (def (bad c :where (Seq c)) ((xs c) (m (map sym i64))) -> (Elem c) (match m ((record (:a x) &open) x) (_ (seq-at xs 0)))) (def main () -> i64 0)"),
+            "Trait error: return in constrained generic bad expected __xat_at_elem_c, got i64"
+        ),
+        cons(
+            (sq7 + " (def (bad c :where (Seq c)) ((xs c) (v any)) -> (Elem c) (match v ((: n i64) n) (_ (seq-at xs 0)))) (def main () -> i64 0)"),
+            "Trait error: return in constrained generic bad expected __xat_at_elem_c, got i64"
+        ),
+        cons(
+            (sq7 + " (def (bad c :where (Seq c)) ((xs c) (m (map sym i64))) -> (Elem c) (if-match (record (:a x) &open) m x (seq-at xs 0))) (def main () -> i64 0)"),
+            "Trait error: return in constrained generic bad expected __xat_at_elem_c, got i64"
+        )
+    ]
+
 # Wave-T15 suite: positives verify, negatives fail for their own reason, counted proofs ran, and the equivalence
 # checker never certifies an unsound literal-get fold.
 # !caps: (!io !try)
 def xan_st_t15_traits_records():
-    gr = xan_st_t15_all_good(xan_append_fast(xan_st_t15_good(), xan_st_t15_mod_good()), 0)
-    br = xan_st_t15_all_bad(xan_append_fast(xan_st_t15_bad(), xan_st_t15_mod_bad()), 0)
+    gr = xan_st_t15_all_good(xan_append_fast(xan_st_t15_good(), xan_append_fast(xan_st_t15_mod_good(), xan_st_t15_t9c_good())), 0)
+    br = xan_st_t15_all_bad(xan_append_fast(xan_st_t15_bad(), xan_append_fast(xan_st_t15_mod_bad(), xan_st_t15_t9c_bad())), 0)
     cnt = xan_verify_source((xan_st_t15_cfg() + " (def p ((c Config)) -> i64 (ensures (>= result 1)) (get c ':port))"))
     cnt2 = xan_verify_source((xan_st_t15_conv() + " (def demo ((b bool)) -> i64 (ensures (>= result 0)) (convert b))"))
     eqb = xan_verify_opt_equiv(

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 236 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 237 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2216,9 +2216,31 @@ def xa_trmp_chk_gcons_eq(eqs, benv, tps, ctx, fname):
         else:
             raise RuntimeError(("Type error: " + (xa_tr_ty_show(raw) + (" is " + (xa_tr_ty_show(lhs) + (", but " + (fname + (" requires " + xa_tr_ty_show(rhs)))))))))
 
+# True when every synthetic Skolem symbol `__xat_at_*` occurring inside `stk` is declared in caller mode map `tps`.
+def xa_trmp_skolems_bound_p(stk, tps):
+    if (stk is None):
+        return True
+    else:
+        x = head(stk)
+        rem = tail(stk)
+        if (x is None):
+            return xa_trmp_skolems_bound_p(rem, tps)
+        elif symbolp(x):
+            nm = string_downcase(str(x))
+            if (al_truthy(string_eq_at(nm, 0, xa_trat_skolem_pfx())) and (xa_sb_has_p(nm, tps) is None)):
+                return None
+            else:
+                return xa_trmp_skolems_bound_p(rem, tps)
+        elif pairp(x):
+            return xa_trmp_skolems_bound_p(cons(head(x), cons(tail(x), rem)), tps)
+        else:
+            return xa_trmp_skolems_bound_p(rem, tps)
+
 # Resolves a call of a constrained generic to its monomorphized instance (or, inside a check copy, to the
 # callee's check copy): Wave-T11 unification, or checked matching when the generic carries `:where`
 # multi-parameter or equality constraints; then the expected type fixes still-unbound (return-only) parameters.
+# In abstract mode (`__xat__chk`), preserves associated-type and return-only return types via `__xa_uniq` so `gtyp`
+# never erases unbound callee Skolem or return-only parameters to gradual `any`.
 def xa_trmp_rw_generic(hn, args, tys, tps, ctx, st):
     g = tail(xa_avl_get(("g:" + hn), ctx))
     ps = nth(2, g)
@@ -2252,7 +2274,28 @@ def xa_trmp_rw_generic(hn, args, tys, tps, ctx, st):
     if al_truthy(xa_tr_abs_p(tps)):
         _en = xa_tr_chk_entail(cps, tyargs, tps, ctx, hn)
         _mu = xa_trmp_chk_gcons(mu, eqs, benv, tps, ctx, hn)
-        return [cons(string_to_symbol(xa_tr_chk_name(hn)), args), rty, st]
+        call = cons(string_to_symbol(xa_tr_chk_name(hn)), args)
+        need_ty = (
+            (
+                (
+                    (
+                        al_or(
+                            xa_trat_has_proj_p(nth(4, g), ctx),
+                            lambda: al_bool((not (xa_trmp_ret_only_set(nth(10, g), xa_trmp_ptys(ps, None), ctx, None) is None)))
+                        )
+                        if al_truthy(xa_trmp_skolems_bound_p([rty], tps))
+                        else None
+                    )
+                    if (not (pairp(rty) and symbolp(head(rty)) and al_equal(string_downcase(str(head(rty))), "values")))
+                    else None
+                )
+                if al_truthy(nth(3, g))
+                else None
+            )
+            if al_truthy(rty)
+            else None
+        )
+        return [([sym("__xa_uniq"), None, call, [sym("quote"), rty]] if al_truthy(need_ty) else call), rty, st]
     else:
         idents = xa_tr_cp_idents(tyargs, cps, hn, None)
         _im = xa_tr_chk_impls(cps, tyargs, ctx)
