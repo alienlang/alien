@@ -1734,7 +1734,7 @@
         "bench/prox_opt/alien_arm.aln" "bench/prox_opt/run.aln"
         "bench/mini_alien.aln" "bench/workload_eval.aln"
                          "bench/survival/run.aln" "bench/survival/alien_arm.aln"
-                         "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln"
+                         "bench/f64_bench_run.aln" "bench/hmac_bench_run.aln" "bench/milp/run.aln" "bench/milp/alien_arm.aln"
                          "bench/run_bench.aln"
                          "bench/verify/verif_targets.aln"
                          "bench/verify/opt_law_obligations.aln"
@@ -1870,6 +1870,7 @@
                         "tests/exp_sig_stats_test.aln" "tests/exp_sig_stats_edge_test.aln" "tests/exp_sig_stats_review_test.aln" "tests/exp_trees_test.aln"
                         "tests/exp_cheb_test.aln" "tests/exp_cheb_edge_test.aln" "tests/exp_cheb_review_test.aln"
                         "tests/exp_combopt_test.aln" "tests/exp_combopt_edge_test.aln" "tests/exp_combopt_milp_review_test.aln"
+                         "tests/exp_milp_test.aln" "tests/exp_milp_edge_test.aln" "tests/exp_milp_review_test.aln"
                         "tests/exp_flatbuffers_test.aln" "tests/exp_arrow_ipc_test.aln" "tests/exp_arrow_ipc_hostile_test.aln"
                         "tests/exp_arrow_ipc_oracle_test.aln" "tests/exp_arrow_ipc_scale_test.aln" "tests/exp_arrow_ipc_regress_test.aln"
                         "tests/exp_pdf_test.aln" "tests/exp_pdf_hostile_test.aln" "tests/exp_pdf_oracle_test.aln" "tests/exp_pdf_scale_test.aln"
@@ -2152,6 +2153,8 @@
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "survival")) env-s wd nil)
     (xrt-cmd-job "exp-econ-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "econ")) env-s wd nil)
+    (xrt-cmd-job "exp-milp-test" ""
+      (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "milp")) env-s wd nil)
     (xrt-cmd-job "exp-stats-trees-test" ""
       (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "stats" "trees")) env-s wd nil)
     (xrt-cmd-job "exp-sig-stats-test" ""
