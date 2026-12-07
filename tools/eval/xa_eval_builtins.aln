@@ -1885,7 +1885,7 @@
 ;; Returns a copy of a module rewrite env with its active function type-parameter set replaced on slot 11.
 (def xae-mod-env-with-tpset ((env vec) (tpset xae-str-set)) -> vec
   (vec (at env 0) (at env 1) (at env 2) (at env 3) (at env 4) (at env 5)
-       (at env 6) (at env 7) (at env 8) (at env 9) (at env 10) tpset))
+       (at env 6) (at env 7) (at env 8) (at env 9) (at env 10) tpset (vec-get-or env 12 (map))))
 
 ;; Qualifies user-defined struct/data/alias type names inside a type expression while leaving ! types, effects, and generics intact.
 ;; A singleton type and a refinement's binder and predicates are not type references, so only a refinement's base is qualified.
@@ -1899,9 +1899,9 @@
          (xae-mod-rw-sym texpr tpset t env))))
     ((xae-t12-quote-type-p texpr) texpr)
     ((xae-t18b-dyn-form-p texpr) (xae-t18b-mod-rw-dyn-type texpr tpset env))
-    ((xae-t15-record-form-p texpr) (xae-t15-mod-rw-record texpr tpset env))
+    ((xae-t15-record-form-p texpr) (xae-t15-mod-rw-record texpr tpset env (map)))
     ((and (xae-t12-refine-shape-p texpr) (xae-t12-mod-refine-base-p (car texpr) tpset env))
-     (cons (xae-mod-rw-type (car texpr) tpset env) (cdr texpr)))
+     (xae-t12-mod-rw-rtype texpr tpset env (map)))
     ((and (pairp texpr) (fx>= (xae-proper-list-len-loop texpr 0) 0))
      (let ((hd (car texpr))
            (args (cdr texpr)))
@@ -1992,12 +1992,15 @@
       (xae-mod-add-syms-lex (cdr xs) nlex))))
 
 ;; Rewrites the optional type annotation on a let/let* binding LHS without renaming the bound variable; a malformed typed
-;; binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it.
+;; binder (no type, extra elements, or a dotted tail) keeps its shape so the binder validation still rejects it. The
+;; binder's own name is in scope for its spec, as in its check (`xae-eval-let-bnds-d`): left out, `(let (((lim (i64 p
+;; (= p lim))) x)) ...)` beside a module helper `lim` read the helper `m/lim`. Mirrors the compiler's `xa-mod-rw-bnd-pair`.
 (def xae-mod-rw-bnd-pair (b lex env)
   (if (pairp b)
     (let ((lhs (car b)))
       (if (and (pairp lhs) (pairp (cdr lhs)))
-        (cons (car lhs) (cons (xae-mod-rw-type (cadr lhs) (xae-mod-env-tpset env) env) (cddr lhs)))
+        (let ((slex (if (and (symbolp (car lhs)) (not (null (car lhs)))) (put lex (string-downcase (str (car lhs))) t) lex)))
+          (cons (car lhs) (cons (xae-mod-rw-type-lex (cadr lhs) (xae-mod-env-tpset env) env slex) (cddr lhs))))
         lhs))
     b))
 
@@ -2077,7 +2080,7 @@
 ;; `(x . T)`, extra elements, a dotted tail), like the compiler's xa-mod-rw-param-spec, so validation still rejects it.
 (def xae-mod-rw-param-spec (p lex env)
   (if (and (pairp p) (pairp (cdr p)))
-    (let ((nt (xae-mod-rw-type (cadr p) (xae-mod-env-tpset env) env))
+    (let ((nt (xae-mod-rw-type-lex (cadr p) (xae-mod-env-tpset env) env lex))
           (tl (cddr p)))
       (if (pairp tl)
         (cons (car p) (cons nt (cons (xae-mod-rw-expr (car tl) lex env) (cdr tl))))

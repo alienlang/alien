@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Opus-2 R67 (R66 HIGH-1): a refined `lambda` inside a module that a `defmacro` sits beside keeps its always-on guard
+;; with the module helper qualified.
+(defmacro noop (x) x)
+(module m
+  (export h)
+  (def- pos-p ((x i64)) -> bool (> x 0))
+  (def h ((x i64)) -> i64 (funcall (lambda ((a (i64 p (pos-p p)))) -> i64 a) x)))
+(import m)
+(def main () -> i64 (m/h (noop -3)))

@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R57 (Neon R56 CRIT-3): the scan skipped the inline refinement slot of a `lambda` parameter nested in an
+;; alias predicate, yet the lambda pass lowers it into a check run at the use site, where its free `y` read f's own
+;; parameter `y`. Inline parameter and return refinements of a nested lambda are now scanned like its body.
+(type EqY (i64 p (progn (funcall (lambda ((a i64 (= a y))) -> i64 a) p) t)))
+(def f ((x EqY) (y i64)) -> i64 x)
+(def main () -> (list i64) (list (f 5 5)))
