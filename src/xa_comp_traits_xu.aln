@@ -95,13 +95,16 @@
          (cons (list tlow m nm) infos))))))
 
 ;; The default-method template of one method record: a constrained generic over the trait's own parameters (`(a T)`
-;; for one parameter, `a b :where (T a b)` for several), with the method's parameters, return type, capability
-;; clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
+;; for one parameter, `a b :where (T a b)` for several or when the trait declares effect parameters, which then
+;; follow its type parameters, `a !e :where (T a !e)`, as rule 10 requires), with the method's parameters, return
+;; type, capability clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
 (def xa-trxu-tdef-def (nm tlow trec mrec)
   (let* ((tps (xa-trmp-trec-tps trec))
-         (hdr (if (null (cdr tps))
+         (eps (xa-tref-trec-eps trec))
+         (vs (xa-append-fast (xa-tr-syms tps nil) (xa-tref-sym-list eps nil)))
+         (hdr (if (and (null (cdr tps)) (null eps))
                 (list (sym nm) (list (sym (car tps)) (sym tlow)))
-                (xa-append-fast (cons (sym nm) (xa-tr-syms tps nil)) (list (sym ":where") (cons (sym tlow) (xa-tr-syms tps nil))))))
+                (xa-append-fast (cons (sym nm) vs) (list (sym ":where") (cons (sym tlow) vs)))))
          (ps (xa-tr-default-params (nth 2 mrec) nil nil nil))
          (cap (xa-tr-default-caps (nth 4 mrec)))
          (body (xa-append-fast (xa-tr-carry-ctrs (xa-nth-safe 6 mrec) nil nil) (nth 7 mrec)))
@@ -374,7 +377,7 @@
          (trec (xa-trmp-trec tlow ctx)))
     (cond
       ((null trec) ctx)
-      ((xa-trmp-mp-trec-p trec) (xa-trxu-seed-pp tlow (nth 2 r) ctx))
+      ((xa-trmp-mp-trec-p trec) (xa-trxu-seed-pp tlow r ctx))
       (t (xa-trxu-seed-p1 tlow (nth 3 r) (nth 4 r) ctx)))))
 
 ;; Wave-T11 path: registers `p:<trait>|<ctor>` exactly as `xa-tr-lower-pimpl` would for a local impl.
@@ -398,22 +401,58 @@
     ((and (pairp xs) (symbolp (car xs)) (not (null (car xs)))) (xa-trxu-sym-list-p (cdr xs)))
     (t nil)))
 
-;; Wave-T15 path: gives the seeded `pp:` record whose patterns mangle to `comp` its component (making it
-;; instantiable), re-registering it through `xa-trmp-reg-pimpl` so a single-parameter trait gets its `p:` twin. A
-;; trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
-;; transport is left unused there; for a sibling trait a transport without its impl record is malformed.
-(def xa-trxu-seed-pp (tlow comp ctx)
-  (let* ((old (xa-avl-get (cat "pp:" tlow) ctx))
+;; Wave-T15 path: the seeded `pp:` record whose patterns mangle to the transport's component gets that component
+;; (making it instantiable) and is re-registered through `xa-trmp-reg-pimpl`, so a single-parameter trait gets its `p:`
+;; twin. A trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
+;; transport is left unused there. For a sibling trait, a pure impl its unit published as the 5-slot Wave-T11 record
+;; seeds its record from the transport (`xa-trxu-seed-pp-old`); a transport without any impl record is malformed.
+(def xa-trxu-seed-pp (tlow r ctx)
+  (let* ((comp (nth 2 r))
+         (old (xa-avl-get (cat "pp:" tlow) ctx))
          (sp (xa-trxu-split-pp (if (null old) nil (cdr old)) comp nil nil))
-         (ifm (xa-avl-get " ?ifm" ctx)))
+         (ifm (xa-avl-get " ?ifm" ctx))
+         (ms (if (null ifm) nil (cdr ifm))))
     (cond
-      ((and (null (car sp)) (null (xa-trxu-find-trait-meta tlow (if (null ifm) nil (cdr ifm))))) ctx)
+      ((and (null (car sp)) (null (xa-trxu-find-trait-meta tlow ms))) ctx)
+      ((and (null (car sp)) (xa-trxu-find-old-pimpl tlow (xa-tr-bimpl-chead (car (nth 3 r))) ms))
+       (xa-trxu-seed-pp-old tlow r ctx))
       ((null (car sp))
        (error (cat "Impl error: parameterized impl record of trait " (cat tlow " has no matching impl record"))))
       (t
        (let ((rec (car sp)))
          (xa-trmp-reg-pimpl (list tlow tlow (nth 0 rec) (nth 5 rec) (nth 2 rec) (nth 1 rec) (nth 3 rec) comp)
            (xa-avl-put (cat "pp:" tlow) (cdr sp) ctx)))))))
+
+;; The 5-slot Wave-T11 `__xa_impl_meta` record a sibling published for a parameterized impl of `tlow` at the
+;; constructor `chead`, among interface metas, or nil.
+(def xa-trxu-find-old-pimpl (tlow chead ifm)
+  (cond
+    ((or (null chead) (null (pairp ifm))) nil)
+    ((and (equal (xa-trxu-head (car ifm)) "__xa_impl_meta") (equal (xa-list-len (car ifm)) 5)
+       (equal (nth 1 (car ifm)) tlow) (equal (nth 2 (car ifm)) chead))
+     (car ifm))
+    (t (xa-trxu-find-old-pimpl tlow chead (cdr ifm)))))
+
+;; Seeds the `pp:` record of a sibling's pure parameterized impl of a Wave-T15 trait, which its unit, not seeing the
+;; trait, published as the effect-free 5-slot Wave-T11 record that `xa-tr-seed-impl` skips (`xa-trmp-seed-note-old`
+;; covers the concrete case): the transport's one target `(C v ...)`, whose arguments must be exactly its impl
+;; variables, becomes the `(k c v ...)` pattern a local impl yields, instantiable at the transport's component and
+;; joined to the overlap check. No `pe:` record is written, so `xa-tref-inst-effs` reads every instance as pure.
+(def xa-trxu-seed-pp-old (tlow r ctx)
+  (let* ((targets (nth 3 r))
+         (ty (car targets))
+         (ivars (nth 4 r))
+         (vs (if (pairp ty) (xa-tr-lows (cdr ty) nil) nil))
+         (pats (list (cons 'k (cons (xa-tr-bimpl-chead ty) vs))))
+         (tydisp (xa-tr-ty-show ty)))
+    (if (or (pairp (cdr targets)) (null vs) (null (xa-trxu-sym-list-p (cdr ty)))
+          (null (equal (xa-list-len vs) (xa-list-len ivars)))
+          (null (xa-trmp-all-in-p (xa-trxu-ivar-names ivars nil) vs))
+          (null (equal (xa-trmp-patterns-comp pats nil) (nth 2 r))))
+      (error (cat "Impl error: malformed parameterized impl record of trait " tlow))
+      (let ((_ov (xa-trmp-chk-overlap pats tydisp tlow (xa-trmp-ip-of tlow ctx))))
+        (xa-trmp-reg-pimpl (list tlow tlow pats targets tydisp ivars nil (nth 2 r))
+          (xa-trmp-note-ip tlow pats tydisp ctx))))))
 
 ;; Splits a `pp:` list into `(matching-seeded-record . others)`.
 (def xa-trxu-split-pp (recs comp hit acc)
@@ -601,31 +640,48 @@
              (body (cdr (cdr f)))
              (bm (xa-trmp-iface-binds (car (xa-trmp-split-assocs body nil nil)) nil))
              (comp (if mp (xa-trmp-tuple-comp (cdr h) nil) (xa-tr-zenc (xa-tr-tyname (nth 1 h)))))
-             (have (xa-trmp-iface-methods body tlow comp nil nil)))
-        (if (null comp) nil (xa-trxu-xinh-loop (nth 4 tm) dms have tlow comp env bm nil))))))
+             (have (xa-trmp-iface-methods body tlow comp nil nil))
+             (sg (xa-trxu-xinh-sigma f (if mp (xa-nth-safe 8 tm) nil))))
+        (if (null comp) nil (xa-trxu-xinh-loop (nth 4 tm) dms have tlow comp env bm sg nil))))))
+
+;; Effect substitution of the inherited stubs of a concrete impl: each effect parameter of the trait's meta2 `:eff`
+;; slot `s` bound to the impl's effect argument (pure when omitted), or nil for a trait without effect parameters.
+(def xa-trxu-xinh-sigma (f s)
+  (xa-trxu-impl-sigma f (if (pairp s) (nth 1 s) nil)))
+
+;; Effect substitution of a concrete impl `f` of a trait with the effect parameters `eps` (`"!e"` strings in header
+;; order), read from the impl form alone: the substitution `xa-tref-impl-eff` builds in Pass A, nil without any.
+(def xa-trxu-impl-sigma (f eps)
+  (if (pairp eps)
+    (xa-tref-mk-sigma eps (xa-tref-pad (xa-tref-meta-sets (xa-tref-impl-effargs f) nil) (xa-list-len eps) nil) nil)
+    nil))
 
 ;; One stub per published default method the impl does not define.
-(def xa-trxu-xinh-loop (ms dms have tlow comp env bm acc)
+(def xa-trxu-xinh-loop (ms dms have tlow comp env bm sg acc)
   (if (null (pairp ms))
     (reverse acc)
     (let ((nm (xa-tr-base-name (string-downcase (nth 0 (car ms))))))
-      (xa-trxu-xinh-loop (cdr ms) dms have tlow comp env bm
+      (xa-trxu-xinh-loop (cdr ms) dms have tlow comp env bm sg
         (if (or (null (xa-str-in-list-p nm dms)) (xa-trmp-ms-has-p nm have))
           acc
-          (cons (xa-trxu-xinh-stub (car ms) (sym (xa-tr-impl-name-c tlow comp nm)) env bm) acc))))))
+          (cons (xa-trxu-xinh-stub (car ms) (sym (xa-tr-impl-name-c tlow comp nm)) env bm sg) acc))))))
 
-;; Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`.
-(def xa-trxu-xinh-stub (mt nm env bm)
-  (let* ((ps (xa-trxu-stub-params (nth 1 mt) env bm nil))
-         (cap (xa-tr-default-caps (nth 3 mt)))
+;; Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`,
+;; the trait's effect parameters instantiated at the impl's effect arguments (`sg`) in its clause and in its parameter
+;; and return types (a callback's `fn` effects, a `dyn` effect argument), as `xa-tref-sigma-recs` instantiates the
+;; helper the impl's unit compiles.
+(def xa-trxu-xinh-stub (mt nm env bm sg)
+  (let* ((ps (xa-trxu-stub-params (nth 1 mt) env bm sg nil))
+         (cap (xa-tr-default-caps (if (null sg) (nth 3 mt) (xa-tref-norm (nth 3 mt) sg))))
          (tail (if (null cap) (list nil) (list cap nil))))
-    (cons 'def (cons nm (cons ps (cons '-> (cons (xa-trxu-subst (nth 2 mt) env bm) tail)))))))
+    (cons 'def (cons nm (cons ps (cons '-> (cons (xa-tref-subst (xa-trxu-subst (nth 2 mt) env bm) sg) tail)))))))
 
 ;; Typed parameters `((x T) ...)` of a stub.
-(def xa-trxu-stub-params (ps env bm acc)
+(def xa-trxu-stub-params (ps env bm sg acc)
   (if (null (pairp ps))
     (reverse acc)
-    (xa-trxu-stub-params (cdr ps) env bm (cons (list (sym (nth 0 (car ps))) (xa-trxu-subst (nth 1 (car ps)) env bm)) acc))))
+    (xa-trxu-stub-params (cdr ps) env bm sg
+      (cons (list (sym (nth 0 (car ps))) (xa-tref-subst (xa-trxu-subst (nth 1 (car ps)) env bm) sg)) acc))))
 
 ;; Substitutes trait parameters (`env`) and associated type projections (`bm`, `(("<assoc>" T) ...)` matched by
 ;; base name) inside a published type expression.

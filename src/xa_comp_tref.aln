@@ -184,6 +184,14 @@
     ((and (pairp (car xs)) (xa-sym-bang-p (car (car xs)))) (xa-tref-hdr-types (cdr xs) acc))
     (t (xa-tref-hdr-types (cdr xs) (cons (car xs) acc)))))
 
+;; Effect parameters `("!e" ...)` of a trait header read from the form alone (declaration-only: Pass A validates
+;; them with `xa-tref-hdr-eps`), so a unit's interface instantiates them without the trait record.
+(def xa-tref-hdr-evars (xs acc)
+  (cond
+    ((null (pairp xs)) (reverse acc))
+    ((xa-tref-evar-name (car xs)) (xa-tref-hdr-evars (cdr xs) (cons (string-downcase (str (car xs))) acc)))
+    (t (xa-tref-hdr-evars (cdr xs) acc))))
+
 ;; Tests whether a normalized effect name is acceptable in a method clause: a capability, `!pure` or a declared
 ;; effect parameter of the trait.
 (def xa-tref-eff-ok-p (e eps)
@@ -395,6 +403,18 @@
            (r4 (xa-tref-put-nth r3 4 (xa-tref-norm (nth 4 r) sigma) nil))
            (r7 (if (null (xa-nth-safe 7 r)) r4 (xa-tref-put-nth r4 7 (xa-tref-subst (nth 7 r) sigma) nil))))
       (xa-tref-sigma-recs (cdr recs) sigma (cons r7 acc)))))
+
+;; A `def` tail `(params [-> R] [clause] body ...)` instantiated at `sigma` as `xa-tref-sigma-recs` instantiates a
+;; method record: parameter and result types substituted, the clause in normal form (a pure one dropped, as a `def`
+;; may not spell `!pure`) and the body kept as written. A nil `sigma` keeps the tail unchanged.
+(def xa-tref-sig-tail (tl sigma)
+  (if (or (null sigma) (null (pairp tl)))
+    tl
+    (let* ((sig (xa-split-defun-sig (cdr tl)))
+           (set (if (nth 2 sig) (xa-tref-norm (nth 3 sig) sigma) nil))
+           (rest (if (null set) (nth 4 sig) (cons (xa-tref-render set) (nth 4 sig)))))
+      (cons (xa-tref-subst (car tl) sigma)
+        (if (car sig) (cons '-> (cons (xa-tref-subst (nth 1 sig) sigma) rest)) rest)))))
 
 ;; Builds the substitution AVL from parallel lists of effect parameter names and normal-form sets.
 (def xa-tref-mk-sigma (eps sets acc)
