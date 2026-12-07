@@ -463,9 +463,15 @@
            (sc (f64+ 1.0 (f64* 0.045 c))) (sh (f64+ 1.0 (f64* (f64* 0.015 c) (hue-t h))))
            (theta (f64* 1.0471975511965976 (math/exp (f64* -1.0 (sq (f64/ (f64- h 275.0) 25.0))))))
            (rt (f64* -2.0 (f64* (c7-factor c) (math/sin theta))))
-           (dh (if (or gray (f64= h1 h2)) 0.0 (f64* (f64* 2.0 (f64* (f64-sqrt c1) (f64-sqrt c2)))
-                              (math/sin (f64* 0.008726646259971648 (hue-diff h1 h2))))))
-           (x (f64/ (f64/ (f64- l2 l1) sl) kl)) (y (f64/ (f64/ (f64- c2 c1) sc) kc)) (z (f64/ (f64/ dh sh) kh)))
+           (zh (if (or gray (f64= h1 h2)) 0.0
+                 (let ((s (math/sin (f64* 0.008726646259971648 (hue-diff h1 h2)))))
+                   (if (f64> c 1.0e150)
+                     (let ((q (f64-sqrt sh)))
+                       (f64* (f64* 2.0 (f64* (f64/ (f64-sqrt c1) q) (f64/ (f64-sqrt c2) q))) s))
+                     (f64/ (f64* (f64* 2.0 (f64* (f64-sqrt c1) (f64-sqrt c2))) s) sh)))))
+           (dl (f64- l2 l1))
+           (x (if (fin dl) (f64/ (f64/ dl sl) kl) (f64- (f64/ (f64/ l2 sl) kl) (f64/ (f64/ l1 sl) kl))))
+           (y (f64/ (f64/ (f64- c2 c1) sc) kc)) (z (f64/ zh kh)))
       (f64* 1.0 (metric x y z rt))))
 
   ;; Computes the corrected a* axes; exact identity needs no intermediate chroma.
