@@ -12,14 +12,23 @@
           livefetchresp-hops livefetchresp-pinned-ip livefetchresp-headers
           CachedFetchOutcome make-cachedfetchoutcome cachedfetchoutcome-p
           cachedfetchoutcome-resp cachedfetchoutcome-cache cachedfetchoutcome-jar cachedfetchoutcome-from-cache
+          SitePool make-sitepool sitepool-p sitepool-pools sitepool-max-sites
+          PooledFetchOutcome make-pooledfetchoutcome pooledfetchoutcome-p
+          pooledfetchoutcome-resp pooledfetchoutcome-pool pooledfetchoutcome-reused pooledfetchoutcome-protocol
+          site-pool-new site-pool-count site-pool-close-all
           net-live-accept-header net-resolve-and-pin-ip net-live-fetch net-live-fetch-pinned
           net-live-fetch-cached net-live-fetch-cached-pinned
+          net-live-fetch-h2 net-live-fetch-h3 net-live-fetch-pooled
           net-live-fetch-sse net-live-fetch-sse-pinned net-live-ws-exchange)
 
   (import result :as res)
   (import acr_net :as anet)
   (import acr_http :as http)
   (import acr_http_client :as hc)
+  (import acr_http_pool :as hpool)
+  (import acr_h2 :as h2)
+  (import acr_h3 :as h3)
+  (import acr_quic :as quic)
   (import acr_ws :as ws)
   (import exp.deflate :as z)
   (import exp.browser.verify_sec :as vs)
@@ -354,6 +363,227 @@
          (let ((hdrs (list (cons "accept" (live-accept-header))
                            (cons "accept-encoding" "gzip, deflate")
                            (cons "referrer-policy" "no-referrer")
-                           (cons "user-agent" "AlienBrowser/3.0"))))
+                           (cons "user-agent" "AlienBrowser/4.0"))))
            (fetch-hop-loop su hdrs 0 upol (lim/browser-clamp-limits limits) pinned-tls-pub timeout-ms
-             nil 0 nil nil)))))))
+             nil 0 nil nil))))))
+
+  ;; ===========================================================================
+  ;; V4 Track 3: HTTP/2 (acr_h2), HTTP/3/QUIC (acr_h3) & Site-Partitioned Connection Pool (acr_http_pool)
+  ;; Consumes acr_* strictly read-only; guarantees zero cross-site connection coalescing or TLS ticket sharing!
+  ;; ===========================================================================
+
+  ;; Origin-partitioned HTTP/1.1 + HTTP/2 connection pool registry keyed strictly by non-opaque top-level origin.
+  (struct SitePool
+    (pools (map str hpool/HttpPool))
+    (max-sites i64))
+
+  ;; Result of a site-partitioned pooled fetch.
+  (struct PooledFetchOutcome
+    (resp LiveFetchResp)
+    (pool SitePool)
+    (reused bool)
+    (protocol str))
+
+  (def site-pool-new ((max-sites i64)) -> SitePool
+    (let ((cap (if (and (fx> max-sites 0) (fx<= max-sites 64)) max-sites 32)))
+      (make-sitepool (map) cap)))
+
+  (def site-pool-count ((sp SitePool)) -> i64
+    (len (sitepool-pools sp)))
+
+  (def- close-pools-loop ((ks (list str)) (m (map str hpool/HttpPool))) -> bool (!io !actors)
+    (if (null ks)
+      t
+      (let ((_ (hpool/http-pool-close (get m (car ks)))))
+        (close-pools-loop (cdr ks) m))))
+
+  (def site-pool-close-all ((sp SitePool)) -> bool (!io !actors)
+    (close-pools-loop (map-keys (sitepool-pools sp)) (sitepool-pools sp)))
+
+  ;; Lowercase header map keys from acr_h2 / acr_http_pool into canonical lookup map.
+  (def- norm-hdr-map-loop ((ks (list str)) (src (map str str)) (acc (map str str))) -> (map str str)
+    (if (null ks)
+      acc
+      (let* ((k (car ks))
+             (lo (bytes-ascii-downcase k)))
+        (norm-hdr-map-loop (cdr ks) src (put acc lo (get src k))))))
+
+  (def- norm-hdr-pairs-loop ((ps (list (pair str str))) (acc (map str str))) -> (map str str)
+    (if (null ps)
+      acc
+      (norm-hdr-pairs-loop (cdr ps) (put acc (bytes-ascii-downcase (car (car ps))) (cdr (car ps))))))
+
+  ;; Direct multiplexed HTTP/2 (h2c) client fetch over acr_h2 with DNS-rebind IP pinning & max-response-bytes cap.
+  ;; Opus R2 M2 FIX: dials pinned-ip via acr-tcp-connect-opt, wraps in acr-h2-tcp-transport, and passes the REAL
+  ;; URL origin authority to acr-h2-connect-transport-opts (RFC 9113 §8.3.1 compliant, zero conflicting Host header!).
+  (def net-live-fetch-h2 ((raw-url str) (upol u/UrlPolicy) (limits lim/BrowserLimits) (timeout-ms i64))
+      -> (res/Result LiveFetchResp str) (!io !fs-ro !actors !try)
+    (let ((l (lim/browser-clamp-limits limits)))
+      (match (u/sec-url-parse raw-url upol)
+        ((res/Err e) (res/Err e))
+        ((res/Ok su)
+         (cond
+           ((not (= (u/safeurl-scheme-id su) (vs/SCHEME-HTTP)))
+            (res/Err "ERR_H2_SCHEME: net-live-fetch-h2 requires http:// (h2c); refusing plaintext TCP for https://"))
+           (t
+            (match (net-resolve-and-pin-ip su upol timeout-ms)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pinned-ip)
+               (let ((fd (anet/acr-tcp-connect-opt pinned-ip (u/safeurl-port su) timeout-ms)))
+                 (if (null fd)
+                   (res/Err "ERR_H2_NET: HTTP/2 TCP connect failed")
+                   (let* ((auth (host-hdr-of (u/safeurl-origin su)))
+                          (cl (h2/acr-h2-connect-transport-opts (h2/acr-h2-tcp-transport fd) auth "http"
+                                (lim/browserlimits-max-response-bytes l))))
+                     (if (null cl)
+                       ;; acr-h2-connect-transport-opts owns fd and closes it on error (do not double-close!).
+                       (res/Err "ERR_H2_NET: HTTP/2 preface/handshake failed")
+                       (let* ((req-path (if (> (len (u/safeurl-query su)) 0)
+                                          (cat (u/safeurl-path su) "?" (u/safeurl-query su))
+                                          (u/safeurl-path su)))
+                              (req-hdrs (map "accept" (live-accept-header)
+                                             "accept-encoding" "gzip, deflate"
+                                             "referrer-policy" "no-referrer"
+                                             "user-agent" "AlienBrowser/4.0"))
+                              (resp (h2/acr-h2-request-timeout cl "GET" req-path req-hdrs "" timeout-ms))
+                              (_ (h2/acr-h2-close cl)))
+                         (match resp
+                           ((h2/H2Ok st hdr-m raw-body _ _)
+                            (let* ((nh (norm-hdr-map-loop (map-keys hdr-m) hdr-m (map)))
+                                   (ce (bytes-ascii-downcase (get-or nh "content-encoding" "")))
+                                   (ct (get-or nh "content-type" "application/octet-stream"))
+                                   (max-b (lim/browserlimits-max-response-bytes l)))
+                              (if (> (len raw-body) max-b)
+                                (res/Err "ERR_LIMIT: HTTP/2 response exceeds max_response_bytes")
+                                (match (live-decompress-bounded ce raw-body l)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok body)
+                                   (res/Ok (make-livefetchresp (u/safeurl-canonical su) (u/safeurl-origin su)
+                                             st ct body (sha256 raw-body) 0 pinned-ip nh)))))))
+                           ((h2/H2StreamReset _ ec) (res/Err (cat "ERR_H2_RST: stream reset code=" (str ec))))
+                           ((h2/H2GoAwayErr _ ec dbg) (res/Err (cat "ERR_H2_GOAWAY: code=" (str ec) " " dbg)))
+                           ((h2/H2Err detail) (res/Err (cat "ERR_H2_ERR: " detail)))))))))))))))))
+
+  ;; Direct HTTP/3 over QUIC client fetch via acr_h3 with DNS-rebind IP pinning, peer key pin & max-bytes cap.
+  ;; Opus R2 M1 FIX: never sends a conflicting Host header; fails closed (ERR_H3_AUTHORITY) if URL host differs
+  ;; from pinned-ip because acr_h3 sets :authority directly from its dial host (RFC 9114 §4.3.1 compliant!).
+  (def net-live-fetch-h3 ((raw-url str) (pinned-pub str) (upol u/UrlPolicy)
+                          (limits lim/BrowserLimits) (timeout-ms i64))
+      -> (res/Result LiveFetchResp str) (!io !fs-ro !actors !try)
+    (let ((l (lim/browser-clamp-limits limits)))
+      (match (u/sec-url-parse raw-url upol)
+        ((res/Err e) (res/Err e))
+        ((res/Ok su)
+         (cond
+           ((not (= (u/safeurl-scheme-id su) (vs/SCHEME-HTTPS)))
+            (res/Err "ERR_H3_SCHEME: HTTP/3 requires https://"))
+           ((not (= (len pinned-pub) 32))
+            (res/Err "ERR_H3_PIN: HTTP/3 requires 32-byte pinned QUIC peer public key"))
+           (t
+            (match (net-resolve-and-pin-ip su upol timeout-ms)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pinned-ip)
+               (if (not (equal (u/safeurl-host su) pinned-ip))
+                 (res/Err "ERR_H3_AUTHORITY: acr_h3 sets :authority from dial IP; refusing mismatched DNS hostname")
+                 (let* ((cfg (quic/quic-client-config pinned-pub "h3"))
+                        (cl (h3/acr-h3-connect pinned-ip (u/safeurl-port su) cfg timeout-ms)))
+                   (if (null cl)
+                     (res/Err "ERR_H3_NET: HTTP/3 QUIC connect failed")
+                     (let* ((req-path (if (> (len (u/safeurl-query su)) 0)
+                                        (cat (u/safeurl-path su) "?" (u/safeurl-query su))
+                                        (u/safeurl-path su)))
+                            (req-hdrs (list (cons "accept" (live-accept-header))
+                                            (cons "referrer-policy" "no-referrer")
+                                            (cons "user-agent" "AlienBrowser/4.0")))
+                            (resp (h3/acr-h3-request cl "GET" req-path req-hdrs "" timeout-ms))
+                            (_ (h3/acr-h3-close cl)))
+                       (if (null resp)
+                         (res/Err "ERR_H3_TIMEOUT: no HTTP/3 response received")
+                         (let* ((raw-body (h3/h3response-body resp))
+                                (nh (norm-hdr-pairs-loop (h3/h3response-headers resp) (map)))
+                                (ce (bytes-ascii-downcase (get-or nh "content-encoding" "")))
+                                (ct (get-or nh "content-type" "application/octet-stream"))
+                                (max-b (lim/browserlimits-max-response-bytes l)))
+                           (if (> (len raw-body) max-b)
+                             (res/Err "ERR_LIMIT: HTTP/3 response exceeds max_response_bytes")
+                             (match (live-decompress-bounded ce raw-body l)
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok body)
+                                (res/Ok (make-livefetchresp (u/safeurl-canonical su) (u/safeurl-origin su)
+                                          (h3/h3response-status resp) ct body (sha256 raw-body)
+                                          0 pinned-ip nh)))))))))))))))))))
+
+  ;; Cleanup helper: closes a newly spawned HttpPool on error so failed first fetches never leak actors/sockets!
+  (def- close-if-new-err ((is-new bool) (p hpool/HttpPool) (msg str)) -> (res/Result PooledFetchOutcome str) (!io !actors)
+    (let ((_ (if is-new (hpool/http-pool-close p) t)))
+      (res/Err msg)))
+
+  ;; Execute a site-partitioned pooled HTTP/1.1 or HTTP/2 (h2c) fetch over acr_http_pool.
+  ;; Neon R1 + Opus R2 fixes:
+  ;;   1. Fails closed on https/h2 (where acr_http_pool lacks separate dial-IP + SNI + TLS-pin options).
+  ;;   2. Keys partitions strictly by `(top-origin, target-host)` so distinct vhosts on a shared IP NEVER coalesce!
+  ;;   3. For HTTP/1.1 ("http"), sends explicit `host` header matching URL origin host when dialing pinned-ip;
+  ;;      for HTTP/2 ("h2c"), omits conflicting `host` header and fails closed (ERR_POOL_H2_AUTHORITY) if URL host
+  ;;      differs from pinned-ip (directing DNS-hosted h2c to net-live-fetch-h2 which sets exact :authority!).
+  ;;   4. Closes newly spawned HttpPool on ANY error path (zero leaked actors/sockets).
+  (def net-live-fetch-pooled ((sp SitePool) (top-origin u/Origin) (raw-url str) (proto str)
+                              (upol u/UrlPolicy) (limits lim/BrowserLimits) (timeout-ms i64))
+      -> (res/Result PooledFetchOutcome str) (!io !fs-ro !actors !try)
+    (let ((l (lim/browser-clamp-limits limits)))
+      (match (u/sec-url-parse raw-url upol)
+        ((res/Err e) (res/Err e))
+        ((res/Ok su)
+         (let* ((pkey (nc/pool-partition-key top-origin proto (u/safeurl-host su) (u/safeurl-port su)))
+                (sid (u/safeurl-scheme-id su)))
+           (cond
+             ((null pkey)
+              (res/Err "ERR_POOL_PARTITION: opaque top-level origin or unsupported protocol cannot share pool"))
+             ((or (fx= sid (vs/SCHEME-HTTPS)) (equal proto "https") (equal proto "h2"))
+              (res/Err "ERR_POOL_TLS: pooled TLS over raw pinned-ip requires explicit SNI+pin; use net-live-fetch-pinned or net-live-fetch-h3"))
+             ((not (and (fx= sid (vs/SCHEME-HTTP)) (or (equal proto "http") (equal proto "h2c"))))
+              (res/Err "ERR_POOL_SCHEME: protocol mismatches URL scheme"))
+             (t
+              (match (net-resolve-and-pin-ip su upol timeout-ms)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pinned-ip)
+                 (if (and (equal proto "h2c") (not (equal (u/safeurl-host su) pinned-ip)))
+                   (res/Err "ERR_POOL_H2_AUTHORITY: pooled h2c requires IP-matching authority; use net-live-fetch-h2 for DNS hosts")
+                   (let* ((part-key (cat (u/origin-to-str top-origin) "\x00" (u/safeurl-host su)))
+                          (pm (sitepool-pools sp))
+                          (has-p (has pm part-key)))
+                     (if (and (not has-p) (fx>= (len pm) (sitepool-max-sites sp)))
+                       (res/Err "ERR_POOL_LIMIT: site pool partition cap reached")
+                       (let* ((pool1 (if has-p (get pm part-key) (hpool/http-pool-new (hpool/http-pool-default-opts))))
+                              (sp1 (if has-p sp (make-sitepool (put pm part-key pool1) (sitepool-max-sites sp))))
+                              (is-new (not has-p))
+                              (req-path (if (> (len (u/safeurl-query su)) 0)
+                                          (cat (u/safeurl-path su) "?" (u/safeurl-query su))
+                                          (u/safeurl-path su)))
+                              (base-hdrs (map "accept" (live-accept-header)
+                                              "accept-encoding" "gzip, deflate"
+                                              "referrer-policy" "no-referrer"
+                                              "user-agent" "AlienBrowser/4.0"))
+                              (req-hdrs (if (equal proto "http")
+                                          (put base-hdrs "host" (host-hdr-of (u/safeurl-origin su)))
+                                          base-hdrs))
+                              (presp (hpool/http-pool-request-opts pool1 proto pinned-ip (u/safeurl-port su)
+                                       "GET" req-path req-hdrs "" timeout-ms nil)))
+                         (if (null presp)
+                           (close-if-new-err is-new pool1 "ERR_POOL_NET: pooled HTTP/H2 request failed")
+                           (let* ((raw-body (hpool/httppoolresp-body presp))
+                                  (nh (norm-hdr-map-loop (map-keys (hpool/httppoolresp-headers presp))
+                                        (hpool/httppoolresp-headers presp) (map)))
+                                  (ce (bytes-ascii-downcase (get-or nh "content-encoding" "")))
+                                  (ct (get-or nh "content-type" "application/octet-stream"))
+                                  (max-b (lim/browserlimits-max-response-bytes l)))
+                             (if (> (len raw-body) max-b)
+                               (close-if-new-err is-new pool1 "ERR_LIMIT: pooled response exceeds max_response_bytes")
+                               (match (live-decompress-bounded ce raw-body l)
+                                 ((res/Err e) (close-if-new-err is-new pool1 e))
+                                 ((res/Ok body)
+                                  (let ((lresp (make-livefetchresp (u/safeurl-canonical su) (u/safeurl-origin su)
+                                                 (hpool/httppoolresp-status presp) ct body (sha256 raw-body)
+                                                 0 pinned-ip nh)))
+                                    (res/Ok (make-pooledfetchoutcome lresp sp1
+                                              (hpool/httppoolresp-reused presp)
+                                              (hpool/httppoolresp-protocol presp)))))))))))))))))))))))

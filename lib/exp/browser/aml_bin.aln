@@ -227,12 +227,9 @@
   (struct RawNode (kind i64) (flags i64) (style-id i64) (fc i64) (cc i64)
                   (action-id i64) (text str) (aux-a i64) (aux-b i64) (props (list ast/AmlProp)))
 
-  ;; Inline little-endian unsigned readers (eliminates cross-module call overhead in hot NODE/PROPS decode!).
-  (def- u16-at ((s str) (o i64)) -> i64
-    (fxor (byte s o) (fxshl (byte s (fx+ o 1)) 8)))
-  (def- u32-at ((s str) (o i64)) -> i64
-    (fxor (fxor (byte s o) (fxshl (byte s (fx+ o 1)) 8))
-          (fxor (fxshl (byte s (fx+ o 2)) 16) (fxshl (byte s (fx+ o 3)) 24))))
+  ;; Native single-instruction little-endian unsigned readers for hot NODE/PROPS decode.
+  (def- u16-at ((s str) (o i64)) -> i64 (bytes-u16-at s o))
+  (def- u32-at ((s str) (o i64)) -> i64 (bytes-u32-at s o))
 
   ;; Decode one node's PROPS slice [po .. po + pc), enforcing strictly increasing key_id, closed schema, and val_b == 0.
   (def- decode-node-props ((buf str) (pbase i64) (po i64) (rem i64) (prev-k i64) (strs (vec str))
@@ -261,15 +258,17 @@
                (cons (ast/make-amlprop kid vk vi vs) acc))))))))
 
   ;; Validate & decode all BFS NODE records with dual O(N) tree-partition + property-slice partition checks.
+  ;; Uses a flat !u8-vec bitset + used-cnt to eliminate hash-map lookups on every node (O(1) dead-style check!).
   (def- decode-nodes-loop ((buf str) (nbase i64) (pbase i64) (idx i64) (nc i64) (pc-total i64)
                            (child-cur i64) (prop-cur i64) (styl-cnt i64) (ep-cnt i64) (h-cnt i64) (e-cnt i64)
-                           (strs (vec str)) (used-styls (map i64 bool)) (acc (list RawNode)))
-      -> (res/Result (pair (vec RawNode) (map i64 bool)) str)
+                           (strs (vec str)) (used !u8-vec) (used-cnt i64) (acc (list RawNode)))
+      -> (res/Result (vec RawNode) str)
     (if (fx= idx nc)
       (cond
         ((not (fx= child-cur nc)) (res/Err "ERR_BINARY: NODE tree partition incomplete (unreachable/orphan nodes)"))
         ((not (fx= prop-cur pc-total)) (res/Err "ERR_BINARY: NODE property partition incomplete (unreferenced props)"))
-        (t (res/Ok (cons (apply vec (reverse acc)) used-styls))))
+        ((not (fx= used-cnt styl-cnt)) (res/Err "ERR_BINARY: unreferenced dead STYL entry violates canonical form"))
+        (t (res/Ok (apply vec (reverse acc)))))
       (let* ((off (fx+ nbase (fxshl idx 5)))
              (k (byte buf off))
              (fl (byte buf (fx+ off 1)))
@@ -321,11 +320,13 @@
                 (let ((has-m (cdr pr)) (flag-m (not (fx= (fxand fl (ast/NFLAG-MEDIA-COND)) 0))))
                   (if (not (eq has-m flag-m))
                     (res/Err "ERR_BINARY: NODE flags.bit0 must match presence of media keys {2,3,4}")
-                    (let ((txt (if (fx= str-id (ast/SENTINEL-STR-NONE)) "" (at strs str-id)))
-                          (us1 (if (has used-styls sid) used-styls (put used-styls sid t))))
+                    (let* ((txt (if (fx= str-id (ast/SENTINEL-STR-NONE)) "" (at strs str-id)))
+                           (was0 (fx= (u8-vec-ref used sid) 0))
+                           ((used1 !u8-vec) (if was0 (u8-vec-set used sid 1) used))
+                           (uc1 (if was0 (fx+ used-cnt 1) used-cnt)))
                       (decode-nodes-loop buf nbase pbase (fx+ idx 1) nc pc-total
                         (fx+ child-cur cc) (fx+ prop-cur pc) styl-cnt ep-cnt h-cnt e-cnt strs
-                        us1 (cons (make-rawnode k fl sid fc cc aid txt aa ab (car pr)) acc)))))))))))))
+                        used1 uc1 (cons (make-rawnode k fl sid fc cc aid txt aa ab (car pr)) acc)))))))))))))
 
   ;; Reconstruct AmlNode tree from validated flat BFS RawNode vector with strict max_depth enforcement.
   (def- build-tree ((raws (vec RawNode)) (idx i64) (depth i64) (max-depth i64)) -> (res/Result ast/AmlNode str)
@@ -511,15 +512,13 @@
                                                  (match (decode-nodes-loop buf (+ noff 8) (+ noff 8 (* nc 32))
                                                           0 nc pc 1 0 (len styls)
                                                           (len (ast/capmanifest-embed-policies caps)) hc ec
-                                                          strs (map) nil)
+                                                          strs (u8-vec-make (len styls) 0) 0 nil)
                                                    ((res/Err e) (res/Err e))
-                                                   ((res/Ok np)
-                                                    (if (not (= (len (map-keys (cdr np))) (len styls)))
-                                                      (res/Err "ERR_BINARY: unreferenced dead STYL entry violates canonical form")
-                                                      (match (build-tree (car np) 0 1 (lim/browserlimits-max-depth lims))
-                                                        ((res/Err e) (res/Err e))
-                                                        ((res/Ok root)
-                                                         (res/Ok (ast/make-amldoc 1 meta caps styls root actn tier)))))))))))))))))))))))))))))))))))
+                                                   ((res/Ok raws)
+                                                    (match (build-tree raws 0 1 (lim/browserlimits-max-depth lims))
+                                                      ((res/Err e) (res/Err e))
+                                                      ((res/Ok root)
+                                                       (res/Ok (ast/make-amldoc 1 meta caps styls root actn tier))))))))))))))))))))))))))))))))))
 
   ;; Decode an .amlb binary slab with default BrowserLimits.
   (def aml-decode-bin ((buf str)) -> (res/Result ast/AmlDoc str)
