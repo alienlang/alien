@@ -3840,8 +3840,10 @@ func xaAirOptLvTryLoop(fn any, fx any, lp any, iv any) any {
 								s7 := func() any { if (alTruthy(closed) && (!alTruthy(noMap))) { return xaAirOptLvMatchMap(lp, iv, fx) }; return nil }()
 								if (!(s7 == nil)) {
 									return xaAirOptLvEmitMap(fn, fx, lp, iv, s7)
-								} else {
+								} else if alTruthy(noMap) {
 									return nil
+								} else {
+									return xaAirOptLvSTry(fn, fx, lp, iv)
 								}
 							}
 						}
@@ -3864,13 +3866,15 @@ func xaAirOptLvTryHdrs(hdrs any, fn any, fx any, done any) any {
 		iv := func() any { if (lp == nil) { return nil }; return xaAirOptLoopIv(lp, fx) }()
 		if alHas(done, key) {
 			return xaAirOptLvTryHdrs(alTail(hdrs), fn, fx, done)
-		} else if (iv == nil) {
+		} else if ((iv == nil) && (!(lp == nil))) {
 			return xaAirOptLvTryHdrs(alTail(hdrs), fn, fx, alPut(done, key, true))
-		} else if alEq(alVecRef(lp, 4), alSym("entry")) {
+		} else if ((!(lp == nil)) && alEq(alVecRef(lp, 4), alSym("entry"))) {
 			return []any{xaAirOptLoopCanonEntry(fn, fx), done, nil}
 		} else {
-			r := xaAirOptLvTryLoop(fn, fx, lp, iv)
-			if ((r == nil) || (!alTruthy(xaAirOptLoopFnOkP(alHead(r))))) {
+			r := func() any { if (lp == nil) { return xaAirOptLvUTry(fn, fx, h) }; return xaAirOptLvTryLoop(fn, fx, lp, iv) }()
+			if alEq(r, alSym("entry")) {
+				return []any{xaAirOptLoopCanonEntry(fn, fx), done, nil}
+			} else if ((r == nil) || (!alTruthy(xaAirOptLoopFnOkP(alHead(r))))) {
 				return xaAirOptLvTryHdrs(alTail(hdrs), fn, fx, alPut(done, key, true))
 			} else {
 				vh := alTail(r)

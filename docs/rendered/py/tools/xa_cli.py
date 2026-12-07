@@ -113,6 +113,7 @@ def xac_compiler_modules() -> XacStrlist:
         "xa_air_opt_licm.aln",
         "xa_air_opt_loop.aln",
         "xa_air_opt_loop_vec.aln",
+        "xa_air_opt_loop_slp.aln",
         "xa_air_opt_kb.aln",
         "xa_air_opt_airl_b.aln",
         "xa_air_opt_pwf.aln",
