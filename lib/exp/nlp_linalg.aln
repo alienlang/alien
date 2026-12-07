@@ -244,12 +244,16 @@
 
   ;; Structural check of a possibly forged factorization of order n.
   (def- (ldl-ok? a) ((f a) (n i64)) -> bool
-    (and (vecp f) (fx= (len f) 5) (f64-vecp (at f 0)) (i64-vecp (at f 1)) (fixnump (at f 2)) (fixnump (at f 3)) (fixnump (at f 4))
-      (fx= (len (at f 0)) (fx* n n)) (fx= (len (at f 1)) n) (pivots-ok? (at f 1) 0 n)))
+    (and (vecp f) (fx= (len f) 5)
+      (let ((l (at f 0)) (piv (at f 1)))
+        (and (f64-vecp l) (i64-vecp piv) (fixnump (at f 2)) (fixnump (at f 3)) (fixnump (at f 4))
+          (fx= (len l) (fx* n n)) (fx= (len piv) n) (pivots-ok? piv 0 n)))))
 
   ;; Inertia (positive, negative, zero) of a factorization; (0 0 0) for a malformed record.
   (def (ldl-inertia a) ((f a)) -> (tuple i64 i64 i64)
-    (if (and (vecp f) (fx= (len f) 5) (fixnump (at f 2)) (fixnump (at f 3)) (fixnump (at f 4))) (vec (at f 2) (at f 3) (at f 4))
+    (if (and (vecp f) (fx= (len f) 5))
+      (let ((a2 (at f 2)) (a3 (at f 3)) (a4 (at f 4)))
+        (if (and (fixnump a2) (fixnump a3) (fixnump a4)) (vec a2 a3 a4) (vec 0 0 0)))
       (vec 0 0 0)))
 
   ;; Subtracts column k of L (rows after `from`) times x[k].
@@ -285,6 +289,7 @@
   ;; Solves K x = b with a factorization from ldl-factor (zero 1x1 pivots give zero components); empty for malformed input.
   (def (ldl-solve a) ((f a) (b &f64-vec) (n int) (ztol f64)) -> !f64-vec
     (if (and (fixnump n) (order-ok? n) (vecp f) (ldl-ok? f n) (fx= (f64-vec-len b) n) (finite? ztol) (not (f64< ztol 0.0)))
-      (let (((fl Ldl) (at (vec 0 f) 1)))
+      (let* ((k 1)
+             ((fl Ldl) (at (vec 0 f) k)))
         (ldl-bwd (at fl 0) (at fl 1) (ldl-fwd (at fl 0) (at fl 1) (copy-n b n) 0 n ztol) (fx- n 1) n))
       (f64-vec-make 0 0.0))))
