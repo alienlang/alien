@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|combopt|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|prox_opt|spatial|geodesy] ...
 ;;;   (default: all)
 ;;;   spatial Pure STR R-Tree brute-force parity, 54+ polygon boolean algebraic/grid oracles, Hilbert/Geohash, SHA-256 parity, and 51,200 edge/wide-int trials per mode.
 ;;;   nurbs Strict CAD oracles, exact transcript parity and 64,000 bounded validation trials per native heap mode.
@@ -227,6 +227,7 @@
 ;;;         240,000 WKB/WKT/GeoJSON mutants, no raise, 250 ms per-input bound, peak RSS < 1 GiB) and the review
 ;;;         regressions (tests/exp_geo_regress_test.aln, --caps io,fs-ro,try) and the R65 hole-order regression
 ;;;         (tests/exp_geo_r65_regress_test.aln, --caps none) in every mode and AArch64 -O2 under qemu-aarch64.
+;;;   geodesy  Pure ellipsoid, geodesic and projection oracles, 4-mode SHA-256 parity, and 51,200 edge trials per heap size.
 
 ;;;   xlsx  exp.xlsx, exp.xlsx_write and exp.xlsx_formula pure OOXML .xlsx reader/writer and formula DAG evaluator:
 ;;;         zero-caps strict compile checks, pure unit/round-trip/formula suite (tests/exp_xlsx_test.aln, --strict-types
@@ -4779,6 +4780,27 @@
         "STOCH_EDGE_OK trials=60000 raises=0 nonfinite_ok=0 hangs=0"
         (vec 2097152 134217728 0 30) (list 'o2 'o2gc)))))
 
+;; Geodesy checks use no numerical dependencies and cap both hostile runs' live heap and RSS.
+(def- run-geodesy ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "geodesy-edge")) (timer (sh/find-gnu-time))
+         (cmd (if timer (list timer "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (limits (vec 8388608 167772160 (if timer 65536 0) 30))
+         (marker "GEODESY_EDGE_OK trials=51200 ok=10240 err=40960 raises=0")
+         (next (->> tally
+                 (run-catalog-count repo-dir)
+                 (scicomp-compiles repo-dir alien tmp-dir (list "geo_ellipsoid" "geo_geodesic" "geo_proj"))
+                 (transcript-parity repo-dir alien tmp-dir "geodesy" "tests/exp_geodesy_test.aln")
+                 (transcript-parity repo-dir alien tmp-dir "geodesy review regressions" "tests/exp_geodesy_regress_test.aln")
+                 (run-marker-check repo-dir "geodesy edge strict build"
+                   (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                     "--file" "tests/exp_geodesy_edge_test.aln" "--bin" bin) nil nil))))
+    (if timer nil (print "[SKIP] geodesy edge RSS: GNU time not found"))
+    (if (sh/file-p bin)
+      (->> next
+        (run-peak-live-case cmd "geodesy edge -O2" "main" marker limits)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "geodesy edge GC64K" "main" marker limits))
+      next)))
+
 ;; Checks the strict modules, a cross-target oracle transcript, and the two bounded validation runs.
 (def- run-sig-stats ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (let* ((bin (sh/path-join tmp-dir "sig-stats-edge")) (timer (sh/find-gnu-time))
@@ -4927,7 +4949,8 @@
          (t57cone (if (or all-p (equal section "cone")) (run-cone repo-dir alien tmp-dir t57d) t57d))
          (t58 (if (or all-p (equal section "stats")) (run-stats repo-dir alien tmp-dir t57cone) t57cone))
          (t58econ (if (or all-p (equal section "econ")) (run-econ repo-dir alien tmp-dir t58) t58))
-         (t58sig (if (or all-p (equal section "sig_stats")) (run-sig-stats repo-dir alien tmp-dir t58econ) t58econ))
+         (geo2 (if (or all-p (equal section "geodesy")) (run-geodesy repo-dir alien tmp-dir t58econ) t58econ))
+         (t58sig (if (or all-p (equal section "sig_stats")) (run-sig-stats repo-dir alien tmp-dir geo2) geo2))
          (t58surv (if (or all-p (equal section "survival")) (run-survival repo-dir alien tmp-dir t58sig) t58sig))
          (t58a (if (or all-p (equal section "cheb")) (run-cheb repo-dir alien tmp-dir t58surv) t58surv))
          (t58pde (if (or all-p (equal section "spectral_pde")) (run-spectral-pde repo-dir alien tmp-dir t58a) t58a))
@@ -5281,7 +5304,7 @@
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "survival" "econ" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "geodesy" "survival" "econ" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
@@ -5364,7 +5387,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|sig_stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|survival|econ|sig_stats|combopt|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|timeseries|scicomp|stiff_dae|fem|eccqr|raytrace|vision|pathfind|cp|cas|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|cheb|cfd|fvm_euler|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
