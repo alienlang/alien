@@ -2859,14 +2859,20 @@
         ((and (fx> (map-len roots) 0) (stringp (get-or roots (nth 0 (car fents)) nil)))
          (values nil (cat (nth 0 (car fents)) (get roots (nth 0 (car fents)))) nf ni))
         ((and (fx> (map-len roots) 0) (has roots (nth 0 (car fents))))
-         (let ((fn (nth 0 (car fents))))
+         (let* ((fn (nth 0 (car fents)))
+                (rv (get roots fn)))
            (values nil
-             (if (xav-env-ext-entry-p fn)
-               (cat fn ": externally callable entry reads x9 as its closure environment on entry;"
-                    " another unit can enter it without a verified environment")
-               (cat fn ": root entrypoint reads x9 as its closure environment on entry, but no"
-                    " verified caller in this dump passes it one (no function that does not read x9 itself reaches it"
-                    " through direct transfers or entry addresses)"))
+             (cond
+               ((xav-env-ext-entry-p fn)
+                (cat fn ": externally callable entry reads x9 as its closure environment on entry;"
+                     " another unit can enter it without a verified environment"))
+               ((eq rv 'wp-top)
+                (cat fn ": top-level function reads x9 as its closure environment on entry;"
+                     " the host enters it through its static closure record"))
+               (t
+                (cat fn ": root entrypoint reads x9 as its closure environment on entry, but no"
+                     " verified caller in this dump passes it one (no function that does not read x9 itself reaches it"
+                     " through direct transfers or entry addresses)")))
              nf ni)))
         (t (xav-a64-verify-fns-loop (cdr fents) fn-entries strict-p roots cfgm (fx+ nf 1) (fx+ ni cnt)))))))
 

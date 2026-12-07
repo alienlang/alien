@@ -2276,10 +2276,10 @@
               (list "xfn_lam_8712" 0 80 t (list (list 0 "xfn_lam_8712") (list 7 "xfn_lam_8713")))
               (list "xfn_lam_8713" 0 80 t (list (list 0 "xfn_lam_8713") (list 2 0 10 36) (list 21))))))))
 
-;; Negative MIR tests 986..995 (R85 / R85b / R85c): cross-unit exported entries (`xfn:*`) and XAO top-level entries
-;; (`xfn_xa_top_*`) may never read r10 on entry even when grounded locally; mid-function `xfn_*`/`xfn:*` label
-;; definitions are forbidden; Tier A `lea-rip` refuses undefined non-exported code labels; and every `<pfx>xclo_lam_*`
-;; static closure record is unit-private (xav-sclo-same-unit-p).
+;; Negative MIR tests 986..997 (R85 / R85b / R85c / R85d): cross-unit exported entries (`xfn:*`), XAO top-level entries
+;; (`xfn_xa_top_*`), and bare whole-program top-level functions (`xfn_*` outside `xfn_lam_*`) may never read r10 on
+;; entry even when grounded locally; mid-function `xfn_*`/`xfn:*` label definitions are forbidden; Tier A `lea-rip`
+;; refuses undefined non-exported code labels; and every `<pfx>xclo_lam_*` static closure record is unit-private.
 (def- xav-air-neg-group-47 () -> list
   (list
     ;; 986. exported xfn:* function reading r10 on entry despite a local guarded caller
@@ -2327,4 +2327,19 @@
         (list (list "xfn_r85c3" 0 80 t
                 (list (list 0 "xfn_r85c3") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr85x") (list 1 10 7)
                       (list 7 "xfn_xa_top_o9c3_") (list 0 ".Lr85x") (list 21)))
-              (list "xfn_xa_top_o9c3_" 0 80 t (list (list 0 "xfn_xa_top_o9c3_") (list 2 0 10 36) (list 21))))))))
+              (list "xfn_xa_top_o9c3_" 0 80 t (list (list 0 "xfn_xa_top_o9c3_") (list 2 0 10 36) (list 21))))))
+    ;; 996. R85d MED-1: bare whole-program top-level function xfn_* reading r10 on entry despite a local guarded caller
+    (cons "air-mir-neg-r85d-wp-top-reader"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_r85d1" 0 80 t
+                (list (list 0 "xfn_r85d1") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr85x") (list 1 10 7)
+                      (list 7 "xfn_r85d1e") (list 0 ".Lr85x") (list 21)))
+              (list "xfn_r85d1e" 0 80 t (list (list 0 "xfn_r85d1e") (list 2 0 10 36) (list 21))))))
+    ;; 997. R85d MED-1: bare whole-program top-level function xfn_* forwarding entry r10 to a lambda despite a local caller
+    (cons "air-mir-neg-r85d-wp-top-fwd"
+      (list 'xa-air-mir-dump "neg" nil nil
+        (list (list "xfn_r85d2" 0 80 t
+                (list (list 0 "xfn_r85d2") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr85x") (list 1 10 7)
+                      (list 7 "xfn_r85d2e") (list 0 ".Lr85x") (list 21)))
+              (list "xfn_r85d2e" 0 80 t (list (list 0 "xfn_r85d2e") (list 7 "xfn_lam_85d2")))
+              (list "xfn_lam_85d2" 0 80 t (list (list 0 "xfn_lam_85d2") (list 2 0 10 36) (list 21))))))))
