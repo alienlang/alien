@@ -39,6 +39,7 @@
 (import exp.dw.codec_arrow)
 (import exp.dw.codec_parquet)
 (import exp.dw.parquet_scan)
+(import exp.thrift_compact)
 (import exp.dw.ml_bridge)
 (import exp.dw.multimodal)
 (import exp.ml.gpu_ir)
@@ -1641,9 +1642,11 @@
 ;; Suite 19: Wave 7 AlienQL (AQL) Physical Engine Parity (vec == par == ref_eval) & Parameterized SQL Renderer
 ;; ---------------------------------------------------------------------------
 (def- w7-row-eq ((ra (pvec exp.dw.schema/DwVal)) (rb (pvec exp.dw.schema/DwVal)) (i i64) (n i64)) -> bool
-  (if (fx>= i n) t
-    (if (not (equal (exp.dw.schema/dw-val-to-str (pvec-ref ra i)) (exp.dw.schema/dw-val-to-str (pvec-ref rb i)))) nil
-      (w7-row-eq ra rb (fx+ i 1) n))))
+  (cond
+    ((fx>= i n) t)
+    ((not (equal (exp.dw.schema/dw-val-to-str (pvec-ref ra i)) (exp.dw.schema/dw-val-to-str (pvec-ref rb i))))
+     nil)
+    (t (w7-row-eq ra rb (fx+ i 1) n))))
 
 (def- w7-rows-lp ((a (list (pvec exp.dw.schema/DwVal))) (b (list (pvec exp.dw.schema/DwVal)))) -> bool
   (cond
@@ -2041,6 +2044,177 @@
         ((not (w8b-row-close-p (car as) (car bs) 0 (pvec-len (car as)))) nil)
         (t (w8b-rows-close-p (cdr as) (cdr bs)))))
 
+;; R63: rows of a 4-column table (a I32, sv StrView, f F64, b I32) for the projection-placeholder regression.
+(def- w8b-r63-rows ((i i64) (n i64) (acc (pvec (pvec exp.dw.schema/DwVal)))) -> (pvec (pvec exp.dw.schema/DwVal))
+  (if (fx>= i n) acc
+    (w8b-r63-rows (fx+ i 1) n
+                  (pvec-push acc
+                    (exp.dw.schema/dw-pvec-from-list
+                      (list (exp.dw.schema/DwValI32 i)
+                            (exp.dw.schema/DwValStr (cat "s" (str (fxmod (fx* i 7) 13))))
+                            (exp.dw.schema/DwValF64 (f64 (fxmod i 5)))
+                            (exp.dw.schema/DwValI32 (fxmod i 4))))))))
+
+;; R63: byte offset of the first 8-byte little-endian encoding of small v at or after p (-1 if absent).
+(def- w8b-r63-find-le8 ((b str) (p i64) (v i64)) -> i64
+  (cond
+    ((fx> (fx+ p 8) (len b)) -1)
+    ((and (fx= (byte b p) v) (fx= (byte b (fx+ p 1)) 0) (fx= (byte b (fx+ p 2)) 0) (fx= (byte b (fx+ p 3)) 0)
+          (fx= (byte b (fx+ p 4)) 0) (fx= (byte b (fx+ p 5)) 0) (fx= (byte b (fx+ p 6)) 0) (fx= (byte b (fx+ p 7)) 0))
+     p)
+    (t (w8b-r63-find-le8 b (fx+ p 1) v))))
+
+;; R63: the on-disk scan answers q exactly like in-memory AQL over tbl.
+(def- w8b-r63-same-p ((cfg exp.dw.schema/DwExecConfig) (fp str) (tbl exp.dw.column/DwTable) (q str)) -> bool
+    (!fs !fs-ro !actors !try)
+  (let ((ref (exp.dw.aql_exec_par/dw-aql-exec-par 4 cfg (map-put (make-map) "t" tbl) q))
+        (got (exp.dw.parquet_scan/dw-parquet-query-file-stats 4 cfg fp "t" q)))
+    (match ref
+      ((result/Ok r)
+       (match got ((result/Ok pr) (equal (str (exp.dw.aql/dwaqlresult-rows (car pr))) (str r))) ((result/Err _) nil)))
+      ((result/Err _) nil))))
+
+;; R63: projected-away columns reach the generic executor as full-length all-NULL chunks (the non-fast aggregate
+;; fallback materializes whole rows), and dw-parquet-scan-file-uring returns a well-formed table.
+(def- w8b-r63-projection-ok () -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((cfg (exp.dw.schema/dw-default-config))
+         (sc (match (exp.dw.schema/dw-make-schema "t"
+                      (exp.dw.schema/dw-pvec-from-list
+                        (list (exp.dw.schema/make-dwcoldef "a" (exp.dw.schema/DwI32) nil)
+                              (exp.dw.schema/make-dwcoldef "sv" (exp.dw.schema/DwStrView) nil)
+                              (exp.dw.schema/make-dwcoldef "f" (exp.dw.schema/DwF64) nil)
+                              (exp.dw.schema/make-dwcoldef "b" (exp.dw.schema/DwI32) nil)))
+                      (pvec-empty))
+               ((result/Ok s0) s0) ((result/Err _) (error "w8b r63 sc"))))
+         (tbl (exp.dw.column/dw-build-table-from-rows (exp.dw.schema/dw-sbbf-make-table) sc (w8b-r63-rows 0 600 (pvec-empty)) 0))
+         (pq (match (exp.dw.codec_parquet/dw-table->parquet tbl (exp.dw.codec_parquet/PQ-CODEC-NONE) 200)
+               ((result/Ok b) b) ((result/Err _) (error "w8b r63 encode"))))
+         (fp (cat "/tmp/dw_w8b_r63_proj_" (str (fxand (sys-time-ns) 1048575)) ".parquet"))
+         (_w (write-file fp pq))
+         (agg-ok (and (w8b-r63-same-p cfg fp tbl "(query :from t :where (> a 10) :select ((min sv)))")
+                      (w8b-r63-same-p cfg fp tbl "(query :from t :where (> a 10) :select ((count-distinct f)))")
+                      (w8b-r63-same-p cfg fp tbl "(query :from t :where (> a 10) :group (b) :select ((col b) (max sv)) :order ((asc 0)))")))
+         (scan-ok (match (exp.dw.parquet_scan/dw-parquet-scan-file-uring fp "t" (list 0) nil 2)
+                    ((result/Ok pr)
+                     (let ((rows (exp.dw.ref_eval/dw-table->rows (car pr))))
+                       (and (fx= (length rows) 600)
+                            (exp.dw.schema/dw-val-null-p (pvec-ref (car rows) 1))
+                            (equal (str (pvec-ref (car rows) 0)) (str (exp.dw.schema/DwValI32 0))))))
+                    ((result/Err _) nil)))
+         (_rm (xa-try (lambda () (sys-unlink fp)))))
+    (and agg-ok scan-ok)))
+
+;; R63: a footer whose INT64 min/max lie about the data cannot smuggle a non-fixnum lane past the fast PLAIN decoder;
+;; the on-disk scan reports DwErrOverflow exactly like the general decoder instead of crashing the executor.
+(def- w8b-r63-hostile-int64-ok () -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((cfg (exp.dw.schema/dw-default-config))
+         (sc (match (exp.dw.schema/dw-make-schema "t"
+                      (exp.dw.schema/dw-pvec-from-list
+                        (list (exp.dw.schema/make-dwcoldef "x" (exp.dw.schema/DwI64) nil)
+                              (exp.dw.schema/make-dwcoldef "y" (exp.dw.schema/DwI64) nil)))
+                      (pvec-empty))
+               ((result/Ok s0) s0) ((result/Err _) (error "w8b r63 hostile sc"))))
+         (rows (exp.dw.schema/dw-pvec-from-list
+                 (list (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 1) (exp.dw.schema/DwValI64 7)))
+                       (exp.dw.schema/dw-pvec-from-list (list (exp.dw.schema/DwValI64 10) (exp.dw.schema/DwValI64 7))))))
+         (tbl (exp.dw.column/dw-build-table-from-rows (exp.dw.schema/dw-sbbf-make-table) sc rows 0))
+         (pq0 (match (exp.dw.codec_parquet/dw-table->parquet tbl (exp.dw.codec_parquet/PQ-CODEC-NONE) 64)
+                ((result/Ok b) b) ((result/Err _) (error "w8b r63 hostile encode"))))
+         (at10 (w8b-r63-find-le8 pq0 4 10))
+         (big (bytes-from-tvec (u8-vec-set (u8-vec-make 8 0) 7 64) 0 8))
+         (pq1 (cat (sub pq0 0 at10) big (sub pq0 (fx+ at10 8) (len pq0))))
+         (fp (cat "/tmp/dw_w8b_r63_hostile_" (str (fxand (sys-time-ns) 1048575)) ".parquet"))
+         (_w (write-file fp pq1))
+         (over? (lambda ((r (result/Result exp.dw.aql/DwAqlResult exp.dw.schema/DwErr))) -> bool
+                  (match r ((result/Err (exp.dw.schema/DwErrOverflow _)) t) (_ nil))))
+         (ok (and (fx> at10 0)
+                  (match (exp.dw.codec_parquet/dw-parquet->table (exp.dw.schema/dw-sbbf-make-table) "t" pq1)
+                    ((result/Err (exp.dw.schema/DwErrOverflow _)) t) (_ nil))
+                  (over? (exp.dw.parquet_scan/dw-parquet-query-file 2 cfg fp "t" "(query :from t :where (> y 0) :select ((sum x)))"))
+                  (over? (exp.dw.parquet_scan/dw-parquet-query-file 2 cfg fp "t" "(query :from t :where (> y 0) :select ((max x)))"))
+                  (over? (exp.dw.parquet_scan/dw-parquet-query-file 2 cfg fp "t" "(query :from t :where (> y 0))"))))
+         (_rm (xa-try (lambda () (sys-unlink fp)))))
+    ok))
+
+;; R63: ColumnChunk whose ColumnMetaData.encoding_stats claim one RLE_DICTIONARY data page (the pages stay PLAIN).
+(def- w8b-r63-claim-dict ((cc exp.thrift_compact/Compact)) -> exp.thrift_compact/Compact
+  (match cc
+    ((exp.thrift_compact/Fields m)
+     (match (get-or m 3 (exp.thrift_compact/Missing))
+       ((exp.thrift_compact/Fields mm)
+        (let ((pes (exp.thrift_compact/Fields (put (put (put (map) 1 (exp.thrift_compact/Number 5 0))
+                                                         2 (exp.thrift_compact/Number 5 8))
+                                                    3 (exp.thrift_compact/Number 5 1)))))
+          (exp.thrift_compact/Fields (put m 3 (exp.thrift_compact/Fields (put mm 13 (exp.thrift_compact/Seq 9 12 (list pes))))))))
+       (_ cc)))
+    (_ cc)))
+
+;; R63: applies w8b-r63-claim-dict to every ColumnChunk in xs.
+(def- w8b-r63-claim-ccs ((xs (list exp.thrift_compact/Compact)) (acc (list exp.thrift_compact/Compact)))
+    -> (list exp.thrift_compact/Compact)
+  (if (null xs) (reverse acc) (w8b-r63-claim-ccs (cdr xs) (cons (w8b-r63-claim-dict (car xs)) acc))))
+
+;; R63: applies w8b-r63-claim-dict to every ColumnChunk (RowGroup field 1) of every RowGroup in xs.
+(def- w8b-r63-claim-rgs ((xs (list exp.thrift_compact/Compact)) (acc (list exp.thrift_compact/Compact)))
+    -> (list exp.thrift_compact/Compact)
+  (if (null xs)
+    (reverse acc)
+    (w8b-r63-claim-rgs
+      (cdr xs)
+      (cons (match (car xs)
+              ((exp.thrift_compact/Fields m)
+               (match (get-or m 1 (exp.thrift_compact/Missing))
+                 ((exp.thrift_compact/Seq k e ccs)
+                  (exp.thrift_compact/Fields (put m 1 (exp.thrift_compact/Seq k e (w8b-r63-claim-ccs ccs nil)))))
+                 (_ (car xs))))
+              (_ (car xs)))
+            acc))))
+
+;; R63: Parquet bytes whose re-encoded footer claims dictionary-only data pages for every chunk.
+(def- w8b-r63-lie-dict-only ((pq str)) -> str
+  (let* ((n (len pq)) (foff (fx- (fx- n 8) (bytes-u32-at pq (fx- n 8))))
+         (fmd (match (exp.thrift_compact/decode (sub pq foff (fx- n 8))) ((result/Ok v) v) ((result/Err e) (error e))))
+         (fmd2 (match fmd
+                 ((exp.thrift_compact/Fields m)
+                  (match (get-or m 4 (exp.thrift_compact/Missing))
+                    ((exp.thrift_compact/Seq k e rgs)
+                     (exp.thrift_compact/Fields (put m 4 (exp.thrift_compact/Seq k e (w8b-r63-claim-rgs rgs nil)))))
+                    (_ (error "w8b r63: no row groups"))))
+                 (_ (error "w8b r63: bad footer"))))
+         (f2 (match (exp.thrift_compact/encode fmd2) ((result/Ok b) b) ((result/Err e) (error e)))))
+    (bytes-concat (list (sub pq 0 foff) f2 (bytes-u32 (len f2)) "PAR1"))))
+
+;; R63: a footer claiming dictionary-only pages promotes a string column to DwStrDict while its pages decode PLAIN;
+;; the scan must still answer like in-memory AQL (it used to return no groups at all for GROUP BY on that column).
+(def- w8b-r63-dict-claim-ok () -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((cfg (exp.dw.schema/dw-default-config))
+         (sc (match (exp.dw.schema/dw-make-schema "t"
+                      (exp.dw.schema/dw-pvec-from-list
+                        (list (exp.dw.schema/make-dwcoldef "a" (exp.dw.schema/DwI32) nil)
+                              (exp.dw.schema/make-dwcoldef "sv" (exp.dw.schema/DwStrView) nil)
+                              (exp.dw.schema/make-dwcoldef "f" (exp.dw.schema/DwF64) nil)
+                              (exp.dw.schema/make-dwcoldef "b" (exp.dw.schema/DwI32) nil)))
+                      (pvec-empty))
+               ((result/Ok s0) s0) ((result/Err _) (error "w8b r63 dict sc"))))
+         (tbl (exp.dw.column/dw-build-table-from-rows (exp.dw.schema/dw-sbbf-make-table) sc (w8b-r63-rows 0 400 (pvec-empty)) 0))
+         (pq (match (exp.dw.codec_parquet/dw-table->parquet tbl (exp.dw.codec_parquet/PQ-CODEC-NONE) 100)
+               ((result/Ok b) b) ((result/Err _) (error "w8b r63 dict encode"))))
+         (fp (cat "/tmp/dw_w8b_r63_dict_" (str (fxand (sys-time-ns) 1048575)) ".parquet"))
+         (_w (write-file fp (w8b-r63-lie-dict-only pq)))
+         (promoted (match (exp.dw.parquet_scan/dw-parquet-open-footer-io fp)
+                     ((result/Ok pr)
+                      (match (exp.dw.codec_parquet/dw-parquet-schema "t" (car pr))
+                        ((result/Ok sc2) (match (exp.dw.schema/dwcoldef-type (pvec-ref (exp.dw.schema/dwschema-cols sc2) 1))
+                                           (exp.dw.schema/DwStrDict t) (_ nil)))
+                        ((result/Err _) nil)))
+                     ((result/Err _) nil)))
+         (ok (and promoted
+                  (w8b-r63-same-p cfg fp tbl "(query :from t :where (> a 10) :group (sv) :select ((col sv) (count *)) :order ((asc 0)))")
+                  (w8b-r63-same-p cfg fp tbl "(query :from t :where (= sv \"s3\") :select ((count *)))")
+                  (w8b-r63-same-p cfg fp tbl "(query :from t :select ((count-distinct sv)))")))
+         (_rm (xa-try (lambda () (sys-unlink fp)))))
+    ok))
+
 (def- test-w8b-parquet-pushdown-uring () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((sbbf-t (exp.dw.schema/dw-sbbf-make-table))
          (cfg (exp.dw.schema/dw-default-config))
@@ -2110,7 +2284,9 @@
                        ((result/Ok pr) (fx= (length (exp.dw.aql/dwaqlresult-rows (car pr))) 1200))
                        ((result/Err _) nil)))
          (_rm (xa-try (lambda () (sys-unlink fp)))))
-    (check "w8b-parquet-pushdown-uring" (and meta-ok prune-ok q1-ok sess-ok colfree-ok))))
+    (check "w8b-parquet-pushdown-uring"
+           (and meta-ok prune-ok q1-ok sess-ok colfree-ok (w8b-r63-projection-ok) (w8b-r63-hostile-int64-ok)
+                (w8b-r63-dict-claim-ok)))))
 
 ;; Run all M1a..M3 + Wave 5A..5E + Wave 6 + Wave 7 + Wave 8A-8B verification suites.
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
