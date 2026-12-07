@@ -529,9 +529,45 @@
       (xav-amir-r10-readers (cdr fents) masks (if (xav-amir-reads-r10-p fn masks) (put acc fn t) acc)))))
 
 ;; True when `lbl` names the program's synthetic top-level entry, which the runtime start code calls by name
-;; (`xfn___air_top_init*`, or the XAO `xa_top_*` init of an object module).
+;; (`xfn___air_top_init*`, or the XAO `xa_top_*` / `xfn_xa_top_*` init of an object module).
 (def xav-amir-top-entry-lbl-p (lbl) -> bool
-  (and (stringp lbl) (or (fx>= (string-find lbl "__air_top_init" 0) 0) (string-eq-at lbl 0 "xa_top_"))))
+  (and (stringp lbl)
+       (or (fx>= (string-find lbl "__air_top_init" 0) 0)
+           (string-eq-at lbl 0 "xa_top_")
+           (string-eq-at lbl 0 "xfn_xa_top_"))))
+
+;; True when `lbl` names an externally callable entry (`xfn:*` bare or object-prefixed, non-lambda `<objpfx>xfn_*`,
+;; or C-ABI `alien_*`) whose entry or 0-capture static closure record another unit or C caller may invoke without a
+;; verified closure environment (matching the cross-unit complement of xav-sclo-same-unit-p).
+(def xav-env-ext-entry-p (lbl) -> bool
+  (and (stringp lbl)
+       (or (xav-amir-user-ns-p lbl "xfn:")
+           (xav-str-starts-with-p lbl "alien_")
+           (and (fx> (xav-amir-objpfx-len lbl) 0)
+                (xav-amir-user-ns-p lbl "xfn_")
+                (not (xav-amir-user-ns-p lbl "xfn_lam_"))))))
+
+;; True when another Tier A unit may branch to, call, or take the entry address of undefined code label `lbl`:
+;; an externally callable Alien entry (xav-env-ext-entry-p), never a C-ABI `alien_*` wrapper, `rt_*`, or a
+;; runtime-reserved namespace. Exact caller-side dual of xav-env-ext-entry-p.
+(def xav-env-ext-call-p (lbl) -> bool
+  (and (stringp lbl)
+       (not (xav-str-starts-with-p lbl "rt_"))
+       (not (xav-str-starts-with-p lbl "alien_"))
+       (not (xav-amir-rt-reserved-lbl-p lbl))
+       (xav-env-ext-entry-p lbl)))
+
+;; True when `lbl` may be defined as a function entry in an AArch64 MIR dump: user code namespaces (`xfn_*` / `xfn:*`,
+;; bare or behind an XAO object prefix), or (only for Tier B `a64-alien-s` Layer-0 leaf modules, `s-mode-p`) non-data,
+;; non-local identifiers; never `rt_*`, runtime-reserved namespaces, or C/M4b trampolines (`main`, `alien_*`).
+(def xav-a64-fn-lbl-ok-p (lbl (s-mode-p bool)) -> bool
+  (and (stringp lbl) (fx> (len lbl) 0)
+       (not (xav-str-starts-with-p lbl "rt_"))
+       (not (xav-amir-rt-reserved-lbl-p lbl))
+       (not (xav-amir-rt-tramp-code-lbl-p lbl))
+       (if s-mode-p
+         (and (not (xav-a64-data-lbl-p lbl)) (not (xav-a64-local-lbl-p lbl)))
+         (or (xav-amir-user-ns-p lbl "xfn_") (xav-amir-user-ns-p lbl "xfn:")))))
 
 ;;; ---- Closure-environment grounding (both architectures): which environment readers have a verified producer ----
 ;;; A function that reads its closure environment (r10 / x9) on entry trusts its entry environment to be a guarded
@@ -588,9 +624,12 @@
     (t (xav-env-ground-tgts (cdr ts) (put g (car ts) t) (cons (car ts) wl)))))
 
 ;; Environment readers of the reference graph `adjl` (`(fn . targets)` for every function of the dump) with no verified
-;; producer: the set of reader names (`readers`) that are the named program entry (xav-amir-top-entry-lbl-p), or that
-;; no non-reader outside the dead lambdas reaches, unless dead themselves. O(V + E) apart from the dead-lambda fixpoint.
-(def xav-env-ungrounded ((adjl list) (readers xai-str-set)) -> xai-str-set
+;; producer: maps each refused reader name (`readers`) to `t` when it is the named program entry
+;; (xav-amir-top-entry-lbl-p), an externally callable entry (xav-env-ext-entry-p), or ungrounded (no non-reader outside
+;; the dead lambdas reaches it, unless dead itself), and to `'wp-top` when it is a locally grounded bare whole-program
+;; top-level function (`xfn_*` outside `xfn_lam_*`, which the host can enter via its static closure record or C/lib
+;; trampoline). O(V + E) apart from the dead-lambda fixpoint.
+(def xav-env-ungrounded ((adjl list) (readers xai-str-set)) -> map
   (let* ((nset (xav-list-fold (lambda ((acc xai-str-set) c) -> xai-str-set (put acc (car c) t)) (map) adjl))
          (adj (xav-list-fold (lambda ((acc map) c) -> map (put acc (car c) (cdr c))) (map) adjl))
          (rev (xav-env-rev adjl nset (map)))
@@ -602,12 +641,16 @@
                                  (if (or (has readers (car c)) (has dead (car c))) acc (cons (car c) acc)))
                   nil adjl))
          (g (xav-env-ground seeds adj (xav-list-fold (lambda ((acc xai-str-set) l) -> xai-str-set (put acc l t)) (map) seeds))))
-    (xav-list-fold (lambda ((acc xai-str-set) c) -> xai-str-set
+    (xav-list-fold (lambda ((acc map) c) -> map
                      (let ((fn (car c)))
-                       (if (and (has readers fn)
-                                (or (xav-amir-top-entry-lbl-p fn) (and (not (has g fn)) (not (has dead fn)))))
-                         (put acc fn t)
-                         acc)))
+                       (cond
+                         ((not (has readers fn)) acc)
+                         ((or (xav-amir-top-entry-lbl-p fn) (xav-env-ext-entry-p fn)
+                              (and (not (has g fn)) (not (has dead fn))))
+                          (put acc fn t))
+                         ((and (xav-amir-user-ns-p fn "xfn_") (not (xav-amir-user-ns-p fn "xfn_lam_")))
+                          (put acc fn 'wp-top))
+                         (t acc))))
       (map) adjl)))
 
 ;;; ---- Static closure records (both architectures): a static record is a closure with no captured slot ----
@@ -660,17 +703,18 @@
 (def- xav-sclo-first-in (ls m)
   (cond ((null ls) nil) ((has m (car ls)) (car ls)) (t (xav-sclo-first-in (cdr ls) m))))
 
-;; True when static closure record `lbl` must hold a function of the dump itself: a lifted-lambda record (lambdas are
-;; private to their unit, behind any object prefix) or an unprefixed `xclo_*` record. Only the top-level function
-;; records of another unit (an object prefix, or the exported `xclo:` namespace) may name code outside the dump.
+;; True when static closure record `lbl` must hold a function of the dump itself: any lambda record (`<pfx>xclo_lam_*`,
+;; since the entire lambda namespace is private to its unit and never externally callable) or an unprefixed `xclo_*`
+;; record. Exact complement of xav-env-ext-entry-p on user static closure records: only non-lambda `<pfx>xclo_*` or
+;; exported `xclo:` records may name code outside the dump in Tier A.
 (def- xav-sclo-same-unit-p ((lbl str)) -> bool
   (let ((p (xav-amir-objpfx-len lbl)))
-    (and (string-eq-at lbl p "xclo_") (or (fx= p 0) (fx>= (xav-sclo-lam-idx lbl (fx+ p 5) (len lbl)) 0)))))
+    (and (string-eq-at lbl p "xclo_") (or (fx= p 0) (string-eq-at lbl p "xclo_lam_")))))
 
 ;; Why the dump may not materialize static closure record `lbl`, or nil: its function (xav-sclo-code-lbls) reads the
 ;; closure environment register `env` on entry (`readers`), or it is none of the dump's functions `fns` while the record
 ;; is a same-unit one (xav-sclo-same-unit-p) or Tier B (`strict-p`) is on. In Tier A a top-level record of another unit
-;; is that unit's to check (its functions never read the environment unless a verified caller passes one).
+;; names an externally callable entry (xav-env-ext-entry-p), which that unit forbids from reading the environment.
 (def xav-sclo-err (lbl fns (readers xai-str-set) (env str) (strict-p bool)) -> (? str)
   (let* ((cs (xav-sclo-code-lbls lbl))
          (rd (xav-sclo-first-in cs readers)))
