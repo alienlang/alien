@@ -7,6 +7,7 @@
   (import cidr :as cidr)
   (import json_scan :as scan)
   (import web.types :as wt)
+  (import web.http_cond :as hc)
   (import web.upload :as up)
   (export StorageUploadPolicy make-storageuploadpolicy storageuploadpolicy-max-total-bytes
     storageuploadpolicy-allowed-mimes storageuploadpolicy-allow-plain-text storage-default-policy
@@ -14,6 +15,9 @@
     ObjectKey objectkey-namespace objectkey-sha256-hex objectkey-gen-id storage-object-key
     storage-namespace-p storage-object-path storage-tenant-namespace storage-generation-id
     storage-download-resp storage-safe-filename storage-known-mimes
+    storage-blob-etag storage-download-full-resp storage-download-partial-resp storage-download-unsatisfiable-resp
+    storage-download-head-resp DownloadPlan PlanHead PlanFull PlanRange storage-download-plan storage-range-clamp
+    storage-range-spec-cap
     MemStorePure memstorepure-total-bytes mem-store-new mem-store-put mem-store-get mem-store-delete
     S3SigningCfg make-s3signingcfg s3signingcfg-scheme s3signingcfg-port
     SignedS3Request signeds3request-method signeds3request-host signeds3request-authority
@@ -160,19 +164,88 @@
         (cond ((or (fx< b 32) (member b (list 34 47 59 92 127))) (ascii-name s next sb))
               (t (ascii-name s next (strbuf-push-byte! sb (if (fx>= b 128) 95 b))))))))
 
+  ;; Only a recognized committed MIME is echoed; anything else downloads as opaque bytes.
+  (def- download-mime ((mime str)) -> str
+    (if (member mime (storage-known-mimes)) mime "application/octet-stream"))
+
   ;; Force download, disable MIME sniffing, sandbox any rendering and prohibit shared or local caching.
   (def storage-download-resp ((mime str) (raw-name str) (bytes str)) -> wt/WebResp
+    (download-decorate (wt/resp-bytes 200 (download-mime mime) bytes) raw-name))
+
+  ;; Attachment metadata shared by every download reply (200, 206 and HEAD): disposition, nosniff, sandbox CSP and
+  ;; private no-store caching.
+  (def- download-decorate ((r0 wt/WebResp) (raw-name str)) -> wt/WebResp
     (let* ((name (storage-safe-filename raw-name))
            (ascii (ascii-name name 0 (strbuf-new (len name))))
            (fallback (if (equal ascii "") "download" ascii))
            (extended (if (equal name ascii) ""
              (match (url/pct-encode name) ((res/Ok a) (cat "; filename*=UTF-8''" a)) (_ ""))))
-           (ct (if (member mime (storage-known-mimes)) mime "application/octet-stream"))
-           (r (wt/resp-bytes 200 ct bytes))
-           (r (wt/resp-with-header r "Content-Disposition" (cat "attachment; filename=\"" fallback "\"" extended)))
+           (r (wt/resp-with-header r0 "Content-Disposition" (cat "attachment; filename=\"" fallback "\"" extended)))
            (r (wt/resp-with-header r "X-Content-Type-Options" "nosniff"))
            (r (wt/resp-with-header r "Content-Security-Policy" "default-src 'none'; sandbox")))
       (wt/resp-with-header r "Cache-Control" "private, no-store")))
+
+  ;; Strong entity-tag of an immutable content-addressed blob: its SHA-256, so equal tags mean equal bytes.
+  (def storage-blob-etag ((key ObjectKey)) -> str
+    (cat "\"" (objectkey-sha256-hex key) "\""))
+
+  ;; Advertise single byte-range support and the strong validator If-Range is checked against.
+  (def- ranged-meta ((r wt/WebResp) (etag str)) -> wt/WebResp
+    (wt/resp-with-header (wt/resp-with-header r "Accept-Ranges" "bytes") "ETag" etag))
+
+  ;; Full 200 download of verified bytes, advertising Accept-Ranges and the blob ETag.
+  (def storage-download-full-resp ((mime str) (raw-name str) (etag str) (bytes str)) -> wt/WebResp
+    (ranged-meta (storage-download-resp mime raw-name bytes) etag))
+
+  ;; 206 Partial Content carrying bytes start..end of total with a matching Content-Range.
+  (def storage-download-partial-resp ((mime str) (raw-name str) (etag str) (start i64) (end i64) (total i64) (bytes str))
+    -> wt/WebResp
+    (wt/resp-with-header (ranged-meta (download-decorate (wt/resp-bytes 206 (download-mime mime) bytes) raw-name) etag)
+      "Content-Range" (hc/content-range-value start end total)))
+
+  ;; 416 Range Not Satisfiable with Content-Range: bytes */total and no representation metadata.
+  (def storage-download-unsatisfiable-resp ((total i64)) -> wt/WebResp
+    (let* ((r (wt/resp-with-header (wt/resp-empty 416) "Content-Range" (hc/content-range-unsatisfied total)))
+           (r (wt/resp-with-header r "Accept-Ranges" "bytes"))
+           (r (wt/resp-with-header r "X-Content-Type-Options" "nosniff")))
+      (wt/resp-with-header r "Cache-Control" "private, no-store")))
+
+  ;; Bodyless HEAD download metadata: the GET headers and RespHeadLen total, so the transport frames the exact
+  ;; Content-Length with zero body bytes.
+  (def storage-download-head-resp ((mime str) (raw-name str) (etag str) (total i64)) -> wt/WebResp
+    (ranged-meta
+      (download-decorate (wt/make-webresp 200 (list (cons "content-type" (download-mime mime))) nil (wt/RespHeadLen total) nil)
+        raw-name)
+      etag))
+
+  ;; What a download request asks for: HEAD metadata, the full body, or one validated byte range.
+  (data DownloadPlan (PlanHead) (PlanFull) (PlanRange (spec hc/RangeSpec)))
+
+  ;; Plan a GET/HEAD download: HEAD never ranges; a Range applies only when it is one field line parseable as one
+  ;; byte-range-spec and If-Range is absent or strongly matches etag (repeated Range lines, or a weak, malformed or
+  ;; mismatched If-Range, mean a full 200).
+  (def storage-download-plan ((req wt/WebReq) (etag str)) -> DownloadPlan
+    (let ((rh (hc/range-field (wt/req-headers-all req "range"))))
+      (cond
+        ((equal (wt/webreq-method req) "HEAD") (PlanHead))
+        ((or (null rh) (not (hc/if-range-permits-p (wt/req-headers-all req "if-range") etag))) (PlanFull))
+        (t (let ((spec (hc/range-spec-parse rh))) (if (null spec) (PlanFull) (PlanRange spec)))))))
+
+  ;; Last byte actually served for a satisfied range, bounded so at most cap bytes are ever read; a cap <= 0 yields
+  ;; start - 1 (an empty span), which callers treat as a failed read.
+  (def storage-range-clamp ((start i64) (end i64) (cap i64)) -> i64
+    (cond ((fx<= cap 0) (fx- start 1))
+          ((fx> (fx+ (fx- end start) 1) cap) (fx- (fx+ start cap) 1))
+          (t end)))
+
+  ;; Bound a range-spec forwarded to an origin to at most cap bytes before the length is known; nil when cap <= 0
+  ;; (nothing may be read, so the caller fails closed).
+  (def storage-range-spec-cap ((spec hc/RangeSpec) (cap i64)) -> (? hc/RangeSpec)
+    (if (fx<= cap 0) nil
+      (match spec
+        ((hc/RangeFromTo a b) (hc/RangeFromTo a (storage-range-clamp a b cap)))
+        ((hc/RangeFrom a) (hc/RangeFromTo a (fx- (fx+ a cap) 1)))
+        ((hc/RangeSuffix k) (hc/RangeSuffix (if (fx> k cap) cap k))))))
 
   ;; Create empty quota state; a negative capacity cannot permit writes.
   (def mem-store-new ((cap i64)) -> MemStorePure (make-memstorepure (map) 0 (if (fx< cap 0) 0 cap)))

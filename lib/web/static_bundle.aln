@@ -267,52 +267,13 @@
       (get-or (get-or (staticbundle-variant-tags b) path (map)) enc (weak-variant-tag base enc))))
 
   ;; Parse an RFC 9110 single byte-range header ("bytes=S-E", "bytes=S-", "bytes=-N"); ignores multi-range, non-bytes,
-  ;; and a non-zero suffix-range of an empty body (satisfiable, yet inexpressible as a 206).
+  ;; and a non-zero suffix-range of an empty body (satisfiable, yet inexpressible as a 206). Shares hc/range-select
+  ;; with blob storage so both answer the same 206/416/200 for the same field.
   (def static-parse-byte-range ((hdr str) (total i64)) -> ByteRange
-    (let* ((t0 (wt/trim-ows hdr))
-           (n (len t0)))
-      (if (or (fx< n 7) (not (equal (wt/ascii-lower (sub t0 0 6)) "bytes=")))
-        (RangeIgnore)
-        (let ((spec (wt/trim-ows (sub t0 6 n))))
-          (if (or (fx= (len spec) 0) (fx>= (bytes-find-byte spec 0 44) 0))
-            (RangeIgnore)
-            (let ((dash (bytes-find-byte spec 0 45)))
-              (if (or (fx< dash 0) (fx>= (bytes-find-byte spec (fx+ dash 1) 45) 0))
-                (RangeIgnore)
-                (let ((s-str (sub spec 0 dash))
-                      (e-str (sub spec (fx+ dash 1) (len spec))))
-                  (cond
-                    ((and (fx= (len s-str) 0) (fx= (len e-str) 0)) (RangeIgnore))
-                    ((fx= (len s-str) 0)
-                     (let ((suf (wt/parse-nonneg-i64-strict e-str)))
-                       (cond
-                         ((null suf) (RangeIgnore))
-                         ((fx<= suf 0) (RangeUnsatisfiable))
-                         ;; RFC 9110 14.1.2: on an empty representation a non-zero suffix-range is satisfiable, but no
-                         ;; 206 Content-Range can express it, so Range is ignored (14.2): a full (empty) 200, never 416.
-                         ((fx<= total 0) (RangeIgnore))
-                         (t (let ((st (if (fx>= suf total) 0 (fx- total suf))))
-                              (RangeValid st (fx- total 1)))))))
-                    ((fx= (len e-str) 0)
-                     (let ((st (wt/parse-nonneg-i64-strict s-str)))
-                       (cond
-                         ((null st) (RangeIgnore))
-                         ((or (fx<= total 0) (fx>= st total)) (RangeUnsatisfiable))
-                         (t (RangeValid st (fx- total 1))))))
-                    (t
-                     (let ((st (wt/parse-nonneg-i64-strict s-str))
-                           (en (wt/parse-nonneg-i64-strict e-str)))
-                       (cond
-                         ((or (null st) (null en) (fx> st en)) (RangeIgnore))
-                         ((or (fx<= total 0) (fx>= st total)) (RangeUnsatisfiable))
-                         (t (RangeValid st (if (fx>= en total) (fx- total 1) en)))))))))))))))
-
-  ;; True iff If-Range allows partial content (absent, or exact strong ETag match; weak ETags never match If-Range).
-  (def- if-range-allows-p ((lines (list str)) (etag str)) -> bool
-    (or (null lines)
-        (and (null (cdr lines))
-             (let ((want (hc/etag-parse (car lines))) (current (hc/etag-parse etag)))
-               (and (not (null want)) (not (null current)) (hc/etag-strong-eq want current))))))
+    (match (hc/range-select hdr total)
+      ((hc/RangeOk s e) (RangeValid s e))
+      ((hc/RangeNotSatisfiable) (RangeUnsatisfiable))
+      ((hc/RangeNone) (RangeIgnore))))
 
   ;; Attach optional Content-Encoding and Vary: Accept-Encoding headers when pre-compressed variants exist.
   (def- apply-encoding-headers ((resp wt/WebResp) (has-variants bool) (enc (? str))) -> wt/WebResp
@@ -323,21 +284,22 @@
                    (wt/webresp-trailers resp) (wt/webresp-body resp) (wt/webresp-raw-html-unsafe resp))))
         (if (null enc) r1 (wt/resp-with-header r1 "content-encoding" enc)))))
 
-  ;; Build a full 200 or partial 206/416 response for an in-memory asset body with Range (GET only) and If-Range handling.
+  ;; Build a full 200 or partial 206/416 response for an in-memory asset body with Range (GET only, one field line;
+  ;; repeated Range lines are ignored) and If-Range handling.
   (def- serve-in-memory ((b StaticBundle) (req wt/WebReq) (path str) (va wt/VerifiedAsset)
                          (body str) (etag str) (has-variants bool) (enc (? str))) -> wt/WebResp
     (let* ((ct (wt/verifiedasset-content-type va))
            (total (len body))
            (is-get (equal (wt/webreq-method req) "GET"))
-           (range-hdr (wt/req-header-get req "range"))
+           (range-hdr (hc/range-field (wt/req-headers-all req "range")))
            (if-range (wt/req-headers-all req "if-range"))
-           (rng (if (and is-get (not (null range-hdr)) (if-range-allows-p if-range etag))
+           (rng (if (and is-get (not (null range-hdr)) (hc/if-range-permits-p if-range etag))
                   (static-parse-byte-range range-hdr total)
                   (RangeIgnore))))
       (match rng
         ((RangeUnsatisfiable)
          (let* ((r0 (wt/resp-empty 416))
-                (r1 (wt/resp-with-header r0 "content-range" (cat "bytes */" (str total))))
+                (r1 (wt/resp-with-header r0 "content-range" (hc/content-range-unsatisfied total)))
                 (r2 (wt/resp-with-header r1 "accept-ranges" "bytes"))
                 (r3 (wt/resp-with-header r2 "x-content-type-options" "nosniff")))
            (apply-encoding-headers r3 has-variants nil)))
@@ -346,7 +308,7 @@
                 (r0 (if (and (wt/verifiedasset-allow-html va) (wt/forbidden-html-mime-p ct))
                       (wt/resp-with-header (wt/resp-raw-html-unsafe 206 slice) "content-type" ct)
                       (wt/resp-bytes 206 ct slice)))
-                (r1 (wt/resp-with-header r0 "content-range" (cat "bytes " (str s) "-" (str e) "/" (str total))))
+                (r1 (wt/resp-with-header r0 "content-range" (hc/content-range-value s e total)))
                 (r2 (wt/resp-with-header r1 "accept-ranges" "bytes"))
                 (r3 (apply-bundle-headers r2 b path etag)))
            (apply-encoding-headers r3 has-variants enc)))
