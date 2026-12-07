@@ -1559,12 +1559,16 @@ function xarTyMentionsTpsetP(ty, tpset) {
  */
 /** @returns {string} */
 function xarCppRenderParamType(ty, kw, env, stbl) {
-  const base = xarCppRenderType(ty, kw, env, stbl);
-  const tpset = xarEffTpset(null, stbl);
-  if ((al_truthy(xarTyIsFnP(ty)) && (!(tpset === null)) && al_truthy(xarTyMentionsTpsetP(ty, tpset)))) {
-    return ("std::type_identity_t<" + base + ">");
+  if (al_truthy(xarT21BorTypeP(ty))) {
+    return xarT21BorViewCpp(ty, kw, env, stbl);
   } else {
-    return base;
+    const base = xarCppRenderType(ty, kw, env, stbl);
+    const tpset = xarEffTpset(null, stbl);
+    if ((al_truthy(xarTyIsFnP(ty)) && (!(tpset === null)) && al_truthy(xarTyMentionsTpsetP(ty, tpset)))) {
+      return ("std::type_identity_t<" + base + ">");
+    } else {
+      return base;
+    }
   }
 }
 

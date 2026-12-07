@@ -72,7 +72,19 @@ def xa_air_h2l_f64_site_p(op, args):
                                     if al_equal(callee, "rt_b_f32_vec_ref")
                                     else al_or(
                                         string_eq_at(callee, 0, "rt_b_f64"),
-                                        lambda: (True if al_equal(callee, "rt_b_bits_to_f64") else xa_word_rt_f64_p(callee))
+                                        lambda: (
+                                            True
+                                            if al_equal(callee, "rt_b_bits_to_f64")
+                                            else (
+                                                True
+                                                if al_equal(callee, "rt_ffi_read_f64")
+                                                else (
+                                                    True
+                                                    if al_equal(callee, "rt_ffi_read_f32")
+                                                    else (True if al_equal(callee, "rt_ffi_f64_dot_ptr") else xa_word_rt_f64_p(callee))
+                                                )
+                                            )
+                                        )
                                     )
                                 )
                             )
@@ -476,11 +488,21 @@ def xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, attrs, valtbl):
         pairp(dsts) and
         (tail(dsts) is None) and
         al_truthy((lambda d0ty: (al_bool((d0ty is None)) or al_equal(d0ty, "val")))(xa_air_v_dst_type(head(dsts)))) and
-        (xa_air_v_get_attr(attrs, "cap") is None) and
         pairp(args) and
         al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym"))):
         cname = str(xa_air_v_op_arg1(nth(0, args)))
-        if (al_equal(cname, "rt_b_f64_sqrt") and
+        ca = xa_air_v_get_attr(attrs, "cap")
+        if (((ca is None) or al_equal(str(tail(ca)), "ffi")) and
+            (al_equal(cname, "rt_ffi_write_f64") or al_equal(cname, "rt_ffi_write_f32")) and
+            al_num_eq(xa_list_len(args), 4) and
+            (not (nth(0, head(dsts)) is None)) and
+            al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
+            al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val") and
+            al_equal(xa_air_v_op_type(nth(3, args), valtbl), "val")):
+            return sym("f64-set")
+        elif (not (ca is None)):
+            return None
+        elif (al_equal(cname, "rt_b_f64_sqrt") and
             al_num_eq(xa_list_len(args), 2) and
             al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val")):
             return sym("sqrt")
@@ -528,11 +550,17 @@ def xa_air_h2l_is_f64_box_cand_p(op, args, orig_args, dsts, attrs, valtbl, block
             return True
         elif (al_equal(op, "call.rt") and
             ((d0ty is None) or al_equal(d0ty, "val")) and
-            (xa_air_v_get_attr(attrs, "cap") is None) and
             pairp(args) and
             al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym"))):
             cname = str(xa_air_v_op_arg1(nth(0, args)))
-            if ((not (xa_air_h2l_f64_bin_lop(cname) is None)) and
+            ca = xa_air_v_get_attr(attrs, "cap")
+            if (((ca is None) or al_equal(str(tail(ca)), "ffi")) and
+                (al_truthy(xa_air_h2l_ffi_f64_read_p(cname, args, valtbl)) or
+                    al_truthy(xa_air_h2l_ffi_f64_dot_p(cname, args, nth(0, head(dsts)), valtbl)))):
+                return True
+            elif (not (ca is None)):
+                return None
+            elif ((not (xa_air_h2l_f64_bin_lop(cname) is None)) and
                 al_num_eq(xa_list_len(args), 3) and
                 al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
                 al_equal(xa_air_v_op_type(nth(2, args), valtbl), "val")):

@@ -1949,6 +1949,7 @@ static bool rt_nccl_split(RtState *st, int parent_id, int new_id, int color, int
     }
     RtDistGroup *pg = &g_dist_groups[new_id];
     memset(pg, 0, sizeof(*pg));
+    pg->owner = g_rt_reg_owner;
     pg->pg_id = new_id;
     pg->rank = sub_rank;
     pg->world_size = nm;
@@ -3764,7 +3765,7 @@ static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, char **toks, 
             snprintf(errbuf, errsz, "DIST_P2P_AR_INFO expects pg");
             return -1;
         }
-        if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS || !g_dist_groups[pg_id].active) {
+        if (!rt_dist_group_live(pg_id)) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
             return -1;
@@ -3900,7 +3901,7 @@ static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, char **toks, 
             snprintf(errbuf, errsz, "DIST_PG_INFO expects pg");
             return -1;
         }
-        if (pg_id < 0 || pg_id >= RT_MAX_DIST_GROUPS || !g_dist_groups[pg_id].active) {
+        if (!rt_dist_group_live(pg_id)) {
             strcpy(errcode, "ERR_INVALID_ARG");
             snprintf(errbuf, errsz, "invalid or inactive pg_id %d", pg_id);
             return -1;
@@ -3908,7 +3909,7 @@ static int rt_nccl_p2p_try_dispatch(RtState *st, const char *verb, char **toks, 
         const RtDistGroup *pg = &g_dist_groups[pg_id];
         rt_nccl_p2p_resolve(st);
         int live = 0;
-        for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) live += g_dist_groups[i].active ? 1 : 0;
+        for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) live += rt_dist_group_live(i) ? 1 : 0;
         char osb[256] = {0};
         rt_os_pg_info(st, pg, osb, sizeof(osb));
         snprintf(payload, payload_sz, "rank=%d world=%d backend=%s aborted=%d nccl_version=%d p2p=%d live_groups=%d"

@@ -3434,7 +3434,7 @@ function xarRunSelfTest() {
   } else {
     const _pf = xarPreflightTd(td);
     const t0 = sysTimeNs();
-    const t18cOk = xarStT18cBorrows();
+    const t18cOk = xarStT18cBorrows(td);
     const argv0 = head(sysArgv());
     const selfExe = ((stringp(argv0) && (stringFind(argv0, "/", 0n) >= 0n)) ? argv0 : "/proc/self/exe");
     const order = [

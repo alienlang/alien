@@ -10,11 +10,13 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
@@ -308,7 +310,9 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_b_f32_vec_dot") ||
         (rtn == "rt_b_f64_vec_sum") ||
         (rtn == "rt_b_f64_vec_dot") ||
-        (rtn == "rt_ffi_read_f64")) {
+        (rtn == "rt_ffi_read_f64") ||
+        (rtn == "rt_ffi_read_f32") ||
+        (rtn == "rt_ffi_f64_dot_ptr")) {
         vec!["kind", "f64"]
     } else if ((rtn == "rt_b_f64_to_str") ||
         (rtn == "rt_b_number_to_string") ||
@@ -360,6 +364,7 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
         (rtn == "rt_ffi_read_i64_fx") ||
         (rtn == "rt_ffi_read_i32") ||
         (rtn == "rt_ffi_read_u32") ||
+        (rtn == "rt_ffi_read_u32_be") ||
         (rtn == "rt_ffi_memcpy") ||
         (rtn == "rt_ffi_memset") ||
         (rtn == "rt_ffi_find_json_special") ||
@@ -381,7 +386,10 @@ pub fn xa_air_opt_h_rt_proven_fact(rtn: Val) -> Val {
     } else if ((rtn == "rt_ffi_write_i64") ||
         (rtn == "rt_ffi_write_i32") ||
         (rtn == "rt_ffi_write_u8") ||
-        (rtn == "rt_ffi_write_f64")) {
+        (rtn == "rt_ffi_write_f64") ||
+        (rtn == "rt_ffi_write_f32") ||
+        (rtn == "rt_ffi_write_u32_be") ||
+        (rtn == "rt_ffi_write_u64_be")) {
         vec!["tag", 7]
     } else if ((rtn == "rt_ffi_read_i64_vec") ||
         (rtn == "rt_b_i64_vec_make") ||
@@ -2252,30 +2260,54 @@ pub fn xa_air_opt_h_inline_leaf_rt_p(rt_name: Val) -> Val {
                                                         (
                                                             (rt_name == "rt_ffi_write_i32") ||
                                                             (
-                                                                (rt_name == "rt_ffi_write_i64") ||
+                                                                (rt_name == "rt_ffi_read_u32_be") ||
                                                                 (
-                                                                    (rt_name == "rt_ffi_write_f64") ||
+                                                                    (rt_name == "rt_ffi_write_u32_be") ||
                                                                     (
-                                                                        (rt_name == "rt_ffi_scan_copy_json_str") ||
+                                                                        (rt_name == "rt_ffi_read_u64_be") ||
                                                                         (
-                                                                            (rt_name == "rt_ffi_parse_i64_to") ||
+                                                                            (rt_name == "rt_ffi_write_u64_be") ||
                                                                             (
-                                                                                (rt_name == "rt_ffi_read_leb128_to") ||
+                                                                                (rt_name == "rt_ffi_write_i64") ||
                                                                                 (
-                                                                                    (rt_name == "rt_ffi_read_zigzag_to") ||
+                                                                                    (rt_name == "rt_ffi_read_f64") ||
                                                                                     (
-                                                                                        (rt_name == "rt_ffi_read_zigzag_array") ||
+                                                                                        (rt_name == "rt_ffi_write_f64") ||
                                                                                         (
-                                                                                            (rt_name == "rt_ffi_parse_f64_to") ||
+                                                                                            (rt_name == "rt_ffi_read_f32") ||
                                                                                             (
-                                                                                                (rt_name == "rt_ffi_write_leb128") ||
+                                                                                                (rt_name == "rt_ffi_write_f32") ||
                                                                                                 (
-                                                                                                    (rt_name == "rt_ffi_write_zigzag") ||
+                                                                                                    (rt_name == "rt_ffi_f64_dot_ptr") ||
                                                                                                     (
-                                                                                                        (rt_name == "rt_ffi_write_zigzag_from") ||
+                                                                                                        (rt_name == "rt_ffi_scan_copy_json_str") ||
                                                                                                         (
-                                                                                                            (rt_name == "rt_ffi_write_zigzag_array") ||
-                                                                                                            ((rt_name == "rt_ffi_write_bytes") || (rt_name == "rt_ffi_write_i64_dec"))
+                                                                                                            (rt_name == "rt_ffi_parse_i64_to") ||
+                                                                                                            (
+                                                                                                                (rt_name == "rt_ffi_read_leb128_to") ||
+                                                                                                                (
+                                                                                                                    (rt_name == "rt_ffi_read_zigzag_to") ||
+                                                                                                                    (
+                                                                                                                        (rt_name == "rt_ffi_read_zigzag_array") ||
+                                                                                                                        (
+                                                                                                                            (rt_name == "rt_ffi_parse_f64_to") ||
+                                                                                                                            (
+                                                                                                                                (rt_name == "rt_ffi_write_leb128") ||
+                                                                                                                                (
+                                                                                                                                    (rt_name == "rt_ffi_write_zigzag") ||
+                                                                                                                                    (
+                                                                                                                                        (rt_name == "rt_ffi_write_zigzag_from") ||
+                                                                                                                                        (
+                                                                                                                                            (rt_name == "rt_ffi_write_zigzag_array") ||
+                                                                                                                                            ((rt_name == "rt_ffi_write_bytes") || (rt_name == "rt_ffi_write_i64_dec"))
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
                                                                                                         )
                                                                                                     )
                                                                                                 )
@@ -3597,7 +3629,7 @@ pub fn xa_air_opt_h_inline_insts(insts: Val, i: Val, n: Val, caller_name: Val, c
                 xa_air_opt_h_inline_count_insts_blks(cblocks, 0, cnb, 0)
             };
             let est_max = al_wrap((tot_cni + al_wrap((xa_list_len(cargs) + al_wrap((xa_list_len(dsts) + cnb))))));
-            let caller_budget = (if (callee_caps == 0) { 360 } else { 200 });
+            let caller_budget = (if (callee_caps == 0) { 360 } else { 300 });
             let can_inline = if al_truthy(&(xa_air_cap_allowed_p(callee_caps, caller_caps))) {
                 if (al_wrap((added + est_max)) <= caller_budget) {
                     if al_truthy(&(xa_air_opt_h_inline_args_match_p(cargs, cparams, cur_vt))) {
@@ -3859,10 +3891,20 @@ pub fn xa_air_opt_h_fn_leaf_only_p(fn_: Val) -> Val {
 /// caller's block). Multi-block pure DAG LEAF callees are allowed since `cand-map` already validates
 /// acyclicity and `<= 320` insts (within the 360-inst pure caller budget). Callsite additionally
 /// requires `(null attrs)` to preserve `ret-guard`.
-pub fn xa_air_opt_h_tc_devirt_ok_p(callee: Val) -> Val {
+pub fn xa_air_opt_h_tc_devirt_ok_p(callee: Val, caller_caps: Val) -> Val {
     if (!callee.is_none()) {
         if (!al_truthy(&(xa_air_opt_h_inline_fn_forbidden_attr_p(callee)))) {
-            if (xa_air_fn_caps(callee) == 0) {
+            if al_truthy(&({
+                    let cc = {
+                        let c = xa_air_fn_caps(callee);
+                        if numberp(c) {
+                            c
+                        } else {
+                            0
+                        }
+                    };
+                    (if ((cc == 0) || (cc == 512)) { xa_air_cap_allowed_p(cc, caller_caps) } else { None })
+                })) {
                 if (xa_list_len(xa_air_fn_rets(callee)) == 1) {
                     xa_air_opt_h_fn_leaf_only_p(callee)
                 } else {
@@ -3882,7 +3924,7 @@ pub fn xa_air_opt_h_tc_devirt_ok_p(callee: Val) -> Val {
 /// Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a
 /// trailing `(= tcd_N val (call (sym <leaf>) args...))` instruction and a `(ret (var tcd_N))` terminator.
 /// Returns `(blk used-names cnt)`; unchanged when no eligible tailcall.
-pub fn xa_air_opt_h_tc_devirt_blk(blk: Val, caller_name: Val, caller_rets: Val, cand_map: Val, used_names: Val, cnt: Val) -> Val {
+pub fn xa_air_opt_h_tc_devirt_blk(blk: Val, caller_name: Val, caller_caps: Val, caller_rets: Val, cand_map: Val, used_names: Val, cnt: Val) -> Val {
     let term = xa_air_blk_term(blk);
     if term.is_none() {
         vec![blk, used_names, cnt]
@@ -3899,7 +3941,7 @@ pub fn xa_air_opt_h_tc_devirt_blk(blk: Val, caller_name: Val, caller_rets: Val, 
         let callee = (if (cnm.is_none() || (cnm == caller_name)) { None } else { cand_map.get(cnm) });
         let ok = if (!callee.is_none()) {
             if xa_air_term_attrs(term).is_none() {
-                if al_truthy(&(xa_air_opt_h_tc_devirt_ok_p(callee))) {
+                if al_truthy(&(xa_air_opt_h_tc_devirt_ok_p(callee, caller_caps))) {
                     ((xa_list_len(caller_rets) == 1) && (head(caller_rets) == head(xa_air_fn_rets(callee))))
                 } else {
                     None
@@ -3939,16 +3981,16 @@ pub fn xa_air_opt_h_tc_devirt_blk(blk: Val, caller_name: Val, caller_rets: Val, 
 }
 
 /// Walk every block of `fn` running `xa-air-opt-h-tc-devirt-blk`; if any changed, rebuild the function.
-pub fn xa_air_opt_h_tc_devirt_fn_loop(blocks: Val, i: Val, n: Val, caller_name: Val, caller_rets: Val, cand_map: Val, used_names: Val, cnt: Val, acc: Val, chg: Val) -> Val {
+pub fn xa_air_opt_h_tc_devirt_fn_loop(blocks: Val, i: Val, n: Val, caller_name: Val, caller_caps: Val, caller_rets: Val, cand_map: Val, used_names: Val, cnt: Val, acc: Val, chg: Val) -> Val {
     if (i >= n) {
         vec![xa_air_list_to_vec(reverse(acc)), chg]
     } else {
         let blk = al_vec_ref(blocks, i);
-        let dr = xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_rets, cand_map, used_names, cnt);
+        let dr = xa_air_opt_h_tc_devirt_blk(blk, caller_name, caller_caps, caller_rets, cand_map, used_names, cnt);
         let nb = nth(0, dr);
         let nused = nth(1, dr);
         let ncnt = nth(2, dr);
-        xa_air_opt_h_tc_devirt_fn_loop(blocks, al_wrap((i + 1)), n, caller_name, caller_rets, cand_map, nused, ncnt, cons(nb, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(nb, blk))) }))
+        xa_air_opt_h_tc_devirt_fn_loop(blocks, al_wrap((i + 1)), n, caller_name, caller_caps, caller_rets, cand_map, nused, ncnt, cons(nb, acc), (if al_truthy(&(chg)) { chg } else { (!(al_eq(nb, blk))) }))
     }
 }
 
@@ -3956,6 +3998,14 @@ pub fn xa_air_opt_h_tc_devirt_fn_loop(blocks: Val, i: Val, n: Val, caller_name: 
 pub fn xa_air_opt_h_tc_devirt_fn(fn_: Val, cand_map: Val) -> Val {
     let blocks = xa_air_fn_blocks(fn_);
     let nb = blocks.len();
+    let cc = {
+        let c = xa_air_fn_caps(fn_);
+        if numberp(c) {
+            c
+        } else {
+            0
+        }
+    };
     let used = {
         let v = xa_air_fn_valtbl(fn_);
         if mapp(v) {
@@ -3964,7 +4014,7 @@ pub fn xa_air_opt_h_tc_devirt_fn(fn_: Val, cand_map: Val) -> Val {
             HashMap::new()
         }
     };
-    let dr = xa_air_opt_h_tc_devirt_fn_loop(blocks, 0, nb, xa_air_fn_name(fn_), xa_air_fn_rets(fn_), cand_map, used, 0, None, None);
+    let dr = xa_air_opt_h_tc_devirt_fn_loop(blocks, 0, nb, xa_air_fn_name(fn_), cc, xa_air_fn_rets(fn_), cand_map, used, 0, None, None);
     if (nth(1, dr)).is_none() {
         fn_
     } else {

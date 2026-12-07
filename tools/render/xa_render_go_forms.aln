@@ -419,7 +419,7 @@
         ((pairp ps)
          (bind (sym has-ty ty has-pred pred) (xar-split-typed-param (car ps))
            (bind (nm env2) (xar-L-env-alloc-wild sym env)
-             (let* ((tys (if has-ty ((xar-L-pick xar-L-render-type xar-L-render-param-type) ty kw env stbl) (xar-L-pick "any" "auto")))
+             (let* ((tys (if has-ty ((xar-L-pick xar-L-render-type xar-L-render-param-type) (xar-L-pick (xar-t21-bor-erase ty) ty) kw env stbl) (xar-L-pick "any" "auto")))
                     (nacc-p (if has-pred (cons pred acc-p) acc-p))
                     (nacc-u (if (and has-ty (xar-ty-is-unique-p ty))
                               (cons (cat nm ": " (str ty)) acc-u)
@@ -552,6 +552,7 @@
                                        (t "")))
                            (cap-cmt (if (null cap-s) "" (cat "// !caps: " (xar-sanitize-comment cap-s nil) "\n")))
                            (uniq-cmt (if (null uniq-all) "" (cat "// !unique: " (xar-sanitize-comment (string-join uniq-all ", ") nil) "\n")))
+                           (bor-cmt (xar-t21-bor-comment params pnames0 "// &borrow: "))
                            (dec-s (xar-go-render-contract-comments decs "decreases" env1 stbl-fn nil))
                            (req-s (xar-go-render-contract-asserts reqs "requires" env1 stbl-fn nil))
                            (pstr (xar-go-fmt-params pnames ptypes has-rest nil))
@@ -573,7 +574,7 @@
                                     (cat res-bind
                                       (xar-go-render-contract-asserts ens "ensures" env-ens stbl-fn nil)
                                       "\treturn " res-nm "\n")))))))
-                      (cat kind-cmt req-note cap-cmt uniq-cmt
+                      (cat kind-cmt req-note cap-cmt uniq-cmt bor-cmt
                         "func " fn-name tdecl "(" pstr ")" ret-sp " {\n"
                         dec-s req-s bstr "}\n\n"))))))))))))))
 

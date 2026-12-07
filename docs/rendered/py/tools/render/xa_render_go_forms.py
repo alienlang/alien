@@ -571,7 +571,12 @@ xar_cge_m_twin(
                                                     ))
                                         )((cons(pred, acc_p) if al_truthy(has_pred) else acc_p))
                                 )((
-                                        (xar_l_pick(xar_l_render_type, xar_l_render_param_type))(ty, kw, env, stbl)
+                                        (xar_l_pick(xar_l_render_type, xar_l_render_param_type))(
+                                            xar_l_pick(xar_t21_bor_erase(ty), ty),
+                                            kw,
+                                            env,
+                                            stbl
+                                        )
                                         if al_truthy(has_ty)
                                         else xar_l_pick("any", "auto")
                                     ))
@@ -737,6 +742,7 @@ def xar_go_render_defun_env(form, kind_tag, env0, stbl):
             if (uniq_all is None)
             else ("// !unique: " + xar_sanitize_comment(string_join(uniq_all, ", "), None) + "\n")
         )
+        bor_cmt = xar_t21_bor_comment(params, pnames0, "// &borrow: ")
         dec_s = xar_go_render_contract_comments(decs, "decreases", env1, stbl_fn, None)
         req_s = xar_go_render_contract_asserts(reqs, "requires", env1, stbl_fn, None)
         pstr = xar_go_fmt_params(pnames, ptypes, has_rest, None)
@@ -751,7 +757,7 @@ def xar_go_render_defun_env(form, kind_tag, env0, stbl):
                         else ("\t" + res_nm + " := func()" + ret_sp + " {\n" + xar_go_render_stmts(body, ret_mode, 2, env1, stbl_body, None, None) + "\t}()\n")
                     ))
         )(*(xar_go_env_alloc(sym("result"), env1)))))
-        return (kind_cmt + req_note + cap_cmt + uniq_cmt + "func " + fn_name + tdecl + "(" + pstr + ")" + ret_sp + " {\n" + dec_s + req_s + bstr + "}\n\n")
+        return (kind_cmt + req_note + cap_cmt + uniq_cmt + bor_cmt + "func " + fn_name + tdecl + "(" + pstr + ")" + ret_sp + " {\n" + dec_s + req_s + bstr + "}\n\n")
 
 # Convert generic type parameter names to PascalCase Go type parameter identifiers.
 def xar_go_pascal_tparams(tparams, kw, acc):

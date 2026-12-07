@@ -10,6 +10,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -1445,7 +1446,7 @@ pub fn xar_bind_typed_params_rest(ps: Val, is_macro: Val, env: Val, stbl: Val, l
     } else if pairp(ps) {
         let (sym_2, has_ty, ty, has_pred, pred) = xar_split_typed_param(head(ps));
         let (nm, env2) = xar_env_alloc_wild(sym_2, env, lang, true);
-        let tys = (if al_truthy(&(has_ty)) { xar_render_type_in(ty, lang, kw, env, stbl) } else { None });
+        let tys = (if al_truthy(&(has_ty)) { xar_t21_bor_view(ty, lang, kw, env, stbl) } else { None });
         let nacc_p = (if al_truthy(&(has_pred)) { cons(pred, acc_p) } else { acc_p });
         let nacc_u = if (al_truthy(&(has_ty)) && al_truthy(&(xar_ty_is_unique_p(ty)))) {
             cons(concat(nm, ": ", ty.to_string()), acc_u)
@@ -1990,21 +1991,22 @@ pub fn xar_render_defun_env_ex(form: Val, is_local: Val, is_macro: Val, env0: Va
         let bstr = xar_render_stmts(body, "ret", 1, env1, stbl_tp, lang, None);
         concat(loc_cmt, jsdoc, exp2, "function ", fn_name, tgen_br, "(", pstr, "): ", ret_ann, " {\n", dec_s, bstr, "}\n\n")
     } else {
+        let stbl_rs = xar_t21_rust_bor_vars(params, stbl_tp);
         let cap_cmt = xar_render_cap_comment(cap_s, "rust");
         let uniq_cmt = xar_render_uniq_comment(uniq_all, "rust");
         let pub_ = (if (al_truthy(&(is_local)) || al_truthy(&(in_trait_impl))) { "" } else { "pub " });
         let ret_ann = (if al_truthy(&(has_ret)) { ret_ty } else { "Val" });
-        let req_s = xar_render_contract_asserts(reqs, "requires", env1, stbl_tp, "rust", None);
+        let req_s = xar_render_contract_asserts(reqs, "requires", env1, stbl_rs, "rust", None);
         let bstr = if ens.is_none() {
-            xar_render_stmts(body, "ret", 1, env1, stbl_tp, "rust", None)
+            xar_render_stmts(body, "ret", 1, env1, stbl_rs, "rust", None)
         } else {
             {
                 let res_bind = if tail(body).is_none() {
-                    concat("    let result = ", xar_indent_cont(xar_render_expr(head(body), env1, stbl_tp, "rust"), "    "), ";\n")
+                    concat("    let result = ", xar_indent_cont(xar_render_expr(head(body), env1, stbl_rs, "rust"), "    "), ";\n")
                 } else {
-                    concat("    let result = {\n", xar_render_stmts(body, "ret", 2, env1, stbl_tp, "rust", None), "    };\n")
+                    concat("    let result = {\n", xar_render_stmts(body, "ret", 2, env1, stbl_rs, "rust", None), "    };\n")
                 };
-                concat(res_bind, xar_render_contract_asserts(ens, "ensures", ens_env, stbl_tp, "rust", None), "    result\n")
+                concat(res_bind, xar_render_contract_asserts(ens, "ensures", ens_env, stbl_rs, "rust", None), "    result\n")
             }
         };
         concat(loc_cmt, req_cmt, cap_cmt, uniq_cmt, pub_, "fn ", fn_name, tgen_br, "(", pstr, ") -> ", ret_ann, rs_where, " {\n", dec_s, req_s, bstr, "}\n\n")

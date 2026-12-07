@@ -876,7 +876,13 @@ def xa_air_opt_fset_rt_p(rtn):
         al_equal(rtn, "rt_fbip_f64_vec_set") or
         (
             al_equal(rtn, "rt_b_f64_vec_set") or
-            (al_equal(rtn, "rt_fbip_f32_vec_set") or al_equal(rtn, "rt_b_f32_vec_set"))
+            (
+                al_equal(rtn, "rt_fbip_f32_vec_set") or
+                (
+                    al_equal(rtn, "rt_b_f32_vec_set") or
+                    (al_equal(rtn, "rt_ffi_write_f64") or al_equal(rtn, "rt_ffi_write_f32"))
+                )
+            )
         )
     )
 

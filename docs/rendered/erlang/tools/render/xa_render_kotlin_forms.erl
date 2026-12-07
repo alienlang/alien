@@ -1415,7 +1415,7 @@ xar_kt_bind_params_loop(Ps, IsMacro, Env, Stbl, AccN, AccT, AccP, AccU) ->
                 true -> {values, Sym_1, HasTy_1, Ty_1, HasPred_1, Pred_1} = xar_split_typed_param(al_car(Ps)),
                 {values, Nm_1, Env2_1} = xar_kt_alloc_fn_param(Sym_1, Env),
                 Tys_1 = case al_truthy(HasTy_1) of
-                    true -> xar_kt_render_type(Ty_1, Kw, Env, Stbl);
+                    true -> xar_kt_render_type(xar_t21_bor_erase(Ty_1), Kw, Env, Stbl);
                     false -> "Any?"
                 end,
                 Np_1 = case al_truthy(HasPred_1) of

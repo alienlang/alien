@@ -24,11 +24,12 @@
  * drafts is free: the next record's p simply rewrites those KV positions. Requires the whole-step graph mode; the
  * compute-only control is not captured in this mode. */
 
-enum { L3T_KV_BF16 = 0, L3T_KV_INT8 = 1, L3T_KV_FP8 = 2, L3T_MAX_SPEC = 16 };
+enum { L3T_KV_BF16 = 0, L3T_KV_INT8 = 1, L3T_KV_FP8 = 2, L3T_MAX_SPEC = 64 };
 
 static bool rt_llama3_reject_together(void);
 static bool rt_llama3_run_step(RtLlama3Call c, RtLlama3Model *m, int steps, uint64_t *elapsed);
 static bool rt_llama3_peak(RtLlama3Call c, RtLlama3Model *m);
+static bool rt_llama3_input(RtLlama3Call c, RtLlama3Model *m, char **args);
 
 static inline const char *rt_l3t_kv_name(int kv) {
     return kv == L3T_KV_INT8 ? "int8" : (kv == L3T_KV_FP8 ? "fp8" : "bf16");
@@ -55,6 +56,8 @@ static bool rt_l3t_parse_opts(RtLlama3Call c, RtLlama3Model *m, const char *opts
     m->kv_dtype = L3T_KV_BF16;
     m->spec = 0;
     m->batch_inv = false;
+    m->local_am = false;
+    m->micro = 0;
     if (!opts || !*opts || strcmp(opts, "-") == 0) return true;
     char buf[128];
     if (strlen(opts) >= sizeof(buf)) return rt_llama3_error(c, "ERR_INVALID_ARG", "Llama-3 options too long");
@@ -65,8 +68,12 @@ static bool rt_l3t_parse_opts(RtLlama3Call c, RtLlama3Model *m, const char *opts
         else if (strcmp(tok, "kv=int8") == 0) m->kv_dtype = L3T_KV_INT8;
         else if (strcmp(tok, "kv=fp8") == 0) m->kv_dtype = L3T_KV_FP8;
         else if (strcmp(tok, "bi") == 0) m->batch_inv = true;
+        else if (strcmp(tok, "share") == 0) m->shared = true; /* W7: borrow the parked engine's weights + KV */
+        else if (strcmp(tok, "am=local") == 0) m->local_am = true; /* W7: sharded greedy argmax (no logits gather) */
+        else if (strcmp(tok, "mb=2") == 0) m->micro = 2; /* W7 R2: micro-batched compute / comm overlap */
+        else if (strcmp(tok, "pp") == 0) m->pp_req = true; /* W7 R2: pipeline-parallel prefill stage */
         else if (strncmp(tok, "spec=", 5) == 0 && rt_xf_int(tok + 5, 2, L3T_MAX_SPEC, &v)) m->spec = v;
-        else return rt_llama3_error(c, "ERR_INVALID_ARG", "Llama-3 options: kv=bf16|int8|fp8, spec=2..16, bi");
+        else return rt_llama3_error(c, "ERR_INVALID_ARG", "Llama-3 options: kv=bf16|int8|fp8, spec=2..64, bi, share, am=local, mb=2, pp");
     }
     if (m->spec && m->spec != m->batch)
         return rt_llama3_error(c, "ERR_INVALID_ARG", "Llama-3 spec=R requires batch R (the verify width)");
@@ -77,6 +84,7 @@ static bool rt_l3t_parse_opts(RtLlama3Call c, RtLlama3Model *m, const char *opts
 
 /* Per-layer paged KV pools: bf16 K / V, or u8 K / V plus f16 per-token per-head scales. Spec mode holds one sequence. */
 static bool rt_l3t_cache(RtLlama3Call c, RtLlama3Model *m) {
+    if (m->shared) return true; /* W7 share twin: the lender's pools (rt_l3t_borrow) */
     int64_t seqs = m->spec ? 1 : m->batch;
     int64_t row = (int64_t)m->shape.kv / m->world * m->shape.dh;
     int64_t tokens = seqs * m->blocks * RT_PA_BLOCK;
@@ -189,8 +197,10 @@ static bool rt_l3t_spec_prologue(RtLlama3Call c, RtLlama3Model *m) {
 
 /* LLAMA3_SPEC p t_0 .. t_{R-1}: one verify replay. Rank 0 validates and stages its record (a local rejection joins the
  * preflight poisoned); the other ranks' arguments are placeholders. Reply on every rank: wall us, the broadcast
- * record (p, t_0 .. t_{R-1}) and the R argmax ids (row j = the target's greedy token after position p + j). */
-static bool rt_l3t_spec_run(RtLlama3Call c, RtLlama3Model *m, char **args, char *reply, size_t size) {
+ * record (p, t_0 .. t_{R-1}) and the R argmax ids (row j = the target's greedy token after position p + j). W7: last > 0
+ * (LLAMA3_SPEC_FILL n p t_0 .. t_{R-1}, chunked prefill) replies only wall us, p and argmax row last - 1, which keeps the
+ * reply inside the 512-byte RPC payload at R = 64. */
+static bool rt_l3t_spec_run(RtLlama3Call c, RtLlama3Model *m, char **args, int last, char *reply, size_t size) {
     RtDistGroup *pg = rt_dist_get_group(m->pg_id, c.code, c.message, c.capacity);
     if (!pg) return false;
     if (!pg->is_nccl || pg->rank != m->rank || pg->world_size != m->world)
@@ -246,6 +256,11 @@ static bool rt_l3t_spec_run(RtLlama3Call c, RtLlama3Model *m, char **args, char 
         }
     }
     m->step = (int)rec[0] + R;
+    if (last > 0) { /* W7 LLAMA3_SPEC_FILL: wall us, p and the greedy token after position p + last - 1 only */
+        snprintf(reply, size, "%" PRIu64 " %d %d", elapsed, (int)rec[0], out[last - 1]);
+        m->have_logits = true;
+        return true;
+    }
     int n = snprintf(reply, size, "%" PRIu64, elapsed);
     for (int j = 0; j <= R && n >= 0 && (size_t)n < size; j++) {
         int k = snprintf(reply + n, size - (size_t)n, " %d", (int)rec[j]);
@@ -260,9 +275,69 @@ static bool rt_l3t_spec_run(RtLlama3Call c, RtLlama3Model *m, char **args, char 
     return true;
 }
 
+/* W7 share twin (INIT option share): a second engine over the parked engine's (st->llama3_aux) weights, norms and paged
+ * KV pools, e.g. a spec=R engine that prefills R prompt positions per step into the cache a B = 1 decode engine then
+ * continues (LLAMA3_AUX_SWAP + LLAMA3_RESUME). Only device pointers are copied: the lender keeps ownership, and the
+ * twin's own activations, plans, tables, graphs and workspaces are allocated as usual. The lender's row 0 is the twin's
+ * sequence: both map positions [0, capacity) to pages 0 .. blocks - 1 (rt_llama3_tables). INIT the twin before the
+ * lender holds a live sequence: its warmup steps write the pools at the first positions. */
+static bool rt_l3t_borrow(RtLlama3Call c, RtLlama3Model *m) {
+    const RtLlama3Model *L = c.st->llama3_aux;
+    if (!L || L->shared || L->spec || L->pg_id != m->pg_id || L->rank != m->rank || L->world != m->world ||
+        L->capacity != m->capacity || L->kv_dtype != m->kv_dtype || L->fixture != m->fixture ||
+        L->hf_ckpt != m->hf_ckpt)
+        return rt_llama3_error(c, "ERR_INVALID_ARG",
+                               "Llama-3 share needs a parked non-spec engine on the same group, capacity and KV dtype");
+    if (memcmp(&L->shape, &m->shape, sizeof(m->shape)) != 0)
+        return rt_llama3_error(c, "ERR_INVALID_ARG",
+                               "Llama-3 share twin shape mismatch (vocab, layers, heads or dims differ)");
+    m->shape = L->shape;
+    m->embed = L->embed;
+    m->head = L->head;
+    m->final_norm = L->final_norm;
+    for (int i = 0; i < L->shape.layers; i++) {
+        RtLlama3Layer *d = &m->layer[i];
+        const RtLlama3Layer *s = &L->layer[i];
+        memcpy(d->weight, s->weight, sizeof(d->weight));
+        memcpy(d->norm, s->norm, sizeof(d->norm));
+        d->qkv = s->qkv;
+        d->gu = s->gu;
+        d->keys = s->keys;
+        d->values = s->values;
+        d->kscale = s->kscale;
+        d->vscale = s->vscale;
+    }
+    m->fast_norm = L->fast_norm;
+    m->fuse_qkv = L->fuse_qkv;
+    m->fuse_gu = L->fuse_gu;
+    m->rope_theta = L->rope_theta;
+    m->rms_eps = L->rms_eps;
+    m->rope_llama3 = L->rope_llama3;
+    m->rope_factor = L->rope_factor;
+    m->rope_low_freq = L->rope_low_freq;
+    m->rope_high_freq = L->rope_high_freq;
+    m->rope_orig_max_pos = L->rope_orig_max_pos;
+    memcpy(m->rope_desc, L->rope_desc, sizeof(m->rope_desc));
+    m->weight_bytes = 0;
+    m->lender = L;
+    return true;
+}
+
+/* LLAMA3_RESUME start t_0 .. t_{B-1}: continue from `start` cached positions that another engine wrote into this
+ * engine's pools (a share twin's prefill): the input IDs and the step move, the KV history stays. */
+static bool rt_l3t_resume(RtLlama3Call c, RtLlama3Model *m, int start, char **tokens) {
+    if (!rt_llama3_input(c, m, tokens)) return false;
+    m->have_logits = false;
+    m->step = start;
+    m->ready = true;
+    m->control_due = true;
+    return true;
+}
+
 /* Frees the W5 buffers and the private kv-quant state (the stream is idle: rt_llama3_close synchronized it). */
 static void rt_l3t_close(RtState *st, RtLlama3Model *m) {
     for (int i = 0; i < m->shape.layers; i++) {
+        if (m->shared) break; /* W7: the lender owns the scales */
         rt_llama3_free(st, m->layer[i].kscale.dev_ptr);
         rt_llama3_free(st, m->layer[i].vscale.dev_ptr);
     }

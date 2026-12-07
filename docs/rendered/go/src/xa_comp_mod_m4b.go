@@ -1206,7 +1206,15 @@ func xaAirM4bInlineThinCands(names any, funs any, counts any, utbl any, privs an
 			counts,
 			utbl,
 			privs,
-			func() any { if (alTruthy(cost) && (nth(1, cost) == 0) && (alHead(cost) <= 16)) { return alPut(acc, name, func() any { if alTruthy(xaSbHasP(name, privs)) { return 0 }; return -1 }()) }; return acc }(),
+			func() any {
+				if (alTruthy(cost) &&
+					(nth(1, cost) == 0) &&
+					(alHead(cost) <= func() any { if alTruthy(xaSbHasP(name, privs)) { return 28 }; return 16 }())) {
+					return alPut(acc, name, func() any { if alTruthy(xaSbHasP(name, privs)) { return 0 }; return -1 }())
+				} else {
+					return acc
+				}
+			}(),
 		)
 	}
 }
@@ -1498,12 +1506,13 @@ func xaAirM4bInlinePlanDuals(names any, sigs any, acc any) any {
 	}
 }
 
-// Thin AIR budget: a normalized inlinee of at most 8 instructions over at most 8 blocks (a getter, an `f64` min/max/abs,
-// or a wrapper forwarding to its module's private kernel).
+// Thin AIR budget: a normalized private `def-` inlinee of at most 20 instructions over at most 10 blocks (or an
+// exported cross-module thin callee of at most 8 instructions over at most 8 blocks).
 // local
-func xaAirM4bThinFitsP(fn any) any {
+func xaAirM4bThinFitsP(fn any, privP any) any {
 	blocks := xaAirFnBlocks(fn)
-	return ((alLen(blocks) <= 8) && (xaAirOptHInlineCountInstsBlks(blocks, 0, alLen(blocks), 0) <= 8))
+	return ((alLen(blocks) <= func() any { if alTruthy(privP) { return 10 }; return 8 }()) &&
+		(xaAirOptHInlineCountInstsBlks(blocks, 0, alLen(blocks), 0) <= func() any { if alTruthy(privP) { return 20 }; return 8 }()))
 }
 
 // Split the normalized candidates `cands` (names `names`): thin ones join the thin set and inline under the per-caller
@@ -1515,12 +1524,13 @@ func xaAirM4bInlineThinSplit(names any, cands any, plan any, acc any, thin any) 
 	} else {
 		nm := alHead(names)
 		fn := alGet(cands, nm)
-		tp := xaAirM4bThinFitsP(fn)
+		pv := alGet(plan, nm)
+		tp := xaAirM4bThinFitsP(fn, (numberp(pv) && (pv >= 0)))
 		return xaAirM4bInlineThinSplit(
 			alTail(names),
 			cands,
 			plan,
-			func() any { if (alTruthy(tp) || (alGet(plan, nm) > 0)) { return alPut(acc, nm, fn) }; return acc }(),
+			func() any { if (alTruthy(tp) || (numberp(pv) && (pv > 0))) { return alPut(acc, nm, fn) }; return acc }(),
 			func() any { if alTruthy(tp) { return alPut(thin, nm, true) }; return thin }(),
 		)
 	}
@@ -1538,16 +1548,16 @@ func xaAirM4bInlineSubMap(names any, m any, keep any, acc any) any {
 	}
 }
 
-// Collapse thin-to-thin chains (an exported wrapper forwarding to a thin kernel) once, keeping an expanded body only
-// while it stays within twice the thin budget (16 instructions over 12 blocks), so a call site inlines the whole chain
-// in one pass.
+// Collapse thin-to-thin chains once, keeping an expanded body within the private (28/14) or exported (16/12) cap.
 // local
-func xaAirM4bInlineThinChain(names any, cands any, thin any, tcands any, acc any) any {
+func xaAirM4bInlineThinChain(names any, cands any, thin any, tcands any, plan any, acc any) any {
 	if (names == nil) {
 		return acc
 	} else {
 		nm := alHead(names)
 		fn := alGet(cands, nm)
+		pv := alGet(plan, nm)
+		privP := (numberp(pv) && (pv >= 0))
 		nf := func() any { if alHas(thin, nm) { return alHead(xaAirM4bInlineAirFns([]any{fn}, tcands, thin, nil)) }; return fn }()
 		nbs := xaAirFnBlocks(nf)
 		return xaAirM4bInlineThinChain(
@@ -1555,10 +1565,11 @@ func xaAirM4bInlineThinChain(names any, cands any, thin any, tcands any, acc any
 			cands,
 			thin,
 			tcands,
+			plan,
 			alPut(acc, nm, func() any {
 				if ((!(alEq(nf, fn))) &&
-					(alLen(nbs) <= 12) &&
-					(xaAirOptHInlineCountInstsBlks(nbs, 0, alLen(nbs), 0) <= 16)) {
+					(alLen(nbs) <= func() any { if alTruthy(privP) { return 14 }; return 12 }()) &&
+					(xaAirOptHInlineCountInstsBlks(nbs, 0, alLen(nbs), 0) <= func() any { if alTruthy(privP) { return 28 }; return 16 }())) {
 					return nf
 				} else {
 					return fn
@@ -1583,6 +1594,7 @@ func xaAirM4bInlineFinalCands(cands0 any, plan any) any {
 			cands,
 			thin,
 			xaAirM4bInlineSubMap(mapKeys(cands), cands, thin, map[any]any{}),
+			plan,
 			map[any]any{},
 		), thin)
 	}

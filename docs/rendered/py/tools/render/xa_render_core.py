@@ -2297,27 +2297,15 @@ def xar_strip_bang(s):
     else:
         return (None, s)
 
-# True for an exact Wave-T18 borrow head name (`&vec`, `&strbuf` ...), never a prefix (`&rest` is not a borrow).
+# True for any `&`-prefixed borrow head (`&vec`, `&strbuf`, `&Buf`, ...), excluding `&rest` and `&open`.
 def xar_t18c_bor_head_p(s) -> bool:
     return (
         stringp(s) and
         (
-            al_equal(s, "&vec") or
+            al_bool((al_len(s) > 1)) and
             (
-                al_equal(s, "&map") or
-                (
-                    al_equal(s, "&record") or
-                    (
-                        al_equal(s, "&strbuf") or
-                        (
-                            al_equal(s, "&i64-vec") or
-                            (
-                                al_equal(s, "&f64-vec") or
-                                (al_equal(s, "&f32-vec") or (al_equal(s, "&i32-vec") or al_equal(s, "&u8-vec")))
-                            )
-                        )
-                    )
-                )
+                al_bool(al_num_eq(al_at(s, 0), 38)) and
+                (al_bool((not al_equal(s, "&rest"))) and al_bool((not al_equal(s, "&open"))))
             )
         )
     )

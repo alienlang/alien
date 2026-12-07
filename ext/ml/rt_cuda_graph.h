@@ -130,7 +130,7 @@ static void rt_cgraph_pin_fallback(RtState *st, CUdeviceptr p, size_t alloc_byte
     }
 }
 
-static uint64_t g_rt_cgraph_seq = 0;
+static _Atomic uint64_t g_rt_cgraph_seq = 0;
 
 /* Records that graph h may reference block p (parked with another graph), growing owned[]. */
 static bool rt_cgraph_add_ref(RtState *st, int h, CUdeviceptr p) {
@@ -404,7 +404,7 @@ static bool rt_cgraph_begin_decl(RtState *st, int pg_id, char *errcode, char *er
     memset(&st->cgraphs[slot], 0, sizeof(st->cgraphs[slot]));
     st->cgraphs[slot].in_use = true;
     st->cgraphs[slot].id = serial * RT_MAX_CGRAPHS + slot;
-    st->cgraphs[slot].cap_seq = ++g_rt_cgraph_seq;
+    st->cgraphs[slot].cap_seq = atomic_fetch_add_explicit(&g_rt_cgraph_seq, 1u, memory_order_relaxed) + 1u;
     st->cu.cgraph_serial = serial + 1;
     st->cu.is_capturing = true;
     st->cu.capturing_gid = slot;

@@ -9,7 +9,7 @@
     chem-balance-reaction chem-conservation-laws)
 
   ;; Separate ceilings for each dense buffer, species count, reaction count and iterations.
-  (struct ChemLimits (lanes int) (species int) (reactions int) (steps int))
+  (struct ChemLimits (lanes i64) (species i64) (reactions i64) (steps i64))
 
   ;; Check for a machine-sized positive limit before any native arithmetic.
   (def- bounded? ((x int) (hi i64)) -> bool
@@ -18,19 +18,24 @@
   ;; Reject impossible policies instead of silently clipping them.
   (def chem-limits ((lanes int) (species int) (reactions int) (steps int)) -> (r/Result ChemLimits str)
     (if (and (bounded? lanes 33554432) (bounded? species 128) (bounded? reactions 512) (bounded? steps 33554432))
-      (r/Ok (make-chemlimits lanes species reactions steps))
+      (let (((l i64) (validated-list lanes)) ((s i64) (validated-list species))
+            ((r0 i64) (validated-list reactions)) ((k i64) (validated-list steps)))
+        (r/Ok (make-chemlimits l s r0 k)))
       (r/Err "chem: invalid limits")))
 
   ;; Defaults cover small dense mechanisms without granting unbounded work.
   (def chem-default-limits () -> ChemLimits (make-chemlimits 65536 64 256 20000))
 
-  ;; Validate the tag, exact shape and payload before projecting a caller's policy.
+  ;; Validate the raw-struct tag and payload before projecting a caller's policy.
   (def (chem-budget a) ((lim a)) -> (r/Result (vec i64) str)
-    (if (not (and (vecp lim) (fx= (len lim) 5) (chemlimits-p lim))) (r/Err "chem: malformed limits")
-      (let ((l (at lim 1)) (s (at lim 2)) (r0 (at lim 3)) (k (at lim 4)))
+    (if (not (chemlimits-p lim)) (r/Err "chem: malformed limits")
+      (let* (((c ChemLimits) (validated-list lim))
+             (l (chemlimits-lanes c)) (s (chemlimits-species c))
+             (r0 (chemlimits-reactions c)) (k (chemlimits-steps c)))
         (if (and (fixnump l) (fixnump s) (fixnump r0) (fixnump k)
-                 (bounded? l 33554432) (bounded? s 128) (bounded? r0 512) (bounded? k 33554432))
-          (r/Ok (vec (fx+ l 0) (fx+ s 0) (fx+ r0 0) (fx+ k 0)))
+                 (fx> l 0) (fx<= l 33554432) (fx> s 0) (fx<= s 128)
+                 (fx> r0 0) (fx<= r0 512) (fx> k 0) (fx<= k 33554432))
+          (r/Ok (vec l s r0 k))
           (r/Err "chem: malformed limit fields")))))
 
   ;; A parsed formula stores its source; public consumers reparse it rather than trusting forged fields.

@@ -709,7 +709,7 @@
                           (fx<= (nth 1 rec) 8) (pairp body) (null (cdr body)) (null (cdr (xa-uq-utbl-get name utbl))))
                    (xa-o2-inline-ast-loop body name funs 0 0 0) nil)))
       (xa-air-m4b-inline-thin-cands (cdr names) funs counts utbl privs
-        (if (and cost (fx= (nth 1 cost) 0) (fx<= (car cost) 16))
+        (if (and cost (fx= (nth 1 cost) 0) (fx<= (car cost) (if (xa-sb-has-p name privs) 28 16)))
           (put acc name (if (xa-sb-has-p name privs) 0 -1)) acc)))))
 
 ;; Reuse the -O2 inliner's call-site cost estimate for private callees (count >= 1) and add the thin screen's entries
@@ -855,11 +855,12 @@
     (let ((w (xa-air-l-dual-target (xa-sb-get-val (car names) sigs))))
       (xa-air-m4b-inline-plan-duals (cdr names) sigs (if (stringp w) (put acc w (get acc (car names))) acc)))))
 
-;; Thin AIR budget: a normalized inlinee of at most 8 instructions over at most 8 blocks (a getter, an `f64` min/max/abs,
-;; or a wrapper forwarding to its module's private kernel).
-(def- xa-air-m4b-thin-fits-p (fn)
+;; Thin AIR budget: a normalized private `def-` inlinee of at most 20 instructions over at most 10 blocks (or an
+;; exported cross-module thin callee of at most 8 instructions over at most 8 blocks).
+(def- xa-air-m4b-thin-fits-p (fn priv-p)
   (let ((blocks (xa-air-fn-blocks fn)))
-    (and (fx<= (len blocks) 8) (fx<= (xa-air-opt-h-inline-count-insts-blks blocks 0 (len blocks) 0) 8))))
+    (and (fx<= (len blocks) (if priv-p 10 8))
+         (fx<= (xa-air-opt-h-inline-count-insts-blks blocks 0 (len blocks) 0) (if priv-p 20 8)))))
 
 ;; Split the normalized candidates `cands` (names `names`): thin ones join the thin set and inline under the per-caller
 ;; thin cap, other ones stay only when the private screen picked them (plan count >= 1). Returns `(cands . thin)`.
@@ -868,9 +869,10 @@
     (cons acc thin)
     (let* ((nm (car names))
            (fn (get cands nm))
-           (tp (xa-air-m4b-thin-fits-p fn)))
+           (pv (get plan nm))
+           (tp (xa-air-m4b-thin-fits-p fn (and (numberp pv) (fx>= pv 0)))))
       (xa-air-m4b-inline-thin-split (cdr names) cands plan
-        (if (or tp (fx> (get plan nm) 0)) (put acc nm fn) acc)
+        (if (or tp (and (numberp pv) (fx> pv 0))) (put acc nm fn) acc)
         (if tp (put thin nm t) thin)))))
 
 ;; The entries of map `m` whose names `keep` holds.
@@ -880,19 +882,19 @@
     ((has keep (car names)) (xa-air-m4b-inline-sub-map (cdr names) m keep (put acc (car names) (get m (car names)))))
     (t (xa-air-m4b-inline-sub-map (cdr names) m keep acc))))
 
-;; Collapse thin-to-thin chains (an exported wrapper forwarding to a thin kernel) once, keeping an expanded body only
-;; while it stays within twice the thin budget (16 instructions over 12 blocks), so a call site inlines the whole chain
-;; in one pass.
-(def- xa-air-m4b-inline-thin-chain (names cands thin tcands acc)
+;; Collapse thin-to-thin chains once, keeping an expanded body within the private (28/14) or exported (16/12) cap.
+(def- xa-air-m4b-inline-thin-chain (names cands thin tcands plan acc)
   (if (null names)
     acc
     (let* ((nm (car names))
            (fn (get cands nm))
+           (pv (get plan nm))
+           (priv-p (and (numberp pv) (fx>= pv 0)))
            (nf (if (has thin nm) (car (xa-air-m4b-inline-air-fns (list fn) tcands thin nil)) fn))
            (nbs (xa-air-fn-blocks nf)))
-      (xa-air-m4b-inline-thin-chain (cdr names) cands thin tcands
-        (put acc nm (if (and (not (eq nf fn)) (fx<= (len nbs) 12)
-                             (fx<= (xa-air-opt-h-inline-count-insts-blks nbs 0 (len nbs) 0) 16))
+      (xa-air-m4b-inline-thin-chain (cdr names) cands thin tcands plan
+        (put acc nm (if (and (not (eq nf fn)) (fx<= (len nbs) (if priv-p 14 12))
+                             (fx<= (xa-air-opt-h-inline-count-insts-blks nbs 0 (len nbs) 0) (if priv-p 28 16)))
                       nf fn))))))
 
 ;; Final candidate set for one compile: the private picks plus thin callees with their thin chains collapsed.
@@ -904,7 +906,7 @@
     (if (fx= (map-len thin) 0)
       ct
       (cons (xa-air-m4b-inline-thin-chain (map-keys cands) cands thin
-              (xa-air-m4b-inline-sub-map (map-keys cands) cands thin (map)) (map))
+              (xa-air-m4b-inline-sub-map (map-keys cands) cands thin (map)) plan (map))
             thin))))
 
 ;; Pick an ordinary direct call whose result ABI agrees exactly with the normalized inlinee.

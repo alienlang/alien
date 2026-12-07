@@ -209,7 +209,22 @@ func xaAirH2lF64SiteP(op any, args any) any {
 														return alOr(
 															stringEqAt(callee, 0, "rt_b_f64"),
 															func() any {
-																return alOr(alEqual(callee, "rt_b_bits_to_f64"), func() any { return xaWordRtF64P(callee) })
+																return alOr(
+																	alEqual(callee, "rt_b_bits_to_f64"),
+																	func() any {
+																		return alOr(
+																			alEqual(callee, "rt_ffi_read_f64"),
+																			func() any {
+																				return alOr(
+																					alEqual(callee, "rt_ffi_read_f32"),
+																					func() any {
+																						return alOr(alEqual(callee, "rt_ffi_f64_dot_ptr"), func() any { return xaWordRtF64P(callee) })
+																					},
+																				)
+																			},
+																		)
+																	},
+																)
 															},
 														)
 													},
@@ -777,11 +792,21 @@ func xaAirH2lIsF64ConsumerOpP(op any, args any, dsts any, attrs any, valtbl any)
 			d0ty := xaAirVDstType(alHead(dsts))
 			return ((d0ty == nil) || alEqual(d0ty, "val"))
 		}()) &&
-		(xaAirVGetAttr(attrs, "cap") == nil) &&
 		pairp(args) &&
 		alEq(xaAirVOpTag(nth(0, args)), alSym("imm-sym"))) {
 		cname := alStr(xaAirVOpArg1(nth(0, args)))
-		if (alEqual(cname, "rt_b_f64_sqrt") &&
+		ca := xaAirVGetAttr(attrs, "cap")
+		if (((ca == nil) || alEqual(alStr(alTail(ca)), "ffi")) &&
+			(alEqual(cname, "rt_ffi_write_f64") || alEqual(cname, "rt_ffi_write_f32")) &&
+			(xaListLen(args) == 4) &&
+			(!(nth(0, alHead(dsts)) == nil)) &&
+			alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
+			alEqual(xaAirVOpType(nth(2, args), valtbl), "val") &&
+			alEqual(xaAirVOpType(nth(3, args), valtbl), "val")) {
+			return alSym("f64-set")
+		} else if (!(ca == nil)) {
+			return nil
+		} else if (alEqual(cname, "rt_b_f64_sqrt") &&
 			(xaListLen(args) == 2) &&
 			alEqual(xaAirVOpType(nth(1, args), valtbl), "val")) {
 			return alSym("sqrt")
@@ -831,11 +856,17 @@ func xaAirH2lIsF64BoxCandP(op any, args any, origArgs any, dsts any, attrs any, 
 			return true
 		} else if (alEqual(op, "call.rt") &&
 			((d0ty == nil) || alEqual(d0ty, "val")) &&
-			(xaAirVGetAttr(attrs, "cap") == nil) &&
 			pairp(args) &&
 			alEq(xaAirVOpTag(nth(0, args)), alSym("imm-sym"))) {
 			cname := alStr(xaAirVOpArg1(nth(0, args)))
-			if ((!(xaAirH2lF64BinLop(cname) == nil)) &&
+			ca := xaAirVGetAttr(attrs, "cap")
+			if (((ca == nil) || alEqual(alStr(alTail(ca)), "ffi")) &&
+				(alTruthy(xaAirH2lFfiF64ReadP(cname, args, valtbl)) ||
+					alTruthy(xaAirH2lFfiF64DotP(cname, args, nth(0, alHead(dsts)), valtbl)))) {
+				return true
+			} else if (!(ca == nil)) {
+				return nil
+			} else if ((!(xaAirH2lF64BinLop(cname) == nil)) &&
 				(xaListLen(args) == 3) &&
 				alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
 				alEqual(xaAirVOpType(nth(2, args), valtbl), "val")) {

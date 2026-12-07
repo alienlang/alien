@@ -969,7 +969,9 @@ def xa_air_m4b_inline_thin_cands(names, funs, counts, utbl, privs, acc):
         )
         return xa_air_m4b_inline_thin_cands(tail(names), funs, counts, utbl, privs, (
             map_put(acc, name, (0 if al_truthy(xa_sb_has_p(name, privs)) else -1))
-            if (al_truthy(cost) and al_num_eq(nth(1, cost), 0) and (head(cost) <= 16))
+            if (al_truthy(cost) and
+                al_num_eq(nth(1, cost), 0) and
+                (head(cost) <= (28 if al_truthy(xa_sb_has_p(name, privs)) else 16)))
             else acc
         ))
 
@@ -1212,14 +1214,14 @@ def xa_air_m4b_inline_plan_duals(names, sigs, acc):
         w = xa_air_l_dual_target(xa_sb_get_val(head(names), sigs))
         return xa_air_m4b_inline_plan_duals(tail(names), sigs, (map_put(acc, w, acc.get(head(names))) if stringp(w) else acc))
 
-# Thin AIR budget: a normalized inlinee of at most 8 instructions over at most 8 blocks (a getter, an `f64` min/max/abs,
-# or a wrapper forwarding to its module's private kernel).
+# Thin AIR budget: a normalized private `def-` inlinee of at most 20 instructions over at most 10 blocks (or an
+# exported cross-module thin callee of at most 8 instructions over at most 8 blocks).
 # local
-def xa_air_m4b_thin_fits_p(fn):
+def xa_air_m4b_thin_fits_p(fn, priv_p):
     blocks = xa_air_fn_blocks(fn)
     return (
-        al_bool((al_len(blocks) <= 8)) and
-        al_bool((xa_air_opt_h_inline_count_insts_blks(blocks, 0, al_len(blocks), 0) <= 8))
+        al_bool((al_len(blocks) <= (10 if al_truthy(priv_p) else 8))) and
+        al_bool((xa_air_opt_h_inline_count_insts_blks(blocks, 0, al_len(blocks), 0) <= (20 if al_truthy(priv_p) else 8)))
     )
 
 # Split the normalized candidates `cands` (names `names`): thin ones join the thin set and inline under the per-caller
@@ -1231,8 +1233,9 @@ def xa_air_m4b_inline_thin_split(names, cands, plan, acc, thin):
     else:
         nm = head(names)
         fn = cands.get(nm)
-        tp = xa_air_m4b_thin_fits_p(fn)
-        return xa_air_m4b_inline_thin_split(tail(names), cands, plan, (map_put(acc, nm, fn) if (al_truthy(tp) or (plan.get(nm) > 0)) else acc), (map_put(thin, nm, True) if al_truthy(tp) else thin))
+        pv = plan.get(nm)
+        tp = xa_air_m4b_thin_fits_p(fn, (numberp(pv) and al_bool((pv >= 0))))
+        return xa_air_m4b_inline_thin_split(tail(names), cands, plan, (map_put(acc, nm, fn) if (al_truthy(tp) or (numberp(pv) and (pv > 0))) else acc), (map_put(thin, nm, True) if al_truthy(tp) else thin))
 
 # The entries of map `m` whose names `keep` holds.
 # local
@@ -1244,23 +1247,23 @@ def xa_air_m4b_inline_sub_map(names, m, keep, acc):
     else:
         return xa_air_m4b_inline_sub_map(tail(names), m, keep, acc)
 
-# Collapse thin-to-thin chains (an exported wrapper forwarding to a thin kernel) once, keeping an expanded body only
-# while it stays within twice the thin budget (16 instructions over 12 blocks), so a call site inlines the whole chain
-# in one pass.
+# Collapse thin-to-thin chains once, keeping an expanded body within the private (28/14) or exported (16/12) cap.
 # local
-def xa_air_m4b_inline_thin_chain(names, cands, thin, tcands, acc):
+def xa_air_m4b_inline_thin_chain(names, cands, thin, tcands, plan, acc):
     if (names is None):
         return acc
     else:
         nm = head(names)
         fn = cands.get(nm)
+        pv = plan.get(nm)
+        priv_p = (numberp(pv) and al_bool((pv >= 0)))
         nf = (head(xa_air_m4b_inline_air_fns([fn], tcands, thin, None)) if (nm in thin) else fn)
         nbs = xa_air_fn_blocks(nf)
-        return xa_air_m4b_inline_thin_chain(tail(names), cands, thin, tcands, map_put(acc, nm, (
+        return xa_air_m4b_inline_thin_chain(tail(names), cands, thin, tcands, plan, map_put(acc, nm, (
             nf
             if ((not al_eq(nf, fn)) and
-                (al_len(nbs) <= 12) and
-                (xa_air_opt_h_inline_count_insts_blks(nbs, 0, al_len(nbs), 0) <= 16))
+                (al_len(nbs) <= (14 if al_truthy(priv_p) else 12)) and
+                (xa_air_opt_h_inline_count_insts_blks(nbs, 0, al_len(nbs), 0) <= (28 if al_truthy(priv_p) else 16)))
             else fn
         )))
 
@@ -1275,7 +1278,7 @@ def xa_air_m4b_inline_final_cands(cands0, plan):
         return ct
     else:
         return cons(
-            xa_air_m4b_inline_thin_chain(map_keys(cands), cands, thin, xa_air_m4b_inline_sub_map(map_keys(cands), cands, thin, {}), {}),
+            xa_air_m4b_inline_thin_chain(map_keys(cands), cands, thin, xa_air_m4b_inline_sub_map(map_keys(cands), cands, thin, {}), plan, {}),
             thin
         )
 

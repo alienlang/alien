@@ -299,7 +299,7 @@ Backed by a 32-way Hash Array Mapped Trie with hardware `popcnt` (startup CPUID-
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`map`](../src/xa_air_lower_plan.aln#L1211) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). Non-empty literals whose keys are all distinct quoted keywords (`':k`) infer a closed literal-mode [`record`](language-guide.md#typed-structural-records-record) type (checked bidirectionally against an expected record type); `(map)` / `make-map` never infer a record. As a first-class value (`(apply map kvs)`, `(funcall map k v)`) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count. |
+| [`map`](../src/xa_air_lower_plan.aln#L1222) *(form)* | `(map k1 v1 ...)` | `pure` | Special-form constructor for a HAMT map (`(map)` for empty). Non-empty literals whose keys are all distinct quoted keywords (`':k`) infer a closed literal-mode [`record`](language-guide.md#typed-structural-records-record) type (checked bidirectionally against an expected record type); `(map)` / `make-map` never infer a record. As a first-class value (`(apply map kvs)`, `(funcall map k v)`) it is the variadic constructor, raising `map expects even number of key/value arguments` on an odd argument count. |
 | [`make-map`](../src/xa_air_rt_w1_data_hamt_a.aln#L1492) | `(make-map)` | `pure` | Construct an empty HAMT map. |
 | [`map-get`](../src/xa_air_rt_w1_data_hamt_a.aln#L1827) | `(map-get m key)` | `pure` | HAMT map lookup returning value or `nil` (explicit equivalent of `get`). On a typed `record` with literal key `':k`: required key yields `T`, optional key yields `(? T)` (or `T` after `(has r ':k)` narrowing), unknown key on a rigid record is a static error. |
 | [`map-put`](../src/xa_air_rt_w1_data_hamt_b.aln#L809) | `(map-put m key val)` | `pure` | Functional HAMT insert/update (in-place FBIP via `rt_fbip_map_put` on `(!map K V)` and `(!record ...)`). On a rigid `record`, `val` must satisfy the declared field type (unknown keys are rejected); on a literal record, functionally extends or replaces the field. |
@@ -386,15 +386,15 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`f64`](../src/xa_air_rt_w1_num.aln#L783) | `(f64 x)` | `pure` | Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1284)). |
-| [`f64->int`](../src/xa_air_rt_w1_num.aln#L752) | `(f64->int x)` | `pure` | Convert `f64` to exact integer (truncation toward zero). |
-| [`f64->str`](../src/xa_air_rt_w1_num.aln#L1055) | `(f64->str x)` | `pure` | Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1892)). |
-| [`f64p`](../src/xa_air_rt_w1_num.aln#L739) | `(f64p x)` | `pure` | `t` iff `x` is an `f64`. |
+| [`f64`](../src/xa_air_rt_w1_num.aln#L805) | `(f64 x)` | `pure` | Convert integer, `f64`, or decimal string (`"1.5"`, `"inf"`, `"-inf"`, `"nan"`) to `f64`. Correctly rounded nearest ties-to-even via the native fast path / Eisel-Lemire / exact BigInt fallback ([`rt_f64_parse_exact`](../src/xa_air_rt_w1_num.aln#L1306)). |
+| [`f64->int`](../src/xa_air_rt_w1_num.aln#L774) | `(f64->int x)` | `pure` | Convert `f64` to exact integer (truncation toward zero). |
+| [`f64->str`](../src/xa_air_rt_w1_num.aln#L1077) | `(f64->str x)` | `pure` | Shortest round-trippable decimal via native allocation-free Ryu ([`rt_ryu`](../src/xa_air_rt_w1_num.aln#L1914)). |
+| [`f64p`](../src/xa_air_rt_w1_num.aln#L761) | `(f64p x)` | `pure` | `t` iff `x` is an `f64`. |
 | [`f64+`](../src/xa_air_lower.aln#L1859) | `(f64+ a b)` | `pure` | IEEE-754 addition. |
 | [`f64-`](../src/xa_air_lower.aln#L1860) | `(f64- a b)` | `pure` | IEEE-754 subtraction. |
 | [`f64*`](../src/xa_air_lower.aln#L1861) | `(f64* a b)` | `pure` | IEEE-754 multiplication. |
 | [`f64/`](../src/xa_air_lower.aln#L1862) | `(f64/ a b)` | `pure` | IEEE-754 division. |
-| [`f64sqrt`](../src/xa_air_rt_w1_num.aln#L747) | `(f64sqrt x)` | `pure` | IEEE-754 square root (`sqrtsd`). |
+| [`f64sqrt`](../src/xa_air_rt_w1_num.aln#L769) | `(f64sqrt x)` | `pure` | IEEE-754 square root (`sqrtsd`). |
 | [`f64<`](../src/xa_air_lower.aln#L1864) | `(f64< a b)` | `pure` | IEEE-754 less-than (`nil` if either operand is `NaN`). |
 | [`f64>`](../src/xa_air_lower.aln#L1865) | `(f64> a b)` | `pure` | IEEE-754 greater-than (`nil` if either operand is `NaN`). |
 | [`f64=`](../src/xa_air_lower.aln#L1866) | `(f64= a b)` | `pure` | IEEE-754 equality (`0.0 = -0.0` is `t`; `NaN = NaN` is `nil`). |
@@ -421,8 +421,8 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`ffi-f64-dot-ptr`](../src/xa_air_lower.aln#L1912) | `(ffi-f64-dot-ptr a-ptr b-ptr n)` | `!ffi` | Zero-copy 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) dot product of two raw `double*` buffers (`0 <= n <= 268435456`; `n == 0` returns `0.0` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`). |
-| [`ffi-f64-dot-norm-ptr`](../src/xa_air_lower.aln#L1913) | `(ffi-f64-dot-norm-ptr a-ptr b-ptr n)` | `!ffi` | Single-pass 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) fused `dot(a, b)` and `norm2(b)` over two raw `double*` buffers returning `(values dot norm2)` (`0 <= n <= 268435456`; `n == 0` returns `(values 0.0 0.0)` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`). |
+| [`ffi-f64-dot-ptr`](../src/xa_air_lower.aln#L1918) | `(ffi-f64-dot-ptr a-ptr b-ptr n)` | `!ffi` | Zero-copy 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) dot product of two raw `double*` buffers (`0 <= n <= 268435456`; `n == 0` returns `0.0` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`). |
+| [`ffi-f64-dot-norm-ptr`](../src/xa_air_lower.aln#L1919) | `(ffi-f64-dot-norm-ptr a-ptr b-ptr n)` | `!ffi` | Single-pass 4-accumulator AVX2+FMA3 (x86-64, SSE2 fallback) / NEON (AArch64) fused `dot(a, b)` and `norm2(b)` over two raw `double*` buffers returning `(values dot norm2)` (`0 <= n <= 268435456`; `n == 0` returns `(values 0.0 0.0)` without dereferencing; traps on NULL, meaning literal `0`, when `n > 0`). |
 
 > **Coercion & numerical rules for `f64-vec`**:
 > - Element writes (`f64-vec-from-list`, `f64-vec-set`, `put`) accept integers and convert them to `f64`; scalar operands (`f64-vec-scale`, `f64-vec-axpy`) **must** be `f64`.
@@ -436,8 +436,8 @@ All packed SIMD vectors support `len`, `at`, and `put` (with guarded [`rt_fbip_*
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`f64->bits`](../src/xa_air_rt_w1_num.aln#L1757) | `(f64->bits x)` | `pure` | The unsigned IEEE-754 bit pattern of the `f64` `x`, in `[0, 2^64)`. |
-| [`bits->f64`](../src/xa_air_rt_w1_num.aln#L1770) | `(bits->f64 u)` | `pure` | The `f64` whose IEEE-754 bit pattern is the exact integer `u`, `0 <= u <= 2^64 - 1`. |
+| [`f64->bits`](../src/xa_air_rt_w1_num.aln#L1779) | `(f64->bits x)` | `pure` | The unsigned IEEE-754 bit pattern of the `f64` `x`, in `[0, 2^64)`. |
+| [`bits->f64`](../src/xa_air_rt_w1_num.aln#L1792) | `(bits->f64 u)` | `pure` | The `f64` whose IEEE-754 bit pattern is the exact integer `u`, `0 <= u <= 2^64 - 1`. |
 
 ### Packed 8-Wide AVX2 `f32-vec` (`10`)
 
@@ -469,9 +469,9 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2671) | `(f32-vec-dot-batch q fl dim stride ids off cnt out)` | `pure` | `out[i]` = dot of `q[0..dim)` with row `ids[off+i]` of `fl`, for `i < cnt` (other lanes kept); returns `out`. |
-| [`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2700) | `(f32-vec-dot-rows q fl dim stride start cnt out)` | `pure` | As `f32-vec-dot-batch` over the consecutive rows `start..start+cnt-1`. |
-| [`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2726) | `(f32-vec-dot-at a ao b bo dim)` | `pure` | Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`. |
+| [`f32-vec-dot-batch`](../src/xa_air_rt_w1_data_bytes.aln#L2649) | `(f32-vec-dot-batch q fl dim stride ids off cnt out)` | `pure` | `out[i]` = dot of `q[0..dim)` with row `ids[off+i]` of `fl`, for `i < cnt` (other lanes kept); returns `out`. |
+| [`f32-vec-dot-rows`](../src/xa_air_rt_w1_data_bytes.aln#L2678) | `(f32-vec-dot-rows q fl dim stride start cnt out)` | `pure` | As `f32-vec-dot-batch` over the consecutive rows `start..start+cnt-1`. |
+| [`f32-vec-dot-at`](../src/xa_air_rt_w1_data_bytes.aln#L2704) | `(f32-vec-dot-at a ao b bo dim)` | `pure` | Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`. |
 | [`f64-beam-reset`](../src/xa_air_rt_w1_data.aln#L2800) | `(f64-beam-reset s b k ccap)` | `pure` | Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots. |
 | [`f64-beam-merge`](../src/xa_air_rt_w1_data.aln#L2815) | `(f64-beam-merge s ko ids io cnt b skip)` | `pure` | Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection. |
 | [`f64-beam-pop`](../src/xa_air_rt_w1_data.aln#L2832) | `(f64-beam-pop s b)` | `pure` | Remove the best candidate. |
@@ -558,7 +558,7 @@ The fixed-width loads (`bytes-u16-at`, `bytes-u32-at`, `bytes-u56-at`, `bytes-u1
 | [`bytes-i64-at`](../src/xa_air_rt_w1_data_bytes.aln#L158) | `(bytes-i64-at s idx)` | `pure` | Decode signed 64-bit little-endian integer at byte offset `idx` (`0 <= idx <= len - 8`): a fixnum in `[-2^60, 2^60 - 1]`, else the exact BigInt. |
 | [`bytes-concat`](../src/xa_air_rt_w1_data_bytes.aln#L89) | `(bytes-concat xs)` | `pure` | Concatenate a proper list of byte strings in one allocation (strictly raises `Expected pair` / `Expected string` on invalid input). |
 | [`bytes-patch-u32`](../src/xa_air_rt_w1_data_bytes.aln#L209) | `(bytes-patch-u32 s idx val)` | `pure` | Return a new byte string with the four bytes at `idx` replaced by the low 32 bits of `val`, in little-endian order. |
-| [`bytes-write-file`](../src/xa_air_rt_w1_data_bytes.aln#L1563) | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
+| [`bytes-write-file`](../src/xa_air_rt_w1_data_bytes.aln#L1541) | `(bytes-write-file data path mode)` | `!fs` | Write raw binary string `data` to `path` with POSIX permission bits `mode` (e.g., `493` for octal `0755`). |
 
 ### CRC32C, JSON/Span Scanners & Packed-Vector Byte Casts (`12`)
 
@@ -585,9 +585,9 @@ Unaligned IEEE-754 reads that return an `f64` with the exact stored bits (signed
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`bytes-f64-at`](../src/xa_air_rt_w1_data_bytes.aln#L2275) | `(bytes-f64-at s idx)` | `pure` | Read the little-endian double at `idx` (`0 <= idx <= len - 8`). |
-| [`bytes-f32-at`](../src/xa_air_rt_w1_data_bytes.aln#L2287) | `(bytes-f32-at s idx)` | `pure` | Read the little-endian single at `idx` (`0 <= idx <= len - 4`), widened to `f64`. |
-| [`bytes-f64be-at`](../src/xa_air_rt_w1_data_bytes.aln#L2299) | `(bytes-f64be-at s idx)` | `pure` | Read the big-endian double at `idx` (network order, as SQLite and many wire formats store it). |
+| [`bytes-f64-at`](../src/xa_air_rt_w1_data_bytes.aln#L2253) | `(bytes-f64-at s idx)` | `pure` | Read the little-endian double at `idx` (`0 <= idx <= len - 8`). |
+| [`bytes-f32-at`](../src/xa_air_rt_w1_data_bytes.aln#L2265) | `(bytes-f32-at s idx)` | `pure` | Read the little-endian single at `idx` (`0 <= idx <= len - 4`), widened to `f64`. |
+| [`bytes-f64be-at`](../src/xa_air_rt_w1_data_bytes.aln#L2277) | `(bytes-f64be-at s idx)` | `pure` | Read the big-endian double at `idx` (network order, as SQLite and many wire formats store it). |
 
 ### ASCII Case Maps (`2`)
 
@@ -595,8 +595,8 @@ Word-at-a-time (8 bytes per step) ASCII case conversion. Only the 26 ASCII lette
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`bytes-ascii-upcase`](../src/xa_air_rt_w1_data_bytes.aln#L2355) | `(bytes-ascii-upcase s)` | `pure` | `s` with `a`..`z` mapped to `A`..`Z`. |
-| [`bytes-ascii-downcase`](../src/xa_air_rt_w1_data_bytes.aln#L2361) | `(bytes-ascii-downcase s)` | `pure` | `s` with `A`..`Z` mapped to `a`..`z` (the same result as `string-downcase`). |
+| [`bytes-ascii-upcase`](../src/xa_air_rt_w1_data_bytes.aln#L2333) | `(bytes-ascii-upcase s)` | `pure` | `s` with `a`..`z` mapped to `A`..`Z`. |
+| [`bytes-ascii-downcase`](../src/xa_air_rt_w1_data_bytes.aln#L2339) | `(bytes-ascii-downcase s)` | `pure` | `s` with `A`..`Z` mapped to `a`..`z` (the same result as `string-downcase`). |
 
 ### Range Hashes (`3`)
 
@@ -604,9 +604,9 @@ Upstream xxHash (v0.8) XXH32 and XXH64 of bytes `start` to `end - 1` of a string
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| [`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2842) | `(bytes-xxh32 s start end seed)` | `pure` | XXH32 with `seed` modulo `2^32`: a fixnum in `[0, 2^32)`. |
-| [`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2847) | `(bytes-xxh64 s start end seed)` | `pure` | XXH64 with `seed` modulo `2^64`: the exact unsigned value in `[0, 2^64)`, a BigInt from `2^60` up. |
-| [`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2852) | `(bytes-xxh64-low s start end seed)` | `pure` | The low 32 bits of the XXH64 (the Zstandard content checksum): always a fixnum, never an allocation. |
+| [`bytes-xxh32`](../src/xa_air_rt_w1_data_bytes.aln#L2820) | `(bytes-xxh32 s start end seed)` | `pure` | XXH32 with `seed` modulo `2^32`: a fixnum in `[0, 2^32)`. |
+| [`bytes-xxh64`](../src/xa_air_rt_w1_data_bytes.aln#L2825) | `(bytes-xxh64 s start end seed)` | `pure` | XXH64 with `seed` modulo `2^64`: the exact unsigned value in `[0, 2^64)`, a BigInt from `2^60` up. |
+| [`bytes-xxh64-low`](../src/xa_air_rt_w1_data_bytes.aln#L2830) | `(bytes-xxh64-low s start end seed)` | `pure` | The low 32 bits of the XXH64 (the Zstandard content checksum): always a fixnum, never an allocation. |
 
 ### Core String Builder (`strbuf-*`, `9`)
 

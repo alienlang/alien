@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 90 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 91 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_fp_base_ea/4, xav_fp_mask/1, xav_fp_mask_loop/3, xav_fpm_del_reg/2, xav_fpm_del_mask_loop/3, xav_fpm_del_mask/2, xav_fpm_taint_mask/3, xav_fpm_tc_prov/2, xav_fpm_tc_kind/2, xav_tc_canon/1, xav_tc_canon_fpm/2, xav_fpm_drop_catch_facts/1, xav_tc_prov_add/2, xav_tc_join/2, xav_tc_any_p/3, xav_fpm_tc_taint_mask/3, xav_tc_clean_p/2, xav_tc_load_taint/3, xav_tc_gs_load_prov/2, xav_tc_gs_stack_load_p/2, xav_fpm_add_off/2, xav_step_fpm_core/6, xav_step_fpm/6, xav_fpm_catch_changed/1, xav_fpm_catch_changed_loop/2, xav_fpm_merge/2, xav_fpm_eq_p/2, xav_flag_p/2, xav_flag_set/2, xav_flag_clr/2, xav_vk_get/2, xav_vk_set/3, xav_vk_rank/1, xav_vk_join1/2, xav_vk_join/2, xav_inst_rw_masks/1, xav_first_bit_loop/2, xav_is_gc_slot_p/3, xav_align_down_8/1, xav_taint_gc_loop/3, xav_taint_store_loop/5, xav_taint_store_range/3, xav_uninit_range_loop/4, xav_frame_load_kind/4, xav_hi/1, xav_hi_set/2, xav_mem_access_info/1, xav_static_data_tag_p/3, xav_rrip_nonfx_lbl_p/1, xav_rt_nonfx_ret_p/1, xav_update_vkind/13, xav_imm_mov_p/3, xav_imul_imm_kind/1, xav_gpr_write_superset/1, xav_vid_kill_mask/4, xav_vid_sim_loop/5, xav_vid_match_mask_loop/5, xav_eq_identity/0, xav_eq_to_vids/3, xav_eq_canon/4, xav_eq_meet_loop/5, xav_eq_meet/2, xav_impl_kill/3, xav_impl_add/4, xav_impl_get/2, xav_impl_meet/3, xav_impl_idiom_w/4, xav_eqi_sim_loop/7, xav_eqi_identity/0, xav_eqi_meet/2, xav_eqi_transfer/4, xav_impl_guard_edge/6, xav_eq_addr_blks/5, xav_eq_has_fx_test_p/3, xav_eq_prop/5, xav_eq_wl/12, xav_eq_seed_roots/2, xav_amir_copy_eq/9, xav_fx_guard_slot/3, xav_fx_guard_edge/6, xav_zero_guard_edge/6]).
 
@@ -792,7 +792,7 @@ xav_inst_rw_masks(Ins) ->
         AlCase_4 when AlCase_4 =:= 4; AlCase_4 =:= 15; AlCase_4 =:= 16; AlCase_4 =:= 70 -> {values, 0, xav_bitm(xav_i1(Ins)), 0, 0};
         9 -> {values, 0, 0, 0, 0};
         AlCase_5 when AlCase_5 =:= 10; AlCase_5 =:= 13 -> {values, xav_bitm(xav_i1(Ins)), 0, 0, 0};
-        AlCase_6 when AlCase_6 =:= 11; AlCase_6 =:= 12; AlCase_6 =:= 31; AlCase_6 =:= 32; AlCase_6 =:= 33; AlCase_6 =:= 34; AlCase_6 =:= 35; AlCase_6 =:= 36; AlCase_6 =:= 61; AlCase_6 =:= 62; AlCase_6 =:= 137; AlCase_6 =:= 138; AlCase_6 =:= 183 -> B = xav_bitm(xav_i1(Ins)),
+        AlCase_6 when AlCase_6 =:= 11; AlCase_6 =:= 12; AlCase_6 =:= 31; AlCase_6 =:= 32; AlCase_6 =:= 33; AlCase_6 =:= 34; AlCase_6 =:= 35; AlCase_6 =:= 36; AlCase_6 =:= 61; AlCase_6 =:= 62; AlCase_6 =:= 137; AlCase_6 =:= 138; AlCase_6 =:= 207; AlCase_6 =:= 183 -> B = xav_bitm(xav_i1(Ins)),
         {values, B, B, 0, 0};
         AlCase_7 when AlCase_7 =:= 17; AlCase_7 =:= 71 -> {values, xav_bitm(xav_i2(Ins)), 0, 0, 0};
         18 -> {values, xav_bitm(xav_i1(Ins)), 0, 0, 0};
@@ -1148,7 +1148,7 @@ xav_rt_nonfx_ret_p(Tgt) ->
 xav_update_vkind(Ins, PrevIns, PrevVk, PrevNfx, Rsp, Framed, Nslots, Vk, Rslots, R10Alloc, Nfx, CodeLbls, Fpm) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 138; AlCase_1 =:= 139; AlCase_1 =:= 183 -> D = xav_i1(Ins),
+        AlCase_1 when AlCase_1 =:= 38; AlCase_1 =:= 40; AlCase_1 =:= 42; AlCase_1 =:= 56; AlCase_1 =:= 69; AlCase_1 =:= 78; AlCase_1 =:= 189; AlCase_1 =:= 80; AlCase_1 =:= 84; AlCase_1 =:= 93; AlCase_1 =:= 120; AlCase_1 =:= 132; AlCase_1 =:= 135; AlCase_1 =:= 137; AlCase_1 =:= 138; AlCase_1 =:= 207; AlCase_1 =:= 139; AlCase_1 =:= 183 -> D = xav_i1(Ins),
         {values, xav_vk_set(Vk, D, 2), Rslots, xav_nfx_clr(Nfx, D)};
         53 -> {values, xav_vk_set(Vk, 0, 2), Rslots, xav_nfx_clr(Nfx, 0)};
         AlCase_2 when AlCase_2 =:= 35; AlCase_2 =:= 36 -> Dst = xav_i1(Ins),
@@ -2216,9 +2216,10 @@ xav_amir_copy_eq(N, Nb, Bmap, Imap, Llist, L2b, FnName, HasJtblMeta, JtblMap) ->
             )
     end.
 
-%% rbp offset of the frame slot that a fixnum guard re-tests right after reloading it, `(2 tr 5 off) (13 tr 7) (5|6 ..)`
-%% ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a
-%% slot holding a tagged value, so raw or uninitialized words stay raw). Nil otherwise.
+%% rbp offset of the frame slot that a fixnum guard tests right after reloading or spilling it, `(2 tr 5 off) (13 tr 7)
+%% (5|6 ..)` or `(3 5 off tr) (13 tr 7) (5|6 ..)` ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the
+%% same proven fixnum as `tr` (applied only to a slot holding a tagged value, so raw or uninitialized words stay raw).
+%% Nil otherwise.
 % -spec xav_fx_guard_slot(xai_inst_vec(), integer(), integer()) -> any().
 xav_fx_guard_slot(Imap, S, E) ->
     I0 = al_wrap((E - 1)),
@@ -2227,16 +2228,23 @@ xav_fx_guard_slot(Imap, S, E) ->
         false ->
             Ins1 = al_at(Imap, al_wrap((I0 - 1))),
             Ins2 = al_at(Imap, al_wrap((I0 - 2))),
-            case ((al_car(Ins1) =:= 13) andalso
-                (al_nth(2, Ins1) =:= 7) andalso
-                (al_car(Ins2) =:= 2) andalso
-                (al_nth(1, Ins2) =:= al_nth(1, Ins1)) andalso
-                (not (al_nth(1, Ins2) =:= 5)) andalso
-                (al_nth(2, Ins2) =:= 5) andalso
-                is_number(al_nth(3, Ins2)) andalso
-                ((al_nth(3, Ins2) band 7) =:= 0) andalso
-                (al_nth(3, Ins2) =< -16)) of
-                true -> al_nth(3, Ins2);
+            Op2 = al_car(Ins2),
+            Tr = case ((al_car(Ins1) =:= 13) andalso (al_nth(2, Ins1) =:= 7)) of
+                true -> al_nth(1, Ins1);
+                false -> -1
+            end,
+            Off = case ((Tr < 0) orelse (Tr =:= 5)) of
+                true -> nil;
+                false -> case ((Op2 =:= 2) andalso (al_nth(1, Ins2) =:= Tr) andalso (al_nth(2, Ins2) =:= 5)) of
+                    true -> al_nth(3, Ins2);
+                    false -> case ((Op2 =:= 3) andalso (al_nth(1, Ins2) =:= 5) andalso (al_nth(3, Ins2) =:= Tr)) of
+                        true -> al_nth(2, Ins2);
+                        false -> nil
+                    end
+                end
+            end,
+            case (is_number(Off) andalso ((Off band 7) =:= 0) andalso (Off =< -16)) of
+                true -> Off;
                 false -> nil
             end
     end.
@@ -2333,37 +2341,62 @@ xav_fx_guard_edge(Imap, S, E, L2b, FallBlk, Eq0) ->
             end
     end.
 
-%% Identify a 64-bit fixnum-constant equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`, proving `r == 0`)
-%% or `(10 r imm)` (`cmpq r, imm32` with `(imm & 7) == 0`, proving `r == sign_ext(imm32)`), followed by `(5|6 "e"|"ne" tgt)`.
-%% On the ZF=1 successor edge (`z-blk`), `r` and every register proven equal to `r` (via `eq0` and intra-block copies)
-%% hold a valid tagged fixnum, returning `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+%% Zero-equality guard shape ending at the jcc `i0` of a block starting at `s`: `(values r pol copies-p)` with the
+%% guarded register `r` (-1 for no shape), the jcc polarity `pol` of its ZF=1-like edge ("e": the jcc target, "ne": the
+%% fallthrough) and whether registers proven equal to `r` share the proof. `(28 r r)` and `(10 r imm)` prove r == 0 or
+%% r == imm on ZF=1; `(140 cc r) (141 r)` (setcc and its zero extension, no flag write between them and the jcc) leave
+%% r = 0 exactly where cc is false: the fallthrough of a jcc on cc itself, or the target of one on its e/ne negation.
+% local
+% -spec xav_zero_guard_shape(xai_inst_vec(), integer(), integer()) -> {integer(), string(), boolean()}.
+xav_zero_guard_shape(Imap, S, I0) ->
+    Cc0 = al_nth(1, al_at(Imap, I0)),
+    Ins1 = al_at(Imap, al_wrap((I0 - 1))),
+    Op1 = al_car(Ins1),
+    case ((Op1 =:= 28) andalso is_number(al_nth(1, Ins1)) andalso (al_nth(1, Ins1) =:= al_nth(2, Ins1))) of
+        true -> {values, al_nth(1, Ins1), Cc0, true};
+        false -> case ((Op1 =:= 10) andalso
+            is_number(al_nth(1, Ins1)) andalso
+            is_number(al_nth(2, Ins1)) andalso
+            (not is_float(al_nth(2, Ins1))) andalso
+            al_truthy(xav_i32_ok_p(al_nth(2, Ins1))) andalso
+            ((al_nth(2, Ins1) band 7) =:= 0)) of
+            true -> {values, al_nth(1, Ins1), Cc0, true};
+            false -> case ((Op1 =:= 141) andalso is_number(al_nth(1, Ins1)) andalso (al_wrap((I0 - 2)) >= S)) of
+                true -> Ins2 = al_at(Imap, al_wrap((I0 - 2))),
+                R = al_nth(1, Ins1),
+                case (not ((al_car(Ins2) =:= 140) andalso is_list(al_nth(1, Ins2)) andalso (al_nth(2, Ins2) =:= R))) of
+                    true -> {values, -1, "", nil};
+                    false -> case (Cc0 =:= al_nth(1, Ins2)) of
+                        true -> {values, R, "ne", nil};
+                        false -> case (((Cc0 =:= "e") andalso (al_nth(1, Ins2) =:= "ne")) orelse
+                            ((Cc0 =:= "ne") andalso (al_nth(1, Ins2) =:= "e"))) of
+                            true -> {values, R, "e", nil};
+                            false -> {values, -1, "", nil}
+                        end
+                    end
+                end;
+                false -> {values, -1, "", nil}
+            end
+        end
+    end.
+
+%% Identify a 64-bit fixnum-constant equality branch ending block `[s, e)` (xav-zero-guard-shape: `(28 r r)` proving
+%% `r == 0`, `(10 r imm)` with `(imm & 7) == 0` proving `r == sign_ext(imm32)`, or a zero-extended setcc proving
+%% `r == 0`), followed by `(5|6 "e"|"ne" tgt)`. On that successor edge (`z-blk`), `r` (and, for the compare shapes,
+%% every register proven equal to `r` via `eq0` and intra-block copies) holds a valid tagged fixnum, returning
+%% `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
 % -spec xav_zero_guard_edge(xai_inst_vec(), integer(), integer(), xai_str_int_map(), integer(), any()) -> any().
 xav_zero_guard_edge(Imap, S, E, L2b, FallBlk, Eq0) ->
     I0 = al_wrap((E - 1)),
-    case (I0 < al_wrap((S + 1))) of
+    case ((I0 < al_wrap((S + 1))) orelse
+        (not ((al_car(al_at(Imap, I0)) =:= 5) orelse (al_car(al_at(Imap, I0)) =:= 6)))) of
         true -> {values, -1, 0};
         false ->
-            Ins0 = al_at(Imap, I0),
-            Op0 = al_car(Ins0),
-            Ins1 = al_at(Imap, al_wrap((I0 - 1))),
-            Op1 = al_car(Ins1),
-            R = case ((Op1 =:= 28) andalso is_number(al_nth(1, Ins1)) andalso (al_nth(1, Ins1) =:= al_nth(2, Ins1))) of
-                true -> al_nth(1, Ins1);
-                false -> case ((Op1 =:= 10) andalso
-                    is_number(al_nth(1, Ins1)) andalso
-                    is_number(al_nth(2, Ins1)) andalso
-                    (not is_float(al_nth(2, Ins1))) andalso
-                    al_truthy(xav_i32_ok_p(al_nth(2, Ins1))) andalso
-                    ((al_nth(2, Ins1) band 7) =:= 0)) of
-                    true -> al_nth(1, Ins1);
-                    false -> -1
-                end
-            end,
-            case ((R < 0) orelse (R >= 16) orelse (not ((Op0 =:= 5) orelse (Op0 =:= 6)))) of
+            {values, R, Cc, CopiesP} = xav_zero_guard_shape(Imap, S, I0),
+            case ((R < 0) orelse (R >= 16)) of
                 true -> {values, -1, 0};
                 false ->
-                    Cc = al_nth(1, Ins0),
-                    Tgt = al_nth(2, Ins0),
+                    Tgt = al_nth(2, al_at(Imap, I0)),
                     Tk = xav_lbl_key(Tgt),
                     ZBlk = case (Cc =:= "ne") of
                         true -> case (al_truthy(xav_trap_label_p(Tgt)) orelse
@@ -2381,10 +2414,12 @@ xav_zero_guard_edge(Imap, S, E, L2b, FallBlk, Eq0) ->
                     end,
                     case (ZBlk < 0) of
                         true -> {values, -1, 0};
-                        false ->
-                            Vids = xav_vid_sim_loop(Imap, S, al_wrap((I0 - 1)), xav_eq_to_vids(Eq0, 0, #{}), 16),
+                        false -> case (not al_truthy(CopiesP)) of
+                            true -> {values, ZBlk, xav_bitm(R)};
+                            false -> Vids = xav_vid_sim_loop(Imap, S, al_wrap((I0 - 1)), xav_eq_to_vids(Eq0, 0, #{}), 16),
                             V1 = al_map_get_or(Vids, R, R),
                             {values, ZBlk, xav_vid_match_mask_loop(Vids, V1, V1, 0, 0)}
+                        end
                     end
             end
     end.

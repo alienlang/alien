@@ -4,6 +4,7 @@
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
 // al_vec_ref(v, i): negative i counts from the end, out of range is an error
 // al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 
@@ -240,12 +241,12 @@ fn simd_summary() -> SimdStats {
     let w0 = make_weights_i32();
     let iv1 = make_bumped_i32();
     let idot = dot_i32(w0, iv1);
-    let isum_raw = iv1.iter().sum();
+    let isum_raw = iv1.iter().map(|&x| x as i64).sum::<i64>();
     let isum = (if ((isum_raw >= 0) && (isum_raw <= 1000000)) { isum_raw } else { 0 });
     let uv1 = make_tags_u8();
     let uidx_raw = u8_vec_find(uv1, 73, 0);
     let uidx = (if ((uidx_raw >= -1) && (uidx_raw <= 1000000)) { uidx_raw } else { -1 });
-    let usum_raw = uv1.iter().sum();
+    let usum_raw = uv1.iter().map(|&x| x as i64).sum::<i64>();
     let usum = (if ((usum_raw >= 0) && (usum_raw <= 1000000)) { usum_raw } else { 0 });
     vec![idot, isum, uidx, usum]
 }

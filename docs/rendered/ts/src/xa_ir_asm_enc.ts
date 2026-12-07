@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 241 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 242 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -174,6 +174,10 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
       } else {
         return 2n;
       }
+    }
+    case 207n:
+    {
+      return 3n;
     }
     case 4n:
     {
@@ -1359,6 +1363,10 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     {
       return xaEncBswap32Raw(nth(1n, ins), acc);
     }
+    case 207n:
+    {
+      return xaEncBswap64Raw(nth(1n, ins), acc);
+    }
     case 139n:
     {
       return xaEncBsrRaw(nth(1n, ins), nth(2n, ins), acc);
@@ -1787,6 +1795,12 @@ export function xaEncBswap32Raw(dst: unknown, acc: unknown): unknown {
   } else {
     return cons(xaPk2(15n, al_wrap((200n + xaRegLo(d)))), acc);
   }
+}
+
+/** Encode 64-bit byte-swap (REX.W [+ REX.B] 0x0F 0xC8+rd) for big-endian/hash conversions. */
+export function xaEncBswap64Raw(dst: unknown, acc: unknown): unknown {
+  const d = xaChkReg16(dst, "bswap64");
+  return cons(xaPk3(al_wrap((72n + xaRegHi(d))), 15n, al_wrap((200n + xaRegLo(d)))), acc);
 }
 
 /** mov r32,[m] (opc 139) / mov [m],r32 (opc 137): REX only for r8-r15 */
@@ -5022,6 +5036,7 @@ export function xaObjX64UnwPreOkP(ins: unknown): unknown {
     case 135n:
     case 137n:
     case 138n:
+    case 207n:
     case 139n:
     case 141n:
     case 143n:

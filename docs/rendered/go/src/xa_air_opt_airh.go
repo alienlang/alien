@@ -474,7 +474,9 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_f32_vec_dot") ||
 		alEqual(rtn, "rt_b_f64_vec_sum") ||
 		alEqual(rtn, "rt_b_f64_vec_dot") ||
-		alEqual(rtn, "rt_ffi_read_f64")) {
+		alEqual(rtn, "rt_ffi_read_f64") ||
+		alEqual(rtn, "rt_ffi_read_f32") ||
+		alEqual(rtn, "rt_ffi_f64_dot_ptr")) {
 		return []any{"kind", "f64"}
 	} else if (alEqual(rtn, "rt_b_f64_to_str") ||
 		alEqual(rtn, "rt_b_number_to_string") ||
@@ -526,6 +528,7 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_ffi_read_i64_fx") ||
 		alEqual(rtn, "rt_ffi_read_i32") ||
 		alEqual(rtn, "rt_ffi_read_u32") ||
+		alEqual(rtn, "rt_ffi_read_u32_be") ||
 		alEqual(rtn, "rt_ffi_memcpy") ||
 		alEqual(rtn, "rt_ffi_memset") ||
 		alEqual(rtn, "rt_ffi_find_json_special") ||
@@ -547,7 +550,10 @@ func xaAirOptHRtProvenFact(rtn any) any {
 	} else if (alEqual(rtn, "rt_ffi_write_i64") ||
 		alEqual(rtn, "rt_ffi_write_i32") ||
 		alEqual(rtn, "rt_ffi_write_u8") ||
-		alEqual(rtn, "rt_ffi_write_f64")) {
+		alEqual(rtn, "rt_ffi_write_f64") ||
+		alEqual(rtn, "rt_ffi_write_f32") ||
+		alEqual(rtn, "rt_ffi_write_u32_be") ||
+		alEqual(rtn, "rt_ffi_write_u64_be")) {
 		return []any{"tag", 7}
 	} else if (alEqual(rtn, "rt_ffi_read_i64_vec") ||
 		alEqual(rtn, "rt_b_i64_vec_make") ||
@@ -2612,8 +2618,16 @@ func xaAirOptHInlineLeafRtP(rtName any) any {
 			alEqual(rtName, "rt_ffi_read_i32") ||
 			alEqual(rtName, "rt_ffi_read_u32") ||
 			alEqual(rtName, "rt_ffi_write_i32") ||
+			alEqual(rtName, "rt_ffi_read_u32_be") ||
+			alEqual(rtName, "rt_ffi_write_u32_be") ||
+			alEqual(rtName, "rt_ffi_read_u64_be") ||
+			alEqual(rtName, "rt_ffi_write_u64_be") ||
 			alEqual(rtName, "rt_ffi_write_i64") ||
+			alEqual(rtName, "rt_ffi_read_f64") ||
 			alEqual(rtName, "rt_ffi_write_f64") ||
+			alEqual(rtName, "rt_ffi_read_f32") ||
+			alEqual(rtName, "rt_ffi_write_f32") ||
+			alEqual(rtName, "rt_ffi_f64_dot_ptr") ||
 			alEqual(rtName, "rt_ffi_scan_copy_json_str") ||
 			alEqual(rtName, "rt_ffi_parse_i64_to") ||
 			alEqual(rtName, "rt_ffi_read_leb128_to") ||
@@ -4186,7 +4200,7 @@ func xaAirOptHInlineInsts(insts any, i any, n any, callerName any, callerCaps an
 			cparams := xaAirBlkParams(cblk0)
 			totCni := func() any { if (cnb == 1) { return alLen(xaAirBlkInsts(cblk0)) }; return xaAirOptHInlineCountInstsBlks(cblocks, 0, cnb, 0) }()
 			estMax := alWrap((totCni + alWrap((xaListLen(cargs) + alWrap((xaListLen(dsts) + cnb))))))
-			callerBudget := func() any { if (calleeCaps == 0) { return 360 }; return 200 }()
+			callerBudget := func() any { if (calleeCaps == 0) { return 360 }; return 300 }()
 			canInline := alAnd(
 				xaAirCapAllowedP(calleeCaps, callerCaps),
 				func() any {
@@ -4605,7 +4619,7 @@ func xaAirOptHFnLeafOnlyP(fn any) any {
 // caller's block). Multi-block pure DAG LEAF callees are allowed since `cand-map` already validates
 // acyclicity and `<= 320` insts (within the 360-inst pure caller budget). Callsite additionally
 // requires `(null attrs)` to preserve `ret-guard`.
-func xaAirOptHTcDevirtOkP(callee any) any {
+func xaAirOptHTcDevirtOkP(callee any, callerCaps any) any {
 	return alAnd(
 		(!(callee == nil)),
 		func() any {
@@ -4613,7 +4627,17 @@ func xaAirOptHTcDevirtOkP(callee any) any {
 				(!alTruthy(xaAirOptHInlineFnForbiddenAttrP(callee))),
 				func() any {
 					return alAnd(
-						alEqual(xaAirFnCaps(callee), 0),
+						func() any {
+							cc := func() any {
+								c := xaAirFnCaps(callee)
+								if numberp(c) {
+									return c
+								} else {
+									return 0
+								}
+							}()
+							return alAnd(((cc == 0) || (cc == 512)), func() any { return xaAirCapAllowedP(cc, callerCaps) })
+						}(),
 						func() any {
 							return alAnd((xaListLen(xaAirFnRets(callee)) == 1), func() any { return xaAirOptHFnLeafOnlyP(callee) })
 						},
@@ -4627,7 +4651,7 @@ func xaAirOptHTcDevirtOkP(callee any) any {
 // Rewrite one caller block whose terminator is `(tailcall (sym <leaf>) args...)` to the same block with a
 // trailing `(= tcd_N val (call (sym <leaf>) args...))` instruction and a `(ret (var tcd_N))` terminator.
 // Returns `(blk used-names cnt)`; unchanged when no eligible tailcall.
-func xaAirOptHTcDevirtBlk(blk any, callerName any, callerRets any, candMap any, usedNames any, cnt any) any {
+func xaAirOptHTcDevirtBlk(blk any, callerName any, callerCaps any, callerRets any, candMap any, usedNames any, cnt any) any {
 	term := xaAirBlkTerm(blk)
 	if (term == nil) {
 		return []any{blk, usedNames, cnt}
@@ -4645,7 +4669,7 @@ func xaAirOptHTcDevirtBlk(blk any, callerName any, callerRets any, candMap any, 
 					(xaAirTermAttrs(term) == nil),
 					func() any {
 						return alAnd(
-							xaAirOptHTcDevirtOkP(callee),
+							xaAirOptHTcDevirtOkP(callee, callerCaps),
 							func() any {
 								return (alEqual(xaListLen(callerRets), 1) && alEqual(alHead(callerRets), alHead(xaAirFnRets(callee))))
 							},
@@ -4683,12 +4707,12 @@ func xaAirOptHTcDevirtBlk(blk any, callerName any, callerRets any, candMap any, 
 }
 
 // Walk every block of `fn` running `xa-air-opt-h-tc-devirt-blk`; if any changed, rebuild the function.
-func xaAirOptHTcDevirtFnLoop(blocks any, i any, n any, callerName any, callerRets any, candMap any, usedNames any, cnt any, acc any, chg any) any {
+func xaAirOptHTcDevirtFnLoop(blocks any, i any, n any, callerName any, callerCaps any, callerRets any, candMap any, usedNames any, cnt any, acc any, chg any) any {
 	if (i >= n) {
 		return []any{xaAirListToVec(reverse(acc)), chg}
 	} else {
 		blk := alVecRef(blocks, i)
-		dr := xaAirOptHTcDevirtBlk(blk, callerName, callerRets, candMap, usedNames, cnt)
+		dr := xaAirOptHTcDevirtBlk(blk, callerName, callerCaps, callerRets, candMap, usedNames, cnt)
 		nb := nth(0, dr)
 		nused := nth(1, dr)
 		ncnt := nth(2, dr)
@@ -4697,6 +4721,7 @@ func xaAirOptHTcDevirtFnLoop(blocks any, i any, n any, callerName any, callerRet
 			alWrap((i + 1)),
 			n,
 			callerName,
+			callerCaps,
 			callerRets,
 			candMap,
 			nused,
@@ -4711,6 +4736,14 @@ func xaAirOptHTcDevirtFnLoop(blocks any, i any, n any, callerName any, callerRet
 func xaAirOptHTcDevirtFn(fn any, candMap any) any {
 	blocks := xaAirFnBlocks(fn)
 	nb := alLen(blocks)
+	cc := func() any {
+		c := xaAirFnCaps(fn)
+		if numberp(c) {
+			return c
+		} else {
+			return 0
+		}
+	}()
 	used := func() any {
 		v := xaAirFnValtbl(fn)
 		if mapp(v) {
@@ -4724,6 +4757,7 @@ func xaAirOptHTcDevirtFn(fn any, candMap any) any {
 		0,
 		nb,
 		xaAirFnName(fn),
+		cc,
 		xaAirFnRets(fn),
 		candMap,
 		used,

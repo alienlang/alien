@@ -2006,6 +2006,7 @@ func xaBeX64Selftest() any {
 	_mmioCheck := xaBeX64MmioSelftest()
 	_crfDemoteCheck := xaBeX64CrfDemoteSelftest()
 	_nhrHardenCheck := xaBeX64NhrHardenSelftest()
+	_dssNhrCheck := xaBeX64DssNhrSelftest()
 	_wordAbiCheck := xaWordAbiSelftest()
 	abiVec := xaBeX64RtAbi("rt_b_vec")
 	abiCons := xaBeX64RtAbi("rt_b_cons")
@@ -4732,37 +4733,27 @@ func xaBeX64SelftestC9(s any) any {
 										(!(alTruthy(xaBeX64IrHasOpP(r4eMcpIr, 54)))),
 										func() any {
 											return alAnd(
-												xaBeX64IrHasOpP(r4eMcpIr, 2),
+												xaBeX64IrHasExactOpP(r4eMcpIr, []any{2, 11, 6, 0}),
 												func() any {
 													return alAnd(
-														xaBeX64IrHasOpP(r4eMcpIr, 3),
+														xaBeX64IrHasExactOpP(r4eMcpIr, []any{2, 1, 6, 7}),
 														func() any {
 															return alAnd(
-																xaBeX64IrHasOpP(r4eMcpIr, 135),
+																xaBeX64IrHasExactOpP(r4eMcpIr, []any{3, 7, 0, 11}),
 																func() any {
 																	return alAnd(
-																		xaBeX64IrHasOpP(r4eMcpIr, 136),
+																		xaBeX64IrHasExactOpP(r4eMcpIr, []any{3, 7, 7, 1}),
 																		func() any {
 																			return alAnd(
-																				xaBeX64IrHasOpP(r4eMcpIr, 38),
+																				xaBeX64IrHasCmpImmP(r3MemIr, 64),
 																				func() any {
 																					return alAnd(
-																						xaBeX64IrHasOpP(r4eMcpIr, 39),
+																						xaBeX64IrHasOpP(r3MemIr, 38),
 																						func() any {
 																							return alAnd(
-																								xaBeX64IrHasCmpImmP(r3MemIr, 64),
+																								xaBeX64IrHasExactOpP(r4eCloIr, []any{59, 11}),
 																								func() any {
-																									return alAnd(
-																										xaBeX64IrHasOpP(r3MemIr, 38),
-																										func() any {
-																											return alAnd(
-																												xaBeX64IrHasExactOpP(r4eCloIr, []any{59, 11}),
-																												func() any {
-																													return xaBeX64IrHasExactOpP(r4eCloIr, []any{9, "rt_call_clo"})
-																												},
-																											)
-																										},
-																									)
+																									return xaBeX64IrHasExactOpP(r4eCloIr, []any{9, "rt_call_clo"})
 																								},
 																							)
 																						},

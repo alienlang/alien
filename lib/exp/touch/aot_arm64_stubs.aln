@@ -23,6 +23,8 @@
           STUB-CAR STUB-CDR STUB-VEC-LEN STUB-CSTR STUB-MK-VNODE STUB-STR-CAT
           StubReloc stubreloc-widx stubreloc-sym stubreloc-is-jump
           StubChunk stubchunk-id stubchunk-words stubchunk-relocs
+          STUB-TRAP STUB-VAL-EQ STUB-STR-EQ STUB-STR-FROM-INT
+          STUB-MK-EFFECT STUB-MK-STRUCT STUB-VEC-SET
           emit-used-stubs)
 
   ;; Negative FnCallFixup IDs for module-local runtime stubs.
@@ -36,6 +38,20 @@
   (def STUB-CSTR () -> i64 -8)
   (def STUB-MK-VNODE () -> i64 -9)
   (def STUB-STR-CAT () -> i64 -10)
+  ;; Share sticky trap recording across the module's cold paths.
+  (def STUB-TRAP () -> i64 -11)
+  ;; Adapt the cold equality slow path without repeating the C ABI shuffle.
+  (def STUB-VAL-EQ () -> i64 -12)
+  ;; Adapt the explicit string comparison call.
+  (def STUB-STR-EQ () -> i64 -13)
+  ;; Adapt string formatting after the caller validates and unboxes its fixnum.
+  (def STUB-STR-FROM-INT () -> i64 -14)
+  ;; Adapt effect construction with an already-unboxed kind.
+  (def STUB-MK-EFFECT () -> i64 -15)
+  ;; Adapt struct construction from either constant data or frame slots.
+  (def STUB-MK-STRUCT () -> i64 -16)
+  ;; Adapt vector update after the caller validates and unboxes its index.
+  (def STUB-VEC-SET () -> i64 -17)
 
   (struct StubReloc
     (widx i64)
@@ -87,6 +103,8 @@
   (def- sb-b ((s StubB) (l i64)) -> StubB (sb-fix s l (FKB)))
   (def- sb-bcond ((s StubB) (cc i64) (l i64)) -> StubB (sb-fix s l (FKBCond cc)))
   (def- sb-cbz ((s StubB) (reg i64) (is64 bool) (l i64)) -> StubB (sb-fix s l (FKCbz reg is64)))
+  ;; Branch on a nonzero 32-bit status word.
+  (def- sb-cbnz ((s StubB) (reg i64) (l i64)) -> StubB (sb-fix s l (FKCbnz reg nil)))
 
   (def- sb-ext ((s StubB) (sym str) (is-jump bool)) -> StubB
     (make-stubb (cons (if is-jump (enc/ins-b 0) (enc/ins-bl 0)) (stubb-words-rev s))
@@ -137,15 +155,24 @@
            (s10 (sb-w s9 (enc/ins-cmp-reg 9 13)))
            (s11 (sb-bcond s10 (enc/cc-lo) next-lbl))
            (s12 (sb-w s11 (enc/ins-sub-reg 15 9 13))) ; off = p - base
-           (s13 (sb-w s12 (enc/ins-cmp-reg 15 14)))
-           (s14 (sb-bcond s13 (enc/cc-hi) next-lbl))
-           (s15 (sb-w s14 (enc/ins-sub-reg 14 14 15))) ; rem = used - off
-           (s16 (sb-w s15 (enc/ins-cmp-imm 14 8)))
+           (s13 (sb-w s12 (enc/ins-subs-reg 14 14 15))) ; rem = used - off
+           (s14 (sb-bcond s13 (enc/cc-lo) next-lbl))
+           (s16 (sb-w s14 (enc/ins-cmp-imm 14 8)))
            (s17 (sb-bcond s16 (enc/cc-hs) hit-lbl))
            (s18 (sb-lbl s17 next-lbl))
            (s19 (sb-w s18 (enc/ins-subs-w-imm 10 10 1)))
            (s20 (sb-bcond s19 (enc/cc-ne) loop-lbl)))
       (sb-b s20 slow-lbl)))
+
+  ;; Validate the kind and arena ID against the first space containing the header.
+  (def- emit-obj-kind ((s StubB) (tag i64)) -> StubB
+    (let* ((s1 (sb-w s (enc/ins-ldrb 10 9 0)))
+           (s2 (sb-w s1 (enc/ins-cmp-w-imm 10 tag)))
+           (s3 (sb-bcond s2 (enc/cc-ne) 1))
+           (s4 (sb-w s3 (enc/ins-ldrb 10 9 1)))
+           (s5 (sb-w s4 (enc/ins-ldrb 11 12 24)))
+           (s6 (sb-w s5 (enc/ins-cmp-w-reg 10 11))))
+      (sb-bcond s6 (enc/cc-ne) 1)))
 
   ;; -1: __a64_mk_pair(x1=car, x0=cdr) -> x0=AM_TAG_PAIR (or AM_NIL on err)
   (def- build-mk-pair () -> StubChunk
@@ -240,15 +267,11 @@
            (s4 (sb-w s3 (enc/ins-and-not7 9 0))) ; p
            (s5 (emit-spaces-scan s4 2 3 4 1))
            (s6 (sb-lbl s5 4))
-           (s7 (sb-w s6 (enc/ins-ldrb 10 9 0))) ; kind_tag
-           (s8 (sb-w s7 (enc/ins-cmp-w-imm 10 4)))
-           (s9 (sb-bcond s8 (enc/cc-ne) 1))
+           (s9 (emit-obj-kind s6 4))
            (s10 (sb-w s9 (enc/ins-ldr-w 10 9 1))) ; payload_len (zero-ext to x10)
            (s11 (sb-w s10 (enc/ins-cmp-imm 10 8)))
            (s12 (sb-bcond s11 (enc/cc-lo) 1))
-           (s13 (sb-w s12 (enc/ins-add-imm 11 10 7)))
-           (s14 (sb-w s13 (enc/ins-and-not7 11 11)))
-           (s15 (sb-w s14 (enc/ins-add-imm 11 11 8))) ; total = 8 + align8(payload_len)
+           (s15 (sb-w s12 (enc/ins-add-imm 11 10 8))) ; field_count check below enforces alignment
            (s16 (sb-w s15 (enc/ins-cmp-reg 11 14)))
            (s17 (sb-bcond s16 (enc/cc-hi) 1))
            (s18 (sb-w s17 (enc/ins-ldr-w 12 9 3))) ; field_count (offset 12)
@@ -288,9 +311,7 @@
            (s9 (sb-w s8 (enc/ins-and-not7 9 1))) ; p
            (s10 (emit-spaces-scan s9 2 3 4 1))
            (s11 (sb-lbl s10 4))
-           (s12 (sb-w s11 (enc/ins-ldrb 10 9 0)))
-           (s13 (sb-w s12 (enc/ins-cmp-w-imm 10 3)))
-           (s14 (sb-bcond s13 (enc/cc-ne) 1))
+           (s14 (emit-obj-kind s11 3))
            (s15 (sb-w s14 (enc/ins-ldr-w 10 9 1))) ; payload_len
            (s16 (sb-w s15 (enc/ins-tst-w-7 10)))
            (s17 (sb-bcond s16 (enc/cc-ne) 1))
@@ -328,9 +349,7 @@
            (s4 (sb-w s3 (enc/ins-and-not7 9 0)))
            (s5 (emit-spaces-scan s4 2 3 4 1))
            (s6 (sb-lbl s5 4))
-           (s7 (sb-w s6 (enc/ins-ldrb 10 9 0)))
-           (s8 (sb-w s7 (enc/ins-cmp-w-imm 10 6)))
-           (s9 (sb-bcond s8 (enc/cc-ne) 1))
+           (s9 (emit-obj-kind s6 6))
            (s10 (sb-w s9 (enc/ins-ldr-w 10 9 1))) ; payload_len == 16
            (s11 (sb-w s10 (enc/ins-cmp-w-imm 10 16)))
            (s12 (sb-bcond s11 (enc/cc-ne) 1))
@@ -359,9 +378,7 @@
            (s4 (sb-w s3 (enc/ins-and-not7 9 0)))
            (s5 (emit-spaces-scan s4 2 3 4 1))
            (s6 (sb-lbl s5 4))
-           (s7 (sb-w s6 (enc/ins-ldrb 10 9 0)))
-           (s8 (sb-w s7 (enc/ins-cmp-w-imm 10 3)))
-           (s9 (sb-bcond s8 (enc/cc-ne) 1))
+           (s9 (emit-obj-kind s6 3))
            (s10 (sb-w s9 (enc/ins-ldr-w 10 9 1))) ; payload_len == count * 8 == count << 3
            (s11 (sb-w s10 (enc/ins-tst-w-7 10)))
            (s12 (sb-bcond s11 (enc/cc-ne) 1))
@@ -406,6 +423,27 @@
            (s4 (sb-ext s3 "am_rt_str_cat" t)))
       (sb-finish (STUB-STR-CAT) s4)))
 
+  ;; Record the first sticky trap without replacing the caller's current error.
+  (def- build-trap () -> StubChunk
+    (let* ((s1 (sb-w (sb-new) (enc/ins-ldr-w 10 19 27)))
+           (s2 (sb-cbnz s1 10 1))
+           (s3 (sb-w s2 (enc/ins-str-w 9 19 27)))
+           (s5 (sb-w (sb-lbl s3 1) (enc/ins-movz 0 1 0)))
+           (s6 (sb-w s5 (enc/ins-movz 1 1 0))))
+      (sb-finish (STUB-TRAP) (sb-w s6 (enc/ins-ret 30)))))
+
+  ;; Tail-call the C helper after moving the ambient ctx/err and any live args.
+  (def- build-adapter ((id i64) (sym str) (args (list i64)) (err i64)) -> StubChunk
+    (let* ((s1 (sb-words (sb-new) args))
+           (s2 (sb-w s1 (enc/ins-mov 0 19)))
+           (s3 (sb-w s2 (enc/ins-mov err 20))))
+      (sb-finish id (sb-ext s3 sym t))))
+
+  ;; Emit argument moves in ABI order before setting ctx and err.
+  (def- sb-words ((s StubB) (words (list i64))) -> StubB
+    (if (null words) s (sb-words (sb-w s (car words)) (cdr words))))
+
+  ;; Select the instruction template for each referenced module-local stub.
   (def- build-one-stub ((id i64)) -> StubChunk
     (cond
       ((= id (STUB-MK-PAIR)) (build-mk-pair))
@@ -417,7 +455,14 @@
       ((= id (STUB-VEC-LEN)) (build-vec-len))
       ((= id (STUB-CSTR)) (build-cstr-tramp))
       ((= id (STUB-MK-VNODE)) (build-mk-vnode-tramp))
-      (t (build-str-cat-tramp))))
+      ((= id (STUB-STR-CAT)) (build-str-cat-tramp))
+      ((= id (STUB-TRAP)) (build-trap))
+      ((= id (STUB-VAL-EQ)) (build-adapter id "am_rt_val_eq" (list (enc/ins-mov 2 0)) 3))
+      ((= id (STUB-STR-EQ)) (build-adapter id "am_rt_str_eq" (list (enc/ins-mov 2 0)) 3))
+      ((= id (STUB-STR-FROM-INT)) (build-adapter id "am_rt_str_from_int" nil 2))
+      ((= id (STUB-MK-EFFECT)) (build-adapter id "am_rt_mk_effect" (list (enc/ins-mov 2 0)) 3))
+      ((= id (STUB-MK-STRUCT)) (build-adapter id "am_rt_mk_struct" nil 4))
+      (t (build-adapter id "am_rt_vec_set" nil 4))))
 
   (def- emit-stubs-loop ((ids (list i64)) (used (map i64 i64))
                          (acc (list StubChunk))) -> (list StubChunk)
@@ -433,5 +478,7 @@
     (emit-stubs-loop
       (list (STUB-MK-PAIR) (STUB-MK-VEC) (STUB-STRUCT-GET) (STUB-VEC-GET)
             (STUB-CAR) (STUB-CDR) (STUB-VEC-LEN)
-            (STUB-CSTR) (STUB-MK-VNODE) (STUB-STR-CAT))
+            (STUB-CSTR) (STUB-MK-VNODE) (STUB-STR-CAT) (STUB-TRAP)
+            (STUB-VAL-EQ) (STUB-STR-EQ) (STUB-STR-FROM-INT) (STUB-MK-EFFECT)
+            (STUB-MK-STRUCT) (STUB-VEC-SET))
       used nil)))

@@ -1206,6 +1206,9 @@ xa_air_h2l_inst_kind(Op, Args, Facts, KindMap, DataMap) ->
                                                                         true -> "vec";
                                                                         false -> case ((Rtn =:= "rt_b_f64_vec_ref") orelse
                                                                             (Rtn =:= "rt_b_f32_vec_ref") orelse
+                                                                            (Rtn =:= "rt_ffi_read_f64") orelse
+                                                                            (Rtn =:= "rt_ffi_read_f32") orelse
+                                                                            (Rtn =:= "rt_ffi_f64_dot_ptr") orelse
                                                                             ((Rtn =:= "rt_b_at") andalso
                                                                                 (xa_list_len(Args) =:= 3) andalso
                                                                                 (al_truthy(xa_air_h2l_op_is_kind_p(al_nth(1, Args), KindMap, "f64-vec")) orelse

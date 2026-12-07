@@ -1493,6 +1493,7 @@ function xaBeX64GsGrowP(ins) {
     case 137n:
     case 183n:
     case 138n:
+    case 207n:
     case 139n:
     case 141n:
     case 143n:
@@ -4096,11 +4097,14 @@ function xaBeX64BuildDataMapLoop(entries, dm) {
 }
 
 /**
- * `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` label, normalized and registered on its first
- * reference so the out-of-line and every inlined `h.const` load the same object; `pair`/`map` data get one per reference.
+ * `(qid . cm)` for the quote of data label `lbl`: one shared quote per `vec` or finite `f64` label so out-of-line
+ * and every inlined `h.const` load the same `eq`-identical object; `pair`/`map` data get one per reference.
  */
 function xaBeX64DataQuote(kind, lbl, payload, cm) {
-  if (al_equal(kind, "vec")) {
+  if ((al_equal(kind, "vec") ||
+    (al_equal(kind, "f64") &&
+      f64p(payload) &&
+      (xaBeX64FloatSpecialBits(f64ToStr(payload)) === null)))) {
     const hit = xaCmodQuoteLblGet(lbl, payload, cm);
     if ((hit === null)) {
       return xaCmodAddQuoteLbl(lbl, payload, xaBeX64NormQval(payload), cm);

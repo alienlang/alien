@@ -1817,6 +1817,55 @@ export PATH="$PWD/build:$PATH"
 /tmp/train_ddp_minigpt --call main -- --backend cuda --transport nccl --world 2
 ```
 
+#### Wave 7: 8-GPU Gap Closure vs vLLM / SGLang / llama.cpp (Share-Twin Prefill, Sharded Argmax, Host-Reduced All-Reduce, Qwen3 `tcmoe`)
+
+Measured head to head on 8x A100 80 GB over PCIe (no NVLink) against vLLM 0.34, SGLang 1.0 and llama.cpp (CUDA, layer
+split). Four general-purpose changes came out of the gaps the shootout exposed:
+
+- **Share-twin chunked prefill for the TP Llama-3 engine** (`ext/ml/rt_cuda_llama3_tp4_turbo.h`). `LLAMA3_INIT` option
+  `share` opens a second engine over the *parked* engine's weights, norms and paged KV pools (`LLAMA3_AUX_SWAP` parks
+  the current engine and unparks the other; only device pointers are borrowed, the lender keeps ownership and cannot be
+  closed while its twin is parked). A `spec=R,share` twin (R up to 64, was 16) prefills R prompt positions per step with
+  the new compact `LLAMA3_SPEC_FILL n p t_0 .. t_{R-1}` verb, then the B = 1 decode engine continues with
+  `LLAMA3_RESUME start tok` (same KV, no copy). Client: `l3-aux-swap!`, `l3-spec-prefill!`, `l3-resume!`
+  (`lib/exp/ml/llama3_70b_tp4.aln`); bench `--pf 64`. Llama-3.3-70B TP = 8 TTFT: 512 tokens 6592 -> 814 ms, 8536
+  tokens 112.9 -> 13.9 s (7.5-8x); all six real-prompt answers unchanged.
+- **Sharded greedy argmax** (`ext/ml/rt_cuda_llama3_argmax.h`, INIT option `am=local`). Each rank reduces its
+  vocabulary shard to per-row (order-preserving key, global index) records; the W x B x 4 f32 records ride one tiny
+  captured all-reduce of a zeroed buffer instead of the `[W][B][V / W]` logits gather (16 MiB at B = 64). Same tie rule
+  as `SAMPLE_ARGMAX`, so the tokens are identical; `LLAMA3_LOGITS` is refused. +4-9% decode at B >= 8.
+- **Host-reduced eager all-reduce** (`ext/ml/rt_dist_hostred.h`, opt-in `ALIEN_ML_DIST_HOSTRED_BYTES=<min bytes>`). The
+  CPUs sum the ranks' contributions in rank-order f32 (bit-identical to the captured two-shot path), so every GPU moves S
+  up + S down instead of ~1.9 S; NUMA-local slots, chunked and pipelined. 8 ranks, eager bf16: 16 MiB 4.95 ms (NCCL SHM
+  6.30, sockets 7.21), 32 MiB 9.25 ms (12.28 / 13.34). Below ~8 MiB NCCL with SHM is as fast, so use 8388608 there.
+- **Qwen3-MoE `tcmoe`** (`lib/exp/ml/qwen3_tp8.aln`, `q8-engine-new-tc!`): the zero-repack tensor-core grouped W4 kernels
+  (`DSTC_MOE_GU` / `DSTC_MOE_DN`) for B >= 6 decode and prefill. Qwen3-235B-A22B, distinct start tokens: B = 32
+  526 -> 687 tok/s, B = 64 573 -> 814 tok/s. `q8-bench-preseed-ex!` / bench `--seed distinct` (default) fixes the old
+  bench, which started every row on token 9 (all rows on the same experts).
+
+Remaining gaps on that box (see the Wave 7 report): single-prompt prefill (TP decode engines are all-reduce bound;
+llama.cpp's pipeline-parallel layer split prefills 70B at 2.2K tok/s vs vLLM ~0.96K and Alien ~0.63K) and B = 64 TP = 4
+decode (vLLM 694-701 vs Alien 647-685 tok/s). Regression test: `tests/ml/m11_llama3_twin_test.aln`; all-reduce check
+and benchmark: `bench/ml/w7/bench_allreduce_hostred_8gpu.aln`.
+
+#### Wave 7 Round 2: Compute / All-Reduce Overlap (`mb=2`) and the Pipeline-Parallel Prefill Twin (`pp`)
+
+- **`mb=2`** (`ext/ml/rt_cuda_llama3_overlap.h`, `LLAMA3_INIT` option, even batch >= 4; bench `--mb 2` from B = 16): the
+  step graph runs two row halves as a ping-pong over two graph branches, so one half's GEMMs hide the other half's
+  PCIe all-reduce. All all-reduces sit on one totally ordered comm branch (no deadlock); the halves keep the full-batch
+  split-K / split-KV plans (bit-identical tokens and logits, `m11_llama3_overlap_test`); the comm branch runs at top
+  stream priority with a narrow two-shot grid (`ALIEN_ML_LLAMA3_OV_BLOCKS`, default 4, part of each collective's
+  record). 70B B = 64 decode: TP = 4 685 / 647 / 542 -> 980 / 979 / 812 tok/s at 512 / 2K / 8K (vLLM 694 / 662 / 550),
+  TP = 8 647 / 623 / 575 -> 831 / 831 / 828. The `spec=R,share` prefill twin takes it too: 630 -> 820 tok/s (TP = 8).
+- **`pp`** (`ext/ml/rt_cuda_llama3_pp.h`, INIT `spec=R,pp` in graph mode 0, verb `LLAMA3_PP_FILL h n`, client
+  `l3-pp-prefill!`, bench `--pf 64 --pp 1`): rank s also holds full-width layers [s L / W, (s + 1) L / W), the stages
+  pipeline R-row chunks of one prompt (only the residual pair crosses each boundary), then one grouped exchange hands
+  every layer's KV heads to the parked TP engine's pools and `l3-resume!` continues decode. Column-parallel GEMMs use
+  the TP shard plan's split, row-parallel GEMMs run as the W TP shards plus `l3pp_rank_sum` (the host all-reduce's
+  rank-order f32 sum), so prefill is bit-exact with the TP engine (`m11_llama3_pp_prefill_test`). 70B single prompt
+  (512 / 2K / 8K): 8 stages 1952 / 3015 / 2859 tok/s, 4 stages 1546 / 2047 / 1733 (llama.cpp 8-GPU layer split 564 /
+  1611 / 2199, vLLM TP ~960). Extra memory: full-width weights of L / W layers (~4.4 GB at W = 8) and the hand-off staging.
+
 ### Inspecting Live `INFO` Telemetry Fields
 
 Calling `(rt/rt-info sess)` queries the daemon's `INFO` RPC. It returns `(ok . fields)` with string keys and values, or `(err . message)` if the RPC fails:

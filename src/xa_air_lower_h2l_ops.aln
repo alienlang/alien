@@ -305,6 +305,118 @@
         (xa-air-h2l-emit-fresh-attrs "ptr" "l.i64.to.ptr"
           (list (list 'var (car sr))) (list (list "cap" "ffi")) (cdr sr))))))
 
+;; Guard inline FFI base pointer and byte offset as fixnums with `wp > 0` and `wp + wo > 0`, returning
+;; `(list base-ptr off-i64 st)` in the open fast block so LICM hoists `base-ptr` and `l.loadx`/`l.storex` fold constants.
+(def- xa-air-h2l-emit-ffi-base-off (p-op off-op kp koff fail src st)
+  (let* ((s0 (if kp st (xa-air-h2l-emit-fix-guard p-op fail src st)))
+         (wpr (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list p-op) s0))
+         (s1 (xa-air-h2l-guard "l.gt" (list (list 'var (car wpr)) (list 'imm-i 0)) fail src (cdr wpr)))
+         (s2 (if koff s1 (xa-air-h2l-emit-fix-guard off-op fail src s1)))
+         (wor (xa-air-h2l-emit-fresh "i64" "l.val.bits" (list off-op) s2))
+         (sumr (xa-air-h2l-emit-fresh "i64" "l.add" (list (list 'var (car wpr)) (list 'var (car wor))) (cdr wor)))
+         (s3 (xa-air-h2l-guard "l.gt" (list (list 'var (car sumr)) (list 'imm-i 0)) fail src (cdr sumr)))
+         (br (xa-air-h2l-emit-fresh "i64" "l.shr" (list (list 'var (car wpr)) (list 'imm-i 3)) s3))
+         (pr (xa-air-h2l-emit-fresh-attrs "ptr" "l.i64.to.ptr" (list (list 'var (car br))) (list (list "cap" "ffi")) (cdr br)))
+         (or1 (xa-air-h2l-emit-fresh "i64" "l.sar" (list (list 'var (car wor)) (list 'imm-i 3)) (cdr pr))))
+    (list (car pr) (car or1) (cdr or1))))
+
+;; True for an `ffi-read-f64` / `ffi-read-f32` call lowered inline to an unboxed `f64` join.
+(def xa-air-h2l-ffi-f64-read-p (cname args valtbl)
+  (and (or (equal cname "rt_ffi_read_f64") (equal cname "rt_ffi_read_f32"))
+       (fx= (xa-list-len args) 3)
+       (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
+       (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")))
+
+;; True for an `ffi-write-f64` / `ffi-write-f32` call lowered inline as an unboxed `f64` consumer.
+(def xa-air-h2l-ffi-f64-write-p (cname args valtbl)
+  (and (or (equal cname "rt_ffi_write_f64") (equal cname "rt_ffi_write_f32"))
+       (fx= (xa-list-len args) 4)
+       (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
+       (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")
+       (equal (xa-air-v-op-type (nth 3 args) valtbl) "val")))
+
+;; True for an `ffi-f64-dot-ptr` call lowered through `rt_ffi_f64_dot_ptr_u` to an unboxed `f64`.
+(def xa-air-h2l-ffi-f64-dot-p (cname args dst valtbl)
+  (and (not (null dst)) (equal cname "rt_ffi_f64_dot_ptr") (fx= (xa-list-len args) 4)
+       (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
+       (equal (xa-air-v-op-type (nth 2 args) valtbl) "val")
+       (equal (xa-air-v-op-type (nth 3 args) valtbl) "val")))
+
+;; Lower `(ffi-read-f64 p off)` / `(ffi-read-f32 p off)` inline with canonical sandbox/address guards into an
+;; unboxed `f64` join (`cvtss2sd`/`fcvt` widens f32), eliding heap boxing for f64 consumers.
+(def- xa-air-h2l-emit-ffi-f64-read (f32-p args orig-args valtbl blocks kmap dst facts attrs st0)
+  (let* ((src (xa-air-h2l-st-src st0))
+         (slow (xa-air-h2l-fresh-blk st0))
+         (fail (car slow))
+         (join (xa-air-h2l-fresh-blk (cdr slow)))
+         (sbm (xa-air-h2l-emit-fresh "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) (cdr join)))
+         (sbc (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car sbm)) (list 'imm-i 2)) (cdr sbm)))
+         (sbo (xa-air-h2l-fresh-blk (cdr sbc)))
+         (s0 (->> (cdr sbo)
+               (xa-air-h2l-close-blk (xa-air-h2l-br-term (car sbc) fail nil (car sbo) nil src))
+               (xa-air-h2l-open-blk (car sbo) nil nil)))
+         (kp (xa-air-h2l-arg-fix-p 1 nil orig-args args kmap valtbl blocks))
+         (koff (xa-air-h2l-arg-fix-p 2 nil orig-args args kmap valtbl blocks))
+         (bo (xa-air-h2l-emit-ffi-base-off (nth 1 args) (nth 2 args) kp koff fail src s0))
+         (mty (if f32-p "f32" "f64"))
+         (lr (xa-air-h2l-emit-fresh mty "l.loadx"
+               (list (list 'imm-type mty) (list 'var (nth 0 bo)) (list 'var (nth 1 bo)) (list 'imm-i 1) (list 'imm-i 0))
+               (nth 2 bo)))
+         (fr (if f32-p (xa-air-h2l-emit-fresh "f64" "l.cvt.f64.f32" (list (list 'var (car lr))) (cdr lr)) lr))
+         (s1 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car fr)) src) (cdr fr)))
+         (s2 (xa-air-h2l-open-blk fail nil (list "cold") s1))
+         (cattrs (if (null attrs) (list (list "cap" "ffi")) attrs))
+         (cv (xa-air-h2l-emit-fresh-attrs "val" "call.rt" args cattrs s2))
+         (uv (xa-air-h2l-emit-fresh "f64" "call.rt" (list (list 'imm-sym "rt_f64_unbox") (list 'var (car cv))) (cdr cv)))
+         (s3 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car uv)) src) (cdr uv)))
+         (fvr (xa-air-h2l-fresh-val s3))
+         (s4 (xa-air-h2l-open-blk (car join) (list (list (car fvr) "f64" nil)) nil (cdr fvr))))
+    (cdr (xa-air-h2l-box-f64-to (car fvr) dst facts nil s4))))
+
+;; Lower `(ffi-write-f64 p off v)` / `(ffi-write-f32 p off v)` inline, reading unboxed `f64` directly from
+;; `f64-unbox-map` (re-boxing only on the cold fallback for sandbox/OOB/BigInt/non-f64 values).
+(def- xa-air-h2l-emit-ffi-f64-write (f32-p args orig-args valtbl blocks kmap dst attrs st0)
+  (let* ((x-op (nth 3 args))
+         (uv-x (xa-air-h2l-lookup-unboxed-f64 x-op st0))
+         (src (xa-air-h2l-st-src st0))
+         (slow (xa-air-h2l-fresh-blk st0))
+         (fail (car slow))
+         (join (xa-air-h2l-fresh-blk (cdr slow)))
+         (sbm (xa-air-h2l-emit-fresh "i64" "l.tc.load" (list (list 'imm-type "i64") (list 'imm-sym "sandbox")) (cdr join)))
+         (sbc (xa-air-h2l-emit-fresh "b1" "l.eq" (list (list 'var (car sbm)) (list 'imm-i 2)) (cdr sbm)))
+         (sbo (xa-air-h2l-fresh-blk (cdr sbc)))
+         (s0 (->> (cdr sbo)
+               (xa-air-h2l-close-blk (xa-air-h2l-br-term (car sbc) fail nil (car sbo) nil src))
+               (xa-air-h2l-open-blk (car sbo) nil nil)))
+         (kp (xa-air-h2l-arg-fix-p 1 nil orig-args args kmap valtbl blocks))
+         (koff (xa-air-h2l-arg-fix-p 2 nil orig-args args kmap valtbl blocks))
+         (bo (xa-air-h2l-emit-ffi-base-off (nth 1 args) (nth 2 args) kp koff fail src s0))
+         (kx (or (not (null uv-x)) (xa-air-h2l-arg-kind-p 3 nil orig-args args kmap "f64")))
+         (fr (xa-air-h2l-unbox-f64-chk x-op kx fail src (nth 2 bo)))
+         (lane (if f32-p (xa-air-h2l-emit-fresh "f32" "l.cvt.f32.f64" (list (list 'var (car fr))) (cdr fr)) fr))
+         (mty (if f32-p "f32" "f64"))
+         (s1 (xa-air-h2l-emit-facts nil "l.storex"
+               (list (list 'imm-type mty) (list 'var (nth 0 bo)) (list 'var (nth 1 bo))
+                     (list 'imm-i 1) (list 'imm-i 0) (list 'var (car lane))) nil nil (cdr lane)))
+         (nr (xa-air-h2l-emit-fresh "val" "h.const" (list (list 'imm-nil)) s1))
+         (s2 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car nr)) src) (cdr nr)))
+         (s3 (xa-air-h2l-open-blk fail nil (list "cold") s2))
+         (cattrs (if (null attrs) (list (list "cap" "ffi")) attrs))
+         (ret (if (not (null uv-x))
+                (let ((bx (xa-air-h2l-box-f64-to uv-x nil nil nil s3)))
+                  (xa-air-h2l-emit-fresh-attrs "val" "call.rt"
+                    (list (nth 0 args) (nth 1 args) (nth 2 args) (list 'var (car bx))) cattrs (cdr bx)))
+                (xa-air-h2l-emit-fresh-attrs "val" "call.rt" args cattrs s3)))
+         (s4 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car ret)) src) (cdr ret))))
+    (xa-air-h2l-open-blk (car join) (list (list dst "val" nil)) nil s4)))
+
+;; Lower `(ffi-f64-dot-ptr a b n)` through its zero-alloc raw-f64 entry `rt_ffi_f64_dot_ptr_u`.
+(def- xa-air-h2l-emit-ffi-f64-dot (args dst facts attrs st)
+  (let* ((cattrs (if (null attrs) (list (list "cap" "ffi")) attrs))
+         (ur (xa-air-h2l-emit-fresh-attrs "f64" "call.rt"
+               (cons (list 'imm-sym "rt_ffi_f64_dot_ptr_u") (cdr args)) cattrs st)))
+    (cdr (xa-air-h2l-box-f64-to (car ur) dst facts nil (cdr ur)))))
+
 ;; Inline constant-length (`0 <= klen <= 64`) `ffi-memcpy` / `ffi-copy-at` into `l.memcpy` with canonical
 ;; `(tc.load sandbox == 2)` and address guards, falling back to the cold runtime routine on edge cases.
 (def- xa-air-h2l-emit-ffi-copy (copy-at-p args orig-args klen valtbl blocks kmap dst attrs st0)
@@ -2102,6 +2214,22 @@
             (equal d0ty "f64")
             (xa-air-h2l-op-may-be-kind-p (nth 0 args) kmap valtbl blocks "f64"))
        (xa-air-h2l-lower-f64-unbox-op orig-args args st0 kmap dst has-a0 ak0))
+      ((and (equal op "call.rt") (pairp dsts) (null (cdr dsts))
+            (or (null d0ty) (equal d0ty "val"))
+            (pairp args) (eq (xa-air-v-op-tag (nth 0 args)) 'imm-sym)
+            (let ((cn (str (xa-air-v-op-arg1 (nth 0 args))))
+                  (ca (xa-air-v-get-attr attrs "cap")))
+              (and (or (null ca) (equal (str (cdr ca)) "ffi"))
+                   (or (xa-air-h2l-ffi-f64-read-p cn args valtbl)
+                       (xa-air-h2l-ffi-f64-write-p cn args valtbl)
+                       (xa-air-h2l-ffi-f64-dot-p cn args dst valtbl)))))
+       (let ((cn (str (xa-air-v-op-arg1 (nth 0 args)))))
+         (cond
+           ((xa-air-h2l-ffi-f64-read-p cn args valtbl)
+            (xa-air-h2l-emit-ffi-f64-read (equal cn "rt_ffi_read_f32") args orig-args valtbl blocks kmap dst facts attrs st0))
+           ((xa-air-h2l-ffi-f64-write-p cn args valtbl)
+            (xa-air-h2l-emit-ffi-f64-write (equal cn "rt_ffi_write_f32") args orig-args valtbl blocks kmap dst attrs st0))
+           (t (xa-air-h2l-emit-ffi-f64-dot args dst facts attrs st0)))))
       ((and (equal op "call.rt") (pairp dsts) (null (cdr dsts))
             (or (null d0ty) (equal d0ty "val"))
             (pairp args) (eq (xa-air-v-op-tag (nth 0 args)) 'imm-sym)

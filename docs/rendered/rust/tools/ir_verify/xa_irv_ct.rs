@@ -10,6 +10,7 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
@@ -842,7 +843,7 @@ pub fn xcb_step_rot(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     let a = xcb_reg(st, nth(1, ins));
     let st1 = xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, true, None, None));
-    if ((op == 138) || ((nth(2, ins) & 31) == 0)) {
+    if ((op == 138) || (op == 207) || ((nth(2, ins) & 31) == 0)) {
         (c, st1, 0, None)
     } else {
         (c, xcb_set_flags(st1, al_or(al_at(xcb_flags(st), 0), || xct_s(a)), None), 0, None)
@@ -1645,7 +1646,7 @@ pub fn xcb_step(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (|x: i64| -> bool {
             (x == op)
         }),
-        vec![52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 139]
+        vec![52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 207, 139]
     ))) {
         xcb_step_unary(c, st, ins, idx)
     } else if al_truthy(&(xav_list_any_p(

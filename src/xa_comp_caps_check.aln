@@ -884,7 +884,8 @@
       (cond
         ((symbolp v)
          (let* ((vn (str v))
-                (hit (xa-avl-get vn (xa-uq-env-vars env))))
+                (hit (xa-avl-get vn (xa-uq-env-vars env)))
+                (_pchk (xa-borp-chk-setq vn hit kstk)))
            (cond
              ((and (> (xa-uq-env-adepth env) 0)
                    (or (null hit) (< (nth 2 (cdr hit)) (xa-uq-env-adepth env))))
@@ -957,6 +958,8 @@
      (if (equal (xa-list-len args) 2)
        (xa-uq-eval-ro-args args env dead uid kstk state)
        (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-shared) kstk) state)))
+    ((and (equal hn "__xa_par_run") (xa-borp-shape-p args))
+     (xa-borp-eval args env dead uid kstk state))
     ((or (equal hn "__xa_par_run") (equal hn "__xa_future"))
      (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-shared) kstk) state))
     (t
@@ -1147,6 +1150,8 @@
          (let* ((wenv (nth 2 fr))
                 (c (xa-uq-consume-any val wenv dead (nth 3 state))))
            (xa-uq-eval-seq (nth 1 fr) wenv (cdr c) uid (cons (list 'drop-shared wenv) rem) state)))
+        ((eq kind 'par-branch)
+         (xa-borp-cont fr val dead uid rem state))
         ((eq kind 'drop-shared)
          (let ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state))))
            (xa-uq-cont (xa-bor-drop val (xa-nth-safe 2 fr)) (cdr c) uid rem state)))

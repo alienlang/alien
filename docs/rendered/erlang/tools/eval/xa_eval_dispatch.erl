@@ -53,7 +53,7 @@ xae_dispatch_pure_tail(Bname, ArgVals, Genv) ->
         0;
         'ffi-ptr-null?' -> P = xae_expect_int(xae_arity1(ArgVals, "ffi-ptr-null?"), "ffi-ptr-null?"),
         (P == 0);
-        AlCase_1 when AlCase_1 =:= 'ffi-ptr-add'; AlCase_1 =:= 'ffi-read-bytes'; AlCase_1 =:= 'ffi-write-bytes'; AlCase_1 =:= 'ffi-read-str'; AlCase_1 =:= 'ffi-read-cstr'; AlCase_1 =:= 'ffi-read-i64'; AlCase_1 =:= 'ffi-read-i64-fx'; AlCase_1 =:= 'ffi-write-i64'; AlCase_1 =:= 'ffi-read-i32'; AlCase_1 =:= 'ffi-read-u32'; AlCase_1 =:= 'ffi-write-i32'; AlCase_1 =:= 'ffi-read-f64'; AlCase_1 =:= 'ffi-write-f64'; AlCase_1 =:= 'ffi-find-json-special'; AlCase_1 =:= 'ffi-skip-json-ws'; AlCase_1 =:= 'ffi-read-u8'; AlCase_1 =:= 'ffi-write-u8'; AlCase_1 =:= 'ffi-memcpy'; AlCase_1 =:= 'ffi-memset'; AlCase_1 =:= 'ffi-span-eq'; AlCase_1 =:= 'ffi-memeq'; AlCase_1 =:= 'ffi-copy-at'; AlCase_1 =:= 'ffi-scan-copy-json-str'; AlCase_1 =:= 'ffi-parse-i64-to'; AlCase_1 =:= 'ffi-parse-f64-to'; AlCase_1 =:= 'ffi-read-leb128-to'; AlCase_1 =:= 'ffi-read-zigzag-to'; AlCase_1 =:= 'ffi-read-zigzag-array'; AlCase_1 =:= 'ffi-write-leb128'; AlCase_1 =:= 'ffi-write-zigzag'; AlCase_1 =:= 'ffi-write-zigzag-from'; AlCase_1 =:= 'ffi-write-zigzag-array'; AlCase_1 =:= 'ffi-write-i64-dec'; AlCase_1 =:= 'ffi-read-f64-vec'; AlCase_1 =:= 'ffi-read-f64-vec-into!'; AlCase_1 =:= 'ffi-write-f64-vec'; AlCase_1 =:= 'ffi-read-i64-vec'; AlCase_1 =:= 'ffi-write-i64-vec'; AlCase_1 =:= 'ffi-f64-dot-ptr'; AlCase_1 =:= 'ffi-f64-dot-norm-ptr'; AlCase_1 =:= 'ffi-alloc-buf'; AlCase_1 =:= 'ffi-free-buf'; AlCase_1 =:= 'ffi-state-get'; AlCase_1 =:= 'ffi-state-set'; AlCase_1 =:= 'ffi-secret-alloc'; AlCase_1 =:= 'ffi-zeroize!' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
+        AlCase_1 when AlCase_1 =:= 'ffi-ptr-add'; AlCase_1 =:= 'ffi-read-bytes'; AlCase_1 =:= 'ffi-write-bytes'; AlCase_1 =:= 'ffi-read-str'; AlCase_1 =:= 'ffi-read-cstr'; AlCase_1 =:= 'ffi-read-i64'; AlCase_1 =:= 'ffi-read-i64-fx'; AlCase_1 =:= 'ffi-write-i64'; AlCase_1 =:= 'ffi-read-i32'; AlCase_1 =:= 'ffi-read-u32'; AlCase_1 =:= 'ffi-write-i32'; AlCase_1 =:= 'ffi-read-f64'; AlCase_1 =:= 'ffi-write-f64'; AlCase_1 =:= 'ffi-read-f32'; AlCase_1 =:= 'ffi-write-f32'; AlCase_1 =:= 'ffi-read-u32-be'; AlCase_1 =:= 'ffi-write-u32-be'; AlCase_1 =:= 'ffi-read-u64-be'; AlCase_1 =:= 'ffi-write-u64-be'; AlCase_1 =:= 'ffi-find-json-special'; AlCase_1 =:= 'ffi-skip-json-ws'; AlCase_1 =:= 'ffi-read-u8'; AlCase_1 =:= 'ffi-write-u8'; AlCase_1 =:= 'ffi-memcpy'; AlCase_1 =:= 'ffi-memset'; AlCase_1 =:= 'ffi-span-eq'; AlCase_1 =:= 'ffi-memeq'; AlCase_1 =:= 'ffi-copy-at'; AlCase_1 =:= 'ffi-scan-copy-json-str'; AlCase_1 =:= 'ffi-parse-i64-to'; AlCase_1 =:= 'ffi-parse-f64-to'; AlCase_1 =:= 'ffi-read-leb128-to'; AlCase_1 =:= 'ffi-read-zigzag-to'; AlCase_1 =:= 'ffi-read-zigzag-array'; AlCase_1 =:= 'ffi-write-leb128'; AlCase_1 =:= 'ffi-write-zigzag'; AlCase_1 =:= 'ffi-write-zigzag-from'; AlCase_1 =:= 'ffi-write-zigzag-array'; AlCase_1 =:= 'ffi-write-i64-dec'; AlCase_1 =:= 'ffi-read-f64-vec'; AlCase_1 =:= 'ffi-read-f64-vec-into!'; AlCase_1 =:= 'ffi-write-f64-vec'; AlCase_1 =:= 'ffi-read-i64-vec'; AlCase_1 =:= 'ffi-write-i64-vec'; AlCase_1 =:= 'ffi-f64-dot-ptr'; AlCase_1 =:= 'ffi-f64-dot-norm-ptr'; AlCase_1 =:= 'ffi-alloc-buf'; AlCase_1 =:= 'ffi-free-buf'; AlCase_1 =:= 'ffi-state-get'; AlCase_1 =:= 'ffi-state-set'; AlCase_1 =:= 'ffi-secret-alloc'; AlCase_1 =:= 'ffi-zeroize!' -> xae_raise(("FFI error: cannot execute foreign memory builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
         AlCase_2 when AlCase_2 =:= 'sys-fd-read-ptr'; AlCase_2 =:= 'sys-fd-read-exact-ptr'; AlCase_2 =:= 'sys-fd-write-ptr'; AlCase_2 =:= 'sys-fd-read-bytes'; AlCase_2 =:= 'sys-fd-write-bytes' -> xae_raise(("IO error: cannot execute raw-fd I/O builtin '" ++ al_str(Bname) ++ "' in alien-eval interpreter (compile with --out-obj)"));
         _ -> xae_dispatch_word(Bname, ArgVals, Genv)
     end.
@@ -667,6 +667,12 @@ xae_make_env_ex(IsChild) ->
             'ffi-write-i32',
             'ffi-read-f64',
             'ffi-write-f64',
+            'ffi-read-f32',
+            'ffi-write-f32',
+            'ffi-read-u32-be',
+            'ffi-write-u32-be',
+            'ffi-read-u64-be',
+            'ffi-write-u64-be',
             'ffi-span-eq',
             'ffi-memeq',
             'ffi-copy-at',
@@ -794,6 +800,12 @@ xae_make_pure_env() ->
             'ffi-write-i32',
             'ffi-read-f64',
             'ffi-write-f64',
+            'ffi-read-f32',
+            'ffi-write-f32',
+            'ffi-read-u32-be',
+            'ffi-write-u32-be',
+            'ffi-read-u64-be',
+            'ffi-write-u64-be',
             'ffi-span-eq',
             'ffi-memeq',
             'ffi-copy-at',

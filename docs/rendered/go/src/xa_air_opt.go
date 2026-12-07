@@ -1259,7 +1259,9 @@ func xaAirOptFsetRtP(rtn any) any {
 	return (alEqual(rtn, "rt_fbip_f64_vec_set") ||
 		alEqual(rtn, "rt_b_f64_vec_set") ||
 		alEqual(rtn, "rt_fbip_f32_vec_set") ||
-		alEqual(rtn, "rt_b_f32_vec_set"))
+		alEqual(rtn, "rt_b_f32_vec_set") ||
+		alEqual(rtn, "rt_ffi_write_f64") ||
+		alEqual(rtn, "rt_ffi_write_f32"))
 }
 
 // The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a

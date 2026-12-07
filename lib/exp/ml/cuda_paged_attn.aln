@@ -15,7 +15,7 @@
   (export pa-kv-write! pa-decode! pa-decode-pb! pa-plan!
           pa-upload-i32! pa-update-i32!
           pa-blocks-needed pa-bm-new pa-bm-free-count pa-bm-alloc pa-bm-release
-          pa-seq-ensure pa-slot pa-block-table-flat pa-slot-mapping pa-decode-slots
+          pa-seq-ensure pa-slot pa-slots-onto pa-block-table-flat pa-slot-mapping pa-decode-slots
           pa-context-lens-next)
 
   (def- next-id () -> i64 !io
@@ -164,6 +164,23 @@
         (if (fx>= bi (length blocks))
           -1
           (fx+ (fx* (nth bi blocks) block-size) (fxmod pos block-size))))))
+
+  ;; Conses the pa-slot of every position p..n-1 of one block list onto acc (position n-1 first) in O(n): one walk of the
+  ;; block list instead of a length + nth per position (O(n^2 / block-size) for a long prompt). -1 past the last block.
+  (def pa-slots-onto ((blocks (list i64)) (p i64) (n i64) (block-size i64) (acc (list i64))) -> (list i64)
+    (cond ((fx>= p n) acc)
+          ((fx<= block-size 0) (pa-slots-go nil p n 1 acc))
+          ((fx< p 0) (pa-slots-onto blocks (fx+ p 1) n block-size (cons -1 acc)))
+          (t (pa-slots-go (drop-n blocks (fx/ p block-size)) p n block-size acc))))
+  ;; Walk body of pa-slots-onto: bl starts at the block holding position p.
+  (def- pa-slots-go ((bl (list i64)) (p i64) (n i64) (bs i64) (acc (list i64))) -> (list i64)
+    (cond ((fx>= p n) acc)
+          ((null bl) (pa-slots-go nil (fx+ p 1) n bs (cons -1 acc)))
+          (t (let ((j (fxmod p bs)))
+               (pa-slots-go (if (fx= j (fx- bs 1)) (cdr bl) bl) (fx+ p 1) n bs (cons (fx+ (fx* (car bl) bs) j) acc))))))
+  ;; xs without its first k elements.
+  (def- drop-n ((xs (list i64)) (k i64)) -> (list i64)
+    (if (or (fx<= k 0) (null xs)) xs (drop-n (cdr xs) (fx- k 1))))
 
   (def- pad-go ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
     (cond ((fx<= n 0) (reverse acc))

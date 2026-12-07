@@ -1414,7 +1414,7 @@ func xarKtBindParamsLoop(ps any, isMacro any, env any, stbl any, accN any, accT 
 	} else if pairp(ps) {
 		sym, hasTy, ty, hasPred, pred := xarSplitTypedParam(alHead(ps))
 		nm, env2 := xarKtAllocFnParam(sym, env)
-		tys := func() any { if alTruthy(hasTy) { return xarKtRenderType(ty, kw, env, stbl) }; return "Any?" }()
+		tys := func() any { if alTruthy(hasTy) { return xarKtRenderType(xarT21BorErase(ty), kw, env, stbl) }; return "Any?" }()
 		np := func() any { if alTruthy(hasPred) { return alCons(pred, accP) }; return accP }()
 		nu := func() any { if (alTruthy(hasTy) && alTruthy(xarTyIsUniqueP(ty))) { return alCons(alCat(nm, ": ", alStr(ty)), accU) }; return accU }()
 		return xarKtBindParamsLoop(

@@ -930,7 +930,7 @@ function xarErlBindParamsEx(ps, isMacro, env, stbl, accN, accT, accP, accU) {
     } else {
       const [sym_2, hasTy, ty, hasPred, pred] = xarSplitTypedParam(head(ps));
       const [nm, env2] = xarErlAllocVar(sym_2, env);
-      const tys = (al_truthy(hasTy) ? xarErlRenderType(ty, env, stbl, null) : null);
+      const tys = (al_truthy(hasTy) ? xarErlRenderType(xarT21BorErase(ty), env, stbl, null) : null);
       const naccP = (al_truthy(hasPred) ? cons(pred, accP) : accP);
       const naccU = (
         (al_truthy(hasTy) && al_truthy(xarTyIsUniqueP(ty)))

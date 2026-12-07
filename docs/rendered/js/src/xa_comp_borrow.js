@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 46 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 80 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -381,6 +381,8 @@ function xaBorCastBinder(rem) {
     const fr = head(rem);
     if ((al_eq(head(fr), sym("let-bnd")) || al_eq(head(fr), sym("letstar-bnd")))) {
       return al_str(xaMacBndVar(nth(1n, fr)));
+    } else if (al_eq(head(fr), sym("par-branch"))) {
+      return ("par-let branch " + al_str(nth(1n, fr)));
     } else {
       return "?";
     }
@@ -647,6 +649,676 @@ function xaBorCmodWithExt(cmod) {
     return cmod;
   } else {
     return xaCmodSetUtbl(cmod, ut1);
+  }
+}
+
+/** True when `th` is a zero-arg compiler-generated `par-let` thunk `(lambda () body)`. */
+function xaBorpThunkP(th) {
+  return (
+    pairp(th) &&
+    (
+      symbolp(head(th)) &&
+      (
+        al_equal(al_str(head(th)), "lambda") &&
+        (
+          pairp(tail(th)) &&
+          (
+            al_bool((nth(1n, th) === null)) &&
+            (pairp(tail(tail(th))) && al_bool((tail(tail(tail(th))) === null)))
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when every element of `ths` is a `(lambda () body)` thunk. */
+function xaBorpThunksP(ths) {
+  if ((ths === null)) {
+    return true;
+  } else if ((pairp(ths) === null)) {
+    return null;
+  } else if (al_truthy(xaBorpThunkP(head(ths)))) {
+    return xaBorpThunksP(tail(ths));
+  } else {
+    return null;
+  }
+}
+
+/** True when `args` of `__xa_par_run` is the compiler-generated shape `((__xa_par_vec (lambda () body) ...))`. */
+function xaBorpShapeP(args) {
+  return (
+    pairp(args)
+      ? (
+        (tail(args) === null)
+          ? (() => {
+            const v = head(args);
+            return (
+              pairp(v)
+                ? (
+                  symbolp(head(v))
+                    ? (
+                      al_equal(al_str(head(v)), "__xa_par_vec")
+                        ? (pairp(tail(v)) ? xaBorpThunksP(tail(v)) : null)
+                        : null
+                    )
+                    : null
+                )
+                : null
+            );
+          })()
+          : null
+      )
+      : null
+  );
+}
+
+/** Extracts the list of branch body expressions from a validated `__xa_par_vec` thunk list. */
+function xaBorpThunkBodies(ths, acc) {
+  if ((ths === null)) {
+    return reverse(acc);
+  } else {
+    return xaBorpThunkBodies(tail(ths), cons(nth(2n, head(ths)), acc));
+  }
+}
+
+/** True when `kstk` contains an enclosing `par-branch` frame (lexically nested `par-let`). */
+function xaBorpInBranchP(kstk) {
+  if ((kstk === null)) {
+    return null;
+  } else if ((pairp(head(kstk)) && al_eq(head(head(kstk)), sym("par-branch")))) {
+    return true;
+  } else {
+    return xaBorpInBranchP(tail(kstk));
+  }
+}
+
+/** Raises one of the exact Pillar B diagnostics (B1, B2, B3, B4) for a branch index or function name. */
+function xaBorpErr(kind, ctx, vnm) {
+  throw new Error((al_eq(kind, sym("b1")) ? ("Borrow error: par-let branch " + (al_str(ctx) + (" cannot return the borrowed variable " + vnm))) : (al_eq(kind, sym("b2")) ? ("Borrow error: par-let branch " + (al_str(ctx) + (" cannot consume or update the outer unique variable " + (vnm + "; par-let branches may only read it")))) : (al_eq(kind, sym("b3")) ? ("Borrow error: par-let branch " + (al_str(ctx) + (" cannot assign the outer variable " + vnm))) : ("Borrow error: par-let in " + (ctx + (" reads the outer unique variable " + (vnm + ", which is not yet supported under --acr"))))))));
+}
+
+/** Enters a compiler-generated `par-let` under the outer lambda floor, or falls back to closure capture when lexically nested. */
+function xaBorpEval(args, env, dead, uid, kstk, state) {
+  if (al_truthy(xaBorpInBranchP(kstk))) {
+    return xaUqEvalFnArgs(
+      args,
+      0n,
+      null,
+      "__xa_par_run",
+      env,
+      dead,
+      uid,
+      cons([sym("ret-shared")], kstk),
+      state
+    );
+  } else {
+    const bodies = xaBorpThunkBodies(tail(head(args)), null);
+    return xaUqEval(
+      head(bodies),
+      null,
+      env,
+      dead,
+      uid,
+      cons([sym("par-branch"), 1n, tail(bodies), dead, uid, env], kstk),
+      state
+    );
+  }
+}
+
+/** Rejects a `par-let` branch result that is a borrowed `ubor` or an outer `!T` owner (`vuid < floor`) with B1. */
+function xaBorpChkResult(i, val, floor) {
+  if (al_truthy(xaBorValP(val))) {
+    return xaBorpErr(sym("b1"), i, nth(3n, val));
+  } else if ((pairp(val) && al_eq(head(val), sym("uvar")) && (nth(2n, val) < floor))) {
+    return xaBorpErr(sym("b1"), i, nth(3n, val));
+  } else {
+    return true;
+  }
+}
+
+/** Finds the outer variable name bound to `target-uid` in `vars` (or `"?"` if absent). */
+function xaBorpUidName(ks, vars, targetUid) {
+  if ((ks === null)) {
+    return "?";
+  } else {
+    const k = head(ks);
+    const ent = (vars.get(k) ?? null);
+    if ((pairp(ent) && al_equal(nth(3n, ent), targetUid))) {
+      return k;
+    } else {
+      return xaBorpUidName(tail(ks), vars, targetUid);
+    }
+  }
+}
+
+/** Rejects any outer unique variable (`uid < floor` live before `par-let`) consumed inside branch `i` with B2. */
+function xaBorpOuterDead(i, us, stop, preDead, floor, env, found) {
+  if (((us === null) || al_eq(us, stop))) {
+    if ((found === null)) {
+      return true;
+    } else {
+      const vars = xaUqEnvVars(env);
+      return xaBorpErr(sym("b2"), i, xaBorpUidName(((vars === null) ? null : mapKeys(vars)), vars, found));
+    }
+  } else {
+    const u = head(us);
+    const hit = (al_bool((u < floor)) && al_bool((xaUqDeadHasP(u, preDead) === null)));
+    return xaBorpOuterDead(i, tail(us), stop, preDead, floor, env, (al_truthy(hit) ? u : found));
+  }
+}
+
+/** Continuation for a `par-branch` frame: enforces B1/B2 on branch `i`, then advances to the next branch or exits with `'shared`. */
+function xaBorpCont(fr, val, dead, uid, rem, state) {
+  const i = nth(1n, fr);
+  const bodies = nth(2n, fr);
+  const preDead = nth(3n, fr);
+  const floor = nth(4n, fr);
+  const env = nth(5n, fr);
+  const _rchk = xaBorpChkResult(i, val, floor);
+  const _dchk = xaBorpOuterDead(i, tail(dead), tail(preDead), preDead, floor, env, null);
+  if ((bodies === null)) {
+    return xaUqCont(sym("shared"), preDead, uid, rem, state);
+  } else {
+    return xaUqEval(
+      head(bodies),
+      null,
+      env,
+      preDead,
+      uid,
+      cons([sym("par-branch"), (i + 1n), tail(bodies), preDead, uid, env], rem),
+      state
+    );
+  }
+}
+
+/** Rejects `__xa_setq` of a global (`hit` nil) or outer local (`vuid < floor`) inside any enclosing `par-branch` with B3. */
+function xaBorpChkSetq(vn, hit, kstk) {
+  if ((kstk === null)) {
+    return true;
+  } else if ((pairp(head(kstk)) && al_eq(head(head(kstk)), sym("par-branch")))) {
+    const fr = head(kstk);
+    const i = nth(1n, fr);
+    const floor = nth(4n, fr);
+    if (((hit === null) || (nth(3n, tail(hit)) < floor))) {
+      return xaBorpErr(sym("b3"), i, vn);
+    } else {
+      return xaBorpChkSetq(vn, hit, tail(kstk));
+    }
+  } else {
+    return xaBorpChkSetq(vn, hit, tail(kstk));
+  }
+}
+
+/** Pushes every expression of `xs` paired with `uenv` onto `stk`. */
+function xaBorpAcrPushAll(xs, uenv, stk) {
+  if ((!pairp(xs))) {
+    return stk;
+  } else {
+    return xaBorpAcrPushAll(tail(xs), uenv, cons(cons(head(xs), uenv), stk));
+  }
+}
+
+/** Pushes every clause expression list of `cond` (`cls`) paired with `uenv` onto `stk`. */
+function xaBorpAcrPushCond(cls, uenv, stk) {
+  if ((!pairp(cls))) {
+    return stk;
+  } else {
+    const cl = head(cls);
+    return xaBorpAcrPushCond(tail(cls), uenv, (pairp(cl) ? xaBorpAcrPushAll(cl, uenv, stk) : stk));
+  }
+}
+
+/** Pushes every clause body of `case` (`cls`, skipping literal datum heads) paired with `uenv` onto `stk`. */
+function xaBorpAcrPushCase(cls, uenv, stk) {
+  if ((!pairp(cls))) {
+    return stk;
+  } else {
+    const cl = head(cls);
+    return xaBorpAcrPushCase(tail(cls), uenv, ((pairp(cl) && pairp(tail(cl))) ? xaBorpAcrPushAll(tail(cl), uenv, stk) : stk));
+  }
+}
+
+/** Shadows every symbol name in `syms` to `val` inside `uenv`. */
+function xaBorpAcrSetSyms(syms, val, uenv) {
+  if ((!pairp(syms))) {
+    return uenv;
+  } else {
+    return xaBorpAcrSetSyms(tail(syms), val, xaSbPut(al_str(head(syms)), val, uenv));
+  }
+}
+
+/** Shadows every binder of a `let` binding list to `nil` inside `uenv`. */
+function xaBorpAcrShadowBnds(bnds, uenv) {
+  if ((!pairp(bnds))) {
+    return uenv;
+  } else {
+    const b = head(bnds);
+    return xaBorpAcrShadowBnds(tail(bnds), (pairp(b) ? xaSbPut(al_str(xaMacBndVar(b)), null, uenv) : uenv));
+  }
+}
+
+/** Pushes every initializer RHS of a `let` binding list paired with `uenv` onto `stk`. */
+function xaBorpAcrPushRhss(bnds, uenv, stk) {
+  if ((!pairp(bnds))) {
+    return stk;
+  } else {
+    const b = head(bnds);
+    return xaBorpAcrPushRhss(tail(bnds), uenv, ((pairp(b) && pairp(tail(b))) ? cons(cons(nth(1n, b), uenv), stk) : stk));
+  }
+}
+
+/** Last element of a non-empty proper list, or `nil`. */
+function xaBorpAcrLast(xs) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if ((!pairp(tail(xs)))) {
+    return head(xs);
+  } else {
+    return xaBorpAcrLast(tail(xs));
+  }
+}
+
+/** Pushes the result expression of each `cond` clause onto `stk` for borrow-alias propagation. */
+function xaBorpAcrBorCond(cls, uenv, stk) {
+  if ((!pairp(cls))) {
+    return stk;
+  } else {
+    const cl = head(cls);
+    return xaBorpAcrBorCond(tail(cls), uenv, (
+      pairp(cl)
+        ? cons(cons((pairp(tail(cl)) ? xaBorpAcrLast(tail(cl)) : head(cl)), uenv), stk)
+        : stk
+    ));
+  }
+}
+
+/** Pushes the result expression of each `case` clause onto `stk` for borrow-alias propagation. */
+function xaBorpAcrBorCase(cls, uenv, stk) {
+  if ((!pairp(cls))) {
+    return stk;
+  } else {
+    const cl = head(cls);
+    return xaBorpAcrBorCase(tail(cls), uenv, ((pairp(cl) && pairp(tail(cl))) ? cons(cons(xaBorpAcrLast(tail(cl)), uenv), stk) : stk));
+  }
+}
+
+/** Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for direct `'bor` aliases). */
+function xaBorpAcrBorBnds(bnds, baseUenv, curUenv, starP) {
+  if ((!pairp(bnds))) {
+    return curUenv;
+  } else {
+    const b = head(bnds);
+    if ((!(pairp(b) && pairp(tail(b))))) {
+      return xaBorpAcrBorBnds(tail(bnds), baseUenv, curUenv, starP);
+    } else {
+      const vn = al_str(xaMacBndVar(b));
+      const rhs = nth(1n, b);
+      const lu = (al_truthy(starP) ? curUenv : baseUenv);
+      const isb = (symbolp(rhs) && al_eq(xaSbGetVal(al_str(rhs), lu), sym("bor")));
+      return xaBorpAcrBorBnds(tail(bnds), baseUenv, xaSbPut(vn, (al_truthy(isb) ? sym("bor") : null), curUenv), starP);
+    }
+  }
+}
+
+/** Explicit-stack predicate: true when `expr` can evaluate to a borrowed alias of a `'bor` variable in `uenv`. */
+function xaBorpAcrBorStk(stk) {
+  if ((stk === null)) {
+    return null;
+  } else {
+    const e = head(head(stk));
+    const uenv = tail(head(stk));
+    const rem = tail(stk);
+    if ((uenv === null)) {
+      return xaBorpAcrBorStk(rem);
+    } else if (symbolp(e)) {
+      if (al_eq(xaSbGetVal(al_str(e), uenv), sym("bor"))) {
+        return true;
+      } else {
+        return xaBorpAcrBorStk(rem);
+      }
+    } else if ((!(pairp(e) && symbolp(head(e))))) {
+      return xaBorpAcrBorStk(rem);
+    } else {
+      const hn = al_str(head(e));
+      const args = tail(e);
+      if ((al_equal(hn, "quote") ||
+        al_equal(hn, "__xa_vec_lit") ||
+        al_equal(hn, "lambda") ||
+        al_equal(hn, "function"))) {
+        return xaBorpAcrBorStk(rem);
+      } else if (al_equal(hn, "__xa_uniq")) {
+        if ((pairp(args) && (head(args) === null) && pairp(tail(args)))) {
+          return xaBorpAcrBorStk(cons(cons(nth(1n, args), uenv), rem));
+        } else {
+          return xaBorpAcrBorStk(rem);
+        }
+      } else if ((al_equal(hn, "progn") || al_equal(hn, "with-arena"))) {
+        return xaBorpAcrBorStk((pairp(args) ? cons(cons(xaBorpAcrLast(args), uenv), rem) : rem));
+      } else if (al_equal(hn, "if")) {
+        const s1 = (pairp(tail(args)) ? cons(cons(nth(1n, args), uenv), rem) : rem);
+        const s2 = ((pairp(tail(args)) && pairp(tail(tail(args)))) ? cons(cons(nth(2n, args), uenv), s1) : s1);
+        return xaBorpAcrBorStk(s2);
+      } else if (al_equal(hn, "cond")) {
+        return xaBorpAcrBorStk(xaBorpAcrBorCond(args, uenv, rem));
+      } else if (al_equal(hn, "case")) {
+        return xaBorpAcrBorStk((pairp(args) ? xaBorpAcrBorCase(tail(args), uenv, rem) : rem));
+      } else if ((al_equal(hn, "and") || al_equal(hn, "or"))) {
+        return xaBorpAcrBorStk(xaBorpAcrPushAll(args, uenv, rem));
+      } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
+        if ((pairp(args) && pairp(tail(args)))) {
+          const u2 = xaBorpAcrBorBnds(head(args), uenv, uenv, al_equal(hn, "let*"));
+          return xaBorpAcrBorStk(cons(cons(xaBorpAcrLast(tail(args)), u2), rem));
+        } else {
+          return xaBorpAcrBorStk(rem);
+        }
+      } else if (al_equal(hn, "mv-let")) {
+        if ((pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))))) {
+          const u2 = xaBorpAcrSetSyms(xaPureParamNames(head(args), null), null, uenv);
+          return xaBorpAcrBorStk(cons(cons(xaBorpAcrLast(tail(tail(args))), u2), rem));
+        } else {
+          return xaBorpAcrBorStk(rem);
+        }
+      } else {
+        return xaBorpAcrBorStk(rem);
+      }
+    }
+  }
+}
+
+/** True when `rhs` is a `(__xa_uniq non-nil ...)` unique binding wrapper. */
+function xaBorpAcrUniqRhsP(rhs) {
+  return (
+    pairp(rhs) &&
+    (
+      symbolp(head(rhs)) &&
+      (
+        al_equal(al_str(head(rhs)), "__xa_uniq") &&
+        (pairp(tail(rhs)) && al_bool((!(head(tail(rhs)) === null))))
+      )
+    )
+  );
+}
+
+/** Ownership tag (`'uniq`, `'bor`, or `nil`) for a binding initialized by `rhs` under `uenv`. */
+function xaBorpAcrRhsTag(rhs, uenv) {
+  if (al_truthy(xaBorpAcrUniqRhsP(rhs))) {
+    return sym("uniq");
+  } else if (((!(uenv === null)) && al_truthy(xaBorpAcrBorStk([cons(rhs, uenv)])))) {
+    return sym("bor");
+  } else {
+    return null;
+  }
+}
+
+/** Builds the post-binding `uenv` for a parallel `let` binding list. */
+function xaBorpAcrBindLet(bnds, outerUenv, curUenv) {
+  if ((!pairp(bnds))) {
+    return curUenv;
+  } else {
+    const b = head(bnds);
+    if ((!pairp(b))) {
+      return xaBorpAcrBindLet(tail(bnds), outerUenv, curUenv);
+    } else {
+      const vn = al_str(xaMacBndVar(b));
+      const tag = (pairp(tail(b)) ? xaBorpAcrRhsTag(nth(1n, b), outerUenv) : null);
+      return xaBorpAcrBindLet(tail(bnds), outerUenv, xaSbPut(vn, tag, curUenv));
+    }
+  }
+}
+
+/** Pushes `let*` initializers and body with sequential `uenv` updates (`shadow-only` shadows to `nil` inside thunks). */
+function xaBorpAcrPushLetstar(bnds, body, uenv, stk, shadowOnly) {
+  if ((!pairp(bnds))) {
+    return xaBorpAcrPushAll(body, uenv, stk);
+  } else {
+    const b = head(bnds);
+    if ((!pairp(b))) {
+      return xaBorpAcrPushLetstar(tail(bnds), body, uenv, stk, shadowOnly);
+    } else {
+      const vn = al_str(xaMacBndVar(b));
+      const hasr = pairp(tail(b));
+      const stk1 = (al_truthy(hasr) ? cons(cons(nth(1n, b), uenv), stk) : stk);
+      const tag = ((al_truthy(shadowOnly) || (hasr === null)) ? null : xaBorpAcrRhsTag(nth(1n, b), uenv));
+      return xaBorpAcrPushLetstar(tail(bnds), body, xaSbPut(vn, tag, uenv), stk1, shadowOnly);
+    }
+  }
+}
+
+/** Explicit-stack scan over a `par-let` thunk body raising B4 on any unshadowed reference to a variable in `uenv`. */
+function xaBorpAcrThunkStk(stk, fn) {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const e = head(head(stk));
+    const uenv = tail(head(stk));
+    const rem = tail(stk);
+    if ((uenv === null)) {
+      return xaBorpAcrThunkStk(rem, fn);
+    } else if (symbolp(e)) {
+      if ((!(xaSbGetVal(al_str(e), uenv) === null))) {
+        return xaBorpErr(sym("b4"), fn, al_str(e));
+      } else {
+        return xaBorpAcrThunkStk(rem, fn);
+      }
+    } else if ((!pairp(e))) {
+      return xaBorpAcrThunkStk(rem, fn);
+    } else if ((!symbolp(head(e)))) {
+      return xaBorpAcrThunkStk(cons(cons(head(e), uenv), xaBorpAcrPushAll(tail(e), uenv, rem)), fn);
+    } else {
+      const hn = al_str(head(e));
+      const args = tail(e);
+      if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, "function"))) {
+        return xaBorpAcrThunkStk(rem, fn);
+      } else if (al_equal(hn, "__xa_uniq")) {
+        return xaBorpAcrThunkStk(((pairp(args) && pairp(tail(args))) ? cons(cons(nth(1n, args), uenv), rem) : rem), fn);
+      } else if (al_equal(hn, "let")) {
+        if ((pairp(args) && pairp(tail(args)))) {
+          const u2 = xaBorpAcrShadowBnds(head(args), uenv);
+          const s1 = xaBorpAcrPushAll(tail(args), u2, rem);
+          return xaBorpAcrThunkStk(xaBorpAcrPushRhss(head(args), uenv, s1), fn);
+        } else {
+          return xaBorpAcrThunkStk(rem, fn);
+        }
+      } else if (al_equal(hn, "let*")) {
+        if ((pairp(args) && pairp(tail(args)))) {
+          return xaBorpAcrThunkStk(xaBorpAcrPushLetstar(head(args), tail(args), uenv, rem, true), fn);
+        } else {
+          return xaBorpAcrThunkStk(rem, fn);
+        }
+      } else if (al_equal(hn, "mv-let")) {
+        if ((pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))))) {
+          const u2 = xaBorpAcrSetSyms(xaPureParamNames(head(args), null), null, uenv);
+          const s1 = xaBorpAcrPushAll(tail(tail(args)), u2, rem);
+          return xaBorpAcrThunkStk(cons(cons(nth(1n, args), uenv), s1), fn);
+        } else {
+          return xaBorpAcrThunkStk(rem, fn);
+        }
+      } else if (al_equal(hn, "lambda")) {
+        if (pairp(args)) {
+          const lh = xaParseLambdaHdr(args);
+          const u2 = xaBorpAcrSetSyms(nth(1n, lh), null, uenv);
+          return xaBorpAcrThunkStk(xaBorpAcrPushAll(nth(4n, lh), u2, rem), fn);
+        } else {
+          return xaBorpAcrThunkStk(rem, fn);
+        }
+      } else if (al_equal(hn, "case")) {
+        if (pairp(args)) {
+          return xaBorpAcrThunkStk(cons(cons(head(args), uenv), xaBorpAcrPushCase(tail(args), uenv, rem)), fn);
+        } else {
+          return xaBorpAcrThunkStk(rem, fn);
+        }
+      } else if (al_equal(hn, "cond")) {
+        return xaBorpAcrThunkStk(xaBorpAcrPushCond(args, uenv, rem), fn);
+      } else if (al_equal(hn, "__xa_setq")) {
+        const _chk = (
+          (pairp(args) && symbolp(head(args)) && (!(xaSbGetVal(al_str(head(args)), uenv) === null)))
+            ? xaBorpErr(sym("b4"), fn, al_str(head(args)))
+            : true
+        );
+        return xaBorpAcrThunkStk(((pairp(args) && pairp(tail(args))) ? cons(cons(nth(1n, args), uenv), rem) : rem), fn);
+      } else if (al_truthy(xaStrIn(
+        hn,
+        "progn",
+        "with-arena",
+        "__xa_while",
+        "if",
+        "and",
+        "or",
+        "catch-return",
+        "return-val",
+        "values"
+      ))) {
+        return xaBorpAcrThunkStk(xaBorpAcrPushAll(args, uenv, rem), fn);
+      } else {
+        const _hchk = (
+          ((xaBiAliasP(hn) === null) && (!(xaSbGetVal(hn, uenv) === null)))
+            ? xaBorpErr(sym("b4"), fn, hn)
+            : true
+        );
+        return xaBorpAcrThunkStk(xaBorpAcrPushAll(args, uenv, rem), fn);
+      }
+    }
+  }
+}
+
+/** Checks every thunk of a `par-let` for references to outer unique/borrowed vars in `uenv`. */
+function xaBorpAcrChkThunks(ths, uenv, fn) {
+  if (((ths === null) || (uenv === null))) {
+    return true;
+  } else {
+    const _ok = xaBorpAcrThunkStk([cons(nth(2n, head(ths)), uenv)], fn);
+    return xaBorpAcrChkThunks(tail(ths), uenv, fn);
+  }
+}
+
+/** Explicit-stack walker over a function body or top-level form tracking `!T`/`&T` bindings and checking every `par-let`. */
+function xaBorpAcrWalk(stk, fn) {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const e = head(head(stk));
+    const uenv = tail(head(stk));
+    const rem = tail(stk);
+    if ((!pairp(e))) {
+      return xaBorpAcrWalk(rem, fn);
+    } else if ((!symbolp(head(e)))) {
+      return xaBorpAcrWalk(cons(cons(head(e), uenv), xaBorpAcrPushAll(tail(e), uenv, rem)), fn);
+    } else {
+      const hn = al_str(head(e));
+      const args = tail(e);
+      if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit") || al_equal(hn, "function"))) {
+        return xaBorpAcrWalk(rem, fn);
+      } else if ((al_equal(hn, "__xa_par_run") && al_truthy(xaBorpShapeP(args)))) {
+        const ths = tail(head(args));
+        const _chk = xaBorpAcrChkThunks(ths, uenv, fn);
+        const bodies = xaBorpThunkBodies(ths, null);
+        return xaBorpAcrWalk(xaBorpAcrPushAll(bodies, null, rem), fn);
+      } else if (al_equal(hn, "__xa_uniq")) {
+        return xaBorpAcrWalk(((pairp(args) && pairp(tail(args))) ? cons(cons(nth(1n, args), uenv), rem) : rem), fn);
+      } else if (al_equal(hn, "let")) {
+        if ((pairp(args) && pairp(tail(args)))) {
+          const u2 = xaBorpAcrBindLet(head(args), uenv, uenv);
+          const s1 = xaBorpAcrPushAll(tail(args), u2, rem);
+          return xaBorpAcrWalk(xaBorpAcrPushRhss(head(args), uenv, s1), fn);
+        } else {
+          return xaBorpAcrWalk(rem, fn);
+        }
+      } else if (al_equal(hn, "let*")) {
+        if ((pairp(args) && pairp(tail(args)))) {
+          return xaBorpAcrWalk(xaBorpAcrPushLetstar(head(args), tail(args), uenv, rem, null), fn);
+        } else {
+          return xaBorpAcrWalk(rem, fn);
+        }
+      } else if (al_equal(hn, "mv-let")) {
+        if ((pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))))) {
+          const isb = ((!(uenv === null)) ? xaBorpAcrBorStk([cons(nth(1n, args), uenv)]) : null);
+          const u2 = xaBorpAcrSetSyms(xaPureParamNames(head(args), null), (al_truthy(isb) ? sym("bor") : null), uenv);
+          const s1 = xaBorpAcrPushAll(tail(tail(args)), u2, rem);
+          return xaBorpAcrWalk(cons(cons(nth(1n, args), uenv), s1), fn);
+        } else {
+          return xaBorpAcrWalk(rem, fn);
+        }
+      } else if (al_equal(hn, "lambda")) {
+        if (pairp(args)) {
+          const lh = xaParseLambdaHdr(args);
+          return xaBorpAcrWalk(xaBorpAcrPushAll(nth(4n, lh), null, rem), fn);
+        } else {
+          return xaBorpAcrWalk(rem, fn);
+        }
+      } else if (al_equal(hn, "case")) {
+        if (pairp(args)) {
+          return xaBorpAcrWalk(cons(cons(head(args), uenv), xaBorpAcrPushCase(tail(args), uenv, rem)), fn);
+        } else {
+          return xaBorpAcrWalk(rem, fn);
+        }
+      } else if (al_equal(hn, "cond")) {
+        return xaBorpAcrWalk(xaBorpAcrPushCond(args, uenv, rem), fn);
+      } else if (al_equal(hn, "__xa_setq")) {
+        return xaBorpAcrWalk(((pairp(args) && pairp(tail(args))) ? cons(cons(nth(1n, args), uenv), rem) : rem), fn);
+      } else {
+        return xaBorpAcrWalk(xaBorpAcrPushAll(args, uenv, rem), fn);
+      }
+    }
+  }
+}
+
+/** Seeds a function's `!T` and `&T` parameters into its initial ACR scan environment. */
+function xaBorpAcrSeedParams(params, pu, uenv) {
+  if (((!pairp(params)) || (!pairp(pu)))) {
+    return uenv;
+  } else {
+    const slot = head(pu);
+    const tag = (stringp(slot) ? sym("uniq") : (al_truthy(xaBorSlotP(slot)) ? sym("bor") : null));
+    const u1 = ((tag === null) ? uenv : xaSbPut(al_str(head(params)), tag, uenv));
+    return xaBorpAcrSeedParams(tail(params), tail(pu), u1);
+  }
+}
+
+/** Scans every function body in `names` for `xa-borp-acr-scan`. */
+function xaBorpAcrScanFuns(names, funs, utbl) {
+  if ((names === null)) {
+    return true;
+  } else {
+    const fn = head(names);
+    const frec = xaSbGetVal(fn, funs);
+    if (((frec === null) || (nth(3n, frec) === null))) {
+      return xaBorpAcrScanFuns(tail(names), funs, utbl);
+    } else {
+      const uhit = xaUqUtblGet(fn, utbl);
+      const pu = (((uhit === null) || (tail(uhit) === null)) ? null : head(tail(uhit)));
+      const uenv = xaBorpAcrSeedParams(nth(2n, frec), pu, null);
+      const _ok = xaBorpAcrWalk(xaBorpAcrPushAll(nth(3n, frec), uenv, null), fn);
+      return xaBorpAcrScanFuns(tail(names), funs, utbl);
+    }
+  }
+}
+
+/** Walks every function body and top-level form of a module for `xa-borp-acr-reject`. */
+function xaBorpAcrScan(names, funs, utbl, tops) {
+  const _ok = xaBorpAcrScanFuns(names, funs, utbl);
+  return xaBorpAcrWalk(xaBorpAcrPushAll(tops, null, null), "<top-level>");
+}
+
+/**
+ * Pure post-preparation ACR scan rejecting any `par-let` that reads an outer `!T` or `&T` variable with B4.
+ * Fast-skips modules with no unique/borrow signatures or uses; mutates nothing.
+ */
+function xaBorpAcrReject(mod) {
+  const names = xaCmodXcmfunord(mod);
+  const funs = xaCmodXcmfuns(mod);
+  const globs = xaCmodXcmglobs(mod);
+  const utbl = xaUqBuildTbl(funs, xaCmodUtbl(mod), globs);
+  const tops = xaCmodXcmtops(mod);
+  if (((xaUqUtblNonemptyP(utbl) === null) &&
+    al_truthy((
+      al_truthy(xaSbHasP(" ?saw_uq_scan", utbl))
+        ? al_bool((xaSbHasP(" ?has_uniq_use", utbl) === null))
+        : (al_bool((xaUqScanFunsUsesP(names, funs) === null)) && al_bool((xaUqScanExprsP(tops) === null)))
+    )))) {
+    return true;
+  } else {
+    return xaBorpAcrScan(names, funs, utbl, tops);
   }
 }
 

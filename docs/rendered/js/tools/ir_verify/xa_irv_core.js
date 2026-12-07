@@ -1696,6 +1696,11 @@ function xavRtStrictNoallocSet() {
     "rt_ffi_write_i32",
     "rt_ffi_write_i64",
     "rt_ffi_write_f64",
+    "rt_ffi_write_f32",
+    "rt_ffi_read_u32_be",
+    "rt_ffi_write_u32_be",
+    "rt_ffi_write_u64_be",
+    "rt_ffi_f64_dot_ptr_u",
     "rt_ffi_scan_copy_json_str",
     "rt_ffi_parse_i64_to",
     "rt_ffi_parse_f64_to",
@@ -2406,6 +2411,7 @@ function xavCheckInstOperands(ins, fnName, idx, op, alen) {
     case 66n:
     case 67n:
     case 138n:
+    case 207n:
     {
       if (((alen === 2n) && al_truthy(xavRegOkP(xavI1(ins))))) {
         return null;

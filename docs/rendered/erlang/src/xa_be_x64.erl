@@ -899,7 +899,8 @@ xa_be_x64_rt_fixed_arity_2(RtName) ->
                     true -> 2;
                     false -> case ((RtName =:= "rt_fbip_vec_set") orelse
                         (RtName =:= "rt_fbip_map_put") orelse
-                        (RtName =:= "rt_fbip_ffi_read_f64_vec_into")) of
+                        (RtName =:= "rt_fbip_ffi_read_f64_vec_into") orelse
+                        (RtName =:= "rt_ffi_f64_dot_ptr_u")) of
                         true -> 3;
                         false -> case ((RtName =:= "rt_ffi_leb128_dec_bmi2") orelse (RtName =:= "rt_ffi_leb128_enc_bmi2")) of
                             true -> 5;
@@ -2954,11 +2955,24 @@ xa_be_x64_load_const_reg(Op, Reg, BoxIntP, DataMap, St) ->
                                                                     true -> al_str(Payload);
                                                                     false -> al_str(Payload)
                                                                 end,
-                                                                xa_be_x64_load_const_reg(['imm-f', S], Reg, BoxIntP, DataMap, St);
+                                                                case (is_float(Payload) andalso al_null(xa_be_x64_float_special_bits(S))) of
+                                                                    true ->
+                                                                        Pair_5 = xa_be_x64_data_quote(Kind, A1, Payload, al_nth(2, St)),
+                                                                        Lbl_8 = xa_obj_sym("xq_", al_car(Pair_5), al_cdr(Pair_5)),
+                                                                        St1_8 = [al_nth(0, St), al_nth(1, St), al_cdr(Pair_5)],
+                                                                        case al_truthy(BoxIntP) of
+                                                                            true -> xa_be_x64_emit([16, Reg, Lbl_8], St1_8);
+                                                                            false ->
+                                                                                _Th1_4 = St1_8,
+                                                                                _Th2_4 = xa_be_x64_emit([16, Reg, Lbl_8], _Th1_4),
+                                                                                xa_be_x64_emit([2, Reg, Reg, 3], _Th2_4)
+                                                                        end;
+                                                                    false -> xa_be_x64_load_const_reg(['imm-f', S], Reg, BoxIntP, DataMap, St)
+                                                                end;
                                                                 false -> case ((Kind =:= "u8-vec") orelse (Kind =:= "i32-vec") orelse (Kind =:= "i64-vec")) of
                                                                     true -> Lp_3 = xa_be_x64_new_data_lbl("xbx_dtv_", St),
-                                                                    Lbl_8 = al_car(Lp_3),
-                                                                    St1_8 = al_cdr(Lp_3),
+                                                                    Lbl_9 = al_car(Lp_3),
+                                                                    St1_9 = al_cdr(Lp_3),
                                                                     Xs = case (Payload =:= nil orelse Payload =:= []) of
                                                                         true -> nil;
                                                                         false -> xa_be_x64_vec_to_list(Payload)
@@ -2981,28 +2995,28 @@ xa_be_x64_load_const_reg(Op, Reg, BoxIntP, DataMap, St) ->
                                                                     Aligned_1 = xa_be_x64_align_up((16 + (N_1 * Eb)), 8),
                                                                     Hdr_1 = (Knum + (Aligned_1 * 256)),
                                                                     Cm1_3 = begin
-                                                                        _Th1_4 = al_nth(2, St1_8),
-                                                                        _Th2_4 = xa_cmod_emit_data([50], _Th1_4),
-                                                                        _Th3_1 = xa_cmod_emit_data([0, Lbl_8], _Th2_4),
+                                                                        _Th1_5 = al_nth(2, St1_9),
+                                                                        _Th2_5 = xa_cmod_emit_data([50], _Th1_5),
+                                                                        _Th3_1 = xa_cmod_emit_data([0, Lbl_9], _Th2_5),
                                                                         _Th4_1 = xa_cmod_emit_data([46, Hdr_1], _Th3_1),
                                                                         xa_cmod_emit_data([46, N_1], _Th4_1)
                                                                     end,
-                                                                    _Th1_5 = case (Kind =:= "u8-vec") of
+                                                                    _Th1_6 = case (Kind =:= "u8-vec") of
                                                                         true -> xa_be_x64_emit_byte_list_data(Xs, Cm1_3);
                                                                         false -> case (Kind =:= "i32-vec") of
                                                                             true -> xa_be_x64_emit_i32_list_data(Xs, Cm1_3);
                                                                             false -> xa_be_x64_emit_i64_list_data(Xs, Cm1_3)
                                                                         end
                                                                     end,
-                                                                    _Th2_5 = [al_nth(0, St1_8), al_nth(1, St1_8), _Th1_5],
-                                                                    _Th3_2 = xa_be_x64_emit([15, Reg, Lbl_8], _Th2_5),
+                                                                    _Th2_6 = [al_nth(0, St1_9), al_nth(1, St1_9), _Th1_6],
+                                                                    _Th3_2 = xa_be_x64_emit([15, Reg, Lbl_9], _Th2_6),
                                                                     xa_be_x64_emit([11, Reg, 5], _Th3_2);
                                                                     false -> case ((Kind =:= "pair") orelse (Kind =:= "vec") orelse (Kind =:= "map")) of
                                                                         true -> Cm = al_nth(2, St),
-                                                                        Pair_5 = xa_be_x64_data_quote(Kind, A1, Payload, Cm),
-                                                                        Lbl_9 = xa_obj_sym("xq_", al_car(Pair_5), al_cdr(Pair_5)),
-                                                                        St1_9 = [al_nth(0, St), al_nth(1, St), al_cdr(Pair_5)],
-                                                                        xa_be_x64_emit([16, Reg, Lbl_9], St1_9);
+                                                                        Pair_6 = xa_be_x64_data_quote(Kind, A1, Payload, Cm),
+                                                                        Lbl_10 = xa_obj_sym("xq_", al_car(Pair_6), al_cdr(Pair_6)),
+                                                                        St1_10 = [al_nth(0, St), al_nth(1, St), al_cdr(Pair_6)],
+                                                                        xa_be_x64_emit([16, Reg, Lbl_10], St1_10);
                                                                         false -> xa_be_x64_emit([4, Reg, 7], St)
                                                                     end
                                                                 end

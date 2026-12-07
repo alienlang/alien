@@ -129,24 +129,32 @@
            (rh (f64+ y1 lo)))
       (sin-quad q rh (f64+ (f64- y1 rh) lo))))
 
-  ;; Unboxed private sin(x) for x >= 0.25 (bit-identical to math/sin, zero ab or tiny-x overhead).
+  ;; Compact 1-poly quadrant-dispatched sin(x) for x >= 0 and x < 1048576.0 (bit-identical to sin-pos-u, zero calls).
+  (defmacro sin-pos-fast (x)
+    `(let ((sx# ,x))
+       (if (f64< sx# 0.7853981633974483)
+         (sin-poly sx# 0.0)
+         (let* ((sks# (f64+ (f64* sx# 0.6366197723675814) 6755399441055744.0))
+                (skd# (f64- sks# 6755399441055744.0))
+                (st0# (f64- sx# (f64* skd# 1.5707963267341256)))
+                (sw# (f64* skd# 6.077100506506192e-11))
+                (sy# (f64- st0# sw#))
+                (sq# (fxand (shifted-k sks#) 3)))
+           (if (f64> (if (f64< sy# 0.0) (f64* -1.0 sy#) sy#) (f64* skd# 1.0e-7))
+             (let* ((sdr# (f64- (f64- st0# sy#) sw#))
+                    (sval# (if (fx= (fxand sq# 1) 0) (sin-poly sy# sdr#) (cos-poly sy# sdr#))))
+               (if (fx= (fxand sq# 2) 0) sval# (f64* -1.0 sval#)))
+             (let* ((sw2# (f64* skd# -6.077100506303966e-11))
+                    (sy0# (f64+ st0# sw2#)) (se0# (two-sum-err st0# sw2# sy0#))
+                    (sw3# (f64* skd# -2.0222662487111665e-21)) (sy1# (f64+ sy0# sw3#))
+                    (slo# (f64- (f64+ se0# (two-sum-err sy0# sw3# sy1#)) (f64* skd# 8.4784276603689e-32)))
+                    (srh# (f64+ sy1# slo#)) (sdr4# (f64+ (f64- sy1# srh#) slo#))
+                    (sval# (if (fx= (fxand sq# 1) 0) (sin-poly srh# sdr4#) (cos-poly srh# sdr4#))))
+               (if (fx= (fxand sq# 2) 0) sval# (f64* -1.0 sval#))))))))
+
+  ;; Unboxed private sin(x) for x >= 0.25 (bit-identical to math/sin, compact 1-poly quadrant dispatch).
   (def- sin-pos-u ((x f64)) -> f64
-    (cond
-      ((f64< x 0.7853981633974483) (sin-poly x 0.0))
-      ((f64< x 1048576.0)
-       (let* ((ks (f64+ (f64* x 0.6366197723675814) 6755399441055744.0))
-              (kd (f64- ks 6755399441055744.0))
-              (t0 (f64- x (f64* kd 1.5707963267341256)))
-              (w (f64* kd 6.077100506506192e-11))
-              (y (f64- t0 w))
-              (q (fxand (shifted-k ks) 3)))
-         (if (f64> (if (f64< y 0.0) (f64* -1.0 y) y) (f64* kd 1.0e-7))
-           (cond ((fx= q 0) (sin-poly y (f64- (f64- t0 y) w)))
-                 ((fx= q 1) (cos-poly y (f64- (f64- t0 y) w)))
-                 ((fx= q 2) (f64* -1.0 (sin-poly y (f64- (f64- t0 y) w))))
-                 (t (f64* -1.0 (cos-poly y (f64- (f64- t0 y) w)))))
-           (sin-mid4 t0 kd q))))
-      (t (math/sin (f64* 1.0 x)))))
+    (if (f64< x 1048576.0) (sin-pos-fast x) (math/sin (f64* 1.0 x))))
 
   ;; Unboxed private sin(x) for arbitrary signed x (delegates positive arguments to sin-pos-u).
   (def- sin-u ((x f64)) -> f64
@@ -217,10 +225,8 @@
 
   ;; Exact rounding error a * b - p of p = fl(a * b) via Veltkamp splitting, matching exp.ml.math_pure.
   (defmacro mul-err (a b p)
-    `(let* ((ah# (f64- (f64* ,a 134217729.0) (f64- (f64* ,a 134217729.0) ,a)))
-            (al# (f64- ,a (f64- (f64* ,a 134217729.0) (f64- (f64* ,a 134217729.0) ,a))))
-            (bh# (f64- (f64* ,b 134217729.0) (f64- (f64* ,b 134217729.0) ,b)))
-            (bl# (f64- ,b (f64- (f64* ,b 134217729.0) (f64- (f64* ,b 134217729.0) ,b)))))
+    `(let* ((ac# (f64* ,a 134217729.0)) (ah# (f64- ac# (f64- ac# ,a))) (al# (f64- ,a ah#))
+            (bc# (f64* ,b 134217729.0)) (bh# (f64- bc# (f64- bc# ,b))) (bl# (f64- ,b bh#)))
        (f64+ (f64+ (f64+ (f64- (f64* ah# bh#) ,p) (f64* ah# bl#)) (f64* al# bh#)) (f64* al# bl#))))
 
   ;; 128-entry log table matching exp.ml.math_pure bit-for-bit (32 bytes per entry).
@@ -388,23 +394,26 @@
             (math/pow (f64* 1.0 x) (f64* 1.0 y)))))
       (math/pow (f64* 1.0 x) (f64* 1.0 y))))
 
+  ;; Inline call-free exp(x) for |x| < 88.0, bit-identical to exp-u and math/exp.
+  (defmacro exp-fast (x)
+    `(let* ((ex# ,x)
+            (eks# (f64+ (f64* ex# 184.6649652337873) 6755399441055744.0))
+            (ekd# (f64- eks# 6755399441055744.0))
+            (ek# (shifted-k eks#))
+            (er# (f64- (f64- ex# (f64* ekd# 0.005415212348111709)) (f64* ekd# 1.2864023111638346e-14)))
+            (ej# (fxshl (fxand ek# 127) 4))
+            (etab# (exp-tab))
+            (etop# (fxshr ek# 7))
+            (esc# (bytes-f64-at etab# (fx+ ej# 8)))
+            (er2# (f64* er# er#))
+            (etmp# (f64+ (f64+ (f64+ (bytes-f64-at etab# ej#) er#)
+                               (f64* er2# (f64+ 0.4999999999999665 (f64* er# 0.16666666666665855))))
+                         (f64* (f64* er2# er2#) (f64+ 0.04166668112763277 (f64* er# 0.008333335903143963))))))
+       (f64* (f64+ esc# (f64* esc# etmp#)) (bits->f64 (fxshl (fx+ etop# 128) 52)))))
+
   ;; Unboxed private exp(x) bit-identical to math/exp with zero heap allocation on |x| < 88.
   (def- exp-u ((x f64)) -> f64
-    (if (and (f64< x 88.0) (f64> x -88.0))
-      (let* ((ks (f64+ (f64* x 184.6649652337873) 6755399441055744.0))
-             (kd (f64- ks 6755399441055744.0))
-             (k (shifted-k ks))
-             (r (f64- (f64- x (f64* kd 0.005415212348111709)) (f64* kd 1.2864023111638346e-14)))
-             (j (fxshl (fxand k 127) 4))
-             (tab (exp-tab))
-             (top (fxshr k 7))
-             (sc (bytes-f64-at tab (fx+ j 8)))
-             (r2 (f64* r r))
-             (tmp (f64+ (f64+ (f64+ (bytes-f64-at tab j) r)
-                              (f64* r2 (f64+ 0.4999999999999665 (f64* r 0.16666666666665855))))
-                        (f64* (f64* r2 r2) (f64+ 0.04166668112763277 (f64* r 0.008333335903143963))))))
-        (f64* (f64+ sc (f64* sc tmp)) (bits->f64 (fxshl (fx+ top 128) 52))))
-      (math/exp (f64* 1.0 x))))
+    (if (and (f64< x 88.0) (f64> x -88.0)) (exp-fast x) (math/exp (f64* 1.0 x))))
 
   ;; Evaluates atan on |x| <= tan(pi/12), with a truncation error below one ulp.
   (def- atan-small ((x f64)) -> f64
@@ -510,7 +519,24 @@
   (def orbit-stumpff-c3 ((z f64)) -> (r/Result f64 str)
     (let ((v (c3 z))) (if (and (fin-v z) (fin-v v)) (r/Ok v) (r/Err "orbit: Stumpff c3 range"))))
 
-  ;; Inline elliptic universal functions U1, U2, U3 for alpha > 0, x > 0 using zero-overhead sin-pos-u.
+  ;; Inline elliptic universal functions U1, U2, U3 for alpha > 0, x > 0, call-free when sk*x < 1048576.
+  (defmacro with-univ-el-fast (x alpha sk u1-v u2-v u3-v slow-form &rest body)
+    `(let* ((ux2# (f64* ,x ,x)) (uz# (f64* ,alpha ux2#)))
+       (if (f64< uz# 0.25)
+         (let* ((,u2-v (f64* ux2# (c2-small uz#)))
+                (,u3-v (f64* (f64* ,x ux2#) (c3-small uz#)))
+                (,u1-v (f64- ,x (f64* ,alpha ,u3-v))))
+           ,@body)
+         (let ((up# (f64* ,sk ,x)))
+           (if (f64< up# 1048576.0)
+             (let* ((,u1-v (f64/ (sin-pos-fast up#) ,sk))
+                    (ush# (sin-pos-fast (f64* 0.5 up#)))
+                    (,u2-v (f64/ (f64* 2.0 (f64* ush# ush#)) ,alpha))
+                    (,u3-v (f64/ (f64- ,x ,u1-v) ,alpha)))
+               ,@body)
+             ,slow-form)))))
+
+  ;; Inline elliptic universal functions U1, U2, U3 for cold paths (supports arbitrary argument ranges).
   (defmacro with-univ-el (x alpha sk u1-v u2-v u3-v &rest body)
     `(let* ((ux2# (f64* ,x ,x)) (uz# (f64* ,alpha ux2#)))
        (if (f64< uz# 0.25)
@@ -525,7 +551,28 @@
                 (,u3-v (f64/ (f64- ,x ,u1-v) ,alpha)))
            ,@body))))
 
-  ;; Inline parabolic/hyperbolic universal functions U1, U2, U3 for alpha <= 0 with zero heap allocations.
+  ;; Inline parabolic/hyperbolic universal functions U1, U2, U3 for alpha <= 0, call-free when |0.5*sk*x| < 88.
+  (defmacro with-univ-hyp-fast (x alpha sk u1-v u2-v u3-v slow-form &rest body)
+    `(let* ((ux2# (f64* ,x ,x)) (uz# (f64* ,alpha ux2#)))
+       (if (f64> uz# -0.25)
+         (let* ((,u2-v (f64* ux2# (c2-small uz#)))
+                (,u3-v (f64* (f64* ,x ux2#) (c3-small uz#)))
+                (,u1-v (f64- ,x (f64* ,alpha ,u3-v))))
+           ,@body)
+         (let ((up2# (f64* (f64* ,sk ,x) 0.5)))
+           (if (and (f64< up2# 88.0) (f64> up2# -88.0))
+             (let* ((ua# (f64* -1.0 ,alpha))
+                    (ue# (exp-fast up2#))
+                    (uinv# (f64/ 1.0 ue#))
+                    (udiff# (f64- ue# uinv#))
+                    (,u1-v (f64* (f64/ udiff# (f64* 2.0 ,sk)) (f64+ ue# uinv#)))
+                    (udk# (f64/ udiff# ,sk))
+                    (,u2-v (f64* 0.5 (f64* udk# udk#)))
+                    (,u3-v (f64/ (f64- ,u1-v ,x) ua#)))
+               ,@body)
+             ,slow-form)))))
+
+  ;; Inline parabolic/hyperbolic universal functions U1, U2, U3 for cold paths (supports large exponents).
   (defmacro with-univ-hyp (x alpha sk u1-v u2-v u3-v &rest body)
     `(let* ((ux2# (f64* ,x ,x)) (uz# (f64* ,alpha ux2#)))
        (if (f64> uz# -0.25)
@@ -544,7 +591,10 @@
                 (,u3-v (f64/ (f64- ,u1-v ,x) ua#)))
            ,@body))))
 
-  ;; Shared safeguarded Halley step writing converged (u1, u2) into out[off..off+1] and skipping mid when step is strictly inside.
+  ;; Cold tail-called error constructor keeping hot Halley loops free of rt_b_f64_vec_make calls.
+  (def- kepler-err5! () -> !f64-vec (f64-vec-make 1 5.0))
+
+  ;; Shared safeguarded Halley step writing converged (u1, u2) into out[off..off+1] and tail-calling kepler-err5! on failure.
   (defmacro halley-step-out! (fn out off x lo hi alpha sigma tau sk left u1 u2 u3)
     `(let* ((u0# (f64- 1.0 (f64* ,alpha ,u2)))
             (time# (f64+ (f64+ ,u1 (f64* ,sigma ,u2)) ,u3))
@@ -556,7 +606,7 @@
        (cond
          ((and res# (or (f64= y# 0.0) (f64< (ab-v d#) (f64* 4.0e-16 ,x))))
           (f64-vec-set (f64-vec-set ,out ,off ,u1) (fx+ ,off 1) ,u2))
-         ((fx= ,left 0) (f64-vec-make 1 5.0))
+         ((fx= ,left 0) (kepler-err5!))
          ((and (fin-v y#) (f64< y# 0.0))
           (if (and res# (f64> step# ,x) (f64< step# ,hi))
             (,fn ,out ,off step# ,x ,hi ,alpha ,sigma ,tau ,sk (fx- ,left 1))
@@ -564,7 +614,7 @@
               (if (or (f64= mid# ,x) (f64= mid# ,hi))
                 (if (and res# (f64< (ab-v d#) (f64* 2.0e-14 ,x)))
                   (f64-vec-set (f64-vec-set ,out ,off ,u1) (fx+ ,off 1) ,u2)
-                  (f64-vec-make 1 5.0))
+                  (kepler-err5!))
                 (,fn ,out ,off mid# ,x ,hi ,alpha ,sigma ,tau ,sk (fx- ,left 1))))))
          (t
           (if (and res# (f64> step# ,lo) (f64< step# ,x))
@@ -573,45 +623,87 @@
               (if (or (f64= mid# ,lo) (f64= mid# ,x))
                 (if (and res# (f64< (ab-v d#) (f64* 2.0e-14 ,x)))
                   (f64-vec-set (f64-vec-set ,out ,off ,u1) (fx+ ,off 1) ,u2)
-                  (f64-vec-make 1 5.0))
+                  (kepler-err5!))
                 (,fn ,out ,off mid# ,lo ,x ,alpha ,sigma ,tau ,sk (fx- ,left 1)))))))))
 
-  ;; Elliptic safeguarded Halley (alpha > 0) storing converged (u1, u2) into out[off..off+1] (7 unboxed f64 params).
+  ;; Cold fallback for elliptic safeguarded Halley when sk*x >= 1048576.
+  (def- anomaly-el-slow! ((out !f64-vec) (off i64) (x f64) (lo f64) (hi f64) (alpha f64) (sigma f64) (tau f64)
+                          (sk f64) (left i64)) -> !f64-vec
+    (with-univ-el x alpha sk u1 u2 u3
+      (halley-step-out! anomaly-el-slow! out off x lo hi alpha sigma tau sk left u1 u2 u3)))
+
+  ;; Call-free leaf elliptic safeguarded Halley (alpha > 0) storing converged (u1, u2) into out[off..off+1].
   (def- anomaly-el! ((out !f64-vec) (off i64) (x f64) (lo f64) (hi f64) (alpha f64) (sigma f64) (tau f64)
                      (sk f64) (left i64)) -> !f64-vec
-    (with-univ-el x alpha sk u1 u2 u3
+    (with-univ-el-fast x alpha sk u1 u2 u3
+      (anomaly-el-slow! out off x lo hi alpha sigma tau sk left)
       (halley-step-out! anomaly-el! out off x lo hi alpha sigma tau sk left u1 u2 u3)))
 
-  ;; Fused elliptic bracket + first Halley step avoiding redundant universal evaluation when guess brackets tau.
+  ;; Cold fallback for elliptic bracket when sk*x >= 1048576.
+  (def- solve-el-slow! ((out !f64-vec) (off i64) (x f64) (guess f64) (alpha f64) (sigma f64) (tau f64) (sk f64)
+                        (left i64) (budget i64)) -> !f64-vec
+    (with-univ-el x alpha sk u1 u2 u3
+      (let ((y (f64+ (f64+ u1 (f64* sigma u2)) u3)))
+        (cond
+          ((or (not (fin-v y)) (not (f64< y tau)))
+           (if (f64= x guess)
+             (halley-step-out! anomaly-el-slow! out off x 0.0 x alpha sigma tau sk budget u1 u2 u3)
+             (anomaly-el-slow! out off guess 0.0 x alpha sigma tau sk budget)))
+          ((fx= left 0) (kepler-err5!))
+          (t (solve-el-slow! out off (f64* x 2.0) guess alpha sigma tau sk (fx- left 1) budget))))))
+
+  ;; Call-free fused elliptic bracket + first Halley step avoiding redundant universal eval when guess brackets tau.
   (def- solve-el! ((out !f64-vec) (off i64) (x f64) (guess f64) (alpha f64) (sigma f64) (tau f64) (sk f64)
                    (left i64) (budget i64)) -> !f64-vec
-    (with-univ-el x alpha sk u1 u2 u3
+    (with-univ-el-fast x alpha sk u1 u2 u3
+      (solve-el-slow! out off x guess alpha sigma tau sk left budget)
       (let ((y (f64+ (f64+ u1 (f64* sigma u2)) u3)))
         (cond
           ((or (not (fin-v y)) (not (f64< y tau)))
            (if (f64= x guess)
              (halley-step-out! anomaly-el! out off x 0.0 x alpha sigma tau sk budget u1 u2 u3)
              (anomaly-el! out off guess 0.0 x alpha sigma tau sk budget)))
-          ((fx= left 0) (f64-vec-make 1 5.0))
+          ((fx= left 0) (kepler-err5!))
           (t (solve-el! out off (f64* x 2.0) guess alpha sigma tau sk (fx- left 1) budget))))))
 
-  ;; Parabolic/hyperbolic safeguarded Halley (alpha <= 0) storing converged (u1, u2) into out[off..off+1].
+  ;; Cold fallback for parabolic/hyperbolic safeguarded Halley when |0.5*sk*x| >= 88.
+  (def- anomaly-hyp-slow! ((out !f64-vec) (off i64) (x f64) (lo f64) (hi f64) (alpha f64) (sigma f64) (tau f64)
+                           (sk f64) (left i64)) -> !f64-vec
+    (with-univ-hyp x alpha sk u1 u2 u3
+      (halley-step-out! anomaly-hyp-slow! out off x lo hi alpha sigma tau sk left u1 u2 u3)))
+
+  ;; Call-free leaf parabolic/hyperbolic safeguarded Halley (alpha <= 0) storing converged (u1, u2) into out[off..off+1].
   (def- anomaly-hyp-std! ((out !f64-vec) (off i64) (x f64) (lo f64) (hi f64) (alpha f64) (sigma f64) (tau f64)
                           (sk f64) (left i64)) -> !f64-vec
-    (with-univ-hyp x alpha sk u1 u2 u3
+    (with-univ-hyp-fast x alpha sk u1 u2 u3
+      (anomaly-hyp-slow! out off x lo hi alpha sigma tau sk left)
       (halley-step-out! anomaly-hyp-std! out off x lo hi alpha sigma tau sk left u1 u2 u3)))
 
-  ;; Fused parabolic/hyperbolic bracket + first Halley step avoiding redundant universal evaluation.
+  ;; Cold fallback for parabolic/hyperbolic bracket when |0.5*sk*x| >= 88.
+  (def- solve-hyp-slow! ((out !f64-vec) (off i64) (x f64) (guess f64) (alpha f64) (sigma f64) (tau f64) (sk f64)
+                         (left i64) (budget i64)) -> !f64-vec
+    (with-univ-hyp x alpha sk u1 u2 u3
+      (let ((y (f64+ (f64+ u1 (f64* sigma u2)) u3)))
+        (cond
+          ((or (not (fin-v y)) (not (f64< y tau)))
+           (if (f64= x guess)
+             (halley-step-out! anomaly-hyp-slow! out off x 0.0 x alpha sigma tau sk budget u1 u2 u3)
+             (anomaly-hyp-slow! out off guess 0.0 x alpha sigma tau sk budget)))
+          ((fx= left 0) (kepler-err5!))
+          (t (solve-hyp-slow! out off (f64* x 2.0) guess alpha sigma tau sk (fx- left 1) budget))))))
+
+  ;; Call-free fused parabolic/hyperbolic bracket + first Halley step avoiding redundant universal eval.
   (def- solve-hyp-std! ((out !f64-vec) (off i64) (x f64) (guess f64) (alpha f64) (sigma f64) (tau f64) (sk f64)
                         (left i64) (budget i64)) -> !f64-vec
-    (with-univ-hyp x alpha sk u1 u2 u3
+    (with-univ-hyp-fast x alpha sk u1 u2 u3
+      (solve-hyp-slow! out off x guess alpha sigma tau sk left budget)
       (let ((y (f64+ (f64+ u1 (f64* sigma u2)) u3)))
         (cond
           ((or (not (fin-v y)) (not (f64< y tau)))
            (if (f64= x guess)
              (halley-step-out! anomaly-hyp-std! out off x 0.0 x alpha sigma tau sk budget u1 u2 u3)
              (anomaly-hyp-std! out off guess 0.0 x alpha sigma tau sk budget)))
-          ((fx= left 0) (f64-vec-make 1 5.0))
+          ((fx= left 0) (kepler-err5!))
           (t (solve-hyp-std! out off (f64* x 2.0) guess alpha sigma tau sk (fx- left 1) budget))))))
 
   ;; Cold inbound-hyperbolic bracket using precomputed [k, a, b, ell] in hyp.
@@ -907,10 +999,10 @@
             (sm (if (and (fin-v mu) (f64> mu 0.0)) (f64sqrt mu) -1.0)))
         (kepler-res (kepler-row! (f64-vec-make 6 0.0) 0 s 0 dt mu sm 96)))))
 
-  ;; Walk packed states and time offsets directly inside this loop-opt function for zero f64 boxing.
+  ;; Walk packed states and time offsets directly via bit-exact kepler-step-m for zero f64 boxing and scalar parity.
   (def- batch-loop ((states f64-vec) (times f64-vec) (mu f64) (sqrt-mu f64) (budget i64)
                     (n i64) (i i64) (out !f64-vec)) -> (r/Result f64-vec str)
-    (if (fx= i n) (r/Ok out)
+    (if (fx>= i n) (r/Ok out)
       (let* ((off (fx* i 6)) (dt (lane times i))
              ((next !f64-vec) (kepler-step-m out off states off dt mu sqrt-mu budget)))
         (if (fx= (len next) 1)
@@ -921,10 +1013,11 @@
   (def (orbit-kepler-batch a) ((states f64-vec) (times f64-vec) (mu f64) (raw a)) -> (r/Result f64-vec str)
     (if (not (and (orbit-limits-valid? raw) (fin-v mu) (f64> mu 0.0))) (r/Err "orbit: invalid limits or mu")
       (let* (((lim OrbitLimits) (narrow raw)) (lanes (orbitlimits-max-lanes lim))
-             (budget (orbitlimits-max-iterations lim)) (n (len times)) (s (len states)))
+             (budget (orbitlimits-max-iterations lim)) (n (len times)) (s (len states))
+             (sm (f64sqrt mu)))
         (if (and (fixnump lanes) (fixnump budget) (fx<= s lanes) (fx= s (fx* n 6))
                  (all-finite? states) (all-finite? times))
-          (batch-loop states times mu (f64sqrt mu) (fx+ budget 0) n 0 (f64-vec-make s 0.0))
+          (batch-loop states times mu sm (fx+ budget 0) n 0 (f64-vec-make s 0.0))
           (r/Err "orbit: invalid or oversized batch")))))
 
   ;; Return signed conic semimajor axes, with zero as the exact-parabola sentinel.

@@ -899,7 +899,7 @@
     (if (null blocks) (reverse acc) (prefill-slots (cdr blocks) sl (seq-slots (car blocks) 0 sl acc))))
   ;; Slot ids of positions p..sl-1 of one block list (reversed onto acc).
   (def- seq-slots ((bl (list i64)) (p i64) (sl i64) (acc (list i64))) -> (list i64)
-    (if (fx>= p sl) acc (seq-slots bl (fx+ p 1) sl (cons (pa/pa-slot bl p 16) acc))))
+    (pa/pa-slots-onto bl p sl 16 acc))
 
   ;; Index of the last prompt token of each sequence in the flattened batch.
   (def- last-idx ((bp i64) (sl i64) (i i64) (acc (list i64))) -> (list i64)

@@ -518,6 +518,7 @@ function xaBeX64LeafMinsOkP(ins, lm) {
     137n,
     183n,
     138n,
+    207n,
     141n
   ]))) {
     return xaBeX64LeafRegOkP(nth(1n, ins));
@@ -677,6 +678,7 @@ function xaBeX64LeafFlagsDeadP(xs, live, tails, seen) {
     137n,
     183n,
     138n,
+    207n,
     139n,
     141n,
     145n,
@@ -707,7 +709,7 @@ function xaBeX64LeafReadsRegP(ins, r) {
     return xaBeX64LeafInP(r, tail(tail(ins)));
   } else if (al_truthy(xaBeX64LeafInP(op, [57n, 58n, 67n]))) {
     return (al_equal(nth(1n, ins), r) || al_equal(r, 1n));
-  } else if (al_truthy(xaBeX64LeafInP(op, [10n, 11n, 12n, 13n, 31n, 32n, 33n, 34n, 35n, 36n, 61n, 62n, 137n, 183n, 138n, 141n]))) {
+  } else if (al_truthy(xaBeX64LeafInP(op, [10n, 11n, 12n, 13n, 31n, 32n, 33n, 34n, 35n, 36n, 61n, 62n, 137n, 183n, 138n, 207n, 141n]))) {
     return al_equal(nth(1n, ins), r);
   } else {
     return xaBeX64LeafInP(r, tail(ins));

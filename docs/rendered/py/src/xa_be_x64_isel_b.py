@@ -2167,27 +2167,93 @@ def xa_be_x64_emit_memcpy_imm_bytes(off, rem, st):
                 )(xa_be_x64_emit([38, 11, 6, off], __th_1))
         )(st))
 
-# Emit a fully unrolled 8B/4B/1B copy sequence for constant l.memcpy lengths <= 64 bytes.
+# Emit a load-all-before-store copy for constant l.memcpy <= 32B (using only rdi/rsi/rdx/rcx/r11 already
+# clobbered by l.memcpy for overlap consistency), and unrolled 8B/4B/1B chunks for 33..64B.
 def xa_be_x64_emit_memcpy_imm(off, rem, st):
-    qr = xa_be_x64_emit_memcpy_imm_qwords(off, rem, st)
-    off1 = head(qr)
-    st1 = tail(qr)
-    rem1 = (rem & 7)
-    has4 = al_bool((rem1 >= 4))
-    st2 = (
-        (
+    if (rem <= 0):
+        return st
+    elif al_num_eq(rem, 1):
+        __th_1 = st
+        __th_2 = xa_be_x64_emit([38, 11, 6, off], __th_1)
+        return xa_be_x64_emit([39, 7, off, 11], __th_2)
+    elif (rem <= 3):
+        s1 = (
             lambda __th_1:
                 (
                     lambda __th_2:
-                        xa_be_x64_emit([136, 7, off1, 11], __th_2)
-                )(xa_be_x64_emit([135, 11, 6, off1], __th_1))
-        )(st1)
-        if al_truthy(has4)
-        else st1
-    )
-    off2 = (al_wrap((off1 + 4)) if al_truthy(has4) else off1)
-    rem2 = (al_wrap((rem1 - 4)) if al_truthy(has4) else rem1)
-    return xa_be_x64_emit_memcpy_imm_bytes(off2, rem2, st2)
+                        xa_be_x64_emit([38, 1, 6, al_wrap((off + 1))], __th_2)
+                )(xa_be_x64_emit([38, 11, 6, off], __th_1))
+        )(st)
+        if al_num_eq(rem, 2):
+            __th_1 = s1
+            __th_2 = xa_be_x64_emit([39, 7, off, 11], __th_1)
+            return xa_be_x64_emit([39, 7, al_wrap((off + 1)), 1], __th_2)
+        else:
+            __th_1 = s1
+            __th_2 = xa_be_x64_emit([38, 2, 6, al_wrap((off + 2))], __th_1)
+            __th_3 = xa_be_x64_emit([39, 7, off, 11], __th_2)
+            __th_4 = xa_be_x64_emit([39, 7, al_wrap((off + 1)), 1], __th_3)
+            return xa_be_x64_emit([39, 7, al_wrap((off + 2)), 2], __th_4)
+    elif al_num_eq(rem, 4):
+        __th_1 = st
+        __th_2 = xa_be_x64_emit([135, 11, 6, off], __th_1)
+        return xa_be_x64_emit([136, 7, off, 11], __th_2)
+    elif (rem <= 7):
+        t4 = al_wrap((off + al_wrap((rem - 4))))
+        __th_1 = st
+        __th_2 = xa_be_x64_emit([135, 11, 6, off], __th_1)
+        __th_3 = xa_be_x64_emit([135, 1, 6, t4], __th_2)
+        __th_4 = xa_be_x64_emit([136, 7, off, 11], __th_3)
+        return xa_be_x64_emit([136, 7, t4, 1], __th_4)
+    elif al_num_eq(rem, 8):
+        __th_1 = st
+        __th_2 = xa_be_x64_emit([2, 11, 6, off], __th_1)
+        return xa_be_x64_emit([3, 7, off, 11], __th_2)
+    elif (rem <= 16):
+        t8 = al_wrap((off + al_wrap((rem - 8))))
+        __th_1 = st
+        __th_2 = xa_be_x64_emit([2, 11, 6, off], __th_1)
+        __th_3 = xa_be_x64_emit([2, 1, 6, t8], __th_2)
+        __th_4 = xa_be_x64_emit([3, 7, off, 11], __th_3)
+        return xa_be_x64_emit([3, 7, t8, 1], __th_4)
+    elif (rem <= 24):
+        t8 = al_wrap((off + al_wrap((rem - 8))))
+        __th_1 = st
+        __th_2 = xa_be_x64_emit([2, 11, 6, off], __th_1)
+        __th_3 = xa_be_x64_emit([2, 1, 6, al_wrap((off + 8))], __th_2)
+        __th_4 = xa_be_x64_emit([2, 2, 6, t8], __th_3)
+        __th_5 = xa_be_x64_emit([3, 7, off, 11], __th_4)
+        __th_6 = xa_be_x64_emit([3, 7, al_wrap((off + 8)), 1], __th_5)
+        return xa_be_x64_emit([3, 7, t8, 2], __th_6)
+    elif (rem <= 32):
+        t8 = al_wrap((off + al_wrap((rem - 8))))
+        __th_1 = st
+        __th_2 = xa_be_x64_emit([2, 11, 6, off], __th_1)
+        __th_3 = xa_be_x64_emit([2, 1, 6, al_wrap((off + 8))], __th_2)
+        __th_4 = xa_be_x64_emit([2, 2, 6, al_wrap((off + 16))], __th_3)
+        __th_5 = xa_be_x64_emit([2, 6, 6, t8], __th_4)
+        __th_6 = xa_be_x64_emit([3, 7, off, 11], __th_5)
+        __th_7 = xa_be_x64_emit([3, 7, al_wrap((off + 8)), 1], __th_6)
+        __th_8 = xa_be_x64_emit([3, 7, al_wrap((off + 16)), 2], __th_7)
+        return xa_be_x64_emit([3, 7, t8, 6], __th_8)
+    else:
+        qr = xa_be_x64_emit_memcpy_imm_qwords(off, rem, st)
+        off1 = head(qr)
+        st1 = tail(qr)
+        rem1 = (rem & 7)
+        has4 = al_bool((rem1 >= 4))
+        st2 = (
+            (
+                lambda __th_1:
+                    (
+                        lambda __th_2:
+                            xa_be_x64_emit([136, 7, off1, 11], __th_2)
+                    )(xa_be_x64_emit([135, 11, 6, off1], __th_1))
+            )(st1)
+            if al_truthy(has4)
+            else st1
+        )
+        return xa_be_x64_emit_memcpy_imm_bytes((al_wrap((off1 + 4)) if al_truthy(has4) else off1), (al_wrap((rem1 - 4)) if al_truthy(has4) else rem1), st2)
 
 # XMM register id of a vector var operand, or -1 (a spilled vreg or a constant).
 def xa_be_x64_v_op_xid(op, loc_map, vmap, fr):
@@ -3353,8 +3419,6 @@ def xa_be_x64_lower_inst_op_lb(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
             return xa_be_x64_move_op_to_xloc(d0_xloc, src_op, loc_map, vmap, fr, None, data_map, st)
     elif al_equal(opstr, "l.bswap"):
         r_d = (xa_be_x64_op_gpr_id(d0_xloc) if (xa_be_x64_op_gpr_id(d0_xloc) >= 0) else 11)
-        t0 = xa_be_x64_pick_gpr_temp([r_d])
-        tmp0 = xa_be_x64_fr_tmp0(fr)
         dty = str(d0_ty)
         if al_equal(dty, "i8"):
             __th_1 = st
@@ -3375,28 +3439,10 @@ def xa_be_x64_lower_inst_op_lb(ins, ipos, air_fn, ctx, st, opstr, c0, c2, args, 
             __th_4 = xa_be_x64_wrap_reg_width(r_d, "i32", True, __th_3)
             return xa_be_x64_store_gpr(d0_xloc, r_d, __th_4)
         else:
-            if (not al_num_eq(r_d, 11)):
-                __th_1 = st
-                __th_2 = xa_be_x64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_1)
-                __th_3 = xa_be_x64_emit([1, 11, r_d], __th_2)
-                __th_4 = xa_be_x64_emit([138, 11], __th_3)
-                __th_5 = xa_be_x64_emit([34, 11, 32], __th_4)
-                __th_6 = xa_be_x64_emit([35, r_d, 32], __th_5)
-                __th_7 = xa_be_x64_emit([138, r_d], __th_6)
-                __th_8 = xa_be_x64_emit([25, r_d, 11], __th_7)
-                return xa_be_x64_store_gpr(d0_xloc, r_d, __th_8)
-            else:
-                __th_1 = st
-                __th_2 = xa_be_x64_emit([3, 5, tmp0, t0], __th_1)
-                __th_3 = xa_be_x64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_2)
-                __th_4 = xa_be_x64_emit([1, t0, r_d], __th_3)
-                __th_5 = xa_be_x64_emit([138, t0], __th_4)
-                __th_6 = xa_be_x64_emit([34, t0, 32], __th_5)
-                __th_7 = xa_be_x64_emit([35, r_d, 32], __th_6)
-                __th_8 = xa_be_x64_emit([138, r_d], __th_7)
-                __th_9 = xa_be_x64_emit([25, r_d, t0], __th_8)
-                __th_10 = xa_be_x64_emit([2, t0, 5, tmp0], __th_9)
-                return xa_be_x64_store_gpr(d0_xloc, r_d, __th_10)
+            __th_1 = st
+            __th_2 = xa_be_x64_load_op_gpr(head(args), r_d, loc_map, vmap, fr, None, data_map, __th_1)
+            __th_3 = xa_be_x64_emit([207, r_d], __th_2)
+            return xa_be_x64_store_gpr(d0_xloc, r_d, __th_3)
     else:
         raise RuntimeError(("Unsupported AIR-L instruction in xa_be_x64: " + opstr))
 

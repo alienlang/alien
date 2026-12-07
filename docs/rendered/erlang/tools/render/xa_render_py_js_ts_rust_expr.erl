@@ -624,10 +624,13 @@ xar_prelude_rust(Used) ->
     true -> ("// al_truthy(v): false only for nil (0, \"\", empty vec are true); al_or(a, f): first non-nil\n" ++ "// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end\n" ++ "// al_vec_ref(v, i): negative i counts from the end, out of range is an error\n" ++ "// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default\n");
     false -> ""
 end ++ case maps:is_key("al_truthy", Used) of
-    true -> ("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" ++ "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" ++ "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" ++ "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" ++ "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" ++ "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" ++ "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" ++ "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n");
+    true -> ("pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value\n" ++ "impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }\n" ++ "impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None\n" ++ "impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien\n" ++ "impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }\n" ++ "impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }\n" ++ "macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }\n" ++ "alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);\n" ++ "fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }\n");
     false -> ""
 end ++ case maps:is_key("al_or", Used) of
     true -> "fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand\n";
+    false -> ""
+end ++ case maps:is_key("al_vec_ref", Used) of
+    true -> "fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }\n";
     false -> ""
 end ++ case maps:is_key("al_div", Used) of
     true -> "fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored\n";
@@ -1888,7 +1891,16 @@ xar_render_primitive_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang) ->
                                 false -> (xar_wrap_recv(V) ++ ".reduce((a, b) => a + b, 0)")
                             end
                         end,
-                        (xar_wrap_recv(V) ++ ".iter().sum()")
+                        case (Hn =:= "i64-vec-sum") of
+                            true -> (xar_wrap_recv(V) ++ ".iter().copied().sum::<i64>()");
+                            false -> case (Hn =:= "f64-vec-sum") of
+                                true -> (xar_wrap_recv(V) ++ ".iter().copied().sum::<f64>()");
+                                false -> case (Hn =:= "f32-vec-sum") of
+                                    true -> (xar_wrap_recv(V) ++ ".iter().copied().sum::<f32>()");
+                                    false -> (xar_wrap_recv(V) ++ ".iter().map(|&x| x as i64).sum::<i64>()")
+                                end
+                            end
+                        end
                     );
                     false -> case (al_truthy(xar_str_eq2(Hn, "map-get", "get")) andalso (N =:= 2)) of
                         true -> xar_t15_pjtr_render_get(Args, Env, Stbl, Lang);
@@ -2070,7 +2082,13 @@ xar_render_compound_call(Expr, Hd, Hn, Args, N, Env, Stbl, Lang) ->
                                                         end,
                                                         Vals0_2 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
                                                         Vals1 = case (Lang =:= "rust") of
-                                                            true -> xar_rust_pack_args(Vals0_2, xar_varfn_call_k(RawHd, Env, Stbl, Lang));
+                                                            true ->
+                                                                Vp = xar_rust_pack_args(Vals0_2, xar_varfn_call_k(RawHd, Env, Stbl, Lang)),
+                                                                Bslots = xar_t21_rust_bor_slots(RawHd, Env, Stbl),
+                                                                case (Bslots =:= nil orelse Bslots =:= []) of
+                                                                    true -> Vp;
+                                                                    false -> xar_t21_rust_bor_call_args(Args, Vp, Bslots, Stbl, nil)
+                                                                end;
                                                             false -> Vals0_2
                                                         end,
                                                         Vals_2 = case (not (Btv =:= nil orelse Btv =:= [])) of
@@ -2127,7 +2145,13 @@ xar_render_builtin_expr(Expr, Env, Stbl, Lang) ->
                             (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))) of
                             true -> Vals0 = xar_render_expr_list(Args, Env, Stbl, Lang, nil),
                             Vals1 = case (Lang =:= "rust") of
-                                true -> xar_rust_pack_args(Vals0, xar_varfn_call_k(Hn, Env, Stbl, Lang));
+                                true ->
+                                    Vp = xar_rust_pack_args(Vals0, xar_varfn_call_k(Hn, Env, Stbl, Lang)),
+                                    Bslots = xar_t21_rust_bor_slots(Hn, Env, Stbl),
+                                    case (Bslots =:= nil orelse Bslots =:= []) of
+                                        true -> Vp;
+                                        false -> xar_t21_rust_bor_call_args(Args, Vp, Bslots, Stbl, nil)
+                                    end;
                                 false -> Vals0
                             end,
                             Vals = case ((Lang =:= "rust") andalso al_truthy(xar_t15_pjtr_rust_where_fn_p(Hn, Env, Stbl))) of

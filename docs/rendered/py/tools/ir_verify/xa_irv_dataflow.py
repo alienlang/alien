@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 90 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 91 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -693,7 +693,7 @@ def xav_inst_rw_masks(ins):
         return (0, 0, 0, 0)
     elif al_equal(__xar_case_k, 10) or al_equal(__xar_case_k, 13):
         return (xav_bitm(xav_i1(ins)), 0, 0, 0)
-    elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 183):
+    elif al_equal(__xar_case_k, 11) or al_equal(__xar_case_k, 12) or al_equal(__xar_case_k, 31) or al_equal(__xar_case_k, 32) or al_equal(__xar_case_k, 33) or al_equal(__xar_case_k, 34) or al_equal(__xar_case_k, 35) or al_equal(__xar_case_k, 36) or al_equal(__xar_case_k, 61) or al_equal(__xar_case_k, 62) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 183):
         b = xav_bitm(xav_i1(ins))
         return (b, b, 0, 0)
     elif al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 71):
@@ -1102,7 +1102,7 @@ def xav_rt_nonfx_ret_p(tgt):
 def xav_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, rsp: int, framed: bool, nslots: int, vk: int, rslots: XaiRslotsMap, r10_alloc: bool, nfx: int, code_lbls: XaiStrSet, fpm: XaiFpMap):
     op = head(ins)
     __xar_case_k = op
-    if al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 183):
+    if al_equal(__xar_case_k, 38) or al_equal(__xar_case_k, 40) or al_equal(__xar_case_k, 42) or al_equal(__xar_case_k, 56) or al_equal(__xar_case_k, 69) or al_equal(__xar_case_k, 78) or al_equal(__xar_case_k, 189) or al_equal(__xar_case_k, 80) or al_equal(__xar_case_k, 84) or al_equal(__xar_case_k, 93) or al_equal(__xar_case_k, 120) or al_equal(__xar_case_k, 132) or al_equal(__xar_case_k, 135) or al_equal(__xar_case_k, 137) or al_equal(__xar_case_k, 138) or al_equal(__xar_case_k, 207) or al_equal(__xar_case_k, 139) or al_equal(__xar_case_k, 183):
         d = xav_i1(ins)
         return (xav_vk_set(vk, d, 2), rslots, xav_nfx_clr(nfx, d))
     elif al_equal(__xar_case_k, 53):
@@ -1833,9 +1833,10 @@ def xav_amir_copy_eq(n: int, nb: int, bmap: XaiBlkVec, imap: XaiInstVec, llist: 
         roots = map_keys(addr)
         return xav_eq_wl(cons(0, roots), nb, bmap, imap, llist, l2b, fn_name, has_jtbl_meta, jtbl_map, addr, xav_eq_seed_roots(roots, map_put({}, 0, xav_eqi_identity())), al_wrap((1000 + al_wrap((64 * nb)))))
 
-# rbp offset of the frame slot that a fixnum guard re-tests right after reloading it, `(2 tr 5 off) (13 tr 7) (5|6 ..)`
-# ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a
-# slot holding a tagged value, so raw or uninitialized words stay raw). Nil otherwise.
+# rbp offset of the frame slot that a fixnum guard tests right after reloading or spilling it, `(2 tr 5 off) (13 tr 7)
+# (5|6 ..)` or `(3 5 off tr) (13 tr 7) (5|6 ..)` ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the
+# same proven fixnum as `tr` (applied only to a slot holding a tagged value, so raw or uninitialized words stay raw).
+# Nil otherwise.
 def xav_fx_guard_slot(imap: XaiInstVec, s: int, e: int):
     i0 = al_wrap((e - 1))
     if (al_wrap((i0 - 2)) < s):
@@ -1843,16 +1844,11 @@ def xav_fx_guard_slot(imap: XaiInstVec, s: int, e: int):
     else:
         ins1 = al_at(imap, al_wrap((i0 - 1)))
         ins2 = al_at(imap, al_wrap((i0 - 2)))
-        if (al_num_eq(head(ins1), 13) and
-            al_num_eq(nth(2, ins1), 7) and
-            al_num_eq(head(ins2), 2) and
-            al_num_eq(nth(1, ins2), nth(1, ins1)) and
-            (not al_num_eq(nth(1, ins2), 5)) and
-            al_num_eq(nth(2, ins2), 5) and
-            numberp(nth(3, ins2)) and
-            al_num_eq((nth(3, ins2) & 7), 0) and
-            (nth(3, ins2) <= -16)):
-            return nth(3, ins2)
+        op2 = head(ins2)
+        tr = (nth(1, ins1) if (al_num_eq(head(ins1), 13) and al_num_eq(nth(2, ins1), 7)) else -1)
+        off = (None if ((tr < 0) or al_num_eq(tr, 5)) else (nth(3, ins2) if (al_num_eq(op2, 2) and al_num_eq(nth(1, ins2), tr) and al_num_eq(nth(2, ins2), 5)) else (nth(2, ins2) if (al_num_eq(op2, 3) and al_num_eq(nth(1, ins2), 5) and al_num_eq(nth(3, ins2), tr)) else None)))
+        if (numberp(off) and al_num_eq((off & 7), 0) and (off <= -16)):
+            return off
         else:
             return None
 
@@ -1936,30 +1932,56 @@ def xav_fx_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_
             else:
                 return (-1, 0)
 
-# Identify a 64-bit fixnum-constant equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`, proving `r == 0`)
-# or `(10 r imm)` (`cmpq r, imm32` with `(imm & 7) == 0`, proving `r == sign_ext(imm32)`), followed by `(5|6 "e"|"ne" tgt)`.
-# On the ZF=1 successor edge (`z-blk`), `r` and every register proven equal to `r` (via `eq0` and intra-block copies)
-# hold a valid tagged fixnum, returning `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+# Zero-equality guard shape ending at the jcc `i0` of a block starting at `s`: `(values r pol copies-p)` with the
+# guarded register `r` (-1 for no shape), the jcc polarity `pol` of its ZF=1-like edge ("e": the jcc target, "ne": the
+# fallthrough) and whether registers proven equal to `r` share the proof. `(28 r r)` and `(10 r imm)` prove r == 0 or
+# r == imm on ZF=1; `(140 cc r) (141 r)` (setcc and its zero extension, no flag write between them and the jcc) leave
+# r = 0 exactly where cc is false: the fallthrough of a jcc on cc itself, or the target of one on its e/ne negation.
+# local
+def xav_zero_guard_shape(imap: XaiInstVec, s: int, i0: int) -> tuple[int, str, bool]:
+    cc0 = nth(1, al_at(imap, i0))
+    ins1 = al_at(imap, al_wrap((i0 - 1)))
+    op1 = head(ins1)
+    if (al_num_eq(op1, 28) and numberp(nth(1, ins1)) and al_equal(nth(1, ins1), nth(2, ins1))):
+        return (nth(1, ins1), cc0, True)
+    elif (al_num_eq(op1, 10) and
+        numberp(nth(1, ins1)) and
+        numberp(nth(2, ins1)) and
+        (not f64p(nth(2, ins1))) and
+        al_truthy(xav_i32_ok_p(nth(2, ins1))) and
+        al_num_eq((nth(2, ins1) & 7), 0)):
+        return (nth(1, ins1), cc0, True)
+    elif (al_num_eq(op1, 141) and numberp(nth(1, ins1)) and (al_wrap((i0 - 2)) >= s)):
+        ins2 = al_at(imap, al_wrap((i0 - 2)))
+        r = nth(1, ins1)
+        if (not (al_num_eq(head(ins2), 140) and stringp(nth(1, ins2)) and al_equal(nth(2, ins2), r))):
+            return (-1, "", None)
+        elif al_equal(cc0, nth(1, ins2)):
+            return (r, "ne", None)
+        elif ((al_equal(cc0, "e") and al_equal(nth(1, ins2), "ne")) or
+            (al_equal(cc0, "ne") and al_equal(nth(1, ins2), "e"))):
+            return (r, "e", None)
+        else:
+            return (-1, "", None)
+    else:
+        return (-1, "", None)
+
+# Identify a 64-bit fixnum-constant equality branch ending block `[s, e)` (xav-zero-guard-shape: `(28 r r)` proving
+# `r == 0`, `(10 r imm)` with `(imm & 7) == 0` proving `r == sign_ext(imm32)`, or a zero-extended setcc proving
+# `r == 0`), followed by `(5|6 "e"|"ne" tgt)`. On that successor edge (`z-blk`), `r` (and, for the compare shapes,
+# every register proven equal to `r` via `eq0` and intra-block copies) holds a valid tagged fixnum, returning
+# `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
 def xav_zero_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fall_blk: int, eq0):
     i0 = al_wrap((e - 1))
-    if (i0 < al_wrap((s + 1))):
+    if ((i0 < al_wrap((s + 1))) or
+        (not (al_num_eq(head(al_at(imap, i0)), 5) or al_num_eq(head(al_at(imap, i0)), 6)))):
         return (-1, 0)
     else:
-        ins0 = al_at(imap, i0)
-        op0 = head(ins0)
-        ins1 = al_at(imap, al_wrap((i0 - 1)))
-        op1 = head(ins1)
-        r = (nth(1, ins1) if (al_num_eq(op1, 28) and numberp(nth(1, ins1)) and al_equal(nth(1, ins1), nth(2, ins1))) else (nth(1, ins1) if (al_num_eq(op1, 10) and
-            numberp(nth(1, ins1)) and
-            numberp(nth(2, ins1)) and
-            (not f64p(nth(2, ins1))) and
-            al_truthy(xav_i32_ok_p(nth(2, ins1))) and
-            al_num_eq((nth(2, ins1) & 7), 0)) else -1))
-        if ((r < 0) or (r >= 16) or (not (al_num_eq(op0, 5) or al_num_eq(op0, 6)))):
+        r, cc, copies_p = xav_zero_guard_shape(imap, s, i0)
+        if ((r < 0) or (r >= 16)):
             return (-1, 0)
         else:
-            cc = nth(1, ins0)
-            tgt = nth(2, ins0)
+            tgt = nth(2, al_at(imap, i0))
             tk = xav_lbl_key(tgt)
             z_blk = ((
                 fall_blk
@@ -1968,6 +1990,8 @@ def xav_zero_guard_edge(imap: XaiInstVec, s: int, e: int, l2b: XaiStrIntMap, fal
             ) if al_equal(cc, "ne") else ((l2b.get(tk) if ((tk in l2b) and (not al_num_eq(l2b.get(tk), fall_blk))) else -1) if al_equal(cc, "e") else -1))
             if (z_blk < 0):
                 return (-1, 0)
+            elif (not al_truthy(copies_p)):
+                return (z_blk, xav_bitm(r))
             else:
                 vids = xav_vid_sim_loop(imap, s, al_wrap((i0 - 1)), xav_eq_to_vids(eq0, 0, {}), 16)
                 v1 = al_map_get_or(vids, r, r)

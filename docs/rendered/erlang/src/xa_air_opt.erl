@@ -1242,7 +1242,9 @@ xa_air_opt_fset_rt_p(Rtn) ->
     ((Rtn =:= "rt_fbip_f64_vec_set") orelse
         (Rtn =:= "rt_b_f64_vec_set") orelse
         (Rtn =:= "rt_fbip_f32_vec_set") orelse
-        (Rtn =:= "rt_b_f32_vec_set")).
+        (Rtn =:= "rt_b_f32_vec_set") orelse
+        (Rtn =:= "rt_ffi_write_f64") orelse
+        (Rtn =:= "rt_ffi_write_f32")).
 
 %% The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a
 %% name of the result: the greatest fixpoint over the parameter graph, so a loop-carried parameter fed only by itself and

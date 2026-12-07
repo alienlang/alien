@@ -8,11 +8,13 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Re-run the post-emission IR checker across every compiled function in a selftest module.
@@ -1962,6 +1964,7 @@ pub fn xa_be_x64_selftest() -> Val {
     let _mmio_check = xa_be_x64_mmio_selftest();
     let _crf_demote_check = xa_be_x64_crf_demote_selftest();
     let _nhr_harden_check = xa_be_x64_nhr_harden_selftest();
+    let _dss_nhr_check = xa_be_x64_dss_nhr_selftest();
     let _word_abi_check = xa_word_abi_selftest();
     let abi_vec = xa_be_x64_rt_abi("rt_b_vec");
     let abi_cons = xa_be_x64_rt_abi("rt_b_cons");
@@ -4819,22 +4822,14 @@ pub fn xa_be_x64_selftest_c9(s: Val) -> Val {
             if al_truthy(&(xa_be_x64_check_all_fns_ir(r4e_irs, xa_air_mod_funcs(r4e_mod)))) {
                 if (!(al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 55))))) {
                     if (!(al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 54))))) {
-                        if al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 2))) {
-                            if al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 3))) {
-                                if al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 135))) {
-                                    if al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 136))) {
-                                        if al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 38))) {
-                                            if al_truthy(&(xa_be_x64_ir_has_op_p(r4e_mcp_ir, 39))) {
-                                                if al_truthy(&(xa_be_x64_ir_has_cmp_imm_p(r3_mem_ir, 64))) {
-                                                    if al_truthy(&(xa_be_x64_ir_has_op_p(r3_mem_ir, 38))) {
-                                                        if al_truthy(&(xa_be_x64_ir_has_exact_op_p(r4e_clo_ir, vec![59, 11]))) {
-                                                            xa_be_x64_ir_has_exact_op_p(r4e_clo_ir, vec![9, "rt_call_clo"])
-                                                        } else {
-                                                            None
-                                                        }
-                                                    } else {
-                                                        None
-                                                    }
+                        if al_truthy(&(xa_be_x64_ir_has_exact_op_p(r4e_mcp_ir, vec![2, 11, 6, 0]))) {
+                            if al_truthy(&(xa_be_x64_ir_has_exact_op_p(r4e_mcp_ir, vec![2, 1, 6, 7]))) {
+                                if al_truthy(&(xa_be_x64_ir_has_exact_op_p(r4e_mcp_ir, vec![3, 7, 0, 11]))) {
+                                    if al_truthy(&(xa_be_x64_ir_has_exact_op_p(r4e_mcp_ir, vec![3, 7, 7, 1]))) {
+                                        if al_truthy(&(xa_be_x64_ir_has_cmp_imm_p(r3_mem_ir, 64))) {
+                                            if al_truthy(&(xa_be_x64_ir_has_op_p(r3_mem_ir, 38))) {
+                                                if al_truthy(&(xa_be_x64_ir_has_exact_op_p(r4e_clo_ir, vec![59, 11]))) {
+                                                    xa_be_x64_ir_has_exact_op_p(r4e_clo_ir, vec![9, "rt_call_clo"])
                                                 } else {
                                                     None
                                                 }

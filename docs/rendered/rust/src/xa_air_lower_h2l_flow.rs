@@ -10,11 +10,13 @@ pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only 
 impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
 impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
 impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
 impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 /// Seed the kind map from function and block parameter facts, in lowering order.
@@ -59,7 +61,19 @@ fn xa_air_h2l_f64_site_p(op: Val, args: Val) -> Val {
                             } else {
                                 al_or(
                                     string_eq_at(callee, 0, "rt_b_f64"),
-                                    || (if (callee == "rt_b_bits_to_f64") { true } else { xa_word_rt_f64_p(callee) })
+                                    || if (callee == "rt_b_bits_to_f64") {
+                                        true
+                                    } else {
+                                        if (callee == "rt_ffi_read_f64") {
+                                            true
+                                        } else {
+                                            if (callee == "rt_ffi_read_f32") {
+                                                true
+                                            } else {
+                                                (if (callee == "rt_ffi_f64_dot_ptr") { true } else { xa_word_rt_f64_p(callee) })
+                                            }
+                                        }
+                                    }
                                 )
                             }
                         }
@@ -523,11 +537,21 @@ pub fn xa_air_h2l_is_f64_consumer_op_p(op: Val, args: Val, dsts: Val, attrs: Val
             let d0ty = xa_air_v_dst_type(head(dsts));
             (d0ty.is_none() || (d0ty == "val"))
         })) &&
-        (xa_air_v_get_attr(attrs, "cap")).is_none() &&
         pairp(args) &&
         al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym"))) {
         let cname = (xa_air_v_op_arg1(nth(0, args))).to_string();
-        if ((cname == "rt_b_f64_sqrt") &&
+        let ca = xa_air_v_get_attr(attrs, "cap");
+        if ((ca.is_none() || (tail(ca).to_string() == "ffi")) &&
+            ((cname == "rt_ffi_write_f64") || (cname == "rt_ffi_write_f32")) &&
+            (xa_list_len(args) == 4) &&
+            (!(nth(0, head(dsts))).is_none()) &&
+            (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
+            (xa_air_v_op_type(nth(2, args), valtbl) == "val") &&
+            (xa_air_v_op_type(nth(3, args), valtbl) == "val")) {
+            sym("f64-set")
+        } else if (!ca.is_none()) {
+            None
+        } else if ((cname == "rt_b_f64_sqrt") &&
             (xa_list_len(args) == 2) &&
             (xa_air_v_op_type(nth(1, args), valtbl) == "val")) {
             sym("sqrt")
@@ -577,11 +601,17 @@ pub fn xa_air_h2l_is_f64_box_cand_p(op: Val, args: Val, orig_args: Val, dsts: Va
             true
         } else if ((op == "call.rt") &&
             (d0ty.is_none() || (d0ty == "val")) &&
-            (xa_air_v_get_attr(attrs, "cap")).is_none() &&
             pairp(args) &&
             al_eq(xa_air_v_op_tag(nth(0, args)), sym("imm-sym"))) {
             let cname = (xa_air_v_op_arg1(nth(0, args))).to_string();
-            if ((!xa_air_h2l_f64_bin_lop(cname).is_none()) &&
+            let ca = xa_air_v_get_attr(attrs, "cap");
+            if ((ca.is_none() || (tail(ca).to_string() == "ffi")) &&
+                (al_truthy(&(xa_air_h2l_ffi_f64_read_p(cname, args, valtbl))) ||
+                    al_truthy(&(xa_air_h2l_ffi_f64_dot_p(cname, args, nth(0, head(dsts)), valtbl))))) {
+                true
+            } else if (!ca.is_none()) {
+                None
+            } else if ((!xa_air_h2l_f64_bin_lop(cname).is_none()) &&
                 (xa_list_len(args) == 3) &&
                 (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
                 (xa_air_v_op_type(nth(2, args), valtbl) == "val")) {

@@ -1292,7 +1292,7 @@ def xar_bind_typed_params_rest(ps, is_macro, env, stbl, lang, acc_n, acc_t, acc_
     elif pairp(ps):
         sym_2, has_ty, ty, has_pred, pred = xar_split_typed_param(head(ps))
         nm, env2 = xar_env_alloc_wild(sym_2, env, lang, True)
-        tys = (xar_render_type_in(ty, lang, kw, env, stbl) if al_truthy(has_ty) else None)
+        tys = (xar_t21_bor_view(ty, lang, kw, env, stbl) if al_truthy(has_ty) else None)
         nacc_p = (cons(pred, acc_p) if al_truthy(has_pred) else acc_p)
         nacc_u = (
             cons((nm + ": " + str(ty)), acc_u)
@@ -1769,21 +1769,22 @@ def xar_render_defun_env_ex(form, is_local, is_macro, env0, stbl, lang):
         bstr = xar_render_stmts(body, "ret", 1, env1, stbl_tp, lang, None)
         return (loc_cmt + jsdoc + exp2 + "function " + fn_name + tgen_br + "(" + pstr + "): " + ret_ann + " {\n" + dec_s + bstr + "}\n\n")
     else:
+        stbl_rs = xar_t21_rust_bor_vars(params, stbl_tp)
         cap_cmt = xar_render_cap_comment(cap_s, "rust")
         uniq_cmt = xar_render_uniq_comment(uniq_all, "rust")
         pub = ("" if (al_truthy(is_local) or al_truthy(in_trait_impl)) else "pub ")
         ret_ann = (ret_ty if al_truthy(has_ret) else "Val")
-        req_s = xar_render_contract_asserts(reqs, "requires", env1, stbl_tp, "rust", None)
+        req_s = xar_render_contract_asserts(reqs, "requires", env1, stbl_rs, "rust", None)
         bstr = (
-            xar_render_stmts(body, "ret", 1, env1, stbl_tp, "rust", None)
+            xar_render_stmts(body, "ret", 1, env1, stbl_rs, "rust", None)
             if (ens is None)
             else (
                 lambda res_bind:
-                    (res_bind + xar_render_contract_asserts(ens, "ensures", ens_env, stbl_tp, "rust", None) + "    result\n")
+                    (res_bind + xar_render_contract_asserts(ens, "ensures", ens_env, stbl_rs, "rust", None) + "    result\n")
             )((
-                    ("    let result = " + xar_indent_cont(xar_render_expr(head(body), env1, stbl_tp, "rust"), "    ") + ";\n")
+                    ("    let result = " + xar_indent_cont(xar_render_expr(head(body), env1, stbl_rs, "rust"), "    ") + ";\n")
                     if (tail(body) is None)
-                    else ("    let result = {\n" + xar_render_stmts(body, "ret", 2, env1, stbl_tp, "rust", None) + "    };\n")
+                    else ("    let result = {\n" + xar_render_stmts(body, "ret", 2, env1, stbl_rs, "rust", None) + "    };\n")
                 ))
         )
         return (loc_cmt + req_cmt + cap_cmt + uniq_cmt + pub + "fn " + fn_name + tgen_br + "(" + pstr + ") -> " + ret_ann + rs_where + " {\n" + dec_s + req_s + bstr + "}\n\n")

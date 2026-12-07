@@ -203,7 +203,7 @@ export function xarRunRenderFile(opts: ReadonlyMap<unknown, unknown>): bigint {
           const [out, df, st, ef, lines] = (
           al_equal(lang, "compact")
             ? xarRenderCompactSrc(src, tail(pres), opts)
-            : xarRenderProgramSrc(src, xarT18cEraseForms(tail(pres), null), lang, wantAnn)
+            : xarRenderProgramSrc(src, tail(pres), lang, wantAnn)
         );
           return [out, df, st, ef, lines];
         })

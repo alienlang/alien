@@ -3415,7 +3415,7 @@ xar_run_self_test() ->
         false ->
             _Pf = xar_preflight_td(Td),
             T0 = sys_time_ns(),
-            T18cOk = xar_st_t18c_borrows(),
+            T18cOk = xar_st_t18c_borrows(Td),
             Argv0 = al_car(sys_argv()),
             SelfExe = case (is_list(Argv0) andalso (string_find(Argv0, "/", 0) >= 0)) of
                 true -> Argv0;

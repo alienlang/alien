@@ -431,6 +431,7 @@ xav_amir_rt_ffi_allow_p(Lbl) ->
                     (Lbl =:= "rt_ffi_cstr_to_val"));
                 102 -> ((Lbl =:= "rt_ffi_f64_dot_norm_ptr") orelse
                     (Lbl =:= "rt_ffi_f64_dot_ptr") orelse
+                    (Lbl =:= "rt_ffi_f64_dot_ptr_u") orelse
                     (Lbl =:= "rt_ffi_find_json_special") orelse
                     (Lbl =:= "rt_ffi_free_buf"));
                 105 -> (Lbl =:= "rt_ffi_i64_to_val");
@@ -442,6 +443,7 @@ xav_amir_rt_ffi_allow_p(Lbl) ->
                     (Lbl =:= "rt_ffi_ptr_null_p"));
                 114 -> ((Lbl =:= "rt_ffi_read_bytes") orelse
                     (Lbl =:= "rt_ffi_read_cstr") orelse
+                    (Lbl =:= "rt_ffi_read_f32") orelse
                     (Lbl =:= "rt_ffi_read_f64") orelse
                     (Lbl =:= "rt_ffi_read_f64_vec") orelse
                     (Lbl =:= "rt_ffi_read_f64_vec_into") orelse
@@ -452,6 +454,8 @@ xav_amir_rt_ffi_allow_p(Lbl) ->
                     (Lbl =:= "rt_ffi_read_leb128_to") orelse
                     (Lbl =:= "rt_ffi_read_str") orelse
                     (Lbl =:= "rt_ffi_read_u32") orelse
+                    (Lbl =:= "rt_ffi_read_u32_be") orelse
+                    (Lbl =:= "rt_ffi_read_u64_be") orelse
                     (Lbl =:= "rt_ffi_read_u8") orelse
                     (Lbl =:= "rt_ffi_read_zigzag_array") orelse
                     (Lbl =:= "rt_ffi_read_zigzag_to"));
@@ -473,6 +477,7 @@ xav_amir_rt_ffi_allow_p(Lbl) ->
                     (Lbl =:= "rt_ffi_val_to_u32") orelse
                     (Lbl =:= "rt_ffi_val_to_u64"));
                 119 -> ((Lbl =:= "rt_ffi_write_bytes") orelse
+                    (Lbl =:= "rt_ffi_write_f32") orelse
                     (Lbl =:= "rt_ffi_write_f64") orelse
                     (Lbl =:= "rt_ffi_write_f64_vec") orelse
                     (Lbl =:= "rt_ffi_write_i32") orelse
@@ -480,6 +485,8 @@ xav_amir_rt_ffi_allow_p(Lbl) ->
                     (Lbl =:= "rt_ffi_write_i64_dec") orelse
                     (Lbl =:= "rt_ffi_write_i64_vec") orelse
                     (Lbl =:= "rt_ffi_write_leb128") orelse
+                    (Lbl =:= "rt_ffi_write_u32_be") orelse
+                    (Lbl =:= "rt_ffi_write_u64_be") orelse
                     (Lbl =:= "rt_ffi_write_u8") orelse
                     (Lbl =:= "rt_ffi_write_zigzag") orelse
                     (Lbl =:= "rt_ffi_write_zigzag_array") orelse
@@ -1477,6 +1484,7 @@ xav_amir_rt_arity_ffi(Nm) ->
                     true -> 2;
                     false -> case ((Nm =:= "rt_ffi_f64_dot_norm_ptr") orelse
                         (Nm =:= "rt_ffi_f64_dot_ptr") orelse
+                        (Nm =:= "rt_ffi_f64_dot_ptr_u") orelse
                         (Nm =:= "rt_ffi_find_json_special")) of
                         true -> 3;
                         false -> -1
@@ -1513,6 +1521,7 @@ xav_amir_rt_arity_ffi(Nm) ->
                 end;
                 114 -> case ((Nm =:= "rt_ffi_read_bytes") orelse
                     (Nm =:= "rt_ffi_read_cstr") orelse
+                    (Nm =:= "rt_ffi_read_f32") orelse
                     (Nm =:= "rt_ffi_read_f64") orelse
                     (Nm =:= "rt_ffi_read_f64_vec") orelse
                     (Nm =:= "rt_ffi_read_i32") orelse
@@ -1521,6 +1530,8 @@ xav_amir_rt_arity_ffi(Nm) ->
                     (Nm =:= "rt_ffi_read_i64_vec") orelse
                     (Nm =:= "rt_ffi_read_str") orelse
                     (Nm =:= "rt_ffi_read_u32") orelse
+                    (Nm =:= "rt_ffi_read_u32_be") orelse
+                    (Nm =:= "rt_ffi_read_u64_be") orelse
                     (Nm =:= "rt_ffi_read_u8")) of
                     true -> 2;
                     false -> case (Nm =:= "rt_ffi_read_f64_vec_into") of
@@ -1567,11 +1578,14 @@ xav_amir_rt_arity_ffi(Nm) ->
                     false -> -1
                 end;
                 119 -> case ((Nm =:= "rt_ffi_write_bytes") orelse
+                    (Nm =:= "rt_ffi_write_f32") orelse
                     (Nm =:= "rt_ffi_write_f64") orelse
                     (Nm =:= "rt_ffi_write_f64_vec") orelse
                     (Nm =:= "rt_ffi_write_i32") orelse
                     (Nm =:= "rt_ffi_write_i64") orelse
                     (Nm =:= "rt_ffi_write_i64_vec") orelse
+                    (Nm =:= "rt_ffi_write_u32_be") orelse
+                    (Nm =:= "rt_ffi_write_u64_be") orelse
                     (Nm =:= "rt_ffi_write_u8")) of
                     true -> 3;
                     false -> case ((Nm =:= "rt_ffi_write_i64_dec") orelse

@@ -1650,7 +1650,7 @@ func xarBindTypedParamsRest(ps any, isMacro any, env any, stbl any, lang any, ac
 	} else if pairp(ps) {
 		sym, hasTy, ty, hasPred, pred := xarSplitTypedParam(alHead(ps))
 		nm, env2 := xarEnvAllocWild(sym, env, lang, true)
-		tys := func() any { if alTruthy(hasTy) { return xarRenderTypeIn(ty, lang, kw, env, stbl) }; return nil }()
+		tys := func() any { if alTruthy(hasTy) { return xarT21BorView(ty, lang, kw, env, stbl) }; return nil }()
 		naccP := func() any { if alTruthy(hasPred) { return alCons(pred, accP) }; return accP }()
 		naccU := func() any { if (alTruthy(hasTy) && alTruthy(xarTyIsUniqueP(ty))) { return alCons(alCat(nm, ": ", alStr(ty)), accU) }; return accU }()
 		return xarBindTypedParamsRest(
@@ -2204,17 +2204,18 @@ func xarRenderDefunEnvEx(form any, isLocal any, isMacro any, env0 any, stbl any,
 		bstr := xarRenderStmts(body, "ret", 1, env1, stblTp, lang, nil)
 		return alCat(locCmt, jsdoc, exp2, "function ", fnName, tgenBr, "(", pstr, "): ", retAnn, " {\n", decS, bstr, "}\n\n")
 	} else {
+		stblRs := xarT21RustBorVars(params, stblTp)
 		capCmt := xarRenderCapComment(capS, "rust")
 		uniqCmt := xarRenderUniqComment(uniqAll, "rust")
 		pub := func() any { if (alTruthy(isLocal) || alTruthy(inTraitImpl)) { return "" }; return "pub " }()
 		retAnn := func() any { if alTruthy(hasRet) { return retTy }; return "Val" }()
-		reqS := xarRenderContractAsserts(reqs, "requires", env1, stblTp, "rust", nil)
+		reqS := xarRenderContractAsserts(reqs, "requires", env1, stblRs, "rust", nil)
 		bstr := func() any {
 			if (ens == nil) {
-				return xarRenderStmts(body, "ret", 1, env1, stblTp, "rust", nil)
+				return xarRenderStmts(body, "ret", 1, env1, stblRs, "rust", nil)
 			} else {
-				resBind := func() any { if (alTail(body) == nil) { return alCat("    let result = ", xarIndentCont(xarRenderExpr(alHead(body), env1, stblTp, "rust"), "    "), ";\n") }; return alCat("    let result = {\n", xarRenderStmts(body, "ret", 2, env1, stblTp, "rust", nil), "    };\n") }()
-				return alCat(resBind, xarRenderContractAsserts(ens, "ensures", ensEnv, stblTp, "rust", nil), "    result\n")
+				resBind := func() any { if (alTail(body) == nil) { return alCat("    let result = ", xarIndentCont(xarRenderExpr(alHead(body), env1, stblRs, "rust"), "    "), ";\n") }; return alCat("    let result = {\n", xarRenderStmts(body, "ret", 2, env1, stblRs, "rust", nil), "    };\n") }()
+				return alCat(resBind, xarRenderContractAsserts(ens, "ensures", ensEnv, stblRs, "rust", nil), "    result\n")
 			}
 		}()
 		return alCat(locCmt, reqCmt, capCmt, uniqCmt, pub, "fn ", fnName, tgenBr, "(", pstr, ") -> ", retAnn, rsWhere, " {\n", decS, reqS, bstr, "}\n\n")

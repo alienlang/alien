@@ -1464,6 +1464,11 @@ xav_rt_strict_noalloc_set() ->
             "rt_ffi_write_i32",
             "rt_ffi_write_i64",
             "rt_ffi_write_f64",
+            "rt_ffi_write_f32",
+            "rt_ffi_read_u32_be",
+            "rt_ffi_write_u32_be",
+            "rt_ffi_write_u64_be",
+            "rt_ffi_f64_dot_ptr_u",
             "rt_ffi_scan_copy_json_str",
             "rt_ffi_parse_i64_to",
             "rt_ffi_parse_f64_to",
@@ -2047,7 +2052,7 @@ xav_check_inst_operands(Ins, FnName, Idx, Op, Alen) ->
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mov-ripr operand")
         end;
-        AlCase_3 when AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 138 -> case ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(xav_i1(Ins)))) of
+        AlCase_3 when AlCase_3 =:= 18; AlCase_3 =:= 19; AlCase_3 =:= 57; AlCase_3 =:= 58; AlCase_3 =:= 59; AlCase_3 =:= 60; AlCase_3 =:= 61; AlCase_3 =:= 62; AlCase_3 =:= 63; AlCase_3 =:= 64; AlCase_3 =:= 65; AlCase_3 =:= 66; AlCase_3 =:= 67; AlCase_3 =:= 138; AlCase_3 =:= 207 -> case ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(xav_i1(Ins)))) of
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid unary reg operand in op " ++ al_str(Op))
         end;

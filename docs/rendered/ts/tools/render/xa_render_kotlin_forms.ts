@@ -1184,7 +1184,7 @@ function xarKtBindParamsLoop(ps: unknown, isMacro: unknown, env: unknown, stbl: 
   } else if (pairp(ps)) {
     const [sym_2, hasTy, ty, hasPred, pred] = xarSplitTypedParam(head(ps));
     const [nm, env2] = xarKtAllocFnParam(sym_2, env);
-    const tys = (al_truthy(hasTy) ? xarKtRenderType(ty, kw, env, stbl) : "Any?");
+    const tys = (al_truthy(hasTy) ? xarKtRenderType(xarT21BorErase(ty), kw, env, stbl) : "Any?");
     const np = (al_truthy(hasPred) ? cons(pred, accP) : accP);
     const nu = (
       (al_truthy(hasTy) && al_truthy(xarTyIsUniqueP(ty)))

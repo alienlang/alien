@@ -909,12 +909,12 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 206n) ||
+      (op > 207n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..206: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..207: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1257,6 +1257,14 @@ export function xavAmirCheckInstBounds<V>(ins: unknown, fnName: string, idx: big
             return null;
           } else {
             return (fnName + "@" + al_str(idx) + ": invalid tzcnt-rr operands");
+          }
+        }
+        case 207n:
+        {
+          if (((alen === 2n) && al_truthy(xavRegOkP(xavI1(ins))))) {
+            return null;
+          } else {
+            return (fnName + "@" + al_str(idx) + ": invalid bswap64 operand");
           }
         }
         default:

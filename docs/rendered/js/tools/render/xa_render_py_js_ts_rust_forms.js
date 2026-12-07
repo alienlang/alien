@@ -1502,7 +1502,7 @@ function xarBindTypedParamsRest(ps, isMacro, env, stbl, lang, accN, accT, accP, 
   } else if (pairp(ps)) {
     const [sym_2, hasTy, ty, hasPred, pred] = xarSplitTypedParam(head(ps));
     const [nm, env2] = xarEnvAllocWild(sym_2, env, lang, true);
-    const tys = (al_truthy(hasTy) ? xarRenderTypeIn(ty, lang, kw, env, stbl) : null);
+    const tys = (al_truthy(hasTy) ? xarT21BorView(ty, lang, kw, env, stbl) : null);
     const naccP = (al_truthy(hasPred) ? cons(pred, accP) : accP);
     const naccU = (
       (al_truthy(hasTy) && al_truthy(xarTyIsUniqueP(ty)))
@@ -2047,21 +2047,22 @@ function xarRenderDefunEnvEx(form, isLocal, isMacro, env0, stbl, lang) {
     const bstr = xarRenderStmts(body, "ret", 1n, env1, stblTp, lang, null);
     return (locCmt + jsdoc + exp2 + "function " + fnName + tgenBr + "(" + pstr + "): " + retAnn + " {\n" + decS + bstr + "}\n\n");
   } else {
+    const stblRs = xarT21RustBorVars(params, stblTp);
     const capCmt = xarRenderCapComment(capS, "rust");
     const uniqCmt = xarRenderUniqComment(uniqAll, "rust");
     const pub = ((al_truthy(isLocal) || al_truthy(inTraitImpl)) ? "" : "pub ");
     const retAnn = (al_truthy(hasRet) ? retTy : "Val");
-    const reqS = xarRenderContractAsserts(reqs, "requires", env1, stblTp, "rust", null);
+    const reqS = xarRenderContractAsserts(reqs, "requires", env1, stblRs, "rust", null);
     const bstr = (
       (ens === null)
-        ? xarRenderStmts(body, "ret", 1n, env1, stblTp, "rust", null)
+        ? xarRenderStmts(body, "ret", 1n, env1, stblRs, "rust", null)
         : (() => {
           const resBind = (
             (tail(body) === null)
-              ? ("    let result = " + xarIndentCont(xarRenderExpr(head(body), env1, stblTp, "rust"), "    ") + ";\n")
-              : ("    let result = {\n" + xarRenderStmts(body, "ret", 2n, env1, stblTp, "rust", null) + "    };\n")
+              ? ("    let result = " + xarIndentCont(xarRenderExpr(head(body), env1, stblRs, "rust"), "    ") + ";\n")
+              : ("    let result = {\n" + xarRenderStmts(body, "ret", 2n, env1, stblRs, "rust", null) + "    };\n")
           );
-          return (resBind + xarRenderContractAsserts(ens, "ensures", ensEnv, stblTp, "rust", null) + "    result\n");
+          return (resBind + xarRenderContractAsserts(ens, "ensures", ensEnv, stblRs, "rust", null) + "    result\n");
         })()
     );
     return (locCmt + reqCmt + capCmt + uniqCmt + pub + "fn " + fnName + tgenBr + "(" + pstr + ") -> " + retAnn + rsWhere + " {\n" + decS + reqS + bstr + "}\n\n");

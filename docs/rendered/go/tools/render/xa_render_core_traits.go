@@ -682,30 +682,44 @@ func xarStblLetstarTysLoop(bnds any, stbl any) any {
 // Return an updated `stbl` carrying `let`/`par-let`/`let*` binding types when Rust trait bounds or
 // trait declarations are active, leaving `stbl` untouched otherwise.
 func xarStblLetTys(stbl any, bnds any, isStar bool, lang string) any {
-	if (alEqual(lang, "rust") &&
-		(!(stbl == nil)) &&
-		(alHas(stbl, "__cur_bounds") ||
-			alHas(stbl, "__has_traits") ||
-			alHas(stbl, "__xar_t18_rust_scope"))) {
-		if alTruthy(isStar) {
-			return xarStblLetstarTysLoop(bnds, stbl)
+	st1 := func() any {
+		if (alEqual(lang, "rust") &&
+			(!(stbl == nil)) &&
+			(alHas(stbl, "__cur_bounds") ||
+				alHas(stbl, "__has_traits") ||
+				alHas(stbl, "__xar_t18_rust_scope"))) {
+			if alTruthy(isStar) {
+				return xarStblLetstarTysLoop(bnds, stbl)
+			} else {
+				vt := alMapGetOr(stbl, "__cur_var_tys", map[any]any{})
+				return alPut(stbl, "__cur_var_tys", xarStblLetTysLoop(bnds, stbl, vt))
+			}
 		} else {
-			vt := alMapGetOr(stbl, "__cur_var_tys", map[any]any{})
-			return alPut(stbl, "__cur_var_tys", xarStblLetTysLoop(bnds, stbl, vt))
+			return stbl
 		}
+	}()
+	if alEqual(lang, "rust") {
+		return xarT21RustBorLetVars(st1, bnds, isStar)
 	} else {
-		return stbl
+		return st1
 	}
 }
 
 // Return an updated `stbl` recording lambda parameter types when Rust trait bounds or traits are active.
 func xarStblLambdaTys(stbl any, params any, lang string) any {
-	if (alEqual(lang, "rust") &&
-		(!(stbl == nil)) &&
-		(alHas(stbl, "__cur_bounds") || alHas(stbl, "__has_traits"))) {
-		return xarStblWithParamTys(stbl, params)
+	st1 := func() any {
+		if (alEqual(lang, "rust") &&
+			(!(stbl == nil)) &&
+			(alHas(stbl, "__cur_bounds") || alHas(stbl, "__has_traits"))) {
+			return xarStblWithParamTys(stbl, params)
+		} else {
+			return stbl
+		}
+	}()
+	if alEqual(lang, "rust") {
+		return xarT21RustBorShadow(st1, params)
 	} else {
-		return stbl
+		return st1
 	}
 }
 
@@ -738,23 +752,30 @@ func xarStblMvletTysLoop(vars any, vals any, outerStbl any, acc any) any {
 
 // Return an updated `stbl` recording `mv-let`/`bind` binder types when Rust trait bounds or traits are active.
 func xarStblMvletTys(stbl any, vars any, prod any, lang string) any {
-	if (alEqual(lang, "rust") &&
-		(!(stbl == nil)) &&
-		(alHas(stbl, "__cur_bounds") || alHas(stbl, "__has_traits")) &&
-		alTruthy(xarProperListP(vars))) {
-		vals := func() any {
-			if (pairp(prod) && symbolp(alHead(prod)) && alEqual(stringDowncase(alStr(alHead(prod))), "values")) {
-				return alTail(prod)
-			} else if (pairp(vars) && (alTail(vars) == nil)) {
-				return []any{prod}
-			} else {
-				return nil
-			}
-		}()
-		vt := alMapGetOr(stbl, "__cur_var_tys", map[any]any{})
-		return alPut(stbl, "__cur_var_tys", xarStblMvletTysLoop(vars, vals, stbl, vt))
+	st1 := func() any {
+		if (alEqual(lang, "rust") &&
+			(!(stbl == nil)) &&
+			(alHas(stbl, "__cur_bounds") || alHas(stbl, "__has_traits")) &&
+			alTruthy(xarProperListP(vars))) {
+			vals := func() any {
+				if (pairp(prod) && symbolp(alHead(prod)) && alEqual(stringDowncase(alStr(alHead(prod))), "values")) {
+					return alTail(prod)
+				} else if (pairp(vars) && (alTail(vars) == nil)) {
+					return []any{prod}
+				} else {
+					return nil
+				}
+			}()
+			vt := alMapGetOr(stbl, "__cur_var_tys", map[any]any{})
+			return alPut(stbl, "__cur_var_tys", xarStblMvletTysLoop(vars, vals, stbl, vt))
+		} else {
+			return stbl
+		}
+	}()
+	if (alEqual(lang, "rust") && alTruthy(xarProperListP(vars))) {
+		return xarT21RustBorShadow(st1, vars)
 	} else {
-		return stbl
+		return st1
 	}
 }
 
@@ -833,19 +854,26 @@ func xarStblClearMatchScrut(stbl any) any {
 	}
 }
 
-// Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm when Rust trait
-// bounds or traits are active.
+// Return an updated `stbl` carrying pattern binder types for a `match`/`recv-match` arm and clearing
+// shadowed Rust borrow-variable markers from `__cur_bor_vars`.
 func xarStblPatTys(stbl any, pat any, env any, lang string) any {
-	if (alEqual(lang, "rust") &&
-		(!(stbl == nil)) &&
-		(alHas(stbl, "__cur_bounds") || alHas(stbl, "__has_traits"))) {
-		hint := alGet(stbl, "__cur_match_scrut_ty")
-		__th_1 := alMapGetOr(stbl, "__cur_var_tys", map[any]any{})
-		__th_2 := xarStblPatTysLoop(pat, hint, env, stbl, __th_1)
-		__th_3 := alPut(stbl, "__cur_var_tys", __th_2)
-		return xarStblClearMatchScrut(__th_3)
+	st1 := func() any {
+		if (alEqual(lang, "rust") &&
+			(!(stbl == nil)) &&
+			(alHas(stbl, "__cur_bounds") || alHas(stbl, "__has_traits"))) {
+			hint := alGet(stbl, "__cur_match_scrut_ty")
+			__th_1 := alMapGetOr(stbl, "__cur_var_tys", map[any]any{})
+			__th_2 := xarStblPatTysLoop(pat, hint, env, stbl, __th_1)
+			__th_3 := alPut(stbl, "__cur_var_tys", __th_2)
+			return xarStblClearMatchScrut(__th_3)
+		} else {
+			return stbl
+		}
+	}()
+	if alEqual(lang, "rust") {
+		return xarT21RustBorShadow(st1, xarT21PatBinders(pat, nil))
 	} else {
-		return stbl
+		return st1
 	}
 }
 

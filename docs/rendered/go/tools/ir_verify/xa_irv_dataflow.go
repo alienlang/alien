@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 91 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -967,7 +967,7 @@ func xavInstRwMasks(ins any) any {
 		return alValues(0, 0, 0, 0)
 	case 10, 13:
 		return alValues(xavBitm(xavI1(ins)), 0, 0, 0)
-	case 11, 12, 31, 32, 33, 34, 35, 36, 61, 62, 137, 138, 183:
+	case 11, 12, 31, 32, 33, 34, 35, 36, 61, 62, 137, 138, 207, 183:
 		b := xavBitm(xavI1(ins))
 		return alValues(b, b, 0, 0)
 	case 17, 71:
@@ -1411,7 +1411,7 @@ func xavUpdateVkind(ins []any, prevIns any, prevVk int64, prevNfx int64, rsp int
 	op := alHead(ins)
 	__xar_case_k := op
 	switch __xar_case_k {
-	case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 139, 183:
+	case 38, 40, 42, 56, 69, 78, 189, 80, 84, 93, 120, 132, 135, 137, 138, 207, 139, 183:
 		d := xavI1(ins)
 		return alValues(xavVkSet(vk, d, 2), rslots, xavNfxClr(nfx, d))
 	case 53:
@@ -2479,9 +2479,10 @@ func xavAmirCopyEq(n int64, nb int64, bmap XaiBlkVec, imap XaiInstVec, llist []a
 	}
 }
 
-// rbp offset of the frame slot that a fixnum guard re-tests right after reloading it, `(2 tr 5 off) (13 tr 7) (5|6 ..)`
-// ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the same proven fixnum as `tr` (applied only to a
-// slot holding a tagged value, so raw or uninitialized words stay raw). Nil otherwise.
+// rbp offset of the frame slot that a fixnum guard tests right after reloading or spilling it, `(2 tr 5 off) (13 tr 7)
+// (5|6 ..)` or `(3 5 off tr) (13 tr 7) (5|6 ..)` ending block `[s, e)`: on the guard's ZF=1 edge that slot holds the
+// same proven fixnum as `tr` (applied only to a slot holding a tagged value, so raw or uninitialized words stay raw).
+// Nil otherwise.
 func xavFxGuardSlot(imap XaiInstVec, s int64, e int64) any {
 	i0 := alWrap((e - 1))
 	if (alWrap((i0 - 2)) < s) {
@@ -2489,16 +2490,21 @@ func xavFxGuardSlot(imap XaiInstVec, s int64, e int64) any {
 	} else {
 		ins1 := alAt(imap, alWrap((i0 - 1)))
 		ins2 := alAt(imap, alWrap((i0 - 2)))
-		if ((alHead(ins1) == 13) &&
-			(nth(2, ins1) == 7) &&
-			(alHead(ins2) == 2) &&
-			(nth(1, ins2) == nth(1, ins1)) &&
-			(!(nth(1, ins2) == 5)) &&
-			(nth(2, ins2) == 5) &&
-			numberp(nth(3, ins2)) &&
-			((nth(3, ins2) & 7) == 0) &&
-			(nth(3, ins2) <= -16)) {
-			return nth(3, ins2)
+		op2 := alHead(ins2)
+		tr := func() any { if ((alHead(ins1) == 13) && (nth(2, ins1) == 7)) { return nth(1, ins1) }; return -1 }()
+		off := func() any {
+			if ((tr < 0) || (tr == 5)) {
+				return nil
+			} else if ((op2 == 2) && (nth(1, ins2) == tr) && (nth(2, ins2) == 5)) {
+				return nth(3, ins2)
+			} else if ((op2 == 3) && (nth(1, ins2) == 5) && (nth(3, ins2) == tr)) {
+				return nth(2, ins2)
+			} else {
+				return nil
+			}
+		}()
+		if (numberp(off) && ((off & 7) == 0) && (off <= -16)) {
+			return off
 		} else {
 			return nil
 		}
@@ -2597,38 +2603,58 @@ func xavFxGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk
 	}
 }
 
-// Identify a 64-bit fixnum-constant equality branch ending block `[s, e)`: `(28 r r)` (`testq r, r`, proving `r == 0`)
-// or `(10 r imm)` (`cmpq r, imm32` with `(imm & 7) == 0`, proving `r == sign_ext(imm32)`), followed by `(5|6 "e"|"ne" tgt)`.
-// On the ZF=1 successor edge (`z-blk`), `r` and every register proven equal to `r` (via `eq0` and intra-block copies)
-// hold a valid tagged fixnum, returning `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
+// Zero-equality guard shape ending at the jcc `i0` of a block starting at `s`: `(values r pol copies-p)` with the
+// guarded register `r` (-1 for no shape), the jcc polarity `pol` of its ZF=1-like edge ("e": the jcc target, "ne": the
+// fallthrough) and whether registers proven equal to `r` share the proof. `(28 r r)` and `(10 r imm)` prove r == 0 or
+// r == imm on ZF=1; `(140 cc r) (141 r)` (setcc and its zero extension, no flag write between them and the jcc) leave
+// r = 0 exactly where cc is false: the fallthrough of a jcc on cc itself, or the target of one on its e/ne negation.
+// local
+func xavZeroGuardShape(imap XaiInstVec, s int64, i0 int64) (int64, string, bool) {
+	cc0 := nth(1, alAt(imap, i0))
+	ins1 := alAt(imap, alWrap((i0 - 1)))
+	op1 := alHead(ins1)
+	if ((op1 == 28) && numberp(nth(1, ins1)) && alEqual(nth(1, ins1), nth(2, ins1))) {
+		return nth(1, ins1), cc0, true
+	} else if ((op1 == 10) &&
+		numberp(nth(1, ins1)) &&
+		numberp(nth(2, ins1)) &&
+		(!(f64p(nth(2, ins1)))) &&
+		alTruthy(xavI32OkP(nth(2, ins1))) &&
+		((nth(2, ins1) & 7) == 0)) {
+		return nth(1, ins1), cc0, true
+	} else if ((op1 == 141) && numberp(nth(1, ins1)) && (alWrap((i0 - 2)) >= s)) {
+		ins2 := alAt(imap, alWrap((i0 - 2)))
+		r := nth(1, ins1)
+		if (!((alHead(ins2) == 140) && stringp(nth(1, ins2)) && alEqual(nth(2, ins2), r))) {
+			return -1, "", nil
+		} else if alEqual(cc0, nth(1, ins2)) {
+			return r, "ne", nil
+		} else if ((alEqual(cc0, "e") && alEqual(nth(1, ins2), "ne")) ||
+			(alEqual(cc0, "ne") && alEqual(nth(1, ins2), "e"))) {
+			return r, "e", nil
+		} else {
+			return -1, "", nil
+		}
+	} else {
+		return -1, "", nil
+	}
+}
+
+// Identify a 64-bit fixnum-constant equality branch ending block `[s, e)` (xav-zero-guard-shape: `(28 r r)` proving
+// `r == 0`, `(10 r imm)` with `(imm & 7) == 0` proving `r == sign_ext(imm32)`, or a zero-extended setcc proving
+// `r == 0`), followed by `(5|6 "e"|"ne" tgt)`. On that successor edge (`z-blk`), `r` (and, for the compare shapes,
+// every register proven equal to `r` via `eq0` and intra-block copies) holds a valid tagged fixnum, returning
+// `(values z-blk mask)` (still subject to `xav-fx-vk-mask` R2-03 filtering).
 func xavZeroGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallBlk int64, eq0 any) (any, any) {
 	i0 := alWrap((e - 1))
-	if (i0 < alWrap((s + 1))) {
+	if ((i0 < alWrap((s + 1))) || (!((alHead(alAt(imap, i0)) == 5) || (alHead(alAt(imap, i0)) == 6)))) {
 		return -1, 0
 	} else {
-		ins0 := alAt(imap, i0)
-		op0 := alHead(ins0)
-		ins1 := alAt(imap, alWrap((i0 - 1)))
-		op1 := alHead(ins1)
-		r := func() any {
-			if ((op1 == 28) && numberp(nth(1, ins1)) && alEqual(nth(1, ins1), nth(2, ins1))) {
-				return nth(1, ins1)
-			} else if ((op1 == 10) &&
-				numberp(nth(1, ins1)) &&
-				numberp(nth(2, ins1)) &&
-				(!(f64p(nth(2, ins1)))) &&
-				alTruthy(xavI32OkP(nth(2, ins1))) &&
-				((nth(2, ins1) & 7) == 0)) {
-				return nth(1, ins1)
-			} else {
-				return -1
-			}
-		}()
-		if ((r < 0) || (r >= 16) || (!((op0 == 5) || (op0 == 6)))) {
+		r, cc, copiesP := xavZeroGuardShape(imap, s, i0)
+		if ((r < 0) || (r >= 16)) {
 			return -1, 0
 		} else {
-			cc := nth(1, ins0)
-			tgt := nth(2, ins0)
+			tgt := nth(2, alAt(imap, i0))
 			tk := xavLblKey(tgt)
 			zBlk := func() any {
 				if alEqual(cc, "ne") {
@@ -2649,6 +2675,8 @@ func xavZeroGuardEdge(imap XaiInstVec, s int64, e int64, l2b XaiStrIntMap, fallB
 			}()
 			if (zBlk < 0) {
 				return -1, 0
+			} else if (!alTruthy(copiesP)) {
+				return zBlk, xavBitm(r)
 			} else {
 				vids := xavVidSimLoop(imap, s, alWrap((i0 - 1)), xavEqToVids(eq0, 0, map[any]any{}), 16)
 				v1 := alMapGetOr(vids, r, r)

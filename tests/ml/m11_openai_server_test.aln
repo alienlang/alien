@@ -309,6 +309,25 @@
                  (fx= (nth 4 lc) 0)))))
 
 ;; Entry point running pure unit tests and full live CUDA OpenAI HTTP/SSE server verification.
+;; Second server on the same model with the bf16 dense-prefill cache (steps of >= 32 tokens on cuBLASLt) and up to 4
+;; prefill-only steps while requests wait: the endpoint, prefix-cache and concurrent structured / free-form checks pass
+;; and the server stops leak-free.
+(def test-dense-prefill-first-server ((sess any) (md any)) -> bool (!io !fs !fs-ro !net !exec !actors !try !dyn)
+  (let* ((srv (must "start dense / prefill-first oai server"
+                (oai/oai-server-start!
+                  (map 'sess sess 'model md 'port 0 'model-name "test-llama3"
+                       'max-seqs 8 'max-ctx 512 'nblocks 128 'tmax 128 'chunk 64 'grammar-cap 256 'max-body-bytes 8192
+                       'graphs t 'prefix-cache t 'dense-prefill t 'dense-min 32 'prefill-first 4))))
+         (port (oai/oai-server-port srv)))
+    (print (cat "Dense-prefill / prefill-first test server listening on 127.0.0.1:" (str port)))
+    (test-basic-endpoints port)
+    (test-chat-and-prefix port)
+    (test-mixed-structured-concurrent port)
+    (let ((lc (oai/oai-server-leak-check srv)))
+      (check! (cat "dense-prefill / prefill-first server: 0 leaked blocks, clients or grammar errors " (format-sexp lc))
+              (and (pairp lc) (car lc))))
+    (oai/oai-server-stop! srv)))
+
 (def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try !dyn)
   (let* ((args (cdr (sys-argv)))
          (require-gpu (or (has-str args "--require-gpu") (equal (sh/getenv "ALIEN_ML_REQUIRE_GPU") "1"))))
@@ -339,6 +358,7 @@
           (test-hostile-inputs port)
           (test-abrupt-disconnect-chaos port srv)
           (oai/oai-server-stop! srv)
+          (test-dense-prefill-first-server sess md)
           (sv/sv-model-free! sess md)
           (rt/rt-stop sess)
           (sh/rm-rf dir)

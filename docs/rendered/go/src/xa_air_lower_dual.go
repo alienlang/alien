@@ -271,7 +271,11 @@ func xaAirLDualOpNameP(b any) any {
 		}
 	}()
 	return (stringp(h) &&
-		((xaAirLRccF64OpClass(h, nil) > 0) || alEqual(h, "f64-vec-set") || alEqual(h, "f32-vec-set")))
+		((xaAirLRccF64OpClass(h, nil) > 0) ||
+			alEqual(h, "f64-vec-set") ||
+			alEqual(h, "f32-vec-set") ||
+			alEqual(h, "ffi-write-f64") ||
+			alEqual(h, "ffi-write-f32")))
 }
 
 // True when a form of the worklist `stk` binds an f64 builtin name (xa-air-l-dual-shadow-p).
@@ -1083,6 +1087,9 @@ func xaAirLDualFreshOpP(bn any) any {
 			alEqual(bn, "__xa_raw_f64_ref") ||
 			alEqual(bn, "bits->f64") ||
 			alEqual(bn, "bytes-f64-at") ||
+			alEqual(bn, "ffi-read-f64") ||
+			alEqual(bn, "ffi-read-f32") ||
+			alEqual(bn, "ffi-f64-dot-ptr") ||
 			alEqual(bn, "error")))
 }
 
