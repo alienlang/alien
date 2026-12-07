@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 120 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 131 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -145,6 +145,17 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Compare internal label prefixes without allocating slices for every audit or branch.
 func xaAcrPStartsWithP(s any, pfx any) any {
@@ -1474,13 +1485,213 @@ func xaAcrPProcBlks(blocks any, i any, nb any, fnName any, userFns any, valtbl a
 	}
 }
 
+// True when an instruction attribute list carries the `(cap ffi)` foreign-pointer marker.
+// local
+func xaAcrPRmFfiAttrP(attrs any) any {
+	if (!pairp(attrs)) {
+		return nil
+	} else if alEqual(alHead(attrs), []any{"cap", "ffi"}) {
+		return true
+	} else {
+		return xaAcrPRmFfiAttrP(alTail(attrs))
+	}
+}
+
+// The single `ptr` destination name of a `(l.i64.to.ptr x) (cap ffi)` instruction, or nil.
+// local
+func xaAcrPRmDefName(ins any) any {
+	ds := xaAirInstDsts(ins)
+	d0 := func() any { if (pairp(ds) && (alTail(ds) == nil)) { return alHead(ds) }; return nil }()
+	if (pairp(d0) &&
+		alEqual(alStr(nth(1, d0)), "ptr") &&
+		alEqual(xaAirOptLicmOpstr(xaAirInstOp(ins)), "l.i64.to.ptr") &&
+		alTruthy(xaAcrPRmFfiAttrP(xaAirInstAttrs(ins)))) {
+		return alHead(d0)
+	} else {
+		return nil
+	}
+}
+
+// Map from each foreign `ptr` name defined in insts[i..n) of block b to `(b . defining-inst)`.
+// local
+func xaAcrPRmDefsInsts(insts any, i int64, n int64, b int64, m any) any {
+	if (i >= n) {
+		return m
+	} else {
+		ins := xaAirVInstAt(insts, i)
+		nm := xaAcrPRmDefName(ins)
+		return xaAcrPRmDefsInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			b,
+			func() any { if (nm == nil) { return m }; return alPut(m, nm, alCons(b, ins)) }(),
+		)
+	}
+}
+
+// Foreign `ptr` definitions of blocks[b..nb) (see xa-acr-p-rm-defs-insts).
+// local
+func xaAcrPRmDefs(blocks any, b int64, nb int64, m any) any {
+	if (b >= nb) {
+		return m
+	} else {
+		insts := xaAirBlkInsts(xaAirVBlkAt(blocks, b))
+		return xaAcrPRmDefs(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			xaAcrPRmDefsInsts(insts, 0, xaAirVNinsts(insts), b, m),
+		)
+	}
+}
+
+// Walks operand list ops (then the pending lists of stk) and adds each foreign `ptr` defined outside block b to
+// acc `(seen . names-in-first-use-order)`; descends into `blk-ref` edge arguments and `sw-arm` targets.
+// local
+func xaAcrPRmOps(ops any, stk any, defs any, b int64, acc any) any {
+	if (!pairp(ops)) {
+		if (stk == nil) {
+			return acc
+		} else {
+			return xaAcrPRmOps(alHead(stk), alTail(stk), defs, b, acc)
+		}
+	} else if (!pairp(alHead(ops))) {
+		return xaAcrPRmOps(alTail(ops), stk, defs, b, acc)
+	} else if alEq(alHead(alHead(ops)), alSym("var")) {
+		nm := nth(1, alHead(ops))
+		d := alGet(defs, nm)
+		return xaAcrPRmOps(
+			alTail(ops),
+			stk,
+			defs,
+			b,
+			func() any { if ((d == nil) || (alHead(d) == b) || alHas(alHead(acc), nm)) { return acc }; return alCons(alPut(alHead(acc), nm, true), alCons(nm, alTail(acc))) }(),
+		)
+	} else if alEq(alHead(alHead(ops)), alSym("blk-ref")) {
+		return xaAcrPRmOps(nth(2, alHead(ops)), alCons(alTail(ops), stk), defs, b, acc)
+	} else if alEq(alHead(alHead(ops)), alSym("sw-arm")) {
+		return xaAcrPRmOps([]any{nth(2, alHead(ops))}, alCons(alTail(ops), stk), defs, b, acc)
+	} else {
+		return xaAcrPRmOps(alTail(ops), stk, defs, b, acc)
+	}
+}
+
+// Foreign pointers used by insts[i..n) of block b but defined elsewhere, accumulated as in xa-acr-p-rm-ops.
+// local
+func xaAcrPRmUses(insts any, i int64, n int64, defs any, b int64, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		return xaAcrPRmUses(
+			insts,
+			alWrap((i + 1)),
+			n,
+			defs,
+			b,
+			xaAcrPRmOps(xaAirInstArgs(xaAirVInstAt(insts, i)), nil, defs, b, acc),
+		)
+	}
+}
+
+// The block-local copies of the pointers names (reversed onto acc) plus the substitution old -> copy.
+// local
+func xaAcrPRmCopies(names any, defs any, b int64, acc any, subst any) any {
+	if (names == nil) {
+		return alCons(acc, subst)
+	} else {
+		ins := alTail(alGet(defs, alHead(names)))
+		d0 := alHead(xaAirInstDsts(ins))
+		nn := alCat(alStr(alHead(names)), "_acrm", alStr(b))
+		cp := xaAirMkInst(
+			[]any{alCons(nn, alTail(d0))},
+			xaAirInstOp(ins),
+			xaAirInstArgs(ins),
+			xaAirInstFacts(ins),
+			xaAirInstSrc(ins),
+			xaAirInstAttrs(ins),
+		)
+		return xaAcrPRmCopies(
+			alTail(names),
+			defs,
+			b,
+			alCons(cp, acc),
+			alPut(subst, alHead(names), []any{alSym("var"), nn}),
+		)
+	}
+}
+
+// insts[i..n) appended to the reversed list acc, as a vector.
+// local
+func xaAcrPRmCat(insts any, i int64, n int64, acc any) any {
+	if (i >= n) {
+		return xaAirListToVec(reverse(acc))
+	} else {
+		return xaAcrPRmCat(insts, alWrap((i + 1)), n, alCons(xaAirVInstAt(insts, i), acc))
+	}
+}
+
+// Block b with its cross-block foreign-pointer uses rematerialized at its top, or blk itself when it has none.
+// local
+func xaAcrPRmBlk(blk any, b int64, defs any) any {
+	insts := xaAirBlkInsts(blk)
+	n := xaAirVNinsts(insts)
+	term := xaAirBlkTerm(blk)
+	u0 := xaAcrPRmUses(insts, 0, n, defs, b, alCons(map[any]any{}, nil))
+	u1 := func() any { if (term == nil) { return u0 }; return xaAcrPRmOps(xaAirTermArgs(term), nil, defs, b, u0) }()
+	if ((b == 0) || (alTail(u1) == nil)) {
+		return blk
+	} else {
+		cs := xaAcrPRmCopies(reverse(alTail(u1)), defs, b, nil, map[any]any{})
+		sinsts := xaAirOptSubstInstsIfChanged(xaAcrPRmCat(insts, 0, n, nil), 0, n, alTail(cs))
+		return xaAirMkBlk(
+			xaAirBlkId(blk),
+			xaAirBlkName(blk),
+			xaAirBlkParams(blk),
+			xaAcrPRmCat(sinsts, 0, n, alHead(cs)),
+			xaAirOptSubstTerm(term, alTail(cs)),
+			xaAirBlkAttrs(blk),
+		)
+	}
+}
+
+// blocks[b..nb) through xa-acr-p-rm-blk, as a reversed-then-restored list.
+// local
+func xaAcrPRmBlks(blocks any, b int64, nb int64, defs any, acc any) any {
+	if (b >= nb) {
+		return reverse(acc)
+	} else {
+		return xaAcrPRmBlks(
+			blocks,
+			alWrap((b + 1)),
+			nb,
+			defs,
+			alCons(xaAcrPRmBlk(xaAirVBlkAt(blocks, b), b, defs), acc),
+		)
+	}
+}
+
+// fn with every foreign `ptr` read outside its defining block rematerialized there (see the section header);
+// fn itself when it defines no foreign pointer.
+// local
+func xaAcrPRematFfiFn(fn any) any {
+	blocks := xaAirFnBlocks(fn)
+	nb := xaAirVNblks(blocks)
+	defs := xaAcrPRmDefs(blocks, 0, nb, map[any]any{})
+	if (alLen(defs) == 0) {
+		return fn
+	} else {
+		return xaAirOptRebuildFn(fn, xaAirListToVec(xaAcrPRmBlks(blocks, 0, nb, defs, nil)))
+	}
+}
+
 // Process one AIR-L function: audit, rewrite actor ops, insert entry/loop polls, and rebuild via xa-air-opt-rebuild-fn.
 // Preemption first revokes the writable-versioned fast loops (xa-air-opt-loop-unforce-fn) and the loop-carried
 // writable flags (xa-air-pwf-uncarry-fn): a cycle-header poll is a GC safepoint, so no in-place store may rely on an
-// ownership proof made before it.
+// ownership proof made before it, and hoisted foreign pointers are rematerialized (xa-acr-p-remat-ffi-fn).
 // local
 func xaAcrPProcFn(fn0 any, userFns any, preemptP any, pollInst any) any {
-	fn := func() any { if alTruthy(preemptP) { return xaAirPwfUncarryFn(xaAirOptLoopUnforceFn(fn0)) }; return fn0 }()
+	fn := func() any { if alTruthy(preemptP) { return xaAcrPRematFfiFn(xaAirPwfUncarryFn(xaAirOptLoopUnforceFn(fn0))) }; return fn0 }()
 	fname := xaAirFnName(fn)
 	blocks := xaAirFnBlocks(fn)
 	nb := xaAirVNblks(blocks)
