@@ -32,12 +32,13 @@
     h3-default-cfg h3-validate-cfg h3-alt-svc-header h3-mw-alt-svc
     h3-0rtt-safe-p h3-check-early-data h3-forbidden-header-p h3-validate-fields h3-final-status
     h3-host-allowed-p h3-admit-request h3-to-webreq h3-finalize-resp h3-routed
-    h3-server-start h3-server-port h3-server-pub h3-server-stop h3-server-stats
-    h3-client-connect h3-client-req h3-client-get h3-client-close)
+    h3-server-start h3-server-port h3-server-pub h3-server-stop h3-server-stop-deadline h3-server-stats
+    h3-client-connect h3-client-with-authority h3-client-req h3-client-get h3-client-close)
 
   (import result :as res)
   (import exp.crypto :as crypto)
   (import acr_net :as net)
+  (import acr_supervisor :as sup)
   (import acr_tls :as tls)
   (import acr_quic :as q)
   (import acr_h3 :as h3)
@@ -597,12 +598,33 @@
   ;; Current counters, or nil when the server is stopped.
   (def h3-server-stats ((s H3WebServer)) -> (? H3Stats) (!io !actors) (gate-call (h3webserver-gate s) nil))
 
+  ;; Ask the gate for a stats snapshot or stop clipped to monotonic deadline dl-ns (killing gate on timeout).
+  (def- gate-call-deadline ((g (pid H3wMsg)) (stop bool) (dl-ns i64)) -> (? H3Stats) (!io !actors)
+    (let* ((now (net/acr-monotonic-ns))
+           (rem-ms (fx/ (fx- dl-ns now) 1000000))
+           (wait-ms (cond ((fx<= rem-ms 0) 0) ((fx< rem-ms 5000) rem-ms) (t 5000)))
+           ((me (pid H3wAck)) (self)))
+      (send g (if stop (H3wStop me now) (H3wQuery me now)))
+      (if (fx<= wait-ms 0)
+        (progn (if stop (sup/exit-actor g 'kill) nil) nil)
+        (recv-match
+          ((H3wSnap tg s) :when (fx= tg now) s)
+          ((:after wait-ms)
+           (if stop (sup/exit-actor g 'kill) nil)
+           nil)))))
+
   ;; Graceful stop: GOAWAY + drain + H3_NO_ERROR close on every connection, UDP socket closed, gate stopped.
   ;; True only when acr_h3 confirmed the shutdown.
   (def h3-server-stop ((s H3WebServer)) -> bool (!io !actors)
     (let ((ok (h3/acr-h3-stop (h3webserver-inner s))))
       (gate-call (h3webserver-gate s) t)
       ok))
+
+  ;; Bounded deadline stop: runs acr-h3-stop-deadline and stops the gate actor clipped to dl-ns.
+  (def h3-server-stop-deadline ((s H3WebServer) (dl-ns i64)) -> bool (!io !actors)
+    (let* ((ok (h3/acr-h3-stop-deadline (h3webserver-inner s) dl-ns))
+           (gok (not (null (gate-call-deadline (h3webserver-gate s) t dl-ns)))))
+      (and ok gok)))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Client helpers (self-tests and benchmarks)
@@ -611,6 +633,10 @@
   ;; Connect to an HTTP/3 server pinning its raw Ed25519 public key ("" accepts any authenticated key).
   (def h3-client-connect ((host str) (port i64) (pin str) (tmo-ms i64)) -> (? h3/H3Client) (!io !actors !fs-ro)
     (h3/acr-h3-connect host port (q/quic-client-config pin "h3") tmo-ms))
+
+  ;; Return a copy of cl sending explicit RFC 9114 :authority (e.g. "127.0.0.1:8443") on requests.
+  (def h3-client-with-authority ((cl h3/H3Client) (authority str)) -> h3/H3Client
+    (h3/acr-h3-client-with-authority cl authority))
 
   ;; One request on a fresh bidirectional stream of cl; nil on stream errors, GOAWAY or timeout.
   (def h3-client-req ((cl h3/H3Client) (method str) (path str) (headers (list (pair str str))) (body str) (tmo-ms i64))
