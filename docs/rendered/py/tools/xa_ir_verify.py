@@ -344,8 +344,8 @@ def xav_ct_tok_end(s: str, i: int) -> int:
 
 # Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
 # follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
-# "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed.
-# at is the line of the newest pending annotation.
+# "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
+# empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
 # local
 def xav_ct_annots(lines: XaiStrList, no: int, at: int, pend: str, dc: bool, specs: XaiStrList, decl: XaiStrList, orph: int):
     open_p = (dc if al_truthy(dc) else al_bool((al_len(pend) > 0)))
@@ -355,8 +355,12 @@ def xav_ct_annots(lines: XaiStrList, no: int, at: int, pend: str, dc: bool, spec
         ln = xav_trim(head(lines))
         n1 = al_wrap((no + 1))
         if al_truthy(xav_str_starts_with_p(ln, ";; ct-check:")):
-            return xav_ct_annots(tail(lines), n1, n1, xav_trim(al_sub(ln, 12, al_len(ln))), dc, specs, decl, orph)
-        elif al_truthy(xav_str_starts_with_p(ln, ";; ct-declassify")):
+            p = xav_trim(al_sub(ln, 12, al_len(ln)))
+            if (al_num_eq(al_len(p), 0) or (al_len(pend) > 0)):
+                return (None, None, al_wrap((0 - n1)))
+            else:
+                return xav_ct_annots(tail(lines), n1, n1, p, dc, specs, decl, orph)
+        elif al_equal(ln, ";; ct-declassify"):
             return xav_ct_annots(tail(lines), n1, n1, pend, True, specs, decl, orph)
         elif al_truthy(xav_str_starts_with_p(ln, ";")):
             return xav_ct_annots(tail(lines), n1, at, pend, dc, specs, decl, orph)
@@ -375,7 +379,12 @@ def xav_ct_add_annots(cfg: XaiCfgMap) -> tuple[bool, Any]:
         return cons(None, "--ct-check-all requires an existing --file <aln>")
     else:
         specs, decl, orph = xav_ct_annots(xav_split_lines(read_file(f)), 0, 0, "", None, None, None, 0)
-        if (orph > 0):
+        if (orph < 0):
+            return cons(
+                None,
+                ("--ct-check-all: " + f + ":" + str(al_wrap((0 - orph))) + ": empty ';; ct-check:' annotation or a second " + "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")
+            )
+        elif (orph > 0):
             return cons(
                 None,
                 ("--ct-check-all: " + f + ":" + str(orph) + ": ct-check / ct-declassify annotation is not attached to a " + "(def name ...) or (def- name ...) header (the docblock must end directly above it)")

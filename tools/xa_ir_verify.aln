@@ -261,8 +261,8 @@
 
 ;; Scan source lines for ';; ct-check: <indices>' and ';; ct-declassify' docblock lines and attach them to the def that
 ;; follows: (values specs declassified-names orphan-line). An annotation whose docblock does not end at a
-;; "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed.
-;; at is the line of the newest pending annotation.
+;; "(def name" / "(def- name" header is an orphan (orphan-line = its 1-based line, else 0), so it fails closed; an
+;; empty or duplicate ';; ct-check:' line returns -line. ';; ct-declassify' must match exactly; at = newest annotation line.
 (def- xav-ct-annots ((lines xai-str-list) (no i64) (at i64) (pend str) (dc bool) (specs xai-str-list) (decl xai-str-list) (orph i64))
   (let ((open-p (or dc (fx> (len pend) 0))))
     (if (null lines)
@@ -270,8 +270,12 @@
       (let ((ln (xav-trim (car lines)))
             (n1 (fx+ no 1)))
         (cond
-          ((xav-str-starts-with-p ln ";; ct-check:") (xav-ct-annots (cdr lines) n1 n1 (xav-trim (sub ln 12 (len ln))) dc specs decl orph))
-          ((xav-str-starts-with-p ln ";; ct-declassify") (xav-ct-annots (cdr lines) n1 n1 pend t specs decl orph))
+          ((xav-str-starts-with-p ln ";; ct-check:")
+           (let ((p (xav-trim (sub ln 12 (len ln)))))
+             (if (or (fx= (len p) 0) (fx> (len pend) 0))
+               (values nil nil (fx- 0 n1))
+               (xav-ct-annots (cdr lines) n1 n1 p dc specs decl orph))))
+          ((equal ln ";; ct-declassify") (xav-ct-annots (cdr lines) n1 n1 pend t specs decl orph))
           ((xav-str-starts-with-p ln ";") (xav-ct-annots (cdr lines) n1 at pend dc specs decl orph))
           (t
            (let ((nm (xav-ct-def-name ln)))
@@ -289,6 +293,9 @@
       (t
        (bind (specs decl orph) (xav-ct-annots (xav-split-lines (read-file f)) 0 0 "" nil nil nil 0)
          (cond
+           ((fx< orph 0)
+            (cons nil (cat "--ct-check-all: " f ":" (str (fx- 0 orph)) ": empty ';; ct-check:' annotation or a second "
+                           "';; ct-check:' line in the same docblock (put every spec on one line: ';; ct-check: 0s,1s')")))
            ((fx> orph 0)
             (cons nil (cat "--ct-check-all: " f ":" (str orph) ": ct-check / ct-declassify annotation is not attached to a "
                            "(def name ...) or (def- name ...) header (the docblock must end directly above it)")))
