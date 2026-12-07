@@ -88,8 +88,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 
 - **Alternative to:** SwiftUI, Android SDK/Compose, React Native ([Details, code & live GIF](#4-mobile-alientouch) · [Guide](docs/TOUCH.md) · [Examples](examples/touch/README.md))
 - **Highlights:**
-  - **0.11 ms** iOS / **0.25 ms** Android frames (**78x** / **34x** under the **8.33 ms** 120 Hz budget).
-  - **232.5x** faster iOS edit-to-patch (`64.4x` incl. poll) & **1,009x** faster Android live edits over `adb` (**4,792x** edit-to-patch) with preserved state.
+  - **0.19 ms** iOS / **0.34 ms** Android touch-to-frame (**44x** / **24x** under the **8.33 ms** 120 Hz budget).
+  - **52x** faster iOS & **259x** faster Android live edits with preserved 2.4x pinch-zoom & likes.
 
 <p>
   <a href="#5-machine-learning-alien-ml">
@@ -539,8 +539,8 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 **AlienTouch (`lib/touch/`, `ext/touch/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond frames and instant stateful hot reload.
 
 - **Sub-millisecond 120 Hz frames & stateful live edits:**
-  - **iOS 26.2 (`AlienPic`, iPhone 17 Pro):** **0.11 ms** gesture p50 (**78x** under **8.33 ms** 120 Hz), **0.28 ms** 10K scroll, **13.42 ms** edit-to-patch (**232.5x** `swiftc`).
-  - **Android 15 (`AlienPic`, SDK 35):** **0.25 ms** gesture p50 (**34x** under **8.33 ms** 120 Hz), **0.54 ms** 10K scroll, **2.19 ms** edit-to-patch (**10.4 ms** over `adb`, **1,009x** Android SDK).
+  - **iOS 26.2 (`AlienPic`, iPhone 17 Pro):** **0.19 ms** gesture p50 (**44x** under **8.33 ms** 120 Hz), **0.25 ms** 10K scroll, **54.2 ms** edit-to-patch (**52x** warm `swiftc` `2.82 s`).
+  - **Android 15 (`AlienPic`, SDK 35):** **0.34 ms** gesture p50 (**24x** under **8.33 ms** 120 Hz), **0.61 ms** 10K scroll, **23.5 ms** edit-to-patch (**31.7 ms** over `adb`, **259x** Android SDK `6.09 s`).
 - **Compact, deterministic & safe:**
   - **<= 512 KiB** widget slab, integer fixed-point flexbox, zero JS bridge, and checked `--strict-types --caps none` frontend.
   - Fuel-bounded `AMBC v1` bytecode for instant stateful hot reload (preserves zoom & likes, zero W^X JIT), plus C11 and [Direct ARM64 AOT](docs/TOUCH-WAVE3.md).

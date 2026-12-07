@@ -272,9 +272,12 @@ async function main() {
   host.enqueue({ kind: 15, target: pId, handler: 300001, arg0: 512, arg1: 2400, arg2: 1200, arg3: host.epoch(), arg4: 1 });
   await flushAll();
   assert.ok(allTexts().some((t) => t.includes("PINCH 2.0x")), "Feed transient pinch scales to 2.0x");
+  const feedPhotoImg = walkEls(photoEntry[1].el).find((e) => e.tagName === "IMG");
+  assert.ok(feedPhotoImg && feedPhotoImg.style.transform.includes("scale(2)"),
+    `Feed photo <img> must visually scale on pinch (got '${feedPhotoImg?.style?.transform}')`);
   host.enqueue({ kind: 15, target: pId, handler: 300001, arg0: 512, arg1: 2400, arg2: 1200, arg3: host.epoch(), arg4: 2 });
   await flushAll();
-  console.log("[PASS] Feed card transient AM_EV_PINCH + spring snap-back");
+  console.log("[PASS] Feed card transient AM_EV_PINCH + visual scale(2) + spring snap-back");
 
   // Flow 7: Touch pointerdown + pointerup opens Feed Photo in 0 ms (no 300 ms wait, trailing click swallowed)
   const photoEl = photoEntry[1].el;
@@ -337,6 +340,9 @@ async function main() {
   host.enqueue({ kind: 17, target: lbEntry[0], handler: 26, arg0: 1600, arg2: 960, arg3: host.epoch() });
   await flushAll();
   assert.ok(findBtn(env.mount, "Reset 2.5x"), "Lightbox double-tap zoomed to 2.5x");
+  const lbZoomImg = walkEls(lbEntry[1].el).find((e) => e.tagName === "IMG");
+  assert.ok(lbZoomImg && lbZoomImg.style.transform.includes("scale(2.5)"),
+    `Lightbox <img> must visually scale to 2.5x (got '${lbZoomImg?.style?.transform}')`);
   host.enqueue({ kind: 16, target: lbEntry[0], handler: 25, arg0: 0, arg1: 0, arg2: 0, arg3: host.epoch(), arg4: 0 });
   await flushAll();
   host.enqueue({ kind: 16, target: lbEntry[0], handler: 25, arg0: -320, arg1: 0, arg2: -160, arg3: host.epoch(), arg4: 1 });
