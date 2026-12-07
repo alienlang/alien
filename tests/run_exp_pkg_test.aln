@@ -247,8 +247,9 @@
 ;;;         oracle/property suite (tests/exp_geo_test.aln, --strict-types --caps none, pinned SHA-256 parity digest)
 ;;;         and the hostile/mutation suite (tests/exp_geo_hostile_test.aln, --caps io,fs-ro: crafted attacks plus
 ;;;         240,000 WKB/WKT/GeoJSON mutants, no raise, 250 ms per-input bound, peak RSS < 1 GiB) and the review
-;;;         regressions (tests/exp_geo_regress_test.aln, --caps io,fs-ro,try) and the R65 hole-order regression
-;;;         (tests/exp_geo_r65_regress_test.aln, --caps none) in every mode and AArch64 -O2 under qemu-aarch64.
+;;;         regressions (tests/exp_geo_regress_test.aln, --caps io,fs-ro,try), the R65 hole-order regression
+;;;         (tests/exp_geo_r65_regress_test.aln, --caps none) and the R93 certified-Delaunay hull-edge split
+;;;         regression (tests/exp_geo_r93_regress_test.aln, --caps none) in every mode and AArch64 -O2 under qemu-aarch64.
 ;;;   geodesy  Pure ellipsoid, geodesic and projection oracles, 4-mode SHA-256 parity, and 51,200 edge trials per heap size.
 ;;;   tsa     Exact ARIMA, GJR-GARCH, VAR and diagnostic oracles; four-mode SHA-256 and 51,200 edge trials.
 ;;;   nfilt   Nonlinear Gaussian, particle and interacting multiple-model filters.
@@ -3884,7 +3885,10 @@
     (run-caps-a64 repo-dir alien tmp-dir "exp_geo_regress" "tests/exp_geo_regress_test.aln" "io,fs-ro,try")
     (run-modes repo-dir alien "exp_geo_r65_regress 100,000 ascending holes, tied hole order" "tests/exp_geo_r65_regress_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
-    (run-pure-a64 repo-dir alien tmp-dir "exp_geo_r65_regress" "tests/exp_geo_r65_regress_test.aln")))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_geo_r65_regress" "tests/exp_geo_r65_regress_test.aln")
+    (run-modes repo-dir alien "exp_geo_r93_regress certified Delaunay meshes after hull-edge splits" "tests/exp_geo_r93_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_geo_r93_regress" "tests/exp_geo_r93_regress_test.aln")))
 
 ;; Builds tests/exp_xlsx_hostile_test.aln for aarch64-linux -O2 and runs main-quick under qemu-aarch64 ([SKIP] if absent).
 (def- run-xlsx-hostile-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
