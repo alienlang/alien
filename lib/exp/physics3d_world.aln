@@ -64,8 +64,8 @@
       (match (c/place s p rot)
         ((r/Err err) (r/Err err))
         ((r/Ok co) (let ((z (q/zero))) (r/Ok (make-body co z z 0.0 0.0 z z (q/make-m3 z z z) e mu)))))))
-  ;; True for fixtures that cannot receive constraint impulses.
-  (def- fixed? ((b Body)) -> bool (f64= (body-im b) 0.0))
+  ;; True for fixtures that cannot receive constraint impulses (inline).
+  (defmacro fixed? (b) `(f64= (body-im ,b) 0.0))
   ;; Read the orientation used both by contact poses and rotation diagnostics.
   (def- orientation ((b Body)) -> q/Quat (c/collider-orientation (body-collider b)))
   ;; Read the center of mass about which constraint torques are measured.
@@ -93,9 +93,10 @@
   (struct Cached (pa q/V3) (pb q/V3) (normal q/V3) (jn f64) (jt q/V3))
   ;; Joint impulses are retained in world coordinates, independent of a hinge's tangent frame.
   (struct JointCache (linear q/V3) (swing q/V3))
-  ;; Opaque value: all indices and budgets have already passed admission.
+  ;; Opaque value: all indices and budgets have already passed admission. flat holds the same bodies as bodies, in
+  ;; index order, for constant-time reads inside a step.
   (struct World (bodies (pvec Body)) (joints (vec Joint)) (gravity q/V3) (limits c/Physics3dLimits)
-    (cache (map i64 (list Cached))) (joint-cache (list JointCache)) (previous-dt f64))
+    (cache (map i64 (list Cached))) (joint-cache (list JointCache)) (previous-dt f64) (flat (vec Body)))
 
   ;; Check actual body count before using a validated descriptor's indices.
   (def- joints-fit? ((js (vec Joint)) (i i64) (n i64)) -> bool
@@ -105,6 +106,9 @@
   ;; Freeze input into an indexed persistent world. Each intermediate respects the admitted size.
   (def- freeze ((bs (vec Body)) (i i64) (out (pvec Body))) -> (pvec Body)
     (if (fx= i (len bs)) out (freeze bs (fx+ i 1) (pvec-push out (at bs i)))))
+  ;; Copy admitted bodies into the world's own index-ordered vector, independent of the caller's vector.
+  (def- snapshot ((bs (vec Body)) (i i64) (out (!vec Body))) -> (vec Body)
+    (if (fx= i (len bs)) out (snapshot bs (fx+ i 1) (put out i (at bs i)))))
   ;; All scene-size and topology checks precede allocation of persistent state.
   (def p3d-new ((bs (vec Body)) (js (vec Joint)) (g q/V3) (limits c/Physics3dLimits)) -> (r/Result World str)
     (cond ((not (c/limits-valid? limits)) (r/Err "physics3d: invalid limits"))
@@ -112,7 +116,8 @@
        (r/Err "physics3d: world count limit"))
       ((not (q/bounded-v? g 1.0e9)) (r/Err "physics3d: invalid gravity"))
       ((not (joints-fit? js 0 (len bs))) (r/Err "physics3d: joint body out of bounds"))
-      (t (r/Ok (make-world (freeze bs 0 (pvec-empty)) js g limits (map) nil 0.0)))))
+      (t (r/Ok (make-world (freeze bs 0 (pvec-empty)) js g limits (map) nil 0.0
+                 (if (fx= (len bs) 0) (vec) (snapshot bs 0 (vec-make (len bs) (at bs 0)))))))))
   ;; Checked access for callers with a possibly wide body ID.
   (def p3d-body-at ((w World) (i int)) -> (r/Result Body str)
     (if (and (fixnump i) (fx>= i 0) (fx< i (pvec-len (world-bodies w))))
@@ -152,17 +157,17 @@
       (f64-vec-set (f64-vec-set (f64-vec-set m1 (fx+ o 3) (q/v3-x w)) (fx+ o 4) (q/v3-y w)) (fx+ o 5) (q/v3-z w))))
 
   ;; Populates flat mv[12*i..12*i+11] with gravity-kicked physical velocities and zero pseudo velocities.
-  (def- kick-flat ((bs (pvec Body)) (i i64) (n i64) (ux f64) (uy f64) (uz f64) (mv !f64-vec)) -> !f64-vec
+  (def- kick-flat ((bs (vec Body)) (i i64) (n i64) (ux f64) (uy f64) (uz f64) (mv !f64-vec)) -> !f64-vec
     (if (fx= i n) mv
-      (let ((b (pvec-ref bs i)))
+      (let ((b (at bs i)))
         (if (fixed? b)
           (kick-flat bs (fx+ i 1) n ux uy uz mv)
           (kick-flat bs (fx+ i 1) n ux uy uz (kick-body-v mv (fx* i 12) (body-velocity b) (body-omega b) ux uy uz))))))
 
   ;; Prepare only immutable pose data for the broad phase.
-  (def- broad-items ((bs (pvec Body)) (i i64) (out (pvec c/BroadItem))) -> (pvec c/BroadItem)
-    (if (fx= i (pvec-len bs)) out
-      (let ((b (pvec-ref bs i)))
+  (def- broad-items ((bs (vec Body)) (i i64) (out (pvec c/BroadItem))) -> (pvec c/BroadItem)
+    (if (fx= i (len bs)) out
+      (let ((b (at bs i)))
         (broad-items bs (fx+ i 1) (pvec-push out (c/make-broaditem (body-collider b) (fixed? b)))))))
 
   ;; Choose a reproducible tangent independent of the slip direction, which can vanish at rest.
@@ -294,7 +299,7 @@
     (if (fx= i nj)
       (fill-contacts-start w hits ng npts dt ratio iters jidx jrow jj jspan njr)
       (let* ((j (at (world-joints w) i)) (ai (narrow (joint-a j))) (bi (narrow (joint-b j)))
-             (bs (world-bodies w)) (a (pvec-ref bs ai)) (b (pvec-ref bs bi))
+             (bs (world-flat w)) (a (at bs ai)) (b (at bs bi))
              (a12 (fx* ai 12)) (b12 (fx* bi 12))
              (flg (fx+ (if (fixed? a) 0 1) (if (fixed? b) 0 2)))
              (qa (orientation a)) (qb (orientation b))
@@ -402,7 +407,7 @@
     (if (null hits)
       (run-pgs-and-finish w dt iters jidx jrow jj jspan njr ng npts cidx crow cj ccache gmeta)
       (let* ((hp (car hits)) (ai (hitpair-a hp)) (bi (hitpair-b hp)) (m (hitpair-m hp)) (ps (c/manifold-points m))
-             (bs (world-bodies w)) (a (pvec-ref bs ai)) (b (pvec-ref bs bi))
+             (bs (world-flat w)) (a (at bs ai)) (b (at bs bi))
              (k (pair-key ai bi)) (n (c/manifold-normal m)) (u (tangent n)) (v (q/cross n u))
              (mu (f64sqrt (f64* (body-friction a) (body-friction b))))
              (e (fmax (body-restitution a) (body-restitution b)))
@@ -655,12 +660,12 @@
   (def- drift-one ((b Body) (mv f64-vec) (o i64) (dt f64)) -> (r/Result Body str)
     (if (fixed? b) (r/Ok b) (drift-body-v b (center b) mv o dt)))
 
-  ;; Validates and integrates every body from flat mv into the next persistent world body vector.
-  (def- drift-flat ((bs (pvec Body)) (mv f64-vec) (dt f64) (i i64) (n i64) (out (pvec Body))) -> (r/Result (pvec Body) str)
+  ;; Validates and integrates every body from flat mv into the next index-ordered body vector.
+  (def- drift-flat ((bs (vec Body)) (mv f64-vec) (dt f64) (i i64) (n i64) (out (!vec Body))) -> (r/Result (vec Body) str)
     (if (fx= i n) (r/Ok out)
-      (match (drift-one (pvec-ref bs i) mv (fx* i 12) dt)
+      (match (drift-one (at bs i) mv (fx* i 12) dt)
         ((r/Err e) (r/Err e))
-        ((r/Ok b) (drift-flat bs mv dt (fx+ i 1) n (pvec-push out b))))))
+        ((r/Ok b) (drift-flat bs mv dt (fx+ i 1) n (put out i b))))))
 
   ;; Freezes contact metadata, runs zero-alloc in-place PGS, integrates poses, and rebuilds caches.
   (def- run-pgs-and-finish ((w World) (dt f64) (iters i64)
@@ -668,26 +673,26 @@
                             (ng i64) (npts i64)
                             (cidx i32-vec) (crow f64-vec) (cj !f64-vec) (ccache f64-vec) (gmeta i32-vec))
     -> (r/Result World str)
-    (let* ((bs (world-bodies w)) (nb (pvec-len bs)) (g (world-gravity w))
+    (let* ((bs (world-flat w)) (nb (len bs)) (g (world-gravity w))
            ((mv0 !f64-vec) (kick-flat bs 0 nb (f64* (q/v3-x g) dt) (f64* (q/v3-y g) dt) (f64* (q/v3-z g) dt)
                              (f64-vec-make (fx* nb 12) 0.0)))
            (pgs (make-pgsdata jidx jrow cidx crow njr npts iters))
            (out (if (and (fx= njr 0) (fx= npts 0))
                   (make-pgsout mv0 jj cj)
                   (pgs-warm-joints pgs mv0 jj cj 0 0 0))))
-      (match (drift-flat bs (pgsout-mv out) dt 0 nb (pvec-empty))
+      (match (if (fx= nb 0) (r/Ok bs) (drift-flat bs (pgsout-mv out) dt 0 nb (vec-make nb (at bs 0))))
         ((r/Err e) (r/Err e))
         ((r/Ok next)
-         (r/Ok (make-world next (world-joints w) g (world-limits w)
+         (r/Ok (make-world (freeze next 0 (pvec-empty)) (world-joints w) g (world-limits w)
                  (rebuild-cache gmeta crow (pgsout-cj out) ccache 0 ng (map))
-                 (rebuild-jcache jspan jrow (pgsout-jj out) 0 (len (world-joints w)) nil) dt))))))
+                 (rebuild-jcache jspan jrow (pgsout-jj out) 0 (len (world-joints w)) nil) dt next))))))
 
   ;; Large timestep changes cold-start instead of amplifying old constraint impulses.
   (def- warm-ratio ((dt f64) (prev f64)) -> f64
     (if (f64= prev 0.0) 0.0 (let ((r0 (f64/ dt prev))) (if (and (fle 0.5 r0) (fle r0 2.0)) r0 0.0))))
   ;; Collision detection has no side effects and shares the same hard budgets as diagnostics.
   (def- pairs ((w World)) -> (r/Result (list c/Candidate) str)
-    (c/broadphase (broad-items (world-bodies w) 0 (pvec-empty)) (world-limits w)))
+    (c/broadphase (broad-items (world-flat w) 0 (pvec-empty)) (world-limits w)))
   ;; Charge the worst-case row count for each pass, including warm-start, before preparing rows.
   (def- solve-room? ((cs (list c/Candidate)) (w World) (iters i64)) -> bool
     (fx<= (fx+ (fx* 4 (len cs)) (fx* 5 (len (world-joints w)))) (fx/ 33554432 (fx+ iters 1))))
