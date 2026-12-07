@@ -917,6 +917,7 @@
                            (xa-be-x64-emit (list ld-ins 11 5 d-c))
                            (xa-be-x64-emit (list 23 0 11))))))
                     ((equal opstr "v.cmpgt") (xa-be-x64-simd-int-cmpgt ety s2))
+                    ((or (equal opstr "v.min") (equal opstr "v.max")) (xa-be-x64-simd-int-minmax opstr ety s2))
                     (t ;; v.cmpeq int
                      (->> s2
                        (xa-be-x64-emit (list 22 0 11))
@@ -1007,21 +1008,15 @@
       (xa-be-x64-emit (list 97 dx 5 tmp0) s6)
       (xa-be-x64-mov-xloc d0-xloc (cons 'mem-simd tmp0) fr s6))))
 
-;; Lower v.add, v.sub, v.mul, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation.
+;; Lower v.add, v.sub, v.mul, v.min, v.max, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation.
 (def xa-be-x64-emit-v-binop (opstr d0-xloc args valtbl loc-map vmap fr data-map st)
   (let* ((op-a (nth 0 args)) (op-b (nth 1 args))
          (vty (xa-air-v-op-type op-a valtbl)) (vi (xa-be-x64-vec-info vty))
-         (ety (nth 0 vi)) (lanes (nth 1 vi))
-         (opc (cond
-                ((and (equal ety "f64") (fx= lanes 2))
-                 (cond ((equal opstr "v.add") 99) ((equal opstr "v.sub") 194) ((equal opstr "v.mul") 100) (t 0)))
-                ((and (equal ety "i64") (fx= lanes 2))
-                 (cond ((equal opstr "v.add") 192) ((equal opstr "v.sub") 193) (t 0)))
-                ((and (equal ety "i8") (fx= lanes 16))
-                 (cond ((equal opstr "v.add") 179) ((equal opstr "v.cmpeq") 82) ((equal opstr "v.cmpgt") 181) (t 0)))
-                (t 0))))
-    (if (fx> opc 0)
-      (xa-be-x64-emit-xmm-binop-ex opc d0-xloc op-a op-b loc-map vmap fr data-map st (if (equal ety "f64") "f64" "i64") nil t)
+         (ety (nth 0 vi)) (tb (nth 3 vi))
+         (opc (if (fx= tb 16) (xa-be-x64-v-binop-opc-16 opstr ety) nil)))
+    (if (not (null opc))
+      (xa-be-x64-emit-xmm-binop-ex opc d0-xloc op-a op-b loc-map vmap fr data-map st
+        (if (xa-be-x64-v-float-p ety) ety "i64") nil t)
       (xa-be-x64-emit-v-lane-op opstr d0-xloc vty op-a op-b nil loc-map vmap fr data-map st))))
 
 ;; Find an allocated XMM operand, or report that it needs materialization.
@@ -1533,21 +1528,7 @@
        ((equal opstr "v.cmpgt") (cond ((equal ety "i8") 'vpcmpgtb) ((equal ety "i32") 'vpcmpgtd) ((equal ety "f64") 'vcmpgtpd) (t nil)))
        ((equal opstr "v.or") 174)
        (t nil)))
-    ((fx= tb 16)
-     (cond
-       ((equal opstr "v.add")
-        (cond ((equal ety "f64") 99) ((equal ety "f32") 169) ((equal ety "i32") 154)
-              ((equal ety "i64") 192) ((equal ety "i8") 179) (t nil)))
-       ((equal opstr "v.sub")
-        (cond ((equal ety "f64") 194) ((equal ety "i64") 193) (t nil)))
-       ((equal opstr "v.mul")
-        (cond ((equal ety "f64") 100) ((equal ety "f32") 170) (t nil)))
-       ((equal opstr "v.cmpeq") (if (equal ety "i8") 82 nil))
-       ((equal opstr "v.cmpgt") (if (equal ety "i8") 181 nil))
-       ((equal opstr "v.or") 83)
-       ((equal opstr "v.and") 195)
-       ((equal opstr "v.xor") 168)
-       (t nil)))
+    ((fx= tb 16) (xa-be-x64-v-binop-opc-16 opstr ety))
     (t nil)))
 
 ;; Register-resident vector binop: 32-byte forms are 3-operand VEX; 16-byte forms are 2-address SSE, computing
@@ -1566,7 +1547,12 @@
          (ax (xa-be-x64-v-op-xid op-a loc-map vmap fr))
          (bx (xa-be-x64-v-op-xid op-b loc-map vmap fr)))
     (cond
-      ((or (null opc) (fx< dx 0) (fx< ax 0) (fx< bx 0)) nil)
+      ((or (fx< dx 0) (fx< ax 0) (fx< bx 0)) nil)
+      ((and (fx= tb 16) (equal ety "i32") (equal opstr "v.mul"))
+       (xa-be-x64-v-fast-i32-mul dx ax bx fr st))
+      ((and (fx= tb 16) (equal ety "i32") (or (equal opstr "v.min") (equal opstr "v.max")))
+       (xa-be-x64-v-fast-i32-minmax (equal opstr "v.min") dx ax bx fr st))
+      ((null opc) nil)
       ((fx= tb 32)
        (cond
          ((eq opc 'vpcmpgtb) (xa-be-x64-emit (list 46 (xa-be-x64-vpcmpgtb-q64 dx ax bx)) st))
@@ -1577,7 +1563,7 @@
          (t (xa-be-x64-emit (list opc dx ax bx) st))))
       ((fx= dx ax) (xa-be-x64-emit (list opc dx bx) st))
       ((not (fx= dx bx)) (->> st (xa-be-x64-emit (list 152 dx ax)) (xa-be-x64-emit (list opc dx bx))))
-      ((or (equal opstr "v.cmpgt") (equal opstr "v.sub")
+      ((or (equal opstr "v.cmpgt") (equal opstr "v.sub") (equal opstr "v.min") (equal opstr "v.max")
            (and (xa-be-x64-v-float-p ety) (not (or (equal opstr "v.or") (equal opstr "v.and") (equal opstr "v.xor")))))
        nil)
       (t (xa-be-x64-emit (list opc dx ax) st)))))
@@ -1652,25 +1638,7 @@
               (xa-be-x64-emit (list 79 dx 11))
               (xa-be-x64-emit (list 166 dx dx))))
            (t nil))))
-      ((and (fx= tb 16) (equal ety "i8"))
-       (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr)))
-         (if (fx< sg 0)
-           nil
-           (->> st
-             (xa-be-x64-emit (list 1 11 sg))
-             (xa-be-x64-emit (list 31 11 255))
-             (xa-be-x64-emit (list 77 11 11 16843009))
-             (xa-be-x64-emit (list 79 dx 11))
-             (xa-be-x64-emit (list 155 dx dx 0))))))
-      ((and (fx= tb 16) (equal ety "f64"))
-       (let ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr)))
-         (cond
-           ((fx< sx 0) nil)
-           ((fx= sx dx) (xa-be-x64-emit (list 101 dx dx) st))
-           (t (->> st (xa-be-x64-emit (list 152 dx sx)) (xa-be-x64-emit (list 101 dx dx)))))))
-      ((and (fx= tb 16) (equal ety "f32"))
-       (let ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr)))
-         (if (fx< sx 0) nil (xa-be-x64-emit (list 155 dx sx 0) st))))
+      ((fx= tb 16) (xa-be-x64-v-fast-broadcast-16 ety src-op dx loc-map vmap fr st))
       (t nil))))
 
 ;; Register-resident SIMD lowering (the hot path of the runtime vector kernels): vector operands in XMM/YMM
@@ -1698,8 +1666,9 @@
               (opc (cond ((fx= tb 32) (if fl 107 128)) ((fx= tb 16) (if fl 98 151)) (t nil)))
               (ad (if (or (null opc) (fx< sx 0)) nil (xa-be-x64-v-addr (nth 0 rem) (nth 1 rem) loc-map vmap fr st))))
          (if (null ad) nil (xa-be-x64-emit (list opc (nth 0 ad) (nth 1 ad) sx) (nth 2 ad)))))
-      ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.cmpeq")
-           (equal opstr "v.cmpgt") (equal opstr "v.or") (equal opstr "v.and") (equal opstr "v.xor"))
+      ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.min")
+           (equal opstr "v.max") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt") (equal opstr "v.or")
+           (equal opstr "v.and") (equal opstr "v.xor"))
        (xa-be-x64-v-fast-binop opstr args d0-xloc d0-ty valtbl loc-map vmap fr st))
       ((equal opstr "v.fma")
        (xa-be-x64-v-fast-fma args d0-xloc d0-ty loc-map vmap fr st))
@@ -2901,8 +2870,8 @@
                    (rem (if has-ty (cdr args) args))
                    (vty (if has-ty (xa-air-v-op-arg1 (car args)) (xa-air-v-op-type (nth 2 rem) valtbl))))
               (xa-be-x64-emit-v-store vty rem loc-map vmap fr data-map st)))
-           ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.cmpeq")
-                (equal opstr "v.cmpgt"))
+           ((or (equal opstr "v.add") (equal opstr "v.sub") (equal opstr "v.mul") (equal opstr "v.min")
+                (equal opstr "v.max") (equal opstr "v.cmpeq") (equal opstr "v.cmpgt"))
             (xa-be-x64-emit-v-binop opstr d0-xloc args valtbl loc-map vmap fr data-map st))
            ((equal opstr "v.fma")
             (xa-be-x64-emit-v-fma d0-xloc args valtbl loc-map vmap fr data-map st))

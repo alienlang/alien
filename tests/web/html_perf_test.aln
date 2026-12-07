@@ -446,9 +446,80 @@
        (parts-ok-p "builder-empty" (wh/html-sb-finish (wh/html-builder-new)))
        (parts-ok-p "builder" (wh/html-sb-finish (wh/html-sb-text (wh/html-sb-open (wh/html-builder-new) 'b) "x&y")))))
 
+;; ---------------------------------------------------------------------------
+;; Direct documents: html-dx-render against the builder fold on adversarial programs
+;; ---------------------------------------------------------------------------
+
+;; Program code character of tag or attribute code c.
+(def- pc ((c i64)) -> str (wh/html-prog-char c))
+
+;; Direct-program "o" T opening tag t0.
+(def- dx-o ((t0 sym)) -> str (cat "o" (pc (wh/html-prog-tag-code t0))))
+
+;; Direct-program "a" A H plain attribute nm = strs[h].
+(def- dx-a ((nm sym) (h i64)) -> str (cat "a" (pc (wh/html-prog-attr-code nm)) (pc h)))
+
+;; Bytes of direct program prog rendered over one root frame.
+(def- dx-run ((prog str) (strs (vec str)) (kids (vec wh/DxKid))) -> str
+  (wh/safehtml-bytes (wh/html-dx-render prog (wh/html-dx-frame strs kids) 512)))
+
+;; Bytes of the sealed builder fold b.
+(def- fold ((b wh/SafeHtmlBuilder)) -> str (wh/safehtml-bytes (wh/html-sb-finish b)))
+
+;; A frame nested d repeats deep around inner (kid 0 of every outer frame repeats its body once).
+(def- dx-nest-frame ((d i64) (inner wh/DxFrame)) -> wh/DxFrame
+  (if (fx<= d 0) inner (dx-nest-frame (fx- d 1) (wh/html-dx-frame (vec) (vec (wh/DxRep (list inner)))))))
+
+;; d nested "[" 0 repeats around the inline text "x".
+(def- dx-nest-prog ((d i64)) -> str
+  (cat (rep-str "[#" d (strbuf-new (fx* 2 d))) "x#$x" (rep-str "]" d (strbuf-new d))))
+
+;; Bytes of the d-deep nested repeat program over its matching nested frames.
+(def- dx-nest-run ((d i64)) -> str
+  (wh/safehtml-bytes (wh/html-dx-render (dx-nest-prog d) (dx-nest-frame d (wh/html-dx-frame (vec) (vec))) 512)))
+
+;; Embed refusal/acceptance on a pending start tag, out-of-range attribute operands outside a pending tag and the
+;; repeat nesting cap all match the builder fold (or fail closed to the empty document).
+(def- test-dx-adversarial () -> bool
+  (let* ((root (wh/html-sb-finish (wh/html-sb-close (wh/html-sb-open (wh/html-builder-new) 'html))))
+         (frag (wh/html-sb-finish (wh/html-sb-text (wh/html-sb-open (wh/html-builder-new) 'span) "ok")))
+         (br (wh/html-sb-open (wh/html-builder-new) 'br))
+         (div (wh/html-sb-open (wh/html-builder-new) 'div))
+         (p1 (cat (dx-o 'br) "m#" (dx-a 'class 0) "e"))
+         (p2 (cat (dx-o 'div) "m#" (dx-a 'class 0) "s" (pc (wh/html-prog-attr-code 'title)) "#$y" "t$" "c"))
+         (p3 (cat (dx-o 'div) "m#m$" (dx-a 'class 0) "e"))
+         (oob (cat (dx-o 'div) "e" (dx-a 'class 0) "c"))
+         (two (vec "x" "hi")))
+    (and
+      (chk "dx-refused-embed-keeps-pending-br"
+        (and (equal (dx-run p1 (vec "x") (vec (wh/DxDoc root))) "<br class=\"x\">")
+             (equal (fold (wh/html-sb-end-open (wh/html-sb-attr (wh/html-sb-embed br root) 'class "x"))) "<br class=\"x\">")))
+      (chk "dx-accepted-embed-seals-pending-br"
+        (equal (dx-run p1 (vec "x") (vec (wh/DxDoc frag)))
+               (fold (wh/html-sb-end-open (wh/html-sb-attr (wh/html-sb-embed br frag) 'class "x")))))
+      (chk "dx-refused-embed-pending-div"
+        (equal (dx-run p2 two (vec (wh/DxDoc root)))
+               (fold (wh/html-sb-close (wh/html-sb-text (wh/html-sb-attr (wh/html-sb-attr (wh/html-sb-embed div root) 'class "x")
+                                                                         'title "y") "hi")))))
+      (chk "dx-accepted-embed-pending-div"
+        (equal (dx-run p2 two (vec (wh/DxDoc frag)))
+               (fold (wh/html-sb-close (wh/html-sb-text (wh/html-sb-attr (wh/html-sb-attr (wh/html-sb-embed div frag) 'class "x")
+                                                                         'title "y") "hi")))))
+      (chk "dx-refused-then-accepted-embed"
+        (equal (dx-run p3 two (vec (wh/DxDoc root) (wh/DxDoc frag)))
+               (fold (wh/html-sb-end-open (wh/html-sb-attr (wh/html-sb-embed (wh/html-sb-embed div root) frag) 'class "x")))))
+      (chk "dx-close-after-embed-on-void-fails-closed" (equal (dx-run (cat (dx-o 'br) "m#c") (vec) (vec (wh/DxDoc frag))) ""))
+      (chk "dx-close-after-embed-on-pending-div"
+        (equal (dx-run (cat (dx-o 'div) "m#c") (vec) (vec (wh/DxDoc frag))) (fold (wh/html-sb-close (wh/html-sb-embed div frag)))))
+      (chk "dx-oob-attr-outside-pending-tag-fails-closed"
+        (and (equal (dx-run oob (vec) (vec)) "") (equal (fold (wh/html-sb-run (wh/html-builder-new) oob (vec))) "")))
+      (chk "dx-in-range-attr-outside-pending-tag" (equal (dx-run oob (vec "x") (vec)) "<div></div>"))
+      (chk "dx-128-nested-repeats" (equal (dx-nest-run 128) "x"))
+      (chk "dx-140-nested-repeats-fail-closed" (equal (dx-nest-run 140) "")))))
+
 ;; Entry point: 42 when every check passes (any failure raises a FAIL error).
 (def main () -> i64
   (if (and (test-escapers) (test-escaper-words) (test-urls) (test-url-schemes) (test-table) (test-builder-attrs)
-           (test-builder-structure) (test-parts))
+           (test-builder-structure) (test-parts) (test-dx-adversarial))
     42
     1))

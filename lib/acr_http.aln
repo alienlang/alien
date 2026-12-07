@@ -213,10 +213,6 @@
     (match conn
       ((tls/TLSConnection fd _ _ _ _ _ _ _ _ _ _) fd)))
 
-  ;; Extracts an integer option from opts (or default-val when absent or nil).
-  (def- opt-i64 ((val (? i64)) (default-val i64)) -> i64
-    (if (null val) default-val val))
-
   ;; ---------------------------------------------------------------------------
   ;; Response Builders, Wire Serialization & Unified HTTP/HTTPS Chunked/SSE Streaming
   ;; ---------------------------------------------------------------------------
@@ -310,8 +306,11 @@
         ((fx= hlen 0)
          (format-simple-response status-line "" conn-hdr body (len body0) no-body))
         ((and (fx= hlen 1) (has hdrs "content-type"))
-         (let* ((ct (get hdrs "content-type")) (line (canonical-content-type-line ct)))
-           (format-simple-response status-line (if (null line) (cat "content-type: " (sanitize-hdr-str (str ct)) "\r\n") line)
+         (let ((ct (get hdrs "content-type")))
+           (format-simple-response status-line
+             (if-some (line (canonical-content-type-line ct))
+               line
+               (cat "content-type: " (sanitize-hdr-str (str ct)) "\r\n"))
              conn-hdr body (len body0) no-body)))
         (t
          (let* ((keep-cl (or (and head-p (not no-body)) (fx= status 304)))
@@ -332,8 +331,9 @@
 
   ;; Writes an already framed response, checking that no partial write is reported as success.
   (def- write-http-wire ((fd i64) (wire str) (timeout-ms i64)) -> bool !io
-    (let ((nw (net/acr-tcp-write-opt fd wire timeout-ms)))
-      (and (not (null nw)) (fx= nw (len wire)))))
+    (if-some (nw (net/acr-tcp-write-opt fd wire timeout-ms))
+      (fx= nw (len wire))
+      nil))
 
   ;; Serializes and writes a complete non-chunked HTTP/1.1 response from pre-extracted fields.
   (def- write-http-response-parts ((fd i64) (status i64) (hdrs HttpRespHeaders) (body str)
@@ -342,8 +342,9 @@
 
   ;; Serializes and writes a complete non-chunked HTTP/1.1 response to fd in a single write.
   (def- write-http-response ((fd i64) (resp HttpResp) (keep-alive bool) (timeout-ms i64) (head-p bool)) -> bool !io
-    (write-http-response-parts fd (get resp ':status) (get resp ':headers) (get resp ':body)
-      keep-alive timeout-ms head-p))
+    (match resp
+      ((record (:status status) (:headers hdrs) (:body body) &open)
+       (write-http-response-parts fd status hdrs body keep-alive timeout-ms head-p))))
 
   ;; Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3 from pre-extracted fields.
   (def- tls-write-http-response-parts ((conn tls/TLSConnection) (status i64) (hdrs HttpRespHeaders) (body str)
@@ -354,8 +355,9 @@
   ;; Serializes and writes a complete non-chunked HTTP/1.1 response over TLS 1.3, returning updated TLSConnection or nil.
   (def- tls-write-http-response ((conn tls/TLSConnection) (resp HttpResp)
                                  (keep-alive bool) (head-p bool)) -> (? tls/TLSConnection) !io
-    (tls-write-http-response-parts conn (get resp ':status) (get resp ':headers) (get resp ':body)
-      keep-alive head-p))
+    (match resp
+      ((record (:status status) (:headers hdrs) (:body body) &open)
+       (tls-write-http-response-parts conn status hdrs body keep-alive head-p))))
 
   ;; Non-inlinable hook stub rewritten by src/xa_acr_pass.aln to (call.rt (sym rt_acr_pid_alive) p): whether a
   ;; local pid names a live actor, with no monitor, spawn or allocation. Calls (self) so stock -O2 leaf inlining
@@ -491,13 +493,13 @@
   ;; Write one chunk (finish nil) or the terminator (finish t) of HTTPS stream st through its gate, from the
   ;; connection actor or any other actor, returning whether the gate encrypted and sent it.
   (def- tls-gate-call ((st HttpStreamHandle) (wire str) (finish bool)) -> bool (!io !actors)
-    (if (and (has st ':tls-gate) (has st ':tls-sid) (has st ':tls-fd))
+    (if-match
+      (record (:tls-gate gate) (:tls-sid sid) (:tls-fd raw-fd) (:timeout-ms tmo) &open)
+      st
       (let* (((me (pid TlsGateAns)) (self))
-             (sid (get st ':tls-sid))
-             (tmo (get st ':timeout-ms))
              (nonce (sys-time-ns))
-             (res (tls-gate-request (get st ':tls-gate) (TlsGateWrite me sid nonce wire finish) sid nonce
-                    (if (fx> tmo 0) tmo 15000) (get st ':tls-fd))))
+             (res (tls-gate-request gate (TlsGateWrite me sid nonce wire finish) sid nonce
+                    (if (fx> tmo 0) tmo 15000) raw-fd)))
         (eq (at res 0) 'ok))
       nil))
 
@@ -521,71 +523,93 @@
   ;; without writing); its TLS gate grants one stream per request, whose handle any actor may write and end.
   ;; RFC 9112 Section 6.1: an HTTP/1.0 request never gets Transfer-Encoding, so its body streams raw and the
   ;; connection closes to delimit it (:raw), while HTTP/1.1 keeps chunked framing.
-  (def (acr-http-stream-start k u) ((rq HttpStreamReq) (status i64) (headers (? (map k u))))
-                                   -> HttpStreamHandle (!io !actors)
-    (let* ((fd (get rq ':fd))
-           (no-body (or (status-no-body-p status) (equal (get rq ':method) "HEAD")))
-           (raw (and (not no-body) (equal (get rq ':version) "HTTP/1.0")))
-           (ka (if (status-interim-p status) nil (get rq ':keep-alive)))
-           (tmo (get rq ':write-timeout-ms))
-           (hdrs (if (null headers) (map) headers))
-           (ka-eff (and ka (not raw) (not (headers-closes-conn-p hdrs))))
-           (wire (stream-head-wire status hdrs no-body raw ka-eff)))
-      (if (has rq ':tls-conn)
-        (let (((me (pid TlsGateAns)) (self)))
-          (if (and (has rq ':tls-owner) (equal me (get rq ':tls-owner))
-                   (has rq ':tls-gate) (has rq ':tls-epoch))
-            ;; The gate grants one Claim per request epoch and from then on owns the TLS state: a second start,
-            ;; or a later plain response, can never reuse an AEAD nonce whatever this actor's mailbox holds.
-            (let* ((gate (get rq ':tls-gate))
-                   (epoch (get rq ':tls-epoch))
-                   (tls-conn (get rq ':tls-conn))
-                   (raw-fd (tls-conn-fd tls-conn))
-                   (nonce (sys-time-ns))
-                   (res (tls-gate-request gate (TlsGateClaim me epoch nonce tls-conn wire ka-eff) epoch nonce
-                          (if (fx> tmo 0) tmo 15000) raw-fd)))
-              (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok (eq (at res 0) 'ok) ':no-body no-body
-                   ':raw raw ':tls-gate gate ':tls-sid epoch ':tls-fd raw-fd ':tls-starter me))
-            ;; Only the HTTPS connection actor that owns this request (with an unmodified :tls-owner) may start a
-            ;; stream on its TLS state: anything else is refused fail-closed without writing.
-            (map ':fd fd ':keep-alive nil ':timeout-ms tmo ':ok nil ':no-body no-body ':raw nil)))
-        (let* ((nw (net/acr-tcp-write-opt fd wire tmo))
-               (ok (and (not (null nw)) (fx= nw (len wire)))))
-          (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok ':no-body no-body ':raw raw)))))
+  (def (acr-http-stream-start k u) ((rq HttpStreamReq) (status i64) (headers (? (map k u)))) -> HttpStreamHandle (!io !actors)
+    (match rq
+      ((record
+         (:fd fd)
+         (:method method)
+         (:version version)
+         (:keep-alive req-ka)
+         (:write-timeout-ms tmo)
+         &open)
+        (let* ((no-body (or (status-no-body-p status) (equal method "HEAD")))
+               (raw (and (not no-body) (equal version "HTTP/1.0")))
+               (ka (if (status-interim-p status) nil req-ka))
+               (hdrs (if (null headers) (map) headers))
+               (ka-eff (and ka (not raw) (not (headers-closes-conn-p hdrs))))
+               (wire (stream-head-wire status hdrs no-body raw ka-eff)))
+          (match rq
+            ((record
+               (:tls-conn tls-conn)
+               (:tls-owner owner)
+               (:tls-gate gate)
+               (:tls-epoch epoch)
+               &open)
+              (let (((me (pid TlsGateAns)) (self)))
+                (if (equal me owner)
+                  ;; The gate grants one Claim per request epoch and from then on owns the TLS state: a second start,
+                  ;; or a later plain response, can never reuse an AEAD nonce whatever this actor's mailbox holds.
+                  (let* ((raw-fd (tls-conn-fd tls-conn))
+                         (nonce (sys-time-ns))
+                         (res (tls-gate-request gate (TlsGateClaim me epoch nonce tls-conn wire ka-eff) epoch nonce
+                                (if (fx> tmo 0) tmo 15000) raw-fd)))
+                    (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok (eq (at res 0) 'ok) ':no-body no-body
+                         ':raw raw ':tls-gate gate ':tls-sid epoch ':tls-fd raw-fd ':tls-starter me))
+                  ;; Only the HTTPS connection actor that owns this request (with an unmodified :tls-owner) may start a
+                  ;; stream on its TLS state: anything else is refused fail-closed without writing.
+                  (map ':fd fd ':keep-alive nil ':timeout-ms tmo ':ok nil ':no-body no-body ':raw nil))))
+            ((record (:tls-conn _) &open)
+             (map ':fd fd ':keep-alive nil ':timeout-ms tmo ':ok nil ':no-body no-body ':raw nil))
+            (_
+              (let ((ok
+                      (if-some (nw (net/acr-tcp-write-opt fd wire tmo))
+                        (fx= nw (len wire))
+                        nil)))
+                (map ':fd fd ':keep-alive ka-eff ':timeout-ms tmo ':ok ok ':no-body no-body ':raw raw))))))))
 
   ;; Writes one HTTP/1.1 chunked transfer-encoding frame (raw bytes for an HTTP/1.0 :raw stream) to stream
   ;; handle st (HTTP or HTTPS), returning t on success.
   (def acr-http-stream-chunk ((st HttpStreamHandle) (data str)) -> bool (!io !actors)
-    (if (not (get st ':ok))
-      nil
-      (let ((n (len data)))
-        (if (or (get st ':no-body) (fx= n 0))
-          t
-          (let ((tmo (get st ':timeout-ms))
-                (frame (if (get st ':raw) data (cat (int-to-hex n) "\r\n" data "\r\n"))))
-            (if (has st ':tls-gate)
-              (tls-gate-call st frame nil)
-              (let* ((fd (get st ':fd))
-                     (nw (net/acr-tcp-write-opt fd frame tmo)))
-                (and (not (null nw)) (fx= nw (len frame))))))))))
+    (match st
+      ((record
+         (:ok ok)
+         (:no-body no-body)
+         (:fd fd)
+         (:timeout-ms tmo)
+         (:raw raw)
+         (:tls-gate :opt gate)
+         &open)
+        (cond
+          ((not ok) nil)
+          ((or no-body (fx= (len data) 0)) t)
+          (t
+           (let ((frame (if raw data (cat (int-to-hex (len data)) "\r\n" data "\r\n"))))
+             (if-some (_g gate)
+               (tls-gate-call st frame nil)
+               (if-some (nw (net/acr-tcp-write-opt fd frame tmo))
+                 (fx= nw (len frame))
+                 nil))))))))
 
   ;; Finish a chunked stream (no terminator on header-only or HTTP/1.0 :raw responses, whose close ends the body),
   ;; returning a streamed completion marker record handlers can return directly; HTTPS final state stays at the gate.
   (def acr-http-stream-end ((st HttpStreamHandle)) -> HttpStreamDone (!io !actors)
-    (cond
-      ((not (get st ':ok))
-       (map ':streamed t ':keep-alive nil ':ok nil))
-      ((has st ':tls-gate)
-       (let ((ok (tls-gate-call st (if (or (get st ':no-body) (get st ':raw)) "" "0\r\n\r\n") t)))
-         (map ':streamed t ':keep-alive (and ok (get st ':keep-alive)) ':ok ok)))
-      ((or (get st ':no-body) (get st ':raw))
-       (map ':streamed t ':keep-alive (get st ':keep-alive) ':ok t))
-      (t
-       (let* ((fd (get st ':fd))
-              (tmo (get st ':timeout-ms))
-              (nw (net/acr-tcp-write-opt fd "0\r\n\r\n" tmo))
-              (ok (and (not (null nw)) (fx= nw 5))))
-         (map ':streamed t ':keep-alive (and ok (get st ':keep-alive)) ':ok ok)))))
+    (match st
+      ((record (:ok ok) (:keep-alive ka) (:no-body no-body) (:raw raw) (:fd fd) (:timeout-ms tmo)
+               (:tls-gate :opt gate) &open)
+        (cond
+          ((not ok)
+           (map ':streamed t ':keep-alive nil ':ok nil))
+          ((not (null gate))
+           (let ((wrote-ok (tls-gate-call st (if (or no-body raw) "" "0\r\n\r\n") t)))
+             (map ':streamed t ':keep-alive (and wrote-ok ka) ':ok wrote-ok)))
+          ((or no-body raw)
+           (map ':streamed t ':keep-alive ka ':ok t))
+          (t
+           (let ((wrote-ok
+                   (if-some (nw (net/acr-tcp-write-opt fd "0\r\n\r\n" tmo))
+                     (fx= nw 5)
+                     nil)))
+             (map ':streamed t ':keep-alive (and wrote-ok ka) ':ok wrote-ok)))))))
 
   ;; Drops Content-Length, Transfer-Encoding and every Connection header variant from handler headers
   ;; hdrs, so a send-file response emits one canonical Connection value across plain TCP and HTTPS.
@@ -607,14 +631,47 @@
       (let ((k0 (car keys)))
         (copy-str-headers hdrs (cdr keys) (put acc (str k0) (str (get hdrs k0)))))))
 
+  ;; Read path into a buffered HTTP response for HTTPS or fd-less requests, turning any read failure into 404.
+  (def- (send-file-read-fallback k u) ((status i64) (hdrs (map k u)) (closes bool) (path str))
+                                      -> HttpHandlerOut (!fs-ro !try)
+    (let ((rd (xa-try (lambda () -> str (read-file path))))
+          (hdrs-tls (copy-str-headers hdrs (map-keys hdrs)
+                      (if closes (map "connection" "close") (map)))))
+      (if (and (vecp rd) (eq (at rd 0) 'ok) (stringp (at rd 1)))
+        (acr-http-response status hdrs-tls (at rd 1))
+        (acr-http-text 404 "Not Found"))))
+
+  ;; Zero-copy send-file path for plain TCP: writes headers and file bytes directly to fd.
+  (def- (send-file-zero-copy k u) ((fd i64) (method str) (req-ka bool) (tmo i64)
+                                   (status i64) (hdrs (map k u)) (closes bool) (path str) (size i64))
+                                  -> HttpHandlerOut (!io !fs-ro !actors)
+    (let* ((bodyless (or (status-no-body-p status) (equal method "HEAD")))
+           (ka (if (status-interim-p status) nil req-ka))
+           (ka-eff (and ka (not closes)))
+           (ft (format-headers-tracked hdrs (map-keys hdrs) (list (format-status-line status))
+                 nil nil nil nil t t))
+           (h1 (at ft 0))
+           (h2 (if (status-no-body-p status) h1 (cons (cat "content-length: " (str size) "\r\n") h1)))
+           (h3 (cons (if ka-eff "connection: keep-alive\r\n" "connection: close\r\n") h2))
+           (wire (bytes-concat (reverse (cons "\r\n" h3))))
+           (body-cnt (if bodyless 0 size)))
+      (if (> (+ body-cnt (len wire)) 1152921504606846975)
+        (acr-http-text 500 "Internal Server Error")
+        (if-some (nw (net/acr-net-sendfile-status fd wire path 0 body-cnt tmo))
+          (if (fx< nw 0)
+            ;; Nothing was written: the file vanished, became unreadable, or shrank, so answer 404.
+            (acr-http-text 404 "Not Found")
+            (let ((ok (fx= nw (fx+ (len wire) body-cnt))))
+              (map ':streamed t ':keep-alive (and ok ka-eff) ':ok ok)))
+          (map ':streamed t ':keep-alive nil ':ok nil)))))
+
   ;; Serves regular file path as a complete response from inside a handler. Handler Content-Length,
   ;; Transfer-Encoding and Connection entries are normalized (one canonical Connection: close is emitted
   ;; if closing), on both transports. Over plain TCP (including HEAD/304) the runtime reopens path
   ;; non-blocking and validates regular-file mode & size before writing headers + zero-copy body; over
   ;; HTTPS the fallback catches open/read failures cleanly as 404. A missing, unreadable, or non-regular
   ;; path (directory, FIFO, socket, device) yields a 404 response; a size beyond the fixnum range yields 500.
-  (def (acr-http-send-file k u) ((rq HttpSendFileReq) (status i64) (headers (? (map k u))) (path str))
-                                -> HttpHandlerOut (!io !actors !fs-ro !try)
+  (def (acr-http-send-file k u) ((rq HttpSendFileReq) (status i64) (headers (? (map k u))) (path str)) -> HttpHandlerOut (!io !actors !fs-ro !try)
     (let* ((st (sys-stat path))
            (hdrs0 (if (null headers) (map) headers))
            (closes (headers-closes-conn-p hdrs0))
@@ -622,35 +679,19 @@
       (cond
         ((or (null st) (not (fx= (fxand (nth 2 st) 61440) 32768))) (acr-http-text 404 "Not Found"))
         ((> (car st) 1152921504606846975) (acr-http-text 500 "Internal Server Error"))
-        ((or (has rq ':tls-conn) (not (has rq ':fd)))
-         (let ((rd (xa-try (lambda () -> str (read-file path))))
-               (hdrs-tls (copy-str-headers hdrs (map-keys hdrs)
-                           (if closes (map "connection" "close") (map)))))
-           (if (and (vecp rd) (eq (at rd 0) 'ok) (stringp (at rd 1)))
-             (acr-http-response status hdrs-tls (at rd 1))
-             (acr-http-text 404 "Not Found"))))
         (t
-         (let* ((size (car st))
-                (fd (get rq ':fd))
-                (bodyless (or (status-no-body-p status) (equal (get rq ':method) "HEAD")))
-                (ka (if (and (has rq ':keep-alive) (not (status-interim-p status))) (get rq ':keep-alive) nil))
-                (tmo (if (has rq ':write-timeout-ms) (get rq ':write-timeout-ms) 15000))
-                (ka-eff (and ka (not closes)))
-                (ft (format-headers-tracked hdrs (map-keys hdrs) (list (format-status-line status))
-                      nil nil nil nil t t))
-                (h1 (at ft 0))
-                (h2 (if (status-no-body-p status) h1 (cons (cat "content-length: " (str size) "\r\n") h1)))
-                (h3 (cons (if ka-eff "connection: keep-alive\r\n" "connection: close\r\n") h2))
-                (wire (bytes-concat (reverse (cons "\r\n" h3))))
-                (body-cnt (if bodyless 0 size)))
-           (if (> (+ body-cnt (len wire)) 1152921504606846975)
-             (acr-http-text 500 "Internal Server Error")
-             (let ((nw (net/acr-net-sendfile-status fd wire path 0 body-cnt tmo)))
-               (if (and (not (null nw)) (fx< nw 0))
-                 ;; Nothing was written: the file vanished, became unreadable, or shrank, so answer 404.
-                 (acr-http-text 404 "Not Found")
-                 (let ((ok (and (not (null nw)) (fx= nw (fx+ (len wire) body-cnt)))))
-                   (map ':streamed t ':keep-alive (and ok ka-eff) ':ok ok))))))))))
+         (match rq
+           ((record (:tls-conn _) &open)
+            (send-file-read-fallback status hdrs closes path))
+           ((record
+              (:fd fd)
+              (:method method)
+              (:keep-alive :opt req-ka nil)
+              (:write-timeout-ms :opt tmo 15000)
+              &open)
+             (send-file-zero-copy fd method req-ka tmo status hdrs closes path (car st)))
+           (_
+            (send-file-read-fallback status hdrs closes path)))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Route Dispatcher (Exact & Prefix Matching)
@@ -691,7 +732,7 @@
       (let* ((r (car routes)) (method (Route-method r)) (path (Route-path r)))
         (if (or (Route-prefix r) (equal method "*"))
           (index-routes (cdr routes) (fx+ rank 1) exact (cons rank dynamic))
-          (let* ((old (get exact method)) (paths (if (null old) (map) old)))
+          (let ((paths (if-some (old (get exact method)) old (map))))
             (index-routes (cdr routes) (fx+ rank 1)
               (if (has paths path) exact (put exact method (put paths path rank))) dynamic))))))
 
@@ -707,22 +748,29 @@
           (route-dispatch-loop routes (cdr dynamic) req method path exact)))))
 
   ;; Builds a typed handler with constant-time exact lookup and declaration-order fallback.
-  (def (acr-http-router-typed !e) ((routes (list (Route !e))))
-                                  -> (fn (HttpReq) HttpHandlerOut !e) (!io !actors !e)
+  (def (acr-http-router-typed !e) ((routes (list (Route !e)))) -> (fn (HttpReq) HttpHandlerOut !e) (!io !actors !e)
     (if (and (not (null routes)) (null (cdr routes)) (not (Route-prefix (car routes))))
       ;; A one-entry exact table needs no hashing or route index indirection; its wildcard test is decided once.
       (let* ((r (car routes)) (method (Route-method r)) (path (Route-path r)) (action (Route-handler r))
              (any-method (equal method "*")))
         (lambda ((req HttpReq)) -> HttpHandlerOut
-          (if (and (or any-method (equal method (get req ':method))) (equal path (get req ':path)))
-            (funcall action req)
-            (acr-http-text 404 "Not Found"))))
-      (let* ((table (index-routes routes 0 (map) nil)) (exact (car table)) (dynamic (cdr table))
+          (match req
+            ((record (:method m) (:path p) &open)
+             (if (and (or any-method (equal method m)) (equal path p))
+               (funcall action req)
+               (acr-http-text 404 "Not Found"))))))
+      (let* ((table (index-routes routes 0 (map) nil))
+             (exact (car table))
+             (dynamic (cdr table))
              ((entries (vec (Route !e))) (apply vec routes)))
         (lambda ((req HttpReq)) -> HttpHandlerOut
-          (let* ((method (get req ':method)) (path (get req ':path))
-                 (by-path (get exact method)) (hit (if (null by-path) nil (get by-path path))))
-            (route-dispatch-loop entries dynamic req method path hit))))))
+          (match req
+            ((record (:method method) (:path path) &open)
+              (let ((hit
+                      (if-some (by-path (get exact method))
+                        (get by-path path)
+                        nil)))
+                (route-dispatch-loop entries dynamic req method path hit))))))))
 
   ;; Route table built from a legacy untyped route list: its handlers publish no effects, so the
   ;; table is instantiated at !dyn and only the legacy adapter below pays for dynamic dispatch.
@@ -905,9 +953,9 @@
         ((null chunk) 'timeout)
         ((fx= (len chunk) 0) 'eof)
         ((and (fx> rem-reqs 1) (not (null req)) (equal chunk wire))
-         (let ((next (serve-keep-alive fd handler req head-p wr-tmo cache)))
-           (if (null next) 'done
-             (conn-serve-repeated fd handler cfg (fx- rem-reqs 1) wire rr head-p want rd-tmo wr-tmo next))))
+         (if-some (next (serve-keep-alive fd handler req head-p wr-tmo cache))
+           (conn-serve-repeated fd handler cfg (fx- rem-reqs 1) wire rr head-p want rd-tmo wr-tmo next)
+           'done))
         (t (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache rr)))))
 
   ;; Serves sequential requests, retaining an unread pipeline suffix via its cursor. prev is the previous parse
@@ -916,38 +964,38 @@
                                 (cfg HttpCfg) (rem-reqs i64) (cache WireCache) (prev TcpReq)) -> sym (!io !actors !e)
     (if (fx<= rem-reqs 0)
       'max-requests
-      (let* ((rr (read-http-request-from fd buf start (get cfg ':read-timeout-ms) (get cfg ':max-header-bytes)
-                   (get cfg ':max-body-bytes) (get cfg ':write-timeout-ms) prev))
-             (req0 (at rr 2)))
-        (if (or (not (eq (at rr 0) 'ok)) (null req0))
-          (let ((tag (at rr 0))
-                (wr-tmo (get cfg ':write-timeout-ms)))
-            (cond
-              ((eq tag 'too-large)
-               (write-http-response fd (acr-http-text 431 "Request Header Fields Too Large") nil wr-tmo nil))
-              ((eq tag 'body-too-large)
-               (write-http-response fd (acr-http-text 413 "Content Too Large") nil wr-tmo nil))
-              ((eq tag 'bad-request)
-               (write-http-response fd (acr-http-text 400 "Bad Request") nil wr-tmo nil))
-              (t nil))
-            tag)
-          (let* ((next-buf (at rr 3))
-                 (next-start (at rr 4))
-                 (req-ka (get req0 ':keep-alive))
-                 (ka (and req-ka (fx> rem-reqs 1)))
-                 (req (if (eq req-ka ka) req0 (put req0 ':keep-alive ka)))
-                 (wr-tmo (get cfg ':write-timeout-ms))
-                 (head-p (equal (get req ':method) "HEAD")))
-            (if (not ka)
-              (progn (serve-tcp-request fd handler req nil head-p wr-tmo) 'done)
-              (let ((next (serve-keep-alive fd handler req head-p wr-tmo cache)))
-                (cond
-                  ((null next) 'done)
-                  ((at rr 5)
-                   (let ((lim (fx+ (get cfg ':max-header-bytes) 4)))
-                     (conn-serve-repeated fd handler cfg (fx- rem-reqs 1) next-buf rr head-p
-                       (if (fx< lim 4096) lim 4096) (get cfg ':read-timeout-ms) wr-tmo next)))
-                  (t (conn-serve-loop fd next-buf next-start handler cfg (fx- rem-reqs 1) next rr))))))))))
+      (match cfg
+        ((record (:read-timeout-ms rd-tmo) (:write-timeout-ms wr-tmo)
+                 (:max-header-bytes max-hdr) (:max-body-bytes max-body) &open)
+         (let* ((rr (read-http-request-from fd buf start rd-tmo max-hdr max-body wr-tmo prev))
+                (req0 (at rr 2)))
+           (if (or (not (eq (at rr 0) 'ok)) (null req0))
+             (let ((tag (at rr 0)))
+               (cond
+                 ((eq tag 'too-large)
+                  (write-http-response fd (acr-http-text 431 "Request Header Fields Too Large") nil wr-tmo nil))
+                 ((eq tag 'body-too-large)
+                  (write-http-response fd (acr-http-text 413 "Content Too Large") nil wr-tmo nil))
+                 ((eq tag 'bad-request)
+                  (write-http-response fd (acr-http-text 400 "Bad Request") nil wr-tmo nil))
+                 (t nil))
+               tag)
+             (match req0
+               ((record (:keep-alive req-ka) (:method method) &open)
+                (let* ((next-buf (at rr 3))
+                       (next-start (at rr 4))
+                       (ka (and req-ka (fx> rem-reqs 1)))
+                       (req (if (eq req-ka ka) req0 (put req0 ':keep-alive ka)))
+                       (head-p (equal method "HEAD")))
+                  (if (not ka)
+                    (progn (serve-tcp-request fd handler req nil head-p wr-tmo) 'done)
+                    (if-some (next (serve-keep-alive fd handler req head-p wr-tmo cache))
+                      (if (at rr 5)
+                        (let ((lim (fx+ max-hdr 4)))
+                          (conn-serve-repeated fd handler cfg (fx- rem-reqs 1) next-buf rr head-p
+                            (if (fx< lim 4096) lim 4096) rd-tmo wr-tmo next))
+                        (conn-serve-loop fd next-buf next-start handler cfg (fx- rem-reqs 1) next rr))
+                      'done)))))))))))
 
   ;; RFC 9112 9.6: closing a socket that still holds unread input makes the kernel reset the connection, which drops
   ;; response bytes still queued for the client. Wait up to first-ms for input (0 only takes what is pending); once
@@ -998,24 +1046,22 @@
       (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
         (if (fx<= rem-ms 0)
           nil
-          (let ((got (recv-timeout rem-ms)))
-            (if (null got)
-              nil
-              (let ((msg (cdr got)))
-                (cond
-                  ((and (pairp msg) (eq (car msg) 'down))
-                   (let ((cpid (nth 1 msg)))
-                     (reaper-await-downs
-                       (if (and (pidp cpid) (has active cpid)) (del active cpid) active)
-                       deadline-ns)))
-                  ((and (numberp msg) (not (f64p msg)))
-                   (net/acr-tcp-close msg)
-                   (reaper-await-downs active deadline-ns))
-                  ((and (pairp msg) (eq (car msg) 'accept))
-                   (net/acr-tcp-close (nth 1 msg))
-                   (reaper-await-downs active deadline-ns))
-                  (t
-                   (reaper-await-downs active deadline-ns))))))))))
+          (when-some (got (recv-timeout rem-ms))
+            (let ((msg (cdr got)))
+              (cond
+                ((and (pairp msg) (eq (car msg) 'down))
+                 (let ((cpid (nth 1 msg)))
+                   (reaper-await-downs
+                     (if (and (pidp cpid) (has active cpid)) (del active cpid) active)
+                     deadline-ns)))
+                ((and (numberp msg) (not (f64p msg)))
+                 (net/acr-tcp-close msg)
+                 (reaper-await-downs active deadline-ns))
+                ((and (pairp msg) (eq (car msg) 'accept))
+                 (net/acr-tcp-close (nth 1 msg))
+                 (reaper-await-downs active deadline-ns))
+                (t
+                 (reaper-await-downs active deadline-ns)))))))))
 
   ;; Ends a reaper drain: in their original order, every request set aside while draining is re-queued, except
   ;; that a concurrent stop's own drain request is answered at once (this drain has just covered it).
@@ -1125,15 +1171,15 @@
   ;; once its listener is closed: every fd it accepted has then been handed over, so it reports (drained self) to
   ;; the reaper behind its last fd and parks, and the supervisor's stop never kills it while it holds a socket.
   (def- accept-loop-actor ((lfd i64) (reaper (pid HttpReaperMsg)) (poll-ms i64)) -> sym (!io !actors)
-    (let ((cfd (net/acr-tcp-accept-opt lfd poll-ms)))
-      (cond
-        ((not (null cfd))
-         (send reaper cfd)
-         (accept-loop-actor lfd reaper poll-ms))
-        ((listener-closed-p lfd)
-         (send reaper (cons 'drained (cons (self) nil)))
-         (acceptor-park))
-        (t (accept-loop-actor lfd reaper poll-ms)))))
+    (if-some (cfd (net/acr-tcp-accept-opt lfd poll-ms))
+      (progn
+        (send reaper cfd)
+        (accept-loop-actor lfd reaper poll-ms))
+      (if (listener-closed-p lfd)
+        (progn
+          (send reaper (cons 'drained (cons (self) nil)))
+          (acceptor-park))
+        (accept-loop-actor lfd reaper poll-ms))))
 
   ;; Closes every listener acquired by this server, including partial groups on bind failure.
   (def- close-http-listeners ((listeners (list i64))) -> bool !io
@@ -1146,10 +1192,9 @@
   (def- bind-http-listeners ((port i64) (remaining i64) (listeners (list i64))) -> (list i64) !io
     (if (fx<= remaining 0)
       (reverse listeners)
-      (let ((lp (net/acr-tcp-listen-reuseport-opt port)))
-        (if (null lp)
-          (progn (close-http-listeners listeners) nil)
-          (bind-http-listeners port (fx- remaining 1) (cons (car lp) listeners))))))
+      (if-some (lp (net/acr-tcp-listen-reuseport-opt port))
+        (bind-http-listeners port (fx- remaining 1) (cons (car lp) listeners))
+        (progn (close-http-listeners listeners) nil))))
 
   ;; Repeats a shared listener for concurrent accept actors without binding the port again.
   (def- http-shared-listeners ((fd i64) (n i64)) -> (list i64)
@@ -1167,51 +1212,59 @@
 
   ;; Build an HttpCfg record from optional startup options.
   (def- build-http-cfg ((opts (? HttpStartOpts))) -> HttpCfg
-    (if (null opts)
-      (map ':read-timeout-ms 15000 ':write-timeout-ms 15000 ':max-header-bytes 65536
-           ':max-body-bytes 16777216 ':max-keep-alive-requests 1000)
-      (map ':read-timeout-ms (opt-i64 (get opts ':read-timeout-ms) 15000)
-           ':write-timeout-ms (opt-i64 (get opts ':write-timeout-ms) 15000)
-           ':max-header-bytes (opt-i64 (get opts ':max-header-bytes) 65536)
-           ':max-body-bytes (opt-i64 (get opts ':max-body-bytes) 16777216)
-           ':max-keep-alive-requests (opt-i64 (get opts ':max-keep-alive-requests) 1000))))
+    (match opts
+      (nil
+       (map ':read-timeout-ms 15000 ':write-timeout-ms 15000 ':max-header-bytes 65536
+            ':max-body-bytes 16777216 ':max-keep-alive-requests 1000))
+      ((record (:read-timeout-ms :opt rd 15000)
+               (:write-timeout-ms :opt wr 15000)
+               (:max-header-bytes :opt mh 65536)
+               (:max-body-bytes :opt mb 16777216)
+               (:max-keep-alive-requests :opt mk 1000)
+               &open)
+       (map ':read-timeout-ms rd ':write-timeout-ms wr ':max-header-bytes mh
+            ':max-body-bytes mb ':max-keep-alive-requests mk))))
 
   ;; Acquires all listeners before starting actors, returning nil if any bind fails.
   (def- (http-start-impl v !e) ((port i64) (handler (fn (HttpReq) (map sym v) !e))
                                 (opts (? HttpStartOpts))
                                 (n i64) (reuseport bool)) -> (? HttpServerHandle) (!io !actors !e)
-    (let ((lp (if reuseport (net/acr-tcp-listen-reuseport-opt port) (net/acr-tcp-listen-opt port))))
-      (if (null lp)
-        nil
-        (let* ((lfd (car lp))
-               (bound-port (cdr lp))
-               (listeners (if reuseport
-                            (bind-http-listeners (if (fx< port 0) (fx- 0 bound-port) bound-port)
-                              (fx- n 1) (list lfd))
-                            (list lfd)))
-               (accept-listeners (if reuseport listeners (http-shared-listeners lfd n))))
-          (if (null listeners) nil
-            (let* ((cfg (build-http-cfg opts))
-                   (poll-ms (if (null opts) 200 (opt-i64 (get opts ':accept-poll-ms) 200)))
-                   ((reaper (pid HttpReaperMsg))
-                    (spawn (lambda () (conn-reaper-loop handler cfg (self) (map) nil)) nil))
-                   (specs (http-listener-specs accept-listeners reaper poll-ms 0))
-                   (sup-pid (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
-                   (handle (map ':lfd lfd ':listeners listeners ':port bound-port ':sup sup-pid ':reaper reaper
-                                ':acceptors (len accept-listeners))))
-              (recv-match
-                ((list 'sup-ready p _) :when (equal p sup-pid) handle)
-                ((:after 5000) (progn (acr-http-stop handle) nil)))))))))
+    (when-some
+      (lp (if reuseport (net/acr-tcp-listen-reuseport-opt port) (net/acr-tcp-listen-opt port)))
+      (let* ((lfd (car lp))
+             (bound-port (cdr lp))
+             (listeners (if reuseport
+                          (bind-http-listeners (if (fx< port 0) (fx- 0 bound-port) bound-port)
+                            (fx- n 1) (list lfd))
+                          (list lfd)))
+             (accept-listeners (if reuseport listeners (http-shared-listeners lfd n))))
+        (if (null listeners)
+          nil
+          (let* ((cfg (build-http-cfg opts))
+                 (poll-ms
+                   (if-match (record (:accept-poll-ms :opt p 200) &open) opts
+                     p
+                     200))
+                 ((reaper (pid HttpReaperMsg))
+                  (spawn (lambda () (conn-reaper-loop handler cfg (self) (map) nil)) nil))
+                 (specs (http-listener-specs accept-listeners reaper poll-ms 0))
+                 (sup-pid (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
+                 (handle (map ':lfd lfd ':listeners listeners ':port bound-port ':sup sup-pid ':reaper reaper
+                              ':acceptors (len accept-listeners))))
+            (recv-match
+              ((list 'sup-ready p _) :when (equal p sup-pid) handle)
+              ((:after 5000) (progn (acr-http-stop handle) nil))))))))
 
   ;; Starts an exclusive HTTP server with concurrent acceptors sharing one listener by default.
   ;; :reuseport t explicitly permits kernel port sharing; :acceptors sets the count (1..16).
   (def (acr-http-start v !e) ((port i64) (handler (fn (HttpReq) (map sym v) !e))
                               (opts (? HttpStartOpts))) -> (? HttpServerHandle)
                              (!io !actors !e)
-    (let* ((def-n (if (fx< port 0) 1 4))
-           (n (if (null opts) def-n (opt-i64 (get opts ':acceptors) def-n)))
-           (reuseport (and (not (null opts)) (has opts ':reuseport) (get opts ':reuseport))))
-      (http-start-impl port handler opts (if (fx< n 1) 1 (if (fx> n 16) 16 n)) reuseport)))
+    (let ((def-n (if (fx< port 0) 1 4)))
+      (match opts
+        (nil (http-start-impl port handler opts def-n nil))
+        ((record (:acceptors :opt n def-n) (:reuseport :opt reuseport nil) &open)
+         (http-start-impl port handler opts (if (fx< n 1) 1 (if (fx> n 16) 16 n)) reuseport)))))
 
   ;; Starts a green-actor HTTP/1.1 server on port with default options, returning a server handle record.
   (def (acr-http-listen v !e) ((port i64) (handler (fn (HttpReq) (map sym v) !e))) -> (? HttpServerHandle)
@@ -1225,9 +1278,9 @@
 
   ;; Returns the bound TCP port number of a running HTTP server handle.
   (def acr-http-port ((handle (? HttpServerHandle))) -> i64
-    (if (null handle)
-      (error "acr-http-port: nil server handle")
-      (get handle ':port)))
+    (match handle
+      (nil (error "acr-http-port: nil server handle"))
+      ((record (:port port) &open) port)))
 
   ;; Consumes one queued (tag from) acknowledgement if present so stop leaves no stale replies in the caller mailbox.
   (def- (stop-drain-reply p) ((tag sym) (from p)) -> bool !actors
@@ -1239,33 +1292,36 @@
 
   ;; Drain accepts before shutdown, then monitor both children so concurrent or repeated stops do not wait on timeouts.
   (def acr-http-stop ((handle (? HttpServerHandle))) -> bool (!io !actors)
-    (if (null handle)
-      nil
-      (let* ((sup-pid (get handle ':sup))
-             (lfd (get handle ':lfd))
-             (reaper (get handle ':reaper))
-             ((me (pid sup/SupNotice)) (self)))
-        (monitor reaper)
-        (send reaper (cons 'drain (cons (if (has handle ':acceptors) (get handle ':acceptors) 1) (cons me nil))))
-        (if (has handle ':listeners)
-          (close-http-listeners (get handle ':listeners))
-          (net/acr-tcp-close lfd))
-        (let ((reaper-dead (recv-match
-                             ((list 'reaper-drained p) :when (equal p reaper) nil)
-                             ((list 'down p _) :when (equal p reaper) t)
-                             ((:after 5000) nil))))
-          (monitor sup-pid)
-          (send sup-pid (cons 'stop (cons me nil)))
-          (stop-await-down sup-pid)
-          (stop-drain-reply 'sup-stopped sup-pid)
-          (if reaper-dead
-            nil
-            (progn
-              (send reaper (cons 'stop (cons me nil)))
-              (stop-await-down reaper)
-              (stop-drain-reply 'reaper-stopped reaper)))
-          (stop-drain-reply 'reaper-drained reaper)
-          t))))
+    (match handle
+      (nil nil)
+      ((record
+         (:sup sup-pid)
+         (:lfd lfd)
+         (:reaper reaper)
+         (:acceptors :opt acceptors 1)
+         &open)
+        (let (((me (pid sup/SupNotice)) (self)))
+          (monitor reaper)
+          (send reaper (cons 'drain (cons acceptors (cons me nil))))
+          (if-match (record (:listeners ls) &open) handle
+            (close-http-listeners ls)
+            (net/acr-tcp-close lfd))
+          (let ((reaper-dead (recv-match
+                               ((list 'reaper-drained p) :when (equal p reaper) nil)
+                               ((list 'down p _) :when (equal p reaper) t)
+                               ((:after 5000) nil))))
+            (monitor sup-pid)
+            (send sup-pid (cons 'stop (cons me nil)))
+            (stop-await-down sup-pid)
+            (stop-drain-reply 'sup-stopped sup-pid)
+            (if reaper-dead
+              nil
+              (progn
+                (send reaper (cons 'stop (cons me nil)))
+                (stop-await-down reaper)
+                (stop-drain-reply 'reaper-stopped reaper)))
+            (stop-drain-reply 'reaper-drained reaper)
+            t)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Unified HTTPS (TLS 1.3) Server (Reusing Routing, Sanitization, Keep-Alive & SSE)
@@ -1299,74 +1355,70 @@
               ((eq tag 'bad-request)
                (tls-write-http-response c1 (acr-http-text 400 "Bad Request") nil nil))
               (t c1)))
-          (let* (((me (pid TlsGateAns)) (self))
-                 (gate (if (null gate0) (tls-gate-spawn me) gate0))
-                 (next-buf (at rr 3))
-                 (ka (and (get req0 ':keep-alive) (fx> rem-reqs 1)))
-                 (req (https-bind-req req0 ka me gate epoch))
-                 (head-p (equal (get req ':method) "HEAD"))
-                 (resp (handler req))
-                 (tmo (get cfg ':write-timeout-ms))
-                 (nonce (sys-time-ns))
-                 ;; Asked of the gate after every handler outcome, never of this actor's own mailbox.
-                 (closed (tls-gate-request gate (TlsGateClose me epoch nonce) epoch nonce
-                           (if (fx> tmo 0) tmo 15000) (tls-conn-fd c1)))
-                 (outcome (at closed 0)))
-            (cond
-              ((eq outcome 'done)
-               (let ((cf (at closed 1)))
-                 (cond
-                   ((null cf) nil)
-                   ((and ka (at closed 2) (mapp resp)
-                         (has resp ':streamed) (not (null (get resp ':streamed)))
-                         (has resp ':keep-alive) (not (null (get resp ':keep-alive))))
-                    (https-conn-serve-loop cf next-buf handler cfg (fx- rem-reqs 1) gate (fx+ epoch 1)))
-                   ;; A finished stream already answered the request: close, ignoring any further response.
-                   (t cf))))
-              ;; The stream is still open or failed, or the gate did not answer: c1 may be stale, so write nothing.
-              ((not (eq outcome 'free)) nil)
-              ((not (mapp resp))
-               (tls-write-http-response c1 (acr-http-text 500 "Invalid Handler Response") nil nil))
-              ;; A streamed marker without a granted stream wrote no response: close rather than desync.
-              ((and (has resp ':streamed) (not (null (get resp ':streamed)))) nil)
-              (t
-               (let* ((s0 (if (has resp ':status) (get resp ':status) 200))
-                      (status (if (and (numberp s0) (not (f64p s0))) (int s0) 200))
-                      (h0 (if (has resp ':headers) (get resp ':headers) nil))
-                      (hdrs (if (mapp h0) (coerce-resp-hdrs h0) (map)))
-                      (b0 (if (has resp ':body) (get resp ':body) ""))
-                      (body (if (stringp b0) b0 ""))
-                      (ka2 (and ka (not (status-interim-p status)) (not (hdrs-closes-conn-p hdrs))))
-                      (c2 (tls-write-http-response-parts c1 status hdrs body ka2 head-p)))
-                 (cond
-                   ((null c2) nil)
-                   (ka2 (https-conn-serve-loop c2 next-buf handler cfg (fx- rem-reqs 1) gate (fx+ epoch 1)))
-                   (t c2))))))))))
+          (match req0
+            ((record (:keep-alive req-ka) (:method method) &open)
+             (let* (((me (pid TlsGateAns)) (self))
+                    (gate (if-some (g gate0) g (tls-gate-spawn me)))
+                    (next-buf (at rr 3))
+                    (ka (and req-ka (fx> rem-reqs 1)))
+                    (req (https-bind-req req0 ka me gate epoch))
+                    (head-p (equal method "HEAD"))
+                    (resp (handler req))
+                    (tmo (get cfg ':write-timeout-ms))
+                    (nonce (sys-time-ns))
+                    ;; Asked of the gate after every handler outcome, never of this actor's own mailbox.
+                    (closed (tls-gate-request gate (TlsGateClose me epoch nonce) epoch nonce
+                              (if (fx> tmo 0) tmo 15000) (tls-conn-fd c1)))
+                    (outcome (at closed 0)))
+               (cond
+                 ((eq outcome 'done)
+                  (when-some (cf (at closed 1))
+                    (if (and ka (at closed 2) (mapp resp)
+                             (has resp ':streamed) (not (null (get resp ':streamed)))
+                             (has resp ':keep-alive) (not (null (get resp ':keep-alive))))
+                      (https-conn-serve-loop cf next-buf handler cfg (fx- rem-reqs 1) gate (fx+ epoch 1))
+                      ;; A finished stream already answered the request: close, ignoring any further response.
+                      cf)))
+                 ;; The stream is still open or failed, or the gate did not answer: c1 may be stale, so write nothing.
+                 ((not (eq outcome 'free)) nil)
+                 ((not (mapp resp))
+                  (tls-write-http-response c1 (acr-http-text 500 "Invalid Handler Response") nil nil))
+                 ;; A streamed marker without a granted stream wrote no response: close rather than desync.
+                 ((and (has resp ':streamed) (not (null (get resp ':streamed)))) nil)
+                 (t
+                  (let* ((s0 (if (has resp ':status) (get resp ':status) 200))
+                         (status (if (and (numberp s0) (not (f64p s0))) (int s0) 200))
+                         (h0 (if (has resp ':headers) (get resp ':headers) nil))
+                         (hdrs (if (mapp h0) (coerce-resp-hdrs h0) (map)))
+                         (b0 (if (has resp ':body) (get resp ':body) ""))
+                         (body (if (stringp b0) b0 ""))
+                         (ka2 (and ka (not (status-interim-p status)) (not (hdrs-closes-conn-p hdrs)))))
+                    (when-some (c2 (tls-write-http-response-parts c1 status hdrs body ka2 head-p))
+                      (if ka2
+                        (https-conn-serve-loop c2 next-buf handler cfg (fx- rem-reqs 1) gate (fx+ epoch 1))
+                        c2))))))))))))
 
   ;; Per-connection green actor for HTTPS: runs the TLS 1.3 handshake on the raw socket the reaper
   ;; already tracks (so one slow or idle client blocks only itself, never the accept loop), then serves
   ;; keep-alive requests, sends close_notify, lingers over unanswered input, closes, and notifies the reaper.
   (def- (https-conn-actor v !e) ((cfd i64) (tcfg (? tls/TLSServerCfg))
                                  (handler (fn (HttpReq) (map sym v) !e))
-                                 (cfg HttpCfg) (hs-tmo i64) (reaper (pid HttpsReaperMsg)))
-                                -> sym (!io !fs-ro !actors !e)
-    (let ((conn (if (null tcfg) nil (tls/acr-tls-accept-fd-opts cfd tcfg hs-tmo))))
-      (if (null conn)
-        (progn
-          (net/acr-tcp-close cfd)
-          (send reaper (cons 'closed (cons (self) nil)))
-          'bad-handshake)
-        (let ((final-conn (https-conn-serve-loop conn "" handler cfg
-                            (get cfg ':max-keep-alive-requests) nil 1)))
-          (if (not (null final-conn))
-            ;; Input still in flight after the response arrives within moments; close_notify ends the client's wait.
-            (progn
-              (tls/acr-tls-close-notify final-conn)
-              (linger-drain cfd 20))
-            nil)
-          (net/acr-tcp-close cfd)
-          (send reaper (cons 'closed (cons (self) nil)))
-          'ok))))
+                                 (cfg HttpCfg) (hs-tmo i64) (reaper (pid HttpsReaperMsg))) -> sym (!io !fs-ro !actors !e)
+    (if-some
+      (conn (when-some (tc tcfg) (tls/acr-tls-accept-fd-opts cfd tc hs-tmo)))
+      (progn
+        (when-some (final-conn (https-conn-serve-loop conn "" handler cfg
+                                 (get cfg ':max-keep-alive-requests) nil 1))
+          ;; Input still in flight after the response arrives within moments; close_notify ends the client's wait.
+          (tls/acr-tls-close-notify final-conn)
+          (linger-drain cfd 20))
+        (net/acr-tcp-close cfd)
+        (send reaper (cons 'closed (cons (self) nil)))
+        'ok)
+      (progn
+        (net/acr-tcp-close cfd)
+        (send reaper (cons 'closed (cons (self) nil)))
+        'bad-handshake)))
 
   ;; Wait for 'down from every killed HTTPS connection actor (or deadline), closing any late accepted sockets.
   (def- https-reaper-await-downs ((active (map (pid HttpConnMsg) i64)) (deadline-ns i64)) -> bool (!io !actors)
@@ -1375,21 +1427,19 @@
       (let ((rem-ms (/ (- deadline-ns (sys-time-ns)) 1000000)))
         (if (fx<= rem-ms 0)
           nil
-          (let ((got (recv-timeout rem-ms)))
-            (if (null got)
-              nil
-              (let ((msg (cdr got)))
-                (cond
-                  ((and (pairp msg) (eq (car msg) 'down))
-                   (let ((cpid (nth 1 msg)))
-                     (https-reaper-await-downs
-                       (if (and (pidp cpid) (has active cpid)) (del active cpid) active)
-                       deadline-ns)))
-                  ((and (pairp msg) (eq (car msg) 'accept-fd))
-                   (net/acr-tcp-close (nth 1 msg))
-                   (https-reaper-await-downs active deadline-ns))
-                  (t
-                   (https-reaper-await-downs active deadline-ns))))))))))
+          (when-some (got (recv-timeout rem-ms))
+            (let ((msg (cdr got)))
+              (cond
+                ((and (pairp msg) (eq (car msg) 'down))
+                 (let ((cpid (nth 1 msg)))
+                   (https-reaper-await-downs
+                     (if (and (pidp cpid) (has active cpid)) (del active cpid) active)
+                     deadline-ns)))
+                ((and (pairp msg) (eq (car msg) 'accept-fd))
+                 (net/acr-tcp-close (nth 1 msg))
+                 (https-reaper-await-downs active deadline-ns))
+                (t
+                 (https-reaper-await-downs active deadline-ns)))))))))
 
   ;; Connection spawner & crash-cleanup reaper for HTTPS connections. Tracks only raw TCP fds (never TLS seq state),
   ;; so cleanup cannot reuse an AEAD nonce; each TLS gate monitors its connection actor and ends with it.
@@ -1436,39 +1486,42 @@
   ;; happens here: the TLS handshake runs in the per-connection actor, so an idle or stalled client
   ;; cannot hold up every other connection for the handshake timeout. Drains like accept-loop-actor.
   (def- https-accept-loop-actor ((lfd i64) (reaper (pid HttpsReaperMsg)) (poll-ms i64)) -> sym (!io !actors)
-    (let ((cfd (net/acr-tcp-accept-opt lfd poll-ms)))
-      (cond
-        ((not (null cfd))
-         (send reaper (cons 'accept-fd (cons cfd nil)))
-         (https-accept-loop-actor lfd reaper poll-ms))
-        ((listener-closed-p lfd)
-         (send reaper (cons 'drained (cons (self) nil)))
-         (acceptor-park))
-        (t (https-accept-loop-actor lfd reaper poll-ms)))))
+    (if-some (cfd (net/acr-tcp-accept-opt lfd poll-ms))
+      (progn
+        (send reaper (cons 'accept-fd (cons cfd nil)))
+        (https-accept-loop-actor lfd reaper poll-ms))
+      (if (listener-closed-p lfd)
+        (progn
+          (send reaper (cons 'drained (cons (self) nil)))
+          (acceptor-park))
+        (https-accept-loop-actor lfd reaper poll-ms))))
 
   ;; Binds, supervises and wires the server actors for acr-https-serve-opts, returning handle record or nil.
   (def- (https-start-impl v !e) ((port i64) (handler (fn (HttpReq) (map sym v) !e))
-                                 (cert-der str) (priv-seed str) (opts (? HttpStartOpts)))
-                                -> (? HttpServerHandle) (!io !fs-ro !actors !e)
-    (let ((lp (net/acr-tcp-listen-opt port)))
-      (if (null lp)
-        nil
-        (let* ((lfd (car lp))
-               (bound-port (cdr lp))
-               (cfg (build-http-cfg opts))
-               (rd-tmo (get cfg ':read-timeout-ms))
-               (hs-tmo (if (null opts) rd-tmo (opt-i64 (get opts ':handshake-timeout-ms) rd-tmo)))
-               (poll-ms (if (null opts) 200 (opt-i64 (get opts ':accept-poll-ms) 200)))
-               (tcfg (tls/acr-tls-server-cfg-opts cert-der priv-seed (map)))
-               ((reaper (pid HttpsReaperMsg))
-                (spawn (lambda () (https-reaper-loop tcfg handler cfg hs-tmo (self) (map) nil)) nil))
-               (specs (list (sup/acr-child-spec 'https-listener
-                              (lambda () (https-accept-loop-actor lfd reaper poll-ms)))))
-               (sup-pid (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
-               (_ready (recv-match
-                         ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
-                         ((:after 5000) 'timeout))))
-          (map ':lfd lfd ':port bound-port ':sup sup-pid ':reaper reaper ':acceptors 1)))))
+                                 (cert-der str) (priv-seed str) (opts (? HttpStartOpts))) -> (? HttpServerHandle) (!io !fs-ro !actors !e)
+    (when-some (lp (net/acr-tcp-listen-opt port))
+      (let* ((lfd (car lp))
+             (bound-port (cdr lp))
+             (cfg (build-http-cfg opts))
+             (rd-tmo (get cfg ':read-timeout-ms))
+             (hs-tmo
+               (if-match
+                 (record (:handshake-timeout-ms :opt h rd-tmo) &open)
+                 opts
+                 h
+                 rd-tmo))
+             (poll-ms
+               (if-match (record (:accept-poll-ms :opt p 200) &open) opts p 200))
+             (tcfg (tls/acr-tls-server-cfg-opts cert-der priv-seed (map)))
+             ((reaper (pid HttpsReaperMsg))
+              (spawn (lambda () (https-reaper-loop tcfg handler cfg hs-tmo (self) (map) nil)) nil))
+             (specs (list (sup/acr-child-spec 'https-listener
+                            (lambda () (https-accept-loop-actor lfd reaper poll-ms)))))
+             (sup-pid (sup/start-supervisor-typed-opts 'one-for-one specs 100 60))
+             (_ready (recv-match
+                       ((list 'sup-ready p _) :when (equal p sup-pid) 'ok)
+                       ((:after 5000) 'timeout))))
+        (map ':lfd lfd ':port bound-port ':sup sup-pid ':reaper reaper ':acceptors 1))))
 
   ;; Starts a supervised green-actor HTTPS (TLS 1.3) server on port with handler, Ed25519 cert/seed, and opts.
   ;; Returned server handle works with acr-http-port and acr-http-stop.
@@ -1526,10 +1579,8 @@
                                 -> (? HttpsSession) (!io !fs-ro)
     (if (not (and (wire-atom-p host) (fx= (len expected-pub) 32)))
       nil
-      (let ((conn (tls/acr-tls-connect-pinned host port expected-pub timeout-ms)))
-        (if (null conn)
-          nil
-          (make-httpssession conn host port "")))))
+      (when-some (conn (tls/acr-tls-connect-pinned host port expected-pub timeout-ms))
+        (make-httpssession conn host port ""))))
 
   ;; Internal implementation of acr-https-session-request returning (? (pair HttpsSession HttpClientResp)).
   ;; Always closes the session TLS connection on invalid inputs or framing/read error before returning nil.
@@ -1547,10 +1598,8 @@
                (host (httpssession-host sess))
                (port (httpssession-port sess))
                (buf (httpssession-buf sess))
-               (wire (hc/format-http-request-wire host port method req-path headers body t))
-               (c2 (tls/acr-tls-write conn wire)))
-          (if (null c2)
-            nil
+               (wire (hc/format-http-request-wire host port method req-path headers body t)))
+          (when-some (c2 (tls/acr-tls-write conn wire))
             (let* ((rr (hc/tls-read-http-response-loop c2 buf method timeout-ms 16))
                    (resp (at rr 1)))
               (if (and (eq (at rr 0) 'ok) (not (null resp)))
@@ -1630,11 +1679,12 @@
   ;; Reports write completion separately so stale-cache failures are not counted as hits.
   (def- pool-exchange ((fd i64) (wire str) (method str) (timeout-ms i64))
                        -> (tuple (? HttpClientResp) bool bool) !io
-    (let ((nw (net/acr-tcp-write-opt fd wire timeout-ms)))
-      (if (and (not (null nw)) (fx= nw (len wire)))
+    (if-some (nw (net/acr-tcp-write-opt fd wire timeout-ms))
+      (if (fx= nw (len wire))
         (let ((result (hc/read-http-response-loop fd "" method timeout-ms 16)))
           (vec (car result) (cdr result) t))
-        (vec nil nil nil))))
+        (vec nil nil nil))
+      (vec nil nil nil)))
 
   ;; Pops the first non-expired idle socket for an origin, closing any expired entries found.
   (def- pool-pop-live ((entries (list (pair i64 i64))) (now i64)) -> (pair (? i64) (list (pair i64 i64))) !io

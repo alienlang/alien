@@ -1,0 +1,305 @@
+;;; bench/db/bench_dist_alnr_scale.aln -- Multi-node scaling of the loopback-TCP distributed ALNR v1 cluster.
+;;; Run with:
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file bench/db/bench_dist_alnr_scale.aln --run main
+;;; For 1, 2, 4 and 8 independent shard processes (fdatasync and buffered-WAL tiers, plus one 3-replica quorum
+;;; configuration) it measures point PUT/GET throughput, cross-shard 2PC transfer throughput and scatter-gather
+;;; RRF hybrid search throughput from 16 concurrent client actors (8 for search), reporting the median of 5 runs.
+;;; Every run is verified: point values, exact SUM/COUNT checksums, zero in-doubt intents, conserved balances and
+;;; hybrid results identical to the single-node oracle. Results go to bench/db/results_dist_alnr_w11.json.
+(import result :as res)
+(import acr_net :as net)
+(import exp.db.acr_dist_alnr :as da)
+(import exp.db.acr_dist_alnr_node :as dn)
+
+;; Benchmark shape: accounts, point clients x ops, transfer clients x transfers, search clients x queries, runs.
+(def- ACCTS () -> i64 256)
+
+;; Concurrent point and transfer clients.
+(def- CLIENTS () -> i64 16)
+
+;; Point operations per client per run.
+(def- POPS () -> i64 500)
+
+;; Transfers per client per run.
+(def- TXNS () -> i64 80)
+
+;; Search clients.
+(def- SCLIENTS () -> i64 8)
+
+;; Hybrid queries per search client per run.
+(def- QUERIES () -> i64 16)
+
+;; Measured runs per configuration (the median is reported).
+(def- RUNS () -> i64 5)
+
+;; Documents indexed for search.
+(def- DOCS () -> i64 400)
+
+;; Unwrap a control result.
+(def- (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Park-Miller minimal standard generator step.
+(def- rng ((x i64)) -> i64 (fxmod (fx* x 48271) 2147483647))
+
+;; Sleep the calling actor.
+(def- nap ((ms i64)) -> bool !actors (let ((_ (recv-timeout ms))) t))
+
+;; Account i key (spread evenly over [0, 2^20)).
+(def- acct ((i i64)) -> i64 (fx+ (fx* i 4096) 5))
+
+;; Seed accounts i..n-1 with 1000 each.
+(def- seed ((s da/DanSess) (i i64) (n i64)) -> da/DanSess (!io !actors)
+  (if (fx= i n) s (let ((p (da/dist-alnr-put s (acct i) 1000))) (if (fx= (cdr p) 0) (seed (car p) (fx+ i 1) n) (error "seed failed")))))
+
+;; Deterministic 8-dimensional document vector.
+(def- doc-vec ((i i64)) -> f32-vec
+  (let* ((x (rng (fx+ 1000 (fx* i 31)))) (y (rng x)) (z (rng y)) (w (rng z)))
+    (f32-vec-from-list (list (f64 (fxmod x 1000)) (f64 (fxmod y 1000)) (f64 (fxmod z 1000)) (f64 (fxmod w 1000))
+                         (f64 (fxmod (fx/ x 1000) 1000)) (f64 (fxmod (fx/ y 1000) 1000)) (f64 (fxmod (fx/ z 1000) 1000)) (f64 (fxmod (fx/ w 1000) 1000))))))
+
+;; Vocabulary word w.
+(def- word ((w i64)) -> str
+  (nth (fxmod w 16) (list "raft" "quorum" "shard" "vector" "search" "commit" "durable" "replica" "index" "range"
+                        "merge" "split" "crash" "ledger" "router" "kernel")))
+
+;; Deterministic six-word document text.
+(def- doc-text ((i i64)) -> str
+  (let* ((x (rng (fx+ 5 (fx* i 7)))) (y (rng x)) (z (rng y)))
+    (cat (word (fxmod x 7)) " " (word (fxmod y 16)) " " (word (fxmod z 11)) " " (word (fx+ 3 (fxmod x 5))) " " (word (fxmod (fx/ y 7) 16)) " " (word i))))
+
+;; Document key i (between account keys, spread over all shards).
+(def- doc-pk ((i i64)) -> i64 (fx+ (fx* i 2617) 3001))
+
+;; Store documents i..n-1, returning the oracle corpus.
+(def- put-docs ((s da/DanSess) (i i64) (n i64) (acc (list (tuple i64 f32-vec str)))) -> (pair da/DanSess (list (tuple i64 f32-vec str))) (!io !actors)
+  (if (fx= i n) (cons s acc)
+    (let ((p (da/dist-alnr-doc-put s (doc-pk i) (doc-vec i) (doc-text i))))
+      (if (fx= (cdr p) 0) (put-docs (car p) (fx+ i 1) n (cons (vec (doc-pk i) (doc-vec i) (doc-text i)) acc)) (error "doc put failed")))))
+
+;; Query q vector and text.
+(def- qvec ((q i64)) -> f32-vec (doc-vec (fx+ 9000 q)))
+
+;; Query q text.
+(def- qtext ((q i64)) -> str (cat (word q) " " (word (fx+ q 5)) " " (word (fx* q 3))))
+
+;; Oracle hybrid key lists for queries q..n-1.
+(def- oracle ((docs (list (tuple i64 f32-vec str))) (q i64) (n i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx= q n) (reverse acc) (oracle docs (fx+ q 1) n (cons (pks (da/dist-alnr-oracle-hybrid docs (qvec q) (qtext q) 10)) acc))))
+
+;; Keys of hits.
+(def- pks ((hs (? (list (pair i64 f64))))) -> (list i64) (if (null hs) nil (cons (car (car hs)) (pks (cdr hs)))))
+
+;; Client mailbox protocol: ready, go, and per-run results.
+(data BMsg
+  (BReady (who (pid BMsg)))
+  (BGo)
+  (BDone (ops i64) (ok i64) (bad i64) (keys (list i64)))
+  (BFail (why str)))
+
+;; Point workload: alternating PUT key = key and GET (which must return the key or nothing).
+(def- point-loop ((s da/DanSess) (cid i64) (x i64) (j i64) (ok i64) (bad i64) (keys (list i64))) -> (tuple i64 i64 (list i64) da/DanSess) (!io !actors)
+  (if (fx= j (POPS)) (vec ok bad keys s)
+    (let* ((x1 (rng x)) (k (fx+ (fx* (fxmod x1 256) 4096) (fx+ 64 (fx+ (fx* cid 16) (fxmod (fx/ x1 256) 16))))))
+      (if (fx= (fxmod j 2) 0)
+        (let ((p (da/dist-alnr-put s k k)))
+          (point-loop (car p) cid x1 (fx+ j 1) (if (fx= (cdr p) 0) (fx+ ok 1) ok) (if (fx= (cdr p) 0) bad (fx+ bad 1)) (cons k keys)))
+        (let* ((g (da/dist-alnr-get s k)) (v (cdr g)) (good (or (null v) (fx= (car v) k))))
+          (point-loop (car g) cid x1 (fx+ j 1) (if good (fx+ ok 1) ok) (if good bad (fx+ bad 1)) keys))))))
+
+;; Transfer workload: random cross-shard 2PC transfers among the accounts.
+(def- txn-loop ((s da/DanSess) (x i64) (j i64) (ok i64) (bad i64)) -> (tuple i64 i64 (list i64) da/DanSess) (!io !actors)
+  (if (fx= j (TXNS)) (vec ok bad nil s)
+    (let* ((x1 (rng x)) (x2 (rng x1)) (a (fxmod x1 (ACCTS))) (b0 (fxmod x2 (ACCTS))) (b (if (fx= a b0) (fxmod (fx+ b0 1) (ACCTS)) b0))
+           (r (da/dist-alnr-transfer s (acct a) (acct b) (fx+ 1 (fxmod (fx/ x2 7) 9)))))
+      (match (cdr r)
+        ((da/TxCommitted _) (txn-loop (car r) x2 (fx+ j 1) (fx+ ok 1) bad))
+        (_ (txn-loop (car r) x2 (fx+ j 1) ok (fx+ bad 1)))))))
+
+;; Search workload: hybrid queries compared with the oracle key lists.
+(def- search-loop ((s da/DanSess) (cid i64) (want (list (list i64))) (j i64) (ok i64) (bad i64)) -> (tuple i64 i64 (list i64) da/DanSess) (!io !actors)
+  (if (fx= j (QUERIES)) (vec ok bad nil s)
+    (let* ((q (fxmod (fx+ cid j) (len want))) (h (da/dist-alnr-hybrid s (qvec q) (qtext q) 10)) (good (equal (pks (cdr h)) (nth q want))))
+      (search-loop (car h) cid want (fx+ j 1) (if good (fx+ ok 1) ok) (if good bad (fx+ bad 1))))))
+
+;; Run one workload kind (0 point, 1 transfer, 2 search) for a session.
+(def- work ((kind i64) (s da/DanSess) (cid i64) (run i64) (want (list (list i64)))) -> (tuple i64 i64 (list i64) da/DanSess) (!io !actors)
+  (cond ((fx= kind 0) (point-loop s cid (fx+ 7 (fx+ (fx* cid 104729) (fx* run 7919))) 0 0 0 nil))
+        ((fx= kind 1) (txn-loop s (fx+ 11 (fx+ (fx* cid 15485863) (fx* run 31))) 0 0 0))
+        (t (search-loop s cid want 0 0 0))))
+
+;; Client actor: connect and discover routes, report ready, wait for go, run, report.
+(def- client ((seeds (list i64)) (kind i64) (cid i64) (run i64) (want (list (list i64))) (par (pid BMsg))) -> i64 (!io !actors !try)
+  (let* ((s (da/dist-alnr-session seeds nil (fx+ 1 (fx+ (fx* run 64) cid)))) (_r (send par (BReady (self))))
+         (_g (recv-match ((BGo) t) ((:after 120000) nil)))
+         (r (res/from-try (xa-try (lambda () -> (tuple i64 i64 (list i64) da/DanSess) (work kind s cid run want))))))
+    (match r
+      ((res/Ok v) (let* ((_c (da/dist-alnr-close (at v 3))) (_ (send par (BDone (fx+ (at v 0) (at v 1)) (at v 0) (at v 1) (at v 2))))) 0))
+      ((res/Err e) (let ((_ (send par (BFail e)))) 1)))))
+
+;; Spawn n clients.
+(def- spawn-clients ((seeds (list i64)) (kind i64) (i i64) (n i64) (run i64) (want (list (list i64)))) -> bool (!io !actors !try)
+  (if (fx= i n) t
+    (let ((_ (spawn (lambda ((sd (list i64)) (k i64) (c i64) (r i64) (w (list (list i64))) (p (pid BMsg))) -> i64 (client sd k c r w p))
+               (list seeds kind i run want (self)))))
+      (spawn-clients seeds kind (fx+ i 1) n run want))))
+
+;; Collect n ready clients.
+(def- readies ((n i64) (acc (list (pid BMsg)))) -> (list (pid BMsg)) !actors
+  (if (fx= n 0) acc (recv-match ((BReady who) (readies (fx- n 1) (cons who acc))) ((BFail e) (error e)) ((:after 120000) (error "client start timed out")))))
+
+;; Send go to every client.
+(def- go ((ps (list (pid BMsg)))) -> bool !actors (if (null ps) t (let ((_ (send (car ps) (BGo)))) (go (cdr ps)))))
+
+;; Aggregate n client reports into (ops, ok, bad, keys).
+(def- dones ((n i64) (ops i64) (ok i64) (bad i64) (keys (list i64))) -> (tuple i64 i64 i64 (list i64)) !actors
+  (if (fx= n 0) (vec ops ok bad keys)
+    (recv-match
+      ((BDone o k b ks) (dones (fx- n 1) (fx+ ops o) (fx+ ok k) (fx+ bad b) (append ks keys)))
+      ((BFail e) (error (cat "client failed: " e)))
+      ((:after 300000) (error "client run timed out")))))
+
+;; One measured run: returns (elapsed ns, ops, ok, bad, keys).
+(def- run-once ((seeds (list i64)) (kind i64) (n i64) (run i64) (want (list (list i64)))) -> (tuple i64 i64 i64 i64 (list i64)) (!io !actors !try)
+  (let* ((_s (spawn-clients seeds kind 0 n run want)) (ps (readies n nil)) (t0 (net/acr-monotonic-ns)) (_g (go ps))
+         (d (dones n 0 0 0 nil)) (dt (fx- (net/acr-monotonic-ns) t0)))
+    (vec dt (at d 0) (at d 1) (at d 2) (at d 3))))
+
+;; Add keys to the written-key set.
+(def- add-keys ((m (map i64 bool)) (ks (list i64))) -> (map i64 bool) (if (null ks) m (add-keys (put m (car ks) t) (cdr ks))))
+
+;; Sum of map keys.
+(def- key-sum ((ks (list i64)) (acc i64)) -> i64 (if (null ks) acc (key-sum (cdr ks) (fx+ acc (car ks)))))
+
+;; Ops per second times 10 (one decimal place kept as an integer).
+(def- rate10 ((ops i64) (ns i64)) -> i64 (if (fx<= ns 0) 0 (fx/ (fx* ops 10000000000) ns)))
+
+;; Format a tenths integer as "x.y".
+(def- fmt1 ((x i64)) -> str (cat (str (fx/ x 10)) "." (str (fxmod x 10))))
+
+;; Insert x into ascending xs.
+(def- ins ((x i64) (xs (list i64))) -> (list i64) (cond ((null xs) (list x)) ((fx<= x (car xs)) (cons x xs)) (t (cons (car xs) (ins x (cdr xs))))))
+
+;; Ascending sort.
+(def- isort ((xs (list i64)) (acc (list i64))) -> (list i64) (if (null xs) acc (isort (cdr xs) (ins (car xs) acc))))
+
+;; True median (middle of the 5 sorted samples).
+(def- median ((xs (list i64))) -> i64 (let ((s (isort xs nil))) (nth (fx/ (len s) 2) s)))
+
+;; JSON array of tenths values.
+(def- jarr ((xs (list i64))) -> str (cat "[" (jjoin xs "") "]"))
+
+;; Comma-joined tenths values.
+(def- jjoin ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (jjoin (cdr xs) (if (equal acc "") (fmt1 (car xs)) (cat acc ", " (fmt1 (car xs)))))))
+
+;; Per-workload measurement: rates (tenths of ops/s) of all runs, total bad operations and verified checksum.
+(struct Meas (rates (list i64)) (bad i64) (ok bool) (check str))
+
+;; Verify the point workload's exact (SUM, COUNT) checksum against accounts plus every written key.
+(def- point-check ((s da/DanSess) (keys (map i64 bool))) -> (pair da/DanSess bool) (!io !actors)
+  (let* ((agg (da/dist-alnr-agg-sum s)) (ks (map-keys keys)))
+    (cons (car agg) (equal (cdr agg) (cons (fx+ (fx* 1000 (ACCTS)) (key-sum ks 0)) (fx+ (ACCTS) (len ks)))))))
+
+;; Verify transfers: resolve leftovers, zero intents and conserved balances (SUM over accounts plus point keys).
+(def- txn-check ((s da/DanSess) (keys (map i64 bool))) -> (pair da/DanSess bool) (!io !actors)
+  (let* ((rc (da/dist-alnr-recover s)) (z (fx= (da/dist-alnr-in-doubt (car rc)) 0)) (p (point-check (car rc) keys)))
+    (cons (car p) (and z (cdr p)))))
+
+;; Run one workload RUNS times, verifying after each run.
+(def- measure ((seeds (list i64)) (kind i64) (n i64) (want (list (list i64))) (s da/DanSess) (keys (map i64 bool)) (run i64) (m Meas))
+    -> (tuple Meas da/DanSess (map i64 bool)) (!io !actors !try)
+  (if (fx= run (RUNS)) (vec m s keys)
+    (let* ((r (run-once seeds kind n run want)) (k2 (add-keys keys (at r 4)))
+           (c (cond ((fx= kind 2) (cons s (fx= (at r 3) 0))) ((fx= kind 1) (txn-check s k2)) (t (let ((p (point-check s k2))) (cons (car p) (and (cdr p) (fx= (at r 3) 0)))))))
+           (rate (rate10 (if (fx= kind 1) (at r 2) (at r 1)) (at r 0))))
+      (measure seeds kind n want (car c) k2 (fx+ run 1)
+        (make-meas (append (meas-rates m) (list rate)) (fx+ (meas-bad m) (at r 3)) (and (meas-ok m) (cdr c)) (meas-check m))))))
+
+;; One configuration's results.
+(struct Row (mode i64) (nodes i64) (rf i64) (point Meas) (txn Meas) (search Meas) (sum i64) (count i64))
+
+;; Launch, seed, index, measure all three workloads and shut down one configuration.
+(def- config ((exe str) (base str) (mode i64) (n i64) (rf i64)) -> Row (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/m" (str mode) "n" (str n) "r" (str rf)) n 0 rf mode nil 1048575)))
+         (seeds (da/dancluster-seeds cl)) (s (seed (da/dist-alnr-session seeds nil 4000) 0 (ACCTS)))
+         (d (put-docs s 0 (DOCS) nil)) (want (oracle (cdr d) 0 16 nil)) (m0 (make-meas nil 0 t ""))
+         (pm (measure seeds 0 (CLIENTS) want (car d) (map) 0 m0))
+         (tm (measure seeds 1 (CLIENTS) want (at pm 1) (at pm 2) 0 m0))
+         (sm (measure seeds 2 (SCLIENTS) want (at tm 1) (at tm 2) 0 m0))
+         (agg (da/dist-alnr-agg-sum (at sm 1))) (fin (cdr agg))
+         (_c (da/dist-alnr-close (car agg))) (down (da/dist-alnr-shutdown cl)))
+    (if (not (fx= down (fx* n rf))) (error "unclean shutdown")
+      (make-row mode n rf (at pm 0) (at tm 0) (at sm 0) (if (null fin) -1 (car fin)) (if (null fin) -1 (cdr fin))))))
+
+;; Durability tier name.
+(def- mode-name ((m i64)) -> str (if (fx= m 0) "fsync" "async"))
+
+;; JSON object for one workload measurement.
+(def- jmeas ((name str) (m Meas)) -> str
+  (cat "\"" name "\": {\"median_ops_per_s\": " (fmt1 (median (meas-rates m))) ", \"runs_ops_per_s\": " (jarr (meas-rates m))
+    ", \"unsuccessful_ops\": " (str (meas-bad m)) ", \"checksum_verified\": " (if (meas-ok m) "true" "false") "}"))
+
+;; JSON object for one configuration.
+(def- jrow ((r Row)) -> str
+  (cat "    {\"durability\": \"" (mode-name (row-mode r)) "\", \"shard_nodes\": " (str (row-nodes r)) ", \"replicas_per_shard\": " (str (row-rf r))
+    ", \"processes\": " (str (fx* (row-nodes r) (row-rf r))) ", " (jmeas "point_put_get" (row-point r)) ", " (jmeas "cross_shard_2pc_transfer" (row-txn r))
+    ", " (jmeas "scatter_gather_hybrid_search" (row-search r)) ", \"final_kv_sum\": " (str (row-sum r)) ", \"final_kv_count\": " (str (row-count r)) "}"))
+
+;; Comma-separated JSON rows.
+(def- jrows ((rs (list Row)) (acc str)) -> str
+  (if (null rs) acc (jrows (cdr rs) (if (equal acc "") (jrow (car rs)) (cat acc ",\n" (jrow (car rs)))))))
+
+;; Full results document.
+(def- json ((rs (list Row)) (cpus str)) -> str
+  (cat "{\n  \"track\": \"W11-4\",\n  \"benchmark\": \"Distributed ALNR v1 loopback-TCP cluster scaling (independent shard processes)\",\n"
+    "  \"method\": \"median of " (str (RUNS)) " runs; " (str (CLIENTS)) " point clients x " (str (POPS)) " ops (50% PUT, 50% GET), "
+    (str (CLIENTS)) " transfer clients x " (str (TXNS)) " 2PC transfers over " (str (ACCTS)) " accounts (committed per second), "
+    (str (SCLIENTS)) " search clients x " (str (QUERIES)) " RRF hybrid top-10 queries over " (str (DOCS))
+    " documents; every run verified (exact SUM/COUNT, zero in-doubt intents, hybrid == single-node oracle)\",\n"
+    "  \"host_cpus\": " cpus ",\n  \"results\": [\n" (jrows rs "") "\n  ]\n}\n"))
+
+;; One printed table line.
+(def- trow ((r Row)) -> str
+  (cat (mode-name (row-mode r)) "  " (str (row-nodes r)) "x" (str (row-rf r)) "   point=" (fmt1 (median (meas-rates (row-point r))))
+    "/s  2pc=" (fmt1 (median (meas-rates (row-txn r)))) "/s  hybrid=" (fmt1 (median (meas-rates (row-search r))))
+    "/s  verified=" (if (and (meas-ok (row-point r)) (meas-ok (row-txn r)) (meas-ok (row-search r))) "yes" "NO")))
+
+;; Print rows.
+(def- table ((rs (list Row))) -> bool !io (if (null rs) t (let ((_ (print (trow (car rs))))) (table (cdr rs)))))
+
+;; True when every row verified.
+(def- all-ok ((rs (list Row))) -> bool
+  (or (null rs) (and (meas-ok (row-point (car rs))) (meas-ok (row-txn (car rs))) (meas-ok (row-search (car rs))) (all-ok (cdr rs)))))
+
+;; Run every configuration in order.
+(def- configs ((exe str) (base str) (cs (list (tuple i64 i64 i64))) (acc (list Row))) -> (list Row) (!io !actors !try !exec)
+  (if (null cs) (reverse acc)
+    (let* ((c (car cs)) (r (config exe base (at c 0) (at c 1) (at c 2))) (_ (print (trow r))))
+      (configs exe base (cdr cs) (cons r acc)))))
+
+;; Configurations: both tiers at 1, 2, 4 and 8 shards, plus 2 shards x 3 replicas with quorum commit.
+(def- plan () -> (list (tuple i64 i64 i64))
+  (list (vec 0 1 1) (vec 0 2 1) (vec 0 4 1) (vec 0 8 1) (vec 1 1 1) (vec 1 2 1) (vec 1 4 1) (vec 1 8 1) (vec 0 2 3)))
+
+;; Own a scratch root, run, write results, and always remove processes and directories.
+(def- run-bench () -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let* ((mk (sys-exec (list "mktemp" "-d" "-t" "dalnr-w11-bench.XXXXXXXX") "")) ((out str) (at mk 1)))
+    (if (or (not (fx= (at mk 0) 0)) (fx< (len out) 2)) (error "mktemp -d failed")
+      (let* ((base (sub out 0 (fx- (len out) 1)))
+             (r (res/from-try (xa-try (lambda () -> (list Row) (configs (sys-readlink "/proc/self/exe") base (plan) nil)))))
+             (_k (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" base) "")))) (_n (nap 200))
+             (left (da/dist-alnr-lingering base)) (_rm (sys-exec (list "rm" "-rf" "--" base) ""))
+             (np (sys-exec (list "nproc") "")) ((cpus str) (at np 1)))
+        (match r
+          ((res/Err e) (error e))
+          ((res/Ok rows)
+           (let* ((_w (write-file "bench/db/results_dist_alnr_w11.json" (json rows (sub cpus 0 (fx- (len cpus) 1)))))
+                  (_p (print "== distributed ALNR scaling (median of 5 runs) ==")) (_t (table rows))
+                  (clean (and (fx= left 0) (null (sys-lstat base)))))
+             (if (and clean (all-ok rows)) (let ((_ (print "[PASS] bench_dist_alnr_scale: all runs verified, results written"))) 0)
+               (error "verification or cleanup failed")))))))))
+
+;; Shard node children and the benchmark share one binary.
+(def main () -> i64 (!fs !fs-ro !io !actors !try !exec)
+  (let ((args (cli-args)))
+    (if (da/dist-alnr-child-p args) (dn/dan-node-main (cdr args)) (run-bench))))

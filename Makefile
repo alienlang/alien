@@ -778,6 +778,8 @@ test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build
 	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/multi_target/phase2b_apple_test.aln --no-skip
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/acr_lib_mobile_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/multi_target/xcframework_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p9_mt_a64_android_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p10_mt_apple_android_ml_test.aln
 
 # Cold bootstrap includes an uncached byte-for-byte Stage-2/Stage-3 Mach-O object comparison.
 .PHONY: test-darwin-full
@@ -788,6 +790,7 @@ test-darwin-full:
 	build/alien-test --only 0
 	$(MAKE) render-src
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-test
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p10_mt_apple_android_ml_test.aln
 else
 test-mt: build/alien-compiler build/alien build/alien-run build/alien-eval
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tools/scripts/mt-swarm.aln selftest
@@ -801,6 +804,7 @@ test-mt: build/alien-compiler build/alien build/alien-run build/alien-eval
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/p9_mt_a64_android_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p9_a64_opt_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p10_a64_codegen_w2_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p10_mt_apple_android_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/acr_lib_mobile_test.aln
 endif
 
@@ -908,7 +912,9 @@ verify-mvc: build/alien-compiler build/alien build/alien-lean build/alien-run
 # Regenerate the checked-in extracted crypto bridge modules (bench/verify/crypto/*Extracted.lean) from their lib/exp
 # sources with alien --expand-macros + alien-lean --roots (the module/source/roots table lives in run_verify.aln).
 crypto-extract: build/alien-compiler build/alien build/alien-lean build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./bench/verify/run_verify.aln --crypto-extract
+	@set -eu; $(SCRIPT_CACHE_SH); export PATH="$(TOOL_PATH)"; \
+		./bench/verify/run_verify.aln --crypto-extract; \
+		./bench/verify/crypto/check-chacha-ghash-extraction.aln --check
 
 # Verify the crypto Lean 4 proofs bench/verify/crypto/*.lean through `run_verify.aln --verify-acr-file`: the static
 # gate, an exact full-module import allowlist, a fresh re-extraction of every extracted bridge module (any stale or
@@ -918,7 +924,7 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/crypto/run_verify_crypto.aln --lean-only
 
 # Canonical full cryptography CI gate (pure Alien driver tests/crypto/run_verify_crypto.aln):
-#   1. All 18 bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
+#   1. All bench/verify/crypto/*.lean files via `run_verify.aln --verify-acr-file` (0 sorry, 100% `#print axioms`)
 #      + hand-edited Field25519Extracted.lean provenance negative check + ML-DSA, Scalar25519/ML-KEM
 #      (`check-crypto-extraction.aln --check`) and AES/Poly1305 (`check-aes-poly-extraction.aln --check`) drift
 #      checks (FAILS without lean).

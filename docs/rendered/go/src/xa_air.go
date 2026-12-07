@@ -2022,6 +2022,10 @@ func xaAirOpInfoV(op any) any {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.mul") {
 		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.min") {
+		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.max") {
+		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.or") {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.and") {
