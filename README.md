@@ -77,7 +77,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with **~49 ms** cold compiles.
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
-- **Lock-Free Parallelism & Green Actors (`--acr`)**: **71.1 ns/hop** ping-pong, **603.1k req/s** HTTP/1.1, and **0.89 KB/actor** at 50k actors (beats Go **1.3x–2.8x**, Erlang **2.6x–7.9x**, and Node **1.2x–4.8x**).
+- **Lock-Free Parallelism & Green Actors (`--acr`)**: **71.1 ns/hop** ping-pong, **603.1k req/s** HTTP/1.1, and **0.89 KB/actor** at 50k actors (beats Go **1.3x–2.8x**, Erlang **2.6x–7.9x**, and Node **1.2x–4.8x**; [ACR](docs/ACR.md) · [Benchmarks](bench/acr/conc_bench/README.md)).
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
 - **Compact Standalone Native Binaries:** Compiles to **355-380 KB** static zero-libc ELF64 executables with no VM or runtime dependencies (**15x** smaller than Go `5.65 MB`, **28x** smaller than Rust `10.78 MB`, second only to dynamically-linked C `66 KB`; [binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
 - **Machine-Checked Safety & Self-Hosting:** **0** static hazards (vs **146** in Rust, **968** in C11) via `--verify-native` and automatic proofs ([bugs caught](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)).
@@ -153,8 +153,8 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/lang-compile-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/lang-compile-light.svg"><img src="docs/assets/bench/lang-compile-light.svg" alt="Compile Time (ms)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/lang-parse-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/lang-parse-light.svg"><img src="docs/assets/bench/lang-parse-light.svg" alt="Runtime: parse-audit (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/lang-eval-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/lang-eval-light.svg"><img src="docs/assets/bench/lang-eval-light.svg" alt="Runtime: eval-symbolic (ms)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/lang-parallel-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/lang-parallel-light.svg"><img src="docs/assets/bench/lang-parallel-light.svg" alt="Runtime: parallel-batch (ms)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/conc-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/conc-1-light.svg"><img src="docs/assets/bench/conc-1-light.svg" alt="Concurrency: Actor Ping-Pong (ns/hop)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/crypto-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/crypto-1-light.svg"><img src="docs/assets/bench/crypto-1-light.svg" alt="Crypto: Post-Quantum ML-KEM-768 and ML-DSA-65 vs OpenSSL and Go (ops/s)" width="390"></picture>
 </p>
 
 <!-- BENCH:STEADY_SUMMARY:START -->
@@ -163,22 +163,6 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 - **Cold compile speed:** Compiles **9.2x–49.5x faster** than C `-O2` / Rust `-O`, **1.4x faster** than Go (`-O1`), and **9.6x–16.7x faster** than Erlang `erlc`.
 <!-- BENCH:STEADY_SUMMARY:END -->
 
-**ACR benchmarks:** [Six-language concurrency and HTTP/1.1](bench/acr/conc_bench/README.md) · [Four-language protocol and scale suite](bench/acr/proto_bench/README.md).
-
-<!-- BENCH:CONCURRENCY_SUMMARY:START -->
-- **Ping-pong (W=4 workers, median of 5 runs, verified checksums):** Leads at **71.1 ns/hop** (**2.28x** Go, **2.18x** Node.js, **5.22x** Erlang, **91x–95x** C/Rust; **1.56 MB** VmHWM).
-- **Ring & actor churn:** `ring` at **119.4 ns/hop** (**1.65x** Go, **2.33x** Node.js, **4.82x** Erlang); `churn` at **0.44 us/actor** (**7.91x** Erlang, **48.8x–52.5x** C/Rust).
-- **HTTP/1.1 keep-alive:** Delivers **603.1k req/s** (**2.81x** Go `net/http`, **2.58x** Erlang, **4.76x** Node.js) with actor-per-connection isolation.
-- **Fanout scale-up:** Scales to **50,000** live actors on 4 workers at **0.89 KB/actor** (vs Go 2.80, Node.js 3.58, Erlang 4.06 KB/actor; C/Rust hit OS-thread limits at 1,000).
-<!-- BENCH:CONCURRENCY_SUMMARY:END -->
-
-- **Protocol, HTTP/1.1 & actor-memory benchmarks (192-vCPU Genoa):** Reaches **642.4k req/s** on unique-ID HTTP/1.1 (**1.40x** Rust `459.8k`, **2.95x-5.57x** Erlang/Go/Node; within **3.9%** of C `epoll` at `668.5k req/s`), **85.0k commits/s** on Raft, **2.84x** lower gRPC/TLS p99 latency than Go (**0.76 ms** vs `2.17 ms`), and the lowest peak memory per actor across all scale tiers (**0.71-0.83 KiB/actor**).
-- **Test & proof coverage:** [ACR runners](docs/ACR.md#test-gates-make-test-acr-make-test-acr-a64) configure **656** x86-64 and **169** AArch64 checks; see [ACR Lean proofs](bench/verify/acr/README.md).
-
-<p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/crypto-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/crypto-1-light.svg"><img src="docs/assets/bench/crypto-1-light.svg" alt="Alien Crypto: Post-Quantum ML-KEM-768 and ML-DSA-65 vs OpenSSL and Go (ops/s)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/crypto-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/crypto-2-light.svg"><img src="docs/assets/bench/crypto-2-light.svg" alt="Alien Crypto: Classical Hashes and AEAD vs OpenSSL and Go (MB/s)" width="390"></picture>
-</p>
 
 - **Built-in Crypto (vs OpenSSL 3.5.9 & Go 1.27.3, pinned 1-core Genoa):** **1.3x-2.6x faster** than OpenSSL and up to **4.4x faster** than Go on post-quantum ML-KEM-768 / ML-DSA-65, matching both on SHA-256 (**1,449 MB/s**) and **1.17x** Go on SHA3-256 while classical AEAD & ECC continue hardening ([crypto benchmarks](bench/crypto/README.md)).
 

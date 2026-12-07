@@ -1662,9 +1662,10 @@
                               (conc-peer-win-range conc specs "erl" "Erlang")
                               (conc-peer-win-range conc specs "node" "Node"))))
            (beat-seg (if (null peer-wins) nil (cat "beats " (join-comma-and peer-wins))))
+           (acr-links (cat "[ACR](docs/ACR.md) " (u-mdot) " [Benchmarks](bench/acr/conc_bench/README.md)"))
            (mk-paren (lambda (extra)
-                       (let ((ps (keep-some extra)))
-                         (if (null ps) "" (cat " (" (string-join ps "; ") ")")))))
+                       (let ((ps (keep-some (append extra (list acr-links)))))
+                         (cat " (" (string-join ps "; ") ")"))))
            (pfx "- **Lock-Free Parallelism & Green Actors (`--acr`)**: "))
       (cond
         ((and (> tot 0) (= wins tot))
@@ -1681,12 +1682,12 @@
               (funcall mk-paren (list (if (null m-parts) nil m-lead) beat-seg)) "."))
         ((> tot 0)
          (if (not (null m-parts))
-           (cat pfx m-lead " (matches baselines" lang-s ").")
-           (cat pfx "Matches baselines" lang-s ".")))
+           (cat pfx m-lead (funcall mk-paren (list (cat "matches baselines" lang-s))) ".")
+           (cat pfx "Matches baselines" lang-s (funcall mk-paren nil) ".")))
         ((not (null m-parts))
-         (cat pfx m-lead "."))
+         (cat pfx m-lead (funcall mk-paren nil) "."))
         (t
-         (cat pfx "Unifies zero-copy fork-join (`par-let`/`pmap`/`pfold`), green actors, and ACR networking ([Concurrency Guide](docs/concurrency-guide.md)).")))))
+         (cat pfx "Unifies zero-copy fork-join (`par-let`/`pmap`/`pfold`), green actors, and ACR networking (" acr-links ").")))))
 
   ;; ===========================================================================
   ;; Markdown Builders (11-12): Alien-ML Benchmark Tables & Summary
