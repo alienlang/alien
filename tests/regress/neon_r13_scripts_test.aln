@@ -231,10 +231,9 @@
     (write-file (cat repo "/README.md")
       (cat "# Clean Repo\n\n"
            "See [Docs](docs/README.md).\n\n"
-           "| Col | Empty | Trail |\n"
-           "|---|---|---|\n"
-           "| a | " em " | " em "\n\n"
            "```text\n"
+           "| Col | Fenced |\n"
+           "|---|---|\n"
            "em inside fence " em " is allowed\n"
            "```\n"))
     (write-file (cat repo "/AGENTS.md")
@@ -247,7 +246,11 @@
            "| `verify/acr/` | `bench/verify/acr/` |\n\n"
            "Valid path: `bench/verify/acr/A.lean`.\n"))
     (write-file (cat repo "/docs/README.md") "# Docs Index\n\n- [Indexed](indexed.md#intro)\n")
-    (write-file (cat repo "/docs/indexed.md") "# Intro\n\nClean indexed doc.\n")
+    (write-file (cat repo "/docs/indexed.md")
+      (cat "# Intro\n\nClean indexed doc.\n\n"
+           "| Col | Empty | Trail |\n"
+           "|---|---|---|\n"
+           "| a | " em " | " em "\n"))
     (write-file (cat repo "/docs/rendered/README.md") "# Rendered\n\nOverview.\n")
     (write-file (cat repo "/docs/rendered/py/ignored.md") (cat "# Skip\n\nBad " em " host.corp.example\n"))
     (write-file (cat repo "/bench/sub/README.md") "# Bench Sub\n\nClean.\n")
@@ -355,6 +358,21 @@
                (cat (nth 1 r-sp) sp-err)))
          (_wc (write-file (cat repo "/docs/orphan.md")
                 "# Orphan\n\nClean: `next/mobile/app.ts` and `context/mobile/view.ts` stay allowed.\n"))
+         (_wt (write-file (cat repo "/README.md")
+                (cat "# Clean Repo\n\nSee [Docs](docs/README.md).\n\n"
+                     "| A | B |\n| --- | ---: |\n| 1 | 2 |\n\n"
+                     "> | C | D |\n> |---|---|\n\n"
+                     "<table><tr><td>x</td></tr></table>\n")))
+         (r-tbl (r13-exec (list runner script "--root" repo "--check")))
+         (tbl-err (nth 2 r-tbl))
+         (_7b (r13-assert (and (fx= (nth 0 r-tbl) 1)
+                               (r13-contains tbl-err "[README-TABLE] README.md:6:")
+                               (r13-contains tbl-err "[README-TABLE] README.md:10:")
+                               (r13-contains tbl-err "[README-TABLE] README.md:12:"))
+                "sync-doc-hygiene rejects Markdown, blockquote, and HTML tables in README.md"
+                (cat (nth 1 r-tbl) tbl-err)))
+         (_wr (write-file (cat repo "/README.md")
+                "# Clean Repo\n\nSee [Docs](docs/README.md).\n\n```markdown\n| A | B |\n| --- | --- |\n<table></table>\n```\n"))
          (r-end (r13-exec (list runner script "--root" repo "--check")))
          (_8 (r13-assert (fx= (nth 0 r-end) 0)
                "sync-doc-hygiene returns exit 0 once violations are removed"
