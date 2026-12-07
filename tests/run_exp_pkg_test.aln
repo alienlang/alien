@@ -185,7 +185,7 @@
 ;;;   autodiff Strict forward, hyper-dual and reverse derivative oracles, LM convergence and SHA-256 parity, plus 54,000 edge cases at -O2/GC64K.
 ;;;   ddg  Pure surface curvature, heat distances, harmonic UV, and implicit flow oracles; exact transcript parity and 60,000 edge trials.
 ;;;   geom3d  Exact hull and distance oracles, welded cube cases, and closed mesh processing. SHA-256 target parity and 51,200 malformed inputs at -O2/GC64K.
-;;;   delaunay  Exact planar geometry oracles, cross-target SHA-256 parity and 50,000 bounded rejections at -O2/GC64K.
+;;;   delaunay  Exact planar geometry oracles, cross-target SHA-256 parity and 51,200 bounded rejections at -O2/GC64K.
 ;;;   ann      exp.ann, exp.ann_hnsw, exp.ann_pq zero-caps strict compiles, exact/HNSW/PQ/IVF-PQ recall oracles, SHA-256 parity across -O1/-O2/GC64K/AArch64, 60,000 hostile/wide-int fuzz trials at -O2/GC64K, R74 regressions (f64-sound exact L2 certificate vs brute force, PQ centroid range, f64-sound PQ/IVF-PQ nearest-centroid certificates for far points, exact AHN1 slab round trip, stamped duplicate-edge checks; all modes + AArch64) and the full-degree AHN1 decode timing guard (tests/exp_ann_dos_time.aln, -O1/-O2).
 ;;;   sig_stats DPSS, Welch, Hilbert, Burg/Yule-Walker and FastICA oracles; SHA-256 parity and bounded validation.
 ;;;   survival  Strict Kaplan-Meier, logrank, competing-risks, Cox and AFT oracles, parity and edge trials.
@@ -2931,12 +2931,14 @@
 (def- run-delaunay ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
   (->> tally
     (run-catalog-count repo-dir)
-    (run-pdf-compiles repo-dir alien tmp-dir (list "delaunay_pred" "delaunay_tri" "delaunay_voronoi"))
+    (run-pdf-compiles repo-dir alien tmp-dir (list "delaunay_pred" "delaunay_tri" "delaunay_2d" "delaunay_voronoi"))
     (transcript-parity repo-dir alien tmp-dir "exp_delaunay" "tests/exp_delaunay_test.aln")
     (transcript-parity repo-dir alien tmp-dir "exp_delaunay_review" "tests/exp_delaunay_review_test.aln")
-    (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_delaunay 50,000 malformed inputs"
-      "tests/exp_delaunay_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
-      "DELAUNAY_EDGE_OK TRIALS=50000" (mem-limits 16777216 134217728 0) (list 'o2 'o2gc))))
+    (transcript-parity repo-dir alien tmp-dir "exp_delaunay_voronoi" "tests/exp_delaunay_voronoi_test.aln")
+    (transcript-parity repo-dir alien tmp-dir "exp_delaunay_voronoi_edge" "tests/exp_delaunay_voronoi_edge_test.aln")
+    (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_delaunay 51,200 malformed inputs"
+      "tests/exp_delaunay_voronoi_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
+      "DELAUNAY_EDGE_OK TRIALS=51200" (mem-limits 16777216 134217728 0) (list 'o2 'o2gc))))
 
 ;; Compiles all PGM modules, pins the oracle transcript across targets, and bounds hostile inputs.
 (def- run-pgm ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
