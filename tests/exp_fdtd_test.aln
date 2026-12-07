@@ -408,6 +408,38 @@
               (bits (ac/acoustic2d-pressure ac4)) (bits (m3/maxwell3d-ez m3a2))
               (bits (m3/maxwell3d-ez m3b2))))))
 
+;; Regression for R81 state-validity invariants: extreme-scale dimensionless CPML,
+;; time/step-count bounds in *-run, and CPML psi overflow rejection.
+(def- oracle-scale-state-invariants () -> str
+  (let* ((lim (m2/fdtd-default-limits))
+         (m2-hi (ok (m2/maxwell2d-init 8 8 1.0e-10 1.0e-10 1.0e-100 5.0e89 'cpml 'cpml 2 (r/None) (r/None) lim)))
+         (m2-lo (ok (m2/maxwell2d-init 8 8 1.0e50 1.0e50 1.0e100 1.0e-51 'cpml 'cpml 2 (r/None) (r/None) lim)))
+         (ac-hi (ok (ac/acoustic2d-init-uniform 8 8 1.0e-10 1.0e-10 1.0e-100 5.0e89 1.0e-100 'cpml 'cpml 2 lim)))
+         (z64 (f64-vec-make 64 0.0))
+         (seed64 (f64-vec-set (f64-vec-make 64 0.0) 27 1.0))
+         (m2-hi1 (ok (m2/maxwell2d-run (ok (m2/maxwell2d-set-fields m2-hi seed64 z64 z64)) 4 (vec) 1)))
+         (m2-hi4 (ok (m2/maxwell2d-run (ok (m2/maxwell2d-set-fields m2-hi seed64 z64 z64)) 4 (vec) 4)))
+         (ac-hi1 (ok (ac/acoustic2d-run (ok (ac/acoustic2d-set-fields ac-hi seed64 z64 z64)) 4 (vec) 1)))
+         (m2-tovf (ok (m2/maxwell2d-init 8 8 1.0e100 1.0e100 1.0e100 0.5 'pec 'pec 0 (r/None) (r/None) lim)))
+         (m3-tovf (ok (m3/maxwell3d-init 4 4 4 1.0e100 1.0e100 1.0e100 1.0e100 0.5 'pec 'pec 'pec (r/None) lim)))
+         (ac-tovf (ok (ac/acoustic2d-init-uniform 8 8 1.0e100 1.0e100 1.0e100 0.5 1.0 'free 'free 0 lim)))
+         (m2-psi0 (ok (m2/maxwell2d-init 8 8 1.0e-10 1.0e-10 5.0e-11 1.0 'cpml 'cpml 2 (r/None) (r/None) lim)))
+         (m2-psi1 (ok (m2/maxwell2d-set-fields m2-psi0 (f64-vec-set (f64-vec-make 64 0.0) 9 1.0e96) z64 z64)))
+         (ac-psi0 (ok (ac/acoustic2d-init-uniform 8 8 1.0e-10 1.0e-10 5.0e-11 1.0 1.0 'cpml 'cpml 2 lim)))
+         (ac-psi1 (ok (ac/acoustic2d-set-fields ac-psi0 (f64-vec-set (f64-vec-make 64 0.0) 9 1.0e96) z64 z64))))
+    (require (and (m2/maxwell2d-valid? m2-hi) (m2/maxwell2d-valid? m2-lo) (ac/acoustic2d-valid? ac-hi)
+                  (m2/maxwell2d-valid? m2-hi1) (ac/acoustic2d-valid? ac-hi1)
+                  (equal (bits (m2/maxwell2d-ez m2-hi1)) (bits (m2/maxwell2d-ez m2-hi4))))
+      "R81 extreme-scale dimensionless CPML validity or parity failed")
+    (require (and (r/err-p (m2/maxwell2d-run m2-tovf 2 (vec) 1))
+                  (r/err-p (m3/maxwell3d-run m3-tovf 2 (vec) 1))
+                  (r/err-p (ac/acoustic2d-run ac-tovf 2 (vec) 1)))
+      "R81 physical time overflow must fail closed in *-run")
+    (require (and (r/err-p (m2/maxwell2d-run m2-psi1 1 (vec) 1))
+                  (r/err-p (ac/acoustic2d-run ac-psi1 1 (vec) 1)))
+      "R81 CPML psi overflow must fail closed in *-run")
+    (sha256 (cat (bits (m2/maxwell2d-ez m2-hi4)) (bits (ac/acoustic2d-pressure ac-hi1))))))
+
 ;; Run all exact physics oracles and return the pinned raw-IEEE SHA-256 summary marker.
 (def main () -> str
   (bind (h-cav2 r2 d2) (oracle-maxwell2d-cavity)
@@ -417,10 +449,12 @@
           (bind (h-ae dae) (oracle-acoustic-energy)
             (let* ((h-par (oracle-parallel-parity))
                    (h-wall (oracle-wall-sources))
-                   (digest (hex (sha256 (cat h-cav2 h-cpml h-fres h-3d h-ae h-par h-wall)) 0 "")))
+                   (h-r81 (oracle-scale-state-invariants))
+                   (digest (hex (sha256 (cat h-cav2 h-cpml h-fres h-3d h-ae h-par h-wall)) 0 ""))
+                   (r81-hex (hex h-r81 0 "")))
               (cat "FDTD_OK " digest " ALL_TESTS_PASSED"
                 "; cav2d_ratio=" (f64->str r2) " drift=" (f64->str d2)
                 "; cav3d_ratio=" (f64->str r3) " divH=" (f64->str dh3)
                 "; cpml_em=" (f64->str em-cpml) " cpml_ac=" (f64->str ac-cpml)
                 "; fresnel_em=" (f64->str r-em) " fresnel_ac=" (f64->str r-ac)
-                "; ac_drift=" (f64->str dae)))))))))
+                "; ac_drift=" (f64->str dae) "; r81=" r81-hex))))))))
