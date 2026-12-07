@@ -355,9 +355,25 @@
 (def- bits ((xs (list f64))) -> (list int)
   (if (null xs) nil (cons (f64->bits (car xs)) (bits (cdr xs)))))
 
+;; Strongly aspheric oblique rays must hit via cold bracketing when both conic and vertex-plane seeds miss.
+(def strong-asphere-regression () -> f64
+  (let* ((lim (o/optics-default-limits))
+         (s1 (ok (o/optics-surface 10.0 0.1 0.0 -0.001 0.0 0.0 10.0 1.0 1.5 'refract)))
+         (r1 (ok (o/optics-ray 8.0 0.0 0.0 0.2 0.0 (f64sqrt 0.96) 1.0)))
+         (p1 (exit-ray (ok (o/optics-trace-ray r1 (list s1) lim))))
+         (x1 (o/opticalray-x p1)) (r21 (f64* x1 x1))
+         (sag1 (f64+ (f64/ (f64* 0.1 r21) (f64+ 1.0 (f64sqrt (f64- 1.0 (f64* 0.01 r21))))) (f64* -0.001 (f64* r21 r21))))
+         (s2 (ok (o/optics-surface 10.0 0.1 1.5 -0.005 0.0 0.0 10.0 1.0 1.5 'refract)))
+         (r2 (ok (o/optics-ray 2.0 0.0 0.0 0.4 0.0 (f64sqrt 0.84) 1.0)))
+         (p2 (exit-ray (ok (o/optics-trace-ray r2 (list s2) lim))))
+         (x2 (o/opticalray-x p2)) (r22 (f64* x2 x2))
+         (sag2 (f64+ (f64/ (f64* 0.1 r22) (f64+ 1.0 (f64sqrt (f64- 1.0 (f64* 0.025 r22))))) (f64* -0.005 (f64* r22 r22)))))
+    (check "strongly aspheric oblique ray bracketing"
+      (largest (list (delta (f64- (o/opticalray-z p1) 10.0) sag1) (delta (f64- (o/opticalray-z p2) 10.0) sag2))) 1e-12)))
+
 ;; Prints the exact raw bits of measured residuals so the runner can compare SHA-256 across targets.
 (def main () -> str
   (let ((x (append (ray-oracles)
-              (list (sphere-root-regression) (parabola-root-regression) (cancelled-sag-regression) (grazing-regression) (tiny-aperture-regression))
+              (list (sphere-root-regression) (parabola-root-regression) (cancelled-sag-regression) (grazing-regression) (tiny-aperture-regression) (strong-asphere-regression))
               (list (cardinal) (self-focus) (cavity-oracle) (symmetric-cavity)) (modes) (list (seidel)) (diffraction))))
     (cat "OPTICS_ORACLES_OK " (str x) " BITS=" (str (bits x)) " ALL_TESTS_PASSED")))
