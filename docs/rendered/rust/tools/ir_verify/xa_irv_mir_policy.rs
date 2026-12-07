@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 113 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -2674,7 +2674,12 @@ pub fn xav_amir_st_cfie(st: XaiAmirSt, a: i64, b: i64, m: Val, e: i64) -> XaiAmi
 /// State `st` with CFI words `a`, `b` and memory map `m` (slots 14..16) and its environment word kept, minus every WR
 /// code word `b` no longer marks W (WR is a subset of W).
 pub fn xav_amir_st_cfi(st: XaiAmirSt, a: i64, b: i64, m: Val) -> XaiAmirSt {
-    xav_amir_st_cfie(st, a, b, m, (al_at(st, 17) & (65535 | (b & 4294901760))))
+    xav_amir_st_cfie(st, a, b, m, (al_at(st, 17) & (4294967296 | (65535 | (b & 4294901760)))))
+}
+
+/// True when environment word `e` (slot 17) carries EN: r10 is still the very closure the function was entered with.
+pub fn xav_cfe_en_p(e: i64) -> bool {
+    (!((e & 4294967296) == 0))
 }
 
 /// State `dst` carrying the CFI slots of `src`.
@@ -3142,13 +3147,18 @@ fn xav_cfe_r10_p(e: i64, s: Val) -> bool {
 /// as {s}; a copy from r10 or a Q register, or a cmov between two of them, keeps r10's value); a copy of r10 or a Q
 /// register joins Q, any other write leaves it; a copy keeps the WR mark of its source, a cmov only when both sides
 /// carry it, and `mov d, [c+4]` of a guarded closure `c` (a W code word, xav-amir-cfi-load-dst) is WR when `c` is
-/// r10 or in Q. WR stays a subset of the post-step W marks.
+/// r10 or in Q. WR stays a subset of the post-step W marks, and EN survives only while r10 keeps its value.
 pub fn xav_amir_cfi_env_step(ins: Vec<Val>, st: XaiAmirSt, wmask: i64, nb: i64) -> i64 {
     let ew = al_at(st, 17);
     if (wmask == 0) {
-        ew
+        if ((ew < 4294967296) || ((xav_gpr_write_superset(ins) & 1024) == 0)) {
+            ew
+        } else {
+            (ew & 4294967295)
+        }
     } else {
         let op = head(ins);
+        let en = (ew & 4294967296);
         let e = (ew & 65535);
         let wr = ((ew >> 16) & 65535);
         let cp = ((op == 1) || ((op == 14) && (xav_i3(ins) == 0)));
@@ -3160,20 +3170,20 @@ pub fn xav_amir_cfi_env_step(ins: Vec<Val>, st: XaiAmirSt, wmask: i64, nb: i64) 
         let wr1 = (wr & keep);
         if (!((wmask & 1024) == 0)) {
             if ((al_truthy(&(cp)) || (op == 76)) && (d == 10) && al_truthy(&(s_r10))) {
-                (ew & (65535 | (nb & 4294901760)))
+                (ew & (4294967296 | (65535 | (nb & 4294901760))))
             } else if (al_truthy(&(cp)) && (d == 10) && al_truthy(&(fixnump(s))) && (s >= 0) && (s < 16)) {
                 xav_bitm(s)
             } else {
                 0
             }
         } else if (al_truthy(&(cp)) && al_truthy(&(fixnump(d))) && (d >= 0) && (d < 16)) {
-            ((if al_truthy(&(s_r10)) { (e1 | xav_bitm(d)) } else { e1 }) | al_wrap((((wr1 | if (al_truthy(&(fixnump(s))) && (s >= 0) && (s < 16) && (!((wr & xav_bitm(s)) == 0))) {
+            (en | ((if al_truthy(&(s_r10)) { (e1 | xav_bitm(d)) } else { e1 }) | al_wrap((((wr1 | if (al_truthy(&(fixnump(s))) && (s >= 0) && (s < 16) && (!((wr & xav_bitm(s)) == 0))) {
                 xav_bitm(d)
             } else {
                 0
-            }) & (nb >> 16)) << 16)))
+            }) & (nb >> 16)) << 16))))
         } else if ((op == 76) && al_truthy(&(fixnump(d))) && (d >= 0) && (d < 16)) {
-            ((if (al_truthy(&(s_r10)) && (!((e & xav_bitm(d)) == 0))) { (e1 | xav_bitm(d)) } else { e1 }) | al_wrap((((wr1 | if (al_truthy(&(fixnump(s))) &&
+            (en | ((if (al_truthy(&(s_r10)) && (!((e & xav_bitm(d)) == 0))) { (e1 | xav_bitm(d)) } else { e1 }) | al_wrap((((wr1 | if (al_truthy(&(fixnump(s))) &&
                     (s >= 0) &&
                     (s < 16) &&
                     (!((wr & xav_bitm(s)) == 0)) &&
@@ -3181,16 +3191,16 @@ pub fn xav_amir_cfi_env_step(ins: Vec<Val>, st: XaiAmirSt, wmask: i64, nb: i64) 
                 xav_bitm(d)
             } else {
                 0
-            }) & (nb >> 16)) << 16)))
+            }) & (nb >> 16)) << 16))))
         } else if ((op == 2) &&
             (xav_i3(ins) == 4) &&
             al_truthy(&(s_r10)) &&
             al_truthy(&(fixnump(d))) &&
             (d >= 0) &&
             (d < 16)) {
-            (e1 | al_wrap((((wr1 | xav_bitm(d)) & (nb >> 16)) << 16)))
+            (en | (e1 | al_wrap((((wr1 | xav_bitm(d)) & (nb >> 16)) << 16))))
         } else {
-            (e1 | al_wrap(((wr1 & (nb >> 16)) << 16)))
+            (en | (e1 | al_wrap(((wr1 & (nb >> 16)) << 16))))
         }
     }
 }
@@ -3642,34 +3652,134 @@ fn xav_amir_lrip_src(imap: XaiInstVec, i: i64, r: i64, rem: i64) -> Val {
     }
 }
 
-/// Closure-environment check of transfer `ins` at `idx` in state `st`: a user function that reads r10 on entry
-/// (xav-amir-env-reader-p) takes its captured values from the closure in r10, so r10 must be a guarded closure there
-/// (an entry's own r10 counts, xav-amir-entry-st) and no static closure record (S: its 40 bytes hold no captured slot,
-/// xav-sclo-err). A direct call or jump names its callee; an indirect transfer through an exact entry address (E) is
-/// resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
-pub fn xav_amir_cfi_env_err(ins: Vec<Val>, st: XaiAmirSt, imap: XaiInstVec, rt_tbls: Vec<Val>, idx: i64) -> String {
+/// Closure-environment check of transfer `ins` at `idx` of function `fn-name` in state `st`: a user function that reads
+/// r10 on entry (xav-amir-env-reader-p) takes its captured values from the closure in r10, which holds them only when it
+/// is the closure the body was allocated for, the one whose code word an indirect closure transfer jumps through
+/// (xav-amir-cfi-tgt-err). Any other entry is refused: a direct call or jump naming the reader, and an indirect
+/// transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
+/// while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
+pub fn xav_amir_cfi_env_err(ins: Vec<Val>, st: XaiAmirSt, imap: XaiInstVec, rt_tbls: Vec<Val>, idx: i64, fn_name: String) -> String {
     let op = head(ins);
-    let g = xav_cfi_has_p(al_at(st, 15), 0, 10);
-    let s = xav_cfi_has_p(al_at(st, 14), 16, 10);
     let tgt = (if ((op == 7) || (op == 8) || (op == 9)) { xav_i1(ins) } else { (if ((op == 5) || (op == 6)) { xav_i2(ins) } else { None }) });
     let ireg = (if ((op == 59) || (op == 60)) { xav_i1(ins) } else { (if (tgt == "rt_tail_guard") { 11 } else { -1 }) });
-    let lbl = (if (al_truthy(&(g)) && (!al_truthy(&(s)))) { None } else { (if (stringp(tgt) && (!(al_truthy(&(string_eq_at(tgt, 0, "rt_")))))) { tgt } else { (if (al_truthy(&(fixnump(ireg))) &&
+    let lbl = (if (stringp(tgt) && (!(al_truthy(&(string_eq_at(tgt, 0, "rt_")))))) { tgt } else { (if (al_truthy(&(fixnump(ireg))) &&
         (ireg >= 0) &&
-        al_truthy(&(xav_cfi_has_p(al_at(st, 14), 32, ireg)))) { {
+        al_truthy(&(xav_cfi_has_p(al_at(st, 14), 32, ireg))) &&
+        ((xav_rt_tbl(rt_tbls, 12, HashMap::new())).len() > 0)) { {
         let l = xav_amir_lrip_src(imap, al_wrap((idx - 1)), ireg, 24);
         if l.is_none() {
             sym("unknown")
         } else {
             l
         }
-    } } else { None }) }) });
+    } } else { None }) });
     if (!(al_eq(lbl, sym("unknown")) ||
         (stringp(lbl) && al_truthy(&(xav_amir_env_reader_p(lbl, rt_tbls)))))) {
         ""
-    } else if (!al_truthy(&(g))) {
-        concat("function ", (if stringp(lbl) { lbl } else { "<indirect entry>" }), " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure")
+    } else if ((lbl == fn_name) && al_truthy(&(xav_cfe_en_p(al_at(st, 17))))) {
+        ""
     } else {
-        concat("function ", (if stringp(lbl) { lbl } else { "<indirect entry>" }), " reads r10 as its closure environment but is entered with a static closure record in r10", " (no captured slots)")
+        concat("function ", (if stringp(lbl) { lbl } else { "<indirect entry>" }), " reads r10 as its closure environment but is entered ", xav_amir_env_entry_why(st, (lbl == fn_name)))
+    }
+}
+
+/// Why state `st` may not enter a function that reads r10 on entry (xav-amir-cfi-env-err; `self-p` a self transfer,
+/// the edge back into its entry block included): the existing guard and static-record reasons first, then the
+/// identity reason (another closure, even a guarded one, may hold fewer captured slots than the body reads).
+// local
+fn xav_amir_env_entry_why(st: XaiAmirSt, self_p: bool) -> String {
+    if (!(al_truthy(&(xav_cfi_has_p(al_at(st, 15), 0, 10))))) {
+        "with an r10 that is not a guarded closure"
+    } else if al_truthy(&(xav_cfi_has_p(al_at(st, 14), 16, 10))) {
+        "with a static closure record in r10 (no captured slots)"
+    } else if al_truthy(&(self_p)) {
+        "again with an r10 other than its unmodified entry closure"
+    } else {
+        "directly, not through the code word of its own closure (another closure may hold fewer captured slots)"
+    }
+}
+
+/// Immediate the last same-block write of GPR `r` before `imap[i]` stored (`mov r, imm`, or a zeroing `xor` / `sub r,
+/// r`; scanning back at most `rem` instructions), or nil when a label, call, any other write or the limit comes first.
+// local
+fn xav_amir_const_src(imap: XaiInstVec, i: i64, r: i64, rem: i64) -> Val {
+    if ((i < 0) || (rem < 0)) {
+        None
+    } else {
+        let ins = al_at(imap, i);
+        let op = head(ins);
+        if ((op == 0) || (op == 9) || (op == 59)) {
+            None
+        } else if ((xav_gpr_write_superset(ins) & xav_bit(r)) == 0) {
+            xav_amir_const_src(imap, al_wrap((i - 1)), r, al_wrap((rem - 1)))
+        } else if ((op == 4) && (xav_i1(ins) == r) && al_truthy(&(fixnump(xav_i2(ins))))) {
+            xav_i2(ins)
+        } else if (((op == 24) || (op == 27) || (op == 163)) && (xav_i1(ins) == r) && (xav_i2(ins) == r)) {
+            0
+        } else {
+            None
+        }
+    }
+}
+
+/// Number of SysV argument registers (rdi, rsi, rdx, rcx, r8, r9 in order) up to the last one GPR mask `m` holds: the
+/// arity a closure body with live-on-entry mask `m` must declare.
+pub fn xav_amir_arity_need(m: i64) -> i64 {
+    if (!((m & 512) == 0)) {
+        6
+    } else if (!((m & 256) == 0)) {
+        5
+    } else if (!((m & 2) == 0)) {
+        4
+    } else if (!((m & 4) == 0)) {
+        3
+    } else if (!((m & 64) == 0)) {
+        2
+    } else if (!((m & 128) == 0)) {
+        1
+    } else {
+        0
+    }
+}
+
+/// Capture-count and arity check of a transfer to rt_alloc_clo at `idx` of `imap` from state `st`: the closure body it
+/// allocates for (the same-block lea-rip of rdi, xav-amir-lrip-src) reads `k` captured slots of its environment (rt-tbls
+/// slot 12, xav-amir-env-extents; 0 when it reads none), so `nenv` in rdx must be a same-block constant of at least `k`
+/// (xav-amir-const-src); and it reads the argument registers of its live-on-entry mask (rt-tbls slot 7), so the arity
+/// in rsi must be a same-block constant covering them (a negative one never passes an arity guard): a guarded closure
+/// call trusts the arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry
+/// address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
+/// define (but in Tier A another unit's export) fail closed.
+// local
+fn xav_amir_alloc_clo_err(st: XaiAmirSt, imap: XaiInstVec, idx: i64, rt_tbls: Vec<Val>) -> String {
+    if (!(al_truthy(&(xav_cfi_has_p(al_at(st, 14), 32, 7))))) {
+        ""
+    } else {
+        let lbl = xav_amir_lrip_src(imap, al_wrap((idx - 1)), 7, 64);
+        let ext = xav_rt_tbl(rt_tbls, 12, HashMap::new());
+        let amap = xav_rt_tbl(rt_tbls, 7, HashMap::new());
+        let k = (if (!stringp(lbl)) { 0 } else { (if ext.contains_key(lbl) { ext.get(lbl) } else { 0 }) });
+        let need = (if (stringp(lbl) && amap.contains_key(lbl)) { xav_amir_arity_need(amap.get(lbl)) } else { 0 });
+        let arity = (if (need > 0) { xav_amir_const_src(imap, al_wrap((idx - 1)), 6, 64) } else { 0 });
+        let nenv = (if (k > 0) { xav_amir_const_src(imap, al_wrap((idx - 1)), 2, 64) } else { 0 });
+        if (!stringp(lbl)) {
+            "rt_alloc_clo code pointer rdi is not a same-block lea-rip of a function entry"
+        } else if ((!amap.contains_key(lbl)) &&
+            (al_truthy(&(xav_rt_strict_unpriv_p(rt_tbls))) || al_truthy(&(xav_amir_fn_same_unit_p(lbl))))) {
+            concat("rt_alloc_clo of ", lbl, ", a closure body this dump does not define (its captured slots are unknown)")
+        } else if ((need > 0) && ((!al_truthy(&(fixnump(arity)))) || ((arity >= 0) && (arity < need)))) {
+            concat("rt_alloc_clo of ", lbl, " declares arity ", (if al_truthy(&(fixnump(arity))) { arity.to_string() } else { "<no same-block constant>" }), " in rsi, but its body reads ", need.to_string(), " argument registers")
+        } else if (k == 0) {
+            ""
+        } else if (k >= xav_env_unbounded()) {
+            concat("rt_alloc_clo of ", lbl, ", whose closure environment escapes or is read at an unknown offset")
+        } else if (!al_truthy(&(fixnump(nenv)))) {
+            concat("rt_alloc_clo of ", lbl, " (its body reads ", k.to_string(), " captured slots) with no same-block constant nenv in rdx")
+        } else if (nenv < k) {
+            concat("rt_alloc_clo of ", lbl, " allocates ", nenv.to_string(), " captured slots, but its body reads ", k.to_string())
+        } else {
+            ""
+        }
     }
 }
 
@@ -3728,19 +3838,22 @@ pub fn xav_amir_fuel_tick_err(ins: Vec<Val>, imap: XaiInstVec, idx: i64) -> Stri
     }
 }
 
-/// True when every edge of `edges` into the entry block 0 carries a guarded closure in r10 that is no static closure
-/// record (xav-amir-cfi-env-err): a jump back to the entry of a function that reads r10 on entry re-enters its body
-/// with that environment (`need` bit 2, xav-amir-verify-fn).
-// local
-fn xav_amir_entry_edges_ok_p(edges: XaiEdgeList) -> bool {
+/// Why some edge of `edges` into the entry block 0 of a function that reads r10 on entry may not re-enter its body
+/// (`need` bit 2, xav-amir-verify-fn), or "": every such edge must still carry the unmodified entry closure in r10
+/// (EN, xav-cfe-en-p), since a jump back re-enters the body with that environment (xav-amir-cfi-env-err).
+pub fn xav_amir_entry_edges_err(edges: XaiEdgeList) -> String {
     if edges.is_none() {
-        true
-    } else if ((head(head(edges)) == 0) &&
-        ((!(al_truthy(&(xav_cfi_has_p(al_at(tail(head(edges)), 15), 0, 10))))) ||
-            al_truthy(&(xav_cfi_has_p(al_at(tail(head(edges)), 14), 16, 10))))) {
-        None
+        ""
+    } else if ((head(head(edges)) == 0) && (!(al_truthy(&(xav_cfe_en_p(al_at(tail(head(edges)), 17))))))) {
+        let st = tail(head(edges));
+        concat("jump back to the entry of a function that reads r10 as its closure environment with an r10 ", if ((!(al_truthy(&(xav_cfi_has_p(al_at(st, 15), 0, 10))))) ||
+                al_truthy(&(xav_cfi_has_p(al_at(st, 14), 16, 10)))) {
+            "that is not a guarded closure (or is a static closure record)"
+        } else {
+            "other than its unmodified entry closure"
+        })
     } else {
-        xav_amir_entry_edges_ok_p(tail(edges))
+        xav_amir_entry_edges_err(tail(edges))
     }
 }
 
