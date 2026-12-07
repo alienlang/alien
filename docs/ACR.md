@@ -117,7 +117,7 @@ build/alien-run --lib-dir lib tests/acr/run-acr-a64-tests.aln --qemu "$(command 
 
 ### `ALIEN_ACR_*` runtime environment variables
 
-Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1488). The dirty pool reads its own setting when the pool starts.
+Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/xa_acr_runtime_sched.aln#L1496). The dirty pool reads its own setting when the pool starts.
 
 | Environment variable | Range | Default | Purpose |
 |---|---|---|---|
@@ -131,7 +131,7 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 | `ALIEN_ACR_SLAB` | `0..1` | `1` | Enable 256-slot slab actor regions and per-worker magazines (`0` selects per-actor mappings) |
 | `ALIEN_ACR_GUARD_PAGES` | `0..1` | `0` | Force per-actor mappings with a `PROT_NONE` guard page below every actor stack |
 | `ALIEN_ACR_NURSERY_KB` | `16..256` | `16` | Initial per-actor nursery size in KiB |
-| `ALIEN_ACR_NURSERY_MAX` | `0..262144` | `262144` | Adaptive nursery limit in bytes for slab actors; `0` disables adaptive growth |
+| `ALIEN_ACR_NURSERY_MAX` | `0..262144` | automatic | Explicit adaptive nursery limit in bytes for slab actors; `0` disables adaptive growth |
 | `ALIEN_ACR_TC_CACHE` | `0..1000000` | `1024` | Max attached pooled TCs retained across `recv` parks (`0` detaches every clean `recv`-parked slab actor) |
 | `ALIEN_ACR_MSG_POOL_CAP` | `0..65536` | `4096` (x64) / `1024` (AArch64) | Max pooled non-immediate ACR message nodes (16 MiB default). At `>= 512` nodes each worker also keeps a lock-free magazine of at most 256 KiB (64 nodes on x64, 16 on AArch64, outside the cap and never trimmed) that refills and spills in half-magazine batches. The global pool is trimmed to a 1 MiB warm floor only after 250 ms without pool activity (idle hysteresis; idle workers wake once the deferred trim is due), at most 256 nodes per native-main wait, and every pooled node and magazine is drained on `--lib` shutdown |
 | `ALIEN_ACR_OLD_POOL_CAP` | `0..1073741824` | `67108864` (64 MiB) | Byte cap for the power-of-2 ACR old-gen slab pool (`64K`/`128K`/`256K`/`512K`; `0` disables pooling; native ACR executables read it on first pool use, so it also covers a native-main GC before the first spawn. `--acr --lib` embedded objects do not populate `rt_cli_envp`, so they ignore this variable and use the 64 MiB default; `--lib` shutdown stores a `-1` sentinel so late frees unmap instead of re-pooling; trimmed at idle to a 4 MiB global warm floor, 1 MiB when cap < 4 MiB, 0 under low cap, and drained on `--lib` shutdown). Pooled slabs stay resident only up to 1 MiB of pooled bytes; past that, `rt_acr_old_zero` drops each freed slab's used pages after the first with `MADV_DONTNEED` (once a one-time probe has shown that a successful drop zeroes pages, never on Apple, whose `MADV_FREE` may keep the bytes; otherwise, and whenever a drop fails, it zeroes them by hand), so a burst of major GCs cannot keep tens of MiB of garbage resident |
@@ -156,7 +156,7 @@ Scheduler settings are read at initialization by [`rt_acr_ensure_sched`](../src/
 | `ALIEN_ACR_HEAP_QUOTA_KB` | `1..1048576` | unset | Default per-actor heap quota in KiB for `qos-spawn-quoted` (requires rt-qos) |
 | `ALIEN_ACR_MBOX_WATERMARK` | `1..1048576` | `1024` | Default high watermark for bounded QoS mailboxes (requires rt-qos) |
 
-Slab actors start at `ALIEN_ACR_NURSERY_KB`, normally 16 KiB. After sustained allocation pressure, a collection can double the empty nursery up to `ALIEN_ACR_NURSERY_MAX`. The cap also honors a smaller configured `--gc-size` and rounds down to a 16 KiB boundary. It does not change the initial slab size or limit individual allocations. Eligible `recv` parks return a grown nursery to the slab size before detaching; actor exit releases any external nursery still owned.
+Slab actors start at `ALIEN_ACR_NURSERY_KB`, normally 16 KiB. After sustained allocation pressure, a collection can double the empty nursery. The automatic policy grows up to 64 KiB for small-object churn. It can grow further, up to 256 KiB, when a large allocation request would benefit from a larger nursery or when the next size times the live actor count fits a 4 MiB budget. This estimate guides growth; it does not reserve or cap process memory. An explicit `ALIEN_ACR_NURSERY_MAX` replaces this policy with a size limit. The limit also honors a smaller configured `--gc-size` and rounds down to a 16 KiB boundary. It does not change the initial slab size or limit individual allocations. Eligible `recv` parks return a grown nursery to the slab size before detaching; actor exit releases any external nursery still owned.
 
 For TCP accept on Linux epoll, a blocking accept samples the listener's readiness epoch before its nonblocking `accept4`. If another acceptor consumes the edge before the waiter links, the epoch check retries rather than parking on a listen queue that may still be nonempty. This does not add a syscall to an uncontended accept.
 
