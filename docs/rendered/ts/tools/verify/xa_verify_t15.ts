@@ -285,7 +285,10 @@ export function xanT15SubstSym(e: unknown, from: unknown, to_2: unknown): unknow
   }
 }
 
-/** True when a type (through plain aliases) contains a record anywhere below a container head. */
+/**
+ * True when a type (through plain aliases) contains a record anywhere below a container head (a quoted singleton
+ * symbol `'circle` is a literal, never a type reference, even when it case-folds to an alias name).
+ */
 // local
 function xanT15NestedRecP(ty: unknown, rc: unknown, top: boolean, depth: bigint): boolean {
   if ((depth > 64n)) {
@@ -299,6 +302,8 @@ function xanT15NestedRecP(ty: unknown, rc: unknown, top: boolean, depth: bigint)
         ? true
         : ((!al_truthy(top)) ? stringEqAt(s, 0n, xanT15RecPfx()) : null)
     );
+  } else if ((pairp(ty) && al_eq(head(ty), sym("quote")))) {
+    return null;
   } else if ((pairp(ty) && al_truthy(xanProperListP(ty)))) {
     return xanT15NestedRecListP(tail(ty), rc, depth);
   } else {

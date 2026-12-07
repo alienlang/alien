@@ -159,16 +159,13 @@
   (def- key-bytes ((d f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n) sb (key-bytes d (fx+ i 1) n (strbuf-push-f64! sb (f64+ (f64-vec-ref d i) 0.0)))))
 
-  ;; Digit k (11, 11 and 10 bits of the low then the high 32-bit key word) of key j in the byte string s.
-  (defmacro key-digit (s j k)
-    `(let* ((kd-k ,k) (kd-w (bytes-u32-at ,s (fx+ (fx* 8 ,j) (if (fx< kd-k 3) 0 4)))) (kd-m (fxmod kd-k 3)))
-       (fxand (fxshr kd-w (fx* 11 kd-m)) (if (fx= kd-m 2) 1023 2047))))
-
-  ;; Counts all six key digits of every lane in one pass into six 2048-lane histograms from lane c.
+  ;; Writes the packed word (lo32 << 24) | i of every lane (lanes are below 2^24) at lane i while counting all six
+  ;; key digits (11, 11 and 10 bits of the low then the high 32-bit key word) into six 2048-lane histograms from c.
   (def- digit-count ((s str) (i i64) (n i64) (c i64) (w !i64-vec)) -> !i64-vec
     (if (fx>= i n) w
       (let* ((l (bytes-u32-at s (fx* 8 i))) (h (bytes-u32-at s (fx+ (fx* 8 i) 4)))
-             (k0 (fx+ c (fxand l 2047))) ((w0 !i64-vec) (i64-vec-set w k0 (fx+ (i64-vec-ref w k0) 1)))
+             ((a !i64-vec) (i64-vec-set w i (fxor (fxshl l 24) i)))
+             (k0 (fx+ c (fxand l 2047))) ((w0 !i64-vec) (i64-vec-set a k0 (fx+ (i64-vec-ref a k0) 1)))
              (k1 (fx+ c (fx+ 2048 (fxand (fxshr l 11) 2047)))) ((w1 !i64-vec) (i64-vec-set w0 k1 (fx+ (i64-vec-ref w0 k1) 1)))
              (k2 (fx+ c (fx+ 4096 (fxshr l 22)))) ((w2 !i64-vec) (i64-vec-set w1 k2 (fx+ (i64-vec-ref w1 k2) 1)))
              (k3 (fx+ c (fx+ 6144 (fxand h 2047)))) ((w3 !i64-vec) (i64-vec-set w2 k3 (fx+ (i64-vec-ref w2 k3) 1)))
@@ -181,28 +178,33 @@
     (if (fx>= k end) w
       (let ((v (i64-vec-ref w k))) (digit-scan (i64-vec-set w k acc) (fx+ k 1) end (fx+ acc v)))))
 
-  ;; Stable scatter of the n lane ids at so into dst by digit k through the bucket offsets at cb.
-  (def- digit-move ((s str) (w !i64-vec) (so i64) (dst i64) (cb i64) (k i64) (i i64) (n i64)) -> !i64-vec
+  ;; Stable scatter of the n packed words at so into dst by the digit (word >> shift) & mask through the bucket
+  ;; offsets at cb, so each pass reads its keys in order instead of by lane id.
+  (def- digit-move ((w !i64-vec) (so i64) (dst i64) (cb i64) (shift i64) (mask i64) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) w
-      (let* ((id (i64-vec-ref w (fx+ so i))) (slot (fx+ cb (key-digit s id k))) (pos (i64-vec-ref w slot))
-             ((a !i64-vec) (i64-vec-set w slot (fx+ pos 1))))
-        (digit-move s (i64-vec-set a (fx+ dst pos) id) so dst cb k (fx+ i 1) n))))
+      (let* ((x (i64-vec-ref w (fx+ so i))) (slot (fx+ cb (fxand (fxshr x shift) mask))) (pos (i64-vec-ref w slot)))
+        (digit-move (i64-vec-set (i64-vec-set w slot (fx+ pos 1)) (fx+ dst pos) x) so dst cb shift mask (fx+ i 1) n))))
 
-  ;; Runs the LSD passes for digits k..5, skipping digits every key shares; the sorted ids end at lane so.
+  ;; Rekeys the n packed words at so in place from the low to the high 32-bit word of their key in s.
+  (def- digit-rekey ((s str) (w !i64-vec) (so i64) (i i64) (n i64)) -> !i64-vec
+    (if (fx>= i n) w
+      (let* ((j (fx+ so i)) (id (fxand (i64-vec-ref w j) 16777215)))
+        (digit-rekey s (i64-vec-set w j (fxor (fxshl (bytes-u32-at s (fx+ (fx* 8 id) 4)) 24) id)) so (fx+ i 1) n))))
+
+  ;; Runs the LSD passes for digits k..5, skipping digits every key shares, with the words rekeyed to the high key
+  ;; word before digit 3; the sorted words end at lane so.
   (def- digit-passes ((s str) (w !i64-vec) (so i64) (dst i64) (c i64) (k i64) (n i64)) -> (pair i64 i64-vec)
     (if (fx>= k 6) (cons so w)
-      (let ((cb (fx+ c (fx* 2048 k))))
-        (if (fx= (i64-vec-ref w (fx+ cb (key-digit s 0 k))) n)
-          (digit-passes s w so dst c (fx+ k 1) n)
-          (digit-passes s (digit-move s (digit-scan w cb (fx+ cb 2048) 0) so dst cb k 0 n) dst so c (fx+ k 1) n)))))
+      (let* (((v !i64-vec) (if (fx= k 3) (digit-rekey s w so 0 n) w))
+             (shift (fx+ 24 (fx* 11 (fxmod k 3)))) (mask (if (fx= (fxmod k 3) 2) 1023 2047)) (cb (fx+ c (fx* 2048 k))))
+        (if (fx= (i64-vec-ref v (fx+ cb (fxand (fxshr (i64-vec-ref v so) shift) mask))) n)
+          (digit-passes s v so dst c (fx+ k 1) n)
+          (digit-passes s (digit-move (digit-scan v cb (fx+ cb 2048) 0) so dst cb shift mask 0 n) dst so c (fx+ k 1) n)))))
 
-  ;; Gathers the lanes in sorted id order.
+  ;; Gathers the lanes in sorted id order (the id is the low 24 bits of each sorted word).
   (def- gather ((d f64-vec) (ids i64-vec) (so i64) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) out (gather d ids so (fx+ i 1) n (f64-vec-set out i (f64-vec-ref d (i64-vec-ref ids (fx+ so i)))))))
-
-  ;; Writes the identity ids 0..n-1 at the start of the workspace.
-  (def- identity-ids ((w !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) w (identity-ids (i64-vec-set w i i) (fx+ i 1) n)))
+    (if (fx>= i n) out
+      (gather d ids so (fx+ i 1) n (f64-vec-set out i (f64-vec-ref d (fxand (i64-vec-ref ids (fx+ so i)) 16777215))))))
 
   ;; Sorts the non-negative finite distances ascending: an LSD radix sort on their bits for 4096 or more lanes
   ;; whose 2 n + 12288 lane workspace fits the per-vector cap (equal keys are equal values up to the sign of zero,
@@ -213,7 +215,7 @@
         (let* (((v f64-vec) d)
                (s (strbuf-to-str (key-bytes v 0 n (strbuf-new (fx* 8 n)))))
                (c (fx* 2 n))
-               (r (digit-passes s (digit-count s 0 n c (identity-ids (i64-vec-make (fx+ c 12288) 0) 0 n)) 0 n c 0 n)))
+               (r (digit-passes s (digit-count s 0 n c (i64-vec-make (fx+ c 12288) 0)) 0 n c 0 n)))
           (gather v (cdr r) (car r) 0 n (f64-vec-make n 0.0))))))
 
   ;; Find a reference origin without computing a sum of uncentered coefficients.

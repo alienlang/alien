@@ -245,6 +245,33 @@
                1 1 env-base fail)))
     (chk (not (sh/exists-p bin)) "conflicting compile inputs leave no ELF" f1)))
 
+;; --check-only runs every compile check, keeps no artifact, never runs, and rejects output/run modes.
+(def run-check-only-group (alien tdir env-base fail) (!io !fs !exec)
+  (let* ((ok-src (sh/path-join tdir "check_ok.aln"))
+         (bad-src (sh/path-join tdir "check_bad.aln"))
+         (bin (sh/path-join tdir "check_only.elf"))
+         (_w1 (write-file ok-src "(def main () -> i64 !io (progn (print \"RAN\") 42))\n"))
+         (_w2 (write-file bad-src "(def main () -> i64 (let ((v (vec 1 2))) (vec-get-or v \"x\" 0 9)))\n"))
+         (r1 (sh/exec-env env-base (list alien "--strict-types" "--caps" "io" "--check-only" "--file" ok-src) ""))
+         (f1 (chk (and (fx= (at r1 0) 0) (s/contains (at r1 1) "no errors, no artifact")
+                       (not (s/contains (at r1 1) "RAN")))
+                  "--check-only accepts a valid source without running it" fail))
+         (r2 (sh/exec-env env-base (list alien "--check-only" "--json" "--file" ok-src) ""))
+         (f2 (chk (and (fx= (at r2 0) 0) (s/contains (at r2 1) "\"stage\":\"check\""))
+                  "--check-only --json reports stage check" f1))
+         (r3 (sh/exec-env env-base (list alien "--check-only" "--file" bad-src) "")))
+    (->> f2
+      (chk (not (fx= (at r3 0) 0)) "--check-only rejects an ill-formed source")
+      (run-rejected-options (list alien "--check-only")
+        (list (cons (list "--file" ok-src "--bin" bin) "--check-only cannot be combined with --bin")
+              (cons (list "--file" ok-src "--run" "main") "--check-only cannot be combined with --run")
+              (cons (list "--file" ok-src "--emit-air") "--check-only cannot be combined with --emit-air")
+              (cons (list "--caps" "none") "--check-only requires --file"))
+        1
+        2
+        env-base)
+      (chk (not (sh/exists-p bin)) "--check-only leaves no ELF"))))
+
 ;; Single-quote a string for safe embedding in a POSIX /bin/sh stub script.
 (def sh-single-quote (val)
   (cat "'" (s/replace-all val "'" "'\\''") "'"))
@@ -1707,6 +1734,7 @@
              (f35 (run-prune-alias-ref-group alien tdir env-base f34))
              (f36 (run-hello-budget-group alien tdir env-base f35))
              (f37 (run-render-sk-cli-group alien-render env-base f36))
+             (f38 (run-check-only-group alien tdir env-base f37))
              (_uw (sh/exec-cmd (list "chmod" "-R" "u+w" "--" tdir) ""))
              (_rm (sh/rm-rf tdir)))
-        (if (fx= f37 0) 0 1)))))
+        (if (fx= f38 0) 0 1)))))

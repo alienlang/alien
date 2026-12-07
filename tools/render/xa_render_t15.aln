@@ -328,6 +328,7 @@
 ;; Apply an instance substitution through nested type expressions without replacing constructors.
 (def- xar-t15-subst (ty bs)
   (cond ((symbolp ty) (get-or bs (xar-t15-bind-key ty) ty))
+    ((xar-t15-quoted-p ty) ty)
     ((xar-t15-record-p ty) (cons (car ty) (xar-t15-map-record-items (cdr ty) (lambda (x) (xar-t15-subst x bs)))))
     ((pairp ty) (cons (if (symbolp (car ty)) (car ty) (xar-t15-subst (car ty) bs))
                        (xar-map-list (cdr ty) (lambda (x) (xar-t15-subst x bs)))))
@@ -362,11 +363,15 @@
   (cond ((not (pairp xs)) nil)
     ((equal (xar-t15-bind-key (cadr (car xs))) (xar-key-base (xar-t15-bind-key name))) (nth 2 (car xs)))
     (t (xar-t15-find-binding (cdr xs) name))))
+;; True for a quoted singleton symbol type `'circle`: a literal that names no alias or type variable, even when it
+;; case-folds to an alias name (matching it as a reference recursed through `(type Circle (record (:kind 'circle)))`).
+(def- xar-t15-quoted-p (x) -> bool (and (pairp x) (eq (car x) 'quote)))
 ;; Match checked constructor trees; nil is mismatch and a map is successful bindings.
 (def- xar-t15-match (p actual vars bs st)
   (let ((a (xar-t15-resolve-type actual st 0)) (p (if (and (symbolp p) (not (has vars (xar-t15-bind-key p))))
              (xar-t15-resolve-type p st 0) p)))
     (cond ((null bs) nil) ((or (xar-t15-imprecise-p a) (null p)) bs)
+      ((or (xar-t15-quoted-p p) (xar-t15-quoted-p a)) (if (equal p a) bs nil))
       ((and (symbolp p) (has vars (xar-t15-bind-key p)))
        (let* ((k (xar-t15-bind-key p)) (old (get bs k)))
          (if (null old) (put bs k a) (xar-t15-match old a (map) bs st))))

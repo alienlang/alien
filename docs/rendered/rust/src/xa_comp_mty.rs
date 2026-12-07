@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 81 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 85 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1150,8 +1150,31 @@ pub fn xa_mty_clip(idxs: Val, ms: Val, term: Val, cx: Val, acc: Val) -> Val {
         reverse(acc)
     } else {
         let m = nth(head(idxs), ms);
-        xa_mty_clip(tail(idxs), ms, term, cx, cons((if al_truthy(&(xa_mty_sub_p(m, term, cx))) { m } else { term }), acc))
+        xa_mty_clip(tail(idxs), ms, term, cx, cons(
+            if (al_truthy(&(xa_mty_sub_p(m, term, cx))) || al_truthy(&(xa_mty_same_adt_p(m, term, cx)))) {
+                m
+            } else {
+                term
+            },
+            acc
+        ))
     }
+}
+
+/// True when member `m` applies the parameterized nominal that a bare `"struct:<n>"` pattern type names (the variant
+/// arm of a `(D T)` member): the bare name unifies with no instance, so the member keeps its own type arguments.
+pub fn xa_mty_same_adt_p(m: Val, term: Val, cx: Val) -> Val {
+    let d = xa_gtyp_deref(m, nth(0, cx));
+    (
+        stringp(term) &&
+        (
+            pairp(d) &&
+            (
+                (head(d) == "g") &&
+                (pairp(tail(d)) && (stringp(nth(1, d)) && (term == concat("struct:", nth(1, d)))))
+            )
+        )
+    )
 }
 
 /// Residual atoms of type `st` after the prior unguarded arm summaries `pri`, with its members: `(atoms . ms)`.
@@ -1173,11 +1196,49 @@ pub fn xa_mty_chk_adm_at(st: Val, spec: Val, cx: Val) -> Val {
 /// `T`; returns `(type . dyn)`.
 pub fn xa_mty_binder_type(st: Val, rawt: Val, pri: Val, cx: Val) -> Val {
     let tr = xa_mty_ty_term(rawt, cx);
-    let term = head(tr);
+    let term = xa_mty_open_adt(head(tr), cx);
     let rs = xa_mty_residual(st, pri, cx);
     let tms = xa_mty_members(term, nth(0, cx));
     let idxs = xa_mty_res_idx(head(rs), tail(rs), tms, cx, None);
     xa_mty_join_all(xa_mty_clip(idxs, tail(rs), term, cx, None), term, nth(3, cx))
+}
+
+/// A bare `"struct:<n>"` naming a parameterized ADT with no effect parameter becomes `(n ? ...)`, so an `any` member
+/// clipped to a variant arm's type still reaches that ADT's accessors; any other type is returned unchanged.
+pub fn xa_mty_open_adt(term: Val, cx: Val) -> Val {
+    let n = if (stringp(term) &&
+            (term.len() > 7) &&
+            ((&term[0..7] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "struct:")) {
+        (&term[7..term.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        ""
+    };
+    let tm = (if (n == "") { None } else { xa_sb_get_val(concat(" ?typmeta:", n), nth(1, cx)) });
+    if (pairp(tm) && (nth(0, tm) > 0) && al_truthy(&(xa_mty_no_eff_params_p(nth(1, tm))))) {
+        vec!["g", n, xa_mty_nils(nth(0, tm), None)]
+    } else {
+        term
+    }
+}
+
+/// True when no declared parameter name carries the effect `!` prefix.
+pub fn xa_mty_no_eff_params_p(ps: Val) -> Val {
+    if ps.is_none() {
+        true
+    } else if (stringp(head(ps)) && (head(ps).len() > 0) && (al_at(head(ps), 0) == 33)) {
+        None
+    } else {
+        xa_mty_no_eff_params_p(tail(ps))
+    }
+}
+
+/// A list of `n` gradual (`nil`) type arguments.
+pub fn xa_mty_nils(n: Val, acc: Val) -> Val {
+    if (n > 0) {
+        xa_mty_nils((n - 1), cons(None, acc))
+    } else {
+        acc
+    }
 }
 
 /// Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when it contributes

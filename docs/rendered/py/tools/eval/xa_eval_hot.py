@@ -688,11 +688,13 @@ def xae_eval_lambda_form(args, lenv, genv):
         after = tail(args)
         has_ret = xae_return_arrow_p(after)
         rawret = (xae_return_type_with_body(after, "lambda") if al_truthy(has_ret) else None)
-        _rchk = (xae_validate_ret_type_nobang(rawret, smap, tpset, effset) if al_truthy(has_ret) else True)
-        _mvchk = (xae_check_ret_values_arity(rawret, smap, tpset) if al_truthy(has_ret) else True)
-        body = (tail(tail(after)) if al_truthy(has_ret) else after)
+        rr = (xae_t12e_split_lam_ret(rawret, smap, tpset) if al_truthy(has_ret) else cons(None, None))
+        _rchk = (xae_validate_ret_type_nobang(head(rr), smap, tpset, effset) if al_truthy(has_ret) else True)
+        _mvchk = (xae_check_ret_values_arity(head(rr), smap, tpset) if al_truthy(has_ret) else True)
+        body0 = (tail(tail(after)) if al_truthy(has_ret) else after)
+        body = xae_t12e_wrap_lam_body(head(args), tail(rr), body0, smap, tpset)
         ptypes = xae_opt_pts(xae_params_ptypes(head(args), tpset, smap))
-        rt = (xae_lam_ret_marker(rawret, tpset, smap) if al_truthy(has_ret) else None)
+        rt = (xae_lam_ret_marker(head(rr), tpset, smap) if al_truthy(has_ret) else None)
         return (xae_make_lam_clo(params, body, lenv, genv, ptypes, rt, rest_idx), genv)
 
 # Defines a global function with its validated signature, contracts, and trait constraints.
@@ -1327,6 +1329,8 @@ def xae_eval_special_d(hd, args, lenv, genv, d: int):
         return xae_t18b_eval_pack_dyn_d(args, lenv, genv, d)
     elif al_equal(__xar_case_k, sym("__xae_b_tcon_chk")):
         return xae_eval_trait_check_form(args, lenv, genv)
+    elif al_equal(__xar_case_k, sym("__xae_b_ref_all")):
+        return xae_t12e_eval_ref_all_d(args, lenv, genv, d)
     elif al_equal(__xar_case_k, sym("match")):
         return xae_eval_match_d(args, lenv, genv, d)
     elif al_equal(__xar_case_k, sym("recv-match")):

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 243 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 246 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_bind_pred/3, xa_ref_conj_list/1, xa_ref_conj/2, xa_ref_type_head_p/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_base_ok_p/2, xa_ref_base_atomic_p/2, xa_ref_spec_kind/3, xa_ref_chk_spec/3, xa_ref_collect_tnames/2, xa_ref_hdr_tpset/1, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_fv_opaque_head_p/1, xa_ref_qq_form_p/1, xa_ref_qq_hole_p/1, xa_ref_qq_code/1, xa_ref_fv_literal_sym_p/1, xa_ref_fv_bnd_name/1, xa_ref_fv_add_names/2, xa_ref_fv_push_inits/3, xa_ref_fv_push_inits_seq/3, xa_ref_fv_push_body/3, xa_ref_fv_lam_body/1, xa_ref_fv_scan/6, xa_ref_fv_add_head/4, xa_ref_fv_push_binder/4, xa_ref_fv_push_lam_refs/4, xa_ref_fv_push_lam_ret/4, xa_ref_fv_push_spec/4, xa_ref_ctr_elems/2, xa_ref_fv_push_leaves/4, xa_ref_rec_leaves/2, xa_ref_fv_push_bnd_specs/5, xa_ref_fv_push_var_specs/4, xa_ref_fv_push_param_refs/4, xa_ref_fv_push_clauses/5, xa_ref_recv_after_p/1, xa_ref_clause_binds/3, xa_ref_fv_pat_names/3, xa_ref_pat_var_p/2, xa_ref_push_elems/2, xa_ref_fv_chk_preds/4, xa_ref_fv_chk_rec/4, xa_ref_collect_vars/2, xa_ref_put_vars/2, xa_ref_collect_refs/5, xa_ref_chain_loop/5, xa_ref_resolve_one/3, xa_ref_resolve_all/4, xa_ref_level_pred/2, xa_ref_levels_pred/3, xa_ref_alias_pred/3, xa_ref_alias_pred_tp/4, xa_ref_hy_heads/2, xa_ref_free_refs/2, xa_ref_alias_part/6, xa_ref_ctr_alias_part/5, xa_ref_alias_parts/6, xa_ref_hy_first_hit/2, xa_ref_hy_chk/4, xa_ref_hy_chk_binders/6, xa_ref_hy_chk_def/6, xa_ref_hy_chk_ret/6, xa_ref_slot_specs/3, xa_ref_hy_chk_fields/5, xa_ref_hy_chk_form/3, xa_ref_hy_walk/3, xa_ref_hy_chk_node/5, xa_ref_tp_chk_node/5, xa_ref_tp_ret_head/3, xa_ref_tp_chk_specs/4, xa_ref_tp_chk_bnds/4, xa_ref_tp_chk_type/4, xa_ref_tp_chk_leaves/4, xa_ref_typed_bnd_p/1, xa_ref_typed_var_p/1, xa_ref_hy_chk_bnd/6, xa_ref_hy_chk_let_bnds/6, xa_ref_hy_chk_seq_bnds/5, xa_ref_hy_chk_vars/6, xa_ref_hy_chk_lam/5, xa_ref_scope_tps/2, xa_ref_tp_names/2, xa_ref_hy_env_add/2, xa_ref_hy_env_put/2, xa_ref_hy_push/5, xa_ref_hy_push_decl/4, xa_ref_hy_push_decls/4, xa_ref_hy_push_bnd_specs/5, xa_ref_hy_push_var_specs/4, xa_ref_hy_push_lam/4, xa_ref_hy_push_def/4, xa_ref_hy_push_body/3, xa_ref_req_method_p/1, xa_ref_sig_parts/1, xa_ref_hy_push_trait/4, xa_ref_hy_push_sig/4, xa_ref_hy_push_ctrs/3, xa_ref_hy_push_ret/5, xa_ref_hy_push_spec/4, xa_ref_recal_name/3, xa_ref_ctral_name/3, xa_ref_hy_push_recal/6, xa_ref_hy_push_leaves/4, xa_ref_hy_push_specs/4, xa_ref_hy_push_fields/4, xa_ref_hy_push_vars/4, xa_ref_tail/2, xa_ref_hy_push_list/3, xa_ref_hy_push_inits/3, xa_ref_hy_push_seq/4, xa_ref_hy_push_cls/4, xa_ref_hy_push_case/3, xa_ref_unwrap_opt/2, xa_ref_rewrap_opt/2, xa_ref_type_pred_base/6, xa_ref_type_pred/6, xa_ref_rw_binder/5, xa_ref_rw_binders/6, xa_ref_rw_ret/5, xa_ref_ret_pred_form_p/3, xa_ref_rw_ret_spec/5, xa_ref_rw_values_slots/8, xa_ref_values_ret_p/1, xa_ref_rw_def/3, xa_ref_rw_struct/3, xa_ref_struct_grouped_p/3, xa_ref_field_texpr_p/3, xa_ref_rw_variant/5, xa_ref_rw_vars/6, xa_ref_rw_data/3, xa_ref_rw_type_form/2, xa_ref_lam_guard/2, xa_ref_lam_params/6, xa_ref_lam_plist_p/1, xa_ref_lam_form_p/1, xa_ref_lam_ret_guard/2, xa_ref_lam_ret_pred/4, xa_ref_rw_lam/4, xa_ref_mk_assert/3, xa_ref_rw_let_bnds/7, xa_ref_fold_letstar/5, xa_ref_rw_let_form/5, xa_ref_rw_bind_vars/7, xa_ref_rw_bind_form/5, xa_ref_lam_fix/4, xa_ref_lam_eval/6, xa_ref_lam_decl/4, xa_ref_lam_decls/5, xa_ref_qq_eval/7, xa_ref_lam_cont/4, xa_ref_rw_lams/4, xa_ref_def_head_p/1, xa_ref_spec_maybe_p/1, xa_ref_ty_refined_loop/2, xa_ref_ty_refined_p/1, xa_ref_binders_refined_p/1, xa_ref_lam_binders_need_p/1, xa_ref_lam_strip_preds/1, xa_ref_lam_strip_loop/2, xa_ref_vars_refined_p/1, xa_ref_ret_refined_p/1, xa_ref_needs_top_p/1, xa_ref_def_refined_p/1, xa_ref_members_refined_p/1, xa_ref_has_upper_p/3, xa_ref_lam_head_kind/1, xa_ref_lam_push_spine/2, xa_ref_lam_refined_p/1, xa_ref_node_refined_p/2, xa_ref_bnds_refined_p/1, xa_ref_needs_p/1, xa_ref_rw_top/4, xa_ref_names_alias_loop/3, xa_ref_self_hit_lvs/2, xa_ref_chk_no_self/3, xa_ref_rec_alias_form_p/1, xa_ref_type_form_name/1, xa_ref_rec_alias_set/2, xa_ref_rec_alias_seed/2, xa_ref_rec_alias_fix/3, xa_ref_rec_alias_step/3, xa_ref_chk_rec_cycles/4, xa_ref_rec_cyc_walk/7, xa_ref_rec_chain_hit_p/4, xa_ref_set_union/2, xa_ref_chk_rec_self/3, xa_ref_rec_self_hit/4, xa_ref_rw_member_def/4, xa_ref_rw_members/5, xa_ref_rw_trait/4, xa_ref_rw_trait_ms/5, xa_ref_rw_trait_def/4, xa_ref_rw_trait_sig/4, xa_ref_trait_params/7, xa_ref_trait_ret/5, xa_ref_refined_names/1, xa_ref_refined_names_loop/3, xa_ref_desugar/1, xa_ref_lower_lams/4, xa_ref_lower_lvs/3, xa_ref_lower_ratab/5, xa_ref_lower_rec/4, xa_ref_lower_rec_core/4, xa_ref_lower_rec_list/5, xa_ref_lower_rec_items/5, xa_ref_chk_rec_decls/3, xa_ref_chk_exported/4, xa_ref_chk_exported_loop/3, xa_ref_exported_err/2, xa_ref_chk_exported_recs/4, xa_ref_ctr_alias_form_p/2, xa_ref_rec_reach/7, xa_ref_priv_hit/2, xa_ref_desugar_if/2, xa_ref_field_pred/1, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_union_mem_nm/2, xa_ref_seal_lim/0, xa_ref_union_parts/1, xa_ref_vecset_seal_stk/4, xa_ref_vecset_or_seal/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_ref_has_assert_p/1, xa_ref_lower_assert_ev/4, xa_ref_lower_assert_cont/3, xa_ref_lower_check/2, xa_ref_lower_asserts/2, xa_ref_lower_assert_list/3, xa_parse_uint_str/3]).
+-export([xa_ref_low/1, xa_ref_low2/1, xa_ref_prefix_p/2, xa_ref_binder_sym_p/1, xa_ref_bind_pred/3, xa_ref_conj_list/1, xa_ref_conj/2, xa_ref_type_head_p/2, xa_ref_preds_shape_p/1, xa_ref_param_head_p/1, xa_ref_base_ok_p/2, xa_ref_base_atomic_p/2, xa_ref_spec_kind/3, xa_ref_chk_spec/3, xa_ref_collect_tnames/2, xa_ref_hdr_tpset/1, xa_ref_fv_lim/0, xa_ref_fv_binder_head_p/1, xa_ref_fv_opaque_head_p/1, xa_ref_qq_form_p/1, xa_ref_qq_hole_p/1, xa_ref_qq_code/1, xa_ref_fv_literal_sym_p/1, xa_ref_fv_bnd_name/1, xa_ref_fv_add_names/2, xa_ref_fv_push_inits/3, xa_ref_fv_push_inits_seq/3, xa_ref_fv_push_body/3, xa_ref_fv_lam_body/1, xa_ref_fv_scan/6, xa_ref_fv_add_head/4, xa_ref_fv_push_binder/4, xa_ref_fv_push_lam_refs/4, xa_ref_fv_push_lam_ret/4, xa_ref_fv_push_spec/4, xa_ref_ctr_elems/2, xa_ref_fv_push_leaves/4, xa_ref_rec_leaves/2, xa_ref_fv_push_bnd_specs/5, xa_ref_fv_push_var_specs/4, xa_ref_fv_push_param_refs/4, xa_ref_fv_push_clauses/5, xa_ref_recv_after_p/1, xa_ref_clause_binds/3, xa_ref_fv_pat_names/3, xa_ref_pat_var_p/2, xa_ref_push_elems/2, xa_ref_fv_chk_preds/4, xa_ref_fv_chk_rec/4, xa_ref_collect_vars/2, xa_ref_put_vars/2, xa_ref_collect_refs/5, xa_ref_chain_loop/5, xa_ref_resolve_one/3, xa_ref_resolve_all/4, xa_ref_level_pred/2, xa_ref_levels_pred/3, xa_ref_alias_pred/3, xa_ref_alias_pred_tp/4, xa_ref_hy_heads/2, xa_ref_free_refs/2, xa_ref_alias_part/6, xa_ref_alias_parts_decl/6, xa_ref_recal_tgt/3, xa_ref_ratab/2, xa_ref_ctr_alias_part/5, xa_ref_alias_parts/6, xa_ref_hy_first_hit/2, xa_ref_hy_chk/4, xa_ref_hy_chk_binders/6, xa_ref_hy_chk_def/6, xa_ref_hy_chk_ret/6, xa_ref_slot_specs/3, xa_ref_hy_chk_fields/5, xa_ref_hy_chk_form/3, xa_ref_hy_walk/3, xa_ref_hy_chk_node/5, xa_ref_tp_chk_node/5, xa_ref_tp_ret_head/3, xa_ref_tp_chk_specs/4, xa_ref_tp_chk_bnds/4, xa_ref_tp_chk_type/4, xa_ref_tp_chk_leaves/4, xa_ref_typed_bnd_p/1, xa_ref_typed_var_p/1, xa_ref_hy_chk_bnd/6, xa_ref_hy_chk_let_bnds/6, xa_ref_hy_chk_seq_bnds/5, xa_ref_hy_chk_vars/6, xa_ref_hy_chk_lam/5, xa_ref_scope_tps/2, xa_ref_tp_names/2, xa_ref_hy_env_add/2, xa_ref_hy_env_put/2, xa_ref_hy_push/5, xa_ref_hy_push_decl/4, xa_ref_hy_push_decls/4, xa_ref_hy_push_bnd_specs/5, xa_ref_hy_push_var_specs/4, xa_ref_hy_push_lam/4, xa_ref_hy_push_def/4, xa_ref_hy_push_body/3, xa_ref_req_method_p/1, xa_ref_sig_parts/1, xa_ref_hy_push_trait/4, xa_ref_hy_push_sig/4, xa_ref_hy_push_ctrs/3, xa_ref_hy_push_ret/5, xa_ref_hy_push_spec/4, xa_ref_recal_name/3, xa_ref_ctral_name/3, xa_ref_hy_push_recal/6, xa_ref_hy_push_leaves/4, xa_ref_hy_push_specs/4, xa_ref_hy_push_fields/4, xa_ref_hy_push_vars/4, xa_ref_tail/2, xa_ref_hy_push_list/3, xa_ref_hy_push_inits/3, xa_ref_hy_push_seq/4, xa_ref_hy_push_cls/4, xa_ref_hy_push_case/3, xa_ref_unwrap_opt/2, xa_ref_rewrap_opt/2, xa_ref_type_pred_base/6, xa_ref_type_pred/6, xa_ref_rw_binder/5, xa_ref_rw_binders/6, xa_ref_rw_ret/5, xa_ref_ret_pred_form_p/3, xa_ref_rw_ret_spec/5, xa_ref_rw_values_slots/8, xa_ref_values_ret_p/1, xa_ref_rw_def/3, xa_ref_rw_struct/3, xa_ref_struct_grouped_p/3, xa_ref_field_texpr_p/3, xa_ref_rw_variant/5, xa_ref_rw_vars/6, xa_ref_rw_data/3, xa_ref_rw_type_form/2, xa_ref_lam_guard/2, xa_ref_lam_params/6, xa_ref_lam_plist_p/1, xa_ref_lam_form_p/1, xa_ref_lam_ret_guard/2, xa_ref_lam_ret_pred/4, xa_ref_rw_lam/4, xa_ref_mk_assert/3, xa_ref_rw_let_bnds/7, xa_ref_fold_letstar/5, xa_ref_rw_let_form/5, xa_ref_rw_bind_vars/7, xa_ref_rw_bind_form/5, xa_ref_lam_fix/4, xa_ref_lam_eval/6, xa_ref_lam_decl/4, xa_ref_lam_decls/5, xa_ref_qq_eval/7, xa_ref_lam_cont/4, xa_ref_rw_lams/4, xa_ref_def_head_p/1, xa_ref_spec_maybe_p/1, xa_ref_ty_refined_loop/2, xa_ref_ty_refined_p/1, xa_ref_binders_refined_p/1, xa_ref_lam_binders_need_p/1, xa_ref_lam_strip_preds/1, xa_ref_lam_strip_loop/2, xa_ref_vars_refined_p/1, xa_ref_ret_refined_p/1, xa_ref_needs_top_p/1, xa_ref_def_refined_p/1, xa_ref_members_refined_p/1, xa_ref_has_upper_p/3, xa_ref_lam_head_kind/1, xa_ref_lam_push_spine/2, xa_ref_lam_refined_p/1, xa_ref_node_refined_p/2, xa_ref_bnds_refined_p/1, xa_ref_needs_p/1, xa_ref_rw_top/4, xa_ref_names_alias_loop/3, xa_ref_self_hit_lvs/2, xa_ref_chk_no_self/3, xa_ref_rec_alias_form_p/1, xa_ref_type_form_name/1, xa_ref_rec_alias_set/2, xa_ref_rec_alias_seed/2, xa_ref_rec_alias_fix/3, xa_ref_rec_alias_step/3, xa_ref_chk_rec_cycles/4, xa_ref_rec_cyc_walk/7, xa_ref_rec_chain_hit_p/4, xa_ref_set_union/2, xa_ref_chk_rec_self/3, xa_ref_rec_self_hit/4, xa_ref_rw_member_def/4, xa_ref_rw_members/5, xa_ref_rw_trait/4, xa_ref_rw_trait_ms/5, xa_ref_rw_trait_def/4, xa_ref_rw_trait_sig/4, xa_ref_trait_params/7, xa_ref_trait_ret/5, xa_ref_refined_names/1, xa_ref_refined_names_loop/3, xa_ref_desugar/1, xa_ref_lower_lams/4, xa_ref_lower_lvs/3, xa_ref_lower_ratab/5, xa_ref_lower_rec/4, xa_ref_lower_rec_core/4, xa_ref_lower_rec_list/5, xa_ref_lower_rec_items/5, xa_ref_chk_rec_decls/3, xa_ref_chk_exported/4, xa_ref_chk_exported_loop/3, xa_ref_exported_err/2, xa_ref_chk_exported_recs/4, xa_ref_ctr_alias_form_p/2, xa_ref_rec_reach/7, xa_ref_priv_hit/2, xa_ref_desugar_if/2, xa_ref_field_pred/1, xa_ref_field_tail_ok_p/1, xa_ref_mk_param/1, xa_ref_acc_ret/1, xa_ref_upd_param/2, xa_ref_type_nm/1, xa_ref_vecset_seal/2, xa_ref_union_mem_nm/2, xa_ref_seal_lim/0, xa_ref_union_parts/1, xa_ref_vecset_seal_stk/4, xa_ref_vecset_or_seal/3, xa_ta_sub_eff_tok/2, xa_ta_sub_eff_list/3, xa_ta_sub_eff/2, xa_ref_has_assert_p/1, xa_ref_lower_assert_ev/4, xa_ref_lower_assert_cont/3, xa_ref_lower_check/2, xa_ref_lower_asserts/2, xa_ref_lower_assert_list/3, xa_parse_uint_str/3]).
 
 %% Lowercased print name of a symbol, the spelling every declaration table in the compiler is keyed by.
 xa_ref_low(X) ->
@@ -1026,36 +1026,105 @@ xa_ref_free_refs(E, Tn) ->
 %% containers let `(v (vec Even))` waive it on every element.
 xa_ref_alias_part(Rawt, To, Rtab, Tn, Tpset, Ret) ->
     Uw = xa_ref_unwrap_opt(Rawt, 0),
+    Rt = xa_ref_recal_tgt(Rawt, xa_ref_ratab(Rtab, Tn), Tpset),
     case (al_cdr(Uw) > 0) of
         true -> xa_ref_alias_part(al_car(Uw), To, Rtab, Tn, Tpset, nil);
-        false -> case (is_atom(Rawt) andalso (not (Rawt =:= nil orelse Rawt =:= []))) of
-            true -> case xa_ref_alias_pred_tp(xa_ref_low(Rawt), To, Rtab, Tpset) of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    xa_ref_ctr_alias_part(Rawt, To, Rtab, Tn, Tpset)
-            end;
-            false -> case al_null((is_list(Rawt) andalso Rawt =/= [])) of
-                true -> nil;
-                false -> case al_truthy(xa_rec_type_p(Rawt)) of
-                    true -> xa_ref_alias_parts(xa_ref_rec_leaves([Rawt], nil), To, Rtab, Tn, Tpset, nil);
-                    false -> case (not al_null(xa_ref_ctr_elems(Rawt, Tn))) of
-                        true -> xa_ref_alias_parts(xa_ref_ctr_elems(Rawt, Tn), xa_ref_el_var(), Rtab, Tn, Tpset, nil);
-                        false -> case (is_atom(al_car(Rawt)) andalso
-                            (not al_null(al_car(Rawt))) andalso
-                            (xa_ref_spec_kind(Rawt, Tn, Tpset) =:= 2)) of
-                            true -> xa_ref_alias_pred_tp(xa_ref_low(al_car(Rawt)), To, Rtab, Tpset);
-                            false -> case (al_truthy(Ret) andalso
-                                al_truthy(xa_proper_list_p(Rawt)) andalso
-                                (xa_list_len(Rawt) =:= 2) andalso
-                                al_truthy(xa_ref_ret_pred_form_p(al_nth(1, Rawt), Tn, Tpset))) of
-                                true -> xa_ref_alias_part(al_car(Rawt), To, Rtab, Tn, Tpset, nil);
-                                false -> nil
+        false -> case ((not (Rt =:= nil orelse Rt =:= [])) andalso al_null(xa_rec_type_p(Rawt))) of
+            true -> xa_ref_alias_parts_decl(xa_ref_rec_leaves([Rt], nil), To, Rtab, Tn, nil, 0);
+            false -> case (is_atom(Rawt) andalso (not (Rawt =:= nil orelse Rawt =:= []))) of
+                true -> case xa_ref_alias_pred_tp(xa_ref_low(Rawt), To, Rtab, Tpset) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xa_ref_ctr_alias_part(Rawt, To, Rtab, Tn, Tpset)
+                end;
+                false -> case al_null((is_list(Rawt) andalso Rawt =/= [])) of
+                    true -> nil;
+                    false -> case al_truthy(xa_rec_type_p(Rawt)) of
+                        true -> xa_ref_alias_parts(xa_ref_rec_leaves([Rawt], nil), To, Rtab, Tn, Tpset, nil);
+                        false -> case (not al_null(xa_ref_ctr_elems(Rawt, Tn))) of
+                            true -> xa_ref_alias_parts(xa_ref_ctr_elems(Rawt, Tn), xa_ref_el_var(), Rtab, Tn, Tpset, nil);
+                            false -> case (is_atom(al_car(Rawt)) andalso
+                                (not al_null(al_car(Rawt))) andalso
+                                (xa_ref_spec_kind(Rawt, Tn, Tpset) =:= 2)) of
+                                true -> xa_ref_alias_pred_tp(xa_ref_low(al_car(Rawt)), To, Rtab, Tpset);
+                                false -> case (al_truthy(Ret) andalso
+                                    al_truthy(xa_proper_list_p(Rawt)) andalso
+                                    (xa_list_len(Rawt) =:= 2) andalso
+                                    al_truthy(xa_ref_ret_pred_form_p(al_nth(1, Rawt), Tn, Tpset))) of
+                                    true -> xa_ref_alias_part(al_car(Rawt), To, Rtab, Tn, Tpset, nil);
+                                    false -> nil
+                                end
                             end
                         end
                     end
                 end
             end
         end
+    end.
+
+%% Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
+%% declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
+%% records and container key and element types (bounded worklist).
+xa_ref_alias_parts_decl(Ts, To, Rtab, Tn, Acc, N) ->
+    case ((Ts =:= nil orelse Ts =:= []) orelse (N > 512)) of
+        true -> Acc;
+        false ->
+            U = al_car(xa_ref_unwrap_opt(al_car(Ts), 0)),
+            Els = case (is_list(U) andalso U =/= []) of
+                true -> xa_ref_ctr_elems(U, Tn);
+                false -> nil
+            end,
+            case (not (Els =:= nil orelse Els =:= [])) of
+                true -> xa_ref_alias_parts_decl(xa_append_fast(Els, al_cdr(Ts)), To, Rtab, Tn, Acc, (N + 1));
+                false -> case al_truthy(xa_rec_type_p(U)) of
+                    true -> xa_ref_alias_parts_decl(
+                        xa_append_fast(xa_ref_rec_leaves([U], nil), al_cdr(Ts)),
+                        To,
+                        Rtab,
+                        Tn,
+                        Acc,
+                        (N + 1)
+                    );
+                    false -> Own = case (xa_ref_spec_kind(U, Tn, nil) =:= 2) of
+                        true -> al_cons('and', al_cdr(al_cdr(U)));
+                        false -> nil
+                    end,
+                    xa_ref_alias_parts_decl(
+                        al_cdr(Ts),
+                        To,
+                        Rtab,
+                        Tn,
+                        xa_ref_conj(xa_ref_conj(Acc, Own), xa_ref_alias_part(U, To, Rtab, Tn, nil, nil)),
+                        (N + 1)
+                    )
+                end
+            end
+    end.
+
+%% Record a record alias `rawt` (plain `Cfg` or applied `(Cfg i64)`) names in `ratab` (`xa-rec-refine-target`), or nil
+%% when its head is a generic type parameter of `tpset`, which shadows an alias of the same spelling.
+xa_ref_recal_tgt(Rawt, Ratab, Tpset) ->
+    H = case (is_atom(Rawt) andalso (not (Rawt =:= nil orelse Rawt =:= []))) of
+        true -> Rawt;
+        false -> case ((is_list(Rawt) andalso Rawt =/= []) andalso
+            is_atom(al_car(Rawt)) andalso
+            (not al_null(al_car(Rawt))) andalso
+            al_null(xa_rec_type_p(Rawt))) of
+            true -> al_car(Rawt);
+            false -> nil
+        end
+    end,
+    case ((not (H =:= nil orelse H =:= [])) andalso (not al_null(xa_sb_has_p(xa_ref_low(H), Tpset)))) of
+        true -> nil;
+        false -> xa_rec_refine_target(Rawt, Ratab)
+    end.
+
+%% The record alias table the desugaring passes along in the refined-alias table or the type-name set.
+xa_ref_ratab(Rtab, Tn) ->
+    A = xa_sb_get_val(" ?recalias", Rtab),
+    case (A =:= nil orelse A =:= []) of
+        true -> xa_sb_get_val(" ?recalias", Tn);
+        false -> A
     end.
 
 %% Alias-contributed predicate of a container alias name, every element and key check of its declared target, inline
@@ -2057,7 +2126,7 @@ xa_ref_rewrap_opt(Base, Depth) ->
 %% unrefined. A name in the scope's generic type parameters `tpset` is that parameter, never a refined or container
 %% alias of the same spelling.
 xa_ref_type_pred_base(Rawt, To, Rtab, Tnames, Tpset, Ctx) ->
-    case (not al_null(xa_rec_refine_target(Rawt, xa_sb_get_val(" ?recalias", Rtab)))) of
+    case (not al_null(xa_ref_recal_tgt(Rawt, xa_sb_get_val(" ?recalias", Rtab), Tpset))) of
         true -> xa_rec_refine_pred(Rawt, To, Rtab, Tnames, Tpset, Ctx, xa_sb_get_val(" ?recalias", Rtab));
         false -> case (is_atom(Rawt) andalso (not (Rawt =:= nil orelse Rawt =:= []))) of
             true -> P = xa_ref_alias_pred_tp(xa_ref_low(Rawt), To, Rtab, Tpset),

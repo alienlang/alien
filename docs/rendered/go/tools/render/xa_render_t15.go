@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 346 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 347 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1044,6 +1044,8 @@ func xarT15MapRecordItems(xs any, f any) any {
 func xarT15Subst(ty any, bs any) any {
 	if symbolp(ty) {
 		return alMapGetOr(bs, xarT15BindKey(ty), ty)
+	} else if alTruthy(xarT15QuotedP(ty)) {
+		return ty
 	} else if alTruthy(xarT15RecordP(ty)) {
 		return alCons(alHead(ty), xarT15MapRecordItems(
 			alTail(ty),
@@ -1134,6 +1136,13 @@ func xarT15FindBinding(xs any, name any) any {
 	}
 }
 
+// True for a quoted singleton symbol type `'circle`: a literal that names no alias or type variable, even when it
+// case-folds to an alias name (matching it as a reference recursed through `(type Circle (record (:kind 'circle)))`).
+// local
+func xarT15QuotedP(x any) bool {
+	return (pairp(x) && alEq(alHead(x), alSym("quote")))
+}
+
 // Match checked constructor trees; nil is mismatch and a map is successful bindings.
 // local
 func xarT15Match(p any, actual any, vars any, bs any, st any) any {
@@ -1143,6 +1152,12 @@ func xarT15Match(p any, actual any, vars any, bs any, st any) any {
 		return nil
 	} else if (alTruthy(xarT15ImpreciseP(a)) || (p_2 == nil)) {
 		return bs
+	} else if (alTruthy(xarT15QuotedP(p_2)) || alTruthy(xarT15QuotedP(a))) {
+		if alEqual(p_2, a) {
+			return bs
+		} else {
+			return nil
+		}
 	} else if (symbolp(p_2) && alHas(vars, xarT15BindKey(p_2))) {
 		k := xarT15BindKey(p_2)
 		old := alGet(bs, k)

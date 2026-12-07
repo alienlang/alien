@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 150 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 149 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -4107,48 +4107,6 @@ def xa_air_opt_l_sbpos_try_split_loop(rpo, blocks, preds, in_m, out_m, blkidx, i
                     return xa_air_opt_l_append_blks(merged, 0, nb, [b_pre, b_trp], None)
                 else:
                     return xa_air_opt_l_sbpos_try_split_loop(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, nb)
-
-# Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
-# `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
-# skip every other block, so walking only these finds the same first match without per-block name-clash scans.
-def xa_air_opt_l_sbpos_split_cands(rpo, blocks, preds, in_m, out_m, blkidx, info, acc):
-    if (rpo is None):
-        return reverse(acc)
-    else:
-        b = head(rpo)
-        st = in_m.get(b)
-        ps = preds.get(b)
-        blk = al_vec_ref(blocks, b)
-        term = xa_air_blk_term(blk)
-        ok = (
-            al_bool((not al_num_eq(b, 0))) and
-            (
-                al_bool((not (st is None))) and
-                (
-                    al_bool((not al_truthy(nth(0, st)))) and
-                    (
-                        al_bool((not al_eq(ps, sym("handler")))) and
-                        (
-                            pairp(ps) and
-                            (
-                                pairp(tail(ps)) and
-                                (
-                                    al_bool((al_len(xa_air_blk_insts(blk)) <= 8)) and
-                                    (
-                                        al_bool((not (term is None))) and
-                                        (
-                                            al_equal(str(xa_air_term_op(term)), "br") and
-                                            al_bool((not (xa_air_opt_l_sbpos_pred_sb_mix(ps, b, blocks, out_m, blkidx, info, None, None) is None)))
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-        return xa_air_opt_l_sbpos_split_cands(tail(rpo), blocks, preds, in_m, out_m, blkidx, info, (cons(b, acc) if al_truthy(ok) else acc))
 
 # Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants,
 # plus W12C loop-header sandbox pre-check peeling when entry has `sb=nil` and back-edges prove `sb=t`.

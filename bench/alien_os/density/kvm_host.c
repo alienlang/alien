@@ -34,6 +34,7 @@ extern const unsigned char k4_guest_layout_end[];
 #define CR4_PAE       (UINT64_C(1) << 5)
 #define CR4_LA57      (UINT64_C(1) << 12)
 #define CR4_PCIDE     (UINT64_C(1) << 17)
+#define EFER_SCE      (UINT64_C(1) << 0)
 #define EFER_LME      (UINT64_C(1) << 8)
 #define EFER_LMA      (UINT64_C(1) << 10)
 #define EFER_NXE      (UINT64_C(1) << 11)
@@ -71,6 +72,7 @@ struct guest {
     volatile struct k4_shared *shared;
     uint64_t launch_start_ns;
     uint64_t text_end;
+    uint64_t syscall_entry;
     uint64_t bss_start;
     uint64_t bss_size;
     uint64_t heap_mapped_end;
@@ -230,7 +232,11 @@ static void guest_validate_layout(struct guest *g) {
           K4_FIRST_FREE + K4_HEAP_MAX_DENSITY_BYTES <= K4_RAM))
         fatal("guest layout violates ascending region order");
 
+    if (l->syscall_entry < l->user_page + K4_PAGE || l->syscall_entry >= l->text_end)
+        fatal("embedded guest SYSCALL entry outside verified supervisor text");
+
     g->text_end = l->text_end;
+    g->syscall_entry = l->syscall_entry;
     g->image_pages_end = image_pages_end;
     g->bss_start = l->bss_start;
     g->bss_size = l->bss_page_end - l->bss_start;
@@ -520,7 +526,7 @@ static void guest_long_mode(const struct guest *g) {
     s.cr0 = 0x80010033u; /* PG | WP | NE | ET | MP | PE */
     s.cr3 = K4_PML4;
     s.cr4 = (1u << 5) | (1u << 9) | (1u << 10); /* PAE | OSFXSR | OSXMMEXCPT */
-    s.efer = (1u << 8) | (1u << 10) | (1u << 11); /* LME | LMA | NXE */
+    s.efer = EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE;
     if (ioctl(g->vcpu, KVM_SET_SREGS, &s) == -1)
         sys_fatal("KVM_SET_SREGS");
 
@@ -835,17 +841,50 @@ static void ready_domain_map(struct ready_walk *walk, uint64_t root, uint64_t co
     ready_empty_tail(walk, "PT", pt, 3);
 }
 
+static void ready_verify_syscall_msrs(const struct guest *g) {
+    static const uint32_t indices[7] = {
+        K4_MSR_STAR, K4_MSR_LSTAR, K4_MSR_CSTAR, K4_MSR_FMASK,
+        K4_MSR_SYSENTER_CS, K4_MSR_SYSENTER_ESP, K4_MSR_SYSENTER_EIP,
+    };
+    struct {
+        struct kvm_msrs hdr;
+        struct kvm_msr_entry entries[7];
+    } req;
+    memset(&req, 0, sizeof(req));
+    req.hdr.nmsrs = 7;
+    for (unsigned i = 0; i < 7; ++i) {
+        req.entries[i].index = indices[i];
+        req.entries[i].data = ~UINT64_C(0); /* poison before readback */
+    }
+    int n = ioctl(g->vcpu, KVM_GET_MSRS, &req.hdr);
+    if (n == -1)
+        sys_fatal("KVM_GET_MSRS for SYSCALL/SYSENTER attestation");
+    if (n != 7)
+        guest_fatal(g, "KVM_GET_MSRS returned incomplete SYSCALL/SYSENTER MSR set");
+    if (req.entries[0].data != K4_STAR_VALUE)
+        guest_fatal(g, "IA32_STAR mismatch at READY/PROBE");
+    if (req.entries[1].data != g->syscall_entry)
+        guest_fatal(g, "IA32_LSTAR mismatch at READY/PROBE");
+    if (req.entries[2].data != 0)
+        guest_fatal(g, "IA32_CSTAR must remain zero");
+    if (req.entries[3].data != K4_FMASK_VALUE)
+        guest_fatal(g, "IA32_FMASK mismatch at READY/PROBE");
+    if (req.entries[4].data != 0 || req.entries[5].data != 0 || req.entries[6].data != 0)
+        guest_fatal(g, "IA32_SYSENTER MSRs must remain zero");
+}
+
 static void ready_verify_paging(const struct guest *g) {
     /* The single vCPU is stopped at READY; SREGS and tables are one snapshot. */
     const uint64_t cr0_required = CR0_PAGING | CR0_WP;
-    const uint64_t efer_required = EFER_LME | EFER_LMA | EFER_NXE;
+    const uint64_t efer_required = EFER_SCE | EFER_LME | EFER_LMA | EFER_NXE;
     struct kvm_sregs s;
     if (ioctl(g->vcpu, KVM_GET_SREGS, &s) == -1)
         sys_fatal("KVM_GET_SREGS at READY");
     if ((s.cr0 & cr0_required) != cr0_required || !(s.cr4 & CR4_PAE) ||
         (s.cr4 & (CR4_LA57 | CR4_PCIDE)) || (s.efer & efer_required) != efer_required ||
-        s.cr3 != K4_PML4)
+        s.cr3 != K4_PML4 || s.cs.selector != 0x08 || s.ss.selector != 0x10)
         guest_fatal(g, "unexpected vCPU paging state at READY");
+    ready_verify_syscall_msrs(g);
 
     const uint64_t code = K4_USER_CODE_PAGE;
     const uint64_t image_size = (uintptr_t)k4_guest_end - (uintptr_t)k4_guest_start;
@@ -980,6 +1019,7 @@ int main(int argc, char **argv) {
         if (g.static_mapped || g.heap_mapped || g.heap_mapped_end != K4_FIRST_FREE)
             guest_fatal(&g, "probe mode must not map guest ranges");
         guest_verify_prefault_accounting(&g);
+        ready_verify_syscall_msrs(&g);
         (void)guest_tsc_khz(&g, mode);
         puts("ok");
         break;

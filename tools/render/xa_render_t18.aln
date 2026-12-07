@@ -39,10 +39,12 @@
       (xar-t18-variants (cdr vs) owner
         (put index (cat "variant:" (str name)) owner) (cons name acc)))))
 
-;; Keep raw aliases and nominal declarations available before target erasure.
+;; Keep raw aliases and nominal declarations available before target erasure; a parameterized `data` or `struct`
+;; header `(Box a)` is indexed under its constructor name, so typed matches over its variants keep their fallthrough.
 (def- xar-t18-aliases (forms (acc map)) -> map
   (if (not (pairp forms)) acc
-    (let* ((f (car forms)) (h (if (pairp f) (car f) nil)) (name (if (pairp f) (cadr f) nil)))
+    (let* ((f (car forms)) (h (if (pairp f) (car f) nil)) (raw (if (pairp f) (cadr f) nil))
+           (name (if (and (pairp raw) (not (eq h 'type)) (symbolp (car raw))) (car raw) raw)))
       (xar-t18-aliases (cdr forms)
         (cond ((and (eq h 'type) (symbolp name)) (put acc name (nth 2 f)))
               ((and (eq h 'data) (symbolp name)) (xar-t18-variants (cddr f) name acc nil))
@@ -160,6 +162,9 @@
     ((and (symbolp ty) (has aliases (cat "struct:" (str ty)))) (xar-t18-op '__xar_t18_nominal ty v))
     ((not (pairp ty)) (xar-t18-kind ty v))
     ((eq (car ty) 'quote) (xar-t18-equal v ty))
+    ((and (symbolp (car ty)) (has aliases (cat "data:" (str (car ty)))))
+     (xar-t18-nominal-any (get aliases (cat "data:" (str (car ty)))) v nil))
+    ((and (symbolp (car ty)) (has aliases (cat "struct:" (str (car ty))))) (xar-t18-op '__xar_t18_nominal (car ty) v))
     ((eq (car ty) '?) (list 'or (xar-t18-kind nil v) (xar-t18-type-test (cadr ty) v aliases seen lang)))
     ((eq (car ty) 'or) (xar-t18-type-any (cdr ty) v aliases seen lang nil))
     ((eq (car ty) 'record)

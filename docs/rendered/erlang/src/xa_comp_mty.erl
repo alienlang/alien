@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 81 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 85 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_mty_spec_p/1, xa_mty_marker_spec/1, xa_mty_legacy_inner_p/1, xa_mty_members_loop/3, xa_mty_members/2, xa_mty_nom/1, xa_mty_var_classes/2, xa_mty_nom_classes/2, xa_mty_base_classes/2, xa_mty_classes/2, xa_mty_atoms/4, xa_mty_atoms_of/3, xa_mty_has_any_p/1, xa_mty_pfx_p/2, xa_mty_ty_term/2, xa_mty_sub_p/3, xa_mty_holes_p/3, xa_mty_claim_p/2, xa_mty_exact_loop/2, xa_mty_field_types/2, xa_mty_exact_p/3, xa_mty_vecp_cls_p/1, xa_mty_vec_sym_p/2, xa_mty_nom_may_p/4, xa_mty_str_may_p/4, xa_mty_recs_disjoint_p/3, xa_mty_lacks_req_p/2, xa_mty_sing_clash_p/3, xa_mty_tm_may_p/4, xa_mty_tm_covers_p/5, xa_mty_tms_may_p/4, xa_mty_tms_covers_p/5, xa_mty_ty_info/2, xa_mty_pat_rec_disjoint_p/4, xa_mty_omits_req_p/2, xa_mty_pat_key_clash_p/3, xa_mty_err/2, xa_mty_raw_disp/1, xa_mty_fmt/2, xa_mty_lit_may_p/2, xa_mty_sums_may_p/4, xa_mty_sum_may_p/4, xa_mty_sums_covers_p/4, xa_mty_sum_covers_p/4, xa_mty_sub_ok_p/3, xa_mty_ty_covers_all_p/3, xa_mty_covers_atoms_p/5, xa_mty_rec_fields_ok_p/3, xa_mty_all_listed_p/2, xa_mty_rec_covers_p/5, xa_mty_uncovered/5, xa_mty_any_may_p/4, xa_mty_atom_disp/3, xa_mty_chk_admissible/5, xa_mty_adm_loop/8, xa_mty_rec_members/2, xa_mty_chk_rec_single/3, xa_mty_chk_rec_arm/7, xa_mty_chk_rec_opt_only/3, xa_mty_chk_reach/8, xa_mty_info_missing/2, xa_mty_chk_exhaust/6, xa_mty_arm_loop/8, xa_mty_analyze/4, xa_mty_cx/2, xa_mty_res_idx/5, xa_mty_join_all/3, xa_mty_drop_nil/2, xa_mty_join_raw/3, xa_mty_clip/5, xa_mty_residual/3, xa_mty_chk_adm_at/3, xa_mty_binder_type/4, xa_mty_member_field/4, xa_mty_field_cands/7, xa_mty_field_type/5, xa_mty_nonnil/2, xa_mty_sync/4, xa_mty_msrc/5, xa_mty_eval_dflt/5, xa_mty_eval/6]).
+-export([xa_mty_spec_p/1, xa_mty_marker_spec/1, xa_mty_legacy_inner_p/1, xa_mty_members_loop/3, xa_mty_members/2, xa_mty_nom/1, xa_mty_var_classes/2, xa_mty_nom_classes/2, xa_mty_base_classes/2, xa_mty_classes/2, xa_mty_atoms/4, xa_mty_atoms_of/3, xa_mty_has_any_p/1, xa_mty_pfx_p/2, xa_mty_ty_term/2, xa_mty_sub_p/3, xa_mty_holes_p/3, xa_mty_claim_p/2, xa_mty_exact_loop/2, xa_mty_field_types/2, xa_mty_exact_p/3, xa_mty_vecp_cls_p/1, xa_mty_vec_sym_p/2, xa_mty_nom_may_p/4, xa_mty_str_may_p/4, xa_mty_recs_disjoint_p/3, xa_mty_lacks_req_p/2, xa_mty_sing_clash_p/3, xa_mty_tm_may_p/4, xa_mty_tm_covers_p/5, xa_mty_tms_may_p/4, xa_mty_tms_covers_p/5, xa_mty_ty_info/2, xa_mty_pat_rec_disjoint_p/4, xa_mty_omits_req_p/2, xa_mty_pat_key_clash_p/3, xa_mty_err/2, xa_mty_raw_disp/1, xa_mty_fmt/2, xa_mty_lit_may_p/2, xa_mty_sums_may_p/4, xa_mty_sum_may_p/4, xa_mty_sums_covers_p/4, xa_mty_sum_covers_p/4, xa_mty_sub_ok_p/3, xa_mty_ty_covers_all_p/3, xa_mty_covers_atoms_p/5, xa_mty_rec_fields_ok_p/3, xa_mty_all_listed_p/2, xa_mty_rec_covers_p/5, xa_mty_uncovered/5, xa_mty_any_may_p/4, xa_mty_atom_disp/3, xa_mty_chk_admissible/5, xa_mty_adm_loop/8, xa_mty_rec_members/2, xa_mty_chk_rec_single/3, xa_mty_chk_rec_arm/7, xa_mty_chk_rec_opt_only/3, xa_mty_chk_reach/8, xa_mty_info_missing/2, xa_mty_chk_exhaust/6, xa_mty_arm_loop/8, xa_mty_analyze/4, xa_mty_cx/2, xa_mty_res_idx/5, xa_mty_join_all/3, xa_mty_drop_nil/2, xa_mty_join_raw/3, xa_mty_clip/5, xa_mty_same_adt_p/3, xa_mty_residual/3, xa_mty_chk_adm_at/3, xa_mty_binder_type/4, xa_mty_open_adt/2, xa_mty_no_eff_params_p/1, xa_mty_nils/2, xa_mty_member_field/4, xa_mty_field_cands/7, xa_mty_field_type/5, xa_mty_nonnil/2, xa_mty_sync/4, xa_mty_msrc/5, xa_mty_eval_dflt/5, xa_mty_eval/6]).
 
 %% Marker spec heads the checker types itself.
 xa_mty_spec_p(Q) ->
@@ -1256,12 +1256,23 @@ xa_mty_clip(Idxs, Ms, Term, Cx, Acc) ->
                 Ms,
                 Term,
                 Cx,
-                al_cons(case al_truthy(xa_mty_sub_p(M, Term, Cx)) of
+                al_cons(case (al_truthy(xa_mty_sub_p(M, Term, Cx)) orelse al_truthy(xa_mty_same_adt_p(M, Term, Cx))) of
                     true -> M;
                     false -> Term
                 end, Acc)
             )
     end.
+
+%% True when member `m` applies the parameterized nominal that a bare `"struct:<n>"` pattern type names (the variant
+%% arm of a `(D T)` member): the bare name unifies with no instance, so the member keeps its own type arguments.
+xa_mty_same_adt_p(M, Term, Cx) ->
+    D = xa_gtyp_deref(M, al_nth(0, Cx)),
+    (is_list(Term) andalso
+        (is_list(D) andalso D =/= []) andalso
+        (al_car(D) =:= "g") andalso
+        al_pairp(al_cdr(D)) andalso
+        is_list(al_nth(1, D)) andalso
+        (Term =:= ("struct:" ++ al_nth(1, D)))).
 
 %% Residual atoms of type `st` after the prior unguarded arm summaries `pri`, with its members: `(atoms . ms)`.
 xa_mty_residual(St, Pri, Cx) ->
@@ -1283,11 +1294,46 @@ xa_mty_chk_adm_at(St, Spec, Cx) ->
 %% `T`; returns `(type . dyn)`.
 xa_mty_binder_type(St, Rawt, Pri, Cx) ->
     Tr = xa_mty_ty_term(Rawt, Cx),
-    Term = al_car(Tr),
+    Term = xa_mty_open_adt(al_car(Tr), Cx),
     Rs = xa_mty_residual(St, Pri, Cx),
     Tms = xa_mty_members(Term, al_nth(0, Cx)),
     Idxs = xa_mty_res_idx(al_car(Rs), al_cdr(Rs), Tms, Cx, nil),
     xa_mty_join_all(xa_mty_clip(Idxs, al_cdr(Rs), Term, Cx, nil), Term, al_nth(3, Cx)).
+
+%% A bare `"struct:<n>"` naming a parameterized ADT with no effect parameter becomes `(n ? ...)`, so an `any` member
+%% clipped to a variant arm's type still reaches that ADT's accessors; any other type is returned unchanged.
+xa_mty_open_adt(Term, Cx) ->
+    N = case (is_list(Term) andalso (al_len(Term) > 7) andalso (al_sub(Term, 0, 7) =:= "struct:")) of
+        true -> al_sub(Term, 7, al_len(Term));
+        false -> ""
+    end,
+    Tm = case (N =:= "") of
+        true -> nil;
+        false -> xa_sb_get_val((" ?typmeta:" ++ N), al_nth(1, Cx))
+    end,
+    case ((is_list(Tm) andalso Tm =/= []) andalso
+        (al_nth(0, Tm) > 0) andalso
+        al_truthy(xa_mty_no_eff_params_p(al_nth(1, Tm)))) of
+        true -> ["g", N, xa_mty_nils(al_nth(0, Tm), nil)];
+        false -> Term
+    end.
+
+%% True when no declared parameter name carries the effect `!` prefix.
+xa_mty_no_eff_params_p(Ps) ->
+    case (Ps =:= nil orelse Ps =:= []) of
+        true -> true;
+        false -> case (is_list(al_car(Ps)) andalso (al_len(al_car(Ps)) > 0) andalso (al_at(al_car(Ps), 0) =:= 33)) of
+            true -> nil;
+            false -> xa_mty_no_eff_params_p(al_cdr(Ps))
+        end
+    end.
+
+%% A list of `n` gradual (`nil`) type arguments.
+xa_mty_nils(N, Acc) ->
+    case (N > 0) of
+        true -> xa_mty_nils((N - 1), al_cons(nil, Acc));
+        false -> Acc
+    end.
 
 %% Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when it contributes
 %% nothing (a closed record lacking the key under `req`/`dflt`, a non-map member); under `opt` such a record

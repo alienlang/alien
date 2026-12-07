@@ -939,7 +939,8 @@
                       (run-a64-lib-case t149 acr-comp alien-cli qemu "t_w12d_scale_footprint" "1" 240 verbose)
                       (record-skip t149 "t_w12d_scale_footprint W=1 [aarch64]: build/alien CLI not found")))
               (t151 (run-a64-w13a t150 acr-comp alien-cli qemu verbose))
-              (final (run-a64-tree-shake t151 acr-comp alien-cli qemu)))
+              (t152 (run-a64-tree-shake t151 acr-comp alien-cli qemu))
+              (final (run-a64-w13e t152 acr-comp alien-cli qemu verbose)))
          (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at final 0))
                      " FAIL=" (str (at final 1)) " SKIP=" (str (at final 2)) " ==="))
          (if (fx= (at final 1) 0) 0 1))))))
@@ -965,6 +966,17 @@
       (run-a64-lib-case-flags-env w1 acr-comp alien-cli qemu name "4" 180 verbose (list "--strict-types" "-O2") nil
         " W=4"))
     (record-skip tly "t_w13a_http_fast [aarch64]: build/alien CLI not found")))
+
+;; Wave 13E: pinned pooled http/https/h2c/h2 dialing (dial-ip vs authority/SNI, TLS pin, partition-key isolation),
+;; strict at O1 on four workers and O2 on one worker.
+(def- run-a64-w13e ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t_w13e_browser_pool")
+           (o1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "4" 240 verbose (list "--strict-types") nil
+                 " W=4")))
+      (run-a64-lib-case-flags-env o1 acr-comp alien-cli qemu name "1" 240 verbose (list "--strict-types" "-O2") nil
+        " O2 W=1"))
+    (record-skip tly "t_w13e_browser_pool [aarch64]: build/alien CLI not found")))
 
 ;; Exercise mapped peer formatting and signal delivery on AArch64 with a single worker.
 (def- run-a64-w65 ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)

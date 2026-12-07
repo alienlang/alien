@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 267 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 268 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -691,7 +691,12 @@ func xaeT12PredsFor(texpr any, smap any, tpset any, to_2 any) any {
 	} else {
 		r := xaeT12RefineOf(texpr, smap, tpset)
 		if (r == nil) {
-			return xaeT15RecRefinePreds(texpr, smap, tpset, to_2)
+			rp := xaeT15RecRefinePreds(texpr, smap, tpset, to_2)
+			if (rp == nil) {
+				return xaeT12eCtrPredsFor(texpr, smap, tpset, to_2, map[any]any{})
+			} else {
+				return rp
+			}
 		} else {
 			return xaeT12LvlPreds(alTail(r), alHead(r), to_2, nil)
 		}
@@ -3052,11 +3057,29 @@ func xaeT12AliasPart(rawt any, smap any, tpset any, to_2 any, ret bool) any {
 		}()
 		if (!(r == nil)) {
 			return xaeT12LvlLets(alTail(r), alHead(r), to_2, nil, nil)
+		} else if (!(alEqual(xaeT12RecalName(rawt, smap, tpset), ""))) {
+			return xaeT12RecAliasPart(rawt, smap, tpset, to_2)
 		} else if (symbolp(rawt) && (!(rawt == nil))) {
 			return xaeT12CtrAliasPart(rawt, smap, tpset, to_2)
 		} else {
 			return nil
 		}
+	}
+}
+
+// Every field predicate of the record a record alias names (`(type E (record (:port Pos)))` or
+// `(type E (record (:port (i64 p (pos-p p)))))`, chained or generic), inline field specs included, plus any
+// alias-contributed predicates of a generic record alias's type arguments. Mirrors `xae-t12-ctr-alias-part`.
+func xaeT12RecAliasPart(rawt any, smap any, tpset any, to_2 any) any {
+	nm := xaeT12RecalName(rawt, smap, tpset)
+	rhs := func() any { if alEqual(nm, "") { return nil }; return xaeT12RecalRhs(nm, smap, 0) }()
+	arec := func() any { if alEqual(nm, "") { return nil }; return xaeLookupAlias(nm, smap) }()
+	rtps := func() any { if ((!(arec == nil)) && pairp(alAt(arec, 0))) { return xaeTparamSet(alAt(arec, 0), tpset) }; return tpset }()
+	own := func() any { if (rhs == nil) { return nil }; return xaeT12CtrFullParts([]any{rhs}, smap, rtps, to_2, nil, alPut(map[any]any{}, nm, true), 0) }()
+	if pairp(rawt) {
+		return append(own, xaeT12AliasParts(alTail(rawt), smap, tpset, to_2, nil))
+	} else {
+		return own
 	}
 }
 
@@ -3077,18 +3100,21 @@ func xaeT12CtrAliasPart(rawt any, smap any, tpset any, to_2 any) any {
 	}
 }
 
-// The target the non-generic alias `nm` declares, followed through plain alias chains (16 hops), when it is a container
-// or a nullable container whose elements may be refined; nil otherwise.
+// The target the non-generic alias `nm` declares, followed through plain and nullable alias chains (16 hops), when it
+// is a container or a nullable container whose elements may be refined; nil otherwise.
 func xaeT12CtrAliasRhs(nm string, smap any, n int64) any {
 	arec := func() any { if (n > 16) { return nil }; return xaeLookupAlias(nm, smap) }()
 	if ((arec == nil) || (!(alAt(arec, 0) == nil))) {
 		return nil
-	} else if pairp(xaeT12CtrRefElems(xaeT12UnwrapOpt(alAt(arec, 1)), smap)) {
-		return alAt(arec, 1)
-	} else if (symbolp(alAt(arec, 1)) && (!(alAt(arec, 1) == nil))) {
-		return xaeT12CtrAliasRhs(stringDowncase(alStr(alAt(arec, 1))), smap, alWrap((n + 1)))
 	} else {
-		return nil
+		u := xaeT12UnwrapOpt(alAt(arec, 1))
+		if pairp(xaeT12CtrRefElems(u, smap)) {
+			return alAt(arec, 1)
+		} else if (symbolp(u) && (!(u == nil))) {
+			return xaeT12CtrAliasRhs(stringDowncase(alStr(u)), smap, alWrap((n + 1)))
+		} else {
+			return nil
+		}
 	}
 }
 
@@ -3104,7 +3130,8 @@ func xaeT12CtrFullParts(todo any, smap any, tpset any, to_2 any, acc any, seen a
 		if (symbolp(u) && (!(u == nil))) {
 			nm := stringDowncase(alStr(u))
 			r := xaeT12RefineOf(u, smap, tpset)
-			crhs := func() any { if (alHas(seen, nm) || alHas(tpset, nm)) { return nil }; return xaeT12CtrAliasRhs(nm, smap, 0) }()
+			rnm := func() any { if ((!(r == nil)) || alHas(seen, nm)) { return "" }; return xaeT12RecalName(u, smap, tpset) }()
+			crhs := func() any { if ((!(r == nil)) || (!(alEqual(rnm, ""))) || alHas(seen, nm) || alHas(tpset, nm)) { return nil }; return xaeT12CtrAliasRhs(nm, smap, 0) }()
 			if (!(r == nil)) {
 				return xaeT12CtrFullParts(
 					rest,
@@ -3115,6 +3142,19 @@ func xaeT12CtrFullParts(todo any, smap any, tpset any, to_2 any, acc any, seen a
 					seen,
 					alWrap((n + 1)),
 				)
+			} else if (!(alEqual(rnm, ""))) {
+				arec := xaeLookupAlias(rnm, smap)
+				rtps := func() any { if ((!(arec == nil)) && pairp(alAt(arec, 0))) { return xaeTparamSet(alAt(arec, 0), tpset) }; return tpset }()
+				acc1 := xaeT12CtrFullParts(
+					[]any{xaeT12RecalRhs(rnm, smap, 0)},
+					smap,
+					rtps,
+					to_2,
+					acc,
+					alPut(seen, rnm, true),
+					alWrap((n + 1)),
+				)
+				return xaeT12CtrFullParts(rest, smap, tpset, to_2, acc1, alPut(seen, rnm, true), alWrap((n + 1)))
 			} else if (!(crhs == nil)) {
 				return xaeT12CtrFullParts(
 					alCons(crhs, rest),
@@ -3128,6 +3168,27 @@ func xaeT12CtrFullParts(todo any, smap any, tpset any, to_2 any, acc any, seen a
 			} else {
 				return xaeT12CtrFullParts(rest, smap, tpset, to_2, acc, seen, alWrap((n + 1)))
 			}
+		} else if (!(alEqual(xaeT12RecalName(u, smap, tpset), ""))) {
+			rnm := xaeT12RecalName(u, smap, tpset)
+			acc1 := func() any {
+				if alHas(seen, rnm) {
+					return acc
+				} else {
+					arec := xaeLookupAlias(rnm, smap)
+					rtps := func() any { if ((!(arec == nil)) && pairp(alAt(arec, 0))) { return xaeTparamSet(alAt(arec, 0), tpset) }; return tpset }()
+					return xaeT12CtrFullParts(
+						[]any{xaeT12RecalRhs(rnm, smap, 0)},
+						smap,
+						rtps,
+						to_2,
+						acc,
+						alPut(seen, rnm, true),
+						alWrap((n + 1)),
+					)
+				}
+			}()
+			acc2 := func() any { if pairp(u) { return append(acc1, xaeT12AliasParts(alTail(u), smap, tpset, to_2, nil)) }; return acc1 }()
+			return xaeT12CtrFullParts(rest, smap, tpset, to_2, acc2, alPut(seen, rnm, true), alWrap((n + 1)))
 		} else if alTruthy(xaeT12RefineP(u, smap, tpset)) {
 			return xaeT12CtrFullParts(
 				alCons(alHead(u), rest),
@@ -4232,7 +4293,16 @@ func xaeT12ScPushSig(m any, env any, stk any, smap any) any {
 func xaeT12ScChkNode(x any, hs string, env any, smap any) any {
 	tps := alTail(env)
 	if alEqual(hs, "lambda") {
-		return xaeT12ScChkSig(xaeT12NthOr(1, x), xaeT12Tail(2, x), smap, tps, 3)
+		ps := xaeT12NthOr(1, x)
+		rest := xaeT12Tail(2, x)
+		locals := xaeT12FvAddNames(ps, alHead(env))
+		xaeT12ScChkSig(ps, rest, smap, tps, 3)
+		xaeT12HyChkBinders(ps, locals, smap, tps, "lambda")
+		if alTruthy(xaeT12ArrowP(rest)) {
+			return xaeT12HyChkRet(alHead(alTail(rest)), alPut(locals, "__xa_lrr", true), smap, tps, "lambda")
+		} else {
+			return true
+		}
 	} else if (alEqual(hs, "let") || alEqual(hs, "par-let")) {
 		return xaeT12ScChkLet(xaeT12NthOr(1, x), hs, alHead(env), smap, tps)
 	} else if alEqual(hs, "let*") {
@@ -4540,17 +4610,22 @@ func xaeT12RecalName(u any, smap any, tpset any) string {
 	}
 }
 
-// The record form alias `nm` declares, followed through plain alias chains (16 hops) and as written, or nil.
+// The record form alias `nm` declares, followed through plain and (for 0-arity aliases) nullable alias chains (16 hops)
+// and as written, or nil.
 func xaeT12RecalRhs(nm string, smap any, n int64) any {
 	arec := func() any { if (n > 16) { return nil }; return xaeLookupAlias(nm, smap) }()
 	if (arec == nil) {
 		return nil
-	} else if alTruthy(xaeT15RecordFormP(alAt(arec, 1))) {
-		return alAt(arec, 1)
-	} else if (symbolp(alAt(arec, 1)) && (!(alAt(arec, 1) == nil))) {
-		return xaeT12RecalRhs(stringDowncase(alStr(alAt(arec, 1))), smap, alWrap((n + 1)))
 	} else {
-		return nil
+		rhs := alAt(arec, 1)
+		u := func() any { if (alAt(arec, 0) == nil) { return xaeT12UnwrapOpt(rhs) }; return rhs }()
+		if alTruthy(xaeT15RecordFormP(u)) {
+			return u
+		} else if (symbolp(u) && (!(u == nil))) {
+			return xaeT12RecalRhs(stringDowncase(alStr(u)), smap, alWrap((n + 1)))
+		} else {
+			return nil
+		}
 	}
 }
 
@@ -4566,17 +4641,20 @@ func xaeT12CtralName(u any, smap any, tpset any) string {
 }
 
 // The container or nullable `(? T)` form the non-generic alias `nm` declares (`xae-t12-ctr-form-p`), followed through
-// plain alias chains (16 hops) and as written, or nil: the targets of the compiler's container alias table.
+// plain and nullable alias chains (16 hops) and as written, or nil: the targets of the compiler's container alias table.
 func xaeT12CtralRhs(nm string, smap any, n int64) any {
 	arec := func() any { if (n > 16) { return nil }; return xaeLookupAlias(nm, smap) }()
 	if ((arec == nil) || (!(alAt(arec, 0) == nil))) {
 		return nil
-	} else if alTruthy(xaeT12CtrFormP(alAt(arec, 1), smap)) {
-		return alAt(arec, 1)
-	} else if (symbolp(alAt(arec, 1)) && (!(alAt(arec, 1) == nil))) {
-		return xaeT12CtralRhs(stringDowncase(alStr(alAt(arec, 1))), smap, alWrap((n + 1)))
 	} else {
-		return nil
+		u := xaeT12UnwrapOpt(alAt(arec, 1))
+		if alTruthy(xaeT12CtrFormP(alAt(arec, 1), smap)) {
+			return alAt(arec, 1)
+		} else if (symbolp(u) && (!(u == nil))) {
+			return xaeT12CtralRhs(stringDowncase(alStr(u)), smap, alWrap((n + 1)))
+		} else {
+			return nil
+		}
 	}
 }
 

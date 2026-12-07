@@ -1620,11 +1620,12 @@ func xaRecRefineOne(ftype any, to any, rtab any, tnames any, tpset any, ctx any,
 	}
 }
 
-// Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined;
+// Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined (or the
+// name is a generic type parameter of `tpset`, which shadows a record alias of the same spelling);
 // the base type keeps its spelling with inline field refinements stripped (`xa-rec-strip-ref`), and alias
 // expansion reduces refined field aliases to their base later.
 func xaRecRefinePred(rawt any, to any, rtab any, tnames any, tpset any, ctx any, ratab any) any {
-	rt := xaRecRefineTarget(rawt, ratab)
+	rt := xaRefRecalTgt(rawt, ratab, tpset)
 	if (rt == nil) {
 		return nil
 	} else {

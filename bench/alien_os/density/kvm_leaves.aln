@@ -77,6 +77,8 @@
          (m-a64 (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify routines "aarch64") 64)))
          (labels (xa-os-s-build-labels routines (map)))
          (res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))
+         (_ (if (and (not (xa-air-err-p res)) (not (null (xa-cmod-xcmdata (nth 1 (cdr res))))))
+              (error "K4 leaf needs a separate constant pool")))
          (ir (if (xa-air-err-p res) (error (cdr res)) (xa-os-kvm-flatten (nth 0 (cdr res)) t nil)))
          (ud2 (bytes-concat (list (bytes-byte 15) (bytes-byte 11))))
          (entry (reverse (xa-asm nil (label "_start") (ascii ud2))))

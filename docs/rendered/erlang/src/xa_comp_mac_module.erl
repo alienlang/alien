@@ -3768,7 +3768,7 @@ end)))));
                 true -> Hd = al_car(Texpr),
                 Hs = string:lowercase(al_str(Hd)),
                 Args = al_cdr(Texpr),
-                case (Hs =:= "struct") of
+                case ((Hs =:= "struct") orelse (Hs =:= "quote")) of
                     true -> xa_ta_exp_cont(Texpr, Sdmap, Tamap, Kstk, Steps);
                     false -> case (Hs =:= "fn") of
                         true -> Alen = xa_list_len(Args),
