@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3637,7 +3637,7 @@ func xaAirLUniqParamMap(kst any, env any, acc any) any {
 }
 
 // Explicit-stack walk behind xa-air-l-uniq-expr-base over `(expr . shadow)` items; `shadow` maps each name a walked
-// `let`/`let*` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
+// `let`/`let*`/`mv-let` binds to its `!T` kind ("" for a plain binder). Every value leaf must yield the one kind `acc`: a leaf
 // with no unique kind, or a second kind, fails the walk with nil, and a diverging leaf (`error`) adds no kind.
 func xaAirLUniqWalk(stk any, acc any, env any, st any) any {
 	if (stk == nil) {
@@ -3688,9 +3688,10 @@ func xaAirLUniqSymSh(e any, sh any, env any, st any) any {
 	}
 }
 
-// Step for a call form `(hn . args)`: a join yields its value arms, `__xa_uniq` its initializer (a contract `cc-borrow`
-// read is shared), `return-val` diverges, a local head yields no kind and a module function head its `!T` return kind,
-// else the builtin step.
+// Step for a call form `(hn . args)`: a join yields its value arms (a two-armed `if`, which falls through to a shared
+// nil, yields none), `__xa_uniq` its initializer (a contract `cc-borrow` read, or the nil-based marker of a typed match,
+// whose third slot is not `cc-borrow`, is entered or refused accordingly), `return-val` diverges, a local head yields no
+// kind and a module function head its `!T` return kind, else the builtin step.
 func xaAirLUniqFormStep(hn any, args any, sh any, env any, st any) any {
 	argc := xaListLen(args)
 	if alEqual(hn, "if") {
@@ -3715,6 +3716,8 @@ func xaAirLUniqFormStep(hn any, args any, sh any, env any, st any) any {
 		}
 	} else if (alEqual(hn, "let") || alEqual(hn, "let*")) {
 		return xaAirLUniqLetArm(args, sh, st)
+	} else if alEqual(hn, "mv-let") {
+		return xaAirLUniqMvletArm(args, sh)
 	} else if alEqual(hn, "__xa_uniq") {
 		if ((argc >= 2) && (!((argc >= 3) && alEq(nth(2, args), alSym("cc-borrow"))))) {
 			return []any{alCons(nth(1, args), sh)}
@@ -3732,7 +3735,8 @@ func xaAirLUniqFormStep(hn any, args any, sh any, env any, st any) any {
 	}
 }
 
-// Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error`, or nil.
+// Builtin step: a fresh container's kind, an ownership-preserving update's target arm, `'div` for `error` (also its
+// `__xa_b_error` alias, the `match` fallthrough), or nil.
 func xaAirLUniqBiStep(bn any, args any, argc any, sh any, env any, st any) any {
 	fp := xaAirLUniqFreshBase(bn, argc)
 	ui := func() any { if (fp == nil) { return xaAirLUniqUpdIdx(bn, argc) }; return -1 }()
@@ -3825,6 +3829,35 @@ func xaAirLUniqLetArm(args any, sh any, st any) any {
 		}
 	} else {
 		return nil
+	}
+}
+
+// Last body form of a walked `mv-let` as one arm whose shadow adds its binders as plain names (the uniqueness checker
+// binds them shared), else nil for a malformed form or an empty body.
+func xaAirLUniqMvletArm(args any, sh any) any {
+	if (pairp(args) &&
+		pairp(alTail(args)) &&
+		pairp(alTail(alTail(args))) &&
+		alTruthy(xaAirProperListP(alHead(args)))) {
+		sh2 := xaAirLUniqPlainShadow(alHead(args), sh)
+		if alEq(sh2, alSym("bad")) {
+			return nil
+		} else {
+			return []any{alCons(xaAirLUniqLast(alTail(alTail(args))), sh2)}
+		}
+	} else {
+		return nil
+	}
+}
+
+// Shadow map extended with symbol binders that own nothing (""), or `'bad` for a non-symbol binder.
+func xaAirLUniqPlainShadow(vars any, sh any) any {
+	if (vars == nil) {
+		return sh
+	} else if ((!symbolp(alHead(vars))) || (alHead(vars) == nil)) {
+		return alSym("bad")
+	} else {
+		return xaAirLUniqPlainShadow(alTail(vars), xaSbPut(alStr(alHead(vars)), "", sh))
 	}
 }
 

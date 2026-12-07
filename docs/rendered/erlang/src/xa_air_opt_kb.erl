@@ -801,9 +801,9 @@ xa_air_opt_kb_xfer(Opstr, Args, AvM, FoldM, SlenM, Valtbl) ->
                                             true -> maps:get(xa_air_v_op_arg1(al_car(Args)), FoldM, nil);
                                             false -> nil
                                         end,
-                                        case (Cv =:= true) of
+                                        case (Cv =:= '$alien:sym:true') of
                                             true -> xa_air_opt_kb_word(al_nth(1, Args), AvM, Valtbl);
-                                            false -> case (Cv =:= false) of
+                                            false -> case (Cv =:= '$alien:sym:false') of
                                                 true -> xa_air_opt_kb_word(al_nth(2, Args), AvM, Valtbl);
                                                 false -> xa_air_opt_kb_join(
                                                     xa_air_opt_kb_word(al_nth(1, Args), AvM, Valtbl),
@@ -834,14 +834,14 @@ xa_air_opt_kb_cmp_lt(A, B, OrEq) ->
             true -> (Ha =< Lb);
             false -> (Ha < Lb)
         end)) of
-        true -> true;
+        true -> '$alien:sym:true';
         false -> case ((not (La =:= nil orelse La =:= [])) andalso
             (not (Hb =:= nil orelse Hb =:= [])) andalso
             al_truthy(case al_truthy(OrEq) of
                 true -> (La > Hb);
                 false -> (La >= Hb)
             end)) of
-            true -> false;
+            true -> '$alien:sym:false';
             false -> nil
         end
     end.
@@ -862,12 +862,12 @@ xa_air_opt_kb_cmp_ult(A, B, OrEq) ->
             (Ha < 0) andalso
             (not (Lb =:= nil orelse Lb =:= [])) andalso
             (Lb >= 0)) of
-            true -> false;
+            true -> '$alien:sym:false';
             false -> case ((not (La =:= nil orelse La =:= [])) andalso
                 (La >= 0) andalso
                 (not (Hb =:= nil orelse Hb =:= [])) andalso
                 (Hb < 0)) of
-                true -> true;
+                true -> '$alien:sym:true';
                 false -> nil
             end
         end
@@ -883,23 +883,23 @@ xa_air_opt_kb_cmp_eq(A, B) ->
     Hb = xa_air_opt_kb_hi(B),
     case ((not (Ca =:= nil orelse Ca =:= [])) andalso (not (Cb =:= nil orelse Cb =:= []))) of
         true -> case (Ca == Cb) of
-            true -> true;
-            false -> false
+            true -> '$alien:sym:true';
+            false -> '$alien:sym:false'
         end;
         false -> case ((not (Ha =:= nil orelse Ha =:= [])) andalso
             (not (Lb =:= nil orelse Lb =:= [])) andalso
             (Ha < Lb)) of
-            true -> false;
+            true -> '$alien:sym:false';
             false -> case ((not (Hb =:= nil orelse Hb =:= [])) andalso
                 (not (La =:= nil orelse La =:= [])) andalso
                 (Hb < La)) of
-                true -> false;
+                true -> '$alien:sym:false';
                 false -> case ((not (Ca =:= nil orelse Ca =:= [])) andalso
                     (not al_truthy(xa_air_opt_kb_sub_p(Ca, xa_air_opt_kb_m(B))))) of
-                    true -> false;
+                    true -> '$alien:sym:false';
                     false -> case ((not (Cb =:= nil orelse Cb =:= [])) andalso
                         (not al_truthy(xa_air_opt_kb_sub_p(Cb, xa_air_opt_kb_m(A))))) of
-                        true -> false;
+                        true -> '$alien:sym:false';
                         false -> nil
                     end
                 end
@@ -931,10 +931,10 @@ xa_air_opt_kb_cmp(Opstr, A, B) ->
                                             true -> xa_air_opt_kb_cmp_eq(A, B);
                                             false -> case (Opstr =:= "l.ne") of
                                                 true -> R = xa_air_opt_kb_cmp_eq(A, B),
-                                                case (R =:= true) of
-                                                    true -> false;
-                                                    false -> case (R =:= false) of
-                                                        true -> true;
+                                                case (R =:= '$alien:sym:true') of
+                                                    true -> '$alien:sym:false';
+                                                    false -> case (R =:= '$alien:sym:false') of
+                                                        true -> '$alien:sym:true';
                                                         false -> nil
                                                     end
                                                 end;
@@ -1325,9 +1325,9 @@ xa_air_opt_kb_edges(Term, R, Rn, Blkidx, AvM, FoldM, Valtbl, PendM) ->
         true -> maps:get(xa_air_v_op_arg1(al_car(Args)), FoldM, nil);
         false -> nil
     end,
-    case (Cv =:= true) of
+    case (Cv =:= '$alien:sym:true') of
         true -> xa_air_opt_kb_edge(al_nth(1, Args), R, Rn, Blkidx, AvM, Valtbl, PendM);
-        false -> case (Cv =:= false) of
+        false -> case (Cv =:= '$alien:sym:false') of
             true -> xa_air_opt_kb_edge(al_nth(2, Args), R, Rn, Blkidx, AvM, Valtbl, PendM);
             false -> xa_air_opt_kb_edges_all(Args, R, Rn, Blkidx, AvM, Valtbl, PendM)
         end
@@ -1865,7 +1865,12 @@ end, Tmp);
             R = case (Dn =:= nil orelse Dn =:= []) of
                 true -> nil;
                 false -> case (not (Tv =:= nil orelse Tv =:= [])) of
-                    true -> al_cons(al_cons(xa_air_opt_l_b1_fold_inst(Dsts, xa_air_inst_src(Ins), xa_air_inst_attrs(Ins), (Tv =:= true)), Acc), Tmp);
+                    true -> al_cons(al_cons(xa_air_opt_l_b1_fold_inst(
+    Dsts,
+    xa_air_inst_src(Ins),
+    xa_air_inst_attrs(Ins),
+    (Tv =:= '$alien:sym:true')
+), Acc), Tmp);
                     false -> case ((al_str(xa_air_v_dst_type(al_car(Dsts))) =:= "i64") andalso
                         al_truthy(xa_air_opt_kb_int_op_p(Opstr))) of
                         true -> Av = maps:get(Dn, al_car(Ctx), nil),

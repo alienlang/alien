@@ -4025,7 +4025,7 @@ xa_air_rt_pal_ffi_memeq_routines() ->
                         ['>', n, 0],
                         [progn, [call, "rt_ffi_ptr_add_raw", a1, n], [call, "rt_ffi_ptr_add_raw", a2, n]]
                     ],
-                    ['if', ['==', n, 0], [ret, [true]]],
+                    ['if', ['==', n, 0], [ret, ['$alien:sym:true']]],
                     [tailcall, "rt_w1d_eq_bytes_val", a1, n, a2, n]
                 ]
             ]
@@ -4067,7 +4067,7 @@ xa_air_rt_pal_ffi_memeq_routines() ->
                         [a1, i64, ['+', [shr, wp1, 3], [sar, wo1, 3]]],
                         [a2, i64, ['+', [shr, wp2, 3], [sar, wo2, 3]]]
                     ],
-                    ['if', ['==', n, 0], [ret, [true]]],
+                    ['if', ['==', n, 0], [ret, ['$alien:sym:true']]],
                     [
                         'if',
                         ['==', n, 4],
@@ -4076,7 +4076,7 @@ xa_air_rt_pal_ffi_memeq_routines() ->
                             [
                                 'if',
                                 ['==', [zext, i64, [load, i32, ['i64->ptr', a1], 0]], [zext, i64, [load, i32, ['i64->ptr', a2], 0]]],
-                                [true],
+                                ['$alien:sym:true'],
                                 [nil]
                             ]
                         ]
@@ -4102,7 +4102,7 @@ xa_air_rt_pal_ffi_memeq_routines() ->
                                                 [zext, i64, [load, i32, ['i64->ptr', a2], ['-', n, 4]]]
                                             ]
                                         ],
-                                        [true],
+                                        ['$alien:sym:true'],
                                         [nil]
                                     ]
                                 ]
@@ -4123,7 +4123,7 @@ xa_air_rt_pal_ffi_memeq_routines() ->
                                                 [zext, i64, [load, i16, ['i64->ptr', a2], ['-', n, 2]]]
                                             ]
                                         ],
-                                        [true],
+                                        ['$alien:sym:true'],
                                         [nil]
                                     ]
                                 ]
@@ -4133,7 +4133,7 @@ xa_air_rt_pal_ffi_memeq_routines() ->
                                 [
                                     'if',
                                     ['==', [zext, i64, [load, i8, ['i64->ptr', a1], 0]], [zext, i64, [load, i8, ['i64->ptr', a2], 0]]],
-                                    [true],
+                                    ['$alien:sym:true'],
                                     [nil]
                                 ]
                             ]
@@ -4161,7 +4161,7 @@ xa_air_rt_pal_ffi_memeq_routines() ->
                                             ],
                                             0
                                         ],
-                                        [true],
+                                        ['$alien:sym:true'],
                                         [nil]
                                     ]
                                 ],
@@ -4186,7 +4186,7 @@ xa_air_rt_pal_ffi_memeq_routines() ->
                                             ],
                                             0
                                         ],
-                                        [true],
+                                        ['$alien:sym:true'],
                                         [nil]
                                     ]
                                 ]

@@ -21,6 +21,7 @@
           hmac-sha256 hmac-sha256-hex
           hmac-sha512 hmac-sha512-hex
           hkdf-extract hkdf-expand hkdf-sha256
+          hkdf-sha512-extract hkdf-sha512-expand hkdf-sha512
           pbkdf2-hmac-sha256
           chacha20-block chacha20-xor
           poly1305-mac
@@ -933,6 +934,29 @@
   ;; Perform combined RFC 5869 HKDF-Extract and HKDF-Expand with SHA-256.
   (def hkdf-sha256 ((salt str) (ikm str) (info str) (length i64)) -> (res/Result str str)
     (hkdf-expand (hkdf-extract salt ikm) info length))
+
+  ;; Perform RFC 5869 HKDF-Extract with SHA-512 (empty salt defaults to 64 zero bytes).
+  (def hkdf-sha512-extract ((salt str) (ikm str)) -> str
+    (hmac-sha512 (if (fx= (len salt) 0) (zero-bytes 64) salt) ikm))
+
+  ;; Generate HKDF-Expand SHA-512 blocks T(i)..T(n), each HMAC-SHA512(prk, T(i-1) || info || i).
+  (def- hkdf-sha512-loop ((prk str) (info str) (n i64) (i i64) (prev str) (acc (list str))) -> str
+    (if (fx> i n)
+      (bytes-concat (reverse acc))
+      (let ((blk (hmac-sha512 prk (cat prev info (bytes-byte i)))))
+        (hkdf-sha512-loop prk info n (fx+ i 1) blk (cons blk acc)))))
+
+  ;; Perform RFC 5869 HKDF-Expand with SHA-512, rejecting negative lengths or L > 255 * 64.
+  (def hkdf-sha512-expand ((prk str) (info str) (length i64)) -> (res/Result str str)
+    (cond
+      ((fx< length 0) (res/Err "crypto: hkdf length must be non-negative"))
+      ((fx> length 16320) (res/Err "crypto: hkdf length exceeds 255 * 64"))
+      ((fx= length 0) (res/Ok ""))
+      (t (res/Ok (sub (hkdf-sha512-loop prk info (fx/ (fx+ length 63) 64) 1 "" nil) 0 length)))))
+
+  ;; Perform combined RFC 5869 HKDF-Extract and HKDF-Expand with SHA-512.
+  (def hkdf-sha512 ((salt str) (ikm str) (info str) (length i64)) -> (res/Result str str)
+    (hkdf-sha512-expand (hkdf-sha512-extract salt ikm) info length))
 
   ;; Iterate PBKDF2-HMAC-SHA256 rounds 2..iterations in place with zero heap allocation per round.
   (def- pbkdf2-iter-loop ((in-st Sha256State) (out-st Sha256State) (rem i64) (k i64-vec) (ctx !i64-vec)

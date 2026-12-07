@@ -682,7 +682,9 @@ func xarStblLetstarTysLoop(bnds any, stbl any) any {
 func xarStblLetTys(stbl any, bnds any, isStar bool, lang string) any {
 	if (alEqual(lang, "rust") &&
 		(!(stbl == nil)) &&
-		(alHas(stbl, "__cur_bounds") || alHas(stbl, "__has_traits"))) {
+		(alHas(stbl, "__cur_bounds") ||
+			alHas(stbl, "__has_traits") ||
+			alHas(stbl, "__xar_t18_rust_scope"))) {
 		if alTruthy(isStar) {
 			return xarStblLetstarTysLoop(bnds, stbl)
 		} else {

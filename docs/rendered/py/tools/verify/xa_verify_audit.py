@@ -2718,6 +2718,8 @@ def xan_pat_collect_vars(pat, vmap, smap, seen, ctx):
         hd = head(pat)
         if (al_eq(hd, sym("quote")) or al_eq(hd, sym("__xa_vec_lit")) or al_eq(hd, sym("__xan_float"))):
             return cons(True, seen)
+        elif al_truthy(xan_t18a_pat_head_p(hd)):
+            return xan_pat_collect_vars_list(tail(pat), vmap, smap, seen, ctx)
         elif al_eq(hd, sym("or")):
             if (tail(pat) is None):
                 return xan_err_cat("Match error: empty (or) pattern in ", ctx)
@@ -2819,6 +2821,8 @@ def xan_pat_check_or_alts(alts, vmap, smap, outer_seen, ctx, ref_info):
 def xan_pat_irrefutable_p(pat, vmap):
     if al_eq(pat, sym("_")):
         return True
+    elif al_eq(pat, sym("__xt18a_end")):
+        return None
     elif al_truthy(xan_name_sym_p(pat)):
         return al_bool((not ((pat in vmap) and (al_at(vmap.get(pat), 2) is None))))
     else:
@@ -2949,7 +2953,7 @@ def xan_expand_match_clauses(cls, acc):
         if (al_at(sr, 0) is None):
             return cons(None, "Match error: malformed match clause")
         else:
-            return xan_expand_match_clauses(tail(cls), xan_expand_or_items(al_at(sr, 1), al_at(sr, 2), None, acc))
+            return xan_expand_match_clauses(tail(cls), xan_expand_or_items(al_at(sr, 1), xan_t18a_real_guard_p(al_at(sr, 2), al_at(sr, 3)), None, acc))
 
 # Return true if every variant of an ADT is present in the covered-variant map.
 def xan_all_variants_cov_p(vlist, cov_map):
@@ -3583,6 +3587,8 @@ def xan_audit_expr(expr, bnd, ctx, allowed, effects, dmap, smap, vmap, tctx):
             return cons(None, ("Purity violation in " + ctx + ": non-symbol call head"))
         elif (al_eq(hd, sym("quote")) or al_eq(hd, sym("__xa_vec_lit")) or al_eq(hd, sym("__xan_float"))):
             return cons(True, None)
+        elif al_truthy(xan_t18a_expr_head_p(hd)):
+            return xan_audit_expr_list(tail(expr), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx)
         elif al_truthy(xan_impure_op_p(hd)):
             return cons(None, ("Purity violation in " + ctx + ": forbidden impure form (" + str(hd) + " ...)"))
         elif (hd in bnd):
@@ -3664,7 +3670,13 @@ def xan_audit_expr(expr, bnd, ctx, allowed, effects, dmap, smap, vmap, tctx):
                     (
                         lambda has_adt:
                             xan_let_ok(
-                                (exr(xan_check_match_exhaust(items, has_adt, None, None, None, None, None, None, None, {}, True, dmap, vmap, ctx)))(),
+                                (exr(
+                                    (
+                                        cons(True, None)
+                                        if al_truthy(xan_t18a_typed_cls_p(tail(tail(expr))))
+                                        else xan_check_match_exhaust(items, has_adt, None, None, None, None, None, None, None, {}, True, dmap, vmap, ctx)
+                                    )
+                                ))(),
                                 xan_audit_match_clauses(tail(tail(expr)), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx)
                             )
                     )(xan_items_has_adt_p(items, vmap))

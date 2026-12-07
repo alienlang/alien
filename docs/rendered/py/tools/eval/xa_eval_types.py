@@ -805,8 +805,10 @@ def xae_validate_match_types(cls, isrecv, smap, tpset, effset):
                 symbolp(head(rem)) and
                 al_equal(string_downcase(str(head(rem))), ":when") and
                 pairp(tail(rem))):
+                xae_t18_walk_pat_dflts(pat, (lambda e: xae_validate_expr_types(e, smap, tpset, effset)))
                 xae_validate_exprs_types(tail(rem), smap, tpset, effset)
             else:
+                xae_t18_walk_pat_dflts(pat, (lambda e: xae_validate_expr_types(e, smap, tpset, effset)))
                 xae_validate_exprs_types(rem, smap, tpset, effset)
         else:
             True
@@ -887,6 +889,10 @@ def xae_validate_expr_types(expr, smap, tpset, effset):
                     return True
             elif al_equal(hn, "recv-match"):
                 return xae_validate_match_types(args, True, smap, tpset, effset)
+            elif (al_equal(hn, "if-some") or al_equal(hn, "when-some")):
+                return xae_t18_validate_some_types(hn, args, smap, tpset, effset)
+            elif (al_equal(hn, "if-match") or al_equal(hn, "when-match")):
+                return xae_t18_validate_ifmatch_types(hn, args, smap, tpset, effset)
             elif (al_equal(hn, "def") or
                 al_equal(hn, "def-") or
                 al_equal(hn, "defun") or
@@ -2766,7 +2772,11 @@ def xae_data_precheck_loop(tstr: str, variants, k: int) -> bool:
             return xae_raise(("Data error: invalid variant spec in " + tstr))
         else:
             vlow = string_downcase(str((v if symbolp(v) else head(v))))
-            if (al_equal(vlow, "nil") or al_equal(vlow, "t") or al_equal(vlow, "_")):
+            if (al_equal(vlow, "nil") or
+                al_equal(vlow, "t") or
+                al_equal(vlow, "_") or
+                al_equal(vlow, "record") or
+                al_equal(vlow, ":")):
                 return xae_raise(("Data error: reserved variant name " + vlow))
             else:
                 xae_validate_fields((tail(v) if pairp(v) else None), "Data error", (tstr + "/" + vlow), {})
@@ -2821,7 +2831,7 @@ def xae_data_commit_loop(vspecs, base_tag, k, genv, arities_rev, tpt):
         _rp = xae_chk_reserved_name(vpredsym)
         g1 = xae_genv_with_structs(
             genv,
-            map_put(xae_genv_structs(genv), string_to_symbol(("__dvar:" + vlow)), cons(vtag, nf))
+            map_put(map_put(xae_genv_structs(genv), string_to_symbol(("__dvar:" + vlow)), cons(vtag, nf)), string_to_symbol(("__dvar_dt:" + vlow)), head(tpt))
         )
         ctor_body = ([vtag] if al_num_eq(nf, 0) else cons(sym("__xae_b_vec"), cons(vtag, fields)))
         g2 = xae_env_define_global(

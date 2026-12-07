@@ -426,6 +426,14 @@ The emitted file flattens `Post`, `PostChangeset`, `TouchBeforeOutcome`, `FieldE
 
 ---
 
+### 9.6 Progressive Opt-In: Verified Privacy (L2), AlienDW Analytics (L3), and Alien-ML (L4)
+
+Universal AlienMVC scales progressively without adding dependencies or boilerplate to simpler apps (see [`docs/ALIEN-PRIVACY-WH-ML-DESIGN.md`](ALIEN-PRIVACY-WH-ML-DESIGN.md) and the **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**):
+
+- **Level 2 (`exp.privacy.{policy,erasure}`, `exp.mvc.privacy`)**: Declare one `PrivacyPolicy` per table (`VIS-OWNER`, `VIS-PUBLIC`, `PURP-CORE`..`PURP-AI-ASSIST`) to get authoritative owner-derived row projection, parse-filter-reserialize `SyncDelta` guards, O(N) paginated restart-resumable AlienDB erasure journals (`65510..65511`), and **free per-app Lean 4 certificates** proved directly over the `alien-lean`-extracted runtime checker ([Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)).
+- **Level 3 (`exp.mvc.dw_proj`, `exp.mvc.warehouse`)**: Derive a validated `DwProjectionSpec` that physically strips `VIS-OWNER` columns (`private_notes`, `email`) before passing a shadow `DbSnap` to `exp.dw.db_cdc_actor`, and run pre-filtered owner-scoped **AlienQL (AQL)** analytics (`mvc-dw-query-owner-aql`) with optional parameterized SQL export rendering (`exp.dw.sql_render`).
+- **Level 4 (`exp.mvc.ml`, 100% `--caps none`)**: Export consent- and erasure-filtered `[N, D]` training matrices from AlienDW (`exp.dw.ml_bridge`), rank feeds with SIMD ANN + `exp.ml.recsys_serve`, and build policy-checked record-field LLM prompts + UTF-8-safe OpenAI SSE streams (`exp.ml.infer_openai`).
+
 ## 10. Testing & Formal Verification
 
 ### Pure & Full-Stack Test Suites

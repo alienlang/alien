@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 178 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3986,5 +3986,143 @@ pub fn xal_expand_modules(forms: Val) -> Val {
             }
         )
     }
+}
+
+/// True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+pub fn xal_t18c_lean_bor_head_p(s: Val) -> bool {
+    (
+        stringp(s) &&
+        (
+            (s == "&vec") ||
+            (
+                (s == "&map") ||
+                (
+                    (s == "&record") ||
+                    (
+                        (s == "&strbuf") ||
+                        (
+                            (s == "&i64-vec") ||
+                            ((s == "&f64-vec") || ((s == "&f32-vec") || ((s == "&i32-vec") || (s == "&u8-vec"))))
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+pub fn xal_t18c_lean_erase_type(ty: Val) -> Val {
+    if (symbolp(ty) &&
+        (!ty.is_none()) &&
+        al_truthy(&(xal_t18c_lean_bor_head_p(string_downcase(ty.to_string()))))) {
+        string_to_symbol((&ty.to_string()[1..ty.to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else if (pairp(ty) &&
+        symbolp(head(ty)) &&
+        (!head(ty).is_none()) &&
+        al_truthy(&(xal_t18c_lean_bor_head_p(string_downcase(head(ty).to_string()))))) {
+        cons(
+            string_to_symbol((&head(ty).to_string()[1..head(ty).to_string().len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)),
+            tail(ty)
+        )
+    } else {
+        ty
+    }
+}
+
+/// Reverses `acc` in front of an (improper) tail.
+pub fn xal_t18c_lean_rev_tail(acc: Val, tail_2: Val) -> Val {
+    if acc.is_none() {
+        tail_2
+    } else {
+        xal_t18c_lean_rev_tail(tail(acc), cons(head(acc), tail_2))
+    }
+}
+
+/// A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+pub fn xal_t18c_lean_erase_params(ps: Val, acc: Val) -> Val {
+    if (!pairp(ps)) {
+        xal_t18c_lean_rev_tail(acc, ps)
+    } else {
+        let p = head(ps);
+        xal_t18c_lean_erase_params(tail(ps), cons(
+            if (pairp(p) && pairp(tail(p))) {
+                cons(head(p), cons(xal_t18c_lean_erase_type(head(tail(p))), tail(tail(p))))
+            } else {
+                p
+            },
+            acc
+        ))
+    }
+}
+
+/// One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies).
+pub fn xal_t18c_lean_erase_form(f: Val) -> Val {
+    if (!(pairp(f) && symbolp(head(f)) && (!head(f).is_none()) && pairp(tail(f)))) {
+        f
+    } else {
+        let h = string_downcase(head(f).to_string());
+        if (((h == "def") || (h == "def-") || (h == "defun") || (h == "defun-local")) &&
+            pairp(tail(tail(f)))) {
+            cons(
+                head(f),
+                cons(
+                    head(tail(f)),
+                    cons(xal_t18c_lean_erase_params(head(tail(tail(f))), None), tail(tail(tail(f))))
+                )
+            )
+        } else if (h == "module") {
+            cons(head(f), cons(head(tail(f)), xal_t18c_lean_erase_forms(tail(tail(f)), None)))
+        } else {
+            f
+        }
+    }
+}
+
+/// Every top-level form with borrow parameter types erased.
+pub fn xal_t18c_lean_erase_forms(forms: Val, acc: Val) -> Val {
+    if (!pairp(forms)) {
+        xal_t18c_lean_rev_tail(acc, forms)
+    } else {
+        xal_t18c_lean_erase_forms(tail(forms), cons(xal_t18c_lean_erase_form(head(forms)), acc))
+    }
+}
+
+/// Self-test source using `&` borrow parameters (`bor` t) or the same program with plain base types (`bor` nil).
+pub fn xal_t18c_lean_st_src(bor: bool) -> String {
+    concat("(def rd ((v ", (if al_truthy(&(bor)) { "(&vec i64)" } else { "(vec i64)" }), ") (m ", (if al_truthy(&(bor)) { "(&map str i64)" } else { "(map str i64)" }), ")) -> i64\n", "  (+ (len v) (map-get-or m \"k\" 0)))\n", "(def- tot ((v ", (if al_truthy(&(bor)) { "(&vec i64)" } else { "(vec i64)" }), ") (i i64) (acc i64)) -> i64\n", "  (if (>= i (len v)) acc (tot v (+ i 1) (+ acc 1))))\n")
+}
+
+/// Wave-T18 self-check: extracting a program with `&` borrow parameters gives byte-identical Lean to the same program
+/// with plain base types (the erasure is exact), and a borrow type outside a parameter fails closed.
+// !caps: !io
+pub fn xal_st_t18c_lean_erasure() -> bool {
+    let pb = xal_parse_lisp_guarded(xal_t18c_lean_st_src(true));
+    let pp = xal_parse_lisp_guarded(xal_t18c_lean_st_src(None));
+    let pf = xal_parse_lisp_guarded("(struct S (a (&vec i64)))\n(def f ((s S)) -> i64 1)\n");
+    let ok = if al_truthy(&(head(pb))) {
+        if al_truthy(&(head(pp))) {
+            if al_truthy(&(head(pf))) {
+                {
+                    let (ok1, r1, _d1, _l1) = xal_translate_program_roots(xal_t18c_lean_erase_forms(tail(pb), None), "T18c", None, None);
+                    let (ok2, r2, _d2, _l2) = xal_translate_program_roots(tail(pp), "T18c", None, None);
+                    let (ok3, _r3, _d3, _l3) = xal_translate_program_roots(xal_t18c_lean_erase_forms(tail(pf), None), "T18c", None, None);
+                    if al_truthy(&(ok1)) {
+                        (if al_truthy(&(ok2)) { ((r1 == r2) && ok3.is_none()) } else { None })
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    print(concat((if al_truthy(&(ok)) { "[PASS] " } else { "[FAIL] " }), "Wave-T18 & borrow erasure: borrow program extracts byte-identically to its base-type twin; a borrow field fails closed"));
+    ok
 }
 

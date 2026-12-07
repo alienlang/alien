@@ -1057,7 +1057,10 @@ function xaScanRecordFntparams(fname, fntparams, mod) {
   }
 }
 
-/** Extracts per-parameter `!T` uniqueness base types from a `defun` parameter list for affine ownership checking. */
+/**
+ * Extracts per-parameter uniqueness slots from a `defun` parameter list for affine ownership checking: a base string
+ * for `!T`, `(bor . base)` for a `&T` borrow (Wave-T18), else nil.
+ */
 function xaParseParamUniques(ps, uacc, hasu) {
   if ((ps === null)) {
     return cons(reverse(uacc), hasu);
@@ -1065,11 +1068,8 @@ function xaParseParamUniques(ps, uacc, hasu) {
     const p = head(ps);
     if ((pairp(p) && pairp(tail(p)))) {
       const rawt = nth(1n, p);
-      if (al_truthy(xaTypeIsUniqueP(rawt))) {
-        return xaParseParamUniques(tail(ps), cons(xaTypeUniqueBase(rawt), uacc), true);
-      } else {
-        return xaParseParamUniques(tail(ps), cons(null, uacc), hasu);
-      }
+      const slot = xaBorParamSlot(rawt);
+      return xaParseParamUniques(tail(ps), cons(slot, uacc), (al_truthy(hasu) ? hasu : al_bool((!(slot === null)))));
     } else {
       return xaParseParamUniques(tail(ps), cons(null, uacc), hasu);
     }
@@ -1483,6 +1483,7 @@ function xaScanDefun(f, isloc, rem, mod) {
       : true
   );
   const runiq = ((al_truthy(head(sig)) && al_truthy(xaTypeIsUniqueP(rawret))) ? xaTypeUniqueBase(rawret) : null);
+  const _bret = (al_truthy(head(sig)) ? xaBorChkNotHere(rawret) : true);
   const cres = (al_truthy(nth(2n, sig)) ? xaParseFnCapSpecIn(nth(3n, sig), fneffset) : null);
   const cspec = ((cres === null) ? null : nth(0n, cres));
   const fneffdecl = ((cres === null) ? null : nth(1n, cres));

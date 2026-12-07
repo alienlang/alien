@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 147 fns, 0 structs | 15 effectful]
+% [Alien pure view (erlang) | 154 fns, 0 structs | 19 effectful]
 -module(alien_mod).
 -export([xa_acr_pg_min_fns/0, xa_acr_pg_ntasks/0, xa_acr_pg_weigh_fns/3, xa_acr_pg_group_loop/5, xa_acr_pg_cap/2, xa_acr_pg_fn_groups/2, xa_acr_pg_p/1, xa_acr_verify_mod_par/2, xa_acr_audit_and_rewrite_mod/4, xa_acr_front/4, xa_acr_inline_dec_bytes_gs/0, xa_acr_inline_dec_bytes_r15/0, xa_acr_inline_poll_x64/3, xa_acr_inline_poll_a64/2, xa_acr_extract_jtbls/4, xa_acr_cfg_all_paths/8, xa_acr_verify_post_ra_cfg_norm/4, xa_acr_verify_post_ra_cfg_opts/3, xa_acr_verify_post_ra_cfg/2, xa_acr_selftest_pass/0]).
 
@@ -2105,7 +2105,10 @@ xa_acr_cfg_step_jtbl(Op, Ins, Jst) ->
                 true -> [loaded, Dst, al_nth(2, Jst)];
                 false -> nil
             end;
-            false -> case ((Op =:= 1) orelse ((Op =:= 2) andalso (al_nth(2, Ins) =:= 5))) of
+            false -> case ((Op =:= 1) orelse
+                ((Op =:= 2) andalso (al_nth(2, Ins) =:= 5)) orelse
+                (Op =:= 4) orelse
+                (((Op =:= 163) orelse (Op =:= 27)) andalso (al_nth(1, Ins) =:= al_nth(2, Ins)))) of
                 true -> case ((is_list(Jst) andalso Jst =/= []) andalso
                     (al_car(Jst) =:= loaded) andalso
                     (not (al_nth(1, Jst) =:= al_nth(1, Ins)))) of
@@ -4029,6 +4032,272 @@ xa_acr_st_jtbl_move_cases() ->
     xa_acr_st_expect_cfg_err_jt("jtbl-restore-clobbers-target", "jt_move", ClobberMem, Tables),
     xa_acr_st_expect_cfg_err_jt("jtbl-non-frame-load", "jt_move", NonFrame, Tables).
 
+%% Jump-table dispatch fixture with the instructions `mid` between its table load and `jmp r11` (two copy-free targets
+%% listed in table xjtbl_jr, plus the bounds-check default).
+% local
+xa_acr_st_jr_ir(Mid) ->
+    xa_append_fast(
+        [
+            [0, "xfn_jr"],
+            [9, "rt_acr_poll"],
+            [1, 0, 3],
+            [10, 0, 2],
+            [5, "ae", ".Ljr_def"],
+            [15, 11, "xjtbl_jr"],
+            [44, 11, 11, 0]
+        ],
+        xa_append_fast(
+            Mid,
+            [
+                [60, 11],
+                [0, "xjta_b_jr0"],
+                [4, 0, 1],
+                [21],
+                [0, "xjta_b_jr1"],
+                [4, 0, 2],
+                [21],
+                [0, ".Ljr_def"],
+                [4, 0, 3],
+                [21]
+            ]
+        )
+    ).
+
+%% Poll-free cycle fixture: target xjta_b_jr1 of the xjtbl_jr dispatch, with the instructions `mid` between its table
+%% load and `jmp r11`, jumps straight back to the dispatch.
+% local
+xa_acr_st_jr_cycle_ir(Mid) ->
+    xa_append_fast(
+        [[0, "xfn_jrc"], [9, "rt_acr_poll"], [0, ".Ljr_disp"], [15, 11, "xjtbl_jr"], [44, 11, 11, 0]],
+        xa_append_fast(Mid, [[60, 11], [0, "xjta_b_jr0"], [21], [0, "xjta_b_jr1"], [7, ".Ljr_disp"]])
+    ).
+
+%% Run the x86-64 verifier on IR with jump-table map jm and assert an acr-cfg reject naming needle.
+% local
+% !caps: !try
+xa_acr_st_expect_cfg_msg(Label, Ir, Jm, Needle) ->
+    R = al_try(fun() -> xa_acr_verify_post_ra_cfg_opts(Label, Ir, Jm) end),
+    case ((al_at(R, 0) =:= err) andalso
+        al_truthy(xa_acr_p_starts_with_p(al_at(R, 1), "acr-cfg:")) andalso
+        (string_find(al_at(R, 1), Needle, 0) >= 0)) of
+        true -> true;
+        false -> error(("acr-pass-selftest FAILED (expected acr-cfg reject containing \"" ++ Needle ++ "\" for " ++ Label ++ "): " ++ format_sexp(R)))
+    end.
+
+%% Compile forms through Stage 1, the ACR rewrite, the x86-64 backend and the production peephole at -O1 and -O2,
+%% verifying each function's post-RA CFG with its exact jump tables (an unclaimed target aborts the selftest).
+% local
+% !caps: (!jit !io !try)
+xa_acr_st_jt_pipeline(Label, Forms) ->
+    S1 = xa_air_m4b_stage1_user(Forms, "all", true, nil, nil),
+    R1 = xa_acr_audit_and_rewrite_mod(al_nth(4, S1), al_nth(2, S1), al_nth(6, S1), true),
+    Cv1 = xa_acr_st_compile_and_verify(
+        xa_air_mod_funcs(al_nth(0, R1)),
+        xa_acr_st_add_acr_bclos(al_nth(1, S1)),
+        al_nth(3, S1),
+        al_nth(2, S1),
+        nil,
+        0,
+        0
+    ),
+    S2 = xa_air_m4b_stage1_user(Forms, "all", true, nil, true),
+    R2 = xa_acr_audit_and_rewrite_mod(al_nth(4, S2), al_nth(2, S2), al_nth(6, S2), true),
+    Cv2 = xa_acr_st_compile_and_verify(
+        xa_air_mod_funcs(al_nth(0, R2)),
+        xa_acr_st_add_acr_bclos(al_nth(1, S2)),
+        al_nth(3, S2),
+        al_nth(2, S2),
+        true,
+        0,
+        0
+    ),
+    xa_acr_st_assert(((al_car(Cv1) > 0) andalso (al_car(Cv2) > 0)), (Label ++ " compiled 0 funcs")).
+
+%% Source of `name`, a dense switch on code (keys 20..29, default arm dflt) that runs only when p0 equals k: the
+%% backend then knows the value its saved temp is restored to before `jmp r11` and constant forwarding rewrites
+%% that restore into `mov reg, imm`, or `xor reg, reg` for 0.
+% local
+xa_acr_st_jt_const_sw(Name, K, Dflt) ->
+    [
+        def,
+        Name,
+        [[p0, i64], [code, i64]],
+        '->',
+        str,
+        [
+            'if',
+            ['fx=', p0, K],
+            [
+                'case',
+                code,
+                [20, "a"],
+                [21, "b"],
+                [22, "c"],
+                [23, "d"],
+                [24, "e"],
+                [25, "f"],
+                [26, "g"],
+                [27, "h"],
+                [28, "i"],
+                [29, "j"],
+                ['else', Dflt]
+            ],
+            [str, p0]
+        ]
+    ].
+
+%% Constant-forwarded temp restores keep the dispatch: `mov reg, imm` and a self-zeroing xor32/xor64 verify, a
+%% poll-free cycle through either stays caught through the exact table edges, and the same forms writing r11 and a
+%% non-self xor32 fail closed. The switches whose restore the production peephole forwards from p0 = 999, 0, -42 and
+%% 268435455 (the largest fixnum whose tagged value fits an i32), and with p0 absent from the arms, verify.
+% local
+% !caps: (!jit !io !try)
+xa_acr_st_jt_const_restore_cases(Jm) ->
+    xa_acr_st_assert(
+        al_car(xa_acr_verify_post_ra_cfg_opts("jr_mov_imm", xa_acr_st_jr_ir([[4, 0, 42]]), Jm)),
+        "a mov reg, imm temp restore dropped the jump-table dispatch"
+    ),
+    xa_acr_st_assert(
+        al_car(xa_acr_verify_post_ra_cfg_opts("jr_xor32_self", xa_acr_st_jr_ir([[163, 0, 0]]), Jm)),
+        "a self-zeroing xor32 temp restore dropped the jump-table dispatch"
+    ),
+    xa_acr_st_assert(
+        al_car(xa_acr_verify_post_ra_cfg_opts("jr_xor64_self", xa_acr_st_jr_ir([[27, 0, 0]]), Jm)),
+        "a self-zeroing xor64 temp restore dropped the jump-table dispatch"
+    ),
+    xa_acr_st_expect_cfg_msg(
+        "jr_cycle_mov_imm",
+        xa_acr_st_jr_cycle_ir([[4, 0, 42]]),
+        Jm,
+        "poll-free cycle"
+    ),
+    xa_acr_st_expect_cfg_msg(
+        "jr_cycle_xor32",
+        xa_acr_st_jr_cycle_ir([[163, 0, 0]]),
+        Jm,
+        "poll-free cycle"
+    ),
+    xa_acr_st_expect_cfg_msg(
+        "jr_mov_imm_r11",
+        xa_acr_st_jr_ir([[4, 11, 42]]),
+        Jm,
+        "unclaimed jump-table target"
+    ),
+    xa_acr_st_expect_cfg_msg(
+        "jr_xor32_r11",
+        xa_acr_st_jr_ir([[163, 11, 11]]),
+        Jm,
+        "unclaimed jump-table target"
+    ),
+    xa_acr_st_expect_cfg_msg(
+        "jr_xor64_r11",
+        xa_acr_st_jr_ir([[27, 11, 11]]),
+        Jm,
+        "unclaimed jump-table target"
+    ),
+    xa_acr_st_expect_cfg_msg(
+        "jr_xor32_mix",
+        xa_acr_st_jr_ir([[163, 0, 3]]),
+        Jm,
+        "unclaimed jump-table target"
+    ),
+    xa_acr_st_jt_pipeline(
+        "constant-forwarded restore program",
+        [
+            xa_acr_st_jt_const_sw('jr-b2', 999, [cat, [str, p0], [str, code]]),
+            xa_acr_st_jt_const_sw('jr-b2-zero', 0, [cat, [str, p0], [str, code]]),
+            xa_acr_st_jt_const_sw('jr-b2-neg', -42, [cat, [str, p0], [str, code]]),
+            xa_acr_st_jt_const_sw('jr-b2-i32', 268435455, [cat, [str, p0], [str, code]]),
+            xa_acr_st_jt_const_sw('jr-b2-min', 999, [str, code])
+        ]
+    ).
+
+%% Complements xa-acr-st-jtbl-move-cases: a poll-free cycle through a target of a dispatch whose temp restore was
+%% forwarded into a copy is still caught (its edges stay the exact table), any other instruction in the load-to-jump
+%% window (an ALU op, a lea, a store, a call) drops the dispatch, constant-forwarded restores keep it
+%% (xa-acr-st-jt-const-restore-cases), and the nested switches of exp.cron err-text, whose restore slot forwarding
+%% rewrites into a copy (as in exp.protobuf dec-scalar and exp.dwarf_line exec-ext), verify.
+% local
+% !caps: (!jit !io !try)
+xa_acr_st_jt_restore_cases() ->
+    Jm = xa_sb_put("xjtbl_jr", ["xjta_b_jr0", "xjta_b_jr1"], #{}),
+    xa_acr_st_expect_cfg_msg("jr_cycle", xa_acr_st_jr_cycle_ir([[1, 0, 3]]), Jm, "poll-free cycle"),
+    xa_acr_st_expect_cfg_msg(
+        "jr_xor_mix",
+        xa_acr_st_jr_ir([[27, 0, 3]]),
+        Jm,
+        "unclaimed jump-table target"
+    ),
+    xa_acr_st_expect_cfg_msg(
+        "jr_lea",
+        xa_acr_st_jr_ir([[14, 0, 3, 8]]),
+        Jm,
+        "unclaimed jump-table target"
+    ),
+    xa_acr_st_expect_cfg_msg(
+        "jr_store",
+        xa_acr_st_jr_ir([[3, 5, -16, 0]]),
+        Jm,
+        "unclaimed jump-table target"
+    ),
+    xa_acr_st_expect_cfg_msg(
+        "jr_call",
+        xa_acr_st_jr_ir([[9, "rt_b_cons"]]),
+        Jm,
+        "unclaimed jump-table target"
+    ),
+    xa_acr_st_jt_const_restore_cases(Jm),
+    xa_acr_st_jt_pipeline(
+        "nested switch program",
+        [
+            [
+                'def-',
+                'nest-sw',
+                [[code, i64]],
+                '->',
+                str,
+                [
+                    'case',
+                    code,
+                    [20, "unknown rule part"],
+                    [21, "duplicate rule part"],
+                    [22, "malformed rule part"],
+                    [23, "unsupported rule part"],
+                    [24, "FREQ is required"],
+                    [25, "COUNT and UNTIL are mutually exclusive"],
+                    [26, "BYDAY ordinals need FREQ=MONTHLY or YEARLY"],
+                    [27, "BYMONTHDAY is not allowed with FREQ=WEEKLY"],
+                    [28, "BYSETPOS needs another BYxxx part"],
+                    [29, "BYDAY ordinal outside -5..5 for a monthly scope"],
+                    [
+                        'else',
+                        [
+                            cat,
+                            "invalid value for ",
+                            [
+                                'case',
+                                code,
+                                [0, "FREQ"],
+                                [1, "INTERVAL (1..10000)"],
+                                [2, "COUNT (1..100000)"],
+                                [3, "UNTIL (YYYYMMDDTHHMMSSZ)"],
+                                [4, "WKST"],
+                                [5, "BYMONTH"],
+                                [6, "BYMONTHDAY"],
+                                [7, "BYDAY"],
+                                [8, "BYHOUR"],
+                                [9, "BYMINUTE"],
+                                [10, "BYSECOND"],
+                                ['else', "BYSETPOS"]
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            [def, 'use-nest-sw', [c], ['nest-sw', c]]
+        ]
+    ).
+
 %% Verify inline 2-instruction x86-64 preemption fast-path acceptance (GS + tc-r15) and fail-closed mutation rejection.
 % local
 % !caps: !try
@@ -4228,6 +4497,7 @@ xa_acr_selftest_pass() ->
     Stats = al_cdr(R),
     xa_acr_st_cfg_cases(),
     xa_acr_st_jtbl_move_cases(),
+    xa_acr_st_jt_restore_cases(),
     xa_acr_st_inline_poll_cases(),
     xa_acr_st_front_fast_path(),
     ("acr-pass-selftest ok: funcs=" ++ al_str(al_car(Cv)) ++ " rewrites=" ++ al_str(al_nth(1, Stats)) ++ " polls=" ++ al_str(al_nth(2, Stats)) ++ " max_nonpoll=" ++ al_str(al_cdr(Cv))).

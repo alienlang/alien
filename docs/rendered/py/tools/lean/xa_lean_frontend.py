@@ -1890,6 +1890,7 @@ def xal_check_pure_regular_call(hd, expr, bnd, rem, ctx, allowed, effects, vmap,
     elif (al_truthy(xal_pure_special_p(hd)) or
         al_truthy(xal_pure_builtin_p(hd)) or
         al_truthy(xal_t18_contract_head_p(hd)) or
+        al_truthy(xal_t18a_expr_head_p(hd)) or
         ((not (allowed is None)) and (hd in allowed))):
         if al_truthy(xal_proper_list_p(tail(expr))):
             return xal_check_expr_pure_loop(xal_pure_push(reverse(tail(expr)), bnd, rem), ctx, allowed, effects, vmap, tmap, epset)

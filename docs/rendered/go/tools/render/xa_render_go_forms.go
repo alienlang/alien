@@ -408,7 +408,18 @@ func xarGoLetPrepLoop(bnds any, outerEnv any, env any, stbl any, acc any) (any, 
 		sym, hasTy, ty := xarSplitLetLhs(lhs)
 		nm, env2 := xarGoEnvAllocWild(sym, env)
 		tyS := func() any { if alTruthy(hasTy) { return xarGoRenderType(ty, xarEnvKw(env), outerEnv, stbl) }; return nil }()
-		ity := func() any { if (tyS == nil) { return xarT15GoLetInferredTy(rhs, outerEnv, stbl) }; return tyS }()
+		ity := func() any {
+			if (tyS == nil) {
+				return alOr(
+					xarT18GoLetType(sym, rhs, outerEnv, stbl),
+					func() any {
+						return xarT15GoLetInferredTy(rhs, outerEnv, stbl)
+					},
+				)
+			} else {
+				return tyS
+			}
+		}()
 		stbl2 := func() any { if ((!(stbl == nil)) && stringp(ity) && (!(alEqual(nm, "_"))) && (!(alEqual(ity, "any")))) { return alPut(stbl, alCat("__go_ltype_", nm), ity) }; return stbl }()
 		isU := alAnd(hasTy, func() any { return xarTyIsUniqueP(ty) })
 		return xarGoLetPrepLoop(alTail(bnds), outerEnv, env2, stbl2, alCons([]any{nm, rstr, tyS, isU}, acc))

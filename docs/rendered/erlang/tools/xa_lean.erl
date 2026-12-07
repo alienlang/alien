@@ -46,9 +46,13 @@ xal_run_self_test_in(Opts, TmpDir) ->
     Threads = xal_min2(3, al_wrap(al_div(xal_min2(24, Cpus), Njobs))),
     AllOk = case al_truthy(xal_st_prelude_opaque()) of
         true ->
-            case ((LeanBin =:= nil orelse LeanBin =:= []) orelse (Njobs =< 1)) of
-                true -> xal_run_self_test_serial(LeanBin, TmpDir);
-                false -> xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads)
+            case al_truthy(xal_st_t18c_lean_erasure()) of
+                true ->
+                    case ((LeanBin =:= nil orelse LeanBin =:= []) orelse (Njobs =< 1)) of
+                        true -> xal_run_self_test_serial(LeanBin, TmpDir);
+                        false -> xal_run_self_test_parallel(LeanBin, TmpDir, Njobs, Threads)
+                    end;
+                false -> nil
             end;
         false -> nil
     end,
@@ -269,7 +273,7 @@ xal_run_extract_file(Opts) ->
                     ModName = al_map_get_or(Opts, "module", "AlienExtracted"),
                     OutPath = al_map_get_or(Opts, "out", nil),
                     WantStats = al_map_get_or(Opts, "stats", nil),
-                    {values, Ok, Res, Dcnt, Lcnt} = xal_translate_program_roots(al_cdr(Pres), ModName, nil, Roots),
+                    {values, Ok, Res, Dcnt, Lcnt} = xal_translate_program_roots(xal_t18c_lean_erase_forms(al_cdr(Pres), nil), ModName, nil, Roots),
                     case (Ok =:= nil orelse Ok =:= []) of
                         true -> xal_err(Res);
                         false ->

@@ -468,9 +468,11 @@
     (t (error msg))))
 
 ;; Joins uniqueness ownership results across control-flow branches: preserves `'ufresh` only when both
-;; reachable branches yield the same `!T`.
+;; reachable branches yield the same `!T`; a borrowed (`ubor`) arm makes the whole join borrowed.
 (def xa-uq-join-vals (v1 v2)
   (cond
+    ((xa-bor-val-p v1) v1)
+    ((xa-bor-val-p v2) v2)
     ((eq v1 'err) v2)
     ((eq v2 'err) v1)
     ((and (pairp v1)
@@ -563,7 +565,7 @@
          (targ (nth tidx args))
          (bs (xa-uq-collect-ro-borrows ro env nil))
          (k3 (if (null bs) kstk (cons (list 'chk-borrows bs) kstk)))
-         (k2 (cons (list 'ro-upd-done env (xa-air-l-ro-upd-base hn)) k3)))
+         (k2 (cons (list 'ro-upd-done env (xa-air-l-ro-upd-base hn) hn) k3)))
     (xa-uq-eval-ro-args-loop ro env dead uid (cons (list 'ro-upd-target targ env) k2) state)))
 
 ;; Maps an in-place container updater (`*-vec-set`, `f64-vec-axpy`, `map-put`, `map-del`, `put`) to the `!T`
@@ -609,8 +611,8 @@
       'shared
       (let* ((ent (cdr hit))
              (ubase (nth 0 ent)))
-        (if (null ubase)
-          'shared
+        (if (or (null ubase) (xa-bor-slot-p ubase))
+          (if (null ubase) 'shared (xa-bor-read nm ubase (nth 3 ent) borrow-p env))
           (let* ((vbld (nth 1 ent))
                  (vbad (nth 2 ent))
                  (vuid (nth 3 ent)))
@@ -627,11 +629,12 @@
               (borrow-p 'shared)
               (t (list 'uvar ubase vuid nm vbld vbad)))))))))
 
-;; Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter.
+;; Tests whether a function's parameter-uniqueness list contains at least one `!T` parameter (a base string; a
+;; `(bor . base)` borrow slot never counts, so a borrowing function stays first-class and host-callable).
 (def xa-uq-any-nonnull-p (xs)
   (cond
     ((null xs) nil)
-    ((null (null (car xs))) t)
+    ((stringp (car xs)) t)
     (t (xa-uq-any-nonnull-p (cdr xs)))))
 
 ;; Looks up a function's uniqueness signature in `utbl` (trying exact name then lowercased name).
@@ -781,8 +784,8 @@
        (xa-uq-cont 'shared dead uid kstk state)))
     ((or (equal hn "catch-return") (equal hn "return-val") (equal hn "values"))
      (if (equal hn "return-val")
-       (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-err) kstk) state)
-       (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'drop-shared env) kstk) state)))
+       (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-err) kstk) state)
+       (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'drop-shared env) kstk) state)))
     (t (xa-uq-eval-call hn args borrow-p env dead uid kstk state))))
 
 ;; Initiates parallel `let` uniqueness checking by evaluating initializers sequentially under outer `env`
@@ -886,22 +889,25 @@
              ((and (> (xa-uq-env-adepth env) 0)
                    (or (null hit) (< (nth 2 (cdr hit)) (xa-uq-env-adepth env))))
               (error "with-arena forbids mutating outer/global state"))
+             ((and (not (null hit)) (xa-bor-slot-p (nth 0 (cdr hit))))
+              (xa-bor-err-slot vn (nth 0 (cdr hit)) "be assigned"))
              ((and (not (null hit)) (not (null (nth 0 (cdr hit)))))
               (error (cat "Uniqueness error: cannot assign to unique variable " vn)))
              ((pairp (cdr args))
-              (xa-uq-eval (nth 1 args) nil env dead uid (cons (list 'drop-shared env) kstk) state))
+              (xa-uq-eval (nth 1 args) nil env dead uid (cons (list 'drop-shared env 'setq) kstk) state))
              (t (xa-uq-cont 'shared dead uid kstk state)))))
         ((pairp (cdr args))
-         (xa-uq-eval (nth 1 args) nil env dead uid (cons (list 'drop-shared env) kstk) state))
+         (xa-uq-eval (nth 1 args) nil env dead uid (cons (list 'drop-shared env 'setq) kstk) state))
         (t (xa-uq-cont 'shared dead uid kstk state))))))
 
-;; Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`.
+;; Evaluates call arguments left-to-right in the uniqueness checker, validating each `!T` parameter slot via `call-arg`;
+;; a bare symbol lent to a `&` borrow slot is read in borrow mode, so a lent `!T` variable stays owned.
 (def xa-uq-eval-fn-args (args idx pu fname env dead uid kstk state)
   (if (null args)
     (xa-uq-cont 'shared dead uid kstk state)
     (let* ((pt (if (null pu) nil (car pu)))
            (rpu (if (null pu) nil (cdr pu))))
-      (xa-uq-eval (car args) nil env dead uid
+      (xa-uq-eval (car args) (and (xa-bor-slot-p pt) (symbolp (car args))) env dead uid
         (cons (list 'call-arg pt (cdr args) (+ idx 1) rpu fname env) kstk)
         state))))
 
@@ -946,13 +952,13 @@
 (def xa-uq-eval-call (hn args borrow-p env dead uid kstk state)
   (cond
     ((equal hn "__xa_par_vec")
-     (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-fresh "vec") kstk) state))
+     (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-fresh "vec") kstk) state))
     ((equal hn "__xa_par_ref")
      (if (equal (xa-list-len args) 2)
        (xa-uq-eval-ro-args args env dead uid kstk state)
-       (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-shared) kstk) state)))
+       (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-shared) kstk) state)))
     ((or (equal hn "__xa_par_run") (equal hn "__xa_future"))
-     (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-shared) kstk) state))
+     (xa-uq-eval-fn-args args 0 nil hn env dead uid (cons (list 'ret-shared) kstk) state))
     (t
      (let* ((is-bi (xa-bi-alias-p hn))
             (bhn (if is-bi (xa-bi-name hn) hn))
@@ -960,7 +966,7 @@
             (funs (nth 0 state)))
        (if (and (null is-bi) (not (null (xa-sb-has-p hn vars))))
          (let ((_chk (xa-uq-sym-readable-ent hn nil env dead)))
-           (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-shared) kstk) state))
+           (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-shared) kstk) state))
          (let ((stypes (xa-nth-safe 4 state)))
            (if (and (or (equal bhn "map-get-or") (equal bhn "get-or") (equal bhn "vec-get-or"))
                  (equal (xa-list-len args) 3)
@@ -978,17 +984,19 @@
                  (let* ((utbl (nth 1 state))
                         (uhit (xa-uq-utbl-get hn utbl))
                         (pu (if (or (null uhit) (null (cdr uhit))) nil (car (cdr uhit))))
-                        (ru (if (or (null uhit) (null (cdr uhit))) nil (cdr (cdr uhit)))))
-                   (xa-uq-eval-fn-args args 0 pu hn env dead uid (cons (list 'ret-fn ru) kstk) state))
+                        (ru (if (or (null uhit) (null (cdr uhit))) nil (cdr (cdr uhit))))
+                        (bs (xa-bor-collect-lent args pu env nil))
+                        (k1 (cons (list 'ret-fn ru) kstk)))
+                   (xa-uq-eval-fn-args args 0 pu hn env dead uid (if (null bs) k1 (cons (list 'chk-borrows bs) k1)) state))
                  (let ((argc (xa-list-len args)))
                    (cond
                      ((or (equal bhn "error") (equal bhn "__xa_contract_fail"))
-                      (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-err) kstk) state))
+                      (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-err) kstk) state))
                      ((and (equal argc 2) (equal bhn "vec-make"))
-                      (xa-uq-eval-fn-args (list (car args)) 0 nil nil env dead uid
+                      (xa-uq-eval-fn-args (list (car args)) 0 nil bhn env dead uid
                         (cons (list 'vmk-init (nth 1 args) env) kstk) state))
                      ((xa-uq-apply-vec-p bhn args env state)
-                      (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-fresh "vec") kstk) state))
+                      (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-fresh "vec") kstk) state))
                      ((or (and (equal argc 1) (xa-uq-ro-1arg-p bhn))
                         (and (equal argc 2) (xa-uq-ro-2arg-p bhn))
                         (and (equal argc 3) (xa-str-in bhn "u8-vec-find" "__xa_raw_f64_struct_p" "__xa_raw_i64_struct_p"))
@@ -1005,11 +1013,11 @@
                             (if (not (null fprod))
                               (if (xa-uq-fresh-ro-p bhn argc)
                                 (xa-uq-eval-ro-args args env dead uid (cons (list 'ret-fresh fprod) kstk) state)
-                                (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-fresh fprod) kstk) state))
+                                (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-fresh fprod) kstk) state))
                               (let ((_qchk (if (and (or (equal bhn "funcall") (equal bhn "apply")) (pairp args))
                                              (xa-uq-chk-quote-fn (car args) env state)
                                              t)))
-                                (xa-uq-eval-fn-args args 0 nil nil env dead uid (cons (list 'ret-shared) kstk) state))))))))))))))))))
+                                (xa-uq-eval-fn-args args 0 nil bhn env dead uid (cons (list 'ret-shared) kstk) state))))))))))))))))))
 
 ;; `(apply vec ...)` whose callee is the builtin `vec` (the `__xa_b_vec` alias, or a bare `vec` no local, user
 ;; function or global shadows): rt_b_apply always returns a freshly allocated vector, an empty one included, and the
@@ -1047,6 +1055,7 @@
      (let ((c (xa-uq-consume-any val (nth 2 fr) dead (nth 3 state)))
            (plain (xa-uq-plain-fresh-call-p (nth 1 fr) (nth 2 fr) state)))
        (xa-uq-eval (nth 1 fr) nil (nth 2 fr) (cdr c) uid (cons (list 'vmk-chk (nth 2 fr) plain) rem) state)))
+    ((xa-bor-val-p val) (xa-bor-err val "be stored in vec-make"))
     ((and (pairp val) (or (eq (car val) 'uvar) (and (eq (car val) 'ufresh) (null (nth 2 fr)))))
      (error (cat "Uniqueness error: vec-make cannot replicate unique value !" (cat (str (nth 1 val)) " into every slot"))))
     (t
@@ -1060,10 +1069,11 @@
     (cond
       ((symbolp targ)
        (let* ((_fchk (xa-uq-chk-fn-val targ env state))
-              (_alive (xa-uq-sym-readable-ent (str targ) nil env dead)))
+              (_alive (xa-uq-sym-readable-ent (str targ) nil env dead))
+              (_bchk (if (xa-bor-val-p _alive) (xa-bor-err _alive (cat "be updated by " hn)) t)))
          (if (equal hn "f64-vec-axpy")
            (xa-uq-eval (nth 0 args) nil env dead uid (cons (list 'upd-sym-axpy targ (nth 1 args) env) kstk) state)
-           (xa-uq-eval-fn-args (cdr args) 0 nil nil env dead uid (cons (list 'upd-sym-finish hn targ env) kstk) state))))
+           (xa-uq-eval-fn-args (cdr args) 0 nil hn env dead uid (cons (list 'upd-sym-finish hn targ env) kstk) state))))
       ((equal hn "f64-vec-axpy")
        (xa-uq-eval (nth 0 args) nil env dead uid (cons (list 'upd-cmpd-axpy (nth 1 args) (nth 2 args) env) kstk) state))
       (t
@@ -1084,6 +1094,7 @@
         ((eq kind 'uniq-cast)
          (let* ((ubase (nth 1 fr))
                 (msg (cat "Uniqueness error: non-unique value bound to !" ubase))
+                (_bchk (if (xa-bor-val-p val) (xa-bor-err val (cat "be bound to the unique binder " (xa-bor-cast-binder rem))) t))
                 (c (xa-uq-consume-to-uniq val ubase msg (nth 2 fr) dead)))
            (xa-uq-cont (car c) (cdr c) uid rem state)))
         ((eq kind 'let-bnd)
@@ -1100,7 +1111,7 @@
                     (symbolp (car rhs))
                     (equal (str (car rhs)) "__xa_uniq")))
                 (ubase (if isuniq (car (cdr rhs)) nil))
-                (ndone (cons (list vn ubase) done)))
+                (ndone (cons (list vn (if (xa-bor-val-p val) (xa-bor-alias-slot val) ubase)) done)))
            (if (null btodo)
              (let ((pr (xa-uq-bind-let-list (reverse ndone) (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid)))
                (xa-uq-eval-seq body (xa-uq-env-set-vars env (car pr)) (cdr c) (cdr pr) rem state))
@@ -1120,14 +1131,16 @@
                         (equal (str (car rhs)) "__xa_uniq"))
                     (car (cdr rhs))
                     nil))
-                (ent (list ubase (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid))
+                (ent (list (if (xa-bor-val-p val) (xa-bor-alias-slot val) ubase) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid))
                 (nenv (xa-uq-env-set-vars env (xa-avl-put vn ent (xa-uq-env-vars env)))))
            (xa-uq-eval-letstar btodo body nenv (cdr c) (+ uid 1) rem state)))
         ((eq kind 'mvlet)
          (let* ((env (nth 3 fr))
                 (c (xa-uq-consume-any val env dead (nth 3 state)))
                 (pnames (xa-pure-param-names (nth 1 fr) nil))
-                (pr (xa-uq-bind-shared-list pnames (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid)))
+                (pr (if (xa-bor-val-p val)
+                      (xa-bor-bind-alias-list pnames (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid (xa-bor-alias-slot val))
+                      (xa-uq-bind-shared-list pnames (xa-uq-env-vars env) (xa-uq-env-ldepth env) (xa-uq-env-adepth env) uid))))
            (xa-uq-eval-seq (nth 2 fr) (xa-uq-env-set-vars env (car pr)) (cdr c) (cdr pr) rem state)))
         ((eq kind 'lambda-done) (xa-uq-cont 'shared dead uid rem state))
         ((eq kind 'while-body)
@@ -1136,7 +1149,7 @@
            (xa-uq-eval-seq (nth 1 fr) wenv (cdr c) uid (cons (list 'drop-shared wenv) rem) state)))
         ((eq kind 'drop-shared)
          (let ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state))))
-           (xa-uq-cont 'shared (cdr c) uid rem state)))
+           (xa-uq-cont (xa-bor-drop val (xa-nth-safe 2 fr)) (cdr c) uid rem state)))
         (t (xa-uq-cont2 kind fr val dead uid rem state))))))
 
 ;; Branch continuation handler for `xa-uq-eval` joining consumed uid sets and ownership tokens across `if`,
@@ -1177,7 +1190,7 @@
            (cons (list 'cond-arm rest isdef ntdead rootuids accdead accval env) rem)
            state)
          (let* ((naccdead (if (null accdead) ntdead (xa-uq-dead-join (cdr ntdead) rootuids accdead)))
-                (naccval (if (null accdead) 'shared (xa-uq-join-vals accval 'shared))))
+                (naccval (if (null accdead) (xa-bor-tv val) (xa-uq-join-vals accval (xa-bor-tv val)))))
            (xa-uq-eval-cond rest env ntdead rootuids naccdead naccval uid rem state)))))
     ((eq kind 'cond-arm)
      (let* ((rest (nth 1 fr))
@@ -1218,10 +1231,11 @@
             (rest (nth 2 fr))
             (borrow-p (nth 3 fr))
             (env (nth 4 fr))
-            (c (if isand (cons val dead) (xa-uq-consume-any val env dead (nth 3 state)))))
+            (c (if isand (cons val dead) (xa-uq-consume-any val env dead (nth 3 state))))
+            (rem2 (if (and (null isand) (xa-bor-val-p val)) (cons (list 'bor-join val) rem) rem)))
        (if (null (cdr rest))
-         (xa-uq-eval (car rest) borrow-p env (cdr c) uid (if borrow-p rem (cons (list 'drop-shared env) rem)) state)
-         (xa-uq-eval-andor isand rest borrow-p env (cdr c) uid rem state))))
+         (xa-uq-eval (car rest) borrow-p env (cdr c) uid (if borrow-p rem2 (cons (list 'drop-shared env 'andor) rem2)) state)
+         (xa-uq-eval-andor isand rest borrow-p env (cdr c) uid rem2 state))))
     ((eq kind 'call-arg)
      (let* ((pt (nth 1 fr))
             (rest (nth 2 fr))
@@ -1229,7 +1243,8 @@
             (rpu (nth 4 fr))
             (fname (nth 5 fr))
             (env (nth 6 fr))
-            (c (if (null pt)
+            (_bchk (if (xa-bor-val-p val) (xa-bor-call-arg val pt idx fname) t))
+            (c (if (or (null pt) (xa-bor-slot-p pt))
                  (xa-uq-consume-any val env dead (nth 3 state))
                  (let ((emsg (if (equal pt "!any")
                                (cat "Uniqueness error: non-unique value passed to !T param of " fname)
@@ -1247,10 +1262,12 @@
     ((eq kind 'ro-upd-target)
      (xa-uq-eval (nth 1 fr) nil (nth 2 fr) dead uid rem state))
     ((eq kind 'ro-upd-done)
-     (let* ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state)))
+     (let* ((_bchk (if (xa-bor-val-p val) (xa-bor-err val (cat "be updated by " (nth 3 fr))) t))
+            (c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state)))
             (wasu (and (pairp (car c)) (eq (car (car c)) 'ufresh))))
        (xa-uq-cont (if wasu (list 'ufresh (nth 2 fr)) 'shared) (cdr c) uid rem state)))
     ((eq kind 'ret-shared) (xa-uq-cont 'shared dead uid rem state))
+    ((eq kind 'bor-join) (xa-uq-cont (xa-uq-join-vals (nth 1 fr) val) dead uid rem state))
     ((eq kind 'ret-err) (xa-uq-cont 'err dead uid rem state))
     ((eq kind 'ret-fresh)
      (xa-uq-cont (list 'ufresh (nth 1 fr)) dead uid rem state))
@@ -1297,16 +1314,18 @@
             (k3 (cons (list 'upd-cmpd-axpy3 env) rem)))
        (xa-uq-eval (nth 1 fr) nil env (cdr c) uid (if (null bs) k3 (cons (list 'chk-borrows bs) k3)) state)))
     ((eq kind 'upd-cmpd-axpy3)
-     (let ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state))))
+     (let ((c (xa-uq-consume-any val (nth 1 fr) dead (nth 3 state)))
+           (_bchk (if (xa-bor-val-p val) (xa-bor-err val "be updated by f64-vec-axpy") t)))
        (xa-uq-cont (list 'ufresh "f64-vec") (cdr c) uid rem state)))
     ((eq kind 'upd-cmpd-target)
      (let* ((hn (nth 1 fr))
             (rest (nth 2 fr))
             (env (nth 3 fr))
+            (_bchk (if (xa-bor-val-p val) (xa-bor-err val (cat "be updated by " hn)) t))
             (c (xa-uq-consume-any val env dead (nth 3 state)))
             (v0 (car c))
             (resbase (if (and (pairp v0) (eq (car v0) 'ufresh)) (xa-uq-upd-result-base hn (nth 1 v0)) nil)))
-       (xa-uq-eval-fn-args rest 0 nil nil env (cdr c) uid (cons (list 'upd-cmpd-done resbase) rem) state)))
+       (xa-uq-eval-fn-args rest 0 nil hn env (cdr c) uid (cons (list 'upd-cmpd-done resbase) rem) state)))
     ((or (eq kind 'vmk-init) (eq kind 'vmk-chk)) (xa-uq-cont-vmk kind fr val dead uid rem state))
     (t
      (let ((resbase (nth 1 fr)))
@@ -1423,9 +1442,10 @@
                          (and (not (null upset)) (xa-uq-mentions-loop body (car upset) (cdr upset))))))
           (if (null need)
             (xa-uq-check-funs-fast (cdr names) funs utbl globs stypes saw-hasu hasu-map upset)
-            (let* ((bp (xa-uq-bind-params params pu nil 1))
+            (let* ((bp (xa-uq-bind-params params (xa-bor-env-pu pu fn nil) nil 1))
                    (env0 (list (car bp) 0 0 0))
                    (res (xa-uq-eval-seq body env0 (cons nil nil) (cdr bp) nil (list funs utbl globs fn stypes)))
+                   (_bret (if (xa-bor-val-p (nth 0 res)) (xa-bor-err (nth 0 res) "be returned") t))
                    (_rchk (if (null ru)
                             t
                             (xa-uq-consume-to-uniq (nth 0 res) ru
@@ -1511,7 +1531,8 @@
 (def xa-uq-build-tbl (funs utbl globs)
   (if (or (null globs) (xa-sb-has-p " ?no_xu" utbl))
     utbl
-    (xa-uq-build-tbl-loop (map-keys globs) globs funs utbl)))
+    (let ((ks (map-keys globs)))
+      (xa-bor-build-ext ks globs funs utbl (xa-uq-build-tbl-loop ks globs funs utbl)))))
 
 ;; Fallback scan checking whether any entry in `utbl` holds a non-nil uniqueness signature.
 (def xa-uq-utbl-any-nonnil-p (ks utbl)
@@ -2212,7 +2233,6 @@
                :tops (xa-rstl-body tops rmap1))))
           ((null st0) cmod)
           (t (xa-cmod-set-typtbl cmod (list ft (xa-sb-put " ?rest_none" t st0)))))))))
-
 
 ;; Splits a `(trait ...)` form's arguments for `xa-check-internal-loop`: validates the header, `:super` clauses
 ;; and body-less method headers with `xa-chk-decl-loop`, while pushing default `(def ...)` / `(defun ...)`

@@ -1365,10 +1365,11 @@ func xaoImproperPushClauses(cls any, kind AlSym, stk any) any {
 		if (!alTruthy(xaoCodeSpineOkP(cl))) {
 			return alCons(nil, cl)
 		} else {
+			s0 := func() any { if (alEq(kind, alSym("match")) || (alEq(kind, alSym("recv-match")) && (!alTruthy(afterP)))) { return xaoT18ImproperPushPat(alHead(cl), stk) }; return stk }()
 			return xaoImproperPushClauses(
 				alTail(cls),
 				kind,
-				xaoImproperPush(func() any { if alTruthy(afterP) { return cl }; return alTail(cl) }(), 0, stk),
+				xaoImproperPush(func() any { if alTruthy(afterP) { return cl }; return alTail(cl) }(), 0, s0),
 			)
 		}
 	}
@@ -1460,6 +1461,13 @@ func xaoImproperLoop(stack any, macros any) any {
 					return alTail(pc)
 				}
 			}
+		} else if (alEq(alHead(x), alSym("if-match")) || alEq(alHead(x), alSym("when-match"))) {
+			if (!alTruthy(xaoCodeSpineOkP(x))) {
+				return x
+			} else {
+				s1 := func() any { if pairp(alTail(x)) { return xaoT18ImproperPushPat(alHead(alTail(x)), xaoImproperPush(alTail(alTail(x)), 0, rest)) }; return rest }()
+				return xaoImproperLoop(s1, macros)
+			}
 		} else if (symbolp(alHead(x)) && alTruthy(xaoReaderMacroP(alHead(x), macros))) {
 			if alTruthy(xaoCodeSpineOkP(x)) {
 				return xaoImproperLoop(rest, macros)
@@ -1526,6 +1534,10 @@ func xaoThreadBadHeadP(hn string) bool {
 		alEqual(hn, "case") ||
 		alEqual(hn, "match") ||
 		alEqual(hn, "recv-match") ||
+		alEqual(hn, "if-some") ||
+		alEqual(hn, "when-some") ||
+		alEqual(hn, "if-match") ||
+		alEqual(hn, "when-match") ||
 		alEqual(hn, "let") ||
 		alEqual(hn, "let*") ||
 		alEqual(hn, "par-let") ||
@@ -1734,28 +1746,33 @@ func xaoCheckThreadMatch(cls any, macros any) any {
 	} else {
 		cl := alHead(cls)
 		if (pairp(cl) && alTruthy(xaoProperListP(cl)) && pairp(alTail(cl))) {
-			rest := alTail(cl)
-			if (symbolp(alHead(rest)) &&
-				alEqual(stringDowncase(alStr(alHead(rest))), ":when") &&
-				pairp(alTail(rest)) &&
-				pairp(alTail(alTail(rest)))) {
-				err := xaoCheckThreadExpr(alHead(alTail(rest)), macros)
-				if (err == nil) {
-					err2 := xaoCheckThreadList(alTail(alTail(rest)), macros)
-					if (err2 == nil) {
-						return xaoCheckThreadMatch(alTail(cls), macros)
+			de := xaoT18CheckThreadPat(alHead(cl), macros)
+			if (!(de == nil)) {
+				return de
+			} else {
+				rest := alTail(cl)
+				if (symbolp(alHead(rest)) &&
+					alEqual(stringDowncase(alStr(alHead(rest))), ":when") &&
+					pairp(alTail(rest)) &&
+					pairp(alTail(alTail(rest)))) {
+					err := xaoCheckThreadExpr(alHead(alTail(rest)), macros)
+					if (err == nil) {
+						err2 := xaoCheckThreadList(alTail(alTail(rest)), macros)
+						if (err2 == nil) {
+							return xaoCheckThreadMatch(alTail(cls), macros)
+						} else {
+							return err2
+						}
 					} else {
-						return err2
+						return err
 					}
 				} else {
-					return err
-				}
-			} else {
-				err := xaoCheckThreadList(rest, macros)
-				if (err == nil) {
-					return xaoCheckThreadMatch(alTail(cls), macros)
-				} else {
-					return err
+					err := xaoCheckThreadList(rest, macros)
+					if (err == nil) {
+						return xaoCheckThreadMatch(alTail(cls), macros)
+					} else {
+						return err
+					}
 				}
 			}
 		} else {
@@ -1882,6 +1899,10 @@ func xaoCheckThreadExpr(expr any, macros any) any {
 				}
 			} else if alEqual(hn, "recv-match") {
 				return xaoCheckThreadRecv(args, macros)
+			} else if (alEqual(hn, "if-some") || alEqual(hn, "when-some")) {
+				return xaoT18CheckThreadSome(args, macros)
+			} else if (alEqual(hn, "if-match") || alEqual(hn, "when-match")) {
+				return xaoT18CheckThreadIfmatch(args, macros)
 			} else {
 				return xaoCheckThreadList(args, macros)
 			}
@@ -2038,6 +2059,10 @@ func xaoMacroReservedP(s any) bool {
 		alEqual(hn, "case") ||
 		alEqual(hn, "match") ||
 		alEqual(hn, "recv-match") ||
+		alEqual(hn, "if-some") ||
+		alEqual(hn, "when-some") ||
+		alEqual(hn, "if-match") ||
+		alEqual(hn, "when-match") ||
 		alEqual(hn, "let") ||
 		alEqual(hn, "let*") ||
 		alEqual(hn, "par-let") ||

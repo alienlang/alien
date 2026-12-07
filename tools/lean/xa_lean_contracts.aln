@@ -2004,10 +2004,12 @@
                (if (null (car er))
                  (cons nil "Lean verify error: malformed match clause")
                  (let ((hadt (xal-match-has-adt-p cls vmap)))
-                   (xal-let-ok ((wfr (xal-check-adt-pat-wf (cdr er) hadt vmap smap))
-                                (exr (xal-match-exhaust-step
-                                       (cdr er) hadt
-                                       nil nil nil nil nil nil nil (map) nil t tenv)))
+                   (xal-let-ok ((wfr (if (xal-t18a-typed-cls-p cls) (cons t nil) (xal-check-adt-pat-wf (cdr er) hadt vmap smap)))
+                                (exr (if (xal-t18a-typed-cls-p cls)
+                                       (cons t nil)
+                                       (xal-match-exhaust-step
+                                         (cdr er) hadt
+                                         nil nil nil nil nil nil nil (map) nil t tenv))))
                      (let ((stk1 (cons (cadr expr) rem)))
                        (xal-let-ok ((cr (xal-check-match-dups-clauses cls vmap smap stk1 tenv)))
                          (xal-check-match-dups-loop cr tenv))))))))

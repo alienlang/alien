@@ -2659,12 +2659,12 @@ pub fn xae_mod_pat_eval(pat: Val, headp: Val, env: Val, pvars: Val) -> Val {
     if (symbolp(pat) && (!pat.is_none()) && (string_downcase(pat.to_string()) == "else")) {
         cons(pat, pvars)
     } else {
-        xae_mod_subpat_eval(pat, headp, env, pvars)
+        xae_mod_subpat_eval(pat, headp, env, pvars, pvars)
     }
 }
 
-/// Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included).
-pub fn xae_mod_subpat_eval(pat: Val, headp: Val, env: Val, pvars: Val) -> Val {
+/// Rewrites one (sub-)pattern for xae-mod-pat-eval, collecting every bound variable (else included) while keeping enclosing `base-lex` for record defaults.
+pub fn xae_mod_subpat_eval(pat: Val, headp: Val, env: Val, pvars: Val, base_lex: Val) -> Val {
     if (pat.is_none() || al_eq(pat, true) || numberp(pat) || stringp(pat)) {
         cons(pat, pvars)
     } else if symbolp(pat) {
@@ -2691,13 +2691,20 @@ pub fn xae_mod_subpat_eval(pat: Val, headp: Val, env: Val, pvars: Val) -> Val {
                 cons(pat, pvars)
             } else if (!al_truthy(&(xae_proper_list_p(tail(pat))))) {
                 xae_raise((if (hn == "or") { "match: invalid or pattern" } else { "match: invalid pattern list" }))
+            } else if ((hn == ":") && pairp(tail(pat)) && pairp(tail(tail(pat)))) {
+                let r1 = xae_mod_subpat_eval(head(tail(pat)), None, env, pvars, base_lex);
+                let nt = xae_mod_rw_type(nth(2, pat), xae_mod_env_tpset(env), env);
+                cons(cons(hd, cons(head(r1), cons(nt, tail(tail(tail(pat)))))), tail(r1))
+            } else if (hn == "record") {
+                let res = xae_t18_mod_rw_rec_pat(tail(pat), base_lex, env, pvars, None);
+                cons(cons(hd, head(res)), tail(res))
             } else {
                 let nhd = if ((hn == "cons") || (hn == "vec") || (hn == "list") || (hn == "or")) {
                     hd
                 } else {
                     xae_mod_rw_sym(hd, HashMap::new(), None, env)
                 };
-                let res = xae_mod_pat_list(tail(pat), env, pvars, None);
+                let res = xae_mod_pat_list(tail(pat), env, pvars, base_lex, None);
                 cons(cons(nhd, head(res)), tail(res))
             }
         }
@@ -2705,12 +2712,12 @@ pub fn xae_mod_subpat_eval(pat: Val, headp: Val, env: Val, pvars: Val) -> Val {
 }
 
 /// Rewrites a list of sub-patterns left-to-right, threading accumulated pattern variable bindings.
-pub fn xae_mod_pat_list(xs: Val, env: Val, pvars: Val, acc: Val) -> Val {
+pub fn xae_mod_pat_list(xs: Val, env: Val, pvars: Val, base_lex: Val, acc: Val) -> Val {
     if xs.is_none() {
         cons(reverse(acc), pvars)
     } else {
-        let r1 = xae_mod_subpat_eval(head(xs), None, env, pvars);
-        xae_mod_pat_list(tail(xs), env, tail(r1), cons(head(r1), acc))
+        let r1 = xae_mod_subpat_eval(head(xs), None, env, pvars, base_lex);
+        xae_mod_pat_list(tail(xs), env, tail(r1), base_lex, cons(head(r1), acc))
     }
 }
 

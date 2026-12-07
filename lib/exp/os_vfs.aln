@@ -76,10 +76,10 @@
             (map "files" files "immutable" immut "quota_file" qfile "quota_total" qtotal "max_files" maxf
                  "used" used "rev" 1))))))
 
-  ;; True when no initial file is also an implicit directory or lies below another file.
+  ;; A file/directory conflict is detected from its descendant, so only check proper ancestors.
   (def- shape-ok-p ((ks (list str)) (files (map str any))) -> bool
     (or (null ks)
-        (and (not (dir-p (map-keys files) (car ks))) (not (parent-file-p files (car ks) 1)) (shape-ok-p (cdr ks) files))))
+        (and (not (parent-file-p files (car ks) 1)) (shape-ok-p (cdr ks) files))))
 
   ;; True when every initial file fits the per-file quota.
   (def- sizes-ok-p ((ks (list str)) (files (map str any)) (qfile i64)) -> bool
@@ -150,7 +150,8 @@
             ((and create (not (fx= rev 0))) (y/os-err "ERR_CAS" "create requires expected_rev 0"))
             ((and (not create) (not (fx= rev (get f "rev"))))
              (y/os-err "ERR_CAS" (cat path " rev " (str (get f "rev")) " != expected " (str rev))))
-            ((or (dir-p (map-keys files) path) (parent-file-p files path 1))
+            ;; Replacing data at an existing path cannot change the validated tree shape.
+            ((and create (or (dir-p (map-keys files) path) (parent-file-p files path 1)))
              (y/os-err "ERR_EXIST" (cat path " conflicts with a directory or file")))
             ((and (null f) (fx>= (map-len files) (get v "max_files"))) (y/os-err "ERR_QUOTA" "file count quota"))
             ((fx> (len data) (get v "quota_file")) (y/os-err "ERR_QUOTA" (cat "file quota " (str (get v "quota_file")))))

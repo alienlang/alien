@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 178 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4429,5 +4429,123 @@ func xalExpandModules(forms any) any {
 			}(),
 		)
 	}
+}
+
+// True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows.
+func xalT18cLeanBorHeadP(s any) bool {
+	return (stringp(s) &&
+		(alEqual(s, "&vec") ||
+			alEqual(s, "&map") ||
+			alEqual(s, "&record") ||
+			alEqual(s, "&strbuf") ||
+			alEqual(s, "&i64-vec") ||
+			alEqual(s, "&f64-vec") ||
+			alEqual(s, "&f32-vec") ||
+			alEqual(s, "&i32-vec") ||
+			alEqual(s, "&u8-vec")))
+}
+
+// The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged.
+func xalT18cLeanEraseType(ty any) any {
+	if (symbolp(ty) && (!(ty == nil)) && alTruthy(xalT18cLeanBorHeadP(stringDowncase(alStr(ty))))) {
+		return alSym(alSub(alStr(ty), 1, alLen(alStr(ty))))
+	} else if (pairp(ty) &&
+		symbolp(alHead(ty)) &&
+		(!(alHead(ty) == nil)) &&
+		alTruthy(xalT18cLeanBorHeadP(stringDowncase(alStr(alHead(ty)))))) {
+		return alCons(alSym(alSub(alStr(alHead(ty)), 1, alLen(alStr(alHead(ty))))), alTail(ty))
+	} else {
+		return ty
+	}
+}
+
+// Reverses `acc` in front of an (improper) tail.
+func xalT18cLeanRevTail(acc any, tail any) any {
+	if (acc == nil) {
+		return tail
+	} else {
+		return xalT18cLeanRevTail(alTail(acc), alCons(alHead(acc), tail))
+	}
+}
+
+// A parameter list with the top-level type of every `(name Type ...)` parameter erased.
+func xalT18cLeanEraseParams(ps any, acc any) any {
+	if (!pairp(ps)) {
+		return xalT18cLeanRevTail(acc, ps)
+	} else {
+		p := alHead(ps)
+		return xalT18cLeanEraseParams(
+			alTail(ps),
+			alCons(func() any { if (pairp(p) && pairp(alTail(p))) { return alCons(alHead(p), alCons(xalT18cLeanEraseType(alHead(alTail(p))), alTail(alTail(p)))) }; return p }(), acc),
+		)
+	}
+}
+
+// One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies).
+func xalT18cLeanEraseForm(f any) any {
+	if (!(pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil)) && pairp(alTail(f)))) {
+		return f
+	} else {
+		h := stringDowncase(alStr(alHead(f)))
+		if ((alEqual(h, "def") || alEqual(h, "def-") || alEqual(h, "defun") || alEqual(h, "defun-local")) &&
+			pairp(alTail(alTail(f)))) {
+			return alCons(alHead(f), alCons(alHead(alTail(f)), alCons(xalT18cLeanEraseParams(alHead(alTail(alTail(f))), nil), alTail(alTail(alTail(f))))))
+		} else if alEqual(h, "module") {
+			return alCons(alHead(f), alCons(alHead(alTail(f)), xalT18cLeanEraseForms(alTail(alTail(f)), nil)))
+		} else {
+			return f
+		}
+	}
+}
+
+// Every top-level form with borrow parameter types erased.
+func xalT18cLeanEraseForms(forms any, acc any) any {
+	if (!pairp(forms)) {
+		return xalT18cLeanRevTail(acc, forms)
+	} else {
+		return xalT18cLeanEraseForms(alTail(forms), alCons(xalT18cLeanEraseForm(alHead(forms)), acc))
+	}
+}
+
+// Self-test source using `&` borrow parameters (`bor` t) or the same program with plain base types (`bor` nil).
+func xalT18cLeanStSrc(bor bool) string {
+	return alCat("(def rd ((v ", func() any { if alTruthy(bor) { return "(&vec i64)" }; return "(vec i64)" }(), ") (m ", func() any { if alTruthy(bor) { return "(&map str i64)" }; return "(map str i64)" }(), ")) -> i64\n", "  (+ (len v) (map-get-or m \"k\" 0)))\n", "(def- tot ((v ", func() any { if alTruthy(bor) { return "(&vec i64)" }; return "(vec i64)" }(), ") (i i64) (acc i64)) -> i64\n", "  (if (>= i (len v)) acc (tot v (+ i 1) (+ acc 1))))\n")
+}
+
+// Wave-T18 self-check: extracting a program with `&` borrow parameters gives byte-identical Lean to the same program
+// with plain base types (the erasure is exact), and a borrow type outside a parameter fails closed.
+// !caps: !io
+func xalStT18cLeanErasure() bool {
+	pb := xalParseLispGuarded(xalT18cLeanStSrc(true))
+	pp := xalParseLispGuarded(xalT18cLeanStSrc(nil))
+	pf := xalParseLispGuarded("(struct S (a (&vec i64)))\n(def f ((s S)) -> i64 1)\n")
+	ok := alAnd(
+		alHead(pb),
+		func() any {
+			return alAnd(
+				alHead(pp),
+				func() any {
+					return alAnd(
+						alHead(pf),
+						func() any {
+							return func() any {
+								ok1, r1, _, _ := xalTranslateProgramRoots(xalT18cLeanEraseForms(alTail(pb), nil), "T18c", nil, nil)
+								ok2, r2, _, _ := xalTranslateProgramRoots(alTail(pp), "T18c", nil, nil)
+								ok3, _, _, _ := xalTranslateProgramRoots(xalT18cLeanEraseForms(alTail(pf), nil), "T18c", nil, nil)
+								return alAnd(
+									ok1,
+									func() any {
+										return alAnd(ok2, func() any { return (alEqual(r1, r2) && (ok3 == nil)) })
+									},
+								)
+							}()
+						},
+					)
+				},
+			)
+		},
+	)
+	print(alCat(func() any { if alTruthy(ok) { return "[PASS] " }; return "[FAIL] " }(), "Wave-T18 & borrow erasure: borrow program extracts byte-identically to its base-type twin; a borrow field fails closed"))
+	return ok
 }
 

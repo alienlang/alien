@@ -3017,6 +3017,8 @@ function xanPatCollectVars(pat, vmap, smap, seen, ctx) {
     const hd = head(pat);
     if ((al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")) || al_eq(hd, sym("__xan_float")))) {
       return cons(true, seen);
+    } else if (al_truthy(xanT18aPatHeadP(hd))) {
+      return xanPatCollectVarsList(tail(pat), vmap, smap, seen, ctx);
     } else if (al_eq(hd, sym("or"))) {
       if ((tail(pat) === null)) {
         return xanErrCat("Match error: empty (or) pattern in ", ctx);
@@ -3146,6 +3148,8 @@ function xanPatCheckOrAlts(alts, vmap, smap, outerSeen, ctx, refInfo) {
 function xanPatIrrefutableP(pat, vmap) {
   if (al_eq(pat, sym("_"))) {
     return true;
+  } else if (al_eq(pat, sym("__xt18a_end"))) {
+    return null;
   } else if (al_truthy(xanNameSymP(pat))) {
     return al_bool((!(vmap.has(pat) && (al_at((vmap.get(pat) ?? null), 2n) === null))));
   } else {
@@ -3293,7 +3297,7 @@ function xanExpandMatchClauses(cls, acc) {
     if ((al_at(sr, 0n) === null)) {
       return cons(null, "Match error: malformed match clause");
     } else {
-      return xanExpandMatchClauses(tail(cls), xanExpandOrItems(al_at(sr, 1n), al_at(sr, 2n), null, acc));
+      return xanExpandMatchClauses(tail(cls), xanExpandOrItems(al_at(sr, 1n), xanT18aRealGuardP(al_at(sr, 2n), al_at(sr, 3n)), null, acc));
     }
   }
 }
@@ -4013,6 +4017,8 @@ function xanAuditExpr(expr, bnd, ctx, allowed, effects, dmap, smap, vmap, tctx) 
       return cons(null, ("Purity violation in " + ctx + ": non-symbol call head"));
     } else if ((al_eq(hd, sym("quote")) || al_eq(hd, sym("__xa_vec_lit")) || al_eq(hd, sym("__xan_float")))) {
       return cons(true, null);
+    } else if (al_truthy(xanT18aExprHeadP(hd))) {
+      return xanAuditExprList(tail(expr), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx);
     } else if (al_truthy(xanImpureOpP(hd))) {
       return cons(null, ("Purity violation in " + ctx + ": forbidden impure form (" + al_str(hd) + " ...)"));
     } else if (bnd.has(hd)) {
@@ -4098,7 +4104,13 @@ function xanAuditExpr(expr, bnd, ctx, allowed, effects, dmap, smap, vmap, tctx) 
           (() => {
             const hasAdt = xanItemsHasAdtP(items, vmap);
             return xanLetOk(
-              (exr(xanCheckMatchExhaust(items, hasAdt, null, null, null, null, null, null, null, new Map(), true, dmap, vmap, ctx)))(),
+              (exr(
+                (
+                  al_truthy(xanT18aTypedClsP(tail(tail(expr))))
+                    ? cons(true, null)
+                    : xanCheckMatchExhaust(items, hasAdt, null, null, null, null, null, null, null, new Map(), true, dmap, vmap, ctx)
+                )
+              ))(),
               xanAuditMatchClauses(tail(tail(expr)), bnd, ctx, allowed, effects, dmap, smap, vmap, tctx)
             );
           })()

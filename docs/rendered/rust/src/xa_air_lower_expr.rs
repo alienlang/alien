@@ -784,13 +784,14 @@ pub fn xa_air_l_uniq_sym_base(e: Val, env: Val, st: Val) -> Val {
     }
 }
 
-/// Builtins always allocating a fresh container, mapped to its kind, else nil.
+/// Builtins always allocating a fresh container (any even-arity `map` literal, as xa-uq-fresh-prod-type), mapped to its
+/// kind, else nil.
 pub fn xa_air_l_uniq_fresh_base(bn: Val, argc: Val) -> Val {
     if ((argc == 1) && (bn == "strbuf-new")) {
         "strbuf"
     } else if ((bn == "vec") || ((argc == 2) && (bn == "vec-make"))) {
         "vec"
-    } else if (((bn == "make-map") || (bn == "map")) && (argc == 0)) {
+    } else if (((bn == "make-map") && (argc == 0)) || ((bn == "map") && (al_mod(argc, 2) == 0))) {
         "map"
     } else if (((argc == 2) && ((bn == "i64-vec-make") || (bn == "ffi-read-i64-vec"))) ||
         ((argc == 1) && (bn == "i64-vec-from-list"))) {
@@ -881,8 +882,8 @@ pub fn xa_air_l_uniq_upd_idx(bn: Val, argc: Val) -> Val {
 
 /// Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
 /// fresh-container builtin, a direct call of a `!T`-returning module function, an update chain on one, or an
-/// `if`/`cond`/`case`/`progn`/`let`/`let*` join whose every value arm yields that kind (the uniqueness checker's
-/// `ufresh` join, where each arm consumes its owner, so no live binding can observe the joined value); else nil.
+/// `if`/`cond`/`case`/`progn`/`let`/`let*`/`mv-let` join (an ADT `match` expansion included) whose every value arm
+/// yields that kind (the uniqueness checker's `ufresh` join, where each arm consumes its owner); else nil.
 pub fn xa_air_l_uniq_expr_base(e: Val, env: Val, st: Val) -> Val {
     xa_air_l_uniq_walk(vec![cons(e, None)], None, env, st)
 }

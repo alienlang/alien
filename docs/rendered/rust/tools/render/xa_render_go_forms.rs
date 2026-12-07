@@ -64,7 +64,14 @@ pub fn xar_go_let_prep_loop(bnds: Val, outer_env: Val, env: Val, stbl: Val, acc:
         } else {
             None
         };
-        let ity = (if ty_s.is_none() { xar_t15_go_let_inferred_ty(rhs, outer_env, stbl) } else { ty_s });
+        let ity = if ty_s.is_none() {
+            al_or(
+                xar_t18_go_let_type(sym_2, rhs, outer_env, stbl),
+                || xar_t15_go_let_inferred_ty(rhs, outer_env, stbl)
+            )
+        } else {
+            ty_s
+        };
         let stbl2 = if ((!stbl.is_none()) && stringp(ity) && (!(nm == "_")) && (!(ity == "any"))) {
             map_put(stbl, concat("__go_ltype_", nm), ity)
         } else {

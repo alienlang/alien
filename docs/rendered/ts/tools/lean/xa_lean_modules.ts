@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 170 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 178 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4071,5 +4071,143 @@ export function xalExpandModules(forms: unknown): unknown {
       })()
     );
   }
+}
+
+/** True for an exact borrow head name (lowercased), never a prefix: `&rest` and `&open` are not borrows. */
+export function xalT18cLeanBorHeadP(s: unknown): boolean {
+  return (
+    stringp(s) &&
+    (
+      al_equal(s, "&vec") ||
+      (
+        al_equal(s, "&map") ||
+        (
+          al_equal(s, "&record") ||
+          (
+            al_equal(s, "&strbuf") ||
+            (
+              al_equal(s, "&i64-vec") ||
+              (
+                al_equal(s, "&f64-vec") ||
+                (al_equal(s, "&f32-vec") || (al_equal(s, "&i32-vec") || al_equal(s, "&u8-vec")))
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** The base type of a borrow type (`(&vec T)` -> `(vec T)`, `&strbuf` -> `strbuf`); any other type unchanged. */
+export function xalT18cLeanEraseType(ty: unknown): unknown {
+  if ((symbolp(ty) && (!(ty === null)) && al_truthy(xalT18cLeanBorHeadP(stringDowncase(al_str(ty)))))) {
+    return stringToSymbol(al_sub(al_str(ty), 1n, al_len(al_str(ty))));
+  } else if ((pairp(ty) &&
+    symbolp(head(ty)) &&
+    (!(head(ty) === null)) &&
+    al_truthy(xalT18cLeanBorHeadP(stringDowncase(al_str(head(ty))))))) {
+    return cons(stringToSymbol(al_sub(al_str(head(ty)), 1n, al_len(al_str(head(ty))))), tail(ty));
+  } else {
+    return ty;
+  }
+}
+
+/** Reverses `acc` in front of an (improper) tail. */
+export function xalT18cLeanRevTail(acc: unknown, tail_2: unknown): unknown {
+  if ((acc === null)) {
+    return tail_2;
+  } else {
+    return xalT18cLeanRevTail(tail(acc), cons(head(acc), tail_2));
+  }
+}
+
+/** A parameter list with the top-level type of every `(name Type ...)` parameter erased. */
+export function xalT18cLeanEraseParams(ps: unknown, acc: unknown): unknown {
+  if ((!pairp(ps))) {
+    return xalT18cLeanRevTail(acc, ps);
+  } else {
+    const p = head(ps);
+    return xalT18cLeanEraseParams(tail(ps), cons(
+      (
+        (pairp(p) && pairp(tail(p)))
+          ? cons(head(p), cons(xalT18cLeanEraseType(head(tail(p))), tail(tail(p))))
+          : p
+      ),
+      acc
+    ));
+  }
+}
+
+/** One top-level form with borrow parameter types erased (`def` / `def-` and long forms; `module` bodies). */
+export function xalT18cLeanEraseForm(f: unknown): unknown {
+  if ((!(pairp(f) && symbolp(head(f)) && (!(head(f) === null)) && pairp(tail(f))))) {
+    return f;
+  } else {
+    const h = stringDowncase(al_str(head(f)));
+    if (((al_equal(h, "def") ||
+        al_equal(h, "def-") ||
+        al_equal(h, "defun") ||
+        al_equal(h, "defun-local")) &&
+      pairp(tail(tail(f))))) {
+      return cons(
+        head(f),
+        cons(head(tail(f)), cons(xalT18cLeanEraseParams(head(tail(tail(f))), null), tail(tail(tail(f)))))
+      );
+    } else if (al_equal(h, "module")) {
+      return cons(head(f), cons(head(tail(f)), xalT18cLeanEraseForms(tail(tail(f)), null)));
+    } else {
+      return f;
+    }
+  }
+}
+
+/** Every top-level form with borrow parameter types erased. */
+export function xalT18cLeanEraseForms(forms: unknown, acc: unknown): unknown {
+  if ((!pairp(forms))) {
+    return xalT18cLeanRevTail(acc, forms);
+  } else {
+    return xalT18cLeanEraseForms(tail(forms), cons(xalT18cLeanEraseForm(head(forms)), acc));
+  }
+}
+
+/** Self-test source using `&` borrow parameters (`bor` t) or the same program with plain base types (`bor` nil). */
+export function xalT18cLeanStSrc(bor: boolean): string {
+  return ("(def rd ((v " + (al_truthy(bor) ? "(&vec i64)" : "(vec i64)") + ") (m " + (al_truthy(bor) ? "(&map str i64)" : "(map str i64)") + ")) -> i64\n" + "  (+ (len v) (map-get-or m \"k\" 0)))\n" + "(def- tot ((v " + (al_truthy(bor) ? "(&vec i64)" : "(vec i64)") + ") (i i64) (acc i64)) -> i64\n" + "  (if (>= i (len v)) acc (tot v (+ i 1) (+ acc 1))))\n");
+}
+
+/**
+ * Wave-T18 self-check: extracting a program with `&` borrow parameters gives byte-identical Lean to the same program
+ * with plain base types (the erasure is exact), and a borrow type outside a parameter fails closed.
+ */
+/** @caps !io */
+export function xalStT18cLeanErasure(): boolean {
+  const pb = xalParseLispGuarded(xalT18cLeanStSrc(true));
+  const pp = xalParseLispGuarded(xalT18cLeanStSrc(null));
+  const pf = xalParseLispGuarded("(struct S (a (&vec i64)))\n(def f ((s S)) -> i64 1)\n");
+  const ok = (
+    al_truthy(head(pb))
+      ? (
+        al_truthy(head(pp))
+          ? (
+            al_truthy(head(pf))
+              ? (() => {
+                const [ok1, r1, _d1, _l1] = xalTranslateProgramRoots(xalT18cLeanEraseForms(tail(pb), null), "T18c", null, null);
+                const [ok2, r2, _d2, _l2] = xalTranslateProgramRoots(tail(pp), "T18c", null, null);
+                const [ok3, _r3, _d3, _l3] = xalTranslateProgramRoots(xalT18cLeanEraseForms(tail(pf), null), "T18c", null, null);
+                return (
+                  al_truthy(ok1)
+                    ? (al_truthy(ok2) ? (al_equal(r1, r2) && al_bool((ok3 === null))) : null)
+                    : null
+                );
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  print(((al_truthy(ok) ? "[PASS] " : "[FAIL] ") + "Wave-T18 & borrow erasure: borrow program extracts byte-identically to its base-type twin; a borrow field fails closed"));
+  return ok;
 }
 
