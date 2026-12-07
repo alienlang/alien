@@ -12,26 +12,36 @@
   (import exp.ml.ops :as ops)
   (import exp.ml.runtime :as rt)
   (import exp.ml.tensor :as ten)
-  (export CheckpointLayer checkpointlayer-forward checkpointlayer-params
+  (export CheckpointLayerOf CheckpointLayer checkpointlayer-forward checkpointlayer-params
           checkpoint-fn checkpoint-layer checkpoint-accum-dtype checkpoint-sequential
           checkpoint-forward! checkpoint-backward! accum-microbatches!)
 
-  (struct CheckpointLayer
-    (forward (fn (any ten/Tensor) ten/Tensor))
+  (struct (CheckpointLayerOf !e)
+    (forward (fn (any ten/Tensor) ten/Tensor !e))
     (params any))
 
-  (struct Boundary
-    (layer CheckpointLayer)
+  (type CheckpointLayer (CheckpointLayerOf !pure))
+
+  (struct (Boundary !e)
+    (layer (CheckpointLayerOf !e))
     (input ten/Tensor)
     (owned bool))
 
+  ;; Returns the forward callback stored in a checkpoint layer.
+  (def (checkpointlayer-forward !e) ((layer (CheckpointLayerOf !e))) -> (fn (any ten/Tensor) ten/Tensor !e)
+    (checkpointlayerof-forward layer))
+
+  ;; Returns the parameter PyTree stored in a checkpoint layer.
+  (def (checkpointlayer-params !e) ((layer (CheckpointLayerOf !e))) -> any
+    (checkpointlayerof-params layer))
+
   ;; Describes a replayable checkpoint region. A region may contain several blocks.
-  (def checkpoint-fn ((forward (fn (any ten/Tensor) ten/Tensor)) (params any)) -> CheckpointLayer
-    (make-checkpointlayer forward params))
+  (def (checkpoint-fn !e) ((forward (fn (any ten/Tensor) ten/Tensor !e)) (params any)) -> (CheckpointLayerOf !e) !e
+    (make-checkpointlayerof forward params))
 
   ;; Binds the parameter PyTree of one layer independently of its activation.
-  (def checkpoint-layer ((forward (fn (any ten/Tensor) ten/Tensor)) (params any)) -> CheckpointLayer
-    (checkpoint-fn forward params))
+  (def (checkpoint-layer !e) ((forward (fn (any ten/Tensor) ten/Tensor !e)) (params any)) -> (CheckpointLayerOf !e) !e
+    (make-checkpointlayerof forward params))
 
   ;; Unwraps a runtime result inside an epoch so failures take the epoch cleanup path.
   (def- require-ok ((result (pair sym any))) -> any
@@ -69,7 +79,7 @@
       failure))
 
   ;; Detaches one activation while keeping epoch cleanup around graph construction.
-  (def- realize-activation! ((sess rt/RtSession) (build (fn () ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
+  (def- (realize-activation! !e) ((sess rt/RtSession) (build (fn () ten/Tensor !e))) -> (pair sym any) (!io !fs !net !try !e)
     (rt/with-ml-epoch sess
       (lambda () (car (require-ok (xrt/ml-run! sess (list (build)) nil))))
       tree-handles))
@@ -77,38 +87,37 @@
   ;; Realizes just the forward output and borrows input and parameter handles.
   ;; Capture with device-resident inputs and a warmed, capture-compatible graph.
   ;; Keep all referenced handles live until the CUDA Graph is freed.
-  (def checkpoint-forward! ((sess rt/RtSession) (layer CheckpointLayer) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+  (def (checkpoint-forward! !e) ((sess rt/RtSession) (layer (CheckpointLayerOf !e)) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try !e)
     (realize-activation! sess
       (lambda ()
-        (let ((forward (checkpointlayer-forward layer)))
-          (forward (checkpointlayer-params layer) x)))))
+        (funcall (checkpointlayerof-forward layer) (checkpointlayerof-params layer) x))))
 
   ;; Rematerializes the layer and realizes the input and parameter cotangents together.
-  (def- run-backward! ((sess rt/RtSession) (layer CheckpointLayer) (x ten/Tensor) (dy ten/Tensor)
-                       (donate (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
+  (def- (run-backward! !e) ((sess rt/RtSession) (layer (CheckpointLayerOf !e)) (x ten/Tensor) (dy ten/Tensor)
+                            (donate (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try !e)
     (rt/with-ml-epoch sess
       (lambda ()
-        (let* ((forward (checkpointlayer-forward layer))
-               (vg (ag/value-and-vjp (lambda (args) (forward (cadr args) (car args)))
-                                     (list x (checkpointlayer-params layer)) dy)))
+        (let ((vg (ag/value-and-vjp
+                    (lambda (args) (funcall (checkpointlayerof-forward layer) (cadr args) (car args)))
+                    (list x (checkpointlayerof-params layer)) dy)))
           (realize-tree! sess (cdr vg) donate)))
       tree-handles))
 
   ;; Returns (ok . (dx dparams)) and borrows input, parameters and output cotangent.
   ;; Keep all referenced handles live until the CUDA Graph is freed.
-  (def checkpoint-backward! ((sess rt/RtSession) (layer CheckpointLayer) (x ten/Tensor) (dy ten/Tensor)) -> (pair sym any) (!io !fs !net !try)
+  (def (checkpoint-backward! !e) ((sess rt/RtSession) (layer (CheckpointLayerOf !e)) (x ten/Tensor) (dy ten/Tensor)) -> (pair sym any) (!io !fs !net !try !e)
     (run-backward! sess layer x dy nil))
 
   ;; Collects the remaining owned boundary handles without following layer parameters.
-  (def- owned-boundaries ((saved (list Boundary)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+  (def- (owned-boundaries !e) ((saved (list (Boundary !e))) (acc (list ten/Tensor))) -> (list ten/Tensor)
     (if (null saved)
       acc
       (let ((b (car saved)))
         (owned-boundaries (cdr saved) (if (boundary-owned b) (cons (boundary-input b) acc) acc)))))
 
   ;; Consumes boundaries in reverse order while returning gradients in layer order.
-  (def- backward-layers! ((sess rt/RtSession) (saved (list Boundary)) (dy ten/Tensor)
-                          (loss ten/Tensor) (grads (list any))) -> (pair sym any) (!io !fs !net !try)
+  (def- (backward-layers! !e) ((sess rt/RtSession) (saved (list (Boundary !e))) (dy ten/Tensor)
+                               (loss ten/Tensor) (grads (list any))) -> (pair sym any) (!io !fs !net !try !e)
     (if (null saved)
       (cons 'ok (list loss dy grads))
       (let* ((b (car saved))
@@ -121,8 +130,8 @@
             (backward-layers! sess (cdr saved) (car pair) loss (cons (cadr pair) grads)))))))
 
   ;; Seeds the reverse pass from a scalar loss and releases the final activation.
-  (def- seed-loss! ((sess rt/RtSession) (loss-fn (fn (ten/Tensor) ten/Tensor))
-                    (x ten/Tensor) (owned bool) (saved (list Boundary))) -> (pair sym any) (!io !fs !net !try)
+  (def- (seed-loss! !e) ((sess rt/RtSession) (loss-fn (fn (ten/Tensor) ten/Tensor !e))
+                         (x ten/Tensor) (owned bool) (saved (list (Boundary !e)))) -> (pair sym any) (!io !fs !net !try !e)
     (let* ((donate (if owned (list x) nil))
            (result (rt/with-ml-epoch sess
                      (lambda ()
@@ -135,8 +144,8 @@
           (backward-layers! sess saved (cadr pair) (car pair) nil)))))
 
   ;; Realizes detached forward boundaries and leaves runtime scratch local to each phase.
-  (def- forward-layers! ((sess rt/RtSession) (layers (list CheckpointLayer)) (x ten/Tensor) (owned bool)
-                         (loss-fn (fn (ten/Tensor) ten/Tensor)) (saved (list Boundary))) -> (pair sym any) (!io !fs !net !try)
+  (def- (forward-layers! !e) ((sess rt/RtSession) (layers (list (CheckpointLayerOf !e))) (x ten/Tensor) (owned bool)
+                              (loss-fn (fn (ten/Tensor) ten/Tensor !e)) (saved (list (Boundary !e)))) -> (pair sym any) (!io !fs !net !try !e)
     (if (null layers)
       (seed-loss! sess loss-fn x owned saved)
       (let* ((layer (car layers))
@@ -149,8 +158,8 @@
   ;; Returns (ok . (loss dx dparams-by-layer)) with caller-owned realized tensors.
   ;; Each layer phase is a separate runtime batch. The initial input and parameters stay borrowed.
   ;; Sum gradient contributions from layers that share parameters before updating them.
-  (def checkpoint-sequential ((sess rt/RtSession) (layers (list CheckpointLayer)) (x ten/Tensor)
-                               (loss-fn (fn (ten/Tensor) ten/Tensor))) -> (pair sym any) (!io !fs !net !try)
+  (def (checkpoint-sequential !e) ((sess rt/RtSession) (layers (list (CheckpointLayerOf !e))) (x ten/Tensor)
+                                   (loss-fn (fn (ten/Tensor) ten/Tensor !e))) -> (pair sym any) (!io !fs !net !try !e)
     (if (ten/tensor-is-rt-p x)
       (forward-layers! sess layers x nil loss-fn nil)
       (let ((input (realize-activation! sess (lambda () x))))
