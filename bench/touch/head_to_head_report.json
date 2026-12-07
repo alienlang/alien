@@ -618,7 +618,7 @@
   "formal_verification_lean4": {
     "lean_version": "4.36.0",
     "sorry_count": 0,
-    "theorems_verified": 41,
+    "theorems_verified": 51,
     "file": "lib/touch/verify_touch_theorems.lean"
   }
 }
