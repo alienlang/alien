@@ -140,8 +140,6 @@ def xa_acr_a64_scan_asm_lbls(insts, seen, acc):
 def xa_acr_a64_strip_svc_apple(ir, acc):
     if (ir is None):
         return reverse(acc)
-    elif al_equal(head(ir), [sym("lbl"), "rt_acr_sys_epoll_wait"]):
-        return xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(tail(ir)), acc)
     elif al_equal(head(ir), [sym("lbl"), "rt_acr_madvise"]):
         return xa_acr_a64_strip_svc_apple(xa_acr_a64_skip_to_ret(tail(ir)), xa_rev_prepend(
             [
@@ -214,16 +212,8 @@ def xa_acr_a64_manifest_for(a64_asm_ir, td):
             raise RuntimeError(tail(lsr))
         else:
             linux_k = (True if (td is None) else xa_tgt_linux_kernel_p(td))
-            dio_forms = xa_acr_c_drop_dio_epoll_forms(xa_acr_dio_forms(), None)
-            dio_sigs = xa_acr_c_drop_dio_epoll_sigs(xa_acr_dio_expected_sigs(), None)
             asm_roots = (
-                xa_append_fast(
-                    xa_acr_rt_asm_roots(),
-                    xa_append_fast(
-                        xa_acr_reactor_asm_roots(None),
-                        [["rt_acr_sys_epoll_wait", ["i64", "i64", "i64", "i64"], ["i64"]]]
-                    )
-                )
+                xa_append_fast(xa_acr_rt_asm_roots(), xa_acr_reactor_asm_roots(None))
                 if al_truthy(linux_k)
                 else xa_acr_rt_asm_roots()
             )
@@ -232,7 +222,7 @@ def xa_acr_a64_manifest_for(a64_asm_ir, td):
                 xa_append_fast(
                     xa_acr_rt_forms(),
                     xa_append_fast(
-                        dio_forms,
+                        xa_acr_dio_forms(),
                         xa_append_fast(
                             xa_acr_reactor_forms(),
                             xa_append_fast(
@@ -245,7 +235,7 @@ def xa_acr_a64_manifest_for(a64_asm_ir, td):
                 xa_append_fast(
                     xa_acr_rt_expected_sigs(),
                     xa_append_fast(
-                        dio_sigs,
+                        xa_acr_dio_expected_sigs(),
                         xa_append_fast(
                             xa_acr_reactor_expected_sigs(),
                             xa_append_fast(

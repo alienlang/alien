@@ -1005,10 +1005,10 @@ fn xa_acr_reactor_asm_leaves(roots: Val, m: Val) -> Val {
     }
 }
 
-/// Include the legacy epoll stub, reachable from the dirty-I/O dispatcher with the reactor enabled.
+/// Add the optional reactor syscall labels to the assembly leaf map.
 // local
 fn xa_acr_optional_asm_leaves(m: Val) -> Val {
-    xa_acr_reactor_asm_leaves(xa_acr_reactor_asm_roots(true), xa_sb_put("rt_acr_sys_epoll_wait", "rt_acr_sys_epoll_wait", m))
+    xa_acr_reactor_asm_leaves(xa_acr_reactor_asm_roots(true), m)
 }
 
 /// Omit unreferenced syscall stub bodies. The x86-64 sigreturn failure label is local to its stub.
