@@ -1,0 +1,322 @@
+;;; Li et al. CAM16 and CAM16-UCS, with XYZ in the same units as the reference white.
+;;; Appearance coordinates are J, C, hue in degrees, Q, M, and s in that order.
+(module exp.color_cam16
+  (import result :as r)
+  (import exp.ml.math_pure :as math)
+  (import exp.color_cie :as cie)
+  (export Cam16View color-cam16-view color-cam16-view-valid? color-xyz-to-cam16 color-cam16-to-xyz
+          color-cam16-to-ucs color-ucs-to-cam16 color-xyz-to-cam16-ucs color-cam16-ucs-to-xyz
+          color-delta-e-cam16-ucs color-batch-xyz-to-cam16-ucs color-batch-cam16-ucs-to-xyz)
+
+  ;; Stores the six scalar inputs in a compact tagged binary64 record.
+  (struct White (x f64) (y f64) (z f64) (la f64) (yb f64) (d f64))
+
+  ;; Keeps the original viewing settings so they can all be revalidated at use.
+  (struct Cam16View (white White) (surround sym))
+
+  ;; Caches CAT16 discount terms and achromatic reference for one conversion or batch.
+  (struct Response (rg f64) (gg f64) (bg f64) (fl f64) (aw f64))
+
+  ;; Caches background/exponent factors and white luminance for conversion workers.
+  (struct Induction (c f64) (nc f64) (z f64) (nb f64) (base f64) (yw f64))
+
+  ;; Narrows only values whose physical representation has been checked.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+  ;; Uses ordered binary64 comparisons, excluding NaN.
+  (defmacro le (x y) `(let ((a# ,x) (b# ,y)) (or (f64< a# b#) (f64= a# b#))))
+
+  ;; Checks both NaN and infinities.
+  (defmacro fin (x) `(f64= (f64- ,x ,x) 0.0))
+
+  ;; Evaluates a three-term dot product in a stable cross-target order.
+  (defmacro dot (x y z a b c) `(f64+ (f64+ (f64* ,x ,a) (f64* ,y ,b)) (f64* ,z ,c)))
+
+  ;; Creates the packed interchange triple directly.
+  (defmacro three (a b c) `(f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 3 0.0) 0 ,a) 1 ,b) 2 ,c))
+
+  ;; Writes a packed triple while consuming its affine destination.
+  (defmacro write-three (out i a b c)
+    `(f64-vec-set (f64-vec-set (f64-vec-set ,out ,i ,a) (fx+ ,i 1) ,b) (fx+ ,i 2) ,c))
+
+  ;; Rejects unsupported surround labels before computing induction factors.
+  (def- surround? ((kind sym)) -> bool
+    (case kind ((average dim dark) t) (else nil)))
+
+  ;; Applies the first CAT16 cone row.
+  (def- cone-r ((x f64) (y f64) (z f64)) -> f64 (dot x y z 0.401288 0.650173 -0.051461))
+
+  ;; Applies the second CAT16 cone row.
+  (def- cone-g ((x f64) (y f64) (z f64)) -> f64 (dot x y z -0.250268 1.204414 0.045854))
+
+  ;; Applies the third CAT16 cone row.
+  (def- cone-b ((x f64) (y f64) (z f64)) -> f64 (dot x y z -0.002079 0.048952 0.953127))
+
+  ;; Validates ranges and forbids singular cone responses for the white.
+  (def- white? ((x f64) (y f64) (z f64) (la f64) (yb f64) (d f64)) -> bool
+    (and (fin x) (fin y) (fin z) (fin la) (fin yb) (fin d)
+         (f64> x 0.0) (f64> y 0.0) (f64> z 0.0) (f64> la 0.0) (f64> yb 0.0) (le yb y)
+         (or (f64= d -1.0) (and (le 0.0 d) (le d 1.0)))
+         (let* ((xx (f64/ x y)) (zz (f64/ z y)) (n (f64/ yb y)))
+           (and (fin xx) (fin zz) (f64> n 0.0) (fin (f64* 5.0 la))
+                (f64> (cone-r xx 1.0 zz) 0.0) (f64> (cone-g xx 1.0 zz) 0.0)
+                (f64> (cone-b xx 1.0 zz) 0.0)))))
+
+  ;; Verifies both the boxed wrapper and the raw-f64 layout and contents beneath it.
+  (def (color-cam16-view-valid? a) ((view a)) -> bool
+    (and (cam16view-p view)
+         (let (((v (vec a)) (narrow view)))
+           (and (fx= (len v) 3)
+                (let ((w (at v 1)) (s (at v 2)))
+                  (and (white-p w) (symbolp s)
+                       (let (((ww White) (narrow w)) ((ss sym) (narrow s)))
+                         (and (surround? ss)
+                              (white? (white-x ww) (white-y ww) (white-z ww)
+                                (white-la ww) (white-yb ww) (white-d ww))))))))))
+
+  ;; Constructs checked viewing conditions; -1 requests automatic degree of adaptation.
+  (def color-cam16-view ((surround sym) (xw f64) (yw f64) (zw f64) (la f64) (yb f64) (d f64))
+    -> (r/Result Cam16View str)
+    (if (and (surround? surround) (white? xw yw zw la yb d))
+      (r/Ok (make-cam16view (make-white xw yw zw la yb d) surround))
+      (r/Err "color: invalid CAM16 viewing conditions")))
+
+  ;; Performs even-sign response compression with the constant 0.1 kept separate.
+  (def- compress ((x f64) (fl f64)) -> f64
+    (let* ((v (f64* fl x)) (m (if (f64< v 0.0) (f64* -1.0 v) v))
+           (p (math/pow m 0.42)) (q (f64* 400.0 (f64/ p (f64+ p 27.13)))))
+      (if (f64< v 0.0) (f64* -1.0 q) q)))
+
+  ;; Inverts compression; the caller rejects values outside its open response range.
+  (def- expand-response ((x f64) (fl f64)) -> f64
+    (let* ((a (if (f64< x 0.0) (f64* -1.0 x) x))
+           (v (f64/ (math/pow (f64/ (f64* 27.13 a) (f64- 400.0 a)) 2.380952380952381) fl)))
+      (if (f64< x 0.0) (f64* -1.0 v) v)))
+
+  ;; Scales one cone by the chosen degree of discounting relative to the white.
+  (def- gain ((s f64) (d f64)) -> f64 (f64+ (f64- 1.0 d) (f64/ d s)))
+
+  ;; Precomputes the adaptation and achromatic reference under checked viewing conditions.
+  (def- response ((v Cam16View) (in Induction)) -> Response
+    (let* ((w (cam16view-white v)) (yw (white-y w)) (la (white-la w))
+           (x (f64/ (white-x w) yw)) (z (f64/ (white-z w) yw))
+           (r (cone-r x 1.0 z)) (g (cone-g x 1.0 z)) (b (cone-b x 1.0 z))
+           (f (case (cam16view-surround v) ((average) 1.0) ((dim) 0.9) (else 0.8)))
+           (d0 (white-d w))
+           (d (if (f64= d0 -1.0) (f64* f (f64- 1.0 (f64/ (math/exp (f64/ (f64- -42.0 la) 92.0)) 3.6))) d0))
+           (cr (gain r d)) (cg (gain g d)) (cb (gain b d))
+           (t5 (f64* 5.0 la)) (k (f64/ 1.0 (f64+ t5 1.0))) (k2 (f64* k k)) (k4 (f64* k2 k2))
+           (q (f64- 1.0 k4))
+           (fl (f64+ (f64* 0.2 (f64* k4 t5)) (f64* 0.1 (f64* (f64* q q) (math/pow t5 0.3333333333333333)))))
+           (aw (f64* (induction-nb in) (dot (compress (f64* r cr) fl) (compress (f64* g cg) fl)
+                                        (compress (f64* b cb) fl) 2.0 1.0 0.05))))
+      (make-response cr cg cb fl aw)))
+
+  ;; Precomputes surround and relative-background induction factors.
+  (def- induction ((v Cam16View)) -> Induction
+    (let* ((w (cam16view-white v)) (s (cam16view-surround v)) (yw (white-y w)) (n (f64/ (white-yb w) yw))
+           (c (case s ((average) 0.69) ((dim) 0.59) (else 0.525)))
+           (nc (case s ((average) 1.0) ((dim) 0.9) (else 0.8)))
+           (z (f64+ 1.48 (f64sqrt n))) (nb (f64* 0.725 (math/pow n -0.2)))
+           (base (math/pow (f64- 1.64 (math/pow 0.29 n)) 0.73)))
+      (make-induction c nc z nb base yw)))
+
+  ;; Ensures a near-singular viewing configuration cannot become a usable inverse.
+  (def- context? ((d Response) (i Induction)) -> bool
+    (let ((r (response-rg d)) (g (response-gg d)) (b (response-bg d)) (f (response-fl d)) (a (response-aw d))
+          (n (induction-nb i)) (p (induction-base i)))
+      (and (fin r) (fin g) (fin b) (fin f) (fin a) (fin n) (fin p)
+           (f64> r 0.0) (f64> g 0.0) (f64> b 0.0) (f64> f 0.0) (f64> a 0.0) (f64> n 0.0) (f64> p 0.0))))
+
+  ;; Computes eccentricity and induction in the CAM16 temporary-magnitude numerator.
+  (def- hue-weight ((h f64) (in Induction)) -> f64
+    (f64* (f64* 961.5384615384615 (induction-nc in))
+          (f64* (induction-nb in) (f64+ 3.8 (math/cos (f64+ h 2.0))))))
+
+  ;; Emits the six appearance correlates only after validating their finiteness.
+  (def- appearance ((j f64) (cc f64) (h f64) (d Response) (in Induction)) -> (r/Result f64-vec str)
+    (let* ((fl4 (f64sqrt (f64sqrt (response-fl d))))
+           (q (f64* (f64/ 4.0 (induction-c in)) (f64* (f64sqrt (f64/ j 100.0))
+                                               (f64* (f64+ (response-aw d) 4.0) fl4))))
+           (m (f64* cc fl4)) (s (if (f64= q 0.0) 0.0 (f64* 100.0 (f64sqrt (f64/ m q))))))
+      (if (and (fin j) (fin cc) (fin h) (fin q) (fin m) (fin s))
+        (r/Ok (write-three (write-three (f64-vec-make 6 0.0) 0 j cc h) 3 q m s))
+        (r/Err "color: nonfinite CAM16 correlate"))))
+
+  ;; Takes absolute cone magnitude without changing its finite precision.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64* x -1.0) x))
+
+  ;; Converts valid CAM16 JMh into UCS, avoiding the unused Q and s correlates.
+  (def- ucs ((j f64) (m f64) (h f64)) -> (r/Result f64-vec str)
+    (let* ((jp (f64/ (f64* 1.7 j) (f64+ 1.0 (f64* 0.007 j))))
+           (mp (f64/ (log-one-plus (f64* 0.0228 m)) 0.0228))
+           (a (if (f64= h 360.0) 0.0 (f64* h 0.017453292519943295)))
+           (p (f64* mp (math/cos a))) (q (f64* mp (math/sin a))))
+      (if (and (fin jp) (fin p) (fin q)) (r/Ok (three jp p q)) (r/Err "color: nonfinite CAM16-UCS"))))
+
+  ;; Computes the exact CAM16 opponent, temporary magnitude, lightness and chroma equations.
+  (def- forward-cones ((p f64) (q f64) (r f64) (d Response) (in Induction) (uniform bool)) -> (r/Result f64-vec str)
+    (let* ((aa (f64+ (f64- p q) (f64/ (f64- r q) 11.0)))
+           (bb (f64/ (f64+ (f64- p r) (f64- q r)) 9.0))
+           (tol (f64* 1.7763568394002505e-15 (f64+ (f64+ (absf p) (absf q)) (absf r))))
+           (neutral (and (le (absf aa) tol) (le (absf bb) tol)))
+           (a (if neutral 0.0 aa)) (b (if neutral 0.0 bb))
+           (ang (cie/color-atan2 b a)) (h (cie/color-hue a b))
+           (ach (f64* (induction-nb in) (dot p q r 2.0 1.0 0.05)))
+           (den (f64+ (dot p q r 1.0 1.0 1.05) 0.305)))
+      (if (and (f64> ach 0.0) (f64> den 0.0))
+        (let* ((j (f64* 100.0 (math/pow (f64/ ach (response-aw d)) (f64* (induction-c in) (induction-z in)))))
+               (t0 (f64/ (f64* (hue-weight ang in) (f64sqrt (f64+ (f64* a a) (f64* b b)))) den))
+               (c (f64* (math/pow t0 0.9) (f64* (f64sqrt (f64/ j 100.0)) (induction-base in)))))
+          (if uniform
+            (ucs j (f64* c (f64sqrt (f64sqrt (response-fl d)))) h)
+            (appearance j c h d in)))
+        (r/Err "color: invalid CAM16 achromatic or chromatic response"))))
+
+  ;; Converts a physical XYZ triple, treating black as the exact model limit.
+  (def- forward ((x f64) (y f64) (z f64) (d Response) (in Induction) (uniform bool)) -> (r/Result f64-vec str)
+    (cond ((not (and (fin x) (fin y) (fin z) (le 0.0 x) (le 0.0 y) (le 0.0 z))) (r/Err "color: invalid XYZ"))
+      ((and (f64= x 0.0) (f64= y 0.0) (f64= z 0.0)) (r/Ok (f64-vec-make (if uniform 3 6) 0.0)))
+      (t (let* ((w (induction-yw in)) (a (f64/ x w)) (b (f64/ y w)) (c (f64/ z w)) (fl (response-fl d)))
+           (forward-cones (compress (f64* (response-rg d) (cone-r a b c)) fl)
+             (compress (f64* (response-gg d) (cone-g a b c)) fl)
+             (compress (f64* (response-bg d) (cone-b a b c)) fl) d in uniform)))))
+
+  ;; Runs a checked XYZ transform with or without the uniform-space projection.
+  (def- (forward-checked a) ((view a) (x f64) (y f64) (z f64) (uniform bool)) -> (r/Result f64-vec str)
+    (if (color-cam16-view-valid? view)
+      (let* (((v Cam16View) (narrow view)) (i (induction v)) (d (response v i)))
+        (if (context? d i) (forward x y z d i uniform) (r/Err "color: unrepresentable CAM16 context")))
+      (r/Err "color: invalid CAM16 view")))
+
+  ;; Applies the full model with one checked set of viewing conditions.
+  (def (color-xyz-to-cam16 a) ((view a) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (forward-checked view x y z nil))
+
+  ;; Validates model lightness/chroma and accepts either spelling of the hue seam.
+  (def- jch? ((j f64) (c f64) (h f64)) -> bool
+    (and (fin j) (fin c) (le 0.0 j) (le 0.0 c) (le 0.0 h) (le h 360.0)
+         (or (f64> j 0.0) (f64= c 0.0))))
+
+  ;; Checks one compressed cone against the inverse asymptote.
+  (def- response-lane? ((x f64)) -> bool (and (f64> x -400.0) (f64< x 400.0)))
+
+  ;; Undo CAT16 discounting, response compression, and the cone transform.
+  (def- inverse-cones ((p f64) (q f64) (r f64) (d Response) (in Induction)) -> (r/Result f64-vec str)
+    (if (and (response-lane? p) (response-lane? q) (response-lane? r))
+      (let* ((fl (response-fl d)) (s (induction-yw in))
+             (a (f64/ (expand-response p fl) (response-rg d)))
+             (b (f64/ (expand-response q fl) (response-gg d)))
+             (c (f64/ (expand-response r fl) (response-bg d)))
+             (x (f64* s (dot a b c 1.8620678550872327 -1.0112546305316843 0.14918677544445175)))
+             (y (f64* s (dot a b c 0.3875265432361372 0.6214474419314753 -0.008973985167612518)))
+             (z (f64* s (dot a b c -0.01584149884933386 -0.03412293802851557 1.0499644368778494))))
+        (if (and (fin x) (fin y) (fin z)) (r/Ok (three x y z)) (r/Err "color: nonfinite XYZ")))
+      (r/Err "color: CAM16 response asymptote")))
+
+  ;; Solves the CAM16 inverse analytically, using one stable denominator for all hues.
+  (def- inverse ((j f64) (c f64) (h f64) (d Response) (in Induction)) -> (r/Result f64-vec str)
+    (if (f64= j 0.0) (r/Ok (three 0.0 0.0 0.0))
+      (let* ((jn (f64/ j 100.0)) (rad (if (f64= h 360.0) 0.0 (f64* h 0.017453292519943295)))
+             (co (math/cos rad)) (si (math/sin rad))
+             (p2 (f64* (f64/ (response-aw d) (induction-nb in))
+                       (math/pow jn (f64/ 1.0 (f64* (induction-c in) (induction-z in))))))
+             (t0 (if (f64= c 0.0) 0.0 (math/pow (f64/ c (f64* (f64sqrt jn) (induction-base in))) 1.1111111111111112)))
+             (den (f64+ (f64* 23.0 (hue-weight rad in)) (f64* t0 (f64+ (f64* 11.0 co) (f64* 108.0 si))))))
+        (if (and (fin den) (f64> den 0.0))
+          (let* ((g (f64* (f64/ (f64* 23.0 t0) den) (f64+ p2 0.305))) (a (f64* g co)) (b (f64* g si)))
+            (inverse-cones (f64/ (dot p2 a b 460.0 451.0 288.0) 1403.0)
+              (f64/ (dot p2 a b 460.0 -891.0 -261.0) 1403.0)
+              (f64/ (dot p2 a b 460.0 -220.0 -6300.0) 1403.0) d in))
+          (r/Err "color: singular CAM16 inverse")))))
+
+  ;; Inverts CAM16 JCh without RGB clipping or hue-quadrant approximations.
+  (def (color-cam16-to-xyz a) ((view a) (j f64) (c f64) (h f64)) -> (r/Result f64-vec str)
+    (if (and (jch? j c h) (color-cam16-view-valid? view))
+      (let* (((v Cam16View) (narrow view)) (i (induction v)) (d (response v i)))
+        (if (context? d i) (inverse j c h d i) (r/Err "color: unrepresentable CAM16 context")))
+      (r/Err "color: invalid CAM16 inverse input")))
+
+  ;; Protects small M' from cancellation and corrects the rounded 1+x sum elsewhere.
+  (def- log-one-plus ((x f64)) -> f64
+    (let ((y (f64+ 1.0 x)))
+      (if (f64= y 1.0) x (f64* (math/log y) (f64/ x (f64- y 1.0))))))
+
+  ;; Evaluates exp(x)-1 by a short series only where direct subtraction is inaccurate.
+  (def- exp-minus-one ((x f64)) -> f64
+    (if (f64< x 0.001)
+      (f64* x (f64+ 1.0 (f64* x (f64+ 0.5 (f64* x (f64+ 0.16666666666666666
+        (f64* x (f64+ 0.041666666666666664 (f64* x 0.008333333333333333)))))))))
+      (f64- (math/exp x) 1.0)))
+
+  ;; Applies Luo's CAM16-UCS uniform-space transform to CAM16 JMh.
+  (def color-cam16-to-ucs ((j f64) (m f64) (h f64)) -> (r/Result f64-vec str)
+    (if (jch? j m h) (ucs j m h) (r/Err "color: invalid CAM16 JMh")))
+
+  ;; Uses the ordinary Euclidean CAM16-UCS distance, with a scaled norm for f64 range.
+  (def- norm3 ((a f64) (b f64) (c f64)) -> f64
+    (let* ((x (if (f64< a 0.0) (f64* -1.0 a) a)) (y (if (f64< b 0.0) (f64* -1.0 b) b))
+           (z (if (f64< c 0.0) (f64* -1.0 c) c)) (p (if (f64> x y) x y)) (m (if (f64> p z) p z)))
+      (if (f64= m 0.0) 0.0
+        (let ((u (f64/ x m)) (v (f64/ y m)) (w (f64/ z m)))
+          (f64* m (f64sqrt (dot u v w u v w)))))))
+
+  ;; Reconstructs JMh from CAM16-UCS; singular and nonfinite inputs are rejected.
+  (def color-ucs-to-cam16 ((jp f64) (a f64) (b f64)) -> (r/Result f64-vec str)
+    (let ((den (f64- 1.7 (f64* 0.007 jp))))
+      (if (and (le 0.0 jp) (fin a) (fin b) (f64> den 0.0))
+        (let* ((j (f64/ jp den)) (m (f64/ (exp-minus-one (f64* 0.0228 (norm3 a b 0.0))) 0.0228)))
+          (if (and (fin j) (fin m) (or (f64> j 0.0) (f64= m 0.0)))
+            (r/Ok (three j m (cie/color-hue a b))) (r/Err "color: unrepresentable CAM16 JMh")))
+        (r/Err "color: invalid CAM16-UCS"))))
+
+  ;; Computes the Euclidean CAM16-UCS difference without a secondary psychometric power law.
+  (def color-delta-e-cam16-ucs ((j1 f64) (a1 f64) (b1 f64) (j2 f64) (a2 f64) (b2 f64)) -> (r/Result f64 str)
+    (let ((x (f64- j1 j2)) (y (f64- a1 a2)) (z (f64- b1 b2)))
+      (if (and (fin x) (fin y) (fin z))
+        (let ((v (norm3 x y z))) (if (fin v) (r/Ok v) (r/Err "color: distance overflow")))
+        (r/Err "color: invalid CAM16-UCS distance input"))))
+
+  ;; Converts physical XYZ into the CAM16-UCS uniform space.
+  (def (color-xyz-to-cam16-ucs a) ((view a) (x f64) (y f64) (z f64)) -> (r/Result f64-vec str)
+    (forward-checked view x y z t))
+
+  ;; Converts from UCS using an already validated CAM16 context.
+  (def- inverse-ucs ((jp f64) (a f64) (b f64) (d Response) (i Induction)) -> (r/Result f64-vec str)
+    (match (color-ucs-to-cam16 jp a b)
+      ((r/Err e) (r/Err e))
+      ((r/Ok p) (inverse (f64-vec-ref p 0) (f64/ (f64-vec-ref p 1) (f64sqrt (f64sqrt (response-fl d))))
+                  (f64-vec-ref p 2) d i))))
+
+  ;; Inverts CAM16-UCS in the same viewing context used by the forward model.
+  (def (color-cam16-ucs-to-xyz a) ((view a) (jp f64) (a f64) (b f64)) -> (r/Result f64-vec str)
+    (if (color-cam16-view-valid? view)
+      (let* (((v Cam16View) (narrow view)) (i (induction v)) (d (response v i)))
+        (if (context? d i) (inverse-ucs jp a b d i) (r/Err "color: unrepresentable CAM16 context")))
+      (r/Err "color: invalid CAM16 view")))
+
+  ;; Reuses one adaptation and induction state throughout a packed batch.
+  (def- batch ((src f64-vec) (out !f64-vec) (i i64) (n i64) (d Response) (in Induction) (undo bool))
+    -> (r/Result f64-vec str)
+    (if (fx= i n) (r/Ok out)
+      (let ((x (f64-vec-ref src i)) (y (f64-vec-ref src (fx+ i 1))) (z (f64-vec-ref src (fx+ i 2))))
+        (match (if undo (inverse-ucs x y z d in) (forward x y z d in t))
+          ((r/Err why) (r/Err why))
+          ((r/Ok a) (batch src (write-three out i (f64-vec-ref a 0) (f64-vec-ref a 1) (f64-vec-ref a 2))
+                      (fx+ i 3) n d in undo))))))
+
+  ;; Checks the policy and shape before allocating packed output in either direction.
+  (def- (batch-checked a b) ((view a) (src f64-vec) (lim b) (undo bool)) -> (r/Result f64-vec str)
+    (let ((n (len src)) (max (cie/color-lane-limit lim)))
+      (if (and (fixnump max) (fx> n 0) (fx<= n max) (fx= (fxmod n 3) 0) (color-cam16-view-valid? view))
+        (let* (((v Cam16View) (narrow view)) (i (induction v)) (d (response v i)))
+          (if (context? d i) (batch src (f64-vec-make n 0.0) 0 n d i undo) (r/Err "color: unrepresentable CAM16 context")))
+        (r/Err "color: invalid packed CAM16 shape or view"))))
+
+  ;; Converts a packed XYZ batch to CAM16-UCS under a single viewing context.
+  (def (color-batch-xyz-to-cam16-ucs a b) ((view a) (src f64-vec) (lim b)) -> (r/Result f64-vec str)
+    (batch-checked view src lim nil))
+
+  ;; Inverts a packed CAM16-UCS batch under a single viewing context.
+  (def (color-batch-cam16-ucs-to-xyz a b) ((view a) (src f64-vec) (lim b)) -> (r/Result f64-vec str)
+    (batch-checked view src lim t)))
