@@ -1,0 +1,26 @@
+;; regress: modes=o1,o2,gc64k,eval
+;;; Bounds-check window coalescing (xa-air-opt-bw) must not give a parameter of the entry block the length of the
+;;; vector its back edge passes. `walk` is a self-tail loop whose entry block is its header, and its back edge passes
+;;; `a` for `b`, so on the first trip `b` is still the caller's shorter vector. -O2 used to guard `b`'s lanes with
+;;; `a`'s count and read up to seven lanes past `b`'s end instead of raising the bounds error. Every result and every
+;;; error must match -O1.
+
+;; Lanes i+3 and i+5 of `a` and i+3, i+4 and i+9 of `b`, summed into `acc` while `i` counts down to `n`.
+(def- walk ((a i32-vec) (b i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx< i n) acc
+    (let* ((x0 (i32-vec-ref a (fx+ i 3))) (x1 (i32-vec-ref b (fx+ i 4))) (x2 (i32-vec-ref a (fx+ i 3)))
+           (x3 (i32-vec-ref b (fx+ i 3))) (x4 (i32-vec-ref b (fx+ i 9))) (x5 (i32-vec-ref a (fx+ i 5))))
+      (walk a a (fx- i 1) n (fxand (fx+ (fx* acc 31) (fx+ x0 (fx+ x1 (fx+ x2 (fx+ x3 (fx+ x4 x5)))))) 1099511627775)))))
+
+;; `walk` from `i` down to `n`, or `E:` and the error it raised.
+(def- probe ((a i32-vec) (b i32-vec) (i i64) (n i64)) -> str !try
+  (let ((r (xa-try (lambda () (walk a b i n 0)))))
+    (if (equal (at r 0) 'ok) (str (at r 1)) (cat "E:" (str (at r 1))))))
+
+;; First trips that read lane 16 of the 17-lane `b` (its last), lane 17 and lane 23, longer walks whose later trips
+;; read the 24-lane `a` through `b`, and negative (rebased) lanes.
+(def main () -> str !try
+  (let ((a (i32-vec-from-list (list 56 93 33 70 10 47 84 24 61 1 38 75 15 52 89 29 66 6 43 80 20 57 94 34)))
+        (b (i32-vec-from-list (list 67 7 44 81 21 58 95 35 72 12 49 86 26 63 3 40 77))))
+    (str (list (probe a b 7 7) (probe a b 8 8) (probe a b 14 14) (probe a b 7 4) (probe a b 8 4) (probe a b 3 0)
+           (probe a b -1 -1) (probe a b -9 -9) (probe a b -12 -12) (probe a b -13 -13)))))
