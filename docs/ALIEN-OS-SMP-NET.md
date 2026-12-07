@@ -10,7 +10,7 @@ For the three-layer architecture see [`ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md);
 
 ```sh
 export PATH="$PWD/build:$PATH"
-build/alien-run --lib-dir lib tests/run_os_smp_net_test.aln            # 38 checks, about 35 s
+build/alien-run --lib-dir lib tests/run_os_smp_net_test.aln            # 39 checks, about 35 s
 WORK=$(mktemp -d)
 build/alien-run --lib-dir lib examples/alien_os/smp_net_x64/build_smp_net.aln "$WORK"
 "$WORK/kvm_smp_net" --kernel "$WORK/smpnet-aos.elf" --cpus 4 --script-text $'smp\nsched 300 6 1000\nshoot 32\nhalt\n'
@@ -25,11 +25,11 @@ Requirements: `cc`, `as`, `ld`, `build/alien-compiler`, `/dev/kvm` with `KVM_CAP
 | Path | Role |
 |---|---|
 | `net_emit.aln` | Typed Alien-S leaves and their emitter. The leaves are the virtio-net driver, the network stack and services, the scheduler core and the LAPIC timer, IPI and TLB shootdown protocol. The emitter writes the x86-64 leaf blob at the compiler's checked text VMA (`0x4000c0`), an assembler wrapper exporting each leaf, and x86-64 and AArch64 MIR dumps. |
-| `net_c.c` | Bare-metal C twin of every exported leaf (`gcc -O3 -mgeneral-regs-only`), with the same layouts and checks; a failed check traps with `ud2` |
+| `net_c.c` | Bare-metal C twin of every exported leaf (`gcc -O3 -mgeneral-regs-only`), with the same layouts and checks, including the hardened S1 capability rules (retired objects never resurrect, epochs saturate to `-1` instead of wrapping, non-positive epochs never authorize) and modulo-2^64 unsigned cursor arithmetic; a failed check traps with `ud2` |
 | `smp_entry.S` | Xen PVH 32-bit entry, kernel page tables and long mode, the real-mode AP trampoline linked at `0x8000`, uniform 22-quadword trap frame stubs with `SWAPGS`, and the Ring-3 domain code |
 | `smp_kernel.c` | Freestanding platform glue: per-CPU GDT, TSS and IST stacks, `IA32_GS_BASE`, xAPIC setup, AP bring-up, per-domain page tables, scheduler and shootdown orchestration, the serial shell |
 | `kvm_smp_net.c`, `vmm_vnet.h`, `vmm_wire.h`, `wire_frames.h`, `vnet_unit_test.c` | Rootless VMM: 64 MiB RAM, 1 to 4 vCPU threads on the in-kernel irqchip, line-buffered COM1, ACPI-style poweroff, the VirtIO 1.2 network device (`vmm_vnet.h` plus its host unit test `vnet_unit_test.c`) and the scripted wire client |
-| `net_linux.c`, `leaf_bench.c` | Linux socket baselines and the direct-call leaf benchmark |
+| `net_linux.c`, `leaf_bench.c`, `leaf_security_test.c` | Linux socket baselines, the direct-call leaf benchmark and the negative security parity probe of both twins |
 
 The guest links the same entry stubs and glue twice, once against the Alien-S blob (`smpnet-aos.elf`) and once against the C twin (`smpnet-c.elf`); only the leaf implementation differs.
 
@@ -78,7 +78,7 @@ The wire client (`vmm_wire.h`) builds frames with an independent big-endian chec
 
 ## 7. Verification
 
-`tests/run_os_smp_net_test.aln` builds everything and runs **38 checks** (all 38/38 passing):
+`tests/run_os_smp_net_test.aln` builds everything and runs **39 checks** (all 39/39 passing):
 
 - **VirtIO 1.2, DMA aperture & ELF64 VMM guards.** `vnet_unit_test.c` directly tests `vmm_vnet.h` against invalid status transitions, feature negotiation (`FEATURES_OK` and `DRIVER_OK` queue-ready gating), queue-register mutations and redundant `QueueReady=1` while ready, ring overlaps, `QueueReady` cursor resets and bad values, TX socket backpressure (`EAGAIN`) + clean retry, empty/oversized RX drops, zero-length/oversized/chained/cyclic/ring-overlapping TX descriptors, malformed RX buffers, strict `[G_NET, G_NET + NET_LEN)` DMA aperture confinement, and 16-bit avail/used index wraparound handoff (`test_aperture_and_wrap`). `kvm_smp_net` ELF loader checks reject W+X, PA 0 alias, `filesz > memsz`, overlapping `PT_LOAD` segments, and truncated `PT_NOTE` payloads with specific diagnostics.
 - **Boot & kernel isolation.** Both guests boot with 1, 2 and 4 vCPUs (`apic=0,1,2,3 gs=ok,ok,ok,ok`) and pass repeated live 4-vCPU `prot` checks (`cr0_ts=1`, `smep=1`, `smap=1`, `wx=1`, `no_sce=1`, `nmi_ist=1`, `page0=unmapped`).
@@ -88,6 +88,7 @@ The wire client (`vmm_wire.h`) builds frames with an independent big-endian chec
 - **Shootdown.** `shoot 32` passes on 2 and 4 vCPUs: every revocation produces one fault per remote probe, no probe reads more than once after the acknowledgement, and `final_revoked=1` confirms the final shootdown stays unmapped and revoked.
 - **Network & stdout atomicity.** The three-phase wire suite (405 checks, including RFC 791 reserved IPv4 flag rejection) passes for both guests in both device modes with identical reply digests across all four runs, plus repeated stability checks in both `poll` (5x) and `notify` (3x) modes verifying line-buffered COM1 and locked `stdout` never interleave.
 - **Leaf edge parity.** A direct host probe runs the Alien-S blob and the C twin on the same inputs. It verifies `net_poll` with `budget <= 0`, including on a misaligned net region (both return 0 before any ring access and leave the region untouched), strict CRLF `HTTP/1.0`/`HTTP/1.1` version termination (rejecting `HTTP/1.`, `HTTP/1.9`, `HTTP/1.10`, `HTTP/1.1x`, `HTTP/1.01`, bare `HTTP/1.1`, `HTTP/1.1\n`, and `HTTP/1.1\r`), malformed framed RPC `op == 1` inputs (bad magic and short lengths 27, 6, and 0 bytes plus valid `op == 1` add replies), and a broadcast-MAC demux matrix (device MAC normal or `ff:ff:ff:ff:ff:ff` against unicast UDP, broadcast UDP and ARP frames), where both twins must leave byte-identical net regions.
+- **Negative security parity.** [`leaf_security_test.c`](../examples/alien_os/smp_net_x64/leaf_security_test.c) maps the Alien-S blob next to the C twin and drives both with the same hostile inputs; each group must return the expected values and leave byte-identical tables, rings and registers in both. It covers retired-object resurrection through `obj_init` and `obj_revoke_all` (epochs `-1`, `-5`, `INT64_MIN` and uninitialized `0`), `INT64_MAX` saturation to `-1` instead of wraparound, `cap_mint` at epoch `0` or `-1` and out-of-range slots and object ids, forged `cap_check` slots whose epoch is `-1` (matching the out-of-range sentinel), `0`, `-5` or `INT64_MIN`, missing rights (including required bits above 32), slot indices that would wrap when scaled, short and negative table, net region, scheduler table, trap frame, mailbox and page-table lengths, corrupted used rings (an index more than one ring ahead, out-of-range ids and lengths after a good frame, 16-bit index wraparound, `INT64_MAX` driver cursors and a full TX ring), doorbells with notification suppression on and off, device bring-up over plain memory (bad identity, missing features, zero, unaligned or negative ring bases, and queue addresses that wrap modulo 2^64), `csum_fold` edge sums, corrupted scheduler cursors and counters, mailbox sequence wrap and bounded shootdown waits, and 22 inputs that must trap in both twins (out-of-range or misaligned net and MMIO slices, oversized checksum windows, and out-of-range narrow register or field values); each runs in a child process whose `SIGILL` handler requires the faulting instruction to be a `ud2` inside that twin's own code, so a stray fault or an actual out-of-bounds access fails the check. A seeded differential fuzz then runs 200,000 capability operations with raw table corruption and 50,000 polls of mutated ARP, UDP echo, HTTP and RPC frames (with and without repaired checksums, starting just below the 16-bit ring wrap, with service capabilities revoked, forged and re-granted through each twin's own leaves) and requires identical results and memory after every step. Linked against the previous twin, the probe fails 24 checks (resurrection, wraparound, forged epochs, minting at epoch `0`, the signed run-counter test in `sched_enter`, and both fuzzers).
 - **COM1 long-line flush.** A scripted run emitting 130 blank lines (over 511 bytes of prompts) before `smp` verifies atomic chunk flushing with zero dropped characters.
 - **Bounds trap.** A checksum request over a truncated 64-byte slice stops in the Alien-S leaf with `#UD` (`rt_prim_oob`), and the kernel reports `(Alien-S bounds trap)`.
 - **`alien-ir-verify --strict-unpriv`.** **45/45 x86-64 AND 45/45 AArch64** SMP+Net leaves pass `alien-ir-verify --strict-unpriv` directly with zero known-limits or stubbing. The AArch64 MIR covers all 45 leaves of the same Typed Alien-S module through `xa-dump-air-a64-s-mir-to`. For the x86-64 bytes in the guest image, the emitter dumps the exact emitted per-leaf instruction lists, renaming only labels into the verifier's `xfn:` namespace and dropping the align32 padding before an entry label. CFG-exact CRF `cs -> r11` demotion in [`src/xa_be_x64_opts_a.aln`](../src/xa_be_x64_opts_a.aln) eliminated the final three frameless-`rbx`-save cases (`vnet_init`, `sched_fault`, `tlb_wait`) and unlocked tail-call emission in `sched_fault`. The test runs `build/alien-ir-verify --strict-unpriv --air-file` directly on both untouched dumps and requires exit 0 with `mir_fns == 45` on both targets. A missing `build/alien-compiler` or `build/alien-ir-verify` is a failure, not a skip.
@@ -152,6 +153,24 @@ taskset -c 16-19 build/alien-run --lib-dir lib bench/alien_os/run_smp_net_bench.
 
 **Alien-S beats GCC `-O3` on all 7 direct-call workloads**, with a **`0.933x` geomean** of the seven 31-round paired medians in the committed capture (`bench/alien_os/smp_net_results.json`). Ratios range from `0.861x` for 1472 B UDP echo to `0.987x` for ARP. The scheduler tick, 1472 B UDP echo, and HTTP/1.0 GET win all 31 paired rounds. In a separate uncommitted local verification run of standalone `leaf_bench` on AMD EPYC Genoa (31 rotated `ROUND`-aware rounds after adding `budget <= 0` and broadcast-MAC parity, RFC 791 reserved IPv4 flag rejection, and packed 64-bit ARP reply stores without modifying the GCC `-O3` baseline), Alien-S maintained **7/7 wins at `0.934x` geomean**.
 
+The committed capture predates the hardened C twin (section 7). Against the hardened twin, three uncommitted local 31-round rotated standalone runs pinned to CPU 24 (20,000 iterations per leaf, `ROUND` rotation and alternating arm order, byte-identical replies in every round) kept **7/7 Alien-S wins at `0.936x` geomean** (median of the three runs per leaf; the runs measured `0.9360x`, `0.9356x` and `0.9347x`). Three interleaved uncommitted runs of the previous twin on the same CPU measured `0.933x` (`0.9305x`, `0.9340x`, `0.9329x`). The Alien-S cycle counts did not move; the hardened C twin became slightly faster, mostly in `sched_tick` (71.29 to 69.64 cycles) and 1472 B UDP echo (583.3 to 573.0 cycles), so no win depends on a weaker comparator. The S1 capability leaves run only during `leaf_bench` setup, not on a timed path.
+
+<details>
+<summary>Paired Alien-S/C medians against the previous and the hardened C twin (uncommitted local runs: CPU 24, 31 rounds, median of 3 runs)</summary>
+
+| Leaf path | Previous twin | Hardened twin |
+|---|---:|---:|
+| `sched_tick` (7 runnable domains) | 0.905 | 0.930 |
+| UDP echo, 1472 B | 0.856 | 0.872 |
+| HTTP/1.0 GET | 0.879 | 0.889 |
+| UDP echo, 64 B | 0.991 | 0.986 |
+| RPC add | 0.982 | 0.982 |
+| ARP reply | 0.973 | 0.963 |
+| UDP echo, 64 B, 32 frames per poll | 0.953 | 0.937 |
+| **Geomean** | **0.933** | **0.936** |
+
+</details>
+
 <details>
 <summary>Full 7-workload direct-call leaf table</summary>
 
@@ -207,4 +226,4 @@ Key optimizations include shared hot-path changes, x86-64 leaf codegen improveme
 - The guest is a measurement and verification kernel, not a general OS. It has no interrupt-driven receive (the driver polls with `VIRTQ_AVAIL_F_NO_INTERRUPT`), no IOAPIC routing, a single 64-entry queue pair, no TCP and no IP fragmentation or reassembly. The HTTP/1.0 service runs over UDP datagrams, and the network service loop runs on the BSP in Ring 0 while the APs idle.
 - The VMM trusts its guest image and is meant for test and benchmark use. It validates every virtio ring and buffer address, but other guest state (for example COM1 output volume) is not rate limited.
 - Nested KVM hides some hardware behavior. The shootdown test checks the positive path: every remote probe faults on its next access after the acknowledgement. A negative control without `INVLPG` is not reported, because nested SVM flushes the L2 TLB on the transitions that deliver the IPI.
-- The shootdown's `cap_check` is the shared S1 leaf, which compares epochs but not the object's live state (`obj_revoke_all` clears that state only at epoch saturation). The C twin mirrors it exactly. The network path's `svc_cap_ok` checks both.
+- The shootdown's `cap_check` is the shared S1 leaf, which requires a positive epoch equal to the object's but does not read the object's live state (`obj_init` and `obj_revoke_all` clear that state only when they retire the entry to epoch `-1`, which no positive capability epoch can match). The C twin mirrors it exactly. The network path's `svc_cap_ok` checks both.
