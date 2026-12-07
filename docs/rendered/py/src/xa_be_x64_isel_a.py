@@ -3586,11 +3586,13 @@ def xa_be_x64_emit_nursery_win(ro, lmiss, last_cc, last_lbl, st):
     return xa_be_x64_emit([5, last_cc, last_lbl], __th_8)
 
 # Thread-local old-space half of the `rt_w1d_vec_writable` probe: jumps to `lno` unless no arena is active
-# (`gs:[65488] == 0`, `gs:[65496] == 0`), the sandbox mode `gs:[320]` is 0 and `gs:[40] <=u ro <u gs:[56]`, and falls
-# through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
+# (`gs:[65488] == 0`, `gs:[65496] == 0`), sandbox mode `gs:[320]` is 0 or 3 (`xa-try`), and `gs:[40] <=u ro <u gs:[56]`,
+# falling through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
 # local
 def xa_be_x64_emit_old_win(ro, lno, st):
-    __th_1 = st
+    lr = xa_be_x64_new_lbl(".Lsbo_", st)
+    lok = head(lr)
+    __th_1 = tail(lr)
     __th_2 = xa_be_x64_emit([70, 10, 65488], __th_1)
     __th_3 = xa_be_x64_emit([28, 10, 10], __th_2)
     __th_4 = xa_be_x64_emit([5, "ne", lno], __th_3)
@@ -3599,13 +3601,16 @@ def xa_be_x64_emit_old_win(ro, lno, st):
     __th_7 = xa_be_x64_emit([5, "ne", lno], __th_6)
     __th_8 = xa_be_x64_emit([70, 10, 320], __th_7)
     __th_9 = xa_be_x64_emit([28, 10, 10], __th_8)
-    __th_10 = xa_be_x64_emit([5, "ne", lno], __th_9)
-    __th_11 = xa_be_x64_emit([70, 10, 40], __th_10)
-    __th_12 = xa_be_x64_emit([22, ro, 10], __th_11)
-    __th_13 = xa_be_x64_emit([5, "b", lno], __th_12)
-    __th_14 = xa_be_x64_emit([70, 10, 56], __th_13)
+    __th_10 = xa_be_x64_emit([5, "e", lok], __th_9)
+    __th_11 = xa_be_x64_emit([10, 10, 3], __th_10)
+    __th_12 = xa_be_x64_emit([5, "ne", lno], __th_11)
+    __th_13 = xa_be_x64_emit([0, lok], __th_12)
+    __th_14 = xa_be_x64_emit([70, 10, 40], __th_13)
     __th_15 = xa_be_x64_emit([22, ro, 10], __th_14)
-    return xa_be_x64_emit([5, "ae", lno], __th_15)
+    __th_16 = xa_be_x64_emit([5, "b", lno], __th_15)
+    __th_17 = xa_be_x64_emit([70, 10, 56], __th_16)
+    __th_18 = xa_be_x64_emit([22, ro, 10], __th_17)
+    return xa_be_x64_emit([5, "ae", lno], __th_18)
 
 # Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.
 # Inline x86-64 fast path for `call.rt rt_w1d_in_nursery(obj) -> i64`: tests

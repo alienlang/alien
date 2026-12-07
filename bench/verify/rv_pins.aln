@@ -1,0 +1,195 @@
+;;; bench/verify/rv_pins.aln -- Whole-prefix model pin, marker & generated-region verifier for Wave 7
+;;; Pure (--caps none) sibling module imported by `bench/verify/run_verify.aln`.
+;;; Verifies:
+;;;   1. Exact Lean toolchain version match against `bench/verify/web/AlienWebWave7Safety.pins`.
+;;;   2. Zero explicit `#print axioms` commands anywhere in the file (synthetic audit only, §7.1).
+;;;   3. Exact marker structure (one BEGIN, one END, in order, nothing after END).
+;;;   4. Exact SHA-256 of the entire normalized non-generated prefix before `-- BEGIN GENERATED W7 VECTORS`.
+;;;   5. Strict generated-region line syntax (`theorem vec_<n> : <term> := by decide` only).
+;;;   6. Complete Wave 7 headline theorem manifest (W7-M1..W7-M4, 133 obligations).
+
+(module rv_pins
+  (import exp.str :as s)
+  (import exp.crypto :as crypto)
+  (import rv_w7_vectors :as w7v)
+  (export wave7-required-theorems
+          prefix-sha256
+          verify-wave7-pin
+          verify-wave7-all)
+
+  ;; Prefix every short theorem name with a namespace path prefix, keeping order.
+  (def- prefix-names (pre names)
+    (if (null names)
+      nil
+      (cons (cat pre (car names)) (prefix-names pre (cdr names)))))
+
+  ;; Complete Wave 7 headline theorem manifest for AlienWebWave7Safety.lean (W7-M1..W7-M4, §7.2).
+  (def wave7-required-theorems ()
+    (append
+      (prefix-names "AlienWebWave7Safety.BreachCompressionSoundness."
+        (list "legacy_sensitive_never_compressed" "floor_never_compressed" "tier2_requires_optin"
+              "never_policy_never_compresses" "unbound_route_never_compressed" "unaudited_route_never_compressed"
+              "extra_blocked_never_compressed" "html_only_under_public" "range_never_compressed"
+              "prefix_match_segment_boundary" "head_with_body_same_as_get" "head_bodyless_never_compressed"
+              "head_bodyless_no_generated_tag" "head_bodyless_tag_kept_iff_certified_never"
+              "head_bodyless_unverified_no_conditional" "cgen_scope" "vary_merge_no_dup" "vary_merge_no_drop"
+              "vary_star_canonical" "compressed_vary_covers_ae" "single_owner_evaluates" "cond_uses_selected_tag"
+              "inm_star_untagged_304" "weaken_tag_independent_of_outcome" "no_304_with_set_cookie"
+              "precondition_failed_keeps_cache_control_and_cookies" "conditional_outcome_never_encoded"
+              "decide_never_encodes" "compressed_coding_accepted" "identity_fallback_policy"
+              "token_count_gt1_rejected" "unknown_rejected_415" "empty_encoded_body_rejected"
+              "input_cap_checked_first" "ratio_cap_le_2_30" "identity_only_passes" "decoded_within_cap"
+              "compress_witness" "decode_witness"))
+      (append
+        (prefix-names "AlienWebWave7Safety.GcraRateLimitSoundness."
+          (list "invalid_inputs_rejected" "invalid_is_noop" "deny_is_noop" "tat_monotone"
+                "admit_iff_within_tau" "retry_after_positive" "reset_defined_on_both_branches"
+                "admitted_cost_bounded" "fresh_burst_exact" "params_in_range" "intermediates_in_range"
+                "hash_prefix_in_range" "idle_evict_lossless" "idle_eff_equiv" "table_inv_preserved"
+                "table_size_bounded" "partition_bounded" "tenant_cap_bounded" "reclaim_other_tenant_no_admit"
+                "live_resident_never_evicted" "spray_preserves_live_keys" "policies_isolated"
+                "decision_tat_dominates" "admitted_cost_bounded_any_residency" "shard_caps_sum_le"
+                "shard_partition_min_one" "tenant_shards_sum_le" "empty_peer_never_network_key"
+                "raw_hashed_disjoint" "rate_key_encode_injective" "rate_key_make_canonical" "gcra_witness"))
+        (append
+          (prefix-names "AlienWebWave7Safety.BoundedCacheEvictionSoundness."
+            (list "applyOp_preserves_inv" "reachable_inv" "resident_slot_sound" "namespace_records_exact"
+                  "retained_bounded" "entries_bounded" "ghosts_bounded" "ghost_skipped_when_unfit"
+                  "oversize_rejected" "bad_ttl_rejected" "invalid_clock_noop" "busy_preserves_invariants"
+                  "no_slot_implies_fits" "step_decreases_potential" "evict_terminates"
+                  "replace_raises_potential_le_5" "fallback_when_preferred_empty" "replace_never_self_evicts"
+                  "put_then_get_hit" "expired_never_hit" "key_encode_injective" "http_key_injective"
+                  "cacheKeyDecode_encode" "cacheKeyDecode_canonical"
+                  "tenant_isolation" "strong_compare_rejects_weak" "weak_compare_symmetric"
+                  "if_match_precedes_inm" "if_match_mismatch_412" "inm_match_get_304" "inm_match_unsafe_412"
+                  "inm_star_without_tag" "malformed_inm_unsafe_400" "write_plan_binds_observed"
+                  "no_header_no_precondition" "caller_pk_pins_tag_not_version" "seq_pk_absent_rejected"
+                  "seq_pk_absent_malformed_inm_400" "error_status_exact"
+                  "head_hit_requires_head_equivalent_to_get" "purged_never_hit" "ns_records_charged"
+                  "not_modified_keeps_validators_strips_body" "cache_witness"))
+          (prefix-names "AlienWebWave7Safety.OpenApiSecretExclusionSoundness."
+            (list "secret_not_in_api_fields" "secret_not_in_response_schema" "secret_not_in_request_schemas"
+                  "private_not_in_response_schema" "secret_not_in_generated"
+                  "audit_ok_no_secret_in_projections_and_extras" "audit_rejects_request_schema_as_response"
+                  "generated_and_case_collisions_rejected" "op_ids_unique" "security_matches_auth_mode"
+                  "bearer_never_public" "unsafe_session_never_public" "public_only_safe_allowlisted"
+                  "unsafe_json_session_ops_require_csrf_header" "resp_shape_preserved"
+                  "shape_media_status_consistent" "build_ok_implies_validate_ok" "openapi_witness"))))))
+
+  ;; Compute the canonical SHA-256 hex digest of the normalized non-generated prefix of a Wave 7 Lean file.
+  (def prefix-sha256 ((raw str))
+    (let ((ex (w7v/extract-w7-region raw)))
+      (if (not (eq (car ex) 'ok))
+        ex
+        (cons 'ok (crypto/sha256-hex (at (cdr ex) 0))))))
+
+  ;; Lookup one `(key val)` pair inside a `(w7-pin ...)` association list.
+  (def- pin-field (pairs key)
+    (cond
+      ((null pairs) nil)
+      ((and (pairp (car pairs)) (fx= (length (car pairs)) 2) (eq (car (car pairs)) key) (stringp (car (cdr (car pairs)))))
+       (car (cdr (car pairs))))
+      (t (pin-field (cdr pairs) key))))
+
+  ;; Parse `AlienWebWave7Safety.pins`, returning ('ok . #(lean-ver prefix-sha)) or ('err . msg).
+  (def- parse-pins-file ((pins-text str))
+    (let ((pr (try-parse-lisp pins-text)))
+      (if (not (eq (at pr 0) 'ok))
+        (cons 'err (cat "failed to parse AlienWebWave7Safety.pins: " (at pr 1)))
+        (let ((forms (at pr 1)))
+          (if (not (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'w7-pin)))
+            (cons 'err "AlienWebWave7Safety.pins must contain a single (w7-pin ...) form")
+            (let* ((fields (cdr (car forms)))
+                   (lver (pin-field fields 'lean-version))
+                   (psha (pin-field fields 'prefix-sha256)))
+              (cond
+                ((or (null lver) (fx= (len lver) 0))
+                 (cons 'err "AlienWebWave7Safety.pins missing lean-version"))
+                ((or (null psha) (not (fx= (len psha) 64)))
+                 (cons 'err "AlienWebWave7Safety.pins missing 64-hex prefix-sha256"))
+                (t (cons 'ok (vec lver psha))))))))))
+
+  ;; Return t iff s[i..end) consists solely of ASCII decimal digits '0'..'9'.
+  (def- all-digits-p ((s str) (i i64) (ed i64)) -> bool
+    (cond
+      ((fx>= i ed) t)
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (all-digits-p s (fx+ i 1) ed))
+      (t nil)))
+
+  ;; Return t iff any line (after trimming leading horizontal space) begins with `#print axioms`.
+  (def- has-explicit-print-axioms-loop (lines)
+    (cond
+      ((null lines) nil)
+      ((s/starts-with (s/trim (car lines)) "#print axioms") t)
+      (t (has-explicit-print-axioms-loop (cdr lines)))))
+
+  ;; Check whether a generated line contains any forbidden keyword or command token.
+  (def- line-has-forbidden-p ((line str) (bad (list str))) -> (? str)
+    (cond
+      ((null bad) nil)
+      ((fx>= (string-find line (car bad) 0) 0) (car bad))
+      (t (line-has-forbidden-p line (cdr bad)))))
+
+  ;; Validate one non-blank, non-comment line of the generated W7 vector region:
+  ;; must match `theorem vec_<digits> : <term> := by decide` with zero escape hatches.
+  (def- check-vector-line ((line str))
+    (let ((tr (s/trim line)))
+      (cond
+        ((or (fx= (len tr) 0) (s/starts-with tr "--")) (cons 'ok nil))
+        ((not (s/starts-with line "theorem vec_"))
+         (cons 'err (cat "generated region line must start with 'theorem vec_': " line)))
+        ((not (s/ends-with line " := by decide"))
+         (cons 'err (cat "generated region line must end with ' := by decide': " line)))
+        (t
+         (let ((col (string-find line " : " 12)))
+           (cond
+             ((or (fx<= col 12) (not (all-digits-p line 12 col)))
+              (cons 'err (cat "generated region line has invalid theorem vec_<n> header: " line)))
+             (t
+              (let ((hit (line-has-forbidden-p line
+                           (list "#print" "#eval" "sorry" "admit" "axiom" "native_decide"
+                                 "instance" "set_option" "attribute" "open " "namespace "
+                                 "macro" "notation" "end "))))
+                (if (not (null hit))
+                  (cons 'err (cat "forbidden token '" hit "' in generated W7 vector region"))
+                  (cons 'ok nil))))))))))
+
+  ;; Validate every line of the generated W7 vector region.
+  (def- check-vector-lines-loop (lines)
+    (if (null lines)
+      (cons 'ok nil)
+      (let ((r (check-vector-line (car lines))))
+        (if (eq (car r) 'ok) (check-vector-lines-loop (cdr lines)) r))))
+
+  ;; Verify AlienWebWave7Safety.lean against its whole-prefix SHA-256 pin, toolchain version,
+  ;; zero explicit `#print axioms`, marker integrity, and generated-region syntax (§7.1).
+  (def verify-wave7-pin ((raw str) (pins-text str) (lean-ver-line str))
+    (let ((pr (parse-pins-file pins-text)))
+      (if (not (eq (car pr) 'ok))
+        pr
+        (let* ((want-ver (at (cdr pr) 0))
+               (want-sha (at (cdr pr) 1))
+               (norm (w7v/normalize-lf raw))
+               (lines (s/split-lines norm)))
+          (cond
+            ((not (string-eq-at lean-ver-line 0 (cat "Lean (version " want-ver ",")))
+             (cons 'err (cat "Lean toolchain mismatch: expected version " want-ver ", got '" lean-ver-line "'")))
+            ((has-explicit-print-axioms-loop lines)
+             (cons 'err "AlienWebWave7Safety.lean must contain zero explicit '#print axioms' commands (synthetic audit only)"))
+            (t
+             (let ((ex (w7v/extract-w7-region raw)))
+               (if (not (eq (car ex) 'ok))
+                 ex
+                 (let* ((prefix (at (cdr ex) 0))
+                        (body (at (cdr ex) 1))
+                        (got-sha (crypto/sha256-hex prefix)))
+                   (cond
+                     ((not (equal got-sha want-sha))
+                      (cons 'err (cat "AlienWebWave7Safety.lean prefix SHA-256 mismatch: expected " want-sha
+                                      ", got " got-sha " (update bench/verify/web/AlienWebWave7Safety.pins in a reviewed diff)")))
+                     (t (check-vector-lines-loop (s/split-lines body)))))))))))))
+
+  ;; Run both the whole-prefix pin/syntax audit and the exact regenerated vector byte check on one snapshot.
+  (def verify-wave7-all ((raw str) (pins-text str) (vecs-text str) (lean-ver-line str))
+    (let ((pr (verify-wave7-pin raw pins-text lean-ver-line)))
+      (if (eq (car pr) 'ok) (w7v/check-w7-vectors-region raw vecs-text) pr))))

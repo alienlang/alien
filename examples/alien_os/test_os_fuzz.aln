@@ -239,10 +239,44 @@
          (bad-src (put m2 "ipc" (vec bad-e0b bad-e1))))
     (need (not (wire/os-valid-snapshot-p bad-src)) "bad-src" "last IPC src mismatch with prev_owner accepted")))
 
+;; UTF-8 continuation count implied by a lead byte, or -1 for a stray continuation or invalid byte.
+(def- utf8-tail ((b i64)) -> i64
+  (cond ((fx< b 128) 0) ((fx< b 192) -1) ((fx< b 224) 1) ((fx< b 240) 2) ((fx< b 248) 3) (t -1)))
+
+;; True when `n` bytes starting at `i` are all UTF-8 continuation bytes.
+(def- utf8-conts-p ((s str) (i i64) (n i64)) -> bool
+  (or (fx= n 0) (and (fx= (fxand (byte s i) 192) 128) (utf8-conts-p s (fx+ i 1) (fx- n 1)))))
+
+;; True when `s` from byte `i` is well-formed UTF-8 that never ends inside a multibyte sequence.
+(def- utf8-ok-p ((s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (let ((k (utf8-tail (byte s i))))
+        (and (fx>= k 0) (fx< (fx+ i k) (len s)) (utf8-conts-p s (fx+ i 1) k)
+             (utf8-ok-p s (fx+ (fx+ i 1) k))))))
+
+;; `n` copies of `x` appended to `acc`.
+(def- repeat-str ((x str) (n i64) (acc str)) -> str
+  (if (fx= n 0) acc (repeat-str x (fx- n 1) (cat acc x))))
+
+;; Denied grants audit their untrusted slot argument: with 1- to 4-byte characters at every byte alignment of the
+;; 256-byte cut, each truncated line stays within 256 bytes, well-formed UTF-8, and a valid wire snapshot.
+(def- audit-utf8-checks ((st (map str any)) (chars (list str)) (pad i64) (n i64)) -> i64
+  (cond ((null chars) n)
+        ((fx= pad 4) (audit-utf8-checks st (cdr chars) 0 n))
+        (t (let* ((cid (cat (repeat-str "a" pad "") (repeat-str (car chars) 120 "")))
+                  (tag (cat "utf8 audit width=" (str (len (car chars))) " pad=" (str pad)))
+                  (r (step st (cat "grant " cid " sandbox 1") 0 "GRANT DENIED" tag))
+                  (au (get r "audit")) (line (at au (fx- (len au) 1))))
+             (need (and (fx<= (len line) 256) (fx>= (len line) 253) (utf8-ok-p line 0)) tag "audit line split a UTF-8 sequence")
+             (need (equal (get r "caps") (get st "caps")) tag "denied grant changed the slot table")
+             (audit-utf8-checks st chars (fx+ pad 1) (fx+ n 1))))))
+
 ;; Run the pure properties and print seed and transition totals for reproducibility.
 (def xa-cli-main () -> i64 !io
   (fixed-transitions)
   (snapshot-roundtrip-checks)
-  (let ((last (campaigns 40 234217)))
-    (print (cat "[PASS] AlienOS properties: 2560 seeded commands, 42 fixed transitions (24 ring-wrap hops); seed=234217 final=" (str last))))
+  (let ((last (campaigns 40 234217))
+        (nu (audit-utf8-checks (k/os-boot) (list "a" "é" "€" "𝄞") 0 0)))
+    (print (cat "[PASS] AlienOS properties: 2560 seeded commands, 42 fixed transitions (24 ring-wrap hops), "
+                (str nu) " multibyte audit truncations; seed=234217 final=" (str last))))
   0)

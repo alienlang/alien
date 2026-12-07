@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 14 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 16 fns, 0 structs | 0 effectful]
 package acr_raft_wire
 
 // Alien semantics helpers used below
@@ -59,7 +59,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_raft_wire
 
-// export: packedappend, pack-append, packed-from, packed-to, packed-term, packed-ok, packed-match, packed-round, tick-ms, max-batch, compact-threshold, min-election-ticks, node-group, chaos-hit, fill-groups-ids
+// export: packedappend, pack-append, packed-from, packed-to, packed-term, packed-ok, packed-match, packed-round, tick-ms, max-batch, compact-threshold, min-election-ticks, min-election-ticks-for, election-stagger-for, node-group, chaos-hit, fill-groups-ids
 
 // Two immediate fixnums use ACR's inline pair transport without a wire encode or decode.
 type PackedAppend = struct{ Head int64; Tail int64 }
@@ -131,6 +131,25 @@ func compactThreshold() int64 {
 // Minimum election timeout in ticks (Ongaro §4.2.3 leader-lease guard against disrupted/removed servers).
 func minElectionTicks() int64 {
 	return 6
+}
+
+// Disk-backed persistent replicas need wider election timeouts (250 ms) and stagger (100 ms) so
+// multi-fsync meta/WAL writes do not trigger spurious step-downs or even-quorum split-vote livelocks.
+func minElectionTicksFor(hasStore bool) int64 {
+	if alTruthy(hasStore) {
+		return 10
+	} else {
+		return 6
+	}
+}
+
+// Per-slot election stagger in ticks (100 ms persistent so meta fsync beats the next voter, 50 ms in-memory).
+func electionStaggerFor(hasStore bool) int64 {
+	if alTruthy(hasStore) {
+		return 4
+	} else {
+		return 2
+	}
 }
 
 // Return the partition label of one node id (default 0).

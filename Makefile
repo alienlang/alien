@@ -95,7 +95,7 @@ LEAN_MODULES := $(T9C_MODULES) $(LEAN_MODULES)
 # alien-fmt source shards, in concatenation order: core/parser/analysis/flattening, macro folding, span-reindenting
 # emitter, macro discovery, self-test suite, then the tools/xa_fmt.aln CLI driver.
 FMT_MODULES := $(addprefix tools/fmt/xa_fmt_,core.aln fold.aln emit.aln discover.aln t15.aln t18.aln t18b.aln selftest.aln) tools/xa_fmt.aln
-IR_VERIFY_MODULES := tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln ct_air.aln ct.aln ct_a64.aln ct_leaf.aln ct_leaf_a64.aln tests_neg_a.aln tests_neg_b.aln tests_policy.aln tests_a64.aln selftest.aln) tools/xa_ir_verify.aln
+IR_VERIFY_MODULES := tools/ir_verify/xa_irv_core.aln tools/ir_verify/xa_ir_verify_r2_03.aln $(addprefix tools/ir_verify/xa_irv_,dataflow.aln encoder.aln air.aln mir.aln mir_step.aln mir_policy.aln mir_interproc.aln a64.aln ct_air.aln ct.aln ct_a64.aln ct_leaf.aln ct_leaf_a64.aln tests_neg_a.aln tests_neg_b.aln tests_policy.aln tests_a64.aln elf_bind.aln tests_sip.aln selftest.aln) tools/xa_ir_verify.aln
 # alien CLI source shards, in concatenation order: core/parsing, daemon/JIT, compile/eval-fast, import/macro bundler,
 # verification/pruner/streams, then the tools/xa_cli.aln driver.
 CLI_MODULES := $(addprefix tools/alien_cli/xa_cli_,core.aln daemon_jit.aln compile.aln bundle.aln verify.aln) tools/xa_cli.aln
@@ -767,6 +767,7 @@ deps: build/alien-runner
 # (the Lean self-test always runs; its live-kernel checks print [SKIP] when lean is missing)
 # deps preflight runs inside alien-runner after `all` (no `make -j` race between deps and all)
 test: all
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w7-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" CC="$(CC)" MAKE="$(MAKE)" build/alien-runner test
 
 # Opt-in multi-target smoke gate. Each script reports missing optional host tools as SKIP.
@@ -782,6 +783,7 @@ test-mt: build/alien-compiler build/alien build/alien-run build/alien-link build
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p9_mt_a64_android_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p10_mt_apple_android_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/p12_wasm32_opt_w2_test.aln
 
 # Cold bootstrap includes an uncached byte-for-byte Stage-2/Stage-3 Mach-O object comparison.
 .PHONY: test-darwin-full
@@ -809,6 +811,7 @@ test-mt: build/alien-compiler build/alien build/alien-run build/alien-eval
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p10_a64_codegen_w2_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p10_mt_apple_android_ml_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 120 build/alien-run --lib-dir lib tests/multi_target/p12_wasm32_opt_w2_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/multi_target/acr_lib_mobile_test.aln
 endif
 
@@ -881,12 +884,12 @@ test-acr: build/alien-compiler build/alien build/alien-run
 # Verify all Lean 4 formal proofs for ACR runtime protocols, Raft safety, and CRDT convergence (0 sorry/axiom)
 # `run_verify.aln --verify-acr-file` runs the static proof gate on each ACR proof file (forbidden tokens,
 # import/attribute/set_option allowlists, no macros), then `lean -DwarningAsError=true`, which must exit 0.
-# Every public theorem across all 14 files is axiom-audited with `#print axioms` (inline or appended by the gate),
+# Every public theorem across all 15 files is axiom-audited with `#print axioms` (inline or appended by the gate),
 # and Lean must print exactly those axiom reports, with only propext/Classical.choice/Quot.sound and no other line.
 verify-acr: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in A64PreemptSafe AcrProtocols CrdtSec DirectHandoff DirtyIoOffloadSafety GcSemiSpaceSafety PreemptSafe QuicH2Safety RaftSafety RaftWalMembershipSafety SessionSafety SlabDetachment UringPbufSafety UringSendZcSafety; do \
+	for req in A64PreemptSafe AcrProtocols CrdtSec DirectHandoff DirtyIoOffloadSafety GcSemiSpaceSafety PreemptSafe QuicH2Safety RaftSafety RaftWalMembershipSafety SessionSafety SlabDetachment TemplateDeltaLaneSafety UringPbufSafety UringSendZcSafety; do \
 		[ -f "bench/verify/acr/$$req.lean" ] || { echo "ERROR: missing bench/verify/acr/$$req.lean" >&2; exit 1; }; \
 	done; \
 	found=0; \
@@ -932,6 +935,18 @@ verify-wave6: build/alien-compiler build/alien build/alien-run
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
 	[ -f bench/verify/web/AlienWebWave6Safety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebWave6Safety.lean" >&2; exit 1; }; \
 	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave6Safety.lean
+
+# Verify the four Init-only AlienWeb + AlienMVC Wave 7 safety models (W7-M1..W7-M4, docs/ALIEN-WEB-WAVE7-DESIGN.md
+# §7) with the same proof gate plus whole-prefix SHA-256 pinning (AlienWebWave7Safety.pins), exact regenerated vector
+# bytes against tests/web/w7_vectors.sexp, the Wave 7 headline-obligation manifest, synthetic `#print axioms` audit of
+# every public theorem (including every `vec_<n>`), and `lean -DwarningAsError=true`. FAILS, exit 1, if lean is missing.
+verify-wave7: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
+	[ -f bench/verify/web/AlienWebWave7Safety.lean ] || { echo "ERROR: missing bench/verify/web/AlienWebWave7Safety.lean" >&2; exit 1; }; \
+	[ -f bench/verify/web/AlienWebWave7Safety.pins ] || { echo "ERROR: missing bench/verify/web/AlienWebWave7Safety.pins" >&2; exit 1; }; \
+	[ -f tests/web/w7_vectors.sexp ] || { echo "ERROR: missing tests/web/w7_vectors.sexp" >&2; exit 1; }; \
+	./bench/verify/run_verify.aln --verify-acr-file bench/verify/web/AlienWebWave7Safety.lean
 
 # Verify the AlienOS Layer-0 microkernel Lean 4 formal proofs in bench/verify/os/ (Init-only, 0 sorry,
 # 0 custom axioms, 100% #print axioms audited) and the pure-Alien --verify extraction of os_spec_extract.aln.
@@ -1050,7 +1065,7 @@ verify-ml: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib tests/ml/m13_lean_ml_proofs_test.aln --require-lean
 
 # Run Lean 4 formal verifiability benchmark (FAILS, exit 1, if lean is missing: the proof stages are the point of this target; pure Alien harness, zero python3)
-verify: all verify-acr verify-ml verify-crypto-lean verify-crypto verify-mvc verify-wave6
+verify: all verify-acr verify-ml verify-crypto-lean verify-crypto verify-mvc verify-wave6 verify-wave7
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner deps
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" UPDATE_BENCH_DOCS=0 ./bench/verify/run_verify.aln
 	@if [ "$${UPDATE_BENCH_DOCS:-1}" = "1" ]; then $(MAKE) update-bench-docs; fi

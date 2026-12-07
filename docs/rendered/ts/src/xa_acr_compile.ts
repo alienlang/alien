@@ -813,7 +813,7 @@ function xaAcrCompileUserForms(forms: unknown, o2P: unknown, preemptP: unknown, 
     const dataNorm = nth(1n, shaken);
     const mergedSigs = xaAcrMergeMap(optSigs, nth(2n, stockRaw));
     const mergedLbls = xaAcrMergeMap(optLbls, nth(3n, stockRaw));
-    const optFns0 = xaAirRtLowerRoutines(optRforms, "x86-64", mergedSigs);
+    const optFns0 = xaAirRtLowerRoutines(optRforms, nth(3n, shaken), mergedSigs);
     const optFns = xaAirLFixEffectsOpts(optFns0, true);
     const _asmOk = xaAcrCCheckAsmCalls(optFns, xaAcrManAsmRoots(man));
     const optLmod = xaAirMkMod(xaAcrManName(man), optData, optFns, ["privileged"]);
@@ -832,7 +832,8 @@ function xaAcrCompileUserForms(forms: unknown, o2P: unknown, preemptP: unknown, 
       const opr = xaAcrCCompileOptFns(optFns, optData, mergedLbls, optDm, cmod0d, sst2);
       const cmodOpt = xaCmodUpd(head(opr), _code, null);
       const sstOpt0 = tail(opr);
-      const sstOpt = ((asmNorm === null) ? sstOpt0 : xaStreamAddIr(asmNorm, 4194304n, sstOpt0));
+      const asmLive = xaAcrShakeAsm(asmNorm, 0n, shaken);
+      const sstOpt = ((asmLive === null) ? sstOpt0 : xaStreamAddIr(asmLive, 4194304n, sstOpt0));
       const fSp = xaAirSplitTopFn(userLfuncs, topFn, xaCmodXcmfuns(cmodOpt), null, null);
       const fpr = xaAcrCCompileUserFns(head(fSp), xaAirModData(lmod1), fnLblMap, dataMap, cmodOpt, o2P, preemptP, sstOpt, 0n);
       const cmod1 = xaCmodUpd(nth(0n, fpr), _code, null);

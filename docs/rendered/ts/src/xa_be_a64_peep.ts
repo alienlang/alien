@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 45 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 46 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -74,9 +74,37 @@ export function xaBeA64ImmFBits(a1: unknown): unknown {
   }
 }
 
+/** Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 8B `xba_dfk_` pool entry matching `bits`. */
+// local
+function xaBeA64FindF64PoolLbl(xs: unknown, bits: unknown, lim: unknown): unknown {
+  if (((xs === null) || (lim <= 0n))) {
+    return null;
+  } else {
+    const d0 = head(xs);
+    const r1 = tail(xs);
+    if ((pairp(d0) &&
+      al_eq(head(d0), 46n) &&
+      al_equal(head(tail(d0)), bits) &&
+      pairp(r1) &&
+      pairp(head(r1)) &&
+      al_eq(head(head(r1)), 0n) &&
+      stringp(head(tail(head(r1)))) &&
+      al_truthy((() => {
+        const p = stringFind(head(tail(head(r1))), "xba_dfk_", 0n);
+        return (numberp(p) && al_bool((p >= 0n)));
+      })()) &&
+      pairp(tail(r1)) &&
+      al_equal(head(tail(r1)), [50n]))) {
+      return head(tail(head(r1)));
+    } else {
+      return xaBeA64FindF64PoolLbl(r1, bits, al_wrap((lim - 1n)));
+    }
+  }
+}
+
 /**
- * Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a data-pool
- * `adrp`+`add`+`ldr d` through GPR `tmp` when the move-wide form needs >= 3 insns, else move-wide into `tmp` + `fmov`.
+ * Materialize f64 bits into FPR `freg` with the shortest sequence: `movi` for +0.0, one `fmov #imm8`, a deduplicated
+ * data-pool `adrp`+`add`+`ldr d` through GPR `tmp` when move-wide needs >= 3 insns, else move-wide + `fmov`.
  */
 export function xaBeA64EmitF64BitsFpr(bits: unknown, freg: unknown, tmp: unknown, st: unknown): unknown {
   const imm8 = xaBeA64FmovImm8(bits);
@@ -85,18 +113,25 @@ export function xaBeA64EmitF64BitsFpr(bits: unknown, freg: unknown, tmp: unknown
   } else if ((imm8 >= 0n)) {
     return xaBeA64Emit([sym("fmov-di"), freg, imm8], st);
   } else if ((xaListLen(xaBeA64EmitImm64Onto(tmp, bits, null)) >= 3n)) {
-    const lp = xaBeA64NewDataLbl("xba_dfk_", st);
-    const lbl = head(lp);
-    const st1 = tail(lp);
-    const cm1 = (() => {
-      const __th_1 = nth(2n, st1);
-      const __th_2 = xaCmodEmitData([50n], __th_1);
-      const __th_3 = xaCmodEmitData([0n, lbl], __th_2);
-      return xaCmodEmitData([46n, bits], __th_3);
-    })();
-    const __th_1 = [nth(0n, st1), nth(1n, st1), cm1];
-    const __th_2 = xaBeA64Emit([sym("adr-lbl"), tmp, lbl], __th_1);
-    return xaBeA64EmitLoadOff(sym("d"), freg, tmp, 0n, 17n, __th_2);
+    const hit = xaBeA64FindF64PoolLbl(xaCmodXcmdata(nth(2n, st)), bits, 512n);
+    if ((!(hit === null))) {
+      const __th_1 = st;
+      const __th_2 = xaBeA64Emit([sym("adr-lbl"), tmp, hit], __th_1);
+      return xaBeA64EmitLoadOff(sym("d"), freg, tmp, 0n, 17n, __th_2);
+    } else {
+      const lp = xaBeA64NewDataLbl("xba_dfk_", st);
+      const lbl = head(lp);
+      const st1 = tail(lp);
+      const cm1 = (() => {
+        const __th_1 = nth(2n, st1);
+        const __th_2 = xaCmodEmitData([50n], __th_1);
+        const __th_3 = xaCmodEmitData([0n, lbl], __th_2);
+        return xaCmodEmitData([46n, bits], __th_3);
+      })();
+      const __th_1 = [nth(0n, st1), nth(1n, st1), cm1];
+      const __th_2 = xaBeA64Emit([sym("adr-lbl"), tmp, lbl], __th_1);
+      return xaBeA64EmitLoadOff(sym("d"), freg, tmp, 0n, 17n, __th_2);
+    }
   } else {
     const __th_1 = st;
     const __th_2 = xaBeA64EmitImm64(tmp, bits, __th_1);

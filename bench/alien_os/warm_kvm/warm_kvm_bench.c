@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/kvm.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <spawn.h>
@@ -318,9 +319,13 @@ typedef struct {
     uint32_t io_exits_to_ps;
     uint32_t total_io_exits;
     uint32_t mmio_exits;
+    uint32_t idle_lsr_polls;
 } Com1;
 
+#define WARM_LSR_POLL_LIMIT 64u
+
 static void com1_queue_rx(Com1 *u, const char *s, size_t n) {
+    if (n > sizeof u->rx_buf) abort();
     u->rx_head = 0u;
     u->rx_tail = n;
     memcpy(u->rx_buf, s, n);
@@ -382,6 +387,7 @@ static int com1_advance(Com1 *u) {
     }
     u->cap_len = 0u;
     u->cap_buf[0] = '\0';
+    u->idle_lsr_polls = 0u;
     return 0;
 }
 
@@ -416,6 +422,7 @@ static int com1_handle_io(Com1 *u, uint16_t port, uint8_t dir, uint8_t size, uin
     ++u->total_io_exits;
 
     if (dir == KVM_EXIT_IO_OUT) {
+        u->idle_lsr_polls = 0u;
         if (reg == 0u && !dlab && (size == 1u || size == 2u || size == 4u)) {
             size_t n = (size_t)count * size;
             for (size_t i = 0; i < n; ++i) {
@@ -460,7 +467,18 @@ static int com1_handle_io(Com1 *u, uint16_t port, uint8_t dir, uint8_t size, uin
         case 2u: val = (u->fcr & 1u) ? 0xc1u : 0x01u; break;
         case 3u: val = u->lcr; break;
         case 4u: val = u->mcr; break;
-        case 5u: val = (u->rx_head < u->rx_tail) ? 0x61u : 0x60u; break;
+        case 5u:
+            if (u->rx_head < u->rx_tail) {
+                u->idle_lsr_polls = 0u;
+                val = 0x61u;
+            } else {
+                val = 0x60u;
+                if (++u->idle_lsr_polls >= WARM_LSR_POLL_LIMIT) {
+                    fprintf(stderr, "warm_kvm_bench: guest stalled polling COM1 LSR in stage %d\n", (int)u->stage);
+                    return -1;
+                }
+            }
+            break;
         case 6u: val = 0xb0u; break;
         case 7u: val = u->scr; break;
         default: break;
@@ -679,7 +697,8 @@ static int vm_create(KvmVm *vm, const ElfImage *elf, const char *disk_path, int 
 
     vm->rw_start = elf->rw_start;
     vm->rw_end = elf->rw_end;
-    if (slot_mode == 2 && vm->rw_start > 0u && vm->rw_end > vm->rw_start && vm->rw_end < GUEST_RAM_SIZE) {
+    if (slot_mode == 2 && elf->rw_segments == 1u &&
+        vm->rw_start > 0u && vm->rw_end > vm->rw_start && vm->rw_end < GUEST_RAM_SIZE) {
         struct kvm_userspace_memory_region r0 = {
             .slot = 0u, .flags = 0u,
             .guest_phys_addr = vm->rw_start, .memory_size = vm->rw_end - vm->rw_start,
@@ -771,6 +790,11 @@ static void snapshot_hash_vcpu(const VmSnapshot *s, uint8_t out[32]) {
     sha256_init(&ctx);
     sha256_update(&ctx, &s->cpu.regs, sizeof s->cpu.regs);
     sha256_update(&ctx, &s->cpu.sregs, sizeof s->cpu.sregs);
+    sha256_update(&ctx, &s->cpu.events, sizeof s->cpu.events);
+    sha256_update(&ctx, &s->cpu.debug, sizeof s->cpu.debug);
+    sha256_update(&ctx, &s->cpu.xcrs, sizeof s->cpu.xcrs);
+    sha256_update(&ctx, &s->cpu.mp, sizeof s->cpu.mp);
+    if (s->cpu.xsave && s->cpu.xsave_size > 0u) sha256_update(&ctx, s->cpu.xsave, s->cpu.xsave_size);
     for (uint32_t i = 0; i < s->cpu.msrs.nmsrs; ++i) {
         sha256_update(&ctx, &s->cpu.msrs.entries[i].index, sizeof(uint32_t));
         sha256_update(&ctx, &s->cpu.msrs.entries[i].data, sizeof(uint64_t));
@@ -787,9 +811,9 @@ static void snapshot_hash_vcpu(const VmSnapshot *s, uint8_t out[32]) {
 }
 
 /* Capture full VM + vCPU snapshot. Strictly GET-ONLY on MSRs (zero KVM_SET_MSRS during capture). */
-static int snapshot_capture(KvmVm *vm, const WarmMsrs *plan, VmSnapshot *s) {
+static int snapshot_capture(KvmVm *vm, const WarmMsrs *plan, int allow_tsc_direct, VmSnapshot *s) {
     memset(s, 0, sizeof *s);
-    if (vm_drain_pending_io(vm) != 0 || warm_cpu_capture(vm, &s->cpu, plan) != 0) return -1;
+    if (vm_drain_pending_io(vm) != 0 || warm_cpu_capture(vm, &s->cpu, plan, allow_tsc_direct) != 0) return -1;
 
     s->vblk = vm->vblk;
     s->lcr = vm->com1.lcr; s->ier = vm->com1.ier; s->fcr = vm->com1.fcr;
@@ -821,12 +845,15 @@ static int snapshot_capture(KvmVm *vm, const WarmMsrs *plan, VmSnapshot *s) {
 }
 
 static int snapshot_restore_vcpu(KvmVm *vm, const VmSnapshot *s) {
-    /* Invalidate cached guest translations even if tenant and checkpoint share CR3. */
-    if (ioctl(vm->vcpu_fd, KVM_SET_SREGS, &vm->flat_sregs) != 0 ||
-        warm_cpu_restore(vm, &s->cpu, &vm->tsc_start_ns) != 0) return -1;
+    /* Invalidate cached guest translations (including all PCIDs) when replaying a paged checkpoint;
+     * a flat32 PVH checkpoint already sets CR0.PG=0/CR4=0 in warm_cpu_restore. */
+    if ((s->cpu.sregs.cr0 & (UINT64_C(1) << 31)) != 0u &&
+        ioctl(vm->vcpu_fd, KVM_SET_SREGS, &vm->flat_sregs) != 0) return -1;
+    if (warm_cpu_restore(vm, &s->cpu, &vm->tsc_start_ns) != 0) return -1;
     vm->vblk = s->vblk;
     vm->com1.lcr = s->lcr; vm->com1.ier = s->ier; vm->com1.fcr = s->fcr;
     vm->com1.mcr = s->mcr; vm->com1.scr = s->scr; vm->com1.dll = s->dll; vm->com1.dlm = s->dlm;
+    vm->com1.idle_lsr_polls = 0u;
     return 0;
 }
 
@@ -1100,7 +1127,15 @@ static int read_ready(int fd, uint64_t *out_t1) {
         got += (size_t)n;
     }
     *out_t1 = monotonic_ns();
-    return memcmp(buf, BENCH_READY_STR, BENCH_READY_LEN) == 0 ? 0 : -1;
+    if (memcmp(buf, BENCH_READY_STR, BENCH_READY_LEN) != 0) return -1;
+    struct pollfd pfd = {.fd = fd, .events = POLLIN | POLLHUP};
+    int prc;
+    do { prc = poll(&pfd, 1u, 5000); } while (prc < 0 && errno == EINTR);
+    if (prc <= 0) return -1;
+    char extra;
+    ssize_t tail;
+    do { tail = read(fd, &extra, 1u); } while (tail < 0 && errno == EINTR);
+    return tail == 0 ? 0 : -1;
 }
 
 static int run_spawn_argv(const char *exec_path, char *const argv_child[], uint64_t *out_ns) {
@@ -1110,7 +1145,12 @@ static int run_spawn_argv(const char *exec_path, char *const argv_child[], uint6
     if (pipe2(pfd, O_CLOEXEC) != 0) return -1;
     posix_spawn_file_actions_t fa;
     if (posix_spawn_file_actions_init(&fa) != 0) { close(pfd[0]); close(pfd[1]); return -1; }
-    int fa_err = posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO);
+    int fa_err = 0;
+    if (pfd[1] == STDOUT_FILENO) {
+        if (fcntl(pfd[1], F_SETFD, 0) != 0) fa_err = 1;
+    } else if (posix_spawn_file_actions_adddup2(&fa, pfd[1], STDOUT_FILENO) != 0) {
+        fa_err = 1;
+    }
     pid_t pid = -1;
     int sp = fa_err ? -1 : posix_spawn(&pid, exec_path, &fa, NULL, argv_child, envp_child);
     close(pfd[1]);
@@ -1119,6 +1159,7 @@ static int run_spawn_argv(const char *exec_path, char *const argv_child[], uint6
     int rok = read_ready(pfd[0], &t1);
     close(pfd[0]);
     posix_spawn_file_actions_destroy(&fa);
+    if (rok != 0) (void)kill(pid, SIGKILL);
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (rok != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return -1;
@@ -1146,8 +1187,13 @@ static int run_fork_exec(const char *baseline, uint64_t *out_ns) {
     pid_t pid = fork();
     if (pid < 0) { close(pfd[0]); close(pfd[1]); return -1; }
     if (pid == 0) {
-        if (dup2(pfd[1], STDOUT_FILENO) < 0) _exit(126);
-        close(pfd[0]); close(pfd[1]);
+        if (pfd[1] == STDOUT_FILENO) {
+            if (fcntl(STDOUT_FILENO, F_SETFD, 0) != 0) _exit(126);
+        } else {
+            if (dup2(pfd[1], STDOUT_FILENO) < 0) _exit(126);
+            close(pfd[1]);
+        }
+        if (pfd[0] != STDOUT_FILENO) close(pfd[0]);
         execve(baseline, argv_c, envp_c);
         _exit(127);
     }
@@ -1155,6 +1201,7 @@ static int run_fork_exec(const char *baseline, uint64_t *out_ns) {
     uint64_t t1 = 0;
     int rok = read_ready(pfd[0], &t1);
     close(pfd[0]);
+    if (rok != 0) (void)kill(pid, SIGKILL);
     int st = 0;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
     if (rok != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return -1;
@@ -1251,11 +1298,15 @@ static int report_aliases_input(const char *report, const char *input) {
     return stat(report, &a) == 0 && stat(input, &b) == 0 && a.st_dev == b.st_dev && a.st_ino == b.st_ino;
 }
 
-/* Publish only a complete report and never truncate an existing inode on the way. */
-static int finish_report(FILE *f, const char *tmp, const char *path) {
+/* Publish only a complete report and never truncate or replace an input inode on the way. */
+static int finish_report(FILE *f, const char *tmp, const char *path,
+                         const char *disk_path, const char *kernel_path, const char *baseline_path) {
     int good = !ferror(f);
     if (fclose(f) != 0) good = 0;
-    if (good && rename(tmp, path) == 0) return 0;
+    if (good && !report_aliases_input(path, disk_path) &&
+        !report_aliases_input(path, kernel_path) &&
+        !report_aliases_input(path, baseline_path) &&
+        rename(tmp, path) == 0) return 0;
     unlink(tmp);
     return -1;
 }
@@ -1355,7 +1406,7 @@ int main(int argc, char **argv) {
     {
         KvmVm vm;
         VmSnapshot snap;
-        if (vm_create(&vm, &elf, disk_path, 0) != 0 || snapshot_capture(&vm, &msr_plan, &snap) != 0) return 1;
+        if (vm_create(&vm, &elf, disk_path, 0) != 0 || snapshot_capture(&vm, &msr_plan, !fallback, &snap) != 0) return 1;
         full_ban.ok = full_ps.ok = 1;
         for (size_t r = 0; r < BENCH_WARMUP + BENCH_RUNS; ++r) {
             uint64_t t0 = monotonic_ns();
@@ -1377,7 +1428,7 @@ int main(int argc, char **argv) {
     {
         KvmVm vm;
         VmSnapshot snap;
-        if (vm_create(&vm, &elf, disk_path, 2) != 0 || snapshot_capture(&vm, &msr_plan, &snap) != 0) return 1;
+        if (vm_create(&vm, &elf, disk_path, 2) != 0 || snapshot_capture(&vm, &msr_plan, !fallback, &snap) != 0) return 1;
         pv_cpuid_masked_all &= vm.pv_cpuid_masked;
         disk_ro_all &= vm.disk_readonly_verified;
         sha256_hex(snap.clean_sha256, sha_pvh_hex);
@@ -1413,7 +1464,7 @@ int main(int argc, char **argv) {
         pv_cpuid_masked_all &= vm.pv_cpuid_masked;
         disk_ro_all &= vm.disk_readonly_verified;
         com1_init_stage(&vm.com1, ST_BANNER, 0, 0);
-        if (vm_run_until(&vm, 1) != 0 || snapshot_capture(&vm, &msr_plan, &snap) != 0) return 1;
+        if (vm_run_until(&vm, 1) != 0 || snapshot_capture(&vm, &msr_plan, !fallback, &snap) != 0) return 1;
         sha256_hex(snap.clean_sha256, sha_pre_hex);
         sha256_hex(snap.clean_vcpu_sha256, vcpu_pre_hex);
         dpre_ban.ok = dpre_ps.ok = 1;
@@ -1455,7 +1506,7 @@ int main(int argc, char **argv) {
         disk_ro_all &= vm.disk_readonly_verified;
         com1_init_stage(&vm.com1, ST_BANNER, 0, 0);
         vm.com1.stop_at_ready = 1;
-        if (vm_run_until(&vm, 0) != 0 || snapshot_capture(&vm, &msr_plan, &snap) != 0) return 1;
+        if (vm_run_until(&vm, 0) != 0 || snapshot_capture(&vm, &msr_plan, !fallback, &snap) != 0) return 1;
         sha256_hex(snap.clean_sha256, sha_rdy_hex);
         sha256_hex(snap.clean_vcpu_sha256, vcpu_rdy_hex);
         drdy_rst.ok = drdy_ps.ok = 1;
@@ -1527,15 +1578,15 @@ int main(int argc, char **argv) {
         if (*p == '"' || *p == '\\' || (unsigned char)*p < 0x20u) *p = '_';
     }
 
-    if (elf.rw_end < elf.rw_start || elf.rw_end > GUEST_RAM_SIZE) {
+    if (elf.rw_segments != 1u || elf.rw_end <= elf.rw_start || elf.rw_end > GUEST_RAM_SIZE) {
         fprintf(stderr, "warm_kvm_bench: invalid ELF RW bounds [%" PRIu64 ", %" PRIu64 ")\n",
                 elf.rw_start, elf.rw_end);
         free(dc.bytes);
         elf64_image_destroy(&elf);
         return 1;
     }
-    uint64_t rw_bytes = elf.rw_end - elf.rw_start;
-    uint64_t guard_bytes = GUEST_RAM_SIZE - rw_bytes;
+    uint64_t hot_rw_bytes = elf.rw_end - elf.rw_start;
+    uint64_t guard_bytes = GUEST_RAM_SIZE - hot_rw_bytes;
     double guard_mib = (double)guard_bytes / (1024.0 * 1024.0);
     int guest_clean = (wc.guest_ps_mem_verified == wc.sha_total &&
                        wc.guest_ps_mem_verified > 0u && wc.guest_ps_mem_failures == 0u);
@@ -1561,7 +1612,7 @@ int main(int argc, char **argv) {
     }
     char *tmp_path = NULL;
     if (asprintf(&tmp_path, "%s.tmp.XXXXXX", json_path) < 0) return 1;
-    int fd = mkstemp(tmp_path);
+    int fd = mkostemp(tmp_path, O_CLOEXEC);
     FILE *f = fd >= 0 ? fdopen(fd, "w") : NULL;
     if (!f) {
         perror("warm_kvm_bench: open temporary report");
@@ -1637,12 +1688,12 @@ int main(int argc, char **argv) {
             BENCH_RUNS, BENCH_WARMUP, kernel_ver, cpu_model,
             nested_virt ? "true" : "false", !fallback ? "true" : "false",
             chosen_cpus[0], chosen_cpus[1], fallback ? "true" : "false",
-            GUEST_RAM_SIZE, GUEST_NUM_PAGES, elf.rw_start, elf.rw_end, rw_bytes, guard_bytes,
+            GUEST_RAM_SIZE, GUEST_NUM_PAGES, elf.rw_start, elf.rw_end, hot_rw_bytes, guard_bytes,
             (double)dirty_pvh_sum / (double)BENCH_RUNS, dirty_pvh_max,
             (double)dirty_pre_sum / (double)BENCH_RUNS, dirty_pre_max,
             (double)dirty_rdy_sum / (double)BENCH_RUNS, dirty_rdy_max,
             exits_pre_ban, exits_pre_ps, exits_rdy_ps,
-            rw_bytes, guard_bytes, guard_mib,
+            hot_rw_bytes, guard_bytes, guard_mib,
             msr_plan.nmsrs,
             pv_cpuid_masked_all ? "true" : "false",
             msr_plan.nmsrs, WARM_REQUIRED_MSRS,
@@ -1669,7 +1720,7 @@ int main(int argc, char **argv) {
     write_arm_json(f, "linux_fork_exec", "fork-to-ready", &l_fork, 1);
     write_arm_json(f, "linux_unshare_user_mnt_pid", "unshare-launch-to-ready", &l_unshare, 0);
     fprintf(f, "  }\n}\n");
-    int report_rc = finish_report(f, tmp_path, json_path);
+    int report_rc = finish_report(f, tmp_path, json_path, disk_path, kernel_path, baseline_path);
     free(tmp_path);
     if (report_rc != 0) {
         fprintf(stderr, "warm_kvm_bench: cannot publish benchmark report\n");

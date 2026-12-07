@@ -3278,12 +3278,14 @@ function xaBeX64EmitNurseryWin(ro: unknown, lmiss: unknown, lastCc: unknown, las
 
 /**
  * Thread-local old-space half of the `rt_w1d_vec_writable` probe: jumps to `lno` unless no arena is active
- * (`gs:[65488] == 0`, `gs:[65496] == 0`), the sandbox mode `gs:[320]` is 0 and `gs:[40] <=u ro <u gs:[56]`, and falls
- * through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
+ * (`gs:[65488] == 0`, `gs:[65496] == 0`), sandbox mode `gs:[320]` is 0 or 3 (`xa-try`), and `gs:[40] <=u ro <u gs:[56]`,
+ * falling through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
  */
 // local
 function xaBeX64EmitOldWin(ro: unknown, lno: unknown, st: unknown): unknown {
-  const __th_1 = st;
+  const lr = xaBeX64NewLbl(".Lsbo_", st);
+  const lok = head(lr);
+  const __th_1 = tail(lr);
   const __th_2 = xaBeX64Emit([70n, 10n, 65488n], __th_1);
   const __th_3 = xaBeX64Emit([28n, 10n, 10n], __th_2);
   const __th_4 = xaBeX64Emit([5n, "ne", lno], __th_3);
@@ -3292,13 +3294,16 @@ function xaBeX64EmitOldWin(ro: unknown, lno: unknown, st: unknown): unknown {
   const __th_7 = xaBeX64Emit([5n, "ne", lno], __th_6);
   const __th_8 = xaBeX64Emit([70n, 10n, 320n], __th_7);
   const __th_9 = xaBeX64Emit([28n, 10n, 10n], __th_8);
-  const __th_10 = xaBeX64Emit([5n, "ne", lno], __th_9);
-  const __th_11 = xaBeX64Emit([70n, 10n, 40n], __th_10);
-  const __th_12 = xaBeX64Emit([22n, ro, 10n], __th_11);
-  const __th_13 = xaBeX64Emit([5n, "b", lno], __th_12);
-  const __th_14 = xaBeX64Emit([70n, 10n, 56n], __th_13);
+  const __th_10 = xaBeX64Emit([5n, "e", lok], __th_9);
+  const __th_11 = xaBeX64Emit([10n, 10n, 3n], __th_10);
+  const __th_12 = xaBeX64Emit([5n, "ne", lno], __th_11);
+  const __th_13 = xaBeX64Emit([0n, lok], __th_12);
+  const __th_14 = xaBeX64Emit([70n, 10n, 40n], __th_13);
   const __th_15 = xaBeX64Emit([22n, ro, 10n], __th_14);
-  return xaBeX64Emit([5n, "ae", lno], __th_15);
+  const __th_16 = xaBeX64Emit([5n, "b", lno], __th_15);
+  const __th_17 = xaBeX64Emit([70n, 10n, 56n], __th_16);
+  const __th_18 = xaBeX64Emit([22n, ro, 10n], __th_17);
+  return xaBeX64Emit([5n, "ae", lno], __th_18);
 }
 
 /**

@@ -51,6 +51,25 @@
       * T18 `atomic_step_rollback_consistency`: on any failed trap (including buggy drivers mutating
         state or compound `advance` failing on `clock_ns` after `yield`) or effect-log overflow (>1024),
         step output state and materialized effects remain 1-to-1 equal to pre-step state and effects.
+    - Wave 11 Ring-0 Leaf & Reference-Kernel IPC Invariants (T19..T22):
+      * T19 `cap_epoch_branchless_nonpos_reject`: over ALL `2^64` `BitVec 64` words, the Wave 11
+        branchless `(cep ||| (cep - 1)).msb` test of `cap_check` holds iff `cep.toInt <= 0`, its
+        `sar 63` is the exact sign fill, and the fused `((cep ^^^ cur) ||| fill) = 0` accepts iff
+        `cep = cur` and `cep > 0` (forged `0`, `-1` sentinel and `INT64_MIN` epochs are always
+        rejected); the current selected-epoch `cap_check` has exactly the same accept set.
+      * T20 `obj_init_monotonic_no_resurrection`: a retired object (`epoch < 0`) can never regain a
+        positive epoch under any finite `obj_init` / `obj_revoke_all` sequence; re-init of an active
+        object strictly advances the epoch or retires it at `INT64_MAX`; every prior capability is
+        permanently rejected after any transition.
+      * T21 `ipc_ring32_modular_distance_sound`: 32-bit modular `used = tail - head` makes push succeed
+        iff `used <= m` and pop iff `0 < used <= m + 1` with exact `+1` / `-1` occupancy updates across
+        `0xffffffff -> 0`, corrupted headers fail closed on both, and power-of-two pushes never
+        overwrite a live slot.
+      * T22 `staged_xfer_seq_reservation_send_recheck`: `send-seq-room-p` reservation keeps issued IPC
+        sequence numbers strictly increasing below `os-ctr-max` along every trace, every pending
+        reservation can commit (deliver or quarantine), and a reservation whose sender lost its
+        `SEND` right is quarantined without touching the receiver queue or sequence counter and is
+        never delivered along any later trace.
 -/
 
 import AlienOSModel
@@ -2950,5 +2969,1267 @@ private theorem wave9_10_nonvacuity_witness :
   refine ⟨rfl, rfl, rfl, rfl, ?_, rfl, ⟨rfl, rfl⟩, ⟨rfl, rfl, rfl⟩,
     ⟨rfl, rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl⟩, ⟨rfl, rfl⟩, ⟨rfl, rfl, rfl⟩⟩
   exact vfs_init_establishes_vfs_inv rfl (by decide)
+
+/-! ## Wave 11 Formal Invariants (T19..T22): Branchless Epoch Rejection, Monotonic `obj_init`, 32-Bit IPC Ring Distance & Staged Transfer Reservation -/
+
+/-! ### T19: Branchless 64-bit Non-Positive Epoch Rejection & Selected-Epoch `cap_check` Equivalence (`tests/alien_s_os_selftest.aln:344-357`) -/
+
+/-- Exact model of the Wave 11 Typed Alien-S `nonpos` mask in `cap_check`:
+    `(sar (bit-or cep (- cep 1)) 63)` over raw two's-complement 64-bit words. -/
+def epochNonPosMask (cep : BitVec 64) : BitVec 64 := (cep ||| (cep - 1#64)).sshiftRight 63
+
+/-- Epoch half of the Wave 11 `cap_check`: accept iff `(bit-or (bit-xor cep cur) nonpos) = 0`, where `cep` is the
+    `CapSlot.obj-epoch` word and `cur` is `obj_get_epoch` (which returns the `-1` sentinel on an
+    out-of-range `obj-id`). -/
+def capEpochAccept (cep cur : BitVec 64) : Bool :=
+  ((cep ^^^ cur) ||| epochNonPosMask cep) == 0#64
+
+private theorem sar63_eq_msb_fill (x : BitVec 64) :
+    x.sshiftRight 63 = if x.msb then -1#64 else 0#64 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have hlast : x.getLsbD 63 = x.msb := (BitVec.msb_eq_getLsbD_last x).symm
+  rw [BitVec.getLsbD_sshiftRight]
+  have hw : decide (64 ≤ i) = false := by simp; omega
+  rw [hw, Bool.not_false, Bool.true_and]
+  by_cases h0 : i = 0
+  · subst h0
+    rw [ite_eq_left (by decide), hlast]
+    cases hm : x.msb <;> simp
+  · rw [ite_eq_right (by omega)]
+    cases hm : x.msb
+    · simp
+    · rw [ite_eq_left rfl, BitVec.neg_one_eq_allOnes, BitVec.getLsbD_allOnes]
+      exact (decide_eq_true hi).symm
+
+private theorem nonpos_msb_iff (cep : BitVec 64) :
+    (cep ||| (cep - 1#64)).msb = true ↔ cep.toInt ≤ 0 := by
+  rw [BitVec.msb_or, BitVec.msb_eq_decide, BitVec.msb_eq_decide, BitVec.toNat_sub,
+    BitVec.toInt_eq_toNat_cond]
+  have hlt := cep.isLt
+  simp only [BitVec.toNat_ofNat, Bool.or_eq_true, decide_eq_true_eq]
+  constructor
+  · intro h
+    split <;> omega
+  · intro h
+    split at h <;> omega
+
+private theorem nonpos_fill_eq (cep : BitVec 64) :
+    (if (cep ||| (cep - 1#64)).msb then -1#64 else 0#64) = if cep.toInt ≤ 0 then -1#64 else 0#64 := by
+  by_cases h : cep.toInt ≤ 0
+  · rw [ite_eq_left ((nonpos_msb_iff cep).mpr h), ite_eq_left h]
+  · have hf : (cep ||| (cep - 1#64)).msb = false := by
+      cases hm : (cep ||| (cep - 1#64)).msb
+      · rfl
+      · exact absurd ((nonpos_msb_iff cep).mp hm) h
+    rw [hf, ite_eq_right h]; rfl
+
+private theorem nonpos_fill_accept_iff (cep cur : BitVec 64) :
+    ((cep ^^^ cur) ||| (if (cep ||| (cep - 1#64)).msb then (-1#64) else 0#64)) = 0#64 ↔
+      (cep = cur ∧ cep.toInt > 0) := by
+  rw [BitVec.or_eq_zero_iff, BitVec.xor_eq_zero_iff, nonpos_fill_eq]
+  by_cases h : cep.toInt ≤ 0
+  · rw [ite_eq_left h]
+    constructor
+    · intro ⟨_, h1⟩; exact absurd h1 (by decide)
+    · intro ⟨_, h2⟩; omega
+  · rw [ite_eq_right h]
+    constructor
+    · intro ⟨h1, _⟩; exact ⟨h1, by omega⟩
+    · intro ⟨h1, _⟩; exact ⟨h1, rfl⟩
+
+private theorem capEpochAccept_iff (cep cur : BitVec 64) :
+    capEpochAccept cep cur = true ↔ (cep = cur ∧ cep.toInt > 0) := by
+  unfold capEpochAccept epochNonPosMask
+  rw [beq_iff_eq, sar63_eq_msb_fill]
+  exact nonpos_fill_accept_iff cep cur
+
+/-- Exact model of the current `cap_check` epoch and rights tail (`tests/alien_s_os_selftest.aln:344-357`):
+    a rights failure maps the slot epoch to `0`, `checked <= 0` rejects before the authoritative
+    `obj_get_epoch` lookup, and the leaf returns `checked = cur`. -/
+def capCheckSelected (cep cur : BitVec 64) (rightsOk : Bool) : Bool :=
+  let checked := if rightsOk then cep else 0#64
+  if checked.toInt ≤ 0 then false else checked == cur
+
+private theorem capCheckSelected_eq (cep cur : BitVec 64) (rightsOk : Bool) :
+    capCheckSelected cep cur rightsOk = (rightsOk && capEpochAccept cep cur) := by
+  cases rightsOk with
+  | false =>
+    show (if (0#64).toInt ≤ 0 then false else (0#64 == cur)) = false
+    rw [ite_eq_left (by decide)]
+  | true =>
+    show (if cep.toInt ≤ 0 then false else (cep == cur)) = capEpochAccept cep cur
+    by_cases h : cep.toInt ≤ 0
+    · rw [ite_eq_left h]
+      cases hacc : capEpochAccept cep cur with
+      | false => rfl
+      | true => have := ((capEpochAccept_iff cep cur).mp hacc).2; omega
+    · rw [ite_eq_right h]
+      cases hacc : capEpochAccept cep cur with
+      | true => exact beq_iff_eq.mpr ((capEpochAccept_iff cep cur).mp hacc).1
+      | false =>
+        cases hb : (cep == cur) with
+        | false => rfl
+        | true =>
+          have : capEpochAccept cep cur = true :=
+            (capEpochAccept_iff cep cur).mpr ⟨beq_iff_eq.mp hb, by omega⟩
+          rw [hacc] at this; exact this.symm
+
+/-- T19 (`cap_epoch_branchless_nonpos_reject`): for ALL `2^64` raw epoch words (including `0`, `-1`,
+    `INT64_MIN` and `INT64_MAX`), the branchless sign trick `(cep ||| (cep - 1)).msb` holds exactly
+    when `cep ≤ 0` as a signed 64-bit integer, the `sar 63` used by `cap_check` is exactly the
+    all-ones/zero sign fill of that word, and the fused test
+    `((cep ^^^ cur) ||| fill) = 0` accepts iff `cep = cur` and `cep > 0`. Hence a forged
+    non-positive epoch (including one matching the `-1` out-of-range sentinel of `obj_get_epoch`, or
+    `INT64_MIN` stored in both tables) is always rejected, and no positive epoch is ever rejected
+    spuriously. The current selected-epoch `cap_check` (rights failure maps the epoch to `0`, then
+    `checked <= 0` rejects before the lookup) is proved equal to `rightsOk && capEpochAccept` for
+    every input, so replacing the branchless mask preserved the exact accept set. Proved by
+    bitvector/`toNat` arithmetic, with no `decide` over the 64-bit domain. -/
+theorem cap_epoch_branchless_nonpos_reject :
+    (∀ cep : BitVec 64, (cep ||| (cep - 1#64)).msb = true ↔ cep.toInt ≤ 0) ∧
+    (∀ cep : BitVec 64, epochNonPosMask cep =
+        if (cep ||| (cep - 1#64)).msb then -1#64 else 0#64) ∧
+    (∀ cep cur : BitVec 64,
+      ((cep ^^^ cur) ||| (if (cep ||| (cep - 1#64)).msb then (-1#64) else 0#64)) = 0#64 ↔
+        (cep = cur ∧ cep.toInt > 0)) ∧
+    (∀ cep cur : BitVec 64, capEpochAccept cep cur = true ↔ (cep = cur ∧ cep.toInt > 0)) ∧
+    (∀ cep : BitVec 64, cep.toInt ≤ 0 → ∀ cur, capEpochAccept cep cur = false) ∧
+    (∀ (cep cur : BitVec 64) (rightsOk : Bool),
+      capCheckSelected cep cur rightsOk = (rightsOk && capEpochAccept cep cur)) ∧
+    (∀ (cep cur : BitVec 64) (rightsOk : Bool),
+      capCheckSelected cep cur rightsOk = true ↔ (rightsOk = true ∧ cep = cur ∧ cep.toInt > 0)) :=
+  ⟨nonpos_msb_iff, fun cep => sar63_eq_msb_fill _, nonpos_fill_accept_iff, capEpochAccept_iff,
+    fun cep hle cur => by
+      cases h : capEpochAccept cep cur with
+      | false => rfl
+      | true => have := ((capEpochAccept_iff cep cur).mp h).2; omega,
+    capCheckSelected_eq,
+    fun cep cur rightsOk => by
+      rw [capCheckSelected_eq, Bool.and_eq_true, capEpochAccept_iff]⟩
+
+/-! ### T20: Monotonic `obj_init` & Permanent Retirement Non-Resurrection (`tests/alien_s_os_selftest.aln:296-326`) -/
+
+/-- `INT64_MAX` (`9223372036854775807`), the saturated epoch that `obj_init` / `obj_revoke_all` retire
+    instead of wrapping to `INT64_MIN`. -/
+def OBJ_EPOCH_SAT : BitVec 64 := 0x7FFFFFFFFFFFFFFF#64
+
+/-- One 16-byte `ObjEntry` record (`obj-epoch u64`, `owner-dom u32`, `kind u16`, `state u16`):
+    `epoch = 0` is a fresh zeroed slot, `epoch > 0` is active, and `epoch = -1` is retired. -/
+structure ObjEntry64 where
+  epoch : BitVec 64
+  owner : BitVec 32
+  kind  : BitVec 16
+  state : BitVec 16
+  deriving DecidableEq
+
+/-- Exact model of `obj_init` on an in-range id: a retired (`< 0`) or saturated (`INT64_MAX`) slot
+    stays retired (`epoch := -1`, `state := 0`, returns `-2`); otherwise `epoch := old + 1`
+    (fresh `0 -> 1`, live `k -> k + 1`) and owner/kind/state are rewritten (returns `0`). -/
+def objInit (e : ObjEntry64) (owner : BitVec 32) (kind : BitVec 16) : BitVec 64 × ObjEntry64 :=
+  if e.epoch.toInt < 0 ∨ e.epoch = OBJ_EPOCH_SAT then
+    (-2#64, { e with epoch := -1#64, state := 0#16 })
+  else
+    (0#64, { epoch := e.epoch + 1#64, owner := owner, kind := kind, state := 1#16 })
+
+/-- Exact model of `obj_revoke_all` on an in-range id: a non-positive or saturated epoch retires
+    permanently (returns `-2`); a positive epoch advances by one and is returned. -/
+def objRevokeAll (e : ObjEntry64) : BitVec 64 × ObjEntry64 :=
+  if e.epoch.toInt ≤ 0 ∨ e.epoch = OBJ_EPOCH_SAT then
+    (-2#64, { e with epoch := -1#64, state := 0#16 })
+  else
+    (e.epoch + 1#64, { e with epoch := e.epoch + 1#64 })
+
+/-- The two object-table transitions that write `obj-epoch`. -/
+inductive ObjOp where
+  | init (owner : BitVec 32) (kind : BitVec 16)
+  | revokeAll
+
+/-- Apply one object-table transition, keeping only the resulting entry. -/
+def objStep (e : ObjEntry64) : ObjOp → ObjEntry64
+  | .init o k => (objInit e o k).2
+  | .revokeAll => (objRevokeAll e).2
+
+/-- Apply a finite sequence of object-table transitions in order. -/
+def objRun (e : ObjEntry64) (ops : List ObjOp) : ObjEntry64 := ops.foldl objStep e
+
+private theorem objRun_cons (e : ObjEntry64) (op : ObjOp) (ops : List ObjOp) :
+    objRun e (op :: ops) = objRun (objStep e op) ops := rfl
+
+private theorem toInt_neg_one64 : (-1#64).toInt = -1 := by decide
+
+private theorem epoch_succ_toInt {x : BitVec 64} (h0 : 0 ≤ x.toInt) (hs : x ≠ OBJ_EPOCH_SAT) :
+    (x + 1#64).toInt = x.toInt + 1 := by
+  have hne : x.toNat ≠ 9223372036854775807 := by
+    intro h; apply hs; apply BitVec.eq_of_toNat_eq; rw [h]; rfl
+  have hlt := x.isLt
+  rw [BitVec.toInt_eq_toNat_cond] at h0 ⊢
+  rw [BitVec.toInt_eq_toNat_cond, BitVec.toNat_add]
+  simp only [BitVec.toNat_ofNat]
+  split at h0
+  · rename_i h1
+    rw [ite_eq_left (by omega), ite_eq_left h1]
+    omega
+  · omega
+private theorem objStep_epoch (e : ObjEntry64) (op : ObjOp) :
+    (objStep e op).epoch = -1#64 ∨
+      (0 ≤ e.epoch.toInt ∧ (objStep e op).epoch.toInt = e.epoch.toInt + 1) := by
+  cases op with
+  | init o k =>
+    show (objInit e o k).2.epoch = -1#64 ∨
+      (0 ≤ e.epoch.toInt ∧ (objInit e o k).2.epoch.toInt = e.epoch.toInt + 1)
+    unfold objInit
+    by_cases h : e.epoch.toInt < 0 ∨ e.epoch = OBJ_EPOCH_SAT
+    · left; rw [ite_eq_left h]
+    · right; rw [ite_eq_right h]
+      have h1 : ¬ e.epoch.toInt < 0 := fun h' => h (Or.inl h')
+      have h2 : e.epoch ≠ OBJ_EPOCH_SAT := fun h' => h (Or.inr h')
+      exact ⟨by omega, epoch_succ_toInt (by omega) h2⟩
+  | revokeAll =>
+    show (objRevokeAll e).2.epoch = -1#64 ∨
+      (0 ≤ e.epoch.toInt ∧ (objRevokeAll e).2.epoch.toInt = e.epoch.toInt + 1)
+    unfold objRevokeAll
+    by_cases h : e.epoch.toInt ≤ 0 ∨ e.epoch = OBJ_EPOCH_SAT
+    · left; rw [ite_eq_left h]
+    · right; rw [ite_eq_right h]
+      have h1 : ¬ e.epoch.toInt ≤ 0 := fun h' => h (Or.inl h')
+      have h2 : e.epoch ≠ OBJ_EPOCH_SAT := fun h' => h (Or.inr h')
+      exact ⟨by omega, epoch_succ_toInt (by omega) h2⟩
+
+private theorem objStep_retired (e : ObjEntry64) (op : ObjOp) (h : e.epoch.toInt < 0) :
+    (objStep e op).epoch = -1#64 ∧ (objStep e op).state = 0#16 := by
+  cases op with
+  | init o k =>
+    show (objInit e o k).2.epoch = -1#64 ∧ (objInit e o k).2.state = 0#16
+    unfold objInit
+    rw [ite_eq_left (Or.inl h)]
+    exact ⟨rfl, rfl⟩
+  | revokeAll =>
+    show (objRevokeAll e).2.epoch = -1#64 ∧ (objRevokeAll e).2.state = 0#16
+    unfold objRevokeAll
+    rw [ite_eq_left (Or.inl (by omega))]
+    exact ⟨rfl, rfl⟩
+
+private theorem objRun_retired (ops : List ObjOp) : ∀ (e : ObjEntry64), e.epoch.toInt < 0 →
+    (objRun e ops).epoch.toInt < 0 ∧ (ops ≠ [] → (objRun e ops).epoch = -1#64 ∧ (objRun e ops).state = 0#16) := by
+  induction ops with
+  | nil => intro e h; exact ⟨h, fun hne => absurd rfl hne⟩
+  | cons op rest ih =>
+    intro e h
+    have ⟨hs1, hs2⟩ := objStep_retired e op h
+    have hneg : (objStep e op).epoch.toInt < 0 := by rw [hs1, toInt_neg_one64]; decide
+    have ⟨ih1, ih2⟩ := ih (objStep e op) hneg
+    refine ⟨ih1, fun _ => ?_⟩
+    cases rest with
+    | nil => exact ⟨hs1, hs2⟩
+    | cons op2 rest2 => exact ih2 (List.cons_ne_nil _ _)
+
+private theorem objRun_epoch (ops : List ObjOp) : ∀ (e : ObjEntry64),
+    (objRun e ops).epoch = -1#64 ∨
+      (0 ≤ e.epoch.toInt ∧ (objRun e ops).epoch.toInt = e.epoch.toInt + ops.length) ∨
+      (ops = [] ∧ objRun e ops = e) := by
+  induction ops with
+  | nil => intro e; right; right; exact ⟨rfl, rfl⟩
+  | cons op rest ih =>
+    intro e
+    rw [objRun_cons]
+    rcases objStep_epoch e op with h1 | ⟨h0, h1⟩
+    · left
+      have hneg : (objStep e op).epoch.toInt < 0 := by rw [h1, toInt_neg_one64]; decide
+      have ⟨_, h2⟩ := objRun_retired rest (objStep e op) hneg
+      cases rest with
+      | nil => exact h1
+      | cons op2 rest2 => exact (h2 (List.cons_ne_nil _ _)).1
+    · rcases ih (objStep e op) with h2 | ⟨_, h2⟩ | ⟨h2, h3⟩
+      · left; exact h2
+      · right; left
+        refine ⟨h0, ?_⟩
+        rw [h2, h1, List.length_cons]; omega
+      · right; left
+        subst h2
+        refine ⟨h0, ?_⟩
+        show (objStep e op).epoch.toInt = _
+        rw [h1]; simp
+
+/-- T20 (`obj_init_monotonic_no_resurrection`): (a) once an object is retired (`epoch < 0`, e.g. the
+    `-1` tombstone), NO finite sequence of `obj_init` / `obj_revoke_all` transitions can ever produce
+    a positive epoch; every non-empty sequence leaves exactly `epoch = -1`, `state = 0`, and no
+    capability epoch is ever accepted again. (b) Re-initializing an active object either strictly
+    advances `epoch` by one (returning `0`) or, at `INT64_MAX`, retires it (returning `-2`), never
+    wrapping to `INT64_MIN`. (c) After any non-empty transition sequence, every capability holding an
+    epoch `≤` the pre-sequence epoch (in particular every capability minted before it) is rejected
+    by the branchless `cap_check` epoch test of T19. -/
+theorem obj_init_monotonic_no_resurrection :
+    (∀ (e : ObjEntry64) (ops : List ObjOp), e.epoch.toInt < 0 →
+      ¬ ((objRun e ops).epoch.toInt > 0) ∧
+      (ops ≠ [] → (objRun e ops).epoch = -1#64 ∧ (objRun e ops).state = 0#16) ∧
+      (∀ cep, capEpochAccept cep (objRun e ops).epoch = false)) ∧
+    (∀ (e : ObjEntry64) (o : BitVec 32) (k : BitVec 16), e.epoch.toInt > 0 →
+      ((objInit e o k).1 = 0#64 ∧ (objInit e o k).2.epoch.toInt = e.epoch.toInt + 1 ∧
+         (objInit e o k).2.state = 1#16) ∨
+      (e.epoch = OBJ_EPOCH_SAT ∧ (objInit e o k).1 = -2#64 ∧ (objInit e o k).2.epoch = -1#64)) ∧
+    (∀ (e : ObjEntry64) (ops : List ObjOp) (cep : BitVec 64), ops ≠ [] →
+      cep.toInt ≤ e.epoch.toInt → capEpochAccept cep (objRun e ops).epoch = false) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro e ops h
+    have ⟨hneg, hne⟩ := objRun_retired ops e h
+    refine ⟨by omega, hne, ?_⟩
+    intro cep
+    cases hacc : capEpochAccept cep (objRun e ops).epoch with
+    | false => rfl
+    | true =>
+      have ⟨heq, hpos⟩ := (capEpochAccept_iff cep _).mp hacc
+      rw [heq] at hpos; omega
+  · intro e o k hpos
+    unfold objInit
+    by_cases hsat : e.epoch = OBJ_EPOCH_SAT
+    · right
+      rw [ite_eq_left (Or.inr hsat)]
+      exact ⟨hsat, rfl, rfl⟩
+    · left
+      have hc : ¬ (e.epoch.toInt < 0 ∨ e.epoch = OBJ_EPOCH_SAT) := by
+        intro hc; rcases hc with hc | hc
+        · omega
+        · exact hsat hc
+      rw [ite_eq_right hc]
+      exact ⟨rfl, epoch_succ_toInt (by omega) hsat, rfl⟩
+  · intro e ops cep hne hle
+    cases hacc : capEpochAccept cep (objRun e ops).epoch with
+    | false => rfl
+    | true =>
+      have ⟨heq, hpos⟩ := (capEpochAccept_iff cep _).mp hacc
+      rcases objRun_epoch ops e with h1 | ⟨_, h1⟩ | ⟨h1, _⟩
+      · rw [heq, h1, toInt_neg_one64] at hpos; omega
+      · have hlen : 0 < ops.length := List.length_pos_iff.mpr hne
+        rw [heq, h1] at hle; omega
+      · exact absurd h1 hne
+
+
+/-! ### T21: 32-Bit Modular IPC Ring Distance Soundness (`tests/alien_s_os_selftest.aln:393-427`, `ipc_ring_push` / `ipc_ring_pop`) -/
+
+/-- `IpcRingHdr` (`head u32`, `tail u32`, `mask u32`) plus the descriptor slots it indexes; counters
+    are raw 32-bit words, so `tail` and `head` wrap across `0xffffffff -> 0`. -/
+structure Ring32 (α : Type) where
+  head  : BitVec 32
+  tail  : BitVec 32
+  mask  : BitVec 32
+  slots : BitVec 32 → α
+
+/-- Modular occupancy `used = (tail - head) & 0xffffffff`. -/
+def ring32Used {α : Type} (r : Ring32 α) : BitVec 32 := r.tail - r.head
+
+/-- Exact model of `ipc_ring_push` past its header-length and descriptor-offset guards: fails closed
+    when `used u> mask`; otherwise writes slot `tail & mask` and advances `tail` modulo `2^32`. The
+    zero-extended `u32` operands make `u>` an exact natural-number comparison. -/
+def ring32Push {α : Type} (r : Ring32 α) (x : α) : Option (Ring32 α) :=
+  if r.mask.toNat < (ring32Used r).toNat then none
+  else some { r with tail := r.tail + 1#32,
+                     slots := fun i => if i = (r.tail &&& r.mask) then x else r.slots i }
+
+/-- Exact model of `ipc_ring_pop`: fails closed when `used = 0` or `used u> mask + 1` (the 64-bit
+    `mask + 1` never wraps); otherwise reads slot `head & mask` and advances `head` modulo `2^32`. -/
+def ring32Pop {α : Type} (r : Ring32 α) : Option (α × Ring32 α) :=
+  if (ring32Used r).toNat = 0 ∨ r.mask.toNat + 1 < (ring32Used r).toNat then none
+  else some (r.slots (r.head &&& r.mask), { r with head := r.head + 1#32 })
+private theorem used_push_toNat {α : Type} (r : Ring32 α) (hm : r.mask.toNat + 1 < 2 ^ 32)
+    (hu : (ring32Used r).toNat ≤ r.mask.toNat) :
+    (r.tail + 1#32 - r.head).toNat = (ring32Used r).toNat + 1 := by
+  unfold ring32Used at hu ⊢
+  have ht := r.tail.isLt
+  have hh := r.head.isLt
+  have h1 : (1#32).toNat = 1 := rfl
+  simp only [BitVec.toNat_sub, BitVec.toNat_add, h1] at hu ⊢
+  omega
+
+private theorem used_pop_toNat {α : Type} (r : Ring32 α) (hu : 0 < (ring32Used r).toNat) :
+    (r.tail - (r.head + 1#32)).toNat = (ring32Used r).toNat - 1 := by
+  unfold ring32Used at hu ⊢
+  have ht := r.tail.isLt
+  have hh := r.head.isLt
+  have h1 : (1#32).toNat = 1 := rfl
+  simp only [BitVec.toNat_sub, BitVec.toNat_add, h1] at hu ⊢
+  omega
+
+private theorem ring32_live_slot_ne_tail {α : Type} (r : Ring32 α) {k : Nat} (hk : k < 32)
+    (hpow : r.mask.toNat + 1 = 2 ^ k) {i : Nat} (hi : i < (ring32Used r).toNat)
+    (hu : (ring32Used r).toNat ≤ r.mask.toNat) :
+    ((r.head + BitVec.ofNat 32 i) &&& r.mask) ≠ (r.tail &&& r.mask) := by
+  intro heq
+  have hn := congrArg BitVec.toNat heq
+  have hmask : r.mask.toNat = 2 ^ k - 1 := by omega
+  rw [BitVec.toNat_and, BitVec.toNat_and, hmask, Nat.and_two_pow_sub_one_eq_mod,
+    Nat.and_two_pow_sub_one_eq_mod, BitVec.toNat_add, BitVec.toNat_ofNat] at hn
+  have hdvd : 2 ^ k ∣ 2 ^ 32 := Nat.pow_dvd_pow 2 (Nat.le_of_lt hk)
+  have ht := r.tail.isLt
+  have hh := r.head.isLt
+  have hused : (ring32Used r).toNat = (2 ^ 32 - r.head.toNat + r.tail.toNat) % 2 ^ 32 := by
+    unfold ring32Used; rw [BitVec.toNat_sub]
+  have hi32 : i < 2 ^ 32 := by omega
+  have htail : r.tail.toNat = (r.head.toNat + (ring32Used r).toNat) % 2 ^ 32 := by
+    rw [hused]; omega
+  rw [Nat.mod_eq_of_lt hi32, Nat.mod_mod_of_dvd _ hdvd, htail, Nat.mod_mod_of_dvd _ hdvd] at hn
+  have hz := Nat.sub_mod_eq_zero_of_mod_eq hn.symm
+  have hsub : r.head.toNat + (ring32Used r).toNat - (r.head.toNat + i) = (ring32Used r).toNat - i := by
+    omega
+  rw [hsub] at hz
+  have hlt : (ring32Used r).toNat - i < 2 ^ k := by omega
+  rw [Nat.mod_eq_of_lt hlt] at hz
+  omega
+
+/-- T21 (`ipc_ring32_modular_distance_sound`): for every 32-bit `head`/`tail` pair (so INCLUDING
+    wraparound across `0xffffffff -> 0`) and every mask `m < 2^32 - 1`: (a) push succeeds iff
+    `used ≤ m`, and then `used' = used + 1 ≤ m + 1` with `head`/`mask` unchanged and the item stored
+    at `tail & m`; (b) pop succeeds iff `0 < used ≤ m + 1`, and then returns slot `head & m` with
+    `used' = used - 1`; (c) any corrupted header with `used > m + 1` (e.g. `head = 5, tail = 2`)
+    fails closed on BOTH push and pop; (d) when `m + 1` is a power of two, a push never overwrites
+    any of the `used` live slots `(head + i) & m`, so wrapped FIFO contents are preserved. -/
+theorem ipc_ring32_modular_distance_sound {α : Type} (r : Ring32 α) (x : α)
+    (hm : r.mask.toNat < 2 ^ 32 - 1) :
+    ((ring32Push r x).isSome = true ↔ (ring32Used r).toNat ≤ r.mask.toNat) ∧
+    (∀ r', ring32Push r x = some r' →
+       (ring32Used r').toNat = (ring32Used r).toNat + 1 ∧
+       (ring32Used r').toNat ≤ r.mask.toNat + 1 ∧
+       r'.head = r.head ∧ r'.mask = r.mask ∧ r'.tail = r.tail + 1#32 ∧
+       r'.slots (r.tail &&& r.mask) = x) ∧
+    ((ring32Pop r).isSome = true ↔
+       (0 < (ring32Used r).toNat ∧ (ring32Used r).toNat ≤ r.mask.toNat + 1)) ∧
+    (∀ v r', ring32Pop r = some (v, r') →
+       v = r.slots (r.head &&& r.mask) ∧
+       (ring32Used r').toNat = (ring32Used r).toNat - 1 ∧
+       r'.tail = r.tail ∧ r'.mask = r.mask ∧ r'.slots = r.slots ∧ r'.head = r.head + 1#32) ∧
+    (r.mask.toNat + 1 < (ring32Used r).toNat → ring32Push r x = none ∧ ring32Pop r = none) ∧
+    (∀ k, k < 32 → r.mask.toNat + 1 = 2 ^ k → ∀ r', ring32Push r x = some r' →
+       ∀ i, i < (ring32Used r).toNat →
+         r'.slots ((r.head + BitVec.ofNat 32 i) &&& r.mask) =
+           r.slots ((r.head + BitVec.ofNat 32 i) &&& r.mask)) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  · unfold ring32Push
+    by_cases h : r.mask.toNat < (ring32Used r).toNat
+    · rw [ite_eq_left h]; simp only [Option.isSome_none, Bool.false_eq_true, false_iff]; omega
+    · rw [ite_eq_right h]; simp only [Option.isSome_some, true_iff]; omega
+  · intro r' hp
+    unfold ring32Push at hp
+    by_cases h : r.mask.toNat < (ring32Used r).toNat
+    · rw [ite_eq_left h] at hp; cases hp
+    · rw [ite_eq_right h] at hp
+      cases hp
+      have hu := used_push_toNat r (by omega) (by omega)
+      refine ⟨hu, ?_, rfl, rfl, rfl, ?_⟩
+      · show (r.tail + 1#32 - r.head).toNat ≤ r.mask.toNat + 1
+        omega
+      show (if (r.tail &&& r.mask) = (r.tail &&& r.mask) then x else r.slots _) = x
+      rw [ite_eq_left rfl]
+  · unfold ring32Pop
+    by_cases h : (ring32Used r).toNat = 0 ∨ r.mask.toNat + 1 < (ring32Used r).toNat
+    · rw [ite_eq_left h]; simp only [Option.isSome_none, Bool.false_eq_true, false_iff]; omega
+    · rw [ite_eq_right h]; simp only [Option.isSome_some, true_iff]; omega
+  · intro v r' hp
+    unfold ring32Pop at hp
+    by_cases h : (ring32Used r).toNat = 0 ∨ r.mask.toNat + 1 < (ring32Used r).toNat
+    · rw [ite_eq_left h] at hp; cases hp
+    · rw [ite_eq_right h] at hp
+      cases hp
+      exact ⟨rfl, used_pop_toNat r (by omega), rfl, rfl, rfl, rfl⟩
+  · intro hc
+    unfold ring32Push ring32Pop
+    rw [ite_eq_left (by omega), ite_eq_left (Or.inr hc)]
+    exact ⟨rfl, rfl⟩
+  · intro k hk hpow r' hp i hi
+    unfold ring32Push at hp
+    by_cases h : r.mask.toNat < (ring32Used r).toNat
+    · rw [ite_eq_left h] at hp; cases hp
+    · rw [ite_eq_right h] at hp
+      cases hp
+      have hne := ring32_live_slot_ne_tail r hk hpow hi (by omega)
+      show (if ((r.head + BitVec.ofNat 32 i) &&& r.mask) = (r.tail &&& r.mask) then x else _) = _
+      rw [ite_eq_right hne]
+
+
+/-! ### T22: Staged Transfer Sequence Reservation, Quarantine & Commit-Time `SEND` Recheck (`lib/exp/os_ref_ipc.aln:203-339`) -/
+
+/-- `os-ctr-max` (`2^52 - 1`), the JSON-safe ceiling of the reference kernel's `next_ipc` counter. -/
+def IPC_SEQ_MAX : Nat := 4503599627370495
+
+/-- A staged reservation (`ipc_reserve_move`): unique transfer id, frame, destination and the
+    sender slot whose `SEND` right `commit-err` rechecks at commit time. -/
+structure XferRes where
+  xid  : Nat
+  fid  : Nat
+  dst  : Nat
+  slot : Nat
+  deriving DecidableEq
+
+/-- A receiver-queue entry; `origin = some xid` marks a staged commit, `none` a direct move. -/
+structure IpcQEntry where
+  seq    : Nat
+  fid    : Nat
+  dst    : Nat
+  origin : Option Nat
+  deriving DecidableEq
+
+/-- Ghost audit events: the unbounded chronological projection of `ref-audit` lines (the
+    reference kernel itself keeps only the newest 64). -/
+inductive IpcAuditEv where
+  | move (fid seq : Nat)
+  | reserve (xid : Nat)
+  | commit (xid seq : Nat)
+  | quarantine (xid : Nat)
+  | abort (xid : Nat)
+  deriving DecidableEq
+
+/-- Projection of the reference-kernel IPC state onto sequence numbering and staged transfers.
+    `sendOk` is `commit-err`'s local sender-slot view (slot present, chain-valid, holds `S`);
+    `dstOk` abstracts its channel-epoch, destination-generation and receive-authority checks. -/
+structure StagedState where
+  nextIpc   : Nat
+  nextXid   : Nat
+  xfers     : List XferRes
+  queue     : List IpcQEntry
+  sendOk    : Nat → Bool
+  dstOk     : Nat → Bool
+  reclaimed : List Nat
+  audit     : List IpcAuditEv
+
+/-- Exact model of `send-seq-room-p`: admit a new send or reservation only while
+    `next_ipc + |xfers| < os-ctr-max`, so every outstanding reservation keeps one sequence number. -/
+def stagedSeqRoom (s : StagedState) : Bool := decide (s.nextIpc + s.xfers.length < IPC_SEQ_MAX)
+
+/-- `xfer-check` lookup of a reservation by id. -/
+def stagedFindXfer (s : StagedState) (xid : Nat) : Option XferRes :=
+  s.xfers.find? (fun y => y.xid == xid)
+
+/-- `ci/drop-xfer`: remove the reservation with id `xid`. -/
+def stagedDropXfer (xs : List XferRes) (xid : Nat) : List XferRes :=
+  xs.filter (fun y => y.xid != xid)
+
+/-- Sequence numbers issued so far, in audit order (direct moves and staged commits). -/
+def auditSeqs : List IpcAuditEv → List Nat
+  | [] => []
+  | .move _ q :: t => q :: auditSeqs t
+  | .commit _ q :: t => q :: auditSeqs t
+  | _ :: t => auditSeqs t
+
+/-- Projected IPC operations. `revokeSend` covers every event that makes `commit-err` reject the
+    sender slot (slot or ancestor revocation, retirement, eviction, rights loss); the reference
+    kernel never re-validates such a slot. -/
+inductive StagedOp where
+  | sendMove (fid dst slot : Nat)
+  | reserve (fid dst slot : Nat) (effectRoom : Bool)
+  | commit (xid : Nat) (effectRoom : Bool)
+  | abort (xid : Nat)
+  | recv (dst : Nat)
+  | revokeSend (slot : Nat)
+
+/-- Exact model of `ipc-commit-detach` + `commit-transfer` for a found reservation: fail without
+    mutation when the effect queue is full; when `commit-err` passes, deliver with
+    `seq := next_ipc` (failing only if `next_ipc ≥ os-ctr-max`); otherwise quarantine the frame
+    into kernel custody WITHOUT consuming a sequence number. -/
+def stagedCommitFor (s : StagedState) (x : XferRes) (effectRoom : Bool) : Bool × StagedState :=
+  if !effectRoom then (false, s)
+  else if s.sendOk x.slot && s.dstOk x.dst then
+    if decide (IPC_SEQ_MAX ≤ s.nextIpc) then (false, s)
+    else (true, { s with xfers := stagedDropXfer s.xfers x.xid,
+                         queue := s.queue ++ [{ seq := s.nextIpc, fid := x.fid, dst := x.dst, origin := some x.xid }],
+                         nextIpc := s.nextIpc + 1,
+                         audit := s.audit ++ [.commit x.xid s.nextIpc] })
+  else (true, { s with xfers := stagedDropXfer s.xfers x.xid, reclaimed := x.fid :: s.reclaimed,
+                       audit := s.audit ++ [.quarantine x.xid] })
+
+/-- Exact model of `ipc-abort-move` for a found reservation: release it without a sequence number. -/
+def stagedAbortFor (s : StagedState) (x : XferRes) : Bool × StagedState :=
+  (true, { s with xfers := stagedDropXfer s.xfers x.xid, audit := s.audit ++ [.abort x.xid] })
+
+/-- One projected IPC transition (`ipc-send-move`, `ipc-reserve-move`, `ipc-commit-detach`,
+    `ipc-abort-move`, `ipc-recv`, sender-slot revocation); every rejection returns `s` unchanged. -/
+def stagedStep (s : StagedState) : StagedOp → Bool × StagedState
+  | .sendMove fid dst slot =>
+    if s.sendOk slot && stagedSeqRoom s then
+      (true, { s with queue := s.queue ++ [{ seq := s.nextIpc, fid := fid, dst := dst, origin := none }],
+                      nextIpc := s.nextIpc + 1, audit := s.audit ++ [.move fid s.nextIpc] })
+    else (false, s)
+  | .reserve fid dst slot effectRoom =>
+    if s.sendOk slot && effectRoom && stagedSeqRoom s then
+      (true, { s with xfers := s.xfers ++ [{ xid := s.nextXid, fid := fid, dst := dst, slot := slot }],
+                      nextXid := s.nextXid + 1, audit := s.audit ++ [.reserve s.nextXid] })
+    else (false, s)
+  | .commit xid effectRoom =>
+    match stagedFindXfer s xid with
+    | none => (false, s)
+    | some x => stagedCommitFor s x effectRoom
+  | .abort xid =>
+    match stagedFindXfer s xid with
+    | none => (false, s)
+    | some x => stagedAbortFor s x
+  | .recv dst => (true, { s with queue := s.queue.eraseP (fun e => e.dst == dst) })
+  | .revokeSend slot => (true, { s with sendOk := fun k => if k = slot then false else s.sendOk k })
+
+/-- Apply a finite sequence of projected IPC transitions in order. -/
+def stagedRun (s : StagedState) (ops : List StagedOp) : StagedState :=
+  ops.foldl (fun st op => (stagedStep st op).2) s
+
+/-- Empty IPC state at boot. -/
+def stagedInit (sendOk dstOk : Nat → Bool) : StagedState :=
+  { nextIpc := 0, nextXid := 0, xfers := [], queue := [], sendOk := sendOk, dstOk := dstOk,
+    reclaimed := [], audit := [] }
+
+/-- Staged-transfer invariant: sequence headroom covers every reservation, issued sequence numbers
+    (queue and audit) are strictly increasing and below `next_ipc`, reservation ids are strictly
+    increasing and below `next_xid`, and no pending reservation has been delivered. -/
+structure StagedInv (s : StagedState) : Prop where
+  room      : s.nextIpc + s.xfers.length ≤ IPC_SEQ_MAX
+  qSorted   : s.queue.Pairwise (fun a b => a.seq < b.seq)
+  qBelow    : ∀ e ∈ s.queue, e.seq < s.nextIpc
+  aSorted   : (auditSeqs s.audit).Pairwise (· < ·)
+  aBelow    : ∀ q ∈ auditSeqs s.audit, q < s.nextIpc
+  xSorted   : s.xfers.Pairwise (fun a b => a.xid < b.xid)
+  xBelow    : ∀ y ∈ s.xfers, y.xid < s.nextXid
+  cBelow    : ∀ xid q, IpcAuditEv.commit xid q ∈ s.audit → xid < s.nextXid
+  oBelow    : ∀ e ∈ s.queue, ∀ xid, e.origin = some xid → xid < s.nextXid
+  pendClean : ∀ y ∈ s.xfers, (∀ q, IpcAuditEv.commit y.xid q ∉ s.audit) ∧
+                (∀ e ∈ s.queue, e.origin ≠ some y.xid)
+
+/-- Trace predicate for T22(b): reservation `x` is either still pending with a revoked `SEND` right
+    or already resolved (its id is never reissued), and it has never been delivered. -/
+def NeverDelivered (x : XferRes) (s : StagedState) : Prop :=
+  StagedInv s ∧ x.xid < s.nextXid ∧ (∀ q, IpcAuditEv.commit x.xid q ∉ s.audit) ∧
+    (∀ e ∈ s.queue, e.origin ≠ some x.xid) ∧
+    ((x ∈ s.xfers ∧ s.sendOk x.slot = false) ∨ ∀ y ∈ s.xfers, y.xid ≠ x.xid)
+
+private theorem auditSeqs_append (a b : List IpcAuditEv) :
+    auditSeqs (a ++ b) = auditSeqs a ++ auditSeqs b := by
+  induction a with
+  | nil => rfl
+  | cons ev t ih =>
+    cases ev <;> simp only [List.cons_append, auditSeqs, ih]
+
+private theorem seq_append_sorted {l : List Nat} {n : Nat} (hs : l.Pairwise (· < ·)) (hb : ∀ q ∈ l, q < n) :
+    (l ++ [n]).Pairwise (· < ·) := by
+  rw [List.pairwise_append]
+  refine ⟨hs, List.pairwise_singleton _ _, ?_⟩
+  intro a ha b hb'
+  rw [List.mem_singleton] at hb'
+  subst hb'; exact hb a ha
+
+private theorem queue_append_sorted {q : List IpcQEntry} {e : IpcQEntry}
+    (hs : q.Pairwise (fun a b => a.seq < b.seq)) (hb : ∀ x ∈ q, x.seq < e.seq) :
+    (q ++ [e]).Pairwise (fun a b => a.seq < b.seq) := by
+  rw [List.pairwise_append]
+  refine ⟨hs, List.pairwise_singleton _ _, ?_⟩
+  intro a ha b hb'
+  rw [List.mem_singleton] at hb'
+  subst hb'; exact hb a ha
+
+private theorem drop_mem {xs : List XferRes} {xid : Nat} {y : XferRes} :
+    y ∈ stagedDropXfer xs xid ↔ y ∈ xs ∧ y.xid ≠ xid := by
+  unfold stagedDropXfer
+  rw [List.mem_filter]
+  simp
+
+private theorem drop_len_lt {xs : List XferRes} {x : XferRes} (hx : x ∈ xs) :
+    (stagedDropXfer xs x.xid).length < xs.length := by
+  unfold stagedDropXfer
+  rw [List.length_filter_lt_length_iff_exists]
+  exact ⟨x, hx, by simp⟩
+
+private theorem drop_sublist (xs : List XferRes) (xid : Nat) : (stagedDropXfer xs xid).Sublist xs :=
+  List.filter_sublist
+
+private theorem find_mem {s : StagedState} {xid : Nat} {x : XferRes} (h : stagedFindXfer s xid = some x) :
+    x ∈ s.xfers ∧ x.xid = xid := by
+  unfold stagedFindXfer at h
+  exact ⟨List.mem_of_find?_eq_some h, by simpa using List.find?_some h⟩
+
+private theorem xid_unique {l : List XferRes} (hs : l.Pairwise (fun a b => a.xid < b.xid))
+    {x y : XferRes} (hx : x ∈ l) (hy : y ∈ l) (he : x.xid = y.xid) : x = y := by
+  induction l with
+  | nil => cases hx
+  | cons a t ih =>
+    rw [List.pairwise_cons] at hs
+    rcases List.mem_cons.mp hx with hxa | hxt <;> rcases List.mem_cons.mp hy with hya | hyt
+    · rw [hxa, hya]
+    · have := hs.1 y hyt; rw [← hxa] at this; omega
+    · have := hs.1 x hxt; rw [← hya] at this; omega
+    · exact ih hs.2 hxt hyt
+
+private theorem find_of_mem {s : StagedState} (hs : s.xfers.Pairwise (fun a b => a.xid < b.xid))
+    {x : XferRes} (hx : x ∈ s.xfers) : stagedFindXfer s x.xid = some x := by
+  cases h : stagedFindXfer s x.xid with
+  | none =>
+    unfold stagedFindXfer at h
+    rw [List.find?_eq_none] at h
+    exact absurd (by simp) (h x hx)
+  | some y =>
+    have ⟨hy, hyx⟩ := find_mem h
+    rw [xid_unique hs hy hx hyx]
+
+private theorem inv_sendMove {s : StagedState} (h : StagedInv s) (fid dst slot : Nat) :
+    StagedInv (stagedStep s (.sendMove fid dst slot)).2 := by
+  show StagedInv (if s.sendOk slot && stagedSeqRoom s then _ else (false, s)).2
+  by_cases hc : (s.sendOk slot && stagedSeqRoom s) = true
+  · rw [ite_eq_left hc]
+    have hroom : s.nextIpc + s.xfers.length < IPC_SEQ_MAX := by
+      simp only [stagedSeqRoom, Bool.and_eq_true, decide_eq_true_eq] at hc; exact hc.2
+    refine ⟨?_, ?_, ?_, ?_, ?_, h.xSorted, h.xBelow, ?_, ?_, ?_⟩
+    · show s.nextIpc + 1 + s.xfers.length ≤ IPC_SEQ_MAX; omega
+    · exact queue_append_sorted h.qSorted (fun e he => h.qBelow e he)
+    · intro e he
+      rcases List.mem_append.mp he with he | he
+      · have := h.qBelow e he; show e.seq < s.nextIpc + 1; omega
+      · rw [List.mem_singleton] at he; subst he; show s.nextIpc < s.nextIpc + 1; omega
+    · show (auditSeqs (s.audit ++ [.move fid s.nextIpc])).Pairwise (· < ·)
+      rw [auditSeqs_append]
+      exact seq_append_sorted h.aSorted h.aBelow
+    · intro q hq
+      change q ∈ auditSeqs (s.audit ++ [.move fid s.nextIpc]) at hq
+      rw [auditSeqs_append] at hq
+      rcases List.mem_append.mp hq with hq | hq
+      · have := h.aBelow q hq; show q < s.nextIpc + 1; omega
+      · simp only [auditSeqs, List.mem_singleton] at hq; show q < s.nextIpc + 1; omega
+    · intro xid q hq
+      rcases List.mem_append.mp hq with hq | hq
+      · exact h.cBelow xid q hq
+      · simp at hq
+    · intro e he xid ho
+      rcases List.mem_append.mp he with he | he
+      · exact h.oBelow e he xid ho
+      · rw [List.mem_singleton] at he; subst he; cases ho
+    · intro y hy
+      have ⟨h1, h2⟩ := h.pendClean y hy
+      refine ⟨?_, ?_⟩
+      · intro q hq
+        rcases List.mem_append.mp hq with hq | hq
+        · exact h1 q hq
+        · simp at hq
+      · intro e he
+        rcases List.mem_append.mp he with he | he
+        · exact h2 e he
+        · rw [List.mem_singleton] at he; subst he; simp
+  · rw [ite_eq_right hc]; exact h
+
+private theorem inv_reserve {s : StagedState} (h : StagedInv s) (fid dst slot : Nat) (er : Bool) :
+    StagedInv (stagedStep s (.reserve fid dst slot er)).2 := by
+  show StagedInv (if s.sendOk slot && er && stagedSeqRoom s then _ else (false, s)).2
+  by_cases hc : (s.sendOk slot && er && stagedSeqRoom s) = true
+  · rw [ite_eq_left hc]
+    have hroom : s.nextIpc + s.xfers.length < IPC_SEQ_MAX := by
+      simp only [stagedSeqRoom, Bool.and_eq_true, decide_eq_true_eq] at hc; exact hc.2
+    refine ⟨?_, h.qSorted, h.qBelow, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · show s.nextIpc + (s.xfers ++ [_]).length ≤ IPC_SEQ_MAX
+      rw [List.length_append, List.length_singleton]; omega
+    · show (auditSeqs (s.audit ++ [.reserve s.nextXid])).Pairwise (· < ·)
+      rw [auditSeqs_append]; simp only [auditSeqs, List.append_nil]; exact h.aSorted
+    · intro q hq
+      change q ∈ auditSeqs (s.audit ++ [.reserve s.nextXid]) at hq
+      rw [auditSeqs_append] at hq; simp only [auditSeqs, List.append_nil] at hq
+      exact h.aBelow q hq
+    · show (s.xfers ++ [_]).Pairwise _
+      rw [List.pairwise_append]
+      refine ⟨h.xSorted, List.pairwise_singleton _ _, ?_⟩
+      intro a ha b hb
+      rw [List.mem_singleton] at hb; subst hb; exact h.xBelow a ha
+    · intro y hy
+      rcases List.mem_append.mp hy with hy | hy
+      · have := h.xBelow y hy; show y.xid < s.nextXid + 1; omega
+      · rw [List.mem_singleton] at hy; subst hy; show s.nextXid < s.nextXid + 1; omega
+    · intro xid q hq
+      rcases List.mem_append.mp hq with hq | hq
+      · have := h.cBelow xid q hq; show xid < s.nextXid + 1; omega
+      · simp at hq
+    · intro e he xid ho
+      have := h.oBelow e he xid ho; show xid < s.nextXid + 1; omega
+    · intro y hy
+      rcases List.mem_append.mp hy with hy | hy
+      · have ⟨h1, h2⟩ := h.pendClean y hy
+        refine ⟨?_, h2⟩
+        intro q hq
+        rcases List.mem_append.mp hq with hq | hq
+        · exact h1 q hq
+        · simp at hq
+      · rw [List.mem_singleton] at hy; subst hy
+        refine ⟨?_, ?_⟩
+        · intro q hq
+          rcases List.mem_append.mp hq with hq | hq
+          · have := h.cBelow _ q hq; simp at this
+          · simp at hq
+        · intro e he ho
+          have := h.oBelow e he _ ho; simp at this
+  · rw [ite_eq_right hc]; exact h
+
+/-- Shared preservation for every reservation-dropping outcome that appends a non-sequence audit event. -/
+private theorem inv_drop_resolve {s : StagedState} (h : StagedInv s) {x : XferRes} (hx : x ∈ s.xfers)
+    (ev : IpcAuditEv) (hev : auditSeqs [ev] = []) (hevc : ∀ xid q, ev ≠ .commit xid q)
+    (rec : List Nat) :
+    StagedInv { s with xfers := stagedDropXfer s.xfers x.xid, reclaimed := rec, audit := s.audit ++ [ev] } := by
+  refine ⟨?_, h.qSorted, h.qBelow, ?_, ?_, ?_, ?_, ?_, h.oBelow, ?_⟩
+  · have := drop_len_lt hx; have := h.room
+    show s.nextIpc + (stagedDropXfer s.xfers x.xid).length ≤ IPC_SEQ_MAX; omega
+  · show (auditSeqs (s.audit ++ [ev])).Pairwise (· < ·)
+    rw [auditSeqs_append, hev, List.append_nil]; exact h.aSorted
+  · intro q hq
+    change q ∈ auditSeqs (s.audit ++ [ev]) at hq
+    rw [auditSeqs_append, hev, List.append_nil] at hq
+    exact h.aBelow q hq
+  · exact h.xSorted.sublist (drop_sublist _ _)
+  · intro y hy; exact h.xBelow y (drop_mem.mp hy).1
+  · intro xid q hq
+    rcases List.mem_append.mp hq with hq | hq
+    · exact h.cBelow xid q hq
+    · rw [List.mem_singleton] at hq; exact absurd hq.symm (hevc xid q)
+  · intro y hy
+    have ⟨hy1, _⟩ := drop_mem.mp hy
+    have ⟨h1, h2⟩ := h.pendClean y hy1
+    refine ⟨?_, h2⟩
+    intro q hq
+    rcases List.mem_append.mp hq with hq | hq
+    · exact h1 q hq
+    · rw [List.mem_singleton] at hq; exact hevc _ _ hq.symm
+
+private theorem inv_commitFor {s : StagedState} (h : StagedInv s) {x : XferRes} (hx : x ∈ s.xfers) (er : Bool) :
+    StagedInv (stagedCommitFor s x er).2 := by
+  unfold stagedCommitFor
+  by_cases her : (!er) = true
+  · rw [ite_eq_left her]; exact h
+  · rw [ite_eq_right her]
+    by_cases hok : (s.sendOk x.slot && s.dstOk x.dst) = true
+    · rw [ite_eq_left hok]
+      by_cases hmax : IPC_SEQ_MAX ≤ s.nextIpc
+      · rw [ite_eq_left (decide_eq_true hmax)]; exact h
+      · rw [ite_eq_right (by simpa using hmax)]
+        have hlt := drop_len_lt hx
+        have hxb := h.xBelow x hx
+        refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+        · have := h.room
+          show s.nextIpc + 1 + (stagedDropXfer s.xfers x.xid).length ≤ IPC_SEQ_MAX; omega
+        · exact queue_append_sorted h.qSorted (fun e he => h.qBelow e he)
+        · intro e he
+          rcases List.mem_append.mp he with he | he
+          · have := h.qBelow e he; show e.seq < s.nextIpc + 1; omega
+          · rw [List.mem_singleton] at he; subst he; show s.nextIpc < s.nextIpc + 1; omega
+        · show (auditSeqs (s.audit ++ [.commit x.xid s.nextIpc])).Pairwise (· < ·)
+          rw [auditSeqs_append]
+          exact seq_append_sorted h.aSorted h.aBelow
+        · intro q hq
+          change q ∈ auditSeqs (s.audit ++ [.commit x.xid s.nextIpc]) at hq
+          rw [auditSeqs_append] at hq
+          rcases List.mem_append.mp hq with hq | hq
+          · have := h.aBelow q hq; show q < s.nextIpc + 1; omega
+          · simp only [auditSeqs, List.mem_singleton] at hq; show q < s.nextIpc + 1; omega
+        · exact h.xSorted.sublist (drop_sublist _ _)
+        · intro y hy; exact h.xBelow y (drop_mem.mp hy).1
+        · intro xid q hq
+          rcases List.mem_append.mp hq with hq | hq
+          · exact h.cBelow xid q hq
+          · rw [List.mem_singleton] at hq; injection hq with h1 _; rw [h1]; exact hxb
+        · intro e he xid ho
+          rcases List.mem_append.mp he with he | he
+          · exact h.oBelow e he xid ho
+          · rw [List.mem_singleton] at he; subst he; injection ho with h1; rw [← h1]; exact hxb
+        · intro y hy
+          have ⟨hy1, hy2⟩ := drop_mem.mp hy
+          have ⟨h1, h2⟩ := h.pendClean y hy1
+          refine ⟨?_, ?_⟩
+          · intro q hq
+            rcases List.mem_append.mp hq with hq | hq
+            · exact h1 q hq
+            · rw [List.mem_singleton] at hq; injection hq with h3 _; exact hy2 h3
+          · intro e he
+            rcases List.mem_append.mp he with he | he
+            · exact h2 e he
+            · rw [List.mem_singleton] at he; subst he
+              intro ho; injection ho with h3; exact hy2 h3.symm
+    · rw [ite_eq_right hok]
+      exact inv_drop_resolve h hx (.quarantine x.xid) rfl (fun _ _ hc => by cases hc) _
+
+private theorem stagedStep_inv {s : StagedState} (h : StagedInv s) (op : StagedOp) :
+    StagedInv (stagedStep s op).2 := by
+  cases op with
+  | sendMove fid dst slot => exact inv_sendMove h fid dst slot
+  | reserve fid dst slot er => exact inv_reserve h fid dst slot er
+  | commit xid er =>
+    show StagedInv (match stagedFindXfer s xid with
+      | none => (false, s) | some x => stagedCommitFor s x er).2
+    cases hf : stagedFindXfer s xid with
+    | none => exact h
+    | some x =>
+      have ⟨hx, _⟩ := find_mem hf
+      exact inv_commitFor h hx er
+  | abort xid =>
+    show StagedInv (match stagedFindXfer s xid with
+      | none => (false, s) | some x => stagedAbortFor s x).2
+    cases hf : stagedFindXfer s xid with
+    | none => exact h
+    | some x =>
+      have ⟨hx, _⟩ := find_mem hf
+      exact inv_drop_resolve h hx (.abort x.xid) rfl (fun _ _ hc => by cases hc) s.reclaimed
+  | recv dst =>
+    have hsub : (s.queue.eraseP (fun e => e.dst == dst)).Sublist s.queue := List.eraseP_sublist
+    refine ⟨h.room, h.qSorted.sublist hsub, fun e he => h.qBelow e (hsub.subset he), h.aSorted, h.aBelow,
+      h.xSorted, h.xBelow, h.cBelow, fun e he => h.oBelow e (hsub.subset he), ?_⟩
+    intro y hy
+    have ⟨h1, h2⟩ := h.pendClean y hy
+    exact ⟨h1, fun e he => h2 e (hsub.subset he)⟩
+  | revokeSend slot =>
+    exact ⟨h.room, h.qSorted, h.qBelow, h.aSorted, h.aBelow, h.xSorted, h.xBelow, h.cBelow, h.oBelow,
+      h.pendClean⟩
+
+private theorem nd_resolved_of_drop {x y : XferRes} {xs : List XferRes} (hy : y.xid = x.xid) :
+    ∀ z ∈ stagedDropXfer xs y.xid, z.xid ≠ x.xid := by
+  intro z hz; have := (drop_mem.mp hz).2; rw [hy] at this; exact this
+
+private theorem nd_commitFor {x : XferRes} {s : StagedState} (h : NeverDelivered x s) {y : XferRes}
+    (hy : y ∈ s.xfers) (er : Bool) : NeverDelivered x (stagedCommitFor s y er).2 := by
+  have ⟨hinv, hlt, hnc, hno, hpend⟩ := h
+  have hinv' := inv_commitFor hinv hy er
+  unfold stagedCommitFor at hinv' ⊢
+  by_cases her : (!er) = true
+  · rw [ite_eq_left her]; exact h
+  · rw [ite_eq_right her] at hinv' ⊢
+    by_cases hok : (s.sendOk y.slot && s.dstOk y.dst) = true
+    · rw [ite_eq_left hok] at hinv' ⊢
+      by_cases hmax : IPC_SEQ_MAX ≤ s.nextIpc
+      · rw [ite_eq_left (decide_eq_true hmax)]; exact h
+      · rw [ite_eq_right (by simpa using hmax)] at hinv' ⊢
+        have hne : y.xid ≠ x.xid := by
+          intro he
+          rcases hpend with ⟨hx, hso⟩ | hall
+          · have := xid_unique hinv.xSorted hy hx he
+            subst this
+            simp [hso] at hok
+          · exact hall y hy he
+        refine ⟨hinv', hlt, ?_, ?_, ?_⟩
+        · intro q hq
+          rcases List.mem_append.mp hq with hq | hq
+          · exact hnc q hq
+          · rw [List.mem_singleton] at hq; injection hq with h1 _; exact hne h1.symm
+        · intro e he
+          rcases List.mem_append.mp he with he | he
+          · exact hno e he
+          · rw [List.mem_singleton] at he; subst he
+            intro ho; injection ho with h1; exact hne h1
+        · rcases hpend with ⟨hx, hso⟩ | hall
+          · left; exact ⟨drop_mem.mpr ⟨hx, fun h => hne h.symm⟩, hso⟩
+          · right; intro z hz; exact hall z (drop_mem.mp hz).1
+    · rw [ite_eq_right hok] at hinv' ⊢
+      refine ⟨hinv', hlt, ?_, hno, ?_⟩
+      · intro q hq
+        rcases List.mem_append.mp hq with hq | hq
+        · exact hnc q hq
+        · simp at hq
+      · by_cases he : y.xid = x.xid
+        · right; exact nd_resolved_of_drop he
+        · rcases hpend with ⟨hx, hso⟩ | hall
+          · left; exact ⟨drop_mem.mpr ⟨hx, fun h => he h.symm⟩, hso⟩
+          · right; intro z hz; exact hall z (drop_mem.mp hz).1
+
+private theorem nd_step {x : XferRes} {s : StagedState} (h : NeverDelivered x s) (op : StagedOp) :
+    NeverDelivered x (stagedStep s op).2 := by
+  have ⟨hinv, hlt, hnc, hno, hpend⟩ := h
+  have hinv' := stagedStep_inv hinv op
+  cases op with
+  | sendMove fid dst slot =>
+    change StagedInv (if s.sendOk slot && stagedSeqRoom s then _ else (false, s)).2 at hinv'
+    show NeverDelivered x (if s.sendOk slot && stagedSeqRoom s then _ else (false, s)).2
+    by_cases hc : (s.sendOk slot && stagedSeqRoom s) = true
+    · rw [ite_eq_left hc] at hinv' ⊢
+      refine ⟨hinv', hlt, ?_, ?_, hpend⟩
+      · intro q hq
+        rcases List.mem_append.mp hq with hq | hq
+        · exact hnc q hq
+        · simp at hq
+      · intro e he
+        rcases List.mem_append.mp he with he | he
+        · exact hno e he
+        · rw [List.mem_singleton] at he; subst he; simp
+    · rw [ite_eq_right hc]; exact h
+  | reserve fid dst slot er =>
+    change StagedInv (if s.sendOk slot && er && stagedSeqRoom s then _ else (false, s)).2 at hinv'
+    show NeverDelivered x (if s.sendOk slot && er && stagedSeqRoom s then _ else (false, s)).2
+    by_cases hc : (s.sendOk slot && er && stagedSeqRoom s) = true
+    · rw [ite_eq_left hc] at hinv' ⊢
+      refine ⟨hinv', ?_, ?_, hno, ?_⟩
+      · show x.xid < s.nextXid + 1; omega
+      · intro q hq
+        rcases List.mem_append.mp hq with hq | hq
+        · exact hnc q hq
+        · simp at hq
+      · rcases hpend with ⟨hx, hso⟩ | hall
+        · left; exact ⟨List.mem_append.mpr (Or.inl hx), hso⟩
+        · right; intro z hz
+          rcases List.mem_append.mp hz with hz | hz
+          · exact hall z hz
+          · rw [List.mem_singleton] at hz; subst hz; show s.nextXid ≠ x.xid; omega
+    · rw [ite_eq_right hc]; exact h
+  | commit xid er =>
+    show NeverDelivered x (match stagedFindXfer s xid with
+      | none => (false, s) | some y => stagedCommitFor s y er).2
+    cases hf : stagedFindXfer s xid with
+    | none => exact h
+    | some y => exact nd_commitFor h (find_mem hf).1 er
+  | abort xid =>
+    change StagedInv (match stagedFindXfer s xid with
+      | none => (false, s) | some y => stagedAbortFor s y).2 at hinv'
+    show NeverDelivered x (match stagedFindXfer s xid with
+      | none => (false, s) | some y => stagedAbortFor s y).2
+    cases hf : stagedFindXfer s xid with
+    | none => exact h
+    | some y =>
+      rw [hf] at hinv'
+      refine ⟨hinv', hlt, ?_, hno, ?_⟩
+      · intro q hq
+        rcases List.mem_append.mp hq with hq | hq
+        · exact hnc q hq
+        · simp at hq
+      · by_cases he : y.xid = x.xid
+        · right; exact nd_resolved_of_drop he
+        · rcases hpend with ⟨hx, hso⟩ | hall
+          · left; exact ⟨drop_mem.mpr ⟨hx, fun h => he h.symm⟩, hso⟩
+          · right; intro z hz; exact hall z (drop_mem.mp hz).1
+  | recv dst =>
+    have hsub : (s.queue.eraseP (fun e => e.dst == dst)).Sublist s.queue := List.eraseP_sublist
+    exact ⟨hinv', hlt, hnc, fun e he => hno e (hsub.subset he), hpend⟩
+  | revokeSend slot =>
+    refine ⟨hinv', hlt, hnc, hno, ?_⟩
+    rcases hpend with ⟨hx, hso⟩ | hall
+    · left
+      refine ⟨hx, ?_⟩
+      show (if x.slot = slot then false else s.sendOk x.slot) = false
+      by_cases hs : x.slot = slot
+      · rw [ite_eq_left hs]
+      · rw [ite_eq_right hs]; exact hso
+    · right; exact hall
+
+private theorem nd_run {x : XferRes} (ops : List StagedOp) :
+    ∀ s, NeverDelivered x s → NeverDelivered x (stagedRun s ops) := by
+  induction ops with
+  | nil => intro s h; exact h
+  | cons op rest ih => intro s h; exact ih _ (nd_step h op)
+
+private theorem stagedInit_inv (sendOk dstOk : Nat → Bool) : StagedInv (stagedInit sendOk dstOk) := by
+  refine ⟨Nat.zero_le _, List.Pairwise.nil, ?_, List.Pairwise.nil, ?_, List.Pairwise.nil, ?_, ?_, ?_, ?_⟩ <;>
+    intros <;> simp_all [stagedInit, auditSeqs]
+
+private theorem stagedRun_inv (ops : List StagedOp) : ∀ s, StagedInv s → StagedInv (stagedRun s ops) := by
+  induction ops with
+  | nil => intro s h; exact h
+  | cons op rest ih => intro s h; exact ih _ (stagedStep_inv h op)
+
+/-- Every step only appends to the ghost audit log and never lowers either id counter. -/
+private theorem stagedStep_mono (s : StagedState) (op : StagedOp) :
+    s.audit <+: (stagedStep s op).2.audit ∧ s.nextIpc ≤ (stagedStep s op).2.nextIpc ∧
+      s.nextXid ≤ (stagedStep s op).2.nextXid := by
+  have hpre : ∀ ev : IpcAuditEv, s.audit <+: s.audit ++ [ev] := fun ev => List.prefix_append _ _
+  have hid : s.audit <+: s.audit ∧ s.nextIpc ≤ s.nextIpc ∧ s.nextXid ≤ s.nextXid :=
+    ⟨List.prefix_refl _, Nat.le_refl _, Nat.le_refl _⟩
+  cases op with
+  | sendMove fid dst slot =>
+    by_cases hc : (s.sendOk slot && stagedSeqRoom s) = true
+    · simp only [stagedStep, hc, ↓reduceIte]; exact ⟨hpre _, Nat.le_succ _, Nat.le_refl _⟩
+    · simp only [stagedStep, hc, Bool.false_eq_true, ↓reduceIte]; exact hid
+  | reserve fid dst slot er =>
+    by_cases hc : (s.sendOk slot && er && stagedSeqRoom s) = true
+    · simp only [stagedStep, hc, ↓reduceIte]; exact ⟨hpre _, Nat.le_refl _, Nat.le_succ _⟩
+    · simp only [stagedStep, hc, Bool.false_eq_true, ↓reduceIte]; exact hid
+  | commit xid er =>
+    cases hf : stagedFindXfer s xid with
+    | none => simp only [stagedStep, hf]; exact hid
+    | some y =>
+      simp only [stagedStep, hf, stagedCommitFor]
+      by_cases her : (!er) = true
+      · simp only [her, ↓reduceIte]; exact hid
+      · simp only [her, Bool.false_eq_true, ↓reduceIte]
+        by_cases hok : (s.sendOk y.slot && s.dstOk y.dst) = true
+        · simp only [hok, ↓reduceIte]
+          by_cases hmax : IPC_SEQ_MAX ≤ s.nextIpc
+          · simp only [hmax, decide_true, ↓reduceIte]; exact hid
+          · simp only [hmax, decide_false, Bool.false_eq_true, ↓reduceIte]
+            exact ⟨hpre _, Nat.le_succ _, Nat.le_refl _⟩
+        · simp only [hok, Bool.false_eq_true, ↓reduceIte]; exact ⟨hpre _, Nat.le_refl _, Nat.le_refl _⟩
+  | abort xid =>
+    cases hf : stagedFindXfer s xid with
+    | none => simp only [stagedStep, hf]; exact hid
+    | some y => simp only [stagedStep, hf, stagedAbortFor]; exact ⟨hpre _, Nat.le_refl _, Nat.le_refl _⟩
+  | recv dst => exact hid
+  | revokeSend slot => exact hid
+
+private theorem stagedRun_mono (ops : List StagedOp) : ∀ s,
+    s.audit <+: (stagedRun s ops).audit ∧ s.nextIpc ≤ (stagedRun s ops).nextIpc := by
+  induction ops with
+  | nil => intro s; exact ⟨List.prefix_refl _, Nat.le_refl _⟩
+  | cons op rest ih =>
+    intro s
+    have ⟨h1, h2, _⟩ := stagedStep_mono s op
+    have ⟨h3, h4⟩ := ih (stagedStep s op).2
+    exact ⟨h1.trans h3, Nat.le_trans h2 h4⟩
+
+/-- A pending reservation always commits (delivered or quarantined) once effect room exists. -/
+private theorem staged_commit_never_exhausted {s : StagedState} (h : StagedInv s) {x : XferRes}
+    (hx : x ∈ s.xfers) : (stagedStep s (.commit x.xid true)).1 = true := by
+  show (match stagedFindXfer s x.xid with
+    | none => (false, s) | some y => stagedCommitFor s y true).1 = true
+  rw [find_of_mem h.xSorted hx]
+  show (stagedCommitFor s x true).1 = true
+  unfold stagedCommitFor
+  have hpos : 0 < s.xfers.length := List.length_pos_iff_exists_mem.mpr ⟨x, hx⟩
+  have hroom := h.room
+  have hmax : ¬ IPC_SEQ_MAX ≤ s.nextIpc := by omega
+  by_cases hok : (s.sendOk x.slot && s.dstOk x.dst) = true
+  · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hok, hmax, decide_false]
+  · simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hok]
+
+/-- One-step T22(b): a commit whose sender lost its `SEND` right never touches the receiver queue or
+    the sequence counter, and its only audit trace is the quarantine record. -/
+private theorem staged_commit_revoked_step {s : StagedState} (h : StagedInv s) {x : XferRes}
+    (hx : x ∈ s.xfers) (hso : s.sendOk x.slot = false) (er : Bool) :
+    (stagedStep s (.commit x.xid er)).2.queue = s.queue ∧
+    (stagedStep s (.commit x.xid er)).2.nextIpc = s.nextIpc ∧
+    ((stagedStep s (.commit x.xid er)).1 = true →
+      (stagedStep s (.commit x.xid er)).2.audit = s.audit ++ [.quarantine x.xid] ∧
+      x.fid ∈ (stagedStep s (.commit x.xid er)).2.reclaimed ∧
+      x ∉ (stagedStep s (.commit x.xid er)).2.xfers) ∧
+    ((stagedStep s (.commit x.xid er)).1 = false → (stagedStep s (.commit x.xid er)).2 = s) := by
+  have hf := find_of_mem h.xSorted hx
+  have hstep : stagedStep s (.commit x.xid er) = stagedCommitFor s x er := by
+    show (match stagedFindXfer s x.xid with
+      | none => (false, s) | some y => stagedCommitFor s y er) = _
+    rw [hf]
+  rw [hstep]
+  unfold stagedCommitFor
+  have hok : (s.sendOk x.slot && s.dstOk x.dst) = false := by rw [hso, Bool.false_and]
+  cases er with
+  | false =>
+    rw [ite_eq_left (by decide : (!false) = true)]
+    exact ⟨rfl, rfl, (fun hc => Bool.noConfusion hc), (fun _ => rfl)⟩
+  | true =>
+    rw [ite_eq_right (by decide : ¬ ((!true) = true)),
+      ite_eq_right (by rw [hok]; decide : ¬ ((s.sendOk x.slot && s.dstOk x.dst) = true))]
+    refine ⟨rfl, rfl, (fun _ => ⟨rfl, List.mem_cons_self .., ?_⟩), (fun hc => Bool.noConfusion hc)⟩
+    intro hm
+    exact (drop_mem.mp hm).2 rfl
+
+
+/-- T22 (`staged_xfer_seq_reservation_send_recheck`): over the staged transfer state machine of
+    `lib/exp/os_ref_ipc.aln` (`send-seq-room-p` admission, reservation, commit, quarantine, abort,
+    receive and sender-slot revocation): (a) `StagedInv` holds at boot and along every finite trace,
+    where the ghost audit log only grows, `next_ipc` never decreases and never passes
+    `os-ctr-max`, and the issued sequence numbers (audit and queue) are strictly increasing, hence
+    distinct and never wrapped; (a') every pending reservation commits (delivered or quarantined)
+    once effect room exists, so the ceiling reservation never strands a transfer with "sequence
+    exhausted"; (b) a commit whose sender lost its `SEND` right leaves the receiver queue and
+    `next_ipc` untouched, records only `quarantine`, reclaims the frame into kernel custody and
+    retires the reservation (or, without effect room, changes nothing); (b') along EVERY later
+    finite trace that reservation is never delivered: no `commit` audit record and no queue entry
+    ever carries its id. -/
+theorem staged_xfer_seq_reservation_send_recheck :
+    (∀ sendOk dstOk, StagedInv (stagedInit sendOk dstOk)) ∧
+    (∀ (s : StagedState) (ops : List StagedOp), StagedInv s →
+      StagedInv (stagedRun s ops) ∧ s.audit <+: (stagedRun s ops).audit ∧
+      s.nextIpc ≤ (stagedRun s ops).nextIpc ∧ (stagedRun s ops).nextIpc ≤ IPC_SEQ_MAX ∧
+      (auditSeqs (stagedRun s ops).audit).Pairwise (· < ·) ∧
+      (∀ q ∈ auditSeqs (stagedRun s ops).audit, q < IPC_SEQ_MAX) ∧
+      (stagedRun s ops).queue.Pairwise (fun a b => a.seq < b.seq)) ∧
+    (∀ (s : StagedState) (x : XferRes), StagedInv s → x ∈ s.xfers →
+      (stagedStep s (.commit x.xid true)).1 = true) ∧
+    (∀ (s : StagedState) (x : XferRes) (er : Bool), StagedInv s → x ∈ s.xfers →
+      s.sendOk x.slot = false →
+      (stagedStep s (.commit x.xid er)).2.queue = s.queue ∧
+      (stagedStep s (.commit x.xid er)).2.nextIpc = s.nextIpc ∧
+      ((stagedStep s (.commit x.xid er)).1 = true →
+        (stagedStep s (.commit x.xid er)).2.audit = s.audit ++ [.quarantine x.xid] ∧
+        x.fid ∈ (stagedStep s (.commit x.xid er)).2.reclaimed ∧
+        x ∉ (stagedStep s (.commit x.xid er)).2.xfers) ∧
+      ((stagedStep s (.commit x.xid er)).1 = false → (stagedStep s (.commit x.xid er)).2 = s)) ∧
+    (∀ (s : StagedState) (x : XferRes) (ops : List StagedOp), StagedInv s → x ∈ s.xfers →
+      s.sendOk x.slot = false →
+      (∀ q, IpcAuditEv.commit x.xid q ∉ (stagedRun s ops).audit) ∧
+      (∀ e ∈ (stagedRun s ops).queue, e.origin ≠ some x.xid)) := by
+  refine ⟨stagedInit_inv, ?_, fun s x h hx => staged_commit_never_exhausted h hx,
+    fun s x er h hx hso => staged_commit_revoked_step h hx hso er, ?_⟩
+  · intro s ops h
+    have hinv := stagedRun_inv ops s h
+    have ⟨hpre, hmono⟩ := stagedRun_mono ops s
+    have hmax : (stagedRun s ops).nextIpc ≤ IPC_SEQ_MAX := by have := hinv.room; omega
+    refine ⟨hinv, hpre, hmono, hmax, hinv.aSorted, ?_, hinv.qSorted⟩
+    intro q hq
+    have := hinv.aBelow q hq
+    omega
+  · intro s x ops h hx hso
+    have hnd : NeverDelivered x s :=
+      ⟨h, h.xBelow x hx, (h.pendClean x hx).1, (h.pendClean x hx).2, Or.inl ⟨hx, hso⟩⟩
+    have ⟨_, _, hnc, hno, _⟩ := nd_run ops s hnd
+    exact ⟨hnc, hno⟩
+
+/-! ### Wave 11 Non-Vacuity Witness (T19..T22) -/
+
+/-- Concrete ring with every 32-bit counter at `0xffffffff`, about to wrap. -/
+def ring32WrapWitness : Ring32 Nat :=
+  { head := 0xFFFFFFFF#32, tail := 0xFFFFFFFF#32, mask := 3#32, slots := fun _ => 0 }
+
+/-- Concrete corrupted ring header (`head = 5`, `tail = 2`, `mask = 3`). -/
+def ring32CorruptWitness : Ring32 Nat :=
+  { head := 5#32, tail := 2#32, mask := 3#32, slots := fun _ => 0 }
+
+/-- Concrete staged trace: two reservations, revocation of the first sender slot, then both commits
+    (the first quarantines, the second delivers sequence 0). -/
+def stagedWitnessOps : List StagedOp :=
+  [.reserve 7 2 1 true, .reserve 8 2 3 true, .revokeSend 1, .commit 0 true, .commit 1 true,
+   .commit 0 true]
+
+/-- Concrete staged state at the sequence ceiling with one outstanding reservation. -/
+def stagedCeilWitness : StagedState :=
+  { stagedInit (fun _ => true) (fun _ => true) with
+    nextIpc := IPC_SEQ_MAX - 1, nextXid := 1, xfers := [{ xid := 0, fid := 9, dst := 2, slot := 1 }],
+    audit := [.reserve 0] }
+
+/-- Non-vacuity check confirming accept, reject, wraparound, retirement and revocation witnesses
+    across all four Wave 11 formal models (T19..T22). -/
+private theorem wave11_nonvacuity_witness :
+    -- T19: positive accept, mismatch reject, and forged `0`, `-1`, `INT64_MIN` rejects; INT64_MAX accepts;
+    -- the selected-epoch `cap_check` agrees, including the rights-failure path
+    capEpochAccept 5#64 5#64 = true ∧ capEpochAccept 5#64 6#64 = false ∧
+    capEpochAccept 0#64 0#64 = false ∧ capEpochAccept (-1#64) (-1#64) = false ∧
+    capEpochAccept 0x8000000000000000#64 0x8000000000000000#64 = false ∧
+    capEpochAccept OBJ_EPOCH_SAT OBJ_EPOCH_SAT = true ∧
+    capCheckSelected 5#64 5#64 true = true ∧ capCheckSelected 5#64 5#64 false = false ∧
+    capCheckSelected 0#64 0#64 true = false ∧ capCheckSelected (-1#64) (-1#64) true = false ∧
+    -- T20: fresh `0 -> 1 -> 2` invalidates epoch 1; retired stays `-1`; INT64_MAX retires with `-2`
+    (objRun { epoch := 0#64, owner := 0#32, kind := 0#16, state := 0#16 } [.init 10#32 2#16]).epoch = 1#64 ∧
+    (objRun { epoch := 0#64, owner := 0#32, kind := 0#16, state := 0#16 }
+      [.init 10#32 2#16, .init 11#32 2#16]).epoch = 2#64 ∧
+    capEpochAccept 1#64 (objRun { epoch := 0#64, owner := 0#32, kind := 0#16, state := 0#16 }
+      [.init 10#32 2#16, .init 11#32 2#16]).epoch = false ∧
+    (objRun { epoch := -1#64, owner := 0#32, kind := 0#16, state := 0#16 }
+      [.init 99#32 1#16, .revokeAll, .init 7#32 1#16]).epoch = -1#64 ∧
+    (objInit { epoch := OBJ_EPOCH_SAT, owner := 0#32, kind := 0#16, state := 1#16 } 12#32 1#16).1 = -2#64 ∧
+    (objInit { epoch := OBJ_EPOCH_SAT, owner := 0#32, kind := 0#16, state := 1#16 } 12#32 1#16).2.epoch = -1#64 ∧
+    -- T21: two pushes wrap `tail` `0xffffffff -> 0 -> 1`, pops return 501 then 502 with `head` wrapping,
+    -- a third pop fails, and the corrupted header rejects both push and pop
+    ((ring32Push ring32WrapWitness 501).map (fun r => r.tail)) = some 0#32 ∧
+    ((ring32Push ring32WrapWitness 501).bind (fun r => ring32Push r 502)).map
+      (fun r => (r.tail, (ring32Used r).toNat)) = some (1#32, 2) ∧
+    (((ring32Push ring32WrapWitness 501).bind (fun r => ring32Push r 502)).bind ring32Pop).map
+      (fun p => (p.1, p.2.head)) = some (501, 0#32) ∧
+    ((((ring32Push ring32WrapWitness 501).bind (fun r => ring32Push r 502)).bind ring32Pop).bind
+      (fun p => ring32Pop p.2)).map (fun p => (p.1, p.2.head)) = some (502, 1#32) ∧
+    (((((ring32Push ring32WrapWitness 501).bind (fun r => ring32Push r 502)).bind ring32Pop).bind
+      (fun p => ring32Pop p.2)).bind (fun p => ring32Pop p.2)).isNone = true ∧
+    (ring32Push ring32CorruptWitness 77).isNone = true ∧ (ring32Pop ring32CorruptWitness).isNone = true ∧
+    -- T22: revoked sender quarantines without a sequence number, the other reservation delivers seq 0,
+    -- a replayed commit fails; at the ceiling a new send is refused but the reservation still commits
+    (stagedRun (stagedInit (fun _ => true) (fun _ => true)) stagedWitnessOps).audit =
+      [.reserve 0, .reserve 1, .quarantine 0, .commit 1 0] ∧
+    (stagedRun (stagedInit (fun _ => true) (fun _ => true)) stagedWitnessOps).queue =
+      [{ seq := 0, fid := 8, dst := 2, origin := some 1 }] ∧
+    (stagedRun (stagedInit (fun _ => true) (fun _ => true)) stagedWitnessOps).reclaimed = [7] ∧
+    (stagedRun (stagedInit (fun _ => true) (fun _ => true)) stagedWitnessOps).nextIpc = 1 ∧
+    (stagedStep stagedCeilWitness (.sendMove 5 2 1)).1 = false ∧
+    (stagedStep stagedCeilWitness (.reserve 5 2 1 true)).1 = false ∧
+    (stagedStep stagedCeilWitness (.commit 0 true)).1 = true ∧
+    (stagedStep stagedCeilWitness (.commit 0 true)).2.nextIpc = IPC_SEQ_MAX ∧
+    StagedInv stagedCeilWitness := by
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, rfl, rfl, by decide, rfl,
+    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+  refine ⟨by decide, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    intros <;> simp_all [stagedCeilWitness, stagedInit, auditSeqs]
 
 end AlienOS

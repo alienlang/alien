@@ -230,11 +230,13 @@ static int warm_canaries_match(const uint8_t *ram, int dirty) {
            vblk_rd64(ram + WARM_GUEST_HIGH_GPA) == (dirty ? ~WARM_GUEST_CANARY : 0u);
 }
 
-static int warm_capture(WarmVm *w, const WarmMsrs *plan) {
+static int warm_capture(WarmVm *w, const WarmMsrs *plan, int allow_tsc_direct) {
     Vm *vm = &w->vm;
-    if (warm_drain_io(vm) != 0 || warm_cpu_capture(vm, &w->cpu, plan) != 0) return -1;
+    if (warm_drain_io(vm) != 0 || warm_cpu_capture(vm, &w->cpu, plan, allow_tsc_direct) != 0) return -1;
     w->vblk = vm->vblk;
     w->com1 = vm->com1;
+    w->com1.idle_lsr_polls = 0u;
+    w->com1.eof_lsr_polls = 0u;
     w->clean_ram = mmap(NULL, (size_t)GUEST_RAM_SIZE, PROT_READ | PROT_WRITE,
                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (w->clean_ram == MAP_FAILED || madvise(w->clean_ram, (size_t)GUEST_RAM_SIZE, MADV_DONTFORK) != 0)
@@ -322,7 +324,8 @@ static int warm_verify_clean(const WarmVm *w) {
 
 /* Establish one private dirty-log epoch per checkpoint. Never reuse a bitmap
  * against a different RAM image; pre-banner and ready can have different RAM. */
-static int vm_warm_init(WarmVm *w, const char *kernel, const char *disk, WarmMode mode, const WarmMsrs *plan) {
+static int vm_warm_init(WarmVm *w, const char *kernel, const char *disk, WarmMode mode,
+                        const WarmMsrs *plan, int allow_tsc_direct) {
     static const VmQuirks none;
     memset(w, 0, sizeof *w);
     w->hash_fd = -1;
@@ -351,7 +354,7 @@ static int vm_warm_init(WarmVm *w, const char *kernel, const char *disk, WarmMod
         }
     }
     if ((mode != WARM_PVH && vm_run_until(&w->vm, mode == WARM_READY ? VM_STOP_BANNER : VM_STOP_PRE_BANNER) != 0) ||
-        warm_capture(w, plan) != 0 || vm_run_until(&w->vm, VM_STOP_PS) != 0 || warm_dirty_tenant(w) != 0)
+        warm_capture(w, plan, allow_tsc_direct) != 0 || vm_run_until(&w->vm, VM_STOP_PS) != 0 || warm_dirty_tenant(w) != 0)
         goto fail;
     return 0;
 fail:

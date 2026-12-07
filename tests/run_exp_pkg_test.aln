@@ -1,6 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|md_thermo|rf_network|astro_ephem] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|plasma_mhd|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|plasma_mhd|color_cie|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|sharm_optics|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery] ...
+;;;   echem_battery Pure kinetics and CV, equivalent circuit fits, and single-particle cell simulation.
+;;;   plasma_mhd Pure Boris/Vay, 1D HLLD and kinetic dispersion; AIR-L, SHA-256 parity and 51,200 hostile trials.
 ;;;   sph_xpbd Pure SPH kernels and particle grids, WCSPH and PBF, XPBD material and contact oracles.
 ;;;   mvg Pure multiple-view geometry, robust pose and bundle adjustment, AIR-L and 52,800 edge trials.
 ;;;   gopt  Pure CMA-ES, SHADE/DE, Nelder-Mead, Powell, and DIRECT; AIR-L, target parity and 51,200 edge trials.
@@ -30,6 +33,7 @@
 ;;;   multigrid Pure geometric and algebraic solvers, Galerkin audits and wide-int validation.
 ;;;   sparse_direct Pure AMD/RCM/etree/counts, sparse Cholesky/LDL^T/LU, and Lanczos eigsh/svds oracles with pinned SHA-256 parity across all modes + AArch64, plus 52,000 hostile/wide-int trials at -O2, GC64K, and AArch64.
 ;;;   spice Pure MNA DC/AC/transient physics oracles, SHA-256 target parity, and 50k bounded malformed cases.
+;;;   hydro_pipe Pressurized hydraulics, aquifer wells and porous flow with cross-target and hostile-input checks.
 ;;;   bio  Pure sequence codecs, affine alignment, Myers and minimizer oracles; 50k malformed cases under -O2 and GC64K.
 ;;;   cp  Pure finite-domain constraint oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
 ;;;   smt Pure EUF/LRA/UFLRA exact oracles and SHA-256 target parity; 50k malformed/edge cases under -O2 and GC64K.
@@ -247,8 +251,9 @@
 ;;;         oracle/property suite (tests/exp_geo_test.aln, --strict-types --caps none, pinned SHA-256 parity digest)
 ;;;         and the hostile/mutation suite (tests/exp_geo_hostile_test.aln, --caps io,fs-ro: crafted attacks plus
 ;;;         240,000 WKB/WKT/GeoJSON mutants, no raise, 250 ms per-input bound, peak RSS < 1 GiB) and the review
-;;;         regressions (tests/exp_geo_regress_test.aln, --caps io,fs-ro,try) and the R65 hole-order regression
-;;;         (tests/exp_geo_r65_regress_test.aln, --caps none) in every mode and AArch64 -O2 under qemu-aarch64.
+;;;         regressions (tests/exp_geo_regress_test.aln, --caps io,fs-ro,try), the R65 hole-order regression
+;;;         (tests/exp_geo_r65_regress_test.aln, --caps none) and the R93 certified-Delaunay hull-edge split
+;;;         regression (tests/exp_geo_r93_regress_test.aln, --caps none) in every mode and AArch64 -O2 under qemu-aarch64.
 ;;;   geodesy  Pure ellipsoid, geodesic and projection oracles, 4-mode SHA-256 parity, and 51,200 edge trials per heap size.
 ;;;   tsa     Exact ARIMA, GJR-GARCH, VAR and diagnostic oracles; four-mode SHA-256 and 51,200 edge trials.
 ;;;   nfilt   Nonlinear Gaussian, particle and interacting multiple-model filters.
@@ -3145,6 +3150,7 @@
       (run-reject-check repo-dir alien tmp-dir "mvg-private-options.aln" "mvg raw BA policy constructor is private"
         "(import exp.mvg_ba :as b)\n(def main () (b/make-mvgbaoptions 5 0.01 'l2 1.0 t -1))\n" "not exported")
       (transcript-parity repo-dir alien tmp-dir "exp_mvg_sfm" "tests/exp_mvg_sfm_test.aln")
+      (transcript-parity repo-dir alien tmp-dir "exp_mvg_scale" "tests/exp_mvg_scale_test.aln")
       (run-mvg-edge repo-dir alien tmp-dir))))
 
 ;; Enforces both collector and process memory bounds for the pure malformed-input corpus.
@@ -3412,6 +3418,40 @@
       (transcript-parity repo alien tmp "exp_astro_ephem" "tests/exp_astro_ephem_test.aln")
       (run-astro-edge repo alien tmp))))
 
+;; Measure both heap usage and process RSS while the cross-module hostile corpus runs.
+(def- plasma-edge ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "plasma-edge")) (timer (sh/find-gnu-time)) (shell (sh/which "sh"))
+         (rss (and (stringp timer) (stringp shell)))
+         (cmd (if rss (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c" "ulimit -v 1048576; \"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (marker "PLASMA_EDGE_OK trials=51200 finite-ok=6400 rejected=44800 raises=0 nonfinite-ok=0")
+         (bounds (vec 16777216 134217728 (if rss 32768 0) 45))
+         (built (run-marker-check repo "plasma strict edge build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                    "tests/exp_plasma_mhd_edge_test.aln" "--bin" bin) nil nil tally)))
+    (if rss nil (print "[SKIP] plasma edge RSS: GNU time or sh not found"))
+    (if (sh/file-p bin)
+      (->> built
+        (run-peak-live-case cmd "plasma 51,200 trials -O2" "main" marker bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "plasma 51,200 trials GC64K" "main" marker bounds))
+      built)))
+
+;; Check the package surface, strict AIR-L, and raw numeric parity across optimization, heap, and ISA.
+(def- run-plasma-mhd ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((mods (list "plasma_orbit" "plasma_mhd" "plasma_disp")) (ver (sh/path-join repo "build/alien-ir-verify"))
+         (checked (->> tally
+                    (run-catalog-count repo)
+                    (run-pdf-compiles repo alien tmp mods)
+                    (run-reject-check repo alien tmp "plasma-private-limits.aln" "plasma raw limits constructor is private"
+                      "(import exp.plasma_orbit :as p)\n(def main () (p/make-plasmalimits 10 10 100))\n" "not exported")
+                    (run-reject-check repo alien tmp "plasma-private-particle.aln" "plasma raw particle constructor is private"
+                      "(import exp.plasma_orbit :as p)\n(def main () (p/make-plasmaparticle 1.0 1.0 1.0))\n" "not exported")))
+         (verified (if (sh/exec-p ver) (verify-exp-air-modules repo alien tmp ver mods checked)
+                      (progn (print "[SKIP] plasma AIR-L: alien-ir-verify not found") checked))))
+    (->> verified
+      (transcript-parity repo alien tmp "exp_plasma_mhd" "tests/exp_plasma_mhd_test.aln")
+      (transcript-parity repo alien tmp "exp_plasma_mhd_review" "tests/exp_plasma_mhd_review_test.aln")
+      (plasma-edge repo alien tmp))))
+
 ;; Counts the displayed package headings, grouped classical modules, and scripting table entries.
 (def- catalog-count (lines apps scripts)
   (if (null lines) (cons apps scripts)
@@ -3485,6 +3525,68 @@
       (transcript-parity repo alien tmp "exp_md_thermo" "tests/exp_md_thermo_test.aln")
       (transcript-parity repo alien tmp "exp_md_thermo_review" "tests/exp_md_thermo_review_test.aln")
       (md-thermo-edges repo alien tmp))))
+
+;; Run the corpus twice with explicit heap, live-byte, process-RSS and elapsed-time bounds.
+(def- chem-edge ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "chem_edge")) (timer (sh/find-gnu-time)) (shell (sh/which "sh"))
+         (rss (and (stringp timer) (stringp shell)))
+         (cmd (if rss (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c" "ulimit -v 1048576; \"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (marker "CHEM_EDGE_OK trials=51200 finite-ok=6400 rejected=44800 raises=0 nonfinite-ok=0 ALL_TESTS_PASSED")
+         (bounds (vec 8388608 268435456 (if rss 65536 0) 45))
+         (compiled (run-marker-check repo "chemistry strict edge build"
+                     (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/exp_chem_kinetics_edge_test.aln"
+                       "--bin" bin) nil nil tally)))
+    (if rss nil (print "[SKIP] chemistry edge RSS: GNU time or sh not found"))
+    (if (sh/file-p bin)
+      (->> compiled
+        (run-peak-live-case cmd "chemistry 51,200 trials -O2" "main" marker bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "chemistry 51,200 trials GC64K" "main" marker bounds))
+      compiled)))
+
+;; Prove that emitted AIR-L and numeric stdout agree with the strict and cross-target gates.
+(def- run-chem-kinetics ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((mods (list "chem_stoich" "chem_equil" "chem_kinetics")) (ir (sh/path-join repo "build/alien-ir-verify"))
+         (checked (->> tally (run-catalog-count repo) (run-pdf-compiles repo alien tmp mods)))
+         (air (if (sh/exec-p ir) (verify-exp-air-modules repo alien tmp ir mods checked)
+                (progn (print "[SKIP] chemistry AIR-L: alien-ir-verify not found") checked))))
+    (->> air
+      (transcript-parity repo alien tmp "exp_chem_kinetics" "tests/exp_chem_kinetics_test.aln")
+      (transcript-parity repo alien tmp "exp_chem_kinetics_review" "tests/exp_chem_kinetics_review_test.aln")
+      (chem-edge repo alien tmp))))
+
+;; Limit the hostile-input campaign in both nursery modes, with RSS measurement when available.
+(def- hydro-edges ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp "hydro-edge")) (timer (sh/find-gnu-time)) (shell (sh/which "sh"))
+         (measure (and (stringp timer) (stringp shell)))
+         (marker "HYDRO_EDGE_OK trials=51200 finite-ok=6400 rejected=44800 raises=0 nonfinite-ok=0")
+         (bounds (vec 8388608 268435456 (if measure 65536 0) 45))
+         (cmd (if measure (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c"
+                          "ulimit -v 1048576; \"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (built (run-marker-check repo "exp.hydro_pipe strict edge build" (list alien "-O2" "--strict-types" "--caps" "none"
+                   "--lib-dir" "lib" "--file" "tests/exp_hydro_pipe_edge_test.aln" "--bin" bin) nil nil tally)))
+    (if measure nil (print "[SKIP] hydro edge RSS: GNU time or sh not found"))
+    (if (sh/file-p bin)
+      (->> built
+        (run-peak-live-case cmd "hydro 51,200 edge inputs -O2" "main" marker bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "hydro 51,200 edge inputs GC64K" "main" marker bounds))
+      built)))
+
+;; Require strict zero-capability builds and verified AIR-L, and then compare complete oracle transcripts.
+(def- run-hydro-pipe ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((mods (list "hydro_pipe" "hydro_well" "hydro_porous")) (ir (sh/path-join repo "build/alien-ir-verify"))
+         (t0 (->> tally
+               (run-catalog-count repo)
+               (run-pdf-compiles repo alien tmp mods)
+               (run-reject-check repo alien tmp "hydro-private-limit.aln" "hydro raw limits constructor stays private"
+                 "(import exp.hydro_pipe :as h)\n(def main () (h/make-hydrolimits 1 1 1))\n" "not exported")
+               (run-reject-check repo alien tmp "hydro-private-soil.aln" "hydro raw soil constructor stays private"
+                 "(import exp.hydro_porous :as h)\n(def main () (h/make-hydrosoil 0.1 0.4 2.0 2.0 1.0))\n" "not exported")))
+         (t1 (if (sh/exec-p ir) (verify-exp-air-modules repo alien tmp ir mods t0)
+               (progn (print "[SKIP] hydro AIR-L: alien-ir-verify not found") t0))))
+    (->> t1
+      (transcript-parity repo alien tmp "exp_hydro_pipe" "tests/exp_hydro_pipe_test.aln")
+      (transcript-parity repo alien tmp "exp_hydro_pipe_review" "tests/exp_hydro_pipe_review_test.aln")
+      (hydro-edges repo alien tmp))))
 
 ;; Runs the OT numerical and hostile corpora, pinning the same raw result digest on both architectures.
 (def- run-ot ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
@@ -3884,7 +3986,10 @@
     (run-caps-a64 repo-dir alien tmp-dir "exp_geo_regress" "tests/exp_geo_regress_test.aln" "io,fs-ro,try")
     (run-modes repo-dir alien "exp_geo_r65_regress 100,000 ascending holes, tied hole order" "tests/exp_geo_r65_regress_test.aln"
       (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
-    (run-pure-a64 repo-dir alien tmp-dir "exp_geo_r65_regress" "tests/exp_geo_r65_regress_test.aln")))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_geo_r65_regress" "tests/exp_geo_r65_regress_test.aln")
+    (run-modes repo-dir alien "exp_geo_r93_regress certified Delaunay meshes after hull-edge splits" "tests/exp_geo_r93_regress_test.aln"
+      (list "--strict-types" "--caps" "none") "ALL_TESTS_PASSED" (all-modes))
+    (run-pure-a64 repo-dir alien tmp-dir "exp_geo_r93_regress" "tests/exp_geo_r93_regress_test.aln")))
 
 ;; Builds tests/exp_xlsx_hostile_test.aln for aarch64-linux -O2 and runs main-quick under qemu-aarch64 ([SKIP] if absent).
 (def- run-xlsx-hostile-a64 ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -4314,6 +4419,7 @@
       (run-reject-check repo-dir alien tmp-dir "mplan-private-trajectory.aln" "mplan raw trajectory constructor is private"
         "(import exp.mplan_traj :as t0)\n(def main () (t0/make-mplantrajectory 1 7 nil nil nil))\n" "not exported")
       (transcript-parity repo-dir alien tmp-dir "exp_mplan_ompl" "tests/exp_mplan_ompl_test.aln")
+      (transcript-parity repo-dir alien tmp-dir "exp_mplan_r90_regress" "tests/exp_mplan_r90_regress_test.aln")
       (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.mplan 51,200 malformed and wide-int inputs"
         "tests/exp_mplan_ompl_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
         "MPLAN_EDGE_OK TRIALS=51200 rejects=46080 finite_ok=5120 raises=0 nonfinite_ok=0"
@@ -4809,6 +4915,36 @@
         "(import exp.struct_frame :as f)\n(def main () (f/make-structmodel nil nil nil nil))\n" "not exported")
       (transcript-parity repo-dir alien tmp-dir "exp_struct_frame" "tests/exp_struct_frame_test.aln")
       (struct-frame-edges repo-dir alien tmp-dir))))
+
+;; Bound both edge campaigns by deadline, peak live allocation and resident memory.
+(def- seis-ray-edges ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "seis-ray-edge")) (timer (sh/find-gnu-time)) (shell (sh/which "sh"))
+         (measure (and (stringp timer) (stringp shell)))
+         (cmd (if measure (list timer "-f" "VMHWM_KB=%M" shell "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (edge "SEIS_EDGE_OK trials=51200 finite_ok=6400 rejected=44800 raises=0 nonfinite_ok=0 ALL_TESTS_PASSED")
+         (bounds (vec 1048576 134217728 (if measure 65536 0) 30)))
+    (if measure nil (print "[SKIP] exp.seis peak RSS: GNU time or sh not found"))
+    (if (not (sh/which "timeout")) (progn (print "[SKIP] exp.seis edge deadline: timeout not found") tally)
+      (let ((checked (run-marker-check repo-dir "exp.seis bounded edge build"
+                       (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                         "--file" "tests/exp_seis_ray_edge_test.aln" "--bin" bin) nil nil tally)))
+        (if (sh/file-p bin)
+          (->> checked
+            (run-peak-live-case cmd "exp.seis edges -O2" "main" edge bounds)
+            (run-peak-live-case (append cmd (list "--gc-size" "65536")) "exp.seis edges GC64K" "main" edge bounds))
+          checked)))))
+
+;; Use exact transcript parity alongside independent physical oracles and the low-level AIR verifier.
+(def- run-seis-ray ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let ((mods (list "seis_ray" "seis_disp" "seis_locate")))
+    (->> tally
+      (run-catalog-count repo-dir)
+      (scicomp-compiles repo-dir alien tmp-dir mods)
+      (verify-experimental-air repo-dir alien tmp-dir (sh/path-join repo-dir "build/alien-ir-verify") mods)
+      (run-reject-check repo-dir alien tmp-dir "seis-private-limits.aln" "seismology hides the raw limits constructor"
+        "(import exp.seis_ray :as s)\n(def main () (s/make-seislimits 8 64 32 8))\n" "not exported")
+      (transcript-parity repo-dir alien tmp-dir "exp_seis_ray" "tests/exp_seis_ray_test.aln")
+      (seis-ray-edges repo-dir alien tmp-dir))))
 
 ;; Section fem: pins bit-identical solution hashes and validates malformed inputs under both heaps.
 (def- run-fem ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -6018,7 +6154,8 @@
                    "(import exp.manifold_mds :as m) (def main () (m/make-manifoldlimits 4 16 8))" "not exported")
                  (transcript-parity repo-dir alien tmp-dir "exp_manifold" "tests/exp_manifold_tsne_test.aln")
                  (transcript-parity repo-dir alien tmp-dir "exp_manifold_review" "tests/exp_manifold_review_test.aln")
-                 (transcript-parity repo-dir alien tmp-dir "exp_manifold_procrustes" "tests/exp_manifold_procrustes_degenerate_test.aln")))
+                 (transcript-parity repo-dir alien tmp-dir "exp_manifold_procrustes" "tests/exp_manifold_procrustes_degenerate_test.aln")
+                 (transcript-parity repo-dir alien tmp-dir "exp_manifold_scale" "tests/exp_manifold_tsne_scale_test.aln")))
          (verified (if (sh/exec-p verify) (run-manifold-air repo-dir alien tmp-dir verify mods next)
                      (progn (print "[SKIP] manifold AIR-L: alien-ir-verify not found") next)))
          (built (run-marker-check repo-dir "manifold strict edge build"
@@ -6041,6 +6178,63 @@
                   "--file" (cat "lib/exp/" m ".aln") "--emit-air-l" "--out" out) nil nil tally)))
       (run-pure-module-air repo-dir alien tmp-dir ir (cdr mods)
         (run-marker-check repo-dir (cat m " AIR-L verifier") (list ir "--air-file" out) nil "IR-VERIFY PASS" t1)))))
+
+;; Verifies strict compilation, private constructors, exact parity and bounded wide/forged input handling.
+(def- run-power-grid ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((mods '("power_core" "power_flow" "power_opf" "power_fault")) (ir (sh/path-join repo-dir "build/alien-ir-verify"))
+         (timer (sh/find-gnu-time)) (shell (sh/which "sh")) (bin (sh/path-join tmp-dir "power-grid-edge"))
+         (measure (and (stringp timer) (stringp shell)))
+         (cmd (if measure (list timer "-q" "-f" "VMHWM_KB=%M" "--" shell "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (bounds (vec 4194304 67108864 (if measure 32768 0) 30))
+         (mark "POWER_GRID_EDGE_OK trials=57200 accepted=3300 rejected=53900 raises=0")
+         (base (->> tally
+                 (run-catalog-count repo-dir)
+                 (run-pdf-compiles repo-dir alien tmp-dir mods)
+                 (run-reject-check repo-dir alien tmp-dir "power-private.aln" "power limits constructor is private"
+                   "(import exp.power_core :as c) (def main () (c/make-powerlimits 256 8 8 8 20))" "not exported")
+                 (transcript-parity repo-dir alien tmp-dir "exp_power_grid" "tests/exp_power_grid_test.aln")
+                 (transcript-parity repo-dir alien tmp-dir "exp_power_grid_review" "tests/exp_power_grid_review_test.aln")))
+         (checked (if (sh/exec-p ir) (run-pure-module-air repo-dir alien tmp-dir ir mods base)
+                      (progn (print "[SKIP] power grid AIR-L: alien-ir-verify not found") base)))
+         (built (run-marker-check repo-dir "power grid strict edge build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                    "--file" "tests/exp_power_grid_edge_test.aln" "--bin" bin) nil nil checked)))
+    (if measure nil (print "[SKIP] power grid edge RSS: GNU time or sh not found"))
+    (if (fx= (cdr built) (cdr checked))
+      (->> built
+        (run-peak-live-case cmd "power grid 57,200 trials -O2" "main" mark bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "power grid 57,200 trials GC64K" "main" mark bounds))
+      built)))
+
+;; Verifies strict electrochemistry modules, cross-target numerical data, and hostile inputs on both heaps.
+(def- run-echem-battery ((repo str) (alien str) (tmp str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((mods '("echem_kinetics" "echem_eis" "echem_spm")) (ir (sh/path-join repo "build/alien-ir-verify"))
+         (timer (sh/find-gnu-time)) (bin (sh/path-join tmp "echem-edge"))
+         (cmd (if timer (list timer "-f" "VMHWM_KB=%M" "/bin/sh" "-c" "\"$@\"; rc=$?; exit \"$rc\"" "_" bin) (list bin)))
+         (bounds (vec 4194304 67108864 (if timer 32768 0) 30))
+         (edge "ECHEM_EDGE_OK trials=56000 finite=3000 rejected=53000 raises=0")
+         (tested (->> tally
+                   (run-catalog-count repo)
+                   (run-pdf-compiles repo alien tmp mods)
+                   (run-reject-check repo alien tmp "echem-private.aln" "echem hides its raw policy constructor"
+                     "(import exp.echem_kinetics :as k) (def main () (k/make-echemlimits 8 8 64))" "not exported")
+                   (run-reject-check repo alien tmp "echem-raw-particle.aln" "SPM hides its raw particle constructor"
+                     "(import exp.echem_spm :as p) (def main () (p/make-echemparticle 1e-13 1e-5 4000.0 4.0 0.5))" "not exported")
+                   (run-reject-check repo alien tmp "echem-raw-circuit.aln" "EIS hides its raw circuit constructor"
+                     "(import exp.echem_eis :as e) (def main () (e/make-echemcircuit (f64-vec-make 3 0.0)))" "not exported")
+                   (transcript-parity repo alien tmp "exp_echem_battery" "tests/exp_echem_battery_test.aln")
+                    (transcript-parity repo alien tmp "exp_echem_battery_review" "tests/exp_echem_battery_review_test.aln")))
+         (checked (if (sh/exec-p ir) (run-pure-module-air repo alien tmp ir mods tested)
+                    (progn (print "[SKIP] electrochemistry AIR-L: alien-ir-verify not found") tested)))
+         (built (run-marker-check repo "electrochemistry strict edge build"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                    "--file" "tests/exp_echem_battery_edge_test.aln" "--bin" bin) nil nil checked)))
+    (if (not timer) (print "[SKIP] electrochemistry edge RSS: GNU time not found") nil)
+    (if (fx= (cdr built) (cdr checked))
+      (->> built
+        (run-peak-live-case cmd "electrochemistry edge -O2" "main" edge bounds)
+        (run-peak-live-case (append cmd (list "--gc-size" "65536")) "electrochemistry edge GC64K" "main" edge bounds))
+      built)))
 
 ;; Verifies all strict RF surfaces, raw constructor privacy, four-mode parity, and bounded hostile trials.
 (def- run-rf-network ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
@@ -6441,14 +6635,17 @@
          (t57sp (if (or all-p (equal section "spatial")) (run-spatial repo-dir alien tmp-dir t57poly) t57poly))
          (t57orb (if (or all-p (equal section "orbital")) (run-orbital repo-dir alien tmp-dir t57sp) t57sp))
          (astro (if (or all-p (equal section "astro_ephem")) (run-astro-ephem repo-dir alien tmp-dir t57orb) t57orb))
-         (t57pgm (if (or all-p (equal section "pgm")) (run-pgm repo-dir alien tmp-dir astro) astro))
+         (plasma (if (or all-p (equal section "plasma_mhd")) (run-plasma-mhd repo-dir alien tmp-dir astro) astro))
+         (t57pgm (if (or all-p (equal section "pgm")) (run-pgm repo-dir alien tmp-dir plasma) plasma))
          (t57pc (if (or all-p (equal section "pcloud")) (run-pcloud repo-dir alien tmp-dir t57pgm) t57pgm))
          (t57mvg (if (or all-p (equal section "mvg")) (run-mvg repo-dir alien tmp-dir t57pc) t57pc))
          (t57c (if (or all-p (equal section "ann")) (run-ann repo-dir alien tmp-dir t57mvg) t57mvg))
          (t57ddg (if (or all-p (equal section "ddg")) (run-ddg repo-dir alien tmp-dir t57c) t57c))
          (t57nb (if (or all-p (equal section "nbody")) (run-nbody repo-dir alien tmp-dir t57ddg) t57ddg))
          (t57d (if (or all-p (equal section "md_thermo")) (run-md-thermo repo-dir alien tmp-dir t57nb) t57nb))
-         (t57cone (if (or all-p (equal section "cone")) (run-cone repo-dir alien tmp-dir t57d) t57d))
+         (tchem (if (or all-p (equal section "chem_kinetics")) (run-chem-kinetics repo-dir alien tmp-dir t57d) t57d))
+         (t57hydro (if (or all-p (equal section "hydro_pipe")) (run-hydro-pipe repo-dir alien tmp-dir tchem) tchem))
+         (t57cone (if (or all-p (equal section "cone")) (run-cone repo-dir alien tmp-dir t57hydro) t57hydro))
          (t57sdp (if (or all-p (equal section "sdp")) (run-sdp repo-dir alien tmp-dir t57cone) t57cone))
          (tnth (if (or all-p (equal section "ntheory")) (run-ntheory repo-dir alien tmp-dir t57sdp) t57sdp))
          (colors (if (or all-p (equal section "color_cie")) (run-color-cie repo-dir alien tmp-dir tnth) tnth))
@@ -6464,7 +6661,9 @@
          (t58man (if (or all-p (equal section "manifold")) (run-manifold repo-dir alien tmp-dir t58sig) t58sig))
          (tsharm (if (or all-p (equal section "sharm_optics")) (run-sharm-optics repo-dir alien tmp-dir t58man) t58man))
          (trf (if (or all-p (equal section "rf_network")) (run-rf-network repo-dir alien tmp-dir tsharm) tsharm))
-         (t58spec (if (or all-p (equal section "specfn")) (run-specfn repo-dir alien tmp-dir trf) trf))
+         (pgrid (if (or all-p (equal section "power_grid")) (run-power-grid repo-dir alien tmp-dir trf) trf))
+         (techem (if (or all-p (equal section "echem_battery")) (run-echem-battery repo-dir alien tmp-dir pgrid) pgrid))
+         (t58spec (if (or all-p (equal section "specfn")) (run-specfn repo-dir alien tmp-dir techem) techem))
          (t58surv (if (or all-p (equal section "survival")) (run-survival repo-dir alien tmp-dir t58spec) t58spec))
          (ti (if (or all-p (equal section "interp_rbf")) (run-interp-rbf repo-dir alien tmp-dir t58surv) t58surv))
          (t58a (if (or all-p (equal section "cheb")) (run-cheb repo-dir alien tmp-dir ti) ti))
@@ -6506,7 +6705,8 @@
          (t83 (if (or all-p (equal section "dsp")) (run-dsp repo-dir alien tmp-dir t82gb) t82gb))
          (t84 (if (or all-p (equal section "fem")) (run-fem repo-dir alien tmp-dir t83) t83))
          (fem2d (if (or all-p (equal section "fem2d")) (run-fem2d repo-dir alien tmp-dir t84) t84))
-         (beam (if (or all-p (equal section "struct_frame")) (run-struct-frame repo-dir alien tmp-dir fem2d) fem2d))
+         (seis (if (or all-p (equal section "seis_ray")) (run-seis-ray repo-dir alien tmp-dir fem2d) fem2d))
+         (beam (if (or all-p (equal section "struct_frame")) (run-struct-frame repo-dir alien tmp-dir seis) seis))
          (bem (if (or all-p (equal section "bem_hmatrix")) (run-bem-hmatrix repo-dir alien tmp-dir beam) beam))
          (t85 (if (or all-p (equal section "prob")) (run-prob repo-dir alien tmp-dir bem) bem))
          (tb (if (or all-p (equal section "bayes_nuts")) (run-bayes-nuts repo-dir alien tmp-dir t85) t85))
@@ -6837,18 +7037,18 @@
 
 ;; Valid CLI section names accepted by run_exp_pkg_test.aln.
 (def valid-sections ()
-  (list "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
+  (list "plasma_mhd" "echem_battery" "power_grid" "astro_ephem" "rf_network" "tomo_radon" "sph_xpbd" "color_cie" "sysid" "sharm_optics" "manifold" "nfilt" "specfn" "tsa" "interp_rbf" "ssm" "ecc" "geodesy" "survival" "econ" "gopt" "prox_opt" "ot" "all" "pkg" "fs" "pure" "cfd" "fvm_euler" "aero_vlm" "acoust_room" "fdtd" "control" "nurbs" "spice" "hydro_pipe" "eccqr" "os" "fastpaths" "lsp" "prop" "regex" "deflate" "zstd" "lz4" "bzip2xz" "crypto" "cryptoproto"
         "wasm" "archive" "sat" "sql" "webauth" "toml" "graph" "graph_comm" "diff" "datetime" "markdown" "semver"
         "http1" "csv" "template" "glob" "cbor" "xml" "cidr" "jsonpath" "yaml" "uri" "msgpack" "protobuf"
         "dns" "graphql" "asn1" "sketch" "mime" "cron" "ml" "unicode" "thrift" "snappy" "parquet" "dw"
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "fmm_levelset" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "ann" "ddg" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
 
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "ann" "nbody" "md_thermo" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "ann" "nbody" "md_thermo" "chem_kinetics" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "physics3d" "robo" "mplan" "mvg" "timeseries"
 
-        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "md_thermo" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
+        "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "md_thermo" "chem_kinetics" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
-        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "struct_frame" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd"))
+        "scicomp" "stiff_dae" "bvp_colloc" "nlp_opt" "sparse_direct" "multigrid" "raytrace" "vision" "pathfind" "cp" "cas" "cas_groebner" "dsp" "prob" "bayes_nuts" "bio" "fem" "fem2d" "struct_frame" "seis_ray" "bem_hmatrix" "quant" "smt" "html5" "jsonschema" "datalog" "vector" "slam" "wavelet" "stoch" "spatial" "quantum" "orbital" "dist_copula" "pgm" "netflow" "textidx" "pcloud" "sdp" "quad_nd"))
 
 ;; True iff every section argument in xs is a recognized section name.
 (def all-valid-sections-p (xs)
@@ -6920,7 +7120,8 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|md_thermo|rf_network|astro_ephem] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|plasma_mhd|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|seis_ray|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|md_thermo|chem_kinetics|rf_network|astro_ephem|echem_battery] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|plasma_mhd|pkg|fs|pure|tomo_radon|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|fmm_levelset|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|mvg|timeseries|scicomp|stiff_dae|nlp_opt|struct_frame|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|hydro_pipe|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|aero_vlm|acoust_room|fdtd|sph_xpbd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|sysid|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory|sharm_optics|md_thermo|chem_kinetics|rf_network|power_grid|astro_ephem|echem_battery] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn

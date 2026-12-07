@@ -2795,6 +2795,8 @@ def xa_air_l_rt_builtin_lo(hn):
         return [4, 4, "rt_ffi_write_leb128", "ffi"]
     elif al_equal(hn, "ffi-write-zigzag"):
         return [4, 4, "rt_ffi_write_zigzag", "ffi"]
+    elif al_equal(hn, "ffi-write-i64-dec"):
+        return [4, 4, "rt_ffi_write_i64_dec", "ffi"]
     elif al_equal(hn, "ffi-write-zigzag-from"):
         return [5, 5, "rt_ffi_write_zigzag_from", "ffi"]
     elif al_equal(hn, "ffi-write-zigzag-array"):

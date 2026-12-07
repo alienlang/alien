@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 208 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 233 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -4156,6 +4156,383 @@ function xaAirOptKbF64StFns(fns, acc) {
     return reverse(acc);
   } else {
     return xaAirOptKbF64StFns(tail(fns), cons(xaAirOptKbF64Fn(head(fns)), acc));
+  }
+}
+
+/** Key of the struct shape proof list of SSA value `v` in the known-struct map. */
+function xaAirOptKbSpKey(v) {
+  return (v + " sp");
+}
+
+/** Known-struct map (FBIP slot 2) of lowering state `st`, or nil. */
+function xaAirOptKbSpKm(st) {
+  return xaAirLNthOrNil(xaAirLStFbip(st), 2n);
+}
+
+/** Store `val` under key `k` of the known-struct map of `st`. */
+function xaAirOptKbSpPut(k, val, st) {
+  return xaAirLStSetFbipAt(st, 2n, xaSbPut(k, val, xaAirOptKbSpKm(st)));
+}
+
+/** First `n` elements of list `xs` (prepended to `acc` in reverse, then restored). */
+/** @param {bigint} n */
+function xaAirOptKbSpTake(xs, n, acc) {
+  if (((!pairp(xs)) || (n <= 0n))) {
+    return reverse(acc);
+  } else {
+    return xaAirOptKbSpTake(tail(xs), al_wrap((n - 1n)), cons(head(xs), acc));
+  }
+}
+
+/** Record proof `(kind nf tag c f)` for SSA value `v`, keeping its 8 newest proofs. */
+function xaAirOptKbSpAdd(v, kind, nf, tag, c, f, st) {
+  if (((!stringp(v)) || (!numberp(nf)) || (!stringp(tag)))) {
+    return st;
+  } else {
+    const old = xaSbGetVal(xaAirOptKbSpKey(v), xaAirOptKbSpKm(st));
+    return xaAirOptKbSpPut(xaAirOptKbSpKey(v), cons([kind, nf, tag, c, f], xaAirOptKbSpTake(old, 7n, null)), st);
+  }
+}
+
+/** True when the string `s` is a member of list `xs`. */
+function xaAirOptKbSpMemP(s, xs) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if (al_equal(head(xs), s)) {
+    return true;
+  } else {
+    return xaAirOptKbSpMemP(s, tail(xs));
+  }
+}
+
+/** Block names the `blk-ref` operands of `args` name, directly or one level down (`sw-arm`), prepended to `acc`. */
+function xaAirOptKbSpRefs(args, acc) {
+  if ((!pairp(args))) {
+    return acc;
+  } else {
+    const a = head(args);
+    return xaAirOptKbSpRefs(tail(args), ((!pairp(a)) ? acc : (al_eq(head(a), sym("blk-ref")) ? (stringp(nth(1n, a)) ? cons(nth(1n, a), acc) : acc) : xaAirOptKbSpRefs1(a, acc))));
+  }
+}
+
+/** Block names of the `blk-ref` elements of the operand list `xs`, prepended to `acc`. */
+function xaAirOptKbSpRefs1(xs, acc) {
+  if ((!pairp(xs))) {
+    return acc;
+  } else if ((pairp(head(xs)) && al_eq(head(head(xs)), sym("blk-ref")) && stringp(nth(1n, head(xs))))) {
+    return xaAirOptKbSpRefs1(tail(xs), cons(nth(1n, head(xs)), acc));
+  } else {
+    return xaAirOptKbSpRefs1(tail(xs), acc);
+  }
+}
+
+/** Successor names of a finished block `(name params insts term attrs)`: its terminator's and instructions' block refs. */
+function xaAirOptKbSpSuccs(fblk) {
+  const term = nth(3n, fblk);
+  return xaAirOptKbSpInstRefs(nth(2n, fblk), (pairp(term) ? xaAirOptKbSpRefs(xaAirTermArgs(term), null) : null));
+}
+
+/** Block refs of every instruction operand list in `insts`, prepended to `acc`. */
+function xaAirOptKbSpInstRefs(insts, acc) {
+  if ((!pairp(insts))) {
+    return acc;
+  } else {
+    return xaAirOptKbSpInstRefs(tail(insts), xaAirOptKbSpRefs(xaAirInstArgs(head(insts)), acc));
+  }
+}
+
+/** Add block `name` as a predecessor of every name in `ss` in map `pm`. */
+function xaAirOptKbSpAddPreds(ss, name, pm) {
+  if ((!pairp(ss))) {
+    return pm;
+  } else {
+    return xaAirOptKbSpAddPreds(tail(ss), name, mapPut(pm, head(ss), cons(name, (pm.get(head(ss)) ?? null))));
+  }
+}
+
+/** Fold finished blocks `fbs` into `(pm . hm)`: predecessor map and handler-block set. */
+function xaAirOptKbSpCfgAdd(fbs, pm, hm) {
+  if ((!pairp(fbs))) {
+    return cons(pm, hm);
+  } else {
+    const fb = head(fbs);
+    return xaAirOptKbSpCfgAdd(tail(fbs), xaAirOptKbSpAddPreds(xaAirOptKbSpSuccs(fb), head(fb), pm), (al_truthy(xaAirOptKbSpMemP("handler", nth(4n, fb))) ? mapPut(hm, head(fb), true) : hm));
+  }
+}
+
+/** Blocks of the finished-block list `fbs` in front of the cell `head`, and whether `head` was reached: `(hit . new)`. */
+function xaAirOptKbSpNewBlks(fbs, head_2, acc) {
+  if (al_eq(fbs, head_2)) {
+    return cons(true, acc);
+  } else if ((!pairp(fbs))) {
+    return cons(null, acc);
+  } else {
+    return xaAirOptKbSpNewBlks(tail(fbs), head_2, cons(head(fbs), acc));
+  }
+}
+
+/** CFG summary `(head pm hm)` of the finished blocks of `st`, extended from the cached one: `(cfg . st)`. */
+function xaAirOptKbSpCfg(st) {
+  const fbs = xaAirLStFblks(st);
+  const c = xaSbGetVal(" sp-cfg", xaAirOptKbSpKm(st));
+  if ((pairp(c) && al_eq(head(c), fbs))) {
+    return cons(c, st);
+  } else {
+    const nw = xaAirOptKbSpNewBlks(fbs, (pairp(c) ? head(c) : null), null);
+    const keep = (pairp(c) ? head(nw) : null);
+    const r = xaAirOptKbSpCfgAdd(tail(nw), (al_truthy(keep) ? nth(1n, c) : new Map()), (al_truthy(keep) ? nth(2n, c) : new Map()));
+    const nc = [fbs, head(r), tail(r)];
+    return cons(nc, xaAirOptKbSpPut(" sp-cfg", nc, st));
+  }
+}
+
+/** Push the names `ps` onto worklist `wl`, skipping `skip`. */
+function xaAirOptKbSpPush(ps, skip, wl) {
+  if ((!pairp(ps))) {
+    return wl;
+  } else if (al_equal(head(ps), skip)) {
+    return xaAirOptKbSpPush(tail(ps), skip, wl);
+  } else {
+    return xaAirOptKbSpPush(tail(ps), skip, cons(head(ps), wl));
+  }
+}
+
+/**
+ * Backward walk from worklist `wl`: true when every path from `entry` into it crosses the edge `c -> f` (any edge
+ * into `f` when `c` is nil); fails on `entry`, a handler, a block without predecessors or exhausted fuel.
+ */
+/** @param {bigint} fuel */
+function xaAirOptKbSpWalk(wl, vis, c, f, pm, hm, fuel) {
+  if ((!pairp(wl))) {
+    return true;
+  } else if ((fuel <= 0n)) {
+    return null;
+  } else {
+    const x = head(wl);
+    if (vis.has(x)) {
+      return xaAirOptKbSpWalk(tail(wl), vis, c, f, pm, hm, fuel);
+    } else if (hm.has(x)) {
+      return null;
+    } else if (al_equal(x, f)) {
+      return xaAirOptKbSpWalk(((c === null) ? tail(wl) : xaAirOptKbSpPush((pm.get(x) ?? null), c, tail(wl))), mapPut(vis, x, true), c, f, pm, hm, al_wrap((fuel - 1n)));
+    } else if (al_equal(x, "entry")) {
+      return null;
+    } else if ((!(pairp((pm.get(x) ?? null))))) {
+      return null;
+    } else {
+      return xaAirOptKbSpWalk(xaAirOptKbSpPush((pm.get(x) ?? null), null, tail(wl)), mapPut(vis, x, true), c, f, pm, hm, al_wrap((fuel - 1n)));
+    }
+  }
+}
+
+/** Whether proof scope `c`/`f` covers the open block of `st`: `(bool . st)`. */
+function xaAirOptKbSpDomP(c, f, st) {
+  const b = xaAirLStBname(st);
+  if (al_eq(c, sym("all"))) {
+    return cons(true, st);
+  } else if (((!stringp(b)) || (!stringp(f)) || al_truthy(xaAirOptKbSpMemP("handler", xaAirLStBattrs(st))))) {
+    return cons(null, st);
+  } else if (((c === null) && al_equal(b, f))) {
+    return cons(true, st);
+  } else {
+    const cr = xaAirOptKbSpCfg(st);
+    return cons(xaAirOptKbSpWalk([b], new Map(), c, f, nth(1n, head(cr)), nth(2n, head(cr)), 256n), tail(cr));
+  }
+}
+
+/** First proof in `ps` of kind `kind` (and shape `nf`/`tag` unless `nf` is nil) covering the open block: `(p . st)`. */
+function xaAirOptKbSpFindLoop(ps, kind, nf, tag, st) {
+  if ((!pairp(ps))) {
+    return cons(null, st);
+  } else {
+    const p = head(ps);
+    if ((al_eq(head(p), kind) &&
+      ((nf === null) || (al_equal(nth(1n, p), nf) && al_equal(nth(2n, p), tag))))) {
+      const dr = xaAirOptKbSpDomP(nth(3n, p), nth(4n, p), st);
+      if (al_truthy(head(dr))) {
+        return cons(p, tail(dr));
+      } else {
+        return xaAirOptKbSpFindLoop(tail(ps), kind, nf, tag, tail(dr));
+      }
+    } else {
+      return xaAirOptKbSpFindLoop(tail(ps), kind, nf, tag, st);
+    }
+  }
+}
+
+/** First proof of SSA value `v` of kind `kind` covering the open block, as `(proof-or-nil . st)`. */
+function xaAirOptKbSpFind(v, kind, nf, tag, st) {
+  if (stringp(v)) {
+    return xaAirOptKbSpFindLoop(xaSbGetVal(xaAirOptKbSpKey(v), xaAirOptKbSpKm(st)), kind, nf, tag, st);
+  } else {
+    return cons(null, st);
+  }
+}
+
+/** `(nf . tag)` of a nullable exact boxed struct guard descriptor `(opt (struct nf tag))`, else nil. */
+function xaAirOptKbSpOptStruct(gk) {
+  if ((pairp(gk) && al_eq(head(gk), sym("opt")))) {
+    const d = xaAirLGkOptInner(gk);
+    if ((pairp(d) && al_eq(head(d), sym("struct")) && numberp(nth(1n, d)) && stringp(nth(2n, d)))) {
+      return cons(nth(1n, d), nth(2n, d));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * `xa-air-l-finish-args` for a planned call: a covering `st` proof proves an -O2 accessor's argument (a temporary
+ * `xa-air-l-sacc-key` entry), and an `sp-call` frame records the proofs the returning call yields.
+ */
+function xaAirOptKbSpCall(ctag, cdata, vnames, env, kstk, st) {
+  const cf = al_eq(ctag, sym("call-fn"));
+  const sacc = (al_truthy(cf) ? xaAirLNthOrNil(cdata, 8n) : null);
+  const obj = (
+    (pairp(sacc) && pairp(vnames) && (tail(vnames) === null) && stringp(head(vnames)))
+      ? head(vnames)
+      : null
+  );
+  const rgs = (al_truthy(cf) ? xaAirLNthOrNil(cdata, 5n) : null);
+  const og = ((pairp(rgs) && (tail(rgs) === null)) ? xaAirOptKbSpOptStruct(head(rgs)) : null);
+  if (((obj === null) && (og === null))) {
+    return xaAirLFinishArgs(ctag, cdata, vnames, env, kstk, st);
+  } else {
+    const nf = ((obj === null) ? null : nth(1n, sacc));
+    const tag = ((obj === null) ? null : nth(2n, sacc));
+    const pr = (
+      ((obj === null) || al_truthy(xaAirLSaccProvenP(obj, nf, tag, st)))
+        ? cons(null, st)
+        : xaAirOptKbSpFind(obj, sym("st"), nf, tag, st)
+    );
+    const tmp = al_bool((!(head(pr) === null)));
+    const k = ((obj === null) ? null : xaAirLSaccKey(obj));
+    const prev = (al_truthy(tmp) ? xaSbGetVal(k, xaAirOptKbSpKm(st)) : null);
+    const st1 = (al_truthy(tmp) ? xaAirOptKbSpPut(k, cons(nf, tag), tail(pr)) : tail(pr));
+    return xaAirLFinishArgs(
+      ctag,
+      cdata,
+      vnames,
+      env,
+      cons([sym("sp-call"), obj, nf, tag, tmp, og, prev], kstk),
+      st1
+    );
+  }
+}
+
+/**
+ * Resume after a call planned by xa-air-opt-kb-sp-call: drop its temporary accessor proof, then record that the
+ * accessor's argument is its struct where the call returned and that a `(? S)` guarded result is nil or an `S`.
+ */
+function xaAirOptKbSpCallDone(vres, fr, rem, st) {
+  const obj = nth(1n, fr);
+  const og = nth(5n, fr);
+  const st1 = (al_truthy(nth(4n, fr)) ? xaAirOptKbSpPut(xaAirLSaccKey(obj), nth(6n, fr), st) : st);
+  const b = xaAirLStBname(st1);
+  const ok = (al_eq(head(vres), sym("ok")) && stringp(b));
+  const st2 = (
+    (al_truthy(ok) && stringp(obj))
+      ? xaAirOptKbSpAdd(obj, sym("st"), nth(2n, fr), nth(3n, fr), null, b, st1)
+      : st1
+  );
+  const st3 = (
+    (al_truthy(ok) && pairp(og))
+      ? xaAirOptKbSpAdd(nth(1n, vres), sym("ost"), head(og), tail(og), sym("all"), null, st2)
+      : st2
+  );
+  return xaAirLCont(vres, rem, st3);
+}
+
+/**
+ * Before the branch on `(h.null? v)` closes the open block: a covering `ost` proof of `v` becomes an `st` proof on
+ * the edge to the non-nil target `nn-b` (none when both targets coincide).
+ */
+function xaAirOptKbSpNarrow(v, nnB, nilB, st) {
+  if (((!stringp(v)) ||
+    al_equal(nnB, nilB) ||
+    (!stringp(xaAirLStBname(st))) ||
+    (xaSbGetVal(xaAirOptKbSpKey(v), xaAirOptKbSpKm(st)) === null))) {
+    return st;
+  } else {
+    const pr = xaAirOptKbSpFind(v, sym("ost"), null, null, st);
+    if ((head(pr) === null)) {
+      return tail(pr);
+    } else {
+      return xaAirOptKbSpAdd(v, sym("st"), nth(1n, head(pr)), nth(2n, head(pr)), xaAirLStBname(st), nnB, tail(pr));
+    }
+  }
+}
+
+/**
+ * `(nf . tag)` when `e` is the synthesized boxed struct shape test `(and (__xa_plain_vec_p p) (__xa_b_fx=
+ * (__xa_b_vec-len p) K) (__xa_b_eq (__xa_b_vec-ref p 0) (quote TAG)))` of symbol `p` (nf = K - 1), else nil.
+ */
+function xaAirOptKbSpShape(e, p) {
+  if ((al_truthy(xaAirProperListP(e)) && (xaListLen(e) === 4n) && al_eq(head(e), sym("and")))) {
+    const a = nth(1n, e);
+    const b = nth(2n, e);
+    const c = nth(3n, e);
+    if ((al_equal(a, [sym("__xa_plain_vec_p"), p]) &&
+      al_truthy(xaAirProperListP(b)) &&
+      (xaListLen(b) === 3n) &&
+      al_eq(head(b), sym("__xa_b_fx=")) &&
+      al_equal(nth(1n, b), [sym("__xa_b_vec-len"), p]) &&
+      numberp(nth(2n, b)) &&
+      (!(f64p(nth(2n, b)))) &&
+      (nth(2n, b) >= 1n) &&
+      al_truthy(xaAirProperListP(c)) &&
+      (xaListLen(c) === 3n) &&
+      al_eq(head(c), sym("__xa_b_eq")) &&
+      al_equal(nth(1n, c), [sym("__xa_b_vec-ref"), p, 0n]) &&
+      al_truthy(xaAirProperListP(nth(2n, c))) &&
+      (xaListLen(nth(2n, c)) === 2n) &&
+      al_eq(head(nth(2n, c)), sym("quote")) &&
+      symbolp(nth(1n, nth(2n, c))) &&
+      (!(nth(1n, nth(2n, c)) === null)))) {
+      return cons(al_wrap((nth(2n, b) - 1n)), symbolToString(nth(1n, nth(2n, c))));
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Record the shape proof an `if` test `tst` gives its then block `thn-b`: `(or (__xa_b_null p) SHAPE)` proves the
+ * value of symbol `p` nil or the struct (`ost`), `SHAPE` alone proves the struct (`st`).
+ */
+function xaAirOptKbSpGuard(tst, env, thnB, st) {
+  const orp = (
+    al_truthy(xaAirProperListP(tst))
+      ? (
+        (xaListLen(tst) === 3n)
+          ? (
+            al_eq(head(tst), sym("or"))
+              ? (
+                al_truthy(xaAirProperListP(nth(1n, tst)))
+                  ? (al_bool((xaListLen(nth(1n, tst)) === 2n)) && al_eq(head(nth(1n, tst)), sym("__xa_b_null")))
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const p = (al_truthy(orp) ? nth(1n, nth(1n, tst)) : ((al_truthy(xaAirProperListP(tst)) && (xaListLen(tst) === 4n) && pairp(nth(1n, tst))) ? nth(1n, nth(1n, tst)) : null));
+  const s = (
+    (symbolp(p) && (!(p === null)) && (!(al_eq(p, true))))
+      ? xaAirOptKbSpShape((al_truthy(orp) ? nth(2n, tst) : tst), p)
+      : null
+  );
+  const v = ((s === null) ? null : xaSbGetVal(symbolToString(p), env));
+  if (stringp(v)) {
+    return xaAirOptKbSpAdd(v, (al_truthy(orp) ? sym("ost") : sym("st")), head(s), tail(s), null, thnB, st);
+  } else {
+    return st;
   }
 }
 

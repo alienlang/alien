@@ -87,7 +87,7 @@ class AcrRaft__RaftNodeState:
     match_index: dict[int, int]
     alive: bool
 
-# Typed result payload returned to a client for one correlated request reference.
+# Typed result payload for one correlated request (ResNotReady: a leader whose current-term no-op is uncommitted).
 @dataclass(frozen=True)
 class AcrRaft__ResBool:
     ok: bool
@@ -99,6 +99,10 @@ class AcrRaft__ResVal:
 @dataclass(frozen=True)
 class AcrRaft__ResNotLeader:
     hint: int
+
+@dataclass(frozen=True)
+class AcrRaft__ResNotReady:
+    pass
 
 @dataclass(frozen=True)
 class AcrRaft__ResLeader:
@@ -119,7 +123,7 @@ class AcrRaft__ResStats:
     duplicated: int
     reordered: int
 
-AcrRaft__RaftResult = AcrRaft__ResBool | AcrRaft__ResVal | AcrRaft__ResNotLeader | AcrRaft__ResLeader | AcrRaft__ResState | AcrRaft__ResVoters | AcrRaft__ResStats
+AcrRaft__RaftResult = AcrRaft__ResBool | AcrRaft__ResVal | AcrRaft__ResNotLeader | AcrRaft__ResNotReady | AcrRaft__ResLeader | AcrRaft__ResState | AcrRaft__ResVoters | AcrRaft__ResStats
 
 # Reply messages delivered to client actors; every RaftReply carries its request reference.
 @dataclass(frozen=True)
@@ -481,12 +485,12 @@ def acr_raft__rcall_as(cluster, msg_ctor, args, default, pat, expr):
         ]
     ]
 
-# Staggered election timeout in ticks without leader contact (6..6+2(n-1)), varying per term
+# Deterministic staggered election timeout in ticks (6..6+2(n-1) in-memory, 10..10+4(n-1) persistent), rotated by term.
 # so replicas rarely split votes.
 # local
-def acr_raft__election_ticks(st: AcrRaft__RaftNodeState, n: int) -> int:
+def acr_raft__election_ticks(st: AcrRaft__RaftNodeState, n: int, has_store: bool) -> int:
     slots = (n if (n > 0) else 1)
-    return al_wrap((rw.min_election_ticks() + al_wrap((2 * (al_wrap((acr_raft__raftnodestate_id(st) + al_wrap((3 * acr_raft__raftnodestate_term(st))))) % slots)))))
+    return al_wrap((rw.min_election_ticks_for(has_store) + al_wrap((rw.election_stagger_for(has_store) * (al_wrap((acr_raft__raftnodestate_id(st) + al_wrap((3 * acr_raft__raftnodestate_term(st))))) % slots)))))
 
 # Return true when votes form a strict majority of total replicas.
 def acr_raft__raft_majority(votes: int, total: int) -> bool:
@@ -1801,7 +1805,7 @@ def acr_raft__node_handle_rpc(rt: AcrRaft__RaftNodeRt, from_: int, rpc: AcrRaft_
     vs = acr_raft__raftnodert_voters(rt)
     match rpc:
         case AcrRaft__RpcVoteReq(term, last_index, last_term):
-            if (acr_raft__raftnodert_leader_idle(rt) < rw.min_election_ticks()):
+            if (acr_raft__raftnodert_leader_idle(rt) < rw.min_election_ticks_for(al_bool((not (acr_raft__raftnodert_store(rt) is None))))):
                 return rt
             else:
                 r = acr_raft__raft_request_vote(st, from_, term, last_term, last_index)
@@ -1897,10 +1901,7 @@ def acr_raft__handle_config_write(rt: AcrRaft__RaftNodeRt, reply_to: Pid[AcrRaft
     tag = al_at(cmd, 0)
     nid = rs.parse_node_id(al_at(cmd, 1))
     vs = acr_raft__raftnodert_voters(rt)
-    if (not al_truthy(acr_raft__raft_read_ready(st))):
-        send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResNotLeader(acr_raft__raftnodestate_id(st))))
-        return rt
-    elif ((acr_raft__raftnodert_config_index(rt) > acr_raft__raftnodestate_commit_index(st)) or
+    if ((acr_raft__raftnodert_config_index(rt) > acr_raft__raftnodestate_commit_index(st)) or
         (nid < 0) or
         (al_eq(tag, sym("cfg-add")) and al_truthy(rs.voters_has(vs, nid))) or
         (al_eq(tag, sym("cfg-rem")) and ((not al_truthy(rs.voters_has(vs, nid))) or (al_len(vs) <= 1)))):
@@ -1924,6 +1925,11 @@ def acr_raft__handle_config_write(rt: AcrRaft__RaftNodeRt, reply_to: Pid[AcrRaft
         entry = acr_raft__raftnodestate_log(st1).get(idx)
         pw = acr_raft__make_raftpendwrite(acr_raft__raftnodestate_term(st1), reply_to, ref)
         rt1 = acr_raft__set_st(rt, acr_raft__raftnodert_with_st(st1), acr_raft__raftnodert_with_voters(vs1), acr_raft__raftnodert_with_config_index(idx), acr_raft__raftnodert_with_n(al_len(vs1)), acr_raft__raftnodert_with_pend_w(map_put(acr_raft__raftnodert_pend_w(rt), idx, pw)))
+        _hb = (
+            acr_raft__broadcast_append(rt, None)
+            if (not (acr_raft__raftnodert_store(rt) is None))
+            else True
+        )
         mpr = acr_raft__persist_meta(rt1)
         apr = (acr_raft__persist_append(head(mpr), [entry]) if al_truthy(tail(mpr)) else mpr)
         if (not al_truthy(tail(apr))):
@@ -1946,7 +1952,10 @@ def acr_raft__node_handle_client(rt: AcrRaft__RaftNodeRt, reply_to: Pid[AcrRaft_
     else:
         match req:
             case AcrRaft__ClientWrite(cmd):
-                if al_truthy(acr_raft__config_cmd_p(cmd)):
+                if (not al_truthy(acr_raft__raft_read_ready(st))):
+                    send(reply_to, AcrRaft__RaftReply(ref, AcrRaft__ResNotReady()))
+                    return rt
+                elif al_truthy(acr_raft__config_cmd_p(cmd)):
                     return acr_raft__handle_config_write(rt, reply_to, ref, cmd)
                 else:
                     st1 = acr_raft__raft_client_append(st, cmd)
@@ -2183,7 +2192,7 @@ def acr_raft__node_restart(rt: AcrRaft__RaftNodeRt) -> tuple[AcrRaft__RaftNodeRt
         if (not al_truthy(tail(rr))):
             return cons(head(rr), None)
         else:
-            rt1 = acr_raft__set_st(head(rr), acr_raft__raftnodert_with_down(None), acr_raft__raftnodert_with_acked({}), acr_raft__raftnodert_with_leader_hint(-1), acr_raft__raftnodert_with_idle(0), acr_raft__raftnodert_with_leader_idle(rw.min_election_ticks()))
+            rt1 = acr_raft__set_st(head(rr), acr_raft__raftnodert_with_down(None), acr_raft__raftnodert_with_acked({}), acr_raft__raftnodert_with_leader_hint(-1), acr_raft__raftnodert_with_idle(0), acr_raft__raftnodert_with_leader_idle(rw.min_election_ticks_for(True)))
             acr_raft__announce(rt1)
             return cons(rt1, True)
     else:
@@ -2235,7 +2244,7 @@ def acr_raft__node_tick(rt: AcrRaft__RaftNodeRt) -> AcrRaft__RaftNodeRt:
         rt0 = acr_raft__raftnodert_with_leader_idle(rt, lidle)
         if (not al_truthy(rs.voters_has(vs, acr_raft__raftnodestate_id(st)))):
             return rt0
-        elif (idle >= acr_raft__election_ticks(st, al_len(vs))):
+        elif (idle >= acr_raft__election_ticks(st, al_len(vs), al_bool((not (acr_raft__raftnodert_store(rt) is None))))):
             return acr_raft__start_election(acr_raft__raftnodert_with_idle(rt0, 0))
         else:
             return acr_raft__raftnodert_with_idle(rt0, idle)
@@ -2377,7 +2386,7 @@ def acr_raft__spawn_one_node(id: int, vs: list[int], router: Pid[AcrRaft__RaftRo
         None,
         None,
         0,
-        rw.min_election_ticks(),
+        rw.min_election_ticks_for(al_bool((not (store is None)))),
         None,
         vs,
         vs,
@@ -2800,8 +2809,8 @@ def acr_raft__sleep_ms(ms: int) -> bool:
     else:
         return None
 
-# Route one client request (target -1 = discovered leader) with a strict per-attempt deadline;
-# untargeted calls retry redirects while budget remains.
+# Route one client request (target -1 = discovered leader) with a strict per-attempt deadline; while budget
+# remains, untargeted calls retry redirects and every call retries a leader that is not yet ready.
 # local
 # !caps: !actors
 def acr_raft__client_call(cluster: AcrRaft__RaftCluster, target: int, req: AcrRaft__RaftClientReq, budget: int) -> AcrRaft__RaftResult | None:
@@ -2814,9 +2823,12 @@ def acr_raft__client_call(cluster: AcrRaft__RaftCluster, target: int, req: AcrRa
         res = acr_raft__await_reply(ref_2, budget)
         if (res is None):
             return None
-        elif ((target < 0) and
-            (budget > 20) and
-            al_truthy((lambda __xar_m: (True if isinstance(__xar_m, AcrRaft__ResNotLeader) else None))(res))):
+        elif ((budget > 20) and
+            al_truthy((lambda __xar_m: (
+                al_bool((target < 0))
+                if isinstance(__xar_m, AcrRaft__ResNotLeader)
+                else (True if isinstance(__xar_m, AcrRaft__ResNotReady) else None)
+            ))(res))):
             acr_raft__sleep_ms(15)
             return acr_raft__client_call(cluster, target, req, al_wrap((budget - 20)))
         else:

@@ -1083,6 +1083,8 @@ def xa_builtin_info_ffi(name):
         return [4, "rt_ffi_write_leb128", "rt_clo_ffi_write_leb128"]
     elif al_equal(name, "ffi-write-zigzag"):
         return [4, "rt_ffi_write_zigzag", "rt_clo_ffi_write_zigzag"]
+    elif al_equal(name, "ffi-write-i64-dec"):
+        return [4, "rt_ffi_write_i64_dec", "rt_clo_ffi_write_i64_dec"]
     elif al_equal(name, "ffi-write-zigzag-from"):
         return [5, "rt_ffi_write_zigzag_from", "rt_clo_ffi_write_zigzag_from"]
     elif al_equal(name, "ffi-write-zigzag-array"):
@@ -3261,7 +3263,7 @@ def xa_typ_builtin_ret_fix(hname, argc):
         else:
             return 0
     elif al_equal(argc, 4):
-        if al_truthy(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag")):
+        if al_truthy(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec")):
             return 1
         else:
             return 0

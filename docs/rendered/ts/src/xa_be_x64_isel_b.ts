@@ -211,14 +211,9 @@ export function xaBeX64EmitClzClean(dstXloc: unknown, opA: unknown, locMap: unkn
   }
 }
 
-/** Load an operand into an XMM register, narrowing f64 immediates to f32 via cvtsd2ss when ety is "f32". */
+/** Load an operand into an XMM register, pooling `imm-f` constants and narrowing to f32 via cvtsd2ss when ety is "f32". */
 export function xaBeX64LoadOpXmmTyped(op: unknown, ety: unknown, xreg: unknown, locMap: unknown, vmap: unknown, fr: unknown, dataMap: unknown, st: unknown): unknown {
-  const st1 = xaBeX64LoadOpXmm(op, xreg, locMap, vmap, fr, dataMap, st);
-  if ((al_equal(ety, "f32") && (!(al_eq(xaAirVOpTag(op), sym("var")))))) {
-    return xaBeX64Emit([117n, xreg, xreg], st1);
-  } else {
-    return st1;
-  }
+  return xaBeX64LoadOpXmmPooled(op, ety, xreg, locMap, vmap, fr, dataMap, st);
 }
 
 /**
@@ -990,22 +985,12 @@ export function xaBeX64ConstBcastRep64(ety: unknown, imm: unknown): unknown {
 }
 
 /**
- * Emit a 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
+ * Emit a deduplicated 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
  * avoiding `lea r11`, `r11` clobber, 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq`.
  */
 // local
 function xaBeX64EmitConstV16Load(rep64: unknown, tx: unknown, st: unknown): unknown {
-  const lp = xaBeX64NewDataLbl("xbx_vb16_", st);
-  const lbl = head(lp);
-  const st1 = tail(lp);
-  const cm1 = (() => {
-    const __th_1 = nth(2n, st1);
-    const __th_2 = xaCmodEmitData([50n], __th_1);
-    const __th_3 = xaCmodEmitData([0n, lbl], __th_2);
-    const __th_4 = xaCmodEmitData([46n, rep64], __th_3);
-    return xaCmodEmitData([46n, rep64], __th_4);
-  })();
-  return xaBeX64Emit([180n, tx, lbl], [nth(0n, st1), nth(1n, st1), cm1]);
+  return xaBeX64EmitPoolV16Load(rep64, rep64, "xbx_vb16_", tx, st);
 }
 
 /** Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply). */
@@ -3219,11 +3204,11 @@ export function xaBeX64LowerInstOpLb(ins: unknown, ipos: unknown, airFn: unknown
     const srcOp = (al_truthy(hasTy) ? nth(1n, args) : head(args));
     const dty = al_str(d0Ty);
     if ((al_equal(dty, "f64") &&
-      al_eq(xaAirVOpTag(srcOp), sym("imm-i")) &&
-      al_equal(xaAirVOpArg1(srcOp), 0n) &&
-      (xaBeX64OpXmmId(d0Xloc) >= 0n))) {
-      const dx = xaBeX64OpXmmId(d0Xloc);
-      return xaBeX64Emit([168n, dx, dx], st);
+      (xaBeX64OpXmmId(d0Xloc) >= 0n) &&
+      (al_eq(xaAirVOpTag(srcOp), sym("imm-i")) || al_eq(xaAirVOpTag(srcOp), sym("imm-f"))))) {
+      const a1 = xaAirVOpArg1(srcOp);
+      const bits = (al_eq(xaAirVOpTag(srcOp), sym("imm-f")) ? xaBeA64ImmFBits(a1) : a1);
+      return xaBeX64EmitF64BitsXmm(bits, xaBeX64OpXmmId(d0Xloc), st);
     } else if ((al_equal(dty, "f32") && al_eq(xaAirVOpTag(srcOp), sym("imm-f")))) {
       const dx = xaBeX64OpXmmId(d0Xloc);
       const tx = ((dx >= 0n) ? dx : xaBeX64PickXmmTemp(null));

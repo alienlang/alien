@@ -281,14 +281,9 @@ func xaBeX64EmitClzClean(dstXloc any, opA any, locMap any, vmap any, fr any, dat
 	}
 }
 
-// Load an operand into an XMM register, narrowing f64 immediates to f32 via cvtsd2ss when ety is "f32".
+// Load an operand into an XMM register, pooling `imm-f` constants and narrowing to f32 via cvtsd2ss when ety is "f32".
 func xaBeX64LoadOpXmmTyped(op any, ety any, xreg any, locMap any, vmap any, fr any, dataMap any, st any) any {
-	st1 := xaBeX64LoadOpXmm(op, xreg, locMap, vmap, fr, dataMap, st)
-	if (alEqual(ety, "f32") && (!(alEq(xaAirVOpTag(op), alSym("var"))))) {
-		return xaBeX64Emit([]any{117, xreg, xreg}, st1)
-	} else {
-		return st1
-	}
+	return xaBeX64LoadOpXmmPooled(op, ety, xreg, locMap, vmap, fr, dataMap, st)
 }
 
 // Encode AVX2 `vpcmpgtb ymm_dst, ymm_src1, ymm_src2` (3-byte VEX `C4 b1 b2 64 ModRM`) padded with a 3-byte NOP
@@ -1113,21 +1108,11 @@ func xaBeX64ConstBcastRep64(ety any, imm any) any {
 	}
 }
 
-// Emit a 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
+// Emit a deduplicated 16-byte static data constant and load it into `tx` via single-instruction RIP-relative `movdqu`,
 // avoiding `lea r11`, `r11` clobber, 10-byte `movabsq`, GPR->XMM crossing, and `punpcklqdq`.
 // local
 func xaBeX64EmitConstV16Load(rep64 any, tx any, st any) any {
-	lp := xaBeX64NewDataLbl("xbx_vb16_", st)
-	lbl := alHead(lp)
-	st1 := alTail(lp)
-	cm1 := func() any {
-		__th_1 := nth(2, st1)
-		__th_2 := xaCmodEmitData([]any{50}, __th_1)
-		__th_3 := xaCmodEmitData([]any{0, lbl}, __th_2)
-		__th_4 := xaCmodEmitData([]any{46, rep64}, __th_3)
-		return xaCmodEmitData([]any{46, rep64}, __th_4)
-	}()
-	return xaBeX64Emit([]any{180, tx, lbl}, []any{nth(0, st1), nth(1, st1), cm1})
+	return xaBeX64EmitPoolV16Load(rep64, rep64, "xbx_vb16_", tx, st)
 }
 
 // Lower v.broadcast by replicating a scalar across all 128-bit XMM lanes (movddup, shifts+punpcklqdq, or byte-splat multiply).
@@ -3785,11 +3770,11 @@ func xaBeX64LowerInstOpLb(ins any, ipos any, airFn any, ctx any, st any, opstr a
 		srcOp := func() any { if alTruthy(hasTy) { return nth(1, args) }; return alHead(args) }()
 		dty := alStr(d0Ty)
 		if (alEqual(dty, "f64") &&
-			alEq(xaAirVOpTag(srcOp), alSym("imm-i")) &&
-			alEqual(xaAirVOpArg1(srcOp), 0) &&
-			(xaBeX64OpXmmId(d0Xloc) >= 0)) {
-			dx := xaBeX64OpXmmId(d0Xloc)
-			return xaBeX64Emit([]any{168, dx, dx}, st)
+			(xaBeX64OpXmmId(d0Xloc) >= 0) &&
+			(alEq(xaAirVOpTag(srcOp), alSym("imm-i")) || alEq(xaAirVOpTag(srcOp), alSym("imm-f")))) {
+			a1 := xaAirVOpArg1(srcOp)
+			bits := func() any { if alEq(xaAirVOpTag(srcOp), alSym("imm-f")) { return xaBeA64ImmFBits(a1) }; return a1 }()
+			return xaBeX64EmitF64BitsXmm(bits, xaBeX64OpXmmId(d0Xloc), st)
 		} else if (alEqual(dty, "f32") && alEq(xaAirVOpTag(srcOp), alSym("imm-f"))) {
 			dx := xaBeX64OpXmmId(d0Xloc)
 			tx := func() any { if (dx >= 0) { return dx }; return xaBeX64PickXmmTemp(nil) }()

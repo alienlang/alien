@@ -3329,11 +3329,13 @@ fn xa_be_x64_emit_nursery_win(ro: Val, lmiss: Val, last_cc: Val, last_lbl: Val, 
 }
 
 /// Thread-local old-space half of the `rt_w1d_vec_writable` probe: jumps to `lno` unless no arena is active
-/// (`gs:[65488] == 0`, `gs:[65496] == 0`), the sandbox mode `gs:[320]` is 0 and `gs:[40] <=u ro <u gs:[56]`, and falls
-/// through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
+/// (`gs:[65488] == 0`, `gs:[65496] == 0`), sandbox mode `gs:[320]` is 0 or 3 (`xa-try`), and `gs:[40] <=u ro <u gs:[56]`,
+/// falling through when `ro` is writable old space. Clobbers r10 and RFLAGS only.
 // local
 fn xa_be_x64_emit_old_win(ro: Val, lno: Val, st: Val) -> Val {
-    let __th_1 = st;
+    let lr = xa_be_x64_new_lbl(".Lsbo_", st);
+    let lok = head(lr);
+    let __th_1 = tail(lr);
     let __th_2 = xa_be_x64_emit(vec![70, 10, 65488], __th_1);
     let __th_3 = xa_be_x64_emit(vec![28, 10, 10], __th_2);
     let __th_4 = xa_be_x64_emit(vec![5, "ne", lno], __th_3);
@@ -3342,13 +3344,16 @@ fn xa_be_x64_emit_old_win(ro: Val, lno: Val, st: Val) -> Val {
     let __th_7 = xa_be_x64_emit(vec![5, "ne", lno], __th_6);
     let __th_8 = xa_be_x64_emit(vec![70, 10, 320], __th_7);
     let __th_9 = xa_be_x64_emit(vec![28, 10, 10], __th_8);
-    let __th_10 = xa_be_x64_emit(vec![5, "ne", lno], __th_9);
-    let __th_11 = xa_be_x64_emit(vec![70, 10, 40], __th_10);
-    let __th_12 = xa_be_x64_emit(vec![22, ro, 10], __th_11);
-    let __th_13 = xa_be_x64_emit(vec![5, "b", lno], __th_12);
-    let __th_14 = xa_be_x64_emit(vec![70, 10, 56], __th_13);
+    let __th_10 = xa_be_x64_emit(vec![5, "e", lok], __th_9);
+    let __th_11 = xa_be_x64_emit(vec![10, 10, 3], __th_10);
+    let __th_12 = xa_be_x64_emit(vec![5, "ne", lno], __th_11);
+    let __th_13 = xa_be_x64_emit(vec![0, lok], __th_12);
+    let __th_14 = xa_be_x64_emit(vec![70, 10, 40], __th_13);
     let __th_15 = xa_be_x64_emit(vec![22, ro, 10], __th_14);
-    xa_be_x64_emit(vec![5, "ae", lno], __th_15)
+    let __th_16 = xa_be_x64_emit(vec![5, "b", lno], __th_15);
+    let __th_17 = xa_be_x64_emit(vec![70, 10, 56], __th_16);
+    let __th_18 = xa_be_x64_emit(vec![22, ro, 10], __th_17);
+    xa_be_x64_emit(vec![5, "ae", lno], __th_18)
 }
 
 /// Lower call.rt using either GC-staged (argc, argv) for variadic runtime entries or fixed SysV setup.

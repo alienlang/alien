@@ -200,7 +200,29 @@
           ((not (fx= sum32 0)) (r/Err (cat "Multiboot2 checksum mismatch (sum32=" (str sum32) ")")))
           (t (walk-mb2-tags buf (fx+ off 16) end entry)))))))
 
-;; Validate ELF64 headers, executable PT_LOAD, PVH Xen type 18 entry, and Multiboot2 header; returns e_entry.
+;; Verify the kernel ELF splits hot file-backed RW data+bss (<= 96 KiB) from pure-NOBITS .bss.cold.
+(def- check-rw-cold-layout ((phdrs (vec elf/ElfPhdr)) (i i64) (hot i64) (cold i64)) -> (r/Result bool str)
+  (if (fx>= i (len phdrs))
+    (cond
+      ((not (fx= hot 1)) (r/Err (cat "expected 1 hot file-backed RW PT_LOAD, got " (str hot))))
+      ((not (fx= cold 1)) (r/Err (cat "expected 1 cold NOBITS RW PT_LOAD, got " (str cold))))
+      (t (r/Ok t)))
+    (let* ((ph (at phdrs i))
+           (fl (elf/elfphdr-flags ph))
+           (fsz (elf/elfphdr-filesz ph))
+           (msz (elf/elfphdr-memsz ph)))
+      (if (and (fx= (elf/elfphdr-type ph) 1) (not (fx= (fxand fl 2) 0)))
+        (cond
+          ((not (fx= fl 6)) (r/Err (cat "RW PT_LOAD has unexpected flags " (str fl))))
+          ((> fsz 0)
+           (if (> msz 98304)
+             (r/Err (cat "hot RW PT_LOAD exceeds 96 KiB warm slot budget: " (str msz)))
+             (check-rw-cold-layout phdrs (fx+ i 1) (fx+ hot 1) cold)))
+          ((> msz 0) (check-rw-cold-layout phdrs (fx+ i 1) hot (fx+ cold 1)))
+          (t (check-rw-cold-layout phdrs (fx+ i 1) hot cold)))
+        (check-rw-cold-layout phdrs (fx+ i 1) hot cold)))))
+
+;; Validate ELF64 headers, executable PT_LOAD, hot/cold RW split, PVH Xen note, and Multiboot2 header; returns e_entry.
 (def- validate-elf-bytes ((buf str)) -> (r/Result int str)
   (match (elf/elf-parse buf)
     ((r/Err e) (r/Err (cat "exp.elf parse failed: " e)))
@@ -219,15 +241,18 @@
          ((not (has-exec-load-entry-p phdrs entry 0))
           (r/Err "ELF entry is not covered by an executable PT_LOAD segment"))
          (t
-          (match (scan-pt-notes buf phdrs entry 0 0 0)
+          (match (check-rw-cold-layout phdrs 0 0 0)
             ((r/Err e) (r/Err e))
             ((r/Ok _)
-             (match (check-parsed-pvh-notes buf notes entry 0 0)
+             (match (scan-pt-notes buf phdrs entry 0 0 0)
                ((r/Err e) (r/Err e))
                ((r/Ok _)
-                (match (validate-mb2-bytes buf entry)
+                (match (check-parsed-pvh-notes buf notes entry 0 0)
                   ((r/Err e) (r/Err e))
-                  ((r/Ok _) (r/Ok entry)))))))))))))
+                  ((r/Ok _)
+                   (match (validate-mb2-bytes buf entry)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok _) (r/Ok entry)))))))))))))))
 
 ;; Find the parsed entry point integer on the `Entry point address:` line of readelf output.
 (def- extract-readelf-entry ((lines (list str))) -> (r/Option int)
@@ -821,16 +846,28 @@
       ((sh/exec-p "build/alien-run") "build/alien-run")
       (t (sh/which "alien-run")))))
 
+;; Remove any stale MIR dumps before building so a reused WORKDIR can never satisfy the MIR gate.
+(def- clean-stale-mir ((paths (list str))) -> bool (!fs-ro !fs)
+  (if (null paths) t
+    (let ((p (car paths)))
+      (if (and (sh/exists-p p) (not (fx= (sys-unlink p) 0))) nil
+        (clean-stale-mir (cdr paths))))))
+
 ;; Run build_boot.aln into work, returning "ok", "skip", or "fail".
-(def- run-boot-build ((work str)) -> str (!fs-ro !io !exec)
+(def- run-boot-build ((work str)) -> str (!fs-ro !fs !io !exec)
   (let ((script "examples/alien_os/boot_x64/build_boot.aln")
-        (arun (find-alien-run)))
+        (arun (find-alien-run))
+        (mirs (list (cat work "/kernel-leaves-x64.mir") (cat work "/kernel-leaves-a64.mir")
+                    (cat work "/user-leaves-x64.mir") (cat work "/user-leaves-a64.mir"))))
     (cond
       ((not (sh/file-p script))
        (print-err (cat "FAIL: missing build script " script))
        "fail")
       ((null arun)
        (print-err "FAIL: alien-run not found in build/ or PATH")
+       "fail")
+      ((not (clean-stale-mir mirs))
+       (print-err "FAIL: could not remove stale MIR dumps before build")
        "fail")
       (t
        (let* ((res (sh/exec-timeout 600 nil (list arun "--lib-dir" "lib" script work) ""))
@@ -862,6 +899,69 @@
                      (and (= (elf/elfphdr-vaddr rw) 1073774592) (= (elf/elfphdr-filesz rw) 0)
                           (> (elf/elfphdr-memsz rw) 0) (<= (elf/elfphdr-memsz rw) 4096))
                      (= (elf/elfphdr-memsz rw) 0)))))))))
+
+;; Extract exported leaf symbol names from `.globl <sym>` lines in an emitted leaves wrapper `.S` file.
+(def- extract-asm-exports ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (if (s/starts-with ln ".globl ")
+        (let ((sym (s/trim (sub ln 7 (len ln)))))
+          (if (or (fx= (len sym) 0) (equal sym "__alien_leaves_vma"))
+            (extract-asm-exports (cdr lines) acc)
+            (extract-asm-exports (cdr lines) (cons sym acc))))
+        (extract-asm-exports (cdr lines) acc)))))
+
+;; Confirm every exported leaf symbol from the generated `.S` wrapper appears in the emitted MIR dump.
+(def- mir-contains-exports-p ((mir-txt str) (syms (list str)) (prefix str) (label str)) -> bool !io
+  (if (null syms) t
+    (let* ((sym (car syms))
+           (needle (cat "(\"" prefix sym "\" ")))
+      (if (s/contains mir-txt needle)
+        (mir-contains-exports-p mir-txt (cdr syms) prefix label)
+        (progn
+          (print-err (cat "FAIL: " label " MIR dump missing exported leaf " sym))
+          nil)))))
+
+;; Verify one emitted Alien-S MIR file under `alien-ir-verify --strict-unpriv`, function count, and export parity.
+(def- check-one-mir-file ((ver str) (path str) (asm-path str) (prefix str) (want-fns str) (label str))
+  -> bool (!fs-ro !io !exec)
+  (cond
+    ((not (sh/file-p path)) (print-err (cat "FAIL: missing MIR dump " path)) nil)
+    ((not (sh/file-p asm-path)) (print-err (cat "FAIL: missing leaves wrapper " asm-path)) nil)
+    (t
+     (let* ((syms (extract-asm-exports (s/split-lines (read-file asm-path)) nil))
+            (mir-txt (read-file path))
+            (r (sh/exec-timeout 30 nil (list ver "--air-file" path "--strict-unpriv") "")))
+       (cond
+         ((null syms) (print-err (cat "FAIL: " asm-path " exported zero leaf symbols")) nil)
+         ((not (mir-contains-exports-p mir-txt syms prefix label)) nil)
+         ((and (fx= (at r 0) 0) (s/contains (at r 1) "IR-VERIFY PASS")
+               (s/contains (at r 1) (cat "mir_fns=" want-fns)))
+          t)
+         (t
+          (print-err (cat "FAIL: " label " --strict-unpriv MIR verification failed: rc="
+                          (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))
+          nil))))))
+
+;; Verify all emitted boot_x64 kernel and user Alien-S leaves on both x86-64 and AArch64 under --strict-unpriv.
+;; Fails closed if native build/alien-ir-verify is missing.
+(def- check-boot-leaves-mir ((work str)) -> str (!fs-ro !io !exec)
+  (let ((ver (cond ((sh/exec-p "build/alien-ir-verify") "build/alien-ir-verify")
+                   (t (sh/which "alien-ir-verify")))))
+    (cond
+      ((null ver)
+       (print-err "FAIL: AlienOS boot_x64 --strict-unpriv MIR gate requires build/alien-ir-verify")
+       "fail")
+      ((and (check-one-mir-file ver (cat work "/kernel-leaves-x64.mir") (cat work "/kernel-leaves.S")
+                                "xfn_" "33" "boot_x64 kernel x86-64")
+            (check-one-mir-file ver (cat work "/user-leaves-x64.mir") (cat work "/user-leaves.S")
+                                "xfn_" "3" "boot_x64 user x86-64")
+            (check-one-mir-file ver (cat work "/kernel-leaves-a64.mir") (cat work "/kernel-leaves.S")
+                                "" "33" "boot_x64 kernel AArch64")
+            (check-one-mir-file ver (cat work "/user-leaves-a64.mir") (cat work "/user-leaves.S")
+                                "" "3" "boot_x64 user AArch64"))
+       "ok")
+      (t "fail"))))
 
 ;; Verify emitted build artifacts exist and boot_probe emits "ready\n" cleanly.
 (def- check-build-artifacts ((work str)) -> bool (!fs-ro !io !exec)
@@ -1674,12 +1774,37 @@
              (pa0 (patch-bytes (patch-bytes raw (fx+ p0 16) (zero-bytes 8)) (fx+ p0 24) (zero-bytes 8)))
              (fgt (patch-bytes raw (fx+ p0 40) (bytes-u32 1)))
              (ovl (patch-bytes raw p1 (sub raw p0 (fx+ p0 56))))
+             ;; Non-overlapping byte spans [0x100000, 0x100800) RX and [0x100800, 0x100c00) RW sharing page 0x100000.
+             (sh0 (patch-bytes (patch-bytes raw (fx+ p0 32) (cat (bytes-u32 2048) (zero-bytes 4)))
+                    (fx+ p0 40) (cat (bytes-u32 2048) (zero-bytes 4))))
+             (sh1 (patch-bytes
+                    (patch-bytes
+                      (patch-bytes
+                        (patch-bytes
+                          (patch-bytes
+                            (patch-bytes sh0 (fx+ p1 4) (bytes-u32 6))
+                            (fx+ p1 8) (cat (bytes-u32 6144) (zero-bytes 4)))
+                          (fx+ p1 16) (cat (bytes-u32 1050624) (zero-bytes 4)))
+                        (fx+ p1 24) (cat (bytes-u32 1050624) (zero-bytes 4)))
+                      (fx+ p1 32) (zero-bytes 8))
+                    (fx+ p1 40) (cat (bytes-u32 1024) (zero-bytes 4))))
+             (no-r (patch-bytes raw (fx+ p0 4) (bytes-u32 1)))
+             (bad-fl (patch-bytes raw (fx+ p0 4) (bytes-u32 21)))
+             ;; p_offset=0x1000 and p_vaddr=0x100000 are both 1 mod 3, isolating the power-of-two guard.
+             (bad-al-pow2 (patch-bytes raw (fx+ p0 48) (cat (bytes-u32 3) (zero-bytes 4))))
+             ;; p_align=8192 is a power of two where p_offset=0x1000 != p_vaddr=0x100000 (mod 8192).
+             (bad-al-cong (patch-bytes raw (fx+ p0 48) (cat (bytes-u32 8192) (zero-bytes 4))))
              (cases (list (vec "W+X PT_LOAD" wx "writable and executable")
                           (vec "PA 0 alias" pa0 "outside usable 8 MiB RAM")
                           (vec "filesz > memsz" fgt "filesz > memsz")
                           (vec "overlapping PT_LOAD" ovl "overlapping ELF64 PT_LOAD")
                           (vec "wide PVH entry" wide "no valid Xen PVH")
-                          (vec "missing PT_NOTE padding" unpadded "no valid Xen PVH"))))
+                          (vec "missing PT_NOTE padding" unpadded "no valid Xen PVH")
+                          (vec "same-page RX/RW W^X" sh1 "conflicting W/X share a 4 KiB page")
+                          (vec "missing PF_R" no-r "missing PF_R")
+                          (vec "unsupported p_flags" bad-fl "unsupported flags")
+                          (vec "non-power-of-two p_align" bad-al-pow2 "not a power of two")
+                          (vec "misaligned p_offset/p_vaddr" bad-al-cong "alignment mismatch"))))
         (check-vmm-elf-cases work vmm disk scr cases 0)))))
 
 ;; Run each malformed kernel ELF case through kvm_boot and verify exit 1 with the expected stderr reason.
@@ -1707,6 +1832,7 @@
              (disk (cat work "/elf-guard.img"))
              (probe (cat work "/boot_probe"))
              (bad (cat work "/bad-kernel-0.elf"))
+             (bad-sh (cat work "/bad-kernel-6.elf"))
              (report (cat work "/warm-kvm-guards.json"))
              (args (list bench "--kernel" elf-path "--disk" disk "--baseline" probe "--json")))
         (if (not (fx= (at build 0) 0)) (progn (print-err (at build 2)) nil)
@@ -1714,13 +1840,16 @@
                  (alias (sh/exec-timeout 10 nil (append args (list disk)) ""))
                  (invalid (sh/exec-timeout 10 nil
                             (list bench "--kernel" bad "--disk" disk "--baseline" probe "--json" report) ""))
+                 (shared (sh/exec-timeout 10 nil
+                           (list bench "--kernel" bad-sh "--disk" disk "--baseline" probe "--json" report) ""))
                  (com1 (sh/exec-timeout 10 nil (list bench "--test-com1-checkpoint") "")))
             (if (and (fx= (at alias 0) 1) (s/contains (at alias 2) "report path aliases")
                      (fx= (at invalid 0) 1) (s/contains (at invalid 2) "writable and executable")
+                     (fx= (at shared 0) 1) (s/contains (at shared 2) "conflicting W/X share a 4 KiB page")
                      (fx= (at com1 0) 0) (s/contains (at com1 2) "discard packed UART bytes")
                      (equal before (read-file disk)) (not (sh/exists-p report)))
               t
-              (progn (print-err (cat "FAIL: standalone warm benchmark guards: " (str (vec alias invalid com1)))) nil))))))))
+              (progn (print-err (cat "FAIL: standalone warm benchmark guards: " (str (vec alias invalid shared com1)))) nil))))))))
 
 ;; Inject a post-replay stall, requiring the expected transcript and no disk mutation.
 (def- fs-post-replay-stall-p ((work str) (vmm str) (elf-path str) (label str) (steps (list (pair str str))))
@@ -1801,7 +1930,9 @@
               (vmm (cat work "/kvm_boot"))
               (probe (cat work "/boot_probe"))
               (estat (check-kernel-elf elf-path))
-              (vstat (if (equal estat "fail") "fail" (run-functional-vms work elf-path vmm))))
+              (mstat (if (equal estat "fail") "fail" (check-boot-leaves-mir work)))
+              (vstat (if (equal mstat "fail") "fail" (run-functional-vms work elf-path vmm)))
+              (opt-skip (or (equal estat "ok-skip") (equal mstat "ok-skip"))))
          (cond
            ((equal vstat "skip-kvm")
             (if (not no-bench)
@@ -1810,13 +1941,13 @@
            ((not (equal vstat "ok")) 1)
            (no-bench
             (print "[SKIP] AlienOS x86-64 boot benchmark: disabled by --no-bench / ALIEN_OS_BOOT_NO_BENCH")
-            (print-final-pass (equal estat "ok-skip") "disabled"))
+            (print-final-pass opt-skip "disabled"))
            (t
             (let* ((json-path (if (null results-json) (cat work "/boot_bench.json") results-json))
                    (bs (run-bench-json work vmm elf-path (cat work "/bench.img") probe json-path))
                    (us (if (equal bs "fail") "fail" (run-user-bench work vmm elf-path))))
               (if (equal us "fail") 1
-                (print-final-pass (equal estat "ok-skip")
+                (print-final-pass opt-skip
                   (if (and (equal bs "ok") (equal us "ok")) "ok" "ok-skip")))))))))))
 
 ;; Strip optional leading --no-bench flag from CLI argv, returning #(flag-seen remaining-args).

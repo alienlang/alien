@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 97 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -719,6 +719,153 @@ func xaAirH2lGuard(cmp any, args any, fail any, src any, st any) any {
 	__th_1 := alTail(next)
 	__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(test), alHead(next), nil, fail, nil, src), __th_1)
 	return xaAirH2lOpenBlk(alHead(next), nil, nil, __th_2)
+}
+
+// Guard an inline FFI base pointer (and optional byte offset) as fixnums with `wp > 0` (and `wp + wo > 0`),
+// branching to `fail` on any edge case and returning `(cons ptr-var st)` in the open fast block.
+// local
+func xaAirH2lEmitFfiPtrGuard(pOp any, offOp any, kp any, koff any, fail any, src any, st any) any {
+	s0 := func() any { if alTruthy(kp) { return st }; return xaAirH2lEmitFixGuard(pOp, fail, src, st) }()
+	wpr := xaAirH2lEmitFresh("i64", "l.val.bits", []any{pOp}, s0)
+	s1 := xaAirH2lGuard(
+		"l.gt",
+		[]any{[]any{alSym("var"), alHead(wpr)}, []any{alSym("imm-i"), 0}},
+		fail,
+		src,
+		alTail(wpr),
+	)
+	if (offOp == nil) {
+		sr := xaAirH2lEmitFresh(
+			"i64",
+			"l.shr",
+			[]any{[]any{alSym("var"), alHead(wpr)}, []any{alSym("imm-i"), 3}},
+			s1,
+		)
+		return xaAirH2lEmitFreshAttrs(
+			"ptr",
+			"l.i64.to.ptr",
+			[]any{[]any{alSym("var"), alHead(sr)}},
+			[]any{[]any{"cap", "ffi"}},
+			alTail(sr),
+		)
+	} else {
+		s2 := func() any { if alTruthy(koff) { return s1 }; return xaAirH2lEmitFixGuard(offOp, fail, src, s1) }()
+		wor := xaAirH2lEmitFresh("i64", "l.val.bits", []any{offOp}, s2)
+		sumr := xaAirH2lEmitFresh(
+			"i64",
+			"l.add",
+			[]any{[]any{alSym("var"), alHead(wpr)}, []any{alSym("var"), alHead(wor)}},
+			alTail(wor),
+		)
+		s3 := xaAirH2lGuard(
+			"l.gt",
+			[]any{[]any{alSym("var"), alHead(sumr)}, []any{alSym("imm-i"), 0}},
+			fail,
+			src,
+			alTail(sumr),
+		)
+		sr := xaAirH2lEmitFresh(
+			"i64",
+			"l.shr",
+			[]any{[]any{alSym("var"), alHead(sumr)}, []any{alSym("imm-i"), 3}},
+			s3,
+		)
+		return xaAirH2lEmitFreshAttrs(
+			"ptr",
+			"l.i64.to.ptr",
+			[]any{[]any{alSym("var"), alHead(sr)}},
+			[]any{[]any{"cap", "ffi"}},
+			alTail(sr),
+		)
+	}
+}
+
+// Inline constant-length (`0 <= klen <= 64`) `ffi-memcpy` / `ffi-copy-at` into `l.memcpy` with canonical
+// `(tc.load sandbox == 2)` and address guards, falling back to the cold runtime routine on edge cases.
+// local
+func xaAirH2lEmitFfiCopy(copyAtP any, args any, origArgs any, klen any, valtbl any, blocks any, kmap any, dst any, attrs any, st0 any) any {
+	src := xaAirH2lStSrc(st0)
+	slow := xaAirH2lFreshBlk(st0)
+	fail := alHead(slow)
+	join := xaAirH2lFreshBlk(alTail(slow))
+	sbm := xaAirH2lEmitFresh(
+		"i64",
+		"l.tc.load",
+		[]any{[]any{alSym("imm-type"), "i64"}, []any{alSym("imm-sym"), "sandbox"}},
+		alTail(join),
+	)
+	sbc := xaAirH2lEmitFresh(
+		"b1",
+		"l.eq",
+		[]any{[]any{alSym("var"), alHead(sbm)}, []any{alSym("imm-i"), 2}},
+		alTail(sbm),
+	)
+	sbo := xaAirH2lFreshBlk(alTail(sbc))
+	s0 := func() any {
+		__th_1 := alTail(sbo)
+		__th_2 := xaAirH2lCloseBlk(xaAirH2lBrTerm(alHead(sbc), fail, nil, alHead(sbo), nil, src), __th_1)
+		return xaAirH2lOpenBlk(alHead(sbo), nil, nil, __th_2)
+	}()
+	kd := xaAirH2lArgFixP(1, nil, origArgs, args, kmap, valtbl, blocks)
+	kdo := func() any { if alTruthy(copyAtP) { return xaAirH2lArgFixP(2, nil, origArgs, args, kmap, valtbl, blocks) }; return nil }()
+	ks := xaAirH2lArgFixP(
+		func() any { if alTruthy(copyAtP) { return 3 }; return 2 }(),
+		nil,
+		origArgs,
+		args,
+		kmap,
+		valtbl,
+		blocks,
+	)
+	kso := func() any { if alTruthy(copyAtP) { return xaAirH2lArgFixP(4, nil, origArgs, args, kmap, valtbl, blocks) }; return nil }()
+	dr := xaAirH2lEmitFfiPtrGuard(
+		nth(1, args),
+		func() any { if alTruthy(copyAtP) { return nth(2, args) }; return nil }(),
+		kd,
+		kdo,
+		fail,
+		src,
+		s0,
+	)
+	sr := xaAirH2lEmitFfiPtrGuard(
+		nth(func() any { if alTruthy(copyAtP) { return 3 }; return 2 }(), args),
+		func() any { if alTruthy(copyAtP) { return nth(4, args) }; return nil }(),
+		ks,
+		kso,
+		fail,
+		src,
+		alTail(dr),
+	)
+	s1 := func() any {
+		if (klen > 0) {
+			return xaAirH2lEmitFacts(
+				nil,
+				"l.memcpy",
+				[]any{
+					[]any{alSym("var"), alHead(dr)},
+					[]any{alSym("var"), alHead(sr)},
+					[]any{alSym("imm-i"), klen},
+				},
+				nil,
+				nil,
+				alTail(sr),
+			)
+		} else {
+			return alTail(sr)
+		}
+	}()
+	res := xaAirH2lEmitFresh("val", "h.const", []any{[]any{alSym("imm-i"), klen}}, s1)
+	s2 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(res)}, src), alTail(res))
+	s3 := xaAirH2lOpenBlk(fail, nil, []any{"cold"}, s2)
+	ret := xaAirH2lEmitFreshAttrs(
+		"val",
+		"call.rt",
+		args,
+		func() any { if (attrs == nil) { return []any{[]any{"cap", "ffi"}} }; return attrs }(),
+		s3,
+	)
+	s4 := xaAirH2lCloseBlk(xaAirH2lJumpTerm(alHead(join), []any{alHead(ret)}, src), alTail(ret))
+	return xaAirH2lOpenBlk(alHead(join), []any{[]any{dst, "val", nil}}, nil, s4)
 }
 
 // Inline certified affine `strbuf-push-byte!` updates for writable builders with spare capacity (the nursery or
@@ -4540,6 +4687,64 @@ func xaAirH2lInstSlow(ins any, op any, dsts any, origArgs any, args any, facts a
 		alEqual(d0ty, "f64") &&
 		alTruthy(xaAirH2lOpMayBeKindP(nth(0, args), kmap, valtbl, blocks, "f64"))) {
 		return xaAirH2lLowerF64UnboxOp(origArgs, args, st0, kmap, dst, hasA0, ak0)
+	} else if (alEqual(op, "call.rt") &&
+		pairp(dsts) &&
+		(alTail(dsts) == nil) &&
+		((d0ty == nil) || alEqual(d0ty, "val")) &&
+		pairp(args) &&
+		alEq(xaAirVOpTag(nth(0, args)), alSym("imm-sym")) &&
+		alTruthy(func() any {
+			cn := alStr(xaAirVOpArg1(nth(0, args)))
+			return alOr(
+				alAnd(
+					alEqual(cn, "rt_ffi_memcpy"),
+					func() any {
+						return alAnd(
+							(xaListLen(args) == 4),
+							func() any {
+								return func() any {
+									kc := xaAirH2lConstFixnum(nth(3, args), valtbl, blocks)
+									return ((!(kc == nil)) && (alTail(kc) >= 0) && (alTail(kc) <= 64))
+								}()
+							},
+						)
+					},
+				),
+				func() any {
+					return alAnd(
+						alEqual(cn, "rt_ffi_copy_at"),
+						func() any {
+							return alAnd(
+								(xaListLen(args) == 6),
+								func() any {
+									return func() any {
+										kc := xaAirH2lConstFixnum(nth(5, args), valtbl, blocks)
+										return ((!(kc == nil)) && (alTail(kc) >= 0) && (alTail(kc) <= 64))
+									}()
+								},
+							)
+						},
+					)
+				},
+			)
+		}())) {
+		catP := alEqual(alStr(xaAirVOpArg1(nth(0, args))), "rt_ffi_copy_at")
+		return xaAirH2lEmitFfiCopy(
+			catP,
+			args,
+			origArgs,
+			alTail(xaAirH2lConstFixnum(
+				nth(func() any { if alTruthy(catP) { return 5 }; return 3 }(), args),
+				valtbl,
+				blocks,
+			)),
+			valtbl,
+			blocks,
+			kmap,
+			dst,
+			attrs,
+			st0,
+		)
 	} else if (alEqual(op, "call.rt") &&
 		pairp(dsts) &&
 		(alTail(dsts) == nil) &&

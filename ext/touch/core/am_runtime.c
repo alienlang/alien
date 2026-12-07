@@ -28,9 +28,17 @@
 #include <stdatomic.h>
 
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__)
+_Static_assert(offsetof(AmExecCtx, arena) == 8U, "AmExecCtx.arena offset changed (sync aot_arm64_stubs.aln)");
+_Static_assert(offsetof(AmExecCtx, spaces) == 16U, "AmExecCtx.spaces offset changed (sync aot_arm64_stubs.aln)");
+_Static_assert(offsetof(AmExecCtx, nspaces) == 80U, "AmExecCtx.nspaces offset changed (sync aot_arm64_stubs.aln)");
 _Static_assert(offsetof(AmExecCtx, depth) == 84U, "AmExecCtx.depth offset changed (sync aot_arm64_mir.aln)");
 _Static_assert(offsetof(AmExecCtx, fuel) == 88U, "AmExecCtx.fuel offset changed (sync aot_arm64_mir.aln)");
+_Static_assert(offsetof(AmExecCtx, work) == 96U, "AmExecCtx.work offset changed (sync aot_arm64_stubs.aln)");
 _Static_assert(offsetof(AmExecCtx, trap) == 108U, "AmExecCtx.trap offset changed (sync aot_arm64_mir.aln)");
+_Static_assert(offsetof(AmArena, base) == 0U, "AmArena.base offset changed (sync aot_arm64_stubs.aln)");
+_Static_assert(offsetof(AmArena, cap) == 8U, "AmArena.cap offset changed (sync aot_arm64_stubs.aln)");
+_Static_assert(offsetof(AmArena, used) == 16U, "AmArena.used offset changed (sync aot_arm64_stubs.aln)");
+_Static_assert(offsetof(AmArena, arena_id) == 24U, "AmArena.arena_id offset changed (sync aot_arm64_stubs.aln)");
 #endif
 
 #if !defined(AM_HOST_ALLOC) && !defined(AM_NO_HOST_ALLOC) && defined(__STDC_HOSTED__) && (!defined(__wasm__) || defined(__EMSCRIPTEN__))
@@ -519,7 +527,11 @@ int am_engine_init(AmApp *app, AmCodeSlot *slot, AmVal *out) {
     int fa = engine_frame_arena_ok(app, ctx);
     if (fa != AM_OK) return fa;
     if (slot->is_aot) return engine_ret(ctx, slot->aot->fn_init(ctx, out));
+#ifdef AM_WASM_AOT_ONLY
+    return AM_ERR_INVALID;
+#else
     return engine_ret(ctx, am_vm_invoke(app, slot, ctx, slot->hdr.entry_init, NULL, 0, out));
+#endif
 }
 
 int am_engine_update(AmApp *app, AmCodeSlot *slot, AmVal state, AmVal ev, AmVal *out) {
@@ -529,8 +541,13 @@ int am_engine_update(AmApp *app, AmCodeSlot *slot, AmVal state, AmVal ev, AmVal 
     int fa = engine_frame_arena_ok(app, ctx);
     if (fa != AM_OK) return fa;
     if (slot->is_aot) return engine_ret(ctx, slot->aot->fn_update(ctx, state, ev, out));
+#ifdef AM_WASM_AOT_ONLY
+    (void)state; (void)ev;
+    return AM_ERR_INVALID;
+#else
     AmVal args[2] = { state, ev };
     return engine_ret(ctx, am_vm_invoke(app, slot, ctx, slot->hdr.entry_update, args, 2, out));
+#endif
 }
 
 int am_engine_view(AmApp *app, AmCodeSlot *slot, AmVal state, AmVal *out) {
@@ -540,8 +557,13 @@ int am_engine_view(AmApp *app, AmCodeSlot *slot, AmVal state, AmVal *out) {
     int fa = engine_frame_arena_ok(app, ctx);
     if (fa != AM_OK) return fa;
     if (slot->is_aot) return engine_ret(ctx, slot->aot->fn_view(ctx, state, out));
+#ifdef AM_WASM_AOT_ONLY
+    (void)state;
+    return AM_ERR_INVALID;
+#else
     AmVal args[1] = { state };
     return engine_ret(ctx, am_vm_invoke(app, slot, ctx, slot->hdr.entry_view, args, 1, out));
+#endif
 }
 
 int am_engine_render_row(AmApp *app, AmCodeSlot *slot, AmVal state, uint32_t list_id,
@@ -555,8 +577,13 @@ int am_engine_render_row(AmApp *app, AmCodeSlot *slot, AmVal state, uint32_t lis
     if (slot->is_aot) {
         rc = engine_ret(ctx, slot->aot->fn_render_row(ctx, state, (int64_t)list_id, (int64_t)idx, out));
     } else {
+#ifdef AM_WASM_AOT_ONLY
+        (void)state; (void)list_id; (void)idx;
+        return AM_ERR_INVALID;
+#else
         AmVal args[3] = { state, am_val_from_i59((int64_t)list_id), am_val_from_i59((int64_t)idx) };
         rc = engine_ret(ctx, am_vm_invoke(app, slot, ctx, slot->hdr.entry_render_row, args, 3, out));
+#endif
     }
     if (rc == AM_OK && am_val_tag(*out) != AM_TAG_VNODE) rc = AM_ERR_INVALID;
     return rc;
@@ -572,9 +599,14 @@ int am_engine_migrate(AmApp *app, AmCodeSlot *slot, AmVal amst, AmVal hex, AmVal
         if (slot->aot->fn_migrate == NULL) return AM_ERR_SCHEMA_MISMATCH;
         return engine_ret(ctx, slot->aot->fn_migrate(ctx, amst, hex, out));
     }
+#ifdef AM_WASM_AOT_ONLY
+    (void)amst; (void)hex;
+    return AM_ERR_INVALID;
+#else
     if (slot->hdr.entry_migrate == AM_BC_ENTRY_ABSENT) return AM_ERR_SCHEMA_MISMATCH;
     AmVal args[2] = { amst, hex };
     return engine_ret(ctx, am_vm_invoke(app, slot, ctx, slot->hdr.entry_migrate, args, 2, out));
+#endif
 }
 
 /* ========================================================================= */
@@ -1357,7 +1389,12 @@ int am_app_load_bytecode(AmApp *app, const uint8_t *ambc, size_t len) {
     if (rc == AM_OK && slot->loaded) rc = AM_ERR_INVALID;
     if (rc == AM_OK && ambc == NULL) rc = AM_ERR_INVALID;
     if (rc == AM_OK) {
+#ifdef AM_WASM_AOT_ONLY
+        (void)ambc; (void)len;
+        rc = AM_ERR_INVALID;
+#else
         rc = am_vm_load_slot(app, slot, ambc, len);
+#endif
         if (rc == AM_OK) rc = boot_init(app, slot);
         if (rc != AM_OK) slot->loaded = false;
     }

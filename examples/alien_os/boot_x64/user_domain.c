@@ -61,8 +61,10 @@ static const struct image rogue = {elf_rogue, elf_rogue_end, "rogue-fault"};
 
 /* Physical addresses are identity aliases reachable only from supervisor mode. */
 static _Alignas(PAGE) uint64_t kernel_pt[RAM_PAGES / 512][512];
-static _Alignas(PAGE) uint64_t table[NPROC][4][512];
-static _Alignas(PAGE) uint8_t pages[NFRAME][PAGE], stacks[NPROC][2 * PAGE];
+static _Alignas(PAGE) uint64_t table[NPROC][4][512] __attribute__((section(".bss.cold")));
+static _Alignas(PAGE) uint8_t pages[NFRAME][PAGE] __attribute__((section(".bss.cold")));
+static _Alignas(PAGE) uint8_t stacks[NPROC][2 * PAGE] __attribute__((section(".bss.cold")));
+static uint8_t elf_test_copy[16384] __attribute__((section(".bss.cold")));
 static uint8_t owners[NFRAME];
 static struct process proc[NPROC], *running;
 static int pcid, sep, amd_syscall;
@@ -597,11 +599,11 @@ fail:
 }
 
 static int reject_wx(void) {
-    static uint8_t copy[16384];
+    uint8_t *copy = elf_test_copy;
     size_t n = (uintptr_t)elf_rogue_end - (uintptr_t)elf_rogue;
     struct ehdr h;
     struct phdr plan[16];
-    if (n > sizeof(copy) || elf_plan(elf_rogue, n, &h, plan)) return 0;
+    if (n > sizeof(elf_test_copy) || elf_plan(elf_rogue, n, &h, plan)) return 0;
     memcpy(copy, elf_rogue, n);
     for (unsigned i = 0; i < h.phnum; ++i) {
         if (!(plan[i].flags & 1)) continue;
@@ -624,11 +626,11 @@ enum elf_fault {
 
 /* Mutate one checked ELF field at a time and exercise the real plan stage without mapping it. */
 static int reject_elf_case(enum elf_fault fault) {
-    static uint8_t copy[16384];
+    uint8_t *copy = elf_test_copy;
     size_t size = (uintptr_t)elf_kv_end - (uintptr_t)elf_kv;
     struct ehdr h;
     struct phdr plan[16];
-    if (size > sizeof(copy) || elf_plan(elf_kv, size, &h, plan) || h.phnum < 2 || !(plan[0].flags & 1)) return 0;
+    if (size > sizeof(elf_test_copy) || elf_plan(elf_kv, size, &h, plan) || h.phnum < 2 || !(plan[0].flags & 1)) return 0;
     memcpy(copy, elf_kv, size);
     switch (fault) {
     case MEM_WRAP: plan[0].memsz = UINT64_MAX; break;

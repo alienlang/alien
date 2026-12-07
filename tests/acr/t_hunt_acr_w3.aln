@@ -190,7 +190,7 @@
   (res/Err "w3-migration-refused"))
 
 ;; Register v1, v2 and a failing v-bad counter.
-(def- register-counter ((reg CtrReg)) -> bool (!io !actors !try !dyn)
+(def- register-counter ((reg CtrReg)) -> bool (!io !actors !try)
   (let (((m (map sym str)) (map)))
     (need-ok "reg v1" (reload/reload-register-version reg (reload/make-version-spec 'v1 c1-call c-cast c-change nil nil m)))
     (need-ok "reg v2" (reload/reload-register-version reg (reload/make-version-spec 'v2 c2-call c-cast c-change nil nil m)))
@@ -210,7 +210,7 @@
     ((CtrStop) 'stopped)))
 
 ;; gRPC routes whose unary handler forwards "inc" to the hot-upgradeable counter via a bridge actor.
-(def- counter-routes ((srv CtrSrv)) -> grpc/GrpcRoutes (!io !actors !dyn !try)
+(def- counter-routes ((srv CtrSrv)) -> grpc/GrpcRoutes (!io !actors !try)
   (let (((bridge (pid CtrBridgeMsg)) (spawn (lambda () (ctr-bridge-loop srv)) nil)))
     (grpc/grpc-route-unary (grpc/grpc-new-routes) "w3.Counter" "Inc"
       (lambda ((req str) (md (map str str)))

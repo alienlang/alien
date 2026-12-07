@@ -2861,3 +2861,56 @@
   (or (xa-be-x64-pp-dead-at-lbl-p r lbl lt-m)
       (xa-be-x64-pp-lbl-overwrites-p r lbl lt-m)
       (xa-be-x64-pp-overwrites-soon-p r (get lt-m lbl) lt-m 36)))
+
+;; Scan reversed cmod data list `xs` (up to `lim` items) for an immutable 16B constant pool entry matching `(lo, hi)`
+;; whose label carries prefix `pfx` (`"xbx_dfk_"` or `"xbx_vb16_"`), returning the existing label or nil.
+(def- xa-be-x64-find-fp-pool-lbl (xs lo hi pfx lim)
+  (if (or (null xs) (fx<= lim 0))
+    nil
+    (let ((d0 (car xs))
+          (r1 (cdr xs)))
+      (if (and (pairp d0) (eq (car d0) 46) (equal (cadr d0) hi)
+               (pairp r1) (pairp (car r1)) (eq (car (car r1)) 46) (equal (cadr (car r1)) lo))
+        (let ((r2 (cdr r1)))
+          (if (and (pairp r2) (pairp (car r2)) (eq (car (car r2)) 0) (stringp (cadr (car r2)))
+                   (let ((p (string-find (cadr (car r2)) pfx 0))) (and (numberp p) (fx>= p 0)))
+                   (pairp (cdr r2)) (equal (car (cdr r2)) '(50)))
+            (cadr (car r2))
+            (xa-be-x64-find-fp-pool-lbl r1 lo hi pfx (fx- lim 1))))
+        (xa-be-x64-find-fp-pool-lbl r1 lo hi pfx (fx- lim 1))))))
+
+;; Load a deduplicated 16-byte static data constant `(lo, hi)` into `xreg` via RIP-relative `movdqu` (op 180),
+;; reusing any matching `pfx` pool slot already emitted in `cmod`.
+(def xa-be-x64-emit-pool-v16-load (lo hi pfx xreg st)
+  (let ((hit (xa-be-x64-find-fp-pool-lbl (xa-cmod-xcmdata (nth 2 st)) lo hi pfx 512)))
+    (if (not (null hit))
+      (xa-be-x64-emit (list 180 xreg hit) st)
+      (let* ((lp (xa-be-x64-new-data-lbl pfx st))
+             (lbl (car lp))
+             (st1 (cdr lp))
+             (cm1 (->> (nth 2 st1)
+                    (xa-cmod-emit-data (list 50))
+                    (xa-cmod-emit-data (list 0 lbl))
+                    (xa-cmod-emit-data (list 46 lo))
+                    (xa-cmod-emit-data (list 46 hi)))))
+        (xa-be-x64-emit (list 180 xreg lbl) (list (nth 0 st1) (nth 1 st1) cm1))))))
+
+;; Materialize 64-bit IEEE-754 bits into `xreg`: `pxor` for +0.0 (never -0.0), else deduplicated RIP-relative `movdqu`.
+(def xa-be-x64-emit-f64-bits-xmm (bits xreg st)
+  (if (equal bits 0)
+    (xa-be-x64-emit (list 168 xreg xreg) st)
+    (xa-be-x64-emit-pool-v16-load bits 0 "xbx_dfk_" xreg st)))
+
+;; Load an AIR operand into `xreg`, pooling `imm-f` constants via `xa-be-x64-emit-f64-bits-xmm` and narrowing to f32
+;; via `cvtsd2ss` when `ety` is `"f32"` (skipping `cvtsd2ss` for +0.0).
+(def xa-be-x64-load-op-xmm-pooled (op ety xreg loc-map vmap fr data-map st)
+  (if (eq (xa-air-v-op-tag op) 'imm-f)
+    (let ((bits (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 op))))
+      (if (equal bits 0)
+        (xa-be-x64-emit (list 168 xreg xreg) st)
+        (let ((st1 (xa-be-x64-emit-pool-v16-load bits 0 "xbx_dfk_" xreg st)))
+          (if (equal ety "f32") (xa-be-x64-emit (list 117 xreg xreg) st1) st1))))
+    (let ((st1 (xa-be-x64-load-op-xmm op xreg loc-map vmap fr data-map st)))
+      (if (and (equal ety "f32") (not (eq (xa-air-v-op-tag op) 'var)))
+        (xa-be-x64-emit (list 117 xreg xreg) st1)
+        st1))))

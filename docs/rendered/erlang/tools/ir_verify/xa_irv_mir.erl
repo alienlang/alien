@@ -63,34 +63,37 @@ xav_amir_rt_reserved_lbl_p(Lbl) ->
         false -> nil
     end.
 
-%% True when a dump may define the string label `lbl` in .text: the AIR x86-64 backend names user code only with
-%% function entries (`xfn_<id>`, `xfn_lam_<id>`, `xfn___air_top_init`, `xfn:<name>`), the jump-table arm and default
-%% labels (`xjta_*`, `xjtd_*`) and numeric block labels, and hand-written MIR may add local `.L*` labels outside the
-%% runtime's dot namespaces (xav-amir-rt-reserved-lbl-p) that do not spell a numeric label's `.L#<n>` key; every other
-%% name (`main`, `alien_*`, and the .data objects `xstr_*`, `xclo_*`, `xjtbl_*`, `xsym_*`, `xq_*`, `xbig_*`, `xbx_*`,
-%% `xpc_*`, ...) would share the one assembler label table with a definition outside the dump.
+%% True when a dump may define the string label `lbl` in .text: function entries (`xfn_*`, `xfn:*`, bare or behind an
+%% XAO object prefix, xav-amir-user-ns-p) are admitted only as a function's first label (`entry-p`); later labels must
+%% be jump-table arm/default labels (`xjta_*`, `xjtd_*`), local `.L*` labels outside the runtime's dot namespaces
+%% (xav-amir-rt-reserved-lbl-p) without `#`, or numeric block labels. Disallowing mid-function `xfn_*` / `xfn:*`
+%% definitions prevents another unit from entering mid-body via `lea-rip` + `jmp-r` past entry guards.
 % local
-% -spec xav_amir_text_lbl_ok_p(any()) -> boolean().
-xav_amir_text_lbl_ok_p(Lbl) ->
+% -spec xav_amir_text_lbl_ok_p(any(), boolean()) -> boolean().
+xav_amir_text_lbl_ok_p(Lbl, EntryP) ->
     case is_list(Lbl) of
         true ->
-            case xav_str_starts_with_p(Lbl, "xfn_") of
-                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                _ ->
-                    case xav_str_starts_with_p(Lbl, "xfn:") of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+            case case al_truthy(EntryP) of
+                true ->
+                    case xav_amir_user_ns_p(Lbl, "xfn_") of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                         _ ->
-                            case xav_str_starts_with_p(Lbl, "xjta_") of
-                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            xav_amir_user_ns_p(Lbl, "xfn:")
+                    end;
+                false -> nil
+            end of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case xav_str_starts_with_p(Lbl, "xjta_") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case xav_str_starts_with_p(Lbl, "xjtd_") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
                                 _ ->
-                                    case xav_str_starts_with_p(Lbl, "xjtd_") of
-                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
-                                        _ ->
-                                            case al_truthy(xav_str_starts_with_p(Lbl, ".L")) of
-                                                true ->
-                                                    (not al_truthy(xav_str_contains_p(Lbl, "#")));
-                                                false -> nil
-                                            end
+                                    case al_truthy(xav_str_starts_with_p(Lbl, ".L")) of
+                                        true ->
+                                            (not al_truthy(xav_str_contains_p(Lbl, "#")));
+                                        false -> nil
                                     end
                             end
                     end
@@ -464,7 +467,8 @@ xav_amir_static_obj_lbl_p(Lbl, CodeLbls) ->
 
 %% True when lea-rip (op 15) may materialize label `lbl`, the classes AIR MIR takes the address of: a label of the
 %% current function (local-lbls: a catch handler, jump-table arm or the own entry), a function entry of the dump or, by
-%% name, of another unit (`xfn_*` / `xfn:*`), a jump table (`xjtbl_*`), a static data object
+%% name, an externally callable entry of another unit (xav-env-ext-call-p: `xfn:*`, `<pfx>xfn:*`, non-lambda
+%% `<pfx>xfn_*`; never bare `xfn_*` or any `xfn_lam_*`), a jump table (`xjtbl_*`), a static data object
 %% (xav-amir-static-obj-lbl-p) and the two dispatchers a ret-guarded `tailcall.rt` hands rt_tail_guard in r11
 %% (rt_b_apply, rt_b_funcall). Never any other runtime routine or data word (`rt_sa_main_tc`, `rt_val_t`,
 %% `rt_has_fsgsbase`, `rt_b_cons`, ...), a value slot or counter (`xsym_*`, `xq_*`, `xpc_*`), a runtime-reserved
@@ -488,14 +492,10 @@ xav_amir_lrip_lbl_ok_p(Lbl, LocalLbls, FnEntries, CodeLbls) ->
                                 al_truthy(xav_str_starts_with_p(Lbl, ".")) orelse
                                 al_truthy(xav_amir_rt_reserved_lbl_p(Lbl))) of
                                 true -> nil;
-                                false -> case xav_amir_user_ns_p(Lbl, "xfn_") of
+                                false -> case xav_env_ext_call_p(Lbl) of
                                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                     _ ->
-                                        case xav_amir_user_ns_p(Lbl, "xfn:") of
-                                            AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                            _ ->
-                                                xav_amir_user_ns_p(Lbl, "xjtbl_")
-                                        end
+                                        xav_amir_user_ns_p(Lbl, "xjtbl_")
                                 end
                             end
                         end
@@ -885,7 +885,7 @@ xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
             false -> case ((Alen =:= 2) andalso
                 is_list(xav_i1(Ins)) andalso
                 (not al_truthy(string_eq_at(xav_i1(Ins), 0, "rt_"))) andalso
-                (not al_truthy(xav_amir_text_lbl_ok_p(xav_i1(Ins))))) of
+                (not al_truthy(xav_amir_text_lbl_ok_p(xav_i1(Ins), (Idx =:= 0))))) of
                 true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden label definition outside the user code namespaces: " ++ al_str(xav_i1(Ins)));
                 false -> xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries)
             end

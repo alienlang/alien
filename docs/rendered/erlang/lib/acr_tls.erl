@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 177 fns, 3 structs | 70 effectful]
+% [Alien pure view (erlang) | 163 fns, 3 structs | 70 effectful]
 % effects: spawn=3
 -module(acr_tls).
 -export([acr_tls_hostname_match/4, acr_tls_parse_pem/1, acr_tls_load_system_ca/0, x25519_scalarmult/2, x25519_base/1, chacha20_block/3, chacha20_encrypt/4, poly1305_mac/2, aead_encrypt/4, aead_decrypt/4, aes128_ecb_block/2, aes128_gcm_encrypt/4, aes128_gcm_decrypt/4, hkdf_extract/2, hkdf_expand/3, hkdf_expand_label/4, derive_secret/3, sha512/1, ed25519_sign/2, ed25519_verify/3, ecdsa_p256_verify/3, ecdsa_p256_public_key/1, ecdsa_p256_sign/2, acr_tls_parse_ec_key/1, rsa_pss_sha256_verify/4, rsa_pkcs1_sha256_verify/4, acr_tls_self_signed_cert/0, acr_tls_self_check/0, acr_tls_connect_pinned/4, acr_tls_connect/3, acr_tls_connect_insecure/3, acr_tls_connect_ca/4, acr_tls_connect_opts/4, acr_tls_cert_pubkey/1, acr_tls_accept/4, acr_tls_accept_opts/4, acr_tls_server_cfg_opts/3, acr_tls_accept_fd_opts/3, acr_tls_accept_fd/4, acr_tls_write/2, acr_tls_key_update/2, acr_tls_handoff/1, acr_tls_handoff_duplex/1, acr_tls_read_ahead/1, acr_tls_record_limit/2, acr_tls_read/2, acr_tls_read_duplex/3, acr_tls_close_notify/1, acr_tls_close/1, acr_tls_scrub/1, acr_tls_session_secrets/1, acr_tls_close_scrub/1, acr_tls_cipher/1, acr_tls_alpn/1, acr_tls_update_owed/1, acr_tls_peer_cert/1, acr_tls_resumed/1, acr_tls_take_ticket/1, acr_https_start/4, acr_https_port/1, acr_https_stop/1, acr_https_get/3, acr_https_get_pinned/4, acr_https_get_ca/4, acr_https_request/6, acr_https_request_pinned/7, acr_https_request_ca/8]).
@@ -450,210 +450,44 @@ derive_secret(Secret, Label, Messages) ->
 sha512(Msg) ->
     sha512_impl(Msg).
 
-%% Compute v^((p-5)/8) using 251 squares and 11 general products.
-% local
-% -spec ed_pow22523(field()) -> field().
-ed_pow22523(V) ->
-    fp_mul(fp_squares(al_car(fp_chain250(V)), 2), V).
-
-%% Ed25519 base point in extended coordinates (x, y, z, t).
-% local
-% -spec ed_b() -> list(field()).
-ed_b() ->
-    [ed_bx(), ed_by(), fp_small(1), fp_mul(ed_bx(), ed_by())].
-
-%% Ed25519 extended point addition.
-% local
-% -spec ed_point_add(list(field()), list(field())) -> list(field()).
-ed_point_add(P1, P2) ->
-    X1 = al_nth(0, P1),
-    Y1 = al_nth(1, P1),
-    Z1 = al_nth(2, P1),
-    T1 = al_nth(3, P1),
-    X2 = al_nth(0, P2),
-    Y2 = al_nth(1, P2),
-    Z2 = al_nth(2, P2),
-    T2 = al_nth(3, P2),
-    A = fp_mul(fp_sub(Y1, X1), fp_sub(Y2, X2)),
-    B = fp_mul(fp_add(Y1, X1), fp_add(Y2, X2)),
-    C = fp_mul(ed_d2(), fp_mul(T1, T2)),
-    Zz = fp_mul(Z1, Z2),
-    Dd = fp_add(Zz, Zz),
-    E = fp_sub(B, A),
-    F = fp_sub(Dd, C),
-    G = fp_add(Dd, C),
-    Hv = fp_add(B, A),
-    X3 = fp_mul(E, F),
-    Y3 = fp_mul(G, Hv),
-    T3 = fp_mul(E, Hv),
-    Z3 = fp_mul(F, G),
-    [X3, Y3, Z3, T3].
-
-%% Double an extended Edwards point (a = -1) using four squares and four products.
-% local
-% -spec ed_point_double(list(field())) -> list(field()).
-ed_point_double(P) ->
-    X = al_nth(0, P),
-    Y = al_nth(1, P),
-    Z = al_nth(2, P),
-    A = fp_square(X),
-    B = fp_square(Y),
-    Z2 = fp_square(Z),
-    C = fp_add(Z2, Z2),
-    D = fp_sub(fp_small(0), A),
-    E = fp_sub(fp_sub(fp_square(fp_add(X, Y)), A), B),
-    G = fp_add(D, B),
-    F = fp_sub(G, C),
-    H = fp_sub(D, B),
-    [fp_mul(E, F), fp_mul(G, H), fp_mul(F, G), fp_mul(E, H)].
-
-%% Append [j]P for j = 2..15, doubling once and then adding the base point to the previous entry.
-% local
-% -spec ed_table_fill(list(integer()), list(field()), list(field()), integer()) -> list(integer()).
-ed_table_fill(Tbl, P, Prev, J) ->
-    case (J =:= 16) of
-        true -> Tbl;
-        false ->
-            Cur = case (J =:= 2) of
-                true -> ed_point_double(P);
-                false -> ed_point_add(Prev, P)
-            end,
-            Tbl_1 = ed_table_store(Tbl, Cur, al_wrap((J * 20))),
-            ed_table_fill(Tbl_1, P, Cur, al_wrap((J + 1)))
-    end.
-
-%% Precompute [0]P..[15]P as one 320-limb table for the radix-16 fixed-window multiplication.
-% local
-% -spec ed_table(list(field())) -> list(integer()).
-ed_table(P) ->
-    Tbl = ed_table_store(al_vec(lists:duplicate(320, 0)), ed_identity(), 0),
-    Tbl_1 = ed_table_store(Tbl, P, 20),
-    ed_table_fill(Tbl_1, P, P, 2).
-
-%% Four dedicated doublings and one complete addition per nibble, from the top nibble down, for every scalar.
-% local
-% -spec ed_window_loop(string(), list(integer()), boolean(), integer(), list(field())) -> list(field()).
-ed_window_loop(Scalar, Tbl, Secret, W, Acc) ->
-    case (W < 0) of
-        true -> Acc;
-        false ->
-            D = ((al_at(Scalar, (W bsr 1)) bsr (al_wrap(((W band 1) bsl 2)) band 63)) band 15),
-            Acc_1 = ed_point_double(ed_point_double(ed_point_double(ed_point_double(Acc)))),
-            ed_window_loop(
-                Scalar,
-                Tbl,
-                Secret,
-                al_wrap((W - 1)),
-                ed_point_add(Acc_1, ed_table_entry(Tbl, D, Secret))
-            )
-    end.
-
-%% Multiply by a 32-byte little-endian scalar; secret scalars run the same operations for every value.
-% local
-% -spec ed_scalarmult(string(), list(integer()), boolean()) -> list(field()).
-ed_scalarmult(Scalar, Tbl, Secret) ->
-    ed_window_loop(Scalar, Tbl, Secret, 63, ed_identity()).
-
-%% Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb precomputed comb.
-% local
-% -spec ed_scalarmult_base(string()) -> list(field()).
-ed_scalarmult_base(S) ->
-    St = ed_comb_mul5(S),
-    [
-        make_field(al_at(St, 0), al_at(St, 1), al_at(St, 2), al_at(St, 3), al_at(St, 4)),
-        make_field(al_at(St, 5), al_at(St, 6), al_at(St, 7), al_at(St, 8), al_at(St, 9)),
-        make_field(al_at(St, 10), al_at(St, 11), al_at(St, 12), al_at(St, 13), al_at(St, 14)),
-        make_field(al_at(St, 15), al_at(St, 16), al_at(St, 17), al_at(St, 18), al_at(St, 19))
-    ].
-
-%% The masked and direct table walks and the fixed-base comb must agree, including the all-ones digit and
-%% [L]B = identity.
+%% The fixed-base comb and flat-limb Straus verifier must agree, including [L]B = identity and non-zero k.
 % local
 % -spec ed_window_self_check() -> boolean().
 ed_window_self_check() ->
-    Tbl = ed_table(ed_b()),
     K = (bytes_u64(-1) ++ bytes_u64(81985529216486895) ++ zero_bytes(15) ++ bytes_byte(15)),
-    K2 = (bytes_u64(-1) ++ bytes_u64(-1) ++ bytes_u64(-1) ++ bytes_u64(9223372036854775807)),
     Lb = decimal_to_le32("7237005577332262213973186563042994240857116359379907606001950938285454250989"),
-    Kb = ed_encode_point(ed_scalarmult(K, Tbl, true)),
-    ((Kb =:= ed_encode_point(ed_scalarmult(K, Tbl, nil))) andalso
-        (Kb =:= ed_encode_point(ed_scalarmult_base(K))) andalso
-        (ed_encode_point(ed_scalarmult(K2, Tbl, nil)) =:= ed_encode_point(ed_scalarmult_base(K2))) andalso
-        (ed_encode_point(ed_scalarmult(Lb, Tbl, true)) =:= ed_encode_point(ed_identity())) andalso
-        (ed_encode_point(ed_scalarmult_base(Lb)) =:= ed_encode_point(ed_identity()))).
+    IdEnc = (bytes_byte(1) ++ zero_bytes(31)),
+    One = (bytes_byte(1) ++ zero_bytes(31)),
+    BEnc = ed_base_encode5(One),
+    KbEnc = ed_base_encode5(K),
+    BPt = ed_decode_valid5(BEnc),
+    KbPt = ed_decode_valid5(KbEnc),
+    case (not (BPt =:= nil orelse BPt =:= [])) of
+        true ->
+            case (not (KbPt =:= nil orelse KbPt =:= [])) of
+                true ->
+                    case (ed_base_encode5(Lb) =:= IdEnc) of
+                        true ->
+                            case al_truthy(ed_verify_flat5(KbPt, BPt, K, zero_bytes(32))) of
+                                true ->
+                                    ed_verify_flat5(BPt, KbPt, (bytes_byte(1) ++ zero_bytes(31)), zero_bytes(32));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
 
-%% ed-decode-point accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
+%% ed-point-status5 accepts only the canonical y < p: y = 3 decodes to a (mixed-order) curve point while its alias
 %% y = p + 3 is rejected. No signature can expose a decoder that reduces y mod p (every point with y < 19 is torsion
 %% or has no known discrete log), so this white-box check is what keeps the canonical-y rule mutation-tested.
 % local
 % -spec ed_decode_self_check() -> boolean().
 ed_decode_self_check() ->
-    ((not al_null(ed_decode_point((bytes_byte(3) ++ zero_bytes(31))))) andalso
-        al_null(ed_decode_point(decimal_to_le32("57896044618658097711785492504343953926634992332820282019728792003956564819952")))).
-
-%% Encode Ed25519 point to 32 bytes.
-% local
-% -spec ed_encode_point(list(field())) -> string().
-ed_encode_point(Pt) ->
-    X = al_nth(0, Pt),
-    Y = al_nth(1, Pt),
-    Z = al_nth(2, Pt),
-    Zi = fp_inv(Z),
-    Xn = fp_to_bytes(fp_mul(X, Zi)),
-    Yn = fp_mul(Y, Zi),
-    Enc = fp_to_bytes(Yn),
-    (al_sub(Enc, 0, 31) ++ bytes_byte((al_at(Enc, 31) bor al_wrap(((al_at(Xn, 0) band 1) bsl 7))))).
-
-%% Only public point validation uses this field equality helper.
-% local
-% -spec fp_eq(field(), field()) -> boolean().
-fp_eq(A, B) ->
-    (fp_to_bytes(A) =:= fp_to_bytes(B)).
-
-%% Decode 32-byte compressed Ed25519 point; returns nil on invalid encoding.
-% local
-% -spec ed_decode_point(string()) -> a__p().
-ed_decode_point(S) ->
-    Result_1 = begin
-        RawY = (al_sub(S, 0, 31) ++ bytes_byte((al_at(S, 31) band 127))),
-        Y = fp_load(RawY),
-        XSign = (al_at(S, 31) band 128),
-        case (not (RawY =:= fp_to_bytes(Y))) of
-            true -> nil;
-            false ->
-                Y2 = fp_mul(Y, Y),
-                Num = fp_sub(Y2, fp_small(1)),
-                Den = fp_add(fp_mul(ed_d(), Y2), fp_small(1)),
-                V2 = fp_mul(Den, Den),
-                V3 = fp_mul(V2, Den),
-                V7 = fp_mul(fp_mul(V3, V3), Den),
-                X = fp_mul(fp_mul(Num, V3), ed_pow22523(fp_mul(Num, V7))),
-                Check = fp_mul(Den, fp_mul(X, X)),
-                X_1 = case al_truthy(fp_eq(Check, Num)) of
-                    true -> X;
-                    false -> case al_truthy(fp_eq(Check, fp_sub(fp_small(0), Num))) of
-                        true -> fp_mul(X, ed_sqrt_minus_one());
-                        false -> nil
-                    end
-                end,
-                case (X_1 =:= nil orelse X_1 =:= []) of
-                    true -> nil;
-                    false -> case (al_truthy(fp_eq(X_1, fp_small(0))) andalso (not (XSign == 0))) of
-                        true -> nil;
-                        false -> X_2 = case (((al_at(fp_to_bytes(X_1), 0) band 1) =:= 0) andalso (not (XSign == 0))) of
-                            true -> fp_sub(fp_small(0), X_1);
-                            false -> case (((al_at(fp_to_bytes(X_1), 0) band 1) =:= 1) andalso (XSign == 0)) of
-                                true -> fp_sub(fp_small(0), X_1);
-                                false -> X_1
-                            end
-                        end,
-                        [X_2, Y, fp_small(1), fp_mul(X_2, Y)]
-                    end
-                end
-        end
-    end,
-    al_assert(al_truthy([field]), "ensures"),
-    Result_1.
+    ((not (ed_point_status5((bytes_byte(3) ++ zero_bytes(31))) =:= invalid)) andalso
+        (ed_point_status5(decimal_to_le32("57896044618658097711785492504343953926634992332820282019728792003956564819952")) =:= invalid)).
 
 %% Compute Ed25519 public key from seed with the constant-time flat-limb base-point multiplication.
 % local
@@ -672,8 +506,8 @@ ed25519_sign(Seed, Msg) ->
     end.
 
 %% Ed25519 signature with the public key derived from seed here (pub nil) or once per server configuration
-%% (pub given), which saves one of the two secret scalar multiplications per signature. Both use one base-point
-%% table and the masked fixed-window lookup, so no table read depends on a key bit; S = r + k*a mod L uses the
+%% (pub given), which saves one of the two secret scalar multiplications per signature. Both use the flat-limb
+%% masked radix-16 comb, so no table read depends on a key bit; S = r + k*a mod L uses the
 %% constant-time fixed-limb exp.crypto_scalar25519 arithmetic (no BigInt, no secret branches).
 % local
 % -spec ed_sign_core(string(), string() | nil, string()) -> string().
@@ -693,31 +527,6 @@ ed_sign_core(Seed, Pub, Msg) ->
     Sv = ed_scalar_muladd_ct(RSc, K, A),
     (REnc ++ Sv).
 
-%% Three dedicated doublings detect pure torsion without a 256-step multiplication or affine encoding.
-% local
-% -spec ed_small_order(list(field())) -> boolean().
-ed_small_order(P) ->
-    Q = ed_point_double(P),
-    Q_1 = ed_point_double(Q),
-    Q_2 = ed_point_double(Q_1),
-    case al_truthy(fp_eq(al_nth(0, Q_2), fp_small(0))) of
-        true ->
-            fp_eq(al_nth(1, Q_2), al_nth(2, Q_2));
-        false -> nil
-    end.
-
-%% Compare two extended points projectively without computing two field inverses.
-% local
-% -spec ed_point_eq(list(field()), list(field())) -> boolean().
-ed_point_eq(A, B) ->
-    Az = al_nth(2, A),
-    Bz = al_nth(2, B),
-    case al_truthy(fp_eq(fp_mul(al_nth(0, A), Bz), fp_mul(al_nth(0, B), Az))) of
-        true ->
-            fp_eq(fp_mul(al_nth(1, A), Bz), fp_mul(al_nth(1, B), Az));
-        false -> nil
-    end.
-
 %% Verify the exact (uncofactored) RFC 8032 equation using canonical inputs and rejecting torsion-only points.
 % -spec ed25519_verify(string(), string(), string()) -> boolean().
 ed25519_verify(Pub, Msg, Sig) ->
@@ -729,18 +538,13 @@ ed25519_verify(Pub, Msg, Sig) ->
                 true -> nil;
                 false ->
                     RBytes = al_sub(Sig, 0, 32),
-                    R = ed_decode_point(RBytes),
-                    A = ed_decode_point(Pub),
-                    case ((R =:= nil orelse R =:= []) orelse
-                        (A =:= nil orelse A =:= []) orelse
-                        al_truthy(ed_small_order(R)) orelse
-                        al_truthy(ed_small_order(A))) of
+                    R = ed_decode_valid5(RBytes),
+                    A = ed_decode_valid5(Pub),
+                    case ((R =:= nil orelse R =:= []) orelse (A =:= nil orelse A =:= [])) of
                         true -> nil;
                         false ->
                             K = ed_hash_to_scalar(sha512((RBytes ++ Pub ++ Msg))),
-                            Sb = ed_scalarmult_base(Sv),
-                            Ka = ed_scalarmult(K, ed_table(A), nil),
-                            ed_point_eq(Sb, ed_point_add(R, Ka))
+                            ed_verify_flat5(R, A, Sv, K)
                     end
             end
     end.

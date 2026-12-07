@@ -13,10 +13,11 @@
 ;;;   - bench/dw/results.json
 ;;;   - bench/ml/results_a100_infer.json
 ;;;   - bench/alien_os/{results,kvm_md_results,density_results}.json
+;;;   - bench/crypto/results.json
 ;;;
-;;; Generates 126 self-contained publication-grade SVG charts (12 combined under
-;;; docs/assets/bench-*.svg + 114 responsive Light/Dark per-panel SVGs under
-;;; docs/assets/bench/) and updates 4 Markdown files (130 managed outputs total):
+;;; Generates 128 self-contained publication-grade SVG charts (12 combined under
+;;; docs/assets/bench-*.svg + 116 responsive Light/Dark per-panel SVGs under
+;;; docs/assets/bench/) and updates 4 Markdown files (132 managed outputs total):
 ;;;
 ;;; Updates delimited BENCH:* marker blocks in README.md, docs/benchmarks.md,
 ;;; docs/concurrency-guide.md, and docs/ML-GUIDE.md. Validates every generated SVG as
@@ -449,7 +450,7 @@
         r
         (load-optional-inputs (cdr specs) (put acc (at sp 0) (cdr r)))))))
 
-;; Generates all 126 SVG charts (12 combined + 114 responsive Light/Dark) and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
+;; Generates all 128 SVG charts (12 combined + 116 responsive Light/Dark) and all 15 Markdown marker blocks purely (caller guards with single-depth xa-try).
 (def- generate-all-artifacts (assets-dir results opt-maps)
   (let* ((verif (get opt-maps "verif"))
          (conc (get opt-maps "conc"))
@@ -619,6 +620,7 @@
                   (list "os-density-results" 'str nil nil "Path to AlienOS density benchmark results JSON (the default file is optional)")
                   (list "web-te-results" 'str nil nil "Path to AlienWeb TechEmpower results JSON (the default file is optional)")
                   (list "web-mvc-results" 'str nil nil "Path to AlienMVC benchmark results JSON (the default file is optional)")
+                  (list "crypto-results" 'str nil nil "Path to Crypto benchmark results JSON (the default file is optional)")
                   (list "check" 'flag nil nil "Exit 0 if all SVGs and Markdown marker blocks are up to date; exit 1 if stale")
                   (list "quiet" 'flag nil nil "Suppress routine status output")))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
@@ -661,7 +663,8 @@
                           (vec "os_kvm" "os-kvm-results" "bench/alien_os/kvm_md_results.json" "AlienOS KVM results")
                           (vec "os_density" "os-density-results" "bench/alien_os/density_results.json" "AlienOS density results")
                           (vec "web_te" "web-te-results" "bench/web/techempower/results.json" "AlienWeb TechEmpower results")
-                          (vec "web_mvc" "web-mvc-results" "bench/web/mvc/results.json" "AlienMVC results")))
+                          (vec "web_mvc" "web-mvc-results" "bench/web/mvc/results.json" "AlienMVC results")
+                          (vec "crypto" "crypto-results" "bench/crypto/results.json" "Crypto results")))
                       (opts-r (resolve-opt-specs root opts opt-defs nil)))
                  (cond
                    ((not (eq (car res-r) 'ok)) (progn (print-err (cat "ERROR: " (cdr res-r))) 1))

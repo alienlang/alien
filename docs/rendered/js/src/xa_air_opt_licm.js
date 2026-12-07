@@ -3384,7 +3384,10 @@ function xaAirOptLHdrCloneInsts(insts, i, n, dpfx, sm, acc) {
   }
 }
 
-/** Checks if block `b-body` (with 0 params) is a 2-inst Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`. */
+/**
+ * Checks if block `b-body` (with 0 params) ends with a Tier-1 sandbox guard `(tc.load sandbox == 2) -> trap`
+ * preceded only by pure trap-free scalar ops (`xa-air-opt-l-hdr-pure-insts-p`).
+ */
 // local
 function xaAirOptLHdrSbBodyP(blocks, blkidx, bBody) {
   if (((bBody === null) || (bBody <= 0n))) {
@@ -3392,15 +3395,18 @@ function xaAirOptLHdrSbBodyP(blocks, blkidx, bBody) {
   } else {
     const blk = al_vec_ref(blocks, bBody);
     const insts = xaAirBlkInsts(blk);
+    const ni = al_len(insts);
     const term = xaAirBlkTerm(blk);
     if (((!(xaAirBlkParams(blk) === null)) ||
-      (!(al_len(insts) === 2n)) ||
+      (ni < 2n) ||
+      (ni > 8n) ||
       (term === null) ||
-      (!(al_equal(al_str(xaAirTermOp(term)), "br"))))) {
+      (!(al_equal(al_str(xaAirTermOp(term)), "br"))) ||
+      (!(al_truthy(xaAirOptLHdrPureInstsP(insts, 0n, al_wrap((ni - 2n)))))))) {
       return null;
     } else {
-      const i0 = al_vec_ref(insts, 0n);
-      const i1 = al_vec_ref(insts, 1n);
+      const i0 = al_vec_ref(insts, al_wrap((ni - 2n)));
+      const i1 = al_vec_ref(insts, al_wrap((ni - 1n)));
       const d0s = xaAirInstDsts(i0);
       const d1s = xaAirInstDsts(i1);
       const vsb = ((pairp(d0s) && (tail(d0s) === null)) ? xaAirVDstName(head(d0s)) : null);

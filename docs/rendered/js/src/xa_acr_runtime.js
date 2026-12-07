@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 47 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 50 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2324,7 +2324,18 @@ function xaAcrRtAbiSend() {
               [
                 sym("if"),
                 [sym("and"), [sym("!="), sym("dst_node"), sym("my_node")], [sym("!="), sym("dst_node"), 0n]],
-                [sym("tailcall"), "rt_acr_node_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
+                [
+                  sym("impl"),
+                  [
+                    sym("acr-no-node"),
+                    [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_node_msg_no_peer"]],
+                    [sym("ret"), [null]]
+                  ],
+                  [
+                    sym("portable"),
+                    [sym("tailcall"), "rt_acr_node_send_remote", sym("raw_pid"), sym("dst_node"), sym("msg")]
+                  ]
+                ]
               ],
               [
                 sym("let"),
@@ -4245,61 +4256,76 @@ function xaAcrRtAbiMonitor() {
             ]
           ],
           [
-            sym("let*"),
+            sym("let"),
             [
-              [
-                sym("my_lid"),
-                sym("i64"),
-                [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("self_act")], 0n], 4294967295n]
-              ],
               [
                 sym("ref"),
                 sym("i64"),
                 [sym("xadd"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_rmon_next_ref"]], 0n, 1n]
-              ],
-              [sym("peer"), sym("i64"), [sym("call"), "rt_w2p_peer_lookup", sym("dst_node")]]
-            ],
-            [
-              sym("if"),
-              [
-                sym("or"),
-                [sym("=="), sym("peer"), 0n],
-                [sym("<"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("peer")], 8n], 0n]
-              ],
-              [
-                sym("progn"),
-                [sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3n],
-                [sym("ret"), [sym("fix-word"), [sym("shl"), sym("ref"), 3n]]]
               ]
             ],
-            [sym("call-void"), "rt_acr_reactor_ensure"],
             [
-              sym("let"),
+              sym("impl"),
               [
+                sym("acr-no-node"),
+                [sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3n]
+              ],
+              [
+                sym("portable"),
                 [
-                  sym("rc"),
-                  sym("i64"),
+                  sym("let*"),
                   [
-                    sym("call"),
-                    "rt_acr_node_send_mon_req",
-                    sym("raw_pid"),
-                    sym("dst_node"),
-                    sym("peer"),
-                    sym("my_node"),
-                    sym("my_lid"),
-                    sym("ref")
+                    [
+                      sym("my_lid"),
+                      sym("i64"),
+                      [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("self_act")], 0n], 4294967295n]
+                    ],
+                    [sym("peer"), sym("i64"), [sym("call"), "rt_w2p_peer_lookup", sym("dst_node")]]
+                  ],
+                  [
+                    sym("if"),
+                    [
+                      sym("or"),
+                      [sym("=="), sym("peer"), 0n],
+                      [sym("<"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("peer")], 8n], 0n]
+                    ],
+                    [
+                      sym("progn"),
+                      [sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3n],
+                      [sym("ret"), [sym("fix-word"), [sym("shl"), sym("ref"), 3n]]]
+                    ]
+                  ],
+                  [sym("call-void"), "rt_acr_reactor_ensure"],
+                  [
+                    sym("let"),
+                    [
+                      [
+                        sym("rc"),
+                        sym("i64"),
+                        [
+                          sym("call"),
+                          "rt_acr_node_send_mon_req",
+                          sym("raw_pid"),
+                          sym("dst_node"),
+                          sym("peer"),
+                          sym("my_node"),
+                          sym("my_lid"),
+                          sym("ref")
+                        ]
+                      ]
+                    ],
+                    [
+                      sym("if"),
+                      [sym("<"), sym("rc"), 0n],
+                      [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), [null]]]
+                    ],
+                    [
+                      sym("if"),
+                      [sym("=="), sym("rc"), 0n],
+                      [sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3n]
+                    ]
                   ]
                 ]
-              ],
-              [
-                sym("if"),
-                [sym("<"), sym("rc"), 0n],
-                [sym("progn"), [sym("call-void"), "rt_gc_oom"], [sym("ret"), [null]]]
-              ],
-              [
-                sym("if"),
-                [sym("=="), sym("rc"), 0n],
-                [sym("call-void"), "rt_acr_deliver_rmon_down", sym("self_act"), sym("ref"), sym("raw_pid"), 3n]
               ]
             ],
             [sym("ret"), [sym("fix-word"), [sym("shl"), sym("ref"), 3n]]]
@@ -4316,6 +4342,70 @@ function xaAcrRtAbiRoutines() {
   return [...xaAcrRtAbiParkGcMove(), ...xaAcrRtAbiParkEvac(), ...xaAcrRtAbiParkRestore(), ...xaAcrRtAbiParkTimers(), ...xaAcrRtAbiMailboxRecv(), ...xaAcrRtAbiSelf(), ...xaAcrRtAbiMakeRef(), ...xaAcrRtAbiSpawn(), ...xaAcrRtAbiSend(), ...xaAcrRtAbiMoveDetach(), ...xaAcrRtAbiMoveOldSpace(), ...xaAcrRtAbiMoveAdopt(), ...xaAcrRtAbiRecv(), ...xaAcrRtAbiRecvTimeout(), ...xaAcrRtAbiMonitor()];
 }
 
+/**
+ * Wrap the exit-signal cancellation site, which can only have work once the reactor is reachable.
+ * Each pending cell is a singleton visit task or nil to join two rebuilt children.
+ */
+// local
+function xaAcrRtGateCancel(pending, done, hits) {
+  if ((pending === null)) {
+    if ((hits === 1n)) {
+      return head(done);
+    } else {
+      throw new Error("ACR force-exit reactor hook changed");
+    }
+  } else {
+    const task = head(pending);
+    const rest = tail(pending);
+    const x = head(task);
+    if ((task === null)) {
+      return xaAcrRtGateCancel(rest, cons(cons(head(tail(done)), head(done)), tail(tail(done))), hits);
+    } else if (al_equal(x, [
+      sym("if"),
+      [sym("!="), sym("marked"), 0n],
+      [sym("call-void"), "rt_acr_reactor_cancel_actor", sym("target")]
+    ])) {
+      return xaAcrRtGateCancel(rest, cons([sym("impl"), [sym("acr-no-reactor"), [sym("progn")]], [sym("portable"), x]], done), al_wrap((hits + 1n)));
+    } else if (pairp(x)) {
+      return xaAcrRtGateCancel(cons([head(x)], cons([tail(x)], cons(null, rest))), done, hits);
+    } else {
+      return xaAcrRtGateCancel(rest, cons(x, done), hits);
+    }
+  }
+}
+
+/** Preserve the demonitor header and capability check; without a transport no remote registration can exist. */
+// local
+function xaAcrRtGateDemonitor(xs, n, head_2) {
+  if ((n === 0n)) {
+    return xaRevPrepend(
+      head_2,
+      [[sym("impl"), [sym("acr-no-node"), [sym("ret"), [sym("true")]]], cons(sym("portable"), xs)]]
+    );
+  } else {
+    return xaAcrRtGateDemonitor(tail(xs), al_wrap((n - 1n)), cons(head(xs), head_2));
+  }
+}
+
+/** Attach compile-time gates to the two passive observers supplied by the supervision runtime. */
+// local
+function xaAcrRtGateLinks(fs, acc) {
+  if ((fs === null)) {
+    return reverse(acc);
+  } else {
+    const f = head(fs);
+    const nm = xaAirRtRoutineName(f);
+    return xaAcrRtGateLinks(tail(fs), cons(
+      (al_equal(nm, "rt_acr_otp_force_exit") ? xaAcrRtGateCancel([[f]], null, 0n) : (al_equal(nm, "rt_acr_demonitor") ? (
+        al_equal(nth(5n, f), [sym("call-void"), "rt_w1s_chk_cap", 32n])
+          ? xaAcrRtGateDemonitor(f, 6n, null)
+          : (() => { throw new Error("ACR demonitor capability guard changed"); })()
+      ) : f)),
+      acc
+    ));
+  }
+}
+
 /** Return the complete list of trusted Alien-S v2 (data ...) and (routine ...) forms for the ACR runtime. */
 function xaAcrRtForms() {
   return xaAcrRtConcat([
@@ -4324,7 +4414,7 @@ function xaAcrRtForms() {
     xaAcrRtCoreRoutines(),
     xaAcrRtSchedRoutines(),
     xaAcrRtAbiRoutines(),
-    xaAcrLinksRoutines(),
+    xaAcrRtGateLinks(xaAcrLinksRoutines(), null),
     [xaAirRtW1sRtGcRunFormFor(true)]
   ]);
 }

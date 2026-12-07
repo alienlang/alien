@@ -489,7 +489,7 @@ func xaAirLEvalCallControl(hd any, hn any, argc any, args any, env any, fnSigs a
 			thnB := alHead(brt)
 			bre := xaAirLFreshBlk("els_", alTail(brt))
 			elsB := alHead(bre)
-			st1 := alTail(bre)
+			st1 := xaAirOptKbSpGuard(tst, env, thnB, alTail(bre))
 			return xaAirLEvalCond(
 				tst,
 				env,
@@ -1769,7 +1769,7 @@ func xaAirLContArgsNext(vres any, fr any, rem any, st any) any {
 	cdata := nth(5, fr)
 	lastVs := nth(6, fr)
 	if (todo == nil) {
-		return xaAirLFinishArgs(ctag, cdata, xaAppendFast(reverse(done), lastVs), env, rem, st)
+		return xaAirOptKbSpCall(ctag, cdata, xaAppendFast(reverse(done), lastVs), env, rem, st)
 	} else {
 		return xaAirLEval(
 			alHead(todo),
@@ -1966,7 +1966,13 @@ func xaAirLContCondVal(vres any, fr any, rem any, st any) any {
 	env := nth(3, fr)
 	rsym := func() any { if (xaListLen(fr) > 4) { return nth(4, fr) }; return nil }()
 	okind := func() any { if (xaListLen(fr) > 5) { return nth(5, fr) }; return nil }()
-	rc := xaAirLEmit1("c", "b1", "h.null?", []any{[]any{alSym("var"), tv}}, st)
+	rc := xaAirLEmit1(
+		"c",
+		"b1",
+		"h.null?",
+		[]any{[]any{alSym("var"), tv}},
+		xaAirOptKbSpNarrow(tv, tb, fb, st),
+	)
 	st1 := xaAirLCloseBlk(xaAirLBrTerm(alHead(rc), fb, tb, alTail(rc)), alTail(rc))
 	rinfo := func() any { if ((!(rsym == nil)) && (!(okind == nil))) { return []any{tb, rsym, tv, okind} }; return nil }()
 	return xaAirLCont([]any{alSym("cond-done"), rinfo, true, true, env, env}, rem, st1)
@@ -1981,7 +1987,13 @@ func xaAirLContCondNull(vres any, fr any, rem any, st any) any {
 	env := nth(3, fr)
 	rsym := func() any { if (xaListLen(fr) > 4) { return nth(4, fr) }; return nil }()
 	okind := func() any { if (xaListLen(fr) > 5) { return nth(5, fr) }; return nil }()
-	rc := xaAirLEmit1("c", "b1", "h.null?", []any{[]any{alSym("var"), tv}}, st)
+	rc := xaAirLEmit1(
+		"c",
+		"b1",
+		"h.null?",
+		[]any{[]any{alSym("var"), tv}},
+		xaAirOptKbSpNarrow(tv, fb, tb, st),
+	)
 	st1 := xaAirLCloseBlk(xaAirLBrTerm(alHead(rc), tb, fb, alTail(rc)), alTail(rc))
 	rinfo := func() any { if ((!(rsym == nil)) && (!(okind == nil))) { return []any{fb, rsym, tv, okind} }; return nil }()
 	return xaAirLCont([]any{alSym("cond-done"), rinfo, true, true, env, env}, rem, st1)
@@ -3130,6 +3142,8 @@ func xaAirLCont(vres any, kstk any, st any) any {
 			return xaAirLContCatchEnd(vres, fr, rem, st)
 		} else if alEq(tag, alSym("ret-val-done")) {
 			return xaAirLContRetValDone(vres, rem, st)
+		} else if alEq(tag, alSym("sp-call")) {
+			return xaAirOptKbSpCallDone(vres, fr, rem, st)
 		} else if alEq(tag, alSym("plain-vec-p")) {
 			return xaAirLEmitPlainVecP(nth(1, vres), nth(1, fr), nth(2, fr), rem, st)
 		} else if alEq(tag, alSym("raw-struct-p")) {

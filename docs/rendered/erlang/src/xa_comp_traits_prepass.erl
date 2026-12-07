@@ -2516,6 +2516,7 @@ xa_op_required_cap(Hname0) ->
                     (Nm =:= "ffi-write-zigzag") orelse
                     (Nm =:= "ffi-write-zigzag-from") orelse
                     (Nm =:= "ffi-write-zigzag-array") orelse
+                    (Nm =:= "ffi-write-i64-dec") orelse
                     (Nm =:= "ffi-read-f64-vec") orelse
                     (Nm =:= "ffi-read-f64-vec-into!") orelse
                     (Nm =:= "ffi-write-f64-vec") orelse

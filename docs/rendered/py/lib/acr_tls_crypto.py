@@ -1,7 +1,6 @@
-# [Alien pure view (python) | 77 fns, 2 structs | 0 effectful]
+# [Alien pure view (python) | 74 fns, 2 structs | 0 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
-from typing import Annotated
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -59,9 +58,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls_crypto
 
-# export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-identity, ed-table-store, ed-table-entry, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
-
-import exp.crypto_field25519
+# export: bytes-ct-eq, ascii-lower-byte, bytes-xor, bytes-u16-be, bytes-u24-be, bytes-u32-be, word64, make-word64, word64-hi, word64-lo, word64-be, u16-be-at, u24-be-at, decimal-to-le32, le32-decimal, u32, zero-bytes, tls-cipher-key-len, tls-cipher-hash-len, tls-hash, tls-th, tls-hmac, tls-traffic-key, tls-traffic-iv, tls-key-cipher, hkdf-extract-impl, hkdf-expand-impl, hkdf-expand-label-impl, derive-secret-impl, zero-key, hkdf-extract-h, hkdf-expand-label-h, derive-secret-h, sha384-impl, hmac-sha384-impl, tls13-derive-hs-secrets, tls13-derive-app-secrets, tls13-finished-verify, word64-add, sha512-impl, ed-expand-secret, ed-hash-to-scalar, p256-decode-public, ecdsa-p256-verify-impl, p256-scalar-ok, ecdsa-p256-public-key-impl, ecdsa-p256-sign-impl, rsa-pss-sha256-verify-impl, rsa-pkcs1-sha256-verify-impl, der-wrap, der-seq, der-bitstring, ed25519-oid, p256point
 
 import exp.crypto_scalar25519
 
@@ -352,27 +349,6 @@ def acr_tls_crypto__hmac_sha384_impl(key: str, msg: str) -> str:
     k = (acr_tls_crypto__sha384_impl(key) if (al_len(key) > 128) else key)
     kb = (k + acr_tls_crypto__zero_bytes(al_wrap((128 - al_len(k)))))
     return acr_tls_crypto__sha384_impl((acr_tls_crypto__xor_const_bytes(kb, 92, 127, None) + acr_tls_crypto__sha384_impl((acr_tls_crypto__xor_const_bytes(kb, 54, 127, None) + msg))))
-
-# Ed25519 identity point.
-def acr_tls_crypto__ed_identity() -> list[Field]:
-    return [fp_small(0), fp_small(1), fp_small(1), fp_small(0)]
-
-# Copy the four 5-limb coordinates of one point into its 20-limb slot of a flat table.
-def acr_tls_crypto__ed_table_store(tbl: Annotated[list[int], 320], pt: list[Field], base: int) -> Annotated[list[int], 320]:
-    tbl_2: Annotated[list[int], 320] = ed_table_store_field(tbl, nth(0, pt), base)
-    tbl_3: Annotated[list[int], 320] = ed_table_store_field(tbl_2, nth(1, pt), al_wrap((base + 5)))
-    tbl_4: Annotated[list[int], 320] = ed_table_store_field(tbl_3, nth(2, pt), al_wrap((base + 10)))
-    return ed_table_store_field(tbl_4, nth(3, pt), al_wrap((base + 15)))
-
-# Read [digit]P; secret digits use the full masked scan, public ones a direct index.
-def acr_tls_crypto__ed_table_entry(tbl: Annotated[list[int], 320], digit: int, secret: bool) -> list[Field]:
-    m = ed_table_masks(digit, secret)
-    return [
-        ed_table_coord(tbl, m, digit, 0),
-        ed_table_coord(tbl, m, digit, 5),
-        ed_table_coord(tbl, m, digit, 10),
-        ed_table_coord(tbl, m, digit, 15)
-    ]
 
 # Expand Ed25519 secret: returns (cons scalar prefix).
 def acr_tls_crypto__ed_expand_secret(seed: str) -> tuple[str, str]:

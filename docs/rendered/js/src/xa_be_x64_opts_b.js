@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 165 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -5504,6 +5504,7 @@ function xaBeX64XsClass(op) {
     case 161n:
     case 162n:
     case 168n:
+    case 180n:
     case 184n:
     case 185n:
     case 196n:
@@ -5583,7 +5584,6 @@ function xaBeX64XsClass(op) {
     case 175n:
     case 176n:
     case 179n:
-    case 180n:
     case 181n:
     {
       return 3n;
@@ -5634,6 +5634,7 @@ function xaBeX64XsUd(ins) {
     case 92n:
     case 95n:
     case 114n:
+    case 180n:
     case 196n:
     case 197n:
     {
@@ -5726,6 +5727,7 @@ function xaBeX64XsDst(ins) {
     case 161n:
     case 162n:
     case 168n:
+    case 180n:
     case 184n:
     case 185n:
     case 196n:
@@ -5742,13 +5744,14 @@ function xaBeX64XsDst(ins) {
 
 /**
  * True for a scalar op whose only effect is writing the low lane of its first operand without reading it (a register
- * copy, a GPR move, a frame load or a zero idiom), so it can be deleted once that register is dead.
+ * copy, a GPR move, a frame/pool load or a zero idiom), so it can be deleted once that register is dead.
  */
 function xaBeX64XsPureDefP(ins) {
   switch (head(ins)) {
     case 79n:
     case 94n:
     case 152n:
+    case 180n:
     {
       return true;
     }
@@ -5769,8 +5772,8 @@ function xaBeX64XsPureDefP(ins) {
 }
 
 /**
- * Retarget a pure low-lane producer of XMM `(nth 1 ins)` (load, SIB load, GPR move, int conversion, copy, `sqrtsd`,
- * `cvtss2sd`) to write `b` instead, reading the same sources at the same point; nil for any other op.
+ * Retarget a pure low-lane producer of XMM `(nth 1 ins)` (load, SIB load, pool load, GPR move, int conversion, copy,
+ * `sqrtsd`, `cvtss2sd`) to write `b` instead, reading the same sources at the same point; nil for any other op.
  */
 function xaBeX64XsRetarget(ins, b) {
   switch (head(ins)) {
@@ -5780,6 +5783,7 @@ function xaBeX64XsRetarget(ins, b) {
     case 94n:
     case 116n:
     case 152n:
+    case 180n:
     {
       return [head(ins), b, nth(2n, ins)];
     }
@@ -6082,23 +6086,99 @@ function xaBeX64XsFwd(xs, smin, sm, em, acc) {
 }
 
 /**
+ * Break partial-register false XMM dependencies before `cvtsi2sd d, r` and cross-register `sqrtsd`/`cvtss2sd`/
+ * `cvtsd2ss` (`d != s`) by inserting a 0-latency `pxor d, d` (op 168, flag-preserving) unless `prev` already zeroed `d`.
+ */
+// local
+function xaBeX64XsDepBreak(xs, prev, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    const needP = (
+      al_bool((op === 92n)) ||
+      (
+        (al_bool((op === 90n)) || (al_bool((op === 116n)) || al_bool((op === 117n)))) &&
+        al_bool((!(nth(1n, ins) === nth(2n, ins))))
+      )
+    );
+    if ((al_truthy(needP) &&
+      (!(pairp(prev) &&
+        (head(prev) === 168n) &&
+        (nth(1n, prev) === nth(1n, ins)) &&
+        (nth(2n, prev) === nth(1n, ins)))))) {
+      const d = nth(1n, ins);
+      return xaBeX64XsDepBreak(tail(xs), ins, cons(ins, cons([168n, d, d], acc)));
+    } else {
+      return xaBeX64XsDepBreak(tail(xs), ins, cons(ins, acc));
+    }
+  }
+}
+
+/**
+ * Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` (dropping `jmp Lt` when `Lt`
+ * follows), or to the 2-branch `jne Lf; jae Lt` when `Lf:` is the immediate fallthrough label, so `<` and `>` share
+ * one predictable `jne` and the carry branch only fires on NaN (0% taken on finite floats).
+ */
+// local
+function xaBeX64FcmpBrOpt(xs, acc) {
+  if ((xs === null)) {
+    return reverse(acc);
+  } else {
+    const i0 = head(xs);
+    const r1 = tail(xs);
+    const i1 = (pairp(r1) ? head(r1) : null);
+    const r2 = (pairp(r1) ? tail(r1) : null);
+    const i2 = (pairp(r2) ? head(r2) : null);
+    if (((head(i0) === 5n) &&
+      al_equal(nth(1n, i0), "b") &&
+      pairp(i1) &&
+      (head(i1) === 5n) &&
+      al_equal(nth(1n, i1), "e") &&
+      (!(al_equal(nth(2n, i0), nth(2n, i1)))) &&
+      pairp(i2))) {
+      const lf = nth(2n, i0);
+      const lt = nth(2n, i1);
+      if (((head(i2) === 7n) && al_equal(nth(1n, i2), lf))) {
+        const r3 = tail(r2);
+        const fallT = (pairp(r3) && (al_bool((head(head(r3)) === 0n)) && al_equal(nth(1n, head(r3)), lt)));
+        const a1 = cons([5n, "b", lf], cons([5n, "ne", lf], acc));
+        return xaBeX64FcmpBrOpt(r3, (al_truthy(fallT) ? a1 : cons([7n, lt], a1)));
+      } else if (((head(i2) === 0n) && al_equal(nth(1n, i2), lf))) {
+        return xaBeX64FcmpBrOpt(r2, cons([5n, "ae", lt], cons([5n, "ne", lf], acc)));
+      } else {
+        return xaBeX64FcmpBrOpt(r1, cons(i0, acc));
+      }
+    } else {
+      return xaBeX64FcmpBrOpt(r1, cons(i0, acc));
+    }
+  }
+}
+
+/**
  * Scalar XMM machine peepholes for a function whose XMM use is purely scalar (never SIMD): same-block XMM
  * store-to-load forwarding and copy elimination (framed functions with an unescaped frame), then block-local XMM
- * liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`. Bits
- * 127:64 of an XMM register are unobservable in such a function, so only the low lanes must be preserved.
+ * liveness rewrites, emitting every remaining `movsd` register copy as a rename-eliminated full `movdqa`, followed by
+ * low-mispredict `f64=` branch ordering and partial-XMM dependency breaking (`pxor` before `cvtsi2sd`/`sqrtsd`).
  */
 function xaBeX64XsPeep(ir, fr, hasFpGetP, safeSlotMin) {
-  if (((ir === null) ||
-    al_truthy(xaBeX64FrHasSimd(fr)) ||
-    (!(al_truthy(xaBeX64XsScalarIrP(ir, null)))))) {
+  if ((ir === null)) {
     return ir;
   } else {
-    const f = (
-      (al_truthy(hasFpGetP) || al_truthy(xaBeX64FrFramelessP(fr)))
+    const s1 = (
+      (al_truthy(xaBeX64FrHasSimd(fr)) || (!(al_truthy(xaBeX64XsScalarIrP(ir, null)))))
         ? ir
-        : xaBeX64XsFwd(ir, safeSlotMin, null, null, null)
+        : (() => {
+          const f = (
+            (al_truthy(hasFpGetP) || al_truthy(xaBeX64FrFramelessP(fr)))
+              ? ir
+              : xaBeX64XsFwd(ir, safeSlotMin, null, null, null)
+          );
+          return xaBeX64XsBwd(reverse(f), 65535n, null, null);
+        })()
     );
-    return xaBeX64XsBwd(reverse(f), 65535n, null, null);
+    return xaBeX64XsDepBreak(xaBeX64FcmpBrOpt(s1, null), null, null);
   }
 }
 

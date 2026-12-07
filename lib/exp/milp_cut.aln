@@ -21,6 +21,18 @@
   ;; Finiteness exactly as stats_num/finite? (x - x is zero only for a finite x), expanded inline.
   (defmacro finite-f? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
 
+  ;; Safe inline floor matching lp/floor-int without cross-module float boxing.
+  (defmacro floor-m (x)
+    `(let ((v# ,x))
+       (if (not (and (finite-f? v#) (not (f64> (abs-f v#) 4503599627370496.0)))) v#
+         (let ((q# (f64 (f64->int v#)))) (if (f64> q# v#) (f64- q# 1.0) q#)))))
+
+  ;; Safe inline ceiling matching lp/ceil-int without cross-module float boxing.
+  (defmacro ceil-m (x)
+    `(let ((v# ,x))
+       (if (not (and (finite-f? v#) (not (f64> (abs-f v#) 4503599627370496.0)))) v#
+         (let ((q# (f64 (f64->int v#)))) (if (f64< q# v#) (f64+ q# 1.0) q#)))))
+
   ;; Cuts are published in the nonnegative coordinates of the standard form.
   (data Cut (Gmi (coefficients f64-vec) (rhs f64)))
 
@@ -30,11 +42,11 @@
   ;; Rounds integer domains exactly; missing bounds stay missing.
   (def- rounded-side ((side (vec (? f64))) (flags u8-vec) (lower bool) (out (!vec (? f64))) (j i64))
                       -> (!vec (? f64))
-    (if (fx= j (len side)) out
+    (if (fx>= j (len side)) out
       (let ((v (at side j)))
         (rounded-side side flags lower
           (put out j (if (or (null v) (fx= (at flags j) 0)) v
-                       (if lower (lp/ceil-int v) (lp/floor-int v)))) (fx+ j 1)))))
+                       (if lower (ceil-m v) (floor-m v)))) (fx+ j 1)))))
 
   ;; A valid real interval may have an empty integer hull.
   (def- empty? ((lo (vec (? f64))) (hi (vec (? f64))) (j i64)) -> bool
@@ -42,73 +54,85 @@
       (let ((l (at lo j)) (u (at hi j)))
         (or (and (not (null l)) (not (null u)) (f64> l u)) (empty? lo hi (fx+ j 1))))))
 
-  ;; Counts missing contributors separately so a single unbounded variable can still receive a bound. Each term is
-  ;; the coefficient times the face that minimizes the oriented row; a zero coefficient contributes 0.0.
-  (def- activity ((a f64-vec) (base i64) (dir f64) (lo (vec (? f64))) (hi (vec (? f64))) (j i64)
-                   (v f64) (mag f64) (missing i64)) -> (values f64 f64 i64)
-    (if (fx>= j (len lo)) (values v mag missing)
-      (let ((c (f64* dir (f64-vec-ref a (fx+ base j)))))
-        (if (f64= c 0.0) (activity a base dir lo hi (fx+ j 1) (f64+ v 0.0) (f64+ mag 0.0) missing)
-          (let ((x (if (f64> c 0.0) (at lo j) (at hi j))))
-            (if (null x) (activity a base dir lo hi (fx+ j 1) v mag (fx+ missing 1))
-              (let ((q (f64* c x))) (activity a base dir lo hi (fx+ j 1) (f64+ v q) (f64+ mag (abs-f q)) missing))))))))
+  ;; Counts missing contributors, records nonzero columns into nz[0..cnt), then tail-calls propagate-finish (zero values boxing!).
+  (def- activity-nz ((m lp/MilpModel) (lo (vec (? f64))) (hi (vec (? f64))) (i i64) (flipped bool) (left i64)
+                     (a f64-vec) (base i64) (dir f64) (rhs f64) (j i64) (w i64)
+                     (v f64) (mag f64) (missing i64) (nz !i32-vec) (cnt i64)) -> (res/Result Presolve str)
+    (if (fx>= j w)
+      (propagate-finish m lo hi i flipped left a base dir rhs v mag missing nz cnt w)
+      (let ((raw (f64-vec-ref a (fx+ base j))))
+        (if (f64= raw 0.0)
+          (activity-nz m lo hi i flipped left a base dir rhs (fx+ j 1) w v mag missing nz cnt)
+          (let* ((c (f64* dir raw)) (x (if (f64> c 0.0) (at lo j) (at hi j)))
+                 ((nz1 !i32-vec) (i32-vec-set nz cnt j)))
+            (if (null x)
+              (activity-nz m lo hi i flipped left a base dir rhs (fx+ j 1) w v mag (fx+ missing 1) nz1 (fx+ cnt 1))
+              (let ((q (f64* c x)))
+                (activity-nz m lo hi i flipped left a base dir rhs (fx+ j 1) w
+                  (f64+ v q) (f64+ mag (abs-f q)) missing nz1 (fx+ cnt 1)))))))))
 
-  ;; Reads one row from a stable box snapshot; updated faces never invalidate its earlier activity sum.
-  (struct Activity (a f64-vec) (off i64) (dir f64) (rhs f64) (sum f64) (err f64) (missing i64))
+  ;; Computes the tightened face for nonzero coefficient c of column j without struct overhead or cross-module boxing.
+  (def- tight-face-nz ((c f64) (rhs f64) (sum f64) (err f64) (missing i64)
+                       (lo (vec (? f64))) (hi (vec (? f64))) (f u8-vec) (j i64)) -> (? f64)
+    (let* ((up (f64> c 0.0)) (bound (if up (at lo j) (at hi j))))
+      (if (fx> missing (if (null bound) 1 0)) nil
+        (let* ((num (f64+ (f64- rhs sum) (if (null bound) 0.0 (f64* c bound))))
+               (x0 (f64/ (f64+ num err) c))
+               (e0 (f64* 1e-14 (abs-f x0)))
+               (v (if up (f64+ x0 e0) (f64- x0 e0))))
+          (cond
+            ((or (not (finite-f? v)) (and (fx= (at f j) 1) (f64> (abs-f v) 4503599627370496.0))) nil)
+            (up (let ((new (if (fx= (at f j) 1) (floor-m v) v)) (old (at hi j)))
+                  (if (or (null old) (f64< new old)) new nil)))
+            (t (let ((new (if (fx= (at f j) 1) (ceil-m v) v)) (old (at lo j)))
+                 (if (or (null old) (f64> new old)) new nil))))))))
 
-  ;; The face row q implies for column j (an upper face for a positive coefficient), or nil when the row cannot bound
-  ;; it, the outward-rounded value leaves the exact integer branching envelope, or it does not tighten the snapshot.
-  (def- tight-face ((q Activity) (lo (vec (? f64))) (hi (vec (? f64))) (f u8-vec) (j i64)) -> (? f64)
-    (let ((c (f64* (activity-dir q) (f64-vec-ref (activity-a q) (fx+ (activity-off q) j)))))
-      (if (f64= c 0.0) nil
-        (let* ((up (f64> c 0.0)) (bound (if up (at lo j) (at hi j))))
-          (if (fx> (activity-missing q) (if (null bound) 1 0)) nil
-            (let* ((num (f64+ (f64- (activity-rhs q) (activity-sum q)) (if (null bound) 0.0 (f64* c bound))))
-                   (x0 (f64/ (f64+ num (activity-err q)) c))
-                   (err (f64* 1e-14 (abs-f x0)))
-                   (v (if up (f64+ x0 err) (f64- x0 err))))
-              (cond
-                ((or (not (finite-f? v)) (and (fx= (at f j) 1) (f64> (abs-f v) 4503599627370496.0))) nil)
-                (up (let ((new (if (fx= (at f j) 1) (lp/floor-int v) v)) (old (at hi j)))
-                      (if (or (null old) (f64< new old)) new nil)))
-                (t (let ((new (if (fx= (at f j) 1) (lp/ceil-int v) v)) (old (at lo j)))
-                     (if (or (null old) (f64> new old)) new nil))))))))))
-
-  ;; Uses an outward error guard and refuses values outside the exact integer branching envelope; each column reads
-  ;; the snapshot, so the copies only receive the tightened faces.
-  (def- tightened ((q Activity) (lo (vec (? f64))) (hi (vec (? f64))) (f u8-vec) (j i64)
-                    (next-lo (!vec (? f64))) (next-hi (!vec (? f64)))) -> (values (vec (? f64)) (vec (? f64)))
-    (if (fx= j (len f))
-      (values next-lo next-hi)
-      (let ((v (tight-face q lo hi f j)))
+  ;; Applies tightened faces over ONLY the collected nonzero columns nz[k..cnt).
+  (def- tightened-rest ((a f64-vec) (off i64) (dir f64) (rhs f64) (sum f64) (err f64) (missing i64)
+                        (lo (vec (? f64))) (hi (vec (? f64))) (f u8-vec) (nz &i32-vec) (k i64) (cnt i64)
+                        (next-lo (!vec (? f64))) (next-hi (!vec (? f64)))) -> (? (pair (vec (? f64)) (vec (? f64))))
+    (if (fx>= k cnt)
+      (let (((l (vec (? f64))) next-lo) ((h (vec (? f64))) next-hi))
+        (if (empty? l h 0) nil (cons l h)))
+      (let* ((j (i32-vec-ref nz k)) (c (f64* dir (f64-vec-ref a (fx+ off j))))
+             (v (tight-face-nz c rhs sum err missing lo hi f j)))
         (cond
-          ((null v) (tightened q lo hi f (fx+ j 1) next-lo next-hi))
-          ((f64> (f64* (activity-dir q) (f64-vec-ref (activity-a q) (fx+ (activity-off q) j))) 0.0)
-           (tightened q lo hi f (fx+ j 1) next-lo (put next-hi j v)))
-          (t (tightened q lo hi f (fx+ j 1) (put next-lo j v) next-hi))))))
-
-  ;; The first column at or after j that the row tightens, or -1 when it changes nothing.
-  (def- first-tight ((q Activity) (lo (vec (? f64))) (hi (vec (? f64))) (f u8-vec) (j i64)) -> i64
-    (cond ((fx= j (len f)) -1) ((null (tight-face q lo hi f j)) (first-tight q lo hi f (fx+ j 1))) (t j)))
+          ((null v) (tightened-rest a off dir rhs sum err missing lo hi f nz (fx+ k 1) cnt next-lo next-hi))
+          ((f64> c 0.0) (tightened-rest a off dir rhs sum err missing lo hi f nz (fx+ k 1) cnt next-lo (put next-hi j v)))
+          (t (tightened-rest a off dir rhs sum err missing lo hi f nz (fx+ k 1) cnt (put next-lo j v) next-hi))))))
 
   ;; Copies only changed sides, giving the inner propagation loop an affine update path.
-  (def- copy-side ((side (vec (? f64))) (out (!vec (? f64))) (j i64)) -> (!vec (? f64))
-    (if (fx= j (len side)) out (copy-side side (put out j (at side j)) (fx+ j 1))))
+  (def- copy-side ((side (vec (? f64))) (out (!vec (? f64))) (j i64) (w i64)) -> (!vec (? f64))
+    (if (fx>= j w) out (copy-side side (put out j (at side j)) (fx+ j 1) w)))
 
-  ;; Propagates one orientation and returns nil only for a strictly separated activity interval. A row that tightens
-  ;; nothing returns its input box, which callers keep nonempty; otherwise the copies start at the first change.
-  (def- propagate-row ((a f64-vec) (base i64) (rhs f64) (dir f64) (lo (vec (? f64))) (hi (vec (? f64)))
-                        (f u8-vec)) -> (? (pair (vec (? f64)) (vec (? f64))))
-    (bind ((sum f64) (mag f64) (missing i64)) (activity a base dir lo hi 0 0.0 0.0 0)
-      (let* ((scale (f64+ mag (abs-f rhs))) (err (f64* (f64* 1e-14 (f64 (fx+ (len lo) 4))) (max-f 1e-280 scale))))
-        (cond
-          ((or (fx> missing 1) (not (finite-f? scale)) (f64> scale 1e280)) (cons lo hi))
-          ((and (fx= missing 0) (f64> (f64- sum rhs) err)) nil)
-          (t (let* ((q (make-activity a base dir rhs sum err missing)) (j0 (first-tight q lo hi f 0)))
-               (if (fx< j0 0) (cons lo hi)
-                 (bind ((l (vec (? f64))) (h (vec (? f64))))
-                       (tightened q lo hi f j0 (copy-side lo (vec-make (len lo) nil) 0) (copy-side hi (vec-make (len hi) nil) 0))
-                   (if (empty? l h 0) nil (cons l h))))))))))
+  ;; Scans ONLY collected nonzero columns nz[k..cnt) without allocating until the first tightened column.
+  (def- scan-tight ((a f64-vec) (off i64) (dir f64) (rhs f64) (sum f64) (err f64) (missing i64)
+                    (lo (vec (? f64))) (hi (vec (? f64))) (f u8-vec) (nz &i32-vec) (k i64) (cnt i64) (w i64))
+                    -> (? (pair (vec (? f64)) (vec (? f64))))
+    (if (fx>= k cnt) (cons lo hi)
+      (let* ((j (i32-vec-ref nz k)) (c (f64* dir (f64-vec-ref a (fx+ off j))))
+             (v (tight-face-nz c rhs sum err missing lo hi f j)))
+        (if (null v)
+          (scan-tight a off dir rhs sum err missing lo hi f nz (fx+ k 1) cnt w)
+          (let (((nl (!vec (? f64))) (copy-side lo (vec-make w nil) 0 w))
+                ((nh (!vec (? f64))) (copy-side hi (vec-make w nil) 0 w)))
+            (if (f64> c 0.0)
+              (tightened-rest a off dir rhs sum err missing lo hi f nz (fx+ k 1) cnt nl (put nh j v))
+              (tightened-rest a off dir rhs sum err missing lo hi f nz (fx+ k 1) cnt (put nl j v) nh)))))))
+
+  ;; Completes one row orientation after activity-nz and tail-calls propagate with the reused nz buffer.
+  (def- propagate-finish ((m lp/MilpModel) (lo (vec (? f64))) (hi (vec (? f64))) (i i64) (flipped bool) (left i64)
+                          (a f64-vec) (base i64) (dir f64) (rhs f64) (sum f64) (mag f64) (missing i64)
+                          (nz !i32-vec) (cnt i64) (w i64)) -> (res/Result Presolve str)
+    (let* (((s i32-vec) (at m 4)) ((f u8-vec) (at m 7))
+           (scale (f64+ mag (abs-f rhs))) (err (f64* (f64* 1e-14 (f64 (fx+ w 4))) (max-f 1e-280 scale)))
+           (again (and (fx= (at s i) 0) (not flipped))) (ni (if again i (fx+ i 1))))
+      (cond
+        ((or (fx> missing 1) (not (finite-f? scale)) (f64> scale 1e280)) (propagate m lo hi ni again left nz))
+        ((and (fx= missing 0) (f64> (f64- sum rhs) err)) (res/Ok (Inconsistent)))
+        (t (let ((next (scan-tight a base dir rhs sum err missing lo hi f nz 0 cnt w)))
+             (if (null next) (res/Ok (Inconsistent))
+               (propagate m (car next) (cdr next) ni again left nz)))))))
 
   ;; Integer coefficients put every integer-only equality in the lattice generated by their gcd.
   (def- equality-gcd ((a f64-vec) (f u8-vec) (off i64) (j i64) (g int)) -> (? int)
@@ -126,23 +150,20 @@
           (if (= g 0) (not (f64= rhs 0.0))
             (or (not (f64= rhs (lp/floor-int rhs))) (not (= (mod (f64->int rhs) g) 0))))))))
 
-  ;; Makes a deterministic pass over source rows, flipping equalities once.
-  (def- propagate ((m lp/MilpModel) (lo (vec (? f64))) (hi (vec (? f64))) (i i64) (flipped bool) (left i64))
-                   -> (res/Result Presolve str)
+  ;; Makes a deterministic pass over source rows, flipping equalities once and reusing scratch nz.
+  (def- propagate ((m lp/MilpModel) (lo (vec (? f64))) (hi (vec (? f64))) (i i64) (flipped bool)
+                   (left i64) (nz !i32-vec)) -> (res/Result Presolve str)
     (let* (((a f64-vec) (at m 1)) ((b f64-vec) (at m 2)) ((c f64-vec) (at m 3))
            ((s i32-vec) (at m 4)) ((f u8-vec) (at m 7)))
       (cond
         ((fx= left 0)
          (match (lp/milp-model a b c s lo hi f)
            ((res/Err e) (res/Err e)) ((res/Ok next) (res/Ok (Presolved next)))))
-        ((fx= i (len b)) (propagate m lo hi 0 nil (fx- left 1)))
+        ((fx>= i (len b)) (propagate m lo hi 0 nil (fx- left 1) nz))
         ((and (not flipped) (fx= (at s i) 0) (lattice-inconsistent? a f (fx* i (len c)) (f64-vec-ref b i)))
          (res/Ok (Inconsistent)))
-        (t (let* ((k (at s i)) (dir (if (or flipped (fx= k 1)) -1.0 1.0))
-                  (next (propagate-row a (fx* i (len c)) (f64* dir (f64-vec-ref b i)) dir lo hi f))
-                  (again (and (fx= k 0) (not flipped))))
-             (if (null next) (res/Ok (Inconsistent))
-               (propagate m (car next) (cdr next) (if again i (fx+ i 1)) again left)))))))
+        (t (let* ((k (at s i)) (dir (if (or flipped (fx= k 1)) -1.0 1.0)) (w (len c)))
+             (activity-nz m lo hi i flipped left a (fx* i w) dir (f64* dir (f64-vec-ref b i)) 0 w 0.0 0.0 0 nz 0))))))
 
   ;; Rounds integer boxes and makes two outward-rounded passes over linear inequalities.
   (def (milp-presolve a l) ((model a) (limits l)) -> (res/Result Presolve str)
@@ -156,7 +177,7 @@
              (let* (((f u8-vec) (at m 7)) (w (len f))
                     (l0 (rounded-side (at m 5) f t (vec-make w nil) 0))
                     (u (rounded-side (at m 6) f nil (vec-make w nil) 0)))
-               (if (empty? l0 u 0) (res/Ok (Inconsistent)) (propagate m l0 u 0 nil 2)))))))))
+               (if (empty? l0 u 0) (res/Ok (Inconsistent)) (propagate m l0 u 0 nil 2 (i32-vec-make w 0))))))))))
 
   ;; Rounding never hides an out-of-range coordinate; callers still certify the resulting point.
   (def- snap ((x f64-vec) (f u8-vec) (j i64) (out !f64-vec)) -> !f64-vec

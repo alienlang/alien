@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 13 fns, 0 structs | 7 effectful]
+// [Alien pure view (ts) | 14 fns, 0 structs | 8 effectful]
 // effects: sys-exec=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -64,6 +64,7 @@ export function xavPrintHelp(): unknown {
   print("  --arch <arch>       Target architecture for --file: x86-64 (default) or aarch64");
   print("  --target <triple>   Alias for --arch: x86_64-linux or aarch64-linux");
   print("  --air-file <dump>   Directly verify a dumped AIR, x86-64 MIR, or AArch64 MIR S-expression file");
+  print("  --verify-elf-mir <elf>  Bind a closed packed x86-64 ELF to --air-file <mir> under strict MIR policy");
   print("  --strict-unpriv     Enforce Tier B capability-free MIR policy (reject FFI, JIT, I/O, and effectful closures)");
   print("  --check-encoder     Run exhaustive opcode size + ELF64 vs GAS cross-check");
   print("  --ct-check <fn>:<i,j,...>");
@@ -153,21 +154,22 @@ export function xavDefaultCfg(): XaiCfgMap {
   const m = new Map();
   const m_2 = mapPut(m, "file", null);
   const m_3 = mapPut(m_2, "air-file", null);
-  const m_4 = mapPut(m_3, "check-encoder", null);
-  const m_5 = mapPut(m_4, "self-test", null);
-  const m_6 = mapPut(m_5, "compiler", null);
-  const m_7 = mapPut(m_6, "jobs", 8n);
-  const m_8 = mapPut(m_7, "verbose", null);
-  const m_9 = mapPut(m_8, "strict-unpriv", null);
-  const m_10 = mapPut(m_9, "arch", "x86-64");
-  const m_11 = mapPut(m_10, "help", null);
-  const m_12 = mapPut(m_11, "ct-specs", null);
-  const m_13 = mapPut(m_12, "ct-declass", null);
-  const m_14 = mapPut(m_13, "ct-level", "both");
-  const m_15 = mapPut(m_14, "ct-leaf", null);
-  const m_16 = mapPut(m_15, "ct-leaf-hex", null);
-  const m_17 = mapPut(m_16, "leaves", null);
-  return m_17;
+  const m_4 = mapPut(m_3, "elf-mir", null);
+  const m_5 = mapPut(m_4, "check-encoder", null);
+  const m_6 = mapPut(m_5, "self-test", null);
+  const m_7 = mapPut(m_6, "compiler", null);
+  const m_8 = mapPut(m_7, "jobs", 8n);
+  const m_9 = mapPut(m_8, "verbose", null);
+  const m_10 = mapPut(m_9, "strict-unpriv", null);
+  const m_11 = mapPut(m_10, "arch", "x86-64");
+  const m_12 = mapPut(m_11, "help", null);
+  const m_13 = mapPut(m_12, "ct-specs", null);
+  const m_14 = mapPut(m_13, "ct-declass", null);
+  const m_15 = mapPut(m_14, "ct-level", "both");
+  const m_16 = mapPut(m_15, "ct-leaf", null);
+  const m_17 = mapPut(m_16, "ct-leaf-hex", null);
+  const m_18 = mapPut(m_17, "leaves", null);
+  return m_18;
 }
 
 /** Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits. */
@@ -236,10 +238,16 @@ export function xavParseArgsLoop(args: XaiStrList, cfg: XaiCfgMap): [boolean, un
         return xavParseArgsLoop(tail(rem), mapPut(cfg, "file", head(rem)));
       }
     } else if (al_equal(a, "--air-file")) {
-      if ((rem === null)) {
-        return cons(null, "missing value for --air-file");
+      if (((rem === null) || al_truthy((cfg.get("air-file") ?? null)))) {
+        return cons(null, "expected one --air-file <dump>");
       } else {
         return xavParseArgsLoop(tail(rem), mapPut(cfg, "air-file", head(rem)));
+      }
+    } else if (al_equal(a, "--verify-elf-mir")) {
+      if (((rem === null) || al_truthy((cfg.get("elf-mir") ?? null)))) {
+        return cons(null, "expected one --verify-elf-mir <elf>");
+      } else {
+        return xavParseArgsLoop(tail(rem), mapPut(cfg, "elf-mir", head(rem)));
       }
     } else if (al_equal(a, "--ct-check")) {
       if ((rem === null)) {
@@ -377,7 +385,36 @@ export function xavRunCtMode(cfg: XaiCfgMap, t0: unknown): bigint {
   }
 }
 
-/** Exported CLI entrypoint dispatching --air-file, --file, --check-encoder, and --self-test modes. */
+/** Dispatch binary binding before the dump-only and CT modes so it cannot accidentally report their PASS. */
+// local
+/** @caps (!io !fs !exec !try) */
+function xavRunElfMirMode(cfg: XaiCfgMap, t0: unknown): bigint {
+  const elf = (cfg.get("elf-mir") ?? null);
+  const mir = (cfg.get("air-file") ?? null);
+  const comp = (cfg.get("compiler") ?? null);
+  if (((mir === null) ||
+    (!(al_equal((cfg.get("arch") ?? null), "x86-64"))) ||
+    al_truthy((cfg.get("file") ?? null)) ||
+    al_truthy((cfg.get("check-encoder") ?? null)) ||
+    al_truthy((cfg.get("self-test") ?? null)) ||
+    al_truthy((cfg.get("ct-leaf") ?? null)) ||
+    al_truthy((cfg.get("ct-leaf-hex") ?? null)) ||
+    al_truthy((cfg.get("ct-specs") ?? null)))) {
+    return xavErr("--verify-elf-mir requires --air-file <x86-64 MIR dump> and no other verifier mode");
+  } else if ((!al_truthy(xavExecutableP(comp)))) {
+    return xavErr(("encoder compiler not executable: " + comp));
+  } else {
+    const td = xavMktempDir();
+    if ((!al_truthy(head(td)))) {
+      return xavErr(tail(td));
+    } else {
+      const err = xavElfBindFiles(elf, mir, comp, tail(td));
+      return xavFinish(tail(td), t0, al_equal(err, ""), (al_equal(err, "") ? "packed ELF text and jump-table bytes match verified MIR" : err));
+    }
+  }
+}
+
+/** Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xaCliMain(): unknown {
   const t0 = sysTimeNs();
@@ -388,6 +425,8 @@ export function xaCliMain(): unknown {
     const cfg = xavFillDefaults(pres[1]);
     if (al_truthy((cfg.get("help") ?? null))) {
       return xavPrintHelp();
+    } else if (al_truthy((cfg.get("elf-mir") ?? null))) {
+      return xavRunElfMirMode(cfg, t0);
     } else if ((!((cfg.get("ct-leaf") ?? null) === null))) {
       if ((!(al_truthy(xavFileExistsP((cfg.get("ct-leaf") ?? null)))))) {
         return xavErr(("ELF file not found: " + (cfg.get("ct-leaf") ?? null)));
@@ -425,7 +464,8 @@ export function xaCliMain(): unknown {
           const td = tail(tdRes);
           if (al_truthy((cfg.get("self-test") ?? null))) {
             const [ok, msg] = xavRunSelfTest(comp, td, (cfg.get("verbose") ?? null), (cfg.get("jobs") ?? null));
-            return xavFinish(td, t0, ok, msg);
+            const sipErr = (al_truthy(ok) ? xavSipSelftest(comp, td) : "");
+            return xavFinish(td, t0, (al_truthy(ok) ? al_equal(sipErr, "") : null), ((!al_truthy(ok)) ? msg : (al_equal(sipErr, "") ? (msg + " elf_mir_binding=OK") : ("ELF/MIR binding self-test: " + sipErr))));
           } else if (al_truthy((cfg.get("check-encoder") ?? null))) {
             const [ok, msg] = xavRunCheckEncoder(comp, td);
             return xavFinish(td, t0, ok, msg);

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 226 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -250,15 +250,24 @@ function xaAeadLe(v: unknown, n: unknown): unknown {
 }
 
 /**
- * ModRM [+ SIB] + displacement bytes for `[base + disp]` with ModRM.reg = `reg` (disp8 when it fits, else disp32;
- * an rsp/r12 base takes the SIB byte 0x24, and rbp/r13 never use the displacement-free mod 00 form).
+ * ModRM [+ SIB] + displacement bytes for `[base + disp]` with ModRM.reg = `reg` (disp8 = disp / `sc` when that is
+ * exact and fits, else disp32; `sc` is the EVEX disp8*N scale, 1 otherwise; an rsp/r12 base takes the SIB byte 0x24,
+ * and rbp/r13 never use the displacement-free mod 00 form).
  */
 // local
-function xaAeadMemop(reg: unknown, base: unknown, disp: unknown): unknown {
+function xaAeadMemopn(reg: unknown, base: unknown, disp: unknown, sc: unknown): unknown {
   const rm = al_mod(base, 8n);
-  const n = (((disp >= -128n) && (disp <= 127n)) ? 1n : 4n);
+  const q = al_div(disp, sc);
+  const n = ((((q * sc) === disp) && (q >= -128n) && (q <= 127n)) ? 1n : 4n);
   const m = (((n === 1n) ? 64n : 128n) + (al_mod(reg, 8n) * 8n) + rm);
-  return cons(m, ((rm === 4n) ? cons(36n, xaAeadLe(disp, n)) : xaAeadLe(disp, n)));
+  const d = ((n === 1n) ? xaAeadLe(q, 1n) : xaAeadLe(disp, 4n));
+  return cons(m, ((rm === 4n) ? cons(36n, d) : d));
+}
+
+/** ModRM [+ SIB] + displacement bytes for `[base + disp]` (legacy, VEX and GPR forms: unscaled disp8). */
+// local
+function xaAeadMemop(reg: unknown, base: unknown, disp: unknown): unknown {
+  return xaAeadMemopn(reg, base, disp, 1n);
 }
 
 /**
@@ -400,6 +409,78 @@ function xaAeadVprold(acc: unknown, dst: unknown, src: unknown, imm: unknown): u
   ]);
 }
 
+/**
+ * EVEX prefix bytes (62 P0 P1 P2, unmasked, no broadcast) for vector length `ll` (0 xmm, 1 ymm, 2 zmm), `pp`, map
+ * `mm`, W bit `w`, second source `v` and ModRM.reg `reg` (registers 0..31); `rm` is a register, or a base GPR when
+ * `mem` (EVEX.X stays set).
+ */
+// local
+function xaAeadEvp(ll: unknown, pp: unknown, mm: unknown, w: unknown, v: unknown, reg: unknown, rm: unknown, mem: unknown): unknown {
+  return [
+    98n,
+    ((((reg & 8n) === 0n) ? 128n : 0n) + ((al_truthy(mem) || (rm < 16n)) ? 64n : 0n) + (((rm & 8n) === 0n) ? 32n : 0n) + ((reg < 16n) ? 16n : 0n) + mm),
+    ((w * 128n) + ((15n - (v & 15n)) * 8n) + 4n + pp),
+    ((ll * 32n) + ((v < 16n) ? 8n : 0n))
+  ];
+}
+
+/** Emit an EVEX register-form instruction (fields as in `xa-aead-evp`); `imm` < 0 omits imm8. */
+// local
+function xaAeadEv(acc: unknown, ll: unknown, pp: unknown, mm: unknown, w: unknown, v: unknown, opc: unknown, reg: unknown, rm: unknown, imm: unknown): unknown {
+  return xaAeadEmitBytes(acc, append(
+    xaAeadEvp(ll, pp, mm, w, v, reg, rm, null),
+    cons(opc, cons(xaAeadModrm(reg, rm), ((imm < 0n) ? null : [imm])))
+  ));
+}
+
+/** As `xa-aead-ev` with a `[base + disp]` operand whose disp8 is compressed by the memory operand size `n`. */
+// local
+function xaAeadEvm(acc: unknown, ll: unknown, pp: unknown, mm: unknown, w: unknown, v: unknown, opc: unknown, reg: unknown, base: unknown, disp: unknown, n: unknown, imm: unknown): unknown {
+  return xaAeadEmitBytes(acc, append(
+    xaAeadEvp(ll, pp, mm, w, v, reg, base, true),
+    cons(opc, append(xaAeadMemopn(reg, base, disp, n), ((imm < 0n) ? null : [imm])))
+  ));
+}
+
+/**
+ * Emit a 512-bit EVEX.66 register-form `dst <- a op b` in map `mm` with W bit `w` (vpxord, vpaddd, vpshufb, vaesenc,
+ * vpclmulqdq, vpternlogq, vshufi64x2).
+ */
+// local
+function xaAeadZ3(acc: unknown, mm: unknown, w: unknown, opc: unknown, dst: unknown, a: unknown, b: unknown, imm: unknown): unknown {
+  return xaAeadEv(acc, 2n, 1n, mm, w, a, opc, dst, b, imm);
+}
+
+/** Emit `vmovdqu64 zmm, [base + disp]`. */
+// local
+function xaAeadZld(acc: unknown, z: unknown, base: unknown, disp: unknown): unknown {
+  return xaAeadEvm(acc, 2n, 2n, 1n, 1n, 0n, 111n, z, base, disp, 64n, -1n);
+}
+
+/** Emit `vmovdqu64 [base + disp], zmm`. */
+// local
+function xaAeadZst(acc: unknown, base: unknown, disp: unknown, z: unknown): unknown {
+  return xaAeadEvm(acc, 2n, 2n, 1n, 1n, 0n, 127n, z, base, disp, 64n, -1n);
+}
+
+/** Emit `vpxord zmm_dst, zmm_a, zmm_b`. */
+// local
+function xaAeadZxor(acc: unknown, dst: unknown, a: unknown, b: unknown): unknown {
+  return xaAeadZ3(acc, 1n, 0n, 239n, dst, a, b, -1n);
+}
+
+/** Emit `vpclmulqdq zmm_dst, zmm_a, zmm_b, imm8`. */
+// local
+function xaAeadZclmul(acc: unknown, dst: unknown, a: unknown, b: unknown, imm: unknown): unknown {
+  return xaAeadZ3(acc, 3n, 0n, 68n, dst, a, b, imm);
+}
+
+/** Emit `vbroadcasti32x4 zmm, [rsp + off]` (the 16 bytes into all 4 lanes). */
+// local
+function xaAeadZbcast(acc: unknown, z: unknown, off: unknown): unknown {
+  return xaAeadEvm(acc, 2n, 1n, 2n, 0n, 0n, 90n, z, 4n, off, 16n, -1n);
+}
+
 /** Emit BMI2 `mulx hi, lo, src` (hi:lo = rdx * src, flags untouched). */
 // local
 function xaAeadMulx(acc: unknown, hi: unknown, lo: unknown, src: unknown): unknown {
@@ -462,15 +543,15 @@ function xaAeadWipeFrame(acc: unknown, off: unknown, n: unknown): unknown {
 
 /**
  * Emit `rt_aead_hw_probe(rdi=dummy) -> rax=flags` (bit layout above; 1 = portable only).
- * `ALIEN_NO_HW_AEAD=1` forces 1 and `ALIEN_NO_HW_AEAD=2` clears bits 3 and 4 (the 4-block AES-NI and AVX2 leaves),
- * so tests can check every leaf against the portable code bit-for-bit on one host.
+ * `ALIEN_NO_HW_AEAD=1` forces 1, `ALIEN_NO_HW_AEAD=2` clears bits 3, 4 and 6 (the 4-block AES-NI and AVX2 leaves) and
+ * `ALIEN_NO_HW_AEAD=3` clears bit 6 (the 8-block ymm loops), so tests check every leaf bit-for-bit on one host.
  */
 // local
 function xaRtAeadProbeOnto(acc: unknown): unknown {
   return xaAsm(
     acc,
     label("rt_aead_hw_probe"),
-    xorRr(7n, 7n),
+    movRi(7n, -1n),
     movRrip(8n, "rt_cli_envp"),
     cmpRi(8n, 0n),
     jcc("e", ".Laead_probe_cpuid"),
@@ -510,9 +591,13 @@ function xaRtAeadProbeOnto(acc: unknown): unknown {
     movzxRm8(0n, 9n, 0n),
     cmpRi(0n, 49n),
     jcc("e", ".Laead_env_sw"),
+    movRi(7n, -65n),
+    cmpRi(0n, 51n),
+    jcc("e", ".Laead_env_none"),
+    movRi(7n, -1n),
     cmpRi(0n, 50n),
     jcc("ne", ".Laead_env_lp"),
-    movRi(7n, 1n),
+    movRi(7n, -89n),
     jmp(".Laead_env_none"),
     label(".Laead_env_sw"),
     addRi(4n, 24n),
@@ -570,11 +655,13 @@ function xaRtAeadProbeOnto(acc: unknown): unknown {
     cmpRi(11n, 230n),
     jcc("ne", ".Laead_probe_done"),
     orRi(8n, 16n),
+    testRi(3n, 1073741824n),
+    jcc("e", ".Laead_probe_done"),
+    testRi(8n, 8n),
+    jcc("e", ".Laead_probe_done"),
+    orRi(8n, 64n),
     label(".Laead_probe_done"),
-    testRr(7n, 7n),
-    jcc("e", ".Laead_probe_ret"),
-    andRi(8n, -25n),
-    label(".Laead_probe_ret"),
+    andRr(8n, 7n),
     xorRr(11n, 11n),
     pop(3n),
     movRr(0n, 8n),
@@ -950,16 +1037,17 @@ function xaAeadYround(acc: unknown, r: unknown, nr: unknown): unknown {
 }
 
 /**
- * Emit AES rounds r..nr on ymm0..ymm3, each followed by the next `k` instructions of the forward list `g` (the
- * stitched GHASH), so the AES and carry-less multiply pipes overlap; any leftover instructions follow the last round.
+ * Emit AES rounds r..nr on ymm0..ymm3 (zmm0..zmm3 when `z`), each followed by the next `k` instructions of the
+ * forward list `g` (the stitched GHASH), so the AES and carry-less multiply pipes overlap; any leftover instructions
+ * follow the last round.
  */
 // local
-function xaAeadYstitch(acc: unknown, r: unknown, nr: unknown, g: unknown, k: unknown): unknown {
-  const pr = xaAeadPushN(xaAeadYround(acc, r, nr), g, k);
+function xaAeadYstitch(acc: unknown, r: unknown, nr: unknown, g: unknown, k: unknown, z: unknown): unknown {
+  const pr = xaAeadPushN((al_truthy(z) ? xaAeadZround(acc, r, nr) : xaAeadYround(acc, r, nr)), g, k);
   if ((r === nr)) {
     return head(xaAeadPushN(head(pr), tail(pr), 1000000n));
   } else {
-    return xaAeadYstitch(head(pr), (r + 1n), nr, tail(pr), k);
+    return xaAeadYstitch(head(pr), (r + 1n), nr, tail(pr), k, z);
   }
 }
 
@@ -968,7 +1056,7 @@ function xaAeadYstitch(acc: unknown, r: unknown, nr: unknown, g: unknown, k: unk
 function xaAeadYencGhash(acc: unknown, nr: unknown): unknown {
   const g = reverse(xaAeadYghash8(null, 4n, 5n, 8n, 9n));
   const k = al_div((al_len(g) + nr), (nr + 1n));
-  return xaAeadYstitch(acc, 0n, nr, g, k);
+  return xaAeadYstitch(acc, 0n, nr, g, k, null);
 }
 
 /** Emit the 4 next counter-block pairs into ymm0..ymm3 (byte-swapped to big-endian) and advance ymm11 by 8. */
@@ -1028,7 +1116,7 @@ function xaAeadHpair(acc: unknown, loSrc: unknown, hiSrc: unknown, dst: unknown)
  */
 // local
 function xaAeadVaesSetup(acc: unknown, nr: unknown, p: unknown): unknown {
-  const a0 = xaAsm(acc, movRm(0n, 8n, 72n), testRi(0n, 8n), jcc("e", (p + "_novaes")));
+  const a0 = xaAsm(acc, movRm(0n, 8n, 72n), andRi(0n, 72n), cmpRi(0n, 8n), jcc("ne", (p + "_novaes")));
   const a1 = xaAsm(xaAeadGhashMul(a0), movdquMx(4n, 1248n, 10n));
   const a2 = xaAsm(xaAeadGhashMul(a1), movdquMx(4n, 1264n, 10n));
   const a3 = xaAsm(xaAeadGhashMul(a2), movdquMx(4n, 1280n, 10n));
@@ -1054,8 +1142,9 @@ function xaAeadVaesCtr(acc: unknown, nr: unknown, p: unknown): unknown {
     xaAeadVinserti128(xaAsm(
       acc,
       movRm(0n, 8n, 72n),
-      testRi(0n, 8n),
-      jcc("e", (p + "_bulk4")),
+      andRi(0n, 72n),
+      cmpRi(0n, 8n),
+      jcc("ne", (p + "_bulk4")),
       cmpRi(1n, 128n),
       jcc("b", (p + "_bulk4")),
       vzeroupper()
@@ -1078,6 +1167,249 @@ function xaAeadVaesCtr(acc: unknown, nr: unknown, p: unknown): unknown {
     movdquXm(8n, 4n, 320n),
     movdquXm(9n, 4n, 384n)
   );
+}
+
+/**
+ * Add the 4 carry-less products of the byte-swapped ciphertext zmm(4 + j) (X folded into lane 0 when `xin` and
+ * j = 0) by the H quad at `[rsp + q + 64 j]` to lo zmm8 / hi zmm9 / middle zmm14 (`first` initializes them; zmm12
+ * temporary, `c` consumed). AES-128 (`nr` = 10) keeps Q0..Q3 in zmm27..zmm30, otherwise the quad is loaded into zmm11.
+ */
+// local
+function xaAeadZghashAcc(acc: unknown, j: unknown, first: unknown, nr: unknown, q: unknown, xin: unknown): unknown {
+  const c = (4n + j);
+  const h = (((nr === 10n) && (q === 1344n)) ? (27n + j) : 11n);
+  const a0 = xaAeadZ3(acc, 2n, 0n, 0n, c, c, 31n, -1n);
+  const a1 = ((al_truthy(xin) && (j === 0n)) ? xaAeadZxor(a0, c, c, 10n) : a0);
+  const a2 = ((h === 11n) ? xaAeadZld(a1, 11n, 4n, (q + (64n * j))) : a1);
+  if (al_truthy(first)) {
+    return xaAeadZxor(xaAeadZclmul(xaAeadZclmul(xaAeadZclmul(xaAeadZclmul(a2, 8n, c, h, 0n), 9n, c, h, 17n), 14n, c, h, 1n), c, c, h, 16n), 14n, 14n, c);
+  } else {
+    const a3 = xaAeadZxor(xaAeadZclmul(a2, 12n, c, h, 0n), 8n, 8n, 12n);
+    const a4 = xaAeadZxor(xaAeadZclmul(a3, 12n, c, h, 17n), 9n, 9n, 12n);
+    return xaAeadZ3(xaAeadZclmul(xaAeadZclmul(a4, 12n, c, h, 1n), c, c, h, 16n), 3n, 1n, 37n, 14n, 12n, c, 150n);
+  }
+}
+
+/**
+ * Fold the middle zmm `mid` into zmm `lo` / `hi` and reduce every 128-bit lane into `hi` with the constant at
+ * `[rsp + 1600]` (two folds, as in `xa-aead-ghash-reduce`; temporary `t`).
+ */
+// local
+function xaAeadZreduce(acc: unknown, lo: unknown, hi: unknown, mid: unknown, t: unknown): unknown {
+  const a0 = xaAeadEv(xaAeadEv(acc, 2n, 1n, 1n, 0n, t, 115n, 7n, mid, 8n), 2n, 1n, 1n, 0n, mid, 115n, 3n, mid, 8n);
+  const a1 = xaAeadEvm(xaAeadZxor(xaAeadZxor(a0, lo, lo, t), hi, hi, mid), 2n, 1n, 3n, 0n, lo, 68n, t, 4n, 1600n, 64n, 0n);
+  const a2 = xaAeadEvm(xaAeadZxor(xaAeadEv(a1, 2n, 1n, 1n, 0n, 0n, 112n, lo, lo, 78n), lo, lo, t), 2n, 1n, 3n, 0n, lo, 68n, t, 4n, 1600n, 64n, 0n);
+  return xaAeadZ3(xaAeadEv(a2, 2n, 1n, 1n, 0n, 0n, 112n, lo, lo, 78n), 3n, 1n, 37n, hi, lo, t, 150n);
+}
+
+/** zmm `dst` = zmm `a` * zmm `h` lane-wise, reduced (`a` and `h` kept; temporaries `lo`, `mid`, `t`). */
+// local
+function xaAeadZmulr(acc: unknown, dst: unknown, a: unknown, h: unknown, lo: unknown, mid: unknown, t: unknown): unknown {
+  const a0 = xaAeadZclmul(xaAeadZclmul(xaAeadZclmul(xaAeadZclmul(acc, lo, a, h, 0n), dst, a, h, 17n), mid, a, h, 1n), t, a, h, 16n);
+  return xaAeadZreduce(xaAeadZxor(a0, mid, mid, t), lo, dst, mid, t);
+}
+
+/**
+ * Emit one 16-block GHASH part over the big-endian block quads zmm4..zmm7 with the H quads at `[rsp + q]`: `init`
+ * starts new lo / hi / middle sums, `xin` folds X into the first block, and `red` reduces and folds the 4 lanes into
+ * xmm10 (X).
+ */
+// local
+function xaAeadZghashPart(acc: unknown, nr: unknown, q: unknown, xin: unknown, init: unknown, red: unknown): unknown {
+  const a0 = xaAeadZghashAcc(xaAeadZghashAcc(xaAeadZghashAcc(xaAeadZghashAcc(acc, 0n, init, nr, q, xin), 1n, null, nr, q, xin), 2n, null, nr, q, xin), 3n, null, nr, q, xin);
+  if (al_truthy(red)) {
+    return xaAeadXvpxor(xaAeadVextracti128(xaAeadVx(xaAeadEv(xaAeadZreduce(a0, 8n, 9n, 14n, 12n), 2n, 1n, 3n, 1n, 0n, 59n, 9n, 12n, 1n), 1n, 1n, 1n, 9n, 239n, 9n, 12n, -1n), 12n, 9n, 1n), 10n, 9n, 12n);
+  } else {
+    return a0;
+  }
+}
+
+/** Emit AES round group `r` (0 = whitening XOR, `nr` = vaesenclast) on zmm0..zmm3 with round key zmm(16 + r). */
+// local
+function xaAeadZround(acc: unknown, r: unknown, nr: unknown): unknown {
+  const k = (16n + r);
+  const o = ((r === 0n) ? 239n : ((r === nr) ? 221n : 220n));
+  const m = ((r === 0n) ? 1n : 2n);
+  return xaAeadZ3(xaAeadZ3(xaAeadZ3(xaAeadZ3(acc, m, 0n, o, 0n, 0n, k, -1n), m, 0n, o, 1n, 1n, k, -1n), m, 0n, o, 2n, 2n, k, -1n), m, 0n, o, 3n, 3n, k, -1n);
+}
+
+/** Emit the next 16 byte-swapped counter blocks into zmm0..zmm3 and advance zmm13 by 16. */
+// local
+function xaAeadZctr(acc: unknown): unknown {
+  const a0 = xaAeadZ3(xaAeadZ3(acc, 1n, 0n, 254n, 1n, 13n, 15n, -1n), 2n, 0n, 0n, 0n, 13n, 31n, -1n);
+  const a1 = xaAeadZ3(xaAeadZ3(a0, 1n, 0n, 254n, 2n, 1n, 15n, -1n), 2n, 0n, 0n, 1n, 1n, 31n, -1n);
+  const a2 = xaAeadZ3(xaAeadZ3(a1, 1n, 0n, 254n, 3n, 2n, 15n, -1n), 2n, 0n, 0n, 2n, 2n, 31n, -1n);
+  return xaAeadZ3(xaAeadZ3(a2, 1n, 0n, 254n, 13n, 3n, 15n, -1n), 2n, 0n, 0n, 3n, 3n, 31n, -1n);
+}
+
+/**
+ * Emit `zmm(d_i) = zmm_i ^ [rsi + 64 i]; [rdx + 64 i] = zmm(d_i)` for the 4 keystream quads into registers `ds`,
+ * then `rsi += 256; rdx += 256; rcx -= 256` once `ds` is exhausted.
+ */
+// local
+function xaAeadZxorOut(acc: unknown, ds: unknown, i: unknown): unknown {
+  if ((ds === null)) {
+    return xaAsm(acc, addRi(6n, 256n), addRi(2n, 256n), subRi(1n, 256n));
+  } else {
+    return xaAeadZxorOut(xaAeadZst(xaAeadEvm(acc, 2n, 1n, 1n, 0n, i, 239n, head(ds), 6n, (64n * i), 64n, -1n), 2n, (64n * i), head(ds)), tail(ds), (i + 1n));
+  }
+}
+
+/**
+ * Emit one 256-byte iteration: the next 16 counter blocks, `nr` AES rounds stitched with the reverse instruction
+ * list `g` (a GHASH part, or nil), and the output XOR into registers `ds`.
+ */
+// local
+function xaAeadZstep(acc: unknown, nr: unknown, g: unknown, ds: unknown): unknown {
+  const gl = reverse(g);
+  return xaAeadZxorOut(xaAeadYstitch(xaAeadZctr(acc), 0n, nr, gl, al_div((al_len(gl) + nr), (nr + 1n)), true), ds, 0n);
+}
+
+/** Load the 4 ciphertext quads at `[rsi]` into zmm4..zmm7. */
+// local
+function xaAeadZld4(acc: unknown): unknown {
+  return xaAeadZld(xaAeadZld(xaAeadZld(xaAeadZld(acc, 4n, 6n, 0n), 5n, 6n, 64n), 6n, 6n, 128n), 7n, 6n, 192n);
+}
+
+/** Broadcast round keys rk[r..nr] into zmm(16 + r). */
+// local
+function xaAeadZrkLoop(acc: unknown, r: unknown, nr: unknown): unknown {
+  if ((r > nr)) {
+    return acc;
+  } else {
+    return xaAeadZrkLoop(xaAeadZbcast(acc, (16n + r), (16n * r)), (r + 1n), nr);
+  }
+}
+
+/** Emit `vinserti32x4 zmm_dst, zmm_src, [rsp + off], imm8`. */
+// local
+function xaAeadZinsM(acc: unknown, dst: unknown, src: unknown, off: unknown, imm: unknown): unknown {
+  return xaAeadEvm(acc, 2n, 1n, 3n, 0n, src, 56n, dst, 4n, off, 16n, imm);
+}
+
+/**
+ * Compute the H quads in registers and store them: Q3 (zmm0) = H^4'..H^1', Q2 (zmm2) = Q3 * H^4,
+ * Q1 (zmm4) = Q3 * H^8 and Q0 (zmm8) = Q2 * H^8, then Q4..Q7 = Q0..Q3 * H^16 (3 dependent multiply levels); AES-128
+ * also copies Q0..Q3 into zmm27..zmm30.
+ */
+// local
+function xaAeadZhpow(acc: unknown, nr: unknown): unknown {
+  const a0 = xaAeadZinsM(xaAeadZinsM(xaAeadZinsM(xaAeadZbcast(acc, 0n, 368n), 0n, 0n, 352n, 1n), 0n, 0n, 336n, 2n), 0n, 0n, 320n, 3n);
+  const a1 = xaAeadZmulr(xaAeadZbcast(a0, 1n, 368n), 2n, 0n, 1n, 3n, 5n, 6n);
+  const a2 = xaAeadZmulr(xaAeadZmulr(xaAeadZ3(a1, 3n, 1n, 67n, 3n, 2n, 2n, 0n), 4n, 0n, 3n, 5n, 6n, 7n), 8n, 2n, 3n, 9n, 12n, 14n);
+  const a3 = xaAeadZmulr(xaAeadZmulr(xaAeadZ3(a2, 3n, 1n, 67n, 15n, 8n, 8n, 0n), 1n, 8n, 15n, 3n, 5n, 6n), 7n, 4n, 15n, 9n, 12n, 14n);
+  const a4 = xaAeadZmulr(xaAeadZmulr(a3, 3n, 2n, 15n, 5n, 6n, 9n), 5n, 0n, 15n, 6n, 12n, 14n);
+  const a5 = xaAeadZst(xaAeadZst(xaAeadZst(xaAeadZst(a4, 4n, 1344n, 8n), 4n, 1408n, 4n), 4n, 1472n, 2n), 4n, 1536n, 0n);
+  const a6 = xaAeadZst(xaAeadZst(xaAeadZst(xaAeadZst(a5, 4n, 1664n, 1n), 4n, 1728n, 7n), 4n, 1792n, 3n), 4n, 1856n, 5n);
+  if ((nr === 10n)) {
+    return xaAeadEv(xaAeadEv(xaAeadEv(xaAeadEv(a6, 2n, 1n, 1n, 1n, 0n, 111n, 27n, 8n, -1n), 2n, 1n, 1n, 1n, 0n, 111n, 28n, 4n, -1n), 2n, 1n, 1n, 1n, 0n, 111n, 29n, 2n, -1n), 2n, 1n, 1n, 1n, 0n, 111n, 30n, 0n, -1n);
+  } else {
+    return a6;
+  }
+}
+
+/**
+ * Fill the zmm frame: the counters xmm11 + 1..4 into the lanes of zmm13 (built in xmm0..xmm3), round keys,
+ * byte-swap mask, reduction constant, H quads and the counter step (zmm15).
+ */
+// local
+function xaAeadZsetup(acc: unknown, nr: unknown): unknown {
+  const a0 = xaAeadVxm(xaAeadVxm(xaAeadVxm(xaAeadVxm(acc, 0n, 1n, 1n, 11n, 254n, 0n, 4n, 304n, -1n), 0n, 1n, 1n, 0n, 254n, 1n, 4n, 304n, -1n), 0n, 1n, 1n, 1n, 254n, 2n, 4n, 304n, -1n), 0n, 1n, 1n, 2n, 254n, 3n, 4n, 304n, -1n);
+  const a1 = xaAeadEv(xaAeadEv(xaAeadEv(a0, 2n, 1n, 3n, 0n, 0n, 56n, 13n, 1n, 1n), 2n, 1n, 3n, 0n, 13n, 56n, 13n, 2n, 2n), 2n, 1n, 3n, 0n, 13n, 56n, 13n, 3n, 3n);
+  const a2 = xaAeadZbcast(xaAeadZrkLoop(xaAsm(a1, movdquMx(4n, 1312n, 6n)), 0n, nr), 31n, 1312n);
+  const a3 = xaAeadZst(xaAeadZbcast(xaAsm(a2, movdquMx(4n, 256n, 7n)), 12n, 256n), 4n, 1600n, 12n);
+  return xaAeadZbcast(xaAeadStoreU32s(xaAeadZhpow(a3, nr), 0n, 256n, [4n, 0n, 0n, 0n]), 15n, 256n);
+}
+
+/** Store zmm16 (zero) over the `n` 64-byte frame slots from `[rsp + off]`. */
+// local
+function xaAeadZwipeSlots(acc: unknown, off: unknown, n: unknown): unknown {
+  if ((n === 0n)) {
+    return acc;
+  } else {
+    return xaAeadZwipeSlots(xaAeadZst(acc, 4n, off, 16n), (off + 64n), (n - 1n));
+  }
+}
+
+/** Zero zmm`i`..zmm31 (vzeroupper does not reach them). */
+// local
+function xaAeadZwipeRegs(acc: unknown, i: unknown): unknown {
+  if ((i > 31n)) {
+    return acc;
+  } else {
+    return xaAeadZwipeRegs(xaAeadZxor(acc, i, i, i), (i + 1n));
+  }
+}
+
+/**
+ * Leave the zmm path: last used counter into xmm11, clear the upper register state, reload the xmm constants
+ * (mask, reduction constant, H^1' and its middle) and wipe zmm16..zmm31 and the H-derived frame slots.
+ */
+// local
+function xaAeadZexit(acc: unknown): unknown {
+  const a0 = xaAeadVxm(xaAeadEv(acc, 2n, 1n, 3n, 0n, 0n, 57n, 13n, 11n, 0n), 0n, 1n, 1n, 11n, 250n, 11n, 4n, 304n, -1n);
+  const a1 = xaAsm(
+    a0,
+    vzeroupper(),
+    movdquXm(6n, 4n, 1312n),
+    movdquXm(7n, 4n, 1600n),
+    movdquXm(8n, 4n, 320n),
+    movdquXm(9n, 4n, 384n)
+  );
+  return xaAeadZwipeRegs(xaAeadZwipeSlots(xaAeadZwipeSlots(xaAeadZxor(a1, 16n, 16n, 16n), 1344n, 4n), 1664n, 4n), 17n);
+}
+
+/**
+ * Emit the 16-block CTR loops for flags bit 6 with at least 256 bytes, entered like `xa-aead-vaes-ctr` and leaving
+ * fewer than 256 bytes. Seal hashes each iteration's ciphertext (zmm4..zmm7) during the next one: the first 16
+ * blocks of each 32-block group by Q4..Q7, the second by Q0..Q3 with the reduction; a pending group half is flushed
+ * after the loop. Open hashes the 32 blocks it is decrypting per two iterations, a last 16 by Q0..Q3.
+ */
+// local
+function xaAeadZaesCtr(acc: unknown, nr: unknown, p: unknown): unknown {
+  const a0 = xaAsm(
+    acc,
+    movRm(0n, 8n, 72n),
+    testRi(0n, 64n),
+    jcc("e", (p + "_z_skip")),
+    cmpRi(1n, 256n),
+    jcc("b", (p + "_z_skip")),
+    vzeroupper()
+  );
+  const a1 = xaAsm(
+    xaAeadZstep(xaAsm(xaAeadZsetup(a0, nr), cmpRi(9n, 0n), jcc("ne", (p + "_zo"))), nr, null, [4n, 5n, 6n, 7n]),
+    label((p + "_zs1")),
+    cmpRi(1n, 256n),
+    jcc("b", (p + "_zf1"))
+  );
+  const a2 = xaAsm(
+    xaAeadZstep(a1, nr, xaAeadZghashPart(null, nr, 1664n, true, true, null), [4n, 5n, 6n, 7n]),
+    cmpRi(1n, 256n),
+    jcc("b", (p + "_zf2"))
+  );
+  const a3 = xaAsm(
+    xaAeadZstep(a2, nr, xaAeadZghashPart(null, nr, 1344n, null, null, true), [4n, 5n, 6n, 7n]),
+    jmp((p + "_zs1")),
+    label((p + "_zf1"))
+  );
+  const a4 = xaAsm(xaAeadZghashPart(a3, nr, 1344n, true, true, true), jmp((p + "_zx")), label((p + "_zf2")));
+  const a5 = xaAsm(
+    xaAeadZghashPart(a4, nr, 1344n, null, null, true),
+    jmp((p + "_zx")),
+    label((p + "_zo")),
+    cmpRi(1n, 512n),
+    jcc("b", (p + "_zo1"))
+  );
+  const a6 = xaAeadZstep(xaAeadZld4(a5), nr, xaAeadZghashPart(null, nr, 1664n, true, true, null), [0n, 1n, 2n, 3n]);
+  const a7 = xaAsm(
+    xaAeadZstep(xaAeadZld4(a6), nr, xaAeadZghashPart(null, nr, 1344n, null, null, true), [0n, 1n, 2n, 3n]),
+    jmp((p + "_zo")),
+    label((p + "_zo1")),
+    cmpRi(1n, 256n),
+    jcc("b", (p + "_zx"))
+  );
+  const a8 = xaAeadZstep(xaAeadZld4(a7), nr, xaAeadZghashPart(null, nr, 1344n, true, true, true), [0n, 1n, 2n, 3n]);
+  return xaAsm(xaAeadZexit(xaAsm(a8, label((p + "_zx")))), label((p + "_z_skip")));
 }
 
 /**
@@ -1257,12 +1589,40 @@ function xaAeadGcmSetupOnto(acc: unknown, nr: unknown, p: unknown): unknown {
 }
 
 /**
- * Zero the 1312-byte GCM frame (round keys, H powers, keystream and tag scratch) and xmm0..xmm15 before return
- * (legacy SSE only, so the AES-NI path never needs AVX; the VAES loop already ran vzeroupper).
+ * Zero the first 1312 bytes of the GCM frame (round keys, H powers, keystream and tag scratch) and xmm0..xmm15
+ * before return (legacy SSE only, so the AES-NI path never needs AVX; the VAES loops already ran vzeroupper and the
+ * zmm loop wiped zmm16..zmm31 and its frame slots).
  */
 // local
 function xaAeadGcmWipe(acc: unknown): unknown {
   return xaAeadZeroXmms(xaAeadWipe16(xaAsm(acc, pxorXx(1n, 1n)), 0n, 82n), 0n);
+}
+
+/**
+ * Zero the first 1312 frame bytes with 512-bit stores, then every zmm0..zmm15 (`vzeroall`), when flags bit 6 is set
+ * (r8 = ctx), else run `xa-aead-gcm-wipe`; label prefix `p`.
+ */
+// local
+function xaAeadGcmWipeAny(acc: unknown, p: unknown): unknown {
+  const a0 = xaAsm(acc, movRm(9n, 8n, 72n), testRi(9n, 64n), jcc("e", (p + "_wsse")));
+  return xaAsm(
+    xaAeadGcmWipe(xaAsm(
+      xaAeadVzeroall(xaAeadYst(xaAeadZwipeFrame(xaAeadZxor(a0, 0n, 0n, 0n), 0n, 20n), 4n, 1280n, 0n)),
+      jmp((p + "_wdone")),
+      label((p + "_wsse"))
+    )),
+    label((p + "_wdone"))
+  );
+}
+
+/** Store `n` zero zmm words (zmm0 must be zero) from `[rsp + off]`. */
+// local
+function xaAeadZwipeFrame(acc: unknown, off: unknown, n: unknown): unknown {
+  if ((n === 0n)) {
+    return acc;
+  } else {
+    return xaAeadZwipeFrame(xaAeadZst(acc, 4n, off, 0n), (off + 64n), (n - 1n));
+  }
 }
 
 /**
@@ -1272,7 +1632,7 @@ function xaAeadGcmWipe(acc: unknown): unknown {
  */
 // local
 function xaRtAeadGcmOnto(acc: unknown, nr: unknown, name: unknown, p: unknown): unknown {
-  const a0 = xaAsm(acc, label(name), subRi(4n, 1312n), movMr(4n, 272n, 7n), movRm(7n, 7n, 0n));
+  const a0 = xaAsm(acc, label(name), subRi(4n, 1920n), movMr(4n, 272n, 7n), movRm(7n, 7n, 0n));
   const a11 = xaAsm(
     xaAeadGcmSetupOnto(a0, nr, p),
     movRm(8n, 4n, 272n),
@@ -1281,7 +1641,7 @@ function xaRtAeadGcmOnto(acc: unknown, nr: unknown, name: unknown, p: unknown): 
     movRm(2n, 8n, 48n),
     movRm(9n, 8n, 64n)
   );
-  const a13 = xaAeadGcmTailOnto(xaAeadGcmBulk4Onto(xaAeadVaesCtr(a11, nr, p), nr, p), nr, p);
+  const a13 = xaAeadGcmTailOnto(xaAeadGcmBulk4Onto(xaAeadVaesCtr(xaAeadZaesCtr(a11, nr, p), nr, p), nr, p), nr, p);
   const a14 = xaAsm(
     a13,
     label((p + "_payload_done")),
@@ -1296,7 +1656,7 @@ function xaRtAeadGcmOnto(acc: unknown, nr: unknown, name: unknown, p: unknown): 
     pxorXx(10n, 0n)
   );
   const a15 = xaAeadGhashMul(a14);
-  return xaAsm(
+  const a16 = xaAsm(
     a15,
     pshufbXx(10n, 6n),
     movdquXm(0n, 4n, 240n),
@@ -1322,10 +1682,9 @@ function xaRtAeadGcmOnto(acc: unknown, nr: unknown, name: unknown, p: unknown): 
     label((p + "_success")),
     movRi(0n, 1n),
     label((p + "_exit")),
-    xaAeadGcmWipe,
-    addRi(4n, 1312n),
-    ret()
+    movRm(8n, 4n, 272n)
   );
+  return xaAsm(xaAeadGcmWipeAny(a16, p), addRi(4n, 1920n), ret());
 }
 
 /** Emit the AES-128-GCM leaf `rt_aead_aes128_gcm_hw` (10 rounds). */

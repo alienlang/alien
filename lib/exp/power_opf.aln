@@ -1,0 +1,560 @@
+;;; Lossless DC flow, contingency sensitivities and economically optimal dispatch.
+(module exp.power_opf
+  (import result :as r)
+  (import exp.stats_num :as num)
+  (import exp.power_core :as c)
+  (export PowerDC powerdc-angles powerdc-flows PowerLODF powerlodf-ptdf powerlodf-factors powerlodf-islands
+    PowerOPF poweropf-generation poweropf-flows poweropf-prices poweropf-duals poweropf-cost poweropf-kkt
+    power-dc-pf power-ptdf power-lodf power-dc-opf)
+
+  ;; Full bus angles and flows oriented from the first endpoint to the second.
+  (struct PowerDC (angles f64-vec) (flows f64-vec))
+
+  ;; Square branch-by-outage matrix; islanded columns are zero with a corresponding flag of 1.
+  (struct PowerLODF (ptdf f64-vec) (factors f64-vec) (islands i64-vec))
+
+  ;; Nonnegative bound multipliers follow the signed balance multiplier in the dual vector.
+  (struct PowerOPF (generation f64-vec) (flows f64-vec) (prices f64-vec) (duals f64-vec) (cost f64) (kkt f64))
+
+  ;; Branch constants and shift injections used by all DC operations.
+  (struct Network (n i64) (slack i64) (f i64-vec) (d i64-vec) (k f64-vec) (shift f64-vec) (pshift f64-vec) (b f64-vec))
+
+  ;; Reduces one full bus number to a matrix position outside the reference row/column.
+  (def- reduced ((i i64) (ref i64)) -> i64 (if (fx< i ref) i (fx- i 1)))
+
+  ;; Packs checked endpoints into a native integer vector before the dense kernels use them.
+  (def- (pack a) ((ends (vec a)) (off i64) (i i64) (out !i64-vec)) -> i64-vec
+    (if (fx= i (len out)) out
+      (let ((x (at ends (fx+ off (fx* i 2)))))
+        (if (fixnump x) (pack ends off (fx+ i 1) (i64-vec-set out i x)) out))))
+
+  ;; Validates the DC-specific series term, including representability after tap and phase shift.
+  (def- dc-valid? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v))
+      (let* ((x (f64-vec-ref v (fx+ i 1))) (tap (f64-vec-ref v (fx+ i 3)))
+             (k (f64/ (f64/ 1.0 x) tap)) (s (f64* k (f64-vec-ref v (fx+ i 4)))))
+        (and (not (f64= x 0.0)) (not (f64= k 0.0)) (num/finite? k) (num/finite? s) (dc-valid? v (fx+ i 6))))))
+
+  ;; An outaged branch contributes neither susceptance nor a shift source.
+  (def- coefficients ((v f64-vec) (i i64) (skip i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (let* ((b (fx* i 6)) (k (if (fx= i skip) 0.0 (f64/ (f64/ 1.0 (f64-vec-ref v (fx+ b 1))) (f64-vec-ref v (fx+ b 3))))))
+        (coefficients v (fx+ i 1) skip (f64-vec-set out i k)))))
+
+  ;; Computes each branch's affine phase-shift offset.
+  (def- shifts ((v f64-vec) (k f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len k)) out
+      (let ((x (f64* (f64- 0.0 (f64-vec-ref k i)) (f64-vec-ref v (fx+ (fx* 6 i) 4)))))
+        (shifts v k (fx+ i 1) (f64-vec-set out i x)))))
+
+  ;; Updates a packed real lane without changing the vector's ownership.
+  (def- add ((out !f64-vec) (i i64) (v f64)) -> !f64-vec
+    (let ((x (f64+ (f64-vec-ref out i) v))) (f64-vec-set out i x)))
+
+  ;; Stamps one entry of the reduced incidence Laplacian, skipping the slack row and column.
+  (def- add-b ((out !f64-vec) (n i64) (ref i64) (i i64) (j i64) (v f64)) -> !f64-vec
+    (if (or (fx= i ref) (fx= j ref)) out
+      (add out (fx+ (fx* (reduced i ref) (fx- n 1)) (reduced j ref)) v)))
+
+  ;; Assemble Bbus = C' diag(k) C in line order.
+  (def- stamp ((f i64-vec) (d i64-vec) (k f64-vec) (n i64) (ref i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len f)) out
+      (let ((a (i64-vec-ref f i)) (b (i64-vec-ref d i)) (x (f64-vec-ref k i)))
+        (stamp f d k n ref (fx+ i 1)
+          (add-b (add-b (add-b (add-b out n ref a a x) n ref b b x) n ref a b (f64- 0.0 x)) n ref b a (f64- 0.0 x))))))
+
+  ;; Phase-shift branch offsets inject equal and opposite values at their terminal buses.
+  (def- shift-b ((f i64-vec) (d i64-vec) (s f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len f)) out
+      (let ((x (f64-vec-ref s i)))
+        (shift-b f d s (fx+ i 1) (add (add out (i64-vec-ref f i) x) (i64-vec-ref d i) (f64- 0.0 x))))))
+
+  ;; Builds all DC constants after validation; omitted branches remain in output indexing.
+  (def- (network a) ((n i64) (ref i64) (ends (vec a)) (v f64-vec) (skip i64)) -> Network
+    (let* ((m (fx/ (len ends) 2)) (d0 (fx- n 1)) (f (pack ends 0 0 (i64-vec-make m 0)))
+           (d (pack ends 1 0 (i64-vec-make m 0))) (k (coefficients v 0 skip (f64-vec-make m 0.0)))
+           (s (shifts v k 0 (f64-vec-make m 0.0))))
+      (make-network n ref f d k s (shift-b f d s 0 (f64-vec-make n 0.0))
+        (stamp f d k n ref 0 (f64-vec-make (fx* d0 d0) 0.0)))))
+
+  ;; A validated reference, connected topology and bounded reduced matrix are required.
+  (def- (valid? a) ((n int) (ref int) (ends (vec a)) (v f64-vec) (skip int) (cap (vec i64))) -> bool
+    (and (fixnump n) (fixnump ref) (fixnump skip) (c/grid-shape? n ends v cap)
+         (fx>= ref 0) (fx< ref n) (fx>= skip -1) (fx< skip (fx/ (len ends) 2))
+         (fx<= (fx* 2 (fx* (fx- n 1) (fx- n 1))) (at cap 0))
+         (dc-valid? v 0) (c/connected? n ends skip)))
+
+  ;; Removes the slack row and subtracts the specified phase shift injections.
+  (def- rhs ((g Network) (p f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (let ((ref (network-slack g)))
+      (cond ((fx= i (network-n g)) out)
+            ((fx= i ref) (rhs g p (fx+ i 1) out))
+            (t (let ((x (f64- (f64-vec-ref p i) (f64-vec-ref (network-pshift g) i))))
+                 (rhs g p (fx+ i 1) (f64-vec-set out (reduced i ref) x)))))))
+
+  ;; Puts the zero reference angle into the full bus vector.
+  (def- full-angle ((g Network) (a f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (let ((ref (network-slack g)))
+      (cond ((fx= i (network-n g)) out)
+            ((fx= i ref) (full-angle g a (fx+ i 1) out))
+            (t (full-angle g a (fx+ i 1) (f64-vec-set out i (f64-vec-ref a (reduced i ref))))))))
+
+  ;; Applies the same affine branch flow law used when assembling the shift injections.
+  (def- flows ((g Network) (a f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (let* ((f (i64-vec-ref (network-f g) i)) (d (i64-vec-ref (network-d g) i))
+             (x (f64+ (f64* (f64-vec-ref (network-k g) i) (f64- (f64-vec-ref a f) (f64-vec-ref a d)))
+                  (f64-vec-ref (network-shift g) i))))
+        (flows g a (fx+ i 1) (f64-vec-set out i x)))))
+
+  ;; Shared exact reduced DC solve; the slack balances any net injection with no implicit loss model.
+  (def- solve-pf ((g Network) (p f64-vec) (cap i64)) -> (r/Result PowerDC str)
+    (let ((n (network-n g)))
+      (match (c/dense-solve (network-b g) (rhs g p 0 (f64-vec-make (fx- n 1) 0.0)) cap)
+        ((r/Err why) (r/Err why))
+        ((r/Ok x) (let* ((a (full-angle g x 0 (f64-vec-make n 0.0)))
+                         (f (flows g a 0 (f64-vec-make (len (network-f g)) 0.0))))
+                    (if (num/finite-vector? f) (r/Ok (make-powerdc a f)) (r/Err "power: nonfinite DC branch flow")))))))
+
+  ;; Solve with the chosen slack absorbing imbalance; use outage -1 for all lines in service.
+  (def (power-dc-pf a b) ((p f64-vec) (slack int) (ends (vec a)) (branches f64-vec) (outage int) (limits b))
+    -> (r/Result PowerDC str)
+    (match (c/power-budget limits)
+      ((r/Err why) (r/Err why))
+      ((r/Ok cap)
+       (let ((n (len p)))
+         (if (and (fixnump slack) (fixnump outage) (valid? n slack ends branches outage cap) (num/finite-vector? p))
+           (solve-pf (network n slack ends branches outage) p (at cap 0))
+           (r/Err "power: invalid or islanded DC case"))))))
+
+  ;; Zero reference row and column extend the inverse of the reduced bus Laplacian.
+  (def- sensitivity ((inv f64-vec) (n i64) (ref i64) (row i64) (col i64)) -> f64
+    (if (or (fx= row ref) (fx= col ref)) 0.0
+      (f64-vec-ref inv (fx+ (fx* (reduced row ref) (fx- n 1)) (reduced col ref)))))
+
+  ;; Forms H = diag(k) C B^-1 for unit injections balanced at the reference bus.
+  (def- shift-factors ((g Network) (inv f64-vec) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (let ((n (network-n g)) (ref (network-slack g)))
+      (cond ((fx= i (len (network-f g))) out)
+            ((fx= j n) (shift-factors g inv (fx+ i 1) 0 out))
+            (t (let* ((a (i64-vec-ref (network-f g) i)) (b (i64-vec-ref (network-d g) i))
+                      (x (f64* (f64-vec-ref (network-k g) i)
+                           (f64- (sensitivity inv n ref a j) (sensitivity inv n ref b j)))))
+                 (shift-factors g inv i (fx+ j 1) (f64-vec-set out (fx+ (fx* i n) j) x)))))))
+
+  ;; Factors one reduced network and fills all injection shift factors in a single traversal.
+  (def- ptdf ((g Network) (cap i64)) -> (r/Result f64-vec str)
+    (let ((n (network-n g)) (m (len (network-f g))))
+      (if (fx> (fx* n m) cap) (r/Err "power: PTDF exceeds resource limit")
+        (match (c/dense-inverse (network-b g) (fx- n 1) cap)
+          ((r/Err why) (r/Err why))
+          ((r/Ok inv) (c/finite-output (shift-factors g inv 0 0 (f64-vec-make (fx* n m) 0.0))))))))
+
+  ;; Returns a branch-by-bus matrix; the slack column is exactly zero.
+  (def (power-ptdf a b) ((n int) (slack int) (ends (vec a)) (branches f64-vec) (limits b)) -> (r/Result f64-vec str)
+    (match (c/power-budget limits)
+      ((r/Err why) (r/Err why))
+      ((r/Ok cap)
+       (if (and (fixnump n) (fixnump slack) (valid? n slack ends branches -1 cap)
+                (fx<= (fx* n (fx/ (len ends) 2)) (at cap 0)))
+         (ptdf (network n slack ends branches -1) (at cap 0)) (r/Err "power: invalid PTDF case or budget")))))
+
+  ;; One transfer factor for the endpoint-to-endpoint injection along branch j.
+  (def- transfer ((g Network) (h f64-vec) (i i64) (j i64)) -> f64
+    (let* ((row (fx* i (network-n g))) (f (i64-vec-ref (network-f g) j)) (d (i64-vec-ref (network-d g) j))
+           (x (f64- (f64-vec-ref h (fx+ row f)) (f64-vec-ref h (fx+ row d))))) x))
+
+  ;; Stores one LODF column without changing the row-major representation.
+  (def- lodf-column ((g Network) (h f64-vec) (j i64) (i i64) (m i64) (den f64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i m) out
+      (let ((x (if (fx= i j) -1.0 (f64/ (transfer g h i j) den))))
+        (lodf-column g h j (fx+ i 1) m den (f64-vec-set out (fx+ (fx* i m) j) x)))))
+
+  ;; Distinguishes topological bridges from singular or poorly represented numerical contingencies.
+  (def- (lodf a) ((g Network) (ends (vec a)) (h f64-vec) (j i64) (m i64) (out !f64-vec) (islands !i64-vec))
+    -> (r/Result PowerLODF str)
+    (cond ((fx= j m)
+           (let (((f f64-vec) out))
+             (if (num/finite-vector? f) (r/Ok (make-powerlodf h f islands)) (r/Err "power: nonfinite outage factor"))))
+          ((not (c/connected? (network-n g) ends j)) (lodf g ends h (fx+ j 1) m out (i64-vec-set islands j 1)))
+          (t (let ((den (f64- 1.0 (transfer g h j j))))
+               (if (f64> (num/abs den) 1e-14)
+                 (lodf g ends h (fx+ j 1) m (lodf-column g h j 0 m den out) islands)
+                 (r/Err "power: numerically singular DC contingency"))))))
+
+  ;; Computes all N-1 line sensitivities from one DC factorization, marking islanded contingencies.
+  (def (power-lodf a b) ((n int) (slack int) (ends (vec a)) (branches f64-vec) (limits b)) -> (r/Result PowerLODF str)
+    (match (c/power-budget limits)
+      ((r/Err why) (r/Err why))
+      ((r/Ok cap)
+       (let ((m (fx/ (len ends) 2)))
+         (if (and (fixnump n) (fixnump slack) (valid? n slack ends branches -1 cap)
+                  (fx<= (fx* m m) (at cap 0)) (fx<= (fx* n m) (at cap 0)))
+           (let ((g (network n slack ends branches -1)))
+             (match (ptdf g (at cap 0))
+               ((r/Err why) (r/Err why))
+               ((r/Ok h) (lodf g ends h 0 m (f64-vec-make (fx* m m) 0.0) (i64-vec-make m 0)))))
+           (r/Err "power: invalid LODF case or budget"))))))
+
+  ;; The QP has one balance row, then upper/lower generator and upper/lower line inequalities.
+  (struct QP (ng i64) (nr i64) (a f64-vec) (di f64-vec) (costs f64-vec) (scale f64) (cap i64) (steps i64))
+
+  ;; Tests generator data and their zero-based bus indices without coercing wide integers.
+  (def- (gen-valid? a) ((ids (vec a)) (data f64-vec) (n i64) (i i64)) -> bool
+    (or (fx= i (len ids))
+      (let* ((b (at ids i)) (j (fx* 5 i)) (lo (f64-vec-ref data j)) (hi (f64-vec-ref data (fx+ j 1)))
+             (d (f64* 2.0 (f64-vec-ref data (fx+ j 2)))))
+        (and (fixnump b) (fx>= b 0) (fx< b n) (not (f64> lo hi)) (f64> d 0.0) (num/finite? d)
+             (num/finite? (f64/ 1.0 d)) (gen-valid? ids data n (fx+ i 1))))))
+
+  ;; Copies bus IDs into a packed vector after the generator preflight succeeds.
+  (def- (gen-buses a) ((v (vec a)) (i i64) (out !i64-vec)) -> i64-vec
+    (if (fx= i (len v)) out
+      (let ((b (at v i)))
+        (if (fixnump b) (gen-buses v (fx+ i 1) (i64-vec-set out i b)) out))))
+
+  ;; A deterministic scalar sum for balance and other externally observed reductions.
+  (def- sum-from ((v f64-vec) (i i64) (s f64)) -> f64
+    (if (fx= i (len v)) s (sum-from v (fx+ i 1) (f64+ s (f64-vec-ref v i)))))
+
+  ;; Provides quick rejection of infeasible aggregate generator capacity, with a roundoff cushion.
+  (def- capacity? ((v f64-vec) (i i64) (p f64) (low f64) (high f64)) -> bool
+    (if (fx= i (len v)) (and (num/finite? low) (num/finite? high) (num/finite? p)
+                          (not (f64< p (f64- low 1e-12))) (not (f64> p (f64+ high 1e-12))))
+      (capacity? v (fx+ i 5) p (f64+ low (f64-vec-ref v i)) (f64+ high (f64-vec-ref v (fx+ i 1))))))
+
+  ;; Selects one constraint coefficient; branch rating zero disables both rows for that branch.
+  (def- qp-lane ((ids i64-vec) (data f64-vec) (branches f64-vec) (h f64-vec) (f0 f64-vec)
+                 (demand f64) (n i64) (row i64) (col i64)) -> f64
+    (let* ((ng (len ids))
+           (m (len f0))
+           (rhs (fx= col ng)))
+      (cond
+        ((fx= row 0) (if rhs demand 1.0))
+        ((fx<= row (fx* 2 ng))
+         (let* ((k (fx- row 1))
+                (hi (fx< k ng))
+                (j (fxmod k ng)))
+           (cond
+             (rhs
+              (if hi (f64-vec-ref data (fx+ (fx* 5 j) 1)) (f64- 0.0 (f64-vec-ref data (fx* 5 j)))))
+             ((fx= j col) (if hi 1.0 -1.0))
+             (t 0.0))))
+        (t
+         (let* ((k (fx- (fx- row 1) (fx* 2 ng)))
+                (hi (fx< k m))
+                (line (fxmod k m))
+                (rate (f64-vec-ref branches (fx+ (fx* 6 line) 5))))
+           (cond
+             ((f64= rate 0.0) (if rhs 1.0 0.0))
+             (rhs
+              (if hi (f64- rate (f64-vec-ref f0 line)) (f64+ rate (f64-vec-ref f0 line))))
+             (t
+              (let ((v (f64-vec-ref h (fx+ (fx* n line) (i64-vec-ref ids col))))) (if hi v (f64- 0.0 v))))))))))
+
+  ;; Materializes dense rows [G | bound]; the balance row is always first.
+  (def- qp-matrix ((ids i64-vec) (v f64-vec) (br f64-vec) (h f64-vec) (f0 f64-vec) (demand f64)
+                   (n i64) (row i64) (col i64) (nr i64) (out !f64-vec)) -> f64-vec
+    (let ((w (fx+ (len ids) 1)))
+      (cond ((fx= row nr) out)
+            ((fx= col w) (qp-matrix ids v br h f0 demand n (fx+ row 1) 0 nr out))
+            (t (qp-matrix ids v br h f0 demand n row (fx+ col 1) nr
+                 (f64-vec-set out (fx+ (fx* row w) col) (qp-lane ids v br h f0 demand n row col)))))))
+
+  ;; Normalizes the nonconstant objective coefficients without changing the minimizer.
+  (def- cost-scale ((data f64-vec) (i i64) (s f64)) -> f64
+    (if (fx= i (len data)) s
+      (cost-scale data (fx+ i 5) (num/max-f s
+        (num/max-f (f64-vec-ref data (fx+ i 2)) (num/abs (f64-vec-ref data (fx+ i 3))))))))
+
+  ;; Inverse normalized Hessian in the metric used by the Schur solves.
+  (def- inverse-h ((data f64-vec) (s f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (let ((v (f64/ (f64-vec-ref data (fx+ (fx* 5 i) 2)) s)))
+        (inverse-h data s (fx+ i 1) (f64-vec-set out i (f64/ 0.5 v))))))
+
+  ;; Linear objective coefficient in the same normalized units as the Hessian.
+  (def- linear-lane ((q QP) (i i64)) -> f64
+    (f64/ (f64-vec-ref (qp-costs q) (fx+ (fx* 5 i) 3)) (qp-scale q)))
+
+  ;; Weighted cross product of two normal rows in the Hessian metric.
+  (def- gram-dot ((q QP) (a i64) (b i64) (k i64) (s f64)) -> f64
+    (if (fx= k (qp-ng q)) s
+      (let* ((rows (qp-a q)) (x (f64-vec-ref rows (fx+ a k))) (y (f64-vec-ref rows (fx+ b k)))
+             (d (f64-vec-ref (qp-di q) k)))
+        (gram-dot q a b (fx+ k 1) (f64+ s (f64* x (f64* d y)))))))
+
+  ;; Builds A H^-1 A^T for the balance row and current working set.
+  (def- schur ((q QP) (active (list i64)) (as (list i64)) (bs (list i64)) (i i64) (d i64) (out !f64-vec)) -> f64-vec
+    (cond ((null as) out)
+          ((null bs) (schur q active (cdr as) active i d out))
+          (t (let* ((w (fx+ (qp-ng q) 1)) (a (fx* w (car as))) (b (fx* w (car bs))))
+               (schur q active as (cdr bs) (fx+ i 1) d (f64-vec-set out i (gram-dot q a b 0 0.0)))))))
+
+  ;; Right side for the projected step when the candidate row enters the working set.
+  (def- dual-rhs ((q QP) (active (list i64)) (k i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (null active) out
+      (let* ((w (fx+ (qp-ng q) 1)) (a (fx* w (car active))) (b (fx* w k)))
+        (dual-rhs q (cdr active) k (fx+ i 1) (f64-vec-set out i (f64- 0.0 (gram-dot q a b 0 0.0)))))))
+
+  ;; One component of A^T dy for a compact working set, including the balance row.
+  (def- transpose-dot ((q QP) (active (list i64)) (dy f64-vec) (j i64) (i i64) (acc f64)) -> f64
+    (if (null active) acc
+      (let ((k (fx+ (fx* (fx+ (qp-ng q) 1) (car active)) j)))
+        (transpose-dot q (cdr active) dy j (fx+ i 1) (f64+ acc (f64* (f64-vec-ref (qp-a q) k) (f64-vec-ref dy i)))))))
+
+  ;; Primal direction maintains all active equalities as the pending multiplier changes.
+  (def- primal-dir ((q QP) (active (list i64)) (dy f64-vec) (k i64) (j i64) (out !f64-vec)) -> f64-vec
+    (if (fx= j (qp-ng q)) out
+      (let* ((row (fx* (fx+ (qp-ng q) 1) k)) (a (f64-vec-ref (qp-a q) (fx+ row j)))
+             (x (f64* (f64- 0.0 (f64-vec-ref (qp-di q) j)) (f64+ a (transpose-dot q active dy j 0 0.0)))))
+        (primal-dir q active dy k (fx+ j 1) (f64-vec-set out j x)))))
+
+  ;; Returns the dot product of one constraint normal with the generator vector.
+  (def- normal-dot ((q QP) (row i64) (x f64-vec) (j i64) (acc f64)) -> f64
+    (if (fx= j (qp-ng q)) acc
+      (normal-dot q row x (fx+ j 1) (f64+ acc (f64* (f64-vec-ref (qp-a q) (fx+ row j)) (f64-vec-ref x j))))))
+
+  ;; Positive residual denotes a violated upper bound in the canonical Gx <= b form.
+  (def- violation ((q QP) (j i64) (x f64-vec)) -> f64
+    (let* ((n (qp-ng q)) (row (fx* (fx+ n 1) j)) (x0 (f64- (normal-dot q row x 0 0.0) (f64-vec-ref (qp-a q) (fx+ row n))))) x0))
+
+  ;; Deterministic membership in the typically small active set.
+  (def- member? ((active (list i64)) (j i64)) -> bool
+    (and (pairp active) (or (fx= (car active) j) (member? (cdr active) j))))
+
+  ;; Selects the largest violated inactive row above 2e-13 per unit.
+  (def- choose ((q QP) (w (list i64)) (x f64-vec) (j i64) (best i64) (err f64)) -> i64
+    (if (fx= j (qp-nr q)) best
+      (let ((v (violation q j x)))
+        (if (and (f64> v err) (not (member? w j))) (choose q w x (fx+ j 1) j v)
+          (choose q w x (fx+ j 1) best err)))))
+
+  ;; Selects the first significant dual blocker; a rounded zero direction cannot pivot a row out.
+  (def- blockers ((w (list i64)) (y f64-vec) (dy f64-vec) (i i64) (block i64) (step f64) (cut f64)) -> (values i64 f64)
+    (if (null w) (values block step)
+      (let* ((j (car w)) (d (f64-vec-ref dy i)))
+        (if (and (fx> j 0) (f64< d cut))
+          (let ((t0 (f64/ (f64-vec-ref y j) (f64- 0.0 d))))
+            (if (f64< t0 step) (blockers (cdr w) y dy (fx+ i 1) j t0 cut)
+              (blockers (cdr w) y dy (fx+ i 1) block step cut)))
+          (blockers (cdr w) y dy (fx+ i 1) block step cut)))))
+
+  ;; Writes a dual update for the old working set and sets a dropped bound to exact zero.
+  (def- move-dual ((w (list i64)) (dy f64-vec) (i i64) (drop i64) (t0 f64) (out !f64-vec)) -> !f64-vec
+    (if (null w) out
+      (let* ((j (car w)) (z (f64+ (f64-vec-ref out j) (f64* t0 (f64-vec-ref dy i))))
+             (x (cond ((fx= j drop) 0.0) ((fx= j 0) z) (t (num/max-f 0.0 z)))))
+        (move-dual (cdr w) dy (fx+ i 1) drop t0 (f64-vec-set out j x)))))
+
+  ;; Updates dispatch without a target-specific fused multiply-add, preserving parity.
+  (def- move-primal ((dx f64-vec) (i i64) (t0 f64) (x !f64-vec)) -> f64-vec
+    (if (fx= i (len dx)) x
+      (let ((v (f64+ (f64-vec-ref x i) (f64* t0 (f64-vec-ref dx i)))))
+        (move-primal dx (fx+ i 1) t0 (f64-vec-set x i v)))))
+
+  ;; Drops one inequality while leaving the order of independent active rows intact.
+  (def- remove-id ((w (list i64)) (j i64)) -> (list i64)
+    (cond ((null w) nil) ((fx= (car w) j) (cdr w)) (t (cons (car w) (remove-id (cdr w) j)))))
+
+  ;; Rebuilds the active affine RHS at the objective's unconstrained minimizer.
+  (def- polish-rhs ((q QP) (w (list i64)) (base f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (null w) out
+      (polish-rhs q (cdr w) base (fx+ i 1) (f64-vec-set out i (violation q (car w) base)))))
+
+  ;; Computes the primal solution directly from the active multipliers, not accumulated steps.
+  (def- polish-primal ((q QP) (w (list i64)) (y f64-vec) (base f64-vec) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i (qp-ng q)) out
+      (let ((x (f64- (f64-vec-ref base i) (f64* (f64-vec-ref (qp-di q) i) (transpose-dot q w y i 0 0.0)))))
+        (polish-primal q w y base (fx+ i 1) (f64-vec-set out i x)))))
+
+  ;; Uses exact stored generator bounds on active lanes, including coincident upper/lower bounds.
+  (def- snap-bounds ((q QP) (w (list i64)) (out !f64-vec)) -> f64-vec
+    (if (null w) out
+      (let ((row (car w)) (g (qp-ng q)))
+        (if (or (fx= row 0) (fx> row (fx* 2 g))) (snap-bounds q (cdr w) out)
+          (let* ((k (fx- row 1)) (rhs (f64-vec-ref (qp-a q) (fx+ (fx* (fx+ g 1) row) g))))
+            (snap-bounds q (cdr w) (f64-vec-set out (fxmod k g) (if (fx< k g) rhs (f64- 0.0 rhs)))))))))
+
+  ;; Re-expands the compact multipliers, clamping only roundoff-scale negative inequalities.
+  (def- polish-duals ((w (list i64)) (y f64-vec) (i i64) (cut f64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (null w) (r/Ok out)
+      (let ((v (f64-vec-ref y i)) (j (car w)))
+        (if (and (fx> j 0) (f64< v cut)) (r/Err "power: OPF re-solve lost dual feasibility")
+          (polish-duals (cdr w) y (fx+ i 1) cut (f64-vec-set out j (if (fx= j 0) v (num/max-f 0.0 v))))))))
+
+  ;; Each full step re-solves the active KKT system to reset primal and dual roundoff drift.
+  (def- polish ((q QP) (w (list i64)) (left i64)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((d (len w)) (base (initial q 0 0.0 (f64-vec-make (qp-ng q) 0.0))))
+      (match (c/dense-solve (schur q w w w 0 d (f64-vec-make (fx* d d) 0.0))
+               (polish-rhs q w base 0 (f64-vec-make d 0.0)) (qp-cap q))
+        ((r/Err why) (r/Err why))
+        ((r/Ok y)
+         (let* ((cut (f64* -1e-12 (num/max-f 1.0 (num/max-abs y))))
+                (x (snap-bounds q w (polish-primal q w y base 0 (f64-vec-make (qp-ng q) 0.0)))))
+           (match (polish-duals w y 0 cut (f64-vec-make (qp-nr q) 0.0))
+             ((r/Err why) (r/Err why))
+             ((r/Ok yy) (if (num/finite-vector? x) (active-loop q w x yy -1 left)
+                          (r/Err "power: nonfinite polished OPF dispatch")))))))))
+
+  ;; Takes a dual step; a full-rank or dependent working set has no primal direction.
+  (def- active-step ((q QP) (w (list i64)) (x f64-vec) (y f64-vec) (j i64) (left i64) (dy f64-vec))
+    -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((dx (primal-dir q w dy j 0 (f64-vec-make (qp-ng q) 0.0)))
+           (row (fx* (fx+ (qp-ng q) 1) j)) (den (f64- 0.0 (normal-dot q row dx 0 0.0)))
+           (pos (and (fx< (len w) (qp-ng q)) (f64> den (f64* 1e-14 (gram-dot q row row 0 0.0)))))
+           (pri (if pos (f64/ (num/max-f 0.0 (violation q j x)) den) (f64/ 1.0 0.0)))
+           (cut (f64* -1e-12 (num/max-f 1.0 (num/max-abs dy)))))
+      (bind ((drop i64) (t0 f64)) (blockers w y dy 0 -1 pri cut)
+        (cond ((not (num/finite? t0)) (r/Err "power: infeasible or numerically dependent OPF constraint"))
+              ((fx< drop 0) (polish q (cons j w) (fx- left 1)))
+              (t (let* ((u (if pos (move-primal dx 0 t0 (f64-vec-scale x 1.0)) x))
+                        ((yy !f64-vec) (move-dual w dy 0 drop t0 (f64-vec-scale y 1.0)))
+                        (z (add yy j t0)))
+                   (if (and (num/finite-vector? u) (num/finite-vector? z))
+                     (active-loop q (remove-id w drop) u z j (fx- left 1))
+                     (r/Err "power: nonfinite active-set step"))))))))
+
+  ;; Iterates the dual method from an equality-constrained minimizer until no bounds are violated.
+  (def- active-loop ((q QP) (w (list i64)) (x f64-vec) (y f64-vec) (pending i64) (left i64))
+    -> (r/Result (pair f64-vec f64-vec) str)
+    (let ((j (if (fx>= pending 0) pending (choose q w x 1 -1 2e-13))) (d (len w)))
+      (cond ((fx< j 0) (r/Ok (cons x y)))
+            ((fx= left 0) (r/Err "power: OPF active-set iteration limit"))
+            (t (match (c/dense-solve (schur q w w w 0 d (f64-vec-make (fx* d d) 0.0))
+                        (dual-rhs q w j 0 (f64-vec-make d 0.0)) (qp-cap q))
+                 ((r/Err why) (r/Err why))
+                 ((r/Ok dy) (active-step q w x y j left dy)))))))
+
+  ;; Accumulates the weighted linear costs used in the equality-only initializer.
+  (def- linear-cost ((q QP) (i i64) (s f64)) -> f64
+    (if (fx= i (qp-ng q)) s
+      (linear-cost q (fx+ i 1) (f64+ s (f64* (f64-vec-ref (qp-di q) i) (linear-lane q i))))))
+
+  ;; x = -H^-1(c + lambda) with sum(x) = demand.
+  (def- initial ((q QP) (i i64) (lambda f64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (qp-ng q)) out
+      (let ((v (f64* (f64- 0.0 (f64-vec-ref (qp-di q) i)) (f64+ lambda (linear-lane q i)))))
+        (initial q (fx+ i 1) lambda (f64-vec-set out i v)))))
+
+  ;; Starts the active-set method with all inequality multipliers zero.
+  (def- optimize ((q QP) (demand f64)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((lambda (f64/ (f64- 0.0 (f64+ demand (linear-cost q 0 0.0))) (sum-from (qp-di q) 0 0.0)))
+           (x (initial q 0 lambda (f64-vec-make (qp-ng q) 0.0))))
+      (if (and (num/finite? lambda) (num/finite-vector? x))
+        (active-loop q (list 0) x (f64-vec-set (f64-vec-make (qp-nr q) 0.0) 0 lambda) -1 (qp-steps q))
+        (r/Err "power: nonfinite unconstrained dispatch"))))
+
+  ;; One branch's flow with the affine base case and all generator shift factors.
+  (def- dispatch-dot ((h f64-vec) (ids i64-vec) (x f64-vec) (row i64) (i i64) (s f64)) -> f64
+    (if (fx= i (len x)) s
+      (dispatch-dot h ids x row (fx+ i 1) (f64+ s (f64* (f64-vec-ref h (fx+ row (i64-vec-ref ids i))) (f64-vec-ref x i))))))
+
+  ;; Reconstructs physical flows from a reference-supplied load base case.
+  (def- dispatch-flow ((h f64-vec) (ids i64-vec) (x f64-vec) (f0 f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len f0)) out
+      (let ((v (dispatch-dot h ids x (fx* i n) 0 (f64-vec-ref f0 i))))
+        (dispatch-flow h ids x f0 n (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; The marginal load price subtracts the congestion term from -lambda.
+  (def- price ((h f64-vec) (y f64-vec) (n i64) (m i64) (off i64) (k i64) (j i64) (s f64)) -> f64
+    (if (fx= j m) s
+      (let ((dy (f64- (f64-vec-ref y (fx+ off j)) (f64-vec-ref y (fx+ (fx+ off j) m)))))
+        (price h y n m off k (fx+ j 1) (f64- s (f64* dy (f64-vec-ref h (fx+ (fx* n j) k))))))))
+
+  ;; Produces one marginal price per bus, including buses without generators.
+  (def- prices ((h f64-vec) (y f64-vec) (n i64) (m i64) (off i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i n) out
+      (let ((v (price h y n m off i 0 (f64- 0.0 (f64-vec-ref y 0)))))
+        (prices h y n m off (fx+ i 1) (f64-vec-set out i v)))))
+
+  ;; Evaluates the original cost polynomial, including generator cost constants.
+  (def- objective ((data f64-vec) (x f64-vec) (i i64) (cost f64)) -> f64
+    (if (fx= i (len x)) cost
+      (let* ((p (f64-vec-ref x i)) (j (fx* 5 i))
+             (v (f64+ (f64* (f64+ (f64* p (f64-vec-ref data (fx+ j 2))) (f64-vec-ref data (fx+ j 3))) p)
+                  (f64-vec-ref data (fx+ j 4)))))
+        (objective data x (fx+ i 1) (f64+ cost v)))))
+
+  ;; Infinity scale of the original primal right sides, including balance demand.
+  (def- rhs-scale ((q QP) (i i64) (s f64)) -> f64
+    (if (fx= i (qp-nr q)) s
+      (let* ((g (qp-ng q)) (rhs (f64-vec-ref (qp-a q) (fx+ (fx* (fx+ g 1) i) g))))
+        (rhs-scale q (fx+ i 1) (num/max-f s (num/abs rhs))))))
+
+  ;; Original economic cost gradient for one generator, in published price units.
+  (def- gradient ((q QP) (x f64-vec) (i i64)) -> f64
+    (let* ((k (fx* i 5)) (data (qp-costs q)))
+      (f64+ (f64* (f64* 2.0 (f64-vec-ref data (fx+ k 2))) (f64-vec-ref x i)) (f64-vec-ref data (fx+ k 3)))))
+
+  ;; Infinity scale of stationarity, with the dual norm supplied by the caller.
+  (def- gradient-scale ((q QP) (x f64-vec) (i i64) (s f64)) -> f64
+    (if (fx= i (qp-ng q)) s
+      (let ((v (gradient q x i)))
+        (if (num/finite? v) (gradient-scale q x (fx+ i 1) (num/max-f s (num/abs v))) (f64/ 1.0 0.0)))))
+
+  ;; Uses scaled slack and multipliers separately to avoid overflow in their product.
+  (def- kkt-bounds ((q QP) (x f64-vec) (y f64-vec) (ps f64) (ds f64) (i i64) (err f64)) -> f64
+    (if (fx= i (qp-nr q)) err
+      (let* ((v (f64/ (violation q i x) ps)) (mu (f64/ (f64-vec-ref y i) ds)) (com (f64* v mu)))
+        (if (not (and (num/finite? v) (num/finite? com))) (f64/ 1.0 0.0)
+          (kkt-bounds q x y ps ds (fx+ i 1) (num/max-f err (num/max-f v (num/max-f (f64- 0.0 mu) (num/abs com)))))))))
+
+  ;; Checks stationarity against the published prices and generator duals on the same relative scale.
+  (def- stationarity ((q QP) (ids i64-vec) (x f64-vec) (y f64-vec) (lmp f64-vec) (ds f64) (i i64) (err f64)) -> f64
+    (if (fx= i (qp-ng q)) err
+      (let* ((j (fx+ i 1)) (grad (f64/ (gradient q x i) ds))
+             (price0 (f64/ (f64-vec-ref lmp (i64-vec-ref ids i)) ds))
+             (upper (f64/ (f64-vec-ref y j) ds)) (lower (f64/ (f64-vec-ref y (fx+ j (qp-ng q))) ds))
+             (v (f64+ (f64- grad price0) (f64- upper lower))))
+        (if (num/finite? v) (stationarity q ids x y lmp ds (fx+ i 1) (num/max-f err (num/abs v))) (f64/ 1.0 0.0)))))
+
+  ;; Restores original economic units and certifies relative KKT feasibility, complementarity and stationarity.
+  (def- finish ((q QP) (ids i64-vec) (h f64-vec) (f0 f64-vec) (n i64) (x f64-vec) (normalized f64-vec)) -> (r/Result PowerOPF str)
+    (let* ((f (dispatch-flow h ids x f0 n 0 (f64-vec-make (len f0) 0.0)))
+           (s (qp-scale q)) ((y f64-vec) (f64-vec-scale normalized s))
+           ((lmp f64-vec) (f64-vec-scale (prices h normalized n (len f0) (fx+ 1 (fx* 2 (qp-ng q))) 0 (f64-vec-make n 0.0)) s))
+           (cost (objective (qp-costs q) x 0 0.0)) (ps (rhs-scale q 0 1.0))
+           (ds (gradient-scale q x 0 (num/max-f 1.0 (num/max-abs y)))))
+      (if (not (and (num/finite? ds) (num/finite? cost) (num/finite-vector? y) (num/finite-vector? f) (num/finite-vector? lmp)))
+        (r/Err "power: nonfinite OPF result")
+        (let ((err (stationarity q ids x y lmp ds 0 (kkt-bounds q x y ps ds 1 (num/abs (f64/ (violation q 0 x) ps))))))
+          (if (f64< err 1e-11) (r/Ok (make-poweropf x f lmp y cost err))
+            (r/Err "power: DC-OPF failed the KKT certificate"))))))
+
+  ;; Uses the same DC conventions for both the phase-shift/load offsets and generator sensitivities.
+  (def- optimize-grid ((g Network) (load f64-vec) (ids i64-vec) (data f64-vec) (br f64-vec) (limit i64) (steps i64))
+    -> (r/Result PowerOPF str)
+    (let* ((n (network-n g)) (ng (len ids)) (nr (fx+ 1 (fx* 2 (fx+ ng (len (network-f g))))))
+           (demand (sum-from load 0 0.0)))
+      (if (not (capacity? data 0 demand 0.0 0.0)) (r/Err "power: infeasible aggregate OPF capacity")
+        (match (solve-pf g (f64-vec-scale load -1.0) limit)
+          ((r/Err why) (r/Err why))
+          ((r/Ok base)
+           (match (ptdf g limit)
+             ((r/Err why) (r/Err why))
+             ((r/Ok h)
+              (let* ((f0 (powerdc-flows base))
+                     (a (qp-matrix ids data br h f0 demand n 0 0 nr (f64-vec-make (fx* nr (fx+ ng 1)) 0.0)))
+                     (s (cost-scale data 0 0.0)) (di (inverse-h data s 0 (f64-vec-make ng 0.0)))
+                     (q (make-qp ng nr a di data s limit steps)))
+                (if (not (and (num/finite-vector? a) (num/finite-vector? di))) (r/Err "power: nonfinite OPF coefficients")
+                  (match (optimize q demand)
+                    ((r/Err why) (r/Err why))
+                    ((r/Ok p) (finish q ids h f0 n (car p) (cdr p)))))))))))))
+
+  ;; Minimizes a strictly convex quadratic generation cost subject to DC balance and two-sided bounds.
+  (def (power-dc-opf a b d) ((load f64-vec) (slack int) (ends (vec a)) (branches f64-vec) (gen (vec b))
+                            (cost f64-vec) (steps int) (limits d)) -> (r/Result PowerOPF str)
+    (match (c/power-budget limits)
+      ((r/Err why) (r/Err why))
+      ((r/Ok cap)
+       (let* ((n (len load)) (ng (len gen)) (m (fx/ (len ends) 2)) (lim (at cap 0)))
+         (if (and (fixnump slack) (fixnump steps) (fx>= steps 1) (fx<= steps 4096) (fx<= steps (at cap 4))
+                  (valid? n slack ends branches -1 cap) (fx>= ng 1) (fx<= ng 256) (fx<= ng (at cap 3))
+                  (fx<= (fx* n m) lim) (fx<= (fx* ng (fx+ ng 1)) lim) (fx<= (fx* 5 ng) lim)
+                  (fx<= (fx* (fx+ 1 (fx* 2 (fx+ ng m))) (fx+ ng 1)) lim)
+                  (fx= (len cost) (fx* 5 ng)) (num/finite-vector? load) (num/finite-vector? cost)
+                  (gen-valid? gen cost n 0))
+           (optimize-grid (network n slack ends branches -1) load (gen-buses gen 0 (i64-vec-make ng 0)) cost branches lim steps)
+           (r/Err "power: invalid DC-OPF case or budget")))))))
