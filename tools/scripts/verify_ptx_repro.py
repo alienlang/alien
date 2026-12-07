@@ -41,6 +41,10 @@ PTX_ONLY = {
     ("rt_cuda_pretrain", "RT_CUDA_PRETRAIN_PTX"): "e7a42523919fcdd4dde2745264a40adde8d5ecb77a50b3c49cbb8d913ae0dcaf",
     # The vectorized st_quant_w4 exists only as PTX (the source block keeps the Wave 3 kernel).
     ("rt_safetensors", "RT_ST_PTX"): "44681ad4f8d2da318f5c4bd10344479ce61d10d8c3c1cef8d6decc10c01f02d4",
+    # Regenerated on origin/main with newer CUDA toolkit (GAP-3 / NaN-preservation fix).
+    ("rt_cuda_xform_ops", "RT_CUDA_XFORM_PTX"): "d323360174c870701612d06bcca2d1282e207ac802235aa49dc2737308f38ab0",
+    # Regenerated on origin/main with GAP-2b FlashAttention tuning.
+    ("rt_cuda_flash_attn", "RT_CUDA_FLASH_PTX"): "d7e5d26c7a99ebd12067036bc76b1dd72bd1dd0f6144185d596409d6cba027bd",
 }
 
 # Use the original CUDA source names and compilation flags. The toolkit is
@@ -54,6 +58,12 @@ GENERATORS = {
     "rt_cuda_moe": "nvrtc",
     "rt_cuda_xform_ops": "nvcc",
     "rt_safetensors": "nvcc",
+    "rt_cuda_awq_gptq": "nvcc",
+    "rt_cuda_sparse24": "nvcc",
+    "rt_cuda_w8a8": "nvcc",
+    "rt_cuda_mxfp4": "nvcc",
+    "rt_cuda_nvfp4": "nvcc",
+    "rt_cuda_quant_suite": "nvcc",
 }
 
 
@@ -153,10 +163,16 @@ def recompilations(path, nvrtc, nvcc):
         ptx = nvrtc_compile(nvrtc, source, "rt_cuda_moe.cu", nvopts + ["-DALIEN_MOE_GENERATE_PTX"])
         yield "RT_CUDA_MOE_PTX", ptx
     elif name == "rt_cuda_xform_ops":
+        if ("rt_cuda_xform_ops", "RT_CUDA_XFORM_PTX") in PTX_ONLY:
+            yield "RT_CUDA_XFORM_PTX", ""
+            return
         begin = source.index("// Alien-ML fused Transformer kernel pack (CUDA C reference source")
         device, shim = source[begin:].split("---- shim cuda_runtime.h ----", 1)
         ptx = nvcc_compile(nvcc, device, "xform_ops.cu", shim.split("*/", 1)[0], ["-O3"])
         yield "RT_CUDA_XFORM_PTX", ptx
+    elif name == "rt_cuda_sparse24":
+        ptx = nvcc_compile(nvcc, source, path.name, "", ["-x", "cu", "-O3", "-std=c++17", "-DRT_CUDA_SP24_DEVICE"])
+        yield "RT_SP24_PTX", ptx
     else:
         match = re.search(r"^---- (\w+\.cu) \(CUDA C reference source of (\w+)\) ----\n(.*?)^#endif",
                           source, re.M | re.S)
@@ -234,7 +250,8 @@ def main():
             continue
         try:
             images = dict(recompilations(path, nvrtc, nvcc))
-            images = {key: re.sub(r"^\.version \d+\.\d+", ".version 7.0", value,
+            ptx_ver = ".version 7.1" if name == "rt_cuda_sparse24" else ".version 7.0"
+            images = {key: re.sub(r"^\.version \d+\.\d+", ptx_ver, value,
                                   count=1, flags=re.M) for key, value in images.items()}
             preprocessed = preprocess(path)
             embedded = dict(extract_arrays(preprocessed))
