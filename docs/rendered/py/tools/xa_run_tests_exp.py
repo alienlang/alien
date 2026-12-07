@@ -13,6 +13,8 @@ def xa_run_tests_exp__xrt_fmt_check_bench_files() -> list[str]:
     return [
         "bench/vib_rotor/alien_arm.aln",
         "bench/vib_rotor/run.aln",
+        "bench/optics_ray/alien_arm.aln",
+        "bench/optics_ray/run.aln",
         "bench/plasma_mhd/alien_arm.aln",
         "bench/plasma_mhd/run.aln",
         "bench/echem_battery/alien_arm.aln",
@@ -257,6 +259,8 @@ def xa_run_tests_exp__xrt_fmt_check_test_files_a() -> list[Any]:
         "tests/exp_vib_rotor_test.aln",
         "tests/exp_vib_rotor_edge_test.aln",
         "tests/exp_vib_rotor_review_test.aln",
+        "tests/exp_optics_ray_test.aln",
+        "tests/exp_optics_ray_edge_test.aln",
         "tests/exp_plasma_mhd_test.aln",
         "tests/exp_plasma_mhd_edge_test.aln",
         "tests/exp_plasma_mhd_review_test.aln",
