@@ -1,0 +1,218 @@
+;;; tests/ml/m13_bp_bug25_recsys_test.aln -- BP-Bug25 ML/RecSys regressions (each gate fails on pre-fix code):
+;;;   1. ext/ml/alien_ml_rt_lib.c: alien_ml_ffi_write, alien_ml_ffi_upload_direct and alien_ml_ffi_upload_multi_into
+;;;      rewrote CPU weights in place without retiring their CPU_WPACK snapshots, so in-process GEMMs kept
+;;;      returning products of the old weights (driver case ffi-write-wpack).
+;;;   2. ext/ml/rt_gemm.h: weight packs matched their scale tensor by host pointer only. A q4_g32 pack bakes its
+;;;      scales in, so freeing the scales and uploading new ones into the recycled host block made QGEMM reuse the
+;;;      pack with the old scales (daemon gate 2 and driver case wpack-scale-aba).
+;;;   3. ext/ml/alien_ml_dlpack.c: alien_ml_dlpack_plan_run_ptrs (and wrap_cuda / rebind_cuda) accepted buffers not
+;;;      aligned to their element size, which from_dlpack refuses, and ran typed CPU kernels through them
+;;;      (UBSan: load of misaligned address; driver case dlpack-align).
+;;;   Investigated and refuted: GCC 11 `#pragma GCC push_options / optimize("fp-contract=off") / pop_options` in
+;;;   ext/ml headers does not drop -ffp-contract=off for later headers. An -O3 -march=native alien-ml-rt built with
+;;;   and without those pragmas has identical per-function vfmadd* counts, and every remaining FMA comes from
+;;;   explicit _mm*_fmadd_* intrinsics or fmaf calls.
+;;;
+;;; Gate 1 builds tests/ml/fixtures/m13_bp_bug25_driver.c (gcc native, gcc scalar, ASan+UBSan portable and native);
+;;; gate 2 runs against the daemon named by ALIEN_ML_RT_BIN (else a freshly built one). BP_BUG25_GATE=1|2 picks one.
+;;;
+;;; Run from the repo root:
+;;;   build/alien -O1 --lib-dir lib --file tests/ml/m13_bp_bug25_recsys_test.aln --run main
+
+(import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
+(import sh :as sh)
+(import str :as s)
+
+;; Prints one line to stdout.
+(def- say ((msg str)) -> any !io
+  (print (cat msg "\n")))
+
+;; Raises with the failing invariant message.
+(def- check ((good bool) (msg str)) -> bool
+  (if good t (error (cat "ASSERT FAILED: " msg))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- legacy ((x (pair sym any))) -> any
+  (if (eq (car x) 'ok) (cdr x) (error (str (cdr x)))))
+
+;; Sends one V1 RPC command and returns its payload string.
+(def- rpc! ((sess rt/RtSession) (cmd str)) -> str (!io !net !try)
+  (str (legacy (rt/rt-rpc sess cmd))))
+
+;; Parses a strict integer payload or raises.
+(def- parse-i64! ((v str)) -> i64
+  (let ((n (s/parse-int-strict (s/trim v))))
+    (if (null n) (error (cat "expected integer, got: " v)) n)))
+
+;; Builds an f32-vec of n deterministic values ((i * mul) mod modulo - bias) * scale.
+(def- pattern-f32 ((n i64) (mul i64) (modulo i64) (bias i64) (scale f64)) -> f32-vec
+  (pattern-loop (f32-vec-make n 0.0) 0 n mul modulo bias scale))
+
+;; Fills v[i..n) with the deterministic pattern of pattern-f32.
+(def- pattern-loop ((v !f32-vec) (i i64) (n i64) (mul i64) (modulo i64) (bias i64) (scale f64)) -> f32-vec
+  (if (fx>= i n)
+    v
+    (pattern-loop (f32-vec-set v i (f64* (f64 (fx- (fxmod (fx* i mul) modulo) bias)) scale)) (fx+ i 1) n mul modulo
+                  bias scale)))
+
+;; Doubles every element of an f32-vec (exact in binary32).
+(def- double-f32 ((v f32-vec)) -> f32-vec
+  (double-loop (f32-vec-make (f32-vec-len v) 0.0) v 0))
+
+;; Writes 2 * src[i] into dst for every i.
+(def- double-loop ((dst !f32-vec) (src f32-vec) (i i64)) -> f32-vec
+  (if (fx>= i (f32-vec-len src))
+    dst
+    (double-loop (f32-vec-set dst i (f64* 2.0 (f32-vec-ref src i))) src (fx+ i 1))))
+
+;; Counts positions where two equal-length f32-vecs hold different values.
+(def- count-diff ((a f32-vec) (b f32-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (f32-vec-len a))
+    acc
+    (count-diff a b (fx+ i 1) (if (f64= (f32-vec-ref a i) (f32-vec-ref b i)) acc (fx+ acc 1)))))
+
+;; Returns the daemon's INFO active_handles count as a string ("-1" when unavailable).
+(def- active-handles ((sess rt/RtSession)) -> str (!io !net !try)
+  (let ((info (rt/rt-info sess)))
+    (if (eq (car info) 'ok) (str (map-get-or (cdr info) "active_handles" "-1")) "-1")))
+
+;; Runs QGEMM q4_g32 over x[4, 64] and (qw, sc) and returns the downloaded [4, 32] product.
+(def- qgemm! ((sess rt/RtSession) (x i64) (qw i64) (sc i64)) -> f32-vec (!io !fs !fs-ro !net !try)
+  (let* ((h (parse-i64! (rpc! sess (cat "QGEMM q4_g32 " (str x) " " (str qw) " " (str sc) " 4 32 64"))))
+         (y (legacy (rt/rt-download-f32 sess h))))
+    (rt/rt-free sess h)
+    y))
+
+;; Gate 2: a q4_g32 CPU_WPACK must not serve a QGEMM whose scale tensor replaced the freed one it baked in.
+(def- test-gate2-scale-aba ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((w (legacy (rt/rt-upload-f32 sess (pattern-f32 2048 37 17 8 0.25))))
+         (x (legacy (rt/rt-upload-f32 sess (pattern-f32 256 11 7 3 0.5))))
+         (qw (parse-i64! (rpc! sess (cat "QUANT_PACK_W q4_g32 " (str w) " 32 64 32"))))
+         (s1 (parse-i64! (rpc! sess (cat "QUANT_PACK_S q4_g32 " (str w) " 32 64 32"))))
+         (pk (rt/rt-rpc sess (cat "CPU_WPACK q4_g32 " (str qw) " " (str s1) " 32 64"))))
+    (if (eq (car pk) 'err)
+      (progn (say (cat "[SKIP] gate 2: CPU_WPACK q4_g32 unavailable on this daemon or CPU: " (str (cdr pk))))
+             (rt/rt-free sess s1) (rt/rt-free sess qw) (rt/rt-free sess w) (rt/rt-free sess x) t)
+      (let* ((pack (parse-i64! (str (cdr pk))))
+             (y1 (qgemm! sess x qw s1))
+             (sc (legacy (rt/rt-download-f32 sess s1)))
+             (_f (rt/rt-free sess s1))
+             (s2 (legacy (rt/rt-upload-f32 sess (double-f32 sc))))
+             (y2 (qgemm! sess x qw s2))
+             (codes (legacy (rt/rt-download-bytes sess qw)))
+             (qw2 (legacy (rt/rt-upload-bytes sess "u8" 1024 codes)))
+             (yref (qgemm! sess x qw2 s2))
+             (stale (fx- 128 (count-diff y2 y1 0 0))))
+        (check (fx> (count-diff yref y1 0 0) 0) "gate2 doubled scales must change the reference product")
+        (check (fx= (count-diff y2 yref 0 0) 0)
+               (cat "gate2 QGEMM reused a pack with freed scales: " (str stale) "/128 outputs equal the old product, y2[0]="
+                    (str (f32-vec-ref y2 0)) " reference=" (str (f32-vec-ref yref 0))))
+        (rt/rt-free sess pack) (rt/rt-free sess qw) (rt/rt-free sess qw2) (rt/rt-free sess s2)
+        (rt/rt-free sess w) (rt/rt-free sess x)
+        (check (equal (active-handles sess) "0") "gate2 leaked daemon handles")
+        (say "  [ok] gate 2: CPU_WPACK q4_g32 scale-slot ABA (stale baked-in scales)")
+        t))))
+
+;; Strict flags shared by every driver build.
+(def- strict-flags () -> (list str)
+  (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Iext/ml"))
+
+;; Flags of the sanitizer build, also used to probe for a capable compiler.
+(def- san-flags () -> (list str)
+  (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all" "-fno-omit-frame-pointer"))
+
+;; One driver build: its label, compiler (empty when skipped), flags and output binary.
+(struct Build (label str) (cc str) (opt (list str)) (exe str))
+
+;; Builds one compile job spec #(id argv env cwd timeout-secs) for sh/run-parallel.
+(def- job ((b Build)) -> any
+  (vec (build-label b)
+       (append (cons (build-cc b) (build-opt b))
+               (append (strict-flags)
+                       (list "tests/ml/fixtures/m13_bp_bug25_driver.c" "-o" (build-exe b) "-pthread" "-ldl" "-lm")))
+       nil nil 1800))
+
+;; Collects the compile jobs of the builds that have a compiler.
+(def- build-jobs ((bs (list Build)) (acc (list any))) -> (list any)
+  (cond
+    ((null bs) (reverse acc))
+    ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) acc))
+    (t (build-jobs (cdr bs) (cons (job (car bs)) acc)))))
+
+;; Prints each line of lines with the prefix.
+(def- relay-lines ((pfx str) (lines (list str))) -> bool !io
+  (if (null lines) t (progn (say (cat pfx (car lines))) (relay-lines pfx (cdr lines)))))
+
+;; Checks every compile job, relaying the stderr of failures; returns the number of failed builds.
+(def- check-builds ((results (list any)) (bad i64)) -> i64 !io
+  (if (null results)
+    bad
+    (let* ((r (car results))
+           (good (fx= (at r 1) 0)))
+      (say (cat (if good "  [ok] build " "  [FAIL] build ") (at r 0)))
+      (if good nil (relay-lines "    " (s/split-lines (at r 3))))
+      (check-builds (cdr results) (if good bad (fx+ bad 1))))))
+
+;; Runs one driver build over every case; returns 1 if any case failed, 0 when it passed or was skipped.
+(def- run-build ((b Build)) -> i64 (!io !fs-ro !exec)
+  (if (fx= (len (build-cc b)) 0)
+    (progn (say (cat "[SKIP] driver " (build-label b) ": compiler not found")) 0)
+    (let* ((env (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
+                      (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")))
+           (r (sh/exec-timeout 900 env (list (build-exe b)) ""))
+           (out (at r 1))
+           (good (and (fx= (at r 0) 0) (not (s/contains out "[FAIL]")) (s/contains out "M13_BP_BUG25_DRIVER_OK"))))
+      (relay-lines "    " (s/split-lines out))
+      (if good nil (relay-lines "    [stderr] " (s/split-lines (at r 2))))
+      (say (cat (if good "  [ok] driver " "  [FAIL] driver ") (build-label b) " (rc " (str (at r 0)) ")"))
+      (if good 0 1))))
+
+;; Runs every build in order and returns the number that failed.
+(def- run-builds ((bs (list Build)) (bad i64)) -> i64 (!io !fs-ro !exec)
+  (if (null bs) bad (run-builds (cdr bs) (fx+ bad (run-build (car bs))))))
+
+;; Returns the path of a program on PATH, or "" when it is absent.
+(def- tool ((name str)) -> str (!fs-ro !exec)
+  (let ((p (sh/which name))) (if (stringp p) (str p) "")))
+
+;; Gate 1: builds and runs the in-process driver (FFI write invalidation, scale ABA, DLPack alignment).
+(def- test-gate1-driver () -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_root (check (sh/file-p "tests/ml/fixtures/m13_bp_bug25_driver.c")
+                       "run from the repo root (tests/ml/fixtures/m13_bp_bug25_driver.c not found)"))
+         (gcc (tool "gcc"))
+         (_g (if (equal gcc "") (say "[SKIP] gcc driver builds: gcc not found") nil))
+         (tmp (sh/mktemp-dir "alien-m13-bp25"))
+         (san (rb/san-cc-for (san-flags) tmp))
+         (_s (if (equal san "") (say "[SKIP] ASan+UBSan driver: sanitizer-capable compiler not found") nil))
+         (bs (list (make-build "gcc -O2 -march=native" gcc (list "-O2" "-march=native") (sh/path-join tmp "bp25_native"))
+                   (make-build "gcc -O2 scalar" gcc (list "-O2" "-mno-avx512f" "-mno-avx2") (sh/path-join tmp "bp25_scalar"))
+                   (make-build "ASan+UBSan" san (san-flags) (sh/path-join tmp "bp25_san"))
+                   (make-build "ASan+UBSan -march=native" san (append (san-flags) (list "-march=native"))
+                               (sh/path-join tmp "bp25_san_native"))))
+         (jobs (build-jobs bs nil))
+         (_j (check (not (null jobs)) "a C11 compiler (gcc or a sanitizer-capable cc) is required"))
+         (build-bad (check-builds (sh/run-parallel 4 jobs) 0))
+         (_b (check (fx= build-bad 0) (cat (str build-bad) " driver build(s) failed; artifacts kept in " tmp)))
+         (bad (run-builds bs 0)))
+    (check (fx= bad 0) (cat (str bad) " driver build(s) reported failures; artifacts kept in " tmp))
+    (sh/rm-rf tmp)
+    (say "  [ok] gate 1: in-process FFI write CPU_WPACK invalidation, scale ABA and DLPack alignment")
+    t))
+
+;; Test entrypoint running both BP-Bug25 regression gates.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (say "Running m13_bp_bug25_recsys_test...")
+  (let* ((only (sh/getenv-or "BP_BUG25_GATE" ""))
+         (run-all (fx= (len only) 0)))
+    (if (or run-all (equal only "1")) (test-gate1-driver) t)
+    (if (or run-all (equal only "2"))
+      (let* ((rt-bin0 (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+             ((rt-bin str) (if (fx> (len rt-bin0) 0) rt-bin0 (legacy (rt/rt-build-daemon "." nil))))
+             (sess (legacy (rt/rt-start rt-bin "cpu"))))
+        (test-gate2-scale-aba sess)
+        (rt/rt-stop sess)
+        t)
+      t)
+    (say "[PASS] m13_bp_bug25_recsys_test")
+    0))
