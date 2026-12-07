@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 231 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 233 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3098,7 +3098,28 @@ export function xaBeWasmRetguard(attrs: unknown): unknown {
   return xaBeA64RetguardCode(attrs);
 }
 
-/** Lower tailcall / tailcall.u: wasm `return_call` when result types match, else call + return. */
+/** Tail call f: `return_call`, or `call` + `return` under --wasm-no-tail-call (hosts without the tail-call proposal). */
+export function xaBeWasmRcall(f: unknown, mc: unknown, acc: unknown): unknown {
+  if (al_truthy(xaBeWasmO(mc, "no-tail-call"))) {
+    return xaObjWasmReturn(xaObjWasmCall(f, acc));
+  } else {
+    return xaObjWasmReturnCall(f, acc);
+  }
+}
+
+/** Tail call through the closure table at type ty: `return_call_indirect`, or `call_indirect` + `return`. */
+export function xaBeWasmRicall(ty: unknown, mc: unknown, acc: unknown): unknown {
+  if (al_truthy(xaBeWasmO(mc, "no-tail-call"))) {
+    return xaObjWasmReturn(xaObjWasmCallIndirect(ty, acc));
+  } else {
+    return xaObjWasmReturnCallIndirect(ty, acc);
+  }
+}
+
+/**
+ * Lower tailcall / tailcall.u: wasm `return_call` (call + return under --wasm-no-tail-call) when result types
+ * match, else call + return.
+ */
 export function xaBeWasmEmitTailcall(tm: unknown, fx: unknown, mc: unknown, acc: unknown): unknown {
   const args = xaAirTermArgs(tm);
   const nm = xaAirVCalleeName(args);
@@ -3113,7 +3134,7 @@ export function xaBeWasmEmitTailcall(tm: unknown, fx: unknown, mc: unknown, acc:
   const tg = xaBeWasmRetguard(xaAirTermAttrs(tm));
   if ((al_truthy(same) && (tg === null) && (!(al_truthy(xaBeWasmVariadicP(nm, mc)))))) {
     const r = xaBeWasmOps(tail(args), xaBeWasmInfoPvts(info), fx, mc, acc);
-    return cons(xaObjWasmReturnCall(nth(0n, info), xaBeWasmEpi(fx, tail(r), head(r))), tail(r));
+    return cons(xaBeWasmRcall(nth(0n, info), tail(r), xaBeWasmEpi(fx, tail(r), head(r))), tail(r));
   } else {
     const cr = xaBeWasmEmitCallCore(nm, tail(args), fx, mc, acc);
     return cons(
@@ -3173,7 +3194,7 @@ export function xaBeWasmEmitTailcallClo(tm: unknown, fx: unknown, mc: unknown, a
   );
   const r2 = xaBeWasmCloCallee(head(args), argc, tailP, fx, tail(r1), head(r1));
   if (al_truthy(tailP)) {
-    return cons(xaObjWasmReturnCallIndirect(xaBeWasmCloType(), xaBeWasmEpi(fx, tail(r2), head(r2))), tail(r2));
+    return cons(xaBeWasmRicall(xaBeWasmCloType(), tail(r2), xaBeWasmEpi(fx, tail(r2), head(r2))), tail(r2));
   } else {
     return cons(
       xaBeWasmGuardRet(tg, 126n, fx, tail(r2), xaObjWasmCallIndirect(xaBeWasmCloType(), head(r2))),
@@ -3918,7 +3939,7 @@ export function xaBeWasmAllocPro(nm: unknown, mc: unknown, acc: unknown): unknow
     const __th_2 = xaObjWasmGlobalGet(xaBeWasmGGcStress(), __th_1);
     const __th_3 = xaObjWasmIf(64n, __th_2);
     const __th_4 = xaObjWasmLocalGet(0n, __th_3);
-    const __th_5 = xaObjWasmReturnCall(xaBeWasmFidx("rt_alloc_slow", mc), __th_4);
+    const __th_5 = xaBeWasmRcall(xaBeWasmFidx("rt_alloc_slow", mc), mc, __th_4);
     return xaObjWasmEnd(__th_5);
   } else if (al_equal(nm, "rt_b_cons")) {
     const __th_1 = acc;
@@ -3926,7 +3947,7 @@ export function xaBeWasmAllocPro(nm: unknown, mc: unknown, acc: unknown): unknow
     const __th_3 = xaObjWasmIf(64n, __th_2);
     const __th_4 = xaObjWasmLocalGet(0n, __th_3);
     const __th_5 = xaObjWasmLocalGet(1n, __th_4);
-    const __th_6 = xaObjWasmReturnCall(xaBeWasmFidx("rt_cons_slow", mc), __th_5);
+    const __th_6 = xaBeWasmRcall(xaBeWasmFidx("rt_cons_slow", mc), mc, __th_5);
     return xaObjWasmEnd(__th_6);
   } else if (al_equal(nm, "rt_alloc_slow")) {
     const __th_1 = acc;
@@ -4125,11 +4146,11 @@ export function xaBeWasmNsSplit(ins: unknown, nm: unknown, bi: unknown, i: unkno
   const hi = (al_str(nm) + "%hi");
   const ty = [sym("imm-type"), "i64"];
   const base = nth(1n, args);
+  const vt0 = (al_truthy(imm) ? vt : xaBeWasmMput(tmp, [tmp, "i64", null], vt));
   const vt1 = (() => {
-    const __th_1 = vt;
-    const __th_2 = xaBeWasmMput(tmp, [tmp, "i64", null], __th_1);
-    const __th_3 = xaBeWasmMput(lo, [lo, "i64", null], __th_2);
-    return xaBeWasmMput(hi, [hi, "i64", null], __th_3);
+    const __th_1 = vt0;
+    const __th_2 = xaBeWasmMput(lo, [lo, "i64", null], __th_1);
+    return xaBeWasmMput(hi, [hi, "i64", null], __th_2);
   })();
   return cons(
     (

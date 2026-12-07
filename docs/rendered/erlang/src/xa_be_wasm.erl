@@ -253,7 +253,7 @@ xa_be_wasm_asm_step(Form) ->
             A = al_cdr(Form),
             xa_be_wasm_str_case(
                 H,
-                [("lget")([al_cons('xa-obj-wasm-local-get', A)]), ("lset")([al_cons('xa-obj-wasm-local-set', A)]), ("ltee")([al_cons('xa-obj-wasm-local-tee', A)]), ("gget")([al_cons('xa-obj-wasm-global-get', A)]), ("gset")([al_cons('xa-obj-wasm-global-set', A)]), ("i32")([al_cons('xa-obj-wasm-i32-const', A)]), ("i64")([al_cons('xa-obj-wasm-i64-const', A)]), ("f64b")([al_cons('xa-obj-wasm-f64-const-bits', A)]), ("op")([al_cons('xa-obj-wasm-op', A)]), ("mem")([al_cons('xa-obj-wasm-mem', A)]), ("call")([al_cons('xa-obj-wasm-call', A)]), ("call-fn")([['xa-obj-wasm-call', ['xa-be-wasm-fidx', al_car(A), al_car(al_cdr(A))]]]), ("rcall")([al_cons('xa-obj-wasm-return-call', A)]), ("icall")([al_cons('xa-obj-wasm-call-indirect', A)]), ("ricall")([al_cons('xa-obj-wasm-return-call-indirect', A)]), ("if")([al_cons('xa-obj-wasm-if', A)]), ("else")([['xa-obj-wasm-else']]), ("end")([['xa-obj-wasm-end']]), ("br")([al_cons('xa-obj-wasm-br', A)]), ("drop")([['xa-obj-wasm-drop']]), ("ret")([['xa-obj-wasm-return']]), ("unreach")([['xa-obj-wasm-unreachable']]), ("select")([['xa-obj-wasm-select']]), ("try")([al_cons('xa-obj-wasm-try', A)]), ("catch")([al_cons('xa-obj-wasm-catch', A)]), ("catch-all")([['xa-obj-wasm-catch-all']]), ("rethrow")([al_cons('xa-obj-wasm-rethrow', A)]), ("throw")([al_cons('xa-obj-wasm-throw', A)]), ("mcopy")([['xa-obj-wasm-memory-copy']]), ("mfill")([['xa-obj-wasm-memory-fill']]), ("msize")([['xa-obj-wasm-memory-size']]), ("mgrow")([['xa-obj-wasm-memory-grow']]), ("trap-if")([
+                [("lget")([al_cons('xa-obj-wasm-local-get', A)]), ("lset")([al_cons('xa-obj-wasm-local-set', A)]), ("ltee")([al_cons('xa-obj-wasm-local-tee', A)]), ("gget")([al_cons('xa-obj-wasm-global-get', A)]), ("gset")([al_cons('xa-obj-wasm-global-set', A)]), ("i32")([al_cons('xa-obj-wasm-i32-const', A)]), ("i64")([al_cons('xa-obj-wasm-i64-const', A)]), ("f64b")([al_cons('xa-obj-wasm-f64-const-bits', A)]), ("op")([al_cons('xa-obj-wasm-op', A)]), ("mem")([al_cons('xa-obj-wasm-mem', A)]), ("call")([al_cons('xa-obj-wasm-call', A)]), ("call-fn")([['xa-obj-wasm-call', ['xa-be-wasm-fidx', al_car(A), al_car(al_cdr(A))]]]), ("rcall")([al_cons('xa-be-wasm-rcall', A)]), ("icall")([al_cons('xa-obj-wasm-call-indirect', A)]), ("ricall")([al_cons('xa-be-wasm-ricall', A)]), ("if")([al_cons('xa-obj-wasm-if', A)]), ("else")([['xa-obj-wasm-else']]), ("end")([['xa-obj-wasm-end']]), ("br")([al_cons('xa-obj-wasm-br', A)]), ("drop")([['xa-obj-wasm-drop']]), ("ret")([['xa-obj-wasm-return']]), ("unreach")([['xa-obj-wasm-unreachable']]), ("select")([['xa-obj-wasm-select']]), ("try")([al_cons('xa-obj-wasm-try', A)]), ("catch")([al_cons('xa-obj-wasm-catch', A)]), ("catch-all")([['xa-obj-wasm-catch-all']]), ("rethrow")([al_cons('xa-obj-wasm-rethrow', A)]), ("throw")([al_cons('xa-obj-wasm-throw', A)]), ("mcopy")([['xa-obj-wasm-memory-copy']]), ("mfill")([['xa-obj-wasm-memory-fill']]), ("msize")([['xa-obj-wasm-memory-size']]), ("mgrow")([['xa-obj-wasm-memory-grow']]), ("trap-if")([
                     ['xa-obj-wasm-if', 64],
                     ['xa-obj-wasm-call', ['xa-be-wasm-fidx', al_car(A), al_car(al_cdr(A))]],
                     ['xa-obj-wasm-unreachable'],
@@ -1950,7 +1950,7 @@ xa_be_wasm_stub_body(Nm, Mc) ->
             [126],
             xa_be_wasm_asm(
                 nil,
-                [lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", Mc), lget(0), lget(2), op(167), lget(1), op(167), xa_be_wasm_load_clo_index(0, al_put(#{}, "ta", 3), Mc), ricall(xa_be_wasm_clo_type())]
+                [lget(0), i64(7), op(131), i64(4), op(82), trap_if("rt_err_notfn", Mc), lget(0), lget(2), op(167), lget(1), op(167), xa_be_wasm_load_clo_index(0, al_put(#{}, "ta", 3), Mc), ricall(xa_be_wasm_clo_type(), Mc)]
             )
         ]), ("rt_call_clo_vec")(xa_be_wasm_call_vector_body(Mc)), (("rt_sha256_blocks_shani")("rt_sb_longjmp", "rt_jit_invoke_tramp", "rt_lib_run_init_on_tc"))([nil, xa_obj_wasm_unreachable(nil)]), ("rt_crc32c_hw")([nil, xa_obj_wasm_i64_const(0, nil)]), ("rt_clone_thread")([nil, xa_obj_wasm_i64_const(-38, nil)]), ("rt_wasm_memory_size")([[126], xa_be_wasm_asm(nil, [msize(), op(173), ltee(0), xa_be_wasm_sync_memlim(), lget(0)])]), ("rt_wasm_memory_grow")([
             [127],
@@ -2077,12 +2077,18 @@ xa_be_wasm_pro0_body(Ng, Mc) ->
 xa_be_wasm_compact_stub_body(Nm, Mc) ->
     xa_be_wasm_str_case(
         Nm,
-        [("__wasm_ld64")(xa_be_wasm_ld64_k_body(0, Mc)), ("__wasm_ld64_o")([nil, xa_be_wasm_asm(nil, [lget(0), lget(1), op(124), rcall(xa_be_wasm_fidx("__wasm_ld64", Mc))])]), ("__wasm_ld64_m5")(xa_be_wasm_ld64_k_body(-5, Mc)), ("__wasm_ld64_3")(xa_be_wasm_ld64_k_body(3, Mc)), ("__wasm_ld64_6")(xa_be_wasm_ld64_k_body(6, Mc)), ("__wasm_ld64_7")(xa_be_wasm_ld64_k_body(7, Mc)), ("__wasm_ld64_8")(xa_be_wasm_ld64_k_body(8, Mc)), ("__wasm_ld64_11")(xa_be_wasm_ld64_k_body(11, Mc)), ("__wasm_ld64_14")(xa_be_wasm_ld64_k_body(14, Mc)), ("__wasm_ld64_15")(xa_be_wasm_ld64_k_body(15, Mc)), ("__wasm_ld64_16")(xa_be_wasm_ld64_k_body(16, Mc)), ("__wasm_ld64_19")(xa_be_wasm_ld64_k_body(19, Mc)), ("__wasm_ld64_24")(xa_be_wasm_ld64_k_body(24, Mc)), ("__wasm_ld64_27")(xa_be_wasm_ld64_k_body(27, Mc)), ("__wasm_ld8")([nil, xa_be_wasm_asm(nil, [lget(0), call_fn("__wasm_chk1", Mc), mem(48, 0, 0)])]), ("__wasm_ld8_o")([nil, xa_be_wasm_asm(nil, [lget(0), lget(1), op(124), call_fn("__wasm_chk1", Mc), mem(48, 0, 0)])]), ("__wasm_st8")([nil, xa_be_wasm_asm(nil, [lget(0), call_fn("__wasm_chk1", Mc), lget(1), mem(60, 0, 0)])]), ("__wasm_st8_o")([
+        [("__wasm_ld64")(xa_be_wasm_ld64_k_body(0, Mc)), ("__wasm_ld64_o")([
+            nil,
+            xa_be_wasm_asm(nil, [lget(0), lget(1), op(124), rcall(xa_be_wasm_fidx("__wasm_ld64", Mc), Mc)])
+        ]), ("__wasm_ld64_m5")(xa_be_wasm_ld64_k_body(-5, Mc)), ("__wasm_ld64_3")(xa_be_wasm_ld64_k_body(3, Mc)), ("__wasm_ld64_6")(xa_be_wasm_ld64_k_body(6, Mc)), ("__wasm_ld64_7")(xa_be_wasm_ld64_k_body(7, Mc)), ("__wasm_ld64_8")(xa_be_wasm_ld64_k_body(8, Mc)), ("__wasm_ld64_11")(xa_be_wasm_ld64_k_body(11, Mc)), ("__wasm_ld64_14")(xa_be_wasm_ld64_k_body(14, Mc)), ("__wasm_ld64_15")(xa_be_wasm_ld64_k_body(15, Mc)), ("__wasm_ld64_16")(xa_be_wasm_ld64_k_body(16, Mc)), ("__wasm_ld64_19")(xa_be_wasm_ld64_k_body(19, Mc)), ("__wasm_ld64_24")(xa_be_wasm_ld64_k_body(24, Mc)), ("__wasm_ld64_27")(xa_be_wasm_ld64_k_body(27, Mc)), ("__wasm_ld8")([nil, xa_be_wasm_asm(nil, [lget(0), call_fn("__wasm_chk1", Mc), mem(48, 0, 0)])]), ("__wasm_ld8_o")([nil, xa_be_wasm_asm(nil, [lget(0), lget(1), op(124), call_fn("__wasm_chk1", Mc), mem(48, 0, 0)])]), ("__wasm_st8")([nil, xa_be_wasm_asm(nil, [lget(0), call_fn("__wasm_chk1", Mc), lget(1), mem(60, 0, 0)])]), ("__wasm_st8_o")([
             nil,
             xa_be_wasm_asm(nil, [lget(0), lget(1), op(124), call_fn("__wasm_chk1", Mc), lget(2), mem(60, 0, 0)])
         ]), ("__wasm_st64")(xa_be_wasm_st64_k_body(0, Mc)), ("__wasm_st64_o")([
             nil,
-            xa_be_wasm_asm(nil, [lget(0), lget(1), op(124), lget(2), rcall(xa_be_wasm_fidx("__wasm_st64", Mc))])
+            xa_be_wasm_asm(
+                nil,
+                [lget(0), lget(1), op(124), lget(2), rcall(xa_be_wasm_fidx("__wasm_st64", Mc), Mc)]
+            )
         ]), ("__wasm_st64_8")(xa_be_wasm_st64_k_body(8, Mc)), ("__wasm_st64_16")(xa_be_wasm_st64_k_body(16, Mc)), ("__wasm_st64_24")(xa_be_wasm_st64_k_body(24, Mc)), ("__wasm_st64_32")(xa_be_wasm_st64_k_body(32, Mc)), ("__wasm_chk1")(xa_be_wasm_chk_body(1, Mc)), ("__wasm_chk2")(xa_be_wasm_chk_body(2, Mc)), ("__wasm_chk4")(xa_be_wasm_chk_body(4, Mc)), ("__wasm_chk8")(xa_be_wasm_chk_body(8, Mc)), ("__wasm_chk16")(xa_be_wasm_chk_body(16, Mc)), ("__wasm_chk16_off")([
             nil,
             xa_be_wasm_asm(
@@ -2227,7 +2233,7 @@ xa_be_wasm_thunk_body(Nm, Mc) ->
             case ((not al_truthy(al_nth(4, Info))) andalso
                 (not (Rvt =:= nil orelse Rvt =:= [])) andalso
                 (Rvt =:= 126)) of
-                true -> xa_obj_wasm_return_call(al_nth(0, Info), A1);
+                true -> xa_be_wasm_rcall(al_nth(0, Info), Mc, A1);
                 false -> xa_be_wasm_thunk_ret(Rvt, xa_be_wasm_call_legacy(Info, xa_obj_wasm_call(al_nth(0, Info), A1)))
             end
     end.
@@ -2967,7 +2973,7 @@ xa_be_wasm_ffi_pvts(Ps, Acc) ->
     end.
 
 %% Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
-%% ("no-eh", "no-simd", "compact", "strip", "min-pages"); nil when unset, so the defaults stay byte-identical.
+%% ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages"); nil when unset (defaults byte-identical).
 xa_be_wasm_o(Mc, K) ->
     O = maps:get("wo", Mc, nil),
     case (O =:= nil orelse O =:= []) of
@@ -2978,7 +2984,9 @@ xa_be_wasm_o(Mc, K) ->
 %% Wrap a host helper body under the activation protocol of export-c wrappers: recover a trapped previous activation,
 %% save the state into the six locals from sv, run the reversed fragment body (leaving a bt-typed value) inside try,
 %% yield the reversed fragment dflt on the exit tag, and restore the state on every exit. Under --wasm-no-eh the body
-%% runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag.
+%% runs without try: an Alien error traps and the next host entry recovers through the in-wasm flag, but a host
+%% exception thrown out of an extern-c import leaves its import record, so the host must call alien_wasm_reset() at
+%% top level before reusing the instance (without catch_all that state looks like a legitimate reentrant call).
 xa_be_wasm_helper_guard(Sv, Bt, Body, Dflt, Mc) ->
     case al_truthy(xa_be_wasm_o(Mc, "no-eh")) of
         true ->

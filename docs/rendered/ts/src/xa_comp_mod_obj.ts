@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 135 fns, 0 structs | 11 effectful]
+// [Alien pure view (ts) | 136 fns, 0 structs | 12 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1440,6 +1440,20 @@ export function xaObjNoLoopVecFns(fns: unknown, acc: unknown): unknown {
   }
 }
 
+/**
+ * Test hook (`--call xa-obj-wasm-nosimd-check-cli -- IN.air`): compile every function of the AIR-L module in IN.air
+ * with the wasm32 backend under --wasm-no-simd, so an explicit SIMD op or a v128 value must fail closed.
+ */
+/** @caps (!io !fs-ro) */
+export function xaObjWasmNosimdCheckCli(): unknown {
+  const pr = xaAirParseMod(head(xaStdParseLisp(readFile(head(xaObjCliAfterDd(sysArgv()))))));
+  const m = (al_truthy(xaAirErrP(pr)) ? (() => { throw new Error(tail(pr)); })() : tail(pr));
+  const mc = mapPut(mapPut(mapPut(new Map(), "nogc", new Map()), "fns", new Map()), "wo", mapPut(new Map(), "no-simd", true));
+  xaBeWasmCompileFns(xaAirModFuncs(m), null, null, true, mc, null);
+  print("wasm32 --wasm-no-simd: compiled without SIMD");
+  return 0n;
+}
+
 /** Dispatch object backend emission by ISA in tail position so `prep` drops before serialization completes. */
 export function xaObjFinishIsa(prep: unknown, td: unknown, libP: unknown, pfx: unknown, minos: unknown, sdk: unknown, nurseryBytes: unknown): unknown {
   const isa = xaTgtIsa(td);
@@ -1601,8 +1615,9 @@ export function xaObjCliParse(av: unknown, opts: unknown): unknown {
 }
 
 /**
- * Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-compact,
- * --wasm-strip, --wasm-min-pages <1..4095>, and the --wasm-embedded preset (all four, minimal pages unless set).
+ * Parse one opt-in embedded wasm32 flag into the "wasm" option map: --wasm-no-eh, --wasm-no-simd, --wasm-no-tail-call,
+ * --wasm-compact, --wasm-strip, --wasm-min-pages <1..4095> (plain digits only), and the --wasm-embedded preset (all
+ * five, minimal pages unless set).
  */
 export function xaObjCliWasmOpt(a: unknown, rest: unknown, opts: unknown): unknown {
   const wo = (() => {
@@ -1617,7 +1632,7 @@ export function xaObjCliWasmOpt(a: unknown, rest: unknown, opts: unknown): unkno
   if (al_equal(k, "min-pages")) {
     const raw = ((rest === null) ? "" : head(rest));
     const n = (
-      ((al_len(raw) === 0n) || (al_len(raw) > 4n))
+      ((al_len(raw) === 0n) || (al_len(raw) > 4n) || (!(al_equal(stringFind(raw, ":", 0n), -1n))))
         ? null
         : xaParseUintUntil((raw + ":"), 0n, al_wrap((al_len(raw) + 1n)), 58n, 0n, null)
     );
@@ -1627,16 +1642,17 @@ export function xaObjCliWasmOpt(a: unknown, rest: unknown, opts: unknown): unkno
       return xaObjCliParse(tail(rest), mapPut(opts, "wasm", mapPut(wo, "min-pages", n)));
     }
   } else if (al_equal(k, "embedded")) {
-    return xaObjCliParse(rest, mapPut(opts, "wasm", mapPut(mapPut(mapPut(mapPut(mapPut(wo, "min-pages", (() => {
+    return xaObjCliParse(rest, mapPut(opts, "wasm", mapPut(mapPut(mapPut(mapPut(mapPut(mapPut(wo, "min-pages", (() => {
       const n = (wo.get("min-pages") ?? null);
       if ((n === null)) {
         return 1n;
       } else {
         return n;
       }
-    })()), "no-eh", true), "no-simd", true), "compact", true), "strip", true)));
+    })()), "no-eh", true), "no-simd", true), "no-tail-call", true), "compact", true), "strip", true)));
   } else if ((al_equal(k, "no-eh") ||
     al_equal(k, "no-simd") ||
+    al_equal(k, "no-tail-call") ||
     al_equal(k, "compact") ||
     al_equal(k, "strip"))) {
     return xaObjCliParse(rest, mapPut(opts, "wasm", mapPut(wo, k, true)));
