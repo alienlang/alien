@@ -71,7 +71,7 @@ LEAF int64_t cap_mint(byte *caps, size_t nc, const byte *objs, size_t no,
     if (slot >= (nc >> 5)) return -1;
     byte *p = caps + (uint64_t)slot * sizeof(Cap);
     int64_t epoch = obj_get_epoch(objs, no, id);
-    if (epoch < 0) return -1;
+    if (epoch <= 0) return -1;
     store64(p + FIELD(Cap, object), id);
     store64(p + FIELD(Cap, epoch), (uint64_t)epoch);
     store32(p + FIELD(Cap, rights), rights);
@@ -81,17 +81,19 @@ LEAF int64_t cap_mint(byte *caps, size_t nc, const byte *objs, size_t no,
     return 0;
 }
 
-/* Check the live bit, authoritative object epoch, and required rights. */
+/* Reject dead slots and non-positive epochs before the authoritative lookup.
+ * Check rights first so only the slot epoch needs to survive that call.
+ */
 LEAF int64_t cap_check(const byte *caps, size_t nc, const byte *objs, size_t no,
                        int64_t slot, uint64_t need) {
     if ((uint64_t)slot >= (nc >> 5)) return 0;
     const byte *p = caps + (uint64_t)slot * sizeof(Cap);
     if (!load16(p + FIELD(Cap, flags))) return 0;
-    uint64_t id = load64(p + FIELD(Cap, object));
     uint64_t epoch = load64(p + FIELD(Cap, epoch));
-    int64_t current = obj_get_epoch(objs, no, id);
-    uint64_t rights = load32(p + FIELD(Cap, rights));
-    return epoch == (uint64_t)current && (rights & need) == need;
+    if (epoch == 0 || epoch > (uint64_t)INT64_MAX ||
+        (load32(p + FIELD(Cap, rights)) & need) != need) return 0;
+    uint64_t id = load64(p + FIELD(Cap, object));
+    return epoch == (uint64_t)obj_get_epoch(objs, no, id);
 }
 
 /* Clear the live bit and saturating-increment the epoch of the specified slot. */
@@ -104,15 +106,15 @@ LEAF int64_t cap_revoke_slot(byte *caps, size_t nc, int64_t slot) {
     return 0;
 }
 
-/* Push a descriptor with checked bounds and the same full-ring sentinels. */
+/* Use the same wrapping 32-bit cursor distance and full-ring sentinel as Alien-S. */
 LEAF int64_t ipc_ring_push(byte *ring, size_t n, uint64_t frame, uint64_t src,
                            uint64_t dst, uint64_t len) {
     if (n < sizeof(RingHdr)) return -1;
-    uint64_t head = load32(ring + FIELD(RingHdr, head));
-    uint64_t tail = load32(ring + FIELD(RingHdr, tail));
-    uint64_t mask = load32(ring + FIELD(RingHdr, mask));
-    if ((int64_t)tail - (int64_t)head >= (int64_t)(mask + 1)) return -2;
-    uint64_t off = sizeof(RingHdr) + (tail & mask) * sizeof(Desc);
+    uint32_t head = load32(ring + FIELD(RingHdr, head));
+    uint32_t tail = load32(ring + FIELD(RingHdr, tail));
+    uint32_t mask = load32(ring + FIELD(RingHdr, mask));
+    if ((uint32_t)(tail - head) > mask) return -2;
+    uint64_t off = sizeof(RingHdr) + (uint64_t)(tail & mask) * sizeof(Desc);
     if (!fits(n, off, sizeof(Desc))) return -3;
     byte *p = ring + off;
     store64(p + FIELD(Desc, frame), frame);
@@ -120,21 +122,22 @@ LEAF int64_t ipc_ring_push(byte *ring, size_t n, uint64_t frame, uint64_t src,
     store32(p + FIELD(Desc, dst), dst);
     store32(p + FIELD(Desc, cap), 0);
     store32(p + FIELD(Desc, len), len);
-    store32(ring + FIELD(RingHdr, tail), tail + 1);
+    store32(ring + FIELD(RingHdr, tail), (uint32_t)(tail + 1));
     return 0;
 }
 
-/* Pop the frame token, leaving the other descriptor fields untouched. */
+/* Reject empty or corrupt cursor distances without touching descriptor fields. */
 LEAF int64_t ipc_ring_pop(byte *ring, size_t n) {
     if (n < sizeof(RingHdr)) return -1;
-    uint64_t head = load32(ring + FIELD(RingHdr, head));
-    uint64_t tail = load32(ring + FIELD(RingHdr, tail));
-    uint64_t mask = load32(ring + FIELD(RingHdr, mask));
-    if (head == tail) return -1;
-    uint64_t off = sizeof(RingHdr) + (head & mask) * sizeof(Desc);
+    uint32_t head = load32(ring + FIELD(RingHdr, head));
+    uint32_t tail = load32(ring + FIELD(RingHdr, tail));
+    uint32_t mask = load32(ring + FIELD(RingHdr, mask));
+    uint32_t used = tail - head;
+    if (used == 0 || (uint64_t)used > (uint64_t)mask + 1) return -1;
+    uint64_t off = sizeof(RingHdr) + (uint64_t)(head & mask) * sizeof(Desc);
     if (!fits(n, off, sizeof(Desc))) return -3;
     uint64_t frame = load64(ring + off + FIELD(Desc, frame));
-    store32(ring + FIELD(RingHdr, head), head + 1);
+    store32(ring + FIELD(RingHdr, head), (uint32_t)(head + 1));
     return (int64_t)frame;
 }
 
@@ -285,7 +288,7 @@ static int same(const char *s, const char *literal) {
     return 0;
 }
 
-/* Reject non-decimal counts and counts that could overflow the ring cursors. */
+/* Match the primitive count limit in Alien-S; Linux context modes use a smaller limit. */
 static int64_t count(const char *s, int mode) {
     if (!*s) return -1;
     int64_t value = 0;
