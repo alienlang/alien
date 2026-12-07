@@ -2452,6 +2452,7 @@ def xrt_fmt_check_test_files():
     return [
         "tests/exp_prox_opt_test.aln",
         "tests/exp_prox_opt_edge_test.aln",
+        "tests/compiler/p10_phi_clo_sroa_test.aln",
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
@@ -2857,7 +2858,14 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
         xrt_mk_job(sym("temp-cmd"), "air-m5a-selftest", "", [repo, need_cd, "air-m5a", xrt_aln_script(repo, "tests/run_air_m5a_selftest.aln", None), env_s]),
         xrt_mk_job(sym("temp-cmd"), "air-m5b-selftest", "", [repo, need_cd, "air-m5b", xrt_aln_script(repo, "tests/run_air_m5b_selftest.aln", None), env_m5b]),
         xrt_mk_job(sym("temp-cmd"), "air-m6-features", "", [repo, need_cd, "air-m6f", xrt_aln_script(repo, "tests/air_m6_features_test.aln", None), env_s]),
-        xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", [repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s])
+        xrt_mk_job(sym("temp-cmd"), "air-m6-selfhost", "", [repo, need_cd, "air-m6s", xrt_aln_script(repo, "tests/air_m6_selfhost.aln", None), env_s]),
+        xrt_mk_job(sym("temp-cmd"), "p10-phi-clo-sroa", "", [
+            repo,
+            need_cd,
+            "p10pcs",
+            xrt_aln_script(repo, "tests/compiler/p10_phi_clo_sroa_test.aln", None),
+            env_s
+        ])
     ]
 
 # Build Wave 1 exp-* jobs (first half) to stay under the 150-LOC function cap.
