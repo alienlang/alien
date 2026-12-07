@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 66 fns, 0 structs | 23 effectful]
+// [Alien pure view (rust) | 69 fns, 0 structs | 23 effectful]
 // effects: spawn=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -638,7 +638,7 @@ fn xav_air_mir_pos_group_03() -> Vec<Val> {
         xav_amir_pos("air-mir-pos-o2r37-xclo-xfn-name-tag", "xfn_o2r37_pos_1", 1, true, vec![0, "xfn_o2r37_pos_1"], vec![18, 5], vec![1, 5, 4], vec![20, 1], vec![12, 4, 8], vec![142, 5, -16, 7], vec![15, 0, "xclo:foo_xfn_1"], vec![11, 0, 4], vec![3, 5, -16, 0], vec![9, "rt_b_cons"], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-o2r37-std-static-tags", "xfn_o2r37_pos_2", 2, true, vec![0, "xfn_o2r37_pos_2"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![12, 4, 16], vec![142, 5, -16, 7], vec![142, 5, -24, 7], vec![15, 0, "std_xclo:foo_xfn_1"], vec![11, 0, 4], vec![3, 5, -16, 0], vec![15, 0, "std_xstr_1"], vec![11, 0, 2], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-o2r37-prefixed-value-slots", "xfn_o2r37_pos_3", 2, true, vec![0, "xfn_o2r37_pos_3"], vec![18, 5], vec![1, 5, 4], vec![20, 2], vec![12, 4, 16], vec![142, 5, -16, 7], vec![142, 5, -24, 7], vec![16, 0, "std_xsym_1"], vec![3, 5, -16, 0], vec![16, 0, "o1a2b3c4d_2_xq_3"], vec![3, 5, -24, 0], vec![9, "rt_b_cons"], vec![1, 4, 5], vec![19, 5], vec![21]),
-        xav_amir_pos("air-mir-pos-o2r37-entries-named-like-data", "xfn_o2r37_pos_4", 0, true, vec![0, "xfn_o2r37_pos_4"], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![15, 11, "xfn:foo_xjtbl_1"], vec![59, 11], vec![15, 11, "std_xfn:foo_xclo_1"], vec![59, 11], vec![1, 4, 5], vec![19, 5], vec![21]),
+        xav_amir_pos("air-mir-pos-o2r37-entries-named-like-data", "xfn_o2r37_pos_4", 0, true, vec![0, "xfn_o2r37_pos_4"], vec![18, 5], vec![1, 5, 4], vec![20, 0], vec![4, 10, 7], vec![15, 11, "xfn:foo_xjtbl_1"], vec![59, 11], vec![15, 11, "std_xfn:foo_xclo_1"], vec![59, 11], vec![1, 4, 5], vec![19, 5], vec![21]),
         xav_amir_pos("air-mir-pos-r16-ror64-op183", "xfn_r16r_pos_1", 0, true, vec![0, "xfn_r16r_pos_1"], vec![1, 0, 7], vec![183, 0, 33], vec![1, 1, 6], vec![183, 1, 1], vec![183, 1, 63], vec![21]),
         xav_amir_pos("air-mir-pos-p1c-sib-tzcnt-rmw", "xfn_p1c_pos_1", 0, true, vec![0, "xfn_p1c_pos_1"], vec![187, 0, 7, 6], vec![188, 7, 6, 0, 8], vec![189, 1, 0], vec![190, 7, 6, 1, 16, 26], vec![190, 7, 6, 2, 0, 23], vec![1, 0, 1], vec![21]),
         xav_amir_pos("air-mir-pos-t18f1-sse-sib", "xfn_t18f1_pos_1", 0, true, vec![0, "xfn_t18f1_pos_1"], vec![196, 0, 7, 6, 11, 0], vec![196, 15, 12, 13, 0, 3], vec![197, 8, 13, 12, -8, 2], vec![197, 9, 7, 1, 0, 1], vec![1, 0, 7], vec![21]),
@@ -912,6 +912,29 @@ fn xav_air_mir_pos_group_04() -> Vec<Val> {
     ]
 }
 
+/// Positive group 06 (W8-1): closure calls whose environment r10 is the very closure the code word came from (copied
+/// before or after the guard, loaded through a copy of r10, one of two guarded closures), and a dead closure body.
+// local
+fn xav_air_mir_pos_group_06() -> Vec<Val> {
+    vec![
+        xav_amir_pos("air-mir-pos-w8-copy-then-load", "xfn_w8p_1", 0, true, vec![0, "xfn_w8p_1"], vec![14, 11, 6, -4], vec![13, 11, 7], vec![5, "ne", ".Lw8x"], vec![1, 10, 6], vec![2, 11, 6, 4], vec![60, 11], vec![0, ".Lw8x"], vec![21]),
+        xav_amir_pos("air-mir-pos-w8-load-via-env-copy", "xfn_w8p_2", 0, true, vec![0, "xfn_w8p_2"], vec![14, 11, 7, -4], vec![13, 11, 7], vec![5, "ne", ".Lw8x"], vec![1, 10, 7], vec![1, 2, 10], vec![2, 11, 2, 4], vec![60, 11], vec![0, ".Lw8x"], vec![21]),
+        xav_amir_pos("air-mir-pos-w8-two-closures-matched", "xfn_w8p_3", 0, true, vec![0, "xfn_w8p_3"], vec![14, 11, 7, -4], vec![13, 11, 7], vec![5, "ne", ".Lw8x"], vec![14, 11, 6, -4], vec![13, 11, 7], vec![5, "ne", ".Lw8x"], vec![1, 10, 6], vec![2, 11, 10, 4], vec![60, 11], vec![0, ".Lw8x"], vec![21]),
+        xav_amir_pos("air-mir-pos-w8-cmov-same-env", "xfn_w8p_4", 0, true, vec![0, "xfn_w8p_4"], vec![14, 11, 7, -4], vec![13, 11, 7], vec![5, "ne", ".Lw8x"], vec![1, 10, 7], vec![1, 1, 7], vec![10, 2, 0], vec![76, "e", 10, 1], vec![2, 11, 7, 4], vec![60, 11], vec![0, ".Lw8x"], vec![21]),
+        xav_amir_pos("air-mir-pos-w8-tailguard-env", "xfn_w8p_5", 0, true, vec![0, "xfn_w8p_5"], vec![14, 11, 7, -4], vec![13, 11, 7], vec![5, "ne", ".Lw8x"], vec![1, 10, 7], vec![2, 11, 7, 4], vec![4, 0, 1], vec![7, "rt_tail_guard"], vec![0, ".Lw8x"], vec![21]),
+        cons(
+            "air-mir-pos-w8-dead-lambda-reader",
+            vec![
+                sym("xa-air-mir-dump"),
+                "pos",
+                None,
+                None,
+                vec![vec!["xfn_lam_w8p6", 0, 80, true, vec![vec![0, "xfn_lam_w8p6"], vec![2, 0, 10, 36], vec![21]]]]
+            ]
+        )
+    ]
+}
+
 /// Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
 /// --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
 pub fn xav_air_mir_positive_tests() -> Val {
@@ -921,7 +944,8 @@ pub fn xav_air_mir_positive_tests() -> Val {
             xav_air_mir_pos_group_02(),
             xav_air_mir_pos_group_03(),
             xav_air_mir_pos_group_04(),
-            xav_air_mir_pos_group_05()
+            xav_air_mir_pos_group_05(),
+            xav_air_mir_pos_group_06()
         ],
         None
     )
@@ -4248,6 +4272,110 @@ fn xav_air_neg_expected_group_10() -> XaiStrPairList {
     ]
 }
 
+/// Expected rejection reasons of the W8-1 negative group 43 (closure provenance, root entrypoints, cold fuel stubs).
+// local
+fn xav_air_neg_expected_group_11() -> XaiStrPairList {
+    vec![
+        cons(
+            "air-mir-neg-w8-mixed-jmpr",
+            "xfn_w8c_1@9: jmp-r through r11 with the code word of a guarded closure other than the closure environment r10"
+        ),
+        cons(
+            "air-mir-neg-w8-mixed-callr",
+            "xfn_w8c_2@12: call-r through r11 with the code word of a guarded closure other than the closure environment r10"
+        ),
+        cons(
+            "air-mir-neg-w8-mixed-tailguard",
+            "xfn_w8c_3@10: rt_tail_guard through r11 with the code word of a guarded closure other than the closure environment r10"
+        ),
+        cons(
+            "air-mir-neg-w8-env-swap-after-load",
+            "xfn_w8c_4@10: jmp-r through r11 with the code word of a guarded closure other than the closure environment r10"
+        ),
+        cons(
+            "air-mir-neg-w8-stale-env-copy",
+            "xfn_w8c_5@11: jmp-r through r11 with the code word of a guarded closure other than the closure environment r10"
+        ),
+        cons(
+            "air-mir-neg-w8-cmov-env",
+            "xfn_w8c_6@11: jmp-r through r11 with the code word of a guarded closure other than the closure environment r10"
+        ),
+        cons(
+            "air-mir-neg-w8-merge-env",
+            "xfn_w8c_7@15: jmp-r through r11 with the code word of a guarded closure other than the closure environment r10"
+        ),
+        cons(
+            "air-mir-neg-w8-pop-env",
+            "xfn_w8c_8@11: jmp-r through r11 with a closure environment r10 that is not a guarded closure"
+        ),
+        cons(
+            "air-mir-neg-w8-lea-env",
+            "xfn_w8c_9@9: jmp-r through r11 with a closure environment r10 that is not a guarded closure"
+        ),
+        cons(
+            "air-mir-neg-w8-root-reads-r10",
+            "xfn_w8c_10: root entrypoint reads r10 as its closure environment on entry"
+        ),
+        cons(
+            "air-mir-neg-w8-root-forward",
+            "xfn_w8c_11: root entrypoint reads r10 as its closure environment on entry"
+        ),
+        cons(
+            "air-mir-neg-w8-root-top-init",
+            "xfn___air_top_init: root entrypoint reads r10 as its closure environment on entry"
+        ),
+        cons(
+            "air-mir-neg-w8-root-callr-own-env",
+            "xfn_w8c_13: root entrypoint reads r10 as its closure environment on entry"
+        ),
+        cons(
+            "air-mir-neg-w8-fuel-stub-branch-back",
+            "xfn_w8c_14@8: sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick"
+        ),
+        cons(
+            "air-mir-neg-w8-fuel-stub-jcc-back",
+            "xfn_w8c_15@8: sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick"
+        ),
+        cons(
+            "air-mir-neg-w8-fuel-stub-label-chain",
+            "xfn_w8c_16@8: sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick"
+        )
+    ]
+}
+
+/// Expected rejection reasons of the W8-1 review R2 negative group 44 (self-recursive readers, environment grounding,
+/// malformed jump-table metadata behind the fused pre-pass).
+// local
+fn xav_air_neg_expected_group_12() -> XaiStrPairList {
+    vec![
+        cons(
+            "air-mir-neg-w8-self-recursive-env",
+            "xfn_w8c_17f@5: jump back to the entry of a function that reads r10 as its closure environment with an r10 that is not a guarded closure"
+        ),
+        cons(
+            "air-mir-neg-w8-self-call-env",
+            "xfn_w8c_23f@8: function xfn_w8c_23f reads r10 as its closure environment but is entered with an r10 that is not a guarded closure"
+        ),
+        cons(
+            "air-mir-neg-w8-dead-lambda-stub",
+            "xfn_w8c_18: root entrypoint reads r10 as its closure environment on entry"
+        ),
+        cons(
+            "air-mir-neg-w8-mutual-recursion",
+            "xfn_w8c_19a: root entrypoint reads r10 as its closure environment on entry"
+        ),
+        cons(
+            "air-mir-neg-w8-top-in-cycle",
+            "xfn___air_top_init: root entrypoint reads r10 as its closure environment on entry"
+        ),
+        cons(
+            "air-mir-neg-w8-jtbls-not-list",
+            "xfn_w8c_21: malformed AIR MIR jump-table metadata (expected proper list)"
+        ),
+        cons("air-mir-neg-w8-jtbls-bad-entry", "xfn_w8c_22: malformed AIR MIR jump-table entry: (1 2)")
+    ]
+}
+
 /// Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 /// case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 pub fn xav_air_neg_expected() -> XaiStrPairList {
@@ -4262,7 +4390,9 @@ pub fn xav_air_neg_expected() -> XaiStrPairList {
             xav_air_neg_expected_group_07(),
             xav_air_neg_expected_group_08(),
             xav_air_neg_expected_group_09(),
-            xav_air_neg_expected_group_10()
+            xav_air_neg_expected_group_10(),
+            xav_air_neg_expected_group_11(),
+            xav_air_neg_expected_group_12()
         ],
         None
     )

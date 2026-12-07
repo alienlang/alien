@@ -780,7 +780,8 @@ def xav_run_rslots_ubnd_unit_tests(rt_a: list[Any]):
     None,
     {},
     rt_a,
-    {}
+    {},
+    0
 )
     if (not (al_eq(xav_rs_get(xav_rslots_merge(a18, 0), -160), True) and
         al_eq(xav_rs_get(xav_rslots_merge(a19, 0), -168), True) and
@@ -2569,7 +2570,8 @@ def xav_fuzz_gen_prov_neg(i: int, s: int) -> list[Any]:
             [fb, 0, 80, True, [[0, fb], [70, areg, 0], [4, 0, 7], [21]]]
         ])
 
-# Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv).
+# Family E generator: craft a randomized VALID pure MIR function (must pass both Tier A and Tier B --strict-unpriv);
+# its input register is never r10, which a root entrypoint may not read (xav-env-ungrounded).
 # local
 def xav_fuzz_gen_valid_pos(i: int, s: int) -> list[Any]:
     s1 = xav_fuzz_next(s)
@@ -2577,7 +2579,7 @@ def xav_fuzz_gen_valid_pos(i: int, s: int) -> list[Any]:
     tlbl = ("xjtbl_fze_" + str(i))
     albl = ("xjta_fze_" + str(i))
     dlbl = ("xjtd_fze_" + str(i))
-    ireg = xav_fuzz_pick([0, 1, 2, 6, 7, 8, 9, 10], s)
+    ireg = xav_fuzz_pick([0, 1, 2, 6, 7, 8, 9], s)
     mode = (s1 % 4)
     __xar_case_k = mode
     if al_equal(__xar_case_k, 0):

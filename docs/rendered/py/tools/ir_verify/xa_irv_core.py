@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 104 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 103 fns, 0 structs | 13 effectful]
 # effects: sys-exec=4
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -996,37 +996,6 @@ def xav_nfx_put(nfx: int, r: int, flag) -> int:
     else:
         return xav_nfx_clr(nfx, r)
 
-# Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
-def xav_collect_code_lbls_insts(insts: Any, m: XaiStrSet) -> XaiStrSet:
-    if (not pairp(insts)):
-        return m
-    else:
-        ins = head(insts)
-        return xav_collect_code_lbls_insts(tail(insts), (
-            map_put(m, xav_lbl_key(nth(1, ins)), True)
-            if (pairp(ins) and al_equal(head(ins), 0) and pairp(tail(ins)))
-            else m
-        ))
-
-# Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts [jtbls])`: every
-# function label and every label defined in any function's instruction stream, with or without jump-table metadata.
-def xav_amir_collect_code_lbls(fents: Any, m: XaiStrSet) -> XaiStrSet:
-    if (not pairp(fents)):
-        return m
-    else:
-        fe = head(fents)
-        m1 = (
-            map_put(m, xav_lbl_key(str(nth(0, fe))), True)
-            if (pairp(fe) and (not (nth(0, fe) is None)))
-            else m
-        )
-        m2 = (
-            xav_collect_code_lbls_insts(nth(4, fe), m1)
-            if (pairp(fe) and (al_num_eq(xav_list_len(fe), 5) or al_num_eq(xav_list_len(fe), 6)))
-            else m1
-        )
-        return xav_amir_collect_code_lbls(tail(fents), m2)
-
 # Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics.
 def xav_reg_name(r: int) -> str:
     __xar_case_k = r
@@ -1687,6 +1656,17 @@ def xav_make_rt_tables() -> list[Any]:
         xav_rt_xmm_partial_map()
     ]
 
+# Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
+# MIR summaries in slots 5..11), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
+# list on every call or jump the step verifies.
+def xav_rt_tbl(rt_tbls: list[Any], k: int, dflt):
+    if (not pairp(rt_tbls)):
+        return dflt
+    elif (k <= 0):
+        return head(rt_tbls)
+    else:
+        return xav_rt_tbl(tail(rt_tbls), al_wrap((k - 1)), dflt)
+
 # Convert a register index 0..15 into its single-bit 16-bit mask.
 def xav_bit(r: int) -> int:
     return al_wrap((1 << (r & 63)))
@@ -2034,21 +2014,6 @@ def xav_is_tg_sublabel_p(lbl: str) -> bool:
         n = al_len(lbl)
         return (xav_all_digits_p(lbl, after, n) if (after < n) else None)
 
-# Collect valid local label definitions `(0 lbl)` in an instruction stream into a map.
-def xav_collect_labels_loop(insts: list[Any], m: XaiStrSet) -> XaiStrSet:
-    if (insts is None):
-        return m
-    else:
-        ins = head(insts)
-        if (pairp(ins) and
-            numberp(head(ins)) and
-            al_num_eq(head(ins), 0) and
-            al_num_eq(xav_list_len(ins), 2) and
-            al_truthy(xav_lbl_operand_ok_p(xav_i1(ins)))):
-            return xav_collect_labels_loop(tail(insts), map_put(m, xav_lbl_key(xav_i1(ins)), True))
-        else:
-            return xav_collect_labels_loop(tail(insts), m)
-
 # Index function instructions into map (idx -> ins), lbl-to-idx map, local-lbls list, block-starts set
 # Return true if an instruction terminates a basic block (branch, jump, ret, jmp-r, or trap call).
 def xav_is_term_inst_p(ins: list[Any]) -> bool:
@@ -2148,9 +2113,32 @@ def xav_inst_needs_ptr60_p(ins: list[Any], op: int) -> bool:
     else:
         return None
 
-# Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and
-# packed need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`) without intermediate `bstarts`/`l2i`/`i2b` sorting.
-def xav_index_fn_loop(insts: list[Any], idx: int, cur_start: int, nb: int, prev_term: bool, bacc: list[Any], l2b: XaiStrIntMap, llist: list[Any], nf_bits: int) -> list[Any]:
+# True when MIR instruction `ins` (opcode `op`) reads the closure CFI or fuel state of Section 9d (a static CFI sink):
+# an indirect call or jump, a sandbox fuel store, or a direct transfer to a closure-taking runtime routine
+# (xav-amir-cfi-rt-kind). A function with no such sink and no direct transfer into an r10-reading closure body is
+# verified with fail-closed constant CFI slots (xav-amir-verify-fn), so no CFI word is computed for it.
+# local
+def xav_inst_needs_cfi_p(ins: list[Any], op: int) -> bool:
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 59) or al_equal(__xar_case_k, 60):
+        return True
+    elif al_equal(__xar_case_k, 71):
+        return (pairp(tail(ins)) and al_equal(xav_i1(ins), 328))
+    elif al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6):
+        return (
+            pairp(tail(ins)) and
+            (pairp(tail(tail(ins))) and al_bool((xav_amir_cfi_rt_kind(xav_i2(ins)) > 0)))
+        )
+    elif al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9):
+        return (pairp(tail(ins)) and al_bool((xav_amir_cfi_rt_kind(xav_i1(ins)) > 0)))
+    else:
+        return None
+
+# Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, packed
+# need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`, bit 2 = the static CFI sink flag `need-cfi`,
+# xav-inst-needs-cfi-p) and the user function entries whose exact address a lea-rip takes (`erefs`), without
+# intermediate `bstarts`/`l2i`/`i2b` sorting.
+def xav_index_fn_loop(insts: list[Any], idx: int, cur_start: int, nb: int, prev_term: bool, bacc: list[Any], l2b: XaiStrIntMap, llist: list[Any], nf_bits: int, erefs: list[Any]) -> list[Any]:
     if (insts is None):
         has_tail = al_bool((cur_start < idx))
         bacc2 = (cons(cons(cur_start, idx), bacc) if al_truthy(has_tail) else bacc)
@@ -2162,7 +2150,9 @@ def xav_index_fn_loop(insts: list[Any], idx: int, cur_start: int, nb: int, prev_
             l2b,
             reverse(llist),
             al_bool((not al_num_eq((nf_bits & 1), 0))),
-            al_bool((not al_num_eq((nf_bits & 2), 0)))
+            al_bool((not al_num_eq((nf_bits & 2), 0))),
+            al_bool((not al_num_eq((nf_bits & 4), 0))),
+            erefs
         ]
     else:
         ins = head(insts)
@@ -2181,11 +2171,25 @@ def xav_index_fn_loop(insts: list[Any], idx: int, cur_start: int, nb: int, prev_
             else nf_bits
         )
         nf2 = ((nf1 | 2) if (al_num_eq((nf1 & 2), 0) and al_truthy(xav_inst_needs_ptr60_p(ins, op))) else nf1)
-        return xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), cs1, nb1, term_p, bacc1, l2b1, llist1, nf2)
+        nf3 = ((nf2 | 4) if (al_num_eq((nf2 & 4), 0) and al_truthy(xav_inst_needs_cfi_p(ins, op))) else nf2)
+        er1 = (
+            cons(xav_i2(ins), erefs)
+            if (al_num_eq(op, 15) and
+                pairp(tail(ins)) and
+                pairp(tail(tail(ins))) and
+                stringp(xav_i2(ins)) and
+                (string_find(xav_i2(ins), "xfn", 0) >= 0) and
+                (al_truthy(xav_amir_user_ns_p(xav_i2(ins), "xfn_")) or
+                    al_truthy(xav_amir_user_ns_p(xav_i2(ins), "xfn:"))))
+            else erefs
+        )
+        return xav_index_fn_loop(tail(insts), al_wrap((idx + 1)), cs1, nb1, term_p, bacc1, l2b1, llist1, nf3, er1)
 
-# Build O(1) instruction vector, flat block vector, block count, `l2b`, label list, `need-ubnd`, and `need-ptr60` in one pass.
+# Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, `need-ubnd`, `need-ptr60`, the
+# static CFI sink flag and the lea-rip user entry references (xav-index-fn-loop) in one pass:
+# (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs).
 def xav_index_fn(insts: list[Any]) -> list[Any]:
-    res = xav_index_fn_loop(insts, 0, 0, 0, None, None, {}, None, 0)
+    res = xav_index_fn_loop(insts, 0, 0, 0, None, None, {}, None, 0, None)
     return [
         nth(0, res),
         vec(*insts),
@@ -2194,7 +2198,9 @@ def xav_index_fn(insts: list[Any]) -> list[Any]:
         nth(3, res),
         nth(4, res),
         nth(5, res),
-        nth(6, res)
+        nth(6, res),
+        nth(7, res),
+        nth(8, res)
     ]
 
 # Check if jmp-r at last-idx is a case jump-table dispatch:

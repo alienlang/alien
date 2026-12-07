@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 39 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 42 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -4332,6 +4332,483 @@ fn xav_a64_w7_fuel_pos_cases() -> Vec<Val> {
     ]
 }
 
+/// Negative W8-1 fixtures: a blr / br / rt_tail_guard closure transfer passes the very closure its code word came from
+/// as the environment x9 (two guarded closures, a swapped or stale environment), a root entrypoint never reads x9, and
+/// a cold fuel trap stub only calls or branches to rt_sandbox_fuel_err.
+// local
+fn xav_a64_neg_w8_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-w8-mixed-blr",
+            None,
+            xav_a64_dump("xfn_w8a1", vec![
+                vec![sym("lbl"), "xfn_w8a1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("ldur-x"), 16, 0, 4],
+                vec![sym("mov-rr"), 9, 1],
+                vec![sym("blr"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ]),
+            "mixed closure code word and environment"
+        ],
+        vec![
+            "a64-neg-w8-mixed-br",
+            None,
+            xav_a64_dump("xfn_w8a2", vec![
+                vec![sym("lbl"), "xfn_w8a2"],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("ldur-x"), 16, 0, 4],
+                vec![sym("mov-rr"), 9, 1],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "mixed closure code word and environment"
+        ],
+        vec![
+            "a64-neg-w8-mixed-tailguard",
+            None,
+            xav_a64_dump("xfn_w8a3", vec![
+                vec![sym("lbl"), "xfn_w8a3"],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("ldur-x"), 10, 0, 4],
+                vec![sym("mov-rr"), 9, 1],
+                vec![sym("movz"), 11, 1, 0],
+                vec![sym("b"), "rt_tail_guard"],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "rt_tail_guard through x10 with the code word of a guarded closure other than the closure environment x9"
+        ],
+        vec![
+            "a64-neg-w8-env-swap-after-load",
+            None,
+            xav_a64_dump("xfn_w8a4", vec![
+                vec![sym("lbl"), "xfn_w8a4"],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("ldur-x"), 16, 9, 4],
+                vec![sym("mov-rr"), 9, 1],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "mixed closure code word and environment"
+        ],
+        vec![
+            "a64-neg-w8-stale-env-copy",
+            None,
+            xav_a64_dump("xfn_w8a5", vec![
+                vec![sym("lbl"), "xfn_w8a5"],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("mov-rr"), 2, 9],
+                vec![sym("mov-rr"), 9, 1],
+                vec![sym("ldur-x"), 16, 2, 4],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "mixed closure code word and environment"
+        ],
+        vec![
+            "a64-neg-w8-root-reads-x9",
+            None,
+            xav_a64_dump("xfn_w8a6", vec![vec![sym("lbl"), "xfn_w8a6"], vec![sym("ldur-x"), 0, 9, 36], vec![sym("ret")]]),
+            "root entrypoint reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w8-root-forward",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec!["xfn_w8a7", 0, 32, true, vec![vec![sym("lbl"), "xfn_w8a7"], vec![sym("b"), "xfn_lam_w8a7"]]],
+                    vec![
+                        "xfn_lam_w8a7",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_lam_w8a7"], vec![sym("ldur-x"), 0, 9, 36], vec![sym("ret")]]
+                    ]
+                ]
+            ],
+            "root entrypoint reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w8-root-top-init",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn___air_top_init",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn___air_top_init"], vec![sym("ldur-x"), 0, 9, 36], vec![sym("ret")]]
+                    ],
+                    vec![
+                        "xfn_w8a8",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w8a8"],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("b"), "xfn___air_top_init"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "root entrypoint reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w8-fuel-stub-branch-back",
+            None,
+            xav_a64_dump("xfn_w8a9", vec![
+                vec![sym("lbl"), "xfn_w8a9"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("lbl"), ".Lw8h"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("bcond"), "lt", ".Lsbf_w8"],
+                vec![sym("add-i"), 0, 0, 8],
+                vec![sym("cmp-i"), 0, 80],
+                vec![sym("bcond"), "lt", ".Lw8h"],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Lsbf_w8"],
+                vec![sym("b"), ".Lw8h"]
+            ]),
+            "not directly followed by the b.lt"
+        ],
+        vec![
+            "a64-neg-w8-fuel-stub-cond-back",
+            None,
+            xav_a64_dump("xfn_w8a10", vec![
+                vec![sym("lbl"), "xfn_w8a10"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("lbl"), ".Lw8h"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("bcond"), "lt", ".Lsbf_w8"],
+                vec![sym("add-i"), 0, 0, 8],
+                vec![sym("cmp-i"), 0, 80],
+                vec![sym("bcond"), "lt", ".Lw8h"],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Lsbf_w8"],
+                vec![sym("cbz"), 0, ".Lw8h"],
+                vec![sym("bl"), "rt_sandbox_fuel_err"],
+                vec![sym("brk"), 0]
+            ]),
+            "not directly followed by the b.lt"
+        ]
+    ]
+}
+
+/// Negative W8-1 review R2 fixtures: a closure body that branches back to its entry with a forged x9, environment
+/// readers without a verified producer (a dead lambda stub, a reader-only cycle), csel or a CFG join putting another
+/// guarded closure in x9, and a cold fuel trap stub behind two labels.
+// local
+fn xav_a64_neg_w8r2_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-neg-w8-self-branch-env",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w8a11",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w8a11"],
+                            vec![sym("and-bm"), 17, 0, 0, 2],
+                            vec![sym("cmp-i"), 17, 4],
+                            vec![sym("bcond"), "ne", ".Lx"],
+                            vec![sym("mov-rr"), 9, 0],
+                            vec![sym("b"), "xfn_w8a11f"],
+                            vec![sym("lbl"), ".Lx"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_w8a11f",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w8a11f"],
+                            vec![sym("ldur-x"), 0, 9, 36],
+                            vec![sym("cbz"), 0, ".Lq"],
+                            vec![sym("movz"), 9, 4096, 0],
+                            vec![sym("b"), "xfn_w8a11f"],
+                            vec![sym("lbl"), ".Lq"],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "branch back to the entry of a function that reads x9"
+        ],
+        vec![
+            "a64-neg-w8-dead-lambda-stub",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w8a12",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_w8a12"], vec![sym("ldur-x"), 0, 9, 36], vec![sym("ret")]]
+                    ],
+                    vec![
+                        "xfn_lam_w8a12",
+                        0,
+                        32,
+                        true,
+                        vec![vec![sym("lbl"), "xfn_lam_w8a12"], vec![sym("b"), "xfn_w8a12"]]
+                    ]
+                ]
+            ],
+            "root entrypoint reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w8-mutual-recursion",
+            None,
+            vec![
+                sym("xa-air-a64-mir-dump"),
+                "a64-test",
+                None,
+                None,
+                vec![
+                    vec![
+                        "xfn_w8a13a",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w8a13a"],
+                            vec![sym("ldur-x"), 0, 9, 36],
+                            vec![sym("cbz"), 0, ".Lqa"],
+                            vec![sym("b"), "xfn_w8a13b"],
+                            vec![sym("lbl"), ".Lqa"],
+                            vec![sym("ret")]
+                        ]
+                    ],
+                    vec![
+                        "xfn_w8a13b",
+                        0,
+                        32,
+                        true,
+                        vec![
+                            vec![sym("lbl"), "xfn_w8a13b"],
+                            vec![sym("ldur-x"), 0, 9, 36],
+                            vec![sym("cbz"), 0, ".Lqb"],
+                            vec![sym("b"), "xfn_w8a13a"],
+                            vec![sym("lbl"), ".Lqb"],
+                            vec![sym("ret")]
+                        ]
+                    ]
+                ]
+            ],
+            "root entrypoint reads x9 as its closure environment"
+        ],
+        vec![
+            "a64-neg-w8-csel-env",
+            None,
+            xav_a64_dump("xfn_w8a14", vec![
+                vec![sym("lbl"), "xfn_w8a14"],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("ldur-x"), 16, 9, 4],
+                vec![sym("cmp-i"), 2, 0],
+                vec![sym("csel"), 9, 0, 1, "eq"],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "closure environment"
+        ],
+        vec![
+            "a64-neg-w8-merge-env",
+            None,
+            xav_a64_dump("xfn_w8a15", vec![
+                vec![sym("lbl"), "xfn_w8a15"],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("cbz"), 2, ".La"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("b"), ".Lb"],
+                vec![sym("lbl"), ".La"],
+                vec![sym("mov-rr"), 9, 1],
+                vec![sym("lbl"), ".Lb"],
+                vec![sym("ldur-x"), 16, 0, 4],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ]),
+            "mixed closure code word and environment"
+        ],
+        vec![
+            "a64-neg-w8-fuel-stub-label-chain",
+            None,
+            xav_a64_dump("xfn_w8a16", vec![
+                vec![sym("lbl"), "xfn_w8a16"],
+                vec![sym("movz"), 0, 0, 0],
+                vec![sym("lbl"), ".Lw8h"],
+                vec![sym("ldr-x"), 16, 28, 328],
+                vec![sym("subs-i"), 16, 16, 1],
+                vec![sym("str-x"), 16, 28, 328],
+                vec![sym("bcond"), "lt", ".Lsbf_w8"],
+                vec![sym("add-i"), 0, 0, 8],
+                vec![sym("cmp-i"), 0, 80],
+                vec![sym("bcond"), "lt", ".Lw8h"],
+                vec![sym("ret")],
+                vec![sym("lbl"), ".Lsbf_w8"],
+                vec![sym("lbl"), ".Lsbf2_w8"],
+                vec![sym("b"), ".Lw8h"]
+            ]),
+            "not directly followed by the b.lt"
+        ]
+    ]
+}
+
+/// Positive W8-1 fixtures: closure transfers whose environment x9 is the closure the code word came from (copied
+/// before the load, loaded through x9 itself, one of two guarded closures, through rt_tail_guard), and a dead closure
+/// body that reads x9 (no root entrypoint).
+// local
+fn xav_a64_w8_pos_cases() -> Vec<Val> {
+    vec![
+        vec![
+            "a64-pos-w8-copy-then-load",
+            true,
+            xav_a64_dump("xfn_w8ap1", vec![
+                vec![sym("lbl"), "xfn_w8ap1"],
+                vec![sym("stp-pre"), 29, 30, 31, -2],
+                vec![sym("mov-rr"), 29, 31],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 1],
+                vec![sym("ldur-x"), 16, 1, 4],
+                vec![sym("blr"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("mov-rr"), 31, 29],
+                vec![sym("ldp-post"), 29, 30, 31, 2],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w8-load-via-x9",
+            true,
+            xav_a64_dump("xfn_w8ap2", vec![
+                vec![sym("lbl"), "xfn_w8ap2"],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 0],
+                vec![sym("ldur-x"), 16, 9, 4],
+                vec![sym("br"), 16],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w8-tailguard-env",
+            true,
+            xav_a64_dump("xfn_w8ap3", vec![
+                vec![sym("lbl"), "xfn_w8ap3"],
+                vec![sym("and-bm"), 17, 0, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("and-bm"), 17, 1, 0, 2],
+                vec![sym("cmp-i"), 17, 4],
+                vec![sym("bcond"), "ne", ".Lx"],
+                vec![sym("mov-rr"), 9, 1],
+                vec![sym("ldur-x"), 10, 1, 4],
+                vec![sym("movz"), 11, 1, 0],
+                vec![sym("b"), "rt_tail_guard"],
+                vec![sym("lbl"), ".Lx"],
+                vec![sym("ret")]
+            ])
+        ],
+        vec![
+            "a64-pos-w8-dead-lambda-reader",
+            true,
+            xav_a64_dump("xfn_lam_w8ap4", vec![vec![sym("lbl"), "xfn_lam_w8ap4"], vec![sym("ldur-x"), 0, 9, 36], vec![sym("ret")]])
+        ]
+    ]
+}
+
 /// Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 // local
 fn xav_a64_run_pos_loop(cases: Vec<Val>, rt_a: Vec<Val>, rt_b: Vec<Val>, cnt: i64) -> (bool, i64, Option<String>) {
@@ -4700,7 +5177,13 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
                                                     xav_a64_neg_w6_catch_cases(),
                                                     append(
                                                         xav_a64_neg_w6_review_cases(),
-                                                        append(xav_a64_neg_vec_cases(), append(xav_a64_neg_w7_fuel_cases(), xav_a64_neg_w7_env_cases()))
+                                                        append(
+                                                            xav_a64_neg_vec_cases(),
+                                                            append(
+                                                                xav_a64_neg_w7_fuel_cases(),
+                                                                append(xav_a64_neg_w7_env_cases(), append(xav_a64_neg_w8_cases(), xav_a64_neg_w8r2_cases()))
+                                                            )
+                                                        )
                                                     )
                                                 )
                                             )
@@ -4716,7 +5199,10 @@ pub fn xav_run_a64_selftest(comp: String, td: String, rt_a: Vec<Val>, verbose: V
     ));
     let poss = xav_a64_acr_pos(xav_pol_acr_public(), append(
         xav_a64_pos_cases(),
-        append(xav_a64_b4_pos_cases(), append(xav_a64_w6_pos_cases(), xav_a64_w7_fuel_pos_cases()))
+        append(
+            xav_a64_b4_pos_cases(),
+            append(xav_a64_w6_pos_cases(), append(xav_a64_w7_fuel_pos_cases(), xav_a64_w8_pos_cases()))
+        )
     ));
     let (okp, np, errp) = xav_a64_run_pos_loop(poss, rt_a, rt_b, 0);
     if okp.is_none() {

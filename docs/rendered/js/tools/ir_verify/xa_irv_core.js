@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 104 fns, 0 structs | 13 effectful]
+// [Alien pure view (js) | 103 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1237,41 +1237,6 @@ function xavNfxPut(nfx, r, flag) {
   }
 }
 
-/** Collect all .text code labels (0 lbl) across a list of instructions / functions (M2). */
-/** @param {unknown} insts @param {XaiStrSet} m @returns {XaiStrSet} */
-function xavCollectCodeLblsInsts(insts, m) {
-  if ((!pairp(insts))) {
-    return m;
-  } else {
-    const ins = head(insts);
-    return xavCollectCodeLblsInsts(tail(insts), (
-      (pairp(ins) && al_equal(head(ins), 0n) && pairp(tail(ins)))
-        ? mapPut(m, xavLblKey(nth(1n, ins)), true)
-        : m
-    ));
-  }
-}
-
-/**
- * Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts [jtbls])`: every
- * function label and every label defined in any function's instruction stream, with or without jump-table metadata.
- */
-/** @param {unknown} fents @param {XaiStrSet} m @returns {XaiStrSet} */
-function xavAmirCollectCodeLbls(fents, m) {
-  if ((!pairp(fents))) {
-    return m;
-  } else {
-    const fe = head(fents);
-    const m1 = ((pairp(fe) && (!(nth(0n, fe) === null))) ? mapPut(m, xavLblKey(al_str(nth(0n, fe))), true) : m);
-    const m2 = (
-      (pairp(fe) && ((xavListLen(fe) === 5n) || (xavListLen(fe) === 6n)))
-        ? xavCollectCodeLblsInsts(nth(4n, fe), m1)
-        : m1
-    );
-    return xavAmirCollectCodeLbls(tail(fents), m2);
-  }
-}
-
 /** Format an x86-64 GPR index (0..15) as its canonical register name for diagnostics. */
 /** @param {bigint} r @returns {string} */
 function xavRegName(r) {
@@ -2065,6 +2030,22 @@ function xavMakeRtTables() {
   ];
 }
 
+/**
+ * Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
+ * MIR summaries in slots 5..11), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
+ * list on every call or jump the step verifies.
+ */
+/** @param {readonly unknown[]} rtTbls @param {bigint} k */
+function xavRtTbl(rtTbls, k, dflt) {
+  if ((!pairp(rtTbls))) {
+    return dflt;
+  } else if ((k <= 0n)) {
+    return head(rtTbls);
+  } else {
+    return xavRtTbl(tail(rtTbls), al_wrap((k - 1n)), dflt);
+  }
+}
+
 /** Convert a register index 0..15 into its single-bit 16-bit mask. */
 /** @param {bigint} r @returns {bigint} */
 function xavBit(r) {
@@ -2635,25 +2616,6 @@ function xavIsTgSublabelP(lbl) {
   }
 }
 
-/** Collect valid local label definitions `(0 lbl)` in an instruction stream into a map. */
-/** @param {readonly unknown[]} insts @param {XaiStrSet} m @returns {XaiStrSet} */
-function xavCollectLabelsLoop(insts, m) {
-  if ((insts === null)) {
-    return m;
-  } else {
-    const ins = head(insts);
-    if ((pairp(ins) &&
-      numberp(head(ins)) &&
-      (head(ins) === 0n) &&
-      (xavListLen(ins) === 2n) &&
-      al_truthy(xavLblOperandOkP(xavI1(ins))))) {
-      return xavCollectLabelsLoop(tail(insts), mapPut(m, xavLblKey(xavI1(ins)), true));
-    } else {
-      return xavCollectLabelsLoop(tail(insts), m);
-    }
-  }
-}
-
 /**
  * Index function instructions into map (idx -> ins), lbl-to-idx map, local-lbls list, block-starts set
  * Return true if an instruction terminates a basic block (branch, jump, ret, jmp-r, or trap call).
@@ -2790,11 +2752,50 @@ function xavInstNeedsPtr60P(ins, op) {
 }
 
 /**
- * Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and
- * packed need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`) without intermediate `bstarts`/`l2i`/`i2b` sorting.
+ * True when MIR instruction `ins` (opcode `op`) reads the closure CFI or fuel state of Section 9d (a static CFI sink):
+ * an indirect call or jump, a sandbox fuel store, or a direct transfer to a closure-taking runtime routine
+ * (xav-amir-cfi-rt-kind). A function with no such sink and no direct transfer into an r10-reading closure body is
+ * verified with fail-closed constant CFI slots (xav-amir-verify-fn), so no CFI word is computed for it.
  */
-/** @param {readonly unknown[]} insts @param {bigint} idx @param {bigint} curStart @param {bigint} nb @param {boolean} prevTerm @param {readonly unknown[]} bacc @param {XaiStrIntMap} l2b @param {readonly unknown[]} llist @param {bigint} nfBits @returns {readonly unknown[]} */
-function xavIndexFnLoop(insts, idx, curStart, nb, prevTerm, bacc, l2b, llist, nfBits) {
+// local
+/** @param {readonly unknown[]} ins @param {bigint} op @returns {boolean} */
+function xavInstNeedsCfiP(ins, op) {
+  switch (op) {
+    case 59n:
+    case 60n:
+    {
+      return true;
+    }
+    case 71n:
+    {
+      return (pairp(tail(ins)) && al_equal(xavI1(ins), 328n));
+    }
+    case 5n:
+    case 6n:
+    {
+      return (pairp(tail(ins)) && (pairp(tail(tail(ins))) && al_bool((xavAmirCfiRtKind(xavI2(ins)) > 0n))));
+    }
+    case 7n:
+    case 8n:
+    case 9n:
+    {
+      return (pairp(tail(ins)) && al_bool((xavAmirCfiRtKind(xavI1(ins)) > 0n)));
+    }
+    default:
+    {
+      return null;
+    }
+  }
+}
+
+/**
+ * Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, packed
+ * need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`, bit 2 = the static CFI sink flag `need-cfi`,
+ * xav-inst-needs-cfi-p) and the user function entries whose exact address a lea-rip takes (`erefs`), without
+ * intermediate `bstarts`/`l2i`/`i2b` sorting.
+ */
+/** @param {readonly unknown[]} insts @param {bigint} idx @param {bigint} curStart @param {bigint} nb @param {boolean} prevTerm @param {readonly unknown[]} bacc @param {XaiStrIntMap} l2b @param {readonly unknown[]} llist @param {bigint} nfBits @param {readonly unknown[]} erefs @returns {readonly unknown[]} */
+function xavIndexFnLoop(insts, idx, curStart, nb, prevTerm, bacc, l2b, llist, nfBits, erefs) {
   if ((insts === null)) {
     const hasTail = al_bool((curStart < idx));
     const bacc2 = (al_truthy(hasTail) ? cons(cons(curStart, idx), bacc) : bacc);
@@ -2806,7 +2807,9 @@ function xavIndexFnLoop(insts, idx, curStart, nb, prevTerm, bacc, l2b, llist, nf
       l2b,
       reverse(llist),
       al_bool((!((nfBits & 1n) === 0n))),
-      al_bool((!((nfBits & 2n) === 0n)))
+      al_bool((!((nfBits & 2n) === 0n))),
+      al_bool((!((nfBits & 4n) === 0n))),
+      erefs
     ];
   } else {
     const ins = head(insts);
@@ -2821,14 +2824,29 @@ function xavIndexFnLoop(insts, idx, curStart, nb, prevTerm, bacc, l2b, llist, nf
     const termP = xavIsTermInstP(ins);
     const nf1 = ((((nfBits & 1n) === 0n) && al_truthy(xavInstNeedsUbndP(ins, op))) ? (nfBits | 1n) : nfBits);
     const nf2 = ((((nf1 & 2n) === 0n) && al_truthy(xavInstNeedsPtr60P(ins, op))) ? (nf1 | 2n) : nf1);
-    return xavIndexFnLoop(tail(insts), al_wrap((idx + 1n)), cs1, nb1, termP, bacc1, l2b1, llist1, nf2);
+    const nf3 = ((((nf2 & 4n) === 0n) && al_truthy(xavInstNeedsCfiP(ins, op))) ? (nf2 | 4n) : nf2);
+    const er1 = (
+      ((op === 15n) &&
+        pairp(tail(ins)) &&
+        pairp(tail(tail(ins))) &&
+        stringp(xavI2(ins)) &&
+        (stringFind(xavI2(ins), "xfn", 0n) >= 0n) &&
+        (al_truthy(xavAmirUserNsP(xavI2(ins), "xfn_")) || al_truthy(xavAmirUserNsP(xavI2(ins), "xfn:"))))
+        ? cons(xavI2(ins), erefs)
+        : erefs
+    );
+    return xavIndexFnLoop(tail(insts), al_wrap((idx + 1n)), cs1, nb1, termP, bacc1, l2b1, llist1, nf3, er1);
   }
 }
 
-/** Build O(1) instruction vector, flat block vector, block count, `l2b`, label list, `need-ubnd`, and `need-ptr60` in one pass. */
+/**
+ * Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, `need-ubnd`, `need-ptr60`, the
+ * static CFI sink flag and the lea-rip user entry references (xav-index-fn-loop) in one pass:
+ * (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs).
+ */
 /** @param {readonly unknown[]} insts @returns {readonly unknown[]} */
 function xavIndexFn(insts) {
-  const res = xavIndexFnLoop(insts, 0n, 0n, 0n, null, null, new Map(), null, 0n);
+  const res = xavIndexFnLoop(insts, 0n, 0n, 0n, null, null, new Map(), null, 0n, null);
   return [
     nth(0n, res),
     vec(...insts),
@@ -2837,7 +2855,9 @@ function xavIndexFn(insts) {
     nth(3n, res),
     nth(4n, res),
     nth(5n, res),
-    nth(6n, res)
+    nth(6n, res),
+    nth(7n, res),
+    nth(8n, res)
   ];
 }
 

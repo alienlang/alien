@@ -582,11 +582,12 @@
 ;;                     bits 37..52 known non-nil non-fixnum GPR mask (`ptr60`), bit 53 sticky XMM taint (`k57`),
 ;;                     bit 54 sticky `xpc_*` counter taint (`k58`), bit 55 sticky writable-TC-word taint (`k59`),
 ;;                     bit 56 function-constant `need-ptr60` gate enabling `ptr60` / `'nfx-nil` refinement)
-;;  14..16: cfa, cfb, cfm (closure CFI provenance and sandbox fuel facts, Section 9d in xa_irv_mir_policy.aln): built
-;;                     fail-closed here (every GPR forged and static-derived, no guard, code-word, entry or fuel proof,
-;;                     every frame and TC word forged) and set exactly by xav-amir-st-cfi after each instruction.
+;;  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, closure-environment identity and sandbox fuel facts, Section
+;;                     9d in xa_irv_mir_policy.aln): built fail-closed here (every GPR forged and static-derived, no guard,
+;;                     code-word, entry, environment or fuel proof, every frame and TC word forged) and set exactly by
+;;                     xav-amir-mk-stf after each instruction.
 (def xav-amir-mk-st ((rsp i64) (nslots i64) (flags i64) (amask i64) (r12b i64) (vk i64) (rslots xai-rslots-map) soffs (aux i64) (nfx i64) (fpm xai-fp-map) (ubnds xai-int-int-map) (um i64) (cd i64)) -> xai-amir-st
-  (vec rsp nslots flags amask r12b vk rslots soffs aux nfx fpm ubnds um cd 4294967295 0 'all))
+  (vec rsp nslots flags amask r12b vk rslots soffs aux nfx fpm ubnds um cd 4294967295 0 'all 0))
 
 ;; Call-clobbered dead GPR mask (bits 0..15) of a packed state slot-13 word (xav-amir-mk-st).
 (defmacro xav-cd-dead (cd) `(fxand ,cd 65535))
@@ -1036,12 +1037,13 @@
             (fx= (at a 3) (at b 3))
             (fx= (at a 4) (at b 4))))))
 
-;; Check structural equality of two 17-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
+;; Check structural equality of two 18-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
 (def xav-amir-st-eq-p ((s1 xai-amir-st) (s2 xai-amir-st)) -> bool
   (or (eq s1 s2)
       (and (fx= (at s1 0) (at s2 0))
            (fx= (at s1 14) (at s2 14))
            (fx= (at s1 15) (at s2 15))
+           (fx= (at s1 17) (at s2 17))
            (xav-cfm-eq-p (at s1 16) (at s2 16))
            (fx= (at s1 1) (at s2 1))
            (fx= (at s1 2) (at s2 2))
@@ -1102,14 +1104,13 @@
               (mfpm (xav-fpm-merge fpm1 fpm2))
               (mcd (xav-cd-join (at old 13) (at new 13))))
          (bind (mub mum) (xav-ubnd-merge (at old 11) (at old 12) (at new 11) (at new 12))
-           (bind (mca mcb mcm) (xav-amir-cfi-join old new)
+           (bind (mca mcb mcm mce) (xav-amir-cfi-join old new)
              (if (and (fx= mns ns1) (fx= mfl fl1) (fx= mam (at old 3)) (fx= mb1 (at old 4))
                       (fx= mvk (at old 5)) (fx= maux (at old 8)) (fx= mnfx (at old 9))
                       (fx= mum (at old 12)) (fx= mcd (at old 13)) (eq mrs (at old 6)) (eq mfpm fpm1) (eq mub (at old 11))
-                      (fx= mca (at old 14)) (fx= mcb (at old 15)) (eq mcm (at old 16)))
+                      (fx= mca (at old 14)) (fx= mcb (at old 15)) (eq mcm (at old 16)) (fx= mce (at old 17)))
                (values t old)
-               (values t (xav-amir-st-cfi (xav-amir-mk-st rsp1 mns mfl mam mb1 mvk mrs (at old 7) maux mnfx mfpm mub mum mcd)
-                           mca mcb mcm))))))))))
+               (values t (vec rsp1 mns mfl mam mb1 mvk mrs (at old 7) maux mnfx mfpm mub mum mcd mca mcb mcm mce))))))))))
 
 ;; Running-count AIR frames (xa-be-x64-gcd, flag bit 1024): mark the slots of rbp-offset range [lo, hi) below the
 ;; active GC window (slots start at -16) and no deeper than -408 as 'uninit, freshly reserved or left unscanned across
@@ -1662,7 +1663,7 @@
 ;; just loaded with the address of a non-entry local block label: the only handler a catch record may name (the entry
 ;; block is entered only by calls and tail transfers, so it gets no handler registration edge, xav-amir-exec-blk).
 (def xav-amir-hlbl-p ((ins list) prev-ins (l2b xai-str-int-map)) -> bool
-  (and (fx= (car ins) 3) (pairp prev-ins) (equal (car prev-ins) 15) (equal (nth 1 prev-ins) (nth 3 ins))
+  (and (fx= (car ins) 3) (pairp prev-ins) (eq (car prev-ins) 15) (equal (nth 1 prev-ins) (nth 3 ins))
        (or (stringp (nth 2 prev-ins)) (numberp (nth 2 prev-ins)))
        (let ((k (xav-lbl-key (nth 2 prev-ins)))) (and (has l2b k) (fx> (get l2b k) 0)))))
 
@@ -1814,10 +1815,10 @@
   (let ((op (car ins)))
     (cond
       ((not (pairp prev-ins)) fpm)
-      ((and (fx= op 141) (equal (car prev-ins) 140) (equal (nth 2 prev-ins) (nth 1 ins)))
+      ((and (fx= op 141) (eq (car prev-ins) 140) (equal (nth 2 prev-ins) (nth 1 ins)))
        (xav-fpm-del-mask fpm (xav-bit (nth 1 ins))))
       ((and (fx= op 76) (equal (nth 1 ins) "e")
-            (or (equal (car prev-ins) 78) (equal (car prev-ins) 139))
+            (or (eq (car prev-ins) 78) (eq (car prev-ins) 139))
             (equal (nth 1 prev-ins) (nth 2 ins)) (not (equal (nth 2 prev-ins) (nth 1 prev-ins)))
             (not (equal (nth 3 ins) (nth 2 ins))))
        (let* ((d (nth 2 ins))
@@ -1898,24 +1899,6 @@
 ;; `.data`/`.bss` word, static object header or code byte is a user load or store target.
 (def- xav-amir-elbl-reg-p ((fpm xai-fp-map) r) -> bool
   (and (fx> (map-len fpm) 0) (numberp r) (fx>= r 0) (fx< r 16) (not (fx= (fxand (get-or fpm 37 0) (xav-bitm r)) 0))))
-
-;; State `st` with every GPR that holds a local code label or exact label address (fpm keys 36, 37) raw: value kind 2
-;; and no non-fixnum, header, fixnum or untag proof. A code or label address is never an Alien value, so no fixnum
-;; guard, GC root slot or callee-saved root, header untag or catch-return delivery may treat it as one (a jump-table
-;; word or a syscall's rcx would otherwise keep the kind its register had before).
-(def- xav-amir-llbl-raw-st ((st xai-amir-st)) -> xai-amir-st
-  (let ((fpm (at st 10)))
-    (if (fx= (map-len fpm) 0)
-      st
-      (let ((m (fxor (get-or fpm 36 0) (get-or fpm 37 0))))
-        (if (fx= m 0)
-          st
-          (let ((keep (fxand (fxxor m 65535) 65535))
-                (aux (at st 8)))
-            (xav-amir-mk-st (at st 0) (at st 1) (at st 2) (at st 3) (at st 4)
-              (xav-vk-clobber-mask-loop (at st 5) m 0) (at st 6) (at st 7)
-              (xav-amir-pack-aux (fxand aux keep) (fxand (fxshr aux 16) keep) (fxand (fxshr aux 32) keep))
-              (fxand (at st 9) keep) fpm (at st 11) (at st 12) (xav-cd-clr-ptr60 (at st 13) m))))))))
 
 ;; True when the rip-relative label `lbl` names a non-entry local block label (`l2b[lbl] > 0`, e.g. a catch handler)
 ;; or a jump table (`xjtbl_*`, bare or behind an XAO object prefix such as `std_xjtbl_1` (xav-amir-user-ns-p), whose
@@ -2054,7 +2037,7 @@
 ;; True when `ins` is `movzx-rb r` (141) right after `setcc cc, r` (140) in the same block: r becomes the flag value
 ;; 0 or 1 whatever it held before, so no local code label or exact label address mark survives in it.
 (def xav-amir-setcc-zext-p ((ins list) prev-ins) -> bool
-  (and (fx= (car ins) 141) (pairp prev-ins) (equal (car prev-ins) 140) (equal (nth 2 prev-ins) (nth 1 ins))))
+  (and (fx= (car ins) 141) (pairp prev-ins) (eq (car prev-ins) 140) (equal (nth 2 prev-ins) (nth 1 ins))))
 
 ;; True when `ins` reads GPRs only as memory addresses or leaves its written GPRs independent of their values (loads
 ;; of every width, xadd / xchg, which load their register from memory, pop, syscall): such a read of an exact label
@@ -2072,7 +2055,7 @@
 ;; a rip-relative label address, which turns the object's raw address (fpm key 36, xav-amir-static-obj-lbl-p) into a
 ;; value.
 (def- xav-amir-static-tag-p (prev-ins (r i64) tag (code-lbls xai-str-set)) -> bool
-  (and (pairp prev-ins) (equal (car prev-ins) 15) (equal (nth 1 prev-ins) r)
+  (and (pairp prev-ins) (eq (car prev-ins) 15) (equal (nth 1 prev-ins) r)
        (numberp tag) (>= tag 1) (<= tag 7)
        (xav-static-data-tag-p (nth 2 prev-ins) tag code-lbls)))
 

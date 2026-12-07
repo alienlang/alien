@@ -700,30 +700,6 @@
 (def xav-nfx-put ((nfx i64) (r i64) flag) -> i64
   (if flag (xav-nfx-set nfx r) (xav-nfx-clr nfx r)))
 
-;; Collect all .text code labels (0 lbl) across a list of instructions / functions (M2).
-(def xav-collect-code-lbls-insts ((insts any) (m xai-str-set)) -> xai-str-set
-  (if (not (pairp insts))
-    m
-    (let ((ins (car insts)))
-      (xav-collect-code-lbls-insts (cdr insts)
-        (if (and (pairp ins) (equal (car ins) 0) (pairp (cdr ins)))
-          (put m (xav-lbl-key (nth 1 ins)) t)
-          m)))))
-
-;; Collect all .text code labels from AIR MIR function entries `(fn-lbl meta-ngc bytes noguard insts [jtbls])`: every
-;; function label and every label defined in any function's instruction stream, with or without jump-table metadata.
-(def xav-amir-collect-code-lbls ((fents any) (m xai-str-set)) -> xai-str-set
-  (if (not (pairp fents))
-    m
-    (let* ((fe (car fents))
-           (m1 (if (and (pairp fe) (not (null (nth 0 fe))))
-                 (put m (xav-lbl-key (str (nth 0 fe))) t)
-                 m))
-           (m2 (if (and (pairp fe) (or (fx= (xav-list-len fe) 5) (fx= (xav-list-len fe) 6)))
-                 (xav-collect-code-lbls-insts (nth 4 fe) m1)
-                 m1)))
-      (xav-amir-collect-code-lbls (cdr fents) m2))))
-
 ;;; ============================================================================
 ;;; Section 2: Runtime Tables, Register Names & Opcode Classification
 ;;; ============================================================================
@@ -981,6 +957,15 @@
         (xav-rt-cca-preserve-set)
         (xav-rt-xmm-preserve-set)
         (xav-rt-xmm-partial-map)))
+
+;; Slot `k` of the runtime tables record (xav-make-rt-tables, extended per dump by xav-verify-air-form-rt with the
+;; MIR summaries in slots 5..11), or `dflt` when the record is shorter: a k-step walk instead of measuring the whole
+;; list on every call or jump the step verifies.
+(def xav-rt-tbl ((rt-tbls list) (k i64) dflt)
+  (cond
+    ((not (pairp rt-tbls)) dflt)
+    ((fx<= k 0) (car rt-tbls))
+    (t (xav-rt-tbl (cdr rt-tbls) (fx- k 1) dflt))))
 
 ;; Convert a register index 0..15 into its single-bit 16-bit mask.
 (def xav-bit ((r i64)) -> i64 (fxshl 1 r))
@@ -1315,16 +1300,6 @@
             (n (len lbl)))
         (and (fx< after n) (xav-all-digits-p lbl after n))))))
 
-;; Collect valid local label definitions `(0 lbl)` in an instruction stream into a map.
-(def xav-collect-labels-loop ((insts list) (m xai-str-set)) -> xai-str-set
-  (if (null insts)
-    m
-    (let ((ins (car insts)))
-      (if (and (pairp ins) (numberp (car ins)) (fx= (car ins) 0)
-               (fx= (xav-list-len ins) 2) (xav-lbl-operand-ok-p (xav-i1 ins)))
-        (xav-collect-labels-loop (cdr insts) (put m (xav-lbl-key (xav-i1 ins)) t))
-        (xav-collect-labels-loop (cdr insts) m)))))
-
 ;; Index function instructions into map (idx -> ins), lbl-to-idx map, local-lbls list, block-starts set
 ;; Return true if an instruction terminates a basic block (branch, jump, ret, jmp-r, or trap call).
 (def xav-is-term-inst-p ((ins list)) -> bool
@@ -1362,16 +1337,30 @@
                         (and (fx< off 336) (fx> (fx+ off 8) 328)))))))
     (else nil)))
 
-;; Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, and
-;; packed need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`) without intermediate `bstarts`/`l2i`/`i2b` sorting.
+;; True when MIR instruction `ins` (opcode `op`) reads the closure CFI or fuel state of Section 9d (a static CFI sink):
+;; an indirect call or jump, a sandbox fuel store, or a direct transfer to a closure-taking runtime routine
+;; (xav-amir-cfi-rt-kind). A function with no such sink and no direct transfer into an r10-reading closure body is
+;; verified with fail-closed constant CFI slots (xav-amir-verify-fn), so no CFI word is computed for it.
+(def- xav-inst-needs-cfi-p ((ins list) (op i64)) -> bool
+  (case op
+    ((59 60) t)
+    (71 (and (pairp (cdr ins)) (equal (xav-i1 ins) 328)))
+    ((5 6) (and (pairp (cdr ins)) (pairp (cdr (cdr ins))) (fx> (xav-amir-cfi-rt-kind (xav-i2 ins)) 0)))
+    ((7 8 9) (and (pairp (cdr ins)) (fx> (xav-amir-cfi-rt-kind (xav-i1 ins)) 0)))
+    (else nil)))
+
+;; Single-pass CFG builder: builds flat block-range vector `(cons start end)`, block count, `l2b`, label list, packed
+;; need bits (bit 0 = `need-ubnd`, bit 1 = `need-ptr60`, bit 2 = the static CFI sink flag `need-cfi`,
+;; xav-inst-needs-cfi-p) and the user function entries whose exact address a lea-rip takes (`erefs`), without
+;; intermediate `bstarts`/`l2i`/`i2b` sorting.
 (def xav-index-fn-loop ((insts list) (idx i64) (cur-start i64) (nb i64) (prev-term bool)
-                        (bacc list) (l2b xai-str-int-map) (llist list) (nf-bits i64)) -> list
+                        (bacc list) (l2b xai-str-int-map) (llist list) (nf-bits i64) (erefs list)) -> list
   (if (null insts)
     (let* ((has-tail (fx< cur-start idx))
            (bacc2 (if has-tail (cons (cons cur-start idx) bacc) bacc))
            (nb2 (if has-tail (fx+ nb 1) nb)))
       (list idx (apply vec (reverse bacc2)) nb2 l2b (reverse llist)
-            (not (fx= (fxand nf-bits 1) 0)) (not (fx= (fxand nf-bits 2) 0))))
+            (not (fx= (fxand nf-bits 1) 0)) (not (fx= (fxand nf-bits 2) 0)) (not (fx= (fxand nf-bits 4) 0)) erefs))
     (let* ((ins (car insts))
            (op (car ins))
            (is-lbl (and (fx= op 0) (pairp (cdr ins))))
@@ -1383,13 +1372,22 @@
            (llist1 (if is-lbl (cons (xav-i1 ins) llist) llist))
            (term-p (xav-is-term-inst-p ins))
            (nf1 (if (and (fx= (fxand nf-bits 1) 0) (xav-inst-needs-ubnd-p ins op)) (fxor nf-bits 1) nf-bits))
-           (nf2 (if (and (fx= (fxand nf1 2) 0) (xav-inst-needs-ptr60-p ins op)) (fxor nf1 2) nf1)))
-      (xav-index-fn-loop (cdr insts) (fx+ idx 1) cs1 nb1 term-p bacc1 l2b1 llist1 nf2))))
+           (nf2 (if (and (fx= (fxand nf1 2) 0) (xav-inst-needs-ptr60-p ins op)) (fxor nf1 2) nf1))
+           (nf3 (if (and (fx= (fxand nf2 4) 0) (xav-inst-needs-cfi-p ins op)) (fxor nf2 4) nf2))
+           (er1 (if (and (fx= op 15) (pairp (cdr ins)) (pairp (cdr (cdr ins))) (stringp (xav-i2 ins))
+                         (fx>= (string-find (xav-i2 ins) "xfn" 0) 0)
+                         (or (xav-amir-user-ns-p (xav-i2 ins) "xfn_") (xav-amir-user-ns-p (xav-i2 ins) "xfn:")))
+                  (cons (xav-i2 ins) erefs)
+                  erefs)))
+      (xav-index-fn-loop (cdr insts) (fx+ idx 1) cs1 nb1 term-p bacc1 l2b1 llist1 nf3 er1))))
 
-;; Build O(1) instruction vector, flat block vector, block count, `l2b`, label list, `need-ubnd`, and `need-ptr60` in one pass.
+;; Build O(1) instruction vector, flat block vector, block count, `l2b` map, label list, `need-ubnd`, `need-ptr60`, the
+;; static CFI sink flag and the lea-rip user entry references (xav-index-fn-loop) in one pass:
+;; (n imap bvec nb l2b llist need-ubnd need-ptr60 need-cfi erefs).
 (def xav-index-fn ((insts list)) -> list
-  (let ((res (xav-index-fn-loop insts 0 0 0 nil nil (map) nil 0)))
-    (list (nth 0 res) (apply vec insts) (nth 1 res) (nth 2 res) (nth 3 res) (nth 4 res) (nth 5 res) (nth 6 res))))
+  (let ((res (xav-index-fn-loop insts 0 0 0 nil nil (map) nil 0 nil)))
+    (list (nth 0 res) (apply vec insts) (nth 1 res) (nth 2 res) (nth 3 res) (nth 4 res) (nth 5 res) (nth 6 res)
+          (nth 7 res) (nth 8 res))))
 
 ;; Check if jmp-r at last-idx is a case jump-table dispatch:
 ;; Pattern: (15 base "...Lctbl_<tid>") followed by (44 dst base idx) followed by (60 dst)

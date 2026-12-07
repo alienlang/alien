@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 147 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 153 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/4, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
 
@@ -132,96 +132,96 @@ xav_a64_mem_scale(Op) ->
 xav_a64_chk_inst_g1(Ins, FnName, Idx, Op) ->
     N = xav_list_len(Ins),
     case Op of
-        lbl -> case ((N =:= 2) andalso (not al_null(al_nth(1, Ins)))) of
+        lbl -> case ((N =:= 2) andalso (not al_null(xav_i1(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid lbl")
         end;
         AlCase_1 when AlCase_1 =:= movz; AlCase_1 =:= movk; AlCase_1 =:= movn -> case ((N =:= 4) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(2, Ins))) andalso
-            (al_nth(2, Ins) >= 0) andalso
-            (al_nth(2, Ins) =< 65535) andalso
-            al_truthy(xav_a64_fx_p(al_nth(3, Ins))) andalso
-            (al_nth(3, Ins) >= 0) andalso
-            (al_nth(3, Ins) =< 3)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i2(Ins))) andalso
+            (xav_i2(Ins) >= 0) andalso
+            (xav_i2(Ins) =< 65535) andalso
+            al_truthy(xav_a64_fx_p(xav_i3(Ins))) andalso
+            (xav_i3(Ins) >= 0) andalso
+            (xav_i3(Ins) =< 3)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movw operand")
         end;
         AlCase_2 when AlCase_2 =:= 'mov-rr'; AlCase_2 =:= 'mvn-r'; AlCase_2 =:= 'neg-r'; AlCase_2 =:= clz; AlCase_2 =:= rbit; AlCase_2 =:= rev; AlCase_2 =:= rev32; AlCase_2 =:= 'fsqrt-d'; AlCase_2 =:= 'fmov-dd'; AlCase_2 =:= 'fmov-dx'; AlCase_2 =:= 'fmov-xd'; AlCase_2 =:= 'scvtf-dx'; AlCase_2 =:= 'fcvtzs-xd'; AlCase_2 =:= 'fsqrt-s'; AlCase_2 =:= 'fmov-ss'; AlCase_2 =:= 'fmov-sx'; AlCase_2 =:= 'fmov-xs'; AlCase_2 =:= 'fcvt-ds'; AlCase_2 =:= 'fcvt-sd'; AlCase_2 =:= 'cnt-8b'; AlCase_2 =:= 'addv-8b'; AlCase_2 =:= 'ldar-x'; AlCase_2 =:= 'stlr-x'; AlCase_2 =:= 'ldar-w'; AlCase_2 =:= 'stlr-w'; AlCase_2 =:= 'ldar-h'; AlCase_2 =:= 'stlr-h'; AlCase_2 =:= 'ldar-b'; AlCase_2 =:= 'stlr-b'; AlCase_2 =:= 'ldaxr-x'; AlCase_2 =:= 'ldaxr-w'; AlCase_2 =:= 'ldaxr-h'; AlCase_2 =:= 'ldaxr-b'; AlCase_2 =:= 'fcmp-d'; AlCase_2 =:= 'fcmp-s'; AlCase_2 =:= 'cmp-r'; AlCase_2 =:= 'cmp-sp'; AlCase_2 =:= 'cmp-r-asr63'; AlCase_2 =:= 'tst-r' -> case ((N =:= 3) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins)))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid 2-reg operand")
         end;
         AlCase_3 when AlCase_3 =:= 'stlxr-x'; AlCase_3 =:= 'stlxr-w'; AlCase_3 =:= 'stlxr-h'; AlCase_3 =:= 'stlxr-b' -> case ((N =:= 4) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-            (not (al_nth(1, Ins) =:= al_nth(2, Ins))) andalso
-            (not (al_nth(1, Ins) =:= al_nth(3, Ins)))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+            (not (xav_i1(Ins) =:= xav_i2(Ins))) andalso
+            (not (xav_i1(Ins) =:= xav_i3(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid stlxr operand")
         end;
         AlCase_4 when AlCase_4 =:= 'add-r'; AlCase_4 =:= 'adds-r'; AlCase_4 =:= 'sub-r'; AlCase_4 =:= 'subs-r'; AlCase_4 =:= 'add-ext'; AlCase_4 =:= 'sub-ext'; AlCase_4 =:= 'and-r'; AlCase_4 =:= 'bic-r'; AlCase_4 =:= 'orr-r'; AlCase_4 =:= 'eor-r'; AlCase_4 =:= 'orn-r'; AlCase_4 =:= mul; AlCase_4 =:= smulh; AlCase_4 =:= umulh; AlCase_4 =:= sdiv; AlCase_4 =:= udiv; AlCase_4 =:= lslv; AlCase_4 =:= lsrv; AlCase_4 =:= asrv; AlCase_4 =:= rorv; AlCase_4 =:= rorv32; AlCase_4 =:= 'fadd-d'; AlCase_4 =:= 'fsub-d'; AlCase_4 =:= 'fmul-d'; AlCase_4 =:= 'fdiv-d'; AlCase_4 =:= 'fadd-s'; AlCase_4 =:= 'fsub-s'; AlCase_4 =:= 'fmul-s'; AlCase_4 =:= 'fdiv-s'; AlCase_4 =:= crc32cb; AlCase_4 =:= crc32ch; AlCase_4 =:= crc32cw; AlCase_4 =:= crc32cx; AlCase_4 =:= 'v-sha256h'; AlCase_4 =:= 'v-sha256h2'; AlCase_4 =:= 'v-sha256su1'; AlCase_4 =:= 'casal-x'; AlCase_4 =:= 'casal-w'; AlCase_4 =:= 'casal-h'; AlCase_4 =:= 'casal-b'; AlCase_4 =:= 'ldaddal-x'; AlCase_4 =:= 'ldaddal-w'; AlCase_4 =:= 'ldaddal-h'; AlCase_4 =:= 'ldaddal-b'; AlCase_4 =:= 'swpal-x'; AlCase_4 =:= 'swpal-w'; AlCase_4 =:= 'swpal-h'; AlCase_4 =:= 'swpal-b'; AlCase_4 =:= 'ldsetal-x'; AlCase_4 =:= 'ldsetal-w'; AlCase_4 =:= 'ldclral-x'; AlCase_4 =:= 'ldclral-w' -> case ((N =:= 4) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins)))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid 3-reg operand")
         end;
         AlCase_5 when AlCase_5 =:= 'add-r-lsl'; AlCase_5 =:= 'add-r-lsr'; AlCase_5 =:= 'add-r-asr'; AlCase_5 =:= 'sub-r-lsl'; AlCase_5 =:= 'sub-r-lsr'; AlCase_5 =:= 'sub-r-asr'; AlCase_5 =:= 'and-r-lsl'; AlCase_5 =:= 'and-r-lsr'; AlCase_5 =:= 'and-r-asr'; AlCase_5 =:= 'orr-r-lsl'; AlCase_5 =:= 'orr-r-lsr'; AlCase_5 =:= 'orr-r-asr'; AlCase_5 =:= 'eor-r-lsl'; AlCase_5 =:= 'eor-r-lsr'; AlCase_5 =:= 'eor-r-asr' -> case ((N =:= 5) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(4, Ins))) andalso
-            (al_nth(4, Ins) >= 0) andalso
-            (al_nth(4, Ins) =< 63)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i4(Ins))) andalso
+            (xav_i4(Ins) >= 0) andalso
+            (xav_i4(Ins) =< 63)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid shifted 3-reg operand")
         end;
         AlCase_6 when AlCase_6 =:= 'cmp-r-lsl'; AlCase_6 =:= 'cmp-r-lsr'; AlCase_6 =:= 'cmp-r-asr'; AlCase_6 =:= 'tst-r-lsl'; AlCase_6 =:= 'tst-r-lsr'; AlCase_6 =:= 'tst-r-asr' -> case ((N =:= 4) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(3, Ins))) andalso
-            (al_nth(3, Ins) >= 0) andalso
-            (al_nth(3, Ins) =< 63)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i3(Ins))) andalso
+            (xav_i3(Ins) >= 0) andalso
+            (xav_i3(Ins) =< 63)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid shifted cmp/tst operand")
         end;
         AlCase_7 when AlCase_7 =:= msub; AlCase_7 =:= madd; AlCase_7 =:= 'fmadd-d'; AlCase_7 =:= 'fmadd-s'; AlCase_7 =:= 'fmsub-d'; AlCase_7 =:= 'fmsub-s' -> case ((N =:= 5) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(4, Ins)))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i4(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid 4-reg operand")
         end;
         AlCase_8 when AlCase_8 =:= 'add-i'; AlCase_8 =:= 'add-i12'; AlCase_8 =:= 'sub-i'; AlCase_8 =:= 'sub-i12'; AlCase_8 =:= 'adds-i'; AlCase_8 =:= 'adds-i12'; AlCase_8 =:= 'subs-i'; AlCase_8 =:= 'subs-i12' -> case ((N =:= 4) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(3, Ins))) andalso
-            (al_nth(3, Ins) >= 0) andalso
-            (al_nth(3, Ins) =< 4095)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i3(Ins))) andalso
+            (xav_i3(Ins) >= 0) andalso
+            (xav_i3(Ins) =< 4095)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid imm12 operand")
         end;
         AlCase_9 when AlCase_9 =:= 'cmp-i'; AlCase_9 =:= 'cmp-i12'; AlCase_9 =:= 'cmn-i'; AlCase_9 =:= 'cmn-i12' -> case ((N =:= 3) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(2, Ins))) andalso
-            (al_nth(2, Ins) >= 0) andalso
-            (al_nth(2, Ins) =< 4095)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i2(Ins))) andalso
+            (xav_i2(Ins) >= 0) andalso
+            (xav_i2(Ins) =< 4095)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid cmp-i operand")
         end;
         'ccmp-i' -> case ((N =:= 5) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(2, Ins))) andalso
-            (al_nth(2, Ins) >= 0) andalso
-            (al_nth(2, Ins) =< 31) andalso
-            al_truthy(xav_a64_fx_p(al_nth(3, Ins))) andalso
-            (al_nth(3, Ins) >= 0) andalso
-            (al_nth(3, Ins) =< 15) andalso
-            al_truthy(xav_a64_cc_p(al_nth(4, Ins)))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i2(Ins))) andalso
+            (xav_i2(Ins) >= 0) andalso
+            (xav_i2(Ins) =< 31) andalso
+            al_truthy(xav_a64_fx_p(xav_i3(Ins))) andalso
+            (xav_i3(Ins) >= 0) andalso
+            (xav_i3(Ins) =< 15) andalso
+            al_truthy(xav_a64_cc_p(xav_i4(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid ccmp-i operand")
         end;
@@ -230,60 +230,60 @@ xav_a64_chk_inst_g1(Ins, FnName, Idx, Op) ->
             false -> 63
         end,
         case ((N =:= 4) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(3, Ins))) andalso
-            (al_nth(3, Ins) >= 0) andalso
-            (al_nth(3, Ins) =< Lim)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i3(Ins))) andalso
+            (xav_i3(Ins) >= 0) andalso
+            (xav_i3(Ins) =< Lim)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid rotate operand")
         end;
         AlCase_11 when AlCase_11 =:= 'and-bm'; AlCase_11 =:= 'orr-bm'; AlCase_11 =:= 'eor-bm'; AlCase_11 =:= 'and-bm0'; AlCase_11 =:= 'orr-bm0'; AlCase_11 =:= 'eor-bm0' -> case ((N =:= 5) andalso
-            al_truthy(xav_a64_gpr30_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(3, Ins))) andalso
-            (al_nth(3, Ins) >= 0) andalso
-            (al_nth(3, Ins) =< 63) andalso
-            al_truthy(xav_a64_fx_p(al_nth(4, Ins))) andalso
-            (al_nth(4, Ins) >= 0) andalso
-            (al_nth(4, Ins) =< 63)) of
+            al_truthy(xav_a64_gpr30_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i3(Ins))) andalso
+            (xav_i3(Ins) >= 0) andalso
+            (xav_i3(Ins) =< 63) andalso
+            al_truthy(xav_a64_fx_p(xav_i4(Ins))) andalso
+            (xav_i4(Ins) >= 0) andalso
+            (xav_i4(Ins) =< 63)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid logical bitmask operand (rd=31 writes sp)")
         end;
         AlCase_12 when AlCase_12 =:= ubfm; AlCase_12 =:= sbfm -> case ((N =:= 5) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(3, Ins))) andalso
-            (al_nth(3, Ins) >= 0) andalso
-            (al_nth(3, Ins) =< 63) andalso
-            al_truthy(xav_a64_fx_p(al_nth(4, Ins))) andalso
-            (al_nth(4, Ins) >= 0) andalso
-            (al_nth(4, Ins) =< 63)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i3(Ins))) andalso
+            (xav_i3(Ins) >= 0) andalso
+            (xav_i3(Ins) =< 63) andalso
+            al_truthy(xav_a64_fx_p(xav_i4(Ins))) andalso
+            (xav_i4(Ins) >= 0) andalso
+            (xav_i4(Ins) =< 63)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid bitfield operand")
         end;
         AlCase_13 when AlCase_13 =:= 'tst-bm'; AlCase_13 =:= 'tst-bm0' -> case ((N =:= 4) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(2, Ins))) andalso
-            (al_nth(2, Ins) >= 0) andalso
-            (al_nth(2, Ins) =< 63) andalso
-            al_truthy(xav_a64_fx_p(al_nth(3, Ins))) andalso
-            (al_nth(3, Ins) >= 0) andalso
-            (al_nth(3, Ins) =< 63)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i2(Ins))) andalso
+            (xav_i2(Ins) >= 0) andalso
+            (xav_i2(Ins) =< 63) andalso
+            al_truthy(xav_a64_fx_p(xav_i3(Ins))) andalso
+            (xav_i3(Ins) >= 0) andalso
+            (xav_i3(Ins) =< 63)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid tst-bm operand")
         end;
         AlCase_14 when AlCase_14 =:= csel; AlCase_14 =:= csinc; AlCase_14 =:= csinv; AlCase_14 =:= csneg; AlCase_14 =:= 'fcsel-d' -> case ((N =:= 5) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-            al_truthy(xav_a64_cc_p(al_nth(4, Ins)))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+            al_truthy(xav_a64_cc_p(xav_i4(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid csel operand")
         end;
         cset -> case ((N =:= 3) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_cc_p(al_nth(2, Ins)))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_cc_p(xav_i2(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid cset operand")
         end;
@@ -296,137 +296,129 @@ xav_a64_chk_inst_g1(Ins, FnName, Idx, Op) ->
 xav_a64_chk_inst_g2(Ins, FnName, Idx, Op, N) ->
     case Op of
         AlCase_1 when AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'ldur-w'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'ldursw-x'; AlCase_1 =:= 'ldur-h'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'ldursh-x'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'stur-b'; AlCase_1 =:= 'ldursb-x'; AlCase_1 =:= 'ldur-d'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'ldur-s'; AlCase_1 =:= 'stur-s'; AlCase_1 =:= 'ldur-q'; AlCase_1 =:= 'stur-q' -> case ((N =:= 4) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(3, Ins))) andalso
-            (al_nth(3, Ins) >= -256) andalso
-            (al_nth(3, Ins) =< 255)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i3(Ins))) andalso
+            (xav_i3(Ins) >= -256) andalso
+            (xav_i3(Ins) =< 255)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid unscaled mem simm9 operand")
         end;
         AlCase_2 when AlCase_2 =:= 'ldr-x'; AlCase_2 =:= 'str-x'; AlCase_2 =:= 'ldr-w'; AlCase_2 =:= 'str-w'; AlCase_2 =:= 'ldrsw-x'; AlCase_2 =:= 'ldr-h'; AlCase_2 =:= 'str-h'; AlCase_2 =:= 'ldrsh-x'; AlCase_2 =:= 'ldr-b'; AlCase_2 =:= 'str-b'; AlCase_2 =:= 'ldrsb-x'; AlCase_2 =:= 'ldr-d'; AlCase_2 =:= 'str-d'; AlCase_2 =:= 'ldr-s'; AlCase_2 =:= 'str-s'; AlCase_2 =:= 'ldr-q'; AlCase_2 =:= 'str-q' -> Sc = xav_a64_mem_scale(Op),
         case ((N =:= 4) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(3, Ins))) andalso
-            (al_nth(3, Ins) >= 0) andalso
-            (al_nth(3, Ins) =< al_wrap((4095 * Sc))) andalso
-            (al_mod(al_nth(3, Ins), Sc) =:= 0)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i3(Ins))) andalso
+            (xav_i3(Ins) >= 0) andalso
+            (xav_i3(Ins) =< al_wrap((4095 * Sc))) andalso
+            (al_mod(xav_i3(Ins), Sc) =:= 0)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid scaled mem operand")
         end;
         AlCase_3 when AlCase_3 =:= 'ldr-rx'; AlCase_3 =:= 'str-rx'; AlCase_3 =:= 'ldr-rw'; AlCase_3 =:= 'str-rw'; AlCase_3 =:= 'ldrsw-rx'; AlCase_3 =:= 'ldr-rh'; AlCase_3 =:= 'str-rh'; AlCase_3 =:= 'ldrsh-rx'; AlCase_3 =:= 'ldr-rb'; AlCase_3 =:= 'str-rb'; AlCase_3 =:= 'ldrsb-rx'; AlCase_3 =:= 'ldr-rd'; AlCase_3 =:= 'str-rd'; AlCase_3 =:= 'ldr-rs'; AlCase_3 =:= 'str-rs'; AlCase_3 =:= 'ldr-rq'; AlCase_3 =:= 'str-rq' -> case ((N =:= 5) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(4, Ins))) andalso
-            ((al_nth(4, Ins) =:= 0) orelse (al_nth(4, Ins) =:= 1))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i4(Ins))) andalso
+            ((xav_i4(Ins) =:= 0) orelse (xav_i4(Ins) =:= 1))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid reg-offset mem operand")
         end;
         'stp-pre' -> case (not ((N =:= 5) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(4, Ins))) andalso
-            (al_nth(4, Ins) >= -64) andalso
-            (al_nth(4, Ins) =< 63))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i4(Ins))) andalso
+            (xav_i4(Ins) >= -64) andalso
+            (xav_i4(Ins) =< 63))) of
             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid stp-pre operand");
-            false -> case (not (al_nth(3, Ins) =:= 31)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden stp-pre writeback on non-sp base x" ++ al_str(al_nth(3, Ins)));
+            false -> case (not (xav_i3(Ins) =:= 31)) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden stp-pre writeback on non-sp base x" ++ al_str(xav_i3(Ins)));
                 false -> ""
             end
         end;
         AlCase_4 when AlCase_4 =:= 'stp-off'; AlCase_4 =:= 'stp-d-off'; AlCase_4 =:= 'stp-q-off' -> case ((N =:= 5) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(4, Ins))) andalso
-            (al_nth(4, Ins) >= -64) andalso
-            (al_nth(4, Ins) =< 63)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i4(Ins))) andalso
+            (xav_i4(Ins) >= -64) andalso
+            (xav_i4(Ins) =< 63)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid stp pair operand")
         end;
         'ldp-post' -> case (not ((N =:= 5) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            (not (al_nth(1, Ins) =:= al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(4, Ins))) andalso
-            (al_nth(4, Ins) >= -64) andalso
-            (al_nth(4, Ins) =< 63))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            (not (xav_i1(Ins) =:= xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i4(Ins))) andalso
+            (xav_i4(Ins) >= -64) andalso
+            (xav_i4(Ins) =< 63))) of
             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid ldp-post operand");
-            false -> case (not (al_nth(3, Ins) =:= 31)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden ldp-post writeback on non-sp base x" ++ al_str(al_nth(3, Ins)));
+            false -> case (not (xav_i3(Ins) =:= 31)) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden ldp-post writeback on non-sp base x" ++ al_str(xav_i3(Ins)));
                 false -> ""
             end
         end;
         AlCase_5 when AlCase_5 =:= 'ldp-off'; AlCase_5 =:= 'ldp-d-off'; AlCase_5 =:= 'ldp-q-off' -> case ((N =:= 5) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            (not (al_nth(1, Ins) =:= al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(4, Ins))) andalso
-            (al_nth(4, Ins) >= -64) andalso
-            (al_nth(4, Ins) =< 63)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            (not (xav_i1(Ins) =:= xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i4(Ins))) andalso
+            (xav_i4(Ins) >= -64) andalso
+            (xav_i4(Ins) =< 63)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid ldp pair operand")
         end;
-        AlCase_6 when AlCase_6 =:= b; AlCase_6 =:= bl -> case ((N =:= 2) andalso (not al_null(al_nth(1, Ins)))) of
+        AlCase_6 when AlCase_6 =:= b; AlCase_6 =:= bl -> case ((N =:= 2) andalso (not al_null(xav_i1(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": missing branch target")
         end;
-        bcond -> case ((N =:= 3) andalso
-            al_truthy(xav_a64_cc_p(al_nth(1, Ins))) andalso
-            (not al_null(al_nth(2, Ins)))) of
+        bcond -> case ((N =:= 3) andalso al_truthy(xav_a64_cc_p(xav_i1(Ins))) andalso (not al_null(xav_i2(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid bcond operand")
         end;
-        AlCase_7 when AlCase_7 =:= cbz; AlCase_7 =:= cbnz -> case ((N =:= 3) andalso
-            al_truthy(xav_a64_gpr30_p(al_nth(1, Ins))) andalso
-            (not al_null(al_nth(2, Ins)))) of
+        AlCase_7 when AlCase_7 =:= cbz; AlCase_7 =:= cbnz -> case ((N =:= 3) andalso al_truthy(xav_a64_gpr30_p(xav_i1(Ins))) andalso (not al_null(xav_i2(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid cbz/cbnz operand")
         end;
         AlCase_8 when AlCase_8 =:= tbz; AlCase_8 =:= tbnz -> case ((N =:= 4) andalso
-            al_truthy(xav_a64_gpr30_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(2, Ins))) andalso
-            (al_nth(2, Ins) >= 0) andalso
-            (al_nth(2, Ins) =< 63) andalso
-            (not al_null(al_nth(3, Ins)))) of
+            al_truthy(xav_a64_gpr30_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i2(Ins))) andalso
+            (xav_i2(Ins) >= 0) andalso
+            (xav_i2(Ins) =< 63) andalso
+            (not al_null(xav_i3(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid tbz/tbnz operand")
         end;
-        'adr-lbl' -> case ((N =:= 3) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            (not al_null(al_nth(2, Ins)))) of
+        'adr-lbl' -> case ((N =:= 3) andalso al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso (not al_null(xav_i2(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid adr-lbl operand")
         end;
         'adr-lbl-add' -> case ((N =:= 4) andalso
-            al_truthy(xav_a64_gpr30_p(al_nth(1, Ins))) andalso
-            (not al_null(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(3, Ins))) andalso
-            (al_nth(3, Ins) >= 0) andalso
-            (al_nth(3, Ins) =< 7)) of
+            al_truthy(xav_a64_gpr30_p(xav_i1(Ins))) andalso
+            (not al_null(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i3(Ins))) andalso
+            (xav_i3(Ins) >= 0) andalso
+            (xav_i3(Ins) =< 7)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid adr-lbl-add operand")
         end;
-        'adr-ldr-x' -> case ((N =:= 3) andalso
-            al_truthy(xav_a64_gpr30_p(al_nth(1, Ins))) andalso
-            (not al_null(al_nth(2, Ins)))) of
+        'adr-ldr-x' -> case ((N =:= 3) andalso al_truthy(xav_a64_gpr30_p(xav_i1(Ins))) andalso (not al_null(xav_i2(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid adr-ldr-x operand")
         end;
         'adr-str-x' -> case ((N =:= 4) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_gpr30_p(al_nth(2, Ins))) andalso
-            (not (al_nth(1, Ins) =:= al_nth(2, Ins))) andalso
-            (not al_null(al_nth(3, Ins)))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_gpr30_p(xav_i2(Ins))) andalso
+            (not (xav_i1(Ins) =:= xav_i2(Ins))) andalso
+            (not al_null(xav_i3(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid adr-str-x operand")
         end;
-        AlCase_9 when AlCase_9 =:= br; AlCase_9 =:= blr -> case ((N =:= 2) andalso al_truthy(xav_a64_gpr30_p(al_nth(1, Ins)))) of
+        AlCase_9 when AlCase_9 =:= br; AlCase_9 =:= blr -> case ((N =:= 2) andalso al_truthy(xav_a64_gpr30_p(xav_i1(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid indirect branch operand")
         end;
@@ -438,58 +430,58 @@ xav_a64_chk_inst_g2(Ins, FnName, Idx, Op, N) ->
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": align32 is only allowed at function entry (index 0)")
         end;
-        brk -> case ((N =:= 2) andalso al_truthy(xav_a64_fx_p(al_nth(1, Ins))) andalso (al_nth(1, Ins) =:= 0)) of
+        brk -> case ((N =:= 2) andalso al_truthy(xav_a64_fx_p(xav_i1(Ins))) andalso (xav_i1(Ins) =:= 0)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid brk immediate")
         end;
         AlCase_11 when AlCase_11 =:= 'v-add'; AlCase_11 =:= 'v-sub'; AlCase_11 =:= 'v-mul'; AlCase_11 =:= 'v-mla'; AlCase_11 =:= 'v-smin'; AlCase_11 =:= 'v-smax'; AlCase_11 =:= 'v-cmeq'; AlCase_11 =:= 'v-cmgt'; AlCase_11 =:= 'v-fadd'; AlCase_11 =:= 'v-fsub'; AlCase_11 =:= 'v-fmul'; AlCase_11 =:= 'v-fmla'; AlCase_11 =:= 'v-fcmeq'; AlCase_11 =:= 'v-fcmgt'; AlCase_11 =:= 'v-orr'; AlCase_11 =:= 'v-and'; AlCase_11 =:= 'v-bsl' -> case ((N =:= 5) andalso
-            al_truthy(xav_a64_v_arr_p(Op, al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(4, Ins)))) of
+            al_truthy(xav_a64_v_arr_p(Op, xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i4(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid NEON 3-reg operand")
         end;
         'v-eor' -> case (((N =:= 5) andalso
-                al_truthy(xav_a64_v_arr_p(Op, al_nth(1, Ins))) andalso
-                al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-                al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-                al_truthy(xav_a64_reg31_p(al_nth(4, Ins)))) orelse
+                al_truthy(xav_a64_v_arr_p(Op, xav_i1(Ins))) andalso
+                al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+                al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+                al_truthy(xav_a64_reg31_p(xav_i4(Ins)))) orelse
             ((N =:= 4) andalso
-                al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-                al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-                al_truthy(xav_a64_reg31_p(al_nth(3, Ins))))) of
+                al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+                al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+                al_truthy(xav_a64_reg31_p(xav_i3(Ins))))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid NEON v-eor operand")
         end;
         AlCase_12 when AlCase_12 =:= 'v-mov'; AlCase_12 =:= 'v-fcvtl'; AlCase_12 =:= 'v-fcvtl2'; AlCase_12 =:= 'v-sxtl'; AlCase_12 =:= 'v-addp-d'; AlCase_12 =:= 'v-faddp-d'; AlCase_12 =:= 'v-rev32'; AlCase_12 =:= 'v-sha256su0' -> case ((N =:= 3) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins)))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid NEON 2-reg operand")
         end;
         AlCase_13 when AlCase_13 =:= 'v-addv'; AlCase_13 =:= 'v-sminv'; AlCase_13 =:= 'v-smaxv'; AlCase_13 =:= 'v-dup-gpr' -> case ((N =:= 4) andalso
-            al_truthy(xav_a64_v_arr_p(Op, al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins)))) of
+            al_truthy(xav_a64_v_arr_p(Op, xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid NEON 2-reg-arr operand")
         end;
         AlCase_14 when AlCase_14 =:= 'v-ushr'; AlCase_14 =:= 'v-usra' -> case ((N =:= 5) andalso
-            al_truthy(xav_a64_v_arr_p(Op, al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(4, Ins))) andalso
-            (al_nth(4, Ins) >= 1) andalso
-            (al_nth(4, Ins) =< xav_a64_v_ebits(al_nth(1, Ins)))) of
+            al_truthy(xav_a64_v_arr_p(Op, xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i4(Ins))) andalso
+            (xav_i4(Ins) >= 1) andalso
+            (xav_i4(Ins) =< xav_a64_v_ebits(xav_i1(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid NEON shift operand")
         end;
         'v-dup-elt' -> case ((N =:= 5) andalso
-            al_truthy(xav_a64_v_arr_p(Op, al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(3, Ins))) andalso
-            al_truthy(xav_a64_v_lane_p(xav_a64_v_ebits(al_nth(1, Ins)), al_nth(4, Ins)))) of
+            al_truthy(xav_a64_v_arr_p(Op, xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i3(Ins))) andalso
+            al_truthy(xav_a64_v_lane_p(xav_a64_v_ebits(xav_i1(Ins)), xav_i4(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid NEON dup-elt operand")
         end;
@@ -500,21 +492,21 @@ xav_a64_chk_inst_g2(Ins, FnName, Idx, Op, N) ->
             _ -> 64
         end,
         case ((N =:= 4) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(2, Ins))) andalso
-            al_truthy(xav_a64_v_lane_p(Eb, al_nth(3, Ins)))) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_reg31_p(xav_i2(Ins))) andalso
+            al_truthy(xav_a64_v_lane_p(Eb, xav_i3(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid NEON lane operand")
         end;
-        'v-movi0' -> case ((N =:= 2) andalso al_truthy(xav_a64_reg31_p(al_nth(1, Ins)))) of
+        'v-movi0' -> case ((N =:= 2) andalso al_truthy(xav_a64_reg31_p(xav_i1(Ins)))) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid NEON movi0 operand")
         end;
         'fmov-di' -> case ((N =:= 3) andalso
-            al_truthy(xav_a64_reg31_p(al_nth(1, Ins))) andalso
-            al_truthy(xav_a64_fx_p(al_nth(2, Ins))) andalso
-            (al_nth(2, Ins) >= 0) andalso
-            (al_nth(2, Ins) =< 255)) of
+            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+            al_truthy(xav_a64_fx_p(xav_i2(Ins))) andalso
+            (xav_i2(Ins) >= 0) andalso
+            (xav_i2(Ins) =< 255)) of
             true -> "";
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid fmov immediate operand")
         end;
@@ -753,18 +745,24 @@ xav_a64_value_cell_lbl_p(Lbl) ->
 xav_a64_gpr_write_mask(Ins) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= lbl; AlCase_1 =:= b; AlCase_1 =:= bcond; AlCase_1 =:= cbz; AlCase_1 =:= cbnz; AlCase_1 =:= tbz; AlCase_1 =:= tbnz; AlCase_1 =:= br; AlCase_1 =:= ret; AlCase_1 =:= nop; AlCase_1 =:= align32; AlCase_1 =:= 'dmb-ish'; AlCase_1 =:= 'dmb-ishld'; AlCase_1 =:= 'dmb-oshld'; AlCase_1 =:= 'dmb-osh'; AlCase_1 =:= 'dsb-ish'; AlCase_1 =:= 'dsb-sy'; AlCase_1 =:= isb; AlCase_1 =:= yield; AlCase_1 =:= clrex; AlCase_1 =:= brk; AlCase_1 =:= 'cmp-r'; AlCase_1 =:= 'cmp-sp'; AlCase_1 =:= 'cmp-r-asr63'; AlCase_1 =:= 'cmp-r-lsl'; AlCase_1 =:= 'cmp-r-lsr'; AlCase_1 =:= 'cmp-r-asr'; AlCase_1 =:= 'cmp-i'; AlCase_1 =:= 'cmp-i12'; AlCase_1 =:= 'cmn-i'; AlCase_1 =:= 'cmn-i12'; AlCase_1 =:= 'ccmp-i'; AlCase_1 =:= 'tst-r'; AlCase_1 =:= 'tst-r-lsl'; AlCase_1 =:= 'tst-r-lsr'; AlCase_1 =:= 'tst-r-asr'; AlCase_1 =:= 'tst-bm'; AlCase_1 =:= 'tst-bm0'; AlCase_1 =:= 'str-x'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'str-d'; AlCase_1 =:= 'str-s'; AlCase_1 =:= 'str-q'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'stur-b'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'stur-s'; AlCase_1 =:= 'stur-q'; AlCase_1 =:= 'str-rx'; AlCase_1 =:= 'str-rw'; AlCase_1 =:= 'str-rh'; AlCase_1 =:= 'str-rb'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq'; AlCase_1 =:= 'stp-off'; AlCase_1 =:= 'stp-d-off'; AlCase_1 =:= 'stp-q-off'; AlCase_1 =:= 'stlr-x'; AlCase_1 =:= 'stlr-w'; AlCase_1 =:= 'stlr-h'; AlCase_1 =:= 'stlr-b'; AlCase_1 =:= 'ldr-d'; AlCase_1 =:= 'ldr-s'; AlCase_1 =:= 'ldr-q'; AlCase_1 =:= 'ldur-d'; AlCase_1 =:= 'ldur-s'; AlCase_1 =:= 'ldur-q'; AlCase_1 =:= 'ldr-rd'; AlCase_1 =:= 'ldr-rs'; AlCase_1 =:= 'ldr-rq'; AlCase_1 =:= 'ldp-d-off'; AlCase_1 =:= 'ldp-q-off'; AlCase_1 =:= 'fadd-d'; AlCase_1 =:= 'fsub-d'; AlCase_1 =:= 'fmul-d'; AlCase_1 =:= 'fdiv-d'; AlCase_1 =:= 'fsqrt-d'; AlCase_1 =:= 'fmadd-d'; AlCase_1 =:= 'fmsub-d'; AlCase_1 =:= 'fcmp-d'; AlCase_1 =:= 'fcsel-d'; AlCase_1 =:= 'fmov-dd'; AlCase_1 =:= 'fmov-dx'; AlCase_1 =:= 'scvtf-dx'; AlCase_1 =:= 'fadd-s'; AlCase_1 =:= 'fsub-s'; AlCase_1 =:= 'fmul-s'; AlCase_1 =:= 'fdiv-s'; AlCase_1 =:= 'fsqrt-s'; AlCase_1 =:= 'fmadd-s'; AlCase_1 =:= 'fmsub-s'; AlCase_1 =:= 'fcmp-s'; AlCase_1 =:= 'fmov-ss'; AlCase_1 =:= 'fmov-sx'; AlCase_1 =:= 'fcvt-ds'; AlCase_1 =:= 'fcvt-sd'; AlCase_1 =:= 'cnt-8b'; AlCase_1 =:= 'addv-8b'; AlCase_1 =:= 'v-add'; AlCase_1 =:= 'v-sub'; AlCase_1 =:= 'v-mul'; AlCase_1 =:= 'v-mla'; AlCase_1 =:= 'v-smin'; AlCase_1 =:= 'v-smax'; AlCase_1 =:= 'v-cmeq'; AlCase_1 =:= 'v-cmgt'; AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fsub'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt'; AlCase_1 =:= 'v-orr'; AlCase_1 =:= 'v-and'; AlCase_1 =:= 'v-eor'; AlCase_1 =:= 'v-bsl'; AlCase_1 =:= 'v-mov'; AlCase_1 =:= 'v-fcvtl'; AlCase_1 =:= 'v-fcvtl2'; AlCase_1 =:= 'v-sxtl'; AlCase_1 =:= 'v-ushr'; AlCase_1 =:= 'v-usra'; AlCase_1 =:= 'v-addv'; AlCase_1 =:= 'v-sminv'; AlCase_1 =:= 'v-smaxv'; AlCase_1 =:= 'v-addp-d'; AlCase_1 =:= 'v-faddp-d'; AlCase_1 =:= 'v-dup-gpr'; AlCase_1 =:= 'v-dup-elt'; AlCase_1 =:= 'v-dup-s'; AlCase_1 =:= 'v-dup-d'; AlCase_1 =:= 'v-movi0'; AlCase_1 =:= 'fmov-di'; AlCase_1 =:= 'v-rev32'; AlCase_1 =:= 'v-sha256h'; AlCase_1 =:= 'v-sha256h2'; AlCase_1 =:= 'v-sha256su0'; AlCase_1 =:= 'v-sha256su1' -> 0;
-        AlCase_2 when AlCase_2 =:= bl; AlCase_2 =:= blr -> (262143 bor xav_bit(30));
-        'stp-pre' -> Rb = al_nth(3, Ins),
+        AlCase_1 when AlCase_1 =:= 'add-i'; AlCase_1 =:= 'mov-rr'; AlCase_1 =:= movz; AlCase_1 =:= 'adr-lbl-add'; AlCase_1 =:= 'sub-i'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'and-bm'; AlCase_1 =:= 'adr-ldr-x'; AlCase_1 =:= movk; AlCase_1 =:= csel -> R1 = xav_i1(Ins),
+        case (al_truthy(fixnump(R1)) andalso (R1 >= 0) andalso (R1 < 31)) of
+            true -> xav_bit(R1);
+            false -> 0
+        end;
+        AlCase_2 when AlCase_2 =:= 'stp-off'; AlCase_2 =:= 'stur-x'; AlCase_2 =:= 'str-x'; AlCase_2 =:= lbl; AlCase_2 =:= bcond; AlCase_2 =:= 'cmp-i'; AlCase_2 =:= b; AlCase_2 =:= 'cmp-r' -> 0;
+        AlCase_3 when AlCase_3 =:= cbz; AlCase_3 =:= cbnz; AlCase_3 =:= tbz; AlCase_3 =:= tbnz; AlCase_3 =:= br; AlCase_3 =:= ret; AlCase_3 =:= nop; AlCase_3 =:= align32; AlCase_3 =:= 'dmb-ish'; AlCase_3 =:= 'dmb-ishld'; AlCase_3 =:= 'dmb-oshld'; AlCase_3 =:= 'dmb-osh'; AlCase_3 =:= 'dsb-ish'; AlCase_3 =:= 'dsb-sy'; AlCase_3 =:= isb; AlCase_3 =:= yield; AlCase_3 =:= clrex; AlCase_3 =:= brk; AlCase_3 =:= 'cmp-sp'; AlCase_3 =:= 'cmp-r-asr63'; AlCase_3 =:= 'cmp-r-lsl'; AlCase_3 =:= 'cmp-r-lsr'; AlCase_3 =:= 'cmp-r-asr'; AlCase_3 =:= 'cmp-i12'; AlCase_3 =:= 'cmn-i'; AlCase_3 =:= 'cmn-i12'; AlCase_3 =:= 'ccmp-i'; AlCase_3 =:= 'tst-r'; AlCase_3 =:= 'tst-r-lsl'; AlCase_3 =:= 'tst-r-lsr'; AlCase_3 =:= 'tst-r-asr'; AlCase_3 =:= 'tst-bm'; AlCase_3 =:= 'tst-bm0'; AlCase_3 =:= 'str-w'; AlCase_3 =:= 'str-h'; AlCase_3 =:= 'str-b'; AlCase_3 =:= 'str-d'; AlCase_3 =:= 'str-s'; AlCase_3 =:= 'str-q'; AlCase_3 =:= 'stur-w'; AlCase_3 =:= 'stur-h'; AlCase_3 =:= 'stur-b'; AlCase_3 =:= 'stur-d'; AlCase_3 =:= 'stur-s'; AlCase_3 =:= 'stur-q'; AlCase_3 =:= 'str-rx'; AlCase_3 =:= 'str-rw'; AlCase_3 =:= 'str-rh'; AlCase_3 =:= 'str-rb'; AlCase_3 =:= 'str-rd'; AlCase_3 =:= 'str-rs'; AlCase_3 =:= 'str-rq'; AlCase_3 =:= 'stp-d-off'; AlCase_3 =:= 'stp-q-off'; AlCase_3 =:= 'stlr-x'; AlCase_3 =:= 'stlr-w'; AlCase_3 =:= 'stlr-h'; AlCase_3 =:= 'stlr-b'; AlCase_3 =:= 'ldr-d'; AlCase_3 =:= 'ldr-s'; AlCase_3 =:= 'ldr-q'; AlCase_3 =:= 'ldur-d'; AlCase_3 =:= 'ldur-s'; AlCase_3 =:= 'ldur-q'; AlCase_3 =:= 'ldr-rd'; AlCase_3 =:= 'ldr-rs'; AlCase_3 =:= 'ldr-rq'; AlCase_3 =:= 'ldp-d-off'; AlCase_3 =:= 'ldp-q-off'; AlCase_3 =:= 'fadd-d'; AlCase_3 =:= 'fsub-d'; AlCase_3 =:= 'fmul-d'; AlCase_3 =:= 'fdiv-d'; AlCase_3 =:= 'fsqrt-d'; AlCase_3 =:= 'fmadd-d'; AlCase_3 =:= 'fmsub-d'; AlCase_3 =:= 'fcmp-d'; AlCase_3 =:= 'fcsel-d'; AlCase_3 =:= 'fmov-dd'; AlCase_3 =:= 'fmov-dx'; AlCase_3 =:= 'scvtf-dx'; AlCase_3 =:= 'fadd-s'; AlCase_3 =:= 'fsub-s'; AlCase_3 =:= 'fmul-s'; AlCase_3 =:= 'fdiv-s'; AlCase_3 =:= 'fsqrt-s'; AlCase_3 =:= 'fmadd-s'; AlCase_3 =:= 'fmsub-s'; AlCase_3 =:= 'fcmp-s'; AlCase_3 =:= 'fmov-ss'; AlCase_3 =:= 'fmov-sx'; AlCase_3 =:= 'fcvt-ds'; AlCase_3 =:= 'fcvt-sd'; AlCase_3 =:= 'cnt-8b'; AlCase_3 =:= 'addv-8b'; AlCase_3 =:= 'v-add'; AlCase_3 =:= 'v-sub'; AlCase_3 =:= 'v-mul'; AlCase_3 =:= 'v-mla'; AlCase_3 =:= 'v-smin'; AlCase_3 =:= 'v-smax'; AlCase_3 =:= 'v-cmeq'; AlCase_3 =:= 'v-cmgt'; AlCase_3 =:= 'v-fadd'; AlCase_3 =:= 'v-fsub'; AlCase_3 =:= 'v-fmul'; AlCase_3 =:= 'v-fmla'; AlCase_3 =:= 'v-fcmeq'; AlCase_3 =:= 'v-fcmgt'; AlCase_3 =:= 'v-orr'; AlCase_3 =:= 'v-and'; AlCase_3 =:= 'v-eor'; AlCase_3 =:= 'v-bsl'; AlCase_3 =:= 'v-mov'; AlCase_3 =:= 'v-fcvtl'; AlCase_3 =:= 'v-fcvtl2'; AlCase_3 =:= 'v-sxtl'; AlCase_3 =:= 'v-ushr'; AlCase_3 =:= 'v-usra'; AlCase_3 =:= 'v-addv'; AlCase_3 =:= 'v-sminv'; AlCase_3 =:= 'v-smaxv'; AlCase_3 =:= 'v-addp-d'; AlCase_3 =:= 'v-faddp-d'; AlCase_3 =:= 'v-dup-gpr'; AlCase_3 =:= 'v-dup-elt'; AlCase_3 =:= 'v-dup-s'; AlCase_3 =:= 'v-dup-d'; AlCase_3 =:= 'v-movi0'; AlCase_3 =:= 'fmov-di'; AlCase_3 =:= 'v-rev32'; AlCase_3 =:= 'v-sha256h'; AlCase_3 =:= 'v-sha256h2'; AlCase_3 =:= 'v-sha256su0'; AlCase_3 =:= 'v-sha256su1' -> 0;
+        AlCase_4 when AlCase_4 =:= bl; AlCase_4 =:= blr -> (262143 bor xav_bit(30));
+        'stp-pre' -> Rb = xav_i3(Ins),
         case (Rb < 31) of
             true -> xav_bit(Rb);
             false -> 0
         end;
-        'ldp-post' -> R1 = al_nth(1, Ins),
-        R2 = al_nth(2, Ins),
-        Rb_1 = al_nth(3, Ins),
-        (case (R1 < 31) of
-    true -> xav_bit(R1);
+        'ldp-post' -> R1_1 = xav_i1(Ins),
+        R2 = xav_i2(Ins),
+        Rb_1 = xav_i3(Ins),
+        (case (R1_1 < 31) of
+    true -> xav_bit(R1_1);
     false -> 0
 end bor (case (R2 < 31) of
     true -> xav_bit(R2);
@@ -773,33 +771,33 @@ end bor case (Rb_1 < 31) of
     true -> xav_bit(Rb_1);
     false -> 0
 end));
-        'ldp-off' -> R1_1 = al_nth(1, Ins),
-        R2_1 = al_nth(2, Ins),
-        (case (R1_1 < 31) of
-    true -> xav_bit(R1_1);
+        'ldp-off' -> R1_2 = xav_i1(Ins),
+        R2_1 = xav_i2(Ins),
+        (case (R1_2 < 31) of
+    true -> xav_bit(R1_2);
     false -> 0
 end bor case (R2_1 < 31) of
     true -> xav_bit(R2_1);
     false -> 0
 end);
-        'adr-str-x' -> R2_2 = al_nth(2, Ins),
+        'adr-str-x' -> R2_2 = xav_i2(Ins),
         case (R2_2 < 31) of
             true -> xav_bit(R2_2);
             false -> 0
         end;
-        AlCase_3 when AlCase_3 =:= 'casal-x'; AlCase_3 =:= 'casal-w'; AlCase_3 =:= 'casal-h'; AlCase_3 =:= 'casal-b' -> Rs = al_nth(1, Ins),
+        AlCase_5 when AlCase_5 =:= 'casal-x'; AlCase_5 =:= 'casal-w'; AlCase_5 =:= 'casal-h'; AlCase_5 =:= 'casal-b' -> Rs = xav_i1(Ins),
         case (Rs < 31) of
             true -> xav_bit(Rs);
             false -> 0
         end;
-        AlCase_4 when AlCase_4 =:= 'ldaddal-x'; AlCase_4 =:= 'ldaddal-w'; AlCase_4 =:= 'ldaddal-h'; AlCase_4 =:= 'ldaddal-b'; AlCase_4 =:= 'swpal-x'; AlCase_4 =:= 'swpal-w'; AlCase_4 =:= 'swpal-h'; AlCase_4 =:= 'swpal-b'; AlCase_4 =:= 'ldsetal-x'; AlCase_4 =:= 'ldsetal-w'; AlCase_4 =:= 'ldclral-x'; AlCase_4 =:= 'ldclral-w' -> Rt = al_nth(2, Ins),
+        AlCase_6 when AlCase_6 =:= 'ldaddal-x'; AlCase_6 =:= 'ldaddal-w'; AlCase_6 =:= 'ldaddal-h'; AlCase_6 =:= 'ldaddal-b'; AlCase_6 =:= 'swpal-x'; AlCase_6 =:= 'swpal-w'; AlCase_6 =:= 'swpal-h'; AlCase_6 =:= 'swpal-b'; AlCase_6 =:= 'ldsetal-x'; AlCase_6 =:= 'ldsetal-w'; AlCase_6 =:= 'ldclral-x'; AlCase_6 =:= 'ldclral-w' -> Rt = xav_i2(Ins),
         case (Rt < 31) of
             true -> xav_bit(Rt);
             false -> 0
         end;
-        _ -> R1_2 = al_nth(1, Ins),
-        case (al_truthy(fixnump(R1_2)) andalso (R1_2 >= 0) andalso (R1_2 < 31)) of
-            true -> xav_bit(R1_2);
+        _ -> R1_3 = xav_i1(Ins),
+        case (al_truthy(fixnump(R1_3)) andalso (R1_3 >= 0) andalso (R1_3 < 31)) of
+            true -> xav_bit(R1_3);
             false -> 0
         end
     end.
@@ -826,26 +824,31 @@ xav_a64_reg_bit(R, SpP) ->
 xav_a64_gpr_val_read_mask(Ins) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= lbl; AlCase_1 =:= b; AlCase_1 =:= bl; AlCase_1 =:= bcond; AlCase_1 =:= ret; AlCase_1 =:= nop; AlCase_1 =:= align32; AlCase_1 =:= 'dmb-ish'; AlCase_1 =:= 'dmb-ishld'; AlCase_1 =:= 'dmb-oshld'; AlCase_1 =:= 'dmb-osh'; AlCase_1 =:= 'dsb-ish'; AlCase_1 =:= 'dsb-sy'; AlCase_1 =:= isb; AlCase_1 =:= yield; AlCase_1 =:= clrex; AlCase_1 =:= brk; AlCase_1 =:= movz; AlCase_1 =:= movn; AlCase_1 =:= cset; AlCase_1 =:= 'adr-lbl'; AlCase_1 =:= 'adr-lbl-add'; AlCase_1 =:= 'adr-ldr-x'; AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldr-w'; AlCase_1 =:= 'ldrsw-x'; AlCase_1 =:= 'ldr-h'; AlCase_1 =:= 'ldrsh-x'; AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldrsb-x'; AlCase_1 =:= 'ldr-d'; AlCase_1 =:= 'ldr-s'; AlCase_1 =:= 'ldr-q'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldur-w'; AlCase_1 =:= 'ldursw-x'; AlCase_1 =:= 'ldur-h'; AlCase_1 =:= 'ldursh-x'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldursb-x'; AlCase_1 =:= 'ldur-d'; AlCase_1 =:= 'ldur-s'; AlCase_1 =:= 'ldur-q'; AlCase_1 =:= 'ldp-post'; AlCase_1 =:= 'ldp-off'; AlCase_1 =:= 'ldp-d-off'; AlCase_1 =:= 'ldp-q-off'; AlCase_1 =:= 'ldar-x'; AlCase_1 =:= 'ldar-w'; AlCase_1 =:= 'ldar-h'; AlCase_1 =:= 'ldar-b'; AlCase_1 =:= 'ldaxr-x'; AlCase_1 =:= 'ldaxr-w'; AlCase_1 =:= 'ldaxr-h'; AlCase_1 =:= 'ldaxr-b'; AlCase_1 =:= 'ldr-rx'; AlCase_1 =:= 'ldr-rw'; AlCase_1 =:= 'ldrsw-rx'; AlCase_1 =:= 'ldr-rh'; AlCase_1 =:= 'ldrsh-rx'; AlCase_1 =:= 'ldr-rb'; AlCase_1 =:= 'ldrsb-rx'; AlCase_1 =:= 'ldr-rd'; AlCase_1 =:= 'ldr-rs'; AlCase_1 =:= 'ldr-rq'; AlCase_1 =:= 'fadd-d'; AlCase_1 =:= 'fsub-d'; AlCase_1 =:= 'fmul-d'; AlCase_1 =:= 'fdiv-d'; AlCase_1 =:= 'fsqrt-d'; AlCase_1 =:= 'fmadd-d'; AlCase_1 =:= 'fmsub-d'; AlCase_1 =:= 'fcmp-d'; AlCase_1 =:= 'fcsel-d'; AlCase_1 =:= 'fmov-dd'; AlCase_1 =:= 'fmov-xd'; AlCase_1 =:= 'fcvtzs-xd'; AlCase_1 =:= 'fadd-s'; AlCase_1 =:= 'fsub-s'; AlCase_1 =:= 'fmul-s'; AlCase_1 =:= 'fdiv-s'; AlCase_1 =:= 'fsqrt-s'; AlCase_1 =:= 'fmadd-s'; AlCase_1 =:= 'fmsub-s'; AlCase_1 =:= 'fcmp-s'; AlCase_1 =:= 'fmov-ss'; AlCase_1 =:= 'fmov-xs'; AlCase_1 =:= 'fcvt-ds'; AlCase_1 =:= 'fcvt-sd'; AlCase_1 =:= 'cnt-8b'; AlCase_1 =:= 'addv-8b'; AlCase_1 =:= 'v-add'; AlCase_1 =:= 'v-sub'; AlCase_1 =:= 'v-mul'; AlCase_1 =:= 'v-mla'; AlCase_1 =:= 'v-smin'; AlCase_1 =:= 'v-smax'; AlCase_1 =:= 'v-cmeq'; AlCase_1 =:= 'v-cmgt'; AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fsub'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt'; AlCase_1 =:= 'v-orr'; AlCase_1 =:= 'v-and'; AlCase_1 =:= 'v-eor'; AlCase_1 =:= 'v-bsl'; AlCase_1 =:= 'v-mov'; AlCase_1 =:= 'v-fcvtl'; AlCase_1 =:= 'v-fcvtl2'; AlCase_1 =:= 'v-sxtl'; AlCase_1 =:= 'v-ushr'; AlCase_1 =:= 'v-usra'; AlCase_1 =:= 'v-addv'; AlCase_1 =:= 'v-sminv'; AlCase_1 =:= 'v-smaxv'; AlCase_1 =:= 'v-addp-d'; AlCase_1 =:= 'v-faddp-d'; AlCase_1 =:= 'v-dup-elt'; AlCase_1 =:= 'v-dup-s'; AlCase_1 =:= 'v-dup-d'; AlCase_1 =:= 'v-movi0'; AlCase_1 =:= 'fmov-di'; AlCase_1 =:= 'v-umov-b'; AlCase_1 =:= 'v-umov-h'; AlCase_1 =:= 'v-umov-s'; AlCase_1 =:= 'v-umov-d'; AlCase_1 =:= 'v-smov-b'; AlCase_1 =:= 'v-smov-h'; AlCase_1 =:= 'v-smov-s'; AlCase_1 =:= 'v-rev32'; AlCase_1 =:= 'v-sha256h'; AlCase_1 =:= 'v-sha256h2'; AlCase_1 =:= 'v-sha256su0'; AlCase_1 =:= 'v-sha256su1' -> 0;
-        movk -> xav_a64_reg_bit(al_nth(1, Ins), nil);
-        AlCase_2 when AlCase_2 =:= 'mov-rr'; AlCase_2 =:= 'add-i'; AlCase_2 =:= 'add-i12'; AlCase_2 =:= 'sub-i'; AlCase_2 =:= 'sub-i12'; AlCase_2 =:= 'adds-i'; AlCase_2 =:= 'adds-i12'; AlCase_2 =:= 'subs-i'; AlCase_2 =:= 'subs-i12' -> xav_a64_reg_bit(al_nth(2, Ins), true);
-        AlCase_3 when AlCase_3 =:= 'add-ext'; AlCase_3 =:= 'sub-ext' -> (xav_a64_reg_bit(al_nth(2, Ins), true) bor xav_a64_reg_bit(al_nth(3, Ins), nil));
-        AlCase_4 when AlCase_4 =:= 'cmp-i'; AlCase_4 =:= 'cmp-i12'; AlCase_4 =:= 'cmn-i'; AlCase_4 =:= 'cmn-i12' -> xav_a64_reg_bit(al_nth(1, Ins), true);
-        'cmp-sp' -> (xav_a64_reg_bit(al_nth(1, Ins), true) bor xav_a64_reg_bit(al_nth(2, Ins), nil));
-        AlCase_5 when AlCase_5 =:= 'mvn-r'; AlCase_5 =:= 'neg-r'; AlCase_5 =:= clz; AlCase_5 =:= rbit; AlCase_5 =:= rev; AlCase_5 =:= rev32; AlCase_5 =:= 'fmov-dx'; AlCase_5 =:= 'fmov-sx'; AlCase_5 =:= 'scvtf-dx'; AlCase_5 =:= 'ror-i32'; AlCase_5 =:= 'ror-i64'; AlCase_5 =:= 'and-bm'; AlCase_5 =:= 'orr-bm'; AlCase_5 =:= 'eor-bm'; AlCase_5 =:= 'and-bm0'; AlCase_5 =:= 'orr-bm0'; AlCase_5 =:= 'eor-bm0'; AlCase_5 =:= ubfm; AlCase_5 =:= sbfm -> xav_a64_reg_bit(al_nth(2, Ins), nil);
-        'v-dup-gpr' -> xav_a64_reg_bit(al_nth(3, Ins), nil);
-        AlCase_6 when AlCase_6 =:= 'add-r'; AlCase_6 =:= 'adds-r'; AlCase_6 =:= 'sub-r'; AlCase_6 =:= 'subs-r'; AlCase_6 =:= 'add-r-lsl'; AlCase_6 =:= 'add-r-lsr'; AlCase_6 =:= 'add-r-asr'; AlCase_6 =:= 'sub-r-lsl'; AlCase_6 =:= 'sub-r-lsr'; AlCase_6 =:= 'sub-r-asr'; AlCase_6 =:= 'and-r'; AlCase_6 =:= 'bic-r'; AlCase_6 =:= 'orr-r'; AlCase_6 =:= 'eor-r'; AlCase_6 =:= 'orn-r'; AlCase_6 =:= 'and-r-lsl'; AlCase_6 =:= 'and-r-lsr'; AlCase_6 =:= 'and-r-asr'; AlCase_6 =:= 'orr-r-lsl'; AlCase_6 =:= 'orr-r-lsr'; AlCase_6 =:= 'orr-r-asr'; AlCase_6 =:= 'eor-r-lsl'; AlCase_6 =:= 'eor-r-lsr'; AlCase_6 =:= 'eor-r-asr'; AlCase_6 =:= mul; AlCase_6 =:= smulh; AlCase_6 =:= umulh; AlCase_6 =:= sdiv; AlCase_6 =:= udiv; AlCase_6 =:= lslv; AlCase_6 =:= lsrv; AlCase_6 =:= asrv; AlCase_6 =:= rorv; AlCase_6 =:= rorv32; AlCase_6 =:= crc32cb; AlCase_6 =:= crc32ch; AlCase_6 =:= crc32cw; AlCase_6 =:= crc32cx; AlCase_6 =:= csel; AlCase_6 =:= csinc; AlCase_6 =:= csinv; AlCase_6 =:= csneg -> (xav_a64_reg_bit(al_nth(2, Ins), nil) bor xav_a64_reg_bit(al_nth(3, Ins), nil));
-        AlCase_7 when AlCase_7 =:= madd; AlCase_7 =:= msub -> (xav_a64_reg_bit(al_nth(2, Ins), nil) bor (xav_a64_reg_bit(al_nth(3, Ins), nil) bor xav_a64_reg_bit(al_nth(4, Ins), nil)));
-        AlCase_8 when AlCase_8 =:= 'cmp-r'; AlCase_8 =:= 'cmp-r-asr63'; AlCase_8 =:= 'cmp-r-lsl'; AlCase_8 =:= 'cmp-r-lsr'; AlCase_8 =:= 'cmp-r-asr'; AlCase_8 =:= 'tst-r'; AlCase_8 =:= 'tst-r-lsl'; AlCase_8 =:= 'tst-r-lsr'; AlCase_8 =:= 'tst-r-asr' -> (xav_a64_reg_bit(al_nth(1, Ins), nil) bor xav_a64_reg_bit(al_nth(2, Ins), nil));
-        AlCase_9 when AlCase_9 =:= 'ccmp-i'; AlCase_9 =:= 'tst-bm'; AlCase_9 =:= 'tst-bm0'; AlCase_9 =:= cbz; AlCase_9 =:= cbnz; AlCase_9 =:= tbz; AlCase_9 =:= tbnz; AlCase_9 =:= br; AlCase_9 =:= blr; AlCase_9 =:= 'adr-str-x'; AlCase_9 =:= 'str-x'; AlCase_9 =:= 'str-w'; AlCase_9 =:= 'str-h'; AlCase_9 =:= 'str-b'; AlCase_9 =:= 'stur-x'; AlCase_9 =:= 'stur-w'; AlCase_9 =:= 'stur-h'; AlCase_9 =:= 'stur-b'; AlCase_9 =:= 'stlr-x'; AlCase_9 =:= 'stlr-w'; AlCase_9 =:= 'stlr-h'; AlCase_9 =:= 'stlr-b'; AlCase_9 =:= 'str-rx'; AlCase_9 =:= 'str-rw'; AlCase_9 =:= 'str-rh'; AlCase_9 =:= 'str-rb' -> xav_a64_reg_bit(al_nth(1, Ins), nil);
-        AlCase_10 when AlCase_10 =:= 'stp-pre'; AlCase_10 =:= 'stp-off' -> (xav_a64_reg_bit(al_nth(1, Ins), nil) bor xav_a64_reg_bit(al_nth(2, Ins), nil));
-        AlCase_11 when AlCase_11 =:= 'stlxr-x'; AlCase_11 =:= 'stlxr-w'; AlCase_11 =:= 'stlxr-h'; AlCase_11 =:= 'stlxr-b' -> xav_a64_reg_bit(al_nth(2, Ins), nil);
-        AlCase_12 when AlCase_12 =:= 'casal-x'; AlCase_12 =:= 'casal-w'; AlCase_12 =:= 'casal-h'; AlCase_12 =:= 'casal-b' -> (xav_a64_reg_bit(al_nth(1, Ins), nil) bor xav_a64_reg_bit(al_nth(2, Ins), nil));
-        AlCase_13 when AlCase_13 =:= 'ldaddal-x'; AlCase_13 =:= 'ldaddal-w'; AlCase_13 =:= 'ldaddal-h'; AlCase_13 =:= 'ldaddal-b'; AlCase_13 =:= 'swpal-x'; AlCase_13 =:= 'swpal-w'; AlCase_13 =:= 'swpal-h'; AlCase_13 =:= 'swpal-b'; AlCase_13 =:= 'ldsetal-x'; AlCase_13 =:= 'ldsetal-w'; AlCase_13 =:= 'ldclral-x'; AlCase_13 =:= 'ldclral-w' -> xav_a64_reg_bit(al_nth(1, Ins), nil);
+        AlCase_1 when AlCase_1 =:= movz; AlCase_1 =:= 'adr-lbl-add'; AlCase_1 =:= lbl; AlCase_1 =:= bl; AlCase_1 =:= bcond; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldp-off'; AlCase_1 =:= b -> 0;
+        AlCase_2 when AlCase_2 =:= 'add-i'; AlCase_2 =:= 'mov-rr'; AlCase_2 =:= 'sub-i' -> xav_a64_reg_bit(xav_i2(Ins), true);
+        'stp-off' -> (xav_a64_reg_bit(xav_i1(Ins), nil) bor xav_a64_reg_bit(xav_i2(Ins), nil));
+        AlCase_3 when AlCase_3 =:= 'stur-x'; AlCase_3 =:= 'str-x' -> xav_a64_reg_bit(xav_i1(Ins), nil);
+        'cmp-i' -> xav_a64_reg_bit(xav_i1(Ins), true);
+        AlCase_4 when AlCase_4 =:= ret; AlCase_4 =:= nop; AlCase_4 =:= align32; AlCase_4 =:= 'dmb-ish'; AlCase_4 =:= 'dmb-ishld'; AlCase_4 =:= 'dmb-oshld'; AlCase_4 =:= 'dmb-osh'; AlCase_4 =:= 'dsb-ish'; AlCase_4 =:= 'dsb-sy'; AlCase_4 =:= isb; AlCase_4 =:= yield; AlCase_4 =:= clrex; AlCase_4 =:= brk; AlCase_4 =:= movn; AlCase_4 =:= cset; AlCase_4 =:= 'adr-lbl'; AlCase_4 =:= 'adr-ldr-x'; AlCase_4 =:= 'ldr-w'; AlCase_4 =:= 'ldrsw-x'; AlCase_4 =:= 'ldr-h'; AlCase_4 =:= 'ldrsh-x'; AlCase_4 =:= 'ldr-b'; AlCase_4 =:= 'ldrsb-x'; AlCase_4 =:= 'ldr-d'; AlCase_4 =:= 'ldr-s'; AlCase_4 =:= 'ldr-q'; AlCase_4 =:= 'ldur-w'; AlCase_4 =:= 'ldursw-x'; AlCase_4 =:= 'ldur-h'; AlCase_4 =:= 'ldursh-x'; AlCase_4 =:= 'ldur-b'; AlCase_4 =:= 'ldursb-x'; AlCase_4 =:= 'ldur-d'; AlCase_4 =:= 'ldur-s'; AlCase_4 =:= 'ldur-q'; AlCase_4 =:= 'ldp-post'; AlCase_4 =:= 'ldp-d-off'; AlCase_4 =:= 'ldp-q-off'; AlCase_4 =:= 'ldar-x'; AlCase_4 =:= 'ldar-w'; AlCase_4 =:= 'ldar-h'; AlCase_4 =:= 'ldar-b'; AlCase_4 =:= 'ldaxr-x'; AlCase_4 =:= 'ldaxr-w'; AlCase_4 =:= 'ldaxr-h'; AlCase_4 =:= 'ldaxr-b'; AlCase_4 =:= 'ldr-rx'; AlCase_4 =:= 'ldr-rw'; AlCase_4 =:= 'ldrsw-rx'; AlCase_4 =:= 'ldr-rh'; AlCase_4 =:= 'ldrsh-rx'; AlCase_4 =:= 'ldr-rb'; AlCase_4 =:= 'ldrsb-rx'; AlCase_4 =:= 'ldr-rd'; AlCase_4 =:= 'ldr-rs'; AlCase_4 =:= 'ldr-rq'; AlCase_4 =:= 'fadd-d'; AlCase_4 =:= 'fsub-d'; AlCase_4 =:= 'fmul-d'; AlCase_4 =:= 'fdiv-d'; AlCase_4 =:= 'fsqrt-d'; AlCase_4 =:= 'fmadd-d'; AlCase_4 =:= 'fmsub-d'; AlCase_4 =:= 'fcmp-d'; AlCase_4 =:= 'fcsel-d'; AlCase_4 =:= 'fmov-dd'; AlCase_4 =:= 'fmov-xd'; AlCase_4 =:= 'fcvtzs-xd'; AlCase_4 =:= 'fadd-s'; AlCase_4 =:= 'fsub-s'; AlCase_4 =:= 'fmul-s'; AlCase_4 =:= 'fdiv-s'; AlCase_4 =:= 'fsqrt-s'; AlCase_4 =:= 'fmadd-s'; AlCase_4 =:= 'fmsub-s'; AlCase_4 =:= 'fcmp-s'; AlCase_4 =:= 'fmov-ss'; AlCase_4 =:= 'fmov-xs'; AlCase_4 =:= 'fcvt-ds'; AlCase_4 =:= 'fcvt-sd'; AlCase_4 =:= 'cnt-8b'; AlCase_4 =:= 'addv-8b'; AlCase_4 =:= 'v-add'; AlCase_4 =:= 'v-sub'; AlCase_4 =:= 'v-mul'; AlCase_4 =:= 'v-mla'; AlCase_4 =:= 'v-smin'; AlCase_4 =:= 'v-smax'; AlCase_4 =:= 'v-cmeq'; AlCase_4 =:= 'v-cmgt'; AlCase_4 =:= 'v-fadd'; AlCase_4 =:= 'v-fsub'; AlCase_4 =:= 'v-fmul'; AlCase_4 =:= 'v-fmla'; AlCase_4 =:= 'v-fcmeq'; AlCase_4 =:= 'v-fcmgt'; AlCase_4 =:= 'v-orr'; AlCase_4 =:= 'v-and'; AlCase_4 =:= 'v-eor'; AlCase_4 =:= 'v-bsl'; AlCase_4 =:= 'v-mov'; AlCase_4 =:= 'v-fcvtl'; AlCase_4 =:= 'v-fcvtl2'; AlCase_4 =:= 'v-sxtl'; AlCase_4 =:= 'v-ushr'; AlCase_4 =:= 'v-usra'; AlCase_4 =:= 'v-addv'; AlCase_4 =:= 'v-sminv'; AlCase_4 =:= 'v-smaxv'; AlCase_4 =:= 'v-addp-d'; AlCase_4 =:= 'v-faddp-d'; AlCase_4 =:= 'v-dup-elt'; AlCase_4 =:= 'v-dup-s'; AlCase_4 =:= 'v-dup-d'; AlCase_4 =:= 'v-movi0'; AlCase_4 =:= 'fmov-di'; AlCase_4 =:= 'v-umov-b'; AlCase_4 =:= 'v-umov-h'; AlCase_4 =:= 'v-umov-s'; AlCase_4 =:= 'v-umov-d'; AlCase_4 =:= 'v-smov-b'; AlCase_4 =:= 'v-smov-h'; AlCase_4 =:= 'v-smov-s'; AlCase_4 =:= 'v-rev32'; AlCase_4 =:= 'v-sha256h'; AlCase_4 =:= 'v-sha256h2'; AlCase_4 =:= 'v-sha256su0'; AlCase_4 =:= 'v-sha256su1' -> 0;
+        movk -> xav_a64_reg_bit(xav_i1(Ins), nil);
+        AlCase_5 when AlCase_5 =:= 'add-i12'; AlCase_5 =:= 'sub-i12'; AlCase_5 =:= 'adds-i'; AlCase_5 =:= 'adds-i12'; AlCase_5 =:= 'subs-i'; AlCase_5 =:= 'subs-i12' -> xav_a64_reg_bit(xav_i2(Ins), true);
+        AlCase_6 when AlCase_6 =:= 'add-ext'; AlCase_6 =:= 'sub-ext' -> (xav_a64_reg_bit(xav_i2(Ins), true) bor xav_a64_reg_bit(xav_i3(Ins), nil));
+        AlCase_7 when AlCase_7 =:= 'cmp-i12'; AlCase_7 =:= 'cmn-i'; AlCase_7 =:= 'cmn-i12' -> xav_a64_reg_bit(xav_i1(Ins), true);
+        'cmp-sp' -> (xav_a64_reg_bit(xav_i1(Ins), true) bor xav_a64_reg_bit(xav_i2(Ins), nil));
+        AlCase_8 when AlCase_8 =:= 'mvn-r'; AlCase_8 =:= 'neg-r'; AlCase_8 =:= clz; AlCase_8 =:= rbit; AlCase_8 =:= rev; AlCase_8 =:= rev32; AlCase_8 =:= 'fmov-dx'; AlCase_8 =:= 'fmov-sx'; AlCase_8 =:= 'scvtf-dx'; AlCase_8 =:= 'ror-i32'; AlCase_8 =:= 'ror-i64'; AlCase_8 =:= 'and-bm'; AlCase_8 =:= 'orr-bm'; AlCase_8 =:= 'eor-bm'; AlCase_8 =:= 'and-bm0'; AlCase_8 =:= 'orr-bm0'; AlCase_8 =:= 'eor-bm0'; AlCase_8 =:= ubfm; AlCase_8 =:= sbfm -> xav_a64_reg_bit(xav_i2(Ins), nil);
+        'v-dup-gpr' -> xav_a64_reg_bit(xav_i3(Ins), nil);
+        AlCase_9 when AlCase_9 =:= 'add-r'; AlCase_9 =:= 'adds-r'; AlCase_9 =:= 'sub-r'; AlCase_9 =:= 'subs-r'; AlCase_9 =:= 'add-r-lsl'; AlCase_9 =:= 'add-r-lsr'; AlCase_9 =:= 'add-r-asr'; AlCase_9 =:= 'sub-r-lsl'; AlCase_9 =:= 'sub-r-lsr'; AlCase_9 =:= 'sub-r-asr'; AlCase_9 =:= 'and-r'; AlCase_9 =:= 'bic-r'; AlCase_9 =:= 'orr-r'; AlCase_9 =:= 'eor-r'; AlCase_9 =:= 'orn-r'; AlCase_9 =:= 'and-r-lsl'; AlCase_9 =:= 'and-r-lsr'; AlCase_9 =:= 'and-r-asr'; AlCase_9 =:= 'orr-r-lsl'; AlCase_9 =:= 'orr-r-lsr'; AlCase_9 =:= 'orr-r-asr'; AlCase_9 =:= 'eor-r-lsl'; AlCase_9 =:= 'eor-r-lsr'; AlCase_9 =:= 'eor-r-asr'; AlCase_9 =:= mul; AlCase_9 =:= smulh; AlCase_9 =:= umulh; AlCase_9 =:= sdiv; AlCase_9 =:= udiv; AlCase_9 =:= lslv; AlCase_9 =:= lsrv; AlCase_9 =:= asrv; AlCase_9 =:= rorv; AlCase_9 =:= rorv32; AlCase_9 =:= crc32cb; AlCase_9 =:= crc32ch; AlCase_9 =:= crc32cw; AlCase_9 =:= crc32cx; AlCase_9 =:= csel; AlCase_9 =:= csinc; AlCase_9 =:= csinv; AlCase_9 =:= csneg -> (xav_a64_reg_bit(xav_i2(Ins), nil) bor xav_a64_reg_bit(xav_i3(Ins), nil));
+        AlCase_10 when AlCase_10 =:= madd; AlCase_10 =:= msub -> (xav_a64_reg_bit(xav_i2(Ins), nil) bor (xav_a64_reg_bit(xav_i3(Ins), nil) bor xav_a64_reg_bit(xav_i4(Ins), nil)));
+        AlCase_11 when AlCase_11 =:= 'cmp-r'; AlCase_11 =:= 'cmp-r-asr63'; AlCase_11 =:= 'cmp-r-lsl'; AlCase_11 =:= 'cmp-r-lsr'; AlCase_11 =:= 'cmp-r-asr'; AlCase_11 =:= 'tst-r'; AlCase_11 =:= 'tst-r-lsl'; AlCase_11 =:= 'tst-r-lsr'; AlCase_11 =:= 'tst-r-asr' -> (xav_a64_reg_bit(xav_i1(Ins), nil) bor xav_a64_reg_bit(xav_i2(Ins), nil));
+        AlCase_12 when AlCase_12 =:= 'ccmp-i'; AlCase_12 =:= 'tst-bm'; AlCase_12 =:= 'tst-bm0'; AlCase_12 =:= cbz; AlCase_12 =:= cbnz; AlCase_12 =:= tbz; AlCase_12 =:= tbnz; AlCase_12 =:= br; AlCase_12 =:= blr; AlCase_12 =:= 'adr-str-x'; AlCase_12 =:= 'str-w'; AlCase_12 =:= 'str-h'; AlCase_12 =:= 'str-b'; AlCase_12 =:= 'stur-w'; AlCase_12 =:= 'stur-h'; AlCase_12 =:= 'stur-b'; AlCase_12 =:= 'stlr-x'; AlCase_12 =:= 'stlr-w'; AlCase_12 =:= 'stlr-h'; AlCase_12 =:= 'stlr-b'; AlCase_12 =:= 'str-rx'; AlCase_12 =:= 'str-rw'; AlCase_12 =:= 'str-rh'; AlCase_12 =:= 'str-rb' -> xav_a64_reg_bit(xav_i1(Ins), nil);
+        'stp-pre' -> (xav_a64_reg_bit(xav_i1(Ins), nil) bor xav_a64_reg_bit(xav_i2(Ins), nil));
+        AlCase_13 when AlCase_13 =:= 'stlxr-x'; AlCase_13 =:= 'stlxr-w'; AlCase_13 =:= 'stlxr-h'; AlCase_13 =:= 'stlxr-b' -> xav_a64_reg_bit(xav_i2(Ins), nil);
+        AlCase_14 when AlCase_14 =:= 'casal-x'; AlCase_14 =:= 'casal-w'; AlCase_14 =:= 'casal-h'; AlCase_14 =:= 'casal-b' -> (xav_a64_reg_bit(xav_i1(Ins), nil) bor xav_a64_reg_bit(xav_i2(Ins), nil));
+        AlCase_15 when AlCase_15 =:= 'ldaddal-x'; AlCase_15 =:= 'ldaddal-w'; AlCase_15 =:= 'ldaddal-h'; AlCase_15 =:= 'ldaddal-b'; AlCase_15 =:= 'swpal-x'; AlCase_15 =:= 'swpal-w'; AlCase_15 =:= 'swpal-h'; AlCase_15 =:= 'swpal-b'; AlCase_15 =:= 'ldsetal-x'; AlCase_15 =:= 'ldsetal-w'; AlCase_15 =:= 'ldclral-x'; AlCase_15 =:= 'ldclral-w' -> xav_a64_reg_bit(xav_i1(Ins), nil);
         _ -> 0
     end.
 
-%% Construct a 30-slot AArch64 abstract state vector:
+%% Construct a 31-slot AArch64 abstract state vector:
 %%   0:sp-off 1:framed 2:fp-saved 3:fp-off 4:cs-dirty (bits 0..6 x19..x25, 7..14 d8..d15)
 %%   5:cs-saves (keys 19..25 GPR, 108..115 d8..d15) 6:ubnds 7:um 8:hp-pre 9:hp-cand 10:hp-rem 11:clo-m 12:clofn-m
 %%   13:consts 14:tc-ptrs 15:stk-ptrs 16:unk-m 17:ctop-m 18:ccand-m 19:crec-m
@@ -858,10 +861,12 @@ xav_a64_gpr_val_read_mask(Ins) ->
 %%   28:fsa-m (FP/SIMD registers v0..v31 holding bits derived from a static label address)
 %%   29:fuel-m (sandbox fuel copies, xav-a64-step-fuel: bits 0..29 x0..x29 equal [x28 + 328], bits 30..59 x0..x29
 %%      hold it minus a positive immediate)
+%%   30:env-w (closure-environment identity, xav-a64-step-env: bits 0..28 Q (x0..x28 other than x9 known bit-identical
+%%      to x9), bits 29..57 WR (clofn-m code words of a guarded closure bit-identical to the current x9))
 %%   flags (20): 1 after rt_alloc, 2 x9 verified non-null catch top, 4 x9 spilled, 8 catch top proven null (ztop)
 % local
-% -spec xav_a64_mk_st(integer(), any(), any(), integer(), integer(), xai_int_int_map(), xai_int_int_map(), integer(), xai_int_int_map(), integer(), integer(), integer(), integer(), xai_int_int_map(), xai_int_int_map(), xai_int_int_map(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), xai_int_int_map(), xai_int_int_map(), integer(), any(), integer(), integer(), integer()) -> list().
-xav_a64_mk_st(SpOff, Framed, FpSaved, FpOff, CsDirty, CsSaves, Ubnds, Um, HpPre, HpCand, HpRem, CloM, ClofnM, Consts, TcPtrs, StkPtrs, UnkM, CtopM, CcandM, CrecM, Flags, X9SaveSp, EligM, Eslots, Tcf, SaM, Hstk, FtopM, FsaM, FuelM) ->
+% -spec xav_a64_mk_st(integer(), any(), any(), integer(), integer(), xai_int_int_map(), xai_int_int_map(), integer(), xai_int_int_map(), integer(), integer(), integer(), integer(), xai_int_int_map(), xai_int_int_map(), xai_int_int_map(), integer(), integer(), integer(), integer(), integer(), integer(), integer(), xai_int_int_map(), xai_int_int_map(), integer(), any(), integer(), integer(), integer(), integer()) -> list().
+xav_a64_mk_st(SpOff, Framed, FpSaved, FpOff, CsDirty, CsSaves, Ubnds, Um, HpPre, HpCand, HpRem, CloM, ClofnM, Consts, TcPtrs, StkPtrs, UnkM, CtopM, CcandM, CrecM, Flags, X9SaveSp, EligM, Eslots, Tcf, SaM, Hstk, FtopM, FsaM, FuelM, EnvW) ->
     al_vec([
         SpOff,
         Framed,
@@ -892,7 +897,8 @@ xav_a64_mk_st(SpOff, Framed, FpSaved, FpOff, CsDirty, CsSaves, Ubnds, Um, HpPre,
         Hstk,
         FtopM,
         FsaM,
-        FuelM
+        FuelM,
+        EnvW
     ]).
 
 %% Return the initial AArch64 entry state (sp-off=0, unframed, all callee-saved clean, x28 -> TC+0, only the
@@ -928,6 +934,7 @@ xav_a64_entry_st() ->
         #{},
         0,
         nil,
+        0,
         0,
         0,
         0
@@ -1108,21 +1115,25 @@ xav_a64_st_eq_p(A, B) ->
                                                                                                                                                                         true ->
                                                                                                                                                                             case (al_at(A, 29) =:= al_at(B, 29)) of
                                                                                                                                                                                 true ->
-                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 23), al_at(B, 23))) of
+                                                                                                                                                                                    case (al_at(A, 30) =:= al_at(B, 30)) of
                                                                                                                                                                                         true ->
-                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 24), al_at(B, 24))) of
+                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 23), al_at(B, 23))) of
                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 5), al_at(B, 5))) of
+                                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 24), al_at(B, 24))) of
                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 6), al_at(B, 6))) of
+                                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 5), al_at(B, 5))) of
                                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 8), al_at(B, 8))) of
+                                                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 6), al_at(B, 6))) of
                                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 13), al_at(B, 13))) of
+                                                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 8), al_at(B, 8))) of
                                                                                                                                                                                                                                 true ->
-                                                                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 14), al_at(B, 14))) of
+                                                                                                                                                                                                                                    case al_truthy(xav_a64_imap_eq_p(al_at(A, 13), al_at(B, 13))) of
                                                                                                                                                                                                                                         true ->
-                                                                                                                                                                                                                                            xav_a64_imap_eq_p(al_at(A, 15), al_at(B, 15));
+                                                                                                                                                                                                                                            case al_truthy(xav_a64_imap_eq_p(al_at(A, 14), al_at(B, 14))) of
+                                                                                                                                                                                                                                                true ->
+                                                                                                                                                                                                                                                    xav_a64_imap_eq_p(al_at(A, 15), al_at(B, 15));
+                                                                                                                                                                                                                                                false -> nil
+                                                                                                                                                                                                                                            end;
                                                                                                                                                                                                                                         false -> nil
                                                                                                                                                                                                                                     end;
                                                                                                                                                                                                                                 false -> nil
@@ -1372,7 +1383,8 @@ end),
     xav_a64_hstk_merge(al_at(A, 26), al_at(B, 26)),
     (al_at(A, 27) band al_at(B, 27)),
     (al_at(A, 28) bor al_at(B, 28)),
-    (al_at(A, 29) band al_at(B, 29))
+    (al_at(A, 29) band al_at(B, 29)),
+    (al_at(A, 30) band al_at(B, 30))
 ), ""}
             end
         end
@@ -1422,22 +1434,22 @@ xav_a64_tc_plain_load_off_p(Off) ->
 xav_a64_store_span(Ins) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-x'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'str-d' -> O = al_nth(3, Ins),
-        {values, true, al_nth(2, Ins), O, al_wrap((O + 8))};
-        AlCase_2 when AlCase_2 =:= 'stur-w'; AlCase_2 =:= 'str-w'; AlCase_2 =:= 'stur-s'; AlCase_2 =:= 'str-s' -> O_1 = al_nth(3, Ins),
-        {values, true, al_nth(2, Ins), O_1, al_wrap((O_1 + 4))};
-        AlCase_3 when AlCase_3 =:= 'stur-h'; AlCase_3 =:= 'str-h' -> O_2 = al_nth(3, Ins),
-        {values, true, al_nth(2, Ins), O_2, al_wrap((O_2 + 2))};
-        AlCase_4 when AlCase_4 =:= 'stur-b'; AlCase_4 =:= 'str-b' -> O_3 = al_nth(3, Ins),
-        {values, true, al_nth(2, Ins), O_3, al_wrap((O_3 + 1))};
-        AlCase_5 when AlCase_5 =:= 'stur-q'; AlCase_5 =:= 'str-q' -> O_4 = al_nth(3, Ins),
-        {values, true, al_nth(2, Ins), O_4, al_wrap((O_4 + 16))};
-        AlCase_6 when AlCase_6 =:= 'stp-off'; AlCase_6 =:= 'stp-d-off' -> O_5 = al_wrap((8 * al_nth(4, Ins))),
-        {values, true, al_nth(3, Ins), O_5, al_wrap((O_5 + 16))};
-        'stp-q-off' -> O_6 = al_wrap((16 * al_nth(4, Ins))),
-        {values, true, al_nth(3, Ins), O_6, al_wrap((O_6 + 32))};
-        'stp-pre' -> O_7 = al_wrap((8 * al_nth(4, Ins))),
-        {values, true, al_nth(3, Ins), O_7, al_wrap((O_7 + 16))};
+        AlCase_1 when AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'str-x'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'str-d' -> O = xav_i3(Ins),
+        {values, true, xav_i2(Ins), O, al_wrap((O + 8))};
+        AlCase_2 when AlCase_2 =:= 'stur-w'; AlCase_2 =:= 'str-w'; AlCase_2 =:= 'stur-s'; AlCase_2 =:= 'str-s' -> O_1 = xav_i3(Ins),
+        {values, true, xav_i2(Ins), O_1, al_wrap((O_1 + 4))};
+        AlCase_3 when AlCase_3 =:= 'stur-h'; AlCase_3 =:= 'str-h' -> O_2 = xav_i3(Ins),
+        {values, true, xav_i2(Ins), O_2, al_wrap((O_2 + 2))};
+        AlCase_4 when AlCase_4 =:= 'stur-b'; AlCase_4 =:= 'str-b' -> O_3 = xav_i3(Ins),
+        {values, true, xav_i2(Ins), O_3, al_wrap((O_3 + 1))};
+        AlCase_5 when AlCase_5 =:= 'stur-q'; AlCase_5 =:= 'str-q' -> O_4 = xav_i3(Ins),
+        {values, true, xav_i2(Ins), O_4, al_wrap((O_4 + 16))};
+        AlCase_6 when AlCase_6 =:= 'stp-off'; AlCase_6 =:= 'stp-d-off' -> O_5 = al_wrap((8 * xav_i4(Ins))),
+        {values, true, xav_i3(Ins), O_5, al_wrap((O_5 + 16))};
+        'stp-q-off' -> O_6 = al_wrap((16 * xav_i4(Ins))),
+        {values, true, xav_i3(Ins), O_6, al_wrap((O_6 + 32))};
+        'stp-pre' -> O_7 = al_wrap((8 * xav_i4(Ins))),
+        {values, true, xav_i3(Ins), O_7, al_wrap((O_7 + 16))};
         _ -> {values, nil, -1, 0, 0}
     end.
 
@@ -1447,7 +1459,7 @@ xav_a64_store_span(Ins) ->
 % -spec xav_a64_dyn_index(list()) -> integer().
 xav_a64_dyn_index(Ins) ->
     case al_car(Ins) of
-        AlCase_1 when AlCase_1 =:= 'str-rx'; AlCase_1 =:= 'str-rw'; AlCase_1 =:= 'str-rh'; AlCase_1 =:= 'str-rb'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq'; AlCase_1 =:= 'ldr-rx'; AlCase_1 =:= 'ldr-rw'; AlCase_1 =:= 'ldrsw-rx'; AlCase_1 =:= 'ldr-rh'; AlCase_1 =:= 'ldrsh-rx'; AlCase_1 =:= 'ldr-rb'; AlCase_1 =:= 'ldrsb-rx'; AlCase_1 =:= 'ldr-rd'; AlCase_1 =:= 'ldr-rs'; AlCase_1 =:= 'ldr-rq' -> al_nth(3, Ins);
+        AlCase_1 when AlCase_1 =:= 'str-rx'; AlCase_1 =:= 'str-rw'; AlCase_1 =:= 'str-rh'; AlCase_1 =:= 'str-rb'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq'; AlCase_1 =:= 'ldr-rx'; AlCase_1 =:= 'ldr-rw'; AlCase_1 =:= 'ldrsw-rx'; AlCase_1 =:= 'ldr-rh'; AlCase_1 =:= 'ldrsh-rx'; AlCase_1 =:= 'ldr-rb'; AlCase_1 =:= 'ldrsb-rx'; AlCase_1 =:= 'ldr-rd'; AlCase_1 =:= 'ldr-rs'; AlCase_1 =:= 'ldr-rq' -> xav_i3(Ins);
         _ -> -1
     end.
 
@@ -1469,8 +1481,8 @@ xav_a64_frame_ptr_reg_p(R, St) ->
 xav_a64_dyn_store_base(Ins) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 'str-rx'; AlCase_1 =:= 'str-rw'; AlCase_1 =:= 'str-rh'; AlCase_1 =:= 'str-rb'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq'; AlCase_1 =:= 'stlr-x'; AlCase_1 =:= 'stlr-w'; AlCase_1 =:= 'stlr-h'; AlCase_1 =:= 'stlr-b' -> al_nth(2, Ins);
-        AlCase_2 when AlCase_2 =:= 'stlxr-x'; AlCase_2 =:= 'stlxr-w'; AlCase_2 =:= 'stlxr-h'; AlCase_2 =:= 'stlxr-b'; AlCase_2 =:= 'casal-x'; AlCase_2 =:= 'casal-w'; AlCase_2 =:= 'casal-h'; AlCase_2 =:= 'casal-b'; AlCase_2 =:= 'ldaddal-x'; AlCase_2 =:= 'ldaddal-w'; AlCase_2 =:= 'ldaddal-h'; AlCase_2 =:= 'ldaddal-b'; AlCase_2 =:= 'swpal-x'; AlCase_2 =:= 'swpal-w'; AlCase_2 =:= 'swpal-h'; AlCase_2 =:= 'swpal-b'; AlCase_2 =:= 'ldsetal-x'; AlCase_2 =:= 'ldsetal-w'; AlCase_2 =:= 'ldclral-x'; AlCase_2 =:= 'ldclral-w' -> al_nth(3, Ins);
+        AlCase_1 when AlCase_1 =:= 'str-rx'; AlCase_1 =:= 'str-rw'; AlCase_1 =:= 'str-rh'; AlCase_1 =:= 'str-rb'; AlCase_1 =:= 'str-rd'; AlCase_1 =:= 'str-rs'; AlCase_1 =:= 'str-rq'; AlCase_1 =:= 'stlr-x'; AlCase_1 =:= 'stlr-w'; AlCase_1 =:= 'stlr-h'; AlCase_1 =:= 'stlr-b' -> xav_i2(Ins);
+        AlCase_2 when AlCase_2 =:= 'stlxr-x'; AlCase_2 =:= 'stlxr-w'; AlCase_2 =:= 'stlxr-h'; AlCase_2 =:= 'stlxr-b'; AlCase_2 =:= 'casal-x'; AlCase_2 =:= 'casal-w'; AlCase_2 =:= 'casal-h'; AlCase_2 =:= 'casal-b'; AlCase_2 =:= 'ldaddal-x'; AlCase_2 =:= 'ldaddal-w'; AlCase_2 =:= 'ldaddal-h'; AlCase_2 =:= 'ldaddal-b'; AlCase_2 =:= 'swpal-x'; AlCase_2 =:= 'swpal-w'; AlCase_2 =:= 'swpal-h'; AlCase_2 =:= 'swpal-b'; AlCase_2 =:= 'ldsetal-x'; AlCase_2 =:= 'ldsetal-w'; AlCase_2 =:= 'ldclral-x'; AlCase_2 =:= 'ldclral-w' -> xav_i3(Ins);
         _ -> -1
     end.
 
@@ -1503,7 +1515,7 @@ xav_a64_all_ptr_mask(St) ->
 xav_a64_check_ptr_escape(Ins, St, Base, Lo, FnName, Idx) ->
     Op = al_car(Ins),
     Vrm = case Op of
-        AlCase_1 when AlCase_1 =:= 'casal-x'; AlCase_1 =:= 'casal-w'; AlCase_1 =:= 'casal-h'; AlCase_1 =:= 'casal-b' -> xav_a64_reg_bit(al_nth(2, Ins), nil);
+        AlCase_1 when AlCase_1 =:= 'casal-x'; AlCase_1 =:= 'casal-w'; AlCase_1 =:= 'casal-h'; AlCase_1 =:= 'casal-b' -> xav_a64_reg_bit(xav_i2(Ins), nil);
         _ -> xav_a64_gpr_val_read_mask(Ins)
     end,
     Pm = xav_a64_all_ptr_mask(St),
@@ -1527,32 +1539,34 @@ end + Lo));
                 _ ->
                     case al_truthy(IsTc) of true -> ((TcOff >= 8704) andalso (TcOff =< 8728)); false -> nil end
             end,
-            case (Ins =:= ['stp-pre', 29, 30, 31, -2]) of
+            case ((al_car(Ins) =:= 'stp-pre') andalso (Ins =:= ['stp-pre', 29, 30, 31, -2])) of
                 true -> "";
-                false -> case ((Ins =:= ['stp-pre', 9, 30, 31, -2]) andalso (not ((al_at(St, 20) band 2) =:= 0))) of
+                false -> case ((al_car(Ins) =:= 'stp-pre') andalso
+                    (Ins =:= ['stp-pre', 9, 30, 31, -2]) andalso
+                    (not ((al_at(St, 20) band 2) =:= 0))) of
                     true -> "";
                     false -> case ((Op =:= 'str-x') andalso
                         al_truthy(IsTc) andalso
                         (TcOff =:= 224) andalso
-                        (maps:is_key(al_nth(1, Ins), al_at(St, 15)) orelse (al_nth(1, Ins) =:= 29))) of
+                        (maps:is_key(xav_i1(Ins), al_at(St, 15)) orelse (xav_i1(Ins) =:= 29))) of
                         true -> "";
                         false -> case ((Op =:= 'str-x') andalso
                             al_truthy(IsTc) andalso
                             (TcOff =:= 208) andalso
-                            ((not (((CrecM bor al_at(St, 17)) band xav_bit(al_nth(1, Ins))) =:= 0)) orelse
-                                (maps:is_key(al_nth(1, Ins), TcPtrs) andalso (maps:get(al_nth(1, Ins), TcPtrs, nil) =:= 8704)))) of
+                            ((not (((CrecM bor al_at(St, 17)) band xav_bit(xav_i1(Ins))) =:= 0)) orelse
+                                (maps:is_key(xav_i1(Ins), TcPtrs) andalso (maps:get(xav_i1(Ins), TcPtrs, nil) =:= 8704)))) of
                             true -> "";
                             false -> case ((Op =:= 'str-x') andalso
                                 al_truthy(IsCrec) andalso
-                                (((Lo =:= 0) andalso (not ((al_at(St, 17) band xav_bit(al_nth(1, Ins))) =:= 0))) orelse
-                                    ((Lo =:= 8) andalso (al_nth(1, Ins) =:= 29)) orelse
-                                    ((Lo =:= 16) andalso maps:is_key(al_nth(1, Ins), al_at(St, 15))))) of
+                                (((Lo =:= 0) andalso (not ((al_at(St, 17) band xav_bit(xav_i1(Ins))) =:= 0))) orelse
+                                    ((Lo =:= 8) andalso (xav_i1(Ins) =:= 29)) orelse
+                                    ((Lo =:= 16) andalso maps:is_key(xav_i1(Ins), al_at(St, 15))))) of
                                 true -> "";
                                 false -> case ((Op =:= 'stp-off') andalso
                                     al_truthy(IsCrec) andalso
                                     (Lo =:= 0) andalso
-                                    (al_nth(2, Ins) =:= 29) andalso
-                                    (not ((al_at(St, 17) band xav_bit(al_nth(1, Ins))) =:= 0))) of
+                                    (xav_i2(Ins) =:= 29) andalso
+                                    (not ((al_at(St, 17) band xav_bit(xav_i1(Ins))) =:= 0))) of
                                     true -> "";
                                     false -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden store escaping TC/frame/stack pointer to memory")
                                 end
@@ -1611,13 +1625,13 @@ xav_a64_crec_field_ok_p(Rt, F, St) ->
 % -spec xav_a64_crec_store_ok_p(list(), integer(), list()) -> boolean().
 xav_a64_crec_store_ok_p(Ins, F, St) ->
     case (al_car(Ins) =:= 'str-x') of
-        true -> xav_a64_crec_field_ok_p(al_nth(1, Ins), F, St);
+        true -> xav_a64_crec_field_ok_p(xav_i1(Ins), F, St);
         false -> case (al_car(Ins) =:= 'stp-off') of
             true -> case (F =:= 0) of
                 true ->
-                    case al_truthy(xav_a64_crec_field_ok_p(al_nth(1, Ins), 0, St)) of
+                    case al_truthy(xav_a64_crec_field_ok_p(xav_i1(Ins), 0, St)) of
                         true ->
-                            xav_a64_crec_field_ok_p(al_nth(2, Ins), 8, St);
+                            xav_a64_crec_field_ok_p(xav_i2(Ins), 8, St);
                         false -> nil
                     end;
                 false -> nil
@@ -1631,7 +1645,7 @@ xav_a64_crec_store_ok_p(Ins, F, St) ->
 % local
 % -spec xav_a64_catch_top_src_ok_p(list(), list()) -> boolean().
 xav_a64_catch_top_src_ok_p(Ins, St) ->
-    Rt = al_nth(1, Ins),
+    Rt = xav_i1(Ins),
     ((al_car(Ins) =:= 'str-x') andalso
         (Rt < 31) andalso
         ((not (((al_at(St, 17) bor al_at(St, 19)) band xav_bit(Rt)) =:= 0)) orelse
@@ -1669,7 +1683,7 @@ xav_a64_tc_off_p(St, Base, Disp, Off) ->
 % local
 % -spec xav_a64_fuel_store_ok_p(list(), list(), integer()) -> boolean().
 xav_a64_fuel_store_ok_p(Ins, St, Elo) ->
-    Rt = al_nth(1, Ins),
+    Rt = xav_i1(Ins),
     case ((al_car(Ins) =:= 'str-x') orelse (al_car(Ins) =:= 'stur-x')) of
         true ->
             case (Elo =:= 328) of
@@ -1693,15 +1707,14 @@ xav_a64_fuel_stub_p(Imap, Lbl, I, N) ->
         true -> nil;
         false -> case al_truthy(begin
             Ins = al_at(Imap, I),
-            ((al_car(Ins) =:= lbl) andalso (xav_lbl_key(al_nth(1, Ins)) =:= xav_lbl_key(Lbl)))
+            ((al_car(Ins) =:= lbl) andalso (xav_lbl_key(xav_i1(Ins)) =:= xav_lbl_key(Lbl)))
         end) of
             true -> J = xav_a64_skip_lbl_idx(Imap, al_wrap((I + 1)), N),
             case (J < N) of
                 true ->
                     begin
                         Nx = al_at(Imap, J),
-                        (((al_car(Nx) =:= bl) orelse (al_car(Nx) =:= b)) andalso
-                            (al_nth(1, Nx) =:= "rt_sandbox_fuel_err"))
+                        (((al_car(Nx) =:= bl) orelse (al_car(Nx) =:= b)) andalso (xav_i1(Nx) =:= "rt_sandbox_fuel_err"))
                     end;
                 false -> nil
             end;
@@ -1727,11 +1740,11 @@ xav_a64_skip_lbl_idx(Imap, I, N) ->
 xav_a64_fuel_tick_err(Imap, S, I, St, FnName) ->
     Ins = al_at(Imap, I),
     case (not (((al_car(Ins) =:= 'str-x') orelse (al_car(Ins) =:= 'stur-x')) andalso
-        al_truthy(xav_a64_tc_off_p(St, al_nth(2, Ins), al_nth(3, Ins), 328)))) of
+        al_truthy(xav_a64_tc_off_p(St, xav_i2(Ins), xav_i3(Ins), 328)))) of
         true -> "";
         false ->
             N = al_len(Imap),
-            Rt = al_nth(1, Ins),
+            Rt = xav_i1(Ins),
             Pv = case (I > S) of
                 true -> al_at(Imap, al_wrap((I - 1)));
                 false -> [none]
@@ -1741,13 +1754,13 @@ xav_a64_fuel_tick_err(Imap, S, I, St, FnName) ->
                 false -> [none]
             end,
             Tgt = case (al_car(Nx) =:= bcond) of
-                true -> al_nth(2, Nx);
+                true -> xav_i2(Nx);
                 false -> nil
             end,
-            case (not ((al_car(Pv) =:= 'subs-i') andalso (al_nth(1, Pv) =:= Rt))) of
+            case (not ((al_car(Pv) =:= 'subs-i') andalso (xav_i1(Pv) =:= Rt))) of
                 true -> (FnName ++ "@" ++ al_str(I) ++ ": sandbox fuel [x28 + 328] store not directly after the subs-i of its fuel tick");
                 false -> case (not ((al_car(Nx) =:= bcond) andalso
-                    ((al_nth(1, Nx) =:= "lt") orelse (al_nth(1, Nx) =:= "l")) andalso
+                    ((xav_i1(Nx) =:= "lt") orelse (xav_i1(Nx) =:= "l")) andalso
                     ((Tgt =:= "rt_sandbox_fuel_err") orelse al_truthy(xav_a64_fuel_stub_p(Imap, Tgt, 0, N))))) of
                     true -> (FnName ++ "@" ++ al_str(I) ++ ": sandbox fuel [x28 + 328] store not directly followed by the b.lt" ++ " rt_sandbox_fuel_err trap of its fuel tick");
                     false -> ""
@@ -1769,16 +1782,16 @@ xav_a64_step_fuel(Ins, St, Wmask) ->
     F0 = ((Fm band Keep) bor al_wrap((((Fm bsr 30) band Keep) bsl 30))),
     case Op of
         AlCase_1 when AlCase_1 =:= bl; AlCase_1 =:= blr -> 0;
-        AlCase_2 when AlCase_2 =:= 'ldr-x'; AlCase_2 =:= 'ldur-x' -> Rd = al_nth(1, Ins),
+        AlCase_2 when AlCase_2 =:= 'ldr-x'; AlCase_2 =:= 'ldur-x' -> Rd = xav_i1(Ins),
         case (al_truthy(fixnump(Rd)) andalso
             (Rd < 30) andalso
-            al_truthy(xav_a64_tc_off_p(St, al_nth(2, Ins), al_nth(3, Ins), 328))) of
+            al_truthy(xav_a64_tc_off_p(St, xav_i2(Ins), xav_i3(Ins), 328))) of
             true -> (F0 bor xav_bit(Rd));
             false -> F0
         end;
-        'subs-i' -> Rd_1 = al_nth(1, Ins),
-        Rn = al_nth(2, Ins),
-        K = al_nth(3, Ins),
+        'subs-i' -> Rd_1 = xav_i1(Ins),
+        Rn = xav_i2(Ins),
+        K = xav_i3(Ins),
         case ((Rd_1 < 30) andalso
             (Rn < 30) andalso
             al_truthy(fixnump(K)) andalso
@@ -1787,8 +1800,8 @@ xav_a64_step_fuel(Ins, St, Wmask) ->
             true -> (F0 bor al_wrap((xav_bit(Rd_1) bsl 30)));
             false -> F0
         end;
-        'mov-rr' -> Rd_2 = al_nth(1, Ins),
-        Rn_1 = al_nth(2, Ins),
+        'mov-rr' -> Rd_2 = xav_i1(Ins),
+        Rn_1 = xav_i2(Ins),
         case ((Rd_2 < 30) andalso (Rn_1 < 30)) of
             true ->
                 (F0 bor (case ((Fm band xav_bit(Rn_1)) =:= 0) of
@@ -1800,10 +1813,10 @@ end bor case (((Fm bsr 30) band xav_bit(Rn_1)) =:= 0) of
 end));
             false -> F0
         end;
-        AlCase_3 when AlCase_3 =:= 'str-x'; AlCase_3 =:= 'stur-x' -> Rt = al_nth(1, Ins),
+        AlCase_3 when AlCase_3 =:= 'str-x'; AlCase_3 =:= 'stur-x' -> Rt = xav_i1(Ins),
         case (al_truthy(fixnump(Rt)) andalso
             (Rt < 30) andalso
-            al_truthy(xav_a64_tc_off_p(St, al_nth(2, Ins), al_nth(3, Ins), 328))) of
+            al_truthy(xav_a64_tc_off_p(St, xav_i2(Ins), xav_i3(Ins), 328))) of
             true -> xav_bit(Rt);
             false -> F0
         end;
@@ -1839,7 +1852,7 @@ xav_a64_check_store(Ins, St, StrictP, FnName, Idx, InPat) ->
                     EEsc = xav_a64_check_ptr_escape(Ins, St, Base, Lo, FnName, Idx),
                     case (not (EEsc =:= "")) of
                         true -> EEsc;
-                        false -> case (Ins =:= ['stp-pre', 29, 30, 31, -2]) of
+                        false -> case ((al_car(Ins) =:= 'stp-pre') andalso (Ins =:= ['stp-pre', 29, 30, 31, -2])) of
                             true -> "";
                             false -> case ((Op =:= 'stp-pre') andalso (Base =:= 31)) of
                                 true -> Nsp = al_wrap((al_at(St, 0) + Lo)),
@@ -1900,7 +1913,7 @@ xav_a64_check_store(Ins, St, StrictP, FnName, Idx, InPat) ->
                                                             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch top [x28 + 208] set to an unverified catch record");
                                                             false -> case ((Elo_1 =:= 208) andalso
                                                                 (not al_truthy(InPat)) andalso
-                                                                al_truthy(xav_a64_crec_install_src_p(al_nth(1, Ins), St))) of
+                                                                al_truthy(xav_a64_crec_install_src_p(xav_i1(Ins), St))) of
                                                                 true -> (FnName ++ "@" ++ al_str(Idx) ++ ": catch record installed outside the verified catch-enter sequence");
                                                                 false -> ""
                                                             end
@@ -1959,12 +1972,12 @@ xav_a64_step_cs(Ins, St, Wmask) ->
     Dirty = al_at(St, 4),
     Saves = al_at(St, 5),
     case ((Op =:= 'stur-x') orelse (Op =:= 'str-x')) of
-        true -> {values, IsStk, Boff} = xav_a64_stk_base_off(al_nth(2, Ins), St),
+        true -> {values, IsStk, Boff} = xav_a64_stk_base_off(xav_i2(Ins), St),
         case (not al_truthy(IsStk)) of
             true -> {values, Dirty, Saves};
             false ->
-                Rt = al_nth(1, Ins),
-                Off = al_wrap((Boff + al_nth(3, Ins))),
+                Rt = xav_i1(Ins),
+                Off = al_wrap((Boff + xav_i3(Ins))),
                 IsSave = ((Rt >= 19) andalso (Rt =< 25) andalso ((Dirty band xav_bit(al_wrap((Rt - 19)))) =:= 0)),
                 S1 = xav_a64_inval_cs_slots(
                     maps:keys(Saves),
@@ -1983,13 +1996,13 @@ xav_a64_step_cs(Ins, St, Wmask) ->
 end}
         end;
         false -> case (Op =:= 'stp-off') of
-            true -> {values, IsStk_1, Boff_1} = xav_a64_stk_base_off(al_nth(3, Ins), St),
+            true -> {values, IsStk_1, Boff_1} = xav_a64_stk_base_off(xav_i3(Ins), St),
             case (not al_truthy(IsStk_1)) of
                 true -> {values, Dirty, Saves};
                 false ->
-                    R1 = al_nth(1, Ins),
-                    R2 = al_nth(2, Ins),
-                    Off_1 = al_wrap((Boff_1 + al_wrap((8 * al_nth(4, Ins))))),
+                    R1 = xav_i1(Ins),
+                    R2 = xav_i2(Ins),
+                    Off_1 = al_wrap((Boff_1 + al_wrap((8 * xav_i4(Ins))))),
                     S1Ok = ((R1 >= 19) andalso (R1 =< 25) andalso ((Dirty band xav_bit(al_wrap((R1 - 19)))) =:= 0)),
                     S2Ok = ((R2 >= 19) andalso (R2 =< 25) andalso ((Dirty band xav_bit(al_wrap((R2 - 19)))) =:= 0)),
                     S0 = xav_a64_inval_cs_slots(
@@ -2017,12 +2030,12 @@ end}
                     {values, Dirty, S2}
             end;
             false -> case ((Op =:= 'ldur-x') orelse (Op =:= 'ldr-x')) of
-                true -> Rt_1 = al_nth(1, Ins),
-                {values, IsStk_2, Boff_2} = xav_a64_stk_base_off(al_nth(2, Ins), St),
+                true -> Rt_1 = xav_i1(Ins),
+                {values, IsStk_2, Boff_2} = xav_a64_stk_base_off(xav_i2(Ins), St),
                 case (al_truthy(IsStk_2) andalso (Rt_1 >= 19) andalso (Rt_1 =< 25)) of
                     true ->
                         B = xav_bit(al_wrap((Rt_1 - 19))),
-                        Off_2 = al_wrap((Boff_2 + al_nth(3, Ins))),
+                        Off_2 = al_wrap((Boff_2 + xav_i3(Ins))),
                         case (maps:is_key(Rt_1, Saves) andalso (maps:get(Rt_1, Saves, nil) =:= Off_2)) of
                             true -> {values, (Dirty band (B bxor 32767)), Saves};
                             false -> {values, (Dirty bor B), Saves}
@@ -2030,13 +2043,13 @@ end}
                     false -> {values, (Dirty bor ((Wmask bsr 19) band 127)), Saves}
                 end;
                 false -> case (Op =:= 'ldp-off') of
-                    true -> {values, IsStk_3, Boff_3} = xav_a64_stk_base_off(al_nth(3, Ins), St),
+                    true -> {values, IsStk_3, Boff_3} = xav_a64_stk_base_off(xav_i3(Ins), St),
                     case (not al_truthy(IsStk_3)) of
                         true -> {values, (Dirty bor ((Wmask bsr 19) band 127)), Saves};
                         false ->
-                            R1_1 = al_nth(1, Ins),
-                            R2_1 = al_nth(2, Ins),
-                            Off_3 = al_wrap((Boff_3 + al_wrap((8 * al_nth(4, Ins))))),
+                            R1_1 = xav_i1(Ins),
+                            R2_1 = xav_i2(Ins),
+                            Off_3 = al_wrap((Boff_3 + al_wrap((8 * xav_i4(Ins))))),
                             D1 = case ((R1_1 >= 19) andalso (R1_1 =< 25)) of
                                 true ->
                                     B_1 = xav_bit(al_wrap((R1_1 - 19))),
@@ -2106,13 +2119,14 @@ xav_a64_vbit(R) ->
 % -spec xav_a64_fp_dest_mask(list()) -> integer().
 xav_a64_fp_dest_mask(Ins) ->
     case al_car(Ins) of
-        AlCase_1 when AlCase_1 =:= 'fsqrt-d'; AlCase_1 =:= 'fmov-dd'; AlCase_1 =:= 'fmov-dx'; AlCase_1 =:= 'scvtf-dx'; AlCase_1 =:= 'fsqrt-s'; AlCase_1 =:= 'fmov-ss'; AlCase_1 =:= 'fmov-sx'; AlCase_1 =:= 'fcvt-ds'; AlCase_1 =:= 'fcvt-sd'; AlCase_1 =:= 'cnt-8b'; AlCase_1 =:= 'addv-8b'; AlCase_1 =:= 'fadd-d'; AlCase_1 =:= 'fsub-d'; AlCase_1 =:= 'fmul-d'; AlCase_1 =:= 'fdiv-d'; AlCase_1 =:= 'fadd-s'; AlCase_1 =:= 'fsub-s'; AlCase_1 =:= 'fmul-s'; AlCase_1 =:= 'fdiv-s'; AlCase_1 =:= 'v-sha256h'; AlCase_1 =:= 'v-sha256h2'; AlCase_1 =:= 'v-sha256su1'; AlCase_1 =:= 'fmadd-d'; AlCase_1 =:= 'fmadd-s'; AlCase_1 =:= 'fmsub-d'; AlCase_1 =:= 'fmsub-s'; AlCase_1 =:= 'fcsel-d'; AlCase_1 =:= 'ldr-d'; AlCase_1 =:= 'ldr-s'; AlCase_1 =:= 'ldr-q'; AlCase_1 =:= 'ldur-d'; AlCase_1 =:= 'ldur-s'; AlCase_1 =:= 'ldur-q'; AlCase_1 =:= 'ldr-rd'; AlCase_1 =:= 'ldr-rs'; AlCase_1 =:= 'ldr-rq'; AlCase_1 =:= 'v-mov'; AlCase_1 =:= 'v-fcvtl'; AlCase_1 =:= 'v-fcvtl2'; AlCase_1 =:= 'v-sxtl'; AlCase_1 =:= 'v-addp-d'; AlCase_1 =:= 'v-faddp-d'; AlCase_1 =:= 'v-rev32'; AlCase_1 =:= 'v-sha256su0'; AlCase_1 =:= 'v-dup-s'; AlCase_1 =:= 'v-dup-d'; AlCase_1 =:= 'v-movi0'; AlCase_1 =:= 'fmov-di' -> xav_a64_vbit(al_nth(1, Ins));
-        AlCase_2 when AlCase_2 =:= 'ldp-d-off'; AlCase_2 =:= 'ldp-q-off' -> (xav_a64_vbit(al_nth(1, Ins)) bor xav_a64_vbit(al_nth(2, Ins)));
-        AlCase_3 when AlCase_3 =:= 'v-add'; AlCase_3 =:= 'v-sub'; AlCase_3 =:= 'v-mul'; AlCase_3 =:= 'v-mla'; AlCase_3 =:= 'v-smin'; AlCase_3 =:= 'v-smax'; AlCase_3 =:= 'v-cmeq'; AlCase_3 =:= 'v-cmgt'; AlCase_3 =:= 'v-fadd'; AlCase_3 =:= 'v-fsub'; AlCase_3 =:= 'v-fmul'; AlCase_3 =:= 'v-fmla'; AlCase_3 =:= 'v-fcmeq'; AlCase_3 =:= 'v-fcmgt'; AlCase_3 =:= 'v-orr'; AlCase_3 =:= 'v-and'; AlCase_3 =:= 'v-bsl'; AlCase_3 =:= 'v-addv'; AlCase_3 =:= 'v-sminv'; AlCase_3 =:= 'v-smaxv'; AlCase_3 =:= 'v-dup-gpr'; AlCase_3 =:= 'v-ushr'; AlCase_3 =:= 'v-usra'; AlCase_3 =:= 'v-dup-elt' -> xav_a64_vbit(al_nth(2, Ins));
+        AlCase_1 when AlCase_1 =:= 'add-i'; AlCase_1 =:= 'mov-rr'; AlCase_1 =:= 'stp-off'; AlCase_1 =:= movz; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'adr-lbl-add'; AlCase_1 =:= 'str-x'; AlCase_1 =:= lbl; AlCase_1 =:= 'sub-i'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= bl; AlCase_1 =:= bcond; AlCase_1 =:= 'ldp-off'; AlCase_1 =:= 'cmp-i'; AlCase_1 =:= b; AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'cmp-r'; AlCase_1 =:= 'and-bm' -> 0;
+        AlCase_2 when AlCase_2 =:= 'fsqrt-d'; AlCase_2 =:= 'fmov-dd'; AlCase_2 =:= 'fmov-dx'; AlCase_2 =:= 'scvtf-dx'; AlCase_2 =:= 'fsqrt-s'; AlCase_2 =:= 'fmov-ss'; AlCase_2 =:= 'fmov-sx'; AlCase_2 =:= 'fcvt-ds'; AlCase_2 =:= 'fcvt-sd'; AlCase_2 =:= 'cnt-8b'; AlCase_2 =:= 'addv-8b'; AlCase_2 =:= 'fadd-d'; AlCase_2 =:= 'fsub-d'; AlCase_2 =:= 'fmul-d'; AlCase_2 =:= 'fdiv-d'; AlCase_2 =:= 'fadd-s'; AlCase_2 =:= 'fsub-s'; AlCase_2 =:= 'fmul-s'; AlCase_2 =:= 'fdiv-s'; AlCase_2 =:= 'v-sha256h'; AlCase_2 =:= 'v-sha256h2'; AlCase_2 =:= 'v-sha256su1'; AlCase_2 =:= 'fmadd-d'; AlCase_2 =:= 'fmadd-s'; AlCase_2 =:= 'fmsub-d'; AlCase_2 =:= 'fmsub-s'; AlCase_2 =:= 'fcsel-d'; AlCase_2 =:= 'ldr-d'; AlCase_2 =:= 'ldr-s'; AlCase_2 =:= 'ldr-q'; AlCase_2 =:= 'ldur-d'; AlCase_2 =:= 'ldur-s'; AlCase_2 =:= 'ldur-q'; AlCase_2 =:= 'ldr-rd'; AlCase_2 =:= 'ldr-rs'; AlCase_2 =:= 'ldr-rq'; AlCase_2 =:= 'v-mov'; AlCase_2 =:= 'v-fcvtl'; AlCase_2 =:= 'v-fcvtl2'; AlCase_2 =:= 'v-sxtl'; AlCase_2 =:= 'v-addp-d'; AlCase_2 =:= 'v-faddp-d'; AlCase_2 =:= 'v-rev32'; AlCase_2 =:= 'v-sha256su0'; AlCase_2 =:= 'v-dup-s'; AlCase_2 =:= 'v-dup-d'; AlCase_2 =:= 'v-movi0'; AlCase_2 =:= 'fmov-di' -> xav_a64_vbit(xav_i1(Ins));
+        AlCase_3 when AlCase_3 =:= 'ldp-d-off'; AlCase_3 =:= 'ldp-q-off' -> (xav_a64_vbit(xav_i1(Ins)) bor xav_a64_vbit(xav_i2(Ins)));
+        AlCase_4 when AlCase_4 =:= 'v-add'; AlCase_4 =:= 'v-sub'; AlCase_4 =:= 'v-mul'; AlCase_4 =:= 'v-mla'; AlCase_4 =:= 'v-smin'; AlCase_4 =:= 'v-smax'; AlCase_4 =:= 'v-cmeq'; AlCase_4 =:= 'v-cmgt'; AlCase_4 =:= 'v-fadd'; AlCase_4 =:= 'v-fsub'; AlCase_4 =:= 'v-fmul'; AlCase_4 =:= 'v-fmla'; AlCase_4 =:= 'v-fcmeq'; AlCase_4 =:= 'v-fcmgt'; AlCase_4 =:= 'v-orr'; AlCase_4 =:= 'v-and'; AlCase_4 =:= 'v-bsl'; AlCase_4 =:= 'v-addv'; AlCase_4 =:= 'v-sminv'; AlCase_4 =:= 'v-smaxv'; AlCase_4 =:= 'v-dup-gpr'; AlCase_4 =:= 'v-ushr'; AlCase_4 =:= 'v-usra'; AlCase_4 =:= 'v-dup-elt' -> xav_a64_vbit(xav_i2(Ins));
         'v-eor' -> xav_a64_vbit(
             case (xav_list_len(Ins) =:= 4) of
-                true -> al_nth(1, Ins);
-                false -> al_nth(2, Ins)
+                true -> xav_i1(Ins);
+                false -> xav_i2(Ins)
             end
         );
         _ -> 0
@@ -2130,19 +2144,19 @@ xav_a64_fp_cs_wmask(Ins) ->
 % -spec xav_a64_fp_src_mask(list()) -> integer().
 xav_a64_fp_src_mask(Ins) ->
     case al_car(Ins) of
-        AlCase_1 when AlCase_1 =:= 'fsqrt-d'; AlCase_1 =:= 'fmov-dd'; AlCase_1 =:= 'fsqrt-s'; AlCase_1 =:= 'fmov-ss'; AlCase_1 =:= 'fcvt-ds'; AlCase_1 =:= 'fcvt-sd'; AlCase_1 =:= 'cnt-8b'; AlCase_1 =:= 'addv-8b'; AlCase_1 =:= 'v-mov'; AlCase_1 =:= 'v-fcvtl'; AlCase_1 =:= 'v-fcvtl2'; AlCase_1 =:= 'v-sxtl'; AlCase_1 =:= 'v-addp-d'; AlCase_1 =:= 'v-faddp-d'; AlCase_1 =:= 'v-rev32'; AlCase_1 =:= 'v-dup-s'; AlCase_1 =:= 'v-dup-d'; AlCase_1 =:= 'fmov-xd'; AlCase_1 =:= 'fmov-xs'; AlCase_1 =:= 'fcvtzs-xd'; AlCase_1 =:= 'v-umov-b'; AlCase_1 =:= 'v-umov-h'; AlCase_1 =:= 'v-umov-s'; AlCase_1 =:= 'v-umov-d'; AlCase_1 =:= 'v-smov-b'; AlCase_1 =:= 'v-smov-h'; AlCase_1 =:= 'v-smov-s' -> xav_a64_vbit(al_nth(2, Ins));
-        AlCase_2 when AlCase_2 =:= 'fadd-d'; AlCase_2 =:= 'fsub-d'; AlCase_2 =:= 'fmul-d'; AlCase_2 =:= 'fdiv-d'; AlCase_2 =:= 'fadd-s'; AlCase_2 =:= 'fsub-s'; AlCase_2 =:= 'fmul-s'; AlCase_2 =:= 'fdiv-s'; AlCase_2 =:= 'fcsel-d' -> (xav_a64_vbit(al_nth(2, Ins)) bor xav_a64_vbit(al_nth(3, Ins)));
-        AlCase_3 when AlCase_3 =:= 'v-sha256h'; AlCase_3 =:= 'v-sha256h2'; AlCase_3 =:= 'v-sha256su1' -> (xav_a64_vbit(al_nth(1, Ins)) bor (xav_a64_vbit(al_nth(2, Ins)) bor xav_a64_vbit(al_nth(3, Ins))));
-        'v-sha256su0' -> (xav_a64_vbit(al_nth(1, Ins)) bor xav_a64_vbit(al_nth(2, Ins)));
-        AlCase_4 when AlCase_4 =:= 'fmadd-d'; AlCase_4 =:= 'fmadd-s'; AlCase_4 =:= 'fmsub-d'; AlCase_4 =:= 'fmsub-s' -> (xav_a64_vbit(al_nth(2, Ins)) bor (xav_a64_vbit(al_nth(3, Ins)) bor xav_a64_vbit(al_nth(4, Ins))));
-        AlCase_5 when AlCase_5 =:= 'v-add'; AlCase_5 =:= 'v-sub'; AlCase_5 =:= 'v-mul'; AlCase_5 =:= 'v-smin'; AlCase_5 =:= 'v-smax'; AlCase_5 =:= 'v-cmeq'; AlCase_5 =:= 'v-cmgt'; AlCase_5 =:= 'v-fadd'; AlCase_5 =:= 'v-fsub'; AlCase_5 =:= 'v-fmul'; AlCase_5 =:= 'v-fcmeq'; AlCase_5 =:= 'v-fcmgt'; AlCase_5 =:= 'v-orr'; AlCase_5 =:= 'v-and' -> (xav_a64_vbit(al_nth(3, Ins)) bor xav_a64_vbit(al_nth(4, Ins)));
+        AlCase_1 when AlCase_1 =:= 'fsqrt-d'; AlCase_1 =:= 'fmov-dd'; AlCase_1 =:= 'fsqrt-s'; AlCase_1 =:= 'fmov-ss'; AlCase_1 =:= 'fcvt-ds'; AlCase_1 =:= 'fcvt-sd'; AlCase_1 =:= 'cnt-8b'; AlCase_1 =:= 'addv-8b'; AlCase_1 =:= 'v-mov'; AlCase_1 =:= 'v-fcvtl'; AlCase_1 =:= 'v-fcvtl2'; AlCase_1 =:= 'v-sxtl'; AlCase_1 =:= 'v-addp-d'; AlCase_1 =:= 'v-faddp-d'; AlCase_1 =:= 'v-rev32'; AlCase_1 =:= 'v-dup-s'; AlCase_1 =:= 'v-dup-d'; AlCase_1 =:= 'fmov-xd'; AlCase_1 =:= 'fmov-xs'; AlCase_1 =:= 'fcvtzs-xd'; AlCase_1 =:= 'v-umov-b'; AlCase_1 =:= 'v-umov-h'; AlCase_1 =:= 'v-umov-s'; AlCase_1 =:= 'v-umov-d'; AlCase_1 =:= 'v-smov-b'; AlCase_1 =:= 'v-smov-h'; AlCase_1 =:= 'v-smov-s' -> xav_a64_vbit(xav_i2(Ins));
+        AlCase_2 when AlCase_2 =:= 'fadd-d'; AlCase_2 =:= 'fsub-d'; AlCase_2 =:= 'fmul-d'; AlCase_2 =:= 'fdiv-d'; AlCase_2 =:= 'fadd-s'; AlCase_2 =:= 'fsub-s'; AlCase_2 =:= 'fmul-s'; AlCase_2 =:= 'fdiv-s'; AlCase_2 =:= 'fcsel-d' -> (xav_a64_vbit(xav_i2(Ins)) bor xav_a64_vbit(xav_i3(Ins)));
+        AlCase_3 when AlCase_3 =:= 'v-sha256h'; AlCase_3 =:= 'v-sha256h2'; AlCase_3 =:= 'v-sha256su1' -> (xav_a64_vbit(xav_i1(Ins)) bor (xav_a64_vbit(xav_i2(Ins)) bor xav_a64_vbit(xav_i3(Ins))));
+        'v-sha256su0' -> (xav_a64_vbit(xav_i1(Ins)) bor xav_a64_vbit(xav_i2(Ins)));
+        AlCase_4 when AlCase_4 =:= 'fmadd-d'; AlCase_4 =:= 'fmadd-s'; AlCase_4 =:= 'fmsub-d'; AlCase_4 =:= 'fmsub-s' -> (xav_a64_vbit(xav_i2(Ins)) bor (xav_a64_vbit(xav_i3(Ins)) bor xav_a64_vbit(xav_i4(Ins))));
+        AlCase_5 when AlCase_5 =:= 'v-add'; AlCase_5 =:= 'v-sub'; AlCase_5 =:= 'v-mul'; AlCase_5 =:= 'v-smin'; AlCase_5 =:= 'v-smax'; AlCase_5 =:= 'v-cmeq'; AlCase_5 =:= 'v-cmgt'; AlCase_5 =:= 'v-fadd'; AlCase_5 =:= 'v-fsub'; AlCase_5 =:= 'v-fmul'; AlCase_5 =:= 'v-fcmeq'; AlCase_5 =:= 'v-fcmgt'; AlCase_5 =:= 'v-orr'; AlCase_5 =:= 'v-and' -> (xav_a64_vbit(xav_i3(Ins)) bor xav_a64_vbit(xav_i4(Ins)));
         'v-eor' -> case (xav_list_len(Ins) =:= 4) of
-            true -> (xav_a64_vbit(al_nth(2, Ins)) bor xav_a64_vbit(al_nth(3, Ins)));
-            false -> (xav_a64_vbit(al_nth(3, Ins)) bor xav_a64_vbit(al_nth(4, Ins)))
+            true -> (xav_a64_vbit(xav_i2(Ins)) bor xav_a64_vbit(xav_i3(Ins)));
+            false -> (xav_a64_vbit(xav_i3(Ins)) bor xav_a64_vbit(xav_i4(Ins)))
         end;
-        AlCase_6 when AlCase_6 =:= 'v-mla'; AlCase_6 =:= 'v-fmla'; AlCase_6 =:= 'v-bsl' -> (xav_a64_vbit(al_nth(2, Ins)) bor (xav_a64_vbit(al_nth(3, Ins)) bor xav_a64_vbit(al_nth(4, Ins))));
-        AlCase_7 when AlCase_7 =:= 'v-addv'; AlCase_7 =:= 'v-sminv'; AlCase_7 =:= 'v-smaxv'; AlCase_7 =:= 'v-ushr'; AlCase_7 =:= 'v-dup-elt' -> xav_a64_vbit(al_nth(3, Ins));
-        'v-usra' -> (xav_a64_vbit(al_nth(2, Ins)) bor xav_a64_vbit(al_nth(3, Ins)));
+        AlCase_6 when AlCase_6 =:= 'v-mla'; AlCase_6 =:= 'v-fmla'; AlCase_6 =:= 'v-bsl' -> (xav_a64_vbit(xav_i2(Ins)) bor (xav_a64_vbit(xav_i3(Ins)) bor xav_a64_vbit(xav_i4(Ins))));
+        AlCase_7 when AlCase_7 =:= 'v-addv'; AlCase_7 =:= 'v-sminv'; AlCase_7 =:= 'v-smaxv'; AlCase_7 =:= 'v-ushr'; AlCase_7 =:= 'v-dup-elt' -> xav_a64_vbit(xav_i3(Ins));
+        'v-usra' -> (xav_a64_vbit(xav_i2(Ins)) bor xav_a64_vbit(xav_i3(Ins)));
         _ -> 0
     end.
 
@@ -2161,8 +2175,8 @@ xav_a64_step_fsa(Ins, St) ->
             true -> F;
             false -> F0 = (F band (Dm bxor 4294967295)),
             Taint = case Op of
-                AlCase_1 when AlCase_1 =:= 'fmov-dx'; AlCase_1 =:= 'fmov-sx'; AlCase_1 =:= 'scvtf-dx' -> (not ((al_at(St, 25) band xav_a64_reg_bit(al_nth(2, Ins), nil)) =:= 0));
-                'v-dup-gpr' -> (not ((al_at(St, 25) band xav_a64_reg_bit(al_nth(3, Ins), nil)) =:= 0));
+                AlCase_1 when AlCase_1 =:= 'fmov-dx'; AlCase_1 =:= 'fmov-sx'; AlCase_1 =:= 'scvtf-dx' -> (not ((al_at(St, 25) band xav_a64_reg_bit(xav_i2(Ins), nil)) =:= 0));
+                'v-dup-gpr' -> (not ((al_at(St, 25) band xav_a64_reg_bit(xav_i3(Ins), nil)) =:= 0));
                 AlCase_2 when AlCase_2 =:= 'ldr-d'; AlCase_2 =:= 'ldur-d'; AlCase_2 =:= 'ldr-s'; AlCase_2 =:= 'ldur-s'; AlCase_2 =:= 'ldr-q'; AlCase_2 =:= 'ldur-q'; AlCase_2 =:= 'ldr-rd'; AlCase_2 =:= 'ldr-rs'; AlCase_2 =:= 'ldr-rq'; AlCase_2 =:= 'ldp-d-off'; AlCase_2 =:= 'ldp-q-off' -> case xav_a64_load_reads_sa_p(Ins, St) of
                     AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                     _ ->
@@ -2173,7 +2187,7 @@ xav_a64_step_fsa(Ins, St) ->
     end, Ins),
     nil
 ) bor case (xav_a64_dyn_index(Ins) >= 0) of
-    true -> xav_a64_reg_bit(al_nth(3, Ins), nil);
+    true -> xav_a64_reg_bit(xav_i3(Ins), nil);
     false -> 0
 end)) =:= 0))
                 end;
@@ -2217,12 +2231,12 @@ xav_a64_fp_cs_reload(R, Stk, Off, Dirty, Saves) ->
 xav_a64_step_cs_fp(Ins, St, Dirty, Saves) ->
     Op = al_car(Ins),
     case Op of
-        AlCase_1 when AlCase_1 =:= 'str-d'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'str-q'; AlCase_1 =:= 'stur-q' -> {values, IsStk, Boff} = xav_a64_stk_base_off(al_nth(2, Ins), St),
-        case (al_truthy(IsStk) andalso al_truthy(xav_a64_fp_cs_clean_p(al_nth(1, Ins), Dirty))) of
-            true -> {values, Dirty, al_put(Saves, al_wrap((100 + al_nth(1, Ins))), al_wrap((Boff + al_nth(3, Ins))))};
+        AlCase_1 when AlCase_1 =:= 'str-d'; AlCase_1 =:= 'stur-d'; AlCase_1 =:= 'str-q'; AlCase_1 =:= 'stur-q' -> {values, IsStk, Boff} = xav_a64_stk_base_off(xav_i2(Ins), St),
+        case (al_truthy(IsStk) andalso al_truthy(xav_a64_fp_cs_clean_p(xav_i1(Ins), Dirty))) of
+            true -> {values, Dirty, al_put(Saves, al_wrap((100 + xav_i1(Ins))), al_wrap((Boff + xav_i3(Ins))))};
             false -> {values, Dirty, Saves}
         end;
-        AlCase_2 when AlCase_2 =:= 'stp-d-off'; AlCase_2 =:= 'stp-q-off' -> {values, IsStk_1, Boff_1} = xav_a64_stk_base_off(al_nth(3, Ins), St),
+        AlCase_2 when AlCase_2 =:= 'stp-d-off'; AlCase_2 =:= 'stp-q-off' -> {values, IsStk_1, Boff_1} = xav_a64_stk_base_off(xav_i3(Ins), St),
         case (not al_truthy(IsStk_1)) of
             true -> {values, Dirty, Saves};
             false ->
@@ -2230,9 +2244,9 @@ xav_a64_step_cs_fp(Ins, St, Dirty, Saves) ->
                     true -> 8;
                     false -> 16
                 end,
-                Off = al_wrap((Boff_1 + al_wrap((Sc * al_nth(4, Ins))))),
-                R1 = al_nth(1, Ins),
-                R2 = al_nth(2, Ins),
+                Off = al_wrap((Boff_1 + al_wrap((Sc * xav_i4(Ins))))),
+                R1 = xav_i1(Ins),
+                R2 = xav_i2(Ins),
                 S1 = case al_truthy(xav_a64_fp_cs_clean_p(R1, Dirty)) of
                     true -> al_put(Saves, al_wrap((100 + R1)), Off);
                     false -> Saves
@@ -2242,16 +2256,16 @@ xav_a64_step_cs_fp(Ins, St, Dirty, Saves) ->
     false -> S1
 end}
         end;
-        AlCase_3 when AlCase_3 =:= 'ldr-d'; AlCase_3 =:= 'ldur-d'; AlCase_3 =:= 'ldr-q'; AlCase_3 =:= 'ldur-q' -> {values, IsStk_2, Boff_2} = xav_a64_stk_base_off(al_nth(2, Ins), St),
-        {values, xav_a64_fp_cs_reload(al_nth(1, Ins), IsStk_2, al_wrap((Boff_2 + al_nth(3, Ins))), Dirty, Saves), Saves};
-        AlCase_4 when AlCase_4 =:= 'ldp-d-off'; AlCase_4 =:= 'ldp-q-off' -> {values, IsStk_3, Boff_3} = xav_a64_stk_base_off(al_nth(3, Ins), St),
+        AlCase_3 when AlCase_3 =:= 'ldr-d'; AlCase_3 =:= 'ldur-d'; AlCase_3 =:= 'ldr-q'; AlCase_3 =:= 'ldur-q' -> {values, IsStk_2, Boff_2} = xav_a64_stk_base_off(xav_i2(Ins), St),
+        {values, xav_a64_fp_cs_reload(xav_i1(Ins), IsStk_2, al_wrap((Boff_2 + xav_i3(Ins))), Dirty, Saves), Saves};
+        AlCase_4 when AlCase_4 =:= 'ldp-d-off'; AlCase_4 =:= 'ldp-q-off' -> {values, IsStk_3, Boff_3} = xav_a64_stk_base_off(xav_i3(Ins), St),
         Sc_1 = case (Op =:= 'ldp-d-off') of
             true -> 8;
             false -> 16
         end,
-        Off_1 = al_wrap((Boff_3 + al_wrap((Sc_1 * al_nth(4, Ins))))),
-        D1 = xav_a64_fp_cs_reload(al_nth(1, Ins), IsStk_3, Off_1, Dirty, Saves),
-        {values, xav_a64_fp_cs_reload(al_nth(2, Ins), IsStk_3, al_wrap((Off_1 + Sc_1)), D1, Saves), Saves};
+        Off_1 = al_wrap((Boff_3 + al_wrap((Sc_1 * xav_i4(Ins))))),
+        D1 = xav_a64_fp_cs_reload(xav_i1(Ins), IsStk_3, Off_1, Dirty, Saves),
+        {values, xav_a64_fp_cs_reload(xav_i2(Ins), IsStk_3, al_wrap((Off_1 + Sc_1)), D1, Saves), Saves};
         _ -> {values, (Dirty bor xav_a64_fp_cs_wmask(Ins)), Saves}
     end.
 
@@ -2284,10 +2298,10 @@ xav_a64_check_reserved_writes(Ins, St, Wmask, StrictP, FnName, Idx) ->
             false -> case (not ((Wmask band xav_bit(26)) =:= 0)) of
                 true -> case ((not al_truthy(StrictP)) andalso
                     ((Op =:= 'ldr-x') orelse (Op =:= 'ldur-x')) andalso
-                    (al_nth(1, Ins) =:= 26)) of
+                    (xav_i1(Ins) =:= 26)) of
                     true ->
-                        {values, IsTc, Toff} = xav_a64_tc_base_off(al_nth(2, Ins), TcPtrs),
-                        case (al_truthy(IsTc) andalso (al_wrap((Toff + al_nth(3, Ins))) =:= 70024)) of
+                        {values, IsTc, Toff} = xav_a64_tc_base_off(xav_i2(Ins), TcPtrs),
+                        case (al_truthy(IsTc) andalso (al_wrap((Toff + xav_i3(Ins))) =:= 70024)) of
                             true -> {values, "", 0};
                             false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden modification of heap-limit register x26"), 0}
                         end;
@@ -2295,11 +2309,11 @@ xav_a64_check_reserved_writes(Ins, St, Wmask, StrictP, FnName, Idx) ->
                 end;
                 false -> case (not ((Wmask band xav_bit(27)) =:= 0)) of
                     true -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso
-                        (al_nth(1, Ins) =:= 27) andalso
-                        (al_nth(2, Ins) =:= 27)) of
+                        (xav_i1(Ins) =:= 27) andalso
+                        (xav_i2(Ins) =:= 27)) of
                         true -> Step = case (Op =:= 'add-i12') of
-                            true -> al_wrap((al_nth(3, Ins) * 4096));
-                            false -> al_nth(3, Ins)
+                            true -> al_wrap((xav_i3(Ins) * 4096));
+                            false -> xav_i3(Ins)
                         end,
                         case ((Step =< 0) orelse (not ((Step band 7) =:= 0))) of
                             true -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned or non-positive heap pointer bump on x27"), 0};
@@ -2309,46 +2323,46 @@ xav_a64_check_reserved_writes(Ins, St, Wmask, StrictP, FnName, Idx) ->
                             end
                         end;
                         false -> case (((Op =:= 'add-r') orelse (Op =:= 'add-ext')) andalso
-                            (al_nth(1, Ins) =:= 27) andalso
-                            (al_nth(2, Ins) =:= 27) andalso
-                            maps:is_key(al_nth(3, Ins), Consts)) of
-                            true -> Step_1 = maps:get(al_nth(3, Ins), Consts, nil),
+                            (xav_i1(Ins) =:= 27) andalso
+                            (xav_i2(Ins) =:= 27) andalso
+                            maps:is_key(xav_i3(Ins), Consts)) of
+                            true -> Step_1 = maps:get(xav_i3(Ins), Consts, nil),
                             case ((Step_1 > 0) andalso ((Step_1 band 7) =:= 0) andalso (Step_1 =< HpRem)) of
                                 true -> {values, "", al_wrap((HpRem - Step_1))};
                                 false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unchecked heap pointer bump on x27 without x26 limit proof"), 0}
                             end;
                             false -> case ((Op =:= 'mov-rr') andalso
-                                (al_nth(1, Ins) =:= 27) andalso
-                                (al_nth(2, Ins) < 31) andalso
-                                (not ((al_at(St, 9) band xav_bit(al_nth(2, Ins))) =:= 0))) of
+                                (xav_i1(Ins) =:= 27) andalso
+                                (xav_i2(Ins) < 31) andalso
+                                (not ((al_at(St, 9) band xav_bit(xav_i2(Ins))) =:= 0))) of
                                 true -> {values, "", 0};
                                 false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso
-                                    (al_nth(1, Ins) =:= 27) andalso
-                                    (al_nth(2, Ins) =:= 0) andalso
+                                    (xav_i1(Ins) =:= 27) andalso
+                                    (xav_i2(Ins) =:= 0) andalso
                                     (not ((Flags band 1) =:= 0))) of
                                     true -> Step_2 = case (Op =:= 'add-i12') of
-                                        true -> al_wrap((al_nth(3, Ins) * 4096));
-                                        false -> al_nth(3, Ins)
+                                        true -> al_wrap((xav_i3(Ins) * 4096));
+                                        false -> xav_i3(Ins)
                                     end,
                                     case ((Step_2 > 0) andalso ((Step_2 band 7) =:= 0) andalso (Step_2 =< HpRem)) of
                                         true -> {values, "", al_wrap((HpRem - Step_2))};
                                         false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0}
                                     end;
                                     false -> case ((Op =:= 'add-r') andalso
-                                        (al_nth(1, Ins) =:= 27) andalso
-                                        (al_nth(2, Ins) =:= 0) andalso
+                                        (xav_i1(Ins) =:= 27) andalso
+                                        (xav_i2(Ins) =:= 0) andalso
                                         (not ((Flags band 1) =:= 0)) andalso
-                                        maps:is_key(al_nth(3, Ins), Consts)) of
-                                        true -> Step_3 = maps:get(al_nth(3, Ins), Consts, nil),
+                                        maps:is_key(xav_i3(Ins), Consts)) of
+                                        true -> Step_3 = maps:get(xav_i3(Ins), Consts, nil),
                                         case ((Step_3 > 0) andalso ((Step_3 band 7) =:= 0) andalso (Step_3 =< HpRem)) of
                                             true -> {values, "", al_wrap((HpRem - Step_3))};
                                             false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned or unchecked batch bump on x27 after rt_alloc"), 0}
                                         end;
                                         false -> case ((not al_truthy(StrictP)) andalso
                                             ((Op =:= 'ldr-x') orelse (Op =:= 'ldur-x')) andalso
-                                            (al_nth(1, Ins) =:= 27)) of
-                                            true -> {values, IsTc_1, Toff_1} = xav_a64_tc_base_off(al_nth(2, Ins), TcPtrs),
-                                            case (al_truthy(IsTc_1) andalso (al_wrap((Toff_1 + al_nth(3, Ins))) =:= 70016)) of
+                                            (xav_i1(Ins) =:= 27)) of
+                                            true -> {values, IsTc_1, Toff_1} = xav_a64_tc_base_off(xav_i2(Ins), TcPtrs),
+                                            case (al_truthy(IsTc_1) andalso (al_wrap((Toff_1 + xav_i3(Ins))) =:= 70016)) of
                                                 true -> {values, "", 0};
                                                 false -> {values, (FnName ++ "@" ++ al_str(Idx) ++ ": corrupted heap pointer x27"), 0}
                                             end;
@@ -2359,7 +2373,7 @@ xav_a64_check_reserved_writes(Ins, St, Wmask, StrictP, FnName, Idx) ->
                             end
                         end
                     end;
-                    false -> case ((Op =:= bl) andalso (al_nth(1, Ins) =:= "rt_alloc")) of
+                    false -> case ((Op =:= bl) andalso (xav_i1(Ins) =:= "rt_alloc")) of
                         true -> {values, "", case (maps:is_key(0, Consts) andalso (maps:get(0, Consts, nil) > 0)) of
     true -> maps:get(0, Consts, nil);
     false -> 0
@@ -2380,29 +2394,29 @@ end};
 xav_a64_step_ubnds(Ins, Ubnds, Um, Wmask) ->
     Op = al_car(Ins),
     case Op of
-        movz -> Rd = al_nth(1, Ins),
-        Imm = al_nth(2, Ins),
-        Hw = al_nth(3, Ins),
+        movz -> Rd = xav_i1(Ins),
+        Imm = xav_i2(Ins),
+        Hw = xav_i3(Ins),
         case ((Rd < 31) andalso (Hw =:= 0)) of
             true -> {values, al_put(Ubnds, Rd, al_wrap((Imm + 1))), (Um bor xav_bit(Rd))};
             false -> xav_a64_ubnd_kill(Ubnds, Um, Wmask)
         end;
-        'mov-rr' -> Rd_1 = al_nth(1, Ins),
-        Rn = al_nth(2, Ins),
+        'mov-rr' -> Rd_1 = xav_i1(Ins),
+        Rn = xav_i2(Ins),
         case ((Rd_1 < 31) andalso (Rn < 31) andalso (not ((Um band xav_bit(Rn)) =:= 0))) of
             true -> {values, al_put(Ubnds, Rd_1, maps:get(Rn, Ubnds, nil)), (Um bor xav_bit(Rd_1))};
             false -> xav_a64_ubnd_kill(Ubnds, Um, Wmask)
         end;
-        'and-bm' -> Rd_2 = al_nth(1, Ins),
-        Immr = al_nth(3, Ins),
-        Imms = al_nth(4, Ins),
+        'and-bm' -> Rd_2 = xav_i1(Ins),
+        Immr = xav_i3(Ins),
+        Imms = xav_i4(Ins),
         case ((Rd_2 < 31) andalso (Immr =:= 0) andalso (Imms >= 0) andalso (Imms =< 30)) of
             true -> {values, al_put(Ubnds, Rd_2, al_wrap((1 bsl (al_wrap((Imms + 1)) band 63)))), (Um bor xav_bit(Rd_2))};
             false -> xav_a64_ubnd_kill(Ubnds, Um, Wmask)
         end;
-        ubfm -> Rd_3 = al_nth(1, Ins),
-        Immr_1 = al_nth(3, Ins),
-        Imms_1 = al_nth(4, Ins),
+        ubfm -> Rd_3 = xav_i1(Ins),
+        Immr_1 = xav_i3(Ins),
+        Imms_1 = xav_i4(Ins),
         case ((Rd_3 < 31) andalso (Imms_1 =:= 63) andalso (Immr_1 >= 33)) of
             true -> {values, al_put(Ubnds, Rd_3, al_wrap((1 bsl (al_wrap((64 - Immr_1)) band 63)))), (Um bor xav_bit(Rd_3))};
             false -> case ((Rd_3 < 31) andalso (Imms_1 >= Immr_1) andalso (al_wrap((Imms_1 - Immr_1)) =< 30)) of
@@ -2410,17 +2424,17 @@ xav_a64_step_ubnds(Ins, Ubnds, Um, Wmask) ->
                 false -> xav_a64_ubnd_kill(Ubnds, Um, Wmask)
             end
         end;
-        AlCase_1 when AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldr-rb' -> Rd_4 = al_nth(1, Ins),
+        AlCase_1 when AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldr-rb' -> Rd_4 = xav_i1(Ins),
         case (Rd_4 < 31) of
             true -> {values, al_put(Ubnds, Rd_4, 256), (Um bor xav_bit(Rd_4))};
             false -> {values, Ubnds, Um}
         end;
-        AlCase_2 when AlCase_2 =:= 'ldr-h'; AlCase_2 =:= 'ldur-h'; AlCase_2 =:= 'ldr-rh' -> Rd_5 = al_nth(1, Ins),
+        AlCase_2 when AlCase_2 =:= 'ldr-h'; AlCase_2 =:= 'ldur-h'; AlCase_2 =:= 'ldr-rh' -> Rd_5 = xav_i1(Ins),
         case (Rd_5 < 31) of
             true -> {values, al_put(Ubnds, Rd_5, 65536), (Um bor xav_bit(Rd_5))};
             false -> {values, Ubnds, Um}
         end;
-        cset -> Rd_6 = al_nth(1, Ins),
+        cset -> Rd_6 = xav_i1(Ins),
         case (Rd_6 < 31) of
             true -> {values, al_put(Ubnds, Rd_6, 2), (Um bor xav_bit(Rd_6))};
             false -> {values, Ubnds, Um}
@@ -2435,36 +2449,36 @@ xav_a64_step_ubnds(Ins, Ubnds, Um, Wmask) ->
 xav_a64_step_consts(Ins, Consts, Wmask, FnEntries, StrictP) ->
     Op = al_car(Ins),
     case ((Op =:= 'adr-lbl') andalso
-        (al_nth(1, Ins) < 31) andalso
-        al_truthy(xav_a64_local_lbl_p(al_nth(2, Ins)))) of
-        true -> al_put(Consts, al_nth(1, Ins), xav_a64_code_lbl_mark());
+        (xav_i1(Ins) < 31) andalso
+        al_truthy(xav_a64_local_lbl_p(xav_i2(Ins)))) of
+        true -> al_put(Consts, xav_i1(Ins), xav_a64_code_lbl_mark());
         false -> case ((Op =:= 'adr-lbl') andalso
-            (al_nth(1, Ins) < 31) andalso
-            (not (xav_a64_code_addr_mark(al_nth(2, Ins), FnEntries, StrictP) =:= 0))) of
-            true -> al_put(Consts, al_nth(1, Ins), xav_a64_code_addr_mark(al_nth(2, Ins), FnEntries, StrictP));
-            false -> case ((Op =:= movz) andalso (al_nth(1, Ins) < 31)) of
-                true -> Rd = al_nth(1, Ins),
-                Imm = al_nth(2, Ins),
-                Hw = al_nth(3, Ins),
+            (xav_i1(Ins) < 31) andalso
+            (not (xav_a64_code_addr_mark(xav_i2(Ins), FnEntries, StrictP) =:= 0))) of
+            true -> al_put(Consts, xav_i1(Ins), xav_a64_code_addr_mark(xav_i2(Ins), FnEntries, StrictP));
+            false -> case ((Op =:= movz) andalso (xav_i1(Ins) < 31)) of
+                true -> Rd = xav_i1(Ins),
+                Imm = xav_i2(Ins),
+                Hw = xav_i3(Ins),
                 case (Hw =< 2) of
                     true -> al_put(Consts, Rd, al_wrap((Imm bsl (al_wrap((Hw * 16)) band 63))));
                     false -> maps:remove(Rd, Consts)
                 end;
                 false -> case ((Op =:= movk) andalso
-                    (al_nth(1, Ins) < 31) andalso
-                    maps:is_key(al_nth(1, Ins), Consts) andalso
-                    (al_nth(3, Ins) =< 2)) of
-                    true -> Rd_1 = al_nth(1, Ins),
-                    Imm_1 = al_nth(2, Ins),
-                    Sh = al_wrap((al_nth(3, Ins) * 16)),
+                    (xav_i1(Ins) < 31) andalso
+                    maps:is_key(xav_i1(Ins), Consts) andalso
+                    (xav_i3(Ins) =< 2)) of
+                    true -> Rd_1 = xav_i1(Ins),
+                    Imm_1 = xav_i2(Ins),
+                    Sh = al_wrap((xav_i3(Ins) * 16)),
                     Old = maps:get(Rd_1, Consts, nil),
                     Cleared = (Old band (al_wrap((65535 bsl (Sh band 63))) bxor 281474976710655)),
                     al_put(Consts, Rd_1, (Cleared bor al_wrap((Imm_1 bsl (Sh band 63)))));
                     false -> case ((Op =:= 'mov-rr') andalso
-                        (al_nth(1, Ins) < 31) andalso
-                        (al_nth(2, Ins) < 31) andalso
-                        maps:is_key(al_nth(2, Ins), Consts)) of
-                        true -> al_put(Consts, al_nth(1, Ins), maps:get(al_nth(2, Ins), Consts, nil));
+                        (xav_i1(Ins) < 31) andalso
+                        (xav_i2(Ins) < 31) andalso
+                        maps:is_key(xav_i2(Ins), Consts)) of
+                        true -> al_put(Consts, xav_i1(Ins), maps:get(xav_i2(Ins), Consts, nil));
                         false -> xav_a64_del_mask_loop(Consts, Wmask, 0)
                     end
                 end
@@ -2482,27 +2496,28 @@ xav_a64_step_frame(Ins, St, Wmask, FnName, Idx, NextBrk) ->
     Fps = al_at(St, 2),
     Fpo = al_at(St, 3),
     Consts = al_at(St, 13),
-    case (Ins =:= ['stp-pre', 29, 30, 31, -2]) of
+    case ((al_car(Ins) =:= 'stp-pre') andalso (Ins =:= ['stp-pre', 29, 30, 31, -2])) of
         true -> case (al_truthy(Fr) orelse al_truthy(Fps)) of
             true -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": nested stp-pre x29/x30 while frame is active")};
             false -> {values, true, al_wrap((Sp - 16)), nil, true, al_wrap((Sp - 16)), ""}
         end;
-        false -> case ((Op =:= 'stp-pre') andalso (al_nth(3, Ins) =:= 31)) of
-            true -> D = al_wrap((8 * al_nth(4, Ins))),
+        false -> case ((Op =:= 'stp-pre') andalso (xav_i3(Ins) =:= 31)) of
+            true -> D = al_wrap((8 * xav_i4(Ins))),
             case ((D < 0) andalso ((D band 15) =:= 0)) of
                 true -> {values, true, al_wrap((Sp + D)), Fr, Fps, Fpo, ""};
                 false -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": unaligned or non-negative stp-pre on sp")}
             end;
-            false -> case (Ins =:= ['ldp-post', 29, 30, 31, 2]) of
+            false -> case ((al_car(Ins) =:= 'ldp-post') andalso (Ins =:= ['ldp-post', 29, 30, 31, 2])) of
                 true -> case (al_truthy(Fps) andalso (Sp =:= Fpo)) of
                     true -> {values, true, al_wrap((Sp + 16)), nil, nil, 0, ""};
                     false -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": unbalanced ldp-post x29/x30 (fps=" ++ al_str(Fps) ++ " sp=" ++ al_str(Sp) ++ " fp=" ++ al_str(Fpo) ++ ")")}
                 end;
-                false -> case ((Op =:= 'ldp-post') andalso (al_nth(3, Ins) =:= 31)) of
-                    true -> D_1 = al_wrap((8 * al_nth(4, Ins))),
+                false -> case ((Op =:= 'ldp-post') andalso (xav_i3(Ins) =:= 31)) of
+                    true -> D_1 = al_wrap((8 * xav_i4(Ins))),
                     Nsp = al_wrap((Sp + D_1)),
                     case ((not ((Wmask band (xav_bit(29) bor xav_bit(30))) =:= 0)) andalso
-                        (not ((Ins =:= ['ldp-post', 9, 30, 31, 2]) andalso
+                        (not ((al_car(Ins) =:= 'ldp-post') andalso
+                            (Ins =:= ['ldp-post', 9, 30, 31, 2]) andalso
                             (not ((al_at(St, 20) band 4) =:= 0)) andalso
                             (al_at(St, 21) < 0) andalso
                             (Sp =:= al_at(St, 21))))) of
@@ -2517,26 +2532,26 @@ xav_a64_step_frame(Ins, St, Wmask, FnName, Idx, NextBrk) ->
                             false -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": unbalanced ldp-post on sp")}
                         end
                     end;
-                    false -> case (Ins =:= ['mov-rr', 29, 31]) of
+                    false -> case ((al_car(Ins) =:= 'mov-rr') andalso (Ins =:= ['mov-rr', 29, 31])) of
                         true -> case (al_truthy(Fps) andalso (not al_truthy(Fr)) andalso (Sp =:= Fpo)) of
                             true -> {values, true, Sp, true, true, Fpo, ""};
                             false -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": corrupted frame pointer x29 setup")}
                         end;
-                        false -> case (Ins =:= ['mov-rr', 31, 29]) of
+                        false -> case ((al_car(Ins) =:= 'mov-rr') andalso (Ins =:= ['mov-rr', 31, 29])) of
                             true -> case al_truthy(Fr) of
                                 true -> {values, true, Fpo, Fr, Fps, Fpo, ""};
                                 false -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": mov sp, x29 without active frame")}
                             end;
-                            false -> case ((Op =:= 'mov-rr') andalso (al_nth(1, Ins) =:= 31)) of
+                            false -> case ((Op =:= 'mov-rr') andalso (xav_i1(Ins) =:= 31)) of
                                 true -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": untracked modification of sp")};
                                 false -> case (((Op =:= 'sub-i') orelse (Op =:= 'sub-i12') orelse (Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso
-                                    (al_nth(1, Ins) =:= 31)) of
-                                    true -> case (not (al_nth(2, Ins) =:= 31)) of
+                                    (xav_i1(Ins) =:= 31)) of
+                                    true -> case (not (xav_i2(Ins) =:= 31)) of
                                         true -> {values, nil, Sp, Fr, Fps, Fpo, (FnName ++ "@" ++ al_str(Idx) ++ ": sp set from non-sp base register")};
                                         false ->
                                             Mag = case ((Op =:= 'sub-i12') orelse (Op =:= 'add-i12')) of
-                                                true -> al_wrap((al_nth(3, Ins) * 4096));
-                                                false -> al_nth(3, Ins)
+                                                true -> al_wrap((xav_i3(Ins) * 4096));
+                                                false -> xav_i3(Ins)
                                             end,
                                             Nsp_1 = case ((Op =:= 'sub-i') orelse (Op =:= 'sub-i12')) of
                                                 true -> al_wrap((Sp - Mag));
@@ -2553,10 +2568,10 @@ xav_a64_step_frame(Ins, St, Wmask, FnName, Idx, NextBrk) ->
                                                 end
                                             end
                                     end;
-                                    false -> case (((Op =:= 'sub-ext') orelse (Op =:= 'add-ext')) andalso (al_nth(1, Ins) =:= 31)) of
-                                        true -> case ((al_nth(2, Ins) =:= 31) andalso maps:is_key(al_nth(3, Ins), Consts)) of
+                                    false -> case (((Op =:= 'sub-ext') orelse (Op =:= 'add-ext')) andalso (xav_i1(Ins) =:= 31)) of
+                                        true -> case ((xav_i2(Ins) =:= 31) andalso maps:is_key(xav_i3(Ins), Consts)) of
                                             true ->
-                                                Mag_1 = maps:get(al_nth(3, Ins), Consts, nil),
+                                                Mag_1 = maps:get(xav_i3(Ins), Consts, nil),
                                                 Nsp_2 = case (Op =:= 'sub-ext') of
                                                     true -> al_wrap((Sp - Mag_1));
                                                     false -> al_wrap((Sp + Mag_1))
@@ -2577,7 +2592,7 @@ xav_a64_step_frame(Ins, St, Wmask, FnName, Idx, NextBrk) ->
                                             false -> case ((Op =:= bl) orelse (Op =:= blr)) of
                                                 true -> NoreturnTrap = case (Op =:= bl) of
                                                     true ->
-                                                        case al_truthy(xav_a64_trap_lbl_p(al_nth(1, Ins))) of true -> NextBrk; false -> nil end;
+                                                        case al_truthy(xav_a64_trap_lbl_p(xav_i1(Ins))) of true -> NextBrk; false -> nil end;
                                                     false -> nil
                                                 end,
                                                 case (not ((Sp band 15) =:= 0)) of
@@ -2642,15 +2657,16 @@ xav_a64_step_ptrs(Ins, St, Wmask, Framed, SpOff, FpOff) ->
     Ccand0 = (CcandIn band Keep),
     Crec0 = (CrecIn band Keep),
     Consts = al_at(St, 13),
-    Rd = case (al_pairp(al_cdr(Ins)) andalso al_truthy(fixnump(al_nth(1, Ins)))) of
-        true -> al_nth(1, Ins);
+    Rd = case (al_pairp(al_cdr(Ins)) andalso al_truthy(fixnump(xav_i1(Ins)))) of
+        true -> xav_i1(Ins);
         false -> -1
     end,
     Rbit = case ((Rd >= 0) andalso (Rd < 31)) of
         true -> xav_bit(Rd);
         false -> 0
     end,
-    case ((Ins =:= ['ldp-post', 9, 30, 31, 2]) andalso
+    case ((al_car(Ins) =:= 'ldp-post') andalso
+        (Ins =:= ['ldp-post', 9, 30, 31, 2]) andalso
         (not ((al_at(St, 20) band 4) =:= 0)) andalso
         (al_at(St, 21) < 0) andalso
         (al_at(St, 0) =:= al_at(St, 21))) of
@@ -2670,18 +2686,18 @@ xav_a64_step_ptrs(Ins, St, Wmask, Framed, SpOff, FpOff) ->
                 (Op =:= 'ldrsb-x') orelse
                 (Op =:= 'ldursb-x')) andalso
             (Rbit > 0)) of
-            true -> {values, IsTc, Toff} = xav_a64_tc_base_off(al_nth(2, Ins), TcIn),
+            true -> {values, IsTc, Toff} = xav_a64_tc_base_off(xav_i2(Ins), TcIn),
             case ((not al_truthy(IsTc)) andalso
                 (Op =:= 'ldr-x') andalso
-                (al_nth(3, Ins) =:= 0) andalso
-                (al_nth(2, Ins) < 31) andalso
-                (not (((CtopIn bor CrecIn) band xav_bit(al_nth(2, Ins))) =:= 0))) of
+                (xav_i3(Ins) =:= 0) andalso
+                (xav_i2(Ins) < 31) andalso
+                (not (((CtopIn bor CrecIn) band xav_bit(xav_i2(Ins))) =:= 0))) of
                 true -> {values, Tc0, Stk0, (Unk0 bor Rbit), (Ctop0 bor Rbit), Ccand0, Crec0};
                 false -> case (not al_truthy(IsTc)) of
                     true -> {values, Tc0, Stk0, Unk0, Ctop0, Ccand0, Crec0};
-                    false -> case ((Op =:= 'ldr-x') andalso (al_wrap((Toff + al_nth(3, Ins))) =:= 208)) of
+                    false -> case ((Op =:= 'ldr-x') andalso (al_wrap((Toff + xav_i3(Ins))) =:= 208)) of
                         true -> {values, Tc0, Stk0, (Unk0 bor Rbit), (Ctop0 bor Rbit), Ccand0, Crec0};
-                        false -> case al_truthy(xav_a64_tc_plain_load_off_p(al_wrap((Toff + al_nth(3, Ins))))) of
+                        false -> case al_truthy(xav_a64_tc_plain_load_off_p(al_wrap((Toff + xav_i3(Ins))))) of
                             true -> {values, Tc0, Stk0, Unk0, Ctop0, Ccand0, Crec0};
                             false -> {values, Tc0, Stk0, (Unk0 bor Rbit), Ctop0, Ccand0, Crec0}
                         end
@@ -2689,12 +2705,12 @@ xav_a64_step_ptrs(Ins, St, Wmask, Framed, SpOff, FpOff) ->
                 end
             end;
             false -> case (((Op =:= 'ldp-off') orelse (Op =:= 'ldp-post')) andalso
-                ((al_nth(3, Ins) =:= 28) orelse maps:is_key(al_nth(3, Ins), TcIn))) of
+                ((xav_i3(Ins) =:= 28) orelse maps:is_key(xav_i3(Ins), TcIn))) of
                 true -> {values, Tc0, Stk0, (Unk0 bor Wmask), Ctop0, Ccand0, Crec0};
                 false -> case ((Wmask band 2147483647) =:= 0) of
                     true -> {values, Tc0, Stk0, Unk0, Ctop0, Ccand0, Crec0};
                     false -> case ((Op =:= 'mov-rr') andalso (Rbit > 0)) of
-                        true -> Rn = al_nth(2, Ins),
+                        true -> Rn = xav_i2(Ins),
                         case (Rn =:= 28) of
                             true -> {values, al_put(Tc0, Rd, 0), Stk0, Unk0, Ctop0, Ccand0, Crec0};
                             false -> case maps:is_key(Rn, TcIn) of
@@ -2728,10 +2744,10 @@ xav_a64_step_ptrs(Ins, St, Wmask, Framed, SpOff, FpOff) ->
                         end;
                         false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12') orelse (Op =:= 'sub-i') orelse (Op =:= 'sub-i12')) andalso
                             (Rbit > 0)) of
-                            true -> Rn_1 = al_nth(2, Ins),
+                            true -> Rn_1 = xav_i2(Ins),
                             Mag = case ((Op =:= 'add-i12') orelse (Op =:= 'sub-i12')) of
-                                true -> al_wrap((al_nth(3, Ins) * 4096));
-                                false -> al_nth(3, Ins)
+                                true -> al_wrap((xav_i3(Ins) * 4096));
+                                false -> xav_i3(Ins)
                             end,
                             Delta = case ((Op =:= 'sub-i') orelse (Op =:= 'sub-i12')) of
                                 true -> al_wrap((0 - Mag));
@@ -2767,8 +2783,8 @@ end + Delta))), Stk0, Unk0, Ctop0, Ccand0, Crec0};
                             end;
                             false -> case (((Op =:= 'add-r') orelse (Op =:= 'sub-r') orelse (Op =:= 'add-ext') orelse (Op =:= 'sub-ext')) andalso
                                 (Rbit > 0)) of
-                                true -> Rn_2 = al_nth(2, Ins),
-                                Rm = al_nth(3, Ins),
+                                true -> Rn_2 = xav_i2(Ins),
+                                Rm = xav_i3(Ins),
                                 IsSub = ((Op =:= 'sub-r') orelse (Op =:= 'sub-ext')),
                                 HasC = maps:is_key(Rm, Consts),
                                 Delta_1 = case al_truthy(HasC) of
@@ -2839,33 +2855,33 @@ xav_a64_step_hp_pre(Ins, HpPre, Consts, Wmask) ->
         false ->
             Op = al_car(Ins),
             Hp0 = xav_a64_del_mask_loop(HpPre, Wmask, 0),
-            Rd = case (al_pairp(al_cdr(Ins)) andalso al_truthy(fixnump(al_nth(1, Ins)))) of
-                true -> al_nth(1, Ins);
+            Rd = case (al_pairp(al_cdr(Ins)) andalso al_truthy(fixnump(xav_i1(Ins)))) of
+                true -> xav_i1(Ins);
                 false -> -1
             end,
             case ((Rd < 0) orelse (Rd >= 31)) of
                 true -> Hp0;
-                false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso (al_nth(2, Ins) =:= 27)) of
+                false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso (xav_i2(Ins) =:= 27)) of
                     true -> D = case (Op =:= 'add-i12') of
-                        true -> al_wrap((al_nth(3, Ins) * 4096));
-                        false -> al_nth(3, Ins)
+                        true -> al_wrap((xav_i3(Ins) * 4096));
+                        false -> xav_i3(Ins)
                     end,
                     case (D > 0) of
                         true -> al_put(Hp0, Rd, D);
                         false -> Hp0
                     end;
-                    false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso maps:is_key(al_nth(2, Ins), HpPre)) of
-                        true -> B = maps:get(al_nth(2, Ins), HpPre, nil),
+                    false -> case (((Op =:= 'add-i') orelse (Op =:= 'add-i12')) andalso maps:is_key(xav_i2(Ins), HpPre)) of
+                        true -> B = maps:get(xav_i2(Ins), HpPre, nil),
                         D_1 = case (Op =:= 'add-i12') of
-                            true -> al_wrap((al_nth(3, Ins) * 4096));
-                            false -> al_nth(3, Ins)
+                            true -> al_wrap((xav_i3(Ins) * 4096));
+                            false -> xav_i3(Ins)
                         end,
                         case ((B > 0) andalso (D_1 > 0)) of
                             true -> al_put(Hp0, Rd, al_wrap((B + D_1)));
                             false -> al_put(Hp0, Rd, -1)
                         end;
-                        false -> case (((Op =:= 'add-r') orelse (Op =:= 'add-ext')) andalso (al_nth(2, Ins) =:= 27)) of
-                            true -> Rm = al_nth(3, Ins),
+                        false -> case (((Op =:= 'add-r') orelse (Op =:= 'add-ext')) andalso (xav_i2(Ins) =:= 27)) of
+                            true -> Rm = xav_i3(Ins),
                             case (maps:is_key(Rm, Consts) andalso (maps:get(Rm, Consts, nil) > 0)) of
                                 true -> al_put(Hp0, Rd, maps:get(Rm, Consts, nil));
                                 false -> al_put(Hp0, Rd, -1)
@@ -3059,32 +3075,32 @@ xav_a64_elig_gen(Ins, St, Rbit, Nconsts) ->
     case Op of
         AlCase_1 when AlCase_1 =:= bl; AlCase_1 =:= blr -> 255;
         cset -> Rbit;
-        AlCase_2 when AlCase_2 =:= movz; AlCase_2 =:= movk -> Rd = al_nth(1, Ins),
+        AlCase_2 when AlCase_2 =:= movz; AlCase_2 =:= movk -> Rd = xav_i1(Ins),
         case (maps:is_key(Rd, Nconsts) andalso
             (maps:get(Rd, Nconsts, nil) >= 0) andalso
             (not ((maps:get(Rd, Nconsts, nil) band 7) =:= 4))) of
             true -> Rbit;
             false -> 0
         end;
-        'mov-rr' -> case al_truthy(xav_a64_elig_reg_p(al_nth(2, Ins), Em)) of
+        'mov-rr' -> case al_truthy(xav_a64_elig_reg_p(xav_i2(Ins), Em)) of
             true -> Rbit;
             false -> 0
         end;
-        csel -> case (al_truthy(xav_a64_elig_reg_p(al_nth(2, Ins), Em)) andalso
-            al_truthy(xav_a64_elig_reg_p(al_nth(3, Ins), Em))) of
+        csel -> case (al_truthy(xav_a64_elig_reg_p(xav_i2(Ins), Em)) andalso
+            al_truthy(xav_a64_elig_reg_p(xav_i3(Ins), Em))) of
             true -> Rbit;
             false -> 0
         end;
-        AlCase_3 when AlCase_3 =:= 'ldr-x'; AlCase_3 =:= 'ldur-x' -> case al_truthy(xav_a64_load_elig_p(al_nth(2, Ins), al_nth(3, Ins), St)) of
+        AlCase_3 when AlCase_3 =:= 'ldr-x'; AlCase_3 =:= 'ldur-x' -> case al_truthy(xav_a64_load_elig_p(xav_i2(Ins), xav_i3(Ins), St)) of
             true -> Rbit;
             false -> 0
         end;
-        AlCase_4 when AlCase_4 =:= 'ldar-x'; AlCase_4 =:= 'ldaxr-x' -> case al_truthy(xav_a64_load_elig_p(al_nth(2, Ins), 0, St)) of
+        AlCase_4 when AlCase_4 =:= 'ldar-x'; AlCase_4 =:= 'ldaxr-x' -> case al_truthy(xav_a64_load_elig_p(xav_i2(Ins), 0, St)) of
             true -> Rbit;
             false -> 0
         end;
-        'ldr-rx' -> B = al_nth(2, Ins),
-        X = al_nth(3, Ins),
+        'ldr-rx' -> B = xav_i2(Ins),
+        X = xav_i3(Ins),
         case ((not (B =:= 31)) andalso
             (not (B =:= 29)) andalso
             (not (B =:= 28)) andalso
@@ -3095,12 +3111,12 @@ xav_a64_elig_gen(Ins, St, Rbit, Nconsts) ->
             true -> Rbit;
             false -> 0
         end;
-        AlCase_5 when AlCase_5 =:= 'ldp-off'; AlCase_5 =:= 'ldp-post' -> R1 = al_nth(1, Ins),
-        R2 = al_nth(2, Ins),
-        B_1 = al_nth(3, Ins),
+        AlCase_5 when AlCase_5 =:= 'ldp-off'; AlCase_5 =:= 'ldp-post' -> R1 = xav_i1(Ins),
+        R2 = xav_i2(Ins),
+        B_1 = xav_i3(Ins),
         Off = case (Op =:= 'ldp-post') of
             true -> 0;
-            false -> al_wrap((8 * al_nth(4, Ins)))
+            false -> al_wrap((8 * xav_i4(Ins)))
         end,
         (case ((R1 < 31) andalso al_truthy(xav_a64_load_elig_p(B_1, Off, St))) of
     true -> xav_bit(R1);
@@ -3109,11 +3125,11 @@ end bor case ((R2 < 31) andalso al_truthy(xav_a64_load_elig_p(B_1, al_wrap((Off 
     true -> xav_bit(R2);
     false -> 0
 end);
-        'adr-lbl-add' -> case (al_truthy(xav_a64_clo_lbl_p(al_nth(2, Ins))) andalso (al_nth(3, Ins) =:= 4)) of
+        'adr-lbl-add' -> case (al_truthy(xav_a64_clo_lbl_p(xav_i2(Ins))) andalso (xav_i3(Ins) =:= 4)) of
             true -> Rbit;
             false -> 0
         end;
-        'adr-ldr-x' -> case al_truthy(xav_a64_value_cell_lbl_p(al_nth(2, Ins))) of
+        'adr-ldr-x' -> case al_truthy(xav_a64_value_cell_lbl_p(xav_i2(Ins))) of
             true -> Rbit;
             false -> 0
         end;
@@ -3125,9 +3141,9 @@ end);
 % -spec xav_a64_load_addr_mask(list()) -> integer().
 xav_a64_load_addr_mask(Ins) ->
     case al_car(Ins) of
-        AlCase_1 when AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldr-w'; AlCase_1 =:= 'ldrsw-x'; AlCase_1 =:= 'ldr-h'; AlCase_1 =:= 'ldrsh-x'; AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldrsb-x'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldur-w'; AlCase_1 =:= 'ldursw-x'; AlCase_1 =:= 'ldur-h'; AlCase_1 =:= 'ldursh-x'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldursb-x'; AlCase_1 =:= 'ldar-x'; AlCase_1 =:= 'ldar-w'; AlCase_1 =:= 'ldar-h'; AlCase_1 =:= 'ldar-b'; AlCase_1 =:= 'ldaxr-x'; AlCase_1 =:= 'ldaxr-w'; AlCase_1 =:= 'ldaxr-h'; AlCase_1 =:= 'ldaxr-b' -> xav_a64_reg_bit(al_nth(2, Ins), nil);
-        AlCase_2 when AlCase_2 =:= 'ldr-rx'; AlCase_2 =:= 'ldr-rw'; AlCase_2 =:= 'ldrsw-rx'; AlCase_2 =:= 'ldr-rh'; AlCase_2 =:= 'ldrsh-rx'; AlCase_2 =:= 'ldr-rb'; AlCase_2 =:= 'ldrsb-rx' -> (xav_a64_reg_bit(al_nth(2, Ins), nil) bor xav_a64_reg_bit(al_nth(3, Ins), nil));
-        AlCase_3 when AlCase_3 =:= 'ldp-off'; AlCase_3 =:= 'ldp-post' -> xav_a64_reg_bit(al_nth(3, Ins), nil);
+        AlCase_1 when AlCase_1 =:= 'ldr-x'; AlCase_1 =:= 'ldr-w'; AlCase_1 =:= 'ldrsw-x'; AlCase_1 =:= 'ldr-h'; AlCase_1 =:= 'ldrsh-x'; AlCase_1 =:= 'ldr-b'; AlCase_1 =:= 'ldrsb-x'; AlCase_1 =:= 'ldur-x'; AlCase_1 =:= 'ldur-w'; AlCase_1 =:= 'ldursw-x'; AlCase_1 =:= 'ldur-h'; AlCase_1 =:= 'ldursh-x'; AlCase_1 =:= 'ldur-b'; AlCase_1 =:= 'ldursb-x'; AlCase_1 =:= 'ldar-x'; AlCase_1 =:= 'ldar-w'; AlCase_1 =:= 'ldar-h'; AlCase_1 =:= 'ldar-b'; AlCase_1 =:= 'ldaxr-x'; AlCase_1 =:= 'ldaxr-w'; AlCase_1 =:= 'ldaxr-h'; AlCase_1 =:= 'ldaxr-b' -> xav_a64_reg_bit(xav_i2(Ins), nil);
+        AlCase_2 when AlCase_2 =:= 'ldr-rx'; AlCase_2 =:= 'ldr-rw'; AlCase_2 =:= 'ldrsw-rx'; AlCase_2 =:= 'ldr-rh'; AlCase_2 =:= 'ldrsh-rx'; AlCase_2 =:= 'ldr-rb'; AlCase_2 =:= 'ldrsb-rx' -> (xav_a64_reg_bit(xav_i2(Ins), nil) bor xav_a64_reg_bit(xav_i3(Ins), nil));
+        AlCase_3 when AlCase_3 =:= 'ldp-off'; AlCase_3 =:= 'ldp-post' -> xav_a64_reg_bit(xav_i3(Ins), nil);
         _ -> -1
     end.
 
@@ -3138,8 +3154,8 @@ xav_a64_load_addr_mask(Ins) ->
 xav_a64_step_ftop(Ins, St, Wmask) ->
     Op = al_car(Ins),
     F0 = (al_at(St, 27) band ((Wmask band 2147483647) bxor 2147483647)),
-    Rd = case (al_pairp(al_cdr(Ins)) andalso al_truthy(fixnump(al_nth(1, Ins)))) of
-        true -> al_nth(1, Ins);
+    Rd = case (al_pairp(al_cdr(Ins)) andalso al_truthy(fixnump(xav_i1(Ins)))) of
+        true -> xav_i1(Ins);
         false -> -1
     end,
     case ((Op =:= bl) orelse (Op =:= blr) orelse al_truthy(xav_a64_top_store_p(Ins, St))) of
@@ -3147,12 +3163,12 @@ xav_a64_step_ftop(Ins, St, Wmask) ->
         false -> case ((Rd < 0) orelse (Rd >= 31)) of
             true -> F0;
             false -> case ((Op =:= 'mov-rr') andalso
-                (al_nth(2, Ins) < 31) andalso
-                (not ((al_at(St, 27) band xav_bit(al_nth(2, Ins))) =:= 0))) of
+                (xav_i2(Ins) < 31) andalso
+                (not ((al_at(St, 27) band xav_bit(xav_i2(Ins))) =:= 0))) of
                 true -> (F0 bor xav_bit(Rd));
                 false -> case ((Op =:= 'ldr-x') orelse (Op =:= 'ldur-x')) of
-                    true -> {values, IsTc, Toff} = xav_a64_tc_base_off(al_nth(2, Ins), al_at(St, 14)),
-                    case (al_truthy(IsTc) andalso (al_wrap((Toff + al_nth(3, Ins))) =:= 208)) of
+                    true -> {values, IsTc, Toff} = xav_a64_tc_base_off(xav_i2(Ins), al_at(St, 14)),
+                    case (al_truthy(IsTc) andalso (al_wrap((Toff + xav_i3(Ins))) =:= 208)) of
                         true -> (F0 bor xav_bit(Rd));
                         false -> F0
                     end;
@@ -3242,10 +3258,10 @@ xav_a64_load_width(Op) ->
 % -spec xav_a64_load_off(list()) -> integer().
 xav_a64_load_off(Ins) ->
     case al_car(Ins) of
-        AlCase_1 when AlCase_1 =:= 'ldp-off'; AlCase_1 =:= 'ldp-d-off' -> al_wrap((8 * al_nth(4, Ins)));
-        'ldp-q-off' -> al_wrap((16 * al_nth(4, Ins)));
+        AlCase_1 when AlCase_1 =:= 'ldp-off'; AlCase_1 =:= 'ldp-d-off' -> al_wrap((8 * xav_i4(Ins)));
+        'ldp-q-off' -> al_wrap((16 * xav_i4(Ins)));
         AlCase_2 when AlCase_2 =:= 'ldp-post'; AlCase_2 =:= 'ldar-x'; AlCase_2 =:= 'ldar-w'; AlCase_2 =:= 'ldar-h'; AlCase_2 =:= 'ldar-b'; AlCase_2 =:= 'ldaxr-x'; AlCase_2 =:= 'ldaxr-w'; AlCase_2 =:= 'ldaxr-h'; AlCase_2 =:= 'ldaxr-b' -> 0;
-        _ -> al_nth(3, Ins)
+        _ -> xav_i3(Ins)
     end.
 
 %% True when load `ins` may read a static-address tainted word of the own frame or thread context: an overlapping tainted
@@ -3260,7 +3276,7 @@ xav_a64_load_reads_sa_p(Ins, St) ->
     case (W =:= 0) of
         true -> nil;
         false -> case (Di >= 0) of
-            true -> B = al_nth(2, Ins),
+            true -> B = xav_i2(Ins),
             case (B =:= 31) of
                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                 _ ->
@@ -3274,8 +3290,8 @@ xav_a64_load_reads_sa_p(Ins, St) ->
                 (Op =:= 'ldp-post') orelse
                 (Op =:= 'ldp-d-off') orelse
                 (Op =:= 'ldp-q-off')) of
-                true -> al_nth(3, Ins);
-                false -> al_nth(2, Ins)
+                true -> xav_i3(Ins);
+                false -> xav_i2(Ins)
             end,
             Off = xav_a64_load_off(Ins),
             {values, IsStk, Boff} = xav_a64_stk_base_off(B_1, St),
@@ -3341,11 +3357,11 @@ xav_a64_word_src(Ins, W, Elo) ->
     case (not ((Elo band 7) =:= 0)) of
         true -> -1;
         false -> case (((Op =:= 'str-x') orelse (Op =:= 'stur-x')) andalso (W =:= Elo)) of
-            true -> al_nth(1, Ins);
+            true -> xav_i1(Ins);
             false -> case (((Op =:= 'stp-off') orelse (Op =:= 'stp-pre')) andalso (W =:= Elo)) of
-                true -> al_nth(1, Ins);
+                true -> xav_i1(Ins);
                 false -> case (((Op =:= 'stp-off') orelse (Op =:= 'stp-pre')) andalso (W =:= al_wrap((Elo + 8)))) of
-                    true -> al_nth(2, Ins);
+                    true -> xav_i2(Ins);
                     false -> -1
                 end
             end
@@ -3357,8 +3373,8 @@ xav_a64_word_src(Ins, W, Elo) ->
 % -spec xav_a64_store_data_sa_p(list(), integer()) -> boolean().
 xav_a64_store_data_sa_p(Ins, Sa) ->
     case al_car(Ins) of
-        AlCase_1 when AlCase_1 =:= 'str-x'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'stur-b' -> (not ((Sa band xav_a64_reg_bit(al_nth(1, Ins), nil)) =:= 0));
-        AlCase_2 when AlCase_2 =:= 'stp-off'; AlCase_2 =:= 'stp-pre' -> (not ((Sa band (xav_a64_reg_bit(al_nth(1, Ins), nil) bor xav_a64_reg_bit(al_nth(2, Ins), nil))) =:= 0));
+        AlCase_1 when AlCase_1 =:= 'str-x'; AlCase_1 =:= 'str-w'; AlCase_1 =:= 'str-h'; AlCase_1 =:= 'str-b'; AlCase_1 =:= 'stur-x'; AlCase_1 =:= 'stur-w'; AlCase_1 =:= 'stur-h'; AlCase_1 =:= 'stur-b' -> (not ((Sa band xav_a64_reg_bit(xav_i1(Ins), nil)) =:= 0));
+        AlCase_2 when AlCase_2 =:= 'stp-off'; AlCase_2 =:= 'stp-pre' -> (not ((Sa band (xav_a64_reg_bit(xav_i1(Ins), nil) bor xav_a64_reg_bit(xav_i2(Ins), nil))) =:= 0));
         _ -> nil
     end.
 
@@ -3445,8 +3461,8 @@ xav_a64_step_words(Ins, St, Nsp) ->
     Sa = al_at(St, 25),
     Dsa = case al_truthy(xav_a64_fp_store_op_p(Op)) of
         true ->
-            (not ((al_at(St, 28) band (xav_a64_vbit(al_nth(1, Ins)) bor case ((Op =:= 'stp-d-off') orelse (Op =:= 'stp-q-off')) of
-    true -> xav_a64_vbit(al_nth(2, Ins));
+            (not ((al_at(St, 28) band (xav_a64_vbit(xav_i1(Ins)) bor case ((Op =:= 'stp-d-off') orelse (Op =:= 'stp-q-off')) of
+    true -> xav_a64_vbit(xav_i2(Ins));
     false -> 0
 end)) =:= 0));
         false -> xav_a64_store_data_sa_p(Ins, Sa)
@@ -3539,18 +3555,25 @@ end)
                         true -> "";
                         false -> (FnName ++ "@" ++ al_str(Idx) ++ ": rt_alloc_clo code pointer x0 is not a verified function entry")
                     end;
-                    false -> case (Tgt =:= "rt_tail_guard") of
-                        true -> M10 = al_map_get_or(Consts, 10, 0),
-                        case (((not ((al_at(St, 12) band xav_bit(10)) =:= 0)) andalso
-                                (not ((al_at(St, 11) band xav_bit(9)) =:= 0))) orelse
-                            (M10 =:= xav_a64_fn_entry_mark()) orelse
-                            ((M10 =:= xav_a64_env_entry_mark()) andalso (not ((al_at(St, 11) band xav_bit(9)) =:= 0))) orelse
-                            ((M10 =:= xav_a64_disp_mark(1)) andalso al_truthy(xav_a64_clo_disp_ok_p(1, St))) orelse
-                            ((M10 =:= xav_a64_disp_mark(2)) andalso al_truthy(xav_a64_clo_disp_ok_p(2, St)))) of
-                            true -> "";
-                            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": rt_tail_guard target x10 is not a verified closure code word or function entry")
-                        end;
-                        false -> ""
+                    false -> case ((Tgt =:= "rt_tail_guard") andalso
+                        (not ((al_at(St, 12) band xav_bit(10)) =:= 0)) andalso
+                        (not ((al_at(St, 11) band xav_bit(9)) =:= 0)) andalso
+                        (not al_truthy(xav_a64_env_wr_p(St, 10)))) of
+                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": rt_tail_guard through x10 with the code word of a guarded closure other than the" ++ " closure environment x9 (mixed closure code word and environment)");
+                        false -> case (Tgt =:= "rt_tail_guard") of
+                            true -> M10 = al_map_get_or(Consts, 10, 0),
+                            case (((not ((al_at(St, 12) band xav_bit(10)) =:= 0)) andalso
+                                    (not ((al_at(St, 11) band xav_bit(9)) =:= 0)) andalso
+                                    al_truthy(xav_a64_env_wr_p(St, 10))) orelse
+                                (M10 =:= xav_a64_fn_entry_mark()) orelse
+                                ((M10 =:= xav_a64_env_entry_mark()) andalso (not ((al_at(St, 11) band xav_bit(9)) =:= 0))) orelse
+                                ((M10 =:= xav_a64_disp_mark(1)) andalso al_truthy(xav_a64_clo_disp_ok_p(1, St))) orelse
+                                ((M10 =:= xav_a64_disp_mark(2)) andalso al_truthy(xav_a64_clo_disp_ok_p(2, St)))) of
+                                true -> "";
+                                false -> (FnName ++ "@" ++ al_str(Idx) ++ ": rt_tail_guard target x10 is not a verified closure code word or function entry")
+                            end;
+                            false -> ""
+                        end
                     end
                 end
             end
@@ -3563,25 +3586,28 @@ end)
 xav_a64_check_inst_policy(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx) ->
     Op = al_car(Ins),
     case (Op =:= bl) of
-        true -> Pe = xav_a64_target_policy_err(al_nth(1, Ins), FnEntries, StrictP, FnName, Idx),
+        true -> Pe = xav_a64_target_policy_err(xav_i1(Ins), FnEntries, StrictP, FnName, Idx),
         case (Pe =:= "") of
-            true -> xav_a64_sink_err(al_nth(1, Ins), St, FnEntries, FnName, Idx);
+            true -> xav_a64_sink_err(xav_i1(Ins), St, FnEntries, FnName, Idx);
             false -> Pe
         end;
         false -> case (Op =:= blr) of
-            true -> case ((al_at(St, 12) band xav_bit(al_nth(1, Ins))) =:= 0) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": unvalidated indirect call blr x" ++ al_str(al_nth(1, Ins)));
+            true -> case ((al_at(St, 12) band xav_bit(xav_i1(Ins))) =:= 0) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": unvalidated indirect call blr x" ++ al_str(xav_i1(Ins)));
                 false -> case ((al_at(St, 11) band xav_bit(9)) =:= 0) of
-                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": closure call blr x" ++ al_str(al_nth(1, Ins)) ++ " without a guarded closure environment in x9");
-                    false -> ""
+                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": closure call blr x" ++ al_str(xav_i1(Ins)) ++ " without a guarded closure environment in x9");
+                    false -> case (not al_truthy(xav_a64_env_wr_p(St, xav_i1(Ins)))) of
+                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": closure call blr x" ++ al_str(xav_i1(Ins)) ++ " with the code word of a guarded closure" ++ " other than the closure environment x9 (mixed closure code word and environment)");
+                        false -> ""
+                    end
                 end
             end;
             false -> case ((Op =:= 'adr-lbl') orelse (Op =:= 'adr-lbl-add')) of
-                true -> xav_a64_adr_policy_err(al_nth(2, Ins), FnEntries, LocalLbls, StrictP, FnName, Idx);
+                true -> xav_a64_adr_policy_err(xav_i2(Ins), FnEntries, LocalLbls, StrictP, FnName, Idx);
                 false -> case (Op =:= 'adr-ldr-x') of
-                    true -> xav_a64_adr_ldr_policy_err(al_nth(2, Ins), FnEntries, FnName, Idx);
+                    true -> xav_a64_adr_ldr_policy_err(xav_i2(Ins), FnEntries, FnName, Idx);
                     false -> case (Op =:= 'adr-str-x') of
-                        true -> Glbl = al_nth(3, Ins),
+                        true -> Glbl = xav_i3(Ins),
                         case (not (is_list(Glbl) andalso
                             (al_truthy(xav_str_starts_with_p(Glbl, "xglb_")) orelse
                                 al_truthy(xav_str_starts_with_p(Glbl, "xpc_"))))) of
@@ -3613,9 +3639,12 @@ xav_a64_check_inst_policy(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx) -
 % -spec xav_a64_step_x9_save(list(), list(), integer(), integer(), integer()) -> {integer(), integer()}.
 xav_a64_step_x9_save(Ins, St, Wmask, Nsp, F1) ->
     X9s = al_at(St, 21),
-    case ((Ins =:= ['stp-pre', 9, 30, 31, -2]) andalso (not ((F1 band 2) =:= 0))) of
+    case ((al_car(Ins) =:= 'stp-pre') andalso
+        (Ins =:= ['stp-pre', 9, 30, 31, -2]) andalso
+        (not ((F1 band 2) =:= 0))) of
         true -> {values, (F1 bor 4), Nsp};
-        false -> case ((Ins =:= ['ldp-post', 9, 30, 31, 2]) andalso
+        false -> case ((al_car(Ins) =:= 'ldp-post') andalso
+            (Ins =:= ['ldp-post', 9, 30, 31, 2]) andalso
             (not ((F1 band 4) =:= 0)) andalso
             (X9s < 0) andalso
             (al_at(St, 0) =:= X9s)) of
@@ -3659,8 +3688,8 @@ xav_a64_step_x9_save(Ins, St, Wmask, Nsp, F1) ->
 xav_a64_step_clo(Ins, St, Wmask, Nconsts) ->
     Op = al_car(Ins),
     Keep = (Wmask bxor 2147483647),
-    Rd = case (al_pairp(al_cdr(Ins)) andalso al_truthy(fixnump(al_nth(1, Ins)))) of
-        true -> al_nth(1, Ins);
+    Rd = case (al_pairp(al_cdr(Ins)) andalso al_truthy(fixnump(xav_i1(Ins)))) of
+        true -> xav_i1(Ins);
         false -> -1
     end,
     Rbit = case ((Rd >= 0) andalso (Rd < 31) andalso (not ((Wmask band xav_bit(Rd)) =:= 0))) of
@@ -3671,18 +3700,97 @@ xav_a64_step_clo(Ins, St, Wmask, Nconsts) ->
     Clofn0 = (al_at(St, 12) band Keep),
     {values, case ((Op =:= 'mov-rr') andalso
     (Rbit > 0) andalso
-    (al_nth(2, Ins) < 31) andalso
-    (not ((al_at(St, 11) band xav_bit(al_nth(2, Ins))) =:= 0))) of
+    (xav_i2(Ins) < 31) andalso
+    (not ((al_at(St, 11) band xav_bit(xav_i2(Ins))) =:= 0))) of
     true -> (Clo0 bor Rbit);
     false -> Clo0
 end, case ((Op =:= 'ldur-x') andalso
     (Rbit > 0) andalso
-    (al_nth(3, Ins) =:= 4) andalso
-    (not ((al_at(St, 11) band xav_bit(al_nth(2, Ins))) =:= 0)) andalso
-    ((xav_a64_all_ptr_mask(St) band xav_bit(al_nth(2, Ins))) =:= 0)) of
+    (xav_i3(Ins) =:= 4) andalso
+    (not ((al_at(St, 11) band xav_bit(xav_i2(Ins))) =:= 0)) andalso
+    ((xav_a64_all_ptr_mask(St) band xav_bit(xav_i2(Ins))) =:= 0)) of
     true -> (Clofn0 bor Rbit);
     false -> Clofn0
 end, ((al_at(St, 22) band Keep) bor (xav_a64_elig_gen(Ins, St, Rbit, Nconsts) band Wmask))}.
+
+%% True when GPR `s` holds the value of x9 in environment word `e` (x9 itself or a Q copy among x0..x28).
+% local
+% -spec xav_a64_env_x9_p(integer(), any()) -> boolean().
+xav_a64_env_x9_p(E, S) ->
+    case al_truthy(fixnump(S)) of
+        true ->
+            ((S >= 0) andalso (S < 29) andalso ((S =:= 9) orelse (not ((E band xav_bit(S)) =:= 0))));
+        false -> nil
+    end.
+
+%% Environment word (slot 30) after `ins` from `st` (`wmask` its GPR write mask, `nclofn` the post-step clofn-m): a
+%% write that may change x9 empties Q and WR (`mov-rr x9, s` of a register outside Q restarts Q as {s}; a copy from x9
+%% or a Q register keeps x9's value); a `mov-rr` copy of x9 or a Q register joins Q, any other write leaves it; the
+%% code-word load `ldur-x d s 4` of a guarded closure is WR when `s` is x9 or in Q. WR stays a subset of clofn-m, so
+%% a blr / br / rt_tail_guard closure transfer passes the very closure its code word came from as the environment.
+% local
+% -spec xav_a64_step_env(list(), list(), integer(), integer()) -> integer().
+xav_a64_step_env(Ins, St, Wmask, Nclofn) ->
+    Ew = al_at(St, 30),
+    case ((Wmask band 1073741823) =:= 0) of
+        true -> (Ew band (536870911 bor al_wrap(((Nclofn band 536870911) bsl 29))));
+        false ->
+            Op = al_car(Ins),
+            Q = (Ew band 536870911),
+            Wr = ((Ew bsr 29) band 536870911),
+            Keep = ((Wmask bxor -1) band 536870911),
+            Q1 = (Q band Keep),
+            Wr1 = ((Wr band Keep) band Nclofn),
+            Mv = (Op =:= 'mov-rr'),
+            D = case al_pairp(al_cdr(Ins)) of
+                true -> xav_i1(Ins);
+                false -> -1
+            end,
+            S = case ((al_truthy(Mv) orelse (Op =:= 'ldur-x')) andalso al_pairp(al_cdr(al_cdr(Ins)))) of
+                true -> xav_i2(Ins);
+                false -> -1
+            end,
+            SX9 = xav_a64_env_x9_p(Q, S),
+            case (not ((Wmask band 512) =:= 0)) of
+                true -> case (al_truthy(Mv) andalso (D =:= 9) andalso al_truthy(SX9)) of
+                    true -> (Q bor al_wrap(((Wr band Nclofn) bsl 29)));
+                    false -> case (al_truthy(Mv) andalso
+                        (D =:= 9) andalso
+                        al_truthy(fixnump(S)) andalso
+                        (S >= 0) andalso
+                        (S < 29)) of
+                        true -> xav_bit(S);
+                        false -> 0
+                    end
+                end;
+                false -> case (al_truthy(Mv) andalso
+                    al_truthy(SX9) andalso
+                    al_truthy(fixnump(D)) andalso
+                    (D >= 0) andalso
+                    (D < 29)) of
+                    true -> ((Q1 bor xav_bit(D)) bor al_wrap((Wr1 bsl 29)));
+                    false -> case ((Op =:= 'ldur-x') andalso
+                        al_truthy(SX9) andalso
+                        (xav_i3(Ins) =:= 4) andalso
+                        al_truthy(fixnump(D)) andalso
+                        (D >= 0) andalso
+                        (D < 29)) of
+                        true -> (Q1 bor al_wrap((((Wr1 bor xav_bit(D)) band Nclofn) bsl 29)));
+                        false -> (Q1 bor al_wrap((Wr1 bsl 29)))
+                    end
+                end
+            end
+    end.
+
+%% True when code-word register `r` holds the code word of a guarded closure bit-identical to x9 (env-w WR, slot 30).
+% local
+% -spec xav_a64_env_wr_p(list(), any()) -> boolean().
+xav_a64_env_wr_p(St, R) ->
+    case al_truthy(fixnump(R)) of
+        true ->
+            ((R >= 0) andalso (R < 29) andalso (not (((al_at(St, 30) bsr 29) band xav_bit(R)) =:= 0)));
+        false -> nil
+    end.
 
 %% Step one non-branch AArch64 instruction (including `bl`/`blr`), returning `(values ok next-st err)`.
 % local
@@ -3729,7 +3837,7 @@ xav_a64_step_inst(Ins, St, FnEntries, LocalLbls, StrictP, FnName, Idx, NextBrk, 
     true -> (9 bxor 63);
     false -> (1 bxor 63)
 end),
-                            F1 = case ((Op =:= bl) andalso (al_nth(1, Ins) =:= "rt_alloc")) of
+                            F1 = case ((Op =:= bl) andalso (xav_i1(Ins) =:= "rt_alloc")) of
                                 true -> (F0 bor 1);
                                 false -> F0
                             end,
@@ -3766,7 +3874,8 @@ end),
     al_at(St, 26),
     xav_a64_step_ftop(Ins, St, Wmask),
     xav_a64_step_fsa(Ins, St),
-    xav_a64_step_fuel(Ins, St, Wmask)
+    xav_a64_step_fuel(Ins, St, Wmask),
+    xav_a64_step_env(Ins, St, Wmask, ClofnM)
 ), ""}
                     end
             end
@@ -3817,7 +3926,7 @@ xav_a64_index_loop(Insts, Idx, CurS, Nb, PrevTerm, BlksRev, L2b, Llbls) ->
                 false -> Nb
             end,
             Lk = case al_truthy(IsLbl) of
-                true -> xav_lbl_key(al_nth(1, Ins));
+                true -> xav_lbl_key(xav_i1(Ins));
                 false -> nil
             end,
             L2b1 = case al_truthy(IsLbl) of
@@ -3854,14 +3963,14 @@ xav_a64_precheck_loop(Imap, I, N, PrevTrapBl, FnName) ->
                 false ->
                     IsTrapBl = case (is_list(Ins) andalso Ins =/= []) of
                         true ->
-                            case (al_car(Ins) =:= bl) of true -> xav_a64_trap_lbl_p(al_nth(1, Ins)); false -> nil end;
+                            case (al_car(Ins) =:= bl) of true -> xav_a64_trap_lbl_p(xav_i1(Ins)); false -> nil end;
                         false -> nil
                     end,
                     xav_a64_precheck_loop(Imap, al_wrap((I + 1)), N, IsTrapBl, FnName)
             end
     end.
 
-%% Clone an AArch64 30-slot abstract state vector for an edge refinement.
+%% Clone an AArch64 31-slot abstract state vector for an edge refinement.
 % local
 % -spec xav_a64_st_clone(list()) -> list().
 xav_a64_st_clone(St) ->
@@ -3895,7 +4004,8 @@ xav_a64_st_clone(St) ->
         al_at(St, 26),
         al_at(St, 27),
         al_at(St, 28),
-        al_at(St, 29)
+        al_at(St, 29),
+        al_at(St, 30)
     ]).
 
 %% Apply an unsigned upper-bound refinement `(r < u)` onto an AArch64 abstract state.
@@ -3941,7 +4051,7 @@ xav_a64_refine_branch(Imap, S, E, St) ->
     Ins0 = al_at(Imap, I0),
     Op0 = al_car(Ins0),
     case (Op0 =:= cbz) of
-        true -> R = al_nth(1, Ins0),
+        true -> R = xav_i1(Ins0),
         StT0 = xav_a64_st_with_ubnd(St, R, 1),
         StT = case ((R < 31) andalso (not ((al_at(St, 27) band xav_bit(R)) =:= 0))) of
             true -> al_put(StT0, 20, (al_at(StT0, 20) bor 8));
@@ -3954,26 +4064,26 @@ xav_a64_refine_branch(Imap, S, E, St) ->
         end,
         {values, StT, StF};
         false -> case (Op0 =:= bcond) of
-            true -> Cc = al_nth(1, Ins0),
+            true -> Cc = xav_i1(Ins0),
             case (I0 < al_wrap((S + 1))) of
                 true -> {values, St, St};
                 false ->
                     Ins1 = al_at(Imap, al_wrap((I0 - 1))),
                     Op1 = al_car(Ins1),
-                    case ((Op1 =:= 'cmp-i') andalso (al_nth(1, Ins1) < 31)) of
-                        true -> R_1 = al_nth(1, Ins1),
-                        K = al_nth(2, Ins1),
+                    case ((Op1 =:= 'cmp-i') andalso (xav_i1(Ins1) < 31)) of
+                        true -> R_1 = xav_i1(Ins1),
+                        K = xav_i2(Ins1),
                         CloSrc = case ((K =:= 4) andalso (I0 >= al_wrap((S + 2)))) of
                             true ->
                                 Ins2 = al_at(Imap, al_wrap((I0 - 2))),
                                 case ((al_car(Ins2) =:= 'and-bm') andalso
-                                    (al_nth(1, Ins2) =:= R_1) andalso
-                                    (al_nth(2, Ins2) < 31) andalso
-                                    (not (al_nth(2, Ins2) =:= R_1)) andalso
-                                    (al_nth(3, Ins2) =:= 0) andalso
-                                    (al_nth(4, Ins2) =:= 2) andalso
-                                    al_truthy(xav_a64_elig_reg_p(al_nth(2, Ins2), al_at(St, 22)))) of
-                                    true -> al_nth(2, Ins2);
+                                    (xav_i1(Ins2) =:= R_1) andalso
+                                    (xav_i2(Ins2) < 31) andalso
+                                    (not (xav_i2(Ins2) =:= R_1)) andalso
+                                    (xav_i3(Ins2) =:= 0) andalso
+                                    (xav_i4(Ins2) =:= 2) andalso
+                                    al_truthy(xav_a64_elig_reg_p(xav_i2(Ins2), al_at(St, 22)))) of
+                                    true -> xav_i2(Ins2);
                                     false -> -1
                                 end;
                             false -> -1
@@ -4002,10 +4112,10 @@ end, St};
                             end
                         end;
                         false -> case ((Op1 =:= 'cmp-r') andalso
-                            (al_nth(2, Ins1) =:= 26) andalso
-                            (al_nth(1, Ins1) < 31) andalso
-                            maps:is_key(al_nth(1, Ins1), al_at(St, 8))) of
-                            true -> R_2 = al_nth(1, Ins1),
+                            (xav_i2(Ins1) =:= 26) andalso
+                            (xav_i1(Ins1) < 31) andalso
+                            maps:is_key(xav_i1(Ins1), al_at(St, 8))) of
+                            true -> R_2 = xav_i1(Ins1),
                             case ((Cc =:= "hi") orelse (Cc =:= "a")) of
                                 true -> {values, St, xav_a64_st_prove_hp(St, R_2)};
                                 false -> case ((Cc =:= "ls") orelse (Cc =:= "be")) of
@@ -4014,11 +4124,11 @@ end, St};
                                 end
                             end;
                             false -> case ((Op1 =:= 'cmp-r') andalso
-                                (al_nth(1, Ins1) < 31) andalso
-                                (not ((al_at(St, 18) band xav_bit(al_nth(1, Ins1))) =:= 0)) andalso
-                                maps:is_key(al_nth(2, Ins1), al_at(St, 14)) andalso
-                                (maps:get(al_nth(2, Ins1), al_at(St, 14), nil) =:= 63392)) of
-                                true -> R_3 = al_nth(1, Ins1),
+                                (xav_i1(Ins1) < 31) andalso
+                                (not ((al_at(St, 18) band xav_bit(xav_i1(Ins1))) =:= 0)) andalso
+                                maps:is_key(xav_i2(Ins1), al_at(St, 14)) andalso
+                                (maps:get(xav_i2(Ins1), al_at(St, 14), nil) =:= 63392)) of
+                                true -> R_3 = xav_i1(Ins1),
                                 case ((Cc =:= "cs") orelse (Cc =:= "hs") orelse (Cc =:= "ae")) of
                                     true -> {values, St, xav_a64_st_promote_crec(St, R_3)};
                                     false -> case ((Cc =:= "cc") orelse (Cc =:= "lo") orelse (Cc =:= "b")) of
@@ -4046,15 +4156,15 @@ xav_a64_match_jtbl_br(Imap, S, I0, Dst) ->
             Ld = al_at(Imap, al_wrap((I0 - 1))),
             Ad = al_at(Imap, al_wrap((I0 - 2))),
             case ((al_car(Ld) =:= 'ldr-rx') andalso
-                (al_nth(1, Ld) =:= Dst) andalso
-                (al_nth(4, Ld) =:= 1) andalso
-                (al_nth(3, Ld) < 31) andalso
-                (not (al_nth(2, Ld) =:= al_nth(3, Ld))) andalso
+                (xav_i1(Ld) =:= Dst) andalso
+                (xav_i4(Ld) =:= 1) andalso
+                (xav_i3(Ld) < 31) andalso
+                (not (xav_i2(Ld) =:= xav_i3(Ld))) andalso
                 (al_car(Ad) =:= 'adr-lbl') andalso
-                (al_nth(1, Ad) =:= al_nth(2, Ld)) andalso
-                is_list(al_nth(2, Ad)) andalso
-                al_truthy(xav_str_starts_with_p(al_nth(2, Ad), "xjtbl_"))) of
-                true -> {values, true, al_nth(2, Ad), al_nth(3, Ld)};
+                (xav_i1(Ad) =:= xav_i2(Ld)) andalso
+                is_list(xav_i2(Ad)) andalso
+                al_truthy(xav_str_starts_with_p(xav_i2(Ad), "xjtbl_"))) of
+                true -> {values, true, xav_i2(Ad), xav_i3(Ld)};
                 false -> {values, nil, "", -1}
             end
     end.
@@ -4122,23 +4232,23 @@ xav_a64_catch_enter_at_p(Imap, S, Lim, K) ->
                         I3 = al_at(Imap, al_wrap((K + 3))),
                         case (al_car(I0) =:= 'stp-off') of
                             true ->
-                                case (al_nth(2, I0) =:= 29) of
+                                case (xav_i2(I0) =:= 29) of
                                     true ->
-                                        case (al_nth(4, I0) =:= 0) of
+                                        case (xav_i4(I0) =:= 0) of
                                             true ->
-                                                case (al_nth(3, I0) < 31) of
+                                                case (xav_i3(I0) < 31) of
                                                     true ->
                                                         case (al_car(I1) =:= 'mov-rr') of
                                                             true ->
-                                                                case (al_nth(2, I1) =:= 31) of
+                                                                case (xav_i2(I1) =:= 31) of
                                                                     true ->
-                                                                        case (al_nth(1, I1) < 31) of
+                                                                        case (xav_i1(I1) < 31) of
                                                                             true ->
-                                                                                case (not (al_nth(1, I1) =:= al_nth(3, I0))) of
+                                                                                case (not (xav_i1(I1) =:= xav_i3(I0))) of
                                                                                     true ->
                                                                                         begin
-                                                                                            R = al_nth(3, I0),
-                                                                                            Tt = al_nth(1, I1),
+                                                                                            R = xav_i3(I0),
+                                                                                            Tt = xav_i1(I1),
                                                                                             case (al_at(Imap, al_wrap((K + 2))) =:= ['str-x', Tt, R, 16]) of
                                                                                                 true ->
                                                                                                     case (al_car(I3) =:= 'adr-lbl') of
@@ -4214,12 +4324,12 @@ xav_a64_catch_pop_at_p(Imap, S, I) ->
         true ->
             case (al_car(Ins) =:= 'str-x') of
                 true ->
-                    case (al_nth(2, Ins) =:= 28) of
+                    case (xav_i2(Ins) =:= 28) of
                         true ->
-                            case (al_nth(3, Ins) =:= 208) of
+                            case (xav_i3(Ins) =:= 208) of
                                 true ->
                                     begin
-                                        R = al_nth(1, Ins),
+                                        R = xav_i1(Ins),
                                         ((R < 28) andalso
                                             (al_at(Imap, al_wrap((I - 1))) =:= ['ldr-x', R, R, 0]) andalso
                                             (al_at(Imap, al_wrap((I - 2))) =:= ['ldr-x', R, 28, 208]))
@@ -4287,6 +4397,7 @@ xav_a64_unwind_edges(St, H, FnName, Idx) ->
         al_cons(h, al_cdr(al_cdr(H))),
         0,
         (al_at(St, 28) band 65280),
+        0,
         0
     ))
 ], ""}
@@ -4309,7 +4420,7 @@ xav_a64_catch_step(Ins, St, Nst, Imap, S, K, I, L2b, FnName) ->
             true -> {values, true, Nst, "", nil};
             false -> case ((K >= 0) andalso (I =:= al_wrap((K + 5)))) of
                 true -> Lk = xav_lbl_key(al_nth(2, al_at(Imap, al_wrap((K + 3))))),
-                R = al_nth(1, Ins),
+                R = xav_i1(Ins),
                 case (not maps:is_key(Lk, L2b)) of
                     true -> {values, nil, Nst, (FnName ++ "@" ++ al_str(I) ++ ": catch handler label is not a local block"), nil};
                     false -> case (not al_truthy(al_at(St, 1))) of
@@ -4379,9 +4490,9 @@ xav_a64_top_store_p(Ins, St) ->
 xav_a64_term_throw_edges(Ins0, St, FnName, Idx) ->
     Op0 = al_car(Ins0),
     Tgt = case Op0 of
-        b -> al_nth(1, Ins0);
-        AlCase_1 when AlCase_1 =:= bcond; AlCase_1 =:= cbz; AlCase_1 =:= cbnz -> al_nth(2, Ins0);
-        AlCase_2 when AlCase_2 =:= tbz; AlCase_2 =:= tbnz -> al_nth(3, Ins0);
+        b -> xav_i1(Ins0);
+        AlCase_1 when AlCase_1 =:= bcond; AlCase_1 =:= cbz; AlCase_1 =:= cbnz -> xav_i2(Ins0);
+        AlCase_2 when AlCase_2 =:= tbz; AlCase_2 =:= tbnz -> xav_i3(Ins0);
         _ -> nil
     end,
     case (is_list(Tgt) andalso al_truthy(xav_a64_trap_lbl_p(Tgt))) of
@@ -4416,7 +4527,7 @@ end, Acc, nil};
                     end,
                     case (not al_truthy(Okc)) of
                         true -> {values, nil, St, Errc, Acc, nil};
-                        false -> case ((al_car(Ins) =:= bl) andalso al_truthy(xav_a64_trap_lbl_p(al_nth(1, Ins)))) of
+                        false -> case ((al_car(Ins) =:= bl) andalso al_truthy(xav_a64_trap_lbl_p(xav_i1(Ins)))) of
                             true -> {values, true, Nst2, "", Acc1, true};
                             false -> xav_a64_step_blk_body(
                                 Imap,
@@ -4450,7 +4561,7 @@ xav_a64_step_term(Imap, B, Nb, S, E, St, L2b, JtblM, FnEntries, StrictP, FnName)
             false -> {values, nil, nil, Ee}
         end;
         brk -> {values, true, nil, ""};
-        b -> Tgt = al_nth(1, Ins0),
+        b -> Tgt = xav_i1(Ins0),
         Tk = xav_lbl_key(Tgt),
         case maps:is_key(Tk, L2b) of
             true -> {values, true, [al_cons(maps:get(Tk, L2b, nil), St)], ""};
@@ -4478,8 +4589,8 @@ xav_a64_step_term(Imap, B, Nb, S, E, St, L2b, JtblM, FnEntries, StrictP, FnName)
             true -> {values, nil, nil, (FnName ++ "@" ++ al_str(I0) ++ ": conditional branch falls off end of function")};
             false ->
                 Tgt_1 = case ((Op0 =:= tbz) orelse (Op0 =:= tbnz)) of
-                    true -> al_nth(3, Ins0);
-                    false -> al_nth(2, Ins0)
+                    true -> xav_i3(Ins0);
+                    false -> xav_i2(Ins0)
                 end,
                 Tk_1 = xav_lbl_key(Tgt_1),
                 {values, StT, StF} = xav_a64_refine_branch(Imap, S, E, St),
@@ -4506,7 +4617,7 @@ xav_a64_step_term(Imap, B, Nb, S, E, St, L2b, JtblM, FnEntries, StrictP, FnName)
                     end
                 end
         end;
-        br -> R = al_nth(1, Ins0),
+        br -> R = xav_i1(Ins0),
         {values, IsJt, Tlbl, Ireg} = xav_a64_match_jtbl_br(Imap, S, I0, R),
         case al_truthy(IsJt) of
             true -> Slots = al_map_get_or(JtblM, Tlbl, nil),
@@ -4526,13 +4637,16 @@ xav_a64_step_term(Imap, B, Nb, S, E, St, L2b, JtblM, FnEntries, StrictP, FnName)
             end;
             false -> case ((not ((al_at(St, 12) band xav_bit(R)) =:= 0)) andalso ((al_at(St, 11) band xav_bit(9)) =:= 0)) of
                 true -> {values, nil, nil, (FnName ++ "@" ++ al_str(I0) ++ ": closure tail br x" ++ al_str(R) ++ " without a guarded closure environment in x9")};
-                false -> case (not ((al_at(St, 12) band xav_bit(R)) =:= 0)) of
-                    true -> Ee_3 = xav_a64_check_exit(St, FnName, I0, "closure tail br"),
-                    case (Ee_3 =:= "") of
-                        true -> {values, true, nil, ""};
-                        false -> {values, nil, nil, Ee_3}
-                    end;
-                    false -> {values, nil, nil, (FnName ++ "@" ++ al_str(I0) ++ ": unvalidated indirect branch br x" ++ al_str(R))}
+                false -> case ((not ((al_at(St, 12) band xav_bit(R)) =:= 0)) andalso (not al_truthy(xav_a64_env_wr_p(St, R)))) of
+                    true -> {values, nil, nil, (FnName ++ "@" ++ al_str(I0) ++ ": closure tail br x" ++ al_str(R) ++ " with the code word of a guarded" ++ " closure other than the closure environment x9 (mixed closure code word and environment)")};
+                    false -> case (not ((al_at(St, 12) band xav_bit(R)) =:= 0)) of
+                        true -> Ee_3 = xav_a64_check_exit(St, FnName, I0, "closure tail br"),
+                        case (Ee_3 =:= "") of
+                            true -> {values, true, nil, ""};
+                            false -> {values, nil, nil, Ee_3}
+                        end;
+                        false -> {values, nil, nil, (FnName ++ "@" ++ al_str(I0) ++ ": unvalidated indirect branch br x" ++ al_str(R))}
+                    end
                 end
             end
         end;
@@ -4567,6 +4681,31 @@ xav_a64_push_edges(Edges, InMap, Wl, FnName) ->
             end
     end.
 
+%% True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9.
+% local
+% -spec xav_a64_entry_edges_bad_p(list()) -> boolean().
+xav_a64_entry_edges_bad_p(Edges) ->
+    case (Edges =:= nil orelse Edges =:= []) of
+        true -> nil;
+        false -> case ((al_car(al_car(Edges)) =:= 0) andalso
+            ((al_at(al_cdr(al_car(Edges)), 11) band xav_bit(9)) =:= 0)) of
+            true -> true;
+            false -> xav_a64_entry_edges_bad_p(al_cdr(Edges))
+        end
+    end.
+
+%% xav-a64-push-edges after the entry check of a function that reads x9 on entry (xav-a64-env-fn-p): a branch back to
+%% its entry block re-enters its body with that environment, so it must carry a guarded closure in x9 (instruction
+%% `i` names the branch in the diagnostic).
+% local
+% -spec xav_a64_push_edges_env(list(), #{integer() => list()}, list(), string(), xai_str_set(), integer()) -> {boolean(), #{integer() => list()}, list(), string()}.
+xav_a64_push_edges_env(Edges, InMap, Wl, FnName, FnEntries, I) ->
+    case (al_truthy(xav_a64_entry_edges_bad_p(Edges)) andalso
+        al_truthy(xav_a64_env_fn_p(FnName, FnEntries))) of
+        true -> {values, nil, InMap, nil, (FnName ++ "@" ++ al_str(I) ++ ": branch back to the entry of a function that reads x9 as its closure" ++ " environment with an x9 that is not a guarded closure")};
+        false -> xav_a64_push_edges(Edges, InMap, Wl, FnName)
+    end.
+
 %% Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks.
 % local
 % -spec xav_a64_wl_loop(list(), #{integer() => list()}, list(), list(), xai_str_int_map(), xai_str_set(), #{string() => list()}, xai_str_set(), boolean(), string(), integer(), integer()) -> {boolean(), string()}.
@@ -4595,7 +4734,7 @@ xav_a64_wl_loop(Wl, InMap, Bmap, Imap, L2b, Llbls, JtblM, FnEntries, StrictP, Fn
             case (not al_truthy(Okb)) of
                 true -> {values, nil, Eb};
                 false -> case al_truthy(Dead) of
-                    true -> {values, Okp, Nim, Nwl, Ep} = xav_a64_push_edges(Xedges, InMap, al_cdr(Wl), FnName),
+                    true -> {values, Okp, Nim, Nwl, Ep} = xav_a64_push_edges_env(Xedges, InMap, al_cdr(Wl), FnName, FnEntries, al_wrap((E - 1))),
                     case (not al_truthy(Okp)) of
                         true -> {values, nil, Ep};
                         false ->
@@ -4619,7 +4758,7 @@ xav_a64_wl_loop(Wl, InMap, Bmap, Imap, L2b, Llbls, JtblM, FnEntries, StrictP, Fn
                             true -> {values, nil, (FnName ++ "@" ++ al_str(al_wrap((E - TailN))) ++ ": catch unwind tail without verified non-null catch-top in x9")};
                             false -> case al_truthy(xav_a64_hstk_live_p(al_at(St1, 26))) of
                                 true -> {values, nil, (FnName ++ "@" ++ al_str(al_wrap((E - TailN))) ++ ": catch unwind tail with own catch record still installed")};
-                                false -> {values, Okp_1, Nim_1, Nwl_1, Ep_1} = xav_a64_push_edges(Xedges, InMap, al_cdr(Wl), FnName),
+                                false -> {values, Okp_1, Nim_1, Nwl_1, Ep_1} = xav_a64_push_edges_env(Xedges, InMap, al_cdr(Wl), FnName, FnEntries, al_wrap((E - 1))),
                                 case (not al_truthy(Okp_1)) of
                                     true -> {values, nil, Ep_1};
                                     false ->
@@ -4649,7 +4788,14 @@ xav_a64_wl_loop(Wl, InMap, Bmap, Imap, L2b, Llbls, JtblM, FnEntries, StrictP, Fn
                             true -> {values, nil, Et};
                             false -> case (not al_truthy(Okw)) of
                                 true -> {values, nil, Ew};
-                                false -> {values, Okp_2, Nim_2, Nwl_2, Ep_2} = xav_a64_push_edges((Wedges ++ (Xedges ++ Edges)), InMap, al_cdr(Wl), FnName),
+                                false -> {values, Okp_2, Nim_2, Nwl_2, Ep_2} = xav_a64_push_edges_env(
+                                    (Wedges ++ (Xedges ++ Edges)),
+                                    InMap,
+                                    al_cdr(Wl),
+                                    FnName,
+                                    FnEntries,
+                                    al_wrap((E - 1))
+                                ),
                                 case (not al_truthy(Okp_2)) of
                                     true -> {values, nil, Ep_2};
                                     false ->
@@ -4724,6 +4870,13 @@ xav_a64_dup_entry_err(Fents, Seen) ->
 %% Verify one AArch64 MIR function entry `(fn-lbl n-gc tot-bytes noguard insts [jtbls])`.
 % -spec xav_a64_verify_fn(list(), xai_str_set(), boolean()) -> {boolean(), string(), integer()}.
 xav_a64_verify_fn(Fent, FnEntries, StrictP) ->
+    xav_a64_verify_fn_cfg(Fent, FnEntries, StrictP, nil).
+
+%% xav-a64-verify-fn with the function's liveness CFG `cfg` (xav-a64-x9-cfg, nil when absent): a CFG that exists already
+%% passed the operand pre-check over the same instruction vector, so its vector, blocks and label maps are reused.
+% local
+% -spec xav_a64_verify_fn_cfg(list(), xai_str_set(), boolean(), any()) -> {boolean(), string(), integer()}.
+xav_a64_verify_fn_cfg(Fent, FnEntries, StrictP, Cfg) ->
     Flen = xav_list_len(Fent),
     case (not (((Flen =:= 5) orelse (Flen =:= 6)) andalso
         is_list(al_nth(0, Fent)) andalso
@@ -4742,7 +4895,10 @@ xav_a64_verify_fn(Fent, FnEntries, StrictP) ->
             case (N =< 0) of
                 true -> {values, nil, (FnName ++ ": empty or dotted AArch64 instruction list"), 0};
                 false ->
-                    Imap = al_apply(vec, Insts),
+                    Imap = case (is_list(Cfg) andalso Cfg =/= []) of
+                        true -> al_nth(0, Cfg);
+                        false -> al_apply(vec, Insts)
+                    end,
                     I0 = al_at(Imap, 0),
                     HasAlign = ((is_list(I0) andalso I0 =/= []) andalso (al_car(I0) =:= align32) andalso (N > 1)),
                     EntryIns = case al_truthy(HasAlign) of
@@ -4754,14 +4910,29 @@ xav_a64_verify_fn(Fent, FnEntries, StrictP) ->
                         (al_nth(1, EntryIns) =:= FnName))) of
                         true -> {values, nil, (FnName ++ ": AArch64 function must start with (lbl \"" ++ FnName ++ "\")"), 0};
                         false ->
-                            Pe = xav_a64_precheck_loop(Imap, 0, N, nil, FnName),
+                            Pe = case (is_list(Cfg) andalso Cfg =/= []) of
+                                true -> "";
+                                false -> xav_a64_precheck_loop(Imap, 0, N, nil, FnName)
+                            end,
                             case (not (Pe =:= "")) of
                                 true -> {values, nil, Pe, 0};
                                 false ->
-                                    Ix = xav_a64_index_loop(Insts, 0, 0, 0, nil, nil, #{}, #{}),
-                                    Bmap = al_apply(vec, al_nth(0, Ix)),
-                                    L2b = al_nth(1, Ix),
-                                    Llbls = al_nth(2, Ix),
+                                    Ix = case (is_list(Cfg) andalso Cfg =/= []) of
+                                        true -> nil;
+                                        false -> xav_a64_index_loop(Insts, 0, 0, 0, nil, nil, #{}, #{})
+                                    end,
+                                    Bmap = case (is_list(Cfg) andalso Cfg =/= []) of
+                                        true -> al_nth(1, Cfg);
+                                        false -> al_apply(vec, al_nth(0, Ix))
+                                    end,
+                                    L2b = case (is_list(Cfg) andalso Cfg =/= []) of
+                                        true -> al_nth(3, Cfg);
+                                        false -> al_nth(1, Ix)
+                                    end,
+                                    Llbls = case (is_list(Cfg) andalso Cfg =/= []) of
+                                        true -> al_nth(7, Cfg);
+                                        false -> al_nth(2, Ix)
+                                    end,
                                     Nb = al_len(Bmap),
                                     JtblM = xav_a64_build_jtbl_map(Jtbls, #{}),
                                     InMap = al_put(#{}, 0, case al_truthy(xav_a64_env_fn_p(FnName, FnEntries)) of
@@ -4788,17 +4959,38 @@ end),
             end
     end.
 
-%% Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count.
+%% Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count; a root entrypoint
+%% that reads x9 on entry (`roots`, xav-a64-env-roots) is rejected once its body verifies. `cfgm` maps each function
+%% to its liveness CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
 % local
-% -spec xav_a64_verify_fns_loop(any(), xai_str_set(), boolean(), integer(), integer()) -> {boolean(), string(), integer(), integer()}.
-xav_a64_verify_fns_loop(Fents, FnEntries, StrictP, Nf, Ni) ->
+% -spec xav_a64_verify_fns_loop(any(), xai_str_set(), boolean(), xai_str_set(), map(), integer(), integer()) -> {boolean(), string(), integer(), integer()}.
+xav_a64_verify_fns_loop(Fents, FnEntries, StrictP, Roots, Cfgm, Nf, Ni) ->
     case (Fents =:= nil orelse Fents =:= []) of
         true -> {values, true, "OK", Nf, Ni};
         false ->
-            {values, Ok, Msg, Cnt} = xav_a64_verify_fn(al_car(Fents), FnEntries, StrictP),
+            {values, Ok, Msg, Cnt} = xav_a64_verify_fn_cfg(
+                al_car(Fents),
+                FnEntries,
+                StrictP,
+                case (al_pairp(al_car(Fents)) andalso is_list(al_nth(0, al_car(Fents)))) of
+                    true -> al_map_get_or(Cfgm, al_nth(0, al_car(Fents)), nil);
+                    false -> nil
+                end
+            ),
             case (not al_truthy(Ok)) of
                 true -> {values, nil, Msg, Nf, Ni};
-                false -> xav_a64_verify_fns_loop(al_cdr(Fents), FnEntries, StrictP, al_wrap((Nf + 1)), al_wrap((Ni + Cnt)))
+                false -> case ((al_len(Roots) > 0) andalso maps:is_key(al_nth(0, al_car(Fents)), Roots)) of
+                    true -> {values, nil, (al_nth(0, al_car(Fents)) ++ ": root entrypoint reads x9 as its closure environment on entry, but no" ++ " verified caller in this dump passes it one (no function that does not read x9 itself reaches it" ++ " through direct transfers or entry addresses)"), Nf, Ni};
+                    false -> xav_a64_verify_fns_loop(
+                        al_cdr(Fents),
+                        FnEntries,
+                        StrictP,
+                        Roots,
+                        Cfgm,
+                        al_wrap((Nf + 1)),
+                        al_wrap((Ni + Cnt))
+                    )
+                end
             end
     end.
 
@@ -4838,8 +5030,28 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                 case (not (Dup =:= nil orelse Dup =:= [])) of
                                     true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ Dup), al_wrap((NfH + NfL)), 0, 0};
                                     false ->
-                                        Entries = xav_a64_env_fix(MirFns, xav_a64_collect_entries(MirFns, #{}), 64),
-                                        {values, OkM, MsgM, Mf, Mi} = xav_a64_verify_fns_loop(MirFns, Entries, StrictP, 0, 0),
+                                        {values, Cfgs, Env1, Added} = xav_a64_env_cfgs(MirFns, xav_a64_collect_entries(MirFns, #{})),
+                                        Entries = case (al_len(Added) =:= 0) of
+                                            true -> Env1;
+                                            false -> xav_a64_env_fix_rounds(Cfgs, Env1, Added, 63)
+                                        end,
+                                        Roots = xav_a64_env_roots(Cfgs, Entries),
+                                        {values, OkM, MsgM, Mf, Mi} = xav_a64_verify_fns_loop(
+                                            MirFns,
+                                            Entries,
+                                            StrictP,
+                                            Roots,
+                                            xav_list_fold(
+                                                fun(Acc, C) -> case al_pairp(al_cdr(C)) of
+                                                        true -> al_put(Acc, al_car(C), al_cdr(C));
+                                                        false -> Acc
+                                                    end end,
+                                                #{},
+                                                Cfgs
+                                            ),
+                                            0,
+                                            0
+                                        ),
                                         case (not al_truthy(OkM)) of
                                             true -> {values, nil, ("[" ++ Mode ++ " A64-MIR] " ++ MsgM), al_wrap((NfH + NfL)), Mf, Mi};
                                             false -> {values, true, "OK", al_wrap((NfH + NfL)), Mf, Mi}
