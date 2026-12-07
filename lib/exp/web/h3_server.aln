@@ -28,6 +28,7 @@
     h3servercfg-with-sec-headers h3servercfg-with-csp-cfg h3servercfg-with-strict-host-allowlist
     H3Stats h3stats-requests h3stats-inflight h3stats-peak-inflight h3stats-s2xx h3stats-s3xx h3stats-s4xx
     h3stats-s5xx h3stats-panics h3stats-too-early h3stats-too-large h3stats-busy h3stats-misdirected h3stats-bad
+    H3wMsg H3wSetAlt H3wAcquire H3wDone H3wQuery H3wStop H3wAck H3wGrant H3wSnap h3-gate-start
     H3WebServer h3webserver-port h3webserver-pub
     h3-default-cfg h3-validate-cfg h3-alt-svc-header h3-mw-alt-svc
     h3-0rtt-safe-p h3-check-early-data h3-forbidden-header-p h3-validate-fields h3-final-status
@@ -255,17 +256,40 @@
   (def- hex-digit-p ((b i64)) -> bool
     (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
 
+  ;; Fast 7-byte SWAR predicate: true iff all 7 bytes in w are visible ASCII [33..126] and none is '%' (37).
+  (def- target-word-ok-p ((w i64)) -> bool
+    (let ((high 36170086419038336)
+          (one 282578800148737))
+      (and (fx= (fxand w high) 0)
+           (fx= (fxand (fx- (fxor w high) 9325100404908321) high) high)
+           (fx= (fxand (fx+ w one) high) 0)
+           (fx= (fxand (fx- (fxxor w 10455415605503269) one) high) 0))))
+
   ;; True when s[i..] holds only visible ASCII with every '%' followed by two hex digits: the byte rule the HTTP/1.1
   ;; server applies to request targets (RFC 3986 Section 2.1), so a target it refuses for its bytes is not served over
-  ;; HTTP/3 either.
-  (def- target-ok ((s str) (i i64)) -> bool
+  ;; HTTP/3 either. Scans 7 bytes per step via bytes-u56-at before bytewise fallback on '%' or flagged blocks.
+  (def- target-ok-loop ((s str) (i i64) (n i64) (stop i64)) -> bool
     (cond
-      ((fx>= i (len s)) t)
-      ((fx= (byte s i) 37)
-       (and (fx< (fx+ i 2) (len s)) (hex-digit-p (byte s (fx+ i 1))) (hex-digit-p (byte s (fx+ i 2)))
-            (target-ok s (fx+ i 3))))
-      ((and (fx>= (byte s i) 33) (fx<= (byte s i) 126)) (target-ok s (fx+ i 1)))
-      (t nil)))
+      ((fx< i stop)
+       (let ((b (byte s i)))
+         (cond
+           ((fx= b 37)
+            (and (fx< (fx+ i 2) n) (hex-digit-p (byte s (fx+ i 1))) (hex-digit-p (byte s (fx+ i 2)))
+                 (target-ok-loop s (fx+ i 3) n stop)))
+           ((and (fx>= b 33) (fx<= b 126)) (target-ok-loop s (fx+ i 1) n stop))
+           (t nil))))
+      ((fx<= (fx+ i 7) n)
+       (if (target-word-ok-p (bytes-u56-at s i))
+         (target-ok-loop s (fx+ i 7) n stop)
+         (target-ok-loop s i n (fx+ i 7))))
+      ((fx>= i n) t)
+      ((and (fx>= n 7) (target-word-ok-p (bytes-u56-at s (fx- n 7)))) t)
+      (t (target-ok-loop s i n n))))
+
+  ;; Validate an HTTP/3 request path or query string starting at offset i.
+  (def- target-ok ((s str) (i i64)) -> bool
+    (let ((n (len s)))
+      (if (fx>= i n) t (target-ok-loop s i n 0))))
 
   ;; True for the request-target forms served (RFC 9114 Section 4.3.1): origin-form, a path starting with '/', or
   ;; the asterisk-form "*" of an OPTIONS request with no query. acr_h3 checks this only for the http and https
@@ -309,11 +333,12 @@
       (cond
         ((equal m "TRACE") 405)
         ((equal m "CONNECT") 501)
-        ((not (and (path-form-ok m p q) (target-ok p 0) (target-ok q 0))) 400)
-        ((res/err-p (h3-validate-fields hs t)) 400)
-        ((not (framing-consistent-p req)) 400)
-        ((fx> (h3-check-early-data (h3servercfg-allow-0rtt-idempotent c) m hs early) 0) 425)
-        ((not (h3-host-allowed-p (h3servercfg-strict-host-allowlist c) (wt/webreq-authority req))) 421)
+        ((not (and (path-form-ok m p q) (target-ok p 0) (or (fx= (len q) 0) (target-ok q 0)))) 400)
+        ((and (not (null hs)) (res/err-p (h3-validate-fields hs t))) 400)
+        ((and (not (null hs)) (not (framing-consistent-p req))) 400)
+        ((and (or early (not (null hs))) (fx> (h3-check-early-data (h3servercfg-allow-0rtt-idempotent c) m hs early) 0)) 425)
+        ((and (not (null (h3servercfg-strict-host-allowlist c)))
+              (not (h3-host-allowed-p (h3servercfg-strict-host-allowlist c) (wt/webreq-authority req)))) 421)
         ((fx> (body-len (wt/webreq-body req)) (h3servercfg-max-body-bytes c)) 413)
         (t 0))))
 
@@ -351,12 +376,48 @@
       ((wt/RespHtml doc) (html/safehtml-bytes doc))
       ((wt/RespAssetId _) "")))
 
+  ;; Prebuilt canonical JSON / plain-text header lists with nosniff (avoids per-request header revalidation).
+  (def- fast-json-hdrs () -> (list (pair str str))
+    '(("x-content-type-options" . "nosniff") ("content-type" . "application/json; charset=utf-8")))
+
+  ;; Prebuilt canonical plain-text header list with nosniff.
+  (def- fast-text-hdrs () -> (list (pair str str))
+    '(("x-content-type-options" . "nosniff") ("content-type" . "text/plain; charset=utf-8")))
+
+  ;; Fast-path canonical single-header JSON/text RespBytes when alt-svc is empty.
+  (def- fast-h3-hdrs ((hs (list (pair str str)))) -> (? (list (pair str str)))
+    (if (and (not (null hs)) (null (cdr hs)))
+      (let ((kv (car hs)))
+        (if (equal (car kv) "content-type")
+          (let ((v (cdr kv)))
+            (cond
+              ((equal v "application/json; charset=utf-8") (fast-json-hdrs))
+              ((equal v "text/plain; charset=utf-8") (fast-text-hdrs))
+              (t nil)))
+          nil))
+      nil))
+
   ;; Map a handler WebResp to the wire: 501 for RespAssetId, 500 for a non-final status, invalid header
   ;; bytes or values with leading/trailing whitespace (RFC 9114 10.3), else lowercase sanitized fields
   ;; plus nosniff and (when alt-svc is non-empty) Alt-Svc.
   (def h3-finalize-resp ((resp wt/WebResp) (alt-svc str)) -> h3/H3Response
     (match (wt/webresp-body resp)
       ((wt/RespAssetId _) (err-resp 501))
+      ((wt/RespBytes d)
+       (let* ((st (wt/webresp-status resp))
+              (fast (if (and (wt/resp-status-final-p st) (equal alt-svc ""))
+                      (fast-h3-hdrs (wt/webresp-headers resp))
+                      nil)))
+         (if (not (null fast))
+           (h3/make-h3response st fast d)
+           (match (wt/validate-resp-headers resp)
+             ((res/Err _) (err-resp 500))
+             ((res/Ok _)
+              (let* ((strip (not (equal alt-svc "")))
+                     (fs (cons (cons "x-content-type-options" "nosniff") (resp-fields (wt/webresp-headers resp) strip nil))))
+                (if (not (resp-values-ok fs)) (err-resp 500)
+                  (h3/make-h3response st
+                    (if strip (append fs (list (cons "alt-svc" alt-svc))) fs) d))))))))
       (_
        (match (wt/validate-resp-headers resp)
          ((res/Err _) (err-resp 500))
@@ -421,52 +482,65 @@
   (def- special-slot ((st i64)) -> i64
     (cond ((fx= st 425) 8) ((fx= st 413) 9) ((fx= st 503) 10) ((fx= st 421) 11) ((fx= st 400) 12) (t -1)))
 
-  ;; Add d to slot i of v.
-  (def- bump ((v i64-vec) (i i64) (d i64)) -> i64-vec (if (fx< i 0) v (i64-vec-set v i (fx+ (i64-vec-ref v i) d))))
+  ;; Add d to slot i of unique counter vector v in place (FBIP).
+  (def- bump! ((v !i64-vec) (i i64) (d i64)) -> !i64-vec
+    (if (fx< i 0) v (i64-vec-set v i (fx+ (i64-vec-ref v i) d))))
 
-  ;; Record one finished request: totals, class counter, special status and panic counters, and the slot release.
-  (def- record ((v i64-vec) (st i64) (panic bool) (held bool)) -> i64-vec
+  ;; Record one finished request in place: totals, class counter, special status and panic counters, and slot release.
+  (def- record! ((v !i64-vec) (st i64) (panic bool) (held bool)) -> !i64-vec
     (let* ((cls (fx/ st 100))
-           (v1 (bump (bump v (c-req) 1) (if (and (fx>= cls 2) (fx<= cls 5)) (fx+ cls 1) -1) 1))
-           (v2 (bump (bump v1 (special-slot st) 1) (if panic 7 -1) 1)))
-      (if held (bump v2 (c-in) -1) v2)))
+           ((v1 !i64-vec) (bump! (bump! v (c-req) 1) (if (and (fx>= cls 2) (fx<= cls 5)) (fx+ cls 1) -1) 1))
+           ((v2 !i64-vec) (bump! (bump! v1 (special-slot st) 1) (if panic 7 -1) 1)))
+      (if held (bump! v2 (c-in) -1) v2)))
 
-  ;; Snapshot the counters.
-  (def- snap ((v i64-vec)) -> H3Stats
-    (make-h3stats (i64-vec-ref v 0) (i64-vec-ref v 1) (i64-vec-ref v 2) (i64-vec-ref v 3) (i64-vec-ref v 4)
-      (i64-vec-ref v 5) (i64-vec-ref v 6) (i64-vec-ref v 7) (i64-vec-ref v 8) (i64-vec-ref v 9) (i64-vec-ref v 10)
-      (i64-vec-ref v 11) (i64-vec-ref v 12)))
+  ;; Send a snapshot of unique counter vector v to who and return v unchanged for continued FBIP updates.
+  (def- send-snap ((who (pid H3wAck)) (tag i64) (v !i64-vec)) -> !i64-vec !actors
+    (send who (H3wSnap tag
+                (make-h3stats (i64-vec-ref v 0) (i64-vec-ref v 1) (i64-vec-ref v 2) (i64-vec-ref v 3)
+                  (i64-vec-ref v 4) (i64-vec-ref v 5) (i64-vec-ref v 6) (i64-vec-ref v 7) (i64-vec-ref v 8)
+                  (i64-vec-ref v 9) (i64-vec-ref v 10) (i64-vec-ref v 11) (i64-vec-ref v 12))))
+    v)
 
-  ;; Grant a slot when below cap (monitoring the holder so a killed request actor still releases it).
-  (def- gate-acquire ((cap i64) (alt str) (v i64-vec) (held (map (pid H3wAck) bool)) (who (pid H3wAck)) (tag i64))
-    -> (pair i64-vec (map (pid H3wAck) bool)) !actors
-    (if (fx>= (i64-vec-ref v (c-in)) cap)
-      (progn (send who (H3wGrant tag nil "")) (cons v held))
-      (let* ((v1 (bump v (c-in) 1))
-             (n (i64-vec-ref v1 (c-in))))
-        (monitor who)
-        (send who (H3wGrant tag t alt))
-        (cons (if (fx> n (i64-vec-ref v1 (c-peak))) (i64-vec-set v1 (c-peak) n) v1) (put held who t)))))
-
-  ;; Gate actor loop; exits on H3wStop after acknowledging with a final snapshot.
-  (def- gate-loop ((cap i64) (alt str) (v i64-vec) (held (map (pid H3wAck) bool))) -> sym !actors
+  ;; Gate actor loop; monitors each distinct worker PID once and updates counters in place until H3wStop.
+  ;; Always releases any slot held by who on H3wDone (even when hd is nil after an acquire timeout) so a
+  ;; delayed H3wAcquire processed before H3wDone never leaks a slot.
+  (def- gate-loop ((cap i64) (alt str) (v !i64-vec) (held (map (pid H3wAck) bool))
+                   (mon (map (pid H3wAck) bool))) -> sym !actors
     (recv-match
       ((H3wAcquire who tag)
-       (let ((r (gate-acquire cap alt v held who tag))) (gate-loop cap alt (car r) (cdr r))))
-      ((H3wDone who st panic hd)
-       (let ((own (and hd (has held who))))
-         (gate-loop cap alt (record v st panic own) (if own (del held who) held))))
+       (cond
+         ((has held who)
+          (progn (send who (H3wGrant tag t alt)) (gate-loop cap alt v held mon)))
+         ((fx>= (i64-vec-ref v (c-in)) cap)
+          (progn (send who (H3wGrant tag nil "")) (gate-loop cap alt v held mon)))
+         (t
+          (let* (((v1 !i64-vec) (bump! v (c-in) 1))
+                 (n (i64-vec-ref v1 (c-in)))
+                 ((v2 !i64-vec) (if (fx> n (i64-vec-ref v1 (c-peak))) (i64-vec-set v1 (c-peak) n) v1))
+                 (mon1 (if (has mon who) mon (progn (monitor who) (put mon who t)))))
+            (send who (H3wGrant tag t alt))
+            (gate-loop cap alt v2 (put held who t) mon1)))))
+      ((H3wDone who st panic _hd)
+       (let* ((own (has held who))
+              ((v1 !i64-vec) (record! v st panic own)))
+         (gate-loop cap alt v1 (if own (del held who) held) mon)))
       ((list 'down p _)
-       (if (has held p) (gate-loop cap alt (bump (bump v (c-in) -1) 7 1) (del held p)) (gate-loop cap alt v held)))
-      ((H3wSetAlt a) (gate-loop cap a v held))
-      ((H3wQuery who tag) (send who (H3wSnap tag (snap v))) (gate-loop cap alt v held))
-      ((H3wStop who tag) (send who (H3wSnap tag (snap v))) 'stopped)))
+       (let ((mon1 (if (has mon p) (del mon p) mon)))
+         (if (has held p)
+           (gate-loop cap alt (bump! (bump! v (c-in) -1) 7 1) (del held p) mon1)
+           (gate-loop cap alt v held mon1))))
+      ((H3wSetAlt a) (gate-loop cap a v held mon))
+      ((H3wQuery who tag) (gate-loop cap alt (send-snap who tag v) held mon))
+      ((H3wStop who tag) (send-snap who tag v) 'stopped)))
 
-  ;; Ask the gate for an in-flight slot: the Alt-Svc value to attach ("" for none), or nil when full or the
-  ;; gate does not answer within 5 s.
-  (def- acquire ((g (pid H3wMsg))) -> (? str) (!io !actors)
-    (let ((tag (net/acr-monotonic-ns))
-          ((me (pid H3wAck)) (self)))
+  ;; Spawn a concurrency gate actor bounding in-flight requests to cap.
+  (def h3-gate-start ((cap i64)) -> (pid H3wMsg) !actors
+    (spawn (lambda () (gate-loop cap "" (i64-vec-make 13 0) (map) (map))) nil))
+
+  ;; Ask the gate for an in-flight slot using monotonic timestamp tag: returns the Alt-Svc value ("" for none),
+  ;; or nil when full or the gate does not answer within 5 s.
+  (def- acquire ((g (pid H3wMsg)) (tag i64)) -> (? str) !actors
+    (let (((me (pid H3wAck)) (self)))
       (send g (H3wAcquire me tag))
       (recv-match
         ((H3wGrant tg ok alt) :when (fx= tg tag) (if ok alt nil))
@@ -476,10 +550,10 @@
   ;; 5. Per-stream dispatch
   ;; ---------------------------------------------------------------------------
 
-  ;; Fresh per-request environment: shared monotonic clock, procfs-anchored wall clock (0 when unknown)
-  ;; and a 128-bit CSPRNG CSP nonce.
-  (def- req-env ((wall-off-s i64)) -> wt/ReqEnv (!io !fs-ro)
-    (let* ((mono-ms (fx/ (net/acr-monotonic-ns) 1000000))
+  ;; Fresh per-request environment anchored at monotonic timestamp now-ns (procfs wall clock, 0 when unknown)
+  ;; with a 128-bit CSPRNG CSP nonce.
+  (def- req-env ((wall-off-s i64) (now-ns i64)) -> wt/ReqEnv !fs-ro
+    (let* ((mono-ms (fx/ now-ns 1000000))
            (now-u (if (fx> wall-off-s 0) (fx+ wall-off-s (fx/ mono-ms 1000)) 0)))
       (wt/make-reqenv now-u mono-ms (crypto/base64url-nopad-encode (sys-random-bytes 16)) nil "" "")))
 
@@ -509,18 +583,19 @@
                         (hr h3/H3Request)) -> h3/H3Response (!io !actors !fs-ro !try !e)
     (let* ((req (h3-to-webreq hr))
            (pre (h3-admit-request c req nil))
-           ((me (pid H3wAck)) (self))
-           (alt (if (fx> pre 0) nil (acquire g))))
-      (cond
-        ((fx> pre 0) (progn (send g (H3wDone me pre nil nil)) (err-resp pre)))
-        ((null alt) (progn (send g (H3wDone me 503 nil nil)) (err-resp 503)))
-        (t
-         (let* ((out (let ((env (req-env wall-off-s)))
-                       (run-guarded handler req env (h3servercfg-sec-headers c) (h3servercfg-csp-cfg c) alt)))
-                (resp (if (null out) (err-resp 500) out))
-                (st (h3/h3response-status resp)))
-           (send g (H3wDone me st (null out) t))
-           resp)))))
+           ((me (pid H3wAck)) (self)))
+      (if (fx> pre 0)
+        (progn (send g (H3wDone me pre nil nil)) (err-resp pre))
+        (let* ((now-ns (net/acr-monotonic-ns))
+               (alt (acquire g now-ns)))
+          (if (null alt)
+            (progn (send g (H3wDone me 503 nil nil)) (err-resp 503))
+            (let* ((out (run-guarded handler req (req-env wall-off-s now-ns)
+                          (h3servercfg-sec-headers c) (h3servercfg-csp-cfg c) alt))
+                   (resp (if (null out) (err-resp 500) out))
+                   (st (h3/h3response-status resp)))
+              (send g (H3wDone me st (null out) t))
+              resp))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Lifecycle
@@ -552,7 +627,7 @@
     (let* ((qc (q/make-quicconfig (car id) (cdr id) "h3" 0 (h3servercfg-idle-timeout-ms c) 4194304 262144
                  (h3servercfg-max-streams-per-conn c)))
            (cap (fx* (h3servercfg-max-conns c) (h3servercfg-max-streams-per-conn c)))
-           ((g (pid H3wMsg)) (spawn (lambda () (gate-loop cap "" (i64-vec-make 13 0) (map))) nil))
+           ((g (pid H3wMsg)) (h3-gate-start cap))
            (wall (srv/web-wall-clock-offset-s))
            (s (h3/acr-h3-start-opts (h3servercfg-host c) (h3servercfg-port c) qc
                 (lambda ((hr h3/H3Request)) -> h3/H3Response

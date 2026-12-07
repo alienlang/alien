@@ -315,7 +315,8 @@
     (closed bool)
     (srv-owner (? (pid H2SrvCoordMsg)))
     (cli-owner (? (pid H2ClientCmd)))
-    (out H2OutBuf))
+    (out H2OutBuf)
+    (rcache (? H2RespHpCache)))
 
   ;; Result of one round-robin pass draining pending outbound DATA frames.
   (struct DrainPassRes
@@ -608,38 +609,28 @@
   ;; Build an HTTP/2 request record from decoded pseudo-headers, regular headers, trailers, and body.
   (def- make-req-map ((method str) (path str) (scheme str) (authority str)
                       (headers (map str str)) (trailers (map str str)) (body str)) -> H2ReqMap
-    (map ':method method
-         ':path path
-         ':scheme scheme
-         ':authority authority
-         ':headers headers
-         ':trailers trailers
-         ':body body))
+    (map ':method method ':path path ':scheme scheme ':authority authority
+         ':headers headers ':trailers trailers ':body body))
 
   ;; Return the default receive body bound (16 MiB) applied by servers and clients.
-  (def acr-h2-default-max-body () -> i64
-    (hp/acr-h2-default-max-body))
+  (def acr-h2-default-max-body () -> i64 (hp/acr-h2-default-max-body))
 
   ;; Aggregate request-body bytes one connection may buffer across all of its streams before the server
   ;; withholds connection-level WINDOW_UPDATE credit (16 MiB), so unread uploads cannot grow unbounded.
-  (def acr-h2-max-conn-buffer () -> i64
-    (hp/acr-h2-max-conn-buffer))
+  (def acr-h2-max-conn-buffer () -> i64 (hp/acr-h2-max-conn-buffer))
 
   ;; Control replies (PING ACK / SETTINGS ACK) a coordinator may hand to its writer before the writer
   ;; has flushed them. Past this the peer is flooding faster than the socket drains: GOAWAY
   ;; ENHANCE_YOUR_CALM (0x0b) and close instead of queueing without bound.
-  (def acr-h2-max-pending-ctl () -> i64
-    (hp/acr-h2-max-pending-ctl))
+  (def acr-h2-max-pending-ctl () -> i64 (hp/acr-h2-max-pending-ctl))
 
   ;; PING and SETTINGS frames one connection may send in total; a keep-alive peer needs a handful, so a
   ;; flood past this earns GOAWAY ENHANCE_YOUR_CALM even when it drains every answer.
-  (def acr-h2-max-ctl-frames () -> i64
-    (hp/acr-h2-max-ctl-frames))
+  (def acr-h2-max-ctl-frames () -> i64 (hp/acr-h2-max-ctl-frames))
 
   ;; Frames a reader actor may push to its coordinator before waiting for credit, and the batch size the
   ;; coordinator refills after consuming. The window bounds the coordinator's mailbox under any flood.
-  (def acr-h2-reader-window () -> i64
-    (hp/acr-h2-reader-window))
+  (def acr-h2-reader-window () -> i64 (hp/acr-h2-reader-window))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Shared Flow-Controlled Writer Actor (HPACK + HEADERS/CONTINUATION + DATA)
@@ -653,8 +644,8 @@
            (is-last (fx>= (fx+ off take) hlen))
            (f-es (if (and first end-stream) 1 0))
            (f-eh (if is-last 4 0))
-           (ws1 (writer-write ws (acr-h2-encode-frame (if first 1 9) (fxor f-es f-eh) sid
-                                   (sub hblock off (fx+ off take))))))
+           (seg (if (and (fx= off 0) is-last) hblock (sub hblock off (fx+ off take))))
+           (ws1 (writer-write ws (acr-h2-encode-frame (if first 1 9) (fxor f-es f-eh) sid seg))))
       (if (or is-last (h2wstate-closed ws1))
         ws1
         (write-header-block ws1 sid hblock (fx+ off take) end-stream nil))))
@@ -699,13 +690,17 @@
           (outbuf-drop-bytes (h2wstate-out ws))))))
 
   ;; Hand the whole batch to ONE transport write (a single TLS record / sendto when it fits), then
-  ;; release its deferred events; a failed write closes the transport via writer-fail first.
+  ;; release its deferred events; server events batch into one H2SrvWriterEvs message to cut lock contention.
   (def- writer-flush ((ws H2WState) (tmo i64)) -> H2WState (!io !actors)
     (let* ((ob (h2wstate-out ws))
            (ok (or (h2wstate-closed ws) (fx= (h2outbuf-bytes ob) 0)
                    (transport-write-all (h2wstate-tr ws) (outbuf-wire ob) tmo)))
-           (ws1 (if ok ws (writer-fail ws))))
-      (writer-emit-evs ws1 (reverse (h2outbuf-evs ob)))
+           (ws1 (if ok ws (writer-fail ws)))
+           (evs (h2outbuf-evs ob))
+           (so (h2wstate-srv-owner ws1)))
+      (if (and (not (null so)) (not (null evs)) (null (h2wstate-cli-owner ws1)))
+        (send so (H2SrvWriterEvs (reverse evs)))
+        (writer-emit-evs ws1 (reverse evs)))
       (h2wstate-with-out ws1 (outbuf-new))))
 
   ;; Flush queued wire bytes and close the transport, returning t iff BOTH flush and transport close succeeded.
@@ -788,24 +783,36 @@
           (drain-pending-all (drainpassres-ws r))
           (drainpassres-ws r)))))
 
-  ;; HPACK-encode and emit a header block for sid; an empty body ends the stream, otherwise the body
-  ;; is queued behind the stream's existing send window (kept from pre-response WINDOW_UPDATEs).
+  ;; Emit a pre-encoded HPACK block and body; small bodies with open flow-control windows write directly.
+  (def- writer-emit-block ((ws H2WState) (sid i64) (hblock str) (body str)) -> H2WState (!io !actors)
+    (let* ((blen (len body))
+           (ws1 (write-header-block ws sid hblock 0 (fx= blen 0) t)))
+      (cond
+        ((h2wstate-closed ws1) ws1)
+        ((fx= blen 0) (h2wstate-with-swins (writer-notify ws1 sid 0) (del (h2wstate-swins ws1) sid)))
+        (t
+         (let* ((sw (h2wstate-swins ws1))
+                (swin (if (has sw sid) (get sw sid) (h2wstate-peer-init-win ws1)))
+                (cwin (h2wstate-conn-win ws1)))
+           (if (and (null (h2wstate-pending ws1)) (fx<= blen cwin) (fx<= blen swin) (fx<= blen (h2wstate-max-frame ws1)))
+             (let ((ws2 (writer-write ws1 (acr-h2-encode-frame 0 1 sid body))))
+               (if (h2wstate-closed ws2) ws2
+                 (writer-notify (h2wstate-with-swins (h2wstate-with-conn-win ws2 (fx- cwin blen)) (del sw sid)) sid 0)))
+             (drain-pending-all
+               (h2wstate-with-pending (h2wstate-with-swins ws1 (if (has sw sid) sw (put sw sid swin)))
+                 (append (h2wstate-pending ws1) (list (make-h2pendingdata sid body 0 t)))))))))))
+
+  ;; HPACK-encode and emit a header block for sid with optional body.
   (def- writer-send-headers ((ws H2WState) (sid i64) (pseudo (list (pair str str)))
                              (headers (map str str)) (body str)) -> H2WState (!io !actors)
-    (let* ((reg (map-to-header-pairs headers (map-keys headers) nil))
-           (enc (acr-h2-hpack-encode (h2wstate-hpack ws) (append pseudo reg) t))
-           (ws1 (h2wstate-with-hpack ws (cdr enc)))
-           (no-body (fx= (len body) 0))
-           (ws2 (write-header-block ws1 sid (car enc) 0 no-body t)))
-      (cond
-        ((h2wstate-closed ws2) ws2)
-        (no-body
-         (h2wstate-with-swins (writer-notify ws2 sid 0) (del (h2wstate-swins ws2) sid)))
-        (t
-         (let* ((sw (h2wstate-swins ws2))
-                (sw1 (if (has sw sid) sw (put sw sid (h2wstate-peer-init-win ws2))))
-                (pend (append (h2wstate-pending ws2) (list (make-h2pendingdata sid body 0 t)))))
-           (drain-pending-all (h2wstate-with-pending (h2wstate-with-swins ws2 sw1) pend)))))))
+    (let* ((enc (acr-h2-hpack-encode (h2wstate-hpack ws) (append pseudo (map-to-header-pairs headers (map-keys headers) nil)) t)))
+      (writer-emit-block (h2wstate-with-hpack ws (cdr enc)) sid (car enc) body)))
+
+  ;; Emit a response using the single-slot HPACK response cache via acr_h2_conn/resp-hpack-encode.
+  (def- writer-send-resp ((ws H2WState) (sid i64) (st i64) (headers (map str str)) (body str)) -> H2WState (!io !actors)
+    (let* ((res (resp-hpack-encode (h2wstate-hpack ws) (h2wstate-rcache ws) st headers))
+           (ws1 (h2wstate-with-rcache (h2wstate-with-hpack ws (at res 1)) (at res 2))))
+      (writer-emit-block ws1 sid (at res 0) body)))
 
   ;; Apply a peer WINDOW_UPDATE: connection overflow is a GOAWAY, stream overflow resets only that
   ;; stream (notifying the coordinator), and updates for streams the writer no longer tracks are ignored.
@@ -835,7 +842,7 @@
              (sw1 (if (fx= delta 0) sw0 (adjust-stream-wins sw0 (map-keys sw0) delta)))
              (ws1 (make-h2wstate (h2wstate-tr ws) (acr-h2-hpack-set-proto-max (h2wstate-hpack ws) ht)
                     (h2wstate-conn-win ws) iw mf sw1 (h2wstate-pending ws) nil
-                    (h2wstate-srv-owner ws) (h2wstate-cli-owner ws) (h2wstate-out ws))))
+                    (h2wstate-srv-owner ws) (h2wstate-cli-owner ws) (h2wstate-out ws) nil)))
         (if (stream-wins-overflow-p sw1 (map-keys sw1))
           (writer-close (writer-write ws1 (acr-h2-frame-goaway 0 3 "initial window size overflow")) 5000)
           (drain-pending-all ws1)))))
@@ -867,7 +874,7 @@
        (if (or (h2wstate-closed ws) (not (has (h2wstate-swins ws) sid)))
          (h2-writer-loop ws)
          (let ((st (if (and (fx>= status 200) (fx<= status 599)) status 500)))
-           (h2-writer-loop (writer-send-headers ws sid (list (cons ":status" (str st))) headers body)))))
+           (h2-writer-loop (writer-send-resp ws sid st headers body)))))
       ((H2WWindowUpdate sid inc)
        (h2-writer-loop (writer-window-update ws sid inc)))
       ((H2WPeerSettings new-max-frame new-init-win new-hdr-tbl)
@@ -1253,6 +1260,8 @@
        'proto-err)
       ((H2SrvWriterEv sid kind)
        (h2-srv-coord-loop (srv-apply-writer-ev ss sid kind) tr handler))
+      ((H2SrvWriterEvs evs)
+       (h2-srv-coord-loop (srv-apply-writer-evs ss evs) tr handler))
       ((H2SrvCtlAck)
        (h2-srv-coord-loop
          (h2srvstate-with-ctl-pending ss (hp/fx-max 0 (fx- (h2srvstate-ctl-pending ss) 1))) tr handler))
@@ -1287,7 +1296,7 @@
                     (writer (spawn (lambda ()
                               (sup/link coord)
                               (h2-writer-loop (make-h2wstate tr (acr-h2-hpack-new 4096) 65535 65535 16384
-                                                (map) nil nil coord nil (outbuf-new))))
+                                                (map) nil nil coord nil (outbuf-new) nil)))
                               nil))
                     ((reader (pid H2ReaderMsg))
                      (spawn (lambda ()
@@ -1857,7 +1866,7 @@
                        (let* ((cself (self))
                               (writer (spawn (lambda ()
                                         (h2-writer-loop (make-h2wstate tr (acr-h2-hpack-new 4096) 65535 65535 16384
-                                                          (map) nil nil nil cself (outbuf-new))))
+                                                          (map) nil nil nil cself (outbuf-new) nil)))
                                         nil))
                               ((reader (pid H2ReaderMsg))
                                (spawn (lambda ()
