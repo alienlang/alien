@@ -1658,7 +1658,7 @@ function xaAirRtW1dHelperPart02() {
 
 /**
  * Part 3 of the Group A helper routine bundle assembled by xa-air-rt-w1d-helper-routines:
- * `rt_w1d_val_to_u8` .. `rt_w1d_f64_box` (5 routines), verbatim in template order.
+ * `rt_w1d_val_to_u8` .. `rt_w1d_f64_box` (4 routines), verbatim in template order.
  */
 // local
 function xaAirRtW1dHelperPart03() {
@@ -1938,33 +1938,6 @@ function xaAirRtW1dHelperPart03() {
           ]
         ],
         [sym("if"), [sym("=="), sym("tg"), 6n], [sym("tailcall"), "rt_w1d_big_to_f64", sym("x")]],
-        [sym("call-void"), "rt_err_not_f64", sym("w")],
-        [sym("ret"), [sym("f"), 0.0]]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_w1d_scalar_f64",
-      [[sym("x"), sym("val")]],
-      sym("->"),
-      [sym("f64")],
-      [sym("attrs"), sym("noguard")],
-      [
-        sym("let"),
-        [[sym("w"), sym("i64"), [sym("val->i64"), sym("x")]]],
-        [
-          sym("if"),
-          [sym("=="), [sym("and"), sym("w"), 7n], 5n],
-          [
-            sym("if"),
-            [
-              sym("=="),
-              [sym("and"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 0n], 248n],
-              216n
-            ],
-            [sym("ret"), [sym("load"), sym("f64"), [sym("i64->ptr"), [sym("-"), sym("w"), 5n]], 8n]]
-          ]
-        ],
         [sym("call-void"), "rt_err_not_f64", sym("w")],
         [sym("ret"), [sym("f"), 0.0]]
       ]
@@ -3707,10 +3680,11 @@ function xaAirRtW1dSimdPart04() {
         [sym("py"), sym("i64")],
         [sym("nf"), sym("i64")],
         [sym("nu"), sym("i64")],
-        [sym("sc"), sym("f64")]
+        [sym("sc"), sym("f64")],
+        [sym("res"), sym("val")]
       ],
       sym("->"),
-      null,
+      [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
         sym("impl"),
@@ -3823,7 +3797,7 @@ function xaAirRtW1dSimdPart04() {
               [sym("set!"), sym("y"), [sym("ptr+"), sym("y"), 8n]],
               [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
             ],
-            [sym("ret")]
+            [sym("ret"), sym("res")]
           ]
         ],
         [
@@ -3894,10 +3868,10 @@ function xaAirRtW1dSimdPart04() {
               [sym("set!"), sym("y"), [sym("ptr+"), sym("y"), 8n]],
               [sym("set!"), sym("k"), [sym("-"), sym("k"), 1n]]
             ],
-            [sym("ret")]
+            [sym("ret"), sym("res")]
           ]
         ],
-        [sym("portable"), [sym("ret")]]
+        [sym("portable"), [sym("ret"), sym("res")]]
       ]
     ],
     [
@@ -3908,10 +3882,11 @@ function xaAirRtW1dSimdPart04() {
         [sym("px"), sym("i64")],
         [sym("py"), sym("i64")],
         [sym("nu"), sym("i64")],
-        [sym("sc"), sym("f64")]
+        [sym("sc"), sym("f64")],
+        [sym("res"), sym("val")]
       ],
       sym("->"),
-      null,
+      [sym("val")],
       [sym("attrs"), sym("noguard")],
       [
         sym("impl"),
@@ -3960,10 +3935,10 @@ function xaAirRtW1dSimdPart04() {
                 ]
               ]
             ],
-            [sym("ret")]
+            [sym("ret"), sym("res")]
           ]
         ],
-        [sym("portable"), [sym("ret")]]
+        [sym("portable"), [sym("ret"), sym("res")]]
       ]
     ]
   ];

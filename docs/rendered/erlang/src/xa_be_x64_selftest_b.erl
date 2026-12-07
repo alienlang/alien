@@ -2185,7 +2185,15 @@ xa_be_x64_nhr_harden_selftest() ->
     FnMap = xa_be_x64_st_nhr_fn("nhr_map", [xa_be_x64_st_nhr_ins('call.rt', "rt_b_map_get")]),
     FnAr = xa_be_x64_st_nhr_fn("nhr_ar", [xa_be_x64_st_nhr_ins('l.arena.enter', nil)]),
     FnBadcall = xa_be_x64_st_nhr_fn("nhr_badcall", [xa_be_x64_st_nhr_ins(call, "nhr_eq")]),
-    M = xa_be_x64_compute_nhr_fns([FnPure, FnOkcall, FnSbuf, FnEq, FnMap, FnAr, FnBadcall]),
+    FnDot = xa_be_x64_st_nhr_fn(
+        "nhr_dot",
+        [
+            xa_be_x64_st_nhr_ins('call.rt', "rt_b_f64_vec_dot_u"),
+            xa_be_x64_st_nhr_ins('call.rt', "rt_b_f64_vec_sum_u")
+        ]
+    ),
+    FnAxpy = xa_be_x64_st_nhr_fn("nhr_axpy", [xa_be_x64_st_nhr_ins('call.rt', "rt_fbip_f64_vec_axpy_u")]),
+    M = xa_be_x64_compute_nhr_fns([FnPure, FnOkcall, FnSbuf, FnEq, FnMap, FnAr, FnBadcall, FnDot, FnAxpy]),
     case (al_truthy(M) andalso
         maps:is_key("nhr_pure", M) andalso
         maps:is_key("nhr_okcall", M) andalso
@@ -2193,7 +2201,9 @@ xa_be_x64_nhr_harden_selftest() ->
         (not maps:is_key("nhr_eq", M)) andalso
         (not maps:is_key("nhr_map", M)) andalso
         (not maps:is_key("nhr_ar", M)) andalso
-        (not maps:is_key("nhr_badcall", M))) of
+        (not maps:is_key("nhr_badcall", M)) andalso
+        maps:is_key("nhr_dot", M) andalso
+        (not maps:is_key("nhr_axpy", M))) of
         true -> true;
         false -> error("x64 selftest: no-heap-regs hardening regression")
     end.

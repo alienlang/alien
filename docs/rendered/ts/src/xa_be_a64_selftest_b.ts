@@ -3140,17 +3140,28 @@ function xaBeA64SelftestR4PerfCodegenChecks(lmod: unknown, cmod0: unknown, fmap:
                                                                                                                                           ? (
                                                                                                                                             al_truthy(xaBeA64RtNogcP("rt_ffi_read_leb128_to"))
                                                                                                                                               ? (
-                                                                                                                                                al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_int")))) &&
-                                                                                                                                                (
-                                                                                                                                                  al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_f64_to_int")))) &&
-                                                                                                                                                  (
-                                                                                                                                                    al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_string_to_number")))) &&
-                                                                                                                                                    (
-                                                                                                                                                      al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_string_ref")))) &&
-                                                                                                                                                      al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_elt"))))
-                                                                                                                                                    )
+                                                                                                                                                al_truthy(xaBeA64RtNogcP("rt_b_f64_vec_dot_u"))
+                                                                                                                                                  ? (
+                                                                                                                                                    al_truthy(xaBeA64RtNogcP("rt_b_f64_vec_sum_u"))
+                                                                                                                                                      ? (
+                                                                                                                                                        al_bool((!al_truthy(xaBeA64RtNogcP("rt_fbip_f64_vec_axpy_u")))) &&
+                                                                                                                                                        (
+                                                                                                                                                          al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_int")))) &&
+                                                                                                                                                          (
+                                                                                                                                                            al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_f64_to_int")))) &&
+                                                                                                                                                            (
+                                                                                                                                                              al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_string_to_number")))) &&
+                                                                                                                                                              (
+                                                                                                                                                                al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_string_ref")))) &&
+                                                                                                                                                                al_bool((!al_truthy(xaBeA64RtNogcP("rt_b_elt"))))
+                                                                                                                                                              )
+                                                                                                                                                            )
+                                                                                                                                                          )
+                                                                                                                                                        )
+                                                                                                                                                      )
+                                                                                                                                                      : null
                                                                                                                                                   )
-                                                                                                                                                )
+                                                                                                                                                  : null
                                                                                                                                               )
                                                                                                                                               : null
                                                                                                                                           )

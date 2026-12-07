@@ -2363,7 +2363,12 @@ def xa_be_x64_nhr_harden_selftest():
     fn_map = xa_be_x64_st_nhr_fn("nhr_map", [xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_b_map_get")])
     fn_ar = xa_be_x64_st_nhr_fn("nhr_ar", [xa_be_x64_st_nhr_ins(sym("l.arena.enter"), None)])
     fn_badcall = xa_be_x64_st_nhr_fn("nhr_badcall", [xa_be_x64_st_nhr_ins(sym("call"), "nhr_eq")])
-    m = xa_be_x64_compute_nhr_fns([fn_pure, fn_okcall, fn_sbuf, fn_eq, fn_map, fn_ar, fn_badcall])
+    fn_dot = xa_be_x64_st_nhr_fn("nhr_dot", [
+        xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_b_f64_vec_dot_u"),
+        xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_b_f64_vec_sum_u")
+    ])
+    fn_axpy = xa_be_x64_st_nhr_fn("nhr_axpy", [xa_be_x64_st_nhr_ins(sym("call.rt"), "rt_fbip_f64_vec_axpy_u")])
+    m = xa_be_x64_compute_nhr_fns([fn_pure, fn_okcall, fn_sbuf, fn_eq, fn_map, fn_ar, fn_badcall, fn_dot, fn_axpy])
     if (al_truthy(m) and
         ("nhr_pure" in m) and
         ("nhr_okcall" in m) and
@@ -2371,7 +2376,9 @@ def xa_be_x64_nhr_harden_selftest():
         (not ("nhr_eq" in m)) and
         (not ("nhr_map" in m)) and
         (not ("nhr_ar" in m)) and
-        (not ("nhr_badcall" in m))):
+        (not ("nhr_badcall" in m)) and
+        ("nhr_dot" in m) and
+        (not ("nhr_axpy" in m))):
         return True
     else:
         raise RuntimeError("x64 selftest: no-heap-regs hardening regression")

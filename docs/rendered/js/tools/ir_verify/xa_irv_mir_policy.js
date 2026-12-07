@@ -1419,7 +1419,8 @@ function xavAmirRtArityBLo(nm, c5) {
         al_equal(nm, "rt_b_f32_vec_from_list") ||
         al_equal(nm, "rt_b_f32_vec_len") ||
         al_equal(nm, "rt_b_f32_vec_sum") ||
-        al_equal(nm, "rt_b_f64_to_bits"))) {
+        al_equal(nm, "rt_b_f64_to_bits") ||
+        al_equal(nm, "rt_b_f64_vec_scale_u"))) {
         return 1n;
       } else if ((al_equal(nm, "rt_b_f64_vec_axpy") ||
         al_equal(nm, "rt_b_f64_vec_set") ||
