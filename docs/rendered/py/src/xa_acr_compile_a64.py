@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 68 fns, 0 structs | 12 effectful]
+# [Alien pure view (python) | 69 fns, 0 structs | 13 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -618,24 +618,20 @@ def xa_acr_a64_cfg_resolve(raw_vec, i, nb, lbl_map, jtbl_map, fn_name, ic_acc, s
                 (cons([tail(hit)], None) if (not (hit is None)) else (cons(None, None) if al_truthy(xa_acr_a64_known_trap_p(targ)) else cons(None, targ)))
         )(xa_sb_get(targ, lbl_map)) if al_eq(tkind, sym("jmp")) else ((
             lambda jhit:
-                (
-                    (
-                        lambda ts:
-                            (raise_err(("acr-cfg-a64: empty jump table in " + fn_name)) if (ts is None) else cons(ts, None))
-                    )(xa_acr_a64_resolve_jtbl_lbls(tail(jhit), lbl_map, fn_name, None, None))
-                    if (not (jhit is None))
-                    else (
-                        lambda t1:
-                            (
-                                lambda ts:
-                                    (
-                                        raise_err(("acr-cfg-a64: unresolved jump table in " + fn_name))
-                                        if (ts is None)
-                                        else cons(ts, None)
-                                    )
-                            )((xa_acr_a64_all_jtbl_targets(raw_vec, 0, nb, None) if (t1 is None) else t1))
-                    )(xa_acr_a64_scan_local_jtbl(raw_vec, al_wrap((i + 1)), nb, None))
-                )
+                ((
+                    lambda ts:
+                        (raise_err(("acr-cfg-a64: empty jump table in " + fn_name)) if (ts is None) else cons(ts, None))
+                )(xa_acr_a64_resolve_jtbl_lbls(tail(jhit), lbl_map, fn_name, None, None)) if (not (jhit is None)) else (raise_err(xa_cat4("acr-cfg-a64: jump table ", str(targ), " missing from .data metadata in ", fn_name)) if (not (jtbl_map is None)) else (
+                    lambda t1:
+                        (
+                            lambda ts:
+                                (
+                                    raise_err(("acr-cfg-a64: unresolved jump table in " + fn_name))
+                                    if (ts is None)
+                                    else cons(ts, None)
+                                )
+                        )((xa_acr_a64_all_jtbl_targets(raw_vec, 0, nb, None) if (t1 is None) else t1))
+                )(xa_acr_a64_scan_local_jtbl(raw_vec, al_wrap((i + 1)), nb, None))))
         )((None if (jtbl_map is None) else xa_sb_get(targ, jtbl_map))) if al_eq(tkind, sym("jtbl")) else (cons(None, "indirect:br") if al_eq(tkind, sym("br-ind")) else raise_err(("acr-cfg-a64: unexpected terminator in " + fn_name)))))))))
         return xa_acr_a64_cfg_resolve(raw_vec, al_wrap((i + 1)), nb, lbl_map, jtbl_map, fn_name, cons(icnt, ic_acc), cons(head(res), sc_acc), cons(tail(res), ex_acc))
 
@@ -1114,6 +1110,19 @@ def xa_acr_a64_st_expect_cfg_err(label, fn_name, ir):
     else:
         return True
 
+# Like xa-acr-a64-st-expect-cfg-err, verifying with the exact jump-table map jm and requiring an acr-cfg-a64 reject
+# whose message contains needle.
+# local
+# !caps: !try
+def xa_acr_a64_st_expect_cfg_err_jt(label, fn_name, ir, jm, needle):
+    r = xa_try((lambda : xa_acr_verify_post_ra_cfg_a64_opts(fn_name, ir, jm)))
+    if (al_eq(al_at(r, 0), sym("err")) and
+        al_truthy(xa_acr_a64_starts_with_p(al_at(r, 1), "acr-cfg-a64:")) and
+        (string_find(al_at(r, 1), needle, 0) >= 0)):
+        return True
+    else:
+        raise RuntimeError(("acr-a64-selftest: expected CFG reject containing \"" + needle + "\" for " + label + ": " + format_sexp(r)))
+
 # Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
 # local
 def xa_acr_a64_lower_and_verify_opt(man, opt_data, opt_rforms, merged_sigs, td):
@@ -1555,6 +1564,20 @@ def xa_acr_a64_st_cfg_cases():
         [sym("lbl"), 90000002],
         [sym("b"), "other_fn"]
     ])
+    m5_ir = [
+        [sym("lbl"), "f_jt_missing"],
+        [sym("bl"), "rt_acr_poll"],
+        [sym("lbl"), ".Ldisp"],
+        [sym("adr-lbl"), 16, "xjtbl_9"],
+        [sym("ldr-rx"), 16, 16, 0, 1],
+        [sym("br"), 16],
+        [sym("lbl"), "xjta_1"],
+        [sym("ret")],
+        [sym("lbl"), "xjtb_2"],
+        [sym("b"), ".Ldisp"]
+    ]
+    _m5 = xa_acr_a64_st_expect_cfg_err_jt("jtbl-missing-table", "f_jt_missing", m5_ir, xa_sb_put("xjtbl_1", ["xjtb_2"], {}), "missing from .data metadata")
+    _m5e = xa_acr_a64_st_expect_cfg_err_jt("jtbl-missing-table-empty-map", "f_jt_missing", m5_ir, {}, "missing from .data metadata")
     dt_ok = xa_acr_verify_post_ra_cfg_a64("f_dead_tramp", [
         [sym("lbl"), "f_dead_tramp"],
         [sym("bl"), "rt_acr_poll"],
