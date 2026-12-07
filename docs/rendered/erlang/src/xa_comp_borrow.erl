@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 80 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 81 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_bor_head_p/1, xa_bor_type_p/1, xa_bor_tail/1, xa_bor_erase/1, xa_bor_to_bang/1, xa_bor_valid_bang_p/1, xa_bor_base/1, xa_bor_pos_msg/0, xa_bor_chk_not_here/1, xa_bor_chk_lambda_param/1, xa_bor_slot_p/1, xa_bor_mk_slot/1, xa_bor_param_slot/1, xa_bor_any_p/1, xa_bor_mask/3, xa_bor_mask_merge/5, xa_bor_env_pu/3, xa_bor_val_p/1, xa_bor_err/2, xa_bor_err_slot/3, xa_bor_read/5, xa_bor_alias_slot/1, xa_bor_bind_alias_list/6, xa_bor_store_ctor_p/1, xa_bor_call_arg/4, xa_bor_collect_lent/4, xa_bor_cast_binder/1, xa_bor_build_ext/5, xa_bor_drop/2, xa_bor_tv/1, xa_bor_tree_has_loop/1, xa_bor_chk_trait_sig/4, xa_bor_chk_type_name/1, xa_bor_uniq_only/1, xa_bor_uniq_only_loop/2, xa_bor_collect_bexp/3, xa_bor_collect_bchk/3, xa_bor_mod_bchk/1, xa_bor_emit_lines/3, xa_bor_fmt_xao/3, xa_bor_record_xb/3, xa_bor_cap60/3, xa_bor_chk_trait_rec/3, xa_bor_exp_param_tys/3, xa_bor_utbl_bmask/2, xa_bor_cmod_with_ext/1, xa_borp_thunk_p/1, xa_borp_thunks_p/1, xa_borp_shape_p/1, xa_borp_thunk_bodies/2, xa_borp_in_branch_p/1, xa_borp_err/3, xa_borp_eval/6, xa_borp_chk_result/3, xa_borp_uid_name/3, xa_borp_outer_dead/7, xa_borp_cont/6, xa_borp_chk_setq/3, xa_borp_acr_push_all/3, xa_borp_acr_push_cond/3, xa_borp_acr_push_case/3, xa_borp_acr_set_syms/3, xa_borp_acr_shadow_bnds/2, xa_borp_acr_push_rhss/3, xa_borp_acr_last/1, xa_borp_acr_bor_cond/3, xa_borp_acr_bor_case/3, xa_borp_acr_bor_bnds/4, xa_borp_acr_bor_stk/1, xa_borp_acr_uniq_rhs_p/1, xa_borp_acr_rhs_tag/2, xa_borp_acr_bind_let/3, xa_borp_acr_push_letstar/5, xa_borp_acr_thunk_stk/2, xa_borp_acr_chk_thunks/3, xa_borp_acr_walk/2, xa_borp_acr_seed_params/3, xa_borp_acr_scan_funs/3, xa_borp_acr_scan/4, xa_borp_acr_reject/1]).
+-export([xa_bor_head_p/1, xa_bor_type_p/1, xa_bor_tail/1, xa_bor_erase/1, xa_bor_to_bang/1, xa_bor_valid_bang_p/1, xa_bor_base/1, xa_bor_pos_msg/0, xa_bor_chk_not_here/1, xa_bor_chk_lambda_param/1, xa_bor_slot_p/1, xa_bor_mk_slot/1, xa_bor_param_slot/1, xa_bor_any_p/1, xa_bor_mask/3, xa_bor_mask_merge/5, xa_bor_env_pu/3, xa_bor_val_p/1, xa_bor_err/2, xa_bor_err_slot/3, xa_bor_read/5, xa_bor_alias_slot/1, xa_bor_bind_alias_list/6, xa_bor_store_ctor_p/1, xa_bor_call_arg/4, xa_bor_collect_lent/4, xa_bor_cast_binder/1, xa_bor_build_ext/5, xa_bor_drop/2, xa_bor_tv/1, xa_bor_tree_has_loop/1, xa_bor_chk_trait_sig/4, xa_bor_chk_type_name/1, xa_bor_uniq_only/1, xa_bor_uniq_only_loop/2, xa_bor_collect_bexp/3, xa_bor_collect_bchk/3, xa_bor_mod_bchk/1, xa_bor_emit_lines/3, xa_bor_fmt_xao/3, xa_bor_record_xb/3, xa_bor_cap60/3, xa_bor_chk_trait_rec/3, xa_bor_exp_param_tys/3, xa_bor_utbl_bmask/2, xa_bor_cmod_with_ext/1, xa_borp_thunk_p/1, xa_borp_thunks_p/1, xa_borp_shape_p/1, xa_borp_thunk_bodies/2, xa_borp_in_branch_p/1, xa_borp_err/3, xa_borp_eval/6, xa_borp_chk_result/3, xa_borp_uid_name/3, xa_borp_outer_dead/7, xa_borp_cont/6, xa_borp_chk_setq/3, xa_borp_acr_push_all/3, xa_borp_acr_push_cond/3, xa_borp_acr_push_case/3, xa_borp_acr_set_syms/3, xa_borp_acr_shadow_bnds/2, xa_borp_acr_push_rhss/3, xa_borp_acr_last/1, xa_borp_acr_bor_cond/3, xa_borp_acr_bor_case/3, xa_borp_acr_bor_bnds/4, xa_borp_acr_bor_mvlet/3, xa_borp_acr_bor_stk/1, xa_borp_acr_uniq_rhs_p/1, xa_borp_acr_rhs_tag/2, xa_borp_acr_bind_let/3, xa_borp_acr_push_letstar/5, xa_borp_acr_thunk_stk/2, xa_borp_acr_chk_thunks/3, xa_borp_acr_walk/2, xa_borp_acr_seed_params/3, xa_borp_acr_scan_funs/3, xa_borp_acr_scan/4, xa_borp_acr_reject/1]).
 
 %% True for the exact borrow head names (lowercased). Matching is by whole name, never by prefix, so `&rest`,
 %% `&open` and other `&` markers are never mistaken for a borrow type.
@@ -970,7 +970,7 @@ xa_borp_acr_bor_case(Cls, Uenv, Stk) ->
             )
     end.
 
-%% Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for direct `'bor` aliases).
+%% Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for borrowed aliases).
 xa_borp_acr_bor_bnds(Bnds, BaseUenv, CurUenv, StarP) ->
     case (not (is_list(Bnds) andalso Bnds =/= [])) of
         true -> CurUenv;
@@ -985,7 +985,11 @@ xa_borp_acr_bor_bnds(Bnds, BaseUenv, CurUenv, StarP) ->
                         true -> CurUenv;
                         false -> BaseUenv
                     end,
-                    Isb = (is_atom(Rhs) andalso (xa_sb_get_val(al_str(Rhs), Lu) =:= 'bor')),
+                    Isb = case (not (Lu =:= nil orelse Lu =:= [])) of
+                        true ->
+                            xa_borp_acr_bor_stk([al_cons(Rhs, Lu)]);
+                        false -> nil
+                    end,
                     xa_borp_acr_bor_bnds(
                         al_cdr(Bnds),
                         BaseUenv,
@@ -1001,6 +1005,22 @@ xa_borp_acr_bor_bnds(Bnds, BaseUenv, CurUenv, StarP) ->
                     )
             end
     end.
+
+%% Updates `uenv` for an `mv-let` inside borrow-alias propagation (propagating `'bor` when the producer can return a borrow).
+xa_borp_acr_bor_mvlet(Vars, Prod, Uenv) ->
+    Isb = case (not (Uenv =:= nil orelse Uenv =:= [])) of
+        true ->
+            xa_borp_acr_bor_stk([al_cons(Prod, Uenv)]);
+        false -> nil
+    end,
+    xa_borp_acr_set_syms(
+        xa_pure_param_names(Vars, nil),
+        case al_truthy(Isb) of
+            true -> 'bor';
+            false -> nil
+        end,
+        Uenv
+    ).
 
 %% Explicit-stack predicate: true when `expr` can evaluate to a borrowed alias of a `'bor` variable in `uenv`.
 xa_borp_acr_bor_stk(Stk) ->
@@ -1059,25 +1079,33 @@ xa_borp_acr_bor_stk(Stk) ->
                                                         false -> Rem
                                                     end
                                                 );
-                                                false -> case ((Hn =:= "and") orelse (Hn =:= "or")) of
-                                                    true -> xa_borp_acr_bor_stk(xa_borp_acr_push_all(Args, Uenv, Rem));
-                                                    false -> case ((Hn =:= "let") orelse (Hn =:= "let*")) of
-                                                        true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                                            true ->
-                                                                U2 = xa_borp_acr_bor_bnds(al_car(Args), Uenv, Uenv, (Hn =:= "let*")),
-                                                                xa_borp_acr_bor_stk(al_cons(al_cons(xa_borp_acr_last(al_cdr(Args)), U2), Rem));
-                                                            false -> xa_borp_acr_bor_stk(Rem)
-                                                        end;
-                                                        false -> case (Hn =:= "mv-let") of
-                                                            true -> case ((is_list(Args) andalso Args =/= []) andalso
-                                                                al_pairp(al_cdr(Args)) andalso
-                                                                al_pairp(al_cdr(al_cdr(Args)))) of
+                                                false -> case (Hn =:= "and") of
+                                                    true -> xa_borp_acr_bor_stk(
+                                                        case (is_list(Args) andalso Args =/= []) of
+                                                            true -> al_cons(al_cons(xa_borp_acr_last(Args), Uenv), Rem);
+                                                            false -> Rem
+                                                        end
+                                                    );
+                                                    false -> case (Hn =:= "or") of
+                                                        true -> xa_borp_acr_bor_stk(xa_borp_acr_push_all(Args, Uenv, Rem));
+                                                        false -> case ((Hn =:= "let") orelse (Hn =:= "let*")) of
+                                                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
                                                                 true ->
-                                                                    U2_1 = xa_borp_acr_set_syms(xa_pure_param_names(al_car(Args), nil), nil, Uenv),
-                                                                    xa_borp_acr_bor_stk(al_cons(al_cons(xa_borp_acr_last(al_cdr(al_cdr(Args))), U2_1), Rem));
+                                                                    U2 = xa_borp_acr_bor_bnds(al_car(Args), Uenv, Uenv, (Hn =:= "let*")),
+                                                                    xa_borp_acr_bor_stk(al_cons(al_cons(xa_borp_acr_last(al_cdr(Args)), U2), Rem));
                                                                 false -> xa_borp_acr_bor_stk(Rem)
                                                             end;
-                                                            false -> xa_borp_acr_bor_stk(Rem)
+                                                            false -> case (Hn =:= "mv-let") of
+                                                                true -> case ((is_list(Args) andalso Args =/= []) andalso
+                                                                    al_pairp(al_cdr(Args)) andalso
+                                                                    al_pairp(al_cdr(al_cdr(Args)))) of
+                                                                    true ->
+                                                                        U2_1 = xa_borp_acr_bor_mvlet(al_car(Args), al_nth(1, Args), Uenv),
+                                                                        xa_borp_acr_bor_stk(al_cons(al_cons(xa_borp_acr_last(al_cdr(al_cdr(Args))), U2_1), Rem));
+                                                                    false -> xa_borp_acr_bor_stk(Rem)
+                                                                end;
+                                                                false -> xa_borp_acr_bor_stk(Rem)
+                                                            end
                                                         end
                                                     end
                                                 end

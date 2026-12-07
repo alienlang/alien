@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 80 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 81 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -943,7 +943,7 @@ export function xaBorpAcrBorCase(cls: unknown, uenv: unknown, stk: unknown): unk
   }
 }
 
-/** Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for direct `'bor` aliases). */
+/** Updates `uenv` for one `let` / `let*` binding in borrow-alias propagation (keeping `'bor` for borrowed aliases). */
 export function xaBorpAcrBorBnds(bnds: unknown, baseUenv: unknown, curUenv: unknown, starP: unknown): unknown {
   if ((!pairp(bnds))) {
     return curUenv;
@@ -955,10 +955,16 @@ export function xaBorpAcrBorBnds(bnds: unknown, baseUenv: unknown, curUenv: unkn
       const vn = al_str(xaMacBndVar(b));
       const rhs = nth(1n, b);
       const lu = (al_truthy(starP) ? curUenv : baseUenv);
-      const isb = (symbolp(rhs) && al_eq(xaSbGetVal(al_str(rhs), lu), sym("bor")));
+      const isb = ((!(lu === null)) ? xaBorpAcrBorStk([cons(rhs, lu)]) : null);
       return xaBorpAcrBorBnds(tail(bnds), baseUenv, xaSbPut(vn, (al_truthy(isb) ? sym("bor") : null), curUenv), starP);
     }
   }
+}
+
+/** Updates `uenv` for an `mv-let` inside borrow-alias propagation (propagating `'bor` when the producer can return a borrow). */
+export function xaBorpAcrBorMvlet(vars: unknown, prod: unknown, uenv: unknown): unknown {
+  const isb = ((!(uenv === null)) ? xaBorpAcrBorStk([cons(prod, uenv)]) : null);
+  return xaBorpAcrSetSyms(xaPureParamNames(vars, null), (al_truthy(isb) ? sym("bor") : null), uenv);
 }
 
 /** Explicit-stack predicate: true when `expr` can evaluate to a borrowed alias of a `'bor` variable in `uenv`. */
@@ -1003,7 +1009,9 @@ export function xaBorpAcrBorStk(stk: unknown): unknown {
         return xaBorpAcrBorStk(xaBorpAcrBorCond(args, uenv, rem));
       } else if (al_equal(hn, "case")) {
         return xaBorpAcrBorStk((pairp(args) ? xaBorpAcrBorCase(tail(args), uenv, rem) : rem));
-      } else if ((al_equal(hn, "and") || al_equal(hn, "or"))) {
+      } else if (al_equal(hn, "and")) {
+        return xaBorpAcrBorStk((pairp(args) ? cons(cons(xaBorpAcrLast(args), uenv), rem) : rem));
+      } else if (al_equal(hn, "or")) {
         return xaBorpAcrBorStk(xaBorpAcrPushAll(args, uenv, rem));
       } else if ((al_equal(hn, "let") || al_equal(hn, "let*"))) {
         if ((pairp(args) && pairp(tail(args)))) {
@@ -1014,7 +1022,7 @@ export function xaBorpAcrBorStk(stk: unknown): unknown {
         }
       } else if (al_equal(hn, "mv-let")) {
         if ((pairp(args) && pairp(tail(args)) && pairp(tail(tail(args))))) {
-          const u2 = xaBorpAcrSetSyms(xaPureParamNames(head(args), null), null, uenv);
+          const u2 = xaBorpAcrBorMvlet(head(args), nth(1n, args), uenv);
           return xaBorpAcrBorStk(cons(cons(xaBorpAcrLast(tail(tail(args))), u2), rem));
         } else {
           return xaBorpAcrBorStk(rem);
