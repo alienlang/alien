@@ -990,6 +990,7 @@ export function xavInstRwMasks(ins: unknown): unknown {
     case 62n:
     case 137n:
     case 138n:
+    case 207n:
     case 183n:
     {
       const b = xavBitm(xavI1(ins));
@@ -1749,6 +1750,7 @@ export function xavUpdateVkind(ins: readonly unknown[], prevIns: unknown, prevVk
     case 135n:
     case 137n:
     case 138n:
+    case 207n:
     case 139n:
     case 183n:
     {

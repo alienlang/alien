@@ -3870,7 +3870,58 @@ pub fn xa_air_opt_sroa_inl_rt_p(rt_name: Val, data_kinds: Val) -> Val {
             (!data_kinds.get(sym("rt-ok")).is_none()) &&
             (
                 (rt_name == "rt_val_to_raw_i64") ||
-                ((rt_name == "rt_i64_to_val") || (rt_name == "rt_b_vec_ref"))
+                (
+                    (rt_name == "rt_i64_to_val") ||
+                    (
+                        (rt_name == "rt_b_vec_ref") ||
+                        (
+                            (rt_name == "rt_b_f64") ||
+                            (
+                                (rt_name == "rt_b_f64_add") ||
+                                (
+                                    (rt_name == "rt_b_f64_sub") ||
+                                    (
+                                        (rt_name == "rt_b_f64_mul") ||
+                                        (
+                                            (rt_name == "rt_b_f64_div") ||
+                                            (
+                                                (rt_name == "rt_b_f64_lt") ||
+                                                (
+                                                    (rt_name == "rt_b_f64_gt") ||
+                                                    (
+                                                        (rt_name == "rt_b_f64_eq") ||
+                                                        (
+                                                            (rt_name == "rt_b_f64_sqrt") ||
+                                                            (
+                                                                (rt_name == "rt_b_f64_to_int") ||
+                                                                (
+                                                                    (rt_name == "rt_b_f64_to_bits") ||
+                                                                    (
+                                                                        (rt_name == "rt_b_bits_to_f64") ||
+                                                                        (
+                                                                            (rt_name == "rt_b_f64_vec_ref") ||
+                                                                            (
+                                                                                (rt_name == "rt_b_f32_vec_ref") ||
+                                                                                (
+                                                                                    (rt_name == "rt_b_i64_vec_ref") ||
+                                                                                    ((rt_name == "rt_b_i32_vec_ref") || (rt_name == "rt_b_u8_vec_ref"))
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
             )
         )
     )

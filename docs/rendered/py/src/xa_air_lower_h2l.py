@@ -1040,6 +1040,9 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             return "vec"
         elif (al_equal(rtn, "rt_b_f64_vec_ref") or
             al_equal(rtn, "rt_b_f32_vec_ref") or
+            al_equal(rtn, "rt_ffi_read_f64") or
+            al_equal(rtn, "rt_ffi_read_f32") or
+            al_equal(rtn, "rt_ffi_f64_dot_ptr") or
             (al_equal(rtn, "rt_b_at") and
                 al_num_eq(xa_list_len(args), 3) and
                 (al_truthy(xa_air_h2l_op_is_kind_p(nth(1, args), kind_map, "f64-vec")) or

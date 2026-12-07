@@ -2373,7 +2373,7 @@
           (let ((rg (nth 3 (xa-sb-get-val hn fn-sigs))))
             (and (pairp rg) (null (cdr rg)) (equal (car rg) "f64"))))
          (t (or (equal hn "f64+") (equal hn "f64-") (equal hn "f64*") (equal hn "f64/") (equal hn "f64sqrt")
-                (equal hn "f64") (equal hn "f64-vec-ref") (equal hn "f32-vec-ref") (equal hn "f64-vec-dot")
+                (equal hn "f64") (equal hn "f64-vec-ref") (equal hn "f32-vec-ref") (equal hn "f64-vec-dot") (equal hn "ffi-read-f64") (equal hn "ffi-read-f32") (equal hn "ffi-f64-dot-ptr")
                 (equal hn "f32-vec-dot") (equal hn "f32-vec-dot-at"))))))))
 
 ;; Push each form of a body: the last with context `ctx`, the others with 'none.
@@ -2496,7 +2496,7 @@
 ;; True for a 3-argument `f64-vec-set` / `f32-vec-set` builtin call, whose lane value H->L lowering stores unboxed
 ;; (the packed setter's cold path re-boxes it), so a raw `f64` parameter in that position needs no box.
 (def xa-air-l-rcc-fset-p (hn args fn-sigs)
-  (and (or (equal hn "f64-vec-set") (equal hn "f32-vec-set")) (not (xa-sb-has-p hn fn-sigs))
+  (and (or (equal hn "f64-vec-set") (equal hn "f32-vec-set") (equal hn "ffi-write-f64") (equal hn "ffi-write-f32")) (not (xa-sb-has-p hn fn-sigs))
        (pairp args) (pairp (cdr args)) (pairp (cdr (cdr args))) (null (cdr (cdr (cdr args))))))
 
 ;; Push the operands of a packed f64/f32 setter: the vector and index with context 'none, the lane value 'f64.

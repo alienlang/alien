@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 46 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 48 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -520,6 +520,73 @@ def xa_air_rt_w1n_swar8_binds(r, out):
                 sym("+"),
                 [sym("+"), [sym("shl"), sym("sw_w"), 8], [sym("*"), sym("sw_d"), -2559]],
                 3472328296227680304
+            ]
+        ]
+    ]
+
+# Alien-S expression for exact decimal digit count (`1..8`) of `x` (`0 <= x < 10^8`) in 3 comparisons.
+def xa_air_rt_w1n_dlen8(x):
+    return [
+        sym("if"),
+        [sym("u<"), x, 10000],
+        [
+            sym("if"),
+            [sym("u<"), x, 100],
+            [sym("if"), [sym("u<"), x, 10], 1, 2],
+            [sym("if"), [sym("u<"), x, 1000], 3, 4]
+        ],
+        [
+            sym("if"),
+            [sym("u<"), x, 1000000],
+            [sym("if"), [sym("u<"), x, 100000], 5, 6],
+            [sym("if"), [sym("u<"), x, 10000000], 7, 8]
+        ]
+    ]
+
+# Alien-S statement storing exact `d` (`1..8`) decimal digits of `x` (`0 <= x < 10^8`) at `dst[0..d)` via SWAR8.
+def xa_air_rt_w1n_put_d8(dst, x, d):
+    return [
+        sym("if"),
+        [sym("=="), d, 1],
+        [sym("store"), sym("i8"), dst, 0, [sym("trunc"), sym("i8"), [sym("+"), x, 48]]],
+        [
+            sym("let*"),
+            append(
+                xa_air_rt_w1n_swar8_binds(x, sym("sw_o")),
+                [[sym("sw_r"), sym("i64"), [sym("shr"), sym("sw_o"), [sym("shl"), [sym("-"), 8, d], 3]]]]
+            ),
+            [
+                sym("if"),
+                [sym("=="), d, 8],
+                [sym("store"), sym("i64"), dst, 0, sym("sw_r")],
+                [
+                    sym("if"),
+                    [sym("u>="), d, 4],
+                    [
+                        sym("let"),
+                        [[sym("sh4"), sym("i64"), [sym("shl"), [sym("-"), d, 4], 3]]],
+                        [sym("store"), sym("i32"), dst, 0, [sym("trunc"), sym("i32"), sym("sw_r")]],
+                        [
+                            sym("store"),
+                            sym("i32"),
+                            dst,
+                            [sym("-"), d, 4],
+                            [sym("trunc"), sym("i32"), [sym("shr"), sym("sw_r"), sym("sh4")]]
+                        ]
+                    ],
+                    [
+                        sym("let"),
+                        [[sym("sh2"), sym("i64"), [sym("shl"), [sym("-"), d, 2], 3]]],
+                        [sym("store"), sym("i16"), dst, 0, [sym("trunc"), sym("i16"), sym("sw_r")]],
+                        [
+                            sym("store"),
+                            sym("i16"),
+                            dst,
+                            [sym("-"), d, 2],
+                            [sym("trunc"), sym("i16"), [sym("shr"), sym("sw_r"), sym("sh2")]]
+                        ]
+                    ]
+                ]
             ]
         ]
     ]

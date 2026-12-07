@@ -2963,35 +2963,101 @@ xa_be_a64_sel_arm_kind(Op, LocMap, Vmap, Fr) ->
         end
     end.
 
-%% Emit an unrolled 16B (`ldp`/`stp`), 8B, 4B, 2B, 1B copy sequence for constant `l.memcpy` lengths <= 64 bytes.
+%% Emit a load-all-before-store copy for constant `l.memcpy` <= 32B (using only x0..x3/x16/x17 already clobbered by
+%% `l.memcpy` for cross-target overlap consistency), and unrolled 16B/8B/4B/2B/1B chunks for 33..64B.
 xa_be_a64_emit_memcpy_unroll(Off, Rem, St) ->
     case (Rem =< 0) of
         true -> St;
-        false -> case (Rem >= 16) of
-            true -> Q = al_div(Off, 8),
-            _Th1 = St,
-            _Th2 = xa_be_a64_emit(['ldp-off', 16, 17, 1, Q], _Th1),
-            _Th3 = xa_be_a64_emit(['stp-off', 16, 17, 0, Q], _Th2),
-            xa_be_a64_emit_memcpy_unroll(al_wrap((Off + 16)), al_wrap((Rem - 16)), _Th3);
-            false -> case (Rem >= 8) of
+        false -> case (Rem =:= 1) of
+            true -> _Th1 = St,
+            _Th2 = xa_be_a64_emit(['ldr-b', 16, 1, Off], _Th1),
+            xa_be_a64_emit(['str-b', 16, 0, Off], _Th2);
+            false -> case (Rem =:= 2) of
                 true -> _Th1_1 = St,
-                _Th2_1 = xa_be_a64_emit(['ldr-x', 16, 1, Off], _Th1_1),
-                _Th3_1 = xa_be_a64_emit(['str-x', 16, 0, Off], _Th2_1),
-                xa_be_a64_emit_memcpy_unroll(al_wrap((Off + 8)), al_wrap((Rem - 8)), _Th3_1);
-                false -> case (Rem >= 4) of
+                _Th2_1 = xa_be_a64_emit(['ldur-h', 16, 1, Off], _Th1_1),
+                xa_be_a64_emit(['stur-h', 16, 0, Off], _Th2_1);
+                false -> case (Rem =:= 3) of
                     true -> _Th1_2 = St,
-                    _Th2_2 = xa_be_a64_emit(['ldr-w', 16, 1, Off], _Th1_2),
-                    _Th3_2 = xa_be_a64_emit(['str-w', 16, 0, Off], _Th2_2),
-                    xa_be_a64_emit_memcpy_unroll(al_wrap((Off + 4)), al_wrap((Rem - 4)), _Th3_2);
-                    false -> case (Rem >= 2) of
+                    _Th2_2 = xa_be_a64_emit(['ldur-h', 16, 1, Off], _Th1_2),
+                    _Th3 = xa_be_a64_emit(['ldur-b', 17, 1, al_wrap((Off + 2))], _Th2_2),
+                    _Th4 = xa_be_a64_emit(['stur-h', 16, 0, Off], _Th3),
+                    xa_be_a64_emit(['stur-b', 17, 0, al_wrap((Off + 2))], _Th4);
+                    false -> case (Rem =:= 4) of
                         true -> _Th1_3 = St,
-                        _Th2_3 = xa_be_a64_emit(['ldr-h', 16, 1, Off], _Th1_3),
-                        _Th3_3 = xa_be_a64_emit(['str-h', 16, 0, Off], _Th2_3),
-                        xa_be_a64_emit_memcpy_unroll(al_wrap((Off + 2)), al_wrap((Rem - 2)), _Th3_3);
-                        false -> _Th1_4 = St,
-                        _Th2_4 = xa_be_a64_emit(['ldr-b', 16, 1, Off], _Th1_4),
-                        _Th3_4 = xa_be_a64_emit(['str-b', 16, 0, Off], _Th2_4),
-                        xa_be_a64_emit_memcpy_unroll(al_wrap((Off + 1)), al_wrap((Rem - 1)), _Th3_4)
+                        _Th2_3 = xa_be_a64_emit(['ldur-w', 16, 1, Off], _Th1_3),
+                        xa_be_a64_emit(['stur-w', 16, 0, Off], _Th2_3);
+                        false -> case (Rem =< 7) of
+                            true -> T4 = al_wrap((Off + al_wrap((Rem - 4)))),
+                            _Th1_4 = St,
+                            _Th2_4 = xa_be_a64_emit(['ldur-w', 16, 1, Off], _Th1_4),
+                            _Th3_1 = xa_be_a64_emit(['ldur-w', 17, 1, T4], _Th2_4),
+                            _Th4_1 = xa_be_a64_emit(['stur-w', 16, 0, Off], _Th3_1),
+                            xa_be_a64_emit(['stur-w', 17, 0, T4], _Th4_1);
+                            false -> case (Rem =:= 8) of
+                                true -> _Th1_5 = St,
+                                _Th2_5 = xa_be_a64_emit(['ldr-x', 16, 1, Off], _Th1_5),
+                                xa_be_a64_emit(['str-x', 16, 0, Off], _Th2_5);
+                                false -> case (Rem =< 15) of
+                                    true -> T8 = al_wrap((Off + al_wrap((Rem - 8)))),
+                                    _Th1_6 = St,
+                                    _Th2_6 = xa_be_a64_emit(['ldur-x', 16, 1, Off], _Th1_6),
+                                    _Th3_2 = xa_be_a64_emit(['ldur-x', 17, 1, T8], _Th2_6),
+                                    _Th4_2 = xa_be_a64_emit(['stur-x', 16, 0, Off], _Th3_2),
+                                    xa_be_a64_emit(['stur-x', 17, 0, T8], _Th4_2);
+                                    false -> case (Rem =:= 16) of
+                                        true -> Q = al_div(Off, 8),
+                                        _Th1_7 = St,
+                                        _Th2_7 = xa_be_a64_emit(['ldp-off', 16, 17, 1, Q], _Th1_7),
+                                        xa_be_a64_emit(['stp-off', 16, 17, 0, Q], _Th2_7);
+                                        false -> case (Rem =< 24) of
+                                            true -> Q_1 = al_div(Off, 8),
+                                            T8_1 = al_wrap((Off + al_wrap((Rem - 8)))),
+                                            _Th1_8 = St,
+                                            _Th2_8 = xa_be_a64_emit(['ldp-off', 16, 17, 1, Q_1], _Th1_8),
+                                            _Th3_3 = xa_be_a64_emit(
+                                                case (Rem =:= 24) of
+                                                    true -> ['ldr-x', 2, 1, T8_1];
+                                                    false -> ['ldur-x', 2, 1, T8_1]
+                                                end,
+                                                _Th2_8
+                                            ),
+                                            _Th4_3 = xa_be_a64_emit(['stp-off', 16, 17, 0, Q_1], _Th3_3),
+                                            xa_be_a64_emit(
+                                                case (Rem =:= 24) of
+                                                    true -> ['str-x', 2, 0, T8_1];
+                                                    false -> ['stur-x', 2, 0, T8_1]
+                                                end,
+                                                _Th4_3
+                                            );
+                                            false -> case (Rem =:= 32) of
+                                                true -> Q_2 = al_div(Off, 8),
+                                                _Th1_9 = St,
+                                                _Th2_9 = xa_be_a64_emit(['ldp-off', 16, 17, 1, Q_2], _Th1_9),
+                                                _Th3_4 = xa_be_a64_emit(['ldp-off', 2, 3, 1, al_wrap((Q_2 + 2))], _Th2_9),
+                                                _Th4_4 = xa_be_a64_emit(['stp-off', 16, 17, 0, Q_2], _Th3_4),
+                                                xa_be_a64_emit(['stp-off', 2, 3, 0, al_wrap((Q_2 + 2))], _Th4_4);
+                                                false -> case (Rem =< 31) of
+                                                    true -> Q_3 = al_div(Off, 8),
+                                                    T8_2 = al_wrap((Off + al_wrap((Rem - 8)))),
+                                                    _Th1_10 = St,
+                                                    _Th2_10 = xa_be_a64_emit(['ldp-off', 16, 17, 1, Q_3], _Th1_10),
+                                                    _Th3_5 = xa_be_a64_emit(['ldr-x', 2, 1, al_wrap((Off + 16))], _Th2_10),
+                                                    _Th4_5 = xa_be_a64_emit(['ldur-x', 3, 1, T8_2], _Th3_5),
+                                                    _Th5 = xa_be_a64_emit(['stp-off', 16, 17, 0, Q_3], _Th4_5),
+                                                    _Th6 = xa_be_a64_emit(['str-x', 2, 0, al_wrap((Off + 16))], _Th5),
+                                                    xa_be_a64_emit(['stur-x', 3, 0, T8_2], _Th6);
+                                                    false -> Q_4 = al_div(Off, 8),
+                                                    _Th1_11 = St,
+                                                    _Th2_11 = xa_be_a64_emit(['ldp-off', 16, 17, 1, Q_4], _Th1_11),
+                                                    _Th3_6 = xa_be_a64_emit(['stp-off', 16, 17, 0, Q_4], _Th2_11),
+                                                    xa_be_a64_emit_memcpy_unroll(al_wrap((Off + 16)), al_wrap((Rem - 16)), _Th3_6)
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
                     end
                 end
             end
