@@ -647,10 +647,14 @@
 ;; Effect substitution of the inherited stubs of a concrete impl: each effect parameter of the trait's meta2 `:eff`
 ;; slot `s` bound to the impl's effect argument (pure when omitted), or nil for a trait without effect parameters.
 (def xa-trxu-xinh-sigma (f s)
-  (let ((eps (if (pairp s) (nth 1 s) nil)))
-    (if (pairp eps)
-      (xa-tref-mk-sigma eps (xa-tref-pad (xa-tref-meta-sets (xa-tref-impl-effargs f) nil) (xa-list-len eps) nil) nil)
-      nil)))
+  (xa-trxu-impl-sigma f (if (pairp s) (nth 1 s) nil)))
+
+;; Effect substitution of a concrete impl `f` of a trait with the effect parameters `eps` (`"!e"` strings in header
+;; order), read from the impl form alone: the substitution `xa-tref-impl-eff` builds in Pass A, nil without any.
+(def xa-trxu-impl-sigma (f eps)
+  (if (pairp eps)
+    (xa-tref-mk-sigma eps (xa-tref-pad (xa-tref-meta-sets (xa-tref-impl-effargs f) nil) (xa-list-len eps) nil) nil)
+    nil))
 
 ;; One stub per published default method the impl does not define.
 (def xa-trxu-xinh-loop (ms dms have tlow comp env bm sg acc)
@@ -663,18 +667,21 @@
           (cons (xa-trxu-xinh-stub (car ms) (sym (xa-tr-impl-name-c tlow comp nm)) env bm sg) acc))))))
 
 ;; Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`,
-;; its effects instantiated at the impl's effect arguments (`sg`).
+;; the trait's effect parameters instantiated at the impl's effect arguments (`sg`) in its clause and in its parameter
+;; and return types (a callback's `fn` effects, a `dyn` effect argument), as `xa-tref-sigma-recs` instantiates the
+;; helper the impl's unit compiles.
 (def xa-trxu-xinh-stub (mt nm env bm sg)
-  (let* ((ps (xa-trxu-stub-params (nth 1 mt) env bm nil))
+  (let* ((ps (xa-trxu-stub-params (nth 1 mt) env bm sg nil))
          (cap (xa-tr-default-caps (if (null sg) (nth 3 mt) (xa-tref-norm (nth 3 mt) sg))))
          (tail (if (null cap) (list nil) (list cap nil))))
-    (cons 'def (cons nm (cons ps (cons '-> (cons (xa-trxu-subst (nth 2 mt) env bm) tail)))))))
+    (cons 'def (cons nm (cons ps (cons '-> (cons (xa-tref-subst (xa-trxu-subst (nth 2 mt) env bm) sg) tail)))))))
 
 ;; Typed parameters `((x T) ...)` of a stub.
-(def xa-trxu-stub-params (ps env bm acc)
+(def xa-trxu-stub-params (ps env bm sg acc)
   (if (null (pairp ps))
     (reverse acc)
-    (xa-trxu-stub-params (cdr ps) env bm (cons (list (sym (nth 0 (car ps))) (xa-trxu-subst (nth 1 (car ps)) env bm)) acc))))
+    (xa-trxu-stub-params (cdr ps) env bm sg
+      (cons (list (sym (nth 0 (car ps))) (xa-tref-subst (xa-trxu-subst (nth 1 (car ps)) env bm) sg)) acc))))
 
 ;; Substitutes trait parameters (`env`) and associated type projections (`bm`, `(("<assoc>" T) ...)` matched by
 ;; base name) inside a published type expression.
