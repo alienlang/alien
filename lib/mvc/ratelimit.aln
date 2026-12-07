@@ -602,73 +602,14 @@
       ((fx>= (net/acr-monotonic-ns) dl-ns) nil)
       (t (recv-match ((:after 10) (await-gate-dead gate dl-ns))))))
 
-  ;; Non-blockingly drain stale MvcRateReply messages before issuing a pre-MVC rate-gate ticket.
-  (def- drain-stale-rate-reply () -> bool !actors
-    (recv-match
-      ((app/MvcRateBound _ _ _ _ _) (drain-stale-rate-reply))
-      ((app/MvcRateDenied _) (drain-stale-rate-reply))
-      ((app/MvcRateTell _ _ _ _ _ _) (drain-stale-rate-reply))
-      ((app/MvcRateUnavailable _) (drain-stale-rate-reply))
-      ((app/MvcRateStale _) (drain-stale-rate-reply))
-      ((:after 0) t)))
-
-  ;; Selectively await MvcRateBound or MvcRateDenied matching ref under backstop-ns.
-  (def- await-rate-bind ((gate (pid app/MvcRateMsg)) (ref i64) (backstop-ns i64)) -> (? app/MvcRateReply) (!io !actors)
-    (let* ((now (net/acr-monotonic-ns))
-           (dead (not (pid-alive-p gate)))
-           (slice (ext/mvc-rate-slice-ms now backstop-ns dead)))
-      (recv-match
-        ((app/MvcRateBound r b sc ct dl)
-         (if (fx= r ref) (app/MvcRateBound r b sc ct dl) (await-rate-bind gate ref backstop-ns)))
-        ((app/MvcRateDenied r)
-         (if (fx= r ref) (app/MvcRateDenied r) (await-rate-bind gate ref backstop-ns)))
-        ((app/MvcRateTell _ _ _ _ _ _) (await-rate-bind gate ref backstop-ns))
-        ((app/MvcRateUnavailable _) (await-rate-bind gate ref backstop-ns))
-        ((app/MvcRateStale _) (await-rate-bind gate ref backstop-ns))
-        ((:after slice) (if (or dead (fx>= now backstop-ns)) nil (await-rate-bind gate ref backstop-ns))))))
-
-  ;; Selectively await slot-ctl MvcRateTell/Unavailable/Stale matching bind-id b under backstop-ns.
-  (def- await-rate-ans ((ctl (pid app/MvcRateMsg)) (b i64) (backstop-ns i64)) -> (? wt/WebResp) (!io !actors)
-    (let* ((now (net/acr-monotonic-ns))
-           (dead (not (pid-alive-p ctl)))
-           (slice (ext/mvc-rate-slice-ms now backstop-ns dead)))
-      (recv-match
-        ((app/MvcRateTell b1 ok _l _rm _rs retry-s)
-         (if (fx= b1 b) (if ok nil (ext/ext-rate-429-resp retry-s)) (await-rate-ans ctl b backstop-ns)))
-        ((app/MvcRateUnavailable b1)
-         (if (fx= b1 b) (proxy/drain-503-resp) (await-rate-ans ctl b backstop-ns)))
-        ((app/MvcRateStale b1)
-         (if (fx= b1 b) (proxy/drain-503-resp) (await-rate-ans ctl b backstop-ns)))
-        ((app/MvcRateBound _ _ _ _ _) (await-rate-ans ctl b backstop-ns))
-        ((app/MvcRateDenied _) (await-rate-ans ctl b backstop-ns))
-        ((:after slice)
-         (if (or dead (fx>= now backstop-ns)) (proxy/drain-503-resp) (await-rate-ans ctl b backstop-ns))))))
-
   ;; Check one request against the shared bounded MVC rate gate (for pre-MVC hooks sharing MvcExtOpts.rate-gate).
   ;; Returns nil when admitted, 429 with Retry-After when rate-limited, or 503 fail-closed when the gate is unavailable.
+  ;; Delegates to app/mvc-rate-gate-call so dispatch and pre-MVC hooks share one single slot-gate caller protocol.
   (def mvc-rate-gate-check ((gate (pid app/MvcRateMsg)) (tproxy proxy/TrustedProxyCfg) (req wt/WebReq)
                             (env wt/ReqEnv) (bearer str) (uid i64)) -> (? wt/WebResp) (!io !actors !try)
-    (let* ((ten (wt/reqenv-tenant env))
-           (peer (wt/webreq-peer-addr req))
-           (info (proxy/proxy-extract-client req tproxy))
-           (cip (proxy/clientinfo-client-ip info))
-           (ctrust (proxy/clientinfo-trusted-p info))
-           (path (wt/webreq-path req)))
-      (if (or (not (ext/rate-call-fields-ok-p ten peer cip bearer path)) (not (pid-alive-p gate)))
-        (proxy/drain-503-resp)
-        (let* ((_dr (drain-stale-rate-reply))
-               (t0 (net/acr-monotonic-ns))
-               (backstop (fx+ t0 500000000))
-               ((me (pid app/MvcRateReply)) (self)))
-          (if (not (safe-send gate (app/MvcRateAsk t0 backstop me)))
-            (proxy/drain-503-resp)
-            (match (await-rate-bind gate t0 backstop)
-              ((app/MvcRateBound _ b sc ct d-clamped)
-               (if (or (fx>= (net/acr-monotonic-ns) d-clamped)
-                       (not (safe-send sc (app/MvcRateCall b me ten peer cip ctrust bearer uid 'none path))))
-                 (proxy/drain-503-resp)
-                 (await-rate-ans ct b backstop)))
-              (_ (proxy/drain-503-resp))))))))
+    (let ((info (proxy/proxy-extract-client req tproxy)))
+      (app/mvc-rate-gate-call gate (wt/reqenv-tenant env) (wt/webreq-peer-addr req)
+        (proxy/clientinfo-client-ip info) (proxy/clientinfo-trusted-p info) bearer uid 'none (wt/webreq-path req))))
 
   ;; Force-kill shard idx for fault-injection testing.
   (def mvc-rate-test-kill-shard! ((h MvcRateGateHandle) (idx i64)) -> bool !actors
