@@ -97,8 +97,8 @@
 
 ;; Render the wasm32 section of results_lite_sizes_w12.json, including optional sql.js when found.
 (def- render-wasm-section ((lite (pair i64 i64)) (full (pair i64 i64)) (sqljs-path str)) -> str (!exec)
-  (let* ((lite-extra ",\n      \"imports\": [\"result\", \"exp.db.types\", \"exp.db.store\"]")
-         (full-extra ",\n      \"imports\": [\"result\", \"exp.db.types\", \"exp.db.store\", \"exp.db.vector\", \"exp.db.fts\"]")
+  (let* ((lite-extra ",\n      \"imports\": [\"result\", \"exp.db.types\", \"exp.db.store\", \"exp.db.embed_wasm_accounts\", \"exp.db.btree\"]")
+         (full-extra ",\n      \"imports\": [\"result\", \"exp.db.types\", \"exp.db.store\", \"exp.db.embed_wasm_accounts\", \"exp.db.btree\", \"exp.db.vector\", \"exp.db.fts\"]")
          (sqljs-block (if (equal sqljs-path "")
                         ""
                         (let ((sq (measure-file sqljs-path)))
