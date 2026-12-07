@@ -1625,7 +1625,7 @@
                      (if (and (not (fx= (fxand need 4) 0)) (not (xav-amir-entry-edges-ok-p all-edges)))
                        (values nil in-states rem
                          (cat fn-name "@" (str (fx- e 1)) ": jump back to the entry of a function that reads r10 as its closure"
-                              " environment with an r10 that is not a guarded closure"))
+                              " environment with an r10 that is not a guarded closure (or is a static closure record)"))
                        (xav-amir-prop-edges all-edges in-states rem fn-name))
                      (if (null ok-p)
                        (values nil err-p)
@@ -1685,8 +1685,9 @@
 
 ;; Verify one AIR-lowered x86-64 MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])` that already
 ;; passed the module-wide Analysis 1 pre-pass (xav-amir-fn-bounds-err in xav-amir-compute-interproc). A function
-;; that reads r10 on entry with no verified producer of its environment (xav-env-ungrounded, rt-tbls slot 11) is
-;; rejected once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
+;; that reads r10 on entry with no verified producer of its environment (xav-env-ungrounded, rt-tbls slot 11 value t)
+;; or that materializes a refused static closure record (xav-sclo-roots, slot 11 value its diagnostic) is rejected
+;; once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
 ;; (xav-inst-needs-cfi-p) or a direct transfer into an r10-reading closure body (rt-tbls slot 10); any other function
 ;; runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults.
 (def xav-amir-verify-fn (fent (fn-entries xai-str-set) (rt-tbls list) (code-lbls xai-str-set))
@@ -1706,7 +1707,7 @@
              (need-ptr60 (nth 7 idx-res))
              (cd0 (if need-ptr60 72057594037927936 0))
              (cfi-p (or (not (null (nth 8 idx-res))) (has (xav-rt-tbl rt-tbls 10 (map)) fn-name)))
-             (root-p (has (xav-rt-tbl rt-tbls 11 (map)) fn-name))
+             (root-v (get-or (xav-rt-tbl rt-tbls 11 (map)) fn-name nil))
              (need (fxor (fxor (if (nth 6 idx-res) 1 0) (if cfi-p 2 0)) (if (xav-amir-env-reader-p fn-name rt-tbls) 4 0)))
              (in0 (put (map) 0 (if cfi-p
                                  (xav-amir-st-cfi (xav-amir-mk-st 0 0 0 4096 0 1515543125 0 nil 0 0 (map) (map) 0 cd0)
@@ -1729,12 +1730,14 @@
               (xav-amir-wl-loop (list 0) nb bmap imap llist l2b in0 fn-name meta-ngc rt-tbls code-lbls nil (map) (map) (map) 40000
                 (xav-amir-copy-eq n nb bmap imap llist l2b fn-name nil (map)) need (map))
               (if ok (values t "OK" n) (values nil msg n))))
-          (if (and vok root-p)
-            (values nil (cat fn-name ": root entrypoint reads r10 as its closure environment on entry, but no verified"
-                             " caller in this dump passes it one (no function that does not read r10 itself reaches it through"
-                             " direct transfers or entry addresses)")
-                    vn)
-            (values vok vmsg vn)))))))
+          (cond
+            ((or (not vok) (null root-v)) (values vok vmsg vn))
+            ((stringp root-v) (values nil (cat fn-name root-v) vn))
+            (t
+             (values nil (cat fn-name ": root entrypoint reads r10 as its closure environment on entry, but no verified"
+                              " caller in this dump passes it one (no function that does not read r10 itself reaches it"
+                              " through direct transfers or entry addresses)")
+                     vn))))))))
 
 ;; Record the jump-table metadata names of `jtbls` (function `fname`) in `owners`: (values owners err), err the first
 ;; table name already defined by any function.

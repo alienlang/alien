@@ -3554,7 +3554,7 @@ xav_amir_wl_loop(Wl, Nb, Bmap, Imap, Llist, L2b, InStates, FnName, MetaNgc, RtTb
                                     end
                             end,
                             {values, OkP, Is2, Wl2, ErrP} = case ((not ((Need band 4) =:= 0)) andalso (not al_truthy(xav_amir_entry_edges_ok_p(AllEdges)))) of
-                                true -> {values, nil, InStates, Rem, (FnName ++ "@" ++ al_str(al_wrap((E - 1))) ++ ": jump back to the entry of a function that reads r10 as its closure" ++ " environment with an r10 that is not a guarded closure")};
+                                true -> {values, nil, InStates, Rem, (FnName ++ "@" ++ al_str(al_wrap((E - 1))) ++ ": jump back to the entry of a function that reads r10 as its closure" ++ " environment with an r10 that is not a guarded closure (or is a static closure record)")};
                                 false -> xav_amir_prop_edges(AllEdges, InStates, Rem, FnName)
                             end,
                             case (OkP =:= nil orelse OkP =:= []) of
@@ -3703,8 +3703,9 @@ xav_amir_fn_bounds_err(Fent, Ll, FnEntries, CodeLbls, StrictP) ->
 
 %% Verify one AIR-lowered x86-64 MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])` that already
 %% passed the module-wide Analysis 1 pre-pass (xav-amir-fn-bounds-err in xav-amir-compute-interproc). A function
-%% that reads r10 on entry with no verified producer of its environment (xav-env-ungrounded, rt-tbls slot 11) is
-%% rejected once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
+%% that reads r10 on entry with no verified producer of its environment (xav-env-ungrounded, rt-tbls slot 11 value t)
+%% or that materializes a refused static closure record (xav-sclo-roots, slot 11 value its diagnostic) is rejected
+%% once its body verifies (a body error is reported first). The closure CFI words are tracked only when the function has a CFI sink: a static one
 %% (xav-inst-needs-cfi-p) or a direct transfer into an r10-reading closure body (rt-tbls slot 10); any other function
 %% runs with the fail-closed constant CFI slots of xav-amir-mk-st, which no check consults.
 % -spec xav_amir_verify_fn(any(), xai_str_set(), list(), xai_str_set()) -> any().
@@ -3735,7 +3736,7 @@ xav_amir_verify_fn(Fent, FnEntries, RtTbls, CodeLbls) ->
                 false -> 0
             end,
             CfiP = ((not al_null(al_nth(8, IdxRes))) orelse maps:is_key(FnName, xav_rt_tbl(RtTbls, 10, #{}))),
-            RootP = maps:is_key(FnName, xav_rt_tbl(RtTbls, 11, #{})),
+            RootV = al_map_get_or(xav_rt_tbl(RtTbls, 11, #{}), FnName, nil),
             Need = ((case al_truthy(al_nth(6, IdxRes)) of
     true -> 1;
     false -> 0
@@ -3821,9 +3822,12 @@ end),
                         false -> {values, nil, Msg_1, N}
                     end
             end,
-            case (al_truthy(Vok) andalso al_truthy(RootP)) of
-                true -> {values, nil, (FnName ++ ": root entrypoint reads r10 as its closure environment on entry, but no verified" ++ " caller in this dump passes it one (no function that does not read r10 itself reaches it through" ++ " direct transfers or entry addresses)"), Vn};
-                false -> {values, Vok, Vmsg, Vn}
+            case ((not al_truthy(Vok)) orelse (RootV =:= nil orelse RootV =:= [])) of
+                true -> {values, Vok, Vmsg, Vn};
+                false -> case is_list(RootV) of
+                    true -> {values, nil, (FnName ++ RootV), Vn};
+                    false -> {values, nil, (FnName ++ ": root entrypoint reads r10 as its closure environment on entry, but no verified" ++ " caller in this dump passes it one (no function that does not read r10 itself reaches it" ++ " through direct transfers or entry addresses)"), Vn}
+                end
             end
     end.
 

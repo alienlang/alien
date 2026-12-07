@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 153 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 154 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_a64_priv_op_p/1, xav_a64_check_inst_op/4, xav_a64_local_lbl_p/1, xav_a64_trap_lbl_p/1, xav_a64_target_policy_err/5, xav_a64_verify_fn/3, xav_a64_verify_form_rt/2, xav_a64_verify_air_file_rt/2, xav_a64_verify_lisp_rt/6, xav_a64_verify_s_lisp_rt/5, xav_a64_run_file_mode/3]).
 
@@ -3528,17 +3528,29 @@ xav_a64_clo_disp_ok_p(K, St) ->
                     ((al_map_get_or(al_at(St, 23), maps:get(1, al_at(St, 15), nil), 0) band 1) =:= 1)))
     end.
 
+%% True when x9 of `st` is a guarded closure that is no static closure record: no static-label-address taint (sa-m),
+%% which every `adr-lbl` / `adr-lbl-add` result carries, so a 40-byte record without captured slots never becomes the
+%% environment of a function that reads x9 (xav-sclo-err).
+% local
+% -spec xav_a64_env_x9_ok_p(list()) -> boolean().
+xav_a64_env_x9_ok_p(St) ->
+    ((not ((al_at(St, 11) band 512) =:= 0)) andalso ((al_at(St, 25) band 512) =:= 0)).
+
 %% Check a direct call or tail branch to a runtime routine that transfers to a register-supplied closure or code address
 %% (A7): the closure dispatchers need a verified x0, rt_alloc_clo a verified function-entry code pointer in x0, and
-%% rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry.
+%% rt_tail_guard either a guarded closure's code word in x10 (with its environment x9 guarded) or a verified entry; a
+%% function that reads x9 on entry needs a guarded closure in x9 that is no static closure record.
 % local
 % -spec xav_a64_sink_err(any(), list(), xai_str_set(), string(), integer()) -> string().
 xav_a64_sink_err(Tgt, St, FnEntries, FnName, Idx) ->
     Consts = al_at(St, 13),
     case (not is_list(Tgt)) of
         true -> "";
-        false -> case (al_truthy(xav_a64_env_fn_p(Tgt, FnEntries)) andalso ((al_at(St, 11) band xav_bit(9)) =:= 0)) of
-            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": function " ++ Tgt ++ " reads x9 as its closure environment but is entered with an x9 that is not a guarded closure");
+        false -> case ((not al_truthy(xav_a64_env_x9_ok_p(St))) andalso al_truthy(xav_a64_env_fn_p(Tgt, FnEntries))) of
+            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": function " ++ Tgt ++ " reads x9 as its closure environment but is entered with " ++ case ((al_at(St, 11) band xav_bit(9)) =:= 0) of
+    true -> "an x9 that is not a guarded closure";
+    false -> "a static closure record in x9 (no captured slots)"
+end);
             false -> case (xav_a64_clo_disp_kind(Tgt) > 0) of
                 true -> case al_truthy(xav_a64_clo_disp_ok_p(xav_a64_clo_disp_kind(Tgt), St)) of
                     true -> "";
@@ -3566,7 +3578,7 @@ end)
                                     (not ((al_at(St, 11) band xav_bit(9)) =:= 0)) andalso
                                     al_truthy(xav_a64_env_wr_p(St, 10))) orelse
                                 (M10 =:= xav_a64_fn_entry_mark()) orelse
-                                ((M10 =:= xav_a64_env_entry_mark()) andalso (not ((al_at(St, 11) band xav_bit(9)) =:= 0))) orelse
+                                ((M10 =:= xav_a64_env_entry_mark()) andalso al_truthy(xav_a64_env_x9_ok_p(St))) orelse
                                 ((M10 =:= xav_a64_disp_mark(1)) andalso al_truthy(xav_a64_clo_disp_ok_p(1, St))) orelse
                                 ((M10 =:= xav_a64_disp_mark(2)) andalso al_truthy(xav_a64_clo_disp_ok_p(2, St)))) of
                                 true -> "";
@@ -4681,14 +4693,15 @@ xav_a64_push_edges(Edges, InMap, Wl, FnName) ->
             end
     end.
 
-%% True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9.
+%% True when some edge of `edges` enters block 0 (the function entry) without a guarded closure in x9 that is no
+%% static closure record (xav-a64-env-x9-ok-p).
 % local
 % -spec xav_a64_entry_edges_bad_p(list()) -> boolean().
 xav_a64_entry_edges_bad_p(Edges) ->
     case (Edges =:= nil orelse Edges =:= []) of
         true -> nil;
         false -> case ((al_car(al_car(Edges)) =:= 0) andalso
-            ((al_at(al_cdr(al_car(Edges)), 11) band xav_bit(9)) =:= 0)) of
+            (not al_truthy(xav_a64_env_x9_ok_p(al_cdr(al_car(Edges)))))) of
             true -> true;
             false -> xav_a64_entry_edges_bad_p(al_cdr(Edges))
         end
@@ -4702,7 +4715,7 @@ xav_a64_entry_edges_bad_p(Edges) ->
 xav_a64_push_edges_env(Edges, InMap, Wl, FnName, FnEntries, I) ->
     case (al_truthy(xav_a64_entry_edges_bad_p(Edges)) andalso
         al_truthy(xav_a64_env_fn_p(FnName, FnEntries))) of
-        true -> {values, nil, InMap, nil, (FnName ++ "@" ++ al_str(I) ++ ": branch back to the entry of a function that reads x9 as its closure" ++ " environment with an x9 that is not a guarded closure")};
+        true -> {values, nil, InMap, nil, (FnName ++ "@" ++ al_str(I) ++ ": branch back to the entry of a function that reads x9 as its closure" ++ " environment with an x9 that is not a guarded closure (or is a static closure record)")};
         false -> xav_a64_push_edges(Edges, InMap, Wl, FnName)
     end.
 
@@ -4960,10 +4973,11 @@ end),
     end.
 
 %% Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count; a root entrypoint
-%% that reads x9 on entry (`roots`, xav-a64-env-roots) is rejected once its body verifies. `cfgm` maps each function
-%% to its liveness CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
+%% that reads x9 on entry (`roots` value t, xav-a64-env-roots) or a function materializing a refused static closure
+%% record (`roots` value its diagnostic) is rejected once its body verifies. `cfgm` maps each function to its liveness
+%% CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
 % local
-% -spec xav_a64_verify_fns_loop(any(), xai_str_set(), boolean(), xai_str_set(), map(), integer(), integer()) -> {boolean(), string(), integer(), integer()}.
+% -spec xav_a64_verify_fns_loop(any(), xai_str_set(), boolean(), map(), map(), integer(), integer()) -> {boolean(), string(), integer(), integer()}.
 xav_a64_verify_fns_loop(Fents, FnEntries, StrictP, Roots, Cfgm, Nf, Ni) ->
     case (Fents =:= nil orelse Fents =:= []) of
         true -> {values, true, "OK", Nf, Ni};
@@ -4979,17 +4993,20 @@ xav_a64_verify_fns_loop(Fents, FnEntries, StrictP, Roots, Cfgm, Nf, Ni) ->
             ),
             case (not al_truthy(Ok)) of
                 true -> {values, nil, Msg, Nf, Ni};
-                false -> case ((al_len(Roots) > 0) andalso maps:is_key(al_nth(0, al_car(Fents)), Roots)) of
-                    true -> {values, nil, (al_nth(0, al_car(Fents)) ++ ": root entrypoint reads x9 as its closure environment on entry, but no" ++ " verified caller in this dump passes it one (no function that does not read x9 itself reaches it" ++ " through direct transfers or entry addresses)"), Nf, Ni};
-                    false -> xav_a64_verify_fns_loop(
-                        al_cdr(Fents),
-                        FnEntries,
-                        StrictP,
-                        Roots,
-                        Cfgm,
-                        al_wrap((Nf + 1)),
-                        al_wrap((Ni + Cnt))
-                    )
+                false -> case ((al_len(Roots) > 0) andalso is_list(al_map_get_or(Roots, al_nth(0, al_car(Fents)), nil))) of
+                    true -> {values, nil, (al_nth(0, al_car(Fents)) ++ maps:get(al_nth(0, al_car(Fents)), Roots, nil)), Nf, Ni};
+                    false -> case ((al_len(Roots) > 0) andalso maps:is_key(al_nth(0, al_car(Fents)), Roots)) of
+                        true -> {values, nil, (al_nth(0, al_car(Fents)) ++ ": root entrypoint reads x9 as its closure environment on entry, but no" ++ " verified caller in this dump passes it one (no function that does not read x9 itself reaches it" ++ " through direct transfers or entry addresses)"), Nf, Ni};
+                        false -> xav_a64_verify_fns_loop(
+                            al_cdr(Fents),
+                            FnEntries,
+                            StrictP,
+                            Roots,
+                            Cfgm,
+                            al_wrap((Nf + 1)),
+                            al_wrap((Ni + Cnt))
+                        )
+                    end
                 end
             end
     end.
@@ -5035,7 +5052,7 @@ xav_a64_verify_form_rt(Form, RtTbls) ->
                                             true -> Env1;
                                             false -> xav_a64_env_fix_rounds(Cfgs, Env1, Added, 63)
                                         end,
-                                        Roots = xav_a64_env_roots(Cfgs, Entries),
+                                        Roots = xav_a64_env_roots(Cfgs, Entries, StrictP),
                                         {values, OkM, MsgM, Mf, Mi} = xav_a64_verify_fns_loop(
                                             MirFns,
                                             Entries,

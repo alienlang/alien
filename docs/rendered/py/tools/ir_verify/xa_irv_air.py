@@ -34,6 +34,12 @@ def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 a
 def al_map_get_or(m, k, d):  # preserves nil values when key is present
     if not isinstance(m, dict): raise TypeError("map-get-or: expected map")
     return m[k] if k in m else d
+def al_map_fold(fn, init, m):  # unordered fold calling fn(acc, k, v) for each entry
+    if not callable(fn): raise TypeError("map-fold: expected function")
+    if not isinstance(m, dict): raise TypeError("map-fold: expected map")
+    acc = init
+    for k, v in m.items(): acc = fn(acc, k, v)
+    return acc
 def al_list_head_or(xs, d):  # head of list or default when empty
     if xs is None: return d
     if not isinstance(xs, (list, tuple)): raise TypeError("list-head-or: expected list")
@@ -634,22 +640,20 @@ def xav_air_add_preds(sids: XaiIntList, from_b: int, preds_m: XaiIntListMap) -> 
         cur = al_map_get_or(preds_m, sb, None)
         return xav_air_add_preds(tail(sids), from_b, map_put(preds_m, sb, cons(from_b, cur)))
 
-# Remove keys absent from the other dominator set, reusing unchanged trie nodes.
-def xav_air_inter_keys(ks: XaiIntList, b: XaiIntSet, acc: XaiIntSet) -> XaiIntSet:
-    if (ks is None):
-        return acc
-    else:
-        key = head(ks)
-        return xav_air_inter_keys(tail(ks), b, (acc if (key in b) else map_del(acc, key)))
+# `small` minus the keys absent from the other dominator set `big`, reusing unchanged trie nodes: an unordered
+# zero-allocation traversal (map-fold), since a set intersection does not depend on the visiting order.
+# local
+def xav_air_inter_set(small: XaiIntSet, big: XaiIntSet) -> XaiIntSet:
+    return al_map_fold((lambda acc, k, _v: (acc if (k in big) else map_del(acc, k))), small, small)
 
 # Intersect the smaller dominator set with the larger one without rebuilding it.
 def xav_air_map_inter(a: XaiIntSet, b: XaiIntSet) -> XaiIntSet:
     if al_eq(a, b):
         return a
     elif (al_len(a) <= al_len(b)):
-        return xav_air_inter_keys(map_keys(a), b, a)
+        return xav_air_inter_set(a, b)
     else:
-        return xav_air_inter_keys(map_keys(b), a, b)
+        return xav_air_inter_set(b, a)
 
 # Initialize dominator sets for iterative dataflow: `{0}` for the entry block and the full reachable block set for all other blocks.
 def xav_air_init_dom_loop(rblks: XaiIntList, all_reach: XaiIntSet, dom_m: XaiDomMap) -> XaiDomMap:
@@ -1140,13 +1144,11 @@ def xav_air_index_blks_m(blks: list[Any], m: XaiInstMap) -> XaiInstMap:
     else:
         return xav_air_index_blks_m(tail(blks), map_put(m, nth(0, head(blks)), head(blks)))
 
-# Count the SSA values declared `ptr`. The P1 merge only unions the live, poisoned and untagged sets (all ptr
-# names), so each block's in-state grows at most 3x this many times: the worklist budget scales with it.
-def xav_air_count_ptr_vals(ks: XaiStrList, val_ty: XaiStrStrMap, acc: int) -> int:
-    if (ks is None):
-        return acc
-    else:
-        return xav_air_count_ptr_vals(tail(ks), val_ty, (al_wrap((acc + 1)) if al_equal(al_map_get_or(val_ty, head(ks), None), "ptr") else acc))
+# Count the SSA values declared `ptr` (an unordered map-fold: a count needs no sorted key list). The P1 merge only
+# unions the live, poisoned and untagged sets (all ptr names), so each block's in-state grows at most 3x this many
+# times: the worklist budget scales with it.
+def xav_air_count_ptr_vals(val_ty: XaiStrStrMap) -> int:
+    return al_map_fold((lambda acc, _k, v: (al_wrap((acc + 1)) if al_equal(v, "ptr") else acc)), 0, val_ty)
 
 # AIR op table mirrored from xa-air-op-info (src/xa_air.aln): (name min-args max-args privileged-p); max -1 = unbounded.
 # One deliberate difference: the C calls call.ext and call.ext.raw (privileged in the compiler, whose FFI lowering
@@ -3711,7 +3713,7 @@ def xav_air_verify_fn_form(fform, fn_eff_map: XaiStrSet, menv: list[Any]):
                                     blk_m = xav_air_index_blks_m(blks, {})
                                     e_defd = xav_air_p1_add_param_ptrs(fparams, {})
                                     in0 = map_put({}, 0, [e_defd, {}, {}])
-                                    p1_steps = xav_air_p1_step_bound(xav_list_len(blks), xav_air_count_ptr_vals(map_keys(val_ty), val_ty, 0))
+                                    p1_steps = xav_air_p1_step_bound(xav_list_len(blks), xav_air_count_ptr_vals(val_ty))
                                     p1_err = xav_air_p1_wl_loop([0], blk_m, b2i, fn_eff_map, in0, fn_name, p1_steps)
                                     if (not (p1_err is None)):
                                         return (None, p1_err)
