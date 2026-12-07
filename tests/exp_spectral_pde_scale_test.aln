@@ -1,5 +1,5 @@
-;;; Extreme-magnitude regressions for exp.spectral_pde: exact-scale L2/mass diagnostics, NLS mass restoration
-;;; across the subnormal boundary and overflow, subnormal 2D wavenumbers, and the dispersive phase diagnostic.
+;;; Extreme-magnitude regressions for exp.spectral_pde: exact-scale L2/mass diagnostics, NaN-propagating square sums,
+;;; NLS mass restoration across the subnormal boundary and overflow, subnormal 2D wavenumbers, and dispersive phases.
 
 (import exp.spectral_pde :as p)
 (import exp.spectral_etd :as etd)
@@ -48,6 +48,49 @@
      (match (p/spde-l2-norm u 32.0 (p/spde-limits))
        ((r/Err e) (check "l2 plain path unchanged" nil e))
        ((r/Ok x) (check "l2 plain path unchanged" (f64= x (f64sqrt (f64* (f64/ 32.0 64.0) (f64-vec-dot u u)))) (str x)))))))
+
+;; One nonzero lane over a huge period: the normal norm sqrt(length / n) |x| must not first round through 2^-1074.
+(def- l2-lane ((name str) (n i64) (x f64) (length f64)) -> Report
+  (let ((want (f64* (f64/ (f64sqrt length) (f64sqrt (f64 n))) x)))
+    (match (p/spde-l2-norm (put (f64-vec-make n 0.0) 0 x) length (p/spde-limits))
+      ((r/Err e) (check name nil e))
+      ((r/Ok v) (check name (within (rel v want) 1.0e-15) (str v))))))
+
+;; A 1e300 field over a 1e300 period has the true norm 1e450, so the overflow error is the only correct answer.
+(def- l2-overflow () -> Report
+  (match (p/spde-l2-norm (f64-vec-make 64 1.0e300) 1.0e300 (p/spde-limits))
+    ((r/Err e) (check "l2 constant 1e300 over 1e300 overflows" (equal e "spectral PDE: diagnostic overflow") e))
+    ((r/Ok v) (check "l2 constant 1e300 over 1e300 overflows" nil (str v)))))
+
+;; Away from underflow and overflow the exact power-of-two scale commutes with sqrt(length): same bits as rms * sqrt(L).
+(def- l2-same-bits ((name str) (u f64-vec) (length f64)) -> Report
+  (let ((old (f64* (etd/spde-scaled-rms (etd/spde-sumsq u (f64-vec-make 0 0.0)) (f64 (len u))) (f64sqrt length))))
+    (match (p/spde-l2-norm u length (p/spde-limits))
+      ((r/Err e) (check name nil e))
+      ((r/Ok v) (check name (f64= v old) (str v))))))
+
+;; Scaled-path fields at all three scales whose normal rms was never lossy keep their bits, subnormal norms included.
+(def- l2-bits () -> Report
+  (join (l2-same-bits "l2 scaled bits constant 1e-200" (f64-vec-make 64 1.0e-200) 6.283185307179586)
+    (join (l2-same-bits "l2 scaled bits constant 1e160" (f64-vec-make 64 1.0e160) 6.283185307179586)
+      (join (l2-same-bits "l2 scaled bits constant 1e300 over 1e8" (f64-vec-make 64 1.0e300) 1.0e8)
+        (join (l2-same-bits "l2 scaled bits subnormal norm 1e-300 over 1e-16" (f64-vec-make 64 1.0e-300) 1.0e-16)
+          (l2-same-bits "l2 scaled bits mixed 1e300/1e-300" (put (f64-vec-make 64 1.0e-300) 5 1.0e300) 6.283185307179586))))))
+
+;; Four lanes holding NaN at index 0 and x at index 1.
+(def- nan-pair ((x f64)) -> f64-vec (put (put (f64-vec-make 4 0.0) 0 (f64/ 0.0 0.0)) 1 x))
+
+;; A NaN lane lands in the middle accumulator; with no large lane the scaled square sum must still be NaN.
+(def- sumsq-nan ((name str) (a f64-vec) (b f64-vec)) -> Report
+  (let ((s (etd/spde-sumsq a b)))
+    (check name (not (etd/spde-finite? (cdr s))) (cat "k=" (str (car s)) " q=" (str (cdr s))))))
+
+;; NaN beside a medium lane, beside a small lane, and in the second (imaginary) lane vector.
+(def- sumsq-nans () -> Report
+  (join (sumsq-nan "sumsq [NaN, 1, 0, 0] stays NaN" (nan-pair 1.0) (f64-vec-make 0 0.0))
+    (join (sumsq-nan "sumsq [NaN, 1e-200, 0, 0] stays NaN" (nan-pair 1.0e-200) (f64-vec-make 0 0.0))
+      (sumsq-nan "sumsq NaN imaginary lane beside 1e-200 stays NaN" (put (f64-vec-make 4 0.0) 0 1.0e-200)
+        (put (f64-vec-make 4 0.0) 0 (f64/ 0.0 0.0))))))
 
 ;; Integrated |psi|^2 of a constant complex field with an explicit reference value.
 (def- mass-const ((name str) (c f64) (length f64) (want f64)) -> Report
@@ -132,17 +175,28 @@
     ((r/Err e) (check "NLS dispersive phase diagnostic" (equal e "spectral PDE: dispersive phase outside the accurate range") e))
     ((r/Ok _) (check "NLS dispersive phase diagnostic" nil "accepted"))))
 
+;; dt = 1.2e308 keeps h1 = 1.35 dt finite but overflows h0 = -1.70 dt, so the Yoshida combined step h1 + h0 is -Inf.
+(def- yoshida-overflow () -> Report
+  (match (p/spde-nls-run (f64-vec-make 4 1.0e-160) (f64-vec-make 4 0.0) 4 1.0e160 1.2e308 1 4 (p/spde-limits))
+    ((r/Err e) (check "NLS Yoshida dt=1.2e308 combined-step diagnostic"
+                 (equal e "spectral PDE: dispersive phase outside the accurate range") e))
+    ((r/Ok _) (check "NLS Yoshida dt=1.2e308 combined-step diagnostic" nil "accepted"))))
+
 ;; Run every regression and print the transcript ending in the pass or fail marker.
 (def main () -> str
   (let* ((l2 (join (l2-const "l2 constant 1e-200" 64 1.0e-200 6.283185307179586)
                (join (l2-const "l2 constant 1e-160" 64 1.0e-160 6.283185307179586)
                  (join (l2-const "l2 constant 1e160" 64 1.0e160 6.283185307179586)
                    (join (l2-const "l2 constant 1e300" 64 1.0e300 6.283185307179586) (join (l2-mixed) (l2-plain)))))))
+         (l2x (join (l2-lane "l2 [5e-324, 0, 0, 0] over 1e300" 4 5.0e-324 1.0e300)
+                (join (l2-lane "l2 1024 lanes with one 1e-322 over 1e300" 1024 1.0e-322 1.0e300)
+                  (join (l2-const "l2 constant 1e300 over 1e8" 64 1.0e300 1.0e8) (join (l2-overflow) (l2-bits))))))
          (mass (join (mass-const "mass 1e-160 over 1e300" 1.0e-160 1.0e300 1.0e-20)
                  (mass-const "mass 1e155 over 1e-10" 1.0e155 1.0e-10 1.0e300)))
          (nls (join (nls-huge "NLS Strang overflowing plain mass" 2 1.0e-300)
                 (join (nls-huge "NLS Yoshida overflowing plain mass" 4 5.0e-301) (nls-straddle))))
          (geo (join (geometry-case "NS velocity at L=4e154 (normal k^2)" 4.0e154 t)
                 (join (geometry-case "NS velocity at L=1e160 (subnormal k^2)" 1.0e160 nil) (geometry-run))))
-         (all (join l2 (join mass (join nls (join geo (dispersive-message)))))))
+         (all (join (join l2 l2x) (join (join mass (sumsq-nans))
+                (join nls (join geo (join (dispersive-message) (yoshida-overflow))))))))
     (cat (cdr all) (if (car all) "SPDE_SCALE_REVIEW_OK" "SPDE_SCALE_REVIEW_FAIL"))))
