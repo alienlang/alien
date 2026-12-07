@@ -519,7 +519,7 @@ func xcaStepAlu(c XaiCfgMap, st any, ins any, idx int64) any {
 			st2,
 			alOr(xctS(a), func() any { return xctS(b) }),
 			xcbCmpSrc(a, b, same),
-			func() any { if (va == nil) { return nil }; return alCons(va, xctNn(b)) }(),
+			func() any { if (va == nil) { return nil }; return alCons(va, xcbBnd(b)) }(),
 			xcbSmallK(b),
 		), 0, nil)
 	} else if alEq(op, alSym("adds-r")) {
@@ -550,7 +550,12 @@ func xcaStepAddi(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 		} else if (d == 31) {
 			return xcbSet(st, 31, r)
 		} else {
-			return xcbSetVn(st, d, r, xcbFresh(idx))
+			return xcbOffVn(
+				xcbSetVn(st, d, r, xcbFresh(idx)),
+				func() any { if (nth(2, ins) == 31) { return nil }; return xcbVn(st, nth(2, ins)) }(),
+				k,
+				idx,
+			)
 		}
 	}()
 	if alTruthy(fl) {
@@ -563,7 +568,7 @@ func xcaStepAddi(c XaiCfgMap, st any, ins any, idx int64) (any, any, any, any) {
 			st2,
 			xctS(a),
 			func() any { if alTruthy(subP) { return xcbCmpSrc(a, b, nil) }; return xcbArithSrc(r) }(),
-			func() any { if (alTruthy(subP) && (!(va == nil))) { return alCons(va, true) }; return nil }(),
+			func() any { if (alTruthy(subP) && (!(va == nil))) { return alCons(va, xcbBnd(b)) }; return nil }(),
 			func() any { if alTruthy(subP) { return xcbSmallK(b) }; return nil }(),
 		), 0, nil
 	} else {
@@ -868,7 +873,7 @@ func xcaStepCmp(c XaiCfgMap, st any, ins any, idx int64) any {
 			st1,
 			fs,
 			xcbCmpSrc(a, b, same),
-			func() any { if (va1 == nil) { return nil }; return alCons(va1, xctNn(b)) }(),
+			func() any { if (va1 == nil) { return nil }; return alCons(va1, xcbBnd(b)) }(),
 			xcbSmallK(b),
 		), 0, nil)
 	}
@@ -1506,7 +1511,18 @@ func xcaStepCond(c XaiCfgMap, st any, ins any, idx int64) any {
 			)
 		}
 	}()
-	sts := func() any { if alTruthy(bc) { return xcbEdgeStates(st, xcaCc(nth(1, ins)), fl) }; return alCons(st, st) }()
+	sg := alAnd(tb, func() any { return ((nth(2, ins) == 63) && (!(xcbVn(st, nth(1, ins)) == nil))) })
+	sts := func() any {
+		if alTruthy(bc) {
+			return xcbEdgeStates(st, xcaCc(nth(1, ins)), fl)
+		} else if (alTruthy(sg) && alEq(op, alSym("tbnz"))) {
+			return alCons(xcbSgnRefine(st, xcbVn(st, nth(1, ins))), st)
+		} else if alTruthy(sg) {
+			return alCons(st, xcbSgnRefine(st, xcbVn(st, nth(1, ins))))
+		} else {
+			return alCons(st, st)
+		}
+	}()
 	return xcaCondOut(c1, sts, idx, dec, tgt)
 }
 
