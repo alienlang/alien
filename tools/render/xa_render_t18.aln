@@ -1551,6 +1551,22 @@
       ((eq tag 'nom) (if (and (not (null nom)) (equal det nom)) "true" "false"))
       (t (xar-t18-unsupported (cat "type pattern " (format-sexp ty0)) "rust")))))
 
+;; Emit a Rust view-mode kind predicate on a universal value (matching `xa_render_py_js_ts_rust_expr` predicates).
+(def- xar-t18-st-rs-kind-dyn ((nm str) (v str)) -> str
+  (cond
+    ((equal nm "nil") (cat "(" v ").is_none()"))
+    ((equal nm "map") (cat "mapp(" v ")"))
+    ((xar-str-eq2 nm "i64" "fixnum") (cat "fixnump(" v ")"))
+    ((equal nm "int") (cat "intp(" v ")"))
+    ((xar-str-eq2 nm "f64" "float") (cat "f64p(" v ")"))
+    ((xar-str-eq2 nm "num" "number") (cat "numberp(" v ")"))
+    ((xar-str-eq2 nm "bool" "boolean") (cat "boolp(" v ")"))
+    ((or (equal nm "str") (equal nm "string") (equal nm "slice")) (cat "stringp(" v ")"))
+    ((xar-str-eq2 nm "sym" "symbol") (cat "symbolp(" v ")"))
+    ((equal nm "vec") (cat "vecp(" v ")"))
+    ((equal nm "list") (cat "listp(" v ")"))
+    (t (cat "al_is_" (xar-sanitize-ident nm "rust" (map)) "(" v ")"))))
+
 ;; Emit a Rust kind test on `Option<Inner>`, preserving fix61, strict bool, and `Some(false)` nil.
 (def- xar-t18-st-rs-kind-opt (inner-ty ty0 ty (nm str) (v str) env stbl) -> str
   (let* ((ic (xar-t18-st-rs-classify inner-ty env stbl))
@@ -1562,7 +1578,7 @@
       ((eq itag 'dyn)
        (if (equal nm "nil")
          (cat "(" v ").is_none()")
-         (xar-t18-unsupported (cat "type pattern " (format-sexp ty0) " on universal value") "rust")))
+         (cat "(" v ").as_ref().map_or(false, |__v| " (xar-t18-st-rs-kind-dyn nm "__v") ")")))
       ((not (xar-t18-st-rs-known-kind-p nm ty env stbl))
        (xar-t18-unsupported (cat "type pattern " (format-sexp ty0)) "rust"))
       ((equal nm "nil")
@@ -1638,7 +1654,7 @@
          (nom (xar-t18-st-mono-nominal-key ty env stbl)))
     (cond
       ((eq tag 'opt) (xar-t18-st-rs-as-opt det ty0 ty nm v env stbl))
-      ((eq tag 'dyn) (xar-t18-unsupported (cat "type narrow " (format-sexp ty0) " on universal value") "rust"))
+      ((eq tag 'dyn) (cat "((" v ").clone())"))
       ((and (eq tag 'i64) (xar-str-eq2 nm "i64" "fixnum")) v)
       ((and (eq tag 'i64) (equal nm "int")) (cat "((" v ") as i128)"))
       ((and (eq tag 'int) (xar-str-eq2 nm "i64" "fixnum")) (cat "((" v ") as i64)"))
@@ -1675,7 +1691,7 @@
          (cond
            ((eq (at cls 0) 'opt) (xar-t18-st-rs-kind-opt (at cls 1) ty0 ty nm v env stbl))
            ((eq (at cls 0) 'dyn)
-            (xar-t18-unsupported (cat "type pattern " (format-sexp ty0) " on universal value") "rust"))
+            (xar-t18-st-rs-kind-dyn nm v))
            (t (xar-t18-st-rs-kind-concrete cls ty0 ty nm v env stbl)))))
       ((eq h '__xar_t18_as)
        (xar-t18-st-rs-as (cadr expr) (nth 2 expr) (xar-t18-render-operand (nth 2 expr) env stbl "rust") env stbl))
@@ -1685,10 +1701,10 @@
               (mc (xar-t18-st-rs-classify (xar-t18-st-rs-infer-op m-op env stbl) env stbl))
               (tag (at mc 0))
               (inner (if (eq tag 'opt) (xar-t18-st-rs-classify (at mc 1) env stbl) mc))
-              (opt-hmap (and (eq tag 'opt) (eq (at inner 0) 'hmap)))
-              (val-opt (xar-ty-opt-p (xar-canon-or-nil-ty (at inner 1)))))
+              (opt-hmap (and (eq tag 'opt) (or (eq (at inner 0) 'hmap) (eq (at inner 0) 'umap) (eq (at inner 0) 'dyn))))
+              (val-opt (and (eq (at inner 0) 'hmap) (xar-ty-opt-p (xar-canon-or-nil-ty (at inner 1))))))
          (cond
-           ((not (or (eq tag 'hmap) opt-hmap))
+           ((not (or (eq tag 'hmap) (eq tag 'umap) (eq tag 'dyn) opt-hmap))
             (xar-t18-unsupported "record pattern on universal map" "rust"))
            ((eq h '__xar_t18_map_size)
             (if opt-hmap

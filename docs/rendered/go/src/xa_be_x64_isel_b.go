@@ -1353,6 +1353,8 @@ func xaBeX64SimdLaneStep(opstr any, ety any, off any, tmp0 any, tmp1 any, tmp2 a
 				}
 			} else if alEqual(opstr, "v.cmpgt") {
 				return xaBeX64SimdIntCmpgt(ety, s2)
+			} else if (alEqual(opstr, "v.min") || alEqual(opstr, "v.max")) {
+				return xaBeX64SimdIntMinmax(opstr, ety, s2)
 			} else {
 				__th_1 := s2
 				__th_2 := xaBeX64Emit([]any{22, 0, 11}, __th_1)
@@ -1471,48 +1473,16 @@ func xaBeX64EmitVLaneOp(opstr any, d0Xloc any, vty any, opA any, opB any, opC an
 	}
 }
 
-// Lower v.add, v.sub, v.mul, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation.
+// Lower v.add, v.sub, v.mul, v.min, v.max, v.cmpeq, v.cmpgt using native SSE2 when available, else lane emulation.
 func xaBeX64EmitVBinop(opstr any, d0Xloc any, args any, valtbl any, locMap any, vmap any, fr any, dataMap any, st any) any {
 	opA := nth(0, args)
 	opB := nth(1, args)
 	vty := xaAirVOpType(opA, valtbl)
 	vi := xaBeX64VecInfo(vty)
 	ety := nth(0, vi)
-	lanes := nth(1, vi)
-	opc := func() any {
-		if (alEqual(ety, "f64") && (lanes == 2)) {
-			if alEqual(opstr, "v.add") {
-				return 99
-			} else if alEqual(opstr, "v.sub") {
-				return 194
-			} else if alEqual(opstr, "v.mul") {
-				return 100
-			} else {
-				return 0
-			}
-		} else if (alEqual(ety, "i64") && (lanes == 2)) {
-			if alEqual(opstr, "v.add") {
-				return 192
-			} else if alEqual(opstr, "v.sub") {
-				return 193
-			} else {
-				return 0
-			}
-		} else if (alEqual(ety, "i8") && (lanes == 16)) {
-			if alEqual(opstr, "v.add") {
-				return 179
-			} else if alEqual(opstr, "v.cmpeq") {
-				return 82
-			} else if alEqual(opstr, "v.cmpgt") {
-				return 181
-			} else {
-				return 0
-			}
-		} else {
-			return 0
-		}
-	}()
-	if (opc > 0) {
+	tb := nth(3, vi)
+	opc := func() any { if (tb == 16) { return xaBeX64VBinopOpc16(opstr, ety) }; return nil }()
+	if (!(opc == nil)) {
 		return xaBeX64EmitXmmBinopEx(
 			opc,
 			d0Xloc,
@@ -1523,7 +1493,7 @@ func xaBeX64EmitVBinop(opstr any, d0Xloc any, args any, valtbl any, locMap any, 
 			fr,
 			dataMap,
 			st,
-			func() any { if alEqual(ety, "f64") { return "f64" }; return "i64" }(),
+			func() any { if alTruthy(xaBeX64VFloatP(ety)) { return ety }; return "i64" }(),
 			nil,
 			true,
 		)
@@ -2380,57 +2350,7 @@ func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 			return nil
 		}
 	} else if (tb == 16) {
-		if alEqual(opstr, "v.add") {
-			if alEqual(ety, "f64") {
-				return 99
-			} else if alEqual(ety, "f32") {
-				return 169
-			} else if alEqual(ety, "i32") {
-				return 154
-			} else if alEqual(ety, "i64") {
-				return 192
-			} else if alEqual(ety, "i8") {
-				return 179
-			} else {
-				return nil
-			}
-		} else if alEqual(opstr, "v.sub") {
-			if alEqual(ety, "f64") {
-				return 194
-			} else if alEqual(ety, "i64") {
-				return 193
-			} else {
-				return nil
-			}
-		} else if alEqual(opstr, "v.mul") {
-			if alEqual(ety, "f64") {
-				return 100
-			} else if alEqual(ety, "f32") {
-				return 170
-			} else {
-				return nil
-			}
-		} else if alEqual(opstr, "v.cmpeq") {
-			if alEqual(ety, "i8") {
-				return 82
-			} else {
-				return nil
-			}
-		} else if alEqual(opstr, "v.cmpgt") {
-			if alEqual(ety, "i8") {
-				return 181
-			} else {
-				return nil
-			}
-		} else if alEqual(opstr, "v.or") {
-			return 83
-		} else if alEqual(opstr, "v.and") {
-			return 195
-		} else if alEqual(opstr, "v.xor") {
-			return 168
-		} else {
-			return nil
-		}
+		return xaBeX64VBinopOpc16(opstr, ety)
 	} else {
 		return nil
 	}
@@ -2451,7 +2371,13 @@ func xaBeX64VFastBinop(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, lo
 	dx := xaBeX64OpXmmId(d0Xloc)
 	ax := xaBeX64VOpXid(opA, locMap, vmap, fr)
 	bx := xaBeX64VOpXid(opB, locMap, vmap, fr)
-	if ((opc == nil) || (dx < 0) || (ax < 0) || (bx < 0)) {
+	if ((dx < 0) || (ax < 0) || (bx < 0)) {
+		return nil
+	} else if ((tb == 16) && alEqual(ety, "i32") && alEqual(opstr, "v.mul")) {
+		return xaBeX64VFastI32Mul(dx, ax, bx, fr, st)
+	} else if ((tb == 16) && alEqual(ety, "i32") && (alEqual(opstr, "v.min") || alEqual(opstr, "v.max"))) {
+		return xaBeX64VFastI32Minmax(alEqual(opstr, "v.min"), dx, ax, bx, fr, st)
+	} else if (opc == nil) {
 		return nil
 	} else if (tb == 32) {
 		if alEq(opc, alSym("vpcmpgtb")) {
@@ -2473,6 +2399,8 @@ func xaBeX64VFastBinop(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, lo
 		return xaBeX64Emit([]any{opc, dx, bx}, __th_2)
 	} else if (alEqual(opstr, "v.cmpgt") ||
 		alEqual(opstr, "v.sub") ||
+		alEqual(opstr, "v.min") ||
+		alEqual(opstr, "v.max") ||
 		(alTruthy(xaBeX64VFloatP(ety)) &&
 			(!(alEqual(opstr, "v.or") || alEqual(opstr, "v.and") || alEqual(opstr, "v.xor"))))) {
 		return nil
@@ -2584,36 +2512,8 @@ func xaBeX64VFastBroadcast(srcOp any, d0Xloc any, d0Ty any, locMap any, vmap any
 		} else {
 			return nil
 		}
-	} else if ((tb == 16) && alEqual(ety, "i8")) {
-		sg := xaBeX64SelOpGpr(srcOp, locMap, vmap, fr)
-		if (sg < 0) {
-			return nil
-		} else {
-			__th_1 := st
-			__th_2 := xaBeX64Emit([]any{1, 11, sg}, __th_1)
-			__th_3 := xaBeX64Emit([]any{31, 11, 255}, __th_2)
-			__th_4 := xaBeX64Emit([]any{77, 11, 11, 16843009}, __th_3)
-			__th_5 := xaBeX64Emit([]any{79, dx, 11}, __th_4)
-			return xaBeX64Emit([]any{155, dx, dx, 0}, __th_5)
-		}
-	} else if ((tb == 16) && alEqual(ety, "f64")) {
-		sx := xaBeX64VOpXid(srcOp, locMap, vmap, fr)
-		if (sx < 0) {
-			return nil
-		} else if (sx == dx) {
-			return xaBeX64Emit([]any{101, dx, dx}, st)
-		} else {
-			__th_1 := st
-			__th_2 := xaBeX64Emit([]any{152, dx, sx}, __th_1)
-			return xaBeX64Emit([]any{101, dx, dx}, __th_2)
-		}
-	} else if ((tb == 16) && alEqual(ety, "f32")) {
-		sx := xaBeX64VOpXid(srcOp, locMap, vmap, fr)
-		if (sx < 0) {
-			return nil
-		} else {
-			return xaBeX64Emit([]any{155, dx, sx, 0}, st)
-		}
+	} else if (tb == 16) {
+		return xaBeX64VFastBroadcast16(ety, srcOp, dx, locMap, vmap, fr, st)
 	} else {
 		return nil
 	}
@@ -2686,6 +2586,8 @@ func xaBeX64EmitVFast(opstr any, args any, d0Xloc any, d0Ty any, valtbl any, loc
 	} else if (alEqual(opstr, "v.add") ||
 		alEqual(opstr, "v.sub") ||
 		alEqual(opstr, "v.mul") ||
+		alEqual(opstr, "v.min") ||
+		alEqual(opstr, "v.max") ||
 		alEqual(opstr, "v.cmpeq") ||
 		alEqual(opstr, "v.cmpgt") ||
 		alEqual(opstr, "v.or") ||
@@ -4962,6 +4864,8 @@ func xaBeX64LowerInstOpV(ins any, ipos any, airFn any, ctx any, st any, opstr an
 	} else if (alEqual(opstr, "v.add") ||
 		alEqual(opstr, "v.sub") ||
 		alEqual(opstr, "v.mul") ||
+		alEqual(opstr, "v.min") ||
+		alEqual(opstr, "v.max") ||
 		alEqual(opstr, "v.cmpeq") ||
 		alEqual(opstr, "v.cmpgt")) {
 		return xaBeX64EmitVBinop(opstr, d0Xloc, args, valtbl, locMap, vmap, fr, dataMap, st)

@@ -1402,21 +1402,18 @@
 
   ;; Await the ObsReply matching correlation ref with a 5s safety timeout, raising on timeout.
   (def- await-obs-reply ((ref i64)) -> ObsReply !actors
-    (let ((rep (await-obs-reply-opt ref 5000)))
-      (if (null rep)
-        (error "acr_observer: engine rpc timeout")
-        rep)))
+    (if-some (rep (await-obs-reply-opt ref 5000))
+      rep
+      (error "acr_observer: engine rpc timeout")))
 
   ;; Fetch a JSON string reply from engine with correlated ref, returning nil if engine is unavailable.
   (def- rpc-json-opt ((engine (pid ObsCmd)) (ref i64) (cmd ObsCmd) (timeout-ms i64)) -> (? str) (!actors !try)
     (if (not (try-send-engine engine cmd))
       nil
-      (let ((rep (await-obs-reply-opt ref timeout-ms)))
-        (if (null rep)
-          nil
-          (match rep
-            ((ObsJsonReply _ j) j)
-            (_ nil))))))
+      (when-some (rep (await-obs-reply-opt ref timeout-ms))
+        (match rep
+          ((ObsJsonReply _ j) j)
+          (_ nil)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Interactive Self-Contained HTML Dashboard (Zero External Dependencies)
@@ -1534,22 +1531,22 @@
 
   ;; Extract lowercase HTTP header hname from request record req, returning "" if absent.
   (def- req-header ((req http/HttpReq) (hname str)) -> str
-    (let ((hdrs (get req ':headers)))
-      (if (has hdrs hname)
-        (let ((val (get hdrs hname)))
-          (if (stringp val) val ""))
-        "")))
+    (match req
+      ((record (:headers hdrs) &open)
+       (if-some (val (get hdrs hname))
+         (if (stringp val) val "")
+         ""))))
 
   ;; Report whether request record req carries header hname at all, so an empty value is told apart from absence.
   (def- req-has-header ((req http/HttpReq) (hname str)) -> bool
-    (has (get req ':headers) hname))
+    (match req
+      ((record (:headers hdrs) &open) (has hdrs hname))))
 
   ;; Dispatch a read-only JSON RPC to engine, returning 503 cleanly if the engine is stopped/unavailable.
   (def- http-json-rpc-resp ((engine (pid ObsCmd)) (ref i64) (cmd ObsCmd)) -> http/HttpResp (!actors !try)
-    (let ((body (rpc-json-opt engine ref cmd 1500)))
-      (if (null body)
-        (http-json-resp 503 "{\"ok\":false,\"error\":\"engine_unavailable\"}")
-        (http-json-resp 200 body))))
+    (if-some (body (rpc-json-opt engine ref cmd 1500))
+      (http-json-resp 200 body)
+      (http-json-resp 503 "{\"ok\":false,\"error\":\"engine_unavailable\"}")))
 
   ;; Handle POST /api/kill?pid=<id> enforcing allow-kill, Origin check, constant-time token, and safe PID parsing.
   (def- handle-http-kill ((engine (pid ObsCmd)) (opts ObsOpts) (kill-token str)
@@ -1574,42 +1571,38 @@
               (let ((ref (next-rpc-ref)))
                 (if (not (try-send-engine engine (ObsKillById (self) ref id origin)))
                   (http-json-resp 503 "{\"ok\":false,\"error\":\"engine_unavailable\"}")
-                  (let ((rep (await-obs-reply-opt ref 1500)))
-                    (if (null rep)
-                      (http-json-resp 503 "{\"ok\":false,\"error\":\"engine_unavailable\"}")
-                      (match rep
-                        ((ObsKillReply _ st body) (http-json-resp st body))
-                        (_ (http-json-resp 500 "{\"ok\":false,\"error\":\"internal_error\"}"))))))))))))))
+                  (if-some (rep (await-obs-reply-opt ref 1500))
+                    (match rep
+                      ((ObsKillReply _ st body) (http-json-resp st body))
+                      (_ (http-json-resp 500 "{\"ok\":false,\"error\":\"internal_error\"}")))
+                    (http-json-resp 503 "{\"ok\":false,\"error\":\"engine_unavailable\"}")))))))))))
 
   ;; Dispatch one observer HTTP request to the dashboard HTML, a JSON API, or the opt-in /api/kill.
   ;; A top-level dispatcher keeps the server's handler a statically effect-checked call, not a dynamic one.
   (def- obs-http-dispatch ((engine (pid ObsCmd)) (opts ObsOpts) (kill-token str) (html-body str)
                            (req http/HttpReq)) -> http/HttpResp (!io !actors !try)
-    (let ((method (get req ':method))
-          (path (get req ':path))
-          (query (get req ':query)))
-      (cond
-        ((not (host-header-ok-p (req-has-header req "host") (req-header req "host")))
-         (http-json-resp 403 "{\"ok\":false,\"error\":\"forbidden_host\"}"))
-        ((and (equal method "GET") (equal path "/"))
+    (if (not (host-header-ok-p (req-has-header req "host") (req-header req "host")))
+      (http-json-resp 403 "{\"ok\":false,\"error\":\"forbidden_host\"}")
+      (match req
+        ((record (:method "GET") (:path "/") &open)
          (http-html-resp 200 html-body))
-        ((and (equal method "GET") (equal path "/api/summary"))
+        ((record (:method "GET") (:path "/api/summary") &open)
          (let ((ref (next-rpc-ref)))
            (http-json-rpc-resp engine ref (ObsGetSummaryJson (self) ref))))
-        ((and (equal method "GET") (equal path "/api/processes"))
+        ((record (:method "GET") (:path "/api/processes") &open)
          (let ((ref (next-rpc-ref)))
            (http-json-rpc-resp engine ref (ObsGetProcessesJson (self) ref))))
-        ((and (equal method "GET") (equal path "/api/tree"))
+        ((record (:method "GET") (:path "/api/tree") &open)
          (let ((ref (next-rpc-ref)))
            (http-json-rpc-resp engine ref (ObsGetTreeJson (self) ref))))
-        ((and (equal method "GET") (equal path "/api/events"))
+        ((record (:method "GET") (:path "/api/events") &open)
          (let ((ref (next-rpc-ref)))
            (http-json-rpc-resp engine ref (ObsGetEventsJson (self) ref))))
-        ((and (equal method "POST") (equal path "/api/kill"))
+        ((record (:method "POST") (:path "/api/kill") (:query query) &open)
          (handle-http-kill engine opts kill-token query
            (req-header req "origin")
            (req-header req "x-observer-token")))
-        (t
+        (_
          (http-json-resp 404 "{\"error\":\"not_found\"}")))))
 
   ;; Dedicated per-client WebSocket pusher actor receiving WsPushJson frames and acking backpressure.
@@ -1631,11 +1624,10 @@
         ((eq k 'text)
          (if (or (equal (ws/wsmessage-data msg) "snapshot")
                  (equal (ws/wsmessage-data msg) "refresh"))
-           (let* ((ref (next-rpc-ref))
-                  (snap (rpc-json-opt engine ref (ObsGetSnapshotJson (self) ref) 1500)))
-             (if (null snap)
-               nil
-               (ws/acr-ws-send-text conn snap)))
+           (let ((ref (next-rpc-ref)))
+             (if-some (snap (rpc-json-opt engine ref (ObsGetSnapshotJson (self) ref) 1500))
+               (ws/acr-ws-send-text conn snap)
+               nil))
            t))
         (t t))))
 
@@ -1647,34 +1639,30 @@
               ((:after 0) nil))))
       (if pusher-dead
         'pusher-dead
-        (let ((msg (ws/acr-ws-recv-timeout conn 2000)))
-          (if (not (null msg))
-            (if (ws-handle-incoming conn engine msg)
-              (ws-recv-loop conn engine pusher)
-              'done)
-            ;; Distinguish idle timeout from closed reader (abrupt TCP EOF): a closed reader replies nil immediately.
-            (let* ((t0 (sys-time-ns))
-                   (probe (ws/acr-ws-recv-timeout conn 60))
-                   (dt-ms (/ (- (sys-time-ns) t0) 1000000)))
-              (cond
-                ((not (null probe))
-                 (if (ws-handle-incoming conn engine probe)
-                   (ws-recv-loop conn engine pusher)
-                   'done))
-                ((fx< dt-ms 25) 'eof)
-                (t (ws-recv-loop conn engine pusher)))))))))
+        (if-some (msg (ws/acr-ws-recv-timeout conn 2000))
+          (if (ws-handle-incoming conn engine msg)
+            (ws-recv-loop conn engine pusher)
+            'done)
+          ;; Distinguish idle timeout from closed reader (abrupt TCP EOF): a closed reader replies nil immediately.
+          (let* ((t0 (sys-time-ns))
+                 (probe (ws/acr-ws-recv-timeout conn 60))
+                 (dt-ms (/ (- (sys-time-ns) t0) 1000000)))
+            (if-some (pmsg probe)
+              (if (ws-handle-incoming conn engine pmsg)
+                (ws-recv-loop conn engine pusher)
+                'done)
+              (if (fx< dt-ms 25) 'eof (ws-recv-loop conn engine pusher))))))))
 
   ;; Query the observer engine for its bound HTTP port, returning -1 if the engine is unavailable.
   (def- query-engine-http-port ((engine (pid ObsCmd))) -> i64 (!io !actors !try)
     (let ((ref (next-rpc-ref)))
       (if (not (try-send-engine engine (ObsGetHttpPort (self) ref)))
         -1
-        (let ((rep (await-obs-reply-opt ref 1500)))
-          (if (null rep)
-            -1
-            (match rep
-              ((ObsIdReply _ p) p)
-              (_ -1)))))))
+        (if-some (rep (await-obs-reply-opt ref 1500))
+          (match rep
+            ((ObsIdReply _ p) p)
+            (_ -1))
+          -1))))
 
   ;; Serve one WebSocket connection, validating path, loopback Host & Origin before attaching and streaming,
   ;; so a non-browser client omitting Origin still cannot stream through a rebinding (non-loopback) Host.
@@ -1699,11 +1687,11 @@
                 (aref (next-rpc-ref)))
            (if (and (try-send-engine engine (ObsWsAttach (self) aref pusher))
                     (not (null (await-obs-reply-opt aref 1500))))
-             (let* ((sref (next-rpc-ref))
-                    (snap (rpc-json-opt engine sref (ObsGetSnapshotJson (self) sref) 1500)))
-               (if (and (not (null snap)) (ws/acr-ws-send-text conn snap))
-                 (ws-recv-loop conn engine pusher)
-                 nil))
+             (let ((sref (next-rpc-ref)))
+               (when-some (snap (rpc-json-opt engine sref (ObsGetSnapshotJson (self) sref) 1500))
+                 (if (ws/acr-ws-send-text conn snap)
+                   (ws-recv-loop conn engine pusher)
+                   nil)))
              nil)
            (try-send-engine engine (ObsWsDetach pusher))
            (try-send-ws pusher (WsSubStop))
@@ -1738,24 +1726,21 @@
     (let ((router (observer-router o))
           (ref (next-rpc-ref)))
       (send router (ObsGetEngine (self) ref))
-      (let ((rep (await-obs-reply-opt ref 2000)))
-        (if (null rep)
-          router
-          (match rep
-            ((ObsEngineReply _ e) e)
-            (_ router))))))
+      (if-some (rep (await-obs-reply-opt ref 2000))
+        (match rep
+          ((ObsEngineReply _ e) e)
+          (_ router))
+        router)))
 
   ;; Stop the router (which stops the engine supervisor and any live engine), returning t once it confirms.
   (def- stop-router ((router (pid ObsCmd))) -> bool (!io !actors !try)
     (let ((ref (next-rpc-ref)))
       (if (not (try-send-engine router (ObsRouterStop (self) ref)))
         nil
-        (let ((rep (await-obs-reply-opt ref 6000)))
-          (if (null rep)
-            nil
-            (match rep
-              ((ObsAck _ ok) ok)
-              (_ nil)))))))
+        (when-some (rep (await-obs-reply-opt ref 6000))
+          (match rep
+            ((ObsAck _ ok) ok)
+            (_ nil))))))
 
   ;; Start a supervised observer with explicit kill-token; fails closed on invalid port or empty token when allow-kill is t.
   ;; The HTTP/WS handlers and the handle hold the stable router, so they keep working across engine restarts.
@@ -1779,7 +1764,7 @@
                               (lambda ((conn ws/WsConn)) -> sym (obs-ws-dispatch router conn))
                               (ws/acr-ws-default-opts))
                             nil))
-                  (wport (if (null ws-srv) 0 (ws/acr-ws-port ws-srv)))
+                  (wport (if-some (w ws-srv) (ws/acr-ws-port w) 0))
                   (html-body (render-dashboard-html opts wport active-token))
                   (http-srv (http/acr-http-start port
                               (lambda ((req http/HttpReq)) -> http/HttpResp
@@ -1787,18 +1772,18 @@
                               (let (((hopts http/HttpStartOpts)
                                      (map ':read-timeout-ms (obsopts-read-timeout-ms opts))))
                                 hopts))))
-             (if (null http-srv)
-               (let ((sref (next-rpc-ref)))
-                 (if (null ws-srv) nil (ws/acr-ws-stop ws-srv))
-                 (try-send-engine router (ObsShutdown me sref))
-                 (await-obs-reply-opt sref 1500)
-                 (stop-router router)
-                 nil)
-               (let* ((bound-port (http/acr-http-port http-srv))
+             (if-some (srv http-srv)
+               (let* ((bound-port (http/acr-http-port srv))
                       (pref (next-rpc-ref)))
                  (send router (ObsSetHttpPort me pref bound-port))
                  (await-obs-reply-opt pref 2000)
-                 (make-observer router bound-port wport http-srv ws-srv opts active-token)))))))))
+                 (make-observer router bound-port wport srv ws-srv opts active-token))
+               (let ((sref (next-rpc-ref)))
+                 (when-some (w ws-srv) (ws/acr-ws-stop w))
+                 (try-send-engine router (ObsShutdown me sref))
+                 (await-obs-reply-opt sref 1500)
+                 (stop-router router)
+                 nil))))))))
 
   ;; Start a supervised observer on port (0 = ephemeral), auto-generating a CSPRNG kill-token when allow-kill is t.
   (def observer-start-opts ((port i64) (opts ObsOpts)) -> (? Observer) (!io !fs-ro !actors !try)
@@ -1818,7 +1803,7 @@
           (router (observer-router o))
           (sref (next-rpc-ref)))
       (http/acr-http-stop (observer-http-srv o))
-      (if (null ws-srv) nil (ws/acr-ws-stop ws-srv))
+      (when-some (w ws-srv) (ws/acr-ws-stop w))
       (try-send-engine router (ObsShutdown me sref))
       (await-obs-reply-opt sref 1500)
       (stop-router router)))

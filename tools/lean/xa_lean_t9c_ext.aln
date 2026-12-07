@@ -963,7 +963,7 @@
   (if (not (pairp cls))
     (cons t t)
     (let ((sp (xal-split-match-clause (car cls))))
-      (if (null (at sp 0))
+      (if (or (null (at sp 0)) (eq (at sp 1) '__xt18a_end))
         (xal-t9c-check-ret-match (cdr cls) stags rkind tvenv cenv locs amaps tvmap ctx gname)
         (let* ((ntv (xal-t9c-raw-tag-pat (at sp 1) stags tvenv))
                (nc (xal-t9c-raw-pat-drop-b (at sp 1) cenv))

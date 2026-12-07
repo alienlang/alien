@@ -1,6 +1,6 @@
 ;;; bench/crypto/alien_arm.aln -- Alien -O2 arm for the classical + PQC crypto benchmark suite
 ;;; Usage: alien_arm --call main --args '("<action>")'
-;;; Actions: verify | <workload>, where <workload> is one of the 14 names in `workloads` below.
+;;; Actions: verify | <workload>, where <workload> is one of the 16 names in `workloads` below.
 ;;; Every workload is a deterministic loop whose final output is hashed by `verify`, so the exact
 ;;; loop that is timed is the loop that is cross-checked bit-for-bit against OpenSSL and Go.
 
@@ -36,9 +36,9 @@
 ;; Fixed per-workload iteration counts (identical in baseline_openssl.c and baseline_go.go).
 (def- iters ((w str)) -> i64
   (cond
-    ((equal w "aes128gcm_16k") 20000)
+    ((or (equal w "aes128gcm_16k") (equal w "aes256gcm_16k")) 20000)
     ((equal w "chacha20poly1305_16k") 10000)
-    ((equal w "sha256_64k") 10000)
+    ((or (equal w "sha256_64k") (equal w "sha512_64k")) 10000)
     ((equal w "sha3_256_16k") 2000)
     ((equal w "x25519") 1000)
     ((or (equal w "ed25519_sign") (equal w "ed25519_verify")) 1000)
@@ -58,6 +58,15 @@
       (must (and (stringp back) (fx= (len back) (len pt))) "aes128gcm open")
       (aes-loop (fx+ i 1) n key nonce aad (sub ct 0 (len pt)) ct))))
 
+;; AES-256-GCM chain with the same structure as aes-loop.
+(def- aes256-loop ((i i64) (n i64) (key str) (nonce str) (aad str) (pt str) (last str)) -> str
+  (if (fx>= i n)
+    last
+    (let* ((ct (bytes-aes256-gcm-seal key nonce aad pt))
+           (back (bytes-aes256-gcm-open key nonce aad ct)))
+      (must (and (stringp back) (fx= (len back) (len pt))) "aes256gcm open")
+      (aes256-loop (fx+ i 1) n key nonce aad (sub ct 0 (len pt)) ct))))
+
 ;; ChaCha20-Poly1305 chain with the same structure as aes-loop.
 (def- chacha-loop ((i i64) (n i64) (key str) (nonce str) (aad str) (pt str) (last str)) -> str
   (if (fx>= i n)
@@ -70,6 +79,10 @@
 ;; Hash the fixed buffer n times with the SHA-NI `sha256` builtin, returning the last digest.
 (def- sha256-loop ((i i64) (n i64) (buf str) (last str)) -> str
   (if (fx>= i n) last (sha256-loop (fx+ i 1) n buf (sha256 buf))))
+
+;; Hash the fixed buffer n times with the `bytes-sha512` builtin, returning the last digest.
+(def- sha512-loop ((i i64) (n i64) (buf str) (last str)) -> str
+  (if (fx>= i n) last (sha512-loop (fx+ i 1) n buf (bytes-sha512 buf))))
 
 ;; Hash the fixed buffer n times with SHA3-256, returning the last digest.
 (def- sha3-loop ((i i64) (n i64) (buf str) (last str)) -> str
@@ -151,8 +164,10 @@
         (aad (gen 16 37 3)))
     (cond
       ((equal w "aes128gcm_16k") (aes-loop 0 n (gen 16 37 1) (gen 12 37 2) aad pt ""))
+      ((equal w "aes256gcm_16k") (aes256-loop 0 n (gen 32 37 13) (gen 12 37 14) aad pt ""))
       ((equal w "chacha20poly1305_16k") (chacha-loop 0 n (gen 32 37 4) (gen 12 37 5) aad pt ""))
       ((equal w "sha256_64k") (sha256-loop 0 n (gen 65536 131 17) ""))
+      ((equal w "sha512_64k") (sha512-loop 0 n (gen 65536 131 17) ""))
       (t (sha3-loop 0 n pt "")))))
 
 ;; Run the elliptic-curve workloads for n iterations and return their final output bytes.
@@ -193,14 +208,15 @@
 
 ;; Ordered workload names shared by every arm and by run.aln.
 (def- workloads () -> (list str)
-  (list "aes128gcm_16k" "chacha20poly1305_16k" "sha256_64k" "sha3_256_16k" "x25519"
+  (list "aes128gcm_16k" "aes256gcm_16k" "chacha20poly1305_16k" "sha256_64k" "sha512_64k" "sha3_256_16k" "x25519"
         "ed25519_sign" "ed25519_verify" "p256_sign" "p256_verify"
         "mlkem768_keygen" "mlkem768_encaps" "mlkem768_decaps" "mldsa65_sign" "mldsa65_verify"))
 
 ;; Dispatch one workload family for n iterations.
 (def- run-workload ((w str) (n i64)) -> str
   (cond
-    ((or (equal w "aes128gcm_16k") (equal w "chacha20poly1305_16k") (equal w "sha256_64k") (equal w "sha3_256_16k"))
+    ((or (equal w "aes128gcm_16k") (equal w "aes256gcm_16k") (equal w "chacha20poly1305_16k") (equal w "sha256_64k")
+         (equal w "sha512_64k") (equal w "sha3_256_16k"))
      (run-sym w n))
     ((or (equal w "x25519") (equal w "ed25519_sign") (equal w "ed25519_verify") (equal w "p256_sign")
          (equal w "p256_verify"))

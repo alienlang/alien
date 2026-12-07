@@ -1804,6 +1804,7 @@
 (def- xrt-fmt-check-test-files ()
   (list "tests/exp_prox_opt_test.aln" "tests/exp_prox_opt_edge_test.aln" "tests/compiler/p10_phi_clo_sroa_test.aln"
         "tests/multi_target/p10_a64_codegen_w2_test.aln"
+        "tests/multi_target/p10_mt_apple_android_ml_test.aln"
         "tests/tooling_harness_check.aln" "tests/t2_cli_flags.aln" "tests/act2_oom_check.aln"
                         "tests/rt3_tls_check.aln" "tests/dwarf_debuginfo_test.aln"
                         "tests/run_alien_s_selftest.aln" "tests/run_alien_s_num_selftest.aln"
@@ -1956,6 +1957,15 @@
       (xrt-cmd-job "exp-lz4-test" ""
         (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "lz4")) env wd nil))))
 
+;; Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite.
+(def xrt-mt-ml-jobs (cfg)
+  (let* ((repo (get cfg "repo"))
+         (wd (if (get cfg "need-cd") repo nil))
+         (env (list (cons "PATH" (get cfg "script-path")))))
+    (list
+      (xrt-cmd-job "p10-mt-apple-android-ml" ""
+        (xrt-aln-script repo "tests/multi_target/p10_mt_apple_android_ml_test.aln" nil) env wd 300))))
+
 ;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 (def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)
   (list
@@ -2025,6 +2035,9 @@
     (xrt-mk-job 'temp-cmd "air-m6-selfhost" ""
       (vec repo need-cd "air-m6s"
            (xrt-aln-script repo "tests/air_m6_selfhost.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p10-autovec-v3" ""
+      (vec repo need-cd "p10-autovec-v3"
+           (xrt-aln-script repo "tests/compiler/p10_autovec_v3_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p10-phi-clo-sroa" ""
       (vec repo need-cd "p10pcs"
            (xrt-aln-script repo "tests/compiler/p10_phi_clo_sroa_test.aln" nil) env-s))))
@@ -2305,7 +2318,7 @@
   (let ((test-config (sh/mktemp-dir "alien-tcfg")))
     (if (null test-config)
       (xrt-record-step st "test-config" "failed to create temp XDG_CONFIG_HOME dir\n" 1 "" "")
-      (let* ((w1 (append (xrt-wave1-jobs cfg irv-log) (xrt-compression-jobs cfg)))
+      (let* ((w1 (append (xrt-wave1-jobs cfg irv-log) (append (xrt-compression-jobs cfg) (xrt-mt-ml-jobs cfg))))
              (st1 (if (> jobs 1)
                     (xrt-run-wave st jobs w1)
                     (xrt-run-serial-list st w1)))

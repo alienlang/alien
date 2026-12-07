@@ -3526,7 +3526,22 @@
          "poly1305-clamp-limb,poly1305-mulred-limb,poly1305-freeze-limb"
          (list "  (def- poly1305-clamp-limb " "  (defmacro poly1305-mulred " "  (def- poly1305-mulred-limb "
                "  (def- poly1305-freeze-limb "))
-    (vec "Poly1305Proofs" 'proof "bench/verify/crypto/Poly1305Proofs.lean" nil nil)))
+    (vec "Poly1305Proofs" 'proof "bench/verify/crypto/Poly1305Proofs.lean" nil nil)
+    (vec "ChaChaGhashExtracted" 'extracted "bench/verify/crypto/ChaChaGhashExtracted.lean"
+         "lib/exp/crypto.aln,lib/exp/crypto_hpke.aln" (rv-chacha-ghash-roots) (rv-chacha-ghash-heads))))
+
+;; alien-lean roots of ChaChaGhashExtracted: the ChaCha20 quarter round and the GHASH carry-less multiply,
+;; GCM reduction and byte-swap helpers.
+(def rv-chacha-ghash-roots ()
+  (cat "chacha20-qr-word,bswap32,clmul-32x16,clmul-32x32-word,clmul-64x64-word,shr128-word,ghash-shr-mix,"
+       "ghash-reduce-word,ghash-mul-word"))
+
+;; Declaration heads sliced from lib/exp/crypto.aln and lib/exp/crypto_hpke.aln for ChaChaGhashExtracted.
+(def rv-chacha-ghash-heads ()
+  (list "  (defmacro chacha20-qr " "  (def- chacha20-qr-word " "  (def- bswap32 " "  (def- clmul-32x16 "
+        "  (defmacro clmul-32x32-let " "  (def- clmul-32x32-word " "  (defmacro clmul-64x64-let "
+        "  (def- clmul-64x64-word " "  (def- shr128-word " "  (def- ghash-shr-mix " "  (defmacro ghash-reduce-body "
+        "  (def- ghash-reduce-word " "  (defmacro ghash-mul-body " "  (def- ghash-mul-word "))
 
 ;; True when line starts with one of the declaration heads.
 (def rv-crypto-head-p (line heads)
@@ -3543,20 +3558,30 @@
                      (and active (or (equal line "") (s/starts-with line "    "))))))
       (rv-crypto-slice (cdr lines) heads keep (if keep (cons (cat line "\n") acc) acc)))))
 
+;; Reads every comma-separated source path in order and appends its sliced declaration blocks (the heads of
+;; entry) to acc. Returns ('ok . text) or ('err . msg) naming the first unreadable path.
+(def rv-crypto-slice-sources (root entry paths acc) (!fs-ro !exec !try)
+  (if (null paths)
+    (cons 'ok acc)
+    (let ((rd (rv-read-nonlink-file (sh/path-join root (car paths)))))
+      (if (not (car rd))
+        (cons 'err (cat (at entry 0) ": cannot read " (car paths) ": " (cdr rd)))
+        (rv-crypto-slice-sources root entry (cdr paths)
+          (cat acc (rv-crypto-slice (s/split-lines (cdr rd)) (at entry 5) nil nil)))))))
+
 ;; The source file alien --expand-macros reads for entry: the module itself, or its sliced declarations written
-;; to work-dir. Returns ('ok . path) or ('err . msg).
+;; to work-dir (a sliced entry may name several comma-separated sources, sliced and joined in order). Returns
+;; ('ok . path) or ('err . msg).
 (def rv-crypto-source (root entry work-dir) (!fs !exec !try)
-  (let ((src (sh/path-join root (at entry 3))))
-    (if (not (fx> (len entry) 5))
-      (cons 'ok src)
-      (let* ((rd (rv-read-nonlink-file src))
-             (body (if (car rd) (rv-crypto-slice (s/split-lines (cdr rd)) (at entry 5) nil nil) ""))
-             (out (sh/path-join work-dir (cat (at entry 0) ".slice.aln"))))
-        (cond
-          ((not (car rd)) (cons 'err (cat (at entry 0) ": cannot read " (at entry 3) ": " (cdr rd))))
-          ((fx= (len body) 0) (cons 'err (cat (at entry 0) ": no declarations to extract in " (at entry 3))))
-          (t (let ((w (rv-try-write-file out body)))
-               (if (car w) (cons 'ok out) (cons 'err (cat (at entry 0) ": " (cdr w)))))))))))
+  (if (not (fx> (len entry) 5))
+    (cons 'ok (sh/path-join root (at entry 3)))
+    (let* ((rd (rv-crypto-slice-sources root entry (s/split-char (at entry 3) ",") ""))
+           (out (sh/path-join work-dir (cat (at entry 0) ".slice.aln"))))
+      (cond
+        ((not (eq (car rd) 'ok)) rd)
+        ((fx= (len (cdr rd)) 0) (cons 'err (cat (at entry 0) ": no declarations to extract in " (at entry 3))))
+        (t (let ((w (rv-try-write-file out (cdr rd))))
+             (if (car w) (cons 'ok out) (cons 'err (cat (at entry 0) ": " (cdr w))))))))))
 
 ;; The crypto bridge entry named exactly nm, or nil.
 (def rv-crypto-module-entry (nm)
