@@ -127,10 +127,25 @@
         ((equal lang "rust") (xar-t21-bor-view-rust ety head kw env stbl))
         (t (xar-render-type-in ety lang kw env stbl))))))
 
-;; Render a borrowed C++20 parameter type as `const T&`, keeping any trailing record block comment outside `&`.
+;; Index of the first ` /* ` comment outside every `<...>` and `(...)` of rendered C++ type `b` (the trailing record
+;; or length note that must follow the `&`), or -1. Element comments such as `std::vector<AlMap /* record */>` stay put.
+(def- xar-t21-cpp-top-cmt ((b str) (i i64) (depth i64)) -> i64
+  (cond
+    ((fx>= (fx+ i 1) (len b)) -1)
+    ((and (fx= (at b i) 47) (fx= (at b (fx+ i 1)) 42))
+     (if (fx= depth 0)
+       (if (and (fx> i 0) (fx= (at b (fx- i 1)) 32)) (fx- i 1) i)
+       (let ((e (string-find b "*/" (fx+ i 2))))
+         (if (fx< e 0) -1 (xar-t21-cpp-top-cmt b (fx+ e 2) depth)))))
+    ((or (fx= (at b i) 60) (fx= (at b i) 40)) (xar-t21-cpp-top-cmt b (fx+ i 1) (fx+ depth 1)))
+    ((or (and (fx= (at b i) 62) (not (and (fx> i 0) (fx= (at b (fx- i 1)) 45)))) (fx= (at b i) 41))
+     (xar-t21-cpp-top-cmt b (fx+ i 1) (fx- depth 1)))
+    (t (xar-t21-cpp-top-cmt b (fx+ i 1) depth))))
+
+;; Render a borrowed C++20 parameter type as `const T&`, keeping a trailing top-level block comment outside `&`.
 (def xar-t21-bor-view-cpp (ty kw env stbl) -> str
   (let* ((b (xar-cpp-render-type (xar-t21-bor-erase ty) kw env stbl))
-         (cpos (string-find b " /* " 0)))
+         (cpos (xar-t21-cpp-top-cmt b 0 0)))
     (if (fx>= cpos 0)
       (cat "const " (sub b 0 cpos) "&" (sub b cpos (len b)))
       (cat "const " b "&"))))
