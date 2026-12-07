@@ -265,6 +265,21 @@
       (let ((a (i32-vec-ref f i)) (b (i32-vec-ref f (fx+ i 1))) (c (i32-vec-ref f (fx+ i 2))))
         (and (not (line? pts a b c)) (support? pts a b c 0 n) (supports? pts f (fx+ i 3) n)))))
 
+  ;; Byte-exact XYZ key of one site, with both signed zeros canonicalized to the same point.
+  (def- xyz-key ((pts f64-vec) (i i64)) -> str
+    (let* ((j (fx* 3 i)) (x (f64-vec-ref pts j)) (y (f64-vec-ref pts (fx+ j 1))) (z (f64-vec-ref pts (fx+ j 2))))
+      (strbuf-to-str (strbuf-push-f64! (strbuf-push-f64! (strbuf-push-f64! (strbuf-new 24) (if (f64= x 0.0) 0.0 x))
+        (if (f64= y 0.0) 0.0 y)) (if (f64= z 0.0) 0.0 z)))))
+
+  ;; Rejects two referenced site IDs at one point. Every hull corner is then a single surface vertex
+  ;; covering all k sheets, so Euler characteristic 2 forces k = 1 (no branched multiple cover).
+  (def- distinct-corners? ((pts f64-vec) (f i32-vec) (i i64) (seen (map str i64))) -> bool
+    (if (fx= i (len f)) t
+      (let* ((v (i32-vec-ref f i)) (k (xyz-key pts v)) (w (get-or seen k -1)))
+        (cond ((fx< w 0) (distinct-corners? pts f (fx+ i 1) (put seen k v)))
+              ((fx= w v) (distinct-corners? pts f (fx+ i 1) seen))
+              (t nil)))))
+
   ;; Exact signed six-volume on the common grid, relative to original point zero.
   (def- six-loop ((g (vec int)) (f i32-vec) (i i64) (v int)) -> (r/Result int str)
     (if (fx= i (len f)) (r/Ok v)
@@ -277,12 +292,12 @@
       (match (p/grid-integers (hull3d-points (as-hull h)) exponent)
         ((r/Ok g) (six-loop g (hull3d-triangles (as-hull h)) 0 0)) ((r/Err e) (r/Err e)))))
 
-  ;; Independent certificate: closed connected manifold, supporting facets, positive signed volume.
+  ;; Independent certificate: closed connected manifold, distinct corners, supporting facets, positive signed volume.
   (def (hull3d-verify-hull a b) ((h a) (l b)) -> (r/Result bool str)
     (if (not (shape? h l)) (r/Err "hull3d: invalid hull layout")
       (let ((pts (hull3d-points (as-hull h))) (f (hull3d-triangles (as-hull h))))
         (cond ((fx> (fx* (fx/ (len pts) 3) (fx/ (len f) 3)) (work-limit l)) (r/Err "hull3d: verification budget"))
-              ((not (and (topology? f) (supports? pts f 0 (fx/ (len pts) 3)))) (r/Ok nil))
+              ((not (and (topology? f) (distinct-corners? pts f 0 (map)) (supports? pts f 0 (fx/ (len pts) 3)))) (r/Ok nil))
               (t (match (p/grid-exponent pts)
                    ((r/Ok e) (match (hull-six-volume h l e) ((r/Ok s) (r/Ok (> s 0))) ((r/Err e0) (r/Err e0))))
                    ((r/Err e) (r/Err e))))))))
