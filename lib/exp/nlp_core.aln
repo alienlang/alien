@@ -8,7 +8,7 @@
     nlp-result-lambda-hi nlp-result-kkt-primal nlp-result-kkt-dual nlp-result-kkt-comp
     nlp-result-iterations nlp-result-converged
     problem-parts options-tol options-iters limits-cells
-    parts-n parts-meq parts-mineq parts-lo parts-hi parts-exact-hess
+    parts-n parts-meq parts-mineq parts-lo parts-hi parts-exact-first parts-exact-hess
     eval-obj eval-grad eval-cons eval-jac eval-hess kkt-core vfinite? inf-f64 obj-scale)
 
   ;; Dense budgets: variables, total constraints, and lanes of the largest packed workspace.
@@ -293,6 +293,9 @@
 
   ;; Upper bounds of checked parts, empty when malformed.
   (def (parts-hi a) ((p a)) -> f64-vec (if (and (vecp p) (parts-ok? p)) (p-hi (as-parts p)) (f64-vec-make 0 0.0)))
+
+  ;; True when checked parts carry exact first derivatives rather than central differences.
+  (def (parts-exact-first a) ((p a)) -> bool (and (vecp p) (parts-ok? p) (eq (at p 12) t)))
 
   ;; True when checked parts carry an exact Lagrangian Hessian.
   (def (parts-exact-hess a) ((p a)) -> bool (and (vecp p) (parts-ok? p) (eq (at p 13) t)))
