@@ -1411,16 +1411,22 @@ def xa_push_u64_raw(n, acc):
         a1 = cons(xa_pk_u32(lo), acc)
         return cons(xa_pk_u32(hi), a1)
 
-# Emit cnt bytes of NOP alignment padding as few instructions using pre-packed 1..7-byte fixnum chunks: the
-# recommended multi-byte forms 0F 1F /0 (3..7 bytes) and 90 / 90 90 for 1..2, so fall-through paths decode fast.
+# Emit cnt bytes of NOP alignment padding as few instructions using Intel/AMD/GAS canonical 1..10-byte forms
+# (66 90 for 2B, 0F 1F /0 for 3..10B) pre-packed into fixnum chunks so fall-through paths decode fast.
 def xa_push_nops_raw(cnt, acc):
     if (cnt <= 0):
         return acc
-    elif (cnt >= 7):
-        return xa_push_nops_raw(al_wrap((cnt - 7)), cons(504403158273892111, acc))
+    elif (cnt >= 10):
+        return xa_push_nops_raw(al_wrap((cnt - 10)), cons(288230376151711744, cons(432346131684339302, acc)))
     else:
         __xar_case_k = cnt
-        if al_equal(__xar_case_k, 6):
+        if al_equal(__xar_case_k, 9):
+            return cons(288230376151711744, cons(360287972406267750, acc))
+        elif al_equal(__xar_case_k, 8):
+            return cons(288230376151711744, cons(288230376160370447, acc))
+        elif al_equal(__xar_case_k, 7):
+            return cons(504403158273892111, acc)
+        elif al_equal(__xar_case_k, 6):
             return cons(432345565370453862, acc)
         elif al_equal(__xar_case_k, 5):
             return cons(360287970194104079, acc)
@@ -1429,7 +1435,7 @@ def xa_push_nops_raw(cnt, acc):
         elif al_equal(__xar_case_k, 3):
             return cons(216172782113791759, acc)
         elif al_equal(__xar_case_k, 2):
-            return cons(144115188075892880, acc)
+            return cons(144115188075892838, acc)
         else:
             return cons(72057594037928080, acc)
 
