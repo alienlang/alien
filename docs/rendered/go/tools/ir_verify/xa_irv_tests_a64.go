@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 46 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 47 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1978,10 +1978,10 @@ func xavA64NegB4CasesB() []any {
 					[]any{alSym("lbl"), "xfn_b4n36"},
 					[]any{alSym("stp-pre"), 29, 30, 31, -2},
 					[]any{alSym("mov-rr"), 29, 31},
-					[]any{alSym("b"), "xfn_other"},
+					[]any{alSym("b"), "xfn:other"},
 				},
 			),
-			"tail branch to xfn_other with unbalanced x29/x30 frame still active",
+			"tail branch to xfn:other with unbalanced x29/x30 frame still active",
 		},
 		[]any{
 			"a64-neg-b4-nested-frame",
@@ -3175,10 +3175,10 @@ func xavA64NegW6A6Cases() []any {
 				[]any{
 					[]any{alSym("lbl"), "xfn_w6c16"},
 					[]any{alSym("fmov-dd"), 8, 0},
-					[]any{alSym("b"), "xfn_other"},
+					[]any{alSym("b"), "xfn:other"},
 				},
 			),
-			"tail branch to xfn_other with unrestored callee-saved register(s) mask=128",
+			"tail branch to xfn:other with unrestored callee-saved register(s) mask=128",
 		},
 		[]any{
 			"a64-neg-w6-a6-cond-tail-dirty",
@@ -3188,12 +3188,12 @@ func xavA64NegW6A6Cases() []any {
 				[]any{
 					[]any{alSym("lbl"), "xfn_w6c17"},
 					[]any{alSym("fsqrt-d"), 14, 0},
-					[]any{alSym("cbz"), 0, "xfn_other"},
+					[]any{alSym("cbz"), 0, "xfn:other"},
 					[]any{alSym("fmov-dd"), 14, 0},
 					[]any{alSym("ret")},
 				},
 			),
-			"conditional tail branch to xfn_other with unrestored callee-saved register(s) mask=8192",
+			"conditional tail branch to xfn:other with unrestored callee-saved register(s) mask=8192",
 		},
 	}
 }
@@ -3669,10 +3669,10 @@ func xavA64NegW6CatchCases() []any {
 				[]any{
 					[]any{alSym("mov-rr"), 31, 29},
 					[]any{alSym("ldp-post"), 29, 30, 31, 2},
-					[]any{alSym("b"), "xfn_other"},
+					[]any{alSym("b"), "xfn:other"},
 				},
 			),
-			"tail branch to xfn_other with own catch record still installed",
+			"tail branch to xfn:other with own catch record still installed",
 		},
 		[]any{
 			"a64-neg-w6-unwind-tail-record-installed",
@@ -6414,6 +6414,480 @@ func xavA64NegW87Cases() []any {
 			),
 			"xfn_w87a12: static closure record xclo:w87ext of a function this dump does not define",
 		},
+		[]any{
+			"a64-neg-r85-ext-xfn-colon-reader",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn:r85g1",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn:r85g1"},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("b"), "xfn:r85e1"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("ret")},
+						},
+					},
+					xavA64W87Reader("xfn:r85e1"),
+				},
+			},
+			"xfn:r85e1: externally callable entry reads x9 as its closure environment on entry; another unit can enter it without a verified environment",
+		},
+		[]any{
+			"a64-neg-r85-ext-objpfx-reader",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"o5a1_xfn_r85g2",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "o5a1_xfn_r85g2"},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("b"), "o5a1_xfn_r85e2"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("ret")},
+						},
+					},
+					xavA64W87Reader("o5a1_xfn_r85e2"),
+				},
+			},
+			"o5a1_xfn_r85e2: externally callable entry reads x9 as its closure environment on entry; another unit can enter it without a verified environment",
+		},
+		[]any{
+			"a64-neg-r85-ext-alien-reader",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_r85g3",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_r85g3"},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("b"), "alien_r85e3"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("ret")},
+						},
+					},
+					xavA64W87Reader("alien_r85e3"),
+				},
+			},
+			"forbidden AArch64 MIR function label outside the user code namespaces: alien_r85e3",
+		},
+		[]any{
+			"a64-neg-r85-cross-unit-xfn-colon-tier-b",
+			true,
+			xavA64Dump(
+				"xfn_r85a4",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r85a4"},
+					[]any{alSym("adr-lbl"), 0, "xfn:r85ext"},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_r85a4@1: forbidden cross-unit code address under --strict-unpriv: xfn:r85ext",
+		},
+	}
+}
+
+// Negative R85b fixtures (HIGH-1, MED-1, LOW-1): caller-side cross-unit non-exported targets (`b`/`adr-lbl`/
+// `rt_tail_guard`), AArch64 function-label namespace checks, non-canonical `<pfx>xclo_lam_*` unit-private records,
+// and `adr-ldr-x` namespace-aware rejections.
+// local
+func xavA64NegR85bCases() []any {
+	return []any{
+		[]any{
+			"a64-neg-r85b-b-plain-evil",
+			nil,
+			xavA64Dump(
+				"xfn_r85b1",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r85b1"},
+					[]any{alSym("movz"), 9, 42, 0},
+					[]any{alSym("b"), "evil"},
+				},
+			),
+			"xfn_r85b1@2: forbidden cross-unit call/jump to non-exported label: evil",
+		},
+		[]any{
+			"a64-neg-r85b-b-pfxlam",
+			nil,
+			xavA64Dump(
+				"xfn_r85b2",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r85b2"},
+					[]any{alSym("movz"), 9, 42, 0},
+					[]any{alSym("b"), "o5a1_xfn_lam_0"},
+				},
+			),
+			"xfn_r85b2@2: forbidden cross-unit call/jump to non-exported label: o5a1_xfn_lam_0",
+		},
+		[]any{
+			"a64-neg-r85b-b-bare-xfn",
+			nil,
+			xavA64Dump(
+				"xfn_r85b3",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r85b3"},
+					[]any{alSym("movz"), 9, 42, 0},
+					[]any{alSym("b"), "xfn_evil"},
+				},
+			),
+			"xfn_r85b3@2: forbidden cross-unit call/jump to non-exported label: xfn_evil",
+		},
+		[]any{
+			"a64-neg-r85b-b-deadlam",
+			nil,
+			xavA64Dump(
+				"xfn_r85b4",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r85b4"},
+					[]any{alSym("movz"), 9, 42, 0},
+					[]any{alSym("b"), "xfn_lam_78"},
+				},
+			),
+			"xfn_r85b4@2: forbidden cross-unit call/jump to non-exported label: xfn_lam_78",
+		},
+		[]any{
+			"a64-neg-r85b-tg-plain-evil",
+			nil,
+			xavA64Dump(
+				"xfn_r85b5",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r85b5"},
+					[]any{alSym("adr-lbl"), 10, "evil"},
+					[]any{alSym("movz"), 9, 42, 0},
+					[]any{alSym("b"), "rt_tail_guard"},
+				},
+			),
+			"xfn_r85b5@3: rt_tail_guard target x10 is not a verified closure code word or function entry",
+		},
+		[]any{
+			"a64-neg-r85b-adr-pfxlam",
+			nil,
+			xavA64Dump(
+				"xfn_r85b6",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r85b6"},
+					[]any{alSym("adr-lbl"), 10, "o5a1_xfn_lam_0"},
+					[]any{alSym("movz"), 9, 42, 0},
+					[]any{alSym("b"), "rt_tail_guard"},
+				},
+			),
+			"xfn_r85b6@1: forbidden cross-unit adr-lbl of non-exported code label: o5a1_xfn_lam_0",
+		},
+		[]any{
+			"a64-neg-r85b-fn-lbl-plain",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"ground",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "ground"},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("b"), "evil"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("ret")},
+						},
+					},
+					xavA64W87Reader("evil"),
+				},
+			},
+			"forbidden AArch64 MIR function label outside the user code namespaces: ground",
+		},
+		[]any{
+			"a64-neg-r85b-fn-lbl-dash",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"o-5_xfn:g",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "o-5_xfn:g"},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("b"), "o-5_xfn:evil"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("ret")},
+						},
+					},
+					xavA64W87Reader("o-5_xfn:evil"),
+				},
+			},
+			"forbidden AArch64 MIR function label outside the user code namespaces: o-5_xfn:g",
+		},
+		[]any{
+			"a64-neg-r85b-ext-pfx-colon-reader",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"o5a1_xfn:r85g3",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "o5a1_xfn:r85g3"},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("b"), "o5a1_xfn:r85e3"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("ret")},
+						},
+					},
+					xavA64W87Reader("o5a1_xfn:r85e3"),
+				},
+			},
+			"o5a1_xfn:r85e3: externally callable entry reads x9 as its closure environment on entry; another unit can enter it without a verified environment",
+		},
+		[]any{
+			"a64-neg-r85b-sclo-pfxlam-noncanon",
+			nil,
+			xavA64Dump(
+				"xfn_r85b10",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r85b10"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("adr-lbl-add"), 0, "o5a1_xclo_lam_foo", 4},
+					[]any{alSym("and-bm"), 17, 0, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("mov-rr"), 9, 0},
+					[]any{alSym("ldur-x"), 16, 0, 4},
+					[]any{alSym("blr"), 16},
+					[]any{alSym("lbl"), ".Lx"},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_r85b10: static closure record o5a1_xclo_lam_foo of a function this dump does not define",
+		},
+		[]any{
+			"a64-neg-r85b-adr-ldr-xfn-colon",
+			nil,
+			xavA64Dump(
+				"xfn_r85b11",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r85b11"},
+					[]any{alSym("adr-ldr-x"), 0, "xfn:foo"},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_r85b11@1: forbidden adr-ldr-x of code or jump-table label: xfn:foo",
+		},
+		[]any{
+			"a64-neg-r85b-adr-ldr-pfx-xfn",
+			nil,
+			xavA64Dump(
+				"xfn_r85b12",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r85b12"},
+					[]any{alSym("adr-ldr-x"), 0, "o5a1_xfn_foo"},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_r85b12@1: forbidden adr-ldr-x of code or jump-table label: o5a1_xfn_foo",
+		},
+		[]any{
+			"a64-neg-r85b-adr-ldr-pfx-jtbl",
+			nil,
+			xavA64Dump(
+				"xfn_r85b13",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r85b13"},
+					[]any{alSym("adr-ldr-x"), 0, "o5a1_xjtbl_3"},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_r85b13@1: forbidden adr-ldr-x of code or jump-table label: o5a1_xjtbl_3",
+		},
+		[]any{
+			"a64-neg-r85b-adr-ldr-alien",
+			nil,
+			xavA64Dump(
+				"xfn_r85b14",
+				[]any{
+					[]any{alSym("lbl"), "xfn_r85b14"},
+					[]any{alSym("adr-ldr-x"), 0, "alien_foo"},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn_r85b14@1: forbidden adr-ldr-x of code or jump-table label: alien_foo",
+		},
+		[]any{
+			"a64-neg-r85c-xaotop-reader",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_r85c1",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_r85c1"},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("b"), "xfn_xa_top_o9c3_"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("ret")},
+						},
+					},
+					xavA64W87Reader("xfn_xa_top_o9c3_"),
+				},
+			},
+			"xfn_xa_top_o9c3_: root entrypoint reads x9 as its closure environment on entry, but no verified caller in this dump passes it one",
+		},
+		[]any{
+			"a64-neg-r85c-mid-xfn-colon-lbl",
+			nil,
+			xavA64Dump(
+				"xfn:r85cg",
+				[]any{
+					[]any{alSym("lbl"), "xfn:r85cg"},
+					[]any{alSym("and-bm"), 17, 0, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("mov-rr"), 9, 0},
+					[]any{alSym("lbl"), "xfn:mid"},
+					[]any{alSym("ldur-x"), 0, 9, 36},
+					[]any{alSym("lbl"), ".Lx"},
+					[]any{alSym("ret")},
+				},
+			),
+			"xfn:r85cg@5: forbidden AArch64 label definition outside local code namespaces: xfn:mid",
+		},
+		[]any{
+			"a64-neg-r85d-wp-top-reader",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_r85d1",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_r85d1"},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("b"), "xfn_r85d1e"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("ret")},
+						},
+					},
+					xavA64W87Reader("xfn_r85d1e"),
+				},
+			},
+			"xfn_r85d1e: top-level function reads x9 as its closure environment on entry; the host enters it through its static closure record",
+		},
+		[]any{
+			"a64-neg-r85d-wp-top-fwd",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_r85d2",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_r85d2"},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("b"), "xfn_r85d2e"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_r85d2e",
+						0,
+						32,
+						true,
+						[]any{[]any{alSym("lbl"), "xfn_r85d2e"}, []any{alSym("b"), "xfn_lam_85d2"}},
+					},
+					xavA64W87Reader("xfn_lam_85d2"),
+				},
+			},
+			"xfn_r85d2e: top-level function reads x9 as its closure environment on entry; the host enters it through its static closure record",
+		},
 	}
 }
 
@@ -6510,6 +6984,23 @@ func xavA64W87PosCases() []any {
 					[]any{alSym("lbl"), "xfn_w87ap4"},
 					[]any{alSym("adr-lbl-add"), 0, "xclo:w87ext", 4},
 					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-r85-sclo-xclo-colon-call",
+			true,
+			xavA64W87Call(
+				"xfn:r85ap5",
+				[]any{[]any{alSym("adr-lbl-add"), 0, "xclo:r85h5", 4}},
+				[]any{
+					[]any{
+						"xfn:r85h5",
+						0,
+						32,
+						true,
+						[]any{[]any{alSym("lbl"), "xfn:r85h5"}, []any{alSym("movz"), 0, 7, 0}, []any{alSym("ret")}},
+					},
 				},
 			),
 		},
@@ -6896,7 +7387,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 																	xavA64NegW7FuelCases(),
 																	append(
 																		xavA64NegW7EnvCases(),
-																		append(xavA64NegW8Cases(), append(xavA64NegW8r2Cases(), xavA64NegW87Cases())),
+																		append(
+																			xavA64NegW8Cases(),
+																			append(xavA64NegW8r2Cases(), append(xavA64NegW87Cases(), xavA64NegR85bCases())),
+																		),
 																	),
 																),
 															),

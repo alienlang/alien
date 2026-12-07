@@ -2877,6 +2877,10 @@ function xavAmirVerifyFn(fent, fnEntries, rtTbls, codeLbls) {
       return [vok, vmsg, vn];
     } else if (stringp(rootV)) {
       return [null, (fnName + rootV), vn];
+    } else if (al_truthy(xavEnvExtEntryP(fnName))) {
+      return [null, (fnName + ": externally callable entry reads r10 as its closure environment on entry;" + " another unit can enter it without a verified environment"), vn];
+    } else if (al_eq(rootV, sym("wp-top"))) {
+      return [null, (fnName + ": top-level function reads r10 as its closure environment on entry;" + " the host enters it through its static closure record"), vn];
     } else {
       return [null, (fnName + ": root entrypoint reads r10 as its closure environment on entry, but no verified" + " caller in this dump passes it one (no function that does not read r10 itself reaches it" + " through direct transfers or entry addresses)"), vn];
     }
