@@ -1389,6 +1389,34 @@
         (filter-all-i32-le-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1))
         (filter-all-i32-le-nn d k (fx+ i 1) n out o))))
 
+  (def- filter-all-i32-gt-nn ((d i32-vec) (k i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i n) (c/make-dwselvec out o)
+      (if (fx> (i32-vec-ref d i) k)
+        (filter-all-i32-gt-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1))
+        (filter-all-i32-gt-nn d k (fx+ i 1) n out o))))
+
+  (def- filter-all-i32-ge-nn ((d i32-vec) (k i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i n) (c/make-dwselvec out o)
+      (if (fx>= (i32-vec-ref d i) k)
+        (filter-all-i32-ge-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1))
+        (filter-all-i32-ge-nn d k (fx+ i 1) n out o))))
+
+  (def- filter-all-i32-or2eq-nn ((d i32-vec) (k1 i64) (k2 i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i n) (c/make-dwselvec out o)
+      (let ((x (i32-vec-ref d i)))
+        (if (or (fx= x k1) (fx= x k2))
+          (filter-all-i32-or2eq-nn d k1 k2 (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1))
+          (filter-all-i32-or2eq-nn d k1 k2 (fx+ i 1) n out o)))))
+
+  (def- filter-all-i32-colcmp-nn ((da i32-vec) (db i32-vec) (op p/DwCmpOp) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i n) (c/make-dwselvec out o)
+      (if (cmp-i64-op-p op (i32-vec-ref da i) (i32-vec-ref db i))
+        (filter-all-i32-colcmp-nn da db op (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1))
+        (filter-all-i32-colcmp-nn da db op (fx+ i 1) n out o))))
+
+  (def- simple-col-lit-pred-p ((pr p/DwPred)) -> bool
+    (match pr ((p/PredCmp _ (p/ExprCol _) (p/ExprLit _)) t) (_ nil)))
+
   (def- filter-all-i64-ge-nn ((d i64-vec) (k i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
     (if (fx>= i n) (c/make-dwselvec out o)
       (if (fx>= (i64-vec-ref d i) k)
@@ -1459,10 +1487,41 @@
                (match (dw-filter-chunk-all sc ch (p/PredCmp op1 (p/ExprCol c1) (p/ExprLit (s/DwValF64 v1))))
                  ((res/Err e) (res/Err e))
                  ((res/Ok sel1) (dw-filter-chunk-sel sc ch (p/PredCmp op2 (p/ExprCol c2) (p/ExprLit (s/DwValF64 v2))) sel1))))))
+          ;; Reorder total PredAnd so cheap (col op lit) executes BEFORE complex PredOr / nested PredAnd (Q12/Q19!).
           ((p/PredAnd l r)
-           (match (dw-filter-chunk-all sc ch l)
-             ((res/Err e) (res/Err e))
-             ((res/Ok sel1) (dw-filter-chunk-sel sc ch r sel1))))
+           (if (and (simple-col-lit-pred-p r) (not (simple-col-lit-pred-p l))
+                    (p/dw-pred-total-p l) (p/dw-pred-total-p r))
+             (match (dw-filter-chunk-all sc ch r)
+               ((res/Err e) (res/Err e))
+               ((res/Ok sel1) (dw-filter-chunk-sel sc ch l sel1)))
+             (match (dw-filter-chunk-all sc ch l)
+               ((res/Err e) (res/Err e))
+               ((res/Ok sel1) (dw-filter-chunk-sel sc ch r sel1)))))
+          ;; Fast 1-pass zero-SelVec (col = k1 OR col = k2) for non-null i32 (Q7/Q12/Q19!).
+          ((p/PredOr (p/PredCmp p/CmpEq (p/ExprCol c1) (p/ExprLit v1))
+                     (p/PredCmp p/CmpEq (p/ExprCol c2) (p/ExprLit v2)))
+           (let ((k1 (match v1 ((s/DwValI32 x) x) ((s/DwValI64 x) x) (_ -999999999999)))
+                 (k2 (match v2 ((s/DwValI32 x) x) ((s/DwValI64 x) x) (_ -999999999999))))
+             (if (and (fx= c1 c2) (not (fx= k1 -999999999999)) (not (fx= k2 -999999999999)))
+               (match (pvec-ref (c/dwchunk-cols ch) c1)
+                 ((c/ChunkI32 d val)
+                  (if (null val)
+                    (res/Ok (filter-all-i32-or2eq-nn d k1 k2 0 nr (i32-vec-make nr 0) 0))
+                    (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
+                 (_ (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
+               (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr)))))
+          ;; Fast 1-pass zero-SelVec non-null i32 col-vs-col comparison (Q4/Q12/Q21!).
+          ((p/PredCmp op (p/ExprCol ca) (p/ExprCol cb))
+           (let ((cols (c/dwchunk-cols ch)))
+             (match (pvec-ref cols ca)
+               ((c/ChunkI32 da va)
+                (match (pvec-ref cols cb)
+                  ((c/ChunkI32 db vb)
+                   (if (and (null va) (null vb))
+                     (res/Ok (filter-all-i32-colcmp-nn da db op 0 nr (i32-vec-make nr 0) 0))
+                     (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
+                  (_ (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr)))))
+               (_ (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))))
           ((p/PredCmp op (p/ExprCol col-idx) (p/ExprLit lit))
            (let ((col (pvec-ref (c/dwchunk-cols ch) col-idx)))
              (match col
@@ -1475,14 +1534,16 @@
                        (p/CmpNe (res/Ok (filter-all-i32-ne-nn d k 0 nr (i32-vec-make nr 0) 0)))
                        (p/CmpLt (res/Ok (filter-all-i32-lt-nn d k 0 nr (i32-vec-make nr 0) 0)))
                        (p/CmpLe (res/Ok (filter-all-i32-le-nn d k 0 nr (i32-vec-make nr 0) 0)))
-                       (_ (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr)))))
+                       (p/CmpGt (res/Ok (filter-all-i32-gt-nn d k 0 nr (i32-vec-make nr 0) 0)))
+                       (p/CmpGe (res/Ok (filter-all-i32-ge-nn d k 0 nr (i32-vec-make nr 0) 0)))))
                     ((s/DwValI64 k)
                      (match op
                        (p/CmpEq (res/Ok (filter-all-i32-eq-nn d k 0 nr (i32-vec-make nr 0) 0)))
                        (p/CmpNe (res/Ok (filter-all-i32-ne-nn d k 0 nr (i32-vec-make nr 0) 0)))
                        (p/CmpLt (res/Ok (filter-all-i32-lt-nn d k 0 nr (i32-vec-make nr 0) 0)))
                        (p/CmpLe (res/Ok (filter-all-i32-le-nn d k 0 nr (i32-vec-make nr 0) 0)))
-                       (_ (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr)))))
+                       (p/CmpGt (res/Ok (filter-all-i32-gt-nn d k 0 nr (i32-vec-make nr 0) 0)))
+                       (p/CmpGe (res/Ok (filter-all-i32-ge-nn d k 0 nr (i32-vec-make nr 0) 0)))))
                     (_ (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
                   (dw-filter-chunk-sel sc ch pred (c/dw-sel-all nr))))
                ((c/ChunkI64 d val)
