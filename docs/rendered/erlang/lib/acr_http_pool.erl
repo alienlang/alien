@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 76 fns, 13 structs | 47 effectful]
+% [Alien pure view (erlang) | 83 fns, 14 structs | 50 effectful]
 % effects: spawn=3
 -module(acr_http_pool).
--export([http_pool_default_opts/0, http_pool_new/1, http_pool_request_opts/10, http_pool_request/8, http_pool_stats/1, http_pool_close/1]).
+-export([http_pool_default_opts/0, http_pool_new/1, http_pool_request_opts/10, http_pool_dial/4, http_pool_dial_error/4, http_pool_request_pinned/9, http_pool_request/8, http_pool_stats/1, http_pool_close/1]).
 -export_type([respval/0]).
 
 %% Pool configuration bounds and default TLS client options.
@@ -9,6 +9,11 @@
 
 %% Strongly-typed pooled HTTP/HTTPS/H2 response with reuse, PSK resumption, and protocol telemetry.
 -record(httppoolresp, {status, headers, body, reused, resumed, protocol}).
+
+%% Opt-in pinned dial target: dial-ip (IPv4 literal) is dialed verbatim, authority ("host[:port]") is sent as
+%% Host / :authority with its host as TLS SNI, partition-key isolates per top-level site, tls-opts overlays the
+%% pool TLS options, and max-response-bytes > 0 caps the returned body (0 keeps the 16 MiB reader bound).
+-record(httppooldial, {dial_ip, authority, partition_key, tls_opts, max_response_bytes}).
 
 %% Aggregate runtime statistics snapshot returned by http-pool-stats.
 -record(httppoolstats, {requests, connects, reuses, stale_retries, idle_evictions, psk_resumptions, psk_tickets_cached, h2_conns_opened, h2_streams_muxed, idle_conns, active_conns}).
@@ -74,6 +79,19 @@ httppoolresp_resumed(#httppoolresp{resumed = Val}) -> Val.
 httppoolresp_with_resumed(Rec, Val) -> Rec#httppoolresp{resumed = Val}.
 httppoolresp_protocol(#httppoolresp{protocol = Val}) -> Val.
 httppoolresp_with_protocol(Rec, Val) -> Rec#httppoolresp{protocol = Val}.
+
+make_httppooldial(DialIp, Authority, PartitionKey, TlsOpts, MaxResponseBytes) -> #httppooldial{dial_ip = DialIp, authority = Authority, partition_key = PartitionKey, tls_opts = TlsOpts, max_response_bytes = MaxResponseBytes}.
+httppooldial_p(X) -> is_record(X, httppooldial).
+httppooldial_dial_ip(#httppooldial{dial_ip = Val}) -> Val.
+httppooldial_with_dial_ip(Rec, Val) -> Rec#httppooldial{dial_ip = Val}.
+httppooldial_authority(#httppooldial{authority = Val}) -> Val.
+httppooldial_with_authority(Rec, Val) -> Rec#httppooldial{authority = Val}.
+httppooldial_partition_key(#httppooldial{partition_key = Val}) -> Val.
+httppooldial_with_partition_key(Rec, Val) -> Rec#httppooldial{partition_key = Val}.
+httppooldial_tls_opts(#httppooldial{tls_opts = Val}) -> Val.
+httppooldial_with_tls_opts(Rec, Val) -> Rec#httppooldial{tls_opts = Val}.
+httppooldial_max_response_bytes(#httppooldial{max_response_bytes = Val}) -> Val.
+httppooldial_with_max_response_bytes(Rec, Val) -> Rec#httppooldial{max_response_bytes = Val}.
 
 make_httppoolstats(Requests, Connects, Reuses, StaleRetries, IdleEvictions, PskResumptions, PskTicketsCached, H2ConnsOpened, H2StreamsMuxed, IdleConns, ActiveConns) -> #httppoolstats{requests = Requests, connects = Connects, reuses = Reuses, stale_retries = StaleRetries, idle_evictions = IdleEvictions, psk_resumptions = PskResumptions, psk_tickets_cached = PskTicketsCached, h2_conns_opened = H2ConnsOpened, h2_streams_muxed = H2StreamsMuxed, idle_conns = IdleConns, active_conns = ActiveConns}.
 httppoolstats_p(X) -> is_record(X, httppoolstats).
@@ -252,6 +270,63 @@ origin_key_for(Scheme, Host, Port, Topts) ->
             false -> (Scheme ++ "://" ++ Host ++ ":" ++ al_str(Port))
         end
     end.
+
+%% True when s[i, n) holds no control byte, space or DEL (partition keys are opaque visible strings).
+% local
+% -spec visible_p(string(), integer(), integer()) -> boolean().
+visible_p(S, I, N) ->
+    case (I >= N) of
+        true -> true;
+        false -> case ((al_at(S, I) =< 32) orelse (al_at(S, I) =:= 127)) of
+            true -> nil;
+            false -> visible_p(S, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% Drop every caller header whose OWS-trimmed name is "host" (any case) so only the pinned authority is sent.
+% local
+% -spec strip_host_headers(#{string() => string()}, list(string()), #{string() => string()}) -> #{string() => string()}.
+strip_host_headers(Hdrs, Ks, Acc) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Acc;
+        false ->
+            K = al_car(Ks),
+            strip_host_headers(
+                Hdrs,
+                al_cdr(Ks),
+                case (acr_http_parse:http_ascii_lower(acr_http_parse:http_trim_ows(K)) =:= "host") of
+                    true -> Acc;
+                    false -> al_put(Acc, K, maps:get(K, Hdrs, nil))
+                end
+            )
+    end.
+
+%% Pool key binding partition-key, scheme, dial-ip, port, authority, body cap (an H2 connection's max-body) and,
+%% for TLS, the full TLS scope digest; the "dial:" prefix keeps it disjoint from every legacy origin key.
+% local
+% -spec dial_origin_key(string(), string(), integer(), string(), string(), #{atom() => string()}, integer()) -> string().
+dial_origin_key(Scheme, Ip, Port, Auth, Part, Topts, Cap) ->
+    TlsD = case (Scheme =:= "https") of
+        true -> tls_scope_digest("https", Ip, Port, Topts, "http/1.1");
+        false -> case (Scheme =:= "h2") of
+            true -> tls_scope_digest("h2", Ip, Port, Topts, "h2");
+            false -> ""
+        end
+    end,
+    ("dial:" ++ Scheme ++ "://" ++ Ip ++ ":" ++ al_str(Port) ++ "#" ++ sha256(
+    bytes_concat(
+        [
+            "alien-http-pool-dial-v1",
+            sha256(Scheme),
+            sha256(Ip),
+            sha256(al_str(Port)),
+            sha256(Auth),
+            sha256(Part),
+            sha256(TlsD),
+            sha256(al_str(Cap))
+        ]
+    )
+)).
 
 make_h2slot(Id, Client, InFlight, LastUsedNs, Draining) -> #h2slot{id = Id, client = Client, in_flight = InFlight, last_used_ns = LastUsedNs, draining = Draining}.
 h2slot_p(X) -> is_record(X, h2slot).
@@ -1429,8 +1504,8 @@ send_release_h1(Coord, Origin, Conn, Connected, Resumed, StaleRetry, Ticket, Me,
 %% Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
 % local
 % !caps: !io
-% -spec exchange_http(integer(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), boolean()) -> {httppoolresp() | nil, boolean(), boolean()}.
-exchange_http(Fd, Host, Port, Method, Path, Headers, Body, DeadlineNs, Reused) ->
+% -spec exchange_http(integer(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), integer(), boolean()) -> {httppoolresp() | nil, boolean(), boolean()}.
+exchange_http(Fd, Host, Port, Method, Path, Headers, Body, DeadlineNs, Cap, Reused) ->
     WMs = ms_left(DeadlineNs),
     case (WMs =< 0) of
         true -> al_vec([nil, nil, nil]);
@@ -1450,7 +1525,7 @@ exchange_http(Fd, Host, Port, Method, Path, Headers, Body, DeadlineNs, Reused) -
                                 false -> case (First =:= nil orelse First =:= []) of
                                     true -> al_vec([nil, nil, case al_truthy(Reused) of true -> (ms_left(DeadlineNs) > 5); false -> nil end]);
                                     false -> Rem2 = ms_left(DeadlineNs),
-                                    Res = acr_http_client:read_http_response_loop(
+                                    Res = acr_http_client:read_http_response_cap(
                                         Fd,
                                         First,
                                         Method,
@@ -1458,7 +1533,8 @@ exchange_http(Fd, Host, Port, Method, Path, Headers, Body, DeadlineNs, Reused) -
                                             true -> Rem2;
                                             false -> 1
                                         end,
-                                        16
+                                        16,
+                                        Cap
                                     ),
                                     Rm = al_car(Res),
                                     case (Rm =:= nil orelse Rm =:= []) of
@@ -1474,8 +1550,8 @@ exchange_http(Fd, Host, Port, Method, Path, Headers, Body, DeadlineNs, Reused) -
 %% Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
 % local
 % !caps: !io
-% -spec exchange_https(acr_tls:tlsconnection(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), boolean(), boolean()) -> {httppoolresp() | nil, boolean(), acr_tls:tlsconnection(), string(), boolean()}.
-exchange_https(Conn, Host, Port, Method, Path, Headers, Body, DeadlineNs, Reused, Resumed) ->
+% -spec exchange_https(acr_tls:tlsconnection(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), integer(), boolean(), boolean()) -> {httppoolresp() | nil, boolean(), acr_tls:tlsconnection(), string(), boolean()}.
+exchange_https(Conn, Host, Port, Method, Path, Headers, Body, DeadlineNs, Cap, Reused, Resumed) ->
     case (ms_left(DeadlineNs) =< 0) of
         true -> al_vec([nil, nil, Conn, "", nil]);
         false ->
@@ -1509,7 +1585,7 @@ exchange_https(Conn, Host, Port, Method, Path, Headers, Body, DeadlineNs, Reused
                                     false -> case (not is_list(al_cdr(Rd))) of
                                         true -> al_vec([nil, nil, al_car(Rd), acr_tls:acr_tls_take_ticket(al_car(Rd)), nil]);
                                         false -> Rem2 = ms_left(DeadlineNs),
-                                        Rr = acr_http_client:tls_read_http_response_loop(
+                                        Rr = acr_http_client:tls_read_http_response_cap(
                                             al_car(Rd),
                                             al_cdr(Rd),
                                             Method,
@@ -1517,7 +1593,8 @@ exchange_https(Conn, Host, Port, Method, Path, Headers, Body, DeadlineNs, Reused
                                                 true -> Rem2;
                                                 false -> 1
                                             end,
-                                            16
+                                            16,
+                                            Cap
                                         ),
                                         C3 = al_at(Rr, 3),
                                         Rm = al_at(Rr, 1),
@@ -1538,8 +1615,8 @@ exchange_https(Conn, Host, Port, Method, Path, Headers, Body, DeadlineNs, Reused
 %% Perform one fresh HTTP/1.1 connect + exchange under deadline-ns and release back to pool.
 % local
 % !caps: (!io !actors !try)
-% -spec run_fresh_http(pid(), string(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), integer(), boolean(), pid(), integer()) -> httppoolresp() | nil.
-run_fresh_http(Coord, Origin, Host, Port, Method, Path, Headers, Body, DeadlineNs, IdleNs, StaleRetry, Me, Tok) ->
+% -spec run_fresh_http(pid(), string(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), integer(), integer(), boolean(), pid(), integer()) -> httppoolresp() | nil.
+run_fresh_http(Coord, Origin, Host, Port, Method, Path, Headers, Body, DeadlineNs, Cap, IdleNs, StaleRetry, Me, Tok) ->
     CMs = ms_left(DeadlineNs),
     Fd = case (CMs > 0) of
         true -> acr_net:acr_tcp_connect_opt(Host, Port, CMs);
@@ -1550,7 +1627,7 @@ run_fresh_http(Coord, Origin, Host, Port, Method, Path, Headers, Body, DeadlineN
             send_release_h1(Coord, Origin, nil, nil, nil, StaleRetry, "", Me, Tok),
             nil;
         false ->
-            Ex = exchange_http(Fd, Host, Port, Method, Path, Headers, Body, DeadlineNs, nil),
+            Ex = exchange_http(Fd, Host, Port, Method, Path, Headers, Body, DeadlineNs, Cap, nil),
             Resp = al_at(Ex, 0),
             Ka = al_at(Ex, 1),
             RetConn = case ((not (Resp =:= nil orelse Resp =:= [])) andalso al_truthy(Ka)) of
@@ -1568,8 +1645,8 @@ run_fresh_http(Coord, Origin, Host, Port, Method, Path, Headers, Body, DeadlineN
 %% Perform one fresh HTTPS (TLS 1.3 + optional PSK ticket) connect + exchange under deadline-ns and release.
 % local
 % !caps: (!io !fs-ro !actors !try)
-% -spec run_fresh_https(pid(), string(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), integer(), #{atom() => string()}, string(), boolean(), pid(), integer()) -> httppoolresp() | nil.
-run_fresh_https(Coord, Origin, Host, Port, Method, Path, Headers, Body, DeadlineNs, IdleNs, Topts, Ticket, StaleRetry, Me, Tok) ->
+% -spec run_fresh_https(pid(), string(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), integer(), integer(), #{atom() => string()}, string(), boolean(), pid(), integer()) -> httppoolresp() | nil.
+run_fresh_https(Coord, Origin, Host, Port, Method, Path, Headers, Body, DeadlineNs, Cap, IdleNs, Topts, Ticket, StaleRetry, Me, Tok) ->
     CMs = ms_left(DeadlineNs),
     Sni = al_map_get_or(Topts, sni, Host),
     Copts0 = build_tls_opts(Topts, nil, Ticket, "http/1.1"),
@@ -1578,7 +1655,7 @@ run_fresh_https(Coord, Origin, Host, Port, Method, Path, Headers, Body, Deadline
     false -> 1
 end)),
     Conn = case (CMs > 0) of
-        true -> acr_tls:acr_tls_connect_opts(Host, Port, Sni, Copts);
+        true -> acr_http_client:tls_connect_safe(Host, Port, Sni, Copts);
         false -> nil
     end,
     case (Conn =:= nil orelse Conn =:= []) of
@@ -1587,7 +1664,7 @@ end)),
             nil;
         false ->
             Resumed = acr_tls:acr_tls_resumed(Conn),
-            Ex = exchange_https(Conn, Host, Port, Method, Path, Headers, Body, DeadlineNs, nil, Resumed),
+            Ex = exchange_https(Conn, Host, Port, Method, Path, Headers, Body, DeadlineNs, Cap, nil, Resumed),
             Resp = al_at(Ex, 0),
             Ka = al_at(Ex, 1),
             C3 = al_at(Ex, 2),
@@ -1645,8 +1722,8 @@ drain_cancel_h1(Coord, Origin, IdleNs, Me, Tok) ->
 %% Execute an HTTP/1.1 or HTTPS request under deadline-ns, retrying strictly on 0-byte stale keep-alive EOF/reset.
 % local
 % !caps: (!io !fs-ro !actors !try)
-% -spec exec_h1(httppool(), string(), boolean(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), #{atom() => string()}) -> httppoolresp() | nil.
-exec_h1(Pool, Origin, HttpsP, Host, Port, Method, Path, Headers, Body, DeadlineNs, Topts) ->
+% -spec exec_h1(httppool(), string(), boolean(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), integer(), #{atom() => string()}) -> httppoolresp() | nil.
+exec_h1(Pool, Origin, HttpsP, Host, Port, Method, Path, Headers, Body, DeadlineNs, Cap, Topts) ->
     Coord = httppool_coord(Pool),
     IdleNs = al_wrap((httppoolopts_max_idle_ms(httppool_opts(Pool)) * 1000000)),
     Tok = next_tok(Pool),
@@ -1680,6 +1757,7 @@ exec_h1(Pool, Origin, HttpsP, Host, Port, Method, Path, Headers, Body, DeadlineN
                             Headers,
                             Body,
                             DeadlineNs,
+                            Cap,
                             IdleNs,
                             Topts,
                             Tkt_2,
@@ -1698,13 +1776,14 @@ exec_h1(Pool, Origin, HttpsP, Host, Port, Method, Path, Headers, Body, DeadlineN
                             Headers,
                             Body,
                             DeadlineNs,
+                            Cap,
                             IdleNs,
                             nil,
                             Me,
                             Tok
                         )
                 end;
-                {checkouttcp, _, Fd_1} -> Ex = exchange_http(Fd_1, Host, Port, Method, Path, Headers, Body, DeadlineNs, true),
+                {checkouttcp, _, Fd_1} -> Ex = exchange_http(Fd_1, Host, Port, Method, Path, Headers, Body, DeadlineNs, Cap, true),
                 Resp = al_at(Ex, 0),
                 Ka = al_at(Ex, 1),
                 Stale = al_at(Ex, 2),
@@ -1733,6 +1812,7 @@ exec_h1(Pool, Origin, HttpsP, Host, Port, Method, Path, Headers, Body, DeadlineN
                             Headers,
                             Body,
                             DeadlineNs,
+                            Cap,
                             IdleNs,
                             true,
                             Me,
@@ -1743,7 +1823,7 @@ exec_h1(Pool, Origin, HttpsP, Host, Port, Method, Path, Headers, Body, DeadlineN
                         nil
                     end
                 end;
-                {checkouttls, _, Conn, CachedTkt} -> Ex_1 = exchange_https(Conn, Host, Port, Method, Path, Headers, Body, DeadlineNs, true, nil),
+                {checkouttls, _, Conn, CachedTkt} -> Ex_1 = exchange_https(Conn, Host, Port, Method, Path, Headers, Body, DeadlineNs, Cap, true, nil),
                 Resp_1 = al_at(Ex_1, 0),
                 Ka_1 = al_at(Ex_1, 1),
                 C3 = al_at(Ex_1, 2),
@@ -1778,6 +1858,7 @@ exec_h1(Pool, Origin, HttpsP, Host, Port, Method, Path, Headers, Body, DeadlineN
                             Headers,
                             Body,
                             DeadlineNs,
+                            Cap,
                             IdleNs,
                             Topts,
                             BestTkt,
@@ -1794,11 +1875,12 @@ exec_h1(Pool, Origin, HttpsP, Host, Port, Method, Path, Headers, Body, DeadlineN
             end
     end.
 
-%% Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns.
+%% Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns; a non-empty auth is the
+%% RFC 9113 :authority (else host:port for h2c, sni:port for h2).
 % local
 % !caps: (!io !fs-ro !actors !try)
-% -spec connect_h2_one(boolean(), string(), integer(), #{atom() => string()}, string(), integer()) -> {acr_h2:h2client() | nil, boolean(), string()}.
-connect_h2_one(TlsP, Host, Port, Topts, Ticket, DeadlineNs) ->
+% -spec connect_h2_one(boolean(), string(), string(), integer(), #{atom() => string()}, string(), integer(), integer()) -> {acr_h2:h2client() | nil, boolean(), string()}.
+connect_h2_one(TlsP, Host, Auth, Port, Topts, Ticket, DeadlineNs, Cap) ->
     CMs = ms_left(DeadlineNs),
     case (CMs =< 0) of
         true -> al_vec([nil, nil, ""]);
@@ -1810,9 +1892,12 @@ connect_h2_one(TlsP, Host, Port, Topts, Ticket, DeadlineNs) ->
                     al_vec([
                         acr_h2:acr_h2_connect_transport_opts(
                             acr_h2:acr_h2_tcp_transport(Fd),
-                            (Host ++ ":" ++ al_str(Port)),
+                            case (al_len(Auth) > 0) of
+                                true -> Auth;
+                                false -> (Host ++ ":" ++ al_str(Port))
+                            end,
                             "http",
-                            16777216
+                            Cap
                         ),
                         nil,
                         ""
@@ -1821,23 +1906,29 @@ connect_h2_one(TlsP, Host, Port, Topts, Ticket, DeadlineNs) ->
             false -> Sni = al_map_get_or(Topts, sni, Host),
             Copts0 = build_tls_opts(Topts, nil, Ticket, "h2"),
             Copts = al_put(Copts0, 'timeout-ms', al_str(CMs)),
-            Conn = acr_tls:acr_tls_connect_opts(Host, Port, Sni, Copts),
+            Conn = acr_http_client:tls_connect_safe(Host, Port, Sni, Copts),
             case (Conn =:= nil orelse Conn =:= []) of
                 true -> al_vec([nil, nil, ""]);
                 false -> case (not (acr_tls:acr_tls_alpn(Conn) =:= "h2")) of
-                    true -> acr_tls:acr_tls_close(Conn),
+                    true -> al_try(fun() -> acr_tls:acr_tls_close(Conn) end),
                     al_vec([nil, nil, ""]);
                     false -> Resumed = acr_tls:acr_tls_resumed(Conn),
                     Tkt = acr_tls:acr_tls_take_ticket(Conn),
                     Sp = acr_grpc_tls:tls_split(Conn),
                     case (Sp =:= nil orelse Sp =:= []) of
-                        true -> al_vec([nil, Resumed, Tkt]);
+                        true ->
+                            al_try(fun() -> acr_tls:acr_tls_close(Conn) end),
+                            al_vec([nil, Resumed, Tkt]);
                         false ->
-                            Auth = (case (al_len(Sni) > 0) of
+                            A1 = case (al_len(Auth) > 0) of
+                                true -> Auth;
+                                false ->
+                                    (case (al_len(Sni) > 0) of
     true -> Sni;
     false -> Host
-end ++ ":" ++ al_str(Port)),
-                            Cli = acr_h2:acr_h2_connect_transport_opts(al_car(Sp), Auth, "https", 16777216),
+end ++ ":" ++ al_str(Port))
+                            end,
+                            Cli = acr_h2:acr_h2_connect_transport_opts(al_car(Sp), A1, "https", Cap),
                             al_vec([Cli, Resumed, Tkt])
                     end
                 end
@@ -1864,8 +1955,8 @@ drain_cancel_h2(Coord, Origin, Me, Tok) ->
 %% Execute an HTTP/2 request under one overall deadline-ns, with stream-isolated timeouts and GOAWAY drain.
 % local
 % !caps: (!io !fs-ro !actors !try)
-% -spec exec_h2(httppool(), string(), boolean(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), #{atom() => string()}, boolean()) -> httppoolresp() | nil.
-exec_h2(Pool, Origin, TlsP, Host, Port, Method, Path, Headers, Body, DeadlineNs, Topts, CanRetry) ->
+% -spec exec_h2(httppool(), string(), boolean(), string(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), integer(), #{atom() => string()}, boolean()) -> httppoolresp() | nil.
+exec_h2(Pool, Origin, TlsP, Host, Auth, Port, Method, Path, Headers, Body, DeadlineNs, Cap, Topts, CanRetry) ->
     Coord = httppool_coord(Pool),
     Tok = next_tok(Pool),
     WMs = ms_left(DeadlineNs),
@@ -1885,7 +1976,7 @@ exec_h2(Pool, Origin, TlsP, Host, Port, Method, Path, Headers, Body, DeadlineNs,
                 {checkoutdenied, Tok, "checkout timeout"}
             end,
             case Co of
-                {checkouth2connect, _, Tkt_1} -> Cr = connect_h2_one(TlsP, Host, Port, Topts, Tkt_1, DeadlineNs),
+                {checkouth2connect, _, Tkt_1} -> Cr = connect_h2_one(TlsP, Host, Auth, Port, Topts, Tkt_1, DeadlineNs, Cap),
                 Cli_1 = al_at(Cr, 0),
                 Resumed = al_at(Cr, 1),
                 Tkt1 = al_at(Cr, 2),
@@ -1913,12 +2004,14 @@ end ->
                             Origin,
                             TlsP,
                             Host,
+                            Auth,
                             Port,
                             Method,
                             Path,
                             Headers,
                             Body,
                             DeadlineNs,
+                            Cap,
                             Topts,
                             Sid_2,
                             C0_1,
@@ -1936,12 +2029,14 @@ end ->
                     Origin,
                     TlsP,
                     Host,
+                    Auth,
                     Port,
                     Method,
                     Path,
                     Headers,
                     Body,
                     DeadlineNs,
+                    Cap,
                     Topts,
                     Sid_3,
                     Cli_2,
@@ -1991,8 +2086,8 @@ h2_request_until(Cli, Method, Path, Headers, Body, DeadlineNs) ->
 %%   - fatal transport/protocol errors evict & close immediately ('dead)
 % local
 % !caps: (!io !fs-ro !actors !try)
-% -spec run_h2_on_slot(httppool(), string(), boolean(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), #{atom() => string()}, integer(), acr_h2:h2client(), boolean(), boolean(), boolean(), pid(), integer()) -> httppoolresp() | nil.
-run_h2_on_slot(Pool, Origin, TlsP, Host, Port, Method, Path, Headers, Body, DeadlineNs, Topts, SlotId, Cli, Reused, Resumed, CanRetry, Me, Tok) ->
+% -spec run_h2_on_slot(httppool(), string(), boolean(), string(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), integer(), #{atom() => string()}, integer(), acr_h2:h2client(), boolean(), boolean(), boolean(), pid(), integer()) -> httppoolresp() | nil.
+run_h2_on_slot(Pool, Origin, TlsP, Host, Auth, Port, Method, Path, Headers, Body, DeadlineNs, Cap, Topts, SlotId, Cli, Reused, Resumed, CanRetry, Me, Tok) ->
     Coord = httppool_coord(Pool),
     Res = h2_request_until(Cli, Method, Path, Headers, Body, DeadlineNs),
     case Res of
@@ -2015,17 +2110,49 @@ run_h2_on_slot(Pool, Origin, TlsP, Host, Port, Method, Path, Headers, Body, Dead
         end,
         safe_send(Coord, {poolh2done, Origin, SlotId, drain, Retry, Me, Tok}),
         case al_truthy(Retry) of
-            true -> exec_h2(Pool, Origin, TlsP, Host, Port, Method, Path, Headers, Body, DeadlineNs, Topts, nil);
+            true ->
+                exec_h2(
+                    Pool,
+                    Origin,
+                    TlsP,
+                    Host,
+                    Auth,
+                    Port,
+                    Method,
+                    Path,
+                    Headers,
+                    Body,
+                    DeadlineNs,
+                    Cap,
+                    Topts,
+                    nil
+                );
             false -> nil
         end;
-        _ -> case (detail =:= "request timeout") of
+        _ -> case ((detail =:= "request timeout") orelse (detail =:= "response body exceeds max-body")) of
             true -> safe_send(Coord, {poolh2done, Origin, SlotId, ok, nil, Me, Tok}),
             nil;
             false -> case (detail =:= "stream failed to start") of
                 true -> Retry_1 = case al_truthy(CanRetry) of true -> (ms_left(DeadlineNs) > 0); false -> nil end,
                 safe_send(Coord, {poolh2done, Origin, SlotId, drain, Retry_1, Me, Tok}),
                 case al_truthy(Retry_1) of
-                    true -> exec_h2(Pool, Origin, TlsP, Host, Port, Method, Path, Headers, Body, DeadlineNs, Topts, nil);
+                    true ->
+                        exec_h2(
+                            Pool,
+                            Origin,
+                            TlsP,
+                            Host,
+                            Auth,
+                            Port,
+                            Method,
+                            Path,
+                            Headers,
+                            Body,
+                            DeadlineNs,
+                            Cap,
+                            Topts,
+                            nil
+                        );
                     false -> nil
                 end;
                 false -> Retry_2 = case al_truthy(CanRetry) of
@@ -2043,7 +2170,23 @@ run_h2_on_slot(Pool, Origin, TlsP, Host, Port, Method, Path, Headers, Body, Dead
                 end,
                 safe_send(Coord, {poolh2done, Origin, SlotId, dead, Retry_2, Me, Tok}),
                 case al_truthy(Retry_2) of
-                    true -> exec_h2(Pool, Origin, TlsP, Host, Port, Method, Path, Headers, Body, DeadlineNs, Topts, nil);
+                    true ->
+                        exec_h2(
+                            Pool,
+                            Origin,
+                            TlsP,
+                            Host,
+                            Auth,
+                            Port,
+                            Method,
+                            Path,
+                            Headers,
+                            Body,
+                            DeadlineNs,
+                            Cap,
+                            Topts,
+                            nil
+                        );
                     false -> nil
                 end
             end
@@ -2062,41 +2205,192 @@ http_pool_new(Opts) ->
     tok_gen_loop(1, Coord) end, nil) end),
     make_httppool(Coord, Tgen, O).
 
-%% Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
-%% Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+%% Validate the request line target and route one pooled request to the HTTP/1.1, HTTPS, h2c or h2 executor;
+%% host is the socket dial target, a non-empty auth overrides the HTTP/2 :authority, and cap bounds the body read.
+% local
 % !caps: (!io !fs-ro !actors !try)
-% -spec http_pool_request_opts(httppool(), string(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), #{atom() => string()} | nil) -> httppoolresp() | nil.
-http_pool_request_opts(Pool, Scheme, Host, Port, Method, Path, Headers, Body, TimeoutMs, TlsOverride) ->
+% -spec pool_dispatch(httppool(), string(), string(), string(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), #{atom() => string()}, integer()) -> httppoolresp() | nil.
+pool_dispatch(Pool, Scheme, Origin, Host, Auth, Port, Method, Path, Headers, Body, TimeoutMs, Topts, Cap) ->
     ReqPath = case (al_len(Path) > 0) of
         true -> Path;
         false -> "/"
     end,
-    O = httppool_opts(Pool),
     Tmo = case (TimeoutMs > 0) of
         true -> TimeoutMs;
-        false -> httppoolopts_request_timeout_ms(O)
+        false -> httppoolopts_request_timeout_ms(httppool_opts(Pool))
     end,
     DeadlineNs = al_wrap((acr_net:acr_monotonic_ns() + al_wrap((Tmo * 1000000)))),
-    Topts = build_tls_opts(httppoolopts_tls_opts(O), TlsOverride, "", ""),
-    Origin = origin_key_for(Scheme, Host, Port, Topts),
     case (not (al_truthy(acr_http_parse:http_token_range_p(Method, 0, al_len(Method))) andalso
         al_truthy(acr_http_parse:wire_atom_p(ReqPath)) andalso
         al_truthy(acr_http_parse:wire_atom_p(Host)) andalso
         (Port > 0))) of
         true -> nil;
         false -> case (Scheme =:= "http") of
-            true -> exec_h1(Pool, Origin, nil, Host, Port, Method, ReqPath, Headers, Body, DeadlineNs, Topts);
+            true -> exec_h1(Pool, Origin, nil, Host, Port, Method, ReqPath, Headers, Body, DeadlineNs, Cap, Topts);
             false -> case (Scheme =:= "https") of
-                true -> exec_h1(Pool, Origin, true, Host, Port, Method, ReqPath, Headers, Body, DeadlineNs, Topts);
+                true -> exec_h1(Pool, Origin, true, Host, Port, Method, ReqPath, Headers, Body, DeadlineNs, Cap, Topts);
                 false -> case (Scheme =:= "h2c") of
-                    true -> exec_h2(Pool, Origin, nil, Host, Port, Method, ReqPath, Headers, Body, DeadlineNs, Topts, true);
+                    true -> exec_h2(
+                        Pool,
+                        Origin,
+                        nil,
+                        Host,
+                        Auth,
+                        Port,
+                        Method,
+                        ReqPath,
+                        Headers,
+                        Body,
+                        DeadlineNs,
+                        Cap,
+                        Topts,
+                        true
+                    );
                     false -> case (Scheme =:= "h2") of
-                        true -> exec_h2(Pool, Origin, true, Host, Port, Method, ReqPath, Headers, Body, DeadlineNs, Topts, true);
+                        true -> exec_h2(
+                            Pool,
+                            Origin,
+                            true,
+                            Host,
+                            Auth,
+                            Port,
+                            Method,
+                            ReqPath,
+                            Headers,
+                            Body,
+                            DeadlineNs,
+                            Cap,
+                            Topts,
+                            true
+                        );
                         false -> nil
                     end
                 end
             end
         end
+    end.
+
+%% Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
+%% Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+% !caps: (!io !fs-ro !actors !try)
+% -spec http_pool_request_opts(httppool(), string(), string(), integer(), string(), string(), #{string() => string()}, string(), integer(), #{atom() => string()} | nil) -> httppoolresp() | nil.
+http_pool_request_opts(Pool, Scheme, Host, Port, Method, Path, Headers, Body, TimeoutMs, TlsOverride) ->
+    Topts = build_tls_opts(httppoolopts_tls_opts(httppool_opts(Pool)), TlsOverride, "", ""),
+    pool_dispatch(
+        Pool,
+        Scheme,
+        origin_key_for(Scheme, Host, Port, Topts),
+        Host,
+        "",
+        Port,
+        Method,
+        Path,
+        Headers,
+        Body,
+        TimeoutMs,
+        Topts,
+        16777216
+    ).
+
+%% Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics).
+% -spec http_pool_dial(string(), string(), string(), #{atom() => string()}) -> httppooldial().
+http_pool_dial(DialIp, Authority, PartitionKey, TlsOpts) ->
+    make_httppooldial(DialIp, Authority, PartitionKey, TlsOpts, 0).
+
+%% Fail-closed check of a pinned request: "" when valid, else the first defect as a stable ERR_POOL_* code. An
+%% authority port must equal port. TLS schemes need a DNS-name or IPv4 authority (no bracketed IPv6 SNI), a 32-byte
+%% 'pin or a 'ca-pem after merging pool defaults (CA contents are verified at connect), never
+%% 'insecure-skip-verify, and any explicit 'sni must equal the authority host.
+% !caps: !io
+% -spec http_pool_dial_error(httppool(), string(), httppooldial(), integer()) -> string().
+http_pool_dial_error(Pool, Scheme, D, Port) ->
+    Ip = httppooldial_dial_ip(D),
+    Asp = acr_http_client:http_authority_split(httppooldial_authority(D)),
+    Ah = al_car(Asp),
+    Pk = httppooldial_partition_key(D),
+    To = build_tls_opts(httppoolopts_tls_opts(httppool_opts(Pool)), httppooldial_tls_opts(D), "", ""),
+    Pin = al_map_get_or(To, pin, ""),
+    case (not ((Scheme =:= "http") orelse
+        (Scheme =:= "https") orelse
+        (Scheme =:= "h2c") orelse
+        (Scheme =:= "h2"))) of
+        true -> "ERR_POOL_SCHEME";
+        false -> case (not ((Port > 0) andalso (Port =< 65535))) of
+            true -> "ERR_POOL_PORT";
+            false -> case (not al_truthy(acr_http_client:http_ipv4_literal_p(Ip))) of
+                true -> "ERR_POOL_DIAL_IP";
+                false -> case ((Ah =:= "") orelse (not ((al_cdr(Asp) =:= 0) orelse (al_cdr(Asp) =:= Port)))) of
+                    true -> "ERR_POOL_AUTHORITY";
+                    false -> case (not ((al_len(Pk) =< 2048) andalso al_truthy(visible_p(Pk, 0, al_len(Pk))))) of
+                        true -> "ERR_POOL_PARTITION";
+                        false -> case (httppooldial_max_response_bytes(D) < 0) of
+                            true -> "ERR_POOL_LIMIT";
+                            false -> case ((Scheme =:= "http") orelse (Scheme =:= "h2c")) of
+                                true -> "";
+                                false -> case ((al_at(httppooldial_authority(D), 0) =:= 91) orelse (not (al_map_get_or(To, sni, Ah) =:= Ah))) of
+                                    true -> "ERR_POOL_SNI";
+                                    false -> case (not (al_map_get_or(To, 'insecure-skip-verify', "false") =:= "false")) of
+                                        true -> "ERR_POOL_TLS_INSECURE";
+                                        false -> case (not ((al_len(Pin) =:= 32) orelse
+                                            ((Pin =:= "") andalso (al_len(al_map_get_or(To, 'ca-pem', "")) > 0)))) of
+                                            true -> "ERR_POOL_TLS_TRUST";
+                                            false -> ""
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% DNS-rebind-safe pooled request: dials the validated dial-ip verbatim while sending the authority as the only
+%% HTTP/1.1 Host (caller host headers are dropped) or as HTTP/2 :authority, and its host as TLS SNI. Connections,
+%% H2 streams and PSK tickets are keyed by (partition-key, scheme, dial-ip, port, authority, cap, TLS scope), so
+%% distinct sites, vhosts or pins never share one (a caller or pool-default 'session-ticket is dropped). Returns nil
+%% on invalid input (before any I/O), on an unloadable 'ca-pem or client identity, on failure, or once a body exceeds
+%% max-response-bytes (the read stops there and that HTTP/1.1 connection is not pooled).
+% !caps: (!io !fs-ro !actors !try)
+% -spec http_pool_request_pinned(httppool(), string(), httppooldial(), integer(), string(), string(), #{string() => string()}, string(), integer()) -> httppoolresp() | nil.
+http_pool_request_pinned(Pool, Scheme, D, Port, Method, Path, Headers, Body, TimeoutMs) ->
+    case (not (http_pool_dial_error(Pool, Scheme, D, Port) =:= "")) of
+        true -> nil;
+        false ->
+            Auth = httppooldial_authority(D),
+            Ip = httppooldial_dial_ip(D),
+            To = maps:remove('session-ticket', build_tls_opts(httppoolopts_tls_opts(httppool_opts(Pool)), httppooldial_tls_opts(D), "", "")),
+            Topts = al_put(To, sni, al_car(acr_http_client:http_authority_split(Auth))),
+            H1P = ((Scheme =:= "http") orelse (Scheme =:= "https")),
+            Hdrs0 = strip_host_headers(Headers, maps:keys(Headers), #{}),
+            Cap0 = httppooldial_max_response_bytes(D),
+            Cap = case ((Cap0 > 0) andalso (Cap0 < 16777216)) of
+                true -> Cap0;
+                false -> 16777216
+            end,
+            Origin = dial_origin_key(Scheme, Ip, Port, Auth, httppooldial_partition_key(D), Topts, Cap),
+            pool_dispatch(
+                Pool,
+                Scheme,
+                Origin,
+                Ip,
+                case al_truthy(H1P) of
+                    true -> "";
+                    false -> Auth
+                end,
+                Port,
+                Method,
+                Path,
+                case al_truthy(H1P) of
+                    true -> al_put(Hdrs0, "Host", Auth);
+                    false -> Hdrs0
+                end,
+                Body,
+                TimeoutMs,
+                Topts,
+                Cap
+            )
     end.
 
 %% Perform a pooled HTTP/HTTPS/H2 request using the pool's default timeout and TLS options.

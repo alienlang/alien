@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 7 fns, 0 structs | 6 effectful]
+// [Alien pure view (go) | 19 fns, 0 structs | 11 effectful]
 package acr_http_client
 
 // Alien semantics helpers used below
@@ -143,6 +143,25 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alMapGetOr(m any, k any, d any) any {
+	mp, ok := m.(map[any]any)
+	if !ok {
+		panic("map-get-or: expected map")
+	}
+	if v, found := mp[k]; found {
+		return v
+	}
+	return d
+}
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 func alNarrow[T any](x any) T {
 	var zero T
@@ -169,7 +188,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_http_client
 
-// export: httpclientresp, format-http-request-wire, read-http-response-loop, http-request-impl, tls-read-http-response-loop, https-fetch-pinned-impl
+// export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split
 
 // import acr_net as net
 
@@ -208,10 +227,17 @@ func formatHttpRequestWire[K any, U any](host string, port int64, method string,
 	return bytesConcat(reverse(parts))
 }
 
-// Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
-// responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
+// read-http-response-cap with the default 16 MiB response body bound.
 // !caps: !io
 func readHttpResponseLoop(fd int64, buf string, method string, timeoutMs int64, rem1xx int64) struct{ Head *HttpClientResp; Tail bool } {
+	return readHttpResponseCap(fd, buf, method, timeoutMs, rem1xx, 16777216)
+}
+
+// Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+// responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response;
+// a body (declared or read) over max-body fails the read.
+// !caps: !io
+func readHttpResponseCap(fd int64, buf string, method string, timeoutMs int64, rem1xx int64, maxBody int64) struct{ Head *HttpClientResp; Tail bool } {
 	hr := readHeaderBlock(fd, buf, 65536, timeoutMs, 0)
 	if (!(alEq(alAt(hr, 0), alSym("ok")))) {
 		return struct{ Head *HttpClientResp; Tail bool }{Head: nil, Tail: nil}
@@ -249,7 +275,7 @@ func readHttpResponseLoop(fd int64, buf string, method string, timeoutMs int64, 
 				if (rem1xx <= 0) {
 					return struct{ Head *HttpClientResp; Tail bool }{Head: nil, Tail: nil}
 				} else {
-					return readHttpResponseLoop(fd, rest0, method, timeoutMs, alWrap((rem1xx - 1)))
+					return readHttpResponseCap(fd, rest0, method, timeoutMs, alWrap((rem1xx - 1)), maxBody)
 				}
 			} else if alTruthy(noBody) {
 				return struct{ Head *HttpClientResp; Tail bool }{Head: map[any]any{
@@ -267,20 +293,20 @@ func readHttpResponseLoop(fd int64, buf string, method string, timeoutMs int64, 
 				br := func() any {
 					if alTruthy(hasTe) {
 						if alEqual(httpAsciiLower(httpTrimOws(te)), "chunked") {
-							return httpReadChunked(fd, rest0, 16777216, timeoutMs)
+							return httpReadChunked(fd, rest0, maxBody, timeoutMs)
 						} else {
 							return []any{alSym("err"), "unsupported transfer encoding", ""}
 						}
 					} else if alTruthy(hasCl) {
-						if ((cl >= 0) && (cl <= 16777216)) {
+						if ((cl >= 0) && (cl <= maxBody)) {
 							return httpReadExactBody(fd, rest0, cl, timeoutMs)
 						} else {
 							return []any{alSym("err"), "invalid content length", ""}
 						}
 					} else if (alLen(rest0) > 0) {
-						return readUntilEofLoop(fd, 16777216, timeoutMs, alLen(rest0), []any{rest0})
+						return readUntilEofLoop(fd, maxBody, timeoutMs, alLen(rest0), []any{rest0})
 					} else {
-						return readUntilEofLoop(fd, 16777216, timeoutMs, 0, nil)
+						return readUntilEofLoop(fd, maxBody, timeoutMs, 0, nil)
 					}
 				}()
 				if (!(alEq(alAt(br, 0), alSym("ok")))) {
@@ -356,11 +382,17 @@ func acrHttpSendRequest[K any, U any](host string, port int64, method string, re
 	}
 }
 
-// Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
-// (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp next-buf conn1)
-// or #('err nil "" conn1).
+// tls-read-http-response-cap with the default 16 MiB response body bound.
 // !caps: !io
 func tlsReadHttpResponseLoop(conn tls.Tlsconnection, buf string, method string, timeoutMs int64, rem1xx int64) []any {
+	return tlsReadHttpResponseCap(conn, buf, method, timeoutMs, rem1xx, 16777216)
+}
+
+// Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
+// (other than 101 Switching Protocols) per RFC 9110/9112; a body over max-body fails the read.
+// Returns #('ok resp next-buf conn1) or #('err nil "" conn1).
+// !caps: !io
+func tlsReadHttpResponseCap(conn tls.Tlsconnection, buf string, method string, timeoutMs int64, rem1xx int64, maxBody int64) []any {
 	_ = tlsReadHeaderBlock(conn, buf, 65536, timeoutMs, 0)
 	if false {
 		return []any{alSym("err"), nil, "", c1}
@@ -397,7 +429,7 @@ func tlsReadHttpResponseLoop(conn tls.Tlsconnection, buf string, method string, 
 				if (rem1xx <= 0) {
 					return []any{alSym("err"), nil, "", c1}
 				} else {
-					return tlsReadHttpResponseLoop(c1, rest0, method, timeoutMs, alWrap((rem1xx - 1)))
+					return tlsReadHttpResponseCap(c1, rest0, method, timeoutMs, alWrap((rem1xx - 1)), maxBody)
 				}
 			} else if alTruthy(noBody) {
 				return []any{
@@ -418,7 +450,7 @@ func tlsReadHttpResponseLoop(conn tls.Tlsconnection, buf string, method string, 
 				if (!(alEqual(httpAsciiLower(httpTrimOws(te)), "chunked"))) {
 					return []any{alSym("err"), nil, "", c1}
 				} else {
-					_ = tlsReadChunkedLoop(c1, rest0, 16777216, timeoutMs, 0, nil)
+					_ = tlsReadChunkedLoop(c1, rest0, maxBody, timeoutMs, 0, nil)
 					if false {
 						return []any{alSym("err"), nil, "", c2}
 					}
@@ -444,7 +476,7 @@ func tlsReadHttpResponseLoop(conn tls.Tlsconnection, buf string, method string, 
 			} else if alTruthy(hasCl) {
 				cl0 := alGet(headers, "content-length")
 				cl := func() any { if stringp(cl0) { return httpParseNonnegInt(cl0) }; return -1 }()
-				if ((cl < 0) || (cl > 16777216)) {
+				if ((cl < 0) || (cl > maxBody)) {
 					return []any{alSym("err"), nil, "", c1}
 				} else {
 					_ = tlsReadExactBody(c1, rest0, cl, timeoutMs)
@@ -471,7 +503,7 @@ func tlsReadHttpResponseLoop(conn tls.Tlsconnection, buf string, method string, 
 					panic("non-exhaustive")
 				}
 			} else {
-				br := func() any { if (alLen(rest0) > 0) { return tlsReadUntilEofLoop(c1, 16777216, timeoutMs, alLen(rest0), []any{rest0}) }; return tlsReadUntilEofLoop(c1, 16777216, timeoutMs, 0, nil) }()
+				br := func() any { if (alLen(rest0) > 0) { return tlsReadUntilEofLoop(c1, maxBody, timeoutMs, alLen(rest0), []any{rest0}) }; return tlsReadUntilEofLoop(c1, maxBody, timeoutMs, 0, nil) }()
 				_ = br
 				if false {
 					return []any{alSym("err"), nil, "", c2}
@@ -500,13 +532,129 @@ func tlsReadHttpResponseLoop(conn tls.Tlsconnection, buf string, method string, 
 	panic("non-exhaustive")
 }
 
+// Decimal value of s[i, hi), or -1 when any byte is not an ASCII digit.
+// local
+func decVal(s string, i int64, hi int64, acc int64) int64 {
+	if (i >= hi) {
+		return acc
+	} else if ((alAt(s, i) < 48) || (alAt(s, i) > 57)) {
+		return -1
+	} else {
+		return decVal(s, alWrap((i + 1)), hi, alWrap((alWrap((acc * 10)) + alWrap((alAt(s, i) - 48)))))
+	}
+}
+
+// True when s[lo, hi) is a canonical decimal (1-5 digits, no leading zero) within [min-v, max-v].
+// local
+func decOkP(s string, lo int64, hi int64, minV int64, maxV int64) bool {
+	n := alWrap((hi - lo))
+	return ((n > 0) &&
+		(n <= 5) &&
+		((n == 1) || (!(alAt(s, lo) == 48))) &&
+		alTruthy(func() any {
+			v := decVal(s, lo, hi, 0)
+			return ((v >= minV) && (v <= maxV))
+		}()))
+}
+
+// True when ip[i..] completes a canonical IPv4 dotted quad.
+// local
+func ipv4OctetsP(ip string, i int64, n int64, parts int64) bool {
+	d := bytesFindByte(ip, i, 46)
+	e := func() any { if (d < 0) { return n }; return d }()
+	if (!(alTruthy(decOkP(ip, i, e, 0, 255)))) {
+		return nil
+	} else if (d < 0) {
+		return (parts == 3)
+	} else {
+		return ((parts < 3) && alTruthy(ipv4OctetsP(ip, alWrap((d + 1)), n, alWrap((parts + 1)))))
+	}
+}
+
+// True when ip is a canonical IPv4 dotted quad (no leading zeros), the only literal ACR TCP and TLS dial verbatim.
+func httpIpv4LiteralP(ip string) bool {
+	return ((alLen(ip) <= 15) && alTruthy(ipv4OctetsP(ip, 0, alLen(ip), 0)))
+}
+
+// True when every byte of s[i, hi) is an ASCII letter, digit or '.', plus '-'/'_' (reg-name) or ':' (v6).
+// local
+func hostCharsP(s string, i int64, hi int64, v6 bool) bool {
+	if (i >= hi) {
+		return true
+	} else {
+		c := alAt(s, i)
+		return ((((c >= 48) && (c <= 57)) ||
+				((c >= 97) && (c <= 122)) ||
+				((c >= 65) && (c <= 90)) ||
+				(c == 46) ||
+				alTruthy(func() any { if alTruthy(v6) { return (c == 58) }; return ((c == 45) || (c == 95)) }())) &&
+			alTruthy(hostCharsP(s, alWrap((i + 1)), hi, v6)))
+	}
+}
+
+// Split a "host[:port]" or "[v6][:port]" authority into (host . port) with brackets stripped and port 0 when
+// absent; host is "" when the authority is invalid (CTL, space, userinfo, path, bad port, or over 262 bytes).
+func httpAuthoritySplit(a string) struct{ Head string; Tail int64 } {
+	n := alLen(a)
+	if ((n == 0) || (n > 262)) {
+		return struct{ Head string; Tail int64 }{Head: "", Tail: 0}
+	} else if (alAt(a, 0) == 91) {
+		rb := bytesFindByte(a, 0, 93)
+		if (!((rb > 1) && alTruthy(hostCharsP(a, 1, rb, true)))) {
+			return struct{ Head string; Tail int64 }{Head: "", Tail: 0}
+		} else if (alWrap((rb + 1)) == n) {
+			return struct{ Head string; Tail int64 }{Head: alSub(a, 1, rb), Tail: 0}
+		} else if ((alAt(a, alWrap((rb + 1))) == 58) && alTruthy(decOkP(a, alWrap((rb + 2)), n, 1, 65535))) {
+			return struct{ Head string; Tail int64 }{Head: alSub(a, 1, rb), Tail: decVal(a, alWrap((rb + 2)), n, 0)}
+		} else {
+			return struct{ Head string; Tail int64 }{Head: "", Tail: 0}
+		}
+	} else {
+		c := bytesFindByte(a, 0, 58)
+		if (c < 0) {
+			return struct{ Head string; Tail int64 }{Head: func() any { if alTruthy(hostCharsP(a, 0, n, nil)) { return a }; return "" }(), Tail: 0}
+		} else if ((c > 0) &&
+			alTruthy(hostCharsP(a, 0, c, nil)) &&
+			alTruthy(decOkP(a, alWrap((c + 1)), n, 1, 65535))) {
+			return struct{ Head string; Tail int64 }{Head: alSub(a, 0, c), Tail: decVal(a, alWrap((c + 1)), n, 0)}
+		} else {
+			return struct{ Head string; Tail int64 }{Head: "", Tail: 0}
+		}
+	}
+}
+
+// Write one request on an established TLS connection, read the response and close the connection.
+// local
+// !caps: !io
+func tlsExchangeOnce[K any, U any](conn tls.Tlsconnection, host string, port int64, method string, reqPath string, headers *map[K]U, body string, timeoutMs int64) *HttpClientResp {
+	wire := formatHttpRequestWire(host, port, method, reqPath, headers, body, nil)
+	c2 := tls.acrTlsWrite(conn, wire)
+	if (c2 == nil) {
+		return nil
+	} else {
+		rr := tlsReadHttpResponseLoop(c2, "", method, timeoutMs, 16)
+		tls.acrTlsClose(alAt(rr, 3))
+		if alEq(alAt(rr, 0), alSym("ok")) {
+			return alNarrow[*HttpClientResp](alAt(rr, 1))
+		} else {
+			panic("non-exhaustive")
+		}
+	}
+}
+
+// True when method and request target are valid for one HTTP/1.1 request line.
+// local
+func requestTargetOkP(method string, reqPath string) bool {
+	return (stringp(method) &&
+		alTruthy(httpTokenRangeP(method, 0, alLen(method))) &&
+		alTruthy(wireAtomP(reqPath)))
+}
+
 // Internal implementation of acr-https-fetch-pinned returning (? HttpClientResp).
 // !caps: (!io !fs-ro)
 func httpsFetchPinnedImpl[K any, U any](host string, port int64, method string, path string, headers *map[K]U, body string, expectedPub string, timeoutMs int64) *HttpClientResp {
 	reqPath := func() any { if (stringp(path) && (alLen(path) > 0)) { return path }; return "/" }()
-	if (!(stringp(method) &&
-		alTruthy(httpTokenRangeP(method, 0, alLen(method))) &&
-		alTruthy(wireAtomP(reqPath)) &&
+	if (!(alTruthy(requestTargetOkP(method, reqPath)) &&
 		alTruthy(wireAtomP(host)) &&
 		(alLen(expectedPub) == 32))) {
 		return nil
@@ -515,19 +663,51 @@ func httpsFetchPinnedImpl[K any, U any](host string, port int64, method string, 
 		if (conn == nil) {
 			return nil
 		} else {
-			wire := formatHttpRequestWire(host, port, method, reqPath, headers, body, nil)
-			c2 := tls.acrTlsWrite(conn, wire)
-			if (c2 == nil) {
-				return nil
-			} else {
-				rr := tlsReadHttpResponseLoop(c2, "", method, timeoutMs, 16)
-				tls.acrTlsClose(alAt(rr, 3))
-				if alEq(alAt(rr, 0), alSym("ok")) {
-					return alNarrow[*HttpClientResp](alAt(rr, 1))
-				} else {
-					panic("non-exhaustive")
-				}
-			}
+			return tlsExchangeOnce(conn, host, port, method, reqPath, headers, body, timeoutMs)
+		}
+	}
+}
+
+// Fail-closed acr-tls-connect-opts: a CA or client identity load that throws (non-PEM string read as a path,
+// NUL byte, missing or unreadable file) yields nil before any socket is opened instead of unwinding the caller.
+// !caps: (!io !fs-ro !try)
+func tlsConnectSafe(host string, port int64, sni string, opts map[AlSym]string) *tls.Tlsconnection {
+	r := xaTry(
+		func() *tls.Tlsconnection {
+			return tls.acrTlsConnectOpts(host, port, sni, opts)
+		},
+	)
+	if (vecp(r) && alEq(alAt(r, 0), alSym("ok"))) {
+		return alNarrow[*tls.Tlsconnection](alAt(r, 1))
+	} else {
+		panic("non-exhaustive")
+	}
+}
+
+// One-shot DNS-rebind-safe HTTPS: dials the canonical IPv4 dial-ip verbatim while sending the non-empty DNS name
+// sni as TLS server name (and as the default Host). tls-opts are acr-tls-connect-opts options that must carry a
+// 32-byte 'pin or a 'ca-pem (checked against sni) and never 'insecure-skip-verify; returns nil (never throws) on
+// bad input before connecting, on an unloadable 'ca-pem or client identity, or on any TLS/HTTP failure.
+// !caps: (!io !fs-ro !try)
+func httpsFetchDialImpl[K any, U any](dialIp string, port int64, sni string, method string, path string, headers *map[K]U, body string, tlsOpts map[AlSym]string, timeoutMs int64) *HttpClientResp {
+	reqPath := func() any { if (stringp(path) && (alLen(path) > 0)) { return path }; return "/" }()
+	pin := alMapGetOr(tlsOpts, alSym("pin"), "")
+	if (!(alTruthy(requestTargetOkP(method, reqPath)) &&
+		alTruthy(httpIpv4LiteralP(dialIp)) &&
+		(port > 0) &&
+		(port <= 65535) &&
+		(alLen(sni) > 0) &&
+		alEqual(httpAuthoritySplit(sni), alCons(sni, 0)) &&
+		alEqual(alMapGetOr(tlsOpts, alSym("insecure-skip-verify"), "false"), "false") &&
+		((alLen(pin) == 32) ||
+			(alEqual(pin, "") && (alLen(alMapGetOr(tlsOpts, alSym("ca-pem"), "")) > 0))))) {
+		return nil
+	} else {
+		conn := tlsConnectSafe(dialIp, port, sni, alPut(tlsOpts, alSym("timeout-ms"), alStr(timeoutMs)))
+		if (conn == nil) {
+			return nil
+		} else {
+			return tlsExchangeOnce(conn, sni, port, method, reqPath, headers, body, timeoutMs)
 		}
 	}
 }
