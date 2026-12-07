@@ -4676,7 +4676,7 @@ function xaAirLBceParams(ps, ge0s, lenks, groups, acc) {
  * and resolve return arities.
  */
 function xaAirLScanCmod(cmod0, topFn, extSigs) {
-  const cmod = xaRecCmodAddPreds(xaRstlLowerCmod(cmod0));
+  const cmod = xaBorCmodWithExt(xaRecCmodAddPreds(xaRstlLowerCmod(cmod0)));
   const tfn = ((topFn === null) ? "xa_main" : ((stringp(topFn) && (al_len(topFn) > 0n)) ? topFn : (() => {
     const ts = xaAirIdentStr(topFn);
     if (stringp(ts)) {

@@ -3973,7 +3973,7 @@ def xa_air_l_bce_params(ps, ge0s, lenks, groups, acc):
 # Extract function definitions and top-level forms from a compiler module (`cmod`), append `xa_main`,
 # and resolve return arities.
 def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
-    cmod = xa_rec_cmod_add_preds(xa_rstl_lower_cmod(cmod0))
+    cmod = xa_bor_cmod_with_ext(xa_rec_cmod_add_preds(xa_rstl_lower_cmod(cmod0)))
     tfn = ("xa_main" if (top_fn is None) else (top_fn if (stringp(top_fn) and (al_len(top_fn) > 0)) else (lambda ts: (ts if stringp(ts) else "xa_main"))(xa_air_ident_str(top_fn))))
     tt = xa_cmod_typtbl(cmod)
     ftypes = (None if (tt is None) else head(tt))

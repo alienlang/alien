@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 170 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -950,35 +950,329 @@ export function xaMpatPcNominal(p: unknown, v: unknown, sdx: unknown, rem: unkno
   }
 }
 
+/** True when `nm` (lowercased) names a declared struct or ADT nominal in `stbl`. */
+export function xaMpatNomInStblP(nm: unknown, stbl: unknown): unknown {
+  const shit = xaAvlGet(nm, stbl);
+  return (
+    pairp(xaSbGetVal(("__data_type:" + nm), stbl)) ||
+    (
+      al_bool((!(shit === null))) &&
+      (pairp(tail(shit)) && (symbolp(head(tail(shit))) && numberp(tail(tail(shit)))))
+    )
+  );
+}
+
+/**
+ * Explicit-stack check: true when every raw type on `stk` has a runtime guard that provably rejects `nil`
+ * (excludes `any`, `nil`, `bool`, `sym`, `list`, `?`, enclosing function type parameters and unknown names).
+ */
+export function xaMpatRawtNonnilLoop(stk: unknown, stbl: unknown, tps: unknown): unknown {
+  if ((stk === null)) {
+    return true;
+  } else {
+    const rt = head(stk);
+    const rem = tail(stk);
+    if ((rt === null)) {
+      return null;
+    } else if (symbolp(rt)) {
+      const nm = stringDowncase(al_str(rt));
+      if ((((tps === null) || (xaSbHasP(nm, tps) === null)) &&
+        (al_truthy(xaStrIn(
+            nm,
+            "i64",
+            "fixnum",
+            "int",
+            "integer",
+            "num",
+            "number",
+            "f64",
+            "float",
+            "str",
+            "string",
+            "pair",
+            "vec",
+            "vector",
+            "tuple",
+            "pvec",
+            "map",
+            "fn",
+            "function",
+            "slice",
+            "strbuf",
+            "pid",
+            "future",
+            "i64-vec",
+            "f64-vec",
+            "f32-vec",
+            "i32-vec",
+            "u8-vec"
+          )) ||
+          al_truthy(xaMpatNomInStblP(nm, stbl))))) {
+        return xaMpatRawtNonnilLoop(rem, stbl, tps);
+      } else {
+        return null;
+      }
+    } else if ((pairp(rt) && al_truthy(xaProperListP(rt)) && symbolp(head(rt)) && (!(head(rt) === null)))) {
+      const hs = stringDowncase(al_str(head(rt)));
+      if (((!(tps === null)) && (!(xaSbHasP(hs, tps) === null)))) {
+        return null;
+      } else if (al_truthy(xaRecTypeP(rt))) {
+        return xaMpatRawtNonnilLoop(rem, stbl, tps);
+      } else if (al_equal(hs, "__xa_refined")) {
+        if (pairp(tail(rt))) {
+          return xaMpatRawtNonnilLoop(cons(nth(1n, rt), rem), stbl, tps);
+        } else {
+          return null;
+        }
+      } else if (al_equal(hs, "struct")) {
+        if ((pairp(tail(rt)) && symbolp(nth(1n, rt)))) {
+          return xaMpatRawtNonnilLoop(cons(nth(1n, rt), rem), stbl, tps);
+        } else {
+          return null;
+        }
+      } else if (al_equal(hs, "or")) {
+        if (pairp(tail(rt))) {
+          return xaMpatRawtNonnilLoop(xaAppendFast(tail(rt), rem), stbl, tps);
+        } else {
+          return null;
+        }
+      } else if (al_truthy(xaStrIn(
+        hs,
+        "vec",
+        "vector",
+        "map",
+        "pvec",
+        "pair",
+        "tuple",
+        "pid",
+        "future",
+        "fn",
+        "function",
+        "i64-vec",
+        "f64-vec",
+        "f32-vec",
+        "i32-vec",
+        "u8-vec",
+        "!vec",
+        "!map",
+        "!i64-vec",
+        "!f64-vec",
+        "!f32-vec",
+        "!i32-vec",
+        "!u8-vec",
+        "&vec",
+        "&map",
+        "&i64-vec",
+        "&f64-vec",
+        "&f32-vec",
+        "&i32-vec",
+        "&u8-vec"
+      ))) {
+        return xaMpatRawtNonnilLoop(rem, stbl, tps);
+      } else if (al_truthy(xaMpatRefineFormP(rt))) {
+        return xaMpatRawtNonnilLoop(cons(head(rt), rem), stbl, tps);
+      } else if (al_truthy(xaMpatNomInStblP(hs, stbl))) {
+        return xaMpatRawtNonnilLoop(rem, stbl, tps);
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when every runtime value passing raw type `rt`'s guard is provably non-`nil`. */
+export function xaMpatRawtNonnilP(rt: unknown, stbl: unknown): unknown {
+  return xaMpatRawtNonnilLoop([rt], stbl, xaSbGetVal("__fn_tparams", stbl));
+}
+
+/**
+ * True when `or`-free pattern `p` can never match runtime value `nil`, allowing a `"req"` record field to skip its
+ * `map-has` presence test without changing absent vs present-`nil` behavior.
+ */
+export function xaMpatRejectsNilP(p: unknown, allowAdt: unknown, stbl: unknown): unknown {
+  if ((p === null)) {
+    return null;
+  } else if ((al_eq(p, true) || stringp(p) || numberp(p) || f64p(p))) {
+    return true;
+  } else if (symbolp(p)) {
+    const s = stringDowncase(al_str(p));
+    return (
+      al_equal(s, "t")
+        ? true
+        : (
+          al_truthy(allowAdt)
+            ? (
+              al_bool((!(al_truthy(xaStrIn(s, "nil", "_"))))) &&
+              pairp(xaSbGetVal(("__data_var:" + s), stbl))
+            )
+            : null
+        )
+    );
+  } else if (pairp(p)) {
+    const hn = xaMpatHn(p);
+    if (al_equal(hn, "quote")) {
+      return (pairp(tail(p)) && al_bool((!(nth(1n, p) === null))));
+    } else if ((al_equal(hn, "__xa_vec_lit") || al_truthy(xaStrIn(hn, "cons", "vec", "record")))) {
+      return true;
+    } else if (al_equal(hn, "list")) {
+      return pairp(tail(p));
+    } else if (al_equal(hn, ":")) {
+      if ((al_truthy(xaProperListP(p)) && al_equal(xaListLen(p), 3n))) {
+        if (al_truthy(xaMpatRawtNonnilP(nth(2n, p), stbl))) {
+          return true;
+        } else {
+          return xaMpatRejectsNilP(nth(1n, p), allowAdt, stbl);
+        }
+      } else {
+        return null;
+      }
+    } else {
+      return xaMpatNomInStblP(hn, stbl);
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
+ * non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
+ */
+export function xaMpatSrtFieldsLoop(items: unknown, acc: unknown): unknown {
+  if ((items === null)) {
+    return reverse(acc);
+  } else if ((!pairp(items))) {
+    return null;
+  } else if (al_truthy(xaRecSymIsP(head(items), "&open"))) {
+    if (((tail(items) === null) || ((tail(tail(items)) === null) && symbolp(nth(1n, items))))) {
+      return reverse(acc);
+    } else {
+      return null;
+    }
+  } else {
+    const it = head(items);
+    if ((pairp(it) && al_truthy(xaProperListP(it)))) {
+      const kstr = xaRecKwName(head(it));
+      const n = xaListLen(it);
+      if ((kstr === null)) {
+        return null;
+      } else if (al_equal(n, 2n)) {
+        return xaMpatSrtFieldsLoop(tail(items), cons([kstr, true, nth(1n, it)], acc));
+      } else if ((al_equal(n, 3n) && al_truthy(xaRecSymIsP(nth(1n, it), ":opt")))) {
+        return xaMpatSrtFieldsLoop(tail(items), cons([kstr, null, nth(2n, it)], acc));
+      } else {
+        return null;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil. */
+export function xaMpatSrtRec(srt: unknown): unknown {
+  if ((al_truthy(xaRecTypeP(srt)) && al_truthy(xaProperListP(srt)))) {
+    const fs = xaMpatSrtFieldsLoop(tail(srt), null);
+    if (((!(fs === null)) || (tail(srt) === null) || al_truthy(xaRecSymIsP(head(tail(srt)), "&open")))) {
+      return cons(true, fs);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
+ * `'rk` (`rk` itself is non-nil iff present), `'none` (unneeded), or `'has` (needs `map-has` when `rk` is nil).
+ */
+export function xaMpatFieldHkind(f: unknown, closed: unknown, top: unknown, ctx: unknown): unknown {
+  const kstr = head(f);
+  const mode = nth(1n, f);
+  const rinfo = (al_truthy(top) ? nth(4n, ctx) : null);
+  const rf = ((pairp(rinfo) && (!(tail(rinfo) === null))) ? xaRecFieldOf(tail(rinfo), kstr) : null);
+  const fnn = ((!(rf === null)) ? xaMpatRawtNonnilP(nth(2n, rf), nth(3n, ctx)) : null);
+  const freq = (al_truthy(fnn) ? nth(1n, rf) : null);
+  if (al_equal(mode, "req")) {
+    if (al_truthy(freq)) {
+      return sym("always");
+    } else if (al_truthy(xaMpatRejectsNilP(nth(2n, f), nth(2n, ctx), nth(3n, ctx)))) {
+      return sym("skip");
+    } else if (al_truthy(fnn)) {
+      return sym("rk");
+    } else {
+      return sym("has");
+    }
+  } else if (al_equal(mode, "opt")) {
+    if ((!al_truthy(closed))) {
+      return sym("none");
+    } else if (al_truthy(freq)) {
+      return sym("always");
+    } else if (al_truthy(fnn)) {
+      return sym("rk");
+    } else {
+      return sym("has");
+    }
+  } else {
+    if (al_truthy(fnn)) {
+      return sym("rk");
+    } else {
+      return sym("has");
+    }
+  }
+}
+
 /** Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order. */
-export function xaMpatPcFields(fs: unknown, m: unknown, msdx: unknown, top: unknown, closed: unknown, items: unknown, hks: unknown, nreq: unknown, gid: unknown): unknown {
+export function xaMpatPcFields(fs: unknown, m: unknown, msdx: unknown, top: unknown, closed: unknown, ctx: unknown, items: unknown, hks: unknown, nreq: unknown, gid: unknown): unknown {
   if ((fs === null)) {
     return [reverse(items), hks, nreq, gid];
   } else {
     const f = head(fs);
+    const kstr = head(f);
     const mode = nth(1n, f);
-    const g1 = xaMacGensym(gid);
-    const needh = (al_truthy(closed) ? closed : al_bool((!(al_equal(mode, "opt")))));
-    const g2 = (al_truthy(needh) ? xaMacGensym(tail(g1)) : cons(null, tail(g1)));
+    const fcache = (al_truthy(top) ? nth(5n, ctx) : null);
+    const cached = ((fcache === null) ? null : xaSbGetVal(kstr, fcache));
+    const g1 = ((cached === null) ? xaMacGensym(gid) : cons(cached, gid));
+    const rk = head(g1);
+    const hkd = xaMpatFieldHkind(f, closed, top, ctx);
+    const g2 = (al_eq(hkd, sym("has")) ? xaMacGensym(tail(g1)) : cons(null, tail(g1)));
     const h = head(g2);
-    return xaMpatPcFields(tail(fs), m, msdx, top, closed, cons([1n, f, m, msdx, head(g1), h, top], items), ((al_truthy(h) && (!(al_equal(mode, "req")))) ? cons(h, hks) : hks), (al_equal(mode, "req") ? (nreq + 1n) : nreq), tail(g2));
+    const deferP = (al_bool((!al_truthy(closed))) && (al_equal(mode, "dflt") && al_bool((cached === null))));
+    const hks1 = (
+      (al_truthy(closed) && (!(al_equal(mode, "req"))))
+        ? (al_eq(hkd, sym("has")) ? cons(h, hks) : (al_eq(hkd, sym("rk")) ? cons(rk, hks) : hks))
+        : hks
+    );
+    const nreq1 = (
+      (al_equal(mode, "req") || (al_truthy(closed) && al_eq(hkd, sym("always"))))
+        ? (nreq + 1n)
+        : nreq
+    );
+    return xaMpatPcFields(tail(fs), m, msdx, top, closed, ctx, cons([1n, f, m, msdx, rk, h, top, cached, hkd, deferP], items), hks1, nreq1, tail(g2));
   }
 }
 
-/** Compiles a record pattern over temporary `v`: `mapp`, then per-field probe items and the closed count test. */
-export function xaMpatPcRecord(p: unknown, v: unknown, sdx: unknown, top: unknown, rem: unknown, steps: unknown, gid: unknown): unknown {
+/**
+ * Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
+ * per-field probe items and the closed count test.
+ */
+export function xaMpatPcRecord(p: unknown, v: unknown, sdx: unknown, top: unknown, rem: unknown, steps: unknown, gid: unknown, ctx: unknown): unknown {
   const pr = xaMpatParseRec(p);
   const closed = al_bool((!(al_truthy(nth(1n, pr)))));
-  const fr = xaMpatPcFields(nth(0n, pr), v, sdx, top, closed, null, null, 0n, gid);
+  const sm = (al_truthy(top) ? nth(6n, ctx) : null);
+  const steps1 = (al_eq(sm, true) ? steps : ((symbolp(sm) && (!(sm === null))) ? cons([true, sm], steps) : cons([true, [sym("__xa_b_mapp"), v]], steps)));
+  const fr = xaMpatPcFields(nth(0n, pr), v, sdx, top, closed, ctx, null, null, 0n, gid);
   const tail_2 = (al_truthy(closed) ? cons([2n, v, nth(2n, fr), reverse(nth(1n, fr))], rem) : rem);
-  return [
-    xaMpatRevItems(reverse(nth(0n, fr)), tail_2),
-    cons([true, [sym("__xa_b_mapp"), v]], steps),
-    nth(3n, fr)
-  ];
+  return [xaMpatRevItems(reverse(nth(0n, fr)), tail_2), steps1, nth(3n, fr)];
 }
 
-/** Compiles one record field probe: one `map-get`, a `map-has` only for a `nil` value, then its sub-pattern. */
+/**
+ * Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
+ * defaulted field probes to Phase 2 so failing arms never touch them.
+ */
 export function xaMpatPcField(it: unknown, rem: unknown, steps: unknown, dflts: unknown, gid: unknown, ctx: unknown): unknown {
   const f = nth(1n, it);
   const m = nth(2n, it);
@@ -986,34 +1280,78 @@ export function xaMpatPcField(it: unknown, rem: unknown, steps: unknown, dflts: 
   const rk = nth(4n, it);
   const hk = nth(5n, it);
   const pri = (al_truthy(nth(6n, it)) ? nth(1n, ctx) : null);
+  const cached = nth(7n, it);
+  const hkd = nth(8n, it);
+  const deferP = nth(9n, it);
   const kstr = head(f);
   const mode = nth(1n, f);
   const qk = [sym("quote"), stringToSymbol(kstr)];
-  const s1 = cons([sym("b"), rk, xaMpatMany([sym("__xa_b_map-get"), m, qk])], steps);
-  const s2 = (
-    (hk === null)
-      ? s1
-      : cons([sym("b"), hk, [sym("if"), rk, true, xaMpatMany([sym("__xa_b_map-has"), m, qk])]], s1)
-  );
-  if (al_equal(mode, "req")) {
-    return [
-      cons([0n, nth(2n, f), rk, xaMpatFsdx(msdx, kstr, sym("req"), pri), null], rem),
-      cons([true, hk], s2),
-      dflts,
-      gid
-    ];
-  } else if (al_equal(mode, "opt")) {
-    return [cons([0n, nth(2n, f), rk, xaMpatFsdx(msdx, kstr, sym("opt"), pri), null], rem), s2, dflts, gid];
-  } else {
+  if (al_truthy(deferP)) {
     return [
       rem,
-      s2,
+      steps,
       cons(
-        [nth(2n, f), rk, hk, nth(3n, f), xaMpatFsdx(msdx, kstr, sym("dflt"), pri), msdx, kstr, pri],
+        [
+          nth(2n, f),
+          rk,
+          hk,
+          nth(3n, f),
+          xaMpatFsdx(msdx, kstr, sym("dflt"), pri),
+          msdx,
+          kstr,
+          pri,
+          m,
+          qk,
+          hkd
+        ],
         dflts
       ),
       gid
     ];
+  } else {
+    const s1 = (
+      (!(cached === null))
+        ? steps
+        : cons([sym("b"), rk, xaMpatMany([sym("__xa_b_map-get"), m, qk])], steps)
+    );
+    const s2 = (
+      al_eq(hkd, sym("has"))
+        ? cons([sym("b"), hk, [sym("if"), rk, true, xaMpatMany([sym("__xa_b_map-has"), m, qk])]], s1)
+        : s1
+    );
+    const pres = (al_eq(hkd, sym("has")) ? hk : (al_eq(hkd, sym("rk")) ? rk : null));
+    if (al_equal(mode, "req")) {
+      return [
+        cons([0n, nth(2n, f), rk, xaMpatFsdx(msdx, kstr, sym("req"), pri), null], rem),
+        ((pres === null) ? s2 : cons([true, pres], s2)),
+        dflts,
+        gid
+      ];
+    } else if (al_equal(mode, "opt")) {
+      return [cons([0n, nth(2n, f), rk, xaMpatFsdx(msdx, kstr, sym("opt"), pri), null], rem), s2, dflts, gid];
+    } else {
+      return [
+        rem,
+        s2,
+        cons(
+          [
+            nth(2n, f),
+            rk,
+            pres,
+            nth(3n, f),
+            xaMpatFsdx(msdx, kstr, sym("dflt"), pri),
+            msdx,
+            kstr,
+            pri,
+            null,
+            null,
+            null
+          ],
+          dflts
+        ),
+        gid
+      ];
+    }
   }
 }
 
@@ -1052,7 +1390,7 @@ export function xaMpatPcPat(it: unknown, rem: unknown, steps: unknown, outs: unk
     const r = xaMpatPcSlots(tail(p), 0n, v, sdx, xaMpatVrefReads(k, 0n, v, null), xaMpatVrefReads(k, 0n, sdx, null), null, cons([true, tst], steps), gid);
     return [xaMpatRevItems(nth(0n, r), rem), nth(1n, r), outs, nth(2n, r)];
   } else if (al_equal(hn, "record")) {
-    const r = xaMpatPcRecord(p, v, sdx, top, rem, steps, gid);
+    const r = xaMpatPcRecord(p, v, sdx, top, rem, steps, gid, ctx);
     return [nth(0n, r), nth(1n, r), outs, nth(2n, r)];
   } else if (al_equal(hn, ":")) {
     const pt = xaMpatParseTy(p);
@@ -1100,8 +1438,8 @@ export function xaMpatPcLoop(stk: unknown, steps: unknown, dflts: unknown, outs:
 }
 
 /**
- * Phase 2: binds every defaulted field in written order (`(if present value default)`, the default expanded and
- * wrapped for the checker's default-type rule); returns `(binds outs gid)`.
+ * Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
+ * `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
  */
 export function xaMpatPcDflts(ds: unknown, binds: unknown, outs: unknown, gid: unknown, stbl: unknown): unknown {
   if ((ds === null)) {
@@ -1109,11 +1447,23 @@ export function xaMpatPcDflts(ds: unknown, binds: unknown, outs: unknown, gid: u
   } else {
     const d = head(ds);
     const x = nth(0n, d);
+    const rk = nth(1n, d);
+    const pres0 = nth(2n, d);
+    const dm = nth(8n, d);
+    const dqk = nth(9n, d);
+    const dhkd = nth(10n, d);
+    const b1 = ((dm === null) ? binds : cons([rk, xaMpatMany([sym("__xa_b_map-get"), dm, dqk])], binds));
+    const b2 = (
+      ((!(dm === null)) && al_eq(dhkd, sym("has")))
+        ? cons([pres0, [sym("if"), rk, true, xaMpatMany([sym("__xa_b_map-has"), dm, dqk])]], b1)
+        : b1
+    );
+    const ptest = (((!(dm === null)) && al_eq(dhkd, sym("rk"))) ? rk : pres0);
     const rw = xaMacRwEval(nth(3n, d), null, stbl, gid);
     const wrapped = xaMpatMark(head(rw), [sym("__xa_mdflt"), nth(5n, d), stringToSymbol(nth(6n, d)), nth(7n, d)]);
     const gp = xaMacGensym(tail(rw));
     const tmp = head(gp);
-    return xaMpatPcDflts(tail(ds), cons([tmp, [sym("if"), nth(2n, d), nth(1n, d), wrapped]], binds), (al_truthy(xaMpatWildP(x)) ? outs : cons([x, tmp, nth(4n, d)], outs)), tail(gp), stbl);
+    return xaMpatPcDflts(tail(ds), cons([tmp, [sym("if"), ptest, rk, wrapped]], b2), (al_truthy(xaMpatWildP(x)) ? outs : cons([x, tmp, nth(4n, d)], outs)), tail(gp), stbl);
   }
 }
 
@@ -1124,14 +1474,18 @@ export function xaMpatProbe(pat: unknown, g: unknown, ctx: unknown, gid: unknown
   return [nth(0n, r), nth(0n, d), nth(1n, d), nth(2n, d)];
 }
 
-/** Folds newest-first steps around `acc`: temporaries become `let`s, tests `(if e acc fail)`. */
+/**
+ * Folds newest-first steps around `acc`: temporaries become `let`s, tests `(and e acc)` when `fail` is `nil`
+ * (avoiding `t`/`nil` materialization in truthiness probes) or `(if e acc fail)` otherwise.
+ */
 export function xaMpatFold(steps: unknown, acc: unknown, fail: unknown): unknown {
   if ((steps === null)) {
     return acc;
   } else if (al_eq(head(head(steps)), sym("b"))) {
     return xaMpatFold(tail(steps), [sym("let"), [[nth(1n, head(steps)), nth(2n, head(steps))]], acc], fail);
   } else {
-    return xaMpatFold(tail(steps), (al_eq(nth(1n, head(steps)), true) ? acc : [sym("if"), nth(1n, head(steps)), acc, fail]), fail);
+    const e = nth(1n, head(steps));
+    return xaMpatFold(tail(steps), (al_eq(e, true) ? acc : (((fail === null) && al_eq(acc, true)) ? e : ((fail === null) ? [sym("and"), e, acc] : [sym("if"), e, acc, fail]))), fail);
   }
 }
 
@@ -1317,7 +1671,82 @@ export function xaMpatSimpleArm(alt: unknown, vnames: unknown, hasg: unknown, gu
   );
 }
 
-/** Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl)`. */
+/** True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat. */
+export function xaMpatTrivialFailP(e: unknown): unknown {
+  return (al_bool((!pairp(e))) || al_equal(e, [sym("__xa_b_error"), "Match failure"]));
+}
+
+/** Number of non-trivial `'t` test steps in `steps`. */
+export function xaMpatCountTests(steps: unknown, acc: unknown): unknown {
+  if ((steps === null)) {
+    return acc;
+  } else if ((al_eq(head(head(steps)), true) && (!(al_eq(nth(1n, head(steps)), true))))) {
+    return xaMpatCountTests(tail(steps), (acc + 1n));
+  } else {
+    return xaMpatCountTests(tail(steps), acc);
+  }
+}
+
+/** True when AST `e` has at most `lim` cons/atom nodes (explicit-stack bounded counter for avoiding fallback bloat). */
+export function xaMpatSmallExprLoop(stk: unknown, n: unknown, lim: unknown): unknown {
+  if ((n > lim)) {
+    return null;
+  } else if ((stk === null)) {
+    return true;
+  } else if (pairp(head(stk))) {
+    return xaMpatSmallExprLoop(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), (n + 1n), lim);
+  } else {
+    return xaMpatSmallExprLoop(tail(stk), (n + 1n), lim);
+  }
+}
+
+/** True when `e` fits within `lim` AST nodes. */
+export function xaMpatSmallExprP(e: unknown, lim: unknown): unknown {
+  return xaMpatSmallExprLoop([e], 0n, lim);
+}
+
+/**
+ * Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
+ * defaults and binder bindings without `mv-let` / `values` scaffolding.
+ */
+export function xaMpatDirectRecArm(alt: unknown, vnames: unknown, body: unknown, next: unknown, ctx: unknown, gid: unknown): unknown {
+  const pr = xaMpatProbe(alt, nth(0n, ctx), ctx, gid);
+  const ts = xaMpatOutsFor(vnames, nth(2n, pr), null, null);
+  if ((xaMpatCountTests(nth(0n, pr), 0n) <= 4n)) {
+    const sb = xaMpatSiteBinds(vnames, head(ts), [tail(ts)], 0n, null);
+    const armBody = xaMpatLetStar(xaAppendFast(nth(1n, pr), sb), body);
+    return cons(xaMpatFold(nth(0n, pr), armBody, next), nth(3n, pr));
+  } else {
+    const nv = xaListLen(vnames);
+    const succ = xaMpatSucc(nv, head(ts));
+    const pbody = ((nth(1n, pr) === null) ? succ : [sym("let*"), nth(1n, pr), succ]);
+    const code = xaMpatFold(nth(0n, pr), pbody, xaMpatFail(nv));
+    const sdxl = [tail(ts)];
+    return xaMpatMvWrap(code, sdxl, vnames, nv, null, null, body, next, nth(3n, pr));
+  }
+}
+
+/** Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression. */
+export function xaMpatMvWrap(code: unknown, sdxl: unknown, vnames: unknown, nv: unknown, hasg: unknown, guard: unknown, body: unknown, next: unknown, gid: unknown): unknown {
+  if (al_equal(nv, 0n)) {
+    return cons([sym("if"), (al_truthy(hasg) ? [sym("if"), code, guard, null] : code), body, next], gid);
+  } else if ((nv <= 7n)) {
+    const gs = xaMpatGensyms((nv + 1n), gid, null);
+    const ok = head(head(gs));
+    const binds = xaMpatSiteBinds(vnames, tail(head(gs)), sdxl, 0n, null);
+    return cons(
+      [sym("mv-let"), head(gs), code, xaMacOrSelectedArm(ok, binds, hasg, guard, body, next)],
+      tail(gs)
+    );
+  } else {
+    const gp = xaMacGensym(gid);
+    const pk = head(gp);
+    const binds = xaMpatSiteBinds(vnames, xaMpatPkSlots(nv, pk, 1n, null), sdxl, 0n, null);
+    return cons([sym("let"), [[pk, code]], xaMacOrSelectedArm(pk, binds, hasg, guard, body, next)], tail(gp));
+  }
+}
+
+/** Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`. */
 export function xaMpatRichArm(pat: unknown, hasg: unknown, guard: unknown, body: unknown, next: unknown, ctx: unknown, gid: unknown): unknown {
   const allowAdt = nth(2n, ctx);
   const stbl = nth(3n, ctx);
@@ -1329,6 +1758,8 @@ export function xaMpatRichArm(pat: unknown, hasg: unknown, guard: unknown, body:
     return cons(next, gid);
   } else if (((tail(alts) === null) && (xaMpatHasRecP(pat) === null))) {
     return xaMpatSimpleArm(head(alts), vnames, hasg, guard, body, next, ctx, gid);
+  } else if (((tail(alts) === null) && (hasg === null) && (nv > 0n) && al_truthy(xaMpatTrivialFailP(next)))) {
+    return xaMpatDirectRecArm(head(alts), vnames, body, next, ctx, gid);
   } else {
     return xaMpatMvArm(alts, vnames, nv, hasg, guard, body, next, ctx, gid);
   }
@@ -1342,24 +1773,7 @@ export function xaMpatMvArm(alts: unknown, vnames: unknown, nv: unknown, hasg: u
   const ac = xaMpatAltCodes(alts, vnames, nv, ctx, gid, null, null);
   const rc = reverse(nth(0n, ac));
   const ch = xaMpatChainAlts(tail(rc), nv, head(rc), nth(2n, ac));
-  const code = head(ch);
-  const sdxl = nth(1n, ac);
-  if (al_equal(nv, 0n)) {
-    return cons([sym("if"), (al_truthy(hasg) ? [sym("if"), code, guard, null] : code), body, next], tail(ch));
-  } else if ((nv <= 7n)) {
-    const gs = xaMpatGensyms((nv + 1n), tail(ch), null);
-    const ok = head(head(gs));
-    const binds = xaMpatSiteBinds(vnames, tail(head(gs)), sdxl, 0n, null);
-    return cons(
-      [sym("mv-let"), head(gs), code, xaMacOrSelectedArm(ok, binds, hasg, guard, body, next)],
-      tail(gs)
-    );
-  } else {
-    const gp = xaMacGensym(tail(ch));
-    const pk = head(gp);
-    const binds = xaMpatSiteBinds(vnames, xaMpatPkSlots(nv, pk, 1n, null), sdxl, 0n, null);
-    return cons([sym("let"), [[pk, code]], xaMacOrSelectedArm(pk, binds, hasg, guard, body, next)], tail(gp));
-  }
+  return xaMpatMvWrap(head(ch), nth(1n, ac), vnames, nv, hasg, guard, body, next, tail(ch));
 }
 
 /** True for an irrefutable sub-pattern: a binder or `_`. */
@@ -1681,7 +2095,7 @@ export function xaMpatDesynClauses(clauses: unknown, acc: unknown): unknown {
 }
 
 /** Untyped chain over reversed split clauses: rich arms through the probe compiler, others as before. */
-export function xaMpatRichLoop(rscls: unknown, g: unknown, allowAdt: unknown, stbl: unknown, gid: unknown, acc: unknown): unknown {
+export function xaMpatRichLoop(rscls: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, fcache: unknown, sm: unknown, gid: unknown, acc: unknown): unknown {
   if ((rscls === null)) {
     return cons(acc, gid);
   } else {
@@ -1690,20 +2104,20 @@ export function xaMpatRichLoop(rscls: unknown, g: unknown, allowAdt: unknown, st
     const body = xaMacMkProgn(nth(3n, scl));
     const mr = (
       al_truthy(xaMpatRichP(pat))
-        ? xaMpatRichArm(pat, nth(1n, scl), nth(2n, scl), body, acc, [g, null, allowAdt, stbl], gid)
+        ? xaMpatRichArm(pat, nth(1n, scl), nth(2n, scl), body, acc, [g, null, allowAdt, stbl, rinfo, fcache, sm], gid)
         : xaMacMatchClauseOne(pat, nth(1n, scl), nth(2n, scl), body, g, allowAdt, stbl, gid, acc)
     );
     const _chk = xaMacSbxChk(head(mr), stbl);
-    return xaMpatRichLoop(tail(rscls), g, allowAdt, stbl, tail(mr), head(mr));
+    return xaMpatRichLoop(tail(rscls), g, allowAdt, stbl, rinfo, fcache, sm, tail(mr), head(mr));
   }
 }
 
-/** Summaries of the unguarded arms before each arm (priors), per arm in order. */
+/** Summaries of the unguarded arms before each arm (priors), per arm in order (order-independent shared-tail list). */
 export function xaMpatPriors(scls: unknown, sums: unknown, acc: unknown, out: unknown): unknown {
   if ((scls === null)) {
     return reverse(out);
   } else {
-    return xaMpatPriors(tail(scls), tail(sums), (al_truthy(nth(1n, head(scls))) ? acc : xaAppendFast(acc, [head(sums)])), cons(acc, out));
+    return xaMpatPriors(tail(scls), tail(sums), (al_truthy(nth(1n, head(scls))) ? acc : cons(head(sums), acc)), cons(acc, out));
   }
 }
 
@@ -1711,14 +2125,14 @@ export function xaMpatPriors(scls: unknown, sums: unknown, acc: unknown, out: un
  * One arm of a typed match. Variant arms read their fields from a gensym narrowed to their data type; a final
  * binder arm binds the residual; record and type arms go through the probe compiler.
  */
-export function xaMpatTypedArm(scl: unknown, sum_2: unknown, pri: unknown, g: unknown, allowAdt: unknown, stbl: unknown, gid: unknown, next: unknown): unknown {
+export function xaMpatTypedArm(scl: unknown, sum_2: unknown, pri: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, fcache: unknown, sm: unknown, gid: unknown, next: unknown): unknown {
   const pat = nth(0n, scl);
   const hasg = nth(1n, scl);
   const guard = nth(2n, scl);
   const body = xaMacMkProgn(nth(3n, scl));
   const d = xaMpatSumData(sum_2);
   if (al_truthy(xaMpatRichP(pat))) {
-    return xaMpatRichArm(pat, hasg, guard, body, next, [g, pri, allowAdt, stbl], gid);
+    return xaMpatRichArm(pat, hasg, guard, body, next, [g, pri, allowAdt, stbl, rinfo, fcache, sm], gid);
   } else if ((!(d === null))) {
     const gp = xaMacGensym(gid);
     const vn = head(gp);
@@ -1747,13 +2161,165 @@ export function xaMpatTypedArm(scl: unknown, sum_2: unknown, pri: unknown, g: un
 }
 
 /** Typed chain over reversed clauses with their summaries and priors (all reversed). */
-export function xaMpatTypedLoop(rscls: unknown, rsums: unknown, rpris: unknown, g: unknown, allowAdt: unknown, stbl: unknown, gid: unknown, acc: unknown): unknown {
+export function xaMpatTypedLoop(rscls: unknown, rsums: unknown, rpris: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, fcache: unknown, sm: unknown, gid: unknown, acc: unknown): unknown {
   if ((rscls === null)) {
     return cons(acc, gid);
   } else {
-    const mr = xaMpatTypedArm(head(rscls), head(rsums), head(rpris), g, allowAdt, stbl, gid, acc);
+    const mr = xaMpatTypedArm(head(rscls), head(rsums), head(rpris), g, allowAdt, stbl, rinfo, fcache, sm, gid, acc);
     const _chk = xaMacSbxChk(head(mr), stbl);
-    return xaMpatTypedLoop(tail(rscls), tail(rsums), tail(rpris), g, allowAdt, stbl, tail(mr), head(mr));
+    return xaMpatTypedLoop(tail(rscls), tail(rsums), tail(rpris), g, allowAdt, stbl, rinfo, fcache, sm, tail(mr), head(mr));
+  }
+}
+
+/** Records the field keys of one record pattern into `(fset cnts order)` for multi-arm hoisting. */
+export function xaMpatCountRecFields(fs: unknown, firstP: unknown, fset: unknown, cnts: unknown, order: unknown): unknown {
+  if ((fs === null)) {
+    return [fset, cnts, order];
+  } else {
+    const k = head(head(fs));
+    const prev = xaSbGetVal(k, cnts);
+    const nc = ((prev === null) ? 1n : (prev + 1n));
+    const norder = ((prev === null) ? cons(k, order) : order);
+    const nfset = (al_truthy(firstP) ? xaAvlPut(k, true, fset) : fset);
+    return xaMpatCountRecFields(tail(fs), firstP, nfset, xaAvlPut(k, nc, cnts), norder);
+  }
+}
+
+/** Counts top-level field-key occurrences across a consecutive run of `(record ...)` clauses (forward order). */
+export function xaMpatRunKeyStats(scls: unknown, firstP: unknown, fset: unknown, cnts: unknown, order: unknown): unknown {
+  if ((scls === null)) {
+    return [fset, cnts, reverse(order)];
+  } else {
+    const fs = head(xaMpatParseRec(nth(0n, head(scls))));
+    const st = xaMpatCountRecFields(fs, firstP, fset, cnts, order);
+    return xaMpatRunKeyStats(tail(scls), null, nth(0n, st), nth(1n, st), nth(2n, st));
+  }
+}
+
+/** Picks up to `lim` repeated keys to hoist: any key probed in >= 2 arms and in the first arm (or >= 3 arms). */
+export function xaMpatSelectHoist(order: unknown, fset: unknown, cnts: unknown, lim: unknown, acc: unknown): unknown {
+  if (((order === null) || (lim <= 0n))) {
+    return reverse(acc);
+  } else {
+    const k = head(order);
+    const c = xaSbGetVal(k, cnts);
+    if (((c >= 2n) && (al_truthy(xaSbHasP(k, fset)) || (c >= 3n)))) {
+      return xaMpatSelectHoist(tail(order), fset, cnts, (lim - 1n), cons(k, acc));
+    } else {
+      return xaMpatSelectHoist(tail(order), fset, cnts, lim, acc);
+    }
+  }
+}
+
+/** Allocates hoisted `map-get` temporaries for `keys`; returns `(fcache binds gid)` with binds in forward order. */
+export function xaMpatAllocFcache(keys: unknown, g: unknown, mok: unknown, gid: unknown, fcache: unknown, binds: unknown): unknown {
+  if ((keys === null)) {
+    return [fcache, reverse(binds), gid];
+  } else {
+    const k = head(keys);
+    const gp = xaMacGensym(gid);
+    const ck = head(gp);
+    const rd = xaMpatMany([sym("__xa_b_map-get"), g, [sym("quote"), stringToSymbol(k)]]);
+    const rhs = ((mok === null) ? rd : [sym("if"), mok, rd, null]);
+    return xaMpatAllocFcache(tail(keys), g, mok, tail(gp), xaAvlPut(k, ck, fcache), cons([ck, rhs], binds));
+  }
+}
+
+/**
+ * Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
+ * top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
+ */
+export function xaMpatChunkArms(scls: unknown, sums: unknown, pris: unknown, rScls: unknown, rSums: unknown, rPris: unknown, acc: unknown): unknown {
+  if ((scls === null)) {
+    return xaMpatFlushRun(rScls, rSums, rPris, acc);
+  } else if (al_truthy(xaMpatRecP(nth(0n, head(scls))))) {
+    return xaMpatChunkArms(tail(scls), ((sums === null) ? null : tail(sums)), ((pris === null) ? null : tail(pris)), cons(head(scls), rScls), ((sums === null) ? null : cons(head(sums), rSums)), ((pris === null) ? null : cons(head(pris), rPris)), acc);
+  } else {
+    const acc1 = xaMpatFlushRun(rScls, rSums, rPris, acc);
+    return xaMpatChunkArms(tail(scls), ((sums === null) ? null : tail(sums)), ((pris === null) ? null : tail(pris)), null, null, null, cons(
+      [
+        sym("one"),
+        head(scls),
+        ((sums === null) ? null : head(sums)),
+        ((pris === null) ? null : head(pris))
+      ],
+      acc1
+    ));
+  }
+}
+
+/** Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`). */
+export function xaMpatFlushRun(rScls: unknown, rSums: unknown, rPris: unknown, acc: unknown): unknown {
+  if ((rScls === null)) {
+    return acc;
+  } else if ((tail(rScls) === null)) {
+    return cons(
+      [
+        sym("one"),
+        head(rScls),
+        ((rSums === null) ? null : head(rSums)),
+        ((rPris === null) ? null : head(rPris))
+      ],
+      acc
+    );
+  } else {
+    return cons([sym("rec-run"), rScls, rSums, rPris, reverse(rScls)], acc);
+  }
+}
+
+/** Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key. */
+export function xaMpatCompileRecRun(ch: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, typedP: unknown, gid: unknown, acc: unknown): unknown {
+  const rscls = nth(1n, ch);
+  const rsums = nth(2n, ch);
+  const rpris = nth(3n, ch);
+  const st = xaMpatRunKeyStats(nth(4n, ch), true, null, null, null);
+  const hkeys = xaMpatSelectHoist(nth(2n, st), nth(0n, st), nth(1n, st), 8n, null);
+  const knownRec = al_bool((!(rinfo === null)));
+  const smallAcc = ((!al_truthy(knownRec)) ? xaMpatSmallExprP(acc, 24n) : null);
+  const mgp = ((al_truthy(knownRec) || al_truthy(smallAcc)) ? cons(null, gid) : xaMacGensym(gid));
+  const mok = head(mgp);
+  const fc = xaMpatAllocFcache(hkeys, g, mok, tail(mgp), null, null);
+  const sm = ((mok === null) ? true : mok);
+  const inner = (
+    al_truthy(typedP)
+      ? xaMpatTypedLoop(rscls, rsums, rpris, g, allowAdt, stbl, rinfo, nth(0n, fc), sm, nth(2n, fc), acc)
+      : xaMpatRichLoop(rscls, g, allowAdt, stbl, rinfo, nth(0n, fc), sm, nth(2n, fc), acc)
+  );
+  const wrapped = (al_truthy(knownRec) ? xaMpatLetStar(nth(1n, fc), head(inner)) : (al_truthy(smallAcc) ? [sym("if"), [sym("__xa_b_mapp"), g], xaMpatLetStar(nth(1n, fc), head(inner)), acc] : [sym("let*"), cons([mok, [sym("__xa_b_mapp"), g]], nth(1n, fc)), head(inner)]));
+  const _chk = xaMacSbxChk(wrapped, stbl);
+  return cons(wrapped, tail(inner));
+}
+
+/** Compiles reversed arm chunks bottom-up, sharing `mapp` and repeated field probes across consecutive record arms. */
+export function xaMpatCompileChunks(rchunks: unknown, g: unknown, allowAdt: unknown, stbl: unknown, rinfo: unknown, typedP: unknown, gid: unknown, acc: unknown): unknown {
+  if ((rchunks === null)) {
+    return cons(acc, gid);
+  } else {
+    const ch = head(rchunks);
+    const sm = ((!(rinfo === null)) ? true : null);
+    const mr = (
+      al_eq(head(ch), sym("rec-run"))
+        ? xaMpatCompileRecRun(ch, g, allowAdt, stbl, rinfo, typedP, gid, acc)
+        : (() => {
+          const r1 = (
+            al_truthy(typedP)
+              ? xaMpatTypedArm(nth(1n, ch), nth(2n, ch), nth(3n, ch), g, allowAdt, stbl, rinfo, null, sm, gid, acc)
+              : (() => {
+                const scl = nth(1n, ch);
+                const pat = nth(0n, scl);
+                const body = xaMacMkProgn(nth(3n, scl));
+                if (al_truthy(xaMpatRichP(pat))) {
+                  return xaMpatRichArm(pat, nth(1n, scl), nth(2n, scl), body, acc, [g, null, allowAdt, stbl, rinfo, null, sm], gid);
+                } else {
+                  return xaMacMatchClauseOne(pat, nth(1n, scl), nth(2n, scl), body, g, allowAdt, stbl, gid, acc);
+                }
+              })()
+          );
+          const _chk = xaMacSbxChk(head(r1), stbl);
+          return r1;
+        })()
+    );
+    return xaMpatCompileChunks(tail(rchunks), g, allowAdt, stbl, rinfo, typedP, tail(mr), head(mr));
   }
 }
 
@@ -1797,14 +2363,17 @@ export function xaMpatExpandMatch(scrut: unknown, scls0: unknown, stbl0: unknown
   const gp = xaMacGensym(gid0);
   const g = head(gp);
   const srt = xaMacScrutRawt(scrut, stbl0);
+  const rinfo = xaMpatSrtRec(srt);
   const stbl = ((srt === null) ? stbl0 : xaAvlPut((" ?mvty:" + al_str(g)), srt, stbl0));
   if (al_equal(kind, "rich")) {
-    const cr = xaMpatRichLoop(reverse(scls), g, allowAdt, stbl, tail(gp), null);
+    const rchunks = xaMpatChunkArms(scls, null, null, null, null, null, null);
+    const cr = xaMpatCompileChunks(rchunks, g, allowAdt, stbl, rinfo, null, tail(gp), null);
     return cons([sym("let"), [[g, scrut]], head(cr)], tail(cr));
   } else {
     const sums = xaMpatSummaries(scls, allowAdt, stbl, null);
     const pris = xaMpatPriors(scls, sums, null, null);
-    const cr = xaMpatTypedLoop(reverse(scls), reverse(sums), reverse(pris), g, allowAdt, stbl, tail(gp), [sym("__xa_b_error"), "Match failure"]);
+    const rchunks = xaMpatChunkArms(scls, sums, pris, null, null, null, null);
+    const cr = xaMpatCompileChunks(rchunks, g, allowAdt, stbl, rinfo, true, tail(gp), [sym("__xa_b_error"), "Match failure"]);
     const mscls = xaMpatViewScls(scls, "mat", null);
     const info = xaMpatAdtInfo(xaMpatSumDatas(sums, null), mscls, sums, stbl, null);
     const spec = [sym("__xa_mexh"), g, xaMpatMexhArms(scls, sums, head(ss), 0n, null), info];

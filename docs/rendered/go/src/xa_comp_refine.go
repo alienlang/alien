@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 190 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 196 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -54,6 +54,7 @@ func alEqual(a, b any) bool { // structural equality
 		return alEq(a, b)
 	}
 }
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
 	case string:
@@ -1325,7 +1326,7 @@ func xaRefCtrScanLoop(stk any, n any) any {
 			return xaRefCtrScanLoop(alCons(alCons(nth(1, x), inel), rem), (n + 1))
 		} else if alTruthy(xaRecTypeP(x)) {
 			return xaRefCtrScanLoop(xaRefCtrScanRec(alTail(x), rem), (n + 1))
-		} else if (alTruthy(inel) && (xaListLen(x) >= 3)) {
+		} else if (alTruthy(inel) && alTruthy(xaRefSpecMaybeP(x))) {
 			return true
 		} else {
 			return xaRefCtrScanLoop(rem, (n + 1))
@@ -2840,6 +2841,74 @@ func xaRefDefHeadP(hn any) any {
 	return xaStrIn(hn, "def", "def-", "defun", "defun-local")
 }
 
+// True when `ty` could be a refinement spec `(Base b pred ...)` (never false-negative: matches every form for which
+// `xa-ref-spec-kind` returns 1 or 2, while rejecting plain compound types like `(map K V)`, `(pair A B)` and `(fn ...)`).
+func xaRefSpecMaybeP(ty any) any {
+	return alAnd(
+		pairp(ty),
+		func() any {
+			return alAnd(
+				xaProperListP(ty),
+				func() any {
+					return alAnd(
+						(xaListLen(ty) >= 3),
+						func() any {
+							return alAnd(
+								symbolp(alHead(ty)),
+								func() any {
+									return alAnd(
+										(!(alHead(ty) == nil)),
+										func() any {
+											return alAnd(
+												func() any {
+													s := xaRefLow(alHead(ty))
+													return ((alLen(s) > 0) && (!(alEqual(alAt(s, 0), 33))) && (xaRefParamHeadP(s) == nil))
+												}(),
+												func() any {
+													return xaRefPredsShapeP(alTail(alTail(ty)))
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Explicit-stack check: true when any type on `stk` may hold an inline refinement spec (directly, inside `values`,
+// `?`, `or`, a record field or a container element). Conservatively returns `t` if the node budget is exceeded.
+func xaRefTyRefinedLoop(stk any, n any) any {
+	if (stk == nil) {
+		return nil
+	} else if (n > 4096) {
+		return true
+	} else {
+		ty := alHead(stk)
+		rem := alTail(stk)
+		if (!(pairp(ty) && alTruthy(xaProperListP(ty)))) {
+			return xaRefTyRefinedLoop(rem, (n + 1))
+		} else if alTruthy(xaRefSpecMaybeP(ty)) {
+			return true
+		} else if (symbolp(alHead(ty)) && alTruthy(xaStrIn(xaRefLow(alHead(ty)), "values", "or", "?"))) {
+			return xaRefTyRefinedLoop(xaAppendFast(alTail(ty), rem), (n + 1))
+		} else if (alTruthy(xaRecRefScanP(ty)) || alTruthy(xaRefCtrScanP(ty))) {
+			return true
+		} else {
+			return xaRefTyRefinedLoop(rem, (n + 1))
+		}
+	}
+}
+
+// True when raw type `ty` may hold an inline refinement spec at any depth.
+func xaRefTyRefinedP(ty any) any {
+	return alAnd(pairp(ty), func() any { return xaRefTyRefinedLoop([]any{ty}, 0) })
+}
+
 // True when any binder spec of `ps` nests an inline refinement spec, the shallow signal that makes a unit
 // without refined aliases still need the pass.
 func xaRefBindersRefinedP(ps any) any {
@@ -2847,11 +2916,7 @@ func xaRefBindersRefinedP(ps any) any {
 		return nil
 	} else if (pairp(alHead(ps)) &&
 		pairp(alTail(alHead(ps))) &&
-		pairp(nth(1, alHead(ps))) &&
-		alTruthy(xaProperListP(nth(1, alHead(ps)))) &&
-		((xaListLen(nth(1, alHead(ps))) >= 3) ||
-			alTruthy(xaRecRefScanP(nth(1, alHead(ps)))) ||
-			alTruthy(xaRefCtrScanP(nth(1, alHead(ps)))))) {
+		alTruthy(xaRefTyRefinedP(nth(1, alHead(ps))))) {
 		return true
 	} else {
 		return xaRefBindersRefinedP(alTail(ps))
@@ -2859,11 +2924,14 @@ func xaRefBindersRefinedP(ps any) any {
 }
 
 // True when a `lambda` parameter list carries refinement syntax: a nested inline spec on a binder type or an
-// inline predicate written directly on the binder (`(x Port (> x 1023))`, `(x i64 (> x 0))`).
+// inline predicate written directly on the binder (`(x Port (> x 1023))`, `(x i64 strict)`).
 func xaRefLamBindersNeedP(ps any) any {
 	if (pairp(ps) == nil) {
 		return nil
-	} else if (pairp(alHead(ps)) && alTruthy(xaProperListP(alHead(ps))) && alEqual(xaListLen(alHead(ps)), 3)) {
+	} else if (pairp(alHead(ps)) &&
+		alTruthy(xaProperListP(alHead(ps))) &&
+		alEqual(xaListLen(alHead(ps)), 3) &&
+		symbolp(alHead(alHead(ps)))) {
 		return true
 	} else if alTruthy(xaRefBindersRefinedP([]any{alHead(ps)})) {
 		return true
@@ -2909,27 +2977,7 @@ func xaRefVarsRefinedP(vs any) any {
 // True when a definition's `->` return annotation nests an inline refinement spec (also on a record field).
 func xaRefRetRefinedP(rest any) any {
 	sig := xaSplitDefunSig(rest)
-	return alAnd(
-		nth(0, sig),
-		func() any {
-			return alAnd(
-				pairp(nth(1, sig)),
-				func() any {
-					return alAnd(
-						xaProperListP(nth(1, sig)),
-						func() any {
-							return alOr(
-								(xaListLen(nth(1, sig)) >= 3),
-								func() any {
-									return alOr(xaRecRefScanP(nth(1, sig)), func() any { return xaRefCtrScanP(nth(1, sig)) })
-								},
-							)
-						},
-					)
-				},
-			)
-		},
-	)
+	return alAnd(nth(0, sig), func() any { return xaRefTyRefinedP(nth(1, sig)) })
 }
 
 // Shallow scan of the unit's top-level declarations for refinement syntax: a refined alias, struct, ADT, or
@@ -2946,11 +2994,7 @@ func xaRefNeedsTopP(forms any) any {
 			if (alEqual(hn, "type") &&
 				alTruthy(xaProperListP(f)) &&
 				alEqual(xaListLen(f), 3) &&
-				pairp(nth(2, f)) &&
-				alTruthy(xaProperListP(nth(2, f))) &&
-				((xaListLen(nth(2, f)) >= 3) ||
-					alTruthy(xaRecRefScanP(nth(2, f))) ||
-					alTruthy(xaRefCtrScanP(nth(2, f))))) {
+				alTruthy(xaRefTyRefinedP(nth(2, f)))) {
 				return true
 			} else if (alTruthy(xaStrIn(hn, "struct", "defstruct")) &&
 				alTruthy(xaRefBindersRefinedP(alTail(alTail(f))))) {
@@ -2975,11 +3019,77 @@ func xaRefLetBndsRefinedP(bs any) any {
 	if (pairp(bs) == nil) {
 		return nil
 	} else if (pairp(alHead(bs)) &&
+		alTruthy(xaProperListP(alHead(bs))) &&
+		alEqual(xaListLen(alHead(bs)), 2) &&
 		pairp(alHead(alHead(bs))) &&
+		symbolp(alHead(alHead(alHead(bs)))) &&
 		alTruthy(xaRefBindersRefinedP([]any{alHead(alHead(bs))}))) {
 		return true
 	} else {
 		return xaRefLetBndsRefinedP(alTail(bs))
+	}
+}
+
+// True when string `s` contains an ASCII uppercase letter from index `i` onward.
+func xaRefHasUpperP(s any, i any, n any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(func() any {
+		c := alAt(s, i)
+		return ((c >= 65) && (c <= 90))
+	}()) {
+		return true
+	} else {
+		return xaRefHasUpperP(s, alWrap((i + 1)), n)
+	}
+}
+
+// Classifies a form head symbol for `xa-ref-lam-refined-p` without allocating on common lowercase symbols:
+// 1 quote/quasiquote, 2 lambda, 3 let/let*/par-let, 4 bind/mv-let, 0 other.
+func xaRefLamHeadKind(c any) any {
+	if ((c == nil) || (!symbolp(c))) {
+		return 0
+	} else if (alEq(c, alSym("quote")) || alEq(c, alSym("quasiquote"))) {
+		return 1
+	} else if alEq(c, alSym("lambda")) {
+		return 2
+	} else if (alEq(c, alSym("let")) || alEq(c, alSym("let*")) || alEq(c, alSym("par-let"))) {
+		return 3
+	} else if (alEq(c, alSym("bind")) || alEq(c, alSym("mv-let"))) {
+		return 4
+	} else {
+		s := alStr(c)
+		n := alLen(s)
+		if ((n >= 3) && (n <= 10) && alTruthy(xaRefHasUpperP(s, 0, n))) {
+			hs := stringDowncase(s)
+			if alTruthy(xaStrIn(hs, "quote", "quasiquote")) {
+				return 1
+			} else if alEqual(hs, "lambda") {
+				return 2
+			} else if alTruthy(xaStrIn(hs, "let", "let*", "par-let")) {
+				return 3
+			} else if alTruthy(xaStrIn(hs, "bind", "mv-let")) {
+				return 4
+			} else {
+				return 0
+			}
+		} else {
+			return 0
+		}
+	}
+}
+
+// Pushes every compound element (and improper pair tail) of list spine `xs` onto `rem`, never treating spine tails
+// as form heads.
+func xaRefLamPushSpine(xs any, rem any) any {
+	if (xs == nil) {
+		return rem
+	} else if (!pairp(xs)) {
+		return rem
+	} else if pairp(alHead(xs)) {
+		return xaRefLamPushSpine(alTail(xs), alCons(alHead(xs), rem))
+	} else {
+		return xaRefLamPushSpine(alTail(xs), rem)
 	}
 }
 
@@ -2995,24 +3105,29 @@ func xaRefLamRefinedP(stk any) any {
 	} else {
 		x := alHead(stk)
 		rem := alTail(stk)
-		hs := xaRefLow2(alHead(x))
-		if alTruthy(xaStrIn(hs, "quote", "quasiquote")) {
+		hk := xaRefLamHeadKind(alHead(x))
+		if (hk == 1) {
 			return xaRefLamRefinedP(rem)
-		} else if (alEqual(hs, "lambda") &&
+		} else if ((hk == 2) &&
 			pairp(alTail(x)) &&
-			(alTruthy(xaRefLamBindersNeedP(nth(1, x))) ||
-				(pairp(alTail(alTail(x))) && alTruthy(xaRefRetRefinedP(alTail(alTail(x))))))) {
+			pairp(alTail(alTail(x))) &&
+			alTruthy(xaRefLamPlistP(nth(1, x))) &&
+			(alTruthy(xaRefLamBindersNeedP(nth(1, x))) || alTruthy(xaRefRetRefinedP(alTail(alTail(x)))))) {
 			return true
-		} else if (alTruthy(xaStrIn(hs, "let", "let*", "par-let")) &&
+		} else if ((hk == 3) &&
 			pairp(alTail(x)) &&
+			pairp(alTail(alTail(x))) &&
 			alTruthy(xaRefLetBndsRefinedP(nth(1, x)))) {
 			return true
-		} else if (alTruthy(xaStrIn(hs, "bind", "mv-let")) &&
+		} else if ((hk == 4) &&
 			pairp(alTail(x)) &&
+			pairp(alTail(alTail(x))) &&
+			pairp(alTail(alTail(alTail(x)))) &&
 			alTruthy(xaRefBindersRefinedP(nth(1, x)))) {
 			return true
 		} else {
-			return xaRefLamRefinedP(alCons(alHead(x), alCons(alTail(x), rem)))
+			rem1 := xaRefLamPushSpine(alTail(x), rem)
+			return xaRefLamRefinedP(func() any { if pairp(alHead(x)) { return alCons(alHead(x), rem1) }; return rem1 }())
 		}
 	}
 }
@@ -3451,13 +3566,16 @@ func xaRefHasAssertP(stk any) any {
 	} else {
 		x := alHead(stk)
 		rem := alTail(stk)
-		if (symbolp(alHead(x)) && alTruthy(xaStrIn(xaRefLow(alHead(x)), "quote", "quasiquote"))) {
+		hd := alHead(x)
+		if (alEq(hd, alSym("quote")) || alEq(hd, alSym("quasiquote"))) {
 			return xaRefHasAssertP(rem)
-		} else if (symbolp(alHead(x)) &&
-			alTruthy(xaStrIn(alStr(alHead(x)), "__xa_contract_assert", "__xa_contract_check"))) {
+		} else if (alEq(hd, alSym("__xa_contract_assert")) || alEq(hd, alSym("__xa_contract_check"))) {
 			return true
+		} else if (symbolp(hd) && (!(hd == nil)) && (xaRefLamHeadKind(hd) == 1)) {
+			return xaRefHasAssertP(rem)
 		} else {
-			return xaRefHasAssertP(alCons(alHead(x), alCons(alTail(x), rem)))
+			rem1 := xaRefLamPushSpine(alTail(x), rem)
+			return xaRefHasAssertP(func() any { if pairp(hd) { return alCons(hd, rem1) }; return rem1 }())
 		}
 	}
 }

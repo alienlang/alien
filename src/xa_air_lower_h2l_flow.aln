@@ -165,11 +165,17 @@
     ((fx= (xa-list-len (cdr (car edges))) np) (xa-air-h2l-mp-edges-arity-p (cdr edges) np))
     (t nil)))
 
-;; Param blocks eligible for edge-based kind inference: (bname params edges) for each non-entry, non-handler block
-;; that no instruction operand names and whose recorded edges all pass one argument per param.
+;; Convert recorded edge list `((src . args) ...)` into a list of argument vectors for O(1) param indexing.
+(def xa-air-h2l-mp-edges-vecs (edges acc)
+  (if (null edges)
+    (reverse acc)
+    (xa-air-h2l-mp-edges-vecs (cdr edges) (cons (xa-air-list-to-vec (cdr (car edges))) acc))))
+
+;; Param blocks eligible for edge-based kind inference: (bname params edge-vecs) in forward block order for each
+;; non-entry, non-handler block that no instruction operand names and whose recorded edges all pass one arg per param.
 (def xa-air-h2l-mp-cands (blocks b nb emap irefs acc)
   (if (fx>= b nb)
-    acc
+    (reverse acc)
     (let* ((blk (vec-ref blocks b))
            (bname (xa-air-blk-name blk))
            (ps (xa-air-blk-params blk))
@@ -179,7 +185,7 @@
                     (null (xa-sb-get-val bname irefs))
                     (xa-air-h2l-mp-edges-arity-p edges (xa-list-len ps)))))
       (xa-air-h2l-mp-cands blocks (fx+ b 1) nb emap irefs
-        (if ok (cons (list bname ps edges) acc) acc)))))
+        (if ok (cons (list bname ps (xa-air-h2l-mp-edges-vecs edges nil)) acc) acc)))))
 
 ;; Add the val-typed params of one candidate block that have no kind yet to the candidate set.
 (def xa-air-h2l-mp-cset-params (ps kind-map acc)
@@ -228,11 +234,13 @@
       ((eq tg 'var)
        (let* ((vn (xa-air-v-op-arg1 a))
               (k (xa-sb-get-val vn kind-map)))
-         (cond
-           ((not (null k)) (let ((ck (xa-air-h2l-mp-kind k))) (if (null ck) 'none ck)))
-           ((xa-sb-has-p vn pk) (xa-sb-get-val vn pk))
-           ((xa-sb-has-p vn cset) 'top)
-           (t 'none))))
+         (if (not (null k))
+           (let ((ck (xa-air-h2l-mp-kind k))) (if (null ck) 'none ck))
+           (let ((p (xa-sb-get-val vn pk)))
+             (cond
+               ((not (null p)) p)
+               ((xa-sb-has-p vn cset) 'top)
+               (t 'none))))))
       (t 'none))))
 
 ;; Lattice join of edge kinds: 'top is the identity, 'none absorbs, equal kinds stay, two members of the list or vector
@@ -247,26 +255,29 @@
     ((and (xa-air-h2l-mp-vec-fam-p acc) (xa-air-h2l-mp-vec-fam-p k)) "vec")
     (t 'none)))
 
-;; Meet of argument j over every edge.
+;; Meet of argument j over every edge argument vector.
 (def xa-air-h2l-mp-edges-meet (edges j kind-map cset pk acc)
   (if (or (null edges) (eq acc 'none))
     acc
     (xa-air-h2l-mp-edges-meet (cdr edges) j kind-map cset pk
-      (xa-air-h2l-mp-meet acc (xa-air-h2l-mp-arg-kind (nth j (cdr (car edges))) kind-map cset pk)))))
+      (xa-air-h2l-mp-meet acc (xa-air-h2l-mp-arg-kind (vec-ref (car edges) j) kind-map cset pk)))))
 
 ;; Re-evaluate the candidate params of one block; returns (pk . changed). States only descend (top -> kind -> family
-;; kind -> none).
+;; kind -> none), so params already at `'none` are skipped immediately.
 (def xa-air-h2l-mp-update-params (ps j edges kind-map cset pk changed)
   (if (null ps)
     (cons pk changed)
     (let ((pnm (nth 0 (car ps))))
       (if (not (xa-sb-has-p pnm cset))
         (xa-air-h2l-mp-update-params (cdr ps) (fx+ j 1) edges kind-map cset pk changed)
-        (let ((cur (if (xa-sb-has-p pnm pk) (xa-sb-get-val pnm pk) 'top))
-              (nk (xa-air-h2l-mp-edges-meet edges j kind-map cset pk 'top)))
-          (if (or (eq nk 'top) (equal nk cur))
+        (let ((cur0 (xa-sb-get-val pnm pk)))
+          (if (eq cur0 'none)
             (xa-air-h2l-mp-update-params (cdr ps) (fx+ j 1) edges kind-map cset pk changed)
-            (xa-air-h2l-mp-update-params (cdr ps) (fx+ j 1) edges kind-map cset (xa-sb-put pnm nk pk) t)))))))
+            (let ((cur (if (null cur0) 'top cur0))
+                  (nk (xa-air-h2l-mp-edges-meet edges j kind-map cset pk 'top)))
+              (if (or (eq nk 'top) (equal nk cur))
+                (xa-air-h2l-mp-update-params (cdr ps) (fx+ j 1) edges kind-map cset pk changed)
+                (xa-air-h2l-mp-update-params (cdr ps) (fx+ j 1) edges kind-map cset (xa-sb-put pnm nk pk) t)))))))))
 
 ;; One pass over all candidate blocks; returns (pk . changed).
 (def xa-air-h2l-mp-pass (cands kind-map cset pk changed)

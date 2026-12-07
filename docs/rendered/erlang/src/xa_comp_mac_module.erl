@@ -4774,11 +4774,15 @@ xa_ta_mark_refined_metas(Metas, Names, Acc) ->
 %% The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
 %% or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
 xa_ta_own_metas(Forms0, Ifm) ->
-    xa_ta_mark_refined_metas(
-        xa_ta_own_metas_d(xa_ref_desugar_if(Forms0, Ifm), Ifm),
-        xa_ref_export_marks(Forms0, Ifm),
-        nil
-    ).
+    case al_null(xa_ta_has_alias_p(Forms0, nil)) of
+        true -> nil;
+        false ->
+            xa_ta_mark_refined_metas(
+                xa_ta_own_metas_d(xa_ref_desugar_if(Forms0, Ifm), Ifm),
+                xa_ref_export_marks(Forms0, Ifm),
+                nil
+            )
+    end.
 
 %% Desugared worker of `xa-ta-own-metas`.
 xa_ta_own_metas_d(Forms, Ifm) ->

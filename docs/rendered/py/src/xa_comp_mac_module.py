@@ -3567,7 +3567,10 @@ def xa_ta_mark_refined_metas(metas, names, acc):
 # The unit's own `(type ...)` aliases as validated `__xa_type_meta` records (expanded through sibling metas `ifm`),
 # or nil, without rewriting the forms: sibling signature stubs that name a caller-defined alias expand with them.
 def xa_ta_own_metas(forms0, ifm):
-    return xa_ta_mark_refined_metas(xa_ta_own_metas_d(xa_ref_desugar_if(forms0, ifm), ifm), xa_ref_export_marks(forms0, ifm), None)
+    if (xa_ta_has_alias_p(forms0, None) is None):
+        return None
+    else:
+        return xa_ta_mark_refined_metas(xa_ta_own_metas_d(xa_ref_desugar_if(forms0, ifm), ifm), xa_ref_export_marks(forms0, ifm), None)
 
 # Desugared worker of `xa-ta-own-metas`.
 def xa_ta_own_metas_d(forms, ifm):

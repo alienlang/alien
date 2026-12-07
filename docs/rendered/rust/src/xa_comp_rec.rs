@@ -1411,7 +1411,7 @@ pub fn xa_rec_ref_scan_loop(stk: Val, n: Val) -> Val {
             (xa_list_len(x) == 2) &&
             al_truthy(&(xa_rec_sym_is_p(head(x), "?")))) {
             xa_rec_ref_scan_loop(cons(nth(1, x), tail(stk)), (n + 1))
-        } else if (pairp(x) && al_truthy(&(xa_proper_list_p(x))) && (xa_list_len(x) >= 3) && (n > 0)) {
+        } else if ((n > 0) && al_truthy(&(xa_ref_spec_maybe_p(x)))) {
             true
         } else {
             xa_rec_ref_scan_loop(tail(stk), (n + 1))

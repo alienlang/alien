@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 149 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -924,39 +924,327 @@ pub fn xa_mpat_pc_nominal(p: Val, v: Val, sdx: Val, rem: Val, steps: Val, gid: V
     }
 }
 
+/// True when `nm` (lowercased) names a declared struct or ADT nominal in `stbl`.
+pub fn xa_mpat_nom_in_stbl_p(nm: Val, stbl: Val) -> Val {
+    let shit = xa_avl_get(nm, stbl);
+    (
+        pairp(xa_sb_get_val(concat("__data_type:", nm), stbl)) ||
+        (
+            (!shit.is_none()) &&
+            (pairp(tail(shit)) && (symbolp(head(tail(shit))) && numberp(tail(tail(shit)))))
+        )
+    )
+}
+
+/// Explicit-stack check: true when every raw type on `stk` has a runtime guard that provably rejects `nil`
+/// (excludes `any`, `nil`, `bool`, `sym`, `list`, `?`, enclosing function type parameters and unknown names).
+pub fn xa_mpat_rawt_nonnil_loop(stk: Val, stbl: Val, tps: Val) -> Val {
+    if stk.is_none() {
+        true
+    } else {
+        let rt = head(stk);
+        let rem = tail(stk);
+        if rt.is_none() {
+            None
+        } else if symbolp(rt) {
+            let nm = string_downcase(rt.to_string());
+            if ((tps.is_none() || (xa_sb_has_p(nm, tps)).is_none()) &&
+                (al_truthy(&(xa_str_in(
+                        nm,
+                        "i64",
+                        "fixnum",
+                        "int",
+                        "integer",
+                        "num",
+                        "number",
+                        "f64",
+                        "float",
+                        "str",
+                        "string",
+                        "pair",
+                        "vec",
+                        "vector",
+                        "tuple",
+                        "pvec",
+                        "map",
+                        "fn",
+                        "function",
+                        "slice",
+                        "strbuf",
+                        "pid",
+                        "future",
+                        "i64-vec",
+                        "f64-vec",
+                        "f32-vec",
+                        "i32-vec",
+                        "u8-vec"
+                    ))) ||
+                    al_truthy(&(xa_mpat_nom_in_stbl_p(nm, stbl))))) {
+                xa_mpat_rawt_nonnil_loop(rem, stbl, tps)
+            } else {
+                None
+            }
+        } else if (pairp(rt) && al_truthy(&(xa_proper_list_p(rt))) && symbolp(head(rt)) && (!head(rt).is_none())) {
+            let hs = string_downcase(head(rt).to_string());
+            if ((!tps.is_none()) && (!(xa_sb_has_p(hs, tps)).is_none())) {
+                None
+            } else if al_truthy(&(xa_rec_type_p(rt))) {
+                xa_mpat_rawt_nonnil_loop(rem, stbl, tps)
+            } else if (hs == "__xa_refined") {
+                if pairp(tail(rt)) {
+                    xa_mpat_rawt_nonnil_loop(cons(nth(1, rt), rem), stbl, tps)
+                } else {
+                    None
+                }
+            } else if (hs == "struct") {
+                if (pairp(tail(rt)) && symbolp(nth(1, rt))) {
+                    xa_mpat_rawt_nonnil_loop(cons(nth(1, rt), rem), stbl, tps)
+                } else {
+                    None
+                }
+            } else if (hs == "or") {
+                if pairp(tail(rt)) {
+                    xa_mpat_rawt_nonnil_loop(xa_append_fast(tail(rt), rem), stbl, tps)
+                } else {
+                    None
+                }
+            } else if al_truthy(&(xa_str_in(
+                hs,
+                "vec",
+                "vector",
+                "map",
+                "pvec",
+                "pair",
+                "tuple",
+                "pid",
+                "future",
+                "fn",
+                "function",
+                "i64-vec",
+                "f64-vec",
+                "f32-vec",
+                "i32-vec",
+                "u8-vec",
+                "!vec",
+                "!map",
+                "!i64-vec",
+                "!f64-vec",
+                "!f32-vec",
+                "!i32-vec",
+                "!u8-vec",
+                "&vec",
+                "&map",
+                "&i64-vec",
+                "&f64-vec",
+                "&f32-vec",
+                "&i32-vec",
+                "&u8-vec"
+            ))) {
+                xa_mpat_rawt_nonnil_loop(rem, stbl, tps)
+            } else if al_truthy(&(xa_mpat_refine_form_p(rt))) {
+                xa_mpat_rawt_nonnil_loop(cons(head(rt), rem), stbl, tps)
+            } else if al_truthy(&(xa_mpat_nom_in_stbl_p(hs, stbl))) {
+                xa_mpat_rawt_nonnil_loop(rem, stbl, tps)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when every runtime value passing raw type `rt`'s guard is provably non-`nil`.
+pub fn xa_mpat_rawt_nonnil_p(rt: Val, stbl: Val) -> Val {
+    xa_mpat_rawt_nonnil_loop(vec![rt], stbl, xa_sb_get_val("__fn_tparams", stbl))
+}
+
+/// True when `or`-free pattern `p` can never match runtime value `nil`, allowing a `"req"` record field to skip its
+/// `map-has` presence test without changing absent vs present-`nil` behavior.
+pub fn xa_mpat_rejects_nil_p(p: Val, allow_adt: Val, stbl: Val) -> Val {
+    if p.is_none() {
+        None
+    } else if (al_eq(p, true) || stringp(p) || numberp(p) || f64p(p)) {
+        true
+    } else if symbolp(p) {
+        let s = string_downcase(p.to_string());
+        if (s == "t") {
+            true
+        } else {
+            if al_truthy(&(allow_adt)) {
+                (
+                    (!(al_truthy(&(xa_str_in(s, "nil", "_"))))) &&
+                    pairp(xa_sb_get_val(concat("__data_var:", s), stbl))
+                )
+            } else {
+                None
+            }
+        }
+    } else if pairp(p) {
+        let hn = xa_mpat_hn(p);
+        if (hn == "quote") {
+            (pairp(tail(p)) && (!(nth(1, p)).is_none()))
+        } else if ((hn == "__xa_vec_lit") || al_truthy(&(xa_str_in(hn, "cons", "vec", "record")))) {
+            true
+        } else if (hn == "list") {
+            pairp(tail(p))
+        } else if (hn == ":") {
+            if (al_truthy(&(xa_proper_list_p(p))) && (xa_list_len(p) == 3)) {
+                if al_truthy(&(xa_mpat_rawt_nonnil_p(nth(2, p), stbl))) {
+                    true
+                } else {
+                    xa_mpat_rejects_nil_p(nth(1, p), allow_adt, stbl)
+                }
+            } else {
+                None
+            }
+        } else {
+            xa_mpat_nom_in_stbl_p(hn, stbl)
+        }
+    } else {
+        None
+    }
+}
+
+/// Safe non-throwing parser of a `(record ...)` parameter raw type into `((kstr req rawT) ...)` for static field
+/// non-nil and presence proofs, returning `nil` on any non-record or malformed shape.
+pub fn xa_mpat_srt_fields_loop(items: Val, acc: Val) -> Val {
+    if items.is_none() {
+        reverse(acc)
+    } else if (!pairp(items)) {
+        None
+    } else if al_truthy(&(xa_rec_sym_is_p(head(items), "&open"))) {
+        if (tail(items).is_none() || (tail(tail(items)).is_none() && symbolp(nth(1, items)))) {
+            reverse(acc)
+        } else {
+            None
+        }
+    } else {
+        let it = head(items);
+        if (pairp(it) && al_truthy(&(xa_proper_list_p(it)))) {
+            let kstr = xa_rec_kw_name(head(it));
+            let n = xa_list_len(it);
+            if kstr.is_none() {
+                None
+            } else if (n == 2) {
+                xa_mpat_srt_fields_loop(tail(items), cons(vec![kstr, true, nth(1, it)], acc))
+            } else if ((n == 3) && al_truthy(&(xa_rec_sym_is_p(nth(1, it), ":opt")))) {
+                xa_mpat_srt_fields_loop(tail(items), cons(vec![kstr, None, nth(2, it)], acc))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Parses `srt` when it is a `(record ...)` / `(!record ...)` / `(&record ...)` type into `(ok . fields)`, else nil.
+pub fn xa_mpat_srt_rec(srt: Val) -> Val {
+    if (al_truthy(&(xa_rec_type_p(srt))) && al_truthy(&(xa_proper_list_p(srt)))) {
+        let fs = xa_mpat_srt_fields_loop(tail(srt), None);
+        if ((!fs.is_none()) ||
+            tail(srt).is_none() ||
+            al_truthy(&(xa_rec_sym_is_p(head(tail(srt)), "&open")))) {
+            cons(true, fs)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Decides presence-check kind for one record field: `'always` (statically present), `'skip` (sub-pattern rejects nil),
+/// `'rk` (`rk` itself is non-nil iff present), `'none` (unneeded), or `'has` (needs `map-has` when `rk` is nil).
+pub fn xa_mpat_field_hkind(f: Val, closed: Val, top: Val, ctx: Val) -> Val {
+    let kstr = head(f);
+    let mode = nth(1, f);
+    let rinfo = (if al_truthy(&(top)) { nth(4, ctx) } else { None });
+    let rf = if (pairp(rinfo) && (!tail(rinfo).is_none())) {
+        xa_rec_field_of(tail(rinfo), kstr)
+    } else {
+        None
+    };
+    let fnn = (if (!rf.is_none()) { xa_mpat_rawt_nonnil_p(nth(2, rf), nth(3, ctx)) } else { None });
+    let freq = (if al_truthy(&(fnn)) { nth(1, rf) } else { None });
+    if (mode == "req") {
+        if al_truthy(&(freq)) {
+            sym("always")
+        } else if al_truthy(&(xa_mpat_rejects_nil_p(nth(2, f), nth(2, ctx), nth(3, ctx)))) {
+            sym("skip")
+        } else if al_truthy(&(fnn)) {
+            sym("rk")
+        } else {
+            sym("has")
+        }
+    } else if (mode == "opt") {
+        if (!al_truthy(&(closed))) {
+            sym("none")
+        } else if al_truthy(&(freq)) {
+            sym("always")
+        } else if al_truthy(&(fnn)) {
+            sym("rk")
+        } else {
+            sym("has")
+        }
+    } else {
+        if al_truthy(&(fnn)) {
+            sym("rk")
+        } else {
+            sym("has")
+        }
+    }
+}
+
 /// Allocates presence-flag work for a record pattern's fields; returns `(items hks nreq gid)` with items in order.
-pub fn xa_mpat_pc_fields(fs: Val, m: Val, msdx: Val, top: Val, closed: Val, items: Val, hks: Val, nreq: Val, gid: Val) -> Val {
+pub fn xa_mpat_pc_fields(fs: Val, m: Val, msdx: Val, top: Val, closed: Val, ctx: Val, items: Val, hks: Val, nreq: Val, gid: Val) -> Val {
     if fs.is_none() {
         vec![reverse(items), hks, nreq, gid]
     } else {
         let f = head(fs);
+        let kstr = head(f);
         let mode = nth(1, f);
-        let g1 = xa_mac_gensym(gid);
-        let needh = (if al_truthy(&(closed)) { closed } else { (!(mode == "opt")) });
-        let g2 = (if al_truthy(&(needh)) { xa_mac_gensym(tail(g1)) } else { cons(None, tail(g1)) });
+        let fcache = (if al_truthy(&(top)) { nth(5, ctx) } else { None });
+        let cached = (if fcache.is_none() { None } else { xa_sb_get_val(kstr, fcache) });
+        let g1 = (if cached.is_none() { xa_mac_gensym(gid) } else { cons(cached, gid) });
+        let rk = head(g1);
+        let hkd = xa_mpat_field_hkind(f, closed, top, ctx);
+        let g2 = (if al_eq(hkd, sym("has")) { xa_mac_gensym(tail(g1)) } else { cons(None, tail(g1)) });
         let h = head(g2);
-        xa_mpat_pc_fields(tail(fs), m, msdx, top, closed, cons(vec![1, f, m, msdx, head(g1), h, top], items), (if (al_truthy(&(h)) && (!(mode == "req"))) { cons(h, hks) } else { hks }), (if (mode == "req") { (nreq + 1) } else { nreq }), tail(g2))
+        let defer_p = ((!al_truthy(&(closed))) && ((mode == "dflt") && cached.is_none()));
+        let hks1 = if (al_truthy(&(closed)) && (!(mode == "req"))) {
+            (if al_eq(hkd, sym("has")) { cons(h, hks) } else { (if al_eq(hkd, sym("rk")) { cons(rk, hks) } else { hks }) })
+        } else {
+            hks
+        };
+        let nreq1 = if ((mode == "req") || (al_truthy(&(closed)) && al_eq(hkd, sym("always")))) {
+            (nreq + 1)
+        } else {
+            nreq
+        };
+        xa_mpat_pc_fields(tail(fs), m, msdx, top, closed, ctx, cons(vec![1, f, m, msdx, rk, h, top, cached, hkd, defer_p], items), hks1, nreq1, tail(g2))
     }
 }
 
-/// Compiles a record pattern over temporary `v`: `mapp`, then per-field probe items and the closed count test.
-pub fn xa_mpat_pc_record(p: Val, v: Val, sdx: Val, top: Val, rem: Val, steps: Val, gid: Val) -> Val {
+/// Compiles a record pattern over temporary `v`: optional `mapp` (elided when statically or previously proven), then
+/// per-field probe items and the closed count test.
+pub fn xa_mpat_pc_record(p: Val, v: Val, sdx: Val, top: Val, rem: Val, steps: Val, gid: Val, ctx: Val) -> Val {
     let pr = xa_mpat_parse_rec(p);
     let closed = (!(al_truthy(&(nth(1, pr)))));
-    let fr = xa_mpat_pc_fields(nth(0, pr), v, sdx, top, closed, None, None, 0, gid);
+    let sm = (if al_truthy(&(top)) { nth(6, ctx) } else { None });
+    let steps1 = (if al_eq(sm, true) { steps } else { (if (symbolp(sm) && (!sm.is_none())) { cons(vec![true, sm], steps) } else { cons(vec![true, vec![sym("__xa_b_mapp"), v]], steps) }) });
+    let fr = xa_mpat_pc_fields(nth(0, pr), v, sdx, top, closed, ctx, None, None, 0, gid);
     let tail_2 = if al_truthy(&(closed)) {
         cons(vec![2, v, nth(2, fr), reverse(nth(1, fr))], rem)
     } else {
         rem
     };
-    vec![
-        xa_mpat_rev_items(reverse(nth(0, fr)), tail_2),
-        cons(vec![true, vec![sym("__xa_b_mapp"), v]], steps),
-        nth(3, fr)
-    ]
+    vec![xa_mpat_rev_items(reverse(nth(0, fr)), tail_2), steps1, nth(3, fr)]
 }
 
-/// Compiles one record field probe: one `map-get`, a `map-has` only for a `nil` value, then its sub-pattern.
+/// Compiles one record field probe: reuses cached reads, skips redundant `map-has` when sound, and defers `&open`
+/// defaulted field probes to Phase 2 so failing arms never touch them.
 pub fn xa_mpat_pc_field(it: Val, rem: Val, steps: Val, dflts: Val, gid: Val, ctx: Val) -> Val {
     let f = nth(1, it);
     let m = nth(2, it);
@@ -964,42 +1252,86 @@ pub fn xa_mpat_pc_field(it: Val, rem: Val, steps: Val, dflts: Val, gid: Val, ctx
     let rk = nth(4, it);
     let hk = nth(5, it);
     let pri = (if al_truthy(&(nth(6, it))) { nth(1, ctx) } else { None });
+    let cached = nth(7, it);
+    let hkd = nth(8, it);
+    let defer_p = nth(9, it);
     let kstr = head(f);
     let mode = nth(1, f);
     let qk = vec![sym("quote"), string_to_symbol(kstr)];
-    let s1 = cons(vec![sym("b"), rk, xa_mpat_many(vec![sym("__xa_b_map-get"), m, qk])], steps);
-    let s2 = if hk.is_none() {
-        s1
-    } else {
-        cons(
-            vec![sym("b"), hk, vec![sym("if"), rk, true, xa_mpat_many(vec![sym("__xa_b_map-has"), m, qk])]],
-            s1
-        )
-    };
-    if (mode == "req") {
-        vec![
-            cons(vec![0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("req"), pri), None], rem),
-            cons(vec![true, hk], s2),
-            dflts,
-            gid
-        ]
-    } else if (mode == "opt") {
-        vec![
-            cons(vec![0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("opt"), pri), None], rem),
-            s2,
-            dflts,
-            gid
-        ]
-    } else {
+    if al_truthy(&(defer_p)) {
         vec![
             rem,
-            s2,
+            steps,
             cons(
-                vec![nth(2, f), rk, hk, nth(3, f), xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri), msdx, kstr, pri],
+                vec![
+                    nth(2, f),
+                    rk,
+                    hk,
+                    nth(3, f),
+                    xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri),
+                    msdx,
+                    kstr,
+                    pri,
+                    m,
+                    qk,
+                    hkd
+                ],
                 dflts
             ),
             gid
         ]
+    } else {
+        let s1 = if (!cached.is_none()) {
+            steps
+        } else {
+            cons(vec![sym("b"), rk, xa_mpat_many(vec![sym("__xa_b_map-get"), m, qk])], steps)
+        };
+        let s2 = if al_eq(hkd, sym("has")) {
+            cons(
+                vec![sym("b"), hk, vec![sym("if"), rk, true, xa_mpat_many(vec![sym("__xa_b_map-has"), m, qk])]],
+                s1
+            )
+        } else {
+            s1
+        };
+        let pres = (if al_eq(hkd, sym("has")) { hk } else { (if al_eq(hkd, sym("rk")) { rk } else { None }) });
+        if (mode == "req") {
+            vec![
+                cons(vec![0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("req"), pri), None], rem),
+                (if pres.is_none() { s2 } else { cons(vec![true, pres], s2) }),
+                dflts,
+                gid
+            ]
+        } else if (mode == "opt") {
+            vec![
+                cons(vec![0, nth(2, f), rk, xa_mpat_fsdx(msdx, kstr, sym("opt"), pri), None], rem),
+                s2,
+                dflts,
+                gid
+            ]
+        } else {
+            vec![
+                rem,
+                s2,
+                cons(
+                    vec![
+                        nth(2, f),
+                        rk,
+                        pres,
+                        nth(3, f),
+                        xa_mpat_fsdx(msdx, kstr, sym("dflt"), pri),
+                        msdx,
+                        kstr,
+                        pri,
+                        None,
+                        None,
+                        None
+                    ],
+                    dflts
+                ),
+                gid
+            ]
+        }
     }
 }
 
@@ -1043,7 +1375,7 @@ pub fn xa_mpat_pc_pat(it: Val, rem: Val, steps: Val, outs: Val, gid: Val, ctx: V
         let r = xa_mpat_pc_slots(tail(p), 0, v, sdx, xa_mpat_vref_reads(k, 0, v, None), xa_mpat_vref_reads(k, 0, sdx, None), None, cons(vec![true, tst], steps), gid);
         vec![xa_mpat_rev_items(nth(0, r), rem), nth(1, r), outs, nth(2, r)]
     } else if (hn == "record") {
-        let r = xa_mpat_pc_record(p, v, sdx, top, rem, steps, gid);
+        let r = xa_mpat_pc_record(p, v, sdx, top, rem, steps, gid, ctx);
         vec![nth(0, r), nth(1, r), outs, nth(2, r)]
     } else if (hn == ":") {
         let pt = xa_mpat_parse_ty(p);
@@ -1094,19 +1426,35 @@ pub fn xa_mpat_pc_loop(stk: Val, steps: Val, dflts: Val, outs: Val, gid: Val, ct
     }
 }
 
-/// Phase 2: binds every defaulted field in written order (`(if present value default)`, the default expanded and
-/// wrapped for the checker's default-type rule); returns `(binds outs gid)`.
+/// Phase 2: binds every defaulted field in written order (emitting deferred `&open` probes first, then
+/// `(if present value default)` with the default expanded and wrapped for the checker); returns `(binds outs gid)`.
 pub fn xa_mpat_pc_dflts(ds: Val, binds: Val, outs: Val, gid: Val, stbl: Val) -> Val {
     if ds.is_none() {
         vec![reverse(binds), outs, gid]
     } else {
         let d = head(ds);
         let x = nth(0, d);
+        let rk = nth(1, d);
+        let pres0 = nth(2, d);
+        let dm = nth(8, d);
+        let dqk = nth(9, d);
+        let dhkd = nth(10, d);
+        let b1 = if dm.is_none() {
+            binds
+        } else {
+            cons(vec![rk, xa_mpat_many(vec![sym("__xa_b_map-get"), dm, dqk])], binds)
+        };
+        let b2 = if ((!dm.is_none()) && al_eq(dhkd, sym("has"))) {
+            cons(vec![pres0, vec![sym("if"), rk, true, xa_mpat_many(vec![sym("__xa_b_map-has"), dm, dqk])]], b1)
+        } else {
+            b1
+        };
+        let ptest = (if ((!dm.is_none()) && al_eq(dhkd, sym("rk"))) { rk } else { pres0 });
         let rw = xa_mac_rw_eval(nth(3, d), None, stbl, gid);
         let wrapped = xa_mpat_mark(head(rw), vec![sym("__xa_mdflt"), nth(5, d), string_to_symbol(nth(6, d)), nth(7, d)]);
         let gp = xa_mac_gensym(tail(rw));
         let tmp = head(gp);
-        xa_mpat_pc_dflts(tail(ds), cons(vec![tmp, vec![sym("if"), nth(2, d), nth(1, d), wrapped]], binds), (if al_truthy(&(xa_mpat_wild_p(x))) { outs } else { cons(vec![x, tmp, nth(4, d)], outs) }), tail(gp), stbl)
+        xa_mpat_pc_dflts(tail(ds), cons(vec![tmp, vec![sym("if"), ptest, rk, wrapped]], b2), (if al_truthy(&(xa_mpat_wild_p(x))) { outs } else { cons(vec![x, tmp, nth(4, d)], outs) }), tail(gp), stbl)
     }
 }
 
@@ -1117,18 +1465,16 @@ pub fn xa_mpat_probe(pat: Val, g: Val, ctx: Val, gid: Val) -> Val {
     vec![nth(0, r), nth(0, d), nth(1, d), nth(2, d)]
 }
 
-/// Folds newest-first steps around `acc`: temporaries become `let`s, tests `(if e acc fail)`.
+/// Folds newest-first steps around `acc`: temporaries become `let`s, tests `(and e acc)` when `fail` is `nil`
+/// (avoiding `t`/`nil` materialization in truthiness probes) or `(if e acc fail)` otherwise.
 pub fn xa_mpat_fold(steps: Val, acc: Val, fail: Val) -> Val {
     if steps.is_none() {
         acc
     } else if al_eq(head(head(steps)), sym("b")) {
         xa_mpat_fold(tail(steps), vec![sym("let"), vec![vec![nth(1, head(steps)), nth(2, head(steps))]], acc], fail)
     } else {
-        xa_mpat_fold(tail(steps), if al_eq(nth(1, head(steps)), true) {
-            acc
-        } else {
-            vec![sym("if"), nth(1, head(steps)), acc, fail]
-        }, fail)
+        let e = nth(1, head(steps));
+        xa_mpat_fold(tail(steps), (if al_eq(e, true) { acc } else { (if (fail.is_none() && al_eq(acc, true)) { e } else { (if fail.is_none() { vec![sym("and"), e, acc] } else { vec![sym("if"), e, acc, fail] }) }) }), fail)
     }
 }
 
@@ -1313,7 +1659,91 @@ pub fn xa_mpat_simple_arm(alt: Val, vnames: Val, hasg: Val, guard: Val, body: Va
     )
 }
 
-/// Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl)`.
+/// True when `e` is a tiny fallback expression safe to repeat across up to 4 test arms without code bloat.
+pub fn xa_mpat_trivial_fail_p(e: Val) -> Val {
+    ((!pairp(e)) || (e == vec![sym("__xa_b_error"), "Match failure"]))
+}
+
+/// Number of non-trivial `'t` test steps in `steps`.
+pub fn xa_mpat_count_tests(steps: Val, acc: Val) -> Val {
+    if steps.is_none() {
+        acc
+    } else if (al_eq(head(head(steps)), true) && (!(al_eq(nth(1, head(steps)), true)))) {
+        xa_mpat_count_tests(tail(steps), (acc + 1))
+    } else {
+        xa_mpat_count_tests(tail(steps), acc)
+    }
+}
+
+/// True when AST `e` has at most `lim` cons/atom nodes (explicit-stack bounded counter for avoiding fallback bloat).
+pub fn xa_mpat_small_expr_loop(stk: Val, n: Val, lim: Val) -> Val {
+    if (n > lim) {
+        None
+    } else if stk.is_none() {
+        true
+    } else if pairp(head(stk)) {
+        xa_mpat_small_expr_loop(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), (n + 1), lim)
+    } else {
+        xa_mpat_small_expr_loop(tail(stk), (n + 1), lim)
+    }
+}
+
+/// True when `e` fits within `lim` AST nodes.
+pub fn xa_mpat_small_expr_p(e: Val, lim: Val) -> Val {
+    xa_mpat_small_expr_loop(vec![e], 0, lim)
+}
+
+/// Single-alternative record arm with no guard and a trivial fallback: folds probe tests directly around Phase-2
+/// defaults and binder bindings without `mv-let` / `values` scaffolding.
+pub fn xa_mpat_direct_rec_arm(alt: Val, vnames: Val, body: Val, next: Val, ctx: Val, gid: Val) -> Val {
+    let pr = xa_mpat_probe(alt, nth(0, ctx), ctx, gid);
+    let ts = xa_mpat_outs_for(vnames, nth(2, pr), None, None);
+    if (xa_mpat_count_tests(nth(0, pr), 0) <= 4) {
+        let sb = xa_mpat_site_binds(vnames, head(ts), vec![tail(ts)], 0, None);
+        let arm_body = xa_mpat_let_star_(xa_append_fast(nth(1, pr), sb), body);
+        cons(xa_mpat_fold(nth(0, pr), arm_body, next), nth(3, pr))
+    } else {
+        let nv = xa_list_len(vnames);
+        let succ = xa_mpat_succ(nv, head(ts));
+        let pbody = (if (nth(1, pr)).is_none() { succ } else { vec![sym("let*"), nth(1, pr), succ] });
+        let code = xa_mpat_fold(nth(0, pr), pbody, xa_mpat_fail(nv));
+        let sdxl = vec![tail(ts)];
+        xa_mpat_mv_wrap(code, sdxl, vnames, nv, None, None, body, next, nth(3, pr))
+    }
+}
+
+/// Wraps a compiled multi-value or packed-vector probe `code` into the arm dispatch expression.
+pub fn xa_mpat_mv_wrap(code: Val, sdxl: Val, vnames: Val, nv: Val, hasg: Val, guard: Val, body: Val, next: Val, gid: Val) -> Val {
+    if (nv == 0) {
+        cons(
+            vec![
+                sym("if"),
+                (if al_truthy(&(hasg)) { vec![sym("if"), code, guard, None] } else { code }),
+                body,
+                next
+            ],
+            gid
+        )
+    } else if (nv <= 7) {
+        let gs = xa_mpat_gensyms((nv + 1), gid, None);
+        let ok = head(head(gs));
+        let binds = xa_mpat_site_binds(vnames, tail(head(gs)), sdxl, 0, None);
+        cons(
+            vec![sym("mv-let"), head(gs), code, xa_mac_or_selected_arm(ok, binds, hasg, guard, body, next)],
+            tail(gs)
+        )
+    } else {
+        let gp = xa_mac_gensym(gid);
+        let pk = head(gp);
+        let binds = xa_mpat_site_binds(vnames, xa_mpat_pk_slots(nv, pk, 1, None), sdxl, 0, None);
+        cons(
+            vec![sym("let"), vec![vec![pk, code]], xa_mac_or_selected_arm(pk, binds, hasg, guard, body, next)],
+            tail(gp)
+        )
+    }
+}
+
+/// Compiles one arm whose pattern holds record or type patterns. `ctx` is `(g priors allow-adt stbl rinfo fcache sm)`.
 pub fn xa_mpat_rich_arm(pat: Val, hasg: Val, guard: Val, body: Val, next: Val, ctx: Val, gid: Val) -> Val {
     let allow_adt = nth(2, ctx);
     let stbl = nth(3, ctx);
@@ -1325,6 +1755,11 @@ pub fn xa_mpat_rich_arm(pat: Val, hasg: Val, guard: Val, body: Val, next: Val, c
         cons(next, gid)
     } else if (tail(alts).is_none() && xa_mpat_has_rec_p(pat).is_none()) {
         xa_mpat_simple_arm(head(alts), vnames, hasg, guard, body, next, ctx, gid)
+    } else if (tail(alts).is_none() &&
+        hasg.is_none() &&
+        (nv > 0) &&
+        al_truthy(&(xa_mpat_trivial_fail_p(next)))) {
+        xa_mpat_direct_rec_arm(head(alts), vnames, body, next, ctx, gid)
     } else {
         xa_mpat_mv_arm(alts, vnames, nv, hasg, guard, body, next, ctx, gid)
     }
@@ -1336,35 +1771,7 @@ pub fn xa_mpat_mv_arm(alts: Val, vnames: Val, nv: Val, hasg: Val, guard: Val, bo
     let ac = xa_mpat_alt_codes(alts, vnames, nv, ctx, gid, None, None);
     let rc = reverse(nth(0, ac));
     let ch = xa_mpat_chain_alts(tail(rc), nv, head(rc), nth(2, ac));
-    let code = head(ch);
-    let sdxl = nth(1, ac);
-    if (nv == 0) {
-        cons(
-            vec![
-                sym("if"),
-                (if al_truthy(&(hasg)) { vec![sym("if"), code, guard, None] } else { code }),
-                body,
-                next
-            ],
-            tail(ch)
-        )
-    } else if (nv <= 7) {
-        let gs = xa_mpat_gensyms((nv + 1), tail(ch), None);
-        let ok = head(head(gs));
-        let binds = xa_mpat_site_binds(vnames, tail(head(gs)), sdxl, 0, None);
-        cons(
-            vec![sym("mv-let"), head(gs), code, xa_mac_or_selected_arm(ok, binds, hasg, guard, body, next)],
-            tail(gs)
-        )
-    } else {
-        let gp = xa_mac_gensym(tail(ch));
-        let pk = head(gp);
-        let binds = xa_mpat_site_binds(vnames, xa_mpat_pk_slots(nv, pk, 1, None), sdxl, 0, None);
-        cons(
-            vec![sym("let"), vec![vec![pk, code]], xa_mac_or_selected_arm(pk, binds, hasg, guard, body, next)],
-            tail(gp)
-        )
-    }
+    xa_mpat_mv_wrap(head(ch), nth(1, ac), vnames, nv, hasg, guard, body, next, tail(ch))
 }
 
 /// True for an irrefutable sub-pattern: a binder or `_`.
@@ -1693,7 +2100,7 @@ pub fn xa_mpat_desyn_clauses(clauses: Val, acc: Val) -> Val {
 }
 
 /// Untyped chain over reversed split clauses: rich arms through the probe compiler, others as before.
-pub fn xa_mpat_rich_loop(rscls: Val, g: Val, allow_adt: Val, stbl: Val, gid: Val, acc: Val) -> Val {
+pub fn xa_mpat_rich_loop(rscls: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, fcache: Val, sm: Val, gid: Val, acc: Val) -> Val {
     if rscls.is_none() {
         cons(acc, gid)
     } else {
@@ -1701,34 +2108,34 @@ pub fn xa_mpat_rich_loop(rscls: Val, g: Val, allow_adt: Val, stbl: Val, gid: Val
         let pat = nth(0, scl);
         let body = xa_mac_mk_progn(nth(3, scl));
         let mr = if al_truthy(&(xa_mpat_rich_p(pat))) {
-            xa_mpat_rich_arm(pat, nth(1, scl), nth(2, scl), body, acc, vec![g, None, allow_adt, stbl], gid)
+            xa_mpat_rich_arm(pat, nth(1, scl), nth(2, scl), body, acc, vec![g, None, allow_adt, stbl, rinfo, fcache, sm], gid)
         } else {
             xa_mac_match_clause_one(pat, nth(1, scl), nth(2, scl), body, g, allow_adt, stbl, gid, acc)
         };
         let _chk = xa_mac_sbx_chk(head(mr), stbl);
-        xa_mpat_rich_loop(tail(rscls), g, allow_adt, stbl, tail(mr), head(mr))
+        xa_mpat_rich_loop(tail(rscls), g, allow_adt, stbl, rinfo, fcache, sm, tail(mr), head(mr))
     }
 }
 
-/// Summaries of the unguarded arms before each arm (priors), per arm in order.
+/// Summaries of the unguarded arms before each arm (priors), per arm in order (order-independent shared-tail list).
 pub fn xa_mpat_priors(scls: Val, sums: Val, acc: Val, out: Val) -> Val {
     if scls.is_none() {
         reverse(out)
     } else {
-        xa_mpat_priors(tail(scls), tail(sums), (if al_truthy(&(nth(1, head(scls)))) { acc } else { xa_append_fast(acc, vec![head(sums)]) }), cons(acc, out))
+        xa_mpat_priors(tail(scls), tail(sums), (if al_truthy(&(nth(1, head(scls)))) { acc } else { cons(head(sums), acc) }), cons(acc, out))
     }
 }
 
 /// One arm of a typed match. Variant arms read their fields from a gensym narrowed to their data type; a final
 /// binder arm binds the residual; record and type arms go through the probe compiler.
-pub fn xa_mpat_typed_arm(scl: Val, sum_2: Val, pri: Val, g: Val, allow_adt: Val, stbl: Val, gid: Val, next: Val) -> Val {
+pub fn xa_mpat_typed_arm(scl: Val, sum_2: Val, pri: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, fcache: Val, sm: Val, gid: Val, next: Val) -> Val {
     let pat = nth(0, scl);
     let hasg = nth(1, scl);
     let guard = nth(2, scl);
     let body = xa_mac_mk_progn(nth(3, scl));
     let d = xa_mpat_sum_data(sum_2);
     if al_truthy(&(xa_mpat_rich_p(pat))) {
-        xa_mpat_rich_arm(pat, hasg, guard, body, next, vec![g, pri, allow_adt, stbl], gid)
+        xa_mpat_rich_arm(pat, hasg, guard, body, next, vec![g, pri, allow_adt, stbl, rinfo, fcache, sm], gid)
     } else if (!d.is_none()) {
         let gp = xa_mac_gensym(gid);
         let vn = head(gp);
@@ -1757,13 +2164,167 @@ pub fn xa_mpat_typed_arm(scl: Val, sum_2: Val, pri: Val, g: Val, allow_adt: Val,
 }
 
 /// Typed chain over reversed clauses with their summaries and priors (all reversed).
-pub fn xa_mpat_typed_loop(rscls: Val, rsums: Val, rpris: Val, g: Val, allow_adt: Val, stbl: Val, gid: Val, acc: Val) -> Val {
+pub fn xa_mpat_typed_loop(rscls: Val, rsums: Val, rpris: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, fcache: Val, sm: Val, gid: Val, acc: Val) -> Val {
     if rscls.is_none() {
         cons(acc, gid)
     } else {
-        let mr = xa_mpat_typed_arm(head(rscls), head(rsums), head(rpris), g, allow_adt, stbl, gid, acc);
+        let mr = xa_mpat_typed_arm(head(rscls), head(rsums), head(rpris), g, allow_adt, stbl, rinfo, fcache, sm, gid, acc);
         let _chk = xa_mac_sbx_chk(head(mr), stbl);
-        xa_mpat_typed_loop(tail(rscls), tail(rsums), tail(rpris), g, allow_adt, stbl, tail(mr), head(mr))
+        xa_mpat_typed_loop(tail(rscls), tail(rsums), tail(rpris), g, allow_adt, stbl, rinfo, fcache, sm, tail(mr), head(mr))
+    }
+}
+
+/// Records the field keys of one record pattern into `(fset cnts order)` for multi-arm hoisting.
+pub fn xa_mpat_count_rec_fields(fs: Val, first_p: Val, fset: Val, cnts: Val, order: Val) -> Val {
+    if fs.is_none() {
+        vec![fset, cnts, order]
+    } else {
+        let k = head(head(fs));
+        let prev = xa_sb_get_val(k, cnts);
+        let nc = (if prev.is_none() { 1 } else { (prev + 1) });
+        let norder = (if prev.is_none() { cons(k, order) } else { order });
+        let nfset = (if al_truthy(&(first_p)) { xa_avl_put(k, true, fset) } else { fset });
+        xa_mpat_count_rec_fields(tail(fs), first_p, nfset, xa_avl_put(k, nc, cnts), norder)
+    }
+}
+
+/// Counts top-level field-key occurrences across a consecutive run of `(record ...)` clauses (forward order).
+pub fn xa_mpat_run_key_stats(scls: Val, first_p: Val, fset: Val, cnts: Val, order: Val) -> Val {
+    if scls.is_none() {
+        vec![fset, cnts, reverse(order)]
+    } else {
+        let fs = head(xa_mpat_parse_rec(nth(0, head(scls))));
+        let st = xa_mpat_count_rec_fields(fs, first_p, fset, cnts, order);
+        xa_mpat_run_key_stats(tail(scls), None, nth(0, st), nth(1, st), nth(2, st))
+    }
+}
+
+/// Picks up to `lim` repeated keys to hoist: any key probed in >= 2 arms and in the first arm (or >= 3 arms).
+pub fn xa_mpat_select_hoist(order: Val, fset: Val, cnts: Val, lim: Val, acc: Val) -> Val {
+    if (order.is_none() || (lim <= 0)) {
+        reverse(acc)
+    } else {
+        let k = head(order);
+        let c = xa_sb_get_val(k, cnts);
+        if ((c >= 2) && (al_truthy(&(xa_sb_has_p(k, fset))) || (c >= 3))) {
+            xa_mpat_select_hoist(tail(order), fset, cnts, (lim - 1), cons(k, acc))
+        } else {
+            xa_mpat_select_hoist(tail(order), fset, cnts, lim, acc)
+        }
+    }
+}
+
+/// Allocates hoisted `map-get` temporaries for `keys`; returns `(fcache binds gid)` with binds in forward order.
+pub fn xa_mpat_alloc_fcache(keys: Val, g: Val, mok: Val, gid: Val, fcache: Val, binds: Val) -> Val {
+    if keys.is_none() {
+        vec![fcache, reverse(binds), gid]
+    } else {
+        let k = head(keys);
+        let gp = xa_mac_gensym(gid);
+        let ck = head(gp);
+        let rd = xa_mpat_many(vec![sym("__xa_b_map-get"), g, vec![sym("quote"), string_to_symbol(k)]]);
+        let rhs = (if mok.is_none() { rd } else { vec![sym("if"), mok, rd, None] });
+        xa_mpat_alloc_fcache(tail(keys), g, mok, tail(gp), xa_avl_put(k, ck, fcache), cons(vec![ck, rhs], binds))
+    }
+}
+
+/// Splits forward clauses/summaries/priors into chunks: `('rec-run rscls rsums rpris fwd-scls)` for >= 2 consecutive
+/// top-level `(record ...)` arms, or `('one scl sum pri)` otherwise; returns chunks in reversed order.
+pub fn xa_mpat_chunk_arms(scls: Val, sums: Val, pris: Val, r_scls: Val, r_sums: Val, r_pris: Val, acc: Val) -> Val {
+    if scls.is_none() {
+        xa_mpat_flush_run(r_scls, r_sums, r_pris, acc)
+    } else if al_truthy(&(xa_mpat_rec_p(nth(0, head(scls))))) {
+        xa_mpat_chunk_arms(tail(scls), (if sums.is_none() { None } else { tail(sums) }), (if pris.is_none() { None } else { tail(pris) }), cons(head(scls), r_scls), (if sums.is_none() { None } else { cons(head(sums), r_sums) }), (if pris.is_none() { None } else { cons(head(pris), r_pris) }), acc)
+    } else {
+        let acc1 = xa_mpat_flush_run(r_scls, r_sums, r_pris, acc);
+        xa_mpat_chunk_arms(tail(scls), (if sums.is_none() { None } else { tail(sums) }), (if pris.is_none() { None } else { tail(pris) }), None, None, None, cons(
+            vec![
+                sym("one"),
+                head(scls),
+                (if sums.is_none() { None } else { head(sums) }),
+                (if pris.is_none() { None } else { head(pris) })
+            ],
+            acc1
+        ))
+    }
+}
+
+/// Flushes an accumulated reversed record run onto `acc` (a 1-arm run stays `'one`, >= 2 becomes `'rec-run`).
+pub fn xa_mpat_flush_run(r_scls: Val, r_sums: Val, r_pris: Val, acc: Val) -> Val {
+    if r_scls.is_none() {
+        acc
+    } else if tail(r_scls).is_none() {
+        cons(
+            vec![
+                sym("one"),
+                head(r_scls),
+                (if r_sums.is_none() { None } else { head(r_sums) }),
+                (if r_pris.is_none() { None } else { head(r_pris) })
+            ],
+            acc
+        )
+    } else {
+        cons(vec![sym("rec-run"), r_scls, r_sums, r_pris, reverse(r_scls)], acc)
+    }
+}
+
+/// Compiles one consecutive record-arm run with one hoisted `mapp` test and one hoisted `map-get` per repeated key.
+pub fn xa_mpat_compile_rec_run(ch: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, typed_p: Val, gid: Val, acc: Val) -> Val {
+    let rscls = nth(1, ch);
+    let rsums = nth(2, ch);
+    let rpris = nth(3, ch);
+    let st = xa_mpat_run_key_stats(nth(4, ch), true, None, None, None);
+    let hkeys = xa_mpat_select_hoist(nth(2, st), nth(0, st), nth(1, st), 8, None);
+    let known_rec = (!rinfo.is_none());
+    let small_acc = (if (!al_truthy(&(known_rec))) { xa_mpat_small_expr_p(acc, 24) } else { None });
+    let mgp = if (al_truthy(&(known_rec)) || al_truthy(&(small_acc))) {
+        cons(None, gid)
+    } else {
+        xa_mac_gensym(gid)
+    };
+    let mok = head(mgp);
+    let fc = xa_mpat_alloc_fcache(hkeys, g, mok, tail(mgp), None, None);
+    let sm = (if mok.is_none() { true } else { mok });
+    let inner = if al_truthy(&(typed_p)) {
+        xa_mpat_typed_loop(rscls, rsums, rpris, g, allow_adt, stbl, rinfo, nth(0, fc), sm, nth(2, fc), acc)
+    } else {
+        xa_mpat_rich_loop(rscls, g, allow_adt, stbl, rinfo, nth(0, fc), sm, nth(2, fc), acc)
+    };
+    let wrapped = (if al_truthy(&(known_rec)) { xa_mpat_let_star_(nth(1, fc), head(inner)) } else { (if al_truthy(&(small_acc)) { vec![sym("if"), vec![sym("__xa_b_mapp"), g], xa_mpat_let_star_(nth(1, fc), head(inner)), acc] } else { vec![sym("let*"), cons(vec![mok, vec![sym("__xa_b_mapp"), g]], nth(1, fc)), head(inner)] }) });
+    let _chk = xa_mac_sbx_chk(wrapped, stbl);
+    cons(wrapped, tail(inner))
+}
+
+/// Compiles reversed arm chunks bottom-up, sharing `mapp` and repeated field probes across consecutive record arms.
+pub fn xa_mpat_compile_chunks(rchunks: Val, g: Val, allow_adt: Val, stbl: Val, rinfo: Val, typed_p: Val, gid: Val, acc: Val) -> Val {
+    if rchunks.is_none() {
+        cons(acc, gid)
+    } else {
+        let ch = head(rchunks);
+        let sm = (if (!rinfo.is_none()) { true } else { None });
+        let mr = if al_eq(head(ch), sym("rec-run")) {
+            xa_mpat_compile_rec_run(ch, g, allow_adt, stbl, rinfo, typed_p, gid, acc)
+        } else {
+            {
+                let r1 = if al_truthy(&(typed_p)) {
+                    xa_mpat_typed_arm(nth(1, ch), nth(2, ch), nth(3, ch), g, allow_adt, stbl, rinfo, None, sm, gid, acc)
+                } else {
+                    {
+                        let scl = nth(1, ch);
+                        let pat = nth(0, scl);
+                        let body = xa_mac_mk_progn(nth(3, scl));
+                        if al_truthy(&(xa_mpat_rich_p(pat))) {
+                            xa_mpat_rich_arm(pat, nth(1, scl), nth(2, scl), body, acc, vec![g, None, allow_adt, stbl, rinfo, None, sm], gid)
+                        } else {
+                            xa_mac_match_clause_one(pat, nth(1, scl), nth(2, scl), body, g, allow_adt, stbl, gid, acc)
+                        }
+                    }
+                };
+                let _chk = xa_mac_sbx_chk(head(r1), stbl);
+                r1
+            }
+        };
+        xa_mpat_compile_chunks(tail(rchunks), g, allow_adt, stbl, rinfo, typed_p, tail(mr), head(mr))
     }
 }
 
@@ -1807,14 +2368,17 @@ pub fn xa_mpat_expand_match(scrut: Val, scls0: Val, stbl0: Val, gid0: Val, kind:
     let gp = xa_mac_gensym(gid0);
     let g = head(gp);
     let srt = xa_mac_scrut_rawt(scrut, stbl0);
+    let rinfo = xa_mpat_srt_rec(srt);
     let stbl = (if srt.is_none() { stbl0 } else { xa_avl_put(concat(" ?mvty:", g.to_string()), srt, stbl0) });
     if (kind == "rich") {
-        let cr = xa_mpat_rich_loop(reverse(scls), g, allow_adt, stbl, tail(gp), None);
+        let rchunks = xa_mpat_chunk_arms(scls, None, None, None, None, None, None);
+        let cr = xa_mpat_compile_chunks(rchunks, g, allow_adt, stbl, rinfo, None, tail(gp), None);
         cons(vec![sym("let"), vec![vec![g, scrut]], head(cr)], tail(cr))
     } else {
         let sums = xa_mpat_summaries(scls, allow_adt, stbl, None);
         let pris = xa_mpat_priors(scls, sums, None, None);
-        let cr = xa_mpat_typed_loop(reverse(scls), reverse(sums), reverse(pris), g, allow_adt, stbl, tail(gp), vec![sym("__xa_b_error"), "Match failure"]);
+        let rchunks = xa_mpat_chunk_arms(scls, sums, pris, None, None, None, None);
+        let cr = xa_mpat_compile_chunks(rchunks, g, allow_adt, stbl, rinfo, true, tail(gp), vec![sym("__xa_b_error"), "Match failure"]);
         let mscls = xa_mpat_view_scls(scls, "mat", None);
         let info = xa_mpat_adt_info(xa_mpat_sum_datas(sums, None), mscls, sums, stbl, None);
         let spec = vec![sym("__xa_mexh"), g, xa_mpat_mexh_arms(scls, sums, head(ss), 0, None), info];
