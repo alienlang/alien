@@ -2003,7 +2003,22 @@
       (xav-a64-dump "xfn:r85cg"
         '((lbl "xfn:r85cg") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0)
           (lbl "xfn:mid") (ldur-x 0 9 36) (lbl ".Lx") (ret)))
-      "xfn:r85cg@5: forbidden AArch64 label definition outside local code namespaces: xfn:mid")))
+      "xfn:r85cg@5: forbidden AArch64 label definition outside local code namespaces: xfn:mid")
+    (list "a64-neg-r85d-wp-top-reader" nil
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_r85d1" 0 32 t
+                '((lbl "xfn_r85d1") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0)
+                  (b "xfn_r85d1e") (lbl ".Lx") (ret)))
+              (xav-a64-w87-reader "xfn_r85d1e")))
+      "xfn_r85d1e: top-level function reads x9 as its closure environment on entry; the host enters it through its static closure record")
+    (list "a64-neg-r85d-wp-top-fwd" nil
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_r85d2" 0 32 t
+                '((lbl "xfn_r85d2") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0)
+                  (b "xfn_r85d2e") (lbl ".Lx") (ret)))
+              (list "xfn_r85d2e" 0 32 t '((lbl "xfn_r85d2e") (b "xfn_lam_85d2")))
+              (xav-a64-w87-reader "xfn_lam_85d2")))
+      "xfn_r85d2e: top-level function reads x9 as its closure environment on entry; the host enters it through its static closure record")))
 
 ;; Positive W8-7 fixtures: static closure records of functions that never read x9 (called through their code word,
 ;; handed to rt_call_clo), a capturing lambda reached only through its heap closure, and (Tier A only) the exported

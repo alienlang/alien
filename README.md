@@ -708,7 +708,7 @@ It integrates natively with **5/5 #1 direct-on-disk `io_uring` Parquet pushdown*
 - **Bootable x86-64 SMP + `virtio-net` & Wasm32 kernels:** Ring-3 ELF64 + CRC32 `AlienFS` guest restores in **203.5 us** dirty-page warm KVM (**1.96x** `posix_spawn`, **3.66x** `clone`, **7.40x** `unshare`; **761.5 us** full warm / **1.67 ms** cold; [Boot](docs/ALIEN-OS-BOOT.md)), and **7/7** SMP + `virtio-net` direct-call leaves beat GCC `-O3` (**0.933x** 31-round geomean; [SMP + Net](docs/ALIEN-OS-SMP-NET.md), [results](bench/alien_os/smp_net_results.json)).
   - **464 KB** zero-import Wasm32 kernel (**-41.5%** from `794 KB`) runs **10** isolated domains in-browser in the [Playground](examples/alienpic/playground/README.md).
 - **Formally verified & hardened:** **190 public (245 total)** Init-only Lean 4.36.0 microkernel proofs + **22** pure contracts / **106** extracted declarations (**0 `sorry`**; [Formal Proofs](docs/ALIEN-OS-FORMAL.md)).
-  - Backed by **1,315** negative MIR exploit tests (**985** x86-64 + **330** AArch64), **16/16** bounds trap probes, and a **200k-step** differential fuzzer.
+  - Backed by **1,349** negative MIR exploit tests (**997** x86-64 + **352** AArch64), **16/16** bounds trap probes, and a **200k-step** differential fuzzer.
 
 **Start here:** **[AlienOS App API & SDK](docs/ALIEN-OS-API.md)** · **[x86-64 KVM Boot](docs/ALIEN-OS-BOOT.md)** · **[SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md)** · **[Lean 4 Proofs](docs/ALIEN-OS-FORMAL.md)** · **[Design](docs/ALIEN-OS-DESIGN.md)**
 

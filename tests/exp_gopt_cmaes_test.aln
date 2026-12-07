@@ -222,6 +222,36 @@
       (let ((d (f64- a 0.1234567))) (f64* 1.0e-30 (f64* d d)))
       1.0e305)))
 
+;; Unit-scale 1D ramp paired with its 1.7e308 twin to verify cross-multiplied Lipschitz scale invariance.
+(def- ramp-unit ((x f64-vec)) -> f64 (f64- (f64* 2.0 (at x 0)) 1.0))
+
+;; Unit-scale 1D trough with negative plateau paired with its 1.7e308 twin to pin the 1/32 overflow factor.
+(def- trough-unit ((x f64-vec)) -> f64
+  (let ((a (at x 0)))
+    (if (and (g/gopt-ge? a 0.11) (g/gopt-le? a 0.14))
+      (let ((u (f64- a 0.12345))) (f64- (f64* 2000.0 (f64* u u)) 1.0))
+      -0.29411764705882354)))
+
+;; Verify DIRECT scale invariance: f(x) and scale * f(x) must select the exact same minimizer and eval count.
+(def- direct-scale-oracle ((name str) (unit g/GoptObjective) (scale f64) (eps f64) (k i64)
+                           (target f64) (tol f64)) -> (pair bool str)
+  (let* ((lo (f64-vec-make 1 0.0)) (hi (f64-vec-make 1 1.0)) (lim (g/gopt-default-limits))
+         (huge (lambda ((x f64-vec)) -> f64 (f64* scale (funcall unit x))))
+         (r0 (d/gopt-direct-solve unit lo hi 'direct eps k k lim))
+         (r1 (d/gopt-direct-solve huge lo hi 'direct eps k k lim)))
+    (match r0
+      ((r/Err why) (cons nil (cat name " UNIT_ERR " why)))
+      ((r/Ok q0)
+       (match r1
+         ((r/Err why) (cons nil (cat name " ERR " why)))
+         ((r/Ok q1)
+          (let* ((x0 (at q0 0)) (x1 (at q1 0)) (v1 (at q1 1)) (used1 (at q1 2))
+                 (err1 (g/gopt-abs (f64- v1 target)))
+                 (ok (and (g/gopt-finite? v1) (f64= (funcall huge x1) v1) (f64< err1 tol)
+                          (g/gopt-bounded? used1 1 k) (f64= (at x0 0) (at x1 0)) (equal (at q0 2) used1))))
+            (cons ok (cat name " " (if ok "ok" "FAIL") " value=" (str v1) " calls=" (str used1)
+                       " reason=" (str (at q1 3)) " raw=" (str (f64->bits v1)) (bits x1 0 ""))))))))))
+
 ;; Exercise each local algorithm with the same starting point and independent minimum.
 (def- local-cases () -> (list (pair bool str))
   (let* ((lo (f64-vec-make 4 -6.0)) (hi (f64-vec-make 4 6.0)) (x (valley-start 4))
@@ -257,7 +287,9 @@
         (direct-case "direct-hartmann3" hart3 (f64-vec-make 3 0.0) (f64-vec-make 3 1.0) 'direct-l -3.86277978733266 1.0e-8 20000)
         (oracle "direct-outlier-spike" spike-1d
           (d/gopt-direct-solve spike-1d (f64-vec-make 1 0.0) (f64-vec-make 1 1.0) 'direct 1.0e-4 200 200 (g/gopt-default-limits))
-          0.0 1.0e-39 200)))
+          0.0 1.0e-39 200)
+        (direct-scale-oracle "direct-extreme-lipschitz-scale" ramp-unit 1.7e308 1.0e-4 301 -1.7e308 1.0e304)
+        (direct-scale-oracle "direct-extreme-factor-scale" trough-unit 1.7e308 0.2 151 -1.7e308 2.0e305)))
 
 ;; Parameter pins are independent of optimization quality and catch off-by-one default populations.
 (def- params () -> bool
