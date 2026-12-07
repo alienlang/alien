@@ -6,7 +6,11 @@
  * blocking RX thread fills receive buffers. "poll" mode sets VIRTQ_USED_F_NO_NOTIFY on the transmit used
  * ring and one device thread busy-polls both the socket and the transmit avail ring (no VM exits). The
  * guest polls its used rings (VIRTQ_AVAIL_F_NO_INTERRUPT); no interrupt is ever injected. Every ring and
- * buffer address is bounds-checked against the dedicated network DMA aperture; a malformed request stops the device. */
+ * buffer address is bounds-checked against the dedicated network DMA aperture, which starts at the first ring
+ * (NET_DMA_OFF) so the guest's control page (header, counters, port table, capability and object tables) is never
+ * device-visible. Guest-shared ring words are fetched exactly once with single-copy atomic loads, so a racing
+ * vCPU cannot change a value between its check and its use. A malformed request stops the device (DEVICE_NEEDS_RESET)
+ * and the VMM. */
 #ifndef VMM_VNET_H
 #define VMM_VNET_H
 
@@ -55,6 +59,15 @@ typedef struct {
 
 static const uint64_t vnet_features = (1ull << 5) | (1ull << 32) | (1ull << 35);
 
+/* Callers hold v->lock (or still own the device during init). The device enters DEVICE_NEEDS_RESET (VirtIO 1.2
+ * section 2.1.2) and stays broken. */
+static void vnet_fail(Vnet *v, const char *why) {
+    v->status |= VNET_S_NEEDS_RESET;
+    if (atomic_exchange(&v->err_claimed, 1)) return;
+    snprintf(v->err, sizeof v->err, "%s", why);
+    atomic_store_explicit(&v->broken, 1, memory_order_release);
+}
+
 static void vnet_init_dev(Vnet *v, uint8_t *dma, uint64_t dma_base, uint64_t dma_size, int fd, int poll_mode) {
     static const uint8_t mac[6] = {GUEST_MAC_BYTES};
     memset(v, 0, sizeof *v);
@@ -68,13 +81,20 @@ static void vnet_init_dev(Vnet *v, uint8_t *dma, uint64_t dma_base, uint64_t dma
     atomic_init(&v->broken, 0);
     atomic_init(&v->err_claimed, 0);
     atomic_init(&v->tx_pending, 0);
+    /* Aligned guest addresses must map to equally aligned host addresses for the single-fetch loads. */
+    if (((uintptr_t)dma ^ dma_base) & 4095) vnet_fail(v, "DMA aperture host mapping is not page-congruent");
 }
 
-static void vnet_fail(Vnet *v, const char *why) {
-    if (atomic_exchange(&v->err_claimed, 1)) return;
-    snprintf(v->err, sizeof v->err, "%s", why);
-    atomic_store_explicit(&v->broken, 1, memory_order_release);
+/* The production aperture: the net region at net_gpa (NET_LEN bytes, host copy at net) minus its control page. */
+static void vnet_init_net_region(Vnet *v, uint8_t *net, uint64_t net_gpa, int fd, int poll_mode) {
+    vnet_init_dev(v, net + NET_DMA_OFF, net_gpa + NET_DMA_OFF, NET_LEN - NET_DMA_OFF, fd, poll_mode);
 }
+
+/* Single fetches of naturally aligned guest-shared ring words (descriptors are 16-byte aligned, avail entries
+ * 2-byte aligned): no compiler-introduced re-read can observe a different value than the one validated. */
+static inline uint16_t vnet_ld16(const uint8_t *p) { return __atomic_load_n((const uint16_t *)p, __ATOMIC_RELAXED); }
+static inline uint32_t vnet_ld32(const uint8_t *p) { return __atomic_load_n((const uint32_t *)p, __ATOMIC_RELAXED); }
+static inline uint64_t vnet_ld64(const uint8_t *p) { return __atomic_load_n((const uint64_t *)p, __ATOMIC_RELAXED); }
 
 /* For live rings only: their entire spans were checked when they became ready. */
 static uint8_t *vnet_ring(Vnet *v, uint64_t a) {
@@ -169,8 +189,7 @@ static int vnet_tx_drain(Vnet *v) {
         return vnet_fail(v, "tx: avail index ran past the ring"), 0;
     }
     while (q->last_avail != aidx) {
-        uint16_t head;
-        memcpy(&head, avail + 4 + 2ull * (q->last_avail % q->num), 2);
+        uint16_t head = vnet_ld16(avail + 4 + 2ull * (q->last_avail % q->num));
         uint8_t buf[VIRTIO_NET_HDR_SIZE + VNET_FRAME_MAX];
         size_t total = 0;
         uint32_t idx = head;
@@ -182,13 +201,9 @@ static int vnet_tx_drain(Vnet *v) {
             }
             visited[idx >> 6] |= 1ull << (idx & 63);
             const uint8_t *d = desc + 16ull * idx;
-            uint64_t addr;
-            uint32_t len;
-            uint16_t flags, next;
-            memcpy(&addr, d, 8);
-            memcpy(&len, d + 8, 4);
-            memcpy(&flags, d + 12, 2);
-            memcpy(&next, d + 14, 2);
+            uint64_t addr = vnet_ld64(d);
+            uint32_t len = vnet_ld32(d + 8);
+            uint16_t flags = vnet_ld16(d + 12), next = vnet_ld16(d + 14);
             uint8_t *src = vnet_gpa(v, addr, len);
             if (!src || !len || (flags & ~VNET_DESC_NEXT) || len > sizeof buf - total ||
                 vnet_overlaps_rings(v, addr, len)) {
@@ -244,16 +259,12 @@ static int vnet_rx_deliver(Vnet *v, const uint8_t *frame, size_t n) {
     uint16_t aidx = __atomic_load_n((const uint16_t *)(avail + 2), __ATOMIC_ACQUIRE);
     if (q->last_avail == aidx) return 0;
     if ((uint16_t)(aidx - q->last_avail) > q->num) return vnet_fail(v, "rx: avail index ran past the ring"), 0;
-    uint16_t head;
-    memcpy(&head, avail + 4 + 2ull * (q->last_avail % q->num), 2);
+    uint16_t head = vnet_ld16(avail + 4 + 2ull * (q->last_avail % q->num));
     if (head >= q->num) return vnet_fail(v, "rx: bad descriptor index"), 0;
     const uint8_t *d = vnet_ring(v, q->desc) + 16ull * head;
-    uint64_t addr;
-    uint32_t len;
-    uint16_t flags;
-    memcpy(&addr, d, 8);
-    memcpy(&len, d + 8, 4);
-    memcpy(&flags, d + 12, 2);
+    uint64_t addr = vnet_ld64(d);
+    uint32_t len = vnet_ld32(d + 8);
+    uint16_t flags = vnet_ld16(d + 12);
     uint8_t *dst = vnet_gpa(v, addr, len);
     if (!dst || flags != VNET_DESC_WRITE || len < VIRTIO_NET_HDR_SIZE + n || vnet_overlaps_rings(v, addr, len))
         return vnet_fail(v, "rx: bad receive buffer"), 0;

@@ -55,9 +55,8 @@ static void post_avail(uint8_t *ram, uint64_t avail, uint16_t slot, uint16_t hea
     memcpy(ram + avail + 4 + 2ull * (slot % QNUM), &head, 2);
     __atomic_store_n((uint16_t *)(ram + avail + 2), idx, __ATOMIC_RELEASE);
 }
-static void setup_live_at(Vnet *v, uint8_t *ram, uint32_t base, int fd) {
-    memset(ram, 0, RAM_SZ);
-    vnet_init_dev(v, ram, base, RAM_SZ, fd, 0);
+/* Negotiates features and readies both queues with rings at `base` + the shared ring offsets (no DRIVER_OK). */
+static void bring_up_queues(Vnet *v, uint64_t base) {
     CHECK(wr(v, VM_STATUS, VNET_S_ACK) == 0, "status ACK");
     CHECK(wr(v, VM_STATUS, VNET_S_ACK | VNET_S_DRIVER) == 0, "status DRIVER");
     CHECK(wr(v, VM_DRV_FEAT_SEL, 0) == 0 && wr(v, VM_DRV_FEAT, 32) == 0, "feat lo");
@@ -72,6 +71,11 @@ static void setup_live_at(Vnet *v, uint8_t *ram, uint32_t base, int fd) {
     CHECK(wr(v, VM_QUEUE_DESC, base + TX_DESC) == 0 && wr(v, VM_QUEUE_DRIVER, base + TX_AVAIL) == 0 &&
               wr(v, VM_QUEUE_DEVICE, base + TX_USED) == 0 && wr(v, VM_QUEUE_READY, 1) == 0,
           "q1 ready");
+}
+static void setup_live_at(Vnet *v, uint8_t *ram, uint32_t base, int fd) {
+    memset(ram, 0, RAM_SZ);
+    vnet_init_dev(v, ram, base, RAM_SZ, fd, 0);
+    bring_up_queues(v, base);
     CHECK(wr(v, VM_STATUS, VNET_S_LIVE) == 0, "status DRIVER_OK");
 }
 static void setup_live(Vnet *v, uint8_t *ram, int fd) { setup_live_at(v, ram, 0, fd); }
@@ -378,6 +382,107 @@ static void test_aperture_and_wrap(uint8_t *ram, int dev_fd) {
     pthread_mutex_destroy(&v.lock);
 }
 
+/* The production aperture (vnet_init_net_region) excludes the guest's control page below NET_DMA_OFF: rings, TX
+ * sources and RX buffers there are refused, the device enters DEVICE_NEEDS_RESET, and the page is never written. */
+static void test_control_page_exclusion(int dev_fd, int peer_fd) {
+    _Static_assert(RX_DESC == NET_RXD && RX_AVAIL == NET_RXA && RX_USED == NET_RXU && TX_DESC == NET_TXD &&
+                       TX_AVAIL == NET_TXA && TX_USED == NET_TXU && RX_BUF >= NET_DMA_OFF && TX_BUF >= NET_DMA_OFF,
+                   "unit-test rings use the guest's net-region layout");
+    uint8_t *net = aligned_alloc(4096, NET_LEN), *snap = malloc(NET_DMA_OFF);
+    if (!net || !snap) {
+        CHECK(0, "net region allocation");
+        return;
+    }
+    static const uint64_t ctl[3] = {H_BASE, NET_CAPS, NET_OBJS};
+    for (int k = 0; k < 4; ++k) {
+        Vnet v;
+        memset(net, 0, NET_LEN);
+        for (unsigned i = 0; i < NET_DMA_OFF; ++i) net[i] = (uint8_t)(i * 13 + 7);
+        memcpy(snap, net, NET_DMA_OFF);
+        vnet_init_net_region(&v, net, G_NET, dev_fd, 0);
+        CHECK(vnet_gpa(&v, G_NET + NET_DMA_OFF, NET_LEN - NET_DMA_OFF) == net + NET_DMA_OFF,
+              "aperture starts at the first ring");
+        CHECK(!vnet_gpa(&v, G_NET, 1) && !vnet_gpa(&v, G_NET + NET_CAPS, 32) &&
+                  !vnet_gpa(&v, G_NET + NET_DMA_OFF - 1, 2),
+              "control page outside the DMA aperture");
+        if (k == 3) {
+            /* A queue placed in the control page never becomes ready. */
+            CHECK(wr(&v, VM_STATUS, VNET_S_ACK) == 0 && wr(&v, VM_STATUS, VNET_S_ACK | VNET_S_DRIVER) == 0 &&
+                      wr(&v, VM_DRV_FEAT_SEL, 1) == 0 && wr(&v, VM_DRV_FEAT, 1) == 0 &&
+                      wr(&v, VM_STATUS, VNET_S_FEAT_READY) == 0,
+                  "features for control-page ring probe");
+            CHECK(wr(&v, VM_QUEUE_SEL, 0) == 0 && wr(&v, VM_QUEUE_NUM, QNUM) == 0 &&
+                      wr(&v, VM_QUEUE_DESC, G_NET + ctl[0]) == 0 && wr(&v, VM_QUEUE_DRIVER, G_NET + RX_AVAIL) == 0 &&
+                      wr(&v, VM_QUEUE_DEVICE, G_NET + RX_USED) == 0 &&
+                      wr(&v, VM_QUEUE_READY, 1) < 0,
+                  "descriptor ring in the control page rejected");
+        } else {
+            bring_up_queues(&v, G_NET);
+            CHECK(wr(&v, VM_STATUS, VNET_S_LIVE) == 0, "DRIVER_OK on the production aperture");
+            if (k == 0) {
+                /* A valid frame from NET_TXB still flows. */
+                memset(net + NET_TXB, 0, VIRTIO_NET_HDR_SIZE);
+                memset(net + NET_TXB + VIRTIO_NET_HDR_SIZE, 0x5a, 60);
+                put_desc(net, TX_DESC, 0, G_NET + NET_TXB, VIRTIO_NET_HDR_SIZE + 60, 0, 0);
+                post_avail(net, TX_AVAIL, 0, 0, 1);
+                uint8_t got[128];
+                CHECK(wr(&v, VM_QUEUE_NOTIFY, 1) == 0 && v.tx_frames == 1 && !atomic_load(&v.broken) &&
+                          recv(peer_fd, got, sizeof got, MSG_DONTWAIT) == 60 && got[0] == 0x5a,
+                      "TX from NET_TXB on the production aperture");
+            } else if (k == 1) {
+                put_desc(net, TX_DESC, 0, G_NET + ctl[1], 64, 0, 0);
+                post_avail(net, TX_AVAIL, 0, 0, 1);
+                wr(&v, VM_QUEUE_NOTIFY, 1);
+                CHECK(atomic_load(&v.broken) && v.tx_frames == 0, "TX source in the control page rejected");
+            } else {
+                uint8_t frame[60];
+                memset(frame, 0x66, sizeof frame);
+                put_desc(net, RX_DESC, 0, G_NET + ctl[2], 2048, VNET_DESC_WRITE, 0);
+                post_avail(net, RX_AVAIL, 0, 0, 1);
+                CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 0 && atomic_load(&v.broken) && v.rx_frames == 0,
+                      "RX buffer in the control page rejected");
+            }
+            if (k > 0) {
+                CHECK((rd(&v, VM_STATUS) & VNET_S_NEEDS_RESET) != 0, "failure sets DEVICE_NEEDS_RESET");
+                CHECK(wr(&v, VM_QUEUE_NOTIFY, 1) == 0 && vnet_tx_drain(&v) == 0 && v.tx_frames == 0,
+                      "broken device stays stopped");
+            }
+        }
+        CHECK(memcmp(snap, net, NET_DMA_OFF) == 0, "control page never written by the device");
+        pthread_mutex_destroy(&v.lock);
+    }
+    free(net);
+    free(snap);
+}
+
+/* No frame moves before DRIVER_OK, and a host mapping that is not page-congruent with the aperture is refused. */
+static void test_driver_ok_gate(uint8_t *ram, int dev_fd, int peer_fd) {
+    Vnet v;
+    uint8_t frame[60], got[128];
+    memset(frame, 0x44, sizeof frame);
+    memset(ram, 0, RAM_SZ);
+    vnet_init_dev(&v, ram, 0, RAM_SZ, dev_fd, 0);
+    bring_up_queues(&v, 0);
+    memset(ram + TX_BUF + VIRTIO_NET_HDR_SIZE, 0x3c, 60);
+    put_desc(ram, TX_DESC, 0, TX_BUF, VIRTIO_NET_HDR_SIZE + 60, 0, 0);
+    post_avail(ram, TX_AVAIL, 0, 0, 1);
+    put_desc(ram, RX_DESC, 0, RX_BUF, 2048, VNET_DESC_WRITE, 0);
+    post_avail(ram, RX_AVAIL, 0, 0, 1);
+    CHECK(wr(&v, VM_QUEUE_NOTIFY, 1) == 0 && v.tx_frames == 0 && !atomic_load(&v.broken) &&
+              recv(peer_fd, got, sizeof got, MSG_DONTWAIT) < 0,
+          "QueueNotify before DRIVER_OK transmits nothing");
+    CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 0 && v.rx_frames == 0 && ram[RX_BUF + VIRTIO_NET_HDR_SIZE] == 0,
+          "RX before DRIVER_OK delivers nothing");
+    CHECK(wr(&v, VM_STATUS, VNET_S_LIVE) == 0, "DRIVER_OK after queues");
+    CHECK(wr(&v, VM_QUEUE_NOTIFY, 1) == 0 && v.tx_frames == 1 && recv(peer_fd, got, sizeof got, MSG_DONTWAIT) == 60,
+          "QueueNotify after DRIVER_OK transmits the queued chain");
+    CHECK(vnet_rx_deliver(&v, frame, sizeof frame) == 1 && v.rx_frames == 1, "RX after DRIVER_OK delivers");
+    pthread_mutex_destroy(&v.lock);
+    vnet_init_dev(&v, ram + 8, 0, RAM_SZ - 8, dev_fd, 0);
+    CHECK(atomic_load(&v.broken), "non-congruent host mapping rejected");
+    pthread_mutex_destroy(&v.lock);
+}
+
 int main(void) {
     uint8_t *ram = aligned_alloc(4096, RAM_SZ);
     int sv[2];
@@ -387,6 +492,8 @@ int main(void) {
     test_tx_descriptors(ram, sv[0], sv[1]);
     test_rx_descriptors(ram, sv[0]);
     test_aperture_and_wrap(ram, sv[0]);
+    test_control_page_exclusion(sv[0], sv[1]);
+    test_driver_ok_gate(ram, sv[0], sv[1]);
     close(sv[0]);
     close(sv[1]);
     free(ram);
