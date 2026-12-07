@@ -3356,6 +3356,9 @@
     (run-modes repo-dir alien "SDP IPM never certifies infeasibility of weakly feasible SOS problems"
       "tests/exp_sdp_cert_regress_test.aln" (list "--strict-types" "--caps" "none") "SDP_CERT_REGRESS_OK cases=5" (all-modes))
     (transcript-parity repo-dir alien tmp-dir "exp_sdp_cert_regress" "tests/exp_sdp_cert_regress_test.aln")
+    (run-modes repo-dir alien "SDP IPM never certifies infeasibility from a rounding-dominated Farkas matrix"
+      "tests/exp_sdp_weak_farkas_test.aln" (list "--strict-types" "--caps" "none") "SDP_WEAK_FARKAS_OK cases=4" (all-modes))
+    (transcript-parity repo-dir alien tmp-dir "exp_sdp_weak_farkas" "tests/exp_sdp_weak_farkas_test.aln")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "exp_sdp_solver 51,200 hostile/wide-int/forged trials"
       "tests/exp_sdp_solver_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
       "SDP_EDGE_OK TRIALS=51200 RAISES=0 ALL_TESTS_PASSED" (mem-limits 16777216 268435456 0) (list 'o2 'o2gc))))
@@ -4437,6 +4440,10 @@
     (run-catalog-count repo-dir)
     (run-pdf-compiles repo-dir alien tmp-dir (list "smt_euf" "smt_lra" "smt"))
     (smt-oracle-parity repo-dir alien tmp-dir)
+    (run-modes repo-dir alien "exp.smt EUF conflict explained with a nearly full proof table"
+      "tests/exp_smt_euf_proof_cap_test.aln" (list "--strict-types" "--caps" "none") "SMT_EUF_PROOF_CAP_OK cases=4 conflicts=4"
+      (all-modes))
+    (transcript-parity repo-dir alien tmp-dir "exp_smt_euf_proof_cap" "tests/exp_smt_euf_proof_cap_test.aln")
     (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.smt 50000 malformed/edge inputs"
       "tests/exp_smt_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main") "SMT_EDGE_OK trials=50000"
       (vec 524288 536870912 0 30) (list 'o2 'o2gc))))
@@ -6220,6 +6227,9 @@
       (run-modes repo-dir alien "NLP finite-difference SQP never certifies dependent-equality noise, still certifies 1e-6 angle optima"
         "tests/exp_nlp_opt_fd_cert_test.aln" flags "NLP_FD_CERT_OK cases=15 certified=9" (all-modes))
       (transcript-parity repo-dir alien tmp-dir "nlp_opt_fd_cert" "tests/exp_nlp_opt_fd_cert_test.aln")
+      (run-modes repo-dir alien "NLP interior point decreases mu with only fixed-lane box rows"
+        "tests/exp_nlp_ipm_fixed_lane_test.aln" flags "NLP_IPM_FIXED_OK cases=3 converged=3" (all-modes))
+      (transcript-parity repo-dir alien tmp-dir "nlp_ipm_fixed_lane" "tests/exp_nlp_ipm_fixed_lane_test.aln")
       (run-peak-live-cases-rt repo-dir alien tmp-dir "NLP 50,400 hostile-input and solve trials" "tests/exp_nlp_opt_edge_test.aln" flags
         (list "main") "NLP_OPT_EDGE_OK TRIALS=50400 RAISES=0" (mem-limits 67108864 17179869184 0) (list 'o2 'o2gc)))))
 
