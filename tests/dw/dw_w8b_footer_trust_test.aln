@@ -2,8 +2,9 @@
 ;;; A Parquet footer is untrusted input: statistics.null_count = 0 on a column that holds NULLs, min/max narrower than
 ;;; the data, absent statistics, or encoding_stats claiming dictionary-only pages for a high-cardinality PLAIN string
 ;;; column must not crash a query or change its answer. Every on-disk query equals in-memory AQL over the same rows at
-;;; nw = 1 and nw = 2, and metadata-only aggregates over +/-Inf and in-memory star joins over 61-bit extreme keys match
-;;; the reference evaluator. main prints DW_W8B_FOOTER_OK on success.
+;;; nw = 1 and nw = 2 (COUNT(DISTINCT) over row groups with different key domains also at nw = 4), and metadata-only
+;;; aggregates over +/-Inf and in-memory star joins over 61-bit extreme keys match the reference evaluator. main prints
+;;; DW_W8B_FOOTER_OK on success.
 
 (import result :as res)
 (import exp.sh :as sh)
@@ -18,11 +19,13 @@
 (import exp.dw.ref_eval :as ref)
 
 ;; Footer lies, combined as a bit mask: dictionary-only encoding_stats, statistics.null_count = 0, statistics
-;; min/max narrowed to the int32 range [1, 3], and statistics dropped entirely.
+;; min/max narrowed to the int32 range [1, 3], and statistics dropped entirely. LIE-RG1-ONLY applies the others to
+;; row group 1 alone, so row group 0 keeps honest statistics.
 (def- LIE-DICT () -> i64 1)
 (def- LIE-ZERO-NC () -> i64 2)
 (def- LIE-NARROW () -> i64 4)
 (def- LIE-NO-STATS () -> i64 8)
+(def- LIE-RG1-ONLY () -> i64 16)
 
 ;; True iff lie bit b is set in lies.
 (def- lie-p ((lies i64) (b i64)) -> bool (not (fx= (fxand lies b) 0)))
@@ -71,15 +74,19 @@
                      (_ (car xs)))
                    acc))))
 
-;; Row groups xs with lie-ccs applied to their column chunks (RowGroup field 1).
-(def- lie-rgs ((xs (list tc/Compact)) (lies i64) (acc (list tc/Compact))) -> (list tc/Compact)
+;; Row groups xs (the first one is row group ri) with lie-ccs applied to their column chunks (RowGroup field 1),
+;; skipping every row group but 1 under LIE-RG1-ONLY.
+(def- lie-rgs ((xs (list tc/Compact)) (lies i64) (ri i64) (acc (list tc/Compact))) -> (list tc/Compact)
   (if (null xs)
     (reverse acc)
-    (lie-rgs (cdr xs) lies
+    (lie-rgs (cdr xs) lies (fx+ ri 1)
              (cons (match (car xs)
                      ((tc/Fields m)
                       (match (get-or m 1 (tc/Missing))
-                        ((tc/Seq k e ccs) (tc/Fields (put m 1 (tc/Seq k e (lie-ccs ccs lies nil)))))
+                        ((tc/Seq k e ccs)
+                         (if (and (lie-p lies (LIE-RG1-ONLY)) (not (fx= ri 1)))
+                           (car xs)
+                           (tc/Fields (put m 1 (tc/Seq k e (lie-ccs ccs lies nil))))))
                         (_ (car xs))))
                      (_ (car xs)))
                    acc))))
@@ -92,7 +99,7 @@
          (fmd2 (match fmd
                  ((tc/Fields m)
                   (match (get-or m 4 (tc/Missing))
-                    ((tc/Seq k e rgs) (tc/Fields (put m 4 (tc/Seq k e (lie-rgs rgs lies nil)))))
+                    ((tc/Seq k e rgs) (tc/Fields (put m 4 (tc/Seq k e (lie-rgs rgs lies 0 nil)))))
                     (_ (error "footer has no row groups"))))
                  (_ (error "footer is not a struct"))))
          (f2 (match (tc/encode fmd2) ((res/Ok b) b) ((res/Err e) (error e)))))
@@ -262,6 +269,52 @@
          (d (check "honest statistics: COUNT(f), MIN(sv)" (same-both-p honest "(query :from t :select ((count f) (min sv)))"))))
     (all-ok (list a b c0 d))))
 
+;; Rows (k, f) with key k from ks (an i32 when as-i32, else an i64) and f = 1.0.
+(def- key-rows ((ks (list i64)) (as-i32 bool) (acc (pvec (pvec s/DwVal)))) -> (pvec (pvec s/DwVal))
+  (if (null ks)
+    acc
+    (key-rows (cdr ks) as-i32
+              (pvec-push acc (s/dw-pvec-from-list (list (if as-i32 (s/DwValI32 (car ks)) (s/DwValI64 (car ks)))
+                                                        (s/DwValF64 1.0)))))))
+
+;; The integers lo..hi-1 followed by acc.
+(def- iota ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
+  (if (fx>= lo hi) acc (iota lo (fx- hi 1) (cons (fx- hi 1) acc))))
+
+;; True iff in-memory AQL over the rows of fpt answers q with the single integer want, so a mistake shared by the
+;; on-disk and in-memory paths cannot pass same-p.
+(def- ref-count-p ((fpt (pair str c/DwTable)) (q str) (want i64)) -> bool (!actors)
+  (match (apar/dw-aql-exec-par 1 (s/dw-default-config) (map-put (make-map) "t" (cdr fpt)) q)
+    ((res/Ok rows) (equal (str rows) (str (list (s/dw-pvec-from-list (list (s/DwValI64 want)))))))
+    ((res/Err _) nil)))
+
+;; same-p at nw = 1, 2 and 4, plus ref-count-p when want >= 0 (every check runs).
+(def- same-124-p ((fpt (pair str c/DwTable)) (q str) (want i64)) -> bool (!io !fs !fs-ro !actors !try)
+  (all-ok (list (or (fx< want 0) (ref-count-p fpt q want)) (same-p 1 fpt q) (same-p 2 fpt q) (same-p 4 fpt q))))
+
+;; COUNT(DISTINCT k) over row groups whose decoded key domains differ. The streaming global aggregate built a dense
+;; bitset per row group from that row group's zone, so merging them indexed out of bounds ({0, 10} then {100, 105}),
+;; counted 0..9 and 10..19 as 10 keys, or dropped a hashed row group next to a dense one; a footer narrowed to
+;; [1, 3] on row group 1 alone is rebuilt to 10..19 and hit the same merge.
+(def- test-count-distinct-rgs ((dir str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((s64 (schema-of (list (s/make-dwcoldef "k" (s/DwI64) nil) (s/make-dwcoldef "f" (s/DwF64) nil))))
+         (s32 (schema-of (list (s/make-dwcoldef "k" (s/DwI32) nil) (s/make-dwcoldef "f" (s/DwF64) nil))))
+         (q "(query :from t :select ((count-distinct k)))")
+         (spans (write-pq dir "cd_spans.parquet" s64 (key-rows (list 0 10 100 105) nil (pvec-empty)) 2 0))
+         (origins (write-pq dir "cd_origins.parquet" s64 (key-rows (iota 0 20 nil) nil (pvec-empty)) 10 0))
+         (mixed (write-pq dir "cd_mixed.parquet" s64
+                          (key-rows (iota 0 10 (list 0 100 101 102 103 104 500000)) nil (pvec-empty)) 10 0))
+         (narrow (write-pq dir "cd_narrow.parquet" s32 (key-rows (iota 0 20 nil) t (pvec-empty)) 10
+                           (fxor (LIE-NARROW) (LIE-RG1-ONLY))))
+         (four (write-pq dir "cd_four.parquet" s64 (key-rows (iota 0 40 nil) nil (pvec-empty)) 10 0)))
+    (all-ok (list (check "COUNT(DISTINCT k): row groups {0, 10} and {100, 105}" (same-124-p spans q 4))
+                  (check "COUNT(DISTINCT k): row groups 0..9 and 10..19" (same-124-p origins q 20))
+                  (check "COUNT(DISTINCT k): dense 0..9 and hashed {0, 100..104, 500000}" (same-124-p mixed q 16))
+                  (check "COUNT(DISTINCT k): row group 1 footer [1, 3] over i32 10..19" (same-124-p narrow q 20))
+                  (check "COUNT(DISTINCT k): four row groups 0..39" (same-124-p four q 40))
+                  (check "COUNT(DISTINCT k) next to COUNT(*) and SUM(f) under WHERE k >= 5"
+                         (same-124-p four "(query :from t :where (>= k 5) :select ((count *) (count-distinct k) (sum f)))" -1))))))
+
 ;; Row (v, "x") of the infinity table.
 (def- fx-row ((v s/DwVal)) -> (pvec s/DwVal) (s/dw-pvec-from-list (list v (s/DwValStr "x"))))
 
@@ -343,6 +396,6 @@
     (lambda ((dir str)) -> i64
       (if (all-ok (list (test-dict-cardinality dir) (test-null-count-strdict dir) (test-null-count-i32 dir)
                         (test-null-count-d2q1 dir) (test-narrow-minmax dir) (test-absent-and-honest-stats dir)
-                        (test-meta-infinity) (test-star-extreme-keys)))
+                        (test-count-distinct-rgs dir) (test-meta-infinity) (test-star-extreme-keys)))
         (progn (print "DW_W8B_FOOTER_OK ALL_TESTS_PASSED") 0)
         (progn (print "DW_W8B_FOOTER FAILED") 1)))))
