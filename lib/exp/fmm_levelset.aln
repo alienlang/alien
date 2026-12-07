@@ -1,0 +1,222 @@
+;;; Periodic HJ-WENO advection and bounded level-set evolution on rectangular grids.
+(module exp.fmm_levelset
+  (export fmm-weno5-rhs fmm-weno5-advect fmm-reinit fmm-mean-curvature)
+  (import exp.fmm_eikonal :as e)
+  (import result :as r)
+
+  ;; Use certified extents and reciprocal spacings throughout the stencils.
+  (struct Domain (nx i64) (ny i64) (n i64) (dx f64) (dy f64) (ix f64) (iy f64))
+
+  ;; Narrow checked public indices at the interface to hot fixnum kernels.
+  (def- fixed ((v int)) -> i64 (if (fixnump v) (fx+ v 0) 0))
+
+  ;; Exclude nonfinite arguments and keep intermediate squared derivatives representable.
+  (def- admissible? ((u f64-vec) (i i64)) -> bool
+    (or (fx= i (len u))
+        (let ((x (at u i)))
+          (and (f64< (abs x) 1e60) (admissible? u (fx+ i 1))))))
+
+  ;; Compute a sign-independent magnitude; unordered inputs remain unordered.
+  (def- abs ((a f64)) -> f64 (if (f64< a 0.0) (f64- 0.0 a) a))
+
+  ;; Square a stencil coefficient without promoting it to a generic number.
+  (def- sq ((a f64)) -> f64 (f64* a a))
+
+  ;; Choose a minimum for finite quantities.
+  (def- lo ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+
+  ;; Choose a maximum for finite quantities.
+  (def- hi ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Check extents before scanning; WENO needs six distinct periodic samples per axis.
+  (def- (domain lim) ((u f64-vec) (nx int) (ny int) (dx f64) (dy f64) (weno bool) (l lim)) -> (r/Result Domain str)
+    (let* ((n (fixed (e/fmm-grid-size nx ny 1 nil l))) (w (fixed nx)) (h (fixed ny)) (min-n (if weno 6 2)))
+      (if (and (fx> n 0) (fx= n (len u)) (fx>= w min-n) (fx>= h min-n)
+               (e/fmm-spacing? dx) (e/fmm-spacing? dy) (admissible? u 0))
+        (r/Ok (make-domain w h n dx dy (f64/ 1.0 dx) (f64/ 1.0 dy)))
+        (r/Err "level set: invalid field or grid"))))
+
+  ;; Read through the periodic boundary without a call or remainder per stencil point.
+  (defmacro periodic (u i j s n d)
+    `(let* ((offset ,d) (wrap-index (fx+ ,j offset))
+            (periodic-offset (cond ((fx< wrap-index 0) (fx+ offset ,n)) ((fx>= wrap-index ,n) (fx- offset ,n)) (t offset))))
+       (at ,u (fx+ ,i (fx* ,s periodic-offset)))))
+
+  ;; Combine the three ENO reconstructions using Jiang-Shu smoothness indicators.
+  (def- weno ((a f64) (b f64) (c f64) (d f64) (e f64)) -> f64
+    (let* ((b0 (f64+ (f64* 1.0833333333333333 (sq (f64+ (f64- a (f64* 2.0 b)) c)))
+                     (f64* 0.25 (sq (f64+ (f64- a (f64* 4.0 b)) (f64* 3.0 c))))))
+           (b1 (f64+ (f64* 1.0833333333333333 (sq (f64+ (f64- b (f64* 2.0 c)) d)))
+                     (f64* 0.25 (sq (f64- b d)))))
+           (b2 (f64+ (f64* 1.0833333333333333 (sq (f64+ (f64- c (f64* 2.0 d)) e)))
+                     (f64* 0.25 (sq (f64+ (f64- (f64* 3.0 c) (f64* 4.0 d)) e)))))
+           (s0 (f64+ 1e-6 b0)) (s1 (f64+ 1e-6 b1)) (s2 (f64+ 1e-6 b2)) (m (lo (lo s0 s1) s2))
+           (w0 (f64* 0.1 (sq (f64/ m s0)))) (w1 (f64* 0.6 (sq (f64/ m s1)))) (w2 (f64* 0.3 (sq (f64/ m s2))))
+           (p0 (f64+ (f64- (f64* 2.0 a) (f64* 7.0 b)) (f64* 11.0 c)))
+           (p1 (f64+ (f64+ (f64- 0.0 b) (f64* 5.0 c)) (f64* 2.0 d)))
+           (p2 (f64- (f64+ (f64* 2.0 c) (f64* 5.0 d)) e)))
+      (f64/ (f64+ (f64+ (f64* w0 p0) (f64* w1 p1)) (f64* w2 p2)) (f64* 6.0 (f64+ (f64+ w0 w1) w2)))))
+
+  ;; Reflect the stencil when the velocity is negative, then undo the sign on its derivative.
+  (def- flux ((v &f64-vec) (i i64) (j i64) (stride i64) (n i64) (ih f64) (speed f64)) -> f64
+    (if (f64= speed 0.0) 0.0
+      (let* ((d (if (f64> speed 0.0) 1 -1)) (m (if (fx= d 1) ih (f64- 0.0 ih)))
+             (a (periodic v i j stride n (fx* -3 d))) (b (periodic v i j stride n (fx* -2 d)))
+             (c (periodic v i j stride n (fx- 0 d))) (z (at v i))
+             (p (periodic v i j stride n d)) (q (periodic v i j stride n (fx* 2 d))))
+        (f64* speed (weno (f64* m (f64- b a)) (f64* m (f64- c b)) (f64* m (f64- z c))
+                         (f64* m (f64- p z)) (f64* m (f64- q p)))))))
+
+  ;; Use the local characteristic velocity to choose upwind directions independently.
+  (def- advection ((g Domain) (u &f64-vec) (vx f64-vec) (vy f64-vec) (i i64) (x i64) (y i64)) -> f64
+    (let ((w (domain-nx g)))
+      (f64- 0.0 (f64+ (flux u i x 1 w (domain-ix g) (at vx i))
+                       (flux u i y w (domain-ny g) (domain-iy g) (at vy i))))))
+
+  ;; Fuse the stencil and affine RK stage writes, with no division to recover row coordinates.
+  ;; Mode zero returns the standalone spatial RHS.
+  (def- advection-stage ((g Domain) (u0 f64-vec) (u f64-vec) (vx f64-vec) (vy f64-vec) (dt f64) (mix f64)
+                          (i i64) (x i64) (y i64) (out !f64-vec)) -> f64-vec
+    (cond ((fx= i (domain-n g)) out)
+          ((fx= x (domain-nx g)) (advection-stage g u0 u vx vy dt mix i 0 (fx+ y 1) out))
+          (t (let* ((f (advection g u vx vy i x y))
+                    (z (if (f64= mix 0.0) f
+                         (let ((b (at u0 i)))
+                           (f64+ b (f64* mix (f64+ (f64- (at u i) b) (f64* dt f))))))))
+               (advection-stage g u0 u vx vy dt mix (fx+ i 1) (fx+ x 1) y (put out i z))))))
+
+  ;; Walk a time-independent velocity using the three Shu-Osher convex-combination stages.
+  (def- rk3 ((g Domain) (u f64-vec) (vx f64-vec) (vy f64-vec) (dt f64) (steps i64)) -> (r/Result f64-vec str)
+    (if (fx= steps 0) (r/Ok u)
+      (let* ((n (domain-n g))
+             (a (advection-stage g u u vx vy dt 1.0 0 0 0 (f64-vec-make n 0.0)))
+             (b (advection-stage g u a vx vy dt 0.25 0 0 0 (f64-vec-make n 0.0)))
+             (c (advection-stage g u b vx vy dt 0.6666666666666666 0 0 0 (f64-vec-make n 0.0))))
+        (if (admissible? c 0) (rk3 g c vx vy dt (fx- steps 1)) (r/Err "level set: advection overflow")))))
+
+  ;; Check shape and finite magnitudes before any stencil accesses.
+  (def- velocities? ((g Domain) (vx f64-vec) (vy f64-vec)) -> bool
+    (and (fx= (len vx) (domain-n g)) (fx= (len vy) (domain-n g)) (admissible? vx 0) (admissible? vy 0)))
+
+  ;; Check the multidimensional advective CFL at every grid point.
+  (def- cfl? ((g Domain) (vx f64-vec) (vy f64-vec) (dt f64) (i i64)) -> bool
+    (or (fx= i (domain-n g))
+        (and (not (f64> (f64* dt (f64+ (f64* (abs (at vx i)) (domain-ix g))
+                                      (f64* (abs (at vy i)) (domain-iy g)))) 0.5))
+             (cfl? g vx vy dt (fx+ i 1)))))
+
+  ;; Expose the periodic spatial operator separately for method-of-lines callers and convergence studies.
+  (def (fmm-weno5-rhs lim) ((u f64-vec) (vx f64-vec) (vy f64-vec) (nx int) (ny int) (dx f64) (dy f64) (l lim)) -> (r/Result f64-vec str)
+    (match (domain u nx ny dx dy t l)
+      ((r/Err e) (r/Err e))
+      ((r/Ok g) (if (velocities? g vx vy)
+                  (r/Ok (advection-stage g u u vx vy 1.0 0.0 0 0 0 (f64-vec-make (domain-n g) 0.0)))
+                  (r/Err "level set: invalid velocity field")))))
+
+  ;; Advect with periodic boundaries and a checked explicit CFL of at most one half.
+  (def (fmm-weno5-advect lim) ((u f64-vec) (vx f64-vec) (vy f64-vec) (nx int) (ny int) (dx f64) (dy f64)
+                              (dt f64) (steps int) (l lim)) -> (r/Result f64-vec str)
+    (if (not (and (e/fmm-spacing? dt) (e/fmm-work-valid? steps nil l))) (r/Err "level set: invalid advection time budget")
+      (match (domain u nx ny dx dy t l)
+        ((r/Err e) (r/Err e))
+        ((r/Ok g) (if (and (velocities? g vx vy) (cfl? g vx vy dt 0)) (rk3 g u vx vy dt (fixed steps))
+                    (r/Err "level set: velocity or advection CFL"))))))
+
+  ;; Return the nearest valid sample, for a homogeneous Neumann boundary closure.
+  (def- clamp-index ((i i64) (j i64) (n i64) (s i64) (d i64)) -> i64
+    (let ((k (fx+ j d))) (if (and (fx>= k 0) (fx< k n)) (fx+ i (fx* s d)) i)))
+
+  ;; Freeze zero distances measured in the original field, never in the evolving field.
+  (def- cut ((u &f64-vec) (i i64) (j i64) (h f64)) -> f64
+    (let ((a (at u i)) (b (at u j)))
+      (if (or (f64= b 0.0) (not (eq (f64< a 0.0) (f64< b 0.0))))
+        (hi 1e-100 (f64* h (f64/ (abs a) (f64+ (abs a) (abs b))))) 0.0)))
+
+  ;; Use a subcell one-sided derivative to the fixed zero when the edge is cut.
+  (def- one-sided ((a f64) (b f64) (d f64) (inv f64)) -> f64
+    (if (f64> d 0.0) (f64/ a d) (f64* (f64- a b) inv)))
+
+  ;; Select the magnitude of the Godunov derivative for the sign of the frozen level set.
+  (def- godunov ((a f64) (b f64) (sg f64)) -> f64
+    (hi (hi 0.0 (f64* sg a)) (hi 0.0 (f64* sg b))))
+
+  ;; Scale only extreme gradients, e.g. when a near-node crossing yields a tiny cut.
+  (def- norm2 ((a f64) (b f64)) -> f64
+    (let ((m (hi a b)))
+      (if (f64> m 1e140)
+        (f64* m (f64sqrt (f64+ (sq (f64/ a m)) (sq (f64/ b m)))))
+        (f64sqrt (f64+ (sq a) (sq b))))))
+
+  ;; Scale the local pseudo-time step adjacent to a subcell edge for monotonicity.
+  (def- cut-step ((d f64) (dt f64)) -> f64
+    (if (f64> d 0.0) (lo dt (f64* 0.25 d)) dt))
+
+  ;; Evolve the signed unit-speed Hamiltonian with Russo-Smereka subcell derivatives.
+  (def- redistance ((g Domain) (p &f64-vec) (u &f64-vec) (dt f64) (i i64)) -> f64
+    (let ((ref (at p i)))
+      (if (f64= ref 0.0) ref
+        (let* ((nx (domain-nx g)) (ny (domain-ny g)) (x (fxmod i nx)) (y (fx/ i nx)) (v (at u i))
+               (a (clamp-index i x nx 1 -1)) (b (clamp-index i x nx 1 1))
+               (c (clamp-index i y ny nx -1)) (d (clamp-index i y ny nx 1))
+               (da (cut p i a (domain-dx g))) (db (cut p i b (domain-dx g)))
+               (dc (cut p i c (domain-dy g))) (dd (cut p i d (domain-dy g)))
+               (sg (if (f64< ref 0.0) -1.0 1.0))
+               (gx (godunov (one-sided v (at u a) da (domain-ix g)) (one-sided v (at u b) db (domain-ix g)) sg))
+               (gy (godunov (one-sided v (at u c) dc (domain-iy g)) (one-sided v (at u d) dd (domain-iy g)) sg))
+               (step (cut-step dd (cut-step dc (cut-step db (cut-step da dt)))))
+               (dist (f64+ v (f64* (f64* step sg) (f64- 1.0 (norm2 gx gy))))))
+          (if (f64< sg 0.0) (lo dist 0.0) (hi dist 0.0))))))
+
+  ;; Evaluate kappa |grad phi| without division by a vanishing gradient or cubing its magnitude.
+  (def- flow ((g Domain) (u &f64-vec) (scale f64) (i i64)) -> f64
+    (let* ((w (domain-nx g)) (h (domain-ny g)) (x (fxmod i w)) (y (fx/ i w))
+           (l (clamp-index i x w 1 -1)) (r (clamp-index i x w 1 1))
+           (d (clamp-index i y h w -1)) (t0 (clamp-index i y h w 1))
+           (dx (domain-ix g)) (dy (domain-iy g)) (z (at u i))
+           (left (at u l)) (right (at u r)) (bot (at u d)) (top (at u t0))
+           (gx (f64* (f64* 0.5 dx) (f64- right left))) (gy (f64* (f64* 0.5 dy) (f64- top bot)))
+           (norm (hi (abs gx) (abs gy))))
+      (if (f64= norm 0.0) z
+        (let* ((a (f64/ gx norm)) (b (f64/ gy norm))
+               (gxx (f64* (sq dx) (f64+ (f64- right z) (f64- left z))))
+               (gyy (f64* (sq dy) (f64+ (f64- top z) (f64- bot z))))
+               (gxy (f64* (f64* (f64* 0.25 dx) dy)
+                          (f64- (f64- (at u (fx+ t0 (fx- r i))) (at u (fx+ t0 (fx- l i))))
+                                (f64- (at u (fx+ d (fx- r i))) (at u (fx+ d (fx- l i)))))))
+               (f (f64/ (f64- (f64+ (f64* (sq b) gxx) (f64* (sq a) gyy)) (f64* (f64* (f64* 2.0 a) b) gxy))
+                        (f64+ (sq a) (sq b)))))
+          (f64+ z (f64* scale f))))))
+
+  ;; Keep a single new affine field per Euler pass, for either reinitialization or curvature flow.
+  (def- evolve-pass ((g Domain) (ref f64-vec) (u f64-vec) (scale f64) (curvature bool) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (domain-n g)) out
+      (evolve-pass g ref u scale curvature (fx+ i 1)
+        (put out i (if curvature (flow g u scale i) (redistance g ref u scale i))))))
+
+  ;; Reject overflow before exposing the next step or starting another step.
+  (def- evolve ((g Domain) (ref f64-vec) (u f64-vec) (scale f64) (curvature bool) (steps i64)) -> (r/Result f64-vec str)
+    (if (fx= steps 0) (r/Ok u)
+      (let ((v (evolve-pass g ref u scale curvature 0 (f64-vec-make (domain-n g) 0.0))))
+        (if (admissible? v 0) (evolve g ref v scale curvature (fx- steps 1)) (r/Err "level set: evolution overflow")))))
+
+  ;; Reinitialize in pseudo-time without letting the PDE move the frozen subcell interface.
+  (def (fmm-reinit lim) ((u f64-vec) (nx int) (ny int) (dx f64) (dy f64) (dt f64) (steps int) (l lim)) -> (r/Result f64-vec str)
+    (if (not (and (e/fmm-spacing? dt) (e/fmm-work-valid? steps nil l))) (r/Err "level set: invalid reinitialization budget")
+      (match (domain u nx ny dx dy nil l)
+        ((r/Err e) (r/Err e))
+        ((r/Ok g) (if (f64> dt (f64* 0.25 (lo dx dy))) (r/Err "level set: reinitialization CFL")
+                    (evolve g u u dt nil (fixed steps)))))))
+
+  ;; Apply explicit mean-curvature flow with a conservative parabolic time-step bound.
+  (def (fmm-mean-curvature lim) ((u f64-vec) (nx int) (ny int) (dx f64) (dy f64) (b f64) (dt f64) (steps int) (l lim)) -> (r/Result f64-vec str)
+    (if (not (and (e/fmm-spacing? dt) (or (f64= b 0.0) (e/fmm-spacing? b)) (e/fmm-work-valid? steps nil l)))
+      (r/Err "level set: invalid curvature coefficient or time budget")
+      (match (domain u nx ny dx dy nil l)
+        ((r/Err e) (r/Err e))
+        ((r/Ok g)
+          (let ((s (f64* b dt)))
+            (cond
+              ((f64> (f64* s (f64+ (sq (domain-ix g)) (sq (domain-iy g)))) 0.25)
+               (r/Err "level set: curvature CFL"))
+              ((f64= b 0.0) (r/Ok u))
+              (t (evolve g u u s t (fixed steps))))))))))
