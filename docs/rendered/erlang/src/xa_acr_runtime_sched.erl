@@ -2597,6 +2597,7 @@ xa_acr_rt_sched_actor_start() ->
                     [tc0, i64, ['tc-load', base]],
                     [act, i64, [load, i64, ['i64->ptr', ['+', tc0, 122888]], 0]],
                     [sv, ptr, [alloca, 48]],
+                    [ab, i64, ['ptr->i64', [alloca, 16]]],
                     [sw0, i64, [load, i64, ['i64->ptr', act], 224]],
                     [sw1, i64, [load, i64, ['i64->ptr', act], 232]]
                 ],
@@ -2661,12 +2662,11 @@ xa_acr_rt_sched_actor_start() ->
                                         ['set!', v0, ['if', ['==', w0, 6], ['$alien:sym:true'], ['i64->val', w0]]]
                                     ],
                                     [
-                                        'if',
-                                        ['==', argc, 1],
-                                        ['set!', args, [call, "rt_b_cons", v0, [nil]]],
+                                        'let',
+                                        [[v1, val, [nil]], [n, i64, ['if', ['==', argc, 1], 1, 2]]],
                                         [
-                                            'let',
-                                            [[v1, val, [nil]]],
+                                            'if',
+                                            ['==', n, 2],
                                             [
                                                 'if',
                                                 ['!=', ['and', amsg, 8], 0],
@@ -2686,7 +2686,26 @@ xa_acr_rt_sched_actor_start() ->
                                                     ]
                                                 ],
                                                 ['set!', v1, ['if', ['==', w1, 6], ['$alien:sym:true'], ['i64->val', w1]]]
+                                            ]
+                                        ],
+                                        [
+                                            'if',
+                                            [
+                                                'and',
+                                                ['==', ['and', ['val->i64', fn], 7], 4],
+                                                ['==', [load, i64, ['i64->ptr', ['-', ['val->i64', fn], 4]], 16], n]
                                             ],
+                                            [
+                                                progn,
+                                                [store, val, ['i64->ptr', ab], 0, v0],
+                                                [store, val, ['i64->ptr', ab], 8, v1],
+                                                ['let', [['_r', val, ['call-rt', "rt_call_clo", fn, n, ab]]], [ret, [nil]]]
+                                            ]
+                                        ],
+                                        [
+                                            'if',
+                                            ['==', n, 1],
+                                            ['set!', args, [call, "rt_b_cons", v0, [nil]]],
                                             [
                                                 'let',
                                                 [[tail1, val, [call, "rt_b_cons", v1, [nil]]]],

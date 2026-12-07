@@ -1339,7 +1339,7 @@ def xa_acr_rt_core_tc_pool_get():
             "rt_acr_madvise_pages",
             [[sym("lo"), sym("i64")], [sym("hi"), sym("i64")], [sym("pg"), sym("i64")]],
             sym("->"),
-            None,
+            [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
@@ -1351,12 +1351,8 @@ def xa_acr_rt_core_tc_pool_get():
                     ],
                     [sym("b"), sym("i64"), [sym("and"), sym("hi"), [sym("-"), 0, sym("pg")]]]
                 ],
-                [
-                    sym("if"),
-                    [sym("u<"), sym("a"), sym("b")],
-                    [sym("call"), "rt_acr_madvise", sym("a"), [sym("-"), sym("b"), sym("a")], 4]
-                ],
-                [sym("ret")]
+                [sym("if"), [sym("u>="), sym("a"), sym("b")], [sym("ret"), 0]],
+                [sym("ret"), [sym("call"), "rt_acr_madvise", sym("a"), [sym("-"), sym("b"), sym("a")], 4]]
             ]
         ],
         [
@@ -1398,7 +1394,7 @@ def xa_acr_rt_core_tc_pool_get():
             "rt_acr_madvise_inward",
             [[sym("lo"), sym("i64")], [sym("hi"), sym("i64")]],
             sym("->"),
-            None,
+            [sym("i64")],
             [sym("attrs"), sym("noguard")],
             [
                 sym("let"),
@@ -1408,8 +1404,7 @@ def xa_acr_rt_core_tc_pool_get():
                     [sym("apple"), [sym("set!"), sym("pg"), 16384]],
                     [sym("portable"), [sym("set!"), sym("pg"), [sym("call"), "rt_acr_pagesz"]]]
                 ],
-                [sym("call-void"), "rt_acr_madvise_pages", sym("lo"), sym("hi"), sym("pg")],
-                [sym("ret")]
+                [sym("ret"), [sym("call"), "rt_acr_madvise_pages", sym("lo"), sym("hi"), sym("pg")]]
             ]
         ],
         [
@@ -7763,6 +7758,124 @@ def xa_acr_rt_core_old_pool():
         ],
         [
             sym("routine"),
+            "rt_acr_old_dn_zero",
+            [[sym("p"), sym("i64")], [sym("pg"), sym("i64")]],
+            sym("->"),
+            [sym("i64")],
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("impl"),
+                [sym("apple"), [sym("ret"), 0]],
+                [
+                    sym("portable"),
+                    [
+                        sym("let*"),
+                        [
+                            [sym("st"), sym("i64"), [sym("sym-addr"), "acr_old_pool_dnz"]],
+                            [sym("v"), sym("i64"), [sym("load-acq"), sym("i64"), [sym("i64->ptr"), sym("st")], 0]]
+                        ],
+                        [sym("if"), [sym("!="), sym("v"), 0], [sym("ret"), [sym("if"), [sym("=="), sym("v"), 1], 1, 0]]],
+                        [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 0, -1],
+                        [
+                            sym("let*"),
+                            [
+                                [
+                                    sym("rc"),
+                                    sym("i64"),
+                                    [sym("call"), "rt_acr_madvise_inward", sym("p"), [sym("+"), sym("p"), sym("pg")]]
+                                ],
+                                [
+                                    sym("ok"),
+                                    sym("i64"),
+                                    [
+                                        sym("if"),
+                                        [
+                                            sym("and"),
+                                            [sym("=="), sym("rc"), 0],
+                                            [sym("=="), [sym("load"), sym("i64"), [sym("i64->ptr"), sym("p")], 0], 0]
+                                        ],
+                                        1,
+                                        0
+                                    ]
+                                ]
+                            ],
+                            [
+                                sym("if"),
+                                [sym("=="), sym("ok"), 0],
+                                [sym("store"), sym("i64"), [sym("i64->ptr"), sym("p")], 0, 0]
+                            ],
+                            [
+                                sym("store-rel"),
+                                sym("i64"),
+                                [sym("i64->ptr"), sym("st")],
+                                0,
+                                [sym("if"), [sym("=="), sym("ok"), 0], 2, 1]
+                            ],
+                            [sym("ret"), sym("ok")]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        [
+            sym("routine"),
+            "rt_acr_old_zero",
+            [[sym("p"), sym("i64")], [sym("sz"), sym("i64")], [sym("zlen"), sym("i64")]],
+            sym("->"),
+            None,
+            [sym("attrs"), sym("noguard")],
+            [
+                sym("let"),
+                [[sym("pg"), sym("i64"), [sym("call"), "rt_acr_pagesz"]]],
+                [
+                    sym("if"),
+                    [
+                        sym("and"),
+                        [
+                            sym("u>"),
+                            [sym("load-acq"), sym("i64"), [sym("i64->ptr"), [sym("sym-addr"), "acr_old_pool_bytes"]], 0],
+                            1048576
+                        ],
+                        [sym(">="), sym("pg"), 4096],
+                        [sym("u<"), sym("pg"), sym("zlen")],
+                        [sym("=="), [sym("and"), sym("p"), [sym("-"), sym("pg"), 1]], 0],
+                        [sym("=="), [sym("and"), sym("sz"), [sym("-"), sym("pg"), 1]], 0],
+                        [sym("!="), [sym("call"), "rt_acr_old_dn_zero", [sym("+"), sym("p"), sym("pg")], sym("pg")], 0]
+                    ],
+                    [
+                        sym("progn"),
+                        [sym("memset"), [sym("i64->ptr"), sym("p")], [sym("trunc"), sym("i8"), 0], sym("pg")],
+                        [
+                            sym("if"),
+                            [
+                                sym("!="),
+                                [
+                                    sym("call"),
+                                    "rt_acr_madvise_inward",
+                                    [sym("+"), sym("p"), sym("pg")],
+                                    [
+                                        sym("+"),
+                                        sym("p"),
+                                        [sym("and"), [sym("+"), sym("zlen"), [sym("-"), sym("pg"), 1]], [sym("-"), 0, sym("pg")]]
+                                    ]
+                                ],
+                                0
+                            ],
+                            [
+                                sym("memset"),
+                                [sym("i64->ptr"), [sym("+"), sym("p"), sym("pg")]],
+                                [sym("trunc"), sym("i8"), 0],
+                                [sym("-"), sym("zlen"), sym("pg")]
+                            ]
+                        ]
+                    ],
+                    [sym("memset"), [sym("i64->ptr"), sym("p")], [sym("trunc"), sym("i8"), 0], sym("zlen")]
+                ],
+                [sym("ret")]
+            ]
+        ],
+        [
+            sym("routine"),
             "rt_acr_old_free",
             [[sym("p"), sym("i64")], [sym("sz"), sym("i64")], [sym("used"), sym("i64")]],
             sym("->"),
@@ -7810,7 +7923,7 @@ def xa_acr_rt_core_old_pool():
                                 [
                                     sym("if"),
                                     [sym(">"), sym("zlen"), 0],
-                                    [sym("memset"), [sym("i64->ptr"), sym("p")], [sym("trunc"), sym("i8"), 0], sym("zlen")]
+                                    [sym("call-void"), "rt_acr_old_zero", sym("p"), sym("sz"), sym("zlen")]
                                 ]
                             ],
                             [

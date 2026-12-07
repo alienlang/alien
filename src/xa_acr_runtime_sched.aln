@@ -1667,6 +1667,7 @@
       (let* ((tc0 i64 (tc-load base))
              (act i64 (load i64 (i64->ptr (+ tc0 122888)) 0))
              (sv ptr (alloca 48))
+             (ab i64 (ptr->i64 (alloca 16)))
              (sw0 i64 (load i64 (i64->ptr act) 224))
              (sw1 i64 (load i64 (i64->ptr act) 232)))
         ;; act+232 becomes the private mailbox batch and act+224 its unread count once inline args are captured;
@@ -1711,9 +1712,9 @@
                           (store i64 (i64->ptr p0) 8 w0)
                           (set! v0 (i64->val (or p0 5))))))
                     (set! v0 (if (== w0 6) (true) (i64->val w0))))
-                  (if (== argc 1)
-                    (set! args (call "rt_b_cons" v0 (nil)))
-                    (let ((v1 val (nil)))
+                  (let ((v1 val (nil))
+                        (n i64 (if (== argc 1) 1 2)))
+                    (if (== n 2)
                       (if (!= (and amsg 8) 0)
                         (let ((p1 i64 (call "rt_alloc" 16)))
                           (if (== p1 0)
@@ -1722,7 +1723,19 @@
                               (store i64 (i64->ptr p1) 0 4168)
                               (store i64 (i64->ptr p1) 8 w1)
                               (set! v1 (i64->val (or p1 5))))))
-                        (set! v1 (if (== w1 6) (true) (i64->val w1))))
+                        (set! v1 (if (== w1 6) (true) (i64->val w1)))))
+                    ;; A closure taking exactly these inline arguments is called with them in this frame, as
+                    ;; rt_w1s_apply would from its TC+69800 buffer: no argument list, and the TC page holding that
+                    ;; buffer stays untouched for an actor that never applies a list itself. The closure word is
+                    ;; read only here, after the last allocation above may have moved the closure.
+                    (if (and (== (and (val->i64 fn) 7) 4) (== (load i64 (i64->ptr (- (val->i64 fn) 4)) 16) n))
+                      (progn
+                        (store val (i64->ptr ab) 0 v0)
+                        (store val (i64->ptr ab) 8 v1)
+                        (let ((_r val (call-rt "rt_call_clo" fn n ab)))
+                          (ret (nil)))))
+                    (if (== n 1)
+                      (set! args (call "rt_b_cons" v0 (nil)))
                       (let ((tail1 val (call "rt_b_cons" v1 (nil))))
                         (set! args (call "rt_b_cons" v0 tail1))))))
                 (let-mv ((dec val) (ok i64)) (call "rt_wire_decode" amsg)
