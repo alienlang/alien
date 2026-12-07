@@ -173,35 +173,13 @@
   ;; Real FFT (rfft / irfft) via Half-Length Complex Packing
   ;; ---------------------------------------------------------------------------
 
-  ;; Packs even-indexed samples x[2k] into a single nursery-resident !f64-vec with 4x unrolling.
+  ;; Packs even-indexed samples x[2k] into a single nursery-resident !f64-vec (canonical, versionable loop).
   (def- rfft-pack-re ((x f64-vec) (zre !f64-vec) (k i64) (m i64)) -> f64-vec
-    (cond
-      ((fx<= (fx+ k 4) m)
-       (let ((k2 (fxshl k 1)))
-         (rfft-pack-re x
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set zre
-             k (f64-vec-ref x k2))
-             (fx+ k 1) (f64-vec-ref x (fx+ k2 2)))
-             (fx+ k 2) (f64-vec-ref x (fx+ k2 4)))
-             (fx+ k 3) (f64-vec-ref x (fx+ k2 6)))
-           (fx+ k 4) m)))
-      ((fx< k m) (rfft-pack-re x (f64-vec-set zre k (f64-vec-ref x (fxshl k 1))) (fx+ k 1) m))
-      (t zre)))
+    (if (fx>= k m) zre (rfft-pack-re x (f64-vec-set zre k (f64-vec-ref x (fxshl k 1))) (fx+ k 1) m)))
 
-  ;; Packs odd-indexed samples x[2k+1] into a single nursery-resident !f64-vec with 4x unrolling.
+  ;; Packs odd-indexed samples x[2k+1] into a single nursery-resident !f64-vec (canonical, versionable loop).
   (def- rfft-pack-im ((x f64-vec) (zim !f64-vec) (k i64) (m i64)) -> f64-vec
-    (cond
-      ((fx<= (fx+ k 4) m)
-       (let ((k2 (fx+ (fxshl k 1) 1)))
-         (rfft-pack-im x
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set zim
-             k (f64-vec-ref x k2))
-             (fx+ k 1) (f64-vec-ref x (fx+ k2 2)))
-             (fx+ k 2) (f64-vec-ref x (fx+ k2 4)))
-             (fx+ k 3) (f64-vec-ref x (fx+ k2 6)))
-           (fx+ k 4) m)))
-      ((fx< k m) (rfft-pack-im x (f64-vec-set zim k (f64-vec-ref x (fx+ (fxshl k 1) 1))) (fx+ k 1) m))
-      (t zim)))
+    (if (fx>= k m) zim (rfft-pack-im x (f64-vec-set zim k (f64-vec-ref x (fx+ (fxshl k 1) 1))) (fx+ k 1) m)))
 
   ;; Unpacks symmetric pairs (k, m-k) of Hermitian spectrum X[1..m-1] with cached first-quadrant angles.
   (def- rfft-unpack-exact ((zre f64-vec) (zim f64-vec) (ore !f64-vec) (oim !f64-vec)
@@ -224,20 +202,9 @@
           (f64-vec-set (f64-vec-set oim k (f64+ ei ti)) mk (f64- ti ei))
           (fx+ k 1) m half-m cosines sines))))
 
-  ;; Builds reversed shifted vector dst[k] = src[m - k] for k = 1..m-1 (dst[0] = src[0]) with 4x unrolling.
+  ;; Builds reversed shifted vector dst[k] = src[m - k] for k = 1..m-1 (dst[0] = src[0]); canonical reverse scan.
   (def- rfft-rev-shift ((src f64-vec) (dst !f64-vec) (k i64) (m i64)) -> f64-vec
-    (cond
-      ((fx<= (fx+ k 4) m)
-       (let ((mk (fx- m k)))
-         (rfft-rev-shift src
-           (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst
-             k (f64-vec-ref src mk))
-             (fx+ k 1) (f64-vec-ref src (fx- mk 1)))
-             (fx+ k 2) (f64-vec-ref src (fx- mk 2)))
-             (fx+ k 3) (f64-vec-ref src (fx- mk 3)))
-           (fx+ k 4) m)))
-      ((fx< k m) (rfft-rev-shift src (f64-vec-set dst k (f64-vec-ref src (fx- m k))) (fx+ k 1) m))
-      (t dst)))
+    (if (fx>= k m) dst (rfft-rev-shift src (f64-vec-set dst k (f64-vec-ref src (fx- m k))) (fx+ k 1) m)))
 
   ;; AVX2 vectorized rfft unpack using precomputed W_(2m)^k in plan.chirp-re/im and native f64-vec-make.
   (def- rfft-unpack-avx ((fre f64-vec) (fim f64-vec) (rw-re f64-vec) (rw-im f64-vec) (m i64)) -> fp/ComplexVec
