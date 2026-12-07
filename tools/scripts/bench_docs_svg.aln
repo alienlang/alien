@@ -7,10 +7,10 @@
           emit-two-panel-badge emit-ml-panel-badge emit-track-bar emit-verbal-track-row
           exact-bar-width vis-select-window vis-in-window-p vis-partition-rows
           vis-verbal-note vis-panel-subtitle vis-short-label vis-pick-fitting
-          conc-legend-label emit-ml-paired-panel build-ml-p1-badge build-ml-p2-badge
+          conc-legend-label emit-ml-paired-panel build-ml-p1-badge
           emit-verif-panel1 emit-verif-panel2 emit-haz-rows
           collect-token-metrics metric-row-le emit-token-panel-rows
-          bin-arm-label emit-code-size-rows emit-bin-size-rows
+          bin-arm-label native-bin-subtitle
           conc-collect-rows conc-wl-lower-badge conc-http-badge emit-conc-panel
           emit-ml-panel3-decode emit-ml-panel4-inf)
   (import exp.str :as s)
@@ -593,8 +593,8 @@
                         (if (mapp e) (valid-nonneg-int (jget-raw e "loc")) nil)))
                     (list "alien" "c" "rust" "go" "node" "erlang" "python")))
            (loc-range (if (>= (length vlocs) 2)
-                        (cat (s/fmt-commas (s/min-i64 vlocs)) (u-ndash)
-                             (s/fmt-commas (s/max-i64 vlocs)) " LOC")
+                        (cat (fmt-int-compact (s/min-i64 vlocs)) (u-ndash)
+                             (fmt-int-compact (s/max-i64 vlocs)) " LOC")
                         "Mini-Alien core"))
            (py-ldd (get-compile-ldd results "python" "CPython"))
            (node-foot (if (fx> (len node-ver) 0) (cat "Node.js (" node-ver ")") "Node.js"))
@@ -1403,66 +1403,6 @@
         ((fx> (len tag) 0) (cat base " (" tag ")"))
         (t base))))
 
-  ;; Emits all 7 source-size rows (bars inside win, verbal note outside win, 1px tick for 0) into Panel 1 of Chart 5.
-  (def emit-code-size-rows (rows idx p1 panel-y panel-w win drawn-refs acc)
-    (if (null rows)
-      acc
-      (let* ((r (car rows))
-             (lbl (at r 0))
-             (entry (at r 1))
-             (bold (at r 3))
-             (ry (f64+ (f64+ panel-y 58.0) (f64* (f64 idx) 30.0)))
-             (bw-max (f64- panel-w 28.0))
-             (loc (if (mapp entry) (valid-nonneg-int (jget-raw entry "loc")) nil))
-             (tok (if (mapp entry) (valid-nonneg-int (jget-raw entry "est_llm_tokens")) nil))
-             (fv (if (null loc) nil (int->finite-f64-opt loc)))
-             (tok-f (if (null tok) nil (int->finite-f64-opt tok)))
-             (vstr (if (null loc)
-                     "n/a"
-                     (cat (fmt-int-compact loc) " LOC"
-                          (if (null tok-f) "" (cat " " (u-mdot) " ~" (fmt1 (f64/ tok-f 1000.0)) "k tok")))))
-             (acc1 (if (and (pos-int-p loc) (not (vis-in-window-p fv win)))
-                     (emit-verbal-track-row p1 panel-w ry lbl vstr
-                       (vis-verbal-note fv win drawn-refs "larger than" "smaller than" nil bw-max 8.8)
-                       "10.5" (if bold "700" "600") (if bold (text-primary) (text-secondary))
-                       "10.5" "700" (if bold (arm-color "alien_pure") (text-primary))
-                       13.0 "8.8" acc)
-                     (emit-two-panel-bar p1 panel-w ry lbl vstr
-                       fv
-                       (if (null win) 1.0 (cdr win))
-                       (at r 2) bold "10.5" acc))))
-        (emit-code-size-rows (cdr rows) (fx+ idx 1) p1 panel-y panel-w win drawn-refs acc1))))
-
-  ;; Emits all binary/bytecode size rows (bars inside win, verbal note outside win, interpreted n/a) into Panel 2 of Chart 5.
-  (def emit-bin-size-rows (rows idx p2 panel-y panel-w win drawn-refs acc)
-    (if (null rows)
-      acc
-      (let* ((r (car rows))
-             (lbl (at r 0))
-             (bsz (at r 1))
-             (bold (at r 3))
-             (ry (f64+ (f64+ panel-y 56.0) (f64* (f64 idx) 28.0)))
-             (bw-max (f64- panel-w 28.0))
-             (fv (if (pos-int-p bsz) (int->finite-f64-opt bsz) nil))
-             (vstr
-               (cond
-                 ((and (null bsz) (or (s/starts-with lbl "Python") (s/starts-with lbl "Node.js")))
-                  "interpreted (n/a)")
-                 ((and (pos-int-p bsz) (null fv))
-                  (cat (fmt-int-compact bsz) " B"))
-                 (t (fmt-bytes-si bsz nil))))
-             (acc1 (if (and (pos-int-p bsz) (not (vis-in-window-p fv win)))
-                     (emit-verbal-track-row p2 panel-w ry lbl vstr
-                       (vis-verbal-note fv win drawn-refs "larger than" "smaller than" nil bw-max 8.8)
-                       "10.3" (if bold "700" "600") (if bold (text-primary) (text-secondary))
-                       "10.3" "700" (if bold (arm-color "alien_pure") (text-primary))
-                       13.0 "8.8" acc)
-                     (emit-two-panel-bar p2 panel-w ry lbl vstr
-                       fv
-                       (if (null win) 1.0 (cdr win))
-                       (at r 2) bold "10.3" acc))))
-        (emit-bin-size-rows (cdr rows) (fx+ idx 1) p2 panel-y panel-w win drawn-refs acc1))))
-
   ;; Splits txt into 1 or 2 balanced lines bounded by max-chars (preferring middle-dot then space split).
   (def- m386-split-space (txt pos best best-diff mid)
     (let ((hit (string-find txt " " pos)))
@@ -1604,27 +1544,33 @@
                        (m386-emit-bar-row y lbl vstr fw col bold acc)))))
         (m386-emit-rows (cdr rows) (car step) win drawn-refs above-v below-v (cdr step)))))
 
-  ;; Emits compact text-only VM/interpreted runtime rows #(lbl vstr) below native bars with zero bar tracks.
+  ;; Emits compact text-only VM/interpreted runtime rows #(lbl vstr) below native bars, auto-stacking long pairs.
   (def- m386-emit-vm-rows (rows y acc)
     (if (null rows)
       (cons (f64+ y 6.0) acc)
       (let* ((r (car rows))
              (lbl (at r 0))
              (vstr (at r 1))
+             (stacked (fx> (fx+ (utf8-char-len lbl) (utf8-char-len vstr)) 38))
+             (vy (if stacked (f64+ y 17.5) y))
+             (v-el (if stacked
+                     (svg-elem "text" (("x" "16.0") ("y" (fmt1 vy)) ("font-size" "13.5")
+                                       ("font-weight" "600") ("fill" (text-muted))) (xesc vstr))
+                     (svg-elem "text" (("x" "370.0") ("y" (fmt1 y)) ("text-anchor" "end")
+                                       ("font-size" "13.5") ("font-weight" "600") ("fill" (text-muted)))
+                       (xesc vstr))))
              (acc1 (push-lines
                      (list
                        (svg-elem "text" (("x" "16.0") ("y" (fmt1 y)) ("font-size" "14.0")
                                          ("font-weight" "600") ("fill" (text-secondary))) (xesc lbl))
-                       (svg-elem "text" (("x" "370.0") ("y" (fmt1 y)) ("text-anchor" "end")
-                                         ("font-size" "13.5") ("font-weight" "600") ("fill" (text-muted)))
-                         (xesc vstr)))
+                       v-el)
                      acc)))
-        (m386-emit-vm-rows (cdr rows) (f64+ y 24.0) acc1))))
+        (m386-emit-vm-rows (cdr rows) (f64+ vy 24.0) acc1))))
 
-  ;; Emits a 386px stacked section heading plus 1-or-2-line 13.5px subtitle, returning (cons next-y acc).
+  ;; Emits a 386px stacked section heading (16.5px >= 15px mobile floor) plus 1-or-2-line 13.5px subtitle.
   (def- m386-emit-section-head (y title sub acc)
     (let* ((slines (m386-wrap-lines sub 44))
-           (acc1 (cons (svg-elem "text" (("x" "16.0") ("y" (fmt1 y)) ("font-size" "16.0")
+           (acc1 (cons (svg-elem "text" (("x" "16.0") ("y" (fmt1 y)) ("font-size" "16.5")
                                          ("font-weight" "700") ("fill" (text-primary))) (xesc title))
                        acc)))
       (if (null (cdr slines))
@@ -1640,6 +1586,33 @@
               (svg-elem "text" (("x" "16.0") ("y" (fmt1 (f64+ y 36.0))) ("font-size" "13.5")
                                 ("fill" (text-secondary))) (xesc (cadr slines))))
             acc1)))))
+
+  ;; Computes the dynamic standalone native-binary subtitle from live byte comparisons and off-scale verbal rows.
+  (def native-bin-subtitle (results verbal-names mdot-sep)
+    (let* ((a1 (get-compile-bytes results "alien_pure"))
+           (a2 (get-compile-bytes results "alien_o2"))
+           (al-bs (keep-some (list (if (pos-int-p a1) a1 nil) (if (pos-int-p a2) a2 nil))))
+           (al-min
+             (cond
+               ((null al-bs) nil)
+               ((null (cdr al-bs)) (car al-bs))
+               ((< (car al-bs) (cadr al-bs)) (car al-bs))
+               (t (cadr al-bs))))
+           (al-max (if (null al-bs) nil (s/max-i64 al-bs)))
+           (c-b (get-compile-bytes results "c_o2"))
+           (go-b (get-compile-bytes results "go"))
+           (rs-b (get-compile-bytes results "rust_o"))
+           (beats-go (and (pos-int-p al-max) (pos-int-p go-b) (< al-max go-b)))
+           (beats-rs (and (pos-int-p al-max) (pos-int-p rs-b) (< al-max rs-b)))
+           (base (cond
+                   ((and (pos-int-p al-max) (pos-int-p c-b) (< al-max c-b)
+                         (or (not (pos-int-p go-b)) (< al-max go-b))
+                         (or (not (pos-int-p rs-b)) (< al-max rs-b)))
+                    "Smallest standalone native ELF64")
+                   ((and (pos-int-p al-min) beats-go beats-rs (pos-int-p c-b) (< c-b al-min))
+                    (cat "Compact 0-libc native ELF64" mdot-sep "Smaller than Go & Rust (only C+libc smaller)"))
+                   (t (cat "Static 0-libc native ELF64" mdot-sep "Lower is better")))))
+      (vis-panel-subtitle base verbal-names "Lower is better" nil "" mdot-sep)))
 
   ;; Builds the dynamic standalone native binary badge comparing Alien static ELF64 against Go, Rust, and C+libc.
   (def- build-native-bin-badge (results)
@@ -1671,8 +1644,8 @@
                                  (fv (if (pos-int-p loc) (int->finite-f64-opt loc) nil))
                                  (vstr (cond
                                          ((and (pos-int-p loc) (pos-int-p tok))
-                                          (cat (s/fmt-commas loc) " LOC" mdot-sep (s/fmt-commas tok) " tok"))
-                                         ((pos-int-p loc) (cat (s/fmt-commas loc) " LOC"))
+                                          (cat (fmt-int-compact loc) " LOC" mdot-sep (fmt-int-compact tok) " tok"))
+                                         ((pos-int-p loc) (cat (fmt-int-compact loc) " LOC"))
                                          (t "n/a"))))
                             (vec (at sp 1) vstr fv (arm-color (at sp 2)) (at sp 3))))
                         (list (vec "alien" "Alien" "alien_pure" t)
@@ -1686,7 +1659,7 @@
                        (lambda (sp)
                          (let* ((b (at sp 1))
                                 (fv (if (pos-int-p b) (int->finite-f64-opt b) nil))
-                                (vstr (if (pos-int-p b) (fmt-bytes-si b nil) "n/a")))
+                                (vstr (if (pos-int-p b) (safe-fmt-bytes-si b nil) "n/a")))
                            (vec (at sp 0) vstr fv (at sp 2) (at sp 3))))
                        (list
                          (vec (bin-arm-label results "C -O2" "c_o2" "") (get-compile-bytes results "c_o2") (arm-color "c_o2") nil)
@@ -1695,7 +1668,7 @@
                          (vec (bin-arm-label results "Go" "go" go-ver) (get-compile-bytes results "go") (arm-color "go") nil)
                          (vec (bin-arm-label results "Rust -O" "rust_o" "") (get-compile-bytes results "rust_o") (arm-color "rust_o") nil))))
            (erl-b (get-compile-bytes results "erlang"))
-           (erl-vm-str (if (pos-int-p erl-b) (cat (fmt-bytes-si erl-b nil) " + BEAM VM") "needs BEAM VM"))
+           (erl-vm-str (if (pos-int-p erl-b) (cat (safe-fmt-bytes-si erl-b nil) " + BEAM VM") "needs BEAM VM"))
            (vm-rows (list (vec "Erlang" erl-vm-str)
                           (vec node-lbl "needs V8 VM")
                           (vec (cat "Python (" py-short ")") "needs CPython VM")))
@@ -1723,7 +1696,7 @@
                                     ("stroke" (border-color)) ("stroke-width" "1"))
                          (cdr s1-b)))
            (s2-h (m386-emit-section-head (f64+ div-y 26.0) "Standalone Native Binary Size"
-                   (cat "Compact 0-libc native ELF64" mdot-sep "Smaller than Go & Rust (only C+libc smaller)") s2-acc))
+                   (native-bin-subtitle results (cdr b-part) mdot-sep) s2-acc))
            (s2-r (m386-emit-rows bin-rows (car s2-h) b-win (car b-part) "larger than" "smaller than" (cdr s2-h)))
            (sy (f64- (car s2-r) 8.0))
            (sep-acc (push-lines
@@ -2393,31 +2366,6 @@
          (cons nil (cat "Parity on " (str ties) " of " (str total))))
         (t (cons nil (cat "PyTorch faster on " (str losses) " of " (str total)))))))
 
-  ;; Builds the factual badge (positive . text) for Panel 2, omitting percentages once all speedups exceed 99% (100x).
-  (def build-ml-p2-badge (pairs)
-    (let* ((res (ml-p2-tally-loop pairs 0 0 0 0 nil))
-           (total (at res 0))
-           (wins (at res 1))
-           (losses (at res 2))
-           (ties (at res 3))
-           (win-pairs (at res 4)))
-      (cond
-        ((fx= total 0) nil)
-        ((fx> wins 0)
-         (let* ((ratios (ml-pairs-ratios win-pairs))
-                (rstr (ml-fmt-ratio-range ratios))
-                (above-99 (f64-ge (list-min-f64 ratios) 100.0))
-                (pstr (if above-99 "" (ml-fmt-pct-range win-pairs))))
-           (if (fx= wins total)
-             (cons t (if (fx> (len pstr) 0)
-                       (cat pstr " faster plan compile (" rstr ")")
-                       (cat rstr " faster plan compile")))
-             (cons t (cat "Alien faster on " (str wins) " of " (str total) " ("
-                          (if (fx> (len pstr) 0) (cat pstr ", " rstr) rstr) ")")))))
-        ((fx> ties 0)
-         (cons nil (cat "Parity on " (str ties) " of " (str total))))
-        (t (cons nil (cat "PyTorch faster on " (str losses) " of " (str total)))))))
-
   ;; Builds the data-derived Panel 3 badge comparing Q4_G32 decode throughput and weight size against FP32 (neutral below 100%).
   (def- build-ml-p3-badge (tps-q4 tps-fp32 b-q4 b-fp32)
     (if (and (pos-f64-p tps-q4) (pos-f64-p tps-fp32))
@@ -2657,17 +2605,38 @@
   ;; Builds the dynamic combined badge (positive . text) for single-panel bench-ml.svg (core ops + graph compile).
   (def- build-ml-single-badge (p1-pairs p2-pairs mdot-sep)
     (let* ((b1 (build-ml-p1-badge p1-pairs))
+           (r1 (ml-p2-tally-loop p1-pairs 0 0 0 0 nil))
+           (rt-tot (at r1 0))
+           (rt-wins (at r1 1))
+           (rt-losses (at r1 2))
            (r2 (ml-p2-tally-loop p2-pairs 0 0 0 0 nil))
+           (c-tot (at r2 0))
            (c-wins (at r2 1))
+           (c-losses (at r2 2))
+           (c-ties (at r2 3))
            (c-ps (at r2 4))
-           (c-seg (if (and (fx> c-wins 0) (not (null c-ps)))
-                    (cat (ml-fmt-ratio-range (ml-pairs-ratios c-ps)) " faster graph compile")
-                    nil)))
+           (c-seg (cond
+                    ((and (fx> c-wins 0) (not (null c-ps)))
+                     (let ((rstr (ml-fmt-ratio-range (ml-pairs-ratios c-ps))))
+                       (if (fx= c-wins c-tot)
+                         (cat rstr " faster graph compile")
+                         (cat rstr " faster on " (str c-wins) " of " (str c-tot) " compile plans"))))
+                    ((and (null b1) (fx> c-tot 0))
+                     (if (fx> c-ties 0)
+                       (cat "Parity on " (str c-ties) " of " (str c-tot) " compile plans")
+                       (cat "PyTorch faster on " (str c-losses) " of " (str c-tot) " compile plans")))
+                    (t nil)))
+           (tot-wins (fx+ rt-wins c-wins))
+           (tot-losses (fx+ rt-losses c-losses))
+           (positive (and (fx> tot-wins 0)
+                          (fx>= tot-wins tot-losses)
+                          (fx= rt-wins rt-tot)
+                          (if (fx= rt-tot 0) (fx= c-wins c-tot) t))))
       (cond
         ((and (not (null b1)) (not (null c-seg)))
-         (cons (car b1) (cat (cdr b1) mdot-sep c-seg)))
-        ((not (null b1)) b1)
-        ((not (null c-seg)) (cons t c-seg))
+         (cons positive (cat (cdr b1) mdot-sep c-seg)))
+        ((not (null b1)) (cons positive (cdr b1)))
+        ((not (null c-seg)) (cons positive c-seg))
         (t nil))))
 
   ;; Builds Chart 7: Single-panel mobile-first 386px Alien-ML vs PyTorch Core Ops & Training chart with graph-compile callout.
@@ -2684,7 +2653,6 @@
        (al-fc pt-fc "fused_rmsnorm_gelu_block" "compile_ms"))
       (let* ((threads (get-ml-meta-int-opt ml "threads"))
              (iters (get-ml-meta-int-opt ml "iters"))
-             (commit (get-ml-meta-str ml "alien_commit" ""))
              (zero-leaks (ml-zero-leaks-p ml))
              (mdot-sep (cat " " (u-mdot) " "))
              (p1-groups (list

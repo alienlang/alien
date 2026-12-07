@@ -5,7 +5,7 @@
     text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
   </style>
   <rect x="0.5" y="0.5" width="385" height="869" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
-  <text x="16.0" y="29.0" font-size="16.0" font-weight="700" fill="#1f2328">Source Size (LOC &amp; Est. Tokens)</text>
+  <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">Source Size (LOC &amp; Est. Tokens)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">1-token defaults + gradual types</text>
   <text x="16.0" y="72.0" font-size="14.5" font-weight="700" fill="#1f2328">Alien</text>
   <text x="370.0" y="72.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#0f766e">1,318 LOC · 12,968 tok</text>
@@ -39,9 +39,9 @@
   <text x="193.0" y="344.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Alien source: 46% smaller vs Rust</text>
   <text x="193.0" y="362.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">54% vs C · 59% vs Go</text>
   <line x1="16.0" y1="391.0" x2="370.0" y2="391.0" stroke="#d0d7de" stroke-width="1"/>
-  <text x="16.0" y="417.0" font-size="16.0" font-weight="700" fill="#1f2328">Standalone Native Binary Size</text>
-  <text x="16.0" y="436.0" font-size="13.5" fill="#57606a">Compact 0-libc native ELF64</text>
-  <text x="16.0" y="453.0" font-size="13.5" fill="#57606a">Smaller than Go &amp; Rust (only C+libc smaller)</text>
+  <text x="16.0" y="417.0" font-size="16.5" font-weight="700" fill="#1f2328">Standalone Native Binary Size</text>
+  <text x="16.0" y="436.0" font-size="13.5" fill="#57606a">Linear · Lower is better ·</text>
+  <text x="16.0" y="453.0" font-size="13.5" fill="#57606a">Rust -O as text (gap too large)</text>
   <text x="16.0" y="477.0" font-size="14.5" font-weight="600" fill="#57606a">C -O2 (dynamic, 1 lib)</text>
   <text x="370.0" y="477.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">65.7 KB</text>
   <rect x="16.0" y="484.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>

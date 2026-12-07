@@ -4,8 +4,8 @@
   <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
   <rect x="2.0" y="2.0" width="382.0" height="459.5" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">Standalone Native Binary Size</text>
-  <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Compact 0-libc native ELF64</text>
-  <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Smaller than Go &amp; Rust (only C+libc smaller)</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Linear · Lower is better</text>
+  <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Rust -O as text (gap too large)</text>
   <text x="16.0" y="89.0" font-size="14.5" font-weight="600" fill="#94a3b8">C -O2 (dynamic, 1 lib)</text>
   <text x="370.0" y="89.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">65.7 KB</text>
   <rect x="16.0" y="96.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
