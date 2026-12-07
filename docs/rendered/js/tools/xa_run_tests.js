@@ -2720,6 +2720,8 @@ function xrtToolShardFiles(repoRoot) {
 // local
 function xrtFmtCheckBenchFiles() {
   return [
+    "bench/sharm_optics/alien_arm.aln",
+    "bench/sharm_optics/run.aln",
     "bench/mplan/alien_arm.aln",
     "bench/mplan/run.aln",
     "bench/poly2d/alien_arm.aln",
@@ -2922,6 +2924,8 @@ function xrtFmtCheckBenchFiles() {
 // local
 function xrtFmtCheckTestFiles() {
   return [
+    "tests/exp_sharm_optics_test.aln",
+    "tests/exp_sharm_optics_edge_test.aln",
     "tests/exp_mplan_ompl_test.aln",
     "tests/exp_mplan_ompl_edge_test.aln",
     "tests/exp_poly2d_bool_test.aln",
@@ -3485,6 +3489,7 @@ function xrtWave1ExpJobsA(repo, envS, wd) {
 // local
 function xrtWave1ExpJobsB(repo, envS, wd) {
   return [
+    xrtCmdJob("exp-sharm-optics-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["sharm_optics"]), envS, wd, null),
     xrtCmdJob("exp-mplan-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["mplan"]), envS, wd, null),
     xrtCmdJob("exp-manifold-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["manifold"]), envS, wd, null),
     xrtCmdJob("exp-bvp-colloc-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["bvp_colloc"]), envS, wd, null),
