@@ -185,7 +185,14 @@
   ;; Entry
   ;; ---------------------------------------------------------------------------
 
-  ;; Run `spec` over a scoped host directory: `#(exit-code console report msg)`.
+  ;; Run the untrusted app behind the section 4.1 fault boundary: `#(ok RunOut-or-fault-message)`.
+  (def- run-guarded ((drv y/OsDriver) (la (vec any)) (spec os/AppSpec) (args (list str))) -> (vec any) !try
+    (let ((r (xa-try (lambda () (os/os-run drv (at la 0) (at la 2) spec args 10000)))))
+      (if (eq (at r 0) 'ok) (vec t (at r 1))
+        (vec nil (y/os-err "ERR_STATE" (cat "app faulted: " (s/trunc (str (at r 1)) 200 "...")))))))
+
+  ;; Run `spec` over a scoped host directory: `#(exit-code console report msg)`. An app fault is exit code 1
+  ;; and, like any nonzero exit, commits nothing.
   (def os-host-run ((root str) (spec os/AppSpec) (args (list str)) (rights i64)) -> (vec any) (!fs-ro !fs !try)
     (let ((ld (os-host-load root)))
       (if (not (at ld 0)) (vec 1 "" (at ld 3) (s/join-nonempty (at ld 3) "; "))
@@ -193,8 +200,10 @@
           (if (not (at b 0)) (vec 1 "" (at ld 3) (at b 1))
             (let ((la (os/os-launch drv (at b 1) (launch-rows (at b 1) rights (os/appspec-roles spec)))))
               (if (not (at la 1)) (vec 1 "" (at ld 3) (at la 2))
-                (let* ((out (os/os-run drv (at la 0) (at la 2) spec args 10000))
-                       (code (os/runout-code out))
-                       (paths (written-paths (y/os-vec-list (os/runout-effects out)) (map) nil))
-                       (report (if (fx= code 0) (commit-loop (at ld 1) paths (v/os-vfs-files (get (os/runout-kst out) "vfs")) (at ld 2) nil) nil)))
-                  (vec code (os/runout-console out) (append (at ld 3) report) (os/runout-msg out)))))))))))
+                (let ((g (run-guarded drv la spec args)))
+                  (if (not (at g 0)) (vec 1 "" (at ld 3) (at g 1))
+                    (let* ((out (at g 1))
+                           (code (os/runout-code out))
+                           (paths (written-paths (y/os-vec-list (os/runout-effects out)) (map) nil))
+                           (report (if (fx= code 0) (commit-loop (at ld 1) paths (v/os-vfs-files (get (os/runout-kst out) "vfs")) (at ld 2) nil) nil)))
+                      (vec code (os/runout-console out) (append (at ld 3) report) (os/runout-msg out)))))))))))))
