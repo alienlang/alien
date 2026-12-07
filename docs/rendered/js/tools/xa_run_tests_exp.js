@@ -13,6 +13,8 @@
 /** @returns {readonly string[]} */
 function xa_run_tests_exp__xrtFmtCheckBenchFiles() {
   return [
+    "bench/flight_dyn/alien_arm.aln",
+    "bench/flight_dyn/run.aln",
     "bench/mat_constit/alien_arm.aln",
     "bench/mat_constit/run.aln",
     "bench/vib_rotor/alien_arm.aln",
@@ -264,6 +266,9 @@ function xa_run_tests_exp__xrtFmtCheckBenchFiles() {
 /** @returns {readonly unknown[]} */
 function xa_run_tests_exp__xrtFmtCheckTestFilesA() {
   return [
+    "tests/exp_flight_dyn_test.aln",
+    "tests/exp_flight_dyn_edge_test.aln",
+    "tests/exp_flight_dyn_review_test.aln",
     "tests/exp_mat_constit_test.aln",
     "tests/exp_mat_constit_edge_test.aln",
     "tests/exp_vib_rotor_test.aln",
@@ -817,6 +822,7 @@ function xa_run_tests_exp__xrtWave1ExpJobsA() {
 /** @returns {readonly XaRunTestsExp__XrtExpJobSpec[]} */
 function xa_run_tests_exp__xrtWave1ExpJobsB() {
   return [
+    xa_run_tests_exp__pkgJob("exp-flight-dyn-test", ["flight_dyn"]),
     xa_run_tests_exp__pkgJob("exp-vib-rotor-test", ["vib_rotor"]),
     xa_run_tests_exp__pkgJob("exp-heat-transfer-test", ["heat_transfer"]),
     xa_run_tests_exp__pkgJob("exp-echem-battery-test", ["echem_battery"]),
