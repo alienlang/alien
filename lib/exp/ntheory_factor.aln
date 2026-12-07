@@ -21,85 +21,144 @@
   ;; A Brent batch keeps its end point and the product of differences.
   (struct Chunk (y int) (q int))
 
-  ;; Difference products can stay in Montgomery form: R is a unit modulo odd n.
-  ;; For n < 2^58, two radix-2^29 reduction rounds require only tagged fixnums.
-  (def- mont58 ((a i64) (b i64) (n i64) (inv i64)) -> i64
-    (let* ((mask 536870911) (b0 (fxand b mask)) (b1 (fxshr b 29))
-           (t0 (fx* (fxand a mask) b0)) (m0 (fxand (fx* (fxand t0 mask) inv) mask))
-           (u0 (fx+ (fx* (fxshr a 29) b0) (fx+ (fx* m0 (fxshr n 29))
-                    (fxshr (fx+ t0 (fx* m0 (fxand n mask))) 29))))
-           (t1 (fx+ (fxand u0 mask) (fx* (fxand a mask) b1)))
-           (m1 (fxand (fx* (fxand t1 mask) inv) mask))
-           (w (fx+ (fxshr u0 29) (fx+ (fx* (fxshr a 29) b1) (fx+ (fx* m1 (fxshr n 29))
-                     (fxshr (fx+ t1 (fx* m1 (fxand n mask))) 29))))))
-      (if (fx>= w n) (fx- w n) w)))
-
-  ;; inv=0 designates the exact generic path; the inverse of an odd limb is never zero.
-  (def- mul ((a int) (b int) (n int) (inv int)) -> int
-    (if (and (not (= inv 0)) (fixnump inv) (fixnump a) (fixnump b) (fixnump n))
-      (mont58 a b n inv) (mod (* a b) n)))
-
-  ;; The sum of two Montgomery residues in the narrow path fits before reduction.
-  (def- rho-step ((y int) (c int) (n int) (inv int)) -> int
-    (let ((w (+ (mul y y n inv) c))) (if (>= w n) (- w n) w)))
-
-  ;; Use the closed fixnum domain for the entire inner walk, not just modular multiplication.
-  (def- rho-small-step ((y i64) (c i64) (n i64) (inv i64)) -> i64
-    (let ((z (fx+ (mont58 y y n inv) c))) (if (fx>= z n) (fx- z n) z)))
-
-  ;; Move the anchor across a narrow power-of-two block without BigInt guards at each step.
-  (def- rho-small-advance ((y i64) (c i64) (n i64) (inv i64) (left i64)) -> i64
-    (if (fx= left 0) y (rho-small-advance (rho-small-step y c n inv) c n inv (fx- left 1))))
-
-  ;; All differences and intermediate Montgomery products fit in the narrow path.
-  (def- rho-small-product ((y i64) (x i64) (c i64) (n i64) (inv i64) (left i64) (q i64)) -> Chunk
-    (if (fx= left 0) (make-chunk y q)
-      (let* ((z (rho-small-step y c n inv)) (d (if (fx< x z) (fx- z x) (fx- x z))))
-        (rho-small-product z x c n inv (fx- left 1) (mont58 q d n inv)))))
+  ;; The exact path squares and multiplies residues in [0, n) with BigInt-capable arithmetic.
+  (def- rho-step ((y int) (c int) (n int)) -> int
+    (let ((w (+ (mod (* y y) n) c))) (if (>= w n) (- w n) w)))
 
   ;; Move the comparison anchor across the preceding block using exact wide arithmetic.
-  (def- rho-advance ((y int) (c int) (n int) (inv int) (left int)) -> int
-    (cond ((= left 0) y)
-      ((and (fixnump inv) (fx> inv 0) (fixnump n) (fixnump y) (fixnump c) (fixnump left))
-       (rho-small-advance y c n inv left))
-      (t (rho-advance (rho-step y c n inv) c n inv (- left 1)))))
+  (def- rho-advance ((y int) (c int) (n int) (left int)) -> int
+    (if (= left 0) y (rho-advance (rho-step y c n) c n (- left 1))))
 
   ;; One gcd amortizes 64 modular products, unlike Floyd's single-step gcd.
-  (def- rho-product ((y int) (x int) (c int) (n int) (inv int) (left int) (q int)) -> Chunk
-    (cond ((= left 0) (make-chunk y q))
-      ((and (fixnump inv) (fx> inv 0) (fixnump n) (fixnump x) (fixnump y) (fixnump c) (fixnump q) (fixnump left))
-       (rho-small-product y x c n inv left q))
-      (t (let ((z (rho-step y c n inv)))
-           (rho-product z x c n inv (- left 1) (mul q (p/int-abs (- x z)) n inv))))))
+  (def- rho-product ((y int) (x int) (c int) (n int) (left int) (q int)) -> Chunk
+    (if (= left 0) (make-chunk y q)
+      (let ((z (rho-step y c n)))
+        (rho-product z x c n (- left 1) (mod (* q (p/int-abs (- x z))) n)))))
 
   ;; A degenerate product is replayed to isolate a proper factor, if there is one.
-  (def- rho-replay ((y int) (x int) (c int) (n int) (inv int) (left int) (fuel int)) -> Split
+  (def- rho-replay ((y int) (x int) (c int) (n int) (left int) (fuel int)) -> Split
     (if (or (<= left 0) (<= fuel 0)) (make-split 0 fuel)
-      (let* ((z (rho-step y c n inv)) (d (p/int-gcd (- x z) n)) (rem (- fuel 1)))
+      (let* ((z (rho-step y c n)) (d (p/int-gcd (- x z) n)) (rem (- fuel 1)))
         (cond ((= d n) (make-split 0 rem)) ((> d 1) (make-split d rem))
-          (t (rho-replay z x c n inv (- left 1) rem))))))
+          (t (rho-replay z x c n (- left 1) rem))))))
 
   ;; Advance over batches within the current Brent block, or start the next block.
-  (def- rho-batches ((x int) (y int) (c int) (n int) (inv int) (one int) (span int) (left int) (fuel int)) -> Split
+  (def- rho-batches ((x int) (y int) (c int) (n int) (span int) (left int) (fuel int)) -> Split
     (cond ((<= fuel 0) (make-split 0 fuel))
-      ((= left 0) (rho-block y c n inv one (* span 2) fuel))
+      ((= left 0) (rho-block y c n (* span 2) fuel))
       (t (let* ((m (if (< left 64) left 64)) (k (if (< fuel m) fuel m))
-                (batch (rho-product y x c n inv k one)) (d (p/int-gcd (chunk-q batch) n)) (rem (- fuel k)))
-           (cond ((= d n) (rho-replay y x c n inv k rem)) ((> d 1) (make-split d rem))
-             (t (rho-batches x (chunk-y batch) c n inv one span (- left k) rem)))))))
+                (batch (rho-product y x c n k 1)) (d (p/int-gcd (chunk-q batch) n)) (rem (- fuel k)))
+           (cond ((= d n) (rho-replay y x c n k rem)) ((> d 1) (make-split d rem))
+             (t (rho-batches x (chunk-y batch) c n span (- left k) rem)))))))
 
   ;; Each Brent block fixes one anchor and scans a doubling interval.
-  (def- rho-block ((y int) (c int) (n int) (inv int) (one int) (span int) (fuel int)) -> Split
+  (def- rho-block ((y int) (c int) (n int) (span int) (fuel int)) -> Split
     (if (>= span fuel) (make-split 0 fuel)
-      (rho-batches y (rho-advance y c n inv span) c n inv one span span (- fuel span))))
+      (rho-batches y (rho-advance y c n span) c n span span (- fuel span))))
 
-  ;; Use a deterministic sequence of polynomials, never an ambient RNG.
+  ;; Montgomery product for odd n < 2^58 with radix R = 2^60: the low word of a b comes from fx* and its high word
+  ;; from fxmulhi, so (a b + m n) / R needs only fixnums (m only needs a b modulo R, so the wrapped product feeds it
+  ;; directly). For |a| <= Q n and |b| < 3n the result is congruent to a b / R modulo n with magnitude below
+  ;; (3Q/4 + 1) n, so a difference product that starts below n stays below 4n.
+  (defmacro mont60 (a b n inv)
+    `(let* ((a# ,a) (b# ,b) (ab# (fx* a# b#)) (m# (fxand (fx* ,inv ab#) 1152921504606846975)))
+       (fx+ (fx- (fxmulhi a# b#) (fxshr (fx- 0 (fxand ab# 1152921504606846975)) 60)) (fxmulhi m# ,n))))
+
+  ;; One Montgomery rho step y^2 + c for y in [-n, 2n), given cn = c - n: the reduced square lies in [0, 2n) and
+  ;; c - n is added to its high word, so the walk stays in [-n, 2n) with no conditional subtraction.
+  (defmacro rho-sq (y cn n inv)
+    `(let* ((y# ,y) (yy# (fx* y# y#)) (m# (fxand (fx* ,inv yy#) 1152921504606846975)))
+       (fx+ (fx- (fx+ (fxmulhi y# y#) ,cn) (fxshr (fx- 0 (fxand yy# 1152921504606846975)) 60)) (fxmulhi m# ,n))))
+
+  ;; rho-sq without the mask on m for the anchor walk: m - 2^60 only lowers the high word by n, so for |y| < 2n the
+  ;; reduced square lies in (-n, 2n) and the walk stays in (-2n, 2n). The product phase squares once with rho-sq
+  ;; before any difference, so its walk is back in [-n, 2n).
+  (defmacro rho-sq-walk (y cn n inv)
+    `(let* ((y# ,y) (yy# (fx* y# y#)))
+       (fx+ (fx- (fx+ (fxmulhi y# y#) ,cn) (fxshr (fx- 0 (fxand yy# 1152921504606846975)) 60))
+         (fxmulhi (fx* ,inv yy#) ,n))))
+
+  ;; Newton's step x (2 - n x) doubles the correct low bits of an odd n's inverse (3, 6, ..., 96 after five).
+  (def- inv-loop ((n i64) (x i64) (k i64)) -> i64
+    (if (fx= k 0) x (inv-loop n (fx* x (fx- 2 (fx* n x))) (fx- k 1))))
+
+  ;; -n^-1 modulo 2^60 for odd n; 61-bit wrapping arithmetic is exact modulo 2^60.
+  (def- neg-inv60 ((n i64)) -> i64 (fxand (fx- 0 (inv-loop n n 5)) 1152921504606846975))
+
+  ;; Euclid's remainder loop on fixnums.
+  (def- gcd-fx-loop ((a i64) (b i64)) -> i64 (if (fx= b 0) a (gcd-fx-loop b (fxmod a b))))
+
+  ;; gcd(|a|, b) for b > 0, equal to p/int-gcd on the fixnum path (zero gives b).
+  (def- gcd-fx ((a i64) (b i64)) -> i64 (gcd-fx-loop b (if (fx< a 0) (fx- 0 a) a)))
+
+  ;; Fixnum Brent state: Montgomery constants for n, with cn = c - n and one = R mod n.
+  (struct Fast (cn i64) (n i64) (inv i64) (one i64))
+  ;; End point and difference product of a fixnum batch.
+  (struct Walk (y i64) (q i64))
+
+  ;; Advance a Montgomery-form walk by `left` steps.
+  (def- fast-walk ((y i64) (left i64) (cn i64) (n i64) (inv i64)) -> i64
+    (if (fx<= left 0) y (fast-walk (rho-sq-walk y cn n inv) (fx- left 1) cn n inv)))
+
+  ;; Multiply the signed differences x - z into q. R and -1 are units modulo n, so every gcd matches the exact path.
+  (def- fast-product ((y i64) (x i64) (q i64) (left i64) (cn i64) (n i64) (inv i64)) -> Walk
+    (if (fx<= left 0) (make-walk y q)
+      (let ((z (rho-sq y cn n inv)))
+        (fast-product z x (mont60 q (fx- x z) n inv) (fx- left 1) cn n inv))))
+
+  ;; Replay one degenerate batch step by step (rho-replay on the fixnum path).
+  (def- fast-replay ((y i64) (x i64) (left i64) (fuel i64) (f Fast)) -> Split
+    (if (or (fx<= left 0) (fx<= fuel 0)) (make-split 0 fuel)
+      (let* ((n (fast-n f)) (z (rho-sq y (fast-cn f) n (fast-inv f))) (d (gcd-fx (fx- x z) n)) (rem (fx- fuel 1)))
+        (cond ((fx= d n) (make-split 0 rem)) ((fx> d 1) (make-split d rem))
+          (t (fast-replay z x (fx- left 1) rem f))))))
+
+  ;; Starts the next group of batches of the current block, or the next block, reusing the attempt's group record st;
+  ;; lane 12 keeps the budget at the start of the group.
+  (def- fast-batches ((x i64) (y i64) (span i64) (left i64) (fuel i64) (f Fast) (st !i64-vec)) -> Split
+    (cond ((fx<= fuel 0) (make-split 0 fuel))
+      ((fx= left 0) (fast-block y (fx* span 2) fuel f st))
+      (t (fast-group x y (fast-one f) span left fuel 0 (i64-vec-set st 12 fuel) f))))
+
+  ;; Runs up to four batches (sized and charged exactly as rho-batches) with one cumulative difference product;
+  ;; lanes 3j, 3j+1 and 3j+2 record batch j's start, the product through it and its length. One gcd then tests the
+  ;; group: a unit product means every batch's gcd is 1.
+  (def- fast-group ((x i64) (y i64) (q i64) (span i64) (left i64) (fuel i64) (j i64) (st !i64-vec) (f Fast)) -> Split
+    (if (or (fx= j 4) (fx<= fuel 0) (fx= left 0))
+      (let ((g (gcd-fx q (fast-n f))) (fuel0 (i64-vec-ref st 12)))
+        (if (fx= g 1) (fast-batches x y span left fuel f st) (resolve-group x st 0 j fuel0 g f)))
+      (let* ((m (if (fx< left 64) left 64)) (k (if (fx< fuel m) fuel m)) (b (fx* 3 j))
+             (w (fast-product y x q k (fast-cn f) (fast-n f) (fast-inv f))) (p (walk-q w)))
+        (fast-group x (walk-y w) p span (fx- left k) (fx- fuel k) (fx+ j 1)
+          (i64-vec-set (i64-vec-set (i64-vec-set st b y) (fx+ b 1) p) (fx+ b 2) k) f))))
+
+  ;; Finds the first batch whose product shares a factor with n. Earlier products are units modulo n, so its gcd
+  ;; equals that of its own batch product (the last batch's is g), and the batch-by-batch decision is reproduced.
+  (def- resolve-group ((x i64) (st i64-vec) (i i64) (j i64) (fuel i64) (g i64) (f Fast)) -> Split
+    (let* ((b (fx* 3 i)) (k (i64-vec-ref st (fx+ b 2))) (rem (fx- fuel k)) (n (fast-n f))
+           (d (if (fx= (fx+ i 1) j) g (gcd-fx (i64-vec-ref st (fx+ b 1)) n))))
+      (cond ((fx= d n) (fast-replay (i64-vec-ref st b) x k rem f)) ((fx> d 1) (make-split d rem))
+        (t (resolve-group x st (fx+ i 1) j rem g f)))))
+
+  ;; A Brent block on the fixnum path (rho-block with Montgomery residues); st is the attempt's group record.
+  (def- fast-block ((y i64) (span i64) (fuel i64) (f Fast) (st !i64-vec)) -> Split
+    (if (fx>= span fuel) (make-split 0 fuel)
+      (fast-batches y (fast-walk y span (fast-cn f) (fast-n f) (fast-inv f)) span span (fx- fuel span) f st)))
+
+  ;; Seeds the fixnum path from the Montgomery forms of y0 and c, both below n, with one group record per attempt
+  ;; (lanes below 3j are always rewritten before a group reads them).
+  (def- fast-attempt ((n i64) (y i64) (c i64) (one i64) (fuel i64)) -> Split
+    (fast-block y 1 fuel (make-fast (fx- c n) n (neg-inv60 n) one) (i64-vec-make 13 0)))
+
+  ;; Use a deterministic sequence of polynomials, never an ambient RNG. Odd n < 2^58 takes the fixnum Montgomery
+  ;; path; every other modulus takes the exact path. Both report the same divisor and budget.
   (def- rho-attempt ((n int) (seed int) (fuel int)) -> Split
-    (let* ((radix 536870912) (nr (mod n radix))
-           (inv (if (< n 288230376151711744) (- radix (inverse-or-zero nr radix)) 0))
-           (one (if (= inv 0) 1 (mod 288230376151711744 n)))
-           (y (mod (* (+ seed 1) one) n)) (c (mod (* (+ (* 2 seed) 1) one) n)))
-      (rho-block y c n inv one 1 fuel)))
+    (if (and (< n 288230376151711744) (= (mod n 2) 1))
+      (let* ((one (mod 1152921504606846976 n)) (y (mod (* (+ seed 1) one) n)) (c (mod (* (+ (* 2 seed) 1) one) n)))
+        (if (and (fixnump n) (fixnump y) (fixnump c) (fixnump one) (fixnump fuel))
+          (fast-attempt n y c one fuel)
+          (rho-block (mod (+ seed 1) n) (mod (+ (* 2 seed) 1) n) n 1 fuel)))
+      (rho-block (mod (+ seed 1) n) (mod (+ (* 2 seed) 1) n) n 1 fuel)))
 
   ;; Try one reproducible Brent polynomial with the given positive search budget.
   ;; None means no proper divisor was found; it is not a primality decision.
