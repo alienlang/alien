@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 124 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 126 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_target_x64_sysv_p/1, xa_air_rt_target_a64_hw_aead_p/1, xa_air_rt_target_x64_sysv_bmi2_p/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_standalone_jit_alts/0, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest_arch_td_p/2, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
+-export([xa_air_rt_variadic_rt_p/1, xa_air_rt_reg_entry_aliases/3, xa_air_rt_reg_entry_names/3, xa_air_rt_build_fn_lbl_loop/2, xa_air_rt_core_fn_lbl_map/0, xa_air_rt_full_data_forms/0, xa_air_rt_full_data_forms_pal/1, xa_air_rt_full_merged_forms/0, xa_air_rt_add_tramp_lbls/1, xa_air_rt_target_x64_sysv_p/1, xa_air_rt_target_a64_hw_aead_p/1, xa_air_rt_target_x64_sysv_bmi2_p/1, xa_air_rt_full_merged_forms_for/1, xa_air_rt_full_mod/1, xa_air_rt_full_mod_and_lbl_map/1, xa_air_rt_hdr_lbl_loop/2, xa_air_rt_full_fn_lbl_map/0, xa_air_rt_bclo_add_specs/2, xa_air_rt_bclo_table/0, xa_air_rt_simd_fact/1, xa_air_rt_new_bclo_p/3, xa_air_rt_add_bclo/4, xa_air_rt_resolve_clo_lbl/1, xa_air_rt_push_vec_elems/4, xa_air_rt_air_tag_sym_p/1, xa_air_rt_scan_list_bclos/5, xa_air_rt_scan_sexp_bclos/4, xa_air_rt_collect_insts_bclos/6, xa_air_rt_collect_blks_bclos/6, xa_air_rt_collect_fns_bclos/4, xa_air_rt_collect_bclo_refs/2, xa_air_rt_trap_label/1, xa_air_rt_shake_add_clo_ref/2, xa_air_rt_shake_fn_refs_inst/2, xa_air_rt_shake_fn_refs_term/2, xa_air_rt_shake_scan_insts/4, xa_air_rt_shake_scan_blks/4, xa_air_rt_shake_scan_mod_fns/2, xa_air_rt_shake_collect_entry_names/3, xa_air_rt_shake_reg_attr_aliases/3, xa_air_rt_shake_build_rt_maps/4, xa_air_rt_shake_worklist/4, xa_air_rt_shake_filter_fns/3, xa_air_rt_shake_mod/3, xa_air_rt_raw_push_list/2, xa_air_rt_raw_push_let_inits/2, xa_air_rt_raw_scan_body/4, xa_air_rt_raw_build_maps_and_lbls/6, xa_air_rt_raw_build_maps/5, xa_air_rt_raw_worklist/6, xa_air_rt_raw_filter_forms/3, xa_air_rt_static_target_p/1, xa_air_rt_pal_data_label_set/2, xa_air_rt_pal_ffi_str_p/1, xa_air_rt_pal_nonffi_label_set/2, xa_air_rt_drop_pal_data/4, xa_air_rt_shake_core_roots/0, xa_air_rt_standalone_jit_alts/0, xa_air_rt_standalone_jit_aliases/3, xa_air_rt_shaken_raw_from_refs_opts/5, xa_air_rt_shaken_mod_from_refs_opts/4, xa_air_rt_full_raw_and_lbl_map_for/1, xa_air_rt_full_raw_and_lbl_map/0, xa_air_rt_rform_names_map/2, xa_air_rt_fn_bclo_list/2, xa_air_rt_fns_bclo_lists/3, xa_air_rt_merge_bclo_list/3, xa_air_rt_merge_fn_bclo_lists/3, xa_air_rt_bclo_refs_from_fn_lists/4, xa_air_rt_shaken_mod_and_lbl_map_opts/4, xa_air_rt_shaken_mod_and_lbl_map/3, xa_air_rt_shaken_mod/3, xa_air_rt_jit_syms_dedup/3, xa_air_rt_emit_tail_guard_x64_onto/1, xa_air_rt_raw_fd_ptr_sym_p/1, xa_air_rt_jit_skip_key_p/1, xa_air_rt_jit_filter_keys/2, xa_air_rt_jit_syms_from/1, xa_air_rt_jit_syms/0, xa_air_rt_jit_ref_p/1, xa_air_rt_any_jit_ref_p/1, xa_air_rt_jit_fn_name_p/1, xa_air_rt_any_jit_fn_p/1, xa_air_rt_mod_uses_jit_p/1, xa_air_rt_filter_defined_syms/3, xa_air_rt_fn_names_map/2, xa_air_rt_fn_subset_p/2, xa_air_rt_m4b_pad_pair_p/2, xa_air_rt_m4b_unwind_pads/2, xa_air_rt_m4b_after_label/2, xa_air_rt_m4b_pad_reloads_p/4, xa_air_rt_m4b_stale_pads/3, xa_air_rt_m4b_str_in_p/2, xa_air_rt_m4b_selftest/0, xa_air_rt_jit_raw_leaks/2, xa_air_rt_jit_raw_leak_p/1, xa_air_rt_check_gc_nogc_slots/3, xa_air_rt_find_fn/2, xa_air_rt_valtbl_has_val_p/2, xa_air_rt_insts_call_p/4, xa_air_rt_blks_call_p/4, xa_air_rt_fn_calls_p/2, xa_air_rt_blks_ret_op/3, xa_air_rt_fn_ret_op/1, xa_air_rt_selftest_arch_td_p/2, xa_air_rt_selftest/0, xa_air_rt_index_routine_groups/4, xa_air_rt_emit_routine_groups/3, xa_air_rt_merge_routine_groups_indexed/1, xa_air_rt_shaken_raw_from_refs/3, xa_air_rt_raw_worklist_indexed/7, xa_air_rt_raw_live_data/3, xa_air_rt_live_data_forms/4, xa_air_rt_static_data_items/4, xa_air_rt_live_data_items/4, xa_air_rt_bclo_refs_from_lists/2, xa_air_rt_named_forms/1, xa_air_rt_index_forms_by_name/2, xa_air_rt_names_to_forms/3]).
 
 %% Identifies runtime builtins using the variadic ABI (arity = -1) in the function-label table.
 xa_air_rt_variadic_rt_p(Nm) ->
@@ -2164,7 +2164,8 @@ xa_air_rt_jit_filter_keys(Xs, Acc) ->
             )
     end.
 
-%% Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
+%% Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures);
+%% every source passes the skip filter, so no hand-assembled leaf or RW global in a raw-memory namespace is exported.
 xa_air_rt_jit_syms_from(Lmap) ->
     Bclo = xa_air_rt_bclo_table(),
     Tramps = [
@@ -2503,7 +2504,8 @@ xa_air_rt_m4b_str_in_p(S, Xs) ->
     end.
 
 %% Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, pre-shaken vs post-shaken soundness,
-%% and that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call.
+%% that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call, that the JIT
+%% symbol list exports no raw-memory, --lib or PAL symbol, and that the BMI2 probe matches its ALIEN_NO_BMI2 key.
 xa_air_rt_m4b_selftest() ->
     MX64 = xa_air_rt_full_mod("x86-64"),
     MA64 = xa_air_rt_full_mod("aarch64"),
@@ -2570,9 +2572,71 @@ xa_air_rt_m4b_selftest() ->
             false -> al_cons(("m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: " ++ al_str(Stale)), E3)
         end
     end,
-    case (E4 =:= nil orelse E4 =:= []) of
+    Leaks = xa_air_rt_jit_raw_leaks(xa_air_rt_jit_syms_from(Lmap), nil),
+    E5a = case (Leaks =:= nil orelse Leaks =:= []) of
+        true -> E4;
+        false -> al_cons(("rt_jit_symtab exports raw-memory/--lib/PAL symbols: " ++ al_str(Leaks)), E4)
+    end,
+    Probe = [
+        "rt_b_sys_fd_pread_ptr",
+        "rt_clo_sys_fd_writev_ptr",
+        "rt_clo_pal_mmap",
+        "rt_fbip_lib_init",
+        "rt_w1x_ffi_peek",
+        "rt_b_sys_fd_read",
+        "rt_w1s_mmap_anon",
+        "rt_calibrate_ptr"
+    ],
+    Plk = xa_air_rt_jit_raw_leaks(Probe, nil),
+    E5 = case (Plk =:= [
+        "rt_b_sys_fd_pread_ptr",
+        "rt_clo_sys_fd_writev_ptr",
+        "rt_clo_pal_mmap",
+        "rt_fbip_lib_init",
+        "rt_w1x_ffi_peek"
+    ]) of
+        true -> E5a;
+        false -> al_cons(("xa-air-rt-jit-raw-leaks misses Phase 23 raw-symbol shapes: " ++ al_str(Plk)), E5a)
+    end,
+    Bkey = xa_rt_bmi2_probe_key(xa_rt_ffi_bmi2_x64_ir(), 0, nil, 0),
+    E6 = case (Bkey =:= "ALIEN_NO_BMI2=") of
+        true -> E5;
+        false -> al_cons(("rt_ffi_bmi2_probe env key is not ALIEN_NO_BMI2=: " ++ al_str(Bkey)), E5)
+    end,
+    case (E6 =:= nil orelse E6 =:= []) of
         true -> [true, "xa-air-rt-m4b-selftest", xa_list_len(xa_air_mod_funcs(MX64))];
-        false -> [nil, "xa-air-rt-m4b-selftest", lists:reverse(E4)]
+        false -> [nil, "xa-air-rt-m4b-selftest", lists:reverse(E6)]
+    end.
+
+%% JIT-exported names (in order) that `xa-air-rt-jit-raw-leak-p` flags; nil when `rt_jit_symtab` is clean.
+xa_air_rt_jit_raw_leaks(Xs, Acc) ->
+    case (Xs =:= nil orelse Xs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            S = al_car(Xs),
+            xa_air_rt_jit_raw_leaks(
+                al_cdr(Xs),
+                case al_truthy(xa_air_rt_jit_raw_leak_p(S)) of
+                    true -> al_cons(S, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Whether JIT-exported name `s` reaches raw-memory, --lib or PAL code: a skip-listed name, any name containing the
+%% `_ffi_`, `_pal_` or `_lib_` marker (escaped namespaces such as `rt_fbip_ffi_*` or `rt_clo_pal_*` carry them too), or
+%% any raw-pointer FD routine or closure `rt_{b,clo}_sys_fd_*_ptr` (the Phase 23 opus_r16 jit_symtab scan's pattern).
+xa_air_rt_jit_raw_leak_p(S) ->
+    case xa_air_rt_jit_skip_key_p(S) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            (is_list(S) andalso
+                ((string_find(S, "_ffi_", 0) >= 0) orelse
+                    (string_find(S, "_pal_", 0) >= 0) orelse
+                    (string_find(S, "_lib_", 0) >= 0) orelse
+                    (((string_find(S, "rt_b_sys_fd_", 0) =:= 0) orelse (string_find(S, "rt_clo_sys_fd_", 0) =:= 0)) andalso
+                        (al_len(S) >= 4) andalso
+                        (al_sub(S, al_wrap((al_len(S) - 4)), al_len(S)) =:= "_ptr"))))
     end.
 
 %% Asserts that every GC/allocator routine carries noguard and never declares a GC-traced val SSA slot.

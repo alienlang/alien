@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 169 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 208 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2648,8 +2648,9 @@ function xaeModAcConsume(k, acc) {
 }
 
 /**
- * Tallies legitimate module-qualified defs, macros, structs, ADTs, and type aliases emitted by module flattening
- * so post-macro enforcement blocks forged `/` declarations.
+ * Tallies legitimate module-qualified defs, macros, structs, ADTs, type aliases, traits (`trt:<name>`) and impls
+ * (`imp:<module>`, one per impl block a module writes, which flattening wraps in `__xa_mod_top`) emitted by module
+ * flattening so post-macro enforcement blocks forged `/` declarations.
  */
 /** @param {readonly unknown[]} forms @param {XaeStrIntMap} acc @returns {XaeStrIntMap} */
 function xaeModBuildAuthcounts(forms, acc) {
@@ -2659,7 +2660,9 @@ function xaeModBuildAuthcounts(forms, acc) {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)) && pairp(tail(f)))) {
       const hn = stringDowncase(al_str(head(f)));
-      if (((al_equal(hn, "def") ||
+      if ((al_equal(hn, "trait") || al_equal(hn, "impl") || al_equal(hn, "__xa_mod_top"))) {
+        return xaeModBuildAuthcounts(tail(forms), xaeModAcDecl(xaeUnwrapModTop(f), acc));
+      } else if (((al_equal(hn, "def") ||
           al_equal(hn, "defun") ||
           al_equal(hn, "def-") ||
           al_equal(hn, "defun-local")) &&
@@ -2686,7 +2689,12 @@ function xaeModBuildAuthcounts(forms, acc) {
   }
 }
 
-/** Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions). */
+/**
+ * Rejects definitions emitted inside `__xa_mod_top` whose names contain `/` (forged cross-module definitions): the
+ * definition or type name, the variant and field names a declaration derives definitions from
+ * (`xae-mod-chk-mtop-members`) and an `extern-c` binding. Module flattening wraps a module's own trait and impl
+ * declarations, so those are authorized by `xae-mod-decl-auth` instead.
+ */
 /** @returns {boolean} */
 function xaeModChkMtopInnerDef(inner) {
   if ((pairp(inner) && symbolp(head(inner)) && pairp(tail(inner)))) {
@@ -2704,8 +2712,10 @@ function xaeModChkMtopInnerDef(inner) {
       if (((!(nm0 === null)) && (stringFind(stringDowncase(al_str(nm0)), "/", 0n) >= 0n))) {
         return xaeRaise(("Module error: identifier cannot contain '/': " + al_str(nm0)));
       } else {
-        return true;
+        return xaeModChkMtopMembers(hn, inner);
       }
+    } else if (al_equal(hn, "extern-c")) {
+      return xaeModChkNamesOwn(xaeModDeclNames(hn, inner), null);
     } else {
       return true;
     }
@@ -2715,26 +2725,132 @@ function xaeModChkMtopInnerDef(inner) {
 }
 
 /**
- * Module that wrote one surface `(trait ...)` or `(impl ...)` block, read from the names module flattening
- * qualified: a trait declares itself under its module, and an impl defines its methods under the module that
- * wrote it, whichever module declared the trait. A top-level declaration is owned by no module.
+ * The `xae-mod-chk-decl-members` check of a macro-generated declaration `f` (head `hn`, unqualified type) over the
+ * member names that are names under every struct reading (`xae-mod-gen-sure-fields`; xa-mod-chk-mtop-members).
  */
-function xaeModDeclOwn(f) {
-  const hn = stringDowncase(al_str(head(f)));
-  if (al_equal(hn, "trait")) {
-    const hdr = (pairp(tail(f)) ? head(tail(f)) : null);
-    if ((pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null)))) {
-      return xaeNameMod(stringDowncase(al_str(head(hdr))));
-    } else {
-      return null;
-    }
+/** @param {string} hn @returns {boolean} */
+function xaeModChkMtopMembers(hn, f) {
+  if (al_equal(hn, "data")) {
+    return xaeModChkVariantMembers(tail(tail(f)), "");
+  } else if ((al_equal(hn, "struct") || al_equal(hn, "defstruct"))) {
+    return xaeModChkNoSlashNames(xaeModGenSureFields(tail(tail(f))));
   } else {
-    const d = ((al_truthy(xaeImplParFormP(tail(f))) && pairp(tail(tail(tail(f))))) ? nth(3n, f) : ((pairp(tail(f)) && pairp(tail(tail(f)))) ? nth(2n, f) : null));
-    if ((pairp(d) && pairp(tail(d)) && symbolp(head(tail(d))) && (!(head(tail(d)) === null)))) {
-      return xaeNameMod(stringDowncase(al_str(head(tail(d)))));
-    } else {
-      return null;
-    }
+    return true;
+  }
+}
+
+/**
+ * The lowercase names declaration `f` (head `hn`) binds globally, in order (xa-mod-decl-names): a trait's name (`""`
+ * when its header is malformed) and then its members, an impl's methods, or an `extern-c` binding.
+ */
+/** @param {string} hn @returns {readonly string[]} */
+function xaeModDeclNames(hn, f) {
+  const a1 = (pairp(tail(f)) ? head(tail(f)) : null);
+  if (al_equal(hn, "trait")) {
+    return cons(
+      (
+        (pairp(a1) && symbolp(head(a1)) && (!(head(a1) === null)))
+          ? stringDowncase(al_str(head(a1)))
+          : ""
+      ),
+      reverse(xaeModTraitMembers((pairp(tail(f)) ? tail(tail(f)) : null), null))
+    );
+  } else if (al_equal(hn, "impl")) {
+    return reverse(xaeModImplMembers(tail(f), null));
+  } else if ((symbolp(a1) && (!(a1 === null)))) {
+    return [stringDowncase(al_str(a1))];
+  } else {
+    return null;
+  }
+}
+
+/**
+ * The lowercase member names trait body `ms` binds, onto `acc` (reversed): each required method `(m ...)`, default
+ * method (`xae-impl-def-head-p`, as module flattening reads it) and associated type `(:type Name ...)`; the `:super`
+ * clause names other traits and is skipped (xa-mod-trait-members).
+ */
+/** @param {readonly string[]} acc @returns {readonly string[]} */
+function xaeModTraitMembers(ms, acc) {
+  if ((!pairp(ms))) {
+    return acc;
+  } else if ((al_truthy(xaeSuperKwP(head(ms))) && pairp(tail(ms)))) {
+    return xaeModTraitMembers(tail(tail(ms)), acc);
+  } else {
+    const m = head(ms);
+    const s = ((!pairp(m)) ? null : ((al_truthy(xaeT15AssocFormP(m)) || al_truthy(xaeImplDefHeadP(head(m)))) ? (pairp(tail(m)) ? head(tail(m)) : null) : head(m)));
+    return xaeModTraitMembers(tail(ms), ((symbolp(s) && (!(s === null))) ? cons(stringDowncase(al_str(s)), acc) : acc));
+  }
+}
+
+/**
+ * The lowercase names of the method definitions among impl entries `xs`, onto `acc` (reversed); the first one's module
+ * owns the impl (xa-mod-impl-members).
+ */
+/** @param {readonly string[]} acc @returns {readonly string[]} */
+function xaeModImplMembers(xs, acc) {
+  if ((!pairp(xs))) {
+    return acc;
+  } else {
+    const x = head(xs);
+    return xaeModImplMembers(tail(xs), (
+      (pairp(x) &&
+        al_truthy(xaeImplDefHeadP(head(x))) &&
+        pairp(tail(x)) &&
+        symbolp(head(tail(x))) &&
+        (!(head(tail(x)) === null)))
+        ? cons(stringDowncase(al_str(head(tail(x)))), acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * Rejects the first of `names` (lowercase binder names) that is no member of module `own`: a name carrying `/` must be
+ * `own/<member>`, so nil `own` admits `/`-free names only (xa-mod-chk-names-own).
+ */
+/** @returns {boolean} */
+function xaeModChkNamesOwn(names, own) {
+  if ((!pairp(names))) {
+    return true;
+  } else if (((stringFind(head(names), "/", 0n) >= 0n) &&
+    ((own === null) || (!(al_equal(xaeNameMod(head(names)), own)))))) {
+    return xaeRaise(("Module error: identifier cannot contain '/': " + head(names)));
+  } else {
+    return xaeModChkNamesOwn(tail(names), own);
+  }
+}
+
+/** Counts one module-flattened trait (`trt:<name>`) or impl (`imp:<module>`) form `f` into `acc`. */
+/** @param {XaeStrIntMap} acc @returns {XaeStrIntMap} */
+function xaeModAcDecl(f, acc) {
+  const hn = xaeModGenHead(f);
+  const names = ((al_equal(hn, "trait") || al_equal(hn, "impl")) ? xaeModDeclNames(hn, f) : null);
+  const own = (pairp(names) ? xaeNameMod(head(names)) : null);
+  if ((own === null)) {
+    return acc;
+  } else if (al_equal(hn, "trait")) {
+    return xaeModAcInc(("trt:" + head(names)), acc);
+  } else {
+    return xaeModAcInc(("imp:" + own), acc);
+  }
+}
+
+/**
+ * Authorizes trait, impl or `extern-c` form `f` (head `hn`) that module `wown` wraps (nil at top level), returning
+ * `(ok . counts)`: its names must be members of its owner (the trait's module, or the module of the impl's first
+ * method), and a module-owned one must sit in that module's own wrapper and consume the count flattening gave it; an
+ * `extern-c` binding is never module-qualified (xa-mod-enforce-loop).
+ */
+/** @param {string} hn @param {boolean} hasauth @param {XaeStrIntMap} ac */
+function xaeModDeclAuth(hn, f, wown, hasauth, ac) {
+  const names = xaeModDeclNames(hn, f);
+  const own = (((!pairp(names)) || al_equal(hn, "extern-c")) ? null : xaeNameMod(head(names)));
+  const _m = xaeModChkNamesOwn(names, own);
+  const cr = ((own === null) ? cons(true, ac) : ((!(al_equal(own, wown))) ? cons(null, ac) : ((!al_truthy(hasauth)) ? cons(true, ac) : xaeModAcConsume((al_equal(hn, "trait") ? ("trt:" + head(names)) : ("imp:" + own)), ac))));
+  if (al_truthy(head(cr))) {
+    return cr;
+  } else {
+    return xaeRaise(("Module error: identifier cannot contain '/': " + head(names)));
   }
 }
 
@@ -2798,7 +2914,568 @@ function xaeModChkPrivStk(stk, privmap, ownmod) {
   }
 }
 
-/** Enforces module privacy and authorized qualified declarations across top-level forms, unwrapping `__xa_mod_top` markers. */
+/**
+ * Generated-name collision guard (twin of the compiler's xa-mod-chk-gen-collisions). Macro output in a `__xa_mod_top`
+ * wrapper defines global names, so a same-named definition with a different form from another scope (a module, or
+ * top-level code) would silently rebind the first scope's calls; such a pair is rejected. Tracked: every `/`-free
+ * `def`/`def-`/`defun`/`defun-local` name and every helper a `/`-free `struct`/`defstruct`/`data` declaration
+ * generates. One scope may repeat a name (last wins) until a second scope binds it; from then on every definition of
+ * it, from any scope, must be equivalent. Every declaration's member names are checked for a forged `/` too
+ * (`xae-mod-chk-decl-members`).
+ */
+/** @param {readonly unknown[]} forms @param {ReadonlyMap<string, unknown>} seen @returns {boolean} */
+function xaeModChkGenCollisions(forms, seen) {
+  const units = xaeModGenUnits(xaeModGenOwnAll(null, forms, null), null);
+  return xaeModGenScan(units, units, seen, null, xaeModGenDecls(forms, new Map()));
+}
+
+/** Prepends `(own . x)` for every form x of `xs` (in order) onto `rest`. */
+/** @param {unknown} xs @param {readonly unknown[]} rest @returns {readonly unknown[]} */
+function xaeModGenOwnAll(own, xs, rest) {
+  return append(xaeModGenOwnRev(own, xs, null), rest);
+}
+
+/** `(own . x)` for each form x of `xs`, preserving order. */
+/** @param {unknown} xs @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaeModGenOwnRev(own, xs, acc) {
+  if (pairp(xs)) {
+    return xaeModGenOwnRev(own, tail(xs), cons(cons(own, head(xs)), acc));
+  } else {
+    return reverse(acc);
+  }
+}
+
+/** Lowercase head of a top-level form with at least one argument, or "". */
+/** @returns {string} */
+function xaeModGenHead(f) {
+  if ((pairp(f) && symbolp(head(f)) && (!(head(f) === null)) && pairp(tail(f)))) {
+    return stringDowncase(al_str(head(f)));
+  } else {
+    return "";
+  }
+}
+
+/** Whether `hn` is a definition head (`def`, `def-`, `defun`, `defun-local`). */
+/** @param {string} hn @returns {boolean} */
+function xaeModGenDefHeadP(hn) {
+  return (
+    al_equal(hn, "def") ||
+    (al_equal(hn, "def-") || (al_equal(hn, "defun") || al_equal(hn, "defun-local")))
+  );
+}
+
+/** Whether `hn` is a struct/data declaration head (`struct`, `defstruct`, `data`). */
+/** @param {string} hn @returns {boolean} */
+function xaeModGenDeclHeadP(hn) {
+  return (al_equal(hn, "struct") || (al_equal(hn, "defstruct") || al_equal(hn, "data")));
+}
+
+/**
+ * The `(own . form)` units of the work list `stk`, in order: a `progn` body is spliced under its owner and the form of
+ * a `(__xa_mod_top mod form)` wrapper belongs to module `mod` (nil owns top-level code).
+ */
+/** @param {readonly unknown[]} stk @param {readonly unknown[]} acc @returns {readonly unknown[]} */
+function xaeModGenUnits(stk, acc) {
+  if ((stk === null)) {
+    return reverse(acc);
+  } else {
+    const u = head(stk);
+    const f = tail(u);
+    const hn = xaeModGenHead(f);
+    if ((al_equal(hn, "__xa_mod_top") && pairp(tail(tail(f))))) {
+      return xaeModGenUnits(cons(cons(head(tail(f)), nth(2n, f)), tail(stk)), acc);
+    } else if ((al_equal(hn, "progn") && al_truthy(xaeProperListP(f)))) {
+      return xaeModGenUnits(xaeModGenOwnAll(head(u), tail(f), tail(stk)), acc);
+    } else {
+      return xaeModGenUnits(tail(stk), cons(u, acc));
+    }
+  }
+}
+
+/** Lowercase header name of a definition or type declaration `f`, or "" when it has none. */
+/** @returns {string} */
+function xaeModGenHdrStr(f) {
+  const nm0 = xaeDefHdrName(head(tail(f)));
+  if ((nm0 === null)) {
+    return "";
+  } else {
+    return stringDowncase(al_str(nm0));
+  }
+}
+
+/**
+ * Folds the guard over `rest`, a suffix of `units`; `seen` and `pins` as in `xae-mod-gen-note`, `decls` the declared
+ * types of `xae-mod-gen-decls`.
+ */
+/** @param {readonly unknown[]} rest @param {readonly unknown[]} units @param {ReadonlyMap<string, unknown>} seen @returns {boolean} */
+function xaeModGenScan(rest, units, seen, pins, decls) {
+  if ((rest === null)) {
+    return true;
+  } else {
+    const own = head(head(rest));
+    const f = tail(head(rest));
+    const hn = xaeModGenHead(f);
+    const r = (al_truthy(xaeModGenDefHeadP(hn)) ? (() => {
+      const nm = xaeModGenHdrStr(f);
+      if ((al_equal(nm, "") || (stringFind(nm, "/", 0n) >= 0n))) {
+        return cons(seen, pins);
+      } else {
+        return xaeModGenNote(nm, own, cons(((al_equal(hn, "def") || al_equal(hn, "defun")) ? sym("def") : sym("def-")), tail(f)), units, seen, pins, decls);
+      }
+    })() : (al_truthy(xaeModGenDeclHeadP(hn)) ? (() => {
+      const _m = xaeModChkDeclMembers(hn, f, decls);
+      return xaeModGenNoteAll(xaeModGenDeclNames(hn, f, decls), own, [sym("__xa_gen_decl"), cons((al_equal(hn, "data") ? sym("data") : sym("struct")), tail(f))], units, seen, pins, decls);
+    })() : cons(seen, pins)));
+    return xaeModGenScan(tail(rest), units, head(r), tail(r), decls);
+  }
+}
+
+/** `xae-mod-gen-note` for each of `names` with one shared `form`; returns `(seen . pins)`. */
+/** @param {readonly unknown[]} units @param {ReadonlyMap<string, unknown>} seen */
+function xaeModGenNoteAll(names, own, form, units, seen, pins, decls) {
+  if ((names === null)) {
+    return cons(seen, pins);
+  } else {
+    const r = xaeModGenNote(head(names), own, form, units, seen, pins, decls);
+    return xaeModGenNoteAll(tail(names), own, form, units, head(r), tail(r), decls);
+  }
+}
+
+/**
+ * Records definition `form` of global name `nm` from scope `own` (a module name, nil for top-level code); returns
+ * `(seen . pins)`. `seen` maps a name to `(first-own shared other-own form)`: while one scope owns the name it may
+ * redefine it (last wins); an equivalent definition from another scope makes the name shared, and from then on every
+ * definition from any scope must stay equivalent. Anything else raises, naming a scope other than `own`. `pins` is nil
+ * until a comparison first needs `(list (xae-mod-gen-pins units (map) decls))` (xa-mod-gen-note).
+ */
+/** @param {string} nm @param {readonly unknown[]} units @param {ReadonlyMap<string, unknown>} seen */
+function xaeModGenNote(nm, own, form, units, seen, pins, decls) {
+  if ((!seen.has(nm))) {
+    return cons(mapPut(seen, nm, [own, null, null, form]), pins);
+  } else if (((nth(1n, (seen.get(nm) ?? null)) === null) && al_equal(own, nth(0n, (seen.get(nm) ?? null))))) {
+    return cons(mapPut(seen, nm, [own, null, null, form]), pins);
+  } else {
+    const e = (seen.get(nm) ?? null);
+    const pins1 = (
+      ((!(pins === null)) || al_equal(nth(3n, e), form))
+        ? pins
+        : [xaeModGenPins(units, new Map(), decls)]
+    );
+    if (al_truthy(xaeModGenSameP(nth(3n, e), form, head(pins1)))) {
+      return cons((al_truthy(nth(1n, e)) ? seen : mapPut(seen, nm, [nth(0n, e), true, own, nth(3n, e)])), pins1);
+    } else {
+      return xaeRaise(("Module error: generated definition `" + nm + "` in " + xaeModGenScope(own) + " conflicts with the one in " + xaeModGenScope(((al_truthy(nth(1n, e)) && al_equal(own, nth(0n, e))) ? nth(2n, e) : nth(0n, e))) + " (macro-generated definition names are global; give each expansion a distinct name)"));
+    }
+  }
+}
+
+/** Diagnostic name of a definition scope: `module NAME`, or `top-level code` for nil. */
+/** @returns {string} */
+function xaeModGenScope(own) {
+  if ((own === null)) {
+    return "top-level code";
+  } else {
+    return ("module " + al_str(own));
+  }
+}
+
+/**
+ * The global helper names (lowercase) a `/`-free struct/defstruct (`hn`) or data declaration `f` generates; nil for a
+ * qualified or unnamed one; `decls` as in `xae-mod-gen-sfields` (xa-mod-gen-decl-names).
+ */
+/** @param {string} hn @returns {readonly string[]} */
+function xaeModGenDeclNames(hn, f, decls) {
+  const nm = xaeModGenHdrStr(f);
+  if ((al_equal(nm, "") || (stringFind(nm, "/", 0n) >= 0n))) {
+    return null;
+  } else if (al_equal(hn, "data")) {
+    return xaeModGenVariantNames(tail(tail(f)), [(nm + "-p")]);
+  } else {
+    return xaeMresFieldNames(nm, xaeModGenSfields(head(tail(f)), tail(tail(f)), decls), [("make-" + nm), (nm + "-p")]);
+  }
+}
+
+/**
+ * Field specs of struct specs `r2` (header `hdr`), read as `xae-defstruct-raw-fields` does: a lone list spec `(a X)`
+ * is the typed field `a` when X is surely a type (`xae-mod-gen-sure-type-p`, with the declared types `decls`);
+ * otherwise it may be the old-syntax field list `a X ...`, decided later against the type table, whose names include
+ * the typed reading's, so its elements are returned (xa-mod-gen-sfields, which also takes an inline refinement).
+ */
+function xaeModGenSfields(hdr, r2, decls) {
+  const f0 = ((pairp(r2) && (tail(r2) === null)) ? head(r2) : null);
+  if ((!pairp(f0))) {
+    return r2;
+  } else if ((symbolp(head(f0)) &&
+    pairp(tail(f0)) &&
+    (tail(tail(f0)) === null) &&
+    al_truthy(xaeModGenSureTypeP(head(tail(f0)), hdr, decls)))) {
+    return r2;
+  } else {
+    return f0;
+  }
+}
+
+/**
+ * Whether field type `x` is a type to the struct reader whatever else the program declares: a type application
+ * `(C ...)`, a `/`-qualified name, a `!` name (a unique container), a builtin type both readers take bare
+ * (`xae-mod-gen-builtin-type-p`), a declared type of `decls` or one of header `hdr`'s type parameters
+ * (xa-mod-gen-sure-type-p).
+ */
+/** @returns {boolean} */
+function xaeModGenSureTypeP(x, hdr, decls) {
+  if (pairp(x)) {
+    return (symbolp(head(x)) ? ((!(head(x) === null)) ? xaeProperListP(x) : null) : null);
+  } else if ((symbolp(x) && (!(x === null)))) {
+    const s = stringDowncase(al_str(x));
+    return (
+      (stringFind(s, "/", 0n) >= 0n)
+        ? true
+        : (
+          ((al_len(s) > 1n) && (al_at(s, 0n) === 33n))
+            ? true
+            : al_or(
+              xaeModGenBuiltinTypeP(x, s),
+              () => (decls.has(s) ? true : (pairp(hdr) ? xaeModGenSymInP(s, tail(hdr)) : null))
+            )
+        )
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Builtin type names (`s`, lowercase of symbol `x`) both struct readers take as a bare field type: the known type names
+ * but the keywords and non-type spellings the compiler's reader refuses (xa-mod-gen-builtin-type-p).
+ */
+/** @param {string} s @returns {boolean} */
+function xaeModGenBuiltinTypeP(x, s) {
+  return (
+    al_truthy(xaeKnownTypeSymP(x))
+      ? al_bool((!(al_equal(s, "values") ||
+        al_equal(s, "struct") ||
+        al_equal(s, "data") ||
+        al_equal(s, "type") ||
+        al_equal(s, "module") ||
+        al_equal(s, "import") ||
+        al_equal(s, "t") ||
+        al_equal(s, "nil") ||
+        al_equal(s, "_") ||
+        al_equal(s, "?") ||
+        al_equal(s, "tuple"))))
+      : null
+  );
+}
+
+/**
+ * The lowercase names (a set) of the struct, defstruct, data and type declarations written directly at top level or as
+ * the form of a `(__xa_mod_top mod form)` wrapper, all registered by the prescan before any struct is read; the
+ * compiler's reader leaves a `progn` body's declarations unknown, so neither tool counts them (xa-mod-gen-decls).
+ */
+/** @param {readonly unknown[]} forms @param {ReadonlyMap<string, unknown>} acc @returns {ReadonlyMap<string, unknown>} */
+function xaeModGenDecls(forms, acc) {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f0 = head(forms);
+    const f = (
+      (al_equal(xaeModGenHead(f0), "__xa_mod_top") &&
+        pairp(tail(tail(f0))) &&
+        (tail(tail(tail(f0))) === null))
+        ? nth(2n, f0)
+        : f0
+    );
+    const hn = xaeModGenHead(f);
+    const hdr = (al_equal(hn, "") ? null : head(tail(f)));
+    const ok = (al_equal(hn, "type") ? al_bool((xaeProperListLenLoop(f, 0n) === 3n)) : (al_truthy(xaeModGenDeclHeadP(hn)) ? (symbolp(hdr) || (pairp(hdr) && al_bool((xaeProperListLenLoop(tail(hdr), 0n) > 0n)))) : null));
+    const nm = (al_truthy(ok) ? xaeModGenHdrStr(f) : "");
+    return xaeModGenDecls(tail(forms), (al_equal(nm, "") ? acc : mapPut(acc, nm, true)));
+  }
+}
+
+/**
+ * Rejects a forged `/` in a member name of struct/defstruct/data declaration `f` (head `hn`): every struct field (read
+ * with `decls`) and variant field must be `/`-free under any type name, and every variant too under an unqualified type;
+ * a module's own flattened `(data m/T m/V ...)` keeps each variant under its type's prefix `m/` (xa-mod-chk-decl-members).
+ */
+/** @param {string} hn @returns {boolean} */
+function xaeModChkDeclMembers(hn, f, decls) {
+  const nm = xaeModGenHdrStr(f);
+  const sl = xaeModLastSlash(nm, 0n, -1n);
+  if (al_equal(hn, "data")) {
+    return xaeModChkVariantMembers(tail(tail(f)), ((sl < 0n) ? "" : al_sub(nm, 0n, al_wrap((sl + 1n)))));
+  } else {
+    return xaeModChkNoSlashNames(xaeModGenSfields(head(tail(f)), tail(tail(f)), decls));
+  }
+}
+
+/**
+ * Checks data variants `vars` for `xae-mod-chk-decl-members`: a variant name may carry `/` only inside the prefix `pfx`
+ * of its qualified type (empty for an unqualified type), and a variant field never.
+ */
+/** @param {string} pfx @returns {boolean} */
+function xaeModChkVariantMembers(vars, pfx) {
+  if ((!pairp(vars))) {
+    return true;
+  } else {
+    const v = head(vars);
+    const vs = (pairp(v) ? head(v) : v);
+    const vn = ((symbolp(vs) && (!(vs === null))) ? stringDowncase(al_str(vs)) : "");
+    const ownP = (
+      al_bool((al_len(pfx) > 0n)) &&
+      (al_bool((al_len(vn) >= al_len(pfx))) && al_equal(al_sub(vn, 0n, al_len(pfx)), pfx))
+    );
+    const _vn = (
+      (stringFind(vn, "/", (al_truthy(ownP) ? al_len(pfx) : 0n)) >= 0n)
+        ? xaeRaise(("Module error: identifier cannot contain '/': " + al_str(vs)))
+        : true
+    );
+    const _vf = (pairp(v) ? xaeModChkNoSlashNames(tail(v)) : true);
+    return xaeModChkVariantMembers(tail(vars), pfx);
+  }
+}
+
+/** Rejects a `/` in the name of any field spec of `specs` (a bare name or `(name T ...)`). */
+/** @returns {boolean} */
+function xaeModChkNoSlashNames(specs) {
+  if ((!pairp(specs))) {
+    return true;
+  } else {
+    const fs = xaeMresFieldSym(head(specs));
+    const _ok = (
+      (symbolp(fs) && (!(fs === null)) && (stringFind(al_str(fs), "/", 0n) >= 0n))
+        ? xaeRaise(("Module error: identifier cannot contain '/': " + al_str(fs)))
+        : true
+    );
+    return xaeModChkNoSlashNames(tail(specs));
+  }
+}
+
+/**
+ * The field specs of struct specs `r2` that name a field however the reader takes a lone list spec: a lone `(a X)`
+ * gives only `a` (X is a field only when it is no type, so then it carries no `/`); every other spec list is all
+ * fields (xa-mod-gen-sure-fields).
+ */
+function xaeModGenSureFields(r2) {
+  const f0 = ((pairp(r2) && (tail(r2) === null)) ? head(r2) : null);
+  if ((!pairp(f0))) {
+    return r2;
+  } else if ((symbolp(head(f0)) && pairp(tail(f0)) && (tail(tail(f0)) === null))) {
+    return [head(f0)];
+  } else {
+    return f0;
+  }
+}
+
+/** Whether some symbol of list `xs` has the lowercase name `s`. */
+/** @param {string} s @returns {boolean} */
+function xaeModGenSymInP(s, xs) {
+  if ((!pairp(xs))) {
+    return null;
+  } else if ((symbolp(head(xs)) && (!(head(xs) === null)) && al_equal(stringDowncase(al_str(head(xs))), s))) {
+    return true;
+  } else {
+    return xaeModGenSymInP(s, tail(xs));
+  }
+}
+
+/** The `/`-free constructor, predicate and field accessor names of data variants `vars`, onto `acc`. */
+/** @param {readonly string[]} acc @returns {readonly string[]} */
+function xaeModGenVariantNames(vars, acc) {
+  if ((!pairp(vars))) {
+    return acc;
+  } else {
+    const v = head(vars);
+    const vs = (pairp(v) ? head(v) : v);
+    const vn = ((symbolp(vs) && (!(vs === null))) ? stringDowncase(al_str(vs)) : "");
+    return xaeModGenVariantNames(tail(vars), ((al_equal(vn, "") || (stringFind(vn, "/", 0n) >= 0n)) ? acc : (pairp(v) ? xaeMresVfieldNames(vn, tail(v), cons(vn, cons((vn + "-p"), acc))) : cons(vn, cons((vn + "-p"), acc)))));
+  }
+}
+
+/**
+ * True when generated definitions `a` and `b` are equal up to a consistent renaming of the gensym ids (`__mg_<id>_`) of
+ * their local names; a gensym in `pins` (it names a global or is used as data) must match exactly (xa-mod-gen-same-p).
+ */
+/** @returns {boolean} */
+function xaeModGenSameP(a, b, pins) {
+  return (
+    al_equal(a, b) ||
+    al_equal(xaeModGenCanon([a], null, new Map(), 0n, pins), xaeModGenCanon([b], null, new Map(), 0n, pins))
+  );
+}
+
+/**
+ * Gensym id span of a lowercase symbol name: `(start . end)` of `__mg_<digits>` (end at the `_` after the digits), or
+ * nil when the name carries no gensym (the compiler's xa-mpm-mg-span).
+ */
+/** @param {string} s */
+function xaeModGenMgSpan(s) {
+  const i = stringFind(s, "__mg_", 0n);
+  if ((i < 0n)) {
+    return null;
+  } else {
+    const j = xaeModGenDigitsEnd(s, al_wrap((i + 5n)), al_len(s));
+    if (((j > al_wrap((i + 5n))) && (j < al_len(s)) && (al_at(s, j) === 95n))) {
+      return cons(i, j);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Index of the first non-digit byte of `s` at or after `i`. */
+/** @param {string} s @param {bigint} i @param {bigint} n @returns {bigint} */
+function xaeModGenDigitsEnd(s, i, n) {
+  if (((i < n) && (al_at(s, i) >= 48n) && (al_at(s, i) <= 57n))) {
+    return xaeModGenDigitsEnd(s, al_wrap((i + 1n)), n);
+  } else {
+    return i;
+  }
+}
+
+/**
+ * Flattens a work list of forms into canonical tokens (reversed), renumbering gensym ids by first occurrence (tag "g")
+ * except in the names of `pins`, which stay plain symbols (tag "s", exact case) like every other symbol.
+ */
+/** @param {readonly unknown[]} stk @param {readonly unknown[]} acc @param {bigint} nid @returns {readonly unknown[]} */
+function xaeModGenCanon(stk, acc, idmap, nid, pins) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if ((x === null)) {
+      return xaeModGenCanon(rem, cons(cons("n", null), acc), idmap, nid, pins);
+    } else if (symbolp(x)) {
+      const s = al_str(x);
+      const ls = stringDowncase(s);
+      const sp = (((!(pins === null)) && pins.has(ls)) ? null : xaeModGenMgSpan(ls));
+      if ((sp === null)) {
+        return xaeModGenCanon(rem, cons(cons("s", s), acc), idmap, nid, pins);
+      } else {
+        const id = al_sub(s, al_wrap((head(sp) + 5n)), tail(sp));
+        const k = (idmap.has(id) ? (idmap.get(id) ?? null) : nid);
+        return xaeModGenCanon(rem, cons(
+          cons("g", (al_sub(s, 0n, head(sp)) + "__mg_c" + al_str(k) + al_sub(s, tail(sp), al_len(s)))),
+          acc
+        ), (idmap.has(id) ? idmap : mapPut(idmap, id, k)), (idmap.has(id) ? nid : al_wrap((nid + 1n))), pins);
+      }
+    } else if (pairp(x)) {
+      return xaeModGenCanon(cons(head(x), cons(tail(x), rem)), cons(cons("p", null), acc), idmap, nid, pins);
+    } else if (vecp(x)) {
+      return xaeModGenCanon(xaePushVecWork(x, al_wrap((al_len(x) - 1n)), rem), cons(cons("v", al_len(x)), acc), idmap, nid, pins);
+    } else {
+      return xaeModGenCanon(rem, cons(cons("a", x), acc), idmap, nid, pins);
+    }
+  }
+}
+
+/**
+ * The gensym-bearing (`__mg_`) names (lowercase set) that `xae-mod-gen-same-p` must compare exactly, over the top-level
+ * `units`: global names (definition names, struct/data type and helper names, read with the declared types `decls`)
+ * and every gensym used as data (`xae-mod-gen-pin-walk`); in any other top-level form, every gensym (xa-mod-gen-pins).
+ */
+/** @param {readonly unknown[]} units */
+function xaeModGenPins(units, acc, decls) {
+  if ((units === null)) {
+    return acc;
+  } else {
+    const f = tail(head(units));
+    const hn = xaeModGenHead(f);
+    return xaeModGenPins(tail(units), (al_truthy(xaeModGenDefHeadP(hn)) ? xaeModGenPinWalk([cons(f, null)], xaeModGenPinStrs([xaeModGenHdrStr(f)], acc)) : (al_truthy(xaeModGenDeclHeadP(hn)) ? xaeModGenPinWalk([cons(f, null)], xaeModGenPinStrs(cons(xaeModGenHdrStr(f), xaeModGenDeclNames(hn, f, decls)), acc)) : xaeModGenPinWalk([cons(f, true)], acc))), decls);
+  }
+}
+
+/** Adds each gensym-bearing name of `strs` to the set `acc`. */
+function xaeModGenPinStrs(strs, acc) {
+  if ((strs === null)) {
+    return acc;
+  } else if ((stringFind(head(strs), "__mg_", 0n) >= 0n)) {
+    return xaeModGenPinStrs(tail(strs), mapPut(acc, head(strs), true));
+  } else {
+    return xaeModGenPinStrs(tail(strs), acc);
+  }
+}
+
+/**
+ * Adds to the set `acc` the lowercase name of every gensym-bearing symbol of the work list `stk` of `(x . data)` items
+ * that sits in a data position (`data` non-nil): under `quote`, in a vector literal (a raw vector or its `__xa_vec_lit`
+ * form), among `case` keys, as the key of a `(record ...)` / `(!record ...)` field (a map key), or inside a `quasiquote`
+ * template, whose depth `data` counts so an evaluated `,x` / `,@x` hole stays code (xa-mod-gen-pin-walk).
+ */
+/** @param {readonly unknown[]} stk */
+function xaeModGenPinWalk(stk, acc) {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(head(stk));
+    const d = tail(head(stk));
+    const rem = tail(stk);
+    const hn = ((pairp(x) && symbolp(head(x)) && (!(head(x) === null))) ? stringDowncase(al_str(head(x))) : "");
+    if ((symbolp(x) && (!(x === null)))) {
+      return xaeModGenPinWalk(rem, (al_truthy(d) ? xaeModGenPinStrs([stringDowncase(al_str(x))], acc) : acc));
+    } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+      return xaeModGenPinWalk(cons(cons(tail(x), true), rem), acc);
+    } else if (al_equal(hn, "quasiquote")) {
+      return xaeModGenPinWalk(cons(cons(tail(x), ((d === null) ? 1n : (al_eq(d, true) ? true : al_wrap((d + 1n))))), rem), acc);
+    } else if (((al_equal(hn, "unquote") || al_equal(hn, "unquote-splicing")) && numberp(d))) {
+      return xaeModGenPinWalk(cons(cons(tail(x), ((d > 1n) ? al_wrap((d - 1n)) : null)), rem), acc);
+    } else if ((al_equal(hn, "case") && pairp(tail(x)))) {
+      return xaeModGenPinWalk(cons(cons(head(tail(x)), d), xaeModGenPinClauses(tail(tail(x)), d, rem)), acc);
+    } else if ((al_equal(hn, "record") || al_equal(hn, "!record"))) {
+      return xaeModGenPinWalk(xaeModGenPinRec(tail(x), d, rem), acc);
+    } else if (pairp(x)) {
+      return xaeModGenPinWalk(cons(cons(head(x), d), cons(cons(tail(x), d), rem)), acc);
+    } else if (vecp(x)) {
+      return xaeModGenPinWalk(xaeModGenPinVec(x, 0n, al_len(x), rem), acc);
+    } else {
+      return xaeModGenPinWalk(rem, acc);
+    }
+  }
+}
+
+/**
+ * Pushes the items `its` of a record type onto `rem` for `xae-mod-gen-pin-walk`: each field's key as data, the rest of
+ * the field (`:opt` and its type) and every other item (`&open` and a row variable) as `d` (xa-mod-gen-pin-rec).
+ */
+/** @param {readonly unknown[]} rem @returns {readonly unknown[]} */
+function xaeModGenPinRec(its, d, rem) {
+  if ((!pairp(its))) {
+    return cons(cons(its, d), rem);
+  } else if (pairp(head(its))) {
+    return xaeModGenPinRec(tail(its), d, cons(cons(head(head(its)), true), cons(cons(tail(head(its)), d), rem)));
+  } else {
+    return xaeModGenPinRec(tail(its), d, cons(cons(head(its), d), rem));
+  }
+}
+
+/** Pushes the elements of vector `v` from index `i` onto `rem` as data items. */
+/** @param {bigint} i @param {bigint} n @param {readonly unknown[]} rem @returns {readonly unknown[]} */
+function xaeModGenPinVec(v, i, n, rem) {
+  if ((i >= n)) {
+    return rem;
+  } else {
+    return xaeModGenPinVec(v, al_wrap((i + 1n)), n, cons(cons(al_at(v, i), true), rem));
+  }
+}
+
+/** Pushes the `case` clauses `cls` onto `rem` for `xae-mod-gen-pin-walk`: each clause's keys as data, its body as `d`. */
+/** @param {readonly unknown[]} rem @returns {readonly unknown[]} */
+function xaeModGenPinClauses(cls, d, rem) {
+  if ((!pairp(cls))) {
+    return cons(cons(cls, d), rem);
+  } else if (pairp(head(cls))) {
+    return xaeModGenPinClauses(tail(cls), d, cons(cons(head(head(cls)), true), cons(cons(tail(head(cls)), d), rem)));
+  } else {
+    return xaeModGenPinClauses(tail(cls), d, cons(cons(head(cls), d), rem));
+  }
+}
+
+/**
+ * Enforces module privacy and authorized qualified declarations across top-level forms, unwrapping `__xa_mod_top` markers
+ * and splicing every proper `progn` body (wrapped bodies stay with their module), whose declarations the evaluator runs
+ * as top-level ones.
+ */
 /** @param {readonly unknown[]} forms @param {XaeStrMap} privmap @param {boolean} hasauth @param {XaeStrIntMap} authcounts @param {readonly unknown[]} acc @returns {readonly unknown[]} */
 function xaeModEnforcePrivsLoop(forms, privmap, hasauth, authcounts, acc) {
   if ((forms === null)) {
@@ -2807,15 +3484,34 @@ function xaeModEnforcePrivsLoop(forms, privmap, hasauth, authcounts, acc) {
     const f = head(forms);
     if ((pairp(f) && symbolp(head(f)))) {
       const hn = stringDowncase(al_str(head(f)));
-      if ((al_equal(hn, "__xa_mod_top") &&
+      if ((al_equal(hn, "progn") && al_truthy(xaeProperListP(f)))) {
+        return xaeModEnforcePrivsLoop(append(tail(f), tail(forms)), privmap, hasauth, authcounts, acc);
+      } else if ((al_equal(hn, "__xa_mod_top") &&
+        pairp(tail(f)) &&
+        pairp(tail(tail(f))) &&
+        (tail(tail(tail(f))) === null) &&
+        al_equal(xaeModGenHead(nth(2n, f)), "progn") &&
+        al_truthy(xaeProperListP(nth(2n, f))))) {
+        return xaeModEnforcePrivsLoop(append(reverse(xaeMacWrapMtopOnto(head(tail(f)), tail(nth(2n, f)), null)), tail(forms)), privmap, hasauth, authcounts, acc);
+      } else if ((al_equal(hn, "__xa_mod_top") &&
         pairp(tail(f)) &&
         pairp(tail(tail(f))) &&
         (tail(tail(tail(f))) === null))) {
         const own = head(tail(f));
         const inn = nth(2n, f);
+        const ihn = xaeModGenHead(inn);
         const _ns = xaeModChkMtopInnerDef(inn);
+        const cr = (
+          (al_equal(ihn, "trait") || al_equal(ihn, "impl"))
+            ? xaeModDeclAuth(ihn, inn, own, hasauth, authcounts)
+            : cons(true, authcounts)
+        );
         const _ok = xaeModChkPrivStk([inn], privmap, own);
-        return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, authcounts, cons(inn, acc));
+        return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, tail(cr), cons(inn, acc));
+      } else if ((al_equal(hn, "trait") || al_equal(hn, "impl") || al_equal(hn, "extern-c"))) {
+        const cr = xaeModDeclAuth(hn, f, null, hasauth, authcounts);
+        const _ok = xaeModChkPrivStk([f], privmap, null);
+        return xaeModEnforcePrivsLoop(tail(forms), privmap, hasauth, tail(cr), cons(f, acc));
       } else if (((al_equal(hn, "def") ||
           al_equal(hn, "defun") ||
           al_equal(hn, "def-") ||

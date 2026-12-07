@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 52 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 55 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -47,6 +47,36 @@ func alEqual(a, b any) bool { // structural equality
 		return true
 	default:
 		return alEq(a, b)
+	}
+}
+func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alShl(a, b int64) int64 { return int64(uint64(a) << (uint(b) & 63)) }
+func alShr(a, b int64) int64 { return a >> (uint(b) & 63) }
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
 	}
 }
 func alStr(x any) string {
@@ -2394,6 +2424,19 @@ func xaRtBmi2Bytes(bs any, acc any) any {
 	}
 }
 
+// Environment key whose value `1` makes `rt_ffi_bmi2_probe` pick the portable LEB128/ZigZag path (14 bytes).
+func xaRtBmi2EnvKey() any {
+	return "ALIEN_NO_BMI2="
+}
+
+// Little-endian 32-bit word of env-key bytes `i..i+3`, so the probe's stack copy of the key always spells it
+// (hand-typed immediates once stored "ALIEN_NO?BMI2=" and silently ignored ALIEN_NO_BMI2=1).
+// local
+func xaRtBmi2KeyLe32(i any) any {
+	k := xaRtBmi2EnvKey()
+	return (alAt(k, i) | (alWrap(alShl(alAt(k, alWrap((i + 1))), 8)) | (alWrap(alShl(alAt(k, alWrap((i + 2))), 16)) | alWrap(alShl(alAt(k, alWrap((i + 3))), 24)))))
+}
+
 // Emit `rt_ffi_bmi2_probe(rdi=dummy) -> rax` (1=BMI1+BMI2 available, 2=portable fallback).
 // local
 func xaRtFfiBmi2ProbeOnto(acc any) any {
@@ -2404,15 +2447,15 @@ func xaRtFfiBmi2ProbeOnto(acc any) any {
 		cmpRi(8, 0),
 		jcc("e", ".Lbmi2_cpuid"),
 		subRi(4, 24),
-		movRi(0, 1162431553),
+		movRi(0, xaRtBmi2KeyLe32(0)),
 		movMr32(4, 0, 0),
-		movRi(0, 1330536270),
+		movRi(0, xaRtBmi2KeyLe32(4)),
 		movMr32(4, 4, 0),
-		movRi(0, 1229799999),
+		movRi(0, xaRtBmi2KeyLe32(8)),
 		movMr32(4, 8, 0),
-		movRi(0, 50),
+		movRi(0, alAt(xaRtBmi2EnvKey(), 12)),
 		movMr8(4, 12, 0),
-		movRi(0, 61),
+		movRi(0, alAt(xaRtBmi2EnvKey(), 13)),
 		movMr8(4, 13, 0),
 		label(".Lbmi2_env_lp"),
 		movRm(9, 8, 0),
@@ -2882,5 +2925,32 @@ func xaRtFfiBmi2X64Ir() any {
 			return xaRtFfiBmi2EncOneOnto(__th_5)
 		}(),
 	)
+}
+
+// Env key that the emitted `rt_ffi_bmi2_probe` IR stores at `[rsp+0..)` before scanning envp, rebuilt from each
+// `mov-ri rax, imm` and the contiguous 4- or 1-byte rax store after it (self-test guard), or nil when not contiguous.
+func xaRtBmi2ProbeKey(ir any, imm any, acc any, n any) any {
+	if (ir == nil) {
+		return nil
+	} else {
+		ins := alHead(ir)
+		op := alHead(ins)
+		if ((op == 0) && alEqual(nth(1, ins), ".Lbmi2_env_lp")) {
+			return bytesConcat(reverse(acc))
+		} else if ((op == 4) && (nth(1, ins) == 0)) {
+			return xaRtBmi2ProbeKey(alTail(ir), nth(2, ins), acc, n)
+		} else if ((op == 136) && (nth(1, ins) == 4) && (nth(2, ins) == n) && (nth(3, ins) == 0)) {
+			return xaRtBmi2ProbeKey(
+				alTail(ir),
+				imm,
+				alCons(bytesByte((alShr(imm, 24) & 255)), alCons(bytesByte((alShr(imm, 16) & 255)), alCons(bytesByte((alShr(imm, 8) & 255)), alCons(bytesByte((imm & 255)), acc)))),
+				alWrap((n + 4)),
+			)
+		} else if ((op == 39) && (nth(1, ins) == 4) && (nth(2, ins) == n) && (nth(3, ins) == 0)) {
+			return xaRtBmi2ProbeKey(alTail(ir), imm, alCons(bytesByte((imm & 255)), acc), alWrap((n + 1)))
+		} else {
+			return xaRtBmi2ProbeKey(alTail(ir), imm, acc, n)
+		}
+	}
 }
 

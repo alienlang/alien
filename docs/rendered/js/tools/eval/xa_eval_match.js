@@ -2555,9 +2555,15 @@ function xaeEvalProgram(forms0, genv) {
     : [expanded0, authcounts]
 );
   const _mscw = ((al_len(scope) > 0n) ? xaeModChkScopeBinds(expanded1, scope) : true);
+  const stripped = ((al_truthy(hasm) || (al_len(privmap) > 0n)) ? xaeMhStripLoop(expanded1, null) : expanded1);
+  const _gcol = (
+    (al_truthy(hasm) || (al_len(privmap) > 0n))
+      ? xaeModChkGenCollisions(stripped, new Map())
+      : true
+  );
   const expanded = (
     (al_truthy(hasm) || (al_len(privmap) > 0n))
-      ? xaeModEnforcePrivsLoop(xaeMhStripLoop(expanded1, null), privmap, true, authcounts2, null)
+      ? xaeModEnforcePrivsLoop(stripped, privmap, true, authcounts2, null)
       : expanded1
   );
   const _pv1 = (al_truthy(hasmac) ? xaePrevalidate(expanded) : true);

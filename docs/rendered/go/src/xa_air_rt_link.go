@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 126 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2242,7 +2242,8 @@ func xaAirRtJitFilterKeys(xs any, acc any) any {
 	}
 }
 
-// Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures).
+// Builds the complete exported JIT symbol list (runtime functions, trampolines, BSS globals, and rt_clo_* closures);
+// every source passes the skip filter, so no hand-assembled leaf or RW global in a raw-memory namespace is exported.
 func xaAirRtJitSymsFrom(lmap any) any {
 	bclo := xaAirRtBcloTable()
 	tramps := []any{
@@ -2572,7 +2573,8 @@ func xaAirRtM4bStrInP(s any, xs any) any {
 }
 
 // Verifies the full M4b merged runtime on x86-64 and aarch64, label-map parity, pre-shaken vs post-shaken soundness,
-// and that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call.
+// that every x86-64 rt_sb_longjmp landing pad reloads its GC-updated rbx/r14/r15 before any call, that the JIT
+// symbol list exports no raw-memory, --lib or PAL symbol, and that the BMI2 probe matches its ALIEN_NO_BMI2 key.
 func xaAirRtM4bSelftest() any {
 	mX64 := xaAirRtFullMod("x86-64")
 	mA64 := xaAirRtFullMod("aarch64")
@@ -2641,11 +2643,70 @@ func xaAirRtM4bSelftest() any {
 			return alCons(alCat("m4b unwind landing pads use stale TC+376..392 rbx/r14/r15: ", alStr(stale)), e3)
 		}
 	}()
-	if (e4 == nil) {
+	leaks := xaAirRtJitRawLeaks(xaAirRtJitSymsFrom(lmap), nil)
+	e5a := func() any { if (leaks == nil) { return e4 }; return alCons(alCat("rt_jit_symtab exports raw-memory/--lib/PAL symbols: ", alStr(leaks)), e4) }()
+	probe := []any{
+		"rt_b_sys_fd_pread_ptr",
+		"rt_clo_sys_fd_writev_ptr",
+		"rt_clo_pal_mmap",
+		"rt_fbip_lib_init",
+		"rt_w1x_ffi_peek",
+		"rt_b_sys_fd_read",
+		"rt_w1s_mmap_anon",
+		"rt_calibrate_ptr",
+	}
+	plk := xaAirRtJitRawLeaks(probe, nil)
+	e5 := func() any {
+		if alEqual(plk, []any{
+			"rt_b_sys_fd_pread_ptr",
+			"rt_clo_sys_fd_writev_ptr",
+			"rt_clo_pal_mmap",
+			"rt_fbip_lib_init",
+			"rt_w1x_ffi_peek",
+		}) {
+			return e5a
+		} else {
+			return alCons(alCat("xa-air-rt-jit-raw-leaks misses Phase 23 raw-symbol shapes: ", alStr(plk)), e5a)
+		}
+	}()
+	bkey := xaRtBmi2ProbeKey(xaRtFfiBmi2X64Ir(), 0, nil, 0)
+	e6 := func() any { if alEqual(bkey, "ALIEN_NO_BMI2=") { return e5 }; return alCons(alCat("rt_ffi_bmi2_probe env key is not ALIEN_NO_BMI2=: ", alStr(bkey)), e5) }()
+	if (e6 == nil) {
 		return []any{true, "xa-air-rt-m4b-selftest", xaListLen(xaAirModFuncs(mX64))}
 	} else {
-		return []any{nil, "xa-air-rt-m4b-selftest", reverse(e4)}
+		return []any{nil, "xa-air-rt-m4b-selftest", reverse(e6)}
 	}
+}
+
+// JIT-exported names (in order) that `xa-air-rt-jit-raw-leak-p` flags; nil when `rt_jit_symtab` is clean.
+func xaAirRtJitRawLeaks(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		s := alHead(xs)
+		return xaAirRtJitRawLeaks(
+			alTail(xs),
+			func() any { if alTruthy(xaAirRtJitRawLeakP(s)) { return alCons(s, acc) }; return acc }(),
+		)
+	}
+}
+
+// Whether JIT-exported name `s` reaches raw-memory, --lib or PAL code: a skip-listed name, any name containing the
+// `_ffi_`, `_pal_` or `_lib_` marker (escaped namespaces such as `rt_fbip_ffi_*` or `rt_clo_pal_*` carry them too), or
+// any raw-pointer FD routine or closure `rt_{b,clo}_sys_fd_*_ptr` (the Phase 23 opus_r16 jit_symtab scan's pattern).
+func xaAirRtJitRawLeakP(s any) any {
+	return alOr(
+		xaAirRtJitSkipKeyP(s),
+		func() any {
+			return (stringp(s) &&
+				((stringFind(s, "_ffi_", 0) >= 0) ||
+					(stringFind(s, "_pal_", 0) >= 0) ||
+					(stringFind(s, "_lib_", 0) >= 0) ||
+					(((stringFind(s, "rt_b_sys_fd_", 0) == 0) || (stringFind(s, "rt_clo_sys_fd_", 0) == 0)) &&
+						(alLen(s) >= 4) &&
+						alEqual(alSub(s, alWrap((alLen(s) - 4)), alLen(s)), "_ptr"))))
+		},
+	)
 }
 
 // Asserts that every GC/allocator routine carries noguard and never declares a GC-traced val SSA slot.

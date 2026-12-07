@@ -271,8 +271,8 @@ xa_mod_add_data_var_defs(Vname, Fspecs, Defmap) ->
             xa_mod_add_data_var_defs(Vname, al_cdr(Fspecs), xa_avl_put((Vname ++ ("-" ++ Fnm)), true, Defmap))
     end.
 
-%% Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module
-%% (an improper variant list is left to the post-expansion `data` validator).
+%% Registers ADT variant constructors, `<variant>-p` predicates, field accessors, and nullary/ctor tags for a module,
+%% rejecting a `/` in a variant or field name (an improper variant list is left to the post-expansion `data` validator).
 xa_mod_add_data_vars(Tname, Vars, Defmap, Adtset, Mname) ->
     case (not (is_list(Vars) andalso Vars =/= [])) of
         true -> al_cons(Defmap, Adtset);
@@ -290,6 +290,7 @@ xa_mod_add_data_vars(Tname, Vars, Defmap, Adtset, Mname) ->
                 true -> nil;
                 false -> al_cdr(V)
             end,
+            _Fchk = xa_mod_chk_no_slash_names(Fspecs),
             D1 = xa_avl_put(Vn, true, xa_avl_put((Vn ++ "-p"), true, Defmap)),
             D2 = xa_mod_add_data_var_defs(Vn, Fspecs, D1),
             A1 = xa_avl_put(
@@ -542,7 +543,7 @@ xa_mod_scan_imp_decls(Impform, ModExptyps, Decls) ->
     end.
 
 %% Scans a `module` body to collect exports, local defs, type arities, and ADT constructors while forbidding
-%% nested modules.
+%% nested modules and a `/` in a definition, type, trait, variant or field name.
 xa_mod_scan_body(Body, Mname, Exps, Defmap, Typmap, Adtset, FieldDecls, ModExptyps) ->
     case (Body =:= nil orelse Body =:= []) of
         true -> [lists:reverse(Exps), Defmap, Typmap, Adtset];
@@ -628,6 +629,7 @@ xa_mod_scan_body(Body, Mname, Exps, Defmap, Typmap, Adtset, FieldDecls, ModExpty
                                                     Tpset = xa_str_list_to_avl(al_nth(2, Hinfo), nil),
                                                     Stbl = xa_mod_put_tdecls(xa_avl_keys_stk([Typmap], nil), Typmap, FieldDecls),
                                                     Fields = xa_mac_struct_fields_in_with(F, Stbl, Tpset),
+                                                    _Fchk = xa_mod_chk_no_slash_names(Fields),
                                                     D0 = xa_avl_put(
                                                         Sname,
                                                         true,
