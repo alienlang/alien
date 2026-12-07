@@ -72,19 +72,39 @@
             (f64-vec-set re i (f64* (if (and split (fx= i nyq)) 0.5 1.0) (f64/ x q)))
             (f64-vec-set im i (if (or (fx= i 0) (fx= i nyq)) 0.0 (f64/ y q))))
           (cross-lanes xr xi yr yi (fx+ i 1) nyq threshold split re im)))))
+  ;; A delay needs at least one interior bin; DC and Nyquist lanes alone carry no unambiguous phase.
+  (def- interior? ((re f64-vec) (im f64-vec) (i i64) (nyq i64)) -> bool
+    (and (fx< i nyq) (or (not (f64= (v re i) 0.0)) (not (f64= (v im i) 0.0)) (interior? re im (fx+ i 1) nyq))))
+  ;; Normalize and interpolate the cross spectrum, rejecting one with no usable phase.
+  (def- phat ((a f64-vec) (b f64-vec) (c f64-vec) (d f64-vec) (n i64) (u i64) (p f64)) -> (r/Result f64-vec str)
+    (let* ((out (fx* n u)) (bins (fx+ 1 (fx/ out 2))))
+      (if (le p 0.0) (r/Err "acoustics: no usable cross spectrum")
+        (let ((v0 (cross-lanes a b c d 0 (fx/ n 2) (f64* 1e-12 p) (fx> u 1) (f64-vec-make bins 0.0) (f64-vec-make bins 0.0))))
+          (if (not (interior? (car v0) (cdr v0) 1 (fx/ n 2))) (r/Err "acoustics: no usable cross spectrum")
+            (ok-let ((spec (fft/complex-vec-new (car v0) (cdr v0)))) (fft/irfft spec out)))))))
+  ;; Largest real or imaginary lane magnitude of one spectrum.
+  (def- lane-peak ((re f64-vec) (im f64-vec) (i i64) (best f64)) -> f64
+    (if (fx= i (len re)) best
+      (let* ((x (absf (v re i))) (y (absf (v im i))) (m (if (f64> x y) x y)))
+        (lane-peak re im (fx+ i 1) (if (f64> m best) m best)))))
+  ;; Scale a tiny spectrum up by exact powers of two (2^256) until its peak lane reaches 2^-256.
+  (def- lift ((re f64-vec) (im f64-vec) (m f64)) -> (pair f64-vec f64-vec)
+    (if (or (f64= m 0.0) (le 8.636168555094445e-78 m)) (cons re im)
+      (lift (f64-vec-scale re 1.157920892373162e77) (f64-vec-scale im 1.157920892373162e77) (f64* m 1.157920892373162e77))))
   ;; FFT phase transform with conjugate(reference)*observed, yielding positive lag when observed arrives later.
   ;; Both forward transforms share the one plan fft/rfft would build for each (length n/2, real forward).
+  ;; PHAT is scale-free, so spectra whose products would underflow (peak below 2^-512) are first lifted exactly.
   (def- correlation ((x f64-vec) (y f64-vec) (n i64) (u i64)) -> (r/Result f64-vec str)
     (ok-let ((plan (let ((pn (if (and (fx>= n 4) (fx= (fxand n 1) 0)) (fxshr n 1) n)))
                      (fc/fft-plan-create-for pn (if (fx= pn n) 'complex 'forward))))
              (s (fft/rfft-with-plan (if (fx= n (len x)) x (copy-prefix x 0 (len x) (f64-vec-make n 0.0))) plan))
              (t0 (fft/rfft-with-plan (if (fx= n (len y)) y (copy-prefix y 0 (len y) (f64-vec-make n 0.0))) plan)))
       (let* ((a (fft/complexvec-re s)) (b (fft/complexvec-im s)) (c (fft/complexvec-re t0)) (d (fft/complexvec-im t0))
-             (p (cross-peak a b c d 0 (len a) 0.0)) (out (fx* n u)) (bins (fx+ 1 (fx/ out 2))))
-        (if (le p 0.0) (r/Err "acoustics: no usable cross spectrum")
-          (let ((v0 (cross-lanes a b c d 0 (fx/ n 2) (f64* 1e-12 p) (fx> u 1)
-                      (f64-vec-make bins 0.0) (f64-vec-make bins 0.0))))
-            (ok-let ((spec (fft/complex-vec-new (car v0) (cdr v0)))) (fft/irfft spec out)))))))
+             (p (cross-peak a b c d 0 (len a) 0.0)))
+        (if (f64< p 7.458340731200207e-155)
+          (let ((l (lift a b (lane-peak a b 0 0.0))) (o (lift c d (lane-peak c d 0 0.0))))
+            (phat (car l) (cdr l) (car o) (cdr o) n u (cross-peak (car l) (cdr l) (car o) (cdr o) 0 (len a) 0.0)))
+          (phat a b c d n u p)))))
   ;; Map a signed lag to circular FFT storage.
   (def- at-lag ((a f64-vec) (i i64)) -> f64 (v a (if (fx< i 0) (fx+ (len a) i) i)))
   ;; Pick the largest signed correlation over the bounded lag window.
@@ -144,22 +164,29 @@
   ;; Cost in reference coordinates.
   (def- cost ((mic f64-vec) (dt f64-vec) (c f64) (p f64-vec) (n i64)) -> f64
     (residual mic dt c p (norm3 (v p 0) (v p 1) (v p 2)) 1 n 0.0))
+  ;; Largest sensor offset from the reference; residuals are bounded by it, so it scales every TDOA tolerance.
+  (def- aperture ((mic f64-vec) (i i64) (n i64) (best f64)) -> f64
+    (if (fx= i n) best
+      (let* ((j (fx* 3 i)) (r (norm3 (v mic j) (v mic (fx+ j 1)) (v mic (fx+ j 2)))))
+        (aperture mic (fx+ i 1) n (if (f64> r best) r best)))))
   ;; Pick a nonnegative reference distance without discarding an exactly valid alternative silently.
   (def- roots-pick ((mic f64-vec) (dt f64-vec) (c f64) (n i64) (u f64-vec) (w f64-vec) (x f64) (y f64))
     -> (r/Result f64-vec str)
     (let* ((px (and (finite? x) (le 0.0 x))) (py (and (finite? y) (le 0.0 y)))
            (a (if px (f64-vec-axpy x w u) u)) (b (if py (f64-vec-axpy y w u) u))
-           (e (if px (cost mic dt c a n) 1e300)) (f (if py (cost mic dt c b n) 1e300)))
+           (e (if px (cost mic dt c a n) 1e300)) (f (if py (cost mic dt c b n) 1e300))
+           (span (aperture mic 1 n 0.0)) (exact (f64* 1e-22 (sq span))))
       (cond ((not (or px py)) (r/Ok u))
-        ((and px py (f64< e 1e-22) (f64< f 1e-22) (f64> (absf (f64- x y)) 1e-10))
+        ((and px py (f64< e exact) (f64< f exact) (f64> (absf (f64- x y)) (f64* 1e-10 span)))
          (r/Err "acoustics: ambiguous TDOA geometry; provide an initial position"))
         ((le e f) (r/Ok a)) (t (r/Ok b)))))
   ;; Eliminate the unknown reference radius and solve its quadratic with the stable q formula.
+  ;; A rounded-negative discriminant (a tangent double root, e.g. a source at a sensor) keeps the vertex radius.
   (def- quadratic-seed ((mic f64-vec) (dt f64-vec) (c f64) (n i64) (u f64-vec) (w f64-vec)) -> (r/Result f64-vec str)
     (let* ((a (f64- (f64-vec-dot w w) 1.0)) (b (f64-vec-dot u w)) (d (f64-vec-dot u u))
            (disc (f64- (sq b) (f64* a d))))
       (cond ((f64< (absf a) 1e-14) (roots-pick mic dt c n u w (if (f64= b 0.0) -1.0 (f64/ d (f64* -2.0 b))) -1.0))
-        ((f64< disc 0.0) (r/Ok u))
+        ((f64< disc 0.0) (roots-pick mic dt c n u w (f64/ (f64- 0.0 b) a) -1.0))
         (t (let* ((sd (f64sqrt disc)) (q (if (f64< b 0.0) (f64- sd b) (f64- 0.0 (f64+ b sd)))))
              (roots-pick mic dt c n u w (f64/ q a) (if (f64= q 0.0) -1.0 (f64/ d q))))))))
   ;; Fall back to the exact four-microphone form when the augmented system has insufficient rank.
@@ -197,23 +224,26 @@
            (b (fvec (column-dot j 0 3 n 0.0) (column-dot j 1 3 n 0.0) (column-dot j 2 3 n 0.0))))
       (ok-let ((a (la/mat-new 3 3 (fvec xx xy xz xy yy yz xz yz zz)))) (la/chol-solve a b))))
   ;; Monotone damped Gauss-Newton, reducing damping after improvement and bounding every retry.
-  (def- refine ((mic f64-vec) (dt f64-vec) (c f64) (p f64-vec) (n i64) (e f64) (lambda0 f64) (left i64))
+  ;; Exactness, step and gradient tolerances scale with the aperture and the current source range.
+  (def- refine ((mic f64-vec) (dt f64-vec) (c f64) (p f64-vec) (n i64) (span f64) (e f64) (lambda0 f64) (left i64))
     -> (r/Result f64-vec str)
     (cond ((not (and (finite? e) (lanes? p 0 3 1e10))) (r/Err "acoustics: nonfinite TDOA solution"))
-      ((f64< e 1e-28) (r/Ok p))
+      ((f64< e (f64* 1e-32 (sq span))) (r/Ok p))
       ((fx= left 0) (r/Err "acoustics: TDOA iteration limit"))
-      (t (let* ((j (gn-row mic dt c p (norm3 (v p 0) (v p 1) (v p 2)) 1 n (f64-vec-make (fx* 4 (fx- n 1)) 0.0))))
+      (t (let* ((d0 (norm3 (v p 0) (v p 1) (v p 2))) (size (if (f64> d0 span) d0 span))
+                (j (gn-row mic dt c p d0 1 n (f64-vec-make (fx* 4 (fx- n 1)) 0.0))))
            (match (gn-step j lambda0)
-             ((r/Err _) (refine mic dt c p n e (f64* 10.0 lambda0) (fx- left 1)))
+             ((r/Err _) (refine mic dt c p n span e (f64* 10.0 lambda0) (fx- left 1)))
              ((r/Ok d)
-              (let* ((s (norm3 (v d 0) (v d 1) (v d 2))) (q (f64-vec-add p d)) (f (cost mic dt c q n)))
-                (cond ((and (f64< s 1e-13) (le f e)) (r/Ok q))
-                      ((f64< f e) (refine mic dt c q n f (f64* 0.2 lambda0) (fx- left 1)))
-                      ((f64< s 1e-13)
+              (let* ((s (norm3 (v d 0) (v d 1) (v d 2))) (q (f64-vec-add p d)) (f (cost mic dt c q n))
+                     (tiny (f64< s (f64* 1e-13 size))))
+                (cond ((and tiny (le f e)) (r/Ok q))
+                      ((f64< f e) (refine mic dt c q n span f (f64* 0.2 lambda0) (fx- left 1)))
+                      (tiny
                        (let ((g (norm3 (column-dot j 0 3 (len j) 0.0) (column-dot j 1 3 (len j) 0.0)
                                        (column-dot j 2 3 (len j) 0.0))))
-                         (if (f64< g 1e-12) (r/Ok p) (r/Err "acoustics: TDOA update stalled"))))
-                      (t (refine mic dt c p n e (f64* 10.0 lambda0) (fx- left 1)))))))))))
+                         (if (f64< g (f64* 1e-12 size)) (r/Ok p) (r/Err "acoustics: TDOA update stalled"))))
+                      (t (refine mic dt c p n span e (f64* 10.0 lambda0) (fx- left 1)))))))))))
   ;; Delays are measured from microphone zero, whose own offset is exactly zero.
   (def- sensor-delay ((dt f64-vec) (i i64)) -> f64
     (if (fx= i 0) 0.0 (v dt (fx- i 1))))
@@ -245,7 +275,7 @@
                     (p (if (fx= (len initial) 0) (seed mic delays speed n a)
                          (r/Ok (fvec (f64- (v initial 0) (v positions 0)) (f64- (v initial 1) (v positions 1))
                                  (f64- (v initial 2) (v positions 2))))))
-                    (z (refine mic delays speed p n (cost mic delays speed p n) 1e-9 48)))
+                    (z (refine mic delays speed p n (aperture mic 1 n 0.0) (cost mic delays speed p n) 1e-9 48)))
              (r/Ok (fvec (f64+ (v z 0) (v positions 0)) (f64+ (v z 1) (v positions 1)) (f64+ (v z 2) (v positions 2))))))))))
 
   ;; Unit vectors label look directions from the array toward the source.
@@ -457,6 +487,6 @@
                     (le 1.0 fs) (le fs 1e9) (speed? speed) (policy/acoust-workspace? lim g (fx* mics mics)) (grid? dirs 0 d)))
         (r/Err "acoustics: invalid SRP grid, time base or array")
         (let* ((n (len (at signals 0))) (p (if (and (fx>= n 4) (fx<= n 1048576)) (pow2-size (fx- (fx* 2 n) 1) 1) 0)))
-          (if (not (and (policy/acoust-workspace? lim p 4) (signals? signals 0 mics n)))
+          (if (not (and (fx<= (fx* p 4) (fft/fft-max-len)) (policy/acoust-workspace? lim p 4) (signals? signals 0 mics n)))
             (r/Err "acoustics: invalid SRP signal shape or workspace")
             (srp-pairs signals mic dirs p 0 1 (f64/ (f64* 4.0 fs) speed) (f64-vec-make g 0.0))))))))
