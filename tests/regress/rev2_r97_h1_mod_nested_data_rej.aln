@@ -1,0 +1,10 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; R96 HIGH-1: alien-eval ran a declaration in any expression position, so module macro output
+;; `(if t (data myadt (mb/pub x)) 0)` bypassed every `/` check and replaced module mb's exported `pub`: eval printed
+;; (0 #(4416360 0)). Below top level a declaration head is a call, unbound unless shadowed, in both tools.
+(module mk (export defd) (defmacro defd () '(if t (data myadt (mb/pub x)) 0)))
+(module mb (export pub b-get) (def pub (x) 1) (def b-get () (pub 0)))
+(module ma (export a-get) (import mk) (defd) (def a-get () 0))
+(import ma)
+(import mb)
+(def main () (list (a-get) (b-get)))

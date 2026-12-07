@@ -1,0 +1,8 @@
+;; regress: modes=eval
+;; R96 HIGH-1: a `progn` in a module body stays wrapped in that module, and alien-eval checked neither the wrapper's
+;; `progn` body nor its forged `mb/pub` (main printed (0 99)). Each spliced form keeps its module's checks now.
+(module mb (export pub b-get) (def pub (x) 1) (def b-get () (pub 0)))
+(module ma (export a-get) (import mb) (progn (def mb/pub (x) 99)) (def a-get () 0))
+(import ma)
+(import mb)
+(def main () (list (a-get) (b-get)))

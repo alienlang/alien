@@ -1,0 +1,21 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; The reverse direction of R92 H1: keeping only the first owner on an identical copy would let that first scope (here
+;; top-level code) redefine `helper` after module ma shared it and redirect ma's calls. A shared name stays frozen for
+;; its first owner too, and the error names the other scope.
+(module mk
+  (export defhelper)
+  (defmacro defhelper (val)
+    (list 'def- 'helper '() val)))
+
+(import mk)
+(defhelper 1)
+
+(module ma
+  (export a-get)
+  (import mk)
+  (defhelper 1)
+  (def a-get () (helper)))
+
+(import ma)
+(defhelper 5)
+(def main () (list (a-get) (helper)))
