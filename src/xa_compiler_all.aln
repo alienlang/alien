@@ -107638,6 +107638,80 @@ pF U2 ^ !pF0 xA8w
       (let ((tg (xa-air-opt-h-facts-known-tag flist)))
         (and (fx>= tg 0) (not (fx= tg 7))))))
 
+;; Records the branch-condition descriptors the AIR-H fact pass reads from `cond-m`, keyed by each result's SSA name:
+;; `h.eq` as `('eq a b)` (its true edge shares the operands' facts), and the raw low-tag chain of the `case` type
+;; dispatch, `(l.val.bits x)` as `('bits x-op)` and `(l.and bits 7)` as `('lowtag x-op)`, so a test of that tag folds.
+(def xa-air-opt-h-note-cond-src (cond-m opstr d0 args)
+  (if (not (and (stringp d0) (pairp args)))
+    cond-m
+    (let ((n (len opstr)))
+      (cond
+        ((and (fx= n 4) (equal opstr "h.eq") (pairp (cdr args))
+              (or (eq (xa-air-v-op-tag (nth 0 args)) 'var) (eq (xa-air-v-op-tag (nth 1 args)) 'var)))
+         (put cond-m d0 (list 'eq (nth 0 args) (nth 1 args))))
+        ((and (fx= n 10) (equal opstr "l.val.bits") (null (cdr args)))
+         (put cond-m d0 (list 'bits (car args))))
+        ((and (fx= n 5) (equal opstr "l.and"))
+         (let* ((vk (xa-air-opt-l-kgf-var-imm args))
+                (src (if (and (pairp vk) (equal (cdr vk) 7)) (get cond-m (car vk)) nil)))
+           (if (and (pairp src) (eq (car src) 'bits)) (put cond-m d0 (list 'lowtag (nth 1 src))) cond-m)))
+        (t cond-m)))))
+
+;; `(x-op . k)` for an `l.eq` / `l.ne` comparing the low tag recorded for `x-op` with the constant `k`, else nil.
+(def xa-air-opt-h-lowtag-test (cond-m args)
+  (let* ((vk (xa-air-opt-l-kgf-var-imm args))
+         (src (if (pairp vk) (get cond-m (car vk)) nil)))
+    (if (and (pairp src) (eq (car src) 'lowtag)) (cons (nth 1 src) (cdr vk)) nil)))
+
+;; Classifies the tests the AIR-H fact pass can decide, only when their operand spines support the specialized
+;; paths: `h.check`, `h.is`, `h.null?`, and a raw low-tag `l.eq` / `l.ne` (xa-air-opt-h-lowtag-test).
+(def xa-air-opt-h-facts-inst-class (opstr dsts args cond-m)
+  (cond
+    ((not (and (pairp dsts) (pairp args))) nil)
+    ((and (equal opstr "h.check") (pairp (cdr args))) 'check)
+    ((and (equal opstr "h.is") (pairp (cdr args))) 'is)
+    ((equal opstr "h.null?") 'null)
+    ((and (or (equal opstr "l.eq") (equal opstr "l.ne")) (pairp (xa-air-opt-h-lowtag-test cond-m args))) 'lowtag)
+    (t nil)))
+
+;; `(x-op . kind)` of a classified test: the tested operand with the queried kind (`h.is`), nil (`h.null?`), or for a
+;; raw low-tag test the pair `(k . eq-p)` of the constant compared against and whether the test is an `l.eq`.
+(def xa-air-opt-h-facts-test-spec (class opstr args cond-m)
+  (cond
+    ((eq class 'is) (cons (nth 1 args) (xa-air-v-op-arg1 (nth 0 args))))
+    ((eq class 'lowtag)
+     (let ((lt (xa-air-opt-h-lowtag-test cond-m args)))
+       (cons (car lt) (cons (cdr lt) (equal opstr "l.eq")))))
+    (t (cons (nth 0 args) nil))))
+
+;; Returns a predicate's proven boolean result, or 'unknown when the facts cannot fold it. A raw low-tag test folds
+;; either way once the facts name the operand's tag (xa-air-opt-h-facts-known-tag), as a decided `h.is` does.
+(def xa-air-opt-h-facts-test-truth (class xf kind)
+  (cond
+    ((eq class 'is)
+     (cond
+       ((xa-air-opt-h-facts-satisfy-p xf kind) t)
+       ((xa-air-opt-h-facts-disjoint-p xf kind) nil)
+       (t 'unknown)))
+    ((eq class 'lowtag)
+     (let ((tg (xa-air-opt-h-facts-known-tag xf)))
+       (cond
+         ((fx< tg 0) 'unknown)
+         ((cdr kind) (equal tg (car kind)))
+         (t (not (equal tg (car kind)))))))
+    ((xa-air-opt-h-facts-is-nil-p xf) t)
+    ((xa-air-opt-h-facts-non-nil-p xf) nil)
+    (t 'unknown)))
+
+;; Records the variable tested by an unfolded `h.is` or `h.null?` so its outgoing edges can learn different facts; an
+;; unfolded raw low-tag test records nothing.
+(def xa-air-opt-h-facts-test-source (class cond-m d0 x-op kind)
+  (cond
+    ((not (eq (xa-air-v-op-tag x-op) 'var)) cond-m)
+    ((eq class 'is) (put cond-m d0 (list 'is kind (xa-air-v-op-arg1 x-op))))
+    ((eq class 'null) (put cond-m d0 (list 'null (xa-air-v-op-arg1 x-op))))
+    (t cond-m)))
+
 ;; Single-pass reverse-RPO use-count DCE (max 2 passes if loop-carried; reuses updated uses-m)
 (def xa-air-opt-dce-rpo-loop-u (blocks rev-rpo uses-m rem-iters any-changed)
   (if (fx<= rem-iters 0)
@@ -109179,14 +109253,6 @@ pF U2 ^ !pF0 xA8w
         (if (null bn) fm3 (xa-air-opt-h-add-carcdr-parents bn carcdr-m fm3 0)))
       fm2)))
 
-;; Records the branch-condition descriptor of an `h.eq` result (keyed by its own SSA name, like the h.is and h.null?
-;; descriptors) so its true edge can share facts between the operands.
-(def xa-air-opt-h-note-cond-src (cond-m opstr d0 args)
-  (if (and (stringp d0) (fx= (len opstr) 4) (equal opstr "h.eq") (pairp args) (pairp (cdr args))
-           (or (eq (xa-air-v-op-tag (nth 0 args)) 'var) (eq (xa-air-v-op-tag (nth 1 args)) 'var)))
-    (put cond-m d0 (list 'eq (nth 0 args) (nth 1 args)))
-    cond-m))
-
 ;; Maps known call.rt runtime primitive names to their statically guaranteed return kind/fixnum fact.
 (def xa-air-opt-h-rt-proven-fact (rtn)
   (cond
@@ -109378,14 +109444,6 @@ pF U2 ^ !pF0 xA8w
           (cons (xa-air-opt-pmap-inter (car cur) (car pm))
                 (xa-air-opt-pmap-inter (cdr cur) (cdr pm))))))))
 
-;; Classifies checks and tests only when their operand spines support the specialized paths.
-(def- xa-air-opt-h-facts-inst-class (opstr dsts args)
-  (cond
-    ((and (equal opstr "h.check") (pairp dsts) (pairp args) (pairp (cdr args))) 'check)
-    ((and (equal opstr "h.is") (pairp dsts) (pairp args) (pairp (cdr args))) 'is)
-    ((and (equal opstr "h.null?") (pairp dsts) (pairp args)) 'null)
-    (t nil)))
-
 ;; Drops a redundant variable check by redirecting its uses to the first dominating checked value, if any.
 (def- xa-air-opt-h-facts-check-subst (subst chk-m d0 x-op kind)
   (let* ((xnm (xa-air-v-op-arg1 x-op))
@@ -109401,26 +109459,6 @@ pF U2 ^ !pF0 xA8w
         (xa-air-opt-h-add-carcdr-parents xvar carcdr-m fm2a 0)
         fm2a))
     fm))
-
-;; Returns a predicate's proven boolean result, or 'unknown when the facts cannot fold it.
-(def- xa-air-opt-h-facts-test-truth (class xf kind)
-  (cond
-    ((eq class 'is)
-     (cond
-       ((xa-air-opt-h-facts-satisfy-p xf kind) t)
-       ((xa-air-opt-h-facts-disjoint-p xf kind) nil)
-       (t 'unknown)))
-    ((xa-air-opt-h-facts-is-nil-p xf) t)
-    ((xa-air-opt-h-facts-non-nil-p xf) nil)
-    (t 'unknown)))
-
-;; Records the variable tested by an unfolded predicate so its outgoing edges can learn different facts.
-(def- xa-air-opt-h-facts-test-source (class cond-m d0 x-op kind)
-  (if (eq (xa-air-v-op-tag x-op) 'var)
-    (put cond-m d0 (if (eq class 'is)
-                    (list 'is kind (xa-air-v-op-arg1 x-op))
-                    (list 'null (xa-air-v-op-arg1 x-op))))
-    cond-m))
 
 ;; Infers an opcode's result fact, including fixnum add/sub when the range evidence rules out overflow.
 (def- xa-air-opt-h-facts-result (single-dst opstr args cint-m shr1-m)
@@ -109514,7 +109552,7 @@ pF U2 ^ !pF0 xA8w
            (npre-fm (if is-ce fm pre-fm))
            (npre-chk (if is-ce chk-m pre-chk))
            (nhas-ce (or has-ce is-ce))
-           (class (xa-air-opt-h-facts-inst-class opstr dsts args)))
+           (class (xa-air-opt-h-facts-inst-class opstr dsts args cond-m)))
       (cond
         ((eq class 'check)
          (let* ((kind (xa-air-v-op-arg1 (nth 0 args)))
@@ -109547,9 +109585,9 @@ pF U2 ^ !pF0 xA8w
                  (xa-air-opt-l-sr-acc insts i nins acc chg (or sub-chg fchg)) (or chg sub-chg fchg))))))
 
         (class
-         (let* ((is-kind (eq class 'is))
-                (kind (if is-kind (xa-air-v-op-arg1 (nth 0 args)) nil))
-                (x-op (if is-kind (nth 1 args) (nth 0 args)))
+         (let* ((spec (xa-air-opt-h-facts-test-spec class opstr args cond-m))
+                (kind (cdr spec))
+                (x-op (car spec))
                 (xf (xa-air-opt-h-op-facts x-op fm))
                 (truth (xa-air-opt-h-facts-test-truth class xf kind)))
            (if (eq truth 'unknown)
