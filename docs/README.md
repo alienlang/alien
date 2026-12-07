@@ -56,6 +56,7 @@ Start with the [README](../README.md) for highlights, runnable examples, quickst
 - **[Multi-Target Phase 2B & Phase 3 Design](MULTI-TARGET-PHASE2B-3-DESIGN.md)**: Apple runtime parity (`kqueue` ACR, PAL), Android NDK, WebAssembly (`wasm32`/`wasi`), Windows x64 (`COFF64`/Win32 PAL), FFI v2 callbacks, and the `exact-markdown` PoC.
 - **[Wave-T15 Type System Design](WAVE-T15-DESIGN.md)**: Multi-parameter traits, associated types, and typed structural record maps specification.
 - **[Wave-T18 Language Design](WAVE-T18-DESIGN.md)**: Record and type patterns with exhaustive typed `match` and `if-some`/`if-match`, effect-polymorphic traits with object-safe `(dyn Trait)` existentials, and zero-cost read-only borrows `(&T)` with branch-merge FBIP and the heterogeneous-list negative-claim closure.
+- **[Wave-T21 Language Design](WAVE-T21-DESIGN.md)**: Draft specification of zero-cost nominal `newtype` (compiler-native, erased to the base representation), read-only `!T` / `&T` borrows inside pure `par-let` with idiomatic `&T` render views, linear length arithmetic on `(vec T N)` with `vec-append` / `vec-push` / `vec-sub` and guard-derived bounds-check elimination, and closed-world `(dyn Trait)` plus inline refinement and `let` / `lambda` predicate support in `alien-verify` and `alien-lean`.
 
 ## Benchmarks & Examples
 
