@@ -1,0 +1,297 @@
+;;; Analytic, unit-curvature Dubins and Reeds-Shepp words in SE(2).
+;;; Reeds and Shepp, Pacific J. Math. 145 (1990), 367-393, equations 8.1-8.11.
+(module exp.mplan_curves
+  (import result :as r)
+  (import exp.ml.math_pure :as m)
+  (import exp.geo_ellipsoid :as trig)
+  (export MplanCurve mplan-dubins-shortest mplan-dubins-word mplan-dubins-sample
+    mplan-rs-shortest mplan-rs-word mplan-rs-sample mplan-curve-data mplan-curve-replay
+    MplanLimits mplan-limits mplan-default-limits mplan-limits-data)
+
+  ;; Cap both logical items and packed lanes before anything allocates a workspace.
+  (struct MplanLimits (items int) (lanes int))
+  ;; Both fields must be positive fixnums within Alien's vector limit.
+  (def- good-limits? ((items i64) (lanes i64)) -> bool
+    (and (fx> items 0) (fx<= items 33554432) (fx> lanes 0) (fx<= lanes 33554432)))
+  ;; Set the per-vector lane and problem-size limits for planners and trajectories.
+  (def mplan-limits ((items int) (lanes int)) -> (r/Result MplanLimits str)
+    (if (and (fixnump items) (fixnump lanes) (good-limits? items lanes))
+      (r/Ok (make-mplanlimits items lanes)) (r/Err "mplan: invalid allocation limits")))
+  ;; Default limits accommodate interactive requests without allocating eagerly.
+  (def mplan-default-limits () -> MplanLimits (make-mplanlimits 8192 2097152))
+  ;; Validate raw storage before feeding either cap into machine arithmetic.
+  (def (mplan-limits-data a) ((raw a)) -> (r/Result (tuple i64 i64) str)
+    (if (and (vecp raw) (mplanlimits-p raw))
+      (let (((v (vec a)) (narrow raw)))
+        (if (fx= (len v) 3)
+          (let ((a (at v 1)) (b (at v 2)))
+            (if (and (fixnump a) (fixnump b) (good-limits? a b))
+              (let* (((i i64) (narrow a)) ((n i64) (narrow b)) ((d (tuple i64 i64)) (vec i n))) (r/Ok d))
+              (r/Err "mplan: invalid allocation limits")))
+          (r/Err "mplan: malformed limits")))
+      (r/Err "mplan: malformed limits")))
+
+  ;; The query's pose vectors and signed unit-radius lengths define a compact path.
+  (struct MplanCurve (start f64-vec) (goal f64-vec) (radius f64) (word str) (arcs f64-vec) (reverse? bool))
+  ;; An empty word is an infeasible candidate; the third lane is total unit length.
+  (type Candidate (tuple str f64-vec f64))
+
+  ;; Narrow a shape only after checking the unchecked representation.
+  (def- (narrow a b) ((v a)) -> b (let ((i 1)) (at (vec 0 v) i)))
+  ;; Allow finite inputs, including signed zero.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; Comparisons for scalars already admitted to the finite domain.
+  (defmacro ge (a b) `(not (f64< ,a ,b)))
+  ;; Non-strict ordering for finite travel lengths.
+  (defmacro le (a b) `(not (f64> ,a ,b)))
+  ;; Absolute normalized segment length.
+  (def- mag ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+  ;; Shorter of two nonnegative travel lengths.
+  (def- minf ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+  ;; Avoid cancellation in the circular chord near zero.
+  (def- sin-half ((x f64)) -> f64 (f64* 2.0 (m/sin (f64* 0.5 x))))
+  ;; atan2 form of arcsin for arguments in [0,1].
+  (def- asin-pos ((x f64)) -> f64
+    (let ((y (minf x 1.0))) (trig/geo-atan2 y (f64sqrt (f64* (f64- 1.0 y) (f64+ 1.0 y))))))
+  ;; atan2 form keeps precision near both ends of the cosine range.
+  (def- acos-pos ((x f64)) -> f64
+    (let ((y (minf x 1.0))) (trig/geo-atan2 (f64sqrt (f64* (f64- 1.0 y) (f64+ 1.0 y))) y)))
+  ;; All internal angles are within two revolutions of zero.
+  (def- wrap ((x f64)) -> f64
+    (cond ((f64> x 3.141592653589793) (wrap (f64- x 6.283185307179586)))
+          ((f64< x -3.141592653589793) (wrap (f64+ x 6.283185307179586)))
+          (t x)))
+  ;; For arbitrary finite headings, use the libm argument reducer outside the small range.
+  (def- heading ((x f64)) -> f64
+    (if (f64< (mag x) 6.283185307179586) (f64* 1.0 (wrap x)) (trig/geo-atan2 (m/sin x) (m/cos x))))
+  ;; A tiny negative wrap residual represents zero turn, not a full revolution.
+  (def- advance ((x f64)) -> f64
+    (let ((z (wrap x)))
+      (cond ((f64< z -2.0e-15) (f64+ z 6.283185307179586))
+            ((f64< z 0.0) 0.0)
+            (t z))))
+  ;; Check a pose before reading its three lanes.
+  (def- pose? ((v f64-vec)) -> bool
+    (and (fx= (len v) 3) (finite? (f64-vec-ref v 0)) (finite? (f64-vec-ref v 1)) (finite? (f64-vec-ref v 2))))
+  ;; Stable small-vector construction without a list of boxed floats.
+  (defmacro lanes (&rest xs) `(lanes-set (f64-vec-make ,(len xs) 0.0) 0 ,@xs))
+  ;; Emit constant-index stores into a fresh packed vector.
+  (defmacro lanes-set (v i &rest xs)
+    (if (null xs) v `(lanes-set (f64-vec-set ,v ,i ,(car xs)) ,(+ i 1) ,@(cdr xs))))
+  ;; Total variation of signed lengths is the arc length, including both gears.
+  (def- arc-sum ((v f64-vec) (i i64) (a f64)) -> f64
+    (if (fx= i (len v)) a (arc-sum v (fx+ i 1) (f64+ a (mag (f64-vec-ref v i))))))
+  ;; Build a candidate after its analytic feasibility checks pass.
+  (def- candidate ((w str) (v f64-vec)) -> Candidate (vec w v (arc-sum v 0 0.0)))
+  ;; Infeasible instances are not used in shortest-path comparisons.
+  (def- absent () -> Candidate (vec "" (f64-vec-make 0 0.0) 0.0))
+  ;; Preserve the first candidate in exact ties for deterministic enumeration.
+  (def- better ((a Candidate) (b Candidate)) -> Candidate
+    (if (and (fx> (len (at b 0)) 0) (or (fx= (len (at a 0)) 0) (f64< (at b 2) (at a 2)))) b a))
+
+  ;; The common tangent of the initial and final turning circles for LSL or LSR.
+  (def- csc ((x f64) (y f64) (phi f64) (s f64) (c f64) (opposite bool) (reverse? bool)) -> Candidate
+    (let* ((dx (if opposite (f64+ x s) (f64- x s)))
+           (dy (if opposite (f64- y (f64+ 1.0 c)) (f64+ (f64- y 1.0) c)))
+           (d (trig/geo-hypot dx dy)))
+      (if (and opposite (f64< d 2.0)) (absent)
+        (let* ((u (if opposite (f64sqrt (f64* (f64- d 2.0) (f64+ d 2.0))) d))
+               ;; For coincident circles the tangent direction is free. Scale the absolute
+               ;; tolerance with the turn so that a tiny genuine translation keeps its direction.
+               (tiny (minf 2.0e-15 (f64* 4.0e-14 (mag phi))))
+               (a (if (and (not opposite) (le d tiny)) 0.0 (trig/geo-atan2 dy dx)))
+               (t0 (f64+ a (if opposite (trig/geo-atan2 2.0 u) 0.0)))
+               (v0 (if opposite (f64- t0 phi) (f64- phi t0)))
+               (t1 (if reverse? (wrap t0) (advance t0))) (v (if reverse? (wrap v0) (advance v0))))
+          (if (and reverse? (or (f64< t1 -2.0e-15) (f64< v -2.0e-15))) (absent)
+            (candidate (if opposite "LSR" "LSL") (lanes t1 u v)))))))
+  ;; The middle circle intersects the two radius-two circles around the L centers.
+  (def- ccc ((x f64) (y f64) (phi f64) (s f64) (c f64) (mode i64)) -> Candidate
+    (let* ((reverse? (fx> mode 0)) (dx (f64- x s)) (dy (f64+ (f64- y 1.0) c))
+           (d (trig/geo-hypot dx dy)))
+      (if (f64> d 4.0) (absent)
+        (let* ((half (asin-pos (f64* d 0.25)))
+               (u (if reverse? (f64* -2.0 half) (f64- 6.283185307179586 (f64* 2.0 half))))
+               (raw (f64+ (trig/geo-atan2 dy dx) (f64- 3.141592653589793 half)))
+               (a (if reverse? (wrap raw) (advance raw)))
+               (b (f64+ (f64- phi a) u)) (v (if reverse? (wrap b) (advance b))))
+          (if (and reverse? (or (f64< a -2.0e-15) (if (fx= mode 1) (f64< v -2.0e-15) (f64> v 2.0e-15)))) (absent)
+            (candidate "LRL" (lanes a u v)))))))
+  ;; Recover the first turn from the argument of the sum of the three circle offsets.
+  (def- four-turns ((dx f64) (dy f64) (phi f64) (u f64) (w f64) (last-forward bool)) -> Candidate
+    (let* ((delta (f64- w u))
+           (qx (f64+ (m/sin u) (m/sin delta)))
+           (qy (f64- (f64- (m/cos u) (m/cos delta)) 1.0))
+           (a (wrap (f64- (trig/geo-atan2 dy dx) (trig/geo-atan2 qy qx))))
+           (v (wrap (f64- (f64+ a delta) phi))))
+      (if (and (ge a -2.0e-15) (if last-forward (ge v -2.0e-15) (le v 2.0e-15)))
+        (candidate "LRLR" (lanes a u w v)) (absent))))
+  ;; Four circles with equal-magnitude interior turns, in either admissible gear pattern.
+  (def- cccc ((x f64) (y f64) (phi f64) (s f64) (c f64) (same-gear bool)) -> Candidate
+    (let* ((dx (f64+ x s))
+           (dy (f64- y (f64+ 1.0 c)))
+           (d (trig/geo-hypot dx dy)))
+      (cond
+        (same-gear
+         (if (or (f64< d 2.0) (f64> d 4.47213595499958)) (absent)
+           (let ((u (f64- 0.0 (acos-pos (f64* (f64- 20.0 (f64* d d)) 0.0625)))))
+             (four-turns dx dy phi u u t))))
+        ((f64> d 2.0) (absent))
+        (t
+         (let ((u (acos-pos (f64* (f64+ 2.0 d) 0.25)))) (four-turns dx dy phi u (f64- 0.0 u) nil))))))
+  ;; Solve the tangent after fixing one or two reverse quarter-circle turns.
+  (def- quarter ((x f64) (y f64) (phi f64) (s f64) (c f64) (kind i64)) -> Candidate
+    (let* ((same (fx= kind 0)) (two (fx= kind 2))
+           (dx (if same (f64- x s) (f64+ x s)))
+           (dy (if same (f64+ (f64- y 1.0) c) (f64- y (f64+ 1.0 c))))
+           (d (trig/geo-hypot dx dy)) (h 1.5707963267948966))
+      (if (f64< d (cond (same 2.8284271247461903) (two 4.47213595499958) (t 2.0))) (absent)
+        (let* ((p (if (fx= kind 1) d (f64sqrt (f64* (f64- d 2.0) (f64+ d 2.0)))))
+               (u (f64- (if two 4.0 2.0) p))
+               (offset (if (fx= kind 1) h (trig/geo-atan2 p -2.0)))
+               (a (wrap (f64+ (trig/geo-atan2 dy dx) offset)))
+               (v (wrap (cond (same (f64- (f64- phi h) a)) (two (f64- a phi)) (t (f64- (f64+ a h) phi))))))
+          (cond ((or (f64< a -2.0e-15) (if two (f64< v -2.0e-15) (f64> v 2.0e-15))) (absent))
+                (two (candidate "LRSLR" (lanes a -1.5707963267948966 u -1.5707963267948966 v)))
+                (t (candidate (if same "LRSL" "LRSR") (lanes a -1.5707963267948966 u v))))))))
+  ;; Enumerate the CSC, CCC, CCCC, CCSC and CCSCC generators before symmetry.
+  (def- rs-base ((x f64) (y f64) (phi f64) (s f64) (c f64) (base i64)) -> Candidate
+    (case base
+      ((0) (csc x y phi s c nil t)) ((1) (csc x y phi s c t t)) ((2) (ccc x y phi s c 1)) ((8 11) (ccc x y phi s c 2))
+      ((3) (cccc x y phi s c nil)) ((4) (cccc x y phi s c t))
+      ((5 9) (quarter x y phi s c 0)) ((6 10) (quarter x y phi s c 1)) ((7) (quarter x y phi s c 2))
+      (else (ccc x y phi s c 0))))
+  ;; Reverse sequence and/or reflect curvature, independently of changing gear.
+  (def- transform ((c Candidate) (back bool) (reflect bool) (flip bool) (i i64) (w str) (v !f64-vec) (cost f64)) -> Candidate
+    (let ((n (len (at c 0))))
+      (if (fx= i n) (vec w v cost)
+        (let* ((j (if back (fx- (fx- n 1) i) i)) (b (byte (at c 0) j)) (z (f64-vec-ref (at c 1) j)))
+          (transform c back reflect flip (fx+ i 1)
+            (cat w (cond ((fx= b 83) "S") ((eq reflect (fx= b 76)) "R") (t "L")))
+            (f64-vec-set v i (if flip (f64- 0.0 z) z)) (f64+ cost (mag z)))))))
+  ;; Apply the four sign/reflection combinations to each of twelve signed generators.
+  (def- rs-at ((p f64-vec) (id i64)) -> Candidate
+    (let* ((base (fx/ id 4)) (flip (not (fx= (fxand id 1) 0))) (reflect (not (fx= (fxand id 2) 0)))
+           (back (and (fx>= base 8) (fx<= base 10)))
+           (u (f64-vec-ref p (if back 5 0))) (v (f64-vec-ref p (if back 6 1)))
+           (phi (f64-vec-ref p 2)) (s (f64-vec-ref p 3)) (co (f64-vec-ref p 4)) (same (eq flip reflect))
+           (c (rs-base (if flip (f64- 0.0 u) u) (if reflect (f64- 0.0 v) v)
+                       (if same phi (f64- 0.0 phi)) (if same s (f64- 0.0 s)) co base)))
+      (if (or (fx= (len (at c 0)) 0) (not (or back reflect flip))) c
+        (transform c back reflect flip 0 "" (f64-vec-make (len (at c 0)) 0.0) 0.0))))
+  ;; Reflect the three left-leading Dubins words to generate the right-leading three.
+  (def- dubins-at ((p f64-vec) (id i64)) -> Candidate
+    (let* ((sign (if (fx< id 3) 1.0 -1.0)) (k (fxmod id 3))
+           (x (f64-vec-ref p 0)) (y (f64* sign (f64-vec-ref p 1))) (phi (f64* sign (f64-vec-ref p 2)))
+           (s (f64* sign (f64-vec-ref p 3))) (co (f64-vec-ref p 4))
+           (c (if (fx= k 2) (ccc x y phi s co 0) (csc x y phi s co (fx= k 1) nil))))
+      (if (or (fx< id 3) (fx= (len (at c 0)) 0)) c (transform c nil t nil 0 "" (f64-vec-make 3 0.0) 0.0))))
+  ;; Scan without keeping all candidates in memory. Forward-only words are legal RS fallbacks.
+  (def- search ((p f64-vec) (reverse? bool) (i i64) (end i64) (best Candidate)) -> Candidate
+    (if (fx= i end) best
+      (search p reverse? (fx+ i 1) end (better best (if reverse? (rs-at p i) (dubins-at p i))))))
+  ;; Rotate and scale into the start frame so all analytic constructions use unit radius.
+  (def- local-goal ((a f64-vec) (b f64-vec) (rho f64)) -> f64-vec
+    (let* ((h (heading (f64-vec-ref a 2))) (s (m/sin h)) (c (m/cos h))
+           (x (f64/ (f64- (f64-vec-ref b 0) (f64-vec-ref a 0)) rho))
+           (y (f64/ (f64- (f64-vec-ref b 1) (f64-vec-ref a 1)) rho)))
+      (lanes (f64+ (f64* c x) (f64* s y)) (f64- (f64* c y) (f64* s x))
+        (wrap (f64- (heading (f64-vec-ref b 2)) h)))))
+  ;; Reuse goal trigonometry and the reversed problem frame across all signed generators.
+  (def- goal-frame ((p f64-vec)) -> f64-vec
+    (let* ((x (f64-vec-ref p 0)) (y (f64-vec-ref p 1)) (phi (f64-vec-ref p 2)) (s (m/sin phi)) (c (m/cos phi)))
+      (lanes x y phi s c (f64+ (f64* x c) (f64* y s)) (f64- (f64* x s) (f64* y c)))))
+  ;; Limit intermediate products to a representable domain and fail closed on overflow.
+  (def- query ((a f64-vec) (b f64-vec) (rho f64) (reverse? bool) (id i64)) -> (r/Result MplanCurve str)
+    (if (not (and (pose? a) (pose? b) (finite? rho) (f64> rho 0.0))) (r/Err "mplan: invalid pose or radius")
+      (let ((p (local-goal a b rho)))
+        (if (not (and (pose? p) (le (mag (f64-vec-ref p 0)) 1.0e150) (le (mag (f64-vec-ref p 1)) 1.0e150)))
+          (r/Err "mplan: normalized displacement out of range")
+          (let* ((frame (goal-frame p))
+                 (c (cond ((fx>= id 0) (if reverse? (rs-at frame id) (dubins-at frame id)))
+                          (t (let ((d (search frame nil 0 6 (absent)))) (if reverse? (search frame t 0 48 d) d)))))
+                 (length (f64* rho (at c 2))))
+            (if (or (fx= (len (at c 0)) 0) (not (finite? length)) (not (finite-world? a length)) (and (f64= length 0.0) (f64> (at c 2) 0.0)))
+              (r/Err "mplan: infeasible word or unrepresentable length")
+              (r/Ok (make-mplancurve a b rho (at c 0) (at c 1) reverse?))))))))
+  ;; Minimize forward length over the six Dubins words.
+  (def mplan-dubins-shortest ((a f64-vec) (b f64-vec) (rho f64)) -> (r/Result MplanCurve str) (query a b rho nil -1))
+  ;; Request a single word: LSL, LSR, LRL, RSR, RSL, RLR in that order.
+  (def mplan-dubins-word ((a f64-vec) (b f64-vec) (rho f64) (id int)) -> (r/Result MplanCurve str)
+    (if (and (fixnump id) (fx>= id 0) (fx< id 6)) (query a b rho nil id) (r/Err "mplan: invalid Dubins word")))
+  ;; Minimize total travel including reverse arcs over all canonical signed words.
+  (def mplan-rs-shortest ((a f64-vec) (b f64-vec) (rho f64)) -> (r/Result MplanCurve str) (query a b rho t -1))
+  ;; Request one of 48 candidates; low bits select timeflip and reflection respectively.
+  (def mplan-rs-word ((a f64-vec) (b f64-vec) (rho f64) (id int)) -> (r/Result MplanCurve str)
+    (if (and (fixnump id) (fx>= id 0) (fx< id 48)) (query a b rho t id) (r/Err "mplan: invalid Reeds-Shepp word")))
+
+  ;; Reject wrong segment tags, non-finite lengths and reverse travel in a Dubins word.
+  (def- valid-arcs? ((w str) (v f64-vec) (reverse? bool) (i i64)) -> bool
+    (or (fx= i (len v))
+      (let ((b (byte w i)) (z (f64-vec-ref v i)))
+        (and (or (fx= b 76) (fx= b 82) (fx= b 83)) (finite? z)
+             (or reverse? (ge z 0.0)) (or (fx= b 83) (le (mag z) 6.283185307179586))
+             (valid-arcs? w v reverse? (fx+ i 1))))))
+  ;; Verify field tags and lengths before any generated accessor is used.
+  (def- (shape? a) ((v (vec a))) -> bool
+    (and (fx= (len v) 7) (f64-vecp (at v 1)) (f64-vecp (at v 2)) (f64p (at v 3))
+         (stringp (at v 4)) (f64-vecp (at v 5)) (or (null (at v 6)) (eq (at v 6) t))))
+  ;; Expose signed normalized arcs alongside the physical length without trusting forged shapes.
+  (def (mplan-curve-data a) ((raw a)) -> (r/Result (tuple str f64-vec f64 f64) str)
+    (if (not (and (vecp raw) (mplancurve-p raw) (shape? (narrow raw)))) (r/Err "mplan: malformed curve")
+      (let* (((p MplanCurve) (narrow raw)) (w (mplancurve-word p)) (v (mplancurve-arcs p))
+             (rho (mplancurve-radius p)) (n (len w)))
+        (if (and (pose? (mplancurve-start p)) (pose? (mplancurve-goal p)) (finite? rho) (f64> rho 0.0)
+                 (fx>= n 3) (fx<= n 5) (fx= (len v) n) (valid-arcs? w v (mplancurve-reverse? p) 0))
+          (let ((length (f64* rho (arc-sum v 0 0.0))))
+            (if (and (finite? length) (finite-world? (mplancurve-start p) length)
+                     (consistent? (local-goal (mplancurve-start p) (mplancurve-goal p) rho) w v))
+              (r/Ok (vec w v rho length)) (r/Err "mplan: inconsistent curve geometry or length")))
+          (r/Err "mplan: invalid curve fields")))))
+  ;; Integrate using the exact chord at the midpoint heading, including tiny signed arcs.
+  (def- travel ((w str) (v f64-vec) (i i64) (left f64) (rho f64) (x f64) (y f64) (h f64)) -> f64-vec
+    (if (or (fx= i (len v)) (le left 0.0)) (lanes x y (wrap h))
+      (let* ((z (f64-vec-ref v i)) (step (minf left (mag z))) (b (byte w i))
+             (s (if (f64< z 0.0) (f64- 0.0 step) step))
+             (turn (cond ((fx= b 83) 0.0) ((fx= b 76) s) (t (f64- 0.0 s))))
+             (mid (f64+ h (f64* 0.5 turn)))
+             (chord (f64* rho (if (fx= b 83) s (sin-half s)))))
+        (travel w v (fx+ i 1) (f64- left step) rho
+          (f64+ x (f64* chord (m/cos mid))) (f64+ y (f64* chord (m/sin mid))) (wrap (f64+ h turn))))))
+  ;; The total travel bounds every intermediate coordinate, even in a forged path.
+  (def- finite-world? ((a f64-vec) (length f64)) -> bool
+    (and (finite? (f64+ (mag (f64-vec-ref a 0)) length)) (finite? (f64+ (mag (f64-vec-ref a 1)) length))))
+  ;; Reject an externally constructed word whose analytic endpoint disagrees with its stored goal.
+  (def- consistent? ((p f64-vec) (w str) (v f64-vec)) -> bool
+    (and (pose? p)
+      (let* ((d (arc-sum v 0 0.0)) (z (travel w v 0 1.7976931348623157e308 1.0 0.0 0.0 0.0))
+             (tol (f64* 1.5e-14 (f64+ 1.0 d))))
+        (and (f64< (mag (wrap (f64- (f64-vec-ref z 2) (f64-vec-ref p 2)))) 1.5e-14)
+             (f64< (mag (f64- (f64-vec-ref z 0) (f64-vec-ref p 0))) tol)
+             (f64< (mag (f64- (f64-vec-ref z 1) (f64-vec-ref p 1))) tol)))))
+  ;; Reintegrate the full word independently of the destination, useful for diagnostics.
+  (def (mplan-curve-replay a) ((raw a)) -> (r/Result f64-vec str)
+    (match (mplan-curve-data raw)
+      ((r/Err e) (r/Err e))
+      ((r/Ok d)
+       (let* (((p MplanCurve) (narrow raw)) (a (mplancurve-start p))
+              (z (travel (at d 0) (at d 1) 0 1.7976931348623157e308 (at d 2)
+                   (f64-vec-ref a 0) (f64-vec-ref a 1) (heading (f64-vec-ref a 2)))))
+         (if (pose? z) (r/Ok z) (r/Err "mplan: nonfinite replay"))))))
+  ;; Enforce path kind and arc range; preserve the exact user-supplied knot poses.
+  (def- (sample a) ((raw a) (s f64) (reverse? bool)) -> (r/Result f64-vec str)
+    (match (mplan-curve-data raw)
+      ((r/Err e) (r/Err e))
+      ((r/Ok d)
+       (let* (((p MplanCurve) (narrow raw)) (a (mplancurve-start p)) (length (at d 3)))
+         (cond ((not (and (eq reverse? (mplancurve-reverse? p)) (finite? s) (ge s 0.0) (le s length)))
+                (r/Err "mplan: invalid arc length or path kind"))
+               ((f64= s length) (r/Ok (mplancurve-goal p)))
+               ((f64= s 0.0) (r/Ok a))
+               (t (let ((z (travel (at d 0) (at d 1) 0 (f64/ s (at d 2)) (at d 2)
+                             (f64-vec-ref a 0) (f64-vec-ref a 1) (heading (f64-vec-ref a 2)))))
+                    (if (pose? z) (r/Ok z) (r/Err "mplan: nonfinite sample")))))))))
+  ;; Sample a forward-only path by physical distance.
+  (def (mplan-dubins-sample a) ((p a) (s f64)) -> (r/Result f64-vec str) (sample p s nil))
+  ;; Sample a reversible path by physical distance, not signed displacement.
+  (def (mplan-rs-sample a) ((p a) (s f64)) -> (r/Result f64-vec str) (sample p s t)))

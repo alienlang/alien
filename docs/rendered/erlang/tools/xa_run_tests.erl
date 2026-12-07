@@ -2737,6 +2737,8 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/mplan/alien_arm.aln",
+        "bench/mplan/run.aln",
         "bench/poly2d/alien_arm.aln",
         "bench/poly2d/run.aln",
         "bench/gopt/alien_arm.aln",
@@ -2934,6 +2936,8 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_mplan_ompl_test.aln",
+        "tests/exp_mplan_ompl_edge_test.aln",
         "tests/exp_poly2d_bool_test.aln",
         "tests/exp_poly2d_bool_edge_test.aln",
         "tests/exp_poly2d_offset_regress_test.aln",
@@ -4039,6 +4043,14 @@ xrt_wave1_exp_jobs_a(Repo, EnvS, Wd) ->
 % local
 xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
     [
+        xrt_cmd_job(
+            "exp-mplan-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["mplan"]),
+            EnvS,
+            Wd,
+            nil
+        ),
         xrt_cmd_job(
             "exp-manifold-test",
             "",

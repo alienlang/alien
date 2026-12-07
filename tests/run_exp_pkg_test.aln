@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/run_exp_pkg_test.aln -- Test runner for the lib/exp experimental package tier
-;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|timeseries|scicomp|stiff_dae|nlp_opt|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold] ...
+;;; Usage: [ALIEN_BIN=... | ALIEN=...] ./tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|specfn|stats|dist_copula|pgm|survival|econ|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|timeseries|scicomp|stiff_dae|nlp_opt|fem|fem2d|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|nurbs|ot|gp_bo|multigrid|stoch|sig_stats|gopt|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|nfilt|ecc|pcloud|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold] ...
 ;;;   gopt  Pure CMA-ES, SHADE/DE, Nelder-Mead, Powell, and DIRECT; AIR-L, target parity and 51,200 edge trials.
 ;;;   manifold Geometric and cluster oracles, AIR-L, cross-target SHA-256 and 52,800 bounded cases per heap mode.
 ;;;   poly2d Pure exact polygon overlay, triangulation, support and visibility oracles plus 51,200 edge trials.
@@ -4085,7 +4085,7 @@
                "exp.physics3d edges -O2 GC64K" "main" marker limits)))))))
 
 ;; Verify every emitted zero-capability AIR-L module with the native CFG/SSA checker.
-(def- robo-air-checks ((repo-dir str) (alien str) (tmp-dir str) (ir str) (mods (list str)) (tally (pair i64 i64)))
+(def- verify-exp-air-modules ((repo-dir str) (alien str) (tmp-dir str) (ir str) (mods (list str)) (tally (pair i64 i64)))
   -> (pair i64 i64) (!io !exec)
   (if (null mods) tally
     (let* ((name (car mods)) (out (sh/path-join tmp-dir (cat name ".air.l")))
@@ -4094,7 +4094,7 @@
                      (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--emit-air-l"
                        "--file" (cat "lib/exp/" name ".aln") "--out" out) nil nil)
                    (run-marker-check repo-dir (cat name " AIR-L verification") (list ir "--air-file" out) nil "IR-VERIFY PASS"))))
-      (robo-air-checks repo-dir alien tmp-dir ir (cdr mods) next))))
+      (verify-exp-air-modules repo-dir alien tmp-dir ir (cdr mods) next))))
 
 ;; Bound elapsed time, heap usage, and process RSS under both runtime nursery sizes.
 (def- robo-edge-bounds ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
@@ -4117,7 +4117,7 @@
   (let* ((mods (list "robo_spatial" "robo_dyn" "robo_ik"))
          (ir-local (sh/path-join repo-dir "build/alien-ir-verify"))
          (ir (if (sh/exec-p ir-local) ir-local (sh/which "alien-ir-verify")))
-         (before (if (stringp ir) (robo-air-checks repo-dir alien tmp-dir ir mods tally)
+         (before (if (stringp ir) (verify-exp-air-modules repo-dir alien tmp-dir ir mods tally)
                    (progn (print "[SKIP] exp.robo AIR-L verification: alien-ir-verify not found") tally))))
     (->> before
       (run-catalog-count repo-dir)
@@ -4128,6 +4128,28 @@
         "(import exp.robo_spatial :as s)\n(def main () (s/make-robomodel nil nil nil nil))\n" "not exported")
       (transcript-parity repo-dir alien tmp-dir "exp_robo" "tests/exp_robo_dyn_ik_test.aln")
       (robo-edge-bounds repo-dir alien tmp-dir))))
+
+;; Verify every strict motion-planning module, transcript parity, and bounded malformed inputs.
+(def- run-mplan ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((mods (list "mplan_curves" "mplan_rrt" "mplan_traj"))
+         (local (sh/path-join repo-dir "build/alien-ir-verify"))
+         (ir (if (sh/exec-p local) local (sh/which "alien-ir-verify")))
+         (base (if (stringp ir) (verify-exp-air-modules repo-dir alien tmp-dir ir mods tally)
+                 (progn (print "[SKIP] mplan AIR-L verification: alien-ir-verify not found") tally))))
+    (->> base
+      (run-catalog-count repo-dir)
+      (run-pdf-compiles repo-dir alien tmp-dir mods)
+      (run-reject-check repo-dir alien tmp-dir "mplan-private-limits.aln" "mplan raw limits constructor is private"
+        "(import exp.mplan_curves :as c)\n(def main () (c/make-mplanlimits 64 1024))\n" "not exported")
+      (run-reject-check repo-dir alien tmp-dir "mplan-private-roadmap.aln" "mplan raw roadmap constructor is private"
+        "(import exp.mplan_rrt :as p)\n(def main () (p/make-mplanroadmap nil nil nil 1.0))\n" "not exported")
+      (run-reject-check repo-dir alien tmp-dir "mplan-private-trajectory.aln" "mplan raw trajectory constructor is private"
+        "(import exp.mplan_traj :as t0)\n(def main () (t0/make-mplantrajectory 1 7 nil nil nil))\n" "not exported")
+      (transcript-parity repo-dir alien tmp-dir "exp_mplan_ompl" "tests/exp_mplan_ompl_test.aln")
+      (run-peak-live-cases-rt repo-dir alien tmp-dir "exp.mplan 51,200 malformed and wide-int inputs"
+        "tests/exp_mplan_ompl_edge_test.aln" (list "--strict-types" "--caps" "none") (list "main")
+        "MPLAN_EDGE_OK TRIALS=51200 rejects=46080 finite_ok=5120 raises=0 nonfinite_ok=0"
+        (mem-limits 16777216 536870912 0) (list (quote o2) (quote o2gc))))))
 
 ;; Exercise all three strict modules, the deterministic mechanics transcript and the bounded edge campaign.
 (def- run-physics3d ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64)))
@@ -5995,7 +6017,8 @@
          (t76a (if (or all-p (equal section "physics2d")) (run-physics2d repo-dir alien tmp-dir t75) t75))
          (t76 (if (or all-p (equal section "physics3d")) (run-physics3d repo-dir alien tmp-dir t76a) t76a))
          (t76b (if (or all-p (equal section "robo")) (run-robo repo-dir alien tmp-dir t76) t76))
-         (t77 (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76b) t76b))
+         (t76m (if (or all-p (equal section "mplan")) (run-mplan repo-dir alien tmp-dir t76b) t76b))
+         (t77 (if (or all-p (equal section "timeseries")) (run-timeseries repo-dir alien tmp-dir t76m) t76m))
          (t78 (if (or all-p (equal section "scicomp")) (run-scicomp repo-dir alien tmp-dir t77) t77))
          (t79 (if (or all-p (equal section "raytrace")) (run-raytrace repo-dir alien tmp-dir t78) t78))
          (t80 (if (or all-p (equal section "vision")) (run-vision repo-dir alien tmp-dir t79) t79))
@@ -6337,7 +6360,7 @@
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "spectral_pde" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "poly2d" "ann" "ddg" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "ann" "nbody" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
-        "ropecrdt" "http2" "peg" "physics2d" "physics3d" "robo" "timeseries"
+        "ropecrdt" "http2" "peg" "physics2d" "physics3d" "robo" "mplan" "timeseries"
 
         "png" "jpeg" "image" "gif" "sqlite" "git" "flatbuffers" "arrow" "pdf" "fft" "linalg" "tensor_decomp" "autodiff" "geom3d" "delaunay" "hull3d" "ann" "ddg" "nbody" "cone" "cheb" "stats" "ntheory" "sig_stats" "gp_bo" "milp" "combopt" "trees" "binfmt" "bpe" "audio" "tsdb" "search" "geo" "xlsx" "raster" "x509" "automata" "raft"
         "ropecrdt" "http2" "peg" "physics2d" "timeseries"
@@ -6413,7 +6436,7 @@
     (cond
       ((not (all-valid-sections-p sections))
        (progn
-         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|timeseries|scicomp|stiff_dae|nlp_opt|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory] ...")
+         (print-err "usage: tests/run_exp_pkg_test.aln [all|pkg|fs|pure|os|fastpaths|lsp|prop|regex|deflate|zstd|lz4|bzip2xz|crypto|cryptoproto|wasm|archive|sat|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|jpeg|image|gif|sqlite|git|flatbuffers|arrow|pdf|fft|spectral_pde|linalg|tensor_decomp|stats|dist_copula|pgm|survival|econ|sig_stats|gopt|combopt|netflow|textidx|trees|binfmt|bpe|audio|tsdb|ot|search|geo|xlsx|raster|x509|automata|raft|ropecrdt|http2|peg|physics2d|physics3d|robo|mplan|timeseries|scicomp|stiff_dae|nlp_opt|fem|ecc|eccqr|raytrace|vision|pathfind|cp|cas|cas_groebner|dsp|prob|bayes_nuts|bio|autodiff|spice|quant|smt|html5|jsonschema|datalog|geom3d|delaunay|vector|interp_rbf|cheb|cfd|fvm_euler|fdtd|ann|ddg|slam|nbody|control|cone|wavelet|sparse_direct|gp_bo|multigrid|prox_opt|spatial|geodesy|milp|orbital|tsa|ssm|nfilt|sdp|quad_nd|bvp_colloc|hull3d|poly2d|manifold|ntheory] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/exp_pkg_test.aln"))))
        (progn
