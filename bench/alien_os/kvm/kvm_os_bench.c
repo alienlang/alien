@@ -113,7 +113,7 @@ typedef int64_t (*khandler_fn)(int64_t, int64_t, uint8_t *, int64_t, const uint8
 typedef struct { uint64_t fn, p1, l1, p2, l2, pad[3]; } KDesc;
 _Static_assert(sizeof(KDesc) == 64, "descriptor stride is hard-coded in the entry stub");
 
-#define KHANDLER static NOIPA __attribute__((used)) NOSSP
+#define KHANDLER static NOIPA __attribute__((used, aligned(64))) NOSSP
 #define CK_SUFFIX inl
 #define CK_LEAF static inline NOSSP
 #include "kvm_c_kernel.h"

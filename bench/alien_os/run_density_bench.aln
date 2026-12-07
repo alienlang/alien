@@ -6,7 +6,19 @@
 (import density.density_chart :as chart)
 
 ;; Benchmark affinity and work counts are identical across all admitted arms.
-(def- pins () -> str "44,45,46,47")
+(def- pins () -> str "36-39")
+
+;; Both single-core controls inherit the same one-CPU subset of the four-CPU run.
+(def- workload-pins ((id str)) -> str
+  (if (equal id "density_matched_1") "36" (pins)))
+
+;; Keep the handoff comparisons distinct from the original full-batch/serial comparison.
+(def- handoff-p ((id str)) -> bool
+  (or (equal id "density_matched_1") (equal id "density_matched_4")))
+
+;; Both density topologies share memory and timing units.
+(def- density-p ((id str)) -> bool
+  (or (equal id "density_1000") (handoff-p id)))
 
 ;; Keep the source location independent of the scratch build directory.
 (def- source ((name str)) -> str
@@ -47,9 +59,9 @@
   (let* ((alien (require-tool "./build/alien"))
          (verifier (require-tool "./build/alien-ir-verify"))
          (_ (run 60 (list verifier "--strict-unpriv" "--file" (source "density_payload.aln")) nil))
-         (exe (build "density-acr" work (list alien "--acr" "-O2" "--caps" "actors,io,fs-ro" "--lib-dir" "lib"
+         (exe (build "density-acr" work (list alien "--acr" "-O2" "--caps" "actors,io,fs" "--lib-dir" "lib"
                                               "--file" (source "actors.aln") "--out-elf") nil)))
-    (arm "AlienOS L2 / ACR" "ACR capability scope (Verified-MIR SIP prototype)" (list exe) nil)))
+    (arm "AlienOS L2 / ACR" "ACR capability scope" (list exe) nil)))
 
 ;; Report missing C toolchain pieces before building optional native arms.
 (def- missing-c ((gcc (? str))) -> (? str) (!fs-ro !exec)
@@ -103,7 +115,9 @@
     (list (map "id" "density_1000" "operations" 1000 "arms" all
                "memory_scope" "Linux process PSS/RSS exclude VmPTE and kernel stacks; KVM VMM PSS/RSS include guest page tables and exclude host kernel allocations.")
           (map "id" "rpc_pipeline" "operations" 50000 "max_in_flight" 1 "arms" all)
-          (map "id" "fault_storm_100" "operations" 100 "healthy_domains" 900 "arms" isolated))))
+          (map "id" "fault_storm_100" "operations" 100 "healthy_domains" 900 "arms" isolated)
+          (map "id" "density_matched_1" "operations" 1000 "arms" (list acr go))
+          (map "id" "density_matched_4" "operations" 1000 "arms" (list acr go)))))
 
 ;; Reject signed, overlong or malformed fields before converting to bounded fixnums.
 (def- numbers ((parts (list str)) (acc (list i64))) -> (vec i64)
@@ -116,23 +130,27 @@
   (equal (get entry "isolation_tier") "Hardware MMU CR3"))
 
 ;; Validate physical totals, subset relationships and guest backing as distinct measures.
-(def- density-sample ((xs (vec i64)) (entry map)) -> map
+(def- density-sample ((xs (vec i64)) (entry map) (handoff bool)) -> map
   (let* ((pss (at xs 2)) (rss (at xs 3)) (cp (at xs 4)) (cr (at xs 5)) (guest (at xs 6))
          (tier (get entry "isolation_tier")) (hardware (hardware-p entry)))
     (if (not (and (fx> (at xs 1) 0) (fx> cp 0) (fx>= cr cp) (fx>= rss pss)
                   (if (equal tier "Linux OS Process") (and (fx> pss cp) (fx> rss cr)) (and (fx= pss cp) (fx= rss cr)))
-                  (if hardware (and (fx>= guest 24000) (fx<= guest cr) (fx= (at xs 7) 3001)) (fx= guest 0))))
+                  (if hardware (and (fx>= guest 24000) (fx<= guest cr) (fx= (at xs 7) 3001)) (fx= guest 0))
+                  (if handoff (fx= (at xs 7) 9716500) t)))
       (error "inconsistent density sample")
       (let ((m (map "launch_ns" (at xs 0) "ping_ns" (at xs 1) "pss_kib" pss "rss_kib" rss
                     "coordinator_pss_kib" cp "coordinator_rss_kib" cr "guest_resident_kib" guest)))
-        (if hardware (put m "cr3_domain_loads" (at xs 7)) m)))))
+        (cond (hardware (put m "cr3_domain_loads" (at xs 7)))
+              (handoff (put m "checksum" (str (at xs 7))))
+              (t m))))))
 
 ;; Wire checksum is an exact decimal string in JSON (larger than 2^53).
 (def- sample-fields ((id str) (entry map) (xs (vec i64))) -> map
   (let ((n (len xs)))
     (cond
       ((or (fx= n 0) (fx= (at xs 0) 0)) (error "zero or empty sample"))
-      ((and (equal id "density_1000") (fx= n (if (hardware-p entry) 8 7))) (density-sample xs entry))
+      ((and (density-p id) (fx= n (if (or (hardware-p entry) (handoff-p id)) 8 7)))
+       (density-sample xs entry (handoff-p id)))
       ((and (equal id "rpc_pipeline") (fx= n 4) (fx> (at xs 1) 0) (fx>= (at xs 2) (at xs 1))
             (fx>= (at xs 0) (at xs 2)) (fx= (at xs 3) 27347974960210088))
        (map "elapsed_ns" (at xs 0) "p50_ns" (at xs 1) "p99_ns" (at xs 2) "checksum" (str (at xs 3))))
@@ -140,19 +158,36 @@
        (map "recovery_ns" (at xs 0) "recovered" (at xs 1) "healthy_replied" (at xs 2)))
       (t (error (cat "wrong sample shape or checksum for " (get entry "arm") "/" id))))))
 
-;; Tune parked-actor residency only in density; keep the default cache for repeated wake-ups.
+;; Record the software scheduler widths separately from the Linux affinity mask.
+(def- scheduler-width ((id str) (entry map)) -> (? i64)
+  (cond ((equal (get entry "arm") "AlienOS L2 / ACR") (if (equal id "density_matched_4") 4 1))
+        ((equal (get entry "arm") "Go") (if (equal id "density_matched_1") 1 4))
+        (t nil)))
+
+;; Retain compact contexts in the memory-first control, cached contexts for the handoff runs.
 (def- tuning ((id str) (entry map)) -> (list str)
-  (cond
-    ((equal (get entry "arm") "AlienOS L2 / ACR")
-     (list "ALIEN_ACR_WORKERS=1" (if (equal id "density_1000") "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_TC_CACHE=1024")))
-    ((equal (get entry "arm") "Go") (list "GOMAXPROCS=4"))
-    (t nil)))
+  (let ((n (str (scheduler-width id entry))))
+    (cond
+      ((equal (get entry "arm") "AlienOS L2 / ACR")
+       (append (list (cat "ALIEN_ACR_WORKERS=" n) (if (equal id "density_1000") "ALIEN_ACR_TC_CACHE=0" "ALIEN_ACR_TC_CACHE=1024"))
+               (if (handoff-p id) (list "ALIEN_ACR_BUDGET=200") nil)
+               (if (equal id "density_matched_4") (list "ALIEN_ACR_WORK_STEAL=0") nil)))
+      ((equal (get entry "arm") "Go") (list (cat "GOMAXPROCS=" n)))
+      (t nil))))
+
+;; KVM density also tells us whether all requested nested page-table pre-faults ran.
+(def- parse-fields ((id str) (entry map) (parts (list str))) -> map
+  (if (and (density-p id) (hardware-p entry))
+    (let* ((tail (reverse parts)) (prefault (if (pairp tail) (car tail) "")))
+      (if (not (member prefault '("on" "unsupported" "partial"))) (error "missing or invalid KVM prefault mode"))
+      (put (sample-fields id entry (numbers (reverse (cdr tail)) nil)) "prefault" prefault))
+    (sample-fields id entry (numbers parts nil))))
 
 ;; Isolate tuning knobs, bound runtime address space, and inherit exactly the declared affinity.
 (def- sample ((id str) (entry map) (launch (list str))) -> map (!fs-ro !exec)
   (let* ((argv (append launch (tuning id entry) (get entry "argv") (list id)))
          (sample (one-line (run-raw 90 argv nil))))
-    (sample-fields id entry (numbers (s/split-ws sample) nil))))
+    (parse-fields id entry (s/split-ws sample))))
 
 ;; Rotate the first runnable arm every round; keep the original sample order within each arm.
 (def- wave ((id str) (arms (list map)) (launch (list str)) (r i64) (i i64) (n i64) (out map)) -> map (!fs-ro !exec)
@@ -181,7 +216,7 @@
 
 ;; Derive human-readable units from medians of the raw observations.
 (def- summary ((id str) (xs (list map))) -> map
-  (cond ((equal id "density_1000")
+  (cond ((density-p id)
          (let* ((keys '("launch_ns" "ping_ns" "pss_kib" "rss_kib" "coordinator_pss_kib" "coordinator_rss_kib" "guest_resident_kib"))
                 (r (raw-medians (if (has (car xs) "cr3_domain_loads") (cons "cr3_domain_loads" keys) keys) xs (map)))
                 (p (f64 (get r "pss_kib"))) (s (f64 (get r "rss_kib"))))
@@ -197,20 +232,33 @@
 
 ;; Record the sweep's maximum offered concurrency even on hosts where an arm is skipped.
 (def- row-metadata ((id str) (entry map)) -> map
-  (let ((meta (map "arm" (get entry "arm") "isolation_tier" (get entry "isolation_tier") "runtime_env" (apply vec (tuning id entry)))))
-    (if (equal id "density_1000")
-      (if (hardware-p entry)
-        (map-merge meta (map "sweep_mode" "serial" "sweep_max_in_flight" 1))
-        (map-merge meta (map "sweep_mode" "batched" "sweep_max_in_flight" 1000)))
-      meta)))
+  (let* ((n (scheduler-width id entry))
+         (base (map "arm" (get entry "arm") "isolation_tier" (get entry "isolation_tier")
+                    "cpu_list" (workload-pins id) "runtime_env" (apply vec (tuning id entry))))
+         (meta (if n (put base "scheduler_workers" n) base)))
+    (cond ((handoff-p id) (map-merge meta (map "sweep_mode" "one per shard" "sweep_max_in_flight" n)))
+          ((and (density-p id) (hardware-p entry)) (map-merge meta (map "sweep_mode" "serial" "sweep_max_in_flight" 1)))
+          ((density-p id) (map-merge meta (map "sweep_mode" "batched" "sweep_max_in_flight" 1000)))
+          (t meta))))
+
+;; Preserve counts as well as per-sample provenance; a mixed run must not look fully prefaulted.
+(def- prefault-counts ((xs (list map)) (counts (map str i64))) -> (map str i64)
+  (if (null xs) counts
+    (let ((mode (get (car xs) "prefault")))
+      (prefault-counts (cdr xs) (put counts mode (fx+ 1 (get counts mode)))))))
 
 ;; Render each unavailable arm once per workload and leave its reason in the JSON.
 (def- row ((id str) (entry map) (out map)) -> map !io
   (let* ((name (get entry "arm")) (why (get entry "skip_reason")) (meta (row-metadata id entry)))
     (if why (progn (print (cat "[SKIP] " id "/" name ": " why))
                    (map-merge meta (map "status" "skipped" "reason" why)))
-      (let ((xs (reverse (get out name))))
-        (map-merge meta (map "status" "measured" "samples" (apply vec xs) "median" (summary id xs)))))))
+      (let* ((xs (reverse (get out name)))
+             (measured (map-merge meta (map "status" "measured" "samples" (apply vec xs) "median" (summary id xs)))))
+        (cond ((has (car xs) "prefault")
+               (put measured "prefault_counts" (prefault-counts xs (map "on" 0 "unsupported" 0 "partial" 0))))
+              ((and (equal id "density_matched_4") (equal name "AlienOS L2 / ACR"))
+               (put measured "worker_placement" "Four distinct scheduler threads, checked before and after the timed sweep"))
+              (t measured))))))
 
 ;; Report every arm in presentation order, including explicit skip diagnostics.
 (def- rows ((id str) (arms (list map)) (samples map) (acc (list map))) -> (vec map) !io
@@ -231,9 +279,11 @@
     (put w "arms" (rows id arms samples nil))))
 
 ;; Run workloads sequentially so they do not compete on the pinned CPUs.
-(def- measure-all ((xs (list map)) (launch (list str)) (n i64) (acc (list map))) -> (vec map) (!fs-ro !exec !io)
+(def- measure-all ((xs (list map)) (launch (list str)) (single (list str)) (n i64) (acc (list map)))
+    -> (vec map) (!fs-ro !exec !io)
   (if (null xs) (apply vec (reverse acc))
-    (measure-all (cdr xs) launch n (cons (measure (car xs) launch n) acc))))
+    (let ((prefix (if (equal (get (car xs) "id") "density_matched_1") single launch)))
+      (measure-all (cdr xs) launch single n (cons (measure (car xs) prefix n) acc)))))
 
 ;; Snapshot only the public CPU model and exclude all host identifiers and raw kernel build suffixes.
 (def- cpu-model ((lines (list str))) -> str
@@ -242,12 +292,12 @@
         (t (cpu-model (cdr lines)))))
 
 ;; Affinity is a verified process mask, not exclusive access to physical hardware.
-(def- launch-prefix () -> (list str) (!fs-ro !exec !io)
+(def- launch-prefix ((mask str)) -> (list str) (!fs-ro !exec !io)
   (let* ((taskset (require-tool "taskset")) (grep (require-tool "grep"))
          (env (require-tool "env")) (prlimit (require-tool "prlimit"))
-         (test (run 10 (list taskset "-c" (pins) grep "^Cpus_allowed_list:" "/proc/self/status") nil)))
-    (if (not (equal (cadr (s/split-ws test)) "44-47")) (error "effective affinity is not four requested CPUs"))
-    (list taskset "-c" (pins) prlimit "--as=8589934592" "--" env "-i" "LC_ALL=C")))
+         (test (run 10 (list taskset "-c" mask grep "^Cpus_allowed_list:" "/proc/self/status") nil)))
+    (if (not (equal (cadr (s/split-ws test)) mask)) (error (cat "unexpected effective CPU affinity: " test)))
+    (list taskset "-c" mask prlimit "--as=8589934592" "--" env "-i" "LC_ALL=C")))
 
 ;; Capture Linux-visible SMT groups, which do not certify the physical host topology.
 (def- siblings ((cpus (list str)) (out map)) -> map !fs-ro
@@ -274,13 +324,14 @@
 (def- benchmark ((work str) (n i64)) -> i64 (!fs-ro !fs !try !exec !io)
   (let* ((_ (require-tool "timeout")) (hash (require-tool "sha256sum")) (mkdir (require-tool "mktemp"))
          (_ (require-tool "./build/alien-compiler"))
-         (launch (launch-prefix)) (scratch (run 10 (list mkdir "-d" (cat work "/density-build.XXXXXXXX")) nil))
+         (launch (launch-prefix (pins))) (single (launch-prefix (workload-pins "density_matched_1")))
+         (scratch (run 10 (list mkdir "-d" (cat work "/density-build.XXXXXXXX")) nil))
          (gcc (sh/which "gcc")) (go (sh/which "go"))
          (suites (workloads (build-acr scratch) (build-kvm scratch gcc) (build-native scratch gcc) (build-go scratch go)))
          (before (load))
-         (results (measure-all suites launch n nil))
-         (report (map "schema" 2 "host_isa" "x86-64" "cpu_model" (cpu-model (s/split-lines (read-file "/proc/cpuinfo")))
-                      "cpu_list" (pins) "thread_siblings_list" (siblings '("44" "45" "46" "47") (map))
+         (results (measure-all suites launch single n nil))
+         (report (map "schema" 3 "host_isa" "x86-64" "cpu_model" (cpu-model (s/split-lines (read-file "/proc/cpuinfo")))
+                      "cpu_list" (pins) "thread_siblings_list" (siblings '("36" "37" "38" "39") (map))
                       "rounds" n "discarded_warmup_rounds" 1 "host_loadavg_before" before "host_loadavg_after" (load)
                       "linux_release" (car (s/split-char (s/trim (read-file "/proc/sys/kernel/osrelease")) "-"))
                       "alien_compiler_sha256" (car (s/split-ws (run 10 (list hash "./build/alien-compiler") nil)))

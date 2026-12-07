@@ -350,8 +350,8 @@
                    (os-row "lnx" "Linux processes" m-lnx rs-c nil)
                    (os-row "pt" "C pthreads" m-pt c-c nil)
                    (os-row "kvm" "AlienOS L1 / KVM (HW-MMU)" m-kvm al2-c t)))
-             (b2 (cat (fmt-x m-go m-acr) " less RAM vs Go" mdot-sep (fmt-x m-lnx m-acr) " vs Linux"
-                      mdot-sep (fmt-x m-pt m-acr) " vs pthreads"))
+             (b2 (cat "PSS relative to ACR: Go " (fmt-x m-go m-acr) mdot-sep "Linux " (fmt-x m-lnx m-acr)
+                      mdot-sep "pthreads " (fmt-x m-pt m-acr)))
              (t-acr (den-metric den "rpc_pipeline" "AlienOS L2 / ACR" "requests_per_s"))
              (t-go (den-metric den "rpc_pipeline" "Go" "requests_per_s"))
              (t-kvm (den-metric den "rpc_pipeline" "AlienOS L1 / KVM" "requests_per_s"))
@@ -376,24 +376,27 @@
                    (os-row "acr" "AlienOS L2 / ACR" s-acr al-c t)
                    (os-row "kvm" "AlienOS L1 / KVM (HW-MMU)" s-kvm al2-c t)
                    (os-row "lnx" "Linux processes" s-lnx rs-c nil)))
-             (b4 (cat (fmt-x s-lnx s-acr) " faster (L2)" mdot-sep (fmt-x s-lnx s-kvm) " w/ HW-MMU vs Linux")))
+             (b4 (cat (fmt-x s-lnx s-acr) " faster (L2)" mdot-sep (fmt-x s-lnx s-kvm) " w/ HW-MMU vs Linux"))
+             (rounds (get den "rounds")))
+        (if (or (not (numberp rounds)) (<= rounds 0))
+          (error "bench_docs_os_svg: density_results.json missing positive rounds"))
         (append
           (bresp/stack-panel-pair bench-dir "os-den-1" 236.0 56.0 28.0 9.5
             "1,000 Domains: Launch Time (ms)"
-            (cat "7 pinned rounds, median" mdot-sep "Lower is better")
+            (cat (str rounds) " pinned rounds, median" mdot-sep "Lower is better")
             "Time to launch 1,000 endpoints across AlienOS L2/L1, Go, C, and Linux."
             r1 nil fmt-ms2 b1)
           (append
             (bresp/stack-panel-pair bench-dir "os-den-2" 236.0 56.0 28.0 9.5
               "1,000 Domains: Live PSS Footprint"
               (cat "Resident memory (MiB)" mdot-sep "Lower is better")
-              "Live PSS memory footprint for 1,000 endpoints across AlienOS, Go, Linux, and C."
+              "Live PSS for 1,000 endpoints. Linux PSS omits VmPTE and host kernel stacks; KVM PSS includes guest page tables."
               r2 nil fmt-mib b2)
             (append
               (bresp/stack-panel-pair bench-dir "os-den-3" 236.0 56.0 28.0 9.5
                 "50k 4-Stage RPC Throughput"
                 (cat "1 req in flight (req/s)" mdot-sep "Higher is better")
-                "4-stage RPC pipeline throughput across AlienOS L2/L1, Go, Linux, and C."
+                "4-stage RPC throughput across AlienOS, Go, Linux, and C. ACR verifies the pure RPC payload MIR, not an end-to-end Verified-MIR SIP."
                 r3 t fmt-rps b3)
               (bresp/stack-panel-pair bench-dir "os-den-4" 236.0 66.0 44.0 11.0
                 "100-Domain Fault Storm Recovery"
