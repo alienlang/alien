@@ -465,6 +465,7 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
     for (int i = 0; i < st->cu_pool_len; ++i) {
         if (st->cu_pool[i].alloc_bytes == alloc) {
             CUdeviceptr p = st->cu_pool[i].dev_ptr;
+            st->last_alloc_free_epoch = st->cu_pool[i].free_epoch;
             st->cu_pool[i] = st->cu_pool[st->cu_pool_len - 1];
             st->cu_pool_len--;
             st->cu_pool_bytes -= alloc;
@@ -495,6 +496,7 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
             return false;
         }
     }
+    st->last_alloc_free_epoch = 0;
     st->cuda_allocs++;
     rt_cgraph_note_alloc(st, p);
     *out_ptr = p;
@@ -508,6 +510,7 @@ static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
     if (st->cu_pool_len < rt_cu_pool_limit(st)) { /* CR5-W1 */
         st->cu_pool[st->cu_pool_len].alloc_bytes = alloc_bytes;
         st->cu_pool[st->cu_pool_len].dev_ptr = ptr;
+        st->cu_pool[st->cu_pool_len].free_epoch = st->comp_epoch ? st->comp_epoch : 1u;
         st->cu_pool_len++;
         st->cu_pool_bytes += alloc_bytes;
     } else {
