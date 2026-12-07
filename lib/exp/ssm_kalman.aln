@@ -944,9 +944,37 @@
 
   ;; Settles determined coordinates; a nonfinite envelope poisons the covariance so the caller reports overflow.
   (def- settle ((dec f64-vec) (denv f64-vec) (v f64-vec) (env f64-vec) (keep u8-vec) (tol f64) (n i64)) -> f64-vec
+    (settle-at dec denv v env keep tol n 1.0))
+
+  ;; settle against envelopes built from inputs scaled by the power of two c (1 = unscaled): the decisions compare
+  ;; c dec and c v with them, the same comparisons, so an envelope that only overflows unscaled settles alike (a lane
+  ;; that scaling pushes below the normal range is kept, see guard).
+  (def- settle-at ((dec f64-vec) (denv f64-vec) (v f64-vec) (env f64-vec) (keep u8-vec) (tol f64) (n i64) (c f64)) -> f64-vec
     (if (and (d/ctrl-vec-finite? denv) (d/ctrl-vec-finite? env))
-      (zero-rows v (residue-rows dec denv v env keep tol n (u8-vec-make n 0) 0) n (f64-vec-make (fx* n n) 0.0) 0 (fx* n n))
+      (zero-rows v (residue-rows (scaled dec c) denv (scaled v c) env (guard keep dec v c n) tol n (u8-vec-make n 0) 0) n
+        (f64-vec-make (fx* n n) 0.0) 0 (fx* n n))
       (f64-vec-scale v (f64/ 0.0 0.0))))
+
+  ;; c v, or v itself when c = 1 (powers of two scale exactly unless an entry leaves the normal range).
+  (def- scaled ((v f64-vec) (c f64)) -> f64-vec (if (f64= c 1.0) v (f64-vec-scale v c)))
+
+  ;; Retry scale for an envelope that overflowed unscaled: 2^-16, then 2^-128, then nothing (0: the caller keeps the
+  ;; poisoned result).
+  (def- next-scale ((c f64)) -> f64 (cond ((f64= c 1.0) 1.52587890625e-05) ((f64> c 1.0e-6) 2.938735877055719e-39) (t 0.0)))
+
+  ;; keep, plus (for a scaled retry, c < 1) every lane whose variance in x or y is nonzero but leaves the normal range
+  ;; once scaled by c: its scaled comparisons can no longer resolve it, so the retry never settles it.
+  (def- guard ((keep u8-vec) (x f64-vec) (y f64-vec) (c f64) (n i64)) -> u8-vec
+    (if (f64= c 1.0) keep (guard-lanes keep x y c n (u8-vec-make n 0) 0)))
+
+  ;; guard's lane loop.
+  (def- guard-lanes ((keep u8-vec) (x f64-vec) (y f64-vec) (c f64) (n i64) (out !u8-vec) (i i64)) -> u8-vec
+    (if (fx= i n) out
+      (let* ((k (fx* i (fx+ n 1))) (z (or (seen? keep i) (lost? (f64-vec-ref x k) c) (lost? (f64-vec-ref y k) c))))
+        (guard-lanes keep x y c n (u8-vec-set out i (if z 1 0)) (fx+ i 1)))))
+
+  ;; True when x is nonzero but c x is below the normal range.
+  (def- lost? ((x f64) (c f64)) -> bool (and (not (f64= x 0.0)) (f64< (f64* (d/ctrl-abs x) c) 2.2250738585072014e-308)))
 
   ;; Rounding envelopes (rows, variances) of a Joseph update E P E' + K R K' with E = I - K H and M = I + |K| |H|.
   ;; Rows: M |P| M' + |K| |R| |K|' bounds every entry to first order. Variances: a determined coordinate has (E P)_i = 0,
@@ -979,29 +1007,44 @@
   ;; Zeroes exactly the coordinates the frame's noiseless channels determine. In exact arithmetic these are the zero
   ;; variances of the noiseless-only update (independent noisy channels cannot determine a coordinate), so the
   ;; decision uses that update and its variance envelope, and genuine variance from noisy channels is never
-  ;; discarded; every entry of the full update's row must also be residue of the row envelope.
+  ;; discarded; every entry of the full update's row must also be residue of the row envelope. Envelopes that overflow
+  ;; are rebuilt from scaled P and R (next-scale) before the covariance is poisoned.
   (def- settle-update ((m SsmData) (p0 f64-vec) (h f64-vec) (rr f64-vec) (gain f64-vec) (ident f64-vec) (prior f64-vec)
                        (joseph f64-vec) (nl u8-vec) (mixed bool)) -> f64-vec
-    (let* ((n (at m 0)) (p (at m 1)) (none (u8-vec-make n 0)) (tol (residue-tol n p))
-           (env (joseph-envelopes ident gain h p0 rr tol n p)))
-      (if (not mixed) (settle prior (at env 1) joseph (at env 0) none tol n)
-        (let ((g (noiseless-gain m p0 nl)))
-          (if (fx= (f64-vec-len (at g 0)) 0) joseph
-            (let ((en (d/mat-sub (d/mat-eye n) (d/mat-mul (at g 0) (at g 1) n p n))))
-              (settle (sandwich en p0 n n) (at (joseph-envelopes en (at g 0) (at g 1) p0 (at g 2) tol n p) 1) joseph (at env 0)
-                none tol n)))))))
+    (settle-update-at m p0 h rr gain ident prior joseph nl mixed 1.0))
+
+  ;; One settle-update attempt with envelopes of c P and c R, retried at the next scale while the result is poisoned.
+  (def- settle-update-at ((m SsmData) (p0 f64-vec) (h f64-vec) (rr f64-vec) (gain f64-vec) (ident f64-vec) (prior f64-vec)
+                          (joseph f64-vec) (nl u8-vec) (mixed bool) (c f64)) -> f64-vec
+    (let* ((n (at m 0)) (p (at m 1)) (none (u8-vec-make n 0)) (tol (residue-tol n p)) (pc (scaled p0 c))
+           (env (joseph-envelopes ident gain h pc (scaled rr c) tol n p))
+           (out (if (not mixed) (settle-at prior (at env 1) joseph (at env 0) none tol n c)
+                  (let ((g (noiseless-gain m p0 nl)))
+                    (if (fx= (f64-vec-len (at g 0)) 0) joseph
+                      (let ((en (d/mat-sub (d/mat-eye n) (d/mat-mul (at g 0) (at g 1) n p n))))
+                        (settle-at (sandwich en p0 n n) (at (joseph-envelopes en (at g 0) (at g 1) pc (scaled (at g 2) c) tol n p) 1)
+                          joseph (at env 0) none tol n c))))))
+           (c2 (next-scale c)))
+      (if (or (d/ctrl-vec-finite? out) (f64= c2 0.0) (not (d/ctrl-vec-finite? joseph))) out
+        (settle-update-at m p0 h rr gain ident prior joseph nl mixed c2))))
 
   ;; Coordinates with positive process noise always keep their variance.
   (def- noisy-lanes ((q f64-vec) (n i64) (out !u8-vec) (i i64)) -> u8-vec
     (if (fx= i n) out
       (noisy-lanes q n (u8-vec-set out i (if (f64= (f64-vec-ref q (fx* i (fx+ n 1))) 0.0) 0 1)) (fx+ i 1))))
 
-  ;; Predicts a covariance against |F| |P| |F|' + |Q|, so a variance the transition annihilates becomes exact zero.
+  ;; Predicts a covariance against |F| |P| |F|' + |Q|, so a variance the transition annihilates becomes exact zero; an
+  ;; overflowing envelope is rebuilt from scaled P and Q (next-scale) before the prediction is poisoned.
   (def- pred-cov-exact ((f f64-vec) (p0 f64-vec) (q f64-vec) (n i64) (tol f64)) -> f64-vec
-    (let* ((nn (fx* n n)) (v (pred-cov f p0 q n))
-           (env (f64-vec-add (sandwich (magnitudes f (f64-vec-make nn 0.0) 0) (magnitudes p0 (f64-vec-make nn 0.0) 0) n n)
-                  (magnitudes q (f64-vec-make nn 0.0) 0))))
-      (settle v env v env (noisy-lanes q n (u8-vec-make n 0) 0) tol n)))
+    (pred-cov-exact-at f p0 q n tol (pred-cov f p0 q n) 1.0))
+
+  ;; One pred-cov-exact settle of the prediction v against the envelope of c P and c Q.
+  (def- pred-cov-exact-at ((f f64-vec) (p0 f64-vec) (q f64-vec) (n i64) (tol f64) (v f64-vec) (c f64)) -> f64-vec
+    (let* ((nn (fx* n n))
+           (env (f64-vec-add (sandwich (magnitudes f (f64-vec-make nn 0.0) 0) (magnitudes (scaled p0 c) (f64-vec-make nn 0.0) 0) n n)
+                  (magnitudes (scaled q c) (f64-vec-make nn 0.0) 0)))
+           (out (settle-at v env v env (noisy-lanes q n (u8-vec-make n 0) 0) tol n c)) (c2 (next-scale c)))
+      (if (or (d/ctrl-vec-finite? out) (f64= c2 0.0) (not (d/ctrl-vec-finite? v))) out (pred-cov-exact-at f p0 q n tol v c2))))
 
   ;; Only models with a noiseless channel pay for the residue envelopes; other paths are unchanged.
   (def- predict-cov ((m SsmData) (f f64-vec) (p0 f64-vec) (n i64)) -> f64-vec
@@ -1038,7 +1081,8 @@
 
   ;; Diffuse-path prediction: pred-cov-exact's decision, also keeping coordinates whose shadow holds noise variance;
   ;; the majorant moves by F M F' plus the step's rounding and the shadow by F N F' + Q, since process noise is noise
-  ;; variance too (C - N moves by the same congruence, so 0 <= N <= C holds by induction).
+  ;; variance too (C - N moves by the same congruence, so 0 <= N <= C holds by induction). An overflowing envelope is
+  ;; rebuilt from scaled C and Q (tracked-flags) before the prediction is poisoned.
   (def- predict-tracked ((m SsmData) (f f64-vec) (cf f64-vec) (mf f64-vec) (nf f64-vec) (n i64)) -> Tracked
     (if (fx= (f64-vec-len mf) 0) (vec (predict-cov m f cf n) mf nf)
       (let* ((nn (fx* n n)) (q (at m 4)) (tol (residue-tol n (at m 1))) (af (magnitudes f (f64-vec-make nn 0.0) 0))
@@ -1046,12 +1090,23 @@
              (env (f64-vec-add (sandwich af (magnitudes cf (f64-vec-make nn 0.0) 0) n n) aq))
              (mp (f64-vec-add (d/mat-symmetrize (sandwich f mf n n) n) (gershgorin env n (f64-vec-make nn 0.0) 0)))
              (sh (pred-cov f nf q n))
-             (keep (shadow-lanes q sh (f64-vec-add (sandwich af (magnitudes nf (f64-vec-make nn 0.0) 0) n n) aq) tol n (u8-vec-make n 0) 0)))
-        (if (d/ctrl-vec-finite? env)
-          (let ((flags (residue-rows v env v env keep tol n (u8-vec-make n 0) 0)))
-            (vec (zero-rows v flags n (f64-vec-make nn 0.0) 0 nn) (zero-rows mp flags n (f64-vec-make nn 0.0) 0 nn)
-              (zero-rows sh flags n (f64-vec-make nn 0.0) 0 nn)))
-          (vec (f64-vec-scale v (f64/ 0.0 0.0)) mp sh)))))
+             (keep (shadow-lanes q sh (f64-vec-add (sandwich af (magnitudes nf (f64-vec-make nn 0.0) 0) n n) aq) tol n (u8-vec-make n 0) 0))
+             (flags (tracked-flags af cf q v env keep tol n 1.0)))
+        (if (fx= (u8-vec-len flags) 0) (vec (f64-vec-scale v (f64/ 0.0 0.0)) mp sh)
+          (vec (zero-rows v flags n (f64-vec-make nn 0.0) 0 nn) (zero-rows mp flags n (f64-vec-make nn 0.0) 0 nn)
+            (zero-rows sh flags n (f64-vec-make nn 0.0) 0 nn))))))
+
+  ;; Residue flags of the prediction v against its envelope env of c C and c Q, rebuilt at the next scale while it
+  ;; overflows (comparing c v); empty when no scale gives a finite envelope, so the caller poisons the prediction.
+  (def- tracked-flags ((af f64-vec) (cf f64-vec) (q f64-vec) (v f64-vec) (env f64-vec) (keep u8-vec) (tol f64) (n i64) (c f64))
+      -> u8-vec
+    (cond
+      ((d/ctrl-vec-finite? env) (residue-rows (scaled v c) env (scaled v c) env (guard keep v v c n) tol n (u8-vec-make n 0) 0))
+      ((f64= (next-scale c) 0.0) (u8-vec-make 0 0))
+      (t (let ((c2 (next-scale c)) (nn (fx* n n)))
+           (tracked-flags af cf q v (f64-vec-add (sandwich af (magnitudes (scaled cf c2) (f64-vec-make nn 0.0) 0) n n)
+                                      (magnitudes (scaled q c2) (f64-vec-make nn 0.0) 0))
+             keep tol n c2)))))
 
   ;; Computes a componentwise backward-error bound on a diffuse observation row.
   (def- diffuse-tolerance ((h f64-vec) (scales f64-vec) (off i64) (n i64) (i i64) (tol f64)) -> f64
@@ -1135,7 +1190,8 @@
   ;; the same congruence E X E', E = I - K e_z', the majorant also gaining the step's Gershgorin rounding. A noiseless
   ;; update settles a coordinate to an exact zero row and column when its variance is within tol of the majorant,
   ;; which carries rounding inherited from earlier frames, every row entry is within the Loewner bound, and the
-  ;; coordinate is not kept (kept-lanes). A nonfinite envelope poisons the covariance so the caller reports overflow.
+  ;; coordinate is not kept (kept-lanes). A bound envelope that overflows is rebuilt at a smaller scale (scaled-flags)
+  ;; before the covariance is poisoned.
   (def- scalar-settle ((m SsmData) (j Joint) (gain f64-vec) (col f64-vec) (s f64) (diffuse bool) (clean bool)
                        (rows i64) (z i64)) -> Tracked
     (let* ((rr (fx* rows rows)) (mj (at j 6)) (sh (at j 7))
@@ -1149,12 +1205,34 @@
                (se (scalar-cov sh gain nz (f64-vec-ref nz z) t t rows z (f64-vec-make rr 0.0) 0 0)))
           (cond
             ((not clean) (vec v m1 n1))
-            ((not (d/ctrl-vec-finite? ae)) (vec (f64-vec-scale v (f64/ 0.0 0.0)) m1 n1))
-            (t (let* ((keep (kept-lanes m v ae m1 n1 se (residue-tol (at m 0) (at m 1)) rows (u8-vec-make rows 0) 0))
-                      (flags (residue-rows v m1 v (cross-scale m1 rows (f64-vec-make rr 0.0) 0) keep (majorant-tol) rows
-                               (u8-vec-make rows 0) 0)))
-                 (vec (zero-rows v flags rows (f64-vec-make rr 0.0) 0 rr) (zero-rows m1 flags rows (f64-vec-make rr 0.0) 0 rr)
-                   (zero-rows n1 flags rows (f64-vec-make rr 0.0) 0 rr)))))))))
+            (t (let ((flags (if (d/ctrl-vec-finite? ae)
+                              (residue-rows v m1 v (cross-scale m1 rows (f64-vec-make rr 0.0) 0)
+                                (kept-lanes m v ae m1 n1 se (residue-tol (at m 0) (at m 1)) rows (u8-vec-make rows 0) 0) (majorant-tol)
+                                rows (u8-vec-make rows 0) 0)
+                              (scaled-flags m j gain col s diffuse rows z v (next-scale 1.0)))))
+                 (if (fx= (u8-vec-len flags) 0) (vec (f64-vec-scale v (f64/ 0.0 0.0)) m1 n1)
+                   (vec (zero-rows v flags rows (f64-vec-make rr 0.0) 0 rr) (zero-rows m1 flags rows (f64-vec-make rr 0.0) 0 rr)
+                     (zero-rows n1 flags rows (f64-vec-make rr 0.0) 0 rr))))))))))
+
+  ;; scalar-settle's flags decided at scale c, for a bound envelope that overflows unscaled: the joint covariance,
+  ;; majorant, shadow and update all scale by the power of two c, which leaves every comparison unchanged. Empty when
+  ;; the envelope overflows at every scale, so the caller poisons the covariance.
+  (def- scaled-flags ((m SsmData) (j Joint) (gain f64-vec) (col f64-vec) (s f64) (diffuse bool) (rows i64) (z i64)
+                      (v f64-vec) (c f64)) -> u8-vec
+    (let* ((rr (fx* rows rows)) (mj (scaled (at j 6) c)) (sh (scaled (at j 7) c)) (vc (scaled v c))
+           (ae (scalar-cov (scaled (at j 1) c) gain (scaled col c) (f64* s c) diffuse t rows z (f64-vec-make rr 0.0) 0 0))
+           (mz (ssm-slice mj (fx* z rows) rows)) (nz (ssm-slice sh (fx* z rows) rows))
+           (m1 (f64-vec-add (scalar-cov mj gain mz (f64-vec-ref mz z) t nil rows z (f64-vec-make rr 0.0) 0 0)
+                 (gershgorin ae rows (f64-vec-make rr 0.0) 0)))
+           (n1 (scalar-cov sh gain nz (f64-vec-ref nz z) t nil rows z (f64-vec-make rr 0.0) 0 0))
+           (se (scalar-cov sh gain nz (f64-vec-ref nz z) t t rows z (f64-vec-make rr 0.0) 0 0)))
+      (cond
+        ((d/ctrl-vec-finite? ae)
+         (residue-rows vc m1 vc (cross-scale m1 rows (f64-vec-make rr 0.0) 0)
+           (guard (kept-lanes m vc ae m1 n1 se (residue-tol (at m 0) (at m 1)) rows (u8-vec-make rows 0) 0) v v c rows)
+           (majorant-tol) rows (u8-vec-make rows 0) 0))
+        ((f64= (next-scale c) 0.0) (u8-vec-make 0 0))
+        (t (scaled-flags m j gain col s diffuse rows z v (next-scale c))))))
 
   ;; Joint moments over (x, y), diffuse factor, likelihood and pivot count so far, then the rounding majorant and
   ;; noise shadow of the joint finite covariance (both empty for models without a noiseless channel).
