@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 134 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 143 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2471,4 +2471,177 @@ def xav_a64_env_fix_rounds(cfgs: list[Any], env: XaiStrSet, fresh, k: int) -> Xa
         return xav_a64_env_fix_rounds(cfgs, env2, added, al_wrap((k - 1)))
     else:
         return env2
+
+# Scan one `mir-nhr` function's instruction list for IPRA eligibility and local written caller-saved GPR mask:
+# returns `(values w0 deps)` with `w0 = -1` if disqualified.
+# local
+def xav_amir_ipra_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2b: XaiStrIntMap, mir_nhr: XaiStrIntMap, jtbls, w0: int, deps: list[Any]) -> tuple[int, list[Any]]:
+    if (insts is None):
+        return (w0, deps)
+    elif (not pairp(head(insts))):
+        return (-1, None)
+    else:
+        ins = head(insts)
+        op = head(ins)
+        next_bs = (
+            al_wrap((idx + 1))
+            if (al_num_eq(op, 0) or
+                al_num_eq(op, 5) or
+                al_num_eq(op, 6) or
+                al_num_eq(op, 7) or
+                al_num_eq(op, 8) or
+                al_num_eq(op, 21) or
+                al_num_eq(op, 60))
+            else blk_start
+        )
+        _rm, _wm, xrm, xwm = xav_amir_rw_masks(ins)
+        if (al_num_eq(op, 53) or
+            al_num_eq(op, 54) or
+            al_num_eq(op, 55) or
+            al_num_eq(op, 59) or
+            al_num_eq(op, 70) or
+            al_num_eq(op, 71) or
+            al_num_eq(op, 103) or
+            al_num_eq(op, 104) or
+            al_num_eq(op, 105) or
+            al_num_eq(op, 150) or
+            al_num_eq(op, 177) or
+            al_num_eq(op, 178) or
+            al_num_eq(op, 180) or
+            (not al_num_eq((xrm | xwm), 0))):
+            return (-1, None)
+        elif al_num_eq(op, 60):
+            tlbl = (
+                xav_amir_jtbl_find_mov(imap, blk_start, al_wrap((idx - 1)), xav_i1(ins), 3)
+                if (pairp(jtbls) and (not (imap is None)))
+                else None
+            )
+            if ((not (tlbl is None)) and al_truthy(xav_amir_jtbl_meta_local_p(jtbls, tlbl, l2b))):
+                return xav_amir_ipra_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, mir_nhr, jtbls, w0, deps)
+            else:
+                return (-1, None)
+        elif (al_num_eq(op, 5) or
+            al_num_eq(op, 6) or
+            al_num_eq(op, 7) or
+            al_num_eq(op, 8) or
+            al_num_eq(op, 9)):
+            tgt = (xav_i2(ins) if (al_num_eq(op, 5) or al_num_eq(op, 6)) else xav_i1(ins))
+            if ((not al_num_eq(op, 9)) and (xav_lbl_key(tgt) in l2b)):
+                return xav_amir_ipra_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, mir_nhr, jtbls, w0, deps)
+            elif (stringp(tgt) and al_truthy(xav_amir_ipra_noreturn_p(tgt))):
+                return xav_amir_ipra_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, mir_nhr, jtbls, w0, deps)
+            elif (stringp(tgt) and (tgt in mir_nhr)):
+                return xav_amir_ipra_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, mir_nhr, jtbls, w0, cons(tgt, deps))
+            else:
+                return (-1, None)
+        else:
+            iw = (xav_gpr_write_superset(ins) & 4039)
+            return xav_amir_ipra_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, mir_nhr, jtbls, (w0 | iw), deps)
+
+# Collect optimistic IPRA candidates (`wmap`: fn -> local caller-saved write mask) and callee edges across `fents`.
+# local
+def xav_amir_ipra_init(fents: list[Any], mir_nhr: XaiStrIntMap, icache: dict[Any, Any], wmap: XaiStrIntMap, edges: list[Any]) -> tuple[XaiStrIntMap, list[Any]]:
+    if (fents is None):
+        return (wmap, edges)
+    else:
+        fe = head(fents)
+        flen = (xav_list_len(fe) if pairp(fe) else -1)
+        nm = (str(nth(0, fe)) if (flen >= 5) else None)
+        if ((nm is None) or (not (nm in mir_nhr)) or (icache is None) or (not (nm in icache))):
+            return xav_amir_ipra_init(tail(fents), mir_nhr, icache, wmap, edges)
+        else:
+            ix = icache.get(nm)
+            imap = nth(1, ix)
+            l2b = nth(4, ix)
+            jtbls = (nth(5, fe) if al_num_eq(flen, 6) else None)
+            w0, deps = xav_amir_ipra_scan_insts(nth(4, fe), 0, 0, imap, l2b, mir_nhr, jtbls, 0, None)
+            if (w0 < 0):
+                return xav_amir_ipra_init(tail(fents), mir_nhr, icache, wmap, edges)
+            else:
+                return xav_amir_ipra_init(tail(fents), mir_nhr, icache, map_put(wmap, nm, w0), (edges if (deps is None) else cons(cons(nm, deps), edges)))
+
+# True when every callee target in `ds` remains in IPRA map `wmap`.
+# local
+def xav_amir_ipra_deps_ok_p(ds: list[Any], wmap: XaiStrIntMap) -> bool:
+    if (ds is None):
+        return True
+    elif (not (head(ds) in wmap)):
+        return None
+    else:
+        return xav_amir_ipra_deps_ok_p(tail(ds), wmap)
+
+# One GFP eligibility pruning pass over IPRA callee edges: drops any function calling a disqualified callee.
+# local
+def xav_amir_ipra_prune_pass(edges: list[Any], wmap: XaiStrIntMap, keep: list[Any], chg: bool) -> tuple[XaiStrIntMap, list[Any], bool]:
+    if (edges is None):
+        return (wmap, keep, chg)
+    else:
+        e = head(edges)
+        nm = head(e)
+        if (not (nm in wmap)):
+            return xav_amir_ipra_prune_pass(tail(edges), wmap, keep, chg)
+        elif al_truthy(xav_amir_ipra_deps_ok_p(tail(e), wmap)):
+            return xav_amir_ipra_prune_pass(tail(edges), wmap, cons(e, keep), chg)
+        else:
+            return xav_amir_ipra_prune_pass(tail(edges), map_del(wmap, nm), keep, True)
+
+# Iterate IPRA GFP pruning until all surviving functions call only surviving IPRA functions.
+# local
+def xav_amir_ipra_prune_fix(edges: list[Any], wmap: XaiStrIntMap) -> tuple[XaiStrIntMap, list[Any]]:
+    w2, k2, chg = xav_amir_ipra_prune_pass(edges, wmap, None, None)
+    if al_truthy(chg):
+        return xav_amir_ipra_prune_fix(k2, w2)
+    else:
+        return (w2, k2)
+
+# Bitwise OR of `wmap[t]` over all callee labels `ds`.
+# local
+def xav_amir_ipra_union_deps(ds: list[Any], wmap: XaiStrIntMap, acc: int) -> int:
+    if (ds is None):
+        return acc
+    else:
+        return xav_amir_ipra_union_deps(tail(ds), wmap, (acc | al_map_get_or(wmap, head(ds), 4039)))
+
+# One LFP pass propagating transitive caller-saved GPR write masks across surviving IPRA edges.
+# local
+def xav_amir_ipra_lfp_pass(edges: list[Any], wmap: XaiStrIntMap, chg: bool) -> tuple[XaiStrIntMap, bool]:
+    if (edges is None):
+        return (wmap, chg)
+    else:
+        e = head(edges)
+        nm = head(e)
+        ov = al_map_get_or(wmap, nm, 4039)
+        nv = xav_amir_ipra_union_deps(tail(e), wmap, ov)
+        if al_num_eq(nv, ov):
+            return xav_amir_ipra_lfp_pass(tail(edges), wmap, chg)
+        else:
+            return xav_amir_ipra_lfp_pass(tail(edges), map_put(wmap, nm, nv), True)
+
+# Iterate IPRA LFP write-mask propagation to convergence, failing closed to empty map if the step cap expires.
+# local
+def xav_amir_ipra_lfp_fix(edges: list[Any], wmap: XaiStrIntMap, steps: int) -> XaiStrIntMap:
+    if (steps <= 0):
+        return {}
+    else:
+        w2, chg = xav_amir_ipra_lfp_pass(edges, wmap, None)
+        if al_truthy(chg):
+            return xav_amir_ipra_lfp_fix(edges, w2, al_wrap((steps - 1)))
+        else:
+            return w2
+
+# Independently compute per-function conservative caller-saved GPR clobber masks (`0..4039`) for closed `no-tc`
+# integer-only `mir-nhr` functions in `fents` (rt-tbls slot 13).
+def xav_amir_compute_ipra(fents: list[Any], mir_nhr: XaiStrIntMap, icache: dict[Any, Any]) -> XaiStrIntMap:
+    if ((fents is None) or al_num_eq(al_len(mir_nhr), 0)):
+        return {}
+    else:
+        w0, edges0 = xav_amir_ipra_init(fents, mir_nhr, icache, {}, None)
+        if (edges0 is None):
+            return w0
+        else:
+            w1, edges1 = xav_amir_ipra_prune_fix(edges0, w0)
+            if (edges1 is None):
+                return w1
+            else:
+                return xav_amir_ipra_lfp_fix(edges1, w1, al_wrap((2 + al_wrap((16 * al_len(w1))))))
 

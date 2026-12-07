@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2923,6 +2923,197 @@ pub fn xav_a64_env_fix_rounds(cfgs: Vec<Val>, env: XaiStrSet, fresh: Val, k: i64
         xav_a64_env_fix_rounds(cfgs, env2, added, al_wrap((k - 1)))
     } else {
         env2
+    }
+}
+
+/// Scan one `mir-nhr` function's instruction list for IPRA eligibility and local written caller-saved GPR mask:
+/// returns `(values w0 deps)` with `w0 = -1` if disqualified.
+// local
+fn xav_amir_ipra_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val, l2b: XaiStrIntMap, mir_nhr: XaiStrIntMap, jtbls: Val, w0: i64, deps: Vec<Val>) -> (i64, Vec<Val>) {
+    if insts.is_none() {
+        (w0, deps)
+    } else if (!pairp(head(insts))) {
+        (-1, None)
+    } else {
+        let ins = head(insts);
+        let op = head(ins);
+        let next_bs = if ((op == 0) || (op == 5) || (op == 6) || (op == 7) || (op == 8) || (op == 21) || (op == 60)) {
+            al_wrap((idx + 1))
+        } else {
+            blk_start
+        };
+        let (_rm, _wm, xrm, xwm) = xav_amir_rw_masks(ins);
+        if ((op == 53) ||
+            (op == 54) ||
+            (op == 55) ||
+            (op == 59) ||
+            (op == 70) ||
+            (op == 71) ||
+            (op == 103) ||
+            (op == 104) ||
+            (op == 105) ||
+            (op == 150) ||
+            (op == 177) ||
+            (op == 178) ||
+            (op == 180) ||
+            (!((xrm | xwm) == 0))) {
+            (-1, None)
+        } else if (op == 60) {
+            let tlbl = if (pairp(jtbls) && (!imap.is_none())) {
+                xav_amir_jtbl_find_mov(imap, blk_start, al_wrap((idx - 1)), xav_i1(ins), 3)
+            } else {
+                None
+            };
+            if ((!tlbl.is_none()) && al_truthy(&(xav_amir_jtbl_meta_local_p(jtbls, tlbl, l2b)))) {
+                xav_amir_ipra_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, mir_nhr, jtbls, w0, deps)
+            } else {
+                (-1, None)
+            }
+        } else if ((op == 5) || (op == 6) || (op == 7) || (op == 8) || (op == 9)) {
+            let tgt = (if ((op == 5) || (op == 6)) { xav_i2(ins) } else { xav_i1(ins) });
+            if ((!(op == 9)) && l2b.contains_key(xav_lbl_key(tgt))) {
+                xav_amir_ipra_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, mir_nhr, jtbls, w0, deps)
+            } else if (stringp(tgt) && al_truthy(&(xav_amir_ipra_noreturn_p(tgt)))) {
+                xav_amir_ipra_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, mir_nhr, jtbls, w0, deps)
+            } else if (stringp(tgt) && mir_nhr.contains_key(tgt)) {
+                xav_amir_ipra_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, mir_nhr, jtbls, w0, cons(tgt, deps))
+            } else {
+                (-1, None)
+            }
+        } else {
+            let iw = (xav_gpr_write_superset(ins) & 4039);
+            xav_amir_ipra_scan_insts(tail(insts), al_wrap((idx + 1)), next_bs, imap, l2b, mir_nhr, jtbls, (w0 | iw), deps)
+        }
+    }
+}
+
+/// Collect optimistic IPRA candidates (`wmap`: fn -> local caller-saved write mask) and callee edges across `fents`.
+// local
+fn xav_amir_ipra_init(fents: Vec<Val>, mir_nhr: XaiStrIntMap, icache: HashMap<Val, Val>, wmap: XaiStrIntMap, edges: Vec<Val>) -> (XaiStrIntMap, Vec<Val>) {
+    if fents.is_none() {
+        (wmap, edges)
+    } else {
+        let fe = head(fents);
+        let flen = (if pairp(fe) { xav_list_len(fe) } else { -1 });
+        let nm = (if (flen >= 5) { (nth(0, fe)).to_string() } else { None });
+        if (nm.is_none() || (!mir_nhr.contains_key(nm)) || icache.is_none() || (!icache.contains_key(nm))) {
+            xav_amir_ipra_init(tail(fents), mir_nhr, icache, wmap, edges)
+        } else {
+            let ix = icache.get(nm);
+            let imap = nth(1, ix);
+            let l2b = nth(4, ix);
+            let jtbls = (if (flen == 6) { nth(5, fe) } else { None });
+            let (w0, deps) = xav_amir_ipra_scan_insts(nth(4, fe), 0, 0, imap, l2b, mir_nhr, jtbls, 0, None);
+            if (w0 < 0) {
+                xav_amir_ipra_init(tail(fents), mir_nhr, icache, wmap, edges)
+            } else {
+                xav_amir_ipra_init(tail(fents), mir_nhr, icache, map_put(wmap, nm, w0), (if deps.is_none() { edges } else { cons(cons(nm, deps), edges) }))
+            }
+        }
+    }
+}
+
+/// True when every callee target in `ds` remains in IPRA map `wmap`.
+// local
+fn xav_amir_ipra_deps_ok_p(ds: Vec<Val>, wmap: XaiStrIntMap) -> bool {
+    if ds.is_none() {
+        true
+    } else if (!wmap.contains_key(head(ds))) {
+        None
+    } else {
+        xav_amir_ipra_deps_ok_p(tail(ds), wmap)
+    }
+}
+
+/// One GFP eligibility pruning pass over IPRA callee edges: drops any function calling a disqualified callee.
+// local
+fn xav_amir_ipra_prune_pass(edges: Vec<Val>, wmap: XaiStrIntMap, keep: Vec<Val>, chg: bool) -> (XaiStrIntMap, Vec<Val>, bool) {
+    if edges.is_none() {
+        (wmap, keep, chg)
+    } else {
+        let e = head(edges);
+        let nm = head(e);
+        if (!wmap.contains_key(nm)) {
+            xav_amir_ipra_prune_pass(tail(edges), wmap, keep, chg)
+        } else if al_truthy(&(xav_amir_ipra_deps_ok_p(tail(e), wmap))) {
+            xav_amir_ipra_prune_pass(tail(edges), wmap, cons(e, keep), chg)
+        } else {
+            xav_amir_ipra_prune_pass(tail(edges), map_del(wmap, nm), keep, true)
+        }
+    }
+}
+
+/// Iterate IPRA GFP pruning until all surviving functions call only surviving IPRA functions.
+// local
+fn xav_amir_ipra_prune_fix(edges: Vec<Val>, wmap: XaiStrIntMap) -> (XaiStrIntMap, Vec<Val>) {
+    let (w2, k2, chg) = xav_amir_ipra_prune_pass(edges, wmap, None, None);
+    if al_truthy(&(chg)) {
+        xav_amir_ipra_prune_fix(k2, w2)
+    } else {
+        (w2, k2)
+    }
+}
+
+/// Bitwise OR of `wmap[t]` over all callee labels `ds`.
+// local
+fn xav_amir_ipra_union_deps(ds: Vec<Val>, wmap: XaiStrIntMap, acc: i64) -> i64 {
+    if ds.is_none() {
+        acc
+    } else {
+        xav_amir_ipra_union_deps(tail(ds), wmap, (acc | al_map_get_or(wmap, head(ds), 4039)))
+    }
+}
+
+/// One LFP pass propagating transitive caller-saved GPR write masks across surviving IPRA edges.
+// local
+fn xav_amir_ipra_lfp_pass(edges: Vec<Val>, wmap: XaiStrIntMap, chg: bool) -> (XaiStrIntMap, bool) {
+    if edges.is_none() {
+        (wmap, chg)
+    } else {
+        let e = head(edges);
+        let nm = head(e);
+        let ov = al_map_get_or(wmap, nm, 4039);
+        let nv = xav_amir_ipra_union_deps(tail(e), wmap, ov);
+        if (nv == ov) {
+            xav_amir_ipra_lfp_pass(tail(edges), wmap, chg)
+        } else {
+            xav_amir_ipra_lfp_pass(tail(edges), map_put(wmap, nm, nv), true)
+        }
+    }
+}
+
+/// Iterate IPRA LFP write-mask propagation to convergence, failing closed to empty map if the step cap expires.
+// local
+fn xav_amir_ipra_lfp_fix(edges: Vec<Val>, wmap: XaiStrIntMap, steps: i64) -> XaiStrIntMap {
+    if (steps <= 0) {
+        HashMap::new()
+    } else {
+        let (w2, chg) = xav_amir_ipra_lfp_pass(edges, wmap, None);
+        if al_truthy(&(chg)) {
+            xav_amir_ipra_lfp_fix(edges, w2, al_wrap((steps - 1)))
+        } else {
+            w2
+        }
+    }
+}
+
+/// Independently compute per-function conservative caller-saved GPR clobber masks (`0..4039`) for closed `no-tc`
+/// integer-only `mir-nhr` functions in `fents` (rt-tbls slot 13).
+pub fn xav_amir_compute_ipra(fents: Vec<Val>, mir_nhr: XaiStrIntMap, icache: HashMap<Val, Val>) -> XaiStrIntMap {
+    if (fents.is_none() || (mir_nhr.len() == 0)) {
+        HashMap::new()
+    } else {
+        let (w0, edges0) = xav_amir_ipra_init(fents, mir_nhr, icache, HashMap::new(), None);
+        if edges0.is_none() {
+            w0
+        } else {
+            let (w1, edges1) = xav_amir_ipra_prune_fix(edges0, w0);
+            if edges1.is_none() {
+                w1
+            } else {
+                xav_amir_ipra_lfp_fix(edges1, w1, al_wrap((2 + al_wrap((16 * w1.len())))))
+            }
+        }
     }
 }
 

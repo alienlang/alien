@@ -838,69 +838,192 @@
       (xav-amir-nhr-local-lbls (cdr insts)
         (if (and (pairp ins) (fx= (car ins) 0)) (put m (xav-lbl-key (nth 1 ins)) t) m)))))
 
-;; True when `insts` contains a prologue `(20 imm)` carrying a valid `0x5A5A5A__` no-heap-regs header tag.
-(def- xav-amir-nhr-has-hdr-p ((insts list)) -> bool
+;; Explicit audited allow-list of strictly non-returning pure hardware/bounds fatal traps: every routine in this list
+;; tailcalls `rt_fatal_str` (`src/xa_air_rt_core.aln` / `src/xa_air_rt_w2_sb_iso.aln`), which unconditionally calls
+;; `exit_group(1)` (uncatchable) when `tc.sandbox == 0` and `act_catch == 0` (guaranteed in closed-world `--strict-unpriv`
+;; no-TC dumps where `xav-amir-dump-no-tc-p` holds) and never resumes any caller on Tier-A unwinds either. Compact
+;; unframed `push r12/r13` callers are gated strictly to closed-world no-TC dumps (`closed-fatal-ok`).
+(def xav-amir-ipra-noreturn-p ((tgt str)) -> bool
+  (or (equal tgt "rt_prim_oob") (equal tgt "rt_prim_oob_val")
+      (equal tgt "rt_div_zero") (equal tgt "rt_gc_oom")
+      (equal tgt "rt_fatal") (equal tgt "rt_fatal_str")
+      (equal tgt "rt_err_pair") (equal tgt "rt_err_pair_val")
+      (equal tgt "rt_err_not_num") (equal tgt "rt_err_not_num_val")
+      (equal tgt "rt_err_not_str") (equal tgt "rt_err_not_str_val")
+      (equal tgt "rt_err_not_vec") (equal tgt "rt_err_arity") (equal tgt "rt_err_notfn")
+      (equal tgt "rt_err_type") (equal tgt "rt_err_type_val")
+      (equal tgt "rt_err_i64raw_ovf") (equal tgt "rt_err_not_map") (equal tgt "rt_err_not_slice")
+      (equal tgt "rt_err_i32_rng") (equal tgt "rt_err_u8_rng") (equal tgt "rt_err_depth")))
+
+;; Explicit audited allow-list of strictly non-returning `rt_fatal_str`-backed traps (which always call
+;; `rt_restore_heap_regs` before any unwind or exit; excludes `rt_unwind_return`, `rt_b_error*`, `rt_sb_do_longjmp`,
+;; `rt_sb_unwind*`, `rt_err_user`, and returning helpers like `rt_err_i64_msg`).
+(def xav-amir-nhr-fatal-trap-p ((tgt str)) -> bool
+  (or (xav-amir-ipra-noreturn-p tgt)
+      (equal tgt "rt_sb_stack_err") (equal tgt "rt_sandbox_fuel_err")
+      (equal tgt "rt_sandbox_stack_err") (equal tgt "rt_sandbox_mem_err") (equal tgt "rt_sb_cap_err")
+      (equal tgt "rt_err_str_big") (equal tgt "rt_err_str_big_val")
+      (equal tgt "rt_err_i64_val") (equal tgt "rt_err_expects") (equal tgt "rt_err_arity_clo")
+      (equal tgt "rt_err_len_type") (equal tgt "rt_err_vsz")
+      (equal tgt "rt_err_not_f64") (equal tgt "rt_err_not_i64v") (equal tgt "rt_err_not_f64v")
+      (equal tgt "rt_err_not_f32v") (equal tgt "rt_err_not_i32v") (equal tgt "rt_err_not_u8v")
+      (equal tgt "rt_err_f32add_len") (equal tgt "rt_err_i32add_len") (equal tgt "rt_err_nul")
+      (equal tgt "rt_err_io") (equal tgt "rt_err_f64_int") (equal tgt "rt_err_arena_depth")
+      (equal tgt "rt_err_catch_depth") (equal tgt "rt_bad_ret") (equal tgt "rt_type_err")
+      (equal tgt "rt_fx_ovf") (equal tgt "rt_oob_err") (equal tgt "rt_cap_err")
+      (equal tgt "rt_contract_err") (equal tgt "rt_io_err") (equal tgt "rt_oom") (equal tgt "rt_bytes_notstr")))
+
+;; True when every target label string in `tgts` is a defined local label in `l2b`.
+(def- xav-amir-jtbl-tgts-local-p (tgts l2b) -> bool
   (cond
-    ((null insts) nil)
-    ((and (pairp (car insts)) (fx= (car (car insts)) 20)
-          (numberp (nth 1 (car insts)))
-          (fx> (xav-amir-nhr-hdr-meta (nth 1 (car insts))) 0)) t)
-    (t (xav-amir-nhr-has-hdr-p (cdr insts)))))
+    ((null tgts) t)
+    ((or (not (pairp tgts)) (not (stringp (car tgts))) (not (has l2b (xav-lbl-key (car tgts))))) nil)
+    (t (xav-amir-jtbl-tgts-local-p (cdr tgts) l2b))))
 
-;; Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility;
-;; returns `t` (no user-call deps), a list of callee user-function labels, or `nil` if disqualified.
-(def- xav-amir-nhr-scan-insts ((insts list) (l2b xai-str-set) (strict-noalloc xai-str-set) (has-hdr bool) (has-jtbl bool) deps)
-  (if (or (null deps) (null insts))
-    deps
+;; True when jump-table `tlbl` (in this unit's `xjtbl_` namespace) appears in function metadata `jtbls` and every
+;; target label in that table is a local label in `l2b`.
+(def xav-amir-jtbl-meta-local-p (jtbls tlbl l2b) -> bool
+  (cond
+    ((or (not (stringp tlbl)) (not (string-eq-at tlbl 0 "xjtbl_")) (not (pairp jtbls))) nil)
+    ((and (pairp (car jtbls)) (equal (car (car jtbls)) tlbl))
+     (and (pairp (cdr (car jtbls))) (xav-amir-jtbl-tgts-local-p (cdr (car jtbls)) l2b)))
+    (t (xav-amir-jtbl-meta-local-p (cdr jtbls) tlbl l2b))))
+
+;; Skip leading `(0 lbl)` label directives and decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue
+;; position `push rbp; mov rbp, rsp; push-i imm` (never mid-stream). Back-edges to leading entry labels with a live
+;; frame are rejected by `xav-amir-st-merge` and `xav-amir-step-push-pop`. Returns `0` when absent or non-canonical.
+(def- xav-amir-nhr-pro-hdr ((insts list)) -> i64
+  (cond
+    ((not (pairp insts)) 0)
+    ((and (pairp (car insts)) (fx= (car (car insts)) 0))
+     (xav-amir-nhr-pro-hdr (cdr insts)))
+    ((and (pairp (cdr insts)) (pairp (cdr (cdr insts))))
+     (let ((i0 (car insts)) (i1 (car (cdr insts))) (i2 (car (cdr (cdr insts)))))
+       (if (and (pairp i0) (fx= (car i0) 18) (pairp (cdr i0)) (equal (nth 1 i0) 5)
+                (pairp i1) (fx= (car i1) 1) (pairp (cdr i1)) (pairp (cdr (cdr i1)))
+                (equal (nth 1 i1) 5) (equal (nth 2 i1) 4)
+                (pairp i2) (fx= (car i2) 20) (pairp (cdr i2)) (numberp (nth 1 i2)))
+         (xav-amir-nhr-hdr-meta (nth 1 i2))
+         0)))
+    (t 0)))
+
+;; Scan unframed `insts` for ordered compact `push -> pop` pairs of `r12`/`r13` (rejecting any function containing
+;; `push rbp`). Exact path-sensitive save-before-read/write and restore-before-exit enforcement runs unconditionally
+;; in `xav-amir-verify-fn` (`xav-amir-step-regs` / `soffs` / `xav-amir-st-merge`).
+(def- xav-amir-nhr-compact-mask ((insts list) (p12 i64) (p13 i64)) -> i64
+  (if (not (pairp insts))
+    (fxor (if (fx= p12 3) 4096 0) (if (fx= p13 3) 8192 0))
     (let* ((ins (car insts))
-           (op (car ins)))
-      (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
-        (let ((d1
-                (cond
-                  ((or (fx= op 53) (fx= op 59)) nil)
-                  ((and (fx= op 60) (not has-jtbl)) nil)
-                  ((and (fx= op 20) (numberp (nth 1 ins)) (> (nth 1 ins) 0) (< (nth 1 ins) 65536)) nil)
-                  ((and (not has-hdr) (not (fx= (fxand (fxor rmask wmask) 12288) 0))) nil)
-                  ((and (or (fx= op 71) (fx= op 150)) (numberp (nth 1 ins))
-                        (or (fx= (nth 1 ins) 208) (fx= (nth 1 ins) 70016) (fx= (nth 1 ins) 70024))) nil)
-                  ((or (fx= op 9) (fx= op 7) (fx= op 8) (fx= op 5) (fx= op 6))
-                   (let ((tgt (if (or (fx= op 5) (fx= op 6)) (nth 2 ins) (nth 1 ins))))
-                     (cond
-                       ((and (not (fx= op 9)) (has l2b (xav-lbl-key tgt))) deps)
-                       ((and (stringp tgt) (xav-trap-label-p tgt)) deps)
-                       ((not (stringp tgt)) nil)
-                       ((and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))
-                        (if (xav-amir-rt-nhr-safe-p tgt strict-noalloc) deps nil))
-                       (t (cons tgt (if (eq deps t) nil deps))))))
-                  (t deps))))
-          (xav-amir-nhr-scan-insts (cdr insts) l2b strict-noalloc has-hdr has-jtbl d1))))))
+           (op (if (pairp ins) (car ins) -1))
+           (a1 (if (and (pairp ins) (pairp (cdr ins))) (nth 1 ins) nil)))
+      (if (and (fx= op 18) (equal a1 5))
+        0
+        (xav-amir-nhr-compact-mask (cdr insts)
+          (cond ((and (fx= op 18) (equal a1 12)) (fxor p12 1))
+                ((and (fx= op 19) (equal a1 12) (not (fx= (fxand p12 1) 0))) (fxor p12 2))
+                (t p12))
+          (cond ((and (fx= op 18) (equal a1 13)) (fxor p13 1))
+                ((and (fx= op 19) (equal a1 13) (not (fx= (fxand p13 1) 0))) (fxor p13 2))
+                (t p13)))))))
 
-;; Collect optimistic MIR no-heap-regs candidates and user-callee edges across `fents`.
-(def- xav-amir-nhr-init ((fents list) (strict-noalloc xai-str-set) (cands xai-str-set) (edges list))
+;; Determine which heap registers (`r12`=4096, `r13`=8192) a function is eligible to borrow for `mir-nhr`:
+;; canonical prologue `0x5A5A5A__` header bits `q12`/`q13`, or ordered unframed compact `push`/`pop` pairs.
+(def- xav-amir-nhr-allowed-mask ((insts list)) -> i64
+  (let ((hm (xav-amir-nhr-pro-hdr insts)))
+    (if (fx> hm 0)
+      (fxor (if (fx= (fxand (fxshr hm 4) 15) 0) 0 4096)
+            (if (fx= (fxand hm 15) 0) 0 8192))
+      (xav-amir-nhr-compact-mask insts 0 0))))
+
+;; Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility; returns
+;; `(values deps trap-kind)` where `deps` is `t` (no user-call deps), a callee-label list, or `nil` if disqualified,
+;; and `trap-kind` is `0` (trap-free), `1` (pure IPRA-noreturn fatal traps only), or `2` (framed-NHR fatal traps).
+;; Rejects out-of-range/reserved opcodes, syscall/`rep`/indirect-call/FSGSBASE ops, cross-block `op 60` jump tables
+;; (`icache` `imap` uses 0-based `insts` indexing and `xav-amir-jtbl-find-mov` aborts on `op 9` or any dst write),
+;; and `tk=2` header-dependent traps in functions lacking a canonical framed `0x5A5A5A__` header (`has-framed-hdr`).
+(def- xav-amir-nhr-scan-insts ((insts list) (idx i64) (blk-start i64) imap (l2b xai-str-set) (strict-noalloc xai-str-set)
+                               (allow-r1213 i64) (has-framed-hdr bool) jtbls deps (tk i64))
+  (cond
+    ((or (null deps) (null insts)) (values deps tk))
+    ((not (pairp (car insts))) (values nil 0))
+    (t
+     (let* ((ins (car insts))
+            (op (car ins))
+            (next-bs (if (and (numberp op)
+                              (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
+                       (fx+ idx 1)
+                       blk-start)))
+       (if (or (not (numberp op)) (< op 0) (> op 207) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (values nil 0)
+         (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
+           (bind (d1 tk1)
+             (cond
+               ((or (fx= op 53) (fx= op 54) (fx= op 55) (fx= op 59) (fx= op 177) (fx= op 178)) (values nil 0))
+               ((fx= op 60)
+                (let ((tlbl (if (and (pairp jtbls) (not (null imap)))
+                              (xav-amir-jtbl-find-mov imap blk-start (fx- idx 1) (xav-i1 ins) 3)
+                              nil)))
+                  (if (and (not (null tlbl)) (xav-amir-jtbl-meta-local-p jtbls tlbl l2b))
+                    (values deps tk)
+                    (values nil 0))))
+               ((and (fx= op 20) (numberp (nth 1 ins)) (> (nth 1 ins) 0) (< (nth 1 ins) 65536)) (values nil 0))
+               ((not (fx= (fxand (fxand (fxor rmask wmask) 12288) (fxxor allow-r1213 65535)) 0)) (values nil 0))
+               ((and (or (fx= op 71) (fx= op 150)) (numberp (nth 1 ins))
+                     (or (fx= (nth 1 ins) 208) (fx= (nth 1 ins) 70016) (fx= (nth 1 ins) 70024)))
+                (values nil 0))
+               ((or (fx= op 9) (fx= op 7) (fx= op 8) (fx= op 5) (fx= op 6))
+                (let ((tgt (if (or (fx= op 5) (fx= op 6)) (nth 2 ins) (nth 1 ins))))
+                  (cond
+                    ((and (not (fx= op 9)) (has l2b (xav-lbl-key tgt))) (values deps tk))
+                    ((not (stringp tgt)) (values nil 0))
+                    ((xav-amir-ipra-noreturn-p tgt) (values deps (if (fx> tk 1) tk 1)))
+                    ((xav-amir-nhr-fatal-trap-p tgt)
+                     (if (or has-framed-hdr (fx= allow-r1213 0)) (values deps 2) (values nil 0)))
+                    ((and (fx>= (len tgt) 3) (string-eq-at tgt 0 "rt_"))
+                     (if (and (or has-framed-hdr (fx= allow-r1213 0)) (xav-amir-rt-nhr-safe-p tgt strict-noalloc))
+                       (values deps 2)
+                       (values nil 0)))
+                    (t (values (cons tgt (if (eq deps t) nil deps)) tk)))))
+               (t (values deps tk)))
+             (xav-amir-nhr-scan-insts (cdr insts) (fx+ idx 1) next-bs imap l2b strict-noalloc allow-r1213 has-framed-hdr jtbls d1 tk1))))))))
+
+;; Collect optimistic MIR no-heap-regs candidates (`cands`: fn -> trap-kind `0`/`1`/`2`), user-callee edges,
+;; and `compact-set` (compact unframed candidates that borrow `r12`/`r13` without a framed `0x5A5A5A__` header).
+(def- xav-amir-nhr-init ((fents list) (strict-noalloc xai-str-set) (icache map) (cands xai-str-int-map)
+                         (edges list) (compact-set xai-str-set))
+  -> (values xai-str-int-map list xai-str-set)
   (if (null fents)
-    (cons cands edges)
+    (values cands edges compact-set)
     (let* ((fe (car fents))
            (flen (if (pairp fe) (xav-list-len fe) -1))
            (nm (if (fx>= flen 5) (str (nth 0 fe)) nil))
            (ngc (if (fx>= flen 5) (nth 1 fe) 1))
            (insts (if (fx>= flen 5) (nth 4 fe) nil))
-           (deps (if (or (null nm) (not (fx= ngc 0)))
-                   nil
-                   (xav-amir-nhr-scan-insts insts (xav-amir-nhr-local-lbls insts (map))
-                     strict-noalloc (xav-amir-nhr-has-hdr-p insts) (fx= flen 6) t))))
-      (xav-amir-nhr-init (cdr fents) strict-noalloc
-        (if deps (put cands nm t) cands)
-        (if (pairp deps) (cons (cons nm deps) edges) edges)))))
+           (jtbls (if (fx= flen 6) (nth 5 fe) nil))
+           (imap (if (and (not (null nm)) (not (null icache)) (has icache nm)) (nth 1 (get icache nm)) nil)))
+      (if (or (null nm) (not (fx= ngc 0)))
+        (xav-amir-nhr-init (cdr fents) strict-noalloc icache cands edges compact-set)
+        (let ((has-framed-hdr (fx> (xav-amir-nhr-pro-hdr insts) 0))
+              (allow-r1213 (xav-amir-nhr-allowed-mask insts)))
+          (bind (deps tk)
+            (xav-amir-nhr-scan-insts insts 0 0 imap (xav-amir-nhr-local-lbls insts (map))
+              strict-noalloc allow-r1213 has-framed-hdr jtbls t 0)
+            (xav-amir-nhr-init (cdr fents) strict-noalloc icache
+              (if deps (put cands nm tk) cands)
+              (if (pairp deps) (cons (cons nm deps) edges) edges)
+              (if (and deps (not has-framed-hdr) (not (fx= allow-r1213 0)))
+                (put compact-set nm t)
+                compact-set))))))))
 
 ;; True when every callee label in `ds` remains in `cands`.
-(def- xav-amir-nhr-deps-ok-p ((ds list) (cands xai-str-set)) -> bool
+(def- xav-amir-nhr-deps-ok-p ((ds list) (cands xai-str-int-map)) -> bool
   (cond
     ((null ds) t)
     ((not (has cands (car ds))) nil)
     (t (xav-amir-nhr-deps-ok-p (cdr ds) cands))))
 
 ;; One GFP pruning sweep over MIR no-heap-regs call-graph edges.
-(def- xav-amir-nhr-prune-pass ((edges list) (cands xai-str-set) (keep list) (chg bool))
+(def- xav-amir-nhr-prune-pass ((edges list) (cands xai-str-int-map) (keep list) (chg bool))
   (if (null edges)
     (list cands keep chg)
     (let* ((e (car edges))
@@ -910,15 +1033,96 @@
         ((xav-amir-nhr-deps-ok-p (cdr e) cands) (xav-amir-nhr-prune-pass (cdr edges) cands (cons e keep) chg))
         (t (xav-amir-nhr-prune-pass (cdr edges) (del cands nm) keep t))))))
 
-;; Iterate MIR no-heap-regs GFP pruning to convergence.
-(def- xav-amir-nhr-fix ((edges list) (cands xai-str-set)) -> xai-str-set
+;; Iterate MIR no-heap-regs GFP pruning to convergence, returning `(values surviving-cands surviving-edges)`.
+(def- xav-amir-nhr-fix ((edges list) (cands xai-str-int-map)) -> (values xai-str-int-map list)
   (let ((pr (xav-amir-nhr-prune-pass edges cands nil nil)))
-    (if (nth 2 pr) (xav-amir-nhr-fix (nth 1 pr) (nth 0 pr)) (nth 0 pr))))
+    (if (nth 2 pr) (xav-amir-nhr-fix (nth 1 pr) (nth 0 pr)) (values (nth 0 pr) (nth 1 pr)))))
 
-;; Independently compute the set of MIR functions in `fents` proven free of allocation and unsaved `r12`/`r13` use.
-(def xav-amir-compute-nhr-set ((fents list) (strict-noalloc xai-str-set)) -> xai-str-set
-  (let ((init (xav-amir-nhr-init fents strict-noalloc (map) nil)))
-    (if (null (cdr init)) (car init) (xav-amir-nhr-fix (cdr init) (car init)))))
+;; Maximum transitive trap kind (`0` < `1` < `2`) across callee labels `ds` in `cands`.
+(def- xav-amir-nhr-max-tk ((ds list) (cands xai-str-int-map) (acc i64)) -> i64
+  (if (null ds)
+    acc
+    (let ((v (get-or cands (car ds) 2)))
+      (xav-amir-nhr-max-tk (cdr ds) cands (if (fx> v acc) v acc)))))
+
+;; One LFP pass propagating transitive trap kinds (`0`=trap-free, `1`=IPRA-noreturn fatal, `2`=framed-NHR fatal).
+(def- xav-amir-nhr-tk-pass ((edges list) (cands xai-str-int-map) (chg bool)) -> (values xai-str-int-map bool)
+  (if (null edges)
+    (values cands chg)
+    (let* ((e (car edges))
+           (nm (car e))
+           (ov (get-or cands nm 2))
+           (nv (xav-amir-nhr-max-tk (cdr e) cands ov)))
+      (if (fx= nv ov)
+        (xav-amir-nhr-tk-pass (cdr edges) cands chg)
+        (xav-amir-nhr-tk-pass (cdr edges) (put cands nm nv) t)))))
+
+;; Iterate NHR trap-kind LFP to convergence, failing closed to empty map if step cap expires.
+(def- xav-amir-nhr-tk-fix ((edges list) (cands xai-str-int-map) (steps i64)) -> xai-str-int-map
+  (if (fx<= steps 0)
+    (map)
+    (bind (c2 chg) (xav-amir-nhr-tk-pass edges cands nil)
+      (if chg (xav-amir-nhr-tk-fix edges c2 (fx- steps 1)) c2))))
+
+;; Prune any compact `r12`/`r13`-borrowing candidate in `ks` whose converged transitive trap kind reached `2`
+;; (header-dependent traps / `rt-nhr-safe`), returning `(values pruned-cands changed-p)`.
+(def- xav-amir-nhr-drop-compact-tk2 ((ks list) (cands xai-str-int-map) (chg bool)) -> (values xai-str-int-map bool)
+  (cond
+    ((null ks) (values cands chg))
+    ((and (has cands (car ks)) (fx>= (get-or cands (car ks) 0) 2))
+     (xav-amir-nhr-drop-compact-tk2 (cdr ks) (del cands (car ks)) t))
+    (t (xav-amir-nhr-drop-compact-tk2 (cdr ks) cands chg))))
+
+;; Joint GFP+LFP fixpoint: prune unreachable/disqualified callees, propagate transitive trap kinds, then drop any
+;; compact `r12`/`r13` candidate with `tk == 2` and re-prune cascading callers until convergence (fail closed on cap).
+(def- xav-amir-nhr-joint-fix ((edges list) (cands xai-str-int-map) (compact-set xai-str-set) (steps i64)) -> xai-str-int-map
+  (if (fx<= steps 0)
+    (map)
+    (bind (c1 e1) (xav-amir-nhr-fix edges cands)
+      (let ((c2 (if (null e1) c1 (xav-amir-nhr-tk-fix e1 c1 (fx+ 2 (fx* 4 (map-len c1)))))))
+        (if (fx= (map-len compact-set) 0)
+          c2
+          (bind (c3 chg) (xav-amir-nhr-drop-compact-tk2 (map-keys compact-set) c2 nil)
+            (if chg (xav-amir-nhr-joint-fix e1 c3 compact-set (fx- steps 1)) c3)))))))
+
+;; Independently compute the map of MIR functions in `fents` proven free of allocation, unwinding traps, and unsaved
+;; `r12`/`r13` use, mapping each qualifying function name to its transitive trap kind (`0`=trap-free,
+;; `1`=IPRA-noreturn fatal traps only, `2`=framed-NHR fatal traps). Compact unframed `r12`/`r13` candidates whose
+;; transitive trap kind reaches `2` (and their cascading callers) are pruned to a joint fixpoint.
+(def xav-amir-compute-nhr-set ((fents list) (strict-noalloc xai-str-set) (icache map)) -> xai-str-int-map
+  (bind (c0 e0 cmp0) (xav-amir-nhr-init fents strict-noalloc icache (map) nil (map))
+    (if (null e0)
+      (if (fx= (map-len cmp0) 0)
+        c0
+        (bind (c1 _chg) (xav-amir-nhr-drop-compact-tk2 (map-keys cmp0) c0 nil) c1))
+      (xav-amir-nhr-joint-fix e0 c0 cmp0 (fx+ 2 (map-len c0))))))
+
+;; True when no instruction in `insts` writes `gs:` (TC/catch/sandbox state) or calls any sandbox/unwind routine.
+(def- xav-amir-insts-no-tc-p ((insts list)) -> bool
+  (cond
+    ((null insts) t)
+    ((not (pairp (car insts))) nil)
+    (t
+     (let* ((ins (car insts))
+            (op (car ins))
+            (tgt (cond ((or (fx= op 5) (fx= op 6)) (xav-i2 ins))
+                       ((or (fx= op 7) (fx= op 8) (fx= op 9)) (xav-i1 ins))
+                       (t nil))))
+       (if (or (fx= op 71) (fx= op 150)
+               (and (stringp tgt)
+                    (or (equal tgt "rt_unwind_return") (equal tgt "rt_b_error") (equal tgt "rt_b_error_sb")
+                        (string-eq-at tgt 0 "rt_sb_") (string-eq-at tgt 0 "rt_sandbox_")
+                        (string-eq-at tgt 0 "rt_b_xa_jit_sandbox"))))
+         nil
+         (xav-amir-insts-no-tc-p (cdr insts)))))))
+
+;; True when the entire MIR dump contains zero `gs:` writes and zero sandbox/unwind calls (closed-world `no-tc` dump).
+(def xav-amir-dump-no-tc-p ((fents list)) -> bool
+  (cond
+    ((null fents) t)
+    ((not (and (pairp (car fents)) (fx>= (xav-list-len (car fents)) 5))) nil)
+    ((not (xav-amir-insts-no-tc-p (nth 4 (car fents)))) nil)
+    (t (xav-amir-dump-no-tc-p (cdr fents)))))
 
 ;; Drop frame-local no-heap-regs metadata on frame teardown while retaining any unrestored `r12`/`r13` dirty bits.
 (def xav-amir-nhr-teardown-fpm ((fpm xai-fp-map)) -> xai-fp-map
@@ -982,20 +1186,36 @@
     (let ((si (xav-amir-soffs-idx r)))
       (if (fx< si 0) 0 (at soffs si)))))
 
-;; Record saved rbp-relative negative offset `off` for callee-saved register `r` in the 5-slot `soffs` vector.
+;; Record saved strictly negative offset `off < 0` for callee-saved register `r` in the 5-slot `soffs` vector.
+;; Fails closed if a non-negative offset is ever passed (0 is reserved as the absent sentinel).
 (def xav-amir-soffs-put (soffs (r i64) (off i64))
-  (let ((o0 (if (null soffs) 0 (at soffs 0)))
-        (o1 (if (null soffs) 0 (at soffs 1)))
-        (o2 (if (null soffs) 0 (at soffs 2)))
-        (o3 (if (null soffs) 0 (at soffs 3)))
-        (o4 (if (null soffs) 0 (at soffs 4))))
-    (case r
-      (3 (vec off o1 o2 o3 o4))
-      (12 (vec o0 off o2 o3 o4))
-      (13 (vec o0 o1 off o3 o4))
-      (14 (vec o0 o1 o2 off o4))
-      (15 (vec o0 o1 o2 o3 off))
-      (else soffs))))
+  (if (fx>= off 0)
+    (error (cat "xav-amir-soffs-put: non-negative save offset " (str off)))
+    (let ((o0 (if (null soffs) 0 (at soffs 0)))
+          (o1 (if (null soffs) 0 (at soffs 1)))
+          (o2 (if (null soffs) 0 (at soffs 2)))
+          (o3 (if (null soffs) 0 (at soffs 3)))
+          (o4 (if (null soffs) 0 (at soffs 4))))
+      (case r
+        (3 (vec off o1 o2 o3 o4))
+        (12 (vec o0 off o2 o3 o4))
+        (13 (vec o0 o1 off o3 o4))
+        (14 (vec o0 o1 o2 off o4))
+        (15 (vec o0 o1 o2 o3 off))
+        (else soffs)))))
+
+;; Clear saved slot `r` from the 5-slot `soffs` vector, collapsing to `nil` when all five slots are absent.
+(def xav-amir-soffs-del (soffs (r i64))
+  (if (null soffs)
+    nil
+    (let ((o0 (if (fx= r 3) 0 (at soffs 0)))
+          (o1 (if (fx= r 12) 0 (at soffs 1)))
+          (o2 (if (fx= r 13) 0 (at soffs 2)))
+          (o3 (if (fx= r 14) 0 (at soffs 3)))
+          (o4 (if (fx= r 15) 0 (at soffs 4))))
+      (if (and (fx= o0 0) (fx= o1 0) (fx= o2 0) (fx= o3 0) (fx= o4 0))
+        nil
+        (vec o0 o1 o2 o3 o4)))))
 
 ;; Count how many callee-saved registers are recorded in `soffs` (`0..5`).
 (def xav-amir-soffs-count (soffs) -> i64
@@ -1020,6 +1240,13 @@
         (xav-soffs-slot-ov-p (at soffs 2) lo hi)
         (xav-soffs-slot-ov-p (at soffs 3) lo hi)
         (xav-soffs-slot-ov-p (at soffs 4) lo hi))))
+
+;; Check whether a stack access spanning `[lo, hi)` overlaps any 8-byte slot holding saved `r12` or `r13`.
+(def xav-amir-soffs-r1213-overlap-p (soffs (lo i64) (hi i64)) -> bool
+  (if (null soffs)
+    nil
+    (or (xav-soffs-slot-ov-p (at soffs 1) lo hi)
+        (xav-soffs-slot-ov-p (at soffs 2) lo hi))))
 
 ;; True if any saved callee-saved slot [rbp+off..off+8) lies below nrsp (i.e. off < nrsp + 8).
 (def xav-amir-soffs-popped-p (soffs (nrsp-rbp i64)) -> bool
@@ -2207,6 +2434,12 @@
               ((and (xav-flag-pm s-fl 1) (xav-flag-pm s-fl 2) (fx> s-nhi 0) (fx> (cdr top) (fx* -8 (fx+ s-nhi 2))))
                (values nil edges (cat fn-name "@" (str idx) ": unwind to saved rsp=" (str (cdr top))
                                       " above active GC root slots (nhi=" (str s-nhi) ")")))
+              ((or (has fpm-st 38) (not (fx= (get-or fpm-st 39 0) 0)))
+               (values nil edges (cat fn-name "@" (str idx)
+                                      ": R4 violation: unwind into catch handler while r12/r13 borrowed")))
+              ((and (not (xav-flag-pm s-fl 1)) (not (null (at st 7))))
+               (values nil edges (cat fn-name "@" (str idx)
+                                      ": R3 violation: unwind with live compact callee-save slot")))
               (t (values t (cons (cons (get l2b (xav-lbl-key (car top)))
                                        (xav-amir-handler-dlv-cfi (xav-amir-handler-st s (cdr top) (cdr cs))
                                          (if tail-p nst st) tail-p (and (not tail-p) (equal tgt "rt_unwind_return"))))

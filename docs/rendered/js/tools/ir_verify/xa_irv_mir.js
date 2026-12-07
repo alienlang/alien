@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 124 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 139 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2100,83 +2100,413 @@ function xavAmirNhrLocalLbls(insts, m) {
   }
 }
 
-/** True when `insts` contains a prologue `(20 imm)` carrying a valid `0x5A5A5A__` no-heap-regs header tag. */
+/**
+ * Explicit audited allow-list of strictly non-returning pure hardware/bounds fatal traps: every routine in this list
+ * tailcalls `rt_fatal_str` (`src/xa_air_rt_core.aln` / `src/xa_air_rt_w2_sb_iso.aln`), which unconditionally calls
+ * `exit_group(1)` (uncatchable) when `tc.sandbox == 0` and `act_catch == 0` (guaranteed in closed-world `--strict-unpriv`
+ * no-TC dumps where `xav-amir-dump-no-tc-p` holds) and never resumes any caller on Tier-A unwinds either. Compact
+ * unframed `push r12/r13` callers are gated strictly to closed-world no-TC dumps (`closed-fatal-ok`).
+ */
+/** @param {string} tgt @returns {boolean} */
+function xavAmirIpraNoreturnP(tgt) {
+  return (
+    al_equal(tgt, "rt_prim_oob") ||
+    (
+      al_equal(tgt, "rt_prim_oob_val") ||
+      (
+        al_equal(tgt, "rt_div_zero") ||
+        (
+          al_equal(tgt, "rt_gc_oom") ||
+          (
+            al_equal(tgt, "rt_fatal") ||
+            (
+              al_equal(tgt, "rt_fatal_str") ||
+              (
+                al_equal(tgt, "rt_err_pair") ||
+                (
+                  al_equal(tgt, "rt_err_pair_val") ||
+                  (
+                    al_equal(tgt, "rt_err_not_num") ||
+                    (
+                      al_equal(tgt, "rt_err_not_num_val") ||
+                      (
+                        al_equal(tgt, "rt_err_not_str") ||
+                        (
+                          al_equal(tgt, "rt_err_not_str_val") ||
+                          (
+                            al_equal(tgt, "rt_err_not_vec") ||
+                            (
+                              al_equal(tgt, "rt_err_arity") ||
+                              (
+                                al_equal(tgt, "rt_err_notfn") ||
+                                (
+                                  al_equal(tgt, "rt_err_type") ||
+                                  (
+                                    al_equal(tgt, "rt_err_type_val") ||
+                                    (
+                                      al_equal(tgt, "rt_err_i64raw_ovf") ||
+                                      (
+                                        al_equal(tgt, "rt_err_not_map") ||
+                                        (
+                                          al_equal(tgt, "rt_err_not_slice") ||
+                                          (
+                                            al_equal(tgt, "rt_err_i32_rng") ||
+                                            (al_equal(tgt, "rt_err_u8_rng") || al_equal(tgt, "rt_err_depth"))
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/**
+ * Explicit audited allow-list of strictly non-returning `rt_fatal_str`-backed traps (which always call
+ * `rt_restore_heap_regs` before any unwind or exit; excludes `rt_unwind_return`, `rt_b_error*`, `rt_sb_do_longjmp`,
+ * `rt_sb_unwind*`, `rt_err_user`, and returning helpers like `rt_err_i64_msg`).
+ */
+/** @param {string} tgt @returns {boolean} */
+function xavAmirNhrFatalTrapP(tgt) {
+  return al_or(
+    xavAmirIpraNoreturnP(tgt),
+    () => (
+      al_equal(tgt, "rt_sb_stack_err") ||
+      (
+        al_equal(tgt, "rt_sandbox_fuel_err") ||
+        (
+          al_equal(tgt, "rt_sandbox_stack_err") ||
+          (
+            al_equal(tgt, "rt_sandbox_mem_err") ||
+            (
+              al_equal(tgt, "rt_sb_cap_err") ||
+              (
+                al_equal(tgt, "rt_err_str_big") ||
+                (
+                  al_equal(tgt, "rt_err_str_big_val") ||
+                  (
+                    al_equal(tgt, "rt_err_i64_val") ||
+                    (
+                      al_equal(tgt, "rt_err_expects") ||
+                      (
+                        al_equal(tgt, "rt_err_arity_clo") ||
+                        (
+                          al_equal(tgt, "rt_err_len_type") ||
+                          (
+                            al_equal(tgt, "rt_err_vsz") ||
+                            (
+                              al_equal(tgt, "rt_err_not_f64") ||
+                              (
+                                al_equal(tgt, "rt_err_not_i64v") ||
+                                (
+                                  al_equal(tgt, "rt_err_not_f64v") ||
+                                  (
+                                    al_equal(tgt, "rt_err_not_f32v") ||
+                                    (
+                                      al_equal(tgt, "rt_err_not_i32v") ||
+                                      (
+                                        al_equal(tgt, "rt_err_not_u8v") ||
+                                        (
+                                          al_equal(tgt, "rt_err_f32add_len") ||
+                                          (
+                                            al_equal(tgt, "rt_err_i32add_len") ||
+                                            (
+                                              al_equal(tgt, "rt_err_nul") ||
+                                              (
+                                                al_equal(tgt, "rt_err_io") ||
+                                                (
+                                                  al_equal(tgt, "rt_err_f64_int") ||
+                                                  (
+                                                    al_equal(tgt, "rt_err_arena_depth") ||
+                                                    (
+                                                      al_equal(tgt, "rt_err_catch_depth") ||
+                                                      (
+                                                        al_equal(tgt, "rt_bad_ret") ||
+                                                        (
+                                                          al_equal(tgt, "rt_type_err") ||
+                                                          (
+                                                            al_equal(tgt, "rt_fx_ovf") ||
+                                                            (
+                                                              al_equal(tgt, "rt_oob_err") ||
+                                                              (
+                                                                al_equal(tgt, "rt_cap_err") ||
+                                                                (
+                                                                  al_equal(tgt, "rt_contract_err") ||
+                                                                  (al_equal(tgt, "rt_io_err") || (al_equal(tgt, "rt_oom") || al_equal(tgt, "rt_bytes_notstr")))
+                                                                )
+                                                              )
+                                                            )
+                                                          )
+                                                        )
+                                                      )
+                                                    )
+                                                  )
+                                                )
+                                              )
+                                            )
+                                          )
+                                        )
+                                      )
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** True when every target label string in `tgts` is a defined local label in `l2b`. */
 // local
-/** @param {readonly unknown[]} insts @returns {boolean} */
-function xavAmirNhrHasHdrP(insts) {
-  if ((insts === null)) {
-    return null;
-  } else if ((pairp(head(insts)) &&
-    (head(head(insts)) === 20n) &&
-    numberp(nth(1n, head(insts))) &&
-    (xavAmirNhrHdrMeta(nth(1n, head(insts))) > 0n))) {
+/** @returns {boolean} */
+function xavAmirJtblTgtsLocalP(tgts, l2b) {
+  if ((tgts === null)) {
     return true;
+  } else if (((!pairp(tgts)) || (!stringp(head(tgts))) || (!l2b.has(xavLblKey(head(tgts)))))) {
+    return null;
   } else {
-    return xavAmirNhrHasHdrP(tail(insts));
+    return xavAmirJtblTgtsLocalP(tail(tgts), l2b);
   }
 }
 
 /**
- * Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility;
- * returns `t` (no user-call deps), a list of callee user-function labels, or `nil` if disqualified.
+ * True when jump-table `tlbl` (in this unit's `xjtbl_` namespace) appears in function metadata `jtbls` and every
+ * target label in that table is a local label in `l2b`.
  */
-// local
-/** @param {readonly unknown[]} insts @param {XaiStrSet} l2b @param {XaiStrSet} strictNoalloc @param {boolean} hasHdr @param {boolean} hasJtbl */
-function xavAmirNhrScanInsts(insts, l2b, strictNoalloc, hasHdr, hasJtbl, deps) {
-  if (((deps === null) || (insts === null))) {
-    return deps;
+/** @returns {boolean} */
+function xavAmirJtblMetaLocalP(jtbls, tlbl, l2b) {
+  if (((!stringp(tlbl)) || (!(al_truthy(stringEqAt(tlbl, 0n, "xjtbl_")))) || (!pairp(jtbls)))) {
+    return null;
+  } else if ((pairp(head(jtbls)) && al_equal(head(head(jtbls)), tlbl))) {
+    return (pairp(tail(head(jtbls))) ? xavAmirJtblTgtsLocalP(tail(head(jtbls)), l2b) : null);
   } else {
-    const ins = head(insts);
-    const op = head(ins);
-    const [rmask, wmask, _xrm, _xwm] = xavAmirRwMasks(ins);
-    const d1 = (((op === 53n) || (op === 59n)) ? null : (((op === 60n) && (!al_truthy(hasJtbl))) ? null : (((op === 20n) && numberp(nth(1n, ins)) && (nth(1n, ins) > 0n) && (nth(1n, ins) < 65536n)) ? null : (((!al_truthy(hasHdr)) && (!(((rmask | wmask) & 12288n) === 0n))) ? null : ((((op === 71n) || (op === 150n)) &&
-      numberp(nth(1n, ins)) &&
-      ((nth(1n, ins) === 208n) || (nth(1n, ins) === 70016n) || (nth(1n, ins) === 70024n))) ? null : (((op === 9n) || (op === 7n) || (op === 8n) || (op === 5n) || (op === 6n)) ? (() => {
-      const tgt = (((op === 5n) || (op === 6n)) ? nth(2n, ins) : nth(1n, ins));
-      if (((!(op === 9n)) && l2b.has(xavLblKey(tgt)))) {
-        return deps;
-      } else if ((stringp(tgt) && al_truthy(xavTrapLabelP(tgt)))) {
-        return deps;
-      } else if ((!stringp(tgt))) {
-        return null;
-      } else if (((al_len(tgt) >= 3n) && al_truthy(stringEqAt(tgt, 0n, "rt_")))) {
-        if (al_truthy(xavAmirRtNhrSafeP(tgt, strictNoalloc))) {
-          return deps;
-        } else {
-          return null;
-        }
-      } else {
-        return cons(tgt, (al_eq(deps, true) ? null : deps));
-      }
-    })() : deps))))));
-    return xavAmirNhrScanInsts(tail(insts), l2b, strictNoalloc, hasHdr, hasJtbl, d1);
+    return xavAmirJtblMetaLocalP(tail(jtbls), tlbl, l2b);
   }
 }
 
-/** Collect optimistic MIR no-heap-regs candidates and user-callee edges across `fents`. */
+/**
+ * Skip leading `(0 lbl)` label directives and decode a framed `0x5A5A5A__` NHR header ONLY at the canonical prologue
+ * position `push rbp; mov rbp, rsp; push-i imm` (never mid-stream). Back-edges to leading entry labels with a live
+ * frame are rejected by `xav-amir-st-merge` and `xav-amir-step-push-pop`. Returns `0` when absent or non-canonical.
+ */
 // local
-/** @param {readonly unknown[]} fents @param {XaiStrSet} strictNoalloc @param {XaiStrSet} cands @param {readonly unknown[]} edges */
-function xavAmirNhrInit(fents, strictNoalloc, cands, edges) {
+/** @param {readonly unknown[]} insts @returns {bigint} */
+function xavAmirNhrProHdr(insts) {
+  if ((!pairp(insts))) {
+    return 0n;
+  } else if ((pairp(head(insts)) && (head(head(insts)) === 0n))) {
+    return xavAmirNhrProHdr(tail(insts));
+  } else if ((pairp(tail(insts)) && pairp(tail(tail(insts))))) {
+    const i0 = head(insts);
+    const i1 = head(tail(insts));
+    const i2 = head(tail(tail(insts)));
+    if ((pairp(i0) &&
+      (head(i0) === 18n) &&
+      pairp(tail(i0)) &&
+      al_equal(nth(1n, i0), 5n) &&
+      pairp(i1) &&
+      (head(i1) === 1n) &&
+      pairp(tail(i1)) &&
+      pairp(tail(tail(i1))) &&
+      al_equal(nth(1n, i1), 5n) &&
+      al_equal(nth(2n, i1), 4n) &&
+      pairp(i2) &&
+      (head(i2) === 20n) &&
+      pairp(tail(i2)) &&
+      numberp(nth(1n, i2)))) {
+      return xavAmirNhrHdrMeta(nth(1n, i2));
+    } else {
+      return 0n;
+    }
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Scan unframed `insts` for ordered compact `push -> pop` pairs of `r12`/`r13` (rejecting any function containing
+ * `push rbp`). Exact path-sensitive save-before-read/write and restore-before-exit enforcement runs unconditionally
+ * in `xav-amir-verify-fn` (`xav-amir-step-regs` / `soffs` / `xav-amir-st-merge`).
+ */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} p12 @param {bigint} p13 @returns {bigint} */
+function xavAmirNhrCompactMask(insts, p12, p13) {
+  if ((!pairp(insts))) {
+    return (((p12 === 3n) ? 4096n : 0n) | ((p13 === 3n) ? 8192n : 0n));
+  } else {
+    const ins = head(insts);
+    const op = (pairp(ins) ? head(ins) : -1n);
+    const a1 = ((pairp(ins) && pairp(tail(ins))) ? nth(1n, ins) : null);
+    if (((op === 18n) && al_equal(a1, 5n))) {
+      return 0n;
+    } else {
+      return xavAmirNhrCompactMask(tail(insts), (((op === 18n) && al_equal(a1, 12n)) ? (p12 | 1n) : (((op === 19n) && al_equal(a1, 12n) && (!((p12 & 1n) === 0n))) ? (p12 | 2n) : p12)), (((op === 18n) && al_equal(a1, 13n)) ? (p13 | 1n) : (((op === 19n) && al_equal(a1, 13n) && (!((p13 & 1n) === 0n))) ? (p13 | 2n) : p13)));
+    }
+  }
+}
+
+/**
+ * Determine which heap registers (`r12`=4096, `r13`=8192) a function is eligible to borrow for `mir-nhr`:
+ * canonical prologue `0x5A5A5A__` header bits `q12`/`q13`, or ordered unframed compact `push`/`pop` pairs.
+ */
+// local
+/** @param {readonly unknown[]} insts @returns {bigint} */
+function xavAmirNhrAllowedMask(insts) {
+  const hm = xavAmirNhrProHdr(insts);
+  if ((hm > 0n)) {
+    return (((((hm >> 4n) & 15n) === 0n) ? 0n : 4096n) | (((hm & 15n) === 0n) ? 0n : 8192n));
+  } else {
+    return xavAmirNhrCompactMask(insts, 0n, 0n);
+  }
+}
+
+/**
+ * Scan one MIR function's instruction stream for independent MIR-level no-heap-regs eligibility; returns
+ * `(values deps trap-kind)` where `deps` is `t` (no user-call deps), a callee-label list, or `nil` if disqualified,
+ * and `trap-kind` is `0` (trap-free), `1` (pure IPRA-noreturn fatal traps only), or `2` (framed-NHR fatal traps).
+ * Rejects out-of-range/reserved opcodes, syscall/`rep`/indirect-call/FSGSBASE ops, cross-block `op 60` jump tables
+ * (`icache` `imap` uses 0-based `insts` indexing and `xav-amir-jtbl-find-mov` aborts on `op 9` or any dst write),
+ * and `tk=2` header-dependent traps in functions lacking a canonical framed `0x5A5A5A__` header (`has-framed-hdr`).
+ */
+// local
+/** @param {readonly unknown[]} insts @param {bigint} idx @param {bigint} blkStart @param {XaiStrSet} l2b @param {XaiStrSet} strictNoalloc @param {bigint} allowR1213 @param {boolean} hasFramedHdr @param {bigint} tk */
+function xavAmirNhrScanInsts(insts, idx, blkStart, imap, l2b, strictNoalloc, allowR1213, hasFramedHdr, jtbls, deps, tk) {
+  if (((deps === null) || (insts === null))) {
+    return [deps, tk];
+  } else if ((!pairp(head(insts)))) {
+    return [null, 0n];
+  } else {
+    const ins = head(insts);
+    const op = head(ins);
+    const nextBs = (
+      (numberp(op) &&
+        ((op === 0n) ||
+          (op === 5n) ||
+          (op === 6n) ||
+          (op === 7n) ||
+          (op === 8n) ||
+          (op === 21n) ||
+          (op === 60n)))
+        ? al_wrap((idx + 1n))
+        : blkStart
+    );
+    if (((!numberp(op)) ||
+      (op < 0n) ||
+      (op > 207n) ||
+      (op === 146n) ||
+      (op === 147n) ||
+      (op === 149n) ||
+      (op === 182n))) {
+      return [null, 0n];
+    } else {
+      const [rmask, wmask, _xrm, _xwm] = xavAmirRwMasks(ins);
+      const [d1, tk1] = (((op === 53n) || (op === 54n) || (op === 55n) || (op === 59n) || (op === 177n) || (op === 178n)) ? [null, 0n] : ((op === 60n) ? (() => {
+  const tlbl = (
+    (pairp(jtbls) && (!(imap === null)))
+      ? xavAmirJtblFindMov(imap, blkStart, al_wrap((idx - 1n)), xavI1(ins), 3n)
+      : null
+  );
+  if (((!(tlbl === null)) && al_truthy(xavAmirJtblMetaLocalP(jtbls, tlbl, l2b)))) {
+    return [deps, tk];
+  } else {
+    return [null, 0n];
+  }
+})() : (((op === 20n) && numberp(nth(1n, ins)) && (nth(1n, ins) > 0n) && (nth(1n, ins) < 65536n)) ? [null, 0n] : ((!((((rmask | wmask) & 12288n) & (allowR1213 ^ 65535n)) === 0n)) ? [null, 0n] : ((((op === 71n) || (op === 150n)) &&
+  numberp(nth(1n, ins)) &&
+  ((nth(1n, ins) === 208n) || (nth(1n, ins) === 70016n) || (nth(1n, ins) === 70024n))) ? [null, 0n] : (((op === 9n) || (op === 7n) || (op === 8n) || (op === 5n) || (op === 6n)) ? (() => {
+  const tgt = (((op === 5n) || (op === 6n)) ? nth(2n, ins) : nth(1n, ins));
+  if (((!(op === 9n)) && l2b.has(xavLblKey(tgt)))) {
+    return [deps, tk];
+  } else if ((!stringp(tgt))) {
+    return [null, 0n];
+  } else if (al_truthy(xavAmirIpraNoreturnP(tgt))) {
+    return [deps, ((tk > 1n) ? tk : 1n)];
+  } else if (al_truthy(xavAmirNhrFatalTrapP(tgt))) {
+    if ((al_truthy(hasFramedHdr) || (allowR1213 === 0n))) {
+      return [deps, 2n];
+    } else {
+      return [null, 0n];
+    }
+  } else if (((al_len(tgt) >= 3n) && al_truthy(stringEqAt(tgt, 0n, "rt_")))) {
+    if (((al_truthy(hasFramedHdr) || (allowR1213 === 0n)) &&
+      al_truthy(xavAmirRtNhrSafeP(tgt, strictNoalloc)))) {
+      return [deps, 2n];
+    } else {
+      return [null, 0n];
+    }
+  } else {
+    return [cons(tgt, (al_eq(deps, true) ? null : deps)), tk];
+  }
+})() : [deps, tk]))))));
+      return xavAmirNhrScanInsts(tail(insts), al_wrap((idx + 1n)), nextBs, imap, l2b, strictNoalloc, allowR1213, hasFramedHdr, jtbls, d1, tk1);
+    }
+  }
+}
+
+/**
+ * Collect optimistic MIR no-heap-regs candidates (`cands`: fn -> trap-kind `0`/`1`/`2`), user-callee edges,
+ * and `compact-set` (compact unframed candidates that borrow `r12`/`r13` without a framed `0x5A5A5A__` header).
+ */
+// local
+/** @param {readonly unknown[]} fents @param {XaiStrSet} strictNoalloc @param {ReadonlyMap<unknown, unknown>} icache @param {XaiStrIntMap} cands @param {readonly unknown[]} edges @param {XaiStrSet} compactSet @returns {[XaiStrIntMap, readonly unknown[], XaiStrSet]} */
+function xavAmirNhrInit(fents, strictNoalloc, icache, cands, edges, compactSet) {
   if ((fents === null)) {
-    return cons(cands, edges);
+    return [cands, edges, compactSet];
   } else {
     const fe = head(fents);
     const flen = (pairp(fe) ? xavListLen(fe) : -1n);
     const nm = ((flen >= 5n) ? al_str(nth(0n, fe)) : null);
     const ngc = ((flen >= 5n) ? nth(1n, fe) : 1n);
     const insts = ((flen >= 5n) ? nth(4n, fe) : null);
-    const deps = (
-      ((nm === null) || (!(ngc === 0n)))
-        ? null
-        : xavAmirNhrScanInsts(insts, xavAmirNhrLocalLbls(insts, new Map()), strictNoalloc, xavAmirNhrHasHdrP(insts), al_bool((flen === 6n)), true)
+    const jtbls = ((flen === 6n) ? nth(5n, fe) : null);
+    const imap = (
+      ((!(nm === null)) && (!(icache === null)) && icache.has(nm))
+        ? nth(1n, (icache.get(nm) ?? null))
+        : null
     );
-    return xavAmirNhrInit(tail(fents), strictNoalloc, (al_truthy(deps) ? mapPut(cands, nm, true) : cands), (pairp(deps) ? cons(cons(nm, deps), edges) : edges));
+    if (((nm === null) || (!(ngc === 0n)))) {
+      return xavAmirNhrInit(tail(fents), strictNoalloc, icache, cands, edges, compactSet);
+    } else {
+      const hasFramedHdr = al_bool((xavAmirNhrProHdr(insts) > 0n));
+      const allowR1213 = xavAmirNhrAllowedMask(insts);
+      const [deps, tk] = xavAmirNhrScanInsts(insts, 0n, 0n, imap, xavAmirNhrLocalLbls(insts, new Map()), strictNoalloc, allowR1213, hasFramedHdr, jtbls, true, 0n);
+      return xavAmirNhrInit(tail(fents), strictNoalloc, icache, (al_truthy(deps) ? mapPut(cands, nm, tk) : cands), (pairp(deps) ? cons(cons(nm, deps), edges) : edges), (
+        (al_truthy(deps) && (!al_truthy(hasFramedHdr)) && (!(allowR1213 === 0n)))
+          ? mapPut(compactSet, nm, true)
+          : compactSet
+      ));
+    }
   }
 }
 
 /** True when every callee label in `ds` remains in `cands`. */
 // local
-/** @param {readonly unknown[]} ds @param {XaiStrSet} cands @returns {boolean} */
+/** @param {readonly unknown[]} ds @param {XaiStrIntMap} cands @returns {boolean} */
 function xavAmirNhrDepsOkP(ds, cands) {
   if ((ds === null)) {
     return true;
@@ -2189,7 +2519,7 @@ function xavAmirNhrDepsOkP(ds, cands) {
 
 /** One GFP pruning sweep over MIR no-heap-regs call-graph edges. */
 // local
-/** @param {readonly unknown[]} edges @param {XaiStrSet} cands @param {readonly unknown[]} keep @param {boolean} chg */
+/** @param {readonly unknown[]} edges @param {XaiStrIntMap} cands @param {readonly unknown[]} keep @param {boolean} chg */
 function xavAmirNhrPrunePass(edges, cands, keep, chg) {
   if ((edges === null)) {
     return [cands, keep, chg];
@@ -2206,26 +2536,166 @@ function xavAmirNhrPrunePass(edges, cands, keep, chg) {
   }
 }
 
-/** Iterate MIR no-heap-regs GFP pruning to convergence. */
+/** Iterate MIR no-heap-regs GFP pruning to convergence, returning `(values surviving-cands surviving-edges)`. */
 // local
-/** @param {readonly unknown[]} edges @param {XaiStrSet} cands @returns {XaiStrSet} */
+/** @param {readonly unknown[]} edges @param {XaiStrIntMap} cands @returns {[XaiStrIntMap, readonly unknown[]]} */
 function xavAmirNhrFix(edges, cands) {
   const pr = xavAmirNhrPrunePass(edges, cands, null, null);
   if (al_truthy(nth(2n, pr))) {
     return xavAmirNhrFix(nth(1n, pr), nth(0n, pr));
   } else {
-    return nth(0n, pr);
+    return [nth(0n, pr), nth(1n, pr)];
   }
 }
 
-/** Independently compute the set of MIR functions in `fents` proven free of allocation and unsaved `r12`/`r13` use. */
-/** @param {readonly unknown[]} fents @param {XaiStrSet} strictNoalloc @returns {XaiStrSet} */
-function xavAmirComputeNhrSet(fents, strictNoalloc) {
-  const init = xavAmirNhrInit(fents, strictNoalloc, new Map(), null);
-  if ((tail(init) === null)) {
-    return head(init);
+/** Maximum transitive trap kind (`0` < `1` < `2`) across callee labels `ds` in `cands`. */
+// local
+/** @param {readonly unknown[]} ds @param {XaiStrIntMap} cands @param {bigint} acc @returns {bigint} */
+function xavAmirNhrMaxTk(ds, cands, acc) {
+  if ((ds === null)) {
+    return acc;
   } else {
-    return xavAmirNhrFix(tail(init), head(init));
+    const v = al_map_get_or(cands, head(ds), 2n);
+    return xavAmirNhrMaxTk(tail(ds), cands, ((v > acc) ? v : acc));
+  }
+}
+
+/** One LFP pass propagating transitive trap kinds (`0`=trap-free, `1`=IPRA-noreturn fatal, `2`=framed-NHR fatal). */
+// local
+/** @param {readonly unknown[]} edges @param {XaiStrIntMap} cands @param {boolean} chg @returns {[XaiStrIntMap, boolean]} */
+function xavAmirNhrTkPass(edges, cands, chg) {
+  if ((edges === null)) {
+    return [cands, chg];
+  } else {
+    const e = head(edges);
+    const nm = head(e);
+    const ov = al_map_get_or(cands, nm, 2n);
+    const nv = xavAmirNhrMaxTk(tail(e), cands, ov);
+    if ((nv === ov)) {
+      return xavAmirNhrTkPass(tail(edges), cands, chg);
+    } else {
+      return xavAmirNhrTkPass(tail(edges), mapPut(cands, nm, nv), true);
+    }
+  }
+}
+
+/** Iterate NHR trap-kind LFP to convergence, failing closed to empty map if step cap expires. */
+// local
+/** @param {readonly unknown[]} edges @param {XaiStrIntMap} cands @param {bigint} steps @returns {XaiStrIntMap} */
+function xavAmirNhrTkFix(edges, cands, steps) {
+  if ((steps <= 0n)) {
+    return new Map();
+  } else {
+    const [c2, chg] = xavAmirNhrTkPass(edges, cands, null);
+    if (al_truthy(chg)) {
+      return xavAmirNhrTkFix(edges, c2, al_wrap((steps - 1n)));
+    } else {
+      return c2;
+    }
+  }
+}
+
+/**
+ * Prune any compact `r12`/`r13`-borrowing candidate in `ks` whose converged transitive trap kind reached `2`
+ * (header-dependent traps / `rt-nhr-safe`), returning `(values pruned-cands changed-p)`.
+ */
+// local
+/** @param {readonly unknown[]} ks @param {XaiStrIntMap} cands @param {boolean} chg @returns {[XaiStrIntMap, boolean]} */
+function xavAmirNhrDropCompactTk2(ks, cands, chg) {
+  if ((ks === null)) {
+    return [cands, chg];
+  } else if ((cands.has(head(ks)) && (al_map_get_or(cands, head(ks), 0n) >= 2n))) {
+    return xavAmirNhrDropCompactTk2(tail(ks), mapDel(cands, head(ks)), true);
+  } else {
+    return xavAmirNhrDropCompactTk2(tail(ks), cands, chg);
+  }
+}
+
+/**
+ * Joint GFP+LFP fixpoint: prune unreachable/disqualified callees, propagate transitive trap kinds, then drop any
+ * compact `r12`/`r13` candidate with `tk == 2` and re-prune cascading callers until convergence (fail closed on cap).
+ */
+// local
+/** @param {readonly unknown[]} edges @param {XaiStrIntMap} cands @param {XaiStrSet} compactSet @param {bigint} steps @returns {XaiStrIntMap} */
+function xavAmirNhrJointFix(edges, cands, compactSet, steps) {
+  if ((steps <= 0n)) {
+    return new Map();
+  } else {
+    const [c1, e1] = xavAmirNhrFix(edges, cands);
+    const c2 = ((e1 === null) ? c1 : xavAmirNhrTkFix(e1, c1, al_wrap((2n + al_wrap((4n * al_len(c1)))))));
+    if ((al_len(compactSet) === 0n)) {
+      return c2;
+    } else {
+      const [c3, chg] = xavAmirNhrDropCompactTk2(mapKeys(compactSet), c2, null);
+      if (al_truthy(chg)) {
+        return xavAmirNhrJointFix(e1, c3, compactSet, al_wrap((steps - 1n)));
+      } else {
+        return c3;
+      }
+    }
+  }
+}
+
+/**
+ * Independently compute the map of MIR functions in `fents` proven free of allocation, unwinding traps, and unsaved
+ * `r12`/`r13` use, mapping each qualifying function name to its transitive trap kind (`0`=trap-free,
+ * `1`=IPRA-noreturn fatal traps only, `2`=framed-NHR fatal traps). Compact unframed `r12`/`r13` candidates whose
+ * transitive trap kind reaches `2` (and their cascading callers) are pruned to a joint fixpoint.
+ */
+/** @param {readonly unknown[]} fents @param {XaiStrSet} strictNoalloc @param {ReadonlyMap<unknown, unknown>} icache @returns {XaiStrIntMap} */
+function xavAmirComputeNhrSet(fents, strictNoalloc, icache) {
+  const [c0, e0, cmp0] = xavAmirNhrInit(fents, strictNoalloc, icache, new Map(), null, new Map());
+  if ((e0 === null)) {
+    if ((al_len(cmp0) === 0n)) {
+      return c0;
+    } else {
+      const [c1, _chg] = xavAmirNhrDropCompactTk2(mapKeys(cmp0), c0, null);
+      return c1;
+    }
+  } else {
+    return xavAmirNhrJointFix(e0, c0, cmp0, al_wrap((2n + al_len(c0))));
+  }
+}
+
+/** True when no instruction in `insts` writes `gs:` (TC/catch/sandbox state) or calls any sandbox/unwind routine. */
+// local
+/** @param {readonly unknown[]} insts @returns {boolean} */
+function xavAmirInstsNoTcP(insts) {
+  if ((insts === null)) {
+    return true;
+  } else if ((!pairp(head(insts)))) {
+    return null;
+  } else {
+    const ins = head(insts);
+    const op = head(ins);
+    const tgt = (((op === 5n) || (op === 6n)) ? xavI2(ins) : (((op === 7n) || (op === 8n) || (op === 9n)) ? xavI1(ins) : null));
+    if (((op === 71n) ||
+      (op === 150n) ||
+      (stringp(tgt) &&
+        (al_equal(tgt, "rt_unwind_return") ||
+          al_equal(tgt, "rt_b_error") ||
+          al_equal(tgt, "rt_b_error_sb") ||
+          al_truthy(stringEqAt(tgt, 0n, "rt_sb_")) ||
+          al_truthy(stringEqAt(tgt, 0n, "rt_sandbox_")) ||
+          al_truthy(stringEqAt(tgt, 0n, "rt_b_xa_jit_sandbox")))))) {
+      return null;
+    } else {
+      return xavAmirInstsNoTcP(tail(insts));
+    }
+  }
+}
+
+/** True when the entire MIR dump contains zero `gs:` writes and zero sandbox/unwind calls (closed-world `no-tc` dump). */
+/** @param {readonly unknown[]} fents @returns {boolean} */
+function xavAmirDumpNoTcP(fents) {
+  if ((fents === null)) {
+    return true;
+  } else if ((!(pairp(head(fents)) && (xavListLen(head(fents)) >= 5n)))) {
+    return null;
+  } else if ((!(al_truthy(xavAmirInstsNoTcP(nth(4n, head(fents))))))) {
+    return null;
+  } else {
+    return xavAmirDumpNoTcP(tail(fents));
   }
 }
 
@@ -2379,38 +2849,64 @@ function xavAmirSoffsGet(soffs, r) {
   }
 }
 
-/** Record saved rbp-relative negative offset `off` for callee-saved register `r` in the 5-slot `soffs` vector. */
+/**
+ * Record saved strictly negative offset `off < 0` for callee-saved register `r` in the 5-slot `soffs` vector.
+ * Fails closed if a non-negative offset is ever passed (0 is reserved as the absent sentinel).
+ */
 /** @param {bigint} r @param {bigint} off */
 function xavAmirSoffsPut(soffs, r, off) {
-  const o0 = ((soffs === null) ? 0n : al_at(soffs, 0n));
-  const o1 = ((soffs === null) ? 0n : al_at(soffs, 1n));
-  const o2 = ((soffs === null) ? 0n : al_at(soffs, 2n));
-  const o3 = ((soffs === null) ? 0n : al_at(soffs, 3n));
-  const o4 = ((soffs === null) ? 0n : al_at(soffs, 4n));
-  switch (r) {
-    case 3n:
-    {
-      return [off, o1, o2, o3, o4];
+  if ((off >= 0n)) {
+    throw new Error(("xav-amir-soffs-put: non-negative save offset " + al_str(off)));
+  } else {
+    const o0 = ((soffs === null) ? 0n : al_at(soffs, 0n));
+    const o1 = ((soffs === null) ? 0n : al_at(soffs, 1n));
+    const o2 = ((soffs === null) ? 0n : al_at(soffs, 2n));
+    const o3 = ((soffs === null) ? 0n : al_at(soffs, 3n));
+    const o4 = ((soffs === null) ? 0n : al_at(soffs, 4n));
+    switch (r) {
+      case 3n:
+      {
+        return [off, o1, o2, o3, o4];
+      }
+      case 12n:
+      {
+        return [o0, off, o2, o3, o4];
+      }
+      case 13n:
+      {
+        return [o0, o1, off, o3, o4];
+      }
+      case 14n:
+      {
+        return [o0, o1, o2, off, o4];
+      }
+      case 15n:
+      {
+        return [o0, o1, o2, o3, off];
+      }
+      default:
+      {
+        return soffs;
+      }
     }
-    case 12n:
-    {
-      return [o0, off, o2, o3, o4];
-    }
-    case 13n:
-    {
-      return [o0, o1, off, o3, o4];
-    }
-    case 14n:
-    {
-      return [o0, o1, o2, off, o4];
-    }
-    case 15n:
-    {
-      return [o0, o1, o2, o3, off];
-    }
-    default:
-    {
-      return soffs;
+  }
+}
+
+/** Clear saved slot `r` from the 5-slot `soffs` vector, collapsing to `nil` when all five slots are absent. */
+/** @param {bigint} r */
+function xavAmirSoffsDel(soffs, r) {
+  if ((soffs === null)) {
+    return null;
+  } else {
+    const o0 = ((r === 3n) ? 0n : al_at(soffs, 0n));
+    const o1 = ((r === 12n) ? 0n : al_at(soffs, 1n));
+    const o2 = ((r === 13n) ? 0n : al_at(soffs, 2n));
+    const o3 = ((r === 14n) ? 0n : al_at(soffs, 3n));
+    const o4 = ((r === 15n) ? 0n : al_at(soffs, 4n));
+    if (((o0 === 0n) && (o1 === 0n) && (o2 === 0n) && (o3 === 0n) && (o4 === 0n))) {
+      return null;
+    } else {
+      return [o0, o1, o2, o3, o4];
     }
   }
 }
@@ -2450,6 +2946,19 @@ function xavAmirSoffsOverlapP(soffs, lo, hi) {
           )
         )
       )
+    );
+  }
+}
+
+/** Check whether a stack access spanning `[lo, hi)` overlaps any 8-byte slot holding saved `r12` or `r13`. */
+/** @param {bigint} lo @param {bigint} hi @returns {boolean} */
+function xavAmirSoffsR1213OverlapP(soffs, lo, hi) {
+  if ((soffs === null)) {
+    return null;
+  } else {
+    return al_or(
+      xavSoffsSlotOvP(al_at(soffs, 1n), lo, hi),
+      () => xavSoffsSlotOvP(al_at(soffs, 2n), lo, hi)
     );
   }
 }
@@ -4827,6 +5336,10 @@ function xavAmirThrowEdge(ins, st, nst, tailP, l2b, fnName, idx, edges) {
         (sNhi > 0n) &&
         (tail(top) > al_wrap((-8n * al_wrap((sNhi + 2n))))))) {
         return [null, edges, (fnName + "@" + al_str(idx) + ": unwind to saved rsp=" + al_str(tail(top)) + " above active GC root slots (nhi=" + al_str(sNhi) + ")")];
+      } else if ((fpmSt.has(38n) || (!(al_map_get_or(fpmSt, 39n, 0n) === 0n)))) {
+        return [null, edges, (fnName + "@" + al_str(idx) + ": R4 violation: unwind into catch handler while r12/r13 borrowed")];
+      } else if (((!(al_truthy(xavFlagPm(sFl, 1n)))) && (!(al_at(st, 7n) === null)))) {
+        return [null, edges, (fnName + "@" + al_str(idx) + ": R3 violation: unwind with live compact callee-save slot")];
       } else {
         return [true, cons(
           cons(
