@@ -4184,8 +4184,9 @@ def xa_be_x64_xs_dep_break(xs, prev, acc):
         else:
             return xa_be_x64_xs_dep_break(tail(xs), ins, cons(ins, acc))
 
-# Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` so `<` and `>` share one
-# predictable `jne` and `jb` only fires on NaN (0% taken on finite floats), also dropping `jmp Lt` when `Lt` follows.
+# Rewrite `jb Lf; je Lt; [jmp Lf]` (from ordered FP `==`) to `jne Lf; jb Lf; [jmp Lt]` (dropping `jmp Lt` when `Lt`
+# follows), or to the 2-branch `jne Lf; jae Lt` when `Lf:` is the immediate fallthrough label, so `<` and `>` share
+# one predictable `jne` and the carry branch only fires on NaN (0% taken on finite floats).
 # local
 def xa_be_x64_fcmp_br_opt(xs, acc):
     if (xs is None):
@@ -4211,7 +4212,7 @@ def xa_be_x64_fcmp_br_opt(xs, acc):
                 a1 = cons([5, "b", lf], cons([5, "ne", lf], acc))
                 return xa_be_x64_fcmp_br_opt(r3, (a1 if al_truthy(fall_t) else cons([7, lt], a1)))
             elif (al_num_eq(head(i2), 0) and al_equal(nth(1, i2), lf)):
-                return xa_be_x64_fcmp_br_opt(r2, cons([7, lt], cons([5, "b", lf], cons([5, "ne", lf], acc))))
+                return xa_be_x64_fcmp_br_opt(r2, cons([5, "ae", lt], cons([5, "ne", lf], acc)))
             else:
                 return xa_be_x64_fcmp_br_opt(r1, cons(i0, acc))
         else:
