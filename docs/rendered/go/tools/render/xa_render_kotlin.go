@@ -909,7 +909,7 @@ func xarKtRenderQuoteList(xs any, acc any) string {
 		if (acc == nil) {
 			return "emptyList()"
 		} else {
-			return xarFmtDelim("listOf(", ")", reverse(acc), "    ", nil, 96)
+			return xarFmtDelimPacked("listOf(", ")", reverse(acc), "    ", nil, 96)
 		}
 	} else if (pairp(xs) && (!(symbolp(alHead(xs)) && alEq(alHead(xs), alSym("__xa_vec_lit"))))) {
 		return xarKtRenderQuoteList(alTail(xs), alCons(xarKtRenderQuote(alHead(xs)), acc))
@@ -1443,7 +1443,7 @@ func xarKtRenderValuesExpr(vals any) string {
 	} else if (n == 3) {
 		return alCat("Triple(", alHead(vals), ", ", alHead(alTail(vals)), ", ", nth(2, vals), ")")
 	} else {
-		return xarFmtDelim("listOf(", ")", vals, "    ", nil, 96)
+		return xarFmtDelimPacked("listOf(", ")", vals, "    ", nil, 96)
 	}
 }
 
@@ -1464,7 +1464,7 @@ func xarKtRenderQqList(xs any, env any, stbl any, depth int64, acc any) string {
 		if (acc == nil) {
 			return "emptyList()"
 		} else {
-			return xarFmtDelim("listOf(", ")", reverse(acc), "    ", nil, 96)
+			return xarFmtDelimPacked("listOf(", ")", reverse(acc), "    ", nil, 96)
 		}
 	} else if pairp(xs) {
 		return xarKtRenderQqList(
@@ -1569,7 +1569,7 @@ func xarKtRenderStdBuiltin(hn string, args any, n int64, env any, stbl any) any 
 	} else if ((alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "__xa_vec_lit")) && (n == 0)) {
 		return "emptyList()"
 	} else if (alEqual(hn, "list") || alEqual(hn, "vec") || alEqual(hn, "__xa_vec_lit")) {
-		return xarFmtDelim("listOf(", ")", xarKtRenderExprList(args, env, stbl, nil), "    ", nil, 96)
+		return xarFmtDelimPacked("listOf(", ")", xarKtRenderExprList(args, env, stbl, nil), "    ", nil, 96)
 	} else if (alEqual(hn, "make-map") && (n == 0)) {
 		return "emptyMap()"
 	} else if alEqual(hn, "map") {
@@ -1650,7 +1650,7 @@ func xarKtRenderBuiltinExpr(expr any, env any, stbl any) string {
 	} else if alEqual(hn, "__xar_t18b_dyn_call") {
 		return xarT18bKtDynCall(args, env, stbl)
 	} else if ((!alTruthy(xarGoSpecialHeadP(hn))) && (!(alGet(xarEnvRmap(env), hn) == nil))) {
-		return xarFmtDelim(
+		return xarFmtDelimPacked(
 			alCat(xarKtEnvLookup(hn, env, stbl), "("),
 			")",
 			xarKtRenderExprList(args, env, stbl, nil),
@@ -1736,7 +1736,7 @@ func xarKtRenderBuiltinExpr(expr any, env any, stbl any) string {
 			if (!(sa == nil)) {
 				return sa
 			} else {
-				return xarFmtDelim(
+				return xarFmtDelimPacked(
 					alCat(xarKtEnvLookup(hn, env, stbl), "("),
 					")",
 					xarKtRenderExprList(args, env, stbl, nil),
@@ -1786,13 +1786,13 @@ func xarKtRenderExpr(expr any, env any, stbl any) string {
 		if (vals == nil) {
 			return "emptyList()"
 		} else {
-			return xarFmtDelim("listOf(", ")", vals, "    ", nil, 96)
+			return xarFmtDelimPacked("listOf(", ")", vals, "    ", nil, 96)
 		}
 	} else if pairp(expr) {
 		if symbolp(alHead(expr)) {
 			return xarKtRenderBuiltinExpr(expr, env, stbl)
 		} else {
-			return xarFmtDelim(
+			return xarFmtDelimPacked(
 				alCat(xarKtWrapRecv(xarKtRenderExpr(alHead(expr), env, stbl)), "("),
 				")",
 				xarKtRenderExprList(alTail(expr), env, stbl, nil),
