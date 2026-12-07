@@ -2777,7 +2777,7 @@ static const char RT_CUDA_SAMPLING_PTX[] =
  * by another stream. */
 #define SMP_MAX_B            65535
 #define SMP_MAX_V            (INT32_MAX - (1 << 23) + 1)   /* keeps every in-kernel s32 index + stride in range */
-#define SMP_MAX_H            (INT32_MAX - 256)             /* rep-penalty history: s32 index + 256 stays in range */
+#define SMP_MAX_H            (INT32_MAX - 255)             /* rep-penalty history: (H - 1) + 256 <= INT32_MAX */
 #define SMP_WS_ARGMAX_CNT    ((size_t)0)
 #define SMP_WS_ARGMAX_BEST   ((size_t)256 * 1024)
 #define SMP_WS_TOPK_CNT      ((size_t)768 * 1024)
