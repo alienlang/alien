@@ -140,6 +140,11 @@ struct RtCublasLt {
     RtLtStreamBufs spare_transpose;
     CUevent tune_start, tune_stop;
     CUresult (*event_query)(CUevent);
+    CUmodule silu_gemm_mod;
+    CUfunction fn_silu_bf16_nn, fn_silu_bf16_nt, fn_silu_f16_nn, fn_silu_f16_nt;
+    CUfunction fn_silu32_bf16_nn, fn_silu32_bf16_nt, fn_silu32_f16_nn, fn_silu32_f16_nt;
+    CUfunction fn_silu128_bf16_nn, fn_silu128_bf16_nt, fn_silu128_f16_nn, fn_silu128_f16_nt;
+    int silu_gemm_state; /* 0 = untested, 1 = loaded, -1 = unavailable/disabled */
     bool plain_enabled;
     uint64_t clock, plain_clock;
     RtLtEntry entries[RT_LT_CACHE_SIZE], plain_entries[RT_LT_PLAIN_CACHE_SIZE];
@@ -286,6 +291,7 @@ static void rt_cublaslt_shutdown(RtState *st) {
     if (lt->plan_ws) st->cu.cuMemFree_v2(lt->plan_ws);
     if (lt->tune_start) st->cu.cuEventDestroy_v2(lt->tune_start);
     if (lt->tune_stop) st->cu.cuEventDestroy_v2(lt->tune_stop);
+    if (lt->silu_gemm_mod && st->cu.cuModuleUnload) st->cu.cuModuleUnload(lt->silu_gemm_mod);
     free(lt->retired);
     free(lt);
     st->cublaslt = NULL;
@@ -515,7 +521,8 @@ static int rt_lt_select_algo(RtState *st, const RtLtStreamBufs *bufs, const RtLt
     /* Event timing on small GEMMs is sensitive to host enqueue gaps. */
     if (first + 1 >= count || output_elems > RT_LT_TUNE_MAX_FMA / (uint64_t)key.k ||
         output_elems * key.k < RT_LT_TUNE_MIN_FMA ||
-        (key.ep != RT_LT_NONE && key.ep != RT_LT_BIAS && key.ep != RT_LT_RELU_BIAS && key.ep != RT_LT_GELU_BIAS) ||
+        (key.ep != RT_LT_NONE && key.ep != RT_LT_BIAS && key.ep != RT_LT_RELU_BIAS &&
+         key.ep != RT_LT_GELU_BIAS && key.ep != RT_LT_SILU_BIAS) ||
         !rt_lt_tune_events(st))
         return first;
     uint64_t elems = (uint64_t)(key.m - 1) * key.ldc + key.n;
@@ -1055,6 +1062,947 @@ static int rt_cublaslt_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlo
     return rt_lt_run_plain(st, bufs, hit, a, b, c, errbuf, errsz);
 }
 
+/* CR9-W2: Single-pass fused sm_80 mma.sync.m16n8k16 BF16/FP16 GEMM + bias + SiLU PTX kernel.
+ * CTA tile 64x64x32, 4 warps (128 threads, 2x2 warp grid, 32x32 per warp = 2x4 m16n8k16 tiles),
+ * double-buffered 16 KB XOR-swizzled shared memory with 16-byte cp.async.cg.shared.global and
+ * ldmatrix.x4. Zero stack frame, zero spills across sm_80/86/90/100. */
+#define RT_CR9_CP_A(STG, P_ROW, OFF, PTR, LBL) \
+    "  and.pred %p7, " P_ROW ", %p6;\n" \
+    "  add.u32 %r40, " STG ", " OFF ";\n" \
+    "  @%p7  cp.async.cg.shared.global [%r40], [" PTR "], 16;\n" \
+    "  @!%p7 st.shared.v4.u32 [%r40], {%r39, %r39, %r39, %r39};\n"
+
+#define RT_CR9_CP_B_NN(STG, P_K, OFF, PTR, LBL) \
+    "  and.pred %p7, %p2, " P_K ";\n" \
+    "  add.u32 %r40, " STG ", " OFF ";\n" \
+    "  @%p7  cp.async.cg.shared.global [%r40], [" PTR "], 16;\n" \
+    "  @!%p7 st.shared.v4.u32 [%r40], {%r39, %r39, %r39, %r39};\n"
+
+#define RT_CR9_CP_B_NT(STG, P_N, OFF, PTR, LBL) \
+    "  and.pred %p7, " P_N ", %p6;\n" \
+    "  add.u32 %r40, " STG ", " OFF ";\n" \
+    "  @%p7  cp.async.cg.shared.global [%r40], [" PTR "], 16;\n" \
+    "  @!%p7 st.shared.v4.u32 [%r40], {%r39, %r39, %r39, %r39};\n"
+
+#define RT_CR9_MMA8(DT, A0, A1, A2, A3, A4, A5, A6, A7) \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c0,%c1,%c2,%c3}, {" A0 "," A1 "," A2 "," A3 "}, {%b0,%b1}, {%c0,%c1,%c2,%c3};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c4,%c5,%c6,%c7}, {" A0 "," A1 "," A2 "," A3 "}, {%b2,%b3}, {%c4,%c5,%c6,%c7};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c8,%c9,%c10,%c11}, {" A0 "," A1 "," A2 "," A3 "}, {%b4,%b5}, {%c8,%c9,%c10,%c11};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c12,%c13,%c14,%c15}, {" A0 "," A1 "," A2 "," A3 "}, {%b6,%b7}, {%c12,%c13,%c14,%c15};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c16,%c17,%c18,%c19}, {" A4 "," A5 "," A6 "," A7 "}, {%b0,%b1}, {%c16,%c17,%c18,%c19};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c20,%c21,%c22,%c23}, {" A4 "," A5 "," A6 "," A7 "}, {%b2,%b3}, {%c20,%c21,%c22,%c23};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c24,%c25,%c26,%c27}, {" A4 "," A5 "," A6 "," A7 "}, {%b4,%b5}, {%c24,%c25,%c26,%c27};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c28,%c29,%c30,%c31}, {" A4 "," A5 "," A6 "," A7 "}, {%b6,%b7}, {%c28,%c29,%c30,%c31};\n"
+
+#define RT_CR9_SILU_F32(V) \
+    "  mul.f32 %f6, " V ", 0fBFB8AA3B;\n" \
+    "  ex2.approx.ftz.f32 %f6, %f6;\n" \
+    "  add.f32 %f6, %f6, 0f3F800000;\n" \
+    "  rcp.approx.ftz.f32 %f6, %f6;\n" \
+    "  mul.f32 " V ", " V ", %f6;\n"
+
+#define RT_CR9_PACK_BF16(R, LO, HI) "  cvt.rn.bf16x2.f32 " R ", " HI ", " LO ";\n"
+#define RT_CR9_PACK_F16(R, LO, HI) \
+    "  cvt.rn.f16.f32 %h0, " LO "; cvt.rn.f16.f32 %h1, " HI "; mov.b32 " R ", {%h0, %h1};\n"
+
+#define RT_CR9_BIAS_BF16 \
+    "  shl.b32 %r42, %r41, 16; and.b32 %r43, %r41, 0xffff0000; mov.b32 %f0, %r42; mov.b32 %f1, %r43;\n"
+#define RT_CR9_BIAS_F16 \
+    "  mov.b32 {%h0, %h1}, %r41; cvt.f32.f16 %f0, %h0; cvt.f32.f16 %f1, %h1;\n"
+
+#define RT_CR9_EPI_SROW(ROW_L, C0, C1, PACK_MAC) \
+    "  add.f32 %f2, " C0 ", %f0; add.f32 %f3, " C1 ", %f1;\n" \
+    RT_CR9_SILU_F32("%f2") RT_CR9_SILU_F32("%f3") \
+    PACK_MAC("%r44", "%f2", "%f3") \
+    "  mad.lo.u32 %r40, " ROW_L ", 144, %r45; add.u32 %r40, %r10, %r40;\n" \
+    "  st.shared.b32 [%r40], %r44;\n"
+
+#define RT_CR9_EPI_NI(NI, C0, C1, C2, C3, C16, C17, C18, C19, BIAS_MAC, PACK_MAC) \
+    "  add.s32 %r42, %r46, " #NI "*8;\n" \
+    "  setp.lt.s32 %p12, %r42, %r1;\n" \
+    "  @!%p12 bra L_en_" #NI ";\n" \
+    "  cvt.u64.s32 %rd12, %r42; shl.b64 %rd12, %rd12, 1; add.s64 %rd12, %rd2, %rd12;\n" \
+    "  ld.global.nc.b32 %r41, [%rd12];\n" \
+    BIAS_MAC \
+    "  add.u32 %r45, %r51, " #NI "*16;\n" \
+    RT_CR9_EPI_SROW("%r47", C0, C1, PACK_MAC) \
+    RT_CR9_EPI_SROW("%r48", C2, C3, PACK_MAC) \
+    RT_CR9_EPI_SROW("%r49", C16, C17, PACK_MAC) \
+    RT_CR9_EPI_SROW("%r50", C18, C19, PACK_MAC) \
+    "L_en_" #NI ":\n"
+
+#define RT_CR9_STORE_V4(ROFF, LBL) \
+    "  add.s32 %r47, %r46, " #ROFF ";\n" \
+    "  setp.lt.s32 %p8, %r47, %r0;\n" \
+    "  @!%p8 bra " LBL ";\n" \
+    "  add.u32 %r48, %r44, " #ROFF "*144;\n" \
+    "  ld.shared.v4.u32 {%r52, %r53, %r54, %r55}, [%r48];\n" \
+    "  mul.wide.s32 %rd12, %r47, %r1; add.s64 %rd12, %rd12, %rd13; shl.b64 %rd12, %rd12, 1; add.s64 %rd12, %rd3, %rd12;\n" \
+    "  st.global.v4.u32 [%rd12], {%r52, %r53, %r54, %r55};\n" \
+    LBL ":\n"
+
+#define RT_CR9_EPILOGUE(BIAS_MAC, PACK_MAC) \
+    "  shr.u32 %r40, %r5, 2; and.b32 %r41, %r5, 3; shl.b32 %r41, %r41, 1;\n" \
+    "  add.s32 %r46, %r7, %r9; add.s32 %r46, %r46, %r41;\n" \
+    "  add.u32 %r51, %r9, %r41; shl.b32 %r51, %r51, 1;\n" \
+    "  add.u32 %r47, %r8, %r40; add.u32 %r48, %r47, 8; add.u32 %r49, %r47, 16; add.u32 %r50, %r47, 24;\n" \
+    RT_CR9_EPI_NI(0, "%c0", "%c1", "%c2", "%c3", "%c16", "%c17", "%c18", "%c19", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI_NI(1, "%c4", "%c5", "%c6", "%c7", "%c20", "%c21", "%c22", "%c23", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI_NI(2, "%c8", "%c9", "%c10", "%c11", "%c24", "%c25", "%c26", "%c27", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI_NI(3, "%c12", "%c13", "%c14", "%c15", "%c28", "%c29", "%c30", "%c31", BIAS_MAC, PACK_MAC) \
+    "  bar.sync 0;\n" \
+    "  shr.u32 %r40, %r3, 3; and.b32 %r41, %r3, 7; shl.b32 %r42, %r41, 3; add.s32 %r43, %r7, %r42;\n" \
+    "  setp.lt.s32 %p9, %r43, %r1;\n" \
+    "  @!%p9 bra L_edone;\n" \
+    "  shl.b32 %r45, %r41, 4; mad.lo.u32 %r44, %r40, 144, %r45; add.u32 %r44, %r10, %r44;\n" \
+    "  add.s32 %r46, %r6, %r40; cvt.u64.s32 %rd13, %r43;\n" \
+    RT_CR9_STORE_V4(0,  "L_sv0") \
+    RT_CR9_STORE_V4(16, "L_sv1") \
+    RT_CR9_STORE_V4(32, "L_sv2") \
+    RT_CR9_STORE_V4(48, "L_sv3") \
+    "L_edone:\n"
+
+/* Helper macros for NN (tb=0) and NT (tb=1) B-tile setup, async copy, and ldmatrix. */
+#define RT_CR9_TB_NN_SETUP \
+    "  shr.u32 %r30, %r3, 3; and.b32 %r31, %r3, 7; add.u32 %r32, %r30, 16;\n" \
+    "  and.b32 %r33, %r30, 7; xor.b32 %r33, %r31, %r33;\n" \
+    "  shl.b32 %r13, %r30, 3; add.u32 %r13, %r13, %r33; shl.b32 %r13, %r13, 4; add.u32 %r13, %r13, 4096;\n" \
+    "  add.u32 %r14, %r13, 2048;\n" \
+    "  shl.b32 %r34, %r31, 3; add.s32 %r34, %r7, %r34; setp.lt.s32 %p2, %r34, %r1;\n" \
+    "  mov.s32 %r37, %r30; mov.s32 %r38, %r32;\n" \
+    "  mul.wide.s32 %rd6, %r30, %r1; cvt.u64.s32 %rd12, %r34; add.s64 %rd6, %rd6, %rd12; shl.b64 %rd6, %rd6, 1; add.s64 %rd6, %rd1, %rd6;\n" \
+    "  mul.wide.s32 %rd7, %r32, %r1; add.s64 %rd7, %rd7, %rd12; shl.b64 %rd7, %rd7, 1; add.s64 %rd7, %rd1, %rd7;\n" \
+    "  cvt.u64.s32 %rd8, %r1; shl.b64 %rd8, %rd8, 6;\n" \
+    /* B NN ldmatrix offsets (%r24..%r27): kr = ks*16 + (lane&15), n8 = (warp_n>>3) + nb*2 + (lane>>4). */ \
+    "  and.b32 %r30, %r5, 15; shr.u32 %r31, %r9, 3; shr.u32 %r32, %r5, 4; add.u32 %r31, %r31, %r32;\n" \
+    "  and.b32 %r33, %r30, 7; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r24, %r30, 3; add.u32 %r24, %r24, %r34; shl.b32 %r24, %r24, 4; add.u32 %r24, %r24, 4096;\n" \
+    "  add.u32 %r26, %r24, 2048;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r25, %r30, 3; add.u32 %r25, %r25, %r34; shl.b32 %r25, %r25, 4; add.u32 %r25, %r25, 4096;\n" \
+    "  add.u32 %r27, %r25, 2048;\n"
+
+#define RT_CR9_TB_NT_SETUP \
+    "  shr.u32 %r30, %r3, 2; and.b32 %r31, %r3, 3; add.u32 %r32, %r30, 32;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r33, %r31, %r33;\n" \
+    "  shl.b32 %r13, %r30, 2; add.u32 %r13, %r13, %r33; shl.b32 %r13, %r13, 4; add.u32 %r13, %r13, 4096;\n" \
+    "  add.u32 %r14, %r13, 2048;\n" \
+    "  add.s32 %r34, %r7, %r30; setp.lt.s32 %p2, %r34, %r1;\n" \
+    "  add.s32 %r35, %r7, %r32; setp.lt.s32 %p3, %r35, %r1;\n" \
+    "  mul.wide.s32 %rd6, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd6, %rd6, %rd12; shl.b64 %rd6, %rd6, 1; add.s64 %rd6, %rd1, %rd6;\n" \
+    "  mul.wide.s32 %rd7, %r35, %r2; add.s64 %rd7, %rd7, %rd12; shl.b64 %rd7, %rd7, 1; add.s64 %rd7, %rd1, %rd7;\n" \
+    "  mov.u64 %rd8, 64;\n" \
+    /* B NT ldmatrix offsets (%r24..%r27): nr = warp_n + nb*16 + ((lane>>4)<<3) + (lane&7), k8 = ks*2 + ((lane>>3)&1). */ \
+    "  shr.u32 %r30, %r5, 4; shl.b32 %r30, %r30, 3; and.b32 %r31, %r5, 7; add.u32 %r30, %r30, %r31; add.u32 %r30, %r9, %r30;\n" \
+    "  shr.u32 %r31, %r5, 3; and.b32 %r31, %r31, 1;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r24, %r30, 2; add.u32 %r24, %r24, %r34; shl.b32 %r24, %r24, 4; add.u32 %r24, %r24, 4096;\n" \
+    "  add.u32 %r25, %r24, 1024;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r26, %r30, 2; add.u32 %r26, %r26, %r34; shl.b32 %r26, %r26, 4; add.u32 %r26, %r26, 4096;\n" \
+    "  add.u32 %r27, %r26, 1024;\n"
+
+#define RT_CR9_KERNEL_NN(NAME, DT, BIAS_MAC, PACK_MAC) \
+    ".visible .entry " NAME "(\n" \
+    "  .param .u64 p_a, .param .u64 p_b, .param .u64 p_bias, .param .u64 p_d,\n" \
+    "  .param .s32 p_m, .param .s32 p_n, .param .s32 p_k\n" \
+    ") .maxntid 128, 1, 1 .minnctapersm 2 {\n" \
+    "  .shared .align 16 .b8 smem_silu[16384];\n" \
+    "  .reg .pred %p<16>; .reg .b32 %r<64>; .reg .b64 %rd<16>;\n" \
+    "  .reg .f32 %c<32>; .reg .f32 %f<8>; .reg .b16 %h<4>;\n" \
+    "  .reg .b32 %a<8>; .reg .b32 %b<8>;\n" \
+    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_bias]; ld.param.u64 %rd3, [p_d];\n" \
+    "  ld.param.s32 %r0, [p_m]; ld.param.s32 %r1, [p_n]; ld.param.s32 %r2, [p_k];\n" \
+    "  mov.u32 %r3, %tid.x; shr.u32 %r4, %r3, 5; and.b32 %r5, %r3, 31;\n" \
+    "  mov.u32 %r6, %ctaid.y; shl.b32 %r6, %r6, 6; mov.u32 %r7, %ctaid.x; shl.b32 %r7, %r7, 6;\n" \
+    "  shr.u32 %r8, %r4, 1; shl.b32 %r8, %r8, 5; and.b32 %r9, %r4, 1; shl.b32 %r9, %r9, 5;\n" \
+    "  mov.u32 %r10, smem_silu; mov.u32 %r39, 0;\n" \
+    "  mov.f32 %c0,0f00000000; mov.f32 %c1,0f00000000; mov.f32 %c2,0f00000000; mov.f32 %c3,0f00000000;\n" \
+    "  mov.f32 %c4,0f00000000; mov.f32 %c5,0f00000000; mov.f32 %c6,0f00000000; mov.f32 %c7,0f00000000;\n" \
+    "  mov.f32 %c8,0f00000000; mov.f32 %c9,0f00000000; mov.f32 %c10,0f00000000; mov.f32 %c11,0f00000000;\n" \
+    "  mov.f32 %c12,0f00000000; mov.f32 %c13,0f00000000; mov.f32 %c14,0f00000000; mov.f32 %c15,0f00000000;\n" \
+    "  mov.f32 %c16,0f00000000; mov.f32 %c17,0f00000000; mov.f32 %c18,0f00000000; mov.f32 %c19,0f00000000;\n" \
+    "  mov.f32 %c20,0f00000000; mov.f32 %c21,0f00000000; mov.f32 %c22,0f00000000; mov.f32 %c23,0f00000000;\n" \
+    "  mov.f32 %c24,0f00000000; mov.f32 %c25,0f00000000; mov.f32 %c26,0f00000000; mov.f32 %c27,0f00000000;\n" \
+    "  mov.f32 %c28,0f00000000; mov.f32 %c29,0f00000000; mov.f32 %c30,0f00000000; mov.f32 %c31,0f00000000;\n" \
+    "  shr.u32 %r30, %r3, 2; and.b32 %r31, %r3, 3; add.u32 %r32, %r30, 32;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r33, %r31, %r33;\n" \
+    "  shl.b32 %r11, %r30, 2; add.u32 %r11, %r11, %r33; shl.b32 %r11, %r11, 4;\n" \
+    "  add.u32 %r12, %r11, 2048;\n" \
+    "  add.s32 %r34, %r6, %r30; setp.lt.s32 %p0, %r34, %r0;\n" \
+    "  add.s32 %r35, %r6, %r32; setp.lt.s32 %p1, %r35, %r0;\n" \
+    "  shl.b32 %r36, %r31, 3;\n" \
+    "  mul.wide.s32 %rd4, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd4, %rd4, %rd12; shl.b64 %rd4, %rd4, 1; add.s64 %rd4, %rd0, %rd4;\n" \
+    "  mul.wide.s32 %rd5, %r35, %r2; add.s64 %rd5, %rd5, %rd12; shl.b64 %rd5, %rd5, 1; add.s64 %rd5, %rd0, %rd5;\n" \
+    "  and.b32 %r30, %r5, 15; add.u32 %r30, %r8, %r30; shr.u32 %r31, %r5, 4;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r20, %r30, 2; add.u32 %r20, %r20, %r34; shl.b32 %r20, %r20, 4;\n" \
+    "  add.u32 %r21, %r20, 1024;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r22, %r30, 2; add.u32 %r22, %r22, %r34; shl.b32 %r22, %r22, 4;\n" \
+    "  add.u32 %r23, %r22, 1024;\n" \
+    RT_CR9_TB_NN_SETUP \
+    "  mov.s32 %r52, 0; mov.u32 %r53, 0; mov.u32 %r55, %r10;\n" \
+    "  setp.lt.s32 %p6, %r36, %r2;\n" \
+    "  setp.lt.s32 %p4, %r37, %r2; setp.lt.s32 %p5, %r38, %r2;\n" \
+    RT_CR9_CP_A("%r55", "%p0", "%r11", "%rd4", "L_pa0") \
+    RT_CR9_CP_A("%r55", "%p1", "%r12", "%rd5", "L_pa1") \
+    RT_CR9_CP_B_NN("%r55", "%p4", "%r13", "%rd6", "L_pb0") \
+    RT_CR9_CP_B_NN("%r55", "%p5", "%r14", "%rd7", "L_pb1") \
+    "  cp.async.commit_group;\n" \
+    "L_kloop:\n" \
+    "  add.s32 %r56, %r52, 32;\n" \
+    "  setp.lt.s32 %p13, %r56, %r2;\n" \
+    "  @!%p13 bra L_kwait0;\n" \
+    "  add.s64 %rd4, %rd4, 64; add.s64 %rd5, %rd5, 64;\n" \
+    "  add.s64 %rd6, %rd6, %rd8; add.s64 %rd7, %rd7, %rd8;\n" \
+    "  xor.b32 %r54, %r53, 8192; add.u32 %r55, %r10, %r54;\n" \
+    "  add.s32 %r57, %r56, %r36; setp.lt.s32 %p6, %r57, %r2;\n" \
+    "  add.s32 %r57, %r56, %r37; setp.lt.s32 %p4, %r57, %r2;\n" \
+    "  add.s32 %r57, %r56, %r38; setp.lt.s32 %p5, %r57, %r2;\n" \
+    RT_CR9_CP_A("%r55", "%p0", "%r11", "%rd4", "L_la0") \
+    RT_CR9_CP_A("%r55", "%p1", "%r12", "%rd5", "L_la1") \
+    RT_CR9_CP_B_NN("%r55", "%p4", "%r13", "%rd6", "L_lb0") \
+    RT_CR9_CP_B_NN("%r55", "%p5", "%r14", "%rd7", "L_lb1") \
+    "  cp.async.commit_group;\n" \
+    "  cp.async.wait_group 1;\n" \
+    "  bra L_ksync;\n" \
+    "L_kwait0:\n" \
+    "  cp.async.wait_group 0;\n" \
+    "L_ksync:\n" \
+    "  bar.sync 0;\n" \
+    "  add.u32 %r58, %r10, %r53;\n" \
+    "  add.u32 %r59, %r58, %r20; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r21; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4,%a5,%a6,%a7}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r24; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r25; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA8(DT, "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7") \
+    "  add.u32 %r59, %r58, %r22; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r23; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4,%a5,%a6,%a7}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r26; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r27; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA8(DT, "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7") \
+    "  bar.sync 0;\n" \
+    "  xor.b32 %r53, %r53, 8192;\n" \
+    "  add.s32 %r52, %r52, 32;\n" \
+    "  setp.lt.s32 %p14, %r52, %r2;\n" \
+    "  @%p14 bra L_kloop;\n" \
+    RT_CR9_EPILOGUE(BIAS_MAC, PACK_MAC) \
+    "  ret;\n}\n"
+
+#define RT_CR9_KERNEL_NT(NAME, DT, BIAS_MAC, PACK_MAC) \
+    ".visible .entry " NAME "(\n" \
+    "  .param .u64 p_a, .param .u64 p_b, .param .u64 p_bias, .param .u64 p_d,\n" \
+    "  .param .s32 p_m, .param .s32 p_n, .param .s32 p_k\n" \
+    ") .maxntid 128, 1, 1 .minnctapersm 2 {\n" \
+    "  .shared .align 16 .b8 smem_silu[16384];\n" \
+    "  .reg .pred %p<16>; .reg .b32 %r<64>; .reg .b64 %rd<16>;\n" \
+    "  .reg .f32 %c<32>; .reg .f32 %f<8>; .reg .b16 %h<4>;\n" \
+    "  .reg .b32 %a<8>; .reg .b32 %b<8>;\n" \
+    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_bias]; ld.param.u64 %rd3, [p_d];\n" \
+    "  ld.param.s32 %r0, [p_m]; ld.param.s32 %r1, [p_n]; ld.param.s32 %r2, [p_k];\n" \
+    "  mov.u32 %r3, %tid.x; shr.u32 %r4, %r3, 5; and.b32 %r5, %r3, 31;\n" \
+    "  mov.u32 %r6, %ctaid.y; shl.b32 %r6, %r6, 6; mov.u32 %r7, %ctaid.x; shl.b32 %r7, %r7, 6;\n" \
+    "  shr.u32 %r8, %r4, 1; shl.b32 %r8, %r8, 5; and.b32 %r9, %r4, 1; shl.b32 %r9, %r9, 5;\n" \
+    "  mov.u32 %r10, smem_silu; mov.u32 %r39, 0;\n" \
+    "  mov.f32 %c0,0f00000000; mov.f32 %c1,0f00000000; mov.f32 %c2,0f00000000; mov.f32 %c3,0f00000000;\n" \
+    "  mov.f32 %c4,0f00000000; mov.f32 %c5,0f00000000; mov.f32 %c6,0f00000000; mov.f32 %c7,0f00000000;\n" \
+    "  mov.f32 %c8,0f00000000; mov.f32 %c9,0f00000000; mov.f32 %c10,0f00000000; mov.f32 %c11,0f00000000;\n" \
+    "  mov.f32 %c12,0f00000000; mov.f32 %c13,0f00000000; mov.f32 %c14,0f00000000; mov.f32 %c15,0f00000000;\n" \
+    "  mov.f32 %c16,0f00000000; mov.f32 %c17,0f00000000; mov.f32 %c18,0f00000000; mov.f32 %c19,0f00000000;\n" \
+    "  mov.f32 %c20,0f00000000; mov.f32 %c21,0f00000000; mov.f32 %c22,0f00000000; mov.f32 %c23,0f00000000;\n" \
+    "  mov.f32 %c24,0f00000000; mov.f32 %c25,0f00000000; mov.f32 %c26,0f00000000; mov.f32 %c27,0f00000000;\n" \
+    "  mov.f32 %c28,0f00000000; mov.f32 %c29,0f00000000; mov.f32 %c30,0f00000000; mov.f32 %c31,0f00000000;\n" \
+    "  shr.u32 %r30, %r3, 2; and.b32 %r31, %r3, 3; add.u32 %r32, %r30, 32;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r33, %r31, %r33;\n" \
+    "  shl.b32 %r11, %r30, 2; add.u32 %r11, %r11, %r33; shl.b32 %r11, %r11, 4;\n" \
+    "  add.u32 %r12, %r11, 2048;\n" \
+    "  add.s32 %r34, %r6, %r30; setp.lt.s32 %p0, %r34, %r0;\n" \
+    "  add.s32 %r35, %r6, %r32; setp.lt.s32 %p1, %r35, %r0;\n" \
+    "  shl.b32 %r36, %r31, 3;\n" \
+    "  mul.wide.s32 %rd4, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd4, %rd4, %rd12; shl.b64 %rd4, %rd4, 1; add.s64 %rd4, %rd0, %rd4;\n" \
+    "  mul.wide.s32 %rd5, %r35, %r2; add.s64 %rd5, %rd5, %rd12; shl.b64 %rd5, %rd5, 1; add.s64 %rd5, %rd0, %rd5;\n" \
+    "  and.b32 %r30, %r5, 15; add.u32 %r30, %r8, %r30; shr.u32 %r31, %r5, 4;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r20, %r30, 2; add.u32 %r20, %r20, %r34; shl.b32 %r20, %r20, 4;\n" \
+    "  add.u32 %r21, %r20, 1024;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r22, %r30, 2; add.u32 %r22, %r22, %r34; shl.b32 %r22, %r22, 4;\n" \
+    "  add.u32 %r23, %r22, 1024;\n" \
+    RT_CR9_TB_NT_SETUP \
+    "  mov.s32 %r52, 0; mov.u32 %r53, 0; mov.u32 %r55, %r10;\n" \
+    "  setp.lt.s32 %p6, %r36, %r2;\n" \
+    RT_CR9_CP_A("%r55", "%p0", "%r11", "%rd4", "L_pa0") \
+    RT_CR9_CP_A("%r55", "%p1", "%r12", "%rd5", "L_pa1") \
+    RT_CR9_CP_B_NT("%r55", "%p2", "%r13", "%rd6", "L_pb0") \
+    RT_CR9_CP_B_NT("%r55", "%p3", "%r14", "%rd7", "L_pb1") \
+    "  cp.async.commit_group;\n" \
+    "L_kloop:\n" \
+    "  add.s32 %r56, %r52, 32;\n" \
+    "  setp.lt.s32 %p13, %r56, %r2;\n" \
+    "  @!%p13 bra L_kwait0;\n" \
+    "  add.s64 %rd4, %rd4, 64; add.s64 %rd5, %rd5, 64;\n" \
+    "  add.s64 %rd6, %rd6, %rd8; add.s64 %rd7, %rd7, %rd8;\n" \
+    "  xor.b32 %r54, %r53, 8192; add.u32 %r55, %r10, %r54;\n" \
+    "  add.s32 %r57, %r56, %r36; setp.lt.s32 %p6, %r57, %r2;\n" \
+    RT_CR9_CP_A("%r55", "%p0", "%r11", "%rd4", "L_la0") \
+    RT_CR9_CP_A("%r55", "%p1", "%r12", "%rd5", "L_la1") \
+    RT_CR9_CP_B_NT("%r55", "%p2", "%r13", "%rd6", "L_lb0") \
+    RT_CR9_CP_B_NT("%r55", "%p3", "%r14", "%rd7", "L_lb1") \
+    "  cp.async.commit_group;\n" \
+    "  cp.async.wait_group 1;\n" \
+    "  bra L_ksync;\n" \
+    "L_kwait0:\n" \
+    "  cp.async.wait_group 0;\n" \
+    "L_ksync:\n" \
+    "  bar.sync 0;\n" \
+    "  add.u32 %r58, %r10, %r53;\n" \
+    "  add.u32 %r59, %r58, %r20; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r21; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4,%a5,%a6,%a7}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r24; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r25; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA8(DT, "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7") \
+    "  add.u32 %r59, %r58, %r22; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r23; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4,%a5,%a6,%a7}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r26; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r27; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA8(DT, "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7") \
+    "  bar.sync 0;\n" \
+    "  xor.b32 %r53, %r53, 8192;\n" \
+    "  add.s32 %r52, %r52, 32;\n" \
+    "  setp.lt.s32 %p14, %r52, %r2;\n" \
+    "  @%p14 bra L_kloop;\n" \
+    RT_CR9_EPILOGUE(BIAS_MAC, PACK_MAC) \
+    "  ret;\n}\n"
+
+/* 128x128x32 CTA tile (8 warps = 256 threads, 4x2 warp layout, 32x64 per warp = 2x8 m16n8k16 tiles,
+ * double-buffered 32 KB XOR-swizzled SMEM, 100% coalesced 256-byte row st.global.v4.u32 epilogue). */
+#define RT_CR9_MMA8_HI(DT, A0, A1, A2, A3, A4, A5, A6, A7) \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c32,%c33,%c34,%c35}, {" A0 "," A1 "," A2 "," A3 "}, {%b0,%b1}, {%c32,%c33,%c34,%c35};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c36,%c37,%c38,%c39}, {" A0 "," A1 "," A2 "," A3 "}, {%b2,%b3}, {%c36,%c37,%c38,%c39};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c40,%c41,%c42,%c43}, {" A0 "," A1 "," A2 "," A3 "}, {%b4,%b5}, {%c40,%c41,%c42,%c43};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c44,%c45,%c46,%c47}, {" A0 "," A1 "," A2 "," A3 "}, {%b6,%b7}, {%c44,%c45,%c46,%c47};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c48,%c49,%c50,%c51}, {" A4 "," A5 "," A6 "," A7 "}, {%b0,%b1}, {%c48,%c49,%c50,%c51};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c52,%c53,%c54,%c55}, {" A4 "," A5 "," A6 "," A7 "}, {%b2,%b3}, {%c52,%c53,%c54,%c55};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c56,%c57,%c58,%c59}, {" A4 "," A5 "," A6 "," A7 "}, {%b4,%b5}, {%c56,%c57,%c58,%c59};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c60,%c61,%c62,%c63}, {" A4 "," A5 "," A6 "," A7 "}, {%b6,%b7}, {%c60,%c61,%c62,%c63};\n"
+
+#define RT_CR9_EPI128_SROW(ROW_L, C0, C1, PACK_MAC) \
+    "  add.f32 %f2, " C0 ", %f0; add.f32 %f3, " C1 ", %f1;\n" \
+    RT_CR9_SILU_F32("%f2") RT_CR9_SILU_F32("%f3") \
+    PACK_MAC("%r44", "%f2", "%f3") \
+    "  and.b32 %r40, " ROW_L ", 7; xor.b32 %r40, %r45, %r40; shl.b32 %r40, %r40, 4;\n" \
+    "  shl.b32 %r52, " ROW_L ", 8; add.u32 %r40, %r40, %r52; add.u32 %r40, %r40, %r51; add.u32 %r40, %r10, %r40;\n" \
+    "  st.shared.b32 [%r40], %r44;\n"
+
+#define RT_CR9_EPI128_NI(NI, C0, C1, C2, C3, C16, C17, C18, C19, BIAS_MAC, PACK_MAC) \
+    "  add.s32 %r42, %r46, " #NI "*8;\n" \
+    "  setp.lt.s32 %p12, %r42, %r1;\n" \
+    "  @!%p12 bra L128_en_" #NI ";\n" \
+    "  cvt.u64.s32 %rd12, %r42; shl.b64 %rd12, %rd12, 1; add.s64 %rd12, %rd2, %rd12;\n" \
+    "  ld.global.nc.b32 %r41, [%rd12];\n" \
+    BIAS_MAC \
+    "  add.u32 %r45, %r53, " #NI ";\n" \
+    RT_CR9_EPI128_SROW("%r47", C0, C1, PACK_MAC) \
+    RT_CR9_EPI128_SROW("%r48", C2, C3, PACK_MAC) \
+    RT_CR9_EPI128_SROW("%r49", C16, C17, PACK_MAC) \
+    RT_CR9_EPI128_SROW("%r50", C18, C19, PACK_MAC) \
+    "L128_en_" #NI ":\n"
+
+#define RT_CR9_STORE128_V4(ROFF, LBL) \
+    "  add.s32 %r47, %r46, " #ROFF ";\n" \
+    "  setp.lt.s32 %p8, %r47, %r0;\n" \
+    "  @!%p8 bra " LBL ";\n" \
+    "  add.u32 %r48, %r40, " #ROFF "; and.b32 %r49, %r48, 7; xor.b32 %r49, %r41, %r49; shl.b32 %r49, %r49, 4;\n" \
+    "  shl.b32 %r48, %r48, 8; add.u32 %r48, %r48, %r49; add.u32 %r48, %r10, %r48;\n" \
+    "  ld.shared.v4.u32 {%r52, %r53, %r54, %r55}, [%r48];\n" \
+    "  st.global.v4.u32 [%rd12], {%r52, %r53, %r54, %r55};\n" \
+    "  add.s64 %rd12, %rd12, %rd14;\n" \
+    LBL ":\n"
+
+#define RT_CR9_EPILOGUE128(BIAS_MAC, PACK_MAC) \
+    "  shr.u32 %r40, %r5, 2; and.b32 %r41, %r5, 3; shl.b32 %r41, %r41, 1;\n" \
+    "  add.s32 %r46, %r7, %r9; add.s32 %r46, %r46, %r41;\n" \
+    "  shr.u32 %r53, %r9, 3; shl.b32 %r51, %r41, 1;\n" \
+    "  add.u32 %r47, %r8, %r40; add.u32 %r48, %r47, 8; add.u32 %r49, %r47, 16; add.u32 %r50, %r47, 24;\n" \
+    RT_CR9_EPI128_NI(0, "%c0", "%c1", "%c2", "%c3", "%c16", "%c17", "%c18", "%c19", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI128_NI(1, "%c4", "%c5", "%c6", "%c7", "%c20", "%c21", "%c22", "%c23", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI128_NI(2, "%c8", "%c9", "%c10", "%c11", "%c24", "%c25", "%c26", "%c27", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI128_NI(3, "%c12", "%c13", "%c14", "%c15", "%c28", "%c29", "%c30", "%c31", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI128_NI(4, "%c32", "%c33", "%c34", "%c35", "%c48", "%c49", "%c50", "%c51", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI128_NI(5, "%c36", "%c37", "%c38", "%c39", "%c52", "%c53", "%c54", "%c55", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI128_NI(6, "%c40", "%c41", "%c42", "%c43", "%c56", "%c57", "%c58", "%c59", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI128_NI(7, "%c44", "%c45", "%c46", "%c47", "%c60", "%c61", "%c62", "%c63", BIAS_MAC, PACK_MAC) \
+    "  bar.sync 0;\n" \
+    "  shr.u32 %r40, %r3, 4; and.b32 %r41, %r3, 15; shl.b32 %r42, %r41, 3; add.s32 %r43, %r7, %r42;\n" \
+    "  setp.lt.s32 %p9, %r43, %r1;\n" \
+    "  @!%p9 bra L128_edone;\n" \
+    "  add.s32 %r46, %r6, %r40; cvt.u64.s32 %rd13, %r43;\n" \
+    "  mul.wide.s32 %rd12, %r46, %r1; add.s64 %rd12, %rd12, %rd13; shl.b64 %rd12, %rd12, 1; add.s64 %rd12, %rd3, %rd12;\n" \
+    "  cvt.u64.s32 %rd14, %r1; shl.b64 %rd14, %rd14, 5;\n" \
+    RT_CR9_STORE128_V4(0,   "L128_sv0") \
+    RT_CR9_STORE128_V4(16,  "L128_sv1") \
+    RT_CR9_STORE128_V4(32,  "L128_sv2") \
+    RT_CR9_STORE128_V4(48,  "L128_sv3") \
+    RT_CR9_STORE128_V4(64,  "L128_sv4") \
+    RT_CR9_STORE128_V4(80,  "L128_sv5") \
+    RT_CR9_STORE128_V4(96,  "L128_sv6") \
+    RT_CR9_STORE128_V4(112, "L128_sv7") \
+    "L128_edone:\n"
+
+#define RT_CR9_ZERO_C64 \
+    "  mov.f32 %c0,0f00000000; mov.f32 %c1,0f00000000; mov.f32 %c2,0f00000000; mov.f32 %c3,0f00000000;\n" \
+    "  mov.f32 %c4,0f00000000; mov.f32 %c5,0f00000000; mov.f32 %c6,0f00000000; mov.f32 %c7,0f00000000;\n" \
+    "  mov.f32 %c8,0f00000000; mov.f32 %c9,0f00000000; mov.f32 %c10,0f00000000; mov.f32 %c11,0f00000000;\n" \
+    "  mov.f32 %c12,0f00000000; mov.f32 %c13,0f00000000; mov.f32 %c14,0f00000000; mov.f32 %c15,0f00000000;\n" \
+    "  mov.f32 %c16,0f00000000; mov.f32 %c17,0f00000000; mov.f32 %c18,0f00000000; mov.f32 %c19,0f00000000;\n" \
+    "  mov.f32 %c20,0f00000000; mov.f32 %c21,0f00000000; mov.f32 %c22,0f00000000; mov.f32 %c23,0f00000000;\n" \
+    "  mov.f32 %c24,0f00000000; mov.f32 %c25,0f00000000; mov.f32 %c26,0f00000000; mov.f32 %c27,0f00000000;\n" \
+    "  mov.f32 %c28,0f00000000; mov.f32 %c29,0f00000000; mov.f32 %c30,0f00000000; mov.f32 %c31,0f00000000;\n" \
+    "  mov.f32 %c32,0f00000000; mov.f32 %c33,0f00000000; mov.f32 %c34,0f00000000; mov.f32 %c35,0f00000000;\n" \
+    "  mov.f32 %c36,0f00000000; mov.f32 %c37,0f00000000; mov.f32 %c38,0f00000000; mov.f32 %c39,0f00000000;\n" \
+    "  mov.f32 %c40,0f00000000; mov.f32 %c41,0f00000000; mov.f32 %c42,0f00000000; mov.f32 %c43,0f00000000;\n" \
+    "  mov.f32 %c44,0f00000000; mov.f32 %c45,0f00000000; mov.f32 %c46,0f00000000; mov.f32 %c47,0f00000000;\n" \
+    "  mov.f32 %c48,0f00000000; mov.f32 %c49,0f00000000; mov.f32 %c50,0f00000000; mov.f32 %c51,0f00000000;\n" \
+    "  mov.f32 %c52,0f00000000; mov.f32 %c53,0f00000000; mov.f32 %c54,0f00000000; mov.f32 %c55,0f00000000;\n" \
+    "  mov.f32 %c56,0f00000000; mov.f32 %c57,0f00000000; mov.f32 %c58,0f00000000; mov.f32 %c59,0f00000000;\n" \
+    "  mov.f32 %c60,0f00000000; mov.f32 %c61,0f00000000; mov.f32 %c62,0f00000000; mov.f32 %c63,0f00000000;\n"
+
+#define RT_CR9_KERNEL128_NN(NAME, DT, BIAS_MAC, PACK_MAC) \
+    ".visible .entry " NAME "(\n" \
+    "  .param .u64 p_a, .param .u64 p_b, .param .u64 p_bias, .param .u64 p_d,\n" \
+    "  .param .s32 p_m, .param .s32 p_n, .param .s32 p_k\n" \
+    ") .maxntid 256, 1, 1 .minnctapersm 2 {\n" \
+    "  .shared .align 16 .b8 smem_silu[32768];\n" \
+    "  .reg .pred %p<16>; .reg .b32 %r<72>; .reg .b64 %rd<16>;\n" \
+    "  .reg .f32 %c<64>; .reg .f32 %f<8>; .reg .b16 %h<4>;\n" \
+    "  .reg .b32 %a<8>; .reg .b32 %b<8>;\n" \
+    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_bias]; ld.param.u64 %rd3, [p_d];\n" \
+    "  ld.param.s32 %r0, [p_m]; ld.param.s32 %r1, [p_n]; ld.param.s32 %r2, [p_k];\n" \
+    "  mov.u32 %r3, %tid.x; shr.u32 %r4, %r3, 5; and.b32 %r5, %r3, 31;\n" \
+    "  mov.u32 %r6, %ctaid.y; shl.b32 %r6, %r6, 7; mov.u32 %r7, %ctaid.x; shl.b32 %r7, %r7, 7;\n" \
+    "  shr.u32 %r8, %r4, 1; shl.b32 %r8, %r8, 5; and.b32 %r9, %r4, 1; shl.b32 %r9, %r9, 6;\n" \
+    "  mov.u32 %r10, smem_silu; mov.u32 %r39, 0;\n" \
+    RT_CR9_ZERO_C64 \
+    /* A[128][32]: 256 threads -> 2 chunks/thread (rows tid>>2 and +64). */ \
+    "  shr.u32 %r30, %r3, 2; and.b32 %r31, %r3, 3; add.u32 %r32, %r30, 64;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r33, %r31, %r33;\n" \
+    "  shl.b32 %r11, %r30, 2; add.u32 %r11, %r11, %r33; shl.b32 %r11, %r11, 4;\n" \
+    "  add.u32 %r12, %r11, 4096;\n" \
+    "  add.s32 %r34, %r6, %r30; setp.lt.s32 %p0, %r34, %r0;\n" \
+    "  add.s32 %r35, %r6, %r32; setp.lt.s32 %p1, %r35, %r0;\n" \
+    "  shl.b32 %r36, %r31, 3;\n" \
+    "  mul.wide.s32 %rd4, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd4, %rd4, %rd12; shl.b64 %rd4, %rd4, 1; add.s64 %rd4, %rd0, %rd4;\n" \
+    "  mul.wide.s32 %rd5, %r35, %r2; add.s64 %rd5, %rd5, %rd12; shl.b64 %rd5, %rd5, 1; add.s64 %rd5, %rd0, %rd5;\n" \
+    /* A ldmatrix offsets (%r20..%r23). */ \
+    "  and.b32 %r30, %r5, 15; add.u32 %r30, %r8, %r30; shr.u32 %r31, %r5, 4;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r20, %r30, 2; add.u32 %r20, %r20, %r34; shl.b32 %r20, %r20, 4;\n" \
+    "  add.u32 %r21, %r20, 1024;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r22, %r30, 2; add.u32 %r22, %r22, %r34; shl.b32 %r22, %r22, 4;\n" \
+    "  add.u32 %r23, %r22, 1024;\n" \
+    /* B[32][128] NN: 256 threads -> 2 chunks/thread (kr = tid>>4 and +16, n8 = tid&15). */ \
+    "  shr.u32 %r30, %r3, 4; and.b32 %r31, %r3, 15; add.u32 %r32, %r30, 16;\n" \
+    "  and.b32 %r33, %r30, 7; xor.b32 %r33, %r31, %r33;\n" \
+    "  shl.b32 %r13, %r30, 4; add.u32 %r13, %r13, %r33; shl.b32 %r13, %r13, 4; add.u32 %r13, %r13, 8192;\n" \
+    "  add.u32 %r14, %r13, 4096;\n" \
+    "  shl.b32 %r34, %r31, 3; add.s32 %r34, %r7, %r34; setp.lt.s32 %p2, %r34, %r1;\n" \
+    "  mov.s32 %r37, %r30; mov.s32 %r38, %r32;\n" \
+    "  mul.wide.s32 %rd6, %r30, %r1; cvt.u64.s32 %rd12, %r34; add.s64 %rd6, %rd6, %rd12; shl.b64 %rd6, %rd6, 1; add.s64 %rd6, %rd1, %rd6;\n" \
+    "  mul.wide.s32 %rd7, %r32, %r1; add.s64 %rd7, %rd7, %rd12; shl.b64 %rd7, %rd7, 1; add.s64 %rd7, %rd1, %rd7;\n" \
+    "  cvt.u64.s32 %rd8, %r1; shl.b64 %rd8, %rd8, 6;\n" \
+    /* B NN ldmatrix offsets: %r24..%r27 (ks=0, nb=0..3), %r60..%r63 (ks=1, nb=0..3). */ \
+    "  and.b32 %r30, %r5, 15; shr.u32 %r31, %r9, 3; shr.u32 %r32, %r5, 4; add.u32 %r31, %r31, %r32;\n" \
+    "  and.b32 %r33, %r30, 7; shl.b32 %r35, %r30, 4;\n" \
+    "  xor.b32 %r34, %r31, %r33; add.u32 %r24, %r35, %r34; shl.b32 %r24, %r24, 4; add.u32 %r24, %r24, 8192; add.u32 %r60, %r24, 4096;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33; add.u32 %r25, %r35, %r34; shl.b32 %r25, %r25, 4; add.u32 %r25, %r25, 8192; add.u32 %r61, %r25, 4096;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33; add.u32 %r26, %r35, %r34; shl.b32 %r26, %r26, 4; add.u32 %r26, %r26, 8192; add.u32 %r62, %r26, 4096;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33; add.u32 %r27, %r35, %r34; shl.b32 %r27, %r27, 4; add.u32 %r27, %r27, 8192; add.u32 %r63, %r27, 4096;\n" \
+    "  mov.s32 %r52, 0; mov.u32 %r53, 0; mov.u32 %r55, %r10;\n" \
+    "  setp.lt.s32 %p6, %r36, %r2;\n" \
+    "  setp.lt.s32 %p4, %r37, %r2; setp.lt.s32 %p5, %r38, %r2;\n" \
+    RT_CR9_CP_A("%r55", "%p0", "%r11", "%rd4", "L128_pa0") \
+    RT_CR9_CP_A("%r55", "%p1", "%r12", "%rd5", "L128_pa1") \
+    RT_CR9_CP_B_NN("%r55", "%p4", "%r13", "%rd6", "L128_pb0") \
+    RT_CR9_CP_B_NN("%r55", "%p5", "%r14", "%rd7", "L128_pb1") \
+    "  cp.async.commit_group;\n" \
+    "L128_kloop:\n" \
+    "  add.s32 %r56, %r52, 32;\n" \
+    "  setp.lt.s32 %p13, %r56, %r2;\n" \
+    "  @!%p13 bra L128_kwait0;\n" \
+    "  add.s64 %rd4, %rd4, 64; add.s64 %rd5, %rd5, 64;\n" \
+    "  add.s64 %rd6, %rd6, %rd8; add.s64 %rd7, %rd7, %rd8;\n" \
+    "  xor.b32 %r54, %r53, 16384; add.u32 %r55, %r10, %r54;\n" \
+    "  add.s32 %r57, %r56, %r36; setp.lt.s32 %p6, %r57, %r2;\n" \
+    "  add.s32 %r57, %r56, %r37; setp.lt.s32 %p4, %r57, %r2;\n" \
+    "  add.s32 %r57, %r56, %r38; setp.lt.s32 %p5, %r57, %r2;\n" \
+    RT_CR9_CP_A("%r55", "%p0", "%r11", "%rd4", "L128_la0") \
+    RT_CR9_CP_A("%r55", "%p1", "%r12", "%rd5", "L128_la1") \
+    RT_CR9_CP_B_NN("%r55", "%p4", "%r13", "%rd6", "L128_lb0") \
+    RT_CR9_CP_B_NN("%r55", "%p5", "%r14", "%rd7", "L128_lb1") \
+    "  cp.async.commit_group;\n" \
+    "  cp.async.wait_group 1;\n" \
+    "  bra L128_ksync;\n" \
+    "L128_kwait0:\n" \
+    "  cp.async.wait_group 0;\n" \
+    "L128_ksync:\n" \
+    "  bar.sync 0;\n" \
+    "  add.u32 %r58, %r10, %r53;\n" \
+    "  add.u32 %r59, %r58, %r20; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r21; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4,%a5,%a6,%a7}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r24; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r25; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA8(DT, "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7") \
+    "  add.u32 %r59, %r58, %r26; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r27; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA8_HI(DT, "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7") \
+    "  add.u32 %r59, %r58, %r22; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r23; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4,%a5,%a6,%a7}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r60; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r61; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA8(DT, "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7") \
+    "  add.u32 %r59, %r58, %r62; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r63; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA8_HI(DT, "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7") \
+    "  bar.sync 0;\n" \
+    "  xor.b32 %r53, %r53, 16384;\n" \
+    "  add.s32 %r52, %r52, 32;\n" \
+    "  setp.lt.s32 %p14, %r52, %r2;\n" \
+    "  @%p14 bra L128_kloop;\n" \
+    RT_CR9_EPILOGUE128(BIAS_MAC, PACK_MAC) \
+    "  ret;\n}\n"
+
+#define RT_CR9_KERNEL128_NT(NAME, DT, BIAS_MAC, PACK_MAC) \
+    ".visible .entry " NAME "(\n" \
+    "  .param .u64 p_a, .param .u64 p_b, .param .u64 p_bias, .param .u64 p_d,\n" \
+    "  .param .s32 p_m, .param .s32 p_n, .param .s32 p_k\n" \
+    ") .maxntid 256, 1, 1 .minnctapersm 2 {\n" \
+    "  .shared .align 16 .b8 smem_silu[32768];\n" \
+    "  .reg .pred %p<16>; .reg .b32 %r<72>; .reg .b64 %rd<16>;\n" \
+    "  .reg .f32 %c<64>; .reg .f32 %f<8>; .reg .b16 %h<4>;\n" \
+    "  .reg .b32 %a<8>; .reg .b32 %b<8>;\n" \
+    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_bias]; ld.param.u64 %rd3, [p_d];\n" \
+    "  ld.param.s32 %r0, [p_m]; ld.param.s32 %r1, [p_n]; ld.param.s32 %r2, [p_k];\n" \
+    "  mov.u32 %r3, %tid.x; shr.u32 %r4, %r3, 5; and.b32 %r5, %r3, 31;\n" \
+    "  mov.u32 %r6, %ctaid.y; shl.b32 %r6, %r6, 7; mov.u32 %r7, %ctaid.x; shl.b32 %r7, %r7, 7;\n" \
+    "  shr.u32 %r8, %r4, 1; shl.b32 %r8, %r8, 5; and.b32 %r9, %r4, 1; shl.b32 %r9, %r9, 6;\n" \
+    "  mov.u32 %r10, smem_silu; mov.u32 %r39, 0;\n" \
+    RT_CR9_ZERO_C64 \
+    "  shr.u32 %r30, %r3, 2; and.b32 %r31, %r3, 3; add.u32 %r32, %r30, 64;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r33, %r31, %r33;\n" \
+    "  shl.b32 %r11, %r30, 2; add.u32 %r11, %r11, %r33; shl.b32 %r11, %r11, 4;\n" \
+    "  add.u32 %r12, %r11, 4096;\n" \
+    "  add.s32 %r34, %r6, %r30; setp.lt.s32 %p0, %r34, %r0;\n" \
+    "  add.s32 %r35, %r6, %r32; setp.lt.s32 %p1, %r35, %r0;\n" \
+    "  shl.b32 %r36, %r31, 3;\n" \
+    "  mul.wide.s32 %rd4, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd4, %rd4, %rd12; shl.b64 %rd4, %rd4, 1; add.s64 %rd4, %rd0, %rd4;\n" \
+    "  mul.wide.s32 %rd5, %r35, %r2; add.s64 %rd5, %rd5, %rd12; shl.b64 %rd5, %rd5, 1; add.s64 %rd5, %rd0, %rd5;\n" \
+    "  and.b32 %r30, %r5, 15; add.u32 %r30, %r8, %r30; shr.u32 %r31, %r5, 4;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r20, %r30, 2; add.u32 %r20, %r20, %r34; shl.b32 %r20, %r20, 4;\n" \
+    "  add.u32 %r21, %r20, 1024;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r22, %r30, 2; add.u32 %r22, %r22, %r34; shl.b32 %r22, %r22, 4;\n" \
+    "  add.u32 %r23, %r22, 1024;\n" \
+    /* B[128][32] NT: same layout as A, offset +8192. */ \
+    "  shr.u32 %r30, %r3, 2; and.b32 %r31, %r3, 3; add.u32 %r32, %r30, 64;\n" \
+    "  add.u32 %r13, %r11, 8192; add.u32 %r14, %r12, 8192;\n" \
+    "  add.s32 %r34, %r7, %r30; setp.lt.s32 %p2, %r34, %r1;\n" \
+    "  add.s32 %r35, %r7, %r32; setp.lt.s32 %p3, %r35, %r1;\n" \
+    "  mul.wide.s32 %rd6, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd6, %rd6, %rd12; shl.b64 %rd6, %rd6, 1; add.s64 %rd6, %rd1, %rd6;\n" \
+    "  mul.wide.s32 %rd7, %r35, %r2; add.s64 %rd7, %rd7, %rd12; shl.b64 %rd7, %rd7, 1; add.s64 %rd7, %rd1, %rd7;\n" \
+    "  mov.u64 %rd8, 64;\n" \
+    "  shr.u32 %r30, %r5, 4; shl.b32 %r30, %r30, 3; and.b32 %r31, %r5, 7; add.u32 %r30, %r30, %r31; add.u32 %r30, %r9, %r30;\n" \
+    "  shr.u32 %r31, %r5, 3; and.b32 %r31, %r31, 1;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r24, %r30, 2; add.u32 %r24, %r24, %r34; shl.b32 %r24, %r24, 4; add.u32 %r24, %r24, 8192;\n" \
+    "  add.u32 %r25, %r24, 1024; add.u32 %r26, %r24, 2048; add.u32 %r27, %r24, 3072;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r60, %r30, 2; add.u32 %r60, %r60, %r34; shl.b32 %r60, %r60, 4; add.u32 %r60, %r60, 8192;\n" \
+    "  add.u32 %r61, %r60, 1024; add.u32 %r62, %r60, 2048; add.u32 %r63, %r60, 3072;\n" \
+    "  mov.s32 %r52, 0; mov.u32 %r53, 0; mov.u32 %r55, %r10;\n" \
+    "  setp.lt.s32 %p6, %r36, %r2;\n" \
+    RT_CR9_CP_A("%r55", "%p0", "%r11", "%rd4", "L128_pa0") \
+    RT_CR9_CP_A("%r55", "%p1", "%r12", "%rd5", "L128_pa1") \
+    RT_CR9_CP_B_NT("%r55", "%p2", "%r13", "%rd6", "L128_pb0") \
+    RT_CR9_CP_B_NT("%r55", "%p3", "%r14", "%rd7", "L128_pb1") \
+    "  cp.async.commit_group;\n" \
+    "L128_kloop:\n" \
+    "  add.s32 %r56, %r52, 32;\n" \
+    "  setp.lt.s32 %p13, %r56, %r2;\n" \
+    "  @!%p13 bra L128_kwait0;\n" \
+    "  add.s64 %rd4, %rd4, 64; add.s64 %rd5, %rd5, 64;\n" \
+    "  add.s64 %rd6, %rd6, %rd8; add.s64 %rd7, %rd7, %rd8;\n" \
+    "  xor.b32 %r54, %r53, 16384; add.u32 %r55, %r10, %r54;\n" \
+    "  add.s32 %r57, %r56, %r36; setp.lt.s32 %p6, %r57, %r2;\n" \
+    RT_CR9_CP_A("%r55", "%p0", "%r11", "%rd4", "L128_la0") \
+    RT_CR9_CP_A("%r55", "%p1", "%r12", "%rd5", "L128_la1") \
+    RT_CR9_CP_B_NT("%r55", "%p2", "%r13", "%rd6", "L128_lb0") \
+    RT_CR9_CP_B_NT("%r55", "%p3", "%r14", "%rd7", "L128_lb1") \
+    "  cp.async.commit_group;\n" \
+    "  cp.async.wait_group 1;\n" \
+    "  bra L128_ksync;\n" \
+    "L128_kwait0:\n" \
+    "  cp.async.wait_group 0;\n" \
+    "L128_ksync:\n" \
+    "  bar.sync 0;\n" \
+    "  add.u32 %r58, %r10, %r53;\n" \
+    "  add.u32 %r59, %r58, %r20; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r21; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4,%a5,%a6,%a7}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r24; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r25; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA8(DT, "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7") \
+    "  add.u32 %r59, %r58, %r26; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r27; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA8_HI(DT, "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7") \
+    "  add.u32 %r59, %r58, %r22; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r23; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a4,%a5,%a6,%a7}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r60; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r61; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA8(DT, "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7") \
+    "  add.u32 %r59, %r58, %r62; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r63; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA8_HI(DT, "%a0", "%a1", "%a2", "%a3", "%a4", "%a5", "%a6", "%a7") \
+    "  bar.sync 0;\n" \
+    "  xor.b32 %r53, %r53, 16384;\n" \
+    "  add.s32 %r52, %r52, 32;\n" \
+    "  setp.lt.s32 %p14, %r52, %r2;\n" \
+    "  @%p14 bra L128_kloop;\n" \
+    RT_CR9_EPILOGUE128(BIAS_MAC, PACK_MAC) \
+    "  ret;\n}\n"
+
+/* 32x64x32 CTA tile (4 warps = 128 threads, 2x2 warp layout, 16x32 per warp = 1x4 m16n8k16 tiles,
+ * 16 accumulators -> ~64 regs -> high occupancy & 2x CTA count on small-M RecSys MLP shapes). */
+#define RT_CR9_MMA4(DT) \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c0,%c1,%c2,%c3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c0,%c1,%c2,%c3};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c4,%c5,%c6,%c7}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c4,%c5,%c6,%c7};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c8,%c9,%c10,%c11}, {%a0,%a1,%a2,%a3}, {%b4,%b5}, {%c8,%c9,%c10,%c11};\n" \
+    "  mma.sync.aligned.m16n8k16.row.col.f32." DT "." DT ".f32 {%c12,%c13,%c14,%c15}, {%a0,%a1,%a2,%a3}, {%b6,%b7}, {%c12,%c13,%c14,%c15};\n"
+
+#define RT_CR9_EPI32_NI(NI, C0, C1, C2, C3, BIAS_MAC, PACK_MAC) \
+    "  add.s32 %r42, %r46, " #NI "*8;\n" \
+    "  setp.lt.s32 %p12, %r42, %r1;\n" \
+    "  @!%p12 bra L32_en_" #NI ";\n" \
+    "  cvt.u64.s32 %rd12, %r42; shl.b64 %rd12, %rd12, 1; add.s64 %rd12, %rd2, %rd12;\n" \
+    "  ld.global.nc.b32 %r41, [%rd12];\n" \
+    BIAS_MAC \
+    "  add.u32 %r45, %r51, " #NI "*16;\n" \
+    RT_CR9_EPI_SROW("%r47", C0, C1, PACK_MAC) \
+    RT_CR9_EPI_SROW("%r48", C2, C3, PACK_MAC) \
+    "L32_en_" #NI ":\n"
+
+#define RT_CR9_EPILOGUE32(BIAS_MAC, PACK_MAC) \
+    "  shr.u32 %r40, %r5, 2; and.b32 %r41, %r5, 3; shl.b32 %r41, %r41, 1;\n" \
+    "  add.s32 %r46, %r7, %r9; add.s32 %r46, %r46, %r41;\n" \
+    "  add.u32 %r51, %r9, %r41; shl.b32 %r51, %r51, 1;\n" \
+    "  add.u32 %r47, %r8, %r40; add.u32 %r48, %r47, 8;\n" \
+    RT_CR9_EPI32_NI(0, "%c0", "%c1", "%c2", "%c3", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI32_NI(1, "%c4", "%c5", "%c6", "%c7", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI32_NI(2, "%c8", "%c9", "%c10", "%c11", BIAS_MAC, PACK_MAC) \
+    RT_CR9_EPI32_NI(3, "%c12", "%c13", "%c14", "%c15", BIAS_MAC, PACK_MAC) \
+    "  bar.sync 0;\n" \
+    "  shr.u32 %r40, %r3, 3; and.b32 %r41, %r3, 7; shl.b32 %r42, %r41, 3; add.s32 %r43, %r7, %r42;\n" \
+    "  setp.lt.s32 %p9, %r43, %r1;\n" \
+    "  @!%p9 bra L32_edone;\n" \
+    "  shl.b32 %r45, %r41, 4; mad.lo.u32 %r44, %r40, 144, %r45; add.u32 %r44, %r10, %r44;\n" \
+    "  add.s32 %r46, %r6, %r40; cvt.u64.s32 %rd13, %r43;\n" \
+    RT_CR9_STORE_V4(0,  "L32_sv0") \
+    RT_CR9_STORE_V4(16, "L32_sv1") \
+    "L32_edone:\n"
+
+#define RT_CR9_KERNEL32_NN(NAME, DT, BIAS_MAC, PACK_MAC) \
+    ".visible .entry " NAME "(\n" \
+    "  .param .u64 p_a, .param .u64 p_b, .param .u64 p_bias, .param .u64 p_d,\n" \
+    "  .param .s32 p_m, .param .s32 p_n, .param .s32 p_k\n" \
+    ") .maxntid 128, 1, 1 .minnctapersm 4 {\n" \
+    "  .shared .align 16 .b8 smem_silu[12288];\n" \
+    "  .reg .pred %p<16>; .reg .b32 %r<64>; .reg .b64 %rd<16>;\n" \
+    "  .reg .f32 %c<16>; .reg .f32 %f<8>; .reg .b16 %h<4>;\n" \
+    "  .reg .b32 %a<4>; .reg .b32 %b<8>;\n" \
+    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_bias]; ld.param.u64 %rd3, [p_d];\n" \
+    "  ld.param.s32 %r0, [p_m]; ld.param.s32 %r1, [p_n]; ld.param.s32 %r2, [p_k];\n" \
+    "  mov.u32 %r3, %tid.x; shr.u32 %r4, %r3, 5; and.b32 %r5, %r3, 31;\n" \
+    "  mov.u32 %r6, %ctaid.y; shl.b32 %r6, %r6, 5; mov.u32 %r7, %ctaid.x; shl.b32 %r7, %r7, 6;\n" \
+    "  shr.u32 %r8, %r4, 1; shl.b32 %r8, %r8, 4; and.b32 %r9, %r4, 1; shl.b32 %r9, %r9, 5;\n" \
+    "  mov.u32 %r10, smem_silu; mov.u32 %r39, 0;\n" \
+    "  mov.f32 %c0,0f00000000; mov.f32 %c1,0f00000000; mov.f32 %c2,0f00000000; mov.f32 %c3,0f00000000;\n" \
+    "  mov.f32 %c4,0f00000000; mov.f32 %c5,0f00000000; mov.f32 %c6,0f00000000; mov.f32 %c7,0f00000000;\n" \
+    "  mov.f32 %c8,0f00000000; mov.f32 %c9,0f00000000; mov.f32 %c10,0f00000000; mov.f32 %c11,0f00000000;\n" \
+    "  mov.f32 %c12,0f00000000; mov.f32 %c13,0f00000000; mov.f32 %c14,0f00000000; mov.f32 %c15,0f00000000;\n" \
+    "  shr.u32 %r30, %r3, 2; and.b32 %r31, %r3, 3;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r33, %r31, %r33;\n" \
+    "  shl.b32 %r11, %r30, 2; add.u32 %r11, %r11, %r33; shl.b32 %r11, %r11, 4;\n" \
+    "  add.s32 %r34, %r6, %r30; setp.lt.s32 %p0, %r34, %r0;\n" \
+    "  shl.b32 %r36, %r31, 3;\n" \
+    "  mul.wide.s32 %rd4, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd4, %rd4, %rd12; shl.b64 %rd4, %rd4, 1; add.s64 %rd4, %rd0, %rd4;\n" \
+    "  and.b32 %r30, %r5, 15; add.u32 %r30, %r8, %r30; shr.u32 %r31, %r5, 4;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r20, %r30, 2; add.u32 %r20, %r20, %r34; shl.b32 %r20, %r20, 4;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r22, %r30, 2; add.u32 %r22, %r22, %r34; shl.b32 %r22, %r22, 4;\n" \
+    /* B[32][64] NN starts at +2048 inside each 6144-byte stage. */ \
+    "  shr.u32 %r30, %r3, 3; and.b32 %r31, %r3, 7; add.u32 %r32, %r30, 16;\n" \
+    "  and.b32 %r33, %r30, 7; xor.b32 %r33, %r31, %r33;\n" \
+    "  shl.b32 %r13, %r30, 3; add.u32 %r13, %r13, %r33; shl.b32 %r13, %r13, 4; add.u32 %r13, %r13, 2048;\n" \
+    "  add.u32 %r14, %r13, 2048;\n" \
+    "  shl.b32 %r34, %r31, 3; add.s32 %r34, %r7, %r34; setp.lt.s32 %p2, %r34, %r1;\n" \
+    "  mov.s32 %r37, %r30; mov.s32 %r38, %r32;\n" \
+    "  mul.wide.s32 %rd6, %r30, %r1; cvt.u64.s32 %rd12, %r34; add.s64 %rd6, %rd6, %rd12; shl.b64 %rd6, %rd6, 1; add.s64 %rd6, %rd1, %rd6;\n" \
+    "  mul.wide.s32 %rd7, %r32, %r1; add.s64 %rd7, %rd7, %rd12; shl.b64 %rd7, %rd7, 1; add.s64 %rd7, %rd1, %rd7;\n" \
+    "  cvt.u64.s32 %rd8, %r1; shl.b64 %rd8, %rd8, 6;\n" \
+    "  and.b32 %r30, %r5, 15; shr.u32 %r31, %r9, 3; shr.u32 %r32, %r5, 4; add.u32 %r31, %r31, %r32;\n" \
+    "  and.b32 %r33, %r30, 7; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r24, %r30, 3; add.u32 %r24, %r24, %r34; shl.b32 %r24, %r24, 4; add.u32 %r24, %r24, 2048;\n" \
+    "  add.u32 %r26, %r24, 2048;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r25, %r30, 3; add.u32 %r25, %r25, %r34; shl.b32 %r25, %r25, 4; add.u32 %r25, %r25, 2048;\n" \
+    "  add.u32 %r27, %r25, 2048;\n" \
+    "  mov.s32 %r52, 0; mov.u32 %r53, 0; mov.u32 %r55, %r10;\n" \
+    "  setp.lt.s32 %p6, %r36, %r2;\n" \
+    "  setp.lt.s32 %p4, %r37, %r2; setp.lt.s32 %p5, %r38, %r2;\n" \
+    RT_CR9_CP_A("%r55", "%p0", "%r11", "%rd4", "L32_pa0") \
+    RT_CR9_CP_B_NN("%r55", "%p4", "%r13", "%rd6", "L32_pb0") \
+    RT_CR9_CP_B_NN("%r55", "%p5", "%r14", "%rd7", "L32_pb1") \
+    "  cp.async.commit_group;\n" \
+    "L32_kloop:\n" \
+    "  add.s32 %r56, %r52, 32;\n" \
+    "  setp.lt.s32 %p13, %r56, %r2;\n" \
+    "  @!%p13 bra L32_kwait0;\n" \
+    "  add.s64 %rd4, %rd4, 64;\n" \
+    "  add.s64 %rd6, %rd6, %rd8; add.s64 %rd7, %rd7, %rd8;\n" \
+    "  sub.u32 %r54, 6144, %r53; add.u32 %r55, %r10, %r54;\n" \
+    "  add.s32 %r57, %r56, %r36; setp.lt.s32 %p6, %r57, %r2;\n" \
+    "  add.s32 %r57, %r56, %r37; setp.lt.s32 %p4, %r57, %r2;\n" \
+    "  add.s32 %r57, %r56, %r38; setp.lt.s32 %p5, %r57, %r2;\n" \
+    RT_CR9_CP_A("%r55", "%p0", "%r11", "%rd4", "L32_la0") \
+    RT_CR9_CP_B_NN("%r55", "%p4", "%r13", "%rd6", "L32_lb0") \
+    RT_CR9_CP_B_NN("%r55", "%p5", "%r14", "%rd7", "L32_lb1") \
+    "  cp.async.commit_group;\n" \
+    "  cp.async.wait_group 1;\n" \
+    "  bra L32_ksync;\n" \
+    "L32_kwait0:\n" \
+    "  cp.async.wait_group 0;\n" \
+    "L32_ksync:\n" \
+    "  bar.sync 0;\n" \
+    "  add.u32 %r58, %r10, %r53;\n" \
+    "  add.u32 %r59, %r58, %r20; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r24; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r25; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA4(DT) \
+    "  add.u32 %r59, %r58, %r22; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r26; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r27; ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA4(DT) \
+    "  bar.sync 0;\n" \
+    "  sub.u32 %r53, 6144, %r53;\n" \
+    "  add.s32 %r52, %r52, 32;\n" \
+    "  setp.lt.s32 %p14, %r52, %r2;\n" \
+    "  @%p14 bra L32_kloop;\n" \
+    RT_CR9_EPILOGUE32(BIAS_MAC, PACK_MAC) \
+    "  ret;\n}\n"
+
+#define RT_CR9_KERNEL32_NT(NAME, DT, BIAS_MAC, PACK_MAC) \
+    ".visible .entry " NAME "(\n" \
+    "  .param .u64 p_a, .param .u64 p_b, .param .u64 p_bias, .param .u64 p_d,\n" \
+    "  .param .s32 p_m, .param .s32 p_n, .param .s32 p_k\n" \
+    ") .maxntid 128, 1, 1 .minnctapersm 4 {\n" \
+    "  .shared .align 16 .b8 smem_silu[12288];\n" \
+    "  .reg .pred %p<16>; .reg .b32 %r<64>; .reg .b64 %rd<16>;\n" \
+    "  .reg .f32 %c<16>; .reg .f32 %f<8>; .reg .b16 %h<4>;\n" \
+    "  .reg .b32 %a<4>; .reg .b32 %b<8>;\n" \
+    "  ld.param.u64 %rd0, [p_a]; ld.param.u64 %rd1, [p_b]; ld.param.u64 %rd2, [p_bias]; ld.param.u64 %rd3, [p_d];\n" \
+    "  ld.param.s32 %r0, [p_m]; ld.param.s32 %r1, [p_n]; ld.param.s32 %r2, [p_k];\n" \
+    "  mov.u32 %r3, %tid.x; shr.u32 %r4, %r3, 5; and.b32 %r5, %r3, 31;\n" \
+    "  mov.u32 %r6, %ctaid.y; shl.b32 %r6, %r6, 5; mov.u32 %r7, %ctaid.x; shl.b32 %r7, %r7, 6;\n" \
+    "  shr.u32 %r8, %r4, 1; shl.b32 %r8, %r8, 4; and.b32 %r9, %r4, 1; shl.b32 %r9, %r9, 5;\n" \
+    "  mov.u32 %r10, smem_silu; mov.u32 %r39, 0;\n" \
+    "  mov.f32 %c0,0f00000000; mov.f32 %c1,0f00000000; mov.f32 %c2,0f00000000; mov.f32 %c3,0f00000000;\n" \
+    "  mov.f32 %c4,0f00000000; mov.f32 %c5,0f00000000; mov.f32 %c6,0f00000000; mov.f32 %c7,0f00000000;\n" \
+    "  mov.f32 %c8,0f00000000; mov.f32 %c9,0f00000000; mov.f32 %c10,0f00000000; mov.f32 %c11,0f00000000;\n" \
+    "  mov.f32 %c12,0f00000000; mov.f32 %c13,0f00000000; mov.f32 %c14,0f00000000; mov.f32 %c15,0f00000000;\n" \
+    "  shr.u32 %r30, %r3, 2; and.b32 %r31, %r3, 3;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r33, %r31, %r33;\n" \
+    "  shl.b32 %r11, %r30, 2; add.u32 %r11, %r11, %r33; shl.b32 %r11, %r11, 4;\n" \
+    "  add.s32 %r34, %r6, %r30; setp.lt.s32 %p0, %r34, %r0;\n" \
+    "  shl.b32 %r36, %r31, 3;\n" \
+    "  mul.wide.s32 %rd4, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd4, %rd4, %rd12; shl.b64 %rd4, %rd4, 1; add.s64 %rd4, %rd0, %rd4;\n" \
+    "  and.b32 %r30, %r5, 15; add.u32 %r30, %r8, %r30; shr.u32 %r31, %r5, 4;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r20, %r30, 2; add.u32 %r20, %r20, %r34; shl.b32 %r20, %r20, 4;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r22, %r30, 2; add.u32 %r22, %r22, %r34; shl.b32 %r22, %r22, 4;\n" \
+    /* B[64][32] NT starts at +2048 inside each 6144-byte stage. */ \
+    "  shr.u32 %r30, %r3, 2; add.u32 %r32, %r30, 32;\n" \
+    "  add.u32 %r13, %r11, 2048; add.u32 %r14, %r13, 2048;\n" \
+    "  add.s32 %r34, %r7, %r30; setp.lt.s32 %p2, %r34, %r1;\n" \
+    "  add.s32 %r35, %r7, %r32; setp.lt.s32 %p3, %r35, %r1;\n" \
+    "  mul.wide.s32 %rd6, %r34, %r2; cvt.u64.s32 %rd12, %r36; add.s64 %rd6, %rd6, %rd12; shl.b64 %rd6, %rd6, 1; add.s64 %rd6, %rd1, %rd6;\n" \
+    "  mul.wide.s32 %rd7, %r35, %r2; add.s64 %rd7, %rd7, %rd12; shl.b64 %rd7, %rd7, 1; add.s64 %rd7, %rd1, %rd7;\n" \
+    "  mov.u64 %rd8, 64;\n" \
+    "  shr.u32 %r30, %r5, 4; shl.b32 %r30, %r30, 3; and.b32 %r31, %r5, 7; add.u32 %r30, %r30, %r31; add.u32 %r30, %r9, %r30;\n" \
+    "  shr.u32 %r31, %r5, 3; and.b32 %r31, %r31, 1;\n" \
+    "  and.b32 %r33, %r30, 3; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r24, %r30, 2; add.u32 %r24, %r24, %r34; shl.b32 %r24, %r24, 4; add.u32 %r24, %r24, 2048;\n" \
+    "  add.u32 %r25, %r24, 1024;\n" \
+    "  add.u32 %r31, %r31, 2; xor.b32 %r34, %r31, %r33;\n" \
+    "  shl.b32 %r26, %r30, 2; add.u32 %r26, %r26, %r34; shl.b32 %r26, %r26, 4; add.u32 %r26, %r26, 2048;\n" \
+    "  add.u32 %r27, %r26, 1024;\n" \
+    "  mov.s32 %r52, 0; mov.u32 %r53, 0; mov.u32 %r55, %r10;\n" \
+    "  setp.lt.s32 %p6, %r36, %r2;\n" \
+    RT_CR9_CP_A("%r55", "%p0", "%r11", "%rd4", "L32_pa0") \
+    RT_CR9_CP_B_NT("%r55", "%p2", "%r13", "%rd6", "L32_pb0") \
+    RT_CR9_CP_B_NT("%r55", "%p3", "%r14", "%rd7", "L32_pb1") \
+    "  cp.async.commit_group;\n" \
+    "L32_kloop:\n" \
+    "  add.s32 %r56, %r52, 32;\n" \
+    "  setp.lt.s32 %p13, %r56, %r2;\n" \
+    "  @!%p13 bra L32_kwait0;\n" \
+    "  add.s64 %rd4, %rd4, 64;\n" \
+    "  add.s64 %rd6, %rd6, %rd8; add.s64 %rd7, %rd7, %rd8;\n" \
+    "  sub.u32 %r54, 6144, %r53; add.u32 %r55, %r10, %r54;\n" \
+    "  add.s32 %r57, %r56, %r36; setp.lt.s32 %p6, %r57, %r2;\n" \
+    RT_CR9_CP_A("%r55", "%p0", "%r11", "%rd4", "L32_la0") \
+    RT_CR9_CP_B_NT("%r55", "%p2", "%r13", "%rd6", "L32_lb0") \
+    RT_CR9_CP_B_NT("%r55", "%p3", "%r14", "%rd7", "L32_lb1") \
+    "  cp.async.commit_group;\n" \
+    "  cp.async.wait_group 1;\n" \
+    "  bra L32_ksync;\n" \
+    "L32_kwait0:\n" \
+    "  cp.async.wait_group 0;\n" \
+    "L32_ksync:\n" \
+    "  bar.sync 0;\n" \
+    "  add.u32 %r58, %r10, %r53;\n" \
+    "  add.u32 %r59, %r58, %r20; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r24; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r25; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA4(DT) \
+    "  add.u32 %r59, %r58, %r22; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%a0,%a1,%a2,%a3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r26; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b0,%b1,%b2,%b3}, [%r59];\n" \
+    "  add.u32 %r59, %r58, %r27; ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%b4,%b5,%b6,%b7}, [%r59];\n" \
+    RT_CR9_MMA4(DT) \
+    "  bar.sync 0;\n" \
+    "  sub.u32 %r53, 6144, %r53;\n" \
+    "  add.s32 %r52, %r52, 32;\n" \
+    "  setp.lt.s32 %p14, %r52, %r2;\n" \
+    "  @%p14 bra L32_kloop;\n" \
+    RT_CR9_EPILOGUE32(BIAS_MAC, PACK_MAC) \
+    "  ret;\n}\n"
+
+#define RT_CR9_SILU_GEMM_PTX \
+    ".version 7.1\n.target sm_80\n.address_size 64\n" \
+    RT_CR9_KERNEL32_NN("alien_cr9_gemm32_silu_bias_bf16_nn", "bf16", RT_CR9_BIAS_BF16, RT_CR9_PACK_BF16) \
+    RT_CR9_KERNEL32_NT("alien_cr9_gemm32_silu_bias_bf16_nt", "bf16", RT_CR9_BIAS_BF16, RT_CR9_PACK_BF16) \
+    RT_CR9_KERNEL32_NN("alien_cr9_gemm32_silu_bias_f16_nn",  "f16",  RT_CR9_BIAS_F16,  RT_CR9_PACK_F16) \
+    RT_CR9_KERNEL32_NT("alien_cr9_gemm32_silu_bias_f16_nt",  "f16",  RT_CR9_BIAS_F16,  RT_CR9_PACK_F16) \
+    RT_CR9_KERNEL_NN("alien_cr9_gemm_silu_bias_bf16_nn", "bf16", RT_CR9_BIAS_BF16, RT_CR9_PACK_BF16) \
+    RT_CR9_KERNEL_NT("alien_cr9_gemm_silu_bias_bf16_nt", "bf16", RT_CR9_BIAS_BF16, RT_CR9_PACK_BF16) \
+    RT_CR9_KERNEL_NN("alien_cr9_gemm_silu_bias_f16_nn",  "f16",  RT_CR9_BIAS_F16,  RT_CR9_PACK_F16) \
+    RT_CR9_KERNEL_NT("alien_cr9_gemm_silu_bias_f16_nt",  "f16",  RT_CR9_BIAS_F16,  RT_CR9_PACK_F16) \
+    RT_CR9_KERNEL128_NN("alien_cr9_gemm128_silu_bias_bf16_nn", "bf16", RT_CR9_BIAS_BF16, RT_CR9_PACK_BF16) \
+    RT_CR9_KERNEL128_NT("alien_cr9_gemm128_silu_bias_bf16_nt", "bf16", RT_CR9_BIAS_BF16, RT_CR9_PACK_BF16) \
+    RT_CR9_KERNEL128_NN("alien_cr9_gemm128_silu_bias_f16_nn",  "f16",  RT_CR9_BIAS_F16,  RT_CR9_PACK_F16) \
+    RT_CR9_KERNEL128_NT("alien_cr9_gemm128_silu_bias_f16_nt",  "f16",  RT_CR9_BIAS_F16,  RT_CR9_PACK_F16)
+
+static bool rt_lt_silu_gemm_eligible(RtLtKey key, int *tile_out, unsigned int *gx_out, unsigned int *gy_out) {
+    if (key.ep != RT_LT_SILU_BIAS || (key.dtype != DT_BF16 && key.dtype != DT_F16) ||
+        key.ta != 0 || (key.tb != 0 && key.tb != 1) || (key.k % 16) != 0 || (key.n % 8) != 0)
+        return false;
+    int64_t g128x = ((int64_t)key.n + 127) / 128;
+    int64_t g128y = ((int64_t)key.m + 127) / 128;
+    bool use128 = key.m >= 256 && key.n >= 256 && g128x * g128y >= 64;
+    bool use32 = !use128 && key.m <= 512 && (((int64_t)key.m + 63) / 64) * (((int64_t)key.n + 63) / 64) <= 128;
+    int64_t gx = use128 ? g128x : ((int64_t)key.n + 63) / 64;
+    int64_t gy = use128 ? g128y : (use32 ? ((int64_t)key.m + 31) / 32 : ((int64_t)key.m + 63) / 64);
+    if (gx <= 0 || gy <= 0 || (uint64_t)gx > 2147483647ULL || (uint64_t)gy > 65535ULL)
+        return false;
+    if (tile_out) *tile_out = use128 ? 128 : (use32 ? 32 : 64);
+    if (gx_out) *gx_out = (unsigned int)gx;
+    if (gy_out) *gy_out = (unsigned int)gy;
+    /* ALIEN_ML_FUSED_SILU_GEMM: 0 = disable (checked in ensure), 1 or unset = default heuristic,
+     * 2 = force fused kernel for every eligible shape within CUDA grid limits. */
+    const char *env = getenv("ALIEN_ML_FUSED_SILU_GEMM");
+    if (env && strcmp(env, "2") == 0) return true;
+    /* Fused 1-pass wins on small launch-bound MLPs (M<=512, K<=512, M*N<=512K) and large shallow-K
+     * output tensors (M*N > 8M elems and K<=256, where a 2nd SiLU pass spills past L2 to HBM);
+     * wide-N M<=512, medium L2-resident, and deep-K compute-bound shapes keep cuBLASLt + SiLU. */
+    int64_t out = (int64_t)key.m * (int64_t)key.n;
+    return (key.m <= 512 && key.k <= 512 && out <= INT64_C(524288)) ||
+           (out > INT64_C(8388608) && key.k <= 256);
+}
+
+/* Lazy-load the fused sm_80 GEMM+bias+SiLU PTX module outside CUDA Graph capture. */
+static bool rt_lt_silu_gemm_ensure(RtState *st) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!lt) return false;
+    if (lt->silu_gemm_state != 0) return lt->silu_gemm_state == 1;
+    const char *env = getenv("ALIEN_ML_FUSED_SILU_GEMM");
+    if (env && strcmp(env, "0") == 0) {
+        lt->silu_gemm_state = -1;
+        return false;
+    }
+    if (st->cu.is_capturing || !st->cu.cuModuleLoadDataEx || !st->cu.cuModuleGetFunction) return false;
+    if (st->cu.cuDeviceGetAttribute) {
+        int major = 0;
+        if (st->cu.cuDeviceGetAttribute(&major, 75 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR */, st->cu.dev) == CUDA_SUCCESS &&
+            major < 8) {
+            lt->silu_gemm_state = -1;
+            return false;
+        }
+    }
+    CUmodule mod = NULL;
+    if (st->cu.cuModuleLoadDataEx(&mod, RT_CR9_SILU_GEMM_PTX, 0, NULL, NULL) != CUDA_SUCCESS || !mod) {
+        lt->silu_gemm_state = -1;
+        return false;
+    }
+    if (st->cu.cuModuleGetFunction(&lt->fn_silu32_bf16_nn, mod, "alien_cr9_gemm32_silu_bias_bf16_nn") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&lt->fn_silu32_bf16_nt, mod, "alien_cr9_gemm32_silu_bias_bf16_nt") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&lt->fn_silu32_f16_nn, mod, "alien_cr9_gemm32_silu_bias_f16_nn") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&lt->fn_silu32_f16_nt, mod, "alien_cr9_gemm32_silu_bias_f16_nt") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&lt->fn_silu_bf16_nn, mod, "alien_cr9_gemm_silu_bias_bf16_nn") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&lt->fn_silu_bf16_nt, mod, "alien_cr9_gemm_silu_bias_bf16_nt") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&lt->fn_silu_f16_nn, mod, "alien_cr9_gemm_silu_bias_f16_nn") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&lt->fn_silu_f16_nt, mod, "alien_cr9_gemm_silu_bias_f16_nt") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&lt->fn_silu128_bf16_nn, mod, "alien_cr9_gemm128_silu_bias_bf16_nn") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&lt->fn_silu128_bf16_nt, mod, "alien_cr9_gemm128_silu_bias_bf16_nt") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&lt->fn_silu128_f16_nn, mod, "alien_cr9_gemm128_silu_bias_f16_nn") != CUDA_SUCCESS ||
+        st->cu.cuModuleGetFunction(&lt->fn_silu128_f16_nt, mod, "alien_cr9_gemm128_silu_bias_f16_nt") != CUDA_SUCCESS) {
+        if (st->cu.cuModuleUnload) st->cu.cuModuleUnload(mod);
+        lt->silu_gemm_state = -1;
+        return false;
+    }
+    lt->silu_gemm_mod = mod;
+    lt->silu_gemm_state = 1;
+    return true;
+}
+
+static int rt_lt_silu_gemm_launch(RtState *st, RtLtKey key, int tile, unsigned int gx, unsigned int gy,
+                                  const RtSlot *a, const RtSlot *b, const RtSlot *bias, RtSlot *d,
+                                  char *errcode, char *errbuf, size_t errsz) {
+    struct RtCublasLt *lt = st->cublaslt;
+    CUfunction fn = (tile == 128)
+        ? ((key.dtype == DT_BF16) ? (key.tb ? lt->fn_silu128_bf16_nt : lt->fn_silu128_bf16_nn)
+                                  : (key.tb ? lt->fn_silu128_f16_nt  : lt->fn_silu128_f16_nn))
+        : ((tile == 32)
+            ? ((key.dtype == DT_BF16) ? (key.tb ? lt->fn_silu32_bf16_nt : lt->fn_silu32_bf16_nn)
+                                      : (key.tb ? lt->fn_silu32_f16_nt  : lt->fn_silu32_f16_nn))
+            : ((key.dtype == DT_BF16) ? (key.tb ? lt->fn_silu_bf16_nt   : lt->fn_silu_bf16_nn)
+                                      : (key.tb ? lt->fn_silu_f16_nt    : lt->fn_silu_f16_nn)));
+    CUdeviceptr pa = a->dev_ptr, pb = b->dev_ptr, pbias = bias->dev_ptr, pd = d->dev_ptr;
+    int32_t m = key.m, n = key.n, k = key.k;
+    void *params[] = {&pa, &pb, &pbias, &pd, &m, &n, &k};
+    unsigned int bx = (tile == 128) ? 256u : 128u;
+    CUresult r = st->cu.cuLaunchKernel(fn, gx, gy, 1, bx, 1, 1, 0, st->cu.stream, params, NULL);
+    if (r != CUDA_SUCCESS) {
+        strcpy(errcode, "ERR_CUDA");
+        snprintf(errbuf, errsz, "fused silu_bias mma kernel launch failed: CUDA status=%d", r);
+        rt_cgraph_mark_failed(st);
+        return -1;
+    }
+    st->cuda_launches++;
+    return 1;
+}
+
 /* Returns 1 on success, -1 for a rejected request, and 0 for another verb. */
 static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, int ntoks,
                                      char *errcode, char *errbuf, size_t errsz) {
@@ -1124,6 +2072,13 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
         return -1;
     }
     rt_cublaslt_reap_retired(st);
+    /* CR9-W2: single-pass fused sm_80 mma.sync.m16n8k16 BF16/FP16 GEMM + bias + SiLU. */
+    int silu_tile = 0;
+    unsigned int silu_gx = 0, silu_gy = 0;
+    if (rt_lt_silu_gemm_eligible(key, &silu_tile, &silu_gx, &silu_gy) && rt_lt_silu_gemm_ensure(st)) {
+        if (prepare) return 1;
+        return rt_lt_silu_gemm_launch(st, key, silu_tile, silu_gx, silu_gy, a, b, bias, d, errcode, errbuf, errsz);
+    }
     RtLtStreamBufs *bufs = NULL;
     if (!st->cu.is_capturing && !(bufs = rt_lt_stream_bufs(st, errbuf, errsz))) {
         strcpy(errcode, "ERR_CUDA");

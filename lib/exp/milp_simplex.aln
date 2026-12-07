@@ -63,13 +63,13 @@
         ((res/Err e) (res/Err e)))
       (res/Err "milp: invalid limits handle")))
 
-  ;; Caller checks the finite exact-integer envelope before rounding.
-  (def- within-integer? ((x f64)) -> bool (not (f64> (abs-f x) 4503599627370496.0)))
+  ;; Inline exact integer envelope check avoiding per-lane helper call overhead.
+  (defmacro within-int-m (x) `(not (f64> (abs-f ,x) 4503599627370496.0)))
 
   ;; floor-int expanded inline for the per-lane scans: non-finite or out-of-envelope lanes are returned unchanged.
   (defmacro floor-m (x)
     `(let ((v# ,x))
-       (if (not (and (finite-f? v#) (not (f64> (abs-f v#) 4503599627370496.0)))) v#
+       (if (not (and (finite-f? v#) (within-int-m v#))) v#
          (let ((q# (f64 (f64->int v#)))) (if (f64> q# v#) (f64- q# 1.0) q#)))))
 
   ;; Safe floor for finite LP coordinates, with no out-of-range conversion.
@@ -77,25 +77,26 @@
 
   ;; Safe ceiling for finite LP coordinates, with no out-of-range conversion.
   (def ceil-int ((x f64)) -> f64
-    (if (not (and (finite-f? x) (within-integer? x))) x
+    (if (not (and (finite-f? x) (within-int-m x))) x
       (let ((q (f64 (f64->int x)))) (if (f64< q x) (f64+ q 1.0) q))))
 
-  ;; Type and range checks precede any use of a potentially parsed bound lane.
-  (def- (bound? a) ((x a) (integer bool)) -> bool
-    (or (null x)
-      (and (f64p x)
-        (let (((v f64) (narrow x))) (and (finite-f? v) (or (not integer) (within-integer? v)))))))
+  ;; Inline bound element validation avoiding polymorphic bound? call per variable in bounds-vec?.
+  (defmacro bound-ok-m (x is-int)
+    `(let ((bx# ,x))
+       (or (null bx#)
+         (and (f64p bx#)
+           (let (((bv# f64) (narrow bx#))) (and (finite-f? bv#) (or (not ,is-int) (within-int-m bv#))))))))
 
-  ;; Only literal byte values 0 and 1 are valid integrality markers.
-  (def- (bounds? a b) ((lo a) (hi b) (flags u8-vec) (i i64)) -> bool
-    (or (fx= i (len flags))
-      (let ((k (at flags i)))
-        (and (fx<= k 1) (bound? (slot lo i) (fx= k 1)) (bound? (slot hi i) (fx= k 1))
-          (bounds? lo hi flags (fx+ i 1))))))
+  ;; Only literal byte values 0 and 1 are valid integrality markers; borrows pre-narrowed bound vectors (zero heap allocs!).
+  (def- (bounds-vec? a) ((lo (vec a)) (hi (vec a)) (flags u8-vec) (i i64) (w i64)) -> bool
+    (or (fx>= i w)
+      (let* ((k (at flags i)) (is-int (fx= k 1)))
+        (and (fx<= k 1) (bound-ok-m (at lo i) is-int) (bound-ok-m (at hi i) is-int)
+          (bounds-vec? lo hi flags (fx+ i 1) w)))))
 
   ;; All row senses must be valid before equality expansion.
-  (def- senses? ((s i32-vec) (i i64)) -> bool
-    (or (fx= i (len s)) (and (fx>= (at s i) -1) (fx<= (at s i) 1) (senses? s (fx+ i 1)))))
+  (def- senses? ((s i32-vec) (i i64) (h i64)) -> bool
+    (or (fx>= i h) (and (fx>= (at s i) -1) (fx<= (at s i) 1) (senses? s (fx+ i 1) h))))
 
   ;; Validates the model's shapes, scalar domains, and every lane read by public solvers.
   (def (model-valid? a) ((m a)) -> bool
@@ -106,7 +107,8 @@
              ((s i32-vec) (slot m 4)) ((lo (vec (? f64))) (slot m 5)) ((hi (vec (? f64))) (slot m 6))
              ((flags u8-vec) (slot m 7)) (w (len c)) (h (len b)))
         (and (= (* w h) (len a)) (fx= (len s) h) (fx= (len lo) w) (fx= (len hi) w) (fx= (len flags) w)
-             (n/finite-vector? a) (n/finite-vector? b) (n/finite-vector? c) (senses? s 0) (bounds? lo hi flags 0)))))
+             (n/finite-vector? a) (n/finite-vector? b) (n/finite-vector? c)
+             (senses? s 0 h) (bounds-vec? lo hi flags 0 w)))))
 
   ;; Makes a checked model without turning a contradictory interval into a format error.
   (def milp-model ((a f64-vec) (b f64-vec) (c f64-vec) (s i32-vec)
@@ -116,21 +118,22 @@
 
   ;; Counts exact expanded rows, before any allocation of the dense standard form.
   (def- expanded-rows ((s i32-vec) (i i64) (h i64)) -> i64
-    (if (fx= i (len s)) h (expanded-rows s (fx+ i 1) (fx+ h (if (fx= (at s i) 0) 2 1)))))
+    (if (fx>= i (len s)) h (expanded-rows s (fx+ i 1) (fx+ h (if (fx= (at s i) 0) 2 1)))))
 
-  ;; Large shifts are represented by explicit faces and two nonnegative columns.
-  (def- split? ((l (? f64)) (u (? f64))) -> bool
-    (or (and (null l) (null u)) (and (not (null l)) (f64> (abs-f l) 1e150))
-        (and (not (null u)) (f64> (abs-f u) 1e150))))
+  ;; Inline check for large shifts requiring two nonnegative columns without boxed-union helper call overhead.
+  (defmacro split-m (l u)
+    `(let ((sl# ,l) (su# ,u))
+       (or (and (null sl#) (null su#)) (and (not (null sl#)) (f64> (abs-f sl#) 1e150))
+           (and (not (null su#)) (f64> (abs-f su#) 1e150)))))
 
   ;; Records the dimensions and detects a contradictory box without building a tableau.
   (def- dimensions ((lo (vec (? f64))) (hi (vec (? f64))) (j i64) (p i64) (m i64)) -> (values i64 i64 bool)
-    (if (fx= j (len lo)) (values p m t)
+    (if (fx>= j (len lo)) (values p m t)
       (let ((l (at lo j)) (u (at hi j)))
         (cond
           ((and (not (null l)) (not (null u)) (f64> l u)) (values p m nil))
-          ((split? l u) (dimensions lo hi (fx+ j 1) (fx+ p 1)
-                         (fx+ m (fx+ (if (null l) 0 1) (if (null u) 0 1)))))
+          ((split-m l u) (dimensions lo hi (fx+ j 1) (fx+ p 1)
+                           (fx+ m (fx+ (if (null l) 0 1) (if (null u) 0 1)))))
           (t (dimensions lo hi (fx+ j 1) p (fx+ m (if (or (null l) (null u)) 0 1))))))))
 
   ;; Original coordinates are offset + sign * z_j - z_mirror.
@@ -139,10 +142,10 @@
   ;; Produces one indexed transform, assigning free-variable mirrors after all primary columns.
   (def- transform ((lo (vec (? f64))) (hi (vec (? f64))) (j i64) (k i64)
                   (x !f64-vec) (s !f64-vec) (r !i32-vec)) -> Transform
-    (if (fx= j (len lo)) (make-transform x s r)
+    (if (fx>= j (len lo)) (make-transform x s r)
       (let ((l (at lo j)) (u (at hi j)))
         (cond
-          ((split? l u) (transform lo hi (fx+ j 1) (fx+ k 1) x s (put r j k)))
+          ((split-m l u) (transform lo hi (fx+ j 1) (fx+ k 1) x s (put r j k)))
           ((not (null l)) (transform lo hi (fx+ j 1) k (put x j (narrow l)) s r))
           (t (transform lo hi (fx+ j 1) k (put x j (narrow u)) (put s j -1.0) r))))))
 
@@ -157,18 +160,25 @@
   ;; Exact powers of two preserve ordinary rows and keep extreme homogeneous rows numerically visible.
   (def- denominator ((size f64)) -> f64 (n/scale2 1.0 (scale-exponent size)))
 
-  ;; Measures the source row in its own units, including RHS to avoid overflow on redundant rows.
+  ;; Measures the source row in its own units, including RHS to avoid overflow on redundant rows (#505 BCE).
   (def- row-norm ((a f64-vec) (k i64) (end i64) (v f64)) -> f64
-    (if (fx>= k end) v (row-norm a (fx+ k 1) end (max-f v (abs-f (f64-vec-ref a k))))))
+    (if (fx>= k end) v
+      (let ((x (f64-vec-ref a k)))
+        (if (f64= x 0.0) (row-norm a (fx+ k 1) end v)
+          (row-norm a (fx+ k 1) end (max-f v (abs-f x)))))))
 
-  ;; Substitutes the linear part of the coordinate transform into one row.
-  (def- transform-row ((a f64-vec) (tr Transform) (out !f64-vec) (base i64) (off i64) (j i64)
+  ;; Substitutes the linear part of the coordinate transform into one zero-initialized row, skipping exact zeros.
+  (def- transform-row ((a f64-vec) (tr Transform) (out !f64-vec) (base i64) (off i64) (j i64) (w i64)
                       (dir f64) (d f64)) -> !f64-vec
-    (if (fx= j (len (transform-offset tr))) out
-      (let* ((raw (f64-vec-ref a (fx+ base j))) (q (f64/ raw d))
-             (v (if (f64= (f64* q d) raw) (f64* dir q) (f64 "nan"))) (k (at (transform-mirror tr) j))
-             ((out !f64-vec) (put out (fx+ off j) (f64* v (f64-vec-ref (transform-sign tr) j)))))
-        (transform-row a tr (if (fx< k 0) out (put out (fx+ off k) (f64- 0.0 v))) base off (fx+ j 1) dir d))))
+    (if (fx>= j w) out
+      (let ((raw (f64-vec-ref a (fx+ base j))))
+        (if (f64= raw 0.0)
+          (transform-row a tr out base off (fx+ j 1) w dir d)
+          (let* ((q (f64/ raw d))
+                 (v (if (f64= (f64* q d) raw) (f64* dir q) (f64 "nan"))) (k (i32-vec-ref (transform-mirror tr) j))
+                 ((out1 !f64-vec) (f64-vec-set out (fx+ off j) (f64* v (f64-vec-ref (transform-sign tr) j)))))
+            (transform-row a tr (if (fx< k 0) out1 (f64-vec-set out1 (fx+ off k) (f64- 0.0 v)))
+              base off (fx+ j 1) w dir d))))))
 
   ;; The row index and signed power-of-two divisor map normalized inequality prices back to source senses.
   ;; Storing the divisor rather than its reciprocal keeps subnormal row scales finite.
@@ -178,7 +188,7 @@
   (def- constraints ((m MilpModel) (tr Transform) (p i64) (i i64) (r i64) (flipped bool)
                      (a !f64-vec) (b !f64-vec) (orig !i32-vec) (factor !f64-vec)) -> Rows
     (let* (((aa f64-vec) (at m 1)) ((bb f64-vec) (at m 2)) ((sense i32-vec) (at m 4)))
-      (if (fx= i (len bb))
+      (if (fx>= i (len bb))
         (faces (at m 5) (at m 6) tr p r 0 nil a b orig factor)
         (let* ((w (len (transform-offset tr))) (start (fx* i w)) (bi (f64-vec-ref bb i)) (s (at sense i))
                (dir (if (or flipped (fx= s 1)) -1.0 1.0))
@@ -186,7 +196,7 @@
                (again (and (fx= s 0) (not flipped)))
                (rhs (ex/outward-rhs aa (transform-offset tr) start bi (f64< dir 0.0) e)))
           (constraints m tr p (if again i (fx+ i 1)) (fx+ r 1) again
-            (transform-row aa tr a start (fx* r p) 0 dir dn) (put b r (if (null rhs) (f64 "nan") (narrow rhs)))
+            (transform-row aa tr a start (fx* r p) 0 w dir dn) (put b r (if (null rhs) (f64 "nan") (narrow rhs)))
             (put orig r i) (put factor r (f64* dir dn)))))))
 
   ;; Encodes a finite face as a singleton cap or a difference of split coordinates.
@@ -299,31 +309,60 @@
         (if (and (not (null v)) (n/finite-vector? v)) (res/Ok v) (res/Err "milp: invalid dual map")))
       (res/Err "milp: invalid dual dimensions")))
 
-  ;; Computes one raw reduced cost in the minimization convention.
-  (def- reduced-one ((a f64-vec) (y f64-vec) (w i64) (j i64) (i i64) (v f64)) -> f64
-    (if (fx= i (len y)) v
-      (reduced-one a y w j (fx+ i 1) (f64- v (f64* (f64-vec-ref y i) (f64-vec-ref a (fx+ (fx* i w) j)))))))
+  ;; Row-major unit-stride subtraction out[j] -= yi * a[off + j] for j in [0..w) (#505 multi-affine loop-BCE).
+  (def- sub-rc-row ((a f64-vec) (out !f64-vec) (off i64) (j i64) (w i64) (yi f64)) -> !f64-vec
+    (if (fx>= j w) out
+      (let ((aij (f64-vec-ref a (fx+ off j))))
+        (if (f64= aij 0.0)
+          (sub-rc-row a out off (fx+ j 1) w yi)
+          (sub-rc-row a (f64-vec-set out j (f64- (f64-vec-ref out j) (f64* yi aij))) off (fx+ j 1) w yi)))))
 
-  ;; Stays in packed storage while computing every reduced cost.
-  (def- all-reduced ((a f64-vec) (c f64-vec) (y f64-vec) (out !f64-vec) (j i64)) -> !f64-vec
-    (if (fx= j (len c)) out
-      (all-reduced a c y (put out j (reduced-one a y (len c) j 0 (f64-vec-ref c j))) (fx+ j 1))))
+  ;; Row-major reduced-cost accumulation c - A'y in exact i=0..m-1 order, skipping zero prices y[i] == 0.0.
+  (def- all-reduced-rows ((a f64-vec) (y f64-vec) (out !f64-vec) (w i64) (m i64) (i i64)) -> !f64-vec
+    (if (fx>= i m) out
+      (let ((yi (f64-vec-ref y i)))
+        (if (f64= yi 0.0)
+          (all-reduced-rows a y out w m (fx+ i 1))
+          (all-reduced-rows a y (sub-rc-row a out (fx* i w) 0 w yi) w m (fx+ i 1))))))
 
-  ;; Computes c - A' y and rejects shape mismatches and overflowing arithmetic.
+  ;; Fallback column-major reduced cost when inputs may contain non-finite entries.
+  (def- reduced-one ((a f64-vec) (y f64-vec) (w i64) (j i64) (i i64) (m i64) (v f64)) -> f64
+    (if (fx>= i m) v
+      (reduced-one a y w j (fx+ i 1) m (f64- v (f64* (f64-vec-ref y i) (f64-vec-ref a (fx+ (fx* i w) j)))))))
+
+  ;; Fallback column-major reduced-cost vector builder for non-finite inputs.
+  (def- all-reduced-slow ((a f64-vec) (c f64-vec) (y f64-vec) (out !f64-vec) (w i64) (m i64) (j i64)) -> !f64-vec
+    (if (fx>= j w) out
+      (all-reduced-slow a c y (f64-vec-set out j (reduced-one a y w j 0 m (f64-vec-ref c j))) w m (fx+ j 1))))
+
+  ;; Internal reduced-costs on already-validated finite (a, c, y), avoiding redundant full-matrix sum checks.
+  (def- reduced-costs-fin ((a f64-vec) (c f64-vec) (y f64-vec)) -> (res/Result f64-vec str)
+    (let* ((w (len c)) (m (len y))
+           (r (all-reduced-rows a y (copy-f64-n c (f64-vec-make w 0.0) 0 w 0) w m 0)))
+      (if (n/finite-vector? r) (res/Ok r) (res/Err "milp: reduced cost overflow"))))
+
+  ;; Computes c - A' y in row-major order over nonzero prices when inputs are finite; rejects shape/overflow errors.
   (def reduced-costs ((a f64-vec) (c f64-vec) (y f64-vec)) -> (res/Result f64-vec str)
-    (if (= (* (len c) (len y)) (len a))
-      (let ((r (all-reduced a c y (f64-vec-make (len c) 0.0) 0)))
-        (if (n/finite-vector? r) (res/Ok r) (res/Err "milp: reduced cost overflow")))
-      (res/Err "milp: invalid reduced cost dimensions")))
+    (let ((w (len c)) (m (len y)))
+      (if (= (* w m) (len a))
+        (let ((r (if (and (finite-f? (f64-vec-sum a)) (finite-f? (f64-vec-sum y)) (finite-f? (f64-vec-sum c)))
+                   (all-reduced-rows a y (copy-f64-n c (f64-vec-make w 0.0) 0 w 0) w m 0)
+                   (all-reduced-slow a c y (f64-vec-make w 0.0) w m 0))))
+          (if (n/finite-vector? r) (res/Ok r) (res/Err "milp: reduced cost overflow")))
+        (res/Err "milp: invalid reduced cost dimensions"))))
 
   ;; Standard-form rays cannot ever reduce a nonnegative coordinate.
   (def- nonnegative? ((x f64-vec) (i i64)) -> bool
     (or (fx= i (len x)) (and (not (f64< (f64-vec-ref x i) 0.0)) (nonnegative? x (fx+ i 1)))))
 
+  ;; Early-exit check whether all entries in a[k..end) are exact zero (stops at first nonzero instead of full row-norm).
+  (def- row-zero? ((a f64-vec) (k i64) (end i64)) -> bool
+    (or (fx>= k end) (and (f64= (f64-vec-ref a k) 0.0) (row-zero? a (fx+ k 1) end))))
+
   ;; Handles trivial contradictions exactly, rather than comparing a zero row to a simplex tolerance.
   (def- impossible-row? ((a f64-vec) (b f64-vec) (w i64) (i i64)) -> bool
     (and (fx< i (len b))
-      (or (and (f64< (f64-vec-ref b i) 0.0) (f64= (row-norm a (fx* i w) (fx* (fx+ i 1) w) 0.0) 0.0))
+      (or (and (f64< (f64-vec-ref b i) 0.0) (row-zero? a (fx* i w) (fx* (fx+ i 1) w)))
           (impossible-row? a b w (fx+ i 1)))))
 
   ;; Separates proof of a lower bound from the accepted primal-dual gap.
@@ -339,7 +378,7 @@
               (refined (if (and (not (null fast)) (gap-certified? v fast)) fast (t0/refined-bound a b c y next)))
               (d (if (and (not (null refined)) (gap-certified? v refined)) refined (t0/basis-bound a b c next))))
          (if (and (finite-f? v) (not (null d)) (gap-certified? v d))
-           (match (reduced-costs a c y)
+           (match (reduced-costs-fin a c y)
              ((res/Err e) (res/Err e))
              ((res/Ok r) (res/Ok (LpOptimal x v y r (min-f v d) next))))
            (res/Err "milp: failed exact primal-dual bound check"))))
@@ -363,23 +402,28 @@
            ((not (and (= (* m p) (len a)) (<= cells (at caps 0)) (<= cells 16000000)
                       (n/finite-vector? a) (n/finite-vector? b) (n/finite-vector? c))) (res/Err "milp: invalid standard form or workspace"))
            ((impossible-row? a b p 0) (res/Ok (LpInfeasible)))
-           (t (let* ((dc (denominator (row-norm c 0 p 0.0))) (neg (scale-divided c dc 0 (f64-vec-make p 0.0)))
+           (t (let* ((dc (denominator (row-norm c 0 p 0.0))) (neg (scale-divided c dc 0 p (f64-vec-make p 0.0)))
                      (warm (certify-standard a b c dc (t0/solve-detailed a b neg (at caps 2) hint))))
                 (if (or (null hint) (res/ok-p warm)) warm
                   (certify-standard a b c dc (t0/solve-detailed a b neg (at caps 2) nil))))))))))
 
-  ;; Divides per lane rather than forming a potentially infinite reciprocal.
-  (def- scale-divided ((c f64-vec) (d f64) (i i64) (out !f64-vec)) -> !f64-vec
-    (if (fx= i (len c)) out (scale-divided c d (fx+ i 1) (put out i (f64/ (f64- 0.0 (f64-vec-ref c i)) d)))))
+  ;; Divides per lane rather than forming a potentially infinite reciprocal (#505 BCE).
+  (def- scale-divided ((c f64-vec) (d f64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= i n) out (scale-divided c d (fx+ i 1) n (f64-vec-set out i (f64/ (f64- 0.0 (f64-vec-ref c i)) d)))))
 
-  ;; Copies one packed segment into an already sized row-major allocation.
-  (def- copy-f64 ((src f64-vec) (out !f64-vec) (i i64) (base i64)) -> !f64-vec
-    (if (fx= i (len src)) out
-      (copy-f64 src (put out (fx+ base i) (f64-vec-ref src i)) (fx+ i 1) base)))
+  ;; Bare-index unit-stride prefix copy out[i] = src[i] for i in [0..n) (#505 BCE).
+  (def- copy-prefix ((src f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out (copy-prefix src (f64-vec-set out i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; Copies n lanes from src into out[base..base+n) (#505 multi-affine loop-BCE with fx>= exit).
+  (def- copy-f64-n ((src f64-vec) (out !f64-vec) (i i64) (n i64) (base i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (copy-f64-n src (f64-vec-set out (fx+ base i) (f64-vec-ref src i)) (fx+ i 1) n base)))
 
   ;; The append caller checks the combined length before either copy.
   (def- concat-f64 ((a f64-vec) (b f64-vec)) -> f64-vec
-    (copy-f64 b (copy-f64 a (f64-vec-make (fx+ (len a) (len b)) 0.0) 0 0) 0 (len a)))
+    (let ((na (len a)) (nb (len b)))
+      (copy-f64-n b (copy-prefix a (f64-vec-make (fx+ na nb) 0.0) 0 na) 0 nb na)))
 
   ;; Preserves checked packed storage when adding one row to a standard form.
   (def (append-inequality l) ((a f64-vec) (b f64-vec) (row f64-vec) (rhs f64) (limits l))
@@ -393,41 +437,46 @@
            (res/Ok (cons (concat-f64 a row) (concat-f64 b (f64-vec-make 1 rhs))))
            (res/Err "milp: appended row exceeds workspace or is invalid"))))))
 
-  ;; Checks coordinate finiteness, integer range, optional box faces, and exact integer lanes.
-  (def- point-box? ((m MilpModel) (x f64-vec) (integer bool) (j i64)) -> bool
-    (or (fx= j (len x))
-      (let* (((lo (vec (? f64))) (at m 5)) ((hi (vec (? f64))) (at m 6)) ((f u8-vec) (at m 7))
-             (l (at lo j)) (u (at hi j)) (v (f64-vec-ref x j)) (exact (and integer (fx= (at f j) 1)))
+  ;; Checks coordinate finiteness, integer range, optional box faces, and exact integer lanes without per-lane calls.
+  (def- point-box? ((lo (vec (? f64))) (hi (vec (? f64))) (f u8-vec) (x f64-vec) (integer bool) (j i64) (w i64)) -> bool
+    (or (fx>= j w)
+      (let* ((l (at lo j)) (u (at hi j)) (v (f64-vec-ref x j)) (exact (and integer (fx= (at f j) 1)))
              (tol (if exact 0.0 1e-7)))
-        (and (finite-f? v) (or (not exact) (and (within-integer? v) (f64= v (floor-m v))))
+        (and (finite-f? v) (or (not exact) (and (within-int-m v) (f64= v (floor-m v))))
              (or (null l) (not (f64> (f64- l v) tol))) (or (null u) (not (f64> (f64- v u) tol)))
-             (point-box? m x integer (fx+ j 1))))))
+             (point-box? lo hi f x integer (fx+ j 1) w)))))
 
-  ;; Recognizes exact lattice rows without granting large cancellation tolerances to integer models. A zero lane keeps
-  ;; both flags, and the scan stops once both are false.
-  (def- row-kind ((a f64-vec) (f u8-vec) (off i64) (j i64) (discrete bool) (lattice bool)) -> (values bool bool)
-    (if (or (fx>= j (len f)) (not (or discrete lattice))) (values discrete lattice)
+  ;; Classifies a row for integer-model tolerance without heap boxing: 2 = discrete lattice, 1 = discrete, 0 = mixed.
+  (def- row-kind-code ((a f64-vec) (f u8-vec) (off i64) (j i64) (w i64) (code i64)) -> i64
+    (if (or (fx>= j w) (fx= code 0))
+      code
       (let ((x (f64-vec-ref a (fx+ off j))))
-        (if (f64= x 0.0) (row-kind a f off (fx+ j 1) discrete lattice)
-          (row-kind a f off (fx+ j 1) (and discrete (fx= (at f j) 1)) (and lattice (f64= x (floor-m x))))))))
+        (cond
+          ((f64= x 0.0) (row-kind-code a f off (fx+ j 1) w code))
+          ((fx= (at f j) 0) 0)
+          (t
+           (row-kind-code a f off (fx+ j 1) w (if (and (fx= code 2) (f64= x (floor-m x))) 2 1)))))))
 
-  ;; Uses the same scaled residual as the tableau on mixed rows; exact lattice rows get no slack.
+  ;; Uses the same scaled residual as the tableau on mixed rows; skips row-norm completely on exact lattice rows (tol=0.0).
   (def- check-rows ((m MilpModel) (x f64-vec) (integer bool) (i i64)) -> bool
     (let* (((b f64-vec) (at m 2)) ((a f64-vec) (at m 1)) ((s i32-vec) (at m 4)) ((f u8-vec) (at m 7)))
-      (or (fx= i (len b))
+      (or (fx>= i (len b))
         (let* ((w (len x)) (off (fx* i w)) (bi (f64-vec-ref b i))
-               (mag (row-norm a off (fx+ off w) (abs-f bi))) (den (denominator mag)))
-          (bind ((discrete bool) (lattice bool)) (row-kind a f off 0 integer t)
-            (let ((tol (cond ((and discrete lattice) 0.0)
-                         (discrete (f64* 8e-16 (max-f den mag)))
-                         (t (f64* 1e-9 den)))))
-              (and (ex/row-within? a x off bi (at s i) tol) (check-rows m x integer (fx+ i 1)))))))))
+               (kind (if integer (row-kind-code a f off 0 w 2) 0))
+               (tol (if (fx= kind 2) 0.0
+                      (let* ((mag (row-norm a off (fx+ off w) (abs-f bi))) (den (denominator mag)))
+                        (if (fx= kind 1) (f64* 8e-16 (max-f den mag)) (f64* 1e-9 den))))))
+          (and (ex/row-within? a x off bi (at s i) tol) (check-rows m x integer (fx+ i 1)))))))
+
+  ;; Internal feasibility check on an already-validated MilpModel, avoiding redundant model-valid? scans.
+  (def- primal-feasible-checked? ((m MilpModel) (x f64-vec) (integer bool)) -> bool
+    (and (fx= (len x) (len (at m 3)))
+         (point-box? (at m 5) (at m 6) (at m 7) x integer 0 (len x))
+         (check-rows m x integer 0)))
 
   ;; Independently checks returned LP points and snapped integer incumbents.
   (def (primal-feasible? raw) ((model raw) (x f64-vec) (integer bool)) -> bool
-    (and (model-valid? model)
-      (let (((m MilpModel) (narrow model)))
-        (and (fx= (len x) (len (at m 3))) (point-box? m x integer 0) (check-rows m x integer 0)))))
+    (and (model-valid? model) (primal-feasible-checked? (narrow model) x integer)))
 
   ;; The original-space gap test: a finite objective and bound within 1e-9 * max(1, |obj|).
   (def- original-gap? ((obj f64) (bound f64)) -> bool
@@ -461,9 +510,9 @@
             ((res/Err e) (res/Err e))
             ((res/Ok dual)
              (let* ((obj (ex/dot-upper (at m 3) x))
-                    (bound (if (primal-feasible? m x nil) (original-bound obj (ex/dot-lower (at m 3) o) d a b c y hint) nil)))
+                    (bound (if (primal-feasible-checked? m x nil) (original-bound obj (ex/dot-lower (at m 3) o) d a b c y hint) nil)))
                (if (null bound) (res/Err "milp: original LP certificate failed")
-                 (match (reduced-costs (at m 1) (at m 3) dual)
+                 (match (reduced-costs-fin (at m 1) (at m 3) dual)
                    ((res/Err e) (res/Err e))
                    ((res/Ok rc) (res/Ok (LpOptimal x obj dual rc (min-f obj (f64 bound)) hint)))))))))))
       ((LpUnbounded z d)
@@ -474,7 +523,7 @@
             ((res/Err e) (res/Err e))
             ((res/Ok ray)
              (let ((proved (ex/recession-ray (at m 1) (at m 2) (at m 3) (at m 4) ray)))
-               (if (and (primal-feasible? m x nil) (not (null proved)))
+               (if (and (primal-feasible-checked? m x nil) (not (null proved)))
                  (res/Ok (LpUnbounded x proved))
                  (res/Err "milp: invalid unbounded base point"))))))))))
 

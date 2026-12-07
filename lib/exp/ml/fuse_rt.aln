@@ -17,6 +17,7 @@
   (import exp.ml.exec_rt :as xrt)
   (import exp.ml.exec_wire :as ew)
   (import exp.ml.graph :as gr)
+  (import exp.ml.bf16_lower :as bl)
   (import exp.ml.fuse :as fu)
   (import exp.ml.gpu_ir :as ir)
   (import exp.ml.cuda_ops :as cops)
@@ -172,7 +173,7 @@
       (let* ((step (car steps))
              (op (if (eq (fu/fusedstep-kind step) 'rt-op) (gr/mlnode-op (fu/fusedstep-rt-node step)) 'none)))
         (cuda-preload-steps (cdr steps)
-                            (if (or (cr/cuda-recsys-wire-op-p op) (eq op 'cuda-gemm-epi) (cfb/topk-op-p op))
+                            (if (or (cr/cuda-recsys-wire-op-p op) (eq op 'cuda-gemm-epi) (cfb/topk-op-p op) (bl/half-native-step-p step))
                               acc (cons step acc))))))
 
   ;; Synthesizes, verifies, and preloads kernels for CUDA and CPU graphs outside the native subset.
@@ -193,8 +194,9 @@
                (sk-base (put (put (put (map) "__plan:node-map" node-map)
                                   "__plan:in-nodes" (car io-pair))
                              "__plan:const-nodes" (cdr io-pair)))
+               (tskip (if is-cuda (bl/half-fold-skips nodes node-map (gr/mlgraph-output-idxs g)) (map)))
                (sk-cuda (if is-cuda
-                          (put (put sk-base "__cuda:has-cublas" has-cublas) "__cuda:arch" cuda-arch)
+                          (put (put (put sk-base "__cuda:has-cublas" has-cublas) "__cuda:arch" cuda-arch) "__cuda:tskip" tskip)
                           sk-base))
                (sk0 (if (null tbe) sk-cuda (put sk-cuda "__tbe:update" tbe)))
                (rp (preload-kernels-loop! sess (if is-cuda (cuda-preload-steps steps nil) steps)
@@ -211,7 +213,7 @@
                 ro
                 (let* ((opair (cdr ro))
                        (sk-owned (put (car opair) "__runtime:session-dir" (rt/rtsession-dir sess)))
-                       (final-sk (attach-daemon-plan! sess plan sk-owned is-cuda))
+                       (final-sk (if (bl/half-views-folded-p nodes tskip) (attach-daemon-plan! sess plan sk-owned is-cuda) sk-owned))
                        (final-kids (reverse (cdr opair))))
                   (if (and (not (null tbe)) (not (has final-sk "__plan:id")))
                     (cons 'err (get-or final-sk "__plan:error" "ml-compile-fast-tbe!: failed to attach a daemon plan"))
@@ -1365,6 +1367,27 @@
       (t
        (emit-rt-line (rt-op-wire-line op dt shape numel attrs ins in-refs) st))))
 
+  ;; CR9-W1: widens the 16-bit inputs of an elementwise op or reduction (autograd gradient sums) to f32 with CAST.
+  (def- widen-refs ((ins (list gr/MlNode)) (refs (list str)) (st ExecState) (acc (list str))) -> (pair (list str) ExecState)
+    (cond
+      ((null ins) (cons (reverse acc) st))
+      ((bl/half-dt-p (gr/mlnode-dtype (car ins)))
+       (let ((e (emit-op st (bl/cast-native-line 'f32 (car refs))))) (widen-refs (cdr ins) (cdr refs) (cdr e) (cons (car e) acc))))
+      (t (widen-refs (cdr ins) (cdr refs) st (cons (car refs) acc)))))
+
+  ;; CR9-W1: runs a 16-bit elementwise op or reduction as its f32 kernel on widened inputs, rounding a 16-bit result back.
+  (def- cuda-half-wide! ((sess rt/RtSession) (nd gr/MlNode) (op sym) (ins (list gr/MlNode)) (in-refs (list str))
+                         (attrs any) (numel i64) (st ExecState)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((w (widen-refs ins in-refs st nil))
+           (dt (gr/mlnode-dtype nd))
+           (r (cond
+                ((rt-unary-op-p op) (cuda-emit-unary! sess op 'f32 (car (car w)) numel (cdr w)))
+                ((or (eq op 'sum) (eq op 'reduce-max)) (cuda-lower-reduce! sess op 'f32 ins (car w) attrs (cdr w)))
+                (t (cuda-emit-binary! sess op 'f32 (bl/wide-dt dt) (car (car w)) (car (cdr (car w))) numel (cdr w))))))
+      (if (or (eq (car r) 'err) (not (bl/half-dt-p dt)))
+        r
+        (cons 'ok (emit-op (cdr (cdr r)) (bl/cast-native-line dt (car (cdr r))))))))
+
   ;; Lowers a single unfused 'rt-op MlNode on --backend cuda into 100% VRAM batch ops.
   (def- lower-rt-op-node-cuda! ((sess rt/RtSession)
                                 (nd gr/MlNode)
@@ -1374,13 +1397,20 @@
       ((eq op 'fill) (emit-rt-line (rt-wire-fill-line dt numel attrs) st))
       ((eq op 'arange) (cuda-emit-arange! sess dt (car attrs) st))
       ((or (eq op 'contiguous) (eq op 'reshape)) (cons 'ok (cons (car in-refs) st)))
+      ((bl/half-folded-p nd (execstate-kcache st)) (cons 'ok (cons (car in-refs) st)))
+      ((and (rt-view-op-p op) (bl/half-dt-p dt)) (emit-rt-line (bl/half-view-line op (car ins) attrs (car in-refs)) st))
       ((rt-view-op-p op) (cuda-lower-view! sess op dt ins in-refs attrs st))
+      ((and (bl/half-dt-p (bl/half-src-dt op ins)) (or (rt-unary-op-p op) (rt-binary-op-p op) (eq op 'sum) (eq op 'reduce-max)))
+       (cuda-half-wide! sess nd op ins in-refs attrs numel st))
       ((rt-unary-op-p op) (cuda-emit-unary! sess op dt (car in-refs) numel st))
+      ((bl/native-cast-node-p nd ins) (cons 'ok (emit-op st (bl/cast-native-line dt (car in-refs)))))
       ((eq op 'cast) (cuda-emit-cast! sess (gr/mlnode-dtype (car ins)) dt (car in-refs) numel st))
       ((rt-binary-op-p op)
        (cuda-emit-binary! sess op (gr/mlnode-dtype (car ins)) dt (car in-refs) (car (cdr in-refs)) numel st))
       ((eq op 'where)
        (cuda-emit-where! sess dt (car in-refs) (car (cdr in-refs)) (car (cdr (cdr in-refs))) numel st))
+      ((and (or (eq op 'matmul) (eq op 'bmm)) (bl/half-dt-p dt))
+       (emit-rt-line (bl/half-matmul-line ins in-refs (execstate-has-cublas st) (execstate-kcache st)) st))
       ((or (eq op 'matmul) (eq op 'bmm)) (cuda-lower-matmul! sess dt ins in-refs st))
       ((or (eq op 'sum) (eq op 'reduce-max)) (cuda-lower-reduce! sess op dt ins in-refs attrs st))
       ((eq op 'gather) (cuda-lower-gather! sess dt ins in-refs st))

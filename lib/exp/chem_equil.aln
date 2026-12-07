@@ -1,0 +1,388 @@
+;;; NASA-7 ideal-gas thermochemistry, constant-T/P equilibrium and aqueous acid speciation.
+(module exp.chem_equil
+  (import result :as r)
+  (import macros)
+  (import exp.chem_stoich :as c)
+  (import exp.ml.math_pure :as m)
+  (import exp.stiff_core :as lin)
+  (import exp.rational :as q)
+  (import exp.rational_mat :as rm)
+  (export chem-nasa7-eval chem-gibbs-equil chem-aqueous-ph chem-aqueous-log-gamma)
+
+  ;; Ordered finiteness test without a platform-specific NaN payload.
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Inline packed reads in deterministic scalar reductions.
+  (defmacro lane (v i) `(f64-vec-ref ,v ,i))
+
+  ;; Magnitude is sufficient for scaled residuals and line searches.
+  (def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) (f64- x 0.0)))
+
+  ;; Validate numeric payloads before applying any polynomial or logarithm.
+  (def- finite? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v)) (and (fin? (lane v i)) (finite? v (fx+ i 1)))))
+
+  ;; NASA-7 returns (Cp, H, S, G, G/RT) in molar SI units for the supplied temperature range's coefficients.
+  (def chem-nasa7-eval ((a f64-vec) (temp f64)) -> (r/Result (tuple f64 f64 f64 f64 f64) str)
+    (if (not (and (fx= (len a) 7) (finite? a 0) (fin? temp) (f64> temp 0.0))) (r/Err "chem: invalid NASA-7 state")
+      (let* ((r0 8.31446261815324) (rt (f64* r0 temp))
+             (a0 (lane a 0)) (a1 (lane a 1)) (a2 (lane a 2)) (a3 (lane a 3)) (a4 (lane a 4))
+             (cp (f64* r0 (f64+ a0 (f64* temp (f64+ a1 (f64* temp (f64+ a2 (f64* temp (f64+ a3 (f64* temp a4))))))))))
+             (h (f64* r0 (f64+ (lane a 5) (f64* temp (f64+ a0
+                   (f64* temp (f64+ (f64/ a1 2.0) (f64* temp (f64+ (f64/ a2 3.0)
+                     (f64* temp (f64+ (f64/ a3 4.0) (f64* temp (f64/ a4 5.0)))))))))))))
+             (s (f64* r0 (f64+ (f64+ (lane a 6) (f64* a0 (m/log temp)))
+                   (f64* temp (f64+ a1 (f64* temp (f64+ (f64/ a2 2.0)
+                     (f64* temp (f64+ (f64/ a3 3.0) (f64* temp (f64/ a4 4.0)))))))))))
+             (g (f64- h (f64* temp s))) (grt (f64/ g rt)))
+        (if (and (fin? cp) (fin? h) (fin? s) (fin? g) (fin? grt) (fin? rt))
+          (let (((values0 (tuple f64 f64 f64 f64 f64)) (vec cp h s g grt))) (r/Ok values0)) (r/Err "chem: NASA-7 result outside binary64")))))
+
+  ;; Internal scaled gas problem. A is a nonnegative integer element-by-species matrix.
+  (struct Gas (a i64-vec) (g f64-vec) (budget f64-vec) (logp f64) (n i64) (k i64))
+
+  ;; Net energy and mass constraints use local reductions with identical order on both targets.
+  (def- sum ((v f64-vec) (i i64) (acc f64)) -> f64
+    (if (fx= i (len v)) acc (sum v (fx+ i 1) (f64+ acc (lane v i)))))
+
+  ;; Infinity-norm residual with explicit nonfinite rejection by the caller.
+  (def- maxabs ((v f64-vec) (i i64) (acc f64)) -> f64
+    (if (fx= i (len v)) acc
+      (let ((x (absf (lane v i)))) (maxabs v (fx+ i 1) (if (f64> x acc) x acc)))))
+
+  ;; Reject negative amounts and bound the input dynamic range before scaling.
+  (def- feed? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v)) (and (fin? (lane v i)) (not (f64< (lane v i) 0.0)) (feed? v (fx+ i 1)))))
+
+  ;; Each included species must carry at least one element.
+  (def- column? ((a i64-vec) (n i64) (j i64) (sum0 i64)) -> bool
+    (if (fx>= j (len a)) (fx> sum0 0)
+      (let ((v (i64-vec-ref a j)))
+        (and (fx>= v 0) (fx<= v 1000000) (column? a n (fx+ j n) (fx+ sum0 v))))))
+
+  ;; Check all columns before calculating elemental budgets.
+  (def- columns? ((a i64-vec) (n i64) (j i64)) -> bool
+    (or (fx= j n) (and (column? a n j 0) (columns? a n (fx+ j 1)))))
+
+  ;; Native vector lanes can be full-width; check them before entering the fixnum kernel.
+  (def- atoms? ((a i64-vec) (i i64)) -> bool
+    (or (fx= i (len a)) (let ((x (i64-vec-ref a i)))
+      (and (fixnump x) (fx>= x 0) (fx<= x 1000000) (atoms? a (fx+ i 1))))))
+
+  ;; One row of A times a composition; used for budgets and the Newton residual.
+  (def- amount ((a i64-vec) (v f64-vec) (o i64) (n i64) (j i64) (acc f64)) -> f64
+    (if (fx= j n) acc (amount a v o n (fx+ j 1)
+      (f64+ acc (f64* (f64 (i64-vec-ref a (fx+ o j))) (lane v j))))))
+
+  ;; Freeze the exact conserved quantities of the normalized feed up to floating-point rounding.
+  (def- budgets ((a i64-vec) (v f64-vec) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (budgets a v n (fx+ i 1) (f64-vec-set out i (amount a v (fx* i n) n 0 0.0)))))
+
+  ;; A zero budget requires explicit face reduction; reject such input instead of adding artificial atoms.
+  (def- budgets? ((b f64-vec) (i i64)) -> bool
+    (or (fx= i (len b)) (and (f64> (lane b i) 1.0e-250) (budgets? b (fx+ i 1)))))
+
+  ;; Avoid overflow when normalizing a tiny but representable initial mixture.
+  (def- scale-by ((v f64-vec) (s f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (scale-by v s (fx+ i 1) (f64-vec-set out i (f64/ (lane v i) s)))))
+
+  ;; Initialize log mole numbers in the interior even when products are initially absent.
+  (def- guess ((feed f64-vec) (floor f64) (i i64) (z !f64-vec)) -> f64-vec
+    (if (fx= i (len feed)) z
+      (let ((x (lane feed i)))
+        (guess feed floor (fx+ i 1) (f64-vec-set z i (m/log (if (f64> x floor) x floor)))))))
+
+  ;; Recover positive mole numbers from the first n log-space coordinates.
+  (def- moles ((z f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out (moles z (fx+ i 1) (f64-vec-set out i (m/exp (lane z i))))))
+
+  ;; Check that a trial Newton step admits an interior, representable composition.
+  (def- interior? ((z f64-vec) (n i64) (i i64)) -> bool
+    (or (fx= i n) (and (f64> (lane z i) -690.0) (f64< (lane z i) 30.0) (interior? z n (fx+ i 1)))))
+
+  ;; Species stationarity is mu/RT + A^T lambda = 0.
+  (def- potential ((p Gas) (z f64-vec) (j i64) (i i64) (acc f64)) -> f64
+    (if (fx= i (gas-k p)) acc
+      (let ((n (gas-n p)))
+        (potential p z j (fx+ i 1) (f64+ acc (f64* (lane z (fx+ n i)) (f64 (i64-vec-ref (gas-a p) (fx+ (fx* i n) j)))))))))
+
+  ;; Lift an already validated integer element row without introducing any floating-point roundoff.
+  (def- gauge-row ((a i64-vec) (i i64) (stop i64) (acc (list q/Rat))) -> (list q/Rat)
+    (if (fx= i stop) (reverse acc)
+      (gauge-row a (fx+ i 1) stop (cons (q/rat-from-int (i64-vec-ref a i)) acc))))
+
+  ;; Form the bounded input for exact row-space reduction only when a large gauge needs removal.
+  (def- gauge-rows ((a i64-vec) (n i64) (o i64) (acc (list (list q/Rat)))) -> (list (list q/Rat))
+    (if (fx= o (len a)) (reverse acc)
+      (gauge-rows a n (fx+ o n) (cons (gauge-row a o (fx+ o n) nil) acc))))
+
+  ;; The pivot lanes of G/RT are exact dyadic coefficients of the row-space component.
+  (def- gauge-pivots ((g f64-vec) (p (list i64)) (acc (list q/Rat))) -> (r/Result (list q/Rat) str)
+    (if (null p) (r/Ok (reverse acc))
+      (let-result ((x (q/rat-from-f64 (lane g (car p))))) (gauge-pivots g (cdr p) (cons x acc)))))
+
+  ;; Subtract a column of the RREF row-space combination in exact rational arithmetic.
+  (def- gauge-sub ((a rm/RatMat) (p (list q/Rat)) (i i64) (j i64) (acc q/Rat)) -> q/Rat
+    (if (null p) acc (gauge-sub a (cdr p) (fx+ i 1) j (q/rat-sub acc (q/rat-mul (car p) (rm/rat-mat-ref a i j))))))
+
+  ;; Round only the final shifted lanes; 1024 is where the binary64 ULP first exceeds 2e-13.
+  (def- gauge-lanes ((a rm/RatMat) (p (list q/Rat)) (g f64-vec) (j i64) (out !f64-vec)) -> (r/Result f64-vec str)
+    (if (fx= j (len g)) (r/Ok out)
+      (let-result ((x (q/rat-from-f64 (lane g j))) (y (q/rat-to-f64 (gauge-sub a p 0 j x))))
+        (if (f64< (absf y) 1024.0) (gauge-lanes a p g (fx+ j 1) (f64-vec-set out j y))
+          (r/Err "chem: shifted gas potential exceeds binary64 stationarity precision")))))
+
+  ;; Remove A^T lambda0, which shifts G/RT by a constant fixed by the element budgets.
+  ;; Exact elimination avoids erasing reaction-scale differences while constructing the gauge.
+  (def- gas-gauge ((a i64-vec) (g f64-vec) (n i64) (k i64)) -> (r/Result f64-vec str)
+    (let ((policy (rm/mat-limits 128 (fx* n k) 4096)))
+      (let-result ((raw (rm/rat-mat-from-rows policy (gauge-rows a n 0 nil))) (rr (rm/rat-mat-rref policy raw)))
+        (if (not (fx= (len (cdr rr)) k)) (r/Err "chem: dependent gas element rows")
+          (let-result ((p (gauge-pivots g (cdr rr) nil)))
+            (gauge-lanes (car rr) p g 0 (f64-vec-make n 0.0)))))))
+
+  ;; Evaluate the dual separately from the logarithmic mixing term so it cannot erase that term.
+  (def- stationarity ((p Gas) (z f64-vec) (i i64) (lp f64)) -> f64
+    (let ((dual (potential p z i 0 0.0)))
+      (if (f64< (absf dual) 1024.0)
+        (f64+ (f64+ (lane (gas-g p) i) dual) (f64+ (lane z i) lp))
+        (f64/ 0.0 0.0))))
+
+  ;; Stack stationarity residuals above relative elemental conservation residuals.
+  (def- residual ((p Gas) (z f64-vec) (v f64-vec) (lp f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (let* ((n (gas-n p)) (k (fx- i n))
+             (v0 (if (fx< i n) (stationarity p z i lp)
+                  (let ((b (lane (gas-budget p) k)))
+                    (f64/ (f64- (amount (gas-a p) v (fx* k n) n 0 0.0) b) b)))))
+        (residual p z v lp (fx+ i 1) (f64-vec-set out i v0)))))
+
+  ;; The log-space RAND Jacobian has blocks I-1*y^T, A^T, diag(1/b)*A*diag(n), and zero.
+  (def- gas-jac ((p Gas) (v f64-vec) (total f64) (w i64) (k i64) (jmat !f64-vec)) -> f64-vec
+    (if (fx= k (len jmat)) jmat
+      (let* ((i (fx/ k w)) (j (fxmod k w)) (n (gas-n p)) (a (gas-a p))
+             (d (cond
+                 ((fx< i n) (if (fx< j n) (f64- (if (fx= i j) 1.0 0.0) (f64/ (lane v j) total))
+                              (f64 (i64-vec-ref a (fx+ (fx* (fx- j n) n) i)))))
+                 ((fx< j n) (let ((r0 (fx- i n)))
+                              (f64/ (f64* (f64 (i64-vec-ref a (fx+ (fx* r0 n) j))) (lane v j)) (lane (gas-budget p) r0))))
+                 (t 0.0))))
+        (gas-jac p v total w (fx+ k 1) (f64-vec-set jmat k d)))))
+
+  ;; Combine unknowns and direction without architecture-specific FMA contraction.
+  (def- advance ((x f64-vec) (d f64-vec) (h f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (advance x d h (fx+ i 1) (f64-vec-set out i (f64+ (lane x i) (f64* h (lane d i)))))))
+
+  ;; Require finite positive moles and a strict reduction of the KKT residual at every iteration.
+  (def- line-search ((p Gas) (z f64-vec) (dir f64-vec) (old f64) (h f64) (left i64)) -> (r/Result f64-vec str)
+    (if (fx= left 0) (r/Err "chem: equilibrium line search stalled")
+      (let* ((w (len z)) (x (advance z dir h 0 (f64-vec-make w 0.0))) (n (gas-n p)))
+        (if (and (interior? x n 0)
+                 (let* ((v (moles x 0 (f64-vec-make n 0.0)))
+                        (res (residual p x v (f64- (gas-logp p) (m/log (sum v 0 0.0))) 0 (f64-vec-make w 0.0))))
+                   (and (finite? res 0) (f64< (maxabs res 0 0.0) old))))
+          (r/Ok x)
+          (line-search p z dir old (f64* 0.5 h) (fx- left 1))))))
+
+  ;; Infeasible-start, damped primal/dual Newton method. Never publish an unconverged iterate.
+  (def- gas-newton ((p Gas) (z f64-vec) (left i64)) -> (r/Result (pair f64-vec f64-vec) str)
+    (let* ((w (len z)) (v (moles z 0 (f64-vec-make (gas-n p) 0.0))) (total (sum v 0 0.0))
+           (res (residual p z v (f64- (gas-logp p) (m/log total)) 0 (f64-vec-make w 0.0)))
+           (err0 (maxabs res 0 0.0)))
+      (cond ((not (finite? res 0)) (r/Err "chem: nonfinite equilibrium residual"))
+        ((f64< err0 2.0e-13) (r/Ok (cons v z)))
+        ((fx= left 0) (r/Err "chem: equilibrium iteration limit"))
+        (t (let-result ((fac (lin/lu-factor (gas-jac p v total w 0 (f64-vec-make (fx* w w) 0.0)) w -1 -1 1 (fx* w w)))
+                        (dir (lin/lu-solve fac (f64-vec-scale res -1.0) -1 -1 1))
+                        (next (line-search p z dir err0 1.0 48)))
+             (gas-newton p next (fx- left 1)))))))
+
+  ;; Evaluate the convex ideal-gas objective, taking the exact limiting value at zero feed.
+  (def- gibbs ((g f64-vec) (v f64-vec) (lp f64) (i i64) (acc f64)) -> f64
+    (if (fx= i (len v)) acc
+      (let* ((x (lane v i)) (q (if (f64= x 0.0) 0.0 (f64* x (f64+ (lane g i) (f64+ (m/log x) lp))))))
+        (gibbs g v lp (fx+ i 1) (f64+ acc q)))))
+
+  ;; Returned mole amounts must remain strictly positive after restoring the feed scale.
+  (def- positive-moles? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v)) (and (f64> (lane v i) 0.0) (fin? (lane v i)) (positive-moles? v (fx+ i 1)))))
+
+  ;; Test the original feed against the solved element potentials when energies tie within rounding.
+  (def- stationary-feed? ((p Gas) (v f64-vec) (z f64-vec)) -> bool
+    (and (positive-moles? v 0)
+         (let* ((x (guess v 0.0 0 (f64-vec-scale z 1.0)))
+                (f (residual p x v (f64- (gas-logp p) (m/log (sum v 0 0.0))) 0 (f64-vec-make (len z) 0.0))))
+           (and (finite? f 0) (f64< (maxabs f 0 0.0) 2.0e-13)))))
+
+  ;; Bundle the measured objective before and after relaxation without clamping either value.
+  (def- gas-endpoint ((v f64-vec) (g0 f64) (g1 f64)) -> (r/Result (tuple f64-vec f64 f64) str)
+    (let (((out (tuple f64-vec f64 f64)) (vec v g0 g1))) (r/Ok out)))
+
+  ;; Permit only the roundoff-sized disagreement between two converged extensive objectives.
+  (def- nonincreasing? ((g0 f64) (g1 f64)) -> bool
+    (let* ((a (absf g0)) (b (absf g1)) (m (if (f64> a b) a b))
+           (scale (if (f64> m 1.0) m 1.0)))
+      (and (fin? g0) (fin? g1) (not (f64> (f64- g1 g0) (f64* 7.105427357601002e-15 scale))))))
+
+  ;; Prepare scaled budgets once and restore moles and dimensionless extensive G/RT at exit.
+  (def- gas-solve ((a i64-vec) (orig f64-vec) (g f64-vec) (shifted bool) (feed0 f64-vec)
+                   (pressure f64) (k i64) (steps i64)) -> (r/Result (tuple f64-vec f64 f64) str)
+    (let* ((n (len feed0)) (total (sum feed0 0 0.0)) (lp (f64- (m/log pressure) 11.512925464970229)))
+      (if (not (and (f64> total 1.0e-200) (fin? total))) (r/Err "chem: zero or unrepresentable feed")
+        (let* ((feed1 (scale-by feed0 total 0 (f64-vec-make n 0.0)))
+               (b (budgets a feed1 n 0 (f64-vec-make k 0.0))) (p (make-gas a g b lp n k)))
+          (if (not (budgets? b 0)) (r/Err "chem: zero or tiny elemental budget")
+            (let-result ((fit (gas-newton p (guess feed1 (f64/ 0.125 (f64 n)) 0 (f64-vec-make (fx+ n k) 0.0))
+                               (if (fx< steps 180) steps 180))))
+              (let* ((v (car fit)) (l0 (f64- lp (m/log (sum feed1 0 0.0))))
+                     (s0 (f64* total (gibbs g feed1 l0 0 0.0)))
+                     (s1 (f64* total (gibbs g v (f64- lp (m/log (sum v 0 0.0))) 0 0.0)))
+                     (g0 (if shifted (f64* total (gibbs orig feed1 l0 0 0.0)) s0))
+                     (g1 (if shifted (f64+ g0 (f64- s1 s0)) s1)) (out (f64-vec-scale v total)))
+                (cond ((and (fin? g0) (fin? g1) (positive-moles? out 0) (nonincreasing? s0 s1)) (gas-endpoint out g0 g1))
+                  ((and (fin? g0) (stationary-feed? p feed1 (cdr fit))) (gas-endpoint feed0 g0 g0))
+                  (t (r/Err "chem: invalid equilibrium objective"))))))))))
+
+  ;; Minimize G given row-major atoms, species standard G/RT, pressure in Pa and initial molar amounts.
+  ;; Returns (equilibrium moles, initial G/RT, final G/RT); standard pressure is 100 kPa.
+  (def (chem-gibbs-equil a) ((lim a) (n-elements int) (atoms i64-vec) (g-rt f64-vec) (pressure f64)
+                            (feed0 f64-vec)) -> (r/Result (tuple f64-vec f64 f64) str)
+    (let-result ((cap (c/chem-budget lim)))
+      (let ((n (len g-rt)))
+        (if (not (and (fixnump n-elements) (fx> n-elements 0) (fx<= n-elements n)
+                      (fx<= n (at cap 1)) (fx<= (fx* (fx+ n n-elements) (fx+ n n-elements)) (at cap 0))
+                      (fx= (len atoms) (fx* n n-elements)) (fx= (len feed0) n)
+                      (f64> pressure 0.0) (fin? pressure) (finite? g-rt 0) (feed? feed0 0)
+                      (atoms? atoms 0) (columns? atoms n 0))) (r/Err "chem: invalid gas equilibrium data")
+          (if (f64< (maxabs g-rt 0 0.0) 256.0)
+            (gas-solve atoms g-rt g-rt nil feed0 pressure n-elements (at cap 3))
+            (let-result ((shift (gas-gauge atoms g-rt n n-elements)))
+              (gas-solve atoms g-rt shift t feed0 pressure n-elements (at cap 3))))))))
+
+  ;; Salt-independent, 25 C coefficients on the molar ionic-strength scale.
+  (def- activity-domain? ((model sym) (strength f64)) -> bool
+    (and (fin? strength) (not (f64< strength 0.0))
+         (or (eq model 'ideal) (and (eq model 'davies) (not (f64> strength 0.5)))
+             (and (eq model 'debye-huckel) (not (f64> strength 0.1))))))
+
+  ;; Extended Debye-Huckel uses A=0.509 and B=0.3281 per angstrom at 25 C.
+  (def- gamma-log ((model sym) (z i64) (diameter f64) (strength f64)) -> f64
+    (if (or (eq model 'ideal) (fx= z 0)) 0.0
+      (let* ((u (f64sqrt strength)) (zz (f64 (fx* z z)))
+             (term (if (eq model 'davies) (f64- (f64/ u (f64+ 1.0 u)) (f64* 0.3 strength))
+                     (f64/ u (f64+ 1.0 (f64* (f64* 0.3281 diameter) u))))))
+        (f64* (f64* -1.1720158123339693 zz) term))))
+
+  ;; Return ln(gamma) for one ion. Every nonideal activity model has an explicit range.
+  (def chem-aqueous-log-gamma ((model sym) (charge int) (diameter f64) (strength f64)) -> (r/Result f64 str)
+    (if (and (fixnump charge) (fx>= charge -16) (fx<= charge 16) (fin? diameter) (f64> diameter 0.0)
+             (activity-domain? model strength))
+      (r/Ok (gamma-log model charge diameter strength)) (r/Err "chem: invalid aqueous activity data")))
+
+  ;; Each acid family starts neutral, then loses one proton per listed thermodynamic Ka at 25 C.
+  (struct Water (model sym) (totals f64-vec) (kas (vec f64-vec)) (fixed f64) (salt f64))
+
+  ;; Relative log concentrations obey a_H*gamma_j*c_j/(gamma_prev*c_prev)=Ka_j.
+  (def- ratios ((kas f64-vec) (model sym) (ph f64) (is f64) (j i64) (prev f64) (out !f64-vec)) -> f64-vec
+    (if (fx= j (len out)) out
+      (let ((x (f64+ prev (f64+ (m/log (lane kas (fx- j 1))) (f64* ph 2.302585092994046)))))
+        (ratios kas model ph is (fx+ j 1) x (f64-vec-set out j (f64- x (gamma-log model j 4.0 is)))))))
+
+  ;; Find the dominant log weight before exponentiating, avoiding overflow at extreme Ka.
+  (def- maximum ((v f64-vec) (i i64) (s f64)) -> f64
+    (if (fx= i (len v)) s (let ((x (lane v i))) (maximum v (fx+ i 1) (if (f64> x s) x s)))))
+
+  ;; The normalized weights describe all protonation states, including the neutral parent.
+  (def- weights ((v f64-vec) (offset f64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx= i (len out)) out
+      (weights v offset (fx+ i 1) (f64-vec-set out i (m/exp (f64- (lane v i) offset))))))
+
+  ;; Generate a family of concentrations without exposing an intermediate unscaled activity.
+  (def- family ((kas f64-vec) (total f64) (model sym) (ph f64) (is f64)) -> f64-vec
+    (let* ((n (fx+ 1 (len kas))) (logs (ratios kas model ph is 1 0.0 (f64-vec-make n 0.0)))
+           (w (weights logs (maximum logs 0 0.0) 0 (f64-vec-make n 0.0))))
+      (f64-vec-scale w (f64/ total (sum w 0 0.0)))))
+
+  ;; A dissolved family contributes -j*c_j charge and j^2*c_j/2 ionic strength.
+  (def- moments ((v f64-vec) (i i64) (q f64) (is f64)) -> (pair f64 f64)
+    (if (fx= i (len v)) (cons q is)
+      (let ((x (f64* (f64 i) (lane v i))))
+        (moments v (fx+ i 1) (f64- q x) (f64+ is (f64* (f64* 0.5 (f64 i)) x))))))
+
+  ;; Traverse acid families in input order and add both conserved moments.
+  (def- acids ((p Water) (ph f64) (is f64) (i i64) (q f64) (s0 f64) (out (list f64-vec)))
+    -> (tuple f64 f64 (vec f64-vec))
+    (if (fx= i (len (water-totals p))) (vec q s0 (apply vec (reverse out)))
+      (let* ((v (family (at (water-kas p) i) (lane (water-totals p) i) (water-model p) ph is))
+             (b (moments v 1 q s0)))
+        (acids p ph is (fx+ i 1) (car b) (cdr b) (cons v out)))))
+
+  ;; pH, [H+], [OH-], calculated I, family speciation, and electroneutrality residual.
+  (type Aqueous (tuple f64 f64 f64 f64 (vec f64-vec) f64))
+
+  ;; Compute [H+] and [OH-] from a_H, Kw=10^-14 and their own ionic diameters.
+  (def- water-state ((p Water) (ph f64) (is f64)) -> Aqueous
+    (let* ((h (m/exp (f64- (f64* ph -2.302585092994046) (gamma-log (water-model p) 1 9.0 is))))
+           (oh (m/exp (f64- (f64* (f64- ph 14.0) 2.302585092994046) (gamma-log (water-model p) 1 3.5 is))))
+           (a (acids p ph is 0 (f64+ (water-fixed p) (f64- h oh)) (f64+ (water-salt p) (f64* 0.5 (f64+ h oh))) nil)))
+      (vec ph h oh (at a 1) (at a 2) (at a 0))))
+
+  ;; Electroneutrality is monotone for fixed activity coefficients; stop at adjacent float endpoints.
+  (def- ph-root ((p Water) (is f64) (lo f64) (hi f64) (steps i64)) -> Aqueous
+    (let* ((mid (f64* 0.5 (f64+ lo hi))) (s (water-state p mid is)) (q (at s 5)))
+      (cond ((or (f64= q 0.0) (f64= lo mid) (f64= hi mid) (fx= steps 0)) s)
+        ((f64> q 0.0) (ph-root p is mid hi (fx- steps 1)))
+        (t (ph-root p is lo mid (fx- steps 1))))))
+
+  ;; Solve Icalc(I)-I over the supported activity interval, using the inner fixed-I charge root.
+  (def- ionic-root ((p Water) (lo f64) (hi f64) (steps i64)) -> (pair f64 Aqueous)
+    (let* ((mid (f64* 0.5 (f64+ lo hi))) (s (ph-root p mid -8.0 22.0 56)) (d (f64- (at s 3) mid)))
+      (cond ((or (f64= d 0.0) (f64= mid lo) (f64= mid hi) (fx= steps 0)) (cons mid s))
+        ((f64> d 0.0) (ionic-root p mid hi (fx- steps 1)))
+        (t (ionic-root p lo mid (fx- steps 1))))))
+
+  ;; Validate each Ka entry as strictly positive, finite and small enough for the log-ratio formulation.
+  (def- ka? ((v f64-vec) (i i64)) -> bool
+    (or (fx= i (len v)) (and (fin? (lane v i)) (f64> (lane v i) 0.0) (ka? v (fx+ i 1)))))
+
+  ;; Check family shape and all lane budgets before constructing any speciation buffers.
+  (def- families? ((kas (vec f64-vec)) (totals f64-vec) (i i64) (left i64)) -> bool
+    (or (fx= i (len kas))
+        (let ((v (at kas i)))
+          (and (f64-vecp v) (fx>= left (fx+ (len v) 1)) (fx>= (len v) 1) (fx<= (len v) 8)
+               (fin? (lane totals i)) (not (f64< (lane totals i) 0.0)) (not (f64> (lane totals i) 1000.0))
+               (ka? v 0) (families? kas totals (fx+ i 1) (fx- left (fx+ (len v) 1)))))))
+
+  ;; Compare charge in its concentration scale, retaining the dilute absolute floor.
+  (def- charge-balanced? ((p Water) (s Aqueous)) -> bool
+    (let ((scale (f64+ (absf (water-fixed p)) (f64+ (at s 1) (f64+ (at s 2) (sum (water-totals p) 0 0.0))))))
+      (f64< (absf (at s 5)) (f64* 1.0e-13 (if (f64> scale 1.0) scale 1.0)))))
+
+  ;; Nonideal roots must satisfy both equations and lie within the fitted activity range.
+  (def- aqueous-solve ((p Water) (steps i64)) -> (r/Result Aqueous str)
+    (let* ((model (water-model p))
+           (top (if (eq model 'davies) 0.5 0.1)))
+      (cond
+        ((eq model 'ideal)
+         (let ((s (ph-root p 0.0 -8.0 22.0 (if (fx< steps 56) steps 56))))
+           (if (charge-balanced? p s) (r/Ok s) (r/Err "chem: aqueous charge did not converge"))))
+        ((or (fx< steps 3249) (f64> (at (ph-root p top -8.0 22.0 56) 3) top))
+         (r/Err "chem: ionic strength or iteration budget exceeds supported range"))
+        (t
+         (let* ((root (ionic-root p 0.0 top 55)) (s (cdr root)))
+           (if (and (charge-balanced? p s) (f64< (absf (f64- (at s 3) (car root))) 1.0e-13))
+             (r/Ok s) (r/Err "chem: aqueous activity iteration did not converge")))))))
+
+  ;; Solve at 25 C for neutral polyprotic parent families and fixed spectator ions in mol/L.
+  ;; fixed is the spectator net charge, salt their ionic strength. DH uses 4 angstrom for acid anions.
+  (def (chem-aqueous-ph a) ((lim a) (model sym) (totals f64-vec) (kas (vec f64-vec)) (fixed f64) (salt f64))
+    -> (r/Result Aqueous str)
+    (let-result ((cap (c/chem-budget lim)))
+      (if (not (and (fx= (len totals) (len kas)) (fx<= (len kas) (at cap 1))
+                    (activity-domain? model salt) (not (f64> salt 1000.0)) (fin? fixed)
+                    (not (f64< salt (f64* 0.5 (absf fixed)))) (families? kas totals 0 (at cap 0))))
+        (r/Err "chem: invalid aqueous system")
+        (aqueous-solve (make-water model totals kas fixed salt) (at cap 3))))))

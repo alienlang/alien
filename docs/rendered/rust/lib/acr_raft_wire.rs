@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 14 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 16 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -16,7 +16,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_raft_wire {
-    // export: packedappend, pack-append, packed-from, packed-to, packed-term, packed-ok, packed-match, packed-round, tick-ms, max-batch, compact-threshold, min-election-ticks, node-group, chaos-hit, fill-groups-ids
+    // export: packedappend, pack-append, packed-from, packed-to, packed-term, packed-ok, packed-match, packed-round, tick-ms, max-batch, compact-threshold, min-election-ticks, min-election-ticks-for, election-stagger-for, node-group, chaos-hit, fill-groups-ids
 
     /// Two immediate fixnums use ACR's inline pair transport without a wire encode or decode.
     pub type PackedAppend = (i64, i64);
@@ -91,6 +91,25 @@ pub mod acr_raft_wire {
     /// Minimum election timeout in ticks (Ongaro §4.2.3 leader-lease guard against disrupted/removed servers).
     pub fn min_election_ticks() -> i64 {
         6
+    }
+
+    /// Disk-backed persistent replicas need wider election timeouts (250 ms) and stagger (100 ms) so
+    /// multi-fsync meta/WAL writes do not trigger spurious step-downs or even-quorum split-vote livelocks.
+    pub fn min_election_ticks_for(has_store: bool) -> i64 {
+        if al_truthy(&(has_store)) {
+            10
+        } else {
+            6
+        }
+    }
+
+    /// Per-slot election stagger in ticks (100 ms persistent so meta fsync beats the next voter, 50 ms in-memory).
+    pub fn election_stagger_for(has_store: bool) -> i64 {
+        if al_truthy(&(has_store)) {
+            4
+        } else {
+            2
+        }
     }
 
     /// Return the partition label of one node id (default 0).

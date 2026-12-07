@@ -357,6 +357,46 @@
     (check "m4 stop" (raft/raft-cluster-stop c))
     t))
 
+;; Poll every millisecond until a leader other than old-lid is discovered (up to tmo ms), returning it or -1.
+(def- await-new-leader-fast ((c raft/RaftCluster) (old-lid i64) (tmo i64)) -> i64 !actors
+  (let ((lid (raft/raft-leader c)))
+    (cond
+      ((and (fx>= lid 0) (not (fx= lid old-lid))) lid)
+      ((fx<= tmo 0) -1)
+      (t (sleep-ms 1) (await-new-leader-fast c old-lid (fx- tmo 1))))))
+
+;; Run the i-th targeted first write (put-on, cas-on or del-on, rotating) against freshly elected leader l.
+(def- targeted-first-write ((c raft/RaftCluster) (l i64) (i i64) (key str)) -> bool !actors
+  (cond
+    ((fx= (fxmod i 3) 0) (raft/raft-kv-put-on c l key "b" 2000))
+    ((fx= (fxmod i 3) 1) (raft/raft-kv-cas-on c l key "a" "b" 2000))
+    (t (raft/raft-kv-del-on c l key 2000))))
+
+;; Kill the leader n times; the first write targeted at each new leader must commit even while that leader's
+;; current-term no-op is still uncommitted (it used to fail at once with a not-leader reply).
+(def- targeted-failovers ((c raft/RaftCluster) (i i64) (n i64)) -> bool (!io !actors)
+  (if (fx>= i n)
+    t
+    (let* ((key (cat "tw" (str i)))
+           (_p (check (cat "tw seed " key) (raft/raft-kv-put c key "a" 3000)))
+           (l0 (raft/raft-await-leader c 3000))
+           (_k (check "tw kill leader" (raft/raft-kill-node c l0)))
+           (l1 (await-new-leader-fast c l0 4000)))
+      (check (cat "tw new leader " (str i)) (fx>= l1 0))
+      (check (cat "tw first targeted write " (str i) " on fresh leader " (str l1)) (targeted-first-write c l1 i key))
+      (check "tw restart old leader" (raft/raft-restart-node c l0))
+      (targeted-failovers c (fx+ i 1) n))))
+
+;; Regression: writes targeted at a freshly elected persistent leader wait out its ReadIndex gate.
+(def- test-targeted-write-after-failover ((base-dir str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base-dir "/tw_failover"))
+         (_ (xa-try (lambda () (sys-mkdir dir))))
+         (c (raft/raft-start-persistent 3 dir)))
+    (check "tw leader" (fx>= (raft/raft-await-leader c 3000) 0))
+    (targeted-failovers c 0 3)
+    (check "tw stop" (raft/raft-cluster-stop c))
+    t))
+
 ;; Encode an unsigned 32-bit integer as 4 big-endian bytes.
 (def- enc-u32 ((v i64)) -> str
   (cat (bytes-byte (fxand (fxshr v 24) 255))
@@ -538,8 +578,9 @@
     (test-h1-durability-errors base)
     (test-h3-rollback-across-restart base)
     (test-m4-removed-server-no-disruption)
+    (test-targeted-write-after-failover base)
     (test-overlapping-config-rejection)
     (test-persistent-and-membership base)
     (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" base) "")))
-    (print "PASS t_w11e_raft_wal_membership: wal+crc32c+rwl2+chained-crc+scaled-scan+torn-tail+forged-tail+mid-corrupt-reject+h1-durability+h3-rollback+m4-lease+snapshot+cold-restart+overlap-reject+add-voters+remove-leader")
+    (print "PASS t_w11e_raft_wal_membership: wal+crc32c+rwl2+chained-crc+scaled-scan+torn-tail+forged-tail+mid-corrupt-reject+h1-durability+h3-rollback+m4-lease+targeted-failover+snapshot+cold-restart+overlap-reject+add-voters+remove-leader")
     0))

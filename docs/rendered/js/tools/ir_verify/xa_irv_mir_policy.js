@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 113 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -786,14 +786,17 @@ function xavAmirRtFfiAllowP(lbl) {
                 (
                   al_equal(lbl, "rt_ffi_write_i64") ||
                   (
-                    al_equal(lbl, "rt_ffi_write_i64_vec") ||
+                    al_equal(lbl, "rt_ffi_write_i64_dec") ||
                     (
-                      al_equal(lbl, "rt_ffi_write_leb128") ||
+                      al_equal(lbl, "rt_ffi_write_i64_vec") ||
                       (
-                        al_equal(lbl, "rt_ffi_write_u8") ||
+                        al_equal(lbl, "rt_ffi_write_leb128") ||
                         (
-                          al_equal(lbl, "rt_ffi_write_zigzag") ||
-                          (al_equal(lbl, "rt_ffi_write_zigzag_array") || al_equal(lbl, "rt_ffi_write_zigzag_from"))
+                          al_equal(lbl, "rt_ffi_write_u8") ||
+                          (
+                            al_equal(lbl, "rt_ffi_write_zigzag") ||
+                            (al_equal(lbl, "rt_ffi_write_zigzag_array") || al_equal(lbl, "rt_ffi_write_zigzag_from"))
+                          )
                         )
                       )
                     )
@@ -1946,7 +1949,9 @@ function xavAmirRtArityFfi(nm) {
           al_equal(nm, "rt_ffi_write_i64_vec") ||
           al_equal(nm, "rt_ffi_write_u8"))) {
           return 3n;
-        } else if ((al_equal(nm, "rt_ffi_write_leb128") || al_equal(nm, "rt_ffi_write_zigzag"))) {
+        } else if ((al_equal(nm, "rt_ffi_write_i64_dec") ||
+          al_equal(nm, "rt_ffi_write_leb128") ||
+          al_equal(nm, "rt_ffi_write_zigzag"))) {
           return 4n;
         } else if ((al_equal(nm, "rt_ffi_write_zigzag_array") || al_equal(nm, "rt_ffi_write_zigzag_from"))) {
           return 5n;
@@ -2902,7 +2907,13 @@ function xavAmirStCfie(st, a, b, m, e) {
  */
 /** @param {XaiAmirSt} st @param {bigint} a @param {bigint} b @returns {XaiAmirSt} */
 function xavAmirStCfi(st, a, b, m) {
-  return xavAmirStCfie(st, a, b, m, (al_at(st, 17n) & (65535n | (b & 4294901760n))));
+  return xavAmirStCfie(st, a, b, m, (al_at(st, 17n) & (4294967296n | (65535n | (b & 4294901760n)))));
+}
+
+/** True when environment word `e` (slot 17) carries EN: r10 is still the very closure the function was entered with. */
+/** @param {bigint} e @returns {boolean} */
+function xavCfeEnP(e) {
+  return al_bool((!((e & 4294967296n) === 0n)));
 }
 
 /** State `dst` carrying the CFI slots of `src`. */
@@ -3497,15 +3508,20 @@ function xavCfeR10P(e, s) {
  * as {s}; a copy from r10 or a Q register, or a cmov between two of them, keeps r10's value); a copy of r10 or a Q
  * register joins Q, any other write leaves it; a copy keeps the WR mark of its source, a cmov only when both sides
  * carry it, and `mov d, [c+4]` of a guarded closure `c` (a W code word, xav-amir-cfi-load-dst) is WR when `c` is
- * r10 or in Q. WR stays a subset of the post-step W marks.
+ * r10 or in Q. WR stays a subset of the post-step W marks, and EN survives only while r10 keeps its value.
  */
 /** @param {readonly unknown[]} ins @param {XaiAmirSt} st @param {bigint} wmask @param {bigint} nb @returns {bigint} */
 function xavAmirCfiEnvStep(ins, st, wmask, nb) {
   const ew = al_at(st, 17n);
   if ((wmask === 0n)) {
-    return ew;
+    if (((ew < 4294967296n) || ((xavGprWriteSuperset(ins) & 1024n) === 0n))) {
+      return ew;
+    } else {
+      return (ew & 4294967295n);
+    }
   } else {
     const op = head(ins);
+    const en = (ew & 4294967296n);
     const e = (ew & 65535n);
     const wr = ((ew >> 16n) & 65535n);
     const cp = (al_bool((op === 1n)) || (al_bool((op === 14n)) && al_equal(xavI3(ins), 0n)));
@@ -3517,20 +3533,20 @@ function xavAmirCfiEnvStep(ins, st, wmask, nb) {
     const wr1 = (wr & keep);
     if ((!((wmask & 1024n) === 0n))) {
       if (((al_truthy(cp) || (op === 76n)) && al_equal(d, 10n) && al_truthy(sR10))) {
-        return (ew & (65535n | (nb & 4294901760n)));
+        return (ew & (4294967296n | (65535n | (nb & 4294901760n))));
       } else if ((al_truthy(cp) && al_equal(d, 10n) && al_truthy(fixnump(s)) && (s >= 0n) && (s < 16n))) {
         return xavBitm(s);
       } else {
         return 0n;
       }
     } else if ((al_truthy(cp) && al_truthy(fixnump(d)) && (d >= 0n) && (d < 16n))) {
-      return ((al_truthy(sR10) ? (e1 | xavBitm(d)) : e1) | al_wrap((((wr1 | (
+      return (en | ((al_truthy(sR10) ? (e1 | xavBitm(d)) : e1) | al_wrap((((wr1 | (
         (al_truthy(fixnump(s)) && (s >= 0n) && (s < 16n) && (!((wr & xavBitm(s)) === 0n)))
           ? xavBitm(d)
           : 0n
-      )) & (nb >> 16n)) << 16n)));
+      )) & (nb >> 16n)) << 16n))));
     } else if (((op === 76n) && al_truthy(fixnump(d)) && (d >= 0n) && (d < 16n))) {
-      return (((al_truthy(sR10) && (!((e & xavBitm(d)) === 0n))) ? (e1 | xavBitm(d)) : e1) | al_wrap((((wr1 | (
+      return (en | (((al_truthy(sR10) && (!((e & xavBitm(d)) === 0n))) ? (e1 | xavBitm(d)) : e1) | al_wrap((((wr1 | (
         (al_truthy(fixnump(s)) &&
           (s >= 0n) &&
           (s < 16n) &&
@@ -3538,16 +3554,16 @@ function xavAmirCfiEnvStep(ins, st, wmask, nb) {
           (!((wr & xavBitm(d)) === 0n)))
           ? xavBitm(d)
           : 0n
-      )) & (nb >> 16n)) << 16n)));
+      )) & (nb >> 16n)) << 16n))));
     } else if (((op === 2n) &&
       al_equal(xavI3(ins), 4n) &&
       al_truthy(sR10) &&
       al_truthy(fixnump(d)) &&
       (d >= 0n) &&
       (d < 16n))) {
-      return (e1 | al_wrap((((wr1 | xavBitm(d)) & (nb >> 16n)) << 16n)));
+      return (en | (e1 | al_wrap((((wr1 | xavBitm(d)) & (nb >> 16n)) << 16n))));
     } else {
-      return (e1 | al_wrap(((wr1 & (nb >> 16n)) << 16n)));
+      return (en | (e1 | al_wrap(((wr1 & (nb >> 16n)) << 16n))));
     }
   }
 }
@@ -4057,33 +4073,149 @@ function xavAmirLripSrc(imap, i, r, rem) {
 }
 
 /**
- * Closure-environment check of transfer `ins` at `idx` in state `st`: a user function that reads r10 on entry
- * (xav-amir-env-reader-p) takes its captured values from the closure in r10, so r10 must be a guarded closure there
- * (an entry's own r10 counts, xav-amir-entry-st) and no static closure record (S: its 40 bytes hold no captured slot,
- * xav-sclo-err). A direct call or jump names its callee; an indirect transfer through an exact entry address (E) is
- * resolved to its same-block lea-rip (xav-amir-lrip-src), failing closed when it is not.
+ * Closure-environment check of transfer `ins` at `idx` of function `fn-name` in state `st`: a user function that reads
+ * r10 on entry (xav-amir-env-reader-p) takes its captured values from the closure in r10, which holds them only when it
+ * is the closure the body was allocated for, the one whose code word an indirect closure transfer jumps through
+ * (xav-amir-cfi-tgt-err). Any other entry is refused: a direct call or jump naming the reader, and an indirect
+ * transfer through an exact entry address (E, resolved to its same-block lea-rip by xav-amir-lrip-src, unresolved
+ * while the dump has a reader: fail closed), except a self transfer whose r10 is still its entry closure (EN).
  */
-/** @param {readonly unknown[]} ins @param {XaiAmirSt} st @param {XaiInstVec} imap @param {readonly unknown[]} rtTbls @param {bigint} idx @returns {string} */
-function xavAmirCfiEnvErr(ins, st, imap, rtTbls, idx) {
+/** @param {readonly unknown[]} ins @param {XaiAmirSt} st @param {XaiInstVec} imap @param {readonly unknown[]} rtTbls @param {bigint} idx @param {string} fnName @returns {string} */
+function xavAmirCfiEnvErr(ins, st, imap, rtTbls, idx, fnName) {
   const op = head(ins);
-  const g = xavCfiHasP(al_at(st, 15n), 0n, 10n);
-  const s = xavCfiHasP(al_at(st, 14n), 16n, 10n);
   const tgt = (((op === 7n) || (op === 8n) || (op === 9n)) ? xavI1(ins) : (((op === 5n) || (op === 6n)) ? xavI2(ins) : null));
   const ireg = (((op === 59n) || (op === 60n)) ? xavI1(ins) : (al_equal(tgt, "rt_tail_guard") ? 11n : -1n));
-  const lbl = ((al_truthy(g) && (!al_truthy(s))) ? null : ((stringp(tgt) && (!(al_truthy(stringEqAt(tgt, 0n, "rt_"))))) ? tgt : ((al_truthy(fixnump(ireg)) && (ireg >= 0n) && al_truthy(xavCfiHasP(al_at(st, 14n), 32n, ireg))) ? (() => {
+  const lbl = ((stringp(tgt) && (!(al_truthy(stringEqAt(tgt, 0n, "rt_"))))) ? tgt : ((al_truthy(fixnump(ireg)) &&
+    (ireg >= 0n) &&
+    al_truthy(xavCfiHasP(al_at(st, 14n), 32n, ireg)) &&
+    (al_len(xavRtTbl(rtTbls, 12n, new Map())) > 0n)) ? (() => {
     const l = xavAmirLripSrc(imap, al_wrap((idx - 1n)), ireg, 24n);
     if ((l === null)) {
       return sym("unknown");
     } else {
       return l;
     }
-  })() : null)));
+  })() : null));
   if ((!(al_eq(lbl, sym("unknown")) || (stringp(lbl) && al_truthy(xavAmirEnvReaderP(lbl, rtTbls)))))) {
     return "";
-  } else if ((!al_truthy(g))) {
-    return ("function " + (stringp(lbl) ? lbl : "<indirect entry>") + " reads r10 as its closure environment but is entered with an r10 that is not a guarded closure");
+  } else if ((al_equal(lbl, fnName) && al_truthy(xavCfeEnP(al_at(st, 17n))))) {
+    return "";
   } else {
-    return ("function " + (stringp(lbl) ? lbl : "<indirect entry>") + " reads r10 as its closure environment but is entered with a static closure record in r10" + " (no captured slots)");
+    return ("function " + (stringp(lbl) ? lbl : "<indirect entry>") + " reads r10 as its closure environment but is entered " + xavAmirEnvEntryWhy(st, al_equal(lbl, fnName)));
+  }
+}
+
+/**
+ * Why state `st` may not enter a function that reads r10 on entry (xav-amir-cfi-env-err; `self-p` a self transfer,
+ * the edge back into its entry block included): the existing guard and static-record reasons first, then the
+ * identity reason (another closure, even a guarded one, may hold fewer captured slots than the body reads).
+ */
+// local
+/** @param {XaiAmirSt} st @param {boolean} selfP @returns {string} */
+function xavAmirEnvEntryWhy(st, selfP) {
+  if ((!(al_truthy(xavCfiHasP(al_at(st, 15n), 0n, 10n))))) {
+    return "with an r10 that is not a guarded closure";
+  } else if (al_truthy(xavCfiHasP(al_at(st, 14n), 16n, 10n))) {
+    return "with a static closure record in r10 (no captured slots)";
+  } else if (al_truthy(selfP)) {
+    return "again with an r10 other than its unmodified entry closure";
+  } else {
+    return "directly, not through the code word of its own closure (another closure may hold fewer captured slots)";
+  }
+}
+
+/**
+ * Immediate the last same-block write of GPR `r` before `imap[i]` stored (`mov r, imm`, or a zeroing `xor` / `sub r,
+ * r`; scanning back at most `rem` instructions), or nil when a label, call, any other write or the limit comes first.
+ */
+// local
+/** @param {XaiInstVec} imap @param {bigint} i @param {bigint} r @param {bigint} rem */
+function xavAmirConstSrc(imap, i, r, rem) {
+  if (((i < 0n) || (rem < 0n))) {
+    return null;
+  } else {
+    const ins = al_at(imap, i);
+    const op = head(ins);
+    if (((op === 0n) || (op === 9n) || (op === 59n))) {
+      return null;
+    } else if (((xavGprWriteSuperset(ins) & xavBit(r)) === 0n)) {
+      return xavAmirConstSrc(imap, al_wrap((i - 1n)), r, al_wrap((rem - 1n)));
+    } else if (((op === 4n) && al_equal(xavI1(ins), r) && al_truthy(fixnump(xavI2(ins))))) {
+      return xavI2(ins);
+    } else if ((((op === 24n) || (op === 27n) || (op === 163n)) &&
+      al_equal(xavI1(ins), r) &&
+      al_equal(xavI2(ins), r))) {
+      return 0n;
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Number of SysV argument registers (rdi, rsi, rdx, rcx, r8, r9 in order) up to the last one GPR mask `m` holds: the
+ * arity a closure body with live-on-entry mask `m` must declare.
+ */
+/** @param {bigint} m @returns {bigint} */
+function xavAmirArityNeed(m) {
+  if ((!((m & 512n) === 0n))) {
+    return 6n;
+  } else if ((!((m & 256n) === 0n))) {
+    return 5n;
+  } else if ((!((m & 2n) === 0n))) {
+    return 4n;
+  } else if ((!((m & 4n) === 0n))) {
+    return 3n;
+  } else if ((!((m & 64n) === 0n))) {
+    return 2n;
+  } else if ((!((m & 128n) === 0n))) {
+    return 1n;
+  } else {
+    return 0n;
+  }
+}
+
+/**
+ * Capture-count and arity check of a transfer to rt_alloc_clo at `idx` of `imap` from state `st`: the closure body it
+ * allocates for (the same-block lea-rip of rdi, xav-amir-lrip-src) reads `k` captured slots of its environment (rt-tbls
+ * slot 12, xav-amir-env-extents; 0 when it reads none), so `nenv` in rdx must be a same-block constant of at least `k`
+ * (xav-amir-const-src); and it reads the argument registers of its live-on-entry mask (rt-tbls slot 7), so the arity
+ * in rsi must be a same-block constant covering them (a negative one never passes an arity guard): a guarded closure
+ * call trusts the arity word for the registers it passes (xav-amir-clo-arity-mask). An rdi that is no exact entry
+ * address is xav-amir-cfi-sink-err's to refuse; an unresolved one, an unbounded extent and a body the dump does not
+ * define (but in Tier A another unit's export) fail closed.
+ */
+// local
+/** @param {XaiAmirSt} st @param {XaiInstVec} imap @param {bigint} idx @param {readonly unknown[]} rtTbls @returns {string} */
+function xavAmirAllocCloErr(st, imap, idx, rtTbls) {
+  if ((!(al_truthy(xavCfiHasP(al_at(st, 14n), 32n, 7n))))) {
+    return "";
+  } else {
+    const lbl = xavAmirLripSrc(imap, al_wrap((idx - 1n)), 7n, 64n);
+    const ext = xavRtTbl(rtTbls, 12n, new Map());
+    const amap = xavRtTbl(rtTbls, 7n, new Map());
+    const k = ((!stringp(lbl)) ? 0n : (ext.has(lbl) ? (ext.get(lbl) ?? null) : 0n));
+    const need = ((stringp(lbl) && amap.has(lbl)) ? xavAmirArityNeed((amap.get(lbl) ?? null)) : 0n);
+    const arity = ((need > 0n) ? xavAmirConstSrc(imap, al_wrap((idx - 1n)), 6n, 64n) : 0n);
+    const nenv = ((k > 0n) ? xavAmirConstSrc(imap, al_wrap((idx - 1n)), 2n, 64n) : 0n);
+    if ((!stringp(lbl))) {
+      return "rt_alloc_clo code pointer rdi is not a same-block lea-rip of a function entry";
+    } else if (((!amap.has(lbl)) &&
+      (al_truthy(xavRtStrictUnprivP(rtTbls)) || al_truthy(xavAmirFnSameUnitP(lbl))))) {
+      return ("rt_alloc_clo of " + lbl + ", a closure body this dump does not define (its captured slots are unknown)");
+    } else if (((need > 0n) && ((!al_truthy(fixnump(arity))) || ((arity >= 0n) && (arity < need))))) {
+      return ("rt_alloc_clo of " + lbl + " declares arity " + (al_truthy(fixnump(arity)) ? al_str(arity) : "<no same-block constant>") + " in rsi, but its body reads " + al_str(need) + " argument registers");
+    } else if ((k === 0n)) {
+      return "";
+    } else if ((k >= xavEnvUnbounded())) {
+      return ("rt_alloc_clo of " + lbl + ", whose closure environment escapes or is read at an unknown offset");
+    } else if ((!al_truthy(fixnump(nenv)))) {
+      return ("rt_alloc_clo of " + lbl + " (its body reads " + al_str(k) + " captured slots) with no same-block constant nenv in rdx");
+    } else if ((nenv < k)) {
+      return ("rt_alloc_clo of " + lbl + " allocates " + al_str(nenv) + " captured slots, but its body reads " + al_str(k));
+    } else {
+      return "";
+    }
   }
 }
 
@@ -4153,21 +4285,24 @@ function xavAmirFuelTickErr(ins, imap, idx) {
 }
 
 /**
- * True when every edge of `edges` into the entry block 0 carries a guarded closure in r10 that is no static closure
- * record (xav-amir-cfi-env-err): a jump back to the entry of a function that reads r10 on entry re-enters its body
- * with that environment (`need` bit 2, xav-amir-verify-fn).
+ * Why some edge of `edges` into the entry block 0 of a function that reads r10 on entry may not re-enter its body
+ * (`need` bit 2, xav-amir-verify-fn), or "": every such edge must still carry the unmodified entry closure in r10
+ * (EN, xav-cfe-en-p), since a jump back re-enters the body with that environment (xav-amir-cfi-env-err).
  */
-// local
-/** @param {XaiEdgeList} edges @returns {boolean} */
-function xavAmirEntryEdgesOkP(edges) {
+/** @param {XaiEdgeList} edges @returns {string} */
+function xavAmirEntryEdgesErr(edges) {
   if ((edges === null)) {
-    return true;
-  } else if (((head(head(edges)) === 0n) &&
-    ((!(al_truthy(xavCfiHasP(al_at(tail(head(edges)), 15n), 0n, 10n)))) ||
-      al_truthy(xavCfiHasP(al_at(tail(head(edges)), 14n), 16n, 10n))))) {
-    return null;
+    return "";
+  } else if (((head(head(edges)) === 0n) && (!(al_truthy(xavCfeEnP(al_at(tail(head(edges)), 17n))))))) {
+    const st = tail(head(edges));
+    return ("jump back to the entry of a function that reads r10 as its closure environment with an r10 " + (
+      ((!(al_truthy(xavCfiHasP(al_at(st, 15n), 0n, 10n)))) ||
+        al_truthy(xavCfiHasP(al_at(st, 14n), 16n, 10n)))
+        ? "that is not a guarded closure (or is a static closure record)"
+        : "other than its unmodified entry closure"
+    ));
   } else {
-    return xavAmirEntryEdgesOkP(tail(edges));
+    return xavAmirEntryEdgesErr(tail(edges));
   }
 }
 
