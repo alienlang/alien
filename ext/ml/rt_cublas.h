@@ -10,6 +10,10 @@ static void rt_cgraph_mark_failed(RtState *st);
 static int rt_cublaslt_gemm(RtState *st, const RtSlot *a, const RtSlot *b, RtSlot *c,
                            int m, int n, int k, bool ta, bool tb, int lda, int ldb, int ldc,
                            char *errbuf, size_t errsz);
+static void rt_sk_f32_preinit(RtState *st);
+static int rt_sk_gemm_f32(RtState *st, CUdeviceptr a, CUdeviceptr b, CUdeviceptr c, int M, int N, int K, bool tb,
+                          int lda, int ldb, int ldc, float alpha, float beta, bool defer_m2_8_nt,
+                          char *errcode, char *errbuf, size_t errsz);
 
 static bool rt_cublas_load_sym(void *h, const char *name, void *dst) {
     void *sym = dlsym(h, name);
@@ -181,12 +185,16 @@ static bool rt_cublas_init(RtState *st) {
 
     st->cublas = cb;
     rt_cublas_attach_workspace(st, st->cu.stream);
-    /* Resolve optional Lt once, before capture is possible. The classic path
-     * shares graph lease management even if plain Lt GEMMs are disabled. */
-    if (!mock_cublas_active && !st->cu.is_mock && !st->cublaslt) {
-        char err[256];
-        (void)rt_cublaslt_init(st, err, sizeof(err));
-        rt_lt_warm_graph_workspace(st);
+    /* Resolve optional Lt and skinny-M F32 module once, before capture is possible.
+     * Pre-loading skinny-M F32 outside capture ensures eager and captured graphs use the
+     * exact same kernel even when the first FP32 GEMM occurs inside CUDA Graph capture. */
+    if (!mock_cublas_active && !st->cu.is_mock) {
+        if (!st->cublaslt) {
+            char err[256];
+            (void)rt_cublaslt_init(st, err, sizeof(err));
+            rt_lt_warm_graph_workspace(st);
+        }
+        rt_sk_f32_preinit(st);
     }
     return true;
 }
@@ -294,6 +302,14 @@ static bool rt_cublas_gemm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
     int ldb = (int)(tb ? K : N);
     int lda = (int)(ta ? M : K);
     int ldc = (int)N;
+
+    /* Strict IEEE FP32 skinny-M GEMM (1 <= M <= 64, NN/NT): covers GEMM / GEMM_INTO / MATMUL
+     * and the non-cuBLASLt GEMM_EPI fallback (fused bias/ReLU GEMM_EPI tries cuBLASLt first). */
+    if (A->dtype == DT_F32 && !ta && M <= 64 && !st->cu.is_mock) {
+        int sk = rt_sk_gemm_f32(st, A->dev_ptr, B->dev_ptr, C->dev_ptr, (int)M, (int)N, (int)K,
+                                tb, lda, ldb, ldc, 1.0f, 0.0f, false, NULL, errbuf, errsz);
+        if (sk != 0) return sk > 0;
+    }
 
     if (A->dtype != DT_F64) {
         int lt = rt_cublaslt_gemm(st, A, B, C, (int)M, (int)N, (int)K,
