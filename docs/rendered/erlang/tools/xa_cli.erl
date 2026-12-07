@@ -1062,7 +1062,7 @@ xac_no_typecheck_conflict_err(Opts) ->
     case al_null(maps:get("no-typecheck", Opts, nil)) of
         true -> nil;
         false -> case al_truthy(maps:get("verify", Opts, nil)) of
-            true -> al_cons("verify", "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)");
+            true -> al_cons("verify", "--verify cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program");
             false -> case al_truthy(maps:get("lean", Opts, nil)) of
                 true -> al_cons("lean", "--lean cannot be combined with --no-typecheck (formal verification/extraction requires full static type checking)");
                 false -> case (not al_null(maps:get("render", Opts, nil))) of

@@ -1256,7 +1256,8 @@ pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roo
     xal_let_ok_or(
         xal_fail_mv4,
         (_internal((if al_truthy(&(xal_has_sym_loop(vec![forms0], sym("__xat_match_field")))) { cons(None, "Type error: reserved ADT field marker") } else { (if (!(xal_t15_find_sym(vec![forms0], "__xal_t18_")).is_none()) { cons(None, "Reserved extractor name is not allowed in source: __xal_t18_") } else { cons(true, None) }) })))(
-            t18f(xal_t18a_desugar(xal_mv_box_forms(forms0))),
+            rf0(xal_t21_refine_desugar(forms0)),
+            t18f(xal_t18a_desugar(xal_mv_box_forms(rf0))),
             nforms(
                 if al_truthy(&(xal_mnorm_needed_p(t18f, None))) {
                     xal_mnorm_eval(t18f, None)
@@ -1266,7 +1267,8 @@ pub fn xal_translate_program_roots(forms0: Val, mod_name: Val, use_pre: Val, roo
             ),
             _pc(xal_t9c_precheck_raw(nforms)),
             mforms(xal_expand_modules(nforms)),
-            t18bf(xal_t18b_desugar(mforms, roots)),
+            t21f(xal_t21_dyn_desugar(mforms, nforms, roots)),
+            t18bf(xal_t18b_desugar(t21f, roots)),
             t15(xal_t15_desugar(t18bf)),
             tforms(xal_t9c_desugar(al_at(t15, 0))),
             forms1(xal_expand_thread_forms(tforms)),

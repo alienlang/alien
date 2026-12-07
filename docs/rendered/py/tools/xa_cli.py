@@ -988,7 +988,7 @@ def xac_no_typecheck_conflict_err(opts: XacOpts) -> Any:
     elif al_truthy(opts.get("verify")):
         return cons(
             "verify",
-            "--verify cannot be combined with --no-typecheck (formal verification requires full static type checking)"
+            "--verify cannot be combined with --no-typecheck: closed-world and refinement proofs assume a typechecked program"
         )
     elif al_truthy(opts.get("lean")):
         return cons(

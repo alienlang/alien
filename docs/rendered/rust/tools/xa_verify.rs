@@ -20,7 +20,8 @@ fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 /// T9B effects & length vecs, T9C traits/impls/constrained generics, T11 exact int/num, module traits & traits v2,
 /// T12 singleton symbol unions & exhaustive case, polymorphic length-indexed vectors, refinement aliases,
 /// T15 multi-parameter traits, associated types and typed structural records,
-/// T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite.
+/// T18D container-element refinements and open records, T18A record/type patterns), plus the Wave-T18 `&` borrow erasure suite
+/// and the Wave-T21 closed-world dyn and inline-refinement suite.
 // !caps: (!io !try)
 pub fn xan_run_self_test() -> Val {
     let t0 = sys_time_ns();
@@ -55,6 +56,7 @@ pub fn xan_run_self_test() -> Val {
     let p29 = xan_st_t18_container_ref_open_rec();
     let p30 = xan_st_t18a_patterns();
     let pt18c = xan_st_t18c_borrows();
+    let pt21 = xan_st_t21_dyn_refines();
     let ok = if al_truthy(&(p1)) {
         if al_truthy(&(p2)) {
             if al_truthy(&(p3)) {
@@ -83,7 +85,11 @@ pub fn xan_run_self_test() -> Val {
                                                                                                         if al_truthy(&(p26)) {
                                                                                                             if al_truthy(&(p27)) {
                                                                                                                 if al_truthy(&(p28)) {
-                                                                                                                    (if al_truthy(&(p29)) { (if al_truthy(&(p30)) { pt18c } else { None }) } else { None })
+                                                                                                                    if al_truthy(&(p29)) {
+                                                                                                                        (if al_truthy(&(p30)) { (if al_truthy(&(pt18c)) { pt21 } else { None }) } else { None })
+                                                                                                                    } else {
+                                                                                                                        None
+                                                                                                                    }
                                                                                                                 } else {
                                                                                                                     None
                                                                                                                 }
