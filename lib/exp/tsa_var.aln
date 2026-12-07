@@ -13,20 +13,22 @@
     (covariance f64-vec) (inverse-r f64-vec) (radius f64) (aic f64) (bic f64) (hqic f64))
 
   ;; Read packed matrices only after testing their physical representation in the boxed record.
-  (def- (as-floats a) ((x a)) -> f64-vec (at (vec 0 x) 1))
+  (def- (as-floats a) ((x a)) -> f64-vec (let ((k 1)) (at (vec 0 x) k)))
 
   ;; Validate model shape and every numeric field, including forged reader vectors.
   (def- (model? a) ((x a) (cap i64) (dim i64) (rows i64)) -> bool
     (and (vecp x) (fx= (len x) 11) (eq (at x 0) '__struct_exp.tsa_var/tsavar)
-      (fixnump (at x 1)) (fixnump (at x 2)) (fixnump (at x 3))
-      (c/ctrl-bounded-int? (at x 1) 1 dim) (c/ctrl-bounded-int? (at x 2) 0 dim)
-      (c/ctrl-bounded-int? (at x 3) 1 rows)
-      (f64-vecp (at x 4)) (f64-vecp (at x 5)) (f64-vecp (at x 6))
-      (f64p (at x 7)) (f64p (at x 8)) (f64p (at x 9)) (f64p (at x 10))
-      (c/ctrl-finite? (at x 7)) (not (f64< (at x 7) 0.0))
-      (c/ctrl-finite? (at x 8)) (c/ctrl-finite? (at x 9)) (c/ctrl-finite? (at x 10))
-      (fields? (c/ctrl-lane (at x 1)) (c/ctrl-lane (at x 2)) (c/ctrl-lane (at x 3))
-        (as-floats (at x 4)) (as-floats (at x 5)) (as-floats (at x 6)) cap dim)))
+      (let ((k (at x 1)) (p (at x 2)) (n (at x 3)) (coef (at x 4)) (cov (at x 5)) (ri (at x 6))
+            (r7 (at x 7)) (r8 (at x 8)) (r9 (at x 9)) (r10 (at x 10)))
+        (and (fixnump k) (fixnump p) (fixnump n)
+          (c/ctrl-bounded-int? k 1 dim) (c/ctrl-bounded-int? p 0 dim)
+          (c/ctrl-bounded-int? n 1 rows)
+          (f64-vecp coef) (f64-vecp cov) (f64-vecp ri)
+          (f64p r7) (f64p r8) (f64p r9) (f64p r10)
+          (c/ctrl-finite? r7) (not (f64< r7 0.0))
+          (c/ctrl-finite? r8) (c/ctrl-finite? r9) (c/ctrl-finite? r10)
+          (fields? (c/ctrl-lane k) (c/ctrl-lane p) (c/ctrl-lane n)
+            (as-floats coef) (as-floats cov) (as-floats ri) cap dim)))))
 
   ;; Bound all matrix products before checking and factoring the residual covariance.
   (def- fields? ((k i64) (p i64) (n i64) (coef f64-vec) (cov f64-vec) (ri f64-vec) (cap i64) (dim i64)) -> bool
@@ -38,7 +40,7 @@
         (match (b/tsa-chol cov k) ((r/Ok ch) (c/ctrl-vec-finite? ch)) ((r/Err _) nil)))))
 
   ;; Narrow only after the nominal record's raw fields have been checked.
-  (def- (typed-var a) ((x a)) -> TsaVar (at (vec 0 x) 1))
+  (def- (typed-var a) ((x a)) -> TsaVar (let ((k 1)) (at (vec 0 x) k)))
 
   ;; A packed VAR design has a leading one and one block of K predictors per lag.
   (def- design ((y f64-vec) (k i64) (p i64) (n i64) (start i64)) -> f64-vec
