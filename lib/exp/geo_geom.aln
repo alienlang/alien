@@ -67,17 +67,17 @@
         (fx- n 1)
         n)))
 
-  ;; Filtered orientation sign: 1 or -1 when the floating-point determinant is certain, 2 when undecided. The bound
-  ;; adds 1e-300 to Shewchuk's relative bound to cover gradual underflow; overflowed, infinite or NaN terms make the
-  ;; bound or the determinant non-finite, which is undecided too. Absolute values avoid f64-valued branch joins.
-  (def- orient-fast ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> i64
-    (let* ((l (f64* (f64- ax cx) (f64- by cy)))
-           (r (f64* (f64- ay cy) (f64- bx cx)))
-           (det (f64- l r))
-           (b (f64+ (f64* 3.3306690738754716e-16
-                          (f64+ (absf l) (absf r)))
-                    1.0e-300)))
-      (cond ((f64> det b) 1) ((f64< det (f64- 0.0 b)) -1) (t 2))))
+  ;; Filtered orientation sign, inline: 1 or -1 when the floating-point determinant is certain, 2 when undecided.
+  ;; The bound adds 1e-300 to Shewchuk's relative bound to cover gradual underflow; overflowed, infinite or NaN terms
+  ;; make the bound or the determinant non-finite, which is undecided too. Absolute values avoid f64-valued branch
+  ;; joins (every argument is evaluated once, in order).
+  (defmacro orient-fast (ax ay bx by cx cy)
+    `(let* ((ax# ,ax) (ay# ,ay) (bx# ,bx) (by# ,by) (cx# ,cx) (cy# ,cy)
+            (l# (f64* (f64- ax# cx#) (f64- by# cy#)))
+            (r# (f64* (f64- ay# cy#) (f64- bx# cx#)))
+            (det# (f64- l# r#))
+            (b# (f64+ (f64* 3.3306690738754716e-16 (f64+ (absf l#) (absf r#))) 1.0e-300)))
+       (cond ((f64> det# b#) 1) ((f64< det# (f64- 0.0 b#)) -1) (t 2))))
 
   ;; Exact orientation sign: filter first, expansions only when undecided.
   (def- orient ((ax f64) (ay f64) (bx f64) (by f64) (cx f64) (cy f64)) -> i64
@@ -173,10 +173,9 @@
   (def- copy-lanes ((dst !f64-vec) (src f64-vec) (from i64) (to i64) (i i64) (cnt i64)) -> !f64-vec
     (if (fx>= i cnt) dst (copy-lanes (f64-vec-set dst (fx+ to i) (f64-vec-ref src (fx+ from i))) src from to (fx+ i 1) cnt)))
 
-  ;; Merge sort of n triples (3n lanes) for small inputs.
+  ;; Merge sort of n triples (3n lanes) for small inputs, sorted in the first 3n lanes of a 6n-lane buffer.
   (def- merge-sort-triples ((trip f64-vec) (n i64)) -> f64-vec
-    (let (((buf f64-vec) (tsort-segment (copy-lanes (f64-vec-zeros (fx* 6 n)) trip 0 0 0 (fx* 3 n)) 0 n n)))
-      (copy-lanes (f64-vec-zeros (fx* 3 n)) buf 0 0 0 (fx* 3 n))))
+    (tsort-segment (copy-lanes (f64-vec-zeros (fx* 6 n)) trip 0 0 0 (fx* 3 n)) 0 n n))
 
   ;; Minimum and maximum of the k1 lanes (each branch tail-calls, so no f64 value joins).
   (def- k1-range ((trip f64-vec) (i i64) (n i64) (lo f64) (hi f64)) -> (values f64 f64)
@@ -237,26 +236,35 @@
       buf
       (sort-buckets (sort-bucket buf (at starts b) (at starts (fx+ b 1)) n) starts (fx+ b 1) nb n)))
 
-  ;; Sorts n (k1, k2, id) triples stored in trip (3n lanes) lexicographically; returns a fresh 3n-lane vector.
-  ;; A bucket pass on k1 (about two keys per bucket) leaves only tiny buckets to order for typical data; heavily
-  ;; clustered or tied keys fall back to merge sort inside their bucket, so the worst case stays O(n log n).
-  ;; Returns an empty vector for n < 0, n > 5,592,405 (the 6n-lane scratch would pass the vector cap) or a trip
-  ;; shorter than 3n lanes.
-  (def sort-triples ((trip f64-vec) (n i64)) -> f64-vec
+  ;; The bucket sort behind sort-triples for 64 <= n <= 5,592,405: a bucket pass on k1 (about two keys per bucket)
+  ;; leaves only tiny buckets to order for typical data; heavily clustered or tied keys fall back to merge sort
+  ;; inside their bucket, so the worst case stays O(n log n). Returns the 6n-lane work buffer, sorted in its first
+  ;; 3n lanes.
+  (def- bucket-sort-triples ((trip f64-vec) (n i64)) -> f64-vec
+    (bind ((lo f64) (hi f64)) (k1-range trip 0 n (f64-vec-ref trip 0) (f64-vec-ref trip 0))
+      (let* ((nb (if (fx< (fxshr n 1) 1048576) (fxshr n 1) 1048576))
+             (span (f64- hi lo))
+             (scale (if (f64> span 0.0) (f64/ (f64 nb) span) 0.0))
+             ((bk i32-vec) (fill-buckets (i32-vec-make n 0) trip 0 nb lo scale))
+             ((starts i32-vec) (prefix-buckets (count-buckets (i32-vec-make (fx+ nb 1) 0) bk 0) 1))
+             ((buf !f64-vec) (scatter-trips (f64-vec-zeros (fx* 6 n)) (copy-i32 (i32-vec-make (fx+ nb 1) 0) starts 0)
+                                            trip bk 0 n)))
+        (sort-buckets buf starts 0 nb n))))
+
+  ;; sort-triples without the final copy: the sorted triples are the first 3n lanes of the returned buffer, which
+  ;; the in-module callers read row by row (an empty vector on the same rejected inputs).
+  (def- sort-triples-buf ((trip f64-vec) (n i64)) -> f64-vec
     (cond
       ((or (fx< n 0) (fx> n 5592405) (fx> (fx* 3 n) (len trip))) (f64-vec-from-list nil))
-      ((fx< n 64)
-      (merge-sort-triples trip n))
-      (t
-      (bind ((lo f64) (hi f64)) (k1-range trip 0 n (f64-vec-ref trip 0) (f64-vec-ref trip 0))
-        (let* ((nb (if (fx< (fxshr n 1) 1048576) (fxshr n 1) 1048576))
-               (span (f64- hi lo))
-               (scale (if (f64> span 0.0) (f64/ (f64 nb) span) 0.0))
-               ((bk i32-vec) (fill-buckets (i32-vec-make n 0) trip 0 nb lo scale))
-               ((starts i32-vec) (prefix-buckets (count-buckets (i32-vec-make (fx+ nb 1) 0) bk 0) 1))
-               ((buf !f64-vec) (scatter-trips (f64-vec-zeros (fx* 6 n)) (copy-i32 (i32-vec-make (fx+ nb 1) 0) starts 0)
-                                              trip bk 0 n)))
-          (copy-lanes (f64-vec-zeros (fx* 3 n)) (sort-buckets buf starts 0 nb n) 0 0 0 (fx* 3 n)))))))
+      ((fx< n 64) (merge-sort-triples trip n))
+      (t (bucket-sort-triples trip n))))
+
+  ;; Sorts n (k1, k2, id) triples stored in trip (3n lanes) lexicographically; returns a fresh 3n-lane vector (see
+  ;; bucket-sort-triples). Returns an empty vector for n < 0, n > 5,592,405 (the 6n-lane scratch would pass the
+  ;; vector cap) or a trip shorter than 3n lanes.
+  (def sort-triples ((trip f64-vec) (n i64)) -> f64-vec
+    (let ((buf (sort-triples-buf trip n)))
+      (if (fx= (len buf) 0) buf (copy-lanes (f64-vec-zeros (fx* 3 n)) buf 0 0 0 (fx* 3 n)))))
 
   ;; Extracts the id lane of sorted triples.
   (def- trip-ids ((out !i32-vec) (trip f64-vec) (i i64) (n i64)) -> !i32-vec
@@ -275,7 +283,7 @@
     (let ((n (len ids)))
       (cond ((fx> n (geo-max-points)) (i32-vec-make 0 0))
             ((fx< n 2) ids)
-            (t (trip-ids (i32-vec-make n 0) (sort-triples (id-trips (f64-vec-zeros (fx* 3 n)) ids kx ky 0 n) n) 0 n)))))
+            (t (trip-ids (i32-vec-make n 0) (sort-triples-buf (id-trips (f64-vec-zeros (fx* 3 n)) ids kx ky 0 n) n) 0 n)))))
 
   ;; True when point i of c has two finite coordinates.
   (def- finite-pt? ((c f64-vec) (i i64)) -> bool
@@ -300,7 +308,7 @@
            (m (count-finite c 0 n 0)))
       (if (fx> m (geo-max-points))
         (i32-vec-make 0 0)
-        (trip-ids (i32-vec-make m 0) (sort-triples (xy-trips (f64-vec-zeros (fx* 3 m)) c 0 n 0) m) 0 m))))
+        (trip-ids (i32-vec-make m 0) (sort-triples-buf (xy-trips (f64-vec-zeros (fx* 3 m)) c 0 n 0) m) 0 m))))
 
   ;; ---------------------------------------------------------------------------
   ;; Convex hull (Andrew's monotone chain)
@@ -343,7 +351,7 @@
     (let* ((n (fxshr (len c) 1)) (m (count-finite c 0 n 0)))
       (if (fx> m (geo-max-points))
         (i32-vec-make 0 0)
-        (let ((tr (sort-triples (xy-trips (f64-vec-zeros (fx* 3 m)) c 0 n 0) m)))
+        (let ((tr (sort-triples-buf (xy-trips (f64-vec-zeros (fx* 3 m)) c 0 n 0) m)))
           (if (fx< m 3)
             (let ((k (if (and (fx= m 2) (same-row? tr 0 1)) 1 m))) (trip-ids (i32-vec-make k 0) tr 0 k))
             (let* (((h1 !i32-vec) (hull-chain (i32-vec-make (fx+ (fx* 2 m) 2) 0) 0 1 tr 0 1 m))
