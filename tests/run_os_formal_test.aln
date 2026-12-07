@@ -5,6 +5,9 @@
 ;;;   1. Self-test of the Lean lexical scanner (char literals, raw strings, primed idents, interpolation rejection).
 ;;;   2. Pure static audit on every .lean file: zero sorry/admit/axiom/native_decide/bv_decide/meta/macro/
 ;;;      guillemet escape hatches, strict local-module + Init import allowlist, zero em dashes, theorem floor.
+;;;      The audited public/total counts must also be the ones stated in README.md, docs/README.md,
+;;;      docs/ALIEN-OS-FORMAL.md, docs/benchmarks.md, docs/cli-and-tooling.md and
+;;;      docs/verification-and-security.md (9 claims, see `doc-count-claims`).
 ;;;   3. Canonical `run_verify.aln --scan-lean-file` on all 6 modules + `--verify-native` on os_spec_extract.aln.
 ;;;   4. With `lean` on PATH: builds all 6 modules in dependency order with `lean -DwarningAsError=true` into
 ;;;      an isolated temp dir, runs `#print axioms` on EVERY public theorem across all 6 files (joining
@@ -626,6 +629,61 @@
          (all-paths-covered-p (cdr lines) mods)
          (progn (print-err (cat "[FAIL] unaudited .lean file in bench/verify/os/: " p)) nil))))))
 
+;; Every doc location that states the AlienOS proof-suite counts, as `#(path expected-text)` pairs built
+;; from the audited public, total and module counts (the AGENTS.md doc-sync rule for theorem counts).
+(def- doc-count-claims ((npub i64) (ntot i64) (nmod i64)) -> (list (vec str))
+  (let ((p (str npub)) (tot (str ntot)) (m (str nmod)))
+    (list (vec "docs/ALIEN-OS-FORMAL.md" (cat "**" p " public theorems** (**" tot " total**"))
+          (vec "docs/ALIEN-OS-FORMAL.md" (cat "**" p " (" tot ")**"))
+          (vec "docs/cli-and-tooling.md" (cat m " modules, " p " public / " tot " total theorems"))
+          (vec "docs/verification-and-security.md" (cat "| " m " | " p " | " tot " | `make verify-os`"))
+          (vec "README.md" (cat "**" p "** public Lean 4 proofs."))
+          (vec "README.md" (cat "**" p " public (" tot " total)**"))
+          (vec "README.md" (cat "[" p " Lean 4 proofs](docs/ALIEN-OS-FORMAL.md)"))
+          (vec "docs/README.md" (cat "(" p " public / " tot " total theorems"))
+          (vec "docs/benchmarks.md" (cat "**" p "** public (`" tot "` total) Init-only Lean 4.36.0 microkernel proofs")))))
+
+;; One failure line per claim whose document text (keyed by path in `texts`) lacks the expected count text.
+(def- doc-count-errs ((claims (list (vec str))) (texts (map str str)) (acc (list str))) -> (list str)
+  (if (null claims) (reverse acc)
+    (let* ((c (car claims)) (want (at c 1)))
+      (doc-count-errs (cdr claims) texts
+                      (if (s/contains (get-or texts (at c 0) "") want) acc
+                        (cons (cat (at c 0) " must state `" want "`") acc))))))
+
+;; Concatenate each claim's expected text under its path (self-test fixture documents).
+(def- claim-texts ((claims (list (vec str))) (acc (map str str))) -> (map str str)
+  (if (null claims) acc
+    (let ((c (car claims)))
+      (claim-texts (cdr claims) (put acc (at c 0) (cat (get-or acc (at c 0) "") " " (at c 1)))))))
+
+;; The drift check accepts documents stating the current counts and flags every claim of stale ones.
+(def- doc-count-self-test () -> bool
+  (let ((claims (doc-count-claims 190 245 6)))
+    (and (null (doc-count-errs claims (claim-texts claims (map)) nil))
+         (fx= (length (doc-count-errs claims (claim-texts (doc-count-claims 185 221 6) (map)) nil))
+              (length claims)))))
+
+;; Read every claimed document once; a missing file reads as "" and so fails its claims.
+(def- read-claim-docs ((claims (list (vec str))) (acc (map str str))) -> (map str str) (!fs-ro !try)
+  (if (null claims) acc
+    (let ((path (at (car claims) 0)))
+      (read-claim-docs (cdr claims) (if (has acc path) acc (put acc path (sh/read-file-or path "")))))))
+
+;; Print each failure line to stderr.
+(def- print-errs ((errs (list str))) -> nil !io
+  (if (null errs) nil (progn (print-err (cat "[FAIL] doc count drift: " (car errs))) (print-errs (cdr errs)))))
+
+;; Fail when any document states public/total AlienOS theorem counts other than the audited ones.
+(def- check-doc-counts ((npub i64) (ntot i64)) -> bool (!io !fs-ro !try)
+  (let* ((claims (doc-count-claims npub ntot (len (os-lean-modules))))
+         (errs (doc-count-errs claims (read-claim-docs claims (map)) nil)))
+    (if (null errs)
+      (progn (print (cat "[PASS] doc counts: " (str npub) " public / " (str ntot) " total theorems stated in all "
+                         (str (length claims)) " doc locations"))
+             t)
+      (progn (print-errs errs) nil))))
+
 ;; Entrypoint: runs scanner self-test + static + native checks always, then Lean 4 checks when lean is on PATH.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -643,6 +701,8 @@
       ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
        (progn (print-err (cat "[FAIL] missing required headline theorem: "
                               (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
+      ((not (doc-count-self-test)) (progn (print-err "[FAIL] doc count drift self-test") 1))
+      ((not (check-doc-counts (len (at st 1)) (fx+ (len (at st 1)) (at st 2)))) 1)
       ((not (sh/exec-p alien)) (progn (print-err "[FAIL] build/alien not found") 1))
       ((not (sh/exec-p runner)) (progn (print-err "[FAIL] build/alien-run not found") 1))
       ((not (run-canonical-scan runner)) 1)

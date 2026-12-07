@@ -13,11 +13,10 @@
     hkdf-extract-impl hkdf-expand-impl hkdf-expand-label-impl derive-secret-impl zero-key
     hkdf-extract-h hkdf-expand-label-h derive-secret-h sha384-impl hmac-sha384-impl
     tls13-derive-hs-secrets tls13-derive-app-secrets tls13-finished-verify word64-add sha512-impl
-    ed-identity ed-table-store ed-table-entry ed-expand-secret
+    ed-expand-secret
     ed-hash-to-scalar p256-decode-public ecdsa-p256-verify-impl p256-scalar-ok ecdsa-p256-public-key-impl
     ecdsa-p256-sign-impl rsa-pss-sha256-verify-impl rsa-pkcs1-sha256-verify-impl der-wrap der-seq
     der-bitstring ed25519-oid P256Point)
-  (import exp.crypto_field25519)
   (import exp.crypto_scalar25519)
   (import result :as r)
   (import exp.x509_crypto :as x509c)
@@ -265,22 +264,6 @@
            (kb (cat k (zero-bytes (fx- 128 (len k))))))
       (sha384-impl (cat (xor-const-bytes kb 92 127 nil)
                         (sha384-impl (cat (xor-const-bytes kb 54 127 nil) msg))))))
-
-  ;; Ed25519 identity point.
-  (def ed-identity () -> (list Field) (list (fp-small 0) (fp-small 1) (fp-small 1) (fp-small 0)))
-
-  ;; Copy the four 5-limb coordinates of one point into its 20-limb slot of a flat table.
-  (def ed-table-store ((tbl (!i64-vec 320)) (pt (list Field)) (base i64)) -> (!i64-vec 320)
-    (let* (((tbl (!i64-vec 320)) (ed-table-store-field tbl (nth 0 pt) base))
-           ((tbl (!i64-vec 320)) (ed-table-store-field tbl (nth 1 pt) (fx+ base 5)))
-           ((tbl (!i64-vec 320)) (ed-table-store-field tbl (nth 2 pt) (fx+ base 10))))
-      (ed-table-store-field tbl (nth 3 pt) (fx+ base 15))))
-
-  ;; Read [digit]P; secret digits use the full masked scan, public ones a direct index.
-  (def ed-table-entry ((tbl (i64-vec 320)) (digit i64) (secret bool)) -> (list Field)
-    (let ((m (ed-table-masks digit secret)))
-      (list (ed-table-coord tbl m digit 0) (ed-table-coord tbl m digit 5)
-            (ed-table-coord tbl m digit 10) (ed-table-coord tbl m digit 15))))
 
   ;; Expand Ed25519 secret: returns (cons scalar prefix).
   (def ed-expand-secret ((seed str)) -> (pair str str)

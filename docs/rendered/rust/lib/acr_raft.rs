@@ -299,12 +299,12 @@ pub mod acr_raft {
         ]
     }
 
-    /// Staggered election timeout in ticks without leader contact (6..6+2(n-1)), varying per term
+    /// Deterministic staggered election timeout in ticks (6..6+2(n-1) in-memory, 10..10+4(n-1) persistent), rotated by term.
     /// so replicas rarely split votes.
     // local
-    fn election_ticks(st: RaftNodeState, n: i64) -> i64 {
+    fn election_ticks(st: RaftNodeState, n: i64, has_store: bool) -> i64 {
         let slots = (if (n > 0) { n } else { 1 });
-        al_wrap((rw::min_election_ticks() + al_wrap((2 * al_mod(al_wrap((raftnodestate_id(st) + al_wrap((3 * raftnodestate_term(st))))), slots)))))
+        al_wrap((rw::min_election_ticks_for(has_store) + al_wrap((rw::election_stagger_for(has_store) * al_mod(al_wrap((raftnodestate_id(st) + al_wrap((3 * raftnodestate_term(st))))), slots)))))
     }
 
     /// Return true when votes form a strict majority of total replicas.
@@ -1744,7 +1744,7 @@ pub mod acr_raft {
         let vs = raftnodert_voters(rt);
         match rpc {
             acr_raft::RaftRpc::RpcVoteReq(term, last_index, last_term) => {
-                if (raftnodert_leader_idle(rt) < rw::min_election_ticks()) {
+                if (raftnodert_leader_idle(rt) < rw::min_election_ticks_for((!raftnodert_store(rt).is_none()))) {
                     rt
                 } else {
                     let r = raft_request_vote(st, from, term, last_term, last_index);
@@ -1857,16 +1857,7 @@ pub mod acr_raft {
         let tag = al_at(cmd, 0);
         let nid = rs::parse_node_id(al_at(cmd, 1));
         let vs = raftnodert_voters(rt);
-        if (!al_truthy(&(raft_read_ready(st)))) {
-            send(
-                reply_to,
-                acr_raft::RaftReplyControl::RaftReply(
-                    ref_,
-                    acr_raft::RaftResult::ResNotLeader(raftnodestate_id(st))
-                )
-            );
-            rt
-        } else if ((raftnodert_config_index(rt) > raftnodestate_commit_index(st)) ||
+        if ((raftnodert_config_index(rt) > raftnodestate_commit_index(st)) ||
             (nid < 0) ||
             (al_eq(tag, sym("cfg-add")) && al_truthy(&(rs::voters_has(vs, nid)))) ||
             (al_eq(tag, sym("cfg-rem")) && ((!(al_truthy(&(rs::voters_has(vs, nid))))) || (vs.len() <= 1)))) {
@@ -1887,6 +1878,7 @@ pub mod acr_raft {
             let entry = raftnodestate_log(st1).get(idx);
             let pw = make_raftpendwrite(raftnodestate_term(st1), reply_to, ref_);
             let rt1 = set_st(rt, raftnodert_with_st(st1), raftnodert_with_voters(vs1), raftnodert_with_config_index(idx), raftnodert_with_n(vs1.len()), raftnodert_with_pend_w(map_put(raftnodert_pend_w(rt), idx, pw)));
+            let _hb = (if (!raftnodert_store(rt).is_none()) { broadcast_append(rt, None) } else { true });
             let mpr = persist_meta(rt1);
             let apr = (if al_truthy(&(tail(mpr))) { persist_append(head(mpr), vec![entry]) } else { mpr });
             if (!al_truthy(&(tail(apr)))) {
@@ -1918,7 +1910,16 @@ pub mod acr_raft {
         } else {
             match req {
                 acr_raft::RaftClientReq::ClientWrite(cmd) => {
-                    if al_truthy(&(config_cmd_p(cmd))) {
+                    if (!al_truthy(&(raft_read_ready(st)))) {
+                        send(
+                            reply_to,
+                            acr_raft::RaftReplyControl::RaftReply(
+                                ref_,
+                                acr_raft::RaftResult::ResNotLeader(raftnodestate_id(st))
+                            )
+                        );
+                        rt
+                    } else if al_truthy(&(config_cmd_p(cmd))) {
                         handle_config_write(rt, reply_to, ref_, cmd)
                     } else {
                         let st1 = raft_client_append(st, cmd);
@@ -2177,7 +2178,7 @@ pub mod acr_raft {
             if (!al_truthy(&(tail(rr)))) {
                 cons(head(rr), None)
             } else {
-                let rt1 = set_st(head(rr), raftnodert_with_down(None), raftnodert_with_acked(Map::new()), raftnodert_with_leader_hint(-1), raftnodert_with_idle(0), raftnodert_with_leader_idle(rw::min_election_ticks()));
+                let rt1 = set_st(head(rr), raftnodert_with_down(None), raftnodert_with_acked(Map::new()), raftnodert_with_leader_hint(-1), raftnodert_with_idle(0), raftnodert_with_leader_idle(rw::min_election_ticks_for(true)));
                 announce(rt1);
                 cons(rt1, true)
             }
@@ -2232,7 +2233,7 @@ pub mod acr_raft {
             let rt0 = raftnodert_with_leader_idle(rt, lidle);
             if (!(al_truthy(&(rs::voters_has(vs, raftnodestate_id(st)))))) {
                 rt0
-            } else if (idle >= election_ticks(st, vs.len())) {
+            } else if (idle >= election_ticks(st, vs.len(), (!raftnodert_store(rt).is_none()))) {
                 start_election(raftnodert_with_idle(rt0, 0))
             } else {
                 raftnodert_with_idle(rt0, idle)
@@ -2446,7 +2447,7 @@ pub mod acr_raft {
                 None,
                 None,
                 0,
-                rw::min_election_ticks(),
+                rw::min_election_ticks_for((!store.is_none())),
                 None,
                 vs,
                 vs,

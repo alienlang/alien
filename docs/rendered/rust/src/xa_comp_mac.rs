@@ -1208,6 +1208,8 @@ pub fn xa_builtin_info_ffi(name: Val) -> Val {
         vec![4, "rt_ffi_write_leb128", "rt_clo_ffi_write_leb128"]
     } else if (name == "ffi-write-zigzag") {
         vec![4, "rt_ffi_write_zigzag", "rt_clo_ffi_write_zigzag"]
+    } else if (name == "ffi-write-i64-dec") {
+        vec![4, "rt_ffi_write_i64_dec", "rt_clo_ffi_write_i64_dec"]
     } else if (name == "ffi-write-zigzag-from") {
         vec![5, "rt_ffi_write_zigzag_from", "rt_clo_ffi_write_zigzag_from"]
     } else if (name == "ffi-write-zigzag-array") {
@@ -3757,7 +3759,7 @@ pub fn xa_typ_builtin_ret_fix(hname: Val, argc: Val) -> Val {
             0
         }
     } else if (argc == 4) {
-        if al_truthy(&(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag"))) {
+        if al_truthy(&(xa_str_in(hname, "bytes-find-byte-in", "sys-fd-write-bytes", "crc32c-u8-vec", "crc32c-str", "ffi-write-leb128", "ffi-write-zigzag", "ffi-write-i64-dec"))) {
             1
         } else {
             0

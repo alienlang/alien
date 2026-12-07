@@ -348,7 +348,9 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_ffi_write_leb128") or
         al_equal(rtn, "rt_ffi_write_zigzag") or
         al_equal(rtn, "rt_ffi_write_zigzag_from") or
-        al_equal(rtn, "rt_ffi_write_zigzag_array")):
+        al_equal(rtn, "rt_ffi_write_zigzag_array") or
+        al_equal(rtn, "rt_ffi_write_bytes") or
+        al_equal(rtn, "rt_ffi_write_i64_dec")):
         return "fix"
     elif (al_equal(rtn, "rt_ffi_write_i64") or
         al_equal(rtn, "rt_ffi_write_i32") or
@@ -2089,7 +2091,10 @@ def xa_air_opt_h_inline_leaf_rt_p(rt_name):
                                                                                                     al_equal(rt_name, "rt_ffi_write_zigzag") or
                                                                                                     (
                                                                                                         al_equal(rt_name, "rt_ffi_write_zigzag_from") or
-                                                                                                        al_equal(rt_name, "rt_ffi_write_zigzag_array")
+                                                                                                        (
+                                                                                                            al_equal(rt_name, "rt_ffi_write_zigzag_array") or
+                                                                                                            (al_equal(rt_name, "rt_ffi_write_bytes") or al_equal(rt_name, "rt_ffi_write_i64_dec"))
+                                                                                                        )
                                                                                                     )
                                                                                                 )
                                                                                             )

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 14 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 16 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -18,7 +18,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_raft_wire
 
-// export: packedappend, pack-append, packed-from, packed-to, packed-term, packed-ok, packed-match, packed-round, tick-ms, max-batch, compact-threshold, min-election-ticks, node-group, chaos-hit, fill-groups-ids
+// export: packedappend, pack-append, packed-from, packed-to, packed-term, packed-ok, packed-match, packed-round, tick-ms, max-batch, compact-threshold, min-election-ticks, min-election-ticks-for, election-stagger-for, node-group, chaos-hit, fill-groups-ids
 
 /** Two immediate fixnums use ACR's inline pair transport without a wire encode or decode. */
 /** @typedef {[bigint, bigint]} AcrRaftWire__PackedAppend */
@@ -106,6 +106,29 @@ function acr_raft_wire__compactThreshold() {
 /** @returns {bigint} */
 function acr_raft_wire__minElectionTicks() {
   return 6n;
+}
+
+/**
+ * Disk-backed persistent replicas need wider election timeouts (250 ms) and stagger (100 ms) so
+ * multi-fsync meta/WAL writes do not trigger spurious step-downs or even-quorum split-vote livelocks.
+ */
+/** @param {boolean} hasStore @returns {bigint} */
+function acr_raft_wire__minElectionTicksFor(hasStore) {
+  if (al_truthy(hasStore)) {
+    return 10n;
+  } else {
+    return 6n;
+  }
+}
+
+/** Per-slot election stagger in ticks (100 ms persistent so meta fsync beats the next voter, 50 ms in-memory). */
+/** @param {boolean} hasStore @returns {bigint} */
+function acr_raft_wire__electionStaggerFor(hasStore) {
+  if (al_truthy(hasStore)) {
+    return 4n;
+  } else {
+    return 2n;
+  }
 }
 
 /** Return the partition label of one node id (default 0). */

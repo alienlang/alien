@@ -288,6 +288,205 @@
       (cons (list "gen" "migration" "match") "collision on match")
       (cons (list "gen" "migration" "migrationplan-with-up") "collision on migrationplan-with-up"))))
 
+;; Use the real, effectful board route table and generated API field projection.
+(def- mvc-cli-test-openapi-meta () -> str
+  (cat "(import result :as res)\n(import exp.mvc.schema :as schema)\n(import exp.web.openapi :as oa)\n"
+       "(import exp.mvc.openapi :as api)\n(def (pick a) ((x a)) -> a x)\n"
+       "(def mvc-openapi-cfg () -> api/MvcApiCfg\n"
+       "  (api/make-mvcapicfg \"Board\" \"1\" \"\" nil \"http://127.0.0.1:8080\" t (board-routes-table)\n"
+       "    (list (api/api-model (boardpost-api-name) (boardpost-api-fields) (boardpost-api-secret-names))) nil\n"
+       "    (list (api/make-apibinding \"boardctrl-json\" nil nil (oa/ShapeJsonArray (boardpost-api-name)) 200 \"application/json\" \"\"))\n"
+       "    nil nil t nil))\n"))
+
+;; Detect sibling staging leaks without shell globs or assuming an empty fixture directory.
+(def- mvc-cli-test-no-stage-p ((xs MvcCliArgs)) -> bool
+  (or (null xs) (and (not (s/starts-with (car xs) ".alien-mvc-gen-")) (mvc-cli-test-no-stage-p (cdr xs)))))
+
+;; Count LF bytes independently of how line splitting treats a terminal newline.
+(def- mvc-cli-test-byte-line ((bytes str) (i i64) (line i64)) -> i64
+  (if (fx>= i (len bytes)) line
+    (mvc-cli-test-byte-line bytes (fx+ i 1) (if (fx= (byte bytes i) 10) (fx+ line 1) line))))
+
+;; A generated artifact must round-trip through --check, print no check output, and flag one appended byte.
+(def- mvc-cli-test-artifact ((args MvcCliArgs) (path str) (marker str)) -> bool (!io !fs !exec)
+  (let* ((out (mvc-cli-test-cli args)) (bytes (at out 1))
+         (cmd (append args (list "--check" path))))
+    (mvc-cli-test-result out (and (fx= (at out 0) 0) (s/contains bytes marker) (s/ends-with bytes "\n")
+                                  (not (s/ends-with bytes "\n\n"))) "canonical artifact stdout")
+    (write-file path bytes)
+    (let ((same (mvc-cli-test-cli cmd)))
+      (mvc-cli-test-result same (and (fx= (at same 0) 0) (equal (at same 1) "")) "stdout then --check"))
+    (write-file path (cat bytes "x"))
+    (let ((different (mvc-cli-test-cli cmd)))
+      (mvc-cli-test-result different (and (fx= (at different 0) 1) (equal (at different 1) "")
+        (s/contains (at different 2) (cat "drift in " path " at line " (str (mvc-cli-test-byte-line bytes 0 1)))))
+        "--check reports one-byte drift at the first differing line"))))
+
+;; Generate JSON and both clients from the same checked-in board app, not a translated route fixture.
+(def- mvc-cli-test-openapi-board ((dir str) (meta str) (board str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((from (list "--file" meta "--routes-from" board)))
+    (write-file meta (mvc-cli-test-openapi-meta))
+    (let ((raw (mvc-cli-test-run (list "./build/alien" "--lib-dir" "lib" "--caps" "none" "--strict-types" "-O2"
+                                    "--file" board "--out-elf" (sh/path-join dir "unexpected-board")))))
+      (mvc-cli-test-result raw (and (not (fx= (at raw 0) 0)) (s/contains (at raw 2) "Capability error"))
+        "effectful board itself cannot compile with --caps none"))
+    (mvc-cli-test-artifact (append (list "gen" "openapi") from) (sh/path-join dir "board.json") "boardctrl_json")
+    (mvc-cli-test-artifact (append (list "gen" "client" "--lang" "ts") from) (sh/path-join dir "board.ts") "Promise<boardpost[]>")
+    (mvc-cli-test-artifact (append (list "gen" "client" "--lang" "aln") from) (sh/path-join dir "board.aln") "/oa-media-json-p")
+    (write-file meta (cat "(import exp.mvc.core :as core)\n" (mvc-cli-test-openapi-meta)))
+    (let ((r (mvc-cli-test-cli (append (list "gen" "openapi") from))) (helpers (sh/path-join dir "with_helpers.aln")))
+      (mvc-cli-test-result r (fx= (at r 0) 0) "staged constructors resolve with an existing aliased core import")
+      (write-file helpers (cat (read-file board)
+        "\n(def- render-thing-table ((x i64)) -> i64 x)\n"
+        "(def render-posts-table () -> str (cat \"ordinary\" \" helper\"))\n"
+        "(def render-routes-table () -> str (cat \"not a\" \" route table\"))\n"
+        "(def render-api-name () -> str (cat \"not a\" \" schema\"))\n"
+        "(def- render-api-fields ((x i64)) -> i64 x)\n"))
+      (let ((with-helpers (mvc-cli-test-cli (list "gen" "openapi" "--file" meta "--routes-from" helpers))))
+        (mvc-cli-test-result with-helpers (and (fx= (at with-helpers 0) 0) (equal (at with-helpers 2) "")
+          (equal (at with-helpers 1) (at r 1))) "ordinary table and API helpers do not affect OpenAPI extraction")))
+    (mvc-cli-test-check (mvc-cli-test-no-stage-p (sys-readdir dir)) "successful generation removes sibling stage")))
+
+;; Assert the tool fails before writing bytes, with an error that identifies the rejected input.
+(def- mvc-cli-test-openapi-error ((args MvcCliArgs) (message str)) -> bool (!io !exec)
+  (let ((r (mvc-cli-test-cli args)))
+    (mvc-cli-test-result r (and (fx= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) message)) message)))
+
+;; Collision fixtures cover local, generic and macro-generated declarations in the expanded inventory.
+(def- mvc-cli-test-openapi-collisions ((dir str) (meta str) (board str)) -> bool (!io !fs !exec)
+  (let ((from (list "gen" "openapi" "--file" meta "--routes-from" board))
+        (duplicate (sh/path-join dir "duplicate.aln"))
+        (src "(import exp.mvc.schema :as s)\n(s/defschema App (:table-id 20) (:pk id i64))\n"))
+    (write-file meta (cat (mvc-cli-test-openapi-meta) "(def- board-routes-table () -> str \"collision\")\n"))
+    (mvc-cli-test-openapi-error from "extracted definition board-routes-table")
+    (write-file meta (cat (mvc-cli-test-openapi-meta) "(defmacro clash () '(def boardpost-api-fields () -> str \"collision\")) (clash)\n"))
+    (mvc-cli-test-openapi-error from "extracted definition boardpost-api-fields")
+    (write-file meta (cat (mvc-cli-test-openapi-meta) "(def (boardpost-api-name a) ((x a)) -> a x)\n"))
+    (mvc-cli-test-openapi-error from "extracted definition boardpost-api-name")
+    (write-file meta (mvc-cli-test-openapi-meta))
+    (write-file duplicate (cat src "(def app-api-name () -> str \"duplicate\")\n"))
+    (mvc-cli-test-openapi-error (list "gen" "openapi" "--file" meta "--routes-from" duplicate) "duplicate extracted definition app-api-name")
+    (write-file duplicate (cat "(def app-api-name () -> str (cat \"not\" \"literal\"))\n" src))
+    (mvc-cli-test-openapi-error (list "gen" "openapi" "--file" meta "--routes-from" duplicate) "app-api-name is not an extractable name")))
+
+;; Module, ambient declarations, invalid entry names and failed compilation must never leave a stage behind.
+(def- mvc-cli-test-openapi-rejections ((dir str) (meta str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((cmd (list "gen" "openapi" "--file" meta)) (ambient (sh/path-join dir "ambient.aln"))
+         (wrapper (sh/path-join dir "wrapper.aln")))
+    (write-file meta "(module metadata (import missing.deliberately) (export fn))")
+    (mvc-cli-test-openapi-error cmd "module metadata files are not supported in v1")
+    (mvc-cli-test-openapi-error (append cmd (list "--fn" "invalid space")) "invalid --fn identifier")
+    (mvc-cli-test-openapi-error (append cmd (list "--fn" "x) (boom")) "invalid --fn identifier")
+    (mvc-cli-test-openapi-error (append cmd (list "--fn" "mvc__x")) "invalid --fn identifier")
+    (write-file meta (cat (mvc-cli-test-openapi-meta) "(struct Ambient (name str))"))
+    (mvc-cli-test-openapi-error cmd "unsupported top-level form struct ambient")
+    (write-file meta (cat (mvc-cli-test-openapi-meta) "(data (Ambient a) (AmbientValue (v a)))"))
+    (mvc-cli-test-openapi-error cmd "unsupported top-level form data ambient")
+    (write-file ambient "(module ambient (export ok) (def ok () -> i64 42)) (struct Ambient (name str))")
+    (write-file wrapper "(module wrapper (import ambient :as a) (export ok) (def ok () -> i64 (a/ok)))")
+    (write-file meta (cat "(import ambient :as a)\n" (mvc-cli-test-openapi-meta)))
+    (mvc-cli-test-openapi-error cmd "must contain exactly one (module ambient ...) form; found struct")
+    (write-file meta (cat "(import wrapper :as w)\n" (mvc-cli-test-openapi-meta)))
+    (mvc-cli-test-openapi-error cmd "must contain exactly one (module ambient ...) form; found struct")
+    (write-file meta "(def unrelated () -> i64 0)")
+    (mvc-cli-test-openapi-error cmd "does not define mvc-openapi-cfg")
+    (write-file meta (cat "(import exp.mvc.openapi :as api)\n"
+      "(def mvc-openapi-cfg () -> api/MvcApiCfg !io (print \"must not run\")"
+      " (api/make-mvcapicfg \"A\" \"1\" \"\" nil \"http://127.0.0.1:8080\" nil nil nil nil nil nil nil t nil))"))
+    (mvc-cli-test-openapi-error cmd "Capability error")
+    (mvc-cli-test-check (mvc-cli-test-no-stage-p (sys-readdir dir)) "failed generation removes sibling stage")))
+
+;; Exercise the two-final-LF formatter case using a pure local emitter, without adding a test switch to the CLI.
+(def- mvc-cli-test-openapi-newlines ((dir str)) -> bool (!io !fs !exec)
+  (let* ((root (sh/path-join dir "lf")) (exp (sh/path-join root "exp")) (mvc (sh/path-join exp "mvc"))
+         (meta (sh/path-join root "meta.aln")))
+    (mvc-cli-test-check (and (sys-mkdir root) (sys-mkdir exp) (sys-mkdir mvc)) "create local module hierarchy")
+    (write-file (sh/path-join mvc "openapi.aln")
+      "(module exp.mvc.openapi (import result :as res) (export mvc-openapi-render) (def mvc-openapi-render ((kind str) (cfg i64)) -> (res/Result str str) (res/Ok \"payload\\n\\n\")))")
+    (write-file meta "(def custom-cfg () -> i64 42)")
+    (mvc-cli-test-artifact (list "gen" "openapi" "--file" meta "--fn" "custom-cfg") (sh/path-join root "bytes") "payload")))
+
+;; A mixed response fixture for actually executing both generated clients.
+(def- mvc-cli-test-client-meta () -> str
+  (cat "(import exp.mvc.openapi :as api)\n(import exp.mvc.core :as c)\n(import exp.web.openapi :as oa)\n"
+       "(def route ((m str) (p str) (h str)) -> c/RouteDoc (c/make-routedoc m p h 'session 'json \"\"))\n"
+       "(def mvc-openapi-cfg () -> api/MvcApiCfg\n"
+       " (api/make-mvcapicfg \"Client Fixture\" \"1\" \"\" nil \"http://127.0.0.1:8080\" nil\n"
+       "  (list (route \"GET\" \"/obj\" \"Obj\") (route \"GET\" \"/arr\" \"Arr\") (route \"GET\" \"/text\" \"Note\")\n"
+       "        (route \"GET\" \"/html\" \"Page\") (route \"HEAD\" \"/obj\" \"Empty\")\n"
+       "        (route \"DELETE\" \"/gone\" \"Gone\") (route \"POST\" \"/reset\" \"Reset\")) nil nil\n"
+       "  (list (api/make-apibinding \"Obj\" nil nil (oa/ShapeJsonObject \"Item\") 200 \"application/problem+json\" \"\")\n"
+       "        (api/make-apibinding \"Arr\" nil nil (oa/ShapeJsonArray \"Item\") 200 \"application/json\" \"\")\n"
+       "        (api/make-apibinding \"Note\" nil nil (oa/ShapeText) 200 \"text/plain\" \"\")\n"
+       "        (api/make-apibinding \"Page\" nil nil (oa/ShapeHtml) 200 \"text/html\" \"\")\n"
+       "        (api/make-apibinding \"Empty\" nil nil (oa/ShapeNone) 200 \"\" \"\")\n"
+       "        (api/make-apibinding \"Gone\" nil nil (oa/ShapeNone) 204 \"\" \"\")\n"
+       "        (api/make-apibinding \"Reset\" nil nil (oa/ShapeNone) 205 \"\" \"\"))\n"
+       "  nil t t (list (oa/make-oaschema \"Item\" \"\" nil))))\n"))
+
+;; Compile and execute real generated Alien parsers with heterogeneous JSON and exact text media checks.
+(def- mvc-cli-test-aln-response ((dir str) (meta str)) -> bool (!io !fs !exec)
+  (let ((driver (sh/path-join dir "client_test.aln")))
+    (mvc-cli-test-generate (list "client" "--lang" "aln" "--file" meta) (sh/path-join dir "client_fixture_client.aln"))
+    (write-file driver
+      (cat "(import client_fixture_client :as client)\n(import result :as r)\n"
+           "(def main () -> i64\n"
+           " (if (and (match (client/obj-parse \"Application/JSON; charset=utf-8\" \"{}\") ((r/Ok v) (mapp v)) (_ nil))\n"
+           "          (match (client/arr-parse \"application/problem+json\" \"[]\") ((r/Ok v) (vecp v)) (_ nil))\n"
+           "          (equal (client/note-parse \"Text/Plain\" \"raw\") (r/Ok \"raw\"))\n"
+           "          (equal (client/page-parse \"text/html; charset=utf-8\" \"<p>x</p>\") (r/Ok \"<p>x</p>\"))\n"
+           "          (r/err-p (client/note-parse \"text/html\" \"raw\"))\n"
+           "          (r/err-p (client/obj-parse \"text/plain\" \"{}\"))\n"
+           "          (equal (client/empty-parse \"application/json\" \"\") (r/Ok nil))\n"
+           "          (equal (client/gone-parse \"\" \"x\") (r/Ok nil))\n"
+           "          (equal (client/reset-parse \"text/plain\" \"\") (r/Ok nil))) 42 0))\n"))
+    (mvc-cli-test-pure driver "generated Alien parsers accept JSON family, exact text types, and ignore bodyless payloads")))
+
+;; Execute generated TypeScript in Node with a fetch double that detects even an attempted empty-body read.
+(def- mvc-cli-test-ts-response ((node str) (dir str) (meta str)) -> bool (!io !fs !exec)
+  (let ((driver (sh/path-join dir "client_test.mjs")))
+    (mvc-cli-test-generate (list "client" "--lang" "ts" "--file" meta) (sh/path-join dir "client.ts"))
+    (write-file driver
+      (cat "import { ApiClient, ApiError } from './client.ts';\n"
+           "import assert from 'node:assert/strict';\n"
+           "let media, body, status = 200, reads = 0;\n"
+           "const client = new ApiClient({ baseUrl: 'http://127.0.0.1', fetch: async (url, init) => {\n"
+           "  assert.equal(init.credentials, 'same-origin');\n"
+           "  return { ok: status < 300, status, headers: new Headers(media ? { 'Content-Type': media } : {}),\n"
+           "           text: async () => { reads++; return body; } };\n"
+           "} });\n"
+           "media = 'Application/JSON; charset=utf-8'; body = '{\"v\":1}'; assert.deepEqual(await client.Obj(), {v:1});\n"
+           "media = 'application/problem+json'; body = '[]'; assert.deepEqual(await client.Arr(), []);\n"
+           "media = 'Text/Plain'; body = 'raw'; assert.equal(await client.Note(), 'raw');\n"
+           "media = 'text/html; charset=utf-8'; body = '<p>x</p>'; assert.equal(await client.Page(), '<p>x</p>');\n"
+           "await assert.rejects(client.Note(), ApiError); await assert.rejects(client.Obj(), ApiError);\n"
+           "const before = reads; media = 'application/json'; body = ''; assert.equal(await client.Empty(), undefined);\n"
+           "status = 204; media = null; body = 'x'; assert.equal(await client.Gone({ csrf: 'test' }), undefined);\n"
+           "status = 205; media = 'text/plain'; body = ''; assert.equal(await client.Reset({ csrf: 'test' }), undefined);\n"
+           "assert.equal(reads, before); status = 404; await assert.rejects(client.Empty(), ApiError);\n"))
+    (let ((r (mvc-cli-test-run (list node "--experimental-strip-types" driver))))
+      (mvc-cli-test-result r (fx= (at r 0) 0) "generated TS client respects each wire shape and cookie policy"))))
+
+;; Execute the Alien client always and the TS client when a Node with native TS support is available.
+(def- mvc-cli-test-client-responses ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((meta (sh/path-join dir "client_meta.aln")) (node (sh/which "node")))
+    (write-file meta (mvc-cli-test-client-meta))
+    (mvc-cli-test-aln-response dir meta)
+    (cond
+      ((null node) (print "[SKIP] generated TS client: node not found") t)
+      ((not (fx= (at (mvc-cli-test-run (list node "--experimental-strip-types" "--version")) 0) 0))
+       (print "[SKIP] generated TS client: node TypeScript stripping not available") t)
+      (t (mvc-cli-test-ts-response node dir meta)))))
+
+;; Run the full generator and staging matrix in the same scratch tree as the existing CLI integration suite.
+(def- mvc-cli-test-openapi ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((meta (sh/path-join dir "metadata.aln")) (board "examples/mvc/alienmvc_board.aln"))
+    (mvc-cli-test-openapi-board dir meta board)
+    (mvc-cli-test-openapi-collisions dir meta board)
+    (mvc-cli-test-openapi-rejections dir meta)
+    (mvc-cli-test-openapi-newlines dir)
+    (mvc-cli-test-client-responses dir)))
+
 ;; Run the CLI against isolated, generated and hand-written fixture apps.
 (def- mvc-cli-test-suite ((dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((help (mvc-cli-test-cli (list "--help"))) (space (sh/path-join dir "with space")))
@@ -304,6 +503,7 @@
     (mvc-cli-test-app-commands space)
     (mvc-cli-test-relative-temp space)
     (mvc-cli-test-toolchain space)
+    (mvc-cli-test-openapi space)
     (mvc-cli-test-preview space)
     (print "AlienMVC CLI: all checks passed")
     0))
