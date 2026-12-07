@@ -1,3 +1,4 @@
+#!/usr/bin/env alien-run
 ;;; Wave 6: Qwen3-235B-A22B (or any Qwen3-MoE) W4A16 serving with TP attention + EP MoE on W CUDA ranks (default 8).
 ;;;   --mode gen   --weights DIR --spec SPEC.json --out OUT.json
 ;;;       Greedy generation of every prompt in SPEC (bench/ml/w6/w6_tok.py encode --family qwen3) on a B = 1 engine;
@@ -7,6 +8,10 @@
 ;;;   (both modes: --moe-tp N caps the expert-TP width, 0 = automatic, 1 = pure EP)
 ;;;       Decode throughput: one engine per batch (capacity = the largest context whose KV fits --kv-gib per rank);
 ;;;       each context starts every row at that position (synthetic KV history, real weights and routing).
+;;;   --mode prefill --weights DIR --batches 1,8 --contexts 512,2048 [--reps 2]
+;;;       Prefill throughput (Wave 7): bp synthetic prompts of S tokens per q8-prefill! call (best of --reps TTFTs).
+;;;   (all modes: --tcmoe 1 opts into the tensor-core grouped MoE; bench mode: --seed distinct (default) starts every row
+;;;    on a different token, --seed same on token 9 for every row, which routes all rows to the same experts)
 ;;; Compile from the repository root, then run under every GPU lock:
 ;;;   build/alien --lib-dir lib --file bench/ml/w6/bench_qwen3_235b_tp8.aln --out-elf /tmp/b235
 ;;;   /tmp/b235 --call main -- --mode gen --weights /abs/ckpt --spec spec.json --out out.json
@@ -112,7 +117,7 @@
          (pv (sj/jget-vec dec "prompts" (vec)))
          (sv (sj/jget-vec dec "stop_ids" (vec)))
          (stops (vec-ints sv 0 (len sv) nil))
-         (e (must "engine" (q8/q8-engine-new! sess md 1 (spec-capacity pv 0 64) t)))
+         (e (must "engine" (q8/q8-engine-new-tc! sess md 1 (spec-capacity pv 0 64) t (tc-opt))))
          (res (gen-all! sess e pv 0 stops nil))
          (used (vram-used sess))
          (info (must "info" (rt/rt-info sess))))
@@ -142,11 +147,48 @@
     ((fx> (car ctxs) cap)
      (progn (print (cat "Q235_SKIP " (str rank) " " (str b) " " (str (car ctxs)) " kv_budget"))
             (ctx-points! sess e rank b (cdr ctxs) cap steps warmup)))
-    (t (let* ((r (must "bench" (q8/q8-bench-preseed! sess e (car ctxs) warmup steps)))
+    (t (let* ((r (must "bench" (q8/q8-bench-preseed-ex! sess e (car ctxs) warmup steps (seed-toks b))))
               (ns (nth 0 r)))
          (print (cat "Q235_ROW " (str rank) " " (str b) " " (str (car ctxs)) " " (str steps) " " (str (fx/ ns 1000)) " "
                      (s/fmt-f64-1 (f64/ (f64* 1000000000.0 (f64 (fx* b steps))) (f64 ns)))))
          (ctx-points! sess e rank b (cdr ctxs) cap steps warmup)))))
+
+;; The --tcmoe / --seed options (read from the rank's argv).
+(def- tc-opt () -> bool !io
+  (equal (option (cdr (sys-argv)) "--tcmoe" "0") "1"))
+
+;; Start token of each of b rows: distinct (default) or token 9 everywhere (--seed same).
+(def- seed-toks ((b i64)) -> (list i64) !io
+  (seed-loop (equal (option (cdr (sys-argv)) "--seed" "distinct") "same") b nil))
+
+;; Builds the seed list from row b - 1 down to 0.
+(def- seed-loop ((same bool) (b i64) (acc (list i64))) -> (list i64)
+  (if (fx<= b 0) acc (seed-loop same (fx- b 1) (cons (if same 9 (fx+ 1000 (fx* 1777 (fx- b 1)))) acc))))
+
+;; Prefill worker: one engine per batch, every context that fits it (prints Q235_PREFILL rank batch ctx ms tok_s).
+(def- prefill-rank! ((sess rt/RtSession) (md q8/Q8Model) (rank i64) (bs (list i64)) (ctxs (list i64)) (reps i64))
+  -> i64 (!io !fs !fs-ro !net !try)
+  (if (null bs)
+    0
+    (let* ((b (car bs)) (top (fold-max ctxs 0))
+           (e (must "engine" (q8/q8-engine-new-tc! sess md b (fx+ top 16) t (tc-opt)))))
+      (prefill-points! sess e rank b ctxs reps)
+      (q8/q8-engine-free! sess e)
+      (prefill-rank! sess md rank (cdr bs) ctxs reps))))
+
+;; Largest element of xs (or best).
+(def- fold-max ((xs (list i64)) (best i64)) -> i64
+  (if (null xs) best (fold-max (cdr xs) (if (fx> (car xs) best) (car xs) best))))
+
+;; One Q235_PREFILL line per context.
+(def- prefill-points! ((sess rt/RtSession) (e q8/Q8Engine) (rank i64) (b i64) (ctxs (list i64)) (reps i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (if (null ctxs)
+    t
+    (let* ((ns (must "prefill" (q8/q8-bench-prefill! sess e b (car ctxs) reps))))
+      (print (cat "Q235_PREFILL " (str rank) " " (str b) " " (str (car ctxs)) " " (s/fmt-f64-1 (f64/ (f64 ns) 1000000.0)) " "
+                  (s/fmt-f64-1 (f64/ (f64* 1000000000.0 (f64 (fx* b (car ctxs)))) (f64 ns)))))
+      (prefill-points! sess e rank b (cdr ctxs) reps))))
 
 ;; Throughput worker: one engine per batch.
 (def- bench-rank! ((sess rt/RtSession) (md q8/Q8Model) (rank i64) (bs (list i64)) (ctxs (list i64)) (steps i64)
@@ -157,7 +199,7 @@
            (top (fit-ctx ctxs b (fx* 94 512) (fx* kv-gib 1073741824) 0)))
       (if (fx> top 0)
         (let* ((t0 (sys-time-ns))
-               (e (must "engine" (q8/q8-engine-new! sess md b (fx+ top (fx+ steps (fx+ warmup 2))) t))))
+               (e (must "engine" (q8/q8-engine-new-tc! sess md b (fx+ top (fx+ steps (fx+ warmup 2))) t (tc-opt)))))
           (if (fx= rank 0) (print (cat "Q235_ENGINE " (str b) " cap=" (str top) " build_ms=" (s/fmt-f64-1 (ms-since t0))
                                        " vram_used=" (str (vram-used sess)))) nil)
           (ctx-points! sess e rank b ctxs top steps warmup)
@@ -179,13 +221,19 @@
          (load-ms (ms-since t0))
          (_p (print (cat "W6_Q235_LOADED rank=" (str rank) " load_ms=" (s/fmt-f64-1 load-ms) " weight_bytes="
                          (str (q8/q8model-weight-bytes md)) " vram_used=" (str (vram-used sess)))))
-         (rc (if (equal (option args "--mode" "bench") "gen")
-               (gen-rank! sess md rank (option args "--spec" "") (option args "--out" "/tmp/w6_q235_gen.json")
-                          (option args "--dir" "/tmp") load-ms)
-               (bench-rank! sess md rank (int-list (option args "--batches" "1,4,8,16,32") 1 64)
+         (mode (option args "--mode" "bench"))
+         (rc (cond
+               ((equal mode "gen")
+                (gen-rank! sess md rank (option args "--spec" "") (option args "--out" "/tmp/w6_q235_gen.json")
+                           (option args "--dir" "/tmp") load-ms))
+               ((equal mode "prefill")
+                (prefill-rank! sess md rank (int-list (option args "--batches" "1") 1 64)
+                               (int-list (option args "--contexts" "512,2048") 1 32700)
+                               (number (option args "--reps" "2") 1 20)))
+               (t (bench-rank! sess md rank (int-list (option args "--batches" "1,4,8,16,32") 1 64)
                             (int-list (option args "--contexts" "512,2048,8192") 1 32700)
                             (number (option args "--steps" "32") 1 1000) (number (option args "--warmup" "4") 1 100)
-                            (number (option args "--kv-gib" "40") 1 60)))))
+                            (number (option args "--kv-gib" "40") 1 60))))))
     (q8/q8-model-free! sess md)
     (must "destroy" (rt/rt-dist-destroy sess pg))
     (if (fx= (must "stop" (rt/rt-stop sess)) 0) rc (error "daemon shutdown failed"))))

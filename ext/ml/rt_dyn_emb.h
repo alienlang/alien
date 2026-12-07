@@ -76,6 +76,7 @@ typedef struct {
     uint64_t inserts;
     uint64_t evictions;
     size_t total_bytes; /* weights + all metadata allocations */
+    const void *owner;  /* creating in-process context (g_rt_reg_owner), NULL in the daemon */
 } RtDynEmb;
 
 static RtDynEmb g_dyn_emb[RT_DYN_EMB_MAX_TABLES];
@@ -102,7 +103,7 @@ static inline RtDynEmb *rt_dyn_emb_lookup(uint64_t h) {
     int idx = (int)(((h >> RT_HANDLE_SLOT_BITS) & 0x3Fu) - 1u);
     uint64_t gen = h >> RT_DYN_EMB_GEN_SHIFT;
     RtDynEmb *e = &g_dyn_emb[idx];
-    if (!e->in_use || e->gen != gen) return NULL;
+    if (!e->in_use || e->gen != gen || e->owner != g_rt_reg_owner) return NULL;
     return e;
 }
 
@@ -156,7 +157,7 @@ static int rt_dyn_emb_epoch_sweep(RtState *st, int cur_epoch) {
     (void)st;
     int freed = 0;
     for (int i = 0; i < RT_DYN_EMB_MAX_TABLES; ++i) {
-        if (g_dyn_emb[i].in_use && g_dyn_emb[i].epoch >= cur_epoch) {
+        if (g_dyn_emb[i].in_use && g_dyn_emb[i].owner == g_rt_reg_owner && g_dyn_emb[i].epoch >= cur_epoch) {
             rt_dyn_emb_free_entry(&g_dyn_emb[i]);
             freed++;
         }
@@ -172,10 +173,17 @@ static void rt_dyn_emb_release_all(void) {
     }
 }
 
+/* Releases the tables one in-process context created (its destroy while other contexts stay live). */
+static void rt_dyn_emb_release_owner(const void *owner) {
+    for (int i = 0; i < RT_DYN_EMB_MAX_TABLES; ++i) {
+        if (g_dyn_emb[i].in_use && g_dyn_emb[i].owner == owner) rt_dyn_emb_free_entry(&g_dyn_emb[i]);
+    }
+}
+
 static int rt_dyn_emb_active_count(void) {
     int count = 0;
     for (int i = 0; i < RT_DYN_EMB_MAX_TABLES; ++i) {
-        if (g_dyn_emb[i].in_use) count++;
+        if (g_dyn_emb[i].in_use && g_dyn_emb[i].owner == g_rt_reg_owner) count++;
     }
     return count;
 }
@@ -183,7 +191,7 @@ static int rt_dyn_emb_active_count(void) {
 static size_t rt_dyn_emb_active_bytes(void) {
     size_t total = 0;
     for (int i = 0; i < RT_DYN_EMB_MAX_TABLES; ++i) {
-        if (g_dyn_emb[i].in_use) total += g_dyn_emb[i].total_bytes;
+        if (g_dyn_emb[i].in_use && g_dyn_emb[i].owner == g_rt_reg_owner) total += g_dyn_emb[i].total_bytes;
     }
     return total;
 }
@@ -526,6 +534,7 @@ static bool rt_op_dyn_emb_create(RtState *st, int64_t max_rows, int64_t dim,
     uint64_t next_gen = rt_dyn_emb_advance_gen(e->gen == 0u ? (st->handle_seed & RT_DYN_EMB_GEN_MASK) : e->gen);
     memset(e, 0, sizeof(*e));
     e->in_use = true;
+    e->owner = g_rt_reg_owner;
     e->gen = next_gen;
     e->epoch = st->epoch_depth;
     e->max_rows = max_rows;
