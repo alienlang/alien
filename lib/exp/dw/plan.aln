@@ -21,8 +21,12 @@
     DwAsofOp AsofLe AsofLt AsofGe AsofGt
     DwAsofTie TieLastSeq TieFirstSeq
     DwSortKey make-dwsortkey dwsortkey-col dwsortkey-desc dwsortkey-nulls-first
+    DwSetOp SetUnion SetUnionAll SetIntersect SetExcept
+    DwWinOp WinRowNumber WinRank WinDenseRank WinSum WinAvg WinMin WinMax WinLag WinLead
+    DwWinSpec make-dwwinspec dwwinspec-op dwwinspec-col dwwinspec-part-cols dwwinspec-order-keys
+    dwwinspec-frame-pre dwwinspec-frame-fol dwwinspec-offset dwwinspec-default-val dwwinspec-alias
     DwPlan PlanScan PlanFilter PlanProject PlanHashAgg PlanHashJoin PlanAsofJoin
-    PlanTopN PlanSort PlanLimit PlanEmpty
+    PlanTopN PlanSort PlanLimit PlanEmpty PlanDistinct PlanSetOp PlanWindow PlanWith
     dw-expr-total-p dw-pred-total-p dw-pred-null-rejecting-on-col-p
     dw-pred-extract-zone-checks dw-pred-split-and dw-pred-join-and
     dw-plan-bloom-eligible-p dw-optimize-plan)
@@ -120,6 +124,37 @@
     (desc bool)
     (nulls-first bool))
 
+  ;; Relational set-operation kinds.
+  (data DwSetOp
+    (SetUnion)
+    (SetUnionAll)
+    (SetIntersect)
+    (SetExcept))
+
+  ;; Window function kinds (frame-pre < 0 = UNBOUNDED PRECEDING, frame-fol < 0 = UNBOUNDED FOLLOWING).
+  (data DwWinOp
+    (WinRowNumber)
+    (WinRank)
+    (WinDenseRank)
+    (WinSum)
+    (WinAvg)
+    (WinMin)
+    (WinMax)
+    (WinLag)
+    (WinLead))
+
+  ;; One analytical window output specification appended onto input rows.
+  (struct DwWinSpec
+    (op DwWinOp)
+    (col i64)
+    (part-cols (pvec i64))
+    (order-keys (pvec DwSortKey))
+    (frame-pre i64)
+    (frame-fol i64)
+    (offset i64)
+    (default-val s/DwVal)
+    (alias str))
+
   ;; Typed logical/physical relational query plan ADT.
   (data DwPlan
     (PlanScan (table-name str) (proj-cols (pvec i64)) (push-pred (? DwPred)))
@@ -136,7 +171,11 @@
     (PlanTopN (input DwPlan) (keys (pvec DwSortKey)) (limit i64) (offset i64))
     (PlanSort (input DwPlan) (keys (pvec DwSortKey)))
     (PlanLimit (input DwPlan) (limit i64) (offset i64))
-    (PlanEmpty (col-count i64)))
+    (PlanEmpty (col-count i64))
+    (PlanDistinct (input DwPlan))
+    (PlanSetOp (op DwSetOp) (left DwPlan) (right DwPlan))
+    (PlanWindow (input DwPlan) (specs (pvec DwWinSpec)))
+    (PlanWith (name str) (col-names (pvec str)) (cte DwPlan) (body DwPlan)))
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Totality / ImpureError Barrier Analysis (Section 5.1 Error Policy)
@@ -331,7 +370,11 @@
       ((PlanTopN inp _ _ _) (plan-col-count inp))
       ((PlanSort inp _) (plan-col-count inp))
       ((PlanLimit inp _ _) (plan-col-count inp))
-      ((PlanEmpty n) n)))
+      ((PlanEmpty n) n)
+      ((PlanDistinct inp) (plan-col-count inp))
+      ((PlanSetOp _ l _) (plan-col-count l))
+      ((PlanWindow inp specs) (col-count-sum (plan-col-count inp) (pvec-len specs)))
+      ((PlanWith _ _ _ body) (plan-col-count body))))
 
   ;; Sum of two plan-col-count results, unknown (-1) when either side is unknown.
   (def- col-count-sum ((a i64) (b i64)) -> i64
@@ -445,6 +488,10 @@
          (PlanHashJoin kind ol or-p lks rks resid bloom-ok)))
       ((PlanAsofJoin isl l r leq req lts rts op tol ac cc tie)
        (PlanAsofJoin isl (dw-optimize-plan l) (dw-optimize-plan r) leq req lts rts op tol ac cc tie))
+      ((PlanDistinct inp) (PlanDistinct (dw-optimize-plan inp)))
+      ((PlanSetOp op l r) (PlanSetOp op (dw-optimize-plan l) (dw-optimize-plan r)))
+      ((PlanWindow inp specs) (PlanWindow (dw-optimize-plan inp) specs))
+      ((PlanWith nm cns cte body) (PlanWith nm cns (dw-optimize-plan cte) (dw-optimize-plan body)))
       ((PlanFilter inp pred)
        (let ((opt-in (dw-optimize-plan inp)))
          (cond

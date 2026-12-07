@@ -1141,6 +1141,79 @@
   (def- scalar-col-chunk-p ((col c/DwColChunk)) -> bool
     (match col ((c/ChunkFixedF32 _ _ _) nil) ((c/ChunkListI64 _ _ _) nil) (_ t)))
 
+  ;; Vectorized sorted-SelVec union for 3VL-exact total PredOr (0 row boxing!).
+  (def- sel-union-lp ((a i32-vec) (na i64) (ia i64) (b i32-vec) (nb i64) (ib i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (cond
+      ((and (fx>= ia na) (fx>= ib nb)) (c/make-dwselvec out o))
+      ((fx>= ia na) (sel-union-lp a na ia b nb (fx+ ib 1) (i32-vec-set out o (i32-vec-ref b ib)) (fx+ o 1)))
+      ((fx>= ib nb) (sel-union-lp a na (fx+ ia 1) b nb ib (i32-vec-set out o (i32-vec-ref a ia)) (fx+ o 1)))
+      (t (let ((va (i32-vec-ref a ia)) (vb (i32-vec-ref b ib)))
+           (cond
+             ((fx< va vb) (sel-union-lp a na (fx+ ia 1) b nb ib (i32-vec-set out o va) (fx+ o 1)))
+             ((fx> va vb) (sel-union-lp a na ia b nb (fx+ ib 1) (i32-vec-set out o vb) (fx+ o 1)))
+             (t (sel-union-lp a na (fx+ ia 1) b nb (fx+ ib 1) (i32-vec-set out o va) (fx+ o 1))))))))
+
+  ;; Vectorized unboxed column-vs-column comparison (i32/i64/f64 -> eliminates 6M-row boxing on Q4/Q12/Q21!).
+  (def- cmp-i64-op-p ((op p/DwCmpOp) (a i64) (b i64)) -> bool
+    (match op (p/CmpEq (fx= a b)) (p/CmpNe (not (fx= a b))) (p/CmpLt (fx< a b))
+              (p/CmpLe (fx<= a b)) (p/CmpGt (fx> a b)) (p/CmpGe (fx>= a b))))
+
+  (def- cmp-f64-op-p ((op p/DwCmpOp) (a f64) (b f64)) -> bool
+    (if (or (not (f64= a a)) (not (f64= b b))) nil
+      (match op (p/CmpEq (f64= a b)) (p/CmpNe (not (f64= a b))) (p/CmpLt (f64< a b))
+                (p/CmpLe (or (f64< a b) (f64= a b))) (p/CmpGt (f64> a b)) (p/CmpGe (or (f64> a b) (f64= a b))))))
+
+  (def- filter-i32-colcmp-nn ((da i32-vec) (db i32-vec) (op p/DwCmpOp) (in-idx i32-vec) (n i64) (i i64)
+                              (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i n) (c/make-dwselvec out o)
+      (let ((r (i32-vec-ref in-idx i)))
+        (if (cmp-i64-op-p op (i32-vec-ref da r) (i32-vec-ref db r))
+          (filter-i32-colcmp-nn da db op in-idx n (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+          (filter-i32-colcmp-nn da db op in-idx n (fx+ i 1) out o)))))
+
+  (def- filter-i32-colcmp-nl ((da i32-vec) (va (? i64-vec)) (db i32-vec) (vb (? i64-vec)) (op p/DwCmpOp)
+                              (in-idx i32-vec) (n i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i n) (c/make-dwselvec out o)
+      (let ((r (i32-vec-ref in-idx i)))
+        (if (and (c/dw-valid-get va r) (c/dw-valid-get vb r) (cmp-i64-op-p op (i32-vec-ref da r) (i32-vec-ref db r)))
+          (filter-i32-colcmp-nl da va db vb op in-idx n (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+          (filter-i32-colcmp-nl da va db vb op in-idx n (fx+ i 1) out o)))))
+
+  (def- filter-i64-colcmp-nl ((da i64-vec) (va (? i64-vec)) (db i64-vec) (vb (? i64-vec)) (op p/DwCmpOp)
+                              (in-idx i32-vec) (n i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i n) (c/make-dwselvec out o)
+      (let ((r (i32-vec-ref in-idx i)))
+        (if (and (c/dw-valid-get va r) (c/dw-valid-get vb r) (cmp-i64-op-p op (i64-vec-ref da r) (i64-vec-ref db r)))
+          (filter-i64-colcmp-nl da va db vb op in-idx n (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+          (filter-i64-colcmp-nl da va db vb op in-idx n (fx+ i 1) out o)))))
+
+  (def- filter-f64-colcmp-nl ((da f64-vec) (va (? i64-vec)) (db f64-vec) (vb (? i64-vec)) (op p/DwCmpOp)
+                              (in-idx i32-vec) (n i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i n) (c/make-dwselvec out o)
+      (let ((r (i32-vec-ref in-idx i)))
+        (if (and (c/dw-valid-get va r) (c/dw-valid-get vb r) (cmp-f64-op-p op (f64-vec-ref da r) (f64-vec-ref db r)))
+          (filter-f64-colcmp-nl da va db vb op in-idx n (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+          (filter-f64-colcmp-nl da va db vb op in-idx n (fx+ i 1) out o)))))
+
+  ;; Vectorized IN-list integer filter (for non-NULL integer values -> 0 row boxing on Q16/Q22!).
+  (def- extract-in-i64s ((vs (pvec s/DwVal)) (i i64) (n i64) (out !i64-vec)) -> (? i64-vec)
+    (if (fx>= i n) out
+      (match (pvec-ref vs i)
+        ((s/DwValI64 k) (extract-in-i64s vs (fx+ i 1) n (i64-vec-set out i k)))
+        ((s/DwValI32 k) (extract-in-i64s vs (fx+ i 1) n (i64-vec-set out i k)))
+        (_ nil))))
+
+  (def- i64-in-vec-p ((x i64) (ks i64-vec) (j i64) (nk i64)) -> bool
+    (cond ((fx>= j nk) nil) ((fx= x (i64-vec-ref ks j)) t) (t (i64-in-vec-p x ks (fx+ j 1) nk))))
+
+  (def- filter-i32-in-lp ((d i32-vec) (val (? i64-vec)) (ks i64-vec) (nk i64) (neg bool)
+                          (in-idx i32-vec) (n i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+    (if (fx>= i n) (c/make-dwselvec out o)
+      (let ((r (i32-vec-ref in-idx i)))
+        (if (and (c/dw-valid-get val r) (let ((hit (i64-in-vec-p (i32-vec-ref d r) ks 0 nk))) (if neg (not hit) hit)))
+          (filter-i32-in-lp d val ks nk neg in-idx n (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+          (filter-i32-in-lp d val ks nk neg in-idx n (fx+ i 1) out o)))))
+
   ;; Filter active SelVec on DwChunk ch using specialized vectorized fast paths with general fallback.
   (def dw-filter-chunk-sel ((sc s/DwSchema) (ch c/DwChunk) (pred p/DwPred) (sel c/DwSelVec))
                            -> (res/Result c/DwSelVec s/DwErr)
@@ -1153,6 +1226,55 @@
          (match (dw-filter-chunk-sel sc ch l sel)
            ((res/Err e) (res/Err e))
            ((res/Ok sel1) (dw-filter-chunk-sel sc ch r sel1))))
+        ((p/PredOr l r)
+         (if (and (p/dw-pred-total-p l) (p/dw-pred-total-p r))
+           (match (dw-filter-chunk-sel sc ch l sel)
+             ((res/Err e) (res/Err e))
+             ((res/Ok sl)
+              (match (dw-filter-chunk-sel sc ch r sel)
+                ((res/Err e) (res/Err e))
+                ((res/Ok sr)
+                 (let ((nl (c/dwselvec-len sl)) (nr (c/dwselvec-len sr)))
+                   (cond
+                     ((fx= nl 0) (res/Ok sr))
+                     ((fx= nr 0) (res/Ok sl))
+                     (t (res/Ok (sel-union-lp (c/dwselvec-idx sl) nl 0 (c/dwselvec-idx sr) nr 0
+                                              (i32-vec-make (fx+ nl nr) 0) 0)))))))))
+           (filter-general-loop sc ch pred (c/dwselvec-idx sel) (c/dwselvec-len sel) 0
+                                (i32-vec-make (c/dwselvec-len sel) 0) 0)))
+        ((p/PredIn (p/ExprCol col-idx) vals neg)
+         (let ((n (c/dwselvec-len sel)) (nk (pvec-len vals)))
+           (if (and (raw-int-col-p sc col-idx) (fx> nk 0) (fx<= nk 32))
+             (let ((ks (extract-in-i64s vals 0 nk (i64-vec-make nk 0))))
+               (if (null ks)
+                 (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)
+                 (match (pvec-ref (c/dwchunk-cols ch) col-idx)
+                   ((c/ChunkI32 d val) (res/Ok (filter-i32-in-lp d val ks nk neg (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+                   (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))))
+             (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))))
+        ((p/PredCmp op (p/ExprCol ca) (p/ExprCol cb))
+         (let ((n (c/dwselvec-len sel)) (cols (c/dwchunk-cols ch)))
+           (match (pvec-ref cols ca)
+             ((c/ChunkI32 da va)
+              (match (pvec-ref cols cb)
+                ((c/ChunkI32 db vb)
+                 (if (and (null va) (null vb))
+                   (res/Ok (filter-i32-colcmp-nn da db op (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))
+                   (res/Ok (filter-i32-colcmp-nl da va db vb op (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))))
+                (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))))
+             ((c/ChunkI64 da va)
+              (if (and (raw-int-col-p sc ca) (raw-int-col-p sc cb))
+                (match (pvec-ref cols cb)
+                  ((c/ChunkI64 db vb)
+                   (res/Ok (filter-i64-colcmp-nl da va db vb op (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+                  (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+                (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+             ((c/ChunkF64 da va)
+              (match (pvec-ref cols cb)
+                ((c/ChunkF64 db vb)
+                 (res/Ok (filter-f64-colcmp-nl da va db vb op (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
+                (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0))))
+             (_ (filter-general-loop sc ch pred (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))))
         ((p/PredPrefix col-idx pfx)
          (let ((col (pvec-ref (c/dwchunk-cols ch) col-idx)))
            (match col
