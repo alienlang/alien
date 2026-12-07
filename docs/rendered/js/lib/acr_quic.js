@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 200 fns, 16 structs | 65 effectful]
+// [Alien pure view (js) | 205 fns, 16 structs | 69 effectful]
 // effects: spawn=6
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2551,11 +2551,7 @@ function acr_quic__debugPtos(c, k) {
   }
 }
 
-/**
- * Test hook: an established connection with application keys whose application space has packets 0,
- * step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
- * the payload of one packet at time now, then runs ptos PTO expiries.
- */
+/** Test hook: feed an ACK into an established connection with n/step packets in flight, then run PTOs. */
 /** @param {AcrQuic__QuicConfig} cfg @param {bigint} n @param {bigint} step @param {readonly AcrQuic__QFrame[]} fs @param {bigint} now @param {bigint} ptos @returns {readonly bigint[]} */
 function acr_quic__quicDebugAcks(cfg, n, step, fs, now, ptos) {
   const k = acr_quic__quicDeriveKeys(sha256("acr_quic debug acks"));
@@ -2596,10 +2592,7 @@ function acr_quic__debugMigLoop(c, ds, now) {
   }
 }
 
-/**
- * Test hook: run 1-RTT migration datagrams against an established connection seeded with seed
- * (peer 10.0.0.1:4433, cwnd=60000, srtt=20ms) and return (ip port cwnd srtt challenge probe-len).
- */
+/** Test hook: run 1-RTT migration on a seeded path; return (ip port cwnd srtt challenge probe-len). */
 /** @param {AcrQuic__QuicConfig} cfg @param {string} seed @param {readonly [string, [string, bigint]][]} ds @returns {readonly string[]} */
 function acr_quic__quicDebugMig(cfg, seed, ds) {
   const k = acr_quic__quicDeriveKeys(sha256("acr_quic debug mig"));
@@ -2684,10 +2677,7 @@ function acr_quic__takePending(fs, room, acc) {
   }
 }
 
-/**
- * Fill room bytes with STREAM frames round-robin across streams, honouring stream and connection
- * credit; flow-blocked streams leave the queue until a MAX_DATA or MAX_STREAM_DATA arrives.
- */
+/** Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA. */
 // local
 /** @param {AcrQuic__QConn} c @param {bigint} room @param {readonly AcrQuic__QFrame[]} acc @param {bigint} tries @returns {[AcrQuic__QConn, readonly AcrQuic__QFrame[]]} */
 function acr_quic__fillStreams(c, room, acc, tries) {
@@ -3519,10 +3509,10 @@ function acr_quic__connExit(c) {
   return sym("closed");
 }
 
-/** After any event: close handling, endpoint CID sync, transmission, call servicing, then wait. */
+/** Advance transmission and timers before handling a message already dequeued by the send batcher. */
 // local
-/** @param {AcrQuic__QConn} c @caps (!io !actors) @returns {string} */
-function acr_quic__connStep(c) {
+/** @param {AcrQuic__QConn} c @param {(AcrQuic__QMsg | null)} next @caps (!io !actors) @returns {string} */
+function acr_quic__connStepNext(c, next) {
   const now = sysTimeNs();
   const c1 = acr_quic__syncEpCids(acr_quic__checkClose(c, now));
   const c2 = acr_quic__announce(acr_quic__flush(c1, now));
@@ -3531,9 +3521,18 @@ function acr_quic__connStep(c) {
     (acr_quic__qconnLinger(c3) > 0n) &&
     (now >= acr_quic__qconnLinger(c3)))) {
     return acr_quic__connExit(c3);
-  } else {
+  } else if ((next === null)) {
     return acr_quic__connLoop(c3);
+  } else {
+    return acr_quic__connOnMsg(c3, next);
   }
+}
+
+/** Run the normal connection progress step when no message has yet been dequeued. */
+// local
+/** @param {AcrQuic__QConn} c @caps (!io !actors) @returns {string} */
+function acr_quic__connStep(c) {
+  return acr_quic__connStepNext(c, null);
 }
 
 /** Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok). */
@@ -3579,294 +3578,359 @@ function acr_quic__handleRecv(c, reply, tag, sid, tmo) {
   }
 }
 
-/** Open a bidi stream (unless app-goaway is set), buffer data, and optionally park a QRRpc waiter. */
+/** Queue an RPC's final write and park its reader, or report that the stream cannot send. */
 // local
-/** @param {AcrQuic__QConn} c @param {Pid<AcrQuic__QReply>} reply @param {bigint} tag @param {string} data @param {bigint} tmo @caps (!io !actors) @returns {string} */
-function acr_quic__handleOpenRpc(c, reply, tag, data, tmo) {
-  if ((acr_quic__qconnAppGoaway(c) >= 0n)) {
-    send(reply, AcrQuic__QRRpc(tag, -1n, "", null, null));
-    return acr_quic__connLoop(c);
+/** @param {AcrQuic__QConn} c @param {Pid<AcrQuic__QReply>} reply @param {bigint} tag @param {bigint} sid @param {string} data @param {bigint} tmo @caps (!io !actors) @returns {AcrQuic__QConn} */
+function acr_quic__queueRpc(c, reply, tag, sid, data, tmo) {
+  const r = ((sid < 0n) ? cons(c, null) : acr_quic__apiSend(c, sid, data, true));
+  const c1 = head(r);
+  if (al_truthy(tail(r))) {
+    return acr_quic__qconnWithReads(
+      c1,
+      append(
+        acr_quic__qconnReads(c1),
+        [acr_quic__makeQpend(reply, tag, sid, deadlineAfter(sysTimeNs(), tmo), true)]
+      )
+    );
   } else {
-    const ro = acr_quic__apiOpen(c, true);
-    if ((tail(ro) < 0n)) {
-      send(reply, AcrQuic__QRRpc(tag, -1n, "", null, null));
-      return acr_quic__connLoop(head(ro));
-    } else {
-      const rs = acr_quic__apiSend(head(ro), tail(ro), data, true);
-      if ((!al_truthy(tail(rs)))) {
-        send(reply, AcrQuic__QRRpc(tag, -1n, "", null, null));
-        return acr_quic__connLoop(head(rs));
-      } else {
-        return acr_quic__connStep(acr_quic__qconnWithReads(
-          head(rs),
-          append(
-            acr_quic__qconnReads(head(rs)),
-            [acr_quic__makeQpend(reply, tag, tail(ro), deadlineAfter(sysTimeNs(), tmo), true)]
-          )
-        ));
-      }
-    }
+    send(reply, AcrQuic__QRRpc(tag, sid, "", null, null));
+    return c1;
+  }
+}
+
+/** Finish the burst immediately after a larger direct command rather than accumulating large copies. */
+// local
+/** @param {string} data @param {bigint} left @returns {bigint} */
+function acr_quic__sendBurstLeft(data, left) {
+  if ((al_len(data) > 3600n)) {
+    return 0n;
+  } else {
+    return al_wrap((left - 1n));
   }
 }
 
 /**
- * Connection actor event loop (tail-recursive recv-match); now only sizes the wait, and every arm
- * reads the clock again after waking so receive times, RTT samples and call deadlines stay live.
+ * Gather at most 16 slab-sized writes without waiting. Process received datagrams before servicing
+ * readers, so DATA already dequeued can satisfy a read whose deadline fell during the burst.
  */
+// local
+/** @param {AcrQuic__QConn} c @param {bigint} left @caps (!io !actors) @returns {string} */
+function acr_quic__connSendBurst(c, left) {
+  if ((left <= 0n)) {
+    return acr_quic__connStep(c);
+  } else {
+    const __xar_msg = recvTimeout(0n); // recv-match
+    if (__xar_msg === null) {
+      return acr_quic__connStep(c);
+    } else {
+      const __xar_m = __xar_msg[1];
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSendAsync")) {
+        const sid = __xar_m.sid;
+        const data = __xar_m.data;
+        const fin = __xar_m.fin;
+        return acr_quic__connSendBurst(head(acr_quic__apiSend(c, sid, data, fin)), acr_quic__sendBurstLeft(data, left));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSendPart")) {
+        const sid = __xar_m.sid;
+        const data = __xar_m.data;
+        return acr_quic__connSendBurst(head(acr_quic__apiSend(c, sid, data, null)), acr_quic__sendBurstLeft(data, left));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QOpenSendRecv")) {
+        const reply = __xar_m.reply;
+        const tag = __xar_m.tag;
+        const data = __xar_m.data;
+        const tmo = __xar_m.tmo;
+        return acr_quic__connSendBurst(acr_quic__openRpc(c, reply, tag, data, tmo), acr_quic__sendBurstLeft(data, left));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSendRecv")) {
+        const reply = __xar_m.reply;
+        const tag = __xar_m.tag;
+        const sid = __xar_m.sid;
+        const data = __xar_m.data;
+        const tmo = __xar_m.tmo;
+        return acr_quic__connSendBurst(acr_quic__queueRpc(c, reply, tag, sid, data, tmo), acr_quic__sendBurstLeft(data, left));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QDgram")) {
+        const d = __xar_m.data;
+        const ip = __xar_m.ip;
+        const port = __xar_m.port;
+        return acr_quic__connStep(acr_quic__drainDgrams(acr_quic__onDgram(c, d, ip, port, sysTimeNs()), 0n));
+      }
+      if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QDgrams")) {
+        const ds = __xar_m.items;
+        return acr_quic__connStep(acr_quic__drainDgrams(acr_quic__onDgrams(c, ds, sysTimeNs()), 0n));
+      }
+      if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+        return acr_quic__connStep(c);
+      }
+      const next = __xar_m;
+      return acr_quic__connStepNext(c, next);
+    }
+  }
+}
+
+/** Allocate a new bidirectional stream for a multiplexed RPC unless GOAWAY has frozen opens. */
+// local
+/** @param {AcrQuic__QConn} c @param {Pid<AcrQuic__QReply>} reply @param {bigint} tag @param {string} data @param {bigint} tmo @caps (!io !actors) @returns {AcrQuic__QConn} */
+function acr_quic__openRpc(c, reply, tag, data, tmo) {
+  const r = ((acr_quic__qconnAppGoaway(c) >= 0n) ? cons(c, -1n) : acr_quic__apiOpen(c, true));
+  return acr_quic__queueRpc(head(r), reply, tag, tail(r), data, tmo);
+}
+
+/** Wait for the first message or timer before starting another connection turn. */
 // local
 /** @param {AcrQuic__QConn} c @caps (!io !actors) @returns {string} */
 function acr_quic__connLoop(c) {
-  const now = sysTimeNs();
   const dl = acr_quic__nextDeadline(c);
   const ms = (
     (dl < 0n)
       ? 60000n
-      : imax(0n, imin(60000n, al_wrap(al_div(al_wrap((al_wrap((dl - now)) + 999999n)), 1000000n))))
+      : imax(0n, imin(60000n, al_wrap(al_div(al_wrap((al_wrap((dl - sysTimeNs())) + 999999n)), 1000000n))))
   );
   const __xar_msg = recvTimeout(ms); // recv-match
   if (__xar_msg === null) {
     return acr_quic__connStep(acr_quic__onTimer(c, sysTimeNs()));
   } else {
     const __xar_m = __xar_msg[1];
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QDgram")) {
-      const d = __xar_m.data;
-      const ip = __xar_m.ip;
-      const port = __xar_m.port;
-      return acr_quic__connStep(acr_quic__drainDgrams(acr_quic__onDgram(c, d, ip, port, sysTimeNs()), 0n));
+    if ((isPair(__xar_m) && (head(__xar_m) === sym("down")) && (isPair(tail(__xar_m)) && true && (isPair(tail(tail(__xar_m))) && true && (tail(tail(tail(__xar_m))) === null))))) {
+      return acr_quic__connLoop(c);
     }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QDgrams")) {
-      const ds = __xar_m.items;
-      return acr_quic__connStep(acr_quic__drainDgrams(acr_quic__onDgrams(c, ds, sysTimeNs()), 0n));
+    const msg = __xar_m;
+    return acr_quic__connOnMsg(c, msg);
+  }
+}
+
+/** Dispatch one connection command or network datagram, preserving the per-stream send order. */
+// local
+/** @param {AcrQuic__QConn} c @param {AcrQuic__QMsg} msg @caps (!io !actors) @returns {string} */
+function acr_quic__connOnMsg(c, msg) {
+  const __xar_m = msg;
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QDgram")) {
+    const d = __xar_m.data;
+    const ip = __xar_m.ip;
+    const port = __xar_m.port;
+    return acr_quic__connStep(acr_quic__drainDgrams(acr_quic__onDgram(c, d, ip, port, sysTimeNs()), 0n));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QDgrams")) {
+    const ds = __xar_m.items;
+    return acr_quic__connStep(acr_quic__drainDgrams(acr_quic__onDgrams(c, ds, sysTimeNs()), 0n));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QOpen")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const bidi = __xar_m.bidi;
+    const r = acr_quic__apiOpen(c, bidi);
+    send(reply, AcrQuic__QRInt(tag, tail(r)));
+    return acr_quic__connLoop(head(r));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSend")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const sid = __xar_m.sid;
+    const data = __xar_m.data;
+    const fin = __xar_m.fin;
+    const r = acr_quic__apiSend(c, sid, data, fin);
+    send(reply, AcrQuic__QRBool(tag, tail(r)));
+    return acr_quic__connStep(head(r));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSendAsync")) {
+    const sid = __xar_m.sid;
+    const data = __xar_m.data;
+    const fin = __xar_m.fin;
+    return acr_quic__connSendBurst(head(acr_quic__apiSend(c, sid, data, fin)), acr_quic__sendBurstLeft(data, 16n));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSendPart")) {
+    const sid = __xar_m.sid;
+    const data = __xar_m.data;
+    return acr_quic__connLoop(head(acr_quic__apiSend(c, sid, data, null)));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QOpenSend")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const bidi = __xar_m.bidi;
+    const data = __xar_m.data;
+    const fin = __xar_m.fin;
+    const ro = acr_quic__apiOpen(c, bidi);
+    if ((tail(ro) < 0n)) {
+      send(reply, AcrQuic__QRInt(tag, -1n));
+      return acr_quic__connLoop(head(ro));
+    } else {
+      const rs = acr_quic__apiSend(head(ro), tail(ro), data, fin);
+      send(reply, AcrQuic__QRInt(tag, (al_truthy(tail(rs)) ? tail(ro) : -1n)));
+      return acr_quic__connStep(head(rs));
     }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QOpen")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const bidi = __xar_m.bidi;
-      const r = acr_quic__apiOpen(c, bidi);
-      send(reply, AcrQuic__QRInt(tag, tail(r)));
-      return acr_quic__connLoop(head(r));
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSend")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const sid = __xar_m.sid;
-      const data = __xar_m.data;
-      const fin = __xar_m.fin;
-      const r = acr_quic__apiSend(c, sid, data, fin);
-      send(reply, AcrQuic__QRBool(tag, tail(r)));
-      return acr_quic__connStep(head(r));
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSendAsync")) {
-      const sid = __xar_m.sid;
-      const data = __xar_m.data;
-      const fin = __xar_m.fin;
-      return acr_quic__connStep(head(acr_quic__apiSend(c, sid, data, fin)));
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSendPart")) {
-      const sid = __xar_m.sid;
-      const data = __xar_m.data;
-      return acr_quic__connLoop(head(acr_quic__apiSend(c, sid, data, null)));
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QOpenSend")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const bidi = __xar_m.bidi;
-      const data = __xar_m.data;
-      const fin = __xar_m.fin;
-      const ro = acr_quic__apiOpen(c, bidi);
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QOpenBuf")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const data = __xar_m.data;
+    if ((acr_quic__qconnAppGoaway(c) >= 0n)) {
+      send(reply, AcrQuic__QRInt(tag, -1n));
+      return acr_quic__connLoop(c);
+    } else {
+      const ro = acr_quic__apiOpen(c, true);
       if ((tail(ro) < 0n)) {
         send(reply, AcrQuic__QRInt(tag, -1n));
         return acr_quic__connLoop(head(ro));
       } else {
-        const rs = acr_quic__apiSend(head(ro), tail(ro), data, fin);
+        const rs = acr_quic__apiSend(head(ro), tail(ro), data, null);
         send(reply, AcrQuic__QRInt(tag, (al_truthy(tail(rs)) ? tail(ro) : -1n)));
-        return acr_quic__connStep(head(rs));
-      }
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QOpenBuf")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const data = __xar_m.data;
-      if ((acr_quic__qconnAppGoaway(c) >= 0n)) {
-        send(reply, AcrQuic__QRInt(tag, -1n));
-        return acr_quic__connLoop(c);
-      } else {
-        const ro = acr_quic__apiOpen(c, true);
-        if ((tail(ro) < 0n)) {
-          send(reply, AcrQuic__QRInt(tag, -1n));
-          return acr_quic__connLoop(head(ro));
-        } else {
-          const rs = acr_quic__apiSend(head(ro), tail(ro), data, null);
-          send(reply, AcrQuic__QRInt(tag, (al_truthy(tail(rs)) ? tail(ro) : -1n)));
-          return acr_quic__connLoop(head(rs));
-        }
-      }
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSendRecv")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const sid = __xar_m.sid;
-      const data = __xar_m.data;
-      const tmo = __xar_m.tmo;
-      const rs = acr_quic__apiSend(c, sid, data, true);
-      if ((!al_truthy(tail(rs)))) {
-        send(reply, AcrQuic__QRRpc(tag, sid, "", null, null));
         return acr_quic__connLoop(head(rs));
-      } else {
-        return acr_quic__connStep(acr_quic__qconnWithReads(
-          head(rs),
-          append(
-            acr_quic__qconnReads(head(rs)),
-            [acr_quic__makeQpend(reply, tag, sid, deadlineAfter(sysTimeNs(), tmo), true)]
-          )
-        ));
       }
     }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QOpenSendRecv")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const data = __xar_m.data;
-      const tmo = __xar_m.tmo;
-      return acr_quic__handleOpenRpc(c, reply, tag, data, tmo);
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSetGoaway")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const id = __xar_m.id;
-      send(reply, AcrQuic__QRBool(tag, true));
-      return acr_quic__connLoop(acr_quic__qconnWithAppGoaway(c, id));
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QRecv")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const sid = __xar_m.sid;
-      const tmo = __xar_m.tmo;
-      return acr_quic__handleRecv(c, reply, tag, sid, tmo);
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QReset")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const sid = __xar_m.sid;
-      const code = __xar_m.code;
-      const ok = (
-        al_bool((acr_quic__qconnState(c) === 1n)) &&
-        (
-          al_bool(acr_quic__qconnStreams(c).has(sid)) &&
-          al_bool((!(al_truthy(uniSid(sid)) && (!(al_truthy(acr_quic__localSid(c, sid)))))))
-        )
-      );
-      send(reply, AcrQuic__QRBool(tag, ok));
-      return acr_quic__connStep((al_truthy(ok) ? acr_quic__resetLocal(c, sid, code) : c));
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QAcceptStream")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const tmo = __xar_m.tmo;
-      const ns = acr_quic__qconnNewStreams(c);
-      if ((!(ns === null))) {
-        send(reply, AcrQuic__QRInt(tag, head(ns)));
-        return acr_quic__connLoop(acr_quic__qconnWithNewStreams(c, tail(ns)));
-      } else {
-        return acr_quic__connStep(acr_quic__qconnWithAccepts(
-          c,
-          append(
-            acr_quic__qconnAccepts(c),
-            [acr_quic__makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), null)]
-          )
-        ));
-      }
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QAcceptStreamData")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const tmo = __xar_m.tmo;
-      const ns = acr_quic__qconnNewStreams(c);
-      if ((!(ns === null))) {
-        const c1 = acr_quic__deliverAccept(acr_quic__qconnWithNewStreams(c, tail(ns)), acr_quic__makeQpend(reply, tag, -1n, 0n, true), head(ns));
-        if ((acr_quic__qspacePending(acr_quic__qconnSp2(c1)) === null)) {
-          return acr_quic__connLoop(c1);
-        } else {
-          return acr_quic__connStep(c1);
-        }
-      } else {
-        return acr_quic__connLoop(acr_quic__qconnWithAccepts(
-          c,
-          append(
-            acr_quic__qconnAccepts(c),
-            [acr_quic__makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), true)]
-          )
-        ));
-      }
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QWaitReady")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const tmo = __xar_m.tmo;
-      return acr_quic__connStep(acr_quic__qconnWithReadys(
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSendRecv")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const sid = __xar_m.sid;
+    const data = __xar_m.data;
+    const tmo = __xar_m.tmo;
+    return acr_quic__connSendBurst(acr_quic__queueRpc(c, reply, tag, sid, data, tmo), acr_quic__sendBurstLeft(data, 16n));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QOpenSendRecv")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const data = __xar_m.data;
+    const tmo = __xar_m.tmo;
+    return acr_quic__connSendBurst(acr_quic__openRpc(c, reply, tag, data, tmo), acr_quic__sendBurstLeft(data, 16n));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QSetGoaway")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const id = __xar_m.id;
+    send(reply, AcrQuic__QRBool(tag, true));
+    return acr_quic__connLoop(acr_quic__qconnWithAppGoaway(c, id));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QRecv")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const sid = __xar_m.sid;
+    const tmo = __xar_m.tmo;
+    return acr_quic__handleRecv(c, reply, tag, sid, tmo);
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QReset")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const sid = __xar_m.sid;
+    const code = __xar_m.code;
+    const ok = (
+      al_bool((acr_quic__qconnState(c) === 1n)) &&
+      (
+        al_bool(acr_quic__qconnStreams(c).has(sid)) &&
+        al_bool((!(al_truthy(uniSid(sid)) && (!(al_truthy(acr_quic__localSid(c, sid)))))))
+      )
+    );
+    send(reply, AcrQuic__QRBool(tag, ok));
+    return acr_quic__connStep((al_truthy(ok) ? acr_quic__resetLocal(c, sid, code) : c));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QAcceptStream")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const tmo = __xar_m.tmo;
+    const ns = acr_quic__qconnNewStreams(c);
+    if ((!(ns === null))) {
+      send(reply, AcrQuic__QRInt(tag, head(ns)));
+      return acr_quic__connLoop(acr_quic__qconnWithNewStreams(c, tail(ns)));
+    } else {
+      return acr_quic__connStep(acr_quic__qconnWithAccepts(
         c,
         append(
-          acr_quic__qconnReadys(c),
+          acr_quic__qconnAccepts(c),
           [acr_quic__makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), null)]
         )
       ));
     }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QClose")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const code = __xar_m.code;
-      const reason = __xar_m.reason;
-      if (((acr_quic__qconnState(c) >= 2n) || (!(acr_quic__qconnCloseReq(c) === null)))) {
-        send(reply, AcrQuic__QRBool(tag, true));
-        return acr_quic__connStep(c);
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QAcceptStreamData")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const tmo = __xar_m.tmo;
+    const ns = acr_quic__qconnNewStreams(c);
+    if ((!(ns === null))) {
+      const c1 = acr_quic__deliverAccept(acr_quic__qconnWithNewStreams(c, tail(ns)), acr_quic__makeQpend(reply, tag, -1n, 0n, true), head(ns));
+      if ((acr_quic__qspacePending(acr_quic__qconnSp2(c1)) === null)) {
+        return acr_quic__connLoop(c1);
       } else {
-        return acr_quic__connStep(acr_quic__qconnWithCloseReason(
-          acr_quic__qconnWithCloseCode(
-            acr_quic__qconnWithCloseReq(
-              c,
-              acr_quic__makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), 2000n), null)
-            ),
-            code
-          ),
-          reason
-        ));
+        return acr_quic__connStep(c1);
       }
+    } else {
+      return acr_quic__connLoop(acr_quic__qconnWithAccepts(
+        c,
+        append(
+          acr_quic__qconnAccepts(c),
+          [acr_quic__makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), true)]
+        )
+      ));
     }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QMigrate")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const r = acr_quic__apiMigrate(c);
-      send(reply, AcrQuic__QRBool(tag, tail(r)));
-      return acr_quic__connStep(head(r));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QWaitReady")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const tmo = __xar_m.tmo;
+    return acr_quic__connStep(acr_quic__qconnWithReadys(
+      c,
+      append(
+        acr_quic__qconnReadys(c),
+        [acr_quic__makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), tmo), null)]
+      )
+    ));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QClose")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const code = __xar_m.code;
+    const reason = __xar_m.reason;
+    if (((acr_quic__qconnState(c) >= 2n) || (!(acr_quic__qconnCloseReq(c) === null)))) {
+      send(reply, AcrQuic__QRBool(tag, true));
+      return acr_quic__connStep(c);
+    } else {
+      return acr_quic__connStep(acr_quic__qconnWithCloseReason(
+        acr_quic__qconnWithCloseCode(
+          acr_quic__qconnWithCloseReq(
+            c,
+            acr_quic__makeQpend(reply, tag, -1n, deadlineAfter(sysTimeNs(), 2000n), null)
+          ),
+          code
+        ),
+        reason
+      ));
     }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QKeyUpdate")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const r = acr_quic__apiKeyUpdate(c);
-      send(reply, AcrQuic__QRBool(tag, tail(r)));
-      return acr_quic__connStep(head(r));
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QKuInfo")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const ku = acr_quic__qconnKu(c);
-      send(reply, AcrQuic__QRPair(tag, qtx.qkeyupTxPhase(ku), qtx.qkeyupUpdates(ku)));
-      return acr_quic__connLoop(c);
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QGsoInfo")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      const g = acr_quic__qconnGso(c);
-      send(reply, AcrQuic__QRPair(tag, qtx.qgsoBursts(g), qtx.qgsoPkts(g)));
-      return acr_quic__connLoop(c);
-    }
-    if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QInfo")) {
-      const reply = __xar_m.reply;
-      const tag = __xar_m.tag;
-      send(reply, AcrQuic__QRInfo(tag, acr_quic__statsOf(c)));
-      return acr_quic__connLoop(c);
-    }
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QMigrate")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const r = acr_quic__apiMigrate(c);
+    send(reply, AcrQuic__QRBool(tag, tail(r)));
+    return acr_quic__connStep(head(r));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QKeyUpdate")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const r = acr_quic__apiKeyUpdate(c);
+    send(reply, AcrQuic__QRBool(tag, tail(r)));
+    return acr_quic__connStep(head(r));
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QKuInfo")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const ku = acr_quic__qconnKu(c);
+    send(reply, AcrQuic__QRPair(tag, qtx.qkeyupTxPhase(ku), qtx.qkeyupUpdates(ku)));
     return acr_quic__connLoop(c);
   }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QGsoInfo")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    const g = acr_quic__qconnGso(c);
+    send(reply, AcrQuic__QRPair(tag, qtx.qgsoBursts(g), qtx.qgsoPkts(g)));
+    return acr_quic__connLoop(c);
+  }
+  if ((__xar_m !== null && typeof __xar_m === "object" && __xar_m._tag === "AcrQuic__QInfo")) {
+    const reply = __xar_m.reply;
+    const tag = __xar_m.tag;
+    send(reply, AcrQuic__QRInfo(tag, acr_quic__statsOf(c)));
+    return acr_quic__connLoop(c);
+  }
+  return acr_quic__connLoop(c);
 }
 
 /** Send pre-chunked datagram sublists to target as QDgram / QDgrams messages. */
