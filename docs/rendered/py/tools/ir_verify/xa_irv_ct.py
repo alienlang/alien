@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 128 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 133 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -198,7 +198,8 @@ def xcb_ser(st) -> str:
 
 # Location string for violation messages.
 def xcb_where(c: XaiCfgMap, idx: int) -> str:
-    return ("[B] " + c.get("fnname") + " (" + c.get("fn") + "): inst " + str(idx))
+    iv = c.get("iv")
+    return ("[B] " + c.get("fnname") + " (" + c.get("fn") + "): inst " + str(idx) + ((" " + str(al_at(iv, idx))) if (vecp(iv) and (idx >= 0) and (idx < al_len(iv))) else ""))
 
 # Canonical condition-code name (aliases folded).
 def xcb_cc(cc: str) -> str:
@@ -1899,14 +1900,16 @@ def xcb_split_dump(form):
     else:
         return (None, None, None, "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)", "x64")
 
-# Check one spec against one parsed dump at the requested levels: (values ok-p report-lines).
+# Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). The header keeps the
+# stable "CT-CHECK PASS|FAIL [tag] spec levelA=.. levelB=.." prefix and appends the ISA, optimization level, resolved
+# function and secret parameters; every violation is followed by its class and a one-line remediation hint.
 def xcb_check_form(form, spec: str, tag: str, level: str, declass: list[Any], rt_tbls: list[Any]):
     oks, fname, idxs, ovr, serr = xct_parse_spec(spec)
     okd, lmod, mir, derr, arch = xcb_split_dump(form)
     if (oks is None):
-        return (None, [serr])
+        return (None, [("CT-CHECK FAIL [" + tag + "] " + spec + " error: " + serr)])
     elif (okd is None):
-        return (None, [derr])
+        return (None, [("CT-CHECK FAIL [" + tag + "] " + spec + " error: " + derr)])
     elif al_truthy(xcb_level_missing(level, lmod, mir)):
         return (None, [("CT-CHECK FAIL [" + tag + "] " + spec + " " + xcb_level_missing(level, lmod, mir))])
     else:
@@ -1921,14 +1924,53 @@ def xcb_check_form(form, spec: str, tag: str, level: str, declass: list[Any], rt
     else (True, "skipped", None)
 )
         ok = (okb if al_truthy(oka) else None)
-        head_2 = ("CT-CHECK " + ("PASS" if al_truthy(ok) else "FAIL") + " [" + tag + "] " + spec + " levelA=" + (("pass" if al_truthy(oka) else "fail") if (not al_equal(msga, "skipped")) else "skipped") + " levelB=" + (("pass" if al_truthy(okb) else "fail") if (not al_equal(msgb, "skipped")) else "skipped"))
+        head_2 = ("CT-CHECK " + ("PASS" if al_truthy(ok) else "FAIL") + " [" + tag + "] " + spec + " levelA=" + (("pass" if al_truthy(oka) else "fail") if (not al_equal(msga, "skipped")) else "skipped") + " levelB=" + (("pass" if al_truthy(okb) else "fail") if (not al_equal(msgb, "skipped")) else "skipped") + " isa=" + ("none" if (mir is None) else ("aarch64" if al_equal(arch, "a64") else "x86-64")) + " opt=" + xcb_opt_of(tag) + " fn=" + (namea if stringp(namea) else fname) + " secret=" + xcb_secret_desc(idxs, ovr))
         return (ok, cons(
             head_2,
             xav_append_fast(
-                ([("  error: " + msga)] if ((oka is None) and (va is None)) else xcb_viol_lines(va)),
-                ([("  error: " + msgb)] if ((okb is None) and (vb is None)) else xcb_viol_lines(vb))
+                xav_append_fast(
+                    ([("  error: " + msga)] if ((oka is None) and (va is None)) else xcb_viol_lines(va)),
+                    ([("  error: " + msgb)] if ((okb is None) and (vb is None)) else xcb_viol_lines(vb))
+                ),
+                (None if al_truthy(ok) else xcb_kind_note(idxs, ovr))
             )
         ))
+
+# Optimization level named by a report tag: "O1" / "a64-O2" -> "-O1" / "-O2", anything else verbatim.
+def xcb_opt_of(tag: str) -> str:
+    if al_truthy(xav_str_contains_p(tag, "O1")):
+        return "-O1"
+    elif al_truthy(xav_str_contains_p(tag, "O2")):
+        return "-O2"
+    else:
+        return tag
+
+# Secret parameter positions with their declared kinds, e.g. "#0:str,#2:fix" ("auto" = inferred, "struct" = field list).
+def xcb_secret_desc(idxs: list[Any], ovr: XctAmap) -> str:
+    if (idxs is None):
+        return "none"
+    else:
+        return string_join(
+            reverse(
+                xav_list_fold(
+                    (lambda acc, i: (
+                        lambda k:
+                            cons(("#" + str(i) + ":" + ("auto" if (k is None) else (k if stringp(k) else "struct"))), acc)
+                    )(ovr.get(i))),
+                    None,
+                    idxs
+                )
+            ),
+            ","
+        )
+
+# Note for a failing report whose secret parameters carry no kind suffix: a dynamic type guard on such a parameter is
+# itself checked as a secret branch.
+def xcb_kind_note(idxs: list[Any], ovr: XctAmap) -> XaiStrList:
+    if al_truthy(xav_list_any_p((lambda i: al_bool((ovr.get(i) is None))), idxs)):
+        return ["  note: a secret index without a kind suffix keeps its dynamic type guard; declare x (fixnum), s (string), v/n (i64-vec) or [..] (struct) when the type is fixed"]
+    else:
+        return None
 
 # Fail-closed level guard: the error text when a requested level has no input in the dump (zero levels would run), else nil.
 def xcb_level_missing(level: str, lmod, mir):
@@ -1941,28 +1983,78 @@ def xcb_level_missing(level: str, lmod, mir):
     else:
         return None
 
-# Indent violation strings for the report.
+# Report lines of violations: each "  violation: <msg>" line is followed by its class and remediation hint.
 def xcb_viol_lines(vs: list[Any]) -> XaiStrList:
-    return reverse(xav_list_fold((lambda acc, v: cons(("  violation: " + v), acc)), None, vs))
+    return reverse(
+        xav_list_fold(
+            (lambda acc, v: (
+                lambda cls, hint:
+                    cons(("    class: " + cls + "; hint: " + hint), cons(("  violation: " + v), acc))
+            )(*(xcb_viol_class(v)))),
+            None,
+            vs
+        )
+    )
 
-# Run every spec against one dump file; prints the report and returns t when all pass.
+# True when msg contains any of the needles.
+def xcb_has_any(msg: str, needles: XaiStrList) -> bool:
+    return xav_list_any_p((lambda n: xav_str_contains_p(msg, n)), needles)
+
+# Violation class and one-line remediation hint of a violation message: (values class hint). Order matters: the
+# more specific sinks are tested before the generic branch and memory patterns.
+def xcb_viol_class(m: str):
+    if al_truthy(xcb_has_any(m, ["floating-point"])):
+        return ("secret floating-point operand", "keep secrets in integer limbs; floating-point latency can depend on the data")
+    elif al_truthy(xcb_has_any(m, ["variable shift"])):
+        return ("secret variable shift", "shift by public amounts only, or compute every candidate shift and mask-select the result")
+    elif al_truthy(xcb_has_any(m, ["variable-latency"])):
+        return ("secret division", "avoid div/rem on secrets: use Barrett/Montgomery reduction or multiply by a public precomputed inverse")
+    elif al_truthy(xcb_has_any(m, ["allocation size", "capacity", "length passed to", "allocation length"])):
+        return ("secret alloc length", "allocate a public (maximum) length and mask the payload; lengths must not depend on secrets")
+    elif al_truthy(xcb_has_any(m, ["secret branch", "secret switch", "secret target register"])):
+        return ("secret branch", ("replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq;" + " if it only builds the returned verdict, pass --ct-declassify <fn>"))
+    elif al_truthy(xcb_has_any(m, [
+        "secret index",
+        "secret base address",
+        "secret address offset",
+        "table lookup",
+        "secret pointer",
+        "pointer passed to"
+    ])):
+        return ("secret memory index", "scan the whole table and mask-select the entry instead of indexing memory with a secret")
+    elif al_truthy(xcb_has_any(m, ["passed to trap"])):
+        return ("secret type-guard trap", "declare the secret parameter's kind in the spec (x, s, v, n or [..]) so its type guard is proven")
+    elif al_truthy(xcb_has_any(m, ["unaudited runtime helper", "non-CT-summarized"])):
+        return ("unaudited call", "pass only public values to this builtin or helper, or use a constant-time alternative")
+    elif al_truthy(xcb_has_any(m, ["thread control block"])):
+        return ("secret runtime-state store", "keep secrets out of runtime thread state; return them as ordinary values")
+    elif al_truthy(xcb_has_any(m, ["fail closed", "unmodeled", "malformed", "unknown", "mismatch", "not found", "converge"])):
+        return ("unmodeled (fail closed)", "the verifier cannot model this code; simplify it or check a smaller function")
+    else:
+        return ("constant-time violation", "remove the dependency of timing on secret data")
+
+# Run every spec against one dump file; prints the report and returns (pair passed failed) report counts.
 # !caps: (!io !fs-ro !try)
 def xcb_run_dump(path: str, specs: list[Any], tag: str, level: str, declass: list[Any], rt_tbls: list[Any]):
     ok, form, err = xcb_read_dump(path)
     if (ok is None):
         print(("CT-CHECK FAIL [" + tag + "] " + err))
-        return None
+        return cons(0, 1)
     else:
         return xav_list_fold(
             (lambda acc, spec: (
                 lambda okc, lines:
-                    (xav_list_fold((lambda a, l: (print(l), a)[-1]), None, lines), (okc if al_truthy(acc) else None))[-1]
+                    (xav_list_fold((lambda a, l: (print(l), a)[-1]), None, lines), (
+                        cons(al_wrap((head(acc) + 1)), tail(acc))
+                        if al_truthy(okc)
+                        else cons(head(acc), al_wrap((tail(acc) + 1)))
+                    ))[-1]
             )(*(xcb_check_form(form, spec, tag, level, declass, rt_tbls)))),
-            True,
+            cons(0, 0),
             specs
         )
 
-# CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both. Returns t on pass.
+# CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both: (pair passed failed).
 # With a64-p the dumps carry post-RA AArch64 MIR and the report tags are a64-O1 / a64-O2.
 # !caps: (!io !fs-ro !exec !try)
 def xcb_run_file(comp: str, src: str, td: str, specs: list[Any], level: str, declass: list[Any], a64_p: bool):
@@ -1986,7 +2078,7 @@ def xcb_run_file(comp: str, src: str, td: str, specs: list[Any], level: str, dec
 )
     if (ok1 is None):
         print(("CT-CHECK FAIL [" + t1 + "] " + m1))
-        return None
+        return cons(0, 1)
     else:
         ok2, m2 = xav_run_cmd(
     [
@@ -2002,9 +2094,9 @@ def xcb_run_file(comp: str, src: str, td: str, specs: list[Any], level: str, dec
 )
         if (ok2 is None):
             print(("CT-CHECK FAIL [" + t2 + "] " + m2))
-            return None
+            return cons(0, 1)
         else:
             r1 = xcb_run_dump(p1, specs, t1, level, declass, rt_tbls)
             r2 = xcb_run_dump(p2, specs, t2, level, declass, rt_tbls)
-            return (r2 if al_truthy(r1) else None)
+            return cons(al_wrap((head(r1) + head(r2))), al_wrap((tail(r1) + tail(r2))))
 

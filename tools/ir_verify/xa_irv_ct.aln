@@ -112,7 +112,9 @@
 
 ;; Location string for violation messages.
 (def xcb-where ((c xai-cfg-map) (idx i64)) -> str
-  (cat "[B] " (get c "fnname") " (" (get c "fn") "): inst " (str idx)))
+  (let ((iv (get c "iv")))
+    (cat "[B] " (get c "fnname") " (" (get c "fn") "): inst " (str idx)
+         (if (and (vecp iv) (fx>= idx 0) (fx< idx (len iv))) (cat " " (str (at iv idx))) ""))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Flags: condition codes and decisions
@@ -1209,13 +1211,15 @@
     ((and (equal (xav-air-id (car form)) "xa-air-a64-mir-dump") (fx= (xav-list-len form) 5)) (values t (nth 3 form) (nth 4 form) nil "a64"))
     (t (values nil nil nil "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)" "x64"))))
 
-;; Check one spec against one parsed dump at the requested levels: (values ok-p report-lines).
+;; Check one spec against one parsed dump at the requested levels: (values ok-p report-lines). The header keeps the
+;; stable "CT-CHECK PASS|FAIL [tag] spec levelA=.. levelB=.." prefix and appends the ISA, optimization level, resolved
+;; function and secret parameters; every violation is followed by its class and a one-line remediation hint.
 (def xcb-check-form (form (spec str) (tag str) (level str) (declass list) (rt-tbls list))
   (bind (oks fname idxs ovr serr) (xct-parse-spec spec)
     (bind (okd lmod mir derr arch) (xcb-split-dump form)
       (cond
-        ((null oks) (values nil (list serr)))
-        ((null okd) (values nil (list derr)))
+        ((null oks) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " serr))))
+        ((null okd) (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " error: " derr))))
         ((xcb-level-missing level lmod mir)
          (values nil (list (cat "CT-CHECK FAIL [" tag "] " spec " " (xcb-level-missing level lmod mir)))))
         (t
@@ -1224,12 +1228,54 @@
            (bind (okb msgb vb)
              (if (and (not (equal level "a")) (not (null mir))) (xcb-check-mir lmod mir fname idxs ovr declass rt-tbls arch) (values t "skipped" nil))
              (let* ((ok (and oka okb))
-                    (head (cat "CT-CHECK " (if ok "PASS" "FAIL") " [" tag "] " spec
-                               " levelA=" (cond ((not (equal msga "skipped")) (if oka "pass" "fail")) (t "skipped"))
-                               " levelB=" (cond ((not (equal msgb "skipped")) (if okb "pass" "fail")) (t "skipped")))))
+                    (head
+                      (cat "CT-CHECK "
+                        (if ok "PASS" "FAIL")
+                        " ["
+                        tag
+                        "] "
+                        spec
+                        " levelA="
+                        (cond ((not (equal msga "skipped")) (if oka "pass" "fail")) (t "skipped"))
+                        " levelB="
+                        (cond ((not (equal msgb "skipped")) (if okb "pass" "fail")) (t "skipped"))
+                        " isa="
+                        (cond
+                          ((null mir) "none")
+                          ((equal arch "a64") "aarch64")
+                          (t "x86-64"))
+                        " opt="
+                        (xcb-opt-of tag)
+                        " fn="
+                        (if (stringp namea) namea fname)
+                        " secret="
+                        (xcb-secret-desc idxs ovr))))
                (values ok (cons head (xav-append-fast
-                                      (if (and (null oka) (null va)) (list (cat "  error: " msga)) (xcb-viol-lines va))
-                                      (if (and (null okb) (null vb)) (list (cat "  error: " msgb)) (xcb-viol-lines vb)))))))))))))
+                                      (xav-append-fast
+                                        (if (and (null oka) (null va)) (list (cat "  error: " msga)) (xcb-viol-lines va))
+                                        (if (and (null okb) (null vb)) (list (cat "  error: " msgb)) (xcb-viol-lines vb)))
+                                      (if ok nil (xcb-kind-note idxs ovr)))))))))))))
+
+;; Optimization level named by a report tag: "O1" / "a64-O2" -> "-O1" / "-O2", anything else verbatim.
+(def xcb-opt-of ((tag str)) -> str
+  (cond ((xav-str-contains-p tag "O1") "-O1") ((xav-str-contains-p tag "O2") "-O2") (t tag)))
+
+;; Secret parameter positions with their declared kinds, e.g. "#0:str,#2:fix" ("auto" = inferred, "struct" = field list).
+(def xcb-secret-desc ((idxs list) (ovr xct-amap)) -> str
+  (if (null idxs)
+    "none"
+    (string-join (reverse (xav-list-fold (lambda ((acc xai-str-list) (i i64)) -> xai-str-list
+                                           (let ((k (get ovr i)))
+                                             (cons (cat "#" (str i) ":" (cond ((null k) "auto") ((stringp k) k) (t "struct"))) acc)))
+                                         nil idxs))
+                 ",")))
+
+;; Note for a failing report whose secret parameters carry no kind suffix: a dynamic type guard on such a parameter is
+;; itself checked as a secret branch.
+(def xcb-kind-note ((idxs list) (ovr xct-amap)) -> xai-str-list
+  (if (xav-list-any-p (lambda ((i i64)) -> bool (null (get ovr i))) idxs)
+    (list "  note: a secret index without a kind suffix keeps its dynamic type guard; declare x (fixnum), s (string), v/n (i64-vec) or [..] (struct) when the type is fixed")
+    nil))
 
 ;; Fail-closed level guard: the error text when a requested level has no input in the dump (zero levels would run), else nil.
 (def xcb-level-missing ((level str) lmod mir)
@@ -1239,21 +1285,57 @@
     ((and (null lmod) (null mir)) "error: the dump has neither AIR-L nor MIR, so no CT level can run")
     (t nil)))
 
-;; Indent violation strings for the report.
+;; Report lines of violations: each "  violation: <msg>" line is followed by its class and remediation hint.
 (def xcb-viol-lines ((vs list)) -> xai-str-list
-  (reverse (xav-list-fold (lambda ((acc list) v) -> list (cons (cat "  violation: " v) acc)) nil vs)))
+  (reverse (xav-list-fold (lambda ((acc list) v) -> list
+                            (bind (cls hint) (xcb-viol-class v)
+                              (cons (cat "    class: " cls "; hint: " hint) (cons (cat "  violation: " v) acc))))
+                          nil vs)))
 
-;; Run every spec against one dump file; prints the report and returns t when all pass.
+;; True when msg contains any of the needles.
+(def xcb-has-any ((msg str) (needles xai-str-list)) -> bool
+  (xav-list-any-p (lambda ((n str)) -> bool (xav-str-contains-p msg n)) needles))
+
+;; Violation class and one-line remediation hint of a violation message: (values class hint). Order matters: the
+;; more specific sinks are tested before the generic branch and memory patterns.
+(def xcb-viol-class ((m str))
+  (cond
+    ((xcb-has-any m (list "floating-point"))
+     (values "secret floating-point operand" "keep secrets in integer limbs; floating-point latency can depend on the data"))
+    ((xcb-has-any m (list "variable shift"))
+     (values "secret variable shift" "shift by public amounts only, or compute every candidate shift and mask-select the result"))
+    ((xcb-has-any m (list "variable-latency"))
+     (values "secret division" "avoid div/rem on secrets: use Barrett/Montgomery reduction or multiply by a public precomputed inverse"))
+    ((xcb-has-any m (list "allocation size" "capacity" "length passed to" "allocation length"))
+     (values "secret alloc length" "allocate a public (maximum) length and mask the payload; lengths must not depend on secrets"))
+    ((xcb-has-any m (list "secret branch" "secret switch" "secret target register"))
+     (values "secret branch"
+             (cat "replace the secret branch with a masked select (fxand/fxxor with a 0/-1 mask) or compare with bytes-ct-eq / ct-eq;"
+                  " if it only builds the returned verdict, pass --ct-declassify <fn>")))
+    ((xcb-has-any m (list "secret index" "secret base address" "secret address offset" "table lookup" "secret pointer" "pointer passed to"))
+     (values "secret memory index" "scan the whole table and mask-select the entry instead of indexing memory with a secret"))
+    ((xcb-has-any m (list "passed to trap"))
+     (values "secret type-guard trap" "declare the secret parameter's kind in the spec (x, s, v, n or [..]) so its type guard is proven"))
+    ((xcb-has-any m (list "unaudited runtime helper" "non-CT-summarized"))
+     (values "unaudited call" "pass only public values to this builtin or helper, or use a constant-time alternative"))
+    ((xcb-has-any m (list "thread control block"))
+     (values "secret runtime-state store" "keep secrets out of runtime thread state; return them as ordinary values"))
+    ((xcb-has-any m (list "fail closed" "unmodeled" "malformed" "unknown" "mismatch" "not found" "converge"))
+     (values "unmodeled (fail closed)" "the verifier cannot model this code; simplify it or check a smaller function"))
+    (t (values "constant-time violation" "remove the dependency of timing on secret data"))))
+
+;; Run every spec against one dump file; prints the report and returns (pair passed failed) report counts.
 (def xcb-run-dump ((path str) (specs list) (tag str) (level str) (declass list) (rt-tbls list)) (!io !fs-ro !try)
   (bind (ok form err) (xcb-read-dump path)
     (if (null ok)
-      (progn (print (cat "CT-CHECK FAIL [" tag "] " err)) nil)
+      (progn (print (cat "CT-CHECK FAIL [" tag "] " err)) (cons 0 1))
       (xav-list-fold (lambda (acc spec)
                        (bind (okc lines) (xcb-check-form form spec tag level declass rt-tbls)
-                         (progn (xav-list-fold (lambda (a l) (progn (print l) a)) nil lines) (and acc okc))))
-                     t specs))))
+                         (progn (xav-list-fold (lambda (a l) (progn (print l) a)) nil lines)
+                                (if okc (cons (fx+ (car acc) 1) (cdr acc)) (cons (car acc) (fx+ (cdr acc) 1))))))
+                     (cons 0 0) specs))))
 
-;; CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both. Returns t on pass.
+;; CT mode over a source file: dump -O1 and -O2 AIR-L/MIR with the compiler, then check both: (pair passed failed).
 ;; With a64-p the dumps carry post-RA AArch64 MIR and the report tags are a64-O1 / a64-O2.
 (def xcb-run-file ((comp str) (src str) (td str) (specs list) (level str) (declass list) (a64-p bool)) (!io !fs-ro !exec !try)
   (let* ((rt-tbls (xav-make-rt-tables))
@@ -1265,11 +1347,11 @@
     (bind (ok1 m1) (xav-run-cmd (list comp "--call" (if a64-p "xa-dump-air-a64-mir-to" "xa-dump-air-mir-to") "--aln-file-arg" src "--arg" p1)
                                 (cat "dump-air " t1))
       (if (null ok1)
-        (progn (print (cat "CT-CHECK FAIL [" t1 "] " m1)) nil)
+        (progn (print (cat "CT-CHECK FAIL [" t1 "] " m1)) (cons 0 1))
         (bind (ok2 m2) (xav-run-cmd (list comp "--call" (if a64-p "xa-dump-air-a64-mir-o2-to" "xa-dump-air-mir-o2-to") "--aln-file-arg" src "--arg" p2)
                                     (cat "dump-air " t2))
           (if (null ok2)
-            (progn (print (cat "CT-CHECK FAIL [" t2 "] " m2)) nil)
+            (progn (print (cat "CT-CHECK FAIL [" t2 "] " m2)) (cons 0 1))
             (let ((r1 (xcb-run-dump p1 specs t1 level declass rt-tbls))
                   (r2 (xcb-run-dump p2 specs t2 level declass rt-tbls)))
-              (and r1 r2))))))))
+              (cons (fx+ (car r1) (car r2)) (fx+ (cdr r1) (cdr r2))))))))))

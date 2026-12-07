@@ -189,7 +189,8 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 - **Built-in Cryptography (new & still hardening):**
   - Zero-dependency post-quantum stack (ML-KEM-768, ML-DSA-65, TLS 1.3) with **1,000+** Lean 4 `0 sorry` proofs ([Cryptography](docs/CRYPTOGRAPHY.md)).
   - **1.3x-2.6x** faster than OpenSSL 3.5.9 (up to **4.4x** Go) on 1-core ML-KEM/ML-DSA; **1,449 MB/s** SHA-256 ([benchmarks](bench/crypto/README.md)).
-  - Constant-time checked; *not yet externally audited or FIPS 140-3 validated ([Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).*
+  - Constant-time checked on x86-64 and AArch64 machine IR, for your own code too: `alien-ir-verify --file app.aln --ct-check-all` ([example](examples/crypto_ct_verified.aln)).
+  - *Not yet externally audited or FIPS 140-3 validated ([Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).*
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/lang-compile-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/lang-compile-light.svg"><img src="docs/assets/bench/lang-compile-light.svg" alt="Compile Time (ms)" width="390"></picture>
