@@ -1739,6 +1739,8 @@
         nil "main" "[PASS] m13_bp_bug14_recsys_test" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr7_bwd_fusion_test" "tests/ml/m13_cr7_bwd_fusion_test.aln"
         nil "main" "M13_CR7_BWD_FUSION_PASSED" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_cr7_fast_topk_test" "tests/ml/m13_cr7_fast_topk_test.aln"
+        nil "main" "[PASS] m13_cr7_fast_topk_test" (list 'o1))
       (run-rt-cli-test repo-dir alien tmp-dir "m13_a100_infer_parity_test"
         "tests/ml/m13_a100_infer_parity_test.aln" (env-nonempty-nil "ALIEN_ML_RT_BIN")
         "M13_A100_INFER_PARITY_PASSED")
