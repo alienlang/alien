@@ -698,7 +698,8 @@
                      (e2 (make-gentry nil t new-na-w na-r-blk
                                       blk ep tid
                                       (gentry-r-blk e) (gentry-r-ep e) r-who))
-                     (gbufs2 (put (blkstate-gbufs st) bid (pvec-set buf idx val)))
+                     (stored (if (eq (get (simctx-bid-ty ctx) bid) 'u16) (fxand val 65535) val))
+                     (gbufs2 (put (blkstate-gbufs st) bid (pvec-set buf idx stored)))
                      (gmeta2 (put (blkstate-gmeta st) bid (put bmap idx e2)))
                      (st2 (blkstate-with-gmeta (blkstate-with-gbufs st gbufs2) gmeta2)))
                 (cons 'ok st2))))))))
