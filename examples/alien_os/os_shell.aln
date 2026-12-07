@@ -24,12 +24,12 @@
   (def- parse-uint ((sv str) (defv i64)) -> i64
     (if (fx= (len sv) 0) defv (parse-uint-loop sv 0 (len sv) 0 defv)))
 
-  ;; Split whitespace-separated tokens, ignoring extra spaces.
+  ;; Split ASCII whitespace-separated tokens, ignoring extra spaces, tabs, and line breaks.
   (def- split-ws-loop ((raw str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
     (cond
       ((fx>= i n)
        (reverse (if (fx>= start 0) (cons (sub raw start n) acc) acc)))
-      ((or (fx= (at raw i) 32) (fx= (at raw i) 9))
+      ((let ((b (at raw i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
        (split-ws-loop raw (fx+ i 1) n -1 (if (fx>= start 0) (cons (sub raw start i) acc) acc)))
       (t
        (split-ws-loop raw (fx+ i 1) n (if (fx< start 0) i start) acc))))
@@ -206,79 +206,101 @@
          "  apps | run <app> [args]       List / run SDK apps (exp.os, injected caps only)\n"
          "  tick [n] | reset | help"))
 
+  ;; Validate numeric argument for `tick`, rejecting zero or non-decimal tokens without advancing time.
+  (def- cmd-tick ((st (map str any)) (args (list str)) (na i64)) -> (vec any)
+    (if (fx= na 0)
+      (k/os-tick st 1)
+      (let ((n (parse-uint (car args) -1)))
+        (if (fx< n 1)
+          (vec st (cat "ERR_ARG: tick expects a positive integer (got " (car args) ")"))
+          (k/os-tick st n)))))
+
+  ;; Validate rights mask for `grant`, rejecting non-decimal or out-of-range masks without minting slots.
+  (def- cmd-grant ((st (map str any)) (args (list str))) -> (vec any)
+    (let ((m (parse-uint (nth 2 args) -1)))
+      (if (or (fx< m 0) (fx> m 255))
+        (vec st (cat "ERR_ARG: grant expects a rights mask in 0..255 (got " (nth 2 args) ")"))
+        (k/os-cap-derive st (nth 0 args) (nth 1 args) m))))
+
+  ;; Validate numeric mask for `check-cap` so malformed masks never collapse to zero and pass.
+  (def- cmd-check-cap ((st (map str any)) (args (list str))) -> (vec any)
+    (let ((m (parse-uint (nth 1 args) -1)))
+      (if (fx< m 0)
+        (vec st (cat "ERR_ARG: check-cap expects a non-negative integer mask (got " (nth 1 args) ")"))
+        (let ((r (k/os-cap-check st (nth 0 args) m)))
+          (vec st (cat "CAP CHECK " (nth 0 args) ": " (if (at r 0) "VALID" (at r 1))))))))
+
   ;; Dispatch parsed command tokens `toks` against `st` and return `(vec new-state output)`.
   (def- dispatch-cmd ((st (map str any)) (toks (list str))) -> (vec any)
     (let ((cmd (car toks))
           (args (cdr toks))
           (na (len (cdr toks))))
       (cond
-        ((equal cmd "help") (vec st (help-text)))
-        ((equal cmd "reset") (let ((st0 (k/os-boot))) (vec st0 "AlienOS rebooted to clean initial state.")))
-        ((equal cmd "status")
+        ((and (equal cmd "help") (fx= na 0)) (vec st (help-text)))
+        ((and (equal cmd "reset") (fx= na 0)) (let ((st0 (k/os-boot))) (vec st0 "AlienOS rebooted to clean initial state.")))
+        ((and (equal cmd "status") (fx= na 0))
          (vec st (cat "AlienOS tick=" (str (k/os-as-i64 (get-or st "tick" 0) 0))
                       " domains=" (str (map-len (get st "domains")))
                       " objects=" (str (map-len (get st "objects")))
                       " caps=" (str (map-len (get st "caps")))
                       " frames=" (str (map-len (get st "frames")))
                       " ipc_moves=" (str (len (get-or st "ipc" (vec)))))))
-        ((equal cmd "ps")
+        ((and (equal cmd "ps") (fx= na 0))
          (let ((doms (get-or st "domains" (map))))
            (vec st (cat "DOMAINS (Hardware MMU+IOMMU isolation, supervised by init):\n"
                         (fmt-doms (map-keys doms) doms nil)))))
-        ((equal cmd "objects")
+        ((and (equal cmd "objects") (fx= na 0))
          (let ((objs (get-or st "objects" (map))))
            (vec st (cat "AUTHORITATIVE OBJECT TABLE (64-bit monotonic epochs):\n"
                         (fmt-objs (map-keys objs) objs nil)))))
-        ((equal cmd "caps")
+        ((and (equal cmd "caps") (fx= na 0))
          (let ((caps (get-or st "caps" (map))))
            (vec st (cat "CAPABILITY TABLE (rights: R W X S V G K I):\n"
                         (fmt-caps (map-keys caps) (k/os-cap-validities st) caps nil)))))
-        ((equal cmd "frames")
+        ((and (equal cmd "frames") (fx= na 0))
          (let ((frs (get-or st "frames" (map))))
            (vec st (cat "PHYSICAL 4KiB FRAMES (linear ownership + tombstones):\n"
                         (fmt-frames (map-keys frs) frs nil)))))
-        ((equal cmd "ipc")
+        ((and (equal cmd "ipc") (fx= na 0))
          (let ((iv (get-or st "ipc" (vec))))
            (vec st (if (fx= (len iv) 0) "IPC RING LOG: (empty)"
                      (cat "IPC RING LOG:\n" (fmt-vec-lines iv 0 (len iv) nil))))))
-        ((equal cmd "audit")
+        ((and (equal cmd "audit") (fx= na 0))
          (let ((av (get-or st "audit" (vec))))
            (vec st (cat "KERNEL AUDIT LOG:\n" (fmt-vec-lines av 0 (len av) nil)))))
-        ((equal cmd "ls")
+        ((and (equal cmd "ls") (fx= na 0))
          (let ((fs (get-or st "fs" (map))))
-           (vec st (cat "RAMFS (/):\n  " (string-join (map-keys fs) "\n  ")))))
-        ((equal cmd "uam-demo") (run-uam-demo st))
-        ((equal cmd "apps") (vec st (apps-text)))
+           (vec st (if (fx= (map-len fs) 0) "RAMFS (/): (empty)"
+                     (cat "RAMFS (/):\n  " (string-join (s/sort-strings (map-keys fs)) "\n  "))))))
+        ((and (equal cmd "uam-demo") (fx= na 0)) (run-uam-demo st))
+        ((and (equal cmd "apps") (fx= na 0)) (vec st (apps-text)))
         ((and (equal cmd "run") (fx>= na 1)) (os-run-app st (car args) (cdr args)))
-        ((equal cmd "mir-demo") (vec st (run-mir-demo (if (fx>= na 1) (car args) ""))))
-        ((equal cmd "tick") (k/os-tick st (if (fx>= na 1) (parse-uint (car args) 1) 1)))
-        ((and (equal cmd "grant") (fx>= na 3))
-         (k/os-cap-derive st (nth 0 args) (nth 1 args) (parse-uint (nth 2 args) 0)))
-        ((and (equal cmd "check-cap") (fx>= na 2))
-         (let ((r (k/os-cap-check st (nth 0 args) (parse-uint (nth 1 args) 0))))
-           (vec st (cat "CAP CHECK " (nth 0 args) ": " (if (at r 0) "VALID" (at r 1))))))
-        ((and (equal cmd "revoke-obj") (fx>= na 1)) (k/os-cap-revoke-obj st (nth 0 args)))
-        ((and (equal cmd "revoke-slot") (fx>= na 1)) (k/os-cap-revoke-slot st (nth 0 args)))
+        ((and (equal cmd "mir-demo") (fx<= na 1)) (vec st (run-mir-demo (if (fx= na 1) (car args) ""))))
+        ((and (equal cmd "tick") (fx<= na 1)) (cmd-tick st args na))
+        ((and (equal cmd "grant") (fx= na 3)) (cmd-grant st args))
+        ((and (equal cmd "check-cap") (fx= na 2)) (cmd-check-cap st args))
+        ((and (equal cmd "revoke-obj") (fx= na 1)) (k/os-cap-revoke-obj st (nth 0 args)))
+        ((and (equal cmd "revoke-slot") (fx= na 1)) (k/os-cap-revoke-slot st (nth 0 args)))
         ((and (equal cmd "alloc") (fx>= na 3))
          (k/os-frame-alloc st (nth 0 args) (nth 1 args) (string-join (cdr (cdr args)) " ")))
-        ((and (equal cmd "ipc-send") (fx>= na 3))
+        ((and (equal cmd "ipc-send") (fx= na 3))
          (k/os-ipc-send-move st (nth 0 args) (nth 1 args) (nth 2 args)))
-        ((and (equal cmd "read-frame") (fx>= na 2))
+        ((and (equal cmd "read-frame") (fx= na 2))
          (k/os-frame-read st (nth 0 args) (nth 1 args)))
-        ((and (equal cmd "crash") (fx>= na 1)) (k/os-crash-domain st (nth 0 args)))
-        ((and (equal cmd "cat") (fx>= na 1))
-         (k/os-fs-read st (if (fx>= na 2) (nth 1 args) "shell") (nth 0 args)))
+        ((and (equal cmd "crash") (fx= na 1)) (k/os-crash-domain st (nth 0 args)))
+        ((and (equal cmd "cat") (or (fx= na 1) (fx= na 2)))
+         (k/os-fs-read st (if (fx= na 2) (nth 1 args) "shell") (nth 0 args)))
         ((and (equal cmd "write") (fx>= na 3))
          (k/os-fs-write st (nth 1 args) (nth 0 args) (string-join (cdr (cdr args)) " ")))
         (t (vec st (cat "Unknown or incomplete command: " cmd " (type 'help')"))))))
 
-;; Structured host effects implied by one executed command (section 11.4 of docs/ALIEN-OS-API.md).
+  ;; Structured host effects implied by one executed command (section 11.4 of docs/ALIEN-OS-API.md).
   (def- cmd-effects ((toks (list str)) (out str)) -> (vec any)
     (let ((cmd (car toks)) (na (len (cdr toks))))
-      (cond ((and (equal cmd "crash") (fx>= na 1) (s/starts-with out "CRASH+RECOVERY OK"))
+      (cond ((and (equal cmd "crash") (fx= na 1) (s/starts-with out "CRASH+RECOVERY OK"))
              (vec (map "kind" "crash_domain" "dom" (nth 1 toks)) (map "kind" "respawn_domain" "dom" (nth 1 toks))))
             ((and (equal cmd "write") (fx>= na 3) (s/starts-with out "RAMFS WRITE OK")) (vec (map "kind" "vfs_write" "path" (nth 1 toks))))
-            ((equal cmd "reset") (vec (map "kind" "reboot")))
+            ((and (equal cmd "reset") (fx= na 0)) (vec (map "kind" "reboot")))
             (t (vec)))))
 
   ;; Execute one command and also return its structured effects (`run` forwards the app's own effects).

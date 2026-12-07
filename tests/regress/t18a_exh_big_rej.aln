@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 Pillar A: i64 does not cover int: the BigInt atom is missing.
+(def f ((v int)) -> i64 (match v ((: n i64) n)))
+(def main () (f 3))

@@ -1,0 +1,13 @@
+;; regress: modes=o1,o2,gc64k,eval,notc
+;; Wave-T18 C1: a unique string builder lent to a &strbuf reader keeps its in-place pushes.
+
+;; Measures a lent builder.
+(def- width ((s &strbuf)) -> i64 (strbuf-len s))
+
+;; Pushes, lends, pushes again.
+(def main ()
+  (let* (((s !strbuf) (strbuf-push-str! (strbuf-new 8) "ab"))
+         (n1 (width s))
+         ((s2 !strbuf) (strbuf-push-str! s "cde"))
+         (n2 (width s2)))
+    (list n1 n2 (strbuf-to-str s2))))

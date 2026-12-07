@@ -1139,7 +1139,7 @@ def xal_st_a64_xao6_and_parse():
             return ("a64 XAO7 decode failed: " + e2)
         elif al_num_eq((xal_read_u32_at(enc, 4) & 16), 0):
             return "a64 XAO7 flags bit 4 (16) not set"
-        elif (not (al_num_eq(al_len(o2), 25) and al_truthy(al_at(o2, 22)))):
+        elif (not (al_num_eq(al_len(o2), 27) and al_truthy(al_at(o2, 22)))):
             return "a64 XAO7 decode did not set slot 22 = t"
         else:
             ser = xal_serialize_xao1(o2)
@@ -1883,9 +1883,9 @@ def xal_st_btbl_and_xao7():
                                                 lambda dx1, edx1:
                                                     (
                                                         lambda da1, eda1:
-                                                            (("btbl XAO7 decode failed: " + (edx1 if al_truthy(edx1) else eda1)) if (al_truthy(edx1) or al_truthy(eda1)) else ("XAO7 magic missing from encoded object" if ((not al_truthy(string_eq_at(ex1, 0, "XAO7"))) or (not al_truthy(string_eq_at(ea1, 0, "XAO7")))) else ("x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch" if ((not al_num_eq(al_len(dx1), 25)) or
+                                                            (("btbl XAO7 decode failed: " + (edx1 if al_truthy(edx1) else eda1)) if (al_truthy(edx1) or al_truthy(eda1)) else ("XAO7 magic missing from encoded object" if ((not al_truthy(string_eq_at(ex1, 0, "XAO7"))) or (not al_truthy(string_eq_at(ea1, 0, "XAO7")))) else ("x86-64 XAO7 BTBL/USER_TEXT_END decode mismatch" if ((not al_num_eq(al_len(dx1), 27)) or
                                                                 (not al_num_eq(al_at(dx1, 24), 12)) or
-                                                                al_num_eq(al_len(al_at(dx1, 23)), 0)) else ("a64 XAO7 BTBL/USER_TEXT_END decode mismatch" if ((not al_num_eq(al_len(da1), 25)) or
+                                                                al_num_eq(al_len(al_at(dx1, 23)), 0)) else ("a64 XAO7 BTBL/USER_TEXT_END decode mismatch" if ((not al_num_eq(al_len(da1), 27)) or
                                                                 (not al_num_eq(al_at(da1, 24), 12)) or
                                                                 al_num_eq(al_len(al_at(da1, 23)), 0)) else (
                                                                 lambda sx1, sa1:
@@ -2506,7 +2506,10 @@ def xal_run_self_test_all(comp: str):
                                                             (
                                                                 lambda r16err:
                                                                     (r16err if al_truthy(r16err) else ((print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs, Wave-T14 cross-unit constrained generics and malformed input checks (x86-64 AIR run, aarch64-linux built)"), print("[SKIP] XIF/XAO cross-unit imports/privacy/effects/T14 templates (aarch64-linux run): qemu-aarch64 not found"), None)[-1] if al_equal(qemu, "") else (print("[PASS] XIF/XAO cross-unit imports, module privacy, concrete effect HOFs, Wave-T14 cross-unit constrained generics and malformed input checks (x86-64 AIR + aarch64-linux)"), None)[-1]))
-                                                            )(al_or(xal_st_r16_xao_checks(c, qemu), lambda: xal_st_xif_t14_cross_unit(c, qemu)))
+                                                            )(al_or(
+                                                                    xal_st_r16_xao_checks(c, qemu),
+                                                                    lambda: al_or(xal_st_xif_t14_cross_unit(c, qemu), lambda: xal_st_t18c_xif(c))
+                                                                ))
                                                     )((
                                                             (print("[PASS] XIF whole-program ADT tag bases across colliding, mutual and chained units (x86-64 AIR run, aarch64-linux built)"), print("[SKIP] XIF whole-program ADT tag bases (aarch64-linux run): qemu-aarch64 not found"))[-1]
                                                             if al_equal(qemu, "")

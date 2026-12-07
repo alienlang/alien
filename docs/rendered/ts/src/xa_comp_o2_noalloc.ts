@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 168 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2678,10 +2678,11 @@ export function xaO2FbipSeedAll(names: unknown, mod: unknown, funs: unknown, has
               })()
               : v0
           );
+          const bmset = ((al_truthy(needM) || al_truthy(needR)) ? xaO2BorrowMset(fn, params, mod, mset) : mset);
           const nm = (
             al_truthy(needM)
               ? (() => {
-                const fres = xaO2MlinInitFlags(fn, arity, params, 0n, params, body, mset, cset, null, funs, null);
+                const fres = xaO2MlinInitFlags(fn, arity, params, 0n, params, body, bmset, cset, null, funs, null);
                 if ((fres === null)) {
                   return m0;
                 } else {
@@ -2693,7 +2694,7 @@ export function xaO2FbipSeedAll(names: unknown, mod: unknown, funs: unknown, has
           const nr = (
             al_truthy(needR)
               ? (() => {
-                const fres = xaO2RlinInitFlags(fn, arity, params, 0n, params, body, mset, cset, null, null);
+                const fres = xaO2RlinInitFlags(fn, arity, params, 0n, params, body, bmset, cset, null, null);
                 if ((fres === null)) {
                   return r0;
                 } else {
@@ -3425,33 +3426,134 @@ export function xaO2StrInListP(s: string, xs: XaCompAnaStrList): boolean {
   }
 }
 
-/** Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl`. */
+/**
+ * Queries whether a function parameter is certified for FBIP in-place HAMT map updates in `lintbl` (never a `&`
+ * borrow parameter, whose caller still owns the map).
+ */
 export function xaO2ParamMlinP(fname: unknown, pname: unknown, mod: unknown): unknown {
   const mtbl = xaLintblMap(xaCmodLintbl(mod));
   if ((mtbl === null)) {
     return null;
   } else {
     const hit = xaSbGetVal(fname, mtbl);
-    if ((hit === null)) {
-      return null;
-    } else {
-      return xaO2StrInListP(pname, hit);
-    }
+    return (
+      (!(hit === null))
+        ? (
+          al_truthy(xaO2StrInListP(pname, hit))
+            ? al_bool((xaO2ParamBorrowP(fname, pname, mod) === null))
+            : null
+        )
+        : null
+    );
   }
 }
 
-/** Queries whether a function parameter is certified for FBIP in-place destructive `reverse` in `lintbl`. */
+/**
+ * Queries whether a function parameter is certified for FBIP in-place destructive `reverse` in `lintbl` (never a `&`
+ * borrow parameter).
+ */
 export function xaO2ParamRlinP(fname: unknown, pname: unknown, mod: unknown): unknown {
   const rtbl = xaLintblRev(xaCmodLintbl(mod));
   if ((rtbl === null)) {
     return null;
   } else {
     const hit = xaSbGetVal(fname, rtbl);
-    if ((hit === null)) {
-      return null;
-    } else {
-      return xaO2StrInListP(pname, hit);
-    }
+    return (
+      (!(hit === null))
+        ? (
+          al_truthy(xaO2StrInListP(pname, hit))
+            ? al_bool((xaO2ParamBorrowP(fname, pname, mod) === null))
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/**
+ * True when a declared raw parameter type is a `&` borrow (Wave-T18): a symbol named exactly one of the borrow
+ * container types, or a list headed by one. Whole names only, so `&rest`, `&open` and other markers never match.
+ */
+export function xaO2BorrowRawtP(rawt: unknown): unknown {
+  const h = (pairp(rawt) ? head(rawt) : rawt);
+  return (
+    symbolp(h)
+      ? (
+        (!(h === null))
+          ? xaStrIn(
+            stringDowncase(al_str(h)),
+            "&vec",
+            "&map",
+            "&record",
+            "&strbuf",
+            "&i64-vec",
+            "&f64-vec",
+            "&f32-vec",
+            "&i32-vec",
+            "&u8-vec"
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Element `i` of a list, or nil past its end (or for a non-list). */
+export function xaO2NthOrNil(xs: unknown, i: unknown): unknown {
+  if ((pairp(xs) === null)) {
+    return null;
+  } else if ((i <= 0n)) {
+    return head(xs);
+  } else {
+    return xaO2NthOrNil(tail(xs), (i - 1n));
+  }
+}
+
+/** Index of the parameter named `pname` in `params` from `i`, or -1. */
+export function xaO2ParamIndex(params: unknown, pname: unknown, i: unknown): unknown {
+  if ((pairp(params) === null)) {
+    return -1n;
+  } else if (al_equal(al_str(head(params)), pname)) {
+    return i;
+  } else {
+    return xaO2ParamIndex(tail(params), pname, (i + 1n));
+  }
+}
+
+/**
+ * True when parameter `pname` of module function `fname` is a `&` borrow: its uniqueness slot is `(bor . base)`, or
+ * its raw type (kept under `" ?gfn:<name>"` in generic modules) is a borrow type (xa-o2-borrow-rawt-p).
+ */
+export function xaO2ParamBorrowP(fname: unknown, pname: unknown, mod: unknown): unknown {
+  const frec = xaSbGetVal(fname, xaCmodXcmfuns(mod));
+  const idx = (pairp(frec) ? xaO2ParamIndex(nth(2n, frec), pname, 0n) : -1n);
+  const uh = xaUqUtblGet(fname, xaCmodUtbl(mod));
+  const slot = ((pairp(uh) && pairp(tail(uh))) ? xaO2NthOrNil(head(tail(uh)), idx) : null);
+  const tt = xaCmodTyptbl(mod);
+  const st = (pairp(tt) ? head(tail(tt)) : null);
+  const gf = ((st === null) ? null : xaSbGetVal((" ?gfn:" + fname), st));
+  return (
+    (idx >= 0n)
+      ? (
+        (pairp(slot) && al_eq(head(slot), sym("bor")))
+          ? true
+          : (pairp(gf) ? xaO2BorrowRawtP(xaO2NthOrNil(head(gf), idx)) : null)
+      )
+      : null
+  );
+}
+
+/**
+ * `mset` extended with every `&` borrow parameter of `fname` (xa-o2-param-borrow-p), so the HAMT map and `reverse`
+ * linear-ownership seeds (xa-o2-mlin-init-flags, xa-o2-rlin-init-flags) never take a borrowed parameter as a candidate.
+ */
+export function xaO2BorrowMset(fname: unknown, params: unknown, mod: unknown, mset: unknown): unknown {
+  if ((pairp(params) === null)) {
+    return mset;
+  } else if (al_truthy(xaO2ParamBorrowP(fname, al_str(head(params)), mod))) {
+    return xaO2BorrowMset(fname, tail(params), mod, xaAvlPut(al_str(head(params)), true, mset));
+  } else {
+    return xaO2BorrowMset(fname, tail(params), mod, mset);
   }
 }
 

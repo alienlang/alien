@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 144 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -959,6 +959,10 @@ func xafThreadBadHeadP(hn any) any {
 		alEqual(hn, "case") ||
 		alEqual(hn, "match") ||
 		alEqual(hn, "recv-match") ||
+		alEqual(hn, "if-some") ||
+		alEqual(hn, "when-some") ||
+		alEqual(hn, "if-match") ||
+		alEqual(hn, "when-match") ||
 		alEqual(hn, "let") ||
 		alEqual(hn, "let*") ||
 		alEqual(hn, "par-let") ||
@@ -2547,7 +2551,8 @@ func xafLhsIsUniqP(lhsNd any, bmap any) any {
 	)
 }
 
-// Record function/lambda/bind parameter names (tagging unique `!Type` params and skipping `&rest`) in the lexical scope map.
+// Record function/lambda/bind parameter names (tagging unique `!Type` and Wave-T18 `&` borrow params like unique ones,
+// so no `->>` fold threads through them, and skipping `&rest`) in the lexical scope map.
 func xafBindParamsMap(pitems any, bmap any) any {
 	if (pitems == nil) {
 		return bmap
@@ -2566,7 +2571,7 @@ func xafBindParamsMap(pitems any, bmap any) any {
 			if alEqual(nm, "&rest") {
 				return xafBindParamsMap(alTail(pitems), bmap)
 			} else {
-				tag := func() any { if alTruthy(xafLhsIsUniqP(pn, bmap)) { return alSym("uniq") }; return true }()
+				tag := func() any { if (alTruthy(xafLhsIsUniqP(pn, bmap)) || alTruthy(xafT18cBorParamP(pn))) { return alSym("uniq") }; return true }()
 				return xafBindParamsMap(alTail(pitems), alPut(bmap, nm, tag))
 			}
 		} else {
@@ -3250,5 +3255,41 @@ func xafTryThenGuard(nd any, bound any) (any, any) {
 			}
 		}
 	}
+}
+
+// True for an exact Wave-T18 borrow head name, never a prefix (`&rest` is not a borrow).
+func xafT18cBorNameP(s any) bool {
+	return (stringp(s) &&
+		alTruthy(func() any {
+			l := stringDowncase(s)
+			return (alEqual(l, "&vec") ||
+				alEqual(l, "&map") ||
+				alEqual(l, "&record") ||
+				alEqual(l, "&strbuf") ||
+				alEqual(l, "&i64-vec") ||
+				alEqual(l, "&f64-vec") ||
+				alEqual(l, "&f32-vec") ||
+				alEqual(l, "&i32-vec") ||
+				alEqual(l, "&u8-vec"))
+		}()))
+}
+
+// True when a `(name Type ...)` parameter node's type is a borrow type (`&strbuf` or `(&vec T)`).
+func xafT18cBorParamP(pn any) bool {
+	return (alEq(alAt(pn, 0), alSym("list")) &&
+		pairp(alAt(pn, 1)) &&
+		pairp(alTail(alAt(pn, 1))) &&
+		alTruthy(func() any {
+			tn := xafItemNode(alHead(alTail(alAt(pn, 1))))
+			if alTruthy(xafIsSymNode(tn)) {
+				return xafT18cBorNameP(alAt(tn, 2))
+			} else if (alEq(alAt(tn, 0), alSym("list")) &&
+				pairp(alAt(tn, 1)) &&
+				alTruthy(xafIsSymNode(xafItemNode(alHead(alAt(tn, 1)))))) {
+				return xafT18cBorNameP(alAt(xafItemNode(alHead(alAt(tn, 1))), 2))
+			} else {
+				return nil
+			}
+		}()))
 }
 

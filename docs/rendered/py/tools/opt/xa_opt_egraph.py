@@ -310,6 +310,14 @@ def xao_special_opaque_head_p(sym_2):
         return True
     elif al_equal(__xar_case_k, sym("recv-match")):
         return True
+    elif al_equal(__xar_case_k, sym("if-some")):
+        return True
+    elif al_equal(__xar_case_k, sym("when-some")):
+        return True
+    elif al_equal(__xar_case_k, sym("if-match")):
+        return True
+    elif al_equal(__xar_case_k, sym("when-match")):
+        return True
     elif al_equal(__xar_case_k, sym("with-arena")):
         return True
     elif al_equal(__xar_case_k, sym("module")):

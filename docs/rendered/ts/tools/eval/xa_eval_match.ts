@@ -86,7 +86,7 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
  * alias pass "n:<name>" -> struct/data tparam count, "t:<alias>" -> #(tparams target), " al" -> t when aliases exist.
  */
 export function xaeSmvTable(forms: unknown, smap: unknown): unknown {
-  return xaeSmvTableLoop(forms, smap, xaeSmvDeclLoop(forms, mapPut(new Map(), " tp", new Map())));
+  return xaeSmvTableLoop(forms, smap, xaeSmvDeclLoop(forms, mapPut(mapPut(new Map(), " tp", new Map()), " smap", smap)));
 }
 
 /**
@@ -389,6 +389,13 @@ export function xaeSmvDupLoop(stk: unknown, seen: unknown, alts: unknown, allowA
         return xaeRaise((al_equal(hn, "or") ? "match: invalid or pattern" : "match: invalid pattern list"));
       } else if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
         return xaeSmvDupLoop(rem, seen, alts, allowAdt, tbl, brcnt, orsteps, nsteps);
+      } else if (al_equal(hn, ":")) {
+        const sub = (pairp(tail(p)) ? cons(head(tail(p)), rem) : rem);
+        return xaeSmvDupLoop(sub, seen, alts, allowAdt, tbl, brcnt, orsteps, nsteps);
+      } else if (al_equal(hn, "record")) {
+        const it = xaeT18RecExtractItems(tail(p), null, null);
+        const ns = xaeT18SmvAddBindersDup(head(it), seen);
+        return xaeSmvDupLoop(xaeRevOnto(tail(it), rem), ns, alts, allowAdt, tbl, brcnt, orsteps, nsteps);
       } else if (al_equal(hn, "or")) {
         const nos = al_wrap((orsteps + 1n));
         if ((nos > 512n)) {
@@ -433,6 +440,11 @@ export function xaeSmvFlatVars(stk: unknown, allowAdt: unknown, tbl: unknown, vs
     const hn = stringDowncase(al_str(head(p)));
     if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
       return xaeSmvFlatVars(tail(stk), allowAdt, tbl, vset);
+    } else if (al_equal(hn, ":")) {
+      return xaeSmvFlatVars((pairp(tail(p)) ? cons(head(tail(p)), tail(stk)) : tail(stk)), allowAdt, tbl, vset);
+    } else if (al_equal(hn, "record")) {
+      const it = xaeT18RecExtractItems(tail(p), null, null);
+      return xaeSmvFlatVars(xaeRevOnto(tail(it), tail(stk)), allowAdt, tbl, xaeT18AddBindersSet(head(it), vset));
     } else if (al_equal(hn, "or")) {
       return xaeSmvFlatVars((pairp(tail(p)) ? cons(head(tail(p)), tail(stk)) : tail(stk)), allowAdt, tbl, vset);
     } else {
@@ -452,6 +464,11 @@ export function xaeSmvCollectOrs(stk: unknown, acc: unknown): unknown {
     const hn = stringDowncase(al_str(head(p)));
     if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
       return xaeSmvCollectOrs(tail(stk), acc);
+    } else if (al_equal(hn, ":")) {
+      return xaeSmvCollectOrs((pairp(tail(p)) ? cons(head(tail(p)), tail(stk)) : tail(stk)), acc);
+    } else if (al_equal(hn, "record")) {
+      const it = xaeT18RecExtractItems(tail(p), null, null);
+      return xaeSmvCollectOrs(xaeRevOnto(tail(it), tail(stk)), acc);
     } else {
       return xaeSmvCollectOrs(xaeRevOnto(tail(p), tail(stk)), (al_equal(hn, "or") ? cons(tail(p), acc) : acc));
     }
@@ -576,6 +593,11 @@ export function xaeSmvAnyAdtPat(stk: unknown, tbl: unknown): unknown {
     const hn = stringDowncase(al_str(head(pat)));
     if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
       return xaeSmvAnyAdtPat(tail(stk), tbl);
+    } else if (al_equal(hn, ":")) {
+      return xaeSmvAnyAdtPat((pairp(tail(pat)) ? cons(head(tail(pat)), tail(stk)) : tail(stk)), tbl);
+    } else if (al_equal(hn, "record")) {
+      const it = xaeT18RecExtractItems(tail(pat), null, null);
+      return xaeSmvAnyAdtPat(append(tail(it), tail(stk)), tbl);
     } else if ((!(xaeSmvVar(tbl, hn) === null))) {
       return true;
     } else {
@@ -1117,8 +1139,14 @@ export function xaeSmvPtChk(pat: unknown, allowAdt: unknown, tbl: unknown): unkn
     const args = tail(pat);
     if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
       return true;
-    } else if ((al_equal(hn, "list") || al_equal(hn, "vec") || al_equal(hn, "or"))) {
+    } else if (al_equal(hn, "record")) {
+      return xaeT18SmvPtChkRec(pat, allowAdt, tbl, null);
+    } else if (al_equal(hn, ":")) {
+      return xaeT18SmvPtChkTy(pat, allowAdt, tbl, null);
+    } else if ((al_equal(hn, "list") || al_equal(hn, "vec"))) {
       return xaeSmvPtChkList(args, allowAdt, tbl);
+    } else if (al_equal(hn, "or")) {
+      return xaeT18SmvPtChkOrList(args, allowAdt, tbl, true);
     } else if (al_equal(hn, "cons")) {
       if ((xaeProperListLenLoop(args, 0n) === 2n)) {
         return xaeSmvPtChkList(args, allowAdt, tbl);
@@ -1164,6 +1192,11 @@ export function xaeSmvHasOrVars(stk: unknown, allowAdt: unknown, tbl: unknown): 
     const hn = stringDowncase(al_str(head(p)));
     if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
       return xaeSmvHasOrVars(tail(stk), allowAdt, tbl);
+    } else if (al_equal(hn, ":")) {
+      return xaeSmvHasOrVars((pairp(tail(p)) ? cons(head(tail(p)), tail(stk)) : tail(stk)), allowAdt, tbl);
+    } else if (al_equal(hn, "record")) {
+      const it = xaeT18RecExtractItems(tail(p), null, null);
+      return xaeSmvHasOrVars(xaeRevOnto(tail(it), tail(stk)), allowAdt, tbl);
     } else if (al_equal(hn, "or")) {
       if ((al_len(xaeSmvFlatVars([p], allowAdt, tbl, new Map())) > 0n)) {
         return true;
@@ -1183,6 +1216,10 @@ export function xaeSmvFindOr(cur: unknown, ctx: unknown): unknown {
     if ((symbolp(hd) &&
       (al_equal(stringDowncase(al_str(hd)), "quote") || al_equal(al_str(hd), "__xa_vec_lit")))) {
       return xaeSmvFindOrCont(cur, ctx);
+    } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), ":"))) {
+      return xaeT18SmvFindOrTy(cur, ctx);
+    } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "record"))) {
+      return xaeT18SmvFindOrRec(cur, ctx);
     } else if ((symbolp(hd) && al_equal(stringDowncase(al_str(hd)), "or"))) {
       return xaeSmvPlugAlts(tail(cur), ctx, null);
     } else {
@@ -1250,6 +1287,7 @@ export function xaeSmvDistOrs(todo: unknown, done: unknown, cnt: bigint): unknow
  * into disjuncts lowered last-first, any other pattern is lowered as is.
  */
 export function xaeSmvArmChk(pat: unknown, allowAdt: unknown, tbl: unknown): unknown {
+  xaeT18ChkNoDfltInOr(pat, null);
   if (al_truthy(xaeSmvHasOrVars([pat], allowAdt, tbl))) {
     return xaeSmvPtChkList(reverse(xaeSmvDistOrs([pat], null, 0n)), allowAdt, tbl);
   } else {
@@ -1354,9 +1392,10 @@ export function xaeSmvAdtArmsChk(rscls: unknown, tbl: unknown): unknown {
  * shapes, binder rules, ADT arm validation and exhaustiveness (when no unguarded wildcard arm), then pattern lowering.
  */
 export function xaeSmvMatch(scrut: unknown, cls: unknown, ctx: unknown): unknown {
-  const tbl = al_at(ctx, 0n);
+  const tbl = mapPut(al_at(ctx, 0n), " fntps", al_at(ctx, 1n));
   const scls0 = xaeSmvSplitAll(cls, null);
-  const drec = xaeSmvDetect(cls, tbl);
+  const isTyped = xaeT18SmvTypedMatchP(scls0, tbl);
+  const drec = (al_truthy(isTyped) ? null : xaeSmvDetect(cls, tbl));
   const allowAdt = ((!(drec === null)) ? true : xaeSmvAnyAdt(cls, tbl));
   const _d = xaeSmvCheckDups(scls0, allowAdt, tbl);
   if ((drec === null)) {
@@ -1526,6 +1565,12 @@ export function xaeSmvWalk(e: unknown, ctx: unknown): unknown {
       } else if (al_equal(hn, "match")) {
         if (pairp(args)) {
           xaeSmvWalk(head(args), ctx);
+          xaeT18WalkClsDflts(
+            tail(args),
+            ((x) => {
+              return xaeSmvWalk(x, ctx);
+            })
+          );
           xaeSmvWalkBodies(tail(args), ctx);
           return xaeSmvMatch(head(args), tail(args), ctx);
         } else {
@@ -1533,13 +1578,24 @@ export function xaeSmvWalk(e: unknown, ctx: unknown): unknown {
         }
       } else if (al_equal(hn, "recv-match")) {
         const pr = xaeSmvParseRecv(args, null, null, null);
+        const rtbl = mapPut(al_at(ctx, 0n), " fntps", al_at(ctx, 1n));
+        xaeT18WalkClsDflts(
+          args,
+          ((x) => {
+            return xaeSmvWalk(x, ctx);
+          })
+        );
         xaeSmvWalkRecvBodies(al_at(pr, 0n), ctx);
         xaeSmvWalkList(al_at(pr, 2n), ctx);
         return xaeSmvRecvLoop(reverse(al_at(pr, 0n)), (
-          (!(xaeSmvDetectRecv(al_at(pr, 0n), al_at(ctx, 0n)) === null))
+          (!(xaeSmvDetectRecv(al_at(pr, 0n), rtbl) === null))
             ? true
-            : xaeSmvAnyAdtRecv(al_at(pr, 0n), al_at(ctx, 0n))
-        ), al_at(ctx, 0n));
+            : xaeSmvAnyAdtRecv(al_at(pr, 0n), rtbl)
+        ), rtbl);
+      } else if ((al_equal(hn, "if-some") || al_equal(hn, "when-some"))) {
+        return xaeT18SmvWalkSome(hn, args, ctx);
+      } else if ((al_equal(hn, "if-match") || al_equal(hn, "when-match"))) {
+        return xaeT18SmvWalkIfmatch(hn, args, ctx);
       } else {
         return xaeSmvWalkList(args, ctx);
       }
@@ -1710,7 +1766,7 @@ export function xaeSmvBinders(stk: unknown, acc: unknown): unknown {
         al_equal(hn, "defun") ||
         al_equal(hn, "def-") ||
         al_equal(hn, "defun-local") ||
-        al_equal(hn, "defmacro")) ? xaeSmvParamNames((pairp(tail(args)) ? head(tail(args)) : null), xaeSmvParamNames([head(args)], acc)) : ((al_equal(hn, "setq") || al_equal(hn, "defvar")) ? xaeSmvParamNames([head(args)], acc) : (al_equal(hn, "match") ? xaeSmvClsPatSyms(tail(args), acc) : (al_equal(hn, "recv-match") ? xaeSmvClsPatSyms(args, acc) : acc))))))));
+        al_equal(hn, "defmacro")) ? xaeSmvParamNames((pairp(tail(args)) ? head(tail(args)) : null), xaeSmvParamNames([head(args)], acc)) : ((al_equal(hn, "setq") || al_equal(hn, "defvar")) ? xaeSmvParamNames([head(args)], acc) : (al_equal(hn, "match") ? xaeSmvClsPatSyms(tail(args), acc) : (al_equal(hn, "recv-match") ? xaeSmvClsPatSyms(args, acc) : ((al_equal(hn, "if-some") || al_equal(hn, "when-some")) ? xaeT18SmvSomeBinders(args, acc) : ((al_equal(hn, "if-match") || al_equal(hn, "when-match")) ? xaeSmvPatSyms([head(args)], acc) : acc))))))))));
     }
   }
 }
@@ -1760,12 +1816,20 @@ export function xaeSmvClsPatSyms(cls: unknown, acc: unknown): unknown {
   }
 }
 
-/** Adds every symbol of a pattern tree to a set. */
+/** Adds every binder symbol of a pattern tree to a set (skipping types in `(: p T)` and keys/defaults in `(record ...)`). */
 export function xaeSmvPatSyms(stk: unknown, acc: unknown): unknown {
   if ((stk === null)) {
     return acc;
   } else if (pairp(head(stk))) {
-    return xaeSmvPatSyms(cons(head(head(stk)), cons(tail(head(stk)), tail(stk))), acc);
+    const p = head(stk);
+    if (al_truthy(xaeT18TyPatP(p))) {
+      return xaeSmvPatSyms((pairp(tail(p)) ? cons(head(tail(p)), tail(stk)) : tail(stk)), acc);
+    } else if (al_truthy(xaeT18RecPatP(p))) {
+      const it = xaeT18RecExtractItems(tail(p), null, null);
+      return xaeSmvPatSyms(xaeRevOnto(tail(it), tail(stk)), xaeT18AddBindersSet(head(it), acc));
+    } else {
+      return xaeSmvPatSyms(cons(head(p), cons(tail(p), tail(stk))), acc);
+    }
   } else if ((symbolp(head(stk)) && (!(head(stk) === null)))) {
     return xaeSmvPatSyms(tail(stk), mapPut(acc, stringDowncase(al_str(head(stk))), true));
   } else {
@@ -2396,7 +2460,7 @@ export function xaeSymSetLoop(stk: readonly unknown[], acc: XaeStrSet): XaeStrSe
  */
 /** @caps (!io !fs !net !exec !actors !jit !try) */
 export function xaeEvalProgram(forms0: unknown, genv: unknown): unknown {
-  const forms = xaeNormF64Lits(forms0);
+  const forms = xaeT18cEraseForms(xaeNormF64Lits(forms0), null);
   const _pgdm = xaeMacChkPrognDefmacro(xaeMacTagForms(forms, null, null));
   const _nxam = (al_truthy(xaeHasDefmacroP(forms)) ? xaeMacChkNoXam(forms) : true);
   const hasmac = xaeHasDefmacroP(forms);

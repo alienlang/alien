@@ -2278,7 +2278,7 @@ function xafRunCuratedLoop(cfg, td, cases, leanCnt, irCnt, airCnt) {
   }
 }
 
-/** Dispatch a PRNG seed and generator mode (0..5) to the corresponding fuzz program synthesizer. */
+/** Dispatch a PRNG seed and generator mode (0..5 default, 6 opt-in t18a) to the corresponding fuzz program synthesizer. */
 /** @param {bigint} seed @param {bigint} mode @returns {[bigint, string]} */
 function xafGenByMode(seed, mode) {
   switch (mode) {
@@ -2301,6 +2301,10 @@ function xafGenByMode(seed, mode) {
     case 4n:
     {
       return xafGenJitStressProg(seed);
+    }
+    case 6n:
+    {
+      return xafGenT18aProg(seed);
     }
     default:
     {
@@ -3352,6 +3356,7 @@ function xafPrintHelp() {
   print("");
   print("Usage: alien-fuzz [options]");
   print("  --seed <N>            PRNG seed (default: 1337)");
+  print("  --family <name>       Opt-in generator family (t18a; excluded from default; supports --parse-only)");
   print("  --count <K>           Full ELF/opt/eval/AIR/IR fuzz count (default: 15 self-test, 25 default)");
   print("  --jit-batch <N>       Fast batch JIT/GC64K/seccomp count (default: 40 self-test, 60 default; 0 disables)");
   print("  --jobs <N>            Parallel worker actors 1..16 (default: 6)");
@@ -3647,136 +3652,141 @@ function xafCleanupAndExit(td, t0, okP, msg) {
 /** @caps (!io !fs !exec !actors !try) @returns {bigint} */
 function xaCliMain() {
   const t0 = sysTimeNs();
-  const pres = xafParseArgsLoop(tail(sysArgv()), xafDefaultCfg());
-  if ((head(pres) === null)) {
-    print(("alien-fuzz: error: " + tail(pres)));
-    return 2n;
+  const argv = tail(sysArgv());
+  if (al_truthy(xafT18CliInterceptP(argv))) {
+    return xafT18CliMain(argv, t0);
   } else {
-    const rawCfg = tail(pres);
-    const expLeanTool = (rawCfg.get("lean") ?? null);
-    const expIrVer = (rawCfg.get("ir-verifier") ?? null);
-    const cfg0 = xafFillDefaults(rawCfg);
-    if (al_truthy((cfg0.get("help") ?? null))) {
-      return xafPrintHelp();
+    const pres = xafParseArgsLoop(argv, xafDefaultCfg());
+    if ((head(pres) === null)) {
+      print(("alien-fuzz: error: " + tail(pres)));
+      return 2n;
     } else {
-      const selfTest = (cfg0.get("self-test") ?? null);
-      const rawCnt = (cfg0.get("count") ?? null);
-      const count = ((rawCnt === null) ? (al_truthy(selfTest) ? 15n : 25n) : rawCnt);
-      const rawJb = (cfg0.get("jit-batch") ?? null);
-      const jitN = ((rawJb === null) ? (al_truthy(selfTest) ? 40n : 60n) : rawJb);
-      const expLeanBin = (cfg0.get("lean-bin") ?? null);
-      const expLeanOracle = (cfg0.get("lean-oracle") ?? null);
-      const leanTool = (cfg0.get("lean") ?? null);
-      const leanToolOk = xafExecutableP(leanTool);
-      const expLeanBinBad = (al_bool((!(expLeanBin === null))) && al_bool((!al_truthy(xafExecutableP(expLeanBin)))));
-      const expLeanToolBad = (al_bool((!(expLeanTool === null))) && al_bool((!al_truthy(xafExecutableP(expLeanTool)))));
-      const expIrVerBad = (al_bool((!(expIrVer === null))) && al_bool((!al_truthy(xafExecutableP(expIrVer)))));
-      const leanBin = (
-        (al_truthy(expLeanBinBad) ||
-          ((!al_truthy(selfTest)) && (!al_truthy(expLeanOracle)) && (expLeanBin === null)))
-          ? null
-          : xafResolveLean(expLeanBin)
-      );
-      const irVer = (cfg0.get("ir-verifier") ?? null);
-      const irMode0 = (cfg0.get("ir-verify-mode") ?? null);
-      const irMode = ((al_truthy(selfTest) && al_eq(irMode0, sym("auto"))) ? sym("on") : irMode0);
-      const irAvail = xafExecutableP(irVer);
-      const wantIr = (al_eq(irMode, sym("on")) ? true : (al_eq(irMode, sym("off")) ? null : irAvail));
-      const comp = (cfg0.get("compiler") ?? null);
-      const optBin = (cfg0.get("opt") ?? null);
-      const evalBin = (cfg0.get("eval") ?? null);
-      const airEvalBin = (cfg0.get("air-eval") ?? null);
-      const jobs = (cfg0.get("jobs") ?? null);
-      if (al_truthy(expLeanBinBad)) {
-        print(("alien-fuzz: --lean-bin not executable: " + expLeanBin));
-        return 1n;
-      } else if (al_truthy(expLeanToolBad)) {
-        print(("alien-fuzz: --lean not executable: " + expLeanTool));
-        return 1n;
-      } else if (al_truthy(expIrVerBad)) {
-        print(("alien-fuzz: --ir-verifier not executable: " + expIrVer));
-        return 1n;
-      } else if ((al_truthy(expLeanOracle) && (leanBin === null))) {
-        print("alien-fuzz: --lean-oracle requested but lean binary not found");
-        return 1n;
-      } else if ((al_truthy(expLeanOracle) && (!al_truthy(leanToolOk)))) {
-        print(("alien-fuzz: --lean-oracle requested but alien-lean not executable: " + leanTool));
-        return 1n;
-      } else if ((!al_truthy(xafExecutableP(comp)))) {
-        print(("alien-fuzz: compiler not executable: " + comp));
-        return 1n;
-      } else if ((!al_truthy(xafExecutableP(optBin)))) {
-        print(("alien-fuzz: optimizer not executable: " + optBin));
-        return 1n;
-      } else if ((!al_truthy(xafExecutableP(evalBin)))) {
-        print(("alien-fuzz: evaluator not executable: " + evalBin));
-        return 1n;
-      } else if ((!al_truthy(xafExecutableP(airEvalBin)))) {
-        print(("alien-fuzz: AIR evaluator not executable: " + airEvalBin));
-        return 1n;
-      } else if ((al_eq(irMode, sym("on")) && (!al_truthy(irAvail)))) {
-        print(("alien-fuzz: --ir-verify enabled but verifier not executable: " + irVer));
-        return 1n;
-      } else if ((al_truthy(selfTest) && (!al_truthy(xafIrSummarySelfTest())))) {
-        print("alien-fuzz: IR summary parser self-test failed");
-        return 1n;
-      } else if ((al_truthy(selfTest) && (!al_truthy(xafLeanOracleTemplateSelfTest())))) {
-        print("alien-fuzz: Lean oracle template self-test failed");
-        return 1n;
+      const rawCfg = tail(pres);
+      const expLeanTool = (rawCfg.get("lean") ?? null);
+      const expIrVer = (rawCfg.get("ir-verifier") ?? null);
+      const cfg0 = xafFillDefaults(rawCfg);
+      if (al_truthy((cfg0.get("help") ?? null))) {
+        return xafPrintHelp();
       } else {
-        const leanSkip = (
-          al_truthy(selfTest)
-            ? (
-              al_bool((!al_truthy(expLeanOracle))) &&
-              (al_bool((leanBin === null)) || al_bool((!al_truthy(leanToolOk))))
-            )
-            : null
+        const selfTest = (cfg0.get("self-test") ?? null);
+        const rawCnt = (cfg0.get("count") ?? null);
+        const count = ((rawCnt === null) ? (al_truthy(selfTest) ? 15n : 25n) : rawCnt);
+        const rawJb = (cfg0.get("jit-batch") ?? null);
+        const jitN = ((rawJb === null) ? (al_truthy(selfTest) ? 40n : 60n) : rawJb);
+        const expLeanBin = (cfg0.get("lean-bin") ?? null);
+        const expLeanOracle = (cfg0.get("lean-oracle") ?? null);
+        const leanTool = (cfg0.get("lean") ?? null);
+        const leanToolOk = xafExecutableP(leanTool);
+        const expLeanBinBad = (al_bool((!(expLeanBin === null))) && al_bool((!al_truthy(xafExecutableP(expLeanBin)))));
+        const expLeanToolBad = (al_bool((!(expLeanTool === null))) && al_bool((!al_truthy(xafExecutableP(expLeanTool)))));
+        const expIrVerBad = (al_bool((!(expIrVer === null))) && al_bool((!al_truthy(xafExecutableP(expIrVer)))));
+        const leanBin = (
+          (al_truthy(expLeanBinBad) ||
+            ((!al_truthy(selfTest)) && (!al_truthy(expLeanOracle)) && (expLeanBin === null)))
+            ? null
+            : xafResolveLean(expLeanBin)
         );
-        const leanSkipWhy = ((leanBin === null) ? "lean not found" : "alien-lean not found");
-        const irSkip = (al_eq(irMode, sym("auto")) && al_bool((!al_truthy(irAvail))));
-        const _lsk = (al_truthy(leanSkip) ? print(("[SKIP] Lean 4 differential oracle: " + leanSkipWhy)) : null);
-        const _isk = (al_truthy(irSkip) ? print("[SKIP] Live IR CFG verifier: alien-ir-verify not found") : null);
-        const skipBanner = ((al_truthy(leanSkip) && al_truthy(irSkip)) ? (leanSkipWhy + "; alien-ir-verify not found") : (al_truthy(leanSkip) ? (leanSkipWhy + "; Lean oracle NOT verified") : (al_truthy(irSkip) ? "alien-ir-verify not found; IR verification NOT run" : true)));
-        const wantLean = (
-          (!(leanBin === null))
-            ? (al_truthy(leanToolOk) ? (al_truthy(expLeanOracle) ? expLeanOracle : selfTest) : null)
-            : null
-        );
-        const cfg1 = mapPut(cfg0, "lean-bin", leanBin);
-        const cfg2 = mapPut(cfg1, "lean-oracle", wantLean);
-        const cfg = mapPut(cfg2, "ir-verify", wantIr);
-        const tdRes = xafMktempDir();
-        if ((head(tdRes) === null)) {
-          print(("alien-fuzz: " + tail(tdRes)));
+        const irVer = (cfg0.get("ir-verifier") ?? null);
+        const irMode0 = (cfg0.get("ir-verify-mode") ?? null);
+        const irMode = ((al_truthy(selfTest) && al_eq(irMode0, sym("auto"))) ? sym("on") : irMode0);
+        const irAvail = xafExecutableP(irVer);
+        const wantIr = (al_eq(irMode, sym("on")) ? true : (al_eq(irMode, sym("off")) ? null : irAvail));
+        const comp = (cfg0.get("compiler") ?? null);
+        const optBin = (cfg0.get("opt") ?? null);
+        const evalBin = (cfg0.get("eval") ?? null);
+        const airEvalBin = (cfg0.get("air-eval") ?? null);
+        const jobs = (cfg0.get("jobs") ?? null);
+        if (al_truthy(expLeanBinBad)) {
+          print(("alien-fuzz: --lean-bin not executable: " + expLeanBin));
+          return 1n;
+        } else if (al_truthy(expLeanToolBad)) {
+          print(("alien-fuzz: --lean not executable: " + expLeanTool));
+          return 1n;
+        } else if (al_truthy(expIrVerBad)) {
+          print(("alien-fuzz: --ir-verifier not executable: " + expIrVer));
+          return 1n;
+        } else if ((al_truthy(expLeanOracle) && (leanBin === null))) {
+          print("alien-fuzz: --lean-oracle requested but lean binary not found");
+          return 1n;
+        } else if ((al_truthy(expLeanOracle) && (!al_truthy(leanToolOk)))) {
+          print(("alien-fuzz: --lean-oracle requested but alien-lean not executable: " + leanTool));
+          return 1n;
+        } else if ((!al_truthy(xafExecutableP(comp)))) {
+          print(("alien-fuzz: compiler not executable: " + comp));
+          return 1n;
+        } else if ((!al_truthy(xafExecutableP(optBin)))) {
+          print(("alien-fuzz: optimizer not executable: " + optBin));
+          return 1n;
+        } else if ((!al_truthy(xafExecutableP(evalBin)))) {
+          print(("alien-fuzz: evaluator not executable: " + evalBin));
+          return 1n;
+        } else if ((!al_truthy(xafExecutableP(airEvalBin)))) {
+          print(("alien-fuzz: AIR evaluator not executable: " + airEvalBin));
+          return 1n;
+        } else if ((al_eq(irMode, sym("on")) && (!al_truthy(irAvail)))) {
+          print(("alien-fuzz: --ir-verify enabled but verifier not executable: " + irVer));
+          return 1n;
+        } else if ((al_truthy(selfTest) && (!al_truthy(xafIrSummarySelfTest())))) {
+          print("alien-fuzz: IR summary parser self-test failed");
+          return 1n;
+        } else if ((al_truthy(selfTest) && (!al_truthy(xafLeanOracleTemplateSelfTest())))) {
+          print("alien-fuzz: Lean oracle template self-test failed");
           return 1n;
         } else {
-          const td = tail(tdRes);
-          const tr = xaTry(
-            (() => {
-              const [runErr, leanC1, irC1, airC1, t2N, jeN] = (
-              (jobs <= 1n)
-                ? xafRunSerial(cfg, td, selfTest, count, jitN)
-                : xafRunParallel(cfg, td, selfTest, count, jitN, jobs)
-            );
-              return [runErr, leanC1, irC1, airC1, t2N, jeN];
-            })
+          const leanSkip = (
+            al_truthy(selfTest)
+              ? (
+                al_bool((!al_truthy(expLeanOracle))) &&
+                (al_bool((leanBin === null)) || al_bool((!al_truthy(leanToolOk))))
+              )
+              : null
           );
-          if ((!(vecp(tr) && al_eq(al_at(tr, 0n), sym("ok"))))) {
-            return xafCleanupAndExit(td, t0, null, ("fuzz runtime error: " + al_str(al_vec_get_or(tr, 1n, null))));
+          const leanSkipWhy = ((leanBin === null) ? "lean not found" : "alien-lean not found");
+          const irSkip = (al_eq(irMode, sym("auto")) && al_bool((!al_truthy(irAvail))));
+          const _lsk = (al_truthy(leanSkip) ? print(("[SKIP] Lean 4 differential oracle: " + leanSkipWhy)) : null);
+          const _isk = (al_truthy(irSkip) ? print("[SKIP] Live IR CFG verifier: alien-ir-verify not found") : null);
+          const skipBanner = ((al_truthy(leanSkip) && al_truthy(irSkip)) ? (leanSkipWhy + "; alien-ir-verify not found") : (al_truthy(leanSkip) ? (leanSkipWhy + "; Lean oracle NOT verified") : (al_truthy(irSkip) ? "alien-ir-verify not found; IR verification NOT run" : true)));
+          const wantLean = (
+            (!(leanBin === null))
+              ? (al_truthy(leanToolOk) ? (al_truthy(expLeanOracle) ? expLeanOracle : selfTest) : null)
+              : null
+          );
+          const cfg1 = mapPut(cfg0, "lean-bin", leanBin);
+          const cfg2 = mapPut(cfg1, "lean-oracle", wantLean);
+          const cfg = mapPut(cfg2, "ir-verify", wantIr);
+          const tdRes = xafMktempDir();
+          if ((head(tdRes) === null)) {
+            print(("alien-fuzz: " + tail(tdRes)));
+            return 1n;
           } else {
-            const rv = al_at(tr, 1n);
-            const runErr = al_at(rv, 0n);
-            const leanC1 = al_at(rv, 1n);
-            const irC1 = al_at(rv, 2n);
-            const airC1 = al_at(rv, 3n);
-            const t2N = al_at(rv, 4n);
-            const jeN = al_at(rv, 5n);
-            if ((!(runErr === null))) {
-              return xafCleanupAndExit(td, t0, null, runErr);
+            const td = tail(tdRes);
+            const tr = xaTry(
+              (() => {
+                const [runErr, leanC1, irC1, airC1, t2N, jeN] = (
+                (jobs <= 1n)
+                  ? xafRunSerial(cfg, td, selfTest, count, jitN)
+                  : xafRunParallel(cfg, td, selfTest, count, jitN, jobs)
+              );
+                return [runErr, leanC1, irC1, airC1, t2N, jeN];
+              })
+            );
+            if ((!(vecp(tr) && al_eq(al_at(tr, 0n), sym("ok"))))) {
+              return xafCleanupAndExit(td, t0, null, ("fuzz runtime error: " + al_str(al_vec_get_or(tr, 1n, null))));
             } else {
-              const curN = (al_truthy(selfTest) ? xafListLen(xafCuratedCases()) : 0n);
-              const tot = al_wrap((al_wrap((curN + count)) + jitN));
-              return xafCleanupAndExit(td, t0, skipBanner, ("cases=" + al_str(tot) + " curated=" + al_str(curN) + " random=" + al_str(count) + " seed=" + al_str((cfg.get("seed") ?? null)) + " lean_oracles=" + al_str(leanC1) + (al_truthy(leanSkip) ? ("(SKIPPED: " + leanSkipWhy + ")") : "") + " air_eval=" + al_str(airC1) + " ir_verified=" + al_str(irC1) + (al_truthy(irSkip) ? "(SKIPPED: alien-ir-verify not found)" : "") + " jit_batch=" + al_str(jitN) + " tier2_seccomp=" + al_str(t2N) + " jit_eval=" + al_str(jeN) + " mismatches=0 crashes=0"));
+              const rv = al_at(tr, 1n);
+              const runErr = al_at(rv, 0n);
+              const leanC1 = al_at(rv, 1n);
+              const irC1 = al_at(rv, 2n);
+              const airC1 = al_at(rv, 3n);
+              const t2N = al_at(rv, 4n);
+              const jeN = al_at(rv, 5n);
+              if ((!(runErr === null))) {
+                return xafCleanupAndExit(td, t0, null, runErr);
+              } else {
+                const curN = (al_truthy(selfTest) ? xafListLen(xafCuratedCases()) : 0n);
+                const tot = al_wrap((al_wrap((curN + count)) + jitN));
+                return xafCleanupAndExit(td, t0, skipBanner, ("cases=" + al_str(tot) + " curated=" + al_str(curN) + " random=" + al_str(count) + " seed=" + al_str((cfg.get("seed") ?? null)) + " lean_oracles=" + al_str(leanC1) + (al_truthy(leanSkip) ? ("(SKIPPED: " + leanSkipWhy + ")") : "") + " air_eval=" + al_str(airC1) + " ir_verified=" + al_str(irC1) + (al_truthy(irSkip) ? "(SKIPPED: alien-ir-verify not found)" : "") + " jit_batch=" + al_str(jitN) + " tier2_seccomp=" + al_str(t2N) + " jit_eval=" + al_str(jeN) + " mismatches=0 crashes=0"));
+              }
             }
           }
         }

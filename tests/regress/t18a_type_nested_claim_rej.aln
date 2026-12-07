@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 Pillar A: A claim-carrying type pattern nested in a record field is rejected against any even without a binder.
+(def f ((r (record (:a any)))) -> i64
+  (match r
+    ((record (:a (: _ (fn () i64 !pure)))) 1)
+    (_ 2)))
+(def main () -> i64 (f (map ':a 3)))

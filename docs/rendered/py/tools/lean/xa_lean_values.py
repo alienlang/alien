@@ -145,7 +145,9 @@ def xal_aval_or_conds(alts, sv, vmap, smap, acc):
 
 # Compiles an Alien `match` pattern into Lean `Option Bool` predicates over the scrutinee (`none` means opaque/unmodelled).
 def xal_aval_pat_conds(pat, sv, vmap, smap, acc):
-    if (pat is None):
+    if al_truthy(xal_t18a_pat_p(pat)):
+        return xal_t18a_pat_conds(pat, sv, vmap, smap, acc)
+    elif (pat is None):
         return cons(("(some (decide (" + sv + " = AVal.nil)))"), acc)
     elif al_eq(pat, True):
         return cons(("(some (decide (" + sv + " = aTrue)))"), acc)
@@ -228,7 +230,9 @@ def xal_aval_pat_vec_binds(pats, sv, idx, vmap, smap, bnds, bvs):
 # Extracts Lean `(var . scrutinee-projection)` bindings introduced by a `match` pattern (an `else` left after
 # `xal-mnorm-pat` binds like any variable).
 def xal_aval_pat_binds(pat, sv, vmap, smap, bnds, bvs):
-    if ((pat is None) or al_eq(pat, True) or numberp(pat) or stringp(pat)):
+    if al_truthy(xal_t18a_pat_p(pat)):
+        return xal_t18a_pat_binds(pat, sv, vmap, smap, bnds, bvs)
+    elif ((pat is None) or al_eq(pat, True) or numberp(pat) or stringp(pat)):
         return cons(bnds, bvs)
     elif symbolp(pat):
         if (al_eq(pat, sym("_")) or
@@ -468,6 +472,8 @@ def xal_emit_match_clauses(clauses, nf, int_vars, tenv, bvars, is_adt):
         sr = xal_split_match_clause(cl)
         if (al_at(sr, 0) is None):
             return xal_emit_match_clauses(tail(clauses), nf, int_vars, tenv, bvars, is_adt)
+        elif al_truthy(xal_t18a_clause_p(sr)):
+            return xal_t18a_emit_clause(sr, tail(clauses), nf, int_vars, tenv, bvars, is_adt)
         else:
             pat = al_at(sr, 1)
             hasg = al_at(sr, 2)

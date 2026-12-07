@@ -1671,7 +1671,7 @@
         (bind (nlean nir nair) (xaf-m-bump-counts (get-or cfg "lean-oracle" nil) (get-or cfg "ir-verify" nil) mode lean-cnt ir-cnt air-cnt)
           (xaf-run-curated-loop cfg td (cdr cases) nlean nir nair))))))
 
-;; Dispatch a PRNG seed and generator mode (0..5) to the corresponding fuzz program synthesizer.
+;; Dispatch a PRNG seed and generator mode (0..5 default, 6 opt-in t18a) to the corresponding fuzz program synthesizer.
 (def xaf-gen-by-mode ((seed i64) (mode i64)) -> (values i64 str)
   (case mode
     (0 (xaf-gen-int-prog seed))
@@ -1679,6 +1679,7 @@
     (2 (xaf-gen-o2-stress-prog seed))
     (3 (xaf-gen-adv-prog seed))
     (4 (xaf-gen-jit-stress-prog seed))
+    (6 (xaf-gen-t18a-prog seed))
     (else (xaf-gen-wave2-prog seed))))
 
 ;; Sequentially synthesize and differentially verify random fuzz cases cycling across all 6 generator modes.
@@ -2466,6 +2467,7 @@
     (print "")
     (print "Usage: alien-fuzz [options]")
     (print "  --seed <N>            PRNG seed (default: 1337)")
+    (print "  --family <name>       Opt-in generator family (t18a; excluded from default; supports --parse-only)")
     (print "  --count <K>           Full ELF/opt/eval/AIR/IR fuzz count (default: 15 self-test, 25 default)")
     (print "  --jit-batch <N>       Fast batch JIT/GC64K/seccomp count (default: 40 self-test, 60 default; 0 disables)")
     (print "  --jobs <N>            Parallel worker actors 1..16 (default: 6)")
@@ -2661,7 +2663,10 @@
 ;; Standalone alien-fuzz entrypoint: parse flags, preflight tools (failing closed on explicit --lean-bin/--lean/--lean-oracle), run serial/parallel suites, and report results.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let ((t0 (sys-time-ns))
-        (pres (xaf-parse-args-loop (cdr (sys-argv)) (xaf-default-cfg))))
+        (argv (cdr (sys-argv))))
+    (if (xaf-t18-cli-intercept-p argv)
+      (xaf-t18-cli-main argv t0)
+      (let ((pres (xaf-parse-args-loop argv (xaf-default-cfg))))
     (if (null (car pres))
       (progn (print (cat "alien-fuzz: error: " (cdr pres))) 2)
       (let* ((raw-cfg (cdr pres))
@@ -2786,4 +2791,4 @@
                                     " jit_batch=" (str jit-n)
                                     " tier2_seccomp=" (str t2-n)
                                     " jit_eval=" (str je-n)
-                                    " mismatches=0 crashes=0")))))))))))))))))
+                                    " mismatches=0 crashes=0")))))))))))))))))))

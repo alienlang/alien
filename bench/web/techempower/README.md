@@ -25,38 +25,42 @@ Five HTTP/1.1 workloads, one host, and one shared database per stack. This is no
 
 ## Results from this host
 
-Median **requests/s**, rounded to the nearest request. Bold marks the fastest median, not statistical significance. [Raw samples and latency percentiles](results.json) include every measured iteration.
+Median **requests/s** [min–max], rounded to the nearest request. Bold marks the fastest median, not statistical significance. [Raw samples and latency percentiles](results.json) include all 125 measurements.
 
 | Endpoint | AlienWeb + AlienDB | Go | Bun | Node.js | Python + SQLite |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `/json` | **322,220** | 114,950 | 162,365 | 116,043 | 38,091 |
-| `/db` | **191,553** | 156,709 | 167,304 | 102,717 | 31,277 |
-| `/queries?queries=20` | 62,105 | **89,780** | 69,566 | 75,972 | 9,909 |
-| `/fortunes` | **127,166** | 42,566 | 63,159 | 55,642 | 18,583 |
-| `/updates?queries=20` | 7,690 | **92,051** | 56,797 | 61,921 | 4,649 |
+| `/json` | **158,636** [50,499–187,929] | 110,630 [34,273–118,964] | 112,995 [98,554–141,738] | 87,725 [68,420–103,844] | 39,886 [21,085–52,923] |
+| `/db` | **163,580** [94,873–180,380] | 110,624 [53,670–128,492] | 92,251 [85,539–149,244] | 73,353 [42,416–97,888] | 27,019 [17,327–54,526] |
+| `/queries?queries=20` | **121,612** [91,546–138,916] | 61,220 [53,632–69,908] | 73,878 [29,229–85,686] | 58,505 [50,142–89,466] | 12,953 [6,769–23,825] |
+| `/fortunes` | **114,225** [92,230–179,323] | 28,799 [16,774–37,134] | 52,567 [39,823–57,442] | 52,012 [43,659–68,049] | 22,810 [13,244–32,854] |
+| `/updates?queries=20` | **77,173** [37,263–86,612] | 62,169 [42,451–83,225] | 65,671 [29,524–89,774] | 45,720 [37,397–57,202] | 3,661 [3,523–4,134] |
 
-AlienWeb led three endpoints. Go led batch reads and writes, by **1.45×** and **12.0×** over AlienWeb respectively. Backend semantics matter: a packed array with a write lock is not a persistent MVCC index, and SQLite is executing SQL and maintaining a WAL. These are comparisons of the whole configured stacks, not language-only or database-only results.
+AlienWeb had the highest median on all five endpoints. Its median was **1.65×** the next stack (Bun) on batch reads and **1.18×** the next stack (Bun) on batch writes, **1.24×** Go. The `/updates` ranges of AlienWeb, Go and Bun overlap substantially, so that lead is not statistically established. The host was more heavily loaded than in the previous sweep, and most arms had lower medians on unchanged code paths (for example Go `/json` and Bun `/fortunes`). The AlienWeb `/json` and `/fortunes` paths did not change in this sweep, so do not read their lower medians as regressions or the other differences from historical medians as controlled speedups. These are whole-stack results: SQLite executes SQL and maintains a WAL even in this non-durable configuration.
 
 ### Method and hardware
 
-- Alien compiler and libraries from the benchmark branch base `f63cd88aa`. Linux x86-64 KVM guest, AMD EPYC Genoa, 192 visible vCPUs. The one-minute load average fell from **246.09 to 222.43** during the sweep. CPU affinity was identical for all arms; the cores were not reserved. In particular, the observed AlienWeb `/db` range (160k–194k) overlaps Bun's (134k–200k). Do not treat the point-read ordering as definitive.
-- `W=4` per server: four ACR workers/acceptors, `GOMAXPROCS=4`, four `SO_REUSEPORT` worker threads for Bun and Node, or four asyncio processes sharing a listening socket for Python. One server runs at a time. The Go driver uses eight logical CPUs separate from the pinned servers, and the same 64 persistent `TCP_NODELAY` connections for every sample. Each connection has at most one outstanding request.
-- Every arm passes conformance **before any timing**. The verifier checks status, MIME, JSON structure and ranges, seed values, random ID diversity, count edges and read-after-update values. It compares the entire sorted HTML document, normalizing quote and plus entity spellings but requiring the literal `&lt;script&gt;` and `&lt;/script&gt;` escapes. It rejects raw script markup. During warmup and timing, every response also gets a status, MIME and payload-shape check.
-- Three rounds, rotating endpoint and stack order. Fresh tables and server for each sample. The client warms each connection with 100 requests, waits at a barrier, then times 500 requests per connection (32,000 total). Throughput includes client validation; request latency is measured through receipt of the complete response. Reported p50 and p99 are medians of per-run percentiles, not pooled histograms.
+- Alien compiler from branch base `9994a85b0`, with the library and benchmark changes described below. Run started 2026-12-07 00:14 UTC on a Linux 6.16.1 x86-64 KVM guest, AMD EPYC Genoa, with 192 visible vCPUs on one NUMA node and one thread per visible core. `uptime` load averages (1, 5, 15 min) were **245.93 / 232.39 / 225.11** at the start and **287.16 / 260.56 / 238.71** at the end. The pinned CPUs were not reserved.
+- Four workers per server: ACR workers and acceptors, `GOMAXPROCS=4`, `SO_REUSEPORT` HTTP workers for Bun and Node, or asyncio processes sharing one listening socket for Python. One server runs at a time. Server CPUs were `16,53,125,143`; the Go driver was pinned separately to `60,63,72,82,112,181,186,191`. Every sample used 64 persistent `TCP_NODELAY` connections, with at most one request in flight per connection.
+- All five arms reported `verify=ok endpoints=5 db_distinct_ids=64` **before any timing**. The verifier checks status, MIME, JSON structure and ranges, count limits, seeds, read-after-update values and 64 distinct `/db` IDs within 96 probes (sampling is with replacement). It compares the entire sorted Fortune HTML document and requires escaped script tags. Warmup and timed requests also check status, MIME and payload shape.
+- Five rounds, rotating endpoint order, with fresh tables and a fresh server for every sample. The stack order varies by endpoint but repeats across rounds. The client warms each connection with 100 requests, waits at a barrier, then times 500 requests per connection (32,000 per sample). Throughput includes client validation; latency is through receipt of the complete response. Reported p50 and p99 are medians of per-run percentiles, not pooled histograms.
 
 | Stack | HTTP/runtime | Database |
 | --- | --- | --- |
-| AlienWeb | `--acr --strict-types -O2`, 64 KiB nursery | AlienDB in-memory MVCC; one World snapshot owner, immutable Fortune snapshot |
+| AlienWeb | `--acr --strict-types -O2`, 256 KiB nursery | Volatile AlienDB: one `exp.db.store` MVCC commit seeds both tables; immutable Fortune snapshot; World in `exp.db.dense` tables, one writer and four read replicas, no WAL |
 | Go 1.27.3 | `net/http`, `encoding/json`, `html/template` | Shared dense table, `RWMutex` held across each batch |
 | Bun 1.3.11 | `Bun.serve`, `JSON.stringify` | Shared dense table, versioned atomic reads and exclusive batch writes |
 | Node.js 24.19.0 | `node:http`, `JSON.stringify` | Same table and application code as Bun |
-| CPython 3.9.25 | asyncio streams, `json`, `html.escape` | One SQLite WAL database on tmpfs, `synchronous=OFF`, one connection per worker |
+| CPython 3.9.25 | asyncio streams, `json`, `html.escape` | SQLite 3.34.1 WAL on tmpfs, `synchronous=OFF`, one connection per worker |
 
-### AlienWeb profile and tuning
+### AlienWeb architecture and profile
 
-Sampled the initial implementation with `perf record -e cycles:u -F 999`, using a separate `-g` build and the same 64-client driver. Self samples on `/db` were led by `rt_spin_lock` (19%). On `/queries`, primary-key lookup and row unpacking (`world-value` and `rt_b_map_get_raw`) accounted for 34%; on `/updates`, minor/major GC accounted for 21% and map lookups for another 12%. Fortune escaping and sorting were distributed across several small functions; the final renderer streams directly into one buffer using AlienWeb's text escaper with a literal HTML skeleton.
+The previous sweep served World from the persistent HAMT primary-key map of an `exp.db.store` snapshot, through one actor. Its profiles attributed 41% of sampled `/queries` cycles to map lookup and row unpacking, and 44% of `/updates` cycles to GC scanning, HAMT path copying and lookups, in addition to `rt_spin_lock` on that actor's mailbox.
 
-The tuned implementation sends one packed batch through the mailbox and encodes JSON in a pre-sized affine `strbuf` on the connection actor. Updates stage fixed-schema World row overwrites in a single new table root and publish through `db-exec-txn`; intermediate roots are never visible. The fixed schema has no secondary indexes and writes cannot add or remove a primary key. The remaining batch gaps do not justify claiming a clean sweep: the single World owner remains on the critical path and the persistent row map still allocates on every overwrite.
+- **Dense-key storage.** The new pure module [`exp.db.dense`](../../../lib/exp/db/dense.aln) stores a table with contiguous integer keys and fixed-width `i64` columns in one affine `!i64-vec`. A point read is a bounds check and a load through a borrowing macro. `dense-set-batch` checks every key before its first write, applies the pairs in order (the last write of a repeated key wins) and updates the vector in place, so a 20-row batch allocates no row objects or map nodes. `dense-from-snap` copies a committed `exp.db.store` table and rejects sparse, short or non-integer tables; `dense-export-rows` returns rows for committing back into MVCC. A dense table keeps no snapshot history: its owner serializes reads and writes, which is why this benchmark replicates it rather than sharing it. On one core, an isolated loop of one million 20-row read-and-update batches took 0.29 µs per batch.
+- **One writer, four read replicas.** Each replica actor loads its own copy from the committed snapshot and serves `/db` and `/queries`; connection actors pick a replica from the low bits of the monotonic clock. Replicas are not bound to ACR workers. The writer owns the authoritative copy. For each update batch it reads every sampled row, commits the batch, enqueues the committed pairs at all four replicas, and only then answers the client. Mailboxes are FIFO, so any request sent after that response queues behind the batch at whichever replica receives it. A replica applies a batch, and answers all 20 reads of a `/queries` request, within one turn, so a batch read sees exactly one commit prefix. A read concurrent with an unanswered update may see it at one replica and not yet at another.
+- **Writer on the native main thread.** A green actor yields after `ALIEN_ACR_BUDGET` reductions (default 2,000) and then waits behind runnable connection actors. With a spawned writer and four replicas, the server used only 124% of its four CPUs during `/updates` in one measurement, so the writer's queueing, not CPU, limited throughput. Raising the budget to 20,000 moved one three-sample median from 63k to 85k requests/s. Rather than change runtime settings, the benchmark runs the writer on the native main thread, which ACR never preempts; it shares the same four pinned CPUs. In three interleaved pairs of diagnostic samples before the sweep, it measured 91k to 119k requests/s against 72k to 87k for Go.
+- **Not retained.** With the writer still a green actor, one read replica instead of four reached a five-sample `/queries` median of 77k requests/s against 119k for four in the same session. Grouping queued update requests per publish with `(:after 0)` receives was slower (a 38k median against 63k): `strace` showed about one `mmap`/`munmap` pair per two requests. Forwarding each batch along a replica chain, with the last replica answering, was slower than the broadcast in three of four interleaved pairs. These were single sessions of three to five samples on a loaded host.
+- **Unchanged paths.** `/json` and `/fortunes` still go through the keep-alive request reuse added in commit `9994a85b0` and the immutable Fortune snapshot, and `exp.web.server` is otherwise unchanged in this dense-table pass. `/queries` and `/updates` still send one packed reply and emit JSON in one pre-sized `strbuf` on the connection actor. No response is cached and no durable storage path was disabled or changed.
 
 ## Reproduce
 
@@ -64,7 +68,7 @@ From the repository root with a current `build/alien`, `build/alien-run`, `go`, 
 
 ```sh
 uptime
-PATH="$PWD/build:$PATH" TMPDIR=/dev/shm RUNS=3 \
+PATH="$PWD/build:$PATH" TMPDIR=/dev/shm RUNS=5 PYTHON_BIN=/usr/bin/python3 \
   SERVER_CPUS=16,53,125,143 CLIENT_CPUS=60,63,72,82,112,181,186,191 \
   ./bench/web/techempower/run_te_bench.aln /tmp/te-results.json
 ```

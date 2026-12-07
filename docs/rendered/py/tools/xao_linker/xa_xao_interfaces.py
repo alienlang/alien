@@ -496,7 +496,8 @@ def xal_compile_one_xao_nt(cmd: XalStrlist, out_xao2: str, label: str, cache_dir
             return ("Compiler produced empty .xao for " + label)
         else:
             raw = read_file(tmp_xao1)
-            if ((al_len(raw) >= 92) and al_truthy(string_eq_at(raw, 0, "XAO7"))):
+            if (((al_len(raw) >= 92) and al_truthy(string_eq_at(raw, 0, "XAO7"))) or
+                al_truthy(xal_t18c_xao8_p(raw))):
                 xal_decode_xao2(raw)
                 if (al_truthy(sys_rename(tmp_xao1, out_xao2)) and
                     al_truthy(xal_atomic_write_ts(
@@ -1230,9 +1231,11 @@ def xal_merge_top_ord_bin(tbin: str, pos: int, n: int, gmap: XalIntmap, umap: Xa
     else:
         nm, p1 = xal_read_str_at(tbin, pos)
         ar = xal_u32_to_i32(xal_read_u32_at(tbin, p1))
-        return xal_merge_top_ord_bin(tbin, al_wrap((p1 + 4)), n, map_put(gmap, nm, ar), (map_del(umap, nm) if (nm in umap) else umap), (map_del(cmap, nm) if (nm in cmap) else cmap))
+        return xal_merge_top_ord_bin(tbin, al_wrap((p1 + 4)), n, map_put(gmap, nm, ar), (map_del(umap, nm) if (nm in umap) else umap), xal_t18c_del_bor((map_del(cmap, nm) if (nm in cmap) else cmap), nm))
 
-# Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps.
+# Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps. A
+# unit's Wave-T18 borrow masks ride in the capability map under the reserved `" ?b <name>"` keys (no symbol starts
+# with a space), so the extern channel needs no fourth map.
 def xal_merge_all_sigs_loop(sums: XalVeclist, gmap: XalIntmap, umap: XalIntmap, cmap: XalIntmap):
     if (sums is None):
         return (gmap, umap, cmap)
@@ -1243,18 +1246,23 @@ def xal_merge_all_sigs_loop(sums: XalVeclist, gmap: XalIntmap, umap: XalIntmap, 
         cpbin = al_at(sum_2, 9)
         gm1, um1, cm1 = xal_merge_top_ord_bin(tbin, 0, al_len(tbin), gmap, umap, cmap)
         um2 = (um1 if al_num_eq(al_len(ubin), 0) else xal_unpack_u64_map_loop(ubin, 0, al_len(ubin), um1))
-        cm2 = (cm1 if al_num_eq(al_len(cpbin), 0) else xal_unpack_u64_map_loop(cpbin, 0, al_len(cpbin), cm1))
-        return xal_merge_all_sigs_loop(tail(sums), gm1, um2, cm2)
+        __th_1 = (cm1 if al_num_eq(al_len(cpbin), 0) else xal_unpack_u64_map_loop(cpbin, 0, al_len(cpbin), cm1))
+        __th_2 = xal_t18c_merge_bor(xal_t18c_sum_bor(sum_2), __th_1)
+        return xal_merge_all_sigs_loop(tail(sums), gm1, um2, __th_2)
 
 # Build the merged cross-unit global arity, uniqueness, and capability maps from all unit summaries.
 def xal_merge_all_sigs(sums: XalVeclist, gmap: XalIntmap, umap: XalIntmap, cmap: XalIntmap):
     return xal_merge_all_sigs_loop(sums, gmap, umap, cmap)
 
-# Encode an extern signature entry as arity, (arity . umask), or (arity umask . cmask) depending on nonzero masks.
+# Encode an extern signature entry as arity, (arity . umask), (arity umask . cmask) or, with a Wave-T18 borrow mask,
+# (arity umask cmask . bmask) depending on nonzero masks.
 def xal_ext_sig_val(sym_2: str, ar: int, umap: XalIntmap, cmap: XalIntmap):
     um = (lambda u: (u if (u > 0) else 0))(al_map_get_or(umap, sym_2, 0))
     cm = (lambda c: (c if (c > 0) else 0))(al_map_get_or(cmap, sym_2, 0))
-    if (cm > 0):
+    bm = xal_t18c_bor_of(cmap, sym_2)
+    if (bm > 0):
+        return cons(ar, cons(um, cons(cm, bm)))
+    elif (cm > 0):
         return cons(ar, cons(um, cm))
     elif (um > 0):
         return cons(ar, um)

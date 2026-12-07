@@ -1183,7 +1183,9 @@ func xarSwRenderCond(expr any, env any, stbl any) string {
 	local := (!(alGet(xarEnvRmap(env), hn) == nil))
 	args := func() any { if pairp(expr) { return alTail(expr) }; return nil }()
 	n := xarProperListLen(args)
-	if ((!alTruthy(local)) && alEqual(hn, "not") && (n == 1)) {
+	if alTruthy(xarT18PredicateP(expr)) {
+		return xarT18Expr(expr, env, stbl, "swift")
+	} else if ((!alTruthy(local)) && alEqual(hn, "not") && (n == 1)) {
 		inner := alHead(args)
 		if (pairp(inner) &&
 			symbolp(alHead(inner)) &&
@@ -1826,7 +1828,9 @@ func xarSwRenderBuiltinExpr(expr any, env any, stbl any) string {
 
 // Render any Alien expression in value position to an idiomatic Swift expression string.
 func xarSwRenderExpr(expr any, env any, stbl any) string {
-	if (expr == nil) {
+	if alTruthy(xarT18MarkerP(expr)) {
+		return xarT18Expr(expr, env, stbl, "swift")
+	} else if (expr == nil) {
 		return "nil"
 	} else if (alEq(expr, true) && (alGet(xarEnvRmap(env), "t") == nil)) {
 		return "true"

@@ -1311,7 +1311,8 @@ xa_scan_record_fntparams(Fname, Fntparams, Mod) ->
             xa_cmod_set_typtbl(Mod, _Th4)
     end.
 
-%% Extracts per-parameter `!T` uniqueness base types from a `defun` parameter list for affine ownership checking.
+%% Extracts per-parameter uniqueness slots from a `defun` parameter list for affine ownership checking: a base string
+%% for `!T`, `(bor . base)` for a `&T` borrow (Wave-T18), else nil.
 xa_parse_param_uniques(Ps, Uacc, Hasu) ->
     case (Ps =:= nil orelse Ps =:= []) of
         true -> al_cons(lists:reverse(Uacc), Hasu);
@@ -1320,10 +1321,16 @@ xa_parse_param_uniques(Ps, Uacc, Hasu) ->
             case ((is_list(P) andalso P =/= []) andalso al_pairp(al_cdr(P))) of
                 true ->
                     Rawt = al_nth(1, P),
-                    case al_truthy(xa_type_is_unique_p(Rawt)) of
-                        true -> xa_parse_param_uniques(al_cdr(Ps), al_cons(xa_type_unique_base(Rawt), Uacc), true);
-                        false -> xa_parse_param_uniques(al_cdr(Ps), al_cons(nil, Uacc), Hasu)
-                    end;
+                    Slot = xa_bor_param_slot(Rawt),
+                    xa_parse_param_uniques(
+                        al_cdr(Ps),
+                        al_cons(Slot, Uacc),
+                        case Hasu of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                (not (Slot =:= nil orelse Slot =:= []))
+                        end
+                    );
                 false -> xa_parse_param_uniques(al_cdr(Ps), al_cons(nil, Uacc), Hasu)
             end
     end.
@@ -1874,6 +1881,10 @@ xa_scan_defun(F, Isloc, Rem, Mod) ->
     Runiq = case (al_truthy(al_car(Sig)) andalso al_truthy(xa_type_is_unique_p(Rawret))) of
         true -> xa_type_unique_base(Rawret);
         false -> nil
+    end,
+    _Bret = case al_truthy(al_car(Sig)) of
+        true -> xa_bor_chk_not_here(Rawret);
+        false -> true
     end,
     Cres = case al_truthy(al_nth(2, Sig)) of
         true -> xa_parse_fn_cap_spec_in(al_nth(3, Sig), Fneffset);

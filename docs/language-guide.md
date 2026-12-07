@@ -51,6 +51,9 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
    - [Static Struct Encapsulation](#static-struct-encapsulation)
    - [Immutable Records (`struct`)](#immutable-records-struct)
    - [Algebraic Data Types (`data`) & Exhaustive `match`](#algebraic-data-types-data--exhaustive-match)
+   - [Record and Type Patterns](#record-and-type-patterns)
+   - [Exhaustive Typed `match`](#exhaustive-typed-match)
+   - [`if-some`, `when-some`, `if-match`, `when-match`](#if-some-when-some-if-match-when-match)
    - [Non-Generic `struct`/`data` with Generic, Parameterized, or `fn` Fields](#non-generic-structdata-with-generic-parameterized-or-fn-fields)
    - [Nominal `newtype` & Generic `do-with` Macros](#nominal-newtype--generic-do-with-macros)
 5. [Affine Uniqueness (`!T`) & Scoped Arenas (`with-arena`)](#affine-uniqueness-t--scoped-arenas-with-arena)
@@ -1061,6 +1064,8 @@ Rust and Erlang have no variadic calls, so a call to a variadic function packs i
 
 Effect arguments are erased in every target view because they have no value representation, while the `compact` view preserves the source spelling. Targets whose type system cannot carry a length (TypeScript, Go, C++20) keep it in a `/* len=N */` comment, Python uses `Annotated`, and Rust lowers a **literal** length-indexed vector to a native fixed-size array.
 
+**Wave-T18 Pillar A forms.** Record patterns render as a map-kind test plus key-presence tests (a default is computed only when its key is absent), type patterns as the target's runtime type test (`(: n i64)` keeps the 61-bit range: Python `type(v) is int and -(1 << 60) <= v < (1 << 60)`, so `bool` is excluded; JS/TS a `bigint` range test; Erlang `is_integer(V) andalso V >= -(1 bsl 60) andalso V < (1 bsl 60)`), a typed match falls through to the target's `Match failure` error, and `if-some` / `if-match` become the target's optional binding (`if let`, `?.let`, `case ... of nil`). A construct a view cannot express reports `render: <construct> is not supported in <target>` instead of emitting wrong code (Erlang string type patterns, erased universal-value arithmetic in Rust, Go, Swift and Kotlin). `alien-fmt` keeps a record pattern on one line when it fits (else one field per line) and `(: p T)` on one line.
+
 **Wave-T12 forms.** Three details are worth knowing when reading these views:
 
 - **A length variable is erased from the generic parameter list, not merely commented.** `(def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64 ...)` renders with `N` gone from the target's own type parameters, because leaving it would break every call site (Rust `E0282 type annotations needed`, Go `cannot infer N`); the length survives as `/* len=N */` or as Python's `Annotated[..., "N"]`. A header parameter counts as a length variable only when the signature uses it solely in length slots, so `(def (pick a N) ((xs (vec a N))) -> (vec a N) xs)` renders `func pick[A any](xs []A /* len=N */) []A /* len=N */` with the element parameter kept and `N` erased. Because an Alien `f64-vec` value renders as `Vec<f64>`, a symbolic length in Rust stays `Vec<f64> /* len=N */` rather than a `const N: usize` array, which no call site could satisfy.
@@ -1301,10 +1306,58 @@ pub fn score_result(opt: Option<Result<i64, String>>) -> i64 {
 - **`:when` guards** for conditional arms (guarded arms do not satisfy exhaustiveness on their own, so a fallback arm is required).
 - **Non-duplicating `or`-patterns** such as `(or (cons 'err _) (cons nil _) (vec 'err _))` (capped at `64` `or`-branches in sandboxed compilations).
 - **Static exhaustiveness checking** across nested ADT patterns and **O(1) grouped ADT jump tables** in codegen.
-- **Validated before anything runs**: foreign variants, duplicate arms, constructor field counts, binder and `or`-pattern rules, unreachable arms and exhaustiveness are checked statically in every mode, including functions and branches that never execute; `alien-eval` runs the same checks (for `recv-match` too) before evaluating, with identical diagnostics. A nested ADT field is a closed domain only through its declared field type or a typed, never-rebound scrutinee parameter; a type parameter, an untyped scrutinee, or a data name inside an alias body (which the alias pass wraps as `(struct Name)`) leaves it open, so such a match needs a wildcard arm.
+- **Validated before anything runs**: duplicate arms, constructor field counts, binder and `or`-pattern rules, unreachable arms and exhaustiveness are checked statically in every mode, including functions and branches that never execute; `alien-eval` runs the same checks (for `recv-match` too) before evaluating, with identical diagnostics. A nested ADT field is a closed domain only through its declared field type or a typed, never-rebound scrutinee parameter; a type parameter, an untyped scrutinee, or a data name inside an alias body (which the alias pass wraps as `(struct Name)`) leaves it open, so such a match needs a wildcard arm.
 - **Proper-list patterns only**: a dotted compound pattern such as `(cons a . b)` or `(Some . x)` is a compile error (`match: invalid pattern list`, or `match: invalid or pattern` for a dotted `or`).
 - **Typed ADT binders**: a variable bound by an ADT variant pattern takes the field's declared type, exactly as the generated accessor `(<Variant>-<field> v)` would type it: a monomorphic field type, a generic field instantiated by the matched value's type arguments (`(Ok v)` on a `(Result (or 'get 'post) str)` binds `v : (or 'get 'post)`, also when the scrutinee is a call or a nested field), and an effect-parameterized field keeps its effect (a callback bound out of a `(Box !io)` charges `!io` when called). So an exhaustive `case` on a closed-union binder needs no catch-all, and misusing a binder (`(string-length n)` for `n : i64`) is a static type error. For a generic ADT, the catch-all can be dropped only when the instantiation is visible to the mono pass too: the scrutinee is a typed, never-rebound parameter (or a nested field of one); a call result such as `(match (parse x) ...)` still types its binders, but a `case` on its union payload keeps a `t` arm. Binders cost nothing at run time: the type rides a marker that the checker reads and strips before code generation, so the generated code is byte-identical to an untyped binder. An untyped field, an `or`-pattern binder and a scrutinee of unknown type bind as before (the accessor's own erased typing).
 - **Lexically scoped binders**: every variable a pattern binds, at any nesting depth (for example `n` in `((Some (cons n _)) ...)`), shadows same-named functions and macros in its `:when` guard and arm body. Only a bare top-level `else` clause head is a catch-all; an `else` nested inside a pattern is an ordinary binder.
+
+### Record and Type Patterns
+
+Two pattern heads match structure and runtime type in any pattern position, nested inside `cons`, `list`, `vec`, struct, variant and `or` patterns and inside each other:
+
+```lisp
+(type Req (record (:method str) (:path str) (:timeout :opt i64)))
+
+(def route ((q Req)) -> i64
+  (match q
+    ((record (:method "GET") (:path p) (:timeout :opt tmo 5000)) (+ (len p) tmo))
+    ((record (:method m) (:path _) (:timeout :opt _)) (len m))))
+
+(def describe ((v (or i64 str (? Req)))) -> i64
+  (match v
+    (nil 0)
+    ((: n i64) n)
+    ((: s str) (len s))
+    ((record (:path p) &open) (len p))))
+```
+
+- **`(record fpat ... [&open])`** matches a map. A field `(:k p)` requires key `:k` and matches its value against `p`; `(:k)` is a pun for `(:k k)`; `(:k :opt p)` matches `p` against the value when present and against `nil` when absent; `(:k :opt x default)` binds `x` (a binder or `_`) to the value, or to `default` when the key is absent. A record pattern is closed unless it ends with `&open`: a closed pattern also requires the map to hold no keys beyond the listed ones. Keys are keyword symbols written bare; `(:t)` and `(:nil)` cannot be punned, `t` / `nil` never bind, and a pun or defaulted binder may not name a variant (as a pattern symbol it would test the variant), so write `(:none n)` instead of `(:none)` when a variant `None` exists.
+- **Two phases per arm**: every structural test of every record pattern in an arm (one map lookup per field, plus a `map-has` only for a `nil` value) runs before any default; then the defaults of absent keys run in written order, each at most once. A default is evaluated in the scope enclosing the `match` (pattern binders are not visible to it), a failing `:when` guard does not undo it, and a default may not appear inside an `or` pattern or on a refutable sub-pattern.
+- **`(: p T)`** tests the runtime type of the value and then matches `p`: `i64` is the 61-bit fixnum range (a BigInt is an `int` but never an `i64`), `bool` is strict (`t` or `nil`), records check every field type, unions and `(? T)` test each member, structs and ADTs test their header (`(struct S)` is the same test as `S`), and a container type such as `(vec i64)` tests the container kind only. A type parameter or an unknown name is `Match error: type pattern cannot test <T>`.
+
+### Exhaustive Typed `match`
+
+A `match` is **typed** when a top-level arm (or a top-level `or` alternative) is a record or type pattern, when a `nil` arm sits beside variant arms, or when its variant arms belong to two or more data types. A typed match raises `Match failure` when no arm matches, and the checker analyzes it over the scrutinee's static type (every other `match` is unchanged: an untyped non-ADT match still yields `nil`):
+
+- **Exhaustiveness**: every member of the scrutinee type must be covered, or the error names the missing case (`non-exhaustive match on <S>: missing int outside i64`, `missing nil`, `missing variant sq of sh`). A scrutinee typed `any` needs no exhaustiveness.
+- **Reachability**: an arm whose values are all matched by earlier unguarded arms is an error; a guarded arm covers nothing.
+- **Admissibility**: a type pattern is rejected when a value of another remaining member passes the same runtime test and the type is not exact: `(: v (vec i64))` against `(or Pt (vec i64))` needs a `Pt` arm first (a struct is a plain vector), and `(: m (map str i64))` against `(or Cfg (map str i64))` needs a `Cfg` arm first. Parameterized nominals, element-typed containers, signature-typed functions, refined aliases (also inside a record alias), row-variable records and every type carrying an effect claim are inexact and never admissible against `any`. A member is a subtype of such a type only when it is fully known: a bare `vec`, `list`, `map` or `fn` member, or one with an `any` element (`(vec any)`), is no subtype of `(vec str)`, and a `(vec i64)` member may hold an ADT tag, so it blocks an inexact ADT pattern. Every type pattern is checked at its own position, including a wildcard `(: _ T)` nested in a record field or an `or` alternative.
+- **Record rules**: a closed pattern that omits a required key, or lists a key a closed record lacks, can never match it; `(:k :opt nil)` covers a key an open record does not declare only when the record is closed; a single rigid record scrutinee reports `record pattern key <k> is not a key of <R>` and `key <k> is required in <R>; drop :opt`; a default must have the field's type.
+- **Binder types**: `(: x T)` binds the join of the remaining members that pass `T`, each clipped to `T` (`(: n num)` against `(or i64 str)` binds `n : i64`); a final binder arm binds the remaining members; a record field binder takes the field type of every record, `(map K V)` or `any` member the pattern can match, joined with effect claims kept (an `:opt` binder over a closed record lacking the key adds `nil`, so `(:b :opt b)` over `(or R1 R2)` binds `b : (? str)`); variant field binders keep their declared types under `(? D)` and `(or D ...)` scrutinees. `nil` arms and variants of several data types mix freely in a typed match.
+
+### `if-some`, `when-some`, `if-match`, `when-match`
+
+Four compiler builtins bind optional values without `(import macros)`:
+
+```lisp
+(if-some (s (lookup k)) (len s) 0)                 ; s is the non-nil value
+(if-some ((x a) ((y i64) (+ x b))) (list x y) 'none) ; later initializers see earlier binders, one else
+(if-match (record (:a (: x i64)) &open) v (* x 2) -1)
+(when-some (x e) body ...)                          ; else nil
+(when-match (cons a _) e body ...)                  ; else nil
+```
+
+`if-some` tests for non-`nil` (Alien's one false value, so this is the truthiness test of `lib/macros.aln` `if-let`, which is unchanged), narrows each binder to the non-`nil` part of its type, accepts typed binders `((x T) e)` checked at every placement, and keeps a single `else`. `if-match` is `(match e (pat then) (_ else))` with the binders scoped over `then` only and no reachability error on the fallback arm. The four names are reserved: they cannot be redefined as macros and are bad heads for `->>`.
 
 ### Non-Generic `struct`/`data` with Generic, Parameterized, or `fn` Fields
 
@@ -1392,8 +1445,38 @@ Enforcement rules:
 - **Top-level only**: `!` is allowed only on the outermost container (`(!vec T)`, `(!map K V)`). Nested uniqueness such as `(!vec (!map str i64))` or `(vec !vec)` is rejected statically.
 - **Read-only borrows**: Read-only queries (`len`, `at`, `vec-ref`, `map-get`, `map-has`, `vec-get-or`, `map-get-or`, `get-or`, predicates, sums, dots) borrow a `!T` argument without consuming ownership (for `*-get-or`, only arg 0 is borrowed; arg 2 `default` is consumed since it may be returned).
 - Works inside `let`/`let*`, recursive loops, and `par-let` branches.
-- **Conditional containers**: an update whose container argument is an `if`, `cond`, `case`, `progn`, `let` or `let*` expression also writes in place when every arm that returns yields a uniquely owned container of the same kind (a `!T` variable or binder, a fresh container, a `!T`-returning call, or an update chain on one; `error` and `return-val` arms never return), as in `(strbuf-push-str! (if first out (strbuf-push-byte! out 44)) item)`. A `cond` needs a final `t`/`else`/`otherwise` clause and a `case` a final `t`/`else` clause; a shared arm, a plain (non-`!T`) binding of the joined value, or an owner bound outside an enclosing `with-arena` keeps the copying update.
+- **Conditional containers**: an update whose container argument is an `if`, `cond`, `case`, `progn`, `let`, `let*` or `mv-let` expression (or an ADT `match`, whose expansion is such a join with a diverging `Match failure` fallthrough) also writes in place when every arm that returns yields a uniquely owned container of the same kind (a `!T` variable or binder, a fresh container including any `map` literal, a `!T`-returning call, or an update chain on one; `error` and `return-val` arms never return), as in `(strbuf-push-str! (if first out (strbuf-push-byte! out 44)) item)` or `(put (if c (map ':a 1) (map ':z 2)) ':b i)`. A `cond` needs a final `t`/`else`/`otherwise` clause and a `case` a final `t`/`else` clause; a two-armed `if` or `when` (a `nil` fallthrough), a shared arm, a plain (non-`!T`) binding of the joined value (an `mv-let` binder included), or an owner bound outside an enclosing `with-arena` keeps the copying update. At `-O2` the linear-ownership inference also accepts such a join of an unannotated `map-put` / `cons` accumulator passed to a self-recursive call, as long as no test, key, value or binder right-hand side mentions it.
 - **JIT / Sandbox entry restriction**: Host-callable JIT and sandbox entry functions (`xa-jit-call`, `xa-jit-sandbox*`) **reject** unique (`!`) parameters, because the host caller cannot statically prove uniqueness of runtime-supplied arguments.
+
+### Read-Only Borrows (`&T`)
+
+A `def` / `def-` parameter typed with `&` instead of `!` takes a **read-only borrow** of a container: the caller lends its `!T` value without giving up ownership, so it can keep updating it in place after the call.
+
+```text
+&vec   (&vec T)   (&vec T N)   &map   (&map K V)   (&record ...)   &strbuf   &i64-vec   &f64-vec   (&f64-vec N)   &f32-vec   &i32-vec   &u8-vec
+```
+
+```lisp
+;; Sums a lent vector by tail recursion.
+(def- vsum ((v (&vec i64)) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len v)) acc (vsum v (fx+ i 1) (fx+ acc (at v i)))))
+
+;; Lends a unique vector, then updates it in place and lends it again.
+(def borrow-demo () -> (list i64)
+  (let* (((v (!vec i64)) (vec 1 2 3))
+         (s1 (vsum v 0 0))
+         ((w (!vec i64)) (vec-set v 0 10)))
+    (list s1 (vsum w 0 0))))
+; => (6 15)
+```
+
+The qualifier is static and erased before lowering: it costs nothing at run time and adds no runtime tag. Rules:
+- **Position**: only the top-level type of a top-level or module `def` / `def-` parameter. Returns, `let` binders, struct, ADT and record fields, container elements, unions and `&rest` parameters are rejected (`Type error: borrow annotation & is only allowed at the top level of a def parameter`), as are `lambda` / `bind` parameters and trait method signatures. Type names may not begin with `&`.
+- **Callee**: a borrowed parameter may be read by the read-only builtins that already borrow a `!T` argument (`len`, `at`, `get`, `has`, `map-get-or`, `vec-get-or`, `map-keys`, `strbuf-to-str`, sums, dots, predicates and the fresh-allocating SIMD readers), re-lent to another `&` parameter, or read as a statement. It may not be returned (directly, through a join, `and` / `or`, `return-val` or `values`), stored in a constructor, captured by a closure (even for a read inside the closure), updated, bound to a `!` binder or passed to any other parameter: `Borrow error: borrowed parameter <b> of <fn> cannot <verb>`. A `let` or `mv-let` binder of a borrowed value is a borrowed alias under the same rules. Element reads are unrestricted. Zero-copy views such as `slice` are not borrow reads.
+- **Caller**: a `!T` variable passed to a `&` slot stays owned and live (also inside a loop); a sibling argument of the same call may not consume, update or pass it to a `!` slot (`Uniqueness error: cannot consume borrowed unique variable <v> in sibling argument`). Two `&` slots may lend the same variable, a shared value of the base type passes as is, and a fresh expression in a `&` slot is a temporary.
+- **First-class and host use**: a function with `&` parameters stays first-class and host-callable (an unknown caller consumes its argument, which is sound because the callee never retains it).
+- **Separate compilation**: XIF1 stubs carry the `&` types, objects publish `UNIQ_BORROW` / `UNIQ_BORROW_CHECKED` masks (binary `XAO8`), and the linker rejects a caller that relied on a borrow its callee no longer publishes (`Link error: cross-unit &borrow contract mismatch for <fn>`). A `&` parameter at index 60 or above is checked in its unit but not published, so a cross-unit caller consumes its argument.
+- **Tools**: `alien-eval`, `alien-verify`, `alien-lean` and the nine non-compact `alien-render` views treat `(&T)` as its base type `T` (exact for value semantics); the compact view and `alien-fmt` keep the `&` spelling.
 
 ### Scoped Pure Bump Arenas (`with-arena`)
 
@@ -1920,6 +2003,6 @@ Keys are compared first by **kind rank**, then ordered within the kind:
 Implementation & complexity guarantees:
 - **Iterative structural comparison**: Compound keys are compared iteratively on an explicit work stack with no recursion limit beyond key depth. (Only keys that collide in the depth-limited hash and invoke `equal` on insertion can hit the recursion-depth error, well before `map-keys`.)
 - **Bounded key hashing**: A key's structural hash reads at most 32 slots per vector and 16 levels, and every lookup or update charges a per-call work budget of 262,144 units (1 per node plus its hashed slots, 1 per 512 bytes of string/slice payload), so a key that is a heavily shared DAG (32 references to the same vector, 8 levels deep) hashes in bounded time. Equal keys always hash alike: when the budget runs out inside a map key, that map contributes only its size.
-- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod_xao.aln#L1521)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
+- **O(n log n) GC-safe merge sort**: Implemented in the embedded stdlib as [`xa-std-sort-keys`](../src/xa_stdlib.aln#L1528) (reached via runtime hook [`xfn___xa_sort_keys`](../src/xa_comp_mod_xao.aln#L1538)) using bottom-up merge sort with decorate-sort-undecorate (each key is classified once; slices and `f64` values are compared bytewise/numerically without printing).
 - **Sandbox metering**: Inside `xa-jit-sandbox`, `map-keys` executes the sandbox's own fuel-metered, stack-guarded `xa-std-sort-keys` copy under the sandbox memory limit, and charges **4 fuel units per key upfront** for HAMT traversal.
 - **Order-independence of all other map operations**: `get`, `has`, `len`, `equal`, `map-merge` (right operand wins), `map-from-pairs` (last duplicate wins), and `str`/`format-sexp` (`#<map:N>`, size only) do not depend on internal bucket order.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 180 fns, 0 structs | 25 effectful]
+# [Alien pure view (python) | 182 fns, 0 structs | 25 effectful]
 # effects: sys-exec=9
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2338,30 +2338,264 @@ def xac_prelude_thm_p(tname: str) -> bool:
                         else None
                     ),
                     lambda: (
-                        al_equal(tname, "aMapGetList_remove_ne") or
+                        True
+                        if al_equal(tname, "aMapGetList_remove_ne")
+                        else (
+                            True
+                            if al_equal(tname, "aMapGetOrList_remove_ne")
+                            else (
+                                True
+                                if al_equal(tname, "aMapAnyDataTagCmp_sym")
+                                else (
+                                    True
+                                    if al_equal(tname, "aMapAnyDataTagCmp_str")
+                                    else (
+                                        True
+                                        if al_equal(tname, "aMapAnyDataTagCmp_nil")
+                                        else (
+                                            True
+                                            if al_equal(tname, "aMapHasList_put_eq")
+                                            else (
+                                                True
+                                                if al_equal(tname, "aMapHasList_put_ne")
+                                                else (
+                                                    True
+                                                    if al_equal(tname, "aMapHasList_remove_eq")
+                                                    else (
+                                                        True
+                                                        if al_equal(tname, "aMapHasList_remove_ne")
+                                                        else (
+                                                            True
+                                                            if al_equal(tname, "aI64VecLenTyped_set")
+                                                            else (
+                                                                True
+                                                                if al_equal(tname, "aI32VecLenTyped_set")
+                                                                else (
+                                                                    True
+                                                                    if al_equal(tname, "aU8VecLenTyped_set")
+                                                                    else (
+                                                                        True
+                                                                        if al_equal(tname, "aF32VecLenTyped_set")
+                                                                        else (
+                                                                            True
+                                                                            if al_equal(tname, "aF32VecLenTyped_scale")
+                                                                            else al_or(
+                                                                                xac_str_starts_with_p(tname, "__xal_inv_"),
+                                                                                lambda: al_or(xac_prelude_t18_a_p(tname), lambda: xac_prelude_t18_b_p(tname))
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Identify Wave-T18D Lean 4 prelude helper theorems (first half) excluded from user theorem counts.
+# local
+def xac_prelude_t18_a_p(tname: str) -> bool:
+    return (
+        al_equal(tname, "aAllElems_getElemOpt") or
+        (
+            al_equal(tname, "aAllElems_mono") or
+            (
+                al_equal(tname, "aAllElems_set") or
+                (
+                    al_equal(tname, "aAllList_append") or
+                    (
+                        al_equal(tname, "aAllList_car") or
                         (
-                            al_equal(tname, "aMapGetOrList_remove_ne") or
+                            al_equal(tname, "aAllList_cdr") or
                             (
-                                al_equal(tname, "aMapAnyDataTagCmp_sym") or
+                                al_equal(tname, "aAllList_cons") or
                                 (
-                                    al_equal(tname, "aMapAnyDataTagCmp_str") or
+                                    al_equal(tname, "aAllList_headOr") or
                                     (
-                                        al_equal(tname, "aMapAnyDataTagCmp_nil") or
+                                        al_equal(tname, "aAllList_mono") or
                                         (
-                                            al_equal(tname, "aMapHasList_put_eq") or
+                                            al_equal(tname, "aAllList_nth") or
                                             (
-                                                al_equal(tname, "aMapHasList_put_ne") or
+                                                al_equal(tname, "aAllList_nthNat") or
                                                 (
-                                                    al_equal(tname, "aMapHasList_remove_eq") or
+                                                    al_equal(tname, "aAllList_revAcc") or
                                                     (
-                                                        al_equal(tname, "aMapHasList_remove_ne") or
+                                                        al_equal(tname, "aAllList_reverse") or
                                                         (
-                                                            al_equal(tname, "aI64VecLenTyped_set") or
+                                                            al_equal(tname, "aAllMapPairs_getList") or
                                                             (
-                                                                al_equal(tname, "aI32VecLenTyped_set") or
+                                                                al_equal(tname, "aAllMapPairs_getOrList") or
                                                                 (
-                                                                    al_equal(tname, "aU8VecLenTyped_set") or
-                                                                    (al_equal(tname, "aF32VecLenTyped_set") or al_equal(tname, "aF32VecLenTyped_scale"))
+                                                                    al_equal(tname, "aAllMapPairs_mono") or
+                                                                    (
+                                                                        al_equal(tname, "aAllMapPairs_remove") or
+                                                                        (
+                                                                            al_equal(tname, "aAllMapVals_del_isSym") or
+                                                                            (
+                                                                                al_equal(tname, "aAllMapVals_del_str") or
+                                                                                (
+                                                                                    al_equal(tname, "aAllMapVals_del_sym") or
+                                                                                    (
+                                                                                        al_equal(tname, "aAllMapVals_getOr_isSym") or
+                                                                                        (
+                                                                                            al_equal(tname, "aAllMapVals_getOr_str") or
+                                                                                            (
+                                                                                                al_equal(tname, "aAllMapVals_getOr_sym") or
+                                                                                                (
+                                                                                                    al_equal(tname, "aAllMapVals_get_isSym") or
+                                                                                                    (
+                                                                                                        al_equal(tname, "aAllMapVals_get_str") or
+                                                                                                        (
+                                                                                                            al_equal(tname, "aAllMapVals_get_sym") or
+                                                                                                            (
+                                                                                                                al_equal(tname, "aAllMapVals_mono") or
+                                                                                                                (
+                                                                                                                    al_equal(tname, "aAllMapVals_put_isSym") or
+                                                                                                                    (
+                                                                                                                        al_equal(tname, "aAllMapVals_put_str") or
+                                                                                                                        (
+                                                                                                                            al_equal(tname, "aAllMapVals_put_sym") or
+                                                                                                                            (
+                                                                                                                                al_equal(tname, "aAllVec_getOr") or
+                                                                                                                                (
+                                                                                                                                    al_equal(tname, "aAllVec_mono") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(tname, "aAllVec_ref") or
+                                                                                                                                        (al_equal(tname, "aAllVec_set") or al_equal(tname, "aFix61Pred_in61"))
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Identify Wave-T18D Lean 4 prelude helper theorems (second half) excluded from user theorem counts.
+# local
+def xac_prelude_t18_b_p(tname: str) -> bool:
+    return (
+        al_equal(tname, "aFix61Pred_noErr") or
+        (
+            al_equal(tname, "aFix61Pred_unbox") or
+            (
+                al_equal(tname, "aIntPred_noErr") or
+                (
+                    al_equal(tname, "aIntPred_unbox") or
+                    (
+                        al_equal(tname, "aIsMap_del_sym") or
+                        (
+                            al_equal(tname, "aIsMap_put_sym") or
+                            (
+                                al_equal(tname, "aKeyEq_sym_disjoint") or
+                                (
+                                    al_equal(tname, "aKeyEq_sym_iff") or
+                                    (
+                                        al_equal(tname, "aLenAcc_shift") or
+                                        (
+                                            al_equal(tname, "aMapGetOrList_of_has") or
+                                            (
+                                                al_equal(tname, "aMapGetOrList_of_not_has") or
+                                                (
+                                                    al_equal(tname, "aMapGetOr_sym_of_has") or
+                                                    (
+                                                        al_equal(tname, "aMapGetOr_sym_of_not_has") or
+                                                        (
+                                                            al_equal(tname, "aMapGet_del_sym_ne") or
+                                                            (
+                                                                al_equal(tname, "aMapGet_put_sym_ne") or
+                                                                (
+                                                                    al_equal(tname, "aMapGet_put_sym_same") or
+                                                                    (
+                                                                        al_equal(tname, "aMapHasB_del_sym_ne") or
+                                                                        (
+                                                                            al_equal(tname, "aMapHasB_del_sym_same") or
+                                                                            (
+                                                                                al_equal(tname, "aMapHasB_put_sym_ne") or
+                                                                                (
+                                                                                    al_equal(tname, "aMapHasB_put_sym_same") or
+                                                                                    (
+                                                                                        al_equal(tname, "aMapHasList_remove_imp") or
+                                                                                        (
+                                                                                            al_equal(tname, "aMapHasList_remove_sym_self") or
+                                                                                            (
+                                                                                                al_equal(tname, "aMapLenN_del_sym") or
+                                                                                                (
+                                                                                                    al_equal(tname, "aMapLenN_put_sym") or
+                                                                                                    (
+                                                                                                        al_equal(tname, "aMapNoDupList_remove") or
+                                                                                                        (
+                                                                                                            al_equal(tname, "aMapNoDup_del_sym") or
+                                                                                                            (
+                                                                                                                al_equal(tname, "aMapNoDup_put_sym") or
+                                                                                                                (
+                                                                                                                    al_equal(tname, "aMapPutChecked_eq") or
+                                                                                                                    (
+                                                                                                                        al_equal(tname, "aMapRemoveList_len_not_has") or
+                                                                                                                        (
+                                                                                                                            al_equal(tname, "aMapRemoveList_len_sym_has") or
+                                                                                                                            (
+                                                                                                                                al_equal(tname, "aStrPred_noErr") or
+                                                                                                                                (
+                                                                                                                                    al_equal(tname, "aStrPred_unbox") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(tname, "aSymPred_noErr") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(tname, "aSymPred_val") or
+                                                                                                                                            (al_equal(tname, "aVecLen_set_vec") or al_equal(tname, "aVecSetChecked_eq"))
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
                                                                 )
                                                             )
                                                         )

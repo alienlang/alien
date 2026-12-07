@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 68 fns, 0 structs | 12 effectful]
+% [Alien pure view (erlang) | 69 fns, 0 structs | 13 effectful]
 -module(alien_mod).
 -export([xa_acr_a64_manifest_for/2, xa_acr_a64_manifest/1, xa_acr_verify_post_ra_cfg_a64_opts/3, xa_acr_verify_post_ra_cfg_a64/2, xa_acr_a64_par_compile_user_chunk/1, xa_acr_compile_user_forms_a64/6, xa_acr_compile_a64_elf_packed/1, xa_acr_compile_a64_elf_o2_packed/1, xa_acr_compile_a64_elf_coop_packed/1, xa_acr_compile_a64_elf_opts/7, xa_acr_lib_shutdown_gate_a64/3, xa_acr_a64_check_obj_target/1, xa_acr_compile_a64_obj_td/7, xa_acr_compile_a64_obj_cli/0, xa_acr_selftest_a64/0]).
 
@@ -845,14 +845,14 @@ xa_acr_a64_cfg_resolve(RawVec, I, Nb, LblMap, JtblMap, FnName, IcAcc, ScAcc, ExA
                                         false -> xa_sb_get(Targ, JtblMap)
                                     end,
                                     case (not (Jhit =:= nil orelse Jhit =:= [])) of
-                                        true ->
-                                            Ts = xa_acr_a64_resolve_jtbl_lbls(al_cdr(Jhit), LblMap, FnName, nil, nil),
-                                            case (Ts =:= nil orelse Ts =:= []) of
-                                                true -> error(("acr-cfg-a64: empty jump table in " ++ FnName));
-                                                false -> [Ts]
-                                            end;
-                                        false ->
-                                            T1 = xa_acr_a64_scan_local_jtbl(RawVec, al_wrap((I + 1)), Nb, nil),
+                                        true -> Ts = xa_acr_a64_resolve_jtbl_lbls(al_cdr(Jhit), LblMap, FnName, nil, nil),
+                                        case (Ts =:= nil orelse Ts =:= []) of
+                                            true -> error(("acr-cfg-a64: empty jump table in " ++ FnName));
+                                            false -> [Ts]
+                                        end;
+                                        false -> case (not (JtblMap =:= nil orelse JtblMap =:= [])) of
+                                            true -> error(xa_cat4("acr-cfg-a64: jump table ", al_str(Targ), " missing from .data metadata in ", FnName));
+                                            false -> T1 = xa_acr_a64_scan_local_jtbl(RawVec, al_wrap((I + 1)), Nb, nil),
                                             Ts_1 = case (T1 =:= nil orelse T1 =:= []) of
                                                 true -> xa_acr_a64_all_jtbl_targets(RawVec, 0, Nb, nil);
                                                 false -> T1
@@ -861,6 +861,7 @@ xa_acr_a64_cfg_resolve(RawVec, I, Nb, LblMap, JtblMap, FnName, IcAcc, ScAcc, ExA
                                                 true -> error(("acr-cfg-a64: unresolved jump table in " ++ FnName));
                                                 false -> [Ts_1]
                                             end
+                                        end
                                     end;
                                     false -> case (Tkind =:= 'br-ind') of
                                         true -> al_cons(nil, "indirect:br");
@@ -1487,6 +1488,19 @@ xa_acr_a64_st_expect_cfg_err(Label, FnName, Ir) ->
         false -> true
     end.
 
+%% Like xa-acr-a64-st-expect-cfg-err, verifying with the exact jump-table map jm and requiring an acr-cfg-a64 reject
+%% whose message contains needle.
+% local
+% !caps: !try
+xa_acr_a64_st_expect_cfg_err_jt(Label, FnName, Ir, Jm, Needle) ->
+    R = al_try(fun() -> xa_acr_verify_post_ra_cfg_a64_opts(FnName, Ir, Jm) end),
+    case ((al_at(R, 0) =:= err) andalso
+        al_truthy(xa_acr_a64_starts_with_p(al_at(R, 1), "acr-cfg-a64:")) andalso
+        (string_find(al_at(R, 1), Needle, 0) >= 0)) of
+        true -> true;
+        false -> error(("acr-a64-selftest: expected CFG reject containing \"" ++ Needle ++ "\" for " ++ Label ++ ": " ++ format_sexp(R)))
+    end.
+
 %% Lower optional ACR routines for target td and verify AIR together with PAL routines when td uses PAL syscall bridges.
 % local
 xa_acr_a64_lower_and_verify_opt(Man, OptData, OptRforms, MergedSigs, Td) ->
@@ -1992,6 +2006,32 @@ xa_acr_a64_st_cfg_cases() ->
             [lbl, 90000002],
             [b, "other_fn"]
         ]
+    ),
+    M5Ir = [
+        [lbl, "f_jt_missing"],
+        [bl, "rt_acr_poll"],
+        [lbl, ".Ldisp"],
+        ['adr-lbl', 16, "xjtbl_9"],
+        ['ldr-rx', 16, 16, 0, 1],
+        [br, 16],
+        [lbl, "xjta_1"],
+        [ret],
+        [lbl, "xjtb_2"],
+        [b, ".Ldisp"]
+    ],
+    _M5 = xa_acr_a64_st_expect_cfg_err_jt(
+        "jtbl-missing-table",
+        "f_jt_missing",
+        M5Ir,
+        xa_sb_put("xjtbl_1", ["xjtb_2"], #{}),
+        "missing from .data metadata"
+    ),
+    _M5e = xa_acr_a64_st_expect_cfg_err_jt(
+        "jtbl-missing-table-empty-map",
+        "f_jt_missing",
+        M5Ir,
+        #{},
+        "missing from .data metadata"
     ),
     DtOk = xa_acr_verify_post_ra_cfg_a64(
         "f_dead_tramp",

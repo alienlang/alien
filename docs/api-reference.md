@@ -9,6 +9,7 @@ Complete reference for Alien's canonical builtins, **12 embedded public stdlib f
 - [Capability Legend](#capability-legend)
 - [Declaration Forms: Traits & Constrained Generics](#declaration-forms-traits--constrained-generics)
 - [Declaration Forms: Singleton Symbols, Length Variables & Refinements](#declaration-forms-singleton-symbols-length-variables--refinements)
+- [Declaration Forms: Record and Type Patterns & Optional Binding Forms](#declaration-forms-record-and-type-patterns--optional-binding-forms)
 - [1. 1-Token Type-Directed Polymorphic Operations](#1-1-token-type-directed-polymorphic-operations)
 - [2. Core: Pairs, Lists, Exact Integers, Strings, Symbols, Predicates & I/O](#2-core-pairs-lists-exact-integers-strings-symbols-predicates--io)
 - [3. Immutable Collections](#3-immutable-collections)
@@ -125,6 +126,23 @@ Three type-position forms that carry a value-level obligation rather than only a
 (def (dot N) ((a (f64-vec N)) (b (f64-vec N))) -> f64
   (f64-vec-dot a b))
 ```
+
+---
+
+## Declaration Forms: Record and Type Patterns & Optional Binding Forms
+
+Wave-T18 Pillar A pattern heads and binding builtins (see [Language Guide: Record and Type Patterns](language-guide.md#record-and-type-patterns), [Exhaustive Typed `match`](language-guide.md#exhaustive-typed-match) and [`if-some`, `when-some`, `if-match`, `when-match`](language-guide.md#if-some-when-some-if-match-when-match)).
+
+| Form | Signature | Cap | Description |
+|---|---|---|---|
+| Record pattern | `(record (:k p) (:k) (:k :opt p) (:k :opt x dflt) [&open])` | `pure` | Matches a map: required keys, puns, optional keys (sub-pattern tested against `nil` when absent), defaulted keys (default evaluated only when absent, after every structural test of the arm, at most once). Closed unless it ends with `&open`. |
+| Type pattern | `(: p T)` | `pure` | Tests the runtime type of `T` (`i64` = 61-bit fixnum range, strict `bool`, field-checked records, header-checked structs and ADTs), then matches `p`. |
+| `if-some` | `(if-some (x e) then [else])`, `(if-some ((x e) ((y T) e2) ...) then [else])` | `pure` | Binds non-`nil` values (later initializers see earlier binders, one `else`); typed binders are checked at every placement. |
+| `when-some` | `(when-some (x e) body ...)` | `pure` | `if-some` with a `nil` else. |
+| `if-match` | `(if-match pattern expr then [else])` | `pure` | One-pattern `match` with binders scoped over `then`. |
+| `when-match` | `(when-match pattern expr body ...)` | `pure` | `if-match` with a `nil` else. |
+
+The opt-in [`lib/macros.aln`](#11-standard-pure-macro-library-libmacrosaln-16-macros) `if-let` / `when-let` keep their behavior; the four builtins need no import and are reserved names.
 
 ---
 
@@ -686,10 +704,10 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](ACR.md#structu
 
 | Op | Signature | Cap | Description |
 |---|---|---|---|
-| `par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_mac_match.aln#L2190)) | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
+| `par-let` ([`xa-mac-rw-par-let`](../src/xa_comp_mac_match.aln#L2200)) | `(par-let ((x e1) (y e2) ...) body...)` | `pure` | Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction. |
 | [`pmap-vec`](../src/xa_air_rt_w2_par_pool.aln#L1672) | `(pmap-vec f v)` | `pure` | Chunked parallel map of pure function `f` over vector `v`. |
 | [`pfold`](../src/xa_air_rt_w2_par_pool.aln#L2018) | `(pfold f c e xs)` | `pure` | Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. |
-| `future` ([`xa-mac-rw-future`](../src/xa_comp_mac_match.aln#L2205)) | `(future expr)` | `pure` | Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`. |
+| `future` ([`xa-mac-rw-future`](../src/xa_comp_mac_match.aln#L2215)) | `(future expr)` | `pure` | Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`. |
 | [`force`](../src/xa_air_rt_w2_par_pool.aln#L2415) | `(force fut)` | `pure` | Wait for and return the result of a `future`. Unwraps `(future T) -> T` (or gradual `future -> any`) and statically rejects non-future arguments. |
 | [`futurep`](../src/xa_air_rt_w2_par_pool.aln#L2331) | `(futurep x)` | `pure` | `t` iff `x` is a `future` (tag `5`, subtag `176`; runtime guard on both targets and in `alien-eval`). Narrows `(? (future T))` to `(future T)` and `any` to `future`. |
 
@@ -706,7 +724,7 @@ Actor handles may be typed as `(pid M)` (an actor accepting messages of type `M`
 | [`send`](../src/xa_air_rt_w2_par.aln#L1542) | `(send p msg)` | `!actors` | Non-blocking lock-free MPSC send of immutable `msg` to actor handle `p`. When `p` has type `(pid M)`, `msg` must match `M`; bare `pid` stays untyped. (Binaries `>= 4 KB` sent zero-copy via `SHARED_BIN`; closures always rejected; futures rejected for TCP pids. Under `--acr` a uniquely owned `!i64-vec` or `!f64-vec` of `>= 64 KiB` moves to a local receiver without a copy and `send` then returns an empty vector; see [ACR linear moves](ACR.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance).) |
 | [`recv`](../src/xa_air_rt_w2_par.aln#L1680) | `(recv)` | `!actors` | Block (`futex`) until the next mailbox message arrives and return it. |
 | [`recv-timeout`](../src/xa_air_rt_w2_par.aln#L1698) | `(recv-timeout ms)` | `!actors` | Block up to `ms` milliseconds for a message; returns `(cons 'ok msg)` on arrival or `nil` on timeout. |
-| `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_mac_match.aln#L2029)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
+| `recv-match` ([`xa-mac-expand-recv-match`](../src/xa_comp_mac_match.aln#L2039)) | `(recv-match (pat [:when g] body...) ... ((:after ms) body...))` | `!actors` | Selective Erlang-style mailbox receive with GC-rooted FIFO stash for unmatched messages, `:when` guards, and monotonic `:after` timeout. |
 | [`monitor`](../src/xa_air_rt_w2_par.aln#L1783) | `(monitor pid)` | `!actors` | Monitor local actor `pid` for a `(down pid normal)` or `(down pid error)` message. A missing local PID produces `(down pid noproc)`. |
 | [`make-pid`](../src/xa_air_rt_w2_par.aln#L1050) | `(make-pid node-id actor-id)` | `!net` | Construct a remote `pid` targeting `actor-id` on connected node `node-id`. |
 | [`node-listen`](../src/xa_air_rt_w2_par_tcp.aln#L1862) | `(node-listen node-id port)` | `!net` | Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). |

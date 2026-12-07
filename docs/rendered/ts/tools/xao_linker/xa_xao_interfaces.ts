@@ -593,7 +593,8 @@ export function xalCompileOneXaoNt(cmd: XalStrlist, outXao2: string, label: stri
       return ("Compiler produced empty .xao for " + label);
     } else {
       const raw = readFile(tmpXao1);
-      if (((al_len(raw) >= 92n) && al_truthy(stringEqAt(raw, 0n, "XAO7")))) {
+      if ((((al_len(raw) >= 92n) && al_truthy(stringEqAt(raw, 0n, "XAO7"))) ||
+        al_truthy(xalT18cXao8P(raw)))) {
         xalDecodeXao2(raw);
         if ((al_truthy(sysRename(tmpXao1, outXao2)) &&
           al_truthy(xalAtomicWriteTs(
@@ -1437,11 +1438,15 @@ export function xalMergeTopOrdBin(tbin: string, pos: bigint, n: bigint, gmap: Xa
   } else {
     const [nm, p1] = xalReadStrAt(tbin, pos);
     const ar = xalU32ToI32(xalReadU32At(tbin, p1));
-    return xalMergeTopOrdBin(tbin, al_wrap((p1 + 4n)), n, mapPut(gmap, nm, ar), (umap.has(nm) ? mapDel(umap, nm) : umap), (cmap.has(nm) ? mapDel(cmap, nm) : cmap));
+    return xalMergeTopOrdBin(tbin, al_wrap((p1 + 4n)), n, mapPut(gmap, nm, ar), (umap.has(nm) ? mapDel(umap, nm) : umap), xalT18cDelBor((cmap.has(nm) ? mapDel(cmap, nm) : cmap), nm));
   }
 }
 
-/** Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps. */
+/**
+ * Fold every unit's packed public definitions, !unique masks, and capability masks into the global signature maps. A
+ * unit's Wave-T18 borrow masks ride in the capability map under the reserved `" ?b <name>"` keys (no symbol starts
+ * with a space), so the extern channel needs no fourth map.
+ */
 export function xalMergeAllSigsLoop(sums: XalVeclist, gmap: XalIntmap, umap: XalIntmap, cmap: XalIntmap): unknown {
   if ((sums === null)) {
     return [gmap, umap, cmap];
@@ -1452,8 +1457,9 @@ export function xalMergeAllSigsLoop(sums: XalVeclist, gmap: XalIntmap, umap: Xal
     const cpbin = al_at(sum_2, 9n);
     const [gm1, um1, cm1] = xalMergeTopOrdBin(tbin, 0n, al_len(tbin), gmap, umap, cmap);
     const um2 = ((al_len(ubin) === 0n) ? um1 : xalUnpackU64MapLoop(ubin, 0n, al_len(ubin), um1));
-    const cm2 = ((al_len(cpbin) === 0n) ? cm1 : xalUnpackU64MapLoop(cpbin, 0n, al_len(cpbin), cm1));
-    return xalMergeAllSigsLoop(tail(sums), gm1, um2, cm2);
+    const __th_1 = ((al_len(cpbin) === 0n) ? cm1 : xalUnpackU64MapLoop(cpbin, 0n, al_len(cpbin), cm1));
+    const __th_2 = xalT18cMergeBor(xalT18cSumBor(sum_2), __th_1);
+    return xalMergeAllSigsLoop(tail(sums), gm1, um2, __th_2);
   }
 }
 
@@ -1462,7 +1468,10 @@ export function xalMergeAllSigs(sums: XalVeclist, gmap: XalIntmap, umap: XalIntm
   return xalMergeAllSigsLoop(sums, gmap, umap, cmap);
 }
 
-/** Encode an extern signature entry as arity, (arity . umask), or (arity umask . cmask) depending on nonzero masks. */
+/**
+ * Encode an extern signature entry as arity, (arity . umask), (arity umask . cmask) or, with a Wave-T18 borrow mask,
+ * (arity umask cmask . bmask) depending on nonzero masks.
+ */
 export function xalExtSigVal(sym_2: string, ar: bigint, umap: XalIntmap, cmap: XalIntmap): unknown {
   const um = (() => {
     const u = al_map_get_or(umap, sym_2, 0n);
@@ -1480,7 +1489,10 @@ export function xalExtSigVal(sym_2: string, ar: bigint, umap: XalIntmap, cmap: X
       return 0n;
     }
   })();
-  if ((cm > 0n)) {
+  const bm = xalT18cBorOf(cmap, sym_2);
+  if ((bm > 0n)) {
+    return cons(ar, cons(um, cons(cm, bm)));
+  } else if ((cm > 0n)) {
     return cons(ar, cons(um, cm));
   } else if ((um > 0n)) {
     return cons(ar, um);

@@ -1,0 +1,4 @@
+;; regress: modes=o1,o2,gc64k
+;; Wave-T18 C1 rejection: a sibling argument may not consume or update a variable lent to a borrow slot.
+(def- f ((v (&vec i64)) (w (vec i64))) -> i64 (fx+ (len v) (len w)))
+(def main () (let (((v (!vec i64)) (vec 1 2))) (f v (vec-set v 0 9))))

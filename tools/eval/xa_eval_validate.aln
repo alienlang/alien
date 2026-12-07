@@ -72,7 +72,8 @@
 (def xae-pv-shape-special-p (hn)
   (xae-pv-member hn
     (list "if" "let" "par-let" "let*" "quote" "setq" "while" "lambda" "bind" "mv-let" "case" "cond" "defvar"
-          "match" "recv-match" "def" "defun" "def-" "defun-local" "return-val" "progn" "and" "or" "with-arena"
+          "match" "recv-match" "if-some" "when-some" "if-match" "when-match"
+          "def" "defun" "def-" "defun-local" "return-val" "progn" "and" "or" "with-arena"
           "catch-return" "values" "future" "->>")))
 
 ;; Validates that every let/par-let/let* binding entry is a proper 2-element (lhs init) pair.
@@ -163,6 +164,10 @@
      (if (< n 1) (xae-raise "match requires a scrutinee expression") (xae-pv-shape-match-cls (cdr args))))
     ((equal hn "recv-match")
      (if (< n 1) (xae-raise "recv-match: expected at least one clause") (xae-pv-shape-match-cls args)))
+    ((or (equal hn "if-some") (equal hn "when-some"))
+     (progn (xae-t18-parse-some hn args) t))
+    ((or (equal hn "if-match") (equal hn "when-match"))
+     (progn (xae-t18-parse-ifmatch hn args) t))
     ((or (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local"))
      (if (< n 3)
        (xae-raise "defun requires name, params, and body")
@@ -620,12 +625,25 @@
            (xae-pv-exprs (cdr args) nil))
          (xae-pv-exprs args nil)))
       ((equal hn "cond") (xae-pv-clauses-all args))
-      ((or (equal hn "case") (equal hn "match"))
+      ((equal hn "case")
        (if (pairp args)
          (let ((_a (xae-pv-expr (car args) nil)))
            (xae-pv-clauses-bodies (cdr args)))
          (xae-pv-exprs args nil)))
-      ((equal hn "recv-match") (xae-pv-recv-clauses args))
+      ((equal hn "match")
+       (if (pairp args)
+         (let ((_a (xae-pv-expr (car args) nil))
+               (_d (xae-t18-walk-cls-dflts (cdr args) (lambda (e) (xae-pv-expr e nil)))))
+           (xae-pv-clauses-bodies (cdr args)))
+         (xae-pv-exprs args nil)))
+      ((equal hn "recv-match")
+       (progn
+         (xae-t18-walk-cls-dflts args (lambda (e) (xae-pv-expr e nil)))
+         (xae-pv-recv-clauses args)))
+      ((or (equal hn "if-some") (equal hn "when-some"))
+       (xae-t18-pv-some hn args))
+      ((or (equal hn "if-match") (equal hn "when-match"))
+       (xae-t18-pv-ifmatch hn args))
       (t (xae-pv-form-b hn args istop)))))
 
 ;; Recursively validates a single expression node for forbidden symbols and malformed special forms.
@@ -875,7 +893,9 @@
 (def xae-mac-reserved-p (hn)
   (or (equal hn "nil") (equal hn "t") (equal hn "quote") (equal hn "quasiquote")
       (equal hn "unquote") (equal hn "unquote-splicing") (equal hn "if") (equal hn "cond")
-      (equal hn "case") (equal hn "match") (equal hn "recv-match") (equal hn "let")
+      (equal hn "case") (equal hn "match") (equal hn "recv-match")
+      (equal hn "if-some") (equal hn "when-some") (equal hn "if-match") (equal hn "when-match")
+      (equal hn "let")
       (equal hn "let*") (equal hn "par-let") (equal hn "mv-let") (equal hn "bind")
       (equal hn "lambda") (equal hn "progn") (equal hn "and") (equal hn "or")
       (equal hn "def") (equal hn "defun") (equal hn "def-") (equal hn "defun-local")
@@ -1234,8 +1254,9 @@
                    (equal (string-downcase (str (car pat))) ":after") (pairp (cdr pat)))
             (xae-mac-uses-match-cls (cdr cls) isrecv lex
               (cons (cons (cadr pat) lex) (xae-mac-push-lex crem lex stk)))
-            (let ((nlex (xae-mac-clause-pat-lex pat lex)))
-              (xae-mac-uses-match-cls (cdr cls) isrecv lex (xae-mac-push-lex crem nlex stk)))))))))
+            (let ((nlex (xae-mac-clause-pat-lex pat lex))
+                  (s0 (xae-t18-mac-uses-pat-dflts pat lex stk)))
+              (xae-mac-uses-match-cls (cdr cls) isrecv lex (xae-mac-push-lex crem nlex s0)))))))))
 
 ;; Scope-aware check testing whether an AST contains any unshadowed reference to a macro in mset.
 (def xae-mac-uses-code (stk mset)
@@ -1281,6 +1302,10 @@
               (xae-mac-uses-code (cons (cons (car tl) lex) (xae-mac-uses-match-cls (cdr tl) nil lex rem)) mset))
              ((equal hn "recv-match")
               (xae-mac-uses-code (xae-mac-uses-match-cls tl t lex rem) mset))
+             ((and (or (equal hn "if-some") (equal hn "when-some")) (pairp tl))
+              (xae-mac-uses-code (xae-t18-mac-uses-some hn tl lex rem) mset))
+             ((and (or (equal hn "if-match") (equal hn "when-match")) (pairp tl) (pairp (cdr tl)) (pairp (cddr tl)))
+              (xae-mac-uses-code (xae-t18-mac-uses-ifmatch hn tl lex rem) mset))
              (t (xae-mac-uses-code (cons (cons hd lex) (xae-mac-push-lex tl lex rem)) mset)))))))))
 
 ;; Fast syntactic pre-check testing whether any symbol in an AST matches a registered macro name.
@@ -1449,9 +1474,15 @@
          (let ((s (string-downcase (str p))))
            (if (equal s "_") (xae-mac-pat-lex rem lex) (xae-mac-pat-lex rem (put lex s t)))))
         ((pairp p)
-         (if (and (symbolp (car p)) (or (eq (car p) 'quote) (eq (car p) '__xa_vec_lit)))
-           (xae-mac-pat-lex rem lex)
-           (xae-mac-pat-lex (xae-mac-push-any (cdr p) rem) lex)))
+         (cond
+           ((and (symbolp (car p)) (or (eq (car p) 'quote) (eq (car p) '__xa_vec_lit)))
+            (xae-mac-pat-lex rem lex))
+           ((xae-t18-ty-pat-p p)
+            (xae-mac-pat-lex (if (pairp (cdr p)) (cons (cadr p) rem) rem) lex))
+           ((xae-t18-rec-pat-p p)
+            (let ((it (xae-t18-rec-extract-items (cdr p) nil nil)))
+              (xae-mac-pat-lex (xae-mac-push-any (cdr it) rem) (xae-t18-add-binders-set (car it) lex))))
+           (t (xae-mac-pat-lex (xae-mac-push-any (cdr p) rem) lex))))
         (t (xae-mac-pat-lex rem lex))))))
 
 ;; Shadowing scope of one clause pattern: a bare top-level `else` catch-all binds nothing, mirroring the compiler.
@@ -1473,13 +1504,14 @@
             (bind (nt m1 t1) (xae-mac-exp-expr (cadr pat) mmap lex 0 mid tot menv)
               (bind (nb m2 t2) (xae-mac-exp-list crem mmap lex m1 t1 menv nil)
                 (xae-mac-exp-match (cdr cls) isrecv mmap lex m2 t2 menv (cons (cons (list (car pat) nt) nb) acc))))
-            (let ((nlex (xae-mac-clause-pat-lex pat lex)))
-              (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) ":when") (pairp (cdr crem)) (pairp (cddr crem)))
-                (bind (ng m1 t1) (xae-mac-exp-expr (cadr crem) mmap nlex 0 mid tot menv)
-                  (bind (nb m2 t2) (xae-mac-exp-list (cddr crem) mmap nlex m1 t1 menv nil)
-                    (xae-mac-exp-match (cdr cls) isrecv mmap lex m2 t2 menv (cons (cons pat (cons (car crem) (cons ng nb))) acc))))
-                (bind (nb m1 t1) (xae-mac-exp-list crem mmap nlex mid tot menv nil)
-                  (xae-mac-exp-match (cdr cls) isrecv mmap lex m1 t1 menv (cons (cons pat nb) acc)))))))))))
+            (bind (npat m0 t0) (xae-t18-mac-exp-pat pat mmap lex mid tot menv)
+              (let ((nlex (xae-mac-clause-pat-lex npat lex)))
+                (if (and (symbolp (car crem)) (equal (string-downcase (str (car crem))) ":when") (pairp (cdr crem)) (pairp (cddr crem)))
+                  (bind (ng m1 t1) (xae-mac-exp-expr (cadr crem) mmap nlex 0 m0 t0 menv)
+                    (bind (nb m2 t2) (xae-mac-exp-list (cddr crem) mmap nlex m1 t1 menv nil)
+                      (xae-mac-exp-match (cdr cls) isrecv mmap lex m2 t2 menv (cons (cons npat (cons (car crem) (cons ng nb))) acc))))
+                  (bind (nb m1 t1) (xae-mac-exp-list crem mmap nlex m0 t0 menv nil)
+                    (xae-mac-exp-match (cdr cls) isrecv mmap lex m1 t1 menv (cons (cons npat nb) acc))))))))))))
 
 ;; Macro-expands ->> pipeline steps: expands arguments for symbol-headed steps and head+arguments for compound-headed steps.
 (def xae-mac-exp-tsteps (sts mmap lex mid tot menv acc) (!io !fs !net !exec !actors !jit !try)
@@ -1551,6 +1583,10 @@
              ((equal hn "recv-match")
               (bind (ncls m1 t1) (xae-mac-exp-match args t mmap lex mid tot menv nil)
                 (values (cons hd ncls) m1 t1)))
+             ((and (or (equal hn "if-some") (equal hn "when-some")) (pairp args))
+              (xae-t18-mac-exp-some hd hn args mmap lex mid tot menv))
+             ((and (or (equal hn "if-match") (equal hn "when-match")) (pairp args) (pairp (cdr args)) (pairp (cddr args)))
+              (xae-t18-mac-exp-ifmatch hd hn args mmap lex mid tot menv))
              ((and (equal hn "->>") (pairp args))
               (bind (nf m1 t1) (xae-mac-exp-expr (car args) mmap lex 0 mid tot menv)
                 (bind (nsts m2 t2) (xae-mac-exp-tsteps (cdr args) mmap lex m1 t1 menv nil)
